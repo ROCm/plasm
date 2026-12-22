@@ -15,9 +15,10 @@
 #ifndef DSV41_STEP_PLAN_H
 #define DSV41_STEP_PLAN_H
 #include <stdint.h>
+#include "dsv41_rows.h"   /* DSV41_ROWS */
 
 #define PL_MAX_M        96          /* rows per step (16 requests x 6 verify rows) */
-#define PL_MAX_M_BIG    1024        /* rows of a big step: mid-prefill chunks only (PL_MID_PREFILL, no logits) */
+#define PL_MAX_M_BIG    DSV41_ROWS  /* 1024, or 2048 in the 2,048-row build: rows of a big step: mid-prefill chunks only (PL_MID_PREFILL, no logits) */
 #define PL_SLAB         96          /* row tile of the big GEMM / router variants */
 #define KC_SEAM_BIG     4096u       /* B_COUNTERS byte offsets of big steps: seam ceil(M/4) u32 (<= 1 KB) */
 #define KC_GEMM_BIG     8192u       /* GEMM epilogue blocks x slabs (<= 768 u32 per slab) */
@@ -415,7 +416,7 @@ static inline int dsv41_kernel_is_c512(int k) { return k >= K_GEMM_C512_0 && k <
 #define PL_ENG_BIGM_BLOCK     128u
 #define PL_ENG_BIGM_MIN_M     384u
 #define PL_ENG_BIGM_SPLIT_M   512u
-#define PL_ENG_BIGM_MAX_M     PL_MAX_M_BIG
+#define PL_ENG_BIGM_MAX_M     1024u   /* the kernel returns above 4 row tiles of 256; more rows run the general GEMM */
 #define PL_ENG_BIGM_N         25600u
 #define PL_ENG_BIGM_KP        6144u
 #define PL_ENG_BIGM_N_CLUST   31u
@@ -425,12 +426,21 @@ void dsv41_kernels_use_engram_bigm(int on);
 int  dsv41_engram_bigm_enabled(void);
 static inline int dsv41_kernel_is_engram_bigm(int k) { return k >= K_GEMM_ENG_128 && k < K_GEMM_ENG_END; }
 /* opt-in (DSV41_GEMM_WOB_128X160=1, needs DSV41_GEMM_PLANE=1, PL_FUSE_EPI and cluster packets):
- * W_WO_B (5120 x 2048, EPI_PUSH) 128x160 K=256 c4x2 cluster TDM GEMM for M 513..1024 (256 WGs, cl=8). */
+ * W_WO_B (5120 x 2048, EPI_PUSH) 128x160 K=256 c4x2 cluster TDM GEMM for M 513..PL_MAX_M_BIG (cl=8: 32 column tiles of
+ * 160, 512 rows and four K blocks a cluster). The kernel of M <= 1024 writes nothing above that, so the 2,048-row build loads the
+ * _4k image: the same code with the row limit 4096. */
 #define PL_WOB_128X160_MIN_M   513u
 #define PL_WOB_128X160_MAX_M   PL_MAX_M_BIG
 #define PL_WOB_128X160_BLOCK   128u
 #define PL_WOB_128X160_CLUSTER 8u
-#define PL_WOB_128X160_WGS     256u
+#define PL_WOB_128X160_WGS(M)  (128u * (((M) + 511u) / 512u))   /* 256 at 513..1024, 512 at 1537..2048 */
+#if PL_MAX_M_BIG > 1024
+#define PL_WOB_128X160_BLOB    "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2_4k.bin"
+#define PL_WOB_128X160_FNV     UINT64_C(0x2e196aa720081a3e)
+#else
+#define PL_WOB_128X160_BLOB    "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin"
+#define PL_WOB_128X160_FNV     UINT64_C(0xbede0052d1d3b46a)
+#endif
 #define PL_WOB_128X160_LDS     311616u
 void dsv41_kernels_use_wob_128x160(int on);
 int  dsv41_wob_128x160_enabled(void);

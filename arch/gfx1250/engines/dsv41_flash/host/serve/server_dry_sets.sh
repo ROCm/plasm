@@ -5,7 +5,7 @@
 cd "$(dirname "$0")"; B="$1"; LUT="$2"; shift 2; T=server_dry_sets.txt; M=${MODEL:-/mnt/data/models/DeepSeek-V4.1-Flash}; fail=0; n=0; mkdir -p p2
 expand() { local w o=; for w in $1; do case $w in @*) o="$o $(expand "$(sed -n "s/^${w#@}|\\(DSV41\\|@\\)/\\1/p" $T)")";; *) o="$o $w";; esac; done; echo "$o"; }
 while IFS="|" read -r name bin reqs run plen gen extra vars; do
-    case $bin in dry) x=./dsv41_server_dry;; p2) x=./dsv41_server_dry_p2;; *) continue;; esac
+    case $bin in dry) x=./dsv41_server_dry;; p2) x=./dsv41_server_dry_p2;; r2k) x=./dsv41_server_dry_r2k;; *) continue;; esac
     [ $# = 0 ] || case " $* " in *" $name "*) ;; *) continue;; esac
     env=$(expand "$vars"); L=p2/server_dry_sets_$name.log; P=$((${PORT_BASE:-18700} + n % 90)); n=$((n + 1)); ctx=4096; case $extra in *--ctx*) ctx=;; esac
     env DSV41_INDEX_CHECK=1 $env $x --model $M --lut "$LUT" --blobs "$B" ${ctx:+--ctx $ctx} --max-reqs $reqs $([ $run = $reqs ] || echo --max-running $run) --pages 200000 --port $P --flags 63 $extra > $L 2>&1 < /dev/null & PID=$!

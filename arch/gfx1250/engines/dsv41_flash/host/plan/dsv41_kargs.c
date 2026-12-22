@@ -624,7 +624,7 @@ int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41
                 if (l->wt != W_WO_B || l->g_g != 1u || l->g_n != DIM || l->g_kp != 2048u ||
                     l->g_ks != 1 || l->g_flags || l->epi != 1u || l->lamport_slot >= PL_LAMPORT_SLOTS ||
                     l->M < PL_WOB_128X160_MIN_M || l->M > PL_WOB_128X160_MAX_M ||
-                    l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS) {
+                    l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS(l->M)) {
                     *why = "wob_128x160 unsupported launch geometry"; return -1;
                 }
             }

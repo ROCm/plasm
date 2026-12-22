@@ -18,11 +18,14 @@
 #endif
 
 #ifdef DSV41_P2
-// Keep 0..767 for small steps, 768..8959 for big target heads.
+// Keep 0..767 for small steps, then [2,4,DSV41_XCHG_TARGET] for big target heads.
 // Allocate a separate [2,4,192] region for each draft column.
+#ifndef DSV41_XCHG_TARGET
+#define DSV41_XCHG_TARGET 1024u
+#endif
 static inline U phase_slot(const Dsv41TopExchange &p,U rank,U row){
-    U base=p.column?8960u+(p.column-1)*8*192:768u;
-    U stride=p.column?192u:1024u;
+    U base=p.column?768u+8*DSV41_XCHG_TARGET+(p.column-1)*8*192:768u;
+    U stride=p.column?192u:DSV41_XCHG_TARGET;
     return base+(4*p.parity+rank)*stride+row;
 }
 #endif

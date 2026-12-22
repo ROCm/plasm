@@ -295,7 +295,7 @@ size_t dsv41_model_calc_idx_score_bytes(uint32_t max_m,
                                         uint32_t *out_words) {
     if (out_words) *out_words = 0;
     if (max_m == 0 || max_ctx == 0) return 0;
-    if (max_m > 1024u) max_m = 1024u;
+    if (max_m > PL_MAX_M_BIG) max_m = PL_MAX_M_BIG;
     if (max_ctx > DSV41_MAX_POS) max_ctx = DSV41_MAX_POS;
 
     uint64_t total_words = 0;
@@ -1766,8 +1766,8 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
         set_err(err_buf, err_cap, "ep_experts needs tile_moe_gu and tile_moe_dn");
         return -EINVAL;
     }
-    if (cfg->max_m > 1024u) {
-        set_err(err_buf, err_cap, "cfg.max_m=%u exceeds 1024", cfg->max_m);
+    if (cfg->max_m > PL_MAX_M_BIG) {
+        set_err(err_buf, err_cap, "cfg.max_m=%u exceeds %u", cfg->max_m, (unsigned)PL_MAX_M_BIG);
         return -EINVAL;
     }
     if (cfg->max_ctx > 1048576u) {

@@ -681,7 +681,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         dsv41_kernels_use_wob_128x160(1);
-        fprintf(stderr, "server: W_WO_B M %u..%u runs k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (256 WGs, cl=8, PUSH)\n",
+        fprintf(stderr, "server: W_WO_B M %u..%u runs " PL_WOB_128X160_BLOB " (cl=8, PUSH)\n",
                 (unsigned)PL_WOB_128X160_MIN_M, (unsigned)PL_WOB_128X160_MAX_M);
     }
     const char *wqb_env = getenv("DSV41_WQB_IN");

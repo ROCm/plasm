@@ -80,7 +80,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_HEAD16]    = {256, 8192, 32, 16, "k_dsv41_top_head.bin"},
     [K_TOP_EXCHANGE] = {256, 0, 72, PL_MAX_M, "k_dsv41_top_exchange.bin"},
     [K_TAP]       = {256,0,32,96,"k_dsv41_draft_tap.bin"},
-    [K_ADVANCE]   = {256,64,112,DSV41_DRAFT_VERIFY_M,"k_dsv41_advance.bin"},   /* M = verify rows */
+    [K_ADVANCE]   = {256,64,112,DSV41_DRAFT_VERIFY_M < 1024 ? DSV41_DRAFT_VERIFY_M : 1024,"k_dsv41_advance.bin"},   /* M = verify rows */
     [K_DNORM]     = {256,32,40,96,"k_dsv41_draft_norm.bin"},
     [K_DKV]       = {256,32,96,96,"k_dsv41_draft_kv.bin"},
     [K_BASE16]    = {256,8192,32,16,"k_dsv41_head.bin"},
@@ -472,6 +472,8 @@ static uint32_t big_max_m(const Dsv41Launch *l) {
     case K_MARKOV:
     case K_CONFIDENCE:   return 192;
     case K_BASE:         return 5 * 192;
+    case K_ADVANCE:      return 1024;                /* verify rows */
+    case K_ROUTER:       return PL_MAX_M_BIG < 2048 ? PL_MAX_M_BIG : 2048;   /* router v3 */
     case K_EMBED:        return l->n_rd && l->rd[0] == B_DNEXT ? 5 * 192 : PL_MAX_M_BIG;
     case K_TOP_EXCHANGE: return l->round ? 192 : PL_MAX_M_BIG;
     default:             return PL_MAX_M_BIG;
@@ -558,8 +560,8 @@ int dsv41_arena_init(Dsv41Arena *a, uint32_t m, uint32_t max_tasks) {
     sz[B_DTBOX]=2ull*4*96*8; /* initialize once at rank setup, not per step */
     if (m > PL_MAX_M)        /* top_exchange_big: own [2][4][PL_MAX_M_BIG] u64 region after the [2][4][96] one */
         sz[B_DTBOX]+=2ull*4*PL_MAX_M_BIG*8;
-    if (DSV41_DRAFT_MAX > 16)   /* phase 2 exchange: 768 small + 8192 big target + 5 draft columns x [2][4][192] */
-        sz[B_DTBOX]=8ull*16640;
+    if (DSV41_DRAFT_MAX > 16)   /* phase 2 exchange: 768 small + 8 x 1024 big target + 5 draft columns x [2][4][192] */
+        sz[B_DTBOX]=8ull*(16640+8*(PL_MAX_M_BIG-1024));   /* _2k exchange: 8 x 2048 for the target */
     sz[B_DERR]=4;
     if (g_gemm_c8) sz[B_GEMM_PART] = (uint64_t)PL_GEMM_C8_TILES * PL_GEMM_C8_PART;
     sz[B_DCONF]=4ull*5*b;
@@ -933,7 +935,7 @@ static void attention(Ctx *c, int L) {
         consume_zero(c, emit(c, K_TO_MXFP8, M * 16, RD(B_WO_A_OUT), WR(B_WO_B_X)));
     }
     if (wob_128x160_runs(M, c->p->flags)) {
-        Dsv41Launch *wl = emit(c, K_GEMM_WOB_128X160, PL_WOB_128X160_WGS, RD(B_WO_B_X), WR(B_PARTIAL));
+        Dsv41Launch *wl = emit(c, K_GEMM_WOB_128X160, PL_WOB_128X160_WGS(M), RD(B_WO_B_X), WR(B_PARTIAL));
         if (wl) {
             wl->cluster = PL_WOB_128X160_CLUSTER;
             wl->wt = W_WO_B; wl->g_g = 1; wl->g_n = DIM; wl->g_kp = WOB_K; wl->g_ks = 1;
@@ -1369,7 +1371,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                 *why = "wob_128x160 shape, ks, epilogue or slot"; return (int)i + 1;
             }
             if (l->block != PL_WOB_128X160_BLOCK || l->lds != PL_WOB_128X160_LDS ||
-                l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS) {
+                l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS(l->M)) {
                 *why = "wob_128x160 block, LDS, cluster or grid differs from blob"; return (int)i + 1;
             }
         }

@@ -119,6 +119,31 @@ dsv41_server_dry_p2: $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/
 dsv41_server_p2: $(SRV_DEPS) ../smoke/kfd_mgpu.o p2/host_objs.o
 	$(CC) $(SRV_FLAGS) $(P2) -o $@ $(SRV_SRC) ../smoke/kfd_mgpu.o dsv41_weights.o p2/host_objs.o \
 	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
+# Steps of 2,048 rows: the wide build with every row limit of the host path at 2,048 (dsv41_rows.h). Two kernels have their
+# own images here (_4k WO_B, _2k top exchange). --big-prefill above 1,024 turns it on; at 1,024 it groups steps like
+# dsv41_server_p2.
+R2K = -DDSV41_ROWS=2048 -DDSV41_DRAFT_MAX=170 -DDSV41_DRAFT_VERIFY_M=2048
+r2k/host_objs.o: $(P2_SRC) $(wildcard $(PLAN)/*.inc $(PLAN)/*.h $(FLASH_DIR)/*.h) $(ENG)/text/dsv41_text.h
+	mkdir -p r2k
+	for f in $(P2_SRC); do $(CC) $(subst $(P2),$(R2K),$(P2_FREE)) -c $$f -o r2k/$$(basename $$f .c).o || exit 1; done
+	ld -r $(addprefix r2k/,$(notdir $(P2_SRC:.c=.o))) -o $@
+dsv41_server_dry_r2k: $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o r2k/host_objs.o
+	$(CC) $(SRV_FLAGS) $(R2K) -DSV_DRY -o $@ $(SRV_SRC) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o -lstdc++ dsv41_weights.o r2k/host_objs.o \
+	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
+dsv41_server_r2k: $(SRV_DEPS) ../smoke/kfd_mgpu.o r2k/host_objs.o
+	$(CC) $(SRV_FLAGS) $(R2K) -o $@ $(SRV_SRC) ../smoke/kfd_mgpu.o dsv41_weights.o r2k/host_objs.o \
+	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
+r2k/test_rows2k: $(PLAN)/test_rows2k.c r2k/host_objs.o
+	$(CC) $(CFLAGS) $(R2K) -o $@ $^ -lm
+r2k/test_wide_plan: $(PLAN)/test_wide_plan.c r2k/host_objs.o
+	$(CC) $(CFLAGS) $(R2K) -o $@ $^ -lm
+r2k/test_head_wide: $(PLAN)/test_head_wide.c r2k/host_objs.o
+	$(CC) $(CFLAGS) $(R2K) -o $@ $^ -lm
+server-dry-test-r2k: dsv41_server_dry_p2 dsv41_server_dry_r2k r2k/test_rows2k r2k/test_wide_plan r2k/test_head_wide
+	./r2k/test_head_wide
+	./r2k/test_rows2k
+	./r2k/test_wide_plan
+	bash ./server_dry_r2k.sh $(DRY_BLOBS) $(LUT)
 # mutants for server_dry_c512.sh: mid-prefill groups back at 16 runs, decode back at 96 rows, fused shared expert
 # kept when the draft layers exceed its 96 rows
 p2/dsv41_serve_mut16.c: dsv41_serve.c
@@ -162,7 +187,7 @@ server-dry-test-ride: dsv41_server_dry_p2 p2/test_head_wide p2/dry_p2_ride170
 	! BIN=./p2/dry_p2_ride170 TAG=_mut RIDES=1 CFGS="260 0 20 900 1024" bash ./server_dry_ride.sh $(DRY_BLOBS) $(LUT) > p2/ride170_run.log 2>&1
 	grep -qE "step failed: (DSpark append|text prepare|plan)" p2/ride170_run.log && echo "mutant mixed step at the batch limit: caught PASS"
 # every opt-in switch alone and the switch sets of 1, 16, 64 and 512 clients, exact streams (PORT_BASE: first of 90 ports)
-server-dry-test-sets: dsv41_server_dry dsv41_server_dry_p2
+server-dry-test-sets: dsv41_server_dry dsv41_server_dry_p2 dsv41_server_dry_r2k
 	bash ./server_dry_sets.sh $(DRY_BLOBS) $(LUT)
 server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16 p2/dry_p2_cap96 p2/dry_p2_fuse
 	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)

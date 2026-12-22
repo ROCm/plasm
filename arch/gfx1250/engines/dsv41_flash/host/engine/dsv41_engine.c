@@ -333,6 +333,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                      push ? "_push" : "",
                      tile ? "_tile" : plane ? "_plane" : "");
         } else snprintf(name, sizeof name, "%s", ki->blob);
+        if (PL_MAX_M_BIG > 1024 && k == K_TOP_EXCHANGE && big) snprintf(name, sizeof name, "k_dsv41_top_exchange_2k.bin");   /* 2,048-row mailbox */
+        if (k == K_GEMM_WOB_128X160) snprintf(name, sizeof name, "%s", PL_WOB_128X160_BLOB);
         Dsv41EngineKernel *ek = private_rt ? &e->router_fast_private : rt_kt == 64 ? &e->router_kt64 : rt_kt == 128 ? &e->router_kt128 : big ? &e->kern_big[k] : tg1 ? &e->kern_tg1[k] : tg2 ? &e->kern_tg2[k] : kv4 ? &e->kern_kv4[k] : tg16 ? &e->kern_tg16[k] : tg8 ? &e->kern_tg8[k] : tg4c ? &e->kern_tg4c[k] : tg8w ? &e->kern_tg8w : tg16w ? &e->kern_tg16w : dn_deep ? &e->kern_dn_deep : &e->kern[k];
         uint8_t *b = NULL;
         size_t n = 0;
@@ -373,7 +375,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             return -2;
         }
         if (!b && k == K_GEMM_WOB_128X160) {
-            *why = "missing k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (DSV41_GEMM_WOB_128X160)";
+            *why = "missing " PL_WOB_128X160_BLOB " (DSV41_GEMM_WOB_128X160)";
             return -2;
         }
         if (!b && dsv41_kernel_is_tdm(k)) {   /* even with missing blobs allowed: the table names only enabled rows */
@@ -588,7 +590,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_GEMM_WOB_128X160) {
             uint64_t tag = UINT64_C(14695981039346656037);
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
-            if (n != 19852u || tag != UINT64_C(0xbede0052d1d3b46a)) {
+            if (n != 19852u || tag != PL_WOB_128X160_FNV) {
                 free(b); *why = "wrong wob_128x160 image"; return -2;
             }
         }

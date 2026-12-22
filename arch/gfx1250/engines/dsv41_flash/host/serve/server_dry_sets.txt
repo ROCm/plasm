@@ -36,3 +36,5 @@ c64-19|p2|19|19|300|600|--big-prefill 1024 --host-threads 1 --par-enqueue 1|@c64
 c64-32|p2|64|32|900|600|--big-prefill 1024 --host-threads 1 --par-enqueue 1|@c64 DSV41_WIDE_DECODE=32
 c64-64|p2|64|64|900|1200|--big-prefill 1024 --host-threads 1 --par-enqueue 1|@c64 DSV41_WIDE_DECODE=64
 c512-170|p2|200|170|300|1200|--big-prefill 1024 --host-threads 1 --par-enqueue 1|@c64 DSV41_WIDE_DECODE=170
+none-2k|r2k|64|64|900|600|--big-prefill 2048|DSV41_WIDE_DECODE=64
+c512-170-2k|r2k|200|170|900|400|--big-prefill 2048 --host-threads 1 --par-enqueue 1|@c64 DSV41_WIDE_DECODE=170
