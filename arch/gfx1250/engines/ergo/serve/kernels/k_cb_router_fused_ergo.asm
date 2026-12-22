@@ -78,11 +78,8 @@ bits 64
 %macro PKADD 3                              ; v_pk_add_f32 on VGPR pairs
     dd (0xCC294000 | (%1)), (0x1A000000 | ((256 + (%3)) << 9) | (256 + (%2)))
 %endmacro
-%macro VMAX_U64 3
-    G1250_ENC_VOP3 0x319, %1, R_VSRC(%2), R_VSRC(%3), R_IMM(0), 0, 0
-%endmacro
-%macro VMIN_U64 3
-    G1250_ENC_VOP3 0x318, %1, R_VSRC(%2), R_VSRC(%3), R_IMM(0), 0, 0
+%macro VGT_U64 3                            ; sdst = pair a > pair b
+    G1250_ENC_VOP3 0x05c, %1, R_VSRC(%2), R_VSRC(%3), R_IMM(0), 0, 0
 %endmacro
 %macro VMAX3_U32 4
     G1250_ENC_VOP3 0x21e, %1, R_VSRC(%2), R_VSRC(%3), R_VSRC(%4), 0, 0
@@ -103,12 +100,27 @@ bits 64
     R4_S_ADD_CO_U32      %1, %2, %3
     R4_S_ADD_CO_CI_U32   (%1 + 1), (%2 + 1), R_IMM(0)
 %endmacro
-%macro CE 2                                 ; larger key to slot %1 (KT is the free pair)
-    VMAX_U64 KT, K%1, K%2
-    VMIN_U64 K%2, K%1, K%2
+; one layer of compare-exchanges on the pairs K0..K7: CEL a, b, ... puts the larger key of each two
+; slots in the first. KT0..KT3 are free pairs. (v_max_u64 / v_min_u64 take 32 cycles, this about 7.)
+%macro CEL 2-8
+    %assign _c 0
+    %rep %0 / 2
+    VGT_U64 (76 + _c), K%2, K%1
+    %rotate 2
+    %assign _c _c + 1
+    %endrep
+    %assign _c 0
+    %rep %0 / 2
+    G1250_V_CNDMASK_B32_E64 KT%[_c], R_VSRC(K%1), R_VSRC(K%2), (76 + _c)
+    G1250_V_CNDMASK_B32_E64 (KT%[_c] + 1), R_VSRC(K%1 + 1), R_VSRC(K%2 + 1), (76 + _c)
+    G1250_V_CNDMASK_B32_E64 K%2, R_VSRC(K%2), R_VSRC(K%1), (76 + _c)
+    G1250_V_CNDMASK_B32_E64 (K%2 + 1), R_VSRC(K%2 + 1), R_VSRC(K%1 + 1), (76 + _c)
     %assign _t K%1
-    %assign K%1 KT
-    %assign KT _t
+    %assign K%1 KT%[_c]
+    %assign KT%[_c] _t
+    %rotate 2
+    %assign _c _c + 1
+    %endrep
 %endmacro
 
     G1250_KERNEL_DESC_FULL LDS_BYTES, 0, 128, (0xE00F0000 | ((512 - 1) / 16)), 0x84, (PREF_UNITS << 4), 0x0408, 0
@@ -417,27 +429,18 @@ _code:
     %assign K%[_j] (40 + 2 * _j)
     %assign _j _j + 1
     %endrep
-    %assign KT 56
+    %assign _j 0
+    %rep 4
+    %assign KT%[_j] (56 + 2 * _j)
+    %assign _j _j + 1
+    %endrep
     ; each lane sorts its 8 keys (descending)
-    CE 0, 2
-    CE 1, 3
-    CE 4, 6
-    CE 5, 7
-    CE 0, 4
-    CE 1, 5
-    CE 2, 6
-    CE 3, 7
-    CE 0, 1
-    CE 2, 3
-    CE 4, 5
-    CE 6, 7
-    CE 2, 4
-    CE 3, 5
-    CE 1, 4
-    CE 3, 6
-    CE 1, 2
-    CE 3, 4
-    CE 5, 6
+    CEL 0, 2, 1, 3, 4, 6, 5, 7
+    CEL 0, 4, 1, 5, 2, 6, 3, 7
+    CEL 0, 1, 2, 3, 4, 5, 6, 7
+    CEL 2, 4, 3, 5
+    CEL 1, 4, 3, 6
+    CEL 1, 2, 3, 4, 5, 6
     ; merge with the partner lane: the 8 largest of 16, five times
     R4_S_MOV_B32_LIT     55, 0x76543210
     R4_S_MOV_B32_LIT     56, 0xFEDCBA98
@@ -456,21 +459,18 @@ _code:
     %endrep
     %assign _j 0
     %rep 8
-    VMAX_U64 K%[_j], K%[_j], (64 + 2 * (7 - _j))
+    VGT_U64 (72 + _j), (64 + 2 * (7 - _j)), K%[_j]
     %assign _j _j + 1
     %endrep
-    CE 0, 4
-    CE 1, 5
-    CE 2, 6
-    CE 3, 7
-    CE 0, 2
-    CE 1, 3
-    CE 4, 6
-    CE 5, 7
-    CE 0, 1
-    CE 2, 3
-    CE 4, 5
-    CE 6, 7
+    %assign _j 0
+    %rep 8
+    G1250_V_CNDMASK_B32_E64 K%[_j], R_VSRC(K%[_j]), R_VSRC(64 + 2 * (7 - _j)), (72 + _j)
+    G1250_V_CNDMASK_B32_E64 (K%[_j] + 1), R_VSRC(K%[_j] + 1), R_VSRC(65 + 2 * (7 - _j)), (72 + _j)
+    %assign _j _j + 1
+    %endrep
+    CEL 0, 4, 1, 5, 2, 6, 3, 7
+    CEL 0, 2, 1, 3, 4, 6, 5, 7
+    CEL 0, 1, 2, 3, 4, 5, 6, 7
     %assign _x _x >> 1
     %endrep
     ; lane 0 finishes the row: v[80 + k] = id, v[96 + k] = score
