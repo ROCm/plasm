@@ -20,8 +20,9 @@ BLOBS = ../../hc/hc_build ../gemm_build ../opus_build \
         ../../build/index ../../build/head
 SCHED_OBJS = paged_kv_w128.o radix_tree_w128.o scheduler_w128.o kv_offload_w128.o kv_host_tier_w128.o
 
-test: test_serve test_http test_http_asan test_offload conf_test/cs_cli
+test: test_serve test_http test_http_asan test_offload conf_test/cs_cli conf_test/cs_cli_wide
 	python3 -I conf_test/test_conf_sched.py conf_test/cs_cli
+	python3 -I conf_test/test_conf_sched.py conf_test/cs_cli_wide 170
 	python3 -I conf_test/fit_sts.py --selftest
 	./test_serve $(LUT) $(BLOBS)
 	./test_offload $(LUT) $(BLOBS)
@@ -117,15 +118,32 @@ dsv41_server_dry_p2: $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/
 dsv41_server_p2: $(SRV_DEPS) ../smoke/kfd_mgpu.o p2/host_objs.o
 	$(CC) $(SRV_FLAGS) $(P2) -o $@ $(SRV_SRC) ../smoke/kfd_mgpu.o dsv41_weights.o p2/host_objs.o \
 	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
-# mutant: mid-prefill groups back at 16 runs; the c512 test must see more big prefill steps
+# mutants for server_dry_c512.sh: mid-prefill groups back at 16 runs, decode back at 96 rows, fused shared expert
+# kept when the draft layers exceed its 96 rows
 p2/dsv41_serve_mut16.c: dsv41_serve.c
 	mkdir -p p2
 	sed 's/k < s->vruns \&\& m + big/k < 16 \&\& m + big/' $< > $@
 	grep -q 'k < 16 && m + big' $@
-p2/dry_p2_mut16: $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/host_objs.o p2/dsv41_serve_mut16.c
-	$(CC) $(SRV_FLAGS) $(P2) -DSV_DRY -o $@ $(subst dsv41_serve.c,p2/dsv41_serve_mut16.c,$(SRV_SRC)) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o -lstdc++ dsv41_weights.o p2/host_objs.o \
+p2/dsv41_serve_cap96.c: dsv41_serve.c
+	mkdir -p p2
+	sed 's/^    sched_decode_cap = .*/    sched_decode_cap = SV_BUDGET;/' $< > $@
+	grep -q 'sched_decode_cap = SV_BUDGET;' $@
+p2/dsv41_engine_fuse.c: $(ENG)/dsv41_engine.c
+	mkdir -p p2
+	sed 's/const int over = .*/const int over = M > PL_MAX_M;/' $< > $@
+	grep -q 'over = M > PL_MAX_M;' $@
+P2_MUT = $(CC) $(SRV_FLAGS) $(P2) -DSV_DRY -o $@ $(1) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o -lstdc++ dsv41_weights.o p2/host_objs.o \
 	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
-server-dry-test-p2: dsv41_server_dry_p2
+p2/dry_p2_mut16 p2/dry_p2_cap96: p2/dry_p2_%: p2/dsv41_serve_%.c $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/host_objs.o
+	$(call P2_MUT,$(subst dsv41_serve.c,$<,$(SRV_SRC)))
+p2/dry_p2_fuse: p2/dsv41_engine_fuse.c $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/host_objs.o
+	$(call P2_MUT,$(subst $(ENG)/dsv41_engine.c,$<,$(SRV_SRC)))
+conf_test/cs_cli_wide: conf_test/cs_cli.c dsv41_conf_sched.h
+	$(CC) -O2 -Wall -Wextra -Werror -DCS_MAX_R=170 -o $@ conf_test/cs_cli.c -lm
+p2/test_wide_plan: $(PLAN)/test_wide_plan.c p2/host_objs.o
+	$(CC) $(CFLAGS) $(P2) -o $@ $^ -lm
+server-dry-test-p2: dsv41_server_dry_p2 p2/test_wide_plan
+	./p2/test_wide_plan
 	bash ./server_dry_p2.sh $(DRY_BLOBS) $(LUT)
-server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16
+server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16 p2/dry_p2_cap96 p2/dry_p2_fuse
 	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)

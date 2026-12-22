@@ -14,7 +14,9 @@
 #include <stdint.h>
 
 #define CS_GAMMA 5
-#define CS_MAX_R 64
+#ifndef CS_MAX_R
+#define CS_MAX_R 64   /* most verify runs of one step; the includer raises it for wide decode */
+#endif
 #define CS_SPS_N 1025
 
 /* SPS(B) in steps/s from a weight-read model of the c16 step: a fixed part plus a cost per
@@ -35,7 +37,7 @@ static inline int cs_schedule_probs(const float *cp, uint32_t R, uint32_t base, 
     if (!R) return 0;
     const uint32_t N = R * CS_GAMMA;
     float a[CS_MAX_R * CS_GAMMA];
-    uint16_t idx[CS_MAX_R * CS_GAMMA];
+    uint16_t idx[CS_MAX_R * CS_GAMMA], tmp[CS_MAX_R * CS_GAMMA];
     for (uint32_t r = 0; r < R; ++r) {
         float run = 1.0f;
         for (uint32_t j = 0; j < CS_GAMMA; ++j) {
@@ -48,11 +50,16 @@ static inline int cs_schedule_probs(const float *cp, uint32_t R, uint32_t base, 
     }
     /* descending by survival; ties by flat index (only exact ties can differ from torch.sort) */
     for (uint32_t i = 0; i < N; ++i) idx[i] = (uint16_t)i;
-    for (uint32_t i = 1; i < N; ++i) {   /* insertion sort: N <= 320 */
-        const uint16_t v = idx[i];
-        uint32_t k = i;
-        while (k && (a[idx[k - 1]] < a[v] || (a[idx[k - 1]] == a[v] && idx[k - 1] > v))) { idx[k] = idx[k - 1]; --k; }
-        idx[k] = v;
+    /* merge sort (a strict order, so any sort gives the same result). Each run's CS_GAMMA entries start sorted:
+     * survival never rises within a run. */
+    for (uint32_t w = CS_GAMMA; w < N; w *= 2) {
+        for (uint32_t lo = 0; lo < N; lo += 2 * w) {
+            const uint32_t mid = lo + w < N ? lo + w : N, hi = lo + 2 * w < N ? lo + 2 * w : N;
+            uint32_t i = lo, j = mid;
+            for (uint32_t k = lo; k < hi; ++k)
+                tmp[k] = i < mid && (j == hi || a[idx[i]] >= a[idx[j]]) ? idx[i++] : idx[j++];
+        }
+        for (uint32_t i = 0; i < N; ++i) idx[i] = tmp[i];
     }
     const uint32_t last = sps_n - 1;
     if (base > last) base = last;

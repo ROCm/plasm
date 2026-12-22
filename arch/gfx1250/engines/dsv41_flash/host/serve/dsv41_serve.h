@@ -99,6 +99,8 @@ typedef struct Dsv41Serve {
     uint32_t  carry[SV_MAX_REQS];    /* rows a big step advanced; reported with the final row's completion */
     uint64_t  big_steps, big_rows;
     uint32_t  max_step_rows, max_step_runs;   /* largest step so far */
+    uint32_t  max_verify_rows, max_verify_runs;   /* the same for the verify runs of a step only (no prefill) */
+    uint64_t  narrow_wide_steps;              /* target rows <= SV_BUDGET but draft rows (5 per verify run) above it */
 } Dsv41Serve;
 
 /* cfg: the text config (LUT, Engram specs, plain RoPE table, rot_rows); swa_pages / slots are set here.

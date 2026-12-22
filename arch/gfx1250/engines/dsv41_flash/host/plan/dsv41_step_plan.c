@@ -77,8 +77,8 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_BASE]      = {256,24576,32,5*DSV41_DRAFT_MAX,"k_dsv41_head48.bin"},   /* M = 5 x verify runs */
     [K_MARKOV]    = {256,2048,56,DSV41_DRAFT_MAX,"k_dsv41_markov.bin"},
     [K_CONFIDENCE]= {256,32,48,DSV41_DRAFT_MAX,"k_dsv41_confidence.bin"},
-    [K_MOE_GU_SH] = {32, 2048, 160, 4096, "k_dsv41_moe_gu_w4a8_sh.bin"},    /* E2-1 v4 Dsv41MoeGuSharedArgs */
-    [K_MOE_DN_SH] = {32, 0, 208, 4096, "k_dsv41_moe_dn_w4a8_k640_sh.bin"},  /* Dsv41MoeDnSharedArgs */
+    [K_MOE_GU_SH] = {32, 2048, 160, PL_MAX_M, "k_dsv41_moe_gu_w4a8_sh.bin"},    /* E2-1 v4 Dsv41MoeGuSharedArgs */
+    [K_MOE_DN_SH] = {32, 0, 208, PL_MAX_M, "k_dsv41_moe_dn_w4a8_k640_sh.bin"},  /* Dsv41MoeDnSharedArgs */
     [K_SEED_HEAD] = {256, 8192, 48, PL_MAX_M, "k_dsv41_seed_head.bin"},     /* Dsv41SeedHead, grid 2020 */
     [K_GEMM_M32]  = {128, 9476, 216, 96, "k_dsv41_gemm_mxfp8_m32x64.bin"},
     [K_GEMM_K4]   = {256, 16384, 216, PL_GEMM_K4_WIDE_LIMIT, "k_dsv41_gemm_mxfp8_m32x32_k4.bin"},
@@ -280,6 +280,18 @@ int dsv41_launch_big(const Dsv41Launch *l) {
                          return l->M > (l->n_rd && l->rd[0] == B_DNEXT ? 80u : (unsigned)PL_MAX_M);
     case K_TOP_EXCHANGE: return l->M > PL_MAX_M || (l->round && l->M > 16);           /* draft columns: B rows */
     default:             return l->M > PL_MAX_M && dsv41_kernel_needs_big(l->kernel);
+    }
+}
+
+/* most rows of launch l's _big blob (the guards of big_build/build.sh); M is runs for markov / confidence / draft exchange */
+static uint32_t big_max_m(const Dsv41Launch *l) {
+    switch (l->kernel) {
+    case K_MARKOV:
+    case K_CONFIDENCE:   return 192;
+    case K_BASE:         return 5 * 192;
+    case K_EMBED:        return l->n_rd && l->rd[0] == B_DNEXT ? 5 * 192 : PL_MAX_M_BIG;
+    case K_TOP_EXCHANGE: return l->round ? 192 : PL_MAX_M_BIG;
+    default:             return PL_MAX_M_BIG;
     }
 }
 
@@ -874,8 +886,11 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         }
         if (l->kernel >= K_COUNT) { *why = "bad kernel id"; return (int)i + 1; }
         const Dsv41KernelInfo *k = &dsv41_kernels[l->kernel];
-        if (l->M > (dsv41_launch_big(l) ? PL_MAX_M_BIG : k->max_m)) {
+        if (l->M > (dsv41_launch_big(l) ? big_max_m(l) : k->max_m) || (l->kernel == K_ADVANCE && l->grid_wgs > 192)) {
             *why = "M above the kernel limit"; return (int)i + 1;
+        }
+        if (l->kernel == K_MOE_DN && l->epi == 3 && l->M > PL_MAX_M) {   /* push_M is 1..96 */
+            *why = "MoE DN push above its rows"; return (int)i + 1;
         }
         if (l->M > PL_MAX_M && (p->flags & PL_SEED_HEAD) && !(p->flags & PL_MID_PREFILL)) {
             *why = "big step with the seed head"; return (int)i + 1;

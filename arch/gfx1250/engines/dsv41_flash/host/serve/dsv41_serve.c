@@ -2,9 +2,13 @@
  * DSv4.1 Flash serving core. See dsv41_serve.h.
  */
 #define _POSIX_C_SOURCE 200809L
-#include "dsv41_conf_sched.h"
 #include "dsv41_serve.h"
 #include "dsv41_rows.h"   /* DSV41_DRAFT_MAX, DSV41_DRAFT_VERIFY_M */
+#if DSV41_DRAFT_MAX > 64
+#define CS_MAX_R DSV41_DRAFT_MAX   /* the confidence schedule sees every verify run of a step */
+#endif
+#include "dsv41_conf_sched.h"
+_Static_assert(CS_MAX_R >= DSV41_DRAFT_MAX, "confidence schedule below the verify runs of one step");
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,6 +87,7 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
     s->vruns = g_vruns;
     s->vrows = g_vruns <= 16 ? SV_BUDGET : 6 * g_vruns < DSV41_DRAFT_VERIFY_M ? 6 * g_vruns : DSV41_DRAFT_VERIFY_M;
     if (s->vruns > 16 && (!s->big || s->plain)) { *why = "wide decode steps need big steps and DSpark"; return -1; }
+    if (s->vruns > 16 && s->big < s->vrows) { *why = "wide decode steps need big step rows >= 6 per run"; return -1; }
     sched_decode_cap = s->big && !s->plain ? (s->vrows < s->big ? s->vrows : s->big) : 0;
     sched_mixed_budget = g_big_mixed;           /* decode rows + prefill rows of an iteration with decode */
     s->e = e; s->x = x; s->cfg = *cfg; s->eos = eos;
@@ -269,7 +274,12 @@ static int run_group(Dsv41Serve *s, const Item *it, uint32_t n, uint32_t verifie
     if (s->x->t.rows > s->max_step_rows) s->max_step_rows = s->x->t.rows;
     if (n > s->max_step_runs) s->max_step_runs = n;
     if (!verifies) s->seed_steps++;
-    else { s->verify_steps++; if (verifies<n) s->mixed_steps++; }
+    else {
+        s->verify_steps++; if (verifies<n) s->mixed_steps++;
+        if (verifies > s->max_verify_runs) s->max_verify_runs = verifies;
+        if (s->x->t.verify_rows > s->max_verify_rows) s->max_verify_rows = s->x->t.verify_rows;
+        s->narrow_wide_steps += s->x->t.rows <= SV_BUDGET && (SV_DRAFT_B - 1) * verifies > SV_BUDGET;
+    }
     for (uint32_t j = 0; j < n; ++j) {
         const uint32_t slot = it[j].slot, rows = it[j].rows, k = res[j].accepted;
         SvSchedReq *r = &s->reqs[slot];
@@ -321,7 +331,7 @@ static int run_group(Dsv41Serve *s, const Item *it, uint32_t n, uint32_t verifie
             finish_req(s, slot);
         } else {
             if (s->n_draft[slot]) set_draft_b(s, slot);
-            if (g_conf && j < verifies && cs_n < CS_MAX_R) {   /* a new 5-token draft with its confidences */
+            if (g_conf && j < verifies) {   /* cs_n < verifies <= CS_MAX_R */   /* a new 5-token draft with its confidences */
                 cs_slot[cs_n] = slot;
                 for (int q = 0; q < CS_GAMMA; ++q) cs_z[cs_n * CS_GAMMA + q] = res[j].conf[q];
                 ++cs_n;

@@ -289,7 +289,20 @@ int main(int argc, char **argv) {
             fprintf(stderr, "server: DSV41_WIDE_DECODE above 16 needs --big-prefill and DSpark decode\n");
             return 2;
         }
+        const uint32_t full = SV_DRAFT_B * wide < DSV41_DRAFT_VERIFY_M ? SV_DRAFT_B * wide : DSV41_DRAFT_VERIFY_M;
+        if (wide > 16 && big < full) {
+            fprintf(stderr, "server: DSV41_WIDE_DECODE=%u needs --big-prefill >= %u (%u rows per request); %u rows hold %u requests\n",
+                    wide, full, SV_DRAFT_B, big, big / SV_DRAFT_B);
+            return 2;
+        }
         if (wide > 16) fprintf(stderr, "server: verify steps of up to %u requests\n", wide);
+        if (wide > 16 && !sched_batch_prefill) {   /* decode goes first: what full-width decoders leave for prefill */
+            const uint32_t act = sched_max_run && sched_max_run < max_reqs ? sched_max_run : max_reqs, d = SV_DRAFT_B * (act < wide ? act : wide),
+                           dec = d < full ? d : full, tot = big_mixed && big_mixed < big ? big_mixed : big, left = tot > dec ? tot - dec : 0;
+            if (left < big / 4)
+                fprintf(stderr, "server: warning: without --batch-prefill, %u decoding requests leave %u of %u rows per iteration for prefill\n",
+                        act < wide ? act : wide, left, tot);
+        }
     }
     if (sched_batch_prefill && (!sched_max_run || sched_max_run > wide)) {
         fprintf(stderr, "server: batch or burst prefill needs --max-running 1..%u for one verify group\n", wide);
@@ -892,6 +905,9 @@ int main(int argc, char **argv) {
             sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0, (unsigned long long)hs.served,
             (unsigned long long)sv.radix_resumes);
     fprintf(stderr, "server: largest step %u rows, %u runs\n", sv.max_step_rows, sv.max_step_runs);
+    if (wide > 16)
+        fprintf(stderr, "server: largest verify %u rows, %u runs; steps with <= %u target rows and more draft rows: %llu\n",
+                sv.max_verify_rows, sv.max_verify_runs, SV_BUDGET, (unsigned long long)sv.narrow_wide_steps);
     if (conf_log) { dsv41_serve_conf_log(NULL); fclose(conf_log); }
     if (conf_sched)
         fprintf(stderr, "server: confidence schedule: %llu widths, mean %.2f verify rows (6 without), %llu lone at full width\n",

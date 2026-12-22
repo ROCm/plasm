@@ -26,8 +26,9 @@ def sps_model(n, fixed_us, expert_us):
     return (1e6 / (fixed_us + expert_us * 384 * (1 - (1 - 6 / 384) ** b))).astype(f32)
 rng = np.random.default_rng(1219)
 cases, refs = [], []
+RMAX = int(sys.argv[2]) if len(sys.argv) > 2 else 64   # CS_MAX_R of the tool
 for t in range(6000):
-    R = int(rng.integers(1, 65))
+    R = int(rng.integers(1, RMAX + 1))
     kind = t % 4
     if kind == 0: conf = rng.uniform(0, 1, (R, 5))
     elif kind == 1: conf = rng.beta(5, 1.5, (R, 5))                       # mostly confident drafts

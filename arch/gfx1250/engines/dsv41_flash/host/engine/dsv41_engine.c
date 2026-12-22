@@ -614,8 +614,10 @@ int dsv41_engine_prepare(Dsv41Engine *e, uint32_t M, const char **why) {
     const int seed = e->draft_batch && e->draft_seed_only;
     if (e->no_logits && (!seed || !(e->flags & PL_MID_PREFILL))) { *why = "invalid prefill shortcut"; return -2; }
     /* big steps (M > PL_MAX_M): routed DN mode 2 + ar_push. Mode 3 pushes all M rows serially from its 80
-     * last-arriver workgroups, slow at 1024 rows. */
-    const uint32_t f = (e->flags & ~(PL_SEED_HEAD | PL_MID_PREFILL | (M > PL_MAX_M ? PL_FUSE_MOE | PL_FUSE_SHARED : 0u))) |
+     * last-arriver workgroups, slow at 1024 rows. The fused shared expert takes <= PL_MAX_M rows, and the
+     * draft layers run 5 rows per verify run: also off when those exceed it (> 19 runs) at a small M. */
+    const int over = M > PL_MAX_M || (e->draft_batch && !seed && 5 * e->draft_batch > PL_MAX_M);
+    const uint32_t f = (e->flags & ~(PL_SEED_HEAD | PL_MID_PREFILL | (over ? PL_FUSE_MOE | PL_FUSE_SHARED : 0u))) |
         (e->no_logits ? PL_MID_PREFILL : seed ? (e->flags & PL_SEED_HEAD) : 0u);
     if (e->tmpl.flags != f || e->tmpl_rows != e->draft_rows || e->tmpl_m != M ||
         e->tmpl_batch != e->draft_batch || e->tmpl_seed != e->draft_seed_only) {
