@@ -8,9 +8,9 @@ for mode in "23" "31 --synthetic-al 3.51" "55" "55 --big-prefill 1024" "55 --big
     lone=0   # LONE: one stream alone under the confidence schedule; its verifies keep the full width
     case "$mode" in LONE:*) lone=1; mode=${mode#LONE:};; esac
     envs=""   # STAGE: staged index publish, checked against the direct expansion every step
-    case "$mode" in STAGE:*) envs="DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1"; mode=${mode#STAGE:};; esac
+    case "$mode" in STAGE:*) envs="DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_HEAD96=1"; mode=${mode#STAGE:};; esac
     # TCACHE: per-slot index tile cache; the check also compares every cached tile list with a fresh build
-    case "$mode" in TCACHE:*) envs="DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1"; mode=${mode#TCACHE:};; esac
+    case "$mode" in TCACHE:*) envs="DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1 DSV41_HEAD96=2"; mode=${mode#TCACHE:};; esac
     # SEL1: one long stream (above 16384 keys: block candidates) with the single-launch index selection
     # SPLIT: the same with the split step (part A on the queues before the index plan) and awake workers
     ctx=4096; sel1=0; split=""

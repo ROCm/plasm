@@ -104,6 +104,9 @@ Opt-in environment variables:
 - `DSV41_HEAD64=1|2|3` runs the target head and the draft base head of up to 16 rows with 64 columns per
   workgroup and a deep load window; same scores bit for bit. 1 keeps the weight layout. 2 reads a tiled copy of
   the head weights that the loader builds (331 MB more per rank). 3 is 2 with non-temporal weight loads.
+- `DSV41_HEAD96=1|2|3` runs the target head and the draft base head of 17 to 96 rows in one pass over the weights,
+  with 64 columns per workgroup; same scores bit for bit. The modes are those of `DSV41_HEAD64`, and both switches
+  share the tiled copy of the weights. 17 to 48 and 49 to 96 rows have separate images (96 and 192 KiB of LDS).
 - `DSV41_GEMM_C8=<mask>` (1 WO_A, 2 WQKV_A, 3 both; needs `DSV41_GEMM_PLANE=1`): at 2 <= M <= 16 these GEMMs split K over an
   8-workgroup hardware cluster (`k_dsv41_gemm_mxfp8_c8.bin`), with 1 MiB of partial sums in the arena.
 - `DSV41_WQB_IN=1` (needs `DSV41_GEMM_K8` bits 4 and 8): at M <= 16 `k_dsv41_wqb_in.bin` does the query and KV prep and WQ_B in one

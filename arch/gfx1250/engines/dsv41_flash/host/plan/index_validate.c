@@ -20,7 +20,7 @@ static const char *why;
 static int bind(void){
  return dsv41_kargs_build(&p,&a,&b,out,sizeof out,off,0,&nb,&why);
 }
-static int h64,dl;static unsigned h64s,dls;
+static int h64,dl;static unsigned h64s,dls;static unsigned h96s;static int h96;
 static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
  int r=n*5,max=pad?96:(seed||m>r?m:r);
  assert(!dsv41_arena_init(&a,max,dsv41_moe_tasks_bound(max)));
@@ -43,11 +43,17 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
     assert(A(k.x)==V(B_TAP_X) && A(k.xs)==V(B_TAP_X)+15360*max); break; }
    case K_EMBED:{ D(Dsv41Embed);
     assert(k.rank_mode==(unsigned)(rank+4*d)&&A(k.partial)==V(B_PARTIAL)&&A(k.ids)==V(d?B_DNEXT:B_TOKENS));break; }
-   case K_HEAD16:case K_HEAD:{ D(Dsv41TopHead);
+   case K_HEAD16:case K_HEAD:{ D(Dsv41TopHead);assert(!h96||l->M<=16);
     assert(A(k.top)==V(B_LOGIT_TOP)&&A(k.x)==V(B_XN)&&k.w==x.weights.head&&k.rank==(unsigned)rank);head++;break; }
    case K_HEAD64:{ D(Dsv41TopHead);
     assert(h64&&l->M<=16&&l->grid_wgs==505&&k.rows==l->M&&A(k.top)==V(B_LOGIT_TOP)&&A(k.x)==V(B_XN)&&k.rank==(unsigned)rank);
     assert(k.w==(h64>1?x.weights.head64:x.weights.head));head++;h64s++;break; }
+   case K_HEAD96M:case K_HEAD96:{ D(Dsv41TopHead);
+    assert(h96&&(l->kernel==K_HEAD96M?l->M>16&&l->M<=48:l->M>48&&l->M<=96)&&l->grid_wgs==505&&k.rows==l->M&&A(k.top)==V(B_LOGIT_TOP)&&A(k.x)==V(B_XN)&&k.rank==(unsigned)rank);
+    assert(k.w==(h96>1?x.weights.head64:x.weights.head));head++;h96s++;break; }
+   case K_BASE96M:case K_BASE96:{ D(Dsv41Head);
+    assert(h96&&(l->kernel==K_BASE96M?l->M>16&&l->M<=48:l->M>48&&l->M<=96)&&l->grid_wgs==505&&k.rows==l->M&&A(k.logits)==V(B_DLOGITS)&&A(k.x)==V(B_XN));
+    assert(k.w==(h96>1?x.weights.head64:x.weights.head));head++;h96s++;break; }
    case K_BASE64:{ D(Dsv41Head);
     assert(h64&&l->M<=16&&l->grid_wgs==505&&k.rows==l->M&&A(k.logits)==V(B_DLOGITS)&&A(k.x)==V(B_XN));
     assert(k.w==(h64>1?x.weights.head64:x.weights.head));head++;h64s++;break; }
@@ -113,7 +119,7 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
    case K_HC_SEAM:if(d){ D(Dsv41HcSeamArgs);
     int wt=mix==6?W_FINAL:mix%2?W_HC_FFN:W_HC_ATTN;
     assert(l->wt==wt&&A(k.norm_w)==w[L][wt].d&&L==40+(int)mix/2);mix++;}break;
-   case K_BASE16:case K_BASE:{ D(Dsv41Head);assert(A(k.logits)==V(B_DLOGITS)&&k.w==x.weights.head);head++;break;}
+   case K_BASE16:case K_BASE:{ D(Dsv41Head);assert(!h96||l->M<=16);assert(A(k.logits)==V(B_DLOGITS)&&k.w==x.weights.head);head++;break;}
    case K_MARKOV:{ D(Dsv41Markov);assert(k.step==marks++ && A(k.ids)==V(B_DNEXT)&&A(k.logits)==V(B_DLOGITS));break;}
    case K_CONFIDENCE:{ D(Dsv41Confidence);assert(A(k.scores)==V(B_DCONF));break;}
    case K_DRAFT_LOOP:{ D(Dsv41DraftLoop);
@@ -131,6 +137,7 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
 }
 int main(void){
  if(getenv("DSV41_HEAD64")){h64=atoi(getenv("DSV41_HEAD64"));assert(!dsv41_kernels_use_head64(h64)&&dsv41_kernels_use_head64(4)&&dsv41_head64_mode()==h64);}
+ if(getenv("DSV41_HEAD96")){h96=atoi(getenv("DSV41_HEAD96"));assert(!dsv41_kernels_use_head96(h96)&&dsv41_kernels_use_head96(4)&&dsv41_head96_mode()==h96);}
  if(getenv("DSV41_DRAFT_LOOP")){dl=atoi(getenv("DSV41_DRAFT_LOOP"));assert(!dsv41_kernels_use_draft_loop(dl)&&dsv41_kernels_use_draft_loop(3)&&dsv41_draft_loop_mode()==dl);}
  if(getenv("DSV41_WQB_IN")){dsv41_kernels_use_gemm_k8_mask(31);dsv41_kernels_use_wqb_in(1);}
  b.w=w;b.draft=&x;x.capacity=16384;
@@ -162,7 +169,7 @@ int main(void){
  p.n=PL_MAX_LAUNCH+1;assert(bind()&&!dsv41_kargs_bytes(&p));
  assert(!wq==!dsv41_wqb_in_enabled());
  printf("DRAFT_KARGS_OK %u plans all TP ranks, %u wqb_in launches\n",tests,wq);
- assert(!h64==!h64s&&!dl==!dls);
+ assert(!h96==!h96s&&!h64==!h64s&&!dl==!dls);
  if(dl){
   assert(!dsv41_arena_init(&a,96,dsv41_moe_tasks_bound(96)));b.rank=0;x.batch=1;
   for(int t=0;t<8;t++){   /* 0: accepted; every other case is refused */
@@ -180,6 +187,25 @@ int main(void){
  }
  if(h64>1){   /* no tiled copy: refused */
   x.weights.head64=0;dsv41_plan_step(&p,6,7);dsv41_append_draft(&p,6,1,0);b.rank=0;x.batch=1;assert(bind());
+ }
+ if(h96>1){   /* no tiled copy: refused */
+  const unsigned short *t=x.weights.head64;
+  for(int n=4;n<=16;n+=12){dsv41_plan_step(&p,6*n,7);dsv41_append_draft(&p,6*n,(unsigned)n,0);b.rank=0;x.batch=(unsigned)n;x.weights.head64=0;assert(bind());}
+  x.weights.head64=t;
+ }
+ if(h96){   /* 0: accepted; every other case is refused */
+  for(int m=42;m<=96;m+=54)for(int t=0;t<7;t++){
+   dsv41_plan_step(&p,m,7);int at=-1;for(unsigned j=0;j<p.n;j++)if(p.l[j].kernel==K_HEAD96M||p.l[j].kernel==K_HEAD96)at=(int)j;
+   assert(at>=0);Dsv41Launch*l=p.l+at;
+   if(t==1)l->grid_wgs=2020;
+   if(t==2)l->lds=24576;
+   if(t==3)l->M=m==42?16:48;
+   if(t==4)l->M=m==42?49:97;
+   if(t==5)l->kernel=m==42?K_HEAD96:K_HEAD96M;
+   if(t==6)dsv41_kernels_use_head96(0);
+   assert(!dsv41_plan_check(&p,0,&why)==!t);dsv41_kernels_use_head96(h96);
+  }
+  printf("HEAD96_PLAN_OK mode %d, %u launches\n",h96,h96s);
  }
  if(h64){
   dsv41_plan_step(&p,6,7);int at=-1;for(unsigned j=0;j<p.n;j++)if(p.l[j].kernel==K_HEAD64)at=(int)j;

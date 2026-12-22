@@ -267,6 +267,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_MOE_MONO && !dsv41_moe_mono_enabled()) continue;
         if (k == K_SELECT1 && !dsv41_select1_enabled()) continue;
         if ((k == K_HEAD64 || k == K_BASE64) && !dsv41_head64_mode()) continue;
+        if (dsv41_kernel_is_head96(k) && !dsv41_head96_mode()) continue;
         if (k == K_DRAFT_LOOP && !dsv41_draft_loop_mode()) continue;
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
         if (dsv41_kernel_is_c512(k)) {
@@ -348,6 +349,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_C8) { *why = "missing k_dsv41_gemm_mxfp8_c8.bin"; return -2; }
         if (!b && k == K_WQB_IN) { *why = "missing k_dsv41_wqb_in.bin"; return -2; }
         if (!b && (k == K_HEAD64 || k == K_BASE64)) { *why = "missing head64 blob"; return -2; }
+        if (!b && dsv41_kernel_is_head96(k)) { *why = "missing head96 blob"; return -2; }
         if (!b && k == K_DRAFT_LOOP) { *why = "missing draft_loop blob"; return -2; }
         if (!b && k == K_SELECT1) { *why = "missing k_dsv41_select1.bin"; return -2; }
         if (!b && k == K_MOE_MONO) { *why = "missing k_dsv41_moe_mono_m16_e384.bin"; return -2; }
@@ -452,6 +454,26 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
             const int v = dsv41_head64_mode() - 1 + (k == K_BASE64 ? 3 : 0);
             if (n != pin[v].n || tag != pin[v].tag) { free(b); *why = "wrong head64 image"; return -2; }
+        }
+        if (dsv41_kernel_is_head96(k)) {   /* reviewed builds of kernels/k_dsv41_head96.cpp */
+            static const struct { size_t n; uint64_t tag; } pin[12] = {
+                {9484u, UINT64_C(0x1ead3948d73e7687)},   /* top 48 rows */
+                {9484u, UINT64_C(0x4fd23fed5cde3491)},   /* top 48 tiled */
+                {9484u, UINT64_C(0xad126cc2bde933b1)},   /* top 48 tiled_nt */
+                {18088u, UINT64_C(0xc22866e66c283df1)},   /* top 96 rows */
+                {18128u, UINT64_C(0xb004a111d86bc318)},   /* top 96 tiled */
+                {18128u, UINT64_C(0x6bc914887af35258)},   /* top 96 tiled_nt */
+                {8520u, UINT64_C(0x8d9760100d4da69a)},   /* base 48 rows */
+                {8488u, UINT64_C(0x995bc2ad3b0c53ce)},   /* base 48 tiled */
+                {8488u, UINT64_C(0xd8b52fdac3b1242e)},   /* base 48 tiled_nt */
+                {16080u, UINT64_C(0x0c6a25e0498eb57d)},   /* base 96 rows */
+                {16148u, UINT64_C(0x5a3a95ad4c30447f)},   /* base 96 tiled */
+                {16148u, UINT64_C(0x31edbe0ab1c8d1ff)},   /* base 96 tiled_nt */
+            };
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            const int v = dsv41_head96_mode() - 1 + (k == K_HEAD96 ? 3 : k == K_BASE96M ? 6 : k == K_BASE96 ? 9 : 0);
+            if (n != pin[v].n || tag != pin[v].tag) { free(b); *why = "wrong head96 image"; return -2; }
         }
         if (k == K_DRAFT_LOOP) {   /* reviewed builds of kernels/k_dsv41_draft_loop.cpp: mode 1, mode 2 */
             const int direct = dsv41_draft_loop_mode() == 2;

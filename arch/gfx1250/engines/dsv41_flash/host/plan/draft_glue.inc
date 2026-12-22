@@ -64,6 +64,18 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
         if (!decode || 5*b>16 || !k.w) return -1;
         PACK(k,5*b,PL_HEAD64_WGS);
     }
+    case K_HEAD96M: case K_HEAD96: {
+        Dsv41TopHead k=d->target_head;
+        if (dsv41_head96_mode()>1) k.w=c->b->draft->weights.head64;
+        if (m<=16 || m>96 || (l->kernel==K_HEAD96M)!=(m<=48) || !k.w) return -1;
+        PACK(k,m,PL_HEAD96_WGS);
+    }
+    case K_BASE96M: case K_BASE96: {
+        Dsv41Head k=d->base;
+        if (dsv41_head96_mode()>1) k.w=c->b->draft->weights.head64;
+        if (!decode || 5*b<=16 || b>16 || (l->kernel==K_BASE96M)!=(5*b<=48) || !k.w) return -1;
+        PACK(k,5*b,PL_HEAD96_WGS);
+    }
     case K_SEED_HEAD: {   /* Dsv41SeedHead: the target head on the T = batch run ends */
         const Dsv41DraftInputs *in=c->b->draft;
         const unsigned t=in->batch;

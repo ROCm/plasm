@@ -61,6 +61,10 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_SELECT1]   = {PL_SEL1_BLOCK, PL_SEL1_LDS, 24, 4096, "k_dsv41_select1.bin"},   /* Dsv41Select1Args */
     [K_HEAD64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_top_head64_rows.bin"},
     [K_BASE64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_base_head64_rows.bin"},
+    [K_HEAD96M]   = {256, PL_HEAD96_LDS_MID, 32, 48, "k_dsv41_top_head96_48_rows.bin"},
+    [K_HEAD96]    = {256, PL_HEAD96_LDS, 32, 96, "k_dsv41_top_head96_96_rows.bin"},
+    [K_BASE96M]   = {256, PL_HEAD96_LDS_MID, 32, 48, "k_dsv41_base_head96_48_rows.bin"},
+    [K_BASE96]    = {256, PL_HEAD96_LDS, 32, 96, "k_dsv41_base_head96_96_rows.bin"},
     [K_DRAFT_LOOP]= {256, PL_DLOOP_LDS, 104, 16, "k_dsv41_draft_loop.bin"},   /* Dsv41DraftLoop, M = verify runs */
     [K_ATTN]      = {128, 152576, 160, 4096, "k_dsv41_attn_a8w8_h16.bin"},
     [K_ATTN_INV]  = {128, 152576, 184, 4096, "k_dsv41_attn_a8w8_h16_inv.bin"},
@@ -133,6 +137,18 @@ int dsv41_kernels_use_head64(int mode) {
     return 0;
 }
 int  dsv41_head64_mode(void) { return g_head64; }
+static int g_head96;
+int dsv41_kernels_use_head96(int mode) {
+#define H96(o, m) {"k_dsv41_" o "_head96_" m "_rows.bin", "k_dsv41_" o "_head96_" m "_tiled.bin", "k_dsv41_" o "_head96_" m "_tiled_nt.bin"}
+    static const char *const blob[4][3] = {H96("top", "48"), H96("top", "96"), H96("base", "48"), H96("base", "96")};
+#undef H96
+    static const int kernel[4] = {K_HEAD96M, K_HEAD96, K_BASE96M, K_BASE96};
+    if (mode < 0 || mode > 3) return -1;
+    g_head96 = mode;
+    for (int i = 0; i < 4; i++) dsv41_kernels[kernel[i]].blob = blob[i][mode ? mode - 1 : 0];
+    return 0;
+}
+int  dsv41_head96_mode(void) { return g_head96; }
 static int g_par;
 int dsv41_kernels_use_par(int mask) { if (mask < 0 || mask > 7) return -1; g_par = mask; return 0; }
 int  dsv41_par_mask(void) { return g_par; }
@@ -1054,8 +1070,8 @@ int dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags) {
     /* greedy head: normalized bf16 XN in, atomic max of a u64
      * (score, id) key per row into LOGIT_TOP, which must start at zero */
     const int sh = (flags & PL_SEED_HEAD) && M > 16;   /* <= 16 run ends instead of M rows */
-    const int h64 = !sh && g_head64 && M <= 16;
-    Dsv41Launch *h = emit(&c, h64 ? K_HEAD64 : sh ? K_SEED_HEAD : M <= 16 ? K_HEAD16 : K_HEAD, h64 ? PL_HEAD64_WGS : sh ? 2020u : 2020u * cdiv(M, M <= 16 ? 16 : 48),
+    const int h64 = !sh && g_head64 && M <= 16, h96 = !sh && g_head96 && M > 16 && M <= 96;
+    Dsv41Launch *h = emit(&c, h96 ? (M <= 48 ? K_HEAD96M : K_HEAD96) : h64 ? K_HEAD64 : sh ? K_SEED_HEAD : M <= 16 ? K_HEAD16 : K_HEAD, h96 ? PL_HEAD96_WGS : h64 ? PL_HEAD64_WGS : sh ? 2020u : 2020u * cdiv(M, M <= 16 ? 16 : 48),
                           RD(B_XN), WR(B_LOGIT_TOP));
     if (h) h->acc = 1;
     h = emit(&c, K_TOP_EXCHANGE, 1, RD(B_LOGIT_TOP), WR(B_TOP_IDS,B_DTBOX,B_DERR));       /* clears LOGIT_TOP */
@@ -1137,6 +1153,13 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         if ((l->kernel == K_HEAD64 || l->kernel == K_BASE64) &&
             (!g_head64 || l->block != 256u || l->lds != PL_HEAD64_LDS || l->grid_wgs != PL_HEAD64_WGS || l->cluster > 1)) {
             *why = "head64 disabled, or its block, LDS or grid differs from the blob"; return (int)i + 1;
+        }
+        if (dsv41_kernel_is_head96(l->kernel)) {
+            const int mid = l->kernel == K_HEAD96M || l->kernel == K_BASE96M;
+            if (!g_head96 || l->block != 256u || l->lds != (mid ? PL_HEAD96_LDS_MID : PL_HEAD96_LDS) || l->grid_wgs != PL_HEAD96_WGS ||
+                l->cluster > 1 || l->M <= (mid ? 16u : 48u) || l->M > (mid ? 48u : 96u)) {
+                *why = "head96 disabled, or its rows, block, LDS or grid differ from the blob"; return (int)i + 1;
+            }
         }
         if (l->kernel == K_DRAFT_LOOP) {
             if (!g_draft_loop || i + 1 != p->n) { *why = "draft loop disabled or not the last launch"; return (int)i + 1; }

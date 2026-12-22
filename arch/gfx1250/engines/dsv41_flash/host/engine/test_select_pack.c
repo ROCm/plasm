@@ -68,6 +68,36 @@ static void check_loop(int mode, int image_ok, const char *failure) {
     dsv41_kernels_use_draft_loop(0);
 }
 
+/* 96-row images: loaded only with their switch, and only the reviewed ones */
+static void check96(int first, int count, const char *failure) {
+    static Dsv41Engine e;
+    memset(&e, 0, sizeof e);
+    e.n_rank = e.n_gpu = EN_RANKS;
+    e.code_copies = 1;
+    assert(!dsv41_engine_use_select_pack("0"));
+    const char *why = "";
+    const int rc = load_kernels(&e, dirs, &why);
+    if (failure ? rc != -2 || strcmp(why, failure) : rc) { fprintf(stderr, "check96: rc %d why %s want %s\n", rc, why, failure ? failure : "ok"); abort(); }
+    for (int k = first; k < first + count; ++k) {
+        if (!failure) assert(e.kern[k].code[0]);
+        for (int r = 0; r < EN_RANKS; ++r) free(e.kern[k].code[r]);
+    }
+    for (int r = 0; r < EN_RANKS; ++r) free(e.kern[K_SELECT].code[r]);
+}
+static void image96(const char *dir, const char *from, const char *name, int first, int count, const char *wrong, const char *missing) {
+    char src[400], dst[400];
+    size_t n;
+    snprintf(src, sizeof src, "../../build/%s/%s", from, name);
+    snprintf(dst, sizeof dst, "%s/%s", dir, name);
+    uint8_t *v = slurp(src, &n);
+    assert(v && n > 256);
+    v[n / 2] ^= 1; put(dst, v, n); check96(first, count, wrong); v[n / 2] ^= 1;
+    put(dst, v, n - 4); check96(first, count, wrong);
+    assert(!unlink(dst)); check96(first, count, missing);
+    put(dst, v, n); check96(first, count, NULL);
+    free(v);
+}
+
 int main(void) {
     size_t na, nb;
     uint8_t *a = slurp("../../build/index/k_dsv41_select.bin", &na);
@@ -136,6 +166,25 @@ int main(void) {
         check_loop(mode, 0, "wrong draft_loop image");
         assert(!unlink(one));
         free(v);
+    }
+    for (int mode = 1; mode <= 3; ++mode) {
+        static const char *const op[2] = {"top", "base"}, *const rows[2] = {"48", "96"}, *const kind[3] = {"rows", "tiled", "tiled_nt"};
+        char name[4][64], path[400];
+        size_t n;
+        assert(!dsv41_kernels_use_head96(mode));
+        for (int i = 0; i < 4; ++i) {
+            snprintf(name[i], sizeof name[i], "k_dsv41_%s_head96_%s_%s.bin", op[i / 2], rows[i % 2], kind[mode - 1]);
+            snprintf(path, sizeof path, "../../build/head/%s", name[i]);
+            uint8_t *v = slurp(path, &n);
+            assert(v);
+            snprintf(path, sizeof path, "%s/%s", dir, name[i]);
+            put(path, v, n);
+            free(v);
+        }
+        for (int i = 0; i < 4; ++i) image96(dir, "head", name[i], K_HEAD96M, 4, "wrong head96 image", "missing head96 blob");
+        for (int i = 0; i < 4; ++i) { snprintf(path, sizeof path, "%s/%s", dir, name[i]); assert(!unlink(path)); }
+        assert(!dsv41_kernels_use_head96(0));
+        check96(K_HEAD96M, 0, NULL);
     }
     static Dsv41Engine z;   /* the status line's counters */
     static uint64_t sync[EN_RANKS][PL_SEL1_SYNC / 8];

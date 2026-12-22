@@ -64,6 +64,8 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_g
 	DSV41_WQB_IN=1 ./index_test
 	DSV41_WQB_IN=1 ./index_validate
 	for m in 1 2 3; do DSV41_HEAD64=$$m ./index_validate || exit 1; done
+	for m in 1 2 3; do DSV41_HEAD96=$$m ./index_validate || exit 1; done
+	DSV41_HEAD64=1 DSV41_HEAD96=3 ./index_validate
 	for m in 1 2; do DSV41_DRAFT_LOOP=$$m ./index_validate || exit 1; done
 	./index_resume_test
 

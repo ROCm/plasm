@@ -65,6 +65,10 @@ typedef enum {
     K_HEAD64,         /* k_dsv41_top_head64_*: K_HEAD16 with 64 columns per workgroup (DSV41_HEAD64) */
     K_BASE64,         /* k_dsv41_base_head64_*: K_BASE16 the same way */
     K_DRAFT_LOOP,     /* k_dsv41_draft_loop*: the five K_MARKOV + K_TOP_EXCHANGE rounds and K_CONFIDENCE in one launch */
+    K_HEAD96M,        /* k_dsv41_top_head96_48_*: K_HEAD in one weight pass, 17..48 rows (DSV41_HEAD96) */
+    K_HEAD96,         /* k_dsv41_top_head96_96_*: 49..96 rows */
+    K_BASE96M,        /* k_dsv41_base_head96_48_*: K_BASE the same way */
+    K_BASE96,         /* k_dsv41_base_head96_96_* */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -252,6 +256,13 @@ int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags);
 #define PL_HEAD64_LDS 32768u
 int  dsv41_kernels_use_head64(int mode);   /* 0..3, else -1 */
 int  dsv41_head64_mode(void);
+/* opt-in (DSV41_HEAD96): heads of 17..96 rows run K_HEAD96M / K_HEAD96 and K_BASE96M / K_BASE96. Same modes and weights as head64. */
+#define PL_HEAD96_WGS 505u
+#define PL_HEAD96_LDS_MID 98304u
+#define PL_HEAD96_LDS 196608u
+int  dsv41_kernels_use_head96(int mode);   /* 0..3, else -1 */
+int  dsv41_head96_mode(void);
+static inline int dsv41_kernel_is_head96(int k) { return k == K_HEAD96M || k == K_HEAD96 || k == K_BASE96M || k == K_BASE96; }
 /* opt-in (DSV41_DRAFT_LOOP): verify steps of up to 16 runs end with K_DRAFT_LOOP. mode 1: one group reads the peers'
  * keys and wakes the others; 2: every group reads them. The groups wait for each other and for the other ranks: the
  * launch needs its queue barrier and four GPUs. Set before dsv41_arena_init. */

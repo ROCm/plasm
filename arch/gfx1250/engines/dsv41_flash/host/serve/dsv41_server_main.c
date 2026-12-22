@@ -733,6 +733,12 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_head64(*h64 - '0');
         fprintf(stderr, "server: heads of up to 16 rows run %s and %s\n", dsv41_kernels[K_HEAD64].blob, dsv41_kernels[K_BASE64].blob);
     }
+    const char *h96 = getenv("DSV41_HEAD96");
+    if (h96 && strcmp(h96, "0")) {
+        if (strcmp(h96, "1") && strcmp(h96, "2") && strcmp(h96, "3")) { fprintf(stderr, "server: DSV41_HEAD96=%s: want 0, 1, 2 or 3\n", h96); return 2; }
+        dsv41_kernels_use_head96(*h96 - '0');
+        fprintf(stderr, "server: heads of 17 to 96 rows run in one pass, %s and %s\n", dsv41_kernels[K_HEAD96].blob, dsv41_kernels[K_BASE96].blob);
+    }
     const char *dloop = getenv("DSV41_DRAFT_LOOP");
     if (dloop && strcmp(dloop, "0")) {
         if (strcmp(dloop, "1") && strcmp(dloop, "2")) { fprintf(stderr, "server: DSV41_DRAFT_LOOP=%s: want 0, 1 or 2\n", dloop); return 2; }
@@ -927,7 +933,7 @@ int main(int argc, char **argv) {
     lc.model_dir = model_dir; lc.max_m = big ? big : PL_MAX_M; lc.max_ctx = max_pos;   /* <= 2^20 (ctx limit above) */
     lc.skip_fused_shared_fp8 = !(flags & PL_FUSE_SHARED);
     lc.tile_moe_gu = gu_tile_on;
-    lc.tile_head = dsv41_head64_mode() > 1;
+    lc.tile_head = dsv41_head64_mode() > 1 || dsv41_head96_mode() > 1;
     lc.tile_moe_dn = dn_tile_on;
     lc.plane_gemm = plane_on;
     lc.ws_n32k4 = dsv41_gemm_tdm_mask();

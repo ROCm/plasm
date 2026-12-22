@@ -39,7 +39,9 @@ $(BUILD)/dsv41_draft_bind.o: dsv41_draft_bind.c dsv41_draft_bind.h dsv41_draft.h
 $(BUILD)/dsv41_advance.o: dsv41_advance.c dsv41_advance.h dsv41_head.h | $(BUILD)
 	$(CC) $(DRAFT_CFLAGS) -c $< -o $@
 .PHONY: draft-bind-check
-head-check: head64-check
+head-check: head64-check head96-check
+head96-check:
+	python3 -B $(TESTS)/test_head96_cpu.py
 head64-check:
 	python3 -B $(TESTS)/test_head64_cpu.py
 
@@ -89,6 +91,13 @@ HEAD64 := $(foreach o,top base,$(foreach v,rows tiled tiled_nt,k_dsv41_$(o)_head
 head64: $(foreach k,$(HEAD64),$(BUILD)/$(k).bin)
 $(foreach k,$(HEAD64),$(BUILD)/$(k).s): kernels/k_dsv41_head64.cpp dsv41_head64.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
 	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) $(if $(findstring _top_,$@),-DDS_GREEDY) $(if $(findstring _tiled,$@),-DDS_TILED) $(if $(findstring _nt,$@),-DDS_NT) -S $< -o $@
+
+# One-pass LM head for 17..48 and 49..96 rows (opt-in, checked by the engine).
+HEAD96 := $(foreach m,48 96,$(foreach o,top base,$(foreach v,rows tiled tiled_nt,k_dsv41_$(o)_head96_$(m)_$(v))))
+.PHONY: head96
+head96: $(foreach k,$(HEAD96),$(BUILD)/$(k).bin)
+$(foreach k,$(HEAD96),$(BUILD)/$(k).s): kernels/k_dsv41_head96.cpp dsv41_head96.h dsv41_head64.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) -DDS_RT=$(if $(findstring _48_,$@),3,6) $(if $(findstring _top_,$@),-DDS_GREEDY) $(if $(findstring _tiled,$@),-DDS_TILED) $(if $(findstring _nt,$@),-DDS_NT) -S $< -o $@
 
 # Optional seed-only LM head. The standard head targets are unchanged.
 .PHONY: seed-head
