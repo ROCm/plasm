@@ -64,7 +64,7 @@ Opt-in environment variables:
 - `DSV41_MOE_GU_MID=1`: the 8-wave GU kernel for 17 to 96 rows. It needs `DSV41_MOE_GU_TILE=1` and `DSV41_MOE_GU_SH_K4=1`.
 - `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).
 - `DSV41_MONO_MOE=1`: the MoE of each target layer (BF16 router, routed and shared experts, push) in one launch of
-  `k_dsv41_moe_mono_m16_e384.bin`, for M = 1, 2, 5, 6, 7, 12 and 16, the row counts the kernel was checked at. All other M and the
+  `k_dsv41_moe_mono_m16_e384.bin`, for M = 1, 2, 3, 4, 5, 6, 7, 12 and 16, the row counts the kernel was checked at. All other M and the
   draft layers keep the separate launches, so `DSV41_MOE_GU_BN96`, `DSV41_MOE_GU_MID` and `DSV41_MOE_DN_DEEP` still apply there.
   It is independent of `DSV41_WQB_IN` (attention). It needs `PL_FUSE_MOE` and `PL_FUSE_SHARED` in `--flags`, `DSV41_MOE_GU_TILE=1`,
   `DSV41_MOE_DN_TILE=1`, `DSV41_ROUTER_FAST=1` and `DSV41_SEAM_PUSH=1`, and `DSV41_PAIR_OVERLAP` off. Any value but 0 or 1 stops the

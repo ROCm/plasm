@@ -625,7 +625,7 @@ int main(int argc, char **argv) {
             fill_bind(&em, dummy);
             static const uint32_t ms[] = {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15, 16, 17, 42, 96};
             for (unsigned i = 0; i < sizeof ms / sizeof *ms; ++i) {
-                const uint32_t n0 = fake_n, M = ms[i], on = M == 1 || M == 2 || M == 5 || M == 6 || M == 7 || M == 12 || M == 16;
+                const uint32_t n0 = fake_n, M = ms[i], on = M == 1 || M == 2 || M == 3 || M == 4 || M == 5 || M == 6 || M == 7 || M == 12 || M == 16;
                 uint32_t nm = 0, sep = 0;
                 step_and_check(&em, M, 0, 0, 0, 0, 9999);
                 for (uint32_t q = n0; q < fake_n; ++q) {

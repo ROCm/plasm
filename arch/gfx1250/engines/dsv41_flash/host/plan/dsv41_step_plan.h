@@ -229,7 +229,7 @@ int  dsv41_launch_gu_mid(const Dsv41Launch *l);
  * 16 x K128 tile layout. The workgroups wait for each other, so the launch needs its queue barrier.
  * B_LAMPORT_ERR moves onto the error word of B_MOE_SYNC: one sticky word for the step, read back as before.
  * Set before dsv41_arena_init. */
-#define PL_MOE_MONO_ROWS   (1u << 1 | 1u << 2 | 1u << 5 | 1u << 6 | 1u << 7 | 1u << 12 | 1u << 16)
+#define PL_MOE_MONO_ROWS   (1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6 | 1u << 7 | 1u << 12 | 1u << 16)
 #define PL_MOE_MONO_MAX_M  16u
 #define PL_MOE_MONO_WGS    256u
 #define PL_MOE_MONO_BLOCK  256u

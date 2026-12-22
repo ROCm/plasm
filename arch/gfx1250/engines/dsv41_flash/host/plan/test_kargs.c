@@ -851,7 +851,7 @@ int main(void) {
             Dsv41WRef sw[W_COUNT]; const int L = P.l[i].layer;
             memcpy(sw, W[L], sizeof sw);
             switch (m) {
-            case 0: P.l[i].M = 4; break;
+            case 0: P.l[i].M = 8; break;
             case 1: P.l[i].M = 17; break;
             case 2: P.l[i].lamport_slot = 0xFFFF; break;
             case 3: P.l[i].wt = W_MOE_GU; break;

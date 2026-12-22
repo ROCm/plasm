@@ -712,7 +712,7 @@ int main(int argc, char **argv) {
     /* DSV41_MONO_MOE: at the checked row counts each target layer's router + GU + DN become one launch (80 launches fewer per
      * step; also the zero launch of moe_out without PL_FUSE_ZERO). Every other launch, M, flag set and the draft layers stay. */
     {
-        static const uint8_t set[33] = {[1] = 1, [2] = 1, [5] = 1, [6] = 1, [7] = 1, [12] = 1, [16] = 1};
+        static const uint8_t set[33] = {[1] = 1, [2] = 1, [3] = 1, [4] = 1, [5] = 1, [6] = 1, [7] = 1, [12] = 1, [16] = 1};
         Dsv41Arena A0, A1;
         const char *why = "";
         uint32_t n_mono = 0, n_same = 0, n_draft = 0;
@@ -763,7 +763,7 @@ int main(int argc, char **argv) {
         printf("\n");
         if (!bad) {
 #define MONO_MUT(name, edit, msg) do { dsv41_plan_step(&P, 6, F); memcpy(&Q, &P, sizeof P); i = find(&Q, K_MOE_MONO, 7); edit; ok &= expect_reject("moe_mono " name, &A1, msg); } while (0)
-            MONO_MUT("row count not checked", Q.l[i].M = 4, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+            MONO_MUT("row count not checked", Q.l[i].M = 8, "moe_mono disabled, or a row count, layer or flags it was not checked for");
             MONO_MUT("draft layer", Q.l[i].layer = 41, "moe_mono disabled, or a row count, layer or flags it was not checked for");
             MONO_MUT("without the shared flag", Q.flags = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, "moe_mono disabled, or a row count, layer or flags it was not checked for");
             MONO_MUT("wrong grid", Q.l[i].grid_wgs = 255, "moe_mono block, LDS, grid or cluster differs from blob");
