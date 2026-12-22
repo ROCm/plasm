@@ -43,7 +43,10 @@ for t in $targets; do
     router_m16) one router_m16 dsv41_router.cpp dsv41_router header_router_m16.txt "-DRT_MAX_M=16" _m16 ;;
     router_big) one router_big dsv41_router.cpp dsv41_router_big header_router.txt "" "" ;;
     # unified 32-row-tile router for M > 96
-    router_v3)  one router_v3 dsv41_router_v3.cpp dsv41_router_v3 header_router_v3.txt "-Ihc_src" "" ;;
+    router_v3)       one router_v3 dsv41_router_v3.cpp dsv41_router_v3 header_router_v3.txt "-Ihc_src" "" ;;
+    # fast 16x16 per-WG 8-wave in-WG split-K BF16 router for M <= 96 and M <= 16
+    router_fast)     one router_fast dsv41_router_fast.cpp dsv41_router_fast header_router_fast.txt "-Ihc_src -DRT_MAX_M=96" "" ;;
+    router_fast_m16) one router_fast_m16 dsv41_router_fast.cpp dsv41_router_fast header_router_fast_m16.txt "-Ihc_src -DRT_MAX_M=16" _m16 ;;
     *) echo "unknown target $t"; exit 1 ;;
     esac
 done

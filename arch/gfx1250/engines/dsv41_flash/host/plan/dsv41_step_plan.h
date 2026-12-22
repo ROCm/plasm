@@ -186,6 +186,15 @@ extern Dsv41KernelInfo dsv41_kernels[K_COUNT];   /* change only via the opt-in s
  * k_dsv41_moe_gu_w4a8_sh_k4.bin (block 128, LDS 12288, same kernargs and grid). Call before
  * dsv41_engine_init and before any plan is built. */
 void dsv41_kernels_use_gu_sh_k4(void);
+/* opt-in (DSV41_MOE_GU_BN96=1, requires DSV41_MOE_GU_TILE=1): K_MOE_GU_SH launches with
+ * l->M <= PL_GU_BN96_MAX_M (16) run k_dsv41_moe_gu_m16_bn96_k8.bin (block 256, LDS 98304,
+ * grid = sh * 18 + T * 6 WGs); launches with l->M > 16 preserve the K_MOE_GU_SH K4 fallback. */
+#define PL_GU_BN96_MAX_M 16u
+#define PL_GU_BN96_BLOCK 256u
+#define PL_GU_BN96_LDS   98304u
+void dsv41_kernels_use_gu_bn96(int on);
+int  dsv41_gu_bn96_enabled(void);
+int  dsv41_launch_gu_bn96(const Dsv41Launch *l);
 /* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
 #define PL_GU_BIG_BLOCK 192u
 #define PL_GU_BIG_LDS   12288u
@@ -237,6 +246,13 @@ void dsv41_kernels_use_router_big_v2(int on);
  * (ceil(M/32) * (E/32) WGs, block 256, LDS 51460). */
 #define PL_ROUTER_V3_LDS 51460u
 void dsv41_kernels_use_router_v3(int on);
+/* opt-in (DSV41_ROUTER_FAST=1): K_ROUTER (17 <= M <= 96) runs k_dsv41_router_fast.bin
+ * (ceil(M/16) * (E/16) WGs, block 256, LDS 49592, 7 u32 counters) and K_ROUTER_M16 (M <= 16)
+ * runs k_dsv41_router_fast_m16.bin ((E/16) WGs, block 256, LDS 11912, 1 u32 counter). */
+#define PL_ROUTER_FAST_LDS     49592u
+#define PL_ROUTER_FAST_M16_LDS 11912u
+void dsv41_kernels_use_router_fast(int on);
+int  dsv41_router_fast_enabled(void);
 /* row slabs of a step: 1 up to PL_MAX_M, else ceil(M / PL_SLAB) */
 static inline uint32_t dsv41_slabs(uint32_t M) { return M > PL_MAX_M ? (M + PL_SLAB - 1) / PL_SLAB : 1; }
 /* kernels whose code differs for M > PL_MAX_M: the engine runs "<blob stem>_big.bin" for them

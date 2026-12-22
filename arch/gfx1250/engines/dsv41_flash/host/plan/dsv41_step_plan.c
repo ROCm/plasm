@@ -92,10 +92,15 @@ void dsv41_kernels_use_gu_sh_k4(void) {
     dsv41_kernels[K_MOE_GU_SH].blob = "k_dsv41_moe_gu_w4a8_sh_k4.bin";
 }
 
-static int g_gu_big, g_dn_big;
+static int g_gu_big, g_dn_big, g_gu_bn96;
 void dsv41_kernels_use_gu_big(int on) { g_gu_big = on != 0; }
 void dsv41_kernels_use_dn_big(int on) { g_dn_big = on != 0; }
-static int g_gemm_big2d, g_gemm_m32, g_gemm_k4, g_gemm_m16_inreg, g_router_big_v2, g_router_v3;
+void dsv41_kernels_use_gu_bn96(int on) { g_gu_bn96 = on != 0; }
+int  dsv41_gu_bn96_enabled(void) { return g_gu_bn96; }
+int  dsv41_launch_gu_bn96(const Dsv41Launch *l) {
+    return g_gu_bn96 && l->kernel == K_MOE_GU_SH && l->M <= PL_GU_BN96_MAX_M;
+}
+static int g_gemm_big2d, g_gemm_m32, g_gemm_k4, g_gemm_m16_inreg, g_router_big_v2, g_router_v3, g_router_fast;
 void dsv41_kernels_use_gemm_big2d(int on) { g_gemm_big2d = on != 0; }
 void dsv41_kernels_use_gemm_m32(int on) { g_gemm_m32 = on ? 7 : 0; }
 void dsv41_kernels_use_gemm_m32_mask(int mask) { g_gemm_m32 = mask & 7; }
@@ -113,6 +118,8 @@ static int k8_bit(int wt) {
 int dsv41_gemm_m16_inreg_enabled(void) { return g_gemm_m16_inreg; }
 void dsv41_kernels_use_router_big_v2(int on) { g_router_big_v2 = on != 0; }
 void dsv41_kernels_use_router_v3(int on) { g_router_v3 = on != 0; }
+void dsv41_kernels_use_router_fast(int on) { g_router_fast = on != 0; }
+int dsv41_router_fast_enabled(void) { return g_router_fast; }
 
 int dsv41_kernel_needs_big(int k) {
     if (k == K_MOE_GU) return g_gu_big;
@@ -540,21 +547,31 @@ static void attention(Ctx *c, int L) {
 static int moe(Ctx *c) {
     const uint32_t M = c->M, E = c->layer>=40?128:E_ROUTED;
     const uint32_t max_tasks=c->layer>=40?draft_tasks(M):dsv41_moe_tasks_bound(M);
+    const int fast_rt   = g_router_fast && M <= PL_MAX_M;
     const int big_rt_v3 = g_router_v3 && M > PL_MAX_M;
     const int big_rt_v2 = !big_rt_v3 && g_router_big_v2 && M > PL_MAX_M;
-    const uint32_t rt_wgs = (big_rt_v3 || big_rt_v2) ? cdiv(M, 32u) * (E / 32u) : (E / 32u) * 8u * dsv41_slabs(M);
+    const uint32_t rt_wgs = fast_rt ? cdiv(M, 16u) * (E / 16u) :
+                            (big_rt_v3 || big_rt_v2) ? cdiv(M, 32u) * (E / 32u) :
+                            (E / 32u) * 8u * dsv41_slabs(M);
     Dsv41Launch *rt = emit(c, M <= 16 ? K_ROUTER_M16 : K_ROUTER, rt_wgs, RD(B_XN, B_COUNTERS),
                            WR(B_ROUTER_PART, B_TOPK_IDS, B_TOPK_W, B_TASKS));
     if (rt) {
         rt->wt = W_ROUTER;
-        if (big_rt_v3) rt->lds = PL_ROUTER_V3_LDS;
+        if (fast_rt) rt->lds = M <= 16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
+        else if (big_rt_v3) rt->lds = PL_ROUTER_V3_LDS;
         else if (big_rt_v2) rt->lds = PL_ROUTER_BIG_V2_LDS;
     }
     if (c->p->flags & PL_FUSE_SHARED) {
         /* shared expert = tasks n_tasks..n_tasks+ceil(M/16)-1 of the routed GU/DN */
-        const uint32_t t = max_tasks + dsv41_shared_tasks(M);
-        Dsv41Launch *g = emit(c, K_MOE_GU_SH, t * 18, RD(B_XQ, B_TASKS), WR(B_MOE_ACT));
-        if (g) { g->wt = W_MOE_GU; g->wt2 = W_SH8_GU; }
+        const uint32_t sh_t = dsv41_shared_tasks(M);
+        const uint32_t t = max_tasks + sh_t;
+        const int bn96 = g_gu_bn96 && M <= PL_GU_BN96_MAX_M;
+        const uint32_t gu_wgs = bn96 ? (sh_t * 18u + max_tasks * 6u) : (t * 18u);
+        Dsv41Launch *g = emit(c, K_MOE_GU_SH, gu_wgs, RD(B_XQ, B_TASKS), WR(B_MOE_ACT));
+        if (g) {
+            g->wt = W_MOE_GU; g->wt2 = W_SH8_GU;
+            if (bn96) { g->block = PL_GU_BN96_BLOCK; g->lds = PL_GU_BN96_LDS; }
+        }
         if (!(c->p->flags & PL_FUSE_ZERO)) zero(c, B_MOE_OUT, 4u * M * DIM);
         if (M > 16) {
             /* M > 16: Mode 2 atomic f32 + K_AR_PUSH avoids Mode 3 serial 1-row push (~30 us vs 289 us at M=96) */
@@ -699,13 +716,20 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             /* early-exit grids must cover every task the router can emit (+ the shared tasks), and the arena must hold them */
             const int sh = l->kernel == K_MOE_GU_SH || l->kernel == K_MOE_DN_SH;
             const uint32_t t=l->layer>=40?draft_tasks(l->M):dsv41_moe_tasks_bound(l->M);
-            const uint32_t tt = t + (sh ? dsv41_shared_tasks(l->M) : 0);
+            const uint32_t sh_t = sh ? dsv41_shared_tasks(l->M) : 0u;
+            const uint32_t tt = t + sh_t;
             const int big_gu = l->kernel == K_MOE_GU && dsv41_launch_big(l);
             const int big_dn = l->kernel == K_MOE_DN && dsv41_launch_big(l);
+            const int bn96_gu = dsv41_launch_gu_bn96(l);
             if (l->kernel == K_MOE_GU &&
                 (l->block != (big_gu ? PL_GU_BIG_BLOCK : dsv41_kernels[K_MOE_GU].block) ||
                  l->lds != (big_gu ? PL_GU_BIG_LDS : dsv41_kernels[K_MOE_GU].lds))) {
                 *why = "MoE GU block or LDS differs from blob"; return (int)i + 1;
+            }
+            if (l->kernel == K_MOE_GU_SH &&
+                (l->block != (bn96_gu ? PL_GU_BN96_BLOCK : dsv41_kernels[K_MOE_GU_SH].block) ||
+                 l->lds != (bn96_gu ? PL_GU_BN96_LDS : dsv41_kernels[K_MOE_GU_SH].lds))) {
+                *why = "MoE GU SH block or LDS differs from blob"; return (int)i + 1;
             }
             if (l->kernel == K_MOE_DN &&
                 (l->block != (big_dn ? PL_DN_BIG_BLOCK : dsv41_kernels[K_MOE_DN].block) ||
@@ -713,8 +737,14 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                  (big_dn && l->epi != 0))) {
                 *why = "MoE DN block, LDS or epi differs from blob"; return (int)i + 1;
             }
-            const uint32_t per_task = big_gu ? 3u : big_dn ? 10u : (l->kernel == K_MOE_GU || l->kernel == K_MOE_GU_SH ? 18u : 80u);
-            if (l->grid_wgs != tt * per_task) { *why = "MoE grid does not match the task bound"; return (int)i + 1; }
+            if (l->kernel == K_MOE_DN_SH &&
+                (l->block != dsv41_kernels[K_MOE_DN_SH].block ||
+                 l->lds != dsv41_kernels[K_MOE_DN_SH].lds)) {
+                *why = "MoE DN SH block or LDS differs from blob"; return (int)i + 1;
+            }
+            const uint32_t want_wgs = bn96_gu ? (sh_t * 18u + t * 6u) :
+                tt * (big_gu ? 3u : big_dn ? 10u : (l->kernel == K_MOE_GU || l->kernel == K_MOE_GU_SH ? 18u : 80u));
+            if (l->grid_wgs != want_wgs) { *why = "MoE grid does not match the task bound"; return (int)i + 1; }
             if (a && t > a->max_tasks) { *why = "MoE tasks above the arena capacity"; return (int)i + 1; }
         }
         if (l->kernel == K_GEMM_M6 && g_gemm_big2d && dsv41_launch_big(l)) {
@@ -757,6 +787,13 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             const uint32_t want_lds = g_router_v3 ? PL_ROUTER_V3_LDS : PL_ROUTER_BIG_V2_LDS;
             if (l->block != 256u || l->lds != want_lds || l->grid_wgs != cdiv(l->M, 32u) * (E / 32u)) {
                 *why = "router_big v2/v3 block, LDS or grid differs from blob"; return (int)i + 1;
+            }
+        }
+        if ((l->kernel == K_ROUTER || l->kernel == K_ROUTER_M16) && g_router_fast && !dsv41_launch_big(l)) {
+            const uint32_t E = l->layer >= 40 ? 128u : E_ROUTED;
+            const uint32_t want_lds = l->kernel == K_ROUTER_M16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
+            if (l->block != 256u || l->lds != want_lds || l->grid_wgs != cdiv(l->M, 16u) * (E / 16u)) {
+                *why = "router_fast block, LDS or grid differs from blob"; return (int)i + 1;
             }
         }
         if (l->lds > 320u * 1024u) { *why = "LDS above 320 KB"; return (int)i + 1; }

@@ -284,8 +284,8 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, r->xn, M * 10240, "xn", -1); chk(l, r->w, 384ull * 10240, "w", 4 * W_ROUTER); chk(l, r->bias, 384 * 4, "bias", 4 * W_ROUTER + 1);
         const uint64_t sl = dsv41_slabs(l->M), big = l->M > PL_MAX_M;   /* router_big: scratch + 1 + slabs counters */
         chk(l, r->part, 8 * M * 384 * 4 + (big ? (sl * 384 + M * 6) * 4 : 0), "part", -1);
-        chk(l, r->counter, 4 * (big ? 1 + sl : 1), "counter", -1);
-        counter_range(l, r->counter, 4 * (big ? 1 + sl : 4), KC_ROUTER, KC_MOE, "counter");   /* small: [0] + 3 tile counters */
+        chk(l, r->counter, 4 * (big ? 1 + sl : (dsv41_router_fast_enabled() ? 7 : 1)), "counter", -1);
+        counter_range(l, r->counter, 4 * (big ? 1 + sl : 7), KC_ROUTER, KC_MOE, "counter");   /* small: 4 legacy / 7 router_fast */
         chk(l, r->topk_ids, M * 24, "topk_ids", -1); chk(l, r->topk_w, M * 24, "topk_w", -1);
         chk(l, r->tasks, 208 * T, "tasks", -1); chk(l, r->n_tasks, 4, "n_tasks", -1);
         checks++;

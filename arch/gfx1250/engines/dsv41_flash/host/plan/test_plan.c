@@ -415,6 +415,106 @@ int main(int argc, char **argv) {
         Q.flags |= PL_SEED_HEAD;
         ok &= expect_reject("big plain step with the seed head", &B, "big step with the seed head");
     }
+    /* router_fast opt-in (M <= 96): 16x16 per-WG grid ceil(M/16)*(E/16), LDS 11912 (m16) / 49592 (m96);
+     * M > 96 falls through untouched to router_big / router_v3. */
+    {
+        Dsv41Arena B;
+        const char *why = "";
+        int bad = 0;
+        uint32_t checked = 0;
+        bad |= dsv41_arena_init(&B, PL_MAX_M_BIG, dsv41_moe_tasks_bound(PL_MAX_M_BIG)) != 0;
+        dsv41_kernels_use_router_fast(1);
+        static const uint32_t ms[] = {1, 5, 6, 12, 16, 17, 40, 77, 96, 256};
+        for (unsigned k = 0; k < sizeof ms / sizeof ms[0] && !bad; ++k) {
+            const uint32_t M = ms[k];
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
+            bad |= dsv41_plan_step(&P, M, f) != 0;
+            if (M <= PL_MAX_M && (M == 6 || M == 96)) bad |= dsv41_append_draft(&P, M, M / 6, 0) != 0;
+            bad |= dsv41_plan_check(&P, M > PL_MAX_M ? &B : &A, &why) != 0;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                if (l->kernel != K_ROUTER && l->kernel != K_ROUTER_M16) continue;
+                ++checked;
+                const uint32_t E = l->layer >= 40 ? 128u : 384u;
+                if (l->M <= PL_MAX_M) {
+                    const uint32_t want_lds = l->M <= 16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
+                    const uint32_t want_grid = ((l->M + 15u) / 16u) * (E / 16u);
+                    bad |= l->block != 256u || l->lds != want_lds || l->grid_wgs != want_grid;
+                } else {
+                    bad |= l->lds != dsv41_kernels[K_ROUTER].lds || l->grid_wgs != 12u * 8u * dsv41_slabs(l->M);
+                }
+            }
+        }
+        if (!bad) {
+            dsv41_plan_step(&P, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE);
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_ROUTER, 0)].grid_wgs = 96;
+            ok &= expect_reject("router_fast wrong grid", &A, "router_fast block, LDS or grid differs from blob");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_ROUTER, 0)].lds = dsv41_kernels[K_ROUTER].lds;
+            ok &= expect_reject("router_fast wrong LDS", &A, "router_fast block, LDS or grid differs from blob");
+        }
+        dsv41_kernels_use_router_fast(0);
+        printf("router_fast opt-in: %u router launches checked, plan_check %s -> %s\n",
+               checked, why[0] ? why : "ok", !bad && checked > 200 ? "PASS" : "FAIL");
+        ok &= !bad && checked > 200;
+    }
+    /* gu_bn96 opt-in (K_MOE_GU_SH with l->M <= 16 -> block 256, LDS 98304, grid sh*18 + T*6;
+     * l->M > 16 keeps K4 fallback block 128, LDS 12288, grid (T+sh)*18; per-launch l->M in mixed plans). */
+    {
+        const char *why = "";
+        int bad = 0;
+        uint32_t n_bn96 = 0, n_k4 = 0;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        dsv41_kernels_use_gu_sh_k4();
+        dsv41_kernels_use_gu_bn96(1);
+        static const uint32_t ms[] = {1, 5, 6, 12, 16, 17, 42, 96};
+        for (unsigned k = 0; k < sizeof ms / sizeof ms[0] && !bad; ++k) {
+            const uint32_t M = ms[k];
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+            bad |= dsv41_plan_step(&P, M, f) != 0;
+            /* Also test mixed target M > 16 + draft M <= 16 (target M=96, draft B=1 -> M=5) */
+            if (M == 6)  bad |= dsv41_append_draft(&P, 6, 1, 0) != 0;
+            if (M == 96) bad |= dsv41_append_draft_rows(&P, 96, 1, 6) != 0;
+            bad |= dsv41_plan_check(&P, &A, &why) != 0;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                if (l->kernel != K_MOE_GU_SH) continue;
+                const uint32_t sh_t = dsv41_shared_tasks(l->M);
+                const uint32_t p3 = 3u * l->M, u3 = p3 < 128u ? p3 : 128u;
+                const uint32_t t = l->layer >= 40 ? (u3 + (p3 - u3) / 16u) : dsv41_moe_tasks_bound(l->M);
+                if (l->M <= PL_GU_BN96_MAX_M) {
+                    ++n_bn96;
+                    bad |= !dsv41_launch_gu_bn96(l) || l->block != PL_GU_BN96_BLOCK || l->lds != PL_GU_BN96_LDS ||
+                           l->grid_wgs != sh_t * 18u + t * 6u;
+                } else {
+                    ++n_k4;
+                    bad |= dsv41_launch_gu_bn96(l) || l->block != 128u || l->lds != 12288u ||
+                           l->grid_wgs != (t + sh_t) * 18u;
+                }
+            }
+        }
+        if (!bad) {
+            dsv41_plan_step(&P, 6, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED);
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_GU_SH, 0)].block = 128;
+            ok &= expect_reject("gu_bn96 wrong SH block", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_GU_SH, 0)].lds = 12288;
+            ok &= expect_reject("gu_bn96 wrong SH LDS", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_GU_SH, 0)].grid_wgs = 37 * 18;
+            ok &= expect_reject("gu_bn96 wrong SH grid", &A, "MoE grid does not match the task bound");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_DN_SH, 0)].lds = 1024;
+            ok &= expect_reject("dn_sh wrong LDS", &A, "MoE DN SH block or LDS differs from blob");
+        }
+        dsv41_kernels_use_gu_bn96(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        printf("gu_bn96 opt-in: %u bn96 + %u k4-fallback launches checked, plan_check %s -> %s\n",
+               n_bn96, n_k4, why[0] ? why : "ok", !bad && n_bn96 > 200 && n_k4 > 100 ? "PASS" : "FAIL");
+        ok &= !bad && n_bn96 > 200 && n_k4 > 100;
+    }
     ok &= check_blobs(argc, argv);
     printf(ok ? "PLAN_OK\n" : "PLAN_FAIL\n");
     return ok ? 0 : 1;

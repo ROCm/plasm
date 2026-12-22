@@ -222,6 +222,18 @@
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
+%macro G1250_GLOBAL_LOAD_B64_DEV 4 ; vdst (2 regs), vaddr, saddr, offset (scope:SCOPE_DEV)
+    dd (0xEE054000 | ((%3) & 0x7F))
+    dd (0x00080000 | ((%1) & 0xFF))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro G1250_GLOBAL_STORE_B64_DEV 4 ; vaddr, vdata(2 regs), saddr, offset (scope:SCOPE_DEV)
+    dd (0xEE06C000 | ((%3) & 0x7F))
+    dd (0x00080000 | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
 %macro G1250_GLOBAL_STORE_B64 4 ; vaddr, vdata(2 regs), saddr, offset
     dd (0xEE06C000 | ((%3) & 0x7F))
     dd (((%2) & 0xFF) << 23)

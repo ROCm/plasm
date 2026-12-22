@@ -437,6 +437,32 @@ int main(int argc, char **argv) {
         dsv41_engine_use_dn_tile(1);
         fprintf(stderr, "server: routed MoE DN uses 16xK128 tiled layout (*_tile.bin + loader dn_pack_tp4)\n");
     }
+    const char *gu_bn96_env = getenv("DSV41_MOE_GU_BN96");
+    if (gu_bn96_env && *gu_bn96_env && strcmp(gu_bn96_env, "0")) {
+        if (strcmp(gu_bn96_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_MOE_GU_BN96 (want 0 or 1)\n"); return 2;
+        }
+        if (!gu_tile_on || !gu_k4_on) {
+            fprintf(stderr, "server: DSV41_MOE_GU_BN96=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1\n");
+            return 2;
+        }
+        dsv41_kernels_use_gu_bn96(1);
+        dsv41_engine_use_gu_bn96(1);
+        fprintf(stderr, "server: MoE GU SH M <= %u runs k_dsv41_moe_gu_m16_bn96_k8.bin (block %u, LDS %u; M > %u keeps K4)\n",
+                PL_GU_BN96_MAX_M, PL_GU_BN96_BLOCK, PL_GU_BN96_LDS, PL_GU_BN96_MAX_M);
+    }
+    const char *dn_deep_env = getenv("DSV41_MOE_DN_DEEP");
+    if (dn_deep_env && *dn_deep_env && strcmp(dn_deep_env, "0")) {
+        int dn_deep_mode = 0;
+        if (!strcmp(dn_deep_env, "1")) dn_deep_mode = 1;
+        else if (!strcmp(dn_deep_env, "2")) dn_deep_mode = 2;
+        else { fprintf(stderr, "server: invalid DSV41_MOE_DN_DEEP (want 0, 1=deep, or 2=deep+noinv)\n"); return 2; }
+        if (!dn_tile_on) { fprintf(stderr, "server: DSV41_MOE_DN_DEEP=%d requires DSV41_MOE_DN_TILE=1\n", dn_deep_mode); return 2; }
+        dsv41_engine_use_dn_deep(dn_deep_mode);
+        fprintf(stderr, "server: MoE DN SH runs %s\n",
+                dn_deep_mode == 2 ? "k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin (5-bank deep + SCOPE_DEV noinv)"
+                                  : "k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin (5-bank deep)");
+    }
     const char *dn_big_env = getenv("DSV41_MOE_DN_BIG");
     const int dn_big_on = dn_big_env && !strcmp(dn_big_env, "1");
     if (dn_big_on) {
@@ -469,6 +495,13 @@ int main(int argc, char **argv) {
         dsv41_engine_use_router_big_v2(1);
         fprintf(stderr, "server: router M > %u runs k_dsv41_router_big_v2.bin (LDS %u)\n",
                 (unsigned)PL_MAX_M, PL_ROUTER_BIG_V2_LDS);
+    }
+    const char *rt_fast_env = getenv("DSV41_ROUTER_FAST");
+    if (rt_fast_env && !strcmp(rt_fast_env, "1")) {
+        dsv41_kernels_use_router_fast(1);
+        dsv41_engine_use_router_fast(1);
+        fprintf(stderr, "server: router M <= %u runs k_dsv41_router_fast[_m16].bin (LDS %u / %u)\n",
+                (unsigned)PL_MAX_M, PL_ROUTER_FAST_LDS, PL_ROUTER_FAST_M16_LDS);
     }
     const char *tg1 = getenv("DSV41_SEAM_TG1");
     if (tg1 && !strcmp(tg1, "1")) { dsv41_kernels_use_seam_tg1(1); fprintf(stderr, "server: seam M <= %u runs k_dsv41_hc_seam_tg1.bin (1-token groups)\n", PL_SEAM_TG1_MAX_M); }
