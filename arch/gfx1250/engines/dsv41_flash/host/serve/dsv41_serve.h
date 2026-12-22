@@ -75,7 +75,7 @@ typedef struct Dsv41Serve {
     /* Opt in once after init for synthetic throughput runs only. Keep
      * zero for real output and accuracy. Set synthetic_seed for repeats.
      * Count full-width runs separately from anchor-only and clipped tails. */
-    uint32_t synthetic_405;
+    uint32_t synthetic_al;                              /* hundredths of a token, 100..600; 0 = off */
     uint64_t synthetic_seed, synthetic_full_runs, synthetic_full_accepted;
     /* stats */
     uint64_t steps, seed_steps, verify_steps, mixed_steps, rows, accepted, verify_runs, radix_resumes;
@@ -135,7 +135,7 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
                       uint32_t max_reqs, uint32_t max_pages_req, uint32_t pool_pages, uint32_t swa_pages,
                       uint32_t *bt_full, uint32_t *bt_swa, uint32_t eos, const char **why);
 /* Synthetic benchmark cuts for a single verify. These change the text. */
-uint32_t dsv41_synthetic405(uint64_t seed, uint64_t id, uint32_t position, uint32_t width);
+uint32_t dsv41_synthetic_len(uint32_t al, uint64_t seed, uint64_t id, uint32_t position, uint32_t width);
 /* prompt is copied; returns the slot or < 0 (-1 does not fit the limits, -2 no memory, -3 no request slot) */
 int dsv41_serve_submit(Dsv41Serve *s, uint64_t req_id, const uint32_t *prompt, uint32_t len, uint32_t max_new);
 /* the same with flags (SV_SUBMIT_IGNORE_EOS); with offload on, may return SV_DEFERRED: the request

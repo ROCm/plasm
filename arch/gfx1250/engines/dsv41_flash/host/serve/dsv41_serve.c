@@ -220,16 +220,16 @@ static int put_token(Dsv41Serve *s, uint32_t slot, uint32_t t) {
     return stop;
 }
 
-/* Synthetic acceptance length 4.05: always keep three drafts
- * and keep the fourth with probability .05. The anchor counts as one.
+/* Synthetic acceptance length al / 100 tokens per verify, the anchor counted as one. Minimum variance:
+ * floor(al / 100) tokens, and one more with the probability that is left (3.51: 3 or 4 tokens, .49 / .51).
  * A deterministic SplitMix64 draw per request and position keeps the
  * cut stable across retries, grouping and preemption. */
-uint32_t dsv41_synthetic405(uint64_t seed, uint64_t id, uint32_t position, uint32_t width) {
+uint32_t dsv41_synthetic_len(uint32_t al, uint64_t seed, uint64_t id, uint32_t position, uint32_t width) {
     uint64_t z = (seed ^ id) + (position + 1ull) * 0x9e3779b97f4a7c15ull;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     z ^= z >> 31;
-    const uint32_t k = 4 + ((z >> 32) < 214748365u);
+    const uint32_t k = al / 100 + ((z >> 32) < (((uint64_t)(al % 100) << 32) + 50) / 100);
     return k < width ? k : width;
 }
 
@@ -251,8 +251,8 @@ static int run_group(Dsv41Serve *s, const Item *it, uint32_t n, uint32_t verifie
         uint32_t *full = s->bt_full + (uint64_t)slot * s->max_pages_req, *swa = s->bt_swa + (uint64_t)slot * s->max_pages_req;
         runs[j] = (Dsv41TextRun){&s->st[slot], j>=verifies ? s->tok[slot] + start : s->draft[slot], rows, 0,
                                  swa + first_page, first_page, end_pages - first_page, full, full, end_pages};
-        if (s->synthetic_405 && j < verifies)
-            runs[j].forced = dsv41_synthetic405(s->synthetic_seed, st->id, start, rows);
+        if (s->synthetic_al && j < verifies)
+            runs[j].forced = dsv41_synthetic_len(s->synthetic_al, s->synthetic_seed, st->id, start, rows);
     }
     uint64_t t0 = now_ns(), t1;
     if (dsv41_text_prepare_mixed(&s->cfg, runs, n, verifies, s->parity, &s->x->t)) { *why = "text prepare"; return -1; }
@@ -312,7 +312,7 @@ static int run_group(Dsv41Serve *s, const Item *it, uint32_t n, uint32_t verifie
                 memcpy(rec.z, s->conf_prev[slot], sizeof rec.z); rec.width = rows; rec.kept = k;
                 if (fwrite(&rec, sizeof rec, 1, g_conf_log) != 1) { *why = "confidence log write"; return -1; }
             }
-            if (s->synthetic_405 && rows == SV_DRAFT_B) {
+            if (s->synthetic_al && rows == SV_DRAFT_B) {
                 s->synthetic_full_runs++;
                 s->synthetic_full_accepted += k;
             }
@@ -364,7 +364,7 @@ int dsv41_serve_iteration(Dsv41Serve *s, const char **why) {
      * the last four or five rows of a pure, non-synthetic verify batch.
      * Leave space for prefill when a prompt is already waiting. */
     uint32_t tail = 0;
-    if (s->rr_policy == 2 && !s->plain && !s->synthetic_405) {
+    if (s->rr_policy == 2 && !s->plain && !s->synthetic_al) {
         tail = 4;
         for (uint32_t i = 0; i < s->max_reqs; ++i)
             if (s->reqs[i].state == SV_WAITING || s->reqs[i].state == SV_PREFILLING) { tail = 0; break; }

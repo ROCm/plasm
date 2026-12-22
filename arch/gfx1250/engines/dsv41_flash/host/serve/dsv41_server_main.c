@@ -3,7 +3,7 @@
  * (kvmem) -> serving core (scheduler, radix, text) -> HTTP SSE front (openai_proxy.py backend protocol).
  *
  *   dsv41_server --model DIR [--port N] [--max-reqs N] [--ctx N] [--pages N] [--flags N]
- *                [--blobs DIR[:DIR...]] [--lut FILE] [--synthetic-405] [--seed N] [--steps N]
+ *                [--blobs DIR[:DIR...]] [--lut FILE] [--synthetic-al N.NN] [--seed N] [--steps N]
  *
  * Real build (kfd_mgpu): GPU window only. Dry build (-DSV_DRY, fake kfd): the loader verifies the shard
  * headers and assigns every weight a lazily mapped (MAP_NORESERVE) address; nothing runs on a device.
@@ -206,7 +206,7 @@ int main(int argc, char **argv) {
     const char *conf_log_path = NULL;
     double conf_fixed = 380.0, conf_expert = 10.83;   /* c16 weight-read model */
     const char *seg_blob = "../offload/k_dsv41_seg_copy.bin";
-    int synth = 0;
+    uint32_t synth = 0;                       /* synthetic acceptance length in hundredths */
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 #define ARG(name) (!strcmp(a, name) && v && ++i)
@@ -259,9 +259,16 @@ int main(int argc, char **argv) {
         else if (ARG("--lut")) lut_path = v;
         else if (ARG("--seed")) seed = strtoull(v, NULL, 0);
         else if (ARG("--steps")) max_steps = strtoull(v, NULL, 0);
-        else if (!strcmp(a, "--synthetic-405")) synth = 1;
+        else if (!strcmp(a, "--synthetic-405")) synth = 405;   /* old name of --synthetic-al 4.05 */
+        else if (ARG("--synthetic-al")) {                      /* exactly N.NN, 1.00 to 6.00 */
+            if (strlen(v) != 4 || v[0] < '1' || v[0] > '6' || v[1] != '.' || v[2] < '0' || v[2] > '9' || v[3] < '0' || v[3] > '9' ||
+                (synth = (uint32_t)(v[0] - '0') * 100 + (uint32_t)(v[2] - '0') * 10 + (uint32_t)(v[3] - '0')) > 600) {
+                fprintf(stderr, "server: --synthetic-al must be N.NN from 1.00 to 6.00\n");
+                return 2;
+            }
+        }
         else { fprintf(stderr, "usage: %s --model DIR [--port N] [--max-reqs N] [--ctx N] [--pages N] [--swa-pages N] [--host-pages N] [--host-swa-pages N] [--host-threads 0|1] [--par-enqueue 0|1] [--readback 0|1] [--big-prefill ROWS] [--big-prefill-mixed ROWS] [--plain-decode 0|1] [--conf-sched 0|1] [--conf-lone 0|1] [--conf-model FIXED_US,EXPERT_US] [--conf-temps T1,..,T5] [--conf-log FILE] [--seg-blob F] [--flags N] "
-                               "[--blobs D:D] [--lut FILE] [--synthetic-405] [--seed N] [--steps N]\n", argv[0]); return 2; }
+                               "[--blobs D:D] [--lut FILE] [--synthetic-al N.NN] [--seed N] [--steps N]\n", argv[0]); return 2; }
 #undef ARG
     }
     /* ctx + 64 RoPE / index positions (verify width, noise) stay within the 2^20 index limit */
@@ -1002,8 +1009,9 @@ int main(int argc, char **argv) {
                 ((double)host_pages * xf.page_bytes[0] + (double)host_swa_pages * xf.page_bytes[1]) / 1e9);
     }
     if (synth) {
-        sv.synthetic_405 = 1; sv.synthetic_seed = seed;
-        fprintf(stderr, "server: WARNING synthetic acceptance 4.05 is ON: output text is not valid for accuracy\n");
+        sv.synthetic_al = synth; sv.synthetic_seed = seed;
+        fprintf(stderr, "server: WARNING synthetic acceptance %u.%02u is ON: output text is not valid for accuracy\n",
+                synth / 100, synth % 100);
     }
     if (dsv41_http_init(&hs, &sv, (uint16_t)port, &why)) { fprintf(stderr, "server: http: %s\n", why); return 1; }
     const char *rbud = getenv("DSV41_HTTP_READ_BUDGET");   /* opt-in: extra request-body bytes read per poll */

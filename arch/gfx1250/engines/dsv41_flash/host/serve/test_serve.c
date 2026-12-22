@@ -178,19 +178,22 @@ int main(int argc, char **argv) {
     CHECK(sv.mixed_steps > 0, "no mixed step");
     CHECK(sv.radix_resumes >= 1, "request 7 did not resume from the radix prefix");
     CHECK(preempted[0] && preempted[1], "preemptions not exercised (%d %d)", preempted[0], preempted[1]);
-    {   /* AgentX synthetic acceptance: mean 4.05 at width 6, clipped to the width, deterministic */
-        double sum = 0; U clip = 0, det = 1;
+    /* synthetic acceptance: the mean, only the two nearest lengths, clipped to the width, deterministic */
+    for (U a = 0; a < 6; ++a) {
+        const U al = (const U[]){351, 405, 100, 199, 300, 600}[a], lo = al / 100;
+        double sum = 0; U bad = 0;
         for (U i = 0; i < 1u << 20; ++i) {
-            const U k = dsv41_synthetic405(7, i >> 10, i & 1023, 6);
+            const U k = dsv41_synthetic_len(al, 7, i >> 10, i & 1023, 6);
             sum += k;
-            clip |= dsv41_synthetic405(7, i, 3, 2) != 2 || dsv41_synthetic405(7, i, 3, 1) != 1;
-            det &= k == dsv41_synthetic405(7, i >> 10, i & 1023, 6) && (k == 4 || k == 5);
+            bad |= k != lo && (k != lo + 1 || al % 100 == 0);
+            bad |= k != dsv41_synthetic_len(al, 7, i >> 10, i & 1023, 6);
+            for (U w = 1; w < 6; ++w) bad |= dsv41_synthetic_len(al, 7, i >> 10, i & 1023, w) != (k < w ? k : w);
         }
         const double mean = sum / (1u << 20);
-        printf("synthetic 4.05: mean %.4f over 2^20 draws\n", mean);
-        CHECK(mean > 4.045 && mean < 4.055 && !clip && det, "synthetic acceptance mean %.4f clip %u det %u", mean, clip, det);
-        CHECK(!sv.synthetic_405, "synthetic acceptance on by default");
+        printf("synthetic %u.%02u: mean %.4f over 2^20 draws\n", al / 100, al % 100, mean);
+        CHECK(mean > al / 100.0 - .005 && mean < al / 100.0 + .005 && !bad, "synthetic acceptance %u: mean %.4f bad %u", al, mean, bad);
     }
+    CHECK(!sv.synthetic_al, "synthetic acceptance on by default");
     printf(fails ? "SERVE_FAIL (%d)\n" : "SERVE_OK\n", fails);
     return fails != 0;
 }

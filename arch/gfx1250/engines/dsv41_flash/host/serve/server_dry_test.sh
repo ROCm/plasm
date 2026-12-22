@@ -1,8 +1,8 @@
 #!/bin/bash
-# dry server (fake kfd, real checkpoint headers) + 5 concurrent exact streams (LONE: 1), flags 23 and 31 + synthetic 4.05,
+# dry server (fake kfd, real checkpoint headers) + 5 concurrent exact streams (LONE: 1), flags 23 and 31 + synthetic 3.51,
 # 55, 55 with big mid-prefill steps (the _big blobs in ../big_build), and plain decode (no DSpark) at 96 and 512 rows
 B="$1"; LUT="$2"; M=/mnt/data/models/DeepSeek-V4.1-Flash; fail=0
-for mode in "23" "31 --synthetic-405" "55" "55 --big-prefill 1024" "55 --big-prefill 512 --big-prefill-mixed 128" "39 --plain-decode 1" "39 --plain-decode 1 --big-prefill 512" \
+for mode in "23" "31 --synthetic-al 3.51" "55" "55 --big-prefill 1024" "55 --big-prefill 512 --big-prefill-mixed 128" "39 --plain-decode 1" "39 --plain-decode 1 --big-prefill 512" \
             "STAGE:55" "STAGE:55 --big-prefill 1024" "STAGE:39 --plain-decode 1 --big-prefill 512" \
             "31 --conf-sched 1 --conf-lone 0 --readback 1 --conf-log conf_dry.log" "TCACHE:55 --big-prefill 1024" "LONE:31 --conf-sched 1"; do
     lone=0   # LONE: one stream alone under the confidence schedule; its verifies keep the full width
