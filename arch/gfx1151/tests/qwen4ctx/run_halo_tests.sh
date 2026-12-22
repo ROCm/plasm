@@ -13,9 +13,10 @@ F="${1:-}"
 # Each GPU run waits up to LOCK_WAIT s (default 3600) for the shared lock; a wait that runs out is reported as
 # LOCK TIMEOUT (exit 75 from flock), not as a test failure, though the run still fails (the case did not run).
 LOCK="flock -E 75 -w ${LOCK_WAIT:-3600} ${GPU_LOCK:-/tmp/qwen4-gpu.lock}"
-$LOCK bash -c "'$HERE/../../engines/qwen4ctx/build_qsa.sh' && '$HERE/build_gpu_tests.sh'" || { echo BUILD FAILED; exit 1; }
+$LOCK bash -c "'$HERE/../../engines/qwen4ctx/build_qsa.sh' && '$HERE/../../engines/qwen4ctx/build_lmh.sh' && '$HERE/build_gpu_tests.sh'" || { echo BUILD FAILED; exit 1; }
 fail=0
-# cases_*.txt, one line each: <test binary> <checker> <case name> <args...>
+# cases_{attn,rope,select,lmh}.txt, one line each: <test binary> <checker> <case name> <args...>
+# (cases_dec.txt has another format and is run by run_dec_tests.sh)
 while read -r bin chk name args; do
   [ -z "$bin" ] && continue
   case "$bin" in \#*) continue ;; esac
@@ -37,6 +38,11 @@ while read -r bin chk name args; do
          && grep -qE '^(FAIL |CHECK FAILED|all [0-9]+ planted corruptions caught)' <<<"$pout"; }; then
     echo "$pout" | tail -2; echo "PLANT NOT CAUGHT $name (rc=$prc)"; fail=1
   fi
-done < <(cat "$HERE"/cases_*.txt)
+  # check_lmh.py: one plant per check (screen, T bound, chunk maxima, thresholds, picks, head partials, argmax)
+  if [ "$chk" = check_lmh.py ] && { ! python3 -I "$HERE/$chk" --plant-all "$dump" > "$D/$name.plants.txt" 2>&1 ||
+                                     ! grep -q "^LMH PLANTS CAUGHT" "$D/$name.plants.txt"; }; then
+    echo "PLANT NOT CAUGHT $name"; cat "$D/$name.plants.txt"; fail=1
+  fi
+done < <(cat "$HERE"/cases_attn.txt "$HERE"/cases_rope.txt "$HERE"/cases_select.txt "$HERE"/cases_lmh.txt)
 [ $fail -eq 0 ] && echo "ALL QSA GPU TESTS PASS" || echo "QSA GPU TESTS FAILED"
 exit $fail

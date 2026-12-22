@@ -9,8 +9,9 @@
 #   link: link_check.sh (CPU: every gfx1151 engine configuration it lists assembles and links), gfx1201_ident.sh
 #        (the gfx1201 engines are byte-identical to BASE) and gfx1100_ident.sh (upstream's gfx1100 engine, PF=0 /
 #        SERVE=1 / PF=1, built from the shared sources, byte-identical to BASE; skipped without a gfx1100 tree)
-#   2. unit:  QSA kernel tests, prefill harness, pf_gemm pf_gpu (each against float64 or bit-exact references,
-#        with planted failures); tokenizer vs llama.cpp (not in "pr")
+#   2. unit:  QSA kernel tests, decode kernel tests (small kernels, MoE down, HC Q8), prefill harness, pf_gemm pf_gpu,
+#        q4gemv (each against float64 or bit-exact references, with planted failures);
+#        tokenizer vs llama.cpp (not in "pr")
 #   ids: idcheck.py: b-pf greedy ids on REF's 4 prompts (pN.ids.json) identical to REF's plasm.pN.r0.json
 #   3. gates: for N in 1024 4096 16384: llama.cpp greedy ids (p3_ctx.sh, same GGUF), then Plasm b-pf on the same
 #             prompt ids, timed (timed_serve.py): identical prefix, prefill tok/s, decode tok/s; per-token b-tok
@@ -73,8 +74,12 @@ build_all() { # build_all PORT WORK: kernels and the two serve engines of the tr
   local P=$1 W=$2
   $L bash "$P/arch/gfx1151/translate/build_kernels.sh" -o "$W/isa" "$P/arch/gfx1151/translate/lists/qwen4_mtp3.txt" "$P/arch/gfx1151/translate/lists/qwen4_other.txt" > "$O/b-isa.log" 2>&1; res "build isa" $? ""
   $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_qsa.sh" > "$O/b-qsa.log" 2>&1; res "build qsa" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_lmh.sh" > "$O/b-lmh.log" 2>&1; res "build lmh" $? ""
   $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_prefill.sh" > "$O/b-prefill.log" 2>&1; res "build prefill" $? ""
   $L bash "$P/arch/gfx1151/engines/qwen4ctx/pf_gemm/build_pf.sh" > "$O/b-pf.log" 2>&1; res "build pf_gemm" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_dec.sh" > "$O/b-dec.log" 2>&1; res "build dec" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_q4gemv.sh" > "$O/b-q4gemv.log" 2>&1; res "build q4gemv" $? ""
+  $L env TEST=1 bash "$P/arch/gfx1151/engines/qwen4ctx/gemv/build_gemv.sh" > "$O/b-gemv.log" 2>&1; res "build gemv" $? ""
   $L env WORK="$W" B="$W/b-pf" SERVE=1 PF=1 MAX_SEQ=32768 bash "$P/arch/gfx1151/tools/build_qwen4.sh" > "$O/b-eng-pf.log" 2>&1; res "build engine pf" $? ""
   $L env WORK="$W" B="$W/b-tok" SERVE=1 MAX_SEQ=32768 bash "$P/arch/gfx1151/tools/build_qwen4.sh" > "$O/b-eng-tok.log" 2>&1; res "build engine tok" $? ""
 }
@@ -115,7 +120,12 @@ if on all link pr; then
 fi
 if on all unit pr; then
   bash $PORT/arch/gfx1151/tests/qwen4ctx/run_halo_tests.sh > $O/u-qsa.log 2>&1; res "qsa kernels" $? "$(tail -1 $O/u-qsa.log)"
+  TBIN=$WORK/isa/bin bash $PORT/arch/gfx1151/tests/qwen4ctx/run_dec_tests.sh > $O/u-dec.log 2>&1; res "decode kernels" $? "$(tail -1 $O/u-dec.log)"
   (cd $PORT/arch/gfx1151/tests/qwen4ctx && bash run_halo.sh harness && bash run_halo.sh gemm) > $O/u-pf.log 2>&1; res "prefill kernels" $? "$(tail -1 $O/u-pf.log)"
+  bash $PORT/arch/gfx1151/tests/qwen4ctx/run_q4gemv_tests.sh > $O/u-q4gemv.log 2>&1; res "q4gemv kernel" $? "$(tail -1 $O/u-q4gemv.log)"
+  TBIN=$WORK/isa/bin bash $PORT/arch/gfx1151/tests/qwen4ctx/run_moedn_tests.sh > $O/u-moedn.log 2>&1; res "decode moe down kernels" $? "$(tail -1 $O/u-moedn.log)"
+  TBIN=$WORK/isa/bin bash $PORT/arch/gfx1151/tests/qwen4ctx/run_q8hc_tests.sh > $O/u-q8hc.log 2>&1; res "decode hc q8 kernels" $? "$(tail -1 $O/u-q8hc.log)"
+  ( . $PORT/arch/gfx1151/tests/qwen4ctx/gpu_run.sh; gpu_run 600 $PORT/arch/gfx1151/engines/qwen4ctx/gemv/build/gemv_gpu $WORK/isa/bin $PORT/arch/gfx1151/engines/qwen4ctx/gemv/build --plant ) > $O/u-gemv.log 2>&1; res "decode gemv kernels" $? "$(tail -1 $O/u-gemv.log)"
 fi
 if on all unit; then
   T=$PORT/arch/gfx1201/tests/tok
