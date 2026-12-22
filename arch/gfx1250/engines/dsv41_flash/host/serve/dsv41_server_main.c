@@ -319,6 +319,9 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (plain && (flags & PL_SEED_HEAD)) { fprintf(stderr, "server: --plain-decode needs PL_SEED_HEAD (16) off\n"); return 2; }
+    if ((flags & PL_FUSE_SHARED) && !(flags & PL_FUSE_MOE)) {
+        fprintf(stderr, "server: PL_FUSE_SHARED needs PL_FUSE_MOE in --flags\n"); return 2;
+    }
     /* on / off switches: unset, empty or 0 is off, 1 is on; anything else would be off without a word */
     static const char *const sw01[] = {
         "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
