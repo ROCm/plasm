@@ -285,6 +285,7 @@ global kfd_mgpu_stamp_init
 global kfd_mgpu_stamp_set_kernel
 global kfd_mgpu_stamp_arm
 global kfd_mgpu_stamp_disarm
+global g_gpus                   ; read/set GpuCtx.va_cursor by dflash2/df_fp8_arena.asm (FP8 drafter arena)
 global g_vram_contig
 
 m_parse_u32:
