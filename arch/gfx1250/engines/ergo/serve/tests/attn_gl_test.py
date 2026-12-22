@@ -180,6 +180,10 @@ def run(name):
             L += seq(old(), "run") + [f"dump oout {W}/oout.o"]
         for t in a.tgt:
             L += seq(news[t], "run") + [f"dump nout{t} {W}/nout{t}.a", f"load nml{t} {W}/at{t}"] + seq(news[t], "run") + [f"dump nout{t} {W}/nout{t}.b"]
+            if not a.no_old:                        # rows of 0 splits: the other merge must leave them alone
+                L += ["buf zrows%d %d zero" % (t, 4 * M), f"kernel {a.old}/k_cb_gqa_splitkv_merge_bf16_ergo.bin", "block 32", f"grid {M * 16}",
+                      "lds 0", "kargs 48", f"arg 0 ptr nout{t}", "arg 8 ptr oO", "arg 16 ptr oml", f"arg 24 ptr zrows{t}", f"arg 32 u32 {M * 16}",
+                      "arg 36 u32 256", "run", f"dump nout{t} {W}/nout{t}.z"]
     for x in (kp, vp, ks, vs):
         x.flush()
     open(f"{W}/spec", "w").write("\n".join(L) + "\n")
@@ -240,6 +244,7 @@ def run(name):
     for t in a.tgt:
         x = rd(f"{W}/nout{t}.a")
         same = open(f"{W}/nout{t}.a", "rb").read() == open(f"{W}/nout{t}.b", "rb").read()
+        same = same and (a.no_old or open(f"{W}/nout{t}.a", "rb").read() == open(f"{W}/nout{t}.z", "rb").read())
         ok = same and np.isfinite(x).all() and (np.abs(x - ref) <= lim).all()
         bad |= not ok
         print(f"  new tgt {t} {info[t]}: - ref: {err(x, ref)}   - old: {err(x, o)}   - model: {err(x, mod)}, {(x == mod).mean() * 100:.1f}% equal   repeats: {same}   {'OK' if ok else 'FAIL'}", flush=True)

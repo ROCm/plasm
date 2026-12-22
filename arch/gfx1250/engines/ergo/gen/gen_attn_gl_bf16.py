@@ -612,6 +612,7 @@ def gen_merge():
     s("R4_S_WAIT_KMCNT 0")
     s(f"G1250_S_ADD_NC_U64 {T0}, {MAP}, {T0}")
     s(f"R4_S_LOAD_B128 {REC}, {T0}, 0")
+    s(f"G1250_S_MAX_U32 {NW}, {NW}, R_IMM(1)")       # 0 would never leave the loop below
     s(f"R4_S_LSHL_B32 {OS}, {NW}, R_IMM(15)")
     a.smov(OS + 1, 0)
     s(f"R4_S_LSHL_B32 {MS}, {NW}, R_IMM(9)")
