@@ -779,6 +779,11 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_par(par[0] - '0');
         fprintf(stderr, "server: decode steps of up to 16 rows start independent launches together (mask %s)\n", par);
     }
+    if (!host_threads || !par_enqueue)   /* the serial enqueue ignores both: do not start as if they were on */
+        for (int i = 0; i < 2; ++i) {
+            const char *n = i ? "DSV41_SPLIT_LAYER" : "DSV41_PAR", *v = getenv(n);
+            if (v && *v && strcmp(v, "0")) { fprintf(stderr, "server: %s=%s does nothing without --host-threads 1 --par-enqueue 1\n", n, v); return 2; }
+        }
     const char *sel96 = getenv("DSV41_SELECT96");
     if (sel96 && strcmp(sel96, "0")) {
         const char *pair = getenv("DSV41_PAIR_OVERLAP");

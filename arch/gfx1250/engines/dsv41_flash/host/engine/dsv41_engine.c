@@ -1435,6 +1435,8 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         if (!e->grid[0][i] || !k->code[0]) { skip += e->n_rank; continue; }   /* same on all ranks (checked) */
         const int lp = lp_mask && !first_pkt[0] && en_lp_at(P0, e->grid[0], i, first, lp_mask);
         const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || first_pkt[0]);
+        e->lp_launches += lp != 0;
+        e->lp_cluster += lp && P0->l[i - 1].cluster > 1;
         bars += bar;
         const size_t off = code_offset(e, k, l);
         for (int r = 0; r < e->n_rank; ++r) {
