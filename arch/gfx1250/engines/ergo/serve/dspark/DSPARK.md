@@ -29,6 +29,22 @@ drafter kernels (`ergo_qkv_draft_bf16kv_p64`, `ergo_dense_draft_gateup/down`) ar
 assume their own preshuffled weight layouts and page-64 KV, while the Muse batch path here already has
 the per-request ring, split-KV attention and GEMM dispatch the serve layer is built around.
 
+## Kernels behind switches
+
+All switches are off by default. One whose image is missing is cleared at startup with a warning.
+
+| Switch | Replaces | With | Result |
+| --- | --- | --- | --- |
+| `--fast-topk 1` | `k_cb_lmhead_sample_topk_ergo`, target and drafter | `../kernels/k_cb_lmhead_topk_hist_ergo.asm` | exact top K, equal logits by ascending id |
+| `--dsp-fast-markov 1` | `k_dsp_markov_bias` | `kernels/k_dsp_markov_wmma.asm`; the previous ids are in its kernarg block | equal up to the order of the sums |
+| `--dsp-fast-norm 1` | `k_df_dyn_conv_res_rmsnorm` in `dsp_norm` | `k_dsp_trunk_norm`: `kernels/k_dsp_final_norm.asm` with TRUNK | same bits, `res_x` included |
+| `--dsp-lm-rows 1` | final norm and LM head on the 8 slot rows of a request | `kernels/k_dsp_final_norm.asm`; HID_BF16 and LOGITS then hold only the K drafted rows of a request | same math on the rows that are read |
+| `--lm-dense 1` | `k_cb_gemm_bf16_m64_n64_ab` for LM heads of more than 16 rows, target and drafter | `../kernels/k_cb_lmhead_m48_ergo.asm`: 17 to 48 rows, built with BM 96 also 49 to 96; `ergo_dense_lmhead` for more | same bits up to 96 rows, then equal up to the order of the sums |
+
+Tests in `../tests`, on one GPU through krun: `test_topk_hist_ergo.py`, `test_markov_wmma.py`,
+`test_lmhead_rows.py` (LM heads and norms) and `test_draft_tail.py` (final norm to top-K in sequence). On the
+CPU, with the runtime stubbed: `test_dspark_draft_loop.c`, `test_lm_dense_dispatch.c`, `test_ergo_sample_hook.c`.
+
 ## Math (checked against SGLang/vLLM DSpark sources in ~/plasm_work/ref/dspark_src)
 
 - taps: Ergo residual `res` after layers 1, 16, 31, 46, 61, as BF16, concatenated -> [n, 40960]
