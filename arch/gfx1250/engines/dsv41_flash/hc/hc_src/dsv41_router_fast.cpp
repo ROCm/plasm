@@ -40,6 +40,11 @@
 #endif
 #endif
 
+// The optional M96 image uses a private TDM ring and one extra overlay barrier.
+#ifndef RT_PRIVATE_TDM
+#define RT_PRIVATE_TDM 0
+#endif
+static_assert(!RT_PRIVATE_TDM || RT_MAX_M == 96, "private TDM uses the 96-row build");
 #ifndef RT_LOAD_BATCH
 #define RT_LOAD_BATCH 10
 #endif
@@ -78,6 +83,9 @@ struct RtRows { int m0, n; };
 
 struct RtSplitShared {
     union {
+#if RT_PRIVATE_TDM
+        alignas(16) uint16_t inputs[8][2][32][72];
+#endif
         float red[8][256]; // 8,192 B: bank-conflict-free XOR-swizzled [wave][idx]
         struct {
             union {
@@ -154,6 +162,65 @@ DEV void rt_wait_dev_stores() {
     asm volatile("s_wait_storecnt 0x0\n\ts_wait_xcnt 0x0" ::: "memory");
 }
 
+#if RT_PRIVATE_TDM
+// Wave-private unicast TDM. Two 16-row copies per step, 128 bytes per row.
+// LDS has a 16-byte gap after each row. A tail X tile clips only its rows.
+using v4i = int __attribute__((ext_vector_type(4)));
+using v8i = int __attribute__((ext_vector_type(8)));
+__device__ void rt_wait_tensor(short) __asm("llvm.amdgcn.s.wait.tensorcnt");
+
+DEV void copy16(uint16_t* dst, const uint16_t* src, unsigned valid) {
+    const uint64_t address = (uintptr_t)src;
+    constexpr int ctrl = (1 << 20) | (4 << 22) | (3 << 25);
+    const v4i base = {1, (int)rt_u32_uniform((uintptr_t)dst), (int)rt_u32_uniform(address),
+                      (int)(0x80000000u | (rt_u32_uniform(address >> 32) & 0x01ffffffu))};
+    const v8i layout = {ctrl, 128 << 16, int(rt_u32_uniform(valid) << 16), 128 << 16,
+                        16, 2 * RT_DIM, 1 << 16, 0};
+    __builtin_amdgcn_tensor_load_to_lds(base, layout, v4i{}, v4i{}, v8i{}, 0);
+}
+
+DEV rt_bf16x16 from_tile(const uint16_t* p) {
+    rt_bf16x16 x;
+    __builtin_memcpy(&x, __builtin_assume_aligned(p, 16), sizeof x);
+    return x;
+}
+
+DEV void rt_gemm_tile_gpu(const Dsv41RouterArgs& a, int tile, int et, int tid, RtSplitShared& sh) {
+    static_assert(RT_KW == 640 && RT_MT == 16 && RT_NT == 16);
+    const int wave = rt_u32_uniform(tid >> 5), l = tid & 31;
+    const int m0 = tile * RT_MT, e0 = et * RT_NT;
+    const int valid = a.M - m0 < 16 ? a.M - m0 : 16;
+    const uint16_t *xp = a.xn + m0 * RT_DIM + wave * RT_KW;
+    const uint16_t *wp = a.w + e0 * RT_DIM + wave * RT_KW;
+    auto& ring = sh.u.inputs[wave];
+    auto issue = [&](int block) {
+        copy16(&ring[block % 2][0][0], xp + block * 64, valid);
+        copy16(&ring[block % 2][16][0], wp + block * 64, 16);
+    };
+    issue(0);
+    issue(1);
+    rt_f32x8 c = {};
+#pragma unroll
+    for (int i = 0; i < 10; ++i) {
+        rt_wait_tensor(i == 9 ? 0 : 2);
+        __asm__ volatile("" ::: "memory");
+#pragma unroll
+        for (int t = 0; t < 64; t += 32) {
+            const int col = t + (l >> 4) * 16, r = l & 15;
+            const auto x = from_tile(&ring[i % 2][r][col]);
+            const auto w = from_tile(&ring[i % 2][r+16][col]);
+            c = __builtin_amdgcn_wmma_f32_16x16x32_bf16(false, x, false, w, (short)0, c, false, false);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        if (i < 8) {
+            __asm__ volatile("s_wait_dscnt 0" ::: "memory");
+            issue(i + 2);
+        }
+    }
+    // All eight waves must finish reading the ring before reduction overlays it.
+    WG_SYNC();
+
+#else
 DEV rt_bf16x16 rt_frag(const uint16_t* p) {
     const rt_u16x16 v = *reinterpret_cast<const rt_u16x16*>(p);
     return __builtin_bit_cast(rt_bf16x16, v);
@@ -220,6 +287,7 @@ DEV void rt_gemm_tile_gpu(const Dsv41RouterArgs& a, int tile, int et, int tid, R
     }
 #endif
 
+#endif
     // Bank-conflict-free XOR-swizzled LDS write: all 32 lanes hit 32 distinct banks.
     const int lhi = l >> 4;
     const int llo = l & 15;

@@ -358,7 +358,7 @@ int main(int argc, char **argv) {
     static const char *const sw01[] = {
         "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
         "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
-        "DSV41_ROUTER_BF16_TDM",
+        "DSV41_ROUTER_BF16_TDM", "DSV41_ROUTER_FAST_PRIVATE",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
         "DSV41_SEAM_TG4C", "DSV41_SEAM_WIDE",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
@@ -719,6 +719,15 @@ int main(int argc, char **argv) {
         dsv41_engine_use_router_fast(1);
         fprintf(stderr, "server: router M <= %u runs k_dsv41_router_fast[_m16].bin (LDS %u / %u)\n",
                 (unsigned)PL_MAX_M, PL_ROUTER_FAST_LDS, PL_ROUTER_FAST_M16_LDS);
+    }
+    const char *private_rt = getenv("DSV41_ROUTER_FAST_PRIVATE");
+    if (private_rt && !strcmp(private_rt, "1")) {
+        if (!dsv41_router_fast_enabled()) {
+            fprintf(stderr, "server: DSV41_ROUTER_FAST_PRIVATE=1 needs DSV41_ROUTER_FAST=1\n");
+            return 2;
+        }
+        dsv41_kernels_use_router_fast_private(1);
+        fprintf(stderr, "server: private TDM router at target M42 and M96, LDS %u\n", PL_ROUTER_FAST_PRIVATE_LDS);
     }
     const char *tg1 = getenv("DSV41_SEAM_TG1");
     if (tg1 && !strcmp(tg1, "1")) { dsv41_kernels_use_seam_tg1(1); fprintf(stderr, "server: seam M <= %u runs k_dsv41_hc_seam_tg1.bin (1-token groups)\n", PL_SEAM_TG1_MAX_M); }

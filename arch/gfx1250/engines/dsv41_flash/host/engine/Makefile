@@ -21,7 +21,14 @@ ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
 test: test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
-	$(MAKE) test_engine_tg4c test_engine_wide test_tg4c_oldrt test_router_tdm
+	$(MAKE) test_engine_tg4c test_engine_wide test_tg4c_oldrt test_router_tdm test_router_private
+	./test_router_private ok $(BLOBS)
+	./test_router_private nofast $(BLOBS)
+	set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; cp ../../hc/hc_build/*.bin "$$tmp/"; \
+	  file=k_dsv41_router_fast_private.bin; rm "$$tmp/$$file"; \
+	  ./test_router_private off "$$tmp" $(NOHC); \
+	  ./test_router_private missing "$$tmp" $(NOHC); \
+	  cp ../../hc/hc_build/$$file "$$tmp/"; printf 'x' >> "$$tmp/$$file"; ./test_router_private stale "$$tmp" $(NOHC)
 	./test_router_tdm ok $(BLOBS)
 	./test_router_tdm noplanner $(BLOBS)
 	./test_router_tdm noengine $(BLOBS)
@@ -95,7 +102,7 @@ notg1v2: $(wildcard ../../hc/hc_build/*.bin)
 	rm -rf $@ && mkdir $@ && cp ../../hc/hc_build/*.bin $@/ && rm -f $@/*_tg1_v2_push.bin
 
 # the overlap gate: no producer / seam overlap for clusters above M 16 (needs the engine's static functions)
-test_engine_tg4c test_engine_wide test_router_tdm: %: %.c fake_kfd.c fake_kfd.h $(ENGINE)
+test_engine_tg4c test_engine_wide test_router_tdm test_router_private: %: %.c fake_kfd.c fake_kfd.h $(ENGINE)
 	$(CC) $(CFLAGS) -o $@ $< fake_kfd.c $(OBJS) -lm -lpthread
 
 test_tg4c_oldrt: test_engine_tg4c.c fake_kfd.c fake_kfd.h $(ENGINE)

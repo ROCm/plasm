@@ -280,6 +280,17 @@ static uint32_t router_v3_lds(const Dsv41Launch *l) {
     const unsigned kt = dsv41_launch_router_kt(l);
     return kt == 128 ? PL_ROUTER_K128_LDS : kt == 64 ? PL_ROUTER_K64_LDS : PL_ROUTER_V3_LDS;
 }
+static int g_router_fast_private;
+void dsv41_kernels_use_router_fast_private(int on) { g_router_fast_private = on != 0; }
+int dsv41_router_fast_private_enabled(void) { return g_router_fast_private; }
+int dsv41_launch_router_fast_private(const Dsv41Launch *l) {
+    return g_router_fast && g_router_fast_private && l->kernel == K_ROUTER &&
+           l->layer < 40 && (l->M == 42 || l->M == 96);
+}
+static uint32_t router_fast_lds(const Dsv41Launch *l) {
+    if (dsv41_launch_router_fast_private(l)) return PL_ROUTER_FAST_PRIVATE_LDS;
+    return l->kernel == K_ROUTER_M16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
+}
 void dsv41_kernels_use_router_fast(int on) { g_router_fast = on != 0; }
 int dsv41_router_fast_enabled(void) { return g_router_fast; }
 
@@ -867,7 +878,7 @@ static int moe(Ctx *c) {
                            WR(B_ROUTER_PART, B_TOPK_IDS, B_TOPK_W, B_TASKS));
     if (rt) {
         rt->wt = W_ROUTER;
-        if (fast_rt) rt->lds = M <= 16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
+        if (fast_rt) rt->lds = router_fast_lds(rt);
         else if (big_rt_v3) rt->lds = router_v3_lds(rt);
         else if (big_rt_v2) rt->lds = PL_ROUTER_BIG_V2_LDS;
     }
@@ -1220,7 +1231,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         }
         if ((l->kernel == K_ROUTER || l->kernel == K_ROUTER_M16) && g_router_fast && !dsv41_launch_big(l)) {
             const uint32_t E = l->layer >= 40 ? 128u : E_ROUTED;
-            const uint32_t want_lds = l->kernel == K_ROUTER_M16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
+            const uint32_t want_lds = router_fast_lds(l);
             if (l->block != 256u || l->lds != want_lds || l->grid_wgs != cdiv(l->M, 16u) * (E / 16u)) {
                 *why = "router_fast block, LDS or grid differs from blob"; return (int)i + 1;
             }

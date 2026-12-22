@@ -395,6 +395,11 @@ unsigned dsv41_launch_router_kt(const Dsv41Launch *l);
 #define PL_ROUTER_FAST_M16_LDS 11912u
 void dsv41_kernels_use_router_fast(int on);
 int  dsv41_router_fast_enabled(void);
+/* DSV41_ROUTER_FAST_PRIVATE=1 selects the private ring only on measured target shapes. */
+#define PL_ROUTER_FAST_PRIVATE_LDS 73744u
+void dsv41_kernels_use_router_fast_private(int on);
+int dsv41_router_fast_private_enabled(void);
+int dsv41_launch_router_fast_private(const Dsv41Launch *l);
 /* row slabs of a step: 1 up to PL_MAX_M, else ceil(M / PL_SLAB) */
 static inline uint32_t dsv41_slabs(uint32_t M) { return M > PL_MAX_M ? (M + PL_SLAB - 1) / PL_SLAB : 1; }
 /* kernels whose code differs for M > PL_MAX_M: the engine runs "<blob stem>_big.bin" for them
