@@ -29,7 +29,7 @@ up / dn: grid 256 ceil(n / 256) workgroups, block 128 (4 waves of 1,024 VGPRs), 
 conv: grid 512, block 32, no LDS. Kernarg, 24 bytes: +0 u64 w, +8 u64 w_scale, +0x10 u64 src.
 
 Method: a workgroup owns 256 rows x 128 columns x one of 4 K slices, so each weight is read from memory once. A wave multiplies
-64 of the rows. Tensor loads fill a ring of 6 stages of 128 K in LDS. A wave stores its F32 sums and counts itself in; the last of
+64 of the rows. Tensor loads fill a ring of 6 stages of 128 K in LDS (BF16: 5 of 64). A wave stores its F32 sums and counts itself in; the last of
 the 4 slices to arrive adds up the partials of its 64 rows as (s, s ^ 1) + (s ^ 2, s ^ 3), so the result does not depend on which
 one that is, and writes them. No wave waits for another workgroup: safe beside kernels that do.
 """
@@ -60,6 +60,7 @@ T4, T5 = 62, 63
 T0, T1, T2, T3 = 72, 73, 74, 75
 X16L, X16H = 76, 77
 PB = [64, 66, 68]
+S_STG, S_NXT, S_IT = 25, 27, 70           # BF16: LDS stages of this step and of the next one, loop counter
 
 # VGPRs: bank 0 addresses, scales and the epilogue; bank 1 sums; bank 2 weights; bank 3 activations
 V_R, V_H, V_L16 = 1, 2, 3
@@ -288,11 +289,16 @@ def conv():
 
 
 # ------------------------------------------------------------------------------------------------ the GEMMs
-def tdm(t):
-    """tensor loads of K step t: this wave's 2 weight tiles and 64 activation rows"""
-    addlit(DW0 + 1, S_LW, (t % NST) * STAGE)
+def tdm(t, stage=None):
+    """tensor loads of K step t: this wave's 2 weight tiles and 64 activation rows; stage: SGPR with the LDS offset"""
+    def to(d, base):
+        if stage:
+            e(f"    R4_S_ADD_CO_U32 {d}, {base}, {stage}")
+        else:
+            addlit(d, base, (t % NST) * STAGE)
+    to(DW0 + 1, S_LW)
     e(f"    G1250_TENSOR_LOAD_TO_LDS {DW0}, {DW1}")
-    addlit(DX0 + 1, S_LX, (t % NST) * STAGE)
+    to(DX0 + 1, S_LX)
     e(f"    G1250_TENSOR_LOAD_TO_LDS {DX0}, {DX1}")
     e(f"    G1250_S_ADD_NC_U64 {DW0 + 2}, {DW0 + 2}, S_LIT32, {128 if BF else 2048}")
     e(f"    G1250_S_ADD_NC_U64 {DX0 + 2}, {DX0 + 2}, S_LIT32, 128")
@@ -315,7 +321,7 @@ def desc(d0, d1, row, rows, stride, dw0):
 
 def ds_loads(t):
     """LDS loads of step t, in issue order"""
-    p, sl, r = t & 1, t % NST, []
+    p, sl, r = t & 1, t & 1 if BF else t % NST, []
     if BF:
         for q in range(4):
             r += [(XB[p] + 16 * i + 4 * q, V_AX + sl, i * 16 * XSTR + 64 * (q >> 1) + 16 * (q & 1)) for i in range(4)]
@@ -475,7 +481,12 @@ def gemm():
     e(f"    G1250_V_LSHL_ADD_U32 5, R_VSRC({V_H}), R_IMM({5 if BF else 4}), R_VSRC(5)")
     e(f"    R4_V_MOV_B32_E32 6, R_VSRC({5 if BF else V_L16})")
     e(f"    R4_V_ADD_NC_U32_E32 5, {S_LX}, 5")
-    for s in range(NST):
+    if BF:
+        e(f"    R4_V_MOV_B32_E32 {V_AW}, R_VSRC(6)")
+        e(f"    R4_V_MOV_B32_E32 {V_AX}, R_VSRC(5)")
+        lit(S_STG, 0)
+        lit(S_IT, 0)
+    for s in range(0 if BF else NST):
         lit(T0, s * STAGE)
         e(f"    R4_V_ADD_NC_U32_E32 {V_AW + s}, {T0}, 6")
         e(f"    R4_V_ADD_NC_U32_E32 {V_AX + s}, {T0}, 5")
@@ -491,19 +502,26 @@ def gemm():
     for x in ds_loads(0):
         ds(x)
     e("    R4_S_WAIT_LOADCNT 0")
-    for t in range(NSTEP):
+    def step(t):
         e(f"    ; K step {t}")
         e("    R4_S_WAIT_DSCNT 0")
         last = t == NSTEP - 1
         if not last:
             signal(t)
+            if BF:                                      # where step t + 1 lies in LDS
+                addlit(S_NXT, S_STG, STAGE)
+                e(f"    G1250_S_CMP_EQ_U32 {S_NXT}, S_LIT32, {LDS}")
+                e(f"    G1250_S_CSELECT_B32 {S_NXT}, R_IMM(0), {S_NXT}")
+                mode0()
+                e(f"    R4_V_ADD_NC_U32_E32 {V_AW + (t + 1) % 2}, {S_NXT}, 6")
+                e(f"    R4_V_ADD_NC_U32_E32 {V_AX + (t + 1) % 2}, {S_NXT}, 5")
         for _ in wmma_row(t, 0):
             pass
         q = []
         if not last:
             e("    G1250_S_BARRIER_WAIT 0xffff")
             if t + NST < NSTEP:
-                tdm(t + NST)
+                tdm(t + NST, S_STG if BF else None)
             q = ds_loads(t + 1)
         for i in range(1, 4):
             for _ in wmma_row(t, i):
@@ -511,6 +529,20 @@ def gemm():
                     ds(x)
                 q = q[3:]
         assert not q
+        if BF:
+            e(f"    R4_S_MOV_B32 {S_STG}, {S_NXT}")
+
+    first = 0
+    if BF:                                              # pairs of steps with tensor loads ahead: a loop, the code stays small
+        first = (NSTEP - NST) // 2 * 2
+        label(".k")
+        step(0)
+        step(1)
+        e(f"    R4_S_ADD_CO_U32 {S_IT}, {S_IT}, R_IMM(2)")
+        e(f"    R4_S_CMP_LT_U32 {S_IT}, R_IMM({first})")
+        br("R4_S_CBRANCH_SCC1 .k")
+    for t in range(first, NSTEP):
+        step(t)
     # ---- partial sums: [group][slice][64 rows of a wave][tile i 8 + j], a tile as its registers lie
     mode0()
     e(f"    R4_S_LSHL_B32 {T0}, {S_GRP}, R_IMM(2)")
