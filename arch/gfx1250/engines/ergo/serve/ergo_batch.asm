@@ -511,6 +511,7 @@ extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
+extern kfd_mgpu_set_cluster
 extern kfd_mgpu_enqueue_sys
 extern kfd_mgpu_stamp_init
 extern kfd_mgpu_stamp_set_kernel
@@ -3606,17 +3607,27 @@ cb_disp_moe_fused:
     cmp     dword [ergo_moe_fused_c4], 0
     cmovne  esi, ecx
     call    cb_get_kern
+    mov     r13, rax
+    mov     edi, 1
+    mov     ecx, MOE_FUSED_M64_C4_CLUSTER
+    cmp     dword [ergo_moe_fused_c4], 0
+    cmovne  edi, ecx
+    mov     esi, 1
+    mov     edx, 1
+    call    kfd_mgpu_set_cluster
+    mov     rax, r13
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, r14d
     shl     ecx, 7
     mov     edi, ebx
     mov     r8d, MOE_FUSED_M64_BLOCK_X
-    mov     eax, MOE_FUSED_M64_C4_BLOCK_X | (MOE_FUSED_M64_C4_CLUSTER << 16)
-    cmp     dword [ergo_moe_fused_c4], 0
-    cmovne  r8d, eax
     mov     r9d, MOE_FUSED_M64_LDS
     call    kfd_mgpu_enqueue
+    mov     edi, 1                          ; later dispatches are plain again
+    mov     esi, 1
+    mov     edx, 1
+    call    kfd_mgpu_set_cluster
     add     rsp, 8
     pop     r15
     pop     r14
