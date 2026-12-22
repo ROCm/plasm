@@ -760,7 +760,8 @@ ergo_ar_own_ffn:    dd 0                ; token-parallel steps of up to this man
 cb_ar_oa_now:       dd 0                ; this step's attention takes that path
 cb_ar_of_now:       dd 0                ; ... its MoE layers
 cb_ar_of_lay:       dd 0                ; ... this layer's FFN
-global ergo_ar_own_attn, ergo_ar_own_ffn
+ergo_ar_own_img:    dd 0                ; its o_proj image: 0 = by rows (cb_disp_dense), 1 = m64 b6, 2 = m128 b6, 3 = m128 b4 (test only: same results)
+global ergo_ar_own_attn, ergo_ar_own_ffn, ergo_ar_own_img
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
 cb_sm_ov_now:       dd 0                ; this step takes that path
@@ -3778,6 +3779,11 @@ cb_disp_dense:
     mov     eax, [rax + 4]
     cmp     dword [cb_dg_push], 2
     jne     .kid_sel
+    mov     eax, [ergo_ar_own_img]
+    dec     eax
+    cmp     eax, 3
+    lea     eax, [eax + CK_DG_9]
+    jb      .kid_sel
     mov     eax, CK_DG_9            ; owner push: these three have such a build
     cmp     r15d, 256
     jbe     .kid_sel
