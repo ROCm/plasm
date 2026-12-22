@@ -363,20 +363,24 @@ int main(int argc, char **argv) {
         ok &= good;
     }
     /* DSV41_SEAM_TG1_MAX: with the cluster build a raised limit moves exactly the seam launches up to it to tg1 as
-     * 10-workgroup clusters, also where a tg8 range overlaps; without the cluster build it changes nothing */
+     * 10-workgroup clusters, also where a tg8 range overlaps; without the cluster build it changes nothing. The v2
+     * build (DSV41_SEAM_TG1_V2) raises the cap from 64 to 96 and only that; a limit above the cap is cut to it */
     {
-        uint32_t moved = 0, nseam = 0, bad = 0;
-        for (int cl = 0; cl < 2 && !bad; ++cl) for (uint32_t mx = 16; mx <= PL_SEAM_TG1_CLUSTER_MAX_M && !bad; mx += 8) {
+        uint32_t moved = 0, nseam = 0, bad = 0, top = 0;
+        for (int v2 = 0; v2 < 2; ++v2) for (int cl = 0; cl < 2 && !bad; ++cl) for (uint32_t mx = 16; mx <= PL_SEAM_TG1_V2_MAX_M && !bad; mx += 8) {
+            const uint32_t cap = !cl ? 16u : v2 ? 96u : 64u, lim = cl ? (mx < cap ? mx : cap) : 16u;
+            dsv41_kernels_use_seam_tg1_v2(v2);
             dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg8(1, 16, PL_SEAM_TG8_MAX_M);
             dsv41_kernels_use_seam_cluster(cl); dsv41_kernels_set_seam_tg1_max(mx);
+            if (dsv41_seam_tg1_cap() != cap || dsv41_seam_tg1_max() != lim || dsv41_seam_tg1_v2() != (v2 && cl)) bad = 1;
             for (uint32_t M = 1; M <= 130 && !bad; ++M) {
                 const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
                 if (dsv41_plan_step(&P, M, f)) continue;
                 for (uint32_t i = 0; i < P.n && !bad; ++i) {
                     const Dsv41Launch *l = &P.l[i];
                     if (!dsv41_kernel_has_tg1(l->kernel)) { if (l->cluster) bad = 1; continue; }
-                    const uint32_t want = l->M <= (cl ? mx : 16u) ? 1 : 8;
-                    ++nseam; moved += want == 1 && l->M > 16;
+                    const uint32_t want = l->M <= lim ? 1 : 8;
+                    ++nseam; moved += want == 1 && l->M > 16; top += want == 1 && l->M > 64;
                     if (dsv41_launch_seam_tg(l) != want || l->grid_wgs != (l->M + want - 1) / want * 10 || l->cluster != (cl && want == 1 ? 10 : 0)) bad = 1;
                     if (bad) printf("  seam tg1 max %u cluster %d M %u launch %u: tg %u grid %u cluster %u\n", mx, cl, M, i,
                                     dsv41_launch_seam_tg(l), l->grid_wgs, l->cluster);
@@ -384,9 +388,9 @@ int main(int argc, char **argv) {
             }
         }
         dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M); dsv41_kernels_set_seam_tg1_max(PL_SEAM_TG1_MAX_M);
-        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_cluster(0);
-        const int good = !bad && moved > 100 && nseam > moved;
-        printf("seam tg1 max: %u seam launches, %u moved to tg1 clusters: %s\n", nseam, moved, good ? "PASS" : "FAIL");
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_cluster(0); dsv41_kernels_use_seam_tg1_v2(0);
+        const int good = !bad && moved > 100 && nseam > moved && top > 100;
+        printf("seam tg1 max: %u seam launches, %u moved to tg1 clusters, %u of them above M 64 (v2 only): %s\n", nseam, moved, top, good ? "PASS" : "FAIL");
         ok &= good;
     }
     /* big plain decode steps (C512_PLAN.md): logits on every row, K_HEAD (48-row tiles) + exchange _big, no DSpark */

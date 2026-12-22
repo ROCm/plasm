@@ -26,6 +26,7 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san index_test index_vali
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 DSV41_SEAM_TG16=1 ./test_kargs
 	DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
+	DSV41_SEAM_TG1_V2=1 DSV41_SEAM_TG1_MAX=96 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_KV4=1 ./test_kargs
 	DSV41_GEMM_MID_MIN=64 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 ./test_kargs

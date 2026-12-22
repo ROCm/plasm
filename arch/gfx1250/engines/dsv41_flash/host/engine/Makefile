@@ -20,7 +20,7 @@ CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(MOE_INC)
 ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
-test: test_lamport test_engine test_engine_tdm test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16
+test: test_lamport test_engine test_engine_tdm test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate
 	./test_lamport
 	./test_text_window
 	./test_engine $(BLOBS)
@@ -34,6 +34,15 @@ test: test_lamport test_engine test_engine_tdm test_engine_l0_dry test_engine_te
 	grep -Fxq "  FAIL seam tg16 blob not loaded" tg16_missing.log && echo "tg16 on without the _tg16_push blob: caught PASS"
 	rc=0; DSV41_SEAM_PUSH=0 DSV41_SEAM_TG16=1 ./test_engine $(BLOBS) > tg16_nopush.log 2>&1 || rc=$$?; test "$$rc" -eq 1
 	grep -Fxq "  FAIL seam tg16 blob not loaded" tg16_nopush.log && grep -Fxq "  FAIL seam tg16 without push" tg16_nopush.log && echo "tg16 on without push: caught PASS"
+	for v in 0 1; do DSV41_SEAM_PUSH=1 DSV41_SEAM_TG1_V2=$$v ./test_engine $(BLOBS) > tg1_v$$v.log 2>&1; grep -x "ENGINE_OK" tg1_v$$v.log && grep -x "SEAM_CLUSTERS_OK" tg1_v$$v.log || exit 1; done
+	rc=0; DSV41_SEAM_PUSH=1 DSV41_SEAM_TG1_V2=1 ./test_engine notg1v2 $(NOHC) > tg1v2_missing.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -Fq "init failed: missing seam tg1 v2 blob" tg1v2_missing.log && echo "tg1 v2 on without its blob: caught PASS"
+	rc=0; DSV41_SEAM_PUSH=0 DSV41_SEAM_TG1_V2=1 ./test_engine $(BLOBS) > tg1v2_nopush.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -Fq "init failed: seam tg1 v2 needs the push builds" tg1v2_nopush.log && echo "tg1 v2 on without push: caught PASS"
+	cp -r notg1v2 swapv2 && cp ../../hc/hc_build/k_dsv41_hc_seam_tg1_push.bin swapv2/k_dsv41_hc_seam_tg1_v2_push.bin
+	rc=0; DSV41_SEAM_PUSH=1 DSV41_SEAM_TG1_V2=1 ./test_engine swapv2 $(NOHC) > tg1v2_swap.log 2>&1 || rc=$$?; rm -rf swapv2; test "$$rc" -eq 1
+	grep -Fq "FAIL seam tg1 code is not" tg1v2_swap.log && echo "the old blob under the v2 name: caught PASS"
+	./test_lp_gate
 	DSV41_KV4=1 ./test_kvmem $(BLOBS) > kv4.log 2>&1
 	grep -x "KVMEM_OK" kv4.log
 	DSV41_EARLY_KICK=7 ./test_engine $(BLOBS) > early_kick.log
@@ -47,6 +56,13 @@ test: test_lamport test_engine test_engine_tdm test_engine_l0_dry test_engine_te
 	./test_engine_l0_dry $(FIX) $(BLOBS) --dry
 	rm -rf tdm_blobs && mkdir tdm_blobs
 	./test_engine_tdm tdm_blobs $(BLOBS)
+
+notg1v2: $(wildcard ../../hc/hc_build/*.bin)
+	rm -rf $@ && mkdir $@ && cp ../../hc/hc_build/*.bin $@/ && rm -f $@/*_tg1_v2_push.bin
+
+# the overlap gate: no producer / seam overlap for clusters above M 16 (needs the engine's static functions)
+test_lp_gate: test_lp_gate.c fake_kfd.c $(ENGINE)
+	$(CC) $(CFLAGS) -o $@ test_lp_gate.c fake_kfd.c $(OBJS) -lm -lpthread
 
 nopush notg16: $(wildcard ../../hc/hc_build/*.bin)
 	rm -rf $@ && mkdir $@ && cp ../../hc/hc_build/*.bin $@/

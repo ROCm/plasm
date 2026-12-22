@@ -527,6 +527,7 @@ int main(void) {
     if (getenv("DSV41_SEAM_TG1")) { dsv41_kernels_use_seam_tg1(1); printf("seam tg1 on\n"); }
     if (getenv("DSV41_SEAM_TG1_MAX")) {   /* the cluster build uses no counters */
         dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1);
+        if (getenv("DSV41_SEAM_TG1_V2")) dsv41_kernels_use_seam_tg1_v2(1);
         dsv41_kernels_set_seam_tg1_max((uint32_t)atoi(getenv("DSV41_SEAM_TG1_MAX"))); printf("seam tg1 clusters up to M %u\n", dsv41_seam_tg1_max());
     }
     if (getenv("DSV41_SEAM_TG2")) { dsv41_kernels_use_seam_tg2(1); printf("seam tg2 on\n"); }

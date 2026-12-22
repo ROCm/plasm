@@ -101,7 +101,10 @@ class Args(ctypes.Structure):
 assert ctypes.sizeof(Args) == 216
 # HC_TG=1 tests the 1-token-per-group build (libhcseam_cpu_tg1.so); every output must match the TG=4 one
 TG = int(os.environ.get('HC_TG', '4'))
-lib = ctypes.CDLL(os.path.join(HERE, 'libhcseam_cpu.so' if TG == 4 else f'libhcseam_cpu_tg{TG}.so'))
+# HC_PUSH=1 tests the push builds: part is a slot array (HC_PART_EMPTY between launches), no counters. HC_LIB names the library
+PUSH = os.environ.get('HC_PUSH', '0') == '1'
+lib = ctypes.CDLL(os.path.join(HERE, os.environ.get('HC_LIB') or ('libhcseam_cpu.so' if TG == 4 else f'libhcseam_cpu_tg{TG}.so')))
+PART_EMPTY = np.uint32(0xFFFFFFFF)
 lib.dsv41_hc_seam_cpu.argtypes = [ctypes.POINTER(Args), ctypes.c_int]
 
 
@@ -113,7 +116,7 @@ def run_kernel(src, R, coef, fn, base, scale, w, seed=0, with_xn=True, src_kind=
     M = R.shape[0]
     groups = (M + TG - 1) // TG
     b = dict(S=np.zeros_like(R), coef_out=np.full((M, 24), np.nan, f32), xb=np.zeros((M, D), np.uint16),
-             part=np.zeros((M, 10, 26), f32), counters=np.zeros(groups, np.uint32),
+             part=np.full((M, 10, 26), PART_EMPTY, np.uint32).view(f32) if PUSH else np.zeros((M, 10, 26), f32), counters=np.zeros(groups, np.uint32),
              xq=np.zeros((M, D), np.uint8), xs=np.zeros((M, D // 32), np.uint8),
              xn=np.zeros((M, D), np.uint16) if with_xn else None)
     a = Args()
@@ -126,7 +129,15 @@ def run_kernel(src, R, coef, fn, base, scale, w, seed=0, with_xn=True, src_kind=
     a.norm_eps, a.hc_eps, a.sinkhorn_iters, a.src_kind = 1e-20, 1e-6, 20, src_kind
     b['err'] = np.zeros(1, np.uint32)
     a.lamport_err = b['err'].ctypes.data
+    push = PUSH and hasattr(lib, 'part_unfilled')        # bitexact/cmp_seam.py swaps in the reference library
+    if push:
+        ctypes.c_int.in_dll(lib, 'part_unfilled').value = 0
+        ctypes.c_int.in_dll(lib, 'part_overwrite').value = 0
     lib.dsv41_hc_seam_cpu(ctypes.byref(a), seed)
+    b['part_state'] = (True, 0, 0)
+    if push:
+        b['part_state'] = (bool(np.all(b['part'].view(np.uint32) == PART_EMPTY)),
+                           ctypes.c_int.in_dll(lib, 'part_unfilled').value, ctypes.c_int.in_dll(lib, 'part_overwrite').value)
     b['reductions'] = ctypes.c_int.in_dll(lib, 'dsv41_hc_seam_cpu_reductions').value
     b['groups'] = groups
     return b
@@ -177,6 +188,8 @@ def compare(name, k, ref, fn_present=True):
         fails.append(f"xq codes off {np.count_nonzero(dq)} scales off {ds}")
     if np.any(k['counters']):
         fails.append('counters not reset')
+    if k['part_state'] != (True, 0, 0):
+        fails.append('part slots (re-armed, unfilled, overwritten) = %s' % (k['part_state'],))
     if k['reductions'] != k['groups']:
         fails.append(f"{k['reductions']} reductions for {k['groups']} token groups")
     print(f"{name:28s} {'PASS' if not fails else 'FAIL: ' + '; '.join(fails)}")

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the hc blobs (hc_build/): seam, ar_push, router (M <= 96), router_m16 and router_big (M <= 4096,
 # prefill; not in the default set until its GPU check passes). CPU only.
-# Usage: hc_src/build.sh [seam|seam_tg1|seam_tg2|seam_push|seam_tg1_push|seam_tg2_push|seam_tg8_push|
+# Usage: hc_src/build.sh [seam|seam_tg1|seam_tg2|seam_push|seam_tg1_push|seam_tg1_v2_push|seam_tg2_push|seam_tg8_push|
 #        seam_tg16_push|push|router|router_m16|router_big|router_v3 ...]
 #        (default: seam push router router_m16)
 set -e
@@ -32,6 +32,10 @@ for t in $targets; do
     # TG 1: one 10-workgroup hardware cluster per token (needs the cluster dispatch packet)
     seam_tg1_push)  one hc_seam_tg1_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
                         "-DHC_TG=1 -DHC_PUSH=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_FN_DEPTH=6" _tg1_push ;;
+    # TG 1, second flow for the common seam (HC_C1, all switches): loads first, sums on 4 waves, phase 4 before Sinkhorn.
+    # Same arguments, LDS and outputs (bit-identical) as seam_tg1_push
+    seam_tg1_v2_push) one hc_seam_tg1_v2_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
+                        "-DHC_TG=1 -DHC_PUSH=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_FN_DEPTH=6 -DHC_C1=63" _tg1_v2_push ;;
     seam_tg2_push)  one hc_seam_tg2_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt "-DHC_TG=2 -DHC_PUSH=1" _tg2_push ;;
     # 8- and 16-token groups (M > 64): WMMA mixes, split phase 4, wide phase 1, half-wave phase 3
     seam_tg8_push)  one hc_seam_tg8_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \

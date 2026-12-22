@@ -44,6 +44,15 @@ seam-tg1: libhcseam_cpu_tg1.so libarpush_cpu.so bitexact/libref.so
 	HC_TG=1 python3 -I test_hc_seam.py
 	HC_TG=1 python3 -I bitexact/cmp_seam.py
 
+# the cluster builds: seam_tg1_push (HC_C1 0) and seam_tg1_v2_push (HC_C1 63), both byte for byte against the reference
+libhcseam_cpu_tg1_cl%.so: $(SRC) ../hc_src/dsv41_hc_seam.h ../hc_src/dsv41_router_wave_cpu.h
+	g++ -O2 -std=c++17 -Wall -Wextra -Werror -Wno-unknown-pragmas -DHC_CPU -DHC_PUSH=1 -DHC_TG=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_C1=$* -shared -fPIC -o $@ $(SRC)
+seam-tg1-v2: libhcseam_cpu_tg1_cl0.so libhcseam_cpu_tg1_cl63.so libarpush_cpu.so bitexact/libref.so
+	set -e; for c in 0 63; do \
+		HC_LIB=libhcseam_cpu_tg1_cl$$c.so HC_TG=1 HC_PUSH=1 python3 -I test_hc_seam.py; \
+		HC_LIB=libhcseam_cpu_tg1_cl$$c.so HC_TG=1 HC_PUSH=1 python3 -I bitexact/cmp_seam.py; \
+	done
+
 kfd_mgpu.o: $(RT)/kfd_mgpu.asm
 	$(NASM) $(NASM_INC) -f elf64 $< -o $@
 
@@ -91,6 +100,18 @@ seam-poll:
 		$(CXX) -std=c++17 -O2 -Wno-unknown-pragmas -DHC_TG=$$tg -fsanitize=undefined -fno-sanitize-recover=all test_lamport_batch.cpp -o test_lamport_batch$$tg; \
 		./test_lamport_batch$$tg; \
 	done
+
+# late, half-written and out-of-order inbox words through the device poll loop of the HC_C1 flow; the two mutants that
+# test only one half of a word must fail
+.PHONY: seam-late
+LATE = $(CXX) -std=c++17 -O2 -w -DHC_PUSH=1 -DHC_TG=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_C1=63 -I../hc_src
+seam-late: libhcseam_cpu_tg1_cl0.so
+	$(LATE) -DSEAM_SRC='"../hc_src/dsv41_hc_seam.cpp"' test_late.cpp -o test_late -ldl && ./test_late ./libhcseam_cpu_tg1_cl0.so
+	set -e; for h in '(w \& 0xffffu)' '(w >> 16)'; do \
+		sed "s/return ((w & 0xffffu) == 0x8000u) | ((w >> 16) == 0x8000u);/return $$h == 0x8000u;/" $(SRC) > late_mut.cpp; \
+		! cmp -s late_mut.cpp $(SRC); $(LATE) -DSEAM_SRC='"late_mut.cpp"' test_late.cpp -o late_mut -ldl; \
+		! ./late_mut ./libhcseam_cpu_tg1_cl0.so > late_mut.log; grep -q "^SEAM_LATE_FAIL" late_mut.log; \
+	done; rm -f late_mut late_mut.cpp late_mut.log; echo "one-half mutants: caught PASS"
 
 # served blobs from the committed asm (hc_src/build.sh regenerates the asm from the C++)
 BLOBS = $(patsubst %.asm,%.bin,$(wildcard ../hc_build/k_*.asm))

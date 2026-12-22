@@ -189,8 +189,12 @@ static uint32_t g_gemm_mid_min = PL_GEMM_MID_MIN_M;
 void dsv41_kernels_set_gemm_mid_min(uint32_t m) { g_gemm_mid_min = m; }
 static int g_seam_tg1, g_seam_tg2, g_seam_tg16, g_seam_tg8, g_seam_cluster;
 static uint32_t g_tg1_max = PL_SEAM_TG1_MAX_M;
+static int g_seam_tg1_v2;
 void dsv41_kernels_set_seam_tg1_max(uint32_t m) { g_tg1_max = m; }
-uint32_t dsv41_seam_tg1_max(void) { return g_seam_cluster ? g_tg1_max : PL_SEAM_TG1_MAX_M; }
+void dsv41_kernels_use_seam_tg1_v2(int on) { g_seam_tg1_v2 = on != 0; }
+int dsv41_seam_tg1_v2(void) { return g_seam_tg1 && g_seam_cluster && g_seam_tg1_v2; }
+uint32_t dsv41_seam_tg1_cap(void) { return !g_seam_cluster ? PL_SEAM_TG1_MAX_M : dsv41_seam_tg1_v2() ? PL_SEAM_TG1_V2_MAX_M : PL_SEAM_TG1_CLUSTER_MAX_M; }
+uint32_t dsv41_seam_tg1_max(void) { const uint32_t c = dsv41_seam_tg1_cap(); return !g_seam_cluster ? c : g_tg1_max < c ? g_tg1_max : c; }
 static uint32_t g_tg8_min = PL_SEAM_TG8_MIN_M, g_tg8_max = PL_SEAM_TG8_MAX_M;
 void dsv41_kernels_use_seam_tg16(int on) { g_seam_tg16 = on != 0; }
 void dsv41_kernels_use_seam_tg8(int on, uint32_t min_m, uint32_t max_m) { g_seam_tg8 = on != 0; g_tg8_min = min_m; g_tg8_max = max_m; }

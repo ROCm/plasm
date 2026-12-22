@@ -304,6 +304,14 @@ int dsv41_launch_big(const Dsv41Launch *l);
  * DSV41_SEAM_CLUSTER=1. Without the cluster build the limit stays 16 (M counters must fit KC_SEAM's 32 u32). */
 #define PL_SEAM_TG1_CLUSTER_MAX_M 64u
 void dsv41_kernels_set_seam_tg1_max(uint32_t m);
+/* opt-in (DSV41_SEAM_TG1_V2=1, needs the cluster build): the tg1 launches run "<stem>_tg1_v2_push.bin" (HC_C1: same
+ * kernargs, LDS and clusters, bit-identical outputs). Its DSV41_SEAM_TG1_MAX goes to 96 instead of 64; unset, the limit
+ * stays 16. Where tg1 replaces tg8 (or tg16) the mixes are summed in another order, so
+ * coef_out differs in the last bits; where it replaces tg2 or tg4 the outputs are bit-identical. */
+#define PL_SEAM_TG1_V2_MAX_M 96u
+void dsv41_kernels_use_seam_tg1_v2(int on);
+int dsv41_seam_tg1_v2(void);
+uint32_t dsv41_seam_tg1_cap(void);   /* largest DSV41_SEAM_TG1_MAX of the selected build: 16, 64 or 96 */
 uint32_t dsv41_seam_tg1_max(void);
 #define PL_SEAM_TG1_LDS   27656u
 /* the M32X64 and K4 GEMM builds (when on) start above this M; DSV41_GEMM_MID_MIN overrides (32..95) */

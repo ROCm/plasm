@@ -134,6 +134,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         char name[256];
         const size_t L = strlen(ki->blob);
         const int push = g_seam_push && dsv41_kernel_has_tg1(k);
+        const int tg1_v2 = tg1 && dsv41_seam_tg1_v2();  /* its blob exists only with push */
+        if (tg1_v2 && !push) { *why = "seam tg1 v2 needs the push builds (DSV41_SEAM_PUSH=1)"; return -2; }
         const int tile = (g_gu_tile && (k == K_MOE_GU || k == K_MOE_GU_SH)) ||
                          (g_dn_tile && (k == K_MOE_DN || k == K_MOE_DN_SH));
         const int big2d = g_gemm_big2d && big && k == K_GEMM_M6;
@@ -159,7 +161,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         } else if (var || push || tile || plane) {
             if (L < 4 || L + 18 >= sizeof name || strcmp(ki->blob + L - 4, ".bin")) { *why = "blob name"; return -2; }
             snprintf(name, sizeof name, "%.*s%s%s%s.bin", (int)(L - 4), ki->blob,
-                     !var ? "" : big ? "_big" : tg1 ? "_tg1" : tg2 ? "_tg2" : kv4 ? "_kv4" : tg16 ? "_tg16" : "_tg8",
+                     !var ? "" : big ? "_big" : tg1_v2 ? "_tg1_v2" : tg1 ? "_tg1" : tg2 ? "_tg2" : kv4 ? "_kv4" : tg16 ? "_tg16" : "_tg8",
                      push ? "_push" : "",
                      tile ? "_tile" : plane ? "_plane" : "");
         } else snprintf(name, sizeof name, "%s", ki->blob);
@@ -191,6 +193,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && big && k == K_MOE_GU) { *why = "missing k_dsv41_moe_gu_w4a8_big_tile.bin"; return -2; }
         if (!b && big && k == K_MOE_DN) { *why = "missing k_dsv41_moe_dn_w4a8_k640_big_tile.bin"; return -2; }
         if (!b && plane) { *why = "missing dense GEMM plane blob"; return -2; }
+        if (!b && tg1_v2) { *why = "missing seam tg1 v2 blob (k_dsv41_hc_seam_tg1_v2_push.bin)"; return -2; }
         if (!b && tg8) { *why = "missing seam tg8 blob (k_dsv41_hc_seam*_tg8_push.bin)"; return -2; }
         if (!b) continue;
         if (n < 260) { free(b); *why = "blob shorter than descriptor + code"; return -2; }

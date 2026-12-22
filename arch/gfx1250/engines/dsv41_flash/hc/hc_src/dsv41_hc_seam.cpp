@@ -224,6 +224,21 @@ DEV void lamport_take_all(const Dsv41HcSeamArgs& a, int g, int d, uint32_t w[HC_
 }
 #endif
 
+#if defined(HC_C1) && HC_C1
+#if defined(HC_CPU) && defined(HC_TEST_POLL)               // CPU test of the device poll loop (test_late.cpp)
+DEV uint32_t lam_ld1(uint32_t* b, uint32_t off) { return __hip_atomic_load((uint32_t*)((char*)b + off), 0, 0); }
+DEV void lam_arm1(uint32_t* b, uint32_t off) { __hip_atomic_store((uint32_t*)((char*)b + off), HC_LAMPORT_EMPTY, 0, 0); }
+#elif defined(HC_CPU)
+DEV uint32_t lam_ld1(uint32_t* b, uint32_t off) { return *(uint32_t*)((char*)b + off); }
+DEV void lam_arm1(uint32_t* b, uint32_t off) { *(uint32_t*)((char*)b + off) = HC_LAMPORT_EMPTY; }
+#else
+typedef __attribute__((address_space(1))) uint32_t lam_gu32;
+DEV lam_gu32* lam_at(uint32_t* b, uint32_t off) { return (lam_gu32*)((__attribute__((address_space(1))) char*)b + off); }
+DEV uint32_t lam_ld1(uint32_t* b, uint32_t off) { return __hip_atomic_load(lam_at(b, off), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+DEV void lam_arm1(uint32_t* b, uint32_t off) { __hip_atomic_store(lam_at(b, off), HC_LAMPORT_EMPTY, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+#endif
+#endif
+
 struct ThreadState {
     float s[HC_TG][HC_MULT][2];   // bf16-rounded S of the thread's 2 columns
 };   // the partials go straight to sh.red
@@ -1423,6 +1438,400 @@ DEV void cl_phase4(const Dsv41HcSeamArgs& a, int g, int ch, int tid, const float
     *(uint16_t*)(a.xq + (long long)t * HC_DIM + d) = qq;
     if (j == 0) a.xs[(long long)t * (HC_DIM / 32) + grp] = (uint8_t)(e + 127);
 }
+
+// HC_C1 (bit mask, cluster build only; 0 = the code above): a second flow for the common seam (4 sources, S, fn,
+// norm; Lamport or f32 sources). Every other call (first / final seam, Engram post / mix) keeps the flow above.
+// Outputs are bit-identical: every sum keeps its order.
+//   1 LOAD : issue every load of phase 1 before any store or wait: stream, coefficients, norm weights, (tail) base
+//            and scale, sources, then all 24 fn rows. The flow above reloads coef_in before each S value, because
+//            the S stores may alias it, and issues the last 4 fn rows only after the S stores.
+//   2 FENCE: the workgroup barriers order LDS only. No thread reads another thread's global stores inside this
+//            workgroup, so they do not wait for the S / xb / inbox store acks (the first cluster barrier does).
+//   4 SUM  : chunk sums on 4 waves, one per accumulator, then 26 threads add the 4 (s0 + s1) + (s2 + s3).
+//   8 TAKE : every thread loads the words it sums straight from the part slots: no LDS copy, no second workgroup
+//            barrier, and rms in every thread.
+//  16 TAIL : (needs 8) phase 4 before the coefficients, and the re-arm barrier split in signal (after the slot
+//            reads) and wait (last), so Sinkhorn on one wave of the tail chunk delays no other wave.
+//  32 KARG : all 216 bytes of kernel arguments in one burst at entry. The compiler loads each field where it is
+//            first used: a chain of scalar loads over 4 cache lines before the first vector load.
+#ifndef HC_C1
+#define HC_C1 0
+#endif
+#define HC_C1_LOAD  (HC_C1 & 1)
+#define HC_C1_FENCE (HC_C1 & 2)
+#define HC_C1_SUM   (HC_C1 & 4)
+#define HC_C1_TAKE  (HC_C1 & 8)
+#define HC_C1_TAIL  (HC_C1 & 16)
+#define HC_C1_KARG  (HC_C1 & 32)
+#if HC_C1
+static_assert(!HC_C1_TAIL || HC_C1_TAKE, "TAIL needs the rms of TAKE");
+struct C1Regs { uint32_t xw, nw; float base0, base1, scale[3]; };
+struct C1F2 { float x[2]; };
+struct C1F4 { float x[4]; };
+// 32-bit byte offsets from a uniform base (saddr + voffset addressing)
+template <class T, class P> DEV T c1_ld(const P* base, uint32_t off) { T v; __builtin_memcpy(&v, (const char*)base + off, sizeof v); return v; }
+#ifndef HC_CPU
+template <class T, class P> DEV T c1_gld(const P* base, uint32_t off) {
+    return *(const __attribute__((address_space(1))) T*)((const __attribute__((address_space(1))) char*)base + off);
+}
+template <class T, class P> DEV void c1_gst(P* base, uint32_t off, T v) {
+    *(__attribute__((address_space(1))) T*)((__attribute__((address_space(1))) char*)base + off) = v;
+}
+#define C1_SCHED() __builtin_amdgcn_sched_barrier(0)        // the scheduler keeps the loads before it before it
+#else
+#define c1_gld c1_ld
+template <class T, class P> DEV void c1_gst(P* base, uint32_t off, T v) { __builtin_memcpy((char*)base + off, &v, sizeof v); }
+#define C1_SCHED() ((void)0)
+#endif
+DEV bool c1_common(const Dsv41HcSeamArgs& a) {              // dispatch-uniform
+    return a.n_src == 4 && a.S && a.fn && a.norm_w && a.coef_out && !(a.src_kind & HC_SRC_IDENTITY);
+}
+DEV bool c1_empty(uint32_t w) { return ((w & 0xffffu) == 0x8000u) | ((w >> 16) == 0x8000u); }
+
+#if HC_C1_LOAD
+DEV void c1_phase1(const Dsv41HcSeamArgs& a, int g, int ch, int tid, C1Regs& q, Shared& sh) {
+    if (g >= a.M) {                                         // uniform (the grid is M x 10: never taken)
+#pragma unroll
+        for (int m = 0; m < 26; ++m) sh.red[tid][m] = 0.f;
+        q.xw = q.nw = 0u;
+        return;
+    }
+    const uint32_t d = (uint32_t)(ch * HC_CHUNK + 2 * tid), t = (uint32_t)g;
+    const bool lam = (a.src_kind & HC_SRC_LAMPORT) != 0;
+    // small loads first: S needs only these, and loads of one kind complete in order
+    uint32_t rw[HC_MULT];
+#pragma unroll
+    for (int j = 0; j < HC_MULT; ++j) rw[j] = c1_gld<uint32_t>(a.R, (t * HC_MULT + j) * (HC_DIM * 2) + d * 2);
+    C1F4 cv[HC_MIX / 4];
+#pragma unroll
+    for (int i = 0; i < HC_MIX / 4; ++i) cv[i] = c1_gld<C1F4>(a.coef_in, t * (HC_MIX * 4) + 16 * i);
+    q.nw = c1_gld<uint32_t>(a.norm_w, d * 2);
+    if (ch == HC_NCH - 1 && tid < 16) {                     // the tail's coefficient lanes
+        q.base1 = c1_gld<float>(a.base, 32 + 4 * tid);
+        q.base0 = c1_gld<float>(a.base, 4 * (tid & 7));
+        const C1F2 s01 = c1_gld<C1F2>(a.scale, 0);
+        q.scale[0] = s01.x[0]; q.scale[1] = s01.x[1]; q.scale[2] = c1_gld<float>(a.scale, 8);
+    }
+    const uint32_t so = (t * (uint32_t)a.src_ld + d) * 2;   // bytes, bf16 rows (f32 rows: twice this)
+    uint32_t lw[4] = {0u, 0u, 0u, 0u};
+    C1F2 fw[4] = {};
+    if (lam) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) lw[s] = lam_ld1((uint32_t*)a.src[s], so);
+    } else {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) fw[s] = c1_gld<C1F2>(a.src[s], so * 2);
+    }
+    C1F2 f[HC_MIX][HC_MULT];
+#pragma unroll
+    for (int m = 0; m < HC_MIX; ++m)
+#pragma unroll
+        for (int k = 0; k < HC_MULT; ++k) f[m][k] = c1_gld<C1F2>(a.fn, d * 4 + (uint32_t)(m * HC_FLAT + k * HC_DIM) * 4);
+
+    float v0 = 0.f, v1 = 0.f;
+    if (lam) {
+        // Lamport receive: all four words again until none is empty (a complete word never changes before the
+        // re-arm below; one round trip per round instead of one per empty source)
+        for (uint32_t n = 0; c1_empty(lw[0]) | c1_empty(lw[1]) | c1_empty(lw[2]) | c1_empty(lw[3]); ++n) {
+#if defined(HC_CPU) && !defined(HC_TEST_POLL)
+            lamport_unfilled = 1;                           // the GPU would keep polling
+            if (a.lamport_err) *a.lamport_err = 1;
+            break;
+#else
+            if (n == (1u << 20)) {
+                if (a.lamport_err) __hip_atomic_store(a.lamport_err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                break;
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) lw[s] = lam_ld1((uint32_t*)a.src[s], so);
+#endif
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            lam_arm1((uint32_t*)a.src[s], so);
+            v0 += bf2f((uint16_t)(lw[s] & 0xffffu));
+            v1 += bf2f((uint16_t)(lw[s] >> 16));
+        }
+    } else {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) { v0 += fw[s].x[0]; v1 += fw[s].x[1]; }
+    }
+    const float o[2] = {bfr(v0), bfr(v1)};
+    float r[HC_MULT][2], S[HC_MULT][2], ssq = 0.f;
+#pragma unroll
+    for (int j = 0; j < HC_MULT; ++j) { r[j][0] = bf2f((uint16_t)(rw[j] & 0xffffu)); r[j][1] = bf2f((uint16_t)(rw[j] >> 16)); }
+#pragma unroll
+    for (int k = 0; k < HC_MULT; ++k) {
+#pragma unroll
+        for (int dd = 0; dd < 2; ++dd) {
+            float mix = cv[2].x[k] * r[0][dd];
+            mix += cv[3].x[k] * r[1][dd];
+            mix += cv[4].x[k] * r[2][dd];
+            mix += cv[5].x[k] * r[3][dd];
+            const float sv = bfr(cv[1].x[k] * o[dd] + mix);
+            S[k][dd] = sv;
+            ssq += sv * sv;
+        }
+    }
+    float xsq = 0.f;
+    uint32_t xw = 0u;
+#pragma unroll
+    for (int dd = 0; dd < 2; ++dd) {
+        float x = cv[0].x[0] * S[0][dd];
+        x += cv[0].x[1] * S[1][dd];
+        x += cv[0].x[2] * S[2][dd];
+        x += cv[0].x[3] * S[3][dd];
+        const uint16_t xb = f2bf(x);
+        xw |= (uint32_t)xb << (16 * dd);
+        xsq += bf2f(xb) * bf2f(xb);
+    }
+    q.xw = xw;
+#pragma unroll
+    for (int k = 0; k < HC_MULT; ++k)
+        c1_gst<uint32_t>(a.S, (t * HC_MULT + k) * (HC_DIM * 2) + d * 2, (uint32_t)f2bf(S[k][0]) | ((uint32_t)f2bf(S[k][1]) << 16));
+    c1_gst<uint32_t>(a.xb, t * (HC_DIM * 2) + d * 2, xw);
+    sh.red[tid][24] = ssq;
+    sh.red[tid][25] = xsq;
+#pragma unroll
+    for (int m = 0; m < HC_MIX; ++m) {
+        float p = 0.f;
+#pragma unroll
+        for (int k = 0; k < HC_MULT; ++k)
+#pragma unroll
+            for (int dd = 0; dd < 2; ++dd) p += S[k][dd] * f[m][k].x[dd];
+        sh.red[tid][m] = p;
+    }
+}
+#endif
+
+#if HC_C1_SUM
+// level 1: accumulator q = wave (threads 0..127) of column i, into the row's spare word (column 26 of red)
+DEV void c1_sum1(int tid, Shared& sh) {
+    const int q = tid >> 5, i = tid & 31;
+    if (q >= 4 || i >= 26) return;
+    float v[HC_THREADS / 4], s = 0.f;                       // all loads first, then the additions in row order
+#pragma unroll
+    for (int r = 0; r < HC_THREADS / 4; ++r) v[r] = sh.red[4 * r + q][i];
+    C1_SCHED();
+#pragma unroll
+    for (int r = 0; r < HC_THREADS / 4; ++r) s += v[r];
+    sh.red[tid][26] = s;
+}
+DEV float c1_sum2(int tid, const Shared& sh) {              // tid < 26
+    return (sh.red[tid][26] + sh.red[32 + tid][26]) + (sh.red[64 + tid][26] + sh.red[96 + tid][26]);
+}
+#endif
+
+// phase 4 from registers (LOAD) or memory, rms in a register
+DEV void c1_phase4(const Dsv41HcSeamArgs& a, int g, int ch, int tid, const C1Regs& q, float rms) {
+    const int lane = tid & 31, j = lane & 15;
+    const uint32_t d = (uint32_t)(ch * HC_CHUNK + 2 * tid), grp = d / 32, t = (uint32_t)g;
+    const bool live = g < a.M;                              // uniform; the half wave's max still runs
+    float y[2], amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float x = bf2f((uint16_t)(q.xw >> (16 * i)));
+        y[i] = bfr(bf2f((uint16_t)(q.nw >> (16 * i))) * (x * rms));
+        amax = fmaxf(amax, fabsf(y[i]));
+    }
+    amax = max16(live ? amax : 0.f, lane);
+    if (!live) return;
+    if (a.xn) c1_gst<uint32_t>(a.xn, t * (HC_DIM * 2) + d * 2, (uint32_t)f2bf(y[0]) | ((uint32_t)f2bf(y[1]) << 16));
+    const int e = ue8m0_exp(amax);
+    const float inv = __builtin_bit_cast(float, (uint32_t)(127 - e) << 23);
+    const float q0 = fminf(fmaxf(y[0] * inv, -448.f), 448.f), q1 = fminf(fmaxf(y[1] * inv, -448.f), 448.f);
+#if defined(HC_CPU) || HC_SW_FP8
+    const uint16_t qq = (uint16_t)(f2e4m3(q0) | ((uint16_t)f2e4m3(q1) << 8));
+#else
+    const uint16_t qq = (uint16_t)__builtin_amdgcn_cvt_pk_fp8_f32(q0, q1, 0, false);
+#endif
+    c1_gst<uint16_t>(a.xq, t * HC_DIM + d, qq);
+    if (j == 0) c1_gst<uint8_t>(a.xs, t * (HC_DIM / 32) + grp, (uint8_t)(e + 127));
+}
+
+#if HC_C1_TAKE
+struct C1Take { float ssq, xsq, sA, sB; };
+// this thread's words of every chunk, straight from the part slots, summed in chunk order (as phase3_par):
+// ssq(xB) in every thread; the tail's first 16 lanes also ssq(S) and mixes 8 + j and j (j < 8)
+DEV C1Take c1_take(const Dsv41HcSeamArgs& a, int g, bool coef, int tid) {
+    C1Take r = {0.f, 0.f, 0.f, 0.f};
+    if (g >= a.M) return r;
+    uint32_t wx[HC_NCH], ws[HC_NCH], wa[HC_NCH], wb[HC_NCH];
+#pragma unroll
+    for (int c = 0; c < HC_NCH; ++c) wx[c] = part_ld(part_slot(a, g, c, 25));
+    const int j = tid & 15;
+    if (coef) {
+#pragma unroll
+        for (int c = 0; c < HC_NCH; ++c) {
+            ws[c] = part_ld(part_slot(a, g, c, 24));
+            wa[c] = part_ld(part_slot(a, g, c, 8 + j));
+            wb[c] = part_ld(part_slot(a, g, c, j & 7));
+        }
+#pragma unroll
+        for (int c = 0; c < HC_NCH; ++c) {
+            float f;
+            __builtin_memcpy(&f, &ws[c], 4); r.ssq += f;
+            __builtin_memcpy(&f, &wa[c], 4); r.sA += f;
+            __builtin_memcpy(&f, &wb[c], 4); r.sB += f;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < HC_NCH; ++c) { float f; __builtin_memcpy(&f, &wx[c], 4); r.xsq += f; }
+    return r;
+}
+DEV float c1_rms(const Dsv41HcSeamArgs& a, float xsq) { return 1.f / sqrtf(xsq * (1.f / HC_DIM) + a.norm_eps); }
+#ifdef HC_CPU
+// the 16 lanes together (the arithmetic of the CPU phase3_par)
+DEV void c1_coef16(const Dsv41HcSeamArgs& a, int g, const C1Take* k, const C1Regs* q) {
+    float* out = a.coef_out + (long long)g * HC_MIX;
+    const float eps = a.hc_eps, rs = 1.f / sqrtf(k[0].ssq * (1.f / HC_FLAT) + a.norm_eps);
+    float x[16], e[16], cm[16], y[16];
+    for (int j = 0; j < 16; ++j) {
+        if (j < 8) out[j] = j < 4 ? sigm((k[j].sB * rs) * q[j].scale[0] + q[j].base0) + eps : 2.f * sigm((k[j].sB * rs) * q[j].scale[1] + q[j].base0);
+        x[j] = (k[j].sA * rs) * q[j].scale[2] + q[j].base1;
+    }
+    for (int j = 0; j < 16; ++j) e[j] = expf(x[j] - p3_row(x, j, false));
+    for (int j = 0; j < 16; ++j) cm[j] = e[j] * inv_pos(p3_row(e, j, true)) + eps;
+    for (int it = 0; it < a.sinkhorn_iters; ++it) {
+        if (it > 0) {
+            for (int j = 0; j < 16; ++j) y[j] = cm[j] * inv_pos(p3_row(cm, j, true) + eps);
+            for (int j = 0; j < 16; ++j) cm[j] = y[j];
+        }
+        for (int j = 0; j < 16; ++j) y[j] = cm[j] * inv_pos(p3_col(cm, j) + eps);
+        for (int j = 0; j < 16; ++j) cm[j] = y[j];
+    }
+    for (int j = 0; j < 16; ++j) out[8 + j] = cm[j];
+}
+#else
+// lanes 0..15 of the tail's wave 0, all active
+DEV void c1_coef(const Dsv41HcSeamArgs& a, int g, int j, const C1Take& k, const C1Regs& q) {
+    const float rs = 1.f / sqrtf(k.ssq * (1.f / HC_FLAT) + a.norm_eps), eps = a.hc_eps;
+    const uint32_t out = (uint32_t)g * (HC_MIX * 4);
+    if (j < 8) {
+        const float mj = k.sB * rs;
+        c1_gst<float>(a.coef_out, out + 4 * j, j < 4 ? sigm(mj * q.scale[0] + q.base0) + eps : 2.f * sigm(mj * q.scale[1] + q.base0));
+    }
+    const float x = (k.sA * rs) * q.scale[2] + q.base1;
+    const float mx = fmaxf(fmaxf(p3_quad<0>(x), p3_quad<1>(x)), fmaxf(p3_quad<2>(x), p3_quad<3>(x)));
+    const float e = expf(x - mx);
+    float cm = e * inv_pos(p3_rowsum(e)) + eps;
+    for (int it = 0; it < a.sinkhorn_iters; ++it) {
+        if (it > 0) cm = cm * inv_pos(p3_rowsum(cm) + eps);
+        cm = cm * inv_pos(p3_colsum(cm) + eps);
+    }
+    c1_gst<float>(a.coef_out, out + 32 + 4 * j, cm);
+}
+#endif
+#endif
+DEV void c1_late_regs(const Dsv41HcSeamArgs& a, int g, int ch, int tid, C1Regs& q) {   // builds without LOAD
+    const uint32_t d = (uint32_t)(ch * HC_CHUNK + 2 * tid);
+    q.nw = c1_gld<uint32_t>(a.norm_w, d * 2);
+    q.xw = g < a.M ? c1_gld<uint32_t>(a.xb, (uint32_t)g * (HC_DIM * 2) + d * 2) : 0u;
+}
+DEV void c1_late_base(const Dsv41HcSeamArgs& a, int tid, C1Regs& q) {
+    q.base0 = c1_gld<float>(a.base, 4 * (tid & 7)); q.base1 = c1_gld<float>(a.base, 32 + 4 * (tid & 15));
+    for (int i = 0; i < 3; ++i) q.scale[i] = c1_gld<float>(a.scale, 4 * i);
+}
+
+#ifndef HC_CPU
+#if HC_C1_FENCE
+#define C1_WG_SYNC() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); __builtin_amdgcn_s_barrier(); \
+                          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); } while (0)
+#else
+#define C1_WG_SYNC() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); __builtin_amdgcn_s_barrier(); \
+                          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); } while (0)
+#endif
+#define C1_CLUSTER (-3)                                     // barrier id of the cluster barrier
+#if HC_C1_KARG
+typedef uint32_t c1_u16 __attribute__((ext_vector_type(16)));
+typedef uint32_t c1_u4 __attribute__((ext_vector_type(4)));
+DEV Dsv41HcSeamArgs c1_kargs() {
+    c1_u16 x, y, z; c1_u4 u; uint64_t e;
+    asm volatile("s_load_b512 %0, %5, 0x0\n\ts_load_b512 %1, %5, 0x40\n\ts_load_b512 %2, %5, 0x80\n\t"
+                 "s_load_b128 %3, %5, 0xc0\n\ts_load_b64 %4, %5, 0xd0\n\ts_wait_kmcnt 0x0"
+                 : "=&s"(x), "=&s"(y), "=&s"(z), "=&s"(u), "=&s"(e) : "s"(__builtin_amdgcn_kernarg_segment_ptr()));
+    Dsv41HcSeamArgs a;
+    static_assert(sizeof a == 216, "kernarg layout");
+    __builtin_memcpy((char*)&a, &x, 64); __builtin_memcpy((char*)&a + 64, &y, 64); __builtin_memcpy((char*)&a + 128, &z, 64);
+    __builtin_memcpy((char*)&a + 192, &u, 16); __builtin_memcpy((char*)&a + 208, &e, 8);
+    return a;
+}
+#endif
+DEV void c1_flow(const Dsv41HcSeamArgs& a, int g, int ch, int tid, Shared& sh) {
+    C1Regs q;
+#if HC_C1_LOAD
+    c1_phase1(a, g, ch, tid, q, sh);
+#else
+    { ThreadState T; phase1(a, g, ch, tid, T, sh); }
+#endif
+    C1_WG_SYNC();
+#if HC_C1_SUM
+    c1_sum1(tid, sh);
+    C1_WG_SYNC();
+    if (tid < 26 && g < a.M) part_push(part_slot(a, g, ch, tid), part_word(c1_sum2(tid, sh)));
+#else
+    if (tid < 26) { const float v = phase2_sum(tid, sh); if (g < a.M) part_push(part_slot(a, g, ch, tid), part_word(v)); }
+#endif
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");    // parts before the cluster barrier; LDS reads done
+    __builtin_amdgcn_s_cluster_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster");
+#if HC_C1_TAKE
+    const bool coef = ch == HC_NCH - 1 && tid < 16;
+    const C1Take k = c1_take(a, g, coef, tid);
+#if HC_C1_TAIL
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");    // this wave's slot loads have returned
+    __builtin_amdgcn_s_barrier_signal(-1);
+#endif
+#if !HC_C1_LOAD
+    c1_late_regs(a, g, ch, tid, q);
+#endif
+#if HC_C1_TAIL
+    c1_phase4(a, g, ch, tid, q, c1_rms(a, k.xsq));
+#endif
+    if (coef && g < a.M) {
+#if !HC_C1_LOAD
+        c1_late_base(a, tid, q);
+#endif
+        c1_coef(a, g, tid, k, q);
+    }
+#if HC_C1_TAIL
+    // The cluster barrier counts one signal per workgroup, not per wave (s_cluster_barrier is: all waves meet at the
+    // workgroup barrier, one wave signals the cluster barrier, all wait for it). The same steps, split: every wave
+    // signalled the workgroup barrier when its slot loads had returned; here wave 1 waits for that, signals the
+    // cluster barrier, waits for it and re-arms. Wave 1, not the first to arrive: that can be the tail's coefficient
+    // wave, still in Sinkhorn. Every wave waits for both before it ends.
+    const int wave = (int)__builtin_amdgcn_readfirstlane((uint32_t)tid) >> 5;   // scalar: a real branch
+    __builtin_amdgcn_s_barrier_wait(-1);
+    if (wave == 1) __builtin_amdgcn_s_barrier_signal(C1_CLUSTER);
+    __builtin_amdgcn_s_barrier_wait(C1_CLUSTER);
+    if (tid >= 32 && tid < 58) cl_arm(a, g, ch, tid - 32);
+#else
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");
+    __builtin_amdgcn_s_cluster_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster");
+    cl_arm(a, g, ch, tid);
+    c1_phase4(a, g, ch, tid, q, c1_rms(a, k.xsq));
+#endif
+#else   // the LDS take and phase 3 of the flow above
+    cl_take(a, g, tid, sh);
+    C1_WG_SYNC();
+    {
+        Dsv41HcSeamArgs b = a;
+        if (ch != HC_NCH - 1) b.fn = nullptr;
+        HC_PHASE3(b, g, tid, sh);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");
+    __builtin_amdgcn_s_cluster_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster");
+    cl_arm(a, g, ch, tid);
+#if !HC_C1_LOAD
+    c1_late_regs(a, g, ch, tid, q);
+#endif
+    c1_phase4(a, g, ch, tid, q, sh.rms[0]);
+#endif
+}
+#endif
+#endif   // HC_C1
 #endif
 
 #ifdef HC_CPU
@@ -1435,6 +1844,55 @@ static void run_phase4(int lane) { phase4(*g_wa, g_wg, g_wbase + lane, g_sh); }
 #if HC_CLUSTER
 static int g_cch;
 static void run_cl4(int lane) { cl_phase4(*g_wa, g_wg, g_cch, g_wbase + lane, g_sh.rms); }
+#if HC_C1
+static C1Regs g_q[HC_NCH][HC_THREADS];
+static float g_rms[HC_THREADS];
+static void run_c14(int lane) { c1_phase4(*g_wa, g_wg, g_cch, g_wbase + lane, g_q[g_cch][g_wbase + lane], g_rms[g_wbase + lane]); }
+// the HC_C1 flow, one token: phases of all 10 chunks between the cluster barriers, in the GPU's order
+static void c1_cpu(const Dsv41HcSeamArgs& a, int g) {
+    static ThreadState ts;
+    for (int ch = 0; ch < HC_NCH; ++ch) {
+        for (int tid = 0; tid < HC_THREADS; ++tid)
+#if HC_C1_LOAD
+            c1_phase1(a, g, ch, tid, g_q[ch][tid], g_sh);
+#else
+            phase1(a, g, ch, tid, ts, g_sh);
+#endif
+#if HC_C1_SUM
+        for (int tid = 0; tid < HC_THREADS; ++tid) c1_sum1(tid, g_sh);
+        for (int tid = 0; tid < 26; ++tid) part_push(part_slot(a, g, ch, tid), part_word(c1_sum2(tid, g_sh)));
+#else
+        for (int tid = 0; tid < 26; ++tid) part_push(part_slot(a, g, ch, tid), part_word(phase2_sum(tid, g_sh)));
+#endif
+    }
+    (void)ts;
+    g_wa = &a; g_wg = g;
+    for (int ch = 0; ch < HC_NCH; ++ch) {
+        g_cch = ch;
+#if !HC_C1_LOAD
+        for (int tid = 0; tid < HC_THREADS; ++tid) { c1_late_regs(a, g, ch, tid, g_q[ch][tid]); if (tid < 16) c1_late_base(a, tid, g_q[ch][tid]); }
+#endif
+#if HC_C1_TAKE
+        static C1Take k[HC_THREADS];
+        for (int tid = 0; tid < HC_THREADS; ++tid) {
+            k[tid] = c1_take(a, g, ch == HC_NCH - 1 && tid < 16, tid);
+            g_rms[tid] = c1_rms(a, k[tid].xsq);
+        }
+        if (ch == HC_NCH - 1) c1_coef16(a, g, k, g_q[ch]);
+#else
+        for (int tid = 0; tid < HC_THREADS; ++tid) cl_take(a, g, tid, g_sh);
+        Dsv41HcSeamArgs b = a;
+        if (ch != HC_NCH - 1) b.fn = nullptr;
+        for (int tid = 0; tid < HC_THREADS; ++tid) HC_PHASE3(b, g, tid, g_sh);
+        for (int tid = 0; tid < HC_THREADS; ++tid) g_rms[tid] = g_sh.rms[0];
+#endif
+        for (g_wbase = 0; g_wbase < HC_THREADS; g_wbase += 32) wave::execute(run_c14);
+    }
+    for (int ch = 0; ch < HC_NCH; ++ch) for (int tid = 0; tid < 26; ++tid) cl_arm(a, g, ch, tid);
+}
+extern "C" int c1_flow_calls;
+int c1_flow_calls;
+#endif
 #endif
 #if HC_BIG
 #if !HC_SPLIT4
@@ -1542,6 +2000,9 @@ extern "C" void dsv41_hc_seam_cpu(const Dsv41HcSeamArgs* ap, int wg_order_seed) 
     // chunk takes all 10 x 26 and runs phase 3 (cluster barrier), then re-arms its slots and runs phase 4
     part_unfilled = part_overwrite = 0;
     for (int g = 0; g < groups; ++g) {
+#if HC_C1
+        if (c1_common(a)) { c1_cpu(a, g); ++c1_flow_calls; ++dsv41_hc_seam_cpu_reductions; continue; }
+#endif
         for (int ch = 0; ch < HC_NCH; ++ch) {
             for (int tid = 0; tid < HC_THREADS; ++tid) phase1(a, g, ch, tid, g_ts[tid], g_sh);
             for (int tid = 0; tid < HC_RED; ++tid)
@@ -1765,6 +2226,22 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
 #define HC_DEV_SCOPE "agent"
 #endif
     if (HC_TIME_VARIANT == 1) return;
+#if HC_CLUSTER && defined(HC_C1) && HC_C1
+#if HC_C1_KARG
+    const Dsv41HcSeamArgs ka = c1_kargs();
+#else
+    const Dsv41HcSeamArgs& ka = a;
+#endif
+    if (__builtin_expect(c1_common(ka), 1)) {               // dispatch-uniform: one flow for the whole launch
+        // not a 10-workgroup cluster: flag it and leave before any side effect (never touch the cluster barrier)
+        if (__builtin_amdgcn_s_getreg(0x199c) == 0 || __builtin_amdgcn_cluster_workgroup_max_id_x() != HC_NCH - 1) {
+            if (tid == 0 && ka.lamport_err) __hip_atomic_store(ka.lamport_err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            return;
+        }
+        c1_flow(ka, g, ch, tid, sh);
+        return;
+    }
+#endif
     phase1(a, g, ch, tid, T, sh);
     if (HC_TIME_VARIANT == 2) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");

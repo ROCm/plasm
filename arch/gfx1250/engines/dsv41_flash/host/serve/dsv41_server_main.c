@@ -534,11 +534,19 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_seam_cluster(1);
         fprintf(stderr, "server: seam tg1 launches as 10-workgroup clusters (seam v12 blob, cluster-packet runtime)\n");
     }
+    const char *tg1v2 = getenv("DSV41_SEAM_TG1_V2");
+    if (tg1v2 && *tg1v2 && strcmp(tg1v2, "0")) {
+        if (strcmp(tg1v2, "1") || !(scl && !strcmp(scl, "1"))) {
+            fprintf(stderr, "server: DSV41_SEAM_TG1_V2 is 0 or 1 and needs DSV41_SEAM_CLUSTER=1\n"); return 2;
+        }
+        dsv41_kernels_use_seam_tg1_v2(1);
+        fprintf(stderr, "server: seam tg1 clusters run k_dsv41_hc_seam_tg1_v2_push.bin\n");
+    }
     const char *tg1m = getenv("DSV41_SEAM_TG1_MAX");
     if (tg1m && *tg1m) {
         char *end; const unsigned long v = strtoul(tg1m, &end, 10);
-        if (*end || v < PL_SEAM_TG1_MAX_M || v > PL_SEAM_TG1_CLUSTER_MAX_M || !(scl && !strcmp(scl, "1"))) {
-            fprintf(stderr, "server: DSV41_SEAM_TG1_MAX needs %u..%u and DSV41_SEAM_CLUSTER=1\n", PL_SEAM_TG1_MAX_M, PL_SEAM_TG1_CLUSTER_MAX_M); return 2;
+        if (*end || v < PL_SEAM_TG1_MAX_M || v > dsv41_seam_tg1_cap() || !(scl && !strcmp(scl, "1"))) {
+            fprintf(stderr, "server: DSV41_SEAM_TG1_MAX needs %u..%u (%u with DSV41_SEAM_TG1_V2=1) and DSV41_SEAM_CLUSTER=1\n", PL_SEAM_TG1_MAX_M, PL_SEAM_TG1_CLUSTER_MAX_M, PL_SEAM_TG1_V2_MAX_M); return 2;
         }
         dsv41_kernels_set_seam_tg1_max((uint32_t)v);
         fprintf(stderr, "server: seam tg1 clusters run up to M = %lu\n", v);

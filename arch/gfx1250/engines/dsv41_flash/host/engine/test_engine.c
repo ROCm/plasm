@@ -99,6 +99,18 @@ static void *want_code(const Dsv41Engine *e, const Dsv41Launch *l, int gpu) {
     return dsv41_launch_big(l) ? e->kern_big[k].code[gpu] : e->kern[k].code[gpu];
 }
 
+/* does this loaded code equal the blob file in one of the dirs? (tg1 and tg1 v2 have the same LDS and kernargs, so the
+ * descriptor check cannot tell them apart) */
+static int code_is_file(const void *code, const char *const *dirs, const char *name) {
+    for (int d = 0; dirs[d]; ++d) {
+        char p[4096]; snprintf(p, sizeof p, "%s/%s", dirs[d], name);
+        FILE *f = fopen(p, "rb"); if (!f) continue;
+        static uint8_t b[1 << 18]; const size_t n = fread(b, 1, sizeof b, f); fclose(f);
+        return code && n > 260 && n < sizeof b && !memcmp(code, b, n);
+    }
+    return 0;
+}
+
 static int step_and_check(Dsv41Engine *e, uint32_t M, uint32_t n_emit2, uint32_t n_tail2, uint32_t n_emit1,
                           uint32_t first, uint32_t last) {
     const char *why = "";
@@ -138,8 +150,9 @@ static int step_and_check(Dsv41Engine *e, uint32_t M, uint32_t n_emit2, uint32_t
             seen_gpu[gpu] = 1;
             CHECK(q->desc == want_code(e, l, gpu), "M=%u launch %u rank %d: wrong code copy", M, i, r);
             CHECK(q->karg == e->kargs[r] + e->off[r][i], "M=%u launch %u rank %d: wrong kernarg block", M, i, r);
-            CHECK(q->grid_x == g * l->block && q->block_x == l->block, "M=%u launch %u rank %d: grid %u block %u", M, i, r, q->grid_x, q->block_x);
-            CHECK(q->lds == l->lds, "M=%u launch %u rank %d: LDS %u (want %u)", M, i, r, q->lds, l->lds);
+            CHECK(q->grid_x == g * l->block && q->block_x == (l->block | (l->cluster > 1 ? (uint32_t)l->cluster << 16 : 0u)), "M=%u launch %u rank %d: grid %u block %u", M, i, r, q->grid_x, q->block_x);
+            const uint32_t lds = dsv41_kernel_has_tg1(l->kernel) && dsv41_launch_seam_tg(l) == 1 ? PL_SEAM_TG1_LDS : l->lds;
+            CHECK(q->lds == lds, "M=%u launch %u rank %d: LDS %u (want %u)", M, i, r, q->lds, lds);
         }
     }
     CHECK(fake_n - before == expect, "M=%u enqueued %u, want %u", M, fake_n - before, expect);
@@ -168,6 +181,12 @@ int main(int argc, char **argv) {
     const char *s16 = getenv("DSV41_SEAM_TG16");
     const int seam_tg16 = s16 && !strcmp(s16, "1");
     if (seam_tg16) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 (prefill) on\n"); }
+    const char *sv2 = getenv("DSV41_SEAM_TG1_V2");   /* 1: tg1 clusters up to M 96 on the v2 blob; 0: up to 64 on the first one */
+    const int tg1_v2 = sv2 && !strcmp(sv2, "1");
+    if (sv2) {
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1); dsv41_kernels_use_seam_tg1_v2(tg1_v2);
+        dsv41_kernels_set_seam_tg1_max(tg1_v2 ? 96 : 64); printf("seam tg1 clusters, v2 %d, up to M %u\n", tg1_v2, dsv41_seam_tg1_max());
+    }
     const char *s4 = getenv("DSV41_KV4");
     const int kv4 = s4 && !strcmp(s4, "1");
     if (kv4) { dsv41_kernels_use_kv4(1); printf("kv4 (FP4 compressed pools) on\n"); }
@@ -182,6 +201,15 @@ int main(int argc, char **argv) {
         CHECK(e.kern[K_HC_SEAM].code[0] && e.kern[K_HC_POST].code[0] && e.kern[K_HC_MIX].code[0], "seam push blobs not loaded");
         printf("seam push blobs loaded: tg1 %d tg2 %d tg16 %d\n", e.kern_tg1[K_HC_SEAM].code[0] != NULL, e.kern_tg2[K_HC_SEAM].code[0] != NULL,
                e.kern_tg16[K_HC_SEAM].code[0] != NULL);
+    }
+    if (sv2) {   /* the right file behind all three seam ids, and one packet per launch: M clusters of 10 workgroups */
+        const char *want = tg1_v2 ? "k_dsv41_hc_seam_tg1_v2_push.bin" : "k_dsv41_hc_seam_tg1_push.bin";
+        const char *other = tg1_v2 ? "k_dsv41_hc_seam_tg1_push.bin" : "k_dsv41_hc_seam_tg1_v2_push.bin";
+        const int ids[3] = {K_HC_SEAM, K_HC_POST, K_HC_MIX};
+        for (int i = 0; i < 3; ++i)
+            CHECK(code_is_file(e.kern_tg1[ids[i]].code[0], (const char *const *)argv + 1, want) &&
+                  !code_is_file(e.kern_tg1[ids[i]].code[0], (const char *const *)argv + 1, other) && e.kern_tg1[ids[i]].lds == PL_SEAM_TG1_LDS,
+                  "seam tg1 code is not %s", want);
     }
     if (seam_tg16) {   /* the prefill seam (all three seam ids) from *_tg16_push.bin; never without push */
         CHECK(e.kern_tg16[K_HC_SEAM].code[0] && e.kern_tg16[K_HC_POST].code[0] && e.kern_tg16[K_HC_MIX].code[0] && e.kern_tg16[K_HC_SEAM].lds == PL_SEAM_TG16_LDS,
@@ -232,6 +260,24 @@ int main(int argc, char **argv) {
     step_and_check(&e, 96, 48, 0, 96, A, Z);
     step_and_check(&e, 7, 3, 1, 7, A, Z);
     step_and_check(&e, 4, 2, 0, 4, 3, 11);       /* layer-0 attention only (the GPU engine smoke range) */
+    if (sv2) {   /* step_and_check compares every packet; here: cluster packets exist exactly up to the limit */
+        const uint32_t ms[8] = {1, 6, 16, 17, 42, 64, 65, 96};
+        const int f0 = fails;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t n0 = fake_n;
+            uint32_t ncl = 0, bad = 0, top = 0;
+            step_and_check(&e, ms[i], 0, 0, 0, A, Z);
+            for (uint32_t q = n0; q < fake_n; ++q) if (fake_log[q].block_x >> 16) {
+                const uint32_t c = fake_log[q].grid_x / 2560;   /* clusters: one per token */
+                ++ncl; top = c > top ? c : top;
+                bad += fake_log[q].block_x != (256u | 10u << 16) || fake_log[q].lds != PL_SEAM_TG1_LDS || fake_log[q].grid_x % 2560 || !c || c > ms[i];
+            }
+            const int on = ms[i] <= dsv41_seam_tg1_max();
+            CHECK(!bad && (on ? ncl >= 4 * 80 && top == ms[i] : !ncl), "M=%u: %u cluster packets, largest %u, %u bad", ms[i], ncl, top, bad);
+            printf("seam clusters at M=%u: %u packets on 4 GPUs, up to %u clusters\n", ms[i], ncl, top);
+        }
+        if (fails == f0) printf("SEAM_CLUSTERS_OK\n");
+    }
     /* guards: M above capacity, CSA2 table longer than the step */
     CHECK(dsv41_engine_step(&e, 97, &why) != 0, "M=97 accepted");
     for (int r = 0; r < EN_RANKS; ++r) e.bind[r].csa2[0].n_emit = 50, e.bind[r].csa2[0].n_tails = 50;
