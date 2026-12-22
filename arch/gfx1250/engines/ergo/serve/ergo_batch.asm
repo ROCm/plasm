@@ -332,7 +332,7 @@ default rel
 %define CK_SWA_FUSED            (CK_QKV_FUSED + CK_QKV_FUSED_N) ; kernels/k_cb_attn_swa_fused_p4_ergo, _p6: one-dispatch SWA
 %define SWF_P4_WAVES            18              ; one-wave workgroups a (tile, KV head)
 %define SWF_P6_WAVES            12
-%define SWF_P4_TILES            15              ; up to this many tiles _p4 is faster, above it _p6 (fewer waves)
+%define SWF_P4_ROWS             104             ; steps of more rows take _p6 (fewer waves), unless the tiles have 4 rows or less
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
 %define CK_COUNT                (CK_SWA_FUSED + 2)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -4797,7 +4797,11 @@ muse_cb_forward_816b:
     mov     ecx, [rsp + 12]
     mov     esi, CK_SWA_FUSED
     mov     r13d, MS_KV_PER_GPU * 32 * SWF_P4_WAVES
-    cmp     ecx, SWF_P4_TILES
+    mov     eax, [rsp + 8]
+    cmp     eax, SWF_P4_ROWS
+    jbe     .swf_go
+    lea     edx, [rcx * 4]                  ; (half of their waves have nothing to do in phase 1)
+    cmp     eax, edx
     jbe     .swf_go
     inc     esi
     mov     r13d, MS_KV_PER_GPU * 32 * SWF_P6_WAVES

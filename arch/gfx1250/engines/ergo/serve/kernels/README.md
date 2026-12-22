@@ -20,7 +20,7 @@ write in steps of up to 224 rows (`--qkv-fused 1`). `../../gen/gen_qkv_fused.py`
 
 `k_cb_attn_swa_fused_p4_ergo` and `_p6_ergo` do the same for sliding-window attention: `k_cb_attn_bf16kvw_q8_ergo` with split KV
 and its merge in one dispatch, for steps of up to 32 tiles without prefill (`--swa-fused 1`; `../../gen/gen_attn_swa_fused.py`,
-`../tests/attn_swa_fused_test.py`).
+`../tests/attn_swa_fused_test.py`). `_p4` serves steps of up to 104 rows, `_p6` larger ones.
 
 ## Build
 
