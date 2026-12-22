@@ -88,6 +88,12 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_WQB_IN]    = {PL_WQB_IN_BLOCK, PL_WQB_IN_LDS, 128, PL_WQB_IN_MAX_M, "k_dsv41_wqb_in.bin"},
     [K_GEMM_K16]  = {256, 8192, 216, 16, "k_dsv41_gemm_mxfp8_m16x16_k8.bin"},
     [K_GEMM_TDM5] = {PL_GEMM_TDM5_BLOCK, PL_GEMM_TDM5_LDS, 216, PL_GEMM_TDM5_MAX_M, "k_dsv41_gemm_mxfp8_m32x32_tdm5.bin"},
+    [K_GEMM_C512_0] = {PL_GEMM_C512_BLOCK, PL_GEMM_C512_LDS_32,  216, PL_GEMM_C512_MAX_M, "k_dsv41_gemm_mxfp8_c512_m32n64_k256_c4x2.bin"},
+    [K_GEMM_C512_1] = {PL_GEMM_C512_BLOCK, PL_GEMM_C512_LDS_64,  216, PL_GEMM_C512_MAX_M, "k_dsv41_gemm_mxfp8_c512_m64n128_k256_c4x2.bin"},
+    [K_GEMM_C512_2] = {PL_GEMM_C512_BLOCK, PL_GEMM_C512_LDS_64,  216, PL_GEMM_C512_MAX_M, "k_dsv41_gemm_mxfp8_c512_m64n128_k256_c4x1.bin"},
+    [K_GEMM_C512_3] = {PL_GEMM_C512_BLOCK, PL_GEMM_C512_LDS_128, 216, PL_GEMM_C512_MAX_M, "k_dsv41_gemm_mxfp8_c512_m128n128_k256_c4x2.bin"},
+    [K_GEMM_ENG_128]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_128,  216, PL_ENG_BIGM_SPLIT_M, "k_dsv41_gemm_mxfp8_bigm_m128n416f.bin"},
+    [K_GEMM_ENG_256]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_256,  216, PL_ENG_BIGM_MAX_M,   "k_dsv41_gemm_mxfp8_bigm_m256n416f.bin"},
     [K_ZERO]      = {256, 0, 0, 1u << 30, 0},
 };
 
@@ -191,6 +197,54 @@ static int tdm5_runs(int wt, uint32_t M) {
     if (wt == W_WO_A)   return (g_gemm_tdm5 & 1) != 0;
     if (wt == W_WQKV_A) return (g_gemm_tdm5 & 2) != 0;
     return 0;
+}
+static int g_gemm_c512;
+typedef struct { uint32_t mt, nt, cm, cn, lds; } C512Cfg;
+static const C512Cfg C512_CFG[4] = {
+    { 32u,  64u, 4u, 2u, PL_GEMM_C512_LDS_32},   /* K_GEMM_C512_0: m32n64_k256_c4x2   (cl=8) */
+    { 64u, 128u, 4u, 2u, PL_GEMM_C512_LDS_64},   /* K_GEMM_C512_1: m64n128_k256_c4x2  (cl=8) */
+    { 64u, 128u, 4u, 1u, PL_GEMM_C512_LDS_64},   /* K_GEMM_C512_2: m64n128_k256_c4x1  (cl=4) */
+    {128u, 128u, 4u, 2u, PL_GEMM_C512_LDS_128},  /* K_GEMM_C512_3: m128n128_k256_c4x2 (cl=8) */
+};
+int dsv41_gemm_c512_mask(void) { return g_gemm_c512; }
+int dsv41_kernels_use_gemm_c512_mask(int mask) {
+    g_gemm_c512 = 0;
+    if (mask < 0 || mask > (int)PL_GEMM_C512_MASK) return -1;
+    g_gemm_c512 = mask;
+    return 0;
+}
+static int c512_pick(int wt, uint32_t M, uint32_t flags) {
+    if (!g_gemm_c512 || M > PL_GEMM_C512_MAX_M) return -1;
+    /* Independent mid-M gap bits (32 = SH_GU M 33..128, 64 = WO_B M 65..128) */
+    if (wt == W_SH_GU && (g_gemm_c512 & 32) && M >= PL_GEMM_C512_SH_MID_MIN_M && M <= PL_GEMM_C512_MID_MAX_M) return 0;
+    if (wt == W_WO_B  && (g_gemm_c512 & 64) && (flags & PL_FUSE_EPI) && M >= PL_GEMM_C512_WOB_MID_MIN_M && M <= PL_GEMM_C512_MID_MAX_M) return 0;
+    if (M < PL_GEMM_C512_MIN_M) return -1;
+    if (wt == W_WO_A)   return ((g_gemm_c512 & 1)  && (flags & PL_FUSE_EPI)) ? (M <= 512u ? 0 : 1) : -1;
+    if (wt == W_WQKV_A) return  (g_gemm_c512 & 2)                             ? (M <= 512u ? 0 : 2) : -1;
+    if (wt == W_SH_GU)  return  (g_gemm_c512 & 4)                             ? (M <= 512u ? 0 : 2) : -1;
+    if (wt == W_WQ_B)   return ((g_gemm_c512 & 8)  && (flags & PL_FUSE_EPI) && M <= PL_GEMM_C512_WQB_MAX_M) ? (M <= 128u ? 0 : M <= 256u ? 1 : 3) : -1;
+    if (wt == W_WO_B)   return ((g_gemm_c512 & 16) && (flags & PL_FUSE_EPI)) ? (M <= 128u ? 0 : M <= 256u ? 1 : 3) : -1;
+    return -1;
+}
+static uint32_t c512_grid(int slot, uint32_t G, uint32_t N, uint32_t M) {
+    const C512Cfg *g = &C512_CFG[slot];
+    const uint32_t n_cl_m = (M + g->mt * g->cm - 1u) / (g->mt * g->cm);
+    const uint32_t n_cl_n = N / (g->nt * g->cn);
+    return G * n_cl_m * n_cl_n * (g->cm * g->cn);
+}
+static int g_engram_bigm;
+void dsv41_kernels_use_engram_bigm(int on) { g_engram_bigm = on != 0; }
+int  dsv41_engram_bigm_enabled(void) { return g_engram_bigm; }
+static int engram_bigm_pick(uint32_t M) {
+    if (!g_engram_bigm || M < PL_ENG_BIGM_MIN_M || M > PL_ENG_BIGM_MAX_M) return -1;
+    return M <= PL_ENG_BIGM_SPLIT_M ? K_GEMM_ENG_128 : K_GEMM_ENG_256;
+}
+static uint32_t engram_bigm_cluster(int k, uint32_t M) {
+    const uint32_t mt = k == K_GEMM_ENG_128 ? 128u : 256u;
+    return 2u * ((M + mt - 1u) / mt);
+}
+static uint32_t engram_bigm_grid(int k, uint32_t M) {
+    return PL_ENG_BIGM_N_CLUST * engram_bigm_cluster(k, M);
 }
 int dsv41_gemm_tdm_mask(void) { return g_gemm_tdm; }
 int dsv41_gemm_tdm_apply(const Dsv41GemmTdm *t, int mask) {
@@ -566,6 +620,17 @@ static Dsv41Launch *gemm_tdm5(Ctx *c, int wt, uint32_t G, uint32_t N, uint32_t K
     return l;
 }
 
+static Dsv41Launch *gemm_c512(Ctx *c, int slot, int wt, uint32_t G, uint32_t N, uint32_t Kp, int x, int y) {
+    const C512Cfg *g = &C512_CFG[slot];
+    if ((N % (g->nt * g->cn)) != 0u || (Kp % 256u) != 0u || Kp < 1024u || Kp > 5120u) { c->err = -4; return 0; }
+    Dsv41Launch *l = emit(c, K_GEMM_C512_0 + slot, c512_grid(slot, G, N, c->M), RD((uint8_t)x), WR((uint8_t)y));
+    if (!l) return 0;
+    l->cluster = (uint8_t)(g->cm * g->cn);
+    l->wt = (uint8_t)wt;
+    l->g_g = (uint16_t)G; l->g_n = N; l->g_kp = Kp; l->g_ks = 1;
+    return l;
+}
+
 static uint32_t tdm_grid(const Dsv41GemmTdm *t, uint32_t G, uint32_t N, uint32_t M) {
     return G * (N / t->n_tile) * cdiv(M, t->m_tile) * (t->cluster > 1 ? t->cluster : 1u);
 }
@@ -593,10 +658,13 @@ static Dsv41Launch *gemm_tdm(Ctx *c, int row, uint32_t G, uint32_t N, uint32_t K
 static Dsv41Launch *gemm_epi(Ctx *c, int wt, int mode, uint32_t G, uint32_t N, uint32_t Kp, int x, int y, int out) {
     const int m32_bit = wt == W_WQ_B ? 1 : wt == W_WO_A ? 2 : 0;
     const int tdm = tdm_row(c, wt);
+    const int c512 = c512_pick(wt, c->M, c->p->flags);
     Dsv41Launch *l = tdm >= 0
         ? gemm_tdm(c, tdm, G, N, Kp, x, y)
         : (wt == W_WO_A && tdm5_runs(W_WO_A, c->M))
         ? gemm_tdm5(c, wt, G, N, Kp, x, y)
+        : c512 >= 0
+        ? gemm_c512(c, c512, wt, G, N, Kp, x, y)
         : ((wt == W_WO_A || wt == W_WQ_B) && k4_runs(wt, c->M) && (N % 32u) == 0u)
         ? gemm_k4(c, wt, G, N, Kp, x, y)
         : ((g_gemm_m32 & m32_bit) && c->M > g_gemm_mid_min && c->M <= PL_MAX_M && (N % 64u) == 0u)
@@ -677,7 +745,17 @@ static void seam_engram(Ctx *c, Stream *st, int slot) {
                           WR(Sa, B_HC_PART, B_LAMPORT_ERR));
     if (l) l->lamport_slot = (uint16_t)slot;
     emit(c, K_ENGRAM_GATHER, c->M*24, RD(B_ENG_IDS), WR(B_ENG_X));
-    gemm(c, W_ENG_WKV, 1, 25600, 6144, B_ENG_X, B_ENG_KV);
+    const int eng_k = engram_bigm_pick(c->M);
+    if (eng_k >= 0) {
+        Dsv41Launch *el = emit(c, eng_k, engram_bigm_grid(eng_k, c->M), RD(B_ENG_X), WR(B_ENG_KV));
+        if (el) {
+            el->cluster = (uint8_t)engram_bigm_cluster(eng_k, c->M);
+            el->wt = W_ENG_WKV;
+            el->g_g = 1u; el->g_n = PL_ENG_BIGM_N; el->g_kp = PL_ENG_BIGM_KP; el->g_ks = 1u;
+        }
+    } else {
+        gemm(c, W_ENG_WKV, 1, 25600, 6144, B_ENG_X, B_ENG_KV);
+    }
     emit(c, K_ENGRAM_GATE, c->M*4, RD(B_ENG_KV, Sa), WR(Sb));
     l = emit(c, K_HC_MIX, dsv41_seam_groups(c->M) * 10, RD(Sb, (uint8_t)st->coef, B_COUNTERS), WR(Cn, B_XB, B_XN, B_XQ, B_HC_PART, B_LAMPORT_ERR));
     if (l) l->wt = W_HC_ATTN;
@@ -690,6 +768,7 @@ static void attention(Ctx *c, int L) {
     int draft=L>=40;
     uint8_t pos=draft?B_DPOS:B_POS, swa=draft?B_DNOISE:B_SWA_KV, ids=draft?B_DDIRECT:B_SWA_PIDS;
     const int tdm_a = tdm_row(c, W_WQKV_A), tdm_o = tdm_row(c, W_WO_B);
+    const int c512_a = c512_pick(W_WQKV_A, M, c->p->flags), c512_o = c512_pick(W_WO_B, M, c->p->flags);
     /* both GEMMs of the pair in their one-slice builds (mask bits 4 and 8), else the separate launches */
     const int wqb_in = g_wqb_in && M <= PL_WQB_IN_MAX_M && (g_gemm_k8 & 12) == 12 && (c->p->flags & PL_FUSE_EPI);
     if (wqb_in)
@@ -698,6 +777,8 @@ static void attention(Ctx *c, int L) {
         gemm_tdm(c, tdm_a, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else if (tdm5_runs(W_WQKV_A, M))
         gemm_tdm5(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
+    else if (c512_a >= 0)
+        gemm_c512(c, c512_a, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else if (k4_runs(W_WQKV_A, M))
         gemm_k4(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else
@@ -759,6 +840,8 @@ static void attention(Ctx *c, int L) {
     }
     if (tdm_o >= 0) {
         gemm_tdm(c, tdm_o, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);                   /* push: in dsv41_plan_step */
+    } else if (c512_o >= 0) {
+        gemm_c512(c, c512_o, W_WO_B, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);          /* push: in dsv41_plan_step */
     } else if ((c->p->flags & PL_FUSE_EPI) && k4_runs(W_WO_B, M)) {
         gemm_k4(c, W_WO_B, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);                    /* push: in dsv41_plan_step */
     } else if ((c->p->flags & PL_FUSE_EPI) && (g_gemm_m32 & 4) && M > g_gemm_mid_min && M <= PL_MAX_M) {
@@ -818,7 +901,9 @@ static int moe(Ctx *c) {
         l->epi = 3; l->epi_zero = 1;
         return slot;
     }
-    if (k4_runs(W_SH_GU, M)) gemm_k4(c, W_SH_GU, 1, 2 * SH_N, DIM, B_XQ, B_SH_GU);
+    const int c512_sh = c512_pick(W_SH_GU, M, c->p->flags);
+    if (c512_sh >= 0) gemm_c512(c, c512_sh, W_SH_GU, 1, 2 * SH_N, DIM, B_XQ, B_SH_GU);
+    else if (k4_runs(W_SH_GU, M)) gemm_k4(c, W_SH_GU, 1, 2 * SH_N, DIM, B_XQ, B_SH_GU);
     else gemm(c, W_SH_GU, 1, 2 * SH_N, DIM, B_XQ, B_SH_GU);
     consume_zero(c, emit(c, K_SWIGLU, M, RD(B_SH_GU), WR(B_SH_ACT)));
     gemm(c, W_SH_DN, 1, DIM, SH_KP, B_SH_ACT, B_SH_OUT);
@@ -906,7 +991,8 @@ static int is_external(int b) { return b==B_IDX_MERGE0 || b==B_IDX_MERGE1 || b==
 static int is_pusher(const Dsv41Launch *l) {
     return l->kernel == K_AR_PUSH || ((l->kernel == K_MOE_DN || l->kernel == K_MOE_DN_SH) && l->lamport_slot != 0xFFFF) ||
            (l->lamport_slot != 0xFFFF && ((l->kernel >= K_GEMM_M1 && l->kernel <= K_GEMM_M6) || l->kernel == K_GEMM_M32 || l->kernel == K_GEMM_K4 ||
-                                         l->kernel == K_GEMM_K8 || l->kernel == K_GEMM_K16 || dsv41_kernel_is_tdm(l->kernel)));
+                                         l->kernel == K_GEMM_K8 || l->kernel == K_GEMM_K16 || dsv41_kernel_is_tdm(l->kernel) ||
+                                         dsv41_kernel_is_c512(l->kernel)));
 }
 static int is_consumer(const Dsv41Launch *l) { return l->lamport_slot != 0xFFFF && !is_pusher(l); }   /* sized elsewhere */
 
@@ -1069,9 +1155,43 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                 l->n_wr != 7 || (l->wt != W_HC_ATTN && l->wt != W_HC_FFN))) {
                 *why = "seam wide needs the tg8 or tg16 grid and full mixes"; return (int)i + 1;
             }
-            if (l->cluster > 1 && !dsv41_kernel_has_tg1(l->kernel) && !dsv41_kernel_is_tdm(l->kernel)) { *why = "cluster packet for a kernel without a cluster build"; return (int)i + 1; }
+            if (l->cluster > 1 && !dsv41_kernel_has_tg1(l->kernel) && !dsv41_kernel_is_tdm(l->kernel) && !dsv41_kernel_is_c512(l->kernel) && !dsv41_kernel_is_engram_bigm(l->kernel)) { *why = "cluster packet for a kernel without a cluster build"; return (int)i + 1; }
             for (int j = 0; j < l->n_rd + l->n_wr; ++j)
                 if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_GEMM_PART) { *why = "gemm_c8 partial buffer used by another kernel"; return (int)i + 1; }
+        }
+        if (dsv41_kernel_is_c512(l->kernel)) {
+            const int slot = l->kernel - K_GEMM_C512_0;
+            const C512Cfg *g = &C512_CFG[slot];
+            if (c512_pick(l->wt, l->M, p->flags) != slot) { *why = "gemm_c512 unexpected M, weight, variant or disabled"; return (int)i + 1; }
+            const uint32_t want_g  = l->wt == W_WO_A ? WOA_G : 1u;
+            const uint32_t want_n  = l->wt == W_WO_A ? WOA_N : l->wt == W_WQKV_A ? QKV_A : l->wt == W_SH_GU ? (2u * SH_N) : l->wt == W_WQ_B ? QB_N : DIM;
+            const uint32_t want_kp = l->wt == W_WO_A ? WOA_K : l->wt == W_WQ_B ? QLORA : l->wt == W_WO_B ? WOB_K : DIM;
+            const uint8_t  want_ep = l->wt == W_WO_A ? 2u : l->wt == W_WQ_B ? 3u : l->wt == W_WO_B ? 1u : 0u;
+            if (l->g_g != want_g || l->g_n != want_n || l->g_kp != want_kp || l->g_ks != 1u || l->g_flags || l->acc || l->zrd) {
+                *why = "gemm_c512 shape, ks, accumulation or layout flags"; return (int)i + 1;
+            }
+            if (l->epi != want_ep || (l->wt == W_WO_B ? l->lamport_slot >= PL_LAMPORT_SLOTS : l->lamport_slot != 0xFFFF)) {
+                *why = "gemm_c512 epilogue or lamport slot"; return (int)i + 1;
+            }
+            if (l->block != PL_GEMM_C512_BLOCK || l->lds != g->lds || l->cluster != g->cm * g->cn) {
+                *why = "gemm_c512 block, LDS or cluster differs from blob"; return (int)i + 1;
+            }
+            if (l->grid_wgs != c512_grid(slot, l->g_g, l->g_n, l->M)) {
+                *why = "gemm_c512 grid mismatch"; return (int)i + 1;
+            }
+        }
+        if (dsv41_kernel_is_engram_bigm(l->kernel)) {
+            if (engram_bigm_pick(l->M) != l->kernel) { *why = "engram_bigm unexpected M, variant or disabled"; return (int)i + 1; }
+            if (l->wt != W_ENG_WKV || l->g_g != 1u || l->g_n != PL_ENG_BIGM_N || l->g_kp != PL_ENG_BIGM_KP ||
+                l->g_ks != 1u || l->g_flags || l->acc || l->zrd || l->epi != 0u || l->lamport_slot != 0xFFFF) {
+                *why = "engram_bigm shape, ks, epilogue or flags"; return (int)i + 1;
+            }
+            const uint32_t want_lds = l->kernel == K_GEMM_ENG_128 ? PL_ENG_BIGM_LDS_128 : PL_ENG_BIGM_LDS_256;
+            const uint32_t want_cl  = engram_bigm_cluster(l->kernel, l->M);
+            if (l->block != PL_ENG_BIGM_BLOCK || l->lds != want_lds || l->cluster != want_cl ||
+                l->grid_wgs != PL_ENG_BIGM_N_CLUST * want_cl) {
+                *why = "engram_bigm block, LDS, cluster or grid differs from blob"; return (int)i + 1;
+            }
         }
         if (l->kernel == K_WQB_IN) {
             if (!g_wqb_in || l->M > PL_WQB_IN_MAX_M) { *why = "wqb_in disabled or M above 16"; return (int)i + 1; }

@@ -71,7 +71,15 @@ typedef enum {
     K_GEMM_TDM_END = K_GEMM_TDM0 + 8,   /* PL_TDM_ROWS */
     K_GEMM_C8 = K_GEMM_TDM_END, /* 8-workgroup cluster 16x32 split-K MXFP8 GEMM (M 2..16, WQKV_A plain f32, WO_A EPI_MXFP8) */
     K_WQB_IN,         /* k_dsv41_wqb_in: dual_qkv prep + WQ_B + q RoPE/MXFP8 in one launch (M <= 16) */
-    K_COUNT
+    K_GEMM_C512_0,    /* c512 cluster TDM MXFP8 GEMM: m32n64_k256_c4x2 (cl=8, mid-M gaps & M 128..512) */
+    K_GEMM_C512_1,    /* c512 cluster TDM MXFP8 GEMM: m64n128_k256_c4x2 (cl=8, WO_A >512, WQ_B/WO_B 129..256) */
+    K_GEMM_C512_2,    /* c512 cluster TDM MXFP8 GEMM: m64n128_k256_c4x1 (cl=4, WQKV_A/SH_GU >512) */
+    K_GEMM_C512_3,    /* c512 cluster TDM MXFP8 GEMM: m128n128_k256_c4x2 (cl=8, WQ_B 257..512, WO_B 257..1024) */
+    K_GEMM_C512_END = K_GEMM_C512_0 + 4,
+    K_GEMM_ENG_128 = K_GEMM_C512_END, /* Engram LDS cluster TDM MXFP8 GEMM: m128n416f (M 384..512) */
+    K_GEMM_ENG_256,   /* Engram LDS cluster TDM MXFP8 GEMM: m256n416f (M 513..1024) */
+    K_GEMM_ENG_END = K_GEMM_ENG_128 + 2,
+    K_COUNT = K_GEMM_ENG_END
 } Dsv41Kernel;
 
 typedef enum {
@@ -290,6 +298,47 @@ int dsv41_wqb_in_enabled(void);
 #define PL_GEMM_TDM5_MASK   3u
 int dsv41_kernels_use_gemm_tdm5_mask(int mask);
 int dsv41_gemm_tdm5_mask(void);
+/* opt-in (DSV41_GEMM_C512=mask, needs DSV41_GEMM_PLANE=1 and cluster-packet runtime):
+ * 2x2-wave 4-buffer cluster TDM MXFP8 GEMMs for M in 384..1024 (ks=1, native compact ws,
+ * zero-extra-LDS coalesced epilogues including 128-bit SCOPE_SYS EPI_PUSH).
+ * bit0 (1)=W_WO_A M 128..1024 (EPI_MXFP8, needs PL_FUSE_EPI),
+ * bit1 (2)=W_WQKV_A M 128..1024 (EPI_NONE),
+ * bit2 (4)=W_SH_GU M 128..1024 (EPI_NONE, active when PL_FUSE_SHARED is off),
+ * bit3 (8)=W_WQ_B M 128..512 (EPI_QROPE, needs PL_FUSE_EPI; M > 512 keeps big2d),
+ * bit4 (16)=W_WO_B M 128..1024 (EPI_PUSH, needs PL_FUSE_EPI),
+ * bit5 (32)=W_SH_GU mid-M 33..128 (EPI_NONE, m32n64_k256_c4x2, independent of c512 bits),
+ * bit6 (64)=W_WO_B mid-M 65..128 (EPI_PUSH, needs PL_FUSE_EPI, m32n64_k256_c4x2, independent of c512 bits).
+ * Returns 0 on success, -1 on bad mask. */
+#define PL_GEMM_C512_BLOCK        128u
+#define PL_GEMM_C512_MIN_M        128u
+#define PL_GEMM_C512_SH_MID_MIN_M 33u
+#define PL_GEMM_C512_WOB_MID_MIN_M 65u
+#define PL_GEMM_C512_MID_MAX_M    128u
+#define PL_GEMM_C512_WQB_MAX_M    512u
+#define PL_GEMM_C512_MAX_M        PL_MAX_M_BIG
+#define PL_GEMM_C512_MASK         127u
+#define PL_GEMM_C512_EPI_BITS     (1u | 8u | 16u | 64u)
+#define PL_GEMM_C512_LDS_32       105792u
+#define PL_GEMM_C512_LDS_64       211584u
+#define PL_GEMM_C512_LDS_128      291456u
+int dsv41_kernels_use_gemm_c512_mask(int mask);
+int dsv41_gemm_c512_mask(void);
+static inline int dsv41_kernel_is_c512(int k) { return k >= K_GEMM_C512_0 && k < K_GEMM_C512_END; }
+/* opt-in (DSV41_ENGRAM_BIGM=1, needs DSV41_GEMM_PLANE=1 and cluster packets): large-M Engram W_ENG_WKV
+ * (25600 x 6144, BF16 output, native compact ws) cluster TDM GEMMs with LDS-staged coalesced epilogue:
+ * M 384..512 -> k_dsv41_gemm_mxfp8_bigm_m128n416f.bin; M 513..1024 -> k_dsv41_gemm_mxfp8_bigm_m256n416f.bin. */
+#define PL_ENG_BIGM_BLOCK     128u
+#define PL_ENG_BIGM_MIN_M     384u
+#define PL_ENG_BIGM_SPLIT_M   512u
+#define PL_ENG_BIGM_MAX_M     PL_MAX_M_BIG
+#define PL_ENG_BIGM_N         25600u
+#define PL_ENG_BIGM_KP        6144u
+#define PL_ENG_BIGM_N_CLUST   31u
+#define PL_ENG_BIGM_LDS_128   313792u
+#define PL_ENG_BIGM_LDS_256   321984u
+void dsv41_kernels_use_engram_bigm(int on);
+int  dsv41_engram_bigm_enabled(void);
+static inline int dsv41_kernel_is_engram_bigm(int k) { return k >= K_GEMM_ENG_128 && k < K_GEMM_ENG_END; }
 /* opt-in (DSV41_GEMM_TDM=mask, needs DSV41_GEMM_PLANE=1): GEMMs of the masked weights that read the n32k4
  * weight scales (dsv41_ws_n32k4.h). bit0 W_WQKV_A, bit1 W_WQ_B, bit2 W_WO_A, bit3 W_WO_B.
  * One table row = one blob with its packet shape and M range. To plug a kernel in, edit only its row (or

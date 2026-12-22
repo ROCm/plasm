@@ -18,7 +18,10 @@ static const char *knames[K_COUNT] = {
     [K_SELECT] = "select", [K_ATTN] = "attn", [K_INV_ROPE] = "inv_rope", [K_TO_MXFP8] = "to_mxfp8",
     [K_ROUTER] = "router", [K_ROUTER_M16] = "router_m16", [K_SWIGLU] = "swiglu", [K_MOE_GU] = "moe_gu",
     [K_MOE_DN] = "moe_dn", [K_HEAD] = "head48", [K_HEAD16] = "head16", [K_TOP_EXCHANGE] = "top_exchange",
-    [K_TAP] = "tap", [K_ZERO] = "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in"};
+    [K_TAP] = "tap", [K_ZERO] = "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in",
+    [K_GEMM_C512_0] = "gemm_c512_0", [K_GEMM_C512_1] = "gemm_c512_1",
+    [K_GEMM_C512_2] = "gemm_c512_2", [K_GEMM_C512_3] = "gemm_c512_3",
+    [K_GEMM_ENG_128] = "gemm_eng_128", [K_GEMM_ENG_256] = "gemm_eng_256"};
 
 static Dsv41Plan P, Q;
 

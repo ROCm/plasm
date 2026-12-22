@@ -478,7 +478,10 @@ static const char *const knames[K_COUNT] = {
     "embed", "ar_push", "hc_seam", "hc_post", "hc_mix", "eng_gather", "eng_prep", "eng_gate", "gemm_m1", "gemm_m2",
     "gemm_m4", "gemm_m6", "comp_proj", "dual_qkv", "q_rope", "csa2", "index_key", "index_iqw", "index_h32", "select",
     "attn", "inv_rope", "to_mxfp8", "router", "router_m16", "swiglu", "moe_gu", "moe_dn", "head", "head16",
-    "top_exchange", "tap", "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in"};
+    "top_exchange", "tap", "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in",
+    [K_GEMM_C512_0] = "gemm_c512_0", [K_GEMM_C512_1] = "gemm_c512_1",
+    [K_GEMM_C512_2] = "gemm_c512_2", [K_GEMM_C512_3] = "gemm_c512_3",
+    [K_GEMM_ENG_128] = "gemm_eng_128", [K_GEMM_ENG_256] = "gemm_eng_256"};
 
 /* seams feed the FFN after the layer's attention, else attention; the last one is W_FINAL at layer 40 */
 static void seam_order(void) {

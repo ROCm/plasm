@@ -568,6 +568,48 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gemm_c8_mask((int)v);
         fprintf(stderr, "server: GEMM M 2..16 mask %lu (1 WO_A, 2 WQKV_A) runs k_dsv41_gemm_mxfp8_c8.bin (8-workgroup clusters)\n", v);
     }
+    const char *c512_env = getenv("DSV41_GEMM_C512");
+    if (c512_env && *c512_env && strcmp(c512_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(c512_env, &end, 10);
+        if (strspn(c512_env, "0123456789") != strlen(c512_env) || *end || v == 0 || v > PL_GEMM_C512_MASK) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_C512 (want 0 or mask 1..%u: 1=WO_A, 2=WQKV_A, 4=SH_GU, 8=WQ_B<=512, 16=WO_B, 32=SH_GU_MID, 64=WO_B_MID)\n",
+                    (unsigned)PL_GEMM_C512_MASK);
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_C512 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if ((v & PL_GEMM_C512_EPI_BITS) && !(flags & PL_FUSE_EPI)) {
+            fprintf(stderr, "server: DSV41_GEMM_C512 bits 1/8/16/64 (WO_A/WQ_B/WO_B) require PL_FUSE_EPI (%u) in --flags\n",
+                    (unsigned)PL_FUSE_EPI);
+            return 2;
+        }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_GEMM_C512 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        if (dsv41_kernels_use_gemm_c512_mask((int)v) != 0) {
+            fprintf(stderr, "server: DSV41_GEMM_C512=%lu rejected by planner\n", v);
+            return 2;
+        }
+        fprintf(stderr, "server: GEMM c512 mask %lu runs k_dsv41_gemm_mxfp8_c512_*.bin (cluster TDM, ks=1, native compact ws)\n", v);
+    }
+    const char *eng_bm_env = getenv("DSV41_ENGRAM_BIGM");
+    if (eng_bm_env && *eng_bm_env && strcmp(eng_bm_env, "0")) {
+        if (strcmp(eng_bm_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_ENGRAM_BIGM (want 0 or 1)\n");
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_ENGRAM_BIGM requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_ENGRAM_BIGM conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_engram_bigm(1);
+        fprintf(stderr, "server: Engram W_ENG_WKV M %u..%u runs k_dsv41_gemm_mxfp8_bigm_m{128,256}n416f.bin (cluster TDM LDS)\n",
+                (unsigned)PL_ENG_BIGM_MIN_M, (unsigned)PL_ENG_BIGM_MAX_M);
+    }
     const char *wqb_env = getenv("DSV41_WQB_IN");
     if (wqb_env && !strcmp(wqb_env, "1")) {
         if ((dsv41_gemm_k8_mask() & 12) != 12) { fprintf(stderr, "server: DSV41_WQB_IN=1 requires DSV41_GEMM_K8 with bits 4 (WQ_B) and 8 (WQKV_A)\n"); return 2; }
