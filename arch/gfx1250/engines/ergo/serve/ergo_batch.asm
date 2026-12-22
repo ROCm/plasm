@@ -169,6 +169,8 @@ default rel
 %define CB_SM_GW_DEC            0x2C000         ; u32[<=4096]: work map of the global layers' decode / verify tiles
 %define CB_SM_GW_PF             0x30000         ; u32[<=4096]: work map of their prefill tiles
 %define CB_SM_GW_NS             0x34000         ; u32[M]: splits of every row (the merge kernel's row table)
+%define CB_SM_GL_MAP            0x38000         ; 16 B[<=4096]: attention map of k_cb_attn_gl_bf16_ergo (gen/gen_attn_gl_bf16.py)
+%define CB_SM_GL_MRG            0x48000         ; 16 B[<=2048]: merge map of k_cb_attn_gl_merge_ergo
 
 ; Balanced global attention (cb_build_gw / cb_gw_attn): every tile gets splits in proportion to its context, so all
 ; workgroups read about the same number of keys. Own partials, [n_splits, M, 16 heads, 128] f32 + (m, l) behind them.
@@ -177,6 +179,14 @@ default rel
 %define CB_GW_PART_B            (2 * 1024 * 1024 * 1024)
 %define CB_GW_PART_ROWS         (CB_GW_PART_B / (MS_Q_PER_GPU * 128 * 4))      ; n_splits * M <= this
 %define CB_GW_BYTES             (CB_GW_PART_B + CB_GW_PART_ROWS * MS_Q_PER_GPU * 8)
+; k_cb_attn_gl_bf16_ergo keeps its partials (32 KB + 512 B a workgroup) in the last CB_GL_ROWS rows of both areas
+%define CB_GL_MAX_WG            4096
+%define CB_GL_ROWS              (CB_GL_MAX_WG * 4)
+%define CB_GL_O_OFF             ((CB_GW_PART_ROWS - CB_GL_ROWS) * MS_Q_PER_GPU * 128 * 4)
+%define CB_GL_ML_OFF            (CB_GW_PART_B + (CB_GW_PART_ROWS - CB_GL_ROWS) * MS_Q_PER_GPU * 8)
+%define CB_GL_MIN_UNITS         8               ; least 32-key units a split
+%define CB_GL_MRG_NS            20              ; splits a merge wave loads at once
+%define CB_GL_MRG_NW            16              ; most waves a merge workgroup
 
 ; Launch geometry of the kernel-agent kernels (checked against the headers of
 ; ergo/serve/kernels/*_ergo.asm on 2026-12-18)
@@ -394,7 +404,9 @@ default rel
 %define SH8_CNT_B               (32 * 1024)     ; arrival counters of up, then of down
 %define CK_MOE_FUSED            (CK_SH8 + 3)            ; kernels/k_cb_moe_fused_m64_ergo (expert up + down in one dispatch, --moe-fused)
 %define CK_SCAT_SHADD           (CK_MOE_FUSED + 1)      ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
-%define CK_REQUIRED             (CK_SCAT_SHADD + 1)     ; ids below: always loaded
+%define CK_ATTN_GL              (CK_SCAT_SHADD + 1)     ; kernels/k_cb_attn_gl_bf16_ergo: global layers' decode / verify tiles (--attn-gl)
+%define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
+%define CK_REQUIRED             (CK_ATTN_GL_MERGE + 1)  ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -674,6 +686,8 @@ kn_sh8_u: db 'k_cb_sh8_up_ergo.bin',0
 kn_sh8_d: db 'k_cb_sh8_dn_ergo.bin',0
 kn_sh8_c: db 'k_cb_sh8_conv_ergo.bin',0
 kn_ssa: db 'k_cb_moe_scat_shadd_ergo.bin',0
+kn_gl_a: db 'k_cb_attn_gl_bf16_ergo.bin',0
+kn_gl_m: db 'k_cb_attn_gl_merge_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
 kn_moe_fused: db 'k_cb_moe_fused_m64_ergo.bin',0
 kn_lm_m96: db 'k_cb_lmhead_m96_ergo.bin',0
@@ -712,6 +726,7 @@ cb_kname_tbl:
     dq kn_sh8_u, kn_sh8_d, kn_sh8_c
     dq kn_moe_fused
     dq kn_ssa
+    dq kn_gl_a, kn_gl_m
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -826,6 +841,9 @@ ergo_gw_minch:      dd 4                ; at least this many 128-key chunks a wo
 ergo_gw_minlen:     dd 8192             ; longest context of the step from which the maps are used
 ergo_gw_ord:        dd 1                ; prefill map order: 0 = tile by tile, 1 = split by split (tiles that read the same keys adjacent)
 global ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_minch, ergo_gw_minlen, ergo_gw_ord
+ergo_attn_gl:       dd 0                ; N > 0: global layers' decode / verify tiles through k_cb_attn_gl_bf16_ergo in about N one-wave
+                                        ;    workgroups + k_cb_attn_gl_merge_ergo (steps that use the work maps); 0: k_cb_attn_bf16_q8
+global ergo_attn_gl
 ergo_ar1_max:       dd 64               ; plain all-reduces of up to this many rows take the 1-hop kernel, others the 2-hop one
 ergo_ar_tail:       dd 1                ; 1: all-reduce + residual blend + norms in one kernel (CK_AR2_TAIL), and in small steps the
                                         ;    shared expert's all-reduce + norm (CK_AR2_NORM) beside the expert up GEMM; 0: separate kernels
@@ -956,6 +974,9 @@ cb_n_dq:            resd 1           ; > 0: this step's global prefill tiles go 
 cb_dq_pages:        resd 1
 cb_gw_dev:          resq CB_MAX_GPUS ; partials of the balanced global attention (CB_GW_BYTES)
 cb_gw_on:           resd 1           ; this step's global layers go through the work maps
+cb_gl_n:            resd 1           ; workgroups of CB_SM_GL_MAP (0: the decode / verify tiles take k_cb_attn_bf16_q8)
+cb_gl_n_mrg:        resd 1           ; entries of CB_SM_GL_MRG
+cb_gl_nw:           resd 1           ; waves of a merge workgroup
 cb_gw_n_dec:        resd 1           ; workgroups of CB_SM_GW_DEC / CB_SM_GW_PF
 cb_gw_n_pf:         resd 1
 cb_gw_dec_off:      resd 1           ; CB_SM_ATTN_TILES or CB_SM_ATTN_DEC_TILES
@@ -1813,7 +1834,7 @@ muse_cb_init:
     jz      .dm_oom
     mov     [cb_meta_dev + rbx*8], rax
     mov     edi, ebx
-    mov     rsi, CB_BT_BYTES
+    mov     rsi, CB_BT_BYTES + 4096 ; k_cb_attn_gl_bf16_ergo's scalar loads may read past a row
     mov     edx, KFD_ALLOC_VRAM_PUBLIC
     call    kfd_mgpu_alloc_vram
     test    rax, rax
@@ -4616,6 +4637,8 @@ cb_build_gw:
     mov     dword [cb_gw_on], 0
     mov     dword [cb_gw_n_dec], 0
     mov     dword [cb_gw_n_pf], 0
+    mov     dword [cb_gl_n], 0
+    mov     [rsp + 0], edi
     cmp     dword [ergo_gw], 0
     je      .done
     cmp     dword [ergo_attn_bf16], 0
@@ -4644,6 +4667,21 @@ cb_build_gw:
 .dec_go:
     test    ecx, ecx
     jz      .dec_done
+    cmp     dword [ergo_attn_gl], 0
+    jle     .dec_q8
+    call    cb_build_gl
+    test    eax, eax
+    jz      .dec_q8
+    mov     eax, CB_GW_PART_ROWS - CB_GL_ROWS       ; the prefill tiles' partials get the rest
+    xor     edx, edx
+    div     dword [rsp + 0]
+    test    eax, eax
+    jz      .dec_q8
+    cmp     ebp, eax
+    cmova   ebp, eax
+    mov     [cb_gl_n], r8d
+    jmp     .dec_done
+.dec_q8:
     lea     rdi, [cb_meta_host + CB_SM_GW_DEC]
     mov     r8d, [ergo_gw_tgt]
     xor     r9d, r9d
@@ -4803,13 +4841,180 @@ cb_build_gw:
     xor     eax, eax
     ret
 
+; cb_build_gl(rsi = tiles, ecx = count): CB_SM_GL_MAP and CB_SM_GL_MRG for k_cb_attn_gl_bf16_ergo and its merge, zeros in
+; CB_SM_GW_NS for the tiles' rows (the other merge kernel skips them) -> eax = r8d = workgroups, 0: not valid. Units of 32 keys;
+; W = least number >= CB_GL_MIN_UNITS for which all workgroups fit into ergo_attn_gl; a tile gets n = ceil(units / W) splits a KV head, whose
+; sizes differ by at most one unit. Keeps rsi, rcx, rbp.
+cb_build_gl:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rsi
+    push    rcx
+    cmp     ecx, 1023
+    ja      .no
+    xor     r12d, r12d              ; all units
+    mov     r10, rsi
+    mov     r11d, ecx
+.sum:
+    cmp     dword [r10 + 12], 8
+    ja      .no
+    mov     eax, [r10 + 4]
+    add     eax, [r10 + 12]
+    add     eax, 31
+    shr     eax, 5
+    jz      .no
+    add     r12d, eax
+    add     r10, 16
+    dec     r11d
+    jnz     .sum
+    mov     r8d, [ergo_attn_gl]
+    mov     eax, CB_GL_MAX_WG       ; sum of 2 * ceil() <= target + 2 * tiles
+    sub     eax, ecx
+    sub     eax, ecx
+    cmp     r8d, eax
+    cmova   r8d, eax
+    lea     eax, [r12d * 2]
+    add     eax, r8d
+    dec     eax
+    xor     edx, edx
+    div     r8d
+    mov     edx, CB_GL_MIN_UNITS
+    cmp     eax, edx
+    cmovb   eax, edx
+    mov     r15d, eax               ; W, raised until the workgroups fit into the target
+.fit:
+    xor     r9d, r9d
+    mov     r10, rsi
+    mov     r11d, ecx
+.fit_t:
+    mov     eax, [r10 + 4]
+    add     eax, [r10 + 12]
+    add     eax, 31
+    shr     eax, 5
+    add     eax, r15d
+    dec     eax
+    xor     edx, edx
+    div     r15d
+    lea     r9d, [r9 + rax*2]
+    add     r10, 16
+    dec     r11d
+    jnz     .fit_t
+    cmp     r9d, r8d
+    jbe     .fit_ok
+    lea     eax, [ecx * 2]
+    cmp     r8d, eax
+    jbe     .fit_ok                 ; one split a tile and KV head is more than the target
+    inc     r15d
+    jmp     .fit
+.fit_ok:
+    xor     r14d, r14d              ; most splits
+    lea     rdi, [cb_meta_host + CB_SM_GL_MAP]
+    lea     rbx, [cb_meta_host + CB_SM_GL_MRG]
+.tile:
+    mov     eax, [rsi + 4]
+    add     eax, [rsi + 12]
+    add     eax, 31
+    shr     eax, 5
+    mov     r10d, eax
+    add     eax, r15d
+    dec     eax
+    xor     edx, edx
+    div     r15d
+    mov     r11d, eax               ; splits
+    cmp     eax, r14d
+    cmova   r14d, eax
+    mov     eax, r10d
+    xor     edx, edx
+    div     r11d
+    mov     r8d, eax                ; units a split
+    mov     r9d, edx                ; splits with one more
+    mov     ebp, [rsi + 12]
+    shl     ebp, 16
+    or      ebp, [rsi]              ; first row | rows << 16 | kv head << 20
+    mov     r12d, MS_KV_PER_GPU
+.kv:
+    mov     [rbx], ebp
+    mov     rax, rdi
+    sub     rax, cb_meta_host + CB_SM_GL_MAP
+    shr     rax, 4
+    mov     [rbx + 4], eax          ; first workgroup
+    mov     [rbx + 8], r11d
+    mov     dword [rbx + 12], 0
+    add     rbx, 16
+    xor     r13d, r13d              ; first unit
+    xor     r10d, r10d
+.split:
+    mov     [rdi], ebp
+    mov     eax, [rsi + 8]
+    mov     [rdi + 4], eax          ; block table row
+    mov     eax, r8d
+    cmp     r10d, r9d
+    adc     eax, 0
+    mov     edx, eax
+    shl     edx, 16
+    or      edx, r13d
+    mov     [rdi + 8], edx
+    add     r13d, eax
+    mov     eax, [rsi + 4]
+    mov     [rdi + 12], eax
+    add     rdi, 16
+    inc     r10d
+    cmp     r10d, r11d
+    jb      .split
+    add     ebp, 1 << 20
+    dec     r12d
+    jnz     .kv
+    mov     eax, [rsi]
+    mov     edx, [rsi + 12]
+.row:
+    mov     dword [cb_meta_host + CB_SM_GW_NS + rax*4], 0
+    inc     eax
+    dec     edx
+    jnz     .row
+    add     rsi, 16
+    dec     ecx
+    jnz     .tile
+    mov     rax, rbx
+    sub     rax, cb_meta_host + CB_SM_GL_MRG
+    shr     rax, 4
+    mov     [cb_gl_n_mrg], eax
+    lea     eax, [r14d + CB_GL_MRG_NS - 1]
+    xor     edx, edx
+    mov     ecx, CB_GL_MRG_NS
+    div     ecx
+    mov     edx, CB_GL_MRG_NW
+    cmp     eax, edx
+    cmova   eax, edx
+    mov     [cb_gl_nw], eax
+    mov     r8, rdi
+    sub     r8, cb_meta_host + CB_SM_GL_MAP
+    shr     r8, 4
+    mov     eax, r8d
+    jmp     .out
+.no:
+    xor     eax, eax
+.out:
+    pop     rcx
+    pop     rsi
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; cb_gw_attn: a global layer's attention through the step's work maps: [dequant of the prefill requests' pages], the
 ; decode / verify tiles, the prefill tiles beside them (disjoint rows: no barrier), one merge with the per-row split table.
 ; ebx = GPU, r14 = layer, rbp = CbGpuWs*, edi = M, esi = max_pages_req.
 cb_gw_attn:
     push    r12
     push    r13
-    sub     rsp, 8
+    sub     rsp, 24
     mov     [rsp + 0], edi
     lea     r12, [cb_gw_ka]
     mov     rdx, [cb_gw_dev + rbx*8]
@@ -4843,6 +5048,51 @@ cb_gw_attn:
     call    cb_kv_dequant_disp
 .dq_done:
     mov     r13d, 32 | 1            ; prefill: work map, 16-token tiles
+    cmp     dword [cb_gl_n], 0
+    je      .dec_q8
+    KSTAG   PH_ATTN_DEC
+    mov     edi, ebx
+    mov     esi, 80
+    call    cb_alloc_ka
+    mov     rdx, [r12 + 0x00]
+    mov     rcx, CB_GL_O_OFF
+    add     rcx, rdx
+    mov     [rax + 0x00], rcx       ; O partials
+    mov     rcx, CB_GL_ML_OFF
+    add     rcx, rdx
+    mov     [rax + 0x08], rcx       ; (m, l) partials
+    mov     rdx, [r12 + 0x08]
+    mov     [rax + 0x10], rdx       ; q_rot
+    mov     rdx, [r12 + 0x10]
+    mov     [rax + 0x18], rdx       ; k_pool[il]
+    mov     rdx, [r12 + 0x18]
+    mov     [rax + 0x20], rdx       ; v_pool[il]
+    mov     rdx, [r12 + 0x58]
+    mov     [rax + 0x28], rdx       ; k_scale_pool[il]
+    mov     rdx, [r12 + 0x60]
+    mov     [rax + 0x30], rdx       ; v_scale_pool[il]
+    mov     rdx, [r12 + 0x48]
+    mov     [rax + 0x38], rdx       ; block table
+    mov     rdx, [cb_meta_dev + rbx*8]
+    add     rdx, CB_SM_GL_MAP
+    mov     [rax + 0x40], rdx
+    mov     edx, [r12 + 0x28]
+    mov     [rax + 0x48], edx       ; max_pages_req
+    mov     dword [rax + 0x4C], 0
+    mov     [rsp + 16], rax
+    mov     edi, ebx
+    mov     esi, CK_ATTN_GL
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, [rsp + 16]
+    mov     ecx, [cb_gl_n]
+    shl     ecx, 5
+    mov     edi, ebx
+    mov     r8d, 32
+    xor     r9d, r9d                ; LDS: the descriptor's
+    call    kfd_mgpu_enqueue
+    jmp     .dec_out
+.dec_q8:
     mov     ecx, [cb_gw_n_dec]
     test    ecx, ecx
     jz      .pf
@@ -4858,6 +5108,7 @@ cb_gw_attn:
     mov     r8d, 1
     mov     r9d, 32
     call    cb_attn_bf16_disp
+.dec_out:
     cmp     dword [ergo_pf_overlap], 0
     je      .pf
     or      r13d, 2                 ; the prefill tiles start beside the decode tiles
@@ -4887,6 +5138,47 @@ cb_gw_attn:
     call    cb_attn_bf16_disp
 .merge:
     KSTAG   PH_MERGE
+    cmp     dword [cb_gl_n], 0
+    je      .merge_rows
+    mov     edi, ebx
+    mov     esi, 48
+    call    cb_alloc_ka
+    mov     rdx, [rbp + CbGpuWs.attn_out_bf16]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [r12 + 0x00]
+    mov     rcx, CB_GL_O_OFF
+    add     rcx, rdx
+    mov     [rax + 0x08], rcx       ; O partials
+    mov     rcx, CB_GL_ML_OFF
+    add     rcx, rdx
+    mov     [rax + 0x10], rcx       ; (m, l) partials
+    mov     rdx, [cb_meta_dev + rbx*8]
+    add     rdx, CB_SM_GL_MRG
+    mov     [rax + 0x18], rdx
+    mov     dword [rax + 0x20], 0
+    mov     edx, [cb_gl_nw]
+    mov     [rax + 0x24], edx
+    mov     qword [rax + 0x28], 0
+    mov     [rsp + 16], rax
+    mov     edi, ebx
+    mov     esi, CK_ATTN_GL_MERGE
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, [rsp + 16]
+    mov     r8d, [cb_gl_nw]
+    shl     r8d, 5                  ; one wave32 each
+    mov     ecx, [cb_gl_n_mrg]
+    shl     ecx, 5                  ; 4 row blocks x 8 d-blocks
+    imul    ecx, r8d
+    mov     edi, ebx
+    xor     r9d, r9d                ; LDS: the descriptor's
+    call    kfd_mgpu_enqueue
+    cmp     dword [cb_gw_n_pf], 0
+    je      .merge_done
+    ; the prefill tiles' merge (disjoint rows; it skips rows of 0 splits) runs beside it
+    mov     edi, ebx
+    call    .own_line
+.merge_rows:
     mov     edi, ebx
     mov     esi, 48
     call    cb_alloc_ka
@@ -4915,10 +5207,26 @@ cb_gw_attn:
     mov     edi, ebx
     mov     r8d, 32
     xor     r9d, r9d
+    cmp     dword [cb_gl_n], 0
+    jne     .merge_nobar
     call    kfd_mgpu_enqueue
-    add     rsp, 8
+    jmp     .merge_done
+.merge_nobar:
+    call    kfd_mgpu_enqueue_nobar
+.merge_done:
+    add     rsp, 24
     pop     r13
     pop     r12
+    ret
+; edi = GPU: the next kernarg block starts on a 128 B line of its own
+.own_line:
+    mov     eax, edi
+    imul    rax, rax, CbGpuWs_size
+    test    qword [cb_ws + rax + CbGpuWs.ka_cursor], 64
+    jz      .own_ok
+    mov     esi, 64
+    call    cb_alloc_ka
+.own_ok:
     ret
 
 ; cb_kv_dequant_disp: k_cb_kv_dequant_bf16_ergo over this step's cb_dq_pages scratch pages (barrier).
@@ -8406,6 +8714,19 @@ cb_publish_meta:
     lea     rdi, [rbp + CB_SM_GW_DEC]
     mov     ecx, [cb_gw_n_dec]
     rep     movsd
+    mov     ecx, [cb_gl_n]
+    test    ecx, ecx
+    jz      .pm_gl_done
+    lea     rsi, [cb_meta_host + CB_SM_GL_MAP]
+    lea     rdi, [rbp + CB_SM_GL_MAP]
+    shl     ecx, 1                  ; 16 B a workgroup
+    rep     movsq
+    lea     rsi, [cb_meta_host + CB_SM_GL_MRG]
+    lea     rdi, [rbp + CB_SM_GL_MRG]
+    mov     ecx, [cb_gl_n_mrg]
+    shl     ecx, 1
+    rep     movsq
+.pm_gl_done:
     lea     rsi, [cb_meta_host + CB_SM_GW_PF]
     lea     rdi, [rbp + CB_SM_GW_PF]
     mov     ecx, [cb_gw_n_pf]
