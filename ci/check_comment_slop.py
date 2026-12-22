@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ci/check_comment_slop.py - flag comment slop in a diff.
 
 Two kinds of slop are flagged:
@@ -45,6 +48,7 @@ VENDORED_RE = re.compile(r"(^|/)opus_src/inc/")
 # A licence notice is legal text: it cannot be reworded ("substantial portions of the Software").
 LICENSE_RE = re.compile(
     r"Permission is hereby granted|THE SOFTWARE IS PROVIDED|portions of the Software|copyright notice|"
+    r"SPDX-License-Identifier|Copyright\s*(?:\(C\)|©)|"
     r"Licensed under the Apache",
     re.IGNORECASE,
 )
@@ -523,6 +527,7 @@ def find_duplicates(blocks):
         if not b.trailing
         and not b.header
         and not b.edited
+        and not LICENSE_RE.search(b.text)
         and len(b.terms) >= SHARED_TERMS_THRESHOLD
         and not TEST_PATH_RE.search(b.path)
         and not re.search(r"\bsee\s+\S", b.text, re.IGNORECASE)
