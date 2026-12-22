@@ -60,7 +60,7 @@ extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
 extern ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm, ergo_lm_dense
-extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused
+extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
 extern ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail, ergo_ar1w_max
@@ -182,6 +182,8 @@ s_dsp_fnorm:    db '--dsp-fast-norm',0
 s_lm_dense:     db '--lm-dense',0
 s_qkvf:         db '--qkv-fused',0
 s_swaf:         db '--swa-fused',0
+s_swaw:         db '--swa-wave',0
+s_qkvt:         db '--qkv-tiles',0
 align 8
 int_flag_tbl:
     dq s_fast_radix, sched_fast_radix   ; 1: radix appends resume at the request's tail node, 0: walk from the root
@@ -210,6 +212,8 @@ int_flag_tbl:
     dq s_lm_dense,   ergo_lm_dense      ; 1: LM heads of 17..48 / 49..96 rows through k_cb_lmhead_m48 / m96_ergo, larger ones through ergo_dense_lmhead
     dq s_qkvf,       ergo_qkv_fused     ; 1: steps of up to 224 rows compute QKV, norms, RoPE and the KV write in one kernel
     dq s_swaf,       ergo_swa_fused     ; 1: small steps without prefill tiles run sliding-window attention as one kernel, without a merge
+    dq s_qkvt,       ergo_qkv_tiles     ; other steps of up to this many rows: the same in row tiles (0 = off)
+    dq s_swaw,       ergo_swa_wave      ; other steps of up to this many rows: sliding-window attention as one kernel without key splits (0 = off)
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
     dq s_moe_df,     ergo_moe_df        ; 1: expert down GEMM without a barrier behind the up GEMM (per-tile flags), 0: with one
     dq s_dsp_attn2,  g_dsp_attn2        ; 1: drafter attention by one-wave splits (k_dsp_attn_bf16), 0: k_dsp_gqa_splitkv
