@@ -341,76 +341,120 @@ _code:
     R4_S_ENDPGM
 
 ; --- B: one row: sum of the partials, top-8, mail ----------------------------
-; v[256 + 8 s + j] = partial s of expert lane + 32 j
-.row:
-    R4_S_LSHL_B32        48, S_G, R_IMM(15)
-    ADDR64               48, S_PART, 48
-.row_poll:
+; v[256 + 8 s + j] = partial s of expert lane + 32 j. Eight groups of four partials {q, q + 8, q + 16,
+; q + 24} are polled in turn, all in flight: a group is checked when its loads are back and loaded
+; again at once, so a late partial costs one round trip. s76 = groups that are complete.
+%macro GLOAD 1
     MSB 0x40
-    %assign _s 0
-    %rep 32
+    %assign _s %1
+    %rep 4
     G1250_GLOBAL_LOAD_B128 (8 * _s), 10, 48, (1024 * _s), M_SCOPE_DEV
     G1250_GLOBAL_LOAD_B128 (8 * _s + 4), 10, 48, (1024 * _s + 16), M_SCOPE_DEV
-    %assign _s _s + 1
+    %assign _s _s + 8
     %endrep
     MSB 0
-    R4_S_WAIT_LOADCNT    0
+%endmacro
+.row:
+    R4_S_LSHL_B32        70, S_NT, R_IMM(3)         ; early polls only slow the writers down (measured)
+    R4_S_ADD_CO_U32      71, 70, R_IMM(24)
+    R4_S_CMP_LT_U32      S_M, R_IMM(32)
+    G1250_S_CSELECT_B32  70, 70, 71
+    dd 0xBE805800 | 70                              ; s_sleep_var s70: units of 64 clocks
+    R4_S_LSHL_B32        48, S_G, R_IMM(15)
+    ADDR64               48, S_PART, 48
+    R4_S_MOV_B32         76, R_IMM(0)
+    R4_S_MOV_B32_LIT     77, 255
+    %assign _g 0
+    %rep 8
+    GLOAD _g
+    %assign _g _g + 1
+    %endrep
+    G1250_S_WAIT_ALU     0xff83                     ; the stores of A have read v[144..191]
+.row_poll:
+    %assign _g 0
+    %rep 8
+    R4_S_WAIT_LOADCNT    56                         ; the seven other groups may be in flight
     MSB 0x05
-    %assign _s 0
-    %rep 16
     %assign _j 0
     %rep 4
-    PKADD (16 + 8 * _s + 2 * _j), (8 * _s + 2 * _j), (8 * (_s + 16) + 2 * _j)
+    PKADD (16 + 8 * _g + 2 * _j), (8 * _g + 2 * _j), (8 * (_g + 16) + 2 * _j)
+    PKADD (80 + 8 * _g + 2 * _j), (8 * (_g + 8) + 2 * _j), (8 * (_g + 24) + 2 * _j)
     %assign _j _j + 1
-    %endrep
-    %assign _s _s + 1
     %endrep
     MSB 0
-    %assign _d 8
-    %rep 4
-    %assign _s 0
-    %rep _d
     %assign _j 0
     %rep 4
-    PKADD (16 + 8 * _s + 2 * _j), (16 + 8 * _s + 2 * _j), (16 + 8 * (_s + _d) + 2 * _j)
+    PKADD (144 + 8 * _g + 2 * _j), (16 + 8 * _g + 2 * _j), (80 + 8 * _g + 2 * _j)
     %assign _j _j + 1
     %endrep
-    %assign _s _s + 1
-    %endrep
-    %assign _d _d >> 1
-    %endrep
-    VUNORD 70, 16, 17
-    VUNORD 71, 18, 19
-    VUNORD 72, 20, 21
-    VUNORD 73, 22, 23
+    VUNORD 70, (144 + 8 * _g), (145 + 8 * _g)
+    VUNORD 71, (146 + 8 * _g), (147 + 8 * _g)
+    VUNORD 72, (148 + 8 * _g), (149 + 8 * _g)
+    VUNORD 73, (150 + 8 * _g), (151 + 8 * _g)
     R4_S_OR_B32          70, 70, 71
     R4_S_OR_B32          72, 72, 73
     R4_S_OR_B32          70, 70, 72
     R4_S_CMP_EQ_U32      70, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .row_go
-    ; a NaN: a partial that has not arrived, or real NaN data
-    %assign _j 0
-    %rep 8
-    R4_V_MOV_B32_E32     (24 + _j), R_IMM(0)
-    %assign _j _j + 1
+    R4_S_CBRANCH_SCC1    .in %+ _g
+    ; a NaN: a partial that has not arrived, or real NaN data (no word is the empty value)
+    %assign _k 0
+    %rep 4
+    R4_V_MOV_B32_E32     (24 + _k), R_IMM(0)
+    %assign _k _k + 1
     %endrep
     MSB 0x05
-    %assign _s 0
-    %rep 128
-    VMAX3_U32 (24 + (_s & 7)), (2 * _s), (2 * _s + 1), (24 + (_s & 7))
-    %assign _s _s + 1
+    %assign _k 0
+    %rep 16
+    VMAX3_U32 (24 + (_k & 3)), (8 * _g + 64 * (_k & 3) + 2 * (_k >> 2)), (8 * _g + 64 * (_k & 3) + 2 * (_k >> 2) + 1), (24 + (_k & 3))
+    %assign _k _k + 1
     %endrep
     MSB 0
     VMAX3_U32 24, 24, 25, 26
-    VMAX3_U32 27, 27, 28, 29
-    VMAX3_U32 24, 24, 30, 31
     G1250_V_MAX_U32_E32  24, R_VSRC(24), 27
     R4_V_CMP_EQ_U32_E32  R_NEG(1), 24
     R4_S_CMP_EQ_U32      S_VCC_LO, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .row_go
+    R4_S_CBRANCH_SCC0    .again %+ _g
+.in %+ _g:
+    %if _g < 7
+    R4_S_OR_B32          76, 76, R_IMM(1 << _g)
+    %else
+    R4_S_MOV_B32_LIT     70, 128
+    R4_S_OR_B32          76, 76, 70
+    %endif
+    R4_S_CMP_EQ_U32      76, 77
+    R4_S_CBRANCH_SCC1    .row_in
+.again %+ _g:
+    GLOAD _g
+    %assign _g _g + 1
+    %endrep
     R4_S_SUB_CO_U32      S_CNT, S_CNT, R_IMM(1)
     LAMP_POLL_TAIL       S_CNT, .row_poll
 
+.row_in:
+    ; rest of the sum: the 8 groups, pairwise
+    %assign _s 0
+    %rep 4
+    %assign _j 0
+    %rep 4
+    PKADD (48 + 8 * _s + 2 * _j), (144 + 8 * _s + 2 * _j), (176 + 8 * _s + 2 * _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _s _s + 1
+    %endrep
+    %assign _s 0
+    %rep 2
+    %assign _j 0
+    %rep 4
+    PKADD (32 + 8 * _s + 2 * _j), (48 + 8 * _s + 2 * _j), (64 + 8 * _s + 2 * _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _s _s + 1
+    %endrep
+    %assign _j 0
+    %rep 4
+    PKADD (16 + 2 * _j), (32 + 2 * _j), (40 + 2 * _j)
+    %assign _j _j + 1
+    %endrep
 .row_go:
     R4_S_OR_B32          70, S_LOGITS, S_LOGITS + 1
     R4_S_CMP_EQ_U32      70, R_IMM(0)
@@ -608,6 +652,7 @@ _code:
     G1250_GLOBAL_STORE_B128 15, 116, 74, 16
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
     CLEAN
+    R4_S_WAIT_LOADCNT    0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
 
