@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU end-to-end tests for tool calling and reasoning in the OpenAI-compatible fronts. Run by `make -C serving test`.
 
   1. serving/plasm_openai_serve (native C front) against mock SERVE_STDIN and SERVE_CB engines that speak the wire

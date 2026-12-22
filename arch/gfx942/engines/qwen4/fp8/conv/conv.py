@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Pack a local Qwen4-35B-A3B-FP8 safetensors snapshot for gguf_qwen4.asm.
 
 Usage: python3 conv.py SNAPSHOT OUTPUT [--check-only]

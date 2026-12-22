@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1151/tools/build_muse_glimmer.sh - build Plasm's Muse Glimmer 1.5 engine for gfx1151 (Strix Halo).
 # Builds both CLI (muse_glimmer_kfd) and Continuous-Batching Parallel Decode server (muse_glimmer_kfd_cb).
 set -euo pipefail

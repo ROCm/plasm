@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_lamp_rs_push_ag_bf16.asm
 ; Zero-Barrier Parallel-Poll Lamport BF16 Reduce-Scatter + Direct 7-Peer AG Push!

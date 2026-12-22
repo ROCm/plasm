@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Unit tests for ci/check_comment_slop.py: python3 -m unittest discover -s ci -p 'test_*.py'"""
 
 import io
@@ -151,6 +154,11 @@ class Shape(unittest.TestCase):
     def test_arch_ports_are_one_site(self):
         text = "; prefetch superblock headers into scalar registers group"
         diff = "".join(diff_of(f"arch/gfx{g}/k.asm", [text]) for g in (1100, 1151, 1201))
+        self.assertEqual(slop.find_duplicates(slop.collect(diff)[0]), [])
+
+    def test_license_header_is_not_a_repeated_explanation(self):
+        header = ["; Copyright (C) 2026 Advanced Micro Devices, Inc."]
+        diff = "".join(diff_of(f"a/k{i}.asm", header, start=10 * i + 1) for i in range(5))
         self.assertEqual(slop.find_duplicates(slop.collect(diff)[0]), [])
 
     def test_oversized_block_and_header_budget(self):

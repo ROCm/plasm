@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Link the TP4 host code against memory-backed token and stream fixtures."""
 import json
 import platform

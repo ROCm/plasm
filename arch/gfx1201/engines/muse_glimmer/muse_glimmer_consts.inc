@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/muse_glimmer_consts.inc
 ; Model constants, state layout & per-layer descriptors for Muse-Glimmer-1.5-30B

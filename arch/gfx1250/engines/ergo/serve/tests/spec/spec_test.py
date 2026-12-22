@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Speculative decoding (DSpark) checks against a running ergo_serve_kfd (token-id backend, /v1/completions).
 
   spec_test.py greedy  --port 18080 --out a.json [--max-tokens 96] [--conc 8]

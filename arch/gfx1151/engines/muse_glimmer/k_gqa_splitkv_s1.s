@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 // ============================================================================
 // arch/gfx1151/engines/muse_glimmer/k_gqa_splitkv_s1.s
 // Native RDNA3.5 (gfx1151) 8-Wave Cooperative BQ=8 Split-KV Flash-GQA Stage 1

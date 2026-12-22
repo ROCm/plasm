@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/serve/ergo_serve_main.asm
 ; Entry point of ergo_serve_kfd: Ergo (Amazon-FMR/Ergo) TP4/EP4 serving on

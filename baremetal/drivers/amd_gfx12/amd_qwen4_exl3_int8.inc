@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_qwen4_exl3_int8.inc - Zero-Linux Bare-Metal
 ; Qwen4-35B-A3B-EXL3-INT8-4bpw (16.65 GiB VRAM) + DFlash2 (B=8) Engine

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Opt-in four-device gfx1250 hardware regression test for BF16 MoE slot limit.
 
 Exercises M=3072, M=4096, and a concentrated M=3073 repeated-token prompt whose

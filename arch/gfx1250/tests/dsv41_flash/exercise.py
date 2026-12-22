@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Run the NumPy oracle on one prefill and one decode, optionally compare a single chunk."""
 import argparse

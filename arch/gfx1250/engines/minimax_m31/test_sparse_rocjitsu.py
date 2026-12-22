@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Run SPX sparse attention in the CPU ROCjitsu emulator with wait checking."""
 
 import os

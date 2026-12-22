@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_q8_b4_k256.py - emit gemv_q8_b4_k256.s: the gfx1151 hc_up of the 4-token verify pass with k_scale_silu
 and k_hc_pre_mix folded in (engine option -DHC_UP_MIX).
 

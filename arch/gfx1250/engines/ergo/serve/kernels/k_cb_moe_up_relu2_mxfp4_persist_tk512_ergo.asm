@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo.asm
 ; Ergo expert up projection + relu^2 + in-epilogue OCP MXFP4 quant (EP4, 64 experts

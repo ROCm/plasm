@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Exercise the split-KV probability quantizer using its assembled scale guard."""
 import ctypes
 import math

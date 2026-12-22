@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Verify Muse serving MoE kernel slot bounds match host CB_MAX_TILES."""
 from pathlib import Path
 import re

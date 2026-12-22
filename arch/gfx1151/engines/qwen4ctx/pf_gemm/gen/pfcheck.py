@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """pfcheck.py - register, LDS, occupancy and launch checks for the built pf_* blobs (gfx1151).
 
 gfx1151 facts used: 40 CUs (20 WGPs), 2 SIMD32 per CU, 1536 VGPRs per SIMD lane for wave32

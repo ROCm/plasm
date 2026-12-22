@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """soak.py <engine> <ids.json> [--n 200] [--seed 1] [--probe ids.json] [--out DIR]
    soak.py <engine> --whole a.ids.json,b.ids.json,... [--new 512] [--n 200] [--out DIR]
 Serve soak: ONE serve engine (SERVE=1 PF=1 build), --n sequential greedy requests, holding /tmp/qwen4-gpu.lock for

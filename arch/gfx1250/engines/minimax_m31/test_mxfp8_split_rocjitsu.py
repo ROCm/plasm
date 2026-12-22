@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU loader panel-packing and Mirage ROCjitsu tests for MXFP8 split-K GEMM kernels."""
 import ctypes
 import os

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU check of the DSv4.1 router kernel (dsv41_router.cpp built with -DRT_CPU) against
 a numpy port of model.py Gate.forward (sqrtsoftplus, bias picks, unbiased weights,

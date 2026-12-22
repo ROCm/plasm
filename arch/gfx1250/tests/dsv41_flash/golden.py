@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU-only DeepSeek-V4.1-Flash operator oracle. A request owns one Cache instance."""
 from dataclasses import dataclass, field

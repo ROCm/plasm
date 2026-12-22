@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Opt-in four-device gfx1250 hardware regression test for FP8 probability rcp overflow.
 
 Reproduces the all-zero token collapse observed on unpatched main for a 2,048-token

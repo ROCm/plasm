@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Lint hooks for Plasm. Run once: `pip install pre-commit && pre-commit install` (installs the
 # pre-commit and pre-push hooks listed in default_install_hook_types).
 # CI runs the same hooks on every PR (`pre-commit run --all-files`); the versions are pinned so

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Compare a preempted single-request stream with an uninterrupted control."""
 import platform
 import re

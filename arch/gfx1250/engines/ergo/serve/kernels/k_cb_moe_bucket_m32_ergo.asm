@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; kernels/k_cb_moe_bucket_m32_ergo.asm
 ; Ergo serve: MoE token bucketing into BM-row expert tiles (default BM = 32) for

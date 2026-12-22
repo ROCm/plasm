@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Exercise the x86 descriptor-cache lookup with synthetic addresses, CPU only."""
 import ctypes
 from pathlib import Path

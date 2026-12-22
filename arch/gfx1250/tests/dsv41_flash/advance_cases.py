@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Verify rollback and all five noncausal attention rows on shuffled pages."""
 import ctypes as ct

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Mirage ROCjitsu tests for QK-norm/RoPE/KV, KV CoW copy, WMMA index score, and top-15 index selection."""
 import struct
 from pathlib import Path

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Plasm top-level build. Nothing here needs a GPU.
 #
 #   make verify     assemble every kernel, run the static ISA verifier (toolchain/verify), link every

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Opt-in four-device TP4 bit-exact parity suite for batched-serial-load kernels.
 
 Opt in with PLASM_RUN_GFX1250_TP4=1 on a dedicated four-device gfx1250 SPX host.

@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """NumPy numerical primitives for the gfx1250 DeepSeek-V4.1 text fixtures."""
 import math

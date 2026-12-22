@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU unit tests for serving/http_epoll.asm TCP listener and byte-order encoding."""
 import shutil
 import subprocess

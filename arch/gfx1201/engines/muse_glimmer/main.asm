@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/main.asm
 ; Zero-Libc Muse-Glimmer-1.5-30B /dev/kfd Engine (gfx1201 + gfx1151)

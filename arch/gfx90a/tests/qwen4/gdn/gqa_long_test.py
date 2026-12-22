@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """k_gqa_gate_fast -DLONG (standalone dense attention): correctness + timing jobs.
 
     make -C arch/gfx90a/engines/qwen4 build/k_gqa_gate_fast.bin build/k_gqa_gate_fast_long.bin

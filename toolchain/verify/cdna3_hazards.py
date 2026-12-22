@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Report possible gfx942 RAW hazards in plasm kernel blobs; warnings are nonfatal.
 
 Straight-line heuristic, not a scheduler: no CFG/loop edges, register indexing,

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Exercise the proxy over loopback and inspect the assembled server banners."""
 import concurrent.futures
 import contextlib

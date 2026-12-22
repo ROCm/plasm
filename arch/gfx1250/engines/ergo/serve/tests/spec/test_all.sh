@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # GPU tests of the 12-20/21 changes (prefill attention, mixed-step splits, DSpark speculative decoding, VRAM
 # block tables). Logs in $OUT (default ~/plasm_work/exp/spec_<mmdd>).
 #   A  selftest, no drafter: tokens must equal the 12-19/12-20 reference (VRAM block tables + metadata path)

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """arch/gfx1151/tools/bench/bench_qwen4.py - Qwen4-35B-A3B on Strix Halo: Plasm vs llama.cpp, same prompt ids.
 
   python3 -I bench_qwen4.py --engine <serve qwen4_kfd> --ll <llama.cpp bin dir> --models <dir> [--out DIR]

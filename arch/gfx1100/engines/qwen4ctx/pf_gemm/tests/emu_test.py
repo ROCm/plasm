@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """emu_test.py - run every pf_* kernel's assembly in the CPU emulator (gen/pfemu.py) on chosen workgroups
 and compare against the float64 references in pf_ref.c (via ctypes). CPU only.
 

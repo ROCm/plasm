@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/sampling_qwen4.asm - Zero-libc x86-64 SSE2
 ; Seeded Stochastic Sampling (temperature, top_k, min_p, top_p, splitmix64)

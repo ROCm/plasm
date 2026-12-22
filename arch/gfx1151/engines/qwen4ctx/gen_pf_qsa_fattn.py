@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_pf_qsa_fattn.py - generate pf_qsa_fattn.s: the QSA gathered attention of chunked prefill on WMMA (gfx1151,
 wave32, LLVM AMDGPU asm). One blob, two launches per layer and chunk (kernarg word +0x3c selects the mode).
 --kv16 generates pf_qsa_fattn_kv16.s: the same kernel for a context store built with -DQSA_KV_F16 (qwen4_ctx.inc: K

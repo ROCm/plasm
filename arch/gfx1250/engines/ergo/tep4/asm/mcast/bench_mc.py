@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Check and time gen_gemm_mc.py kernels on gfx1250 via krun."""
 import argparse, subprocess, sys, tempfile
 from pathlib import Path

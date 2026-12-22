@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """mb_gen.py OUTDIR - WMMA/VALU issue microbenchmarks for gfx1151 (one .s per variant).
 Each wave runs ITER iterations of a body; variants mix independent WMMAs with VALU ops."""
 import sys, os

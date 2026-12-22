@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU integration of layer 20 H32 -> block selection -> reindex -> top 512.
 Compares native score arithmetic and BF16 rounding separately.

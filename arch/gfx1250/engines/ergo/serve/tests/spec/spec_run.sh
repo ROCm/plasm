@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # DSpark speculative decoding: first GPU tests (run from 08:30 CT 12-21). Each step starts a frozen engine
 # copy, runs, stops it. Logs in this directory. Steps: 1 drafter vs numpy reference, 2 greedy A/B (exact),
 # 3 real AL at temperature 1.0, 4 AgentX c32 with synthetic acceptance (golden AL 3.96, K = 6).

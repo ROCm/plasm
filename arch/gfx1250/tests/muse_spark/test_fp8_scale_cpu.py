@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Verify the FP8 dynamic scale in source and freshly assembled kernel images."""
 from pathlib import Path
 import re

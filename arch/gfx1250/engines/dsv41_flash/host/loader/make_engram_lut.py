@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Generate the DSv4.1 Flash Engram table from tokenizer.json on the CPU.
 

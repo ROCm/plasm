@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only build and descriptor checks for batched-serial-load Muse serving kernels."""
 import re
 import shutil

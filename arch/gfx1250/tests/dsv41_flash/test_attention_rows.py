@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Exercise the OPUS row-list handoff from physical full and SWA pages."""
 import ctypes as ct

@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Fused target taps, draft normalization, KV insertion and confidence."""
 import ctypes as ct

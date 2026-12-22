@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Deterministic, full-width test weights. No checkpoint, network or GPU dependency."""
 from pathlib import Path

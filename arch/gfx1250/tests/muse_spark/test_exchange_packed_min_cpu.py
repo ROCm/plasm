@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only build, descriptor, and gfx1250 disassembly checks for packed-min exchange kernels."""
 import os
 import re
