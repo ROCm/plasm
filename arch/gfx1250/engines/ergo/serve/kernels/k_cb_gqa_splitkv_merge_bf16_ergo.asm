@@ -12,7 +12,7 @@
 ; +0x00: u64 out_bf16    bf16[M, q_heads_pg, 128]  (== [M, q_heads_pg * 128], o_proj input)
 ; +0x08: u64 O_part      f32[n_splits, M, q_heads_pg, 128]
 ; +0x10: u64 ml_part     f32[n_splits, M, q_heads_pg, 2]  (m, l), log2 domain
-; +0x18: u64 row_splits  u32[M] or 0: number of splits of each row, <= 256 (0: n_splits for every row)
+; +0x18: u64 row_splits  u32[M] or 0: number of splits of each row, <= 256, 0 = leave the row alone (null: n_splits for every row)
 ; +0x20: u32 total_heads (M * q_heads_pg)
 ; +0x24: u32 n_splits    (>= 1)
 ; +0x28: u64 _pad
@@ -53,6 +53,9 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
     R4_S_LOAD_B32        13, 10, 0                  ; this row's split count
     R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      13, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .ns_done
+    R4_S_ENDPGM                                     ; the row belongs to another kernel
 .ns_done:
     R4_S_LSHL_B32        14, 12, R_IMM(9)           ; s14 = O split stride = total_heads * 512
     R4_S_LSHL_B32        15, 12, R_IMM(3)           ; s15 = ml split stride = total_heads * 8

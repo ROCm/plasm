@@ -12,4 +12,7 @@ g k_cb_attn_bf16kv_q16_ergo agy/gen_attn_bf16kv_q16_2wg.py
 g k_cb_attn_bf16kv_q32_ergo agy/gen_attn_pf_bf16kv.py
 g k_cb_attn_bf16kvw_q8_ergo agy/gen_attn_pf_bf16kv.py BQ=8
 g k_cb_attn_bf16kvw_q16_ergo agy/gen_attn_pf_bf16kv.py BQ=16
+$P gen/gen_attn_gl_bf16.py $T
+for n in k_cb_attn_gl_bf16_ergo k_cb_attn_gl_merge_ergo; do mv $T/$n.asm $O/$n.asm
+    $P $V/g1250_hazard_fix.py --objdump ${OBJDUMP:-/opt/rocm/llvm/bin/llvm-objdump} $O/$n.asm -- -I$V/../isa/ -w-all; done
 rm -rf $T
