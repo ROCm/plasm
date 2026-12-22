@@ -31,7 +31,7 @@ ap.add_argument("--runs", type=int, default=3, help="check: runs of the fused ke
 ap.add_argument("--warm", type=int, default=2); ap.add_argument("--iters", type=int, default=40)
 ap.add_argument("--nw", type=int, default=62); ap.add_argument("--only", default="current,fused")
 ap.add_argument("--stages", type=int, default=0, help="LDS stages of the image (default: as the engine chooses it)")
-ap.add_argument("--tlog", type=int, default=2, help="TLOG of the image")
+ap.add_argument("--tlog", type=int, default=1, help="TLOG of the image")
 ap.add_argument("--image", default="k_cb_router_big_ergo"); ap.add_argument("--spin", type=int, default=0)
 ap.add_argument("--build", default=os.environ.get("AR_KDIR", str(HERE.parent / "build")))
 ap.add_argument("--new-build", default=None, help="directory of the fused image (default --build)")
@@ -99,7 +99,7 @@ def fused(M, r, wn, lo, t, v=None):             # v: image directory, stages, tl
     if not st: st = 3 if M <= 1024 else 2; im += "" if M <= 1024 else "_s2"
     im = im.replace("_ergo_s2", "_s2_ergo")
     nt = cd(M, UNIT); p, mp = prev; prev[:] = 1 - p, M
-    return head(im, 32, nt * UPT + cd(M, 32 << tl), st * 18432, 144, d) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", f"arg 24 ptr part{1 - p}", "arg 32 null",
+    return head(im, 32, nt * UPT + cd(M, 32 << tl) + 3, st * 18432, 144, d) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", f"arg 24 ptr part{1 - p}", "arg 32 null",
         f"arg 40 ptr ids{t}", f"arg 48 ptr wts{t}", f"arg 56 ptr te{t}", f"arg 64 ptr tt{t}", f"arg 72 ptr sl{t}", f"arg 80 ptr mt{t}", f"arg 88 u32 {M}",
         f"arg 92 u32 {max_tiles(M)}", f"arg 96 u32 {r}", f"arg 100 u32 {SCALE}", "arg 104 ptr err", f"arg 112 ptr {lo}" if lo else "arg 112 null",
         f"arg 120 u32 {a.spin}", f"arg 124 u32 {nt}", f"arg 128 ptr part{p}", f"arg 136 u32 {mp}", f"arg 140 u32 {BM.bit_length() - 1}"]

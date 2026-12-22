@@ -484,7 +484,7 @@ endstruc
 %define CB_RB_LDS               55296           ; its STAGES * 18,432
 %define CB_RB_S2_LDS            36864
 %define CB_RB_S3_MAX_M          1024            ; up to here every workgroup of the 3-stage image fits on the GPU at once
-%define CB_RB_TLOG              7               ; log2 of the rows a table workgroup writes (its TLOG + 5)
+%define CB_RB_TLOG              6               ; log2 of the rows a table workgroup writes (its TLOG + 5)
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
 struc CbAt
@@ -3543,7 +3543,8 @@ cb_disp_router_big:
     mov     [r12 + 0x7C], eax
     shl     eax, 6
     lea     ecx, [r13d + (1 << CB_RB_TLOG) - 1]
-    shr     ecx, CB_RB_TLOG                 ; table workgroups
+    shr     ecx, CB_RB_TLOG
+    add     ecx, 3                          ; table workgroups
     add     eax, ecx
     shl     eax, 5                          ; workgroups of 32 threads
     mov     r14d, eax
