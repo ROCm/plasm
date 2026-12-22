@@ -10,6 +10,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PORT="$(cd "$HERE/../../../.." && pwd)"
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
 MCPU="${MCPU:-gfx1151}"
+QSA_KV_F16="${QSA_KV_F16:-0}"
+MC_DEFS=()
+[ "$QSA_KV_F16" = 1 ] && MC_DEFS+=(--defsym QSA_KV_F16=1)
 if [ -z "${OUT:-}" ]; then
   if [ "$MCPU" = "gfx1151" ]; then
     OUT="$HERE/build"
@@ -28,7 +31,7 @@ for s in "${SRCS[@]}"; do
     src_s="$OUT/${b}.gfx1201.s"
     python3 -I "$HERE/gfx12_asm.py" "$s" "$src_s"
   fi
-  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 -I "$HERE" -filetype=obj "$src_s" -o "$OUT/$k.o"
+  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 "${MC_DEFS[@]}" -I "$HERE" -filetype=obj "$src_s" -o "$OUT/$k.o"
   if [ "${NOLINK:-0}" = 1 ]; then
     cp "$OUT/$k.o" "$OUT/$k.so"   # compile check only (no ld.lld): mkblob reads the relocatable object
   else

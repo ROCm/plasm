@@ -63,21 +63,35 @@ k_qsa_qk_rope:
     s_branch        .Lnorm
 
 .Lkv:
-    // ---- KV head kvh = h-16: src = K_in + row*2048 + kvh*1024, dst = K_cache + pos*2048 + kvh*1024 ----
+    // ---- KV head kvh = h-16: src = K_in + row*2048 + kvh*1024 (F32) ----
     s_sub_u32       s41, s25, 16
-    s_lshl_b32      s41, s41, 10                  // kvh*1024
+    s_lshl_b32      s46, s41, 10                  // kvh*1024 (F32 src)
     s_lshl_b32      s40, s24, 11
-    s_add_u32       s40, s40, s41
+    s_add_u32       s40, s40, s46
     s_add_u32       s28, s10, s40
     s_addc_u32      s29, s11, 0
     s_add_u32       s44, s12, s40                 // V_in row/head
     s_addc_u32      s45, s13, 0
-    s_lshl_b32      s40, s26, 11                  // pos*2048 (pos < 2^20)
+.ifdef QSA_KV_F16
+    // F16 cache: dst = K_cache/V_cache + pos*1024 + kvh*512 (64-bit safe)
+    s_lshl_b32      s40, s26, 10
+    s_lshr_b32      s47, s26, 22
+    s_lshl_b32      s41, s41, 9                   // kvh*512
     s_add_u32       s40, s40, s41
+    s_addc_u32      s47, s47, 0
+    s_add_u32       s32, s14, s40                 // K_cache[pos][kvh] (F16)
+    s_addc_u32      s33, s15, s47
+    s_add_u32       s42, s16, s40                 // V_cache[pos][kvh] (F16)
+    s_addc_u32      s43, s17, s47
+.else
+    // F32 cache: dst = K_cache/V_cache + pos*2048 + kvh*1024 (pos < 2^20)
+    s_lshl_b32      s40, s26, 11
+    s_add_u32       s40, s40, s46
     s_add_u32       s32, s14, s40                 // K_cache[pos][kvh]
     s_addc_u32      s33, s15, 0
     s_add_u32       s42, s16, s40                 // V_cache[pos][kvh]
     s_addc_u32      s43, s17, 0
+.endif
     s_mov_b64       s[34:35], s[20:21]            // k_norm
     global_load_b128 v[24:27], v2, s[44:45]
     global_load_b128 v[28:31], v2, s[44:45] offset:512
@@ -101,8 +115,33 @@ k_qsa_qk_rope:
     global_load_b32 v23, v1, s[34:35] offset:896
     s_waitcnt       vmcnt(0)
     // pass-through copy (gate for Q heads, V for KV heads)
+.ifdef QSA_KV_F16
+    s_cmp_ge_u32    s25, 16
+    s_cbranch_scc1  .Lst_v_f16
     global_store_b128 v2, v[24:27], s[42:43]
     global_store_b128 v2, v[28:31], s[42:43] offset:512
+    s_branch        .Ldo_rms
+.Lst_v_f16:
+    v_cvt_f16_f32   v24, v24
+    v_cvt_f16_f32   v25, v25
+    v_cvt_f16_f32   v26, v26
+    v_cvt_f16_f32   v27, v27
+    v_cvt_f16_f32   v28, v28
+    v_cvt_f16_f32   v29, v29
+    v_cvt_f16_f32   v30, v30
+    v_cvt_f16_f32   v31, v31
+    v_pack_b32_f16  v24, v24, v25
+    v_pack_b32_f16  v25, v26, v27
+    v_pack_b32_f16  v26, v28, v29
+    v_pack_b32_f16  v27, v30, v31
+    v_lshlrev_b32   v32, 3, v0                    // l * 8
+    global_store_b64 v32, v[24:25], s[42:43]
+    global_store_b64 v32, v[26:27], s[42:43] offset:256
+.Ldo_rms:
+.else
+    global_store_b128 v2, v[24:27], s[42:43]
+    global_store_b128 v2, v[28:31], s[42:43] offset:512
+.endif
     // RMSNorm over 256 dims
     v_mul_f32       v4, v8, v8
     v_fmac_f32      v4, v9, v9
@@ -133,6 +172,9 @@ k_qsa_qk_rope:
     v_cvt_f32_u32   v5, s26
     v_mul_f32       v5, v5, v3                    // theta = f32(pos) * freq[l]
     QSA_ROPE        v8, v9, v5, v[32:33], v6, v7, v4
+.ifdef QSA_KV_F16
+    s_cmp_ge_u32    s25, 16
+    s_cbranch_scc1  .Lst_k_f16
     global_store_b32 v1, v8,  s[32:33]
     global_store_b32 v1, v9,  s[32:33] offset:128
     global_store_b32 v1, v10, s[32:33] offset:256
@@ -141,6 +183,35 @@ k_qsa_qk_rope:
     global_store_b32 v1, v13, s[32:33] offset:640
     global_store_b32 v1, v14, s[32:33] offset:768
     global_store_b32 v1, v15, s[32:33] offset:896
+    s_branch        .Lend
+.Lst_k_f16:
+    v_cvt_f16_f32   v8,  v8
+    v_cvt_f16_f32   v9,  v9
+    v_cvt_f16_f32   v10, v10
+    v_cvt_f16_f32   v11, v11
+    v_cvt_f16_f32   v12, v12
+    v_cvt_f16_f32   v13, v13
+    v_cvt_f16_f32   v14, v14
+    v_cvt_f16_f32   v15, v15
+    v_lshlrev_b32   v32, 1, v0                    // l * 2
+    global_store_b16 v32, v8,  s[32:33]
+    global_store_b16 v32, v9,  s[32:33] offset:64
+    global_store_b16 v32, v10, s[32:33] offset:128
+    global_store_b16 v32, v11, s[32:33] offset:192
+    global_store_b16 v32, v12, s[32:33] offset:256
+    global_store_b16 v32, v13, s[32:33] offset:320
+    global_store_b16 v32, v14, s[32:33] offset:384
+    global_store_b16 v32, v15, s[32:33] offset:448
+.else
+    global_store_b32 v1, v8,  s[32:33]
+    global_store_b32 v1, v9,  s[32:33] offset:128
+    global_store_b32 v1, v10, s[32:33] offset:256
+    global_store_b32 v1, v11, s[32:33] offset:384
+    global_store_b32 v1, v12, s[32:33] offset:512
+    global_store_b32 v1, v13, s[32:33] offset:640
+    global_store_b32 v1, v14, s[32:33] offset:768
+    global_store_b32 v1, v15, s[32:33] offset:896
+.endif
 .Lend:
     s_endpgm
 .p2align 2
@@ -162,5 +233,5 @@ k_qsa_qk_rope:
     .amdhsa_float_denorm_mode_32 3
     .amdhsa_float_denorm_mode_16_64 3
     .amdhsa_next_free_vgpr 34
-    .amdhsa_next_free_sgpr 46
+    .amdhsa_next_free_sgpr 48
 .end_amdhsa_kernel

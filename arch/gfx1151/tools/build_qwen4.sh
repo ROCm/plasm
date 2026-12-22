@@ -15,7 +15,14 @@ WORK="${WORK:-$PORT/arch/gfx1151/build}"
 B="${B:-$WORK/engine}"
 NASM="${NASM:-nasm}"
 KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx1151 kernel blobs from arch/gfx1151/translate/build_kernels.sh
-KBIN_QSA="${KBIN_QSA:-$PORT/arch/gfx1151/engines/qwen4ctx/build}"  # QSA blobs from arch/gfx1151/engines/qwen4ctx/build_qsa.sh
+QSA_KV_F16="${QSA_KV_F16:-1}"                    # 1: F16 K/V cache (26.0 KB/pos, matching llama.cpp default); 0: F32 (48.6 KB/pos)
+if [ -z "${KBIN_QSA:-}" ]; then
+  if [ "$QSA_KV_F16" = 1 ]; then
+    KBIN_QSA="$PORT/arch/gfx1151/engines/qwen4ctx/build-f16"
+  else
+    KBIN_QSA="$PORT/arch/gfx1151/engines/qwen4ctx/build"
+  fi
+fi
 KBIN_GEMV="${KBIN_GEMV:-$PORT/arch/gfx1151/engines/qwen4ctx/gemv/build}"  # gfx1151 GEMVs from .../gemv/build_gemv.sh
 GEMV_KERNELS="k_gemv_bf16 k_gemv_q8_b4_k256"     # replace the translated blobs of the same name (k256: -DHC_UP_MIX)
 DEC="${DEC:-1}"                                  # 1: native gfx1151 small decode kernels (-DGFX1151_DEC; 0 = their translated
@@ -31,8 +38,15 @@ SERVE_CB="${SERVE_CB:-0}"                        # 1: continuous-batching parall
 MAX_SLOTS="${MAX_SLOTS:-8}"                      # Q4_MAX_SLOTS for SERVE_CB=1
 ALLOW_HUGE_CB_CTX="${ALLOW_HUGE_CB_CTX:-0}"      # 1: bypass SERVE_CB MAX_SEQ*MAX_SLOTS memory guard
 if [ "$SERVE_CB" = 1 ] && [ "$ALLOW_HUGE_CB_CTX" != 1 ]; then
-  if [ $((MAX_SEQ * MAX_SLOTS)) -gt 524288 ]; then
-    echo "SERVE_CB=1 with MAX_SEQ=$MAX_SEQ and MAX_SLOTS=$MAX_SLOTS exceeds 24 GiB QSA_CTX budget (~48.6 KB/pos x $((MAX_SEQ * MAX_SLOTS))). Lower MAX_SEQ (default 32768) or pass ALLOW_HUGE_CB_CTX=1." >&2
+  if [ "$QSA_KV_F16" = 1 ]; then
+    CB_POS_LIMIT=1048576
+    CB_BPP_LABEL="~26.0 KB/pos (KV16)"
+  else
+    CB_POS_LIMIT=524288
+    CB_BPP_LABEL="~48.6 KB/pos (KV32)"
+  fi
+  if [ $((MAX_SEQ * MAX_SLOTS)) -gt "$CB_POS_LIMIT" ]; then
+    echo "SERVE_CB=1 with MAX_SEQ=$MAX_SEQ and MAX_SLOTS=$MAX_SLOTS exceeds ~25 GiB QSA_CTX budget ($CB_BPP_LABEL x $((MAX_SEQ * MAX_SLOTS))). Lower MAX_SEQ (default 32768) or pass ALLOW_HUGE_CB_CTX=1." >&2
     exit 1
   fi
 fi
@@ -59,6 +73,9 @@ KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwe
 QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_pack_w2bit k_qsa_samp_topk"
 LMH_KERNELS=""
 [ "$LMH" = 1 ] && LMH_KERNELS="k_lmh_screen_b1 k_lmh_pick"
+if [ "$QSA_KV_F16" = 1 ] && [ "$PLACEHOLDER" != 1 ] && [ ! -f "$KBIN_QSA/k_qsa_attn.bin" ]; then
+  QSA_KV_F16=1 OUT="$KBIN_QSA" bash "$PORT/arch/gfx1151/engines/qwen4ctx/build_qsa.sh"
+fi
 for k in $KERNELS $QSA_KERNELS $LMH_KERNELS; do
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; k_lmh_*) src="$KBIN_LMH/$k.bin" ;; esac
   case " $GEMV_KERNELS " in *" $k "*) src="$KBIN_GEMV/$k.bin" ;; esac   # main.asm's KSLOT_CHECK checks it fits
@@ -104,6 +121,7 @@ if [ "$PF" = 1 ]; then
   fi
 fi
 W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DKFD_START_RC -DPLE_RESIDENT -DPLE_B4 -DHC_UP_MIX -DQ4_MAX_SEQ=$MAX_SEQ"
+[ "${QSA_KV_F16:-0}" = 1 ] && W="$W -DQSA_KV_F16"
 [ "$DEC" = 1 ] && W="$W -DGFX1151_DEC"
 [ "$LMH" = 1 ] && W="$W -DLMH_SCREEN"
 if [ "$Q4GEMV_LEGACY" != 1 ] && [ "$PLACEHOLDER" != 1 -o -f "$KBIN_Q4GEMV/k_gemv_q4_0_b4_fast.rows" ]; then

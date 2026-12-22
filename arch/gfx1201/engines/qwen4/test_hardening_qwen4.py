@@ -669,7 +669,7 @@ def main():
     )
 
     # --- Suite 6: Solo-MTP (N=1) -> N=2 RR-MTP -> N=4 CB -> N=8 CB Transitions ---
-    n8 = cb.max_slots >= 8  # the N=8 stage needs an 8-slot build (make Q4_MAX_SLOTS=8 MAX_SEQ=16384 cb)
+    n8 = cb.max_slots >= 8  # default make cb builds 8 slots (Q4_MAX_SLOTS=8 MAX_SEQ=32768)
     print(f"\n=== Suite 6: Solo-MTP -> N=2 RR-MTP -> N=4 CB{' -> N=8 CB' if n8 else ''} Transitions ===", flush=True)
     r0 = rid_gen
     rid_gen += 1

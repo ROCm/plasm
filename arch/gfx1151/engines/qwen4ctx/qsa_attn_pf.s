@@ -73,8 +73,14 @@ k_qsa_attn_pf:
     global_load_b128 v[8:11], v2, s[6:7]
     global_load_b128 v[12:15], v2, s[6:7] offset:512
 
-    // kv head g: K_cache/V_cache += g * 1024
+.ifdef QSA_KV_F16
+    v_lshlrev_b32   v4, 3, v0                   // lane * 8 (F16 K, V)
+    // kv head g: F16 K_cache/V_cache += g * 512
+    s_lshl_b32      s34, s23, 9
+.else
+    // kv head g: F32 K_cache/V_cache += g * 1024
     s_lshl_b32      s34, s23, 10
+.endif
     s_add_u32       s8, s8, s34
     s_addc_u32      s9, s9, 0
     s_add_u32       s10, s10, s34
@@ -124,6 +130,134 @@ k_qsa_attn_pf:
 .Lcb_dense:
     s_mov_b32       s41, s40                    // cell0 = i
 .Lcb_done:
+.ifdef QSA_KV_F16
+    // 64-bit byte offset of cell0 (F16): cell0 * 1024
+    s_lshl_b32      s42, s41, 10
+    s_lshr_b32      s43, s41, 22
+    s_add_u32       s48, s8, s42
+    s_addc_u32      s49, s9, s43
+    s_add_u32       s56, s10, s42
+    s_addc_u32      s57, s11, s43
+
+    s_add_u32       s44, s40, 1
+    s_cmp_lt_u32    s44, s30
+    s_cselect_b32   s45, 1024, 0
+    s_add_u32       s50, s48, s45
+    s_addc_u32      s51, s49, 0
+    s_add_u32       s58, s56, s45
+    s_addc_u32      s59, s57, 0
+
+    s_add_u32       s44, s40, 2
+    s_cmp_lt_u32    s44, s30
+    s_cselect_b32   s45, 2048, 0
+    s_add_u32       s52, s48, s45
+    s_addc_u32      s53, s49, 0
+    s_add_u32       s60, s56, s45
+    s_addc_u32      s61, s57, 0
+
+    s_add_u32       s44, s40, 3
+    s_cmp_lt_u32    s44, s30
+    s_cselect_b32   s45, 3072, 0
+    s_add_u32       s54, s48, s45
+    s_addc_u32      s55, s49, 0
+    s_add_u32       s62, s56, s45
+    s_addc_u32      s63, s57, 0
+
+    // Load 4 cells of F16 K -> v[24:39] and 4 cells of F16 V -> v[40:55]
+    global_load_b64 v[24:25], v4, s[48:49]
+    global_load_b64 v[26:27], v4, s[48:49] offset:256
+    global_load_b64 v[28:29], v4, s[50:51]
+    global_load_b64 v[30:31], v4, s[50:51] offset:256
+    global_load_b64 v[32:33], v4, s[52:53]
+    global_load_b64 v[34:35], v4, s[52:53] offset:256
+    global_load_b64 v[36:37], v4, s[54:55]
+    global_load_b64 v[38:39], v4, s[54:55] offset:256
+    global_load_b64 v[40:41], v4, s[56:57]
+    global_load_b64 v[42:43], v4, s[56:57] offset:256
+    global_load_b64 v[44:45], v4, s[58:59]
+    global_load_b64 v[46:47], v4, s[58:59] offset:256
+    global_load_b64 v[48:49], v4, s[60:61]
+    global_load_b64 v[50:51], v4, s[60:61] offset:256
+    global_load_b64 v[52:53], v4, s[62:63]
+    global_load_b64 v[54:55], v4, s[62:63] offset:256
+    s_waitcnt       vmcnt(8)                    // K (and initial Q) ready; V still in flight
+
+    // F32 Q . F16 K -> F32 via native v_fma_mix_f32
+    .irp c, 0,1,2,3
+      v_fma_mix_f32   v[56+\c], v8,  v[24+4*\c], 0          op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v[56+\c], v9,  v[24+4*\c], v[56+\c]   op_sel:[0,1,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v[56+\c], v10, v[25+4*\c], v[56+\c]   op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v[56+\c], v11, v[25+4*\c], v[56+\c]   op_sel:[0,1,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v[56+\c], v12, v[26+4*\c], v[56+\c]   op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v[56+\c], v13, v[26+4*\c], v[56+\c]   op_sel:[0,1,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v[56+\c], v14, v[27+4*\c], v[56+\c]   op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v[56+\c], v15, v[27+4*\c], v[56+\c]   op_sel:[0,1,0] op_sel_hi:[0,1,0]
+    .endr
+
+    .irp c, 0,1,2,3
+      v_add_f32_dpp   v[56+\c], v[56+\c], v[56+\c] quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+      v_add_f32_dpp   v[56+\c], v[56+\c], v[56+\c] quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+      v_add_f32_dpp   v[56+\c], v[56+\c], v[56+\c] row_xmask:4 row_mask:0xf bank_mask:0xf
+      v_add_f32_dpp   v[56+\c], v[56+\c], v[56+\c] row_xmask:8 row_mask:0xf bank_mask:0xf
+      v_permlanex16_b32 v[60+\c], v[56+\c], s38, s39
+      v_add_f32_e32   v[56+\c], v[56+\c], v[60+\c]
+    .endr
+
+    v_mul_f32_e32   v56, v56, v7
+    v_mul_f32_e32   v57, v57, v7
+    v_mul_f32_e32   v58, v58, v7
+    v_mul_f32_e32   v59, v59, v7
+
+    s_sub_u32       s44, s30, s40               // entries left
+    s_cmp_ge_u32    s44, 4
+    s_cbranch_scc1  .Lallvalid_f16
+    v_mov_b32       v59, 0xff800000
+    s_cmp_le_u32    s44, 2
+    s_cbranch_scc0  .Lallvalid_f16
+    v_mov_b32       v58, 0xff800000
+    s_cmp_le_u32    s44, 1
+    s_cbranch_scc0  .Lallvalid_f16
+    v_mov_b32       v57, 0xff800000
+.Lallvalid_f16:
+    v_max3_f32      v5, v1, v56, v57
+    v_max3_f32      v5, v5, v58, v59            // m_new
+    v_sub_f32_e32   v6, v1, v5
+    v_exp_f32_e32   v6, v6                      // alpha = exp2(m - m_new)
+    v_sub_f32_e32   v56, v56, v5
+    v_exp_f32_e32   v56, v56
+    v_sub_f32_e32   v57, v57, v5
+    v_exp_f32_e32   v57, v57
+    v_sub_f32_e32   v58, v58, v5
+    v_exp_f32_e32   v58, v58
+    v_sub_f32_e32   v59, v59, v5
+    v_exp_f32_e32   v59, v59
+    v_mul_f32_e32   v3, v3, v6
+    v_add_f32_e32   v3, v3, v56
+    v_add_f32_e32   v3, v3, v57
+    v_add_f32_e32   v3, v3, v58
+    v_add_f32_e32   v3, v3, v59
+    v_mov_b32       v1, v5
+    v_mul_f32_e32   v16, v16, v6
+    v_mul_f32_e32   v17, v17, v6
+    v_mul_f32_e32   v18, v18, v6
+    v_mul_f32_e32   v19, v19, v6
+    v_mul_f32_e32   v20, v20, v6
+    v_mul_f32_e32   v21, v21, v6
+    v_mul_f32_e32   v22, v22, v6
+    v_mul_f32_e32   v23, v23, v6
+    s_waitcnt       vmcnt(0)
+    // O += F32 p * F16 V via native v_fma_mix_f32
+    .irp c, 0,1,2,3
+      v_fma_mix_f32   v16, v[56+\c], v[40+4*\c], v16 op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v17, v[56+\c], v[40+4*\c], v17 op_sel:[0,1,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v18, v[56+\c], v[41+4*\c], v18 op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v19, v[56+\c], v[41+4*\c], v19 op_sel:[0,1,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v20, v[56+\c], v[42+4*\c], v20 op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v21, v[56+\c], v[42+4*\c], v21 op_sel:[0,1,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v22, v[56+\c], v[43+4*\c], v22 op_sel:[0,0,0] op_sel_hi:[0,1,0]
+      v_fma_mix_f32   v23, v[56+\c], v[43+4*\c], v23 op_sel:[0,1,0] op_sel_hi:[0,1,0]
+    .endr
+.else
     // 64-bit byte offset of cell0: cell0 * 2048
     s_lshl_b32      s42, s41, 11
     s_lshr_b32      s43, s41, 21
@@ -307,6 +441,7 @@ k_qsa_attn_pf:
     v_fmac_f32_e32  v21, v91, v85
     v_fmac_f32_e32  v22, v91, v86
     v_fmac_f32_e32  v23, v91, v87
+.endif
 
     s_add_u32       s40, s40, 4
     s_cmp_lt_u32    s40, s30
@@ -343,6 +478,21 @@ k_qsa_attn_pf:
 
 .rodata
 .p2align 6
+.ifdef QSA_KV_F16
+.amdhsa_kernel k_qsa_attn_pf
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_kernarg_size 64
+    .amdhsa_group_segment_fixed_size 0
+    .amdhsa_wavefront_size32 1
+    .amdhsa_ieee_mode 0
+    .amdhsa_dx10_clamp 0
+    .amdhsa_float_denorm_mode_32 3
+    .amdhsa_float_denorm_mode_16_64 3
+    .amdhsa_next_free_vgpr 64
+    .amdhsa_next_free_sgpr 80
+.end_amdhsa_kernel
+.else
 .amdhsa_kernel k_qsa_attn_pf
     .amdhsa_user_sgpr_kernarg_segment_ptr 1
     .amdhsa_system_sgpr_workgroup_id_x 1
@@ -356,3 +506,4 @@ k_qsa_attn_pf:
     .amdhsa_next_free_vgpr 96
     .amdhsa_next_free_sgpr 80
 .end_amdhsa_kernel
+.endif

@@ -746,35 +746,38 @@ qwen4_load_models:
     add rdx,rbx
     mov [g_tok_embd_host],rdx
 
-    ; Allocate contiguous 1 GiB KFD_ALLOC_VRAM_PUBLIC chunks covering rbx bytes
+    ; Allocate contiguous KFD_ALLOC_VRAM_PUBLIC chunks covering rbx bytes
+    ; (1 GiB chunks plus an exact 64 KiB-aligned final chunk to avoid ~304 MiB tail waste)
     lea rdi,[m_uploading]
     call kfd_print_str
 
-    mov r14,rbx                 ; upload_bytes
+    mov r14,rbx                 ; upload_bytes (exact bytes to copy)
     mov r15,rbx
-    add r15,0x3FFFFFFF
-    shr r15,30                  ; n_chunks (1 GiB each -> 22 chunks)
-    xor ebx,ebx                 ; chunk idx
+    add r15,0xFFFF
+    and r15,-0x10000            ; bytes remaining to allocate (64 KiB aligned)
+    xor ebx,ebx                 ; expected next VA (0 = first chunk)
 .alloc_vram:
-    mov rdi,0x40000000          ; 1 GiB
+    mov rdi,0x40000000          ; 1 GiB chunk (or exact aligned final chunk)
+    cmp r15,rdi
+    cmovb rdi,r15
+    push rdi
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
+    pop rdi
     test rax,rax
     jz .bad_vram
-    test ebx,ebx
+    test rbx,rbx
     jnz .check_contig
     mov [g_vram_weights],rax
+    mov rbx,rax
     jmp .next_chunk
 .check_contig:
-    mov rdx,rbx                 ; expected VA: the chunks must be contiguous (r12 holds shard1_path)
-    shl rdx,30
-    add rdx,[g_vram_weights]
-    cmp rax,rdx
+    cmp rax,rbx                 ; chunks must be contiguous (r12 holds shard1_path)
     jne .bad_vram
 .next_chunk:
-    inc ebx
-    cmp rbx,r15
-    jb .alloc_vram
+    add rbx,rdi
+    sub r15,rdi
+    jnz .alloc_vram
 
     ; Copy shard 1 data [0..r14) into contiguous VRAM window
     mov rdi,[g_vram_weights]
@@ -1012,44 +1015,21 @@ qwen4_load_models:
     cmp r13d,(Q4_N_LAYER + 1)
     jb .layer_lp
 
-    ; 6. Build compact 64K Q4_0 draft head (75.5 MB) in VRAM from host mmap output.weight
-    mov rdi,0x4800000           ; 75,497,472 bytes (exact!)
-    mov rsi,KFD_ALLOC_VRAM_PUBLIC
-    call kfd_alloc
-    test rax,rax
-    jz .bad_vram
-    mov [g_draft_output_q4],rax
-
-    lea rdi,[t_output]
-    call gg_find_tensor_req
-    mov rsi,[rax+GGTensor.offset]
-    add rsi,[s1_data]
-    mov rdi,[g_draft_output_q4]
-    mov rcx,(65536 * 64)
-    call repack_q8_to_q4
-
-    ; 6b. Repack heavy Q8_0 trunk projections + output.weight -> Q4_0 (-956.5 MB/step DRAM!)
-    ;     Keep hc_* at Q8_0 for peak MTP=3 draft acceptance!
-    ;     Attn/GDN/Shexp (790.5 MB) + output.weight (286.1 MB) = 1,076.6 MB
-    mov rdi,0x45000000          ; 1104 MiB VRAM buffer
-    mov rsi,KFD_ALLOC_VRAM_PUBLIC
-    call kfd_alloc
-    test rax,rax
-    jz .bad_vram
-    mov r14,rax                 ; bump ptr in Q4_0 VRAM buffer
-
+    ; 6. Repack heavy Q8_0 trunk projections + full 248K output.weight -> Q4_0 IN-PLACE inside
+    ;    [g_vram_weights] (reading Q8_0 source from host mmap [s1_data]). Because Q4_0 (18 B/32)
+    ;    is strictly smaller than Q8_0 (34 B/32), each tensor fits within its own original GGUF
+    ;    VRAM slice (32 B aligned), saving 1,104 MiB vs a separate BO.
+    ;    Keep hc_* at Q8_0 for peak MTP=3 draft acceptance!
     xor r13d,r13d               ; il = 0..39
     lea rbx,[g_layers]
 .rp_lp:
 %macro REPACK_FIELD 2           ; Q4Layer.field, n_blocks
-    mov rsi,[rbx+%1]
+    mov rdi,[rbx+%1]            ; dst VA inside [g_vram_weights] (in-place)
+    mov rsi,rdi
     sub rsi,[g_vram_weights]
-    add rsi,[s1_data]
-    mov rdi,r14
-    mov [rbx+%1],rdi
+    add rsi,[s1_data]           ; src Q8_0 in host mmap
     mov rcx,(%2)
     call repack_q8_to_q4
-    add r14,((%2) * 18)
 %endmacro
 
     cmp dword [rbx+Q4Layer.is_full_attn],0
@@ -1077,14 +1057,16 @@ qwen4_load_models:
     cmp r13d,Q4_N_LAYER
     jb .rp_lp
 
-    ; Repack full 248K output.weight -> Q4_0 (matches 64K Q4_0 draft head 100%!)
-    mov rsi,[g_output_w]
+    ; Repack full 248K output.weight -> Q4_0 in-place inside [g_vram_weights], and alias the
+    ; 64K draft head g_draft_output_q4 to its first 65,536 rows (identical bytes, saves 72 MiB!)
+    mov rdi,[g_output_w]
+    mov rsi,rdi
     sub rsi,[g_vram_weights]
     add rsi,[s1_data]
-    mov rdi,r14
-    mov [g_output_w],rdi
     mov rcx,(Q4_N_VOCAB * 64)
     call repack_q8_to_q4
+    mov rax,[g_output_w]
+    mov [g_draft_output_q4],rax
 
 %ifdef LMH_SCREEN
     ; 6c. 2-bit screen of the 64K-row Q4_0 draft head (36 MiB; run_draft_lmh in main.asm)
@@ -1100,22 +1082,15 @@ qwen4_load_models:
     call build_lmh_screen
 %endif
 
-    ; 7. Convert all 41 MoE routers (blk.0..40.ffn_gate_inp.weight: 256x2048 F32 -> BF16, 41 MiB)
-    mov rdi,(41 * 256 * 2048 * 2)
-    mov rsi,KFD_ALLOC_VRAM_PUBLIC
-    call kfd_alloc
-    test rax,rax
-    jz .bad_vram
-    mov r14,rax                 ; dst BF16 base in VRAM
-
+    ; 7. Convert all 41 MoE routers (blk.0..40.ffn_gate_inp.weight: 256x2048 F32 -> BF16) IN-PLACE
+    ;    inside [g_vram_weights] (BF16 is half the size of F32, saves 41 MiB).
     xor r13d,r13d               ; il = 0..40
     lea rbx,[g_layers]
 .rtr_lp:
-    mov rsi,[rbx+Q4Layer.ffn_gate_inp]
+    mov rdi,[rbx+Q4Layer.ffn_gate_inp]  ; dst VA inside [g_vram_weights] (in-place)
+    mov rsi,rdi
     sub rsi,[g_vram_weights]
-    add rsi,[s1_data]           ; src F32 in host RAM!
-    mov rdi,r14
-    mov [rbx+Q4Layer.ffn_gate_inp],rdi  ; replace with BF16 GPU VA!
+    add rsi,[s1_data]                   ; src F32 in host RAM!
     mov ecx,(256 * 2048)
 .rtr_cvt:
     mov eax,[rsi]
@@ -1126,7 +1101,6 @@ qwen4_load_models:
     add rdi,2
     dec ecx
     jnz .rtr_cvt
-    add r14,(256 * 2048 * 2)
     add rbx,Q4Layer_size
     inc r13d
     cmp r13d,(Q4_N_LAYER + 1)

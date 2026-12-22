@@ -14,7 +14,14 @@ WORK="${WORK:-$PORT/arch/gfx1100/build}"
 B="${B:-$WORK/engine}"
 NASM="${NASM:-nasm}"
 KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx11.0 kernel blobs from arch/gfx1100/translate/build_kernels.sh
-KBIN_QSA="${KBIN_QSA:-$PORT/arch/gfx1100/engines/qwen4ctx/build}"  # QSA blobs from arch/gfx1100/engines/qwen4ctx/build_qsa.sh
+QSA_KV_F16="${QSA_KV_F16:-1}"                    # 1: F16 K/V cache (26.0 KB/pos, matching llama.cpp default); 0: F32 (48.6 KB/pos)
+if [ -z "${KBIN_QSA:-}" ]; then
+  if [ "$QSA_KV_F16" = 1 ]; then
+    KBIN_QSA="$PORT/arch/gfx1100/engines/qwen4ctx/build-f16"
+  else
+    KBIN_QSA="$PORT/arch/gfx1100/engines/qwen4ctx/build"
+  fi
+fi
 MAX_SEQ="${MAX_SEQ:-16384}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
 QSA_LEGACY="${QSA_LEGACY:-0}"                    # 1: Plasm's dense attention kernels (contexts <= 2048 only; A/B)
 PLACEHOLDER="${PLACEHOLDER:-0}"                  # 1: zero-filled blobs for missing kernels (link check only, never run)
@@ -34,6 +41,9 @@ cp "$PORT"/arch/gfx1201/engines/qwen4/*.asm "$PORT"/arch/gfx1201/engines/qwen4/*
 cd "$B/qwen4"
 KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwen4/Makefile" | grep -o 'k_[a-z0-9_]*')
 QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_pack_w2bit k_qsa_samp_topk"
+if [ "$QSA_KV_F16" = 1 ] && [ "$PLACEHOLDER" != 1 ] && [ ! -f "$KBIN_QSA/k_qsa_attn.bin" ]; then
+  QSA_KV_F16=1 OUT="$KBIN_QSA" bash "$PORT/arch/gfx1100/engines/qwen4ctx/build_qsa.sh"
+fi
 for k in $KERNELS $QSA_KERNELS; do
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; esac
   if [ -f "$src" ]; then cp "$src" build/
@@ -58,6 +68,7 @@ if [ "$PF" = 1 ]; then
   fi
 fi
 W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DQ4_MAX_SEQ=$MAX_SEQ"
+[ "$QSA_KV_F16" = 1 ] && W="$W -DQSA_KV_F16"
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
 "$NASM" $W -I.. -I. -f elf64 gguf_qwen4.asm -o build/gguf_qwen4.o
 DEFS=()

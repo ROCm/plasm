@@ -1078,6 +1078,9 @@ qsa_attn_layer:
 .gemv_done:
 
 %ifdef QSA_LEGACY_DENSE
+%ifdef QSA_KV_F16
+%error "QSA_LEGACY_DENSE requires F32 KV (build with QSA_KV_F16=0)"
+%endif
     lea eax,[r12d+r13d]
     cmp eax,2048
     ja .e_seq
@@ -1256,6 +1259,29 @@ qsa_attn_layer:
     QENQ KSLOT_QSA_COMBINE, eax, 32, 0, 1
     jmp .qsa_attn_done
 .short_dense:
+%ifdef QSA_KV_F16
+    ; F16 KV short-context fast path: 1 launch of k_qsa_attn_pf (0 LDS, 0 partials, fused /l * sigmoid(gate))
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_ATTN_OUT]
+    mov [r9+KA_APF_OUT],rdx
+    lea rdx,[rbx+ACT_ATTN_Q]
+    mov [r9+KA_APF_Q],rdx
+    CTXP rdx,CTX_K_OFF
+    mov [r9+KA_APF_K_CACHE],rdx
+    CTXP rdx,CTX_V_OFF
+    mov [r9+KA_APF_V_CACHE],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE]
+    mov [r9+KA_APF_GATE],rdx
+    lea rdx,[rbx+ACT_QSA_SEL]
+    mov [r9+KA_APF_SEL],rdx
+    mov [r9+KA_APF_POS0],r12d
+    mov [r9+KA_APF_NROWS],r13d
+    mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
+    mov dword [r9+KA_APF_SCALE+4],0
+    mov eax,r13d
+    shl eax,9                   ; nrows * 2 * 256
+    QENQ KSLOT_QSA_ATTN_PF, eax, 256, 0, 1
+%else
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
     mov [r9+0x00],rdx
@@ -1273,6 +1299,7 @@ qsa_attn_layer:
     mov qword [r9+0x30],0
     imul eax,r13d,(16*32)
     QENQ KSLOT_GQA_GATE_FAST, eax, 32, 0, 1
+%endif
 .qsa_attn_done:
 %endif
 
@@ -3862,6 +3889,38 @@ qsa_attn_layer_cb:
     ALLOC_KA r9
     mov eax,r12d
     shl rax,14                  ; t * 16384
+%ifdef QSA_KV_F16
+    lea rdx,[rbx+ACT_ATTN_OUT+rax]
+    mov [r9+KA_APF_OUT],rdx
+    lea rdx,[rbx+ACT_ATTN_Q+rax]
+    mov [r9+KA_APF_Q],rdx
+    CTXP rdx,CTX_K_OFF
+    mov [r9+KA_APF_K_CACHE],rdx
+    CTXP rdx,CTX_V_OFF
+    mov [r9+KA_APF_V_CACHE],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE+rax]
+    mov [r9+KA_APF_GATE],rdx
+    lea rdx,[rbx+ACT_QSA_SEL]
+    mov [r9+KA_APF_SEL],rdx
+    mov eax,[cb_batch_pos + r12*4]
+    mov [r9+KA_APF_POS0],eax
+    mov dword [r9+KA_APF_NROWS],1
+    mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
+    mov dword [r9+KA_APF_SCALE+4],0
+    mov r10d,1
+    test r12d,r12d
+    jz .qcb_sd_b
+    xor r10d,r10d
+.qcb_sd_b:
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_QSA_ATTN_PF
+    mov rsi,r9
+    mov edx,(2*256)
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,r10d
+    call kfd_enqueue
+%else
     lea rdx,[rbx+ACT_ATTN_OUT+rax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ATTN_Q+rax]
@@ -3890,6 +3949,7 @@ qsa_attn_layer_cb:
     xor r8d,r8d
     mov r9d,r10d
     call kfd_enqueue
+%endif
     inc r12d
     jmp .qcb_sd_lp
 
@@ -5093,7 +5153,26 @@ qwen4_forward_cb:
     mov rax,(10 * CTX_LAYER_STRIDE)
     add r15,rax
     mov rax,r14
-    shl rax,11                  ; (pos - 1) * 2048 (K/V row)
+%ifdef QSA_KV_F16
+    shl rax,10                  ; (pos - 1) * 1024 (F16 K/V row = 256 u32s)
+    ALLOC_KA r9
+    mov rdx,CTX_K_OFF
+    add rdx,r15
+    add rdx,rax
+    mov [r9+0x00],rdx
+    mov dword [r9+0x08],256
+    ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
+    mov rax,r14
+    shl rax,10                  ; reload (pos - 1) * 1024 (ENQ clobbers rax!)
+    ALLOC_KA r9
+    mov rdx,CTX_V_OFF
+    add rdx,r15
+    add rdx,rax
+    mov [r9+0x00],rdx
+    mov dword [r9+0x08],256
+    ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
+%else
+    shl rax,11                  ; (pos - 1) * 2048 (F32 K/V row = 512 u32s)
     ALLOC_KA r9
     mov rdx,CTX_K_OFF
     add rdx,r15
@@ -5110,6 +5189,7 @@ qwen4_forward_cb:
     mov [r9+0x00],rdx
     mov dword [r9+0x08],512
     ENQ KSLOT_ZERO_F32, 512, 256, 0, 0
+%endif
     mov rax,r14
     shl rax,8                   ; (pos - 1) * 256 (IK row = 64 floats)
     ALLOC_KA r9

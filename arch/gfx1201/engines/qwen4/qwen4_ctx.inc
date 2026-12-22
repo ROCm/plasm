@@ -45,8 +45,12 @@
 ;
 ; Precision stored by llama.cpp (llama-server default cache_type_k = cache_type_v = f16, indexer cache = type_k):
 ;   K, V: F16. Indexer raw keys and pooled keys: F16 (one F16[256] row per cell: raw | pooled).
-; Stored by Plasm here: K, V F32 (Plasm's existing precision, higher than llama.cpp), indexer raw and pooled
-; keys F16 (the same rounding as llama.cpp: f32 -> f16 round to nearest even at store).
+; Stored by Plasm here:
+;   Default (F32 KV): K, V F32 (2048 B/pos each; 4416 B/pos/layer, 48,576 B/pos across 11 layers).
+;   With -DQSA_KV_F16 (default for gfx1201): K, V F16 RNE (1024 B/pos each; 2368 B/pos/layer,
+;   26,048 B/pos across 11 layers — matching llama.cpp default cache_type_k=f16, cache_type_v=f16
+;   while keeping Q and softmax weights in F32 via v_fma_mix_f32).
+;   Indexer raw and pooled keys are always F16 (f32 -> f16 RNE at store).
 ;
 ; ---------------------------------------------------------------------------------------------------------
 ; 2. Context store (one KFD BO "g_ctx", contiguous VA made of 1 GiB chunks, sized by Q4_MAX_SEQ)
@@ -121,11 +125,19 @@
 %define QSA_IDX_SCALE_F32   0x3DB504F3  ; 1/sqrt(128)
 
 ; --- Context store (g_ctx) ---
+%ifdef QSA_KV_F16
+%define CTX_K_OFF           0
+%define CTX_V_OFF           (Q4_MAX_SEQ * 1024)
+%define CTX_IK_OFF          (Q4_MAX_SEQ * 2048)
+%define CTX_IP_OFF          (Q4_MAX_SEQ * 2304)
+%define CTX_LAYER_STRIDE    (Q4_MAX_SEQ * 2368)
+%else
 %define CTX_K_OFF           0
 %define CTX_V_OFF           (Q4_MAX_SEQ * 2048)
 %define CTX_IK_OFF          (Q4_MAX_SEQ * 4096)
 %define CTX_IP_OFF          (Q4_MAX_SEQ * 4352)
 %define CTX_LAYER_STRIDE    (Q4_MAX_SEQ * 4416)
+%endif
 %define QSA_NPOOL_CAP       (Q4_MAX_SEQ / 4 + 64)          ; >= max llama ncols = pad64(MAX_SEQ/4 + 1)
 %define CTX_SCORES_OFF      (QSA_CTX_LAYERS * CTX_LAYER_STRIDE)
 %define CTX_TOTAL_RAW       (CTX_SCORES_OFF + QSA_B_MAX * QSA_NPOOL_CAP * 4)
