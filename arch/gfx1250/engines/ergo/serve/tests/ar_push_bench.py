@@ -10,16 +10,22 @@
   attn: o_proj GEMM (the image cb_disp_dense picks for M), all-reduce + residual blend + norms
   ffn : k_cb_ergo_moe_norm_scatter_y16_ergo, the same with an addend (the shared expert's normed rows)
 
+  ffnb: the FFN of large steps: expert scatter + the token-parallel shared expert's normed rows (a quarter of the rows a GPU),
+        no addend. cur2: k_cb_ergo_moe_norm_scatter_y16_ergo, k_cb_ergo_norm_add_bf16_rows, all-reduce; own:
+        k_cb_scat_opush_ergo, k_cb_ar2p_tail_tp4_ergo
+
   cur2: producer -> local partial, barrier, two-hop k_cb_ar_tail_tp4_ergo
   cur1: producer -> local partial, barrier, one-hop k_cb_ar1w_tail_tp4_ergo
   new : attn: push image of the GEMM, then k_cb_ar1p_tail_tp4_ergo; ffn: k_cb_scat_ar1p_tail_tp4_ergo (one dispatch)
+  own : attn: owner-push image of the GEMM (own-b6, own-b4, own-m64: which; own-b4x: one workgroup a CU), then
+        k_cb_ar2p_tail_tp4_ergo
 
 --time runs NL staged layers an iteration, each with its own weights, norm vectors and buffers (so the weights are not
 in the last-level cache), and prints the time of one layer: the median of 7 repeats and their range. --check runs one layer four times (the residual is updated in
 place, the inbox slots go round) and compares res / out with float64 numpy (attn: from the dumped partials, ffn: from the raw inputs); it also checks that the four GPUs
 hold the same bits and that every inbox range is back at the 0x8000 sentinel (ffn: with rows whose experts are all on
 one GPU). --fault: rank 3 never pushes and the poll
-limit is short; the tails of 'new' that wait for it must leave with their error code (lamp_err.inc) in lamp_err.
+limit is short; the tails of 'new' / 'own' that wait for it must leave with their error code (lamp_err.inc) in lamp_err.
 Environment: AR_KRUN = command that runs krun (it may take a lock), AR_KDIR = image directory, AR_WORK = scratch directory;
 AR_KRUN_MULTI=1: AR_KRUN takes every spec at once and prints a line '== spec' before the output of each.
 No timeout is put around krun: it has its own.
@@ -45,7 +51,13 @@ REPEAT = 7                                                      # timed repeats 
 WO = [(16, "k_cb_dense_wo_e0_m16_n128_k64_b4_w4_s4_wn2_ergo", 16, 64, 4, 82912),
       (32, "k_cb_dense_wo_e0_m32_n128_k64_b6_w4_s2_wn2_ergo", 32, 64, 2, 138208),
       (64, "k_cb_dense_wo_e0_m64_n64_k64_b6_w4_s2_wn2_ergo", 64, 128, 2, 110560),
-      (256, "k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo", 64, 64, 1, 165856)]
+      (256, "k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo", 64, 64, 1, 165856),
+      (512, "k_cb_dense_wo_e0_m128_n128_k64_b6_w4_s1_ergo", 128, 64, 1, 221152),
+      (4096, "k_cb_dense_wo_e0_m128_n128_k64_b4_w4_s1_ergo", 128, 64, 1, 147424)]
+
+
+OPUSH = {"b6": WO[4], "b4": WO[5], "m64": WO[3], "b4x": WO[5][:5] + (200000,)}
+two_hop = lambda im: im == "cur2" or im.startswith("own")       # the sum is rounded to BF16 between the hops
 
 
 def b2f(u): return (u.astype(np.uint32) << 16).view(np.float32)
@@ -58,6 +70,14 @@ def f2b(x):
 
 def san(u):
     u = u.copy(); u[u == 0x8000] = 0; return u
+
+
+def tshift(M): return 6 if M >= 680 else 5 if M >= 128 else 4   # rows of an expert tile, as the engine picks them (ffnb)
+
+
+def shrows(M, g):
+    """The shared expert's rows of GPU g: r0, n."""
+    q = -(-M // 4); r0 = min(M, g * q); return r0, min(M - r0, q)
 
 
 def irms(x): return 1.0 / np.sqrt((x.astype(np.float64) ** 2).mean(-1, keepdims=True) + 1e-12)
@@ -113,18 +133,22 @@ def data(M, seq, wd, NL, seed, skew=False):
     for m in range(M) if skew else []:
         n = (0, 8, 7, 6, 8, 7, 0, 0)[m % 8]; g = (m // 8 + m % 8) % 4
         if n: ex[m] = rng.permutation(np.r_[g * 64 + rng.permutation(64)[:n], (g * 64 + 64 + rng.permutation(192)[:8 - n]) % 256])
-    tw.tofile(wd / "tw.bin")
+    tw.tofile(wd / "tw.bin"); BM = 1 << tshift(M) if seq == "ffnb" else 16
+    if seq == "ffnb": v(.2, 2).tofile(wd / "sn.bin")
     for g in range(4):
+        if seq == "ffnb":
+            r0, n = shrows(M, g); y = (rng.standard_normal((max(n, 1), H)) * (1.3 - .2 * g)).astype(np.float32)
+            y[rng.random(y.shape) < .002] = 0; f2b(y).tofile(wd / f"xs{g}.bin")
         slot = np.full((M, 8), -1, np.int32); te = []; fill = {}
         for m in range(M):
             for k in range(8):
                 if ex[m, k] // 64 != g: continue
                 e = int(ex[m, k] % 64)
-                if e not in fill or fill[e][1] == 16: fill[e] = [len(te), 0]; te.append(e | (16 << 8))
-                slot[m, k] = fill[e][0] * 16 + fill[e][1]; fill[e][1] += 1
+                if e not in fill or fill[e][1] == BM: fill[e] = [len(te), 0]; te.append(e | (BM << 8))
+                slot[m, k] = fill[e][0] * BM + fill[e][1]; fill[e][1] += 1
         nt = max(len(te), 1); te = np.array((te + [0])[:nt] if te else [0], np.int32)
         slot.tofile(wd / f"slot{g}.bin"); te.tofile(wd / f"te{g}.bin")
-        y = (rng.standard_normal((nt * 16, H)) * (0.3 + g)).astype(np.float32); y[rng.random(y.shape) < .002] = 0
+        y = (rng.standard_normal((nt * BM, H)) * (0.3 + g)).astype(np.float32); y[rng.random(y.shape) < .002] = 0
         f2b(y).tofile(wd / f"y{g}.bin")
         rng.uniform(.2, 2, (64, H)).astype(np.float32).tofile(wd / f"en{g}.bin")
 
@@ -138,6 +162,8 @@ def bufs(S, M, seq, wd, NL):
         else:
             S.add(f"buf y{g} {sz(f'y{g}.bin')} file {wd}/y{g}.bin", f"buf slot{g} {M * 32} file {wd}/slot{g}.bin",
                   f"buf te{g} {sz(f'te{g}.bin')} file {wd}/te{g}.bin", f"buf tw{g} {M * 32} file {wd}/tw.bin")
+            if seq == "ffnb":
+                S.add(f"buf xs{g} {sz(f'xs{g}.bin')} file {wd}/xs{g}.bin", f"buf sn{g} {H * 4} file {wd}/sn.bin")
         for l in range(NL):
             S.add(f"buf a{g}_{l} {M * H * 2} fill 0x11")
             if seq == "attn": S.add(f"buf w{g}_{l} {H * 4096} file {wd}/w{g}.bin")
@@ -148,6 +174,7 @@ def bufs(S, M, seq, wd, NL):
 
 
 EPOCH = [0]
+NOBAR = int(os.environ.get("AR_NOBAR", "0"))                    # 1: 'own' tails without a barrier (needs a krun with 'nobar')
 PROFDIR = Path(os.environ.get("AR_PROFDIR", "."))               # images built with -DPROF: <name>_prof.bin
 
 
@@ -164,7 +191,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
         ka = 176 if prof else 160
         timg = lambda n: PROFDIR / f"{n}_prof.bin" if prof else KD / f"{n}.bin"
         if prof: tail.append((0xA0, "ptr", f"dbg{g}"))
-        push = impl == "new"
+        push = impl == "new"; own = impl.startswith("own")
         if push: tail = [(8 * p, "ptr", f"ag{p}") for p in range(4)] + [t for t in tail if t[0] >= 0x40]
         if fault:
             tail = [t for t in tail if t[0] not in (0x60, 0x6C)] + [(0x60, "ptr", f"lamp{g}"), (0x6C, "u32", 4096)]
@@ -172,19 +199,36 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
         if only != "tail" and not (push and seq == "ffn") and not (fault and g == 3):
             if seq == "attn":
                 _, img, bm, nn, sk, lds = next(w for w in WO if M <= w[0])
-                base = f"ag{{}} {slot + (g << 24)}" if push else f"a{g}_{l}"
+                if own and "-" in impl: _, img, bm, nn, sk, lds = OPUSH[impl.split("-")[1]]
+                base = f"rs{{}} {slot + (g << 24)}" if own else f"ag{{}} {slot + (g << 24)}" if push else f"a{g}_{l}"
                 ib = [(0x18 + 8 * p, "ptr", *base.format(p).split()) for p in range(4)]
-                S.stage(g, KD / f"{img + '_push' if push else img}.bin", 128, -(-M // bm) * nn * sk, lds, 96,
-                        [(0, "null") if push else (0, "ptr", f"a{g}_{l}"), (8, "ptr", f"x{g}"), (16, "ptr", f"w{g}_{l}")] + ib +
+                S.stage(g, KD / f"{img + ('_push' if push else '_opush' if own else '')}.bin", 128, -(-M // bm) * nn * sk, lds, 96,
+                        [(0, "null") if push or own else (0, "ptr", f"a{g}_{l}"), (8, "ptr", f"x{g}"), (16, "ptr", f"w{g}_{l}")] + ib +
                         [(0x38, "ptr", f"part{g}"), (0x40, "ptr", f"cnt{g}"), (0x48, "u32", M), (0x4C, "u32", M),
                          (0x50, "u64", 0), (0x58, "u64", 0)])
+            elif own:
+                r0, n = shrows(M, g); dump = only == "dump"     # dump: the four quarters to a local buffer
+                S.stage(g, timg("k_cb_scat_opush_ergo"), 256, M, 128, 128,
+                        [(8 * p, "ptr", f"pd{g}", p * M * 4096) if dump else (8 * p, "ptr", f"rs{p}") for p in range(4)] +
+                        [(0x20, "ptr", f"y{g}"), (0x28, "ptr", f"slot{g}"), (0x30, "ptr", f"tw{g}"), (0x38, "ptr", f"en{g}_{l}"),
+                         (0x40, "ptr", f"te{g}"), (0x48, "ptr", f"xs{g}"), (0x50, "ptr", f"sn{g}"), (0x58, "u32", 0 if dump else g),
+                         (0x5C, "u32", M), (0x60, "u32", 0 if dump else slot), (0x64, "u32", tshift(M)), (0x68, "u32", r0),
+                         (0x6C, "u32", n)] + ([(0x70, "ptr", f"dbg{g}", M * 512)] if prof else []))
             else:
                 S.stage(g, KD / "k_cb_ergo_moe_norm_scatter_y16_ergo.bin", 256, M, 64, 64,
                         [(0, "ptr", f"a{g}_{l}"), (8, "ptr", f"y{g}"), (16, "ptr", f"slot{g}"), (24, "ptr", f"tw{g}"),
                          (32, "ptr", f"en{g}_{l}"), (40, "ptr", f"te{g}"), (48, "u32", M), (52, "f32", 1e-12),
-                         (56, "u32", 4), (60, "u32", 0)])
-        if only == "prod": continue
-        if impl == "cur2":
+                         (56, "u32", tshift(M) if seq == "ffnb" else 4), (60, "u32", 0)])
+                r0, n = shrows(M, g)
+                if seq == "ffnb" and n:
+                    S.stage(g, KD / "k_cb_ergo_norm_add_bf16_rows.bin", 256, n, 32, 32,
+                            [(0, "ptr", f"a{g}_{l}", r0 * H * 2), (8, "ptr", f"xs{g}"), (16, "ptr", f"sn{g}"), (24, "f32", 1.0), (28, "u32", H)])
+        if only in ("prod", "dump"): continue
+        if own:
+            S.add(*["nobar 1"] * NOBAR)
+            S.stage(g, timg("k_cb_ar2p_tail_tp4_ergo"), 128, -(-M // 4) + M, 64, ka, tail + [(0x5C, "u32", slot)])
+            S.add(*["nobar 0"] * NOBAR)
+        elif impl == "cur2":
             S.stage(g, timg("k_cb_ar_tail_tp4_ergo"), 256, min(M, 256), 128, ka, tail + [(0x5C, "u32", slot)])
         elif impl == "cur1":
             S.stage(g, timg("k_cb_ar1w_tail_tp4_ergo"), 32, M * 32, 0, ka, tail + [(0x5C, "u32", ep)])
@@ -196,8 +240,64 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
             S.stage(g, timg("k_cb_scat_ar1p_tail_tp4_ergo"), 1024, 3 * M, 1024 if 86 <= M <= 102 else 200000, 224, tail + [(0x5C, "u32", 0)] + sc)
 
 
+def check_ffnb(M, impls, wd, seed, res):
+    """ffnb: the partials of each impl against float64 numpy, then four passes of one layer against numpy from those partials."""
+    data(M, "ffnb", wd, 1, seed, True); S = Spec(); NL = len(impls); bufs(S, M, "ffnb", wd, NL)
+    for g in range(4): S.add(f"on {g}", f"buf pd{g} {M * H * 2} fill 0x11")
+    for l, im in enumerate(impls):
+        layer(S, M, "ffnb", im, l, only="dump"); S.add("timestaged 0 1", "stage clear")
+        S.add(*[f"dump {'pd%d' % g if im.startswith('own') else 'a%d_%d' % (g, l)} {wd}/p{g}_{l}.o" for g in range(4)])
+        for q in range(4): layer(S, M, "ffnb", im, l, sl=q % 3)
+        S.add("timestaged 0 1", "stage clear")
+        S.add(*[f"dump {k}{g}_{l} {wd}/{k[0]}{g}_{l}.o" for g in range(4) for k in ("res", "out")])
+        for g in range(4):
+            for r in range(12):
+                o = ((r >> 2) << 26) + ((r & 3) << 24)
+                S.add(*[f"dump {b}{g} {wd}/{b}{g}_{l}_{r}.o {o} {M * 4096}" for b in ("rs", "ag") if b == "ag" or im != "cur2" or r & 3 != g])
+    for f in wd.glob("*.o"): f.unlink()
+    S.queue(wd, "check", lambda out: evaluate_ffnb(M, impls, wd, res))
+
+
+def evaluate_ffnb(M, impls, wd, res):
+    rd = lambda n, t: np.fromfile(wd / n, t); W = {k: rd(f"{k}.bin", np.float32).astype(np.float64) for k in ("pw", "bc", "rc", "nw", "sn")}
+    tw = rd("tw.bin", np.float32).reshape(M, 8).astype(np.float64); s = tshift(M); R = []; A = []
+    for g in range(4):                                          # routed sum and the shared rows, float64
+        y = rd(f"y{g}.bin", np.uint16).reshape(-1, H); en = rd(f"en{g}.bin", np.float32).reshape(64, H).astype(np.float64)
+        slot = rd(f"slot{g}.bin", np.int32).reshape(M, 8); te = rd(f"te{g}.bin", np.int32); p = np.zeros((M, H)); a = np.zeros((M, H))
+        for m, k in np.argwhere(slot >= 0):
+            q = slot[m, k]; yy = b2f(y[q]).astype(np.float64); t = tw[m, k] * irms(yy) * yy * en[te[q >> s] & 63]; p[m] += t; a[m] += np.abs(t)
+        r0, n = shrows(M, g)
+        if n:
+            x = b2f(rd(f"xs{g}.bin", np.uint16)).reshape(-1, H)[:n].astype(np.float64); t = x * irms(x) * W["sn"]; p[r0:r0 + n] += t; a[r0:r0 + n] += np.abs(t)
+        R.append(p); A.append(a)
+    for l, im in enumerate(impls):
+        own = im.startswith("own"); P = []; worst = 0; off = 0; mag = max(np.abs(p).max() for p in R)
+        for g in range(4):
+            u = rd(f"p{g}_{l}.o", np.uint16)
+            u = u.reshape(4, M, 2048).transpose(1, 0, 2).reshape(M, H) if own else u.reshape(M, H)
+            v = b2f(u).astype(np.float64); P.append(v)
+            ulp = 2.0 ** (np.floor(np.log2(np.maximum(np.abs(R[g]), 1e-30))) - 7)
+            # own: half a BF16 ulp + F32 noise of the terms; cur2 rounds the routed sum first (another half ulp of it)
+            lim = 0.5001 * ulp + 2.0 ** -21 * A[g] if own else ulp + 2.0 ** -8 * A[g]
+            worst = max(worst, (np.abs(v - R[g]) / lim).max()); off = max(off, np.abs(v - R[g]).max() / mag)
+            if own and (u == 0x8000).any(): worst = np.inf
+        q = [x.astype(np.float32) for x in P]; br = b2f(san(f2b(((q[0] + q[1]) + q[2]) + q[3]))).astype(np.float64)
+        ref = rd("res.bin", np.float32).reshape(M, H).astype(np.float64)
+        for _ in range(4): ref = W["rc"] * ref + W["bc"] * W["pw"] * br * irms(br)
+        r = [rd(f"r{g}_{l}.o", np.uint32).reshape(M, H) for g in range(4)]; o = [rd(f"o{g}_{l}.o", np.uint16).reshape(M, H) for g in range(4)]
+        same = all(np.array_equal(r[0], x) for x in r[1:]) and all(np.array_equal(o[0], x) for x in o[1:])
+        refx = ref * irms(ref) * W["nw"]; e = np.abs(r[0].view(np.float32).astype(np.float64) - ref) / (np.abs(ref) + 1 / irms(ref))
+        big = ((np.abs(b2f(o[0]) - refx) - np.abs(refx) * 2.0 ** -8 * 1.0001) * irms(refx)).max()
+        clean = all(np.all(np.fromfile(f, np.uint16) == 0x8000) for f in list(wd.glob(f"rs?_{l}_*.o")) + list(wd.glob(f"ag?_{l}_*.o")))
+        ok = same and clean and worst <= 1 and np.isfinite(e).all() and e.max() < 1e-6 and big < 4e-6; res.append(ok)
+        print(f"  {'PASS' if ok else 'FAIL'} ffnb M={M:<4d} {im}: partials: error / allowed {worst:.3f} (max {off:.1e} of the largest); GPUs identical={same} "
+              f"inbox clean={clean} res err max {e.max():.1e}; out != bf16(ref) {(o[0] != f2b(refx)).mean():.1e}, beyond half an ulp {max(big, 0):.1e} rms")
+    for f in wd.glob("*.o"): f.unlink()
+
+
 def check(M, seq, impls, wd, seed, res):
     """Every impl on the same data: four passes of one layer; errors against float64."""
+    if seq == "ffnb": return check_ffnb(M, impls, wd, seed, res)
     data(M, seq, wd, 1, seed, True)
     S = Spec(); NL = len(impls) + 1; bufs(S, M, seq, wd, NL)
     layer(S, M, seq, "cur2", NL - 1, only="prod"); S.add("timestaged 0 1", "stage clear")
@@ -211,9 +311,9 @@ def check(M, seq, impls, wd, seed, res):
         for l, im in enumerate(impls):
             for r in range(12):
                 o = ((r >> 2) << 26) + ((r & 3) << 24)
-                if im != "new" and r & 3 != g:                  # (own rank: unused, or k_cb_ar1w's exchange records)
-                    S.add(f"dump rs{g} {wd}/rs{g}_{l}_{r}.o {o} {M * (4096 if im == 'cur2' else 16384)}")
-                if im != "cur1": S.add(f"dump ag{g} {wd}/ag{g}_{l}_{r}.o {o} {M * (4096 if im == 'cur2' else 16384)}")
+                if im.startswith("own") or im != "new" and r & 3 != g:                  # (own rank: unused, or k_cb_ar1w's exchange records)
+                    S.add(f"dump rs{g} {wd}/rs{g}_{l}_{r}.o {o} {M * (4096 if two_hop(im) else 16384)}")
+                if im != "cur1": S.add(f"dump ag{g} {wd}/ag{g}_{l}_{r}.o {o} {M * (4096 if two_hop(im) else 16384)}")
     for f in wd.glob("*.o"): f.unlink()
     S.queue(wd, "check", lambda out: evaluate(M, seq, impls, wd, res))
 
@@ -259,9 +359,11 @@ def evaluate(M, seq, impls, wd, res):
         o = [rd(f"o{g}_{l}.o", np.uint16).reshape(M, H) for g in range(4)]
         same = all(np.array_equal(r[0], q) for q in r[1:]) and all(np.array_equal(o[0], q) for q in o[1:])
         got = r[0].view(np.float32).astype(np.float64); br = br0.copy(); taken = set()
+        if seq == "attn" and two_hop(im):                       # the F32 sum in rank order, rounded once
+            q = [x.astype(np.float32) for x in P]; br = b2f(san(f2b(((q[0] + q[1]) + q[2]) + q[3]))).astype(np.float64)
         # a partial near a midpoint may have gone to the other neighbour: take that if it explains the result better (three
         # rounds: each choice moves its row's norm a little). Afterwards all has to agree: no other element, no row norm
-        for _ in range(3) if im != "cur2" else []:
+        for _ in range(3) if not two_hop(im) else []:
             ref = passes(br)
             for i, (g, m, c, d) in enumerate(near):
                 d = -d if i in taken else d; step = gain[c] * irms(br[m]).item() * d; err = got[m, c] - ref[m, c]
@@ -271,35 +373,35 @@ def evaluate(M, seq, impls, wd, res):
         big = (np.abs(eo) - np.abs(refx) * 2.0 ** -8 * 1.0001) * irms(refx)     # beyond half a bf16 ulp, in row rms
         clean = all(np.all(np.fromfile(f, np.uint16) == 0x8000)
                     for f in list(wd.glob(f"rs?_{l}_*.o")) + list(wd.glob(f"ag?_{l}_*.o")))
-        lim = 3e-2 if im == "cur2" else 1e-6                    # the two-hop kernel rounds the sum to BF16 between the hops
+        lim = 3e-2 if seq == "ffn" and two_hop(im) else 1e-6    # ffn: the reference does not round between the hops
         ok = same and clean and np.isfinite(e).all() and e.max() < lim and big.max() < 4 * lim; good &= ok
         print(f"  {'PASS' if ok else 'FAIL'} {seq} M={M:<4d} {im}: GPUs identical={same} inbox clean={clean} "
               f"res err max {e.max():.1e} rms {np.sqrt((e ** 2).mean()):.1e}; out != bf16(ref) {(o[0] != f2b(refx)).mean():.1e}, "
               f"error beyond half an ulp {max(big.max(), 0):.1e} rms" + (f"; {len(taken)} of {4 * M * H} partials rounded to the "
-              f"other neighbour ({len(near)} within {NEAR} F32 roundings of a midpoint)" if near and im != "cur2" else ""))
+              f"other neighbour ({len(near)} within {NEAR} F32 roundings of a midpoint)" if near and not two_hop(im) else ""))
     for f in wd.glob("*.o"): f.unlink()
     res.append(good)
 
 
-def fault(M, seq, wd, seed, res):
+def fault(M, seq, wd, seed, res, im="new"):
     """Rank 3 never pushes: every waiting tail must time out and leave its code (lamp_err.inc)."""
     data(M, seq, wd, 1, seed)
     S = Spec(); bufs(S, M, seq, wd, 1)
     for g in range(4): S.add(f"on {g}", f"buf lamp{g} 4096 zero")
-    layer(S, M, seq, "new", 0, fault=True); S.add("timestaged 0 1", "stage clear")
+    layer(S, M, seq, im, 0, fault=True); S.add("timestaged 0 1", "stage clear")
     for g in range(4): S.add(f"dump lamp{g} {wd}/lamp{g}.o 0 64")
 
     def done(out):
         us = [x.split(":")[1].split("us")[0].strip() for x in out.splitlines() if x.startswith("timestaged")]
-        kid, gpus = (12, 4) if seq == "attn" else (13, 3)
+        kid, gpus = (15, 4) if im != "new" else (12, 4) if seq == "attn" else (13, 3)
         c = [int(np.fromfile(wd / f"lamp{g}.o", np.uint32)[0]) for g in range(4)]
         ok = all(x >> 31 and (x >> 24) & 127 == kid and (x >> 16) & 255 == g and (x & 0xFFFF) < M     # low 16 bits: the row
                  for g, x in enumerate(c[:gpus])) and not any(c[gpus:])
         res.append(ok)
-        print(f"  {'PASS' if ok else 'FAIL'} {seq} M={M:<4d} new, rank 3 missing: codes {' '.join(hex(x) for x in c)}; "
+        print(f"  {'PASS' if ok else 'FAIL'} {seq} M={M:<4d} {im}, rank 3 missing: codes {' '.join(hex(x) for x in c)}; "
               f"all queues done after {us[0] if us else '?'} us")
         for f in wd.glob("lamp?.o"): f.unlink()
-    S.queue(wd, "fault", done)
+    S.queue(wd, f"fault_{im}", done)
 
 
 def timing(M, seq, impls, wd, seed, iters, NL, only, prof):
@@ -321,10 +423,23 @@ def timing(M, seq, impls, wd, seed, iters, NL, only, prof):
             f"{k} {v[REPEAT // 2]:6.2f} us ({v[0]:.2f}..{v[-1]:.2f})" for k, v in zip(impls, t)), flush=True)
         for im in impls if prof else []:
             fused = im == "new" and seq == "ffn"                # 2 M scatter workgroups, then M tails
-            n = 32 * 3 * M if fused else prof
+            own = im.startswith("own"); nr = -(-M // 4)         # nr reduce workgroups, then M tails, 4 waves each
+            n = 32 * 3 * M if fused else 4 * (nr + M) if own else prof
             d = np.fromfile(wd / f"dbg_{im}.o", np.uint32).reshape(-1, 16)[:n, :12].astype(np.int64)
-            t0 = d[:, 0].min(); start = d[:, 0] - t0; d = (d - d[:, :1]) & 0xFFFFFFFF
-            grp = [("scatter", slice(0, 64 * M)), ("tail", slice(64 * M, None))] if fused else [("", slice(None))]
+            t0 = d[:, 0].min()
+            if own:                                             # one time line: us after the first wave (2.2 GHz), 0 / 10 / 50 / 90 / 100 %
+                ka = np.fromfile(wd / f"dbg_{im}.o", np.uint32).reshape(-1, 16)
+                parts = [("reduce", d[:M], ("start", None, "first seen", "all in", "pushed")),
+                         ("tail", d[4 * nr:], ("start", None, "ready", "first seen", "all in", "barrier", "done"))]
+                if seq == "ffnb": parts.insert(0, ("scatter", ka[M * 8:M * 16, :6].astype(np.int64), ("start", None, "loaded", "norms", "pushed")))
+                t0 = min(p[1][:, 0].min() for p in parts)
+                for nm, q, names in parts:
+                    print(f"  {im} {nm}: " + "; ".join(f"{t} " + "/".join(f"{x:.1f}" for x in np.percentile(q[:, i] - t0, (0, 10, 50, 90, 100)) / 2200)
+                                                       for i, t in enumerate(names) if t))
+                continue
+            start = d[:, 0] - t0; d = (d - d[:, :1]) & 0xFFFFFFFF
+            grp = [("scatter", slice(0, 64 * M)), ("tail", slice(64 * M, None))] if fused else \
+                [("reduce", slice(0, M)), ("tail", slice(4 * nr, None))] if own else [("", slice(None))]
             for nm, q in grp:
                 print(f"  {im} {nm} stamps, cycles (median / max; start {int(np.median(start[q]))}/{int(start[q].max())}): " +
                       " ".join(f"{i}:{int(np.median(d[q, i]))}/{int(d[q, i].max())}" for i in range(12)))
@@ -342,7 +457,7 @@ def main():
             impls = a.impl.split(",")
             wd = (WORK / f"{seq}_M{M}").resolve(); wd.mkdir(parents=True, exist_ok=True)
             if a.check: (wd / "check").mkdir(exist_ok=True); check(M, seq, impls, wd / "check", a.seed, res)    # (other data)
-            if a.fault: fault(M, seq, wd, a.seed, res)
+            if a.fault: [fault(M, seq, wd, a.seed, res, im) for im in impls if im == "new" or im.startswith("own")]
             for only in (a.only.split(",") if a.only else [None]) if a.time else []:
                 timing(M, seq, impls, wd, a.seed, a.time, a.NL, None if only == "seq" else only, a.prof)
     run_jobs()
