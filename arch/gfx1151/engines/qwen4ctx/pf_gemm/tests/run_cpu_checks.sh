@@ -19,11 +19,17 @@ gcc -O2 -shared -fPIC tests/pf_ref.c -lm -o build/libpfref.so
 "$NASM" -w-reloc-rel -w-reloc-abs -f elf64 -I ../../../runtime/ ../../../runtime/kfd.asm -o build/kfd.o
 gcc -O2 -Wall -no-pie -I build/src -I tests tests/pf_gpu.c tests/pf_ref.c build/kfd.o -lm -o build/pf_gpu
 python3 -I -c 'import json; print("\n".join(sorted(json.load(open("build/src/pf_manifest.json")))))' > build/klist
+# A failed emulator run (emu_test.py exits 1 on FAIL, PLANT MISSED or a crash) or any result line that is not PASS /
+# PLANT CAUGHT fails the script, after every mode has run and printed its count and its failing lines.
+fail=0
 for mode in "" "--rev" "--plant --quick"; do
   tag=$(echo "x$mode" | tr -d ' -')
-  xargs -P "${JOBS:-7}" -I{} sh -c "python3 -I tests/emu_test.py build build/libpfref.so {} $mode > build/emu_${tag}_{}.log 2>&1 || true" < build/klist
+  rm -f build/emu_"${tag}"_*.log   # no result lines of an earlier run (another CMAX list)
+  xargs -P "${JOBS:-7}" -I{} sh -c "python3 -I tests/emu_test.py build build/libpfref.so {} $mode > build/emu_${tag}_{}.log 2>&1 || { echo 'emu_test.py {} $mode failed: build/emu_${tag}_{}.log'; exit 1; }" < build/klist || fail=1
   cat build/emu_${tag}_*.log | grep -E 'PASS|FAIL|CAUGHT|MISSED|ERROR' | grep -v 'ALL ' | sort > build/emu_${tag}.txt
   echo "emu $mode: $(grep -cE ' (PASS|PLANT CAUGHT) ' build/emu_${tag}.txt) ok / $(wc -l < build/emu_${tag}.txt)"
+  if grep -vE ' (PASS|PLANT CAUGHT) ' build/emu_${tag}.txt; then fail=1; fi
 done
 python3 -I gen/pf_floor.py build/src > build/floor.txt
+[ $fail = 0 ] || { echo "CPU CHECKS FAILED: emulator failures above (logs: build/emu_*.log)" >&2; exit 1; }
 echo CPU CHECKS DONE

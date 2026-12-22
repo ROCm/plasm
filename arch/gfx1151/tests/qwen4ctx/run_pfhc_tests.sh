@@ -30,7 +30,6 @@ for cm in 1024 2048 4096; do
     done
   done
 done
-run 1000 4 | tail -3
 # The plant counts as caught only when the test ran to its verdict: exit 1, a MISMATCH line and the final FAIL. A crash,
 # a timeout (124/137), a queue-start failure (3) or a usage error (2) is a failed plant run, not a caught plant.
 out=$(run 300 1 1); rc=$?

@@ -1,4 +1,4 @@
-// pf_gdn_scan - Qwen4 gated delta rule over one prefill chunk (n tokens), state resident in VGPRs.
+// pf_gdn_scan_h - Qwen4 gated delta rule over one prefill chunk (n tokens), state resident in VGPRs.
 //
 // One workgroup per v-head hv (32 WGs x 128 threads = 4 waves). Thread tid owns state column j = tid:
 // S[hv][i][j] for i = 0..127 sits in v[128..255] for the whole chunk, so the 64 KiB head state is read
@@ -24,8 +24,8 @@
 //
 // Kernarg (96 B):
 //   +0x00 u64 out_q8    Q8_1 rows, 5120 B per token (4096 values)
-//   +0x08 u64 qkvz      f32 rows, 49152 B per token: conv input Q[2048] | K[2048] | V[4096], then z
-//   +0x10 u64 z         f32, 49152 B per token (pass QKVZ + 32768)
+//   +0x08 u64 qkvz      f16 rows, 24576 B per token: conv input Q[2048] | K[2048] | V[4096], then z
+//   +0x10 u64 z         f16, 24576 B per token (pass QKVZ + 16384)
 //   +0x18 u64 ba        f32 rows, 256 B per token: beta[32] | alpha[32]
 //   +0x20 u64 state     f32 [32][128][128] (in place)
 //   +0x28 u64 dt_bias   f32[32]

@@ -140,7 +140,9 @@ gfx1151-kernels:
 	TEST=1 bash $(G1151)/engines/qwen4ctx/gemv/build_gemv.sh
 
 # CPU-only checks: every native kernel and GPU test builds, every engine configuration links (placeholder
-# translated blobs), and the CPU references / emulators pass (the GPU tests: arch/gfx1151/tests/ctx/gates.sh pr)
+# translated blobs), and the QSA CPU tests pass (arch/gfx1151/tests/qwen4ctx/test_*_cpu.py). Not run here: the
+# pf_gemm CPU emulator suite (arch/gfx1151/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh: tens of CPU-minutes
+# per pass, and its self-test needs llama.cpp's ggml sources) and the GPU tests (arch/gfx1151/tests/ctx/gates.sh pr)
 verify-gfx1151: gfx1151-kernels
 	bash $(G1151)/tests/qwen4ctx/build_gpu_tests.sh
 	bash $(G1151)/tests/p1/build.sh

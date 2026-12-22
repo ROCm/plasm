@@ -8,6 +8,8 @@ Usage: emu_test.py <build dir> <libpfref.so> [kernel-name-substring ...] [--plan
 Tolerances: iu8 kernels |y - ref| <= 1e-5 * sum_k |x_k w_k| (f32 epilogue sums; the int8 dots are exact);
 bf16 kernels 4e-5 * sum|x w| (x split into two bf16: |x - hi - lo| <= 2^-16 |x|); SwiGLU+Q8_1 output within
 half a quantization step plus 1e-4 of the block max; integer outputs (grouping) exact.
+f16 activation stores (pfgen.py f16_sat: out16 rows, routed and shared-expert H, f16 Ypair) are compared with the
+reference clamped to [-65504, 65504] (f16_sat / f16_sat_tol below); in range the check is the unclamped one.
 """
 
 import ctypes
@@ -145,16 +147,39 @@ class Fail(Exception):
     pass
 
 
-def check_close(tag, got, ref, bnd, tol, extra_nan_ok=False):
+F16_MAX = 65504.0  # the largest finite f16
+
+
+def f16_sat(x):
+    """pfgen.py's f16_sat on a float64 reference: the kernels clamp an f16 activation to the finite f16 range
+    [-65504, 65504] before v_cvt_f16_f32, so an out-of-range value is stored as the range end, not as inf."""
+    return min(max(x, -F16_MAX), F16_MAX)  # x first: a NaN reference stays NaN
+
+
+def f16_sat_tol(x, tol):
+    """Tolerance of a store through f16_sat against the reference f16_sat(x), where tol bounds the error of the
+    unclamped value x (f32 arithmetic and f16 rounding). In range it is tol. For x beyond the range by d the
+    kernel's f32 value, within tol of x, is clamped to the range end (stored exactly) or lies less than tol - d
+    inside it: the tolerance is tol - d, and 0 (exactly +-65504) once d >= tol."""
+    d = abs(x) - F16_MAX
+    return max(0.0, tol - d) if d > 0 else tol
+
+
+def check_close(tag, got, ref, bnd, tol, extra_nan_ok=False, sat=False):
+    """sat: got was stored through pfgen.py's f16_sat (f16 outputs)."""
     worst = 0.0
     nbad = 0
     for g, r, b in zip(got, ref, bnd):
         if math.isnan(g):
             nbad += 1
             continue
+        t = tol * b
+        if sat:
+            t = f16_sat_tol(r, t)
+            r = f16_sat(r)
         e = abs(g - r) / (b + 1e-30)
         worst = max(worst, e)
-        if abs(g - r) > tol * b + 1e-30:
+        if abs(g - r) > t + 1e-30:
             nbad += 1
     return worst, nbad
 
@@ -261,7 +286,7 @@ def test_dense(name, man, text, ref, rng, quick, c_override=None):
             B = ref.mm(X, C, K, TID[f], W[c0 * rb : c1 * rb], c1 - c0, absv=True)
             for m in range(C):
                 got = Yg[m * n + c0 : m * n + c1]
-                w_, b_ = check_close(name, got, R[m], B[m], 2e-3 if h16 else 1e-5)
+                w_, b_ = check_close(name, got, R[m], B[m], 2e-3 if h16 else 1e-5, sat=o16)
                 worst = max(worst, w_)
                 nbad += b_
                 ncheck += c1 - c0
@@ -412,7 +437,8 @@ def test_moe16(name, man, text, ref, rng, quick):
                         got = hval(off + m, c0 + sigma4(j))
                         sg = 1 / (1 + math.exp(-g)) if g > -700 else 0.0
                         bnd = 2e-3 * (1.1 * abs(u) * GB[m][j] + abs(g * sg) * UB[m][j]) + 1e-3 * abs(hr)
-                        e_ = abs(got - hr) if not math.isnan(got) else math.inf
+                        bnd = f16_sat_tol(hr, bnd)  # the kernel stores f16_sat(h)
+                        e_ = abs(got - f16_sat(hr)) if not math.isnan(got) else math.inf
                         worst = max(worst, e_ / (bnd + 1e-30))
                         nbad += not (e_ <= bnd + 1e-30)
                         ncheck += 1
@@ -448,9 +474,13 @@ def test_moe16(name, man, text, ref, rng, quick):
                     r = sum(a * b for a, b in zip(hrow, Wd[n]))
                     b = sum(abs(a * b) for a, b in zip(hrow, Wd[n]))
                     got = Yg[(off + m) * 2048 + c0 + n]
-                    e_ = abs(got - r * ws) if not math.isnan(got) else math.inf
+                    yr, tol = r * ws, (2e-3 if y16 else 1.5e-3) * b * ws
+                    if y16:  # f16 Ypair: the kernel stores f16_sat(y)
+                        tol = f16_sat_tol(yr, tol)
+                        yr = f16_sat(yr)
+                    e_ = abs(got - yr) if not math.isnan(got) else math.inf
                     worst = max(worst, e_ / (b * ws + 1e-30))
-                    nbad += not (e_ <= (2e-3 if y16 else 1.5e-3) * b * ws + 1e-30)
+                    nbad += not (e_ <= tol + 1e-30)
                     ncheck += 1
     tested = set()
     for e in exps:
@@ -464,7 +494,7 @@ def test_moe16(name, man, text, ref, rng, quick):
     return worst, nbad, ncheck, len(wgs)
 
 
-def test_dense16x(name, man, text, ref, rng, quick):
+def test_dense16x(name, man, text, ref, rng, quick, c_override=None):
     """h16 shared-expert kernels: epi swiglu (Q8_1 X -> H f16 [C][512] in sigma order, the moe_hgu
     bound) and a16 (H f16 sigma order -> Y f32, 1.5e-3 of sum|h w| as moe_hdn). Rows past C untouched."""
     cfg = man["cfg"]
@@ -473,6 +503,8 @@ def test_dense16x(name, man, text, ref, rng, quick):
     BM = 16 * TM
     MB = CMAX // BM
     C = BM + 9 if BM + 9 <= CMAX else CMAX - 7
+    if c_override:
+        C = c_override
     mem = pfemu.Mem()
     f = segs[0][0]
     rb = pfgen.rowbytes(f, K)
@@ -519,7 +551,8 @@ def test_dense16x(name, man, text, ref, rng, quick):
                     got = hval(m, c0 + sigma4(j))
                     sg = 1 / (1 + math.exp(-g)) if g > -700 else 0.0
                     bnd = 2e-3 * (1.1 * abs(u) * GB[m][j] + abs(g * sg) * UB[m][j]) + 1e-3 * abs(hr)
-                    e_ = abs(got - hr) if not math.isnan(got) else math.inf
+                    bnd = f16_sat_tol(hr, bnd)  # the kernel stores f16_sat(h)
+                    e_ = abs(got - f16_sat(hr)) if not math.isnan(got) else math.inf
                     worst = max(worst, e_ / (bnd + 1e-30))
                     nbad += not (e_ <= bnd + 1e-30)
                     ncheck += 1
@@ -810,7 +843,7 @@ def main():
         try:
             worst, nbad, ncheck, nwg = fn(name, m, text, ref, rng, quick)
             BMh = 16 * m["cfg"].get("TM", 0)
-            if mode == "h16" and m["cfg"]["CMAX"] <= BMh + 8:
+            if mode in ("h16", "h16x") and m["cfg"]["CMAX"] <= BMh + 8:
                 # one M-block per chunk: also a C = 9 chunk so the nT = 1 code path runs (the plant's target)
                 w2, b2, c2, g2 = fn(name, m, text, ref, rng, quick, c_override=9)
                 worst, nbad, ncheck, nwg = max(worst, w2), nbad + b2, ncheck + c2, nwg + g2

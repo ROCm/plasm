@@ -319,9 +319,11 @@ def gen_gdn_scan(h16=False):
     conv state stays f32). Every value is converted to f32 exactly on load, so the arithmetic is unchanged."""
     k = K("pf_gdn_scan_h" if h16 else "pf_gdn_scan")
     RS = 0x6000 if h16 else 0xC000  # QKVZ row stride
+    # header fields: the QKVZ rows' element type and size; z = values 8192.. of the 12288-value row
+    hdr = {"name": k.name, "ft": "f16" if h16 else "f32", "rs": RS, "z": RS // 3 * 2, "lds": GDN_LDS}
     doc = (
         """
-pf_gdn_scan - Qwen4 gated delta rule over one prefill chunk (n tokens), state resident in VGPRs.
+%(name)s - Qwen4 gated delta rule over one prefill chunk (n tokens), state resident in VGPRs.
 
 One workgroup per v-head hv (32 WGs x 128 threads = 4 waves). Thread tid owns state column j = tid:
 S[hv][i][j] for i = 0..127 sits in v[128..255] for the whole chunk, so the 64 KiB head state is read
@@ -347,8 +349,8 @@ update (pf_conv_c mode 1) runs after this kernel, which reads the old state.
 
 Kernarg (96 B):
   +0x00 u64 out_q8    Q8_1 rows, 5120 B per token (4096 values)
-  +0x08 u64 qkvz      f32 rows, 49152 B per token: conv input Q[2048] | K[2048] | V[4096], then z
-  +0x10 u64 z         f32, 49152 B per token (pass QKVZ + 32768)
+  +0x08 u64 qkvz      %(ft)s rows, %(rs)d B per token: conv input Q[2048] | K[2048] | V[4096], then z
+  +0x10 u64 z         %(ft)s, %(rs)d B per token (pass QKVZ + %(z)d)
   +0x18 u64 ba        f32 rows, 256 B per token: beta[32] | alpha[32]
   +0x20 u64 state     f32 [32][128][128] (in place)
   +0x28 u64 dt_bias   f32[32]
@@ -358,9 +360,9 @@ Kernarg (96 B):
   +0x48 u64 conv_st   f32 [3][8192] conv state, row stride 0x8000 (oldest first; read only)
   +0x50 u64 conv_w    f32 [8192][4] conv weights
   +0x58 u64 qk_rows   scratch, 32 x 16 KiB (per v-head: [16 tokens][q 128 | k 128] f32)
-Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
+Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %(lds)d
 """
-        % GDN_LDS
+        % hdr
     )
     k("s_load_b256 s[4:11], s[0:1], 0x0")
     k("s_load_b256 s[12:19], s[0:1], 0x20")
