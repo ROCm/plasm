@@ -52,9 +52,10 @@ def image(n):
     return p if p.exists() else Path(a.build) / f"{n}.bin"
 
 
-def lds(n):
+def meta(n, key):
     p = image(n).with_suffix(".inc")
-    return int(re.search(r"_LDS (\d+)", (p if p.exists() else KDIR / f"{n}.inc").read_text())[1])
+    m = re.search(rf"_{key} (\d+)", (p if p.exists() else KDIR / f"{n}.inc").read_text())
+    return int(m[1]) if m else 1
 
 
 def data(n, size, seed, lo=0, hi=256):
@@ -156,10 +157,10 @@ def main():
         ep += 1
         if im != "pair":
             nwg = g or (mx + 15) // 16 * 16 * 48
-            o = [f"kernel {image(im)}", "block 128", f"grid {nwg}", f"lds {lds(im)}", f"kargs {KARG + 112}"]
+            o = [f"kernel {image(im)}", "block 128", f"grid {nwg}", f"cluster {meta(im, 'CLUSTER')}", f"lds {meta(im, 'LDS')}", f"kargs {KARG + 112}"]
             ptr = ("mid", "mids", "x", "xs", "wu", "wus", f"te{k}", f"tt{k}", f"me{k}")
             o += [f"arg {8 * i} ptr {p}" for i, p in enumerate(ptr)] + [f"arg 72 u32 {nwg}", f"arg 76 u32 {M}", "arg 80 ptr fl", f"arg 88 u32 {ep}"]
-            return o + [f"arg {off} ptr {p}" for off, p in ((96, "y"), (112, "mid"), (120, "mids"), (128, "wd"), (136, "wds"))] + ["stage"]
+            return o + [f"arg {off} ptr {p}" for off, p in ((96, "y"), (112, "mid"), (120, "mids"), (128, "wd"), (136, "wds"))] + ["stage", "cluster 1"]
         o = []
         for nm, f, up in ((UP, ui, 1), (DN, di, 0)):
             o += [f"kernel {image(nm)}", "block 128", f"grid {mx * (16 if up else 32)}", f"lds {f['LDS']}", "kargs 128"]

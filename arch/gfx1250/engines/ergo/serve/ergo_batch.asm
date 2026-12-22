@@ -3572,6 +3572,8 @@ cb_disp_moe_fused:
     mov     [r12 + 0x38], rdx
     mov     rdx, [rbp + CbGpuWs.meta]
     mov     [r12 + 0x40], rdx
+    add     r14d, (1 << MOE_FUSED_M64_TILES_LOG2) - 1   ; whole groups of tiles (and clusters of workgroups)
+    and     r14d, -(1 << MOE_FUSED_M64_TILES_LOG2)
     imul    r14d, r14d, 48                  ; workgroups = tasks: 16 up + 32 down a tile
     mov     [r12 + 0x48], r14d
     mov     [r12 + 0x4C], r13d
@@ -3595,7 +3597,7 @@ cb_disp_moe_fused:
     mov     ecx, r14d
     shl     ecx, 7
     mov     edi, ebx
-    mov     r8d, MOE_FUSED_M64_BLOCK_X
+    mov     r8d, MOE_FUSED_M64_BLOCK_X | (MOE_FUSED_M64_CLUSTER << 16)     ; cluster size 1: plain dispatch
     mov     r9d, MOE_FUSED_M64_LDS
     call    kfd_mgpu_enqueue
     add     rsp, 8
