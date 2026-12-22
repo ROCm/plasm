@@ -24,8 +24,17 @@ runs:
     - name: System packages
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends gcc-14 binutils make python3-numpy
+        # The ubuntu-24.04 image already has gcc-14, binutils and make; installing them again pulls ~90 MB of
+        # upgrades and was 10 minutes on a slow mirror. Install only what is missing, with no upgrades.
+        missing=()
+        command -v gcc-14 > /dev/null || missing+=(gcc-14)
+        command -v make > /dev/null || missing+=(make)
+        command -v readelf > /dev/null || missing+=(binutils)
+        python3 -c 'import numpy' 2> /dev/null || missing+=(python3-numpy)
+        if [ "${#missing[@]}" -gt 0 ]; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends --no-upgrade "${missing[@]}"
+        fi
         echo "CC=gcc-14" >> "$GITHUB_ENV"
 
     - name: Cache NASM
