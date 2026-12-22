@@ -96,6 +96,7 @@ CB_BINS   := \
 	$(BUILD)/k_cb_ag_postffn_tail_bf16.bin \
 	$(BUILD)/k_cb_ag_preexp_norm_q4.bin \
 	$(BUILD)/k_cb_gemm_bf16_m32_n128_tdm.bin \
+	$(BUILD)/k_cb_gemm_bf16_n128_sa_tdm.bin \
 	$(BUILD)/k_cb_reduce_splitk.bin \
 	$(BUILD)/k_cb_moe_bucket_fast.bin \
 	$(BUILD)/k_cb_lamp_push_rs_bf16.bin \
