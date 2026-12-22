@@ -58,5 +58,9 @@ void kfd_mgpu_enqueue_sys(int gpu, void *desc, void *karg, uint32_t grid_x, uint
 }
 int64_t kfd_mgpu_sync_all(void) { return 0; }
 uint32_t fake_kicks, fake_kick_n[64];   /* fake_n (packets so far) at each kick, ring of 64 */
-void kfd_mgpu_kick_all(void) { fake_kick_n[fake_kicks % 64] = fake_n; fake_kicks++; }
+void (*fake_on_kick)(uint32_t packets);
+void kfd_mgpu_kick_all(void) {
+    fake_kick_n[fake_kicks % 64] = fake_n; fake_kicks++;
+    if (fake_on_kick) fake_on_kick(fake_n);
+}
 void kfd_mgpu_fini(void) {}

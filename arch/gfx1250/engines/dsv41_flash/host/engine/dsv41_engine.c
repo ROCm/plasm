@@ -12,6 +12,7 @@
 #include <time.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -29,6 +30,9 @@ extern void    kfd_mgpu_kick_all(void);
 extern int64_t kfd_mgpu_sync_all(void);
 extern void   *kfd_mgpu_alloc_shared(uint64_t);
 extern void    kfd_mgpu_fini(void);
+#ifndef EN_SPLIT_MUT
+#define EN_SPLIT_MUT 0   /* test mutants of the split step, see test_split.c */
+#endif
 #define EN_RING_PKTS 4096u   /* MGPU_AQL_RING_PKTS: enqueue does not check for space */
 
 #define D 5120u
@@ -576,6 +580,12 @@ int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags,
         *why = "DSV41_MOE_GU_BIG=1 requires DSV41_MOE_GU_TILE=1";
         return -2;
     }
+    e->last_split_at = UINT32_MAX;
+    const char *sl = getenv("DSV41_SPLIT_LAYER");
+    if (sl && *sl && strcmp(sl, "0")) {
+        if (strcmp(sl, "1") && strcmp(sl, "2")) { *why = "DSV41_SPLIT_LAYER is 0, 1 or 2"; return -2; }
+        e->split_layer = (uint32_t)(*sl - '0');
+    }
     const int n_rank = EN_RANKS;   /* plan and builders are written for TP4 */
     e->n_rank = n_rank; e->n_gpu = n_gpu; e->max_m = max_m; e->flags = flags; e->max_pos = max_pos; e->allow_missing = allow_missing;
     if (dsv41_arena_init(&e->arena, max_m, dsv41_moe_tasks_bound(max_m))) { *why = "arena"; return -2; }
@@ -698,7 +708,13 @@ void *dsv41_engine_buf(Dsv41Engine *e, int rank, int buf) {
     return e->arena_va[rank] + e->arena.off[buf];
 }
 
+static int step_split(Dsv41Engine *e, uint32_t M, const char **why);
 int dsv41_engine_step(Dsv41Engine *e, uint32_t M, const char **why) {
+    static const char *sink;
+    if (!why) why = &sink;
+    if (!e) { *why = "null engine"; return -1; }
+    e->last_split_at = UINT32_MAX;
+    if (e->split_layer) return step_split(e, M, why);
     return dsv41_engine_step_range(e, M, 0, PL_MAX_LAUNCH, why);
 }
 
@@ -794,14 +810,13 @@ static uint64_t en_ns(void) {
 
 #include "index_share.inc"
 
-int dsv41_engine_prepare(Dsv41Engine *e, uint32_t M, const char **why) {
-    static const char *sink;
-    if (!why) why = &sink;
+/* the step's template (no index input is read): cached per M and draft shape */
+static int prepare_template(Dsv41Engine *e, uint32_t M, const char **why) {
     if (!e || !e->n_rank) { *why = "engine not initialized"; return -1; }
+    if (e->split_dead) { *why = "engine stopped after an error in a running split step"; return -14; }
     if (!M || M > e->max_m) { *why = "M above the engine capacity"; return -1; }
     e->ix_publish_pending = 0;   /* a failed earlier step must not leave a stale publish */
-    int checked = 0;
-    uint64_t t0 = en_ns(), t1;
+    const uint64_t t0 = en_ns();
     const int seed = e->draft_batch && e->draft_seed_only;
     if (e->no_logits && (!seed || !(e->flags & PL_MID_PREFILL))) { *why = "invalid prefill shortcut"; return -2; }
     /* big steps (M > PL_MAX_M): routed DN mode 2 + ar_push. Mode 3 pushes all M rows serially from its 80
@@ -818,17 +833,20 @@ int dsv41_engine_prepare(Dsv41Engine *e, uint32_t M, const char **why) {
         if (e->draft_batch && dsv41_append_draft_rows(&e->tmpl, M, e->draft_batch,
                 e->draft_seed_only ? 0 : e->draft_rows ? e->draft_rows : M)) { *why = "DSpark append"; return -2; }
         if (dsv41_plan_check(&e->tmpl, &e->arena, why)) return -3;
-        checked = 1;
         e->tmpl_builds++;
         e->tmpl_rows = e->draft_rows; e->tmpl_m = M; e->tmpl_batch = e->draft_batch; e->tmpl_seed = e->draft_seed_only;
     }
-    t1 = en_ns(); e->ns_plan += t1 - t0; t0 = t1;
+    e->ns_plan += en_ns() - t0;
+    return 0;
+}
+
+/* expand the template with this step's index inputs into plan[rank] */
+static int prepare_index(Dsv41Engine *e, const char **why) {
+    const uint64_t t0 = en_ns();
     int n_idx = 0;
     for (int r = 0; r < e->n_rank; ++r) n_idx += e->index_in[r] != NULL;
     /* the template was validated when it was built (a failed check leaves tmpl_m 0: rebuilt next step)
      * and nothing writes it after that, so the index expansion's "validated src" holds without a re-check */
-    (void)checked;
-    t1 = en_ns(); e->ns_tcheck += t1 - t0; t0 = t1;
     if (n_idx && (n_idx != e->n_rank)) { *why = "index inputs bound on some ranks only"; return -10; }
     if (n_idx && ix_common(e)) {
         int rc = ix_fanout(e, why);
@@ -875,6 +893,13 @@ int dsv41_engine_prepare(Dsv41Engine *e, uint32_t M, const char **why) {
     return 0;
 }
 
+int dsv41_engine_prepare(Dsv41Engine *e, uint32_t M, const char **why) {
+    static const char *sink;
+    if (!why) why = &sink;
+    const int rc = prepare_template(e, M, why);
+    return rc ? rc : prepare_index(e, why);
+}
+
 /* host worker pool: ranks 1..3 build their kernargs in parallel with rank 0 (opt-in, dsv41_engine_threads) */
 typedef struct {
     int rc; const char *why; uint32_t unbuilt;
@@ -889,7 +914,10 @@ typedef struct EnPool {
     EnWorker w[EN_RANKS - 1];
     _Atomic uint32_t gen, done, stop;
     int same_tmpl, job;                            /* job 0: kernargs, 1: enqueue [first, last) */
+    uint64_t spin_ns;                              /* DSV41_WORKER_SPIN_US: stay awake this long after a job */
     uint32_t first, last;
+    int cont;                                      /* enqueue job: a later part of the same range */
+    int early;                                     /* kargs job: part A of a split step, built from the template */
     EnRankJob rk[EN_RANKS];
     Dsv41RankCopy copy;
     const void *copy_src;
@@ -917,26 +945,32 @@ static inline int line_differs(const uint8_t *a, const uint8_t *b) {
 
 /* rank r: build its kernargs in the host shadow and copy the changed lines to its device copy. Touches
  * only rank r state (plan, off, grid, shadows, kargs) and writes its stats to j: safe on a worker. */
-static int kargs_rank(Dsv41Engine *e, int r, int same_tmpl, EnRankJob *j) {
+/* [r0, r1): the launches to build. A whole step is [0, PL_MAX_LAUNCH). A split step first builds [0, s) from the
+ * template (early: no index publish, it is not planned yet), then [s, PL_MAX_LAUNCH) from the rank's plan. */
+static int kargs_rank(Dsv41Engine *e, int r, int same_tmpl, uint32_t r0, uint32_t r1, int early, EnRankJob *j) {
     memset(j, 0, sizeof *j);
     j->why = "";
-    if (e->ix_publish_pending && ix_publish_rank(e, r, &j->why)) return j->rc = -11;
+    if (!early && e->ix_publish_pending && ix_publish_rank(e, r, &j->why)) return j->rc = -11;
     /* Publish the tile deltas on all ranks even if a later export fails. */
     const EnPool *pworker = e->pool;
-    if (pworker && pworker->copy && pworker->copy(pworker->copy_src, r) < 0) {
+    if (r0 == 0 && pworker && pworker->copy && pworker->copy(pworker->copy_src, r) < 0) {
         j->why = "worker text export"; return j->rc = -1;
     }
     uint8_t *cur = e->kshadow[r][e->kcur[r]], *prev = e->kshadow[r][e->kcur[r] ^ 1];
-    if (dsv41_kargs_build(&e->plan[r], &e->arena, &e->bind[r], cur, e->kargs_cap, e->off[r], e->grid[r], &j->unbuilt, &j->why))
+    /* rank r's plan exists only after the publish above */
+    const Dsv41Plan *p = early ? &e->tmpl : &e->plan[r];
+    if (dsv41_kargs_build_range(p, &e->arena, &e->bind[r], cur, e->kargs_cap, e->off[r], e->grid[r], r0, r1, &j->unbuilt, &j->why))
         return j->rc = -4;
     const uint64_t td = en_ns();
     /* copy the changed lines (runs merged) to the device copy, which holds prev over kshadow_used */
-    const Dsv41Plan *p = &e->plan[r];
     const uint32_t ks = dsv41_kernels[p->l[p->n - 1].kernel].karg_size;
     const uint64_t used = (e->off[r][p->n - 1] + (uint64_t)(ks ? ks : 1) + 63) & ~63ull, same = e->kshadow_used[r];
+    /* blocks are whole 64-byte lines, so the two parts of a split step never share one */
+    const uint64_t from = r0 ? e->off[r][r0] + 64u * (EN_SPLIT_MUT == 1) : 0, to = early ? e->off[r][r1] : used;
+    if ((from | to) & 63) { j->why = "kernarg part not on a line"; return j->rc = -4; }
     uint64_t run = UINT64_MAX;
-    for (uint64_t o = 0; o <= used; o += 64) {
-        const int diff = o < used && (o >= same || line_differs(cur + o, prev + o));
+    for (uint64_t o = from; o <= to; o += 64) {
+        const int diff = o < to && (o >= same || line_differs(cur + o, prev + o));
         if (diff && run == UINT64_MAX) run = o;
         if (diff && o < same && same_tmpl) {   /* same template: attribute the line to its launch (stats) */
             uint32_t lo = 0, hi = p->n - 1;
@@ -949,9 +983,11 @@ static int kargs_rank(Dsv41Engine *e, int r, int same_tmpl, EnRankJob *j) {
             run = UINT64_MAX;
         }
     }
-    e->kshadow_used[r] = (uint32_t)used;
-    e->kcur[r] ^= 1;                           /* per rank: an error on a later rank keeps this one right */
-    j->built = used;
+    if (!early) {                              /* the step is complete on the device */
+        e->kshadow_used[r] = (uint32_t)used;
+        e->kcur[r] ^= 1;                       /* per rank: an error on a later rank keeps this one right */
+    }
+    j->built = to - from;
     j->ns_diff = en_ns() - td;
     return j->rc = 0;
 }
@@ -966,15 +1002,15 @@ static inline size_t code_offset(const Dsv41Engine *e, const Dsv41EngineKernel *
 /* rank r's packets in plan order on its own GPU's queue (TP4: one rank per GPU), with the per-launch
  * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). kfd_mgpu keeps all enqueue state
  * per GPU (GpuCtx, descriptor cache slice gpu << 10), so the 4 GPUs can be filled in parallel. */
-static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, EnRankJob *j) {
-    const Dsv41Plan *P0 = &e->plan[0];
+static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, int cont, EnRankJob *j) {
+    const Dsv41Plan *P0 = e->step_plan;
     const int gpu = dsv41_engine_gpu(e, r);
-    int first_pkt = 1;
+    int first_pkt = !cont;                         /* cont: the range's SYSTEM acquire is already in the queue */
     j->enq = j->skip = 0;
     for (uint32_t i = first; i < last; ++i) {
         if (!e->enq_bar[i]) { j->skip++; continue; }
         const Dsv41Launch *l = &P0->l[i];
-        const Dsv41EngineKernel *k = ekern(e, l);
+        const Dsv41EngineKernel *k = e->step_kern[i];
         const uint32_t g = e->grid[r][i];
         void *ka = e->kargs[r] + e->off[r][i];
         if (!k->code[gpu]) { j->skip++; continue; }
@@ -1002,17 +1038,21 @@ static void *en_worker(void *arg) {
     EnWorker *w = arg;
     EnPool *p = w->pool;
     uint32_t seen = 0;
+    if (p->spin_ns) prctl(PR_SET_TIMERSLACK, 1000ul);   /* naps of an idle server end on time (default slack 50 us) */
     for (;;) {
         uint32_t g;
         unsigned spins = 0;
+        const uint64_t until = p->spin_ns ? en_ns() + p->spin_ns : 0;
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == seen) {
             if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
             if (++spins < 100000) __builtin_ia32_pause();          /* a few ms: the gap between steps */
+            /* a device step is longer than those pauses: a nap here ends up to 100 us after the next job starts */
+            else if (until && ((spins & 255) || en_ns() < until)) __builtin_ia32_pause();
             else { const struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }   /* idle server */
         }
         seen = g;
-        if (p->job) enqueue_rank(p->e, w->rank, p->first, p->last, &p->rk[w->rank]);
-        else kargs_rank(p->e, w->rank, p->same_tmpl, &p->rk[w->rank]);
+        if (p->job) enqueue_rank(p->e, w->rank, p->first, p->last, p->cont, &p->rk[w->rank]);
+        else kargs_rank(p->e, w->rank, p->same_tmpl, p->first, p->last, p->early, &p->rk[w->rank]);
         __builtin_ia32_sfence();   /* drain this core's write-combining buffers (BAR kernargs, AQL ring) first */
         atomic_fetch_add_explicit(&p->done, 1, memory_order_release);
     }
@@ -1029,6 +1069,9 @@ int dsv41_engine_threads(Dsv41Engine *e, int on) {
         p = calloc(1, sizeof *p);
         if (!p) return -1;
         p->e = e;
+        const char *su = getenv("DSV41_WORKER_SPIN_US");   /* opt-in: 0 (default) naps after ~100000 pauses */
+        const long us = su ? atol(su) : 0;
+        p->spin_ns = us > 0 ? (uint64_t)(us < 1000000 ? us : 1000000) * 1000u : 0;
         /* pin: the caller stays on its core, workers on the next physical cores (never an SMT sibling of the
          * caller, whose spinning would slow it); off with DSV41_NO_PIN */
         const int pin = !getenv("DSV41_NO_PIN"), ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN), c0 = sched_getcpu();
@@ -1074,51 +1117,97 @@ int dsv41_engine_threads(Dsv41Engine *e, int on) {
     return 0;
 }
 
-int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t last, const char **why) {
-    static const char *sink;
-    if (!why) why = &sink;
-    if (e && e->overlap && dsv41_select1_enabled()) { *why = "select1 needs its queue barriers: the overlap mode must be off"; return -2; }
-    if (e && e->overlap && dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -2; }
-    const int rc = dsv41_engine_prepare(e, M, why);
-    if (rc) return rc;
-    const Dsv41Plan *P0 = &e->plan[0];
-    if (last > P0->n) last = P0->n;
-    if (first >= last) { *why = "empty launch range"; return -7; }
-    uint32_t unbuilt = 0, unb_max = 0;
-    uint64_t t0 = en_ns();
-    const int same_tmpl = e->tmpl_builds == e->tmpl_builds_seen;
-    if (same_tmpl) e->kdiff_steps_same++; else e->kdiff_steps_rebuilt++;
+/* fill the 4 queues with launches [first, last), one rank per thread; returns after every rank is done. No
+ * doorbell here: kfd_mgpu_kick_all reads the write pointers of all queues, so only this thread may ring, and only
+ * while no worker writes packets. */
+static void pool_enqueue(Dsv41Engine *e, uint32_t first, uint32_t last, int cont, uint32_t *enq, uint32_t *skip) {
+    EnPool *ep = e->pool;
+    ep->job = 1; ep->first = first; ep->last = last; ep->cont = cont;
+    atomic_store_explicit(&ep->done, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ep->gen, 1, memory_order_release);
+    enqueue_rank(e, 0, first, last, cont, &ep->rk[0]);
+    while (atomic_load_explicit(&ep->done, memory_order_acquire) != (uint32_t)e->n_rank - 1) __builtin_ia32_pause();
+    ep->job = 0;
+    for (int r = 0; r < e->n_rank; ++r) { *enq += ep->rk[r].enq; *skip += ep->rk[r].skip; }
+}
+
+/* kernels whose workgroups wait for each other need their queue barriers */
+static int step_guard(const Dsv41Engine *e, const char **why) {
+    if (!e || !e->overlap) return 0;
+    if (dsv41_select1_enabled()) { *why = "select1 needs its queue barriers: the overlap mode must be off"; return -1; }
+    if (dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -1; }
+    return 0;
+}
+
+/* build (and publish) the kernargs of launches [r0, r1) on every rank: ranks 1..3 on the workers, rank 0 here */
+static int step_kargs(Dsv41Engine *e, int same_tmpl, uint32_t r0, uint32_t r1, int early, uint32_t *unb_max, const char **why) {
     EnPool *pool = e->pool;
-    if (pool) {   /* ranks 1..3 on the workers, rank 0 here */
-        pool->same_tmpl = same_tmpl; pool->job = 0;
+    if (pool) {
+        pool->same_tmpl = same_tmpl; pool->job = 0; pool->first = r0; pool->last = r1; pool->early = early;
         atomic_store_explicit(&pool->done, 0, memory_order_relaxed);
         atomic_fetch_add_explicit(&pool->gen, 1, memory_order_release);
-        pool->rk[0].rc = kargs_rank(e, 0, same_tmpl, &pool->rk[0]);
+        pool->rk[0].rc = kargs_rank(e, 0, same_tmpl, r0, r1, early, &pool->rk[0]);
         while (atomic_load_explicit(&pool->done, memory_order_acquire) != (uint32_t)e->n_rank - 1) __builtin_ia32_pause();
         for (int r = 0; r < e->n_rank; ++r) rank_stats(e, &pool->rk[r]);
         for (int r = 0; r < e->n_rank; ++r) if (pool->rk[r].rc) { *why = pool->rk[r].why; return -4; }
-        for (int r = 0; r < e->n_rank; ++r) if (pool->rk[r].unbuilt > unb_max) unb_max = pool->rk[r].unbuilt;
+        for (int r = 0; r < e->n_rank; ++r) if (pool->rk[r].unbuilt > *unb_max) *unb_max = pool->rk[r].unbuilt;
     } else {
         for (int r = 0; r < e->n_rank; ++r) {
             EnRankJob j;
-            const int rr = kargs_rank(e, r, same_tmpl, &j);
+            const int rr = kargs_rank(e, r, same_tmpl, r0, r1, early, &j);
             rank_stats(e, &j);
             if (rr) { *why = j.why; return -4; }
-            if (j.unbuilt > unb_max) unb_max = j.unbuilt;
+            if (j.unbuilt > *unb_max) *unb_max = j.unbuilt;
         }
     }
-    (void)unbuilt;
-    e->ix_publish_pending = 0;
-    e->tmpl_builds_seen = e->tmpl_builds;
-    const uint64_t t1 = en_ns();
-    e->ns_kargs += t1 - t0;
-    /* every launch of the range, every rank: explicit built status, same grid on all ranks (the
-     * collectives need the same schedule everywhere), code present when it will run */
-    uint32_t per_gpu[EN_RANKS] = {0}, unb_range = 0;
+    return 0;
+}
+
+static unsigned step_lp_mask(const Dsv41Engine *e, uint32_t M) {
+    return e->lamport_mask && !(e->overlap && e->n_gpu == EN_RANKS) && e->n_gpu == EN_RANKS && !e->allow_missing &&
+        !prof_attached() && !(e->tmpl.flags & (PL_SEED_HEAD | PL_MID_PREFILL)) && M <= PL_MAX_M ? e->lamport_mask : 0;
+}
+/* a full step: stage the results after every launch of the queue */
+static uint32_t enqueue_readback(Dsv41Engine *e) {
+    if (!e->rb_stage[0]) return 0;
+    for (int r = 0; r < e->n_rank; ++r) {
+        const int gpu = dsv41_engine_gpu(e, r);
+        kfd_mgpu_enqueue(gpu, e->rb_code[gpu], e->rb_args[r], e->rb_nseg * 256, 256, 0);
+    }
+    return (uint32_t)e->n_rank;
+}
+
+/* e->enq_bar of [first, last) for enqueue_rank; the first packet of the range always has a barrier */
+static uint32_t step_bars(Dsv41Engine *e, uint32_t first, uint32_t last, int overlap, unsigned lp_mask,
+                          uint8_t hz_rd[B_COUNT], uint8_t hz_wr[B_COUNT]) {
+    const Dsv41Plan *P0 = e->step_plan;
+    uint32_t bars = 0;
+    int any = 0;
     for (uint32_t i = first; i < last; ++i) {
         const Dsv41Launch *l = &P0->l[i];
-        int built = 1;
-        for (int r = 0; r < e->n_rank; ++r) built &= dsv41_kargs_built(&e->bind[r], l->kernel);
+        if (!e->grid[0][i] || !e->step_kern[i]->code[0]) { e->enq_bar[i] = 0; continue; }
+        const int lp = lp_mask && any && en_lp_at(P0, e->grid[0], i, first, lp_mask);
+        const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || !any);
+        e->enq_bar[i] = bar ? 1 : lp ? 3 : 2;
+        bars += bar; any = 1;
+    }
+    return bars;
+}
+
+static int step_check(Dsv41Engine *e, uint32_t first, uint32_t last, uint32_t per_gpu[EN_RANKS], const char **why) {
+    const Dsv41Plan *P0 = e->step_plan;
+    /* every launch of the range, every rank: explicit built status, same grid on all ranks (the
+     * collectives need the same schedule everywhere), code present when it will run */
+    uint32_t unb_range = 0;
+    uint8_t kbuilt[K_COUNT];                     /* the answer depends on the kernel id and the binds only */
+    for (int k = 0; k < K_COUNT; ++k) {
+        kbuilt[k] = 1;
+        for (int r = 0; r < e->n_rank; ++r) kbuilt[k] &= dsv41_kargs_built(&e->bind[r], k) != 0;
+    }
+    for (uint32_t i = first; i < last; ++i) {
+        const Dsv41Launch *l = &P0->l[i];
+        const Dsv41EngineKernel *ek = e->step_kern[i] = ekern(e, l);
+        const int built = kbuilt[l->kernel];
         unb_range += !built;
         e->select1_launches += l->kernel == K_SELECT1;
         for (int r = 0; r < e->n_rank; ++r) {
@@ -1127,7 +1216,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
             /* only CSA2 may skip for a step; index_step drops zero-work groups, so any other built
              * launch with grid 0 means a binder was left unset */
             if (built && !e->grid[r][i] && l->kernel != K_CSA2) { *why = "built launch with grid 0"; return -12; }
-            if (built && e->grid[r][i] && !ekern(e, l)->code[g] && !e->allow_missing) {
+            if (built && e->grid[r][i] && !ek->code[g] && !e->allow_missing) {
                 *why = dsv41_launch_gu_bn96(l) ? "MoE GU BN96 launch without k_dsv41_moe_gu_m16_bn96_k8.bin"
                      : dsv41_launch_gu_mid(l) ? "MoE GU mid launch without k_dsv41_moe_gu_w4a8_mid_tile.bin"
                      : dsv41_launch_seam_wide(l) ? "seam launch without its _tg8w_push / _tg16w_push blob"
@@ -1140,10 +1229,35 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
                      : dsv41_launch_big(l) ? "big step without the _big blob" : "active launch without a loaded blob";
                 return -9;
             }
-            per_gpu[g] += e->grid[r][i] && ekern(e, l)->code[g];
+            per_gpu[g] += e->grid[r][i] && ek->code[g];
         }
     }
     if (unb_range && !e->allow_missing) { *why = "launches without a kernarg builder"; return -6; }
+    return 0;
+}
+
+int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t last, const char **why) {
+    static const char *sink;
+    if (!why) why = &sink;
+    if (step_guard(e, why)) return -2;
+    const int rc = dsv41_engine_prepare(e, M, why);
+    if (rc) return rc;
+    const Dsv41Plan *P0 = &e->plan[0];
+    if (last > P0->n) last = P0->n;
+    if (first >= last) { *why = "empty launch range"; return -7; }
+    uint32_t unb_max = 0;
+    uint64_t t0 = en_ns();
+    const int same_tmpl = e->tmpl_builds == e->tmpl_builds_seen;
+    if (same_tmpl) e->kdiff_steps_same++; else e->kdiff_steps_rebuilt++;
+    if (step_kargs(e, same_tmpl, 0, PL_MAX_LAUNCH, 0, &unb_max, why)) return -4;
+    e->ix_publish_pending = 0;
+    e->tmpl_builds_seen = e->tmpl_builds;
+    const uint64_t t1 = en_ns();
+    e->ns_kargs += t1 - t0;
+    uint32_t per_gpu[EN_RANKS] = {0};
+    e->step_plan = P0;
+    const int crc = step_check(e, first, last, per_gpu, why);
+    if (crc) return crc;
     for (int g = 0; g < e->n_gpu; ++g)
         if (per_gpu[g] + (e->pre_step ? EN_PRE_PKTS : 0) + (e->rb_stage[0] ? EN_RANKS : 0) > EN_RING_PKTS / 2) { *why = "step does not fit half the AQL ring"; return -5; }
     /* plan order on every queue; one queue per GPU, so a seam spinning on its inbox never blocks a
@@ -1156,35 +1270,25 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
     uint8_t hz_rd[B_COUNT] = {0}, hz_wr[B_COUNT] = {0};
     EnPool *ep = e->pool;
     static int ktime_on = -1; if (ktime_on < 0) { const char *c = getenv("DSV41_KTIME"); ktime_on = c && atoi(c) > 0; }
-    const unsigned lp_mask = e->lamport_mask && !overlap && e->n_gpu == EN_RANKS &&
-        !e->allow_missing && !ktime_on && !prof_attached() &&
-        !(P0->flags & (PL_SEED_HEAD | PL_MID_PREFILL)) && M <= PL_MAX_M ? e->lamport_mask : 0;
+    const unsigned lp_mask = ktime_on ? 0 : step_lp_mask(e, M);
+    static int early_kick = -1;
+    if (early_kick < 0) { const char *c = getenv("DSV41_EARLY_KICK"); early_kick = c ? atoi(c) : 0; if (early_kick < 0) early_kick = 0; }
     if (ep && e->par_enqueue && e->n_gpu == EN_RANKS && !prof_attached() && !ktime_on) {
         /* decide barriers once (same schedule on every rank, checked above), then fill the 4 queues */
-        int any = 0;
-        for (uint32_t i = first; i < last; ++i) {
-            const Dsv41Launch *l = &P0->l[i];
-            if (!e->grid[0][i] || !ekern(e, l)->code[0]) { e->enq_bar[i] = 0; continue; }
-            const int lp = lp_mask && any && en_lp_at(P0, e->grid[0], i, first, lp_mask);
-            const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || !any);
-            e->enq_bar[i] = bar ? 1 : lp ? 3 : 2;
-            bars += bar; any = 1;
+        bars = step_bars(e, first, last, overlap, lp_mask, hz_rd, hz_wr);
+        uint32_t at = first;
+        if (early_kick && (uint32_t)early_kick < last - first) {   /* same rule as the serial loop below */
+            pool_enqueue(e, first, first + (uint32_t)early_kick, 0, &enq, &skip);
+            if (enq) { kfd_mgpu_kick_all(); e->early_kicks++; }
+            at = first + (uint32_t)early_kick;
         }
-        ep->job = 1; ep->first = first; ep->last = last;
-        atomic_store_explicit(&ep->done, 0, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ep->gen, 1, memory_order_release);
-        enqueue_rank(e, 0, first, last, &ep->rk[0]);
-        while (atomic_load_explicit(&ep->done, memory_order_acquire) != (uint32_t)e->n_rank - 1) __builtin_ia32_pause();
-        ep->job = 0;
-        for (int r = 0; r < e->n_rank; ++r) { enq += ep->rk[r].enq; skip += ep->rk[r].skip; }
+        pool_enqueue(e, at, last, enq != 0, &enq, &skip);
         first = last;   /* done: skip the serial loop */
     }
     /* DSV41_EARLY_KICK=N (off by default, GPU A/B first): ring the doorbells once after the first N launches
      * of the range, so the GPUs start while this thread writes the remaining packets. Safe: every kernarg of
      * the step is in device memory before the first packet, headers are release-stored last, and
      * kfd_mgpu_kick_all only publishes packets written since the last kick. */
-    static int early_kick = -1;
-    if (early_kick < 0) { const char *c = getenv("DSV41_EARLY_KICK"); early_kick = c ? atoi(c) : 0; if (early_kick < 0) early_kick = 0; }
     const uint32_t kick_at = (early_kick && !ktime_on) ? first + (uint32_t)early_kick : UINT32_MAX;
     /* DSV41_KTIME_M / DSV41_KTIME_NTH: profile the NTH step (default 5) whose first launch has M rows
      * (default 96); every range of that step is timed, as before */
@@ -1206,7 +1310,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         uint64_t kt_t0 = do_kt ? en_ns() : 0;
         if (i == kick_at) { kfd_mgpu_kick_all(); e->early_kicks++; }
         const Dsv41Launch *l = &P0->l[i];
-        const Dsv41EngineKernel *k = ekern(e, l);
+        const Dsv41EngineKernel *k = e->step_kern[i];
         if (!e->grid[0][i] || !k->code[0]) { skip += e->n_rank; continue; }   /* same on all ranks (checked) */
         const int lp = lp_mask && !first_pkt[0] && en_lp_at(P0, e->grid[0], i, first, lp_mask);
         const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || first_pkt[0]);
@@ -1263,17 +1367,86 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         fflush(stderr);
     }
     e->last_barriers = bars;
-    if (e->rb_stage[0] && last == P0->n)   /* full step: stage the results after every launch of the queue */
-        for (int r = 0; r < e->n_rank; ++r) {
-            const int gpu = dsv41_engine_gpu(e, r);
-            kfd_mgpu_enqueue(gpu, e->rb_code[gpu], e->rb_args[r], e->rb_nseg * 256, 256, 0);
-            ++enq;
-        }
+    if (last == P0->n) enq += enqueue_readback(e);
     kfd_mgpu_kick_all();   /* doorbells; the caller syncs before the next step (one step in flight) */
     e->ns_enqueue += en_ns() - t1;
     e->last_enqueued = enq;
     e->last_skipped = skip;
     e->last_unbuilt = unb_max;
+    return 0;
+}
+
+/* DSV41_SPLIT_LAYER=1|2 (opt-in): start the GPUs before the step is fully built.
+ *   part A: launches before layer N. Built from the template, enqueued on all queues, doorbell.
+ *   part B: the rest. Index plan, index publish, kernargs, enqueue, doorbell, while the GPUs run part A.
+ * Why this is safe:
+ * - No launch before layer 2 reads an index plan, tile, CSA2 table or index binding, so N <= 2 and part A needs none
+ *   of what part B writes. Part B checks that the final plan starts with the template's part A launches.
+ * - Part A ends at a layer boundary and is on all 4 queues before the first doorbell, so every push a part A seam
+ *   polls for is already queued on its peer. Part B starts with a barrier, never with an overlapped launch.
+ * - Part B writes only kernarg lines from its own first block on, and index buffers that part A does not read. Its
+ *   first packet on every queue has a SYSTEM acquire, so the GPU sees them.
+ * - An error after the first doorbell leaves pushes that nothing consumes. The queues are drained once and every
+ *   later step is refused; the server stops on any step error already. */
+static int step_split(Dsv41Engine *e, uint32_t M, const char **why) {
+    static int ktime_on = -1; if (ktime_on < 0) { const char *c = getenv("DSV41_KTIME"); ktime_on = c && atoi(c) > 0; }
+    const uint64_t t_in = en_ns();
+    if (step_guard(e, why)) return -2;
+    int rc = prepare_template(e, M, why);
+    if (rc) return rc;
+    uint32_t s = 0;
+    while (s < e->tmpl.n && !(e->tmpl.l[s].layer >= e->split_layer && e->tmpl.l[s].layer < PL_LAYERS)) ++s;
+    if (!e->pool || !e->par_enqueue || e->n_gpu != EN_RANKS || prof_attached() || ktime_on || !s || s >= e->tmpl.n) {
+        e->split_fallback++;
+        return dsv41_engine_step_range(e, M, 0, PL_MAX_LAUNCH, why);
+    }
+    _Static_assert(PL_MAX_LAUNCH + EN_PRE_PKTS + 1 <= EN_RING_PKTS / 2, "a whole step fits half the ring");
+    const int same_tmpl = e->tmpl_builds == e->tmpl_builds_seen, overlap = e->overlap;
+    const unsigned lp_mask = step_lp_mask(e, M);
+    if (same_tmpl) e->kdiff_steps_same++; else e->kdiff_steps_rebuilt++;
+    uint32_t unb_max = 0, enq = 0, skip = 0, per_gpu[EN_RANKS] = {0};
+    uint8_t hz_rd[B_COUNT] = {0}, hz_wr[B_COUNT] = {0};
+    /* part A */
+    uint64_t t0 = en_ns(), t1;
+    e->step_plan = &e->tmpl;
+    rc = step_kargs(e, same_tmpl, 0, s, 1, &unb_max, why);
+    if (!rc) rc = step_check(e, 0, s, per_gpu, why);
+    if (rc) {   /* nothing is queued: a retry is fine, but some device lines are newer than the shadows */
+        if (EN_SPLIT_MUT != 3) for (int r = 0; r < e->n_rank; ++r) e->kshadow_used[r] = 0;
+        return rc;
+    }
+    t1 = en_ns(); e->ns_kargs += t1 - t0; t0 = t1;
+    if (e->pre_step) e->pre_step(e->pre_step_ctx);
+    uint32_t bars = step_bars(e, 0, s, overlap, lp_mask, hz_rd, hz_wr);
+    pool_enqueue(e, 0, s, 0, &enq, &skip);
+    kfd_mgpu_kick_all();
+    e->split_steps++;
+    e->last_split_at = s;
+    t1 = en_ns(); e->ns_enqueue += t1 - t0; e->ns_split_a += t1 - t_in;
+    /* part B */
+    rc = prepare_index(e, why);
+    const Dsv41Plan *P0 = &e->plan[0];
+    if (!rc && (P0->n <= s || memcmp(P0->l, e->tmpl.l, s * sizeof P0->l[0]))) { *why = "the index plan changed part A"; rc = -8; }
+    t0 = en_ns();
+    if (!rc) rc = step_kargs(e, same_tmpl, s, PL_MAX_LAUNCH, 0, &unb_max, why);
+    e->step_plan = P0;
+    if (!rc) rc = step_check(e, s, P0->n, per_gpu, why);
+    if (rc) {
+        for (int r = 0; r < e->n_rank; ++r) e->kshadow_used[r] = 0;
+        if (EN_SPLIT_MUT != 5) e->split_dead = 1;
+        if (kfd_mgpu_sync_all() < 0) *why = "split step error, then the drain timed out";
+        return rc;
+    }
+    e->ix_publish_pending = 0;
+    e->tmpl_builds_seen = e->tmpl_builds;
+    t1 = en_ns(); e->ns_kargs += t1 - t0; t0 = t1;
+    memset(hz_rd, 0, sizeof hz_rd); memset(hz_wr, 0, sizeof hz_wr);   /* part B starts with a barrier */
+    bars += step_bars(e, s, P0->n, overlap, lp_mask, hz_rd, hz_wr);
+    pool_enqueue(e, s, P0->n, EN_SPLIT_MUT == 2, &enq, &skip);
+    enq += enqueue_readback(e);
+    kfd_mgpu_kick_all();
+    e->ns_enqueue += en_ns() - t0;
+    e->last_barriers = bars; e->last_enqueued = enq; e->last_skipped = skip; e->last_unbuilt = unb_max;
     return 0;
 }
 

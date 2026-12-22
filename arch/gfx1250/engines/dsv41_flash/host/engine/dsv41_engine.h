@@ -95,6 +95,8 @@ typedef struct {
     void      *rb_args[EN_RANKS];            /* per rank Dsv41SegCopyArgs (kernarg, PUBLIC VRAM) */
     uint32_t   rb_nseg;
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
+    const Dsv41EngineKernel *step_kern[PL_MAX_LAUNCH];   /* this step's code per launch: looked up once in the checks */
+    const Dsv41Plan *step_plan;              /* plan of the launches being checked and enqueued (split part A: tmpl) */
     int        par_enqueue;                  /* with pool and 4 GPUs: each worker fills its GPU's queue (profiler off) */
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier, 3 Lamport */
     unsigned   lamport_mask;                 /* DSV41_LAMPORT_OVERLAP, zero disables pair matching */
@@ -110,6 +112,10 @@ typedef struct {
     Dsv41EngineKernel kern_tg2[K_COUNT];   /* seam 2-token-group variants (dsv41_launch_tg2) */
     Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
     Dsv41EngineKernel router_kt64, router_kt128, router_fast_private;
+    uint32_t          split_layer;             /* DSV41_SPLIT_LAYER: 0 off, else part A = the launches before this layer */
+    uint32_t          last_split_at;           /* first launch of part B of the last step, UINT32_MAX when not split */
+    int               split_dead;              /* an error after the part A doorbell: drained, every later step refused */
+    uint64_t          split_steps, split_fallback, ns_split_a;   /* ns_split_a: engine entry to the part A doorbell */
     Dsv41EngineKernel kern_tg8w, kern_tg16w;   /* K_HC_SEAM without the other call shapes (dsv41_launch_seam_wide, push only) */
     Dsv41EngineKernel kern_tg4c[K_COUNT];  /* seam 4-token-cluster variants (dsv41_launch_tg4c, push only) */
     Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only) */

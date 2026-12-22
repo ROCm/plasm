@@ -512,6 +512,13 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
 
 int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
                       uint32_t *off, uint32_t *grid, uint32_t *unbuilt, const char **why) {
+    return dsv41_kargs_build_range(p, a, b, out, cap, off, grid, 0, PL_MAX_LAUNCH, unbuilt, why);
+}
+
+/* launches [r0, r1) only (the split step builds a step in two parts). Offsets are laid out for every launch, so
+ * the blocks sit where a full build puts them; blocks and grids outside the range are left as they are. */
+int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
+                            uint32_t *off, uint32_t *grid, uint32_t r0, uint32_t r1, uint32_t *unbuilt, const char **why) {
     uint64_t o = 0;
     uint32_t nb = 0;
     if (!why || !p || !a || !b || !out || !off) return -1;
@@ -532,10 +539,11 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         const uint32_t ks = dsv41_kernels[l->kernel].karg_size, n = al(ks ? ks : 1);
         if (o + n > cap || o + n > 0xFFFFFFFFull) { *why = "kernarg buffer too small"; return -1; }
         uint8_t *dst = out + o;
-        zfill(dst, n);
         off[i] = (uint32_t)o;
         uint32_t g = l->grid_wgs;
         o += n;
+        if (i < r0 || i >= r1) continue;
+        zfill(dst, n);
         if (l->wt >= W_COUNT || l->wl > (decode ? 43 : PL_LAYERS) || l->layer > (decode ? 43 : PL_LAYERS) || l->wl != l->layer) { *why = "bad weight id"; return -1; }
         if (l->wt != W_NONE && !b->w) { *why = "no weight table"; return -1; }
         const B c = {a, b, l, draft};

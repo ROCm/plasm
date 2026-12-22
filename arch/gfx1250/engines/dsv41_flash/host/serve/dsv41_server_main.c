@@ -15,6 +15,7 @@
  */
 #define _GNU_SOURCE
 #include <signal.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,6 +145,14 @@ static int wait_device(void *ctx, Dsv41Engine *en, Dsv41EngineText *xt) {
     /* no device: a deterministic model (token at position P = 7 P + 3 + 1009 f mod vocab, f = the request's
      * first prompt token), drafts always right after the anchor; every rank the same, no exchange errors */
     const Dsv41TextBatch *t = &xt->t;
+    static long dry_us = -1;   /* DSV41_DRY_STEP_US: hold the wait like a device step (host timing tests) */
+    if (dry_us < 0) { const char *c = getenv("DSV41_DRY_STEP_US"); dry_us = c ? atol(c) : 0; }
+    if (dry_us > 0) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        do { __builtin_ia32_pause(); clock_gettime(CLOCK_MONOTONIC, &b); }
+        while ((b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000 < dry_us);
+    }
     dry_copies();
     fake_n = 0; ran = 0;   /* the fake queue log is per step here (it aborts when full) */
     if (en->last_skipped > dry_skipped_max) dry_skipped_max = en->last_skipped;
@@ -1083,6 +1092,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: engine us per step: plan %.1f, template check %.1f, index %.1f, kargs %.1f, enqueue %.1f\n",
                 e.ns_plan / 1e3 / sv.steps, e.ns_tcheck / 1e3 / sv.steps, e.ns_index / 1e3 / sv.steps,
                 e.ns_kargs / 1e3 / sv.steps, e.ns_enqueue / 1e3 / sv.steps);
+    if (e.split_steps || e.split_fallback)
+        fprintf(stderr, "server: split step: %llu split, %llu plain, %.1f us engine time before the first doorbell\n",
+                (unsigned long long)e.split_steps, (unsigned long long)e.split_fallback, e.split_steps ? e.ns_split_a / 1e3 / e.split_steps : 0.0);
     if (e.tcache && e.tcache->steps)
         fprintf(stderr, "server: index tile cache: %.1f tiles rebuilt per step (%llu steps, %llu same-slot runs packed)\n",
                 (double)e.tcache->built / e.tcache->steps, (unsigned long long)e.tcache->steps,

@@ -4,7 +4,7 @@
 B="$1"; LUT="$2"; M=/mnt/data/models/DeepSeek-V4.1-Flash; fail=0
 for mode in "23" "31 --synthetic-al 3.51" "55" "55 --big-prefill 1024" "55 --big-prefill 512 --big-prefill-mixed 128" "39 --plain-decode 1" "39 --plain-decode 1 --big-prefill 512" \
             "STAGE:55" "STAGE:55 --big-prefill 1024" "STAGE:39 --plain-decode 1 --big-prefill 512" \
-            "31 --conf-sched 1 --conf-lone 0 --readback 1 --conf-log conf_dry.log" "TCACHE:55 --big-prefill 1024" "LONE:31 --conf-sched 1" "SEL1:63" "SEL1:63 --big-prefill 1024"; do
+            "31 --conf-sched 1 --conf-lone 0 --readback 1 --conf-log conf_dry.log" "TCACHE:55 --big-prefill 1024" "LONE:31 --conf-sched 1" "SEL1:63" "SEL1:63 --big-prefill 1024" "SPLIT:63 --host-threads 1 --par-enqueue 1"; do
     lone=0   # LONE: one stream alone under the confidence schedule; its verifies keep the full width
     case "$mode" in LONE:*) lone=1; mode=${mode#LONE:};; esac
     envs=""   # STAGE: staged index publish, checked against the direct expansion every step
@@ -12,8 +12,10 @@ for mode in "23" "31 --synthetic-al 3.51" "55" "55 --big-prefill 1024" "55 --big
     # TCACHE: per-slot index tile cache; the check also compares every cached tile list with a fresh build
     case "$mode" in TCACHE:*) envs="DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1"; mode=${mode#TCACHE:};; esac
     # SEL1: one long stream (above 16384 keys: block candidates) with the single-launch index selection
-    ctx=4096; sel1=0
-    case "$mode" in SEL1:*) sel1=1; ctx=20480; envs="DSV41_SELECT1=1 DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1 DSV41_LOCAL_PIDS=1 DSV41_MOE_GU_SH_K4=1"; mode=${mode#SEL1:};; esac
+    # SPLIT: the same with the split step (part A on the queues before the index plan) and awake workers
+    ctx=4096; sel1=0; split=""
+    case "$mode" in SPLIT:*) split="DSV41_SPLIT_LAYER=2 DSV41_WORKER_SPIN_US=500"; mode=SEL1:${mode#SPLIT:};; esac
+    case "$mode" in SEL1:*) sel1=1; ctx=20480; envs="DSV41_SELECT1=1 DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1 DSV41_LOCAL_PIDS=1 DSV41_MOE_GU_SH_K4=1 $split"; mode=${mode#SEL1:};; esac
     set -- $mode; PORT=$((18500 + $1 + ${#mode} + ${#envs})); LOG=$(mktemp)
     env $envs ./dsv41_server_dry --model $M --lut "$LUT" --blobs "$B" --ctx $ctx --max-reqs 4 --port $PORT --flags $mode > $LOG 2>&1 &
     PID=$!

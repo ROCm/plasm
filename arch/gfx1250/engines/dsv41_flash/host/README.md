@@ -84,6 +84,10 @@ Opt-in environment variables:
   Build both with `make blobs`. A missing or mismatched packed image fails engine initialization
   when enabled. Update its byte count and FNV-1a in `engine/dsv41_engine.c` after a reviewed rebuild.
   The separate 512-thread wide build is unchanged.
+- `DSV41_SPLIT_LAYER=1|2` starts the GPUs with the launches before that layer, then builds and enqueues the
+  rest while they run. Needs `--host-threads 1 --par-enqueue 1`; other steps run as before. An error after the
+  first doorbell drains the queues and stops the engine. `DSV41_WORKER_SPIN_US=N` keeps the worker threads awake
+  for N us after a job.
 - `DSV41_SELECT1=1` runs the two or three selection rounds of an index layer as one launch of up to
   252 workgroups, for steps of up to 7 rows where every row needs a selection of at most 262,144 scores.
   Other steps keep the separate rounds. Work groups wait for each other, so the queue barriers must be on

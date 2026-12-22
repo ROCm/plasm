@@ -101,6 +101,9 @@ uint64_t dsv41_kargs_bytes(const Dsv41Plan *p);
 int dsv41_kargs_built(const Dsv41Bind *b, int kernel);
 int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
                       uint32_t *off, uint32_t *grid, uint32_t *unbuilt, const char **why);
+/* the same for launches [r0, r1) only: offsets for all launches, blocks / grids / unbuilt count for the range */
+int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
+                            uint32_t *off, uint32_t *grid, uint32_t r0, uint32_t r1, uint32_t *unbuilt, const char **why);
 
 /* address helpers (also used by the tests) */
 uint64_t dsv41_buf_va(const Dsv41Arena *a, const Dsv41Bind *b, int rank, int buf);
