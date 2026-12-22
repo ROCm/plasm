@@ -1994,7 +1994,7 @@ dflash_draft_block:
     test rax,rax
     js fatal_sync
 
-    ; 8. CPU 15-step greedy selector walk (~6 us) -> df_draft_ids[0..14]
+    ; 8. CPU 15-step greedy selector walk -> df_draft_ids[0..14]
     mov edi,r12d
     mov rbx,[g_arena]
     lea rsi,[rbx + ARENA_DF_CAND]
@@ -2649,8 +2649,7 @@ run_cb_server:
     ; Fast-path: if DFlash-2 is enabled AND 1 <= cb_active <= 3 AND NO slot is in
     ; SLOT_PREFILL (preserving Prefill-First), run round-robin 16-token DFlash-2
     ; speculative decode on the next eligible SLOT_DECODE slot
-    ; This keeps N=1,2,3 at ~50 tok/s aggregate (~50/25/17 tok/s/req on Halo-1),
-    ; then seamlessly switches to parallel WMMA decode at N=4..16 (49..191 tok/s)
+    ; N=4..16 takes the parallel WMMA decode path (.normal_batch)
     cmp dword [g_df_enabled],0
     je .normal_batch
     cmp dword [cb_active],3

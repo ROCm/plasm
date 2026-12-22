@@ -1279,7 +1279,7 @@ df_draft_b8:
     test rax,rax
     js .dr_err
 
-    ; 5. CPU CandidateSelector Greedy Bigram Walk (SSE2, < 20 us)
+    ; 5. CPU CandidateSelector Greedy Bigram Walk (SSE2)
     mov r8,[g_df_codebooks]
     mov r9,r8
     add r9,DF_CB_STRIDE_BYTES
