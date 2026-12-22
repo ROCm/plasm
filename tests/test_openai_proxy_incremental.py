@@ -1,4 +1,8 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Portable CPU unit tests for IncrementalPrefixCache and fast JSON helpers in serving/openai_proxy.py."""
+
 from __future__ import annotations
 
 import concurrent.futures
@@ -11,7 +15,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "serving"))
-import openai_proxy as op  # noqa: E402
+import openai_proxy as op
 
 
 def _make_word_encoder():

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Unit tests for ci/check_comment_slop.py: python3 -m unittest discover -s ci -p 'test_*.py'"""
 
 import io
@@ -147,6 +150,17 @@ class Shape(unittest.TestCase):
         text = "; prefetch superblock headers into scalar registers group"
         diff = "".join(diff_of(f"a/k{i}.asm", [text], start=10 * i + 1) for i in range(3))
         self.assertEqual(len(slop.find_duplicates(slop.collect(diff)[0])), 1)
+
+    def test_license_header_is_not_a_repeated_explanation(self):
+        header = [
+            "# Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "# SPDX-License-Identifier: MIT",
+            "# prefetch superblock headers into scalar registers group",
+        ]
+        diff = "".join(diff_of(f"tools/g{i}.py", header, start=1) for i in range(5))
+        blocks, _ = slop.collect(diff)
+        self.assertEqual(len(blocks), 5)  # only the third line of each file is a comment block
+        self.assertEqual(len(slop.find_duplicates(blocks)), 1)  # which still repeats
 
     def test_arch_ports_are_one_site(self):
         text = "; prefetch superblock headers into scalar registers group"
