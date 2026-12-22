@@ -1567,6 +1567,7 @@ HS_FN hs_seal
     mov qword [rbx+HSX_EPOCH_SEQ],1
     lea rax,[rbx+HSX_TBL_B]
     mov [rbx+HSX_SPARE],rax
+    mov dword [rbx+HSX_SPARE_DIFF],HS_SPARE_UNSYNCED    ; the spare was never a table
     mov dword [rbx+HSX_STATE],HS_ST_LIVE
     lea rax,[rbx+HSX_TBL_A]
     sfence
@@ -1802,8 +1803,8 @@ HS_FN hs_commit
 
     ; 0. no dispatch is between its load of HSX_ACTIVE and the ring, and none starts
     HS_CTL_ENTER
-    ; 1. host writes to code memory are with the GPU (hs_stage flushed and read back already)
-    HS_BCALL HSB_FLUSH_WRITES
+    ; 1. host writes to code memory are with the GPU: hs_stage and hs_golden flushed what they
+    ;    wrote, before they read it back, and nothing else writes code memory
     ; 2. prove idle  3. drop host caches  4. system-scope cache invalidate, in effect for the next dispatch
     HS_BCALL HSB_DRAIN
     test rax,rax
@@ -1816,11 +1817,25 @@ HS_FN hs_commit
     js .leave
     call hs_promote_draining    ; the queue was proved idle: earlier rollbacks are settled too
 
-    ; 5. next epoch: the published table with this slot's record replaced
+    ; 5. next epoch: the published table with this slot's record replaced. The spare is the
+    ;    table that was published before this one, so it lacks one record (HSX_SPARE_DIFF: the
+    ;    slot the last commit changed); only behind hs_seal and hs_rollback_all, or the commit
+    ;    that follows one, is it copied as a whole. Its header is written either way.
     mov rdi,[rbx+HSX_SPARE]
     mov rsi,[rbx+HSX_ACTIVE]
+    mov eax,[rbx+HSX_SPARE_DIFF]
+    cmp eax,HS_SPARE_UNSYNCED
+    jne .one_record
     mov ecx,HST_BYTES / 8
     rep movsq
+    jmp .synced
+.one_record:
+    shl rax,HSE_SHIFT
+    lea rsi,[rsi+HST_ENTRIES+rax]
+    lea rdi,[rdi+HST_ENTRIES+rax]
+    mov ecx,HSE_BYTES / 8
+    rep movsq
+.synced:
     mov rdi,[rbx+HSX_SPARE]
     mov rax,[rbx+HSX_EPOCH_SEQ]
     inc rax
@@ -1833,6 +1848,7 @@ HS_FN hs_commit
     mov rsi,r14
     mov ecx,HSE_BYTES / 8
     rep movsq
+    mov [rbx+HSX_SPARE_DIFF],r12d       ; from here on the spare differs from the published table in this slot
 
     ; 6. baked streams are derived from an epoch: re-record them, never patch them
     mov r11,[rbx+HSX_BACKEND]
@@ -1852,27 +1868,35 @@ HS_FN hs_commit
     ; 7. the swap: one atomic 64-bit store
     mov rax,[rbx+HSX_SPARE]
     sfence
-    xchg [rbx+HSX_ACTIVE],rax
+    xchg [rbx+HSX_ACTIVE],rax           ; rax = the table that was published until now
     inc qword [rbx+HSX_EPOCH_SEQ]
-    ; the next commit builds in the buffer that is not published
-    lea rax,[rbx+HSX_TBL_A]
-    lea rcx,[rbx+HSX_TBL_B]
-    cmp [rbx+HSX_ACTIVE],rax
-    cmove rax,rcx
-    mov [rbx+HSX_SPARE],rax
+    ; the next commit builds in the buffer that is not published. When that is the table that
+    ; was published until now, it differs from the new one in this slot (HSX_SPARE_DIFF, set
+    ; above). When the golden table was published (hs_rollback_all), it is an older epoch.
+    lea rcx,[rbx+HSX_TBL_A]
+    lea rdx,[rbx+HSX_TBL_B]
+    cmp [rbx+HSX_ACTIVE],rcx
+    cmove rcx,rdx
+    mov [rbx+HSX_SPARE],rcx
+    cmp rcx,rax
+    je .spare_known
+    mov dword [rbx+HSX_SPARE_DIFF],HS_SPARE_UNSYNCED
+.spare_known:
 
     ; control-plane bookkeeping. The outgoing image was drained with admission closed and no
     ; dispatch can load its epoch again: it is retired, and releasable.
     mov eax,[r15+HSR_ACTIVE_CELL]
     cmp eax,HS_CELL_GOLDEN
-    je .old_done
+    je .old_golden
     shl rax,HSC_SHIFT
     mov dword [rbx+HSX_CELLS+rax+HSC_STATE],HSC_RETIRED
-.old_done:
+    dec dword [rbx+HSX_EVOLVED]
+.old_golden:
     mov eax,[rsp]
     mov [r15+HSR_ACTIVE_CELL],eax
     cmp eax,HS_CELL_GOLDEN
     je .is_rollback
+    inc dword [rbx+HSX_EVOLVED]
     shl rax,HSC_SHIFT
     mov dword [rbx+HSX_CELLS+rax+HSC_STATE],HSC_ACTIVE
     inc dword [r15+HSR_COMMITS]
@@ -1957,8 +1981,14 @@ HS_FN hs_rollback_all
     HS_TSC rcx
     sub rcx,rbp
     mov [rbx+HSX_LAST_SWAP_TSC],rcx
+    ; neither epoch buffer is a copy of the golden table: the next commit copies it whole
+    mov dword [rbx+HSX_SPARE_DIFF],HS_SPARE_UNSYNCED
 
     ; every evolved image is unpublished. Packets queued before the store may still run it.
+    ; (HSX_EVOLVED slots have one: the walk over the registry ends with the last of them.)
+    mov r8d,[rbx+HSX_EVOLVED]
+    test r8d,r8d
+    jz .unpublished
     mov ecx,[rbx+HSX_NSLOTS]
     lea rdx,[rbx+HSX_REG]
 .slot:
@@ -1972,10 +2002,14 @@ HS_FN hs_rollback_all
     inc dword [rbx+HSX_DRAINING]
     mov dword [rdx+HSR_ACTIVE_CELL],HS_CELL_GOLDEN
     inc dword [rdx+HSR_ROLLBACKS]
+    dec r8d
+    jz .unpublished
 .next:
     add rdx,HSR_BYTES
     dec ecx
     jnz .slot
+.unpublished:
+    mov dword [rbx+HSX_EVOLVED],0
     inc qword [rbx+HSX_STAT_ROLLBACKS]
 
     HS_BCALL HSB_INVALIDATE
@@ -2027,8 +2061,7 @@ HS_FN hs_quiesce
     cmp dword [rbx+HSX_STATE],HS_ST_LIVE
     jne .out
     HS_CTL_ENTER
-    HS_BCALL HSB_FLUSH_WRITES
-    HS_BCALL HSB_DRAIN
+    HS_BCALL HSB_DRAIN          ; (no code memory was written since the last flush: see hs_commit)
     test rax,rax
     mov rax,HS_E_DRAIN
     js .leave

@@ -4,7 +4,8 @@
 ; Pure x86-64 NASM, zero libc. Plugs the gfx1201 direct-PM4 runtime (kfd.asm) into
 ; hotswap/hotswap_core.asm:
 ;
-;   flush writes   sfence + HDP flush (kfd_hdp_flush; a no-op for system memory)
+;   flush writes   sfence, and for code in VRAM the HDP flush (kfd_hdp_flush). Code in system
+;                  memory does not pass the host data path: nothing else to do
 ;   drain          kfd_drain: RELEASE_MEM fence behind everything queued, unless a fence that
 ;                  arrived already covers everything written (then there is nothing to wait for)
 ;   sync           kfd_sync for the dispatch side, which also ends a batch that lost a dispatch
@@ -59,6 +60,8 @@ extern kfd_pgm_cache_reset
 extern kfd_cache_flush_next
 extern hs_init
 
+%define KFD_HS_BCTX_HDP     1               ; backend context: host writes to the code regions pass the HDP
+
 section .text
 global kfd_hs_backend
 global kfd_hs_open
@@ -81,9 +84,13 @@ kfd_hs_backend:
 ; Every operation is entered by a call from the core (rsp + 8 aligned to 16 bytes). Most leave by a
 ; jump, so the runtime routine is entered in the same state: no misaligned nested call. Sync and
 ; enqueue make calls of their own and keep the stack aligned for them.
+; rdi = backend context: KFD_HS_BCTX_HDP when the code regions of this context are in VRAM. Writes to
+; system memory need no HDP flush, and the flush is a register write of 0.17 us.
 kfd_hs_flush_writes:
     sfence
-    jmp kfd_hdp_flush
+    test edi,KFD_HS_BCTX_HDP
+    jnz kfd_hdp_flush
+    ret
 
 ; drain (control plane): fails while its fence does not arrive, and for as long as the queue holds a
 ; batch that lost a dispatch to a full ring. It does not end that batch: nothing is published over it.
@@ -209,7 +216,11 @@ kfd_hs_open:
 
     lea rax,[kfd_hs_backend]
     mov [rsp+HSI_BACKEND],rax
-    mov qword [rsp+HSI_BCTX],0
+    xor eax,eax
+    mov ecx,KFD_HS_BCTX_HDP
+    cmp dword [r12+KHO_PLACEMENT],KHO_GTT
+    cmovne eax,ecx
+    mov [rsp+HSI_BCTX],rax                  ; what the backend operations of this context need to know
     mov [rsp+HSI_GOLD_CPU],r14              ; KFD maps a public buffer at the same CPU and GPU address
     mov [rsp+HSI_GOLD_GPU],r14
     mov rax,[r12+KHO_GOLD_BYTES]

@@ -86,12 +86,16 @@
 ; Commit sequence (hs_commit), in order; any failure leaves the published epoch
 ; untouched:
 ;   0. close admission  no dispatch is between its load of HSX_ACTIVE and the ring
-;   1. flush writes     host writes to code memory are visible to the GPU (HDP)
+;   1. writes flushed   host writes to code memory are visible to the GPU (HDP). Nothing to do
+;                       here: hs_golden and hs_stage flush what they write, before they read it
+;                       back, and nothing else writes code memory
 ;   2. drain            every queued dispatch has retired (backend fence)
 ;   3. invalidate       host-side caches keyed on a code object are dropped
 ;   4. flush icache     a system-scope instruction/L1/L2 invalidate is in effect for everything
 ;                       dispatched from here on (completed, or ordered ahead of it in the queue)
-;   5. build            spare table := published table with the slot's record replaced
+;   5. build            spare table := published table with the slot's record replaced (the
+;                       spare is the table that was published before: one record brings it up
+;                       to date, HSX_SPARE_DIFF; a whole copy only after hs_seal or hs_rollback_all)
 ;   6. rebind           backend re-records baked streams for the new table (optional)
 ;   7. publish          sfence; xchg [HSX_ACTIVE], spare; then reopen admission
 ; The image itself was written, flushed to the GPU and read back by hs_stage before.
@@ -225,6 +229,7 @@
 %define HST_ENTRIES         0x40            ; HS_SLOT_CAP x HSE_BYTES
 %define HST_BYTES           (HST_ENTRIES + HS_SLOT_CAP * HSE_BYTES)
 %define HST_F_GOLDEN        0x1
+%define HS_SPARE_UNSYNCED   0xFFFFFFFF
 
 ; --- registry entry (control plane, 32 bytes per slot) -----------------------------------
 %define HSR_GOLDEN_VA       0x00            ; u64 0 = slot not registered
@@ -282,7 +287,10 @@
 %define HSX_QUEUE           0x0F0           ; u32 KB_Q_* of the backend
 %define HSX_DRAINING        0x0F4           ; u32 cells in state HSC_DRAINING
 %define HSX_CPU             0x0F8           ; u32 HS_CPU_*: extensions of this processor the core uses (hs_init)
-%define HSX_REG             0x100
+%define HSX_SPARE_DIFF      0x0FC           ; u32 the one slot in which the spare table differs from the published
+                                            ;     one, or HS_SPARE_UNSYNCED: it is not a copy of it
+%define HSX_EVOLVED         0x100           ; u32 slots whose published image is not their golden
+%define HSX_REG             0x140
 %define HSX_CELLS           (HSX_REG + HS_SLOT_CAP * HSR_BYTES)
 %define HSX_TBL_GOLDEN      (HSX_CELLS + HS_CELL_CAP * HSC_BYTES)
 %define HSX_TBL_A           (HSX_TBL_GOLDEN + HST_BYTES)

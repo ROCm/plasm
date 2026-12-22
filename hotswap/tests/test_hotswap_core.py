@@ -24,6 +24,7 @@ import ctypes
 import hashlib
 import mmap
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -699,9 +700,7 @@ def main() -> None:
     # --- 6. commit: order of the sequence, and nothing is published before its last step --------------------
     old = fx.active()
     assert fx.commit(0, img1) == 0
-    assert fx.log() == [("flush", old), ("drain", old), ("invalidate", old), ("icache", old)], (
-        "published too early or out of order"
-    )
+    assert fx.log() == [("drain", old), ("invalidate", old), ("icache", old)], "published too early or out of order"
     assert fx.active() == fx.table("HSX_TBL_B") != old and fx.q(L["HSX_EPOCH_SEQ"]) == 2
     e = fx.entry(0)
     assert (e["va"], e["generation"], e["rsrc1"], e["rsrc2"], e["rsrc3"]) == (img1, 1, 0xE00F0005, 0x8084, 0x20)
@@ -740,7 +739,7 @@ def main() -> None:
     assert fx.enqueue(0, 1003) == 0 and fx.last()[2:4] == [256, 4096]
     fx.log()
     assert fx.commit(0, img1) == 0, "a retired image is still resident: flip without staging"
-    assert [op for op, _ in fx.log()] == ["flush", "drain", "invalidate", "icache"] and fx.entry(0)["va"] == img1
+    assert [op for op, _ in fx.log()] == ["drain", "invalidate", "icache"] and fx.entry(0)["va"] == img1
     assert fx.release(img1) == E["BUSY"] and fx.release(img2) == 0
     assert fx.commit(0, img2) == E["BADIMAGE"] and fx.entry(0)["va"] == img1, "a released image cannot be published"
     assert fx.commit(0, img1 + 4) == E["BADIMAGE"] and fx.commit(0, 0x1000) == E["BADIMAGE"]
@@ -793,7 +792,7 @@ def main() -> None:
     fx.reset_mock()
     fx.log()
     assert lib.hs_quiesce(fx.ctx_p) == 0
-    assert [op for op, _ in fx.log()] == ["flush", "drain", "invalidate", "icache"]
+    assert [op for op, _ in fx.log()] == ["drain", "invalidate", "icache"]
     assert (fx.state_of(img1), fx.state_of(img85), fx.d(L["HSX_DRAINING"])) == (C["RETIRED"], C["RETIRED"], 0)
     assert fx.release(img1) == 0 and fx.release(img85) == 0 and fx.release(spare) == 0
 
@@ -1019,7 +1018,7 @@ def main() -> None:
         fb.reset_mock()
     old = fb.active()
     assert fb.commit(0, img) == 0
-    assert fb.log() == [("flush", old), ("drain", old), ("invalidate", old), ("icache", old), ("rebind", old)]
+    assert fb.log() == [("drain", old), ("invalidate", old), ("icache", old), ("rebind", old)]
     assert fb.last()[5:7] == [old, fb.active()], "rebind sees the published table and the one about to be published"
     # hs_rollback_all: the streams are re-recorded for the golden table, after the store and before admission
     # reopens; when that fails the rollback stands, and the status says so
@@ -1122,6 +1121,99 @@ def main() -> None:
     struct.pack_into("<II", too_big, L["KB_BUNDLE_BYTES"], len(too_big), len(too_big) - 256)
     assert rb.stage_add(0, reseal(too_big), receipt=receipt_for(reseal(too_big))) == E["TOOBIG"]
     rb.log()
+
+    # --- 11c. epoch tables against a model. A commit brings the spare table up to date with one record (it was
+    #          the published table before); only behind hs_seal, hs_rollback_all and the commit after one is the
+    #          table copied whole. Whatever the order of swaps, flips, rollbacks, refused and failed commits, the
+    #          published table is exactly: the image the model has for every slot, nothing in any other slot -----
+    rng = random.Random(1201)
+    mt = Fixture(lib, backend="hs_mock_backend_full", cells=24)
+    slots = (0, 1, 7, 85, 200, L["HS_SLOT_CAP"] - 1)
+    assert mt.init() == 0 and all(mt.golden_add(slot, g0) > 0 for slot in slots) and mt.seal() == 0
+    golden_of = {slot: mt.entry(slot)["va"] for slot in slots}
+    pool = [gen(1 + i % 3, generation=100 + i) for i in range(6)]
+    published, resident, gen_of = dict(golden_of), {slot: [] for slot in slots}, {}
+    whole_copies, steps = 0, 4000
+
+    def table_is_the_model(what):
+        base = mt.active() - mt.ctx_p
+        assert mt.q(base + L["HST_EPOCH"]) == (
+            0 if mt.active() == mt.table("HSX_TBL_GOLDEN") else mt.q(L["HSX_EPOCH_SEQ"])
+        )
+        assert mt.d(base + L["HST_NSLOTS"]) == L["HS_SLOT_CAP"]
+        raw = mt.ctx[base + L["HST_ENTRIES"] : base + L["HST_ENTRIES"] + L["HS_SLOT_CAP"] * L["HSE_BYTES"]]
+        for slot in range(L["HS_SLOT_CAP"]):
+            rec = raw[slot * L["HSE_BYTES"] : (slot + 1) * L["HSE_BYTES"]]
+            if slot not in published:
+                assert rec == bytes(L["HSE_BYTES"]), (what, slot, "a record in a slot without a golden")
+                continue
+            e = mt.record(rec)
+            want = published[slot]
+            assert (e["va"], e["generation"]) == (want, gen_of.get(want, 0)), (what, slot, hex(e["va"]), hex(want))
+        assert mt.d(L["HSX_EVOLVED"]) == sum(published[slot] != golden_of[slot] for slot in slots), what
+
+    def unpublish(slot):
+        if published[slot] != golden_of[slot]:
+            resident[slot].append(published[slot])
+        published[slot] = golden_of[slot]
+
+    for step in range(steps):
+        slot, roll = rng.choice(slots), rng.random()
+        was_unsynced = mt.d(L["HSX_SPARE_DIFF"]) == L["HS_SPARE_UNSYNCED"]
+        committed = False
+        if roll < 0.30:  # a new image
+            image = mt.stage_add(slot, rng.choice(pool))
+            if image == E["NOSPACE"]:
+                for other in slots:
+                    for old_image in resident[other]:
+                        assert mt.release(old_image) == 0
+                    resident[other] = []
+                continue
+            assert image > 0, image
+            gen_of[image] = mt.record(
+                mt.ctx[L["HSX_CELLS"] + ((image - mt.stage_gpu) // mt.cell_bytes) * L["HSC_BYTES"] + L["HSC_ENTRY"] :][
+                    :64
+                ]
+            )["generation"]
+            assert mt.commit(slot, image) == 0
+            unpublish(slot)
+            published[slot], committed = image, True
+        elif roll < 0.55 and resident[slot]:  # pointer-only: back to an image that is still resident
+            image = resident[slot].pop(rng.randrange(len(resident[slot])))
+            assert mt.commit(slot, image) == 0
+            unpublish(slot)
+            published[slot], committed = image, True
+        elif roll < 0.65:
+            committed = published[slot] != golden_of[slot]
+            assert lib.hs_rollback(mt.ctx_p, slot) == 0
+            unpublish(slot)
+        elif roll < 0.70:
+            assert lib.hs_rollback_all(mt.ctx_p) == 0
+            for other in slots:
+                unpublish(other)
+            assert mt.d(L["HSX_SPARE_DIFF"]) == L["HS_SPARE_UNSYNCED"]
+        elif roll < 0.85 and resident[slot]:  # a commit that fails: before the table is built, or behind it
+            failing = rng.choice(("drain", "icache", "rebind"))
+            before = (mt.active(), mt.q(L["HSX_EPOCH_SEQ"]))
+            mt.fail(failing)
+            assert mt.commit(slot, resident[slot][0]) == E[failing.upper()], failing
+            mt.reset_mock()
+            assert (mt.active(), mt.q(L["HSX_EPOCH_SEQ"])) == before, "a failed commit published"
+        elif roll < 0.92 and resident[slot]:
+            assert mt.release(resident[slot].pop()) == 0
+        else:
+            assert lib.hs_quiesce(mt.ctx_p) == 0
+        whole_copies += committed and was_unsynced
+        table_is_the_model(step)
+        probe = rng.choice(slots)
+        assert mt.enqueue(probe) == 0 and mt.last_record()["va"] == published[probe], (step, probe)
+        if step % 7 == 0:
+            assert lib.hs_sync(mt.ctx_p) == 0
+    assert 0 < whole_copies < steps // 4, f"{whole_copies} commits copied the whole table"
+    counted = {name: mt.counter(name) for name in COUNTERS}
+    assert mt.stale() == 0 and counted["hs_mock_unproved"] == 0 and counted["hs_mock_overlap"] == 0, counted
+    mt.zero_counters()  # (a dispatch behind a commit that failed in its drain counts as mid-sequence: expected here)
+    mt.log()
 
     # --- 12. staging arena: exhaustion, release, an address is reused as late as possible -------------------------
     imgs = [fb.stage_add(0, gen(1, generation=10 + i)) for i in range(3)]
