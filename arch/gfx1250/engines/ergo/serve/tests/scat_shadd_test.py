@@ -7,8 +7,8 @@
   python3 tests/scat_shadd_test.py check [--M 1,256,998] [--ranks 0,1,2,3] [--hot 2]
   python3 tests/scat_shadd_test.py time  [--M 998] [--iters 40]
 
-check: rows without a shared addend must have the bits of the current scatter; the others are compared, like the
-current pair, with float64 numpy. time: both sequences back to back, NW sets of norm vectors.
+check: every value against float64 numpy (BF16 rounding plus a small F32 error), the current pair likewise; rows without a
+shared addend must also have the BF16 values of the current scatter, but for 1 in 1,000 that F32 rounding order may move. time: both sequences back to back, NW sets of norm vectors.
 --hot n: n local experts that nearly every row takes. One GPU; --prefix goes before the krun command.
 """
 import argparse, os, re, shlex, subprocess, sys
@@ -88,7 +88,7 @@ if a.mode == "check":
         if (nn != m).any(): e.append("differs from run to run")
         plain = np.ones(M, bool); plain[r0:r0 + n] = False
         d = int((nn[plain] != c[plain]).sum())
-        if d: e.append(f"{d} words differ in rows without addend, rows {np.unique(np.nonzero((nn != c) & plain[:, None])[0])[:8]}")
+        if d > 1e-3 * plain.sum() * H: e.append(f"{d} words differ in rows without addend, rows {np.unique(np.nonzero((nn != c) & plain[:, None])[0])[:8]}")
         ref = np.zeros((M, H))
         nrm = lambda v: v / np.sqrt((v ** 2).mean(-1, keepdims=True) + 1e-12)
         for q in range(M):
@@ -98,7 +98,7 @@ if a.mode == "check":
         en_, ec = np.abs(dec(nn) - ref), np.abs(dec(c) - ref); tol = np.abs(ref) * 2.0 ** -8 + 4e-6
         if (en_ > tol).any(): e.append(f"{int((en_ > tol).sum())} values off numpy")
         s = slice(r0, r0 + n); rt = enc(ref.astype(np.float32))
-        print(f"M {M:4d} rank {r}: {'FAIL ' + '; '.join(e) if e else 'ok'}  tiles {t}, routes a row {(sl >= 0).sum(1).mean():.2f} (max {(sl >= 0).sum(1).max()}), rows with addend {n}: "
+        print(f"M {M:4d} rank {r}: {'FAIL ' + '; '.join(e) if e else 'ok'}  tiles {t}, routes a row {(sl >= 0).sum(1).mean():.2f} (max {(sl >= 0).sum(1).max()}), rows with addend {n}, other rows {d} words off the current scatter: "
               f"max error {en_[s].max(initial=0):.2e} (current {ec[s].max(initial=0):.2e}), not the rounded float64 value {(nn[s] != rt[s]).mean() if n else 0:.4f} (current {(c[s] != rt[s]).mean() if n else 0:.4f})", flush=True); bad += bool(e)
     print(f"{len(cases) - bad} of {len(cases)} ok"); sys.exit(bad > 0)
 L = L0 + [f"buf en{i} {64 * H * 4} file {wd}/en.bin" for i in range(a.nw)] + [f"buf out {max(Ms) * 16384} zero"]; lab = []

@@ -24,14 +24,14 @@ bits 64
 %include "gfx1250_ext.inc"
 
 %ifndef ROUTES
-%define ROUTES 3
+%define ROUTES 2                            ; 152 VGPRs: 3 rows a CU (1 route: 4 rows, 3 routes: 2)
 %endif
 %define X(r)    (24 + 16 * (r))             ; bf16 row, 8 x 2 VGPRs
 %define N(r)    (24 + 16 * ROUTES + 32 * (r))   ; norm vector, 8 x 4
 %define ACC     (24 + 48 * ROUTES)
-%define TMP     (ACC + 32)                  ; 5 a route: 4 columns, sum of squares
-%define VGPRS   (TMP + 5 * ROUTES)
-%if VGPRS > 256
+%define SQ(r)   (7 + (r))                   ; sum of squares, then weight * rsqrt(mean + eps)
+%define VGPRS   (ACC + 32)
+%if ROUTES > 3                              ; 4: 64 loads in flight, the counter holds 63
 %error at most 3 routes a round
 %endif
 
@@ -58,11 +58,12 @@ bits 64
     R4_S_ADD_CO_U32      %1, %2, %3
     R4_S_ADD_CO_CI_U32   (%1 + 1), (%2 + 1), R_IMM(0)
 %endmacro
-%macro EXPAND 3                             ; f32 v[%1 .. + 3] = the 4 columns of piece %3 of X row %2
-    R4_V_LSHLREV_B32_E32 (%1), R_IMM(16), (%2 + 2 * %3)
-    G1250_V_AND_B32_E32  (%1 + 1), S_LIT32, (%2 + 2 * %3), 0xffff0000
-    R4_V_LSHLREV_B32_E32 (%1 + 2), R_IMM(16), (%2 + 2 * %3 + 1)
-    G1250_V_AND_B32_E32  (%1 + 3), S_LIT32, (%2 + 2 * %3 + 1), 0xffff0000
+%macro FMAX 5                               ; f32 v[%1] = half %4 & 1 of bf16 v[%2] * f32 v[%3] (SELF: * itself) + v[%5]
+%ifidn %3, SELF
+    dd (0xCC3D0000 | (((%4) & 1) * 0x1800) | (%1)), (0x18000000 | ((256 + (%5)) << 18) | ((256 + (%2)) << 9) | (256 + (%2)))
+%else
+    dd (0xCC3D0000 | (((%4) & 1) * 0x0800) | (%1)), (0x08000000 | ((256 + (%5)) << 18) | ((256 + (%3)) << 9) | (256 + (%2)))
+%endif
 %endmacro
 
     G1250_KERNEL_DESC_FULL 256, 0, 80, (0xE00F0000 | ((VGPRS - 1) / 16)), 0x84, (PREF_UNITS << 4), 0x0408, 0
@@ -101,16 +102,16 @@ _code:
     R4_S_LSHL_B32        28, 29, R_IMM(14)
     ADDR64               S_SH, S_SH, 28
     R4_S_MOV_B32         S_LDSB, R_IMM(0)
-    R4_S_MOV_B32_LIT     46, 0x39000000             ; 1 / 8192
-    R4_S_MOV_B32_LIT     47, 256
+    R4_S_MOV_B32_LIT     60, 0x39000000             ; 1 / 8192
+    R4_S_MOV_B32_LIT     61, 256
     R4_S_CMP_LT_U32      29, S_N
-    G1250_S_CSELECT_B32  47, 47, R_IMM(0)
+    G1250_S_CSELECT_B32  61, 61, R_IMM(0)
     R4_S_WAIT_LOADCNT    0
     G1250_V_CMP_GT_I32_E32 R_IMM(0), 4              ; negative slot: not local
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
     R4_S_MOV_B32_LIT     28, 0xFF
     R4_S_XOR_B32         S_MASK, S_VCC_LO, 28
-    R4_S_OR_B32          S_MASK, S_MASK, 47
+    R4_S_OR_B32          S_MASK, S_MASK, 61
 .round:
     G1250_S_BCNT1_I32_B32 28, S_MASK
     %assign _n ROUTES
@@ -172,52 +173,46 @@ _code:
     ; sum of squares of the thread's 32 columns, then of the wave's
     %assign _r 0
     %rep %1
-    R4_V_MOV_B32_E32     (TMP + 5 * _r + 4), R_IMM(0)
+    R4_V_MOV_B32_E32     SQ(_r), R_IMM(0)
     %assign _r _r + 1
     %endrep
     %assign _i 0
-    %rep 8
+    %rep 32
     %assign _r 0
     %rep %1
-    EXPAND (TMP + 5 * _r), X(_r), _i
+    FMAX SQ(_r), (X(_r) + (_i >> 1)), SELF, _i, SQ(_r)
     %assign _r _r + 1
-    %endrep
-    %assign _j 0
-    %rep 4
-    %assign _r 0
-    %rep %1
-    R4_V_FMAC_F32_E32    (TMP + 5 * _r + 4), R_VSRC(TMP + 5 * _r + _j), (TMP + 5 * _r + _j)
-    %assign _r _r + 1
-    %endrep
-    %assign _j _j + 1
     %endrep
     %assign _i _i + 1
     %endrep
-    %assign _x 0
-    %rep 4
     %assign _r 0
     %rep %1
-    %if _x == 0
-    R4_V_ADD_F32_DPP     (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), 0x00B1   ; lane ^ 1
-    %elif _x == 1
-    R4_V_ADD_F32_DPP     (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), 0x004E   ; lane ^ 2
-    %elif _x == 2
-    R4_V_ADD_F32_DPP     (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), 0x0164   ; lane ^ 4
-    %else
-    R4_V_ADD_F32_DPP     (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), (TMP + 5 * _r + 4), 0x0168   ; lane ^ 8
-    %endif
-    %assign _r _r + 1
-    %endrep
-    %assign _x _x + 1
-    %endrep
-    %assign _r 0
-    %rep %1
-    G1250_V_PERMLANEX16_B32 (TMP + 5 * _r), R_VSRC(TMP + 5 * _r + 4), R_IMM(0), R_IMM(0) ; lane 16 (0) for lane 0 (16)
+    R4_V_ADD_F32_DPP     SQ(_r), SQ(_r), SQ(_r), 0x00B1   ; lane ^ 1
     %assign _r _r + 1
     %endrep
     %assign _r 0
     %rep %1
-    R4_V_ADD_F32_E32     (TMP + 5 * _r + 4), R_VSRC(TMP + 5 * _r + 4), (TMP + 5 * _r)
+    R4_V_ADD_F32_DPP     SQ(_r), SQ(_r), SQ(_r), 0x004E   ; lane ^ 2
+    %assign _r _r + 1
+    %endrep
+    %assign _r 0
+    %rep %1
+    R4_V_ADD_F32_DPP     SQ(_r), SQ(_r), SQ(_r), 0x0164   ; lane ^ 4
+    %assign _r _r + 1
+    %endrep
+    %assign _r 0
+    %rep %1
+    R4_V_ADD_F32_DPP     SQ(_r), SQ(_r), SQ(_r), 0x0168   ; lane ^ 8
+    %assign _r _r + 1
+    %endrep
+    %assign _r 0
+    %rep %1
+    G1250_V_PERMLANEX16_B32 (16 + _r), R_VSRC(SQ(_r)), R_IMM(0), R_IMM(0) ; lane 16 (0) for lane 0 (16)
+    %assign _r _r + 1
+    %endrep
+    %assign _r 0
+    %rep %1
+    R4_V_ADD_F32_E32     SQ(_r), R_VSRC(SQ(_r)), (16 + _r)
     %assign _r _r + 1
     %endrep
     R4_V_ADD_NC_U32_E32  14, S_LDSB, 12
@@ -226,7 +221,7 @@ _code:
     G1250_S_WAIT_ALU     0x0f9f
     %assign _r 0
     %rep %1
-    R4_DS_STORE_B32      14, (TMP + 5 * _r + 4), (32 * _r)
+    R4_DS_STORE_B32      14, SQ(_r), (32 * _r)
     %assign _r _r + 1
     %endrep
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
@@ -246,10 +241,10 @@ _code:
     R4_V_ADD_F32_E32     16, R_VSRC(16), 18
     R4_V_ADD_F32_E32     20, R_VSRC(20), 22
     R4_V_ADD_F32_E32     16, R_VSRC(16), 20
-    R4_V_MUL_F32_E32     16, 46, 16
+    R4_V_MUL_F32_E32     16, 60, 16
     R4_V_ADD_F32_E32     16, S_EPS, 16
     R4_V_RSQ_F32_E32     16, R_VSRC(16)
-    R4_V_MUL_F32_E32     (TMP + 5 * _r + 4), S_WT(_r), 16
+    R4_V_MUL_F32_E32     SQ(_r), S_WT(_r), 16
     G1250_S_WAIT_ALU     0x0f9f
     %assign _r _r + 1
     %endrep
@@ -258,18 +253,13 @@ _code:
     %assign _r 0
     %rep %1
     %assign _i 0
-    %rep 8
-    EXPAND (TMP + 5 * _r), X(_r), _i
-    %assign _j 0
-    %rep 4
-    R4_V_MUL_F32_E32     (N(_r) + 4 * _i + _j), R_VSRC(TMP + 5 * _r + _j), (N(_r) + 4 * _i + _j)
-    %assign _j _j + 1
+    %rep 32
+    R4_V_MUL_F32_E32     (N(_r) + _i), R_VSRC(SQ(_r)), (N(_r) + _i)
+    %assign _i _i + 1
     %endrep
-    %assign _j 0
-    %rep 4
-    R4_V_FMAC_F32_E32    (ACC + 4 * _i + _j), R_VSRC(N(_r) + 4 * _i + _j), (TMP + 5 * _r + 4)
-    %assign _j _j + 1
-    %endrep
+    %assign _i 0
+    %rep 32
+    FMAX (ACC + _i), (X(_r) + (_i >> 1)), (N(_r) + _i), _i, (ACC + _i)
     %assign _i _i + 1
     %endrep
     %assign _r _r + 1
