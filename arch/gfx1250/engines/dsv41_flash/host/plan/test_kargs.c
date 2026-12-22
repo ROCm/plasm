@@ -236,7 +236,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, s->norm_w, 10240, "norm_w", 4 * l->wt + 3);
         chk(l, s->xb, M * 10240, "xb", -1); chk(l, s->part, M * 10 * 26 * 4, "part", -1);
         chk(l, s->counters, dsv41_seam_groups(M) * 4, "counters", -1);
-        counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
+        if (!l->cluster) counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
         chk(l, s->xq, M * 5120, "xq", -1); chk(l, s->xs, M * 160, "xs", -1); chk(l, s->xn, M * 10240, "xn", -1);
         chk(l, s->lamport_err, 4, "lamport_err", -1);
         (void)first;
@@ -248,7 +248,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         for (int r = 0; r < 4; ++r) chk(l, s->src[r], M * 10240, "src", -1);
         chk(l, s->R, M * 4 * 10240, "R", -1); chk(l, s->S, M * 4 * 10240, "S", -1); chk(l, s->coef_in, M * 96, "coef_in", -1);
         chk(l, s->part, M * 10 * 26 * 4, "part", -1); chk(l, s->counters, dsv41_seam_groups(M) * 4, "counters", -1);
-        counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
+        if (!l->cluster) counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
         chk(l, s->lamport_err, 4, "lamport_err", -1);
         checks++;
         if (s->fn || s->norm_w || s->coef_out || s->xb || s->xq || s->xs || s->xn) bad("post-only seam with mixes or norm outputs", "fn");
@@ -264,7 +264,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, s->xb, M * 10240, "xb", -1); chk(l, s->part, M * 10 * 26 * 4, "part", -1);
         chk(l, s->xq, M * 5120, "xq", -1); chk(l, s->xs, M * 160, "xs", -1); chk(l, s->xn, M * 10240, "xn", -1);
         chk(l, s->lamport_err, 4, "lamport_err", -1);   /* push builds report a part slot timeout here */
-        counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
+        if (!l->cluster) counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
         break;
     }
     case K_AR_PUSH: {
@@ -525,6 +525,10 @@ int main(void) {
     int ok = 1;
     /* DSV41_SEAM_TG1=1: the same checks with the seam's 1-token groups (counters M u32 at M <= 16) */
     if (getenv("DSV41_SEAM_TG1")) { dsv41_kernels_use_seam_tg1(1); printf("seam tg1 on\n"); }
+    if (getenv("DSV41_SEAM_TG1_MAX")) {   /* the cluster build uses no counters */
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1);
+        dsv41_kernels_set_seam_tg1_max((uint32_t)atoi(getenv("DSV41_SEAM_TG1_MAX"))); printf("seam tg1 clusters up to M %u\n", dsv41_seam_tg1_max());
+    }
     if (getenv("DSV41_SEAM_TG2")) { dsv41_kernels_use_seam_tg2(1); printf("seam tg2 on\n"); }
     if (getenv("DSV41_KV4")) { dsv41_kernels_use_kv4(1); printf("kv4 on\n"); }
     if (getenv("DSV41_SEAM_TG16")) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 on\n"); }

@@ -126,6 +126,9 @@ int dsv41_kernel_needs_big(int k) {
 static uint32_t g_gemm_mid_min = PL_GEMM_MID_MIN_M;
 void dsv41_kernels_set_gemm_mid_min(uint32_t m) { g_gemm_mid_min = m; }
 static int g_seam_tg1, g_seam_tg2, g_seam_tg16, g_seam_tg8, g_seam_cluster;
+static uint32_t g_tg1_max = PL_SEAM_TG1_MAX_M;
+void dsv41_kernels_set_seam_tg1_max(uint32_t m) { g_tg1_max = m; }
+uint32_t dsv41_seam_tg1_max(void) { return g_seam_cluster ? g_tg1_max : PL_SEAM_TG1_MAX_M; }
 static uint32_t g_tg8_min = PL_SEAM_TG8_MIN_M, g_tg8_max = PL_SEAM_TG8_MAX_M;
 void dsv41_kernels_use_seam_tg16(int on) { g_seam_tg16 = on != 0; }
 void dsv41_kernels_use_seam_tg8(int on, uint32_t min_m, uint32_t max_m) { g_seam_tg8 = on != 0; g_tg8_min = min_m; g_tg8_max = max_m; }
@@ -134,7 +137,7 @@ void dsv41_kernels_use_seam_tg2(int on) { g_seam_tg2 = on != 0; }
 void dsv41_kernels_use_seam_cluster(int on) { g_seam_cluster = on != 0; }
 int dsv41_kernel_has_tg1(int k) { return k == K_HC_SEAM || k == K_HC_POST || k == K_HC_MIX; }
 static uint32_t seam_tg(uint32_t M) {
-    if (g_seam_tg1 && M <= PL_SEAM_TG1_MAX_M) return 1;  /* before tg8 / tg16: their ranges start above it */
+    if (g_seam_tg1 && M <= dsv41_seam_tg1_max()) return 1;  /* first: tg1 wins where a tg8 range overlaps it */
     if (g_seam_tg8 && M > g_tg8_min && M <= g_tg8_max) return 8;
     if (g_seam_tg16 && M > PL_SEAM_TG16_MIN_M) return 16;
     if (g_seam_tg2 && M <= PL_SEAM_TG2_MAX_M) return 2;

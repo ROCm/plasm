@@ -362,6 +362,33 @@ int main(int argc, char **argv) {
         printf("seam tg8: %u seam launches, %u tg8, %u tg16 over 2 ranges: %s\n", nseam, n8, n16, good ? "PASS" : "FAIL");
         ok &= good;
     }
+    /* DSV41_SEAM_TG1_MAX: with the cluster build a raised limit moves exactly the seam launches up to it to tg1 as
+     * 10-workgroup clusters, also where a tg8 range overlaps; without the cluster build it changes nothing */
+    {
+        uint32_t moved = 0, nseam = 0, bad = 0;
+        for (int cl = 0; cl < 2 && !bad; ++cl) for (uint32_t mx = 16; mx <= PL_SEAM_TG1_CLUSTER_MAX_M && !bad; mx += 8) {
+            dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg8(1, 16, PL_SEAM_TG8_MAX_M);
+            dsv41_kernels_use_seam_cluster(cl); dsv41_kernels_set_seam_tg1_max(mx);
+            for (uint32_t M = 1; M <= 130 && !bad; ++M) {
+                const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
+                if (dsv41_plan_step(&P, M, f)) continue;
+                for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                    const Dsv41Launch *l = &P.l[i];
+                    if (!dsv41_kernel_has_tg1(l->kernel)) { if (l->cluster) bad = 1; continue; }
+                    const uint32_t want = l->M <= (cl ? mx : 16u) ? 1 : 8;
+                    ++nseam; moved += want == 1 && l->M > 16;
+                    if (dsv41_launch_seam_tg(l) != want || l->grid_wgs != (l->M + want - 1) / want * 10 || l->cluster != (cl && want == 1 ? 10 : 0)) bad = 1;
+                    if (bad) printf("  seam tg1 max %u cluster %d M %u launch %u: tg %u grid %u cluster %u\n", mx, cl, M, i,
+                                    dsv41_launch_seam_tg(l), l->grid_wgs, l->cluster);
+                }
+            }
+        }
+        dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M); dsv41_kernels_set_seam_tg1_max(PL_SEAM_TG1_MAX_M);
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_cluster(0);
+        const int good = !bad && moved > 100 && nseam > moved;
+        printf("seam tg1 max: %u seam launches, %u moved to tg1 clusters: %s\n", nseam, moved, good ? "PASS" : "FAIL");
+        ok &= good;
+    }
     /* big plain decode steps (C512_PLAN.md): logits on every row, K_HEAD (48-row tiles) + exchange _big, no DSpark */
     {
         Dsv41Arena B;

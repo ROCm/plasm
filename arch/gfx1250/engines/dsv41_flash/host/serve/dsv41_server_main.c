@@ -482,6 +482,15 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_seam_cluster(1);
         fprintf(stderr, "server: seam tg1 launches as 10-workgroup clusters (seam v12 blob, cluster-packet runtime)\n");
     }
+    const char *tg1m = getenv("DSV41_SEAM_TG1_MAX");
+    if (tg1m && *tg1m) {
+        char *end; const unsigned long v = strtoul(tg1m, &end, 10);
+        if (*end || v < PL_SEAM_TG1_MAX_M || v > PL_SEAM_TG1_CLUSTER_MAX_M || !(scl && !strcmp(scl, "1"))) {
+            fprintf(stderr, "server: DSV41_SEAM_TG1_MAX needs %u..%u and DSV41_SEAM_CLUSTER=1\n", PL_SEAM_TG1_MAX_M, PL_SEAM_TG1_CLUSTER_MAX_M); return 2;
+        }
+        dsv41_kernels_set_seam_tg1_max((uint32_t)v);
+        fprintf(stderr, "server: seam tg1 clusters run up to M = %lu\n", v);
+    }
     const char *spush = getenv("DSV41_SEAM_PUSH");
     if (spush && !strcmp(spush, "1")) { dsv41_engine_use_seam_push(1); fprintf(stderr, "server: seam runs the push builds (k_dsv41_hc_seam*_push.bin)\n"); }
     const char *tg16 = getenv("DSV41_SEAM_TG16");

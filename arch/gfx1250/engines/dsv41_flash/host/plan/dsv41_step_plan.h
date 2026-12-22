@@ -251,6 +251,11 @@ int dsv41_launch_big(const Dsv41Launch *l);
  * (HC_TG 1: grid M x 10, M counters, LDS PL_SEAM_TG1_LDS; same kernargs, byte-identical outputs).
  * Call before dsv41_engine_init and before any plan is built. Off: the plan is unchanged. */
 #define PL_SEAM_TG1_MAX_M 16u
+/* the cluster build of tg1 uses no counters, so its range can grow: DSV41_SEAM_TG1_MAX in 16..64, needs
+ * DSV41_SEAM_CLUSTER=1. Without the cluster build the limit stays 16 (M counters must fit KC_SEAM's 32 u32). */
+#define PL_SEAM_TG1_CLUSTER_MAX_M 64u
+void dsv41_kernels_set_seam_tg1_max(uint32_t m);
+uint32_t dsv41_seam_tg1_max(void);
 #define PL_SEAM_TG1_LDS   27656u
 /* the M32X64 and K4 GEMM builds (when on) start above this M; DSV41_GEMM_MID_MIN overrides (32..95) */
 #define PL_GEMM_MID_MIN_M 64u
