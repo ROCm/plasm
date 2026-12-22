@@ -98,6 +98,7 @@ verify-gfx942:
 verify-gfx1201:
 	$(MAKE) -C $(G1201)/tests/smoke all verify
 	$(MAKE) -C $(G1201)/engines/dense all verify
+	$(MAKE) -C $(G1201)/engines/llama3 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
@@ -185,6 +186,7 @@ clean:
 	for d in glm53_744b glm53_flash kimi_k3 minimax_m31; do $(MAKE) -C $(G1250)/engines/$$d clean; done
 	$(MAKE) -C $(G1201)/tests/smoke clean
 	$(MAKE) -C $(G1201)/engines/dense clean
+	$(MAKE) -C $(G1201)/engines/llama3 clean
 	$(MAKE) -C $(G1201)/engines/qwen4 clean
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 clean
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e clean
