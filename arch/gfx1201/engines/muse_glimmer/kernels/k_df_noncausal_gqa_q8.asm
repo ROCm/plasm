@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_glimmer/kernels/k_df_noncausal_gqa_q8.asm
 ; Cooperative 8-Wave LDS-Tiled DFlash-2 Non-Causal SWA-2048 GQA SDPA + Q8_1

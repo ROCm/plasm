@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/gguf_muse.asm
 ; Zero-Libc GGUF v3 Loader + Contiguous VRAM Upload + Host Embedding Dequant

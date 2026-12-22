@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Find and fix gfx1250 xcnt WAR hazards the compiler leaves after async-to-LDS loads.
 
 Triton 3.8 and 3.9 (AMD LLVM 24) emit global_load_async_to_lds followed by a VALU write to its address

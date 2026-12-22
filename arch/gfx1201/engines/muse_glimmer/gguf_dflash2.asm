@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/gguf_dflash2.asm
 ; Zero-Libc GGUF v3 Loader + CPU Selector Walk for Muse Glimmer DFlash-2 Drafter

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Portable CPU ROCjitsu regression tests for the four SPX grouped-MoE kernels:
 k_moe_group8, k_moe_w4a16, k_moe_w4a16_dn, and k_moe_fold.
 

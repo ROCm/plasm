@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_lamp_ar1hop_8k_f32.asm
 ; 1-Hop Direct 4-GPU Lamport BF16 AllReduce -> F32[M, 8192] + Self-Clear (M <= 64)

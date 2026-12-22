@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/test_tool_call.c - CPU unit tests for serving/tool_call.c (JSON DOM, request options, Qwen4 chat
  * template, streaming tool-call / reasoning parser). Run by `make -C serving test`.

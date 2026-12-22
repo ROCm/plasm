@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Comprehensive verification & 6-column benchmark for Qwen4 seeded card sampling
 and exact maximal-coupling speculative rejection sampling (DFlash2 + MTP=3 + CB).
 """

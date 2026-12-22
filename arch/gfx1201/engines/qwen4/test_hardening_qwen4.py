@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Comprehensive hardening, real-prompt prefill, and CB scaling suite for Qwen4-35B-A3B.
 
 Covers:

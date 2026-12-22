@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_moe_bucket_fast.asm
 ; 8-Wave32 (256-thread, 1024B LDS) 4x-Unrolled Prefetched MoE Token Bucketing

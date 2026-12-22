@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/runtime/kfd_mgpu.asm - Pure x86-64 NASM 8-GPU /dev/kfd 3-XCC AQL
 ;

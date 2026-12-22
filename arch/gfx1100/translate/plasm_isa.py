@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Plasm gfx1201 (RDNA4) -> gfx1100/1101/1102 (RDNA3) kernel lift and translation.
 
 Python 3 standard library only. No LLVM or NASM calls here; build_kernels.sh runs

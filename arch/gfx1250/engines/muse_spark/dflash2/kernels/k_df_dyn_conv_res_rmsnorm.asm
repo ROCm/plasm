@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/dflash2/kernels/k_df_dyn_conv_res_rmsnorm.asm
 ; GFX1250 Small-Grid (B WGs = 8 WGs at B=8) Super-Fused:

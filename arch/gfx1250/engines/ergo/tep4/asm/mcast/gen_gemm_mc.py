@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gfx1250 8-wave (512-VGPR, 2 waves/SIMD) 256x256 BF16 GEMM with clusters, TDM multicast & split barriers.
 
   python3 gen_gemm_mc.py MT_M MT_N MT_K NST CX CY MC_A MC_B NT_B [NAME] [OUT_DIR]

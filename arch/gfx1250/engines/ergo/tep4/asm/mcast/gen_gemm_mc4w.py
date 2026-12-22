@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gfx1250 4-wave (1024-VGPR, 1 wave/SIMD, 2x2 wave layout = 128x128/wave) 256x256x128 BF16 Multicast GEMM.
 
   python3 gen_gemm_mc4w.py CX CY MC_A MC_B [NAME] [OUT_DIR]

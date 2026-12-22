@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/serve/ergo_serve.asm
 ; Ergo (1.1T-A55B, 4x gfx1250 TP4/EP4) OpenAI HTTP/1.1 + SSE serving front end

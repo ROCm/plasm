@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/safetensors_ergo.asm
 ; Zero-libc x86-64 NASM 65-Shard Safetensors Loader for Amazon Ergo (1.1T MXFP4)

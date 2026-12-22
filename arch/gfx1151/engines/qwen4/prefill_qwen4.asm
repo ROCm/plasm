@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1151/engines/qwen4/prefill_qwen4.asm - chunked prompt prefill (gfx1151 port, build_qwen4.sh PF=1)
 ; Overlay: arch/gfx1151/tools/build_qwen4.sh copies this file and prefill_qwen4.inc over the shared

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_df_gqa_splitkv_merge_fp8.asm
 ; FlashDecoding LSE Merge for Batched DFlash2 GQA (d=128, n_q=8/16)

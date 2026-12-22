@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; k_cb_ergo_norm_accum_rows.asm
 ; Tuned & hazard-fixed gfx1250 row-batched RMSNorm + scaled accumulate (dim = 8192):

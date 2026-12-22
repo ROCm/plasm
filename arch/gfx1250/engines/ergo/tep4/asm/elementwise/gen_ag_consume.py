@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Hand-written gfx1250 ASM generator for ergo_ag_consume & ergo_ag_consume_mx.
 
   python3 gen_ag_consume.py MX CH BLOCK [NAME] [OUT_DIR]

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-executable rocjitsu numerical unit tests for MiniMax M3.1 Flash kernels.
 
 Tests every kernel against an FP64 NumPy reference on BOTH:

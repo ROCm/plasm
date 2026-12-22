@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Dense B4/B8 and sparse B4 attention accuracy, plus B4 cold-VRAM timing:
   1. k_qk_gqa_dense_b{4,8}.asm (fused QK-norm+RoPE+KV+IDX+Dense GQA)
   2. k_idx_select_b4_v2.asm (adaptive 8-wave QSA indexer top-512 block selection)

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """pfgen.py - generator for the qwen4 chunked-prefill matrix kernels on gfx1151 (RDNA 3.5, wave32).
 
 Writes LLVM AMDGPU assembly (llvm-mc -mcpu=gfx1151) for every pf_* kernel and a manifest
