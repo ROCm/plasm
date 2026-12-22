@@ -101,6 +101,52 @@ Data layouts (weights preshuffled, KV cache shuffled, routing tiles) are documen
   host with a gfx1250 PyTorch.
 * The importer and converter are generic (`arch/gfx1250/tools/gluon2plasm`, see its README).
 
+## Hand-written expert GEMMs (`asm/ergo_asm_moe_*`)
+
+Replacements for `ergo_moe_up_*` / `ergo_moe_dn_*`, written by hand rather than compiled from Gluon:
+`asm/gen_moe_ksp.py` emits LLVM assembly, and `asm/build_moe_ksp.py` builds it with clang and
+imports the code object with `gluon2plasm` into `asm/ergo_asm_moe_{up,dn}.asm` (with `.inc`), over
+their own macro include `asm/ergo_asm_moe_ext.inc`. `gluon/regen.sh` does not touch them. Each image
+is byte-identical to its code object, and both pass `amdgpu.py --arch gfx1250`.
+
+* Design: persistent G = 256 workgroups. A work item is (tile, 128-column block). Each of the 4
+  waves streams its own K quarter through a private TDM ring, with no barrier inside the K loop.
+  The waves' fp32 partials are reduced in LDS. Up fuses relu^2 + MXFP8 quantization with an LDS
+  output burst; down writes bf16 rows of live tokens only.
+* Inputs differ from the Gluon kernels (details in `asm/moe_ksp_test.py`):
+  * Up's X / XS are pre-gathered in tile order; pad rows are X = 0, XS = 127.
+  * W is packed as [E][N/32][K/128] units of 2176 B: 2048 B of preshuffled FP4, then the 128 B
+    n32k4 scale block. The WS kernarg is unused.
+  * Down takes `tilecnt` (live rows a tile).
+  * Kernarg `g` (+88, 8-byte slot, the kernel reads the low 32 bits) is the number of workgroups
+    launched, G = `grid_x / 128`. It fills the slot that the Gluon kernels give their unused
+    profile-scratch pointer.
+    * The kernels are persistent. There are `Meta[0] * 32` work items for up and
+      `Meta[0] * 64` for down: item i is tile `i % Meta[0]`, 128-column block `i / Meta[0]`.
+      Workgroup w processes items w, w + g, w + 2g, ...
+    * `g` must equal the launched grid:
+      * Smaller: workgroups g and above repeat other workgroups' items (same result, wasted work).
+      * Larger: the items of the missing workgroup slots are never computed.
+    * Any G works (checked at 7, 37, 64 and 256). Use 256, one workgroup a CU on MI455X.
+      The grid does not depend on the routing, so it can be fixed when the graph is built.
+* Check and time on GPU: `make krun && cd asm && python3 build_moe_ksp.py && python3 moe_ksp_test.py`
+  (`build_moe_ksp.py` leaves the checked images in `build/asm_moe_ksp/`). It runs up -> down via krun
+  against numpy for S:experts = 32:8, 40:16 and 448:64, then times S = 32 and 448 with 64 experts.
+* Routing (tests and numbers below): EP4, so each of the S token rows on this rank picks its top 8 of
+  256 experts. About S * 8 / 4 (token, expert) rows land on the 64 local experts, all active, 1.14 GB
+  of W a GEMM.
+  * S = 448 (conc 64 x 7 verify rows) gives about 14 rows an expert.
+  * S = 32 (about 4-5 requests x 7) gives 1 row an expert.
+* Measured on MI455X, 2026-12-22, GPU 0, in us (TB/s of W). The torch harness uses
+  hipModuleLaunch, the median of 11 rounds of 30 dispatches with 50 ms between rounds; the stock
+  columns are the Gluon `m32_n128_k512_b2` kernels. krun is this repo's runner, p50 of PLASM_KPROF
+  GPU timestamps over 50 back-to-back dispatches.
+
+  | S | up stock | up asm | down stock | down asm | chain stock (up+dn+combine) | chain asm | krun up asm | krun down asm |
+  | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+  | 448 | 77.7 (14.7) | 66.9 (17.1) | 81.9 (13.9) | 67.6 (16.9) | 169.1 | 150.9 (-10.8%) | 66.3 | 67.6 |
+  | 32 | 74.0 (15.4) | 64.6 (17.7) | 79.3 (14.4) | 62.7 (18.2) | 164.0 | 143.5 (-12.5%) | 64.9 | 63.0 |
+
 ## Known gaps
 
 * Nothing here has run. Expect the first hardware session to find launch or layout mistakes in
