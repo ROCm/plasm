@@ -104,6 +104,8 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_router_fused_ergo \
 	$(foreach n,01 02 03 04 05 06 07 08 09 10 11 12 13 14,k_cb_qkv_fused_r$(n)_ergo) \
 	k_cb_attn_swa_fused_p4_ergo k_cb_attn_swa_fused_p6_ergo \
+	k_cb_attn_swa_w16_ergo k_cb_attn_swa_w32_ergo \
+	$(foreach n,128 160 192 224,k_cb_qkv_tiles_m$(n)_s6_ergo) $(foreach n,128 160 192 224 256,k_cb_qkv_tiles_m$(n)_s3_ergo) \
 	k_cb_ar1p_tail_tp4_ergo
 # dense BF16 GEMM images selected by ergo_dense_sel.inc (gluon/dense_import.py): all are loaded
 AGENT_KERNELS_REQUIRED += $(patsubst kernels/%.asm,%,$(wildcard kernels/k_cb_dense_*_ergo.asm))
