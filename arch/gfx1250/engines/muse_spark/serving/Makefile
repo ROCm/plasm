@@ -373,11 +373,11 @@ $(BUILD)/k_cb_gemm_fp8_m64_sa_tdm.bin: kernels/k_cb_gemm_fp8_m64_n64_tdm.asm | $
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_extend_pk4_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
-	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_LPT $< -o $@.raw
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_LPT -DP7X_DAP $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_extend_t2_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
-	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_T=2 -DP7X_LPT $< -o $@.raw
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_T=2 -DP7X_LPT -DP7X_DAP $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swadirect.asm | $(BUILD)
