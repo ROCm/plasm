@@ -60,7 +60,7 @@ extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
 extern ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm, ergo_lm_dense
-extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles, ergo_router_big
+extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles, ergo_router_big, ergo_scat_shadd
 extern ergo_sh8
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
@@ -177,6 +177,7 @@ s_sh_q2:        db '--sh-q2',0
 s_sh8:          db '--sh8',0
 s_router_fused: db '--router-fused',0
 s_router_big:   db '--router-big',0
+s_scat_shadd:   db '--scat-shadd',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
 s_dsp_attn2:    db '--dsp-attn2',0
@@ -211,6 +212,7 @@ int_flag_tbl:
     dq s_sh8,        ergo_sh8           ; 1: token-parallel steps compute the shared expert in MXFP8 (weights converted at start)
     dq s_router_fused, ergo_router_fused ; 1: small steps (<= 224 rows) run router GEMM, top-8 and expert buckets as one dispatch
     dq s_router_big, ergo_router_big    ; larger steps of up to this many rows (at most 2,048; 0 = off) do so too, with 64-row router tiles
+    dq s_scat_shadd, ergo_scat_shadd    ; steps of up to this many rows with the shared expert on the second queue (0 = off): one kernel scatters and adds it
     dq s_shq2_max,   ergo_shq2_max      ; ... in steps of up to this many rows
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
     dq s_fast_topk,  ergo_fast_topk     ; 1: one-pass top-K sampling kernel for the target and the drafter
