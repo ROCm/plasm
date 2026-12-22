@@ -90,6 +90,7 @@ static void fill_bind(Dsv41Engine *e, uint8_t *dummy) {
 static void *want_code(const Dsv41Engine *e, const Dsv41Launch *l, int gpu) {
     const int k = l->kernel;
     if (dsv41_launch_gu_bn96(l)) return e->kern_gu_bn96.code[gpu];
+    if (k == K_MOE_DN_SH && l->M <= e->dn_deep_max) return e->kern_dn_deep.code[gpu];
     if (dsv41_kernel_has_tg1(k)) {
         const uint32_t t = dsv41_launch_seam_tg(l);
         if (t != 4) return (t == 1 ? e->kern_tg1 : t == 2 ? e->kern_tg2 : e->kern_tg16)[k].code[gpu];
@@ -491,6 +492,22 @@ int main(int argc, char **argv) {
                     }
                 }
                 CHECK(saw_k4 == 40u * 4u && saw_bn96 == 0u, "M=96 expected 160 k4 + 0 bn96, got %u/%u", saw_k4, saw_bn96);
+                /* the deep DN up to its limit (default 16, then 42), the normal tiled build above: counted by code */
+                CHECK(em.dn_deep_max == 16u && em.kern_dn_deep.code[0] && em.kern_dn_deep.code[0] != em.kern[K_MOE_DN_SH].code[0], "deep DN limit %u or code", em.dn_deep_max);
+                for (int lim = 0; lim < 2; ++lim) {
+                    static const uint32_t ms[6] = {1, 16, 17, 42, 43, 96};
+                    if (lim) em.dn_deep_max = 42;
+                    for (int i = 0; i < 6; ++i) {
+                        const uint32_t n2 = fake_n, deep = ms[i] <= (lim ? 42u : 16u);
+                        uint32_t nd = 0, nt = 0;
+                        step_and_check(&em, ms[i], 0, 0, 0, 0, 9999);
+                        for (uint32_t q = n2; q < fake_n; ++q) {
+                            nd += fake_log[q].desc == em.kern_dn_deep.code[fake_log[q].gpu];
+                            nt += fake_log[q].desc == em.kern[K_MOE_DN_SH].code[fake_log[q].gpu];
+                        }
+                        CHECK(nd == (deep ? 160u : 0u) && nt == (deep ? 0u : 160u), "limit %u M=%u: %u deep + %u tiled DN", em.dn_deep_max, ms[i], nd, nt);
+                    }
+                }
                 dsv41_engine_fini(&em);
             }
         }

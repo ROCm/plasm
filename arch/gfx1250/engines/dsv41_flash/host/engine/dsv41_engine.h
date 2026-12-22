@@ -106,6 +106,8 @@ typedef struct {
     Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
     Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only) */
     Dsv41EngineKernel kern_tg16[K_COUNT];  /* seam 16-token-group prefill variants (dsv41_launch_tg16, push only) */
+    Dsv41EngineKernel kern_dn_deep;        /* K_MOE_DN_SH deep build, M <= dn_deep_max */
+    uint32_t   dn_deep_max;                /* 0 = off */
     Dsv41EngineKernel kern_gu_bn96;        /* M<=16 wide-N MoE GU SH variant (dsv41_launch_gu_bn96) */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
@@ -147,6 +149,9 @@ void dsv41_engine_use_seam_push(int on);
 void dsv41_engine_use_gu_tile(int on);
 void dsv41_engine_use_gu_bn96(int on);
 void dsv41_engine_use_dn_tile(int on);
+/* rows up to which K_MOE_DN_SH runs the deep build (more registers, fewer waves per CU); above: the normal tiled build */
+#define EN_DN_DEEP_MAX_M 16u
+void dsv41_engine_set_dn_deep_max(uint32_t max_m);
 void dsv41_engine_use_dn_deep(int mode);   /* 0 = stock, 1 = deep (d1), 2 = deep + noinv (d2) */
 void dsv41_engine_use_gemm_plane(int on);
 void dsv41_engine_use_gemm_big2d(int on);

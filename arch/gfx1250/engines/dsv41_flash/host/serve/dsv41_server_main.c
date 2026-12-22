@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
         "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
-        "DSV41_PAR_WIRE",
+        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST",
     };
     for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
         const char *v = getenv(sw01[i]);
@@ -359,6 +359,7 @@ int main(int argc, char **argv) {
     static const char *const sub_of[][2] = {
         {"DSV41_GEMM_M32X64_MASK", "DSV41_GEMM_M32X64"}, {"DSV41_GEMM_K4_MASK", "DSV41_GEMM_K4"},
         {"DSV41_SEAM_TG8_MIN", "DSV41_SEAM_TG8"}, {"DSV41_SEAM_TG8_MAX", "DSV41_SEAM_TG8"},
+        {"DSV41_MOE_DN_DEEP_MAX", "DSV41_MOE_DN_DEEP"},
     };
     for (size_t i = 0; i < sizeof sub_of / sizeof *sub_of; ++i) {
         const char *v = getenv(sub_of[i][0]), *on = getenv(sub_of[i][1]);
@@ -492,6 +493,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "server: DSV41_MOE_GU_BN96=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1\n");
             return 2;
         }
+        if (!(flags & PL_FUSE_SHARED)) { fprintf(stderr, "server: DSV41_MOE_GU_BN96=1 needs PL_FUSE_SHARED (%u) in --flags\n", (unsigned)PL_FUSE_SHARED); return 2; }
         dsv41_kernels_use_gu_bn96(1);
         dsv41_engine_use_gu_bn96(1);
         fprintf(stderr, "server: MoE GU SH M <= %u runs k_dsv41_moe_gu_m16_bn96_k8.bin (block %u, LDS %u; M > %u keeps K4)\n",
@@ -504,8 +506,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(dn_deep_env, "2")) dn_deep_mode = 2;
         else { fprintf(stderr, "server: invalid DSV41_MOE_DN_DEEP (want 0, 1=deep, or 2=deep+noinv)\n"); return 2; }
         if (!dn_tile_on) { fprintf(stderr, "server: DSV41_MOE_DN_DEEP=%d requires DSV41_MOE_DN_TILE=1\n", dn_deep_mode); return 2; }
+        if (!(flags & PL_FUSE_SHARED)) { fprintf(stderr, "server: DSV41_MOE_DN_DEEP=%d needs PL_FUSE_SHARED (%u) in --flags\n", dn_deep_mode, (unsigned)PL_FUSE_SHARED); return 2; }
+        const char *dn_max_env = getenv("DSV41_MOE_DN_DEEP_MAX");
+        unsigned long dn_max = EN_DN_DEEP_MAX_M;
+        if (dn_max_env && *dn_max_env) {
+            char *end;
+            dn_max = strtoul(dn_max_env, &end, 10);
+            if (*end || !dn_max || dn_max > PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_MOE_DN_DEEP_MAX, need 1..%u\n", (unsigned)PL_MAX_M); return 2; }
+        }
         dsv41_engine_use_dn_deep(dn_deep_mode);
-        fprintf(stderr, "server: MoE DN SH runs %s\n",
+        dsv41_engine_set_dn_deep_max((uint32_t)dn_max);
+        fprintf(stderr, "server: MoE DN SH M <= %lu runs %s\n", dn_max,
                 dn_deep_mode == 2 ? "k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin (5-bank deep + SCOPE_DEV noinv)"
                                   : "k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin (5-bank deep)");
     }

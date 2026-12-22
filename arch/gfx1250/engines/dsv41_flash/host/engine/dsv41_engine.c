@@ -76,6 +76,7 @@ static uint8_t *slurp(const char *path, size_t *n) {
 /* the code a launch runs: the big variant for M > PL_MAX_M where the kernel needs one */
 static const Dsv41EngineKernel *ekern(const Dsv41Engine *e, const Dsv41Launch *l) {
     if (dsv41_launch_gu_bn96(l)) return &e->kern_gu_bn96;
+    if (l->kernel == K_MOE_DN_SH && l->M <= e->dn_deep_max) return &e->kern_dn_deep;
     if (dsv41_launch_tg1(l)) return &e->kern_tg1[l->kernel];
     if (dsv41_launch_tg2(l)) return &e->kern_tg2[l->kernel];
     if (dsv41_launch_kv4(l)) return &e->kern_kv4[l->kernel];
@@ -102,6 +103,8 @@ void dsv41_engine_use_router_v3(int on) { g_router_v3 = on != 0; }
 void dsv41_engine_use_router_fast(int on) { g_router_fast = on != 0; }
 void dsv41_engine_use_dn_tile(int on) { g_dn_tile = on != 0; }
 void dsv41_engine_use_dn_deep(int mode) { g_dn_deep = mode; }
+static uint32_t g_dn_deep_max = EN_DN_DEEP_MAX_M;
+void dsv41_engine_set_dn_deep_max(uint32_t max_m) { g_dn_deep_max = max_m; }
 
 static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **why) {
     if (g_gemm_big2d && !g_gemm_plane) { *why = "gemm_big2d requires gemm_plane"; return -2; }
@@ -118,7 +121,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     }
     if (g_dn_deep < 0 || g_dn_deep > 2) { *why = "invalid DSV41_MOE_DN_DEEP mode (want 0, 1, or 2)"; return -2; }
     if (g_dn_deep && !g_dn_tile) { *why = "DSV41_MOE_DN_DEEP requires DSV41_MOE_DN_TILE=1"; return -2; }
-    for (int kv = 0; kv < 7 * K_COUNT; ++kv) {          /* variant kv / K_COUNT: 0 base, 1 big, 2 tg1, 3 tg2, 4 kv4, 5 tg16, 6 tg8 */
+    e->dn_deep_max = g_dn_deep ? g_dn_deep_max : 0;
+    for (int kv = 0; kv < 8 * K_COUNT; ++kv) {          /* variant kv / K_COUNT: 0 base, 1 big, 2 tg1, 3 tg2, 4 kv4, 5 tg16, 6 tg8, 7 deep DN */
         const int k = kv % K_COUNT, var = kv / K_COUNT, big = var == 1, tg1 = var == 2, tg2 = var == 3, kv4 = var == 4, tg16 = var == 5,
                   tg8 = var == 6;
         const Dsv41KernelInfo *ki = &dsv41_kernels[k];
@@ -143,7 +147,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         const int rt_fast = g_router_fast && !var && (k == K_ROUTER || k == K_ROUTER_M16);
         const int rt_v3 = g_router_v3 && big && k == K_ROUTER;
         const int rt_v2 = !rt_v3 && g_router_big_v2 && big && k == K_ROUTER;
-        const int dn_deep = g_dn_deep && !var && k == K_MOE_DN_SH;
+        const int dn_deep = var == 7;
+        if (dn_deep && (!g_dn_deep || k != K_MOE_DN_SH)) continue;
         const int plane = g_gemm_plane && k >= K_GEMM_M1 && k <= K_GEMM_M6;
         if (big2d) {
             snprintf(name, sizeof name, "k_dsv41_gemm_mxfp8_big2d.bin");
@@ -165,7 +170,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                      push ? "_push" : "",
                      tile ? "_tile" : plane ? "_plane" : "");
         } else snprintf(name, sizeof name, "%s", ki->blob);
-        Dsv41EngineKernel *ek = big ? &e->kern_big[k] : tg1 ? &e->kern_tg1[k] : tg2 ? &e->kern_tg2[k] : kv4 ? &e->kern_kv4[k] : tg16 ? &e->kern_tg16[k] : tg8 ? &e->kern_tg8[k] : &e->kern[k];
+        Dsv41EngineKernel *ek = big ? &e->kern_big[k] : tg1 ? &e->kern_tg1[k] : tg2 ? &e->kern_tg2[k] : kv4 ? &e->kern_kv4[k] : tg16 ? &e->kern_tg16[k] : tg8 ? &e->kern_tg8[k] : dn_deep ? &e->kern_dn_deep : &e->kern[k];
         uint8_t *b = NULL;
         size_t n = 0;
         char p[4096];
@@ -186,6 +191,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
         if (!b && rt_fast) { *why = k == K_ROUTER_M16 ? "missing k_dsv41_router_fast_m16.bin" : "missing k_dsv41_router_fast.bin"; return -2; }
         if (!b && g_gu_bn96 && !var && k == K_MOE_GU_SH) { *why = "missing k_dsv41_moe_gu_w4a8_sh_k4_tile.bin (M > 16 fallback for BN96)"; return -2; }
+        if (!b && g_dn_deep && !var && k == K_MOE_DN_SH) { *why = "missing k_dsv41_moe_dn_w4a8_k640_sh_tile.bin (rows above the deep DN limit)"; return -2; }
         if (!b && dn_deep) { *why = g_dn_deep == 2 ? "missing k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin"
                                                    : "missing k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin"; return -2; }
         if (!b && rt_v3) { *why = "missing k_dsv41_router_v3.bin"; return -2; }
