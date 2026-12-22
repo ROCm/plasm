@@ -214,6 +214,18 @@ int dsv41_kernels_use_gemm_tdm_mask(int mask) { return dsv41_gemm_tdm_apply(dsv4
 int dsv41_gemm_m16_inreg_enabled(void) { return g_gemm_m16_inreg; }
 void dsv41_kernels_use_router_big_v2(int on) { g_router_big_v2 = on != 0; }
 void dsv41_kernels_use_router_v3(int on) { g_router_v3 = on != 0; }
+static int g_router_bf16_tdm;
+void dsv41_kernels_use_router_bf16_tdm(int on) { g_router_bf16_tdm = on != 0; }
+int dsv41_router_bf16_tdm_enabled(void) { return g_router_bf16_tdm; }
+int dsv41_router_v3_enabled(void) { return g_router_v3; }
+unsigned dsv41_launch_router_kt(const Dsv41Launch *l) {
+    if (!g_router_bf16_tdm || !g_router_v3 || l->kernel != K_ROUTER || l->layer >= 40) return 0;
+    return l->M == 384 ? 128 : l->M == 1024 ? 64 : 0;
+}
+static uint32_t router_v3_lds(const Dsv41Launch *l) {
+    const unsigned kt = dsv41_launch_router_kt(l);
+    return kt == 128 ? PL_ROUTER_K128_LDS : kt == 64 ? PL_ROUTER_K64_LDS : PL_ROUTER_V3_LDS;
+}
 void dsv41_kernels_use_router_fast(int on) { g_router_fast = on != 0; }
 int dsv41_router_fast_enabled(void) { return g_router_fast; }
 
@@ -773,7 +785,7 @@ static int moe(Ctx *c) {
     if (rt) {
         rt->wt = W_ROUTER;
         if (fast_rt) rt->lds = M <= 16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
-        else if (big_rt_v3) rt->lds = PL_ROUTER_V3_LDS;
+        else if (big_rt_v3) rt->lds = router_v3_lds(rt);
         else if (big_rt_v2) rt->lds = PL_ROUTER_BIG_V2_LDS;
     }
     if (c->p->flags & PL_FUSE_SHARED) {
@@ -1081,7 +1093,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         }
         if (l->kernel == K_ROUTER && (g_router_v3 || g_router_big_v2) && dsv41_launch_big(l)) {
             const uint32_t E = l->layer >= 40 ? 128u : E_ROUTED;
-            const uint32_t want_lds = g_router_v3 ? PL_ROUTER_V3_LDS : PL_ROUTER_BIG_V2_LDS;
+            const uint32_t want_lds = g_router_v3 ? router_v3_lds(l) : PL_ROUTER_BIG_V2_LDS;
             if (l->block != 256u || l->lds != want_lds || l->grid_wgs != cdiv(l->M, 32u) * (E / 32u)) {
                 *why = "router_big v2/v3 block, LDS or grid differs from blob"; return (int)i + 1;
             }

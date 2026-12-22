@@ -358,6 +358,7 @@ int main(int argc, char **argv) {
     static const char *const sw01[] = {
         "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
         "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
+        "DSV41_ROUTER_BF16_TDM",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
         "DSV41_SEAM_TG4C", "DSV41_SEAM_WIDE",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
@@ -652,6 +653,12 @@ int main(int argc, char **argv) {
     const int rt_v3_on = rt_v3_env && !strcmp(rt_v3_env, "1");
     if (rt_v2_on && rt_v3_on) {
         fprintf(stderr, "server: DSV41_ROUTER_V3=1 and DSV41_ROUTER_BIG_V2=1 are mutually exclusive\n"); return 2;
+    }
+    const char *rt_tdm = getenv("DSV41_ROUTER_BF16_TDM");
+    if (rt_tdm && !strcmp(rt_tdm, "1")) {
+        if (!rt_v3_on) { fprintf(stderr, "server: DSV41_ROUTER_BF16_TDM=1 needs DSV41_ROUTER_V3=1\n"); return 2; }
+        dsv41_kernels_use_router_bf16_tdm(1);
+        fprintf(stderr, "server: router target at M=384 uses KT128 and M=1024 uses KT64, other big steps use V3\n");
     }
     if (rt_v3_on) {
         dsv41_kernels_use_router_v3(1);

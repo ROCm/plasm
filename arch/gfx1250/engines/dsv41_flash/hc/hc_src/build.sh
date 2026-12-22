@@ -3,7 +3,7 @@
 # prefill; not in the default set until its GPU check passes). CPU only.
 # Usage: hc_src/build.sh [seam|seam_tg1|seam_tg2|seam_push|seam_tg1_push|seam_tg1_v2_push|seam_tg2_push|seam_tg8_push|
 #        seam_tg4c_push|seam_tg8w_push|seam_tg16w_push|
-#        seam_tg16_push|push|router|router_m16|router_big|router_v3 ...]
+#        seam_tg16_push|push|router|router_m16|router_big|router_v3|router_v3_kt64|router_v3_kt128 ...]
 #        (default: seam push router router_m16)
 set -e
 # quiet: run a command, print only its last line; on failure print all of it and stop (a "| tail -1"
@@ -56,6 +56,10 @@ for t in $targets; do
     router_m16) one router_m16 dsv41_router.cpp dsv41_router header_router_m16.txt "-DRT_MAX_M=16" _m16 ;;
     router_big) one router_big dsv41_router.cpp dsv41_router_big header_router.txt "" "" ;;
     # unified 32-row-tile router for M > 96
+    router_v3_kt64|router_v3_kt128)
+        kt=${t#router_v3_kt}
+        one "$t" dsv41_router_bf16_tdm.cpp dsv41_router_v3 header_bf16_tdm.txt \
+            "-DRT_BARRIER=1 -DRT_KT=$kt -DRT_DEPTH=2 -DRT_TAIL_COUNTS=1" "_kt$kt" ;;
     router_v3)       one router_v3 dsv41_router_v3.cpp dsv41_router_v3 header_router_v3.txt "-Ihc_src" "" ;;
     # fast 16x16 per-WG 8-wave in-WG split-K BF16 router for M <= 96 and M <= 16
     router_fast)     one router_fast dsv41_router_fast.cpp dsv41_router_fast header_router_fast.txt "-Ihc_src -DRT_MAX_M=96" "" ;;

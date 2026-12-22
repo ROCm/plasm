@@ -104,6 +104,7 @@ typedef struct {
     Dsv41EngineKernel kern_tg1[K_COUNT];   /* seam 1-token-group variants (dsv41_launch_tg1) */
     Dsv41EngineKernel kern_tg2[K_COUNT];   /* seam 2-token-group variants (dsv41_launch_tg2) */
     Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
+    Dsv41EngineKernel router_kt64, router_kt128;
     Dsv41EngineKernel kern_tg8w, kern_tg16w;   /* K_HC_SEAM without the other call shapes (dsv41_launch_seam_wide, push only) */
     Dsv41EngineKernel kern_tg4c[K_COUNT];  /* seam 4-token-cluster variants (dsv41_launch_tg4c, push only) */
     Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only) */

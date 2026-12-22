@@ -76,6 +76,8 @@ static uint8_t *slurp(const char *path, size_t *n) {
 /* the code a launch runs: the big variant for M > PL_MAX_M where the kernel needs one */
 static const Dsv41EngineKernel *ekern(const Dsv41Engine *e, const Dsv41Launch *l) {
     if (dsv41_launch_gu_bn96(l)) return &e->kern_gu_bn96;
+    const unsigned kt = dsv41_launch_router_kt(l);
+    if (kt) return kt == 128 ? &e->router_kt128 : &e->router_kt64;
     if (dsv41_launch_gu_mid(l)) return &e->kern_gu_mid;
     if (l->kernel == K_MOE_DN_SH && l->M <= e->dn_deep_max) return &e->kern_dn_deep;
     if (dsv41_launch_seam_wide(l)) return dsv41_launch_seam_wide(l) == 8 ? &e->kern_tg8w : &e->kern_tg16w;
@@ -185,6 +187,9 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (dsv41_wqb_in_enabled() && !g_gemm_plane) { *why = "wqb_in requires gemm_plane"; return -2; }
     if (dsv41_wqb_in_enabled() && !(e->flags & PL_FUSE_EPI)) { *why = "wqb_in requires PL_FUSE_EPI"; return -2; }
     if (g_gemm_m16_inreg && !g_gemm_plane) { *why = "gemm_m16_inreg requires gemm_plane"; return -2; }
+    if (dsv41_router_bf16_tdm_enabled() && (!g_router_v3 || !dsv41_router_v3_enabled())) {
+        *why = "router BF16 TDM needs router_v3 in planner and engine"; return -2;
+    }
     if (g_router_v3 && g_router_big_v2) { *why = "router_v3 and router_big_v2 are mutually exclusive"; return -2; }
     if (g_router_fast != dsv41_router_fast_enabled()) { *why = "router_fast mismatch between planner and engine"; return -2; }
     if (g_gu_bn96 != dsv41_gu_bn96_enabled()) { *why = "gu_bn96 mismatch between planner and engine"; return -2; }
@@ -200,9 +205,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (g_dn_deep && !g_dn_tile) { *why = "DSV41_MOE_DN_DEEP requires DSV41_MOE_DN_TILE=1"; return -2; }
     if (g_dn_deep && (!g_dn_deep_max || g_dn_deep_max > PL_MAX_M)) { *why = "invalid deep DN row limit"; return -2; }
     e->dn_deep_max = g_dn_deep ? g_dn_deep_max : 0;
-    for (int kv = 0; kv < 11 * K_COUNT; ++kv) {          /* variant kv / K_COUNT: 0 base, 1 big, 2 tg1, 3 tg2, 4 kv4, 5 tg16, 6 tg8, 7 deep DN, 8 tg4c, 9 tg8w, 10 tg16w */
+    for (int kv = 0; kv < 13 * K_COUNT; ++kv) {          /* variant kv / K_COUNT: 0 base, 1 big, 2 tg1, 3 tg2, 4 kv4, 5 tg16, 6 tg8, 7 deep DN, 8 tg4c, 9 tg8w, 10 tg16w, 11 router KT64, 12 router KT128 */
         const int k = kv % K_COUNT, var = kv / K_COUNT, big = var == 1, tg1 = var == 2, tg2 = var == 3, kv4 = var == 4, tg16 = var == 5,
                   tg8 = var == 6, tg4c = var == 8, tg8w = var == 9, tg16w = var == 10, wide = tg8w || tg16w;
+        const int rt_kt = var == 11 ? 64 : var == 12 ? 128 : 0;
+        if (rt_kt && (k != K_ROUTER || !dsv41_router_bf16_tdm_enabled())) continue;
         const Dsv41KernelInfo *ki = &dsv41_kernels[k];
         if (!ki->blob || (big && !dsv41_kernel_needs_big(k)) || ((tg1 || tg2 || tg16 || tg8 || tg4c) && !dsv41_kernel_has_tg1(k)) || (wide && k != K_HC_SEAM)) continue;
         if (k == K_ATTN_INV && !dsv41_attn_inv_enabled()) continue;
@@ -245,6 +252,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             snprintf(name, sizeof name, "k_dsv41_gemm_mxfp8_m16x32_inreg.bin");
         } else if (rt_fast) {
             snprintf(name, sizeof name, "%s", k == K_ROUTER_M16 ? "k_dsv41_router_fast_m16.bin" : "k_dsv41_router_fast.bin");
+        } else if (rt_kt) {
+            snprintf(name, sizeof name, "k_dsv41_router_v3_kt%d.bin", rt_kt);
         } else if (rt_v3) {
             snprintf(name, sizeof name, "k_dsv41_router_v3.bin");
         } else if (rt_v2) {
@@ -259,7 +268,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                      push ? "_push" : "",
                      tile ? "_tile" : plane ? "_plane" : "");
         } else snprintf(name, sizeof name, "%s", ki->blob);
-        Dsv41EngineKernel *ek = big ? &e->kern_big[k] : tg1 ? &e->kern_tg1[k] : tg2 ? &e->kern_tg2[k] : kv4 ? &e->kern_kv4[k] : tg16 ? &e->kern_tg16[k] : tg8 ? &e->kern_tg8[k] : tg4c ? &e->kern_tg4c[k] : tg8w ? &e->kern_tg8w : tg16w ? &e->kern_tg16w : dn_deep ? &e->kern_dn_deep : &e->kern[k];
+        Dsv41EngineKernel *ek = rt_kt == 64 ? &e->router_kt64 : rt_kt == 128 ? &e->router_kt128 : big ? &e->kern_big[k] : tg1 ? &e->kern_tg1[k] : tg2 ? &e->kern_tg2[k] : kv4 ? &e->kern_kv4[k] : tg16 ? &e->kern_tg16[k] : tg8 ? &e->kern_tg8[k] : tg4c ? &e->kern_tg4c[k] : tg8w ? &e->kern_tg8w : tg16w ? &e->kern_tg16w : dn_deep ? &e->kern_dn_deep : &e->kern[k];
         uint8_t *b = NULL;
         size_t n = 0;
         char p[4096];
@@ -291,6 +300,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
         if (!b && dn_deep) { *why = g_dn_deep == 2 ? "missing k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin"
                                                    : "missing k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin"; return -2; }
+        if (!b && rt_kt) { *why = "missing router BF16 TDM image"; return -2; }
         if (!b && rt_v3) { *why = "missing k_dsv41_router_v3.bin"; return -2; }
         if (!b && rt_v2) { *why = "missing k_dsv41_router_big_v2.bin"; return -2; }
         if (!b && big && k == K_MOE_GU) { *why = "missing k_dsv41_moe_gu_w4a8_big_tile.bin"; return -2; }
@@ -310,11 +320,20 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (lds != (tg1 ? PL_SEAM_TG1_LDS : tg2 ? PL_SEAM_TG2_LDS : tg16 || tg16w ? PL_SEAM_TG16_LDS : tg8 || tg8w ? PL_SEAM_TG8_LDS : tg4c ? PL_SEAM_TG4C_LDS :
                     big2d ? PL_GEMM_BIG2D_LDS :
                     rt_fast ? (k == K_ROUTER_M16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS) :
+                    rt_kt == 64 ? PL_ROUTER_K64_LDS : rt_kt == 128 ? PL_ROUTER_K128_LDS :
                     rt_v3 ? PL_ROUTER_V3_LDS :
                     rt_v2 ? PL_ROUTER_BIG_V2_LDS :
                     big && k == K_MOE_GU ? PL_GU_BIG_LDS :
                     big && k == K_MOE_DN ? PL_DN_BIG_LDS : ki->lds) || karg != ki->karg_size) { free(b); *why = "blob header differs from the kernel table"; return -2; }
         if (priv || entry != 256 || kprops != 0x0408) { free(b); *why = "blob descriptor: scratch, entry or properties unexpected"; return -2; }
+        if (rt_kt) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if ((rt_kt == 64 && (n != 26092u || tag != UINT64_C(0x6db82edb4c34c5a2))) ||
+                (rt_kt == 128 && (n != 25660u || tag != UINT64_C(0x36949030a4b4b038)))) {
+                free(b); *why = "wrong router BF16 TDM image"; return -2;
+            }
+        }
         /* Catch stale wide builds even when their descriptors match the generic images. */
         if (tg4c || wide) {
             uint64_t tag = UINT64_C(14695981039346656037);

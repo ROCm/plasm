@@ -331,6 +331,14 @@ void dsv41_kernels_use_router_big_v2(int on);
  * (ceil(M/32) * (E/32) WGs, block 256, LDS 51460). */
 #define PL_ROUTER_V3_LDS 51460u
 void dsv41_kernels_use_router_v3(int on);
+/* DSV41_ROUTER_BF16_TDM=1 requires V3. Target only, two measured row counts.
+ * The same 32 x 32 grid and 96-byte ABI apply. Draft (128 experts) keeps V3. */
+#define PL_ROUTER_K64_LDS 149008u
+#define PL_ROUTER_K128_LDS 280080u
+void dsv41_kernels_use_router_bf16_tdm(int on);
+int dsv41_router_bf16_tdm_enabled(void);
+int dsv41_router_v3_enabled(void);
+unsigned dsv41_launch_router_kt(const Dsv41Launch *l);
 /* opt-in (DSV41_ROUTER_FAST=1): K_ROUTER (17 <= M <= 96) runs k_dsv41_router_fast.bin
  * (ceil(M/16) * (E/16) WGs, block 256, LDS 49592, 7 u32 counters) and K_ROUTER_M16 (M <= 16)
  * runs k_dsv41_router_fast_m16.bin ((E/16) WGs, block 256, LDS 11912, 1 u32 counter). */
