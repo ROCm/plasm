@@ -450,7 +450,8 @@ Fatal on every target:
 - a word LLVM cannot decode (`.long`, `<unknown>`);
 - an instruction it decodes with a remark in its operands: `/*Invalid immediate*/`,
   `/* wave_shl is not supported starting from GFX10 */` and the like. The one remark that is not a
-  complaint, the `/*v257*/` register alias of gfx1250, is fine;
+  complaint is the alias gfx1250 prints behind a VGPR above v255: `/*v257*/` behind a register,
+  `/*v[258:261]*/` behind a register group. Those two forms are fine, and nothing else in a remark is;
 - a tensor instruction with an operand that is not a register group (a byte that is no register
   makes LLVM print a "literal" assembled from the instruction's own dwords);
 - `v_illegal` (the all-zero word on gfx10 and later) in front of the last `s_endpgm`; zero padding
@@ -474,6 +475,47 @@ prefix and `tensor_load_to_lds`. Nothing else is rewritten, and a word LLVM itse
 without a remark, is never waived. The list was checked against every verifier call of every make
 target in the tree and against every kernel source assembled with its default options: none changes
 its result.
+
+The compiled Ergo TEP4 kernels of gfx1250 (`arch/gfx1250/engines/ergo/tep4`) have the same `0x80`
+filler on more instructions, and the gfx1250 list names each of them:
+
+- filler in the third source field: the VOP3 compares `v_cmp_lt_f32`, `v_cmp_eq_f32`, `v_cmp_gt_f32`,
+  `v_cmp_lg_f32`, `v_cmp_eq_u16`, `v_cmp_ne_u16`, `v_cmp_lt_i32`, `v_cmp_gt_i32`, `v_cmp_ge_i32`,
+  `v_cmp_eq_u32`, `v_cmp_le_u32`, `v_cmp_gt_u32`, `v_cmp_ne_u32` and `v_cmp_lt_i64`, the VOP3 form of
+  `v_xor_b32`, and `v_cvt_scalef32_pk8_fp8_f32`, `v_ldexp_f32`, `v_mul_lo_u32`, `v_mul_hi_u32`,
+  `v_writelane_b32`, `v_maximum_f32`;
+- filler in the second and third source field: `v_s_exp_f32`, `v_s_rcp_f32`.
+
+Three more things come with those kernels:
+
+- **A literal operand.** A source field that holds `0xFF` takes a 32-bit literal from the dword
+  behind the instruction, which is then one dword wider. An entry names the one source field that may
+  do so; the literal is part of the instruction and is not judged as an instruction of its own.
+  Entries with a literal first source: `v_cmp_lt_f32`, `v_cmp_gt_f32`, `v_cmp_lg_f32`, `v_cmp_eq_u16`,
+  `v_cmp_ne_u16`, `v_cmp_gt_i32`, `v_cmp_eq_u32`, `v_cmp_gt_u32`, `v_mul_lo_u32`, `v_pk_mul_f32`,
+  `v_pk_add_f32`; with a literal second source: `v_cvt_scale_pk8_bf16_fp8` (its scale). A literal in
+  the other source, or in an entry that names none, fails as before.
+- **An instruction the first listing hides.** The second dword of a non-canonical instruction, read
+  as an instruction of its own, can take the word behind it as its literal (`v_pk_add_f32` with
+  `neg_hi` set reads as `v_fmaak_f32`). That word may be the first one of another listed instruction,
+  and LLVM lists it as raw data only once the instruction in front of it decodes. So the private copy
+  is listed again as long as a listing shows a raw word that an entry covers, and the last listing
+  is the one that is judged.
+- **`v_mov_b16`** (VOP1 opcode `0x1C`, and VOP3 opcode `0x19C` with the filler in both unused source
+  fields). The LLVM 22 disassembler decodes it for gfx1250 only with `--mattr=+real-true16`. The
+  kernel is not listed with that attribute as a whole, because `kbundle.py` reads the operands of the
+  default listing; the two entries carry the attribute instead. The canonical dwords of every
+  `v_mov_b16` of a kernel are put back to back in a stream of their own, `s_endpgm` behind the last,
+  and listed once with the attribute: each must decode to the named `v_mov_b16_e32` or
+  `v_mov_b16_e64`, of the listed width, and the stream must hold nothing else (no raw word, no remark,
+  no note). In the private copy `s_nop` words of the same width stand in for them, so the default
+  listing stays aligned and judges every other word as before. The listing handed to the hot-swap
+  gate shows the instruction as decoded, not the `s_nop` words, so its registers and its start are
+  checked there. The `VERIFY NOTE` reports them as `true16:v_mov_b16_e32` and `true16:v_mov_b16_e64`.
+  The VOP3 form without the filler matches no entry and fails.
+
+With these entries all 52 TEP4 kernels pass `make verify` there. The kernel bytes are not changed,
+`--strict` still takes no entry, and a raw word that matches no entry still fails.
 
 A kernel may keep a constant table behind its code; the two rope kernels of the gfx1201 Qwen4 engine
 end with 32 frequencies behind their last `s_endpgm`. Every word of a stream is judged as an

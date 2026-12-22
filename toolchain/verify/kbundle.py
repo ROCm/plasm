@@ -354,9 +354,9 @@ SCALAR_REFUSED = (
 )
 # Everything else. Vector instructions: all but the ones that address a register through M0
 # (v_movreld, v_movrels, v_movrelsd, v_swaprel) and the illegal-opcode trap. The LDS and memory
-# families are closed by shape, because cache control and state shared between kernels hide there under
-# many names (global_inv, global_wb, buffer_wbinvl1, buffer_gl0_inv, ds_gws_*, ds_ordered_count, ...):
-# an instruction of those families is a load, a store or an atomic, or it is refused.
+# families are closed by shape: control of the caches and state shared between kernels hide there under
+# many names (global_inv, global_wb, buffer_wbinvl1, buffer_gl0_inv, ds_gws_*, ds_ordered_count, ...),
+# so an instruction of those families is a load, a store or an atomic, or it is refused.
 VECTOR_REFUSED_RE = re.compile(r"^v_[a-z]*rel|^v_illegal")
 MEMORY_PREFIXES = ("global_", "flat_", "scratch_", "buffer_", "tbuffer_")
 MEMORY_ALLOWED_RE = re.compile(r"^(?:global|flat|scratch|buffer|tbuffer)_(?:load|store|atomic)_(?!monitor)")
