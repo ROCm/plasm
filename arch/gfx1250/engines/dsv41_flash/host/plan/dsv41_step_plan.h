@@ -416,6 +416,8 @@ int dsv41_seam_tg8_enabled(void);
 #define PL_SEAM_TG4C_MIN_M 64u
 #define PL_SEAM_TG4C_MAX_M 96u
 #define PL_SEAM_TG4C_LDS   29076u
+/* Server WIDE preset. The normal TG8 ceiling remains independent. */
+#define PL_SEAM_WIDE_TG8_MAX_M 224u
 void dsv41_kernels_use_seam_tg4c(int on);
 int dsv41_launch_tg4c(const Dsv41Launch *l);
 int dsv41_seam_tg4c_enabled(void);

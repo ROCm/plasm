@@ -369,6 +369,8 @@ int main(int argc, char **argv) {
     }
     const char *rr_env = getenv("DSV41_DECODE_RR");
     if (rr_env && *rr_env && strcmp(rr_env, "0") && strcmp(rr_env, "1") && strcmp(rr_env, "2")) { fprintf(stderr, "server: DSV41_DECODE_RR=%s: want 0, 1 or 2\n", rr_env); return 2; }
+    const char *sw = getenv("DSV41_SEAM_WIDE");
+    const int seam_wide = sw && !strcmp(sw, "1");
     /* limits and masks of a switch that is off: legal (an A/B run turns the switch alone), but say so */
     static const char *const sub_of[][2] = {
         {"DSV41_GEMM_M32X64_MASK", "DSV41_GEMM_M32X64"}, {"DSV41_GEMM_K4_MASK", "DSV41_GEMM_K4"},
@@ -377,6 +379,7 @@ int main(int argc, char **argv) {
     };
     for (size_t i = 0; i < sizeof sub_of / sizeof *sub_of; ++i) {
         const char *v = getenv(sub_of[i][0]), *on = getenv(sub_of[i][1]);
+        if (seam_wide && !strcmp(sub_of[i][1], "DSV41_SEAM_TG8")) continue;
         if (v && *v && !(on && *on && strcmp(on, "0"))) fprintf(stderr, "server: %s has no effect without %s\n", sub_of[i][0], sub_of[i][1]);
     }
     const char *gu_k4 = getenv("DSV41_MOE_GU_SH_K4");   /* opt-in: 4-wave shared GU blob (A/B) */
@@ -700,39 +703,39 @@ int main(int argc, char **argv) {
     const char *spush = getenv("DSV41_SEAM_PUSH");
     if (spush && !strcmp(spush, "1")) { dsv41_engine_use_seam_push(1); fprintf(stderr, "server: seam runs the push builds (k_dsv41_hc_seam*_push.bin)\n"); }
     const char *tg16 = getenv("DSV41_SEAM_TG16");
-    if (tg16 && !strcmp(tg16, "1")) {
+    const char *tg8 = getenv("DSV41_SEAM_TG8"), *tg4c = getenv("DSV41_SEAM_TG4C");
+    if (seam_wide) {
+        if (!spush || strcmp(spush, "1")) { fprintf(stderr, "server: DSV41_SEAM_WIDE=1 needs DSV41_SEAM_PUSH=1\n"); return 2; }
+        if ((tg4c && !strcmp(tg4c, "0")) || (tg8 && !strcmp(tg8, "0")) || (tg16 && !strcmp(tg16, "0"))) {
+            fprintf(stderr, "server: DSV41_SEAM_WIDE=1 conflicts with disabled TG4C, TG8 or TG16\n"); return 2;
+        }
+        dsv41_kernels_use_seam_wide(1);
+        fprintf(stderr, "server: seam wide groups for mixes: TG4C 65..96, TG8W 97..%u, TG16W above\n", PL_SEAM_WIDE_TG8_MAX_M);
+    }
+    if (seam_wide || (tg16 && !strcmp(tg16, "1"))) {
         const char *ps = getenv("DSV41_SEAM_PUSH");
         if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_TG16=1 needs DSV41_SEAM_PUSH=1 (push-only build)\n"); return 2; }
         dsv41_kernels_use_seam_tg16(1);
-        fprintf(stderr, "server: seam M > %u runs k_dsv41_hc_seam_tg16_push.bin (16-token groups, WMMA mixes)\n", PL_SEAM_TG16_MIN_M);
+        if (!seam_wide) fprintf(stderr, "server: seam M > %u runs k_dsv41_hc_seam_tg16_push.bin (16-token groups, WMMA mixes)\n", PL_SEAM_TG16_MIN_M);
     }
-    const char *tg8 = getenv("DSV41_SEAM_TG8");
-    if (tg8 && !strcmp(tg8, "1")) {
+    if (seam_wide || (tg8 && !strcmp(tg8, "1"))) {
         const char *ps = getenv("DSV41_SEAM_PUSH");
         if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_TG8=1 needs DSV41_SEAM_PUSH=1 (push-only build)\n"); return 2; }
-        unsigned long lo = PL_SEAM_TG8_MIN_M, hi = PL_SEAM_TG8_MAX_M;
+        unsigned long lo = PL_SEAM_TG8_MIN_M, hi = seam_wide ? PL_SEAM_WIDE_TG8_MAX_M : PL_SEAM_TG8_MAX_M;
         const char *s_lo = getenv("DSV41_SEAM_TG8_MIN"), *s_hi = getenv("DSV41_SEAM_TG8_MAX");
         char *end;
         if (s_lo && *s_lo) { lo = strtoul(s_lo, &end, 10); if (*end) lo = 0; else if (!lo) lo = 1; }
         if (s_hi && *s_hi) { hi = strtoul(s_hi, &end, 10); if (*end) hi = 0; }
+        if (seam_wide && ((lo != PL_SEAM_TG8_MIN_M && lo != PL_SEAM_TG4C_MAX_M) || hi != PL_SEAM_WIDE_TG8_MAX_M)) {
+            fprintf(stderr, "server: DSV41_SEAM_WIDE=1 sets the TG8 limits, omit TG8_MIN and TG8_MAX\n"); return 2;
+        }
         if (lo < PL_SEAM_TG1_MAX_M || hi <= lo || hi > PL_MAX_M_BIG) {
             fprintf(stderr, "server: DSV41_SEAM_TG8_MIN/_MAX need %u <= min < max <= %u\n", PL_SEAM_TG1_MAX_M, (unsigned)PL_MAX_M_BIG); return 2;
         }
         dsv41_kernels_use_seam_tg8(1, (uint32_t)lo, (uint32_t)hi);
-        fprintf(stderr, "server: seam %lu < M <= %lu runs k_dsv41_hc_seam_tg8_push.bin (8-token groups, wide phase 1)\n", lo, hi);
+        if (!seam_wide) fprintf(stderr, "server: seam %lu < M <= %lu runs k_dsv41_hc_seam_tg8_push.bin (8-token groups, wide phase 1)\n", lo, hi);
     }
-    const char *sw = getenv("DSV41_SEAM_WIDE");
-    if (sw && !strcmp(sw, "1")) {
-        const char *ps = getenv("DSV41_SEAM_PUSH");
-        if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_WIDE=1 needs DSV41_SEAM_PUSH=1 (push-only builds)\n"); return 2; }
-        if ((!tg8 || strcmp(tg8,"1")) && (!tg16 || strcmp(tg16,"1"))) {
-            fprintf(stderr, "server: DSV41_SEAM_WIDE=1 needs TG8 or TG16\n"); return 2;
-        }
-        dsv41_kernels_use_seam_wide(1);
-        fprintf(stderr, "server: ordinary seams of the tg8 / tg16 ranges run k_dsv41_hc_seam_tg8w_push.bin / _tg16w_push.bin\n");
-    }
-    const char *tg4c = getenv("DSV41_SEAM_TG4C");
-    if (tg4c && !strcmp(tg4c, "1")) {
+    if (seam_wide || (tg4c && !strcmp(tg4c, "1"))) {
         const char *ps = getenv("DSV41_SEAM_PUSH");
         if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_TG4C=1 needs DSV41_SEAM_PUSH=1 (push-only build)\n"); return 2; }
         if (dsv41_seam_tg1_max() > PL_SEAM_TG4C_MIN_M) {
