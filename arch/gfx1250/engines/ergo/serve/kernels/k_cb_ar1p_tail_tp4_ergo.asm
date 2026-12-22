@@ -15,12 +15,12 @@
 ;                                                behind it WITHOUT a barrier: it loads the norm vectors and the residual
 ;                                                while the producer runs, then takes the partials as they land.
 ;         -DSCAT   k_cb_scat_ar1p_tail_tp4_ergo  the producer is fused in (k_cb_ergo_moe_norm_scatter_y16_ergo): the
-;                                                dispatch's first 2 M workgroups are scatters, the last M are tails.
+;                                                dispatch has 2 M scatter workgroups and M tails (see Launch).
 ;                                                Scatter 2 m + p forms columns 4096 p .. + 4095 of row m's sum over its
 ;                                                routes, w * RMSNorm(y) * exp_norm, and pushes them to all four inboxes
 ;                                                (two CUs a row: one CU issues remote stores slowly). A scatter waits for
-;                                                nothing and scatters start before tails, so the tails' polling cannot
-;                                                keep a scatter from running.
+;                                                nothing, and tails alone never fill the CUs (M < 192), so their polling
+;                                                cannot keep a scatter from running.
 ;         -DAR_NORM k_cb_ar1p_norm_tp4_ergo     as the default build, but the output is the all-reduce's RMSNorm alone:
 ;                                                res[m] = br / rms(br) * post_w in F32 (the shared expert, small steps)
 ;
@@ -47,9 +47,11 @@
 ; +0x98 u64 addend    f32[M, 8192] or NULL
 ; SCAT: +0xB0 u64 tile_y bf16[tiles * BM, 8192], tok_tile_slot i32[M, 8], topk_weights f32[M, 8], exp_norm f32[64, 8192]
 ;       +0xD0 u64 tile_local_e i32[tiles]   +0xD8 u32 tile_shift (log2 BM), -
-; Launch: block_x = 1024, grid_x = M * 1024, lds 512. SCAT: grid_x = 3 * M * 1024, lds 200000: more than half of a CU's,
-; so each workgroup has a CU of its own. From 86 rows on (3 M > 256) the last tails would otherwise share one with a
-; scatter, and their loads would queue behind its remote stores (98 rows: 14.7 us instead of 13.2).
+; Launch: block_x = 1024, grid_x = M * 1024, lds 512. SCAT: grid_x = 3 * M * 1024, lds 200000, except for 86..102 rows: 1024.
+; A tail must not share a CU with a scatter: its loads would queue behind the remote stores, for round trips. 200000 B
+; (more than half of a CU's LDS) keep every workgroup alone, but with 3 M > 256 the last tails wait for a CU. For 86..102
+; rows two workgroups a CU are allowed and the numbering puts tails beside tails (98 rows: 11.8 us, alone 13.2, tails
+; beside scatters 14.7). Where a workgroup lands matters for the speed only.
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"
@@ -247,6 +249,9 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
 %define VSQ       28                                ; v[28:33] norm sums, then factors (over VYN once that is consumed)
 %define VEN(i)    (40 + 4 * (i))                    ; exp_norm of route i in the lane's columns (4)
 %define NRT       6                                 ; routes a pass
+%define N_CU        256
+%define PAIR_MIN_M  86                              ; 3 M > N_CU
+%define PAIR_MAX_M  102                             ; 3 M - N_CU <= N_CU - 2 M: every tail past N_CU meets a tail
 %macro S_MOVRELD 2 ; s[%1 + m0] = s%2
     dd (0xBE804200 | ((%1) << 16) | (%2))
 %endmacro
@@ -255,8 +260,24 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     R4_S_CBRANCH_SCC0    %2
 %endmacro
     R4_S_LSHL_B32        58, 37, R_IMM(1)           ; 2 M
+    R4_S_MOV_B32_LIT     61, PAIR_MIN_M
+    R4_S_SUB_CO_U32      59, 37, 61
+    R4_S_CMP_LT_U32      59, R_IMM(PAIR_MAX_M - PAIR_MIN_M + 1)
+    R4_S_CBRANCH_SCC0    .in_order
+    ; The workgroups past the number of CUs, all of them tails, land beside the first ones: F = N_CU - 2 M tails go in
+    ; front of the scatters so that these are tails as well
+    R4_S_MOV_B32_LIT     61, N_CU
+    R4_S_SUB_CO_U32      59, 61, 58                 ; F
+    R4_S_CMP_LT_U32      2, 59
+    R4_S_CBRANCH_SCC1    .tail                      ; rows 0 .. F - 1
+    R4_S_CMP_LT_U32      2, 61
+    R4_S_CBRANCH_SCC0    .row
+    R4_S_SUB_CO_U32      2, 2, 59
+    R4_S_BRANCH          .scatter
+.in_order:
     R4_S_CMP_LT_U32      2, 58
     R4_S_CBRANCH_SCC1    .scatter
+.row:
     R4_S_SUB_CO_U32      2, 2, 58                   ; the tail of row m
     R4_S_BRANCH          .tail
 .scatter:

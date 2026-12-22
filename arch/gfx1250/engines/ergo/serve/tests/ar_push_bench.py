@@ -39,7 +39,6 @@ KRUN = shlex.split(os.environ.get("AR_KRUN", str(HERE.parent.parent / "tep4/buil
 WORK = Path(os.environ.get("AR_WORK", "ar_work"))
 H = 8192
 INBOX = 192 << 20
-LDS_SCAT = 200000                                               # one workgroup a CU (see the kernel's header)
 NEAR = 4                                                        # see exact_partials
 REPEAT = 7                                                      # timed repeats of --time N iterations
 # ergo_dense_sel.inc, site WO: (M_max, image, BM, N / BN, SPLIT_K, LDS)
@@ -194,7 +193,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
         else:
             sc = [(0xB0, "ptr", f"y{g}"), (0xB8, "ptr", f"slot{g}"), (0xC0, "ptr", f"tw{g}"), (0xC8, "ptr", f"en{g}_{l}"),
                   (0xD0, "ptr", f"te{g}"), (0xD8, "u32", 4), (0xDC, "u32", 0)]
-            S.stage(g, timg("k_cb_scat_ar1p_tail_tp4_ergo"), 1024, 3 * M, LDS_SCAT, 224, tail + [(0x5C, "u32", 0)] + sc)
+            S.stage(g, timg("k_cb_scat_ar1p_tail_tp4_ergo"), 1024, 3 * M, 1024 if 86 <= M <= 102 else 200000, 224, tail + [(0x5C, "u32", 0)] + sc)
 
 
 def check(M, seq, impls, wd, seed, res):
@@ -259,12 +258,14 @@ def evaluate(M, seq, impls, wd, res):
         r = [rd(f"r{g}_{l}.o", np.uint32).reshape(M, H) for g in range(4)]
         o = [rd(f"o{g}_{l}.o", np.uint16).reshape(M, H) for g in range(4)]
         same = all(np.array_equal(r[0], q) for q in r[1:]) and all(np.array_equal(o[0], q) for q in o[1:])
-        got = r[0].view(np.float32).astype(np.float64); br = br0.copy(); taken = 0; ref = passes(br)
-        # an element near a midpoint may have gone to the other neighbour: take it if that explains the result better.
-        # Afterwards everything has to agree: no other element, and no row norm, may be off
-        for g, m, c, d in near if im != "cur2" else []:
-            step = gain[c] * irms(br0[m]).item() * d; err = got[m, c] - ref[m, c]
-            if abs(err - step) < abs(err): br[m, c] += d; ref[m, c] += step; taken += 1
+        got = r[0].view(np.float32).astype(np.float64); br = br0.copy(); taken = set()
+        # a partial near a midpoint may have gone to the other neighbour: take that if it explains the result better (three
+        # rounds: each choice moves its row's norm a little). Afterwards all has to agree: no other element, no row norm
+        for _ in range(3) if im != "cur2" else []:
+            ref = passes(br)
+            for i, (g, m, c, d) in enumerate(near):
+                d = -d if i in taken else d; step = gain[c] * irms(br[m]).item() * d; err = got[m, c] - ref[m, c]
+                if abs(err - step) < abs(err): br[m, c] += d; ref[m, c] += step; taken ^= {i}
         ref = passes(br); refx = ref * irms(ref) * W["nw"]; scale = np.abs(ref) + 1 / irms(ref)
         e = np.abs(got - ref) / scale; eo = b2f(o[0]) - refx
         big = (np.abs(eo) - np.abs(refx) * 2.0 ** -8 * 1.0001) * irms(refx)     # beyond half a bf16 ulp, in row rms
@@ -274,7 +275,7 @@ def evaluate(M, seq, impls, wd, res):
         ok = same and clean and np.isfinite(e).all() and e.max() < lim and big.max() < 4 * lim; good &= ok
         print(f"  {'PASS' if ok else 'FAIL'} {seq} M={M:<4d} {im}: GPUs identical={same} inbox clean={clean} "
               f"res err max {e.max():.1e} rms {np.sqrt((e ** 2).mean()):.1e}; out != bf16(ref) {(o[0] != f2b(refx)).mean():.1e}, "
-              f"error beyond half an ulp {max(big.max(), 0):.1e} rms" + (f"; {taken} of {4 * M * H} partials rounded to the "
+              f"error beyond half an ulp {max(big.max(), 0):.1e} rms" + (f"; {len(taken)} of {4 * M * H} partials rounded to the "
               f"other neighbour ({len(near)} within {NEAR} F32 roundings of a midpoint)" if near and im != "cur2" else ""))
     for f in wd.glob("*.o"): f.unlink()
     res.append(good)

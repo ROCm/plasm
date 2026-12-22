@@ -3295,8 +3295,13 @@ cb_disp_ar1p:
     mov     edx, [cb_apf_shift]
     mov     [rax + 0xD8], edx               ; tile_shift
     mov     dword [rax + 0xDC], 0
+    mov     r9d, 200000                     ; LDS: one workgroup a CU, two for 86..102 rows (see the kernel's header)
+    lea     edx, [r12 - 86 * 1024]
+    cmp     edx, (102 - 86) * 1024
+    ja      .own_cu
+    mov     r9d, 1024
+.own_cu:
     lea     r12d, [r12 + r12*2]             ; and two scatter workgroups a row
-    mov     r9d, 200000                     ; LDS: one workgroup a CU (see the kernel's header)
 .kern:
     mov     r15d, r9d
     mov     edi, ebx
