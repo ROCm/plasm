@@ -4,7 +4,8 @@
 #                   engine and check that it is static with a non-executable stack
 #   make test-cpu   the tests that run on the CPU
 #   make gfx1151    gfx1151 port: translate the gfx1201 kernels, build the native gfx1151 kernels and the qwen4
-#                   serve engine (ROCm LLVM >= 20; some kernels do not round-trip with newer LLVM)
+#                   serve engine with chunked prefill (arch/gfx1151/README.md; ROCm LLVM >= 20; some kernels do
+#                   not round-trip with newer LLVM)
 #   make gfx1100    RDNA3 port (gfx1100, gfx1101, gfx1102): translate the gfx1201 kernels and build the
 #                   qwen4 engine
 #   make clean
@@ -98,6 +99,7 @@ verify-gfx942:
 verify-gfx1201:
 	$(MAKE) -C $(G1201)/tests/smoke all verify
 	$(MAKE) -C $(G1201)/engines/dense all verify
+	$(MAKE) -C $(G1201)/engines/llama3 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
@@ -130,7 +132,7 @@ verify-gfx1250-strict:
 
 G1151_LISTS := $(G1151)/translate/lists/qwen4_mtp3.txt $(G1151)/translate/lists/qwen4_other.txt
 
-# gfx1151 native kernels (CPU only): QSA (F32 for unit tests + F16 KV for engine), MTP-draft screen, prefill, pf_gemm, decode, Q4_0 / BF16 / Q8 GEMVs
+# gfx1151 native kernels (CPU only): QSA (F32 for unit tests + F16 KV for engine), MTP-draft screen, chunked prefill, pf_gemm, decode, Q4_0 / BF16 / Q8 GEMVs
 gfx1151-kernels:
 	bash $(G1151)/engines/qwen4ctx/build_qsa.sh
 	QSA_KV_F16=1 OUT=$(CURDIR)/$(G1151)/engines/qwen4ctx/build-f16 bash $(G1151)/engines/qwen4ctx/build_qsa.sh
@@ -142,7 +144,9 @@ gfx1151-kernels:
 	TEST=1 bash $(G1151)/engines/qwen4ctx/gemv/build_gemv.sh
 
 # CPU-only checks: every native kernel and GPU test builds, every engine configuration links (placeholder
-# translated blobs), and the CPU references / emulators pass (the GPU tests: arch/gfx1151/tests/ctx/gates.sh pr)
+# translated blobs), and the QSA CPU tests pass (arch/gfx1151/tests/qwen4ctx/test_*_cpu.py). Not run here: the
+# pf_gemm CPU emulator suite (arch/gfx1151/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh: tens of CPU-minutes
+# per pass, and its self-test needs llama.cpp's ggml sources) and the GPU tests (arch/gfx1151/tests/ctx/gates.sh pr)
 verify-gfx1151: gfx1151-kernels
 	bash $(G1151)/tests/qwen4ctx/build_gpu_tests.sh
 	bash $(G1151)/tests/p1/build.sh
@@ -171,7 +175,7 @@ test-cpu:
 
 gfx1151: gfx1151-kernels
 	bash $(G1151)/translate/build_kernels.sh -o $(CURDIR)/$(G1151)/build/isa $(G1151_LISTS)
-	SERVE=1 MAX_SEQ=32768 bash $(G1151)/tools/build_qwen4.sh
+	SERVE=1 PF=1 MAX_SEQ=32768 bash $(G1151)/tools/build_qwen4.sh
 
 # the qwen4 engine needs the qwen4_mtp3 and qwen4_other kernels (lists/*.txt also holds census-only lists)
 gfx1100:
@@ -187,6 +191,7 @@ clean:
 	for d in glm53_744b glm53_flash kimi_k3 minimax_m31; do $(MAKE) -C $(G1250)/engines/$$d clean; done
 	$(MAKE) -C $(G1201)/tests/smoke clean
 	$(MAKE) -C $(G1201)/engines/dense clean
+	$(MAKE) -C $(G1201)/engines/llama3 clean
 	$(MAKE) -C $(G1201)/engines/qwen4 clean
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 clean
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e clean

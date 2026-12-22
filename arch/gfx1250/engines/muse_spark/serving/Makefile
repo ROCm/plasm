@@ -96,6 +96,7 @@ CB_BINS   := \
 	$(BUILD)/k_cb_ag_postffn_tail_bf16.bin \
 	$(BUILD)/k_cb_ag_preexp_norm_q4.bin \
 	$(BUILD)/k_cb_gemm_bf16_m32_n128_tdm.bin \
+	$(BUILD)/k_cb_gemm_bf16_n128_sa_tdm.bin \
 	$(BUILD)/k_cb_reduce_splitk.bin \
 	$(BUILD)/k_cb_moe_bucket_fast.bin \
 	$(BUILD)/k_cb_lamp_push_rs_bf16.bin \
@@ -373,11 +374,11 @@ $(BUILD)/k_cb_gemm_fp8_m64_sa_tdm.bin: kernels/k_cb_gemm_fp8_m64_n64_tdm.asm | $
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_extend_pk4_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
-	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_LPT $< -o $@.raw
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_LPT -DP7X_DAP $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_extend_t2_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
-	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_T=2 -DP7X_LPT $< -o $@.raw
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_T=2 -DP7X_LPT -DP7X_DAP $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swadirect.asm | $(BUILD)

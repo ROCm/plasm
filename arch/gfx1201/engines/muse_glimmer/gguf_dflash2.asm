@@ -13,6 +13,13 @@
 ;       dflash_select_walk(rdi = anchor_tok, rsi = cand_u32[15,16],
 ;                          rdx = unary_f32[15,16], rcx = gates_f32[15,256],
 ;                          r8  = out_draft_u32[15])
+; With -DDF_MGPU -DMG_TP=n (tensor-parallel engine) every rank holds the
+; drafter: VRAM from kfd_mgpu_alloc_vram(rank), filled with kfd_mgpu_upload
+; (GTT staging, works with a small BAR). Attention, conv and norms are
+; replicated; the FFN gate/up rows and down columns are sharded like the
+; target's (tp_upload_ffn_shard). Per-rank tables: g_df_layers_r[rank][5],
+; g_df_fc_r / g_df_enc_norm_r / g_df_out_norm_r [rank]; g_df_layers and
+; g_df_fc / ... hold rank 0's. selector_hidden is on rank 0 only.
 ; ============================================================================
 bits 64
 default rel
@@ -20,7 +27,28 @@ default rel
 %include "kfd_consts.inc"
 %include "muse_glimmer_consts.inc"
 
+%ifdef DF_MGPU
+extern kfd_mgpu_alloc_vram
+extern kfd_mgpu_upload
+extern tp_upload_ffn_shard
+; DF_VRAM_ALLOC(bytes) -> rax (VRAM of rank df_rank); DF_UPLOAD(dst, src, bytes)
+%macro DF_VRAM_ALLOC 1
+    mov edi,[df_rank]
+    mov rsi,%1
+    call kfd_mgpu_alloc_vram
+%endmacro
+%macro DF_UPLOAD 3
+    mov edi,[df_rank]
+    mov rsi,%1
+    mov rdx,%2
+    mov rcx,%3
+    call kfd_mgpu_upload
+    test rax,rax
+    js .bad_alloc
+%endmacro
+%else
 extern kfd_alloc
+%endif
 extern kfd_print_str
 extern kfd_print_hex64
 
@@ -82,6 +110,18 @@ global g_df_sel_prev_host
 global g_df_sel_next_host
 
 g_df_enabled:       resd 1
+%ifdef DF_MGPU
+global g_df_layers_r
+global g_df_fc_r
+global g_df_enc_norm_r
+global g_df_out_norm_r
+df_rank:            resd 1
+alignb 8
+g_df_layers_r:      resb MG_TP * DF_N_LAYER * DFLayer_size
+g_df_fc_r:          resq MG_TP
+g_df_enc_norm_r:    resq MG_TP
+g_df_out_norm_r:    resq MG_TP
+%endif
 _df_pad0:           resd 1
 g_df_layers:        resb DF_N_LAYER * DFLayer_size
 g_df_fc:            resq 1
@@ -391,6 +431,14 @@ dflash_load_model:
     call df_find_req
     mov r12,[rax+DGGTensor.offset]
     add r12,[df_data_base]
+%ifdef DF_MGPU
+    mov dword [df_rank],0
+    DF_VRAM_ALLOC 0x400000
+    test rax,rax
+    jz .bad_alloc
+    mov [g_df_sel_hidden],rax
+    DF_UPLOAD rax, r12, (MG_D_MODEL * DF_SEL_RANK * 2)
+%else
     mov rdi,0x400000            ; 4 MiB (>= 6656*256*2 = 3.4 MiB)
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
@@ -401,6 +449,7 @@ dflash_load_model:
     mov rsi,r12
     mov rcx,(MG_D_MODEL * DF_SEL_RANK * 2) / 8
     rep movsq
+%endif
 
     ; Contiguous GPU upload for fc.weight .. end (~1.55 GiB -> 2 x 1 GiB KFD chunks!)
     lea rdi,[df_t_fc]
@@ -414,6 +463,17 @@ dflash_load_model:
     sub r14,rax
     jle .bad_hdr
 
+%ifdef DF_MGPU
+    mov dword [df_rank],0
+.rank_lp:
+    DF_VRAM_ALLOC r14
+    test rax,rax
+    jz .bad_alloc
+    mov [df_vram_base],rax
+    mov rdx,[df_data_base]
+    add rdx,[df_vram_off0]
+    DF_UPLOAD rax, rdx, r14
+%else
     mov r15,r14
     add r15,0x3FFFFFFF
     shr r15,30                  ; 2 chunks
@@ -450,6 +510,7 @@ dflash_load_model:
     mov rcx,r14
     and rcx,7
     rep movsb
+%endif
 
     ; Resolve top-level GPU tensors
     lea rdi,[df_t_fc]
@@ -461,10 +522,27 @@ dflash_load_model:
     lea rdi,[df_t_out_norm]
     call df_t_vram
     mov [g_df_out_norm],rax
+%ifdef DF_MGPU
+    mov ecx,[df_rank]
+    lea rdx,[g_df_out_norm_r]
+    mov [rdx+rcx*8],rax
+    mov rax,[g_df_fc]
+    lea rdx,[g_df_fc_r]
+    mov [rdx+rcx*8],rax
+    mov rax,[g_df_enc_norm]
+    lea rdx,[g_df_enc_norm_r]
+    mov [rdx+rcx*8],rax
+%endif
 
     ; Resolve all 5 DFlash-2 layers + allocate SWA-2048 F16 KV cache (40 MiB/slot)
     xor r12d,r12d
+%ifdef DF_MGPU
+    imul r13d,[df_rank],DF_N_LAYER * DFLayer_size
+    lea rax,[g_df_layers_r]
+    add r13,rax
+%else
     lea r13,[g_df_layers]
+%endif
 .ly_lp:
     cmp r12d,DF_N_LAYER
     jae .ly_done
@@ -503,11 +581,41 @@ dflash_load_model:
     add rdx,74760192
     cmp rax,rdx
     jne .bad_gu
+%ifdef DF_MGPU
+    ; FFN: this rank's gate/up rows and down columns
+%macro DF_HOST 1
+    mov edi,r12d
+    lea rsi,[%1]
+    call df_make_blk_name
+    mov rdi,rax
+    call df_find_req
+    mov rax,[rax+DGGTensor.offset]
+    add rax,[df_data_base]
+%endmacro
+    DF_HOST df_s_ffn_gate
+    push rax
+    DF_HOST df_s_ffn_up
+    push rax
+    DF_HOST df_s_ffn_down
+    mov rcx,rax
+    pop rdx
+    pop rsi
+    mov edi,[df_rank]
+    call tp_upload_ffn_shard
+    test rax,rax
+    jz .bad_alloc
+    mov [r13 + DFLayer.ffn_gu],rax
+    mov [r13 + DFLayer.ffn_down],rdx
+%endif
 
     ; Allocate K_cache + V_cache for MG_MAX_SLOTS (2 * MG_MAX_SLOTS * 4 MiB)
+%ifdef DF_MGPU
+    DF_VRAM_ALLOC MG_MAX_SLOTS * DF_KV_SLOT_BYTES * 2
+%else
     mov rdi,MG_MAX_SLOTS * DF_KV_SLOT_BYTES * 2
     mov rsi,KFD_ALLOC_VRAM
     call kfd_alloc
+%endif
     test rax,rax
     jz .bad_alloc
     mov [r13 + DFLayer.k_cache],rax
@@ -518,6 +626,22 @@ dflash_load_model:
     inc r12d
     jmp .ly_lp
 .ly_done:
+%ifdef DF_MGPU
+    inc dword [df_rank]
+    cmp dword [df_rank],MG_TP
+    jb .rank_lp
+    ; rank 0's tables for single-rank users
+    lea rsi,[g_df_layers_r]
+    lea rdi,[g_df_layers]
+    mov ecx,DF_N_LAYER * DFLayer_size
+    rep movsb
+    mov rax,[g_df_fc_r]
+    mov [g_df_fc],rax
+    mov rax,[g_df_enc_norm_r]
+    mov [g_df_enc_norm],rax
+    mov rax,[g_df_out_norm_r]
+    mov [g_df_out_norm],rax
+%endif
     mov dword [g_df_enabled],1
     lea rdi,[df_m_ready]
     call kfd_print_str

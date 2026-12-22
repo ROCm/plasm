@@ -1,15 +1,17 @@
 #!/bin/bash
 # build_pf.sh - generate, assemble, link and pack the qwen4 prefill kernels (pf_*) for gfx1151.
 # CPU only (llvm-mc, ld.lld, llvm-objdump, python3); any x86-64 Linux with LLVM >= 20.
-# Usage: build_pf.sh [CMAX list, default 128,256,512]
-# Env: LLVM (dir with llvm-mc, ld.lld, llvm-objdump), MKBLOB (arch/gfx1151/tools/mkblob.py)
+# Usage: build_pf.sh [CMAX list, default 128,256,512,1024,2048,4096] [pfgen.py experiment flags: --shx-tm=N,
+#        --gm-sweep=a,b; the generator reads no environment variables]
+# Env: LLVM (dir with llvm-mc, ld.lld, llvm-objdump), MKBLOB (arch/gfx1151/tools/mkblob.py),
+#      MCPU (gfx1151; gfx1201 builds that target's kernel set, pfgen.py --arch: CMAX list default 128,256,512)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=${PORT:-$(cd "$HERE/../../../../.." && pwd)}
 LLVM=${LLVM:-/opt/rocm/llvm/bin}
 MCPU=${MCPU:-gfx1151}
 MKBLOB=${MKBLOB:-$HERE/../../../tools/mkblob.py}
-CM=${1:-128,256,512}
+if [ "$MCPU" = "gfx1151" ]; then CM=${1:-128,256,512,1024,2048,4096}; else CM=${1:-128,256,512}; fi
 if [ -z "${OUT:-}" ]; then
   if [ "$MCPU" = "gfx1151" ]; then
     OUT="$HERE/build"
@@ -18,7 +20,16 @@ if [ -z "${OUT:-}" ]; then
   fi
 fi
 mkdir -p "$OUT/src" "$OUT/obj" "$OUT/bin"
-python3 -I "$HERE/gen/pfgen.py" --arch "$MCPU" "$OUT/src" "$CM" > "$OUT/gen.log"
+if [ "$MCPU" = "gfx1151" ]; then
+  python3 -I "$HERE/gen/pfgen.py" "$OUT/src" "$CM" "${@:2}" > "$OUT/gen.log"
+  # pf_abi.inc (the host path's constants, build_qwen4.sh copies it) is committed: at the default CMAX list and with no
+  # generator flags it must equal the generator's output (a stale copy fails here)
+  if [ "$CM" = "128,256,512,1024,2048,4096" ] && [ $# -le 1 ]; then
+    cmp -s "$OUT/src/pf_abi.inc" "$HERE/pf_abi.inc" || { echo "pf_abi.inc differs from gen/pfgen.py output (regenerate and commit it)" >&2; exit 1; }
+  fi
+else
+  python3 -I "$HERE/gen/pfgen.py" --arch "$MCPU" "$OUT/src" "$CM" > "$OUT/gen.log"
+fi
 n=0
 for s in "$OUT"/src/*.s; do
   k=$(basename "$s" .s)

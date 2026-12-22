@@ -26,6 +26,13 @@
 ; kfd_mgpu_set_csbar_mode(edi = enable) -> void
 ; kfd_mgpu_set_grid_yz(edi = groups_y, esi = groups_z) -> void
 ; grid y/z (in workgroups) of every later dispatch until set back to (1, 1)
+; kfd_mgpu_set_cluster(edi = cx, esi = cy, edx = cz) -> void   (2D/3D clusters; for a 1D cluster a caller can
+; instead pass the cluster size in r8d bits 16..23 of a single enqueue, which takes precedence)
+; workgroup cluster dims (1..16 each) of every later dispatch until set back to (1, 1, 1). Clustered
+; dispatches go out as HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH (vendor packet, AmdFormat 3): the grid
+; (x in workgroups = grid_x / block_x, y, z) must be a whole number of clusters on every axis. Kernels see
+; their place in the cluster in ttmp6 and can use the cluster barrier (s_barrier_signal/wait -3) and
+; multicast TDM loads (descriptor group1 dword0[15:0] = mask of workgroups in the cluster).
 ; kfd_mgpu_kick_all -> void
 ; kfd_mgpu_sync_all -> rax (0 ok, -1 timeout)
 ; kfd_mgpu_ib_alloc(edi = gpu, rsi = bytes) -> rax = va (GTT coherent AQL packet buffer)
@@ -230,6 +237,8 @@ section .data
 align 4
 g_grid_y:           dd 1                ; kfd_mgpu_set_grid_yz: workgroups in y / z of later
 g_grid_z:           dd 1                ; dispatches (workgroup_size_y = workgroup_size_z = 1)
+g_cluster_xyz:      dd 0x00010101       ; kfd_mgpu_set_cluster: cluster_size_x | y << 8 | z << 16
+g_cluster_on:       dd 0                ; cluster dims != 1x1x1: emit the extended dispatch packet
 align 8
 kp_backend:                             ; ProfBackend (plasm_prof.inc)
     dq kp_backend_name                  ; .name
@@ -262,6 +271,7 @@ global kfd_mgpu_enqueue_nobar_norel
 global kfd_mgpu_enqueue_csbar
 global kfd_mgpu_set_csbar_mode
 global kfd_mgpu_set_grid_yz
+global kfd_mgpu_set_cluster
 global kfd_mgpu_set_gpu_base
 global kfd_mgpu_kick_all
 global kfd_mgpu_sync_all
@@ -275,6 +285,7 @@ global kfd_mgpu_stamp_init
 global kfd_mgpu_stamp_set_kernel
 global kfd_mgpu_stamp_arm
 global kfd_mgpu_stamp_disarm
+global g_gpus                   ; read/set GpuCtx.va_cursor by dflash2/df_fp8_arena.asm (FP8 drafter arena)
 global g_vram_contig
 
 m_parse_u32:
@@ -1379,6 +1390,21 @@ kfd_mgpu_set_grid_yz:
     mov [g_grid_z],esi
     ret
 
+kfd_mgpu_set_cluster:
+    and edi,0xFF
+    and esi,0xFF
+    and edx,0xFF
+    shl esi,8
+    shl edx,16
+    or edi,esi
+    or edi,edx
+    mov [g_cluster_xyz],edi
+    xor eax,eax
+    cmp edi,0x00010101
+    setne al
+    mov [g_cluster_on],eax
+    ret
+
 kfd_mgpu_enqueue_sys:
     push rbx
     push rbp
@@ -1537,6 +1563,9 @@ kfd_mgpu_enqueue:
     cmp dword [g_prof_on],0
     jne .prof_hook
 .prof_back:
+    cmp dword [g_cluster_on],0
+    jne .cluster_pkt
+.store_hdr:
     ; Release-store header LAST (x86-64 TSO guarantees prior stores are visible)
     mov word  [rbx + 0x00],r11w
 
@@ -1548,6 +1577,42 @@ kfd_mgpu_enqueue:
     pop rbp
     pop rbx
     ret
+
+.cluster_pkt:
+    test r11d,0xFF                      ; already an ext packet (1D cluster from r8d bits 16..23): keep it
+    jz .store_hdr
+    ; Rewrite the packet as hsa_amd_ext_kernel_dispatch_packet_t (hsa_ext_amd.h): header type 0 (vendor
+    ; specific) with the same barrier / fence bits, AmdFormat 3 at +2, setup (dims) at +3, workgroup
+    ; sizes as before, +0x0C u32 cluster_count_x, +0x10 u16 cluster_count_y, +0x12 u16 cluster_count_z,
+    ; +0x14 u8 cluster_size_x/y/z, +0x17 perf hints 0, +0x18.. as the plain packet, +0x30 dependency
+    ; signal (must be 0: drop a recorded profiler tag), +0x38 completion signal.
+    push rdx
+    mov eax,ecx
+    xor edx,edx
+    div r8d                             ; workgroups in x
+    movzx r10d,byte [g_cluster_xyz]
+    xor edx,edx
+    div r10d
+    mov dword [rbx + 0x0C],eax          ; clusters in x
+    mov eax,[g_grid_y]
+    movzx r10d,byte [g_cluster_xyz + 1]
+    xor edx,edx
+    div r10d
+    mov word  [rbx + 0x10],ax           ; clusters in y
+    mov eax,[g_grid_z]
+    movzx r10d,byte [g_cluster_xyz + 2]
+    xor edx,edx
+    div r10d
+    mov word  [rbx + 0x12],ax           ; clusters in z
+    mov eax,[g_cluster_xyz]
+    mov dword [rbx + 0x14],eax          ; cluster sizes, perf_hint = 0
+    pop rdx
+    mov qword [rbx + 0x30],0
+    mov al,[rbx + 0x02]                 ; dims from the plain packet's setup
+    mov byte  [rbx + 0x03],al
+    mov byte  [rbx + 0x02],3            ; HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH
+    and r11d,0xFF00                     ; HSA_PACKET_TYPE_VENDOR_SPECIFIC (0), same fence / barrier bits
+    jmp .store_hdr
 
 .prof_hook:
     ; Profiling on. IB recording: park the current tag in reserved2 (+0x30) so

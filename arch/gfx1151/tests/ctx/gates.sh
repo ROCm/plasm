@@ -10,7 +10,8 @@
 #        (the gfx1201 engines are byte-identical to BASE) and gfx1100_ident.sh (upstream's gfx1100 engine, PF=0 /
 #        SERVE=1 / PF=1, built from the shared sources, byte-identical to BASE; skipped without a gfx1100 tree)
 #   2. unit:  QSA kernel tests, decode kernel tests (small kernels, MoE down, HC Q8), prefill harness, pf_gemm pf_gpu,
-#        q4gemv (each against float64 or bit-exact references, with planted failures);
+#        q4gemv, prefill attention, prefill HC chain, prefill MoE top-k/group and GDN scan (each against float64
+#        or bit-exact references, with planted failures);
 #        tokenizer vs llama.cpp (not in "pr")
 #   ids: idcheck.py: b-pf greedy ids on REF's 4 prompts (pN.ids.json) identical to REF's plasm.pN.r0.json
 #   3. gates: for N in 1024 4096 16384: llama.cpp greedy ids (p3_ctx.sh, same GGUF), then Plasm b-pf on the same
@@ -126,6 +127,9 @@ if on all unit pr; then
   TBIN=$WORK/isa/bin bash $PORT/arch/gfx1151/tests/qwen4ctx/run_moedn_tests.sh > $O/u-moedn.log 2>&1; res "decode moe down kernels" $? "$(tail -1 $O/u-moedn.log)"
   TBIN=$WORK/isa/bin bash $PORT/arch/gfx1151/tests/qwen4ctx/run_q8hc_tests.sh > $O/u-q8hc.log 2>&1; res "decode hc q8 kernels" $? "$(tail -1 $O/u-q8hc.log)"
   ( . $PORT/arch/gfx1151/tests/qwen4ctx/gpu_run.sh; gpu_run 600 $PORT/arch/gfx1151/engines/qwen4ctx/gemv/build/gemv_gpu $WORK/isa/bin $PORT/arch/gfx1151/engines/qwen4ctx/gemv/build --plant ) > $O/u-gemv.log 2>&1; res "decode gemv kernels" $? "$(tail -1 $O/u-gemv.log)"
+  bash $PORT/arch/gfx1151/tests/qwen4ctx/run_pfattn_tests.sh > $O/u-pfattn.log 2>&1; res "pf attention" $? "$(tail -1 $O/u-pfattn.log)"
+  TBIN=$WORK/isa/bin bash $PORT/arch/gfx1151/tests/qwen4ctx/run_pfhc_tests.sh > $O/u-pfhc.log 2>&1; res "prefill hc chain" $? "$(tail -1 $O/u-pfhc.log)"
+  TBIN=$WORK/isa/bin bash $PORT/arch/gfx1151/tests/qwen4ctx/run_route_scan_tests.sh > $O/u-route.log 2>&1; res "prefill route/scan kernels" $? "$(tail -1 $O/u-route.log)"
 fi
 if on all unit; then
   T=$PORT/arch/gfx1201/tests/tok

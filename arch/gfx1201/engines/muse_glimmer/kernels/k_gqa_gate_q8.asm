@@ -22,6 +22,7 @@
 bits 64
 %include "rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
+%include "mg_tp.inc"
 
 RDNA4_KERNEL_DESC 256, 48, 0, 32, 0, 0x80
 times (256 - 64) db 0
@@ -31,8 +32,8 @@ times (256 - 64) db 0
     R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=row_meta, s14=is_swa, s15=slot_bytes
     R4_S_WAIT_KMCNT      0
 
-    R4_S_LSHR_B32        16, 2, R_IMM(5)            ; s16 = row = tgid >> 5
-    R4_S_AND_B32         17, 2, R_IMM(31)           ; s17 = h = tgid & 31
+    R4_S_LSHR_B32        16, 2, R_IMM(MG_L_QSH)     ; s16 = row = tgid >> 5
+    R4_S_AND_B32         17, 2, R_IMM(MG_LNQ - 1)   ; s17 = h = tgid & 31
     R4_S_LSHR_B32        18, 17, R_IMM(4)           ; s18 = kvh = h >> 4 (0 or 1)
 
     ; Load {cur_pos (s20), slot_id (s21)} from row_meta + row * 8
@@ -43,19 +44,19 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     ; Offset out_q8 += row * 5120
-    R4_S_MOV_B32_LIT     19, 5120
+    R4_S_MOV_B32_LIT     19, MG_L_ATTN_Q8_STRIDE
     R4_S_MUL_I32         19, 16, 19
     R4_S_ADD_CO_U32      4, 4, 19
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 
     ; Offset qkvg += row * 34816 + h * 512 -> Q_ptr in s[6:7], Gate_ptr in s[22:23]
-    R4_S_MOV_B32_LIT     19, 34816
+    R4_S_MOV_B32_LIT     19, MG_L_QKVG_STRIDE
     R4_S_MUL_I32         19, 16, 19
     R4_S_LSHL_B32        24, 17, R_IMM(9)           ; h * 512
     R4_S_ADD_CO_U32      19, 19, 24
     R4_S_ADD_CO_U32      6, 6, 19
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)             ; s[6:7] = Q[row, h]
-    R4_S_MOV_B32_LIT     19, 18432                  ; 4608 * 4
+    R4_S_MOV_B32_LIT     19, MG_L_G_OFF             ; 4608 * 4
     R4_S_ADD_CO_U32      22, 6, 19
     R4_S_ADD_CO_CI_U32   23, 7, R_IMM(0)            ; s[22:23] = Gate[row, h]
 
@@ -106,7 +107,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .no_wrap
     R4_S_AND_B32         26, 26, 25
 .no_wrap:
-    R4_S_LSHL_B32        26, 26, R_IMM(9)           ; cache_slot * 512 (FP16!)
+    R4_S_LSHL_B32        26, 26, R_IMM(MG_L_KV_SH)  ; cache_slot * 512 (FP16!)
     R4_S_ADD_CO_U32      28, 8, 26                  ; K_ptr
     R4_S_ADD_CO_CI_U32   29, 9, R_IMM(0)
     R4_S_ADD_CO_U32      30, 10, 26                 ; V_ptr

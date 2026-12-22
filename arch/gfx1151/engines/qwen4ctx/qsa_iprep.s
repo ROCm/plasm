@@ -10,8 +10,10 @@
 //   The pooling path never reads an IK row this launch wrote (those come from LDS).
 // Lane l owns dims l, l+32, l+64, l+96 (rope pair (l, l+32) in-lane; CUDA rms_norm summation order).
 // Kernarg (KA_IP_*, 56 B): +0x00 iqk f32[rows][640]  +0x08 iq_out f32[rows][4][128]  +0x10 IK f16[pos][128]
-//   +0x18 IP f16[pos/4][128]  +0x20 q_norm f32[128]  +0x28 k_norm f32[128]  +0x30 u32 p0  +0x34 u32 nrows (1..8)
-// Launch: block 256, grid 256 (one workgroup), lds 4096.
+//   +0x18 IP f16[pos/4][128]  +0x20 q_norm f32[128]  +0x28 k_norm f32[128]  +0x30 u32 p0  +0x34 u32 nrows
+// Launch: block 256, lds 4096; nrows 1..8: grid 256 (one workgroup). nrows > 8 (batched, chunked prefill): grid
+//   ceil(nrows/8)*256, workgroup g runs rows 8g .. 8g+7 exactly as a launch of its own (p0 + 8g, its iqk / iq_out
+//   rows); only valid with p0 % 4 == 0, so every pooled block's members belong to one workgroup.
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .include "qsa_rope.inc"
 .text

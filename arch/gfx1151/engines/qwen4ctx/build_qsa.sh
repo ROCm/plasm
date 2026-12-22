@@ -13,6 +13,9 @@ MCPU="${MCPU:-gfx1151}"
 QSA_KV_F16="${QSA_KV_F16:-0}"
 MC_DEFS=()
 [ "$QSA_KV_F16" = 1 ] && MC_DEFS+=(--defsym QSA_KV_F16=1)
+# k_qsa_score: the gfx1201 prefill driver launches groups of up to 64 rows in one grid of column workgroups; the
+# batched mode (nrows > 8 = 8-row sub-groups) is the gfx1151 prefill driver's (qsa_score.s)
+[ "$MCPU" = gfx1201 ] && MC_DEFS+=(--defsym QSA_SCORE_FLAT=1)
 if [ -z "${OUT:-}" ]; then
   if [ "$MCPU" = "gfx1151" ]; then
     OUT="$HERE/build"

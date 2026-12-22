@@ -31,7 +31,8 @@ KBIN_DEC="${KBIN_DEC:-$PORT/arch/gfx1151/engines/qwen4ctx/build/dec}"  # dec blo
 MAX_SEQ="${MAX_SEQ:-32768}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
 QSA_LEGACY="${QSA_LEGACY:-0}"                    # 1: Plasm's dense attention kernels (contexts <= 2048 only; A/B)
 PLACEHOLDER="${PLACEHOLDER:-0}"                  # 1: zero-filled blobs for missing kernels (link check only, never run)
-MTP_K="${MTP_K:-3}"
+MTP_K="${MTP_K:-3}"                              # draft tokens per verify step; only 3 is supported here (HC_UP_MIX
+                                                 # and the B=4 verify kernels are built for 4 tokens; other values stop at %error)
 PRINT_IDS="${PRINT_IDS:-0}"                      # 1: print [token id] before each piece (parity build)
 SERVE="${SERVE:-0}"                              # 1: serve build (one request on stdin, ids on stdout)
 SERVE_CB="${SERVE_CB:-0}"                        # 1: continuous-batching parallel serve build (qwen4_kfd_cb)
@@ -54,11 +55,22 @@ KPROF="${KPROF:-0}"                              # 1: per-kernel GPU time to std
 if [ -z "${PF+x}" ]; then
   if [ "$PLACEHOLDER" = 1 ]; then PF=0; else PF=1; fi
 fi                                               # 1: chunked prefill (prefill_qwen4.asm, arch/gfx1151/engines/qwen4ctx)
-PF_C="${PF_C:-512}"                              # prefill rows per chunk
+PF_C="${PF_C:-2048}"                             # prefill rows per chunk (pf_gemm: 128, 256, 512, 1024, 2048, 4096)
+PF_MOE_C="${PF_MOE_C:-}"                         # rows per prefill call; the MoE block runs on all of them, the rest
+                                                 # in PF_C-row pieces (multiple of PF_C, <= 16384). Default 8192
+                                                 # for PF_C 512..4096 with the pf_gemm GEMMs, else PF_C (one piece)
 PF_KBIN="${PF_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/build-prefill}"  # pf_*.bin from arch/gfx1151/engines/qwen4ctx/build_prefill.sh
 PF_GEMM_KBIN="${PF_GEMM_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/build/bin}"  # pf_gemm_*.bin (pf_gemm/build_pf.sh)
-PF_GEMV="${PF_GEMV:-0}"                          # 1: Plasm's one-row GEMV kernels instead of the pf_gemm GEMMs (A/B, PF_C any)
-PF_QSA_SPLITK="${PF_QSA_SPLITK:-1}"              # 1: row-major split-K QSA prefill attention (optimal on gfx1151 APU GTT)
+PF_GEMV="${PF_GEMV:-0}"                          # 1: Plasm's one-row GEMV kernels instead of the pf_gemm GEMMs (A/B, PF_C any;
+                                                 # f32 QKVZ rows, PF_MOE_C = PF_C). Otherwise the prefill GEMMs are the
+                                                 # f16 WMMA pf_gemm kernels (-DPF_H16, always with pf_gemm).
+PF_QSA_SPLITK="${PF_QSA_SPLITK:-1}"              # 1: -DPF_QSA_SPLITK, the row-major split-K QSA prefill attention of the shared
+                                                 # arch/gfx1201 prefill_qwen4.asm; the gfx1151 prefill copied below does not read it
+                                                 # (its attention is pf_qsa_fattn)
+if [ -z "$PF_MOE_C" ]; then
+  case "$PF_C" in 512|1024|2048|4096) [ "$PF_GEMV" = 1 ] && PF_MOE_C=$PF_C || PF_MOE_C=8192 ;;
+                  *) PF_MOE_C=$PF_C ;; esac
+fi
 KBIN_Q4GEMV="${KBIN_Q4GEMV:-$PORT/arch/gfx1151/engines/qwen4ctx/build-q4gemv}"  # k_gemv_q4_0_b4_fast.bin (build_q4gemv.sh)
 Q4GEMV_LEGACY="${Q4GEMV_LEGACY:-0}"              # 1: the translated gfx1201 k_gemv_q4_0_b4_fast instead of the gfx1151 one (A/B)
 LMH="${LMH:-1}"                                  # 1: MTP draft head through a 2-bit screen (-DLMH_SCREEN); 0: A/B
@@ -68,6 +80,9 @@ cp "$PORT/arch/gfx1151/runtime/kfd_consts.inc" "$B/kfd_consts.inc"
 cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$PORT/arch/gfx1151/runtime/kfd_kprof.inc" "$B/"
 cp "$PORT/arch/gfx1201/runtime/model_paths.inc" "$B/model_paths.inc"
 cp "$PORT"/arch/gfx1201/engines/qwen4/*.asm "$PORT"/arch/gfx1201/engines/qwen4/*.inc "$PORT"/arch/gfx1201/engines/qwen4/verify_unit.py "$B/qwen4/"
+# gfx1151 overlay: the chunked prefill (prefill_qwen4.asm/.inc) replaces the shared copies, which other targets
+# (upstream gfx1100) keep building unchanged
+cp "$PORT"/arch/gfx1151/engines/qwen4/prefill_qwen4.asm "$PORT"/arch/gfx1151/engines/qwen4/prefill_qwen4.inc "$B/qwen4/"
 cd "$B/qwen4"
 KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwen4/Makefile" | grep -o 'k_[a-z0-9_]*')
 QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_pack_w2bit k_qsa_samp_topk"
@@ -100,24 +115,26 @@ if [ "$DEC" = 1 ]; then
   done
 fi
 if [ "$PF" = 1 ]; then
-  for k in pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy; do
+  for k in pf_gdn_scan pf_gdn_scan_h pf_conv_c pf_misc_ple_gate pf_misc_ple_conv pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy pf_qsa_fattn pf_qsa_fattn_kv16 pf_hc_cn pf_hc_silu pf_moe_topk pf_moe_group; do
     [ -f "$PF_KBIN/$k.bin" ] || { echo "missing prefill kernel $k.bin in $PF_KBIN (run build_prefill.sh)" >&2; exit 1; }
     cp "$PF_KBIN/$k.bin" build/
   done
   if [ "$PF_GEMV" != 1 ]; then
+    # pf_abi.inc of the blobs: the one build_pf.sh generated next to them, else the committed copy (the same file
+    # at the default CMAX list)
     if [ -f "$PF_GEMM_KBIN/../src/pf_abi.inc" ]; then
       cp "$PF_GEMM_KBIN/../src/pf_abi.inc" .
     else
       cp "$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/pf_abi.inc" .
     fi
-    for k in gdn_in gdn_ba qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer moe_group \
-             moe_gu_q4k moe_gu_q5k moe_gu_iq4xs moe_dn_q5k moe_dn_q6k mtp_eh mtp_hc_dn mtp_hc_up mtp_qsa_in; do
+    # the pf_gemm kernels of the gfx1151 prefill (arch/gfx1151/engines/qwen4/prefill_qwen4.asm)
+    for k in gdn_in qsa_in out hc_dn shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer \
+             moe_hgu_q4k moe_hgu_q5k moe_hgu_iq4xs moe_hdn_q5k_y16 moe_hdn_q6k_y16 mtp_eh mtp_hc_dn mtp_hc_up mtp_kv hc_upmix \
+             ba h16_gdn_in h16o_gdn_in h16_qsa_in h16_out h16_shexp_dn h16_shexp_gu h16a_shexp_dn; do
       f="pf_gemm_${k}_c$PF_C.bin"
-      [ -f "$PF_GEMM_KBIN/$f" ] || { echo "missing pf_gemm kernel $f in $PF_GEMM_KBIN (run pf_gemm/build_pf.sh; PF_C 128|256|512)" >&2; exit 1; }
+      [ -f "$PF_GEMM_KBIN/$f" ] || { echo "missing pf_gemm kernel $f in $PF_GEMM_KBIN (run pf_gemm/build_pf.sh; PF_C 128|256|512|1024|2048|4096)" >&2; exit 1; }
       cp "$PF_GEMM_KBIN/$f" build/
     done
-    [ -f "$PF_GEMM_KBIN/pf_gemm_moe_combine.bin" ] || { echo "missing pf_gemm kernel pf_gemm_moe_combine.bin" >&2; exit 1; }
-    cp "$PF_GEMM_KBIN/pf_gemm_moe_combine.bin" build/
   fi
 fi
 W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DKFD_START_RC -DPLE_RESIDENT -DPLE_B4 -DHC_UP_MIX -DQ4_MAX_SEQ=$MAX_SEQ"
@@ -141,6 +158,7 @@ RDEFS=()
 "$NASM" $W -I.. -I. -f elf64 gguf_qwen4.asm -o build/gguf_qwen4.o
 DEFS=()
 [ "$PRINT_IDS" = 1 ] && DEFS+=(-DPRINT_IDS)
+[ "${DUMP_PF_LOGITS:-0}" = 1 ] && DEFS+=(-DDUMP_PF_LOGITS)   # first generated token's logits to stderr (A/B checks)
 SDEFS=()
 [ "$SERVE" = 1 ] && SDEFS+=(-DSERVE_STDIN)
 [ "$SERVE_CB" = 1 ] && SDEFS+=(-DSERVE_CB "-DQ4_MAX_SLOTS=$MAX_SLOTS")
@@ -150,7 +168,9 @@ PDEFS=()
 PF_OBJ=()
 if [ "$PF" = 1 ]; then
   PDEFS+=(-DPF_CHUNK "-DPF_C=$PF_C")
-  [ "$PF_GEMV" = 1 ] && PDEFS+=(-DPF_GEMV_FALLBACK)
+  [ "$PF_MOE_C" != "$PF_C" ] && PDEFS+=("-DPF_MOE_C=$PF_MOE_C")
+  [ "$PF_MOE_C" != "$PF_C" ] && PDEFS+=(-DPF_GDN_PIPE)  # GDN layers pipeline their trunk pieces
+  [ "$PF_GEMV" = 1 ] && PDEFS+=(-DPF_GEMV_FALLBACK) || PDEFS+=(-DPF_H16)  # GEMV fallback (f32 rows) or f16 pf_gemm
   PDEFS+=(-DPF_QSA)                               # K/V + indexer keys go through the context store (qwen4_ctx.inc)
   [ "$PF_QSA_SPLITK" = 1 ] && PDEFS+=(-DPF_QSA_SPLITK)
   "$NASM" $W -DMTP_K=$MTP_K "${SDEFS[@]}" "${PDEFS[@]}" -I.. -I. -f elf64 prefill_qwen4.asm -o build/prefill_qwen4.o

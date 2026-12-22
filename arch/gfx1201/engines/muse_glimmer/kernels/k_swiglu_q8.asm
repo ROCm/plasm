@@ -18,6 +18,7 @@
 bits 64
 %include "rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
+%include "mg_tp.inc"
 
 RDNA4_KERNEL_DESC 256, 16, 0, 24, 0, 0x80
 times (256 - 64) db 0
@@ -26,11 +27,17 @@ times (256 - 64) db 0
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5]=out_q8, s[6:7]=ffn_gu
 
     ; Exact div/mod by 78 for tgid < 39936 (B <= 512): tok = ((tgid >> 1) * 26887) >> 20
+%if MG_L_FF_SB == 78
     R4_S_LSHR_B32        10, 2, R_IMM(1)
     R4_S_MOV_B32_LIT     12, 26887
     R4_S_MUL_I32         10, 10, 12
+%else
+    ; tok = (tgid * ceil(2^20 / F)) >> 20, exact for tgid < 512 * F (F = 10, 20, 39)
+    R4_S_MOV_B32_LIT     12, ((1 << 20) + MG_L_FF_SB - 1) / MG_L_FF_SB
+    R4_S_MUL_I32         10, 2, 12
+%endif
     R4_S_LSHR_B32        10, 10, R_IMM(20)          ; s10 = tok (0..B-1)
-    R4_S_MOV_B32_LIT     12, 78
+    R4_S_MOV_B32_LIT     12, MG_L_FF_SB
     R4_S_MUL_I32         12, 10, 12
     R4_S_SUB_CO_U32      11, 2, 12                  ; s11 = blk_grp (0..77)
 
@@ -43,19 +50,19 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     ; Offset out_q8 += tok * 24960
-    R4_S_MOV_B32_LIT     12, 24960
+    R4_S_MOV_B32_LIT     12, MG_L_FF / 32 * 40
     R4_S_MUL_I32         12, 10, 12
     R4_S_ADD_CO_U32      4, 4, 12
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 
     ; Offset gate = ffn_gu + tok * 159744 + blk * 128; up = gate + 79872
-    R4_S_MOV_B32_LIT     12, 159744
+    R4_S_MOV_B32_LIT     12, MG_L_FF * 8
     R4_S_MUL_I32         12, 10, 12
     R4_S_LSHL_B32        13, 11, R_IMM(7)           ; blk * 128
     R4_S_ADD_CO_U32      12, 12, 13
     R4_S_ADD_CO_U32      6, 6, 12
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)             ; s[6:7] = gate_ptr
-    R4_S_MOV_B32_LIT     12, 79872                  ; 19968 * 4
+    R4_S_MOV_B32_LIT     12, MG_L_FF * 4            ; 19968 * 4
     R4_S_ADD_CO_U32      8, 6, 12
     R4_S_ADD_CO_CI_U32   9, 7, R_IMM(0)             ; s[8:9] = up_ptr
 

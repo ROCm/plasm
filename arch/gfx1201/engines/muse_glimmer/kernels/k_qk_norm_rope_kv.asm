@@ -27,6 +27,7 @@
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
+%include "mg_tp.inc"
 
 ; VOP1: v_cvt_f16_f32_e32 vdst, src0 (op=0x0A, identical on gfx12 & gfx11, RNE!)
 %macro R4_V_CVT_F16_F32_E32 2
@@ -37,9 +38,9 @@ RDNA4_KERNEL_DESC 256, 64, 0, 24, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
-    R4_S_LSHR_B32        24, 2, R_IMM(6)            ; s24 = row = tgid >> 6
-    R4_S_AND_B32         2, 2, R_IMM(63)            ; s2  = h = tgid & 63
-    R4_S_CMP_LT_U32      2, R_IMM(34)
+    R4_S_LSHR_B32        24, 2, R_IMM(MG_L_QKR_SH)  ; s24 = row = tgid >> 6
+    R4_S_AND_B32         2, 2, R_IMM((1 << MG_L_QKR_SH) - 1) ; s2  = h = tgid & 63
+    R4_S_CMP_LT_U32      2, R_IMM(MG_LNQ + MG_LNKV)
     R4_S_CBRANCH_SCC1    .h_ok
     R4_S_ENDPGM
 .h_ok:
@@ -55,7 +56,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     ; qkvg += row * 34816
-    R4_S_MOV_B32_LIT     25, 34816
+    R4_S_MOV_B32_LIT     25, MG_L_QKVG_STRIDE
     R4_S_MUL_I32         25, 24, 25
     R4_S_ADD_CO_U32      4, 4, 25
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
@@ -65,7 +66,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 0
 
     ; Branch: h < 32 => Q head, else KV head
-    R4_S_CMP_LT_U32      2, R_IMM(32)
+    R4_S_CMP_LT_U32      2, R_IMM(MG_LNQ)
     R4_S_CBRANCH_SCC0    .kv_head
 
     ; --- Q head h (0..31): src = dst = qkvg + h * 512, norm = q_norm ---
@@ -82,16 +83,16 @@ times (256 - 64) db 0
 
 .kv_head:
     ; --- KV head kvh = h - 32 (0 or 1) ---
-    R4_S_SUB_CO_U32      25, 2, R_IMM(32)           ; kvh
+    R4_S_SUB_CO_U32      25, 2, R_IMM(MG_LNQ)       ; kvh
     R4_S_LSHL_B32        26, 25, R_IMM(9)           ; kvh * 512 (F32 input stride)
     R4_S_LSHL_B32        30, 25, R_IMM(8)           ; kvh * 256 (F16 cache stride!)
 
     ; K_in = qkvg + 16384 + kvh*512; V_in = K_in + 1024
-    R4_S_MOV_B32_LIT     27, 16384
+    R4_S_MOV_B32_LIT     27, MG_L_K_OFF
     R4_S_ADD_CO_U32      27, 27, 26
     R4_S_ADD_CO_U32      22, 4, 27
     R4_S_ADD_CO_CI_U32   23, 5, R_IMM(0)            ; s[22:23] = K_in
-    R4_S_MOV_B32_LIT     27, 1024
+    R4_S_MOV_B32_LIT     27, MG_L_V_REL
     R4_S_ADD_CO_U32      26, 22, 27
     R4_S_ADD_CO_CI_U32   27, 23, R_IMM(0)           ; s[26:27] = V_in
 
@@ -104,7 +105,7 @@ times (256 - 64) db 0
 .slot_ready:
     ; cache_byte_off = slot_id * slot_bytes + cache_slot * 512 + kvh * 256
     R4_S_MUL_I32         29, 21, 19                 ; slot_id * slot_bytes (< 256 MiB)
-    R4_S_LSHL_B32        28, 28, R_IMM(9)           ; cache_slot * 512
+    R4_S_LSHL_B32        28, 28, R_IMM(MG_L_KV_SH)  ; cache_slot * 512
     R4_S_ADD_CO_U32      28, 28, 29
     R4_S_ADD_CO_U32      28, 28, 30                 ; + kvh * 256
     R4_S_ADD_CO_U32      6, 6, 28                   ; s[6:7] = K_cache[slot, cache_slot, kvh]
