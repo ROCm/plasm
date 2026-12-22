@@ -1,8 +1,9 @@
 """gen_moe_ksp.py - generator of the hand-written Ergo MoE expert GEMMs (asm/ergo_asm_moe_up, ergo_asm_moe_dn).
 
-Frozen configurations (built by build_moe_ksp.py; every other flag below is an experiment / ablation, default off):
-  up   (symbol moe_up_ksp3): PK=1 BK=128 NS=4 BURST=1 PRE=1 WTH=NT
-  down (symbol moe_dn_ksp) : PK=1 BK=128 NS=4 PRE=1 WTH=NT CNT=1 DSKIP=1 MSKIP=1 MZERO=0 DN=1
+Shipped configurations (built by build_moe_ksp.py; every other flag below is an experiment / ablation, default off):
+  up   (symbol moe_up_ksp3): PK=1 BK=128 NS=4 BURST=1 PRE=1 WTH=NT AID=1
+  down (symbol moe_dn_ksp) : PK=1 BK=128 NS=4 PRE=1 WTH=NT CNT=1 DSKIP=1 MSKIP=1 MZERO=0 DN=1 AID=1
+Without AID=1 they are the AID-unaware kernels of 2026-12-22 (W in the plain packed layout, items in grid order).
 Developed as gen_up_ksp3.py (the history below refers to its predecessors gen_up_ks.py / gen_up_ksp.py).
 
 Persistent variant of gen_up_ks.py: hand-written gfx1250 Ergo routed-expert up GEMM, intra-WG K-split,
@@ -10,7 +11,8 @@ wave-private (A8W4: MXFP8 X x MXFP4 W, relu^2 -> MXFP8 out).
 
 Same kernargs as tep4's ergo_moe_up_* (96 B) except the last slot: +88 holds G, the grid size (the
 Triton profile-scratch pointer, unused). Launch G workgroups of 128 (G = 256: one per CU). Work items
-(tile, 128-column block) i = g, g + G, ... < Meta[0] * 32, tile = i % Meta[0], block = i / Meta[0].
+(tile, 128-column block) i = g, g + G, ... < Meta[0] * 32, tile = i % Meta[0], block = i / Meta[0]. With AID=1
+the WGs of AID a (G/2 of them, rank r) take i = r, r + G/2, ... over their tile range only (see AID below).
 
 Per item, wave w accumulates the 32 x 128 fp32 partial over its own K quarter (see gen_up_ks.py). The TDM
 stream never drains between items: after consuming step s a wave refills that slot with its own step
@@ -51,6 +53,23 @@ PK = P.get("PK", 0)  # packed W+WS: [E][N/32][K/128] units of 2176 B = W n16 2r 
 UNIT = 2176
 FAKEHOME = P.get("FAKEHOME", 0)  # timing-only W layout (garbage output): 1 mixed homes, 2 all local AID, 3 all remote
 assert not FAKEHOME or (PK and BK == 128 and not P.get("ROT", 0)), "FAKEHOME: PK, BK=128 only"
+AID = P.get("AID", 0)  # AID-aware HBM locality (README "AID-aware W layout and item mapping"; host side: aid_pack.py)
+if AID:
+    # MI450: 2 AIDs x 4 XCCs; a 16 KiB HBM granule is homed on AID o14^o17^o20^o23^o26 (o15 / o16 not in the hash).
+    # Expert e lives on AID e & 1 and is only computed by WGs on that AID. Its steps sit in 7-slot sets of 4
+    # same-home granules (the 4 n32 rows of a step at 32 KiB: one TDM op, row stride 32 KiB); experts (2m, 2m+1)
+    # share NSETS 128 KiB blocks per 128-column block, one half (4 granules, o14 = p) each (half p = home ^ parity(o17^o20^o23^o26)
+    # of the block offset from W, xor the phase of the block's 32 MiB chunk of W: bit (offset >> 25) of the u64 at
+    # kernarg wphase (+80), measured on the actual allocation by iod_probe.hip). Wave w: full sets w*LF ..
+    # w*LF+LF-1, then its LR-step tail at slot (w % LQ)*LR of tail set 4*LF + w // LQ.
+    LNS = (K // 4) // 128  # steps per wave
+    LF, LR = LNS // 7, LNS % 7
+    LQ = 7 // LR if LR else 4
+    NSETS = 4 * LF + (-(-4 // LQ) if LR else 0)
+    assert 1 <= LF <= 2, "AID: 7..20 steps a wave (full-set base registers s[30:31], s[66:67])"
+    assert PK and BK == 128 and not FAKEHOME, "AID: PK, BK=128"
+    assert not (P.get("ROT", 0) or P.get("DTS", 0) or P.get("TSTORE", 0)), "AID: no ROT / DTS / TSTORE"
+    assert not (P.get("DBG", 0) or P.get("TIME", 0)), "AID: kernarg +80 is wphase (DBG / TIME use it)"
 ROWB = UNIT * (BK // 128)  # one LDS / TDM row = one N32 super-row of a step
 assert not (PK and KINT)
 W_BYTES = 4 * ROWB if PK else 8 * BK * 8
@@ -180,17 +199,21 @@ def advance_item(first=False):
     """(s28, s26) = next item (tile, block); s2 = valid. Invalid -> keep the current item (dummy loads).
     Then start the loads of its expert (s25) and tokens (v30)."""
     T = "s49" if ROT else "s28"  # ROT: s49/s50 = unrotated next/current tile (the item counter)
+    # AID: the AID's WGs walk its tile range [s65, s64) (n_a = s89 tiles) with stride G/2 (s7), rank s68
     if first:
-        e(f"s_mov_b32 {T}, ttmp9")
+        if AID:
+            e("s_add_co_u32 s28, s65, s68")
+        else:
+            e(f"s_mov_b32 {T}, ttmp9")
         e("s_mov_b32 s26, 0")
     else:
         e(f"s_add_co_u32 {T}, {'s50' if ROT else 's4'}, s7")
         e("s_mov_b32 s26, s5")
     lab(f".Ladv{len(out)}")
     L = out[-1][:-1]
-    e(f"s_cmp_lt_u32 {T}, s24")
+    e(f"s_cmp_lt_u32 {T}, {'s64' if AID else 's24'}")
     e(f"s_cbranch_scc1 {L}_d")
-    e(f"s_sub_co_u32 {T}, {T}, s24")
+    e(f"s_sub_co_u32 {T}, {T}, {'s89' if AID else 's24'}")
     e("s_add_co_u32 s26, s26, 1")
     e(f"s_branch {L}")
     lab(f"{L}_d")
@@ -216,7 +239,7 @@ def advance_item(first=False):
     if not P.get("NOXW", 0):
         e("s_wait_xcnt 0x0")
     if first and P.get("PRE", 0):
-        e("s_cmp_eq_u32 s28, ttmp9")
+        e(f"s_cmp_eq_u32 s28, {'s68' if AID else 'ttmp9'}")
         e(f"s_cbranch_scc1 {L}_p")  # s25 already holds TileE[wg]
     e("s_lshl_b32 s98, s28, 2")
     e("s_mov_b32 s99, 0")
@@ -261,7 +284,42 @@ def swap_in_next():
     e("s_add_co_u32 s98, s98, s97")
     e("s_add_nc_u64 s[36:37], s[14:15], s[98:99]")
     e("s_mov_b32 s99, 0")
-    if FAKEHOME:  # timing-only fake layout: 128 KiB per (expert, block, wave, set of 7 steps); the 4 rows of a set
+    if AID:  # W bases: s[30:31] full set 0, s[66:67] full set 1, s[70:71] tail (64-bit, from W = s[16:17])
+        e("s_lshr_b32 s72, s25, 1")  # expert pair (2m, 2m+1) ...
+        e(f"s_mul_i32 s72, s72, {N // BN}")
+        e("s_add_co_u32 s72, s72, s26")  # ... x 128-column block
+        e(f"s_mul_i32 s72, s72, {NSETS}")
+        e("s_lshl_b32 s72, s72, 17")  # pair base
+        e("s_and_b32 s74, s25, 1")  # home AID of the expert
+        bases = [(30, 0)] + [(66, i) for i in range(1, LF)] + ([(70, None)] if LR else [])
+        for reg, i in bases:
+            if i is not None:  # full set s3*LF + i
+                e(f"s_mul_i32 s73, s3, {LF}")
+                if i:
+                    e(f"s_add_co_u32 s73, s73, {i}")
+            else:  # tail set 4*LF + s3 // LQ (s3 < 4: (s3 * ceil(256 / LQ)) >> 8)
+                e(f"s_mul_i32 s73, s3, {-(-256 // LQ)}")
+                e("s_lshr_b32 s73, s73, 8")
+                e(f"s_mul_i32 s75, s73, {LQ}")
+                e("s_sub_co_u32 s75, s3, s75")  # w % LQ
+                e(f"s_mul_i32 s75, s75, {LR * UNIT}")  # slot offset
+                e(f"s_add_co_u32 s73, s73, {4 * LF}")
+            e("s_lshl_b32 s73, s73, 17")
+            e("s_add_co_u32 s73, s73, s72")  # block offset
+            e("s_and_b32 s98, s73, 0x4920000")  # half = home ^ parity(o17 ^ o20 ^ o23 ^ o26)
+            e("s_bcnt1_i32_b32 s98, s98")
+            e("s_xor_b32 s98, s98, s74")
+            e("s_lshr_b32 s96, s73, 25")  # 32 MiB chunk of W
+            e("s_lshr_b64 s[96:97], s[90:91], s96")
+            e("s_xor_b32 s98, s98, s96")  # its phase
+            e("s_and_b32 s98, s98, 1")
+            e("s_lshl_b32 s98, s98, 14")
+            e("s_add_co_u32 s73, s73, s98")
+            if i is None:
+                e("s_add_co_u32 s73, s73, s75")
+            e(f"s_add_co_u32 s{reg}, s16, s73")
+            e(f"s_add_co_ci_u32 s{reg + 1}, s17, 0")
+    elif FAKEHOME:  # timing-only fake layout: 128 KiB per (expert, block, wave, set of 7 steps); the 4 rows of a set
         # sit at 32 KiB stride in one granule-home (bits 15/16 are not in the hash), half p*16 KiB selects the home
         nset = -(-(KW // 128) // 7)
         e(f"s_mul_i32 s98, s25, {N // BN}")
@@ -293,7 +351,8 @@ def swap_in_next():
         e("s_add_co_u32 s98, s98, s97")
         e(f"s_lshl_b32 s97, s3, {(KOFF * 8).bit_length() - 1}")
         e("s_add_co_u32 s98, s98, s97")
-    e("s_add_nc_u64 s[30:31], s[16:17], s[98:99]")
+    if not AID:
+        e("s_add_nc_u64 s[30:31], s[16:17], s[98:99]")
     e("s_lshl_b32 s98, s25, 20")
     e("s_lshl_b32 s97, s26, 15")
     e("s_add_co_u32 s98, s98, s97")
@@ -314,6 +373,8 @@ if P.get("PF", 0):  # warm the instruction cache: the two unrolled item bodies (
 e("s_load_b512 s[8:23], s[0:1], 0x0")
 e("s_load_b128 s[24:27], s[0:1], 0x40")
 e("s_load_b32 s7, s[0:1], 0x58")  # G
+if AID:
+    e("s_load_b64 s[88:89], s[0:1], 0x50")  # wphase: pointer to the u64 chunk-phase mask of W
 if CNT:
     e("s_load_b64 s[52:53], s[0:1], 0x60")  # TileCnt
 e("v_and_b32 v0, 0x3ff, v0")
@@ -325,13 +386,25 @@ if P.get("TIME", 0):
     stamp(0, 30, hwid=True)
     stamp(0, 29, cyc=True)
 e("v_and_b32 v1, 31, v0")
+if AID:  # bits[18:16] = virtual XCC id (AID = bit 18)
+    e("s_sendmsg_rtn_b32 s70, sendmsg(MSG_RTN_GET_SE_AID_ID)")
 e("s_wait_kmcnt 0x0")
+if AID:  # s69 = AID, s68 = rank among the AID's G/2 WGs = (wg >> 3) * 4 + (vxcc & 3): every aligned group of 8
+    # WGs covers the 8 XCCs once, so this is a bijection (G % 8 == 0 required); s7 <- G / 2 (item stride)
+    e("s_load_b64 s[90:91], s[88:89], 0x0")  # mask (waited for with Meta[0]; s89 is reused after that)
+    e("s_bfe_u32 s68, s70, 0x30010")
+    e("s_lshr_b32 s69, s68, 2")
+    e("s_and_b32 s68, s68, 3")
+    e("s_lshr_b32 s71, ttmp9, 3")
+    e("s_lshl_b32 s71, s71, 2")
+    e("s_add_co_u32 s68, s68, s71")
+    e("s_lshr_b32 s7, s7, 1")
 if P.get("PRE", 0):  # load Meta[0] and TileE[wg] in parallel (speculating that item 0's tile = wg, no wrap)
     # clamp to max_tiles-1 (s26 = kernarg): TileE has max_tiles entries, WG ids may exceed it (an unclamped
     # read faults when TileE ends at an unmapped page; the value is only used when tile == wg anyway)
     if P.get("PRECLAMP", 1):
         e("s_add_co_i32 s98, s26, -1")
-        e("s_min_u32 s98, ttmp9, s98")
+        e(f"s_min_u32 s98, {'s68' if AID else 'ttmp9'}, s98")
         e("s_lshl_b32 s98, s98, 2")
     else:  # (old, unclamped: repro only)
         e("s_lshl_b32 s98, ttmp9, 2")
@@ -345,6 +418,16 @@ else:
 e("s_wait_kmcnt 0x0")
 e("s_cmp_eq_u32 s24, 0")
 e("s_cbranch_scc1 .Lend")
+if AID:  # tile range of this AID: [0, m) on AID 0, [m, meta) on AID 1, m = ceil(meta / 2) (the router puts the
+    # tiles of even experts first, so a range holds the experts homed on its AID, up to the boundary tiles)
+    e("s_add_co_u32 s89, s24, 1")
+    e("s_lshr_b32 s89, s89, 1")  # m
+    e("s_cmp_eq_u32 s69, 0")
+    e("s_cselect_b32 s65, 0, s89")  # first tile
+    e("s_cselect_b32 s64, s89, s24")  # end tile
+    e("s_sub_co_u32 s89, s64, s65")  # n_a
+    e("s_cmp_eq_u32 s89, 0")
+    e("s_cbranch_scc1 .Lend")
 if P.get("TSTORE", 0):
     e("s_mov_b32 s27, s26")  # max_tiles (n_x_rows unused with PG)
 advance_item(first=True)
@@ -368,7 +451,7 @@ if FAKEHOME > 1:  # s64 = target home: own AID (2) or the other (3); AID = bit 2
     if FAKEHOME == 3:
         e("s_xor_b32 s64, s64, 1")
 g1w = (
-    [0, ROWB << 16, 4 << 16, ROWB << 16, 4, 32768 if FAKEHOME else (K // 128) * UNIT, 0, 0]
+    [0, ROWB << 16, 4 << 16, ROWB << 16, 4, 32768 if FAKEHOME or AID else (K // 128) * UNIT, 0, 0]
     if PK
     else [0, (BK * 8) << 16, 8 << 16, (BK * 8) << 16, 8, 65536, 0, 0]
 )
@@ -502,7 +585,12 @@ def _issue_step(j, tag):
     WMARK.append(len(out))
     e("s_mov_b32 s80, 1")
     e(f"s_add_co_u32 s81, s38, {base}")
-    if FAKEHOME:
+    if AID:
+        if j < 7 * LF:
+            e(f"s_add_nc_u64 s[82:83], s[{30 if j < 7 else 66}:{31 if j < 7 else 67}], {(j % 7) * UNIT:#x}")
+        else:
+            e(f"s_add_nc_u64 s[82:83], s[70:71], {(j - 7 * LF) * UNIT:#x}")
+    elif FAKEHOME:
         e(f"s_add_nc_u64 s[82:83], s[30:31], {((j // 7) << 17) + (j % 7) * UNIT:#x}")
         e(f"s_add_co_u32 s82, s82, s{65 + j // 7}")
         e("s_add_co_ci_u32 s83, s83, 0")

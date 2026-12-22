@@ -14,6 +14,6 @@
 %define ERGO_ASM_MOE_DN_KA_META 64    ; 8 B global_buffer *u8
 %define ERGO_ASM_MOE_DN_KA_MAX_TILES 72    ; 4 B by_value i32
 %define ERGO_ASM_MOE_DN_KA_N_X_ROWS 76    ; 4 B by_value i32
-%define ERGO_ASM_MOE_DN_KA_GS 80    ; 8 B global_buffer *u8
+%define ERGO_ASM_MOE_DN_KA_WPHASE 80    ; 8 B global_buffer *u8
 %define ERGO_ASM_MOE_DN_KA_G 88    ; 8 B by_value i64
 %define ERGO_ASM_MOE_DN_KA_TILECNT 96    ; 8 B global_buffer *u8
