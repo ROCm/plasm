@@ -245,6 +245,7 @@ code_start:
     G1250_V_ADD_NC_U64_E32 0, 40, 0                                            ; 00484: v_add_nc_u64_e32 v[0:1], s[40:41], v[0:1]
     G1250_S_WAIT_ALU 0xf9f                                                     ; 00488: s_wait_alu depctr_va_vdst(0)
     G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B128 4, 3, 40                               ; 0048c: global_load_async_to_lds_b128 v4, v3, s[40:41]
+    G1250_S_WAIT_XCNT 0x0                                                      ; plasm: xcnt WAR fix
     G1250_V_ADD_NC_U64_E32 180, R_IMM(16), 0                                   ; 00498: v_add_nc_u64_e32 v[180:181], 16, v[0:1]
     G1250_S_AND_B32 29, 29, S_LIT32, 0x200                                     ; 0049c: s_and_b32 s29, s29, 0x200
     G1250_V_LSHL_OR_B32 196, R_VSRC(2), R_IMM(6), 29                           ; 004a4: v_lshl_or_b32 v196, v2, 6, s29

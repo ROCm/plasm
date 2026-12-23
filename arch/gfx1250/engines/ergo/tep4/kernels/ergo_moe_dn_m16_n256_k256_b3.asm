@@ -253,6 +253,7 @@ code_start:
     G1250_S_WAIT_TENSORCNT 0xa                                                 ; 004a8: s_wait_tensorcnt 0xa
     G1250_TENSOR_LOAD_TO_LDS 28, 20                                            ; 004ac: tensor_load_to_lds s[28:31], s[20:27]
     G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 1, 4, S_NULL                            ; 004b8: global_load_async_to_lds_b64 v1, v[4:5], off
+    G1250_S_WAIT_XCNT 0x0                                                      ; plasm: xcnt WAR fix
 L_004c4:
     G1250_S_ADD_NC_U64 30, 16, 44                                              ; 004c4: s_add_nc_u64 s[30:31], s[16:17], s[44:45]
     G1250_S_MUL_HI_U32 29, 59, S_LIT32, 0xaaaaaaab                             ; 004c8: s_mul_hi_u32 s29, s59, 0xaaaaaaab
