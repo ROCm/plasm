@@ -191,7 +191,7 @@ class LQ:
     def need(self, t):
         if t in self.q:
             i = len(self.q) - 1 - self.q[::-1].index(t)
-            e(f"    R4_S_WAIT_LOADCNT {min(63, len(self.q) - i - 1)}")
+            e(f"    R4_S_WAIT_LOADCNT {min(62, len(self.q) - i - 1)}")     # 63, the end of the counter, never waits
             self.q = self.q[i + 1:]
 
 
