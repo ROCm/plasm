@@ -14,8 +14,9 @@ MXFP8, whose WMMA rounds down (up to 2^-15 seen on random weights); scales are n
 the same bits on every run; and the error of up + down against float64 with the BF16 weights (SQNR in dB), beside that of the dense
 images.
 OPEN: with real weights the sums of the MXFP8 down kernel exceed that bound in some layers (2^-13.2 in layer 1, 2^-12.6 in layer 5,
-2^-13.7 in layer 20), and the test fails there. The cause of the size is not known. The error of the MXFP8 format is far larger (SQNR
-28 to 36 dB up + down, as in numpy).
+2^-13.7 in layer 20), and the test fails there. Likely cause, fitted to the GPU's results and not taken from a manual: the WMMA rounds
+each product down to a multiple of about twice the product of its two block scales. That model leaves 9 % of the rms error in layer 5
+and 3 % in layer 62. The error of the MXFP8 format is far larger (SQNR 28 to 36 dB up + down, as in numpy).
 Weights are random, or with --model the shared experts of the given layers. Inputs are Gaussian rows with RMS 1.
 time: up then down back to back, --nw weight pairs in turn (more than the MALL holds), dense images against new ones.
 
