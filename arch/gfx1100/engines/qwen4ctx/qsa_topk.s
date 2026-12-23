@@ -1,4 +1,4 @@
-// arch/gfx1100/engines/qwen4ctx/qsa_topk.s - QSA top-512 block selection per query row (gfx11.0), llama.cpp's set.
+// arch/gfx1151/engines/qwen4ctx/qsa_topk.s - QSA top-512 block selection per query row (gfx1151), llama.cpp's set.
 //
 // One workgroup of 1024 threads (32 waves) per row b; row position r = pos0 + b, nv = (r + 1) >> 2 visible
 // blocks, scores f32 from k_qsa_score (c < nv finite >= +0). Output row (QSA_SEL_STRIDE 4096 B):
@@ -31,13 +31,13 @@
 .p2align 8
 .type k_qsa_topk,@function
 
-// LDS map. Radix: HIST [256][32] u32 at 0, HTOT [256] at 32768, LSUM [32] at 33792, STATE at 33920
-// (prefix, mask, rank, -), CNT [32][2] at 33936. Bitonic: IDX [1024] at 0, VAL [1024] at 4096,
-// FLAG [1024] at 8192, WTOT [32] at 12288.
-.set HTOT, 32768
-.set LSUM, 33792
-.set STATE, 33920
-.set CNT, 33936
+// LDS map. Radix: HIST [256][16] packed u16x2 (32 lanes/bin) at 0 (16384 B), HTOT [256] at 16384,
+// LSUM [32] at 17408, STATE at 17536 (prefix, mask, rank, -), CNT [32][2] at 17552 (ends 17808 -> 17920 B).
+// Bitonic: IDX [1024] at 0, VAL [1024] at 4096, FLAG [1024] at 8192, WTOT [32] at 12288.
+.set HTOT, 16384
+.set LSUM, 17408
+.set STATE, 17536
+.set CNT, 17552
 .set B_VAL, 4096
 .set B_FLAG, 8192
 .set B_WTOT, 12288
@@ -169,15 +169,19 @@ k_qsa_topk:
     s_mov_b32       s21, 0                      // mask
     s_movk_i32      s22, 512                    // rank
     s_mov_b32       s23, 24                     // shift
+    // Packed u16x2 histogram helpers: slot = (lane & 15) * 4 in v38; addend = (lane < 16 ? 1 : 0x10000) in v39
+    v_and_b32       v38, 15, v1
+    v_lshlrev_b32   v38, 2, v38
+    v_cmp_gt_u32    vcc_lo, 16, v1
+    v_cndmask_b32   v39, 0x10000, v5, vcc_lo
 .Lpass:
-    // clear HIST: 8 dwords per thread
-    v_lshlrev_b32   v6, 5, v0
+    // clear HIST: 4 dwords per thread (1024 * 16 = 16384 B)
+    v_lshlrev_b32   v6, 4, v0
     v_mov_b32       v8, 0
     v_mov_b32       v9, 0
     v_mov_b32       v10, 0
     v_mov_b32       v11, 0
     ds_store_b128   v6, v[8:11]
-    ds_store_b128   v6, v[8:11] offset:16
     s_waitcnt       lgkmcnt(0)
     s_barrier
     s_mov_b32       s25, s19
@@ -196,9 +200,9 @@ k_qsa_topk:
       v_cmp_eq_u32  s31, s20, v6                // (key & mask) == prefix
       s_and_b32     s31, s31, s30
       v_bfe_u32     v6, v[8 + \k], s23, 8
-      v_lshl_add_u32 v6, v6, 7, v3               // bin*128 + 4*lane
+      v_lshl_add_u32 v6, v6, 6, v38              // bin*64 + 4*(lane&15)
       s_and_saveexec_b32 s29, s31
-      ds_add_u32    v6, v5
+      ds_add_u32    v6, v39
       s_mov_b32     exec_lo, s29
     .endr
     TILE_END .Lh_tile
@@ -207,20 +211,23 @@ k_qsa_topk:
 .Lhist_done:
     s_waitcnt       lgkmcnt(0)
     s_barrier
-    // HTOT[t] = sum over lanes of HIST[t][*], t < 256 (rotated reads to spread banks)
+    // HTOT[t] = sum over all 32 packed u16 lane counters of HIST[t][0..15], t < 256
     v_cmp_gt_u32    vcc_lo, 256, v0
     s_and_saveexec_b32 s29, vcc_lo
     s_cbranch_execz .Lhtot_done
-    v_lshlrev_b32   v7, 7, v0                   // t*128
+    v_lshlrev_b32   v7, 6, v0                   // t*64
     v_mov_b32       v24, 0
-  .irp i, 0,1,2,3,4,5,6,7
+  .irp i, 0,1,2,3
     v_add_nc_u32    v6, \i, v0
-    v_and_b32       v6, 7, v6
+    v_and_b32       v6, 3, v6
     v_lshl_add_u32  v6, v6, 4, v7
     ds_load_b128    v[8:11], v6
     s_waitcnt       lgkmcnt(0)
-    v_add3_u32      v24, v24, v8, v9
-    v_add3_u32      v24, v24, v10, v11
+    .irp r, 8,9,10,11
+      v_and_b32     v12, 0xffff, v\r
+      v_lshrrev_b32 v13, 16, v\r
+      v_add3_u32    v24, v24, v12, v13
+    .endr
   .endr
     v_lshlrev_b32   v6, 2, v0
     ds_store_b32    v6, v24 offset:HTOT
@@ -575,7 +582,7 @@ k_qsa_topk:
     .amdhsa_user_sgpr_kernarg_segment_ptr 1
     .amdhsa_system_sgpr_workgroup_id_x 1
     .amdhsa_kernarg_size 32
-    .amdhsa_group_segment_fixed_size 34304
+    .amdhsa_group_segment_fixed_size 17920
     .amdhsa_wavefront_size32 1
     .amdhsa_ieee_mode 0
     .amdhsa_dx10_clamp 0

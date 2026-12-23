@@ -52,11 +52,16 @@ if [[ " $steps " == *" import "* ]]; then
     rm -f "$P/$tag.nasm.bin"
   done
   python3 "$TOOLS/plasm_asm.py" --inc "$ROOT/toolchain/isa/gfx1250_ext.inc" "$P"/*.dd.asm
+  # hand-written replacements (../asm/elementwise) win over these Gluon imports: keep them across a regen
+  HAND="ergo_ag_consume ergo_ag_consume_mx ergo_boundary_attn ergo_boundary_moe ergo_moe_combine_m32 ergo_moe_combine_m32_ns"
+  KEEP=$BUILD/hand; rm -rf "$KEEP"; mkdir -p "$KEEP"
+  for n in $HAND; do cp "$TEP4/kernels/$n.asm" "$TEP4/kernels/$n.inc" "$KEEP/"; done
   rm -f "$TEP4"/kernels/ergo_*.asm "$TEP4"/kernels/ergo_*.inc
   for d in "$P"/*.dd.asm; do
     n=$(basename "$d" .dd.asm)
     cp "$P/$n.asm" "$P/$n.inc" "$TEP4/kernels/"
   done
+  cp "$KEEP"/* "$TEP4/kernels/"
   # the compiler omits s_wait_xcnt after async-to-LDS loads (hangs on MI455X): fix before hashing, so
   # SHA256SUMS is compiler output + these fixes and `make parity` still means "no hand edits since regen"
   python3 "$TOOLS/xcnt_fix.py" --fix "$TEP4"/kernels/ergo_*.asm

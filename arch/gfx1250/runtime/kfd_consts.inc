@@ -52,6 +52,9 @@
 %define KFD_ALLOC_GTT_EXEC      (KFD_ALLOC_GTT_COHERENT | KFD_MEM_EXECUTABLE)
 %define KFD_ALLOC_VRAM          (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_NO_SUBSTITUTE)
 %define KFD_ALLOC_VRAM_PUBLIC   (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE)
+; Kernarg segments: executable like code. With kernarg preload (descriptor +0x3A) the CP's fetch unit (CPF) copies
+; kernarg dwords into user SGPRs and takes a permission fault (queue hang) on a non-executable mapping.
+%define KFD_ALLOC_KERNARG       (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE)
 
 ; --- KFD_IOC_QUEUE_TYPE ---
 %define KFD_QUEUE_TYPE_COMPUTE      0
