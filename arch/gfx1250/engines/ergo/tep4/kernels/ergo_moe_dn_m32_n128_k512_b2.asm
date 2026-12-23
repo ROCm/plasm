@@ -254,6 +254,7 @@ L_00420:
     G1250_V_ADD_NC_U32_E32 131, 62, 127                                        ; 0048c: v_add_nc_u32_e32 v131, s62, v127
     G1250_V_NOP                                                                ; 00490: v_nop
     G1250_V_NOP                                                                ; 00494: v_nop
+    G1250_V_NOP                                                                ; plasm: WMMA hazard fix
     G1250_V_LSHL_ADD_U32 0, 41, R_IMM(15), R_VSRC(128)                         ; 00498: v_lshl_add_u32 v0, s41, 15, v128
     G1250_S_DELAY_ALU 0x4                                                      ; 004a0: s_delay_alu instid0(VALU_DEP_4)
     G1250_V_CNDMASK_B32_E32 131, S_LIT32, 131, 0x7fffffff                      ; 004a4: v_cndmask_b32_e32 v131, 0x7fffffff, v131, vcc_lo

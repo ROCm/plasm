@@ -333,6 +333,7 @@ L_005d4:
     G1250_S_LSHL_B32 65, 61, R_IMM(7)                                          ; 0066c: s_lshl_b32 s65, s61, 7
     G1250_S_ADD_CO_I32 64, 64, S_LIT32, 0x187f0                                ; 00670: s_add_co_i32 s64, s64, 0x187f0
     G1250_V_NOP                                                                ; 00678: v_nop
+    G1250_V_NOP                                                                ; plasm: WMMA hazard fix
     G1250_V_LSHL_ADD_U32 0, 61, R_IMM(15), R_VSRC(211)                         ; 0067c: v_lshl_add_u32 v0, s61, 15, v211
     G1250_V_LSHL_ADD_U32 1, 61, R_IMM(9), R_VSRC(214)                          ; 00684: v_lshl_add_u32 v1, s61, 9, v214
     G1250_S_SET_VGPR_MSB 0x40                                                  ; 0068c: s_set_vgpr_msb 64

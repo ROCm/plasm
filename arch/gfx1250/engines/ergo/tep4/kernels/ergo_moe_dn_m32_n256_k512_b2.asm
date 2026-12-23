@@ -278,6 +278,7 @@ L_004bc:
     G1250_V_NOP                                                                ; 00524: v_nop
     G1250_V_NOP                                                                ; 00528: v_nop
     G1250_V_NOP                                                                ; 0052c: v_nop
+    G1250_V_NOP                                                                ; plasm: WMMA hazard fix
     G1250_V_ADD_NC_U32_E32 0, 63, 193                                          ; 00530: v_add_nc_u32_e32 v0, s63, v193
     G1250_V_LSHL_ADD_U32 1, 61, R_IMM(16), R_VSRC(195)                         ; 00534: v_lshl_add_u32 v1, s61, 16, v195
     G1250_S_DELAY_ALU 0x2                                                      ; 0053c: s_delay_alu instid0(VALU_DEP_2)
