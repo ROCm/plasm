@@ -426,6 +426,7 @@ G1250_KERNEL_DESC_FULL 128, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x00000300, 0x04
     STAMP 3
     R4_S_MOV_B32         57, 41
 .spin_a:
+    WAIT_VA_VDST                                    ; the check of the poll before still reads these VGPRs
     %assign _r 0
     %rep 4
     IF_PEER              _r, .pl_sk_%[_r]
