@@ -255,6 +255,9 @@ bits 64
     SSQ32                VR
     ROW_RSQ              64
     STAMP 8
+%if AR_HOPS == 1
+    R4_S_WAIT_LOADCNT    0                          ; next_w: loaded after the addend, no poll since
+%endif
     %assign _i 0
     %rep 16
     PK_MUL_F32           (VB + 2 * _i), (VR + 2 * _i), 24
@@ -423,6 +426,7 @@ G1250_KERNEL_DESC_FULL 128, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x00000300, 0x04
     STAMP 3
     R4_S_MOV_B32         57, 41
 .spin_a:
+    WAIT_VA_VDST                                    ; the check of the poll before still reads these VGPRs
     %assign _r 0
     %rep 4
     IF_PEER              _r, .pl_sk_%[_r]
@@ -686,6 +690,9 @@ G1250_KERNEL_DESC_FULL 128, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x00000300, 0x04
 %endif
     ROW_TAIL
     WAIT_VM_VSRC
+%ifdef AR_NORM
+    R4_S_BARRIER                                    ; one LDS slot only: every wave has read it before the next row's sums
+%endif
     NEXT_ROW             .c_row
 %endif
 
