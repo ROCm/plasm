@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/dflash2_qwen4.asm - Optional GPU DFlash2 (B=8)
 ; Speculative Decoding Module for Qwen4-35B-A3B (gfx1201 + gfx1151, QSA_CTX + PF_CHUNK)
@@ -2212,7 +2216,7 @@ qwen4_verify_b8:
     call df_hc_mix_b8_after_norm
 
     ; Sampling path (temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector!
-%ifdef QSA_CTX
+%if SAMP_TOPK
     cmp dword [g_samp_active],0
     je .b8_lm_greedy
     lea rdi,[rbx+ACT_LOGITS]
