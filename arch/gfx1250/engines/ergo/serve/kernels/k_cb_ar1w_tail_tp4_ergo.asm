@@ -468,6 +468,7 @@ G1250_KERNEL_DESC_FULL 0, 0, AR_KARG, 0xe00f0007, 0x00000084, 0x00000100, 0x0408
     R4_V_ADD_F32_E32     (VT + 0), R_VSRC(VT + 0), (VSM + 4)
     R4_V_MUL_F32_E32     (VT + 0), R_VSRC(VT + 0), VI
     R4_V_ADD_F32_E32     (VT + 0), R_VSRC(VT + 0), (VSM + 2)
+    G1250_V_MAXIMUM_F32  (VT + 0), R_IMM(0), R_VSRC(VT + 0), R_IMM(0)    ; rounding can leave it below 0 when the terms cancel
     R4_V_MUL_F32_LIT     (VT + 0), 0x39000000, (VT + 0)
     R4_V_ADD_F32_LIT     (VT + 0), 0x2B8CBCCC, (VT + 0)
     R4_V_RSQ_F32_E32     (VI + 2), R_VSRC(VT + 0)
