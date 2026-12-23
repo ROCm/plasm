@@ -230,6 +230,16 @@ verify: cb-vram-check $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(BUILD)/qwen4_kfd
 	! readelf -lW $(BUILD)/qwen4_kfd_cb | grep -q INTERP
 	readelf -lW $(BUILD)/qwen4_kfd_cb | grep GNU_STACK
 
+# Host code of the three engines of this build (PF=1, or PF=0 with its dense attention): no register
+# is read after a call clobbered it. Rules: toolchain/verify/x86_call_clobber.py.
+HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_cb.o $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o \
+             $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS) \
+             $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
+.PHONY: verify-host
+verify-host: $(HOST_OBJS)
+	python3 $(ROOT)/toolchain/verify/x86_call_clobber.py $(HOST_OBJS)
+verify: verify-host
+
 run: $(BUILD)/qwen4_kfd
 	./$(BUILD)/qwen4_kfd
 
