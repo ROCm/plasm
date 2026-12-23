@@ -16,8 +16,8 @@ architecture, so that a stream such as `0xDEADBEEF 0xCAFEBABE` never passes:
   * a word llvm-objdump cannot decode, which it prints as raw data (`.long 0x...`)
   * an instruction it decodes with a remark in its operands: `/*Invalid immediate*/`,
     `/* wave_shl is not supported starting from GFX10 */` and the like (the one
-    remark that is not a complaint, the register alias of gfx1250, `/*v257*/` or
-    `/*v[258:261]*/` behind a register group, is fine)
+    remark that is not a complaint, the register alias of gfx1250, `/*v257*/`,
+    `/*v257.h*/` or `/*v[258:261]*/` behind a register group, is fine)
   * a tensor instruction with an operand that is not a register group
   * `v_illegal` (the all-zero word on gfx10 and later) in front of the last
     `s_endpgm`. Zero padding behind it is tolerated, except with --strict
@@ -95,12 +95,15 @@ INSN_RE = re.compile(
     r"^\s*(?P<text>\S.*?)\s*//\s*(?P<off>[0-9A-Fa-f]+):\s*(?P<words>[0-9A-Fa-f]{8}(?: [0-9A-Fa-f]{8})*)"
     r"(?:\s*<[^>]*>)?(?:\s*;\s*(?P<note>.*?))?\s*$"
 )
-# The lines llvm-objdump prints around the instructions: the file, the section, a symbol.
-FRAME_RE = re.compile(r"^(?:\s*|.*:\s+file format \S+|Disassembly of section .*:|[0-9A-Fa-f]+ <[^>]*>:)$")
+# The lines llvm-objdump prints around the instructions: the file, the section, a symbol, the target (LLVM 24).
+FRAME_RE = re.compile(
+    r"^(?:\s*|.*:\s+file format \S+|Disassembly of section .*:|[0-9A-Fa-f]+ <[^>]*>:|"
+    r"\s*\.amdgcn_target \"[\w.:+-]+\")$"
+)
 ELIDED_RE = re.compile(r"^\s*\.\.\.\s*$")  # a run of zero words that llvm-objdump did not list
 # A remark of the disassembler inside the operands, other than the register alias that gfx1250 prints
-# behind a VGPR whose upper bits s_set_vgpr_msb supplies: `/*v257*/`, or `/*v[258:261]*/` behind a group.
-REMARK_RE = re.compile(r"/\*(?!v(?:\d+|\[\d+:\d+\])\*/)")
+# behind a VGPR whose upper bits s_set_vgpr_msb supplies: `/*v257*/`, `/*v257.h*/`, or `/*v[258:261]*/` behind a group.
+REMARK_RE = re.compile(r"/\*(?!v(?:\d+(?:\.[hl])?|\[\d+:\d+\])\*/)")
 # The note behind the encoding that only says a 64-bit (or wider) scalar operand starts at an odd register.
 ALIGN_NOTE_RE = re.compile(r"^(?:Warning: \w+: scalar reg isn't aligned \d+\s*)+$")
 # tensor_load_to_lds / tensor_store_from_lds take register groups and nothing else. (A byte that is no

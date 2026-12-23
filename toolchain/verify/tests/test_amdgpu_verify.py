@@ -276,6 +276,14 @@ def main():
     assert amdgpu.judge_listing(two_words, 12, True) == [] and amdgpu.scan_listing(two_words)[0][0][2] == 2
     branch = frame + "\ts_branch 0  // 000000000000: BFA00000 <kernel+0x4>\n" + line("s_endpgm", 4, "BFB00000")
     assert amdgpu.judge_listing(branch, 8, True) == []
+    target = '\t.amdgcn_target "amdgpu-amd-amdhsa-unknown-gfx1250"\n'
+    assert amdgpu.judge_listing(target + good, 8, True) == []
+    assert amdgpu.judge_listing(good + "\t.amdgcn_target\n", 8, False)
+    half = "v_cvt_pk_fp8_f32 v159.h /*v671.{}*/, v126 /*v638*/, v127 /*v639*/ op_sel:[0,0,1]"
+    for suffix, good_alias in (("h", True), ("x", False)):
+        listing = frame + line(half.format(suffix), 0, "D769409F 0001FF7E") + line("s_endpgm", 8, "BFB00000")
+        assert (amdgpu.judge_listing(listing, 12, False) == []) == good_alias, suffix
+        checks += 1
     aligned = frame + "\ts_setpc_b64 s[2:3]  // 000000000000: BE804803 ; Warning: SGPR_64: scalar reg isn't aligned 3\n"
     assert amdgpu.judge_listing(aligned, 4, False) == [] and amdgpu.judge_listing(aligned, 4, True)
     padded = good + line("v_illegal", 8, "00000000")
