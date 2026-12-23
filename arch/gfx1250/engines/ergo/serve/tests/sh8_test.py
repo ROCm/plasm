@@ -39,11 +39,14 @@ ap.add_argument("--runs", type=int, default=3)
 ap.add_argument("--warm", type=int, default=3)
 ap.add_argument("--iters", type=int, default=40)
 ap.add_argument("--nw", type=int, default=4)
+ap.add_argument("--cluster", type=int, default=1, help="images built with SH8_CX (a krun with the cluster directive)")
+ap.add_argument("--sh8", default="1,2", help="which kernels: 1 MXFP8, 2 BF16")
 ap.add_argument("--build", default=str(HERE.parent / "build"))
 ap.add_argument("--krun", default=str(HERE.parent.parent / "tep4/build/krun"))
 ap.add_argument("--prefix", default=os.environ.get("KRUN_PREFIX", ""))
 ap.add_argument("--work", default="/tmp/sh8")
 a = ap.parse_args()
+F8, F16 = "1" in a.sh8.split(","), "2" in a.sh8.split(",")
 Ns = [int(v) for v in a.n.split(",")]
 wd = Path(a.work)
 wd.mkdir(parents=True, exist_ok=True)
@@ -104,8 +107,9 @@ def krun(lines, tag):
     return r.stdout
 
 
-def head(k, block, grid, lds, kargs):
-    return [f"kernel {a.build}/{k}.bin", f"block {block}", f"grid {grid}", f"lds {lds}", f"kargs {kargs}"]
+def head(k, block, grid, lds, kargs, cluster=1):
+    return ([f"cluster {cluster}"] if a.cluster > 1 else []) + [f"kernel {a.build}/{k}.bin", f"block {block}", f"grid {grid}", f"lds {lds}",
+                                                                f"kargs {kargs}"]
 
 
 def conv(c, s, src):
@@ -113,13 +117,13 @@ def conv(c, s, src):
 
 
 def sh8(k, n, y, ys, x, xs, w, ws):
-    return head(f"k_cb_sh8_{k}_ergo", 128, -(-n // 256) * 256, 319488, 72) + [
+    return head(f"k_cb_sh8_{k}_ergo", 128, -(-n // 256) * 256, 319488, 72, a.cluster) + [
         f"arg 0 ptr {y}", f"arg 8 ptr {ys}" if ys else "arg 8 null", f"arg 16 ptr {x}", f"arg 24 ptr {xs}", f"arg 32 ptr {w}",
         f"arg 40 ptr {ws}", "arg 48 ptr part", f"arg 56 ptr cnt{k}", f"arg 64 u32 {n}"]
 
 
 def sh16(k, n, y, x, w):
-    return head(f"k_cb_sh16_{k}_ergo", 128, -(-n // 256) * 256, 221184, 72) + [
+    return head(f"k_cb_sh16_{k}_ergo", 128, -(-n // 256) * 256, 221184, 72, a.cluster) + [
         f"arg 0 ptr {y}", "arg 8 null", f"arg 16 ptr {x}", "arg 24 null", f"arg 32 ptr {w}", "arg 40 null", "arg 48 ptr part",
         f"arg 56 ptr cnt{k}", f"arg 64 u32 {n}"]
 
@@ -157,6 +161,7 @@ def sqnr(got, ref):
     return 10 * np.log10((ref ** 2).sum() / ((got - ref) ** 2).sum())
 
 
+OUT = ("h", "hs", "y") * F8 + ("p", "q") * F16             # output buffers: MXFP8 up, its scales, down; BF16 up, down
 TOL = {8: 2.0 ** -14, 16: 2.0 ** -20}
 
 
@@ -192,17 +197,20 @@ def check(layer):
     L = ["gpus 1", "on 0", f"buf x {NMAX * H * 2} file {wd}/x.bin", f"buf xq {NMAX * H} zero", f"buf xs {NMAX * 256} zero"] + SCR
     for k in "ud":
         L += [f"buf w{k} {H * H * 2} file {wd}/w{k}.bin", f"buf c{k} {H * H} zero", f"buf s{k} {H * 256} zero"]
-        L += conv(f"c{k}", f"s{k}", f"w{k}") + ["run", f"dump c{k} {wd}/c{k}.bin", f"dump s{k} {wd}/s{k}.bin"]
+        if F8:
+            L += conv(f"c{k}", f"s{k}", f"w{k}") + ["run", f"dump c{k} {wd}/c{k}.bin", f"dump s{k} {wd}/s{k}.bin"]
     for i, n in enumerate(Ns):
         L += quant(n) + ["run"]
         for r in range(a.runs):
             t = f"{i}_{r}"
             L += [f"buf h{t} {NMAX * H} fill 0xEE", f"buf hs{t} {NMAX * 256} fill 0xEE"]
             L += [f"buf {b}{t} {NMAX * H * 2} fill 0xEE" for b in "ypq"]
-            L += sh8("up", n, f"h{t}", f"hs{t}", "xq", "xs", "cu", "su") + ["run"]
-            L += sh8("dn", n, f"y{t}", None, f"h{t}", f"hs{t}", "cd", "sd") + ["run"]
-            L += sh16("up", n, f"p{t}", "x", "wu") + ["run"] + sh16("dn", n, f"q{t}", f"p{t}", "wd") + ["run"]
-            L += [f"dump {b}{t} {wd}/{b}{t}.bin" for b in ("h", "hs", "y", "p", "q")]
+            if F16:
+                L += sh16("up", n, f"p{t}", "x", "wu") + ["run"] + sh16("dn", n, f"q{t}", f"p{t}", "wd") + ["run"]
+            if F8:
+                L += sh8("up", n, f"h{t}", f"hs{t}", "xq", "xs", "cu", "su") + ["run"]
+                L += sh8("dn", n, f"y{t}", None, f"h{t}", f"hs{t}", "cd", "sd") + ["run"]
+            L += [f"dump {b}{t} {wd}/{b}{t}.bin" for b in OUT]
         L += [f"buf m{i} {NMAX * H * 2} zero", f"buf z{i} {NMAX * H * 2} zero"]
         L += cur("up", n, f"m{i}", "x", "wu") + ["run"] + cur("dn", n, f"z{i}", f"m{i}", "wd") + ["run", f"dump z{i} {wd}/z{i}.bin"]
     krun(L, "check")
@@ -211,6 +219,8 @@ def check(layer):
     for k, w in (("u", wu), ("d", wd_)):
         c, s = mx(dec(w))
         wq[k] = unmx(c, s).astype(np.float64)
+        if not F8:
+            continue
         rc, rs = swizzle(c, s)
         gc, gs = np.fromfile(wd / f"c{k}.bin", np.uint8), np.fromfile(wd / f"s{k}.bin", np.uint8)
         # -0 and +0 count as equal
@@ -225,32 +235,37 @@ def check(layer):
     for i, n in enumerate(Ns):
         e = []
         g = {b: [np.fromfile(wd / f"{b}{i}_{r}.bin", np.uint16 if b in "ypq" else np.uint8) for r in range(a.runs)]
-             for b in ("h", "hs", "y", "p", "q")}
+             for b in OUT}
         for b, v in g.items():
             if any((v[0] != o).any() for o in v[1:]):
                 e.append(f"{b}: runs differ")
             if (v[0][n * (256 if b == "hs" else H):] != (0xEEEE if b in "ypq" else 0xEE)).any():
                 e.append(f"{b}: written past row {n}")
-        h, hs = g["h"][0].reshape(NMAX, H)[:n], g["hs"][0].reshape(NMAX, 256)[:n]
-        y, p, q = (dec(g[b][0].reshape(NMAX, H)[:n]).astype(np.float64) for b in "ypq")
-        hv = unmx(h, hs).astype(np.float64)
-        step = 2.0 ** (np.floor(np.log2(np.maximum(dec8(h & 127), 2.0 ** -6))) - 3)
-        step = np.repeat(np.ldexp(1.0, hs.astype(np.int32) - 127), 32, -1) * step
-        top = np.sqrt((np.maximum(u8[:n], 0) ** 2).reshape(n, 256, 32).max(-1))
-        t8 = a8[:n].reshape(n, 256, 32).max(-1) * TOL[8]
-        if (hs < blockscale(np.maximum(top - t8, 0) ** 2)).any() or (hs > blockscale((top + t8) ** 2)).any():
-            e.append("up: scales")
-        x4 = {"MXFP8 up": excess(hv, step, u8[:n], a8[:n], True),
-              "down": excess(y, ulp16(y), hv @ wq["d"].T, np.abs(hv) @ np.abs(wq["d"]).T, False),
-              "BF16 up": excess(p, ulp16(p), u16[:n], a16[:n], True),
-              "down ": excess(q, ulp16(q), p @ fd.T, np.abs(p) @ np.abs(fd).T, False)}
-        e += [k for k, v in x4.items() if not v <= TOL[16 if k in ("BF16 up", "down ") else 8]]
         z = dec(np.fromfile(wd / f"z{i}.bin", np.uint16).reshape(NMAX, H)[:n]).astype(np.float64)
+        x4, db = {}, [f"dense images {sqnr(z, yx[:n]):.1f}"]
+        if F16:
+            p, q = (dec(g[b][0].reshape(NMAX, H)[:n]).astype(np.float64) for b in "pq")
+            x4["BF16 up"] = excess(p, ulp16(p), u16[:n], a16[:n], True)
+            x4["down "] = excess(q, ulp16(q), p @ fd.T, np.abs(p) @ np.abs(fd).T, False)
+            db.append(f"BF16 {sqnr(q, yx[:n]):.1f}")
+        if F8:
+            h, hs = g["h"][0].reshape(NMAX, H)[:n], g["hs"][0].reshape(NMAX, 256)[:n]
+            y = dec(g["y"][0].reshape(NMAX, H)[:n]).astype(np.float64)
+            hv = unmx(h, hs).astype(np.float64)
+            step = 2.0 ** (np.floor(np.log2(np.maximum(dec8(h & 127), 2.0 ** -6))) - 3)
+            step = np.repeat(np.ldexp(1.0, hs.astype(np.int32) - 127), 32, -1) * step
+            top = np.sqrt((np.maximum(u8[:n], 0) ** 2).reshape(n, 256, 32).max(-1))
+            t8 = a8[:n].reshape(n, 256, 32).max(-1) * TOL[8]
+            if (hs < blockscale(np.maximum(top - t8, 0) ** 2)).any() or (hs > blockscale((top + t8) ** 2)).any():
+                e.append("up: scales")
+            x4["MXFP8 up"] = excess(hv, step, u8[:n], a8[:n], True)
+            x4["down"] = excess(y, ulp16(y), hv @ wq["d"].T, np.abs(hv) @ np.abs(wq["d"]).T, False)
+            db.append(f"MXFP8 {sqnr(y, yx[:n]):.1f}")
+        e += [k for k, v in x4.items() if not v <= TOL[16 if k in ("BF16 up", "down ") else 8]]
         bad += bool(e)
         print(f"layer {layer} n {n}: {'WRONG: ' + '; '.join(e) if e else 'ok'}; sums off by 2^ "
               + ", ".join(f"{k.strip()} {np.log2(max(v, 2.0 ** -40)):.1f}" for k, v in x4.items())
-              + f"; SQNR up + down: MXFP8 {sqnr(y, yx[:n]):.1f} dB, BF16 {sqnr(q, yx[:n]):.1f}, "
-              + f"dense images {sqnr(z, yx[:n]):.1f}", flush=True)
+              + "; SQNR up + down, dB: " + ", ".join(db), flush=True)
     return bad
 
 
@@ -266,7 +281,7 @@ def timing():
         nw = [(sh8("up", n, "m", "ms", "xq", "xs", f"cu{i}", f"su{i}"), sh8("dn", n, "y", None, "m", "ms", f"cd{i}", f"sd{i}"))
               for i in range(a.nw)]
         nb = [(sh16("up", n, "m", "x", f"wu{i}"), sh16("dn", n, "y", "m", f"wd{i}")) for i in range(a.nw)]
-        for what, seq in (("dense", cu), ("sh8 1", nw), ("sh8 2", nb)):
+        for what, seq in (("dense", cu),) + (("sh8 1", nw),) * F8 + (("sh8 2", nb),) * F16:
             for part, idx in (("up", (0,)), ("down", (1,)), ("up + down", (0, 1))):
                 L.append("stage clear")
                 for p in seq:

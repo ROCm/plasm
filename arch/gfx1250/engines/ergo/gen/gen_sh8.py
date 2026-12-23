@@ -32,6 +32,12 @@ Method: a workgroup owns 256 rows x 128 columns x one of 4 K slices, so each wei
 64 of the rows. Tensor loads fill a ring of 6 stages of 128 K in LDS (BF16: 4 of 64). A wave stores its F32 sums and counts itself in; the last of
 the 4 slices to arrive adds up the partials of its 64 rows as (s, s ^ 1) + (s ^ 2, s ^ 3), so the result does not depend on which
 one that is, and writes them. No wave waits for another workgroup: safe beside kernels that do.
+
+SH8_CX=4 or 8 (environment), NOT RUN ON A GPU: CX workgroups with the same rows and K slice, each with its own 128 columns, form a 1D
+cluster. Protocol, that of tep4/asm/mcast: wave 0 loads all rows of a step with a multicast tensor load; before it, a cluster barrier
+(-3) that wave 0 of every member signals once its workgroup has left the LDS stage. The members issue identical loads.
+Checked on an instruction-level emulator against numpy (1 to 511 rows): results, bounds, waits, equal loads, paired barriers. It gives
+every member its own copy of a load and cannot show hangs. Dispatch: block 128 | CX << 16 (kfd_mgpu_enqueue), krun "cluster CX".
 """
 import os
 import subprocess
@@ -41,7 +47,10 @@ KIND, OUT = sys.argv[1], sys.argv[2]
 BF = KIND.startswith("bf16_")
 NAME = f"k_cb_sh16_{KIND[5:]}_ergo" if BF else f"k_cb_sh8_{KIND}_ergo"
 NSTEP, NST = (32, 4) if BF else (16, 6)      # K steps a slice, LDS stages
-ROT = int(os.environ.get("SH8_ROT", "0"))    # experiment: a quarter of the workgroups each starts at another quarter of its K
+# Options for experiments, from the environment. No image of the build uses them.
+CX = int(os.environ.get("SH8_CX", "1"))      # > 1: clusters of CX workgroups load their common activations once, see above
+HINT = {"": ("", ""), "h": (", TDM_FLAG_TH_NT", ", TDM_FLAG_TH_HT")}[os.environ.get("SH8_HINT", "")]  # h: hints, stream W, keep x
+ROT = CX == 1 and int(os.environ.get("SH8_ROT", "0"))           # 1: workgroups start at different quarters of their K slice
 XSTR = 144
 WPART = 128 * XSTR if BF else 8 * 2048
 STAGE = WPART + 256 * XSTR
@@ -295,7 +304,34 @@ def conv():
 
 
 # ------------------------------------------------------------------------------------------------ the GEMMs
-def tdm(t, stage=None):
+nlab = 0
+
+
+def only0(*lines, other=()):
+    """lines for wave 0, other for the other waves"""
+    global nlab
+    nlab += 1
+    mode0()                                             # (the disassembler forgets the register banks at a branch)
+    e(f"    R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM(0)")
+    e(f"    R4_S_CBRANCH_SCC0 .w{nlab}")
+    for x in lines:
+        e(x)
+    if other:
+        e(f"    R4_S_BRANCH .x{nlab}")
+    e(f".w{nlab}:")
+    for x in other:
+        e(x)
+    if other:
+        e(f".x{nlab}:")
+
+
+def tdm_x():
+    """the activation part of tdm in a cluster: once all members have left the stage"""
+    only0("    G1250_S_BARRIER_WAIT 0xfffd", f"    G1250_TENSOR_LOAD_TO_LDS {DX0}, {DX1}{HINT[1]}")
+    e(f"    G1250_S_ADD_NC_U64 {DX0 + 2}, {DX0 + 2}, S_LIT32, 128")
+
+
+def tdm(t, stage=None, later=False):
     """tensor loads of K step t: this wave's 2 weight tiles and 64 activation rows; stage: SGPR with the LDS offset"""
     def to(d, base):
         if stage:
@@ -303,11 +339,17 @@ def tdm(t, stage=None):
         else:
             addlit(d, base, (t % NST) * STAGE)
     to(DW0 + 1, S_LW)
-    e(f"    G1250_TENSOR_LOAD_TO_LDS {DW0}, {DW1}")
-    to(DX0 + 1, S_LX)
-    e(f"    G1250_TENSOR_LOAD_TO_LDS {DX0}, {DX1}")
+    e(f"    G1250_TENSOR_LOAD_TO_LDS {DW0}, {DW1}{HINT[0]}")
+    to(DX0 + 1, S_LX)                                   # (kept for tdm_x)
+    if CX > 1:
+        only0("    G1250_S_BARRIER_SIGNAL 0xC3             ; cluster: this workgroup has left the stage")
+        if not later:
+            tdm_x()
+    else:
+        e(f"    G1250_TENSOR_LOAD_TO_LDS {DX0}, {DX1}{HINT[1]}")
     e(f"    G1250_S_ADD_NC_U64 {DW0 + 2}, {DW0 + 2}, S_LIT32, {128 if BF else 2048}")
-    e(f"    G1250_S_ADD_NC_U64 {DX0 + 2}, {DX0 + 2}, S_LIT32, 128")
+    if CX == 1:
+        e(f"    G1250_S_ADD_NC_U64 {DX0 + 2}, {DX0 + 2}, S_LIT32, 128")
     if ROT and (BF or t % 4 == 3):     # past the end of the slice: go on at its start
         e(f"    R4_S_ADD_CO_U32 {S_ROT}, {S_ROT}, R_IMM({1 if BF else 4})")
         e(f"    R4_S_CMP_EQ_U32 {S_ROT}, R_IMM({NSTEP})")
@@ -373,10 +415,18 @@ def wmma_row(t, i):
         yield
 
 
+def tensorwait(steps):
+    """wait until this wave's tensor loads of at most so many steps are on their way"""
+    if CX > 1 and steps:
+        only0(f"    G1250_S_WAIT_TENSORCNT {2 * steps}", other=(f"    G1250_S_WAIT_TENSORCNT {steps}",))
+    else:
+        e(f"    G1250_S_WAIT_TENSORCNT {2 * steps}")
+
+
 def signal(t):
     """this wave is done with step t in LDS and has its part of step t + 1 there"""
     issued = min(NSTEP, t + NST)
-    e(f"    G1250_S_WAIT_TENSORCNT {2 * (issued - (t + 2))}")
+    tensorwait(issued - (t + 2))
     e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
 
 
@@ -463,10 +513,22 @@ def gemm():
     e(f"    R4_S_LOAD_B256 {S_W}, 0, 32")
     e(f"    R4_S_LOAD_B32 {S_N}, 0, 64")
     e(f"    G1250_S_BFE_U32 {S_WAVE}, S_TTMP(8), S_LIT32, 0x50019")
-    e(f"    R4_S_LSHR_B32 {S_MT}, 2, R_IMM(8)")
-    e(f"    R4_S_AND_B32 {S_SL}, 2, R_IMM(3)")
-    e(f"    R4_S_LSHR_B32 {S_GRP}, 2, R_IMM(2)")
-    e(f"    R4_S_AND_B32 {S_NT}, {S_GRP}, R_IMM(63)")
+    if CX > 1:                                          # cluster mt 256 / CX + nt / CX 4 + slice, member nt % CX
+        lc = CX.bit_length() - 1
+        e(f"    R4_S_LSHR_B32 {S_MT}, 2, R_IMM({8 - lc})")
+        e(f"    R4_S_AND_B32 {S_SL}, 2, R_IMM(3)")
+        e(f"    R4_S_LSHR_B32 {S_NT}, 2, R_IMM(2)")
+        e(f"    R4_S_AND_B32 {S_NT}, {S_NT}, R_IMM({64 // CX - 1})")
+        e(f"    R4_S_LSHL_B32 {S_NT}, {S_NT}, R_IMM({lc})")
+        e(f"    R4_S_AND_B32 {T0}, S_TTMP(6), R_IMM(15)")
+        e(f"    R4_S_ADD_CO_U32 {S_NT}, {S_NT}, {T0}")
+        e(f"    R4_S_LSHL_B32 {S_GRP}, {S_MT}, R_IMM(6)")
+        e(f"    R4_S_ADD_CO_U32 {S_GRP}, {S_GRP}, {S_NT}")
+    else:
+        e(f"    R4_S_LSHR_B32 {S_MT}, 2, R_IMM(8)")
+        e(f"    R4_S_AND_B32 {S_SL}, 2, R_IMM(3)")
+        e(f"    R4_S_LSHR_B32 {S_GRP}, 2, R_IMM(2)")
+        e(f"    R4_S_AND_B32 {S_NT}, {S_GRP}, R_IMM(63)")
     e("    R4_S_WAIT_KMCNT 0")
     # rows of this wave: r0, number (1 .. 64; none left: the last row again, unused)
     e(f"    R4_S_LSHL_B32 {S_R0}, {S_MT}, R_IMM(8)")
@@ -490,7 +552,10 @@ def gemm():
     addr64(DX0 + 2, S_X)
     e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM({xb - 2})")
     add64(DX0 + 2, DX0 + 2, T1)
-    desc(DX0, DX1, 128, S_NR, 1 << xb, 0x07100000)
+    if CX > 1:                                          # wave 0 loads all the rows of the workgroup, for the whole cluster
+        e(f"    R4_S_SUB_CO_U32 {T1}, {S_N}, {S_R0}")
+        e(f"    G1250_S_MIN_U32 {T1}, {T1}, S_LIT32, 256")
+    desc(DX0, DX1, 128, T1 if CX > 1 else S_NR, 1 << xb, 0x07100000 | ((1 << CX) - 1 if CX > 1 else 0))
     if ROT:                                             # start in quarter r of the slice: the CUs of an XCD read different columns
         for i, d in enumerate((DW0 + 2, DW0 + 3, DX0 + 2, DX0 + 3)):
             e(f"    R4_S_MOV_B32 {S_SAVE + i}, {d}")
@@ -532,7 +597,7 @@ def gemm():
         need(ACC + r)
         e(f"    R4_V_MOV_B32_E32 {r}, R_IMM(0)")
     mode0()
-    e(f"    G1250_S_WAIT_TENSORCNT {2 * (NST - 1)}")
+    tensorwait(NST - 1)
     e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
     e("    G1250_S_BARRIER_WAIT 0xffff")
     for x in ds_loads(0):
@@ -557,13 +622,16 @@ def gemm():
         if not last:
             e("    G1250_S_BARRIER_WAIT 0xffff")
             if t + NST < NSTEP:
-                tdm(t + NST, S_STG if BF else None)
+                tdm(t + NST, S_STG if BF else None, later=True)
             q = ds_loads(t + 1)
         for i in range(1, 4):
             for _ in wmma_row(t, i):
                 for x in q[:3]:
                     ds(x)
                 q = q[3:]
+            if CX > 1 and i == 1 and t + NST < NSTEP:
+                mode0()
+                tdm_x()
         assert not q
         if BF:
             e(f"    R4_S_MOV_B32 {S_STG}, {S_NXT}")
