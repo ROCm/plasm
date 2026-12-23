@@ -85,7 +85,8 @@ def dpp_word(w):
 
 
 def vop3p_fields(w0, w1):
-    return [F("op", w0, 16, 7), F("vdst", w0, 0, 8), F("src0", w1, 0, 9), F("src1", w1, 9, 9), F("src2", w1, 18, 9)] + [
+    # op is 8 bits (word0[23:16]): gfx1250 numbers some WMMAs from 0x80 (v_wmma_f32_16x16x128_fp8_fp8 = 0x80)
+    return [F("op", w0, 16, 8), F("vdst", w0, 0, 8), F("src0", w1, 0, 9), F("src1", w1, 9, 9), F("src2", w1, 18, 9)] + [
         F(f.arg, w0 if f.word == 0 else w1, f.lo, f.width, f.shift) for f in VOP3P_MODS
     ]
 
@@ -292,7 +293,7 @@ fam(
     "VOP3P",
     2,
     {0: 0xCC000000},
-    {0: 0xFF800000},
+    {0: 0xFF000000},
     vop3p_fields(0, 1),
     ["op", "vdst", "src0", "src1", "src2", "mods"],
     ("src0", "src1", "src2"),
@@ -303,7 +304,7 @@ fam(
     "VOP3PX2",
     4,
     {0: 0xCC350000, 2: 0xCC000000},
-    {0: 0xFFFF0000, 2: 0xFF800000},
+    {0: 0xFFFF0000, 2: 0xFF000000},
     [
         F("smods", 0, 0, 16, 0),
         F("smods", 1, 27, 5, 16),
@@ -405,7 +406,7 @@ def detect(words, mnemonic):
         if f == "VOP3" and len(words) > 1 and (words[1] & 0x1FF) == 0xFA and mnemonic.endswith("_dpp"):
             f = "VOP3_DPP"
     elif (w >> 24) == 0xCC:
-        f = "VOP3PX2" if ((w >> 16) & 0x7F) == 0x35 else "VOP3P"
+        f = "VOP3PX2" if ((w >> 16) & 0xFF) == 0x35 else "VOP3P"
     elif (w >> 24) == 0xCF:
         f = "VOPD3"
     elif (w >> 26) == 0b110010:

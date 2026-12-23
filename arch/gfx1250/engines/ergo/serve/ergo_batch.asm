@@ -378,6 +378,24 @@ ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th f
 ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
 cb_ks_fd:           dd -1
                     dd 0
+%ifdef ERGO_ROUTE_DUMP
+%ifndef ERGO_ROUTE_MAXM
+%define ERGO_ROUTE_MAXM 256
+%endif
+; Routing dump (-DERGO_ROUTE_DUMP, engine flag --route-dump <file>): after every successful forward with
+; M <= ERGO_ROUTE_MAXM, one record: header (64 B): u32 'RTD1', u32 M, u32 n_gpus, u32 n_moe_layers (63),
+; u64 step, u64 n_decode_reqs, u64 skipped (forwards with M > max so far), u32 lm_start_tok, pad;
+; then tok_meta u64[M] (lo32 seq_pos, hi32 req_slot), tok_ids u32[M], then i32 topk_ids[g][layer 1..63][M][8]
+; (local expert id 0..63 on GPU g or -1). Each layer gets its own topk_ids slice so all 63 survive the step.
+global ergo_route_path
+ergo_route_path:    dq 0                ; char*: output file (truncated at init)
+cb_rt_fd:           dd -1
+                    dd 0
+cb_rt_step:         dq 0
+cb_rt_skip:         dq 0
+m_rt_on:            db 'ERGO-CB: routing dump on',10,0
+m_rt_off:           db 'ERGO-CB: routing dump: cannot open the file',10,0
+%endif
 align 8
 global ergo_cb_sample_hook
 ergo_cb_sample_hook: dq 0               ; eax = fn(rdi = CbFwdArgs*, esi = n_lm, rdx = lm_row_idx)
@@ -397,6 +415,11 @@ alignb 8
 %define CB_KS_STEP_REC  64
 %define CB_KS_DISP_REC  48
 cb_ks_step:         resd 1              ; forward counter
+%ifdef ERGO_ROUTE_DUMP
+alignb 64
+cb_rt_buf:          resb (64 + ERGO_ROUTE_MAXM * 12 + CB_MAX_GPUS * (MS_N_LAYER - 1) * ERGO_ROUTE_MAXM * 32)
+alignb 8
+%endif
 cb_ks_on:           resd 1              ; this forward is stamped
 cb_ks_hdr:          resd 8              ; M, n_tiles, n_decode, n_lm, lm_start, step id, -, -
 cb_ks_t0:           resq 1              ; host CLOCK_MONOTONIC ns at arm
@@ -831,6 +854,141 @@ cb_ks_calib_stamp:
     call    kfd_mgpu_stamp_disarm
     xor     eax, eax
     ret
+
+%macro RT_LAYER_OFF 1                    ; reg += layer (r14d) * 128 KiB under ERGO_ROUTE_DUMP
+%ifdef ERGO_ROUTE_DUMP
+    push    rcx
+    mov     ecx, r14d
+    shl     rcx, 17
+    add     %1, rcx
+    pop     rcx
+%endif
+%endmacro
+
+%ifdef ERGO_ROUTE_DUMP
+cb_route_init:
+    push    rbx
+    mov     rdi, [ergo_route_path]
+    test    rdi, rdi
+    jz      .ret
+    mov     esi, 0x241              ; O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 420                ; 0644
+    mov     eax, SYS_open
+    syscall
+    lea     rdi, [m_rt_off]
+    test    eax, eax
+    js      .msg
+    mov     [cb_rt_fd], eax
+    lea     rdi, [m_rt_on]
+.msg:
+    call    muse_print_str
+.ret:
+    pop     rbx
+    ret
+
+; cb_route_dump(rdi = CbFwdArgs*, eax = forward result). Preserves rax.
+cb_route_dump:
+    test    eax, eax
+    js      .r0
+    cmp     dword [cb_rt_fd], 0
+    jl      .r0
+    push    rax
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13d, [r12 + CbFwdArgs.M]
+    cmp     r13d, ERGO_ROUTE_MAXM
+    jbe     .go
+    inc     qword [cb_rt_skip]
+    jmp     .done
+.go:
+    call    kfd_mgpu_sync_all       ; the sample-hook path returns after its own reads; make sure
+    test    rax, rax
+    js      .done
+    lea     r15, [cb_rt_buf]
+    mov     rdi, r15
+    mov     ecx, 8
+    xor     eax, eax
+    rep     stosq
+    mov     dword [r15 + 0], 0x31445452     ; 'RTD1'
+    mov     [r15 + 4], r13d
+    mov     eax, [g_n_gpus]
+    mov     [r15 + 8], eax
+    mov     dword [r15 + 12], MS_N_LAYER - 1
+    mov     rax, [cb_rt_step]
+    mov     [r15 + 16], rax
+    mov     rax, [r12 + CbFwdArgs.n_decode_reqs]
+    mov     [r15 + 24], rax
+    mov     rax, [cb_rt_skip]
+    mov     [r15 + 32], rax
+    mov     eax, [r12 + CbFwdArgs.lm_start_tok]
+    mov     [r15 + 40], eax
+    lea     rdi, [r15 + 64]
+    mov     rsi, [r12 + CbFwdArgs.tok_meta]
+    mov     ecx, r13d
+    shl     ecx, 3
+    rep     movsb
+    mov     rsi, [r12 + CbFwdArgs.tok_ids]
+    mov     ecx, r13d
+    shl     ecx, 2
+    rep     movsb
+    mov     r14, rdi
+    xor     ebx, ebx
+.g_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .wr
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, [rax + CbGpuWs.topk_ids]
+    mov     edx, 1
+.l_lp:
+    cmp     edx, MS_N_LAYER
+    jge     .g_next
+    mov     rsi, rdx
+    shl     rsi, 17
+    add     rsi, rbp
+    mov     rdi, r14
+    mov     ecx, r13d
+    shl     ecx, 5
+    rep     movsb
+    mov     r14, rdi
+    inc     edx
+    jmp     .l_lp
+.g_next:
+    inc     ebx
+    jmp     .g_lp
+.wr:
+    mov     rsi, r15
+.w_lp:
+    mov     rdx, r14
+    sub     rdx, rsi
+    jle     .wdone
+    mov     edi, [cb_rt_fd]
+    mov     eax, SYS_write
+    syscall
+    test    rax, rax
+    jle     .wfail
+    add     rsi, rax
+    jmp     .w_lp
+.wfail:
+    mov     dword [cb_rt_fd], -1
+.wdone:
+    inc     qword [cb_rt_step]
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    pop     rax
+.r0:
+    ret
+%endif
 
 ; cb_kstamp_init: called at the end of ergo_cb_init. Opens the file, allocates the stamp
 ; arrays, points the runtime at k_cb_ergo_tstamp, calibrates ticks/s over 200 ms and
@@ -1354,7 +1512,11 @@ muse_cb_init:
     CB_SLICE br_f32,         (128 * 1024 * 1024)
     CB_SLICE sh_f32,         (128 * 1024 * 1024)
     CB_SLICE router_logits,  (  4 * 1024 * 1024)
+%ifdef ERGO_ROUTE_DUMP
+    CB_SLICE topk_ids,       (MS_N_LAYER * 128 * 1024)  ; one slice a layer (routing dump)
+%else
     CB_SLICE topk_ids,       (128 * 1024)
+%endif
     CB_SLICE topk_weights,   (128 * 1024)
     CB_SLICE moe_pre_q4,     ( 16 * 1024 * 1024)
     CB_SLICE moe_pre_sc,     (  1 * 1024 * 1024)
@@ -1400,6 +1562,9 @@ muse_cb_init:
 
 .init_ok:
     call    cb_kstamp_init          ; no-op unless ergo_kstamp_period > 0
+%ifdef ERGO_ROUTE_DUMP
+    call    cb_route_init
+%endif
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
     call    muse_print_str
@@ -3324,6 +3489,7 @@ muse_cb_forward_816b:
     call    cb_alloc_ka
     mov     r8, [rsp + 24]
     mov     rdx, [rbp + CbGpuWs.topk_ids]
+    RT_LAYER_OFF rdx
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.topk_weights]
     mov     [rax + 0x08], rdx
@@ -3383,6 +3549,7 @@ muse_cb_forward_816b:
     mov     esi, 64
     call    cb_alloc_ka
     mov     rdx, [rbp + CbGpuWs.topk_ids]
+    RT_LAYER_OFF rdx
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.tile_local_e]
     mov     [rax + 0x08], rdx
@@ -3871,6 +4038,10 @@ muse_cb_forward_816b:
 .err_inval:
     mov     eax, -22
 .ret:
+%ifdef ERGO_ROUTE_DUMP
+    mov     rdi, [rsp + 0]
+    call    cb_route_dump           ; eax >= 0 only; preserves rax
+%endif
     call    cb_kstamp_end           ; disarm; write the step's stamps if eax >= 0 (preserves all)
     add     rsp, 72
     pop     r15

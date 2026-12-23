@@ -229,6 +229,165 @@ Measured on MI455X, 2026-12-22, in us (TB/s of W).
     every round, so the one or two remote boundary tiles all run on a few workgroups, and the
     persistent kernel waits for them. Open: spread those items over more workgroups.
 
+### Production routing (what to test against)
+
+Measured 2026-12-22 by running the serve engine (`../serve`, its own MoE kernels) on 4x MI455X under
+the InferenceX AgentX client:
+* aiperf 0.15, scenario `inferencex-agentx-mvp`, concurrency 32, 900 s;
+* traces `semianalysisai/cc-traces-weka-062126-256k`, with prompt text synthesized by aiperf from the
+  traces' block hashes;
+* 552 requests, ISL mean 64.6k, OSL mean 535.
+
+A routing dump (an engine build flag, not committed) recorded every token's top-8 experts in all 63 MoE layers.
+* Decode steps in this engine held only 10-18 requests: prefill runs in separate 4096-token steps.
+* So the batches below are pooled from 310k decode tokens of 4182 request streams. A token's experts
+  depend only on its own context.
+* "x 7" = 7 consecutive tokens of each request, standing in for a speculative verify block.
+
+Per GPU and MoE layer (EP4, 64 local experts), p10 / p50 / p90. alpha is fitted with the generator
+`moe_ksp_test.py` uses: every active expert gets one row, and the other rows are drawn Zipf(alpha).
+
+| batch | S | active experts | max rows an expert | 32-row tiles | alpha | busiest GPU / mean rows |
+| :-- | --: | :-- | :-- | :-- | :-- | :-- |
+| 32 requests (c32 decode) | 32 | 25 / 31 / 36 | 5 / 7 / 12 | 25 / 31 / 36 | 0.5 / 0.9 / 1.2 | 1.19 / p90 1.36 |
+| 32 requests x 7 | 224 | 48 / 54 / 60 | 28 / 47 / 84 | 50 / 56 / 62 | 0.6 / 0.8 / 1.0 | 1.16 / p90 1.30 |
+| 224 requests x 1 (control) | 224 | 51 / 56 / 61 | 28 / 46 / 81 | 53 / 58 / 63 | 0.6 / 0.8 / 0.9 | 1.15 / p90 1.29 |
+| 64 requests x 7 | 448 | 55 / 59 / 63 | 55 / 92 / 161 | 62 / 68 / 73 | 0.6 / 0.8 / 0.9 | 1.15 / p90 1.29 |
+
+* Skew is moderate and stable: alpha is about 0.8 at every batch size, and per-layer medians fall in 0.5-1.1.
+* Layers differ. Layers 1-8 are nearly uniform (61-64 active at S = 448); layers 23-28 are the sparsest (53-56).
+* Consecutive tokens of one request share few experts: at S = 224, 54 active against 56 for independent tokens.
+* The four GPUs are uneven: the busiest gets 1.15-1.2x the mean rows. In a synchronous TEP4 layer this
+  costs about as much as the skew inside a GPU.
+* Test points: `448:59:0.8` (typical), `448:55:0.8` (sparse layers), `224:54:0.8`, `32:31:0.9`.
+  In the AID table above, the 448:45 rows are sparser than production, and 448:64 alpha 1.5 is more skewed.
+
+## Hand-written attention (`asm/ergo_asm_attn_*`)
+
+Paged fp8 GQA attention over our own KV layout, with dynamic split-KV and a merge kernel. These are replacements
+for `ergo_attn_verify_fp8kv_p*` / `ergo_attn_reduce_*`, written by hand rather than compiled from Gluon.
+`asm/gen_attn_verify2.py`, `asm/gen_attn_verify.py` and `asm/gen_attn_merge.py` emit LLVM assembly.
+`asm/build_attn.py` builds it with clang and imports the code objects with `gluon2plasm` into
+`asm/ergo_asm_attn_*.asm` (with `.inc`), over their own macro include `asm/ergo_asm_attn_ext.inc`. Each image is
+byte-identical to its code object, and all pass `amdgpu.py --arch gfx1250`.
+The fp8 WMMA is VOP3P opcode 0x80, so `gluon2plasm/g1250_isa.py` now decodes the VOP3P opcode as 8 bits
+(word0 [23:16]; it was 7). For every opcode below 0x80 the encoding is unchanged: the MoE images rebuild
+byte-identical, and their macro include differs only in the mask (`& 0xFF`).
+
+| Kernel | Generator, config | Block | LDS (B) | VGPRs | Use |
+| ------ | ----------------- | ----: | ------: | ----: | --- |
+| `ergo_asm_attn_verify_q7` | `gen_attn_verify2.py QLEN=7 G=4` | 64 | 65552 | 384 | verify step, 7 query tokens a sequence |
+| `ergo_asm_attn_decode_q1` | `gen_attn_verify.py QLEN=1 G=2` | 32 | 65536 | 320 | plain decode, 1 query token |
+| `ergo_asm_attn_merge_q7`, `_q1` | `gen_attn_merge.py QLEN=7` / `1` | 32 | 0 | 32 | combines the splits, resets the claim counters |
+
+Other query lengths are generator flags:
+* `gen_attn_verify.py` supports QLEN 1-8, one wave a (seq, kv head, split).
+* `gen_attn_verify2.py` supports QLEN 5-8, two waves a split.
+
+Add a row to `KERNELS` in `build_attn.py` to ship one.
+
+* **KV layout, not the serve engine's.** fp8 e4m3, 128-token pages, no scales, "shuffled" so that a TDM copy of
+  a page lands in LDS as WMMA operands. The serve engine today uses 16-token pages with f32 scales; adopting
+  these kernels means moving its pages to this layout (next list).
+  * K `[num_pages][2][128/16][128 rows][16]`.
+  * V `[num_pages][2][128/16 row groups][128 dims][16]`.
+  * The exact index maps and the full input contract are in `asm/attn_test.py`.
+* **Per page:**
+  * The page's K and V are TDM-copied into a 2-slot LDS ring (32 KB a slot).
+  * S^T = K Q^T with `v_wmma_f32_16x16x128_fp8_fp8`. The query columns are QLEN tokens x 8 heads: two tokens
+    a 16-column tile, with a per-lane causal / sliding-window mask on boundary pages only.
+  * Online softmax with packed fp32 math. The O rescale is skipped when no lane's max changed.
+  * P goes to fp8 in place, then O^T += V^T P^T.
+  * The O tiles live in VGPRs 256 and up (`s_set_vgpr_msb`).
+* **2-wave verify kernel (`_q7`).** One workgroup of two waves a (seq, kv head, split). Wave w owns column
+  tiles 2w and 2w+1. Wave 0 runs the page ring: claims, TDM issue and wait, zeroing the tail rows of the last
+  page. A page's start row goes to wave 1 through a 16 B LDS mailbox, with one workgroup barrier a page. This
+  halves the per-wave compute of a page. The single-wave version is compute-bound at QLEN 7 (325 us, below).
+* **Split-KV, dynamic.**
+  * The host gives sequence s `NSPLIT[s]` workgroups per kv head, proportional to its pages so that the grid
+    fills the GPU once (`plan()` in `attn_test.py`).
+  * Each workgroup claims G-page granules of its (seq, kv head) from an atomic counter, so fast workgroups take
+    more pages and all of them finish within a few us of each other.
+  * One result a workgroup: bf16 O directly when `NSPLIT[s] == 1`, else O/l and lse partials.
+  * `ergo_asm_attn_merge_q*` (grid (QLEN x 16, num_seqs)) combines the partials, any split count. It also
+    zeroes the counters, so attention + merge relaunch as a pair. Attention launched alone a second time sees
+    used counters and does nothing.
+  * The counters are int32, 256 B apart. Packed counters make one L2 channel an atomic hot spot that slows the
+    whole KV stream by 14%.
+* **Launch.**
+  * Attention: grid_x = len(MAP), 1-D.
+  * Merge: grid (QLEN x 16, num_seqs) (`kfd_mgpu_set_grid_yz`).
+  * Kernarg `g` must equal the G the kernel was built with (q7: 4, q1: 2).
+  * The block table needs G - 1 readable entries past each row's end: pad one row.
+* **Check and time on GPU:** `make krun && cd asm && python3 build_attn.py && python3 attn_test.py`.
+  * Correctness: 14 cases (QLEN 7 and 1; global and SWA 512; lengths 7 to 16k; page-edge windows; 1 to 64
+    splits) against float64 softmax attention, each launched twice so the second launch tests the counter
+    reset.
+  * Pass rule: all finite, counters zero, max abs error <= 0.15, rel L2 <= 0.03. fp8 P in the PV product
+    dominates the error.
+  * Timing: `--perf QLEN:splits,...` at 64 sequences x 162048 tokens.
+
+### Results
+
+Production verify shape: 64 sequences x 162048 tokens, 2 KV heads a GPU, 5.31 GB of fp8 KV a layer a GPU;
+the HBM floor at 20 TB/s is 265.5 us. MI455X, 2026-12-23.
+* krun = `attn_test.py` (`timestaged` attention + merge pairs, 20 iterations).
+* torch = hipModuleLaunch, median of 20.
+* Gluon = the stock `ergo_attn_verify_fp8kv` + reduce, page 64 / 128, torch harness, 2026-12-22.
+
+| Kernel | QLEN | splits a (seq, kvh) | attention + merge, krun us (TB/s) | torch us | Gluon us |
+| ------ | ---: | ---: | ---: | ---: | ---: |
+| `ergo_asm_attn_verify_q7` | 7 | 8 | 290.5 (18.3) | 294.8 | 488-502 |
+| `ergo_asm_attn_verify_q7` | 7 | 10 | 293.7 (18.1) | 296.1 | |
+| single-wave `gen_attn_verify.py QLEN=7 G=4` | 7 | 10 | | 324.9 | |
+| `ergo_asm_attn_decode_q1` | 1 | 10 | 279.8 (19.0) | 280.2 | |
+
+### Remaining opportunity: QLEN 7 at 295 us against 265.5 us
+
+The kernel is now bound by the KV stream, not by compute. Timing-only builds (wrong results) of the 2-wave
+kernel at the shape above, torch harness:
+
+| build | us |
+| :-- | --: |
+| shipped kernel | 295.4 |
+| no compute at all (pure page stream) | 288.7 |
+| no partial stores | 288.9 |
+| no compute and no partial stores | 280.3 |
+| half the partial stores (the bytes of bf16 partials) | 292.9 |
+
+These did not move the no-compute floor:
+* 3 ring slots;
+* issuing page i+1 before waiting for page i (two barriers a page);
+* 5 workgroups a CU instead of 4;
+* skipping the Q loads.
+
+What is left, largest first:
+
+1. **Partial-result stores, about 7 us.**
+   * With 8 splits a (seq, kvh), the split workgroups write about 29-37 MB of fp32 O/l + lse.
+   * They write it in one burst at the end, because dynamic claiming makes every workgroup finish together.
+   * Candidates:
+     * bf16 partials: about -3 us measured by halving the stores. The merge reads half as much.
+     * Store full 128 B lines per instruction: today each instruction writes 2 x 16 B pieces of 16 rows.
+     * Fewer splits per sequence where the grid allows it.
+2. **The separate merge launch, about 4-6 us.** Fuse it into the attention kernel:
+   * Each workgroup bumps a done-counter of its (seq, kvh) after its partial stores, with release ordering.
+   * The last one merges from L2 (acquire), writes bf16 O, and resets both counters.
+   * This removes a launch and its ramp, and the last workgroup keeps its own partial in registers.
+3. **Ramp-up, tail and steady-state bandwidth, about 8 us.** The q1 kernel, with no partials worth mentioning,
+   sits at 279.8 us against 265.5.
+   * Ramp-up: the first page of 1024 workgroups at once.
+   * Tail: the last granules plus the epilogue.
+   * Candidates: smaller granules near the end of a sequence (G = 4 → 1 for the last granules); prefetch the
+     first page's block-table entry with the MAP load.
+4. **Compute, about 6.5 us** (shipped 295.4 against the no-compute 288.7). It is no longer the limiter.
+5. **Serve-engine integration (pinned, not started).**
+   * Move the serve KV cache to 128-token shuffled fp8 pages without scales.
+   * Make the KV-append write that layout.
+   * Swap in `ergo_asm_attn_verify_q7` / `_decode_q1` plus the merge for the global layers, with a host
+     `plan()` per step.
+   * SWA layers: same kernels, `window` = 512.
+
 ## Known gaps
 
 * Nothing here has run. Expect the first hardware session to find launch or layout mistakes in
