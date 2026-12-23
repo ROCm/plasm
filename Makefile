@@ -172,6 +172,10 @@ verify-serving:
 verify-baremetal:
 	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi
 
+# The last line is the quick form of the gfx1100 pf_gemm emulator suite (its CMAX 128 kernels, python3 and gcc
+# only): the check that fails when a kernel and its tests disagree on a buffer layout or on what a workgroup
+# id selects. The whole suite (run_cpu_checks.sh without arguments) also needs LLVM, NASM and llama.cpp's ggml
+# sources.
 test-cpu:
 	$(MAKE) -C serving test
 	$(MAKE) -C baremetal test-gpuvm
@@ -182,6 +186,7 @@ test-cpu:
 	$(MAKE) -C baremetal test-hotswap
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	cd $(G1100)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
+	bash $(G1100)/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh quick
 
 gfx1151: gfx1151-kernels
 	bash $(G1151)/translate/build_kernels.sh -o $(CURDIR)/$(G1151)/build/isa $(G1151_LISTS)
