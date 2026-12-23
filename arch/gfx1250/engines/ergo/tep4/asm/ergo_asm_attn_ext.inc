@@ -5,8 +5,8 @@
 ; Field layouts were read off `llvm-mc -mcpu=gfx1250 -show-encoding` (AMD LLVM 24);
 ; every macro is exercised by these kernels, which reassemble byte-identical to the
 ; LLVM code objects built by build_attn.py:
-;   ergo_asm_attn_verify_q7, ergo_asm_attn_merge_q7, ergo_asm_attn_decode_q1
-;   ergo_asm_attn_merge_q1
+;   ergo_asm_attn_verify_q7, ergo_asm_attn_merge_q7, ergo_asm_attn_verify_q7_pb
+;   ergo_asm_attn_merge_q7_pb, ergo_asm_attn_decode_q1, ergo_asm_attn_merge_q1
 ; Layered on plasm's base gfx1250 include, gfx1250_strict.inc (and through it
 ; rdna4_gfx12.inc): reuses R_VSRC/R_IMM/S_* operand names and
 ; G1250_TENSOR_LOAD_TO_LDS[_D4]; adds G1250_ENC_<format> encoders and one
@@ -368,6 +368,9 @@
 %endmacro
 %macro G1250_GLOBAL_LOAD_B32 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x14)
     G1250_ENC_VGLOBAL 0x14, %1, %2, 0, %3, %4, %5
+%endmacro
+%macro G1250_GLOBAL_LOAD_B64 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x15)
+    G1250_ENC_VGLOBAL 0x15, %1, %2, 0, %3, %4, %5
 %endmacro
 %macro G1250_GLOBAL_PREFETCH_B8 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x5d)
     G1250_ENC_VGLOBAL 0x5d, %1, %2, 0, %3, %4, %5

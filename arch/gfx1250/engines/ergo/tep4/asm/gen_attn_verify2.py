@@ -23,6 +23,8 @@ G = int(os.environ.get("G", "8"))       # pages per claim (compile time; the ker
 assert G in (1, 2, 4, 8)
 CSH = int(os.environ.get("CSH", "8"))   # log2 byte stride between the per-(seq, kvh) counters
 TS = os.environ.get("TS", "0") == "1"
+PB = os.environ.get("PB", "0") == "1"   # bf16 split partials (OP row 256 B, -4 us at q7; gen_attn_merge.py PB=1 reads them)
+OPSH = 8 if PB else 9                   # log2 bytes of an OP row (fp32: 512 B)
 # TS: instrumented: 64 B record per wave at kernarg 0x70, index 2*workgroup + wave
 # TS SGPRs: s[80:81] t_start s82 loop0 s83 loopend s84 TDM wait s85 t tmp s[86:87] stamp s88 claim wait
 #           s20 barrier wait s[90:91] buffer
@@ -398,7 +400,7 @@ def epilogue(w):
     e(f"    s_mul_i32     s53, s22, s73\n    s_add_co_u32  s53, s53, s74\n    s_mul_i32     s53, s53, {QLEN}")
     e("    s_lshl_b32    s53, s53, 3\n    s_lshl_b32    s53, s53, s19")
     e("    s_lshl_b32    s54, s23, 3\n    s_add_co_u32  s53, s53, s54")
-    e("    s_lshl_b32    s54, s53, 9\n    s_lshr_b32    s55, s53, 23")
+    e(f"    s_lshl_b32    s54, s53, {OPSH}\n    s_lshr_b32    s55, s53, {32 - OPSH}")
     e("    s_add_co_u32  s56, s68, s54\n    s_add_co_ci_u32 s57, s69, s55      // &OP row")
     e("    s_lshl_b32    s54, s53, 2\n    s_lshr_b32    s55, s53, 30")
     e("    s_add_co_u32  s66, s70, s54\n    s_add_co_ci_u32 s67, s71, s55      // &LSE row")
@@ -406,7 +408,10 @@ def epilogue(w):
     e("    v_and_b32     v4, 15, v0")
     e(f"    v_lshlrev_b32 v5, s58, v{VNB}\n    v_and_b32     v2, 7, v4\n    v_add_nc_u32  v5, v5, v2")
     e(f"    v_lshlrev_b32 v{VRB}, 2, v5")
-    e("    v_and_b32     v3, 16, v0\n    v_lshlrev_b32 v5, 9, v5\n    v_lshl_add_u32 v5, v3, 1, v5")
+    if PB:  # row*256 + 16h
+        e("    v_and_b32     v3, 16, v0\n    v_lshlrev_b32 v5, 8, v5\n    v_add_nc_u32  v5, v5, v3")
+    else:  # row*512 + 32h
+        e("    v_and_b32     v3, 16, v0\n    v_lshlrev_b32 v5, 9, v5\n    v_lshl_add_u32 v5, v3, 1, v5")
     e("    s_mov_b32     s53, exec_lo")
     e("    v_cmp_gt_u32  s76, 16, v0")
     for i, ct in enumerate(grp):
@@ -422,9 +427,13 @@ def epilogue(w):
         e("    s_set_vgpr_msb 0")
         if not tok_rows(ct):
             e("    v_and_b32     v4, 15, v0\n    v_cmp_gt_u32  vcc_lo, 8, v4\n    s_and_b32     exec_lo, s53, vcc_lo")
-        e(f"    s_lshl_b32    s54, {2 * ct}, s58\n    s_lshl_b32    s55, s54, 9\n    s_lshl_b32    s59, s54, 2")
+        e(f"    s_lshl_b32    s54, {2 * ct}, s58\n    s_lshl_b32    s55, s54, {OPSH}\n    s_lshl_b32    s59, s54, 2")
         e("    s_add_co_u32  s60, s56, s55\n    s_add_co_ci_u32 s61, s57, 0")
-        for T in range(8):
+        for T in range(8 if PB else 0):  # 8 fp32 (d = 16T + 8h + 0..7) -> 4 packed bf16 dwords, one b128
+            for q in range(4):
+                e(f"    v_cvt_pk_bf16_f32 v{SSB[1] + 4 * T + q}, v{SSB[0] + 8 * T + 2 * q}, v{SSB[0] + 8 * T + 2 * q + 1}")
+            e(f"    global_store_b128 v5, {vr(SSB[1] + 4 * T, 4)}, s[60:61] offset:{32 * T}")
+        for T in range(0 if PB else 8):
             for q in range(2):
                 e(f"    global_store_b128 v5, {vr(SSB[0] + 8 * T + 4 * q, 4)}, s[60:61] offset:{64 * T + 16 * q}")
         e("    s_add_co_u32  s60, s66, s59\n    s_add_co_ci_u32 s61, s67, 0")
@@ -646,7 +655,7 @@ amdhsa.kernels:
 ...
 .end_amdgpu_metadata""")
 L = [x for x in L if x != ""]
-name = f"ergo_verify2_q{QLEN}_ns{NSTAGE}{'' if G == 8 else f'_g{G}'}{'_ts' if TS else ''}{'' if CSH == 8 else f'_c{CSH}'}.s"
+name = f"ergo_verify2_q{QLEN}_ns{NSTAGE}{'' if G == 8 else f'_g{G}'}{'_ts' if TS else ''}{'' if CSH == 8 else f'_c{CSH}'}{'_pb' if PB else ''}.s"
 out = pathlib.Path(os.environ["OUT"]) if os.environ.get("OUT") else pathlib.Path(__file__).with_name(name)
 out.write_text("\n".join(L) + "\n")
 print("wrote", name, sum(1 for x in L if x.strip()[:2] in ("v_", "s_", "ds", "gl", "te")), "instructions")

@@ -17,6 +17,8 @@ import os
 import pathlib
 
 QLEN = int(os.environ.get("QLEN", "7"))
+PB = os.environ.get("PB", "0") == "1"   # OP partials in bf16 (row 256 B; gen_attn_verify2.py PB=1) instead of fp32
+OPSH = 8 if PB else 9
 L = []
 
 
@@ -86,10 +88,10 @@ e("    s_add_co_u32  s31, s31, 32")
 e("    s_cmp_lt_u32  s31, s22\n    s_cbranch_scc1 .Lmax")
 wave_reduce("v_max_num_f32", 6, 7)
 # pass 2: per block, w = 2^(lse - M) (0 past nsplit); acc += w_i OP_i, 4 splits per step, index clamped
-e("    s_lshl_b32    s53, s25, 9\n    s_lshr_b32    s54, s25, 23")
+e(f"    s_lshl_b32    s53, s25, {OPSH}\n    s_lshr_b32    s54, s25, {32 - OPSH}")
 e("    s_add_co_u32  s28, s6, s53\n    s_add_co_ci_u32 s29, s7, s54      // &OP[base]")
-e("    s_lshl_b32    s30, s24, 9                         // split stride in bytes")
-e("    v_lshlrev_b32 v9, 4, v0")
+e(f"    s_lshl_b32    s30, s24, {OPSH}                         // split stride in bytes")
+e(f"    v_lshlrev_b32 v9, {3 if PB else 4}, v0")
 for k in range(10, 14):
     e(f"    v_mov_b32     v{k}, 0")
 e("    v_mov_b32     v8, 0                               // per-lane sum of w")
@@ -111,11 +113,18 @@ for u in range(4):
     e("    s_mul_i32     s53, s33, s30")
     e(f"    s_add_co_u32  s{34 + 2 * u}, s28, s53\n    s_add_co_ci_u32 s{35 + 2 * u}, s29, 0")
 for u in range(4):
-    e(f"    global_load_b128 v[{16 + 4 * u}:{19 + 4 * u}], v9, s[{34 + 2 * u}:{35 + 2 * u}]")
+    if PB:
+        e(f"    global_load_b64 v[{18 + 4 * u}:{19 + 4 * u}], v9, s[{34 + 2 * u}:{35 + 2 * u}]")
+    else:
+        e(f"    global_load_b128 v[{16 + 4 * u}:{19 + 4 * u}], v9, s[{34 + 2 * u}:{35 + 2 * u}]")
 for u in range(4):
     e(f"    s_add_co_u32  s53, s47, {u}")
     e(f"    v_readlane_b32 s{42 + u}, v3, s53                 // 0 past nsplit (w = 0 there)")
 e("    s_wait_loadcnt 0x0")
+for u in range(4 if PB else 0):  # bf16 x4 in v[18:19] + 4u -> fp32 v16..19 + 4u
+    b = 16 + 4 * u
+    e(f"    v_lshlrev_b32 v{b}, 16, v{b + 2}\n    v_and_b32     v{b + 1}, 0xffff0000, v{b + 2}")
+    e(f"    v_lshlrev_b32 v{b + 2}, 16, v{b + 3}\n    v_and_b32     v{b + 3}, 0xffff0000, v{b + 3}")
 for u in range(4):
     for k in range(4):
         e(f"    v_fmac_f32    v{10 + k}, s{42 + u}, v{16 + 4 * u + k}")
@@ -183,7 +192,7 @@ amdhsa.kernels:
 ...
 .end_amdgpu_metadata""")
 L = [x for x in L if x != ""]
-name = f"ergo_verify_merge_q{QLEN}.s"
+name = f"ergo_verify_merge_q{QLEN}{'_pb' if PB else ''}.s"
 out = pathlib.Path(os.environ["OUT"]) if os.environ.get("OUT") else pathlib.Path(__file__).with_name(name)
 out.write_text("\n".join(L) + "\n")
 print("wrote", name)

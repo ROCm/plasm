@@ -2,7 +2,10 @@
 
     python3 build_attn.py && (cd .. && make krun)        # writes ../build/asm_attn/ergo_asm_attn_*.bin
     PLASM_GPU_BASE=0 python3 attn_test.py                 # correctness cases + timing at 64 seqs x 162048 tokens
-    PLASM_GPU_BASE=0 python3 attn_test.py --cases= --perf 7:8,1:10   # timing only (QLEN:workgroups per (seq, kvh))
+    PLASM_GPU_BASE=0 python3 attn_test.py --cases= --perf 7:8,7pb:8,1:10   # timing only (variant:workgroups per (seq, kvh))
+
+Variants: 7 = verify_q7 + merge_q7 (fp32 split partials), 7pb = verify_q7_pb + merge_q7_pb (bf16 split partials),
+1 = decode_q1 + merge_q1.
 
 Per GPU (TP4): 16 Q heads, 2 KV heads, head dim 128. Query token j of a sequence of length L sits at position
 L - QLEN + j and sees rows [max(0, pos + 1 - window), pos] (window 0 = global attention).
@@ -17,7 +20,8 @@ Input contract (README "Hand-written attention"):
   * Split-KV, dynamic: the host plan (plan() below) gives sequence s NSPLIT[s] workgroups per kv head; MAP lists
     them, (seq * 2 + kvh) << 8 | k, k-major (interleaved over sequences). Each workgroup claims G-page granules of
     its (seq, kvh) from an atomic counter (int32 every 256 B, zero at launch) and writes bf16 O itself when
-    NSPLIT[s] == 1, else O/l (f32 OP [num_seq, max_splits, QLEN, 16, 128]) and lse (LSE [.., QLEN, 16]).
+    NSPLIT[s] == 1, else O/l (OP [num_seq, max_splits, QLEN, 16, 128], f32, or bf16 for the _pb pair) and lse
+    (f32 LSE [.., QLEN, 16]).
   * The merge kernel (grid (QLEN * 16, num_seq)) combines the splits of sequences with NSPLIT > 1 into O and
     zeroes the counters, so attention + merge can be relaunched as a pair.
   * Kernarg g = G the kernel was built with (verify_q7: 4, decode_q1: 2); c = log2(e) / sqrt(128);
@@ -38,8 +42,8 @@ sys.path.insert(0, str(E.parent / "hwtest"))
 import ergo_hwtest as H
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--cases", default="7,1", help="QLENs to check (7: verify_q7, 1: decode_q1)")
-ap.add_argument("--perf", default="7:8,1:10", help="QLEN:workgroups per (seq, kvh),... timed at 64 x 162048")
+ap.add_argument("--cases", default="7,7pb,1", help="variants to check (7: verify_q7, 7pb: verify_q7_pb, 1: decode_q1)")
+ap.add_argument("--perf", default="7:8,7pb:8,1:10", help="variant:workgroups per (seq, kvh),... timed at 64 x 162048")
 ap.add_argument("--iters", type=int, default=20)
 ap.add_argument("--work", default=str(E.parent / "build" / "asm_attn" / "work"))
 ap.add_argument("--bins", default=str(E.parent / "build" / "asm_attn"))
@@ -49,7 +53,12 @@ a = ap.parse_args()
 
 KVH, QH, D, PG = 2, 16, 128, 128
 C = math.log2(math.e) / math.sqrt(D)
-KERN = {7: ("ergo_asm_attn_verify_q7", 4), 1: ("ergo_asm_attn_decode_q1", 2)}   # QLEN -> (kernel, G)
+KERN = {"7": ("ergo_asm_attn_verify_q7", 4), "7pb": ("ergo_asm_attn_verify_q7_pb", 4), "1": ("ergo_asm_attn_decode_q1", 2)}
+
+
+def vq(var):
+    """variant -> (QLEN, bf16 partials)"""
+    return int(var.rstrip("pb")), var.endswith("pb")
 SLOTS = {7: 1024, 1: 1280}   # resident workgroups on MI455X (verify_q7: 4 a CU, 64 KB + 16 B LDS; decode_q1: 5)
 
 
@@ -95,22 +104,24 @@ def stage(sp):
     sp.lines[-1] = "stage"
 
 
-def add_launch(sp, qlen, ns, max_pages, window, mp, nsp, time=None, cnt="cnt", rotate=None):
-    kname, G = KERN[qlen]
+def add_launch(sp, var, ns, max_pages, window, mp, nsp, time=None, cnt="cnt", rotate=None):
+    kname, G = KERN[var]
     sp.dispatch(kname, a.bins, [len(mp)], {
         "o": "o", "q": "q", "k": "kc", "v": "vc", "bt": "bt", "sl": "sl", "max_pages": max_pages,
         "window": window, "c": C, "log2kvh": 1, "op": "op", "lse": "lse", "map": "map", "nsplit": "nsplit",
         "cnt": cnt, "g": G, "max_splits": int(nsp.max())}, time, rotate=rotate, consumes=rotate is not None)
 
 
-def add_merge(sp, qlen, ns, nsp, time=None):
-    sp.dispatch(f"ergo_asm_attn_merge_q{qlen}", a.bins, [qlen * QH, ns], {
+def add_merge(sp, var, ns, nsp, time=None):
+    qlen, pb = vq(var)
+    sp.dispatch(f"ergo_asm_attn_merge_q{qlen}{'_pb' if pb else ''}", a.bins, [qlen * QH, ns], {
         "o": "o", "op": "op", "lse": "lse", "nsplit": "nsplit", "cnt": "cnt", "max_splits": int(nsp.max()),
         "log2kvh": 1}, time)
 
 
-def case(qlen, seq_lens, window, rng, amp=1.0, nsplit=None, tag=""):
-    kname, G = KERN[qlen]
+def case(var, seq_lens, window, rng, amp=1.0, nsplit=None, tag=""):
+    kname, G = KERN[var]
+    qlen, pb = vq(var)
     ns = len(seq_lens)
     max_pages = max(1, max(-(-L // PG) for L in seq_lens))
     npool = ns * max_pages + 3
@@ -132,7 +143,7 @@ def case(qlen, seq_lens, window, rng, amp=1.0, nsplit=None, tag=""):
             vc[bt[s, p]] = vv_full
     mp, nsp = plan(seq_lens, qlen, window, G, SLOTS[qlen], nsplit)
     ms = int(nsp.max())
-    sp = H.Spec(a.work, f"attn_q{qlen}_{tag.replace(' ', '_').replace(',', '')}")
+    sp = H.Spec(a.work, f"attn_q{var}_{tag.replace(' ', '_').replace(',', '')}")
     sp.buf("q", q)
     sp.buf("kc", kc)
     sp.buf("vc", vc)
@@ -142,11 +153,11 @@ def case(qlen, seq_lens, window, rng, amp=1.0, nsplit=None, tag=""):
     sp.buf("nsplit", nsp)
     sp.buf("cnt", nbytes=ns * KVH * 256)
     sp.buf("o", nbytes=ns * qlen * QH * D * 2, fill=0xFF)
-    sp.buf("op", nbytes=ns * ms * qlen * QH * D * 4, fill=0xFF)
+    sp.buf("op", nbytes=ns * ms * qlen * QH * D * (2 if pb else 4), fill=0xFF)
     sp.buf("lse", nbytes=ns * ms * qlen * QH * 4, fill=0xFF)
     for _ in range(2):   # twice: the second launch relies on the merge having zeroed the counters
-        add_launch(sp, qlen, ns, max_pages, window, mp, nsp)
-        add_merge(sp, qlen, ns, nsp)
+        add_launch(sp, var, ns, max_pages, window, mp, nsp)
+        add_merge(sp, var, ns, nsp)
     sp.dump("o", np.uint16, (ns, qlen, QH, D))
     sp.dump("cnt", np.int32, (ns * KVH * 64,))
     out = sp.run(a.krun, a.dry_run)
@@ -174,19 +185,20 @@ def case(qlen, seq_lens, window, rng, amp=1.0, nsplit=None, tag=""):
     cnt_ok = not out["cnt"].any()
     # fp8 P in the PV product is the dominant error (the algorithm alone: max 0.065, rel_L2 0.023 on these cases)
     ok = finite and cnt_ok and emax <= 0.15 and rel <= 0.03
-    print(f"  {'PASS' if ok else 'FAIL'} q{qlen} {tag:30s} splits<={ms:<3d} max|err| vs fp64 {emax:.2e}, rel_L2 {rel:.2e}"
+    print(f"  {'PASS' if ok else 'FAIL'} q{var:3s} {tag:30s} splits<={ms:<3d} max|err| vs fp64 {emax:.2e}, rel_L2 {rel:.2e}"
           + ("" if finite else ", NON-FINITE") + ("" if cnt_ok else ", counters not reset"))
     return ok
 
 
-def perf(qlen, W, rng, B=64, L=162048):
-    kname, G = KERN[qlen]
+def perf(var, W, rng, B=64, L=162048):
+    kname, G = KERN[var]
+    qlen, pb = vq(var)
     npg = -(-L // PG)
     pool = B * npg
     bt = rng.permutation(pool).astype(np.int32).reshape(B, npg)
     mp, nsp = plan([L] * B, qlen, 0, G, SLOTS[qlen], [W] * B)
     ms = int(nsp.max())
-    sp = H.Spec(a.work, f"perf_attn_q{qlen}_w{W}")
+    sp = H.Spec(a.work, f"perf_attn_q{var}_w{W}")
     sp.buf("q", nbytes=B * qlen * QH * D, fill=0x30)
     sp.buf("kc", nbytes=pool * KVH * D * PG, fill=0x30)
     sp.buf("vc", nbytes=pool * KVH * D * PG, fill=0x30)
@@ -195,13 +207,13 @@ def perf(qlen, W, rng, B=64, L=162048):
     sp.buf("map", mp)
     sp.buf("nsplit", nsp)
     sp.buf("o", nbytes=B * qlen * QH * D * 2)
-    sp.buf("op", nbytes=B * ms * qlen * QH * D * 4)
+    sp.buf("op", nbytes=B * ms * qlen * QH * D * (2 if pb else 4))
     sp.buf("lse", nbytes=B * ms * qlen * QH * 4)
     sp.buf("cnt", nbytes=B * KVH * 256)
     # attention + merge as one iteration (the merge zeroes the counters for the next attention launch)
-    add_launch(sp, qlen, B, npg, 0, mp, nsp)
+    add_launch(sp, var, B, npg, 0, mp, nsp)
     stage(sp)
-    add_merge(sp, qlen, B, nsp)
+    add_merge(sp, var, B, nsp)
     stage(sp)
     sp.lines.append(f"timestaged 3 {a.iters}")
     sp.lines.append("stage clear")
@@ -209,10 +221,10 @@ def perf(qlen, W, rng, B=64, L=162048):
     rot = [f"cnt{i}" for i in range(3 + a.iters)]
     for r in rot:
         sp.buf(r, nbytes=B * KVH * 256)
-    add_launch(sp, qlen, B, npg, 0, mp, nsp, (3, a.iters), cnt=rot[0], rotate={"cnt": rot})
-    add_merge(sp, qlen, B, nsp, (3, a.iters))
+    add_launch(sp, var, B, npg, 0, mp, nsp, (3, a.iters), cnt=rot[0], rotate={"cnt": rot})
+    add_merge(sp, var, B, nsp, (3, a.iters))
     kv = B * KVH * L * D * 2
-    print(f"q{qlen}: {B} seqs x {L} tokens, {W} workgroups per (seq, kvh) = {len(mp)}: {kv / 1e9:.2f} GB of KV, "
+    print(f"q{var}: {B} seqs x {L} tokens, {W} workgroups per (seq, kvh) = {len(mp)}: {kv / 1e9:.2f} GB of KV, "
           f"{kv / 20e12 * 1e6:.1f} us at 20 TB/s")
     spec = sp.dir / "spec.txt"
     spec.write_text("\n".join(sp.lines) + "\n")
@@ -232,8 +244,9 @@ def perf(qlen, W, rng, B=64, L=162048):
 
 rng = np.random.default_rng(0)
 res = []
-for ql in [int(x) for x in a.cases.split(",") if x]:
-    lens = [ql, ql + 1, 100, 127, 128, 129, 255, 256, 513, 640, 1000, 2049]
+for ql in [x for x in a.cases.split(",") if x]:
+    n = vq(ql)[0]
+    lens = [n, n + 1, 100, 127, 128, 129, 255, 256, 513, 640, 1000, 2049]
     edge = [130, 131, 133, 134, 637, 638, 639, 640, 641, 645]
     res.append(case(ql, lens, 0, rng, tag="global, short..2k"))
     res.append(case(ql, lens, 512, rng, tag="SWA 512, short..2k"))
@@ -243,7 +256,8 @@ for ql in [int(x) for x in a.cases.split(",") if x]:
     res.append(case(ql, [16384, 8191, 129], 0, rng, amp=2.0, nsplit=[1, 1, 1], tag="global 16k, no split"))
     res.append(case(ql, [16384, 8191, 129], 0, rng, amp=2.0, nsplit=[64, 64, 64], tag="global 16k, 64 splits"))
 for spec in [x for x in a.perf.split(",") if x]:
-    ql, W = (int(x) for x in spec.split(":"))
+    ql, W = spec.split(":")
+    W = int(W)
     res.append(perf(ql, W, rng))
 print("ALL PASS" if all(res) else "FAILED")
 sys.exit(0 if all(res) else 1)

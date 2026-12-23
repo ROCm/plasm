@@ -1,6 +1,7 @@
 """Regenerate the hand-written Ergo attention kernels (gen_attn_verify*.py, gen_attn_merge.py) as plasm macro assembly.
 
-    python3 build_attn.py   # -> ergo_asm_attn_{verify_q7,merge_q7,decode_q1,merge_q1}.{asm,inc}, ergo_asm_attn_ext.inc
+    python3 build_attn.py   # -> ergo_asm_attn_{verify_q7,merge_q7,verify_q7_pb,merge_q7_pb,decode_q1,merge_q1}.{asm,inc},
+                            #    ergo_asm_attn_ext.inc
 
 Paged fp8 GQA attention over OUR KV layout (fp8 e4m3, 128-token pages, "shuffled", no scales) with dynamic
 split-KV (README "Hand-written attention"):
@@ -9,7 +10,9 @@ split-KV (README "Hand-written attention"):
   * ergo_asm_attn_decode_q1 - plain decode, 1 query token: one wave per (seq, kv head, split)
     (gen_attn_verify.py QLEN=1 G=2);
   * ergo_asm_attn_merge_q{7,1} - combines the split partials into bf16 O and zeroes the claim counters for the
-    next launch (gen_attn_merge.py).
+    next launch (gen_attn_merge.py);
+  * ergo_asm_attn_{verify,merge}_q7_pb - the same pair with bf16 split partials (PB=1: OP rows of 256 B instead
+    of 512 B fp32; about -4 us at 64 x 162048). The switch: launch either pair, never one of each.
 Steps as build_moe_ksp.py: generator -> LLVM .s -> clang/ld.lld code object (the object the kernels were tuned and
 validated as) -> gluon2plasm/hsaco2plasm.py -> gluon2plasm/plasm_asm.py (G1250_* macros, own include
 ergo_asm_attn_ext.inc), then every .asm is reassembled with NASM and compared byte for byte with the image.
@@ -33,6 +36,8 @@ MERGE_ARGS = ["o", "op", "lse", "nsplit", "cnt", "max_splits", "log2kvh"]
 KERNELS = {
     "ergo_asm_attn_verify_q7": ("gen_attn_verify2.py", "QLEN=7 NSTAGE=2 G=4", "ergo_verify", VERIFY_ARGS),
     "ergo_asm_attn_merge_q7": ("gen_attn_merge.py", "QLEN=7", "ergo_verify_merge", MERGE_ARGS),
+    "ergo_asm_attn_verify_q7_pb": ("gen_attn_verify2.py", "QLEN=7 NSTAGE=2 G=4 PB=1", "ergo_verify", VERIFY_ARGS),
+    "ergo_asm_attn_merge_q7_pb": ("gen_attn_merge.py", "QLEN=7 PB=1", "ergo_verify_merge", MERGE_ARGS),
     "ergo_asm_attn_decode_q1": ("gen_attn_verify.py", "QLEN=1 NSTAGE=2 G=2", "ergo_verify", VERIFY_ARGS),
     "ergo_asm_attn_merge_q1": ("gen_attn_merge.py", "QLEN=1", "ergo_verify_merge", MERGE_ARGS),
 }

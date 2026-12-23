@@ -328,6 +328,14 @@ byte-identical, and their macro include differs only in the mask (`& 0xFF`).
 | `ergo_asm_attn_verify_q7` | `gen_attn_verify2.py QLEN=7 G=4` | 64 | 65552 | 384 | verify step, 7 query tokens a sequence |
 | `ergo_asm_attn_decode_q1` | `gen_attn_verify.py QLEN=1 G=2` | 32 | 65536 | 320 | plain decode, 1 query token |
 | `ergo_asm_attn_merge_q7`, `_q1` | `gen_attn_merge.py QLEN=7` / `1` | 32 | 0 | 32 | combines the splits, resets the claim counters |
+| `ergo_asm_attn_verify_q7_pb` | `gen_attn_verify2.py QLEN=7 G=4 PB=1` | 64 | 65552 | 384 | `_q7` with bf16 split partials |
+| `ergo_asm_attn_merge_q7_pb` | `gen_attn_merge.py QLEN=7 PB=1` | 32 | 0 | 32 | merge of bf16 partials |
+
+**Partial precision switch (`PB`).** Both generators take `PB=1`: the split partials O/l are written as bf16
+(OP rows of 256 B instead of 512 B fp32; lse stays fp32). The verify and merge kernels must agree, so launch
+either the `_q7` pair or the `_q7_pb` pair, never one of each. bf16 partials are 5.5 us faster at the
+production shape (table below) and pass the same accuracy checks. The fp32 pair stays for comparison and as a
+fallback. `gen_attn_verify.py` (q1) has no `PB` option: with 10 splits its partials cost little.
 
 Other query lengths are generator flags:
 * `gen_attn_verify.py` supports QLEN 1-8, one wave a (seq, kv head, split).
@@ -369,12 +377,12 @@ Add a row to `KERNELS` in `build_attn.py` to ship one.
   * Kernarg `g` must equal the G the kernel was built with (q7: 4, q1: 2).
   * The block table needs G - 1 readable entries past each row's end: pad one row.
 * **Check and time on GPU:** `make krun && cd asm && python3 build_attn.py && python3 attn_test.py`.
-  * Correctness: 14 cases (QLEN 7 and 1; global and SWA 512; lengths 7 to 16k; page-edge windows; 1 to 64
+  * Correctness: 21 cases (variants `7`, `7pb`, `1`; global and SWA 512; lengths 7 to 16k; page-edge windows; 1 to 64
     splits) against float64 softmax attention, each launched twice so the second launch tests the counter
     reset.
   * Pass rule: all finite, counters zero, max abs error <= 0.15, rel L2 <= 0.03. fp8 P in the PV product
     dominates the error.
-  * Timing: `--perf QLEN:splits,...` at 64 sequences x 162048 tokens.
+  * Timing: `--perf variant:splits,...` (variant `7`, `7pb` or `1`) at 64 sequences x 162048 tokens.
 
 ### Results
 
@@ -388,6 +396,7 @@ the HBM floor at 20 TB/s is 265.5 us. MI455X, 2026-12-23.
 | ------ | ---: | ---: | ---: | ---: | ---: |
 | `ergo_asm_attn_verify_q7` | 7 | 8 | 290.5 (18.3) | 294.8 | 488-502 |
 | `ergo_asm_attn_verify_q7` | 7 | 10 | 293.7 (18.1) | 296.1 | |
+| `ergo_asm_attn_verify_q7_pb` (bf16 partials) | 7 | 8 | 285.3 (18.6) | 291.2 | |
 | single-wave `gen_attn_verify.py QLEN=7 G=4` | 7 | 10 | | 324.9 | |
 | `ergo_asm_attn_decode_q1` | 1 | 10 | 279.8 (19.0) | 280.2 | |
 
@@ -416,10 +425,11 @@ What is left, largest first:
    * With 8 splits a (seq, kvh), the split workgroups write about 29-37 MB of fp32 O/l + lse.
    * They write it in one burst at the end, because dynamic claiming makes every workgroup finish together.
    * Candidates:
-     * bf16 partials: about -3 us measured by halving the stores. The merge reads half as much.
+     * bf16 partials: done, the `_pb` pair (-5.5 us krun, -3.9 us torch).
      * Store full 128 B lines per instruction: today each instruction writes 2 x 16 B pieces of 16 rows.
      * Fewer splits per sequence where the grid allows it.
-2. **The separate merge launch, about 4-6 us.** Fuse it into the attention kernel:
+2. **The separate merge launch: at most about 2 us** (measured 2026-12-23: replacing the merge launch by a
+   counter memset saves 2.1 us with bf16 partials). Fusing it into the attention kernel:
    * Each workgroup bumps a done-counter of its (seq, kvh) after its partial stores, with release ordering.
    * The last one merges from L2 (acquire), writes bf16 O, and resets both counters.
    * This removes a launch and its ramp, and the last workgroup keeps its own partial in registers.
