@@ -114,7 +114,7 @@ def device_stores(lines):
             n += 1
         elif re.search(r"GLOBAL_STORE_B\d+", c):
             assert len(c.split(",")) in (4, 5), c
-            lines[i] = c + (", M_SCOPE_DEV" if len(c.split(",")) == 4 else ", 0, M_SCOPE_DEV")
+            lines[i] = c + (", " if len(c.split(",")) == 4 else "|") + "M_SCOPE_DEV"      # 5th operand: flags
             n += 1
     assert n
     return n
