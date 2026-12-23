@@ -6,7 +6,8 @@ import argparse
 from dataclasses import dataclass, field
 
 import numpy as np
-from golden import MODES, D, Golden, Trace
+from fixture import Trace
+from golden import MODES, D, Golden
 from golden_math import bf
 
 
