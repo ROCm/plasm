@@ -8,13 +8,14 @@
 ; k_cb_moe_bucket_{fast,m32,m64,m128}. Same outputs: ids, weights, tile_local_e, tile_tok_ids, tok_tile_slot, meta[0], in
 ; the same order.
 ;
-; Launch: block 32 (one wave a workgroup), NT = ceil(M / 64), NC = ceil(M / (32 TC)), grid = NT * 64 + NC workgroups.
+; Launch: block 32 (one wave a workgroup), NT = ceil(M / 64), NC = ceil(M / (32 TC)), grid = NT * 64 + NC + 3 workgroups.
 ;   A  units g < NT * 64: 64 rows x 64 experts x 512 inputs. g = tile * 64 + n * 16 + s:
 ;      inputs s * 512 .. + 511, experts 64 n .. + 63. Partial logits go to part[row][s][expert].
 ;   B  unit g < M, after its part of A: adds the 16 partials of row g in a fixed order (all
 ;      ranks get the same bits), sigmoid, + bias, top-8, ids and weights, one mail entry.
 ;      Row g belongs to the tile of unit g, so B waits only for the 64 units launched with it.
-;   C  the last NC workgroups wait for the mail of all rows; each counts all rows and writes the slots of 32 TC of them.
+;   C  the last NC + 3 workgroups wait for the mail of all rows and count all of them; NC write the slots of
+;      32 TC rows each, one the tile list, two the padding.
 ; Hand-over: a word of part or mail that has not been written yet is 0xFFFFFFFF; a reader polls until
 ; no word has that value. A partial logit cannot have it (a WMMA NaN is not all ones). The host fills
 ; two scratch buffers once and swaps them every dispatch: each unit cleans its share of the
@@ -42,13 +43,13 @@ bits 64
 %define LDS_BYTES   (STAGES * 2 * 64 * 144) ; stages of 64 + 64 rows of 64 inputs
 %define SPIN_LIMIT  0x00200000
 %ifndef SLEEP_B
-%define SLEEP_B     24
+%define SLEEP_B     16
 %endif
 %ifndef STAGES
 %define STAGES      3                       ; LDS slots of the GEMM: 18 KiB each
 %endif
 %ifndef TLOG
-%define TLOG        2                       ; log2 of the chunks of 32 rows a table unit writes (3: 256 rows)
+%define TLOG        1                       ; log2 of the chunks of 32 rows a table unit writes (1: 64 rows)
 %endif
 %define TC          (1 << TLOG)
 
@@ -113,6 +114,15 @@ bits 64
 %endmacro
 %macro SBFM_LO 2                            ; sdst = (1 << ssrc[4:0]) - 1
     G1250_ENC_SOP2 0x2a, %1, %2, R_IMM(0), 0
+%endmacro
+%macro TESTBIT 2                            ; SCC = bit %2 of s%1 (s70 clobbered)
+    R4_S_LSHR_B32        70, %1, R_IMM(%2)
+    R4_S_AND_B32         70, 70, R_IMM(1)
+%endmacro
+%macro SETBIT 2
+    R4_S_MOV_B32         70, R_IMM(1)
+    R4_S_LSHL_B32        70, 70, R_IMM(%2)
+    R4_S_OR_B32          %1, %1, 70
 %endmacro
 %macro ADDR64 3                             ; sdst pair = base pair + u32
     R4_S_ADD_CO_U32      %1, %2, %3
@@ -741,61 +751,93 @@ _code:
     G1250_S_CSELECT_B32  70, 71, R_IMM(0)
     %assign _c _c + 1
     %endrep
-.mail_poll:
-    R4_V_MOV_B32_E32     22, R_IMM(0)
-    R4_V_MOV_B32_E32     23, R_IMM(0)
-    R4_V_MOV_B32_E32     24, R_IMM(0)
-    R4_V_MOV_B32_E32     25, R_IMM(0)
+    ; Groups of 8 chunks are counted as soon as all their mail is there, in any order: a pass checks the pending groups, loads
+    ; the incomplete ones again and counts the others meanwhile. s100 = groups pending, s101 = groups to count now.
+%macro MLOAD 1
     G1250_S_WAIT_ALU     0x0f9f                     ; the last check has read the registers the loads overwrite
     MSB 0x40
-    %assign _c 0
-    %rep 64
+    %assign _c 8 * %1
+    %rep 8
     %if _c
     R4_S_CMP_LT_U32      R_IMM(_c), 59
-    R4_S_CBRANCH_SCC0    .mail_issued
+    R4_S_CBRANCH_SCC0    %%issued
     %endif
     R4_S_CMP_EQ_U32      R_IMM(_c), 61
     G1250_S_CSELECT_B32  S_EXEC_LO, 62, R_NEG(1)
     G1250_GLOBAL_LOAD_B128 (4 * _c), 11, S_MAIL, (512 * _c), M_SCOPE_DEV
     %assign _c _c + 1
     %endrep
-.mail_issued:
+%%issued:
+    MSB 0
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-    R4_S_WAIT_LOADCNT    0
-    MSB 0x05
-    %assign _c 0
-    %rep 64
-    %if _c && ((_c & 7) == 0)
-    R4_S_CMP_LT_U32      R_IMM(_c), 59
-    R4_S_CBRANCH_SCC0    .mail_maxed
+%endmacro
+    R4_S_MOV_B32_LIT     55, 0x76543210
+    R4_S_MOV_B32_LIT     56, 0xFEDCBA98
+    G1250_S_WAIT_ALU     0xff83                     ; v18 was a store address
+    R4_V_MOV_B32_E32     80, R_IMM(0)               ; rows an expert has
+    R4_V_MOV_B32_E32     81, R_IMM(0)
+    R4_V_MOV_B32_E32     64, R_IMM(0)               ; ... in the chunks before the own ones
+    R4_V_MOV_B32_E32     65, R_IMM(0)
+    R4_S_ADD_CO_U32      70, 59, R_IMM(7)
+    R4_S_LSHR_B32        70, 70, R_IMM(3)
+    SBFM_LO              100, 70
+    %assign _g 0
+    %rep 8
+    %if _g
+    R4_S_CMP_LT_U32      R_IMM(8 * _g), 59
+    R4_S_CBRANCH_SCC0    .mail_poll
     %endif
+    MLOAD _g
+    %assign _g _g + 1
+    %endrep
+.mail_poll:
+    R4_S_WAIT_LOADCNT    0
+    R4_S_MOV_B32         101, R_IMM(0)
+    %assign _g 0
+    %rep 8
+    TESTBIT 100, _g
+    R4_S_CBRANCH_SCC0    .checked %+ _g
+    R4_V_MOV_B32_E32     22, R_IMM(0)
+    R4_V_MOV_B32_E32     23, R_IMM(0)
+    R4_V_MOV_B32_E32     24, R_IMM(0)
+    R4_V_MOV_B32_E32     25, R_IMM(0)
+    MSB 0x05
+    %assign _c 8 * _g
+    %rep 8
     VMAX3_U32            (22 + 2 * (_c & 1)), (4 * _c), (4 * _c + 1), (22 + 2 * (_c & 1))
     VMAX3_U32            (23 + 2 * (_c & 1)), (4 * _c + 2), (4 * _c + 3), (23 + 2 * (_c & 1))
     %assign _c _c + 1
     %endrep
-.mail_maxed:
     MSB 0
     VMAX3_U32            22, 22, 23, 24
     G1250_V_MAX_U32_E32  22, R_VSRC(22), 25
     R4_V_CMP_EQ_U32_E32  R_NEG(1), 22
     R4_S_CMP_EQ_U32      S_VCC_LO, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .mail_in
+    R4_S_CBRANCH_SCC1    .complete %+ _g
+    MLOAD _g
+    R4_S_BRANCH          .checked %+ _g
+.complete %+ _g:
+    SETBIT 101, _g
+.checked %+ _g:
+    %assign _g _g + 1
+    %endrep
+    R4_S_CMP_EQ_U32      101, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .mail_in
     R4_S_SUB_CO_U32      S_CNT, S_CNT, R_IMM(1)
+    R4_S_MOV_B32_LIT     69, 0x000003FF
+    R4_S_AND_B32         68, S_CNT, 69
+    R4_S_CBRANCH_SCC1    .mail_more
+    R4_S_WAIT_LOADCNT    0                          ; both exits below: no loads in flight
+.mail_more:
     LAMP_POLL_TAIL       S_CNT, .mail_poll
 
 .mail_in:
-    G1250_S_WAIT_ALU     0xff83                     ; v18 was a store address
-    ; row masks by expert, 8 chunks at a time: v[16 + 2k] (experts 0-31), v[17 + 2k] (32-63), lane = expert
-    R4_S_MOV_B32_LIT     55, 0x76543210
-    R4_S_MOV_B32_LIT     56, 0xFEDCBA98
-    R4_V_MOV_B32_E32     80, R_IMM(0)               ; rows so far
-    R4_V_MOV_B32_E32     81, R_IMM(0)
+    R4_S_XOR_B32         100, 100, 101
+    ; row masks by expert: v[16 + 2k] (experts 0-31), v[17 + 2k] (32-63), lane = expert
     %assign _g 0
     %rep 8
-    %if _g
-    R4_S_CMP_LT_U32      R_IMM(8 * _g), 59
-    R4_S_CBRANCH_SCC0    .counted
-    %endif
+    TESTBIT 101, _g
+    R4_S_CBRANCH_SCC0    .not_now %+ _g
     MSB 0x01
     %assign _k 0
     %rep 8
@@ -831,10 +873,24 @@ _code:
     %endrep
     %assign _j _j + 1
     %endrep
+    R4_V_MOV_B32_E32     66, R_IMM(0)
+    R4_V_MOV_B32_E32     67, R_IMM(0)
+    %assign _k 0
+    %rep 8
+    VBCNT                66, (16 + 2 * _k), 66
+    VBCNT                67, (17 + 2 * _k), 67
+    %assign _k _k + 1
+    %endrep
+    R4_V_ADD_NC_U32_E32  80, R_VSRC(66), 80
+    R4_V_ADD_NC_U32_E32  81, R_VSRC(67), 81
+    R4_S_CMP_LT_U32      R_IMM(_g), 98
+    R4_S_CBRANCH_SCC0    .not_before %+ _g
+    R4_V_ADD_NC_U32_E32  64, R_VSRC(66), 64
+    R4_V_ADD_NC_U32_E32  65, R_VSRC(67), 65
+    R4_S_BRANCH          .not_now %+ _g
+.not_before %+ _g:
     R4_S_CMP_EQ_U32      R_IMM(_g), 98
-    R4_S_CBRANCH_SCC0    .not_own %+ _g
-    R4_V_MOV_B32_E32     64, R_VSRC(80)
-    R4_V_MOV_B32_E32     65, R_VSRC(81)
+    R4_S_CBRANCH_SCC0    .not_now %+ _g
     %assign _h 0
     %rep 8 / TC
     %if _h                                          ; the rows of the parts before
@@ -863,20 +919,16 @@ _code:
     %endrep
     MSB 0
     %if _h < 8 / TC - 1
-    R4_S_BRANCH          .not_own %+ _g
+    R4_S_BRANCH          .not_now %+ _g
 .not_part %+ _g %+ _ %+ _h:
     %endif
     %assign _h _h + 1
     %endrep
-.not_own %+ _g:
-    %assign _k 0
-    %rep 8
-    VBCNT                80, (16 + 2 * _k), 80
-    VBCNT                81, (17 + 2 * _k), 81
-    %assign _k _k + 1
-    %endrep
+.not_now %+ _g:
     %assign _g _g + 1
     %endrep
+    R4_S_CMP_EQ_U32      100, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .mail_poll
 .counted:
     ; tiles an expert, first tile (exclusive sum over the 64 experts)
     R4_V_ADD_NC_U32_E32  82, S_BM1, 80
@@ -909,6 +961,8 @@ _code:
     R4_V_LSHLREV_B32_E32 89, S_BSH, 87
     R4_V_ADD_NC_U32_E32  64, R_VSRC(64), 88         ; slot of the first row in own chunk 0
     R4_V_ADD_NC_U32_E32  65, R_VSRC(65), 89
+    R4_S_CMP_LT_U32      S_U, S_NC
+    R4_S_CBRANCH_SCC0    .shared
     R4_V_LSHLREV_B32_E32 3, R_IMM(3), 0             ; table offset of expert lane
     R4_S_MOV_B32_LIT     62, 0x7F8
     ; table entries {slot of the chunk's first row, row mask}, then the slots of every row
@@ -1007,7 +1061,13 @@ _code:
     %assign _c _c + 1
     %endrep
 .placed:
-    ; the rest, shared out: unit 0 pads the tiles of experts 0-31, unit 1 those of 32-63, unit 2 writes the tile list
+    R4_V_MOV_B32_E32     4, R_NEG(1)
+    R4_V_MOV_B32_E32     5, R_NEG(1)
+    R4_V_MOV_B32_E32     6, R_NEG(1)
+    R4_V_MOV_B32_E32     7, R_NEG(1)
+    R4_S_BRANCH          .clean_mail
+    ; units NC .. NC + 2 have no rows: they pad the tiles of experts 0-31 and 32-63 and write the tile list
+.shared:
     R4_V_MOV_B32_E32     4, R_NEG(1)
     R4_V_MOV_B32_E32     5, R_NEG(1)
     R4_V_MOV_B32_E32     6, R_NEG(1)
@@ -1042,22 +1102,19 @@ _code:
     %endrep
 %%done:
 %endmacro
-    R4_S_CMP_EQ_U32      S_U, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .pad_hi
+    R4_S_SUB_CO_U32      70, S_U, S_NC
+    R4_S_CMP_EQ_U32      70, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .list
+    R4_S_CMP_EQ_U32      70, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .pad_hi
     G1250_S_WAIT_ALU     0xff83
     PAD 80, 82, 88, 66
+    R4_S_BRANCH          .c_end
 .pad_hi:
-    R4_S_SUB_CO_U32      70, S_NC, R_IMM(1)
-    G1250_S_MIN_U32      71, 70, R_IMM(1)
-    R4_S_CMP_EQ_U32      S_U, 71
-    R4_S_CBRANCH_SCC0    .list
     G1250_S_WAIT_ALU     0xff83
     PAD 81, 83, 89, 71
+    R4_S_BRANCH          .c_end
 .list:
-    R4_S_SUB_CO_U32      70, S_NC, R_IMM(1)
-    G1250_S_MIN_U32      71, 70, R_IMM(2)
-    R4_S_CMP_EQ_U32      S_U, 71
-    R4_S_CBRANCH_SCC0    .clean_mail
     ; meta[0]; expert of every tile; -1 behind the last tile
     R4_V_LSHLREV_B32_E32 76, R_IMM(2), 86
     R4_V_LSHLREV_B32_E32 77, R_IMM(2), 87
@@ -1102,7 +1159,7 @@ _code:
     R4_S_MOV_B32         51, S_TLE + 1
 .tail_loop:
     R4_S_CMP_EQ_U32      70, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .clean_mail
+    R4_S_CBRANCH_SCC1    .c_end
     SBFM_LO              72, 70
     R4_S_SUB_CO_U32      71, 70, R_IMM(32)
     R4_S_CMP_GE_U32      70, R_IMM(32)
