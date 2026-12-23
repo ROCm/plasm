@@ -40,3 +40,6 @@ Thumbs.db
 
 # ktest job files (generated)
 **/jobs/
+
+# Lean build products
+/formal/.lake

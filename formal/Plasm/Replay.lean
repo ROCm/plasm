@@ -1,0 +1,249 @@
+-- Copyright (C) 2026 Advanced Micro Devices, Inc.
+-- SPDX-License-Identifier: MIT
+
+import Plasm.Trace
+import Plasm.Descriptor
+import Plasm.Engines.Copy
+import Plasm.Engines.Layout
+import Plasm.Engines.Partitions
+import Plasm.Ring
+import Plasm.GpuVm
+import Plasm.Boot
+import Plasm.Serving.Pages
+import Plasm.Serving.Batch
+import Plasm.Serving.Offload
+import Plasm.Serving.Lease
+import Plasm.Factory.Decision
+
+namespace Plasm.Replay
+
+open Plasm.Trace
+
+def verdict (yes : Bool) : String := if yes then "ok" else "refused"
+
+private def pages (capacity : String) (events : List Args) (refs : Nat := 0) : Parse String := do
+  let cap ← number capacity
+  if cap > 256 then throw "page pool too large for replay"
+  if refs ≥ 2^16 then throw "invalid page reference count"
+  let initial := if refs = 0 then Pages.init cap else
+    { free := [], refs := Pages.put (fun _ => 0) 0 refs : Pages.Pool }
+  history initial events fun s e => do
+    let event : Pages.Event ← match e with
+      | ["alloc"] => pure .alloc
+      | ["retain", i] => pure (.retain (← number i))
+      | ["release", i] => pure (.release (← number i))
+      | _ => throw "bad page operation"
+    let (t, result) := Pages.step cap s event
+    let status := match result with
+      | .got i => s!"got {i}"
+      | .empty => "empty"
+      | .retained => "retained"
+      | .dropped => "dropped"
+      | .freed => "freed"
+      | .refused => "refused"
+    let counts := fields (t.free.length :: (List.range cap).map t.refs)
+    return (t, s!"{status} {counts}")
+
+private def vm (capacity : String) (events : List Args) : Parse String := do
+  let cap ← number capacity
+  if cap = 0 then throw "no page-table root"
+  history ({} : GpuVm.State) events fun s e => do
+    match e with
+    | ["map", va, pa, size, sys, x, w] =>
+      let m : GpuVm.Mapping := ⟨← number va, ← number pa, ← number size, ← bit sys, ← bit x, ← bit w⟩
+      let (t, ok) := GpuVm.install cap s m
+      return (t, s!"{verdict ok} {t.used}")
+    | ["walk", va] =>
+      match GpuVm.walk (← number va) s.pages with
+      | none => return (s, "unmapped")
+      | some t => return (s, fields [t.address, t.size, flag t.system, flag t.exec, flag t.writable])
+    | _ => throw "bad VM operation"
+
+private def ring (policy : Ring.Policy) (cap : Nat) (events : List Args) : Parse String := do
+  if cap = 0 || cap ≥ 2^64 then throw "invalid capacity"
+  history ({} : Ring.State) events fun s e => do
+    let event : Ring.Event ← match e with
+      | ["send", n] => pure (.dispatch (← number n))
+      | ["read", pos] => pure (.consumed (← number pos))
+      | ["fence", n] => pure (.fence (← number n))
+      | ["arrive", pos] => pure (.arrived (← number pos))
+      | ["finish"] => pure .finish
+      | _ => throw "bad queue operation"
+    let (t, result) := Ring.step policy cap s event
+    let status := match result with
+      | .ok => "ok"
+      | .refused => "refused"
+      | .waiting => "waiting"
+      | .failed => "failed"
+      | .success => "success"
+    return (t, s!"{status} {t.written} {t.read} {t.marker} {t.completed} {flag t.lost}")
+
+private def boot (events : List Args) : Parse String :=
+  history Boot.State.services events fun s e => do
+    let event : Boot.Event ← match e with
+      | ["service"] => pure .callService
+      | ["exit", current] => pure (.exitServices (← bit current))
+      | ["edit"] => pure .edit
+      | ["ack", n] => pure (.ack (← number n))
+      | ["dispatch"] => pure .dispatch
+      | ["timeout"] => pure .timeout
+      | _ => throw "bad boot operation"
+    let (t, result) := Boot.step s event
+    return (t, match result with
+      | .service => "service"
+      | .retry => "retry"
+      | .ok => "ok"
+      | .denied => "denied"
+      | .submit => "submit")
+
+private def restore (generation : Nat) (events : List Args) : Parse String := do
+  if generation > 32767 then throw "invalid restore generation"
+  history ({generation} : Offload.State) events fun s e => do
+    let event : Offload.Event ← match e with
+      | ["start", n, stop] => pure (.start (← number n) (← bit stop))
+      | ["cancel", id] => pure (.cancel (← number id))
+      | ["complete", id] => pure (.complete (← number id))
+      | ["finish", id] => pure (.finish (← number id))
+      | _ => throw "bad restore operation"
+    let (t, result) := Offload.step s event
+    let status := match result with
+      | .callerOwns => "caller"
+      | .admitted => "admitted"
+      | .marked => "marked"
+      | .landed => "landed"
+      | .discard => "discard"
+      | .publish => "publish"
+      | .denied => "denied"
+    return (t, s!"{status} {t.generation} {flag t.busy} {t.pending} {flag t.cancelled}")
+
+private def scope (args : Args) : Parse Factory.Subject := do
+  let [a,b,c,d,e,f,g,h,i] ← args.mapM number | throw "expected nine subject fields"
+  return ⟨a,b,c,d,e,f,g,h,i⟩
+
+private def report : Args → Parse Factory.Report
+  | gate :: status :: expiry :: auth :: args => do
+    let g : Factory.Gate ← match gate with
+      | "admission" => pure .admission
+      | "trial" => pure .trial
+      | "parity" => pure .parity
+      | "timing" => pure .timing
+      | _ => throw "unknown gate"
+    let result : Factory.Status ← match status with
+      | "pass" => pure .passed
+      | "fail" => pure .refused
+      | "timeout" => pure .timeout
+      | "skip" => pure .skipped
+      | _ => throw "unknown gate status"
+    return ⟨← scope args, g, result, ← number expiry, ← bit auth⟩
+  | _ => throw "bad gate report"
+
+private def decision (now author qualified revoked : String) (args : Args) (events : List Args) :
+    Parse String := do
+  let s ← scope args
+  let a : Factory.Authority :=
+    ⟨← number now, ← number author, ← bit qualified, if ← bit revoked then [s] else []⟩
+  let ("permit" :: reviewer :: expiry :: auth :: subject) :: reports := events | throw "missing permit"
+  let p : Factory.Permit :=
+    ⟨← scope subject, ← number reviewer, ← number expiry, ← bit auth, ← reports.mapM report⟩
+  return match Factory.check a s p with
+    | .allow => "allow"
+    | .unqualified => "unqualified"
+    | .authority => "authority"
+    | .scope => "scope"
+    | .revoked => "revoked"
+    | .expired => "expired"
+    | .missing => "missing"
+    | .extra => "extra"
+    | .order => "order"
+    | .untrusted => "untrusted"
+    | .failed => "failed"
+
+private def registers (t : Target) (args : Args) : Parse String := do
+  let [r1,r2,r3,v,s,a,dv,ds,da] ← args.mapM number | throw "expected register fields"
+  if !Descriptor.registersFit t r1 r2 r3 ⟨v,s,a⟩ ⟨dv,ds,da⟩ then return "refused"
+  return fields [Descriptor.vectors t r1, Descriptor.scalars t r1]
+
+private def counts (t : Target) (word v s : String) : Parse String := do
+  let some out := Descriptor.encodeCounts t (← number word) (← number v) (← number s)
+    | return "refused"
+  return toString out
+
+private def query : Args → Parse String
+  | ["targets"] => pure (String.intercalate " " (targets.map Target.name))
+  | ["target", arch] => do
+    let t ← target arch
+    let mask := flag (t.queues.contains .pm4) + 2 * flag (t.queues.contains .aql)
+    return fields [t.wave, mask, t.vgprMax, t.sgprMax, t.vgprBlock, t.sgprBlock, t.rsrc3Mask,
+      t.ldsUnit, t.ldsMax, t.wgMax]
+  | ["lds", arch, q, word, bytes] => do
+    let some out := Descriptor.launchWord (← target arch) (← queue q) (← number word) (← number bytes)
+      | return "refused"
+    return toString out
+  | ["resources", arch] => do
+    let t ← target arch
+    return fields [t.rsrc3.ctorIdx, t.engineVgprMax]
+  | "registers" :: arch :: args => do registers (← target arch) args
+  | "engine-registers" :: arch :: args => do registers (← target arch).forEngine args
+  | ["counts", arch, word, v, s] => do counts (← target arch) word v s
+  | ["engine-counts", arch, word, v, s] => do counts (← target arch).forEngine word v s
+  | ["grid", arch, q, n, mul, shr, wg] => do
+    let block ← number wg
+    let some g := Launch.check (← target arch) (← queue q) (← number n) (← number mul) (← number shr) block
+      | return "refused"
+    return fields [g.threads, g.groups, g.groups * block]
+  | ["pm4-grid", arch, threads, wg] => do
+    let some groups := Launch.directPm4 (← target arch) (← number threads) (← number wg)
+      | return "refused"
+    return toString groups
+  | ["aql-packet", arch, word, n, mul, shr, wg, fixed, requested] => do
+    let some p := Launch.aqlPacket (← target arch) (← number word) (← number n) (← number mul)
+        (← number shr) (← number wg) (← number fixed) (← number requested)
+      | return "refused"
+    return fields [p.blockX, p.gridX, p.groupBytes]
+  | "copy" :: args => do
+    let r ← copyRequest args
+    if !Copy.accepts r then return "refused"
+    return fields [(Copy.grid r.words).threads, (Copy.grid r.words).groups, 4 * r.words]
+  | "direct-copy" :: arch :: args => do
+    let r ← copyRequest args
+    let some groups := Copy.direct (← target arch) r | return "refused"
+    return fields [r.words / 4, groups, 4 * r.words]
+  | "copy-args" :: args => do
+    let r ← copyRequest args
+    if !Copy.accepts r then return "refused"
+    return toString (Copy.arguments r)
+  | ["matrix", base, size, rows, stride, bytes] => do
+    return verdict (Layout.valid ⟨⟨← number base, ← number size⟩, ← number rows, ← number stride, ← number bytes⟩)
+  | ["partition", count, ranks, index] => do
+    let n ← number count
+    let k ← number ranks
+    let i ← number index
+    if k = 0 || i ≥ n then return "refused"
+    return toString (i / ceilDiv n k)
+  | ["commit", old, proposed, accepted] => do
+    let some out := Batch.commit (← number old) (← number proposed) (← number accepted) | return "refused"
+    return fields [out.length, out.pages]
+  | ["faster", candidate, incumbent] => do
+    return verdict (Factory.faster (← number candidate) (← number incumbent))
+  | ["aql-room", capacity, headroom, written, read] => do
+    let s : Ring.State := {written := ← number written, read := ← number read}
+    return verdict (Ring.place (.aql (← number headroom)) (← number capacity) s 1 false).isSome
+  | _ => throw "unknown query or wrong arity"
+
+def replay : Replay
+  | ["prefix", window], ["query" :: q, "cached" :: k, "resident" :: ps] => do
+    return verdict (Batch.hit (← q.mapM number) (← k.mapM number) (← ps.mapM number) (← number window))
+  | ["pages", cap], es => pages cap es
+  | ["pages", "1", refs], es => do pages "1" es (← number refs)
+  | ["vm", cap], es => vm cap es
+  | ["pm4", cap, chunk, reserve], es => do ring (.pm4 (← number chunk) (← number reserve)) (← number cap) es
+  | ["aql", cap], es => do ring (.aql 64) (← number cap) es
+  | ["aql", cap, headroom], es => do ring (.aql (← number headroom)) (← number cap) es
+  | ["boot"], es => boot es
+  | ["restore"], es => restore 0 es
+  | ["restore", generation], es => do restore (← number generation) es
+  | "decision" :: now :: author :: qualified :: revoked :: args, es => decision now author qualified revoked args es
+  | args, [] => query args
+  | _, _ => throw "unknown history or unexpected events"
+
+end Plasm.Replay

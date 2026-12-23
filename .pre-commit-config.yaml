@@ -38,4 +38,4 @@ repos:
         entry: python3 tools/license_headers.py --fix
         language: system
         types: [text]
-        files: \.(py|sh|mk|ya?ml|toml|c|h|cpp|hpp|cu|hip|cl|s|asm|inc|ld)$|(^|/)Makefile[^/]*$
+        files: \.(py|sh|mk|ya?ml|toml|lean|c|h|cpp|hpp|cu|hip|cl|s|asm|inc|ld)$|(^|/)Makefile[^/]*$

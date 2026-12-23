@@ -50,6 +50,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 ```text
 plasm/
 ├── Makefile                    # make verify | test-cpu | gfx1151 | clean (no GPU needed)
+├── formal/                     # Lean 4 contracts for eight GPU targets (coverage in docs/VERIFICATION.md)
 ├── toolchain/
 │   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna4_gfx950.inc)
 │   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py), kernel bundle tool (kbundle.py)
@@ -99,6 +100,13 @@ make test-cpu    # CPU tests: serving, GPUVM unit test, gfx1151 QSA reference ch
 ```
 Needs NASM >= 3.0, GNU binutils, gcc >= 14 and python3 with numpy, plus ROCm LLVM
 for gfx950, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default).
+
+### Formal verification
+
+Run `make check-formal` for Lean 4 proofs, CPU comparisons with assembled code
+and tests of the proof checks themselves. For a proof-only iteration use
+`make prove`. See [Verification](docs/VERIFICATION.md) for setup, coverage by
+target, known runtime differences and the assumptions behind the proofs.
 
 ### Bare-Metal UEFI (`BOOTX64_QWEN4_DFLASH2.EFI` & `BOOTX64_QWEN4.EFI`)
 ```bash

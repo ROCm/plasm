@@ -1,0 +1,167 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
+; Start one lap into a host-backed ring. At the headroom limit the test
+; scheduler observes the producer at PAUSE, before changing the read index.
+%ifdef PROBE_STALL
+    %imacro pause 0
+        pause
+        call probe_wait
+    %endmacro
+%endif
+
+%ifdef PROBE_MGPU
+    %include "kfd_mgpu.asm"
+    %define RING_ADDR (g_gpus + GpuCtx.va_ring)
+    %define QUEUE_ADDR (g_gpus + GpuCtx.va_ptrs)
+    %define WRITE_INDEX (g_gpus + GpuCtx.wptr_val)
+    %define DOORBELL (g_gpus + GpuCtx.doorbell_ptr)
+    %define SLOTS MGPU_AQL_RING_PKTS
+%else
+    %include "kfd.asm"
+    %define RING_ADDR va_ring
+    %define QUEUE_ADDR va_ptrs
+    %define WRITE_INDEX wptr_val
+    %define DOORBELL doorbell_ptr
+    %define SLOTS KFD_RING_PKTS
+%endif
+
+section .data
+align 64
+probe_desc:
+    dd PROBE_FIXED
+    times 12 dd 0
+    dd 0x84
+    dq 0
+probe_ring:
+    times 64 db 0xcc
+    dq probe_desc
+probe_written: dq 0
+probe_waits: dq 0
+probe_published: dq 0
+probe_bell: dq 0
+probe_cached: dq 0
+probe_fatal: dd 0
+probe_sync: dd 0
+probe_end:
+
+section .bss
+probe_queue: resb 256
+probe_doorbell: resq 1
+
+section .text
+global _start
+_start:
+    lea rax,[probe_ring]
+    mov [RING_ADDR],rax
+    lea rax,[probe_queue]
+    mov [QUEUE_ADDR],rax
+    lea rax,[probe_doorbell]
+    mov [DOORBELL],rax
+    mov qword [WRITE_INDEX],SLOTS
+    mov qword [probe_queue + 128],PROBE_READ
+    mov qword [probe_queue + 56],SLOTS - 1
+    mov qword [probe_doorbell],SLOTS - 2
+%ifdef PROBE_MGPU
+    mov dword [g_n_gpus],1
+    mov qword [g_gpus + GpuCtx.last_kick_wptr],SLOTS - 1
+    mov qword [g_gpus + GpuCtx.rd_cache],PROBE_CACHE
+%endif
+    call probe_enqueue
+%ifdef PROBE_MGPU
+    mov eax,[g_mgpu_fatal]
+    mov [probe_fatal],eax
+%ifdef PROBE_STALL
+    test eax,eax
+    jz .report
+    inc qword [probe_queue + 128]       ; progress must not clear a lost submission
+    call probe_enqueue
+    call kfd_mgpu_sync_all
+    mov [probe_sync],eax
+.report:
+%endif
+    mov rax,[g_gpus + GpuCtx.rd_cache]
+    mov [probe_cached],rax
+%endif
+    mov rax,[probe_queue + 56]
+    mov [probe_published],rax
+    mov rax,[probe_doorbell]
+    mov [probe_bell],rax
+    mov rax,[WRITE_INDEX]
+    mov [probe_written],rax
+    mov edx,probe_end - probe_ring
+    lea rsi,[probe_ring]
+    mov edi,1
+    mov eax,1
+    syscall
+    xor edi,edi
+    mov eax,60
+    syscall
+
+probe_enqueue:
+%ifdef PROBE_MGPU
+    xor edi,edi
+    lea rsi,[probe_desc]
+    mov rdx,0x100004000
+    mov ecx,PROBE_GRID
+    mov r8d,PROBE_BLOCK
+    mov r9d,PROBE_LDS
+    jmp kfd_mgpu_enqueue
+%else
+    lea rdi,[probe_desc]
+    mov rsi,0x100004000
+    mov edx,PROBE_GRID
+    mov ecx,PROBE_BLOCK
+    mov r8d,PROBE_LDS
+    mov r9d,2
+    jmp kfd_enqueue
+%endif
+
+%ifdef PROBE_STALL
+probe_wait:
+    pushfq
+    cmp qword [WRITE_INDEX],SLOTS
+    jne .producer
+%assign probe_offset 0
+%rep 16
+    cmp dword [probe_ring + probe_offset],0xcccccccc
+    jne .packet
+%assign probe_offset probe_offset + 4
+%endrep
+    cmp qword [probe_queue + 56],SLOTS
+    jne .publish
+    cmp qword [probe_doorbell],SLOTS - 1
+    jne .bell
+    inc qword [probe_waits]
+%ifdef PROBE_MGPU
+    cmp qword [probe_waits],1
+    jne .resume
+    cmp ecx,1 << 28
+    jne .bound
+    mov ecx,2                           ; shorten the timeout in this test build
+%else
+    cmp qword [probe_waits],2
+    jne .resume
+    inc qword [probe_queue + 128]       ; Wave64 waits for the consumer
+%endif
+.resume:
+    popfq
+    ret
+.producer:
+    mov edi,1
+    jmp .fail
+.packet:
+    mov edi,2
+    jmp .fail
+.publish:
+    mov edi,3
+    jmp .fail
+.bell:
+    mov edi,4
+    jmp .fail
+.bound:
+    mov edi,5
+.fail:
+    mov eax,60
+    syscall
+%endif

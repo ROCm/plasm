@@ -1,0 +1,97 @@
+-- Copyright (C) 2026 Advanced Micro Devices, Inc.
+-- SPDX-License-Identifier: MIT
+
+import Plasm.History
+
+namespace Plasm.Offload
+
+/-- One restore slot in one session. Retire this session before a generation repeats.
+    Each pending copy has a distinct, truthful, exactly-once completion. -/
+structure State where
+  generation : Nat := 0
+  busy : Bool := false
+  pending : Nat := 0
+  cancelled : Bool := false
+  deriving DecidableEq, Repr
+
+inductive Event where
+  | start (queued : Nat) (refusedNext : Bool)
+  | cancel (id : Nat)
+  | complete (id : Nat)
+  | finish (id : Nat)
+  deriving Repr
+
+inductive Result where
+  | callerOwns | admitted | marked | landed | discard | publish | denied
+  deriving DecidableEq, Repr
+
+def idle (s : State) : State := {generation := s.generation}
+
+def step (s : State) : Event → State × Result
+  | .start n failed =>
+    if s.busy ∨ s.generation ≥ 32767 ∨ n ≥ 2^32 ∨ (failed ∧ n = 0) then (s, .callerOwns)
+    else (⟨s.generation + 1, true, n, failed⟩, .admitted)
+  | .cancel id =>
+    if s.busy ∧ id = s.generation then
+      if s.pending = 0 then (idle s, .discard) else ({s with cancelled := true}, .marked)
+    else (s, .denied)
+  | .complete id =>
+    if s.busy ∧ id = s.generation ∧ 0 < s.pending then
+      if s.cancelled ∧ s.pending = 1 then (idle s, .discard)
+      else ({s with pending := s.pending - 1}, .landed)
+    else (s, .denied)
+  | .finish id =>
+    if s.busy ∧ id = s.generation ∧ s.pending = 0 ∧ s.cancelled = false then (idle s, .publish)
+    else (s, .denied)
+
+def Valid (s : State) : Prop :=
+  s.generation ≤ 32767 ∧ (s.busy = true → 0 < s.generation) ∧
+  (0 < s.pending → s.busy = true) ∧ (s.cancelled = true → 0 < s.pending)
+
+theorem valid_step (s : State) (e : Event) (h : Valid s) : Valid (step s e).1 := by
+  cases e <;> simp only [step] <;> split <;> try exact h
+  all_goals try split
+  all_goals simp [Valid, idle] at * <;> grind
+
+theorem valid_history (es : List Event) : Valid (run step {} es) :=
+  preserves valid_step _ (by simp [Valid]) es
+
+theorem only_ready (s : State) (e : Event) (h : (step s e).2 = .publish) :
+    e = .finish s.generation ∧ s.busy = true ∧ s.pending = 0 ∧ s.cancelled = false ∧
+    (step s e).1 = idle s := by
+  cases e <;> simp only [step] at * <;> split at h <;> simp_all
+  all_goals split at h <;> contradiction
+
+theorem pinned (s : State) (e : Event) (busy : s.busy = true) (pending : 0 < s.pending)
+    (delay : e ≠ .complete s.generation ∨ 1 < s.pending) :
+    let r := step s e
+    r.1.busy = true ∧ r.1.generation = s.generation ∧ r.2 ≠ .discard ∧ r.2 ≠ .publish ∧
+    (s.cancelled = true → r.1.cancelled = true) := by
+  cases e <;> simp [step, busy, pending, Nat.ne_of_gt pending]
+  all_goals split <;> simp_all
+  all_goals split <;> simp_all <;> omega
+
+theorem first_refusal (s : State) : step s (.start 0 true) = (s, .callerOwns) := by
+  simp [step]
+
+theorem retire {s : State} (limit : s.generation = 32767) (n : Nat) (failed : Bool) :
+    step s (.start n failed) = (s, .callerOwns) := by
+  simp [step, limit]
+
+example : step {generation := 32766} (.start 1 false) =
+    (⟨32767, true, 1, false⟩, .admitted) := by decide
+
+theorem no_wrap (s : State) (es : List Event) :
+    s.generation ≤ (run step s es).generation := by
+  refine preserves (step := step) (P := fun x => s.generation ≤ x.generation) ?_ s (Nat.le_refl _) es
+  intro x e h
+  cases e <;> simp only [step] <;> split <;> try exact h
+  all_goals try split
+  all_goals simp [idle, h] <;> omega
+
+theorem stale_cancel {old : Nat} {s : State} (stale : old < s.generation) (es : List Event) :
+    step (run step s es) (.cancel old) = (run step s es, .denied) := by
+  have lt := Nat.lt_of_lt_of_le stale (no_wrap s es)
+  simp [step, Nat.ne_of_lt lt]
+
+end Plasm.Offload
