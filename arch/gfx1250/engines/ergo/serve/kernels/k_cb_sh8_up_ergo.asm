@@ -13,10 +13,10 @@ code_start:
     R4_S_LOAD_B256 12, 0, 32
     R4_S_LOAD_B32 26, 0, 64
     G1250_S_BFE_U32 20, S_TTMP(8), S_LIT32, 0x50019
+    R4_S_LSHR_B32 23, 2, R_IMM(8)
     R4_S_AND_B32 21, 2, R_IMM(3)
     R4_S_LSHR_B32 24, 2, R_IMM(2)
     R4_S_AND_B32 22, 24, R_IMM(63)
-    R4_S_LSHR_B32 23, 2, R_IMM(8)
     R4_S_WAIT_KMCNT 0
     R4_S_LSHL_B32 54, 23, R_IMM(8)
     R4_S_LSHL_B32 72, 20, R_IMM(6)
@@ -2662,7 +2662,7 @@ code_start:
     R4_S_MOV_B32_LIT 74, 0x7F000000
     R4_V_MOV_B32_E32 26, R_IMM(0)
     ; rows 0 .. 15
-    R4_S_WAIT_LOADCNT 63             ; later tile rows may be on their way (the counter ends at 63)
+    R4_S_WAIT_LOADCNT 63             ; the later tile rows (the counter ends at 63)
     G1250_S_SET_VGPR_MSB 0x49
     dd 0xcc294000, 0x1a020100
     G1250_S_SET_VGPR_MSB 0x498a
@@ -3156,7 +3156,7 @@ code_start:
     R4_S_CBRANCH_SCC1 .end
     R4_S_SUB_CO_U32 63, 63, R_IMM(16)
     ; rows 16 .. 31
-    R4_S_WAIT_LOADCNT 63             ; later tile rows may be on their way (the counter ends at 63)
+    R4_S_WAIT_LOADCNT 63             ; the later tile rows (the counter ends at 63)
     G1250_S_SET_VGPR_MSB 0x49
     dd 0xcc294040, 0x1a038140
     G1250_S_SET_VGPR_MSB 0x49cf
@@ -3598,7 +3598,7 @@ code_start:
     R4_S_CBRANCH_SCC1 .end
     R4_S_SUB_CO_U32 63, 63, R_IMM(16)
     ; rows 32 .. 47
-    R4_S_WAIT_LOADCNT 48             ; later tile rows may be on their way (the counter ends at 63)
+    R4_S_WAIT_LOADCNT 48             ; the later tile rows (the counter ends at 63)
     G1250_S_SET_VGPR_MSB 0x4d
     dd 0xcc294080, 0x1a030180
     G1250_S_SET_VGPR_MSB 0x4dc3
@@ -4040,7 +4040,7 @@ code_start:
     R4_S_CBRANCH_SCC1 .end
     R4_S_SUB_CO_U32 63, 63, R_IMM(16)
     ; rows 48 .. 63
-    R4_S_WAIT_LOADCNT 0             ; later tile rows may be on their way (the counter ends at 63)
+    R4_S_WAIT_LOADCNT 0             ; the later tile rows (the counter ends at 63)
     G1250_S_SET_VGPR_MSB 0x49
     dd 0xcc2940c0, 0x1a0201c0
     G1250_S_SET_VGPR_MSB 0x498a
