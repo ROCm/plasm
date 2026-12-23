@@ -402,8 +402,7 @@ default rel
 %define CK_QKV_TILES_N          15                      ;   steps, images in the order of CB_QKT_IMAGES
 %define CB_QKT_MAX              4096                    ; rows (cb_qkt_tbl)
 %define CK_ROUTER_BIG           (CK_QKV_TILES + CK_QKV_TILES_N) ; kernels/k_cb_router_big_ergo (router GEMM + top-8 + buckets, 225 .. 2,048 rows)
-%define CK_ROUTER_BIG_S2        (CK_ROUTER_BIG + 1)     ; the same source with STAGES 2, more than CB_RB_S3_MAX_M rows
-%define CK_SH8                  (CK_ROUTER_BIG + 2)     ; kernels/k_cb_sh8_up_ergo, _dn, _conv: token-parallel shared expert in MXFP8
+%define CK_SH8                  (CK_ROUTER_BIG + 1)     ; kernels/k_cb_sh8_up_ergo, _dn, _conv: token-parallel shared expert in MXFP8
 %define SH8_LDS                 319488
 %define SH8_WG                  256             ; workgroups a 256 rows, of 128 threads
 %define SH8_CODES_B             (8192 * 8192)
@@ -523,9 +522,7 @@ endstruc
 %define CB_RB_MAX_M             2048            ; rows k_cb_router_big_ergo takes
 %define CB_RB_MIN_M             192             ; below: k_cb_router_fused_ergo or the separate kernels
 %define CB_RB_SCR_B             (CB_RB_MAX_M * (16384 + 16))    ; one scratch: partials, then mail
-%define CB_RB_LDS               55296           ; its STAGES * 18,432
-%define CB_RB_S2_LDS            36864
-%define CB_RB_S3_MAX_M          1024            ; up to here every workgroup of the 3-stage image fits on the GPU at once
+%define CB_RB_LDS               147456          ; its STAGES * 36,864
 %define CB_RB_TLOG              6               ; log2 of the rows a table workgroup writes (its TLOG + 5)
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
@@ -698,7 +695,6 @@ kn_qt_ %+ qt_i: db 'k_cb_qkv_tiles_m', %1, '_s', %2, '_ergo.bin', 0
     %error "CB_QKT_IMAGES length"
 %endif
 kn_rb: db 'k_cb_router_big_ergo.bin',0
-kn_rb_s2: db 'k_cb_router_big_s2_ergo.bin',0
 kn_sh8_u: db 'k_cb_sh8_up_ergo.bin',0
 kn_sh8_d: db 'k_cb_sh8_dn_ergo.bin',0
 kn_sh8_c: db 'k_cb_sh8_conv_ergo.bin',0
@@ -742,7 +738,7 @@ cb_kname_tbl:
     dq kn_qt_ %+ qt_i
 %assign qt_i qt_i + 1
 %endrep
-    dq kn_rb, kn_rb_s2
+    dq kn_rb
     dq kn_sh8_u, kn_sh8_d, kn_sh8_c, kn_sh16_u, kn_sh16_d
     dq kn_moe_fused, kn_moe_fused_c4
     dq kn_ssa
@@ -3823,31 +3819,27 @@ cb_disp_router_big:
     mov     [r12 + 0x68], rdx
     mov     qword [r12 + 0x70], 0           ; no logits copy
     mov     dword [r12 + 0x78], 0           ; poll limit: kernel default
-    lea     eax, [r13d + 63]
-    shr     eax, 6                          ; row tiles
-    mov     [r12 + 0x7C], eax
-    shl     eax, 6
+    lea     eax, [r13d + 127]
+    shr     eax, 7                          ; tiles of 128 rows
+    lea     ecx, [rax * 2]
+    mov     [r12 + 0x7C], ecx               ; ... of 64
+    shl     eax, 5                          ; 32 workgroups each
     lea     ecx, [r13d + (1 << CB_RB_TLOG) - 1]
     shr     ecx, CB_RB_TLOG
-    add     ecx, 3                          ; table workgroups
+    add     ecx, 3 + 3                      ; table waves: + padding (2) and tile list; 4 a workgroup
+    shr     ecx, 2
     add     eax, ecx
-    shl     eax, 5                          ; workgroups of 32 threads
+    shl     eax, 7                          ; workgroups of 128 threads
     mov     r14d, eax
     mov     edi, ebx
     mov     esi, CK_ROUTER_BIG
-    mov     r15d, CB_RB_LDS
-    cmp     r13d, CB_RB_S3_MAX_M
-    jbe     .s3
-    mov     esi, CK_ROUTER_BIG_S2
-    mov     r15d, CB_RB_S2_LDS
-.s3:
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, r14d
     mov     edi, ebx
-    mov     r8d, 32
-    mov     r9d, r15d
+    mov     r8d, 128
+    mov     r9d, CB_RB_LDS
     call    kfd_mgpu_enqueue
     add     rsp, 8
     pop     r15
