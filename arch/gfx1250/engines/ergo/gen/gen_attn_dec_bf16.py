@@ -243,15 +243,16 @@ class DSQ:
     def __init__(self):
         self.q = []
 
-    def issue(self, tag):
-        self.q.append(tag)
+    def issue(self, tag, n):
+        """tag stands for the n DS instructions just emitted"""
+        self.q.append((tag, n))
 
     def need(self, tag):
-        if tag not in self.q:
+        i = next((i for i, (t, _) in enumerate(self.q) if t == tag), None)
+        if i is None:
             return
-        i = self.q.index(tag)
-        e(f"    R4_S_WAIT_DSCNT {len(self.q) - i - 1}")
         self.q = self.q[i + 1:]
+        e(f"    R4_S_WAIT_DSCNT {sum(n for _, n in self.q)}")
 
     def drain(self):
         if self.q:
@@ -352,7 +353,7 @@ def emit_ks_load(ksb, j):
         kt = 2 * j + h
         ds_b128(V_KS + 8 * h, ksb, kt * 64)
         ds_b128(V_KS + 8 * h + 4, ksb, kt * 64 + 16)
-    DS.issue(("ks", j))
+    DS.issue(("ks", j), 4)
 
 
 def emit_ks_apply(j):
@@ -444,7 +445,7 @@ def emit_qk(kb, ksb, tag):
         j, w, kt = QK_STEPS[n]
         if "nods" not in ABL:
             ds_b128(V_F[n % 4], kb, kt * 16 * KV_STR + w * 32)
-        DS.issue(("k", n))
+        DS.issue(("k", n), 1)
 
     def kcvt(n):
         DS.need(("k", n))
@@ -555,7 +556,7 @@ def emit_vs_load(vsb, w):
         kt = 2 * w + h
         ds_b128(V_KS + 8 * h, vsb, kt * 64)
         ds_b128(V_KS + 8 * h + 4, vsb, kt * 64 + 16)
-    DS.issue(("vs", w))
+    DS.issue(("vs", w), 4)
 
 
 PV_STEPS = [(w, dt) for w in range(4) for dt in range(8)]
@@ -569,7 +570,7 @@ def emit_pv(vb, vsb, tag):
         if "nods" not in ABL:
             ds_tr8(V_F[n % 4], vb, (32 * w) * KV_STR + dt * 16)
             ds_tr8(V_F[n % 4] + 2, vb, (32 * w + 16) * KV_STR + dt * 16)
-        DS.issue(("v", n))
+        DS.issue(("v", n), 2)
 
     def vcvt(n):
         DS.need(("v", n))
