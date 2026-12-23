@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; k_cb_gqa_pf_fp8_ergo.asm: Ergo prefill attention, 32-token query tiles x 8 heads (256 rows) a workgroup,
 ; 64-key FP8 K/V tiles by TDM, 2 buffers, 4 waves. Imported from gluon/attn_pf.py (build_attn_pf.py 32:64:2:4).
 ; Regenerate: docker (Triton 3.9 gfx1250) python3 gluon/build_attn_pf.py --import 32:64:2:4, then copy
@@ -5567,6 +5570,7 @@ bits 64
     dd 0xbf860a40                                     ; 0835c: s_set_vgpr_msb 0xa40
     dd 0xd6c30098, 0x0201e556                         ; 08360: v_cvt_scalef32_pk8_fp8_f32 v[152:153] /*v[408:409]*/, v[86:93], 1.0
     dd 0xbf864042                                     ; 08368: s_set_vgpr_msb 0x4042
+    dd 0xbf884f9f                                     ; s_wait_alu depctr_va_vdst(4): the VALU still reads or writes these VGPRs
     dd 0xdbf404d0, 0x8e000037                         ; 0836c: ds_load_tr8_b64 v[142:143] /*v[398:399]*/, v55 /*v567*/ offset:1232
     dd 0xdbf41250, 0x90000037                         ; 08374: ds_load_tr8_b64 v[144:145] /*v[400:401]*/, v55 /*v567*/ offset:4688
     dd 0xdbf416d0, 0x92000037                         ; 0837c: ds_load_tr8_b64 v[146:147] /*v[402:403]*/, v55 /*v567*/ offset:5840

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/plasm_openai_serve.c - native OpenAI-compatible HTTP/1.1 + SSE front for Plasm's persistent Qwen4
  * serve engines. C11 + serving/http_epoll.o (raw Linux syscalls: listen, accept4, epoll, read, write, shutdown,
@@ -151,8 +154,13 @@ struct Conn {
     int closed;
     int peer_eof; /* read() returned 0 */
     int continue_sent;
-    int ka;   /* keep-alive for the request being answered */
-    Req *req; /* response in progress */
+    /* Transfer-Encoding: chunked, for the request being read (see chunked_decode). A body arrives over as many
+       reads as the client likes, so the decoder's progress lives here; all three are back to 0 between requests. */
+    size_t te_in;   /* bytes of the chunked body consumed from c->in, counted from the end of the header block */
+    size_t te_out;  /* decoded bytes, written over the front of that same encoding */
+    int te_trailer; /* the last chunk is in: what is left is the trailer section */
+    int ka;         /* keep-alive for the request being answered */
+    Req *req;       /* response in progress */
     Conn *grave_next;
     int lingering;        /* the answer is out and our side is shut: discarding input until EOF (see conn_linger) */
     size_t linger_bytes;  /* input discarded while lingering */
@@ -426,7 +434,6 @@ static const char *status_text(int code) {
     case 200: return "OK";
     case 400: return "Bad Request";
     case 404: return "Not Found";
-    case 411: return "Length Required";
     case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
@@ -1700,6 +1707,97 @@ static size_t body_limit(void) {
     return lim < MAX_BODY ? (size_t)lim : MAX_BODY;
 }
 
+/* A Transfer-Encoding value whose only transfer-coding is "chunked" (RFC 9112 6.1: a comma-separated list, empty
+   elements allowed). "gzip, chunked" and "chunked, chunked" are lists we cannot decode and are not this. */
+static int is_chunked_only(const char *v, size_t n) {
+    size_t i = 0, seen = 0;
+    while (i < n) {
+        while (i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == ','))
+            i++;
+        size_t j = i;
+        while (j < n && v[j] != ',')
+            j++;
+        size_t e = j;
+        while (e > i && (v[e - 1] == ' ' || v[e - 1] == '\t'))
+            e--;
+        if (e > i && (++seen > 1 || e - i != 7 || strncasecmp(v + i, "chunked", 7)))
+            return 0;
+        i = j;
+    }
+    return seen == 1;
+}
+
+static int hex_val(unsigned char ch) {
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+/* chunk-size and trailer lines. Long enough for any chunk extension a real client sends, short enough that an
+   unterminated line is an error instead of a buffer the connection sits on. */
+#define TE_LINE_MAX 1024u
+
+enum { TE_DONE = 0, TE_MORE, TE_BAD, TE_BIG };
+
+/* Decode a chunked request body (RFC 9112 7.1), in place over its own encoding: every chunk costs at least five
+   bytes of framing ("1\r\n" plus the data's own "\r\n"), so the decoded bytes always stay behind the cursor that
+   reads the encoding and no second buffer is needed. On TE_DONE the body is c->in.p[hlen .. hlen + c->te_out) and
+   the next request starts at hlen + c->te_in; on TE_MORE nothing is lost and the next call resumes where this one
+   stopped. c->in holds the whole request before it is dispatched, exactly as it does for Content-Length. */
+static int chunked_decode(Conn *c, size_t hlen) {
+    char *p = c->in.p + hlen; /* the encoding, and the decoded body written over its front */
+    size_t avail = c->in.n - hlen, limit = body_limit();
+    for (;;) {
+        const char *le = memmem(p + c->te_in, avail - c->te_in, "\r\n", 2);
+        if (!le) /* the line is still arriving - unless there is already more than a line and the CR ending it */
+            return avail - c->te_in > TE_LINE_MAX + 1 ? TE_BAD : TE_MORE;
+        size_t ll = (size_t)(le - (p + c->te_in)); /* the line, CRLF excluded */
+        if (ll > TE_LINE_MAX)
+            return TE_BAD;
+        /* a lone CR or LF is not a line end here, and a hop that takes it for one frames the same bytes
+           differently: refused, as it is in a header line */
+        if (memchr(p + c->te_in, '\r', ll) || memchr(p + c->te_in, '\n', ll))
+            return TE_BAD;
+        if (c->te_trailer) { /* trailer section: field lines we do not need, then an empty line ends the body */
+            c->te_in += ll + 2;
+            if (!ll)
+                return TE_DONE;
+            continue;
+        }
+        uint64_t size = 0;
+        size_t d = 0;
+        for (; d < ll; d++) {
+            int v = hex_val((unsigned char)p[c->te_in + d]);
+            if (v < 0)
+                break;
+            if (size > (UINT64_MAX - (uint64_t)v) / 16u) /* a size past what the protocol can even express */
+                return TE_BAD;
+            size = size * 16u + (uint64_t)v;
+        }
+        if (!d || (d < ll && p[c->te_in + d] != ';')) /* chunk-size, then a chunk-ext or the CRLF, nothing else */
+            return TE_BAD;
+        if (size > limit || c->te_out + (size_t)size > limit)
+            return TE_BIG;
+        size_t head = c->te_in + ll + 2; /* the chunk's data, or the trailer section after the last chunk */
+        if (!size) {
+            c->te_in = head;
+            c->te_trailer = 1;
+            continue;
+        }
+        if (avail - head < (size_t)size + 2)
+            return TE_MORE;
+        if (p[head + size] != '\r' || p[head + size + 1] != '\n')
+            return TE_BAD;
+        memmove(p + c->te_out, p + head, (size_t)size);
+        c->te_out += (size_t)size;
+        c->te_in = head + (size_t)size + 2;
+    }
+}
+
 static void conn_process_requests(Conn *c);
 
 /* handle complete requests in c->in, one at a time (a generation in flight blocks the next);
@@ -1720,6 +1818,8 @@ static void conn_process(Conn *c) {
 /* a framing error: answer, then close (the request boundary is unknown, so nothing after it is read) */
 static void conn_reject(Conn *c, int code, const char *msg) {
     c->in.n = 0;
+    c->te_in = c->te_out = 0;
+    c->te_trailer = 0;
     c->rd_eof = 1;
     send_err(c, code, msg, 0);
 }
@@ -1816,7 +1916,7 @@ static void conn_process_requests(Conn *c) {
                     keep_alive = 1;
             } else if (hdr_is(h, (size_t)(colon - h), "transfer-encoding")) {
                 n_te++;
-                if (!(vl == 7 && !strncasecmp(v, "chunked", 7)))
+                if (!is_chunked_only(v, vl))
                     chunked_only = 0;
             } else if (hdr_is(h, (size_t)(colon - h), "expect")) {
                 expect = has_token(v, vl, "100-continue");
@@ -1827,16 +1927,17 @@ static void conn_process_requests(Conn *c) {
             conn_reject(c, 400, "malformed header field");
             return;
         }
-        /* request framing must be unambiguous: one Content-Length, no Transfer-Encoding (and never both) */
+        /* request framing must be unambiguous: one Content-Length, or Transfer-Encoding: chunked alone (never both) */
         if (n_te && n_len) {
             conn_reject(c, 400, "both Transfer-Encoding and Content-Length");
             return;
         }
-        if (n_te) {
-            if (n_te == 1 && chunked_only)
-                conn_reject(c, 411, "chunked request bodies are not supported; send Content-Length");
-            else
-                conn_reject(c, 501, "unsupported Transfer-Encoding");
+        if (n_te && !(n_te == 1 && chunked_only)) {
+            conn_reject(c, 501, "unsupported Transfer-Encoding");
+            return;
+        }
+        if (n_te && http10) { /* chunked is HTTP/1.1 and later: through a 1.0 hop it is a smuggling primitive */
+            conn_reject(c, 400, "Transfer-Encoding is not allowed in an HTTP/1.0 request");
             return;
         }
         if (n_len > 1) {
@@ -1851,7 +1952,34 @@ static void conn_process_requests(Conn *c) {
             conn_reject(c, 413, "request body too large");
             return;
         }
-        if (c->in.n < hlen + clen) {
+        /* bytes of c->in the body occupies: for a chunked body, its encoding is longer than the body itself */
+        size_t raw = clen;
+        int more = c->in.n < hlen + clen;
+        if (n_te) {
+            switch (chunked_decode(c, hlen)) {
+            case TE_BAD:
+                conn_reject(c, 400, "malformed chunked request body");
+                return;
+            case TE_BIG:
+                conn_reject(c, 413, "request body too large");
+                return;
+            case TE_MORE:
+                /* the rest cannot arrive once the buffer is full, so say so rather than wait for a client
+                   that is already past any body we would accept */
+                if (c->in.n >= IN_CAP) {
+                    conn_reject(c, 413, "request body too large");
+                    return;
+                }
+                more = 1;
+                break;
+            default:
+                clen = c->te_out;
+                raw = c->te_in;
+                more = 0;
+                break;
+            }
+        }
+        if (more) {
             if (expect && !c->continue_sent) {
                 conn_send(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
                 c->continue_sent = 1;
@@ -1860,13 +1988,15 @@ static void conn_process_requests(Conn *c) {
             return;
         }
         c->continue_sent = 0;
+        c->te_in = c->te_out = 0;
+        c->te_trailer = 0;
         char *body = malloc(clen + 1);
         if (!body)
             abort();
         memcpy(body, s + hlen, clen);
         body[clen] = 0;
-        memmove(c->in.p, c->in.p + hlen + clen, c->in.n - hlen - clen);
-        c->in.n -= hlen + clen;
+        memmove(c->in.p, c->in.p + hlen + raw, c->in.n - hlen - raw);
+        c->in.n -= hlen + raw;
         if (!keep_alive)
             c->in.n = 0;
         c->ka = keep_alive;

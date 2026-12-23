@@ -6,7 +6,7 @@
 
 gfx1250 does not interlock VGPRs between the VALU and the memory pipes (verified on MI455X 12-17; the
 compiler inserts the waits: in 3,460 compiler-built gfx1250 kernels every adjacent VALU-write ->
-memory-read pair carries `s_wait_alu depctr_va_vdst(N)`). Two hazards:
+memory-read pair carries `s_wait_alu depctr_va_vdst(N)`). Three hazards:
 
   RAW  a VMEM/DS instruction reads a VGPR (address or data) that a VALU wrote, with fewer than
        `va_vdst` VALU instructions retired in between: needs `s_wait_alu depctr_va_vdst(k)`
@@ -14,6 +14,11 @@ memory-read pair carries `s_wait_alu depctr_va_vdst(N)`). Two hazards:
   WAR  a VALU overwrites a VGPR that an earlier VMEM/DS instruction reads, before that instruction
        has read its sources: needs `s_wait_alu depctr_vm_vsrc(0)` (0xff83), or a s_wait_*cnt that
        drains the memory instruction.
+  LOAD a VMEM/DS load writes a VGPR that an earlier VALU reads or writes, and that VALU can still be
+       queued: needs `s_wait_alu depctr_va_vdst(k)`, k = VALU instructions issued after it. Seen on
+       MI455X 12-22: with two waves a SIMD, a matrix instruction of a fragment ring read the data of the
+       next load (k_cb_attn_bf16kv_q16_ergo, wrong 16-dim blocks); every such load in compiler-built
+       kernels has the wait.
 
 VALU-written SGPRs (v_readfirstlane, v_cmp -> vcc) read by SALU are interlocked (the compiler emits
 no wait for them: 12,183 adjacent readfirstlane -> SALU reads in the same corpus), so they are not
@@ -35,7 +40,8 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from amdgpu import wrap_amdgpu_elf
 
-RAW_WINDOW = 15  # va_vdst is 4 bits: more than 15 VALU instructions later the write has retired
+RAW_WINDOW = 14  # va_vdst is 4 bits, 15 = no wait: 15 VALU instructions later the write has retired
+RD = 1 << 16  # key offset of the registers VALU instructions read
 WAR_WINDOW_MEM = 7  # vm_vsrc is 3 bits
 WAR_WINDOW_INS = 64  # stop looking for a WAR overwrite this many instructions after the memory op
 
@@ -150,6 +156,20 @@ def slots(ins):
     return set(), set()
 
 
+def valu_srcs(x):
+    """VGPRs a VALU instruction reads (both halves of a dual-issue pair)."""
+    full = x.op + " " + x.args
+    if "::" not in full:
+        return slots(x)[1]
+    out = set()
+    for half in full.split("::"):
+        p = half.strip().split(None, 1)
+        if len(p) == 2 and p[0].startswith("v_"):
+            for k, o in enumerate(split_ops(p[1])[1:4]):
+                out |= phys(vregs(o), (x.msb >> (2 * k)) & 3)
+    return out
+
+
 def disasm(path, objdump):
     raw = open(path, "rb").read()  # noqa: SIM115
     code = raw[256:]
@@ -177,6 +197,11 @@ def disasm(path, objdump):
                 t = int(tm.group(1), 16) if tm.group(1) else 0
         ins.append((Ins(off, op, args, msb), t))
     return ins
+
+
+def va_count(op):
+    """va_vdst counts of one VALU instruction: a scaled matrix instruction is two (scale load + matrix), as in compiler-built kernels."""
+    return 2 if op.startswith("v_wmma_scale") else 1
 
 
 def is_valu(op):
@@ -243,7 +268,7 @@ def analyze(ins):
             if i + 1 < n:
                 s.append(i + 1)
         succ.append(s)
-    # RAW dataflow: state = frozenset of (reg, age)
+    # RAW / LOAD dataflow: register -> VALU instructions since it was last written; register + RD -> since last read
     raw_in = [None] * n
     war_in = [None] * n
     raw_in[0] = {}
@@ -299,9 +324,10 @@ def analyze(ins):
         if op.startswith(MEM_PREFIX):
             src = mem_srcs(x)
             bad = [rs[r] for r in src if r in rs]
-            if bad:
-                k = min(bad)
-                fix_va = k
+            late = [rs[k] for r in slots(x)[0] for k in (r, r + RD) if k in rs]
+            if bad or late:
+                k = min(bad + late)
+                fix_va = (k, "RAW" if bad and min(bad) == k else "LOAD")
                 rs = {r: g for r, g in rs.items() if g < k}
             ws = {r: (v[0] + 1, v[1] + 1, v[2]) for r, v in ws.items()}
             ws = {r: v for r, v in ws.items() if v[1] <= WAR_WINDOW_MEM and v[0] <= WAR_WINDOW_INS}
@@ -314,7 +340,10 @@ def analyze(ins):
             if d & set(ws):
                 fix_vm = True
                 ws = {}
-            rs = {r: g + 1 for r, g in rs.items() if g + 1 <= RAW_WINDOW}
+            c = va_count(op)
+            rs = {r: g + c for r, g in rs.items() if g + c <= RAW_WINDOW}
+            for r in valu_srcs(x):
+                rs[r + RD] = 0
             for r in d:
                 rs[r] = 0
         ws = {r: (v[0] + 1, v[1], v[2]) for r, v in ws.items() if v[0] + 1 <= WAR_WINDOW_INS}
@@ -343,7 +372,7 @@ def analyze(ins):
             continue
         _, _, va, vm = step(i, raw_in[i], war_in[i], True)
         if va is not None:
-            out.append(("RAW", ins[i][0].off, va))
+            out.append((va[1], ins[i][0].off, va[0]))
         if vm:
             out.append(("WAR", ins[i][0].off, 0))
     return out
@@ -353,7 +382,7 @@ def check(ins):
     """-> list of hit dicts for (Ins, branch_target) pairs from disasm()."""
     out = []
     for kind, off, k in analyze(ins):
-        fix = f"s_wait_alu depctr_va_vdst({k})" if kind == "RAW" else "s_wait_alu depctr_vm_vsrc(0)"
+        fix = "s_wait_alu depctr_vm_vsrc(0)" if kind == "WAR" else f"s_wait_alu depctr_va_vdst({k})"
         x = next(x for x, _ in ins if x.off == off)
         out.append({"kind": kind, "off": off, "ins": f"{x.op} {x.args}", "k": k, "fix": f"{fix} before 0x{off:x}"})
     return out
@@ -373,8 +402,10 @@ def main():
         res[p] = h
         total += len(h)
         if a.summary:
-            raw = sum(1 for x in h if x["kind"] == "RAW")
-            print(f"{os.path.basename(p)}: RAW {raw} WAR {len(h) - raw}")
+            print(
+                f"{os.path.basename(p)}: "
+                + " ".join(f"{k} {sum(x['kind'] == k for x in h)}" for k in ("RAW", "WAR", "LOAD"))
+            )
         elif not a.json:
             for x in h:
                 print(f"{os.path.basename(p)} {x['kind']} 0x{x['off']:x}: {x['ins']}   fix: {x['fix']}")
