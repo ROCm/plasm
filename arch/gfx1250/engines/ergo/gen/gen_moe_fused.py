@@ -161,6 +161,9 @@ class Pass:
     def tdm(self, st, tag, poll=False):
         skip = f".{self.p}_xs{tag}{st}"
         lit(T0, BASE + st * STAGE)
+        if tag != "p":                                      # the last stage's loads have landed: their address registers are free
+            e("G1250_S_WAIT_XCNT 0", f"G1250_V_ADD_NC_U64_E32 8, R_IMM({SBK}), 8")
+        e(f"R4_V_ADD_NC_U32_E32 11, {T0}, 7")
         if MC:                                              # nobody in the cluster reads stage st any more
             e(f"R4_S_CMP_EQ_U32 {S_SH}, R_IMM(0)", f"R4_S_CBRANCH_SCC1 .{self.p}_cb{tag}{st}")
             cluster_signal()
@@ -190,8 +193,7 @@ class Pass:
             e(f"G1250_TENSOR_LOAD_TO_LDS {S_DX0}, {S_DX1}, TDM_FLAG_{THX}")
         add64(S_DX0 + 2, S_DX0 + 2, T1)
         e(f"R4_S_CMP_LT_U32 {S_WAVE}, {S_XSN}", f"R4_S_CBRANCH_SCC0 {skip}")
-        e(f"R4_V_ADD_NC_U32_E32 11, {T0}, 7", VA0, "G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 11, 8, S_NULL, 0", VM0,
-          f"G1250_V_ADD_NC_U64_E32 8, R_IMM({SBK}), 8", f"{skip}:")
+        e(VA0, "G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 11, 8, S_NULL, 0", f"{skip}:")
 
     def poll(self):
         """Wait until the flags of the task's rows (64 words a tile) hold the epoch."""
