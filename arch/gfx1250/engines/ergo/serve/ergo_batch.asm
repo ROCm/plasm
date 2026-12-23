@@ -384,6 +384,10 @@ default rel
 %define CK_DG_BASE              82  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %include "kernels/k_cb_moe_fused_m64_ergo.inc"
+%include "kernels/k_cb_moe_fused_m64_c4_ergo.inc"
+%if (MOE_FUSED_M64_KARG_SIZE != MOE_FUSED_M64_C4_KARG_SIZE) || (MOE_FUSED_M64_LDS != MOE_FUSED_M64_C4_LDS)
+    %error "the two fused expert GEMM images differ in kernarg or LDS size"
+%endif
 %define CK_QKV_FUSED            (CK_DG_BASE + CK_DG_N)  ; kernels/k_cb_qkv_fused_rNN_ergo (QKV GEMM + norm + RoPE + KV write),
 %define CK_QKV_FUSED_N          14                      ;   NN = ceil(M / 16) = 1..14
 %define CK_SWA_FUSED            (CK_QKV_FUSED + CK_QKV_FUSED_N) ; kernels/k_cb_attn_swa_fused_p4_ergo, _p6: one-dispatch SWA
@@ -410,7 +414,8 @@ default rel
 %define SH16_MIN_N              65              ; rows a GPU they are used for; the dense images are faster outside
 %define SH16_MAX_N              256
 %define CK_MOE_FUSED            (CK_SH16 + 2)           ; kernels/k_cb_moe_fused_m64_ergo (expert up + down in one dispatch, --moe-fused)
-%define CK_SCAT_SHADD           (CK_MOE_FUSED + 1)      ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
+%define CK_MOE_FUSED_C4         (CK_MOE_FUSED + 1)      ; the same in clusters of 4 that share weight reads (--moe-fused-c4)
+%define CK_SCAT_SHADD           (CK_MOE_FUSED_C4 + 1)   ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
 %define CK_ATTN_GL              (CK_SCAT_SHADD + 1)     ; kernels/k_cb_attn_gl_bf16_ergo: global layers' decode / verify tiles (--attn-gl)
 %define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
 %define CK_REQUIRED             (CK_ATTN_GL_MERGE + 1)  ; ids below: always loaded
@@ -554,6 +559,7 @@ extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
+extern kfd_mgpu_set_cluster
 extern kfd_mgpu_enqueue_sys
 extern kfd_mgpu_stamp_init
 extern kfd_mgpu_stamp_set_kernel
@@ -703,6 +709,7 @@ kn_sh16_u: db 'k_cb_sh16_up_ergo.bin',0
 kn_sh16_d: db 'k_cb_sh16_dn_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
 kn_moe_fused: db 'k_cb_moe_fused_m64_ergo.bin',0
+kn_moe_fused_c4: db 'k_cb_moe_fused_m64_c4_ergo.bin',0
 kn_lm_m96: db 'k_cb_lmhead_m96_ergo.bin',0
 kn_lm_dense: db 'ergo_dense_lmhead.bin',0
 align 8
@@ -737,7 +744,7 @@ cb_kname_tbl:
 %endrep
     dq kn_rb, kn_rb_s2
     dq kn_sh8_u, kn_sh8_d, kn_sh8_c, kn_sh16_u, kn_sh16_d
-    dq kn_moe_fused
+    dq kn_moe_fused, kn_moe_fused_c4
     dq kn_ssa
     dq kn_gl_a, kn_gl_m
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
@@ -842,6 +849,8 @@ ergo_moe_v3:        dd 1                ; 1: BM 64 tier through the agy v3 up/do
 global ergo_moe_fused
 ergo_moe_fused:     dd 0                ; > 0: steps of at least this many rows run the expert up and down GEMMs in 64-row tiles as one
                                         ;    dispatch (CK_MOE_FUSED); 0: never
+global ergo_moe_fused_c4
+ergo_moe_fused_c4:  dd 0                ; 1: that dispatch goes out in clusters of 4 workgroups that share weight reads (CK_MOE_FUSED_C4)
 cb_mf_now:          dd 0                ; this step takes that path
 global ergo_moe_df
 ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
@@ -3978,8 +3987,11 @@ cb_disp_moe_fused:
     mov     [r12 + 0x38], rdx
     mov     rdx, [rbp + CbGpuWs.meta]
     mov     [r12 + 0x40], rdx
-    add     r14d, (1 << MOE_FUSED_M64_TILES_LOG2) - 1   ; whole groups of tiles (and clusters of workgroups)
-    and     r14d, -(1 << MOE_FUSED_M64_TILES_LOG2)
+    cmp     dword [ergo_moe_fused_c4], 0
+    je      .plain_grid
+    add     r14d, MOE_FUSED_M64_C4_CLUSTER - 1          ; whole clusters: four tiles at a time
+    and     r14d, -MOE_FUSED_M64_C4_CLUSTER
+.plain_grid:
     imul    r14d, r14d, 48                  ; workgroups = tasks: 16 up + 32 down a tile
     mov     [r12 + 0x48], r14d
     mov     [r12 + 0x4C], r13d
@@ -3997,15 +4009,31 @@ cb_disp_moe_fused:
     mov     [r12 + 0x88], rdx
     mov     edi, ebx
     mov     esi, CK_MOE_FUSED
+    mov     ecx, CK_MOE_FUSED_C4
+    cmp     dword [ergo_moe_fused_c4], 0
+    cmovne  esi, ecx
     call    cb_get_kern
+    mov     r13, rax
+    mov     edi, 1
+    mov     ecx, MOE_FUSED_M64_C4_CLUSTER
+    cmp     dword [ergo_moe_fused_c4], 0
+    cmovne  edi, ecx
+    mov     esi, 1
+    mov     edx, 1
+    call    kfd_mgpu_set_cluster
+    mov     rax, r13
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, r14d
     shl     ecx, 7
     mov     edi, ebx
-    mov     r8d, MOE_FUSED_M64_BLOCK_X | (MOE_FUSED_M64_CLUSTER << 16)     ; cluster size 1: plain dispatch
+    mov     r8d, MOE_FUSED_M64_BLOCK_X
     mov     r9d, MOE_FUSED_M64_LDS
     call    kfd_mgpu_enqueue
+    mov     edi, 1                          ; later dispatches are plain again
+    mov     esi, 1
+    mov     edx, 1
+    call    kfd_mgpu_set_cluster
     add     rsp, 8
     pop     r15
     pop     r14

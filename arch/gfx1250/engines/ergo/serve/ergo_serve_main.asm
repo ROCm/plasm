@@ -55,7 +55,7 @@ extern g_dsp_attn2
 extern ergo_blend_f32
 extern ergo_pf_overlap
 extern ergo_pf_split_cap
-extern ergo_moe_v3, ergo_moe_df, ergo_moe_fused
+extern ergo_moe_v3, ergo_moe_df, ergo_moe_fused, ergo_moe_fused_c4
 extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
@@ -193,6 +193,7 @@ s_swaf:         db '--swa-fused',0
 s_swaw:         db '--swa-wave',0
 s_qkvt:         db '--qkv-tiles',0
 s_moe_fused:    db '--moe-fused',0
+s_moe_fused_c4: db '--moe-fused-c4',0
 align 8
 int_flag_tbl:
     dq s_fast_radix, sched_fast_radix   ; 1: radix appends resume at the request's tail node, 0: walk from the root
@@ -230,6 +231,7 @@ int_flag_tbl:
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
     dq s_moe_df,     ergo_moe_df        ; 1: expert down GEMM without a barrier behind the up GEMM (per-tile flags), 0: with one
     dq s_moe_fused,  ergo_moe_fused     ; steps of at least this many rows run the expert up and down GEMMs as one dispatch (0 = off)
+    dq s_moe_fused_c4, ergo_moe_fused_c4 ; 1: with --moe-fused, workgroups in clusters of 4 that share weight reads
     dq s_dsp_attn2,  g_dsp_attn2        ; 1: drafter attention by one-wave splits (k_dsp_attn_bf16), 0: k_dsp_gqa_splitkv
     dq s_ar_push_a,  ergo_ar_push_attn  ; steps of up to this many rows: o_proj pushes its partials to all GPUs (0 = off)
     dq s_ar_push_s,  ergo_ar_push_sh    ; ... the shared expert's down projection does (small steps, 0 = off)
