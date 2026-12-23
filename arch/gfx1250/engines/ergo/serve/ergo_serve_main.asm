@@ -211,7 +211,7 @@ int_flag_tbl:
     dq s_sm_ov,      ergo_sm_ov         ; 1: small steps overlap the shared expert with the router
     dq s_ar_tail,    ergo_ar_tail       ; 1: all-reduce, residual blend and norms in one kernel, 0: separate kernels
     dq s_sh_q2,      ergo_sh_q2         ; 1: token-parallel steps run the shared expert on a second AQL queue, beside the experts
-    dq s_sh8,        ergo_sh8           ; 1: token-parallel steps compute the shared expert in MXFP8 (weights converted at start)
+    dq s_sh8,        ergo_sh8           ; shared expert of token-parallel steps: 1: MXFP8 (weights converted at start), 2: BF16, faster images at 65 - 256 rows a GPU
     dq s_router_fused, ergo_router_fused ; 1: small steps (<= 224 rows) run router GEMM, top-8 and expert buckets as one dispatch
     dq s_router_big, ergo_router_big    ; larger steps of up to this many rows (at most 2,048; 0 = off) do so too, with 64-row router tiles
     dq s_scat_shadd, ergo_scat_shadd    ; steps of up to this many rows with the shared expert on the second queue (0 = off): one kernel scatters and adds it

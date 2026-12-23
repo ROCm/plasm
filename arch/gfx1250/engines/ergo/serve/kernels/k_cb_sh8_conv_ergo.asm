@@ -2,8 +2,11 @@
 ; SPDX-License-Identifier: MIT
 ; k_cb_sh8_conv_ergo.asm: shared expert in MXFP8. Generated: python3 gen/gen_sh8.py conv <this file> (contract and method: see there).
 bits 64
+; instructions fetched before a wave starts, in 128 bytes: the whole code (at most 255)
+%define INST_PREF (((code_end - code_start + 127) / 128 > 255 ? 255 : (code_end - code_start + 127) / 128) << 4)
 %include "gfx1250_ext.inc"
-    G1250_KERNEL_DESC_FULL 0, 0, 24, 0xc00f0007, 0x00000384, 0x00000520, 0x0408, 0x0000
+    G1250_KERNEL_DESC_FULL 0, 0, 24, 0xc00f0007, 0x00000384, INST_PREF, 0x0408, 0x0000
+code_start:
     R4_S_LOAD_B128 4, 0, 0                       ; s[4:5] codes, s[6:7] scales
     R4_S_LOAD_B64 14, 0, 16                      ; s[14:15] source
     R4_S_MOV_B32 2, S_TTMP9                      ; n16
@@ -264,4 +267,5 @@ bits 64
     R4_S_CMP_LT_U32 16, R_IMM(64)
     R4_S_CBRANCH_SCC1 .k
     R4_S_ENDPGM
+code_end:
     times 4096 dd 0xBF800000
