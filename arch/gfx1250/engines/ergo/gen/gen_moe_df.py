@@ -114,10 +114,24 @@ def device_stores(lines):
             n += 1
         elif re.search(r"GLOBAL_STORE_B\d+", c):
             assert len(c.split(",")) in (4, 5), c
-            lines[i] = c + (", M_SCOPE_DEV" if len(c.split(",")) == 4 else ", 0, M_SCOPE_DEV")
+            lines[i] = c + (", " if len(c.split(",")) == 4 else "|") + "M_SCOPE_DEV"      # 5th operand: flags
             n += 1
     assert n
     return n
+
+
+def late_step(lines):
+    """Hand images: step the address of the async scale loads before the next load (after s_wait_asynccnt 0), not right behind the
+    load before it, where the load may still be in translation (tools/gluon2plasm/xcnt_fix.py)."""
+    at = [i for i, x in enumerate(lines) if "LOAD_ASYNC_TO_LDS" in code(x)]
+    assert len(at) == 3                                     # before the loop, one a stage
+    for n, i in reversed(list(enumerate(at))):
+        wait, step = lines[i + 1:i + 3]
+        assert "S_WAIT_ALU 0xff83" in code(wait) and code(step).split() == ["G1250_V_ADD_NC_U64_E32", "8,", "R_IMM(8),", "8"]
+        assert "V_ADD_NC_U32_E32 11," in code(lines[i - 2]) and "S_WAIT_ALU 0x0f9f" in code(lines[i - 1])
+        del lines[i + 1:i + 3]
+        if n:
+            lines[i - 2:i - 1] = [wait, lines[i - 2], step]
 
 
 def make(src, name, vreg, perm):
@@ -141,6 +155,8 @@ def make(src, name, vreg, perm):
         assert hits
         for i in hits:
             lines[i] = lines[i].replace("S_TTMP(9)", "100", 1)
+    if hand:
+        late_step(lines)
     n = device_stores(lines) if up else 0
     mode = "HWREG(26, 2, 1)" if hand else "HWREG(26, 0, 2)"
     i = next(i for i, x in enumerate(lines) if mode in code(x))
