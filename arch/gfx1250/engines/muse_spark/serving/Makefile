@@ -108,6 +108,11 @@ CB_BINS   := \
 	$(BUILD)/k_cb_lamp_ag_attn_tail_bf16.bin \
 	$(BUILD)/k_cb_lamp_ag_preexp_norm_q4.bin \
 	$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16.bin \
+	$(BUILD)/k_cb_lamp_gate_tables_bf16.bin \
+	$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_ac.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_ac.bin \
+	$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_pf_ac.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.bin \
 	$(BUILD)/k_cb_moe_gu_mxfp4_persist.bin \
 	$(BUILD)/k_cb_moe_dn_mxfp4_persist.bin \
 	$(BUILD)/k_cb_moe_gather_persist.bin \
@@ -662,4 +667,24 @@ $(BUILD)/k_cb_moe_bucket_fast_gf.bin: kernels/k_cb_moe_bucket_fast.asm | $(BUILD
 
 $(BUILD)/k_cb_lamp_ag_preexp_norm_q4_gf.bin: kernels/k_cb_lamp_ag_preexp_norm_q4.asm kernels/lamp_dbg.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DGFOLD $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_gate_tables_bf16.bin: kernels/k_cb_lamp_gate_tables_bf16.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_ac.bin: kernels/k_cb_lamp_ag_attn_tail_bf16_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_ac.bin: kernels/k_cb_lamp_ag_postffn_tail_bf16_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_pf_ac.bin: kernels/k_cb_lamp_ag_attn_tail_bf16_pf_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.bin: kernels/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@

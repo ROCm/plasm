@@ -47,6 +47,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/lamp_dbg.inc"
 
 %ifdef GFOLD
 %define KA_SIZE 128
