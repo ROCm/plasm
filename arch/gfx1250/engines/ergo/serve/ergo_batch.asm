@@ -410,7 +410,7 @@ default rel
 %define SH8_SCALES_B            (8192 * 256)
 %define SH8_CNT_B               (32 * 1024)     ; arrival counters of up, then of down
 %define CK_SH16                 (CK_SH8 + 3)    ; kernels/k_cb_sh16_up_ergo, _dn: the same method in BF16
-%define SH16_LDS                276480
+%define SH16_LDS                221184          ; with 768 VGPRs: fits a CU beside an expert workgroup (k_cb_sh8_* do not)
 %define SH16_MIN_N              65              ; rows a GPU they are used for; the dense images are faster outside
 %define SH16_MAX_N              256
 %define CK_MOE_FUSED            (CK_SH16 + 2)           ; kernels/k_cb_moe_fused_m64_ergo (expert up + down in one dispatch, --moe-fused)

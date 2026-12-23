@@ -2,16 +2,19 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Test and timing of the MXFP8 shared expert (gen/gen_sh8.py) against numpy and the BF16 images it replaces.
+"""Test and timing of the --sh8 kernels (gen/gen_sh8.py): the token-parallel shared expert in MXFP8 (k_cb_sh8_*, --sh8 1) and in
+BF16 (k_cb_sh16_*, --sh8 2), against numpy and the dense BF16 images they replace.
 
   python3 tests/sh8_test.py check [--n 1,64,250] [--model DIR --layers 1,30,63]
   python3 tests/sh8_test.py time  [--n 64,128,250,256,511] [--iters 40]
 
-check: the converted weights (codes and scales) are numpy's, bit for bit; up (codes and scales, decoded) and down against
-float64 products of the same MXFP8 operands; nothing written past row n; the same bits on every run; and the error of
-up + down against float64 with the BF16 weights (SQNR in dB), beside that of the current BF16 images.
+check: the converted weights (codes and scales) are numpy's, bit for bit; every value of up and down is the rounded float64 product
+of the same operands, with sums allowed to be off by a small part of the sum of |terms|: 2^-14 in MXFP8 (its WMMA rounds down, up
+to 2^-15 seen; the routed experts use the same instruction), 2^-20 in BF16 (up to 2^-25 seen); scales are numpy's up to that
+error; nothing written past row n; the same bits on every run; and the error of up + down against float64 with the BF16 weights
+(SQNR in dB), beside that of the dense images.
 Weights are random, or with --model the shared experts of the given layers. Inputs are Gaussian rows with RMS 1.
-time: up then down back to back, --nw weight pairs in turn (more than the MALL holds), current images against new ones.
+time: up then down back to back, --nw weight pairs in turn (more than the MALL holds), dense images against new ones.
 
 One GPU. --prefix is put before the krun command (GPU selection, locks). Exit status 1 on a mismatch.
 """
@@ -29,13 +32,12 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 ap = argparse.ArgumentParser()
 ap.add_argument("mode", choices=("check", "time"))
-ap.add_argument("--n", default="1,15,64,65,128,250,256,257,511")
+ap.add_argument("--n", default="1,15,64,65,128,250,256,257,511,512,513,1024")
 ap.add_argument("--model")
 ap.add_argument("--layers", default="1")
 ap.add_argument("--runs", type=int, default=3)
 ap.add_argument("--warm", type=int, default=3)
 ap.add_argument("--iters", type=int, default=40)
-ap.add_argument("--bf16", action="store_true", help="also the BF16 images of the same method (k_cb_sh16_*, not in the build)")
 ap.add_argument("--nw", type=int, default=4)
 ap.add_argument("--build", default=str(HERE.parent / "build"))
 ap.add_argument("--krun", default=str(HERE.parent.parent / "tep4/build/krun"))
@@ -117,7 +119,7 @@ def sh8(k, n, y, ys, x, xs, w, ws):
 
 
 def sh16(k, n, y, x, w):
-    return head(f"k_cb_sh16_{k}_ergo", 128, -(-n // 256) * 256, 276480, 72) + [
+    return head(f"k_cb_sh16_{k}_ergo", 128, -(-n // 256) * 256, 221184, 72) + [
         f"arg 0 ptr {y}", "arg 8 null", f"arg 16 ptr {x}", "arg 24 null", f"arg 32 ptr {w}", "arg 40 null", "arg 48 ptr part",
         f"arg 56 ptr cnt{k}", f"arg 64 u32 {n}"]
 
@@ -155,6 +157,27 @@ def sqnr(got, ref):
     return 10 * np.log10((ref ** 2).sum() / ((got - ref) ** 2).sum())
 
 
+TOL = {8: 2.0 ** -14, 16: 2.0 ** -20}
+
+
+def excess(got, ulp, y, sa, sq):
+    """largest error of the exact sums y beyond half an output step, as a share of the sums of |terms| sa; sq: got = relu(y)^2"""
+    lo, hi = got - ulp / 2, got + ulp / 2
+    if sq:
+        lo, hi, y = np.sqrt(np.maximum(lo, 0)), np.sqrt(np.maximum(hi, 0)), np.maximum(y, 0)
+    return (np.maximum(lo - y, y - hi) / sa).max()
+
+
+def ulp16(v):
+    """step of bf16 values"""
+    return 2.0 ** (np.floor(np.log2(np.maximum(np.abs(v), 2.0 ** -126))) - 7)
+
+
+def blockscale(m):
+    u = (m * (1 / 448)).astype(np.float32).view(np.uint32)
+    return np.maximum((u >> 23) + ((u & 0x7FFFFF) != 0), 1)
+
+
 def check(layer):
     rng = np.random.default_rng(7 + layer)
     if a.model:
@@ -174,15 +197,14 @@ def check(layer):
         L += quant(n) + ["run"]
         for r in range(a.runs):
             t = f"{i}_{r}"
-            L += [f"buf h{t} {NMAX * H} fill 0xEE", f"buf hs{t} {NMAX * 256} fill 0xEE", f"buf y{t} {NMAX * H * 2} fill 0xEE"]
+            L += [f"buf h{t} {NMAX * H} fill 0xEE", f"buf hs{t} {NMAX * 256} fill 0xEE"]
+            L += [f"buf {b}{t} {NMAX * H * 2} fill 0xEE" for b in "ypq"]
             L += sh8("up", n, f"h{t}", f"hs{t}", "xq", "xs", "cu", "su") + ["run"]
             L += sh8("dn", n, f"y{t}", None, f"h{t}", f"hs{t}", "cd", "sd") + ["run"]
-            L += [f"dump {b}{t} {wd}/{b}{t}.bin" for b in ("h", "hs", "y")]
+            L += sh16("up", n, f"p{t}", "x", "wu") + ["run"] + sh16("dn", n, f"q{t}", f"p{t}", "wd") + ["run"]
+            L += [f"dump {b}{t} {wd}/{b}{t}.bin" for b in ("h", "hs", "y", "p", "q")]
         L += [f"buf m{i} {NMAX * H * 2} zero", f"buf z{i} {NMAX * H * 2} zero"]
         L += cur("up", n, f"m{i}", "x", "wu") + ["run"] + cur("dn", n, f"z{i}", f"m{i}", "wd") + ["run", f"dump z{i} {wd}/z{i}.bin"]
-        if a.bf16:
-            L += [f"buf p{i} {NMAX * H * 2} zero", f"buf q{i} {NMAX * H * 2} zero"] + sh16("up", n, f"p{i}", "x", "wu") + ["run"]
-            L += sh16("dn", n, f"q{i}", f"p{i}", "wd") + ["run", f"dump m{i} {wd}/m{i}.bin", f"dump p{i} {wd}/p{i}.bin", f"dump q{i} {wd}/q{i}.bin"]
     krun(L, "check")
     bad = 0
     wq = {}
@@ -196,42 +218,39 @@ def check(layer):
         bad += bool(dc or ds)
         print(f"layer {layer} conv {k}: {dc} codes, {ds} scales differ; weight SQNR {sqnr(wq[k], dec(w).astype(np.float64)):.1f} dB")
     fu, fd = dec(wu).astype(np.float64), dec(wd_).astype(np.float64)
-    xq = unmx(*mx(dec(x))).astype(np.float64)
-    hx = np.maximum(xq @ wq["u"].T, 0) ** 2                  # exact up of the MXFP8 operands
-    yx = np.maximum(dec(x).astype(np.float64) @ fu.T, 0) ** 2 @ fd.T
+    xf, xq = dec(x).astype(np.float64), unmx(*mx(dec(x))).astype(np.float64)
+    u8, a8 = xq @ wq["u"].T, np.abs(xq) @ np.abs(wq["u"]).T
+    u16, a16 = xf @ fu.T, np.abs(xf) @ np.abs(fu).T
+    yx = np.maximum(u16, 0) ** 2 @ fd.T
     for i, n in enumerate(Ns):
         e = []
-        g = {b: [np.fromfile(wd / f"{b}{i}_{r}.bin", np.uint16 if b == "y" else np.uint8) for r in range(a.runs)] for b in ("h", "hs", "y")}
+        g = {b: [np.fromfile(wd / f"{b}{i}_{r}.bin", np.uint16 if b in "ypq" else np.uint8) for r in range(a.runs)]
+             for b in ("h", "hs", "y", "p", "q")}
         for b, v in g.items():
             if any((v[0] != o).any() for o in v[1:]):
                 e.append(f"{b}: runs differ")
-            if (v[0][n * (256 if b == "hs" else H):] != (0xEEEE if b == "y" else 0xEE)).any():
+            if (v[0][n * (256 if b == "hs" else H):] != (0xEEEE if b in "ypq" else 0xEE)).any():
                 e.append(f"{b}: written past row {n}")
         h, hs = g["h"][0].reshape(NMAX, H)[:n], g["hs"][0].reshape(NMAX, 256)[:n]
-        rc, rs = mx(hx[:n].astype(np.float32))
+        y, p, q = (dec(g[b][0].reshape(NMAX, H)[:n]).astype(np.float64) for b in "ypq")
         hv = unmx(h, hs).astype(np.float64)
-        step = np.repeat(np.ldexp(1.0, rs.astype(np.int32) - 127), 32, -1) * np.maximum(2.0 ** np.floor(np.log2(
-            np.maximum(dec8(rc & 127), 2.0 ** -6))) / 8, 2.0 ** -9)
-        off = np.abs(hv - hx[:n]) / step
-        flips = int((h != rc).sum())
-        if off.max() > 1.02:
-            e.append(f"up: {off.max():.2f} code steps off")
-        y = dec(g["y"][0].reshape(NMAX, H)[:n]).astype(np.float64)
-        yr = hv @ wq["d"].T
-        d = np.abs(y - yr).max() / np.abs(yr).max()
-        if not d < 3e-3:
-            e.append("down")
+        step = 2.0 ** (np.floor(np.log2(np.maximum(dec8(h & 127), 2.0 ** -6))) - 3)
+        step = np.repeat(np.ldexp(1.0, hs.astype(np.int32) - 127), 32, -1) * step
+        top = np.sqrt((np.maximum(u8[:n], 0) ** 2).reshape(n, 256, 32).max(-1))
+        t8 = a8[:n].reshape(n, 256, 32).max(-1) * TOL[8]
+        if (hs < blockscale(np.maximum(top - t8, 0) ** 2)).any() or (hs > blockscale((top + t8) ** 2)).any():
+            e.append("up: scales")
+        x4 = {"MXFP8 up": excess(hv, step, u8[:n], a8[:n], True),
+              "down": excess(y, ulp16(y), hv @ wq["d"].T, np.abs(hv) @ np.abs(wq["d"]).T, False),
+              "BF16 up": excess(p, ulp16(p), u16[:n], a16[:n], True),
+              "down ": excess(q, ulp16(q), p @ fd.T, np.abs(p) @ np.abs(fd).T, False)}
+        e += [k for k, v in x4.items() if not v <= TOL[16 if k in ("BF16 up", "down ") else 8]]
         z = dec(np.fromfile(wd / f"z{i}.bin", np.uint16).reshape(NMAX, H)[:n]).astype(np.float64)
         bad += bool(e)
-        print(f"layer {layer} n {n}: {'; '.join(e) or 'ok'}; up max {off.max():.3f} steps, {flips} codes and {int((hs != rs).sum())} scales "
-              f"off numpy's; down max err {d:.1e} of max; SQNR up + down {sqnr(y, yx[:n]):.1f} dB (BF16 images {sqnr(z, yx[:n]):.1f})")
-        if a.bf16:
-            g = {b: dec(np.fromfile(wd / f"{b}{i}.bin", np.uint16).reshape(NMAX, H)).astype(np.float64) for b in "mpq"}
-            du, dd = np.abs(g["p"] - g["m"]).max() / g["m"].max(), np.abs(g["q"][:n] - z).max() / np.abs(z).max()
-            ok = du < 5e-3 and dd < 5e-3 and not g["q"][n:].any()
-            bad += not ok
-            print(f"   BF16 of the same method: {'ok' if ok else 'WRONG'}; max difference from the current images {du:.1e} (up), {dd:.1e} "
-                  f"(up + down) of max; SQNR {sqnr(g['q'][:n], yx[:n]):.1f} dB")
+        print(f"layer {layer} n {n}: {'WRONG: ' + '; '.join(e) if e else 'ok'}; sums off by 2^ "
+              + ", ".join(f"{k.strip()} {np.log2(max(v, 2.0 ** -40)):.1f}" for k, v in x4.items())
+              + f"; SQNR up + down: MXFP8 {sqnr(y, yx[:n]):.1f} dB, BF16 {sqnr(q, yx[:n]):.1f}, "
+              + f"dense images {sqnr(z, yx[:n]):.1f}", flush=True)
     return bad
 
 
@@ -247,7 +266,7 @@ def timing():
         nw = [(sh8("up", n, "m", "ms", "xq", "xs", f"cu{i}", f"su{i}"), sh8("dn", n, "y", None, "m", "ms", f"cd{i}", f"sd{i}"))
               for i in range(a.nw)]
         nb = [(sh16("up", n, "m", "x", f"wu{i}"), sh16("dn", n, "y", "m", f"wd{i}")) for i in range(a.nw)]
-        for what, seq in (("current", cu), ("new", nw)) + ((("bf16 new", nb),) if a.bf16 else ()):
+        for what, seq in (("dense", cu), ("sh8 1", nw), ("sh8 2", nb)):
             for part, idx in (("up", (0,)), ("down", (1,)), ("up + down", (0, 1))):
                 L.append("stage clear")
                 for p in seq:
