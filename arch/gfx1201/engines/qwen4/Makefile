@@ -240,6 +240,19 @@ verify-host: $(HOST_OBJS)
 	python3 $(ROOT)/toolchain/verify/x86_call_clobber.py $(HOST_OBJS)
 verify: verify-host
 
+# verify covers the PF_C of this build. verify-pf-c assembles and links the three engines at the other chunk
+# sizes prefill_qwen4.inc accepts, each in its own directory under $(BUILD): a build directory holds the
+# pf_abi.inc of one PF_C.
+ifeq ($(PF),1)
+VERIFY_PF_C := $(patsubst %,verify-pf-c-%,$(filter-out $(PF_C),128 256 512))
+endif
+.PHONY: verify-pf-c $(VERIFY_PF_C)
+
+verify-pf-c: $(VERIFY_PF_C)
+
+$(VERIFY_PF_C): verify-pf-c-%:
+	$(MAKE) BUILD=$(BUILD)/pf_c$* PF_C=$* all cb serve
+
 run: $(BUILD)/qwen4_kfd
 	./$(BUILD)/qwen4_kfd
 
