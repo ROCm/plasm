@@ -62,6 +62,7 @@ V_QSC = 416
 V_M = [417, 418]
 V_L = [419, 420]
 SCR = [424, 428]                # 4 scratch a block; SCR+2 holds -m during the softmax
+V_AD = [(421, 422), (423, 0)]   # (LDS address, offset) of a part's two async loads; v0 is free after the prologue
 V_QTMP = 128                    # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
 VGPRS = 432
 
@@ -288,10 +289,14 @@ def emit_clamp(sreg, t_expr, tag):
     label(f".cl_{tag}")
 
 
-def emit_part(st, val, sreg):
-    """4 pages of keys (val = 0) or values (1) of the pages in sreg, and their scales, into stage st"""
+def emit_part(st, val, sreg, ad=None):
+    """4 pages of keys (val = 0) or values (1) of the pages in sreg, and their scales, into stage st. An async load's address
+    registers may change only after s_wait_xcnt (tools/gluon2plasm/xcnt_fix.py), here a part later; the prologue passes its own (ad)"""
     if "notdm" in ABL:
         return
+    if ad is None:
+        e("    G1250_S_WAIT_XCNT 0")
+        ad = V_AD
     base, off = (S_VBP, OFF_V) if val else (S_KBP, OFF_K)
     for k in range(NPG):
         e(f"    R4_S_LSHL_B32 {S_T0}, {sreg + k}, R_IMM(12)")
@@ -307,12 +312,15 @@ def emit_part(st, val, sreg):
         e(f"    R4_V_MOV_B32_E32 12, {sreg + i}")
         e(f"    R4_V_CNDMASK_B32_E32 12, {sreg + i + 1}, 12")
         e("    R4_V_LSHLREV_B32_E32 12, R_IMM(7), 12")
-        e("    R4_V_OR_B32_E32  12, R_VSRC(12), 14")
+        a_lds, a_off = ad[i // 2]
+        vop2("R4_V_OR_B32_E32", a_off, 12, 14)
         e(f"    R4_S_MOV_B32_LIT {S_T0}, {st * STAGE + soff + i * 64}")
-        e(f"    R4_V_ADD_NC_U32_E32 11, {S_T0}, 7")
+        vop2_s("R4_V_ADD_NC_U32_E32", a_lds, S_T0, V_ASYNC)
         e(WAIT_VA_VDST0)
-        e(f"    G1250_ENC_VGLOBAL 0x60, 11, 12, 0, {sbase}, 0, 0")
+        need(a_lds, a_off)
+        e(f"    G1250_ENC_VGLOBAL 0x60, {lo(a_lds)}, {lo(a_off)}, 0, {sbase}, 0, 0")
         e(WAIT_VM_VSRC0)
+        mode0()
 
 
 TC, AC = (0, 0) if "notdm" in ABL else (NPG, NPG // 2)     # tensor / async ops of a part
@@ -832,14 +840,15 @@ e("    R4_V_ADD_NC_U32_E32 7, R_VSRC(7), 11")
 
 e("    R4_S_WAIT_KMCNT 0")
 emit_clamp(S_ID, t_plus(0), "p0")
-emit_part(0, 0, S_ID)
-emit_part(0, 1, S_ID)
+PRO_AD = [[(V_B[0] + 4 * n + 2 * i, V_B[0] + 4 * n + 2 * i + 1) for i in range(2)] for n in range(3)]   # V_B: not in use yet
+emit_part(0, 0, S_ID, PRO_AD[0])
+emit_part(0, 1, S_ID, PRO_AD[1])
 e(f"    R4_S_CMP_LT_U32 R_IMM(1), {S_NITER}")
 br("R4_S_CBRANCH_SCC0 .pro_one")
 emit_clamp(S_ID2, t_plus(128), "p1")
 for k in range(NPG):
     e(f"    R4_S_MOV_B32 {S_ID + k}, {S_ID2 + k}")
-emit_part(1, 0, S_ID)
+emit_part(1, 0, S_ID, PRO_AD[2])
 label(".pro_one")
 
 # Q: rows S_WAVE*32 + 16 b + (l & 15); f32 [M, 16, 128] -> bf16 fragments
@@ -881,6 +890,7 @@ for b in range(2):
 for r in range(V_QTMP, V_QTMP + 64):
     vmov_s(r, "R_IMM(0)")
 
+e("    G1250_S_WAIT_XCNT 0")                            # the first tile fills V_B, which held PRO_AD
 e(f"    R4_S_MOV_B32 {S_IT}, R_IMM(0)")
 e(f"    R4_S_MOV_B32 {S_TCUR}, {S_A0}")
 # main loop, tile t in stage t % 2. Issue order of the parts: K0 V0 K1 | V1 K2 | V2 K3 | ..
