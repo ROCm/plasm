@@ -690,6 +690,9 @@ G1250_KERNEL_DESC_FULL 128, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x00000300, 0x04
 %endif
     ROW_TAIL
     WAIT_VM_VSRC
+%ifdef AR_NORM
+    R4_S_BARRIER                                    ; one LDS slot only: every wave has read it before the next row's sums
+%endif
     NEXT_ROW             .c_row
 %endif
 
