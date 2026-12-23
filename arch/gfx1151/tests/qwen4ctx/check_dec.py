@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """check_dec.py [--plant] <dump> - check a gpu_test_dec dump.
 
 1. Identity: every output of the native kernel (n_*) EQUALS the translated Plasm kernel's (t_*) byte for byte,
@@ -12,8 +15,8 @@
      case (Q8_1 off, f32 off) keep the sentinel.
    router: float64 softmax; the 8 picks are distinct, each pick's probability is >= every unpicked one (up to
      f32 rounding), the weights equal p_k / sum(p) within 1e-5 relative; dedup tables exactly equal the
-     first-appearance deduplication of the picked ids (mask bit tok, slot nibble slot << 4*tok, unused entries
-     0xFFFFFFFF / 0 / 0, entries 48.. untouched).
+     unique picked ids in ascending order (mask bit tok, slot nibble slot << 4*tok, unused entries through 63
+     0xFFFFFFFF / 0 / 0, guard words untouched).
 --plant corrupts one native output value in memory and must FAIL (the identity check catches it).
 --plant-all runs every plant of the dump's case, each on a fresh copy, and exits 0 only if each is caught by the
 check it targets (verdict line "DEC PLANTS CAUGHT k/n <case>", exit 0). Besides the identity plant, every plant
@@ -32,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import qsa_dump
 
 SENT32 = 0xA5A5A5A5
+DEDUP_ENTRIES = 64
 
 
 def check_router(d, plant):
@@ -73,24 +77,21 @@ def check_router(d, plant):
         errs.append("ids written past n_tok*8")
     uid, umk, usl = (qsa_dump.u32s(d["n_" + k]) for k in ("uid", "umask", "uslot"))
     if dedup:
-        ru, rm, rs = [], [], []
-        for i in range(n_tok * 8):
-            e = ids[i]
-            if e not in ru:
-                ru.append(e)
-                rm.append(0)
-                rs.append(0)
+        picks = ids[: n_tok * 8]
+        ru = sorted(set(picks))
+        rm, rs = [0] * len(ru), [0] * len(ru)
+        for i, e in enumerate(picks):
             j = ru.index(e)
             rm[j] |= 1 << (i >> 3)
             rs[j] |= (i & 7) << (4 * (i >> 3))
         n = len(ru)
-        ru += [0xFFFFFFFF] * (48 - n)
-        rm += [0] * (48 - n)
-        rs += [0] * (48 - n)
-        if uid[:48] != ru or umk[:48] != rm or usl[:48] != rs:
+        ru += [0xFFFFFFFF] * (DEDUP_ENTRIES - n)
+        rm += [0] * (DEDUP_ENTRIES - n)
+        rs += [0] * (DEDUP_ENTRIES - n)
+        if uid[:DEDUP_ENTRIES] != ru or umk[:DEDUP_ENTRIES] != rm or usl[:DEDUP_ENTRIES] != rs:
             errs.append(f"dedup tables differ from the reference ({n} unique)")
-        if any(v != SENT32 for v in uid[48:] + umk[48:] + usl[48:]):
-            errs.append("dedup wrote past entry 47")
+        if any(v != SENT32 for table in (uid, umk, usl) for v in table[DEDUP_ENTRIES:]):
+            errs.append("dedup wrote past entry 63")
     elif any(v != SENT32 for v in uid + umk + usl):
         errs.append("dedup tables written with dedup off")
     return errs, f"router n_tok {n_tok} mode {mode} dedup {dedup}"
@@ -275,6 +276,8 @@ def plants(d):
         out.append(("ids sentinel", _word0("ids", 8 * n_tok), "ids written past"))
         if dedup:
             out.append(("dedup", lambda d: _both(d, "uid", lambda b: b.__setitem__(0, b[0] ^ 1)), "dedup tables differ"))
+            out.append(("dedup padding", _word0("uid", DEDUP_ENTRIES - 1), "dedup tables differ"))
+            out.append(("dedup overrun", _word0("uid", DEDUP_ENTRIES), "dedup wrote past"))
         else:
             out.append(("dedup sentinel", _word0("uid", 0), "dedup tables written"))
         return out

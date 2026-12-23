@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 // arch/gfx1151/engines/qwen4ctx/dec_router_dedup.s - decode MoE router for n_tok tokens (softmax, top-8,
 // renormalize) and, optionally, the expert deduplication of all n_tok * 8 picks, in ONE dispatch.
 //
@@ -11,11 +14,11 @@
 // 32 are the in-lane pairs (j, j+4), (j, j+2), (0, 1); s = 16 .. 1 are the xor-16/8/4/2/1 lane partners
 // (lane l < s meets lane l + s), and the result is lane 0's. The argmax keeps its own entry unless the
 // partner is strictly greater, as the original, so ties resolve identically. The deduplication gives the
-// same tables as k_moe_dedup_b6: unique experts in order of first appearance over i = tok*8 + slot, mask
-// bit tok, slot nibble (slot << 4*tok), entries count..47 = (0xFFFFFFFF, 0, 0).
+// same tables as k_moe_dedup_b6: unique experts in ascending id order, mask bit tok, slot nibble
+// (slot << 4*tok), entries count..63 = (0xFFFFFFFF, 0, 0).
 //
 // Kernarg (56 B): +0x00 topk_ids u32[n_tok][8], +0x08 topk_w f32[n_tok][8], +0x10 logits f32[n_tok][256],
-//   +0x18 uniq_ids u32[48] (0 = no dedup), +0x20 uniq_mask u32[48], +0x28 uniq_slots u32[48],
+//   +0x18 uniq_ids u32[64] (0 = no dedup), +0x20 uniq_mask u32[64], +0x28 uniq_slots u32[64],
 //   +0x30 u32 n_tok (1..4)
 // Launch: block_x = grid_x = n_tok * 32 (one workgroup), lds 128.
 
@@ -229,9 +232,10 @@ k_dec_router_dedup:
     v_cmp_gt_u32    vcc_lo, s17, v1
     s_and_saveexec_b32 s18, vcc_lo
     ds_load_b32     v5, v2
-    v_mov_b32       v6, 64                      // first occurrence (min k with id_k == id)
+    v_mov_b32       v6, 0                       // sorted output byte offset
     v_mov_b32       v7, 0                       // token mask
     v_mov_b32       v8, 0                       // slot nibbles
+    s_mov_b32       s25, 0                      // one lane per unique expert
     s_waitcnt       lgkmcnt(0)
     s_add_u32       s18, s17, -1                // k = n-1 .. 0
 .Ldk:
@@ -242,23 +246,26 @@ k_dec_router_dedup:
     s_lshl_b32      s24, s21, 2
     s_lshl_b32      s23, s23, s24               // slot << 4*tok
     v_cmp_eq_u32    vcc_lo, s20, v5
-    v_cndmask_b32_e64 v6, v6, s18, vcc_lo
     v_cndmask_b32_e64 v9, 0, s22, vcc_lo
     v_or_b32        v7, v7, v9
     v_cndmask_b32_e64 v9, 0, s23, vcc_lo
     v_or_b32        v8, v8, v9
+    s_ff1_i32_b32   s24, vcc_lo                 // first lane that picked this expert
+    s_cmp_eq_u32    s18, s24
+    s_cbranch_scc0  .Lnext_pick
+    s_bitset1_b32   s25, s18
+    v_cmp_lt_u32    vcc_lo, s20, v5             // each distinct smaller expert precedes this lane's id
+    v_cndmask_b32_e64 v9, 0, 4, vcc_lo
+    v_add_nc_u32    v6, v6, v9
+.Lnext_pick:
     s_sub_u32       s18, s18, 1
     s_cmp_lt_i32    s18, 0
     s_cbranch_scc0  .Ldk
-    v_cmp_eq_u32    vcc_lo, v6, v1              // first occurrence lanes (active lanes only)
-    s_mov_b32       s25, vcc_lo
     s_bcnt1_i32_b32 s26, s25                    // count
-    v_mbcnt_lo_u32_b32 v9, s25, 0               // rank among first occurrences
-    v_lshlrev_b32   v9, 2, v9
     s_mov_b32       exec_lo, s25
-    global_store_b32 v9, v5, s[10:11]
-    global_store_b32 v9, v7, s[12:13]
-    global_store_b32 v9, v8, s[14:15]
+    global_store_b32 v6, v5, s[10:11]
+    global_store_b32 v6, v7, s[12:13]
+    global_store_b32 v6, v8, s[14:15]
     s_mov_b32       exec_lo, -1
     v_mov_b32       v5, -1
     v_mov_b32       v7, 0
@@ -267,9 +274,7 @@ k_dec_router_dedup:
     global_store_b32 v2, v5, s[10:11]
     global_store_b32 v2, v7, s[12:13]
     global_store_b32 v2, v7, s[14:15]
-    s_mov_b32       exec_lo, -1
-    v_cmp_gt_u32    vcc_lo, 16, v1              // entries 32..47
-    s_and_saveexec_b32 s18, vcc_lo
+    s_mov_b32       exec_lo, -1                 // entries 32..63
     global_store_b32 v2, v5, s[10:11] offset:128
     global_store_b32 v2, v7, s[12:13] offset:128
     global_store_b32 v2, v7, s[14:15] offset:128

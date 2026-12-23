@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* gpu_test_dec.c - GPU test of the native decode small kernels (arch/gfx1151/engines/qwen4ctx/dec_*.s) against
  * the translated Plasm kernels they replace (Halo only; checker: check_dec.py).
  * Usage: gpu_test_dec <dec blob dir> <translated blob dir> <dump out> <case> <n> <mode>
@@ -43,14 +46,16 @@ static int run_router(const char *ddir, const char *odir, const char *dump, uint
     snprintf(path, sizeof path, "%s/k_moe_dedup_b6.bin", odir);
     uint64_t k_dd = gpu_blob(path);
     float *lg = gpu_buf(4 * 256 * 4);
-    /* [0] translated, [1] native: ids, w (256 B each: the dedup reads 64 ids), uniq ids/mask/slots (48 x u32) */
+    /* [0] translated, [1] native: the dedup reads 64 ids and writes 64 words per table.
+     * Dump 16 guard words after each table to catch stores past the end. */
+    const size_t table_bytes = (64 + 16) * sizeof(uint32_t);
     uint32_t *ids[2], *uid[2], *umk[2], *usl[2];
     float *w[2];
     for (int i = 0; i < 2; i++) {
         ids[i] = gpu_buf(256); w[i] = gpu_buf(256);
-        uid[i] = gpu_buf(256); umk[i] = gpu_buf(256); usl[i] = gpu_buf(256);
+        uid[i] = gpu_buf(table_bytes); umk[i] = gpu_buf(table_bytes); usl[i] = gpu_buf(table_bytes);
         memset(ids[i], SENT, 256); memset(w[i], SENT, 256);
-        memset(uid[i], SENT, 256); memset(umk[i], SENT, 256); memset(usl[i], SENT, 256);
+        memset(uid[i], SENT, table_bytes); memset(umk[i], SENT, table_bytes); memset(usl[i], SENT, table_bytes);
     }
     uint32_t *ka = gpu_kernarg();
     fill_logits(lg, n_tok, mode);
@@ -82,9 +87,9 @@ static int run_router(const char *ddir, const char *odir, const char *dump, uint
         char s[32];
         snprintf(s, sizeof s, "%sids", nm[i]); dump_sec(f, s, ids[i], 256);
         snprintf(s, sizeof s, "%sw", nm[i]); dump_sec(f, s, w[i], 256);
-        snprintf(s, sizeof s, "%suid", nm[i]); dump_sec(f, s, uid[i], 256);
-        snprintf(s, sizeof s, "%sumask", nm[i]); dump_sec(f, s, umk[i], 256);
-        snprintf(s, sizeof s, "%suslot", nm[i]); dump_sec(f, s, usl[i], 256);
+        snprintf(s, sizeof s, "%suid", nm[i]); dump_sec(f, s, uid[i], table_bytes);
+        snprintf(s, sizeof s, "%sumask", nm[i]); dump_sec(f, s, umk[i], table_bytes);
+        snprintf(s, sizeof s, "%suslot", nm[i]); dump_sec(f, s, usl[i], table_bytes);
     }
     fclose(f);
     return 0;
