@@ -1,5 +1,6 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
 
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/qwen4_ctx.inc - QSA long-context layout and kernel ABI (gfx1151 port, -DQSA_CTX)
@@ -127,8 +128,9 @@
 %define QSA_TOPB            512         ; top_k 2048 / kpool 4 blocks
 %define QSA_DENSE_NV        512         ; nv <= 512: every visible block is selected
 %define QSA_SHORT_CELLS     512         ; decode row with pos + 1 <= 512: one dense launch (section 4)
-%if QSA_SHORT_CELLS > (4 * QSA_DENSE_NV + 3)
-%error "QSA_SHORT_CELLS: the dense decode launch gets no selection rows, so a short row must be dense"
+; qsa_attn_layer does not offset the selection rows of a step that straddles the boundary (up to 8 rows)
+%if QSA_SHORT_CELLS + 7 > (4 * QSA_DENSE_NV + 3)
+%error "QSA_SHORT_CELLS: a step that holds a short row must hold no sparse row"
 %endif
 %define QSA_B_MAX           64          ; rows per QSA launch (fills all 64 R9700 CUs on topk, 8x less score IP traffic)
 %define QSA_CHUNK           64          ; cells per attention chunk

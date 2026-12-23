@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
+# See LICENSE in the repository root.
 
 """Parallel decode (continuous batching) parity & scaling test for Qwen4-35B-A3B (qwen4_kfd_cb).
 
