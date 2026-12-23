@@ -236,7 +236,7 @@ int_flag_tbl:
     dq s_qkvf,       ergo_qkv_fused     ; 1: steps of up to 224 rows compute QKV, norms, RoPE and the KV write in one kernel
     dq s_attn_gl,    ergo_attn_gl       ; N > 0: global-layer attention of decode / verify tiles through k_cb_attn_gl_bf16 in about N workgroups (at most 512)
     dq s_swaf,       ergo_swa_fused     ; 1: small steps without prefill tiles run sliding-window attention as one kernel, without a merge
-    dq s_qkvt,       ergo_qkv_tiles     ; other steps of up to this many rows: the same in row tiles (0 = off)
+    dq s_qkvt,       ergo_qkv_tiles     ; other steps of up to this many rows, but not 1,025..1,920: the same in row tiles (0 = off)
     dq s_swaw,       ergo_swa_wave      ; other steps of up to this many rows: sliding-window attention as one kernel without key splits (0 = off)
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
     dq s_moe_df,     ergo_moe_df        ; 1: expert down GEMM without a barrier behind the up GEMM (per-tile flags), 0: with one
