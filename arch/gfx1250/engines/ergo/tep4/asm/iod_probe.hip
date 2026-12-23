@@ -1,9 +1,11 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
 // iod_probe.hip - home-AID phase of a VRAM buffer on MI450 (input of the AID-aware MoE GEMMs, kernarg wphase).
 // Built by build_moe_ksp.py into plasm images (ergo_asm_iod_{drain,probe,classify}); run once per W buffer:
 //   iod_drain    evict L2 / MALL (reads a junk buffer of >= 512 MiB)
 //   iod_probe    16 single-lane prober WGs (2 per XCC) time one cold load per 16 KiB granule of every 2 MiB page
 //                (pass `line` picks a fresh 128 B line of the granule); vx[b] = the prober's virtual XCC (AID = bit 2)
-//   iod_classify the home of a granule = the AID whose probers load it faster; the phase of 32 MiB chunk c is the
+//   iod_classify the home of a granule = the AID whose probers time the lower load latency; the phase of 32 MiB chunk c is the
 //                majority of home ^ H(o) over its granules, H(o) = o14^o17^o20^o23^o26 (o = offset in the buffer):
 //                mask bit c = phase (<= 64 chunks: W <= 2 GiB); agree[c] = per-mille agreement of the vote
 //   iod_swap     W was packed for phase 0 (aid_pack.py): swap the two halves (granules 2r <-> 2r+1, i.e. o14) of

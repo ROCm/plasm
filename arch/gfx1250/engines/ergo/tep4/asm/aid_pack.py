@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """AID-aware W layout of the hand-written MoE GEMMs (gen_moe_ksp.py AID=1): see README "AID-aware W layout and item
 mapping".
 

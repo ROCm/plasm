@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Regenerate the hand-written MoE expert GEMMs (gen_moe_ksp.py) and the IOD probe (iod_probe.hip) as plasm macro assembly.
 
     python3 build_moe_ksp.py   # -> ergo_asm_moe_{up,dn}.{asm,inc}, ergo_asm_iod_{drain,probe,classify,swap}.{asm,inc},
@@ -33,10 +36,20 @@ LLVM = Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin"))
 HIPCC = os.environ.get("HIPCC", "/opt/rocm/bin/hipcc")
 W = E.parent / "build" / "asm_moe_ksp"
 
+sys.path.insert(0, str(ROOT / "tools"))
+from license_headers import COPYRIGHT, HAS_SPDX, SPDX  # noqa: E402
+
+
+def licensed(text):
+    """Prepend the AMD copyright + SPDX lines (tools/license_headers.py) to a generated ';' file. No blank line in
+    between, so they stay part of the file's header comment (ci/check_comment_slop.py budgets that one separately)."""
+    return text if HAS_SPDX.search(text[:2000]) else f"; {COPYRIGHT}\n; {SPDX}\n" + text
+
+
 # The shipped GEMM configurations (MI455X 2026-12-22; results in ../README.md)
 KERNELS = {
-    "ergo_asm_moe_up": ("moe_up_ksp3", "PK=1 BK=128 NS=4 BURST=1 PRE=1 WTH=NT AID=1"),
-    "ergo_asm_moe_dn": ("moe_dn_ksp", "PK=1 BK=128 NS=4 PRE=1 WTH=NT CNT=1 DSKIP=1 MSKIP=1 MZERO=0 DN=1 AID=1"),
+    "ergo_asm_moe_up": ("moe_up_ksp3", "PK=1 BK=128 BURST=1 PRE=1 WTH=NT NS=4 AID=1"),
+    "ergo_asm_moe_dn": ("moe_dn_ksp", "PK=1 BK=128 PRE=1 WTH=NT NS=4 CNT=1 DSKIP=1 MSKIP=1 MZERO=0 DN=1 AID=1"),
 }
 # kernarg names (UpArgs layout; down reuses it: Y = bf16 out, X/XS = inter/inter_s, YS and WS unused)
 KARGS = ["y", "ys", "x", "xs", "w", "ws", "tilee", "tiletok", "meta", "max_tiles", "n_x_rows", "wphase", "g", "tilecnt"]
@@ -154,7 +167,7 @@ def main():
     )
     t = t.replace("Gluon/Triton gfx1250 compiler output:", "LLVM code objects built by build_moe_ksp.py:")
     t = t.replace("GFX1250_EXT_INC", "ERGO_ASM_MOE_EXT_INC")
-    (E / "ergo_asm_moe_ext.inc").write_text(t)
+    (E / "ergo_asm_moe_ext.inc").write_text(licensed(t))
     for n, (sym, tag) in tags.items():
         a = (p / f"{n}.asm").read_text()
         a = a.replace('%include "gfx1250_ext.inc"', '%include "ergo_asm_moe_ext.inc"')
@@ -169,8 +182,8 @@ def main():
         a = a.replace("Gluon/Triton for gfx1250 wave32 (tag", "LLVM for gfx1250 wave32 (tag")
         if n in KERNELS:
             a = re.sub(r"block_x=128, grid_x=num_programs\*128,", "block_x=128, grid_x=G (persistent, kernarg g),", a)
-        (E / f"{n}.asm").write_text(a)
-        shutil.copy(p / f"{n}.inc", E / f"{n}.inc")
+        (E / f"{n}.asm").write_text(licensed(a))
+        (E / f"{n}.inc").write_text(licensed((p / f"{n}.inc").read_text()))
         out = W / f"{n}.bin"
         run(["nasm", f"-I{E}/", f"-I{ISA}/", "-Wall", "-Werror", "-f", "bin", E / f"{n}.asm", "-o", out])
         if out.read_bytes() != (p / f"{n}.bin").read_bytes():

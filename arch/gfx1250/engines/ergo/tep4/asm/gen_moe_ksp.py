@@ -1,8 +1,11 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_moe_ksp.py - generator of the hand-written Ergo MoE expert GEMMs (asm/ergo_asm_moe_up, ergo_asm_moe_dn).
 
 Shipped configurations (built by build_moe_ksp.py; every other flag below is an experiment / ablation, default off):
-  up   (symbol moe_up_ksp3): PK=1 BK=128 NS=4 BURST=1 PRE=1 WTH=NT AID=1
-  down (symbol moe_dn_ksp) : PK=1 BK=128 NS=4 PRE=1 WTH=NT CNT=1 DSKIP=1 MSKIP=1 MZERO=0 DN=1 AID=1
+  up   (symbol moe_up_ksp3): PK=1 BK=128 BURST=1 PRE=1 WTH=NT NS=4 AID=1
+  down (symbol moe_dn_ksp) : PK=1 BK=128 PRE=1 WTH=NT NS=4 CNT=1 DSKIP=1 MSKIP=1 MZERO=0 DN=1 AID=1
 Without AID=1 they are the AID-unaware kernels of 2026-12-22 (W in the plain packed layout, items in grid order).
 Developed as gen_up_ksp3.py (the history below refers to its predecessors gen_up_ks.py / gen_up_ksp.py).
 

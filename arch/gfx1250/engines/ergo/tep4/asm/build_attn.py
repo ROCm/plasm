@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Regenerate the hand-written Ergo attention kernels (gen_attn_verify*.py, gen_attn_merge.py) as plasm macro assembly.
 
     python3 build_attn.py   # -> ergo_asm_attn_{verify_q7,merge_q7,verify_q7_pb,merge_q7_pb,decode_q1,merge_q1}.{asm,inc},
@@ -25,7 +28,7 @@ import shutil
 import subprocess
 import sys
 
-from build_moe_ksp import E, ISA, TOOLS, build_one, run
+from build_moe_ksp import E, ISA, TOOLS, build_one, licensed, run
 
 W = E.parent / "build" / "asm_attn"
 
@@ -68,7 +71,7 @@ def main():
     )
     t = t.replace("Gluon/Triton gfx1250 compiler output:", "LLVM code objects built by build_attn.py:")
     t = t.replace("GFX1250_EXT_INC", "ERGO_ASM_ATTN_EXT_INC")
-    (E / "ergo_asm_attn_ext.inc").write_text(t)
+    (E / "ergo_asm_attn_ext.inc").write_text(licensed(t))
     for n, (gen, cfg, sym, _) in KERNELS.items():
         a = (p / f"{n}.asm").read_text()
         a = a.replace('%include "gfx1250_ext.inc"', '%include "ergo_asm_attn_ext.inc"')
@@ -83,8 +86,8 @@ def main():
         a = a.replace("Gluon/Triton for gfx1250 wave32 (tag", "LLVM for gfx1250 wave32 (tag")
         kind = n.split("_")[3]
         a = re.sub(r"grid_x=num_programs\*\d+,", GRIDS[kind], a)
-        (E / f"{n}.asm").write_text(a)
-        shutil.copy(p / f"{n}.inc", E / f"{n}.inc")
+        (E / f"{n}.asm").write_text(licensed(a))
+        (E / f"{n}.inc").write_text(licensed((p / f"{n}.inc").read_text()))
         out = W / f"{n}.bin"
         run(["nasm", f"-I{E}/", f"-I{ISA}/", "-Wall", "-Werror", "-f", "bin", E / f"{n}.asm", "-o", out])
         if out.read_bytes() != (p / f"{n}.bin").read_bytes():

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """On-device check + timing of the hand-written attention kernels (ergo_asm_attn_*) via krun.
 
     python3 build_attn.py && (cd .. && make krun)        # writes ../build/asm_attn/ergo_asm_attn_*.bin

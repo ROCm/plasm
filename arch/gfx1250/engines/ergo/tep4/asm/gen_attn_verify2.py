@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """2-wave variant of gen_attn_verify.py: one workgroup of two waves per (sequence, kv head, split k), sharing the
 LDS page ring. Wave w owns column-tile group w (tiles 2w, 2w+1; QLEN 5..8 so there are exactly two groups), so
 each wave holds two O tiles (384 VGPRs) and does half the WMMA / softmax work of a page.
@@ -23,7 +26,7 @@ G = int(os.environ.get("G", "8"))       # pages per claim (compile time; the ker
 assert G in (1, 2, 4, 8)
 CSH = int(os.environ.get("CSH", "8"))   # log2 byte stride between the per-(seq, kvh) counters
 TS = os.environ.get("TS", "0") == "1"
-PB = os.environ.get("PB", "0") == "1"   # bf16 split partials (OP row 256 B, -4 us at q7; gen_attn_merge.py PB=1 reads them)
+PB = os.environ.get("PB", "0") == "1"   # bf16 split partials (OP row 256 B; gen_attn_merge.py PB=1 reads them)
 OPSH = 8 if PB else 9                   # log2 bytes of an OP row (fp32: 512 B)
 # TS: instrumented: 64 B record per wave at kernarg 0x70, index 2*workgroup + wave
 # TS SGPRs: s[80:81] t_start s82 loop0 s83 loopend s84 TDM wait s85 t tmp s[86:87] stamp s88 claim wait

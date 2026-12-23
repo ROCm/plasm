@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """On-device check + timing of the hand-written MoE expert GEMMs (ergo_asm_moe_up / ergo_asm_moe_dn) via krun.
 
     python3 build_moe_ksp.py && (cd .. && make krun)   # writes ../build/asm_moe_ksp/ergo_asm_moe_{up,dn}.bin

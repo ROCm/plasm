@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Split-KV merge for ergo_verify (gen_attn_verify.py / gen_attn_verify2.py, NSPLIT > 1).
 
 One wave per output row (seq, tok, head): with lse_i = m_i + log2(l_i) and OP_i = O_i / l_i of split i,

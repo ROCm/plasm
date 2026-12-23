@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; ergo_asm_moe_ext.inc - gfx1250 instruction macros of the hand-written MoE GEMMs and the IOD probe
 ;

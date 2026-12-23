@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Ergo paged fp8 GQA verify attention for gfx1250: QLEN query tokens per sequence, one wave per
 (sequence, kv head). The WMMA query
 columns are QLEN tokens x 8 Q heads, two tokens per 16-column tile (NT = ceil(QLEN/2) tiles, no wasted
@@ -43,7 +46,7 @@ G = int(os.environ.get("G", "8"))       # pages per claim (compile time; the ker
 assert G in (1, 2, 4, 8)
 TS = os.environ.get("TS", "0") == "1"
 CSH = int(os.environ.get("CSH", "8"))   # log2 byte stride between the per-(seq, kvh) counters: packed counters make
-                                        # one L2 channel an atomic hot spot that slows the whole stream (q1 -14%)
+                                        # one L2 channel an atomic hot spot that slows the whole stream
 L = []
 
 
@@ -75,8 +78,7 @@ SLOT = 32768
 LDS_BYTES = NSTAGE * SLOT
 GROUPS = [list(range(c, min(c + 2, NT))) for c in range(0, NT, 2)]
 
-# SGPRs
-#  s[4:5] O  s[6:7] Q  s[8:9] K  s[10:11] V  s[12:13] BT  s[14:15] SL  s16 max_pages  s17 window  s18 c
+# SGPRs: s[4:5] O  s[6:7] Q  s[8:9] K  s[10:11] V  s[12:13] BT  s[14:15] SL  s16 max_pages  s17 window  s18 c
 #  s19 log2KVH  | s22 seq s23 kvh s24 L s25 lo_min s26 p0 s27 np s28 i (compute page)
 #  s29 j (next page to issue) s30 compute slot s31 issue slot s[32:33] BT row ptr (&bt[seq][p0])
 #  s34 phys of page j  s[36:39] TDM group0  s[40:47] TDM group1  s49 L - page start (tail)
