@@ -681,6 +681,8 @@ def gen_attn():
     s(f"R4_S_LSHL_B32 {T0}, {TG}, R_IMM(9)")
     s(f"G1250_S_ADD_NC_U64 {ML}, {ML}, {T0}")
     for b in range(4):
+        if b == 3:
+            s("R4_S_WAIT_STORECNT 40")                          # 68 stores in all, the counter ends at 63
         for i in range(16):
             a.g_store(VST, O_[b] + 4 * i, OP, b * 8192 + 512 * i)
     for b in range(4):
