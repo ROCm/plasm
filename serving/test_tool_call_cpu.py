@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU end-to-end tests for tool calling and reasoning in the OpenAI-compatible fronts. Run by `make -C serving test`.
 
   1. serving/plasm_openai_serve (native C front) against mock SERVE_STDIN and SERVE_CB engines that speak the wire
@@ -984,6 +987,27 @@ def native_tests(ctx, mode):
         body = json.dumps(obj).encode()
         return b"POST %s HTTP/1.1\r\nHost: x\r\n%sContent-Length: %d\r\n\r\n" % (path.encode(), extra, len(body)) + body
 
+    def chunk_bytes(path, obj, chunk=7, ext=b"", trailer=b"", extra=b""):
+        """The same request framed with Transfer-Encoding: chunked and no Content-Length, as http.client,
+        llama.cpp's clients and lemonnetes' gateway all frame a body they do not buffer first."""
+        body = json.dumps(obj).encode()
+        enc = b""
+        for i in range(0, len(body), chunk):
+            part = body[i : i + chunk]
+            enc += b"%x%s\r\n%s\r\n" % (len(part), ext, part)
+        return (
+            b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n%sTransfer-Encoding: chunked\r\n\r\n"
+            % (path.encode(), extra)
+            + enc
+            + b"0\r\n"
+            + trailer
+            + b"\r\n"
+        )
+
+    def one_response(out):
+        head, _, rest = out.partition(b"\r\n\r\n")
+        return int(head.split(b" ")[1]), json.loads(rest) if rest else None
+
     def t_half_close():
         s = socket.create_connection(("127.0.0.1", port), timeout=20)
         try:
@@ -1127,6 +1151,69 @@ def native_tests(ctx, mode):
         finally:
             s.close()
 
+    def t_chunked_body():
+        """A chunked request body is decoded and answered like any other (RFC 9112 7.1). Every request
+        lemonnetes' gateway forwards is framed this way, so a front that refuses it serves nothing."""
+        obj = chat([{"role": "user", "content": "chunked"}], max_tokens=16)
+        st, want = http_json(port, "POST", "/v1/chat/completions", obj)  # the Content-Length answer to match
+        assert st == 200, want
+
+        def same(got, where):
+            assert got["choices"][0]["message"] == want["choices"][0]["message"], (where, got)
+            assert got["usage"]["prompt_tokens"] == want["usage"]["prompt_tokens"], (where, got)
+
+        # one chunk, many chunks, a chunk per byte, and one chunk larger than the body
+        for chunk in (1, 2, 7, 64, 1 << 16):
+            st, got = one_response(raw_exchange(chunk_bytes("/v1/chat/completions", obj, chunk)))
+            assert st == 200, (chunk, got)
+            same(got, "chunk=%d" % chunk)
+        # chunk extensions and a trailer section belong to the framing, not to the body
+        st, got = one_response(
+            raw_exchange(chunk_bytes("/v1/chat/completions", obj, 5, ext=b";crc=deadbeef", trailer=b"X-Sum: 1\r\n"))
+        )
+        assert st == 200, got
+        same(got, "ext+trailer")
+        # a body that arrives one segment at a time is the same body: no answer until the last chunk is in
+        s = socket.create_connection(("127.0.0.1", port), timeout=20)
+        try:
+            data = chunk_bytes("/v1/chat/completions", obj, 3)
+            for i in range(0, len(data), 4):
+                s.sendall(data[i : i + 4])
+                time.sleep(0.002)
+            s.shutdown(socket.SHUT_WR)
+            st, got = one_response(read_all(s))
+            assert st == 200, got
+            same(got, "dribbled")
+        finally:
+            s.close()
+        # a stock HTTP/1.1 client frames it this way by itself, and the connection stays usable afterwards
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        try:
+            raw = json.dumps(obj).encode()
+            c.request(
+                "POST",
+                "/v1/chat/completions",
+                body=(raw[i : i + 9] for i in range(0, len(raw), 9)),
+                headers={"Content-Type": "application/json"},
+            )
+            r = c.getresponse()
+            assert r.status == 200, r.read()
+            same(json.loads(r.read()), "http.client")
+            c.request("GET", "/health")
+            assert json.loads(c.getresponse().read())["status"] == "ok"
+        finally:
+            c.close()
+        # streaming answers to a chunked request work too
+        s = socket.create_connection(("127.0.0.1", port), timeout=20)
+        try:
+            s.sendall(chunk_bytes("/v1/chat/completions", chat([{"role": "user", "content": "s"}], stream=True), 4))
+            s.shutdown(socket.SHUT_WR)
+            out = read_all(s)
+            assert out.startswith(b"HTTP/1.1 200 "), out[:200]
+            assert b"text/event-stream" in out and b"data: [DONE]" in out, out[:400]
+        finally:
+            s.close()
+
     def t_http_framing():
         body = json.dumps(chat([{"role": "user", "content": "frame"}])).encode()
         head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
@@ -1138,7 +1225,18 @@ def native_tests(ctx, mode):
             (head + b"Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc", b"400"),
             (head + b"Transfer-Encoding: gzip\r\n\r\n", b"501"),
             (head + b"Transfer-Encoding: chunked, gzip\r\n\r\n", b"501"),
-            (head + b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", b"411"),
+            (head + b"Transfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n", b"501"),
+            # chunked itself is decoded (see t_chunked_body); a broken encoding of it is a 400, an oversize
+            # one a 413, and chunked on a 1.0 request is refused rather than framed two ways by two hops
+            (head + b"Transfer-Encoding: chunked\r\n\r\nzz\r\nxx\r\n0\r\n\r\n" + smuggled, b"400"),
+            (head + b"Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n" + smuggled, b"400"),
+            # a lone LF in a chunk-ext or a trailer is not a line end: a hop that took it for one would see
+            # the request end where this front does not
+            (b"GET /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;a\nb\r\n{}\r\n0\r\n\r\n" + smuggled, b"400"),
+            (b"GET /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: a\n\r\n" + smuggled, b"400"),
+            (head + b"Transfer-Encoding: chunked\r\n\r\n4000001\r\n", b"413"),
+            (head + b"Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4000000\r\n", b"413"),
+            (b"POST /v1/chat/completions HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", b"400"),
             (head + b"Content-Length: 12a\r\n\r\n", b"400"),
             (head + b"Content-Length: -1\r\n\r\n", b"400"),
             (head + b"Content-Length: 67108865\r\n\r\n", b"413"),
@@ -1457,6 +1555,7 @@ def native_tests(ctx, mode):
         t_max_tokens_overflow,
         t_prompt_budget,
         t_sampling_narrowing,
+        t_chunked_body,
         t_http_framing,
         t_delayed_half_close,
         t_include_usage,
