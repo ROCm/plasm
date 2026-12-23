@@ -114,6 +114,7 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_attn_gl_bf16_ergo k_cb_attn_gl_merge_ergo
 # dense BF16 GEMM images selected by ergo_dense_sel.inc (gluon/dense_import.py): all are loaded
 AGENT_KERNELS_REQUIRED += $(patsubst kernels/%.asm,%,$(wildcard kernels/k_cb_dense_*_ergo.asm))
+AGENT_KERNELS_REQUIRED += k_cb_qkv_tiles_m288_s3_ergo k_cb_qkv_tiles_m320_s3_ergo $(foreach n,256 288 320 352,k_cb_qkv_tiles_m$(n)_s2_ergo)
 AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))
 # tep4 A8W4 expert GEMMs, assembled from ergo/tep4/kernels (Gluon imports, xcnt-fixed; MOE_TEP4.md)
 TEP4_KERNELS := \
