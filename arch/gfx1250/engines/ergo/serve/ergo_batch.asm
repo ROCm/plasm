@@ -862,7 +862,8 @@ global ergo_moe_fused
 ergo_moe_fused:     dd 0                ; > 0: steps of at least this many rows run the expert up and down GEMMs in 64-row tiles as one
                                         ;    dispatch (CK_MOE_FUSED); 0: never
 global ergo_moe_fused_c4
-ergo_moe_fused_c4:  dd 0                ; 1: that dispatch goes out in clusters of 4 workgroups that share weight reads (CK_MOE_FUSED_C4)
+ergo_moe_fused_c4:  dd 0                ; 1: that dispatch goes out in clusters of 4 workgroups that share weight reads (CK_MOE_FUSED_C4);
+                                        ;    slower than 0 in every kernel timing so far
 cb_mf_now:          dd 0                ; this step takes that path
 global ergo_moe_df
 ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
