@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """gen_dec.py - generate the native gfx1151 decode small kernels (LLVM AMDGPU assembly).
 
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+SPDX-License-Identifier: MIT
+
 Usage: python3 -I gen_dec.py [out_dir]
 Writes one dec_<name>.s per kernel next to this script (committed, like gen_pf.py's output), built by
 build_dec.sh. dec_router_dedup.s is written by hand.
 
 Each kernel replaces a translated Plasm kernel on the decode path with the SAME kernarg, launch and
 arithmetic, bit for bit (tests/qwen4ctx/run_dec_tests.sh compares them on the GPU); only the schedule
-changes. The translated kernels wait for every global load before issuing the next (8 to 24 serial
-memory round trips per kernel) and reduce over the workgroup with an LDS tree of 8 barrier rounds. Here:
+changes. The native kernels schedule their loads and reductions as follows:
   - all global loads of a thread are issued at once;
-  - the 256-thread sum keeps the original tree (node i += node i + s, s = 128 .. 1): one LDS round trip,
+  - hc_comb_norm sums adjacent pairs within each wave, then the eight wave sums in the same order;
+  - hc_norm keeps its original tree (node i += node i + s, s = 128 .. 1): one LDS round trip,
     then every wave rebuilds the tree from the 256 partials (s = 128, 64, 32 in-lane as (j, j+4), (j, j+2),
     (0, 1) over lane + 32*j; s = 16 .. 1 as xor-16/8/4/2/1 lane partners) and takes lane 0's sum;
   - the Q8_1 quantizer (Plasm's WAVE32_QUANT_Q8_1) uses DPP / permlanex16 for its |x| max and its
@@ -213,7 +216,10 @@ def prologue_ids(k):
 # ------------------------------------------------------------------------------------------------
 def gen_hc_comb_norm():
     k = K("dec_hc_comb_norm")
-    doc = """arch/gfx1151/engines/qwen4ctx/dec_hc_comb_norm.s - k_hc_comb_norm (Plasm qwen4) for gfx1151, same results bit for bit.
+    doc = """Copyright (C) 2026 Advanced Micro Devices, Inc.
+SPDX-License-Identifier: MIT
+
+arch/gfx1151/engines/qwen4ctx/dec_hc_comb_norm.s - k_hc_comb_norm (Plasm qwen4) for gfx1151, same results bit for bit.
 res_hc[c] += (block_out [+ sigmoid(shexp_gate) * shexp_out]) * 2*sigmoid(0.25*inject[c]); then
 out_xn[c] = res_hc[c] * w[c] * rsqrt(mean(res_hc[c]^2) + 1e-6) and its Q8_1, per (token, stream c).
 Kernarg (64 B): +0x00 res_hc f32[B][4][2048] (in place), +0x08 block_out f32[B][2048], +0x10 inject (f32[4] at
@@ -293,7 +299,26 @@ Launch: block_x = 256, grid_x = B*4*256, lds 1024 (as k_hc_comb_norm)."""
         k("global_store_b32 %s, v%d, s[4:5] offset:%d" % (va(j)[0], 24 + j, va(j)[1]))
         k("v_fmac_f32_e32 v2, v%d, v%d" % (24 + j, 24 + j))
     k.label(p1done)
-    sum256(k, 2, 8, 24)
+    k.comment("Match k_hc_comb_norm: sum adjacent pairs at strides 1, 2, 4, 8, 16 within a wave.")
+    pairs = ("quad_perm:[1,0,3,2]", "quad_perm:[2,3,0,1]", "row_xmask:4")
+    for dpp in pairs + ("row_xmask:8",):
+        k("v_add_f32_dpp v2, v2, v2 %s row_mask:0xf bank_mask:0xf" % dpp)
+    k("v_permlanex16_b32 v8, v2, s%d, s%d" % (SEL0, SEL1))
+    k("v_add_f32_e32 v2, v2, v8")
+    k("s_lshl_b32 s24, s3, 2")  # wave * 4
+    k("v_mov_b32_e32 v8, s24")
+    k("s_mov_b32 exec_lo, 1")
+    k("ds_store_b32 v8, v2")
+    k("s_mov_b32 exec_lo, -1")
+    k("s_waitcnt lgkmcnt(0)")
+    k("s_barrier")
+    k.comment("Every wave sums the eight wave totals at strides 1, 2, 4 and takes lane 0.")
+    k("v_and_b32_e32 v8, 28, v1")  # (tid & 7) * 4
+    k("ds_load_b32 v7, v8")
+    k("s_waitcnt lgkmcnt(0)")
+    for dpp in pairs:
+        k("v_add_f32_dpp v7, v7, v7 %s row_mask:0xf bank_mask:0xf" % dpp)
+    k("v_readlane_b32 s24, v7, 0")
     k("v_mov_b32_e32 v7, s24")
     k("v_mul_f32_e32 v7, 0x3a000000, v7")  # / 2048
     k("v_add_f32_e32 v7, 0x358637bd, v7")  # + 1e-6

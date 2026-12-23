@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
 // arch/gfx1151/engines/qwen4ctx/dec_hc_comb_norm.s - k_hc_comb_norm (Plasm qwen4) for gfx1151, same results bit for bit.
 // res_hc[c] += (block_out [+ sigmoid(shexp_gate) * shexp_out]) * 2*sigmoid(0.25*inject[c]); then
 // out_xn[c] = res_hc[c] * w[c] * rsqrt(mean(res_hc[c]^2) + 1e-6) and its Q8_1, per (token, stream c).
@@ -169,33 +172,28 @@ k_dec_hc_comb_norm:
     global_store_b32 v20, v31, s[4:5] offset:3072
     v_fmac_f32_e32 v2, v31, v31
 .Ldec_hc_comb_norm_p1done3:
-    ds_store_b32 v1, v2
-    v_and_b32_e32 v16, 0x7c, v1
+    // Match k_hc_comb_norm: sum adjacent pairs at strides 1, 2, 4, 8, 16 within a wave.
+    v_add_f32_dpp v2, v2, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp v2, v2, v2 row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp v2, v2, v2 row_xmask:8 row_mask:0xf bank_mask:0xf
+    v_permlanex16_b32 v8, v2, s38, s39
+    v_add_f32_e32 v2, v2, v8
+    s_lshl_b32 s24, s3, 2
+    v_mov_b32_e32 v8, s24
+    s_mov_b32 exec_lo, 1
+    ds_store_b32 v8, v2
+    s_mov_b32 exec_lo, -1
     s_waitcnt lgkmcnt(0)
     s_barrier
-    ds_load_b32 v8, v16 offset:0
-    ds_load_b32 v9, v16 offset:128
-    ds_load_b32 v10, v16 offset:256
-    ds_load_b32 v11, v16 offset:384
-    ds_load_b32 v12, v16 offset:512
-    ds_load_b32 v13, v16 offset:640
-    ds_load_b32 v14, v16 offset:768
-    ds_load_b32 v15, v16 offset:896
+    // Every wave sums the eight wave totals at strides 1, 2, 4 and takes lane 0.
+    v_and_b32_e32 v8, 28, v1
+    ds_load_b32 v7, v8
     s_waitcnt lgkmcnt(0)
-    v_add_f32_e32 v8, v8, v12
-    v_add_f32_e32 v9, v9, v13
-    v_add_f32_e32 v10, v10, v14
-    v_add_f32_e32 v11, v11, v15
-    v_add_f32_e32 v8, v8, v10
-    v_add_f32_e32 v9, v9, v11
-    v_add_f32_e32 v8, v8, v9
-    v_permlanex16_b32 v9, v8, s38, s39
-    v_add_f32_e32 v8, v8, v9
-    v_add_f32_dpp v8, v8, v8 row_xmask:8 row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp v8, v8, v8 row_xmask:4 row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp v8, v8, v8 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp v8, v8, v8 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-    v_readlane_b32 s24, v8, 0
+    v_add_f32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp v7, v7, v7 row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_readlane_b32 s24, v7, 0
     v_mov_b32_e32 v7, s24
     v_mul_f32_e32 v7, 0x3a000000, v7
     v_add_f32_e32 v7, 0x358637bd, v7
