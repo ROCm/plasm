@@ -388,6 +388,130 @@ What is left, largest first:
      `plan()` per step.
    * SWA layers: same kernels, `window` = 512.
 
+## Attention and MoE integration TODO (serve engine, `../serve`)
+
+What it takes to run `asm/ergo_asm_attn_*` and `asm/ergo_asm_moe_*` inside the serve engine in place of its
+own `k_cb_gqa_*` / `k_cb_moe_*` kernels. Nothing below is started. Each item says what the serve side does
+today and what our kernels expect.
+
+### Attention
+
+1. **KV page size, 16 → 128 tokens.**
+   * The serve block manager, block tables (`bt_full`, `bt_swa`) and radix tree use 16-token pages today:
+     4096 B of FP8 KV a page plane (`ergo_batch_consts.inc`).
+   * Our kernels need 128-token pages: 32 KB a page and layer for K and V of the 2 kv heads.
+   * Decide the radix granularity:
+     * Matching prefixes in 128-token units costs prefix-cache hits.
+     * The alternative is to keep 16-token radix nodes inside 128-token pages, with copy-on-write of a
+       partially shared page.
+   * Re-size the pool constants (`CB_KV_FP8_LAYER_B`, `CB_KV_FP8_PLANE_B`), the host KV tier arena
+     (`KV_TIER.md`) and `k_kv_page_copy_ergo`.
+   * SWA layers: window 512 spans 4-5 pages instead of 32. `RADIX_NULL` pages inside a window must never be
+     handed to the kernel (`KV_TIER.md` §3.6).
+2. **KV layout: shuffled fp8, no scales.**
+   * K is `[page][kvh][128/16][128 rows][16]` and V is `[page][kvh][128/16 row groups][128 dims][16]`
+     (`asm/attn_test.py`).
+   * The serve pools are row-major `[page][16 tok][kvh][128]` with per-(token, head) f32 scales (amax/440).
+     The scale planes go away.
+   * KV must be quantized to e4m3 at unit scale, or with one per-layer scale per K and per V.
+   * To add per-layer scales, fold k_scale into the kernarg `c` (one multiply on the host). v_scale needs a new
+     kernarg multiplied into the 1/l of the epilogue and the merge.
+3. **KV flush kernel for our layout (fuse it with a nearby kernel).**
+   * It writes the step's new K/V rows (after QK RMSNorm + RoPE) into the shuffled pages.
+     * A K row is 8 chunks of 16 B, 2 KB apart.
+     * A V row is one byte in each of 128 16-byte groups, so a token's V write is a byte scatter.
+     * Better: write whole 16-token row groups. Up to 8 rows of a verify block often share a group, so
+       read-modify-write or byte stores are needed at group edges.
+   * Fusion candidates, in order of preference:
+     * a. The epilogue of the QKV kernel (`k_cb_qkv_rope_paged_kv_fp8_ergo` already computes the normed, roped
+       K/V and stores them paged). Swap its quant + row store for the unit-scale shuffled store, and emit fp8 Q
+       (item 4) from the same kernel.
+     * b. The attention prologue. The workgroup that claims a sequence's last granule writes the new rows
+       before reading that page; no other split reads it. This saves a pass over the new rows, but it couples
+       KV append to the attention launch.
+     * c. A standalone flush kernel. It is the simplest and is needed anyway for prefill chunks and KV-tier
+       page-in.
+4. **Q input.**
+   * Our kernels take fp8 e4m3 Q `[seq][QLEN][16][128]` with no scale; the softmax scale is `c` =
+     log2(e)/sqrt(128).
+   * The serve QKV kernel writes f32 `q_rot` and the serve attention quantizes Q itself.
+   * Emit fp8 Q from the QKV kernel. Either clamp to the e4m3 range, or add a per-step Q scale folded into `c`.
+5. **Ragged batches.**
+   * QLEN is compile time (7: `verify_q7`, 1: `decode_q1`). The serve engine mixes verify lengths and runs
+     prefill in separate steps.
+   * Options:
+     * dispatch per QLEN bucket;
+     * pad short requests to 7 rows, ignoring the extra outputs (the causal mask makes padded rows see too
+       much, so put the real rows last);
+     * build more QLEN variants (`gen_attn_verify.py` does QLEN 1-8; `gen_attn_verify2.py` does 5-8).
+   * Prefill attention is not covered by these kernels.
+6. **Host plan per step.**
+   * Inputs: `plan()` from `asm/attn_test.py`, giving MAP and NSPLIT from the step's seq_lens. Use 1024 resident
+     workgroups for `verify_q7` and 1280 for `decode_q1`. This is a few us of CPU at 64 sequences; it can move
+     to a tiny GPU kernel if the step is graph-captured.
+   * Workspace:
+     * OP and LSE sized by max_splits;
+     * claim counters, int32 256 B apart, allocated once and zeroed. The merge re-zeroes them every step, so
+       attention and merge must always run as a pair.
+   * Pad the block table with G - 1 readable entries past each row (one spare row).
+7. **Output.** bf16 O `[seq][QLEN][16][128]`, token-major, is the row layout the wo GEMM takes. Check the
+   serve row order (request order vs. tile order) when wiring it.
+8. **SWA layers.** These are the same kernels with kernarg `window` = 512 and `bt_swa`. Most sequences get
+   NSPLIT = 1 (bf16 written directly, the merge skips them). Plan them separately from the global layers.
+9. **Tests.** Engine A/B against the serve kernels on the AgentX replay; per-layer attention output diff on
+   recorded steps.
+
+### MoE
+
+1. **X: fused MXFP8 quant + pre-gather in tile order.**
+   * Today: B3t `k_cb_quant_mxfp8_bf16_ergo` quantizes `x_bf16` row by row, and the Gluon up gathers rows by
+     `tile_tok` with TDM.
+   * Ours takes X / XS already gathered into tile order (`[max_tiles * 32, 8192]` + `[.., 256]`), with pad rows
+     X = 0 and XS = 127. Up reads zeros there; this matters for power, not correctness.
+   * Fuse quant + gather into one kernel that reads `x_bf16` rows through `tile_tok`. Better, put it into the
+     bucket kernel (B4t), or into the all-reduce / all-gather consume as tep4 `ergo_ag_consume_mx` does.
+2. **Packed W + WS in N32 x K128 units, AID-aware.**
+   * Today: the loader relayouts W to the 16x16 preshuffle (`ergo_shuffle_w16`) and WS to n32k4
+     (`ergo_shuffle_ws`).
+   * Ours: `[E][N/32][K/128]` units of 2176 B (2048 B of preshuffled FP4, then the 128 B n32k4 scale block of
+     the same n32 x k128), then placed by `asm/aid_pack.py` into a 2 MiB-aligned buffer.
+   * Size: 1.34 GB a GEMM and layer against 1.14 GB of data, about 25 GB more per GPU over 63 layers x
+     (up + down).
+   * Do it in the loader's copy pool. The WS kernarg is unused.
+3. **wphase at load time.**
+   * For each W buffer (63 layers x up and down), run `ergo_asm_iod_{drain,probe,classify}` once to measure
+     the u64 phase mask of its 32 MiB chunks. Then run `ergo_asm_iod_swap` to fix up the phase-1 chunks.
+   * About 10 ms a buffer, so about 1.3 s at startup.
+   * Keep the masks in a device array; kernarg `wphase` points at the layer's mask.
+4. **Routing tiles.**
+   * BM = 32 rows a tile.
+   * The tiles of even experts come first, and an expert's tiles stay consecutive. This keeps every expert on
+     the AID that holds its W; any order is still correct.
+   * Also needed: `meta[0]` = tile count, and `tilecnt` (live rows a tile) for down.
+   * `k_cb_moe_bucket_m32_ergo` needs the parity order and the `tilecnt` output.
+5. **Intermediate and output.**
+   * Up writes MXFP8 inter `[max_tiles * 32, 4096]` + e8m0 `[.., 128]`, with pad rows zero.
+   * Down writes bf16 rows of live tokens only, in tile order. Check that `k_cb_ergo_moe_norm_scatter_y16_ergo`
+     (B7t) reads only live rows (`tile_tok` >= 0) and takes the 32-row tile shift.
+6. **Launch.**
+   * Persistent G = 256 workgroups of 128 threads, kernarg `g` = 256. G must be a multiple of 8.
+   * The grid does not depend on the routing, so the MoE can be graph-captured.
+   * `max_tiles` bounds the buffers only.
+7. **Tests.** Use the production routing points of the "Production routing" section above. Engine A/B against
+   the serve MoE (B5t/B6t), with the same routing dump.
+
+### Both
+
+* **Fusion with neighbours.** Candidates:
+  * QKV GEMM epilogue → KV flush + fp8 Q;
+  * router / bucket → X quant + gather;
+  * attention merge → wo GEMM prologue (the last-WG merge in the attention kernel, "Remaining opportunity" 2,
+    removes the separate launch).
+* **Port order.**
+  1. MoE first: no cache-format change; the loader relayout plus the X kernel.
+  2. Then attention behind a page-size switch: pool, radix and tier first, then the kernels.
+  * Measure each with the AgentX c32 run (`scripts/agentx_run.sh`).
+
 ## Known gaps
 
 * Nothing here has run. Expect the first hardware session to find launch or layout mistakes in
