@@ -99,6 +99,8 @@ CB_BINS   := \
 	$(BUILD)/k_cb_gemm_bf16_n128_sa_tdm.bin \
 	$(BUILD)/k_cb_reduce_splitk.bin \
 	$(BUILD)/k_cb_moe_bucket_fast.bin \
+	$(BUILD)/k_cb_moe_bucket_fast_gf.bin \
+	$(BUILD)/k_cb_lamp_ag_preexp_norm_q4_gf.bin \
 	$(BUILD)/k_cb_lamp_push_rs_bf16.bin \
 	$(BUILD)/k_cb_lamp_rs_push_ag_bf16.bin \
 	$(BUILD)/k_cb_lamp_push_ag_bf16.bin \
@@ -653,3 +655,11 @@ test-desc-vram-bt: test_desc_vram_bt.c test_desc_vram_bt_asm.asm cb_desc_vram_fw
 clean:
 	rm -f $(MUSE_OBJS) muse_serve_816b_test.o test_muse_serve_preempt test_desc_vram_bt_asm.o test_desc_vram_bt
 	rm -rf $(BUILD)
+
+$(BUILD)/k_cb_moe_bucket_fast_gf.bin: kernels/k_cb_moe_bucket_fast.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGFOLD $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_preexp_norm_q4_gf.bin: kernels/k_cb_lamp_ag_preexp_norm_q4.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGFOLD $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
