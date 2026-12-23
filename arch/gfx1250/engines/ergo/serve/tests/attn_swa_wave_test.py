@@ -12,7 +12,9 @@ more than 192 tiles).
 --check      edge cases (tiles of 1 to 8 rows, short contexts, every alignment of the window start, the end of the block table) and
              steps of --rows rows: 6 decode tiles of 7 rows and 1 to 4 prefill requests, or prefill only; two runs, the same bits
 --big-pages  the same with page ids up to 131,071
---time       12 layers back to back; --cold: a copy of every image for every layer
+--time       12 layers back to back; --cold: a copy of every image for every layer. "current" has the key splits and the merge the engine
+             uses in steps of up to 512 rows, "new" is what --swa-wave picks. The engine runs q8 and q16 without a barrier between them,
+             the test has one: the pair takes at most "current", at least the slower one alone
 """
 import argparse
 import os
@@ -54,14 +56,27 @@ def step_of(rng, M, ndec, nreq):
         (int(rng.integers(0, 6000)), left // nreq + (i < left % nreq)) for i in range(nreq)]
 
 
-def current(c, which=("q8", "q16")):
-    o = []
+def splits(c):
+    """key splits of a sliding-window layer (muse_cb_forward_816b, .sp_done)"""
+    return 1 if c["M"] > 512 else 2 ** int(np.log2(min(4, -(-256 // (2 * c["nt"])))))
+
+
+def picked(c):
+    return "split" if c["nt"] > 192 else "w16" if c["nt"] <= 32 else "w32"
+
+
+def current(c, which=("q8", "q16"), ns=1):
+    o, ml = [], f"part {512 << 20}"
     for k, n, lst, block in (("q8", c["nd"], "dq", 64), ("q16", c["np"], "pf", 128)):
-        a = [(0, "ptr", "out"), (8, "null", None), (16, "ptr", "q"), (24, "ptr", "kp"), (32, "ptr", "vp"), (40, "null", None),
-             (48, "null", None), (56, "ptr", "bt"), (64, "ptr", lst), (76, "u32", MPR), (80, "u32", WIN), (84, "u32", c["M"]),
-             (88, "u32", 0), (96, "null", None)]
+        a = [(0, "ptr", "part" if ns > 1 else "out"), (8, "ptr" if ns > 1 else "null", ml), (16, "ptr", "q"), (24, "ptr", "kp"),
+             (32, "ptr", "vp"), (40, "null", None), (48, "null", None), (56, "ptr", "bt"), (64, "ptr", lst), (76, "u32", MPR), (80, "u32", WIN), (84, "u32", c["M"]),
+             (88, "u32", ns if ns > 1 else 0), (96, "null", None)]
         if n and k in which:
-            o.append(dict(k=f"k_cb_attn_bf16kvw_{k}_ergo", block=block, grid=n * 2, lds=215040, kargs=112, args=a))
+            o.append(dict(k=f"k_cb_attn_bf16kvw_{k}_ergo", block=block, grid=n * 2 * ns, lds=215040, kargs=112, args=a))
+    if ns > 1:
+        a = [(0, "ptr", "out"), (8, "ptr", "part"), (16, "ptr", ml), (24, "null", None), (32, "u32", c["M"] * 16), (36, "u32", ns),
+             (40, "null", None)]
+        o.append(dict(k="k_cb_gqa_splitkv_merge_bf16_ergo", block=32, grid=c["M"] * 16, lds=0, kargs=48, args=a))
     return o
 
 
@@ -143,8 +158,8 @@ def timing(a):
         x = enc(rng.standard_normal((NPAGE, 16, 2, 128)).astype(F32))
         x.tofile(f"{a.work}/wtime_{n}.bin")
         s.L += [f"buf {n}{i} {x.nbytes} file {a.work}/wtime_{n}.bin" for i in range(NL)]
-    s.buf("out", OUTB)
-    tag, vers = [], ["current", "q8 alone", "q16 alone"] + a.images
+    s.buf("out", OUTB), s.buf("part", 640 << 20)
+    tag, vers = [], ["current", "q8 alone", "q16 alone", "new"] + a.images
     for M in a.rows:
         for nd in (6, 0):
             c = make_step(rng, step_of(rng, M, nd, 2), ids)
@@ -156,16 +171,17 @@ def timing(a):
                     continue
                 s.L.append("stage clear")
                 for i in range(NL):
-                    for d in new(c, ver) if ver in a.images else current(c, ver.split()[:1] if "alone" in ver else ("q8", "q16")):
+                    for d in (new(c, picked(c) if ver == "new" else ver) if ver == "new" or ver in a.images else
+                              current(c, ver.split()[:1]) if "alone" in ver else current(c, ns=splits(c))):
                         s.kern(d, dict(sub, kp=f"kp{i}", vp=f"vp{i}"), cold_copy(a, d["k"], i) if a.cold else None)
                         s.L.append("stage")
                 s.L.append("timestaged 3 40")
-                tag.append((M, nd, c["nt"], ver, len(s.L)))
+                tag.append((M, nd, f'{c["nt"]:3d} tiles, {splits(c)} splits, new = {picked(c)}', ver, len(s.L)))
     r = s.go()
     for M in a.rows:
         for nd in (6, 0):
             x = {v: (r[ln] / NL, nt) for m, n, nt, v, ln in tag if (m, n) == (M, nd)}
-            print(f"{M:4d} rows, {nd} decode tiles, {x['current'][1]:3d} tiles: " + ", ".join(f"{v} {t:6.2f} us" for v, (t, _) in x.items()))
+            print(f"{M:4d} rows, {nd} decode tiles, {x['current'][1]}: " + ", ".join(f"{v} {t:6.2f} us" for v, (t, _) in x.items()))
 
 
 def main():
