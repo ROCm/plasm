@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/prefill_qwen4.asm - chunked prompt prefill (gfx1151 port)
 ;
@@ -1917,9 +1920,9 @@ pf_ffn_block:
     ; group the (token, expert) slots by expert
     PF_KA r9
     lea rdx,[rbx+PFA_TOPK_IDS]
-    mov [r9+PFK_PF_GEMM_MOE_GROUP_C512_TOPK_IDS],rdx
+    mov [r9+PGF(MOE_GROUP,TOPK_IDS)],rdx
     lea rdx,[rbx+PFA_TOPK_W]
-    mov [r9+PFK_PF_GEMM_MOE_GROUP_C512_TOPK_W],rdx
+    mov [r9+PGF(MOE_GROUP,TOPK_W)],rdx
     mov [r9+PGF(MOE_GROUP,C)],r12d
     lea rdx,[rbx+PFA_EINFO]
     mov [r9+PGF(MOE_GROUP,EINFO)],rdx
