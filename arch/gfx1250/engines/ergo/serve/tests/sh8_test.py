@@ -9,10 +9,13 @@ BF16 (k_cb_sh16_*, --sh8 2), against numpy and the dense BF16 images they replac
   python3 tests/sh8_test.py time  [--n 64,128,250,256,511] [--iters 40]
 
 check: the converted weights (codes and scales) are numpy's, bit for bit; every value of up and down is the rounded float64 product
-of the same operands, with sums allowed to be off by a small part of the sum of |terms|: 2^-14 in MXFP8 (its WMMA rounds down, up
-to 2^-15 seen; the routed experts use the same instruction), 2^-20 in BF16 (up to 2^-25 seen); scales are numpy's up to that
-error; nothing written past row n; the same bits on every run; and the error of up + down against float64 with the BF16 weights
-(SQNR in dB), beside that of the dense images.
+of the same operands, with sums allowed to be off by a small part of the sum of |terms|: 2^-20 in BF16 (up to 2^-24 seen), 2^-14 in
+MXFP8, whose WMMA rounds down (up to 2^-15 seen on random weights); scales are numpy's up to that error; nothing written past row n;
+the same bits on every run; and the error of up + down against float64 with the BF16 weights (SQNR in dB), beside that of the dense
+images.
+OPEN: with real weights the sums of the MXFP8 down kernel exceed that bound in some layers (2^-13.2 in layer 1, 2^-12.6 in layer 5,
+2^-13.7 in layer 20), and the test fails there. The cause of the size is not known. The error of the MXFP8 format is far larger (SQNR
+28 to 36 dB up + down, as in numpy).
 Weights are random, or with --model the shared experts of the given layers. Inputs are Gaussian rows with RMS 1.
 time: up then down back to back, --nw weight pairs in turn (more than the MALL holds), dense images against new ones.
 
