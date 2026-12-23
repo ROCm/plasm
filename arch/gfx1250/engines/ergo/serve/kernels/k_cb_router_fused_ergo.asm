@@ -292,6 +292,7 @@ _code:
     %assign _mu _mu + 1
     %endrep
     R4_S_ADD_CO_U32      83, 83, 84
+    G1250_S_WAIT_XCNT    0                          ; the stores may still need s[80:81]
     ADDR64               80, 80, 85
     R4_S_BRANCH          %%next
 %%done:
