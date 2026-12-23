@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Insert the s_wait_alu waits g1250_alu_hazards.py asks for into a kernel's NASM source.
 
     g1250_hazard_fix.py --nasm NASM --objdump OBJDUMP [--dry-run] SRC.asm -- <nasm flags>

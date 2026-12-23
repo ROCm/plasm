@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_ar1w_tail_tp4_ergo.asm
 ; One-hop 4-GPU all-reduce + sub-layer tail for small steps, 32 independent waves a row (dim 8192).
@@ -104,7 +107,7 @@ bits 64
 %define AR_KARG 160
 %endif
 
-; ---- registers ---------------------------------------------------------------
+; ---- registers (names: see the kernarg above) ----------------------------------
 ; s[0:1] kernarg, s2 tgid, s3 wave j, s4 row m, s5 addend given, s10 / s15 permlanex16 selectors
 ; s11 0x80000000, s12 0xFFFF0000
 ; s[16+2r] push base of peer r's inbox row, s[24+2r] base of the row's partial of rank r in my inbox

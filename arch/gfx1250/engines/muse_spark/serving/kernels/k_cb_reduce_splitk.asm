@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_reduce_splitk.asm
 ; High-BW Split-K Reduction (F32 partials[split_k, total_elems] -> F32 or BF16)

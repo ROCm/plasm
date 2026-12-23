@@ -212,7 +212,7 @@ int_flag_tbl:
     dq s_sm_ov,      ergo_sm_ov         ; 1: small steps overlap the shared expert with the router
     dq s_ar_tail,    ergo_ar_tail       ; 1: all-reduce, residual blend and norms in one kernel, 0: separate kernels
     dq s_sh_q2,      ergo_sh_q2         ; 1: token-parallel steps run the shared expert on a second AQL queue, beside the experts
-    dq s_sh8,        ergo_sh8           ; shared expert of token-parallel steps: 1: MXFP8 (weights converted at start), 2: BF16, faster images at 65 - 256 rows a GPU
+    dq s_sh8,        ergo_sh8           ; shared expert of token-parallel steps: 1: MXFP8 (weights converted at start), 2: BF16, k_cb_sh16_* at 65 - 256 rows a GPU
     dq s_router_fused, ergo_router_fused ; 1: small steps (<= 224 rows) run router GEMM, top-8 and expert buckets as one dispatch
     dq s_router_big, ergo_router_big    ; larger steps of up to this many rows (at most 2,048; 0 = off) do so too, with 64-row router tiles
     dq s_scat_shadd, ergo_scat_shadd    ; steps of up to this many rows with the shared expert on the second queue (0 = off): one kernel scatters and adds it
@@ -224,7 +224,7 @@ int_flag_tbl:
     dq s_dsp_fnorm,  g_dsp_fast_norm    ; 1: the drafter's residual add + norm with all loads in flight at once (same bits)
     dq s_lm_dense,   ergo_lm_dense      ; 1: LM heads of 17..48 / 49..96 rows through k_cb_lmhead_m48 / m96_ergo, larger ones through ergo_dense_lmhead
     dq s_qkvf,       ergo_qkv_fused     ; 1: steps of up to 224 rows compute QKV, norms, RoPE and the KV write in one kernel
-    dq s_attn_gl,    ergo_attn_gl       ; N > 0: global-layer attention of decode / verify tiles through k_cb_attn_gl_bf16 in about N workgroups
+    dq s_attn_gl,    ergo_attn_gl       ; N > 0: global-layer attention of decode / verify tiles through k_cb_attn_gl_bf16 in about N workgroups (at most 512)
     dq s_swaf,       ergo_swa_fused     ; 1: small steps without prefill tiles run sliding-window attention as one kernel, without a merge
     dq s_qkvt,       ergo_qkv_tiles     ; other steps of up to this many rows: the same in row tiles (0 = off)
     dq s_swaw,       ergo_swa_wave      ; other steps of up to this many rows: sliding-window attention as one kernel without key splits (0 = off)

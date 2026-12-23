@@ -108,7 +108,7 @@ bits 64
 %define AR_KARG 160
 %endif
 
-; ---- registers ---------------------------------------------------------------
+; ---- registers (names: see the kernarg above) ----------------------------------
 ; s[0:1] kernarg, s2 tgid, s9 exec save, s11 0x80000000, s12 0xFFFF0000, s13 0x00010001
 ; s[16+2r] RS push base of peer r, s[24+2r] AG push base, s[32:33] local_in, s[34:35] res_io
 ; s36 rank, s37 M, s38 rs_slot, s39 ag_slot, s40 nwg, s41 spin, s[42:43] own RS, s[46:47] own AG

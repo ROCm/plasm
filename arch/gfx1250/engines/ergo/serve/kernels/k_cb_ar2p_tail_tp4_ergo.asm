@@ -27,16 +27,18 @@
 ; Inboxes as in k_cb_ar_tail_tp4_ergo: [slot << 26][rank << 24][row], rows of 4 KiB, 0x8000 = not arrived; but the own
 ; partial of the first hop lies at [slot << 26][rank << 24] + OWN_OFF: k_cb_ar1w_tail_tp4_ergo leaves its exchange records at the
 ; start of the own rank's range of the reduce-scatter inbox and does not clear them. Hence M <= 2048.
+
 ; No deadlock, for any M: producers wait for nothing, reduce waves for producers, tails for reduce waves. A queue hands out the
 ; workgroups of a dispatch, and of successive dispatches, in this order, so when a tail holds a slot, everything it waits for
 ; on its GPU has had one. On another GPU the producer has the barrier bit: it starts when the collective before it is complete,
 ; with no polling wave around. Work on the second queue (the shared expert) is waited for in front of a producer only, never by a
 ; polling wave.
+
 ; Slot reuse: each inbox slot has one reader, this dispatch on the GPU that owns it, and it puts 0x8000 back as soon as it
 ; has the data. A producer starts after the previous collective of its GPU (barrier bit), and a tail ends only when the
 ; reduce waves of all four GPUs have run. So when the producer of collective n + 2 runs anywhere, every GPU has started
 ; collective n + 1, hence has finished n: a slot written by n + 3 was restored one whole collective earlier.
-;
+
 ; Kernarg (160 B, the layout of k_cb_ar_tail_tp4_ergo; -DPROF: +0xA0 u64 stamps):
 ; +0x00 u64 rs_inbox[0..3]      +0x20 u64 ag_inbox[0..3]
 ; +0x40 u64 -
@@ -131,7 +133,7 @@ bits 64
 %define AR_KARG 160
 %endif
 
-; ---- registers ---------------------------------------------------------------
+; ---- registers (names: see the kernarg above) ----------------------------------
 ; s[0:1] kernarg, s2 workgroup, then row m; s3 wave, s10 / s15 permlanex16 selectors, s11 0x80000000, s12 0xFFFF0000
 ; reduce: s[16+2r] reduce-scatter inbox of GPU r (loaded only), s[24+2p] AG inbox of GPU p -> its line of my row
 ; tail: s[34:35] res, s[80:81] out, s[72:79] vectors, all at the wave's quarter

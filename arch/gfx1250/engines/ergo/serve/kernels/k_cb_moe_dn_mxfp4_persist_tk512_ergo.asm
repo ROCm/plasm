@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_moe_dn_mxfp4_persist_tk512_ergo.asm
 ; Ergo expert down projection (EP4, 64 experts/GPU): K = 4096 (expert intermediate),

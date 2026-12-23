@@ -181,6 +181,7 @@ default rel
 %define CB_GW_BYTES             (CB_GW_PART_B + CB_GW_PART_ROWS * MS_Q_PER_GPU * 8)
 ; k_cb_attn_gl_bf16_ergo keeps its partials (32 KB + 512 B a workgroup) in the last CB_GL_ROWS rows of both areas
 %define CB_GL_MAX_WG            4096
+%define CB_GL_MAX_TGT           512             ; largest --attn-gl target; 1,024 hung a GPU in a 512-row step, cause unknown
 %define CB_GL_ROWS              (CB_GL_MAX_WG * 4)
 %define CB_GL_O_OFF             ((CB_GW_PART_ROWS - CB_GL_ROWS) * MS_Q_PER_GPU * 128 * 4)
 %define CB_GL_ML_OFF            (CB_GW_PART_B + (CB_GW_PART_ROWS - CB_GL_ROWS) * MS_Q_PER_GPU * 8)
@@ -397,7 +398,7 @@ default rel
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
 %define CK_SWA_WAVE             (CK_SWA_FUSED + 2)      ; kernels/k_cb_attn_swa_w16_ergo, _w32: SWA of large steps, no key splits
 %define SWW_W16_TILES           32              ; more tiles take _w32 (32 rows a wave)
-%define SWW_MAX_TILES           192             ; steps of more tiles: only the decode tiles, _q16 is faster on the prefill tiles
+%define SWW_MAX_TILES           192             ; steps of more tiles: only the decode tiles; the prefill tiles take _q16
 %define CK_QKV_TILES            (CK_SWA_WAVE + 2)       ; kernels/k_cb_qkv_tiles_mNNN_sS_ergo: QKV GEMM + norm + RoPE + KV write of large
 %define CK_QKV_TILES_N          15                      ;   steps, images in the order of CB_QKT_IMAGES
 %define CB_QKT_MAX              4096                    ; rows (cb_qkt_tbl)
@@ -410,7 +411,7 @@ default rel
 %define SH8_CNT_B               (32 * 1024)     ; arrival counters of up, then of down
 %define CK_SH16                 (CK_SH8 + 3)    ; kernels/k_cb_sh16_up_ergo, _dn: the same method in BF16
 %define SH16_LDS                221184          ; with 768 VGPRs: fits a CU beside an expert workgroup (k_cb_sh8_* do not)
-%define SH16_MIN_N              65              ; rows a GPU they are used for; the dense images are faster outside
+%define SH16_MIN_N              65              ; rows a GPU they are used for; the dense images outside
 %define SH16_MAX_N              256
 %define CK_MOE_FUSED            (CK_SH16 + 2)           ; kernels/k_cb_moe_fused_m64_ergo (expert up + down in one dispatch, --moe-fused)
 %define CK_MOE_FUSED_C4         (CK_MOE_FUSED + 1)      ; the same in clusters of 4 that share weight reads (--moe-fused-c4)
@@ -830,12 +831,12 @@ global ergo_sh_q2, ergo_shq2_max
 extern kfd_mgpu_signal_nobar
 ergo_sh_q2:         dd 1                ; 1 (needs the second AQL queue): token-parallel steps run the shared expert on queue B, beside
                                         ;    the router, the expert buckets and the routed experts of queue A
-ergo_shq2_max:      dd 2048             ; ... in steps of up to this many rows (larger ones are no faster)
+ergo_shq2_max:      dd 2048             ; ... in steps of up to this many rows
 cb_shq2_now:        dd 0                ; this step takes that path
 global ergo_sh8
 ergo_sh8:           dd 0                ; 1: at start the whole shared-expert weights of every GPU become MXFP8 in place of BF16, and
-                                        ;    token-parallel steps compute the shared expert in MXFP8 (cb_disp_sh8)
-                                        ; 2: BF16 as with 0, with faster images at SH16_MIN_N .. SH16_MAX_N rows a GPU
+                                        ;    token-parallel steps compute the shared expert in MXFP8 (see cb_disp_sh8)
+                                        ; 2: BF16 as with 0, k_cb_sh16_* at SH16_MIN_N .. SH16_MAX_N rows a GPU
 align 8
 cb_sh8_scale_off:   dq (32 << 20), 0, (96 << 20), (64 << 20)    ; see cb_sh8_init
 m_cb_sh8:           db 'ERGO-CB: token-parallel shared expert in MXFP8',10,0
@@ -3940,7 +3941,7 @@ cb_disp_router_fused:
     ret
 
 ; cb_disp_moe_fused(edi = g, esi = M, edx = max_tiles, rcx = ErgoLayer*): expert up + down GEMM of the 64-row tiles as one
-; dispatch (gen/gen_moe_fused.py), with the barrier bit. moe_pre_q4 / sc + buckets -> tile_mid_q4 / sc, tile_dn_f32
+; dispatch (see gen/gen_moe_fused.py), with the barrier bit. moe_pre_q4 / sc + buckets -> tile_mid_q4 / sc, tile_dn_f32
 cb_disp_moe_fused:
     push    rbx
     push    rbp
@@ -5018,6 +5019,9 @@ cb_build_gl:
     dec     r11d
     jnz     .sum
     mov     r8d, [ergo_attn_gl]
+    mov     eax, CB_GL_MAX_TGT
+    cmp     r8d, eax
+    cmova   r8d, eax
     mov     eax, CB_GL_MAX_WG       ; sum of 2 * ceil() <= target + 2 * tiles
     sub     eax, ecx
     sub     eax, ecx
@@ -5669,7 +5673,7 @@ cb_ov_next_sig:
     ret
 
 ; cb_shq2_start(edi = g, rsi = CbGpuWs*, rdx = ErgoLayer*, ecx = M): the token-parallel shared expert of GPU g (rows r0 .. r0 + n - 1,
-; as in .shtp_g) on the second queue. It starts once the packet before (the router GEMM, whose barrier waited for x_bf16) has
+; see .shtp_g) on the second queue. It starts once the packet before (the router GEMM, whose barrier waited for x_bf16) has
 ; launched; cb_ov_sig[g] fires when the normed-output source sh_f32 is complete. n = 0: nothing is enqueued.
 cb_shq2_start:
     push    rbx
@@ -6628,7 +6632,7 @@ muse_cb_forward_816b:
     call    cb_gw_attn
     jmp     .gqa_done
 .gw_no:
-    ; A4 + A4b in one kernel: sliding-window layer, decode / verify tiles only, BF16 pools (contract: gen/gen_attn_swa_fused.py)
+    ; A4 + A4b in one kernel: sliding-window layer, decode / verify tiles only, BF16 pools (contract: see gen/gen_attn_swa_fused.py)
     cmp     dword [ergo_swa_fused], 0
     je      .swf_no
     cmp     dword [ergo_attn_bf16], 0

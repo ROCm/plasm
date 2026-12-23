@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; k_cb_ergo_moe_norm_scatter_bf16.asm
 ; Tuned & hazard-fixed gfx1250 Ergo per-expert RMSNorm + weighted MoE combine -> BF16

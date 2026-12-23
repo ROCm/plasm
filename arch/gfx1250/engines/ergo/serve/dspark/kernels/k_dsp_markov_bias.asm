@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/dspark/kernels/k_dsp_markov_bias.asm
 ; DSpark vanilla Markov head, one draft step, this GPU's vocab shard (65536 columns):

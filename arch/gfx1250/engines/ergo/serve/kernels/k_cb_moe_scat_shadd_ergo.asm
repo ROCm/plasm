@@ -1,6 +1,5 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
-
 ; ============================================================================
 ; serve/kernels/k_cb_moe_scat_shadd_ergo.asm - expert scatter + the token-parallel shared expert's normed rows
 ;

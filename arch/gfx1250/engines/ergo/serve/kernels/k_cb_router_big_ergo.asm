@@ -1,6 +1,5 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
-
 ; ============================================================================
 ; serve/kernels/k_cb_router_big_ergo.asm - router GEMM + top-8 + expert buckets, one dispatch, large steps
 ;

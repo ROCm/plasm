@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_attn_dec_bf16.py: gfx1250 Ergo decode / verify attention on long contexts, BF16 compute, FP8 KV: the math of
 agy/gen_attn_pf_bf16_r32.py (BQ 8, 2 waves a workgroup) with a new load path. That one spent most of its time waiting for keys:
   - the 4 page ids of a wave come from one scalar load issued a tile ahead (was: one load + wait a page);
@@ -344,7 +347,7 @@ def t_plus(n):
     return f
 
 
-# ---- QK: steps (pair j, k-group w, key-block kt); each converted K fragment feeds blocks a and b
+# ---- QK steps: see gen/agy/gen_attn_pf_bf16_r32.py
 QK_STEPS = [(j, w, 2 * j + h) for j in range(4) for w in range(4) for h in range(2)]
 
 
@@ -641,9 +644,7 @@ e(f"    R4_S_MOV_B32_LIT {S_CATT},   0x3E0293EE")
 e(f"    R4_S_MOV_B32_LIT {S_NEG1E30},0xF193E593")
 e(f"    R4_S_MOV_B32_LIT {S_E8},     0x7F7F7F7F")
 
-# program id -> (tile, kv head, split)
-# work map (kernarg +0x60, optional): one u32 a workgroup = kvh:1 | tile:10 | split:10 | n_splits of the tile:11, so that
-# every tile has splits in proportion to its context (equal work a workgroup)
+# program id -> (tile, kv head, split), or the work map: see gen/agy/gen_attn_pf_bf16_r32.py
 e(f"    R4_S_OR_B32 {S_T1}, 82, 83")
 e(f"    R4_S_CMP_EQ_U32 {S_T1}, R_IMM(0)")
 e("    R4_S_CBRANCH_SCC1 .no_map")
@@ -696,7 +697,7 @@ e("    R4_V_LSHRREV_B32_E32 2, R_IMM(4), 0")
 e("    R4_V_AND_B32_E32 2, R_IMM(1), 2")
 e("    R4_V_AND_B32_E32 0, R_IMM(31), 0")
 
-# key range of this split: [A0, A1), NITER tiles of 128
+# key range [A0, A1): see gen/agy/gen_attn_pf_bf16_r32.py
 e(f"    R4_S_MOV_B32 {S_T1}, R_IMM(0)")
 e(f"    R4_S_CMP_EQ_U32 {S_WIN}, R_IMM(0)")
 e("    R4_S_CBRANCH_SCC1 .t0_done")
@@ -953,7 +954,7 @@ for st in range(NST):
     if st == NST - 1:
         br("R4_S_BRANCH .kv0")
 
-# ---- epilogue: n_splits == 0 -> bf16 O / l; else f32 O partial [split, M, 16, 128] and (m, l) [split, M, 16, 2]
+# ---- epilogue: see gen/agy/gen_attn_pf_bf16_r32.py
 label(".epilogue")
 e(f"    R4_S_CMP_EQ_U32 {S_NSPLITS}, R_IMM(0)")
 br("R4_S_CBRANCH_SCC1 .epi_fused")
