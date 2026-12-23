@@ -255,6 +255,9 @@ bits 64
     SSQ32                VR
     ROW_RSQ              64
     STAMP 8
+%if AR_HOPS == 1
+    R4_S_WAIT_LOADCNT    0                          ; next_w: loaded after the addend, no poll since
+%endif
     %assign _i 0
     %rep 16
     PK_MUL_F32           (VB + 2 * _i), (VR + 2 * _i), 24
