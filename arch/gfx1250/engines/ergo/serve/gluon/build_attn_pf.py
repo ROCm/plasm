@@ -3,20 +3,27 @@
     python3 build_attn_pf.py [BQ:TILE_N:BUFS:WARPS ...]      (default: the production config)
 
 Writes <serve>/build/gluon/<tag>.{hsaco,s,json,...}; then, with --import (needs nasm and an llvm-objdump
-that knows gfx1250), <serve>/build/<tag>.bin + .inc. Example values for the runtime ints are odd so Triton
-does not specialize them (1 -> constexpr, multiples of 16 -> divisibility hints).
+that knows gfx1250), <serve>/build/<tag>.bin + .asm + .inc. Import passes through hsaco2plasm.py, which
+enforces the gfx1250 tdm-context-save-hazard rule (v_nop directly after every tensor instruction, branches
+remapped, INST_PREF_SIZE updated) and verifies the resulting image has 0 unguarded tensor instructions.
+Example values for the runtime ints are odd so Triton does not specialize them (1 -> constexpr, multiples
+of 16 -> divisibility hints).
 """
 
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SERVE = HERE.parent
 ROOT = HERE.parents[5]
 TOOLS = ROOT / "arch" / "gfx1250" / "tools" / "gluon2plasm"
+sys.path.insert(0, str(TOOLS.parent))
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE))
+import tdm_vnop  # noqa: E402
 
 PROD = ["16:64:2:4"]
 
@@ -70,11 +77,25 @@ def compile_one(bq, tn, nb, nw, out):
 
 
 def import_one(tag, out, objdump):
+    dest = SERVE / "build"
     subprocess.run(
-        [sys.executable, str(TOOLS / "hsaco2plasm.py"), tag, "--build", str(out), "--out", str(SERVE / "build"),
+        [sys.executable, str(TOOLS / "hsaco2plasm.py"), tag, "--build", str(out), "--out", str(dest),
          "--objdump", objdump],
         check=True,
     )
+    bin_path = dest / f"{tag}.bin"
+    asm_path = dest / f"{tag}.asm"
+    total, bad = tdm_vnop.check_bytes(bin_path.read_bytes()[256:])
+    if bad:
+        raise SystemExit(f"{tag}: {len(bad)} / {total} tensor instructions lack immediate v_nop")
+    nasm = os.environ.get("NASM") or shutil.which("nasm")
+    if nasm:
+        with tempfile.TemporaryDirectory() as td:
+            chk = Path(td) / "k.bin"
+            subprocess.run([nasm, "-f", "bin", str(asm_path), "-o", str(chk)], check=True)
+            if chk.read_bytes() != bin_path.read_bytes():
+                raise SystemExit(f"{tag}: NASM reassembly of {asm_path} differs from {bin_path}")
+    print(f"    tdm v_nop check OK: 0 / {total} bad in {asm_path.name}")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 ; Split-KV paged FP8 GQA (head_dim 128, group 8) for tiles of up to 8 rows, one wave a workgroup.
 ; Kernarg ABI, grid and outputs as k_cb_gqa_pair_fp8_ergo.inc. Launch: block 32,
 ; grid = n_tiles * kv_heads * max(n_splits, 1) workgroups, LDS 56832 B, 1024 VGPRs.
-; Code 33176 B. See the generator docstring for the schedule.
+; Code 33304 B. See the generator docstring for the schedule.
 bits 64
 %define K_CB_GQA_VERIFY_FP8_ERGO_LDS 56832
 %define K_CB_GQA_VERIFY_FP8_ERGO_BLOCK_X 32
@@ -415,41 +415,49 @@ bits 64
     dd 0x80558064  ; s_add_co_u32 s85, s100, 0
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b08  ; s_add_co_u32 s86, s8, s27
     dd 0x82572109  ; s_add_co_ci_u32 s87, s9, s33
     dd 0x8055ff64, 0x00000900  ; s_add_co_u32 s85, s100, 0x900
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c08  ; s_add_co_u32 s86, s8, s28
     dd 0x82572209  ; s_add_co_ci_u32 s87, s9, s34
     dd 0x8055ff64, 0x00001200  ; s_add_co_u32 s85, s100, 0x1200
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d08  ; s_add_co_u32 s86, s8, s29
     dd 0x82572309  ; s_add_co_ci_u32 s87, s9, s35
     dd 0x8055ff64, 0x00001b00  ; s_add_co_u32 s85, s100, 0x1b00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561a0a  ; s_add_co_u32 s86, s10, s26
     dd 0x8257200b  ; s_add_co_ci_u32 s87, s11, s32
     dd 0x8055ff64, 0x00002400  ; s_add_co_u32 s85, s100, 0x2400
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b0a  ; s_add_co_u32 s86, s10, s27
     dd 0x8257210b  ; s_add_co_ci_u32 s87, s11, s33
     dd 0x8055ff64, 0x00002d00  ; s_add_co_u32 s85, s100, 0x2d00
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c0a  ; s_add_co_u32 s86, s10, s28
     dd 0x8257220b  ; s_add_co_ci_u32 s87, s11, s34
     dd 0x8055ff64, 0x00003600  ; s_add_co_u32 s85, s100, 0x3600
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d0a  ; s_add_co_u32 s86, s10, s29
     dd 0x8257230b  ; s_add_co_ci_u32 s87, s11, s35
     dd 0x8055ff64, 0x00003f00  ; s_add_co_u32 s85, s100, 0x3f00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0xbfc50000  ; s_wait_xcnt 0x0
     dd 0xbf88ff83  ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xbf864000  ; s_set_vgpr_msb 0x4000
@@ -516,41 +524,49 @@ bits 64
     dd 0x80558064  ; s_add_co_u32 s85, s100, 0
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b08  ; s_add_co_u32 s86, s8, s27
     dd 0x82572109  ; s_add_co_ci_u32 s87, s9, s33
     dd 0x8055ff64, 0x00000900  ; s_add_co_u32 s85, s100, 0x900
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c08  ; s_add_co_u32 s86, s8, s28
     dd 0x82572209  ; s_add_co_ci_u32 s87, s9, s34
     dd 0x8055ff64, 0x00001200  ; s_add_co_u32 s85, s100, 0x1200
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d08  ; s_add_co_u32 s86, s8, s29
     dd 0x82572309  ; s_add_co_ci_u32 s87, s9, s35
     dd 0x8055ff64, 0x00001b00  ; s_add_co_u32 s85, s100, 0x1b00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561a0a  ; s_add_co_u32 s86, s10, s26
     dd 0x8257200b  ; s_add_co_ci_u32 s87, s11, s32
     dd 0x8055ff64, 0x00002400  ; s_add_co_u32 s85, s100, 0x2400
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b0a  ; s_add_co_u32 s86, s10, s27
     dd 0x8257210b  ; s_add_co_ci_u32 s87, s11, s33
     dd 0x8055ff64, 0x00002d00  ; s_add_co_u32 s85, s100, 0x2d00
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c0a  ; s_add_co_u32 s86, s10, s28
     dd 0x8257220b  ; s_add_co_ci_u32 s87, s11, s34
     dd 0x8055ff64, 0x00003600  ; s_add_co_u32 s85, s100, 0x3600
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d0a  ; s_add_co_u32 s86, s10, s29
     dd 0x8257230b  ; s_add_co_ci_u32 s87, s11, s35
     dd 0x8055ff64, 0x00003f00  ; s_add_co_u32 s85, s100, 0x3f00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0xbfc50000  ; s_wait_xcnt 0x0
     dd 0xbf88ff83  ; s_wait_alu depctr_vm_vsrc(0)
     dd 0x7e0e0234  ; v_mov_b32_e32 v7, s52
@@ -1333,12 +1349,12 @@ bits 64
     dd 0xdbfc1b30, 0x4c000004  ; ds_load_b128 v[76:79], v4 offset:6960
     dd 0xbec90080  ; s_mov_b32 s73, 0
     dd 0xbf862000  ; s_set_vgpr_msb 0x2000
-; 00000000000020e4 <L_tile>:
+; 0000000000002124 <L_tile>:
     dd 0xbf0a3318  ; s_cmp_lt_u32 s24, s51
-    dd 0xbfa207e5  ; s_cbranch_scc1 L_bnd
+    dd 0xbfa207ed  ; s_cbranch_scc1 L_bnd
     dd 0x8065c018  ; s_add_co_u32 s101, s24, 64
     dd 0xbf086865  ; s_cmp_gt_u32 s101, s104
-    dd 0xbfa207e2  ; s_cbranch_scc1 L_bnd
+    dd 0xbfa207ea  ; s_cbranch_scc1 L_bnd
     dd 0x9665ff4e, 0x00004a00  ; s_mul_i32 s101, s78, 0x4a00
     dd 0x804fff65, 0x00004800  ; s_add_co_u32 s79, s101, 0x4800
     dd 0x8045ff65, 0x00002400  ; s_add_co_u32 s69, s101, 0x2400
@@ -1403,41 +1419,49 @@ bits 64
     dd 0x80558064  ; s_add_co_u32 s85, s100, 0
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b08  ; s_add_co_u32 s86, s8, s27
     dd 0x82572109  ; s_add_co_ci_u32 s87, s9, s33
     dd 0x8055ff64, 0x00000900  ; s_add_co_u32 s85, s100, 0x900
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c08  ; s_add_co_u32 s86, s8, s28
     dd 0x82572209  ; s_add_co_ci_u32 s87, s9, s34
     dd 0x8055ff64, 0x00001200  ; s_add_co_u32 s85, s100, 0x1200
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d08  ; s_add_co_u32 s86, s8, s29
     dd 0x82572309  ; s_add_co_ci_u32 s87, s9, s35
     dd 0x8055ff64, 0x00001b00  ; s_add_co_u32 s85, s100, 0x1b00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561a0a  ; s_add_co_u32 s86, s10, s26
     dd 0x8257200b  ; s_add_co_ci_u32 s87, s11, s32
     dd 0x8055ff64, 0x00002400  ; s_add_co_u32 s85, s100, 0x2400
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b0a  ; s_add_co_u32 s86, s10, s27
     dd 0x8257210b  ; s_add_co_ci_u32 s87, s11, s33
     dd 0x8055ff64, 0x00002d00  ; s_add_co_u32 s85, s100, 0x2d00
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c0a  ; s_add_co_u32 s86, s10, s28
     dd 0x8257220b  ; s_add_co_ci_u32 s87, s11, s34
     dd 0x8055ff64, 0x00003600  ; s_add_co_u32 s85, s100, 0x3600
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d0a  ; s_add_co_u32 s86, s10, s29
     dd 0x8257230b  ; s_add_co_ci_u32 s87, s11, s35
     dd 0x8055ff64, 0x00003f00  ; s_add_co_u32 s85, s100, 0x3f00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0xbfc50000  ; s_wait_xcnt 0x0
     dd 0xbf88ff83  ; s_wait_alu depctr_vm_vsrc(0)
     dd 0x7e0e0234  ; v_mov_b32_e32 v7, s52
@@ -2535,8 +2559,8 @@ bits 64
     dd 0xcc6a00f0, 0x1fc33180  ; v_wmma_f32_16x16x64_fp8_fp8 v[240:247] /*v[496:503]*/, v[128:135], v[152:159] /*v[664:671]*/, v[240:247] /*v[496:503]*/
     dd 0xcc6a00f8, 0x1fe33188  ; v_wmma_f32_16x16x64_fp8_fp8 v[248:255] /*v[504:511]*/, v[136:143], v[152:159] /*v[664:671]*/, v[248:255] /*v[504:511]*/
     dd 0xbf865800  ; s_set_vgpr_msb 0x5800
-    dd 0xbfa00b65  ; s_branch L_next
-; 0000000000004080 <L_bnd>:
+    dd 0xbfa00b6d  ; s_branch L_next
+; 00000000000040e0 <L_bnd>:
     dd 0x9665ff4e, 0x00004a00  ; s_mul_i32 s101, s78, 0x4a00
     dd 0x804fff65, 0x00004800  ; s_add_co_u32 s79, s101, 0x4800
     dd 0x8045ff65, 0x00002400  ; s_add_co_u32 s69, s101, 0x2400
@@ -2601,41 +2625,49 @@ bits 64
     dd 0x80558064  ; s_add_co_u32 s85, s100, 0
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b08  ; s_add_co_u32 s86, s8, s27
     dd 0x82572109  ; s_add_co_ci_u32 s87, s9, s33
     dd 0x8055ff64, 0x00000900  ; s_add_co_u32 s85, s100, 0x900
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c08  ; s_add_co_u32 s86, s8, s28
     dd 0x82572209  ; s_add_co_ci_u32 s87, s9, s34
     dd 0x8055ff64, 0x00001200  ; s_add_co_u32 s85, s100, 0x1200
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d08  ; s_add_co_u32 s86, s8, s29
     dd 0x82572309  ; s_add_co_ci_u32 s87, s9, s35
     dd 0x8055ff64, 0x00001b00  ; s_add_co_u32 s85, s100, 0x1b00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561a0a  ; s_add_co_u32 s86, s10, s26
     dd 0x8257200b  ; s_add_co_ci_u32 s87, s11, s32
     dd 0x8055ff64, 0x00002400  ; s_add_co_u32 s85, s100, 0x2400
     dd 0xbeda0024  ; s_mov_b32 s90, s36
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561b0a  ; s_add_co_u32 s86, s10, s27
     dd 0x8257210b  ; s_add_co_ci_u32 s87, s11, s33
     dd 0x8055ff64, 0x00002d00  ; s_add_co_u32 s85, s100, 0x2d00
     dd 0xbeda0025  ; s_mov_b32 s90, s37
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561c0a  ; s_add_co_u32 s86, s10, s28
     dd 0x8257220b  ; s_add_co_ci_u32 s87, s11, s34
     dd 0x8055ff64, 0x00003600  ; s_add_co_u32 s85, s100, 0x3600
     dd 0xbeda0026  ; s_mov_b32 s90, s38
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0x80561d0a  ; s_add_co_u32 s86, s10, s29
     dd 0x8257230b  ; s_add_co_ci_u32 s87, s11, s35
     dd 0x8055ff64, 0x00003f00  ; s_add_co_u32 s85, s100, 0x3f00
     dd 0xbeda0027  ; s_mov_b32 s90, s39
     dd 0xd0710001, 0x7c000000, 0x7c7c5854  ; tensor_load_to_lds s[84:87], s[88:95]
+    dd 0x7e000000  ; v_nop
     dd 0xbfc50000  ; s_wait_xcnt 0x0
     dd 0xbf88ff83  ; s_wait_alu depctr_vm_vsrc(0)
     dd 0x7e0e0234  ; v_mov_b32_e32 v7, s52
@@ -4505,14 +4537,14 @@ bits 64
     dd 0xcc6a00f0, 0x1fc33180  ; v_wmma_f32_16x16x64_fp8_fp8 v[240:247] /*v[496:503]*/, v[128:135], v[152:159] /*v[664:671]*/, v[240:247] /*v[496:503]*/
     dd 0xcc6a00f8, 0x1fe33188  ; v_wmma_f32_16x16x64_fp8_fp8 v[248:255] /*v[504:511]*/, v[136:143], v[152:159] /*v[664:671]*/, v[248:255] /*v[504:511]*/
     dd 0xbf865800  ; s_set_vgpr_msb 0x5800
-; 0000000000006e14 <L_next>:
+; 0000000000006e94 <L_next>:
     dd 0x80498149  ; s_add_co_u32 s73, s73, 1
     dd 0x8018c018  ; s_add_co_u32 s24, s24, 64
     dd 0x804e814e  ; s_add_co_u32 s78, s78, 1
     dd 0xbf06834e  ; s_cmp_eq_u32 s78, 3
     dd 0x984e4e80  ; s_cselect_b32 s78, 0, s78
     dd 0xbf0a4849  ; s_cmp_lt_u32 s73, s72
-    dd 0xbfa2ecad  ; s_cbranch_scc1 L_tile
+    dd 0xbfa2ec9d  ; s_cbranch_scc1 L_tile
     dd 0x7e000000  ; v_nop
     dd 0x7e000000  ; v_nop
     dd 0xbf860083  ; s_set_vgpr_msb 0x83
@@ -4776,7 +4808,7 @@ bits 64
     dd 0xee06c00c, 0x6a000000, 0x000030d1  ; global_store_b64 v209, v[212:213], s[12:13] offset:48
     dd 0xbfc10000  ; s_wait_storecnt 0x0
     dd 0xbfa002bc  ; s_branch L_done
-; 000000000000768c <L_fused>:
+; 000000000000770c <L_fused>:
     dd 0x4ba01c14  ; v_add_nc_u32_e32 v208, s20, v14
     dd 0xd72c00d0, 0x020023d0  ; v_mul_lo_u32 v208, v208, s17
     dd 0x4ba1a016  ; v_add_nc_u32_e32 v208, s22, v208
@@ -5155,7 +5187,7 @@ bits 64
     dd 0xee074004, 0x78000000, 0x0006c0d0  ; global_store_b128 v208, v[240:243] /*v[496:499]*/, s[4:5] offset:1728
     dd 0xee074004, 0x7c000000, 0x0006e0d0  ; global_store_b128 v208, v[248:251] /*v[504:507]*/, s[4:5] offset:1760
     dd 0xbf864400  ; s_set_vgpr_msb 0x4400
-; 000000000000817c <L_done>:
+; 00000000000081fc <L_done>:
     dd 0xbefe0021  ; s_mov_b32 exec_lo, s33
     dd 0xbfc10000  ; s_wait_storecnt 0x0
     dd 0xbfc60000  ; s_wait_dscnt 0x0

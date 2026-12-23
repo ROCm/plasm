@@ -21,6 +21,8 @@ Tiles: i32[n_tiles, 4] = {tok_offset, seq_pos, req_slot, tile_m (1..BLOCK_Q)}. S
 TILE_N-key chunks [s * cps, (s + 1) * cps) of [t0, seq_pos + tile_m), t0 = (window start of the tile's first
 row) & ~15, cps = ceil(n_chunks / n_splits). An empty split writes m = -inf, l = 0, O = 0.
 Grid: 1-D, n_tiles * NKV * max(n_splits, 1) programs; program = (tile * NKV + kv_head) * ns + split.
+gfx1250 tdm-context-save-hazard: build_attn_pf.py --import (via hsaco2plasm.py / tdm_vnop.py) enforces
+an immediate v_nop after every tensor instruction, remaps branches, and updates INST_PREF_SIZE.
 """
 
 import triton.language as tl

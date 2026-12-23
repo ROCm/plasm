@@ -12,17 +12,23 @@ Plasm blob layout (same as `nasm -f bin` of a hand-written Plasm kernel):
 
 The generated .asm reproduces the blob byte for byte: `db` for the
 descriptor, `dd`/`db` for code, one comment per instruction with the
-llvm-objdump text. Branch targets need no fixup: the code is copied whole and
-gfx1250 branches are PC-relative. The tool refuses code objects with
-relocations, and kernels that call other functions.
+llvm-objdump text. The code is copied whole (gfx1250 branches are
+PC-relative), with one change: a v_nop is put directly behind every tensor
+instruction that lacks it (tdm_vnop.py: the compiler may not know that rule);
+the branches across it and the descriptor's INST_PREF_SIZE follow. The tool
+refuses code objects with relocations, and kernels that call other functions.
 
 Usage:
   co2plasm.py KERNEL.co SYMBOL OUT.asm [--blob OUT.bin] [--header FILE]
               [--objdump PATH]
   --header: text placed (as `;` comments) at the top: provenance, license.
 
-Check: the tool assembles OUT.asm with $NASM (or `nasm`) when --verify is
-given and compares the result with the blob it built.
+Check: when --verify is given, the tool assembles OUT.asm with $NASM (or `nasm`),
+compares the assembled bytes with the blob it built, and proves exact
+instruction-stream equivalence against the original .co (identical except the
+inserted v_nop after tensor instructions, every branch target remapped, 0 in
+s_clause, 0 non-branch PC-relative instructions, descriptor equal except entry
+offset and INST_PREF_SIZE).
 """
 
 import argparse
@@ -31,6 +37,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tdm_vnop  # noqa: E402
 
 KD_SIZE = 64
 CODE_OFF = 256
@@ -138,6 +147,17 @@ def main():
     for _, txt in rel:
         if txt.startswith("s_swappc") or txt.startswith("s_call"):
             sys.exit(f"kernel calls a function ({txt}); not supported")
+    orig_code = code
+    orig_kd = bytes(kd)
+    orig_rel = dict(rel)
+    try:
+        fixed, rows, added = tdm_vnop.add_vnop(code, orig_rel)
+    except tdm_vnop.Unsupported as e:
+        sys.exit(f"{a.co}: {e}")
+    if added:
+        tdm_vnop.set_pref_size(kd, len(code), len(fixed))
+        code = fixed
+        rel = [(off, txt) for off, _, txt in rows if txt != "(data / padding)"]
     starts = {off: txt for off, txt in rel}
 
     lines = []
@@ -179,8 +199,16 @@ def main():
             got = open(outb, "rb").read()
         if got != blob:
             sys.exit("VERIFY FAILED: assembled .asm differs from the blob")
-        print(f"VERIFY OK: {a.out_asm} assembles to the {len(blob)}-byte blob "
-              f"({len(rel)} instructions)")
+        try:
+            eq = tdm_vnop.verify_equivalence(orig_kd, orig_code, orig_rel, got, a.objdump)
+        except tdm_vnop.Unsupported as e:
+            sys.exit(f"VERIFY FAILED: {e}")
+        print(
+            f"VERIFY OK: {a.out_asm} assembles to the {len(blob)}-byte blob "
+            f"({len(rel)} instructions, {eq['tensor']} tensor, +{eq['inserted']} v_nop, "
+            f"{eq['branches']} branches remapped [{eq['moved']} moved], "
+            f"{eq['clause_tensor']} in s_clause, 0 non-branch PC-rel)"
+        )
 
 
 if __name__ == "__main__":

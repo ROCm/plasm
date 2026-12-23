@@ -22,7 +22,7 @@ bits 64
 ; ---- AMDHSA kernel descriptor (compiler's; entry offset patched to 256) ----
     db 0x00, 0x54, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     db 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-    db 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x05, 0x00, 0x00
+    db 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0x05, 0x00, 0x00
     db 0x19, 0x00, 0x0f, 0xc0, 0x84, 0x01, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     times (256 - 64) db 0
 
@@ -98,1873 +98,1899 @@ bits 64
     dd 0xbed5004c    ; 0015c: s_mov_b32 s85, s76
     dd 0x84119901    ; 00160: s_lshl_b32 s17, s1, 25
     dd 0xd0710001, 0x7c080000, 0x7c7c500c    ; 00164: tensor_load_to_lds s[12:15], s[80:87] scope:SCOPE_DEV
-    dd 0x85568701    ; 00170: s_lshr_b32 s86, s1, 7
-    dd 0x8cd41030    ; 00174: s_or_b64 s[84:85], s[48:49], s[16:17]
-    dd 0x84828222    ; 00178: s_lshl_b64 s[2:3], s[34:35], 2
-    dd 0xbf880f9f    ; 0017c: s_wait_alu depctr_va_vdst(0)
-    dd 0xc405007c, 0x4080a8fe, 0x00000002    ; 00180: buffer_load_b32 v254, v2, s[84:87], null offen
-    dd 0xa9840204    ; 0018c: s_add_nc_u64 s[4:5], s[4:5], s[2:3]
-    dd 0xa9880208    ; 00190: s_add_nc_u64 s[8:9], s[8:9], s[2:3]
-    dd 0xf4002082, 0xf8000000    ; 00194: s_load_b64 s[2:3], s[4:5], 0x0
-    dd 0xbfc50000    ; 0019c: s_wait_xcnt 0x0
-    dd 0xf4002104, 0xf8000000    ; 001a0: s_load_b64 s[4:5], s[8:9], 0x0
-    dd 0xbe950090    ; 001a8: s_mov_b32 s21, 16
-    dd 0xbfc70000    ; 001ac: s_wait_kmcnt 0x0
-    dd 0x81e80203    ; 001b0: s_sub_co_i32 s104, s3, s2
-    dd 0x81eb0405    ; 001b4: s_sub_co_i32 vcc_hi, s5, s4
-    dd 0x8101bf68    ; 001b8: s_add_co_i32 s1, s104, 63
-    dd 0x8103bf6b    ; 001bc: s_add_co_i32 s3, vcc_hi, 63
-    dd 0x86059f01    ; 001c0: s_ashr_i32 s5, s1, 31
-    dd 0x86089f03    ; 001c4: s_ashr_i32 s8, s3, 31
-    dd 0x85059a05    ; 001c8: s_lshr_b32 s5, s5, 26
-    dd 0x85089a08    ; 001cc: s_lshr_b32 s8, s8, 26
-    dd 0x81010501    ; 001d0: s_add_co_i32 s1, s1, s5
-    dd 0x81030803    ; 001d4: s_add_co_i32 s3, s3, s8
-    dd 0x86478601    ; 001d8: s_ashr_i32 s71, s1, 6
-    dd 0x86018603    ; 001dc: s_ashr_i32 s1, s3, 6
-    dd 0xbf870009    ; 001e0: s_delay_alu instid0(SALU_CYCLE_1)
-    dd 0x81014701    ; 001e4: s_add_co_i32 s1, s1, s71
-    dd 0xbf860040    ; 001e8: s_set_vgpr_msb 64
-    dd 0xd7610000, 0x02010001    ; 001ec: v_writelane_b32 v0 /*v256*/, s1, 0
-    dd 0xbf028001    ; 001f4: s_cmp_gt_i32 s1, 0
-    dd 0xbf864000    ; 001f8: s_set_vgpr_msb 0x4000
-    dd 0xbfa10155    ; 001fc: s_cbranch_scc0 341
-    dd 0x81880048    ; 00200: s_sub_co_i32 s8, s72, s0
-    dd 0xbf860040    ; 00204: s_set_vgpr_msb 64
-    dd 0xd7610000, 0x02010221    ; 00208: v_writelane_b32 v0 /*v256*/, s33, 1
-    dd 0x86039f02    ; 00210: s_ashr_i32 s3, s2, 31
-    dd 0x9608084e    ; 00214: s_mul_i32 s8, s78, s8
-    dd 0x86099f4d    ; 00218: s_ashr_i32 s9, s77, 31
-    dd 0x84828202    ; 0021c: s_lshl_b64 s[2:3], s[2:3], 2
-    dd 0x84139908    ; 00220: s_lshl_b32 s19, s8, 25
-    dd 0x85568708    ; 00224: s_lshr_b32 s86, s8, 7
-    dd 0xbe88004d    ; 00228: s_mov_b32 s8, s77
-    dd 0xbf88ff83    ; 0022c: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf864000    ; 00230: s_set_vgpr_msb 0x4000
-    dd 0xd72c0002, 0x0202024e    ; 00234: v_mul_lo_u32 v2, s78, v1
-    dd 0x86019f00    ; 0023c: s_ashr_i32 s1, s0, 31
-    dd 0x860d9f4e    ; 00240: s_ashr_i32 s13, s78, 31
-    dd 0xa9820206    ; 00244: s_add_nc_u64 s[2:3], s[6:7], s[2:3]
-    dd 0xbe8c004e    ; 00248: s_mov_b32 s12, s78
-    dd 0xbf860040    ; 0024c: s_set_vgpr_msb 64
-    dd 0xd7610000, 0x02010422    ; 00250: v_writelane_b32 v0 /*v256*/, s34, 2
-    dd 0xaa862208    ; 00258: s_mul_u64 s[6:7], s[8:9], s[34:35]
-    dd 0xaa80000c    ; 0025c: s_mul_u64 s[0:1], s[12:13], s[0:1]
-    dd 0xa9860626    ; 00260: s_add_nc_u64 s[6:7], s[38:39], s[6:7]
-    dd 0xbe920057    ; 00264: s_mov_b32 s18, s87
-    dd 0xa9800006    ; 00268: s_add_nc_u64 s[0:1], s[6:7], s[0:1]
-    dd 0x86059f04    ; 0026c: s_ashr_i32 s5, s4, 31
-    dd 0x8cd41200    ; 00270: s_or_b64 s[84:85], s[0:1], s[18:19]
-    dd 0x7e000500    ; 00274: v_readfirstlane_b32 s0, v0
-    dd 0xbf882f9f    ; 00278: s_wait_alu depctr_va_vdst(2)
-    dd 0xbf864000    ; 0027c: s_set_vgpr_msb 0x4000
-    dd 0xc405c07c, 0x4080a8fa, 0x00000002    ; 00280: buffer_load_b128 v[250:253], v2, s[84:87], null offen
-    dd 0x84848204    ; 0028c: s_lshl_b64 s[4:5], s[4:5], 2
-    dd 0x840f9b68    ; 00290: s_lshl_b32 s15, s104, 27
-    dd 0x84119b6b    ; 00294: s_lshl_b32 s17, vcc_hi, 27
-    dd 0x85188500    ; 00298: s_lshr_b32 s24, s0, 5
-    dd 0xa984040a    ; 0029c: s_add_nc_u64 s[4:5], s[10:11], s[4:5]
-    dd 0xbf860040    ; 002a0: s_set_vgpr_msb 64
-    dd 0xd7610000, 0x02010623    ; 002a4: v_writelane_b32 v0 /*v256*/, s35, 3
-    dd 0xbe8e0057    ; 002ac: s_mov_b32 s14, s87
-    dd 0xbe900057    ; 002b0: s_mov_b32 s16, s87
-    dd 0x84238818    ; 002b4: s_lshl_b32 s35, s24, 8
-    dd 0x934bff68, 0x00190005    ; 002b8: s_bfe_u32 s75, s104, 0x190005
-    dd 0x9321ff6b, 0x00190005    ; 002c0: s_bfe_u32 s33, vcc_hi, 0x190005
-    dd 0x8cb00e02    ; 002c8: s_or_b64 s[48:49], s[2:3], s[14:15]
-    dd 0x8ccc1004    ; 002cc: s_or_b64 s[76:77], s[4:5], s[16:17]
-    dd 0x844e8418    ; 002d0: s_lshl_b32 s78, s24, 4
-    dd 0x8123ff23, 0x00008400    ; 002d4: s_add_co_i32 s35, s35, 0x8400
-    dd 0xbf028068    ; 002dc: s_cmp_gt_i32 s104, 0
-    dd 0xbea400ff, 0xc0000001    ; 002e0: s_mov_b32 s36, 0xc0000001
-    dd 0x98002d29    ; 002e8: s_cselect_b32 s0, s41, s45
-    dd 0x98012f2b    ; 002ec: s_cselect_b32 s1, s43, s47
-    dd 0x985d441e    ; 002f0: s_cselect_b32 s93, s30, s68
-    dd 0x98262c28    ; 002f4: s_cselect_b32 s38, s40, s44
-    dd 0x98634a49    ; 002f8: s_cselect_b32 s99, s73, s74
-    dd 0x98551f1d    ; 002fc: s_cselect_b32 s85, s29, s31
-    dd 0x98662e2a    ; 00300: s_cselect_b32 s102, s42, s46
-    dd 0x9812214b    ; 00304: s_cselect_b32 s18, s75, s33
-    dd 0x98138080    ; 00308: s_cselect_b32 s19, 0, 0
-    dd 0x98104c30    ; 0030c: s_cselect_b32 s16, s48, s76
-    dd 0x98114d31    ; 00310: s_cselect_b32 s17, s49, s77
-    dd 0x981a4780    ; 00314: s_cselect_b32 s26, 0, s71
-    dd 0x98196b68    ; 00318: s_cselect_b32 s25, s104, vcc_hi
-    dd 0x8b00ff00, 0x01ffffff    ; 0031c: s_and_b32 s0, s0, 0x1ffffff
-    dd 0x8b01ff01, 0x01ffffff    ; 00324: s_and_b32 s1, s1, 0x1ffffff
-    dd 0x86039f5d    ; 0032c: s_ashr_i32 s3, s93, 31
-    dd 0x86029f55    ; 00330: s_ashr_i32 s2, s85, 31
-    dd 0x8405861a    ; 00334: s_lshl_b32 s5, s26, 6
-    dd 0x819b4e19    ; 00338: s_sub_co_i32 s27, s25, s78
-    dd 0x8c27ff00, 0x80000000    ; 0033c: s_or_b32 s39, s0, 0x80000000
-    dd 0x8c67ff01, 0x80000000    ; 00344: s_or_b32 s103, s1, 0x80000000
-    dd 0x80805714    ; 0034c: s_sub_co_u32 s0, s20, s87
-    dd 0x80815763    ; 00350: s_sub_co_u32 s1, s99, s87
-    dd 0x84288618    ; 00354: s_lshl_b32 s40, s24, 6
-    dd 0x8404881a    ; 00358: s_lshl_b32 s4, s26, 8
-    dd 0x8b5eff03, 0x0000ffff    ; 0035c: s_and_b32 s94, s3, 0xffff
-    dd 0x8a008000    ; 00364: s_max_i32 s0, s0, 0
-    dd 0x8a018001    ; 00368: s_max_i32 s1, s1, 0
-    dd 0x85039001    ; 0036c: s_lshr_b32 s3, s1, 16
-    dd 0xbed40088    ; 00370: s_mov_b32 s84, 8
-    dd 0x8b56ff02, 0x0000ffff    ; 00374: s_and_b32 s86, s2, 0xffff
-    dd 0x811b051b    ; 0037c: s_add_co_i32 s27, s27, s5
-    dd 0x80825715    ; 00380: s_sub_co_u32 s2, s21, s87
-    dd 0x84519000    ; 00384: s_lshl_b32 s81, s0, 16
-    dd 0x85d29000    ; 00388: s_lshr_b64 s[82:83], s[0:1], 16
-    dd 0x8a008002    ; 0038c: s_max_i32 s0, s2, 0
-    dd 0x85da9000    ; 00390: s_lshr_b64 s[90:91], s[0:1], 16
-    dd 0x81970428    ; 00394: s_sub_co_i32 s23, s40, s4
-    dd 0x84599000    ; 00398: s_lshl_b32 s89, s0, 16
-    dd 0x8c53ff03, 0x02000000    ; 0039c: s_or_b32 s83, s3, 0x2000000
-    dd 0x8c5bff03, 0x00100000    ; 003a4: s_or_b32 s91, s3, 0x100000
-    dd 0xbe9600c1    ; 003ac: s_mov_b32 s22, -1
-    dd 0xbed80057    ; 003b0: s_mov_b32 s88, s87
-    dd 0xbedf0057    ; 003b4: s_mov_b32 s95, s87
-    dd 0xbee40024    ; 003b8: s_mov_b32 s100, s36
-    dd 0xbedc0054    ; 003bc: s_mov_b32 s92, s84
-    dd 0x9622ff18, 0x00002100    ; 003c0: s_mul_i32 s34, s24, 0x2100
-    dd 0xbf028f1b    ; 003c8: s_cmp_gt_i32 s27, 15
-    dd 0xf4128008, 0x2e000000    ; 003cc: s_buffer_load_b512 s[0:15], s[16:19], s23 offset:0x0 nv
-    dd 0xbfc70000    ; 003d4: s_wait_kmcnt 0x0
-    dd 0xbf864000    ; 003d8: s_set_vgpr_msb 0x4000
-    dd 0xbfa1001a    ; 003dc: s_cbranch_scc0 26
-    dd 0xbea50022    ; 003e0: s_mov_b32 s37, s34
-    dd 0xbe900164    ; 003e4: s_mov_b64 s[16:17], s[100:101]
-    dd 0xbe920166    ; 003e8: s_mov_b64 s[18:19], s[102:103]
-    dd 0xbe900024    ; 003ec: s_mov_b32 s16, s36
-    dd 0xbe910023    ; 003f0: s_mov_b32 s17, s35
-    dd 0xbfcb000a    ; 003f4: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x04005024    ; 003f8: tensor_load_to_lds s[36:39], s[80:87], s[0:3], s[4:7]
-    dd 0x8125ff22, 0x00001080    ; 00404: s_add_co_i32 s37, s34, 0x1080
-    dd 0xbfcb000a    ; 0040c: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x04005810    ; 00410: tensor_load_to_lds s[16:19], s[88:95], s[0:3], s[4:7]
-    dd 0x8111ff23, 0x00000080    ; 0041c: s_add_co_i32 s17, s35, 0x80
-    dd 0xbfcb000a    ; 00424: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x0c085024    ; 00428: tensor_load_to_lds s[36:39], s[80:87], s[8:11], s[12:15]
-    dd 0xbfcb000a    ; 00434: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x0c085810    ; 00438: tensor_load_to_lds s[16:19], s[88:95], s[8:11], s[12:15]
-    dd 0xbe960080    ; 00444: s_mov_b32 s22, 0
-    dd 0xbf860040    ; 00448: s_set_vgpr_msb 64
-    dd 0xd7610000, 0x0201081c    ; 0044c: v_writelane_b32 v0 /*v256*/, s28, 4
-    dd 0x8b0f7e16    ; 00454: s_and_b32 s15, s22, exec_lo
-    dd 0x980f8081    ; 00458: s_cselect_b32 s15, 1, 0
-    dd 0xbf870009    ; 0045c: s_delay_alu instid0(SALU_CYCLE_1)
-    dd 0xbf07810f    ; 00460: s_cmp_lg_u32 s15, 1
-    dd 0xd7610000, 0x02010a1d    ; 00464: v_writelane_b32 v0 /*v256*/, s29, 5
-    dd 0xd7610000, 0x02010c1e    ; 0046c: v_writelane_b32 v0 /*v256*/, s30, 6
-    dd 0xd7610000, 0x02010e1f    ; 00474: v_writelane_b32 v0 /*v256*/, s31, 7
-    dd 0xbf864000    ; 0047c: s_set_vgpr_msb 0x4000
-    dd 0xbfa2003c    ; 00480: s_cbranch_scc1 60
-    dd 0xbf02801b    ; 00484: s_cmp_gt_i32 s27, 0
-    dd 0xbe8f00ff, 0xc0000001    ; 00488: s_mov_b32 s15, 0xc0000001
-    dd 0x98006300    ; 00490: s_cselect_b32 s0, s0, s99
-    dd 0xbf02811b    ; 00494: s_cmp_gt_i32 s27, 1
-    dd 0xbe940124    ; 00498: s_mov_b64 s[20:21], s[36:37]
-    dd 0x98016301    ; 0049c: s_cselect_b32 s1, s1, s99
-    dd 0xbf02821b    ; 004a0: s_cmp_gt_i32 s27, 2
-    dd 0xbe960126    ; 004a4: s_mov_b64 s[22:23], s[38:39]
-    dd 0x98026302    ; 004a8: s_cselect_b32 s2, s2, s99
-    dd 0xbf02831b    ; 004ac: s_cmp_gt_i32 s27, 3
-    dd 0xbe900164    ; 004b0: s_mov_b64 s[16:17], s[100:101]
-    dd 0x98036303    ; 004b4: s_cselect_b32 s3, s3, s99
-    dd 0xbf02841b    ; 004b8: s_cmp_gt_i32 s27, 4
-    dd 0xbe950022    ; 004bc: s_mov_b32 s21, s34
-    dd 0x98046304    ; 004c0: s_cselect_b32 s4, s4, s99
-    dd 0xbf02851b    ; 004c4: s_cmp_gt_i32 s27, 5
-    dd 0xbe94000f    ; 004c8: s_mov_b32 s20, s15
-    dd 0x98056305    ; 004cc: s_cselect_b32 s5, s5, s99
-    dd 0xbf02861b    ; 004d0: s_cmp_gt_i32 s27, 6
-    dd 0xbe920166    ; 004d4: s_mov_b64 s[18:19], s[102:103]
-    dd 0x98066306    ; 004d8: s_cselect_b32 s6, s6, s99
-    dd 0xbf02871b    ; 004dc: s_cmp_gt_i32 s27, 7
-    dd 0xbe910023    ; 004e0: s_mov_b32 s17, s35
-    dd 0x98076307    ; 004e4: s_cselect_b32 s7, s7, s99
-    dd 0xbe90000f    ; 004e8: s_mov_b32 s16, s15
-    dd 0xbf02881b    ; 004ec: s_cmp_gt_i32 s27, 8
-    dd 0xbfcb000a    ; 004f0: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x04005014    ; 004f4: tensor_load_to_lds s[20:23], s[80:87], s[0:3], s[4:7]
-    dd 0xbfcb000a    ; 00500: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x04005810    ; 00504: tensor_load_to_lds s[16:19], s[88:95], s[0:3], s[4:7]
-    dd 0x98006308    ; 00510: s_cselect_b32 s0, s8, s99
-    dd 0xbf02891b    ; 00514: s_cmp_gt_i32 s27, 9
-    dd 0x98016309    ; 00518: s_cselect_b32 s1, s9, s99
-    dd 0xbf028a1b    ; 0051c: s_cmp_gt_i32 s27, 10
-    dd 0x9802630a    ; 00520: s_cselect_b32 s2, s10, s99
-    dd 0xbf028b1b    ; 00524: s_cmp_gt_i32 s27, 11
-    dd 0x9803630b    ; 00528: s_cselect_b32 s3, s11, s99
-    dd 0xbf028c1b    ; 0052c: s_cmp_gt_i32 s27, 12
-    dd 0x9860630c    ; 00530: s_cselect_b32 s96, s12, s99
-    dd 0xbf028d1b    ; 00534: s_cmp_gt_i32 s27, 13
-    dd 0x9861630d    ; 00538: s_cselect_b32 s97, s13, s99
-    dd 0xbf068f1b    ; 0053c: s_cmp_eq_u32 s27, 15
-    dd 0x9862630e    ; 00540: s_cselect_b32 s98, s14, s99
-    dd 0x8115ff22, 0x00001080    ; 00544: s_add_co_i32 s21, s34, 0x1080
-    dd 0x8111ff23, 0x00000080    ; 0054c: s_add_co_i32 s17, s35, 0x80
-    dd 0xbfcb000a    ; 00554: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x60005014    ; 00558: tensor_load_to_lds s[20:23], s[80:87], s[0:3], s[96:99]
-    dd 0xbfcb000a    ; 00564: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x60005810    ; 00568: tensor_load_to_lds s[16:19], s[88:95], s[0:3], s[96:99]
-    dd 0xbf02c068    ; 00574: s_cmp_gt_i32 s104, 64
-    dd 0x169402ff, 0x00000210    ; 00578: v_mul_u32_u24_e32 v74, 0x210, v1
-    dd 0x981c80c1    ; 00580: s_cselect_b32 s28, -1, 0
-    dd 0x36960090    ; 00584: v_and_b32_e32 v75, 16, v0
-    dd 0x8b007e1c    ; 00588: s_and_b32 s0, s28, exec_lo
-    dd 0x981d4780    ; 0058c: s_cselect_b32 s29, 0, s71
-    dd 0x98178080    ; 00590: s_cselect_b32 s23, 0, 0
-    dd 0x9816214b    ; 00594: s_cselect_b32 s22, s75, s33
-    dd 0x98154d31    ; 00598: s_cselect_b32 s21, s49, s77
-    dd 0x98144c30    ; 0059c: s_cselect_b32 s20, s48, s76
-    dd 0x8401881d    ; 005a0: s_lshl_b32 s1, s29, 8
-    dd 0x8100c168    ; 005a4: s_add_co_i32 s0, s104, -1
-    dd 0x81810128    ; 005a8: s_sub_co_i32 s1, s40, s1
-    dd 0xbf88ff83    ; 005ac: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xd6550002, 0x03fe974a, 0x00023300    ; 005b0: v_add3_u32 v2, v74, v75, 0x23300
-    dd 0x8110ff01, 0x00000100    ; 005bc: s_add_co_i32 s16, s1, 0x100
-    dd 0xbf08bf00    ; 005c4: s_cmp_gt_u32 s0, 63
-    dd 0xf412800a, 0x20000000    ; 005c8: s_buffer_load_b512 s[0:15], s[20:23], s16 offset:0x0 nv
-    dd 0xbfcb0004    ; 005d0: s_wait_tensorcnt 0x4
-    dd 0xbe804ec1    ; 005d4: s_barrier_signal -1
-    dd 0xbed80080    ; 005d8: s_mov_b32 s88, 0
-    dd 0xbedc0088    ; 005dc: s_mov_b32 s92, 8
-    dd 0xbe910090    ; 005e0: s_mov_b32 s17, 16
-    dd 0xbe9b00c1    ; 005e4: s_mov_b32 s27, -1
-    dd 0xbf94ffff    ; 005e8: s_barrier_wait 0xffff
-    dd 0xbf880f9f    ; 005ec: s_wait_alu depctr_va_vdst(0)
-    dd 0xbf860040    ; 005f0: s_set_vgpr_msb 64
-    dd 0xdbfc0000, 0x62000002    ; 005f4: ds_load_b128 v[98:101] /*v[354:357]*/, v2
-    dd 0xdbfc0020, 0x66000002    ; 005fc: ds_load_b128 v[102:105] /*v[358:361]*/, v2 offset:32
-    dd 0xdbfc0040, 0x6a000002    ; 00604: ds_load_b128 v[106:109] /*v[362:365]*/, v2 offset:64
-    dd 0xdbfc0060, 0x6e000002    ; 0060c: ds_load_b128 v[110:113] /*v[366:369]*/, v2 offset:96
-    dd 0xbf864000    ; 00614: s_set_vgpr_msb 0x4000
-    dd 0xdbfc0080, 0x52000002    ; 00618: ds_load_b128 v[82:85], v2 offset:128
-    dd 0xdbfc00a0, 0x56000002    ; 00620: ds_load_b128 v[86:89], v2 offset:160
-    dd 0xdbfc00c0, 0x5a000002    ; 00628: ds_load_b128 v[90:93], v2 offset:192
-    dd 0xdbfc00e0, 0x5e000002    ; 00630: ds_load_b128 v[94:97], v2 offset:224
-    dd 0xdbfc0100, 0x62000002    ; 00638: ds_load_b128 v[98:101], v2 offset:256
-    dd 0xdbfc0120, 0x66000002    ; 00640: ds_load_b128 v[102:105], v2 offset:288
-    dd 0xdbfc0140, 0x6a000002    ; 00648: ds_load_b128 v[106:109], v2 offset:320
-    dd 0xdbfc0160, 0x6e000002    ; 00650: ds_load_b128 v[110:113], v2 offset:352
-    dd 0xdbfc0180, 0x72000002    ; 00658: ds_load_b128 v[114:117], v2 offset:384
-    dd 0xdbfc01a0, 0x76000002    ; 00660: ds_load_b128 v[118:121], v2 offset:416
-    dd 0xdbfc01c0, 0x7a000002    ; 00668: ds_load_b128 v[122:125], v2 offset:448
-    dd 0xdbfc01e0, 0x7e000002    ; 00670: ds_load_b128 v[126:129], v2 offset:480
-    dd 0xbfc70000    ; 00678: s_wait_kmcnt 0x0
-    dd 0xbfa20037    ; 0067c: s_cbranch_scc1 55
-    dd 0xbf860001    ; 00680: s_set_vgpr_msb 1
-    dd 0xd7600024, 0x02010900    ; 00684: v_readlane_b32 s36, v0 /*v256*/, 4
-    dd 0xd7600027, 0x02010f00    ; 0068c: v_readlane_b32 s39, v0 /*v256*/, 7
-    dd 0x861e9f44    ; 00694: s_ashr_i32 s30, s68, 31
-    dd 0x8b12ff2d, 0x01ffffff    ; 00698: s_and_b32 s18, s45, 0x1ffffff
-    dd 0x8b16ff2f, 0x01ffffff    ; 006a0: s_and_b32 s22, s47, 0x1ffffff
-    dd 0xb0140200    ; 006a8: s_movk_i32 s20, 0x200
-    dd 0x86159f27    ; 006ac: s_ashr_i32 s21, s39, 31
-    dd 0x8b5eff1e, 0x0000ffff    ; 006b0: s_and_b32 s94, s30, 0xffff
-    dd 0x8b56ff15, 0x0000ffff    ; 006b8: s_and_b32 s86, s21, 0xffff
-    dd 0x8095584a    ; 006c0: s_sub_co_u32 s21, s74, s88
-    dd 0x809e5814    ; 006c4: s_sub_co_u32 s30, s20, s88
-    dd 0xbe9000ff, 0xc0000001    ; 006c8: s_mov_b32 s16, 0xc0000001
-    dd 0x8c13ff12, 0x80000000    ; 006d0: s_or_b32 s19, s18, 0x80000000
-    dd 0x8c17ff16, 0x80000000    ; 006d8: s_or_b32 s23, s22, 0x80000000
-    dd 0x8a1f8015    ; 006e0: s_max_i32 s31, s21, 0
-    dd 0x8515901f    ; 006e4: s_lshr_b32 s21, s31, 16
-    dd 0x8a1e801e    ; 006e8: s_max_i32 s30, s30, 0
-    dd 0xd7600026, 0x02010d00    ; 006ec: v_readlane_b32 s38, v0 /*v256*/, 6
-    dd 0x80915811    ; 006f4: s_sub_co_u32 s17, s17, s88
-    dd 0x8451901e    ; 006f8: s_lshl_b32 s81, s30, 16
-    dd 0x85d2901e    ; 006fc: s_lshr_b64 s[82:83], s[30:31], 16
-    dd 0x8a1e8011    ; 00700: s_max_i32 s30, s17, 0
-    dd 0x85da901e    ; 00704: s_lshr_b64 s[90:91], s[30:31], 16
-    dd 0xbe92002c    ; 00708: s_mov_b32 s18, s44
-    dd 0xbe96002e    ; 0070c: s_mov_b32 s22, s46
-    dd 0xbee3004a    ; 00710: s_mov_b32 s99, s74
-    dd 0xbed50027    ; 00714: s_mov_b32 s85, s39
-    dd 0xbee6002e    ; 00718: s_mov_b32 s102, s46
-    dd 0xbea6002c    ; 0071c: s_mov_b32 s38, s44
-    dd 0xbedd0044    ; 00720: s_mov_b32 s93, s68
-    dd 0xbe940010    ; 00724: s_mov_b32 s20, s16
-    dd 0x8c53ff15, 0x02000000    ; 00728: s_or_b32 s83, s21, 0x2000000
-    dd 0x8459901e    ; 00730: s_lshl_b32 s89, s30, 16
-    dd 0xbee70017    ; 00734: s_mov_b32 s103, s23
-    dd 0x8c5bff15, 0x00100000    ; 00738: s_or_b32 s91, s21, 0x100000
-    dd 0xbea70013    ; 00740: s_mov_b32 s39, s19
-    dd 0xd7600025, 0x02010b00    ; 00744: v_readlane_b32 s37, v0 /*v256*/, 5
-    dd 0xbf860100    ; 0074c: s_set_vgpr_msb 0x100
-    dd 0xbfa00006    ; 00750: s_branch 6
-    dd 0xbfa60843    ; 00754: s_cbranch_execnz 2115
-    dd 0xbfa0088e    ; 00758: s_branch 2190
-    dd 0xbe940164    ; 0075c: s_mov_b64 s[20:21], s[100:101]
-    dd 0xbe960166    ; 00760: s_mov_b64 s[22:23], s[102:103]
-    dd 0xbe900124    ; 00764: s_mov_b64 s[16:17], s[36:37]
-    dd 0xbe920126    ; 00768: s_mov_b64 s[18:19], s[38:39]
-    dd 0x8b117e1c    ; 0076c: s_and_b32 s17, s28, exec_lo
-    dd 0x98116b68    ; 00770: s_cselect_b32 s17, s104, vcc_hi
-    dd 0x8415861d    ; 00774: s_lshl_b32 s21, s29, 6
-    dd 0x81914e11    ; 00778: s_sub_co_i32 s17, s17, s78
-    dd 0xbedf0058    ; 0077c: s_mov_b32 s95, s88
-    dd 0x81151115    ; 00780: s_add_co_i32 s21, s21, s17
-    dd 0xbed4005c    ; 00784: s_mov_b32 s84, s92
-    dd 0x819cc015    ; 00788: s_sub_co_i32 s28, s21, 64
-    dd 0xbed70058    ; 0078c: s_mov_b32 s87, s88
-    dd 0xbf028f1c    ; 00790: s_cmp_gt_i32 s28, 15
-    dd 0xbfa10018    ; 00794: s_cbranch_scc0 24
-    dd 0x8111ff22, 0x00008800    ; 00798: s_add_co_i32 s17, s34, 0x8800
-    dd 0x8115ff23, 0x00008800    ; 007a0: s_add_co_i32 s21, s35, 0x8800
-    dd 0xd0710001, 0x7c000000, 0x04005010    ; 007a8: tensor_load_to_lds s[16:19], s[80:87], s[0:3], s[4:7]
-    dd 0x8111ff22, 0x00009880    ; 007b4: s_add_co_i32 s17, s34, 0x9880
-    dd 0xbfcb000a    ; 007bc: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x04005814    ; 007c0: tensor_load_to_lds s[20:23], s[88:95], s[0:3], s[4:7]
-    dd 0x8115ff23, 0x00008880    ; 007cc: s_add_co_i32 s21, s35, 0x8880
-    dd 0xbfcb000a    ; 007d4: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x0c085010    ; 007d8: tensor_load_to_lds s[16:19], s[80:87], s[8:11], s[12:15]
+    dd 0x7e000000    ; 00170: v_nop
+    dd 0x85568701    ; 00174: s_lshr_b32 s86, s1, 7
+    dd 0x8cd41030    ; 00178: s_or_b64 s[84:85], s[48:49], s[16:17]
+    dd 0x84828222    ; 0017c: s_lshl_b64 s[2:3], s[34:35], 2
+    dd 0xbf880f9f    ; 00180: s_wait_alu depctr_va_vdst(0)
+    dd 0xc405007c, 0x4080a8fe, 0x00000002    ; 00184: buffer_load_b32 v254, v2, s[84:87], null offen
+    dd 0xa9840204    ; 00190: s_add_nc_u64 s[4:5], s[4:5], s[2:3]
+    dd 0xa9880208    ; 00194: s_add_nc_u64 s[8:9], s[8:9], s[2:3]
+    dd 0xf4002082, 0xf8000000    ; 00198: s_load_b64 s[2:3], s[4:5], 0x0
+    dd 0xbfc50000    ; 001a0: s_wait_xcnt 0x0
+    dd 0xf4002104, 0xf8000000    ; 001a4: s_load_b64 s[4:5], s[8:9], 0x0
+    dd 0xbe950090    ; 001ac: s_mov_b32 s21, 16
+    dd 0xbfc70000    ; 001b0: s_wait_kmcnt 0x0
+    dd 0x81e80203    ; 001b4: s_sub_co_i32 s104, s3, s2
+    dd 0x81eb0405    ; 001b8: s_sub_co_i32 vcc_hi, s5, s4
+    dd 0x8101bf68    ; 001bc: s_add_co_i32 s1, s104, 63
+    dd 0x8103bf6b    ; 001c0: s_add_co_i32 s3, vcc_hi, 63
+    dd 0x86059f01    ; 001c4: s_ashr_i32 s5, s1, 31
+    dd 0x86089f03    ; 001c8: s_ashr_i32 s8, s3, 31
+    dd 0x85059a05    ; 001cc: s_lshr_b32 s5, s5, 26
+    dd 0x85089a08    ; 001d0: s_lshr_b32 s8, s8, 26
+    dd 0x81010501    ; 001d4: s_add_co_i32 s1, s1, s5
+    dd 0x81030803    ; 001d8: s_add_co_i32 s3, s3, s8
+    dd 0x86478601    ; 001dc: s_ashr_i32 s71, s1, 6
+    dd 0x86018603    ; 001e0: s_ashr_i32 s1, s3, 6
+    dd 0xbf870009    ; 001e4: s_delay_alu instid0(SALU_CYCLE_1)
+    dd 0x81014701    ; 001e8: s_add_co_i32 s1, s1, s71
+    dd 0xbf860040    ; 001ec: s_set_vgpr_msb 64
+    dd 0xd7610000, 0x02010001    ; 001f0: v_writelane_b32 v0 /*v256*/, s1, 0
+    dd 0xbf028001    ; 001f8: s_cmp_gt_i32 s1, 0
+    dd 0xbf864000    ; 001fc: s_set_vgpr_msb 0x4000
+    dd 0xbfa1015d    ; 00200: s_cbranch_scc0 349
+    dd 0x81880048    ; 00204: s_sub_co_i32 s8, s72, s0
+    dd 0xbf860040    ; 00208: s_set_vgpr_msb 64
+    dd 0xd7610000, 0x02010221    ; 0020c: v_writelane_b32 v0 /*v256*/, s33, 1
+    dd 0x86039f02    ; 00214: s_ashr_i32 s3, s2, 31
+    dd 0x9608084e    ; 00218: s_mul_i32 s8, s78, s8
+    dd 0x86099f4d    ; 0021c: s_ashr_i32 s9, s77, 31
+    dd 0x84828202    ; 00220: s_lshl_b64 s[2:3], s[2:3], 2
+    dd 0x84139908    ; 00224: s_lshl_b32 s19, s8, 25
+    dd 0x85568708    ; 00228: s_lshr_b32 s86, s8, 7
+    dd 0xbe88004d    ; 0022c: s_mov_b32 s8, s77
+    dd 0xbf88ff83    ; 00230: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf864000    ; 00234: s_set_vgpr_msb 0x4000
+    dd 0xd72c0002, 0x0202024e    ; 00238: v_mul_lo_u32 v2, s78, v1
+    dd 0x86019f00    ; 00240: s_ashr_i32 s1, s0, 31
+    dd 0x860d9f4e    ; 00244: s_ashr_i32 s13, s78, 31
+    dd 0xa9820206    ; 00248: s_add_nc_u64 s[2:3], s[6:7], s[2:3]
+    dd 0xbe8c004e    ; 0024c: s_mov_b32 s12, s78
+    dd 0xbf860040    ; 00250: s_set_vgpr_msb 64
+    dd 0xd7610000, 0x02010422    ; 00254: v_writelane_b32 v0 /*v256*/, s34, 2
+    dd 0xaa862208    ; 0025c: s_mul_u64 s[6:7], s[8:9], s[34:35]
+    dd 0xaa80000c    ; 00260: s_mul_u64 s[0:1], s[12:13], s[0:1]
+    dd 0xa9860626    ; 00264: s_add_nc_u64 s[6:7], s[38:39], s[6:7]
+    dd 0xbe920057    ; 00268: s_mov_b32 s18, s87
+    dd 0xa9800006    ; 0026c: s_add_nc_u64 s[0:1], s[6:7], s[0:1]
+    dd 0x86059f04    ; 00270: s_ashr_i32 s5, s4, 31
+    dd 0x8cd41200    ; 00274: s_or_b64 s[84:85], s[0:1], s[18:19]
+    dd 0x7e000500    ; 00278: v_readfirstlane_b32 s0, v0
+    dd 0xbf882f9f    ; 0027c: s_wait_alu depctr_va_vdst(2)
+    dd 0xbf864000    ; 00280: s_set_vgpr_msb 0x4000
+    dd 0xc405c07c, 0x4080a8fa, 0x00000002    ; 00284: buffer_load_b128 v[250:253], v2, s[84:87], null offen
+    dd 0x84848204    ; 00290: s_lshl_b64 s[4:5], s[4:5], 2
+    dd 0x840f9b68    ; 00294: s_lshl_b32 s15, s104, 27
+    dd 0x84119b6b    ; 00298: s_lshl_b32 s17, vcc_hi, 27
+    dd 0x85188500    ; 0029c: s_lshr_b32 s24, s0, 5
+    dd 0xa984040a    ; 002a0: s_add_nc_u64 s[4:5], s[10:11], s[4:5]
+    dd 0xbf860040    ; 002a4: s_set_vgpr_msb 64
+    dd 0xd7610000, 0x02010623    ; 002a8: v_writelane_b32 v0 /*v256*/, s35, 3
+    dd 0xbe8e0057    ; 002b0: s_mov_b32 s14, s87
+    dd 0xbe900057    ; 002b4: s_mov_b32 s16, s87
+    dd 0x84238818    ; 002b8: s_lshl_b32 s35, s24, 8
+    dd 0x934bff68, 0x00190005    ; 002bc: s_bfe_u32 s75, s104, 0x190005
+    dd 0x9321ff6b, 0x00190005    ; 002c4: s_bfe_u32 s33, vcc_hi, 0x190005
+    dd 0x8cb00e02    ; 002cc: s_or_b64 s[48:49], s[2:3], s[14:15]
+    dd 0x8ccc1004    ; 002d0: s_or_b64 s[76:77], s[4:5], s[16:17]
+    dd 0x844e8418    ; 002d4: s_lshl_b32 s78, s24, 4
+    dd 0x8123ff23, 0x00008400    ; 002d8: s_add_co_i32 s35, s35, 0x8400
+    dd 0xbf028068    ; 002e0: s_cmp_gt_i32 s104, 0
+    dd 0xbea400ff, 0xc0000001    ; 002e4: s_mov_b32 s36, 0xc0000001
+    dd 0x98002d29    ; 002ec: s_cselect_b32 s0, s41, s45
+    dd 0x98012f2b    ; 002f0: s_cselect_b32 s1, s43, s47
+    dd 0x985d441e    ; 002f4: s_cselect_b32 s93, s30, s68
+    dd 0x98262c28    ; 002f8: s_cselect_b32 s38, s40, s44
+    dd 0x98634a49    ; 002fc: s_cselect_b32 s99, s73, s74
+    dd 0x98551f1d    ; 00300: s_cselect_b32 s85, s29, s31
+    dd 0x98662e2a    ; 00304: s_cselect_b32 s102, s42, s46
+    dd 0x9812214b    ; 00308: s_cselect_b32 s18, s75, s33
+    dd 0x98138080    ; 0030c: s_cselect_b32 s19, 0, 0
+    dd 0x98104c30    ; 00310: s_cselect_b32 s16, s48, s76
+    dd 0x98114d31    ; 00314: s_cselect_b32 s17, s49, s77
+    dd 0x981a4780    ; 00318: s_cselect_b32 s26, 0, s71
+    dd 0x98196b68    ; 0031c: s_cselect_b32 s25, s104, vcc_hi
+    dd 0x8b00ff00, 0x01ffffff    ; 00320: s_and_b32 s0, s0, 0x1ffffff
+    dd 0x8b01ff01, 0x01ffffff    ; 00328: s_and_b32 s1, s1, 0x1ffffff
+    dd 0x86039f5d    ; 00330: s_ashr_i32 s3, s93, 31
+    dd 0x86029f55    ; 00334: s_ashr_i32 s2, s85, 31
+    dd 0x8405861a    ; 00338: s_lshl_b32 s5, s26, 6
+    dd 0x819b4e19    ; 0033c: s_sub_co_i32 s27, s25, s78
+    dd 0x8c27ff00, 0x80000000    ; 00340: s_or_b32 s39, s0, 0x80000000
+    dd 0x8c67ff01, 0x80000000    ; 00348: s_or_b32 s103, s1, 0x80000000
+    dd 0x80805714    ; 00350: s_sub_co_u32 s0, s20, s87
+    dd 0x80815763    ; 00354: s_sub_co_u32 s1, s99, s87
+    dd 0x84288618    ; 00358: s_lshl_b32 s40, s24, 6
+    dd 0x8404881a    ; 0035c: s_lshl_b32 s4, s26, 8
+    dd 0x8b5eff03, 0x0000ffff    ; 00360: s_and_b32 s94, s3, 0xffff
+    dd 0x8a008000    ; 00368: s_max_i32 s0, s0, 0
+    dd 0x8a018001    ; 0036c: s_max_i32 s1, s1, 0
+    dd 0x85039001    ; 00370: s_lshr_b32 s3, s1, 16
+    dd 0xbed40088    ; 00374: s_mov_b32 s84, 8
+    dd 0x8b56ff02, 0x0000ffff    ; 00378: s_and_b32 s86, s2, 0xffff
+    dd 0x811b051b    ; 00380: s_add_co_i32 s27, s27, s5
+    dd 0x80825715    ; 00384: s_sub_co_u32 s2, s21, s87
+    dd 0x84519000    ; 00388: s_lshl_b32 s81, s0, 16
+    dd 0x85d29000    ; 0038c: s_lshr_b64 s[82:83], s[0:1], 16
+    dd 0x8a008002    ; 00390: s_max_i32 s0, s2, 0
+    dd 0x85da9000    ; 00394: s_lshr_b64 s[90:91], s[0:1], 16
+    dd 0x81970428    ; 00398: s_sub_co_i32 s23, s40, s4
+    dd 0x84599000    ; 0039c: s_lshl_b32 s89, s0, 16
+    dd 0x8c53ff03, 0x02000000    ; 003a0: s_or_b32 s83, s3, 0x2000000
+    dd 0x8c5bff03, 0x00100000    ; 003a8: s_or_b32 s91, s3, 0x100000
+    dd 0xbe9600c1    ; 003b0: s_mov_b32 s22, -1
+    dd 0xbed80057    ; 003b4: s_mov_b32 s88, s87
+    dd 0xbedf0057    ; 003b8: s_mov_b32 s95, s87
+    dd 0xbee40024    ; 003bc: s_mov_b32 s100, s36
+    dd 0xbedc0054    ; 003c0: s_mov_b32 s92, s84
+    dd 0x9622ff18, 0x00002100    ; 003c4: s_mul_i32 s34, s24, 0x2100
+    dd 0xbf028f1b    ; 003cc: s_cmp_gt_i32 s27, 15
+    dd 0xf4128008, 0x2e000000    ; 003d0: s_buffer_load_b512 s[0:15], s[16:19], s23 offset:0x0 nv
+    dd 0xbfc70000    ; 003d8: s_wait_kmcnt 0x0
+    dd 0xbf864000    ; 003dc: s_set_vgpr_msb 0x4000
+    dd 0xbfa1001e    ; 003e0: s_cbranch_scc0 30
+    dd 0xbea50022    ; 003e4: s_mov_b32 s37, s34
+    dd 0xbe900164    ; 003e8: s_mov_b64 s[16:17], s[100:101]
+    dd 0xbe920166    ; 003ec: s_mov_b64 s[18:19], s[102:103]
+    dd 0xbe900024    ; 003f0: s_mov_b32 s16, s36
+    dd 0xbe910023    ; 003f4: s_mov_b32 s17, s35
+    dd 0xbfcb000a    ; 003f8: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x04005024    ; 003fc: tensor_load_to_lds s[36:39], s[80:87], s[0:3], s[4:7]
+    dd 0x7e000000    ; 00408: v_nop
+    dd 0x8125ff22, 0x00001080    ; 0040c: s_add_co_i32 s37, s34, 0x1080
+    dd 0xbfcb000a    ; 00414: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x04005810    ; 00418: tensor_load_to_lds s[16:19], s[88:95], s[0:3], s[4:7]
+    dd 0x7e000000    ; 00424: v_nop
+    dd 0x8111ff23, 0x00000080    ; 00428: s_add_co_i32 s17, s35, 0x80
+    dd 0xbfcb000a    ; 00430: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x0c085024    ; 00434: tensor_load_to_lds s[36:39], s[80:87], s[8:11], s[12:15]
+    dd 0x7e000000    ; 00440: v_nop
+    dd 0xbfcb000a    ; 00444: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x0c085810    ; 00448: tensor_load_to_lds s[16:19], s[88:95], s[8:11], s[12:15]
+    dd 0x7e000000    ; 00454: v_nop
+    dd 0xbe960080    ; 00458: s_mov_b32 s22, 0
+    dd 0xbf860040    ; 0045c: s_set_vgpr_msb 64
+    dd 0xd7610000, 0x0201081c    ; 00460: v_writelane_b32 v0 /*v256*/, s28, 4
+    dd 0x8b0f7e16    ; 00468: s_and_b32 s15, s22, exec_lo
+    dd 0x980f8081    ; 0046c: s_cselect_b32 s15, 1, 0
+    dd 0xbf870009    ; 00470: s_delay_alu instid0(SALU_CYCLE_1)
+    dd 0xbf07810f    ; 00474: s_cmp_lg_u32 s15, 1
+    dd 0xd7610000, 0x02010a1d    ; 00478: v_writelane_b32 v0 /*v256*/, s29, 5
+    dd 0xd7610000, 0x02010c1e    ; 00480: v_writelane_b32 v0 /*v256*/, s30, 6
+    dd 0xd7610000, 0x02010e1f    ; 00488: v_writelane_b32 v0 /*v256*/, s31, 7
+    dd 0xbf864000    ; 00490: s_set_vgpr_msb 0x4000
+    dd 0xbfa20040    ; 00494: s_cbranch_scc1 64
+    dd 0xbf02801b    ; 00498: s_cmp_gt_i32 s27, 0
+    dd 0xbe8f00ff, 0xc0000001    ; 0049c: s_mov_b32 s15, 0xc0000001
+    dd 0x98006300    ; 004a4: s_cselect_b32 s0, s0, s99
+    dd 0xbf02811b    ; 004a8: s_cmp_gt_i32 s27, 1
+    dd 0xbe940124    ; 004ac: s_mov_b64 s[20:21], s[36:37]
+    dd 0x98016301    ; 004b0: s_cselect_b32 s1, s1, s99
+    dd 0xbf02821b    ; 004b4: s_cmp_gt_i32 s27, 2
+    dd 0xbe960126    ; 004b8: s_mov_b64 s[22:23], s[38:39]
+    dd 0x98026302    ; 004bc: s_cselect_b32 s2, s2, s99
+    dd 0xbf02831b    ; 004c0: s_cmp_gt_i32 s27, 3
+    dd 0xbe900164    ; 004c4: s_mov_b64 s[16:17], s[100:101]
+    dd 0x98036303    ; 004c8: s_cselect_b32 s3, s3, s99
+    dd 0xbf02841b    ; 004cc: s_cmp_gt_i32 s27, 4
+    dd 0xbe950022    ; 004d0: s_mov_b32 s21, s34
+    dd 0x98046304    ; 004d4: s_cselect_b32 s4, s4, s99
+    dd 0xbf02851b    ; 004d8: s_cmp_gt_i32 s27, 5
+    dd 0xbe94000f    ; 004dc: s_mov_b32 s20, s15
+    dd 0x98056305    ; 004e0: s_cselect_b32 s5, s5, s99
+    dd 0xbf02861b    ; 004e4: s_cmp_gt_i32 s27, 6
+    dd 0xbe920166    ; 004e8: s_mov_b64 s[18:19], s[102:103]
+    dd 0x98066306    ; 004ec: s_cselect_b32 s6, s6, s99
+    dd 0xbf02871b    ; 004f0: s_cmp_gt_i32 s27, 7
+    dd 0xbe910023    ; 004f4: s_mov_b32 s17, s35
+    dd 0x98076307    ; 004f8: s_cselect_b32 s7, s7, s99
+    dd 0xbe90000f    ; 004fc: s_mov_b32 s16, s15
+    dd 0xbf02881b    ; 00500: s_cmp_gt_i32 s27, 8
+    dd 0xbfcb000a    ; 00504: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x04005014    ; 00508: tensor_load_to_lds s[20:23], s[80:87], s[0:3], s[4:7]
+    dd 0x7e000000    ; 00514: v_nop
+    dd 0xbfcb000a    ; 00518: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x04005810    ; 0051c: tensor_load_to_lds s[16:19], s[88:95], s[0:3], s[4:7]
+    dd 0x7e000000    ; 00528: v_nop
+    dd 0x98006308    ; 0052c: s_cselect_b32 s0, s8, s99
+    dd 0xbf02891b    ; 00530: s_cmp_gt_i32 s27, 9
+    dd 0x98016309    ; 00534: s_cselect_b32 s1, s9, s99
+    dd 0xbf028a1b    ; 00538: s_cmp_gt_i32 s27, 10
+    dd 0x9802630a    ; 0053c: s_cselect_b32 s2, s10, s99
+    dd 0xbf028b1b    ; 00540: s_cmp_gt_i32 s27, 11
+    dd 0x9803630b    ; 00544: s_cselect_b32 s3, s11, s99
+    dd 0xbf028c1b    ; 00548: s_cmp_gt_i32 s27, 12
+    dd 0x9860630c    ; 0054c: s_cselect_b32 s96, s12, s99
+    dd 0xbf028d1b    ; 00550: s_cmp_gt_i32 s27, 13
+    dd 0x9861630d    ; 00554: s_cselect_b32 s97, s13, s99
+    dd 0xbf068f1b    ; 00558: s_cmp_eq_u32 s27, 15
+    dd 0x9862630e    ; 0055c: s_cselect_b32 s98, s14, s99
+    dd 0x8115ff22, 0x00001080    ; 00560: s_add_co_i32 s21, s34, 0x1080
+    dd 0x8111ff23, 0x00000080    ; 00568: s_add_co_i32 s17, s35, 0x80
+    dd 0xbfcb000a    ; 00570: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x60005014    ; 00574: tensor_load_to_lds s[20:23], s[80:87], s[0:3], s[96:99]
+    dd 0x7e000000    ; 00580: v_nop
+    dd 0xbfcb000a    ; 00584: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x60005810    ; 00588: tensor_load_to_lds s[16:19], s[88:95], s[0:3], s[96:99]
+    dd 0x7e000000    ; 00594: v_nop
+    dd 0xbf02c068    ; 00598: s_cmp_gt_i32 s104, 64
+    dd 0x169402ff, 0x00000210    ; 0059c: v_mul_u32_u24_e32 v74, 0x210, v1
+    dd 0x981c80c1    ; 005a4: s_cselect_b32 s28, -1, 0
+    dd 0x36960090    ; 005a8: v_and_b32_e32 v75, 16, v0
+    dd 0x8b007e1c    ; 005ac: s_and_b32 s0, s28, exec_lo
+    dd 0x981d4780    ; 005b0: s_cselect_b32 s29, 0, s71
+    dd 0x98178080    ; 005b4: s_cselect_b32 s23, 0, 0
+    dd 0x9816214b    ; 005b8: s_cselect_b32 s22, s75, s33
+    dd 0x98154d31    ; 005bc: s_cselect_b32 s21, s49, s77
+    dd 0x98144c30    ; 005c0: s_cselect_b32 s20, s48, s76
+    dd 0x8401881d    ; 005c4: s_lshl_b32 s1, s29, 8
+    dd 0x8100c168    ; 005c8: s_add_co_i32 s0, s104, -1
+    dd 0x81810128    ; 005cc: s_sub_co_i32 s1, s40, s1
+    dd 0xbf88ff83    ; 005d0: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xd6550002, 0x03fe974a, 0x00023300    ; 005d4: v_add3_u32 v2, v74, v75, 0x23300
+    dd 0x8110ff01, 0x00000100    ; 005e0: s_add_co_i32 s16, s1, 0x100
+    dd 0xbf08bf00    ; 005e8: s_cmp_gt_u32 s0, 63
+    dd 0xf412800a, 0x20000000    ; 005ec: s_buffer_load_b512 s[0:15], s[20:23], s16 offset:0x0 nv
+    dd 0xbfcb0004    ; 005f4: s_wait_tensorcnt 0x4
+    dd 0xbe804ec1    ; 005f8: s_barrier_signal -1
+    dd 0xbed80080    ; 005fc: s_mov_b32 s88, 0
+    dd 0xbedc0088    ; 00600: s_mov_b32 s92, 8
+    dd 0xbe910090    ; 00604: s_mov_b32 s17, 16
+    dd 0xbe9b00c1    ; 00608: s_mov_b32 s27, -1
+    dd 0xbf94ffff    ; 0060c: s_barrier_wait 0xffff
+    dd 0xbf880f9f    ; 00610: s_wait_alu depctr_va_vdst(0)
+    dd 0xbf860040    ; 00614: s_set_vgpr_msb 64
+    dd 0xdbfc0000, 0x62000002    ; 00618: ds_load_b128 v[98:101] /*v[354:357]*/, v2
+    dd 0xdbfc0020, 0x66000002    ; 00620: ds_load_b128 v[102:105] /*v[358:361]*/, v2 offset:32
+    dd 0xdbfc0040, 0x6a000002    ; 00628: ds_load_b128 v[106:109] /*v[362:365]*/, v2 offset:64
+    dd 0xdbfc0060, 0x6e000002    ; 00630: ds_load_b128 v[110:113] /*v[366:369]*/, v2 offset:96
+    dd 0xbf864000    ; 00638: s_set_vgpr_msb 0x4000
+    dd 0xdbfc0080, 0x52000002    ; 0063c: ds_load_b128 v[82:85], v2 offset:128
+    dd 0xdbfc00a0, 0x56000002    ; 00644: ds_load_b128 v[86:89], v2 offset:160
+    dd 0xdbfc00c0, 0x5a000002    ; 0064c: ds_load_b128 v[90:93], v2 offset:192
+    dd 0xdbfc00e0, 0x5e000002    ; 00654: ds_load_b128 v[94:97], v2 offset:224
+    dd 0xdbfc0100, 0x62000002    ; 0065c: ds_load_b128 v[98:101], v2 offset:256
+    dd 0xdbfc0120, 0x66000002    ; 00664: ds_load_b128 v[102:105], v2 offset:288
+    dd 0xdbfc0140, 0x6a000002    ; 0066c: ds_load_b128 v[106:109], v2 offset:320
+    dd 0xdbfc0160, 0x6e000002    ; 00674: ds_load_b128 v[110:113], v2 offset:352
+    dd 0xdbfc0180, 0x72000002    ; 0067c: ds_load_b128 v[114:117], v2 offset:384
+    dd 0xdbfc01a0, 0x76000002    ; 00684: ds_load_b128 v[118:121], v2 offset:416
+    dd 0xdbfc01c0, 0x7a000002    ; 0068c: ds_load_b128 v[122:125], v2 offset:448
+    dd 0xdbfc01e0, 0x7e000002    ; 00694: ds_load_b128 v[126:129], v2 offset:480
+    dd 0xbfc70000    ; 0069c: s_wait_kmcnt 0x0
+    dd 0xbfa20037    ; 006a0: s_cbranch_scc1 55
+    dd 0xbf860001    ; 006a4: s_set_vgpr_msb 1
+    dd 0xd7600024, 0x02010900    ; 006a8: v_readlane_b32 s36, v0 /*v256*/, 4
+    dd 0xd7600027, 0x02010f00    ; 006b0: v_readlane_b32 s39, v0 /*v256*/, 7
+    dd 0x861e9f44    ; 006b8: s_ashr_i32 s30, s68, 31
+    dd 0x8b12ff2d, 0x01ffffff    ; 006bc: s_and_b32 s18, s45, 0x1ffffff
+    dd 0x8b16ff2f, 0x01ffffff    ; 006c4: s_and_b32 s22, s47, 0x1ffffff
+    dd 0xb0140200    ; 006cc: s_movk_i32 s20, 0x200
+    dd 0x86159f27    ; 006d0: s_ashr_i32 s21, s39, 31
+    dd 0x8b5eff1e, 0x0000ffff    ; 006d4: s_and_b32 s94, s30, 0xffff
+    dd 0x8b56ff15, 0x0000ffff    ; 006dc: s_and_b32 s86, s21, 0xffff
+    dd 0x8095584a    ; 006e4: s_sub_co_u32 s21, s74, s88
+    dd 0x809e5814    ; 006e8: s_sub_co_u32 s30, s20, s88
+    dd 0xbe9000ff, 0xc0000001    ; 006ec: s_mov_b32 s16, 0xc0000001
+    dd 0x8c13ff12, 0x80000000    ; 006f4: s_or_b32 s19, s18, 0x80000000
+    dd 0x8c17ff16, 0x80000000    ; 006fc: s_or_b32 s23, s22, 0x80000000
+    dd 0x8a1f8015    ; 00704: s_max_i32 s31, s21, 0
+    dd 0x8515901f    ; 00708: s_lshr_b32 s21, s31, 16
+    dd 0x8a1e801e    ; 0070c: s_max_i32 s30, s30, 0
+    dd 0xd7600026, 0x02010d00    ; 00710: v_readlane_b32 s38, v0 /*v256*/, 6
+    dd 0x80915811    ; 00718: s_sub_co_u32 s17, s17, s88
+    dd 0x8451901e    ; 0071c: s_lshl_b32 s81, s30, 16
+    dd 0x85d2901e    ; 00720: s_lshr_b64 s[82:83], s[30:31], 16
+    dd 0x8a1e8011    ; 00724: s_max_i32 s30, s17, 0
+    dd 0x85da901e    ; 00728: s_lshr_b64 s[90:91], s[30:31], 16
+    dd 0xbe92002c    ; 0072c: s_mov_b32 s18, s44
+    dd 0xbe96002e    ; 00730: s_mov_b32 s22, s46
+    dd 0xbee3004a    ; 00734: s_mov_b32 s99, s74
+    dd 0xbed50027    ; 00738: s_mov_b32 s85, s39
+    dd 0xbee6002e    ; 0073c: s_mov_b32 s102, s46
+    dd 0xbea6002c    ; 00740: s_mov_b32 s38, s44
+    dd 0xbedd0044    ; 00744: s_mov_b32 s93, s68
+    dd 0xbe940010    ; 00748: s_mov_b32 s20, s16
+    dd 0x8c53ff15, 0x02000000    ; 0074c: s_or_b32 s83, s21, 0x2000000
+    dd 0x8459901e    ; 00754: s_lshl_b32 s89, s30, 16
+    dd 0xbee70017    ; 00758: s_mov_b32 s103, s23
+    dd 0x8c5bff15, 0x00100000    ; 0075c: s_or_b32 s91, s21, 0x100000
+    dd 0xbea70013    ; 00764: s_mov_b32 s39, s19
+    dd 0xd7600025, 0x02010b00    ; 00768: v_readlane_b32 s37, v0 /*v256*/, 5
+    dd 0xbf860100    ; 00770: s_set_vgpr_msb 0x100
+    dd 0xbfa00006    ; 00774: s_branch 6
+    dd 0xbfa60853    ; 00778: s_cbranch_execnz 2131
+    dd 0xbfa0089e    ; 0077c: s_branch 2206
+    dd 0xbe940164    ; 00780: s_mov_b64 s[20:21], s[100:101]
+    dd 0xbe960166    ; 00784: s_mov_b64 s[22:23], s[102:103]
+    dd 0xbe900124    ; 00788: s_mov_b64 s[16:17], s[36:37]
+    dd 0xbe920126    ; 0078c: s_mov_b64 s[18:19], s[38:39]
+    dd 0x8b117e1c    ; 00790: s_and_b32 s17, s28, exec_lo
+    dd 0x98116b68    ; 00794: s_cselect_b32 s17, s104, vcc_hi
+    dd 0x8415861d    ; 00798: s_lshl_b32 s21, s29, 6
+    dd 0x81914e11    ; 0079c: s_sub_co_i32 s17, s17, s78
+    dd 0xbedf0058    ; 007a0: s_mov_b32 s95, s88
+    dd 0x81151115    ; 007a4: s_add_co_i32 s21, s21, s17
+    dd 0xbed4005c    ; 007a8: s_mov_b32 s84, s92
+    dd 0x819cc015    ; 007ac: s_sub_co_i32 s28, s21, 64
+    dd 0xbed70058    ; 007b0: s_mov_b32 s87, s88
+    dd 0xbf028f1c    ; 007b4: s_cmp_gt_i32 s28, 15
+    dd 0xbfa1001c    ; 007b8: s_cbranch_scc0 28
+    dd 0x8111ff22, 0x00008800    ; 007bc: s_add_co_i32 s17, s34, 0x8800
+    dd 0x8115ff23, 0x00008800    ; 007c4: s_add_co_i32 s21, s35, 0x8800
+    dd 0xd0710001, 0x7c000000, 0x04005010    ; 007cc: tensor_load_to_lds s[16:19], s[80:87], s[0:3], s[4:7]
+    dd 0x7e000000    ; 007d8: v_nop
+    dd 0x8111ff22, 0x00009880    ; 007dc: s_add_co_i32 s17, s34, 0x9880
     dd 0xbfcb000a    ; 007e4: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x0c085814    ; 007e8: tensor_load_to_lds s[20:23], s[88:95], s[8:11], s[12:15]
-    dd 0xbe9b0080    ; 007f4: s_mov_b32 s27, 0
-    dd 0x818f1a80    ; 007f8: s_sub_co_i32 s15, 0, s26
-    dd 0xbf860040    ; 007fc: s_set_vgpr_msb 64
-    dd 0xd7610000, 0x02011034    ; 00800: v_writelane_b32 v0 /*v256*/, s52, 8
-    dd 0x8b117e1b    ; 00808: s_and_b32 s17, s27, exec_lo
-    dd 0x98118081    ; 0080c: s_cselect_b32 s17, 1, 0
-    dd 0xbf870009    ; 00810: s_delay_alu instid0(SALU_CYCLE_1)
-    dd 0xbf078111    ; 00814: s_cmp_lg_u32 s17, 1
-    dd 0xbf864000    ; 00818: s_set_vgpr_msb 0x4000
-    dd 0xbfa20036    ; 0081c: s_cbranch_scc1 54
-    dd 0xbf02801c    ; 00820: s_cmp_gt_i32 s28, 0
-    dd 0x98006300    ; 00824: s_cselect_b32 s0, s0, s99
-    dd 0xbf02811c    ; 00828: s_cmp_gt_i32 s28, 1
-    dd 0x98016301    ; 0082c: s_cselect_b32 s1, s1, s99
-    dd 0xbf02821c    ; 00830: s_cmp_gt_i32 s28, 2
-    dd 0x98026302    ; 00834: s_cselect_b32 s2, s2, s99
-    dd 0xbf02831c    ; 00838: s_cmp_gt_i32 s28, 3
-    dd 0x98036303    ; 0083c: s_cselect_b32 s3, s3, s99
-    dd 0xbf02841c    ; 00840: s_cmp_gt_i32 s28, 4
-    dd 0x98046304    ; 00844: s_cselect_b32 s4, s4, s99
-    dd 0xbf02851c    ; 00848: s_cmp_gt_i32 s28, 5
-    dd 0x98056305    ; 0084c: s_cselect_b32 s5, s5, s99
-    dd 0xbf02861c    ; 00850: s_cmp_gt_i32 s28, 6
-    dd 0x98066306    ; 00854: s_cselect_b32 s6, s6, s99
-    dd 0xbf02871c    ; 00858: s_cmp_gt_i32 s28, 7
-    dd 0x98076307    ; 0085c: s_cselect_b32 s7, s7, s99
-    dd 0x8111ff22, 0x00008800    ; 00860: s_add_co_i32 s17, s34, 0x8800
-    dd 0x8115ff23, 0x00008800    ; 00868: s_add_co_i32 s21, s35, 0x8800
-    dd 0xbf02881c    ; 00870: s_cmp_gt_i32 s28, 8
-    dd 0xbfcb000a    ; 00874: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x04005010    ; 00878: tensor_load_to_lds s[16:19], s[80:87], s[0:3], s[4:7]
-    dd 0xbfcb000a    ; 00884: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x04005814    ; 00888: tensor_load_to_lds s[20:23], s[88:95], s[0:3], s[4:7]
-    dd 0x98006308    ; 00894: s_cselect_b32 s0, s8, s99
-    dd 0xbf02891c    ; 00898: s_cmp_gt_i32 s28, 9
-    dd 0x98016309    ; 0089c: s_cselect_b32 s1, s9, s99
-    dd 0xbf028a1c    ; 008a0: s_cmp_gt_i32 s28, 10
-    dd 0x9802630a    ; 008a4: s_cselect_b32 s2, s10, s99
-    dd 0xbf028b1c    ; 008a8: s_cmp_gt_i32 s28, 11
-    dd 0x9803630b    ; 008ac: s_cselect_b32 s3, s11, s99
-    dd 0xbf028c1c    ; 008b0: s_cmp_gt_i32 s28, 12
-    dd 0x9860630c    ; 008b4: s_cselect_b32 s96, s12, s99
-    dd 0xbf028d1c    ; 008b8: s_cmp_gt_i32 s28, 13
-    dd 0x9861630d    ; 008bc: s_cselect_b32 s97, s13, s99
-    dd 0xbf068f1c    ; 008c0: s_cmp_eq_u32 s28, 15
-    dd 0x9862630e    ; 008c4: s_cselect_b32 s98, s14, s99
-    dd 0x8111ff22, 0x00009880    ; 008c8: s_add_co_i32 s17, s34, 0x9880
-    dd 0x8115ff23, 0x00008880    ; 008d0: s_add_co_i32 s21, s35, 0x8880
-    dd 0xbfcb000a    ; 008d8: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x60005010    ; 008dc: tensor_load_to_lds s[16:19], s[80:87], s[0:3], s[96:99]
-    dd 0xbfcb000a    ; 008e8: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x60005814    ; 008ec: tensor_load_to_lds s[20:23], s[88:95], s[0:3], s[96:99]
-    dd 0xcf452082, 0x0000004e, 0x035401ff    ; 008f8: v_dual_lshlrev_b32 v255, 2, v0 :: v_dual_bitop2_b32 v3, s78, v1 bitop3:0x54
-    dd 0x84008847    ; 00904: s_lshl_b32 s0, s71, 8
-    dd 0xcf552081, 0x00000087, 0x4f400008    ; 00908: v_dual_lshrrev_b32 v8, 1, v0 :: v_dual_bitop2_b32 v79, 7, v0 bitop3:0x40
-    dd 0x818400ff, 0x00000200    ; 00914: s_sub_co_i32 s4, 0x200, s0
-    dd 0xbf870002    ; 0091c: s_delay_alu instid0(VALU_DEP_2)
-    dd 0x30a20684    ; 00920: v_lshlrev_b32_e32 v81, 4, v3
-    dd 0xbf02ff68, 0x00000080    ; 00924: s_cmp_gt_i32 s104, 0x80
-    dd 0xd6550043, 0x052e9422    ; 0092c: v_add3_u32 v67, s34, v74, v75
-    dd 0x980404ff, 0x00000200    ; 00934: s_cselect_b32 s4, 0x200, s4
-    dd 0x98038080    ; 0093c: s_cselect_b32 s3, 0, 0
-    dd 0x9802214b    ; 00940: s_cselect_b32 s2, s75, s33
-    dd 0x98014d31    ; 00944: s_cselect_b32 s1, s49, s77
-    dd 0x98004c30    ; 00948: s_cselect_b32 s0, s48, s76
-    dd 0x81040428    ; 0094c: s_add_co_i32 s4, s40, s4
-    dd 0xf4128d00, 0x08000000    ; 00950: s_buffer_load_b512 s[52:67], s[0:3], s4 offset:0x0 nv
-    dd 0xbfcb0004    ; 00958: s_wait_tensorcnt 0x4
-    dd 0x36841088    ; 0095c: v_and_b32_e32 v66, 8, v8
-    dd 0xbf882f9f    ; 00960: s_wait_alu depctr_va_vdst(2)
-    dd 0xdbfc8400, 0x44000051    ; 00964: ds_load_b128 v[68:71], v81 offset:33792
-    dd 0xbf881f9f    ; 0096c: s_wait_alu depctr_va_vdst(1)
-    dd 0xdbfc0000, 0x32000043    ; 00970: ds_load_b128 v[50:53], v67
-    dd 0xbf88ff8b    ; 00978: s_wait_alu depctr_vm_vsrc(2)
-    dd 0xcf452081, 0x0000009f, 0x02400004    ; 0097c: v_dual_lshlrev_b32 v4, 1, v0 :: v_dual_bitop2_b32 v2, 31, v0 bitop3:0x40
-    dd 0xd72c0007, 0x0201ff03, 0x00000110    ; 00988: v_mul_lo_u32 v7, v3, 0x110
-    dd 0xdbfc0060, 0x3e000043    ; 00994: ds_load_b128 v[62:65], v67 offset:96
-    dd 0xdbfc0040, 0x3a000043    ; 0099c: ds_load_b128 v[58:61], v67 offset:64
-    dd 0xdbfc0020, 0x36000043    ; 009a4: ds_load_b128 v[54:57], v67 offset:32
-    dd 0xdbfc00e0, 0x1e000043    ; 009ac: ds_load_b128 v[30:33], v67 offset:224
-    dd 0xdbfc00c0, 0x1a000043    ; 009b4: ds_load_b128 v[26:29], v67 offset:192
-    dd 0xdbfc00a0, 0x16000043    ; 009bc: ds_load_b128 v[22:25], v67 offset:160
-    dd 0xdbfc0080, 0x12000043    ; 009c4: ds_load_b128 v[18:21], v67 offset:128
-    dd 0xdbfc0100, 0x22000043    ; 009cc: ds_load_b128 v[34:37], v67 offset:256
-    dd 0xdbfc0160, 0x2e000043    ; 009d4: ds_load_b128 v[46:49], v67 offset:352
-    dd 0xdbfc0140, 0x2a000043    ; 009dc: ds_load_b128 v[42:45], v67 offset:320
-    dd 0xdbfc0120, 0x26000043    ; 009e4: ds_load_b128 v[38:41], v67 offset:288
-    dd 0x8405860f    ; 009ec: s_lshl_b32 s5, s15, 6
-    dd 0xcf452084, 0x000200a0, 0x0440044c    ; 009f0: v_dual_lshlrev_b32 v76, 4, v2 :: v_dual_bitop2_b32 v4, 32, v4 bitop3:0x40
-    dd 0x3804844e    ; 009fc: v_or_b32_e32 v2, s78, v66
-    dd 0xd6100005, 0x02050900    ; 00a00: v_bfe_u32 v5, v0, 4, 1
-    dd 0xd6100006, 0x02050700    ; 00a08: v_bfe_u32 v6, v0, 3, 1
-    dd 0xa229ff45, 0x3fb8aa3b    ; 00a10: s_mul_f32 s41, s69, 0x3fb8aa3b
-    dd 0xbf860040    ; 00a18: s_set_vgpr_msb 64
-    dd 0xd6550076, 0x03fe0f04, 0x00011000    ; 00a1c: v_add3_u32 v118 /*v374*/, v4, v7, 0x11000
-    dd 0xbf864000    ; 00a28: s_set_vgpr_msb 0x4000
-    dd 0x4c040419    ; 00a2c: v_sub_nc_u32_e32 v2, s25, v2
-    dd 0x169c0aff, 0x00000440    ; 00a30: v_mul_u32_u24_e32 v78, 0x440, v5
-    dd 0xbe8000ff, 0x000000f0    ; 00a38: s_mov_b32 s0, 0xf0
-    dd 0xbf870009    ; 00a40: s_delay_alu instid0(SALU_CYCLE_1)
-    dd 0xcf452086, 0x00060000, 0x4d404c50    ; 00a44: v_dual_lshlrev_b32 v80, 6, v6 :: v_dual_bitop2_b32 v77, s0, v76 bitop3:0x40
-    dd 0xbf860040    ; 00a50: s_set_vgpr_msb 64
-    dd 0x3603febc    ; 00a54: v_and_b32_e32 v1 /*v257*/, 60, v255
-    dd 0xbf864000    ; 00a58: s_set_vgpr_msb 0x4000
-    dd 0xd6450002, 0x04098205    ; 00a5c: v_xad_u32 v2, s5, -1, v2
-    dd 0xbfc6000a    ; 00a64: s_wait_dscnt 0xa
-    dd 0xd6a9308e, 0x0202893e    ; 00a68: v_cvt_scale_pk8_bf16_fp8 v[142:145], v[62:63], v68 scale_sel:6
-    dd 0xd6a90082, 0x02028934    ; 00a70: v_cvt_scale_pk8_bf16_fp8 v[130:133], v[52:53], v68
-    dd 0xd6a9008a, 0x02028932    ; 00a78: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[50:51], v68
-    dd 0xbfc60009    ; 00a80: s_wait_dscnt 0x9
-    dd 0xd6a91092, 0x0202893a    ; 00a84: v_cvt_scale_pk8_bf16_fp8 v[146:149], v[58:59], v68 scale_sel:2
-    dd 0xd4410006, 0x020204c1    ; 00a8c: v_cmp_lt_i32_e64 s6, -1, v2
-    dd 0xd4410005, 0x02020480    ; 00a94: v_cmp_lt_i32_e64 s5, 0, v2
-    dd 0xd4410004, 0x02020481    ; 00a9c: v_cmp_lt_i32_e64 s4, 1, v2
-    dd 0xd4410003, 0x02020482    ; 00aa4: v_cmp_lt_i32_e64 s3, 2, v2
-    dd 0xd4410002, 0x02020483    ; 00aac: v_cmp_lt_i32_e64 s2, 3, v2
-    dd 0xd4410001, 0x02020484    ; 00ab4: v_cmp_lt_i32_e64 s1, 4, v2
-    dd 0xd4410000, 0x02020485    ; 00abc: v_cmp_lt_i32_e64 s0, 5, v2
-    dd 0x7c820486    ; 00ac4: v_cmp_lt_i32_e32 vcc_lo, 6, v2
-    dd 0xdbfc01e0, 0x0e000043    ; 00ac8: ds_load_b128 v[14:17], v67 offset:480
-    dd 0xdbfc01c0, 0x0a000043    ; 00ad0: ds_load_b128 v[10:13], v67 offset:448
-    dd 0xbf88ef9f    ; 00ad8: s_wait_alu depctr_va_vdst(14)
-    dd 0xdbfc01a0, 0x06000043    ; 00adc: ds_load_b128 v[6:9], v67 offset:416
-    dd 0xbf880f9f    ; 00ae4: s_wait_alu depctr_va_vdst(0)
-    dd 0xdbfc0180, 0x02000043    ; 00ae8: ds_load_b128 v[2:5], v67 offset:384
-    dd 0xbf860001    ; 00af0: s_set_vgpr_msb 1
-    dd 0xdb7c0010, 0x00008276    ; 00af4: ds_store_b128 v118 /*v374*/, v[130:133] offset:16
-    dd 0xbfc8000d    ; 00afc: s_wait_loadcnt_dscnt 0xd
-    dd 0xbf88ff83    ; 00b00: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf860104    ; 00b04: s_set_vgpr_msb 0x104
-    dd 0xcc350000, 0x0203f544, 0xcc330082, 0x0202c532    ; 00b08: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[50:65], v[98:113] /*v[354:369]*/, 0, v68, v250
-    dd 0xbf860441    ; 00b18: s_set_vgpr_msb 0x441
-    dd 0xdb7c00c0, 0x00008e76    ; 00b1c: ds_store_b128 v118 /*v374*/, v[142:145] offset:192
-    dd 0xdb7c0080, 0x00009276    ; 00b24: ds_store_b128 v118 /*v374*/, v[146:149] offset:128
-    dd 0x9624ff18, 0x00004400    ; 00b2c: s_mul_i32 s36, s24, 0x4400
-    dd 0xd6560075, 0x05311218    ; 00b34: v_lshl_or_b32 v117 /*v373*/, s24, 9, v76
-    dd 0xb02a0200    ; 00b3c: s_movk_i32 s42, 0x200
-    dd 0xbe8700c1    ; 00b40: s_mov_b32 s7, -1
-    dd 0xd6470074, 0x02083101    ; 00b44: v_add_lshl_u32 v116 /*v372*/, v1 /*v257*/, s24, 2
-    dd 0xd760000b, 0x02010100    ; 00b4c: v_readlane_b32 s11, v0 /*v256*/, 0
-    dd 0xbf864100    ; 00b54: s_set_vgpr_msb 0x4100
-    dd 0xbfc6000b    ; 00b58: s_wait_dscnt 0xb
-    dd 0xcc350000, 0x0203f745, 0xcc330082, 0x060aa512    ; 00b5c: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[82:97], v[130:137], v69, v251
-    dd 0xbeab0083    ; 00b6c: s_mov_b32 s43, 3
-    dd 0xbec50090    ; 00b70: s_mov_b32 s69, 16
-    dd 0xd6a92032, 0x02028936    ; 00b74: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[54:55], v68 scale_sel:4
-    dd 0xbf880f9f    ; 00b7c: s_wait_alu depctr_va_vdst(0)
-    dd 0xbf860001    ; 00b80: s_set_vgpr_msb 1
-    dd 0xdb7c0040, 0x00003276    ; 00b84: ds_store_b128 v118 /*v374*/, v[50:53] offset:64
-    dd 0xbf860100    ; 00b8c: s_set_vgpr_msb 0x100
-    dd 0xbfc60008    ; 00b90: s_wait_dscnt 0x8
-    dd 0xcc350000, 0x0203f946, 0xcc330082, 0x060ac522    ; 00b94: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[34:49], v[98:113], v[130:137], v70, v252
-    dd 0xbf88ff83    ; 00ba4: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xd6a93032, 0x02028940    ; 00ba8: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[64:65], v68 scale_sel:6
-    dd 0xbfc60004    ; 00bb0: s_wait_dscnt 0x4
-    dd 0xd6a9003e, 0x02028f04    ; 00bb4: v_cvt_scale_pk8_bf16_fp8 v[62:65], v[4:5], v71
-    dd 0xbf860001    ; 00bbc: s_set_vgpr_msb 1
-    dd 0xdb7c0000, 0x00008a76    ; 00bc0: ds_store_b128 v118 /*v374*/, v[138:141]
-    dd 0xbf860100    ; 00bc8: s_set_vgpr_msb 0x100
-    dd 0xcc350000, 0x0203fb47, 0xcc330082, 0x060ae502    ; 00bcc: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[2:17], v[114:129], v[130:137], v71, v253
-    dd 0xbf880f9f    ; 00bdc: s_wait_alu depctr_va_vdst(0)
-    dd 0xbf860001    ; 00be0: s_set_vgpr_msb 1
-    dd 0xdb7ccc10, 0x00003e76    ; 00be4: ds_store_b128 v118 /*v374*/, v[62:65] offset:52240
-    dd 0xbf88ff87    ; 00bec: s_wait_alu depctr_vm_vsrc(1)
-    dd 0xbf860100    ; 00bf0: s_set_vgpr_msb 0x100
-    dd 0xd6a9208a, 0x02028938    ; 00bf4: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[56:57], v68 scale_sel:4
-    dd 0xd6a91036, 0x0202893c    ; 00bfc: v_cvt_scale_pk8_bf16_fp8 v[54:57], v[60:61], v68 scale_sel:2
-    dd 0xbf880f9f    ; 00c04: s_wait_alu depctr_va_vdst(0)
-    dd 0xbf860001    ; 00c08: s_set_vgpr_msb 1
-    dd 0xdb7c0090, 0x00003676    ; 00c0c: ds_store_b128 v118 /*v374*/, v[54:57] offset:144
-    dd 0xdb7c0050, 0x00008a76    ; 00c14: ds_store_b128 v118 /*v374*/, v[138:141] offset:80
-    dd 0xbf88ff87    ; 00c1c: s_wait_alu depctr_vm_vsrc(1)
-    dd 0xbf860100    ; 00c20: s_set_vgpr_msb 0x100
-    dd 0xd6a90036, 0x02028b12    ; 00c24: v_cvt_scale_pk8_bf16_fp8 v[54:57], v[18:19], v69
-    dd 0xd6a9003a, 0x02028b14    ; 00c2c: v_cvt_scale_pk8_bf16_fp8 v[58:61], v[20:21], v69
-    dd 0xd6a92012, 0x02028b16    ; 00c34: v_cvt_scale_pk8_bf16_fp8 v[18:21], v[22:23], v69 scale_sel:4
-    dd 0xbf860001    ; 00c3c: s_set_vgpr_msb 1
-    dd 0xdb7c00d0, 0x00003276    ; 00c40: ds_store_b128 v118 /*v374*/, v[50:53] offset:208
-    dd 0xbf88ff83    ; 00c48: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf860100    ; 00c4c: s_set_vgpr_msb 0x100
-    dd 0xd6a92032, 0x02028b18    ; 00c50: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[24:25], v69 scale_sel:4
-    dd 0xd6a91016, 0x02028b1a    ; 00c58: v_cvt_scale_pk8_bf16_fp8 v[22:25], v[26:27], v69 scale_sel:2
-    dd 0xbf880f9f    ; 00c60: s_wait_alu depctr_va_vdst(0)
-    dd 0xbf860001    ; 00c64: s_set_vgpr_msb 1
-    dd 0xdb7c4480, 0x00001676    ; 00c68: ds_store_b128 v118 /*v374*/, v[22:25] offset:17536
-    dd 0xdb7c4450, 0x00003276    ; 00c70: ds_store_b128 v118 /*v374*/, v[50:53] offset:17488
-    dd 0xdb7c4440, 0x00001276    ; 00c78: ds_store_b128 v118 /*v374*/, v[18:21] offset:17472
-    dd 0xbf88ff83    ; 00c80: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf860100    ; 00c84: s_set_vgpr_msb 0x100
-    dd 0xd6a91012, 0x02028b1c    ; 00c88: v_cvt_scale_pk8_bf16_fp8 v[18:21], v[28:29], v69 scale_sel:2
-    dd 0xd6a93016, 0x02028b1e    ; 00c90: v_cvt_scale_pk8_bf16_fp8 v[22:25], v[30:31], v69 scale_sel:6
-    dd 0xd6a9301a, 0x02028b20    ; 00c98: v_cvt_scale_pk8_bf16_fp8 v[26:29], v[32:33], v69 scale_sel:6
-    dd 0xd6a9108e, 0x02028f0c    ; 00ca0: v_cvt_scale_pk8_bf16_fp8 v[142:145], v[12:13], v71 scale_sel:2
-    dd 0xd5010043, 0x000b0cff, 0xff800000    ; 00ca8: v_cndmask_b32_e64 v67, 0xff800000, v134, s2
-    dd 0xd5010044, 0x00070eff, 0xff800000    ; 00cb4: v_cndmask_b32_e64 v68, 0xff800000, v135, s1
-    dd 0xd5010045, 0x000310ff, 0xff800000    ; 00cc0: v_cndmask_b32_e64 v69, 0xff800000, v136, s0
-    dd 0xbf860001    ; 00ccc: s_set_vgpr_msb 1
-    dd 0xdb7c4410, 0x00003a76    ; 00cd0: ds_store_b128 v118 /*v374*/, v[58:61] offset:17424
-    dd 0xdb7c4400, 0x00003676    ; 00cd8: ds_store_b128 v118 /*v374*/, v[54:57] offset:17408
-    dd 0xbf886f9f    ; 00ce0: s_wait_alu depctr_va_vdst(6)
-    dd 0xdb7c4490, 0x00001276    ; 00ce4: ds_store_b128 v118 /*v374*/, v[18:21] offset:17552
-    dd 0xbf885f9f    ; 00cec: s_wait_alu depctr_va_vdst(5)
-    dd 0xdb7c44c0, 0x00001676    ; 00cf0: ds_store_b128 v118 /*v374*/, v[22:25] offset:17600
-    dd 0xbf88ff87    ; 00cf8: s_wait_alu depctr_vm_vsrc(1)
-    dd 0xbf860100    ; 00cfc: s_set_vgpr_msb 0x100
-    dd 0xd6a90012, 0x02028d22    ; 00d00: v_cvt_scale_pk8_bf16_fp8 v[18:21], v[34:35], v70
-    dd 0xd6a9001e, 0x02028d24    ; 00d08: v_cvt_scale_pk8_bf16_fp8 v[30:33], v[36:37], v70
-    dd 0xd6a92022, 0x02028d26    ; 00d10: v_cvt_scale_pk8_bf16_fp8 v[34:37], v[38:39], v70 scale_sel:4
-    dd 0xd6a92032, 0x02028d28    ; 00d18: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[40:41], v70 scale_sel:4
-    dd 0xd6a91026, 0x02028d2a    ; 00d20: v_cvt_scale_pk8_bf16_fp8 v[38:41], v[42:43], v70 scale_sel:2
-    dd 0xd6a91036, 0x02028d2c    ; 00d28: v_cvt_scale_pk8_bf16_fp8 v[54:57], v[44:45], v70 scale_sel:2
-    dd 0xd6a9302a, 0x02028d2e    ; 00d30: v_cvt_scale_pk8_bf16_fp8 v[42:45], v[46:47], v70 scale_sel:6
-    dd 0xd6a9303a, 0x02028d30    ; 00d38: v_cvt_scale_pk8_bf16_fp8 v[58:61], v[48:49], v70 scale_sel:6
-    dd 0xd6a9002e, 0x02028f02    ; 00d40: v_cvt_scale_pk8_bf16_fp8 v[46:49], v[2:3], v71
-    dd 0xd6a92002, 0x02028f06    ; 00d48: v_cvt_scale_pk8_bf16_fp8 v[2:5], v[6:7], v71 scale_sel:4
-    dd 0xd6a9208a, 0x02028f08    ; 00d50: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[8:9], v71 scale_sel:4
-    dd 0xd6a91006, 0x02028f0a    ; 00d58: v_cvt_scale_pk8_bf16_fp8 v[6:9], v[10:11], v71 scale_sel:2
-    dd 0xd6a9300a, 0x02028f0e    ; 00d60: v_cvt_scale_pk8_bf16_fp8 v[10:13], v[14:15], v71 scale_sel:6
-    dd 0xbf88ff83    ; 00d68: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xd6a93016, 0x02028f10    ; 00d6c: v_cvt_scale_pk8_bf16_fp8 v[22:25], v[16:17], v71 scale_sel:6
-    dd 0xd501000e, 0x001b04ff, 0xff800000    ; 00d74: v_cndmask_b32_e64 v14, 0xff800000, v130, s6
-    dd 0xd5010010, 0x001308ff, 0xff800000    ; 00d80: v_cndmask_b32_e64 v16, 0xff800000, v132, s4
-    dd 0x028d12ff, 0xff800000    ; 00d8c: v_cndmask_b32_e32 v70, 0xff800000, v137, vcc_lo
-    dd 0xbf88ef9f    ; 00d94: s_wait_alu depctr_va_vdst(14)
-    dd 0xbf860001    ; 00d98: s_set_vgpr_msb 1
-    dd 0xdb7ccc90, 0x00008e76    ; 00d9c: ds_store_b128 v118 /*v374*/, v[142:145] offset:52368
-    dd 0xdb7c44d0, 0x00001a76    ; 00da4: ds_store_b128 v118 /*v374*/, v[26:29] offset:17616
+    dd 0xd0710001, 0x7c000000, 0x04005814    ; 007e8: tensor_load_to_lds s[20:23], s[88:95], s[0:3], s[4:7]
+    dd 0x7e000000    ; 007f4: v_nop
+    dd 0x8115ff23, 0x00008880    ; 007f8: s_add_co_i32 s21, s35, 0x8880
+    dd 0xbfcb000a    ; 00800: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x0c085010    ; 00804: tensor_load_to_lds s[16:19], s[80:87], s[8:11], s[12:15]
+    dd 0x7e000000    ; 00810: v_nop
+    dd 0xbfcb000a    ; 00814: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x0c085814    ; 00818: tensor_load_to_lds s[20:23], s[88:95], s[8:11], s[12:15]
+    dd 0x7e000000    ; 00824: v_nop
+    dd 0xbe9b0080    ; 00828: s_mov_b32 s27, 0
+    dd 0x818f1a80    ; 0082c: s_sub_co_i32 s15, 0, s26
+    dd 0xbf860040    ; 00830: s_set_vgpr_msb 64
+    dd 0xd7610000, 0x02011034    ; 00834: v_writelane_b32 v0 /*v256*/, s52, 8
+    dd 0x8b117e1b    ; 0083c: s_and_b32 s17, s27, exec_lo
+    dd 0x98118081    ; 00840: s_cselect_b32 s17, 1, 0
+    dd 0xbf870009    ; 00844: s_delay_alu instid0(SALU_CYCLE_1)
+    dd 0xbf078111    ; 00848: s_cmp_lg_u32 s17, 1
+    dd 0xbf864000    ; 0084c: s_set_vgpr_msb 0x4000
+    dd 0xbfa2003a    ; 00850: s_cbranch_scc1 58
+    dd 0xbf02801c    ; 00854: s_cmp_gt_i32 s28, 0
+    dd 0x98006300    ; 00858: s_cselect_b32 s0, s0, s99
+    dd 0xbf02811c    ; 0085c: s_cmp_gt_i32 s28, 1
+    dd 0x98016301    ; 00860: s_cselect_b32 s1, s1, s99
+    dd 0xbf02821c    ; 00864: s_cmp_gt_i32 s28, 2
+    dd 0x98026302    ; 00868: s_cselect_b32 s2, s2, s99
+    dd 0xbf02831c    ; 0086c: s_cmp_gt_i32 s28, 3
+    dd 0x98036303    ; 00870: s_cselect_b32 s3, s3, s99
+    dd 0xbf02841c    ; 00874: s_cmp_gt_i32 s28, 4
+    dd 0x98046304    ; 00878: s_cselect_b32 s4, s4, s99
+    dd 0xbf02851c    ; 0087c: s_cmp_gt_i32 s28, 5
+    dd 0x98056305    ; 00880: s_cselect_b32 s5, s5, s99
+    dd 0xbf02861c    ; 00884: s_cmp_gt_i32 s28, 6
+    dd 0x98066306    ; 00888: s_cselect_b32 s6, s6, s99
+    dd 0xbf02871c    ; 0088c: s_cmp_gt_i32 s28, 7
+    dd 0x98076307    ; 00890: s_cselect_b32 s7, s7, s99
+    dd 0x8111ff22, 0x00008800    ; 00894: s_add_co_i32 s17, s34, 0x8800
+    dd 0x8115ff23, 0x00008800    ; 0089c: s_add_co_i32 s21, s35, 0x8800
+    dd 0xbf02881c    ; 008a4: s_cmp_gt_i32 s28, 8
+    dd 0xbfcb000a    ; 008a8: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x04005010    ; 008ac: tensor_load_to_lds s[16:19], s[80:87], s[0:3], s[4:7]
+    dd 0x7e000000    ; 008b8: v_nop
+    dd 0xbfcb000a    ; 008bc: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x04005814    ; 008c0: tensor_load_to_lds s[20:23], s[88:95], s[0:3], s[4:7]
+    dd 0x7e000000    ; 008cc: v_nop
+    dd 0x98006308    ; 008d0: s_cselect_b32 s0, s8, s99
+    dd 0xbf02891c    ; 008d4: s_cmp_gt_i32 s28, 9
+    dd 0x98016309    ; 008d8: s_cselect_b32 s1, s9, s99
+    dd 0xbf028a1c    ; 008dc: s_cmp_gt_i32 s28, 10
+    dd 0x9802630a    ; 008e0: s_cselect_b32 s2, s10, s99
+    dd 0xbf028b1c    ; 008e4: s_cmp_gt_i32 s28, 11
+    dd 0x9803630b    ; 008e8: s_cselect_b32 s3, s11, s99
+    dd 0xbf028c1c    ; 008ec: s_cmp_gt_i32 s28, 12
+    dd 0x9860630c    ; 008f0: s_cselect_b32 s96, s12, s99
+    dd 0xbf028d1c    ; 008f4: s_cmp_gt_i32 s28, 13
+    dd 0x9861630d    ; 008f8: s_cselect_b32 s97, s13, s99
+    dd 0xbf068f1c    ; 008fc: s_cmp_eq_u32 s28, 15
+    dd 0x9862630e    ; 00900: s_cselect_b32 s98, s14, s99
+    dd 0x8111ff22, 0x00009880    ; 00904: s_add_co_i32 s17, s34, 0x9880
+    dd 0x8115ff23, 0x00008880    ; 0090c: s_add_co_i32 s21, s35, 0x8880
+    dd 0xbfcb000a    ; 00914: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x60005010    ; 00918: tensor_load_to_lds s[16:19], s[80:87], s[0:3], s[96:99]
+    dd 0x7e000000    ; 00924: v_nop
+    dd 0xbfcb000a    ; 00928: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x60005814    ; 0092c: tensor_load_to_lds s[20:23], s[88:95], s[0:3], s[96:99]
+    dd 0x7e000000    ; 00938: v_nop
+    dd 0xcf452082, 0x0000004e, 0x035401ff    ; 0093c: v_dual_lshlrev_b32 v255, 2, v0 :: v_dual_bitop2_b32 v3, s78, v1 bitop3:0x54
+    dd 0x84008847    ; 00948: s_lshl_b32 s0, s71, 8
+    dd 0xcf552081, 0x00000087, 0x4f400008    ; 0094c: v_dual_lshrrev_b32 v8, 1, v0 :: v_dual_bitop2_b32 v79, 7, v0 bitop3:0x40
+    dd 0x818400ff, 0x00000200    ; 00958: s_sub_co_i32 s4, 0x200, s0
+    dd 0xbf870002    ; 00960: s_delay_alu instid0(VALU_DEP_2)
+    dd 0x30a20684    ; 00964: v_lshlrev_b32_e32 v81, 4, v3
+    dd 0xbf02ff68, 0x00000080    ; 00968: s_cmp_gt_i32 s104, 0x80
+    dd 0xd6550043, 0x052e9422    ; 00970: v_add3_u32 v67, s34, v74, v75
+    dd 0x980404ff, 0x00000200    ; 00978: s_cselect_b32 s4, 0x200, s4
+    dd 0x98038080    ; 00980: s_cselect_b32 s3, 0, 0
+    dd 0x9802214b    ; 00984: s_cselect_b32 s2, s75, s33
+    dd 0x98014d31    ; 00988: s_cselect_b32 s1, s49, s77
+    dd 0x98004c30    ; 0098c: s_cselect_b32 s0, s48, s76
+    dd 0x81040428    ; 00990: s_add_co_i32 s4, s40, s4
+    dd 0xf4128d00, 0x08000000    ; 00994: s_buffer_load_b512 s[52:67], s[0:3], s4 offset:0x0 nv
+    dd 0xbfcb0004    ; 0099c: s_wait_tensorcnt 0x4
+    dd 0x36841088    ; 009a0: v_and_b32_e32 v66, 8, v8
+    dd 0xbf882f9f    ; 009a4: s_wait_alu depctr_va_vdst(2)
+    dd 0xdbfc8400, 0x44000051    ; 009a8: ds_load_b128 v[68:71], v81 offset:33792
+    dd 0xbf881f9f    ; 009b0: s_wait_alu depctr_va_vdst(1)
+    dd 0xdbfc0000, 0x32000043    ; 009b4: ds_load_b128 v[50:53], v67
+    dd 0xbf88ff8b    ; 009bc: s_wait_alu depctr_vm_vsrc(2)
+    dd 0xcf452081, 0x0000009f, 0x02400004    ; 009c0: v_dual_lshlrev_b32 v4, 1, v0 :: v_dual_bitop2_b32 v2, 31, v0 bitop3:0x40
+    dd 0xd72c0007, 0x0201ff03, 0x00000110    ; 009cc: v_mul_lo_u32 v7, v3, 0x110
+    dd 0xdbfc0060, 0x3e000043    ; 009d8: ds_load_b128 v[62:65], v67 offset:96
+    dd 0xdbfc0040, 0x3a000043    ; 009e0: ds_load_b128 v[58:61], v67 offset:64
+    dd 0xdbfc0020, 0x36000043    ; 009e8: ds_load_b128 v[54:57], v67 offset:32
+    dd 0xdbfc00e0, 0x1e000043    ; 009f0: ds_load_b128 v[30:33], v67 offset:224
+    dd 0xdbfc00c0, 0x1a000043    ; 009f8: ds_load_b128 v[26:29], v67 offset:192
+    dd 0xdbfc00a0, 0x16000043    ; 00a00: ds_load_b128 v[22:25], v67 offset:160
+    dd 0xdbfc0080, 0x12000043    ; 00a08: ds_load_b128 v[18:21], v67 offset:128
+    dd 0xdbfc0100, 0x22000043    ; 00a10: ds_load_b128 v[34:37], v67 offset:256
+    dd 0xdbfc0160, 0x2e000043    ; 00a18: ds_load_b128 v[46:49], v67 offset:352
+    dd 0xdbfc0140, 0x2a000043    ; 00a20: ds_load_b128 v[42:45], v67 offset:320
+    dd 0xdbfc0120, 0x26000043    ; 00a28: ds_load_b128 v[38:41], v67 offset:288
+    dd 0x8405860f    ; 00a30: s_lshl_b32 s5, s15, 6
+    dd 0xcf452084, 0x000200a0, 0x0440044c    ; 00a34: v_dual_lshlrev_b32 v76, 4, v2 :: v_dual_bitop2_b32 v4, 32, v4 bitop3:0x40
+    dd 0x3804844e    ; 00a40: v_or_b32_e32 v2, s78, v66
+    dd 0xd6100005, 0x02050900    ; 00a44: v_bfe_u32 v5, v0, 4, 1
+    dd 0xd6100006, 0x02050700    ; 00a4c: v_bfe_u32 v6, v0, 3, 1
+    dd 0xa229ff45, 0x3fb8aa3b    ; 00a54: s_mul_f32 s41, s69, 0x3fb8aa3b
+    dd 0xbf860040    ; 00a5c: s_set_vgpr_msb 64
+    dd 0xd6550076, 0x03fe0f04, 0x00011000    ; 00a60: v_add3_u32 v118 /*v374*/, v4, v7, 0x11000
+    dd 0xbf864000    ; 00a6c: s_set_vgpr_msb 0x4000
+    dd 0x4c040419    ; 00a70: v_sub_nc_u32_e32 v2, s25, v2
+    dd 0x169c0aff, 0x00000440    ; 00a74: v_mul_u32_u24_e32 v78, 0x440, v5
+    dd 0xbe8000ff, 0x000000f0    ; 00a7c: s_mov_b32 s0, 0xf0
+    dd 0xbf870009    ; 00a84: s_delay_alu instid0(SALU_CYCLE_1)
+    dd 0xcf452086, 0x00060000, 0x4d404c50    ; 00a88: v_dual_lshlrev_b32 v80, 6, v6 :: v_dual_bitop2_b32 v77, s0, v76 bitop3:0x40
+    dd 0xbf860040    ; 00a94: s_set_vgpr_msb 64
+    dd 0x3603febc    ; 00a98: v_and_b32_e32 v1 /*v257*/, 60, v255
+    dd 0xbf864000    ; 00a9c: s_set_vgpr_msb 0x4000
+    dd 0xd6450002, 0x04098205    ; 00aa0: v_xad_u32 v2, s5, -1, v2
+    dd 0xbfc6000a    ; 00aa8: s_wait_dscnt 0xa
+    dd 0xd6a9308e, 0x0202893e    ; 00aac: v_cvt_scale_pk8_bf16_fp8 v[142:145], v[62:63], v68 scale_sel:6
+    dd 0xd6a90082, 0x02028934    ; 00ab4: v_cvt_scale_pk8_bf16_fp8 v[130:133], v[52:53], v68
+    dd 0xd6a9008a, 0x02028932    ; 00abc: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[50:51], v68
+    dd 0xbfc60009    ; 00ac4: s_wait_dscnt 0x9
+    dd 0xd6a91092, 0x0202893a    ; 00ac8: v_cvt_scale_pk8_bf16_fp8 v[146:149], v[58:59], v68 scale_sel:2
+    dd 0xd4410006, 0x020204c1    ; 00ad0: v_cmp_lt_i32_e64 s6, -1, v2
+    dd 0xd4410005, 0x02020480    ; 00ad8: v_cmp_lt_i32_e64 s5, 0, v2
+    dd 0xd4410004, 0x02020481    ; 00ae0: v_cmp_lt_i32_e64 s4, 1, v2
+    dd 0xd4410003, 0x02020482    ; 00ae8: v_cmp_lt_i32_e64 s3, 2, v2
+    dd 0xd4410002, 0x02020483    ; 00af0: v_cmp_lt_i32_e64 s2, 3, v2
+    dd 0xd4410001, 0x02020484    ; 00af8: v_cmp_lt_i32_e64 s1, 4, v2
+    dd 0xd4410000, 0x02020485    ; 00b00: v_cmp_lt_i32_e64 s0, 5, v2
+    dd 0x7c820486    ; 00b08: v_cmp_lt_i32_e32 vcc_lo, 6, v2
+    dd 0xdbfc01e0, 0x0e000043    ; 00b0c: ds_load_b128 v[14:17], v67 offset:480
+    dd 0xdbfc01c0, 0x0a000043    ; 00b14: ds_load_b128 v[10:13], v67 offset:448
+    dd 0xbf88ef9f    ; 00b1c: s_wait_alu depctr_va_vdst(14)
+    dd 0xdbfc01a0, 0x06000043    ; 00b20: ds_load_b128 v[6:9], v67 offset:416
+    dd 0xbf880f9f    ; 00b28: s_wait_alu depctr_va_vdst(0)
+    dd 0xdbfc0180, 0x02000043    ; 00b2c: ds_load_b128 v[2:5], v67 offset:384
+    dd 0xbf860001    ; 00b34: s_set_vgpr_msb 1
+    dd 0xdb7c0010, 0x00008276    ; 00b38: ds_store_b128 v118 /*v374*/, v[130:133] offset:16
+    dd 0xbfc8000d    ; 00b40: s_wait_loadcnt_dscnt 0xd
+    dd 0xbf88ff83    ; 00b44: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf860104    ; 00b48: s_set_vgpr_msb 0x104
+    dd 0xcc350000, 0x0203f544, 0xcc330082, 0x0202c532    ; 00b4c: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[50:65], v[98:113] /*v[354:369]*/, 0, v68, v250
+    dd 0xbf860441    ; 00b5c: s_set_vgpr_msb 0x441
+    dd 0xdb7c00c0, 0x00008e76    ; 00b60: ds_store_b128 v118 /*v374*/, v[142:145] offset:192
+    dd 0xdb7c0080, 0x00009276    ; 00b68: ds_store_b128 v118 /*v374*/, v[146:149] offset:128
+    dd 0x9624ff18, 0x00004400    ; 00b70: s_mul_i32 s36, s24, 0x4400
+    dd 0xd6560075, 0x05311218    ; 00b78: v_lshl_or_b32 v117 /*v373*/, s24, 9, v76
+    dd 0xb02a0200    ; 00b80: s_movk_i32 s42, 0x200
+    dd 0xbe8700c1    ; 00b84: s_mov_b32 s7, -1
+    dd 0xd6470074, 0x02083101    ; 00b88: v_add_lshl_u32 v116 /*v372*/, v1 /*v257*/, s24, 2
+    dd 0xd760000b, 0x02010100    ; 00b90: v_readlane_b32 s11, v0 /*v256*/, 0
+    dd 0xbf864100    ; 00b98: s_set_vgpr_msb 0x4100
+    dd 0xbfc6000b    ; 00b9c: s_wait_dscnt 0xb
+    dd 0xcc350000, 0x0203f745, 0xcc330082, 0x060aa512    ; 00ba0: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[82:97], v[130:137], v69, v251
+    dd 0xbeab0083    ; 00bb0: s_mov_b32 s43, 3
+    dd 0xbec50090    ; 00bb4: s_mov_b32 s69, 16
+    dd 0xd6a92032, 0x02028936    ; 00bb8: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[54:55], v68 scale_sel:4
+    dd 0xbf880f9f    ; 00bc0: s_wait_alu depctr_va_vdst(0)
+    dd 0xbf860001    ; 00bc4: s_set_vgpr_msb 1
+    dd 0xdb7c0040, 0x00003276    ; 00bc8: ds_store_b128 v118 /*v374*/, v[50:53] offset:64
+    dd 0xbf860100    ; 00bd0: s_set_vgpr_msb 0x100
+    dd 0xbfc60008    ; 00bd4: s_wait_dscnt 0x8
+    dd 0xcc350000, 0x0203f946, 0xcc330082, 0x060ac522    ; 00bd8: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[34:49], v[98:113], v[130:137], v70, v252
+    dd 0xbf88ff83    ; 00be8: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xd6a93032, 0x02028940    ; 00bec: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[64:65], v68 scale_sel:6
+    dd 0xbfc60004    ; 00bf4: s_wait_dscnt 0x4
+    dd 0xd6a9003e, 0x02028f04    ; 00bf8: v_cvt_scale_pk8_bf16_fp8 v[62:65], v[4:5], v71
+    dd 0xbf860001    ; 00c00: s_set_vgpr_msb 1
+    dd 0xdb7c0000, 0x00008a76    ; 00c04: ds_store_b128 v118 /*v374*/, v[138:141]
+    dd 0xbf860100    ; 00c0c: s_set_vgpr_msb 0x100
+    dd 0xcc350000, 0x0203fb47, 0xcc330082, 0x060ae502    ; 00c10: v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[2:17], v[114:129], v[130:137], v71, v253
+    dd 0xbf880f9f    ; 00c20: s_wait_alu depctr_va_vdst(0)
+    dd 0xbf860001    ; 00c24: s_set_vgpr_msb 1
+    dd 0xdb7ccc10, 0x00003e76    ; 00c28: ds_store_b128 v118 /*v374*/, v[62:65] offset:52240
+    dd 0xbf88ff87    ; 00c30: s_wait_alu depctr_vm_vsrc(1)
+    dd 0xbf860100    ; 00c34: s_set_vgpr_msb 0x100
+    dd 0xd6a9208a, 0x02028938    ; 00c38: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[56:57], v68 scale_sel:4
+    dd 0xd6a91036, 0x0202893c    ; 00c40: v_cvt_scale_pk8_bf16_fp8 v[54:57], v[60:61], v68 scale_sel:2
+    dd 0xbf880f9f    ; 00c48: s_wait_alu depctr_va_vdst(0)
+    dd 0xbf860001    ; 00c4c: s_set_vgpr_msb 1
+    dd 0xdb7c0090, 0x00003676    ; 00c50: ds_store_b128 v118 /*v374*/, v[54:57] offset:144
+    dd 0xdb7c0050, 0x00008a76    ; 00c58: ds_store_b128 v118 /*v374*/, v[138:141] offset:80
+    dd 0xbf88ff87    ; 00c60: s_wait_alu depctr_vm_vsrc(1)
+    dd 0xbf860100    ; 00c64: s_set_vgpr_msb 0x100
+    dd 0xd6a90036, 0x02028b12    ; 00c68: v_cvt_scale_pk8_bf16_fp8 v[54:57], v[18:19], v69
+    dd 0xd6a9003a, 0x02028b14    ; 00c70: v_cvt_scale_pk8_bf16_fp8 v[58:61], v[20:21], v69
+    dd 0xd6a92012, 0x02028b16    ; 00c78: v_cvt_scale_pk8_bf16_fp8 v[18:21], v[22:23], v69 scale_sel:4
+    dd 0xbf860001    ; 00c80: s_set_vgpr_msb 1
+    dd 0xdb7c00d0, 0x00003276    ; 00c84: ds_store_b128 v118 /*v374*/, v[50:53] offset:208
+    dd 0xbf88ff83    ; 00c8c: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf860100    ; 00c90: s_set_vgpr_msb 0x100
+    dd 0xd6a92032, 0x02028b18    ; 00c94: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[24:25], v69 scale_sel:4
+    dd 0xd6a91016, 0x02028b1a    ; 00c9c: v_cvt_scale_pk8_bf16_fp8 v[22:25], v[26:27], v69 scale_sel:2
+    dd 0xbf880f9f    ; 00ca4: s_wait_alu depctr_va_vdst(0)
+    dd 0xbf860001    ; 00ca8: s_set_vgpr_msb 1
+    dd 0xdb7c4480, 0x00001676    ; 00cac: ds_store_b128 v118 /*v374*/, v[22:25] offset:17536
+    dd 0xdb7c4450, 0x00003276    ; 00cb4: ds_store_b128 v118 /*v374*/, v[50:53] offset:17488
+    dd 0xdb7c4440, 0x00001276    ; 00cbc: ds_store_b128 v118 /*v374*/, v[18:21] offset:17472
+    dd 0xbf88ff83    ; 00cc4: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf860100    ; 00cc8: s_set_vgpr_msb 0x100
+    dd 0xd6a91012, 0x02028b1c    ; 00ccc: v_cvt_scale_pk8_bf16_fp8 v[18:21], v[28:29], v69 scale_sel:2
+    dd 0xd6a93016, 0x02028b1e    ; 00cd4: v_cvt_scale_pk8_bf16_fp8 v[22:25], v[30:31], v69 scale_sel:6
+    dd 0xd6a9301a, 0x02028b20    ; 00cdc: v_cvt_scale_pk8_bf16_fp8 v[26:29], v[32:33], v69 scale_sel:6
+    dd 0xd6a9108e, 0x02028f0c    ; 00ce4: v_cvt_scale_pk8_bf16_fp8 v[142:145], v[12:13], v71 scale_sel:2
+    dd 0xd5010043, 0x000b0cff, 0xff800000    ; 00cec: v_cndmask_b32_e64 v67, 0xff800000, v134, s2
+    dd 0xd5010044, 0x00070eff, 0xff800000    ; 00cf8: v_cndmask_b32_e64 v68, 0xff800000, v135, s1
+    dd 0xd5010045, 0x000310ff, 0xff800000    ; 00d04: v_cndmask_b32_e64 v69, 0xff800000, v136, s0
+    dd 0xbf860001    ; 00d10: s_set_vgpr_msb 1
+    dd 0xdb7c4410, 0x00003a76    ; 00d14: ds_store_b128 v118 /*v374*/, v[58:61] offset:17424
+    dd 0xdb7c4400, 0x00003676    ; 00d1c: ds_store_b128 v118 /*v374*/, v[54:57] offset:17408
+    dd 0xbf886f9f    ; 00d24: s_wait_alu depctr_va_vdst(6)
+    dd 0xdb7c4490, 0x00001276    ; 00d28: ds_store_b128 v118 /*v374*/, v[18:21] offset:17552
+    dd 0xbf885f9f    ; 00d30: s_wait_alu depctr_va_vdst(5)
+    dd 0xdb7c44c0, 0x00001676    ; 00d34: ds_store_b128 v118 /*v374*/, v[22:25] offset:17600
+    dd 0xbf88ff87    ; 00d3c: s_wait_alu depctr_vm_vsrc(1)
+    dd 0xbf860100    ; 00d40: s_set_vgpr_msb 0x100
+    dd 0xd6a90012, 0x02028d22    ; 00d44: v_cvt_scale_pk8_bf16_fp8 v[18:21], v[34:35], v70
+    dd 0xd6a9001e, 0x02028d24    ; 00d4c: v_cvt_scale_pk8_bf16_fp8 v[30:33], v[36:37], v70
+    dd 0xd6a92022, 0x02028d26    ; 00d54: v_cvt_scale_pk8_bf16_fp8 v[34:37], v[38:39], v70 scale_sel:4
+    dd 0xd6a92032, 0x02028d28    ; 00d5c: v_cvt_scale_pk8_bf16_fp8 v[50:53], v[40:41], v70 scale_sel:4
+    dd 0xd6a91026, 0x02028d2a    ; 00d64: v_cvt_scale_pk8_bf16_fp8 v[38:41], v[42:43], v70 scale_sel:2
+    dd 0xd6a91036, 0x02028d2c    ; 00d6c: v_cvt_scale_pk8_bf16_fp8 v[54:57], v[44:45], v70 scale_sel:2
+    dd 0xd6a9302a, 0x02028d2e    ; 00d74: v_cvt_scale_pk8_bf16_fp8 v[42:45], v[46:47], v70 scale_sel:6
+    dd 0xd6a9303a, 0x02028d30    ; 00d7c: v_cvt_scale_pk8_bf16_fp8 v[58:61], v[48:49], v70 scale_sel:6
+    dd 0xd6a9002e, 0x02028f02    ; 00d84: v_cvt_scale_pk8_bf16_fp8 v[46:49], v[2:3], v71
+    dd 0xd6a92002, 0x02028f06    ; 00d8c: v_cvt_scale_pk8_bf16_fp8 v[2:5], v[6:7], v71 scale_sel:4
+    dd 0xd6a9208a, 0x02028f08    ; 00d94: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[8:9], v71 scale_sel:4
+    dd 0xd6a91006, 0x02028f0a    ; 00d9c: v_cvt_scale_pk8_bf16_fp8 v[6:9], v[10:11], v71 scale_sel:2
+    dd 0xd6a9300a, 0x02028f0e    ; 00da4: v_cvt_scale_pk8_bf16_fp8 v[10:13], v[14:15], v71 scale_sel:6
     dd 0xbf88ff83    ; 00dac: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf860100    ; 00db0: s_set_vgpr_msb 0x100
-    dd 0xd62a001a, 0x05168943    ; 00db4: v_max3_num_f32 v26, v67, v68, v69
-    dd 0xd501000f, 0x001706ff, 0xff800000    ; 00dbc: v_cndmask_b32_e64 v15, 0xff800000, v131, s5
-    dd 0xd5010011, 0x000f0aff, 0xff800000    ; 00dc8: v_cndmask_b32_e64 v17, 0xff800000, v133, s3
-    dd 0xbf889f9f    ; 00dd4: s_wait_alu depctr_va_vdst(9)
-    dd 0xbf860001    ; 00dd8: s_set_vgpr_msb 1
-    dd 0xdb7ccc50, 0x00008a76    ; 00ddc: ds_store_b128 v118 /*v374*/, v[138:141] offset:52304
-    dd 0xdb7ccc40, 0x00000276    ; 00de4: ds_store_b128 v118 /*v374*/, v[2:5] offset:52288
-    dd 0xbf888f9f    ; 00dec: s_wait_alu depctr_va_vdst(8)
-    dd 0xdb7ccc80, 0x00000676    ; 00df0: ds_store_b128 v118 /*v374*/, v[6:9] offset:52352
-    dd 0xbf887f9f    ; 00df8: s_wait_alu depctr_va_vdst(7)
-    dd 0xdb7cccc0, 0x00000a76    ; 00dfc: ds_store_b128 v118 /*v374*/, v[10:13] offset:52416
-    dd 0xdb7c8800, 0x00001276    ; 00e04: ds_store_b128 v118 /*v374*/, v[18:21] offset:34816
-    dd 0xdb7c8810, 0x00001e76    ; 00e0c: ds_store_b128 v118 /*v374*/, v[30:33] offset:34832
-    dd 0xbf88ff93    ; 00e14: s_wait_alu depctr_vm_vsrc(4)
-    dd 0xbf860100    ; 00e18: s_set_vgpr_msb 0x100
-    dd 0x2c048d1a    ; 00e1c: v_max_num_f32_e32 v2, v26, v70
-    dd 0xd62a0047, 0x04421f0e    ; 00e20: v_max3_num_f32 v71, v14, v15, v16
-    dd 0xbf860004    ; 00e28: s_set_vgpr_msb 4
-    dd 0x4a92eaff, 0x00022000    ; 00e2c: v_add_nc_u32_e32 v73, 0x22000, v117 /*v373*/
-    dd 0x4a90e8ff, 0x00022800    ; 00e34: v_add_nc_u32_e32 v72, 0x22800, v116 /*v372*/
-    dd 0xbf860401    ; 00e3c: s_set_vgpr_msb 0x401
-    dd 0xdb7c88d0, 0x00003a76    ; 00e40: ds_store_b128 v118 /*v374*/, v[58:61] offset:35024
-    dd 0xdb7c8880, 0x00002676    ; 00e48: ds_store_b128 v118 /*v374*/, v[38:41] offset:34944
-    dd 0xdb7c8840, 0x00002276    ; 00e50: ds_store_b128 v118 /*v374*/, v[34:37] offset:34880
-    dd 0xdb7ccc00, 0x00002e76    ; 00e58: ds_store_b128 v118 /*v374*/, v[46:49] offset:52224
-    dd 0xdb7c8890, 0x00003676    ; 00e60: ds_store_b128 v118 /*v374*/, v[54:57] offset:34960
-    dd 0xdb7c8850, 0x00003276    ; 00e68: ds_store_b128 v118 /*v374*/, v[50:53] offset:34896
-    dd 0xbf88af9f    ; 00e70: s_wait_alu depctr_va_vdst(10)
-    dd 0xdb7cccd0, 0x00001676    ; 00e74: ds_store_b128 v118 /*v374*/, v[22:25] offset:52432
-    dd 0xdb7c88c0, 0x00002a76    ; 00e7c: ds_store_b128 v118 /*v374*/, v[42:45] offset:35008
-    dd 0xbf860100    ; 00e84: s_set_vgpr_msb 0x100
-    dd 0x2c362347    ; 00e88: v_max_num_f32_e32 v27, v71, v17
-    dd 0xbf870091    ; 00e8c: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0xd62a0002, 0x03fe051b, 0xff7fffff    ; 00e90: v_max3_num_f32 v2, v27, v2, 0xff7fffff
-    dd 0xd6730003, 0x02812102    ; 00e9c: v_permlane_xor_b32 v3, v2, 16, 32
-    dd 0xbf870091    ; 00ea4: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0x2c040702    ; 00ea8: v_max_num_f32_e32 v2, v2, v3
-    dd 0xc8c20429, 0x03020429, 0x7f7fffff    ; 00eac: v_dual_mul_f32 v3, s41, v2 :: v_dual_fmaak_f32 v2, s41, v2, 0x7f7fffff
-    dd 0xbf870111    ; 00eb8: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
-    dd 0x2c0606ff, 0xff7fffff    ; 00ebc: v_max_num_f32_e32 v3, 0xff7fffff, v3
-    dd 0x7c2c04ff, 0x41000000    ; 00ec4: v_cmp_ge_f32_e32 vcc_lo, 0x41000000, v2
-    dd 0xbf077e6a    ; 00ecc: s_cmp_lg_u32 vcc_lo, exec_lo
-    dd 0x986a80c1    ; 00ed0: s_cselect_b32 vcc_lo, -1, 0
-    dd 0xbf07810b    ; 00ed4: s_cmp_lg_u32 s11, 1
-    dd 0xbf860040    ; 00ed8: s_set_vgpr_msb 64
-    dd 0x02f006ff, 0xff7fffff    ; 00edc: v_cndmask_b32_e32 v120 /*v376*/, 0xff7fffff, v3, vcc_lo
-    dd 0xbf864010    ; 00ee4: s_set_vgpr_msb 0x4010
-    dd 0xbf870001    ; 00ee8: s_delay_alu instid0(VALU_DEP_1)
-    dd 0xd6130002, 0x85e0530e    ; 00eec: v_fma_f32 v2, v14, s41, -v120 /*v376*/
-    dd 0xd6130003, 0x85e0530f    ; 00ef4: v_fma_f32 v3, v15, s41, -v120 /*v376*/
-    dd 0xbf88ff9b    ; 00efc: s_wait_alu depctr_vm_vsrc(6)
-    dd 0xd6130006, 0x85e05343    ; 00f00: v_fma_f32 v6, v67, s41, -v120 /*v376*/
-    dd 0xd6130007, 0x85e05344    ; 00f08: v_fma_f32 v7, v68, s41, -v120 /*v376*/
-    dd 0xd6130009, 0x85e05346    ; 00f10: v_fma_f32 v9, v70, s41, -v120 /*v376*/
-    dd 0x7e044b02    ; 00f18: v_exp_f32_e32 v2, v2
-    dd 0x7e064b03    ; 00f1c: v_exp_f32_e32 v3, v3
-    dd 0x7e000000    ; 00f20: v_nop
-    dd 0xbf870005    ; 00f24: s_delay_alu instid0(TRANS32_DEP_1)
-    dd 0x06140702    ; 00f28: v_add_f32_e32 v10, v2, v3
-    dd 0x7e0c4b06    ; 00f2c: v_exp_f32_e32 v6, v6
-    dd 0xd6130004, 0x85e05310    ; 00f30: v_fma_f32 v4, v16, s41, -v120 /*v376*/
-    dd 0x7e0e4b07    ; 00f38: v_exp_f32_e32 v7, v7
-    dd 0xd76d0002, 0x02020702    ; 00f3c: v_cvt_pk_bf16_f32 v2, v2, v3
-    dd 0x7e124b09    ; 00f44: v_exp_f32_e32 v9, v9
-    dd 0xbf8700b6    ; 00f48: s_delay_alu instid0(TRANS32_DEP_2) | instskip(SKIP_2) | instid1(VALU_DEP_1)
-    dd 0x06180f06    ; 00f4c: v_add_f32_e32 v12, v6, v7
-    dd 0xd6130005, 0x85e05311    ; 00f50: v_fma_f32 v5, v17, s41, -v120 /*v376*/
-    dd 0x7e084b04    ; 00f58: v_exp_f32_e32 v4, v4
-    dd 0x7e0a4b05    ; 00f5c: v_exp_f32_e32 v5, v5
-    dd 0x7e000000    ; 00f60: v_nop
-    dd 0xbf8701b5    ; 00f64: s_delay_alu instid0(TRANS32_DEP_1) | instskip(SKIP_2) | instid1(VALU_DEP_3)
-    dd 0x06160b04    ; 00f68: v_add_f32_e32 v11, v4, v5
-    dd 0xd76d0003, 0x02020b04    ; 00f6c: v_cvt_pk_bf16_f32 v3, v4, v5
-    dd 0xd76d0004, 0x02020f06    ; 00f74: v_cvt_pk_bf16_f32 v4, v6, v7
-    dd 0x060c170a    ; 00f7c: v_add_f32_e32 v6, v10, v11
-    dd 0xd6130008, 0x85e05345    ; 00f80: v_fma_f32 v8, v69, s41, -v120 /*v376*/
-    dd 0xbf8702a1    ; 00f88: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(TRANS32_DEP_1)
-    dd 0x7e104b08    ; 00f8c: v_exp_f32_e32 v8, v8
-    dd 0x7e000000    ; 00f90: v_nop
-    dd 0x060e1308    ; 00f94: v_add_f32_e32 v7, v8, v9
-    dd 0xd76d0005, 0x02021308    ; 00f98: v_cvt_pk_bf16_f32 v5, v8, v9
-    dd 0xbf880f9f    ; 00fa0: s_wait_alu depctr_va_vdst(0)
-    dd 0xdb7c0000, 0x00000249    ; 00fa4: ds_store_b128 v73, v[2:5]
-    dd 0xbf861004    ; 00fac: s_set_vgpr_msb 0x1004
-    dd 0xd8340000, 0x00007848    ; 00fb0: ds_store_b32 v72, v120 /*v376*/
-    dd 0xbf860400    ; 00fb8: s_set_vgpr_msb 0x400
-    dd 0x060e0f0c    ; 00fbc: v_add_f32_e32 v7, v12, v7
-    dd 0xbfc60000    ; 00fc0: s_wait_dscnt 0x0
-    dd 0xbe804ec1    ; 00fc4: s_barrier_signal -1
-    dd 0xbf88ff87    ; 00fc8: s_wait_alu depctr_vm_vsrc(1)
-    dd 0xbf870091    ; 00fcc: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0x06040f06    ; 00fd0: v_add_f32_e32 v2, v6, v7
-    dd 0xd6730003, 0x02812102    ; 00fd4: v_permlane_xor_b32 v3, v2, 16, 32
-    dd 0xbf860040    ; 00fdc: s_set_vgpr_msb 64
-    dd 0xbf870001    ; 00fe0: s_delay_alu instid0(VALU_DEP_1)
-    dd 0x06f20702    ; 00fe4: v_add_f32_e32 v121 /*v377*/, v2, v3
-    dd 0xbf864000    ; 00fe8: s_set_vgpr_msb 0x4000
-    dd 0xbfa1041e    ; 00fec: s_cbranch_scc0 1054
-    dd 0xbe800058    ; 00ff0: s_mov_b32 s0, s88
-    dd 0xbe810058    ; 00ff4: s_mov_b32 s1, s88
-    dd 0xbe820058    ; 00ff8: s_mov_b32 s2, s88
-    dd 0xbe830058    ; 00ffc: s_mov_b32 s3, s88
-    dd 0xbe840058    ; 01000: s_mov_b32 s4, s88
-    dd 0xbe850058    ; 01004: s_mov_b32 s5, s88
-    dd 0xbe860058    ; 01008: s_mov_b32 s6, s88
-    dd 0xbe870058    ; 0100c: s_mov_b32 s7, s88
-    dd 0xbe880058    ; 01010: s_mov_b32 s8, s88
-    dd 0xbe890058    ; 01014: s_mov_b32 s9, s88
-    dd 0xbe8a0058    ; 01018: s_mov_b32 s10, s88
-    dd 0xbe8b0058    ; 0101c: s_mov_b32 s11, s88
-    dd 0xbe8c0058    ; 01020: s_mov_b32 s12, s88
-    dd 0xbe8d0058    ; 01024: s_mov_b32 s13, s88
-    dd 0xbe8e0058    ; 01028: s_mov_b32 s14, s88
-    dd 0xbe8f0058    ; 0102c: s_mov_b32 s15, s88
-    dd 0xbe900058    ; 01030: s_mov_b32 s16, s88
-    dd 0xbe910058    ; 01034: s_mov_b32 s17, s88
-    dd 0xbe920058    ; 01038: s_mov_b32 s18, s88
-    dd 0xbe930058    ; 0103c: s_mov_b32 s19, s88
-    dd 0xbe940058    ; 01040: s_mov_b32 s20, s88
-    dd 0xbe950058    ; 01044: s_mov_b32 s21, s88
-    dd 0xbe960058    ; 01048: s_mov_b32 s22, s88
-    dd 0xbe970058    ; 0104c: s_mov_b32 s23, s88
-    dd 0xbe980058    ; 01050: s_mov_b32 s24, s88
-    dd 0xbe990058    ; 01054: s_mov_b32 s25, s88
-    dd 0xbe9a0058    ; 01058: s_mov_b32 s26, s88
-    dd 0xbe9b0058    ; 0105c: s_mov_b32 s27, s88
-    dd 0xbe9c0058    ; 01060: s_mov_b32 s28, s88
-    dd 0xbe9d0058    ; 01064: s_mov_b32 s29, s88
-    dd 0xbe9e0058    ; 01068: s_mov_b32 s30, s88
-    dd 0xbe9f0058    ; 0106c: s_mov_b32 s31, s88
-    dd 0xbf860040    ; 01070: s_set_vgpr_msb 64
-    dd 0xd7610000, 0x02011224    ; 01074: v_writelane_b32 v0 /*v256*/, s36, 9
-    dd 0xbf864000    ; 0107c: s_set_vgpr_msb 0x4000
-    dd 0x7e803a1e    ; 01080: v_mov_b64_e32 v[64:65], s[30:31]
-    dd 0x7e7c3a1c    ; 01084: v_mov_b64_e32 v[62:63], s[28:29]
-    dd 0x7e783a1a    ; 01088: v_mov_b64_e32 v[60:61], s[26:27]
-    dd 0x7e743a18    ; 0108c: v_mov_b64_e32 v[58:59], s[24:25]
-    dd 0x7e703a16    ; 01090: v_mov_b64_e32 v[56:57], s[22:23]
-    dd 0x7e6c3a14    ; 01094: v_mov_b64_e32 v[54:55], s[20:21]
-    dd 0x7e683a12    ; 01098: v_mov_b64_e32 v[52:53], s[18:19]
-    dd 0x7e643a10    ; 0109c: v_mov_b64_e32 v[50:51], s[16:17]
-    dd 0x7e603a0e    ; 010a0: v_mov_b64_e32 v[48:49], s[14:15]
-    dd 0x7e5c3a0c    ; 010a4: v_mov_b64_e32 v[46:47], s[12:13]
-    dd 0x7e583a0a    ; 010a8: v_mov_b64_e32 v[44:45], s[10:11]
-    dd 0x7e543a08    ; 010ac: v_mov_b64_e32 v[42:43], s[8:9]
-    dd 0x7e503a06    ; 010b0: v_mov_b64_e32 v[40:41], s[6:7]
-    dd 0x7e4c3a04    ; 010b4: v_mov_b64_e32 v[38:39], s[4:5]
-    dd 0x7e483a02    ; 010b8: v_mov_b64_e32 v[36:37], s[2:3]
-    dd 0x7e443a00    ; 010bc: v_mov_b64_e32 v[34:35], s[0:1]
-    dd 0xd60b0002, 0x0541ff4f, 0x00000088    ; 010c0: v_mad_u32_u24 v2, v79, 0x88, v80
-    dd 0x4a84844e    ; 010cc: v_add_nc_u32_e32 v66, s78, v66
-    dd 0xbf860001    ; 010d0: s_set_vgpr_msb 1
-    dd 0xd760000b, 0x02010100    ; 010d4: v_readlane_b32 s11, v0 /*v256*/, 0
-    dd 0xbf860100    ; 010dc: s_set_vgpr_msb 0x100
-    dd 0x7e0c3b26    ; 010e0: v_mov_b64_e32 v[6:7], v[38:39]
-    dd 0x7e083b24    ; 010e4: v_mov_b64_e32 v[4:5], v[36:37]
-    dd 0xbf860040    ; 010e8: s_set_vgpr_msb 64
-    dd 0xd647007a, 0x02069d02    ; 010ec: v_add_lshl_u32 v122 /*v378*/, v2, v78, 1
-    dd 0xbf864000    ; 010f4: s_set_vgpr_msb 0x4000
-    dd 0x7e043b22    ; 010f8: v_mov_b64_e32 v[2:3], v[34:35]
-    dd 0x7e103b28    ; 010fc: v_mov_b64_e32 v[8:9], v[40:41]
-    dd 0x7e143b2a    ; 01100: v_mov_b64_e32 v[10:11], v[42:43]
-    dd 0x7e183b2c    ; 01104: v_mov_b64_e32 v[12:13], v[44:45]
-    dd 0x7e1c3b2e    ; 01108: v_mov_b64_e32 v[14:15], v[46:47]
-    dd 0x7e203b30    ; 0110c: v_mov_b64_e32 v[16:17], v[48:49]
-    dd 0x7e243b32    ; 01110: v_mov_b64_e32 v[18:19], v[50:51]
-    dd 0x7e283b34    ; 01114: v_mov_b64_e32 v[20:21], v[52:53]
-    dd 0x7e2c3b36    ; 01118: v_mov_b64_e32 v[22:23], v[54:55]
-    dd 0x7e303b38    ; 0111c: v_mov_b64_e32 v[24:25], v[56:57]
-    dd 0x7e343b3a    ; 01120: v_mov_b64_e32 v[26:27], v[58:59]
-    dd 0x7e383b3c    ; 01124: v_mov_b64_e32 v[28:29], v[60:61]
-    dd 0x7e3c3b3e    ; 01128: v_mov_b64_e32 v[30:31], v[62:63]
-    dd 0x7e403b40    ; 0112c: v_mov_b64_e32 v[32:33], v[64:65]
-    dd 0xbf860041    ; 01130: s_set_vgpr_msb 0x41
-    dd 0xd760001c, 0x02010900    ; 01134: v_readlane_b32 s28, v0 /*v256*/, 4
-    dd 0xca100178, 0x7c760179    ; 0113c: v_dual_mov_b32 v124 /*v380*/, v120 /*v376*/ :: v_dual_mov_b32 v119 /*v375*/, v121 /*v377*/
-    dd 0xca1000ff, 0x73720080, 0xff7fffff    ; 01144: v_dual_mov_b32 v115 /*v371*/, 0xff7fffff :: v_dual_mov_b32 v114 /*v370*/, 0
-    dd 0x4cf684ff, 0xffffffbf    ; 01150: v_sub_nc_u32_e32 v123 /*v379*/, 0xffffffbf, v66
-    dd 0xd760001f, 0x02010f00    ; 01158: v_readlane_b32 s31, v0 /*v256*/, 7
-    dd 0x8149ff24, 0x00011000    ; 01160: s_add_co_i32 s73, s36, 0x11000
-    dd 0xbea400ff, 0xc0000001    ; 01168: s_mov_b32 s36, 0xc0000001
-    dd 0xb7a80300    ; 01170: s_addk_co_i32 s40, 0x300
-    dd 0xbedf0058    ; 01174: s_mov_b32 s95, s88
-    dd 0x81874782    ; 01178: s_sub_co_i32 s7, 2, s71
-    dd 0x81880b80    ; 0117c: s_sub_co_i32 s8, 0, s11
-    dd 0xbed4005c    ; 01180: s_mov_b32 s84, s92
-    dd 0xbed70058    ; 01184: s_mov_b32 s87, s88
-    dd 0xbe8900c2    ; 01188: s_mov_b32 s9, -2
-    dd 0xbee40024    ; 0118c: s_mov_b32 s100, s36
-    dd 0xd760001d, 0x02010b00    ; 01190: v_readlane_b32 s29, v0 /*v256*/, 5
-    dd 0xd760001e, 0x02010d00    ; 01198: v_readlane_b32 s30, v0 /*v256*/, 6
-    dd 0xbf864100    ; 011a0: s_set_vgpr_msb 0x4100
-    dd 0xbfa00154    ; 011a4: s_branch 340
-    dd 0xbf860001    ; 011a8: s_set_vgpr_msb 1
-    dd 0xbfc6001b    ; 011ac: s_wait_dscnt 0x1b
-    dd 0xcc620022, 0x1c8b955a    ; 011b0: v_wmma_f32_16x16x32_bf16 v[34:41], v[90:97] /*v[346:353]*/, v[202:209], v[34:41]
-    dd 0xbf044700    ; 011b8: s_cmp_lt_i32 s0, s71
-    dd 0xbfc60000    ; 011bc: s_wait_dscnt 0x0
-    dd 0x98014780    ; 011c0: s_cselect_b32 s1, 0, s71
-    dd 0x98006b68    ; 011c4: s_cselect_b32 s0, s104, vcc_hi
-    dd 0x84018601    ; 011c8: s_lshl_b32 s1, s1, 6
-    dd 0xbf860110    ; 011cc: s_set_vgpr_msb 0x110
-    dd 0xbe804ec1    ; 011d0: s_barrier_signal -1
-    dd 0xd6550046, 0x05ec0200    ; 011d4: v_add3_u32 v70, s0, s1, v123 /*v379*/
-    dd 0xbf861001    ; 011dc: s_set_vgpr_msb 0x1001
-    dd 0xcc62002a, 0x1cab9552    ; 011e0: v_wmma_f32_16x16x32_bf16 v[42:49], v[82:89] /*v[338:345]*/, v[202:209], v[42:49]
-    dd 0xbf870001    ; 011e8: s_delay_alu instid0(VALU_DEP_1)
-    dd 0x7c828cc1    ; 011ec: v_cmp_lt_i32_e32 vcc_lo, -1, v70
-    dd 0xbf860145    ; 011f0: s_set_vgpr_msb 0x145
-    dd 0x06e4ef72    ; 011f4: v_add_f32_e32 v114 /*v370*/, v114 /*v370*/, v119 /*v375*/
-    dd 0xbf864501    ; 011f8: s_set_vgpr_msb 0x4501
-    dd 0xd4410000, 0x02028c80    ; 011fc: v_cmp_lt_i32_e64 s0, 0, v70
-    dd 0xcc620032, 0x1ccb954a    ; 01204: v_wmma_f32_16x16x32_bf16 v[50:57], v[74:81] /*v[330:337]*/, v[202:209], v[50:57]
-    dd 0xd4410001, 0x02028c81    ; 0120c: v_cmp_lt_i32_e64 s1, 1, v70
-    dd 0xd4410002, 0x02028c82    ; 01214: v_cmp_lt_i32_e64 s2, 2, v70
-    dd 0xd4410003, 0x02028c83    ; 0121c: v_cmp_lt_i32_e64 s3, 3, v70
-    dd 0xd4410004, 0x02028c84    ; 01224: v_cmp_lt_i32_e64 s4, 4, v70
-    dd 0xcc62003a, 0x1ceb953a    ; 0122c: v_wmma_f32_16x16x32_bf16 v[58:65], v[58:65] /*v[314:321]*/, v[202:209], v[58:65]
-    dd 0xd4410005, 0x02028c85    ; 01234: v_cmp_lt_i32_e64 s5, 5, v70
-    dd 0xd4410006, 0x02028c86    ; 0123c: v_cmp_lt_i32_e64 s6, 6, v70
-    dd 0xbf860144    ; 01244: s_set_vgpr_msb 0x144
-    dd 0x025454ff, 0xff800000    ; 01248: v_cndmask_b32_e32 v42 /*v298*/, 0xff800000, v42 /*v298*/, vcc_lo
-    dd 0xd501002b, 0x000256ff, 0xff800000    ; 01250: v_cndmask_b32_e64 v43 /*v299*/, 0xff800000, v43 /*v299*/, s0
-    dd 0xbf864401    ; 0125c: s_set_vgpr_msb 0x4401
-    dd 0xcc620002, 0x1c0b9542    ; 01260: v_wmma_f32_16x16x32_bf16 v[2:9], v[66:73] /*v[322:329]*/, v[202:209], v[2:9]
-    dd 0xbf860144    ; 01268: s_set_vgpr_msb 0x144
-    dd 0xd501002c, 0x000658ff, 0xff800000    ; 0126c: v_cndmask_b32_e64 v44 /*v300*/, 0xff800000, v44 /*v300*/, s1
-    dd 0xd501002d, 0x000a5aff, 0xff800000    ; 01278: v_cndmask_b32_e64 v45 /*v301*/, 0xff800000, v45 /*v301*/, s2
-    dd 0xd501002e, 0x000e5cff, 0xff800000    ; 01284: v_cndmask_b32_e64 v46 /*v302*/, 0xff800000, v46 /*v302*/, s3
-    dd 0xd501002f, 0x00125eff, 0xff800000    ; 01290: v_cndmask_b32_e64 v47 /*v303*/, 0xff800000, v47 /*v303*/, s4
-    dd 0xbf864401    ; 0129c: s_set_vgpr_msb 0x4401
-    dd 0xcc62000a, 0x1c2b9532    ; 012a0: v_wmma_f32_16x16x32_bf16 v[10:17], v[50:57] /*v[306:313]*/, v[202:209], v[10:17]
-    dd 0xbf860144    ; 012a8: s_set_vgpr_msb 0x144
-    dd 0xd5010030, 0x001660ff, 0xff800000    ; 012ac: v_cndmask_b32_e64 v48 /*v304*/, 0xff800000, v48 /*v304*/, s5
-    dd 0xd5010031, 0x001a62ff, 0xff800000    ; 012b8: v_cndmask_b32_e64 v49 /*v305*/, 0xff800000, v49 /*v305*/, s6
-    dd 0xbf864401    ; 012c4: s_set_vgpr_msb 0x4401
-    dd 0xcc620012, 0x1c4b9522    ; 012c8: v_wmma_f32_16x16x32_bf16 v[18:25], v[34:41] /*v[290:297]*/, v[202:209], v[18:25]
-    dd 0xbf860100    ; 012d0: s_set_vgpr_msb 0x100
-    dd 0xcc62001a, 0x1c6b95d2    ; 012d4: v_wmma_f32_16x16x32_bf16 v[26:33], v[210:217], v[202:209], v[26:33]
-    dd 0xcc620022, 0x1c8b85da    ; 012dc: v_wmma_f32_16x16x32_bf16 v[34:41], v[218:225], v[194:201], v[34:41]
-    dd 0xcc62002a, 0x1cab85e2    ; 012e4: v_wmma_f32_16x16x32_bf16 v[42:49], v[226:233], v[194:201], v[42:49]
-    dd 0xcc620032, 0x1ccb85ea    ; 012ec: v_wmma_f32_16x16x32_bf16 v[50:57], v[234:241], v[194:201], v[50:57]
-    dd 0xcc62003a, 0x1ceb85f2    ; 012f4: v_wmma_f32_16x16x32_bf16 v[58:65], v[242:249], v[194:201], v[58:65]
-    dd 0xbf860001    ; 012fc: s_set_vgpr_msb 1
-    dd 0xcc620002, 0x1c0b8502    ; 01300: v_wmma_f32_16x16x32_bf16 v[2:9], v[2:9] /*v[258:265]*/, v[194:201], v[2:9]
-    dd 0xcc62000a, 0x1c2b850a    ; 01308: v_wmma_f32_16x16x32_bf16 v[10:17], v[10:17] /*v[266:273]*/, v[194:201], v[10:17]
-    dd 0xcc620012, 0x1c4b8512    ; 01310: v_wmma_f32_16x16x32_bf16 v[18:25], v[18:25] /*v[274:281]*/, v[194:201], v[18:25]
-    dd 0xcc62001a, 0x1c6b851a    ; 01318: v_wmma_f32_16x16x32_bf16 v[26:33], v[26:33] /*v[282:289]*/, v[194:201], v[26:33]
-    dd 0xbf860115    ; 01320: s_set_vgpr_msb 0x115
-    dd 0xd62a00f2, 0x04b2572a    ; 01324: v_max3_num_f32 v242, v42 /*v298*/, v43 /*v299*/, v44 /*v300*/
-    dd 0xd62a00f3, 0x04c25f2e    ; 0132c: v_max3_num_f32 v243, v46 /*v302*/, v47 /*v303*/, v48 /*v304*/
-    dd 0xbf861500    ; 01334: s_set_vgpr_msb 0x1500
-    dd 0xd6a90046, 0x020285b2    ; 01338: v_cvt_scale_pk8_bf16_fp8 v[70:73], v[178:179], v66
-    dd 0x7e000000    ; 01340: v_nop
-    dd 0xd6a900c2, 0x020285b4    ; 01344: v_cvt_scale_pk8_bf16_fp8 v[194:197], v[180:181], v66
-    dd 0xd6a920b2, 0x020285b6    ; 0134c: v_cvt_scale_pk8_bf16_fp8 v[178:181], v[182:183], v66 scale_sel:4
-    dd 0xd6a920c6, 0x020285b8    ; 01354: v_cvt_scale_pk8_bf16_fp8 v[198:201], v[184:185], v66 scale_sel:4
-    dd 0xd6a910b6, 0x020285ba    ; 0135c: v_cvt_scale_pk8_bf16_fp8 v[182:185], v[186:187], v66 scale_sel:2
-    dd 0xd6a910ca, 0x020285bc    ; 01364: v_cvt_scale_pk8_bf16_fp8 v[202:205], v[188:189], v66 scale_sel:2
-    dd 0xd6a930ba, 0x020285be    ; 0136c: v_cvt_scale_pk8_bf16_fp8 v[186:189], v[190:191], v66 scale_sel:6
-    dd 0xd6a930ce, 0x020285c0    ; 01374: v_cvt_scale_pk8_bf16_fp8 v[206:209], v[192:193], v66 scale_sel:6
-    dd 0xd6a900be, 0x020287a2    ; 0137c: v_cvt_scale_pk8_bf16_fp8 v[190:193], v[162:163], v67
-    dd 0xd6a900d2, 0x020287a4    ; 01384: v_cvt_scale_pk8_bf16_fp8 v[210:213], v[164:165], v67
-    dd 0xd6a920a2, 0x020287a6    ; 0138c: v_cvt_scale_pk8_bf16_fp8 v[162:165], v[166:167], v67 scale_sel:4
-    dd 0xd6a920d6, 0x020287a8    ; 01394: v_cvt_scale_pk8_bf16_fp8 v[214:217], v[168:169], v67 scale_sel:4
-    dd 0xd6a910a6, 0x020287aa    ; 0139c: v_cvt_scale_pk8_bf16_fp8 v[166:169], v[170:171], v67 scale_sel:2
-    dd 0xd6a910da, 0x020287ac    ; 013a4: v_cvt_scale_pk8_bf16_fp8 v[218:221], v[172:173], v67 scale_sel:2
-    dd 0xd6a930aa, 0x020287ae    ; 013ac: v_cvt_scale_pk8_bf16_fp8 v[170:173], v[174:175], v67 scale_sel:6
-    dd 0xd6a930de, 0x020287b0    ; 013b4: v_cvt_scale_pk8_bf16_fp8 v[222:225], v[176:177], v67 scale_sel:6
-    dd 0xbf860004    ; 013bc: s_set_vgpr_msb 4
-    dd 0x2c845bf2    ; 013c0: v_max_num_f32_e32 v66, v242, v45 /*v301*/
-    dd 0x2c8663f3    ; 013c4: v_max_num_f32_e32 v67, v243, v49 /*v305*/
-    dd 0xbf860400    ; 013c8: s_set_vgpr_msb 0x400
-    dd 0xd6a900ae, 0x02028992    ; 013cc: v_cvt_scale_pk8_bf16_fp8 v[174:177], v[146:147], v68
-    dd 0xd6a900e2, 0x02028994    ; 013d4: v_cvt_scale_pk8_bf16_fp8 v[226:229], v[148:149], v68
-    dd 0xd6a92092, 0x02028996    ; 013dc: v_cvt_scale_pk8_bf16_fp8 v[146:149], v[150:151], v68 scale_sel:4
-    dd 0xd6a920e6, 0x02028998    ; 013e4: v_cvt_scale_pk8_bf16_fp8 v[230:233], v[152:153], v68 scale_sel:4
-    dd 0xd62a0042, 0x03fe8742, 0xff7fffff    ; 013ec: v_max3_num_f32 v66, v66, v67, 0xff7fffff
-    dd 0xd6a91096, 0x0202899a    ; 013f8: v_cvt_scale_pk8_bf16_fp8 v[150:153], v[154:155], v68 scale_sel:2
-    dd 0xd6a910ea, 0x0202899c    ; 01400: v_cvt_scale_pk8_bf16_fp8 v[234:237], v[156:157], v68 scale_sel:2
-    dd 0xd6a9309a, 0x0202899e    ; 01408: v_cvt_scale_pk8_bf16_fp8 v[154:157], v[158:159], v68 scale_sel:6
-    dd 0xd6a930ee, 0x020289a0    ; 01410: v_cvt_scale_pk8_bf16_fp8 v[238:241], v[160:161], v68 scale_sel:6
-    dd 0xd6730043, 0x02812142    ; 01418: v_permlane_xor_b32 v67, v66, 16, 32
-    dd 0xbf94ffff    ; 01420: s_barrier_wait 0xffff
-    dd 0xbf880f9f    ; 01424: s_wait_alu depctr_va_vdst(0)
-    dd 0xbf860001    ; 01428: s_set_vgpr_msb 1
-    dd 0xdb7c0000, 0x00004676    ; 0142c: ds_store_b128 v118 /*v374*/, v[70:73]
-    dd 0xdb7c0010, 0x0000c276    ; 01434: ds_store_b128 v118 /*v374*/, v[194:197] offset:16
-    dd 0xdb7c0040, 0x0000b276    ; 0143c: ds_store_b128 v118 /*v374*/, v[178:181] offset:64
-    dd 0xdb7c0050, 0x0000c676    ; 01444: ds_store_b128 v118 /*v374*/, v[198:201] offset:80
-    dd 0xdb7c88d0, 0x0000ee76    ; 0144c: ds_store_b128 v118 /*v374*/, v[238:241] offset:35024
-    dd 0xdb7c0080, 0x0000b676    ; 01454: ds_store_b128 v118 /*v374*/, v[182:185] offset:128
-    dd 0xdb7c0090, 0x0000ca76    ; 0145c: ds_store_b128 v118 /*v374*/, v[202:205] offset:144
-    dd 0xdb7c00c0, 0x0000ba76    ; 01464: ds_store_b128 v118 /*v374*/, v[186:189] offset:192
-    dd 0xdb7c00d0, 0x0000ce76    ; 0146c: ds_store_b128 v118 /*v374*/, v[206:209] offset:208
-    dd 0xdb7c4400, 0x0000be76    ; 01474: ds_store_b128 v118 /*v374*/, v[190:193] offset:17408
-    dd 0xdb7c88c0, 0x00009a76    ; 0147c: ds_store_b128 v118 /*v374*/, v[154:157] offset:35008
-    dd 0xdb7c8890, 0x0000ea76    ; 01484: ds_store_b128 v118 /*v374*/, v[234:237] offset:34960
-    dd 0xdb7c8880, 0x00009676    ; 0148c: ds_store_b128 v118 /*v374*/, v[150:153] offset:34944
-    dd 0xdb7c8850, 0x0000e676    ; 01494: ds_store_b128 v118 /*v374*/, v[230:233] offset:34896
-    dd 0xdb7c8840, 0x00009276    ; 0149c: ds_store_b128 v118 /*v374*/, v[146:149] offset:34880
-    dd 0xdb7c8810, 0x0000e276    ; 014a4: ds_store_b128 v118 /*v374*/, v[226:229] offset:34832
-    dd 0xbf88ff9b    ; 014ac: s_wait_alu depctr_vm_vsrc(6)
-    dd 0xbf860110    ; 014b0: s_set_vgpr_msb 0x110
-    dd 0xd6a90046, 0x02028b82    ; 014b4: v_cvt_scale_pk8_bf16_fp8 v[70:73], v[130:131], v69
-    dd 0xbf88ff87    ; 014bc: s_wait_alu depctr_vm_vsrc(1)
-    dd 0xd6a90092, 0x02028b84    ; 014c0: v_cvt_scale_pk8_bf16_fp8 v[146:149], v[132:133], v69
-    dd 0x2c848742    ; 014c8: v_max_num_f32_e32 v66, v66, v67
-    dd 0xd6a92082, 0x02028b86    ; 014cc: v_cvt_scale_pk8_bf16_fp8 v[130:133], v[134:135], v69 scale_sel:4
-    dd 0xd6a92096, 0x02028b88    ; 014d4: v_cvt_scale_pk8_bf16_fp8 v[150:153], v[136:137], v69 scale_sel:4
-    dd 0xd6a91086, 0x02028b8a    ; 014dc: v_cvt_scale_pk8_bf16_fp8 v[134:137], v[138:139], v69 scale_sel:2
-    dd 0xd6a9109a, 0x02028b8c    ; 014e4: v_cvt_scale_pk8_bf16_fp8 v[154:157], v[140:141], v69 scale_sel:2
-    dd 0xcf0d3029, 0x00424029, 0x42734243    ; 014ec: v_dual_mul_f32 v67, s41, v66 :: v_dual_fma_f32 v66, s41, v66, -v115 /*v371*/
-    dd 0xd6a9308a, 0x02028b8e    ; 014f8: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[142:143], v69 scale_sel:6
-    dd 0xd6a9309e, 0x02028b90    ; 01500: v_cvt_scale_pk8_bf16_fp8 v[158:161], v[144:145], v69 scale_sel:6
-    dd 0xbf861001    ; 01508: s_set_vgpr_msb 0x1001
-    dd 0xdb7c44c0, 0x0000aa76    ; 0150c: ds_store_b128 v118 /*v374*/, v[170:173] offset:17600
-    dd 0xbf880f9f    ; 01514: s_wait_alu depctr_va_vdst(0)
-    dd 0xdb7cccd0, 0x00009e76    ; 01518: ds_store_b128 v118 /*v374*/, v[158:161] offset:52432
-    dd 0xdb7c4480, 0x0000a676    ; 01520: ds_store_b128 v118 /*v374*/, v[166:169] offset:17536
-    dd 0xdb7c4450, 0x0000d676    ; 01528: ds_store_b128 v118 /*v374*/, v[214:217] offset:17488
-    dd 0x7c2c84ff, 0x41000000    ; 01530: v_cmp_ge_f32_e32 vcc_lo, 0x41000000, v66
-    dd 0x2c868773    ; 01538: v_max_num_f32_e32 v67, v115 /*v371*/, v67
-    dd 0xdb7c4440, 0x0000a276    ; 0153c: ds_store_b128 v118 /*v374*/, v[162:165] offset:17472
-    dd 0xdb7c4410, 0x0000d276    ; 01544: ds_store_b128 v118 /*v374*/, v[210:213] offset:17424
-    dd 0xdb7c8800, 0x0000ae76    ; 0154c: ds_store_b128 v118 /*v374*/, v[174:177] offset:34816
-    dd 0xdb7c44d0, 0x0000de76    ; 01554: ds_store_b128 v118 /*v374*/, v[222:225] offset:17616
-    dd 0xdb7ccc10, 0x00009276    ; 0155c: ds_store_b128 v118 /*v374*/, v[146:149] offset:52240
-    dd 0xdb7ccc00, 0x00004676    ; 01564: ds_store_b128 v118 /*v374*/, v[70:73] offset:52224
-    dd 0xdb7ccc40, 0x00008276    ; 0156c: ds_store_b128 v118 /*v374*/, v[130:133] offset:52288
-    dd 0xdb7ccc80, 0x00008676    ; 01574: ds_store_b128 v118 /*v374*/, v[134:137] offset:52352
-    dd 0xdb7cccc0, 0x00008a76    ; 0157c: ds_store_b128 v118 /*v374*/, v[138:141] offset:52416
-    dd 0xdb7ccc90, 0x00009a76    ; 01584: ds_store_b128 v118 /*v374*/, v[154:157] offset:52368
-    dd 0xdb7c4490, 0x0000da76    ; 0158c: ds_store_b128 v118 /*v374*/, v[218:221] offset:17552
-    dd 0xdb7ccc50, 0x00009676    ; 01594: ds_store_b128 v118 /*v374*/, v[150:153] offset:52304
-    dd 0xbf067e6a    ; 0159c: s_cmp_eq_u32 vcc_lo, exec_lo
-    dd 0xbf860144    ; 015a0: s_set_vgpr_msb 0x144
-    dd 0x4ef6f6c0    ; 015a4: v_subrev_nc_u32_e32 v123 /*v379*/, 64, v123 /*v379*/
-    dd 0x986a80c1    ; 015a8: s_cselect_b32 vcc_lo, -1, 0
-    dd 0x8b007e0a    ; 015ac: s_and_b32 s0, s10, exec_lo
-    dd 0x02f8e743    ; 015b0: v_cndmask_b32_e32 v124 /*v380*/, v67, v115 /*v371*/, vcc_lo
-    dd 0x980080ff, 0x00000900    ; 015b4: s_cselect_b32 s0, 0x900, 0
-    dd 0x812b812b    ; 015bc: s_add_co_i32 s43, s43, 1
-    dd 0xbf88ff9b    ; 015c0: s_wait_alu depctr_vm_vsrc(6)
-    dd 0xbf864415    ; 015c4: s_set_vgpr_msb 0x4415
-    dd 0xd6550046, 0x03feea00, 0x00022000    ; 015c8: v_add3_u32 v70, s0, v117 /*v373*/, 0x22000
-    dd 0xd6550047, 0x03fee800, 0x00022800    ; 015d4: v_add3_u32 v71, s0, v116 /*v372*/, 0x22800
-    dd 0xd6130042, 0x85f0532a    ; 015e0: v_fma_f32 v66, v42 /*v298*/, s41, -v124 /*v380*/
-    dd 0xd6130043, 0x85f0532b    ; 015e8: v_fma_f32 v67, v43 /*v299*/, s41, -v124 /*v380*/
-    dd 0xd6130044, 0x85f0532c    ; 015f0: v_fma_f32 v68, v44 /*v300*/, s41, -v124 /*v380*/
-    dd 0xd6130045, 0x85f0532d    ; 015f8: v_fma_f32 v69, v45 /*v301*/, s41, -v124 /*v380*/
-    dd 0xd6130048, 0x85f0532e    ; 01600: v_fma_f32 v72, v46 /*v302*/, s41, -v124 /*v380*/
-    dd 0xbf861500    ; 01608: s_set_vgpr_msb 0x1500
-    dd 0x7e844b42    ; 0160c: v_exp_f32_e32 v66, v66
-    dd 0xbf860011    ; 01610: s_set_vgpr_msb 17
-    dd 0xd6130049, 0x85f0532f    ; 01614: v_fma_f32 v73, v47 /*v303*/, s41, -v124 /*v380*/
-    dd 0xbf861100    ; 0161c: s_set_vgpr_msb 0x1100
-    dd 0x7e864b43    ; 01620: v_exp_f32_e32 v67, v67
-    dd 0xbf88ff97    ; 01624: s_wait_alu depctr_vm_vsrc(5)
-    dd 0xbf860011    ; 01628: s_set_vgpr_msb 17
-    dd 0xd6130082, 0x85f05330    ; 0162c: v_fma_f32 v130, v48 /*v304*/, s41, -v124 /*v380*/
-    dd 0xbf861100    ; 01634: s_set_vgpr_msb 0x1100
-    dd 0x7e884b44    ; 01638: v_exp_f32_e32 v68, v68
-    dd 0xbf860011    ; 0163c: s_set_vgpr_msb 17
-    dd 0xd6130083, 0x85f05331    ; 01640: v_fma_f32 v131, v49 /*v305*/, s41, -v124 /*v380*/
-    dd 0xbf861100    ; 01648: s_set_vgpr_msb 0x1100
-    dd 0x7e8a4b45    ; 0164c: v_exp_f32_e32 v69, v69
-    dd 0x81002b08    ; 01650: s_add_co_i32 s0, s8, s43
-    dd 0x7e904b48    ; 01654: v_exp_f32_e32 v72, v72
-    dd 0xb7a80100    ; 01658: s_addk_co_i32 s40, 0x100
-    dd 0x7e924b49    ; 0165c: v_exp_f32_e32 v73, v73
-    dd 0x07088742    ; 01660: v_add_f32_e32 v132, v66, v67
-    dd 0x7f044b82    ; 01664: v_exp_f32_e32 v130, v130
-    dd 0xd76d0042, 0x02028742    ; 01668: v_cvt_pk_bf16_f32 v66, v66, v67
-    dd 0x7f064b83    ; 01670: v_exp_f32_e32 v131, v131
-    dd 0x070a8b44    ; 01674: v_add_f32_e32 v133, v68, v69
-    dd 0xd76d0043, 0x02028b44    ; 01678: v_cvt_pk_bf16_f32 v67, v68, v69
-    dd 0x8109c109    ; 01680: s_add_co_i32 s9, s9, -1
-    dd 0xbf88ff93    ; 01684: s_wait_alu depctr_vm_vsrc(4)
-    dd 0x070c9348    ; 01688: v_add_f32_e32 v134, v72, v73
-    dd 0xd76d0044, 0x02029348    ; 0168c: v_cvt_pk_bf16_f32 v68, v72, v73
-    dd 0x06910b84    ; 01694: v_add_f32_e32 v72, v132, v133
-    dd 0xbf068200    ; 01698: s_cmp_eq_u32 s0, 2
-    dd 0x06930782    ; 0169c: v_add_f32_e32 v73, v130, v131
-    dd 0xd76d0045, 0x02030782    ; 016a0: v_cvt_pk_bf16_f32 v69, v130, v131
-    dd 0xbf880f9f    ; 016a8: s_wait_alu depctr_va_vdst(0)
-    dd 0xdb7c0000, 0x00004246    ; 016ac: ds_store_b128 v70, v[66:69]
-    dd 0xbf860004    ; 016b4: s_set_vgpr_msb 4
-    dd 0xd8340000, 0x00007c47    ; 016b8: ds_store_b32 v71, v124 /*v380*/
-    dd 0xbf860400    ; 016c0: s_set_vgpr_msb 0x400
-    dd 0x06929386    ; 016c4: v_add_f32_e32 v73, v134, v73
-    dd 0xbfc60000    ; 016c8: s_wait_dscnt 0x0
-    dd 0xbe804ec1    ; 016cc: s_barrier_signal -1
-    dd 0xbf88ff87    ; 016d0: s_wait_alu depctr_vm_vsrc(1)
-    dd 0xbf870091    ; 016d4: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0x06849348    ; 016d8: v_add_f32_e32 v66, v72, v73
-    dd 0xd6730043, 0x02812142    ; 016dc: v_permlane_xor_b32 v67, v66, 16, 32
-    dd 0xbf860040    ; 016e4: s_set_vgpr_msb 64
-    dd 0xbf870001    ; 016e8: s_delay_alu instid0(VALU_DEP_1)
-    dd 0x06ee8742    ; 016ec: v_add_f32_e32 v119 /*v375*/, v66, v67
-    dd 0xbf864000    ; 016f0: s_set_vgpr_msb 0x4000
-    dd 0xbfa20267    ; 016f4: s_cbranch_scc1 615
-    dd 0x8100c22b    ; 016f8: s_add_co_i32 s0, s43, -2
-    dd 0xbfcb0000    ; 016fc: s_wait_tensorcnt 0x0
-    dd 0xbf0d8000    ; 01700: s_bitcmp1_b32 s0, 0
-    dd 0x980a80c1    ; 01704: s_cselect_b32 s10, -1, 0
-    dd 0xbf870009    ; 01708: s_delay_alu instid0(SALU_CYCLE_1)
-    dd 0x8b017e0a    ; 0170c: s_and_b32 s1, s10, exec_lo
-    dd 0x980180ff, 0x00008800    ; 01710: s_cselect_b32 s1, 0x8800, 0
-    dd 0x81022b07    ; 01718: s_add_co_i32 s2, s7, s43
-    dd 0x4a84a201    ; 0171c: v_add_nc_u32_e32 v66, s1, v81
-    dd 0x81012201    ; 01720: s_add_co_i32 s1, s1, s34
-    dd 0xbf078302    ; 01724: s_cmp_lg_u32 s2, 3
-    dd 0xd6550046, 0x052e9401    ; 01728: v_add3_u32 v70, s1, v74, v75
-    dd 0xbf881f9f    ; 01730: s_wait_alu depctr_va_vdst(1)
-    dd 0xdbfc8400, 0x42000042    ; 01734: ds_load_b128 v[66:69], v66 offset:33792
-    dd 0xbf880f9f    ; 0173c: s_wait_alu depctr_va_vdst(0)
-    dd 0xdbfc0000, 0xb2000046    ; 01740: ds_load_b128 v[178:181], v70
-    dd 0xdbfc0020, 0xb6000046    ; 01748: ds_load_b128 v[182:185], v70 offset:32
-    dd 0xdbfc0040, 0xba000046    ; 01750: ds_load_b128 v[186:189], v70 offset:64
-    dd 0xdbfc0060, 0xbe000046    ; 01758: ds_load_b128 v[190:193], v70 offset:96
-    dd 0xdbfc0080, 0xa2000046    ; 01760: ds_load_b128 v[162:165], v70 offset:128
-    dd 0xdbfc00a0, 0xa6000046    ; 01768: ds_load_b128 v[166:169], v70 offset:160
-    dd 0xdbfc00c0, 0xaa000046    ; 01770: ds_load_b128 v[170:173], v70 offset:192
-    dd 0xdbfc00e0, 0xae000046    ; 01778: ds_load_b128 v[174:177], v70 offset:224
-    dd 0xdbfc0100, 0x92000046    ; 01780: ds_load_b128 v[146:149], v70 offset:256
-    dd 0xdbfc0120, 0x96000046    ; 01788: ds_load_b128 v[150:153], v70 offset:288
-    dd 0xdbfc0140, 0x9a000046    ; 01790: ds_load_b128 v[154:157], v70 offset:320
-    dd 0xdbfc0160, 0x9e000046    ; 01798: ds_load_b128 v[158:161], v70 offset:352
-    dd 0xdbfc0180, 0x82000046    ; 017a0: ds_load_b128 v[130:133], v70 offset:384
-    dd 0xdbfc01a0, 0x86000046    ; 017a8: ds_load_b128 v[134:137], v70 offset:416
-    dd 0xdbfc01c0, 0x8a000046    ; 017b0: ds_load_b128 v[138:141], v70 offset:448
-    dd 0xdbfc01e0, 0x8e000046    ; 017b8: ds_load_b128 v[142:145], v70 offset:480
-    dd 0xbfc70000    ; 017c0: s_wait_kmcnt 0x0
-    dd 0xbfa2002c    ; 017c4: s_cbranch_scc1 44
-    dd 0x8b01ff2d, 0x01ffffff    ; 017c8: s_and_b32 s1, s45, 0x1ffffff
-    dd 0x86029f1f    ; 017d0: s_ashr_i32 s2, s31, 31
-    dd 0x8b03ff2f, 0x01ffffff    ; 017d4: s_and_b32 s3, s47, 0x1ffffff
-    dd 0xbed70080    ; 017dc: s_mov_b32 s87, 0
-    dd 0x86049f44    ; 017e0: s_ashr_i32 s4, s68, 31
-    dd 0x8c27ff01, 0x80000000    ; 017e4: s_or_b32 s39, s1, 0x80000000
-    dd 0x8b56ff02, 0x0000ffff    ; 017ec: s_and_b32 s86, s2, 0xffff
-    dd 0x8081574a    ; 017f4: s_sub_co_u32 s1, s74, s87
-    dd 0x8082572a    ; 017f8: s_sub_co_u32 s2, s42, s87
-    dd 0xbee400ff, 0xc0000001    ; 017fc: s_mov_b32 s100, 0xc0000001
-    dd 0xbed40088    ; 01804: s_mov_b32 s84, 8
-    dd 0x8c67ff03, 0x80000000    ; 01808: s_or_b32 s103, s3, 0x80000000
-    dd 0x8a038001    ; 01810: s_max_i32 s3, s1, 0
-    dd 0x85019003    ; 01814: s_lshr_b32 s1, s3, 16
-    dd 0x8a028002    ; 01818: s_max_i32 s2, s2, 0
-    dd 0x8b5eff04, 0x0000ffff    ; 0181c: s_and_b32 s94, s4, 0xffff
-    dd 0x80845745    ; 01824: s_sub_co_u32 s4, s69, s87
-    dd 0x84519002    ; 01828: s_lshl_b32 s81, s2, 16
-    dd 0x85d29002    ; 0182c: s_lshr_b64 s[82:83], s[2:3], 16
-    dd 0x8a028004    ; 01830: s_max_i32 s2, s4, 0
-    dd 0x85da9002    ; 01834: s_lshr_b64 s[90:91], s[2:3], 16
-    dd 0xbed000ff, 0x07900000    ; 01838: s_mov_b32 s80, 0x7900000
-    dd 0xbee3004a    ; 01840: s_mov_b32 s99, s74
-    dd 0xbed5001f    ; 01844: s_mov_b32 s85, s31
-    dd 0xbee6002e    ; 01848: s_mov_b32 s102, s46
-    dd 0xbea6002c    ; 0184c: s_mov_b32 s38, s44
-    dd 0xbedd0044    ; 01850: s_mov_b32 s93, s68
-    dd 0xbea40064    ; 01854: s_mov_b32 s36, s100
-    dd 0xbed80057    ; 01858: s_mov_b32 s88, s87
-    dd 0xbedc0054    ; 0185c: s_mov_b32 s92, s84
-    dd 0xbedf0057    ; 01860: s_mov_b32 s95, s87
-    dd 0x8c53ff01, 0x02000000    ; 01864: s_or_b32 s83, s1, 0x2000000
-    dd 0x84599002    ; 0186c: s_lshl_b32 s89, s2, 16
-    dd 0x8c5bff01, 0x00100000    ; 01870: s_or_b32 s91, s1, 0x100000
-    dd 0x8102c12b    ; 01878: s_add_co_i32 s2, s43, -1
-    dd 0xbe8400c1    ; 0187c: s_mov_b32 s4, -1
-    dd 0xbf0d8002    ; 01880: s_bitcmp1_b32 s2, 0
-    dd 0x980180c1    ; 01884: s_cselect_b32 s1, -1, 0
-    dd 0xbf870009    ; 01888: s_delay_alu instid0(SALU_CYCLE_1)
-    dd 0x8b037e01    ; 0188c: s_and_b32 s3, s1, exec_lo
-    dd 0x980380ff, 0x00008800    ; 01890: s_cselect_b32 s3, 0x8800, 0
-    dd 0xbf044702    ; 01898: s_cmp_lt_i32 s2, s71
-    dd 0x98054780    ; 0189c: s_cselect_b32 s5, 0, s71
-    dd 0x98026b68    ; 018a0: s_cselect_b32 s2, s104, vcc_hi
-    dd 0x81050905    ; 018a4: s_add_co_i32 s5, s5, s9
-    dd 0x81824e02    ; 018a8: s_sub_co_i32 s2, s2, s78
-    dd 0x84058605    ; 018ac: s_lshl_b32 s5, s5, 6
-    dd 0xbf870499    ; 018b0: s_delay_alu instid0(SALU_CYCLE_1) | instskip(NEXT) | instid1(SALU_CYCLE_1)
-    dd 0x81020205    ; 018b4: s_add_co_i32 s2, s5, s2
-    dd 0xbf028f02    ; 018b8: s_cmp_gt_i32 s2, 15
-    dd 0xbfa10014    ; 018bc: s_cbranch_scc0 20
-    dd 0x81252203    ; 018c0: s_add_co_i32 s37, s3, s34
-    dd 0x81652303    ; 018c4: s_add_co_i32 s101, s3, s35
-    dd 0xd0710001, 0x7c000000, 0x38345024    ; 018c8: tensor_load_to_lds s[36:39], s[80:87], s[52:55], s[56:59]
-    dd 0xb7a51080    ; 018d4: s_addk_co_i32 s37, 0x1080
-    dd 0xbfcb000a    ; 018d8: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x38345864    ; 018dc: tensor_load_to_lds s[100:103], s[88:95], s[52:55], s[56:59]
-    dd 0xb7e50080    ; 018e8: s_addk_co_i32 s101, 0x80
-    dd 0xbfcb000a    ; 018ec: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x403c5024    ; 018f0: tensor_load_to_lds s[36:39], s[80:87], s[60:63], s[64:67]
-    dd 0xbfcb000a    ; 018fc: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x403c5864    ; 01900: tensor_load_to_lds s[100:103], s[88:95], s[60:63], s[64:67]
-    dd 0xbe840080    ; 0190c: s_mov_b32 s4, 0
-    dd 0xbf8704a9    ; 01910: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    dd 0x8b047e04    ; 01914: s_and_b32 s4, s4, exec_lo
-    dd 0x98048081    ; 01918: s_cselect_b32 s4, 1, 0
-    dd 0xbf078104    ; 0191c: s_cmp_lg_u32 s4, 1
-    dd 0xbfa20032    ; 01920: s_cbranch_scc1 50
-    dd 0xbf028002    ; 01924: s_cmp_gt_i32 s2, 0
-    dd 0x980c6334    ; 01928: s_cselect_b32 s12, s52, s99
-    dd 0xbf028102    ; 0192c: s_cmp_gt_i32 s2, 1
-    dd 0x980d6335    ; 01930: s_cselect_b32 s13, s53, s99
-    dd 0xbf028202    ; 01934: s_cmp_gt_i32 s2, 2
-    dd 0x980e6336    ; 01938: s_cselect_b32 s14, s54, s99
-    dd 0xbf028302    ; 0193c: s_cmp_gt_i32 s2, 3
-    dd 0x980f6337    ; 01940: s_cselect_b32 s15, s55, s99
-    dd 0xbf028402    ; 01944: s_cmp_gt_i32 s2, 4
-    dd 0x98106338    ; 01948: s_cselect_b32 s16, s56, s99
-    dd 0xbf028502    ; 0194c: s_cmp_gt_i32 s2, 5
-    dd 0x98116339    ; 01950: s_cselect_b32 s17, s57, s99
-    dd 0xbf028602    ; 01954: s_cmp_gt_i32 s2, 6
-    dd 0x9812633a    ; 01958: s_cselect_b32 s18, s58, s99
-    dd 0xbf028702    ; 0195c: s_cmp_gt_i32 s2, 7
-    dd 0x9813633b    ; 01960: s_cselect_b32 s19, s59, s99
-    dd 0x81252203    ; 01964: s_add_co_i32 s37, s3, s34
-    dd 0x81652303    ; 01968: s_add_co_i32 s101, s3, s35
-    dd 0xbf028802    ; 0196c: s_cmp_gt_i32 s2, 8
-    dd 0xbfcb000a    ; 01970: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x100c5024    ; 01974: tensor_load_to_lds s[36:39], s[80:87], s[12:15], s[16:19]
-    dd 0xbfcb000a    ; 01980: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x100c5864    ; 01984: tensor_load_to_lds s[100:103], s[88:95], s[12:15], s[16:19]
-    dd 0x980c633c    ; 01990: s_cselect_b32 s12, s60, s99
-    dd 0xbf028902    ; 01994: s_cmp_gt_i32 s2, 9
-    dd 0x980d633d    ; 01998: s_cselect_b32 s13, s61, s99
-    dd 0xbf028a02    ; 0199c: s_cmp_gt_i32 s2, 10
-    dd 0x980e633e    ; 019a0: s_cselect_b32 s14, s62, s99
-    dd 0xbf028b02    ; 019a4: s_cmp_gt_i32 s2, 11
-    dd 0x980f633f    ; 019a8: s_cselect_b32 s15, s63, s99
-    dd 0xbf028c02    ; 019ac: s_cmp_gt_i32 s2, 12
-    dd 0x98606340    ; 019b0: s_cselect_b32 s96, s64, s99
-    dd 0xbf028d02    ; 019b4: s_cmp_gt_i32 s2, 13
-    dd 0x98616341    ; 019b8: s_cselect_b32 s97, s65, s99
-    dd 0xbf068f02    ; 019bc: s_cmp_eq_u32 s2, 15
-    dd 0x98626342    ; 019c0: s_cselect_b32 s98, s66, s99
-    dd 0xb7a51080    ; 019c4: s_addk_co_i32 s37, 0x1080
-    dd 0xb7e50080    ; 019c8: s_addk_co_i32 s101, 0x80
-    dd 0xbfcb000a    ; 019cc: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x600c5024    ; 019d0: tensor_load_to_lds s[36:39], s[80:87], s[12:15], s[96:99]
-    dd 0xbfcb000a    ; 019dc: s_wait_tensorcnt 0xa
-    dd 0xd0710001, 0x7c000000, 0x600c5864    ; 019e0: tensor_load_to_lds s[100:103], s[88:95], s[12:15], s[96:99]
-    dd 0xbf860044    ; 019ec: s_set_vgpr_msb 0x44
-    dd 0xbfc6000c    ; 019f0: s_wait_dscnt 0xc
-    dd 0xcc350000, 0x0203f542, 0xcc33002a, 0x0202c5b2    ; 019f4: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[178:193], v[98:113] /*v[354:369]*/, 0, v66, v250
-    dd 0xbf04472b    ; 01a04: s_cmp_lt_i32 s43, s71
-    dd 0x98024780    ; 01a08: s_cselect_b32 s2, 0, s71
-    dd 0x980f8080    ; 01a0c: s_cselect_b32 s15, 0, 0
-    dd 0x980e214b    ; 01a10: s_cselect_b32 s14, s75, s33
-    dd 0x980d4d31    ; 01a14: s_cselect_b32 s13, s49, s77
-    dd 0x980c4c30    ; 01a18: s_cselect_b32 s12, s48, s76
-    dd 0xbf864450    ; 01a1c: s_set_vgpr_msb 0x4450
-    dd 0xbfc60008    ; 01a20: s_wait_dscnt 0x8
-    dd 0xcc350000, 0x0203f743, 0xcc33002a, 0x04aaa5a2    ; 01a24: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[162:177], v[82:97], v[42:49] /*v[298:305]*/, v67, v251
-    dd 0x84028802    ; 01a34: s_lshl_b32 s2, s2, 8
-    dd 0xbf8702b9    ; 01a38: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_2) | instid1(TRANS32_DEP_1)
-    dd 0x81820228    ; 01a3c: s_sub_co_i32 s2, s40, s2
-    dd 0xf4128d06, 0x04000000    ; 01a40: s_buffer_load_b512 s[52:67], s[12:15], s2 offset:0x0 nv
-    dd 0xbfc60004    ; 01a48: s_wait_dscnt 0x4
-    dd 0xcc350000, 0x0203f944, 0xcc33002a, 0x04aac592    ; 01a4c: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[146:161], v[98:113], v[42:49] /*v[298:305]*/, v68, v252
-    dd 0xbfc60000    ; 01a5c: s_wait_dscnt 0x0
-    dd 0xbf870005    ; 01a60: s_delay_alu instid0(TRANS32_DEP_1)
-    dd 0xcc350000, 0x0203fb45, 0xcc33002a, 0x04aae582    ; 01a64: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[130:145], v[114:129], v[42:49] /*v[298:305]*/, v69, v253
-    dd 0x8b017e01    ; 01a74: s_and_b32 s1, s1, exec_lo
-    dd 0x980180ff, 0x00000900    ; 01a78: s_cselect_b32 s1, 0x900, 0
-    dd 0xbf94ffff    ; 01a80: s_barrier_wait 0xffff
-    dd 0xbf88ff83    ; 01a84: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf865000    ; 01a88: s_set_vgpr_msb 0x5000
-    dd 0xcf412001, 0x004c0001, 0x47544d46    ; 01a8c: v_dual_add_nc_u32 v70, s1, v76 :: v_dual_bitop2_b32 v71, s1, v77 bitop3:0x54
-    dd 0xbf870111    ; 01a98: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
-    dd 0x38908cff, 0x00022000    ; 01a9c: v_or_b32_e32 v72, 0x22000, v70
-    dd 0x4a8e8eff, 0x00022800    ; 01aa4: v_add_nc_u32_e32 v71, 0x22800, v71
-    dd 0x4b848cff, 0x00022200    ; 01aac: v_add_nc_u32_e32 v194, 0x22200, v70
-    dd 0x39868cff, 0x00022400    ; 01ab4: v_or_b32_e32 v195, 0x22400, v70
-    dd 0x4b8c8cff, 0x00022600    ; 01abc: v_add_nc_u32_e32 v198, 0x22600, v70
-    dd 0xbf880f9f    ; 01ac4: s_wait_alu depctr_va_vdst(0)
-    dd 0xdbfc0000, 0xca000048    ; 01ac8: ds_load_b128 v[202:205], v72
-    dd 0xbf88ff83    ; 01ad0: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xdbfc0000, 0x46000047    ; 01ad4: ds_load_b128 v[70:73], v71
-    dd 0xdbfc0000, 0xce0000c2    ; 01adc: ds_load_b128 v[206:209], v194
-    dd 0xbf88ff83    ; 01ae4: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xdbfc0000, 0xc20000c3    ; 01ae8: ds_load_b128 v[194:197], v195
-    dd 0xdbfc0000, 0xc60000c6    ; 01af0: ds_load_b128 v[198:201], v198
-    dd 0xbf860044    ; 01af8: s_set_vgpr_msb 0x44
-    dd 0x4a3cf449    ; 01afc: v_add_nc_u32_e32 v30 /*v286*/, s73, v122 /*v378*/
-    dd 0xbf864400    ; 01b00: s_set_vgpr_msb 0x4400
-    dd 0xbfc60003    ; 01b04: s_wait_dscnt 0x3
-    dd 0xd62a00da, 0x05228f46    ; 01b08: v_max3_num_f32 v218, v70, v71, v72
-    dd 0xbf881f9f    ; 01b10: s_wait_alu depctr_va_vdst(1)
-    dd 0xbf860041    ; 01b14: s_set_vgpr_msb 0x41
-    dd 0xdbf00000, 0x5a00001e    ; 01b18: ds_load_tr16_b128 v[90:93] /*v[346:349]*/, v30 /*v286*/
-    dd 0xdbf00010, 0x5200001e    ; 01b20: ds_load_tr16_b128 v[82:85] /*v[338:341]*/, v30 /*v286*/ offset:16
-    dd 0xdbf00020, 0x4a00001e    ; 01b28: ds_load_tr16_b128 v[74:77] /*v[330:333]*/, v30 /*v286*/ offset:32
-    dd 0xdbf00030, 0x3a00001e    ; 01b30: ds_load_tr16_b128 v[58:61] /*v[314:317]*/, v30 /*v286*/ offset:48
-    dd 0xdbf01100, 0x5e00001e    ; 01b38: ds_load_tr16_b128 v[94:97] /*v[350:353]*/, v30 /*v286*/ offset:4352
-    dd 0xdbf01110, 0x5600001e    ; 01b40: ds_load_tr16_b128 v[86:89] /*v[342:345]*/, v30 /*v286*/ offset:4368
-    dd 0xdbf01120, 0x4e00001e    ; 01b48: ds_load_tr16_b128 v[78:81] /*v[334:337]*/, v30 /*v286*/ offset:4384
-    dd 0xdbf01130, 0x3e00001e    ; 01b50: ds_load_tr16_b128 v[62:65] /*v[318:321]*/, v30 /*v286*/ offset:4400
-    dd 0xdbf00040, 0x4200001e    ; 01b58: ds_load_tr16_b128 v[66:69] /*v[322:325]*/, v30 /*v286*/ offset:64
-    dd 0xdbf01140, 0x4600001e    ; 01b60: ds_load_tr16_b128 v[70:73] /*v[326:329]*/, v30 /*v286*/ offset:4416
-    dd 0xdbf00050, 0x3200001e    ; 01b68: ds_load_tr16_b128 v[50:53] /*v[306:309]*/, v30 /*v286*/ offset:80
-    dd 0xdbf01150, 0x3600001e    ; 01b70: ds_load_tr16_b128 v[54:57] /*v[310:313]*/, v30 /*v286*/ offset:4432
-    dd 0xdbf00060, 0x2200001e    ; 01b78: ds_load_tr16_b128 v[34:37] /*v[290:293]*/, v30 /*v286*/ offset:96
-    dd 0xdbf01160, 0x2600001e    ; 01b80: ds_load_tr16_b128 v[38:41] /*v[294:297]*/, v30 /*v286*/ offset:4448
-    dd 0xbf864101    ; 01b88: s_set_vgpr_msb 0x4101
-    dd 0xdbf00070, 0xd200001e    ; 01b8c: ds_load_tr16_b128 v[210:213], v30 /*v286*/ offset:112
-    dd 0xdbf01170, 0xd600001e    ; 01b94: ds_load_tr16_b128 v[214:217], v30 /*v286*/ offset:4464
-    dd 0xbf860140    ; 01b9c: s_set_vgpr_msb 0x140
-    dd 0x2cfa93da    ; 01ba0: v_max_num_f32_e32 v125 /*v381*/, v218, v73
-    dd 0xbf880f9f    ; 01ba4: s_wait_alu depctr_va_vdst(0)
-    dd 0xbf864001    ; 01ba8: s_set_vgpr_msb 0x4001
-    dd 0xdbf02200, 0xda00001e    ; 01bac: ds_load_tr16_b128 v[218:221], v30 /*v286*/ offset:8704
-    dd 0xdbf03300, 0xde00001e    ; 01bb4: ds_load_tr16_b128 v[222:225], v30 /*v286*/ offset:13056
-    dd 0xdbf02210, 0xe200001e    ; 01bbc: ds_load_tr16_b128 v[226:229], v30 /*v286*/ offset:8720
-    dd 0xdbf03310, 0xe600001e    ; 01bc4: ds_load_tr16_b128 v[230:233], v30 /*v286*/ offset:13072
-    dd 0xdbf02220, 0xea00001e    ; 01bcc: ds_load_tr16_b128 v[234:237], v30 /*v286*/ offset:8736
-    dd 0xdbf03320, 0xee00001e    ; 01bd4: ds_load_tr16_b128 v[238:241], v30 /*v286*/ offset:13088
-    dd 0xdbf02230, 0xf200001e    ; 01bdc: ds_load_tr16_b128 v[242:245], v30 /*v286*/ offset:8752
-    dd 0xdbf03330, 0xf600001e    ; 01be4: ds_load_tr16_b128 v[246:249], v30 /*v286*/ offset:13104
-    dd 0xbf860145    ; 01bec: s_set_vgpr_msb 0x145
-    dd 0xdbf02240, 0x0200001e    ; 01bf0: ds_load_tr16_b128 v[2:5] /*v[258:261]*/, v30 /*v286*/ offset:8768
-    dd 0xdbf03340, 0x0600001e    ; 01bf8: ds_load_tr16_b128 v[6:9] /*v[262:265]*/, v30 /*v286*/ offset:13120
-    dd 0xdbf02250, 0x0a00001e    ; 01c00: ds_load_tr16_b128 v[10:13] /*v[266:269]*/, v30 /*v286*/ offset:8784
-    dd 0xdbf03350, 0x0e00001e    ; 01c08: ds_load_tr16_b128 v[14:17] /*v[270:273]*/, v30 /*v286*/ offset:13136
-    dd 0xdbf02260, 0x1200001e    ; 01c10: ds_load_tr16_b128 v[18:21] /*v[274:277]*/, v30 /*v286*/ offset:8800
-    dd 0xdbf03360, 0x1600001e    ; 01c18: ds_load_tr16_b128 v[22:25] /*v[278:281]*/, v30 /*v286*/ offset:13152
-    dd 0xdbf02270, 0x1a00001e    ; 01c20: ds_load_tr16_b128 v[26:29] /*v[282:285]*/, v30 /*v286*/ offset:8816
-    dd 0xbf88ff83    ; 01c28: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xdbf03370, 0x1e00001e    ; 01c2c: ds_load_tr16_b128 v[30:33] /*v[286:289]*/, v30 /*v286*/ offset:13168
-    dd 0x7c3ae77d    ; 01c34: v_cmp_neq_f32_e32 vcc_lo, v125 /*v381*/, v115 /*v371*/
-    dd 0xbf864500    ; 01c38: s_set_vgpr_msb 0x4500
-    dd 0xbfa3fd5a    ; 01c3c: s_cbranch_vccz 64858
-    dd 0xbf860044    ; 01c40: s_set_vgpr_msb 0x44
-    dd 0x0904fb46    ; 01c44: v_sub_f32_e32 v130 /*v386*/, v70, v125 /*v381*/
-    dd 0xbf864404    ; 01c48: s_set_vgpr_msb 0x4404
-    dd 0x088efb47    ; 01c4c: v_sub_f32_e32 v71, v71, v125 /*v381*/
-    dd 0xbe8100ff, 0xffff0000    ; 01c50: s_mov_b32 s1, 0xffff0000
-    dd 0xbf860440    ; 01c58: s_set_vgpr_msb 0x440
-    dd 0xcf452090, 0x00ca0001, 0x7f40ca7e    ; 01c5c: v_dual_lshlrev_b32 v126 /*v382*/, 16, v202 :: v_dual_bitop2_b32 v127 /*v383*/, s1, v202 bitop3:0x40
-    dd 0x370798ff, 0xffff0000    ; 01c68: v_and_b32_e32 v131 /*v387*/, 0xffff0000, v204
-    dd 0xbf864001    ; 01c70: s_set_vgpr_msb 0x4001
-    dd 0x7f944b82    ; 01c74: v_exp_f32_e32 v202, v130 /*v386*/
-    dd 0xbe8100ff, 0xffff0000    ; 01c78: s_mov_b32 s1, 0xffff0000
-    dd 0xbf860140    ; 01c80: s_set_vgpr_msb 0x140
-    dd 0xcf452090, 0x00cc0001, 0x8540cd82    ; 01c84: v_dual_lshlrev_b32 v130 /*v386*/, 16, v204 :: v_dual_bitop2_b32 v133 /*v389*/, s1, v205 bitop3:0x40
-    dd 0x31099a90    ; 01c90: v_lshlrev_b32_e32 v132 /*v388*/, 16, v205
-    dd 0xbe8100ff, 0xffff0000    ; 01c94: s_mov_b32 s1, 0xffff0000
-    dd 0xbf864000    ; 01c9c: s_set_vgpr_msb 0x4000
-    dd 0xbfc60022    ; 01ca0: s_wait_dscnt 0x22
-    dd 0xcf452090, 0x00ce0001, 0xcd40cecc    ; 01ca4: v_dual_lshlrev_b32 v204, 16, v206 :: v_dual_bitop2_b32 v205, s1, v206 bitop3:0x40
-    dd 0x7f9c4b47    ; 01cb0: v_exp_f32_e32 v206, v71
-    dd 0x7e000000    ; 01cb4: v_nop
-    dd 0xbf860004    ; 01cb8: s_set_vgpr_msb 4
-    dd 0x088efb48    ; 01cbc: v_sub_f32_e32 v71, v72, v125 /*v381*/
-    dd 0xbf860445    ; 01cc0: s_set_vgpr_msb 0x445
-    dd 0xc94afb73, 0x737cfb7c    ; 01cc4: v_dual_sub_f32 v115 /*v371*/, v115 /*v371*/, v125 /*v381*/ :: v_dual_sub_f32 v124 /*v380*/, v124 /*v380*/, v125 /*v381*/
-    dd 0xbe8100ff, 0xffff0000    ; 01ccc: s_mov_b32 s1, 0xffff0000
-    dd 0xbf864540    ; 01cd4: s_set_vgpr_msb 0x4540
-    dd 0xcf452090, 0x00d00001, 0x8940d088    ; 01cd8: v_dual_lshlrev_b32 v136 /*v392*/, 16, v208 :: v_dual_bitop2_b32 v137 /*v393*/, s1, v208 bitop3:0x40
-    dd 0xbf864004    ; 01ce4: s_set_vgpr_msb 0x4004
-    dd 0x7e904b47    ; 01ce8: v_exp_f32_e32 v72, v71
-    dd 0x7e000000    ; 01cec: v_nop
-    dd 0x088efb49    ; 01cf0: v_sub_f32_e32 v71, v73, v125 /*v381*/
-    dd 0xbf860401    ; 01cf4: s_set_vgpr_msb 0x401
-    dd 0x7e8c4b73    ; 01cf8: v_exp_f32_e32 v70, v115 /*v371*/
-    dd 0xbe8100ff, 0xffff0000    ; 01cfc: s_mov_b32 s1, 0xffff0000
-    dd 0xbf860140    ; 01d04: s_set_vgpr_msb 0x140
-    dd 0xcf452090, 0x00d10001, 0x8b40d18a    ; 01d08: v_dual_lshlrev_b32 v138 /*v394*/, 16, v209 :: v_dual_bitop2_b32 v139 /*v395*/, s1, v209 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 01d14: s_mov_b32 s1, 0xffff0000
-    dd 0xbf864000    ; 01d1c: s_set_vgpr_msb 0x4000
-    dd 0xbfc60021    ; 01d20: s_wait_dscnt 0x21
-    dd 0xcf452090, 0x00c20001, 0xd140c2d0    ; 01d24: v_dual_lshlrev_b32 v208, 16, v194 :: v_dual_bitop2_b32 v209, s1, v194 bitop3:0x40
+    dd 0xd6a93016, 0x02028f10    ; 00db0: v_cvt_scale_pk8_bf16_fp8 v[22:25], v[16:17], v71 scale_sel:6
+    dd 0xd501000e, 0x001b04ff, 0xff800000    ; 00db8: v_cndmask_b32_e64 v14, 0xff800000, v130, s6
+    dd 0xd5010010, 0x001308ff, 0xff800000    ; 00dc4: v_cndmask_b32_e64 v16, 0xff800000, v132, s4
+    dd 0x028d12ff, 0xff800000    ; 00dd0: v_cndmask_b32_e32 v70, 0xff800000, v137, vcc_lo
+    dd 0xbf88ef9f    ; 00dd8: s_wait_alu depctr_va_vdst(14)
+    dd 0xbf860001    ; 00ddc: s_set_vgpr_msb 1
+    dd 0xdb7ccc90, 0x00008e76    ; 00de0: ds_store_b128 v118 /*v374*/, v[142:145] offset:52368
+    dd 0xdb7c44d0, 0x00001a76    ; 00de8: ds_store_b128 v118 /*v374*/, v[26:29] offset:17616
+    dd 0xbf88ff83    ; 00df0: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf860100    ; 00df4: s_set_vgpr_msb 0x100
+    dd 0xd62a001a, 0x05168943    ; 00df8: v_max3_num_f32 v26, v67, v68, v69
+    dd 0xd501000f, 0x001706ff, 0xff800000    ; 00e00: v_cndmask_b32_e64 v15, 0xff800000, v131, s5
+    dd 0xd5010011, 0x000f0aff, 0xff800000    ; 00e0c: v_cndmask_b32_e64 v17, 0xff800000, v133, s3
+    dd 0xbf889f9f    ; 00e18: s_wait_alu depctr_va_vdst(9)
+    dd 0xbf860001    ; 00e1c: s_set_vgpr_msb 1
+    dd 0xdb7ccc50, 0x00008a76    ; 00e20: ds_store_b128 v118 /*v374*/, v[138:141] offset:52304
+    dd 0xdb7ccc40, 0x00000276    ; 00e28: ds_store_b128 v118 /*v374*/, v[2:5] offset:52288
+    dd 0xbf888f9f    ; 00e30: s_wait_alu depctr_va_vdst(8)
+    dd 0xdb7ccc80, 0x00000676    ; 00e34: ds_store_b128 v118 /*v374*/, v[6:9] offset:52352
+    dd 0xbf887f9f    ; 00e3c: s_wait_alu depctr_va_vdst(7)
+    dd 0xdb7cccc0, 0x00000a76    ; 00e40: ds_store_b128 v118 /*v374*/, v[10:13] offset:52416
+    dd 0xdb7c8800, 0x00001276    ; 00e48: ds_store_b128 v118 /*v374*/, v[18:21] offset:34816
+    dd 0xdb7c8810, 0x00001e76    ; 00e50: ds_store_b128 v118 /*v374*/, v[30:33] offset:34832
+    dd 0xbf88ff93    ; 00e58: s_wait_alu depctr_vm_vsrc(4)
+    dd 0xbf860100    ; 00e5c: s_set_vgpr_msb 0x100
+    dd 0x2c048d1a    ; 00e60: v_max_num_f32_e32 v2, v26, v70
+    dd 0xd62a0047, 0x04421f0e    ; 00e64: v_max3_num_f32 v71, v14, v15, v16
+    dd 0xbf860004    ; 00e6c: s_set_vgpr_msb 4
+    dd 0x4a92eaff, 0x00022000    ; 00e70: v_add_nc_u32_e32 v73, 0x22000, v117 /*v373*/
+    dd 0x4a90e8ff, 0x00022800    ; 00e78: v_add_nc_u32_e32 v72, 0x22800, v116 /*v372*/
+    dd 0xbf860401    ; 00e80: s_set_vgpr_msb 0x401
+    dd 0xdb7c88d0, 0x00003a76    ; 00e84: ds_store_b128 v118 /*v374*/, v[58:61] offset:35024
+    dd 0xdb7c8880, 0x00002676    ; 00e8c: ds_store_b128 v118 /*v374*/, v[38:41] offset:34944
+    dd 0xdb7c8840, 0x00002276    ; 00e94: ds_store_b128 v118 /*v374*/, v[34:37] offset:34880
+    dd 0xdb7ccc00, 0x00002e76    ; 00e9c: ds_store_b128 v118 /*v374*/, v[46:49] offset:52224
+    dd 0xdb7c8890, 0x00003676    ; 00ea4: ds_store_b128 v118 /*v374*/, v[54:57] offset:34960
+    dd 0xdb7c8850, 0x00003276    ; 00eac: ds_store_b128 v118 /*v374*/, v[50:53] offset:34896
+    dd 0xbf88af9f    ; 00eb4: s_wait_alu depctr_va_vdst(10)
+    dd 0xdb7cccd0, 0x00001676    ; 00eb8: ds_store_b128 v118 /*v374*/, v[22:25] offset:52432
+    dd 0xdb7c88c0, 0x00002a76    ; 00ec0: ds_store_b128 v118 /*v374*/, v[42:45] offset:35008
+    dd 0xbf860100    ; 00ec8: s_set_vgpr_msb 0x100
+    dd 0x2c362347    ; 00ecc: v_max_num_f32_e32 v27, v71, v17
+    dd 0xbf870091    ; 00ed0: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0xd62a0002, 0x03fe051b, 0xff7fffff    ; 00ed4: v_max3_num_f32 v2, v27, v2, 0xff7fffff
+    dd 0xd6730003, 0x02812102    ; 00ee0: v_permlane_xor_b32 v3, v2, 16, 32
+    dd 0xbf870091    ; 00ee8: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0x2c040702    ; 00eec: v_max_num_f32_e32 v2, v2, v3
+    dd 0xc8c20429, 0x03020429, 0x7f7fffff    ; 00ef0: v_dual_mul_f32 v3, s41, v2 :: v_dual_fmaak_f32 v2, s41, v2, 0x7f7fffff
+    dd 0xbf870111    ; 00efc: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
+    dd 0x2c0606ff, 0xff7fffff    ; 00f00: v_max_num_f32_e32 v3, 0xff7fffff, v3
+    dd 0x7c2c04ff, 0x41000000    ; 00f08: v_cmp_ge_f32_e32 vcc_lo, 0x41000000, v2
+    dd 0xbf077e6a    ; 00f10: s_cmp_lg_u32 vcc_lo, exec_lo
+    dd 0x986a80c1    ; 00f14: s_cselect_b32 vcc_lo, -1, 0
+    dd 0xbf07810b    ; 00f18: s_cmp_lg_u32 s11, 1
+    dd 0xbf860040    ; 00f1c: s_set_vgpr_msb 64
+    dd 0x02f006ff, 0xff7fffff    ; 00f20: v_cndmask_b32_e32 v120 /*v376*/, 0xff7fffff, v3, vcc_lo
+    dd 0xbf864010    ; 00f28: s_set_vgpr_msb 0x4010
+    dd 0xbf870001    ; 00f2c: s_delay_alu instid0(VALU_DEP_1)
+    dd 0xd6130002, 0x85e0530e    ; 00f30: v_fma_f32 v2, v14, s41, -v120 /*v376*/
+    dd 0xd6130003, 0x85e0530f    ; 00f38: v_fma_f32 v3, v15, s41, -v120 /*v376*/
+    dd 0xbf88ff9b    ; 00f40: s_wait_alu depctr_vm_vsrc(6)
+    dd 0xd6130006, 0x85e05343    ; 00f44: v_fma_f32 v6, v67, s41, -v120 /*v376*/
+    dd 0xd6130007, 0x85e05344    ; 00f4c: v_fma_f32 v7, v68, s41, -v120 /*v376*/
+    dd 0xd6130009, 0x85e05346    ; 00f54: v_fma_f32 v9, v70, s41, -v120 /*v376*/
+    dd 0x7e044b02    ; 00f5c: v_exp_f32_e32 v2, v2
+    dd 0x7e064b03    ; 00f60: v_exp_f32_e32 v3, v3
+    dd 0x7e000000    ; 00f64: v_nop
+    dd 0xbf870005    ; 00f68: s_delay_alu instid0(TRANS32_DEP_1)
+    dd 0x06140702    ; 00f6c: v_add_f32_e32 v10, v2, v3
+    dd 0x7e0c4b06    ; 00f70: v_exp_f32_e32 v6, v6
+    dd 0xd6130004, 0x85e05310    ; 00f74: v_fma_f32 v4, v16, s41, -v120 /*v376*/
+    dd 0x7e0e4b07    ; 00f7c: v_exp_f32_e32 v7, v7
+    dd 0xd76d0002, 0x02020702    ; 00f80: v_cvt_pk_bf16_f32 v2, v2, v3
+    dd 0x7e124b09    ; 00f88: v_exp_f32_e32 v9, v9
+    dd 0xbf8700b6    ; 00f8c: s_delay_alu instid0(TRANS32_DEP_2) | instskip(SKIP_2) | instid1(VALU_DEP_1)
+    dd 0x06180f06    ; 00f90: v_add_f32_e32 v12, v6, v7
+    dd 0xd6130005, 0x85e05311    ; 00f94: v_fma_f32 v5, v17, s41, -v120 /*v376*/
+    dd 0x7e084b04    ; 00f9c: v_exp_f32_e32 v4, v4
+    dd 0x7e0a4b05    ; 00fa0: v_exp_f32_e32 v5, v5
+    dd 0x7e000000    ; 00fa4: v_nop
+    dd 0xbf8701b5    ; 00fa8: s_delay_alu instid0(TRANS32_DEP_1) | instskip(SKIP_2) | instid1(VALU_DEP_3)
+    dd 0x06160b04    ; 00fac: v_add_f32_e32 v11, v4, v5
+    dd 0xd76d0003, 0x02020b04    ; 00fb0: v_cvt_pk_bf16_f32 v3, v4, v5
+    dd 0xd76d0004, 0x02020f06    ; 00fb8: v_cvt_pk_bf16_f32 v4, v6, v7
+    dd 0x060c170a    ; 00fc0: v_add_f32_e32 v6, v10, v11
+    dd 0xd6130008, 0x85e05345    ; 00fc4: v_fma_f32 v8, v69, s41, -v120 /*v376*/
+    dd 0xbf8702a1    ; 00fcc: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(TRANS32_DEP_1)
+    dd 0x7e104b08    ; 00fd0: v_exp_f32_e32 v8, v8
+    dd 0x7e000000    ; 00fd4: v_nop
+    dd 0x060e1308    ; 00fd8: v_add_f32_e32 v7, v8, v9
+    dd 0xd76d0005, 0x02021308    ; 00fdc: v_cvt_pk_bf16_f32 v5, v8, v9
+    dd 0xbf880f9f    ; 00fe4: s_wait_alu depctr_va_vdst(0)
+    dd 0xdb7c0000, 0x00000249    ; 00fe8: ds_store_b128 v73, v[2:5]
+    dd 0xbf861004    ; 00ff0: s_set_vgpr_msb 0x1004
+    dd 0xd8340000, 0x00007848    ; 00ff4: ds_store_b32 v72, v120 /*v376*/
+    dd 0xbf860400    ; 00ffc: s_set_vgpr_msb 0x400
+    dd 0x060e0f0c    ; 01000: v_add_f32_e32 v7, v12, v7
+    dd 0xbfc60000    ; 01004: s_wait_dscnt 0x0
+    dd 0xbe804ec1    ; 01008: s_barrier_signal -1
+    dd 0xbf88ff87    ; 0100c: s_wait_alu depctr_vm_vsrc(1)
+    dd 0xbf870091    ; 01010: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0x06040f06    ; 01014: v_add_f32_e32 v2, v6, v7
+    dd 0xd6730003, 0x02812102    ; 01018: v_permlane_xor_b32 v3, v2, 16, 32
+    dd 0xbf860040    ; 01020: s_set_vgpr_msb 64
+    dd 0xbf870001    ; 01024: s_delay_alu instid0(VALU_DEP_1)
+    dd 0x06f20702    ; 01028: v_add_f32_e32 v121 /*v377*/, v2, v3
+    dd 0xbf864000    ; 0102c: s_set_vgpr_msb 0x4000
+    dd 0xbfa10426    ; 01030: s_cbranch_scc0 1062
+    dd 0xbe800058    ; 01034: s_mov_b32 s0, s88
+    dd 0xbe810058    ; 01038: s_mov_b32 s1, s88
+    dd 0xbe820058    ; 0103c: s_mov_b32 s2, s88
+    dd 0xbe830058    ; 01040: s_mov_b32 s3, s88
+    dd 0xbe840058    ; 01044: s_mov_b32 s4, s88
+    dd 0xbe850058    ; 01048: s_mov_b32 s5, s88
+    dd 0xbe860058    ; 0104c: s_mov_b32 s6, s88
+    dd 0xbe870058    ; 01050: s_mov_b32 s7, s88
+    dd 0xbe880058    ; 01054: s_mov_b32 s8, s88
+    dd 0xbe890058    ; 01058: s_mov_b32 s9, s88
+    dd 0xbe8a0058    ; 0105c: s_mov_b32 s10, s88
+    dd 0xbe8b0058    ; 01060: s_mov_b32 s11, s88
+    dd 0xbe8c0058    ; 01064: s_mov_b32 s12, s88
+    dd 0xbe8d0058    ; 01068: s_mov_b32 s13, s88
+    dd 0xbe8e0058    ; 0106c: s_mov_b32 s14, s88
+    dd 0xbe8f0058    ; 01070: s_mov_b32 s15, s88
+    dd 0xbe900058    ; 01074: s_mov_b32 s16, s88
+    dd 0xbe910058    ; 01078: s_mov_b32 s17, s88
+    dd 0xbe920058    ; 0107c: s_mov_b32 s18, s88
+    dd 0xbe930058    ; 01080: s_mov_b32 s19, s88
+    dd 0xbe940058    ; 01084: s_mov_b32 s20, s88
+    dd 0xbe950058    ; 01088: s_mov_b32 s21, s88
+    dd 0xbe960058    ; 0108c: s_mov_b32 s22, s88
+    dd 0xbe970058    ; 01090: s_mov_b32 s23, s88
+    dd 0xbe980058    ; 01094: s_mov_b32 s24, s88
+    dd 0xbe990058    ; 01098: s_mov_b32 s25, s88
+    dd 0xbe9a0058    ; 0109c: s_mov_b32 s26, s88
+    dd 0xbe9b0058    ; 010a0: s_mov_b32 s27, s88
+    dd 0xbe9c0058    ; 010a4: s_mov_b32 s28, s88
+    dd 0xbe9d0058    ; 010a8: s_mov_b32 s29, s88
+    dd 0xbe9e0058    ; 010ac: s_mov_b32 s30, s88
+    dd 0xbe9f0058    ; 010b0: s_mov_b32 s31, s88
+    dd 0xbf860040    ; 010b4: s_set_vgpr_msb 64
+    dd 0xd7610000, 0x02011224    ; 010b8: v_writelane_b32 v0 /*v256*/, s36, 9
+    dd 0xbf864000    ; 010c0: s_set_vgpr_msb 0x4000
+    dd 0x7e803a1e    ; 010c4: v_mov_b64_e32 v[64:65], s[30:31]
+    dd 0x7e7c3a1c    ; 010c8: v_mov_b64_e32 v[62:63], s[28:29]
+    dd 0x7e783a1a    ; 010cc: v_mov_b64_e32 v[60:61], s[26:27]
+    dd 0x7e743a18    ; 010d0: v_mov_b64_e32 v[58:59], s[24:25]
+    dd 0x7e703a16    ; 010d4: v_mov_b64_e32 v[56:57], s[22:23]
+    dd 0x7e6c3a14    ; 010d8: v_mov_b64_e32 v[54:55], s[20:21]
+    dd 0x7e683a12    ; 010dc: v_mov_b64_e32 v[52:53], s[18:19]
+    dd 0x7e643a10    ; 010e0: v_mov_b64_e32 v[50:51], s[16:17]
+    dd 0x7e603a0e    ; 010e4: v_mov_b64_e32 v[48:49], s[14:15]
+    dd 0x7e5c3a0c    ; 010e8: v_mov_b64_e32 v[46:47], s[12:13]
+    dd 0x7e583a0a    ; 010ec: v_mov_b64_e32 v[44:45], s[10:11]
+    dd 0x7e543a08    ; 010f0: v_mov_b64_e32 v[42:43], s[8:9]
+    dd 0x7e503a06    ; 010f4: v_mov_b64_e32 v[40:41], s[6:7]
+    dd 0x7e4c3a04    ; 010f8: v_mov_b64_e32 v[38:39], s[4:5]
+    dd 0x7e483a02    ; 010fc: v_mov_b64_e32 v[36:37], s[2:3]
+    dd 0x7e443a00    ; 01100: v_mov_b64_e32 v[34:35], s[0:1]
+    dd 0xd60b0002, 0x0541ff4f, 0x00000088    ; 01104: v_mad_u32_u24 v2, v79, 0x88, v80
+    dd 0x4a84844e    ; 01110: v_add_nc_u32_e32 v66, s78, v66
+    dd 0xbf860001    ; 01114: s_set_vgpr_msb 1
+    dd 0xd760000b, 0x02010100    ; 01118: v_readlane_b32 s11, v0 /*v256*/, 0
+    dd 0xbf860100    ; 01120: s_set_vgpr_msb 0x100
+    dd 0x7e0c3b26    ; 01124: v_mov_b64_e32 v[6:7], v[38:39]
+    dd 0x7e083b24    ; 01128: v_mov_b64_e32 v[4:5], v[36:37]
+    dd 0xbf860040    ; 0112c: s_set_vgpr_msb 64
+    dd 0xd647007a, 0x02069d02    ; 01130: v_add_lshl_u32 v122 /*v378*/, v2, v78, 1
+    dd 0xbf864000    ; 01138: s_set_vgpr_msb 0x4000
+    dd 0x7e043b22    ; 0113c: v_mov_b64_e32 v[2:3], v[34:35]
+    dd 0x7e103b28    ; 01140: v_mov_b64_e32 v[8:9], v[40:41]
+    dd 0x7e143b2a    ; 01144: v_mov_b64_e32 v[10:11], v[42:43]
+    dd 0x7e183b2c    ; 01148: v_mov_b64_e32 v[12:13], v[44:45]
+    dd 0x7e1c3b2e    ; 0114c: v_mov_b64_e32 v[14:15], v[46:47]
+    dd 0x7e203b30    ; 01150: v_mov_b64_e32 v[16:17], v[48:49]
+    dd 0x7e243b32    ; 01154: v_mov_b64_e32 v[18:19], v[50:51]
+    dd 0x7e283b34    ; 01158: v_mov_b64_e32 v[20:21], v[52:53]
+    dd 0x7e2c3b36    ; 0115c: v_mov_b64_e32 v[22:23], v[54:55]
+    dd 0x7e303b38    ; 01160: v_mov_b64_e32 v[24:25], v[56:57]
+    dd 0x7e343b3a    ; 01164: v_mov_b64_e32 v[26:27], v[58:59]
+    dd 0x7e383b3c    ; 01168: v_mov_b64_e32 v[28:29], v[60:61]
+    dd 0x7e3c3b3e    ; 0116c: v_mov_b64_e32 v[30:31], v[62:63]
+    dd 0x7e403b40    ; 01170: v_mov_b64_e32 v[32:33], v[64:65]
+    dd 0xbf860041    ; 01174: s_set_vgpr_msb 0x41
+    dd 0xd760001c, 0x02010900    ; 01178: v_readlane_b32 s28, v0 /*v256*/, 4
+    dd 0xca100178, 0x7c760179    ; 01180: v_dual_mov_b32 v124 /*v380*/, v120 /*v376*/ :: v_dual_mov_b32 v119 /*v375*/, v121 /*v377*/
+    dd 0xca1000ff, 0x73720080, 0xff7fffff    ; 01188: v_dual_mov_b32 v115 /*v371*/, 0xff7fffff :: v_dual_mov_b32 v114 /*v370*/, 0
+    dd 0x4cf684ff, 0xffffffbf    ; 01194: v_sub_nc_u32_e32 v123 /*v379*/, 0xffffffbf, v66
+    dd 0xd760001f, 0x02010f00    ; 0119c: v_readlane_b32 s31, v0 /*v256*/, 7
+    dd 0x8149ff24, 0x00011000    ; 011a4: s_add_co_i32 s73, s36, 0x11000
+    dd 0xbea400ff, 0xc0000001    ; 011ac: s_mov_b32 s36, 0xc0000001
+    dd 0xb7a80300    ; 011b4: s_addk_co_i32 s40, 0x300
+    dd 0xbedf0058    ; 011b8: s_mov_b32 s95, s88
+    dd 0x81874782    ; 011bc: s_sub_co_i32 s7, 2, s71
+    dd 0x81880b80    ; 011c0: s_sub_co_i32 s8, 0, s11
+    dd 0xbed4005c    ; 011c4: s_mov_b32 s84, s92
+    dd 0xbed70058    ; 011c8: s_mov_b32 s87, s88
+    dd 0xbe8900c2    ; 011cc: s_mov_b32 s9, -2
+    dd 0xbee40024    ; 011d0: s_mov_b32 s100, s36
+    dd 0xd760001d, 0x02010b00    ; 011d4: v_readlane_b32 s29, v0 /*v256*/, 5
+    dd 0xd760001e, 0x02010d00    ; 011dc: v_readlane_b32 s30, v0 /*v256*/, 6
+    dd 0xbf864100    ; 011e4: s_set_vgpr_msb 0x4100
+    dd 0xbfa00154    ; 011e8: s_branch 340
+    dd 0xbf860001    ; 011ec: s_set_vgpr_msb 1
+    dd 0xbfc6001b    ; 011f0: s_wait_dscnt 0x1b
+    dd 0xcc620022, 0x1c8b955a    ; 011f4: v_wmma_f32_16x16x32_bf16 v[34:41], v[90:97] /*v[346:353]*/, v[202:209], v[34:41]
+    dd 0xbf044700    ; 011fc: s_cmp_lt_i32 s0, s71
+    dd 0xbfc60000    ; 01200: s_wait_dscnt 0x0
+    dd 0x98014780    ; 01204: s_cselect_b32 s1, 0, s71
+    dd 0x98006b68    ; 01208: s_cselect_b32 s0, s104, vcc_hi
+    dd 0x84018601    ; 0120c: s_lshl_b32 s1, s1, 6
+    dd 0xbf860110    ; 01210: s_set_vgpr_msb 0x110
+    dd 0xbe804ec1    ; 01214: s_barrier_signal -1
+    dd 0xd6550046, 0x05ec0200    ; 01218: v_add3_u32 v70, s0, s1, v123 /*v379*/
+    dd 0xbf861001    ; 01220: s_set_vgpr_msb 0x1001
+    dd 0xcc62002a, 0x1cab9552    ; 01224: v_wmma_f32_16x16x32_bf16 v[42:49], v[82:89] /*v[338:345]*/, v[202:209], v[42:49]
+    dd 0xbf870001    ; 0122c: s_delay_alu instid0(VALU_DEP_1)
+    dd 0x7c828cc1    ; 01230: v_cmp_lt_i32_e32 vcc_lo, -1, v70
+    dd 0xbf860145    ; 01234: s_set_vgpr_msb 0x145
+    dd 0x06e4ef72    ; 01238: v_add_f32_e32 v114 /*v370*/, v114 /*v370*/, v119 /*v375*/
+    dd 0xbf864501    ; 0123c: s_set_vgpr_msb 0x4501
+    dd 0xd4410000, 0x02028c80    ; 01240: v_cmp_lt_i32_e64 s0, 0, v70
+    dd 0xcc620032, 0x1ccb954a    ; 01248: v_wmma_f32_16x16x32_bf16 v[50:57], v[74:81] /*v[330:337]*/, v[202:209], v[50:57]
+    dd 0xd4410001, 0x02028c81    ; 01250: v_cmp_lt_i32_e64 s1, 1, v70
+    dd 0xd4410002, 0x02028c82    ; 01258: v_cmp_lt_i32_e64 s2, 2, v70
+    dd 0xd4410003, 0x02028c83    ; 01260: v_cmp_lt_i32_e64 s3, 3, v70
+    dd 0xd4410004, 0x02028c84    ; 01268: v_cmp_lt_i32_e64 s4, 4, v70
+    dd 0xcc62003a, 0x1ceb953a    ; 01270: v_wmma_f32_16x16x32_bf16 v[58:65], v[58:65] /*v[314:321]*/, v[202:209], v[58:65]
+    dd 0xd4410005, 0x02028c85    ; 01278: v_cmp_lt_i32_e64 s5, 5, v70
+    dd 0xd4410006, 0x02028c86    ; 01280: v_cmp_lt_i32_e64 s6, 6, v70
+    dd 0xbf860144    ; 01288: s_set_vgpr_msb 0x144
+    dd 0x025454ff, 0xff800000    ; 0128c: v_cndmask_b32_e32 v42 /*v298*/, 0xff800000, v42 /*v298*/, vcc_lo
+    dd 0xd501002b, 0x000256ff, 0xff800000    ; 01294: v_cndmask_b32_e64 v43 /*v299*/, 0xff800000, v43 /*v299*/, s0
+    dd 0xbf864401    ; 012a0: s_set_vgpr_msb 0x4401
+    dd 0xcc620002, 0x1c0b9542    ; 012a4: v_wmma_f32_16x16x32_bf16 v[2:9], v[66:73] /*v[322:329]*/, v[202:209], v[2:9]
+    dd 0xbf860144    ; 012ac: s_set_vgpr_msb 0x144
+    dd 0xd501002c, 0x000658ff, 0xff800000    ; 012b0: v_cndmask_b32_e64 v44 /*v300*/, 0xff800000, v44 /*v300*/, s1
+    dd 0xd501002d, 0x000a5aff, 0xff800000    ; 012bc: v_cndmask_b32_e64 v45 /*v301*/, 0xff800000, v45 /*v301*/, s2
+    dd 0xd501002e, 0x000e5cff, 0xff800000    ; 012c8: v_cndmask_b32_e64 v46 /*v302*/, 0xff800000, v46 /*v302*/, s3
+    dd 0xd501002f, 0x00125eff, 0xff800000    ; 012d4: v_cndmask_b32_e64 v47 /*v303*/, 0xff800000, v47 /*v303*/, s4
+    dd 0xbf864401    ; 012e0: s_set_vgpr_msb 0x4401
+    dd 0xcc62000a, 0x1c2b9532    ; 012e4: v_wmma_f32_16x16x32_bf16 v[10:17], v[50:57] /*v[306:313]*/, v[202:209], v[10:17]
+    dd 0xbf860144    ; 012ec: s_set_vgpr_msb 0x144
+    dd 0xd5010030, 0x001660ff, 0xff800000    ; 012f0: v_cndmask_b32_e64 v48 /*v304*/, 0xff800000, v48 /*v304*/, s5
+    dd 0xd5010031, 0x001a62ff, 0xff800000    ; 012fc: v_cndmask_b32_e64 v49 /*v305*/, 0xff800000, v49 /*v305*/, s6
+    dd 0xbf864401    ; 01308: s_set_vgpr_msb 0x4401
+    dd 0xcc620012, 0x1c4b9522    ; 0130c: v_wmma_f32_16x16x32_bf16 v[18:25], v[34:41] /*v[290:297]*/, v[202:209], v[18:25]
+    dd 0xbf860100    ; 01314: s_set_vgpr_msb 0x100
+    dd 0xcc62001a, 0x1c6b95d2    ; 01318: v_wmma_f32_16x16x32_bf16 v[26:33], v[210:217], v[202:209], v[26:33]
+    dd 0xcc620022, 0x1c8b85da    ; 01320: v_wmma_f32_16x16x32_bf16 v[34:41], v[218:225], v[194:201], v[34:41]
+    dd 0xcc62002a, 0x1cab85e2    ; 01328: v_wmma_f32_16x16x32_bf16 v[42:49], v[226:233], v[194:201], v[42:49]
+    dd 0xcc620032, 0x1ccb85ea    ; 01330: v_wmma_f32_16x16x32_bf16 v[50:57], v[234:241], v[194:201], v[50:57]
+    dd 0xcc62003a, 0x1ceb85f2    ; 01338: v_wmma_f32_16x16x32_bf16 v[58:65], v[242:249], v[194:201], v[58:65]
+    dd 0xbf860001    ; 01340: s_set_vgpr_msb 1
+    dd 0xcc620002, 0x1c0b8502    ; 01344: v_wmma_f32_16x16x32_bf16 v[2:9], v[2:9] /*v[258:265]*/, v[194:201], v[2:9]
+    dd 0xcc62000a, 0x1c2b850a    ; 0134c: v_wmma_f32_16x16x32_bf16 v[10:17], v[10:17] /*v[266:273]*/, v[194:201], v[10:17]
+    dd 0xcc620012, 0x1c4b8512    ; 01354: v_wmma_f32_16x16x32_bf16 v[18:25], v[18:25] /*v[274:281]*/, v[194:201], v[18:25]
+    dd 0xcc62001a, 0x1c6b851a    ; 0135c: v_wmma_f32_16x16x32_bf16 v[26:33], v[26:33] /*v[282:289]*/, v[194:201], v[26:33]
+    dd 0xbf860115    ; 01364: s_set_vgpr_msb 0x115
+    dd 0xd62a00f2, 0x04b2572a    ; 01368: v_max3_num_f32 v242, v42 /*v298*/, v43 /*v299*/, v44 /*v300*/
+    dd 0xd62a00f3, 0x04c25f2e    ; 01370: v_max3_num_f32 v243, v46 /*v302*/, v47 /*v303*/, v48 /*v304*/
+    dd 0xbf861500    ; 01378: s_set_vgpr_msb 0x1500
+    dd 0xd6a90046, 0x020285b2    ; 0137c: v_cvt_scale_pk8_bf16_fp8 v[70:73], v[178:179], v66
+    dd 0x7e000000    ; 01384: v_nop
+    dd 0xd6a900c2, 0x020285b4    ; 01388: v_cvt_scale_pk8_bf16_fp8 v[194:197], v[180:181], v66
+    dd 0xd6a920b2, 0x020285b6    ; 01390: v_cvt_scale_pk8_bf16_fp8 v[178:181], v[182:183], v66 scale_sel:4
+    dd 0xd6a920c6, 0x020285b8    ; 01398: v_cvt_scale_pk8_bf16_fp8 v[198:201], v[184:185], v66 scale_sel:4
+    dd 0xd6a910b6, 0x020285ba    ; 013a0: v_cvt_scale_pk8_bf16_fp8 v[182:185], v[186:187], v66 scale_sel:2
+    dd 0xd6a910ca, 0x020285bc    ; 013a8: v_cvt_scale_pk8_bf16_fp8 v[202:205], v[188:189], v66 scale_sel:2
+    dd 0xd6a930ba, 0x020285be    ; 013b0: v_cvt_scale_pk8_bf16_fp8 v[186:189], v[190:191], v66 scale_sel:6
+    dd 0xd6a930ce, 0x020285c0    ; 013b8: v_cvt_scale_pk8_bf16_fp8 v[206:209], v[192:193], v66 scale_sel:6
+    dd 0xd6a900be, 0x020287a2    ; 013c0: v_cvt_scale_pk8_bf16_fp8 v[190:193], v[162:163], v67
+    dd 0xd6a900d2, 0x020287a4    ; 013c8: v_cvt_scale_pk8_bf16_fp8 v[210:213], v[164:165], v67
+    dd 0xd6a920a2, 0x020287a6    ; 013d0: v_cvt_scale_pk8_bf16_fp8 v[162:165], v[166:167], v67 scale_sel:4
+    dd 0xd6a920d6, 0x020287a8    ; 013d8: v_cvt_scale_pk8_bf16_fp8 v[214:217], v[168:169], v67 scale_sel:4
+    dd 0xd6a910a6, 0x020287aa    ; 013e0: v_cvt_scale_pk8_bf16_fp8 v[166:169], v[170:171], v67 scale_sel:2
+    dd 0xd6a910da, 0x020287ac    ; 013e8: v_cvt_scale_pk8_bf16_fp8 v[218:221], v[172:173], v67 scale_sel:2
+    dd 0xd6a930aa, 0x020287ae    ; 013f0: v_cvt_scale_pk8_bf16_fp8 v[170:173], v[174:175], v67 scale_sel:6
+    dd 0xd6a930de, 0x020287b0    ; 013f8: v_cvt_scale_pk8_bf16_fp8 v[222:225], v[176:177], v67 scale_sel:6
+    dd 0xbf860004    ; 01400: s_set_vgpr_msb 4
+    dd 0x2c845bf2    ; 01404: v_max_num_f32_e32 v66, v242, v45 /*v301*/
+    dd 0x2c8663f3    ; 01408: v_max_num_f32_e32 v67, v243, v49 /*v305*/
+    dd 0xbf860400    ; 0140c: s_set_vgpr_msb 0x400
+    dd 0xd6a900ae, 0x02028992    ; 01410: v_cvt_scale_pk8_bf16_fp8 v[174:177], v[146:147], v68
+    dd 0xd6a900e2, 0x02028994    ; 01418: v_cvt_scale_pk8_bf16_fp8 v[226:229], v[148:149], v68
+    dd 0xd6a92092, 0x02028996    ; 01420: v_cvt_scale_pk8_bf16_fp8 v[146:149], v[150:151], v68 scale_sel:4
+    dd 0xd6a920e6, 0x02028998    ; 01428: v_cvt_scale_pk8_bf16_fp8 v[230:233], v[152:153], v68 scale_sel:4
+    dd 0xd62a0042, 0x03fe8742, 0xff7fffff    ; 01430: v_max3_num_f32 v66, v66, v67, 0xff7fffff
+    dd 0xd6a91096, 0x0202899a    ; 0143c: v_cvt_scale_pk8_bf16_fp8 v[150:153], v[154:155], v68 scale_sel:2
+    dd 0xd6a910ea, 0x0202899c    ; 01444: v_cvt_scale_pk8_bf16_fp8 v[234:237], v[156:157], v68 scale_sel:2
+    dd 0xd6a9309a, 0x0202899e    ; 0144c: v_cvt_scale_pk8_bf16_fp8 v[154:157], v[158:159], v68 scale_sel:6
+    dd 0xd6a930ee, 0x020289a0    ; 01454: v_cvt_scale_pk8_bf16_fp8 v[238:241], v[160:161], v68 scale_sel:6
+    dd 0xd6730043, 0x02812142    ; 0145c: v_permlane_xor_b32 v67, v66, 16, 32
+    dd 0xbf94ffff    ; 01464: s_barrier_wait 0xffff
+    dd 0xbf880f9f    ; 01468: s_wait_alu depctr_va_vdst(0)
+    dd 0xbf860001    ; 0146c: s_set_vgpr_msb 1
+    dd 0xdb7c0000, 0x00004676    ; 01470: ds_store_b128 v118 /*v374*/, v[70:73]
+    dd 0xdb7c0010, 0x0000c276    ; 01478: ds_store_b128 v118 /*v374*/, v[194:197] offset:16
+    dd 0xdb7c0040, 0x0000b276    ; 01480: ds_store_b128 v118 /*v374*/, v[178:181] offset:64
+    dd 0xdb7c0050, 0x0000c676    ; 01488: ds_store_b128 v118 /*v374*/, v[198:201] offset:80
+    dd 0xdb7c88d0, 0x0000ee76    ; 01490: ds_store_b128 v118 /*v374*/, v[238:241] offset:35024
+    dd 0xdb7c0080, 0x0000b676    ; 01498: ds_store_b128 v118 /*v374*/, v[182:185] offset:128
+    dd 0xdb7c0090, 0x0000ca76    ; 014a0: ds_store_b128 v118 /*v374*/, v[202:205] offset:144
+    dd 0xdb7c00c0, 0x0000ba76    ; 014a8: ds_store_b128 v118 /*v374*/, v[186:189] offset:192
+    dd 0xdb7c00d0, 0x0000ce76    ; 014b0: ds_store_b128 v118 /*v374*/, v[206:209] offset:208
+    dd 0xdb7c4400, 0x0000be76    ; 014b8: ds_store_b128 v118 /*v374*/, v[190:193] offset:17408
+    dd 0xdb7c88c0, 0x00009a76    ; 014c0: ds_store_b128 v118 /*v374*/, v[154:157] offset:35008
+    dd 0xdb7c8890, 0x0000ea76    ; 014c8: ds_store_b128 v118 /*v374*/, v[234:237] offset:34960
+    dd 0xdb7c8880, 0x00009676    ; 014d0: ds_store_b128 v118 /*v374*/, v[150:153] offset:34944
+    dd 0xdb7c8850, 0x0000e676    ; 014d8: ds_store_b128 v118 /*v374*/, v[230:233] offset:34896
+    dd 0xdb7c8840, 0x00009276    ; 014e0: ds_store_b128 v118 /*v374*/, v[146:149] offset:34880
+    dd 0xdb7c8810, 0x0000e276    ; 014e8: ds_store_b128 v118 /*v374*/, v[226:229] offset:34832
+    dd 0xbf88ff9b    ; 014f0: s_wait_alu depctr_vm_vsrc(6)
+    dd 0xbf860110    ; 014f4: s_set_vgpr_msb 0x110
+    dd 0xd6a90046, 0x02028b82    ; 014f8: v_cvt_scale_pk8_bf16_fp8 v[70:73], v[130:131], v69
+    dd 0xbf88ff87    ; 01500: s_wait_alu depctr_vm_vsrc(1)
+    dd 0xd6a90092, 0x02028b84    ; 01504: v_cvt_scale_pk8_bf16_fp8 v[146:149], v[132:133], v69
+    dd 0x2c848742    ; 0150c: v_max_num_f32_e32 v66, v66, v67
+    dd 0xd6a92082, 0x02028b86    ; 01510: v_cvt_scale_pk8_bf16_fp8 v[130:133], v[134:135], v69 scale_sel:4
+    dd 0xd6a92096, 0x02028b88    ; 01518: v_cvt_scale_pk8_bf16_fp8 v[150:153], v[136:137], v69 scale_sel:4
+    dd 0xd6a91086, 0x02028b8a    ; 01520: v_cvt_scale_pk8_bf16_fp8 v[134:137], v[138:139], v69 scale_sel:2
+    dd 0xd6a9109a, 0x02028b8c    ; 01528: v_cvt_scale_pk8_bf16_fp8 v[154:157], v[140:141], v69 scale_sel:2
+    dd 0xcf0d3029, 0x00424029, 0x42734243    ; 01530: v_dual_mul_f32 v67, s41, v66 :: v_dual_fma_f32 v66, s41, v66, -v115 /*v371*/
+    dd 0xd6a9308a, 0x02028b8e    ; 0153c: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[142:143], v69 scale_sel:6
+    dd 0xd6a9309e, 0x02028b90    ; 01544: v_cvt_scale_pk8_bf16_fp8 v[158:161], v[144:145], v69 scale_sel:6
+    dd 0xbf861001    ; 0154c: s_set_vgpr_msb 0x1001
+    dd 0xdb7c44c0, 0x0000aa76    ; 01550: ds_store_b128 v118 /*v374*/, v[170:173] offset:17600
+    dd 0xbf880f9f    ; 01558: s_wait_alu depctr_va_vdst(0)
+    dd 0xdb7cccd0, 0x00009e76    ; 0155c: ds_store_b128 v118 /*v374*/, v[158:161] offset:52432
+    dd 0xdb7c4480, 0x0000a676    ; 01564: ds_store_b128 v118 /*v374*/, v[166:169] offset:17536
+    dd 0xdb7c4450, 0x0000d676    ; 0156c: ds_store_b128 v118 /*v374*/, v[214:217] offset:17488
+    dd 0x7c2c84ff, 0x41000000    ; 01574: v_cmp_ge_f32_e32 vcc_lo, 0x41000000, v66
+    dd 0x2c868773    ; 0157c: v_max_num_f32_e32 v67, v115 /*v371*/, v67
+    dd 0xdb7c4440, 0x0000a276    ; 01580: ds_store_b128 v118 /*v374*/, v[162:165] offset:17472
+    dd 0xdb7c4410, 0x0000d276    ; 01588: ds_store_b128 v118 /*v374*/, v[210:213] offset:17424
+    dd 0xdb7c8800, 0x0000ae76    ; 01590: ds_store_b128 v118 /*v374*/, v[174:177] offset:34816
+    dd 0xdb7c44d0, 0x0000de76    ; 01598: ds_store_b128 v118 /*v374*/, v[222:225] offset:17616
+    dd 0xdb7ccc10, 0x00009276    ; 015a0: ds_store_b128 v118 /*v374*/, v[146:149] offset:52240
+    dd 0xdb7ccc00, 0x00004676    ; 015a8: ds_store_b128 v118 /*v374*/, v[70:73] offset:52224
+    dd 0xdb7ccc40, 0x00008276    ; 015b0: ds_store_b128 v118 /*v374*/, v[130:133] offset:52288
+    dd 0xdb7ccc80, 0x00008676    ; 015b8: ds_store_b128 v118 /*v374*/, v[134:137] offset:52352
+    dd 0xdb7cccc0, 0x00008a76    ; 015c0: ds_store_b128 v118 /*v374*/, v[138:141] offset:52416
+    dd 0xdb7ccc90, 0x00009a76    ; 015c8: ds_store_b128 v118 /*v374*/, v[154:157] offset:52368
+    dd 0xdb7c4490, 0x0000da76    ; 015d0: ds_store_b128 v118 /*v374*/, v[218:221] offset:17552
+    dd 0xdb7ccc50, 0x00009676    ; 015d8: ds_store_b128 v118 /*v374*/, v[150:153] offset:52304
+    dd 0xbf067e6a    ; 015e0: s_cmp_eq_u32 vcc_lo, exec_lo
+    dd 0xbf860144    ; 015e4: s_set_vgpr_msb 0x144
+    dd 0x4ef6f6c0    ; 015e8: v_subrev_nc_u32_e32 v123 /*v379*/, 64, v123 /*v379*/
+    dd 0x986a80c1    ; 015ec: s_cselect_b32 vcc_lo, -1, 0
+    dd 0x8b007e0a    ; 015f0: s_and_b32 s0, s10, exec_lo
+    dd 0x02f8e743    ; 015f4: v_cndmask_b32_e32 v124 /*v380*/, v67, v115 /*v371*/, vcc_lo
+    dd 0x980080ff, 0x00000900    ; 015f8: s_cselect_b32 s0, 0x900, 0
+    dd 0x812b812b    ; 01600: s_add_co_i32 s43, s43, 1
+    dd 0xbf88ff9b    ; 01604: s_wait_alu depctr_vm_vsrc(6)
+    dd 0xbf864415    ; 01608: s_set_vgpr_msb 0x4415
+    dd 0xd6550046, 0x03feea00, 0x00022000    ; 0160c: v_add3_u32 v70, s0, v117 /*v373*/, 0x22000
+    dd 0xd6550047, 0x03fee800, 0x00022800    ; 01618: v_add3_u32 v71, s0, v116 /*v372*/, 0x22800
+    dd 0xd6130042, 0x85f0532a    ; 01624: v_fma_f32 v66, v42 /*v298*/, s41, -v124 /*v380*/
+    dd 0xd6130043, 0x85f0532b    ; 0162c: v_fma_f32 v67, v43 /*v299*/, s41, -v124 /*v380*/
+    dd 0xd6130044, 0x85f0532c    ; 01634: v_fma_f32 v68, v44 /*v300*/, s41, -v124 /*v380*/
+    dd 0xd6130045, 0x85f0532d    ; 0163c: v_fma_f32 v69, v45 /*v301*/, s41, -v124 /*v380*/
+    dd 0xd6130048, 0x85f0532e    ; 01644: v_fma_f32 v72, v46 /*v302*/, s41, -v124 /*v380*/
+    dd 0xbf861500    ; 0164c: s_set_vgpr_msb 0x1500
+    dd 0x7e844b42    ; 01650: v_exp_f32_e32 v66, v66
+    dd 0xbf860011    ; 01654: s_set_vgpr_msb 17
+    dd 0xd6130049, 0x85f0532f    ; 01658: v_fma_f32 v73, v47 /*v303*/, s41, -v124 /*v380*/
+    dd 0xbf861100    ; 01660: s_set_vgpr_msb 0x1100
+    dd 0x7e864b43    ; 01664: v_exp_f32_e32 v67, v67
+    dd 0xbf88ff97    ; 01668: s_wait_alu depctr_vm_vsrc(5)
+    dd 0xbf860011    ; 0166c: s_set_vgpr_msb 17
+    dd 0xd6130082, 0x85f05330    ; 01670: v_fma_f32 v130, v48 /*v304*/, s41, -v124 /*v380*/
+    dd 0xbf861100    ; 01678: s_set_vgpr_msb 0x1100
+    dd 0x7e884b44    ; 0167c: v_exp_f32_e32 v68, v68
+    dd 0xbf860011    ; 01680: s_set_vgpr_msb 17
+    dd 0xd6130083, 0x85f05331    ; 01684: v_fma_f32 v131, v49 /*v305*/, s41, -v124 /*v380*/
+    dd 0xbf861100    ; 0168c: s_set_vgpr_msb 0x1100
+    dd 0x7e8a4b45    ; 01690: v_exp_f32_e32 v69, v69
+    dd 0x81002b08    ; 01694: s_add_co_i32 s0, s8, s43
+    dd 0x7e904b48    ; 01698: v_exp_f32_e32 v72, v72
+    dd 0xb7a80100    ; 0169c: s_addk_co_i32 s40, 0x100
+    dd 0x7e924b49    ; 016a0: v_exp_f32_e32 v73, v73
+    dd 0x07088742    ; 016a4: v_add_f32_e32 v132, v66, v67
+    dd 0x7f044b82    ; 016a8: v_exp_f32_e32 v130, v130
+    dd 0xd76d0042, 0x02028742    ; 016ac: v_cvt_pk_bf16_f32 v66, v66, v67
+    dd 0x7f064b83    ; 016b4: v_exp_f32_e32 v131, v131
+    dd 0x070a8b44    ; 016b8: v_add_f32_e32 v133, v68, v69
+    dd 0xd76d0043, 0x02028b44    ; 016bc: v_cvt_pk_bf16_f32 v67, v68, v69
+    dd 0x8109c109    ; 016c4: s_add_co_i32 s9, s9, -1
+    dd 0xbf88ff93    ; 016c8: s_wait_alu depctr_vm_vsrc(4)
+    dd 0x070c9348    ; 016cc: v_add_f32_e32 v134, v72, v73
+    dd 0xd76d0044, 0x02029348    ; 016d0: v_cvt_pk_bf16_f32 v68, v72, v73
+    dd 0x06910b84    ; 016d8: v_add_f32_e32 v72, v132, v133
+    dd 0xbf068200    ; 016dc: s_cmp_eq_u32 s0, 2
+    dd 0x06930782    ; 016e0: v_add_f32_e32 v73, v130, v131
+    dd 0xd76d0045, 0x02030782    ; 016e4: v_cvt_pk_bf16_f32 v69, v130, v131
+    dd 0xbf880f9f    ; 016ec: s_wait_alu depctr_va_vdst(0)
+    dd 0xdb7c0000, 0x00004246    ; 016f0: ds_store_b128 v70, v[66:69]
+    dd 0xbf860004    ; 016f8: s_set_vgpr_msb 4
+    dd 0xd8340000, 0x00007c47    ; 016fc: ds_store_b32 v71, v124 /*v380*/
+    dd 0xbf860400    ; 01704: s_set_vgpr_msb 0x400
+    dd 0x06929386    ; 01708: v_add_f32_e32 v73, v134, v73
+    dd 0xbfc60000    ; 0170c: s_wait_dscnt 0x0
+    dd 0xbe804ec1    ; 01710: s_barrier_signal -1
+    dd 0xbf88ff87    ; 01714: s_wait_alu depctr_vm_vsrc(1)
+    dd 0xbf870091    ; 01718: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0x06849348    ; 0171c: v_add_f32_e32 v66, v72, v73
+    dd 0xd6730043, 0x02812142    ; 01720: v_permlane_xor_b32 v67, v66, 16, 32
+    dd 0xbf860040    ; 01728: s_set_vgpr_msb 64
+    dd 0xbf870001    ; 0172c: s_delay_alu instid0(VALU_DEP_1)
+    dd 0x06ee8742    ; 01730: v_add_f32_e32 v119 /*v375*/, v66, v67
+    dd 0xbf864000    ; 01734: s_set_vgpr_msb 0x4000
+    dd 0xbfa2026f    ; 01738: s_cbranch_scc1 623
+    dd 0x8100c22b    ; 0173c: s_add_co_i32 s0, s43, -2
+    dd 0xbfcb0000    ; 01740: s_wait_tensorcnt 0x0
+    dd 0xbf0d8000    ; 01744: s_bitcmp1_b32 s0, 0
+    dd 0x980a80c1    ; 01748: s_cselect_b32 s10, -1, 0
+    dd 0xbf870009    ; 0174c: s_delay_alu instid0(SALU_CYCLE_1)
+    dd 0x8b017e0a    ; 01750: s_and_b32 s1, s10, exec_lo
+    dd 0x980180ff, 0x00008800    ; 01754: s_cselect_b32 s1, 0x8800, 0
+    dd 0x81022b07    ; 0175c: s_add_co_i32 s2, s7, s43
+    dd 0x4a84a201    ; 01760: v_add_nc_u32_e32 v66, s1, v81
+    dd 0x81012201    ; 01764: s_add_co_i32 s1, s1, s34
+    dd 0xbf078302    ; 01768: s_cmp_lg_u32 s2, 3
+    dd 0xd6550046, 0x052e9401    ; 0176c: v_add3_u32 v70, s1, v74, v75
+    dd 0xbf881f9f    ; 01774: s_wait_alu depctr_va_vdst(1)
+    dd 0xdbfc8400, 0x42000042    ; 01778: ds_load_b128 v[66:69], v66 offset:33792
+    dd 0xbf880f9f    ; 01780: s_wait_alu depctr_va_vdst(0)
+    dd 0xdbfc0000, 0xb2000046    ; 01784: ds_load_b128 v[178:181], v70
+    dd 0xdbfc0020, 0xb6000046    ; 0178c: ds_load_b128 v[182:185], v70 offset:32
+    dd 0xdbfc0040, 0xba000046    ; 01794: ds_load_b128 v[186:189], v70 offset:64
+    dd 0xdbfc0060, 0xbe000046    ; 0179c: ds_load_b128 v[190:193], v70 offset:96
+    dd 0xdbfc0080, 0xa2000046    ; 017a4: ds_load_b128 v[162:165], v70 offset:128
+    dd 0xdbfc00a0, 0xa6000046    ; 017ac: ds_load_b128 v[166:169], v70 offset:160
+    dd 0xdbfc00c0, 0xaa000046    ; 017b4: ds_load_b128 v[170:173], v70 offset:192
+    dd 0xdbfc00e0, 0xae000046    ; 017bc: ds_load_b128 v[174:177], v70 offset:224
+    dd 0xdbfc0100, 0x92000046    ; 017c4: ds_load_b128 v[146:149], v70 offset:256
+    dd 0xdbfc0120, 0x96000046    ; 017cc: ds_load_b128 v[150:153], v70 offset:288
+    dd 0xdbfc0140, 0x9a000046    ; 017d4: ds_load_b128 v[154:157], v70 offset:320
+    dd 0xdbfc0160, 0x9e000046    ; 017dc: ds_load_b128 v[158:161], v70 offset:352
+    dd 0xdbfc0180, 0x82000046    ; 017e4: ds_load_b128 v[130:133], v70 offset:384
+    dd 0xdbfc01a0, 0x86000046    ; 017ec: ds_load_b128 v[134:137], v70 offset:416
+    dd 0xdbfc01c0, 0x8a000046    ; 017f4: ds_load_b128 v[138:141], v70 offset:448
+    dd 0xdbfc01e0, 0x8e000046    ; 017fc: ds_load_b128 v[142:145], v70 offset:480
+    dd 0xbfc70000    ; 01804: s_wait_kmcnt 0x0
+    dd 0xbfa2002c    ; 01808: s_cbranch_scc1 44
+    dd 0x8b01ff2d, 0x01ffffff    ; 0180c: s_and_b32 s1, s45, 0x1ffffff
+    dd 0x86029f1f    ; 01814: s_ashr_i32 s2, s31, 31
+    dd 0x8b03ff2f, 0x01ffffff    ; 01818: s_and_b32 s3, s47, 0x1ffffff
+    dd 0xbed70080    ; 01820: s_mov_b32 s87, 0
+    dd 0x86049f44    ; 01824: s_ashr_i32 s4, s68, 31
+    dd 0x8c27ff01, 0x80000000    ; 01828: s_or_b32 s39, s1, 0x80000000
+    dd 0x8b56ff02, 0x0000ffff    ; 01830: s_and_b32 s86, s2, 0xffff
+    dd 0x8081574a    ; 01838: s_sub_co_u32 s1, s74, s87
+    dd 0x8082572a    ; 0183c: s_sub_co_u32 s2, s42, s87
+    dd 0xbee400ff, 0xc0000001    ; 01840: s_mov_b32 s100, 0xc0000001
+    dd 0xbed40088    ; 01848: s_mov_b32 s84, 8
+    dd 0x8c67ff03, 0x80000000    ; 0184c: s_or_b32 s103, s3, 0x80000000
+    dd 0x8a038001    ; 01854: s_max_i32 s3, s1, 0
+    dd 0x85019003    ; 01858: s_lshr_b32 s1, s3, 16
+    dd 0x8a028002    ; 0185c: s_max_i32 s2, s2, 0
+    dd 0x8b5eff04, 0x0000ffff    ; 01860: s_and_b32 s94, s4, 0xffff
+    dd 0x80845745    ; 01868: s_sub_co_u32 s4, s69, s87
+    dd 0x84519002    ; 0186c: s_lshl_b32 s81, s2, 16
+    dd 0x85d29002    ; 01870: s_lshr_b64 s[82:83], s[2:3], 16
+    dd 0x8a028004    ; 01874: s_max_i32 s2, s4, 0
+    dd 0x85da9002    ; 01878: s_lshr_b64 s[90:91], s[2:3], 16
+    dd 0xbed000ff, 0x07900000    ; 0187c: s_mov_b32 s80, 0x7900000
+    dd 0xbee3004a    ; 01884: s_mov_b32 s99, s74
+    dd 0xbed5001f    ; 01888: s_mov_b32 s85, s31
+    dd 0xbee6002e    ; 0188c: s_mov_b32 s102, s46
+    dd 0xbea6002c    ; 01890: s_mov_b32 s38, s44
+    dd 0xbedd0044    ; 01894: s_mov_b32 s93, s68
+    dd 0xbea40064    ; 01898: s_mov_b32 s36, s100
+    dd 0xbed80057    ; 0189c: s_mov_b32 s88, s87
+    dd 0xbedc0054    ; 018a0: s_mov_b32 s92, s84
+    dd 0xbedf0057    ; 018a4: s_mov_b32 s95, s87
+    dd 0x8c53ff01, 0x02000000    ; 018a8: s_or_b32 s83, s1, 0x2000000
+    dd 0x84599002    ; 018b0: s_lshl_b32 s89, s2, 16
+    dd 0x8c5bff01, 0x00100000    ; 018b4: s_or_b32 s91, s1, 0x100000
+    dd 0x8102c12b    ; 018bc: s_add_co_i32 s2, s43, -1
+    dd 0xbe8400c1    ; 018c0: s_mov_b32 s4, -1
+    dd 0xbf0d8002    ; 018c4: s_bitcmp1_b32 s2, 0
+    dd 0x980180c1    ; 018c8: s_cselect_b32 s1, -1, 0
+    dd 0xbf870009    ; 018cc: s_delay_alu instid0(SALU_CYCLE_1)
+    dd 0x8b037e01    ; 018d0: s_and_b32 s3, s1, exec_lo
+    dd 0x980380ff, 0x00008800    ; 018d4: s_cselect_b32 s3, 0x8800, 0
+    dd 0xbf044702    ; 018dc: s_cmp_lt_i32 s2, s71
+    dd 0x98054780    ; 018e0: s_cselect_b32 s5, 0, s71
+    dd 0x98026b68    ; 018e4: s_cselect_b32 s2, s104, vcc_hi
+    dd 0x81050905    ; 018e8: s_add_co_i32 s5, s5, s9
+    dd 0x81824e02    ; 018ec: s_sub_co_i32 s2, s2, s78
+    dd 0x84058605    ; 018f0: s_lshl_b32 s5, s5, 6
+    dd 0xbf870499    ; 018f4: s_delay_alu instid0(SALU_CYCLE_1) | instskip(NEXT) | instid1(SALU_CYCLE_1)
+    dd 0x81020205    ; 018f8: s_add_co_i32 s2, s5, s2
+    dd 0xbf028f02    ; 018fc: s_cmp_gt_i32 s2, 15
+    dd 0xbfa10018    ; 01900: s_cbranch_scc0 24
+    dd 0x81252203    ; 01904: s_add_co_i32 s37, s3, s34
+    dd 0x81652303    ; 01908: s_add_co_i32 s101, s3, s35
+    dd 0xd0710001, 0x7c000000, 0x38345024    ; 0190c: tensor_load_to_lds s[36:39], s[80:87], s[52:55], s[56:59]
+    dd 0x7e000000    ; 01918: v_nop
+    dd 0xb7a51080    ; 0191c: s_addk_co_i32 s37, 0x1080
+    dd 0xbfcb000a    ; 01920: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x38345864    ; 01924: tensor_load_to_lds s[100:103], s[88:95], s[52:55], s[56:59]
+    dd 0x7e000000    ; 01930: v_nop
+    dd 0xb7e50080    ; 01934: s_addk_co_i32 s101, 0x80
+    dd 0xbfcb000a    ; 01938: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x403c5024    ; 0193c: tensor_load_to_lds s[36:39], s[80:87], s[60:63], s[64:67]
+    dd 0x7e000000    ; 01948: v_nop
+    dd 0xbfcb000a    ; 0194c: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x403c5864    ; 01950: tensor_load_to_lds s[100:103], s[88:95], s[60:63], s[64:67]
+    dd 0x7e000000    ; 0195c: v_nop
+    dd 0xbe840080    ; 01960: s_mov_b32 s4, 0
+    dd 0xbf8704a9    ; 01964: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    dd 0x8b047e04    ; 01968: s_and_b32 s4, s4, exec_lo
+    dd 0x98048081    ; 0196c: s_cselect_b32 s4, 1, 0
+    dd 0xbf078104    ; 01970: s_cmp_lg_u32 s4, 1
+    dd 0xbfa20036    ; 01974: s_cbranch_scc1 54
+    dd 0xbf028002    ; 01978: s_cmp_gt_i32 s2, 0
+    dd 0x980c6334    ; 0197c: s_cselect_b32 s12, s52, s99
+    dd 0xbf028102    ; 01980: s_cmp_gt_i32 s2, 1
+    dd 0x980d6335    ; 01984: s_cselect_b32 s13, s53, s99
+    dd 0xbf028202    ; 01988: s_cmp_gt_i32 s2, 2
+    dd 0x980e6336    ; 0198c: s_cselect_b32 s14, s54, s99
+    dd 0xbf028302    ; 01990: s_cmp_gt_i32 s2, 3
+    dd 0x980f6337    ; 01994: s_cselect_b32 s15, s55, s99
+    dd 0xbf028402    ; 01998: s_cmp_gt_i32 s2, 4
+    dd 0x98106338    ; 0199c: s_cselect_b32 s16, s56, s99
+    dd 0xbf028502    ; 019a0: s_cmp_gt_i32 s2, 5
+    dd 0x98116339    ; 019a4: s_cselect_b32 s17, s57, s99
+    dd 0xbf028602    ; 019a8: s_cmp_gt_i32 s2, 6
+    dd 0x9812633a    ; 019ac: s_cselect_b32 s18, s58, s99
+    dd 0xbf028702    ; 019b0: s_cmp_gt_i32 s2, 7
+    dd 0x9813633b    ; 019b4: s_cselect_b32 s19, s59, s99
+    dd 0x81252203    ; 019b8: s_add_co_i32 s37, s3, s34
+    dd 0x81652303    ; 019bc: s_add_co_i32 s101, s3, s35
+    dd 0xbf028802    ; 019c0: s_cmp_gt_i32 s2, 8
+    dd 0xbfcb000a    ; 019c4: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x100c5024    ; 019c8: tensor_load_to_lds s[36:39], s[80:87], s[12:15], s[16:19]
+    dd 0x7e000000    ; 019d4: v_nop
+    dd 0xbfcb000a    ; 019d8: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x100c5864    ; 019dc: tensor_load_to_lds s[100:103], s[88:95], s[12:15], s[16:19]
+    dd 0x7e000000    ; 019e8: v_nop
+    dd 0x980c633c    ; 019ec: s_cselect_b32 s12, s60, s99
+    dd 0xbf028902    ; 019f0: s_cmp_gt_i32 s2, 9
+    dd 0x980d633d    ; 019f4: s_cselect_b32 s13, s61, s99
+    dd 0xbf028a02    ; 019f8: s_cmp_gt_i32 s2, 10
+    dd 0x980e633e    ; 019fc: s_cselect_b32 s14, s62, s99
+    dd 0xbf028b02    ; 01a00: s_cmp_gt_i32 s2, 11
+    dd 0x980f633f    ; 01a04: s_cselect_b32 s15, s63, s99
+    dd 0xbf028c02    ; 01a08: s_cmp_gt_i32 s2, 12
+    dd 0x98606340    ; 01a0c: s_cselect_b32 s96, s64, s99
+    dd 0xbf028d02    ; 01a10: s_cmp_gt_i32 s2, 13
+    dd 0x98616341    ; 01a14: s_cselect_b32 s97, s65, s99
+    dd 0xbf068f02    ; 01a18: s_cmp_eq_u32 s2, 15
+    dd 0x98626342    ; 01a1c: s_cselect_b32 s98, s66, s99
+    dd 0xb7a51080    ; 01a20: s_addk_co_i32 s37, 0x1080
+    dd 0xb7e50080    ; 01a24: s_addk_co_i32 s101, 0x80
+    dd 0xbfcb000a    ; 01a28: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x600c5024    ; 01a2c: tensor_load_to_lds s[36:39], s[80:87], s[12:15], s[96:99]
+    dd 0x7e000000    ; 01a38: v_nop
+    dd 0xbfcb000a    ; 01a3c: s_wait_tensorcnt 0xa
+    dd 0xd0710001, 0x7c000000, 0x600c5864    ; 01a40: tensor_load_to_lds s[100:103], s[88:95], s[12:15], s[96:99]
+    dd 0x7e000000    ; 01a4c: v_nop
+    dd 0xbf860044    ; 01a50: s_set_vgpr_msb 0x44
+    dd 0xbfc6000c    ; 01a54: s_wait_dscnt 0xc
+    dd 0xcc350000, 0x0203f542, 0xcc33002a, 0x0202c5b2    ; 01a58: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[178:193], v[98:113] /*v[354:369]*/, 0, v66, v250
+    dd 0xbf04472b    ; 01a68: s_cmp_lt_i32 s43, s71
+    dd 0x98024780    ; 01a6c: s_cselect_b32 s2, 0, s71
+    dd 0x980f8080    ; 01a70: s_cselect_b32 s15, 0, 0
+    dd 0x980e214b    ; 01a74: s_cselect_b32 s14, s75, s33
+    dd 0x980d4d31    ; 01a78: s_cselect_b32 s13, s49, s77
+    dd 0x980c4c30    ; 01a7c: s_cselect_b32 s12, s48, s76
+    dd 0xbf864450    ; 01a80: s_set_vgpr_msb 0x4450
+    dd 0xbfc60008    ; 01a84: s_wait_dscnt 0x8
+    dd 0xcc350000, 0x0203f743, 0xcc33002a, 0x04aaa5a2    ; 01a88: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[162:177], v[82:97], v[42:49] /*v[298:305]*/, v67, v251
+    dd 0x84028802    ; 01a98: s_lshl_b32 s2, s2, 8
+    dd 0xbf8702b9    ; 01a9c: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_2) | instid1(TRANS32_DEP_1)
+    dd 0x81820228    ; 01aa0: s_sub_co_i32 s2, s40, s2
+    dd 0xf4128d06, 0x04000000    ; 01aa4: s_buffer_load_b512 s[52:67], s[12:15], s2 offset:0x0 nv
+    dd 0xbfc60004    ; 01aac: s_wait_dscnt 0x4
+    dd 0xcc350000, 0x0203f944, 0xcc33002a, 0x04aac592    ; 01ab0: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[146:161], v[98:113], v[42:49] /*v[298:305]*/, v68, v252
+    dd 0xbfc60000    ; 01ac0: s_wait_dscnt 0x0
+    dd 0xbf870005    ; 01ac4: s_delay_alu instid0(TRANS32_DEP_1)
+    dd 0xcc350000, 0x0203fb45, 0xcc33002a, 0x04aae582    ; 01ac8: v_wmma_scale_f32_16x16x128_f8f6f4 v[42:49] /*v[298:305]*/, v[130:145], v[114:129], v[42:49] /*v[298:305]*/, v69, v253
+    dd 0x8b017e01    ; 01ad8: s_and_b32 s1, s1, exec_lo
+    dd 0x980180ff, 0x00000900    ; 01adc: s_cselect_b32 s1, 0x900, 0
+    dd 0xbf94ffff    ; 01ae4: s_barrier_wait 0xffff
+    dd 0xbf88ff83    ; 01ae8: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf865000    ; 01aec: s_set_vgpr_msb 0x5000
+    dd 0xcf412001, 0x004c0001, 0x47544d46    ; 01af0: v_dual_add_nc_u32 v70, s1, v76 :: v_dual_bitop2_b32 v71, s1, v77 bitop3:0x54
+    dd 0xbf870111    ; 01afc: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
+    dd 0x38908cff, 0x00022000    ; 01b00: v_or_b32_e32 v72, 0x22000, v70
+    dd 0x4a8e8eff, 0x00022800    ; 01b08: v_add_nc_u32_e32 v71, 0x22800, v71
+    dd 0x4b848cff, 0x00022200    ; 01b10: v_add_nc_u32_e32 v194, 0x22200, v70
+    dd 0x39868cff, 0x00022400    ; 01b18: v_or_b32_e32 v195, 0x22400, v70
+    dd 0x4b8c8cff, 0x00022600    ; 01b20: v_add_nc_u32_e32 v198, 0x22600, v70
+    dd 0xbf880f9f    ; 01b28: s_wait_alu depctr_va_vdst(0)
+    dd 0xdbfc0000, 0xca000048    ; 01b2c: ds_load_b128 v[202:205], v72
+    dd 0xbf88ff83    ; 01b34: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xdbfc0000, 0x46000047    ; 01b38: ds_load_b128 v[70:73], v71
+    dd 0xdbfc0000, 0xce0000c2    ; 01b40: ds_load_b128 v[206:209], v194
+    dd 0xbf88ff83    ; 01b48: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xdbfc0000, 0xc20000c3    ; 01b4c: ds_load_b128 v[194:197], v195
+    dd 0xdbfc0000, 0xc60000c6    ; 01b54: ds_load_b128 v[198:201], v198
+    dd 0xbf860044    ; 01b5c: s_set_vgpr_msb 0x44
+    dd 0x4a3cf449    ; 01b60: v_add_nc_u32_e32 v30 /*v286*/, s73, v122 /*v378*/
+    dd 0xbf864400    ; 01b64: s_set_vgpr_msb 0x4400
+    dd 0xbfc60003    ; 01b68: s_wait_dscnt 0x3
+    dd 0xd62a00da, 0x05228f46    ; 01b6c: v_max3_num_f32 v218, v70, v71, v72
+    dd 0xbf881f9f    ; 01b74: s_wait_alu depctr_va_vdst(1)
+    dd 0xbf860041    ; 01b78: s_set_vgpr_msb 0x41
+    dd 0xdbf00000, 0x5a00001e    ; 01b7c: ds_load_tr16_b128 v[90:93] /*v[346:349]*/, v30 /*v286*/
+    dd 0xdbf00010, 0x5200001e    ; 01b84: ds_load_tr16_b128 v[82:85] /*v[338:341]*/, v30 /*v286*/ offset:16
+    dd 0xdbf00020, 0x4a00001e    ; 01b8c: ds_load_tr16_b128 v[74:77] /*v[330:333]*/, v30 /*v286*/ offset:32
+    dd 0xdbf00030, 0x3a00001e    ; 01b94: ds_load_tr16_b128 v[58:61] /*v[314:317]*/, v30 /*v286*/ offset:48
+    dd 0xdbf01100, 0x5e00001e    ; 01b9c: ds_load_tr16_b128 v[94:97] /*v[350:353]*/, v30 /*v286*/ offset:4352
+    dd 0xdbf01110, 0x5600001e    ; 01ba4: ds_load_tr16_b128 v[86:89] /*v[342:345]*/, v30 /*v286*/ offset:4368
+    dd 0xdbf01120, 0x4e00001e    ; 01bac: ds_load_tr16_b128 v[78:81] /*v[334:337]*/, v30 /*v286*/ offset:4384
+    dd 0xdbf01130, 0x3e00001e    ; 01bb4: ds_load_tr16_b128 v[62:65] /*v[318:321]*/, v30 /*v286*/ offset:4400
+    dd 0xdbf00040, 0x4200001e    ; 01bbc: ds_load_tr16_b128 v[66:69] /*v[322:325]*/, v30 /*v286*/ offset:64
+    dd 0xdbf01140, 0x4600001e    ; 01bc4: ds_load_tr16_b128 v[70:73] /*v[326:329]*/, v30 /*v286*/ offset:4416
+    dd 0xdbf00050, 0x3200001e    ; 01bcc: ds_load_tr16_b128 v[50:53] /*v[306:309]*/, v30 /*v286*/ offset:80
+    dd 0xdbf01150, 0x3600001e    ; 01bd4: ds_load_tr16_b128 v[54:57] /*v[310:313]*/, v30 /*v286*/ offset:4432
+    dd 0xdbf00060, 0x2200001e    ; 01bdc: ds_load_tr16_b128 v[34:37] /*v[290:293]*/, v30 /*v286*/ offset:96
+    dd 0xdbf01160, 0x2600001e    ; 01be4: ds_load_tr16_b128 v[38:41] /*v[294:297]*/, v30 /*v286*/ offset:4448
+    dd 0xbf864101    ; 01bec: s_set_vgpr_msb 0x4101
+    dd 0xdbf00070, 0xd200001e    ; 01bf0: ds_load_tr16_b128 v[210:213], v30 /*v286*/ offset:112
+    dd 0xdbf01170, 0xd600001e    ; 01bf8: ds_load_tr16_b128 v[214:217], v30 /*v286*/ offset:4464
+    dd 0xbf860140    ; 01c00: s_set_vgpr_msb 0x140
+    dd 0x2cfa93da    ; 01c04: v_max_num_f32_e32 v125 /*v381*/, v218, v73
+    dd 0xbf880f9f    ; 01c08: s_wait_alu depctr_va_vdst(0)
+    dd 0xbf864001    ; 01c0c: s_set_vgpr_msb 0x4001
+    dd 0xdbf02200, 0xda00001e    ; 01c10: ds_load_tr16_b128 v[218:221], v30 /*v286*/ offset:8704
+    dd 0xdbf03300, 0xde00001e    ; 01c18: ds_load_tr16_b128 v[222:225], v30 /*v286*/ offset:13056
+    dd 0xdbf02210, 0xe200001e    ; 01c20: ds_load_tr16_b128 v[226:229], v30 /*v286*/ offset:8720
+    dd 0xdbf03310, 0xe600001e    ; 01c28: ds_load_tr16_b128 v[230:233], v30 /*v286*/ offset:13072
+    dd 0xdbf02220, 0xea00001e    ; 01c30: ds_load_tr16_b128 v[234:237], v30 /*v286*/ offset:8736
+    dd 0xdbf03320, 0xee00001e    ; 01c38: ds_load_tr16_b128 v[238:241], v30 /*v286*/ offset:13088
+    dd 0xdbf02230, 0xf200001e    ; 01c40: ds_load_tr16_b128 v[242:245], v30 /*v286*/ offset:8752
+    dd 0xdbf03330, 0xf600001e    ; 01c48: ds_load_tr16_b128 v[246:249], v30 /*v286*/ offset:13104
+    dd 0xbf860145    ; 01c50: s_set_vgpr_msb 0x145
+    dd 0xdbf02240, 0x0200001e    ; 01c54: ds_load_tr16_b128 v[2:5] /*v[258:261]*/, v30 /*v286*/ offset:8768
+    dd 0xdbf03340, 0x0600001e    ; 01c5c: ds_load_tr16_b128 v[6:9] /*v[262:265]*/, v30 /*v286*/ offset:13120
+    dd 0xdbf02250, 0x0a00001e    ; 01c64: ds_load_tr16_b128 v[10:13] /*v[266:269]*/, v30 /*v286*/ offset:8784
+    dd 0xdbf03350, 0x0e00001e    ; 01c6c: ds_load_tr16_b128 v[14:17] /*v[270:273]*/, v30 /*v286*/ offset:13136
+    dd 0xdbf02260, 0x1200001e    ; 01c74: ds_load_tr16_b128 v[18:21] /*v[274:277]*/, v30 /*v286*/ offset:8800
+    dd 0xdbf03360, 0x1600001e    ; 01c7c: ds_load_tr16_b128 v[22:25] /*v[278:281]*/, v30 /*v286*/ offset:13152
+    dd 0xdbf02270, 0x1a00001e    ; 01c84: ds_load_tr16_b128 v[26:29] /*v[282:285]*/, v30 /*v286*/ offset:8816
+    dd 0xbf88ff83    ; 01c8c: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xdbf03370, 0x1e00001e    ; 01c90: ds_load_tr16_b128 v[30:33] /*v[286:289]*/, v30 /*v286*/ offset:13168
+    dd 0x7c3ae77d    ; 01c98: v_cmp_neq_f32_e32 vcc_lo, v125 /*v381*/, v115 /*v371*/
+    dd 0xbf864500    ; 01c9c: s_set_vgpr_msb 0x4500
+    dd 0xbfa3fd52    ; 01ca0: s_cbranch_vccz 64850
+    dd 0xbf860044    ; 01ca4: s_set_vgpr_msb 0x44
+    dd 0x0904fb46    ; 01ca8: v_sub_f32_e32 v130 /*v386*/, v70, v125 /*v381*/
+    dd 0xbf864404    ; 01cac: s_set_vgpr_msb 0x4404
+    dd 0x088efb47    ; 01cb0: v_sub_f32_e32 v71, v71, v125 /*v381*/
+    dd 0xbe8100ff, 0xffff0000    ; 01cb4: s_mov_b32 s1, 0xffff0000
+    dd 0xbf860440    ; 01cbc: s_set_vgpr_msb 0x440
+    dd 0xcf452090, 0x00ca0001, 0x7f40ca7e    ; 01cc0: v_dual_lshlrev_b32 v126 /*v382*/, 16, v202 :: v_dual_bitop2_b32 v127 /*v383*/, s1, v202 bitop3:0x40
+    dd 0x370798ff, 0xffff0000    ; 01ccc: v_and_b32_e32 v131 /*v387*/, 0xffff0000, v204
+    dd 0xbf864001    ; 01cd4: s_set_vgpr_msb 0x4001
+    dd 0x7f944b82    ; 01cd8: v_exp_f32_e32 v202, v130 /*v386*/
+    dd 0xbe8100ff, 0xffff0000    ; 01cdc: s_mov_b32 s1, 0xffff0000
+    dd 0xbf860140    ; 01ce4: s_set_vgpr_msb 0x140
+    dd 0xcf452090, 0x00cc0001, 0x8540cd82    ; 01ce8: v_dual_lshlrev_b32 v130 /*v386*/, 16, v204 :: v_dual_bitop2_b32 v133 /*v389*/, s1, v205 bitop3:0x40
+    dd 0x31099a90    ; 01cf4: v_lshlrev_b32_e32 v132 /*v388*/, 16, v205
+    dd 0xbe8100ff, 0xffff0000    ; 01cf8: s_mov_b32 s1, 0xffff0000
+    dd 0xbf864000    ; 01d00: s_set_vgpr_msb 0x4000
+    dd 0xbfc60022    ; 01d04: s_wait_dscnt 0x22
+    dd 0xcf452090, 0x00ce0001, 0xcd40cecc    ; 01d08: v_dual_lshlrev_b32 v204, 16, v206 :: v_dual_bitop2_b32 v205, s1, v206 bitop3:0x40
+    dd 0x7f9c4b47    ; 01d14: v_exp_f32_e32 v206, v71
+    dd 0x7e000000    ; 01d18: v_nop
+    dd 0xbf860004    ; 01d1c: s_set_vgpr_msb 4
+    dd 0x088efb48    ; 01d20: v_sub_f32_e32 v71, v72, v125 /*v381*/
+    dd 0xbf860445    ; 01d24: s_set_vgpr_msb 0x445
+    dd 0xc94afb73, 0x737cfb7c    ; 01d28: v_dual_sub_f32 v115 /*v371*/, v115 /*v371*/, v125 /*v381*/ :: v_dual_sub_f32 v124 /*v380*/, v124 /*v380*/, v125 /*v381*/
     dd 0xbe8100ff, 0xffff0000    ; 01d30: s_mov_b32 s1, 0xffff0000
-    dd 0xbf860040    ; 01d38: s_set_vgpr_msb 64
-    dd 0xcf452090, 0x00c30001, 0x8d40c38c    ; 01d3c: v_dual_lshlrev_b32 v140 /*v396*/, 16, v195 :: v_dual_bitop2_b32 v141 /*v397*/, s1, v195 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 01d48: s_mov_b32 s1, 0xffff0000
-    dd 0xbf864000    ; 01d50: s_set_vgpr_msb 0x4000
-    dd 0xcf452090, 0x00c40001, 0xc340c4c2    ; 01d54: v_dual_lshlrev_b32 v194, 16, v196 :: v_dual_bitop2_b32 v195, s1, v196 bitop3:0x40
+    dd 0xbf864540    ; 01d38: s_set_vgpr_msb 0x4540
+    dd 0xcf452090, 0x00d00001, 0x8940d088    ; 01d3c: v_dual_lshlrev_b32 v136 /*v392*/, 16, v208 :: v_dual_bitop2_b32 v137 /*v393*/, s1, v208 bitop3:0x40
+    dd 0xbf864004    ; 01d48: s_set_vgpr_msb 0x4004
+    dd 0x7e904b47    ; 01d4c: v_exp_f32_e32 v72, v71
+    dd 0x7e000000    ; 01d50: v_nop
+    dd 0x088efb49    ; 01d54: v_sub_f32_e32 v71, v73, v125 /*v381*/
+    dd 0xbf860401    ; 01d58: s_set_vgpr_msb 0x401
+    dd 0x7e8c4b73    ; 01d5c: v_exp_f32_e32 v70, v115 /*v371*/
     dd 0xbe8100ff, 0xffff0000    ; 01d60: s_mov_b32 s1, 0xffff0000
-    dd 0xbf860040    ; 01d68: s_set_vgpr_msb 64
-    dd 0xcf452090, 0x00c50001, 0x8f40c58e    ; 01d6c: v_dual_lshlrev_b32 v142 /*v398*/, 16, v197 :: v_dual_bitop2_b32 v143 /*v399*/, s1, v197 bitop3:0x40
+    dd 0xbf860140    ; 01d68: s_set_vgpr_msb 0x140
+    dd 0xcf452090, 0x00d10001, 0x8b40d18a    ; 01d6c: v_dual_lshlrev_b32 v138 /*v394*/, 16, v209 :: v_dual_bitop2_b32 v139 /*v395*/, s1, v209 bitop3:0x40
     dd 0xbe8100ff, 0xffff0000    ; 01d78: s_mov_b32 s1, 0xffff0000
     dd 0xbf864000    ; 01d80: s_set_vgpr_msb 0x4000
-    dd 0xbfc60020    ; 01d84: s_wait_dscnt 0x20
-    dd 0xcf452090, 0x00c60001, 0xc540c6c4    ; 01d88: v_dual_lshlrev_b32 v196, 16, v198 :: v_dual_bitop2_b32 v197, s1, v198 bitop3:0x40
-    dd 0x7f8c4b47    ; 01d94: v_exp_f32_e32 v198, v71
-    dd 0xbe8100ff, 0xffff0000    ; 01d98: s_mov_b32 s1, 0xffff0000
-    dd 0xbf860041    ; 01da0: s_set_vgpr_msb 0x41
-    dd 0xcf452090, 0x00cb0001, 0x8140cb80    ; 01da4: v_dual_lshlrev_b32 v128 /*v384*/, 16, v203 :: v_dual_bitop2_b32 v129 /*v385*/, s1, v203 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 01db0: s_mov_b32 s1, 0xffff0000
-    dd 0xbf8704a9    ; 01db8: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    dd 0xcf452090, 0x00cf0001, 0x8740cf86    ; 01dbc: v_dual_lshlrev_b32 v134 /*v390*/, 16, v207 :: v_dual_bitop2_b32 v135 /*v391*/, s1, v207 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 01dc8: s_mov_b32 s1, 0xffff0000
-    dd 0xcf452090, 0x00c70001, 0x9140c790    ; 01dd0: v_dual_lshlrev_b32 v144 /*v400*/, 16, v199 :: v_dual_bitop2_b32 v145 /*v401*/, s1, v199 bitop3:0x40
+    dd 0xbfc60021    ; 01d84: s_wait_dscnt 0x21
+    dd 0xcf452090, 0x00c20001, 0xd140c2d0    ; 01d88: v_dual_lshlrev_b32 v208, 16, v194 :: v_dual_bitop2_b32 v209, s1, v194 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 01d94: s_mov_b32 s1, 0xffff0000
+    dd 0xbf860040    ; 01d9c: s_set_vgpr_msb 64
+    dd 0xcf452090, 0x00c30001, 0x8d40c38c    ; 01da0: v_dual_lshlrev_b32 v140 /*v396*/, 16, v195 :: v_dual_bitop2_b32 v141 /*v397*/, s1, v195 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 01dac: s_mov_b32 s1, 0xffff0000
+    dd 0xbf864000    ; 01db4: s_set_vgpr_msb 0x4000
+    dd 0xcf452090, 0x00c40001, 0xc340c4c2    ; 01db8: v_dual_lshlrev_b32 v194, 16, v196 :: v_dual_bitop2_b32 v195, s1, v196 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 01dc4: s_mov_b32 s1, 0xffff0000
+    dd 0xbf860040    ; 01dcc: s_set_vgpr_msb 64
+    dd 0xcf452090, 0x00c50001, 0x8f40c58e    ; 01dd0: v_dual_lshlrev_b32 v142 /*v398*/, 16, v197 :: v_dual_bitop2_b32 v143 /*v399*/, s1, v197 bitop3:0x40
     dd 0xbe8100ff, 0xffff0000    ; 01ddc: s_mov_b32 s1, 0xffff0000
-    dd 0xbf8704a9    ; 01de4: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    dd 0xcf452090, 0x00c80001, 0x9340c892    ; 01de8: v_dual_lshlrev_b32 v146 /*v402*/, 16, v200 :: v_dual_bitop2_b32 v147 /*v403*/, s1, v200 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 01df4: s_mov_b32 s1, 0xffff0000
-    dd 0xcf452090, 0x00c90001, 0x9540c994    ; 01dfc: v_dual_lshlrev_b32 v148 /*v404*/, 16, v201 :: v_dual_bitop2_b32 v149 /*v405*/, s1, v201 bitop3:0x40
-    dd 0x7ee64b7c    ; 01e08: v_exp_f32_e32 v115 /*v371*/, v124 /*v380*/
-    dd 0xbf864100    ; 01e0c: s_set_vgpr_msb 0x4100
-    dd 0xcc284020, 0x0a028d20    ; 01e10: v_pk_mul_f32 v[32:33], v[32:33], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28401e, 0x0a028d1e    ; 01e18: v_pk_mul_f32 v[30:31], v[30:31], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28401c, 0x0a028d1c    ; 01e20: v_pk_mul_f32 v[28:29], v[28:29], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28401a, 0x0a028d1a    ; 01e28: v_pk_mul_f32 v[26:27], v[26:27], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284018, 0x0a028d18    ; 01e30: v_pk_mul_f32 v[24:25], v[24:25], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284016, 0x0a028d16    ; 01e38: v_pk_mul_f32 v[22:23], v[22:23], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284014, 0x0a028d14    ; 01e40: v_pk_mul_f32 v[20:21], v[20:21], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284012, 0x0a028d12    ; 01e48: v_pk_mul_f32 v[18:19], v[18:19], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284010, 0x0a028d10    ; 01e50: v_pk_mul_f32 v[16:17], v[16:17], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28400e, 0x0a028d0e    ; 01e58: v_pk_mul_f32 v[14:15], v[14:15], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28400c, 0x0a028d0c    ; 01e60: v_pk_mul_f32 v[12:13], v[12:13], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28400a, 0x0a028d0a    ; 01e68: v_pk_mul_f32 v[10:11], v[10:11], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284008, 0x0a028d08    ; 01e70: v_pk_mul_f32 v[8:9], v[8:9], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284006, 0x0a028d06    ; 01e78: v_pk_mul_f32 v[6:7], v[6:7], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284004, 0x0a028d04    ; 01e80: v_pk_mul_f32 v[4:5], v[4:5], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284002, 0x0a028d02    ; 01e88: v_pk_mul_f32 v[2:3], v[2:3], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284040, 0x0a028d40    ; 01e90: v_pk_mul_f32 v[64:65], v[64:65], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28403e, 0x0a028d3e    ; 01e98: v_pk_mul_f32 v[62:63], v[62:63], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28403c, 0x0a028d3c    ; 01ea0: v_pk_mul_f32 v[60:61], v[60:61], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28403a, 0x0a028d3a    ; 01ea8: v_pk_mul_f32 v[58:59], v[58:59], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284038, 0x0a028d38    ; 01eb0: v_pk_mul_f32 v[56:57], v[56:57], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284036, 0x0a028d36    ; 01eb8: v_pk_mul_f32 v[54:55], v[54:55], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284034, 0x0a028d34    ; 01ec0: v_pk_mul_f32 v[52:53], v[52:53], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284032, 0x0a028d32    ; 01ec8: v_pk_mul_f32 v[50:51], v[50:51], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284030, 0x0a028d30    ; 01ed0: v_pk_mul_f32 v[48:49], v[48:49], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28402e, 0x0a028d2e    ; 01ed8: v_pk_mul_f32 v[46:47], v[46:47], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28402c, 0x0a028d2c    ; 01ee0: v_pk_mul_f32 v[44:45], v[44:45], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc28402a, 0x0a028d2a    ; 01ee8: v_pk_mul_f32 v[42:43], v[42:43], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284028, 0x0a028d28    ; 01ef0: v_pk_mul_f32 v[40:41], v[40:41], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284026, 0x0a028d26    ; 01ef8: v_pk_mul_f32 v[38:39], v[38:39], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284024, 0x0a028d24    ; 01f00: v_pk_mul_f32 v[36:37], v[36:37], v[70:71] op_sel_hi:[1,0]
-    dd 0xcc284022, 0x0a028d22    ; 01f08: v_pk_mul_f32 v[34:35], v[34:35], v[70:71] op_sel_hi:[1,0]
-    dd 0xbf860041    ; 01f10: s_set_vgpr_msb 0x41
-    dd 0x10e48d72    ; 01f14: v_mul_f32_e32 v114 /*v370*/, v114 /*v370*/, v70
-    dd 0xbf864104    ; 01f18: s_set_vgpr_msb 0x4104
-    dd 0xcc284046, 0x1202fdca    ; 01f1c: v_pk_mul_f32 v[70:71], v[202:203], v[126:127] /*v[382:383]*/ op_sel_hi:[0,1]
-    dd 0xcc2840c8, 0x120301ca    ; 01f24: v_pk_mul_f32 v[200:201], v[202:203], v[128:129] /*v[384:385]*/ op_sel_hi:[0,1]
-    dd 0xbf860444    ; 01f2c: s_set_vgpr_msb 0x444
-    dd 0xcc28407e, 0x120305ca    ; 01f30: v_pk_mul_f32 v[126:127] /*v[382:383]*/, v[202:203], v[130:131] /*v[386:387]*/ op_sel_hi:[0,1]
-    dd 0xcc284080, 0x120309ca    ; 01f38: v_pk_mul_f32 v[128:129] /*v[384:385]*/, v[202:203], v[132:133] /*v[388:389]*/ op_sel_hi:[0,1]
-    dd 0xbf864440    ; 01f40: s_set_vgpr_msb 0x4440
-    dd 0xcc284082, 0x120399ce    ; 01f44: v_pk_mul_f32 v[130:131] /*v[386:387]*/, v[206:207], v[204:205] op_sel_hi:[0,1]
-    dd 0xbf864044    ; 01f4c: s_set_vgpr_msb 0x4044
-    dd 0xcc284084, 0x12030dce    ; 01f50: v_pk_mul_f32 v[132:133] /*v[388:389]*/, v[206:207], v[134:135] /*v[390:391]*/ op_sel_hi:[0,1]
-    dd 0xcc284086, 0x120311ce    ; 01f58: v_pk_mul_f32 v[134:135] /*v[390:391]*/, v[206:207], v[136:137] /*v[392:393]*/ op_sel_hi:[0,1]
-    dd 0xcc284088, 0x120315ce    ; 01f60: v_pk_mul_f32 v[136:137] /*v[392:393]*/, v[206:207], v[138:139] /*v[394:395]*/ op_sel_hi:[0,1]
-    dd 0xbf864440    ; 01f68: s_set_vgpr_msb 0x4440
-    dd 0xcc28408a, 0x1203a148    ; 01f6c: v_pk_mul_f32 v[138:139] /*v[394:395]*/, v[72:73], v[208:209] op_sel_hi:[0,1]
-    dd 0xbf864044    ; 01f74: s_set_vgpr_msb 0x4044
-    dd 0xcc28408c, 0x12031948    ; 01f78: v_pk_mul_f32 v[140:141] /*v[396:397]*/, v[72:73], v[140:141] /*v[396:397]*/ op_sel_hi:[0,1]
-    dd 0xbf864440    ; 01f80: s_set_vgpr_msb 0x4440
-    dd 0xcc284096, 0x12038548    ; 01f84: v_pk_mul_f32 v[150:151] /*v[406:407]*/, v[72:73], v[194:195] op_sel_hi:[0,1]
-    dd 0xbf864004    ; 01f8c: s_set_vgpr_msb 0x4004
-    dd 0xcc284048, 0x12031d48    ; 01f90: v_pk_mul_f32 v[72:73], v[72:73], v[142:143] /*v[398:399]*/ op_sel_hi:[0,1]
-    dd 0xbf860440    ; 01f98: s_set_vgpr_msb 0x440
-    dd 0xcc28408e, 0x120389c6    ; 01f9c: v_pk_mul_f32 v[142:143] /*v[398:399]*/, v[198:199], v[196:197] op_sel_hi:[0,1]
-    dd 0xbf864044    ; 01fa4: s_set_vgpr_msb 0x4044
-    dd 0xcc284090, 0x120321c6    ; 01fa8: v_pk_mul_f32 v[144:145] /*v[400:401]*/, v[198:199], v[144:145] /*v[400:401]*/ op_sel_hi:[0,1]
-    dd 0xcc284092, 0x120325c6    ; 01fb0: v_pk_mul_f32 v[146:147] /*v[402:403]*/, v[198:199], v[146:147] /*v[402:403]*/ op_sel_hi:[0,1]
-    dd 0xcc284094, 0x120329c6    ; 01fb8: v_pk_mul_f32 v[148:149] /*v[404:405]*/, v[198:199], v[148:149] /*v[404:405]*/ op_sel_hi:[0,1]
-    dd 0xbf864445    ; 01fc0: s_set_vgpr_msb 0x4445
-    dd 0x10eee777    ; 01fc4: v_mul_f32_e32 v119 /*v375*/, v119 /*v375*/, v115 /*v371*/
-    dd 0xbf864500    ; 01fc8: s_set_vgpr_msb 0x4500
-    dd 0xd76d00ca, 0x02028f46    ; 01fcc: v_cvt_pk_bf16_f32 v202, v70, v71
-    dd 0xd76d00cb, 0x020393c8    ; 01fd4: v_cvt_pk_bf16_f32 v203, v200, v201
-    dd 0xbf860005    ; 01fdc: s_set_vgpr_msb 5
-    dd 0xd76d00cc, 0x0202ff7e    ; 01fe0: v_cvt_pk_bf16_f32 v204, v126 /*v382*/, v127 /*v383*/
-    dd 0xd76d00cd, 0x02030380    ; 01fe8: v_cvt_pk_bf16_f32 v205, v128 /*v384*/, v129 /*v385*/
-    dd 0xd76d00ce, 0x02030782    ; 01ff0: v_cvt_pk_bf16_f32 v206, v130 /*v386*/, v131 /*v387*/
-    dd 0xd76d00cf, 0x02030b84    ; 01ff8: v_cvt_pk_bf16_f32 v207, v132 /*v388*/, v133 /*v389*/
-    dd 0xd76d00d0, 0x02030f86    ; 02000: v_cvt_pk_bf16_f32 v208, v134 /*v390*/, v135 /*v391*/
-    dd 0xd76d00d1, 0x02031388    ; 02008: v_cvt_pk_bf16_f32 v209, v136 /*v392*/, v137 /*v393*/
-    dd 0xd76d00c2, 0x0203178a    ; 02010: v_cvt_pk_bf16_f32 v194, v138 /*v394*/, v139 /*v395*/
-    dd 0xd76d00c3, 0x02031b8c    ; 02018: v_cvt_pk_bf16_f32 v195, v140 /*v396*/, v141 /*v397*/
-    dd 0xd76d00c4, 0x02032f96    ; 02020: v_cvt_pk_bf16_f32 v196, v150 /*v406*/, v151 /*v407*/
-    dd 0xbf860500    ; 02028: s_set_vgpr_msb 0x500
-    dd 0xd76d00c5, 0x02029348    ; 0202c: v_cvt_pk_bf16_f32 v197, v72, v73
-    dd 0xbf860005    ; 02034: s_set_vgpr_msb 5
-    dd 0xd76d00c6, 0x02031f8e    ; 02038: v_cvt_pk_bf16_f32 v198, v142 /*v398*/, v143 /*v399*/
-    dd 0xd76d00c7, 0x02032390    ; 02040: v_cvt_pk_bf16_f32 v199, v144 /*v400*/, v145 /*v401*/
-    dd 0xd76d00c8, 0x02032792    ; 02048: v_cvt_pk_bf16_f32 v200, v146 /*v402*/, v147 /*v403*/
-    dd 0xd76d00c9, 0x02032b94    ; 02050: v_cvt_pk_bf16_f32 v201, v148 /*v404*/, v149 /*v405*/
-    dd 0xbf860541    ; 02058: s_set_vgpr_msb 0x541
-    dd 0x7ee6037d    ; 0205c: v_mov_b32_e32 v115 /*v371*/, v125 /*v381*/
-    dd 0xbf864100    ; 02060: s_set_vgpr_msb 0x4100
-    dd 0xbfa0fc50    ; 02064: s_branch 64592
-    dd 0xbf860001    ; 02068: s_set_vgpr_msb 1
-    dd 0xd760001c, 0x02010900    ; 0206c: v_readlane_b32 s28, v0 /*v256*/, 4
-    dd 0xd760001d, 0x02010b00    ; 02074: v_readlane_b32 s29, v0 /*v256*/, 5
-    dd 0xd760001e, 0x02010d00    ; 0207c: v_readlane_b32 s30, v0 /*v256*/, 6
-    dd 0xd760001f, 0x02010f00    ; 02084: v_readlane_b32 s31, v0 /*v256*/, 7
-    dd 0xbf860100    ; 0208c: s_set_vgpr_msb 0x100
-    dd 0xbfa00005    ; 02090: s_branch 5
-    dd 0xbe870080    ; 02094: s_mov_b32 s7, 0
-    dd 0xbf860001    ; 02098: s_set_vgpr_msb 1
-    dd 0xd7600024, 0x02011300    ; 0209c: v_readlane_b32 s36, v0 /*v256*/, 9
-    dd 0xbf860100    ; 020a4: s_set_vgpr_msb 0x100
-    dd 0xbf860001    ; 020a8: s_set_vgpr_msb 1
-    dd 0xd7600022, 0x02010500    ; 020ac: v_readlane_b32 s34, v0 /*v256*/, 2
-    dd 0xd7600023, 0x02010700    ; 020b4: v_readlane_b32 s35, v0 /*v256*/, 3
-    dd 0xd7600021, 0x02010300    ; 020bc: v_readlane_b32 s33, v0 /*v256*/, 1
-    dd 0xd7600034, 0x02011100    ; 020c4: v_readlane_b32 s52, v0 /*v256*/, 8
-    dd 0x8b6a077e    ; 020cc: s_and_b32 vcc_lo, exec_lo, s7
-    dd 0xbf860100    ; 020d0: s_set_vgpr_msb 0x100
-    dd 0xbfa30059    ; 020d4: s_cbranch_vccz 89
-    dd 0xbe800080    ; 020d8: s_mov_b32 s0, 0
-    dd 0xd60b0002, 0x0541ff4f, 0x00000088    ; 020dc: v_mad_u32_u24 v2, v79, 0x88, v80
-    dd 0xbe810000    ; 020e8: s_mov_b32 s1, s0
-    dd 0xbe820000    ; 020ec: s_mov_b32 s2, s0
-    dd 0xbe830000    ; 020f0: s_mov_b32 s3, s0
-    dd 0xbe840000    ; 020f4: s_mov_b32 s4, s0
-    dd 0xbe850000    ; 020f8: s_mov_b32 s5, s0
-    dd 0xbe860000    ; 020fc: s_mov_b32 s6, s0
-    dd 0xbe870000    ; 02100: s_mov_b32 s7, s0
-    dd 0xbe880000    ; 02104: s_mov_b32 s8, s0
-    dd 0xbe890000    ; 02108: s_mov_b32 s9, s0
-    dd 0xbe8a0000    ; 0210c: s_mov_b32 s10, s0
-    dd 0xbe8b0000    ; 02110: s_mov_b32 s11, s0
-    dd 0xbe8c0000    ; 02114: s_mov_b32 s12, s0
-    dd 0xbe8d0000    ; 02118: s_mov_b32 s13, s0
-    dd 0xbe8e0000    ; 0211c: s_mov_b32 s14, s0
-    dd 0xbe8f0000    ; 02120: s_mov_b32 s15, s0
-    dd 0xbe900000    ; 02124: s_mov_b32 s16, s0
-    dd 0xbe910000    ; 02128: s_mov_b32 s17, s0
-    dd 0xbe920000    ; 0212c: s_mov_b32 s18, s0
-    dd 0xbe930000    ; 02130: s_mov_b32 s19, s0
-    dd 0xbe940000    ; 02134: s_mov_b32 s20, s0
-    dd 0xbe950000    ; 02138: s_mov_b32 s21, s0
-    dd 0xbe960000    ; 0213c: s_mov_b32 s22, s0
-    dd 0xbe970000    ; 02140: s_mov_b32 s23, s0
-    dd 0xbe980000    ; 02144: s_mov_b32 s24, s0
-    dd 0xbe990000    ; 02148: s_mov_b32 s25, s0
-    dd 0xbe9a0000    ; 0214c: s_mov_b32 s26, s0
-    dd 0xbe9b0000    ; 02150: s_mov_b32 s27, s0
-    dd 0xbe9c0000    ; 02154: s_mov_b32 s28, s0
-    dd 0xbe9d0000    ; 02158: s_mov_b32 s29, s0
-    dd 0xbe9e0000    ; 0215c: s_mov_b32 s30, s0
-    dd 0xbe9f0000    ; 02160: s_mov_b32 s31, s0
-    dd 0x7e7c3a1c    ; 02164: v_mov_b64_e32 v[62:63], s[28:29]
-    dd 0x7e803a1e    ; 02168: v_mov_b64_e32 v[64:65], s[30:31]
-    dd 0x7e783a1a    ; 0216c: v_mov_b64_e32 v[60:61], s[26:27]
-    dd 0x7e743a18    ; 02170: v_mov_b64_e32 v[58:59], s[24:25]
-    dd 0x7e703a16    ; 02174: v_mov_b64_e32 v[56:57], s[22:23]
-    dd 0x7e6c3a14    ; 02178: v_mov_b64_e32 v[54:55], s[20:21]
-    dd 0x7e683a12    ; 0217c: v_mov_b64_e32 v[52:53], s[18:19]
-    dd 0x7e643a10    ; 02180: v_mov_b64_e32 v[50:51], s[16:17]
-    dd 0x7e603a0e    ; 02184: v_mov_b64_e32 v[48:49], s[14:15]
-    dd 0x7e5c3a0c    ; 02188: v_mov_b64_e32 v[46:47], s[12:13]
-    dd 0x7e583a0a    ; 0218c: v_mov_b64_e32 v[44:45], s[10:11]
-    dd 0x7e543a08    ; 02190: v_mov_b64_e32 v[42:43], s[8:9]
-    dd 0x7e503a06    ; 02194: v_mov_b64_e32 v[40:41], s[6:7]
-    dd 0x7e4c3a04    ; 02198: v_mov_b64_e32 v[38:39], s[4:5]
-    dd 0x7e483a02    ; 0219c: v_mov_b64_e32 v[36:37], s[2:3]
-    dd 0x7e443a00    ; 021a0: v_mov_b64_e32 v[34:35], s[0:1]
-    dd 0xbf860040    ; 021a4: s_set_vgpr_msb 64
-    dd 0xd647007a, 0x02069d02    ; 021a8: v_add_lshl_u32 v122 /*v378*/, v2, v78, 1
-    dd 0xbf864000    ; 021b0: s_set_vgpr_msb 0x4000
-    dd 0x7e143b2a    ; 021b4: v_mov_b64_e32 v[10:11], v[42:43]
-    dd 0x7e103b28    ; 021b8: v_mov_b64_e32 v[8:9], v[40:41]
-    dd 0x7e0c3b26    ; 021bc: v_mov_b64_e32 v[6:7], v[38:39]
-    dd 0x7e083b24    ; 021c0: v_mov_b64_e32 v[4:5], v[36:37]
-    dd 0x7e043b22    ; 021c4: v_mov_b64_e32 v[2:3], v[34:35]
-    dd 0x7e183b2c    ; 021c8: v_mov_b64_e32 v[12:13], v[44:45]
-    dd 0x7e1c3b2e    ; 021cc: v_mov_b64_e32 v[14:15], v[46:47]
-    dd 0x7e203b30    ; 021d0: v_mov_b64_e32 v[16:17], v[48:49]
-    dd 0x7e243b32    ; 021d4: v_mov_b64_e32 v[18:19], v[50:51]
-    dd 0x7e283b34    ; 021d8: v_mov_b64_e32 v[20:21], v[52:53]
-    dd 0x7e2c3b36    ; 021dc: v_mov_b64_e32 v[22:23], v[54:55]
-    dd 0x7e303b38    ; 021e0: v_mov_b64_e32 v[24:25], v[56:57]
-    dd 0x7e343b3a    ; 021e4: v_mov_b64_e32 v[26:27], v[58:59]
-    dd 0x7e383b3c    ; 021e8: v_mov_b64_e32 v[28:29], v[60:61]
-    dd 0x7e3c3b3e    ; 021ec: v_mov_b64_e32 v[30:31], v[62:63]
-    dd 0x7e403b40    ; 021f0: v_mov_b64_e32 v[32:33], v[64:65]
-    dd 0xbf88ff83    ; 021f4: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf860041    ; 021f8: s_set_vgpr_msb 0x41
-    dd 0xca100179, 0x777c0178    ; 021fc: v_dual_mov_b32 v119 /*v375*/, v121 /*v377*/ :: v_dual_mov_b32 v124 /*v380*/, v120 /*v376*/
-    dd 0xca1000ff, 0x73720080, 0xff7fffff    ; 02204: v_dual_mov_b32 v115 /*v371*/, 0xff7fffff :: v_dual_mov_b32 v114 /*v370*/, 0
-    dd 0xd760000b, 0x02010100    ; 02210: v_readlane_b32 s11, v0 /*v256*/, 0
-    dd 0xd760001c, 0x02010900    ; 02218: v_readlane_b32 s28, v0 /*v256*/, 4
-    dd 0xd760001d, 0x02010b00    ; 02220: v_readlane_b32 s29, v0 /*v256*/, 5
-    dd 0xd760001e, 0x02010d00    ; 02228: v_readlane_b32 s30, v0 /*v256*/, 6
-    dd 0xd760001f, 0x02010f00    ; 02230: v_readlane_b32 s31, v0 /*v256*/, 7
-    dd 0xbf864100    ; 02238: s_set_vgpr_msb 0x4100
-    dd 0xbf0d800b    ; 0223c: s_bitcmp1_b32 s11, 0
-    dd 0xbf94ffff    ; 02240: s_barrier_wait 0xffff
-    dd 0x9801ff80, 0x00000900    ; 02244: s_cselect_b32 s1, 0, 0x900
-    dd 0xbe800080    ; 0224c: s_mov_b32 s0, 0
-    dd 0xcf412001, 0x004c0001, 0x43544d42    ; 02250: v_dual_add_nc_u32 v66, s1, v76 :: v_dual_bitop2_b32 v67, s1, v77 bitop3:0x54
-    dd 0xbf870111    ; 0225c: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
-    dd 0x388884ff, 0x00022000    ; 02260: v_or_b32_e32 v68, 0x22000, v66
-    dd 0x4a8686ff, 0x00022800    ; 02268: v_add_nc_u32_e32 v67, 0x22800, v67
-    dd 0x4a8a84ff, 0x00022200    ; 02270: v_add_nc_u32_e32 v69, 0x22200, v66
-    dd 0x388c84ff, 0x00022400    ; 02278: v_or_b32_e32 v70, 0x22400, v66
-    dd 0xbf88ff83    ; 02280: s_wait_alu depctr_vm_vsrc(0)
-    dd 0x4a8e84ff, 0x00022600    ; 02284: v_add_nc_u32_e32 v71, 0x22600, v66
-    dd 0xbf884f9f    ; 0228c: s_wait_alu depctr_va_vdst(4)
-    dd 0xdbfc0000, 0x4a000044    ; 02290: ds_load_b128 v[74:77], v68
-    dd 0xbf883f9f    ; 02298: s_wait_alu depctr_va_vdst(3)
-    dd 0xdbfc0000, 0xd2000043    ; 0229c: ds_load_b128 v[210:213], v67
-    dd 0xbf882f9f    ; 022a4: s_wait_alu depctr_va_vdst(2)
-    dd 0xdbfc0000, 0x4e000045    ; 022a8: ds_load_b128 v[78:81], v69
-    dd 0xbf880f83    ; 022b0: s_wait_alu depctr_va_vdst(0) depctr_vm_vsrc(0)
-    dd 0xdbfc0000, 0x42000046    ; 022b4: ds_load_b128 v[66:69], v70
-    dd 0xbf88ff83    ; 022bc: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xdbfc0000, 0x46000047    ; 022c0: ds_load_b128 v[70:73], v71
-    dd 0xbf860004    ; 022c8: s_set_vgpr_msb 4
-    dd 0xd6550096, 0x03fef424, 0x00011000    ; 022cc: v_add3_u32 v150, s36, v122 /*v378*/, 0x11000
-    dd 0xbf860400    ; 022d8: s_set_vgpr_msb 0x400
-    dd 0xbfc60003    ; 022dc: s_wait_dscnt 0x3
-    dd 0xd62a005a, 0x0753a7d2    ; 022e0: v_max3_num_f32 v90, v210, v211, v212
-    dd 0xbf881f9f    ; 022e8: s_wait_alu depctr_va_vdst(1)
-    dd 0xdbf00000, 0xca000096    ; 022ec: ds_load_tr16_b128 v[202:205], v150
-    dd 0xdbf00010, 0xc2000096    ; 022f4: ds_load_tr16_b128 v[194:197], v150 offset:16
-    dd 0xdbf00020, 0xba000096    ; 022fc: ds_load_tr16_b128 v[186:189], v150 offset:32
-    dd 0xdbf00030, 0xb2000096    ; 02304: ds_load_tr16_b128 v[178:181], v150 offset:48
-    dd 0xdbf01100, 0xce000096    ; 0230c: ds_load_tr16_b128 v[206:209], v150 offset:4352
-    dd 0xdbf01110, 0xc6000096    ; 02314: ds_load_tr16_b128 v[198:201], v150 offset:4368
-    dd 0xdbf01120, 0xbe000096    ; 0231c: ds_load_tr16_b128 v[190:193], v150 offset:4384
-    dd 0xdbf01130, 0xb6000096    ; 02324: ds_load_tr16_b128 v[182:185], v150 offset:4400
-    dd 0xdbf00040, 0xaa000096    ; 0232c: ds_load_tr16_b128 v[170:173], v150 offset:64
-    dd 0xdbf01140, 0xae000096    ; 02334: ds_load_tr16_b128 v[174:177], v150 offset:4416
-    dd 0xdbf00050, 0xa2000096    ; 0233c: ds_load_tr16_b128 v[162:165], v150 offset:80
-    dd 0xdbf01150, 0xa6000096    ; 02344: ds_load_tr16_b128 v[166:169], v150 offset:4432
-    dd 0xdbf00060, 0x9a000096    ; 0234c: ds_load_tr16_b128 v[154:157], v150 offset:96
-    dd 0xdbf01160, 0x9e000096    ; 02354: ds_load_tr16_b128 v[158:161], v150 offset:4448
-    dd 0xdbf00070, 0x52000096    ; 0235c: ds_load_tr16_b128 v[82:85], v150 offset:112
-    dd 0xdbf01170, 0x56000096    ; 02364: ds_load_tr16_b128 v[86:89], v150 offset:4464
-    dd 0x2dadab5a    ; 0236c: v_max_num_f32_e32 v214, v90, v213
-    dd 0xbf880f9f    ; 02370: s_wait_alu depctr_va_vdst(0)
-    dd 0xdbf02200, 0x5a000096    ; 02374: ds_load_tr16_b128 v[90:93], v150 offset:8704
-    dd 0xdbf03300, 0x5e000096    ; 0237c: ds_load_tr16_b128 v[94:97], v150 offset:13056
-    dd 0xdbf02210, 0x62000096    ; 02384: ds_load_tr16_b128 v[98:101], v150 offset:8720
-    dd 0xdbf03310, 0x66000096    ; 0238c: ds_load_tr16_b128 v[102:105], v150 offset:13072
-    dd 0xdbf02220, 0x6a000096    ; 02394: ds_load_tr16_b128 v[106:109], v150 offset:8736
-    dd 0xdbf03320, 0x6e000096    ; 0239c: ds_load_tr16_b128 v[110:113], v150 offset:13088
-    dd 0xdbf02230, 0x72000096    ; 023a4: ds_load_tr16_b128 v[114:117], v150 offset:8752
-    dd 0xdbf03330, 0x76000096    ; 023ac: ds_load_tr16_b128 v[118:121], v150 offset:13104
-    dd 0xdbf02240, 0x7a000096    ; 023b4: ds_load_tr16_b128 v[122:125], v150 offset:8768
-    dd 0xdbf03340, 0x7e000096    ; 023bc: ds_load_tr16_b128 v[126:129], v150 offset:13120
-    dd 0xdbf02250, 0x82000096    ; 023c4: ds_load_tr16_b128 v[130:133], v150 offset:8784
-    dd 0xdbf03350, 0x86000096    ; 023cc: ds_load_tr16_b128 v[134:137], v150 offset:13136
-    dd 0xdbf02260, 0x8a000096    ; 023d4: ds_load_tr16_b128 v[138:141], v150 offset:8800
-    dd 0xdbf03360, 0x8e000096    ; 023dc: ds_load_tr16_b128 v[142:145], v150 offset:13152
-    dd 0xdbf02270, 0x92000096    ; 023e4: ds_load_tr16_b128 v[146:149], v150 offset:8816
-    dd 0xbf88ff83    ; 023ec: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xdbf03370, 0x96000096    ; 023f0: ds_load_tr16_b128 v[150:153], v150 offset:13168
-    dd 0xbf860004    ; 023f8: s_set_vgpr_msb 4
-    dd 0x7c3ae7d6    ; 023fc: v_cmp_neq_f32_e32 vcc_lo, v214, v115 /*v371*/
-    dd 0xbf860400    ; 02400: s_set_vgpr_msb 0x400
-    dd 0xbfa300ec    ; 02404: s_cbranch_vccz 236
-    dd 0xbf860001    ; 02408: s_set_vgpr_msb 1
-    dd 0xc94bad73, 0xd7dbad7c    ; 0240c: v_dual_sub_f32 v215, v115 /*v371*/, v214 :: v_dual_sub_f32 v218, v124 /*v380*/, v214
-    dd 0xbe8100ff, 0xffff0000    ; 02414: s_mov_b32 s1, 0xffff0000
-    dd 0xbf860100    ; 0241c: s_set_vgpr_msb 0x100
-    dd 0xcf1521d2, 0x00d60001, 0xdb404bd2    ; 02420: v_dual_sub_f32 v210, v210, v214 :: v_dual_bitop2_b32 v219, s1, v75 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 0242c: s_mov_b32 s1, 0xffff0000
-    dd 0xbf8704d9    ; 02434: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_4) | instid1(SALU_CYCLE_1)
-    dd 0xcf452090, 0x004a0001, 0xd9404ad8    ; 02438: v_dual_lshlrev_b32 v216, 16, v74 :: v_dual_bitop2_b32 v217, s1, v74 bitop3:0x40
-    dd 0x7e944bd7    ; 02444: v_exp_f32_e32 v74, v215
-    dd 0x31bc9a90    ; 02448: v_lshlrev_b32_e32 v222, 16, v77
-    dd 0x7fae4bda    ; 0244c: v_exp_f32_e32 v215, v218
-    dd 0xbe8100ff, 0xffff0000    ; 02450: s_mov_b32 s1, 0xffff0000
-    dd 0xcf452090, 0x004b0001, 0xdd404cda    ; 02458: v_dual_lshlrev_b32 v218, 16, v75 :: v_dual_bitop2_b32 v221, s1, v76 bitop3:0x40
-    dd 0xc963add3, 0x4bdc9890    ; 02464: v_dual_sub_f32 v75, v211, v214 :: v_dual_lshlrev_b32 v220, 16, v76
-    dd 0x37be9aff, 0xffff0000    ; 0246c: v_and_b32_e32 v223, 0xffff0000, v77
-    dd 0xbe8100ff, 0xffff0000    ; 02474: s_mov_b32 s1, 0xffff0000
-    dd 0xbfc60022    ; 0247c: s_wait_dscnt 0x22
-    dd 0xcf452090, 0x004e0001, 0x4d404e4c    ; 02480: v_dual_lshlrev_b32 v76, 16, v78 :: v_dual_bitop2_b32 v77, s1, v78 bitop3:0x40
-    dd 0x7e9c4b4b    ; 0248c: v_exp_f32_e32 v78, v75
+    dd 0xbf864000    ; 01de4: s_set_vgpr_msb 0x4000
+    dd 0xbfc60020    ; 01de8: s_wait_dscnt 0x20
+    dd 0xcf452090, 0x00c60001, 0xc540c6c4    ; 01dec: v_dual_lshlrev_b32 v196, 16, v198 :: v_dual_bitop2_b32 v197, s1, v198 bitop3:0x40
+    dd 0x7f8c4b47    ; 01df8: v_exp_f32_e32 v198, v71
+    dd 0xbe8100ff, 0xffff0000    ; 01dfc: s_mov_b32 s1, 0xffff0000
+    dd 0xbf860041    ; 01e04: s_set_vgpr_msb 0x41
+    dd 0xcf452090, 0x00cb0001, 0x8140cb80    ; 01e08: v_dual_lshlrev_b32 v128 /*v384*/, 16, v203 :: v_dual_bitop2_b32 v129 /*v385*/, s1, v203 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 01e14: s_mov_b32 s1, 0xffff0000
+    dd 0xbf8704a9    ; 01e1c: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    dd 0xcf452090, 0x00cf0001, 0x8740cf86    ; 01e20: v_dual_lshlrev_b32 v134 /*v390*/, 16, v207 :: v_dual_bitop2_b32 v135 /*v391*/, s1, v207 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 01e2c: s_mov_b32 s1, 0xffff0000
+    dd 0xcf452090, 0x00c70001, 0x9140c790    ; 01e34: v_dual_lshlrev_b32 v144 /*v400*/, 16, v199 :: v_dual_bitop2_b32 v145 /*v401*/, s1, v199 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 01e40: s_mov_b32 s1, 0xffff0000
+    dd 0xbf8704a9    ; 01e48: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    dd 0xcf452090, 0x00c80001, 0x9340c892    ; 01e4c: v_dual_lshlrev_b32 v146 /*v402*/, 16, v200 :: v_dual_bitop2_b32 v147 /*v403*/, s1, v200 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 01e58: s_mov_b32 s1, 0xffff0000
+    dd 0xcf452090, 0x00c90001, 0x9540c994    ; 01e60: v_dual_lshlrev_b32 v148 /*v404*/, 16, v201 :: v_dual_bitop2_b32 v149 /*v405*/, s1, v201 bitop3:0x40
+    dd 0x7ee64b7c    ; 01e6c: v_exp_f32_e32 v115 /*v371*/, v124 /*v380*/
+    dd 0xbf864100    ; 01e70: s_set_vgpr_msb 0x4100
+    dd 0xcc284020, 0x0a028d20    ; 01e74: v_pk_mul_f32 v[32:33], v[32:33], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28401e, 0x0a028d1e    ; 01e7c: v_pk_mul_f32 v[30:31], v[30:31], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28401c, 0x0a028d1c    ; 01e84: v_pk_mul_f32 v[28:29], v[28:29], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28401a, 0x0a028d1a    ; 01e8c: v_pk_mul_f32 v[26:27], v[26:27], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284018, 0x0a028d18    ; 01e94: v_pk_mul_f32 v[24:25], v[24:25], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284016, 0x0a028d16    ; 01e9c: v_pk_mul_f32 v[22:23], v[22:23], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284014, 0x0a028d14    ; 01ea4: v_pk_mul_f32 v[20:21], v[20:21], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284012, 0x0a028d12    ; 01eac: v_pk_mul_f32 v[18:19], v[18:19], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284010, 0x0a028d10    ; 01eb4: v_pk_mul_f32 v[16:17], v[16:17], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28400e, 0x0a028d0e    ; 01ebc: v_pk_mul_f32 v[14:15], v[14:15], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28400c, 0x0a028d0c    ; 01ec4: v_pk_mul_f32 v[12:13], v[12:13], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28400a, 0x0a028d0a    ; 01ecc: v_pk_mul_f32 v[10:11], v[10:11], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284008, 0x0a028d08    ; 01ed4: v_pk_mul_f32 v[8:9], v[8:9], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284006, 0x0a028d06    ; 01edc: v_pk_mul_f32 v[6:7], v[6:7], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284004, 0x0a028d04    ; 01ee4: v_pk_mul_f32 v[4:5], v[4:5], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284002, 0x0a028d02    ; 01eec: v_pk_mul_f32 v[2:3], v[2:3], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284040, 0x0a028d40    ; 01ef4: v_pk_mul_f32 v[64:65], v[64:65], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28403e, 0x0a028d3e    ; 01efc: v_pk_mul_f32 v[62:63], v[62:63], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28403c, 0x0a028d3c    ; 01f04: v_pk_mul_f32 v[60:61], v[60:61], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28403a, 0x0a028d3a    ; 01f0c: v_pk_mul_f32 v[58:59], v[58:59], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284038, 0x0a028d38    ; 01f14: v_pk_mul_f32 v[56:57], v[56:57], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284036, 0x0a028d36    ; 01f1c: v_pk_mul_f32 v[54:55], v[54:55], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284034, 0x0a028d34    ; 01f24: v_pk_mul_f32 v[52:53], v[52:53], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284032, 0x0a028d32    ; 01f2c: v_pk_mul_f32 v[50:51], v[50:51], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284030, 0x0a028d30    ; 01f34: v_pk_mul_f32 v[48:49], v[48:49], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28402e, 0x0a028d2e    ; 01f3c: v_pk_mul_f32 v[46:47], v[46:47], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28402c, 0x0a028d2c    ; 01f44: v_pk_mul_f32 v[44:45], v[44:45], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc28402a, 0x0a028d2a    ; 01f4c: v_pk_mul_f32 v[42:43], v[42:43], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284028, 0x0a028d28    ; 01f54: v_pk_mul_f32 v[40:41], v[40:41], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284026, 0x0a028d26    ; 01f5c: v_pk_mul_f32 v[38:39], v[38:39], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284024, 0x0a028d24    ; 01f64: v_pk_mul_f32 v[36:37], v[36:37], v[70:71] op_sel_hi:[1,0]
+    dd 0xcc284022, 0x0a028d22    ; 01f6c: v_pk_mul_f32 v[34:35], v[34:35], v[70:71] op_sel_hi:[1,0]
+    dd 0xbf860041    ; 01f74: s_set_vgpr_msb 0x41
+    dd 0x10e48d72    ; 01f78: v_mul_f32_e32 v114 /*v370*/, v114 /*v370*/, v70
+    dd 0xbf864104    ; 01f7c: s_set_vgpr_msb 0x4104
+    dd 0xcc284046, 0x1202fdca    ; 01f80: v_pk_mul_f32 v[70:71], v[202:203], v[126:127] /*v[382:383]*/ op_sel_hi:[0,1]
+    dd 0xcc2840c8, 0x120301ca    ; 01f88: v_pk_mul_f32 v[200:201], v[202:203], v[128:129] /*v[384:385]*/ op_sel_hi:[0,1]
+    dd 0xbf860444    ; 01f90: s_set_vgpr_msb 0x444
+    dd 0xcc28407e, 0x120305ca    ; 01f94: v_pk_mul_f32 v[126:127] /*v[382:383]*/, v[202:203], v[130:131] /*v[386:387]*/ op_sel_hi:[0,1]
+    dd 0xcc284080, 0x120309ca    ; 01f9c: v_pk_mul_f32 v[128:129] /*v[384:385]*/, v[202:203], v[132:133] /*v[388:389]*/ op_sel_hi:[0,1]
+    dd 0xbf864440    ; 01fa4: s_set_vgpr_msb 0x4440
+    dd 0xcc284082, 0x120399ce    ; 01fa8: v_pk_mul_f32 v[130:131] /*v[386:387]*/, v[206:207], v[204:205] op_sel_hi:[0,1]
+    dd 0xbf864044    ; 01fb0: s_set_vgpr_msb 0x4044
+    dd 0xcc284084, 0x12030dce    ; 01fb4: v_pk_mul_f32 v[132:133] /*v[388:389]*/, v[206:207], v[134:135] /*v[390:391]*/ op_sel_hi:[0,1]
+    dd 0xcc284086, 0x120311ce    ; 01fbc: v_pk_mul_f32 v[134:135] /*v[390:391]*/, v[206:207], v[136:137] /*v[392:393]*/ op_sel_hi:[0,1]
+    dd 0xcc284088, 0x120315ce    ; 01fc4: v_pk_mul_f32 v[136:137] /*v[392:393]*/, v[206:207], v[138:139] /*v[394:395]*/ op_sel_hi:[0,1]
+    dd 0xbf864440    ; 01fcc: s_set_vgpr_msb 0x4440
+    dd 0xcc28408a, 0x1203a148    ; 01fd0: v_pk_mul_f32 v[138:139] /*v[394:395]*/, v[72:73], v[208:209] op_sel_hi:[0,1]
+    dd 0xbf864044    ; 01fd8: s_set_vgpr_msb 0x4044
+    dd 0xcc28408c, 0x12031948    ; 01fdc: v_pk_mul_f32 v[140:141] /*v[396:397]*/, v[72:73], v[140:141] /*v[396:397]*/ op_sel_hi:[0,1]
+    dd 0xbf864440    ; 01fe4: s_set_vgpr_msb 0x4440
+    dd 0xcc284096, 0x12038548    ; 01fe8: v_pk_mul_f32 v[150:151] /*v[406:407]*/, v[72:73], v[194:195] op_sel_hi:[0,1]
+    dd 0xbf864004    ; 01ff0: s_set_vgpr_msb 0x4004
+    dd 0xcc284048, 0x12031d48    ; 01ff4: v_pk_mul_f32 v[72:73], v[72:73], v[142:143] /*v[398:399]*/ op_sel_hi:[0,1]
+    dd 0xbf860440    ; 01ffc: s_set_vgpr_msb 0x440
+    dd 0xcc28408e, 0x120389c6    ; 02000: v_pk_mul_f32 v[142:143] /*v[398:399]*/, v[198:199], v[196:197] op_sel_hi:[0,1]
+    dd 0xbf864044    ; 02008: s_set_vgpr_msb 0x4044
+    dd 0xcc284090, 0x120321c6    ; 0200c: v_pk_mul_f32 v[144:145] /*v[400:401]*/, v[198:199], v[144:145] /*v[400:401]*/ op_sel_hi:[0,1]
+    dd 0xcc284092, 0x120325c6    ; 02014: v_pk_mul_f32 v[146:147] /*v[402:403]*/, v[198:199], v[146:147] /*v[402:403]*/ op_sel_hi:[0,1]
+    dd 0xcc284094, 0x120329c6    ; 0201c: v_pk_mul_f32 v[148:149] /*v[404:405]*/, v[198:199], v[148:149] /*v[404:405]*/ op_sel_hi:[0,1]
+    dd 0xbf864445    ; 02024: s_set_vgpr_msb 0x4445
+    dd 0x10eee777    ; 02028: v_mul_f32_e32 v119 /*v375*/, v119 /*v375*/, v115 /*v371*/
+    dd 0xbf864500    ; 0202c: s_set_vgpr_msb 0x4500
+    dd 0xd76d00ca, 0x02028f46    ; 02030: v_cvt_pk_bf16_f32 v202, v70, v71
+    dd 0xd76d00cb, 0x020393c8    ; 02038: v_cvt_pk_bf16_f32 v203, v200, v201
+    dd 0xbf860005    ; 02040: s_set_vgpr_msb 5
+    dd 0xd76d00cc, 0x0202ff7e    ; 02044: v_cvt_pk_bf16_f32 v204, v126 /*v382*/, v127 /*v383*/
+    dd 0xd76d00cd, 0x02030380    ; 0204c: v_cvt_pk_bf16_f32 v205, v128 /*v384*/, v129 /*v385*/
+    dd 0xd76d00ce, 0x02030782    ; 02054: v_cvt_pk_bf16_f32 v206, v130 /*v386*/, v131 /*v387*/
+    dd 0xd76d00cf, 0x02030b84    ; 0205c: v_cvt_pk_bf16_f32 v207, v132 /*v388*/, v133 /*v389*/
+    dd 0xd76d00d0, 0x02030f86    ; 02064: v_cvt_pk_bf16_f32 v208, v134 /*v390*/, v135 /*v391*/
+    dd 0xd76d00d1, 0x02031388    ; 0206c: v_cvt_pk_bf16_f32 v209, v136 /*v392*/, v137 /*v393*/
+    dd 0xd76d00c2, 0x0203178a    ; 02074: v_cvt_pk_bf16_f32 v194, v138 /*v394*/, v139 /*v395*/
+    dd 0xd76d00c3, 0x02031b8c    ; 0207c: v_cvt_pk_bf16_f32 v195, v140 /*v396*/, v141 /*v397*/
+    dd 0xd76d00c4, 0x02032f96    ; 02084: v_cvt_pk_bf16_f32 v196, v150 /*v406*/, v151 /*v407*/
+    dd 0xbf860500    ; 0208c: s_set_vgpr_msb 0x500
+    dd 0xd76d00c5, 0x02029348    ; 02090: v_cvt_pk_bf16_f32 v197, v72, v73
+    dd 0xbf860005    ; 02098: s_set_vgpr_msb 5
+    dd 0xd76d00c6, 0x02031f8e    ; 0209c: v_cvt_pk_bf16_f32 v198, v142 /*v398*/, v143 /*v399*/
+    dd 0xd76d00c7, 0x02032390    ; 020a4: v_cvt_pk_bf16_f32 v199, v144 /*v400*/, v145 /*v401*/
+    dd 0xd76d00c8, 0x02032792    ; 020ac: v_cvt_pk_bf16_f32 v200, v146 /*v402*/, v147 /*v403*/
+    dd 0xd76d00c9, 0x02032b94    ; 020b4: v_cvt_pk_bf16_f32 v201, v148 /*v404*/, v149 /*v405*/
+    dd 0xbf860541    ; 020bc: s_set_vgpr_msb 0x541
+    dd 0x7ee6037d    ; 020c0: v_mov_b32_e32 v115 /*v371*/, v125 /*v381*/
+    dd 0xbf864100    ; 020c4: s_set_vgpr_msb 0x4100
+    dd 0xbfa0fc48    ; 020c8: s_branch 64584
+    dd 0xbf860001    ; 020cc: s_set_vgpr_msb 1
+    dd 0xd760001c, 0x02010900    ; 020d0: v_readlane_b32 s28, v0 /*v256*/, 4
+    dd 0xd760001d, 0x02010b00    ; 020d8: v_readlane_b32 s29, v0 /*v256*/, 5
+    dd 0xd760001e, 0x02010d00    ; 020e0: v_readlane_b32 s30, v0 /*v256*/, 6
+    dd 0xd760001f, 0x02010f00    ; 020e8: v_readlane_b32 s31, v0 /*v256*/, 7
+    dd 0xbf860100    ; 020f0: s_set_vgpr_msb 0x100
+    dd 0xbfa00005    ; 020f4: s_branch 5
+    dd 0xbe870080    ; 020f8: s_mov_b32 s7, 0
+    dd 0xbf860001    ; 020fc: s_set_vgpr_msb 1
+    dd 0xd7600024, 0x02011300    ; 02100: v_readlane_b32 s36, v0 /*v256*/, 9
+    dd 0xbf860100    ; 02108: s_set_vgpr_msb 0x100
+    dd 0xbf860001    ; 0210c: s_set_vgpr_msb 1
+    dd 0xd7600022, 0x02010500    ; 02110: v_readlane_b32 s34, v0 /*v256*/, 2
+    dd 0xd7600023, 0x02010700    ; 02118: v_readlane_b32 s35, v0 /*v256*/, 3
+    dd 0xd7600021, 0x02010300    ; 02120: v_readlane_b32 s33, v0 /*v256*/, 1
+    dd 0xd7600034, 0x02011100    ; 02128: v_readlane_b32 s52, v0 /*v256*/, 8
+    dd 0x8b6a077e    ; 02130: s_and_b32 vcc_lo, exec_lo, s7
+    dd 0xbf860100    ; 02134: s_set_vgpr_msb 0x100
+    dd 0xbfa30059    ; 02138: s_cbranch_vccz 89
+    dd 0xbe800080    ; 0213c: s_mov_b32 s0, 0
+    dd 0xd60b0002, 0x0541ff4f, 0x00000088    ; 02140: v_mad_u32_u24 v2, v79, 0x88, v80
+    dd 0xbe810000    ; 0214c: s_mov_b32 s1, s0
+    dd 0xbe820000    ; 02150: s_mov_b32 s2, s0
+    dd 0xbe830000    ; 02154: s_mov_b32 s3, s0
+    dd 0xbe840000    ; 02158: s_mov_b32 s4, s0
+    dd 0xbe850000    ; 0215c: s_mov_b32 s5, s0
+    dd 0xbe860000    ; 02160: s_mov_b32 s6, s0
+    dd 0xbe870000    ; 02164: s_mov_b32 s7, s0
+    dd 0xbe880000    ; 02168: s_mov_b32 s8, s0
+    dd 0xbe890000    ; 0216c: s_mov_b32 s9, s0
+    dd 0xbe8a0000    ; 02170: s_mov_b32 s10, s0
+    dd 0xbe8b0000    ; 02174: s_mov_b32 s11, s0
+    dd 0xbe8c0000    ; 02178: s_mov_b32 s12, s0
+    dd 0xbe8d0000    ; 0217c: s_mov_b32 s13, s0
+    dd 0xbe8e0000    ; 02180: s_mov_b32 s14, s0
+    dd 0xbe8f0000    ; 02184: s_mov_b32 s15, s0
+    dd 0xbe900000    ; 02188: s_mov_b32 s16, s0
+    dd 0xbe910000    ; 0218c: s_mov_b32 s17, s0
+    dd 0xbe920000    ; 02190: s_mov_b32 s18, s0
+    dd 0xbe930000    ; 02194: s_mov_b32 s19, s0
+    dd 0xbe940000    ; 02198: s_mov_b32 s20, s0
+    dd 0xbe950000    ; 0219c: s_mov_b32 s21, s0
+    dd 0xbe960000    ; 021a0: s_mov_b32 s22, s0
+    dd 0xbe970000    ; 021a4: s_mov_b32 s23, s0
+    dd 0xbe980000    ; 021a8: s_mov_b32 s24, s0
+    dd 0xbe990000    ; 021ac: s_mov_b32 s25, s0
+    dd 0xbe9a0000    ; 021b0: s_mov_b32 s26, s0
+    dd 0xbe9b0000    ; 021b4: s_mov_b32 s27, s0
+    dd 0xbe9c0000    ; 021b8: s_mov_b32 s28, s0
+    dd 0xbe9d0000    ; 021bc: s_mov_b32 s29, s0
+    dd 0xbe9e0000    ; 021c0: s_mov_b32 s30, s0
+    dd 0xbe9f0000    ; 021c4: s_mov_b32 s31, s0
+    dd 0x7e7c3a1c    ; 021c8: v_mov_b64_e32 v[62:63], s[28:29]
+    dd 0x7e803a1e    ; 021cc: v_mov_b64_e32 v[64:65], s[30:31]
+    dd 0x7e783a1a    ; 021d0: v_mov_b64_e32 v[60:61], s[26:27]
+    dd 0x7e743a18    ; 021d4: v_mov_b64_e32 v[58:59], s[24:25]
+    dd 0x7e703a16    ; 021d8: v_mov_b64_e32 v[56:57], s[22:23]
+    dd 0x7e6c3a14    ; 021dc: v_mov_b64_e32 v[54:55], s[20:21]
+    dd 0x7e683a12    ; 021e0: v_mov_b64_e32 v[52:53], s[18:19]
+    dd 0x7e643a10    ; 021e4: v_mov_b64_e32 v[50:51], s[16:17]
+    dd 0x7e603a0e    ; 021e8: v_mov_b64_e32 v[48:49], s[14:15]
+    dd 0x7e5c3a0c    ; 021ec: v_mov_b64_e32 v[46:47], s[12:13]
+    dd 0x7e583a0a    ; 021f0: v_mov_b64_e32 v[44:45], s[10:11]
+    dd 0x7e543a08    ; 021f4: v_mov_b64_e32 v[42:43], s[8:9]
+    dd 0x7e503a06    ; 021f8: v_mov_b64_e32 v[40:41], s[6:7]
+    dd 0x7e4c3a04    ; 021fc: v_mov_b64_e32 v[38:39], s[4:5]
+    dd 0x7e483a02    ; 02200: v_mov_b64_e32 v[36:37], s[2:3]
+    dd 0x7e443a00    ; 02204: v_mov_b64_e32 v[34:35], s[0:1]
+    dd 0xbf860040    ; 02208: s_set_vgpr_msb 64
+    dd 0xd647007a, 0x02069d02    ; 0220c: v_add_lshl_u32 v122 /*v378*/, v2, v78, 1
+    dd 0xbf864000    ; 02214: s_set_vgpr_msb 0x4000
+    dd 0x7e143b2a    ; 02218: v_mov_b64_e32 v[10:11], v[42:43]
+    dd 0x7e103b28    ; 0221c: v_mov_b64_e32 v[8:9], v[40:41]
+    dd 0x7e0c3b26    ; 02220: v_mov_b64_e32 v[6:7], v[38:39]
+    dd 0x7e083b24    ; 02224: v_mov_b64_e32 v[4:5], v[36:37]
+    dd 0x7e043b22    ; 02228: v_mov_b64_e32 v[2:3], v[34:35]
+    dd 0x7e183b2c    ; 0222c: v_mov_b64_e32 v[12:13], v[44:45]
+    dd 0x7e1c3b2e    ; 02230: v_mov_b64_e32 v[14:15], v[46:47]
+    dd 0x7e203b30    ; 02234: v_mov_b64_e32 v[16:17], v[48:49]
+    dd 0x7e243b32    ; 02238: v_mov_b64_e32 v[18:19], v[50:51]
+    dd 0x7e283b34    ; 0223c: v_mov_b64_e32 v[20:21], v[52:53]
+    dd 0x7e2c3b36    ; 02240: v_mov_b64_e32 v[22:23], v[54:55]
+    dd 0x7e303b38    ; 02244: v_mov_b64_e32 v[24:25], v[56:57]
+    dd 0x7e343b3a    ; 02248: v_mov_b64_e32 v[26:27], v[58:59]
+    dd 0x7e383b3c    ; 0224c: v_mov_b64_e32 v[28:29], v[60:61]
+    dd 0x7e3c3b3e    ; 02250: v_mov_b64_e32 v[30:31], v[62:63]
+    dd 0x7e403b40    ; 02254: v_mov_b64_e32 v[32:33], v[64:65]
+    dd 0xbf88ff83    ; 02258: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf860041    ; 0225c: s_set_vgpr_msb 0x41
+    dd 0xca100179, 0x777c0178    ; 02260: v_dual_mov_b32 v119 /*v375*/, v121 /*v377*/ :: v_dual_mov_b32 v124 /*v380*/, v120 /*v376*/
+    dd 0xca1000ff, 0x73720080, 0xff7fffff    ; 02268: v_dual_mov_b32 v115 /*v371*/, 0xff7fffff :: v_dual_mov_b32 v114 /*v370*/, 0
+    dd 0xd760000b, 0x02010100    ; 02274: v_readlane_b32 s11, v0 /*v256*/, 0
+    dd 0xd760001c, 0x02010900    ; 0227c: v_readlane_b32 s28, v0 /*v256*/, 4
+    dd 0xd760001d, 0x02010b00    ; 02284: v_readlane_b32 s29, v0 /*v256*/, 5
+    dd 0xd760001e, 0x02010d00    ; 0228c: v_readlane_b32 s30, v0 /*v256*/, 6
+    dd 0xd760001f, 0x02010f00    ; 02294: v_readlane_b32 s31, v0 /*v256*/, 7
+    dd 0xbf864100    ; 0229c: s_set_vgpr_msb 0x4100
+    dd 0xbf0d800b    ; 022a0: s_bitcmp1_b32 s11, 0
+    dd 0xbf94ffff    ; 022a4: s_barrier_wait 0xffff
+    dd 0x9801ff80, 0x00000900    ; 022a8: s_cselect_b32 s1, 0, 0x900
+    dd 0xbe800080    ; 022b0: s_mov_b32 s0, 0
+    dd 0xcf412001, 0x004c0001, 0x43544d42    ; 022b4: v_dual_add_nc_u32 v66, s1, v76 :: v_dual_bitop2_b32 v67, s1, v77 bitop3:0x54
+    dd 0xbf870111    ; 022c0: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
+    dd 0x388884ff, 0x00022000    ; 022c4: v_or_b32_e32 v68, 0x22000, v66
+    dd 0x4a8686ff, 0x00022800    ; 022cc: v_add_nc_u32_e32 v67, 0x22800, v67
+    dd 0x4a8a84ff, 0x00022200    ; 022d4: v_add_nc_u32_e32 v69, 0x22200, v66
+    dd 0x388c84ff, 0x00022400    ; 022dc: v_or_b32_e32 v70, 0x22400, v66
+    dd 0xbf88ff83    ; 022e4: s_wait_alu depctr_vm_vsrc(0)
+    dd 0x4a8e84ff, 0x00022600    ; 022e8: v_add_nc_u32_e32 v71, 0x22600, v66
+    dd 0xbf884f9f    ; 022f0: s_wait_alu depctr_va_vdst(4)
+    dd 0xdbfc0000, 0x4a000044    ; 022f4: ds_load_b128 v[74:77], v68
+    dd 0xbf883f9f    ; 022fc: s_wait_alu depctr_va_vdst(3)
+    dd 0xdbfc0000, 0xd2000043    ; 02300: ds_load_b128 v[210:213], v67
+    dd 0xbf882f9f    ; 02308: s_wait_alu depctr_va_vdst(2)
+    dd 0xdbfc0000, 0x4e000045    ; 0230c: ds_load_b128 v[78:81], v69
+    dd 0xbf880f83    ; 02314: s_wait_alu depctr_va_vdst(0) depctr_vm_vsrc(0)
+    dd 0xdbfc0000, 0x42000046    ; 02318: ds_load_b128 v[66:69], v70
+    dd 0xbf88ff83    ; 02320: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xdbfc0000, 0x46000047    ; 02324: ds_load_b128 v[70:73], v71
+    dd 0xbf860004    ; 0232c: s_set_vgpr_msb 4
+    dd 0xd6550096, 0x03fef424, 0x00011000    ; 02330: v_add3_u32 v150, s36, v122 /*v378*/, 0x11000
+    dd 0xbf860400    ; 0233c: s_set_vgpr_msb 0x400
+    dd 0xbfc60003    ; 02340: s_wait_dscnt 0x3
+    dd 0xd62a005a, 0x0753a7d2    ; 02344: v_max3_num_f32 v90, v210, v211, v212
+    dd 0xbf881f9f    ; 0234c: s_wait_alu depctr_va_vdst(1)
+    dd 0xdbf00000, 0xca000096    ; 02350: ds_load_tr16_b128 v[202:205], v150
+    dd 0xdbf00010, 0xc2000096    ; 02358: ds_load_tr16_b128 v[194:197], v150 offset:16
+    dd 0xdbf00020, 0xba000096    ; 02360: ds_load_tr16_b128 v[186:189], v150 offset:32
+    dd 0xdbf00030, 0xb2000096    ; 02368: ds_load_tr16_b128 v[178:181], v150 offset:48
+    dd 0xdbf01100, 0xce000096    ; 02370: ds_load_tr16_b128 v[206:209], v150 offset:4352
+    dd 0xdbf01110, 0xc6000096    ; 02378: ds_load_tr16_b128 v[198:201], v150 offset:4368
+    dd 0xdbf01120, 0xbe000096    ; 02380: ds_load_tr16_b128 v[190:193], v150 offset:4384
+    dd 0xdbf01130, 0xb6000096    ; 02388: ds_load_tr16_b128 v[182:185], v150 offset:4400
+    dd 0xdbf00040, 0xaa000096    ; 02390: ds_load_tr16_b128 v[170:173], v150 offset:64
+    dd 0xdbf01140, 0xae000096    ; 02398: ds_load_tr16_b128 v[174:177], v150 offset:4416
+    dd 0xdbf00050, 0xa2000096    ; 023a0: ds_load_tr16_b128 v[162:165], v150 offset:80
+    dd 0xdbf01150, 0xa6000096    ; 023a8: ds_load_tr16_b128 v[166:169], v150 offset:4432
+    dd 0xdbf00060, 0x9a000096    ; 023b0: ds_load_tr16_b128 v[154:157], v150 offset:96
+    dd 0xdbf01160, 0x9e000096    ; 023b8: ds_load_tr16_b128 v[158:161], v150 offset:4448
+    dd 0xdbf00070, 0x52000096    ; 023c0: ds_load_tr16_b128 v[82:85], v150 offset:112
+    dd 0xdbf01170, 0x56000096    ; 023c8: ds_load_tr16_b128 v[86:89], v150 offset:4464
+    dd 0x2dadab5a    ; 023d0: v_max_num_f32_e32 v214, v90, v213
+    dd 0xbf880f9f    ; 023d4: s_wait_alu depctr_va_vdst(0)
+    dd 0xdbf02200, 0x5a000096    ; 023d8: ds_load_tr16_b128 v[90:93], v150 offset:8704
+    dd 0xdbf03300, 0x5e000096    ; 023e0: ds_load_tr16_b128 v[94:97], v150 offset:13056
+    dd 0xdbf02210, 0x62000096    ; 023e8: ds_load_tr16_b128 v[98:101], v150 offset:8720
+    dd 0xdbf03310, 0x66000096    ; 023f0: ds_load_tr16_b128 v[102:105], v150 offset:13072
+    dd 0xdbf02220, 0x6a000096    ; 023f8: ds_load_tr16_b128 v[106:109], v150 offset:8736
+    dd 0xdbf03320, 0x6e000096    ; 02400: ds_load_tr16_b128 v[110:113], v150 offset:13088
+    dd 0xdbf02230, 0x72000096    ; 02408: ds_load_tr16_b128 v[114:117], v150 offset:8752
+    dd 0xdbf03330, 0x76000096    ; 02410: ds_load_tr16_b128 v[118:121], v150 offset:13104
+    dd 0xdbf02240, 0x7a000096    ; 02418: ds_load_tr16_b128 v[122:125], v150 offset:8768
+    dd 0xdbf03340, 0x7e000096    ; 02420: ds_load_tr16_b128 v[126:129], v150 offset:13120
+    dd 0xdbf02250, 0x82000096    ; 02428: ds_load_tr16_b128 v[130:133], v150 offset:8784
+    dd 0xdbf03350, 0x86000096    ; 02430: ds_load_tr16_b128 v[134:137], v150 offset:13136
+    dd 0xdbf02260, 0x8a000096    ; 02438: ds_load_tr16_b128 v[138:141], v150 offset:8800
+    dd 0xdbf03360, 0x8e000096    ; 02440: ds_load_tr16_b128 v[142:145], v150 offset:13152
+    dd 0xdbf02270, 0x92000096    ; 02448: ds_load_tr16_b128 v[146:149], v150 offset:8816
+    dd 0xbf88ff83    ; 02450: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xdbf03370, 0x96000096    ; 02454: ds_load_tr16_b128 v[150:153], v150 offset:13168
+    dd 0xbf860004    ; 0245c: s_set_vgpr_msb 4
+    dd 0x7c3ae7d6    ; 02460: v_cmp_neq_f32_e32 vcc_lo, v214, v115 /*v371*/
+    dd 0xbf860400    ; 02464: s_set_vgpr_msb 0x400
+    dd 0xbfa300ec    ; 02468: s_cbranch_vccz 236
+    dd 0xbf860001    ; 0246c: s_set_vgpr_msb 1
+    dd 0xc94bad73, 0xd7dbad7c    ; 02470: v_dual_sub_f32 v215, v115 /*v371*/, v214 :: v_dual_sub_f32 v218, v124 /*v380*/, v214
+    dd 0xbe8100ff, 0xffff0000    ; 02478: s_mov_b32 s1, 0xffff0000
+    dd 0xbf860100    ; 02480: s_set_vgpr_msb 0x100
+    dd 0xcf1521d2, 0x00d60001, 0xdb404bd2    ; 02484: v_dual_sub_f32 v210, v210, v214 :: v_dual_bitop2_b32 v219, s1, v75 bitop3:0x40
     dd 0xbe8100ff, 0xffff0000    ; 02490: s_mov_b32 s1, 0xffff0000
-    dd 0xbfc60021    ; 02498: s_wait_dscnt 0x21
-    dd 0xcf1521d4, 0x00d60001, 0xe740434b    ; 0249c: v_dual_sub_f32 v75, v212, v214 :: v_dual_bitop2_b32 v231, s1, v67 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 024a8: s_mov_b32 s1, 0xffff0000
-    dd 0xbf8704c9    ; 024b0: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_3) | instid1(SALU_CYCLE_1)
-    dd 0xcf452090, 0x00430001, 0xe94044e6    ; 024b4: v_dual_lshlrev_b32 v230, 16, v67 :: v_dual_bitop2_b32 v233, s1, v68 bitop3:0x40
-    dd 0xc963add5, 0x43ea8a90    ; 024c0: v_dual_sub_f32 v67, v213, v214 :: v_dual_lshlrev_b32 v234, 16, v69
-    dd 0x7fa44bd2    ; 024c8: v_exp_f32_e32 v210, v210
-    dd 0xbe8100ff, 0xffff0000    ; 024cc: s_mov_b32 s1, 0xffff0000
-    dd 0xcf452090, 0x00500001, 0xe34050e2    ; 024d4: v_dual_lshlrev_b32 v226, 16, v80 :: v_dual_bitop2_b32 v227, s1, v80 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 024e0: s_mov_b32 s1, 0xffff0000
-    dd 0xbf8704a9    ; 024e8: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    dd 0xcf452090, 0x00510001, 0xe54051e4    ; 024ec: v_dual_lshlrev_b32 v228, 16, v81 :: v_dual_bitop2_b32 v229, s1, v81 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 024f8: s_mov_b32 s1, 0xffff0000
-    dd 0xcf452090, 0x00420001, 0x51404250    ; 02500: v_dual_lshlrev_b32 v80, 16, v66 :: v_dual_bitop2_b32 v81, s1, v66 bitop3:0x40
-    dd 0x7e844b4b    ; 0250c: v_exp_f32_e32 v66, v75
-    dd 0xbe8100ff, 0xffff0000    ; 02510: s_mov_b32 s1, 0xffff0000
-    dd 0xbf870009    ; 02518: s_delay_alu instid0(SALU_CYCLE_1)
-    dd 0xcf452090, 0x00440001, 0xeb4045e8    ; 0251c: v_dual_lshlrev_b32 v232, 16, v68 :: v_dual_bitop2_b32 v235, s1, v69 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 02528: s_mov_b32 s1, 0xffff0000
-    dd 0xbfc60020    ; 02530: s_wait_dscnt 0x20
-    dd 0xcf452090, 0x00460001, 0x45404644    ; 02534: v_dual_lshlrev_b32 v68, 16, v70 :: v_dual_bitop2_b32 v69, s1, v70 bitop3:0x40
-    dd 0x7e8c4b43    ; 02540: v_exp_f32_e32 v70, v67
+    dd 0xbf8704d9    ; 02498: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_4) | instid1(SALU_CYCLE_1)
+    dd 0xcf452090, 0x004a0001, 0xd9404ad8    ; 0249c: v_dual_lshlrev_b32 v216, 16, v74 :: v_dual_bitop2_b32 v217, s1, v74 bitop3:0x40
+    dd 0x7e944bd7    ; 024a8: v_exp_f32_e32 v74, v215
+    dd 0x31bc9a90    ; 024ac: v_lshlrev_b32_e32 v222, 16, v77
+    dd 0x7fae4bda    ; 024b0: v_exp_f32_e32 v215, v218
+    dd 0xbe8100ff, 0xffff0000    ; 024b4: s_mov_b32 s1, 0xffff0000
+    dd 0xcf452090, 0x004b0001, 0xdd404cda    ; 024bc: v_dual_lshlrev_b32 v218, 16, v75 :: v_dual_bitop2_b32 v221, s1, v76 bitop3:0x40
+    dd 0xc963add3, 0x4bdc9890    ; 024c8: v_dual_sub_f32 v75, v211, v214 :: v_dual_lshlrev_b32 v220, 16, v76
+    dd 0x37be9aff, 0xffff0000    ; 024d0: v_and_b32_e32 v223, 0xffff0000, v77
+    dd 0xbe8100ff, 0xffff0000    ; 024d8: s_mov_b32 s1, 0xffff0000
+    dd 0xbfc60022    ; 024e0: s_wait_dscnt 0x22
+    dd 0xcf452090, 0x004e0001, 0x4d404e4c    ; 024e4: v_dual_lshlrev_b32 v76, 16, v78 :: v_dual_bitop2_b32 v77, s1, v78 bitop3:0x40
+    dd 0x7e9c4b4b    ; 024f0: v_exp_f32_e32 v78, v75
+    dd 0xbe8100ff, 0xffff0000    ; 024f4: s_mov_b32 s1, 0xffff0000
+    dd 0xbfc60021    ; 024fc: s_wait_dscnt 0x21
+    dd 0xcf1521d4, 0x00d60001, 0xe740434b    ; 02500: v_dual_sub_f32 v75, v212, v214 :: v_dual_bitop2_b32 v231, s1, v67 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 0250c: s_mov_b32 s1, 0xffff0000
+    dd 0xbf8704c9    ; 02514: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_3) | instid1(SALU_CYCLE_1)
+    dd 0xcf452090, 0x00430001, 0xe94044e6    ; 02518: v_dual_lshlrev_b32 v230, 16, v67 :: v_dual_bitop2_b32 v233, s1, v68 bitop3:0x40
+    dd 0xc963add5, 0x43ea8a90    ; 02524: v_dual_sub_f32 v67, v213, v214 :: v_dual_lshlrev_b32 v234, 16, v69
+    dd 0x7fa44bd2    ; 0252c: v_exp_f32_e32 v210, v210
+    dd 0xbe8100ff, 0xffff0000    ; 02530: s_mov_b32 s1, 0xffff0000
+    dd 0xcf452090, 0x00500001, 0xe34050e2    ; 02538: v_dual_lshlrev_b32 v226, 16, v80 :: v_dual_bitop2_b32 v227, s1, v80 bitop3:0x40
     dd 0xbe8100ff, 0xffff0000    ; 02544: s_mov_b32 s1, 0xffff0000
     dd 0xbf8704a9    ; 0254c: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    dd 0xcf452090, 0x004f0001, 0xe1404fe0    ; 02550: v_dual_lshlrev_b32 v224, 16, v79 :: v_dual_bitop2_b32 v225, s1, v79 bitop3:0x40
+    dd 0xcf452090, 0x00510001, 0xe54051e4    ; 02550: v_dual_lshlrev_b32 v228, 16, v81 :: v_dual_bitop2_b32 v229, s1, v81 bitop3:0x40
     dd 0xbe8100ff, 0xffff0000    ; 0255c: s_mov_b32 s1, 0xffff0000
-    dd 0xcf452090, 0x00470001, 0xd54047d4    ; 02564: v_dual_lshlrev_b32 v212, 16, v71 :: v_dual_bitop2_b32 v213, s1, v71 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 02570: s_mov_b32 s1, 0xffff0000
-    dd 0xbf8704a9    ; 02578: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    dd 0xcf452090, 0x00480001, 0xed4048ec    ; 0257c: v_dual_lshlrev_b32 v236, 16, v72 :: v_dual_bitop2_b32 v237, s1, v72 bitop3:0x40
-    dd 0xbe8100ff, 0xffff0000    ; 02588: s_mov_b32 s1, 0xffff0000
-    dd 0xcf452090, 0x00490001, 0xef4049ee    ; 02590: v_dual_lshlrev_b32 v238, 16, v73 :: v_dual_bitop2_b32 v239, s1, v73 bitop3:0x40
-    dd 0xcc284048, 0x1203b1d2    ; 0259c: v_pk_mul_f32 v[72:73], v[210:211], v[216:217] op_sel_hi:[0,1]
-    dd 0xcc2840d8, 0x1203b5d2    ; 025a4: v_pk_mul_f32 v[216:217], v[210:211], v[218:219] op_sel_hi:[0,1]
-    dd 0xcc2840da, 0x1203b9d2    ; 025ac: v_pk_mul_f32 v[218:219], v[210:211], v[220:221] op_sel_hi:[0,1]
-    dd 0xcc2840d2, 0x1203bdd2    ; 025b4: v_pk_mul_f32 v[210:211], v[210:211], v[222:223] op_sel_hi:[0,1]
-    dd 0xcc2840dc, 0x1202994e    ; 025bc: v_pk_mul_f32 v[220:221], v[78:79], v[76:77] op_sel_hi:[0,1]
-    dd 0xcc2840de, 0x1203c14e    ; 025c4: v_pk_mul_f32 v[222:223], v[78:79], v[224:225] op_sel_hi:[0,1]
-    dd 0xcc2840e0, 0x1203c54e    ; 025cc: v_pk_mul_f32 v[224:225], v[78:79], v[226:227] op_sel_hi:[0,1]
-    dd 0xcc2840e2, 0x1203c94e    ; 025d4: v_pk_mul_f32 v[226:227], v[78:79], v[228:229] op_sel_hi:[0,1]
-    dd 0xcc2840e4, 0x1202a142    ; 025dc: v_pk_mul_f32 v[228:229], v[66:67], v[80:81] op_sel_hi:[0,1]
-    dd 0xcc2840e6, 0x1203cd42    ; 025e4: v_pk_mul_f32 v[230:231], v[66:67], v[230:231] op_sel_hi:[0,1]
-    dd 0xcc2840e8, 0x1203d142    ; 025ec: v_pk_mul_f32 v[232:233], v[66:67], v[232:233] op_sel_hi:[0,1]
-    dd 0xcc2840ea, 0x1203d542    ; 025f4: v_pk_mul_f32 v[234:235], v[66:67], v[234:235] op_sel_hi:[0,1]
-    dd 0xcc2840f0, 0x12028946    ; 025fc: v_pk_mul_f32 v[240:241], v[70:71], v[68:69] op_sel_hi:[0,1]
-    dd 0xcc2840d4, 0x1203a946    ; 02604: v_pk_mul_f32 v[212:213], v[70:71], v[212:213] op_sel_hi:[0,1]
-    dd 0xcc2840ec, 0x1203d946    ; 0260c: v_pk_mul_f32 v[236:237], v[70:71], v[236:237] op_sel_hi:[0,1]
-    dd 0xcc2840ee, 0x1203dd46    ; 02614: v_pk_mul_f32 v[238:239], v[70:71], v[238:239] op_sel_hi:[0,1]
-    dd 0xcc284020, 0x0a029520    ; 0261c: v_pk_mul_f32 v[32:33], v[32:33], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28401e, 0x0a02951e    ; 02624: v_pk_mul_f32 v[30:31], v[30:31], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28401c, 0x0a02951c    ; 0262c: v_pk_mul_f32 v[28:29], v[28:29], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28401a, 0x0a02951a    ; 02634: v_pk_mul_f32 v[26:27], v[26:27], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284018, 0x0a029518    ; 0263c: v_pk_mul_f32 v[24:25], v[24:25], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284016, 0x0a029516    ; 02644: v_pk_mul_f32 v[22:23], v[22:23], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284014, 0x0a029514    ; 0264c: v_pk_mul_f32 v[20:21], v[20:21], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284012, 0x0a029512    ; 02654: v_pk_mul_f32 v[18:19], v[18:19], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284010, 0x0a029510    ; 0265c: v_pk_mul_f32 v[16:17], v[16:17], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28400e, 0x0a02950e    ; 02664: v_pk_mul_f32 v[14:15], v[14:15], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28400c, 0x0a02950c    ; 0266c: v_pk_mul_f32 v[12:13], v[12:13], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28400a, 0x0a02950a    ; 02674: v_pk_mul_f32 v[10:11], v[10:11], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284008, 0x0a029508    ; 0267c: v_pk_mul_f32 v[8:9], v[8:9], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284006, 0x0a029506    ; 02684: v_pk_mul_f32 v[6:7], v[6:7], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284004, 0x0a029504    ; 0268c: v_pk_mul_f32 v[4:5], v[4:5], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284002, 0x0a029502    ; 02694: v_pk_mul_f32 v[2:3], v[2:3], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284040, 0x0a029540    ; 0269c: v_pk_mul_f32 v[64:65], v[64:65], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28403e, 0x0a02953e    ; 026a4: v_pk_mul_f32 v[62:63], v[62:63], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28403c, 0x0a02953c    ; 026ac: v_pk_mul_f32 v[60:61], v[60:61], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28403a, 0x0a02953a    ; 026b4: v_pk_mul_f32 v[58:59], v[58:59], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284038, 0x0a029538    ; 026bc: v_pk_mul_f32 v[56:57], v[56:57], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284036, 0x0a029536    ; 026c4: v_pk_mul_f32 v[54:55], v[54:55], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284034, 0x0a029534    ; 026cc: v_pk_mul_f32 v[52:53], v[52:53], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284032, 0x0a029532    ; 026d4: v_pk_mul_f32 v[50:51], v[50:51], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284030, 0x0a029530    ; 026dc: v_pk_mul_f32 v[48:49], v[48:49], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28402e, 0x0a02952e    ; 026e4: v_pk_mul_f32 v[46:47], v[46:47], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28402c, 0x0a02952c    ; 026ec: v_pk_mul_f32 v[44:45], v[44:45], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc28402a, 0x0a02952a    ; 026f4: v_pk_mul_f32 v[42:43], v[42:43], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284028, 0x0a029528    ; 026fc: v_pk_mul_f32 v[40:41], v[40:41], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284026, 0x0a029526    ; 02704: v_pk_mul_f32 v[38:39], v[38:39], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284024, 0x0a029524    ; 0270c: v_pk_mul_f32 v[36:37], v[36:37], v[74:75] op_sel_hi:[1,0]
-    dd 0xcc284022, 0x0a029522    ; 02714: v_pk_mul_f32 v[34:35], v[34:35], v[74:75] op_sel_hi:[1,0]
-    dd 0xbf860041    ; 0271c: s_set_vgpr_msb 0x41
-    dd 0xc8c69572, 0x7277af77    ; 02720: v_dual_mul_f32 v114 /*v370*/, v114 /*v370*/, v74 :: v_dual_mul_f32 v119 /*v375*/, v119 /*v375*/, v215
-    dd 0xbf864100    ; 02728: s_set_vgpr_msb 0x4100
-    dd 0xd76d004a, 0x02029348    ; 0272c: v_cvt_pk_bf16_f32 v74, v72, v73
-    dd 0xd76d004b, 0x0203b3d8    ; 02734: v_cvt_pk_bf16_f32 v75, v216, v217
-    dd 0xd76d004c, 0x0203b7da    ; 0273c: v_cvt_pk_bf16_f32 v76, v218, v219
-    dd 0xd76d004d, 0x0203a7d2    ; 02744: v_cvt_pk_bf16_f32 v77, v210, v211
-    dd 0xd76d004e, 0x0203bbdc    ; 0274c: v_cvt_pk_bf16_f32 v78, v220, v221
-    dd 0xd76d004f, 0x0203bfde    ; 02754: v_cvt_pk_bf16_f32 v79, v222, v223
-    dd 0xd76d0050, 0x0203c3e0    ; 0275c: v_cvt_pk_bf16_f32 v80, v224, v225
-    dd 0xd76d0051, 0x0203c7e2    ; 02764: v_cvt_pk_bf16_f32 v81, v226, v227
-    dd 0xd76d0042, 0x0203cbe4    ; 0276c: v_cvt_pk_bf16_f32 v66, v228, v229
-    dd 0xd76d0043, 0x0203cfe6    ; 02774: v_cvt_pk_bf16_f32 v67, v230, v231
-    dd 0xd76d0044, 0x0203d3e8    ; 0277c: v_cvt_pk_bf16_f32 v68, v232, v233
-    dd 0xd76d0045, 0x0203d7ea    ; 02784: v_cvt_pk_bf16_f32 v69, v234, v235
-    dd 0xd76d0046, 0x0203e3f0    ; 0278c: v_cvt_pk_bf16_f32 v70, v240, v241
-    dd 0xd76d0047, 0x0203abd4    ; 02794: v_cvt_pk_bf16_f32 v71, v212, v213
-    dd 0xd76d0048, 0x0203dbec    ; 0279c: v_cvt_pk_bf16_f32 v72, v236, v237
-    dd 0xd76d0049, 0x0203dfee    ; 027a4: v_cvt_pk_bf16_f32 v73, v238, v239
-    dd 0xbf860040    ; 027ac: s_set_vgpr_msb 64
-    dd 0x7ee603d6    ; 027b0: v_mov_b32_e32 v115 /*v371*/, v214
-    dd 0xbf864000    ; 027b4: s_set_vgpr_msb 0x4000
-    dd 0xbfc60000    ; 027b8: s_wait_dscnt 0x0
-    dd 0xbe804ec1    ; 027bc: s_barrier_signal -1
-    dd 0xcc620022, 0x1c8a95ca    ; 027c0: v_wmma_f32_16x16x32_bf16 v[34:41], v[202:209], v[74:81], v[34:41]
-    dd 0xbf94ffff    ; 027c8: s_barrier_wait 0xffff
-    dd 0xcc62002a, 0x1caa95c2    ; 027cc: v_wmma_f32_16x16x32_bf16 v[42:49], v[194:201], v[74:81], v[42:49]
-    dd 0x7e000000    ; 027d4: v_nop
-    dd 0x7e000000    ; 027d8: v_nop
-    dd 0x7e000000    ; 027dc: v_nop
-    dd 0xbf860005    ; 027e0: s_set_vgpr_msb 5
-    dd 0x0794ef72    ; 027e4: v_add_f32_e32 v202, v114 /*v370*/, v119 /*v375*/
-    dd 0xbf860500    ; 027e8: s_set_vgpr_msb 0x500
-    dd 0xcc620032, 0x1cca95ba    ; 027ec: v_wmma_f32_16x16x32_bf16 v[50:57], v[186:193], v[74:81], v[50:57]
-    dd 0xcc62003a, 0x1cea95b2    ; 027f4: v_wmma_f32_16x16x32_bf16 v[58:65], v[178:185], v[74:81], v[58:65]
-    dd 0xcc620002, 0x1c0a95aa    ; 027fc: v_wmma_f32_16x16x32_bf16 v[2:9], v[170:177], v[74:81], v[2:9]
-    dd 0xcc62000a, 0x1c2a95a2    ; 02804: v_wmma_f32_16x16x32_bf16 v[10:17], v[162:169], v[74:81], v[10:17]
-    dd 0xcc620012, 0x1c4a959a    ; 0280c: v_wmma_f32_16x16x32_bf16 v[18:25], v[154:161], v[74:81], v[18:25]
-    dd 0xcc62001a, 0x1c6a9552    ; 02814: v_wmma_f32_16x16x32_bf16 v[26:33], v[82:89], v[74:81], v[26:33]
-    dd 0xcc620022, 0x1c8a855a    ; 0281c: v_wmma_f32_16x16x32_bf16 v[34:41], v[90:97], v[66:73], v[34:41]
-    dd 0xcc62002a, 0x1caa8562    ; 02824: v_wmma_f32_16x16x32_bf16 v[42:49], v[98:105], v[66:73], v[42:49]
-    dd 0xcc620032, 0x1cca856a    ; 0282c: v_wmma_f32_16x16x32_bf16 v[50:57], v[106:113], v[66:73], v[50:57]
-    dd 0xcc62003a, 0x1cea8572    ; 02834: v_wmma_f32_16x16x32_bf16 v[58:65], v[114:121], v[66:73], v[58:65]
-    dd 0xcc620002, 0x1c0a857a    ; 0283c: v_wmma_f32_16x16x32_bf16 v[2:9], v[122:129], v[66:73], v[2:9]
-    dd 0xcc62000a, 0x1c2a8582    ; 02844: v_wmma_f32_16x16x32_bf16 v[10:17], v[130:137], v[66:73], v[10:17]
-    dd 0xcc620012, 0x1c4a858a    ; 0284c: v_wmma_f32_16x16x32_bf16 v[18:25], v[138:145], v[66:73], v[18:25]
-    dd 0xcc62001a, 0x1c6a8592    ; 02854: v_wmma_f32_16x16x32_bf16 v[26:33], v[146:153], v[66:73], v[26:33]
-    dd 0x8b6a007e    ; 0285c: s_and_b32 vcc_lo, exec_lo, s0
-    dd 0xbfa3004c    ; 02860: s_cbranch_vccz 76
-    dd 0xca220080, 0xcafe0082    ; 02864: v_dual_mov_b32 v202, 0 :: v_dual_lshlrev_b32 v255, 2, v0
-    dd 0xbf860040    ; 0286c: s_set_vgpr_msb 64
-    dd 0x7ee602ff, 0xff7fffff    ; 02870: v_mov_b32_e32 v115 /*v371*/, 0xff7fffff
-    dd 0xbf88ff83    ; 02878: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf864000    ; 0287c: s_set_vgpr_msb 0x4000
-    dd 0xcf208080, 0x00000080, 0x02000022    ; 02880: v_dual_mov_b32 v34, 0 :: v_dual_mov_b32 v2, 0
-    dd 0xbf860040    ; 0288c: s_set_vgpr_msb 64
-    dd 0x3603febc    ; 02890: v_and_b32_e32 v1 /*v257*/, 60, v255
-    dd 0xbf864000    ; 02894: s_set_vgpr_msb 0x4000
-    dd 0xca1001ca, 0x232401ca    ; 02898: v_dual_mov_b32 v35, v202 :: v_dual_mov_b32 v36, v202
-    dd 0xca1001ca, 0x252601ca    ; 028a0: v_dual_mov_b32 v37, v202 :: v_dual_mov_b32 v38, v202
-    dd 0xca1001ca, 0x272801ca    ; 028a8: v_dual_mov_b32 v39, v202 :: v_dual_mov_b32 v40, v202
-    dd 0xca1001ca, 0x292a01ca    ; 028b0: v_dual_mov_b32 v41, v202 :: v_dual_mov_b32 v42, v202
-    dd 0xca1001ca, 0x2b2c01ca    ; 028b8: v_dual_mov_b32 v43, v202 :: v_dual_mov_b32 v44, v202
-    dd 0xca1001ca, 0x2d2e01ca    ; 028c0: v_dual_mov_b32 v45, v202 :: v_dual_mov_b32 v46, v202
-    dd 0xca1001ca, 0x2f3001ca    ; 028c8: v_dual_mov_b32 v47, v202 :: v_dual_mov_b32 v48, v202
-    dd 0xca1001ca, 0x313201ca    ; 028d0: v_dual_mov_b32 v49, v202 :: v_dual_mov_b32 v50, v202
-    dd 0xca1001ca, 0x333401ca    ; 028d8: v_dual_mov_b32 v51, v202 :: v_dual_mov_b32 v52, v202
-    dd 0xca1001ca, 0x353601ca    ; 028e0: v_dual_mov_b32 v53, v202 :: v_dual_mov_b32 v54, v202
-    dd 0xca1001ca, 0x373801ca    ; 028e8: v_dual_mov_b32 v55, v202 :: v_dual_mov_b32 v56, v202
-    dd 0xca1001ca, 0x393a01ca    ; 028f0: v_dual_mov_b32 v57, v202 :: v_dual_mov_b32 v58, v202
-    dd 0xca1001ca, 0x3b3c01ca    ; 028f8: v_dual_mov_b32 v59, v202 :: v_dual_mov_b32 v60, v202
-    dd 0xca1001ca, 0x3d3e01ca    ; 02900: v_dual_mov_b32 v61, v202 :: v_dual_mov_b32 v62, v202
-    dd 0xca1001ca, 0x3f4001ca    ; 02908: v_dual_mov_b32 v63, v202 :: v_dual_mov_b32 v64, v202
-    dd 0xcf2081ca, 0x000001ca, 0x03000041    ; 02910: v_dual_mov_b32 v65, v202 :: v_dual_mov_b32 v3, v202
-    dd 0xca1001ca, 0x040401ca    ; 0291c: v_dual_mov_b32 v4, v202 :: v_dual_mov_b32 v5, v202
-    dd 0xca1001ca, 0x060601ca    ; 02924: v_dual_mov_b32 v6, v202 :: v_dual_mov_b32 v7, v202
-    dd 0xca1001ca, 0x080801ca    ; 0292c: v_dual_mov_b32 v8, v202 :: v_dual_mov_b32 v9, v202
-    dd 0xca1001ca, 0x0a0a01ca    ; 02934: v_dual_mov_b32 v10, v202 :: v_dual_mov_b32 v11, v202
-    dd 0xca1001ca, 0x0c0c01ca    ; 0293c: v_dual_mov_b32 v12, v202 :: v_dual_mov_b32 v13, v202
-    dd 0xca1001ca, 0x0e0e01ca    ; 02944: v_dual_mov_b32 v14, v202 :: v_dual_mov_b32 v15, v202
-    dd 0xca1001ca, 0x101001ca    ; 0294c: v_dual_mov_b32 v16, v202 :: v_dual_mov_b32 v17, v202
-    dd 0xca1001ca, 0x121201ca    ; 02954: v_dual_mov_b32 v18, v202 :: v_dual_mov_b32 v19, v202
-    dd 0xca1001ca, 0x141401ca    ; 0295c: v_dual_mov_b32 v20, v202 :: v_dual_mov_b32 v21, v202
-    dd 0xca1001ca, 0x161601ca    ; 02964: v_dual_mov_b32 v22, v202 :: v_dual_mov_b32 v23, v202
-    dd 0xca1001ca, 0x181801ca    ; 0296c: v_dual_mov_b32 v24, v202 :: v_dual_mov_b32 v25, v202
-    dd 0xca1001ca, 0x1a1a01ca    ; 02974: v_dual_mov_b32 v26, v202 :: v_dual_mov_b32 v27, v202
-    dd 0xca1001ca, 0x1c1c01ca    ; 0297c: v_dual_mov_b32 v28, v202 :: v_dual_mov_b32 v29, v202
-    dd 0xca1001ca, 0x1e1e01ca    ; 02984: v_dual_mov_b32 v30, v202 :: v_dual_mov_b32 v31, v202
-    dd 0xca1001ca, 0x202001ca    ; 0298c: v_dual_mov_b32 v32, v202 :: v_dual_mov_b32 v33, v202
-    dd 0x7e000000    ; 02994: v_nop
-    dd 0x7e000000    ; 02998: v_nop
-    dd 0x7e000000    ; 0299c: v_nop
-    dd 0x7e000000    ; 029a0: v_nop
-    dd 0xbf860004    ; 029a4: s_set_vgpr_msb 4
-    dd 0x4a840221    ; 029a8: v_add_nc_u32_e32 v66, s33, v1 /*v257*/
-    dd 0xbf860400    ; 029ac: s_set_vgpr_msb 0x400
-    dd 0xbfc00000    ; 029b0: s_wait_loadcnt 0x0
-    dd 0xc8e3fcff, 0x43000084, 0x3fb8aa3b    ; 029b4: v_dual_mul_f32 v67, 0x3fb8aa3b, v254 :: v_dual_lshlrev_b32 v0, 4, v0
-    dd 0xbfcb0000    ; 029c0: s_wait_tensorcnt 0x0
-    dd 0xb00000f0    ; 029c4: s_movk_i32 s0, 0xf0
-    dd 0xd6460042, 0x03fd0542, 0x00023200    ; 029c8: v_lshl_add_u32 v66, v66, 2, 0x23200
-    dd 0xbf870002    ; 029d4: s_delay_alu instid0(VALU_DEP_2)
-    dd 0xd6570000, 0x03fc0100, 0x00023200    ; 029d8: v_and_or_b32 v0, v0, s0, 0x23200
-    dd 0xd5010043, 0x00d1ff43, 0xff800000    ; 029e4: v_cndmask_b32_e64 v67, v67, 0xff800000, s52
-    dd 0x84008721    ; 029f0: s_lshl_b32 s0, s33, 7
-    dd 0x86019f4f    ; 029f4: s_ashr_i32 s1, s79, 31
-    dd 0xbf880f9f    ; 029f8: s_wait_alu depctr_va_vdst(0)
-    dd 0xd8340000, 0x0000ca42    ; 029fc: ds_store_b32 v66, v202
-    dd 0xbf860001    ; 02a04: s_set_vgpr_msb 1
-    dd 0xbfc60000    ; 02a08: s_wait_dscnt 0x0
-    dd 0xbe804ec1    ; 02a0c: s_barrier_signal -1
-    dd 0x2c8a8773    ; 02a10: v_max_num_f32_e32 v69, v115 /*v371*/, v67
-    dd 0x3689fec0    ; 02a14: v_and_b32_e32 v68, 64, v255
-    dd 0xd60b0001, 0x000202ff, 0x00000208    ; 02a18: v_mad_u32_u24 v1, 0x208, v1, s0
-    dd 0xbe80004f    ; 02a24: s_mov_b32 s0, s79
-    dd 0xbec70080    ; 02a28: s_mov_b32 s71, 0
-    dd 0xbf860100    ; 02a2c: s_set_vgpr_msb 0x100
-    dd 0x08868b43    ; 02a30: v_sub_f32_e32 v67, v67, v69
-    dd 0x861d9f1c    ; 02a34: s_ashr_i32 s29, s28, 31
-    dd 0xd6470046, 0x02068901    ; 02a38: v_add_lshl_u32 v70, v1, v68, 1
-    dd 0xbf860001    ; 02a40: s_set_vgpr_msb 1
-    dd 0x08028b73    ; 02a44: v_sub_f32_e32 v1, v115 /*v371*/, v69
-    dd 0xaa802200    ; 02a48: s_mul_u64 s[0:1], s[0:1], s[34:35]
-    dd 0xbf860100    ; 02a4c: s_set_vgpr_msb 0x100
-    dd 0x7e904b43    ; 02a50: v_exp_f32_e32 v72, v67
-    dd 0xaa821c46    ; 02a54: s_mul_u64 s[2:3], s[70:71], s[28:29]
-    dd 0x84808100    ; 02a58: s_lshl_b64 s[0:1], s[0:1], 1
-    dd 0x7e8e4b01    ; 02a5c: v_exp_f32_e32 v71, v1
-    dd 0xb0060200    ; 02a60: s_movk_i32 s6, 0x200
-    dd 0xbf94ffff    ; 02a64: s_barrier_wait 0xffff
-    dd 0xbf880f83    ; 02a68: s_wait_alu depctr_va_vdst(0) depctr_vm_vsrc(0)
-    dd 0xdbfc0000, 0x42000000    ; 02a6c: ds_load_b128 v[66:69], v0
-    dd 0x84828102    ; 02a74: s_lshl_b64 s[2:3], s[2:3], 1
-    dd 0x80874648    ; 02a78: s_sub_co_u32 s7, s72, s70
-    dd 0x80864706    ; 02a7c: s_sub_co_u32 s6, s6, s71
-    dd 0xa9800032    ; 02a80: s_add_nc_u64 s[0:1], s[50:51], s[0:1]
-    dd 0x8a078007    ; 02a84: s_max_i32 s7, s7, 0
-    dd 0x8a068006    ; 02a88: s_max_i32 s6, s6, 0
-    dd 0x85089007    ; 02a8c: s_lshr_b32 s8, s7, 16
-    dd 0x84419006    ; 02a90: s_lshl_b32 s65, s6, 16
-    dd 0x85c29006    ; 02a94: s_lshr_b64 s[66:67], s[6:7], 16
-    dd 0xa9860002    ; 02a98: s_add_nc_u64 s[6:7], s[2:3], s[0:1]
-    dd 0xbec40084    ; 02a9c: s_mov_b32 s68, 4
-    dd 0x8b00ff07, 0x01ffffff    ; 02aa0: s_and_b32 s0, s7, 0x1ffffff
-    dd 0xbe840081    ; 02aa8: s_mov_b32 s4, 1
-    dd 0x8c07ff00, 0x80000000    ; 02aac: s_or_b32 s7, s0, 0x80000000
-    dd 0x9605ff21, 0x00001040    ; 02ab4: s_mul_i32 s5, s33, 0x1040
-    dd 0xbec000ff, 0x00010000    ; 02abc: s_mov_b32 s64, 0x10000
-    dd 0x8b46ff1d, 0x0000ffff    ; 02ac4: s_and_b32 s70, s29, 0xffff
-    dd 0xbec5001c    ; 02acc: s_mov_b32 s69, s28
-    dd 0x8c43ff08, 0x02080000    ; 02ad0: s_or_b32 s67, s8, 0x2080000
-    dd 0xbfc60000    ; 02ad8: s_wait_dscnt 0x0
-    dd 0xca100143, 0x00000144    ; 02adc: v_dual_mov_b32 v0, v67 :: v_dual_mov_b32 v1, v68
-    dd 0x7e860345    ; 02ae4: v_mov_b32_e32 v67, v69
-    dd 0xbf88ff83    ; 02ae8: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xbf870091    ; 02aec: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0xcc294000, 0x1a028500    ; 02af0: v_pk_add_f32 v[0:1], v[0:1], v[66:67]
-    dd 0x06000300    ; 02af8: v_add_f32_e32 v0, v0, v1
-    dd 0xbf870091    ; 02afc: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0x56900147    ; 02b00: v_fmac_f32_e32 v72, v71, v0
-    dd 0xd6fc7c00, 0x051e9148    ; 02b04: v_div_scale_f32 v0, null, v72, v72, v71
-    dd 0xd6fc6a01, 0x051e9147    ; 02b0c: v_div_scale_f32 v1, vcc_lo, v71, v72, v71
-    dd 0xbf8702a2    ; 02b14: s_delay_alu instid0(VALU_DEP_2) | instskip(SKIP_1) | instid1(TRANS32_DEP_1)
-    dd 0x7e845500    ; 02b18: v_rcp_f32_e32 v66, v0
-    dd 0x7e000000    ; 02b1c: v_nop
-    dd 0xd6130043, 0x23ca8500    ; 02b20: v_fma_f32 v67, -v0, v66, 1.0
-    dd 0xbf870091    ; 02b28: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0x56848543    ; 02b2c: v_fmac_f32_e32 v66, v67, v66
-    dd 0x10868501    ; 02b30: v_mul_f32_e32 v67, v1, v66
-    dd 0xd4110000, 0x02029080    ; 02b34: v_cmp_lt_f32_e64 s0, 0, v72
-    dd 0xbf870092    ; 02b3c: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0xd6130044, 0x24068700    ; 02b40: v_fma_f32 v68, -v0, v67, v1
-    dd 0x56868544    ; 02b48: v_fmac_f32_e32 v67, v68, v66
-    dd 0xbf870091    ; 02b4c: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0xd6130000, 0x24068700    ; 02b50: v_fma_f32 v0, -v0, v67, v1
-    dd 0xd6370000, 0x050e8500    ; 02b58: v_div_fmas_f32 v0, v0, v66, v67
+    dd 0xcf452090, 0x00420001, 0x51404250    ; 02564: v_dual_lshlrev_b32 v80, 16, v66 :: v_dual_bitop2_b32 v81, s1, v66 bitop3:0x40
+    dd 0x7e844b4b    ; 02570: v_exp_f32_e32 v66, v75
+    dd 0xbe8100ff, 0xffff0000    ; 02574: s_mov_b32 s1, 0xffff0000
+    dd 0xbf870009    ; 0257c: s_delay_alu instid0(SALU_CYCLE_1)
+    dd 0xcf452090, 0x00440001, 0xeb4045e8    ; 02580: v_dual_lshlrev_b32 v232, 16, v68 :: v_dual_bitop2_b32 v235, s1, v69 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 0258c: s_mov_b32 s1, 0xffff0000
+    dd 0xbfc60020    ; 02594: s_wait_dscnt 0x20
+    dd 0xcf452090, 0x00460001, 0x45404644    ; 02598: v_dual_lshlrev_b32 v68, 16, v70 :: v_dual_bitop2_b32 v69, s1, v70 bitop3:0x40
+    dd 0x7e8c4b43    ; 025a4: v_exp_f32_e32 v70, v67
+    dd 0xbe8100ff, 0xffff0000    ; 025a8: s_mov_b32 s1, 0xffff0000
+    dd 0xbf8704a9    ; 025b0: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    dd 0xcf452090, 0x004f0001, 0xe1404fe0    ; 025b4: v_dual_lshlrev_b32 v224, 16, v79 :: v_dual_bitop2_b32 v225, s1, v79 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 025c0: s_mov_b32 s1, 0xffff0000
+    dd 0xcf452090, 0x00470001, 0xd54047d4    ; 025c8: v_dual_lshlrev_b32 v212, 16, v71 :: v_dual_bitop2_b32 v213, s1, v71 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 025d4: s_mov_b32 s1, 0xffff0000
+    dd 0xbf8704a9    ; 025dc: s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    dd 0xcf452090, 0x00480001, 0xed4048ec    ; 025e0: v_dual_lshlrev_b32 v236, 16, v72 :: v_dual_bitop2_b32 v237, s1, v72 bitop3:0x40
+    dd 0xbe8100ff, 0xffff0000    ; 025ec: s_mov_b32 s1, 0xffff0000
+    dd 0xcf452090, 0x00490001, 0xef4049ee    ; 025f4: v_dual_lshlrev_b32 v238, 16, v73 :: v_dual_bitop2_b32 v239, s1, v73 bitop3:0x40
+    dd 0xcc284048, 0x1203b1d2    ; 02600: v_pk_mul_f32 v[72:73], v[210:211], v[216:217] op_sel_hi:[0,1]
+    dd 0xcc2840d8, 0x1203b5d2    ; 02608: v_pk_mul_f32 v[216:217], v[210:211], v[218:219] op_sel_hi:[0,1]
+    dd 0xcc2840da, 0x1203b9d2    ; 02610: v_pk_mul_f32 v[218:219], v[210:211], v[220:221] op_sel_hi:[0,1]
+    dd 0xcc2840d2, 0x1203bdd2    ; 02618: v_pk_mul_f32 v[210:211], v[210:211], v[222:223] op_sel_hi:[0,1]
+    dd 0xcc2840dc, 0x1202994e    ; 02620: v_pk_mul_f32 v[220:221], v[78:79], v[76:77] op_sel_hi:[0,1]
+    dd 0xcc2840de, 0x1203c14e    ; 02628: v_pk_mul_f32 v[222:223], v[78:79], v[224:225] op_sel_hi:[0,1]
+    dd 0xcc2840e0, 0x1203c54e    ; 02630: v_pk_mul_f32 v[224:225], v[78:79], v[226:227] op_sel_hi:[0,1]
+    dd 0xcc2840e2, 0x1203c94e    ; 02638: v_pk_mul_f32 v[226:227], v[78:79], v[228:229] op_sel_hi:[0,1]
+    dd 0xcc2840e4, 0x1202a142    ; 02640: v_pk_mul_f32 v[228:229], v[66:67], v[80:81] op_sel_hi:[0,1]
+    dd 0xcc2840e6, 0x1203cd42    ; 02648: v_pk_mul_f32 v[230:231], v[66:67], v[230:231] op_sel_hi:[0,1]
+    dd 0xcc2840e8, 0x1203d142    ; 02650: v_pk_mul_f32 v[232:233], v[66:67], v[232:233] op_sel_hi:[0,1]
+    dd 0xcc2840ea, 0x1203d542    ; 02658: v_pk_mul_f32 v[234:235], v[66:67], v[234:235] op_sel_hi:[0,1]
+    dd 0xcc2840f0, 0x12028946    ; 02660: v_pk_mul_f32 v[240:241], v[70:71], v[68:69] op_sel_hi:[0,1]
+    dd 0xcc2840d4, 0x1203a946    ; 02668: v_pk_mul_f32 v[212:213], v[70:71], v[212:213] op_sel_hi:[0,1]
+    dd 0xcc2840ec, 0x1203d946    ; 02670: v_pk_mul_f32 v[236:237], v[70:71], v[236:237] op_sel_hi:[0,1]
+    dd 0xcc2840ee, 0x1203dd46    ; 02678: v_pk_mul_f32 v[238:239], v[70:71], v[238:239] op_sel_hi:[0,1]
+    dd 0xcc284020, 0x0a029520    ; 02680: v_pk_mul_f32 v[32:33], v[32:33], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28401e, 0x0a02951e    ; 02688: v_pk_mul_f32 v[30:31], v[30:31], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28401c, 0x0a02951c    ; 02690: v_pk_mul_f32 v[28:29], v[28:29], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28401a, 0x0a02951a    ; 02698: v_pk_mul_f32 v[26:27], v[26:27], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284018, 0x0a029518    ; 026a0: v_pk_mul_f32 v[24:25], v[24:25], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284016, 0x0a029516    ; 026a8: v_pk_mul_f32 v[22:23], v[22:23], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284014, 0x0a029514    ; 026b0: v_pk_mul_f32 v[20:21], v[20:21], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284012, 0x0a029512    ; 026b8: v_pk_mul_f32 v[18:19], v[18:19], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284010, 0x0a029510    ; 026c0: v_pk_mul_f32 v[16:17], v[16:17], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28400e, 0x0a02950e    ; 026c8: v_pk_mul_f32 v[14:15], v[14:15], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28400c, 0x0a02950c    ; 026d0: v_pk_mul_f32 v[12:13], v[12:13], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28400a, 0x0a02950a    ; 026d8: v_pk_mul_f32 v[10:11], v[10:11], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284008, 0x0a029508    ; 026e0: v_pk_mul_f32 v[8:9], v[8:9], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284006, 0x0a029506    ; 026e8: v_pk_mul_f32 v[6:7], v[6:7], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284004, 0x0a029504    ; 026f0: v_pk_mul_f32 v[4:5], v[4:5], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284002, 0x0a029502    ; 026f8: v_pk_mul_f32 v[2:3], v[2:3], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284040, 0x0a029540    ; 02700: v_pk_mul_f32 v[64:65], v[64:65], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28403e, 0x0a02953e    ; 02708: v_pk_mul_f32 v[62:63], v[62:63], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28403c, 0x0a02953c    ; 02710: v_pk_mul_f32 v[60:61], v[60:61], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28403a, 0x0a02953a    ; 02718: v_pk_mul_f32 v[58:59], v[58:59], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284038, 0x0a029538    ; 02720: v_pk_mul_f32 v[56:57], v[56:57], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284036, 0x0a029536    ; 02728: v_pk_mul_f32 v[54:55], v[54:55], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284034, 0x0a029534    ; 02730: v_pk_mul_f32 v[52:53], v[52:53], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284032, 0x0a029532    ; 02738: v_pk_mul_f32 v[50:51], v[50:51], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284030, 0x0a029530    ; 02740: v_pk_mul_f32 v[48:49], v[48:49], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28402e, 0x0a02952e    ; 02748: v_pk_mul_f32 v[46:47], v[46:47], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28402c, 0x0a02952c    ; 02750: v_pk_mul_f32 v[44:45], v[44:45], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc28402a, 0x0a02952a    ; 02758: v_pk_mul_f32 v[42:43], v[42:43], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284028, 0x0a029528    ; 02760: v_pk_mul_f32 v[40:41], v[40:41], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284026, 0x0a029526    ; 02768: v_pk_mul_f32 v[38:39], v[38:39], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284024, 0x0a029524    ; 02770: v_pk_mul_f32 v[36:37], v[36:37], v[74:75] op_sel_hi:[1,0]
+    dd 0xcc284022, 0x0a029522    ; 02778: v_pk_mul_f32 v[34:35], v[34:35], v[74:75] op_sel_hi:[1,0]
+    dd 0xbf860041    ; 02780: s_set_vgpr_msb 0x41
+    dd 0xc8c69572, 0x7277af77    ; 02784: v_dual_mul_f32 v114 /*v370*/, v114 /*v370*/, v74 :: v_dual_mul_f32 v119 /*v375*/, v119 /*v375*/, v215
+    dd 0xbf864100    ; 0278c: s_set_vgpr_msb 0x4100
+    dd 0xd76d004a, 0x02029348    ; 02790: v_cvt_pk_bf16_f32 v74, v72, v73
+    dd 0xd76d004b, 0x0203b3d8    ; 02798: v_cvt_pk_bf16_f32 v75, v216, v217
+    dd 0xd76d004c, 0x0203b7da    ; 027a0: v_cvt_pk_bf16_f32 v76, v218, v219
+    dd 0xd76d004d, 0x0203a7d2    ; 027a8: v_cvt_pk_bf16_f32 v77, v210, v211
+    dd 0xd76d004e, 0x0203bbdc    ; 027b0: v_cvt_pk_bf16_f32 v78, v220, v221
+    dd 0xd76d004f, 0x0203bfde    ; 027b8: v_cvt_pk_bf16_f32 v79, v222, v223
+    dd 0xd76d0050, 0x0203c3e0    ; 027c0: v_cvt_pk_bf16_f32 v80, v224, v225
+    dd 0xd76d0051, 0x0203c7e2    ; 027c8: v_cvt_pk_bf16_f32 v81, v226, v227
+    dd 0xd76d0042, 0x0203cbe4    ; 027d0: v_cvt_pk_bf16_f32 v66, v228, v229
+    dd 0xd76d0043, 0x0203cfe6    ; 027d8: v_cvt_pk_bf16_f32 v67, v230, v231
+    dd 0xd76d0044, 0x0203d3e8    ; 027e0: v_cvt_pk_bf16_f32 v68, v232, v233
+    dd 0xd76d0045, 0x0203d7ea    ; 027e8: v_cvt_pk_bf16_f32 v69, v234, v235
+    dd 0xd76d0046, 0x0203e3f0    ; 027f0: v_cvt_pk_bf16_f32 v70, v240, v241
+    dd 0xd76d0047, 0x0203abd4    ; 027f8: v_cvt_pk_bf16_f32 v71, v212, v213
+    dd 0xd76d0048, 0x0203dbec    ; 02800: v_cvt_pk_bf16_f32 v72, v236, v237
+    dd 0xd76d0049, 0x0203dfee    ; 02808: v_cvt_pk_bf16_f32 v73, v238, v239
+    dd 0xbf860040    ; 02810: s_set_vgpr_msb 64
+    dd 0x7ee603d6    ; 02814: v_mov_b32_e32 v115 /*v371*/, v214
+    dd 0xbf864000    ; 02818: s_set_vgpr_msb 0x4000
+    dd 0xbfc60000    ; 0281c: s_wait_dscnt 0x0
+    dd 0xbe804ec1    ; 02820: s_barrier_signal -1
+    dd 0xcc620022, 0x1c8a95ca    ; 02824: v_wmma_f32_16x16x32_bf16 v[34:41], v[202:209], v[74:81], v[34:41]
+    dd 0xbf94ffff    ; 0282c: s_barrier_wait 0xffff
+    dd 0xcc62002a, 0x1caa95c2    ; 02830: v_wmma_f32_16x16x32_bf16 v[42:49], v[194:201], v[74:81], v[42:49]
+    dd 0x7e000000    ; 02838: v_nop
+    dd 0x7e000000    ; 0283c: v_nop
+    dd 0x7e000000    ; 02840: v_nop
+    dd 0xbf860005    ; 02844: s_set_vgpr_msb 5
+    dd 0x0794ef72    ; 02848: v_add_f32_e32 v202, v114 /*v370*/, v119 /*v375*/
+    dd 0xbf860500    ; 0284c: s_set_vgpr_msb 0x500
+    dd 0xcc620032, 0x1cca95ba    ; 02850: v_wmma_f32_16x16x32_bf16 v[50:57], v[186:193], v[74:81], v[50:57]
+    dd 0xcc62003a, 0x1cea95b2    ; 02858: v_wmma_f32_16x16x32_bf16 v[58:65], v[178:185], v[74:81], v[58:65]
+    dd 0xcc620002, 0x1c0a95aa    ; 02860: v_wmma_f32_16x16x32_bf16 v[2:9], v[170:177], v[74:81], v[2:9]
+    dd 0xcc62000a, 0x1c2a95a2    ; 02868: v_wmma_f32_16x16x32_bf16 v[10:17], v[162:169], v[74:81], v[10:17]
+    dd 0xcc620012, 0x1c4a959a    ; 02870: v_wmma_f32_16x16x32_bf16 v[18:25], v[154:161], v[74:81], v[18:25]
+    dd 0xcc62001a, 0x1c6a9552    ; 02878: v_wmma_f32_16x16x32_bf16 v[26:33], v[82:89], v[74:81], v[26:33]
+    dd 0xcc620022, 0x1c8a855a    ; 02880: v_wmma_f32_16x16x32_bf16 v[34:41], v[90:97], v[66:73], v[34:41]
+    dd 0xcc62002a, 0x1caa8562    ; 02888: v_wmma_f32_16x16x32_bf16 v[42:49], v[98:105], v[66:73], v[42:49]
+    dd 0xcc620032, 0x1cca856a    ; 02890: v_wmma_f32_16x16x32_bf16 v[50:57], v[106:113], v[66:73], v[50:57]
+    dd 0xcc62003a, 0x1cea8572    ; 02898: v_wmma_f32_16x16x32_bf16 v[58:65], v[114:121], v[66:73], v[58:65]
+    dd 0xcc620002, 0x1c0a857a    ; 028a0: v_wmma_f32_16x16x32_bf16 v[2:9], v[122:129], v[66:73], v[2:9]
+    dd 0xcc62000a, 0x1c2a8582    ; 028a8: v_wmma_f32_16x16x32_bf16 v[10:17], v[130:137], v[66:73], v[10:17]
+    dd 0xcc620012, 0x1c4a858a    ; 028b0: v_wmma_f32_16x16x32_bf16 v[18:25], v[138:145], v[66:73], v[18:25]
+    dd 0xcc62001a, 0x1c6a8592    ; 028b8: v_wmma_f32_16x16x32_bf16 v[26:33], v[146:153], v[66:73], v[26:33]
+    dd 0x8b6a007e    ; 028c0: s_and_b32 vcc_lo, exec_lo, s0
+    dd 0xbfa3004c    ; 028c4: s_cbranch_vccz 76
+    dd 0xca220080, 0xcafe0082    ; 028c8: v_dual_mov_b32 v202, 0 :: v_dual_lshlrev_b32 v255, 2, v0
+    dd 0xbf860040    ; 028d0: s_set_vgpr_msb 64
+    dd 0x7ee602ff, 0xff7fffff    ; 028d4: v_mov_b32_e32 v115 /*v371*/, 0xff7fffff
+    dd 0xbf88ff83    ; 028dc: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf864000    ; 028e0: s_set_vgpr_msb 0x4000
+    dd 0xcf208080, 0x00000080, 0x02000022    ; 028e4: v_dual_mov_b32 v34, 0 :: v_dual_mov_b32 v2, 0
+    dd 0xbf860040    ; 028f0: s_set_vgpr_msb 64
+    dd 0x3603febc    ; 028f4: v_and_b32_e32 v1 /*v257*/, 60, v255
+    dd 0xbf864000    ; 028f8: s_set_vgpr_msb 0x4000
+    dd 0xca1001ca, 0x232401ca    ; 028fc: v_dual_mov_b32 v35, v202 :: v_dual_mov_b32 v36, v202
+    dd 0xca1001ca, 0x252601ca    ; 02904: v_dual_mov_b32 v37, v202 :: v_dual_mov_b32 v38, v202
+    dd 0xca1001ca, 0x272801ca    ; 0290c: v_dual_mov_b32 v39, v202 :: v_dual_mov_b32 v40, v202
+    dd 0xca1001ca, 0x292a01ca    ; 02914: v_dual_mov_b32 v41, v202 :: v_dual_mov_b32 v42, v202
+    dd 0xca1001ca, 0x2b2c01ca    ; 0291c: v_dual_mov_b32 v43, v202 :: v_dual_mov_b32 v44, v202
+    dd 0xca1001ca, 0x2d2e01ca    ; 02924: v_dual_mov_b32 v45, v202 :: v_dual_mov_b32 v46, v202
+    dd 0xca1001ca, 0x2f3001ca    ; 0292c: v_dual_mov_b32 v47, v202 :: v_dual_mov_b32 v48, v202
+    dd 0xca1001ca, 0x313201ca    ; 02934: v_dual_mov_b32 v49, v202 :: v_dual_mov_b32 v50, v202
+    dd 0xca1001ca, 0x333401ca    ; 0293c: v_dual_mov_b32 v51, v202 :: v_dual_mov_b32 v52, v202
+    dd 0xca1001ca, 0x353601ca    ; 02944: v_dual_mov_b32 v53, v202 :: v_dual_mov_b32 v54, v202
+    dd 0xca1001ca, 0x373801ca    ; 0294c: v_dual_mov_b32 v55, v202 :: v_dual_mov_b32 v56, v202
+    dd 0xca1001ca, 0x393a01ca    ; 02954: v_dual_mov_b32 v57, v202 :: v_dual_mov_b32 v58, v202
+    dd 0xca1001ca, 0x3b3c01ca    ; 0295c: v_dual_mov_b32 v59, v202 :: v_dual_mov_b32 v60, v202
+    dd 0xca1001ca, 0x3d3e01ca    ; 02964: v_dual_mov_b32 v61, v202 :: v_dual_mov_b32 v62, v202
+    dd 0xca1001ca, 0x3f4001ca    ; 0296c: v_dual_mov_b32 v63, v202 :: v_dual_mov_b32 v64, v202
+    dd 0xcf2081ca, 0x000001ca, 0x03000041    ; 02974: v_dual_mov_b32 v65, v202 :: v_dual_mov_b32 v3, v202
+    dd 0xca1001ca, 0x040401ca    ; 02980: v_dual_mov_b32 v4, v202 :: v_dual_mov_b32 v5, v202
+    dd 0xca1001ca, 0x060601ca    ; 02988: v_dual_mov_b32 v6, v202 :: v_dual_mov_b32 v7, v202
+    dd 0xca1001ca, 0x080801ca    ; 02990: v_dual_mov_b32 v8, v202 :: v_dual_mov_b32 v9, v202
+    dd 0xca1001ca, 0x0a0a01ca    ; 02998: v_dual_mov_b32 v10, v202 :: v_dual_mov_b32 v11, v202
+    dd 0xca1001ca, 0x0c0c01ca    ; 029a0: v_dual_mov_b32 v12, v202 :: v_dual_mov_b32 v13, v202
+    dd 0xca1001ca, 0x0e0e01ca    ; 029a8: v_dual_mov_b32 v14, v202 :: v_dual_mov_b32 v15, v202
+    dd 0xca1001ca, 0x101001ca    ; 029b0: v_dual_mov_b32 v16, v202 :: v_dual_mov_b32 v17, v202
+    dd 0xca1001ca, 0x121201ca    ; 029b8: v_dual_mov_b32 v18, v202 :: v_dual_mov_b32 v19, v202
+    dd 0xca1001ca, 0x141401ca    ; 029c0: v_dual_mov_b32 v20, v202 :: v_dual_mov_b32 v21, v202
+    dd 0xca1001ca, 0x161601ca    ; 029c8: v_dual_mov_b32 v22, v202 :: v_dual_mov_b32 v23, v202
+    dd 0xca1001ca, 0x181801ca    ; 029d0: v_dual_mov_b32 v24, v202 :: v_dual_mov_b32 v25, v202
+    dd 0xca1001ca, 0x1a1a01ca    ; 029d8: v_dual_mov_b32 v26, v202 :: v_dual_mov_b32 v27, v202
+    dd 0xca1001ca, 0x1c1c01ca    ; 029e0: v_dual_mov_b32 v28, v202 :: v_dual_mov_b32 v29, v202
+    dd 0xca1001ca, 0x1e1e01ca    ; 029e8: v_dual_mov_b32 v30, v202 :: v_dual_mov_b32 v31, v202
+    dd 0xca1001ca, 0x202001ca    ; 029f0: v_dual_mov_b32 v32, v202 :: v_dual_mov_b32 v33, v202
+    dd 0x7e000000    ; 029f8: v_nop
+    dd 0x7e000000    ; 029fc: v_nop
+    dd 0x7e000000    ; 02a00: v_nop
+    dd 0x7e000000    ; 02a04: v_nop
+    dd 0xbf860004    ; 02a08: s_set_vgpr_msb 4
+    dd 0x4a840221    ; 02a0c: v_add_nc_u32_e32 v66, s33, v1 /*v257*/
+    dd 0xbf860400    ; 02a10: s_set_vgpr_msb 0x400
+    dd 0xbfc00000    ; 02a14: s_wait_loadcnt 0x0
+    dd 0xc8e3fcff, 0x43000084, 0x3fb8aa3b    ; 02a18: v_dual_mul_f32 v67, 0x3fb8aa3b, v254 :: v_dual_lshlrev_b32 v0, 4, v0
+    dd 0xbfcb0000    ; 02a24: s_wait_tensorcnt 0x0
+    dd 0xb00000f0    ; 02a28: s_movk_i32 s0, 0xf0
+    dd 0xd6460042, 0x03fd0542, 0x00023200    ; 02a2c: v_lshl_add_u32 v66, v66, 2, 0x23200
+    dd 0xbf870002    ; 02a38: s_delay_alu instid0(VALU_DEP_2)
+    dd 0xd6570000, 0x03fc0100, 0x00023200    ; 02a3c: v_and_or_b32 v0, v0, s0, 0x23200
+    dd 0xd5010043, 0x00d1ff43, 0xff800000    ; 02a48: v_cndmask_b32_e64 v67, v67, 0xff800000, s52
+    dd 0x84008721    ; 02a54: s_lshl_b32 s0, s33, 7
+    dd 0x86019f4f    ; 02a58: s_ashr_i32 s1, s79, 31
+    dd 0xbf880f9f    ; 02a5c: s_wait_alu depctr_va_vdst(0)
+    dd 0xd8340000, 0x0000ca42    ; 02a60: ds_store_b32 v66, v202
+    dd 0xbf860001    ; 02a68: s_set_vgpr_msb 1
+    dd 0xbfc60000    ; 02a6c: s_wait_dscnt 0x0
+    dd 0xbe804ec1    ; 02a70: s_barrier_signal -1
+    dd 0x2c8a8773    ; 02a74: v_max_num_f32_e32 v69, v115 /*v371*/, v67
+    dd 0x3689fec0    ; 02a78: v_and_b32_e32 v68, 64, v255
+    dd 0xd60b0001, 0x000202ff, 0x00000208    ; 02a7c: v_mad_u32_u24 v1, 0x208, v1, s0
+    dd 0xbe80004f    ; 02a88: s_mov_b32 s0, s79
+    dd 0xbec70080    ; 02a8c: s_mov_b32 s71, 0
+    dd 0xbf860100    ; 02a90: s_set_vgpr_msb 0x100
+    dd 0x08868b43    ; 02a94: v_sub_f32_e32 v67, v67, v69
+    dd 0x861d9f1c    ; 02a98: s_ashr_i32 s29, s28, 31
+    dd 0xd6470046, 0x02068901    ; 02a9c: v_add_lshl_u32 v70, v1, v68, 1
+    dd 0xbf860001    ; 02aa4: s_set_vgpr_msb 1
+    dd 0x08028b73    ; 02aa8: v_sub_f32_e32 v1, v115 /*v371*/, v69
+    dd 0xaa802200    ; 02aac: s_mul_u64 s[0:1], s[0:1], s[34:35]
+    dd 0xbf860100    ; 02ab0: s_set_vgpr_msb 0x100
+    dd 0x7e904b43    ; 02ab4: v_exp_f32_e32 v72, v67
+    dd 0xaa821c46    ; 02ab8: s_mul_u64 s[2:3], s[70:71], s[28:29]
+    dd 0x84808100    ; 02abc: s_lshl_b64 s[0:1], s[0:1], 1
+    dd 0x7e8e4b01    ; 02ac0: v_exp_f32_e32 v71, v1
+    dd 0xb0060200    ; 02ac4: s_movk_i32 s6, 0x200
+    dd 0xbf94ffff    ; 02ac8: s_barrier_wait 0xffff
+    dd 0xbf880f83    ; 02acc: s_wait_alu depctr_va_vdst(0) depctr_vm_vsrc(0)
+    dd 0xdbfc0000, 0x42000000    ; 02ad0: ds_load_b128 v[66:69], v0
+    dd 0x84828102    ; 02ad8: s_lshl_b64 s[2:3], s[2:3], 1
+    dd 0x80874648    ; 02adc: s_sub_co_u32 s7, s72, s70
+    dd 0x80864706    ; 02ae0: s_sub_co_u32 s6, s6, s71
+    dd 0xa9800032    ; 02ae4: s_add_nc_u64 s[0:1], s[50:51], s[0:1]
+    dd 0x8a078007    ; 02ae8: s_max_i32 s7, s7, 0
+    dd 0x8a068006    ; 02aec: s_max_i32 s6, s6, 0
+    dd 0x85089007    ; 02af0: s_lshr_b32 s8, s7, 16
+    dd 0x84419006    ; 02af4: s_lshl_b32 s65, s6, 16
+    dd 0x85c29006    ; 02af8: s_lshr_b64 s[66:67], s[6:7], 16
+    dd 0xa9860002    ; 02afc: s_add_nc_u64 s[6:7], s[2:3], s[0:1]
+    dd 0xbec40084    ; 02b00: s_mov_b32 s68, 4
+    dd 0x8b00ff07, 0x01ffffff    ; 02b04: s_and_b32 s0, s7, 0x1ffffff
+    dd 0xbe840081    ; 02b0c: s_mov_b32 s4, 1
+    dd 0x8c07ff00, 0x80000000    ; 02b10: s_or_b32 s7, s0, 0x80000000
+    dd 0x9605ff21, 0x00001040    ; 02b18: s_mul_i32 s5, s33, 0x1040
+    dd 0xbec000ff, 0x00010000    ; 02b20: s_mov_b32 s64, 0x10000
+    dd 0x8b46ff1d, 0x0000ffff    ; 02b28: s_and_b32 s70, s29, 0xffff
+    dd 0xbec5001c    ; 02b30: s_mov_b32 s69, s28
+    dd 0x8c43ff08, 0x02080000    ; 02b34: s_or_b32 s67, s8, 0x2080000
+    dd 0xbfc60000    ; 02b3c: s_wait_dscnt 0x0
+    dd 0xca100143, 0x00000144    ; 02b40: v_dual_mov_b32 v0, v67 :: v_dual_mov_b32 v1, v68
+    dd 0x7e860345    ; 02b48: v_mov_b32_e32 v67, v69
+    dd 0xbf88ff83    ; 02b4c: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xbf870091    ; 02b50: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0xcc294000, 0x1a028500    ; 02b54: v_pk_add_f32 v[0:1], v[0:1], v[66:67]
+    dd 0x06000300    ; 02b5c: v_add_f32_e32 v0, v0, v1
     dd 0xbf870091    ; 02b60: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
-    dd 0xd6270000, 0x051e9100    ; 02b64: v_div_fixup_f32 v0, v0, v72, v71
-    dd 0xd5010000, 0x00020080    ; 02b6c: v_cndmask_b32_e64 v0, 0, v0, s0
-    dd 0xbf870001    ; 02b74: s_delay_alu instid0(VALU_DEP_1)
-    dd 0xc8c60122, 0x01420123    ; 02b78: v_dual_mul_f32 v1, v34, v0 :: v_dual_mul_f32 v66, v35, v0
-    dd 0xc8c6012a, 0x4344012b    ; 02b80: v_dual_mul_f32 v67, v42, v0 :: v_dual_mul_f32 v68, v43, v0
-    dd 0xcf0c3132, 0x00000133, 0x47000045    ; 02b88: v_dual_mul_f32 v69, v50, v0 :: v_dual_mul_f32 v71, v51, v0
-    dd 0xc8c6013a, 0x4848013b    ; 02b94: v_dual_mul_f32 v72, v58, v0 :: v_dual_mul_f32 v73, v59, v0
-    dd 0xc8c60102, 0x4a4a0103    ; 02b9c: v_dual_mul_f32 v74, v2, v0 :: v_dual_mul_f32 v75, v3, v0
-    dd 0xc8c6010a, 0x4c4c010b    ; 02ba4: v_dual_mul_f32 v76, v10, v0 :: v_dual_mul_f32 v77, v11, v0
-    dd 0xc8c60112, 0x4e4e0113    ; 02bac: v_dual_mul_f32 v78, v18, v0 :: v_dual_mul_f32 v79, v19, v0
-    dd 0x10a0011a    ; 02bb4: v_mul_f32_e32 v80, v26, v0
-    dd 0xcc284002, 0x0a020124    ; 02bb8: v_pk_mul_f32 v[2:3], v[36:37], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28400a, 0x0a020126    ; 02bc0: v_pk_mul_f32 v[10:11], v[38:39], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284012, 0x0a020128    ; 02bc8: v_pk_mul_f32 v[18:19], v[40:41], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284026, 0x0a020134    ; 02bd0: v_pk_mul_f32 v[38:39], v[52:53], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284028, 0x0a020136    ; 02bd8: v_pk_mul_f32 v[40:41], v[54:55], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28402a, 0x0a020138    ; 02be0: v_pk_mul_f32 v[42:43], v[56:57], v[0:1] op_sel_hi:[1,0]
-    dd 0x10a2011b    ; 02be8: v_mul_f32_e32 v81, v27, v0
-    dd 0xcc28401a, 0x0a02012c    ; 02bec: v_pk_mul_f32 v[26:27], v[44:45], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284022, 0x0a02012e    ; 02bf4: v_pk_mul_f32 v[34:35], v[46:47], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284024, 0x0a020130    ; 02bfc: v_pk_mul_f32 v[36:37], v[48:49], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28402c, 0x0a02013c    ; 02c04: v_pk_mul_f32 v[44:45], v[60:61], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28402e, 0x0a02013e    ; 02c0c: v_pk_mul_f32 v[46:47], v[62:63], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284030, 0x0a020140    ; 02c14: v_pk_mul_f32 v[48:49], v[64:65], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284032, 0x0a020104    ; 02c1c: v_pk_mul_f32 v[50:51], v[4:5], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284034, 0x0a020106    ; 02c24: v_pk_mul_f32 v[52:53], v[6:7], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284036, 0x0a020108    ; 02c2c: v_pk_mul_f32 v[54:55], v[8:9], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284038, 0x0a02010c    ; 02c34: v_pk_mul_f32 v[56:57], v[12:13], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28403a, 0x0a02010e    ; 02c3c: v_pk_mul_f32 v[58:59], v[14:15], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28403c, 0x0a020110    ; 02c44: v_pk_mul_f32 v[60:61], v[16:17], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284014, 0x0a020114    ; 02c4c: v_pk_mul_f32 v[20:21], v[20:21], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284016, 0x0a020116    ; 02c54: v_pk_mul_f32 v[22:23], v[22:23], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284018, 0x0a020118    ; 02c5c: v_pk_mul_f32 v[24:25], v[24:25], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28401c, 0x0a02011c    ; 02c64: v_pk_mul_f32 v[28:29], v[28:29], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc28401e, 0x0a02011e    ; 02c6c: v_pk_mul_f32 v[30:31], v[30:31], v[0:1] op_sel_hi:[1,0]
-    dd 0xcc284020, 0x0a020120    ; 02c74: v_pk_mul_f32 v[32:33], v[32:33], v[0:1] op_sel_hi:[1,0]
-    dd 0xd76d0000, 0x02028501    ; 02c7c: v_cvt_pk_bf16_f32 v0, v1, v66
-    dd 0xd76d0001, 0x02020702    ; 02c84: v_cvt_pk_bf16_f32 v1, v2, v3
-    dd 0xd76d0002, 0x0202170a    ; 02c8c: v_cvt_pk_bf16_f32 v2, v10, v11
-    dd 0xd76d0008, 0x02028f45    ; 02c94: v_cvt_pk_bf16_f32 v8, v69, v71
-    dd 0xd76d0009, 0x02024f26    ; 02c9c: v_cvt_pk_bf16_f32 v9, v38, v39
-    dd 0xd76d000a, 0x02025328    ; 02ca4: v_cvt_pk_bf16_f32 v10, v40, v41
-    dd 0xd76d000b, 0x0202572a    ; 02cac: v_cvt_pk_bf16_f32 v11, v42, v43
-    dd 0xd76d0003, 0x02022712    ; 02cb4: v_cvt_pk_bf16_f32 v3, v18, v19
-    dd 0xd76d0004, 0x02028943    ; 02cbc: v_cvt_pk_bf16_f32 v4, v67, v68
-    dd 0xd76d0005, 0x0202371a    ; 02cc4: v_cvt_pk_bf16_f32 v5, v26, v27
-    dd 0xd76d0006, 0x02024722    ; 02ccc: v_cvt_pk_bf16_f32 v6, v34, v35
-    dd 0xd76d0007, 0x02024b24    ; 02cd4: v_cvt_pk_bf16_f32 v7, v36, v37
-    dd 0xd76d000c, 0x02029348    ; 02cdc: v_cvt_pk_bf16_f32 v12, v72, v73
-    dd 0xd76d000d, 0x02025b2c    ; 02ce4: v_cvt_pk_bf16_f32 v13, v44, v45
-    dd 0xd76d000e, 0x02025f2e    ; 02cec: v_cvt_pk_bf16_f32 v14, v46, v47
-    dd 0xd76d000f, 0x02026330    ; 02cf4: v_cvt_pk_bf16_f32 v15, v48, v49
-    dd 0xd76d0010, 0x0202974a    ; 02cfc: v_cvt_pk_bf16_f32 v16, v74, v75
-    dd 0xd76d0011, 0x02026732    ; 02d04: v_cvt_pk_bf16_f32 v17, v50, v51
-    dd 0xd76d0012, 0x02026b34    ; 02d0c: v_cvt_pk_bf16_f32 v18, v52, v53
-    dd 0xd76d0013, 0x02026f36    ; 02d14: v_cvt_pk_bf16_f32 v19, v54, v55
-    dd 0xbf880f9f    ; 02d1c: s_wait_alu depctr_va_vdst(0)
-    dd 0xdb7c0020, 0x00000846    ; 02d20: ds_store_b128 v70, v[8:11] offset:32
-    dd 0xdb7c0000, 0x00000046    ; 02d28: ds_store_b128 v70, v[0:3]
-    dd 0xdb7c0010, 0x00000446    ; 02d30: ds_store_b128 v70, v[4:7] offset:16
-    dd 0xdb7c0030, 0x00000c46    ; 02d38: ds_store_b128 v70, v[12:15] offset:48
-    dd 0xdb7c0040, 0x00001046    ; 02d40: ds_store_b128 v70, v[16:19] offset:64
-    dd 0xbf88ff8f    ; 02d48: s_wait_alu depctr_vm_vsrc(3)
-    dd 0xd76d0000, 0x02029b4c    ; 02d4c: v_cvt_pk_bf16_f32 v0, v76, v77
-    dd 0xd76d0001, 0x02027338    ; 02d54: v_cvt_pk_bf16_f32 v1, v56, v57
-    dd 0xd76d0002, 0x0202773a    ; 02d5c: v_cvt_pk_bf16_f32 v2, v58, v59
-    dd 0xd76d0003, 0x02027b3c    ; 02d64: v_cvt_pk_bf16_f32 v3, v60, v61
-    dd 0xbf88ff8b    ; 02d6c: s_wait_alu depctr_vm_vsrc(2)
-    dd 0xd76d0004, 0x02029f4e    ; 02d70: v_cvt_pk_bf16_f32 v4, v78, v79
-    dd 0xd76d0005, 0x02022b14    ; 02d78: v_cvt_pk_bf16_f32 v5, v20, v21
-    dd 0xd76d0006, 0x02022f16    ; 02d80: v_cvt_pk_bf16_f32 v6, v22, v23
-    dd 0xd76d0007, 0x02023318    ; 02d88: v_cvt_pk_bf16_f32 v7, v24, v25
-    dd 0xbf884f9f    ; 02d90: s_wait_alu depctr_va_vdst(4)
-    dd 0xdb7c0050, 0x00000046    ; 02d94: ds_store_b128 v70, v[0:3] offset:80
-    dd 0xbf88ff83    ; 02d9c: s_wait_alu depctr_vm_vsrc(0)
-    dd 0xd76d0000, 0x0202a350    ; 02da0: v_cvt_pk_bf16_f32 v0, v80, v81
-    dd 0xd76d0001, 0x02023b1c    ; 02da8: v_cvt_pk_bf16_f32 v1, v28, v29
-    dd 0xd76d0002, 0x02023f1e    ; 02db0: v_cvt_pk_bf16_f32 v2, v30, v31
-    dd 0xd76d0003, 0x02024320    ; 02db8: v_cvt_pk_bf16_f32 v3, v32, v33
-    dd 0xbf884f9f    ; 02dc0: s_wait_alu depctr_va_vdst(4)
-    dd 0xdb7c0060, 0x00000446    ; 02dc4: ds_store_b128 v70, v[4:7] offset:96
-    dd 0xbf880f9f    ; 02dcc: s_wait_alu depctr_va_vdst(0)
-    dd 0xdb7c0070, 0x00000046    ; 02dd0: ds_store_b128 v70, v[0:3] offset:112
-    dd 0xbfc60000    ; 02dd8: s_wait_dscnt 0x0
-    dd 0xbe804ec1    ; 02ddc: s_barrier_signal -1
-    dd 0xbf94ffff    ; 02de0: s_barrier_wait 0xffff
-    dd 0xd0714001, 0x7c080000, 0x7c7c4004    ; 02de4: tensor_store_from_lds s[4:7], s[64:71] scope:SCOPE_DEV
-    dd 0xbfcb0000    ; 02df0: s_wait_tensorcnt 0x0
-    dd 0xbfb00000    ; 02df4: s_endpgm
+    dd 0x56900147    ; 02b64: v_fmac_f32_e32 v72, v71, v0
+    dd 0xd6fc7c00, 0x051e9148    ; 02b68: v_div_scale_f32 v0, null, v72, v72, v71
+    dd 0xd6fc6a01, 0x051e9147    ; 02b70: v_div_scale_f32 v1, vcc_lo, v71, v72, v71
+    dd 0xbf8702a2    ; 02b78: s_delay_alu instid0(VALU_DEP_2) | instskip(SKIP_1) | instid1(TRANS32_DEP_1)
+    dd 0x7e845500    ; 02b7c: v_rcp_f32_e32 v66, v0
+    dd 0x7e000000    ; 02b80: v_nop
+    dd 0xd6130043, 0x23ca8500    ; 02b84: v_fma_f32 v67, -v0, v66, 1.0
+    dd 0xbf870091    ; 02b8c: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0x56848543    ; 02b90: v_fmac_f32_e32 v66, v67, v66
+    dd 0x10868501    ; 02b94: v_mul_f32_e32 v67, v1, v66
+    dd 0xd4110000, 0x02029080    ; 02b98: v_cmp_lt_f32_e64 s0, 0, v72
+    dd 0xbf870092    ; 02ba0: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0xd6130044, 0x24068700    ; 02ba4: v_fma_f32 v68, -v0, v67, v1
+    dd 0x56868544    ; 02bac: v_fmac_f32_e32 v67, v68, v66
+    dd 0xbf870091    ; 02bb0: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0xd6130000, 0x24068700    ; 02bb4: v_fma_f32 v0, -v0, v67, v1
+    dd 0xd6370000, 0x050e8500    ; 02bbc: v_div_fmas_f32 v0, v0, v66, v67
+    dd 0xbf870091    ; 02bc4: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    dd 0xd6270000, 0x051e9100    ; 02bc8: v_div_fixup_f32 v0, v0, v72, v71
+    dd 0xd5010000, 0x00020080    ; 02bd0: v_cndmask_b32_e64 v0, 0, v0, s0
+    dd 0xbf870001    ; 02bd8: s_delay_alu instid0(VALU_DEP_1)
+    dd 0xc8c60122, 0x01420123    ; 02bdc: v_dual_mul_f32 v1, v34, v0 :: v_dual_mul_f32 v66, v35, v0
+    dd 0xc8c6012a, 0x4344012b    ; 02be4: v_dual_mul_f32 v67, v42, v0 :: v_dual_mul_f32 v68, v43, v0
+    dd 0xcf0c3132, 0x00000133, 0x47000045    ; 02bec: v_dual_mul_f32 v69, v50, v0 :: v_dual_mul_f32 v71, v51, v0
+    dd 0xc8c6013a, 0x4848013b    ; 02bf8: v_dual_mul_f32 v72, v58, v0 :: v_dual_mul_f32 v73, v59, v0
+    dd 0xc8c60102, 0x4a4a0103    ; 02c00: v_dual_mul_f32 v74, v2, v0 :: v_dual_mul_f32 v75, v3, v0
+    dd 0xc8c6010a, 0x4c4c010b    ; 02c08: v_dual_mul_f32 v76, v10, v0 :: v_dual_mul_f32 v77, v11, v0
+    dd 0xc8c60112, 0x4e4e0113    ; 02c10: v_dual_mul_f32 v78, v18, v0 :: v_dual_mul_f32 v79, v19, v0
+    dd 0x10a0011a    ; 02c18: v_mul_f32_e32 v80, v26, v0
+    dd 0xcc284002, 0x0a020124    ; 02c1c: v_pk_mul_f32 v[2:3], v[36:37], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28400a, 0x0a020126    ; 02c24: v_pk_mul_f32 v[10:11], v[38:39], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284012, 0x0a020128    ; 02c2c: v_pk_mul_f32 v[18:19], v[40:41], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284026, 0x0a020134    ; 02c34: v_pk_mul_f32 v[38:39], v[52:53], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284028, 0x0a020136    ; 02c3c: v_pk_mul_f32 v[40:41], v[54:55], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28402a, 0x0a020138    ; 02c44: v_pk_mul_f32 v[42:43], v[56:57], v[0:1] op_sel_hi:[1,0]
+    dd 0x10a2011b    ; 02c4c: v_mul_f32_e32 v81, v27, v0
+    dd 0xcc28401a, 0x0a02012c    ; 02c50: v_pk_mul_f32 v[26:27], v[44:45], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284022, 0x0a02012e    ; 02c58: v_pk_mul_f32 v[34:35], v[46:47], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284024, 0x0a020130    ; 02c60: v_pk_mul_f32 v[36:37], v[48:49], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28402c, 0x0a02013c    ; 02c68: v_pk_mul_f32 v[44:45], v[60:61], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28402e, 0x0a02013e    ; 02c70: v_pk_mul_f32 v[46:47], v[62:63], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284030, 0x0a020140    ; 02c78: v_pk_mul_f32 v[48:49], v[64:65], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284032, 0x0a020104    ; 02c80: v_pk_mul_f32 v[50:51], v[4:5], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284034, 0x0a020106    ; 02c88: v_pk_mul_f32 v[52:53], v[6:7], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284036, 0x0a020108    ; 02c90: v_pk_mul_f32 v[54:55], v[8:9], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284038, 0x0a02010c    ; 02c98: v_pk_mul_f32 v[56:57], v[12:13], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28403a, 0x0a02010e    ; 02ca0: v_pk_mul_f32 v[58:59], v[14:15], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28403c, 0x0a020110    ; 02ca8: v_pk_mul_f32 v[60:61], v[16:17], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284014, 0x0a020114    ; 02cb0: v_pk_mul_f32 v[20:21], v[20:21], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284016, 0x0a020116    ; 02cb8: v_pk_mul_f32 v[22:23], v[22:23], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284018, 0x0a020118    ; 02cc0: v_pk_mul_f32 v[24:25], v[24:25], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28401c, 0x0a02011c    ; 02cc8: v_pk_mul_f32 v[28:29], v[28:29], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc28401e, 0x0a02011e    ; 02cd0: v_pk_mul_f32 v[30:31], v[30:31], v[0:1] op_sel_hi:[1,0]
+    dd 0xcc284020, 0x0a020120    ; 02cd8: v_pk_mul_f32 v[32:33], v[32:33], v[0:1] op_sel_hi:[1,0]
+    dd 0xd76d0000, 0x02028501    ; 02ce0: v_cvt_pk_bf16_f32 v0, v1, v66
+    dd 0xd76d0001, 0x02020702    ; 02ce8: v_cvt_pk_bf16_f32 v1, v2, v3
+    dd 0xd76d0002, 0x0202170a    ; 02cf0: v_cvt_pk_bf16_f32 v2, v10, v11
+    dd 0xd76d0008, 0x02028f45    ; 02cf8: v_cvt_pk_bf16_f32 v8, v69, v71
+    dd 0xd76d0009, 0x02024f26    ; 02d00: v_cvt_pk_bf16_f32 v9, v38, v39
+    dd 0xd76d000a, 0x02025328    ; 02d08: v_cvt_pk_bf16_f32 v10, v40, v41
+    dd 0xd76d000b, 0x0202572a    ; 02d10: v_cvt_pk_bf16_f32 v11, v42, v43
+    dd 0xd76d0003, 0x02022712    ; 02d18: v_cvt_pk_bf16_f32 v3, v18, v19
+    dd 0xd76d0004, 0x02028943    ; 02d20: v_cvt_pk_bf16_f32 v4, v67, v68
+    dd 0xd76d0005, 0x0202371a    ; 02d28: v_cvt_pk_bf16_f32 v5, v26, v27
+    dd 0xd76d0006, 0x02024722    ; 02d30: v_cvt_pk_bf16_f32 v6, v34, v35
+    dd 0xd76d0007, 0x02024b24    ; 02d38: v_cvt_pk_bf16_f32 v7, v36, v37
+    dd 0xd76d000c, 0x02029348    ; 02d40: v_cvt_pk_bf16_f32 v12, v72, v73
+    dd 0xd76d000d, 0x02025b2c    ; 02d48: v_cvt_pk_bf16_f32 v13, v44, v45
+    dd 0xd76d000e, 0x02025f2e    ; 02d50: v_cvt_pk_bf16_f32 v14, v46, v47
+    dd 0xd76d000f, 0x02026330    ; 02d58: v_cvt_pk_bf16_f32 v15, v48, v49
+    dd 0xd76d0010, 0x0202974a    ; 02d60: v_cvt_pk_bf16_f32 v16, v74, v75
+    dd 0xd76d0011, 0x02026732    ; 02d68: v_cvt_pk_bf16_f32 v17, v50, v51
+    dd 0xd76d0012, 0x02026b34    ; 02d70: v_cvt_pk_bf16_f32 v18, v52, v53
+    dd 0xd76d0013, 0x02026f36    ; 02d78: v_cvt_pk_bf16_f32 v19, v54, v55
+    dd 0xbf880f9f    ; 02d80: s_wait_alu depctr_va_vdst(0)
+    dd 0xdb7c0020, 0x00000846    ; 02d84: ds_store_b128 v70, v[8:11] offset:32
+    dd 0xdb7c0000, 0x00000046    ; 02d8c: ds_store_b128 v70, v[0:3]
+    dd 0xdb7c0010, 0x00000446    ; 02d94: ds_store_b128 v70, v[4:7] offset:16
+    dd 0xdb7c0030, 0x00000c46    ; 02d9c: ds_store_b128 v70, v[12:15] offset:48
+    dd 0xdb7c0040, 0x00001046    ; 02da4: ds_store_b128 v70, v[16:19] offset:64
+    dd 0xbf88ff8f    ; 02dac: s_wait_alu depctr_vm_vsrc(3)
+    dd 0xd76d0000, 0x02029b4c    ; 02db0: v_cvt_pk_bf16_f32 v0, v76, v77
+    dd 0xd76d0001, 0x02027338    ; 02db8: v_cvt_pk_bf16_f32 v1, v56, v57
+    dd 0xd76d0002, 0x0202773a    ; 02dc0: v_cvt_pk_bf16_f32 v2, v58, v59
+    dd 0xd76d0003, 0x02027b3c    ; 02dc8: v_cvt_pk_bf16_f32 v3, v60, v61
+    dd 0xbf88ff8b    ; 02dd0: s_wait_alu depctr_vm_vsrc(2)
+    dd 0xd76d0004, 0x02029f4e    ; 02dd4: v_cvt_pk_bf16_f32 v4, v78, v79
+    dd 0xd76d0005, 0x02022b14    ; 02ddc: v_cvt_pk_bf16_f32 v5, v20, v21
+    dd 0xd76d0006, 0x02022f16    ; 02de4: v_cvt_pk_bf16_f32 v6, v22, v23
+    dd 0xd76d0007, 0x02023318    ; 02dec: v_cvt_pk_bf16_f32 v7, v24, v25
+    dd 0xbf884f9f    ; 02df4: s_wait_alu depctr_va_vdst(4)
+    dd 0xdb7c0050, 0x00000046    ; 02df8: ds_store_b128 v70, v[0:3] offset:80
+    dd 0xbf88ff83    ; 02e00: s_wait_alu depctr_vm_vsrc(0)
+    dd 0xd76d0000, 0x0202a350    ; 02e04: v_cvt_pk_bf16_f32 v0, v80, v81
+    dd 0xd76d0001, 0x02023b1c    ; 02e0c: v_cvt_pk_bf16_f32 v1, v28, v29
+    dd 0xd76d0002, 0x02023f1e    ; 02e14: v_cvt_pk_bf16_f32 v2, v30, v31
+    dd 0xd76d0003, 0x02024320    ; 02e1c: v_cvt_pk_bf16_f32 v3, v32, v33
+    dd 0xbf884f9f    ; 02e24: s_wait_alu depctr_va_vdst(4)
+    dd 0xdb7c0060, 0x00000446    ; 02e28: ds_store_b128 v70, v[4:7] offset:96
+    dd 0xbf880f9f    ; 02e30: s_wait_alu depctr_va_vdst(0)
+    dd 0xdb7c0070, 0x00000046    ; 02e34: ds_store_b128 v70, v[0:3] offset:112
+    dd 0xbfc60000    ; 02e3c: s_wait_dscnt 0x0
+    dd 0xbe804ec1    ; 02e40: s_barrier_signal -1
+    dd 0xbf94ffff    ; 02e44: s_barrier_wait 0xffff
+    dd 0xd0714001, 0x7c080000, 0x7c7c4004    ; 02e48: tensor_store_from_lds s[4:7], s[64:71] scope:SCOPE_DEV
+    dd 0x7e000000    ; 02e54: v_nop
+    dd 0xbfcb0000    ; 02e58: s_wait_tensorcnt 0x0
+    dd 0xbfb00000    ; 02e5c: s_endpgm
