@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/main.asm - Zero-Libc Qwen4-35B-A3B RDNA4 (/dev/kfd) Engine
 ;
@@ -5904,8 +5908,14 @@ run_cb_server:
     cmp eax,[rbp+CBSlot.n_prompt]
     jb .cb_sched_loop           ; more chunks left; re-poll stdin between chunks!
 %else
-    ; Token-by-token prefill (gfx1201): up to 32 prompt tokens per tick
-    mov r12d,32
+    ; Token-by-token prefill (gfx1201): up to CB_PF_TICK prompt tokens per tick. Every tick starts on a
+    ; multiple of CB_PF_TICK, so a block of 8 DFlash2 tap rows is filled and absorbed within one tick:
+    ; the decode tick of another slot, which writes the same tap rows, cannot come in between.
+%define CB_PF_TICK      32
+%if (CB_PF_TICK % 8) != 0
+%error "CB_PF_TICK must be a multiple of 8 (one block of DFlash2 tap rows)"
+%endif
+    mov r12d,CB_PF_TICK
     mov r14d,[rbp+CBSlot.pf_pos]
     mov r13d,[rbp+CBSlot.n_prompt]
 .pf_tok_lp:
@@ -5934,6 +5944,26 @@ run_cb_server:
     xor ecx,ecx                 ; do_lm_head = 0
     call qwen4_mtp_step
 .pf_tok_no_mtp:
+    ; DFlash2: the trunk taps of the prompt go into the drafter's KV ring, as in the CLI prefill
+    ; (a PF_CHUNK prefill does it in qwen4_prefill_chunk). qwen4_forward_token leaves the taps of
+    ; position p in tap row p & 7: absorb when the 8 rows are full and at the end of the prompt.
+    cmp dword [g_df_enabled],0
+    je .pf_tok_no_abs
+    mov eax,r14d
+    and eax,7
+    cmp eax,7
+    je .pf_tok_abs
+    lea eax,[r14d+1]
+    cmp eax,r13d
+    jb .pf_tok_no_abs
+.pf_tok_abs:
+    mov edi,r14d
+    and edi,~7                  ; first position of this block of up to 8
+    mov esi,r14d
+    sub esi,edi
+    inc esi                     ; count in 1..8
+    call df_absorb_n
+.pf_tok_no_abs:
     inc r14d
     dec r12d
     jmp .pf_tok_lp
