@@ -67,7 +67,7 @@ class ComputeTest(unittest.TestCase):
 
     def test_docs_only(self):
         self.assertEqual(tags.compute(files("docs/ARCHITECTURE.md", "README.md")), ("all", "docs", ["docs"]))
-        self.assertEqual(tags.compute(files("arch/gfx950/AGENTS.md")), ("gfx950", "docs", ["docs", "gfx950"]))
+        self.assertEqual(tags.compute(files("arch/gfx1151/README.md")), ("gfx1151", "docs", ["docs", "gfx1151"]))
 
     def test_md_file_does_not_set_the_area_of_a_code_pr(self):
         result = tags.compute(files("serving/README.md", "arch/gfx1250/engines/ergo/a.asm"))
