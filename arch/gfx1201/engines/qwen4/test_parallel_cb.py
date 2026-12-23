@@ -327,7 +327,7 @@ def run_cb_test(engine_path, model_dir, prompt_ids_list, max_new=64, boundary=No
     if boundary is not None:
         print("\n=== Phase 5: Mixed Context Lengths Across the 512-Position Boundary ===", flush=True)
     if boundary is not None and max_slots < 3:
-        # 2 active slots decode with per-slot MTP steps: it takes a 3rd stream to get a fused pass
+        # 2 active slots normally decode with per-slot MTP steps: a 3rd stream makes every pass a fused one
         print("  SKIPPED: needs 3 slots", flush=True)
     elif boundary is not None:
         short_ids, long_ids = boundary
@@ -351,12 +351,12 @@ def run_cb_test(engine_path, model_dir, prompt_ids_list, max_new=64, boundary=No
                 if got == want:
                     continue
                 ok = False
-                at = next((i for i, (x, y) in enumerate(zip(got, want)) if x != y), min(len(got), len(want)))
-                print(
-                    f"    MISMATCH pt={len(ids)} at out[{at}] (pos {len(ids) + at}): "
-                    f"len={len(got)} ref_len={len(want)}",
-                    flush=True,
-                )
+                for pos_i, (x, y) in enumerate(zip(got, want)):
+                    if x != y:
+                        print(f"    MISMATCH pt={len(ids)} at out[{pos_i}]: got={x} ref={y}", flush=True)
+                        break
+                else:
+                    print(f"    MISMATCH pt={len(ids)} len={len(got)} ref_len={len(want)}", flush=True)
             print(f"  {label}: {'EXACT PASS' if ok else 'FAIL'} (wall={time.monotonic() - t0:.2f}s)", flush=True)
             if not ok:
                 all_pass = False

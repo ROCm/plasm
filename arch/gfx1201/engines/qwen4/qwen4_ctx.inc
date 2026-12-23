@@ -108,10 +108,10 @@
 ;   f. k_qsa_combine   (barrier) merge chunks, / sum, * sigmoid(gate) -> ACT_ATTN_OUT f32 [rows][16][256]
 ;   then Plasm's run_quant_q8_1 + attn_output GEMV as before.
 ; Decode (main.asm qsa_attn_layer and qsa_attn_layer_cb) replaces e and f by one dense launch (k_qsa_attn_pf, or
-; k_gqa_gate_fast with F32 K/V) for a row with pos + 1 <= QSA_SHORT_CELLS. The dense launch and e + f round
-; differently once a row has more than one chunk, so the choice is made per row from that row's position
-; alone, never from the other rows of the step or the other slots of a fused pass: a row then gets the same
-; kernel in an MTP step, a DFlash-2 step and a fused SERVE_CB pass, and a stream keeps its solo tokens.
+; k_gqa_gate_fast with F32 K/V) for a row with pos + 1 <= QSA_SHORT_CELLS. The dense launch and e + f do not
+; round alike, so the choice is made per row from that row's position alone, never from the other rows of
+; the step or the other slots of a fused pass: a row gets the same attention kernel in an MTP step, a
+; DFlash-2 step and a fused SERVE_CB pass.
 ; Prefill (prefill_qwen4.asm): call c..f per group of <= 8 rows in position order (each group sees the raw keys and pooled
 ; keys of earlier groups), with ncols = llama's value for its ubatch if exact tie order matters.
 ; ============================================================================
@@ -127,6 +127,9 @@
 %define QSA_TOPB            512         ; top_k 2048 / kpool 4 blocks
 %define QSA_DENSE_NV        512         ; nv <= 512: every visible block is selected
 %define QSA_SHORT_CELLS     512         ; decode row with pos + 1 <= 512: one dense launch (section 4)
+%if QSA_SHORT_CELLS > (4 * QSA_DENSE_NV + 3)
+%error "QSA_SHORT_CELLS: the dense decode launch gets no selection rows, so a short row must be dense"
+%endif
 %define QSA_B_MAX           64          ; rows per QSA launch (fills all 64 R9700 CUs on topk, 8x less score IP traffic)
 %define QSA_CHUNK           64          ; cells per attention chunk
 %define QSA_NCH             33          ; ceil((4*512 + 3) / 64) chunks per row

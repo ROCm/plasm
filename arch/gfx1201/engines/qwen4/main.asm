@@ -3899,7 +3899,8 @@ qsa_attn_layer_cb:
 .qcb_ip_done:
 
     ; d. Step d of qsa_attn_layer, slot by slot: each slot's own position picks its kernel in stage e,
-    ;    whatever the other slots of the pass hold. Only the split-K slots take d1, d2 and f.
+    ;    whatever the other slots of the pass hold. A short slot is done after stage e; the others take f,
+    ;    and d1 and d2 when their row is sparse.
     ; d1. k_qsa_score for any sparse slot (nv = (pos + 1) >> 2 > QSA_DENSE_NV)
     mov dword [rsp+16],1        ; first_sparse = 1
     xor r12d,r12d
