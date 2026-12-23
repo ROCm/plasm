@@ -5,7 +5,7 @@
 """Test and timing of k_cb_router_big_ergo against numpy and the kernels it replaces.
 
   python3 tests/router_big_test.py check [--M 225,998] [--ranks 0,1,2,3] [--data normal|ties|wide|hot] [--tile 16|32|64|128]
-  python3 tests/router_big_test.py time  [--M 256,512,998] [--iters 40] [--tile ...] [--only current,fused,DIR:STAGES:TLOG,..]
+  python3 tests/router_big_test.py time  [--M 256,512,998] [--iters 40] [--tile ...] [--only current,fused,DIR:WAVES:STAGES:TLOG,..]
 
 check, for every M and rank:
   - logits of the fused kernel against float64 numpy, and against the current router GEMM
@@ -30,8 +30,7 @@ ap.add_argument("--tile", type=int, default=64, choices=(16, 32, 64, 128), help=
 ap.add_argument("--runs", type=int, default=3, help="check: runs of the fused kernel before its outputs are read")
 ap.add_argument("--warm", type=int, default=2); ap.add_argument("--iters", type=int, default=40)
 ap.add_argument("--nw", type=int, default=62); ap.add_argument("--only", default="current,fused")
-ap.add_argument("--stages", type=int, default=0, help="LDS stages of the image (default: as the engine chooses it)")
-ap.add_argument("--tlog", type=int, default=1, help="TLOG of the image")
+ap.add_argument("--variant", default="4:4:1", help="WAVES:STAGES:TLOG of the image")
 ap.add_argument("--image", default="k_cb_router_big_ergo"); ap.add_argument("--spin", type=int, default=0)
 ap.add_argument("--build", default=os.environ.get("AR_KDIR", str(HERE.parent / "build")))
 ap.add_argument("--new-build", default=None, help="directory of the fused image (default --build)")
@@ -41,7 +40,7 @@ a = ap.parse_args()
 Ms = [int(v) for v in a.M.split(",")]; ranks = [int(v) for v in a.ranks.split(",")]
 wd = Path(a.work); wd.mkdir(parents=True, exist_ok=True); B = a.build; NB = a.new_build or B
 H, NE, MM, SCALE = 8192, 256, 2048, np.uint32(0x403504F3); BM = a.tile
-UNIT, UPT = 64, 64                              # rows a row tile, workgroups a row tile
+UNIT, UPT = 64, 64                              # rows a row tile, waves a row tile
 
 def enc(f):
     u = np.ascontiguousarray(f, np.float32).view(np.uint32)
@@ -94,12 +93,10 @@ def bucket(M, t):
     return head(BK[BM], 256, 64, 2048, 64) + [f"arg 0 ptr ids{t}", f"arg 8 ptr te{t}", f"arg 16 ptr tt{t}", f"arg 24 ptr sl{t}", f"arg 32 ptr mt{t}",
         f"arg 40 u32 {M}", f"arg 44 u32 {max_tiles(M)}", "arg 48 u32 0", "arg 52 u32 0", "arg 56 u64 0"]
 prev = [0, 0]                                   # scratch buffer of the last fused dispatch, its rows
-def fused(M, r, wn, lo, t, v=None):             # v: image directory, stages, tlog
-    d, st, tl = v or (NB, a.stages, a.tlog); im = a.image
-    if not st: st = 3 if M <= 1024 else 2; im += "" if M <= 1024 else "_s2"
-    im = im.replace("_ergo_s2", "_s2_ergo")
-    nt = cd(M, UNIT); p, mp = prev; prev[:] = 1 - p, M
-    return head(im, 32, nt * UPT + cd(M, 32 << tl) + 3, st * 18432, 144, d) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", f"arg 24 ptr part{1 - p}", "arg 32 null",
+def fused(M, r, wn, lo, t, v=None):             # v: DIR:WAVES:STAGES:TLOG
+    d, wv, st, tl = (v or f"{NB}:{a.variant}").split(":"); wv, st, tl = int(wv), int(st), int(tl)
+    nt = cd(M, UNIT) if wv == 1 else 2 * cd(M, 2 * UNIT); p, mp = prev; prev[:] = 1 - p, M
+    return head(a.image, 32 * wv, cd(nt * UPT + cd(M, 32 << tl) + 3, wv), st * (18432 if wv == 1 else 36864), 144, d) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", f"arg 24 ptr part{1 - p}", "arg 32 null",
         f"arg 40 ptr ids{t}", f"arg 48 ptr wts{t}", f"arg 56 ptr te{t}", f"arg 64 ptr tt{t}", f"arg 72 ptr sl{t}", f"arg 80 ptr mt{t}", f"arg 88 u32 {M}",
         f"arg 92 u32 {max_tiles(M)}", f"arg 96 u32 {r}", f"arg 100 u32 {SCALE}", "arg 104 ptr err", f"arg 112 ptr {lo}" if lo else "arg 112 null",
         f"arg 120 u32 {a.spin}", f"arg 124 u32 {nt}", f"arg 128 ptr part{p}", f"arg 136 u32 {mp}", f"arg 140 u32 {BM.bit_length() - 1}"]
@@ -169,7 +166,7 @@ def timing():
             prev[1] = max(prev[1], M)               # the list repeats: its first dispatch also cleans up after the last
             for i in range(nw):
                 if n == "fused": L += fused(M, r, f"w{i}", None, "n") + ["stage"]
-                elif ":" in n: d, st, tl = n.split(":"); L += fused(M, r, f"w{i}", None, "n", (d, int(st), int(tl))) + ["stage"]
+                elif ":" in n: L += fused(M, r, f"w{i}", None, "n", n) + ["stage"]
                 else: L += sum((g + ["stage"] for g in gemm(M, f"w{i}", "lc")), []) + top8(M, r, "lc", "c") + ["stage"] + bucket(M, "c") + ["stage"]
             L.append(f"timestaged {a.warm} {a.iters}"); lab.append((M, n))
     L.append(f"dump err {wd}/err.bin 0 4")
