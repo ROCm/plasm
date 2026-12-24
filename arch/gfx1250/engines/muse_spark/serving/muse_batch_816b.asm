@@ -209,7 +209,8 @@ default rel
 %define CK_XGMI_BARRIER         90
 %define CK_SWIGLU               91
 %define CK_LMHEAD_ARGMAX        92
-%assign CK_COUNT 93
+%define CK_GEMM_BF16_N128_SA    93
+%assign CK_COUNT 94
 %ifdef CB_S3
 %assign CK_S3 CK_COUNT
 %assign CK_COUNT CK_COUNT+1
@@ -816,6 +817,7 @@ kn_cb_35:           db 'k_f32_to_bf16.bin',0
 kn_cb_36:           db 'k_xgmi_barrier_8gpu.bin',0
 kn_cb_37:           db 'k_swiglu_muse.bin',0
 kn_cb_38:           db 'k_lmhead_softcap_argmax.bin',0
+kn_cb_n128_sa:      db 'k_cb_gemm_bf16_n128_sa_tdm.bin',0
 
 %ifdef CB_S3
 kn_cb_s3: db 'k_cb_gqa_prefill64_fp8.bin',0
@@ -943,6 +945,7 @@ cb_kname_tbl:
     dq kn_cb_30, kn_cb_31
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
+    dq kn_cb_n128_sa
 %ifdef CB_S3
     dq kn_cb_s3
 %endif
@@ -6990,7 +6993,13 @@ cb_disp_gemm_bf16_opt:
     mov     rbp, rax                ; rbp = CbGpuWs*
 
     mov     edi, ebx
+%ifndef N128SA_OFF
+    ; M < 24: split-A n128 kernel (each wave stages one quarter of the 16-row A tile in LDS;
+    ; same WMMA chain, K order, partial stores and grid -> bit-exact).
+    mov     esi, CK_GEMM_BF16_N128_SA
+%else
     mov     esi, CK_GEMM_BF16_N128
+%endif
     cmp     dword [rsp + 24], 0
     je      .got_kid
     mov     esi, CK_GEMM_BF16_M32
