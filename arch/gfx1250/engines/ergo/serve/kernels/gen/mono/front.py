@@ -24,7 +24,7 @@ T = R.T
 class Front(Phase):
     num, name = 7, "front"
     waves = "C"
-    needs, gives = ("XF",), ("XF8", "LOGP", "SPP")                 # XF8: written here in the cut 7-14 only
+    needs, gives = ("XF",), ("XF8", "LOGP", "SPP")                 # XF8: written here only when phases 1-6 are not in the image
     cells, lds = ("RT", "SU"), ("BANK0", "XIN", "XE")
 
     @property

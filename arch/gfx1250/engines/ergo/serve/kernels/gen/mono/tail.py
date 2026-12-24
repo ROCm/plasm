@@ -363,7 +363,7 @@ class Tail(Phase):
                 for i in range(4):
                     a.store(va_in, ones, p, o + g * BOX[n].stride["src"] + 8 * i * BOX[n].stride["c"], "DEV")
         if p14:
-            if self.build.cfg.phases[0] <= 6:                      # in the cut 7-14 nobody writes XF
+            if self.build.cfg.phases[0] <= 6:                      # without phases 1-6 nobody writes XF
                 for i in range(4):
                     a.store(xf.va, ones, xf.p, xf.o + 16 * 512 * i, "DEV")
             xf8.reset(a, ones)

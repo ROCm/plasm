@@ -106,7 +106,7 @@ class Build:
         a.i(f"v_and_b32_e32 {R.VTILE}, 15, {R.VLANE}")
         a.i(f"v_and_b32_e32 {R.VS[0]}, 16, {R.VLANE}")
         a.i(f"v_lshl_add_u32 {R.VTILE}, {R.VTILE}, 5, {R.VS[0]}")
-        a.c("LDS: waves 0-7 clear CTRL, wave 8 RMASK; the only barrier of the kernel")
+        # waves 0-7 clear CTRL, wave 8 RMASK; the only barrier of the kernel
         ready = a.newlabel("en")
         a.i(f"s_cmp_gt_u32 {t}, 8")
         a.br("scc1", ready)

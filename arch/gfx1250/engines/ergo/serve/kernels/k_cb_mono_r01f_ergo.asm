@@ -22,7 +22,6 @@ bits 64
     dd 0x3606008F             ; v_and_b32_e32 v3, 15, v0
     dd 0x37F80090             ; v_and_b32_e32 v252, 16, v0
     dd 0xD6460003, 0x07F10B03 ; v_lshl_add_u32 v3, v3, 5, v252
-; LDS: waves 0-7 clear CTRL, wave 8 RMASK; the only barrier of the kernel
     dd 0xBF088850             ; s_cmp_gt_u32 s80, 8
     R4_S_CBRANCH_SCC1 .en_1
     dd 0x84528950             ; s_lshl_b32 s82, s80, 9

@@ -47,7 +47,7 @@ ergo_mono_global:   dd 1
 ergo_mono_reqs:     dd 2
 ergo_mono_off:      dd 0
 ergo_mono_flags:    dd 6                ; bit 0 row skip (needs a K-major w2: off), 1 two TDMs a loader, 2 read-back landing flag
-ergo_mono_bound:    dd 5000000          ; wait limit a layer in 10 ns ticks; 0 = none (emulator)
+ergo_mono_bound:    dd 5000000          ; wait limit a layer in REALTIME ticks (100 MHz); 0 = none (emulator)
 ergo_mono_sleep:    dd 1                ; s_sleep of the poll loops
 ergo_mono_stamps:   dq 0
 cb_mono_cutw:       dw 0, 0x0601, 0x0E07, 0x0E01        ; kernarg cut by ergo_mono_cut
