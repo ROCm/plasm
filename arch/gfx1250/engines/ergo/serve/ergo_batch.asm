@@ -530,6 +530,7 @@ struc CbGpuWs
 endstruc
 ; the largest up pass of a barrier-free pair: 16-row tiles below ERGO_T4_DF_M32_MIN_M rows, else 16 workgroups a tile (all have 4 waves)
 %define CB_MOE_FLAGS            (4 * 32 * CB_MAX_TILES)
+%define CB_MOE_EPOCH_MAX        0xFFFF0000      ; the flag values start again at 1 in the first step that finds the counter here
 %define CB_RF_MAX_M             224             ; rows k_cb_router_fused_ergo takes
 %define CB_RF_PART_B            (CB_RF_MAX_M * 32768)
 %define CB_RF_BYTES             (2 * CB_RF_PART_B + 4096)
@@ -881,7 +882,8 @@ ergo_moe_fused_c4:  dd 0                ; 1: that dispatch goes out in clusters 
 cb_mf_now:          dd 0                ; this step takes that path
 global ergo_moe_df
 ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
-cb_moe_epoch:       times CB_MAX_GPUS dd 0      ; ... its flag value: a new one for every layer of every step
+global cb_moe_epoch
+cb_moe_epoch:       times CB_MAX_GPUS dd 0      ; ... its flag value: a new one for every layer of every step (cb_moe_epoch_wrap)
 cb_kern_count:      dd CK_COUNT
 ergo_swa_cap:       dd 4                ; max split-KV count of the sliding-window layers
 ergo_swa1_min:      dd 512              ; ... which take one split in steps of more rows than this (0 = never)
@@ -6099,6 +6101,32 @@ cb_shq2_start:
 %%ret:
 %endmacro
 
+; The barrier-free expert passes wait for flag == epoch. Tiles that no step used for a long time keep old flags, so before the
+; 32-bit counter wraps the flags are cleared and it starts again at 1. Between two steps, all GPUs idle. A flag line that a GPU
+; still has in its cache holds a value just below CB_MOE_EPOCH_MAX, which no layer waits for after the restart.
+cb_moe_epoch_wrap:
+    push    rbx
+    xor     ebx, ebx
+.g:
+    cmp     ebx, [g_n_gpus]
+    jge     .done
+    cmp     dword [cb_moe_epoch + rbx*4], CB_MOE_EPOCH_MAX
+    jb      .next
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rdi, [rax + CbGpuWs.moe_flags]
+    xor     eax, eax
+    mov     ecx, CB_MOE_FLAGS
+    rep stosd
+    mov     [cb_moe_epoch + rbx*4], eax
+    sfence
+.next:
+    inc     ebx
+    jmp     .g
+.done:
+    pop     rbx
+    ret
+
 ; ============================================================================
 ; i32 ergo_cb_forward(rdi = const CbFwdArgs *args) -> eax = 0 or < 0
 ; 64-layer ragged paged continuous-batching Ergo forward (TP4/EP4)
@@ -6594,6 +6622,7 @@ cb_forward_inner:
     mov     rdi, [rsp + 0]
     mov     esi, [rsp + 8]
     call    cb_mono_setup           ; monokernel step: gates and unit plan
+    call    cb_moe_epoch_wrap
 
     ; --- Stage 0: F32 embedding rows -> x_hidden (host gather into CPU-visible VRAM) ---
     ; GPUs are idle here (every forward ends in kfd_mgpu_sync_all). The first
