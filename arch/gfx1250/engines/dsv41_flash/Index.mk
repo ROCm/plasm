@@ -6,9 +6,10 @@ NASM ?= nasm
 BUILD ?= build/index
 TESTS := ../../tests/dsv41_flash
 K := k_dsv41_index_h32
+H32 := $(K) $(K)_w3_wg128 $(K)_w3_c4
 
 .PHONY: index index-check
-index: $(BUILD)/$(K).bin $(BUILD)/dsv41_index.o $(BUILD)/dsv41_attention_rows.o
+index: $(H32:%=$(BUILD)/%.bin) $(BUILD)/dsv41_index.o $(BUILD)/dsv41_attention_rows.o
 
 $(BUILD):
 	mkdir -p $@
@@ -16,16 +17,16 @@ $(BUILD):
 $(BUILD)/dsv41_index.o: dsv41_index.c dsv41_index.h | $(BUILD)
 	$(CC) -std=c11 -O3 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c $< -o $@
 
-$(BUILD)/$(K).o: kernels/$(K).s | $(BUILD)
+$(H32:%=$(BUILD)/%.o): $(BUILD)/%.o: kernels/%.s | $(BUILD)
 	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
 
-$(BUILD)/$(K).text: $(BUILD)/$(K).o
+$(H32:%=$(BUILD)/%.text): %.text: %.o
 	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.text $< $@
 
-$(BUILD)/$(K).kd: $(BUILD)/$(K).o
+$(H32:%=$(BUILD)/%.kd): %.kd: %.o
 	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.rodata $< $@
 
-$(BUILD)/$(K).bin: kernels/$(K).asm $(BUILD)/$(K).text $(BUILD)/$(K).kd
+$(H32:%=$(BUILD)/%.bin): $(BUILD)/%.bin: kernels/%.asm $(BUILD)/%.text $(BUILD)/%.kd
 	$(NASM) -I$(BUILD)/ -f bin $< -o $@
 
 index-check: index
@@ -50,6 +51,14 @@ $(BUILD)/$(S).co: $(BUILD)/$(S).o
 $(BUILD)/$(S).bin: $(BUILD)/$(S).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
 	python3 -B $(TESTS)/check_select_barriers.py $< --count 8 --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S) $(BUILD)/$(S).asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+
+# All selection rounds of a phase in two launches (dsv41_select2.h)
+S2 := k_dsv41_select2_v4_filter k_dsv41_select2_v4_root
+.PHONY: select2
+select2: $(S2:%=$(BUILD)/%.bin)
+
+$(S2:%=$(BUILD)/%.bin): $(BUILD)/%.bin: kernels/%.asm | $(BUILD)
+	$(NASM) -f bin $< -o $@
 
 # Same entry point and task ABI. Keep both images so the engine can opt in at startup.
 .PHONY: select-pack select-pack-check

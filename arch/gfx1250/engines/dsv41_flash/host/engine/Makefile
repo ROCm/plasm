@@ -23,7 +23,7 @@ CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(MOE_INC)
 ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
-test: test_code_copies test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
+test: test_code_copies test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_engine_c64 test_engine_c64_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
 	$(MAKE) test_engine_tg4c test_engine_wide test_tg4c_oldrt test_router_tdm test_router_private
 	./test_router_private ok $(BLOBS)
 	./test_router_private nofast $(BLOBS)
@@ -102,6 +102,9 @@ test: test_code_copies test_lamport test_engine test_engine_tdm test_engine_tdm5
 	./test_engine_c512 c512_blobs $(BLOBS)
 	rm -rf c512_oldrt_blobs && mkdir c512_oldrt_blobs
 	./test_engine_c512_oldrt c512_oldrt_blobs $(BLOBS)
+	rm -rf c64_blobs && mkdir c64_blobs
+	./test_engine_c64 c64_blobs $(BLOBS)
+	./test_engine_c64_oldrt c64_blobs $(BLOBS)
 
 notg1v2: $(wildcard ../../hc/hc_build/*.bin)
 	rm -rf $@ && mkdir $@ && cp ../../hc/hc_build/*.bin $@/ && rm -f $@/*_tg1_v2_push.bin
@@ -175,6 +178,12 @@ test_engine_c512: test_engine_c512.c fake_kfd.c fake_kfd.h $(ENGINE) $(C512_BINS
 
 test_engine_c512_oldrt: test_engine_c512.c fake_kfd.c fake_kfd.h $(ENGINE) $(C512_BINS)
 	$(CC) $(CFLAGS) -DFAKE_NO_CLUSTER -o $@ test_engine_c512.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
+
+test_engine_c64: test_engine_c64.c fake_kfd.c fake_kfd.h $(ENGINE)
+	$(CC) $(CFLAGS) -o $@ test_engine_c64.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
+
+test_engine_c64_oldrt: test_engine_c64.c fake_kfd.c fake_kfd.h $(ENGINE)
+	$(CC) $(CFLAGS) -DFAKE_NO_CLUSTER -o $@ test_engine_c64.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
 
 # the same test on a fake runtime from before the cluster packets
 test_engine_oldrt: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)

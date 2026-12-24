@@ -46,7 +46,11 @@ MOE_BINS := \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_tile.bin \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin \
-	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_big_tile.bin
+	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_big_tile.bin \
+	$(BUILD)/k_dsv41_moe_gu_w4a8_v4_n32_tile.bin \
+	$(BUILD)/k_dsv41_moe_gu_w4a8_v5_n32_s2nb3.bin \
+	$(BUILD)/k_dsv41_moe_gu_w4a8_v5_n32_s2nb2.bin \
+	$(BUILD)/k_dsv41_moe_dn_w4a8_v4_b128_tile.bin
 
 MOE_CASES_DIR := $(BUILD)/moe_cases
 MOE_CASE_BINS := \
@@ -154,6 +158,15 @@ $(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin: kernels/k_dsv41_moe_dn_w4a8.
 
 $(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin: kernels/k_dsv41_moe_dn_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
 	$(NASM_301) $(KFLAGS) -DDSV41_DN_K640=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_DN_FAST=1 -DDSV41_MOE_SHARED_FP8=1 -DDSV41_MOE_SH_FIRST=1 -DDSV41_MOE_W2_TILE=1 -DDSV41_MOE_DN_NOWB=1 -DDSV41_DN_DEEP=1 -DDSV41_DN_NOINV=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_gu_w4a8_v4_n32_tile.bin: kernels/k_dsv41_moe_gu_w4a8_v4_n32.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DGR_S=2 -DGR_NB=2 -DGR_WTH=0x10 -DGR_EARLY=1 -DGR_NOWMMAWAIT=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_gu_w4a8_v5_n32_s2nb%.bin: kernels/k_dsv41_moe_gu_w4a8_v5_n32.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DGR_S=2 -DGR_NB=$* -DGR_WTH=0x10 -DGR_STH=0 -DGR_EARLY=1 -DGR_NOWMMAWAIT=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_dn_w4a8_v4_b128_tile.bin: kernels/k_dsv41_moe_dn_w4a8_v4_b128.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDR_S=5 -DDR_NB=2 -DDR_WTH=0x10 -DDR_STH=4 -DDR_EARLY_TDM=1 -DDR_NOWMMAWAIT=0 $< -o $@
 
 $(BUILD)/k_dsv41_moe_dn_w4a8_k640_big_tile.bin: kernels/k_dsv41_moe_dn_w4a8_k640_big_tile.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
 	$(NASM_301) $(KFLAGS) -DDSV41_MOE_CACHED=1 $< -o $@

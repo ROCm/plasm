@@ -485,11 +485,26 @@ static int build_attn(const B *c, uint8_t *out) {
     return 0;
 }
 
+/* DSV41_C64 GEMMs. The W_SH_GU image includes the SwiGLU: it writes B_SH_ACT and no f32 block. */
+static int build_gemm_c64(const B *c, uint8_t *out) {
+    GemmKargs k;
+    if (!dsv41_c64_gemm_ok(c->l)) return -1;
+    build_gemm(c, out);
+    if (c->l->wt != W_SH_GU) return 0;
+    put((uint8_t *)&k, out, sizeof k);
+    k.y = 0;
+    k.epi.q = P(va(c, B_SH_ACT)); k.epi.qs = P(sc(c, B_SH_ACT, MOE_KP));
+    k.epi.q_ld = (int)MOE_KP; k.epi.qs_ld = (int)(MOE_KP / 32);
+    put(out, &k, sizeof k);
+    return 0;
+}
+
 int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     if (dsv41_kernel_is_tdm(kernel)) return dsv41_kernels[kernel].blob != 0;
+    if (dsv41_kernel_is_c64_gemm(kernel)) return 1;
     switch (kernel) {
     case K_ENGRAM_GATE: case K_ENGRAM_GATHER: return b && b->engram;
-    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT:
+    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT2:
         return b && b->index;                 /* bound by dsv41_index_step for this step */
     case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
     case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE:
@@ -560,12 +575,17 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             if (grid) grid[i] = g;
             continue;
         }
+        if (dsv41_kernel_is_c64_gemm(l->kernel)) {
+            if (build_gemm_c64(&c, dst)) { *why = "gemm_c64 unsupported launch geometry"; return -1; }
+            if (grid) grid[i] = g;
+            continue;
+        }
         switch (l->kernel) {
         case K_ENGRAM_GATHER: case K_ENGRAM_GATE:
             if (!b->engram) { ++nb; g=0; break; }
             if (build_engram(&c,dst,ks)) { *why="bad Engram inputs"; return -1; }
             break;
-        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT:
+        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT2:
             if (!b->index) { ++nb; g = 0; break; }
             if (build_index(&c,dst,ks)) { *why="bad index launch"; return -1; }
             break;

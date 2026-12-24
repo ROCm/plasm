@@ -62,6 +62,7 @@ typedef enum {
     K_MOE_GU_SH,      /* routed GU + implicit shared chunks (tasks n_tasks..n_tasks+ceil(M/16)-1, FP8 weights) */
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_MOE_MONO,       /* k_dsv41_moe_mono_m16_e384: router + routed GU / DN + shared expert + push in one launch (target layers) */
+    K_SELECT2,        /* k_dsv41_select2_v4_{filter,root}: all K_SELECT rounds of an index layer in two launches (index planner) */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -82,7 +83,9 @@ typedef enum {
     K_GEMM_ENG_256,   /* Engram LDS cluster TDM MXFP8 GEMM: m256n416f (M 513..1024) */
     K_GEMM_ENG_END = K_GEMM_ENG_128 + 2,
     K_GEMM_WOB_128X160 = K_GEMM_ENG_END, /* WO_B 128x160 K=256 cluster TDM c4x2 PUSH-only (M 513..1024) */
-    K_COUNT
+    K_GEMM_C64_0,     /* DSV41_C64 GEMMs: K_GEMM_C64_0 + row of C64_GEMM (M > 96) */
+    K_GEMM_C64_END = K_GEMM_C64_0 + 11,
+    K_COUNT = K_GEMM_C64_END
 } Dsv41Kernel;
 
 typedef enum {
@@ -111,6 +114,8 @@ typedef enum {
     B_GEMM_PART,      /* K_GEMM_C8 partial sums; size 0 (not in the arena) while the opt-in is off */
     B_QKV_F,          /* WQKV_A output [16][1792] f32 for K_WQB_IN: overwritten, never accumulated, never zeroed */
     B_MOE_SYNC,       /* K_MOE_MONO counters + error word: zero between launches; size 0 while the opt-in is off */
+    B_SEL_SYNC,       /* K_SELECT2 counts per task: zero at init, zeroed again by the root launch; size 0 while the opt-in is off */
+    B_SEL_PAIRS,      /* K_SELECT2 candidate pairs, scratch; size 0 while the opt-in is off */
     B_COUNT
 } Dsv41Buf;
 
@@ -265,7 +270,8 @@ int dsv41_gemm_m32_enabled(void);
 /* opt-in (DSV41_GEMM_K4=1, requires DSV41_GEMM_PLANE=1): M in 65..96 (see PL_GEMM_MID_MIN_M) selected GEMMs run
  * k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32 tile, 8 waves = 256 thr, LDS 16384, ks=1).
  * Optional mask: bit0=W_WO_A, bit1=W_WQKV_A, bit2=W_COMP, bit3=W_WO_B (default 15 = these four), bit4=W_WQ_B
- * (off by default; replaces the M32X64 build for it; with DSV41_GEMM_K4_WIDE up to PL_GEMM_K4_WIDE_WQ_B rows). */
+ * (off by default; replaces the M32X64 build for it; with DSV41_GEMM_K4_WIDE up to PL_GEMM_K4_WIDE_WQ_B rows),
+ * bit5=W_SH_DN (off by default; with DSV41_GEMM_K4_WIDE up to PL_GEMM_K4_WIDE_LIMIT rows). */
 #define PL_GEMM_K4_BLOCK    256u
 #define PL_GEMM_K4_LDS      16384u
 void dsv41_kernels_use_gemm_k4(int on);
@@ -369,6 +375,31 @@ static inline int dsv41_kernel_is_engram_bigm(int k) { return k >= K_GEMM_ENG_12
 #define PL_WOB_128X160_LDS     311616u
 void dsv41_kernels_use_wob_128x160(int on);
 int  dsv41_wob_128x160_enabled(void);
+/* opt-in (DSV41_C64=1, needs DSV41_GEMM_PLANE=1 and cluster packets): kernels tuned for decode steps of
+ * 97..384 rows (17..64 running requests). Some also replace kernels of smaller and larger steps. Rows of each kernel:
+ * C64_GEMM and dsv41_launch_c64() in dsv41_step_plan.c. Weight layouts and argument blocks stay the same; the arena
+ * gets B_SEL_SYNC and B_SEL_PAIRS at its end. K_SELECT2 relies on the queue barriers: no overlap mode. */
+#define PL_C64_MID_M       256u
+#define PL_C64_MAX_M       384u
+#define PL_C64_DRAFT_MIN_M 80u      /* draft router: 5 rows per request, 16..64 requests */
+#define PL_C64_DRAFT_MAX_M 320u
+#define PL_SEL2_SYNC_TASK  (72u * 8u)          /* bytes per task */
+#define PL_SEL2_PAIR_TASK  (256u * 24u * 8u)
+enum {              /* images behind an existing kernel id */
+    C64_ROUTER_TARGET, C64_ROUTER_DRAFT, C64_SEAM, C64_HEAD, C64_BASE, C64_DUAL_QKV, C64_IQW, C64_H32, C64_H32_TILE4,
+    C64_CSA2, C64_INDEX_KEY, C64_GU_256, C64_GU_384, C64_GU_BIG, C64_DN, C64_ATTN_INV, C64_SEL_FILTER, C64_SEL_ROOT,
+    PL_C64_BLOBS
+};
+typedef struct { const char *blob; uint32_t block, lds, karg_size, bytes; uint64_t fnv; } Dsv41C64Blob;   /* fnv: FNV-1a of the image */
+extern const Dsv41C64Blob dsv41_c64_blobs[PL_C64_BLOBS];
+void dsv41_kernels_use_c64(int on);
+int  dsv41_c64_enabled(void);
+int  dsv41_launch_c64(const Dsv41Launch *l);     /* index into dsv41_c64_blobs, -1: the launch runs its usual image */
+int  dsv41_c64_gemm_ok(const Dsv41Launch *l);    /* K_GEMM_C64: weight, rows, shape, epilogue, slot, cluster and grid fit the image */
+static inline int dsv41_kernel_is_c64_gemm(int k) { return k >= K_GEMM_C64_0 && k < K_GEMM_C64_END; }
+uint32_t dsv41_head_wgs(uint32_t M);             /* LM head grids: target head (K_HEAD16, K_HEAD), draft head (K_BASE16, K_BASE) */
+uint32_t dsv41_base_wgs(uint32_t M);
+uint64_t dsv41_select2_tasks(uint32_t arena_max_m);   /* tasks B_SEL_SYNC and B_SEL_PAIRS hold */
 /* opt-in (DSV41_GEMM_TDM=mask, needs DSV41_GEMM_PLANE=1): GEMMs of the masked weights that read the n32k4
  * weight scales (dsv41_ws_n32k4.h). bit0 W_WQKV_A, bit1 W_WQ_B, bit2 W_WO_A, bit3 W_WO_B.
  * One table row = one blob with its packet shape and M range. To plug a kernel in, edit only its row (or
