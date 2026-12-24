@@ -6,6 +6,7 @@ packet processor; the kernel image is a stub. Checks packets, grids, kernarg byt
 cuts and the failure path against a python model.
 
   test_host.py BUILD [--ref REF_BUILD] [--work DIR]
+Run it from a folder without build/: the engine looks there for an image it does not find, and the missing-image cases then fail.
 BUILD: a built serve/build. REF_BUILD: the same of the source without the monokernel: packets and kernargs with the switch off
 must be byte identical. $NOGPU: optional wrapper script that blocks the GPU devices (run as: python3 $NOGPU cmd ..)."""
 import argparse, os, shutil, struct, subprocess, sys, tempfile
