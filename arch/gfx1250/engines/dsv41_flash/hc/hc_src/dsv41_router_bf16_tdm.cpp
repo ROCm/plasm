@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 large-batch BF16 router. Eight ordered K partials with a private LDS ring per wave.
 #ifndef RT_TAIL_COUNTS
@@ -66,7 +67,7 @@ struct RtShared {
 #ifndef RT_CPU
         alignas(16) uint16_t inputs[8][RT_DEPTH][64][RT_KT+8];
 #endif
-        float red[8][2][16][33];                      // 33,792 B: [kw][mt][j_row][col], 0 bank conflicts
+        float red[8][2][16][33];                      // 33,792 B: [kw][mt][j_row][col], 1 pad column: rows on different LDS banks
         struct {
             uint32_t mask[RT_MAX_E][RT_V3_MASKW];     //  9,216 B: tile pick bitmasks (6 u32/expert)
             int32_t  ids[RT_V3_MAX_PICKS];            //    768 B: tile pick expert ids (<= 192)
@@ -95,7 +96,7 @@ DEV float sqrt_softplus(float x) {
 
 // ------------------------------------------------- 32x32 BF16 WMMA scores (1x1x8)
 // Each wave computes 32x32 (2x2 WMMA tiles of 16x16x32) over 640 K columns (20 k-steps).
-// Bit-exact K-reduction order with k_dsv41_router and k_dsv41_router_big_v2.
+// Same K-reduction order as k_dsv41_router and k_dsv41_router_big_v2.
 #define RT_KW_V3     (RT_DIM / 8)                     // 640 columns per K-wave
 #define RT_KSTEPS_V3 (RT_KW_V3 / 32)                  // 20 WMMA k-steps
 
@@ -191,7 +192,7 @@ DEV void rt_mma_unit_v3(const Dsv41RouterArgs& a, int eb, int mb, int tid, RtSha
 }
 
 #else
-// CPU reference model of the exact same 32x32 WMMA unit and lane layout
+// CPU reference model of the same 32x32 WMMA unit and lane layout
 static void rt_mma_unit_v3_cpu(const Dsv41RouterArgs& a, int eb, int mb, RtShared& sh) {
     const bool two = mb * 32 + 16 < a.M;
     for (int kw = 0; kw < 8; ++kw) {
@@ -236,7 +237,7 @@ static void rt_mma_unit_v3_cpu(const Dsv41RouterArgs& a, int eb, int mb, RtShare
 #define RT_PUT(lv, v) (lv) = (v)
 #endif
 
-// 0-bank-conflict LDS reduction + 100% coalesced 128B global stores to part[row][eb*32 + 0..31].
+// LDS reduction, then stores to part[row][eb*32 + 0..31].
 DEV void rt_mma_reduce_v3(const Dsv41RouterArgs& a, int eb, int mb, int tid, RtShared& sh) {
     const int wave = tid >> 5, lane = tid & 31;
     const int col = ((lane & 8) << 1) | ((lane & 16) >> 1) | (lane & 7);
@@ -286,7 +287,7 @@ DEV void rt_ld4(const float* p, float* o) {
 #endif
 }
 
-// Vectorized 16-byte mask clear (9,216 B = 576 uint4 stores -> <= 3 iterations per thread, 3x smaller than v2).
+// Clears the pick masks (9,216 B) in 16-byte stores.
 DEV void rt_clear_masks(int tid, RtShared& sh) {
 #ifdef RT_CPU
     for (int i = tid; i < RT_MAX_E * RT_V3_MASKW; i += RT_THREADS) (&sh.u.b.mask[0][0])[i] = 0;
@@ -299,8 +300,7 @@ DEV void rt_clear_masks(int tid, RtShared& sh) {
 #endif
 }
 
-// Fast top-k selection for model pairs (E=384/top_k=6, E=128/top_k=3). Reads scores from a.part directly.
-// With RT_V3_TILE_M=32 and RT_CHOOSE_U=2: at most 2 loop iterations per wave (3x fewer than v2's 6 iters).
+// Top-k for the model pairs (E=384/top_k=6, E=128/top_k=3). Reads the scores from a.part.
 template<int N, int K>
 DEV void choose(const Dsv41RouterArgs& a, RtRows R, int tid, RtShared& sh) {
     static_assert(N % 4 == 0, "16-byte score loads");
@@ -447,7 +447,7 @@ DEV void rt_phase6b_generic(const Dsv41RouterArgs& a, int tid, RtShared& sh) {
 // scores : a.part + 0                  (M * E floats)
 // cnt    : a.part + M * E              (nt * E u32s, nt = ceil(M/32))
 // rank   : cnt + nt * E                (M * top_k u32s)
-// Total <= M*E + M*E + (6/32)*M*E = 2.1875*M*E << 8*M*E for ALL M >= 1, E >= 32, top_k <= 6.
+// Total <= M*E + M*E + (6/32)*M*E = 2.1875*M*E, inside the 8*M*E, for M >= 1, E >= 32, top_k <= 6.
 DEV int rt_v3_tiles(const Dsv41RouterArgs& a) { return (a.M + RT_V3_TILE_M - 1) / RT_V3_TILE_M; }
 DEV uint32_t* rt_cnt(const Dsv41RouterArgs& a) {
     return reinterpret_cast<uint32_t*>(a.part + (long long)a.M * a.E);
@@ -574,10 +574,9 @@ DEV void rt_final_counts(const Dsv41RouterArgs& a, int tid, RtShared& sh) {
 }
 #endif
 
-// Batched task scatter: RT_P7_BATCH picks in flight per thread so all global loads overlap.
-// Exact magic-multiply division for all top_k in 1..6 and p in 0..2048*top_k-1 (zero hardware div);
-// tile = token >> 5 because RT_V3_TILE_M == 32 (zero 64-bit multiply!).
-// Aligned u32x4 padding stores for slot==0 tail when live < 16 (Dsv41RouterTask is 208 B = 13*16 B).
+// Task scatter: RT_P7_BATCH picks per thread, all their global loads in flight together.
+// The magic multiply divides exactly for top_k in 1..6 and p in 0..2048*top_k-1. tile = token >> 5: RT_V3_TILE_M is 32.
+// Aligned u32x4 stores pad the slot 0 tail when live < 16 (Dsv41RouterTask is 208 B = 13*16 B).
 DEV void rt_tiled_phase7(const Dsv41RouterArgs& a, int tid, RtShared& sh) {
     const uint32_t total = (uint32_t)sh.toff[a.E - 1] + (uint32_t)sh.ntask[a.E - 1];
     if (total > uint32_t(a.max_tasks)) return;
@@ -735,9 +734,8 @@ extern "C" void dsv41_router_v3_cpu(const Dsv41RouterArgs* ap, int seed) {
 #define RT_V3_T 0
 #endif
 
-// Grid = ceil(M/32) * (E/32) workgroups of 256 threads (ZERO dummy WGs).
-// eb fastest, tile (=mb) slowest: all E/32 WGs of tile t share the same 32-row X slab in L2
-// and immediately launch tile t's Phase 5 + counts in parallel with later tiles' WMMA workgroups.
+// Grid = ceil(M/32) * (E/32) workgroups of 256 threads, eb fastest, tile (= mb) slowest: the E/32 workgroups of a
+// tile read the same 32-row X slab, and its phase 5 and counts run beside the WMMAs of later tiles.
 #if RT_V3_WPE > 0
 #define RT_V3_ATTR __attribute__((amdgpu_waves_per_eu(1, RT_V3_WPE)))
 #else

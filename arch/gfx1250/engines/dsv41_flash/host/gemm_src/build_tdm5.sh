@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 # Rebuild k_dsv41_gemm_mxfp8_m32x32_tdm5.bin from dsv41_gemm_mxfp8_m32x32_tdm5.cu
 # and verify byte-exact match against the checked-in NASM assembly.

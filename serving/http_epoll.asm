@@ -4,7 +4,7 @@
 ;
 ; ZERO undefined libc symbols (`nm -u http_epoll.o` is completely empty).
 ; All socket/bind/listen/accept4/epoll_create1/epoll_ctl/epoll_wait/read/write/
-; close/getsockname/connect calls invoke the Linux x86-64 syscall ABI directly.
+; close/shutdown/getsockname/connect calls invoke the Linux x86-64 syscall ABI directly.
 ; ============================================================================
 bits 64
 default rel
@@ -15,13 +15,13 @@ default rel
 %define SYS_close           3
 %define SYS_socket          41
 %define SYS_connect         42
+%define SYS_shutdown        48
 %define SYS_bind            49
 %define SYS_listen          50
 %define SYS_getsockname     51
 %define SYS_setsockopt      54
 %define SYS_epoll_wait      232
 %define SYS_poll            7
-%define SYS_shutdown        48
 %define SYS_clock_gettime   228
 %define POLLOUT             4
 %define SHUT_RDWR           2
@@ -55,9 +55,11 @@ global plasm_sys_epoll_wait
 global plasm_sys_read
 global plasm_sys_write
 global plasm_sys_close
+global plasm_sys_shutdown
 global plasm_sys_getsockname
 global plasm_sys_connect
 global plasm_http_listen_tcp
+global plasm_http_listen_tcp4
 global plasm_http_write_all
 
 ; int64_t plasm_sys_socket(int domain, int type, int protocol)
@@ -130,6 +132,12 @@ plasm_sys_close:
     syscall
     ret
 
+; int64_t plasm_sys_shutdown(int fd, int how)
+plasm_sys_shutdown:
+    mov     eax, SYS_shutdown
+    syscall
+    ret
+
 ; int64_t plasm_sys_getsockname(int fd, void *addr, uint32_t *addrlen)
 plasm_sys_getsockname:
     mov     eax, SYS_getsockname
@@ -147,17 +155,30 @@ plasm_sys_connect:
 ; Creates AF_INET SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC socket,
 ; sets SO_REUSEADDR=1, binds 127.0.0.1:port (port=0 => ephemeral),
 ; writes bound host-order port to *out_bound_port (if non-NULL),
-; and calls listen(fd, 128).
+; and calls listen(fd, 512).
 ; Returns listen_fd >= 0 on success, negative -errno on failure.
 ; ============================================================================
 plasm_http_listen_tcp:
+    mov     rdx, rsi                ; out_bound_port
+    mov     esi, edi                ; port
+    mov     edi, 0x0100007F         ; htonl(127.0.0.1)
+    ; fall through
+
+; ============================================================================
+; int64_t plasm_http_listen_tcp4(uint32_t ipv4_net_order, uint16_t port_host_order,
+;                                uint16_t *out_bound_port)
+; plasm_http_listen_tcp on any IPv4 address (network byte order, e.g. 0 = INADDR_ANY).
+; ============================================================================
+plasm_http_listen_tcp4:
     push    rbx
     push    r12
     push    r13
+    push    r14
     sub     rsp, 40                 ; [rsp+0..15]=sockaddr_in, [rsp+16]=optval, [rsp+20]=addrlen
 
-    mov     r12d, edi               ; r12d = port (host byte order)
-    mov     r13, rsi                ; r13 = out_bound_port
+    mov     r14d, edi               ; r14d = IPv4 address (network byte order)
+    mov     r12d, esi               ; r12d = port (host byte order)
+    mov     r13, rdx                ; r13 = out_bound_port
 
     ; 1. socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
     mov     edi, AF_INET
@@ -180,7 +201,7 @@ plasm_http_listen_tcp:
     syscall
     ; ignore setsockopt error if any
 
-    ; 3. Build sockaddr_in for 127.0.0.1:port
+    ; 3. Build sockaddr_in for addr:port
     xor     eax, eax
     mov     qword [rsp + 0], rax
     mov     qword [rsp + 8], rax
@@ -188,7 +209,7 @@ plasm_http_listen_tcp:
     mov     eax, r12d
     ror     ax, 8                   ; htons(port) (NASM 2.16 == 3.01)
     mov     word  [rsp + 2], ax
-    mov     dword [rsp + 4], 0x0100007F ; htonl(127.0.0.1)
+    mov     dword [rsp + 4], r14d   ; sin_addr
 
     ; 4. bind(fd, &addr, 16)
     mov     rdi, rbx
@@ -225,6 +246,7 @@ plasm_http_listen_tcp:
 .done_ok:
     mov     rax, rbx
     add     rsp, 40
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -238,6 +260,7 @@ plasm_http_listen_tcp:
     pop     rax
 .fail_direct:
     add     rsp, 40
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx

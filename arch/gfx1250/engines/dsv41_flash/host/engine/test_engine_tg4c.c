@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* DSV41_SEAM_TG4C on the CPU (fake kfd): blob loading and its error paths, the code each seam launch runs, and the Lamport
  * overlap pair rule: the same pairs as tg8 with the same mask, none without the wide bit or with a wrong cluster.
  * usage: test_engine_tg4c ok|missing|nopush BLOB_FILE BLOB_DIR... */

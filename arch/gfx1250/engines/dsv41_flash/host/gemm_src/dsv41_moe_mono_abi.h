@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Argument block of dsv41_moe_mono_m16: router -> gate/up experts -> down experts in one launch (M <= 16).
 #pragma once
@@ -32,7 +33,7 @@ typedef struct {
     uint32_t M, E, top_k, out_mode;
     float gate_temp, route_scale;
     uint32_t n_dst, dst_ld;                        // dst_ld 0 = H
-    uint32_t timeout_ticks;                        // 100 MHz ticks, 0 = 2 ms
+    uint32_t timeout_ticks;                        // 100 MHz ticks, 0 = 200,000
     uint32_t flags;
     float* add2;                                   // push mode: f32 [M][H] added before rounding, may be null
 } Dsv41MoeMonoArgs;

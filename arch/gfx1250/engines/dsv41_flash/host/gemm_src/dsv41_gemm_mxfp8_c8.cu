@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
 // DSv4.1 small-M (M <= 16) split-K=8 MXFP8 GEMM for gfx1250, one 8-workgroup hardware cluster per output tile.
 //
 //   y[g][m][n] = sum_k x[g][m][k] * w[g][n][k]    (f32 accumulate, f32 / bf16 or fused epilogue out)
@@ -9,7 +12,7 @@
 //      launch then waits for memory once and not once per step.
 //   2. Every slice stores its partials to epi.cnt (f32, 16 KiB per tile), then one cluster barrier.
 //   3. Slice ks finishes rows ks and ks + 8. The buffer needs no clearing, no counter and no atomic.
-// A packet that is not an 8-workgroup cluster, a null buffer or an unsupported shape writes NOTHING and gives no error:
+// A packet that is not an 8-workgroup cluster, a null buffer or an unsupported shape writes nothing and gives no error:
 // the planner and the kernarg builder refuse such a launch. zero_after acts on add2 only (EPI_PUSH); y is not written
 // when an epilogue is on.
 #include <hip/hip_runtime.h>
@@ -111,8 +114,8 @@ KS8_FN float wave_xor_f32(float v) {
     return epi_float(wave_xor_u32<Mask>(epi_bits(v)));
 }
 
-// 32-lane-per-row fused epilogue (ALL 32 lanes active, wave-uniform m, 1 full 32-col block).
-// Bit-exact with dsv41_gemm_epilogue() for EPI_PUSH, EPI_MXFP8, and EPI_QROPE; NEVER touches a.y!
+// Fused epilogue of one row: all 32 lanes active, m wave-uniform, one 32-column block.
+// Same bytes as dsv41_gemm_epilogue() for EPI_PUSH, EPI_MXFP8 and EPI_QROPE; a.y is not touched.
 KS8_FN void epi_row_32lanes(
     const dsv41_gemm_kargs& a, float val, int g, int n0, int m, int lane) {
     EPI_NO_CONTRACT
@@ -153,7 +156,7 @@ KS8_FN void epi_row_32lanes(
         v = epi_bfr(rot_v);
     }
 
-    // 5-step Wave32 butterfly max reduction across all 32 lanes (0 LDS, 0 barriers)
+    // butterfly max over the 32 lanes
     float amax = fabsf(v);
     amax = fmaxf(amax, wave_xor_f32<1>(amax));
     amax = fmaxf(amax, wave_xor_f32<2>(amax));

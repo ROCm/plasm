@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // CPU model for dsv41_moe_mono_m16: one thread per workgroup, one fiber per lane.
 // A collective must be reached by all 32 lanes of a wave with the same operation, a barrier by all 256 lanes.

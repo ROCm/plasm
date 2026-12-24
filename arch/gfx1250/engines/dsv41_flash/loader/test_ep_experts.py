@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Expert-parallel loader check on the real checkpoint (CPU only).
 usage: test_ep_experts.py libep_shim.so [layers, default 3,41] [libref.so: a loader without ep_experts]
 For each layer: every routed expert (w1, w2, w3, codes and scales) in the owner's buffer equals the raw tensor in the

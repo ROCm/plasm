@@ -1,1 +1,4 @@
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+SPDX-License-Identifier: MIT
+
 DSv4.1 KV offload segment copy (Plasm own source: kernels/offload/dsv41_seg_copy.cpp), ROCm clang -O3 gfx1250.

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """On-device tests of the Ergo serve (gfx1250) batch kernels against numpy references, via krun.
 
     make -C arch/gfx1250/engines/ergo/serve           (builds build/*.bin)
@@ -41,6 +44,7 @@ opens: PLASM_GPU_BASE=k selects physical GPU k. Every krun call has a timeout (e
 
 import argparse
 import math
+import os
 import re
 import resource
 import shutil
@@ -364,6 +368,8 @@ def scenario(kind, rng):
         )
     if kind == "verify448":  # c64 x 7 verify rows, the production decode step
         return [(int(c), 7) for c in rng.integers(200, 3000, 64)]
+    if kind == "verify16long":  # AgentX c32 verify: 16 requests x 7 rows at long contexts
+        return [(int(c), 7) for c in rng.integers(20000, 100000, 16)]
     if kind == "prefill200":  # fresh prompt from position 0
         return [(0, 200)]
     if kind == "long8":  # long global contexts: the engine's n_splits 64 regime
@@ -608,12 +614,12 @@ def attn_args(O, q, kp, vp, ml, mpr, n_tiles, window, M, ns, bt, tiles, ks, vs):
     ]
 
 
-def merge_args(out, O, ml, total_heads, ns):
+def merge_args(out, O, ml, total_heads, ns, row_splits=None):
     return [
         (0x00, "ptr", out),
         (0x08, "ptr", O),
         (0x10, "ptr", ml),
-        (0x18, "null", 0),
+        (0x18, "ptr", row_splits) if row_splits else (0x18, "null", 0),
         (0x20, "u32", total_heads),
         (0x24, "u32", ns),
         (0x28, "null", 0),
@@ -621,6 +627,11 @@ def merge_args(out, O, ml, total_heads, ns):
 
 
 ATT_K, MRG_K = "k_cb_gqa_mixed_splitkv_fp8_ergo", "k_cb_gqa_splitkv_merge_bf16_ergo"
+# ATT_KERN / ATT_BLOCK / ATT_LDS: test another kernel of the same 112 B ABI (e.g. pairv: 128 / 18432,
+# verify: 32 / 56832, decodev: 32 / 4608); grid = n_tiles * kv_heads * max(n_splits, 1) as the engine.
+ATT_K = os.environ.get("ATT_KERN", ATT_K)
+ATT_BLOCK = int(os.environ.get("ATT_BLOCK", 256))
+ATT_LDS = int(os.environ.get("ATT_LDS", 36864))
 
 
 def check_partials(tag, got_O, got_ml, rO, rml, sel=None):
@@ -691,9 +702,9 @@ def test_attn(a, rng, kind, window, ns_big):
         sp.dispatch(
             a,
             ATT_K,
-            256,
+            ATT_BLOCK,
             nt * NKV * max(ns, 1),
-            36864,
+            ATT_LDS,
             112,
             attn_args(Ob, "q", "kp", "vp", mlb, b.mpr, nt, window, M, ns, "bt", "tiles", "ks", "vs"),
         )
@@ -770,7 +781,11 @@ def test_attn(a, rng, kind, window, ns_big):
 def test_merge(a, rng, M=64):
     """Merge alone on synthetic partials: random m spread over +-20 (log2), some empty splits (m=-inf, l=0)."""
     ok = True
-    for ns in (1, 4, 33, 64):
+    for ns in (1, 4, 33, 64, 96, 100, 128, 256, "rows"):
+        tab = None
+        if ns == "rows":  # per-row split counts, 1..256; entries past a row's count are garbage
+            tab, ns = rng.integers(1, 257, M).astype(np.uint32), 256
+            tab[:6] = (1, 256, 32, 33, 64, 255)
         th = M * NQ
         O = rng.standard_normal((ns, th, HD)).astype(F32) * 5
         m = (rng.standard_normal((ns, th)) * 6).astype(F32)
@@ -782,22 +797,30 @@ def test_merge(a, rng, M=64):
         m[empty] = -np.inf
         l[empty] = 0
         O[empty] = np.nan  # the merge must never load an empty split's O
+        mlr, Or = np.stack([m, l], -1).astype(F32), O
+        if tab is not None:
+            past = np.arange(ns)[:, None] >= np.repeat(tab, NQ)[None]
+            m, l = np.where(past, F32(1e6), m), np.where(past, F32(3), l)
+            mlr = np.where(past[..., None], np.array([-np.inf, 0], F32), mlr)
+            O = np.where(past[..., None], F32(np.nan), O)
         ml = np.stack([m, l], -1).astype(F32)
-        sp = Spec(a.work, f"merge_ns{ns}")
+        sp = Spec(a.work, f"merge_ns{ns}{'_rows' if tab is not None else ''}")
         sp.buf("O", O)
         sp.buf("ml", ml)
         sp.buf("out", nbytes=th * HD * 2, u16=0x7FC0)
-        sp.dispatch(a, MRG_K, 32, th, 0, 48, merge_args("out", "O", "ml", th, ns))
+        if tab is not None:
+            sp.buf("tab", tab)
+        sp.dispatch(a, MRG_K, 32, th, 0, 48, merge_args("out", "O", "ml", th, ns, "tab" if tab is not None else None))
         sp.dump("out", np.uint16, (th, HD))
         out = sp.run(a)
-        ref = merge_ref(O.astype(np.float64)[:, :, None], ml.astype(np.float64)[:, :, None])[:, 0]
+        ref = merge_ref(Or.astype(np.float64)[:, :, None], mlr.astype(np.float64)[:, :, None])[:, 0]
         if out is None and a.mock:
             out = dict(out=bf16_encode(ref))
         out = mock_out(a, out)
         if out is None:
             continue
         ok &= check(
-            f"merge n_splits={ns}{' (two-pass >32 path)' if ns > 32 else ''}",
+            f"merge n_splits={ns}{' per-row table' if tab is not None else ' (two-pass >32 path)' if ns > 32 else ''}",
             bf16_decode(out["out"]),
             bf16_round(ref),
             1e-6,
@@ -850,7 +873,8 @@ def qkv_ref(x, pos, qw, kw, is_full, emulate=True):
     return y[:, :NQ], kv
 
 
-def test_qkv(a, rng, kind, is_full, big_pos=False):
+def test_qkv(a, rng, kind, is_full, big_pos=False, bf16=False):
+    """bf16: null scale pools, K / V pools bf16[page, 16, n_kv, 128] (sliding-window layers)."""
     reqs = scenario(kind, rng)
     if big_pos:  # long-context positions: the f32 RoPE phase error grows with position (reported)
         reqs = [(int(rng.integers(100_000, 200_000)) // 16 * 16 + c % 16, n) for c, n in reqs]
@@ -872,11 +896,11 @@ def test_qkv(a, rng, kind, is_full, big_pos=False):
             i for i in range(M) if b.tok_slot[i] == b.tok_slot[t] and (b.tok_pos[i] >> 4) == (b.tok_pos[t] >> 4)
         ]
     meta = (pos.astype(np.uint64) | (b.tok_slot.astype(np.uint64) << np.uint64(32))).astype(np.uint64)
-    tag = f"qkv_{kind}_{'global' if is_full else 'swa'}{'_bigpos' if big_pos else ''}"
+    tag = f"qkv_{kind}_{'global' if is_full else 'swa'}{'_bigpos' if big_pos else ''}{'_bf16' if bf16 else ''}"
     print(
         f"  M={M}, pos {pos.min()}..{pos.max()}, {'NoPE' if is_full else 'RoPE'}, {len(skip_tok)} tokens on an unmapped page"
     )
-    pool_b = b.n_pool * PAGE * NKV * HD
+    pool_b = b.n_pool * PAGE * NKV * HD * (2 if bf16 else 1)
     sc_b = b.n_pool * NKV * PAGE * 4
     sp = Spec(a.work, tag)
     sp.buf("qkv", x)
@@ -903,15 +927,15 @@ def test_qkv(a, rng, kind, is_full, big_pos=False):
         (0x44, "u32", int(is_full)),
         (0x48, "u32", b.mpr),
         (0x4C, "f32", 1.0),
-        (0x50, "ptr", "ksc"),
-        (0x58, "ptr", "vsc"),
+        (0x50, "null", 0) if bf16 else (0x50, "ptr", "ksc"),
+        (0x58, "null", 0) if bf16 else (0x58, "ptr", "vsc"),
         (0x60, "ptr", "qw"),
         (0x68, "ptr", "kw"),
     ]
     sp.dispatch(a, "k_cb_qkv_rope_paged_kv_fp8_ergo", 256, M, 0, 112, args)
     sp.dump("qout", np.float32, (M, NQ, HD))
-    sp.dump("kp", np.uint8, (b.n_pool, PAGE, NKV, HD))
-    sp.dump("vp", np.uint8, (b.n_pool, PAGE, NKV, HD))
+    sp.dump("kp", np.uint16 if bf16 else np.uint8, (b.n_pool, PAGE, NKV, HD))
+    sp.dump("vp", np.uint16 if bf16 else np.uint8, (b.n_pool, PAGE, NKV, HD))
     sp.dump("ksc", np.float32, (b.n_pool, NKV, PAGE))
     sp.dump("vsc", np.float32, (b.n_pool, NKV, PAGE))
     out = sp.run(a)
@@ -923,8 +947,8 @@ def test_qkv(a, rng, kind, is_full, big_pos=False):
     if out is None and a.mock:
         out = dict(
             qout=q_e.astype(F32),
-            kp=np.full((b.n_pool, PAGE, NKV, HD), 0x5A, np.uint8),
-            vp=np.full((b.n_pool, PAGE, NKV, HD), 0x5A, np.uint8),
+            kp=np.full((b.n_pool, PAGE, NKV, HD), 0x5A5A if bf16 else 0x5A, np.uint16 if bf16 else np.uint8),
+            vp=np.full((b.n_pool, PAGE, NKV, HD), 0x5A5A if bf16 else 0x5A, np.uint16 if bf16 else np.uint8),
             ksc=np.full((b.n_pool, NKV, PAGE), 0x5A5A5A5A, np.uint32).view(F32),
             vsc=np.full((b.n_pool, NKV, PAGE), 0x5A5A5A5A, np.uint32).view(F32),
         )
@@ -933,6 +957,9 @@ def test_qkv(a, rng, kind, is_full, big_pos=False):
                 continue
             pg_, rw_ = int(bt[b.tok_slot[t], b.tok_pos[t] >> 4]), int(b.tok_pos[t] & 15)
             for j, (pn, sn) in enumerate((("kp", "ksc"), ("vp", "vsc"))):
+                if bf16:
+                    out[pn][pg_, rw_] = bf16_encode(kv_e[t, j * NKV : (j + 1) * NKV].astype(F32))
+                    continue
                 c_, s_ = quant_row_fp8(kv_e[t, j * NKV : (j + 1) * NKV].astype(F32))
                 out[pn][pg_, rw_] = c_
                 out[sn][pg_, :, rw_] = s_
@@ -948,6 +975,14 @@ def test_qkv(a, rng, kind, is_full, big_pos=False):
     ok_kv = True
     for j, (pname, sname) in enumerate((("kp", "ksc"), ("vp", "vsc"))):
         rows = kv_e[tl][:, j * NKV : (j + 1) * NKV].astype(F32)
+        if bf16:
+            nm, gb, rb = "KV"[j], out[pname][pg, rw].astype(np.int64), bf16_encode(rows).astype(np.int64)
+            df = np.abs(gb - rb)  # K: f32 norm / RoPE rounding can flip the last bf16 bit; V is copied (exact)
+            good = df.max() <= (1 if j == 0 else 0) and (df > 0).mean() <= 0.01
+            print(f"  {'PASS' if good else 'FAIL'} {tag} {nm} bf16 pool: {int((df > 0).sum())}/{df.size} off by one ulp, max {int(df.max())}")
+            ok_kv &= bool(good)
+            report(f"{tag} {nm}", bf16_decode(out[pname][pg, rw]), kv_x[tl][:, j * NKV : (j + 1) * NKV], gate=0.01)
+            continue
         rc, rs = quant_row_fp8(rows)
         gc = out[pname][pg, rw]  # [n, kv, 128]
         gs = out[sname][pg, :, rw]  # [n, kv]
@@ -958,8 +993,9 @@ def test_qkv(a, rng, kind, is_full, big_pos=False):
     # untouched: every pool row not addressed by a live token keeps the 0x5A fill
     touched = np.zeros((b.n_pool, PAGE), bool)
     touched[pg, rw] = True
-    keep = all(bool((out[p][~touched] == 0x5A).all()) for p in ("kp", "vp"))
-    keep &= all(bool((out[s].transpose(0, 2, 1)[~touched].view(np.uint8) == 0x5A).all()) for s in ("ksc", "vsc"))
+    keep = all(bool((out[p][~touched] == (0x5A5A if bf16 else 0x5A)).all()) for p in ("kp", "vp"))
+    st = np.zeros_like(touched) if bf16 else touched  # BF16 mode writes no scales at all
+    keep &= all(bool((out[s].transpose(0, 2, 1)[~st].view(np.uint8) == 0x5A).all()) for s in ("ksc", "vsc"))
     print(f"  {'PASS' if keep else 'FAIL'} {tag} untouched pool rows / scales unchanged ({int((~touched).sum())} rows)")
     return bool(ok and ok_kv and keep)
 
@@ -1511,13 +1547,15 @@ def test_moe_tep4(a, rng, M, W, T4, bm):
     te, tt, slot, n = bucket_bm(loc, bm, max_tiles, W.n)
     rows = max_tiles * bm
     en = (1 + 0.2 * rng.standard_normal((64, HID))).astype(F32)  # expert_output_norm.scale
-    up_k, dn_k = f"ergo_moe_up_m{bm}_n128_k512_b2", f"ergo_moe_dn_m{bm}_n128_k512_b2"
+    cfg = a.t4_cfg if bm >= 64 else "n128_k512_b2"  # BM 16 / 32: the images the engine uses
+    bn = int(cfg.split("_")[0][1:])
+    up_k, dn_k = f"ergo_moe_up_m{bm}_{cfg}", f"ergo_moe_dn_m{bm}_{cfg}"
     ui, di = t4_iface(up_k), t4_iface(dn_k)
     live = sorted(set(te[:n].tolist()))
     tag = f"moe_tep4_M{M}_bm{bm}"
     print(
         f"  M={M} BM={bm}: {int((loc >= 0).sum())} local routes over {len(live)} experts -> {n} tiles "
-        f"(max_tiles {max_tiles}: {max_tiles * (INTER // 128)} up / {max_tiles * (HID // 128)} down workgroups)"
+        f"(max_tiles {max_tiles}: {max_tiles * (INTER // bn)} up / {max_tiles * (HID // bn)} down workgroups, {cfg})"
     )
     sp = Spec(a.work, tag)
     for nm, (p, nb) in T4.paths.items():
@@ -1541,7 +1579,7 @@ def test_moe_tep4(a, rng, M, W, T4, bm):
         [(0x00, "ptr", "xq"), (0x08, "ptr", "xs"), (0x10, "ptr", "xb"), (0x18, "u32", M), (0x1C, "u32", 0)],
     )
     sp.dispatch(
-        a, "k_cb_moe_bucket_fast" if bm == 16 else "k_cb_moe_bucket_m32_ergo", 256, 64, 2048, 64,
+        a, "k_cb_moe_bucket_fast" if bm == 16 else f"k_cb_moe_bucket_m{bm}_ergo", 256, 64, 2048, 64,
         [
             (0x00, "ptr", "topk"), (0x08, "ptr", "te"), (0x10, "ptr", "tt"), (0x18, "ptr", "slot"),
             (0x20, "ptr", "meta"), (0x28, "u32", M), (0x2C, "u32", max_tiles), (0x30, "u32", 0),
@@ -1554,21 +1592,21 @@ def test_moe_tep4(a, rng, M, W, T4, bm):
         (k["KA_GLOBAL_SCRATCH"], "null", 0), (k["KA_PROFILE_SCRATCH"], "null", 0),
     ]
     sp.dispatch(
-        a, t4_kname(a, up_k), ui["BLOCK_X"], max_tiles * (INTER // 128), ui["LDS"], ui["KARG_SIZE"],
+        a, t4_kname(a, up_k), ui["BLOCK_X"], max_tiles * (INTER // bn), ui["LDS"], ui["KARG_SIZE"],
         [
             (ui["KA_Y"], "ptr", "inter"), (ui["KA_YS"], "ptr", "inter_s"), (ui["KA_X"], "ptr", "xq"),
             (ui["KA_XS"], "ptr", "xs"), (ui["KA_W"], "ptr", "wu"), (ui["KA_WS"], "ptr", "wus"),
         ] + common(ui),
     )
     sp.dispatch(
-        a, t4_kname(a, dn_k), di["BLOCK_X"], max_tiles * (HID // 128), di["LDS"], di["KARG_SIZE"],
+        a, t4_kname(a, dn_k), di["BLOCK_X"], max_tiles * (HID // bn), di["LDS"], di["KARG_SIZE"],
         [
             (di["KA_Y"], "ptr", "y"), (di["KA_X"], "ptr", "inter"), (di["KA_XS"], "ptr", "inter_s"),
             (di["KA_W"], "ptr", "wd"), (di["KA_WS"], "ptr", "wds"),
         ] + common(di),
     )
     sp.dispatch(
-        a, "k_cb_ergo_moe_norm_scatter_y16_ergo", 256, M, 64, 64,
+        a, "k_cb_ergo_moe_norm_scatter_y16_ergo", 256, M, 256, 64,
         [
             (0x00, "ptr", "out"), (0x08, "ptr", "y"), (0x10, "ptr", "slot"), (0x18, "ptr", "tw"),
             (0x20, "ptr", "en"), (0x28, "ptr", "te"), (0x30, "u32", M), (0x34, "f32", 1e-12),
@@ -2043,7 +2081,8 @@ def main():
     )
     ap.add_argument("--moe-experts", type=int, default=64, help="local experts with real weights (64 = production)")
     ap.add_argument("--full", action="store_true", help="MoE: check every tile (default samples ~8 experts at large M)")
-    ap.add_argument("--t4-bm", default="auto", help="moe_tep4 tile rows: auto (engine rule) | 16 | 32 | both")
+    ap.add_argument("--t4-bm", default="auto", help="moe_tep4 tile rows: auto (engine rule) | 16 | 32 | both | 64 | 128 | all")
+    ap.add_argument("--t4-cfg", default="n128_k512_b2", help="moe_tep4 GEMM config for BM 64 / 128 (n128_k512_b2 | n256_k256_b2 | n128_k256_b2)")
     ap.add_argument("--time", action="store_true", help="also time each re-runnable dispatch (after the checks)")
     ap.add_argument("--time-warmup", type=int, default=3)
     ap.add_argument("--time-iters", type=int, default=20)
@@ -2105,12 +2144,15 @@ def main():
             for full in (False, True):
                 run(f"qkv_{kind}_{'global' if full else 'swa'}", test_qkv, a, rng, kind, full)
         run("qkv_mixed64_swa_bigpos", test_qkv, a, rng, "mixed64", False, True)
+        for kind in ("decode1", "decode8", "mixed64", "verify448"):
+            run(f"qkv_{kind}_swa_bf16", test_qkv, a, rng, kind, False, False, True)
+        run("qkv_mixed64_swa_bigpos_bf16", test_qkv, a, rng, "mixed64", False, True, True)
     if "merge" in want:
         run("merge", test_merge, a, rng)
     if "attn" in want:
         for kind in a.attn.split(","):
             for window in (512, 0):
-                ns = 64 if kind in ("long8", "decode1") and window == 0 else 4
+                ns = 64 if kind in ("long8", "decode1", "verify16long") and window == 0 else 4
                 run(f"attn_{kind}_w{window}", test_attn, a, rng, kind, window, ns)
     if "moe" in want:
         W = MoeWeights(a, rng, a.moe_experts)
@@ -2123,7 +2165,7 @@ def main():
             W = MoeWeights(a, rng, a.moe_experts)
         T4 = T4Weights(a, W)
         for M in rows:
-            bms = {"auto": [32 if M >= T4_M32_MIN_M else 16], "16": [16], "32": [32], "both": [16, 32]}[a.t4_bm]
+            bms = {"auto": [32 if M >= T4_M32_MIN_M else 16], "16": [16], "32": [32], "both": [16, 32], "64": [64], "128": [128], "all": [16, 32, 64, 128]}[a.t4_bm]
             for bm in bms:
                 run(f"moe_tep4_M{M}_bm{bm}", test_moe_tep4, a, rng, M, W, T4, bm)
     if "kvcopy" in want:

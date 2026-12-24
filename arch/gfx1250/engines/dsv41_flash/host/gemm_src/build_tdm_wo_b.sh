@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 # Offline rebuild of the four-wave WO_B tensor-load image.
 set -eu

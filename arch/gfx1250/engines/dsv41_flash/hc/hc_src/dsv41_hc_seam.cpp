@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 hyper-connection seam kernel (see dsv41_hc_seam.h). Written as
 // phases between workgroup barriers so the same code runs on the GPU and in
@@ -1046,7 +1047,7 @@ DEV bool w4_empty(const W4& v) {
 #define HC_WIDEPRE 0
 #endif
 // the lane's 8 Lamport columns of token t from every source: load all, poll the empty ones (bounded), re-arm
-// (have: the caller issued the first load of every source already; the poll below reloads the empty ones as before)
+// (have: the caller issued the first load of every source already; the poll below reloads the empty ones)
 DEV void lamport_take_w(const Dsv41HcSeamArgs& a, int t, int d0, W4 (&lw)[HC_MAX_SRC], bool have = false) {
 #ifdef HC_CPU
     (void)have;
@@ -1960,20 +1961,16 @@ DEV void cl_phase4(const Dsv41HcSeamArgs& a, int g, int ch, int tid, const float
 }
 
 // HC_C1 (bit mask, cluster build only; 0 = the code above): a second flow for the common seam (4 sources, S, fn,
-// norm; Lamport or f32 sources). Every other call (first / final seam, Engram post / mix) keeps the flow above.
-// Outputs are bit-identical: every sum keeps its order.
-//   1 LOAD : issue every load of phase 1 before any store or wait: stream, coefficients, norm weights, (tail) base
-//            and scale, sources, then all 24 fn rows. The flow above reloads coef_in before each S value, because
-//            the S stores may alias it, and issues the last 4 fn rows only after the S stores.
+// norm; Lamport or f32 sources). Every other call keeps the flow above. Every sum keeps its order: same output bytes.
+//   1 LOAD : all loads of phase 1 before any store or wait: stream, coefficients, norm weights, (tail) base and
+//            scale, sources, then all 24 fn rows. (The flow above reloads coef_in per S value: S stores may alias it.)
 //   2 FENCE: the workgroup barriers order LDS only. No thread reads another thread's global stores inside this
-//            workgroup, so they do not wait for the S / xb / inbox store acks (the first cluster barrier does).
+//            workgroup; the first cluster barrier waits for the S / xb / inbox stores.
 //   4 SUM  : chunk sums on 4 waves, one per accumulator, then 26 threads add the 4 (s0 + s1) + (s2 + s3).
-//   8 TAKE : every thread loads the words it sums straight from the part slots: no LDS copy, no second workgroup
-//            barrier, and rms in every thread.
-//  16 TAIL : (needs 8) phase 4 before the coefficients, and the re-arm barrier split in signal (after the slot
-//            reads) and wait (last), so Sinkhorn on one wave of the tail chunk delays no other wave.
-//  32 KARG : all 216 bytes of kernel arguments in one burst at entry. The compiler loads each field where it is
-//            first used: a chain of scalar loads over 4 cache lines before the first vector load.
+//   8 TAKE : every thread loads the words it sums from the part slots: no LDS copy, rms in every thread.
+//  16 TAIL : (needs 8) phase 4 before the coefficients; the re-arm barrier is split in signal (after the slot
+//            reads) and wait (last), so the wave that runs Sinkhorn holds up no other.
+//  32 KARG : all 216 bytes of kernel arguments in one burst at entry.
 #ifndef HC_C1
 #define HC_C1 0
 #endif
@@ -1997,7 +1994,7 @@ template <class T, class P> DEV T c1_gld(const P* base, uint32_t off) {
 template <class T, class P> DEV void c1_gst(P* base, uint32_t off, T v) {
     *(__attribute__((address_space(1))) T*)((__attribute__((address_space(1))) char*)base + off) = v;
 }
-#define C1_SCHED() __builtin_amdgcn_sched_barrier(0)        // the scheduler keeps the loads before it before it
+#define C1_SCHED() __builtin_amdgcn_sched_barrier(0)        // scheduling fence: loads before it stay before it
 #else
 #define c1_gld c1_ld
 template <class T, class P> DEV void c1_gst(P* base, uint32_t off, T v) { __builtin_memcpy((char*)base + off, &v, sizeof v); }

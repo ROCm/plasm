@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU only. Check the executable allocations and both enqueue loops against
  * a direct layer % count calculation on every recorded rank and launch. */
 #include "dsv41_engine.c"

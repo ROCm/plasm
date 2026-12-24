@@ -1,23 +1,20 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// DSv4.1 large-M (c512, M = 384..1024) 2x2-wave cluster TDM MXFP8 GEMM for gfx1250 (v4)
-// with configurable MT in {32, 64, 128}, NT in {64, 128, 256}, KT in {128, 256},
-// arbitrary CM in 1..4, CN in 1..4 (CM*CN <= 16), and ZERO-EXTRA-LDS coalesced epilogues:
-//   - Reuses dead K-loop LDS (union C512Smem) after cluster barrier + WG sync to transpose
-//     WMMA 16-row strided outputs into 100% contiguous 128-bit coalesced global stores.
-//   - Uniform `if (rows >= MT)` fast path across ALL epilogues: ZERO exec_lo changes during
-//     store loops -> ZERO serialized s_wait_xcnt stalls -> back-to-back 128-bit streaming stores.
-//   - Tail path (`rows < MT`): explicit `s_wait_xcnt 0` after inline-asm EPI_PUSH stores before
-//     any exec_lo restore (eliminates gfx1250 store-before-exec-restore hazard).
-//   - EPI_NONE (f32 / bf16): coalesced global_store_b128 + packed v_cvt_pk_bf16_f32.
-//   - EPI_MXFP8 / EPI_QROPE: coalesced global_store_b128 for q + coalesced row-packed qs.
-//   - EPI_PUSH: coalesced global_store_b128 scope:SCOPE_SYS (eliminates 64x scalar 4B scatter).
+// DSv4.1 large-M MXFP8 GEMM for gfx1250: 2x2 waves per workgroup, tensor loads (TDM) shared by a cluster of CM x CN
+// workgroups. MT in {32, 64, 128}, NT in {64, 128, 256}, KT in {128, 256}, CM and CN in 1..4 (CM*CN <= 16).
 //
-// Exact 216-byte dsv41_gemm_kargs ABI & native weight layouts:
-//   - wp : [G][N/16][Kp/128][plane 0..3][lane 0..31][16 B] (native planar FP8)
-//   - ws : [G][N/32][Kp/32] (native compact E8M0, stride Kp/32)
+// Epilogues reuse the LDS of the K loop (union C512Smem) after the cluster and workgroup barriers: the 16-row-strided
+// WMMA outputs are transposed there into contiguous 128-bit global stores (q and row-packed qs for EPI_MXFP8 /
+// EPI_QROPE, scope:SCOPE_SYS for EPI_PUSH).
+//   - rows >= MT (workgroup-uniform): exec_lo does not change in the store loops.
+//   - rows < MT: `s_wait_xcnt 0` after the inline-asm EPI_PUSH stores, before exec_lo is restored (gfx1250 hazard).
+//
+// 216-byte dsv41_gemm_kargs ABI, weights in the native layouts:
+//   - wp : [G][N/16][Kp/128][plane 0..3][lane 0..31][16 B] (planar FP8)
+//   - ws : [G][N/32][Kp/32] (compact E8M0, stride Kp/32)
 //   - x  : [M][G][Kp] (token-major with ldx, group offset x_g)
 //   - xs : [M][G][Kp/32] (row-major E8M0 with ldx/32, group offset xs_g)
-//   - NEVER touches a.y on fused epilogues (EPI_MXFP8, EPI_QROPE, EPI_PUSH).
+//   - y is not touched when an epilogue is on (EPI_MXFP8, EPI_QROPE, EPI_PUSH).
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -81,7 +78,7 @@ static constexpr int KSTEP = KT / 128;                   // 1 (KT=128) or 2 (KT=
 static constexpr int CM = C512_CM, CN = C512_CN, CL_SZ = CM * CN;
 static constexpr int KSC = C512_KMAX / 32;
 static constexpr int AT = MT / 32, BT = NT / 32;         // 16x16 tiles per wave (2x2 waves)
-static constexpr int XROW = KT + 16;                     // +16 B hardware TDM pad -> 0 LDS bank conflicts
+static constexpr int XROW = KT + 16;                     // +16 B TDM pad: rows on different LDS banks
 static constexpr int WBYTES = KSTEP * 2048;              // 2048 B (KT=128) or 4096 B (KT=256) contiguous per N16
 
 static_assert(MT % 32 == 0 && NT % 64 == 0 && (KT == 128 || KT == 256) && NBUF >= 2 && NBUF <= 6, "tile/buf shape");
@@ -96,7 +93,7 @@ struct C512Lds {
     uint8_t ws[NT / 32][KSC];
 };
 
-static constexpr int EPI_F32_STRIDE  = NT + 4;           // floats per row (+16 B pad -> 0 bank conflicts)
+static constexpr int EPI_F32_STRIDE  = NT + 4;           // floats per row (+16 B pad, as XROW)
 static constexpr int EPI_BF16_STRIDE = NT / 2 + 4;       // u32 (2x bf16) per row (+16 B pad)
 static constexpr int EPI_Q_STRIDE    = NT + 16;          // bytes per row (+16 B pad)
 static constexpr int EPI_QS_STRIDE   = NT / 32;          // scale bytes per row (2, 4, or 8)
@@ -141,7 +138,7 @@ DEV i32x16 op128(const uint8_t* p, int step) {
     return i32x16{a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]};
 }
 
-// Single-instruction packed f32x2 -> bf16x2 RNE (lo=a, hi=b)
+// Packed f32x2 -> bf16x2 RNE (lo=a, hi=b)
 DEV uint32_t bf2_rne(float a, float b) {
     uint32_t out;
     asm("v_cvt_pk_bf16_f32 %0, %1, %2" : "=v"(out) : "v"(a), "v"(b));
@@ -627,7 +624,7 @@ void C512_SYM(dsv41_gemm_kargs) {
         const int nd = a.epi.n_dst;
 
         if (full_m) {
-            // Uniform fast path: ZERO exec_lo changes -> ZERO s_wait_xcnt stalls between stores!
+            // Full tile: exec_lo does not change between the stores
 #pragma unroll
             for (int r0 = 0; r0 < MT; r0 += ROWS_PER_IT) {
                 const uint32_t lr = (uint32_t)(r0 + r_in);
@@ -639,7 +636,7 @@ void C512_SYM(dsv41_gemm_kargs) {
                 if (nd > 3) store_b128_sys(d3 + roff, pack);
             }
         } else {
-            // Tail path: explicit s_wait_xcnt 0 before restoring exec_lo after inline-asm stores.
+            // Tail: s_wait_xcnt 0 before restoring exec_lo after inline-asm stores.
 #pragma unroll
             for (int r0 = 0; r0 < MT; r0 += ROWS_PER_IT) {
                 const uint32_t lr = (uint32_t)(r0 + r_in);

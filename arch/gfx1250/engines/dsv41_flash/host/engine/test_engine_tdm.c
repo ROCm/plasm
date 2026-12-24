@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * K_GEMM_TDM in the executor (fake kfd, nothing runs on a GPU): real WQ_B and WO_B and stand-ins for the other blobs in WORK_DIR,
  * then load rules, packets (cluster field included) and refusals.
  *   test_engine_tdm WORK_DIR BLOB_DIR... */

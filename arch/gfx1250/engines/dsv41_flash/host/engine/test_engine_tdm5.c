@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * K_GEMM_TDM5 in the executor (fake kfd, CPU only): blob identity pinning (missing, bad LDS,
  * short, padded, 1-bit flip, swapped), DSV41_GEMM_PLANE guard, and fake-kfd dispatch with
  * ws_n32k4 == NULL (native compact weight scales).

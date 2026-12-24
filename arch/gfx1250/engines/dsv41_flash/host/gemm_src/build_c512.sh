@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 # Rebuild the four c512 cluster TDM MXFP8 GEMM blobs from dsv41_gemm_mxfp8_c512_k256.cu
 # and verify byte-exact match against the checked-in NASM assemblies.

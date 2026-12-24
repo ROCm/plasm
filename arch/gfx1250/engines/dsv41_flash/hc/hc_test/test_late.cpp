@@ -1,6 +1,9 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 // Late inbox data on the CPU: the device poll loop of the HC_C1 flow (c1_phase1, HC_TEST_POLL) against a producer whose
 // words arrive late, in halves and in any order. Time is the number of inbox loads the thread has made since its first.
-//   T1 every order of the 8 halves (8! x 3 spacings), one thread    T2 whole kernel, random delays, M 1..96
+//   T1 every order of the 8 halves (40,320 orders x 3 spacings), one thread    T2 whole kernel, random delays, M 1..96
 //   T3 one half never arrives: bounded, lamport_err = 1             T4 the empty test on all halves
 // Every load and re-arm is checked: no re-arm before all 4 words are complete and were read complete, one re-arm per
 // word, no load after it. Outputs must be byte-identical to a run with all words ready and to the shipped flow (argv[1]).

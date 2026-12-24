@@ -1,14 +1,14 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// DeepSeek-V4.1-Flash M<=16 8-Wave Split-K8 Wide-N (bn=96 routed / bn=32 shared) MoE GU Kernel (gfx1250)
+// DSv4.1 MoE gate/up experts for M <= 16 (gfx1250), K split over 8 waves.
 //
-// Exact 160-byte Dsv41MoeGuSharedArgs ABI:
-//   - 16xK128 tiled routed W1/W3 (gu_pack_tp4, W13_TILE layout), bn=96 (3 x 32-col MXFP8 blocks / WG)
-//   - Row-major FP8 + 32x32 UE8M0 shared expert W1/W3 (sh_M > 0, scheduled first), bn=32 (18 WGs / chunk)
-//   - block = 256 (8 Wave32s, k = wave + 8*step -> 5 K-steps for H=5120)
-//   - Grid = n_sh * (I_local / 32) + max_tasks * ceil((I_local / 32) / 3)
-//     For M=6 (E=384, k=6, I_local=576): 18 shared + 36*6 routed = 234 WGs <= 256 CUs (1 WG/CU, 0 2nd wave!)
-//     For M=5 (E=128, k=3, I_local=576): 18 shared + 15*6 routed = 108 WGs <= 256 CUs!
-//   - Single LDS barrier (98,304 B XOR-swizzled s_red[3][2][8][16][32], 0 bank conflicts) + wave-parallel epilogue.
+// 160-byte Dsv41MoeGuSharedArgs ABI:
+//   - routed W1/W3: FP4 in 16 x K128 tiles (gu_pack_tp4, W13_TILE layout), 96 columns (3 blocks of 32) per workgroup
+//   - shared W1/W3: row-major FP8, UE8M0 scale per 32x32 (sh_M > 0), 32 columns per workgroup, first in the grid
+//   - block = 256: wave w takes the K steps w + 8 * step, 5 steps for H = 5120
+//   - grid = n_sh * (I_local / 32) + max_tasks * ceil((I_local / 32) / 3)
+//     (I_local 576: 18 workgroups per 16 shared tokens, 6 per routed task)
+//   - partial sums in s_red[3][2][8][16][32] (98,304 B LDS, XOR-swizzled), one LDS barrier, epilogue on all waves
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -243,8 +243,7 @@ void dsv41_moe_gu_m16_bn96_k8(MoeGuSharedArgs a) {
 
     if (cta < sh_wgs) {
         // =====================================================================
-        // SHARED FP8 EXPERT PATH: bn=32 (18 dedicated CUs for M<=16), 8-wave K8
-        // 2-stage software-pipelined K-loop (5 steps for H=5120)
+        // Shared FP8 expert: 32 columns per workgroup. The loads of the next K step are in flight during a step.
         // =====================================================================
         uint32_t sh_c, ng;
         if (n_ngroups == 18u) {
@@ -339,7 +338,7 @@ void dsv41_moe_gu_m16_bn96_k8(MoeGuSharedArgs a) {
         dump_ng_to_lds(s_red[0], wave, lane_row, h_col, wr_swz, acc_g0, acc_g1, acc_u0, acc_u1);
         lds_barrier();
 
-        // Wave-parallel epilogue: wave owns rows r = wave, wave+8 (for M<=8, single pass!)
+        // Epilogue: wave owns rows r = wave, wave + 8
         const bool do_pad = pad_flag && (ng == n_ngroups - 1u);
         const uint64_t slot_row0 = (uint64_t)slot_id << 4;
         for (uint32_t r = wave; r < n_toks; r += 8u) {
@@ -362,8 +361,7 @@ void dsv41_moe_gu_m16_bn96_k8(MoeGuSharedArgs a) {
     }
 
     // =========================================================================
-    // ROUTED FP4 EXPERT PATH: bn=96 (3 N-groups / WG -> 6 WGs/task), 8-wave K8
-    // Loads x_fp8 ONCE per K-step and reuses across all 6 N-tiles (12 WMMAs)!
+    // Routed FP4 experts: 96 columns per workgroup. One x_fp8 load per K step serves 6 N tiles (12 WMMAs).
     // =========================================================================
     const uint32_t r_cta = cta - sh_wgs;
     if (r_cta >= eff_n_tasks * n_rblk) return;
@@ -419,8 +417,8 @@ void dsv41_moe_gu_m16_bn96_k8(MoeGuSharedArgs a) {
 
     if (wave < n_ktiles) {
         if (nb == 3u) {
-            // Fast path (I_local=576): 6 subtiles/K-step, 3-bank B ring + 2-bank X double-buffer!
-            // Keeps 3 full subtiles (18 NT FP4 loads) + next-K X continuously in flight.
+            // I_local = 576: 6 subtiles per K step, a ring of 3 weight banks and 2 X banks.
+            // 3 subtiles and the X of the next step stay in flight.
             i32x16   ax  = load_x_g0213(xp + x_off);
             uint32_t sxr = *reinterpret_cast<const uint32_t*>(xsp + xs_off);
 
@@ -461,7 +459,7 @@ void dsv41_moe_gu_m16_bn96_k8(MoeGuSharedArgs a) {
                 sw3_b = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(w3sp + 4u * sub_s + ws_row_off));
                 asm volatile("" : "+v"(sw1_c), "+v"(sw3_c) :: "memory");
 
-                // Subtile 2 compute (c) + Subtile 5 load (c) + next-K X prefetch (3 subtiles early!)
+                // Subtile 2 compute (c) + Subtile 5 load (c) + next-K X load
                 ag2 = wmma_fp4_fp8(bw1_c, ax, ag2, perm_scale_vgpr(sw1_c), sx);
                 au2 = wmma_fp4_fp8(bw3_c, ax, au2, perm_scale_vgpr(sw3_c), sx);
                 bw1_c = load_fp4_tile_nt(w1p + 5u * sub_w + w_lane_off);
@@ -581,14 +579,13 @@ void dsv41_moe_gu_m16_bn96_k8(MoeGuSharedArgs a) {
         }
     }
 
-    // Dump all active N-blocks to XOR-swizzled LDS -> SINGLE lds_barrier()!
+    // Dump all active N-blocks to XOR-swizzled LDS, then one lds_barrier()
     dump_ng_to_lds(s_red[0], wave, lane_row, h_col, wr_swz, ag0, ag1, au0, au1);
     if (nb > 1u) dump_ng_to_lds(s_red[1], wave, lane_row, h_col, wr_swz, ag2, ag3, au2, au3);
     if (nb > 2u) dump_ng_to_lds(s_red[2], wave, lane_row, h_col, wr_swz, ag4, ag5, au4, au5);
     lds_barrier();
 
-    // Wave-parallel epilogue across all (bi, r) in [0..nb-1] x [0..n_toks-1]:
-    // For n_toks<=2 (100% of M=6 routed tasks!), total_q <= 6 <= 8 waves -> 1 SINGLE PASS!
+    // Epilogue: wave takes the pairs q = wave, wave + 8, ... of (r, bi) in [0..n_toks-1] x [0..nb-1]
     const uint32_t total_q   = nb * n_toks;
     const uint64_t slot_row0 = (uint64_t)slot_id << 4;
     for (uint32_t q = wave; q < total_q; q += 8u) {

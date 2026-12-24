@@ -1,22 +1,18 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// DSv4.1 medium-M (M = 1..96, optimized for M = 17..96) pipelined TDM MXFP8 GEMM for gfx1250.
+// DSv4.1 medium-M (M = 1..96) MXFP8 GEMM for gfx1250 with pipelined tensor loads (TDM).
 //
 //   y[g][m][n] = sum_k x[g][m][k] * w[g][n][k]    (f32 accumulate, f32/bf16 or fused epi out)
 //
-// Exact 216-byte dsv41_gemm_kargs ABI:
-//   - Native PR #121 planar weight layout wp [G][N/16][Kp/128][4][32][16] (ZERO repack)
-//   - Native PR #121 compact weight scales ws [G][N/32][Kp/32] (16 B load pipelined 1 K-tile
-//     ahead via sequential pointer -> zero loadcnt stalls, zero negative scale_offset,
-//     zero drain xcnt waits; ZERO ws_n32k4 expansion, ZERO loader change)
-//   - Native PR #121 row-major activation scales xs [G][M][ldx/32] (1x ds_load_b128 per K=512)
-//   - 4 waves (128 threads/WG), 2M x 2N decomposition (each wave computes one 16x16 WMMA tile),
-//     M_TILE = 32, N_TILE = 32 (N % 32 == 0), K_TILE = 512 (Kp >= (NUM_BUFS-1)*512 && Kp % 512 == 0),
-//     NUM_BUFS in {4, 5} (5 -> 168,960 B LDS, 1 WG/CU; 4 -> 135,168 B LDS, up to 2 WG/CU),
-//     3 parallel TDM producer waves (wave 0=A, 1=B, 2=xs) -> per-wave tensorcnt <= NUM_BUFS-1.
-//   - Supports EPI_NONE (direct coalesced f32 or branchless RNE bf16 store) AND
-//     EPI_MXFP8 (batched 8-row LDS load + register quantize + single q32 store block + single
-//     8-lane qs byte store) / EPI_QROPE / EPI_PUSH via 4 KiB XOR-swizzled LDS transpose aliased
-//     inside the TDM buffer union (never touches a.y on fused epilogues).
+// 216-byte dsv41_gemm_kargs ABI, weights in the native layouts (no repack, no expanded scales):
+//   - wp [G][N/16][Kp/128][4][32][16] planar; ws [G][N/32][Kp/32] compact, 16 B per K tile, loaded one K tile ahead;
+//     xs [G][M][ldx/32]
+//   - 4 waves (128 threads), 2M x 2N: each wave computes one 16x16 WMMA tile. M_TILE = 32, N_TILE = 32
+//     (N % 32 == 0), K_TILE = 512 (Kp >= (NUM_BUFS-1)*512 && Kp % 512 == 0)
+//   - NUM_BUFS 5: 168,960 B LDS, 1 workgroup per CU; NUM_BUFS 4: 135,168 B LDS, up to 2
+//   - waves 0, 1 and 2 load A, B and xs, each with at most NUM_BUFS-1 tensor loads open
+//   - EPI_NONE stores f32 or RNE bf16 from the accumulators. EPI_MXFP8, EPI_QROPE and EPI_PUSH transpose through a
+//     4 KiB XOR-swizzled LDS area inside the TDM buffer union and never touch a.y
 
 #include <stdint.h>
 #include "dsv41_gemm_epi.h"
@@ -48,7 +44,7 @@ static_assert(sizeof(dsv41_gemm_kargs) == 216, "kernarg layout");
 
 static constexpr int NUM_BUFS      = TDM_NUM_BUFS;
 static constexpr int PREFETCH      = NUM_BUFS - 1;          // 4 for NUM_BUFS=5, 3 for NUM_BUFS=4
-static constexpr int A_ROW_STRIDE  = 528;                   // 512 B + 16 B hardware TDM pad -> 0 bank conflicts
+static constexpr int A_ROW_STRIDE  = 528;                   // 512 B + 16 B TDM pad: rows on different LDS banks
 static constexpr int A_SLOT_BYTES  = 32 * A_ROW_STRIDE;     // 16,896 B
 static constexpr int B_SLOT_BYTES  = 2 * 8192;              // 16,384 B
 static constexpr int XS_SLOT_BYTES = 32 * 16;               //    512 B
@@ -247,15 +243,14 @@ static __device__ __attribute__((always_inline)) void compute_k512_tile(
     const uint8_t* xs_row_base = &sm.pipe.xs[slot][row_a][0];
     const uint8_t* b_sub_base  = &sm.pipe.b[slot][wave_n][0] + (lane << 4);
 
-    // Pin all 4 weight scales in VGPRs ONCE upfront (zero scheduling barrier between ks=0..3,
-    // zero "memory" clobber so ws global_load_b128 stays pipelined 1 K-tile ahead).
+    // Pin the 4 weight scales in VGPRs. No "memory" clobber here: the ws load of the next K tile stays in flight.
     int sw0 = sw4[0], sw1 = sw4[1], sw2 = sw4[2], sw3 = sw4[3];
     asm volatile("" : "+v"(sw0), "+v"(sw1), "+v"(sw2), "+v"(sw3));
 
-    // Single 16 B DS load fetches all 4 activation scales for ks=0..3 upfront.
+    // One 16 B LDS load: the activation scales of ks = 0..3
     const i32x4 sx4 = *reinterpret_cast<const i32x4*>(xs_row_base);
 
-    // 2-slot VGPR ping-pong: issue ks+1 DS loads BEFORE ks WMMA so LDS latency overlaps WMMA.
+    // Two VGPR slots: the LDS loads of ks + 1 are issued before the WMMA of ks
     i32x16 ax0, bx0, ax1, bx1;
     load_ab_ks(a_row_base, b_sub_base, 0, ax0, bx0);
     load_ab_ks(a_row_base, b_sub_base, 1, ax1, bx1);
@@ -356,7 +351,7 @@ void TDM_KERNEL_NAME(dsv41_gemm_kargs a) {
 #if TDM_NUM_BUFS == 5
     issue_stage(3, 3);
 #endif
-    // Prefetch ws[0] via global_load_b128 BEFORE cold TDM prologue wait -> 0-cycle wait!
+    // ws[0] is requested before the wait for the first tensor loads
     i32x4 sw_cur = *ws_p++;
 
     if (wave < 3) llvm_s_wait_tensorcnt(PREFETCH - 1);
@@ -442,7 +437,7 @@ void TDM_KERNEL_NAME(dsv41_gemm_kargs a) {
     const int r_base = wave << 3;
     if (m0 + r_base >= a.M) return;
 
-    // Batch all 8 ds_load_b32 upfront -> single s_wait_dscnt 0x0 instead of 8!
+    // All 8 LDS loads before the first wait
     float vals[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -450,7 +445,7 @@ void TDM_KERNEL_NAME(dsv41_gemm_kargs a) {
     }
 
     if (a.epi.mode == EPI_MXFP8) {
-        // Compute all 8 rows' MXFP8 quant in registers (full 32-lane EXEC, zero store waits)
+        // MXFP8 of all 8 rows in registers, all 32 lanes active
         uint32_t q32[8];
         uint32_t e[8];
 #pragma unroll
@@ -461,7 +456,7 @@ void TDM_KERNEL_NAME(dsv41_gemm_kargs a) {
         const long long gc_blk = (long long)g * a.N + n0;
         const long long m_base = (long long)(m0 + r_base);
 
-        // Single diverged EXEC block for all q32 stores (1 s_wait_xcnt instead of 8!)
+        // All q32 stores in one EXEC region
         if ((lane & 3) == 0) {
             uint8_t* qp = a.epi.q + m_base * a.epi.q_ld + gc_blk + lane;
             const long long q_ld = (long long)a.epi.q_ld;
@@ -480,7 +475,7 @@ void TDM_KERNEL_NAME(dsv41_gemm_kargs a) {
             }
         }
 
-        // Pack all 8 uniform scale bytes and emit ONE global_store_b8 across lanes 0..7!
+        // Lane i of 0..7 stores the scale byte of row i
         const uint32_t e03 = (e[0] & 0xFFu) | ((e[1] & 0xFFu) << 8)
                            | ((e[2] & 0xFFu) << 16) | ((e[3] & 0xFFu) << 24);
         const uint32_t e47 = (e[4] & 0xFFu) | ((e[5] & 0xFFu) << 8)

@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // CPU only with fake_kfd. Verify image selection separately from launch geometry.
 #include "dsv41_engine.c"
