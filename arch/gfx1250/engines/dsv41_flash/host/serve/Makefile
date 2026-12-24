@@ -93,6 +93,23 @@ dsv41_server: $(SRV_DEPS) ../smoke/kfd_mgpu.o
 ../smoke/kfd_mgpu.o:
 	$(MAKE) -C ../smoke kfd_mgpu.o
 
+# The server with the one-launch decode step (DSV41_STEP1=1, off by default; ../step1). Every allocation of the runtime goes
+# through step1_mem.c, which keeps a filled tail behind each buffer. The weight packer needs AVX-512.
+S1 = ../step1
+S1_SRC = $(addprefix $(S1)/,step1_main.c step1_serve_bridge.c step1_gpu4.c step1_gpu4_elf.c step1_handoff.c step1_mem.c step1_wt_kernel.c step1_wt_kfd.c)
+S1_FLAGS = $(SRV_FLAGS) -std=gnu11 -DDSV41_WITH_STEP1 -I$(S1) -fopenmp
+S1_LINK = -lstdc++ -lm -lpthread -Wl,--wrap=kfd_mgpu_alloc_vram -Wl,--wrap=kfd_mgpu_alloc_vram_p2p -Wl,--wrap=kfd_mgpu_alloc_shared
+$(S1)/build/pack_%.o: $(S1)/step1_%.c $(wildcard $(S1)/*.h)
+	mkdir -p $(S1)/build
+	$(CC) -O2 -std=gnu11 -march=x86-64-v4 -Wall -Wextra -Werror -fopenmp -I$(S1) -c -o $@ $<
+S1_PACK = $(S1)/build/pack_pack.o $(S1)/build/pack_pack_tables.o
+dsv41_server_step1: $(SRV_DEPS) $(S1_SRC) $(S1_PACK) ../smoke/kfd_mgpu.o
+	$(CC) $(S1_FLAGS) -o $@ $(SRV_SRC) $(S1_SRC) $(S1_PACK) ../smoke/kfd_mgpu.o dsv41_weights.o $(ENG)/text_objs.o $(PLAN)/plan_all.o \
+	    $(SCHED_OBJS) http_epoll.o $(S1_LINK)
+dsv41_server_dry_step1: $(SRV_DEPS) $(S1_SRC) $(S1)/step1_standin.c $(S1_PACK) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o
+	$(CC) $(S1_FLAGS) -DSV_DRY -o $@ $(SRV_SRC) $(S1_SRC) $(S1)/step1_standin.c $(S1_PACK) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o \
+	    dsv41_weights.o $(ENG)/text_objs.o $(PLAN)/plan_all.o $(SCHED_OBJS) http_epoll.o $(S1_LINK)
+
 # CPU: the dry server on the real checkpoint headers (read only) + 4 concurrent streams (mock device)
 DRY_BLOBS = ../big_build:../../hc/hc_build:../gemm_build:../opus_build:../../build:../../e24a/build:../../e24b/build:../../build/index:../../build/head
 switch-test: dsv41_server_dry p2/test_head_wide

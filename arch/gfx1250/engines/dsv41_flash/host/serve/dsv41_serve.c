@@ -4,6 +4,9 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "dsv41_serve.h"
+#ifdef DSV41_WITH_STEP1
+#include "step1_synth.h"
+#endif
 #include "dsv41_rows.h"   /* DSV41_DRAFT_MAX, DSV41_DRAFT_VERIFY_M */
 #if DSV41_DRAFT_MAX > 64
 #define CS_MAX_R DSV41_DRAFT_MAX   /* the confidence schedule sees every verify run of a step */
@@ -52,6 +55,20 @@ void dsv41_serve_big(uint32_t rows) { g_big = rows; }
 void dsv41_serve_plain(uint32_t on) { g_plain = !!on; }
 void dsv41_serve_big_mixed(uint32_t rows) { g_big_mixed = rows; }
 void dsv41_serve_ride(uint32_t on) { g_ride = !!on; }
+#ifdef DSV41_WITH_STEP1
+void dsv41_serve_attach_step1(Dsv41Serve *s, Step1ServeBridge *bridge,
+                              int (*bind_req)(void *ctx, uint32_t slot,
+                                              Step1PagedSwa paged_swa[STEP1_BR_RANKS],
+                                              Step1PagedComp paged_comp[STEP1_BR_RANKS]),
+                              void *ctx, const float *draft_rope_cos, const float *draft_rope_sin) {
+    if (!s) return;
+    s->step1 = bridge;
+    s->step1_bind_req = bind_req;
+    s->step1_ctx = ctx;
+    s->step1_draft_rope_cos = draft_rope_cos;
+    s->step1_draft_rope_sin = draft_rope_sin;
+}
+#endif
 int dsv41_serve_wide_decode(uint32_t runs) {
     if (runs < 16 || runs > DSV41_DRAFT_MAX) return -1;
     g_vruns = runs;
@@ -178,6 +195,10 @@ int dsv41_serve_submit(Dsv41Serve *s, uint64_t req_id, const uint32_t *prompt, u
 /* a request admitted (or re-admitted after preemption) at prefill_done = h > 0 (radix prefix hit):
  * position h, no tail (h is a multiple of 16), Engram history of the h prompt tokens */
 static int resume(Dsv41Serve *s, uint32_t slot, uint32_t h) {
+#ifdef DSV41_WITH_STEP1
+    /* Preemption / re-admission: drop any ring ownership with zero copy (never overwrite radix pages). */
+    if (s->step1) step1_serve_bridge_drop_slot(s->step1, slot);
+#endif
     Dsv41TextState *st = &s->st[slot];
     dsv41_text_init(st, s->reqs[slot].req_id, 4u * slot);
     if (!h) return 0;
@@ -210,6 +231,9 @@ static void set_draft_b(Dsv41Serve *s, uint32_t slot) {
 }
 
 static void finish_req(Dsv41Serve *s, uint32_t slot) {
+#ifdef DSV41_WITH_STEP1
+    if (s->step1) step1_serve_bridge_drop_slot(s->step1, slot);
+#endif
     sched_reap_finished(s->sched, slot);
     s->tc_gen[slot]++;
     free(s->tok[slot]); s->tok[slot] = NULL;
@@ -240,6 +264,96 @@ uint32_t dsv41_synthetic_len(uint32_t al, uint64_t seed, uint64_t id, uint32_t p
 }
 
 static int run_group(Dsv41Serve *s, const Item *it, uint32_t n, uint32_t verifies, const char **why) {
+#ifdef DSV41_WITH_STEP1
+    if (s->step1 && s->step1_bind_req && n > 0) {
+        const uint32_t slot0 = it[0].slot, start0 = it[0].start, rows0 = it[0].rows;
+        const uint32_t end_pages0 = (start0 + rows0 + SV_PAGE - 1u) / SV_PAGE;
+        if (step1_serve_bridge_can_handle(s->step1, n, verifies, rows0, (int)s->plain,
+                                          s->synthetic_al, slot0, start0, end_pages0)) {
+            Dsv41TextState *st = &s->st[slot0];
+            if (st->position != start0) { *why = "text position differs from the scheduler"; return -1; }
+            Step1BridgeReq req;
+            memset(&req, 0, sizeof(req));
+            req.slot           = slot0;
+            req.req_id         = st->id;
+            req.seq_len        = start0;
+            req.n_draft        = rows0;
+            req.draft_toks     = s->draft[slot0];
+            req.bt_full        = s->bt_full + (uint64_t)slot0 * s->max_pages_req;
+            req.n_pages        = end_pages0;
+            memcpy(req.engram_hist, st->history.history, sizeof(req.engram_hist));
+            req.prior_slot     = st->prior;
+            req.dst_prior_slot = st->slot_base;
+            req.compressed_lut = s->cfg.compressed;
+            req.vocab_size     = SV_VOCAB;
+            req.draft_rope_cos = s->step1_draft_rope_cos;
+            req.draft_rope_sin = s->step1_draft_rope_sin;
+            if (s->step1_bind_req(s->step1_ctx, slot0, req.paged_swa, req.paged_comp) != 0) {
+                *why = "step1 bind request failed";
+                return -1;
+            }
+            for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) req.paged_comp[r].prior_slot = st->prior;
+            const uint64_t t0 = now_ns();
+            Step1BridgeResult sres;
+            const uint32_t forced = s->synthetic_al
+                ? dsv41_synthetic_len(s->synthetic_al, s->synthetic_seed, st->id, start0, rows0) : 0;
+            if (step1_bridge_run(s->step1, &req, &sres, why, s->synthetic_al, forced) != 0) return -1;
+            if (forced) {
+                s->synthetic_full_runs++;
+                s->synthetic_full_accepted += sres.accepted;
+            }
+            const uint64_t t1 = now_ns();
+            s->ns_step += t1 - t0; s->ns_v_step += t1 - t0;
+            s->steps++; s->verify_steps++; s->verify_runs++;
+            s->rows += rows0; s->accepted += sres.accepted;
+            s->step1_steps++; s->step1_accepted += sres.accepted;
+            if (rows0 > s->max_step_rows) s->max_step_rows = rows0;
+            if (rows0 > s->max_verify_rows) s->max_verify_rows = rows0;
+            if (1u > s->max_step_runs) s->max_step_runs = 1u;
+            if (1u > s->max_verify_runs) s->max_verify_runs = 1u;
+
+            st->position = sres.seq_len_next;
+            st->prior    = sres.prior_slot_next;
+            memcpy(st->history.history, sres.engram_hist_next, sizeof(st->history.history));
+            st->anchor   = sres.next_draft[0];
+            const uint32_t before = s->emitted[slot0];
+            int stop = 0;
+            for (uint32_t q = 0; q < sres.accepted && !stop; ++q)
+                stop = put_token(s, slot0, sres.emitted[q]);
+            for (uint32_t q = 0; q < SV_DRAFT_B; ++q) s->draft[slot0][q] = sres.next_draft[q];
+            s->n_draft[slot0] = sres.n_draft_next;
+            s->conf_has[slot0] = 0;
+            const uint32_t adv = stop ? (s->emitted[slot0] - before) : sres.accepted;
+            const int state = sched_step_complete(s->sched, slot0, adv, (uint32_t)stop);
+            if (state < 0) { *why = "sched_step_complete"; return -1; }
+            if (state == SV_FINISHED || stop) {
+                if (state != SV_FINISHED) { *why = "request stopped but the scheduler did not finish it"; return -1; }
+                finish_req(s, slot0);
+            } else if (s->n_draft[slot0]) {
+                set_draft_b(s, slot0);
+            }
+            s->ns_finish += now_ns() - t1;
+            return 1;
+        }
+        /* Fallback to dsv41_engine: drop/evict any matching ring owner cleanly */
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t slot = it[j].slot;
+            Dsv41TextState *st = &s->st[slot];
+            if (step1_serve_bridge_is_resident(s->step1, slot, st->id)) {
+                Step1PagedSwa pswa[STEP1_BR_RANKS];
+                Step1PagedComp pcomp[STEP1_BR_RANKS];
+                uint32_t out_prior = DSV41_NO_TAIL;
+                if (s->step1_bind_req(s->step1_ctx, slot, pswa, pcomp) != 0 ||
+                    step1_serve_bridge_evict(s->step1, slot, st->id, st->position,
+                                             st->slot_base, &out_prior, pswa, pcomp) != 0) {
+                    *why = "step1 evict before fallback failed";
+                    return -1;
+                }
+                st->prior = out_prior;
+            }
+        }
+    }
+#endif
     Dsv41TextRun runs[DSV41_MAX_RUNS];
     Dsv41Engine *e = s->e;
     uint32_t skip = !verifies && !s->plain && (e->flags & PL_MID_PREFILL);   /* plain steps always take logits */

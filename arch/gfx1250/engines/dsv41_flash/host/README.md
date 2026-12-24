@@ -10,8 +10,9 @@ kernels it launches.
 | `offload/` | KV offload backend: segment copy kernel, transfer queue, restore admission |
 | `serve/` | Serving core (plasm scheduler, text batches, confidence schedule), HTTP front end, `dsv41_server` |
 | `loader/` | Checkpoint loader; Engram LUT generator |
+| `step1/` | One-launch decode step of a lone request: kernels (asm source), host code, checks |
 | `gemm_src/`, `gemm_build/`, `gemm_test/` | Small-M MXFP8 GEMM with fused epilogues (own source + generated asm) |
-| `opus_src/`, `opus_build/`, `attn_test/` | Sparse MLA attention, H=16 per rank. The source is AITER-derived; see `opus_src/LICENSE.aiter`. The asm is generated. |
+| `opus_src/`, `opus_build/`, `attn_test/` | Sparse MLA attention, H=16 per rank. The source is AITER-derived; see `opus_src/LICENSE.aiter`. The asm is generated. The `_kv4` kernels read FP4 KV in the compressed layers (`DSV41_KV4`). |
 | `big_build/` | `_big` variants (more than 96 rows) of the embed, draft, head and exchange kernels in `../kernels` |
 | `smoke/` | Layer-0 attention smoke fixture and test |
 
@@ -27,6 +28,8 @@ make lut MODEL=<checkpoint dir>  # Engram LUT (loader/engram_lut.u32)
 make test NASM=<nasm>           # CPU suites: planner, builders, executor, offload, serving core, GEMM epilogues, _big
 make -C serve server-dry-test   # dry server on the real checkpoint headers (fake device)
 make server NASM=<nasm>         # serve/dsv41_server
+make server-step1 NASM=<nasm>   # serve/dsv41_server_step1 and step1/build/step1.sha256
+make -C step1 dry-test          # dry server with the one-launch step on a stand-in GPU
 ```
 
 The server's blob search path is `BLOB_DIRS` in `Makefile`.
@@ -131,6 +134,33 @@ Opt-in environment variables:
 - `DSV41_WQB_IN=1` (needs `DSV41_GEMM_K8` bits 4 and 8): at M <= 16 `k_dsv41_wqb_in.bin` does the query and KV prep and WQ_B in one
   launch behind WQKV_A (either the 16x16 GEMM or, with `DSV41_GEMM_C8` mask value 2, the cluster GEMM).
   WQB_IN requires PL_FUSE_EPI. Keep DSV41_PAIR_OVERLAP off when using GEMM_C8.
+
+### One-launch decode step (TP4, off by default)
+
+`dsv41_server_step1` with `DSV41_STEP1=1` decodes a lone request in one launch per rank for the whole target step
+(embedding, 40 layers, head, sampling), one for the draft and one small copy kernel between them. The three launches
+of a rank are queued together. Without the variable, or with 0, the server works as before. `dsv41_server` does not
+contain this code.
+
+- Needs `DSV41_KV4=1`, four GPUs and `DSV41_STEP1_SET=step1/build/step1.sha256`, the list of the nine code objects. The
+  server checks their SHA-256 before it loads anything.
+- Launch of target and draft: 256 groups of 512 threads in clusters of 16, 315,920 B of LDS per group, 76 B of
+  arguments, no scratch. The step always has six rows (one token and five drafts). The ranks exchange data inside the launch
+  through receive buffers in peer memory (`kfd_mgpu_alloc_vram_p2p_fine`).
+- The engine keeps prefill, every step with two or more requests, and positions above `DSV41_STEP1_MAX_POS`. A request
+  changes sides at any step. KV and index pools are shared, only the window rings and the compressor state are copied.
+- The kernels read their own weight layout: the server loads a second copy of the weights.
+- An error, a lost packet or a time-out ends the server. Nothing is tried again. A changed guard page ends it within the
+  first `DSV41_STEP1_GUARD_STEPS` steps (64 if unset); later changes are reported at shutdown with exit code 1.
+- `--step1-rot` sets which cluster of groups does which share of the work, by rank: four digits with commas (`0,0,0,0`), `vote` or `probe`.
+  `--step1-fast-host 1` uploads only the changed part of the page table and of the step's constants.
+  The other variables are listed in `step1/step1_main.h`.
+
+`k_dsv41_step1_target.s` and `k_dsv41_step1_draft.s` hold all four ranks (`.if RANK`). `make -C step1 check` tests the objects: no
+scratch, no relocations, a `v_nop` behind every tensor instruction, and the normalized hashes of the loaded bytes in `step1/loaded.sha256`.
+Normalized: the section table fields and `e_flags` of the ELF header count as zero, because they change with the assembler version.
+`e_flags` may be 0x149 or 0x449. Both are gfx1250 without a demand on XNACK or SRAMECC. The server does not read the field.
+After a reviewed change of a kernel, write new hashes with `check_step1.py --write`.
 
 ### Lamport overlap (TP4, off by default)
 

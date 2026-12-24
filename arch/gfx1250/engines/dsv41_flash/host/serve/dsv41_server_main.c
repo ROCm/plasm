@@ -34,6 +34,10 @@
 #ifdef SV_DRY
 #include "fake_kfd.h"
 #endif
+#ifdef DSV41_WITH_STEP1
+#include "step1_main.h"
+#include "step1_mem.h"
+#endif
 
 #define KFD_ALLOC_VRAM_PUBLIC 0xB0000001u
 extern void   *kfd_mgpu_alloc_vram(int, uint64_t, uint32_t);
@@ -239,6 +243,11 @@ int main(int argc, char **argv) {
     const char *conf_log_path = NULL;
     double conf_fixed = 380.0, conf_expert = 10.83;   /* c16 weight-read model */
     const char *seg_blob = "../offload/k_dsv41_seg_copy.bin";
+#ifdef DSV41_WITH_STEP1
+    const char *step_rot = NULL;
+    uint32_t step_fast_host = 0;
+    int step_fast_host_set = 0;
+#endif
     uint32_t synth = 0;                       /* synthetic acceptance length in hundredths */
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -290,6 +299,29 @@ int main(int argc, char **argv) {
             snprintf(blob_arg, sizeof blob_arg, "%s", v);
         }
         else if (ARG("--lut")) lut_path = v;
+#ifdef DSV41_WITH_STEP1
+        else if (ARG("--step1-rot")) {
+            const char *on = getenv("DSV41_STEP1");
+            int ok_tuple = (strlen(v) == 7 && v[1] == ',' && v[3] == ',' && v[5] == ',' &&
+                            strspn(v, "0123,") == 7 &&
+                            v[0] != ',' && v[2] != ',' && v[4] != ',' && v[6] != ',');
+            int ok_mode = (!strcmp(v, "vote") || !strcmp(v, "probe"));
+            if (step_rot || !on || strcmp(on, "1") || (!ok_tuple && !ok_mode)) {
+                fprintf(stderr, "server: --step1-rot requires DSV41_STEP1=1 and four comma-separated digits 0..3 in rank order, 'vote', or 'probe', once\n");
+                return 2;
+            }
+            step_rot = v;
+        }
+        else if (ARG("--step1-fast-host")) {
+            const char *on = getenv("DSV41_STEP1");
+            if (step_fast_host_set || !on || strcmp(on, "1") || (strcmp(v, "0") && strcmp(v, "1"))) {
+                fprintf(stderr, "server: --step1-fast-host requires DSV41_STEP1=1 and 0 or 1, once\n");
+                return 2;
+            }
+            step_fast_host = (uint32_t)(v[0] - '0');
+            step_fast_host_set = 1;
+        }
+#endif
         else if (ARG("--seed")) seed = strtoull(v, NULL, 0);
         else if (ARG("--steps")) max_steps = strtoull(v, NULL, 0);
         else if (!strcmp(a, "--synthetic-405")) synth = 405;   /* old name of --synthetic-al 4.05 */
@@ -301,7 +333,11 @@ int main(int argc, char **argv) {
             }
         }
         else { fprintf(stderr, "usage: %s --model DIR [--port N] [--max-reqs N] [--ctx N] [--pages N] [--swa-pages N] [--host-pages N] [--host-swa-pages N] [--host-threads 0|1] [--par-enqueue 0|1] [--readback 0|1] [--big-prefill ROWS] [--big-prefill-mixed ROWS] [--plain-decode 0|1] [--conf-sched 0|1] [--conf-lone 0|1] [--conf-model FIXED_US,EXPERT_US] [--conf-temps T1,..,T5] [--conf-log FILE] [--seg-blob F] [--flags N] "
-                               "[--blobs D:D] [--lut FILE] [--synthetic-al N.NN] [--seed N] [--steps N]\n", argv[0]); return 2; }
+                               "[--blobs D:D] [--lut FILE] [--synthetic-al N.NN] "
+#ifdef DSV41_WITH_STEP1
+                               "[--step1-rot R0,R1,R2,R3|vote|probe] [--step1-fast-host 0|1] "
+#endif
+                               "[--seed N] [--steps N]\n", argv[0]); return 2; }
 #undef ARG
     }
     /* ctx + 64 RoPE / index positions (verify width, noise) stay within the 2^20 index limit */
@@ -422,6 +458,9 @@ int main(int argc, char **argv) {
         "DSV41_SEAM_TG4C", "DSV41_SEAM_WIDE",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
         "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID", "DSV41_WQB_IN",
+#ifdef DSV41_WITH_STEP1
+        "DSV41_STEP1",
+#endif
     };
     for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
         const char *v = getenv(sw01[i]);
@@ -965,6 +1004,15 @@ int main(int argc, char **argv) {
     const char *tg2 = getenv("DSV41_SEAM_TG2");
     if (tg2 && !strcmp(tg2, "1")) { dsv41_kernels_use_seam_tg2(1); fprintf(stderr, "server: seam M <= %u (above the tg1 range) runs k_dsv41_hc_seam_tg2.bin (2-token groups)\n", PL_SEAM_TG2_MAX_M); }
     print_switches();
+#ifdef DSV41_WITH_STEP1
+    const char *s1_env = getenv("DSV41_STEP1");   /* a lone request decodes in one launch per rank (step1/step1_main.h) */
+    const int s1_on = s1_env && !strcmp(s1_env, "1");
+    char s1_err[512] = "";
+    Step1MainArgs s1 = {.pages = pages, .plain = plain, .synth = synth, .conf_sched = conf_sched, .host_pages = host_pages, .kv4 = (uint32_t)dsv41_kv4(), .fast_host = step_fast_host};
+    snprintf(s1.rot_spec, sizeof s1.rot_spec, "%s", step_rot ? step_rot : "0,0,0,0");
+    if (step_rot && strlen(step_rot) == 7) for (int r = 0; r < 4; r++) s1.fixed_rot[r] = step_rot[2*r] - '0';
+    if (s1_on && step1_main_check(&s1, s1_err, sizeof s1_err)) { fprintf(stderr, "server: DSV41_STEP1=1: %s\n", s1_err); return 2; }
+#endif
     if (dsv41_engine_init(&e, EN_RANKS, big ? big : PL_MAX_M, flags, max_pos, dirs, allow_missing, &why)) {
         fprintf(stderr, "server: engine init: %s\n", why); return 1;
     }
@@ -1028,7 +1076,13 @@ int main(int argc, char **argv) {
                 (unsigned long long)model.ws_n32k4_vram_per_rank);
     }
     /* ---- KV memory: full pool `pages`, SWA pool the same page ids (the serving core shares them) */
+#ifdef DSV41_WITH_STEP1
+    if (s1_on) step1_mem_scope(STEP1_MEM_EACH, "pool");   /* the step reads these pools, its copy kernel writes them */
+#endif
     if (dsv41_kvmem_init(&km, &e, &x, pages, swa_pages, 4 * max_reqs, &why)) { fprintf(stderr, "server: kvmem: %s\n", why); return 1; }
+#ifdef DSV41_WITH_STEP1
+    step1_mem_scope(0, NULL);
+#endif
     fprintf(stderr, "server: KV %u full + %u SWA pages (%u per request, %u requests) = %.2f GB per rank\n", pages, swa_pages,
             max_pages_req, max_reqs, km.bytes_per_rank / 1e9);
     /* ---- bindings */
@@ -1153,6 +1207,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: WARNING synthetic acceptance %u.%02u is ON: output text is not valid for accuracy\n",
                 synth / 100, synth % 100);
     }
+#ifdef DSV41_WITH_STEP1
+    if (s1_on) {
+        s1.e = &e; s1.sv = &sv; s1.km = &km; s1.model = &model; s1.mem = &ops; s1.spec = spec; s1.rot_plain = rot_plain; s1.model_dir = model_dir;
+        s1.max_pos = max_pos; s1.max_reqs = max_reqs; s1.max_pages_req = max_pages_req; s1.swa_pages = swa_pages;
+        if (step1_main_start(&s1, s1_err, sizeof s1_err)) { fprintf(stderr, "server: DSV41_STEP1=1: %s\n", s1_err); return 1; }
+    }
+#endif
     if (dsv41_http_init(&hs, &sv, (uint16_t)port, &why)) { fprintf(stderr, "server: http: %s\n", why); return 1; }
     const char *rbud = getenv("DSV41_HTTP_READ_BUDGET");   /* opt-in: extra request-body bytes read per poll */
     if (rbud && *rbud) {
@@ -1166,6 +1227,9 @@ int main(int argc, char **argv) {
     int rc = 0;
     while (!stop_flag && (!max_steps || sv.steps < max_steps)) {
         if (dsv41_http_poll(&hs, 50, &why) < 0) { fprintf(stderr, "server: step failed: %s\n", why); rc = 1; break; }
+#ifdef DSV41_WITH_STEP1
+        if (s1_on) step1_main_tick();
+#endif
     }
     fprintf(stderr, "server: %llu steps (%llu seed, %llu verify, %llu mixed), %llu rows, acceptance %.3f, %llu streams, %llu radix resumes\n",
             (unsigned long long)sv.steps, (unsigned long long)sv.seed_steps, (unsigned long long)sv.verify_steps,
@@ -1173,6 +1237,9 @@ int main(int argc, char **argv) {
             sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0, (unsigned long long)hs.served,
             (unsigned long long)sv.radix_resumes);
     fprintf(stderr, "server: largest step %u rows, %u runs\n", sv.max_step_rows, sv.max_step_runs);
+#ifdef DSV41_WITH_STEP1
+    if (s1_on && step1_main_report()) rc = 1;
+#endif
     if (!plain)
         fprintf(stderr, "server: largest verify %u rows, %u runs; steps with <= %u target rows and more draft rows: %llu\n",
                 sv.max_verify_rows, sv.max_verify_runs, SV_BUDGET, (unsigned long long)sv.narrow_wide_steps);
@@ -1237,6 +1304,11 @@ int main(int argc, char **argv) {
 #ifdef SV_DRY
     fprintf(stderr, "server: dry: at most %llu launches skipped (no builder or blob), %llu unbuilt per step\n",
             (unsigned long long)dry_skipped_max, (unsigned long long)dry_unbuilt_max);
+#endif
+#ifdef DSV41_WITH_STEP1
+    fprintf(stderr, "server: verify counters: %llu accepted, %llu runs, %llu steps, %llu mixed\n",
+            (unsigned long long)sv.accepted, (unsigned long long)sv.verify_runs,
+            (unsigned long long)sv.verify_steps, (unsigned long long)sv.mixed_steps);
 #endif
     if (synth && sv.synthetic_full_runs)
         fprintf(stderr, "server: synthetic full-width acceptance %.3f over %llu runs\n",

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/runtime/kfd_mgpu.asm - Pure x86-64 NASM 8-GPU /dev/kfd 3-XCC AQL
 ;
@@ -254,6 +257,7 @@ section .text
 global kfd_mgpu_init
 global kfd_mgpu_alloc_vram
 global kfd_mgpu_alloc_vram_p2p
+global kfd_mgpu_alloc_vram_p2p_fine
 global kfd_mgpu_alloc_shared
 global kfd_mgpu_enqueue
 global kfd_mgpu_enqueue_sys
@@ -1140,7 +1144,13 @@ kfd_mgpu_alloc_vram:
 ; Allocates KFD_ALLOC_VRAM_PUBLIC on owner_gpu, mmaps to CPU via owner_gpu's
 ; fd_drm, and maps into ALL g_n_gpus simultaneously via XGMI P2P.
 ; ----------------------------------------------------------------------------
+kfd_mgpu_alloc_vram_p2p_fine:
+    mov edx,(KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_COHERENT)
+    jmp kfd_mgpu_alloc_vram_p2p.with_flags
+
 kfd_mgpu_alloc_vram_p2p:
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+.with_flags:
     push rbx
     push rbp
     push r12
@@ -1150,6 +1160,7 @@ kfd_mgpu_alloc_vram_p2p:
     jae .fail
 
     mov [rsp+8],edi
+    mov [rsp+12],edx
     mov eax,edi
     shl eax,8
     lea rbp,[g_gpus]
@@ -1170,7 +1181,7 @@ kfd_mgpu_alloc_vram_p2p:
     mov [rdx+8],r12
     mov eax,[rbp + GpuCtx.gpu_id]
     mov [rdx+32],eax
-    mov ecx,KFD_ALLOC_VRAM_PUBLIC
+    mov ecx,[rsp+12]
     cmp dword [g_vram_contig],0
     je .p2p_no_contig
     cmp r12,VRAM_CONTIG_MIN
@@ -1199,7 +1210,8 @@ kfd_mgpu_alloc_vram_p2p:
     mov [rdx+8],r12
     mov eax,[rbp + GpuCtx.gpu_id]
     mov [rdx+32],eax
-    mov dword [rdx+36],KFD_ALLOC_VRAM_PUBLIC
+    mov eax,[rsp+12]
+    mov dword [rdx+36],eax
     mov edi,[g_fd_kfd]
     mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
     mov eax,SYS_ioctl
