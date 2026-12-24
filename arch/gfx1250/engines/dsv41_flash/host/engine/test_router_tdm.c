@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // CPU-only checks with fake_kfd.c. Compare the selected image and the complete planner output.
 #include "dsv41_engine.c"

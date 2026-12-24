@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 medium-M (M = 1..96, optimized for M = 17..96) pipelined TDM MXFP8 GEMM for gfx1250.
 //

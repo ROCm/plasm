@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * The Lamport overlap gate with raised tg1 cluster limits: at every M 1..96 the producer of a cluster seam above 16 rows
  * keeps its barrier; at M <= 16 the pairs overlap as before; without clusters nothing changes with the limit. */
 #include "dsv41_engine.c"

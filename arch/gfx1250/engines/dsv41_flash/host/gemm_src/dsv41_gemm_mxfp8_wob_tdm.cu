@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 WO_B MXFP8 GEMM for M = 17..96 with multi-buffered tensor loads (Plasm, own source).
 //

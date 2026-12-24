@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Plans of wide DSpark steps (CPU only; phase-2 limits, linked with serve/p2/host_objs.o): every B up to the build
  * limit with several verify widths and prefill rows. The fused shared expert (<= PL_MAX_M rows) must be refused when
  * the draft layers run more rows, no launch may exceed its blob's rows, and each launch above them is refused. */

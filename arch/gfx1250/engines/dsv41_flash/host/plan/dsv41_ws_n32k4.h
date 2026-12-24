@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * n32k4 weight scales: a second, expanded copy of the packed E8M0 weight scales of a dense FP8 GEMM.
  *
  * compact  ws [G][N/32][Kp/32]        one byte per 32x32 weight block

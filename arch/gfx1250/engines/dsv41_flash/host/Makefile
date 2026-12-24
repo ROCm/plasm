@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # DSv4.1-Flash host stack: step planner, kernarg builders, executor, KV offload backend, serving core and
 # server (dsv41_server), plus the MXFP8 GEMM, sparse MLA attention and _big kernel variants it launches.
 # CPU only except the `gpu` targets of the sub-directories.

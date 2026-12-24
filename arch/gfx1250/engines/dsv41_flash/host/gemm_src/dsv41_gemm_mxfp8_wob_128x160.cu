@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 large-M (c512, M = 384..1024) 2x2-wave cluster TDM MXFP8 GEMM for gfx1250 (v4)
 // with configurable MT in {32, 64, 128}, NT in {64, 128, 256}, KT in {128, 256},

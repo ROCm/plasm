@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 large-batch BF16 router. Eight ordered K partials with a private LDS ring per wave.
 #ifndef RT_TAIL_COUNTS

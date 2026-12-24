@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Exercise the actual gfx1250 selection algorithm on a single CPU thread."""
 import ctypes as ct

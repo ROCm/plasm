@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # phase 2 host path (Makefile server-dry-test-p2): c512-style DSpark with verify steps above 16 runs, exact
 # streams, every launch built, the staged index checked against the direct expansion every step. Configs: 170 runs with
 # 1024 row steps; 42 runs, the most that --big-prefill 256 allows (6 rows per run), with --conf-sched 1 (narrow verifies);

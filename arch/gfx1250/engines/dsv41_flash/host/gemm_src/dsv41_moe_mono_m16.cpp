@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // One launch for the MoE half of a layer at small M: bf16 router, routed fp4 + shared fp8 gate/up, down projection.
 // 256 workgroups x 256 threads. Every workgroup waits only on producers with a lower or nearby number:

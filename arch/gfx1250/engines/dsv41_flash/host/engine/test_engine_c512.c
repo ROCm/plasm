@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Host fake-KFD checks for DSV41_GEMM_C512 (4 blobs) and DSV41_ENGRAM_BIGM (2 blobs):
  * refusal without gemm_plane / cluster runtime / PL_FUSE_EPI, missing/corrupted/swapped image
  * rejection for all 6 blobs, independent switch loading, and cluster packet validation. */

@@ -1,3 +1,4 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 ; MoE gate/up experts for 17..96 tokens (gfx1250), argument block Dsv41MoeGuSharedArgs (160 B), H = 5120, I_local = 576.
 ;

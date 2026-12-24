@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DeepSeek-V4.1-Flash M<=16 8-Wave Split-K8 Wide-N (bn=96 routed / bn=32 shared) MoE GU Kernel (gfx1250)
 //

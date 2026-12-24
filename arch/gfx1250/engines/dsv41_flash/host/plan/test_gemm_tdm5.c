@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU checks for K_GEMM_TDM5 (DSV41_GEMM_TDM5): default byte-identity, M=17..96 dispatch,
  * compact ws kernarg binding (ws_n32k4 == NULL), conflict refusal with DSV41_GEMM_TDM,
  * and negative validation/kernarg guards. */

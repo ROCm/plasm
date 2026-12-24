@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 // DSv4.1 small-M (M <= 16) split-K=8 MXFP8 GEMM for gfx1250, one 8-workgroup hardware cluster per output tile.
 //
 //   y[g][m][n] = sum_k x[g][m][k] * w[g][n][k]    (f32 accumulate, f32 / bf16 or fused epilogue out)

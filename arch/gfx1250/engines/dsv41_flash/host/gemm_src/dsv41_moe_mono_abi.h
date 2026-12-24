@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Argument block of dsv41_moe_mono_m16: router -> gate/up experts -> down experts in one launch (M <= 16).
 #pragma once

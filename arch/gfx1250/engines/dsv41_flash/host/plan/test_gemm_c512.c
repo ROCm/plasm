@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU checks for K_GEMM_C512_0..3 (DSV41_GEMM_C512) and K_GEMM_ENG_128/256 (DSV41_ENGRAM_BIGM):
  * default byte-identity, mid-M gap bits (32/64), M=128..1024 dispatch (WQ_B capped <=512),
  * Engram LDS M=384..512/513..1024 dispatch, compact ws kernarg binding (ws_n32k4 == NULL),

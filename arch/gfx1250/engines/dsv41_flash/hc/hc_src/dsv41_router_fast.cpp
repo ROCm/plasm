@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 MoE BF16 router kernel (dsv41_router_fast): 16x16 per-WG 8-wave in-WG split-K WMMA
 // (zero cross-WG K-split, zero GEMM barriers, branchless pipelined b128 loads),

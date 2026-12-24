@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; DSv4.1 MoE BF16 router fast m16 (k_dsv41_router_fast_m16, M <= 16):
 ; 16x16 per-WG 8-wave in-WG split-K WMMA, double-buffered 5+5 loads, XOR LDS,
 ; single election, 16-lane coalesced task emitter (LDS 11,912 B, 1 u32 counter).

@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 large-M Engram MXFP8 GEMM for gfx1250 (v4: zero-extra-LDS coalesced bf16 epilogue).
 //
