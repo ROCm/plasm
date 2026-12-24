@@ -5790,8 +5790,10 @@ _start:
     mov qword [cli_seed_val],0
     mov dword [g_wmma_i8],0
 
-    ; Parse PLASM_WMMA_I8=0/1/2 and PLASM_WMMA_I8_DECODE=1 from envp
+    ; Parse PLASM_WMMA_I8=0/1/2 (explicit) and PLASM_WMMA_I8_DECODE=1 (fallback) from envp
+    ; r15d tracks whether an explicit PLASM_WMMA_I8=0/1/2 was seen (beats PLASM_WMMA_I8_DECODE=1)
     lea r14,[r13 + r12*8 + 8]
+    xor r15d,r15d
 .env_lp:
     mov rdi,[r14]
     test rdi,rdi
@@ -5800,6 +5802,8 @@ _start:
     call mp_str_eq
     test eax,eax
     jz .env_chk_prefix
+    test r15d,r15d
+    jnz .env_next
     mov dword [g_wmma_i8],2
     jmp .env_next
 .env_chk_prefix:
@@ -5815,20 +5819,25 @@ _start:
     inc ecx
     jmp .env_cmp
 .env_hit:
+    cmp byte [rdi + rcx + 1],0
+    jne .env_next
     mov al,[rdi + rcx]
     cmp al,'1'
     jne .env_chk2
     mov dword [g_wmma_i8],1
+    mov r15d,1
     jmp .env_next
 .env_chk2:
     cmp al,'2'
     jne .env_chk0
     mov dword [g_wmma_i8],2
+    mov r15d,1
     jmp .env_next
 .env_chk0:
     cmp al,'0'
     jne .env_next
     mov dword [g_wmma_i8],0
+    mov r15d,1
 .env_next:
     add r14,8
     jmp .env_lp

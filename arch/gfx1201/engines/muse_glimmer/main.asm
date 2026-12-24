@@ -150,7 +150,8 @@ env_wmma_i8_1:   db 'PLASM_WMMA_I8=1',0
 env_wmma_i8_2:   db 'PLASM_WMMA_I8=2',0
 env_wmma_i8_dec: db 'PLASM_WMMA_I8_DECODE=1',0
 env_wmma_i8_0:   db 'PLASM_WMMA_I8=0',0
-m_wmma_i8_on:   db '[WMMA-I8] Enabled (INT8 WMMA prefill attention + DFlash-2 BF16->INT8 GEMM)',10,0
+m_wmma_i8_on:     db '[WMMA-I8] Enabled (INT8 WMMA prefill attention + DFlash-2 BF16->INT8 GEMM)',10,0
+m_wmma_i8_dec_on: db '[WMMA-I8] Decode-only mode (INT8 WMMA batched DFlash-2 GEMM; FP16 prefill/attention)',10,0
 opt_tf:         db '--tf',0
 m_tf:           db 'F:',0
 m_banner:       db '=== MUSE-GLIMMER-1.5-30B PURE-NASM ZERO-LIBC /dev/kfd ENGINE ===',10,0
@@ -4714,8 +4715,10 @@ _start:
     mov dword [cli_tf_n],0
     mov dword [g_save_taps],0
 
-    ; Check PLASM_WMMA_I8=1 in envp (starts at r13 + (r12 + 1) * 8)
+    ; Check PLASM_WMMA_I8=0/1/2 (explicit) and PLASM_WMMA_I8_DECODE=1 (fallback) in envp
+    ; r15d tracks whether an explicit PLASM_WMMA_I8=0/1/2 was seen (beats PLASM_WMMA_I8_DECODE=1)
     lea r14,[r13 + r12*8 + 8]
+    xor r15d,r15d
 .env_lp:
     mov rdi,[r14]
     test rdi,rdi
@@ -4725,6 +4728,7 @@ _start:
     test eax,eax
     jz .env_chk2
     mov dword [g_wmma_i8],1
+    mov r15d,1
     jmp .env_next
 .env_chk2:
     mov rdi,[r14]
@@ -4733,6 +4737,7 @@ _start:
     test eax,eax
     jz .env_chk_dec
     mov dword [g_wmma_i8],2
+    mov r15d,1
     jmp .env_next
 .env_chk_dec:
     mov rdi,[r14]
@@ -4740,6 +4745,8 @@ _start:
     call mp_str_eq
     test eax,eax
     jz .env_chk0
+    test r15d,r15d
+    jnz .env_next
     mov dword [g_wmma_i8],2
     jmp .env_next
 .env_chk0:
@@ -4749,6 +4756,7 @@ _start:
     test eax,eax
     jz .env_next
     mov dword [g_wmma_i8],0
+    mov r15d,1
 .env_next:
     add r14,8
     jmp .env_lp
@@ -4843,6 +4851,10 @@ _start:
     cmp dword [g_wmma_i8],0
     je .no_i8_msg
     lea rdi,[m_wmma_i8_on]
+    cmp dword [g_wmma_i8],2
+    jne .print_i8_msg
+    lea rdi,[m_wmma_i8_dec_on]
+.print_i8_msg:
     call kfd_print_str
 .no_i8_msg:
 %endif

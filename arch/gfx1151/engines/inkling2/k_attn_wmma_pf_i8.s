@@ -27,7 +27,7 @@
 .p2align 8
 .type k_attn_wmma_pf_i8,@function
 
-// LDS layout: see arch/gfx1201/engines/inkling2/kernels/k_attn_wmma_pf_i8.asm.
+// LDS layout matches arch/gfx1201/engines/inkling2/kernels/k_attn_wmma_pf_i8.asm (without bank pad).
 .set LDS_K_I8,    0
 .set LDS_K_SCALE, 2048
 .set LDS_VT_I8,   4096
@@ -905,8 +905,10 @@ k_attn_wmma_pf_i8:
             .else
                 ds_load_b128 v[128:131], v3 offset:((\db + 2) * 256)
             .endif
+            s_waitcnt lgkmcnt(1)
+        .else
+            s_waitcnt lgkmcnt(0)
         .endif
-        s_waitcnt lgkmcnt(0)
         .irp vr, 0, 1, 2, 3, 4, 5, 6, 7
             v_cvt_f32_i32_e32 v[116 + \vr], v[116 + \vr]
             v_fmac_f32_e32    v[8 + \db * 8 + \vr], v[116 + \vr], v[132 + \vr]

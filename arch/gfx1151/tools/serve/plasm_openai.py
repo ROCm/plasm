@@ -199,8 +199,8 @@ class Engine:
         env = os.environ.copy()
         if self.model_dir:
             env["PLASM_MODEL_DIR"] = self.model_dir
-        if self.wmma_i8:
-            env["PLASM_WMMA_I8"] = str(self.wmma_i8)
+        env.pop("PLASM_WMMA_I8_DECODE", None)
+        env["PLASM_WMMA_I8"] = str(self.wmma_i8)
         self.p = subprocess.Popen(
             [self.path, *self.extra_args],
             stdin=subprocess.PIPE,
@@ -482,13 +482,22 @@ class App:
             if not a.udata:
                 raise SystemExit("--udata is required when serving qwen4 models")
             self.vocab = Vocab(a.gguf, a.udata)
+        wmma_i8_mode = getattr(a, "wmma_i8_mode", None)
+        if wmma_i8_mode is None:
+            env_i8 = os.environ.get("PLASM_WMMA_I8", "")
+            if env_i8 in ("0", "1", "2"):
+                wmma_i8_mode = int(env_i8)
+            elif os.environ.get("PLASM_WMMA_I8_DECODE", "0") == "1":
+                wmma_i8_mode = 2
+            else:
+                wmma_i8_mode = 0
         self.eng = Engine(
             a.engine,
             getattr(a, "model_dir", ""),
             qwen4_stats=self.arch == "qwen4",
             extra_args=extra_args,
             spec_mode_label=spec_mode_label,
-            wmma_i8=1 if getattr(a, "wmma_i8", False) else (2 if getattr(a, "wmma_i8_decode", False) else 0),
+            wmma_i8=wmma_i8_mode,
         )
 
     def make_parser(self, chat):
@@ -977,14 +986,17 @@ def main():
     ap.add_argument("--model-id", default="", help="served model id (default: auto from arch)")
     ap.add_argument(
         "--wmma-i8",
-        action="store_true",
-        default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=1,
+        default=None,
         help="enable full opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
     )
     ap.add_argument(
         "--wmma-i8-decode",
-        action="store_true",
-        default=(os.environ.get("PLASM_WMMA_I8", "0") == "2" or os.environ.get("PLASM_WMMA_I8_DECODE", "0") == "1"),
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=2,
         help="enable INT8 WMMA for concurrent decode and batched DFlash-2 only (sets PLASM_WMMA_I8=2)",
     )
     a = ap.parse_args()
