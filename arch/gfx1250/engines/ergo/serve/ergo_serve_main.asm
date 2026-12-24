@@ -78,6 +78,7 @@ extern ergo_cb_init
 extern ergo_cb_forward
 extern ergo_cb_get_hidden
 extern ergo_cb_debug_layers
+extern ergo_mono, ergo_mono_cut, ergo_mono_sliding, ergo_mono_global, ergo_mono_reqs, ergo_mono_off
 extern muse_serve_loop
 
 %define SYS_readlink        89
@@ -194,6 +195,15 @@ s_swaw:         db '--swa-wave',0
 s_qkvt:         db '--qkv-tiles',0
 s_moe_fused:    db '--moe-fused',0
 s_moe_fused_c4: db '--moe-fused-c4',0
+s_mono:         db '--mono',0
+s_mono_cut:     db '--mono-cut',0
+s_mono_sl:      db '--mono-sliding',0
+s_mono_gl:      db '--mono-global',0
+s_mono_reqs:    db '--mono-reqs',0
+s_mono_off:     db '--mono-off',0
+s_attn:         db 'attn',0
+s_ffn:          db 'ffn',0
+s_all:          db 'all',0
 align 8
 int_flag_tbl:
     dq s_fast_radix, sched_fast_radix   ; 1: radix appends resume at the request's tail node, 0: walk from the root
@@ -239,6 +249,11 @@ int_flag_tbl:
     dq s_ar_own_a,   ergo_ar_own_attn   ; larger steps of up to this many rows: o_proj pushes quarter r of its partials to GPU r (0 = off)
     dq s_ar_own_f,   ergo_ar_own_ffn    ; ... the expert scatter does, with the shared expert's rows added (0 = off)
     dq s_ar_own_i,   ergo_ar_own_img    ; GEMM image of --ar-own-attn (test only, 0 = by rows)
+    dq s_mono,       ergo_mono          ; steps of up to this many rows (at most 16) run a layer as one resident kernel (0 = off)
+    dq s_mono_sl,    ergo_mono_sliding  ; ... on sliding-window layers
+    dq s_mono_gl,    ergo_mono_global   ; ... on global layers
+    dq s_mono_reqs,  ergo_mono_reqs     ; ... steps of up to this many requests
+    dq s_mono_off,   ergo_mono_off      ; ... bit M set: not at M rows
     dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0
 msg_dsp_syn:    db '[ERGO-SERVE] synthetic acceptance (--spec-al): accepted positions emit the drafts',10,0
@@ -1218,6 +1233,34 @@ _start:
     inc     rbx
     jmp     .arg_lp
 .f_dspark:
+    mov     rdi, r14                ; --mono-cut attn|ffn|all: the half of a layer the monokernel replaces
+    lea     rsi, [s_mono_cut]
+    call    streq
+    test    eax, eax
+    jz      .f_int
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+%assign mono_i 1
+%macro CB_CUT_ARG 1
+    mov     rdi, [r13 + rbx*8]
+    lea     rsi, [%1]
+    call    streq
+    mov     ecx, mono_i
+    test    eax, eax
+    jnz     .cut_set
+%assign mono_i mono_i + 1
+%endmacro
+    CB_CUT_ARG s_attn
+    CB_CUT_ARG s_ffn
+    CB_CUT_ARG s_all
+%unmacro CB_CUT_ARG 1
+    jmp     .usage
+.cut_set:
+    mov     [ergo_mono_cut], ecx
+    inc     rbx
+    jmp     .arg_lp
+.f_int:
     lea     rbp, [int_flag_tbl]
 .it_lp:
     mov     rsi, [rbp]
