@@ -5,7 +5,7 @@
 from dataclasses import dataclass, field
 
 import numpy as np
-from fixture import Fixture
+from fixture import Fixture, Trace  # noqa: F401  (re-export: callers import Trace from golden)
 from golden_math import bf, candidate_mask, dot_rows, ngrams, rotate, route, select, sigmoid, sparse, split_mix
 
 D = 5120

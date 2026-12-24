@@ -173,6 +173,22 @@ class Shape(unittest.TestCase):
         self.assertEqual(slop.check(diff_of("a/k.asm", body), out), 1)
         self.assertEqual(slop.check(diff_of("a/new.asm", body, start=1, new_file=True), io.StringIO()), 0)
 
+    def test_header_after_shebang_and_license(self):
+        top = [
+            "#!/usr/bin/env bash",
+            "# Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "# SPDX-License-Identifier: MIT",
+            "",
+        ]
+        body = ["# line %d" % i for i in range(20)]
+        self.assertEqual(slop.check(diff_of("tools/new.sh", top + body, start=1, new_file=True), io.StringIO()), 0)
+
+    def test_comment_after_code_is_not_a_header(self):
+        body = ["# line %d" % i for i in range(20)]
+        self.assertEqual(
+            slop.check(diff_of("tools/new.py", ["x = 1", *body], start=1, new_file=True), io.StringIO()), 1
+        )
+
     def test_plus_prefixed_code_is_not_a_header(self):
         # an added `++i;` arrives as `+++i;`; the hunk count, not the prefix, says it is body
         diff = "diff --git a/x.c b/x.c\n--- a/x.c\n+++ b/x.c\n@@ -0,0 +1,2 @@\n+++i;\n+// 10x faster\n"

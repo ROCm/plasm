@@ -6,8 +6,7 @@ import argparse
 import time
 
 import numpy as np
-from fixture import Trace
-from golden import DEFAULT_LAYERS, MODES, Cache, Golden
+from golden import DEFAULT_LAYERS, MODES, Cache, Golden, Trace
 
 
 def main():

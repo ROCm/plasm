@@ -445,7 +445,7 @@ def collect(diff):
         dialect = dialect_of(path)
         if dialect == "inc":
             dialect = inc_dialect([t for _, t, _ in rows])
-        current, in_block, expected, seen_comment = None, False, None, False
+        current, in_block, expected, seen_comment, seen_code = None, False, None, False, False
         for lineno, text, new_file in rows:
             # Whether a line sits inside /* */ depends on the lines before it, which is only
             # known across contiguous added lines; over a gap the comment may have closed.
@@ -464,7 +464,7 @@ def collect(diff):
                 if current and current.line + len(current.lines) == lineno:
                     current.lines.append(stripped)
                 else:
-                    header = new_file and not seen_comment and lineno <= 3
+                    header = new_file and not seen_comment and not seen_code
                     current = Block(path, lineno, [stripped], header=header)
                     blocks.append(current)
                 seen_comment = True
@@ -472,6 +472,7 @@ def collect(diff):
             current = None
             if has_code:
                 code += 1
+                seen_code = True
             if comment is not None and (stripped := strip_comment_markers(comment)):
                 blocks.append(Block(path, lineno, [stripped], trailing=True))
     return blocks, code
