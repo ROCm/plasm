@@ -37,11 +37,12 @@ in a top-level folder, never inside one target's folder.
   below are the exceptions.
 - An engine for one model has the same folder name on every target, so `arch/*/engines/<model>/` finds
   every port of it.
-- A GPU kernel is `k_<op>.asm`, with suffixes for what differs: `k_gemv_q4k.asm`, `k_gemv_q8.asm`.
+- A GPU kernel's file name starts with `k_`, then its op and a suffix for each thing that differs:
+  `k_gemv_q4k.asm`, `k_gemv_q8.asm`.
 - Never name a file by revision, date, author or state: no `_v2`, `_new`, `_old`, `_fixed`, `_tmp` or
   `_backup`. Change the file, or name the new variant by what differs from the old one. A model's own
   version is part of its name (`dsv41_flash`); a revision of your file is not.
-- A test that needs no GPU ends in `_cpu`: `test_<what>_cpu.py`.
+- A test under `arch/` or `serving/` that needs no GPU ends in `_cpu`: `test_<what>_cpu.py`.
 
 ## Which file holds what
 
