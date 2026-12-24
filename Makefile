@@ -56,6 +56,7 @@ verify-gfx950:
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gemv gemv gemv-verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.moe moe moe-verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.pf all OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G950)/engines/qwen4-mega all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/bench all
 	$(MAKE) -C $(G950)/tests/ktest all
 	$(MAKE) -C $(G950)/tests/ktest/selftest all

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/qwen4/gguf_qwen4.asm - Multi-Shard GGUF v3 Loader + Engram
 ;
@@ -217,6 +220,8 @@ g_head_split:       resb 1      ; 1: output.weight as [all 16-B qs] + [all 2-B d
 
 section .text
 global qwen4_load_models
+global mmap_ro_file
+global alloc_vram_chunks
 global gg_meta
 global qwen4_embed_token
 global qwen4_ple_lookup
@@ -600,6 +605,15 @@ qwen4_load_models:
     jmp .meta_lp
 
 .tensors_go:
+%ifdef META_ONLY                ; ../qwen4-mega needs the tokenizer's metadata only
+    xor eax,eax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+%endif
     mov r14,[tensor_count]
     lea r15,[tensors]
 .t_lp:
