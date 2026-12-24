@@ -34,6 +34,8 @@ from pathlib import Path
 OUT_DIR = Path(sys.argv[1])
 NAME = sys.argv[2]
 ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
+PREF = int(os.environ.get("PREF", "255"))        # 128-byte lines of code fetched before the waves start (at most 255); 0: the whole code
+OOL = int(os.environ.get("OOL", "1"))            # 1: the boundary tiles' mask code sits behind the kernel's end, so the loop is contiguous
 
 BQ = 8                                 # tokens a tile; 32 rows a wave
 NW = BQ * 8 // 32
@@ -67,7 +69,17 @@ V_L = [419, 420]
 SCR = [424, 428]                # 4 scratch a block; SCR+2 holds -m during the softmax
 V_AD = [(421, 422), (423, 0)]   # (LDS address, offset) of a part's two async loads; v0 is free after the prologue
 V_QTMP = 128                    # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
-VGPRS = 432
+DEC = int(os.environ.get("DEC", "0"))   # 1: k_cb_attn_bf16_dec_ergo, for steps of few rows (see the map format in the prologue)
+NF = int(os.environ.get("NF", "4"))   # FP8 staging ring: fragments (4 VGPRs each); LA of them are loaded ahead
+LA = int(os.environ.get("LA", str(NF - 1)))
+if NF > 4:
+    V_F = [432 + 4 * i for i in range(NF)]
+VGPRS = 432 if NF <= 4 else (432 + 4 * NF + 15) // 16 * 16
+V_KS2 = [V_KS, V_KS]                 # the scales of two consecutive groups of 32 keys
+if NF > 4:
+    V_KS2 = [V_KS, VGPRS]
+    VGPRS += 16
+assert VGPRS <= 512 and 1 <= LA < NF
 
 S_O, S_ML, S_Q, S_K = 4, 6, 8, 10
 S_V, S_KS, S_VS, S_BT = 12, 14, 16, 18
@@ -130,6 +142,43 @@ def mode0():
 def label(name):
     mode0()
     e(f"{name}:")
+
+
+assert not int(os.environ.get("PROF", "0")), "PROF overwrites s48-s51, part of the TDM descriptor s44-s51: hung a GPU on 12-24"
+PROF = int(os.environ.get("PROF", "0"))          # measurement only: 8 u32 time stamps (100 MHz) a wave to the buffer at kernarg +0x68
+S_STAMP = [48, 49, 50, 51, 71, 72, 73]
+
+
+def stamp(i, once=False):
+    if PROF:
+        if once:                                 # the first pass only
+            e(f"    R4_S_CMP_EQ_U32 {S_STAMP[i]}, R_IMM(0)")
+            br(f"R4_S_CBRANCH_SCC0 .st_{len(out)}")
+            tag = f".st_{len(out) - 1}"
+        e("    dd 0xBECA4D83                                      ; s_sendmsg_rtn_b64 s[74:75], REALTIME")
+        e("    R4_S_WAIT_KMCNT 0")
+        e(f"    R4_S_MOV_B32 {S_STAMP[i]}, 74")
+        if once:
+            label(tag)
+
+
+def stamps_out():
+    if PROF:
+        stamp(6)
+        e("    R4_S_LOAD_B64 74, 0, 104")
+        e(f"    R4_S_LSHL_B32 {S_T0}, 2, R_IMM(6)")
+        e(f"    R4_S_LSHL_B32 {S_T1}, {S_WAVE}, R_IMM(5)")
+        e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, {S_T1}")
+        e("    R4_S_WAIT_KMCNT 0")
+        e(f"    R4_V_MOV_B32_E32 0, {S_T0}")
+        for i, r in enumerate(S_STAMP):
+            e(f"    R4_V_MOV_B32_E32 {2 + i}, {r}")
+        e(f"    R4_V_MOV_B32_E32 9, {S_NITER}")
+        e("    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
+        e("    G1250_S_WAIT_ALU 0x0f9f")
+        e("    G1250_GLOBAL_STORE_B128 0, 2, 74, 0")
+        e("    G1250_GLOBAL_STORE_B128 0, 6, 74, 16")
+        e("    R4_S_WAIT_STORECNT 0")
 
 
 def br(ins):
@@ -347,6 +396,44 @@ def t_plus(n):
     return f
 
 
+def q_loads():
+    """DEC: both blocks' Q rows (F32) into O's registers, while the page ids are on their way"""
+    mode0()
+    for b in range(2):
+        e(f"    R4_S_LSHL_B32 {S_T0}, {S_WAVE}, R_IMM(5)")
+        e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, R_IMM({16 * b})")
+        e(f"    R4_V_ADD_NC_U32_E32 11, {S_T0}, 1")
+        e("    R4_V_LSHRREV_B32_E32 8, R_IMM(3), 11")
+        e("    R4_V_AND_B32_E32 9, R_IMM(7), 11")
+        e(f"    R4_S_SUB_CO_U32 {S_T1}, {S_TILEM}, R_IMM(1)")
+        e(f"    G1250_V_MIN_U32_E32 10, {S_T1}, 8")
+        e(f"    R4_V_ADD_NC_U32_E32 10, {S_TOK0}, 10")
+        e("    R4_V_LSHLREV_B32_E32 10, R_IMM(4), 10")
+        e(f"    R4_S_LSHL_B32 {S_T1}, {S_KVH}, R_IMM(3)")
+        e(f"    R4_V_ADD_NC_U32_E32 9, {S_T1}, 9")
+        e("    R4_V_ADD_NC_U32_E32 10, R_VSRC(10), 9")
+        e("    R4_V_LSHLREV_B32_E32 10, R_IMM(9), 10")               # at most 64 rows of 16 heads: fits 32 bits
+        e("    R4_V_LSHLREV_B32_E32 11, R_IMM(6), 2")
+        e(f"    R4_V_ADD_NC_U32_E32 {12 + b}, R_VSRC(10), 11")
+        e(WAIT_VA_VDST0)
+        for h in range(4):
+            for g in range(4):
+                e(f"    G1250_GLOBAL_LOAD_B128 {O_[b] + h * 16 + g * 4}, {12 + b}, {S_Q}, {h * 128 + g * 16}")
+    e(WAIT_VM_VSRC0)
+
+
+def q_cvt():
+    mode0()
+    e("    R4_S_WAIT_LOADCNT 0")
+    for b in range(2):
+        for w in range(4):
+            for i in range(8):
+                cvt_bf16(Q_[b] + 8 * w + i, O_[b] + 16 * w + 2 * i, O_[b] + 16 * w + 2 * i + 1)
+    for b in range(2):
+        for r in range(O_[b], O_[b] + 64):
+            vmov_s(r, "R_IMM(0)")
+
+
 # ---- QK steps: see gen/agy/gen_attn_pf_bf16_r32.py
 QK_STEPS = [(j, w, 2 * j + h) for j in range(4) for w in range(4) for h in range(2)]
 
@@ -354,8 +441,8 @@ QK_STEPS = [(j, w, 2 * j + h) for j in range(4) for w in range(4) for h in range
 def emit_ks_load(ksb, j):
     for h in range(2):
         kt = 2 * j + h
-        ds_b128(V_KS + 8 * h, ksb, kt * 64)
-        ds_b128(V_KS + 8 * h + 4, ksb, kt * 64 + 16)
+        ds_b128(V_KS2[j & 1] + 8 * h, ksb, kt * 64)
+        ds_b128(V_KS2[j & 1] + 8 * h + 4, ksb, kt * 64 + 16)
     DS.issue(("ks", j), 4)
 
 
@@ -365,7 +452,7 @@ def emit_ks_apply(j):
         for h in range(2):
             s0 = S_[b] + (2 * j + h) * 8
             for v in range(0, 8, 2):
-                pk_mul(s0 + v, s0 + v, V_KS + 8 * h + v)
+                pk_mul(s0 + v, s0 + v, V_KS2[j & 1] + 8 * h + v)
     for b in range(2):
         for h in range(2):
             s0 = S_[b] + (2 * j + h) * 8
@@ -387,10 +474,28 @@ def emit_mask_flag(tag):
     label(f".mfd_{tag}")
 
 
+far = []                                         # code placed behind the last s_endpgm
+
+
 def emit_mask(tag):
     """Boundary tiles only (causal edge, window start, split end): S = -inf outside [lo, qpos] / past A1, then rowmax again."""
+    global out
     e(f"    R4_S_CMP_EQ_U32 {S_T5}, R_IMM(0)")
-    br(f"R4_S_CBRANCH_SCC1 .nomask_{tag}")
+    if not OOL:
+        br(f"R4_S_CBRANCH_SCC1 .nomask_{tag}")
+        mask_body(tag)
+        label(f".nomask_{tag}")
+        return
+    br(f"R4_S_CBRANCH_SCC0 .mask_{tag}")
+    label(f".nomask_{tag}")
+    keep, out = out, far
+    label(f".mask_{tag}")
+    mask_body(tag)
+    br(f"R4_S_BRANCH .nomask_{tag}")
+    out = keep
+
+
+def mask_body(tag):
     for b in range(2):
         mode0()
         # v9 = qpos of this lane's row, v10 = window low bound (0 if no window)
@@ -401,6 +506,7 @@ def emit_mask(tag):
         e("    R4_V_LSHRREV_B32_E32 8, R_IMM(3), 8")
         e(f"    R4_V_ADD_NC_U32_E32 9, {S_POS0}, 8")
         e("    R4_V_MOV_B32_E32 10, R_IMM(0)")
+        mark = len(out)
         e(f"    R4_S_CMP_EQ_U32 {S_WIN}, R_IMM(0)")
         br(f"R4_S_CBRANCH_SCC1 .qlo_{tag}_{b}")
         e("    R4_V_ADD_NC_U32_E32 15, R_IMM(1), 9")
@@ -409,6 +515,8 @@ def emit_mask(tag):
         e("    R4_V_MOV_B32_E32 15, R_IMM(0)")
         e("    R4_V_CNDMASK_B32_E32 10, R_VSRC(10), 15")
         label(f".qlo_{tag}_{b}")
+        if DEC:
+            del out[mark:]
         e(f"    R4_S_SUB_CO_U32 {S_T0}, {S_A1}, R_IMM(1)")
         e(f"    G1250_V_MIN_U32_E32 9, {S_T0}, 9")
         e(f"    R4_S_MOV_B32_LIT {S_T1}, 0xFF800000")
@@ -428,6 +536,8 @@ def emit_mask(tag):
                 r = S_[b] + kt * 8 + v
                 vop2("R4_V_CNDMASK_B32_E32", r, r, SCR[b])
                 mode0()
+                if DEC:
+                    continue
                 e("    R4_V_CMP_LT_U32_E32 R_VSRC(8), 10")
                 vop2("R4_V_CNDMASK_B32_E32", r, r, SCR[b])
         for i in range(4):
@@ -435,7 +545,6 @@ def emit_mask(tag):
         for k in range(0, 64, 2):
             t = TREE[b] + ((k >> 1) & 3)
             max3(t, t, S_[b] + k, S_[b] + k + 1)
-    label(f".nomask_{tag}")
 
 
 def emit_qk(kb, ksb, tag):
@@ -447,22 +556,21 @@ def emit_qk(kb, ksb, tag):
     def kload(n):
         j, w, kt = QK_STEPS[n]
         if "nods" not in ABL:
-            ds_b128(V_F[n % 4], kb, kt * 16 * KV_STR + w * 32)
+            ds_b128(V_F[n % NF], kb, kt * 16 * KV_STR + w * 32)
         DS.issue(("k", n), 1)
 
     def kcvt(n):
         DS.need(("k", n))
-        cvt8(V_B[n % 4], V_F[n % 4])
-        cvt8(V_B[n % 4] + 4, V_F[n % 4] + 2)
+        cvt8(V_B[n % 4], V_F[n % NF])
+        cvt8(V_B[n % 4] + 4, V_F[n % NF] + 2)
 
-    kload(0)
-    kload(1)
-    kload(2)
+    for n in range(LA):
+        kload(n)
     kcvt(0)
     for n in range(32):
         j, w, kt = QK_STEPS[n]
-        if n + 3 < 32:
-            kload(n + 3)
+        if n + LA < 32:
+            kload(n + LA)
         for b in range(2):
             sd = S_[b] + kt * 8
             wmma(sd, V_B[n % 4], Q_[b] + 8 * w, None if w == 0 else sd)
@@ -527,7 +635,7 @@ def softmax_ops(b, w):
     for h in range(2):
         s0 = S0 + (2 * w + h) * 8
         for v in range(0, 8, 2):
-            ops.append(("v", lambda s0=s0, h=h, v=v: pk_mul(s0 + v, s0 + v, V_KS + 8 * h + v)))
+            ops.append(("v", lambda s0=s0, h=h, v=v: pk_mul(s0 + v, s0 + v, V_KS2[w & 1] + 8 * h + v)))
     p0 = S0 + 16 * w
     for i in range(8):
         ops.append(("v", lambda p0=p0, i=i: cvt_bf16(p0 + i, p0 + 2 * i, p0 + 2 * i + 1)))
@@ -557,8 +665,8 @@ def run_ops(ops):
 def emit_vs_load(vsb, w):
     for h in range(2):
         kt = 2 * w + h
-        ds_b128(V_KS + 8 * h, vsb, kt * 64)
-        ds_b128(V_KS + 8 * h + 4, vsb, kt * 64 + 16)
+        ds_b128(V_KS2[w & 1] + 8 * h, vsb, kt * 64)
+        ds_b128(V_KS2[w & 1] + 8 * h + 4, vsb, kt * 64 + 16)
     DS.issue(("vs", w), 4)
 
 
@@ -571,18 +679,17 @@ def emit_pv(vb, vsb, tag):
     def vload(n):
         w, dt = PV_STEPS[n]
         if "nods" not in ABL:
-            ds_tr8(V_F[n % 4], vb, (32 * w) * KV_STR + dt * 16)
-            ds_tr8(V_F[n % 4] + 2, vb, (32 * w + 16) * KV_STR + dt * 16)
+            ds_tr8(V_F[n % NF], vb, (32 * w) * KV_STR + dt * 16)
+            ds_tr8(V_F[n % NF] + 2, vb, (32 * w + 16) * KV_STR + dt * 16)
         DS.issue(("v", n), 2)
 
     def vcvt(n):
         DS.need(("v", n))
-        cvt8(V_B[n % 4], V_F[n % 4])
-        cvt8(V_B[n % 4] + 4, V_F[n % 4] + 2)
+        cvt8(V_B[n % 4], V_F[n % NF])
+        cvt8(V_B[n % 4] + 4, V_F[n % NF] + 2)
 
-    vload(0)
-    vload(1)
-    vload(2)
+    for n in range(LA):
+        vload(n)
     vcvt(0)
     pending = []
     for n in range(32):
@@ -590,8 +697,8 @@ def emit_pv(vb, vsb, tag):
         if dt == 0 and w + 1 < 4:
             emit_vs_load(vsb, w + 1)
             pending = softmax_both(w + 1)
-        if n + 3 < 32:
-            vload(n + 3)
+        if n + LA < 32:
+            vload(n + LA)
         for b in range(2):
             od = O_[b] + dt * 8
             wmma(od, V_B[n % 4], S_[b] + 16 * w, od)
@@ -628,10 +735,14 @@ e(f"; {NAME}.asm - gfx1250 Ergo prefill attention, BF16 compute, FP8 KV (generat
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
 vgpr_gran = (VGPRS + 15) // 16 - 1
-e(f"    G1250_KERNEL_DESC_FULL {LDS}, 0, 112, 0x{0xC00F0000 | vgpr_gran:08x}, 0x00000384, 0x00000520, 0x0408, 0x0000")
+e(f"    G1250_KERNEL_DESC_FULL {LDS}, 0, 112, 0x{0xC00F0000 | vgpr_gran:08x}, 0x00000384, 0x{PREF << 4:08x}, 0x0408, 0x0000")
 e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
 e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1")
 e("    R4_S_MOV_B32 2, S_TTMP9")
+if PROF:
+    for r in S_STAMP:
+        e(f"    R4_S_MOV_B32 {r}, R_IMM(0)")
+stamp(0)
 e(f"    R4_S_LOAD_B256 {S_O},     0, 0")
 e(f"    R4_S_LOAD_B256 {S_V},     0, 32")
 e(f"    R4_S_LOAD_B128 {S_TILES}, 0, 64")
@@ -645,6 +756,7 @@ e(f"    R4_S_MOV_B32_LIT {S_NEG1E30},0xF193E593")
 e(f"    R4_S_MOV_B32_LIT {S_E8},     0x7F7F7F7F")
 
 # program id -> (tile, kv head, split), or the work map: see gen/agy/gen_attn_pf_bf16_r32.py
+mark = len(out)
 e(f"    R4_S_OR_B32 {S_T1}, 82, 83")
 e(f"    R4_S_CMP_EQ_U32 {S_T1}, R_IMM(0)")
 e("    R4_S_CBRANCH_SCC1 .no_map")
@@ -747,9 +859,37 @@ e(f"    R4_S_ADD_CO_U32 {S_NITER}, {S_NITER}, R_IMM(63)")
 e(f"    R4_S_ADD_CO_U32 {S_NITER}, {S_NITER}, R_IMM(64)")
 e(f"    R4_S_LSHR_B32   {S_NITER}, {S_NITER}, R_IMM(7)")
 e(".niter_done:")
+if DEC:
+    # The work map has 16 B a workgroup and holds all it needs (no tile list, no window, no division):
+    #   +0 u32 first row of the tile | rows << 16 | kv head << 24;  +4 u32 position of the first row
+    #   +8 u32 block table row | split << 16;  +12 u32 first chunk of 128 keys | chunks << 16
+    del out[mark:]
+    e(f"    R4_S_MOV_B32 {S_T1}, R_IMM(0)")
+    e(f"    R4_S_LSHL_B32 {S_T0}, 2, R_IMM(4)")
+    e(f"    G1250_S_ADD_NC_U64 {S_T2}, 82, {S_T0}")
+    e(f"    R4_S_LOAD_B128 {S_D0}, {S_T2}, 0")
+    e(f"    G1250_S_BFE_U32 {S_WAVE}, S_TTMP(8), S_LIT32, 0x50019")
+    e("    R4_V_AND_B32_E32 1, R_IMM(15), 0")
+    e("    R4_V_LSHRREV_B32_E32 2, R_IMM(4), 0")
+    e("    R4_V_AND_B32_E32 2, R_IMM(1), 2")
+    e("    R4_V_AND_B32_E32 0, R_IMM(31), 0")
+    e("    R4_S_WAIT_KMCNT 0")
+    e(f"    G1250_S_AND_B32 {S_TOK0}, {S_D0}, S_LIT32, 0xFFFF")
+    e(f"    G1250_S_BFE_U32 {S_TILEM}, {S_D0}, S_LIT32, 0x80010")
+    e(f"    R4_S_LSHR_B32 {S_KVH}, {S_D0}, R_IMM(24)")
+    e(f"    R4_S_MOV_B32 {S_POS0}, {S_D0 + 1}")
+    e(f"    G1250_S_AND_B32 {S_SLOT}, {S_D0 + 2}, S_LIT32, 0xFFFF")
+    e(f"    R4_S_LSHR_B32 {S_SPLIT}, {S_D0 + 2}, R_IMM(16)")
+    e(f"    G1250_S_AND_B32 {S_A0}, {S_D0 + 3}, S_LIT32, 0xFFFF")
+    e(f"    R4_S_LSHL_B32 {S_A0}, {S_A0}, R_IMM(7)")
+    e(f"    R4_S_LSHR_B32 {S_NITER}, {S_D0 + 3}, R_IMM(16)")
+    e(f"    R4_S_LSHL_B32 {S_T0}, {S_NITER}, R_IMM(7)")
+    e(f"    R4_S_ADD_CO_U32 {S_A1}, {S_A0}, {S_T0}")
+    e(f"    R4_S_ADD_CO_U32 {S_T2}, {S_POS0}, {S_TILEM}")
+    e(f"    G1250_S_MIN_U32 {S_A1}, {S_A1}, {S_T2}")
 
 for b in range(2):
-    for r in range(O_[b], O_[b] + 64):
+    for r in range(O_[b], O_[b] + (0 if DEC else 64)):
         vmov_s(r, "R_IMM(0)")
     e(f"    R4_S_MOV_B32_LIT {S_T0}, 0xFF800000")
     vmov_s(V_M[b], S_T0)
@@ -784,6 +924,9 @@ e(f"    R4_S_MOV_B32_LIT {S_D1 + 4}, 16")
 e(f"    R4_S_MOV_B32_LIT {S_D1 + 5}, 256")
 e(f"    R4_S_MOV_B32     {S_D1 + 6}, R_IMM(0)")
 e(f"    R4_S_MOV_B32     {S_D1 + 7}, R_IMM(0)")
+
+if DEC:
+    q_loads()
 
 # load path bases: TDM base words with the flag bit, page ids of the first two tiles, the split's last page
 e(f"    R4_S_LSHL_B32 {S_T0}, {S_KVH}, R_IMM(7)")
@@ -841,6 +984,7 @@ e("    R4_V_LSHLREV_B32_E32 11, R_IMM(2), 1")
 e("    R4_V_ADD_NC_U32_E32 7, R_VSRC(7), 11")
 
 e("    R4_S_WAIT_KMCNT 0")
+stamp(1)
 emit_clamp(S_ID, t_plus(0), "p0")
 PRO_AD = [[(V_B[0] + 4 * n + 2 * i, V_B[0] + 4 * n + 2 * i + 1) for i in range(2)] for n in range(3)]   # V_B: not in use yet
 emit_part(0, 0, S_ID, PRO_AD[0])
@@ -854,6 +998,7 @@ emit_part(1, 0, S_ID, PRO_AD[2])
 label(".pro_one")
 
 # Q: rows S_WAVE*32 + 16 b + (l & 15); f32 [M, 16, 128] -> bf16 fragments
+mark = len(out)
 for b in range(2):
     mode0()
     e(f"    R4_S_MOV_B32_LIT {S_T0}, {ROWS_WAVE}")
@@ -891,9 +1036,14 @@ for b in range(2):
     e(WAIT_VA_VDST0)
 for r in range(V_QTMP, V_QTMP + 64):
     vmov_s(r, "R_IMM(0)")
+if DEC:
+    del out[mark:]
+    cur_mode = 0
+    q_cvt()
 
 e("    G1250_S_WAIT_XCNT 0")                            # the first tile fills V_B, which held PRO_AD
 e(f"    R4_S_MOV_B32 {S_IT}, R_IMM(0)")
+stamp(2)
 e(f"    R4_S_MOV_B32 {S_TCUR}, {S_A0}")
 # main loop, tile t in stage t % 2. Issue order of the parts: K0 V0 K1 | V1 K2 | V2 K3 | ..
 for st in range(NST):
@@ -906,6 +1056,8 @@ for st in range(NST):
     more(1, f".last_a{st}")
     emit_wait(2)                                    # K(t) is in; V(t), K(t + 1) may be on the way
     emit_barrier()                                  # both waves' keys; both are through with V(t - 1)
+    if st == 0:
+        stamp(3, True)
     emit_part(st ^ 1, 1, S_ID)                      # V(t + 1)
     more(2, f".go_{st}")
     emit_ids(S_ID, t_plus(256))                     # for K(t + 2) and V(t + 2)
@@ -956,8 +1108,14 @@ for st in range(NST):
 
 # ---- epilogue: see gen/agy/gen_attn_pf_bf16_r32.py
 label(".epilogue")
+if DEC:
+    emit_wait(0)                                     # nothing is on the way here; for tools/waitcheck, which loses the loop's bound
+stamp(4)
 e(f"    R4_S_CMP_EQ_U32 {S_NSPLITS}, R_IMM(0)")
-br("R4_S_CBRANCH_SCC1 .epi_fused")
+if DEC:
+    out.pop()
+else:
+    br("R4_S_CBRANCH_SCC1 .epi_fused")
 for b in range(2):
     mode0()
     e(f"    R4_S_MUL_I32 {S_T0}, {S_SPLIT}, {S_MTOT}")
@@ -1005,8 +1163,10 @@ for b in range(2):
     e(WAIT_VM_VSRC0)
     e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SAVE}")
 e("    R4_S_WAIT_STORECNT 0")
+stamps_out()
 e("    R4_S_ENDPGM")
 
+mark = len(out)
 label(".epi_fused")
 for b in range(2):
     mode0()
@@ -1050,6 +1210,9 @@ for b in range(2):
     e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SAVE}")
 e("    R4_S_WAIT_STORECNT 0")
 e("    R4_S_ENDPGM")
+if DEC:
+    del out[mark:]
+out += far
 e("    times 4096 dd 0xBF800000")
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
