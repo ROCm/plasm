@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/runtime/kfd.asm - Pure x86-64 NASM zero-libc /dev/kfd driver (gfx950)
 ;
@@ -564,6 +567,9 @@ kfd_cwsr_sizes:
 ;   -11 doorbell mmap
 ; ----------------------------------------------------------------------------
 kfd_init:
+%ifdef BAREMETAL
+    jmp bm_init
+%endif
     push rbx
     push rbp
     push r12
@@ -997,6 +1003,9 @@ kfd_map_hdp:
 ; kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
 ; ----------------------------------------------------------------------------
 kfd_alloc:
+%ifdef BAREMETAL
+    jmp bm_alloc
+%endif
     push rbx
     push r12
     push r13
@@ -1041,6 +1050,9 @@ kfd_alloc:
 ; new packet at index r10 does not overwrite an unread one. Clobbers rax, r11.
 ; ----------------------------------------------------------------------------
 kfd_ring_room:
+%ifdef BAREMETAL
+    jmp bm_ring_room
+%endif
     mov rax,[va_ptrs]
     mov r11,r10
     sub r11,[rax+AQ_READ_DISPATCH_ID] ; packets the CP has not read yet
@@ -1289,6 +1301,9 @@ kfd_sync:
 ; kfd_fini() -> void
 ; ----------------------------------------------------------------------------
 kfd_fini:
+%ifdef BAREMETAL
+    ret
+%endif
     cmp qword [prof_on],0
     je .no_prof
     call kfd_sync
@@ -1354,3 +1369,7 @@ kfd_fini:
     mov eax,SYS_close
     syscall
     ret
+
+%ifdef BAREMETAL
+%include "baremetal.inc"
+%endif

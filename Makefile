@@ -172,7 +172,7 @@ verify-serving:
 	$(MAKE) -C serving all verify-zero-libc
 
 verify-baremetal:
-	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi
+	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi run950
 
 # The last line is the quick form of the gfx1100 pf_gemm emulator suite (its CMAX 128 kernels, python3 and gcc
 # only): the check that fails when a kernel and its tests disagree on a buffer layout or on what a workgroup
@@ -187,6 +187,7 @@ test-cpu:
 	python3 -I hotswap/tests/test_hotswap_core.py
 	$(MAKE) -C $(G1201)/tests/hotswap test
 	$(MAKE) -C baremetal test-hotswap
+	$(MAKE) -C baremetal test-run950
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	cd $(G1100)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	bash $(G1100)/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh quick
