@@ -8,8 +8,6 @@ bits 64
     G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2
     G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1
     G1250_S_SETREG_IMM32_B32 HWREG(1, 24, 1), 0x1       ; MODE.SCALAR_PREFETCH_EN
-    dd 0xF4008600, 0xF8000000 ; s_load_b512 s[24:39], s[0:1], 0
-    dd 0xF4002380, 0xF8000048 ; s_load_b64 s[14:15], s[0:1], 0x48
     dd 0x9350FF74, 0x00050019 ; s_bfe_u32 s80, ttmp8, 0x50019
     dd 0xBF078050             ; s_cmp_lg_u32 s80, 0
     R4_S_CBRANCH_SCC1 .cf_1
@@ -17,6 +15,8 @@ bits 64
     dd 0xF404A7C0, 0xF8000000 | ((.code0 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
     dd 0xF404A7C0, 0xF8000000 | ((.code0 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
 .cf_1:
+    dd 0xF4008600, 0xF8000000 ; s_load_b512 s[24:39], s[0:1], 0
+    dd 0xF4002380, 0xF8000048 ; s_load_b64 s[14:15], s[0:1], 0x48
     dd 0x8B098750             ; s_and_b32 s9, s80, 7
     dd 0x85518350             ; s_lshr_b32 s81, s80, 3
     dd 0xBE880075             ; s_mov_b32 s8, ttmp9
@@ -125,9 +125,13 @@ bits 64
 .code0:
     dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
     R4_S_CBRANCH_SCC1 .ca_3
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code1 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code1 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code1 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code1 + 12288 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
 .ca_3:
     dd 0xF4002600, 0xF8000078 ; s_load_b64 s[24:25], s[0:1], 0x78
@@ -1252,6 +1256,7 @@ bits 64
     dd 0x109C9CFF, 0x3C000000 ; v_mul_f32_e32 v78, 0x3c000000, v78
     dd 0x069C9CFF, 0x2B8CBCCC ; v_add_f32_e32 v78, 0x2b8cbccc, v78
     dd 0x7E9C5D4E             ; v_rsq_f32_e32 v78, v78
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10089D04             ; v_mul_f32_e32 v4, v4, v78
     dd 0x100A9D05             ; v_mul_f32_e32 v5, v5, v78
     dd 0x100C9D06             ; v_mul_f32_e32 v6, v6, v78
@@ -1347,6 +1352,7 @@ bits 64
     dd 0x2C9C9F4E             ; v_max_num_f32_e32 v78, v78, v79
     dd 0x109E9CFF, 0x3B14F209 ; v_mul_f32_e32 v79, 0x3b14f209, v78
     dd 0x7EA0554E             ; v_rcp_f32_e32 v80, v78
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10A0A0FF, 0x43DC0000 ; v_mul_f32_e32 v80, 0x43dc0000, v80
     dd 0x7C949C80             ; v_cmp_eq_u32_e32 vcc_lo, 0, v78
     dd 0xD501004F, 0x01A9E54F ; v_cndmask_b32_e64 v79, v79, 1.0, vcc_lo
@@ -1437,8 +1443,11 @@ bits 64
 .code2:
     dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
     R4_S_CBRANCH_SCC1 .ca_55
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code3 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code3 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code3 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
 .ca_55:
     dd 0xBFC00000             ; s_wait_loadcnt 0
@@ -2722,6 +2731,7 @@ bits 64
     dd 0xD50100F2, 0x01A901F2 ; v_cndmask_b32_e64 v242, v242, 0, vcc_lo
     dd 0x07D9E5EC             ; v_add_f32_e32 v236, v236, v242
     dd 0xD5A500FE, 0x220101F2 ; v_exp_f32_e64 v254, -v242
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0xD50100FE, 0x0143FCF2 ; v_cndmask_b32_e64 v254, 1.0, v254, s80
     dd 0xD65C00FC, 0x00FC7DF3 ; v_permlanex16_b32 v252, v243, s62, s63
     dd 0x2DE7F9F3             ; v_max_num_f32_e32 v243, v243, v252
@@ -2735,6 +2745,7 @@ bits 64
     dd 0xD50100F3, 0x01A901F3 ; v_cndmask_b32_e64 v243, v243, 0, vcc_lo
     dd 0x07DBE7ED             ; v_add_f32_e32 v237, v237, v243
     dd 0xD5A500FF, 0x220101F3 ; v_exp_f32_e64 v255, -v243
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0xD50100FF, 0x0147FEF2 ; v_cndmask_b32_e64 v255, 1.0, v255, s81
     dd 0xCC2942C4, 0x4A03E5C4 ; v_pk_add_f32 v[196:197], v[196:197], v[242:243] op_sel:[0,0] op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
     dd 0xCC2942C6, 0x4A03E5C6 ; v_pk_add_f32 v[198:199], v[198:199], v[242:243] op_sel:[0,0] op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
@@ -3196,6 +3207,7 @@ bits 64
     dd 0xD61300CF, 0x073FA3CB ; v_fma_f32 v207, v203, v209, v207
     dd 0x2DA59EFF, 0x0DA24260 ; v_max_num_f32_e32 v210, 0x0da24260, v207
     dd 0x7FA455D2             ; v_rcp_f32_e32 v210, v210
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x11A1A5D0             ; v_mul_f32_e32 v208, v208, v210
     dd 0x11A3A5D1             ; v_mul_f32_e32 v209, v209, v210
     dd 0xCC284004, 0x0A03A104 ; v_pk_mul_f32 v[4:5], v[4:5], v[208:209] op_sel:[0,0] op_sel_hi:[1,0]
@@ -3421,8 +3433,11 @@ bits 64
 .code3:
     dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
     R4_S_CBRANCH_SCC1 .ca_113
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code4 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code4 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code4 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
 .ca_113:
     dd 0xBFC60000             ; s_wait_dscnt 0
@@ -3938,6 +3953,7 @@ bits 64
     dd 0x08A88954             ; v_sub_f32_e32 v84, v84, v68
     dd 0x10A8A8FF, 0x3FB8AA3B ; v_mul_f32_e32 v84, 0x3fb8aa3b, v84
     dd 0x7EA84B54             ; v_exp_f32_e32 v84, v84
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10A8A955             ; v_mul_f32_e32 v84, v85, v84
     dd 0xD5010066, 0x0086A880 ; v_cndmask_b32_e64 v102, 0, v84, s33
     dd 0x7EBC0280             ; v_mov_b32_e32 v94, 0
@@ -4298,6 +4314,7 @@ bits 64
     dd 0xD65C0044, 0x02010166 ; v_permlanex16_b32 v68, v102, 0, 0
     dd 0x06CC8966             ; v_add_f32_e32 v102, v102, v68
     dd 0x7E885566             ; v_rcp_f32_e32 v68, v102
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10BC895E             ; v_mul_f32_e32 v94, v94, v68
     dd 0x10BE895F             ; v_mul_f32_e32 v95, v95, v68
     dd 0x10C08960             ; v_mul_f32_e32 v96, v96, v68
@@ -4342,9 +4359,13 @@ bits 64
 .code4:
     dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
     R4_S_CBRANCH_SCC1 .ca_159
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code5 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code5 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code5 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code5 + 12288 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
 .ca_159:
     dd 0xF4006600, 0xF8000050 ; s_load_b256 s[24:31], s[0:1], 0x50
@@ -5081,8 +5102,11 @@ bits 64
 .code5:
     dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
     R4_S_CBRANCH_SCC1 .ca_191
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code6 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code6 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
     dd 0xF404A7C0, 0xF8000000 | ((.code6 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
 .ca_191:
     dd 0xBF090208             ; s_cmp_ge_u32 s8, s2

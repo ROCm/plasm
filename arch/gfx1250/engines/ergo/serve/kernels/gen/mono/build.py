@@ -128,10 +128,10 @@ class Build:
         a.t("    G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1")
         if self.cfg.ahead:                                          # without it the s_prefetch_* instructions do nothing
             a.t("    G1250_S_SETREG_IMM32_B32 HWREG(1, 24, 1), 0x1       ; MODE.SCALAR_PREFETCH_EN")
+        a.i(f"s_bfe_u32 {t}, ttmp8, 0x50019")                      # wave of the workgroup, 0..15
+        self.code_first(a, t)                                       # before the loads: s_prefetch may not follow an open translation
         a.s_load(k, R.KARG, 0)
         a.s_load(R.WS, R.KARG, KARG["ws"])
-        a.i(f"s_bfe_u32 {t}, ttmp8, 0x50019")                      # wave of the workgroup, 0..15
-        self.code_first(a, t)
         a.i(f"s_and_b32 {R.W}, {t}, 7")
         a.i(f"s_lshr_b32 {role}, {t}, 3")
         a.i(f"s_mov_b32 {R.C}, ttmp9")
@@ -276,6 +276,10 @@ class Build:
         return "\n".join(head + code + ["mono_end:", "    times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm", ""])
 
 
+SLOT = dict(TRANS="    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)",
+            XCNT="    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)", MSB="    dd 0xBF800000   ; s_nop 0")
+
+
 def fix_hazards(src, binary):
     """insert the s_wait_alu that toolchain/verify/g1250_alu_hazards.py asks for, as g1250_hazard_fix.py does, but look for overwritten
     store and address registers without its limit of 64 instructions"""
@@ -298,13 +302,17 @@ def fix_hazards(src, binary):
         for kind, off, kv in hits:
             li, first = offs[off + 256]
             assert first == off + 256, f"hazard inside line {li + 1}: {lines[li]}"
-            war, k = ins.get(li, (False, 99))
-            ins[li] = (True, k) if kind == "WAR" else (war, min(k, kv))
+            war, k, more = ins.setdefault(li, (False, 99, set()))
+            if kind in SLOT:
+                more.add(kind)
+            else:
+                ins[li] = (True, k, more) if kind == "WAR" else (war, min(k, kv), more)
         for li in sorted(ins, reverse=True):
-            war, k = ins[li]
+            war, k, more = ins[li]
             new = [f"    G1250_S_WAIT_ALU 0x{0x0F9F | k << 12:04x}   ; va_vdst({k})"] if k < 99 else []
-            lines[li:li] = new + (["    G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)"] if war else [])
-            n += len(new) + war
+            new += (["    G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)"] if war else []) + [SLOT[m] for m in sorted(more)]
+            lines[li:li] = new
+            n += len(new)
         with open(src, "w") as f:
             f.write("\n".join(lines))
     raise SystemExit("hazards remain")
