@@ -51,7 +51,7 @@ extern ergo_shtp_min_m
 extern ergo_attn_verify
 extern ergo_embed_gpu
 extern g_dsp_smd_on
-extern g_dsp_attn2
+extern g_dsp_attn2, g_dsp_commit5
 extern ergo_blend_f32
 extern ergo_pf_overlap
 extern ergo_pf_split_cap
@@ -183,6 +183,7 @@ s_scat_shadd:   db '--scat-shadd',0
 s_attn_gl:      db '--attn-gl',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
+s_dsp_commit5:  db '--dsp-commit5',0
 s_dsp_attn2:    db '--dsp-attn2',0
 s_fast_topk:    db '--fast-topk',0
 s_dsp_mk:       db '--dsp-fast-markov',0
@@ -242,6 +243,7 @@ int_flag_tbl:
     dq s_moe_df,     ergo_moe_df        ; 1: expert down GEMM without a barrier behind the up GEMM (per-tile flags), 0: with one
     dq s_moe_fused,  ergo_moe_fused     ; steps of at least this many rows run the expert up and down GEMMs as one dispatch (0 = off)
     dq s_moe_fused_c4, ergo_moe_fused_c4 ; 1: with --moe-fused, workgroups in clusters of 4 that share weight reads
+    dq s_dsp_commit5, g_dsp_commit5     ; batch the five KV projections and ring writes for 1..64 committed rows
     dq s_dsp_attn2,  g_dsp_attn2        ; 1: drafter attention by one-wave splits (k_dsp_attn_bf16), 0: k_dsp_gqa_splitkv
     dq s_ar_push_a,  ergo_ar_push_attn  ; steps of up to this many rows: o_proj pushes its partials to all GPUs (0 = off)
     dq s_ar_push_s,  ergo_ar_push_sh    ; ... the shared expert's down projection does (small steps, 0 = off)

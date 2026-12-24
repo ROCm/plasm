@@ -32,7 +32,7 @@ DEFS      := -DMS_SPX_TP4 -DDSP_WINDOW=$(DSP_WINDOW)
 OBJFLAGS  := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
 KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -DMS_SPX_TP4 -DDSP_WINDOW=$(DSP_WINDOW)
 
-DSPARK_LOCAL_KERNELS := k_dsp_qkv_rope_ring k_dsp_gqa_splitkv k_dsp_markov_bias k_dsp_attn_bf16 k_dsp_attn_merge_bf16 k_dsp_markov_wmma k_dsp_final_norm k_dsp_trunk_norm
+DSPARK_LOCAL_KERNELS := k_dsp_commit5_proj k_dsp_commit5_ring k_dsp_qkv_rope_ring k_dsp_gqa_splitkv k_dsp_markov_bias k_dsp_attn_bf16 k_dsp_attn_merge_bf16 k_dsp_markov_wmma k_dsp_final_norm k_dsp_trunk_norm
 DSPARK_MUSE_SERVING_KERNELS := k_cb_df_taps_pack k_cb_df_gqa_splitkv_merge_fp8
 DSPARK_MUSE_DF_KERNELS := k_df_dyn_conv_res_rmsnorm k_df_swiglu_gu_bf16
 # also loaded by the runner, built by ../Makefile: k_cb_lmhead_sample_topk_ergo k_cb_embed_lookup
@@ -53,6 +53,15 @@ $(BUILD)/dspark_runner.o: dspark_runner.asm $(INCS) | $(BUILD)
 
 $(BUILD)/safetensors_dspark.o: safetensors_dspark.asm $(INCS) | $(BUILD)
 	$(NASM) $(NASM_INC) -I./ $(DEFS) $(OBJFLAGS) $< -o $@
+
+$(BUILD)/k_dsp_commit5_proj.asm: $(MUSE)/serving/kernels/k_cb_gemm_bf16_m16_n64_ab_sk.asm tools/gen_commit5.py | $(BUILD)
+	python3 tools/gen_commit5.py $< $@ 64
+
+$(BUILD)/k_dsp_commit5_ring.asm: kernels/k_dsp_qkv_rope_ring.asm tools/gen_commit5.py | $(BUILD)
+	python3 tools/gen_commit5.py $< $@ 80
+
+$(BUILD)/k_dsp_commit5_%.bin: $(BUILD)/k_dsp_commit5_%.asm
+	$(NASM) $(KFLAGS) $< -o $@
 
 $(BUILD)/k_dsp_%.bin: kernels/k_dsp_%.asm | $(BUILD)
 	$(NASM) $(KFLAGS) $< -o $@
