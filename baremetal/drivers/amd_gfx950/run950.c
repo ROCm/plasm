@@ -12,12 +12,16 @@
 //
 // The steps follow amdgpu; the comments name its functions:
 //   1. PSP: ring, TMR, the MEC and RLC firmware.
-//   2. GFXHUB of every XCC, and a page table for VMID 0 that maps 64 GiB of VRAM as MTYPE RW.
-//      Rings, signals and host-visible buffers stay in the system aperture (MTYPE UC).
+//   2. GFXHUB of every XCC, and a page table for VMID 0 that maps 64 GiB of VRAM as MTYPE RW in 1 GiB
+//      pages. Rings, signals and host-visible buffers stay in the system aperture (MTYPE UC).
 //   3. RLC and MEC of every XCC, then one AQL queue over all 8 XCCs with the MQDs KFD writes.
 //   4. CMD. It gets the BAR files as descriptors BM_FD and finds the queue and the memory through
 //      a parameter page (arch/gfx950/runtime/baremetal.inc).
 //   5. The way back in the order of amdgpu's unload. Every changed register gets its old value.
+//
+// NPS2 (two halves of the memory): amdgpu then has no mode with one compute partition, run950 makes one
+// for the run. XCC 0..3 are near the first half, XCC 4..7 near the second. The data heap alternates
+// between the halves every 16 GiB and is MTYPE NC: RW is coherent only among the XCCs of one half.
 //
 // Exit: 0 CMD returned 0, 1 setup error, 2 usage, 3 the GPU is not in the expected state (nothing
 // was sent to it), 4 the start failed, 5 CMD failed or ran out of time, 6 the GPU did not return
@@ -45,6 +49,7 @@
 #define RCC_DOORBELL_APER_EN 0x00c0
 #define RCC_CONFIG_MEMSIZE 0x00c3
 #define REMAP_HDP_MEM_FLUSH_CNTL 0x012d
+#define PARTITION_MEM_STATUS 0x0164  // NPS_MODE: bit n - 1 for NPSn, from bit 4
 #define MMIO_REG_HOLE_OFFSET 0x1a000u  // nbio_v7_9_set_reg_remap
 
 // MP0 segment 0, mp_13_0_6_offset.h
@@ -139,6 +144,7 @@
 #define RLC_CGCG_CGLS_CTRL 0x4c49
 #define RLC_SERDES_CU_MASTER_BUSY 0x4c61
 #define RLC_SERDES_NONCU_MASTER_BUSY 0x4c62
+#define CP_HYP_XCP_CTL 0x5828
 
 // fields, gc_9_4_3_sh_mask.h
 #define SOFT_RESET_CP_CPF_CPC 0x60001u
@@ -167,6 +173,7 @@
 #define GFX_CMD_ID_SETUP_TMR 0x5u
 #define GFX_CMD_ID_LOAD_IP_FW 0x6u
 #define GFX_CMD_ID_DESTROY_TMR 0x7u
+#define GFX_CMD_ID_SRIOV_SPATIAL_PART 0x27u
 #define PSP_RING_BYTES 0x1000u
 #define PSP_FRAME_DW 16u
 #define CMD_RESP_STATUS 864u
@@ -219,6 +226,8 @@
 #define DATA_OFF (16 * GIB)  // data heap, mapped by the page table
 #define DATA_BYTES (64 * GIB)
 #define DATA_VA 0x1000000000ull
+#define PIECE (16 * GIB)  // NPS2: of the data heap, from DATA_OFF and from HALF_OFF in turn
+#define HALF_OFF (144 * GIB)
 
 // amd_queue_t (amd_hsa_queue.h) and AQL (hsa.h)
 #define AQ_BASE 8
@@ -238,6 +247,7 @@ static const char *const bar_name[4] = {"resource0", "resource0_wc", "resource2"
 static volatile uint32_t *regs;
 static volatile uint8_t *win, *uc, *doorbells;
 static uint64_t vram_mc, win_mc, uc_mc;
+static int nps;  // NPS1 or NPS2
 static uint64_t mp0, mp1, nbio, gc0[NXCC], gc1[NXCC];
 static unsigned num_se, num_sh;  // per XCC
 static uint32_t psp_fence;
@@ -352,6 +362,12 @@ static int setup(const char *dev, int writable) {
     num_sh = rd16(gc + 4) == 2 ? rd32(gc + 20) : rd32(gc + 12 + 4 * 16);
     if (bad || num_se < 1 || num_se > 8 || num_sh < 1 || num_sh > 4) {
         printf("not an 8-XCC gfx950, or an unknown discovery table\n");
+        return 1;
+    }
+
+    nps = ffs(rreg(nbio + PARTITION_MEM_STATUS) >> 4 & 0xff);  // nbio_v7_9_get_memory_partition_mode
+    if (nps != 1 && nps != 2) {
+        printf("memory partition mode %d is not handled\n", nps);
         return 1;
     }
 
@@ -635,6 +651,20 @@ static int psp_command(const char *name, uint32_t id, const uint32_t *arg, unsig
 
 static int psp_ring_up, psp_tmr_up;
 
+// psp_spatial_partition: n compute partitions; every XCC then knows how many XCCs its partition has
+static int partition(uint32_t n) {
+    if (psp_command("SRIOV_SPATIAL_PART", GFX_CMD_ID_SRIOV_SPATIAL_PART, &n, 1))
+        return -1;
+    int bad = 0;
+    for (int k = 0; k < NXCC; k++)
+        bad |= (rreg(gc1[k] + CP_HYP_XCP_CTL) >> 3 & 0xf) != NXCC / n;
+    if (bad)
+        printf("the GPU does not have %u partitions: CP_HYP_XCP_CTL 0x%x\n", n, rreg(gc1[0] + CP_HYP_XCP_CTL));
+    return -bad;
+}
+
+static uint32_t partitions_start;  // 0: not changed
+
 // psp_v13_0_ring_create, psp_tmr_load, psp_load_non_psp_fw
 static int psp_start(void) {
     uint64_t ring = win_mc + OFF_PSP_RING;
@@ -657,12 +687,22 @@ static int psp_start(void) {
         if (psp_command(images[i].name, GFX_CMD_ID_LOAD_IP_FW, arg, 4))
             return -1;
     }
-    return 0;
+    uint32_t xccs = rreg(gc1[0] + CP_HYP_XCP_CTL) >> 3 & 0xf;
+    if (xccs == NXCC)
+        return 0;
+    if (nps == 1 || !xccs) {
+        printf("%u XCCs in a compute partition: not in SPX mode\n", xccs);
+        return -1;
+    }
+    partitions_start = NXCC / xccs;
+    return partition(1);
 }
 
 // psp_hw_fini: psp_tmr_terminate, psp_v13_0_ring_stop
 static int psp_stop(void) {
     int bad = 0;
+    if (partitions_start)
+        bad |= partition(partitions_start);
     if (psp_tmr_up)
         bad |= psp_command("DESTROY_TMR", GFX_CMD_ID_DESTROY_TMR, NULL, 0);
     if (psp_ring_up) {
@@ -693,14 +733,21 @@ static int smu_message(uint32_t message) {
 
 // ---- GFXHUB, page table, RLC ----
 
-// entry i of one level maps DATA_VA + i * 2 MiB (PDB0 entries with the PTE bit, as amdgpu_gmc_init_pdb0)
+// VRAM offset of GiB g of the data heap
+static uint64_t data_off(uint64_t g) {
+    uint64_t n = PIECE / GIB;
+    return nps == 1 ? DATA_OFF + g * GIB : (g / n % 2 ? HALF_OFF : DATA_OFF) + (g / n / 2 * n + g % n) * GIB;
+}
+
+// One level: entry g maps GiB g of the data heap (PDB1 entries with the PTE bit). PTE_FRAG does not help
+// the L2 TLB, it holds pages of the size that the level gives.
 static void page_table_build(void) {
     uint64_t fb_base = (uint64_t)(rreg(gc0[0] + MC_VM_FB_LOCATION_BASE) & 0xffffff) << 24;
     uint64_t fb_off = (uint64_t)(rreg(gc0[0] + MC_VM_FB_OFFSET) & 0xffffff) << 24;
     uint64_t pa = fb_off + vram_mc - fb_base;  // amdgpu_gmc_vram_mc2pa
-    uint64_t flags = PTE_VALID | PTE_SNOOPED | PTE_RWX | PTE_FRAG(18) | PDE_PTE | PTE_MTYPE_RW;
-    for (uint32_t i = 0; i < DATA_BYTES >> 21; i++)
-        w64(win, OFF_PT + 8 * i, (pa + DATA_OFF + ((uint64_t)i << 21)) | flags);
+    uint64_t flags = PTE_VALID | PTE_SNOOPED | PTE_RWX | PTE_FRAG(18) | PDE_PTE | (nps == 1 ? PTE_MTYPE_RW : 0 /* NC */);
+    for (uint32_t g = 0; g < DATA_BYTES / GIB; g++)
+        w64(win, OFF_PT + 8 * g, (pa + data_off(g)) | flags);
     hdp_flush();
     uint64_t pd = (pa + WIN_OFF + OFF_PT) | PTE_VALID, end = DATA_VA + DATA_BYTES - 1;
     for (int k = 0; k < NXCC; k++) {
@@ -721,7 +768,7 @@ static int gfxhub_start(int k) {
     wreg(g + VM_L2_CNTL, gfxhub[k][1]);
     wreg(g + VM_L2_CNTL2, rreg(g + VM_L2_CNTL2) | VM_L2_INVALIDATE_ALL);
     wreg(g + VM_L2_CNTL3, gfxhub[k][2]);
-    wreg(g + VM_CONTEXT0_CNTL, (rreg(g + VM_CONTEXT0_CNTL) & ~0xffu) | 1u << 1 /* PAGE_TABLE_DEPTH */ | 1u);
+    wreg(g + VM_CONTEXT0_CNTL, (rreg(g + VM_CONTEXT0_CNTL) & ~0xffu) | 2u << 1 /* PAGE_TABLE_DEPTH */ | 1u);
     wreg(g + SH_MEM_CONFIG, rreg(g + SH_MEM_CONFIG) | 3u << 3 /* SH_MEM_ALIGNMENT_MODE_UNALIGNED */);
     wreg(g + VM_INVALIDATE_ENG0_ADDR_RANGE_LO32, 0xffffffffu);
     wreg(g + VM_INVALIDATE_ENG0_ADDR_RANGE_HI32, 0x1fu);
@@ -966,11 +1013,12 @@ static void kill_waves(void) {
 // ---- the command ----
 
 static void param_write(void) {
-    const uint64_t v[13] = {
+    const uint64_t v[15] = {
         BM_MAGIC, uc_mc, UC_OFF, UC_BYTES, DATA_VA, DATA_OFF, DATA_BYTES, uc_mc, uc_mc + UC_QUEUE,
         uc_mc + UC_SIGNAL, uc_mc + UC_FIRST, 4 * DOORBELL_INDEX, MMIO_REG_HOLE_OFFSET,
+        nps == 1 ? 0 : PIECE, HALF_OFF,
     };
-    for (uint32_t i = 0; i < 13; i++)
+    for (uint32_t i = 0; i < 15; i++)
         w64(win, OFF_PARAM + 8 * i, v[i]);
     hdp_flush();
 }
@@ -1045,7 +1093,7 @@ static int stop_gpu(uint32_t status2[NXCC]) {
     bad |= undo_restore();
     for (uint32_t o = 0; o < OFF_FW; o += 4)
         w32(win, o, 0);
-    for (uint32_t o = 0; o < (DATA_BYTES >> 21) * 8; o += 4)
+    for (uint32_t o = 0; o < DATA_BYTES / GIB * 8; o += 4)
         w32(win, OFF_PT + o, 0);
     hdp_flush();
     for (int k = 0; k < NXCC; k++)

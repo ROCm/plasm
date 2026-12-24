@@ -12,6 +12,7 @@ extern kfd_init
 extern kfd_alloc
 extern kfd_dispatch
 extern kfd_fini
+extern kfd_half_bytes
 
 section .text
 global _start
@@ -54,6 +55,18 @@ _start:
     call kfd_dispatch
     test rax,rax
     jnz .exit
+    inc ebx                             ; 7: NPS2: the other half of the memory
+    call kfd_half_bytes
+    test rax,rax
+    jz .done
+    mov rdi,rax
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc                      ; ends behind the start of the next piece
+    test rax,rax
+    jz .exit
+    mov rax,1 << 36 | 1 << 34
+    call .check
+.done:
     call kfd_fini
     xor ebx,ebx
 .exit:

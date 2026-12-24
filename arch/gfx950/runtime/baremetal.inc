@@ -9,6 +9,9 @@
 ; resource0_wc, resource2, resource5) and a parameter page in VRAM (struc BmParam).
 ; GTT allocations come from the uncached heap (MTYPE UC), VRAM allocations from the data heap
 ; (MTYPE RW, as KFD maps local VRAM). Both are mapped at their GPU addresses.
+;   kfd_half_bytes() -> rax: 0, or with the memory in NPS2 mode the distance in the data heap from one
+;                       half of the memory to the other: pieces of this size alternate, the first
+;                       is near XCC 0..3. The data heap is then MTYPE NC.
 ; ============================================================================
 %define BM_FD           100
 %define BM_PARAM_OFF    0x20000F000             ; VRAM offset 8 GiB + 0xF000
@@ -27,6 +30,8 @@ struc BmParam
     .uc_first:  resq 1                          ; first free address of the uncached heap
     .doorbell:  resq 1                          ; byte offset in resource2
     .hdp:       resq 1                          ; HDP flush register, byte offset in resource5
+    .piece:     resq 1                          ; NPS2: the data heap's pieces of this size lie at data_off
+    .half_off:  resq 1                          ; and at half_off in turn; 0: one piece
 endstruc
 
 section .rodata
@@ -38,8 +43,15 @@ bm_uc_cur:      resq 1
 bm_uc_end:      resq 1
 bm_data_cur:    resq 1
 bm_data_end:    resq 1
+bm_piece:       resq 1
+
+global kfd_half_bytes
 
 section .text
+kfd_half_bytes:
+    mov rax,[bm_piece]
+    ret
+
 ; bm_map(rdi = va or 0, rsi = bytes, edx = BAR 0..3, r9 = offset) -> rax = address, CF = 1 on failure
 bm_map:
     lea r8d,[rdx+BM_FD]
@@ -59,6 +71,7 @@ bm_map:
 bm_init:
     push rbx
     push r12
+    push r13
     xor edi,edi
     mov esi,4096
     xor edx,edx
@@ -77,12 +90,35 @@ bm_init:
     mov r9,[r12+BmParam.uc_off]
     call bm_map
     jc .fail
-    mov rdi,[r12+BmParam.data_va]
+    mov rax,[r12+BmParam.piece]
+    mov [bm_piece],rax
+    xor r13d,r13d                               ; r13 = offset in the data heap
+.data:
     mov rsi,[r12+BmParam.data_bytes]
-    mov edx,1
+    sub rsi,r13
+    jbe .data_done
     mov r9,[r12+BmParam.data_off]
+    mov rcx,[bm_piece]
+    test rcx,rcx
+    jz .map_data
+    cmp rsi,rcx
+    cmova rsi,rcx
+    mov rax,r13                                 ; piece n: n / 2 pieces behind the start of half n % 2
+    xor edx,edx
+    div rcx
+    shr rax,1
+    cmovc r9,[r12+BmParam.half_off]
+    imul rax,rcx
+    add r9,rax
+.map_data:
+    mov rdi,[r12+BmParam.data_va]
+    add rdi,r13
+    add r13,rsi
+    mov edx,1
     call bm_map
-    jc .fail
+    jnc .data
+    jmp .fail
+.data_done:
     xor edi,edi
     mov esi,4096
     mov edx,2
@@ -163,6 +199,7 @@ bm_init:
     xor ebx,ebx
 .fail:
     movsxd rax,ebx
+    pop r13
     pop r12
     pop rbx
     ret

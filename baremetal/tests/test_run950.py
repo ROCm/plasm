@@ -90,7 +90,7 @@ class Device(threading.Thread):
         super().__init__(daemon=True)
         self.dir = Path(directory)
         self.halt = self.psp_silent = self.queue_stuck = False
-        self.psp_commands, self.smu_messages, self.packets = [], [], 0
+        self.psp_commands, self.smu_messages, self.packets, self.pages = [], [], 0, []
         with open(self.dir / "resource0", "wb") as f:
             f.truncate(512 << 30)
             f.seek((MEMSIZE_MB << 20) - 0x10000)
@@ -110,6 +110,16 @@ class Device(threading.Thread):
         self.node = 6 * (0x4800 << 24)
         self.vram = FB_BASE + self.node
         self.set(LOADED)
+        self.memory(1)
+
+    def memory(self, halves):
+        """NPS1 and SPX, or NPS2 and DPX"""
+        self.reg[NBIO + 0x164] = 0x10 * halves
+        self.partition(halves)
+
+    def partition(self, n):
+        for k in range(XCC):
+            self.reg[GC1[k] + 0x5828] = XCC // n << 3 | k % (XCC // n)
 
     def map(self, name, offset, size, kind):
         with open(self.dir / name, "r+b") as f:
@@ -163,12 +173,18 @@ class Device(threading.Thread):
         if code == 6:  # LOAD_IP_FW: keep what the PSP would load
             at = self.word(data[0] | data[1] << 32)
             data = (data[3], bytes(memoryview(w).cast("B")[4 * at : 4 * at + data[2]]))
+        if code == 0x27:  # SRIOV_SPATIAL_PART
+            data = data[0]
+            self.partition(data)
         self.psp_commands.append((code, data))
         w[cmd + 216] = 0
         w[fence] = w[frame + 5]
 
     def aql(self, end):
         q, base = self.queue, self.vram + UNCACHED
+        if not self.pages:  # GiB of VRAM behind every page of the data heap, and the page's memory type
+            pt = memoryview(self.win).cast("B").cast("Q")[0x400000 // 8 : 0x400000 // 8 + 64]
+            self.pages = [((e & 0xFFFFFFFFF000) - self.node >> 30, e >> 57 & 3) for e in pt]
         while q[(QUEUE + 128) // 8] < end:
             p = 8 * (q[(QUEUE + 128) // 8] % (1 << 22))
             if (q[p] & 0xFF) == 3:  # barrier-AND
@@ -228,6 +244,26 @@ class Run950(unittest.TestCase):
         self.assertEqual(loaded, want)
         self.assertEqual(self.model.smu_messages, [0x34])
         self.assertGreaterEqual(self.model.packets, 5)
+        self.assertEqual(self.model.pages, [(16 + g, 1) for g in range(64)])
+
+    def test_two_halves(self):
+        self.model.set(UNLOADED)
+        self.model.memory(2)
+        self.assertEqual(self.run_on(CLIENT), 0, self.log)
+        self.assertEqual(self.changed(), [], self.log)
+        self.assertEqual(self.model.psp_commands[9:], [(0x27, 1), (0x27, 2), (7, [0] * 4)])
+        near = [16, 144, 32, 160]
+        self.assertEqual(self.model.pages, [(near[g // 16] + g % 16, 0) for g in range(64)])
+        with open(self.dev / "resource0", "rb") as f:  # the client's marks: address, in both halves
+            for offset, address in ((16 << 30, 0x1000000000), (144 << 30, 0x1400000000)):
+                f.seek(offset)
+                self.assertEqual(struct.unpack("<Q", f.read(8))[0], address)
+
+    def test_not_spx(self):
+        self.model.set(UNLOADED)
+        self.model.partition(2)
+        self.assertEqual(self.run_on(CLIENT), 4, self.log)
+        self.assertEqual(self.changed(), [], self.log)
 
     def test_twice(self):
         self.model.set(UNLOADED)
