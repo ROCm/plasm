@@ -2652,7 +2652,7 @@ code_start:
     R4_V_ADD_NC_U32_E32 20, R_VSRC(20), 21
     R4_V_MOV_B32_E32 26, R_IMM(0)
     ; rows 0 .. 15
-    R4_S_WAIT_LOADCNT 63             ; the later tile rows (the counter ends at 63)
+    R4_S_WAIT_LOADCNT 62             ; the later tile rows (the counter ends at 63)
     G1250_S_SET_VGPR_MSB 0x49
     dd 0xcc294000, 0x1a020100
     G1250_S_SET_VGPR_MSB 0x498a
@@ -2946,7 +2946,7 @@ code_start:
     R4_S_CBRANCH_SCC1 .end
     R4_S_SUB_CO_U32 63, 63, R_IMM(16)
     ; rows 16 .. 31
-    R4_S_WAIT_LOADCNT 63             ; the later tile rows (the counter ends at 63)
+    R4_S_WAIT_LOADCNT 62             ; the later tile rows (the counter ends at 63)
     G1250_S_SET_VGPR_MSB 0x49
     dd 0xcc294040, 0x1a038140
     G1250_S_SET_VGPR_MSB 0x49cf
