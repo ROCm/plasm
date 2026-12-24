@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash serving core. See dsv41_serve.h.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -58,7 +59,7 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
                       uint32_t *bt_full, uint32_t *bt_swa, uint32_t eos, const char **why) {
     memset(s, 0, sizeof *s);
     if (!max_reqs || max_reqs > SV_MAX_REQS || !max_pages_req || !pool_pages || !bt_full || !bt_swa || !cfg ||
-        swa_pages < 16 || swa_pages > pool_pages) {   /* SWA pressure is handled by preemption */
+        pool_pages > 1u << 30 || swa_pages < 16 || swa_pages > pool_pages) {   /* SWA pressure is handled by preemption */
         *why = "serve config"; return -1;
     }
     s->big = g_big; s->plain = g_plain;
@@ -85,10 +86,10 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
     s->bt_full = bt_full; s->bt_swa = bt_swa;
     s->full_arena = calloc(1, (size_t)(pool_pages + 64) * 6u);
     s->swa_arena = calloc(1, (size_t)(swa_pages + 64) * 6u);
-    /* Give cached full pages a radix slot on wide servers. Keep the host
-     * allocation bounded and the hash table at most half full. */
+    /* One node per full page: eviction runs only when pages are short, so with fewer nodes than pages
+     * every insert fails once the nodes are used up. The hash table stays at most half full. */
     uint32_t radix_nodes = 65536u;
-    while (radix_nodes < pool_pages && radix_nodes < 524288u) radix_nodes *= 2;
+    while (radix_nodes < pool_pages) radix_nodes *= 2;
     const uint32_t radix_hash = 2 * radix_nodes;
     s->tree_arena = calloc(1, (size_t)radix_nodes * 132u + (size_t)radix_hash * 16u + 64u);
     s->meta = calloc(budget * 4u, 8); s->tiles = calloc(4096, 8); s->q_off = calloc(1024, 8); s->seq_lens = calloc(1024, 8);

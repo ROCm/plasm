@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU test of the DSv4.1 serving core: plasm scheduler (asm, 128-token window) + text batches + step
  * executor on 4 fake ranks; a simulated model with a known ground-truth continuation per request and an
  * imperfect drafter. Every request must emit exactly its ground truth.
@@ -112,6 +113,31 @@ static void fill(uint8_t *dummy) {
     }
 }
 
+extern int32_t kv_pool_alloc(void *pool);
+extern int32_t radix_insert(void *tree, const U *tokens, U n_tokens, const U *full_pages, const U *swa_pages);
+
+/* The prompt cache takes every page of a pool with more than 524288 pages. */
+static void cache_holds_pool(const Dsv41TextConfig *cfg) {
+    enum { PP = 16384, NP = 33, SWA = 1024, TAIL = 8 };
+    static Dsv41Serve s;
+    static U bf[MPR], bs[MPR], tok[PP * SV_PAGE], full[PP], swa[PP];
+    const char *why = "";
+    if (dsv41_serve_init2(&s, &e, &x, cfg, 1, MPR, PP * NP, SWA, bf, bs, 129200, &why)) {
+        CHECK(0, "large pool: %s", why); return;
+    }
+    U failed = 0;
+    for (U q = 0; q < NP; ++q) {
+        for (U i = 0; i < PP * SV_PAGE; ++i) tok[i] = (i * 40503u + q * 7919u) % 129000u;
+        for (U p = 0; p < PP; ++p) {
+            full[p] = (U)kv_pool_alloc(s.full_pool);
+            swa[p] = p >= PP - TAIL ? (U)kv_pool_alloc(s.swa_pool) : 0xFFFFFFFFu;
+        }
+        failed += radix_insert(s.tree, tok, PP * SV_PAGE, full, swa) < 0;
+    }
+    printf("prompt cache: %u of %u inserts failed, pool of %u pages\n", failed, (U)NP, (U)(PP * NP));
+    CHECK(!failed, "the prompt cache is full before the page pool");
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s ENGRAM_LUT BLOB_DIR...\n", argv[0]); return 2; }
     FILE *f = fopen(argv[1], "rb");
@@ -191,6 +217,7 @@ int main(int argc, char **argv) {
         CHECK(mean > 4.045 && mean < 4.055 && !clip && det, "synthetic acceptance mean %.4f clip %u det %u", mean, clip, det);
         CHECK(!sv.synthetic_405, "synthetic acceptance on by default");
     }
+    cache_holds_pool(&cfg);
     printf(fails ? "SERVE_FAIL (%d)\n" : "SERVE_OK\n", fails);
     return fails != 0;
 }
