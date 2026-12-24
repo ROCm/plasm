@@ -182,15 +182,12 @@ class PlainTokenParser:
 
 
 class Engine:
-    def __init__(
-        self, path, model_dir="", qwen4_stats=True, extra_args=None, spec_mode_label="dflash2", wmma_i8=0, kv8=False
-    ):
+    def __init__(self, path, model_dir="", qwen4_stats=True, extra_args=None, spec_mode_label="dflash2", wmma_i8=False):
         self.path = path
         self.model_dir = model_dir
         self.extra_args = list(extra_args or [])
         self.spec_mode_label = spec_mode_label
-        self.wmma_i8 = int(wmma_i8)
-        self.kv8 = bool(kv8)
+        self.wmma_i8 = bool(wmma_i8)
         # Qwen4 SERVE_CB engines report speculation per request as M: (MTP=3) or F: (DFlash-2) lines; the Muse
         # Glimmer and Inkling-2 engines use R: lines.
         self.qwen4_stats = qwen4_stats
@@ -214,9 +211,8 @@ class Engine:
         env = os.environ.copy()
         if self.model_dir:
             env["PLASM_MODEL_DIR"] = self.model_dir
-        env.pop("PLASM_WMMA_I8_DECODE", None)
-        env["PLASM_WMMA_I8"] = str(self.wmma_i8)
-        env["PLASM_KV8"] = "1" if self.kv8 else "0"
+        if self.wmma_i8:
+            env["PLASM_WMMA_I8"] = "1"
         self.p = subprocess.Popen(
             [self.path, *self.extra_args],
             stdin=subprocess.PIPE,
@@ -575,8 +571,7 @@ class App:
             qwen4_stats=self.arch == "qwen4",
             extra_args=extra_args,
             spec_mode_label=spec_mode_label,
-            wmma_i8=wmma_i8_mode,
-            kv8=kv8_mode,
+            wmma_i8=getattr(a, "wmma_i8", False),
         )
 
     def make_parser(self, chat):
@@ -1048,7 +1043,32 @@ class PlasmHTTPServer(ThreadingHTTPServer):
 
 
 def main():
-    a = build_arg_parser().parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--engine", required=True)
+    ap.add_argument("--gguf", required=True, help="GGUF file with tokenizer metadata (shard 1 for sharded models)")
+    ap.add_argument(
+        "--udata", default="", help="llama.cpp src/unicode-data.cpp (required for qwen4; unused for muse-glimmer)"
+    )
+    ap.add_argument(
+        "--arch",
+        default="auto",
+        choices=("auto", "qwen4", "muse-glimmer", "inkling2"),
+        help="model profile (default: auto from GGUF)",
+    )
+    ap.add_argument("--dflash2", default="", help="DFlash-2 draft GGUF path (inkling2)")
+    ap.add_argument("--dspark", default="", help="DSpark draft GGUF path (inkling2)")
+    ap.add_argument("--no-spec", action="store_true", help="disable speculative decoding (inkling2)")
+    ap.add_argument("--model-dir", default=os.environ.get("PLASM_MODEL_DIR", ""))
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18563)
+    ap.add_argument("--model-id", default="", help="served model id (default: auto from arch)")
+    ap.add_argument(
+        "--wmma-i8",
+        action="store_true",
+        default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
+        help="enable opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
+    a = ap.parse_args()
     Handler.app = App(a)
     atexit.register(Handler.app.eng.stop)
     srv = PlasmHTTPServer((a.host, a.port), Handler)
