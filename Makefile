@@ -173,7 +173,7 @@ verify-serving:
 	$(MAKE) -C serving all verify-zero-libc
 
 verify-baremetal:
-	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi
+	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi managed-efi
 
 # Keep the clean proof build off the assembly build paths.
 .PHONY: prove prove-hotswap test-replay test-hotswap-replay test-formal-audit check-formal check-formal-reference

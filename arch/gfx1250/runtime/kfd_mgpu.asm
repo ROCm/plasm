@@ -65,7 +65,7 @@ default rel
 %ifndef MGPU_RING_HEADROOM
 %define MGPU_RING_HEADROOM      16                      ; keep this many slots between wptr and the CP's read index
 %endif
-%define MGPU_RING_SPIN_MAX      (1 << 28)               ; reserve wait bound (pause iterations), then proceed + count
+%define MGPU_RING_SPIN_MAX      (1 << 28)               ; reserve wait bound (pause iterations), then retire the queue
 %ifndef MGPU_SYNC_TIMEOUT_NS
 %define MGPU_SYNC_TIMEOUT_NS    90000000000             ; kfd_mgpu_sync_all wall-clock timeout (90 s: longer than a
                                                         ; Lamport poll timeout, ~40 s measured, so its -71 code arrives first)
@@ -1531,9 +1531,11 @@ kfd_mgpu_enqueue:
 
 .ib_target:
     mov eax,[rbp + GpuCtx.ib_dw_count]
-    lea r10d,[eax + 16]         ; 1 AQL packet = 16 dwords (64 bytes)
+    mov r10d,eax
+    add r10d,16                 ; 1 AQL packet = 16 dwords (64 bytes)
+    jc .ib_full
     cmp r10d,[rbp + GpuCtx.ib_max_dw]
-    ja .enq_done                ; overflow guard
+    ja .ib_full
     mov rbx,[rbp + GpuCtx.ib_va]
     lea rbx,[rbx + rax*4]
     mov [rbp + GpuCtx.ib_dw_count],r10d
@@ -1638,6 +1640,9 @@ kfd_mgpu_enqueue:
     pop rbp
     pop rbx
     ret
+.ib_full:
+    mov dword [g_mgpu_fatal],1
+    jmp .enq_done
 
 .cluster_pkt:
     test r11d,0xFF                      ; already an ext packet (1D cluster from r8d bits 16..23): keep it
@@ -2765,6 +2770,10 @@ mgpu_now_ns:
 mgpu_ring_reserve:
     cmp dword [g_mgpu_fatal],0
     jne .fail_fast
+    cmp r10,-MGPU_RING_HEADROOM
+    jae .invalid
+    cmp r10,[rbp + GpuCtx.rd_cache]
+    jb .invalid
     push rax
     mov rax,r10
     sub rax,[rbp + GpuCtx.rd_cache]
@@ -2781,6 +2790,7 @@ mgpu_ring_reserve:
     mov [rbp + GpuCtx.rd_cache],rdx
     mov rax,r10
     sub rax,rdx
+    jc .failed
     cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
     jb .out
     inc qword [g_ring_stalls]
@@ -2795,12 +2805,14 @@ mgpu_ring_reserve:
     mov rdx,[rdx + AMD_Q_READ_DISP_ID]
     mov rax,r10
     sub rax,rdx
+    jc .failed
     cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
     jb .seen
     dec ecx
     jnz .spin
     ; No progress: never write over an unread packet. Fail sticky; the caller drops the
     ; packet and the next kfd_mgpu_sync_all returns -1.
+.failed:
     inc qword [g_ring_overruns]
     mov dword [g_mgpu_fatal],1
     pop r11
@@ -2825,6 +2837,8 @@ mgpu_ring_reserve:
     pop rax
     clc
     ret
+.invalid:
+    mov dword [g_mgpu_fatal],1
 .fail_fast:
     stc
     ret
@@ -2847,14 +2861,12 @@ m_sync_emit:
     lea rbp,[g_gpus]
     add rbp,rax
 
-    ; Reset per-GPU amd_signal_t.value = 1
-    mov rdx,[rbp + GpuCtx.va_sig]
-    mov qword [rdx + AMD_SIG_VALUE],1
-
     ; Append 64-byte HSA_PACKET_TYPE_BARRIER_AND (type=3, bar=1, SYS/SYS)
     mov r10,[rbp + GpuCtx.wptr_val]
     call mgpu_ring_reserve
     jc .emit_ret
+    mov rdx,[rbp + GpuCtx.va_sig]
+    mov qword [rdx + AMD_SIG_VALUE],1
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6
@@ -2945,6 +2957,8 @@ kfd_mgpu_sync_all:
     cmp rax,[g_sync_deadline]
     jb .spin_outer
 .sync_fail:
+    ; A timed-out signal may still arrive. Never arm it a second time.
+    mov dword [g_mgpu_fatal],1
     mov rax,-1
     jmp .ret
 .next_gpu:
@@ -3170,3 +3184,11 @@ kp_clock:
 
 ; Portable profiler core (hardware independent)
 %include "plasm_prof.asm"
+
+section .text
+global kfd_mgpu_batch_abort
+kfd_mgpu_batch_abort:
+    mov edi,5
+    mov eax,231                 ; exit_group
+    syscall
+    ud2

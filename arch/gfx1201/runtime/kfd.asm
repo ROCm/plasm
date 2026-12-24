@@ -190,7 +190,7 @@ last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
 kfd_large_bar:  resd 1          ; 1 = heap_type FB_PUBLIC: all VRAM is CPU-visible
 ring_stalled:   resd 1          ; 1 = the last fence timed out: a full ring fails at once, without waiting again
-batch_err:      resd 1          ; 1 = a group was refused by a full ring: the batch lost it (kfd_batch_reset)
+batch_err:      resd 1          ; 1 = refused group (shape, LDS or ring), cleared by kfd_batch_reset
 flush_next:     resd 1          ; 1 = a system-scope acquire is owed to the next dispatch (kfd_cache_flush_next)
                 resd 1          ; (the block stays a multiple of 16 bytes)
 kprof_ts:       resq 1          ; GTT VA of u64 timestamps [KPROF_MAX + 1] (0 = profiler off)
@@ -2008,3 +2008,23 @@ kfd_fini:
     mov eax,SYS_close
     KSYS
     ret
+
+; Standalone engines have void enqueue helpers, including tail calls.
+; On refusal attempt one drain, then terminate before any result can be used.
+; Supervisors use kfd_enqueue directly and handle its status themselves.
+section .text
+global kfd_enqueue_checked, kfd_batch_abort
+kfd_enqueue_checked:
+    sub rsp,8
+    call kfd_enqueue
+    test rax,rax
+    js .lost
+    add rsp,8
+    ret
+.lost:
+    call kfd_sync
+kfd_batch_abort:
+    mov edi,5
+    mov eax,231                 ; exit_group
+    syscall
+    ud2

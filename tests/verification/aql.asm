@@ -3,7 +3,16 @@
 
 ; Start one lap into a host-backed ring. At the headroom limit the test
 ; scheduler observes the producer at PAUSE, before changing the read index.
-%ifdef PROBE_STALL
+%ifdef PROBE_SIGNAL
+    %imacro pause 0
+%ifdef PROBE_MGPU
+        mov qword [g_sync_deadline],0
+%else
+        mov r13,-20                     ; expire the wait after the first clock check
+%endif
+        pause
+    %endmacro
+%elifdef PROBE_STALL
     %imacro pause 0
         pause
         call probe_wait
@@ -17,6 +26,9 @@
     %define WRITE_INDEX (g_gpus + GpuCtx.wptr_val)
     %define DOORBELL (g_gpus + GpuCtx.doorbell_ptr)
     %define SLOTS MGPU_AQL_RING_PKTS
+    %define SIGNAL_ADDR (g_gpus + GpuCtx.va_sig)
+    %define FATAL_ADDR g_mgpu_fatal
+    %define SYNC_CALL kfd_mgpu_sync_all
 %else
     %include "kfd.asm"
     %define RING_ADDR va_ring
@@ -24,6 +36,9 @@
     %define WRITE_INDEX wptr_val
     %define DOORBELL doorbell_ptr
     %define SLOTS KFD_RING_PKTS
+    %define SIGNAL_ADDR va_sig
+    %define FATAL_ADDR ring_failed
+    %define SYNC_CALL kfd_sync
 %endif
 
 section .data
@@ -48,6 +63,7 @@ probe_end:
 section .bss
 probe_queue: resb 256
 probe_doorbell: resq 1
+probe_signal: resq 8
 
 section .text
 global _start
@@ -67,16 +83,65 @@ _start:
     mov qword [g_gpus + GpuCtx.last_kick_wptr],SLOTS - 1
     mov qword [g_gpus + GpuCtx.rd_cache],PROBE_CACHE
 %endif
-%ifdef PROBE_SYNC
-    call kfd_sync                       ; no signal mapping: must fail before arming
+%ifdef PROBE_SIGNAL
+    lea rax,[probe_signal]
+    mov [SIGNAL_ADDR],rax
+    call SYNC_CALL
+    cmp rax,-1
+    jne .bad
+    cmp qword [WRITE_INDEX],SLOTS+1
+    jne .bad
+    cmp dword [FATAL_ADDR],1
+    jne .bad
+    mov qword [probe_signal+8],0        ; late arrival cannot re-arm the signal
+    call SYNC_CALL
+    cmp rax,-1
+    jne .bad
+    cmp qword [WRITE_INDEX],SLOTS+1
+    jne .bad
+    cmp qword [probe_signal+8],0
+    jne .bad
+    xor edi,edi
+    mov eax,60
+    syscall
+.bad:
+    ud2
+%elifdef PROBE_WRAP
+%ifdef PROBE_MGPU
+    lea rbp,[g_gpus]
+    mov r10,-MGPU_RING_HEADROOM
+    mov [probe_queue+128],r10
+    call mgpu_ring_reserve
+%else
+    mov r10,-64
+    mov [probe_queue+128],r10
+    call kfd_ring_room
+%endif
+    jnc probe_wait.bound
+    mov eax,[FATAL_ADDR]
+    mov [probe_fatal],eax
+%elifdef PROBE_SYNC
+    lea rax,[probe_signal]
+    mov [SIGNAL_ADDR],rax
+    call SYNC_CALL
+    cmp qword [probe_signal+8],0        ; reservation failed before arming
+    jne probe_wait.bound
     cmp rax,-1
     jne probe_wait.bound
     inc qword [probe_queue + 128]
-    call kfd_sync                       ; a failed queue stays retired
+    call SYNC_CALL                      ; a failed queue stays retired
+    cmp qword [probe_signal+8],0
+    jne probe_wait.bound
     mov [probe_sync],eax
-    mov eax,[ring_failed]
+    mov eax,[FATAL_ADDR]
     mov [probe_fatal],eax
 %else
+%ifdef PROBE_IB
+    mov dword [g_gpus + GpuCtx.ib_rec_mode],1
+    mov dword [g_gpus + GpuCtx.ib_max_dw],15
+    lea rax,[probe_ring]
+    mov [g_gpus + GpuCtx.ib_va],rax
+%endif
     call probe_enqueue
 %endif
 %ifdef PROBE_MGPU
@@ -144,7 +209,11 @@ probe_wait:
     cmp qword [probe_doorbell],SLOTS - 1
     jne .bell
     inc qword [probe_waits]
-%ifdef PROBE_PROGRESS
+%ifdef PROBE_READ_AHEAD
+    mov qword [probe_queue + 128],SLOTS+1
+    cmp qword [probe_waits],1
+    jne .bound
+%elifdef PROBE_PROGRESS
     cmp qword [probe_waits],2
     jne .resume
     inc qword [probe_queue + 128]

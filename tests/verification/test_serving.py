@@ -4,6 +4,7 @@
 """Single-slot restore histories against the serving assembly and a delayed copy queue."""
 
 import ctypes as ct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,6 +43,7 @@ def build(folder, offload):
         "host_tier_put_begin": [PTR, U64, PTR],
         "host_tier_put_end": [PTR, U32],
         "kv_offload_init": [PTR],
+        "kv_offload_renew_ids": [PTR],
         "kv_offload_plan_restore": [PTR, PTR],
         "kv_offload_plan_release": [PTR, PTR],
         "kv_offload_restore_begin": [PTR] * 5,
@@ -259,8 +261,52 @@ class Restore(unittest.TestCase):
             ],
         )
         self.assertEqual(lib.kv_offload_restore_state(engine, first), 0)
+        self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
+        self.assertEqual(slots[18], 32767)
         lib.kv_offload_restore_cancel(engine, rid)
         self.assertEqual(refs.value, 1)
+        # The owner has discarded all IDs. Another pending copy still blocks renewal.
+        pending = U32.from_buffer(engine, 0x88)
+        pending.value = 1
+        self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
+        pending.value = 0
+        self.assertEqual(lib.kv_offload_renew_ids(engine), 1)
+        self.assertEqual(slots[18::20], [0, 0])
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
+        renewed = lib.kv_offload_restore_begin(engine, request, plan, ADDR(full), ADDR(window))
+        self.assertEqual(renewed, 1 << 16)
+        lib.kv_offload_restore_cancel(engine, renewed)
+        self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
+
+    def test_restore_owner(self):
+        host = ROOT / "arch/gfx1250/engines/dsv41_flash/host/serve"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            build(folder, ROOT / "serving/kv_offload.asm")
+            exe = folder / "owner"
+            subprocess.run(
+                [
+                    "cc",
+                    "-std=c11",
+                    "-I.",
+                    "-I../plan",
+                    "-I../../e24a",
+                    "-I../../e24b",
+                    "-I../../kernels",
+                    "-I../..",
+                    "-no-pie",
+                    "-Wl,-z,noexecstack",
+                    "dsv41_offload.c",
+                    ROOT / "tests/verification/restore_owner.c",
+                    *sorted(folder.glob("*.o")),
+                    "-o",
+                    exe,
+                ],
+                cwd=host,
+                check=True,
+                timeout=30,
+            )
+            subprocess.run([exe], check=True, timeout=5)
 
     def test_cancel_and_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -318,6 +364,11 @@ class Scheduler(unittest.TestCase):
                         self.assertEqual(self.lib.kv_pool_free_count(pool), pages - req[12])
                         counts = (ct.c_uint16 * pages).from_buffer(arena, 4 * pages)
                         self.assertEqual(counts[:], [1] * req[12] + [0] * (pages - req[12]))
+        # No backing tables are needed to refuse an overflowing decode span.
+        # Leave the optional window disabled even in a faulty build.
+        req = (U32 * 32)()
+        req[2], req[7] = 3, 1024
+        sched = (U64 * 32)(ADDR(req), *map(ADDR, rows), ADDR(pools[0]), 0, 0, 1 + (pages << 32))
         for old in (2**32 - 16, NULL):
             req[6], req[13] = old, 1
             before = bytes(req)
@@ -363,6 +414,86 @@ class Scheduler(unittest.TestCase):
                 for row, seen in zip(rows, out, strict=True):
                     self.assertEqual(seen[:], row[:got] + [NULL] * (n - got))
 
+    def test_new_node_failure(self):
+        tokens = (U32 * 32)(*range(32))
+        for tier in (0, 1):
+            for depth in (0, 1):
+                pools, arenas, rows = self.pool_pair(8, 2)
+                tree, memory = (U32 * 32)(), BUFFER(4 * 132 + 8 * 16)
+                self.assertEqual(self.lib.radix_init(tree, 4, 8, memory, *pools), 0)
+                refs = [(ct.c_uint16 * 8).from_buffer(arena, 32) for arena in arenas]
+                refs[tier][depth] = 65535
+                self.assertEqual(self.lib.radix_insert(tree, tokens, 32, *rows), -1)
+                # Check the partition before any successful reuse can mask stale metadata.
+                nodes = [(U32 * 16).from_buffer(memory, i * 64) for i in range(4)]
+                stack = (U32 * 4).from_buffer(memory, 4 * 128 + 8 * 16)
+                self.assertCountEqual(stack[: tree[15]], range(depth, 4))
+                self.assertEqual((tree[16], tree[23]), (depth, depth))
+                self.assertEqual([i for i, n in enumerate(nodes) if n[14] & 1], list(range(depth)))
+                slots = [(U32 * 4).from_buffer(memory, 4 * 64 + i * 16) for i in range(8)]
+                self.assertEqual([s[3] for s in slots if s[0] or s[1]], list(range(depth)))
+                leaf = 0 if depth else NULL
+                self.assertEqual(tree[17:20], [leaf, leaf, depth])
+                self.assertEqual(tree[30:32], [leaf, leaf])
+                self.assertEqual(nodes[depth][2:5], [NULL] * 3)
+                self.assertEqual(nodes[depth][14], 0)
+                self.assertEqual(self.lib.radix_match_prefix(tree, tokens, 32, None, None, None), depth)
+                for i, r in enumerate(refs):
+                    self.assertEqual(r[:2], [2] * depth + [65535 if i == tier else 1] + [1] * (1 - depth))
+
+    def test_refill_failure(self):
+        tokens = (U32 * 16)(*range(16))
+        for tier in (0, 1):
+            pools, arenas, rows = self.pool_pair(8, 1)
+            tree, memory = BUFFER(128), BUFFER(4 * 132 + 8 * 16)
+            self.assertEqual(self.lib.radix_init(tree, 4, 8, memory, *pools), 0)
+            self.assertEqual(self.lib.radix_insert(tree, tokens, 16, None, None), 0)
+            refs = [ct.c_uint16.from_buffer(arena, 32) for arena in arenas]
+            refs[tier].value = 65535
+            before = memory.raw
+            self.assertEqual(self.lib.radix_insert(tree, tokens, 16, *rows), -1)
+            self.assertEqual(memory.raw, before)
+            self.assertEqual([r.value for r in refs], [65535 if t == tier else 1 for t in (0, 1)])
+            refs[tier].value = 1
+            self.assertEqual(self.lib.radix_insert(tree, tokens, 16, *rows), 0)
+            self.assertEqual([r.value for r in refs], [2, 2])
+
+    def test_window_unwind(self):
+        # Two resident pages followed by a host page. Refuse the second
+        # resident retain after the plan already owns a host and an HBM pin.
+        lib = self.lib
+        pools, arenas, rows = self.pool_pair(8, 2)
+        tree, memory = BUFFER(128), BUFFER(4 * 132 + 8 * 16)
+        tokens = (U32 * 49)(*range(49))
+        self.assertEqual(lib.radix_init(tree, 4, 8, memory, *pools), 0)
+        self.assertEqual(lib.radix_insert(tree, tokens, 32, *rows), 1)
+        digest = 0xCBF29CE484222325
+        for p in range(3):
+            digest = lib.radix_hash_block(digest, ADDR(tokens) + 64 * p)
+        tiers = [BUFFER(128), BUFFER(128)]
+        keep = []
+        for tier in tiers:
+            pool, arena, meta, data = BUFFER(32), BUFFER(6), BUFFER(4 * 16 + 96), U64(42)
+            keep.append((pool, arena, meta, data))
+            lib.kv_pool_init(pool, 1, arena)
+            self.assertEqual(lib.host_tier_init(tier, meta, 4, pool, ADDR(data), 8), 0)
+            self.assertEqual(lib.host_tier_put_begin(tier, digest, ADDR(tokens) + 128), 0)
+            lib.host_tier_put_end(tier, 0)
+        nodes, pids, hashes, src, pinned = [(U64 * 8)() for _ in range(5)]
+        request = (U64 * 11)(*map(ADDR, [tree, *tiers, tokens, nodes, pids, hashes]), 49, 0, ADDR(src), ADDR(pinned))
+        plan = (U32 * 10)()
+        refs = (ct.c_uint16 * 8).from_buffer(arenas[1], 32)
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 3)
+        self.assertEqual((refs[:2], plan[2], plan[9]), ([3, 3], 1, 3))
+        lib.kv_offload_plan_release(request, plan)
+        refs[1] = 65535
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 0)
+        self.assertEqual((plan[1], plan[2], plan[3], plan[5], plan[9]), (0, 0, 0, NULL, 0))
+        self.assertEqual(refs[:2], [2, 65535])
+        self.assertEqual([U32.from_buffer(t, 0x48).value for t in tiers], [1, 1])
+        lib.kv_offload_plan_release(request, plan)
+        self.assertEqual(refs[:2], [2, 65535])
+
     def test_retain_rollback(self):
         for tier in (0, 1):
             pools, arenas, rows = self.pool_pair(8, 2)
@@ -385,6 +516,7 @@ class Scheduler(unittest.TestCase):
             self.assertEqual(self.lib.sched_init(sched, cfg), 0)
             self.assertEqual(self.lib.sched_submit_req(sched, 1, tokens, 33, 4, 1), 0)
             self.assertEqual(self.lib.sched_build_batch(sched, batch), 16)
-            self.assertEqual(entries[11], 0)
+            self.assertEqual(entries[10:12], [NULL, 0])
+            self.assertEqual((full[1], swa[1]), (NULL, NULL))
             for i, r in enumerate(refs):
                 self.assertEqual(r[:2], [2, 65535 if i == tier else 2])

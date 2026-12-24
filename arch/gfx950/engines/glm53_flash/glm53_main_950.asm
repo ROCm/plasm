@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/glm53_flash/glm53_main_950.asm
 ; Zero-libc Static ELF64 1x gfx950 (CDNA4) Runner for GLM-5.3-Flash
@@ -8,6 +11,7 @@ default rel
 %include "kfd_consts.inc"
 %include "glm53_consts.inc"
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
 extern kfd_enqueue
@@ -1317,6 +1321,8 @@ _start:
     xor     r12d, r12d
 .rl:
     call    reset_states
+    test    rax, rax
+    js      kfd_batch_abort
     lea     rdi, [msg_run_hdr]
     call    print_str
     mov     edi, r12d

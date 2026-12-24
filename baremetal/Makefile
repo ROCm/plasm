@@ -249,6 +249,13 @@ $(BUILD)/BOOTX64_HOTSWAP.EFI: $(EFI_SRCS) $(HS_SRCS) $(HS_BUNDLES) $(HS_RECEIPTS
 	$(NASM) $(NASM_INC) $(HS_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DHOTSWAP_TEST -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
+$(BUILD)/BOOTX64_MANAGED.EFI: $(EFI_SRCS) $(HS_SRCS) $(HS_BUNDLES) $(HS_RECEIPTS) \
+        $(HS_DIR)/managed.asm $(HS_DIR)/managed.inc $(HS_DIR)/tests/managed_boot.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(HS_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DHOTSWAP_TEST -DHS_MANAGED_BOOT -f bin -o $@ efi/entry.asm
+
+.PHONY: managed-efi
+managed-efi: verify-hotswap-kernels $(BUILD)/BOOTX64_MANAGED.EFI
+
 verify-hotswap-kernels: $(HS_BUNDLES) $(HS_RECEIPTS)
 	@for g in $(HS_GENS); do \
 		$(KBUNDLE) check --target gfx1201 $(HS_BACKEND) --receipt $(HS_KOUT)/k_hs_gen$$g.rcpt \

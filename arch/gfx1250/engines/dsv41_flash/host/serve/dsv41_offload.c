@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 serving core <-> plasm KV offload. See dsv41_offload.h.
  */
 #define _POSIX_C_SOURCE 200809L   /* clock_gettime */
@@ -24,6 +25,7 @@ extern int32_t  host_tier_init(OflHostTier *ht, void *mem, uint32_t cap, OflKvPo
 extern uint32_t kv_offload_plan_restore(const OflPlanReq *req, OflPlan *plan);
 extern void     kv_offload_plan_release(const OflPlanReq *req, const OflPlan *plan);
 extern int32_t  kv_offload_init(OflEngine *e);
+extern int32_t  kv_offload_renew_ids(OflEngine *e);
 extern uint32_t kv_offload_demote(OflEngine *e, uint32_t need_full, uint32_t need_swa);
 extern uint32_t kv_offload_poll(OflEngine *e);
 extern int32_t  kv_offload_restore_begin(OflEngine *e, const OflPlanReq *req, const OflPlan *plan, uint32_t *full,
@@ -182,6 +184,9 @@ int dsv41_offload_tick(Dsv41Serve *s) {
         def_free(d);
         o->n_def--;
     }
+    /* Only deferred records hold restore IDs. After the last one is freed
+     * and all copies have landed, retired IDs can enter a new session. */
+    if (!o->n_def && !o->eng.ops_count) kv_offload_renew_ids(&o->eng);
     return o->n_def || o->eng.ops_count;
 }
 

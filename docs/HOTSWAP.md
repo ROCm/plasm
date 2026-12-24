@@ -21,7 +21,9 @@ CPU-kernel swap of the RFC are not part of this deliverable.
 
 The optional [managed controller](VERIFICATION.md#supervisor-interface-and-trust-boundary)
 wraps this raw interface with checked handles, batch ownership and promotion
-checks. Its control records require a trusted supervisor. See the
+checks. Its control records require a trusted supervisor. Use `supervisor.asm`
+for the managed ELF interface and `make -C baremetal managed-efi` for the
+separate golden firmware test. See the
 [device checks](VERIFICATION.md#device-checks) for the separate golden copy test.
 
 ## The contract
@@ -361,17 +363,16 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
   asked for. A ring so full of timed-out fences that not even one more fits waits for the last
   fence written. The firmware's read-pointer report is not used to grant space: it is written in
   blocks and lags, a completed fence is exact.
-- **Lost dispatches.** A group that was refused is missing from its batch, and the existing engines
-  queue a whole batch without looking at the status of each `kfd_enqueue`: they decide on the
-  `kfd_sync` that ends it. So the refusal is latched (`batch_err`, set in `kfd_ring_reclaim`, where
-  it is decided). While the latch is set, `kfd_enqueue` and `kfd_cache_flush` return -1 at once and
+- **Lost dispatches.** A refused group is missing from its batch. Standalone engines
+  with void helpers use `kfd_enqueue_checked` to attempt a drain and terminate with status 5
+  on refusal. Raw callers must check each return code. The runtime also latches refusals in
+  `batch_err` on invalid launches and failed reclamation. While the latch is set, `kfd_enqueue` and `kfd_cache_flush` return -1 at once and
   write nothing, also when the GPU has caught up and the fence that was to reclaim the ring has
   arrived: nothing is queued behind a hole. `kfd_sync` still fences and waits, so that what was
   queued is drained, and returns -1 also when its fence arrives; `kfd_dispatch` returns -1. No call
   clears the latch by itself, so such a batch cannot end in success, however often it is synced.
   Its owner ends it with `kfd_batch_reset`, which succeeds only once a fence has proved everything
-  queued to be executed. The engines never call it: they stop at the failed `kfd_sync`, as they do
-  for a fence timeout. The hot-swap backend calls it in its `sync` operation, after the failed
+  queued to be executed. The hot-swap backend calls it in its `sync` operation, after the failed
   `kfd_sync` that the core reports to the dispatch side as `HS_E_DRAIN`.
 - `kfd_drain`: `kfd_sync` for a caller that needs the queue idle and not a fence of its own. When
   the last fence arrived, nothing was written behind it, no dispatch is counted against the batch, no

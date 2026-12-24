@@ -972,11 +972,24 @@ radix_match_prefix:
     ret
 
 ; ----------------------------------------------------------------------------
+; rbp points at an unlinked node. No register is clobbered.
+radix_clear_node:
+    mov     qword [rbp + RadixNode.block_hash], 0
+    mov     qword [rbp + RadixNode.last_access_step], 0
+    mov     dword [rbp + RadixNode.flags], 0
+    mov     dword [rbp + RadixNode.parent_idx], RADIX_NULL
+    mov     dword [rbp + RadixNode.pid_full], RADIX_NULL
+    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
+    mov     dword [rbp + RadixNode.ref_cnt], 0
+    mov     dword [rbp + RadixNode.child_cnt], 0
+    ret
+
 ; i32 radix_insert(RadixTree *tree [rdi], const u32 *tokens [rsi], u32 n_tokens [edx],
 ; const u32 *full_pages [rcx], const u32 *swa_pages [r8])
 ; Inserts new 16-token suffix blocks into the RadixTree, retaining physical
 ; pages in FullKvPool & SwaKvPool, maintaining parent/child counts and LRU.
-; Returns eax = leaf_node_id (>= 0), or -1 if n_tokens < 16 or node pool full.
+; Returns the leaf index or -1 on an empty prefix, capacity or retain failure.
+; Each complete node owns its pages even if a later node cannot be inserted.
 ; ----------------------------------------------------------------------------
 radix_insert:
     xor     r9d, r9d
@@ -999,6 +1012,7 @@ radix_insert_resume:
     ; [rsp + 0x18] = n_pages (u32)
     ; [rsp + 0x1C] = new_node_idx (u32)
     ; [rsp + 0x20] = tok_ptr (u64)
+    ; [rsp + 0x28] = full page acquired for this refill, or RADIX_NULL
 
     mov     [rsp + 0x00], rcx
     mov     [rsp + 0x08], r8
@@ -1068,8 +1082,7 @@ radix_insert_resume:
     mov     rbp, rax
     shl     rbp, 6
     add     rbp, [r12 + RadixTree.nodes]    ; rbp = &nodes[node_idx]
-    mov     rax, [rsp + 0x10]
-    mov     [rbp + RadixNode.last_access_step], rax
+    mov     dword [rsp + 0x28], RADIX_NULL
 
     ; Full refill: a node without a full page takes the caller's page
     cmp     dword [rbp + RadixNode.pid_full], RADIX_NULL
@@ -1087,7 +1100,7 @@ radix_insert_resume:
     test    eax, eax
     jz      .fail
 .store_full:
-    mov     [rbp + RadixNode.pid_full], esi
+    mov     [rsp + 0x28], esi
 .full_present:
     ; Hybrid SWA refill: if node has pid_swa == RADIX_NULL and caller provides a live swa page
     mov     rdx, [rsp + 0x08]
@@ -1103,7 +1116,7 @@ radix_insert_resume:
     jz      .store_swa
     call    kv_pool_retain
     test    eax, eax
-    jz      .fail
+    jz      .undo_refill
 .store_swa:
     mov     [rbp + RadixNode.pid_swa], esi
     or      dword [rbp + RadixNode.flags], RADIX_NODE_SWA_LIVE
@@ -1117,6 +1130,14 @@ radix_insert_resume:
     call    radix_swa_lru_push_head
 
 .existing_touch:
+    ; Publish the full page only after both acquisitions succeeded.
+    mov     eax, [rsp + 0x28]
+    cmp     eax, RADIX_NULL
+    je      .touch
+    mov     [rbp + RadixNode.pid_full], eax
+.touch:
+    mov     rax, [rsp + 0x10]
+    mov     [rbp + RadixNode.last_access_step], rax
     mov     rdi, r12
     mov     esi, r14d
     call    radix_lru_touch
@@ -1126,6 +1147,16 @@ radix_insert_resume:
 
     inc     ebx
     jmp     .ins_loop
+
+.undo_refill:
+    mov     esi, [rsp + 0x28]
+    cmp     esi, RADIX_NULL
+    je      .fail
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .fail
+    call    kv_pool_release
+    jmp     .fail
 
 .alloc_new:
     ; Pop a free RadixNode index
@@ -1226,6 +1257,7 @@ radix_insert_resume:
     call    kv_pool_release
 .undo_node:
     ; Still unpublished. The free stack entry has not been overwritten.
+    call    radix_clear_node
     inc     dword [r12 + RadixTree.node_free_top]
     dec     dword [r12 + RadixTree.live_nodes]
     jmp     .fail
@@ -1661,12 +1693,7 @@ radix_evict_lru_ex:
 .free_node:
     ; 5. Save parent_idx, reset node, return to node_free_stack
     mov     ecx, [rbp + RadixNode.parent_idx]
-    mov     dword [rbp + RadixNode.flags], 0
-    mov     dword [rbp + RadixNode.parent_idx], RADIX_NULL
-    mov     dword [rbp + RadixNode.pid_full], RADIX_NULL
-    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
-    mov     dword [rbp + RadixNode.ref_cnt], 0
-    mov     dword [rbp + RadixNode.child_cnt], 0
+    call    radix_clear_node
 
     mov     eax, [r12 + RadixTree.node_free_top]
     mov     rdx, [r12 + RadixTree.node_free_stack]

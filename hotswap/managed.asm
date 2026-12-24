@@ -7,8 +7,10 @@ default rel
 %include "managed.inc"
 %ifnidn __?OUTPUT_FORMAT?__,bin
 section .text
+%ifndef HS_FLAT
 extern hs_stage, hs_commit, hs_rollback, hs_rollback_all, hs_quiesce
 extern hs_release, hs_enqueue, hs_sync
+%endif
 global hsm_init, hsm_step, hsm_faster
 %endif
 
@@ -46,6 +48,10 @@ hsm_init:
     cmp qword [rsi+HSX_STAT_STAGES],0
     jne .deny
     test rdx,rdx
+    jz .deny
+    test rcx,rcx
+    jz .deny
+    test r8,r8
     jz .deny
     mov [rdi+HsManager.ctx],rsi
     mov [rdi+HsManager.session],rdx
@@ -115,7 +121,18 @@ hsm_step:
     mov rdx,[r12+HsRequest.data]
     mov rcx,[r12+HsRequest.count]
     mov r8,[r13+HsControl.receipt]
-    mov eax,0xffffffff
+    ; Reject an impossible reviewed minimum before hs_stage allocates a
+    ; cell. The supervisor pins these bytes until validation and copy finish.
+    test rdx,rdx
+    jz .deny
+    cmp rcx,KB_CODE_OFF
+    jb .deny
+    mov r9,rdx
+    add r9,rcx
+    jc .deny
+    mov eax,[rdx+KB_LDS_BYTES]
+    cmp eax,[rdx+KB_LDS_DYN_MAX]
+    cmovb eax,[rdx+KB_LDS_DYN_MAX]
     cmp [r13+HsControl.minimum],rax
     ja .deny
     call hs_stage

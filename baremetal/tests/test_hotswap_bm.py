@@ -176,7 +176,10 @@ class BareMetalMemory:
 class BareMetalSim:
     def __init__(self, lib_path, objdump, *, honour_hdp=True, honour_gli_inv=True, honour_gl1_inv=True,
                  honour_gl2_inv=True, quiet=True, dead_after=None, ack_after=0, ack_from=None):  # fmt: skip
-        self.initial_ack = True
+        self.initial_ack_after = 0  # None withholds the first acknowledgment
+        self.initial_sleeps = 0
+        self.initial_pending = False
+        self.semaphore = []
         self.quiet = quiet
         self.dead_after, self.dead_polls = dead_after, 0  # the queue stops answering after that many dispatches
         self.dead = False  # set by a test: the consumer does not read the ring at all
@@ -222,6 +225,9 @@ class BareMetalSim:
                     self.on_hotswap_start()
             elif kind == EV_HDP:
                 self.events.append("hdp")
+                if self.initial_pending:
+                    self.semaphore.append(self.regs[0x1635])
+                    self.initial_pending = False
                 self.mem.hdp_flush()
                 self.note_queued()
                 if self.eager and not self.dead:
@@ -232,7 +238,11 @@ class BareMetalSim:
                 self.mem.tlb_requests += 1
                 self.regs[REG_INV_ACK] = 0
                 if not (arg & 1 and arg & TLB_REQ_LEVELS == TLB_REQ_LEVELS):
-                    self.regs[REG_INV_ACK] = int(self.initial_ack and arg == 1)
+                    self.semaphore.append(self.regs[0x1635])
+                    self.initial_pending = True
+                    if arg == 1:
+                        self.regs[REG_INV_ACK] = int(self.initial_ack_after == 0)
+                        self.ack_wait = self.initial_ack_after or None
                     return 0
                 self.full_requests += 1
                 if self.ack_from is not None and self.full_requests >= self.ack_from:
@@ -243,6 +253,8 @@ class BareMetalSim:
                     self.ack_wait = self.ack_after
             elif kind == EV_DELAY:
                 self.delays += 1
+                if self.initial_pending:
+                    self.initial_sleeps += 1
                 if self.revive_at is not None and self.delays >= self.revive_at:
                     self.dead, self.revive_at = False, None
                 if self.ack_wait is not None:

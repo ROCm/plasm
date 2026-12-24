@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1030/engines/qwen4/main.asm - Zero-Libc Qwen4-35B-A3B RDNA4 (/dev/kfd) Engine
 ;
@@ -24,9 +27,11 @@ default rel
 ; Most prompt + output tokens: one MTP verify step writes MTP_K + 1 positions from its base.
 %define Q4_MAX_TOTAL    (Q4_MAX_SEQ - MTP_K - 1)
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
 extern kfd_dispatch
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -3320,6 +3325,8 @@ _start:
 .srv_ids_ok:
     ; The queue may have idled since the model load: one empty barrier before the first dispatch.
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 %else
     lea rdi,[m_prompt_hdr]
     call kfd_print_str

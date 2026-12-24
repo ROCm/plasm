@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/muse_spark/serving/muse_batch_816b.asm
 ; True Continuous Batching 816B-A42B Verify + Batched DFlash2 Draft Engine
@@ -2472,7 +2475,7 @@ cb_prof_check_start:
     jb      .already
     cmp     edi, 520
     jbe     .bk3
-    ret
+    jmp     .already
 .bk4: mov ecx, 16
     jmp .chk
 .bk0: mov ecx, 1
@@ -2489,9 +2492,14 @@ cb_prof_check_start:
     mov     dword [cb_prof_active], 1
     mov     [cb_prof_M], edi
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .fault
     call    cb_prof_now_ns
     mov     [cb_prof_t0], rax
 .already:
+    xor     eax, eax
+    ret
+.fault:
     ret
 
 ; edi = slot (0..8)
@@ -2501,6 +2509,8 @@ cb_prof_mark:
     push    rbx
     mov     ebx, edi
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .fault
     call    cb_prof_now_ns
     mov     rcx, rax
     sub     rcx, [cb_prof_t0]
@@ -2513,6 +2523,10 @@ cb_prof_mark:
     mov     [r9 + rbx*8], rax
     pop     rbx
 .skip:
+    xor     eax, eax
+    ret
+.fault:
+    pop     rbx
     ret
 
 cb_prof_dump:
@@ -2561,6 +2575,8 @@ cb_prof_dump:
     jne     %%sk
     mov     edi, (%1)
     call    cb_prof_mark
+    test    rax, rax
+    js      .ret
 %%sk:
 %endif
 %endmacro
@@ -2570,9 +2586,14 @@ cb_prof_sub_start:
     cmp     dword [cb_prof_active], 0
     je      .sk
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .fault
     call    cb_prof_now_ns
     mov     [cb_prof_sub_t0], rax
 .sk:
+    xor     eax, eax
+    ret
+.fault:
     ret
 
 ; edi = sub_slot (0..7)
@@ -2582,6 +2603,8 @@ cb_prof_sub_mark:
     push    rbx
     mov     ebx, edi
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .fault
     call    cb_prof_now_ns
     mov     rcx, rax
     sub     rcx, [cb_prof_sub_t0]
@@ -2594,6 +2617,10 @@ cb_prof_sub_mark:
     mov     [r9 + rbx*8], rax
     pop     rbx
 .sk:
+    xor     eax, eax
+    ret
+.fault:
+    pop     rbx
     ret
 
 cb_prof_sub_dump:
@@ -2640,6 +2667,8 @@ cb_prof_sub_dump:
     test    ebx, ebx
     jnz     %%sk
     call    cb_prof_sub_start
+    test    rax, rax
+    js      .ret
 %%sk:
 %endif
 %endmacro
@@ -2652,6 +2681,8 @@ cb_prof_sub_dump:
     jnz     %%sk
     mov     edi, (%1)
     call    cb_prof_sub_mark
+    test    rax, rax
+    js      .ret
 %%sk:
 %endif
 %endmacro
@@ -9939,6 +9970,8 @@ muse_cb_forward_816b:
     jne     .prof_no_st
     mov     edi, [rsp + 8]
     call    cb_prof_check_start
+    test    rax, rax
+    js      .ret
 .prof_no_st:
 %endif
 
@@ -13329,6 +13362,8 @@ muse_cb_forward_816b:
     cmp     dword [cb_prof_fwd_seen], 8
     jae     .pf_no1
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .ret
     call    cb_prof_now_ns
     mov     [cb_prof_lm_t0], rax
 .pf_no1:
@@ -14576,6 +14611,8 @@ muse_cb_dflash2_step:
     cmp     dword [cb_prof_df_seen], 8
     jae     .pdf_na1
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .ret
     call    cb_prof_now_ns
     mov     [cb_prof_df_t1], rax
 .pdf_na1:
@@ -15759,6 +15796,8 @@ muse_cb_dflash2_step:
     cmp     dword [cb_prof_df_seen], 8
     jae     .pdf_na2
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .ret
     call    cb_prof_now_ns
     mov     [cb_prof_df_t2], rax
 .pdf_na2:

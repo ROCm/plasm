@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/dflash2_main.asm - End-to-End Pure-NASM Zero-Libc /dev/kfd
 ; Qwen4-35B-A3B + DFlash2 (B=8 Block Drafting) Engine on RDNA4 (gfx1201)
@@ -10,8 +13,10 @@ default rel
 %include "kfd_consts.inc"
 %include "qwen4_consts.inc"
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_sync
 extern kfd_fini
@@ -378,6 +383,8 @@ prof_mark_start:
     push r10
     push r11
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     lea rdi,[ts_p0]
     call get_time
     pop r11
@@ -404,6 +411,8 @@ prof_acc:
     push r11
     push rdi
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     lea rdi,[ts_p1]
     call get_time
     lea rdi,[ts_p0]
@@ -3338,6 +3347,8 @@ _start:
     call qwen4_embed_token
 
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     call tok_init
 
     lea rdi,[m_prompt_hdr]

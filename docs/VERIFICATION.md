@@ -29,7 +29,7 @@ Use x86-64 Linux. Install Elan and the exact release named in
 [lean-toolchain](../formal/lean-toolchain). The Lake project uses the bundled standard
 library and has no third-party packages. The proof checks use Python 3.10 or newer
 (standard library), GNU make, Git and diffutils. Replay also uses binutils,
-NASM 3.01 and LLVM 22 with the AMDGPU target. The tests link and execute
+a C11 host compiler for the DSV4.1 adapter fixture, NASM 3.01 and LLVM 22 with the AMDGPU target. The tests link and execute
 x86-64 code in a temporary directory.
 Use a writable, executable `TMPDIR`. No GPU, weights or boot image are needed.
 
@@ -192,7 +192,8 @@ Only gfx1201 has hosted Linux and firmware hot-swap backends in this suite.
 | GPU and path | Packet observation | Reservation and behavior at the space limit |
 | --- | --- | --- |
 | gfx1201 firmware PM4 | Numbered writes, wrap NOP and a 10-dword fence | M2 charges actual size plus 32 dwords. On timeout the batch stays failed until the fence arrives and the owner resets it. |
-| gfx1201 Linux PM4 | Workgroups, block size, LDS, Qwen4 copy calls | 64-dword charge, 128 reserved. A lost dispatch requires an explicit batch reset. |
+| gfx1201 Linux multi-GPU PM4 | Whole groups, block and LDS | Per-device cached limit based on a modulo read pointer. Reserve 64 words plus up to 63 for padding. A failed context refuses subsequent dispatches. |
+| gfx1201 Linux single-GPU PM4 | Workgroups, block size, LDS, Qwen4 copy calls | 64-dword charge, 128 reserved. A lost dispatch requires an explicit batch reset. |
 | gfx1250 PM4 | Whole groups and 1,024-byte LDS units | Same charge and reserve. One bounded reclaim attempt. Failed drain stays latched until reported after completion. |
 | gfx1151 and gfx1100 PM4 | Whole groups and LDS with lazy queue setup bypassed | Same charge, reserve and bounded reclaim as gfx1250, including the diagnostic writer. |
 | gfx1030 PM4 | Whole groups and LDS | Same charge, reserve and bounded reclaim as gfx1250. |
@@ -211,13 +212,23 @@ ring end. A completed engine fence separately certifies the position before
 its packet. The test checks both read positions before the next append.
 Other reclaim and retry schedules remain possible.
 
-[The PM4 probe](../tests/verification/pm4.asm) requires all five Linux writers
+[The PM4 probe](../tests/verification/pm4.asm) requires all five single-GPU Linux writers
 to refuse zero, fractional or malformed groups and out-of-range LDS before
 padding or updating the register cache. The block must be a multiple of 32
 through 1,024. The packet uses the larger of fixed and requested LDS. On gfx1250
 the samples 1,024, 65,024, 65,536 and 262,144 bytes must give 1, 64, 64 and
 256 units. The AQL packet uses bytes. The gfx1250 PM4 encoding still needs
 a device check.
+
+The [sixth writer](../tests/verification/pm4_mgpu.asm) uses a 131,072-word
+ring per gfx1201 device. A refresh recovers unread words by modular
+subtraction. This needs an accurate consumer position and strictly less than
+one lap outstanding. The cached grant allows at most capacity minus 128
+unread words. A separate bound protects the 64-bit counter even when the
+limit saturates. `Ring.cached_pm4_room` proves that the worst-case charge
+permits placement under those bounds. The probe compares the grant, wrap
+padding, counter exhaustion, packet fields and refusal latch. It observes a
+full ring at refresh without waiting for hardware or testing the real deadline.
 
 For a 1,024-dword ring with no padding, 831 unread words allow a dispatch,
 832 require reclamation and a fence still fits. Replay checks padding, the
@@ -228,7 +239,15 @@ A repeated sync observes the outstanding fence. A late completion advances the
 floor and reports the failed batch before allowing the next one. The probe
 shortens the wait in a disposable source copy. The gfx1201 simulator separately
 exercises late fences, wrap, forced reclamation and the explicit owner reset.
-Callers must check the result before consuming output.
+Standalone PM4 engine modules that use void enqueue helpers select
+`kfd_enqueue_checked`. On refusal it attempts a drain and exits the process
+with code 5. The host draft bridge checks both enqueues and drains before
+returning an error. The raw queue interface remains available to supervisors.
+The probe exercises the checked entry and the profiler's thread count. A
+source check covers direct sync and dispatch sites in assembly engine and
+benchmark files. The test checks local control flow only. It does not prove
+that every caller handles every indirect or propagated failure correctly.
+In particular, a process exit is a failure report, with no recovery guarantee.
 
 [The AQL probe](../tests/verification/aql.asm) checks a packet at wrap, including
 grid, block, descriptor, argument pointer and LDS. The Wave64 caller supplies
@@ -238,7 +257,8 @@ At the headroom limit the runtime publishes the prefix, then waits up to
 answers the instantaneous room question. A test hook checks the packet, producer,
 published position, doorbell and original spin bound. It advances the consumer
 or shortens the wait to two pauses. On gfx1250 it also checks the cached index
-and sticky failure. On Wave64 a lost enqueue calls `exit_group(5)` because the
+and sticky failure. A timed-out gfx1250 signal retires the queue, as do
+invalid positions and recording beyond the indirect buffer. On Wave64 a lost enqueue calls `exit_group(5)` because the
 void API allows callers to poll for output before sync. A failed sync returns
 −1 and retires the queue to prevent signal reuse. Use a fresh queue after
 failure. The hosted tests do not force a real GPU hang.
@@ -246,7 +266,10 @@ failure. The hosted tests do not force a real GPU hang.
 ### Device checks
 
 The checks below require exclusive access to suitable hardware. The normal
-formal target never opens a device. The Linux gfx1201 smoke test and live
+formal target never opens a device. Keep results with their tested binary
+digests. The following R9700, gfx1151 and gfx90a observations were made on
+the earlier coverage candidate `a4c19e8c`. Changes to the host binaries
+require fresh device runs for qualification. The Linux gfx1201 smoke test and live
 replacement test exercised an R9700 with GPU read/execute code in GTT and
 CPU-visible VRAM. Both placements passed 277 checks each, including a 200-swap
 loop. A separate managed batch test runs the real Qwen4 golden copy, verifies
@@ -261,7 +284,8 @@ arch/gfx1201/tests/hotswap/build/managed_copy
 
 Linux gfx1151 passed its P1 test including 20,000 dependent dispatches and
 the address check near 4 GiB. The gfx950, gfx942 and gfx90a smoke tests each
-checked a barrier, 16,384 lanes and 200 queued dispatches. These are observations
+checked a barrier, 16,384 lanes and 200 queued dispatches. The revised gfx950
+and gfx942 binaries passed the same smoke cases. These are observations
 on selected devices. No gfx1250, gfx1100, gfx1030 or physical firmware run is
 claimed here. The replacement kernels deliberately produce different outputs.
 No replacement speedup, model-level numerical parity, general cache visibility,
@@ -282,7 +306,10 @@ fault containment or production publication authority follows from these runs.
 thunk and the retry loops from both entry sources. Controlled services vary
 the map key, map size, failures and success through the fourth attempt.
 The hosted M2 path stops before the smoke and engine dispatches when the initial
-GPUVM invalidation never completes. Existing protection tests also delay and
+GPUVM invalidation never completes. Initial setup and later protection changes
+share a 2,000-poll spin followed by up to 100 one-millisecond delays and
+polls. The host checks immediate, last-poll and missing acknowledgments and
+semaphore release. Timing on a real device remains unknown. Tests also delay and
 withhold later acknowledgments. This checks particular boot transitions.
 The model's version numbers still abstract the hardware protocol.
 
@@ -308,7 +335,16 @@ allocation.
 tries another free slot or refuses before taking ownership. The tests exhaust a
 slot, check fallback and replay delayed ownership using `lease`. Lean proves
 the signed ID range, field recovery and non-reissue on later admissions to a
-slot. Reinitialization starts a new session. Discard all prior IDs first.
+slot. Starting a new session permits ID reuse. Discard all prior IDs first.
+
+The [DSV4.1 host adapter](../arch/gfx1250/engines/dsv41_flash/host/serve/dsv41_offload.c)
+holds IDs only in its deferred records. Its serialized tick asks
+`kv_offload_renew_ids` to renew exhausted generations after the last record
+and copy are gone. Assembly checks that slot zero has retired, the copy
+queue is empty and every slot is free. The owner fixture tests all 64 slots.
+At continuous load, 64 × 32,767 admissions without such an idle point still
+force fallback to recomputation until renewal. Other owners must implement
+the same lifetime rule. The check cannot find IDs saved outside the owner.
 
 **Page references.** [paged_kv.asm](../serving/paged_kv.asm) returns 1 on retain
 and 0 for an invalid, free or saturated page. Tests include the final legal
@@ -317,6 +353,13 @@ scheduler hit falls back to cold prefill. The radix and restore paths must
 publish only references they have acquired. The lease proof relates successful
 retention followed by restore finish to a surviving reference. Clients still
 must release only references they own.
+
+`Pages.pair_rollback` proves that a failed two-pool retain leaves both model
+pools unchanged after compensation. A new radix node is cleared before it is
+returned to the free stack. A refill delays publishing a newly held full
+page until the sliding-window retain succeeds. Tests inspect free slots,
+live flags, hash reachability and both pools after failures. This guarantee
+is per node. Earlier completed prefix nodes can survive a later refusal.
 
 ## From an engine call to a batch
 
@@ -435,7 +478,9 @@ Do not mix raw calls or another manager with this session.
 
 * Save the cell and serial from stage. Use both and the session for release
   or promotion. The supervisor supplies the receipt and reviewed resource
-  minimum. Golden images must already be safe at their static minimum.
+  minimum. A minimum above both the fixed size and the permitted dynamic
+  maximum is refused before staging. Golden images must already be safe
+  at their static minimum.
 * Begin writes batch and publication sequence. Carry both with session and owner
   on every enqueue, close and finish. Use `HM_COPY` for checked copies. Generic
   enqueue relies on its engine to validate the operation-specific inputs.
@@ -458,9 +503,22 @@ resource minima, time and revocation. The controller does not make a writable
 control record trustworthy. Negative tests change the permit and report fields,
 try stale handles and replay old evidence. Both hosted gfx1201 backends exercise
 managed golden dispatch, promotion with synthetic reports, dispatch, rollback
-and return to golden. These are test integrations. The normal engines and
-boot images still use their existing paths. A protected evaluator, mandatory
-adoption and end-to-end recovery remain open.
+and return to golden. These are test integrations.
+
+The Linux managed copy target links [supervisor.asm](../hotswap/supervisor.asm).
+Only initialization, golden installation, seal and the three managed symbols
+are exported. A negative link test tries raw publication and dispatch. The
+boundary prevents accidental links. It cannot protect writable memory,
+prevent a separate raw build or authenticate a caller.
+
+`make -C baremetal managed-efi` builds `BOOTX64_MANAGED.EFI`. After the
+initial seal its test driver uses the controller to stage generation 1,
+refuse promotion without evidence, release the handle and submit two golden
+dispatches in a batch. The host runs this path through M2 and checks output
+and packets. The raw replacement stress test has its own EFI image. The
+ordinary inference engines do not provide a production managed replacement
+service. Physical boot, protected evaluation, mandatory adoption and
+checkpoint recovery remain open.
 
 The [existing interface](HOTSWAP.md) admits individual calls and permits
 publication between them. The raw mock accepts generation 3's default 512 bytes

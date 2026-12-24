@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/ergo_main.asm
 ; Zero-libc 4x gfx1250 SPX TP4/EP4 Zero-Host-Sync Runner for Amazon Ergo (1.1T MXFP4)
@@ -15,6 +18,7 @@ default rel
 %include "kfd_consts.inc"
 %include "ergo_consts.inc"
 
+extern kfd_mgpu_batch_abort
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
@@ -403,6 +407,8 @@ init_gpu_tables:
     cmp     ebx, ERGO_TP_SIZE
     jl      .ib_lp
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
     mov     dword [g_lamp_slot_8k], 0
     mov     dword [g_lamp_slot_16k], 0
 
@@ -456,6 +462,8 @@ init_gpu_tables:
     cmp     ebx, ERGO_TP_SIZE
     jl      .gpu_lp
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
     inc     r12d
     cmp     r12d, ERGO_N_LAYER
     jl      .lay_lp
@@ -1294,6 +1302,8 @@ ergo_step:
 
     ; THE ONLY HOST SYNC IN THE ENTIRE 64-LAYER FORWARD PASS!
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
 
     ; Host 4-GPU global argmax
     mov     edi, 0

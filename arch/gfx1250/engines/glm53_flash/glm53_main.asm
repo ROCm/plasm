@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/glm53_flash/glm53_main.asm
 ; Zero-libc Static ELF64 2x gfx1250 DPX EP2 Runner for GLM-5.3-Flash
@@ -18,6 +21,7 @@ default rel
 %include "kfd_consts.inc"
 %include "glm53_consts.inc"
 
+extern kfd_mgpu_batch_abort
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
@@ -1757,6 +1761,8 @@ _start:
     xor     r12d, r12d                              ; run = 0..g_repeat-1
 .rep_lp:
     call    reset_states
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
 
     lea     rdi, [msg_run_hdr]
     call    print_str

@@ -133,11 +133,11 @@ $(BUILD)/copy.kbn $(BUILD)/copy.rcpt &: $(BUILD)/copy.bin $(ROOT)/toolchain/veri
 	$(KBUNDLE) pack --target gfx1201 $(BACKEND) --blob $< --golden --slot 0 --contract 2 --wg-size 256 --grid-shr 2 \
 		-o $(BUILD)/copy.kbn --receipt $(BUILD)/copy.rcpt
 
-$(BUILD)/managed.o: $(ROOT)/hotswap/managed.asm $(ROOT)/hotswap/managed.inc $(HOST_INC) | $(BUILD)
+$(BUILD)/supervisor.o: $(ROOT)/hotswap/supervisor.asm $(ROOT)/hotswap/hotswap_core.asm $(ROOT)/hotswap/managed.asm $(ROOT)/hotswap/managed.inc $(HOST_INC) | $(BUILD)
 	$(NASM) $(NASM_INC) $(NASM_FLAGS) -w-unknown-warning $< -o $@
 
 $(BUILD)/managed_copy.o: managed_copy.asm $(ROOT)/hotswap/managed.inc $(HOST_INC) $(BUILD)/copy.kbn $(BUILD)/copy.rcpt
 	$(NASM) $(NASM_INC) $(NASM_FLAGS) -w-unknown-warning $< -o $@
 
-$(BUILD)/managed_copy: $(BUILD)/managed_copy.o $(BUILD)/managed.o $(filter-out $(BUILD)/kfd_hotswap_test.o,$(OBJS))
+$(BUILD)/managed_copy: $(BUILD)/managed_copy.o $(BUILD)/supervisor.o $(BUILD)/kfd.o $(BUILD)/kfd_hotswap.o
 	$(LD) -static -nostdlib -z noexecstack -o $@ $^

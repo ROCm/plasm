@@ -169,6 +169,7 @@ endstruc
 section .text
 
 global kv_offload_init
+global kv_offload_renew_ids
 global kv_offload_demote
 global kv_offload_poll
 global kv_offload_restore_begin
@@ -177,6 +178,35 @@ global kv_offload_restore_finish
 global kv_offload_restore_cancel
 
 ; ----------------------------------------------------------------------------
+; Start a new ID session only after the sole owner has discarded every ID.
+; Keep copy state and counters intact. Allocation visits slot zero first.
+; Returns 1 on renewal, 0 if not needed or still busy.
+kv_offload_renew_ids:
+    xor     eax, eax
+    cmp     dword [rdi + OffloadEngine.ops_count], 0
+    jne     .ret
+    mov     ecx, [rdi + OffloadEngine.rs_cap]
+    test    ecx, ecx
+    jz      .ret
+    mov     rdx, [rdi + OffloadEngine.restores]
+    cmp     dword [rdx + RestoreRec.gen], RID_GEN_MAX
+    jne     .ret
+.check:
+    cmp     dword [rdx + RestoreRec.state], RS_FREE
+    jne     .ret
+    add     rdx, RestoreRec_size
+    dec     ecx
+    jnz     .check
+    mov     ecx, [rdi + OffloadEngine.rs_cap]
+.clear:
+    sub     rdx, RestoreRec_size
+    mov     dword [rdx + RestoreRec.gen], 0
+    dec     ecx
+    jnz     .clear
+    inc     eax
+.ret:
+    ret
+
 ; i32 kv_offload_init(OffloadEngine *eng [rdi]) -> 0, or -1 on a bad field
 ; ----------------------------------------------------------------------------
 kv_offload_init:
@@ -1095,7 +1125,8 @@ ofl_rid_rec:
 ; i32 kv_offload_restore_finish(eng [rdi], u32 rid [esi])
 ; READY restores only: radix_insert of tokens [0, 16k) with the restored
 ; pages, then every restore reference is dropped. Returns the leaf node,
-; -1 if nothing was inserted (k = 0 or insert failed), -2 if not READY.
+; -1 without a complete leaf, -2 if not READY. Earlier complete nodes can
+; remain cached on -1. Their references are separate from the restore's.
 ; ----------------------------------------------------------------------------
 kv_offload_restore_finish:
     push    rbx

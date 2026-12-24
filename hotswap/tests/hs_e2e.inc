@@ -704,6 +704,10 @@ ht_run:
     call hs_seal
     test rax,rax
     jnz .fatal
+%ifdef HS_MANAGED_BOOT
+    call ht_managed_boot
+    jmp .out
+%endif
     HT_CHECK ht_l_g0, HT_SLOT, 0
     HT_CHECK ht_l_g0_mid, HT_SLOT_MID, 0
     HT_CHECK ht_l_g0_top, HT_SLOT_TOP, 0

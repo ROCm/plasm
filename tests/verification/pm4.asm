@@ -46,7 +46,8 @@ probe_packet:
     jne .bad
     ret
 .bad:
-    ud2
+    mov eax,-1
+    ret
 
 %ifdef KFD_RING_CHUNK
 ; probe_take(floor, written, fence, ring) returns the first usable position or -1.
@@ -89,6 +90,8 @@ _start:
     mov ecx,PROBE_BLOCK
     mov r8d,PROBE_LDS
     call probe_packet
+    cmp rax,64
+    ja .invalid
     lea rdx,[rax*4]
     lea rsi,[probe_ring]
     mov edi,1
@@ -97,6 +100,8 @@ _start:
     xor edi,edi
     mov eax,60
     syscall
+.invalid:
+    ud2
 %endif
 
 %ifdef PROBE_RECLAIM
@@ -241,6 +246,152 @@ _start:
     lea rsi,[input]
     mov edx,8
     syscall
+    xor edi,edi
+    mov eax,60
+    syscall
+.bad:
+    ud2
+%endif
+
+%ifdef PROBE_REFUSAL
+section .bss
+packet: resd 64
+storage: resd KFD_RING_DWORDS
+section .text
+global _start
+_start:
+%ifmacro KFD_ENSURE_QUEUE 0
+    mov dword [q_state],2
+%endif
+    lea rax,[storage]
+    mov [va_ring],rax
+%ifdef PROBE_ENGINE
+    lea rax,[packet+64]
+    mov [va_sig],rax
+    mov qword [rax],1
+    lea rax,[packet+128]
+    mov [va_ptrs],rax
+    mov [doorbell_ptr],rax
+    lea rdi,[packet]
+    xor esi,esi
+    mov edx,PROBE_ENGINE
+    mov ecx,256
+    xor r8d,r8d
+    xor r9d,r9d
+    call kfd_enqueue_checked
+    xor edi,edi
+    mov eax,60
+    syscall
+%endif
+    lea rdi,[packet]
+    xor esi,esi
+    mov edx,257
+    mov ecx,256
+    xor r8d,r8d
+    xor r9d,r9d
+%ifdef PROBE_PGM
+    mov dword [packet+KFD_PGM_LDS],65537
+    mov edx,256
+    call kfd_enqueue_pgm
+%else
+    call kfd_enqueue
+%endif
+    cmp rax,-1
+    jne .bad
+    cmp dword [batch_err],1
+    jne .bad
+    ; There is room, but a lost dispatch poisons subsequent submissions.
+    lea rdi,[packet]
+    xor esi,esi
+    mov edx,256
+    mov ecx,256
+    xor r8d,r8d
+    xor r9d,r9d
+    call kfd_enqueue
+    cmp rax,-1
+    jne .bad
+    cmp qword [wptr_val],0
+    jne .bad
+%ifmacro KFD_ENSURE_QUEUE 0
+%macro CHECK_RAW 3
+    lea rdi,[packet]
+    mov esi,%1
+    call kfd_emit_raw
+    cmp rax,%2
+    jne .bad
+    cmp qword [wptr_val],%3
+    jne .bad
+%endmacro
+    CHECK_RAW 1,-1,0
+    mov dword [batch_err],0
+    CHECK_RAW 0,-1,0
+    mov dword [batch_err],0
+    CHECK_RAW 61,-1,0
+    mov dword [batch_err],0
+    mov dword [packet],0x1234
+    mov dword [packet+59*4],0x5678
+    CHECK_RAW 1,0,1
+    cmp dword [storage],0x1234
+    jne .bad
+    mov qword [ring_floor],1023
+    mov qword [wptr_val],1023
+    CHECK_RAW 60,0,1084
+    cmp dword [storage+1023*4],0xffff1000
+    jne .bad
+    cmp dword [storage+59*4],0x5678
+    jne .bad
+%endif
+%ifdef PROBE_PGM
+    mov dword [batch_err],0
+    lea rdi,[packet]
+    lea rax,[packet+64]
+    mov [kprof_ts],rax
+    xor esi,esi
+    mov edx,18432
+    mov ecx,256
+    xor r8d,r8d
+    xor r9d,r9d
+    call kfd_enqueue
+    test rax,rax
+    jnz .bad
+    cmp dword [kprof_rec+8],18432
+    jne .bad
+    cmp dword [kprof_rec+12],256
+    jne .bad
+    mov qword [kprof_ts],0
+%endif
+    ; A fence must not consume unread words. gfx1201 reuses an
+    ; outstanding fence, the other runtimes refuse the reservation.
+    mov dword [batch_err],0
+    mov qword [ring_floor],0
+    mov qword [wptr_val],960
+    lea rax,[packet]
+    mov [va_ptrs],rax
+    mov [doorbell_ptr],rax
+    mov [va_sig],rax
+    mov qword [packet],1
+%ifdef PROBE_PGM
+    mov qword [fence_seq],1
+    mov qword [fence_wptr],960
+    lea rax,[packet+8]
+    mov [va_ptrs],rax
+    mov [doorbell_ptr],rax
+    call kfd_sync
+    test rax,rax
+    jne .bad
+    cmp qword [ring_floor],960
+    jne .bad
+    cmp qword [fence_seq],1
+%else
+    lea rbx,[storage+960*4]
+    call kfd_sync
+    cmp rax,-1
+    jne .bad
+    cmp qword [fence_seq],0
+%endif
+    jne .bad
+    cmp qword [wptr_val],960
+    jne .bad
     xor edi,edi
     mov eax,60
     syscall

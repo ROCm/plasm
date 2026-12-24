@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/bench/dispatch_bench.asm - AQL dispatch-overhead benchmark
 ; For each (header, kernel, grid) in cfg: 200 warm-up dispatches + sync, then
@@ -7,6 +10,7 @@
 bits 64
 default rel
 %include "kfd_consts.inc"
+extern kfd_batch_abort
 extern kfd_init, kfd_alloc, kfd_enqueue, kfd_sync, kfd_fini, kfd_print_str, kfd_print_hex64
 global _start
 
@@ -83,6 +87,8 @@ run_n:
     dec ebx
     jnz .lp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     pop r14
     pop r13
     pop r12

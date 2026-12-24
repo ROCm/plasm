@@ -109,6 +109,8 @@
 %define M2_RING_QUEUE_SIZE_LOG2     15          ; log2(65536) - 1 = 15
 %define M2_RING_RESERVE             32          ; dwords every append leaves free for the fence that reclaims the
                                                 ; ring (its padding to the ring end, at most 9, and its 10 dwords)
+%define M2_TLB_SPIN                 2000
+%define M2_TLB_WAIT_MS              100
 %define M2_RING_SPIN                20000       ; polls of that fence before sleeping
 %define M2_RING_WAIT_MS             15000       ; then one-millisecond sleeps: how long a full ring waits for its fence
 %define M2_DOORBELL_IDX             0x006       ; DOORBELL_MEC_RING_START
@@ -1085,6 +1087,37 @@ amd_m2_activate_hqd:
     ret
 
 ; ----------------------------------------------------------------------------
+; Both initial setup and permission changes hold the semaphore until the
+; acknowledge arrives or the final delayed poll fails. Return zero on timeout.
+amd_m2_wait_tlb:
+    push rbx
+    mov ebx,M2_TLB_SPIN
+.spin:
+    mov edi,REG_GCVM_INV_ENG0_ACK
+    call amd_gc0_r
+    test eax,1
+    jnz .release
+    dec ebx
+    jnz .spin
+    mov ebx,M2_TLB_WAIT_MS
+.sleep:
+    mov edi,1
+    call amd_delay_ms
+    mov edi,REG_GCVM_INV_ENG0_ACK
+    call amd_gc0_r
+    test eax,1
+    jnz .release
+    dec ebx
+    jnz .sleep
+.release:
+    mov edi,REG_GCVM_INV_ENG0_SEM
+    xor esi,esi
+    call amd_gc0_w
+    call amd_hdp_flush
+    mov eax,ebx
+    pop rbx
+    ret
+
 ; amd_m2_setup_compute_gpuvm() - 4-Level GFXHUB GPUVM with 2 GiB VRAM Huge Pages
 ;   - VA 0x2000_0000_0000..+0x2FFF: 4 KiB leaves for k_smoke (PTB[0..2])
 ;   - VA 0x2000_0200_0000..0x2000_7FFF_FFFF: 1,008 x 2 MiB VRAM huge pages
@@ -1306,21 +1339,7 @@ amd_m2_setup_compute_gpuvm:
     mov edi,REG_GCVM_INV_ENG0_REQ
     mov esi,1
     call amd_gc0_w
-    mov ebx,100
-.tlb_ack:
-    mov edi,REG_GCVM_INV_ENG0_ACK
-    call amd_gc0_r
-    test eax,1
-    jnz .tlb_done
-    dec ebx
-    jnz .tlb_ack
-.tlb_done:
-    ; ebx is zero only on exhaustion, including the last unsuccessful poll.
-    mov edi,REG_GCVM_INV_ENG0_SEM
-    xor esi,esi
-    call amd_gc0_w
-    call amd_hdp_flush
-    mov eax,ebx
+    call amd_m2_wait_tlb
 
     pop r12
     pop rcx

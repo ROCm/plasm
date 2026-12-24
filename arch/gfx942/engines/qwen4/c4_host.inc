@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; c4_host.inc - C4 build (make FP8=1 MULTI_PROMPT=1 C4=1): c = 4 decode on the
 ; c = 1 FP8 MTP GPU loop, replication stage. Sequence s has a full c = 1 state
@@ -441,6 +444,8 @@ c4_resume:
     cmp r12d,C4_N
     jb .s_lp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     mov ebp,[c4_N]
     sub r14d,ebp                ; host positions r14 + N + ...
     mov rax,[c4_base]
@@ -636,10 +641,14 @@ c4_acc_enq:
 c4_drain:
     mov [c4_N],ebp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     call c4_step_tabs
     call c4_acc_ka
     call c4_acc_enq
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     call c4_poll
     xor r12d,r12d
 .p_lp:
@@ -674,6 +683,8 @@ c4_finish:
     mov edi,2
     call kfd_prof_mark          ; PLASM_PROF: decode end
     call kfd_sync               ; drain the speculative next step
+    test rax,rax
+    js kfd_batch_abort
     mov byte [c4_on],0
     mov byte [g_pt_on],0
     mov byte [c4_live],0

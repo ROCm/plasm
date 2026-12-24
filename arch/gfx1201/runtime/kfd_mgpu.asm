@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; gfx1201 multi-GPU direct PM4 driver. One host producer, one queue per GPU.
 ; SysV x86-64: rdi, rsi, rdx, rcx, r8, r9 -> rax; preserves rbx, rbp, r12-r15.
@@ -1273,6 +1276,9 @@ reserve_ring:
     cmp dword [rbp+GpuCtx.failed],0
     jne .fail
     mov r10,[rbp+GpuCtx.wptr]
+    ; Even with a cached limit, keep room for 63 pad words and a full group.
+    cmp r10,-(2*RESERVE_DWORDS)
+    ja .exhausted
     cmp r10,[rbp+GpuCtx.limit]
     jbe .ready
     call refresh_limit
@@ -1296,6 +1302,8 @@ reserve_ring:
     lea rbx,[rbx+rax*4]
     clc
     ret
+.exhausted:
+    mov dword [rbp+GpuCtx.failed],1
 .fail:
     stc
     ret
@@ -1309,6 +1317,10 @@ refresh_limit:
     sub r11d,eax
     jc .full
     add r11,r10
+    jnc .cache
+    mov r11,-1                     ; the counter bound now dominates
+    clc
+.cache:
     mov [rbp+GpuCtx.limit],r11
 .full:
     ret
@@ -1385,8 +1397,15 @@ enqueue:
     mov r12,rdx
     test rsi,rsi
     jz .bad_dispatch
-    test r8d,r8d
-    jz .bad_dispatch
+    lea eax,[r8-1]
+    cmp eax,1023
+    ja .bad_dispatch
+    test r8d,31
+    jnz .bad_dispatch
+    cmp r9d,65536
+    ja .bad_dispatch
+    cmp dword [rsi],65536
+    ja .bad_dispatch
     test ecx,ecx
     jz .bad_dispatch
     mov eax,ecx

@@ -28,7 +28,7 @@ jobs:
       - name: Install CPU build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends binutils ca-certificates diffutils elan git libc6-dev llvm-22 make nasm python3
+          apt-get install -y --no-install-recommends binutils ca-certificates diffutils elan gcc git libc6-dev llvm-22 make nasm python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

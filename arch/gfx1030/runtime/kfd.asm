@@ -1406,3 +1406,23 @@ kfd_fini:
     mov eax,SYS_close
     syscall
     ret
+
+; Standalone engines have void enqueue helpers, including tail calls.
+; On refusal attempt one drain, then terminate before any result can be used.
+; Supervisors use kfd_enqueue directly and handle its status themselves.
+section .text
+global kfd_enqueue_checked, kfd_batch_abort
+kfd_enqueue_checked:
+    sub rsp,8
+    call kfd_enqueue
+    test rax,rax
+    js .lost
+    add rsp,8
+    ret
+.lost:
+    call kfd_sync
+kfd_batch_abort:
+    mov edi,5
+    mov eax,231                 ; exit_group
+    syscall
+    ud2

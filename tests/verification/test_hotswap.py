@@ -196,6 +196,7 @@ class HotSwap(unittest.TestCase):
         else:
             status = {
                 -2: "denied",
+                -4: "denied",
                 -23: "waiting" if op == "finish" else "denied" if op == "recover" else "drain",
                 -24: "icache",
                 -25: "rebind",
@@ -217,8 +218,74 @@ class HotSwap(unittest.TestCase):
             "".join(states[fx.cell_state(i)] for i in range(4)),
         )
 
+    def test_controller_admission(self):
+        for session, config, policy in [(0, 2, 3), (1, 0, 3), (1, 2, 0)]:
+            fx, manager = self.controller()
+            before = bytes(manager)
+            self.assertEqual(self.lib.hsm_init(manager, fx.ctx_p, session, config, policy), -2)
+            self.assertEqual(bytes(manager), before)
+        for name, value in [("HSX_RULESET", 0), ("HSX_EPOCH_SEQ", 2), ("HSX_STAT_STAGES", 1)]:
+            fx, manager = self.controller()
+            ct.c_uint64.from_address(fx.ctx_p + self.lib.L[name]).value = value
+            self.assertEqual(self.lib.hsm_init(manager, fx.ctx_p, 1, 2, 3), -2, name)
+        fx, manager = self.controller()
+        gate = ct.c_uint32.from_buffer(manager, 56)
+        gate.value = 1
+        before = bytes(manager)
+        self.assertEqual(self.lib.hsm_step(manager, (ct.c_uint64 * 11)(1, 1), None), -27)
+        self.assertEqual(bytes(manager), before)
+        for gen, maximum in ((1, 256), (3, 8192)):
+            fx, manager = self.controller()
+            image, receipt = self.images[gen]
+            req = (ct.c_uint64 * 11)(5, 1, 0, 0, 0, 0, 0, 0, fx.buf(image), len(image))
+            ctl = (ct.c_uint64 * 74)(fx.buf(receipt), maximum)
+            fx.reset_mock()
+            for size, minimum in [(len(image), 2**32), (len(image), maximum + 1), (128, 0)]:
+                req[9], ctl[1] = size, minimum
+                self.assertEqual(self.lib.hsm_step(manager, req, ctl), -2)
+                self.assertEqual(fx.q(self.lib.L["HSX_STAT_STAGES"]), 0)
+                self.assertEqual(fx.log(), [])
+            req[9], ctl[1] = len(image), maximum
+            self.assertEqual(self.lib.hsm_step(manager, req, ctl), 0)
+            self.assertEqual(req[7], 1)
+
+    def test_manager_ranges(self):
+        # Reject before narrowing a slot or dereferencing a cell. Include
+        # in-range empty records to distinguish the checks from the bounds.
+        for cell in (0, 4, 2**32):
+            fx, manager = self.controller()
+            req = (ct.c_uint64 * 11)(6, 1, 0, 0, 0, 0, cell, 0)
+            self.assertEqual(self.lib.hsm_step(manager, req, None), -2)
+        for slot in (2, 2**32):
+            fx, manager = self.controller()
+            self.assertEqual(self.lib.hsm_step(manager, (ct.c_uint64 * 11)(8, 1, 0, 0, 0, slot), None), -2)
+        for bad in ("slot", "entry", "sequence", "count", "lds"):
+            fx, manager = self.controller()
+            self.call_managed(fx, manager, "begin 7", {})
+            req = (ct.c_uint64 * 11)(2, 1, 7, 1, 1, 0, 0, 0, 0x1234000, 1024)
+            if bad == "slot":
+                # The allocated table is larger than nslots. Poison the first
+                # unused record so only the logical bound prevents a drain.
+                req[5] = 2
+                base = fx.entry(0)["ptr"]
+                size = self.lib.L["HSE_BYTES"]
+                ct.memmove(base + 2 * size, base, size)
+            elif bad == "entry":
+                ct.c_uint64.from_address(fx.entry(0)["ptr"]).value = 0
+            elif bad == "sequence":
+                ct.c_uint64.from_buffer(manager, 48).value += 1
+            else:
+                req[{"count": 9, "lds": 10}[bad]] += 2**32
+            fx.reset_mock()
+            self.assertEqual(self.lib.hsm_step(manager, req, None), -2 if bad == "sequence" else -30, bad)
+            self.assertEqual(fx.log(), [], bad)
+
     def test_managed_assembly(self):
         for history in [
+            "begin 7 | close 7 1 1 | finish 7 1 1 1 | begin 7 | enqueue 7 1 1 0 256 0 1 | enqueue 7 2 2 0 256 0 1 | close 7 2 1 | enqueue 7 2 1 0 256 0 1 | finish 7 2 1 1",
+            "begin 7 | enqueue 7 1 1 0 256 0 1 | enqueue 7 1 1 0 256 0 0 | close 7 1 1 | finish 7 1 1 1",
+            "recover 1 1 | stage 0 0 1 ok | begin 7 | enqueue 7 1 1 0 256 0 1 | close 7 1 1 | finish 7 1 1 1 | promote 0 1 1 ok | promote 0 1 2 ok | begin 7 | enqueue 7 2 2 0 128 0 1",
+            "stage 0 0 1 ok | stage 1 0 1 ok | stage 2 0 1 ok | stage 3 0 1 ok | stage 0 0 1 ok",
             "stage 0 0 1 ok | stage 1 1 2 ok | promote 0 1 1 ok | begin 7 | enqueue 7 1 2 0 1028 0 1 | promote 1 2 2 ok | enqueue 7 1 2 1 1024 0 1 | close 7 1 2 | finish 7 1 2 0 | finish 7 1 2 1 | promote 1 2 2 ok | rollback 0 ok | release 0 1",
             "begin 8 | enqueue 9 1 1 0 256 0 1 | enqueue 8 1 1 0 256 0 0 | enqueue 8 1 1 0 256 0 1 | close 8 1 1 | finish 8 1 1 1 | begin 8 | enqueue 8 2 1 0 256 0 1 | finish 8 2 1 1 | close 8 2 1 | finish 8 2 1 1",
             "stage 0 0 3 ok | promote 0 1 1 ok | begin 7 | enqueue 7 1 2 0 1028 0 1 | close 7 1 2 | finish 7 1 2 1 | begin 7 | enqueue 7 2 2 0 1028 8192 1 | emergency timeout | finish 7 2 2 1 | begin 7 | recover 0 1 | recover 1 0 | recover 1 1 | release 0 1",
@@ -558,7 +625,24 @@ class HotSwap(unittest.TestCase):
     def managed_copies(self, images):
         # Mock GPU addresses allow exercising the inclusive last byte of a span.
         valid = [1028, 1028, 0, 4112, 8192, 4112, 1, 1, 1]
-        cases = [valid, [73728, 73728, 4096, 294912, 2**32, 294912, 1, 1, 1]]
+        cases = [
+            valid,
+            [73728, 73728, 4096, 294912, 2**32, 294912, 1, 1, 1],
+            [1028, 1028, 2**64 - 4096, 4112, 0, 4112, 1, 1, 1],
+            [1028, 1028, 8192, 4112, 0, 8193, 1, 1, 1],
+            [1028, 1028, 8192, 4112, 0, 8192, 1, 1, 1],
+        ]
+        for bad in ("HSE_WG_SIZE", "HSE_GRID_SHR", "HSE_GRID_MUL", "HSE_KERNARG_BYTES", "contract", "lds"):
+            fx, manager = self.controller(images=images)
+            self.call_managed(fx, manager, "begin 7", {})
+            ka = fx.buf(struct.pack("<QQI4x", 0, 8192, 1028))
+            req = (ct.c_uint64 * 11)(11, 1, 7, 1, 1, 0, 0, 0, ka, 1028, int(bad == "lds"))
+            bounds = (ct.c_uint64 * 6)(3 if bad == "contract" else 2, 4112, 4112, 1, 1, 1)
+            if bad.startswith("HSE"):
+                ct.c_uint32.from_address(fx.entry(0)["ptr"] + self.lib.L[bad]).value ^= 1
+            fx.reset_mock()
+            self.assertEqual(self.lib.hsm_step(manager, req, bounds), -30, bad)
+            self.assertEqual(fx.log(), [], bad)
         for field, value in [
             (0, 1024),
             (1, 1024),
@@ -799,20 +883,34 @@ class HotSwap(unittest.TestCase):
 
     def test_initial_invalidation(self):
         sim = self.firmware()
-        sim.initial_ack = False
+        sim.initial_ack_after = None
         self.assertEqual(sim.lib.bm_test_main(), -2, sim.errors)
         self.assertIn("initial GPUVM invalidation timeout", sim.text())
         self.assertEqual(sim.mem.tlb_requests, 1)
+        self.assertEqual(sim.semaphore, [1, 0])
+        self.assertEqual(sim.initial_sleeps, 100)
         self.assertEqual(sim.model.dispatches, [])
         self.assertIsNone(sim.hotswap_from)
         self.assertEqual(sim.errors, [])
         compare(PLASM, [("boot | exit 1 | edit | timeout | dispatch", "ok | ok | denied | denied")])
+
+    def test_last_invalidation_poll(self):
+        sim = self.firmware()
+        sim.initial_ack_after = 100
+        self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
+        self.assertEqual(sim.semaphore, [1, 0])
+        self.assertEqual(sim.initial_sleeps, 100)
+        self.assertIsNotNone(sim.hotswap_from)
+        self.assertTrue(sim.model.dispatches)
+        self.assertEqual(sim.errors, [])
 
     def test_baremetal(self):
         sim = self.firmware()
         lib = sim.lib
         self.assertEqual(lib.bm_test_main(), 0, sim.errors[:3])
         self.assertIn("BARE-METAL PASS", sim.text())
+        self.assertEqual(sim.semaphore, [1, 0])
+        self.assertEqual(sim.initial_sleeps, 0)
         self.assertGreaterEqual(sim.mem.tlb_flushes, 3)
         self.assertTrue(sim.forbidden("write to golden", bm.VA_BASE + bm.GOLD_OFF, "w"))
         ctx = ct.addressof(ct.c_char.in_dll(lib, "ht_ctx"))
@@ -891,6 +989,39 @@ class HotSwap(unittest.TestCase):
         step(7, -2)  # stale permit
         step(6)
         batch(0, 3)
+        self.assertEqual(sim.errors, [])
+
+    def test_supervisor_exports(self):
+        obj = assemble(self.folder, Path("hotswap/supervisor.asm"), includes=["hotswap"])
+        symbols = subprocess.check_output(["nm", "-g", "--defined-only", obj], text=True, timeout=5)
+        names = {row.split()[-1] for row in symbols.splitlines()}
+        self.assertEqual(names, {"hs_init", "hs_golden", "hs_seal", "hsm_init", "hsm_step", "hsm_faster"})
+        caller = self.folder / "caller.asm"
+        for target in ["hsm_step", "hs_stage", "hs_enqueue", "hs_commit", "hs_rollback_all", "hs_release"]:
+            caller.write_text(f"bits 64\nextern {target}\nglobal _start\n_start: jmp {target}\n")
+            entry = assemble(self.folder, caller)
+            proc = subprocess.run(
+                ["ld", "-static", "-z", "noexecstack", entry, obj, "-o", self.folder / "app"],
+                check=False,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode == 0, target == "hsm_step")
+            if proc.returncode:
+                self.assertIn(target.encode(), proc.stderr)
+
+    def test_managed_boot(self):
+        folder = self.folder / self._testMethodName
+        folder.mkdir()
+        (folder / "hotswap_k").symlink_to(self.folder / "build", target_is_directory=True)
+        host = (ROOT / "baremetal/tests/hotswap_host.asm").read_text()
+        (folder / "hotswap_host.asm").write_text("%define HS_MANAGED_BOOT 1\n" + host)
+        with patch.object(bm, "HERE", folder):
+            lib = bm.build(SimpleNamespace(nasm=core.NASM, build=folder))
+        sim = bm.BareMetalSim(lib, OBJDUMP, quiet=True)
+        self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
+        self.assertEqual(len(sim.model.dispatches), 3)
+        self.assertEqual(bm.check_stream(sim), [])
         self.assertEqual(sim.errors, [])
 
     def test_managed_firmware(self):

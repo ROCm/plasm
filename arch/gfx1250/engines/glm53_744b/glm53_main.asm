@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/glm53_744b/glm53_main.asm
 ; Zero-libc 8x gfx1250 DPX TP8/EP8 High-BW B=1 Inference Engine for GLM-5.3 744B
@@ -23,6 +26,7 @@ default rel
 %include "kfd_consts.inc"
 %include "glm53_consts.inc"
 
+extern kfd_mgpu_batch_abort
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
@@ -432,6 +436,8 @@ alloc_workspaces:
 
     call    kfd_mgpu_kick_all
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
 
     ; Reset kernarg offset to 0 before recording the static per-token IB!
     xor     ebx, ebx
@@ -993,6 +999,8 @@ glm_forward_token:
     call    kfd_mgpu_enqueue_ib_all_split
     call    kfd_mgpu_kick_all
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
 
     ; Host-side reduction across 8 GPUs' (argmax_val, argmax_idx)
     mov     edi, 0

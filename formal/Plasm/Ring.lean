@@ -225,4 +225,17 @@ theorem pm4_refines {cap floor w n budget keep : Nat} (size : 0 < n)
   split <;> try simp only [Nat.add_zero]
   all_goals split <;> split <;> simp_all <;> omega
 
+theorem cached_pm4_room {cap floor w n budget : Nat}
+    (order : floor ≤ w) (size : 0 < n) (fits : n ≤ budget)
+    (grant : w - floor + 2 * budget ≤ cap) (counter : w + 2 * budget ≤ 2^64) :
+    take cap floor w n budget 0 =
+      some ⟨w + pad cap w budget, w + pad cap w budget + n⟩ := by
+  have padding : pad cap w budget < budget := by
+    unfold pad
+    split <;> omega
+  simp only [take]
+  split
+  · rfl
+  · omega
+
 end Plasm.Ring

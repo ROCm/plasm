@@ -279,9 +279,9 @@ map_error: resd 1
             cases.append((" | ".join(trace), " | ".join(seen)))
         compare(PLASM, cases)
 
-    def link_probe(self, obj):
+    def link_probe(self, *objects):
         exe = self.folder / "emit"
-        subprocess.run(["ld", "-static", "-nostdlib", "-z", "noexecstack", "-o", exe, obj], check=True, timeout=30)
+        subprocess.run(["ld", "-static", "-nostdlib", "-z", "noexecstack", "-o", exe, *objects], check=True, timeout=30)
         return exe
 
     def aql_packet(self, target, grid, wg, fixed, lds, read, *, cached=0, stall=False, mode=None):
@@ -299,6 +299,7 @@ map_error: resd 1
                 *(["PROBE_MGPU"] if target == "gfx1250" else []),
                 *(["PROBE_STALL"] if stall else []),
                 *([f"PROBE_{mode}"] if mode else []),
+                *(["PROBE_SYNC"] if mode == "READ_AHEAD" else []),
             ],
         )
         exe = self.link_probe(obj)
@@ -313,6 +314,8 @@ map_error: resd 1
             self.fail(f"{target} AQL pause hook, unexpected {field[exc.returncode]}")
         except subprocess.TimeoutExpired:
             self.fail(f"{target} AQL enqueue timed out at read index {read}, cached {cached}")
+        if mode == "SIGNAL":
+            return raw
         return raw[:64], AqlState(*struct.unpack("<6QIi", raw[64:]))
 
     def test_aql_headroom(self):
@@ -361,6 +364,29 @@ map_error: resd 1
                 cases.append((fields("aql-room", cap, margin, cap, margin), "refused"))
                 cases.append((fields("aql-room", cap, margin, cap, margin + 1), "ok"))
         compare(PLASM, cases)
+
+    def test_multi_aql_refusal(self):
+        args = ("gfx1250", 256, 256, 0, 0)
+        self.aql_packet(*args, 17, mode="SIGNAL")
+        for mode, read in [("SYNC", 4097), ("WRAP", 17), ("IB", 17), ("READ_AHEAD", 16)]:
+            with self.subTest(mode=mode):
+                packet, state = self.aql_packet(*args, read, mode=mode, stall=True)
+                self.assertEqual((state.written, state.fatal, state.sync), (4096, 1, -1))
+                self.assertEqual(packet, b"\xcc" * 64)
+
+    def test_wave64_refusal(self):
+        for gpu, limit in [("gfx950", 160 * 1024), ("gfx942", 65536), ("gfx90a", 65536)]:
+            with self.subTest(gpu=gpu):
+                args = (gpu, 256, 256, 0)
+                packet, state = self.aql_packet(*args, limit, 65)
+                self.assertEqual(struct.unpack_from("<I", packet, 28)[0], limit)
+                self.assertIsNone(self.aql_packet(*args, limit + 1, 65, mode="FATAL"))
+                cap = 4194304
+                for read, mode, waits in [(cap + 1, "SYNC", 0), (64, "WRAP", 0), (64, "READ_AHEAD", 1)]:
+                    packet, state = self.aql_packet(*args, 0, read, stall=True, mode=mode)
+                    self.assertEqual((state.written, state.fatal, state.waits), (cap, 1, waits))
+                    self.assertEqual(packet, b"\xcc" * 64)
+                self.aql_packet(*args, 0, 65, mode="SIGNAL")
 
     def test_aql_packets(self):
         cases = []
@@ -433,6 +459,114 @@ map_error: resd 1
             )
             output = subprocess.check_output([self.link_probe(obj)], timeout=5, stderr=subprocess.STDOUT)
             self.assertIn(b"0000000000000001", output)
+
+    def test_engine_calls(self):
+        # Guard the direct entry points, including otherwise dormant assembly
+        # configurations. This local check does not follow indirect calls.
+        checked = 0
+        for runtime in sorted((ROOT / "arch").glob("gfx*/runtime")):
+            arch = runtime.parent
+            for root in ["engines", "bench"]:
+                for path in (arch / root).rglob("*"):
+                    if path.suffix not in (".asm", ".inc"):
+                        continue
+                    text = path.read_text()
+                    if arch.name in ("gfx1201", "gfx1151", "gfx1100", "gfx1030") and re.search(
+                        r"^extern .*\bkfd_enqueue\b", text, re.MULTILINE
+                    ):
+                        self.assertRegex(
+                            text, r"(?m)^%define kfd_enqueue kfd_enqueue_checked\nextern .*\bkfd_enqueue\b", path
+                        )
+                    code = [line.split(";")[0].strip() for line in text.splitlines()]
+                    for index, op in enumerate(code):
+                        if not re.fullmatch(
+                            r"call +(?:kfd_sync|kfd_mgpu_sync_all|kfd_dispatch|reset_states|sv_run_fsm_argmax)", op
+                        ):
+                            continue
+                        if op.endswith("sv_run_fsm_argmax") and path.name != "ergo_serve.asm":
+                            continue
+                        checked += 1
+                        after = code[index + 1 : index + 8]
+                        if after[0] == "%ifdef SYNC_RC_FAULT":
+                            after = after[5:]
+                        if path.name.startswith("glm53_main") and after[0].startswith("pop"):
+                            self.assertIn("ret", after[:4])
+                            self.assertTrue(any(re.fullmatch(r"call +reset_states", s) for s in code))
+                            continue
+                        if path.name == "dspark_runner.asm" and after[0].startswith("add "):
+                            self.assertEqual(after[:2], ["add     rsp, 8", "ret"])
+                            continue
+                        self.assertRegex(after[0], r"^(?:test|cmp|or) +[re]ax", f"{path}:{index + 1}")
+                        self.assertRegex(after[1], r"^j(?:s|ns|nz|ne|z|e|l|ge) +", f"{path}:{index + 1}")
+        self.assertGreater(checked, 150)
+
+    def test_pm4_engine(self):
+        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201"):
+            for grid, expected in [(256, 0), (257, 5)]:
+                with self.subTest(gpu=gpu, grid=grid):
+                    flags = ["KFD_RING_SIZE=4096", "PROBE_REFUSAL", f"PROBE_ENGINE={grid}"]
+                    obj = assemble(self.folder, PM4, includes=[f"arch/{gpu}/runtime"], defines=flags)
+                    result = subprocess.run([self.link_probe(obj)], timeout=5, check=False)
+                    self.assertEqual(result.returncode, expected)
+
+    def test_pm4_refusal(self):
+        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201", "gfx1250"):
+            with self.subTest(gpu=gpu):
+                flags = ["KFD_RING_SIZE=4096", "PROBE_REFUSAL"]
+                if gpu == "gfx1201":
+                    flags.append("PROBE_PGM")
+                obj = assemble(self.folder, PM4, includes=[f"arch/{gpu}/runtime"], defines=flags)
+                subprocess.run([self.link_probe(obj)], check=True, timeout=5)
+
+    def test_pm4_multi(self):
+        runtime = Path("arch/gfx1201/runtime")
+        core = assemble(self.folder, runtime / "kfd.asm", includes=[runtime])
+        obj = assemble(self.folder, Path("tests/verification/pm4_mgpu.asm"), includes=[runtime])
+        exe = self.link_probe(obj, core)
+        cases = []
+        for grid, block in [(0, 256), (257, 256), (256, 0), (64, 16), (96, 48), (2048, 2048), (32, 32), (18432, 1024)]:
+            for fixed, dynamic in [
+                (0, 0),
+                (512, 513),
+                (1025, 0),
+                (65536, 1),
+                (65537, 0),
+                (0, 65537),
+                (262144, 0),
+                (0, 2**32 - 1),
+            ]:
+                raw = subprocess.check_output(
+                    [exe], input=struct.pack("<Q4IQ", 0, grid, block, fixed, dynamic, 0), timeout=5
+                )
+                words = struct.unpack(f"<{len(raw) // 4}I", raw)
+                lds = max(fixed, dynamic)
+                if not block or block % 32 or block > 1024 or not grid or grid % block:
+                    self.assertFalse(raw)
+                    cases.append((fields("pm4-grid", "gfx1201", grid, block), "refused"))
+                    continue
+                query = fields("lds", "gfx1201", "pm4", 132, lds)
+                if lds > 65536:
+                    self.assertFalse(raw)
+                    cases.append((query, "refused"))
+                    continue
+                self.assertEqual(words[-8:-4], (0xC0017602, 0x207, block, 0xC0031502))
+                self.assertEqual(words[-3:], (1, 1, 0x8005))
+                [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
+                cases.extend([(fields("pm4-grid", "gfx1201", grid, block), str(words[-4])), (query, str(r2))])
+        cap = 131072
+        for w in [2 * cap - 64, 2 * cap - 63, 2 * cap - 1, 2 * cap, 2**64 - 128, 2**64 - 127]:
+            for used in [0, 1, cap - 129, cap - 128, cap - 127, cap - 1]:
+                floor = w - used
+                raw = subprocess.check_output([exe], input=struct.pack("<4Q", 1, w, floor, 0), timeout=5)
+                start, limit = struct.unpack("<QQ", raw)
+                self.assertEqual(limit, min(2**64 - 1, floor + cap - 128) if used <= cap - 128 else 0)
+                # Charge exactly 127 words, including any wrap padding.
+                tail = cap - w % cap
+                keep = 63 - (tail if tail < 64 else 0)
+                cases.append(
+                    (fields("pm4-start", cap, floor, w, 64, keep), "refused" if start == 2**64 - 1 else str(start))
+                )
+        compare(PLASM, cases)
 
     def test_pm4_packets(self):
         cases = []

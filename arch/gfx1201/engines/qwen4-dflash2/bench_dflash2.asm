@@ -16,6 +16,7 @@ bits 64
 default rel
 %include "kfd_consts.inc"
 
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_init, kfd_alloc, kfd_enqueue, kfd_sync, kfd_fini, kfd_print_str
 
 %define SYS_fstat           5

@@ -1090,6 +1090,8 @@ kfd_ring_room:
 
 ; Enqueue has a void ABI. Staged callers can poll the missing packet's
 ; output before sync, so a lost dispatch must terminate the process.
+global kfd_batch_abort
+kfd_batch_abort:
 kfd_lost_dispatch:
     mov edi,5
     mov eax,231                 ; exit_group
@@ -1342,6 +1344,8 @@ kfd_fini:
     cmp qword [prof_on],0
     je .no_prof
     call kfd_sync
+    test rax,rax
+    js .no_prof
     mov dword [prof_hdr+0],0x31465250   ; 'PRF1'
     mov rax,[prof_n]
     mov [prof_hdr+4],eax

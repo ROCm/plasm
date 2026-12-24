@@ -122,4 +122,28 @@ theorem release_one {cap id : Nat} {s : Pool} (h : id < cap ∧ 0 < s.refs id) :
     exact ⟨by simp [put, one], fun i hi => by simp [put, hi]⟩
   · exact ⟨by simp [put]; omega, fun i hi => by simp [put, hi]⟩
 
+/-- Acquire the full and sliding-window references for one node. If the
+    second retain fails, run the same compensating release as the inserter. -/
+def acquirePair (c d i j : Nat) (full window : Pool) : Pool × Pool × Bool :=
+  let a := step c full (.retain i)
+  if a.2 = .retained then
+    let b := step d window (.retain j)
+    if b.2 = .retained then (a.1, b.1, true)
+    else ((step c a.1 (.release i)).1, b.1, false)
+  else (a.1, window, false)
+
+theorem pair_rollback (c d i j : Nat) (full window : Pool)
+    (failed : (acquirePair c d i j full window).2.2 = false) :
+    acquirePair c d i j full window = (full, window, false) := by
+  by_cases first : i < c ∧ 0 < full.refs i ∧ full.refs i < 65535
+  · by_cases second : j < d ∧ 0 < window.refs j ∧ window.refs j < 65535
+    · simp [acquirePair, step, first, second] at failed
+    · have live : full.refs i ≠ 0 := by omega
+      have undo : put (put full.refs i (full.refs i + 1)) i (full.refs i) = full.refs := by
+        funext k
+        by_cases same : k = i <;> simp [put, same]
+      have atId : put full.refs i (full.refs i + 1) i = full.refs i + 1 := by simp [put]
+      simp [acquirePair, step, first, second, atId, live, undo]
+  · simp [acquirePair, step, first]
+
 end Plasm.Pages

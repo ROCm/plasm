@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-exl3/exl3_main.asm - End-to-End Pure-NASM Zero-Libc /dev/kfd
 ; Qwen4-35B-A3B-EXL3-4.36bpw-v3 + DFlash2 (B=8 GPU & CPU Drafting) Engine
@@ -13,8 +16,10 @@ default rel
 %include "kfd_consts.inc"
 %include "exl3_consts.inc"
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_sync
 extern kfd_fini
@@ -3782,6 +3787,8 @@ _start:
     call qwen4_embed_token
 
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     call tok_init
 
     lea rdi,[m_prompt_hdr]

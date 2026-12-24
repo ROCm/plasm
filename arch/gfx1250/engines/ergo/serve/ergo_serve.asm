@@ -153,7 +153,6 @@ extern g_spec_debug                 ; --spec-debug: print every draft block
 %ifdef ERGO_SERVE_MUSE_LEGACY
 extern g_argmax_vals
 extern g_argmax_ids
-extern g_draft_len
 extern muse_forward_token
 extern muse_forward_b8
 extern muse_serve_reset_lamport
@@ -1382,6 +1381,8 @@ sv_run_fsm_argmax:
 
 .gpu_sync:
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .done
 
     ; 4. Cross-GPU host argmax across g_argmax_vals[0..g_n_gpus-1]
     mov     r8, [g_argmax_vals]
@@ -2507,6 +2508,8 @@ sv_execute_request:
     xor     edi, edi                ; step 0 -> '{'
     mov     esi, [rbx + ConnMeta.max_tokens]
     call    sv_run_fsm_argmax
+    test    eax, eax
+    js      .req_gpu_fault
     mov     r13d, eax
 
 .tok0_ready:
@@ -2716,6 +2719,8 @@ sv_execute_request:
     mov     edi, [rsp + 4]          ; step_idx
     mov     esi, [rbx + ConnMeta.max_tokens]
     call    sv_run_fsm_argmax
+    test    eax, eax
+    js      .req_gpu_fault
     mov     r13d, eax
 
 .b1_emit:

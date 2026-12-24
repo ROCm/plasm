@@ -315,6 +315,13 @@ theorem pm4_refines_signature {cap floor w n budget keep : Nat} (size : 0 < n)
     pm4Start cap floor w budget keep = (take cap floor w n budget keep).map Placement.start :=
   @pm4_refines cap floor w n budget keep size fits chunk
 
+theorem cached_pm4_room_signature {cap floor w n budget : Nat}
+    (order : floor ≤ w) (size : 0 < n) (fits : n ≤ budget)
+    (grant : w - floor + 2 * budget ≤ cap) (counter : w + 2 * budget ≤ 2^64) :
+    take cap floor w n budget 0 =
+      some ⟨w + pad cap w budget, w + pad cap w budget + n⟩ :=
+  @cached_pm4_room cap floor w n budget order size fits grant counter
+
 end Plasm.Ring
 
 namespace Plasm.Batch
@@ -445,6 +452,11 @@ theorem release_one_signature {cap id : Nat} {s : Pool} (h : id < cap ∧ 0 < s.
     let next := (step cap s (.release id)).1
     next.refs id + 1 = s.refs id ∧ ∀ i, i ≠ id → next.refs i = s.refs i :=
   @release_one cap id s h
+
+theorem pair_rollback_signature (c d i j : Nat) (full window : Pool)
+    (failed : (acquirePair c d i j full window).2.2 = false) :
+    acquirePair c d i j full window = (full, window, false) :=
+  @pair_rollback c d i j full window failed
 
 end Plasm.Pages
 

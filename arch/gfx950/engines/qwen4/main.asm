@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/qwen4/main.asm - Zero-Libc Qwen4-35B-A3B CDNA4 (/dev/kfd) Engine
 ;
@@ -21,6 +24,7 @@ default rel
 %define FP8_B4                  ; Strict native MTP-3 (B=4 verify + B=1 MTP) XCC-local suite
 %endif
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
 extern kfd_dispatch
@@ -6122,6 +6126,8 @@ _start:
 
     ; Warm up AQL queue (1 empty BARRIER_AND) so first prefill packet never hits cold MES wakeup
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 
     ; Initialize BPE tokenizer & encode chat prompt
     call tok_init
@@ -6342,6 +6348,8 @@ _start:
     xor edx,edx
     call df_enq_absorb
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 %else
     ; Populate blk.40 MTP KV cache for prompt positions 0..n_prompt-2
     lea rax,[r14+1]
@@ -6431,6 +6439,8 @@ _start:
     cmp ecx,30
     jb .seed_gdn_conv_lp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 %elifdef FP8_B4
     ; Pre-zero ACT_BLOCK_OUT (B=4: 8192 f32) for SK2=1 atomic M3 before decode step 0
     mov rax,[g_ka_base]
@@ -6462,6 +6472,8 @@ _start:
     cmp ecx,30
     jb .seed_gdn_conv_b4_lp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 %endif
     mov qword [mtp_steps],0
     mov rax,[g_state]
@@ -6677,6 +6689,8 @@ _start:
     call q4_flush               ; the packets of step N + doorbell
 %ifdef GPU_LOOP_SYNC
     call kfd_sync               ; A/B: no host / GPU overlap
+    test rax,rax
+    js kfd_batch_abort
 %endif
     mov rax,[g_state]
     add rax,ACT_H_TRUNK
@@ -6696,6 +6710,8 @@ _start:
     mov eax,SYS_clock_gettime
     syscall
     call kfd_sync               ; drain the speculative next step
+    test rax,rax
+    js kfd_batch_abort
 
     lea rdi,[m_gen_end]
     call kfd_print_str

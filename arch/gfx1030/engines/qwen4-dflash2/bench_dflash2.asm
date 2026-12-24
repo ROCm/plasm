@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/bench_dflash2.asm - Zero-Libc gfx1201 DFlash2 Validator & Benchmark
 ;
@@ -12,6 +15,8 @@ bits 64
 default rel
 %include "kfd_consts.inc"
 
+extern kfd_batch_abort
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_init, kfd_alloc, kfd_enqueue, kfd_sync, kfd_fini, kfd_print_str
 
 %define SYS_fstat           5
@@ -919,6 +924,8 @@ _start:
     mov esi,16
     call run_draft_b8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 
     ; Write GPU outputs: rows 1..7 of ST_X (offset +8192) and ST_HP (offset +1024)
     lea rdi,[p_out_xf]
@@ -945,6 +952,8 @@ _start:
     xor esi,esi
     call run_absorb_8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .w_abs
 
@@ -958,6 +967,8 @@ _start:
     xor esi,esi
     call run_absorb_8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .b_abs
     lea rdi,[g_ts1]
@@ -983,6 +994,8 @@ _start:
     mov esi,%1
     call run_draft_b8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .w_%1
 
@@ -995,6 +1008,8 @@ _start:
     mov esi,%1
     call run_draft_b8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .b_%1
     lea rdi,[g_ts1]
