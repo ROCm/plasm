@@ -34,7 +34,7 @@ const char *const dsv41_buf_names[B_COUNT] = {
     "inbox0", "inbox1", "inbox2", "logit_top", "top_ids", "eng_part", "eng_x", "eng_kv", "tap_x",
     "drun","dkeep","dnext","ddest","dpos","dmap","dproj","dx","dkv",
     "drope","dmain","ddirect","dnoise","dlogits","dconf","dtbox","derr","eng_ids","idx_merge0","idx_merge1","idx_cand",
-    "gemm_part","qkv_f","moe_sync",
+    "gemm_part","qkv_f","moe_sync","sel_sync","sel_pairs",
 };
 
 /* block, LDS, kernarg bytes, max M rows; LDS and kernarg as in the blob headers */
@@ -59,6 +59,15 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_INDEX_IQW] = {256, 16384, 8, 4096, "k_dsv41_index_iqw.bin"},
     [K_INDEX_H32] = {32, 0, 16, 4096, "k_dsv41_index_h32.bin"},   /* <= 6 rows per record, records per step free */
     [K_SELECT]    = {256, 8232, 16, 4096, "k_dsv41_select.bin"},
+    [K_SELECT1]   = {PL_SEL1_BLOCK, PL_SEL1_LDS, 24, 4096, "k_dsv41_select1.bin"},   /* Dsv41Select1Args */
+    [K_SELECT96]  = {PL_SEL1_BLOCK, PL_SEL96_LDS, 24, 96, "k_dsv41_select96.bin"},   /* Dsv41Select96Args */
+    [K_HEAD64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_top_head64_rows.bin"},
+    [K_BASE64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_base_head64_rows.bin"},
+    [K_HEAD96M]   = {256, PL_HEAD96_LDS_MID, 32, 48, "k_dsv41_top_head96_48_rows.bin"},
+    [K_HEAD96]    = {256, PL_HEAD96_LDS, 32, 96, "k_dsv41_top_head96_96_rows.bin"},
+    [K_BASE96M]   = {256, PL_HEAD96_LDS_MID, 32, 48, "k_dsv41_base_head96_48_rows.bin"},
+    [K_BASE96]    = {256, PL_HEAD96_LDS, 32, 96, "k_dsv41_base_head96_96_rows.bin"},
+    [K_DRAFT_LOOP]= {256, PL_DLOOP_LDS, 104, 16, "k_dsv41_draft_loop.bin"},   /* Dsv41DraftLoop, M = verify runs */
     [K_ATTN]      = {128, 152576, 160, 4096, "k_dsv41_attn_a8w8_h16.bin"},
     [K_ATTN_INV]  = {128, 152576, 184, 4096, "k_dsv41_attn_a8w8_h16_inv.bin"},
     [K_INV_ROPE]  = {128, 0, 64, 4096, "k_dsv41_inv_rope_pack.bin"},
@@ -72,7 +81,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_HEAD16]    = {256, 8192, 32, 16, "k_dsv41_top_head.bin"},
     [K_TOP_EXCHANGE] = {256, 0, 72, PL_MAX_M, "k_dsv41_top_exchange.bin"},
     [K_TAP]       = {256,0,32,96,"k_dsv41_draft_tap.bin"},
-    [K_ADVANCE]   = {256,64,112,DSV41_DRAFT_VERIFY_M,"k_dsv41_advance.bin"},   /* M = verify rows */
+    [K_ADVANCE]   = {256,64,112,DSV41_DRAFT_VERIFY_M < 1024 ? DSV41_DRAFT_VERIFY_M : 1024,"k_dsv41_advance.bin"},   /* M = verify rows */
     [K_DNORM]     = {256,32,40,96,"k_dsv41_draft_norm.bin"},
     [K_DKV]       = {256,32,96,96,"k_dsv41_draft_kv.bin"},
     [K_BASE16]    = {256,8192,32,16,"k_dsv41_head.bin"},
@@ -96,6 +105,8 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_GEMM_C512_3] = {PL_GEMM_C512_BLOCK, PL_GEMM_C512_LDS_128, 216, PL_GEMM_C512_MAX_M, "k_dsv41_gemm_mxfp8_c512_m128n128_k256_c4x2.bin"},
     [K_GEMM_ENG_128]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_128,  216, PL_ENG_BIGM_SPLIT_M, "k_dsv41_gemm_mxfp8_bigm_m128n416f.bin"},
     [K_GEMM_ENG_256]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_256,  216, PL_ENG_BIGM_MAX_M,   "k_dsv41_gemm_mxfp8_bigm_m256n416f.bin"},
+    [K_HEAD_WIDE] = {256, PL_HEAD_WIDE_LDS, 32, PL_HEAD_WIDE_MAX_M, "k_dsv41_top_head_wide.bin"},
+    [K_BASE_WIDE] = {256, PL_HEAD_WIDE_LDS, 32, 5*DSV41_DRAFT_MAX, "k_dsv41_base_head_wide.bin"},
     [K_GEMM_WOB_128X160] = {PL_WOB_128X160_BLOCK, PL_WOB_128X160_LDS, 216, PL_WOB_128X160_MAX_M, "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin"},
     [K_ZERO]      = {256, 0, 0, 1u << 30, 0},
 };
@@ -119,6 +130,46 @@ int  dsv41_gu_mid_enabled(void) { return g_gu_mid; }
 int  dsv41_launch_gu_mid(const Dsv41Launch *l) {
     return g_gu_mid && l->kernel == K_MOE_GU_SH && l->M >= PL_GU_MID_MIN_M && l->M <= PL_MAX_M;
 }
+static int g_head64;
+int dsv41_kernels_use_head64(int mode) {
+    static const char *const top[3] = {"k_dsv41_top_head64_rows.bin", "k_dsv41_top_head64_tiled.bin", "k_dsv41_top_head64_tiled_nt.bin"};
+    static const char *const base[3] = {"k_dsv41_base_head64_rows.bin", "k_dsv41_base_head64_tiled.bin", "k_dsv41_base_head64_tiled_nt.bin"};
+    if (mode < 0 || mode > 3) return -1;
+    g_head64 = mode;
+    dsv41_kernels[K_HEAD64].blob = top[mode ? mode - 1 : 0];
+    dsv41_kernels[K_BASE64].blob = base[mode ? mode - 1 : 0];
+    return 0;
+}
+int  dsv41_head64_mode(void) { return g_head64; }
+static int g_head96;
+int dsv41_kernels_use_head96(int mode) {
+#define H96(o, m) {"k_dsv41_" o "_head96_" m "_rows.bin", "k_dsv41_" o "_head96_" m "_tiled.bin", "k_dsv41_" o "_head96_" m "_tiled_nt.bin"}
+    static const char *const blob[4][3] = {H96("top", "48"), H96("top", "96"), H96("base", "48"), H96("base", "96")};
+#undef H96
+    static const int kernel[4] = {K_HEAD96M, K_HEAD96, K_BASE96M, K_BASE96};
+    if (mode < 0 || mode > 3 || (mode && dsv41_head_wide_mode() == 2)) return -1;   /* both would take 17..96 rows */
+    g_head96 = mode;
+    for (int i = 0; i < 4; i++) dsv41_kernels[kernel[i]].blob = blob[i][mode ? mode - 1 : 0];
+    return 0;
+}
+int  dsv41_head96_mode(void) { return g_head96; }
+static int g_par;
+int dsv41_kernels_use_par(int mask) { if (mask < 0 || mask > 7) return -1; g_par = mask; return 0; }
+int  dsv41_par_mask(void) { return g_par; }
+static int g_draft_loop;
+int dsv41_kernels_use_draft_loop(int mode) {
+    if (mode < 0 || mode > 2) return -1;
+    g_draft_loop = mode;
+    dsv41_kernels[K_DRAFT_LOOP].blob = mode == 2 ? "k_dsv41_draft_loop_direct.bin" : "k_dsv41_draft_loop.bin";
+    return 0;
+}
+int  dsv41_draft_loop_mode(void) { return g_draft_loop; }
+static int g_select1;
+void dsv41_kernels_use_select1(int on) { g_select1 = on != 0; }
+int  dsv41_select1_enabled(void) { return g_select1; }
+static int g_select96;
+void dsv41_kernels_use_select96(int on) { g_select96 = on != 0; }
+int  dsv41_select96_enabled(void) { return g_select96; }
 static int g_moe_mono;
 void dsv41_kernels_use_moe_mono(int on) { g_moe_mono = on != 0; }
 int  dsv41_moe_mono_enabled(void) { return g_moe_mono; }
@@ -310,6 +361,18 @@ static uint32_t router_fast_lds(const Dsv41Launch *l) {
 void dsv41_kernels_use_router_fast(int on) { g_router_fast = on != 0; }
 int dsv41_router_fast_enabled(void) { return g_router_fast; }
 
+static int g_head_wide;
+int dsv41_kernels_use_head_wide(int mode) {
+    if (mode < 0 || mode > 2 || (mode == 2 && g_head96)) return -1;
+    g_head_wide = mode;
+    return 0;
+}
+int dsv41_head_wide_mode(void) { return g_head_wide; }
+int dsv41_head_wide_runs(uint32_t rows, int base) {
+    return g_head_wide && rows <= PL_HEAD_WIDE_MAX_M && rows > (g_head_wide == 2 ? 16u : base ? 80u : (uint32_t)PL_MAX_M);
+}
+uint32_t dsv41_head_wide_groups(uint32_t rows) { return PL_HEAD_WIDE_COLS * ((rows + PL_HEAD_WIDE_ROWS - 1) / PL_HEAD_WIDE_ROWS); }
+
 int dsv41_kernel_needs_big(int k) {
     if (k == K_MOE_GU) return g_gu_big;
     if (k == K_MOE_DN) return g_dn_big;
@@ -410,6 +473,8 @@ static uint32_t big_max_m(const Dsv41Launch *l) {
     case K_MARKOV:
     case K_CONFIDENCE:   return 192;
     case K_BASE:         return 5 * 192;
+    case K_ADVANCE:      return 1024;                /* verify rows */
+    case K_ROUTER:       return PL_MAX_M_BIG < 2048 ? PL_MAX_M_BIG : 2048;   /* router v3 */
     case K_EMBED:        return l->n_rd && l->rd[0] == B_DNEXT ? 5 * 192 : PL_MAX_M_BIG;
     case K_TOP_EXCHANGE: return l->round ? 192 : PL_MAX_M_BIG;
     default:             return PL_MAX_M_BIG;
@@ -496,13 +561,16 @@ int dsv41_arena_init(Dsv41Arena *a, uint32_t m, uint32_t max_tasks) {
     sz[B_DTBOX]=2ull*4*96*8; /* initialize once at rank setup, not per step */
     if (m > PL_MAX_M)        /* top_exchange_big: own [2][4][PL_MAX_M_BIG] u64 region after the [2][4][96] one */
         sz[B_DTBOX]+=2ull*4*PL_MAX_M_BIG*8;
-    if (DSV41_DRAFT_MAX > 16)   /* phase 2 exchange: 768 small + 8192 big target + 5 draft columns x [2][4][192] */
-        sz[B_DTBOX]=8ull*16640;
+    if (DSV41_DRAFT_MAX > 16)   /* phase 2 exchange: 768 small + 8 x 1024 big target + 5 draft columns x [2][4][192] */
+        sz[B_DTBOX]=8ull*(16640+8*(PL_MAX_M_BIG-1024));   /* _2k exchange: 8 x 2048 for the target */
     sz[B_DERR]=4;
     if (g_gemm_c8) sz[B_GEMM_PART] = (uint64_t)PL_GEMM_C8_TILES * PL_GEMM_C8_PART;
     sz[B_DCONF]=4ull*5*b;
     if (g_wqb_in) sz[B_QKV_F] = 4ull * (m < PL_WQB_IN_MAX_M ? m : PL_WQB_IN_MAX_M) * QKV_A;   /* last: other offsets do not move */
     if (g_moe_mono) sz[B_MOE_SYNC] = PL_MOE_MONO_SYNC;
+    if (g_select1) { sz[B_SEL_SYNC] = PL_SEL1_SYNC; sz[B_SEL_PAIRS] = PL_SEL1_PAIRS; }
+    if (g_select96) { sz[B_SEL_SYNC] = PL_SEL96_SYNC; sz[B_SEL_PAIRS] = PL_SEL96_PAIRS; }
+    if (g_draft_loop) sz[B_DLOOP] = PL_DLOOP_SYNC;
     /* index scores are sized by the index planner per step (context dependent); KV pools and the
      * RoPE table live outside the step arena */
     uint64_t off = 0;
@@ -868,7 +936,7 @@ static void attention(Ctx *c, int L) {
         consume_zero(c, emit(c, K_TO_MXFP8, M * 16, RD(B_WO_A_OUT), WR(B_WO_B_X)));
     }
     if (wob_128x160_runs(M, c->p->flags)) {
-        Dsv41Launch *wl = emit(c, K_GEMM_WOB_128X160, PL_WOB_128X160_WGS, RD(B_WO_B_X), WR(B_PARTIAL));
+        Dsv41Launch *wl = emit(c, K_GEMM_WOB_128X160, PL_WOB_128X160_WGS(M), RD(B_WO_B_X), WR(B_PARTIAL));
         if (wl) {
             wl->cluster = PL_WOB_128X160_CLUSTER;
             wl->wt = W_WO_B; wl->g_g = 1; wl->g_n = DIM; wl->g_kp = WOB_K; wl->g_ks = 1;
@@ -994,6 +1062,8 @@ int dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags) {
     for (int i = 0; i < B_COUNT; ++i) p->zero_at_init[i] = 0;
     p->zero_at_init[B_LOGIT_TOP] = 1;    /* the greedy head accumulates; the exchange clears it */
     p->zero_at_init[B_MOE_SYNC] = (uint8_t)g_moe_mono;
+    p->zero_at_init[B_SEL_SYNC] = (uint8_t)(g_select1 || g_select96);
+    p->zero_at_init[B_DLOOP] = (uint8_t)(g_draft_loop != 0);
     if (flags & PL_FUSE_ZERO) {          /* decided up front: a consumer must know before the producer runs */
         static const uint8_t acc_bufs[] = {B_QKV_A, B_Q_B, B_WO_A_OUT, B_PARTIAL, B_SH_GU, B_SH_OUT, B_MOE_OUT};
         for (unsigned i = 0; i < sizeof acc_bufs; ++i) p->zero_at_init[acc_bufs[i]] = 1;
@@ -1022,7 +1092,10 @@ int dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags) {
     /* greedy head: normalized bf16 XN in, atomic max of a u64
      * (score, id) key per row into LOGIT_TOP, which must start at zero */
     const int sh = (flags & PL_SEED_HEAD) && M > 16;   /* <= 16 run ends instead of M rows */
-    Dsv41Launch *h = emit(&c, sh ? K_SEED_HEAD : M <= 16 ? K_HEAD16 : K_HEAD, sh ? 2020u : 2020u * cdiv(M, M <= 16 ? 16 : 48),
+    const int h64 = !sh && g_head64 && M <= 16, h96 = !sh && g_head96 && M > 16 && M <= 96;
+    const int hw = !sh && !h96 && dsv41_head_wide_runs(M, 0);
+    Dsv41Launch *h = emit(&c, hw ? K_HEAD_WIDE : h96 ? (M <= 48 ? K_HEAD96M : K_HEAD96) : h64 ? K_HEAD64 : sh ? K_SEED_HEAD : M <= 16 ? K_HEAD16 : K_HEAD,
+                          hw ? dsv41_head_wide_groups(M) : h96 ? PL_HEAD96_WGS : h64 ? PL_HEAD64_WGS : sh ? 2020u : 2020u * cdiv(M, M <= 16 ? 16 : 48),
                           RD(B_XN), WR(B_LOGIT_TOP));
     if (h) h->acc = 1;
     h = emit(&c, K_TOP_EXCHANGE, 1, RD(B_LOGIT_TOP), WR(B_TOP_IDS,B_DTBOX,B_DERR));       /* clears LOGIT_TOP */
@@ -1079,7 +1152,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         if (l->kernel == K_SEED_HEAD &&
             (!(p->flags & PL_SEED_HEAD) || l->M <= 16 || l->grid_wgs != 2020 ||
              i+1 >= p->n || p->l[i+1].kernel != K_TOP_EXCHANGE || p->l[i+1].epi != 1 ||
-             p->l[i+1].M != l->M || p->l[p->n-1].kernel == K_CONFIDENCE)) {
+             p->l[i+1].M != l->M || dsv41_kernel_ends_decode(p->l[p->n-1].kernel))) {
             *why = "compact head requires a seed exchange"; return (int)i + 1;
         }
         if (l->kernel == K_TOP_EXCHANGE && l->epi &&
@@ -1101,6 +1174,43 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         if (l->n_rd > PL_MAX_RW || l->n_wr > PL_MAX_RW) { *why = "bad buffer count"; return (int)i + 1; }
         if (l->lamport_slot != 0xFFFF && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "bad Lamport slot"; return (int)i + 1; }
         if (l->kernel == K_AR_PUSH && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push without a slot"; return (int)i + 1; }
+        if ((l->kernel == K_HEAD64 || l->kernel == K_BASE64) &&
+            (!g_head64 || l->block != 256u || l->lds != PL_HEAD64_LDS || l->grid_wgs != PL_HEAD64_WGS || l->cluster > 1)) {
+            *why = "head64 disabled, or its block, LDS or grid differs from the blob"; return (int)i + 1;
+        }
+        if (dsv41_kernel_is_head96(l->kernel)) {
+            const int mid = l->kernel == K_HEAD96M || l->kernel == K_BASE96M;
+            if (!g_head96 || l->block != 256u || l->lds != (mid ? PL_HEAD96_LDS_MID : PL_HEAD96_LDS) || l->grid_wgs != PL_HEAD96_WGS ||
+                l->cluster > 1 || l->M <= (mid ? 16u : 48u) || l->M > (mid ? 48u : 96u)) {
+                *why = "head96 disabled, or its rows, block, LDS or grid differ from the blob"; return (int)i + 1;
+            }
+        }
+        if (l->kernel == K_DRAFT_LOOP) {
+            if (!g_draft_loop || i + 1 != p->n) { *why = "draft loop disabled or not the last launch"; return (int)i + 1; }
+            if (l->block != 256u || l->lds != PL_DLOOP_LDS || l->grid_wgs != PL_DLOOP_WGS || l->cluster > 1) { *why = "draft loop block, LDS, grid or cluster differs from the blob"; return (int)i + 1; }
+            if (!l->acc || !l->epi_zero || l->zrd || l->round || l->lamport_slot != 0xFFFF || l->n_rd != 3 || l->rd[0] != B_DLOGITS ||
+                l->rd[1] != B_DNEXT || l->rd[2] != B_XB || l->n_wr != 4 || l->wr[0] != B_DLOOP || l->wr[1] != B_DNEXT || l->wr[2] != B_DCONF || l->wr[3] != B_DERR) { *why = "draft loop buffers"; return (int)i + 1; }
+            if (a && a->size[B_DLOOP] < PL_DLOOP_SYNC) { *why = "draft loop sync block not in the arena"; return (int)i + 1; }
+        } else for (int j = 0; j < l->n_rd + l->n_wr; ++j)
+            if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_DLOOP) { *why = "draft loop sync block used by another kernel"; return (int)i + 1; }
+        if (l->kernel == K_SELECT96) {
+            if (!g_select96) { *why = "select96 launch with the switch off"; return (int)i + 1; }
+            if (l->block != PL_SEL1_BLOCK || l->lds != PL_SEL96_LDS || !l->grid_wgs || l->grid_wgs > PL_SEL96_WGS || l->cluster > 1 ||
+                l->M < PL_SEL96_MIN_M || l->M > 96) { *why = "select96 rows, block, LDS, grid or cluster differs from blob"; return (int)i + 1; }
+            if (a && (a->size[B_SEL_SYNC] < PL_SEL96_SYNC || a->size[B_SEL_PAIRS] < PL_SEL96_PAIRS)) { *why = "select96 buffers not in the arena"; return (int)i + 1; }
+        }
+        if (l->kernel == K_SELECT1 || l->kernel == K_SELECT96) {
+            const int src20 = l->layer == 20, one = l->kernel == K_SELECT1;
+            if (one && !g_select1) { *why = "select1 launch with the switch off"; return (int)i + 1; }
+            if (one && (l->block != PL_SEL1_BLOCK || l->lds != PL_SEL1_LDS || !l->grid_wgs || l->grid_wgs > PL_SEL1_WGS || l->cluster > 1)) { *why = "select1 block, LDS, grid or cluster differs from blob"; return (int)i + 1; }
+            if (!dsv41_layer_indexes(l->layer) || !l->acc || !l->epi_zero || l->zrd || l->round || l->lamport_slot != 0xFFFF) { *why = "select1 layer or zero flags"; return (int)i + 1; }
+            if (l->n_rd != (l->layer > 20 ? 2 : 1) || l->rd[0] != B_IDX_SCORE || (l->layer > 20 && l->rd[1] != B_IDX_CAND) || l->n_wr != 3 + src20 ||
+                l->wr[0] != B_SEL_SYNC || l->wr[1] != B_SEL_PAIRS || l->wr[2] != B_TOPK || (src20 && l->wr[3] != B_IDX_CAND)) { *why = "select1 buffers"; return (int)i + 1; }
+            if (a && (a->size[B_SEL_SYNC] < PL_SEL1_SYNC || a->size[B_SEL_PAIRS] < PL_SEL1_PAIRS)) { *why = "select1 buffers not in the arena"; return (int)i + 1; }
+        } else for (int j = 0; j < l->n_rd + l->n_wr; ++j) {
+            const int buf = j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd];
+            if (buf == B_SEL_SYNC || buf == B_SEL_PAIRS) { *why = "select1 buffer used by another kernel"; return (int)i + 1; }
+        }
         if (l->kernel == K_MOE_MONO) {
             if (!dsv41_moe_mono_runs(l->M, l->layer, p->flags)) { *why = "moe_mono disabled, or a row count, layer or flags it was not checked for"; return (int)i + 1; }
             if (l->block != PL_MOE_MONO_BLOCK || l->lds != PL_MOE_MONO_LDS || l->grid_wgs != PL_MOE_MONO_WGS || l->cluster > 1) { *why = "moe_mono block, LDS, grid or cluster differs from blob"; return (int)i + 1; }
@@ -1250,6 +1360,11 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                 *why = "engram_bigm block, LDS, cluster or grid differs from blob"; return (int)i + 1;
             }
         }
+        if ((l->kernel == K_HEAD_WIDE || l->kernel == K_BASE_WIDE) &&
+            (!dsv41_head_wide_runs(l->M, l->kernel == K_BASE_WIDE) || l->block != 256u || l->lds != PL_HEAD_WIDE_LDS ||
+             l->grid_wgs != dsv41_head_wide_groups(l->M) || l->cluster > 1)) {
+            *why = "wide head disabled, or its rows, block, LDS or grid differ from the blob"; return (int)i + 1;
+        }
         if (l->kernel == K_GEMM_WOB_128X160) {
             if (!wob_128x160_runs(l->M, p->flags)) { *why = "wob_128x160 unexpected M, flags or disabled"; return (int)i + 1; }
             if (l->wt != W_WO_B || l->g_g != 1u || l->g_n != DIM || l->g_kp != WOB_K ||
@@ -1257,7 +1372,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                 *why = "wob_128x160 shape, ks, epilogue or slot"; return (int)i + 1;
             }
             if (l->block != PL_WOB_128X160_BLOCK || l->lds != PL_WOB_128X160_LDS ||
-                l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS) {
+                l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS(l->M)) {
                 *why = "wob_128x160 block, LDS, cluster or grid differs from blob"; return (int)i + 1;
             }
         }
@@ -1300,7 +1415,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (st[b] != DATA) { *why = "read before write"; return (int)i + 1; }
             if (!is_external(b) && a && !a->size[b]) { *why = "buffer not in arena"; return (int)i + 1; }
             for (int w = 0; w < l->n_wr; ++w)
-                if (l->wr[w] == b && !is_pool(b) && !is_inbox(b)) { *why = "read and write of one buffer"; return (int)i + 1; }
+                if (l->wr[w] == b && !is_pool(b) && !is_inbox(b) && !(l->kernel == K_DRAFT_LOOP && b == B_DNEXT)) { *why = "read and write of one buffer"; return (int)i + 1; }
         }
         for (int w = 0; w < l->n_wr; ++w) {
             const int b = l->wr[w];

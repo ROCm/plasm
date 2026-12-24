@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // CPU workgroup harness. Each workitem has a private stack, and yields at
 // WMMA, barrier and DPP operations. Only one host thread is used.
@@ -110,7 +111,7 @@ static void resume(int i){
     }
 
     if(no_work){assert(no_work==kw);return;}
-    for(int i=0;i<32;i++){
+    for(int i=0;i<128;i++){   // 8 shuffles per row tile
         bool active=false;
         for(int l=255;l>=0;l--){
             if(status[l]==done)continue;

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
 static const unsigned index_layers[8]={2,8,14,20,24,28,32,36};
 
 static int index_number(unsigned layer) {
@@ -14,6 +15,8 @@ static unsigned index_groups(const Dsv41IndexBound *v,int j,unsigned k,unsigned 
     case K_INDEX_IQW: return v->proj[j].query_groups;
     case K_INDEX_H32: return p->score_groups;
     case K_SELECT: return r<3 ? p->select_groups[r] : 0;
+    case K_SELECT1: return r ? 0 : v->one_groups[index_phase(j)];
+    case K_SELECT96: return r ? 0 : v->many_groups[index_phase(j)];
     default: return 0;
     }
 }
@@ -31,6 +34,8 @@ static int build_index(const B *c,uint8_t *dst,unsigned ks) {
     case K_INDEX_IQW: IPACK(v->proj[j].query_arg);
     case K_INDEX_H32: IPACK(v->score[j]);
     case K_SELECT: IPACK(v->plans[index_phase(j)].select[l->round]);
+    case K_SELECT1: IPACK(v->one_arg[index_phase(j)]);
+    case K_SELECT96: IPACK(v->many_arg[index_phase(j)]);
     default: return -1;
     }
 #undef IPACK
@@ -65,6 +70,19 @@ static int index_expand(const Dsv41Plan *src,Dsv41Plan *dst,const Dsv41IndexBoun
         seen[j]|=stage;
         const int phase=index_phase(j);
         const Dsv41IndexPlan *p=&v->plans[phase];
+        if (k==K_SELECT && (v->one_groups[phase] || v->many_groups[phase])) {   /* all rounds in one launch */
+            const int one=v->one_groups[phase]?K_SELECT1:K_SELECT96;
+            if (dst->n>=PL_MAX_LAUNCH) return -1;
+            Dsv41Launch *a=dst->l+dst->n++;
+            *a=*l; a->kernel=(uint16_t)one; a->grid_wgs=one==K_SELECT1?v->one_groups[phase]:v->many_groups[phase];
+            a->block=dsv41_kernels[one].block; a->lds=dsv41_kernels[one].lds;
+            a->acc=1; a->epi_zero=1; a->n_rd=0; a->n_wr=0;
+            a->rd[a->n_rd++]=B_IDX_SCORE;
+            if (phase==2) a->rd[a->n_rd++]=B_IDX_CAND;
+            a->wr[a->n_wr++]=B_SEL_SYNC; a->wr[a->n_wr++]=B_SEL_PAIRS; a->wr[a->n_wr++]=B_TOPK;
+            if (phase==1) a->wr[a->n_wr++]=B_IDX_CAND;
+            continue;
+        }
         for (unsigned r=0;r<(k==K_SELECT?3u:1u);r++) {
             unsigned grid=index_groups(v,j,k,r);
             if (!grid) continue;
@@ -92,6 +110,10 @@ static int index_expand(const Dsv41Plan *src,Dsv41Plan *dst,const Dsv41IndexBoun
     return 0;
 }
 
+_Static_assert(PL_SEL1_SYNC==DSV41_SELECT1_TASKS*DSV41_SELECT1_SYNC*8 && PL_SEL1_PAIRS==DSV41_SELECT1_TASKS*DSV41_SELECT1_PAIRS*8 &&
+               PL_SEL1_WGS==DSV41_SELECT1_WGS, "select1 buffers");
+_Static_assert(PL_SEL96_SYNC==DSV41_SELECT96_TASKS*DSV41_SELECT1_SYNC*8 && PL_SEL96_PAIRS==DSV41_SELECT96_TASKS*DSV41_SELECT96_PAIRS*8 &&
+               PL_SEL96_WGS==DSV41_SELECT96_WGS, "select96 buffers");
 _Static_assert(DSV41_BATCH_ROWS>=PL_MAX_M_BIG, "index plan rows below the big step");
 int dsv41_index_expand_checked_template(const Dsv41Plan *src,Dsv41Plan *dst,const Dsv41Arena *a,
                      Dsv41Bind *b,const Dsv41IndexSetup *in,Dsv41IndexBound *out) {
@@ -139,6 +161,20 @@ int dsv41_index_expand_checked_template(const Dsv41Plan *src,Dsv41Plan *dst,cons
         if (f<2) for (unsigned i=0;i<p->size.appends;i++)
             __builtin_memcpy((uint8_t *)out->key_rot[f][i],in->rot+64*p->origin[i],64*sizeof(float));
     }
+    for (int f=0;f<3;f++) {
+        const Dsv41IndexPlan *p=&out->plans[f];
+        out->one_groups[f]=0;
+        zfill((uint8_t *)&out->one_arg[f],sizeof out->one_arg[f]);
+        /* short contexts have no block candidates: they keep the rounds */
+        if (dsv41_select1_enabled() && a->size[B_SEL_SYNC] && (!f || p->size.candidates))
+            out->one_groups[f]=dsv41_select1_plan(p,P(va(&c,B_SEL_SYNC)),P(va(&c,B_SEL_PAIRS)),out->one[f],out->one[f],&out->one_arg[f]);
+        out->many_groups[f]=0;
+        zfill((uint8_t *)&out->many_arg[f],sizeof out->many_arg[f]);
+        if (dsv41_select96_enabled() && a->size[B_SEL_SYNC]>=PL_SEL96_SYNC && !out->one_groups[f] &&
+            p->size.rows>=PL_SEL96_MIN_M && p->size.rows<=DSV41_SELECT96_ROWS && (!f || p->size.candidates))
+            out->many_groups[f]=dsv41_select96_plan(p,P(va(&c,B_SEL_SYNC)),P(va(&c,B_SEL_PAIRS)),out->many[f],out->owner[f],
+                                                    out->many[f],out->owner[f],&out->many_arg[f]);
+    }
     for (int j=0;j<8;j++) {
         int f=index_phase(j),owner=j<3?j:3;
         const Dsv41IndexPlan *p=&out->plans[f];
@@ -163,7 +199,7 @@ int dsv41_index_expand_checked_template(const Dsv41Plan *src,Dsv41Plan *dst,cons
     if (dsv41_compression_plan(in->runs,in->count,&out->plans[0],in->states,in->slots,&out->compression[0]) ||
         dsv41_compression_plan(in->runs,in->count,&out->plans[1],0,0,&out->compression[1])) return -1;
     unsigned prior=0, v=0, n=0;
-    if (src->l[src->n-1].kernel==K_CONFIDENCE) {
+    if (dsv41_kernel_ends_decode(src->l[src->n-1].kernel)) {
         v=src->l[src->n-1].M;
         if (!v || v>in->count) return -1;
         for (unsigned j=0;j<v;j++) {

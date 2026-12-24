@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
 static int draft_args(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b,
                       Dsv41DraftDispatch *d, int seed) {
     const Dsv41DraftInputs *i = b->draft;
@@ -52,6 +53,36 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
     case K_HEAD16: case K_HEAD:
         if ((l->kernel==K_HEAD16)!=(m<=16)) return -1;
         PACK(d->target_head,m,d->top_groups);
+    case K_HEAD_WIDE:
+        if (!dsv41_head_wide_runs(m,0)) return -1;
+        PACK(d->target_head,m,dsv41_head_wide_groups(m));
+    case K_BASE_WIDE:
+        if (!decode || !dsv41_head_wide_runs(5*b,1)) return -1;
+        PACK(d->base,5*b,dsv41_head_wide_groups(5*b));
+    case K_HEAD64: {
+        Dsv41TopHead k=d->target_head;
+        if (dsv41_head64_mode()>1) k.w=c->b->draft->weights.head64;
+        if (m>16 || !k.w) return -1;
+        PACK(k,m,PL_HEAD64_WGS);
+    }
+    case K_BASE64: {
+        Dsv41Head k=d->base;
+        if (dsv41_head64_mode()>1) k.w=c->b->draft->weights.head64;
+        if (!decode || 5*b>16 || !k.w) return -1;
+        PACK(k,5*b,PL_HEAD64_WGS);
+    }
+    case K_HEAD96M: case K_HEAD96: {
+        Dsv41TopHead k=d->target_head;
+        if (dsv41_head96_mode()>1) k.w=c->b->draft->weights.head64;
+        if (m<=16 || m>96 || (l->kernel==K_HEAD96M)!=(m<=48) || !k.w) return -1;
+        PACK(k,m,PL_HEAD96_WGS);
+    }
+    case K_BASE96M: case K_BASE96: {
+        Dsv41Head k=d->base;
+        if (dsv41_head96_mode()>1) k.w=c->b->draft->weights.head64;
+        if (!decode || 5*b<=16 || b>16 || (l->kernel==K_BASE96M)!=(5*b<=48) || !k.w) return -1;
+        PACK(k,5*b,PL_HEAD96_WGS);
+    }
     case K_SEED_HEAD: {   /* Dsv41SeedHead: the target head on the T = batch run ends */
         const Dsv41DraftInputs *in=c->b->draft;
         const unsigned t=in->batch;
@@ -88,6 +119,16 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
         if (r>=5) return -1;
         PACK(d->markov[r],b,253*((b+15)/16));   /* 253 per 16-request block (phase 2; 253 at B <= 16) */
     case K_CONFIDENCE: PACK(d->confidence,b,5*b);
+    case K_DRAFT_LOOP: {
+        const Dsv41Markov *k=d->markov;
+        Dsv41DraftLoop v;
+        if (!decode || !dsv41_draft_loop_mode() || b>16 || !c->a->size[B_DLOOP]) return -1;
+        zfill((uint8_t *)&v,sizeof v);
+        v.ids=P(dsv41_buf_va(c->a,c->b,c->b->rank,B_DNEXT)); v.e=k->e; v.w=k->w; v.logits=k->logits; v.hidden=d->confidence.hidden; v.cw=d->confidence.w;
+        v.scores=d->confidence.scores; v.error=d->exchange[0].error; v.batch=b; v.rank=k->rank;
+        for (int j=0;j<4;j++) v.peer[j]=P(dsv41_buf_va(c->a,c->b,j,B_DLOOP));
+        PACK(v,b,PL_DLOOP_WGS);
+    }
     default: return -1;
     }
 #undef PACK

@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 LLVM_BIN ?= /opt/rocm/llvm/bin
 BUILD ?= build/head
@@ -19,7 +20,7 @@ $(BUILD)/%.co: $(BUILD)/%.s
 	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $(BUILD)/$*.o
 	$(LLVM_BIN)/ld.lld -shared $(BUILD)/$*.o -o $@
 $(BUILD)/%.bin: $(BUILD)/%.co $(CO2PLASM) $(TESTS)/check_select_barriers.py
-	python3 -B $(TESTS)/check_select_barriers.py $< --count $(if $(filter k_dsv41_embed k_dsv41_draft_tap,$*),0,1) --objdump $(LLVM_BIN)/llvm-objdump
+	python3 -B $(TESTS)/check_select_barriers.py $< --count $(if $(filter k_dsv41_embed k_dsv41_draft_tap,$*),0,$(if $(findstring draft_loop,$*),11,$(if $(findstring _head_wide,$*),4,1))) --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $* $(BUILD)/$*.asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
 .SECONDARY:
 $(BUILD)/k_dsv41_top_head.s $(BUILD)/k_dsv41_top_head48.s: kernels/k_dsv41_head.cpp dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
@@ -39,6 +40,12 @@ $(BUILD)/dsv41_draft_bind.o: dsv41_draft_bind.c dsv41_draft_bind.h dsv41_draft.h
 $(BUILD)/dsv41_advance.o: dsv41_advance.c dsv41_advance.h dsv41_head.h | $(BUILD)
 	$(CC) $(DRAFT_CFLAGS) -c $< -o $@
 .PHONY: draft-bind-check
+head-check: head64-check head96-check
+head96-check:
+	python3 -B $(TESTS)/test_head96_cpu.py
+head64-check:
+	python3 -B $(TESTS)/test_head64_cpu.py
+
 head-check: draft-bind-check
 draft-bind-check: $(BUILD)/dsv41_draft_bind.o $(BUILD)/dsv41_advance.o
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $(TESTS)/test_draft_bind.c $^ -o $(BUILD)/draft_bind
@@ -72,6 +79,32 @@ draft-dry: head $(BUILD)/draft_dry
 	$(BUILD)/draft_dry $(BUILD)
 
 draft-adapter: head $(BUILD)/draft_adapter
+
+# Draft sampling rounds + confidence in one launch (opt-in, checked by the engine).
+.PHONY: draft-loop
+draft-loop: $(BUILD)/k_dsv41_draft_loop.bin $(BUILD)/k_dsv41_draft_loop_direct.bin
+$(BUILD)/k_dsv41_draft_loop.s $(BUILD)/k_dsv41_draft_loop_direct.s: kernels/k_dsv41_draft_loop.cpp dsv41_draft_loop.h dsv41_draft.h kernels/dsv41_draft_ops.h kernels/dsv41_top.h dsv41_head.h kernels/dsv41_index_ops.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDL_KERNEL=$(basename $(notdir $@)) $(if $(findstring direct,$@),-DDL_DIRECT) -S $< -o $@
+
+# 64-column LM head for up to 16 rows (opt-in, checked by the engine): top and base, three load shapes.
+HEAD64 := $(foreach o,top base,$(foreach v,rows tiled tiled_nt,k_dsv41_$(o)_head64_$(v)))
+.PHONY: head64
+head64: $(foreach k,$(HEAD64),$(BUILD)/$(k).bin)
+$(foreach k,$(HEAD64),$(BUILD)/$(k).s): kernels/k_dsv41_head64.cpp dsv41_head64.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) $(if $(findstring _top_,$@),-DDS_GREEDY) $(if $(findstring _tiled,$@),-DDS_TILED) $(if $(findstring _nt,$@),-DDS_NT) -S $< -o $@
+
+# One-pass LM head for 17..48 and 49..96 rows (opt-in, checked by the engine).
+HEAD96 := $(foreach m,48 96,$(foreach o,top base,$(foreach v,rows tiled tiled_nt,k_dsv41_$(o)_head96_$(m)_$(v))))
+.PHONY: head96
+head96: $(foreach k,$(HEAD96),$(BUILD)/$(k).bin)
+$(foreach k,$(HEAD96),$(BUILD)/$(k).s): kernels/k_dsv41_head96.cpp dsv41_head96.h dsv41_head64.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) -DDS_RT=$(if $(findstring _48_,$@),3,6) $(if $(findstring _top_,$@),-DDS_GREEDY) $(if $(findstring _tiled,$@),-DDS_TILED) $(if $(findstring _nt,$@),-DDS_NT) -S $< -o $@
+
+# 128x64 LM head for steps of many rows (opt-in, checked by the engine): top and base.
+.PHONY: head-wide
+head-wide: $(BUILD)/k_dsv41_top_head_wide.bin $(BUILD)/k_dsv41_base_head_wide.bin
+$(BUILD)/k_dsv41_top_head_wide.s $(BUILD)/k_dsv41_base_head_wide.s: kernels/k_dsv41_head_wide.cpp dsv41_head_wide.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) $(if $(findstring _top_,$@),-DDS_GREEDY) -S $< -o $@
 
 # Optional seed-only LM head. The standard head targets are unchanged.
 .PHONY: seed-head

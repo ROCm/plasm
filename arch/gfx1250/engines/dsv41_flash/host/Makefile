@@ -21,17 +21,22 @@ deps:
 	$(MAKE) -C $(FLASH) kernels NASM_216=$(NASM) NASM_301=$(NASM)
 	$(MAKE) -C $(FLASH)/e24a kernels NASM_216=$(NASM)
 	$(MAKE) -C $(FLASH)/e24b kernels NASM_216=$(NASM)
-	cd $(FLASH) && $(MAKE) -f Index.mk index select select-pack query query-weights index-key NASM=$(NASM)
+	cd $(FLASH) && $(MAKE) -f Index.mk index select select-pack select1 select96 query query-weights index-key NASM=$(NASM)
 	cd $(FLASH) && $(MAKE) -f Ksp.mk ksp NASM=$(NASM)
 	cd $(FLASH) && $(MAKE) -f MqaIndexer.mk mqa-indexer indexer-topk NASM=$(NASM)
-	cd $(FLASH) && $(MAKE) -f Head.mk head seed-head NASM=$(NASM)
+	cd $(FLASH) && $(MAKE) -f Head.mk head seed-head head64 head96 head-wide draft-loop NASM=$(NASM)
 	$(MAKE) -C ../hc/hc_test blobs NASM=$(NASM)
 
 # this tree: GEMM and attention from the committed asm, the offload copy kernel, the _big variants
 GEMM_ASM := $(wildcard gemm_build/k_*.asm) $(wildcard opus_build/k_*.asm)
-own: $(GEMM_ASM:.asm=.bin)
+own: $(GEMM_ASM:.asm=.bin) gemm_build/k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2_4k.bin
 	$(MAKE) -C offload blob NASM=$(NASM)
 	NASM=$(NASM) sh big_build/build.sh
+# the 2,048-row build: the same code with the row limit 4096 (gemm_src/dsv41_gemm_mxfp8_wob_128x160.cu: a.M > 1024)
+gemm_build/k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2_4k.bin: gemm_build/k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.asm
+	sed 's/dd 0xbf02ff2e, 0x00000400 /dd 0xbf02ff2e, 0x00001000 /' $< > $(@:.bin=.gen)
+	test "$$(diff $< $(@:.bin=.gen) | grep -c '^>')" = 1
+	$(NASM) -f bin -Igemm_build/ $(@:.bin=.gen) -o $@
 %.bin: %.asm
 	$(NASM) -f bin $< -o $@
 
@@ -43,6 +48,7 @@ loader/engram_lut.u32: loader/make_engram_lut.py
 
 test:
 	$(MAKE) -C plan test
+	$(MAKE) -C $(FLASH)/loader test-pack
 	cd $(FLASH) && $(MAKE) -f Index.mk plan-check compression-check select-pack-check select-wide-check NASM=$(NASM)
 	$(MAKE) -C offload test NASM=$(NASM)
 	$(MAKE) -C engine test test-select-pack

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Per-call index fanout. The seed never survives as a cache key. Runs,
  * page maps, tails and the YaRN mirror must be shared and immutable until
  * all four bindings are complete. No loads from the four wire buffers.
@@ -81,6 +82,7 @@ static int ix_publish(Dsv41Engine *e, int r) {
     const uint64_t dc = (uintptr_t)in->candidates - (uintptr_t)e->index_in[0]->candidates;
     const uint64_t dt = (uintptr_t)in->tiles - (uintptr_t)e->index_stage->tiles;
     const uint64_t db = (uintptr_t)w - (uintptr_t)s;
+    const uint64_t dy = s->one_groups[0] | s->one_groups[1] | s->one_groups[2] | s->many_groups[0] | s->many_groups[1] | s->many_groups[2] ? IV(B_SEL_SYNC) - I0(B_SEL_SYNC) : 0;   /* B_SEL_PAIRS: same arena */
     unsigned nt = 0;
     for (int f = 0; f < 3; f++) {
         const Dsv41IndexSize *z = &s->plans[f].size;
@@ -146,6 +148,31 @@ static int ix_publish(Dsv41Engine *e, int r) {
                 t.pids = local;
             }
             u->tasks[l][i] = t;
+        }
+        /* K_SELECT1: the same tasks, one list. dsv41_buf_va is one base per rank for arena buffers. */
+        h->one_groups[f] = w->one_groups[f] = s->one_groups[f];
+        h->one_arg[f] = s->one_arg[f];
+        if (s->one_groups[f]) h->one_arg[f].tasks = w->one[f];
+        w->one_arg[f] = h->one_arg[f];
+        h->many_groups[f] = w->many_groups[f] = s->many_groups[f];
+        h->many_arg[f] = s->many_arg[f];
+        if (s->many_groups[f]) {
+            h->many_arg[f].tasks = w->many[f]; h->many_arg[f].owner = w->owner[f];
+            memcpy(w->owner[f], s->owner[f], s->many_groups[f] * sizeof s->owner[f][0]);
+        }
+        w->many_arg[f] = h->many_arg[f];
+        prior = local = NULL;
+        for (unsigned i = 0; (s->one_groups[f] || s->many_groups[f]) && i < a->select_count[2]; i++) {
+            Dsv41Select1Task t = s->one_groups[f] ? s->one[f][i] : s->many[f][i];
+#define REBASE(field, delta) if (t.field) t.field = (void *)((uintptr_t)t.field + (delta))
+            REBASE(scores, ds); REBASE(ids, dc); REBASE(ids_out, dc);
+            REBASE(mapped_out, t.k == 2048 ? dc : dp); REBASE(sync, dy); REBASE(pairs, dy);
+#undef REBASE
+            if (ix_local_pids > 0 && e->tcache && t.pids) {
+                if (t.pids != prior) { prior = t.pids; local = ix_local_table(in, prior, f); }
+                t.pids = local;
+            }
+            if (s->one_groups[f]) w->one[f][i] = t; else w->many[f][i] = t;
         }
         if (f < 2) {
             memcpy(w->key_rot[f], s->key_rot[f], a->size.appends * sizeof s->key_rot[0][0]);
@@ -214,6 +241,15 @@ static void ix_digest(const Dsv41IndexBound *w, uint64_t d[8]) {
         d[0] = ix_fnv(d[0], p->select, sizeof p->select);
         d[1] = ix_fnv(d[1], p->scores, p->score_count * sizeof p->scores[0]);
         for (int l = 0; l < 3; l++) d[2] = ix_fnv(d[2], p->tasks[l], p->select_count[l] * sizeof p->tasks[l][0]);
+        d[2] = ix_fnv(d[2], &w->one_groups[f], sizeof w->one_groups[f]);
+        d[2] = ix_fnv(d[2], &w->one_arg[f], sizeof w->one_arg[f]);
+        d[2] = ix_fnv(d[2], &w->many_groups[f], sizeof w->many_groups[f]);
+        d[2] = ix_fnv(d[2], &w->many_arg[f], sizeof w->many_arg[f]);
+        if (w->many_groups[f]) {
+            d[2] = ix_fnv(d[2], w->many[f], p->select_count[2] * sizeof w->many[f][0]);
+            d[2] = ix_fnv(d[2], w->owner[f], w->many_groups[f] * sizeof w->owner[f][0]);
+        }
+        if (w->one_groups[f]) d[2] = ix_fnv(d[2], w->one[f], p->select_count[2] * sizeof w->one[f][0]);
         if (f < 2) {
             const Dsv41CompressionPlan *c = w->compression + f;
             d[3] = ix_fnv(d[3], c, 16);
@@ -254,6 +290,9 @@ static int ix_check_rank(Dsv41Engine *e, int r, const char **why) {   /* thread-
             for (unsigned i = 0; i < z->select_count[2]; ++i) {
                 Dsv41SelectTask *t = &z->tasks[2][i];
                 if (t->pids) t->pids = ix_local_table(e->index_in[r], t->pids, f);
+                const int one = e->index_out[r]->one_groups[f] != 0;
+                Dsv41Select1Task *o = one ? &e->index_out[r]->one[f][i] : &e->index_out[r]->many[f][i];
+                if ((one || e->index_out[r]->many_groups[f]) && o->pids) o->pids = ix_local_table(e->index_in[r], o->pids, f);
             }
         }
         ix_digest(e->index_out[r], b);

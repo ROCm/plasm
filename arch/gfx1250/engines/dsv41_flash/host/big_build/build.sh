@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Build the large prefill and speculative decode variants. CHECK=1 also
 # compares each default variant to its counterpart from Head.mk.
 set -e
@@ -43,5 +46,7 @@ k_dsv41_head k_dsv41_head48 -DDS_HEAD48
 k_dsv41_markov k_dsv41_markov
 k_dsv41_top_exchange k_dsv41_top_exchange
 LIST
+# the 2,048-row build: the target exchange with 2,048 rows a rank (B_DTBOX of dsv41_step_plan.c)
+one k_dsv41_top_exchange k_dsv41_top_exchange k_dsv41_top_exchange_2k "$(echo "$P2" | sed 's/XCHG_GUARD=1024u/XCHG_GUARD=2048u/') -DDSV41_XCHG_TARGET=2048u"
 cp gemm_build/k_dsv41_gemm_mxfp8_m6_kw4.bin big_build/k_dsv41_gemm_mxfp8_m6_kw4_big.bin   # row slabs (VGPR-scale fix)
 ls big_build/*_big.bin

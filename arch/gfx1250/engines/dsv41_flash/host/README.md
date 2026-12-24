@@ -54,6 +54,10 @@ Opt-in environment variables:
   Draft layers use 40 through 42 and their final launches use 43. Readback and offload stay single-copy.
   With multiple copies the startup log reports executable bytes per GPU including padding and guards.
   Compare whole steps across batch sizes, including host enqueue time, before changing the default.
+- `DSV41_WEIGHT_PACK=1|2` (default 0): small weights share pages of 2 MB instead of a 64 KB step each, so a launch needs fewer
+  address translations. 1: the two seams of every layer, one page each. 2: every weight below 2 MB, grouped by kernel in the order of
+  the launches. Same bytes, other addresses; the routed experts and all weights from 2 MB on do not move. Not with `PLASM_VA_2M=0`.
+  The startup log reports the number of pages. Rules and planner: `../loader/dsv41_weight_pack.h`.
 - `DSV41_SEAM_TG1=1` and `DSV41_SEAM_TG2=1`: small-M seam builds, from `../hc`.
 - `DSV41_SEAM_TG1_V2=1`: the tg1 clusters run the second-flow build. Needs `DSV41_SEAM_TG1=1`, `DSV41_SEAM_PUSH=1` and
   `DSV41_SEAM_CLUSTER=1`. Default off. With it, `DSV41_SEAM_TG1_MAX` accepts 16..96 instead of 16..64.
@@ -67,6 +71,17 @@ Opt-in environment variables:
   native compact weight scales. It takes priority over K4 at those row counts. The normal dispatch applies outside that range.
   Set `DSV41_GEMM_TDM=10` and `DSV41_GEMM_TDM5=3` to select all four weights. Only WQ_B and WO_B need expanded scales.
   Rebuild with `sh gemm_src/build_tdm5.sh OUT`. Startup checks the image size and FNV-1a checksum.
+- The server prints one line `active switches:` with every `DSV41_*` variable that is set and not 0. `make -C serve server-dry-test-sets`
+  runs each opt-in switch alone and the switch sets of `serve/server_dry_sets.txt` (1, 16, 64 and 512 clients) with exact streams.
+- `DSV41_HEAD_WIDE=1|2`: the target head and the draft base head with 128 rows x 64 columns per workgroup
+  (`k_dsv41_top_head_wide.bin`, `k_dsv41_base_head_wide.bin`), same scores bit for bit. 1: above 96 target / 80 draft rows,
+  2: above 16 rows (not with `DSV41_HEAD96`). Steps above 1,024 rows keep the normal head. Startup checks the image size and FNV-1a checksum.
+- `DSV41_PREFILL_SHORT=n` (1..1024, not with `--batch-prefill` / `--burst-prefill`): prefill rows go to the request with the
+  fewest remaining prompt rows first, less n rows for every step since its admission, so a long prompt is delayed but
+  not starved. Unset: slot order.
+- `DSV41_RIDE=1` (wide decode build, `--big-prefill`): when an iteration has decode and prefill rows and does not fit a
+  normal step, both run as one mixed step of up to the big step rows. Unset: a prefill step, then a decode step.
+  The target head then runs on the prefill rows too, so use it with `DSV41_HEAD_WIDE=1`.
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_MOE_GU_MID=1`: the 8-wave GU kernel for 17 to 96 rows. It needs `DSV41_MOE_GU_TILE=1` and `DSV41_MOE_GU_SH_K4=1`.
 - `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).
@@ -84,7 +99,33 @@ Opt-in environment variables:
   Build both with `make blobs`. A missing or mismatched packed image fails engine initialization
   when enabled. Update its byte count and FNV-1a in `engine/dsv41_engine.c` after a reviewed rebuild.
   The separate 512-thread wide build is unchanged.
+- `DSV41_SPLIT_LAYER=1|2` starts the GPUs with the launches before that layer, then builds and enqueues the
+  rest while they run. Needs `--host-threads 1 --par-enqueue 1`; other steps run as before. An error after the
+  first doorbell drains the queues and stops the engine. `DSV41_WORKER_SPIN_US=N` keeps the worker threads awake
+  for N us after a job.
+- `DSV41_SELECT1=1` runs the two or three selection rounds of an index layer as one launch of up to
+  252 workgroups, for steps of up to 7 rows where every row needs a selection of at most 262,144 scores.
+  Other steps keep the separate rounds. Work groups wait for each other, so the queue barriers must be on
+  (no overlap mode). Same results as the separate rounds. The engine checks the image identity.
 
+- `DSV41_SELECT96=1` does the same as `DSV41_SELECT1` for steps of 8 to 96 rows, with its own image
+  (`k_dsv41_select96.bin`): each row gets the workgroups that its context length needs, 200 to 2,600 per launch. A step
+  keeps the separate rounds in the layers where a row has at most 512 scores to select from, or more than about 245,000.
+  Adds 8 MB of scratch per rank.
+- `DSV41_PAR=mask` (decode steps of up to 16 rows) moves independent launches next to each other and starts them
+  together: 1 compressor, CSA2 and index key/query, 2 draft context beside the last attention, the head and its
+  exchange, 4 Engram beside the attention of the layer before. A launch joins only if it writes nothing that a
+  running one reads or writes, reads nothing that a running one writes, and waits for nobody. Needs
+  `--par-enqueue 1`; bit 4 needs `DSV41_SPLIT_LAYER` 0 or 2.
+- `DSV41_DRAFT_LOOP=1|2` runs the five draft sampling rounds and the confidence scores of up to 16 requests as one
+  launch instead of 11; same tokens and scores. The ranks exchange their keys inside the launch. 1: one workgroup
+  reads the peers' keys and wakes the others. 2: every workgroup reads them. Needs four GPUs, no overlap mode.
+- `DSV41_HEAD64=1|2|3` runs the target head and the draft base head of up to 16 rows with 64 columns per
+  workgroup and a deep load window; same scores bit for bit. 1 keeps the weight layout. 2 reads a tiled copy of
+  the head weights that the loader builds (331 MB more per rank). 3 is 2 with non-temporal weight loads.
+- `DSV41_HEAD96=1|2|3` runs the target head and the draft base head of 17 to 96 rows in one pass over the weights,
+  with 64 columns per workgroup; same scores bit for bit. The modes are those of `DSV41_HEAD64`, and both switches
+  share the tiled copy of the weights. 17 to 48 and 49 to 96 rows have separate images (96 and 192 KiB of LDS).
 - `DSV41_GEMM_C8=<mask>` (1 WO_A, 2 WQKV_A, 3 both; needs `DSV41_GEMM_PLANE=1`): at 2 <= M <= 16 these GEMMs split K over an
   8-workgroup hardware cluster (`k_dsv41_gemm_mxfp8_c8.bin`), with 1 MiB of partial sums in the arena.
 - `DSV41_WQB_IN=1` (needs `DSV41_GEMM_K8` bits 4 and 8): at M <= 16 `k_dsv41_wqb_in.bin` does the query and KV prep and WQ_B in one
@@ -99,9 +140,15 @@ inbox. Only the consumer drops the queue barrier. Both AGENT fences remain.
 The first dispatch keeps its SYSTEM acquire. The kernels, slot protocol,
 timeouts and error flag are unchanged.
 
-The decimal mask selects WO_B (1) and AR_PUSH (2). Add 8 to admit TG8
+The decimal mask selects WO_B (1), AR_PUSH (2), shared MoE DN (4) and the single-launch MoE (64). Add 8 to admit TG8
 consumers. For example, 11 enables WO_B and AR_PUSH for TG1, TG2 and TG8.
-Shared DN always retains its queue barrier.
+Bit 4 needs `DSV41_MOE_DN_TILE=1` and applies to the DN that pushes itself (at most 16 rows).
+Bit 64 needs `DSV41_MONO_MOE=1`. This kernel reads B_XN and B_XQ, which the seam behind it writes. The order comes from the inbox:
+it pushes a row only after its last read of that row, and the seam stores a row only after it got it. No other pair may share a buffer.
+Use 15 for the separate MoE kernels, 79 for the single launch. Both bits are off unless set.
+Add 16 (use 27) to also start the seam behind the cluster build of WO_B (`DSV41_GEMM_C512` with bit 64, 65 to 96 rows).
+Without it that build keeps its barrier, and a step of 96 rows loses the early start of the 40 seams behind WO_B in the main layers.
+The server prints how many seams started early.
 Unset the variable or use 0 for the normal schedule. A nonzero mask needs the
 updated runtime, complete kernel loading and four physical GPUs. Leave it
 unset for CPU simulations.

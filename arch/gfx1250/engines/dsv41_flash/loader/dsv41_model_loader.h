@@ -78,6 +78,7 @@ typedef struct Dsv41LoadConfig {
     int         skip_engram_tables;     /* 1 => skip 202.76 GB host-pinned embed.{weight,scale} */
     int         skip_global_weights;    /* 1 => skip global embed/head/final/markov/conf weights */
     int         skip_fused_shared_fp8;  /* 1 => omit raw W_SH8_GU / W_SH8_DN (default 0: load both) */
+    int         tile_head;              /* 1 => also build draft_weights.head64, a tiled copy of the head (DSV41_HEAD64=2|3) */
     int         tile_moe_gu;            /* 1 => repack routed W1/W3 into 16xK128 tiles (DSV41_MOE_GU_TILE=1) */
     int         plane_gemm;             /* 1 selects contiguous 16-byte lane loads for dense GEMM */
     int         ws_n32k4;               /* mask (bit = ws_n32k4_slot): also load the n32k4 weight scales of these
@@ -87,6 +88,8 @@ typedef struct Dsv41LoadConfig {
                                          * local expert e % (E / 4) (96 of 384 target, 32 of 128 draft). Tiled GU
                                          * [2304, 5120] and DN [5120, 2304]; needs tile_moe_gu and tile_moe_dn.
                                          * All other weights keep the TP4 layout. */
+    int         weight_pack;            /* small weights share 2 MB pages (dsv41_weight_pack.h): 1 the seams, 2 all below
+                                         * 2 MB. alloc_vram must then put a request of 2 MB on a 2 MB border (default 0) */
     int         skip_header_verify;     /* 1 => skip full dsv41_verify_shard_headers_ex (not recommended) */
 
     /* Per-rank Index scratch sizing (0 => skip index scratch allocation) */
@@ -140,6 +143,7 @@ typedef struct Dsv41Model {
     uint32_t           tensors_skipped_vision;
     uint32_t           shards_verified;
     uint32_t           wref_slots_populated;
+    uint32_t           weight_pack_pages;   /* shared 2 MB pages per rank, included in weight_vram_per_rank */
 
     /* Internal allocation ledger (freed by dsv41_model_free) */
     Dsv41MemOps        mem_ops;

@@ -13,6 +13,53 @@
 int dsv41_append_draft(Dsv41Plan *p,uint32_t M,uint32_t batch,int seed_only) {
     return dsv41_append_draft_rows(p,M,batch,seed_only?0:M);
 }
+/* first launch of layer L with this kernel, or with these weights if kernel is 0; -1: none */
+static int par_find(const Dsv41Plan *p,int L,int kernel,int wt) {
+    for (uint32_t i=0;i<p->n;i++)
+        if (p->l[i].layer==L && (kernel ? p->l[i].kernel==kernel : p->l[i].wt==wt)) return (int)i;
+    return -1;
+}
+/* move launch `from` up to the place behind launch `to` */
+static int par_move(Dsv41Plan *p,int from,int to) {
+    if (from<0 || to<0 || from<=to) return -1;
+    const Dsv41Launch l=p->l[from];
+    for (int i=from;i>to+1;i--) p->l[i]=p->l[i-1];
+    p->l[to+1]=l;
+    return 0;
+}
+static int par_attn(const Dsv41Plan *p,int L) {
+    const int i=par_find(p,L,K_ATTN_INV,0);
+    return i>=0 ? i : par_find(p,L,K_ATTN,0);
+}
+static int par_reorder(Dsv41Plan *p) {
+    int bad=0;
+    if (g_par & PL_PAR_INDEX) for (int L=0;L<PL_LAYERS;L++) {
+        if (!dsv41_layer_owner(L)) continue;
+        const int a=par_find(p,L,0,W_WQKV_A), wq=par_find(p,L,K_WQB_IN,0);
+        if (a<0 || p->l[a+1].wt!=W_COMP || p->l[a+2].kernel!=K_CSA2 || p->l[a+3].kernel!=K_INDEX_KEY ||
+            p->l[a+4].kernel!=(wq>=0?K_WQB_IN:K_DUAL_QKV)) return -1;
+        /* plain:   wqkv_a comp | wqb_in csa2 | key iqw    or  wqkv_a comp | dual_qkv csa2 | wq_b key iqw
+         * cluster: nothing runs beside a cluster launch, so everything behind it moves one place */
+        const int clu=p->l[a].cluster>1;
+        bad|=par_move(p,a+4,clu?a:a+1);              /* wqb_in / dual_qkv before comp / csa2 */
+        if (wq<0) bad|=par_move(p,a+5,clu?a+2:a+3);  /* wq_b before csa2 / key */
+    }
+    if (g_par & PL_PAR_ENGRAM) for (int L=1;L<PL_LAYERS;L++) {
+        if (!dsv41_layer_engram(L)) continue;
+        int at=par_find(p,L-1,K_WQB_IN,0);
+        if (at<0) at=par_find(p,L-1,K_DUAL_QKV,0);
+        bad|=par_move(p,par_find(p,L,K_ENGRAM_GATHER,0),at);
+        bad|=par_move(p,par_find(p,L,0,W_ENG_WKV),par_attn(p,L-1));
+    }
+    if (g_par & PL_PAR_DRAFT) {
+        const int x=par_find(p,PL_LAYERS,K_TOP_EXCHANGE,0);
+        if (x<1 || p->l[x-1].wr[0]!=B_LOGIT_TOP) return -1;
+        bad|=par_move(p,par_find(p,40,0,W_DKV),x);
+        bad|=par_move(p,par_find(p,40,K_DNORM,0),x-1);
+        bad|=par_move(p,par_find(p,40,0,W_DPROJ),par_attn(p,39));
+    }
+    return bad;
+}
 int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     const int seed_only = !v;
     if (!p || !p->n || !M || M>PL_MAX_M_BIG || (M>PL_MAX_M && (v ? M>DSV41_DRAFT_VERIFY_M : !(p->flags & PL_MID_PREFILL))) ||
@@ -68,13 +115,22 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     }
     c.layer=43;
     seam(&c,&st,slot,0,1);
-    emit(&c,c.M<=16?K_BASE16:K_BASE,2020*cdiv(c.M,c.M<=16?16:48),
+    const int h64=g_head64 && c.M<=16,h96=g_head96 && c.M>16 && c.M<=80;
+    if (g_par && M<=16 && (p->flags & PL_FUSE_EPI) && !c.err && par_reorder(p)) return -4;
+    const int hw=!h96 && dsv41_head_wide_runs(c.M,1);
+    emit(&c,hw?K_BASE_WIDE:h96?(c.M<=48?K_BASE96M:K_BASE96):h64?K_BASE64:c.M<=16?K_BASE16:K_BASE,
+         hw?dsv41_head_wide_groups(c.M):h96?PL_HEAD96_WGS:h64?PL_HEAD64_WGS:2020*cdiv(c.M,c.M<=16?16:48),
          RD(B_XN),WR(B_DLOGITS));
 
     // Round j consumes prior IDs and mutates only column j of the base
     // logits. Exchange writes column j+1 of next. No second local max
     // buffer is needed because the preceding exchange cleared LOGIT_TOP.
     c.M=batch;
+    if (g_draft_loop && batch<=16) {   /* the same rounds in one launch; the base logits stay as they are */
+        Dsv41Launch *l=emit(&c,K_DRAFT_LOOP,PL_DLOOP_WGS,RD(B_DLOGITS,B_DNEXT,B_XB),WR(B_DLOOP,B_DNEXT,B_DCONF,B_DERR));
+        if (l) l->acc=l->epi_zero=1;   /* the sync block is ready for the next launch at the end */
+        return c.err;
+    }
     for (uint16_t j=0;j<5;j++) {
         Dsv41Launch *l=emit(&c,K_MARKOV,253*cdiv(batch,16),RD(B_DLOGITS,B_DNEXT),WR(B_LOGIT_TOP));   /* 253 per 16-request block */
         if (l) {l->acc=1;l->round=j;}

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Text batch -> engine step glue. See dsv41_engine_text.h.
  */
 #include "dsv41_engine_text.h"
@@ -33,6 +34,7 @@ static int wire_copy(const void *src, int r) {
 
 int dsv41_engine_text_step(Dsv41Engine *e, Dsv41EngineText *x, const char **why) {
     const Dsv41TextBatch *t = &x->t;
+    if (e->split_dead) { *why = "engine stopped after an error in a running split step"; return -14; }
     if (x->stepped) { *why = "previous text step not finished"; return -1; }
     if (!t->rows || t->rows > e->max_m || !t->batch || t->batch > (t->plain ? DSV41_MAX_RUNS : (uint32_t)DSV41_DRAFT_MAX) ||
         (t->plain && (!t->seed || t->no_logits)) ||

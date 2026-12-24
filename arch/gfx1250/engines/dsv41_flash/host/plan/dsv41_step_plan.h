@@ -16,9 +16,10 @@
 #ifndef DSV41_STEP_PLAN_H
 #define DSV41_STEP_PLAN_H
 #include <stdint.h>
+#include "dsv41_rows.h"   /* DSV41_ROWS */
 
 #define PL_MAX_M        96          /* rows per step (16 requests x 6 verify rows) */
-#define PL_MAX_M_BIG    1024        /* rows of a big step: mid-prefill chunks only (PL_MID_PREFILL, no logits) */
+#define PL_MAX_M_BIG    DSV41_ROWS  /* 1024, or 2048 in the 2,048-row build: rows of a big step: mid-prefill chunks only (PL_MID_PREFILL, no logits) */
 #define PL_SLAB         96          /* row tile of the big GEMM / router variants */
 #define KC_SEAM_BIG     4096u       /* B_COUNTERS byte offsets of big steps: seam ceil(M/4) u32 (<= 1 KB) */
 #define KC_GEMM_BIG     8192u       /* GEMM epilogue blocks x slabs (<= 768 u32 per slab) */
@@ -62,6 +63,15 @@ typedef enum {
     K_MOE_GU_SH,      /* routed GU + implicit shared chunks (tasks n_tasks..n_tasks+ceil(M/16)-1, FP8 weights) */
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_MOE_MONO,       /* k_dsv41_moe_mono_m16_e384: router + routed GU / DN + shared expert + push in one launch (target layers) */
+    K_SELECT1,        /* k_dsv41_select1: all K_SELECT rounds of an index layer in one launch (index planner) */
+    K_SELECT96,       /* k_dsv41_select96: the same for 8..96 rows (DSV41_SELECT96) */
+    K_HEAD64,         /* k_dsv41_top_head64_*: K_HEAD16 with 64 columns per workgroup (DSV41_HEAD64) */
+    K_BASE64,         /* k_dsv41_base_head64_*: K_BASE16 the same way */
+    K_DRAFT_LOOP,     /* k_dsv41_draft_loop*: the five K_MARKOV + K_TOP_EXCHANGE rounds and K_CONFIDENCE in one launch */
+    K_HEAD96M,        /* k_dsv41_top_head96_48_*: K_HEAD in one weight pass, 17..48 rows (DSV41_HEAD96) */
+    K_HEAD96,         /* k_dsv41_top_head96_96_*: 49..96 rows */
+    K_BASE96M,        /* k_dsv41_base_head96_48_*: K_BASE the same way */
+    K_BASE96,         /* k_dsv41_base_head96_96_* */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -82,6 +92,8 @@ typedef enum {
     K_GEMM_ENG_256,   /* Engram LDS cluster TDM MXFP8 GEMM: m256n416f (M 513..1024) */
     K_GEMM_ENG_END = K_GEMM_ENG_128 + 2,
     K_GEMM_WOB_128X160 = K_GEMM_ENG_END, /* WO_B 128x160 K=256 cluster TDM c4x2 PUSH-only (M 513..1024) */
+    K_HEAD_WIDE,      /* k_dsv41_top_head_wide: K_HEAD with 128 rows x 64 columns per workgroup (DSV41_HEAD_WIDE) */
+    K_BASE_WIDE,      /* k_dsv41_base_head_wide: K_BASE the same way */
     K_COUNT
 } Dsv41Kernel;
 
@@ -111,6 +123,9 @@ typedef enum {
     B_GEMM_PART,      /* K_GEMM_C8 partial sums; size 0 (not in the arena) while the opt-in is off */
     B_QKV_F,          /* WQKV_A output [16][1792] f32 for K_WQB_IN: overwritten, never accumulated, never zeroed */
     B_MOE_SYNC,       /* K_MOE_MONO counters + error word: zero between launches; size 0 while the opt-in is off */
+    B_SEL_SYNC,       /* K_SELECT1 handshake: zero between launches; size 0 while the opt-in is off */
+    B_SEL_PAIRS,      /* K_SELECT1 scratch */
+    B_DLOOP,          /* K_DRAFT_LOOP sync block, written by all ranks; size 0 while the opt-in is off */
     B_COUNT
 } Dsv41Buf;
 
@@ -240,6 +255,57 @@ int  dsv41_launch_gu_mid(const Dsv41Launch *l);
 void dsv41_kernels_use_moe_mono(int on);
 int  dsv41_moe_mono_enabled(void);
 int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags);
+/* opt-in (DSV41_HEAD64): heads of up to 16 rows run K_HEAD64 / K_BASE64. mode 1: the row-major head weights;
+ * 2 and 3: Dsv41DraftWeights.head64 (tiled), 3 with non-temporal loads. Set before loading kernels and planning. */
+#define PL_HEAD64_WGS 505u
+#define PL_HEAD64_LDS 32768u
+int  dsv41_kernels_use_head64(int mode);   /* 0..3, else -1 */
+int  dsv41_head64_mode(void);
+/* opt-in (DSV41_HEAD96): heads of 17..96 rows run K_HEAD96M / K_HEAD96 and K_BASE96M / K_BASE96. Same modes and weights as head64. */
+#define PL_HEAD96_WGS 505u
+#define PL_HEAD96_LDS_MID 98304u
+#define PL_HEAD96_LDS 196608u
+int  dsv41_kernels_use_head96(int mode);   /* 0..3, else -1 */
+int  dsv41_head96_mode(void);
+static inline int dsv41_kernel_is_head96(int k) { return k == K_HEAD96M || k == K_HEAD96 || k == K_BASE96M || k == K_BASE96; }
+/* opt-in (DSV41_DRAFT_LOOP): verify steps of up to 16 runs end with K_DRAFT_LOOP. mode 1: one group reads the peers'
+ * keys and wakes the others; 2: every group reads them. The groups wait for each other and for the other ranks: the
+ * launch needs its queue barrier and four GPUs. Set before dsv41_arena_init. */
+#define PL_DLOOP_WGS  253u
+#define PL_DLOOP_LDS  10592u
+#define PL_DLOOP_SYNC 12288u     /* bytes; zero once at setup */
+int  dsv41_kernels_use_draft_loop(int mode);   /* 0..2, else -1 */
+int  dsv41_draft_loop_mode(void);
+/* last launch of a step with draft outputs */
+static inline int dsv41_kernel_ends_decode(int k) { return k == K_CONFIDENCE || k == K_DRAFT_LOOP; }
+/* opt-in (DSV41_PAR=mask): decode steps of up to 16 rows are reordered so that launches that share no written buffer
+ * are neighbours; the engine then starts them together (en_par_kind). Bit 1: compressor, CSA2 and index key beside the
+ * attention input launches of the owner layers. Bit 2: draft context (dproj, norm, dkv) beside the last target
+ * attention, the head and its exchange. Bit 4: Engram gather and GEMM beside the attention of the layer before.
+ * Every pair of launches that share a written buffer keeps its order (test_par). Needs PL_FUSE_EPI. */
+#define PL_PAR_INDEX  1
+#define PL_PAR_DRAFT  2
+#define PL_PAR_ENGRAM 4
+int  dsv41_kernels_use_par(int mask);      /* 0..7, else -1 */
+int  dsv41_par_mask(void);
+/* opt-in (DSV41_SELECT1=1): the index planner replaces the K_SELECT rounds of a layer by one K_SELECT1 launch where
+ * dsv41_select1_plan() accepts the step. The template keeps K_SELECT. The workgroups wait for each other, so the
+ * launch needs its queue barrier. Set before dsv41_arena_init. */
+#define PL_SEL1_BLOCK 256u
+#define PL_SEL1_LDS   87360u
+#define PL_SEL1_WGS   252u
+#define PL_SEL1_SYNC  8064u      /* bytes: 14 tasks x 72 u64 */
+#define PL_SEL1_PAIRS 688128u    /* bytes: 14 tasks x 6144 u64 */
+void dsv41_kernels_use_select1(int on);
+/* opt-in (DSV41_SELECT96=1): the same for steps of 8..96 rows where dsv41_select96_plan() accepts the layer. Shares the two buffers. */
+#define PL_SEL96_MIN_M 8u
+#define PL_SEL96_LDS   87360u
+#define PL_SEL96_WGS   4096u
+#define PL_SEL96_SYNC  110592u    /* bytes: 192 tasks x 72 u64 */
+#define PL_SEL96_PAIRS 7864320u   /* bytes: 192 tasks x 5120 u64 */
+void dsv41_kernels_use_select96(int on);
+int  dsv41_select96_enabled(void);
+int  dsv41_select1_enabled(void);
 /* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
 #define PL_GU_BIG_BLOCK 192u
 #define PL_GU_BIG_LDS   12288u
@@ -350,7 +416,7 @@ static inline int dsv41_kernel_is_c512(int k) { return k >= K_GEMM_C512_0 && k <
 #define PL_ENG_BIGM_BLOCK     128u
 #define PL_ENG_BIGM_MIN_M     384u
 #define PL_ENG_BIGM_SPLIT_M   512u
-#define PL_ENG_BIGM_MAX_M     PL_MAX_M_BIG
+#define PL_ENG_BIGM_MAX_M     1024u   /* the kernel returns above 4 row tiles of 256; more rows run the general GEMM */
 #define PL_ENG_BIGM_N         25600u
 #define PL_ENG_BIGM_KP        6144u
 #define PL_ENG_BIGM_N_CLUST   31u
@@ -360,12 +426,21 @@ void dsv41_kernels_use_engram_bigm(int on);
 int  dsv41_engram_bigm_enabled(void);
 static inline int dsv41_kernel_is_engram_bigm(int k) { return k >= K_GEMM_ENG_128 && k < K_GEMM_ENG_END; }
 /* opt-in (DSV41_GEMM_WOB_128X160=1, needs DSV41_GEMM_PLANE=1, PL_FUSE_EPI and cluster packets):
- * W_WO_B (5120 x 2048, EPI_PUSH) 128x160 K=256 c4x2 cluster TDM GEMM for M 513..1024 (256 WGs, cl=8). */
+ * W_WO_B (5120 x 2048, EPI_PUSH) 128x160 K=256 c4x2 cluster TDM GEMM for M 513..PL_MAX_M_BIG (cl=8: 32 column tiles of
+ * 160, 512 rows and four K blocks a cluster). The kernel of M <= 1024 writes nothing above that, so the 2,048-row build loads the
+ * _4k image: the same code with the row limit 4096. */
 #define PL_WOB_128X160_MIN_M   513u
 #define PL_WOB_128X160_MAX_M   PL_MAX_M_BIG
 #define PL_WOB_128X160_BLOCK   128u
 #define PL_WOB_128X160_CLUSTER 8u
-#define PL_WOB_128X160_WGS     256u
+#define PL_WOB_128X160_WGS(M)  (128u * (((M) + 511u) / 512u))   /* 256 at 513..1024, 512 at 1537..2048 */
+#if PL_MAX_M_BIG > 1024
+#define PL_WOB_128X160_BLOB    "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2_4k.bin"
+#define PL_WOB_128X160_FNV     UINT64_C(0x2e196aa720081a3e)
+#else
+#define PL_WOB_128X160_BLOB    "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin"
+#define PL_WOB_128X160_FNV     UINT64_C(0xbede0052d1d3b46a)
+#endif
 #define PL_WOB_128X160_LDS     311616u
 void dsv41_kernels_use_wob_128x160(int on);
 int  dsv41_wob_128x160_enabled(void);
@@ -435,6 +510,16 @@ static inline uint32_t dsv41_slabs(uint32_t M) { return M > PL_MAX_M ? (M + PL_S
 /* kernels whose code differs for M > PL_MAX_M: the engine runs "<blob stem>_big.bin" for them
  * (GEMM m6 row slabs, router_big, and the 96-row guards of embed / tap / draft norm / draft kv) */
 int dsv41_kernel_needs_big(int k);
+/* opt-in (DSV41_HEAD_WIDE): K_HEAD_WIDE / K_BASE_WIDE replace K_HEAD / K_BASE. mode 1: above 96 / 80 rows, where
+ * the _big builds run today; 2: above 16 rows. Same args and scores. Set before loading kernels and planning. */
+#define PL_HEAD_WIDE_ROWS 128u
+#define PL_HEAD_WIDE_COLS 505u      /* column tiles of 64 */
+#define PL_HEAD_WIDE_LDS  131072u
+#define PL_HEAD_WIDE_MAX_M 1024u    /* DSV41_HEADW_MAX: the kernel writes nothing above it; larger steps keep the normal head */
+int      dsv41_kernels_use_head_wide(int mode);   /* 0..2, else -1; 2 not together with head96 */
+int      dsv41_head_wide_mode(void);
+int      dsv41_head_wide_runs(uint32_t rows, int base);
+uint32_t dsv41_head_wide_groups(uint32_t rows);
 /* does this launch run the kernel's _big blob? Big steps (M > PL_MAX_M) for the kernels above, and the
  * phase-2 DSpark variants: advance B > 16 or N > 96, markov / confidence B > 16, base head
  * 5B > 80, draft embed 5B > 80, draft top exchange B > 16. At B <= 16 this equals the old M > PL_MAX_M rule. */

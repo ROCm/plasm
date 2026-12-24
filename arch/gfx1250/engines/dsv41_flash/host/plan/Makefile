@@ -19,7 +19,8 @@ KARGS_DEPS = $(MOE_INC)/dsv41_moe_abi.h dsv41_kargs.h dsv41_kargs_abi.h dsv41_st
              dsv41_index_step.h dsv41_ws_n32k4.h index_glue.inc draft_glue.inc append.inc
 FLASH_OBJS = draft_bind.o index.o index_plan.o compression.o
 
-test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_gemm_tdm5_san test_gemm_c512 test_gemm_c512_san index_test index_validate index_resume_test test_index_tiles test_index_tiles_san
+test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_gemm_tdm5_san test_gemm_c512 test_gemm_c512_san index_test index_validate index_resume_test test_index_tiles test_index_tiles_san test_par
+	./test_par
 	./test_index_tiles
 	./test_index_tiles_san
 	./test_plan $(BLOBS)
@@ -60,9 +61,17 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_g
 	./test_gemm_c512
 	./test_gemm_c512_san
 	./index_test
+	DSV41_SELECT1=1 ./index_test
+	DSV41_SELECT1=1 DSV41_WQB_IN=1 ./index_test
+	DSV41_SELECT96=1 ./index_test
+	DSV41_SELECT1=1 DSV41_SELECT96=1 ./index_test
 	./index_validate
 	DSV41_WQB_IN=1 ./index_test
 	DSV41_WQB_IN=1 ./index_validate
+	for m in 1 2 3; do DSV41_HEAD64=$$m ./index_validate || exit 1; done
+	for m in 1 2 3; do DSV41_HEAD96=$$m ./index_validate || exit 1; done
+	DSV41_HEAD64=1 DSV41_HEAD96=3 ./index_validate
+	for m in 1 2; do DSV41_DRAFT_LOOP=$$m ./index_validate || exit 1; done
 	./index_resume_test
 
 # index3 suites (index_test asserts grid 0 for unbuilt launches)
@@ -100,6 +109,9 @@ test_index_tiles_san: test_index_tiles.c ref_index_tiles.inc $(FLASH_DIR)/dsv41_
 plan_all.o: plan.o kargs.o $(FLASH_OBJS)
 	ld -r -o $@ plan.o kargs.o $(FLASH_OBJS)
 	sh nm_clean.sh $@
+
+test_par: test_par.c plan_all.o
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(FLASH_DIR) -o $@ $^
 
 test_plan: test_plan.c plan_all.o
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(FLASH_DIR) -o $@ $^

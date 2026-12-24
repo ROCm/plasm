@@ -33,7 +33,7 @@ _Static_assert(__builtin_offsetof(SvSchedReq, draft_toks) == 0x50, "SchedReq.dra
 
 extern uint32_t sched_fast_radix, sched_swa_trim_keep, sched_swa_pressure;
 
-static uint32_t g_big, g_big_mixed, g_plain, g_vruns = 16;
+static uint32_t g_big, g_big_mixed, g_plain, g_ride, g_vruns = 16;
 /* DSpark confidence-scheduled verify widths (off unless dsv41_serve_conf_sched): SPS(B) table of the model */
 static int g_conf, g_conf_has_t, g_conf_lone = 1;
 static float g_conf_sps[CS_SPS_N], g_conf_t[CS_GAMMA];
@@ -51,6 +51,7 @@ void dsv41_serve_conf_lone(uint32_t on) { g_conf_lone = !!on; }
 void dsv41_serve_big(uint32_t rows) { g_big = rows; }
 void dsv41_serve_plain(uint32_t on) { g_plain = !!on; }
 void dsv41_serve_big_mixed(uint32_t rows) { g_big_mixed = rows; }
+void dsv41_serve_ride(uint32_t on) { g_ride = !!on; }
 int dsv41_serve_wide_decode(uint32_t runs) {
     if (runs < 16 || runs > DSV41_DRAFT_MAX) return -1;
     g_vruns = runs;
@@ -89,6 +90,10 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
     s->vrows = g_vruns <= 16 ? SV_BUDGET : 6 * g_vruns < DSV41_DRAFT_VERIFY_M ? 6 * g_vruns : DSV41_DRAFT_VERIFY_M;
     if (s->vruns > 16 && (!s->big || s->plain)) { *why = "wide decode steps need big steps and DSpark"; return -1; }
     if (s->vruns > 16 && s->big < s->vrows) { *why = "wide decode steps need big step rows >= 6 per run"; return -1; }
+    s->ride = g_ride;
+    if (s->ride && (!s->big || s->plain || s->big > DSV41_DRAFT_VERIFY_M)) {
+        *why = "prefill with decode in one big step needs big steps, DSpark and the wide decode build"; return -1;
+    }
     sched_decode_cap = s->big && !s->plain ? (s->vrows < s->big ? s->vrows : s->big) : 0;
     sched_mixed_budget = g_big_mixed;           /* decode rows + prefill rows of an iteration with decode */
     s->e = e; s->x = x; s->cfg = *cfg; s->eos = eos;
@@ -408,6 +413,16 @@ int dsv41_serve_iteration(Dsv41Serve *s, const char **why) {
     uint32_t nn = n, total = 0;
     for (uint32_t i = 0; i < nv; ++i) total += ver[i].rows;
     for (uint32_t i = 0; i < ns; ++i) total += seed[i].rows;
+    /* one mixed step for the whole batch: verifies first, then every prefill chunk, prompt-final rows included */
+    if (s->ride && nv && ns && nv <= s->vruns && nv < DSV41_DRAFT_MAX && n <= DSV41_DRAFT_MAX &&
+        (total > SV_BUDGET || n > 16) && total <= s->big) {
+        memcpy(ver + nv, seed, ns * sizeof *seed);
+        s->ns_batch += now_ns() - tb;
+        const int rc = run_group(s, ver, n, nv, why);
+        if (rc < 0) return rc;
+        s->ride_steps++; s->ride_rows += s->x->t.rows - s->x->t.verify_rows;
+        return rc;
+    }
     /* big steps only when the batch does not fit the normal steps (one step of <= SV_BUDGET rows, <= 16 runs) */
     if (s->big && ns && (total > SV_BUDGET || n > 16)) {
         /* big mid-prefill steps first: every chunk but the last row of a prompt-final chunk */

@@ -144,14 +144,15 @@ static int step(U n, U seed, U width, U it, int bad_rank, int expect_ok) {
         uint32_t q = f0, first = 1, bad = 0, nq = 0;
         for (uint32_t i = 0; i < e.plan[0].n && !bad; ++i) {
             const Dsv41Launch *l = &e.plan[0].l[i];
-            if (!e.grid[0][i] || !e.kern[l->kernel].code[0]) continue;
+            if (!e.grid[0][i] || !e.step_kern[i]->code[0]) continue;
             while (q < fake_n && fake_log[q].gpu != r) ++q;
             if (q >= fake_n) { bad = 1; break; }
             const FakeEnq *z = &fake_log[q++];
-            const Dsv41EngineKernel *k = &e.kern[l->kernel];
+            const Dsv41EngineKernel *k = e.step_kern[i];
             const uint8_t *code = (const uint8_t *)k->code[r] + (l->layer % e.code_copies) * k->code_stride;
             bad |= z->karg != e.kargs[r] + e.off[r][i] || z->grid_x != e.grid[r][i] * l->block || z->desc != code ||
-                   (first ? z->sys != 1 : e.overlap ? z->sys == 1 : z->sys != 0);
+                   (first || i == e.last_split_at ? z->sys != 1 : e.overlap ? z->sys == 1 :
+                    e.lamport_mask || dsv41_par_mask() ? z->sys != 0 && z->sys != 3 : z->sys != 0);
             first = 0; ++nq;
         }
         uint32_t rbq = 0;   /* then only the readback copy (staging on), nothing else on this GPU */

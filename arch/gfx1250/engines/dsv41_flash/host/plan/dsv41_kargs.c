@@ -489,11 +489,12 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     if (dsv41_kernel_is_tdm(kernel)) return dsv41_kernels[kernel].blob != 0;
     switch (kernel) {
     case K_ENGRAM_GATE: case K_ENGRAM_GATHER: return b && b->engram;
-    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT:
+    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1: case K_SELECT96:
         return b && b->index;                 /* bound by dsv41_index_step for this step */
     case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
-    case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE:
-    case K_MARKOV: case K_CONFIDENCE:
+    case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE: case K_HEAD64: case K_BASE64:
+    case K_HEAD96M: case K_HEAD96: case K_BASE96M: case K_BASE96: case K_HEAD_WIDE: case K_BASE_WIDE:
+    case K_MARKOV: case K_CONFIDENCE: case K_DRAFT_LOOP:
         return b && b->draft;                 /* DSpark / step-level inputs bound */
     case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
     case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_C8: case K_GEMM_TDM5:
@@ -513,6 +514,13 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
 
 int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
                       uint32_t *off, uint32_t *grid, uint32_t *unbuilt, const char **why) {
+    return dsv41_kargs_build_range(p, a, b, out, cap, off, grid, 0, PL_MAX_LAUNCH, unbuilt, why);
+}
+
+/* launches [r0, r1) only (the split step builds a step in two parts). Offsets are laid out for every launch, so
+ * the blocks sit where a full build puts them; blocks and grids outside the range are left as they are. */
+int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
+                            uint32_t *off, uint32_t *grid, uint32_t r0, uint32_t r1, uint32_t *unbuilt, const char **why) {
     uint64_t o = 0;
     uint32_t nb = 0;
     if (!why || !p || !a || !b || !out || !off) return -1;
@@ -521,7 +529,7 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
     if (b->ep_experts) { *why = "expert-parallel weights with the TP4 MoE kernels"; return -1; }
     Dsv41DraftDispatch args, *draft = 0;
     const int last = p->l[p->n-1].kernel;
-    const int decode = last==K_CONFIDENCE;
+    const int decode = dsv41_kernel_ends_decode(last);
     if (b->draft) {
         if (draft_args(p,a,b,&args,!decode)) { *why="bad draft inputs"; return -1; }
         draft=&args;
@@ -533,10 +541,11 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         const uint32_t ks = dsv41_kernels[l->kernel].karg_size, n = al(ks ? ks : 1);
         if (o + n > cap || o + n > 0xFFFFFFFFull) { *why = "kernarg buffer too small"; return -1; }
         uint8_t *dst = out + o;
-        zfill(dst, n);
         off[i] = (uint32_t)o;
         uint32_t g = l->grid_wgs;
         o += n;
+        if (i < r0 || i >= r1) continue;
+        zfill(dst, n);
         if (l->wt >= W_COUNT || l->wl > (decode ? 43 : PL_LAYERS) || l->layer > (decode ? 43 : PL_LAYERS) || l->wl != l->layer) { *why = "bad weight id"; return -1; }
         if (l->wt != W_NONE && !b->w) { *why = "no weight table"; return -1; }
         const B c = {a, b, l, draft};
@@ -565,13 +574,14 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             if (!b->engram) { ++nb; g=0; break; }
             if (build_engram(&c,dst,ks)) { *why="bad Engram inputs"; return -1; }
             break;
-        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT:
+        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1: case K_SELECT96:
             if (!b->index) { ++nb; g = 0; break; }
             if (build_index(&c,dst,ks)) { *why="bad index launch"; return -1; }
             break;
         case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
-        case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE:
-        case K_MARKOV: case K_CONFIDENCE:
+        case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE: case K_HEAD64: case K_BASE64:
+    case K_HEAD96M: case K_HEAD96: case K_BASE96M: case K_BASE96: case K_HEAD_WIDE: case K_BASE_WIDE:
+        case K_MARKOV: case K_CONFIDENCE: case K_DRAFT_LOOP:
             if (!draft) { ++nb; g = 0; break; }
             if (build_draft(&c,dst,decode,ks)) { *why="bad draft launch"; return -1; }
             break;
@@ -615,7 +625,7 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
                 if (l->wt != W_WO_B || l->g_g != 1u || l->g_n != DIM || l->g_kp != 2048u ||
                     l->g_ks != 1 || l->g_flags || l->epi != 1u || l->lamport_slot >= PL_LAMPORT_SLOTS ||
                     l->M < PL_WOB_128X160_MIN_M || l->M > PL_WOB_128X160_MAX_M ||
-                    l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS) {
+                    l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS(l->M)) {
                     *why = "wob_128x160 unsupported launch geometry"; return -1;
                 }
             }

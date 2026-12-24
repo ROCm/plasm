@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
                 sw++;
                 const uint32_t want_blk = PL_WOB_128X160_BLOCK | (PL_WOB_128X160_CLUSTER << 16);
                 CHECK(fc->block_x == want_blk && fc->lds == PL_WOB_128X160_LDS &&
-                      fc->grid_x == PL_WOB_128X160_WGS * PL_WOB_128X160_BLOCK, "wob160 pkt M=%u", M);
+                      fc->grid_x == PL_WOB_128X160_WGS(M) * PL_WOB_128X160_BLOCK, "wob160 pkt M=%u", M);
             }
         }
         const uint32_t nr = (uint32_t)e.n_rank;

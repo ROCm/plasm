@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include <signal.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,8 +63,15 @@ static void dry_note(void *p, uint64_t n) {
     if (dry_nreg < (1u << 18)) { dry_reg[dry_nreg].a = (uintptr_t)p; dry_reg[dry_nreg++].n = n; }
 }
 static void *lazy(size_t n) {
-    void *p = mmap(NULL, (n + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    const size_t z = (n + 4095) & ~(size_t)4095, big = z >= (2u << 20) ? 2u << 20 : 0;   /* the runtime starts 2 MB and more on a 2 MB border */
+    uint8_t *p = mmap(NULL, z + big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return NULL;
+    if (big) {
+        const size_t lead = -(uintptr_t)p & (big - 1);
+        if (lead) munmap(p, lead);
+        p += lead;
+        munmap(p + z, big - lead);
+    }
     dry_note(p, n);
     return p;
 }
@@ -145,6 +153,14 @@ static int wait_device(void *ctx, Dsv41Engine *en, Dsv41EngineText *xt) {
     /* no device: a deterministic model (token at position P = 7 P + 3 + 1009 f mod vocab, f = the request's
      * first prompt token), drafts always right after the anchor; every rank the same, no exchange errors */
     const Dsv41TextBatch *t = &xt->t;
+    static long dry_us = -1;   /* DSV41_DRY_STEP_US: hold the wait like a device step (host timing tests) */
+    if (dry_us < 0) { const char *c = getenv("DSV41_DRY_STEP_US"); dry_us = c ? atol(c) : 0; }
+    if (dry_us > 0) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        do { __builtin_ia32_pause(); clock_gettime(CLOCK_MONOTONIC, &b); }
+        while ((b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000 < dry_us);
+    }
     dry_copies();
     fake_n = 0; ran = 0;   /* the fake queue log is per step here (it aborts when full) */
     if (en->last_skipped > dry_skipped_max) dry_skipped_max = en->last_skipped;
@@ -194,7 +210,23 @@ static uint32_t pages_for(uint64_t tokens) { return (uint32_t)((tokens + SV_PAGE
 
 /* Keep all submitted requests in the scheduler, with a separate FIFO
  * limit on active prefill and decode sequences. Zero leaves it uncapped. */
-extern uint32_t sched_max_run, sched_batch_prefill;
+static int cmp_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* one line with every DSV41_* variable that is set and not 0, sorted */
+static void print_switches(void) {
+    extern char **environ;
+    char *on[256];
+    unsigned n = 0;
+    for (char **p = environ; *p && n < 256; ++p) {
+        const char *v = strncmp(*p, "DSV41_", 6) ? NULL : strchr(*p, '=');
+        if (v && v[1] && strcmp(v, "=0")) on[n++] = *p;
+    }
+    qsort(on, n, sizeof *on, cmp_name);
+    fprintf(stderr, "server: active switches:%s", n ? "" : " none");
+    for (unsigned i = 0; i < n; ++i) fprintf(stderr, " %s", on[i] + 6);
+    fputc('\n', stderr);
+}
+
+extern uint32_t sched_max_run, sched_batch_prefill, sched_prefill_short;
 
 int main(int argc, char **argv) {
     const char *model_dir = NULL, *lut_path = NULL;
@@ -281,6 +313,24 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: --max-running exceeds --max-reqs\n");
         return 2;
     }
+    const char *short_env = getenv("DSV41_PREFILL_SHORT");
+    if (short_env && strcmp(short_env, "0")) {
+        char *end;
+        const unsigned long v = strtoul(short_env, &end, 10);
+        if (*short_env < '1' || *short_env > '9' || *end || v > 1024) { fprintf(stderr, "server: DSV41_PREFILL_SHORT=%s: want 0..1024 rows per step\n", short_env); return 2; }
+        if (sched_batch_prefill) { fprintf(stderr, "server: DSV41_PREFILL_SHORT conflicts with --batch-prefill and --burst-prefill\n"); return 2; }
+        sched_prefill_short = (uint32_t)v;
+        fprintf(stderr, "server: prefill serves the shortest remaining prompt first, %lu rows of credit per step waited\n", v);
+    }
+    const char *ride_env = getenv("DSV41_RIDE");
+    if (ride_env && strcmp(ride_env, "0")) {
+        if (strcmp(ride_env, "1")) { fprintf(stderr, "server: DSV41_RIDE=%s: want 0 or 1\n", ride_env); return 2; }
+        if (!big || plain || big > DSV41_DRAFT_VERIFY_M) {
+            fprintf(stderr, "server: DSV41_RIDE=1 needs --big-prefill, DSpark decode and the wide decode build\n"); return 2;
+        }
+        dsv41_serve_ride(1);
+        fprintf(stderr, "server: prefill and decode of one iteration share one step of up to %u rows\n", big);
+    }
     /* DSV41_WIDE_DECODE=runs: verify steps of up to that many requests (17..DSV41_DRAFT_MAX, phase-2 build).
      * Unset, 0 or 16: steps of <= 16 requests and <= 96 rows. */
     uint32_t wide = 16;
@@ -344,7 +394,8 @@ int main(int argc, char **argv) {
 
     const char *why = "";
 #ifdef SV_DRY
-    const int allow_missing = 1;
+    const char *lp_env = getenv("DSV41_LAMPORT_OVERLAP");   /* the overlap refuses a step with skipped launches: all blobs needed, as on the GPU */
+    const int allow_missing = !(lp_env && *lp_env && strcmp(lp_env, "0"));
 #else
     const int allow_missing = 0;
 #endif
@@ -618,6 +669,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: Engram W_ENG_WKV M %u..%u runs k_dsv41_gemm_mxfp8_bigm_m{128,256}n416f.bin (cluster TDM LDS)\n",
                 (unsigned)PL_ENG_BIGM_MIN_M, (unsigned)PL_ENG_BIGM_MAX_M);
     }
+    const char *hw_env = getenv("DSV41_HEAD_WIDE");
+    if (hw_env && strcmp(hw_env, "0")) {
+        if (strcmp(hw_env, "1") && strcmp(hw_env, "2")) { fprintf(stderr, "server: DSV41_HEAD_WIDE=%s: want 0, 1 or 2\n", hw_env); return 2; }
+        dsv41_kernels_use_head_wide(*hw_env - '0');
+        fprintf(stderr, "server: heads above %s rows run the 128x64 wide head\n", *hw_env == '2' ? "16" : "96 (draft 80)");
+    }
     const char *wob160_env = getenv("DSV41_GEMM_WOB_128X160");
     if (wob160_env && strcmp(wob160_env, "0")) {
         if (strcmp(wob160_env, "1")) {
@@ -632,7 +689,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         dsv41_kernels_use_wob_128x160(1);
-        fprintf(stderr, "server: W_WO_B M %u..%u runs k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (256 WGs, cl=8, PUSH)\n",
+        fprintf(stderr, "server: W_WO_B M %u..%u runs " PL_WOB_128X160_BLOB " (cl=8, PUSH)\n",
                 (unsigned)PL_WOB_128X160_MIN_M, (unsigned)PL_WOB_128X160_MAX_M);
     }
     const char *wqb_env = getenv("DSV41_WQB_IN");
@@ -718,6 +775,60 @@ int main(int argc, char **argv) {
     }
     if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) {
         fprintf(stderr, "server: DSV41_CODE_COPIES needs 1..%u\n", (unsigned)PL_LAYERS); return 2;
+    }
+    const char *wpk = getenv("DSV41_WEIGHT_PACK");
+    if (wpk && strcmp(wpk, "0")) {
+        if (strcmp(wpk, "1") && strcmp(wpk, "2")) { fprintf(stderr, "server: DSV41_WEIGHT_PACK=%s: want 0, 1 or 2\n", wpk); return 2; }
+        const char *v2m = getenv("PLASM_VA_2M");
+        if (v2m && !strcmp(v2m, "0")) { fprintf(stderr, "server: DSV41_WEIGHT_PACK=%s conflicts with PLASM_VA_2M=0 (the shared pages need 2 MB borders)\n", wpk); return 2; }
+    }
+    const char *h64 = getenv("DSV41_HEAD64");
+    if (h64 && strcmp(h64, "0")) {
+        if (strcmp(h64, "1") && strcmp(h64, "2") && strcmp(h64, "3")) { fprintf(stderr, "server: DSV41_HEAD64=%s: want 0, 1, 2 or 3\n", h64); return 2; }
+        dsv41_kernels_use_head64(*h64 - '0');
+        fprintf(stderr, "server: heads of up to 16 rows run %s and %s\n", dsv41_kernels[K_HEAD64].blob, dsv41_kernels[K_BASE64].blob);
+    }
+    const char *h96 = getenv("DSV41_HEAD96");
+    if (h96 && strcmp(h96, "0")) {
+        if (strcmp(h96, "1") && strcmp(h96, "2") && strcmp(h96, "3")) { fprintf(stderr, "server: DSV41_HEAD96=%s: want 0, 1, 2 or 3\n", h96); return 2; }
+        if (dsv41_kernels_use_head96(*h96 - '0')) { fprintf(stderr, "server: DSV41_HEAD96 conflicts with DSV41_HEAD_WIDE=2 (both take the heads of 17 to 96 rows): use DSV41_HEAD_WIDE=1\n"); return 2; }
+        fprintf(stderr, "server: heads of 17 to 96 rows run in one pass, %s and %s\n", dsv41_kernels[K_HEAD96].blob, dsv41_kernels[K_BASE96].blob);
+    }
+    const char *dloop = getenv("DSV41_DRAFT_LOOP");
+    if (dloop && strcmp(dloop, "0")) {
+        if (strcmp(dloop, "1") && strcmp(dloop, "2")) { fprintf(stderr, "server: DSV41_DRAFT_LOOP=%s: want 0, 1 or 2\n", dloop); return 2; }
+        dsv41_kernels_use_draft_loop(*dloop - '0');
+        fprintf(stderr, "server: draft sampling of up to 16 requests runs %s\n", dsv41_kernels[K_DRAFT_LOOP].blob);
+    }
+    const char *par = getenv("DSV41_PAR");
+    if (par && strcmp(par, "0")) {
+        const char *pair = getenv("DSV41_PAIR_OVERLAP"), *sl = getenv("DSV41_SPLIT_LAYER");
+        if (par[0] < '1' || par[0] > '7' || par[1]) { fprintf(stderr, "server: DSV41_PAR=%s: want 0..7\n", par); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_PAR conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        if ((par[0] - '0') & PL_PAR_ENGRAM && sl && !strcmp(sl, "1")) { fprintf(stderr, "server: DSV41_PAR bit 4 needs DSV41_SPLIT_LAYER 0 or 2\n"); return 2; }
+        dsv41_kernels_use_par(par[0] - '0');
+        fprintf(stderr, "server: decode steps of up to 16 rows start independent launches together (mask %s)\n", par);
+    }
+    if (!host_threads || !par_enqueue)   /* the serial enqueue ignores both: do not start as if they were on */
+        for (int i = 0; i < 2; ++i) {
+            const char *n = i ? "DSV41_SPLIT_LAYER" : "DSV41_PAR", *v = getenv(n);
+            if (v && *v && strcmp(v, "0")) { fprintf(stderr, "server: %s=%s does nothing without --host-threads 1 --par-enqueue 1\n", n, v); return 2; }
+        }
+    const char *sel96 = getenv("DSV41_SELECT96");
+    if (sel96 && strcmp(sel96, "0")) {
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (strcmp(sel96, "1")) { fprintf(stderr, "server: DSV41_SELECT96=%s: want 0 or 1\n", sel96); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_SELECT96=1 conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        dsv41_kernels_use_select96(1);
+        fprintf(stderr, "server: index selection of steps of 8 to 96 rows runs k_dsv41_select96.bin (one launch per layer)\n");
+    }
+    const char *sel1 = getenv("DSV41_SELECT1");
+    if (sel1 && strcmp(sel1, "0")) {
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (strcmp(sel1, "1")) { fprintf(stderr, "server: DSV41_SELECT1=%s: want 0 or 1\n", sel1); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_SELECT1=1 conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        dsv41_kernels_use_select1(1);
+        fprintf(stderr, "server: index selection of steps up to 7 rows runs k_dsv41_select1.bin (one launch per layer)\n");
     }
     const char *select_pack = getenv("DSV41_SELECT_PACK");
     if (dsv41_engine_use_select_pack(select_pack)) {
@@ -853,6 +964,7 @@ int main(int argc, char **argv) {
     }
     const char *tg2 = getenv("DSV41_SEAM_TG2");
     if (tg2 && !strcmp(tg2, "1")) { dsv41_kernels_use_seam_tg2(1); fprintf(stderr, "server: seam M <= %u (above the tg1 range) runs k_dsv41_hc_seam_tg2.bin (2-token groups)\n", PL_SEAM_TG2_MAX_M); }
+    print_switches();
     if (dsv41_engine_init(&e, EN_RANKS, big ? big : PL_MAX_M, flags, max_pos, dirs, allow_missing, &why)) {
         fprintf(stderr, "server: engine init: %s\n", why); return 1;
     }
@@ -890,9 +1002,11 @@ int main(int argc, char **argv) {
     lc.model_dir = model_dir; lc.max_m = big ? big : PL_MAX_M; lc.max_ctx = max_pos;   /* <= 2^20 (ctx limit above) */
     lc.skip_fused_shared_fp8 = !(flags & PL_FUSE_SHARED);
     lc.tile_moe_gu = gu_tile_on;
+    lc.tile_head = dsv41_head64_mode() > 1 || dsv41_head96_mode() > 1;
     lc.tile_moe_dn = dn_tile_on;
     lc.plane_gemm = plane_on;
     lc.ws_n32k4 = dsv41_gemm_tdm_mask();
+    lc.weight_pack = wpk ? atoi(wpk) : 0;
 #ifdef SV_DRY
     lc.dry_plan_only = 1;
 #endif
@@ -902,6 +1016,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "server: weights %.2f GB + scratch %.2f GB per rank, Engram host %.2f GB, %u tensors\n",
             model.weight_vram_per_rank[0] / 1e9, model.scratch_vram_per_rank[0] / 1e9, model.total_host_engram_bytes / 1e9,
             model.tensors_loaded ? model.tensors_loaded : model.tensors_verified);
+    if (lc.weight_pack)
+        fprintf(stderr, "server: %s share %u pages of 2 MB per rank\n", lc.weight_pack == 1 ? "seam weights" : "weights below 2 MB", model.weight_pack_pages);
     if (lc.ws_n32k4) {   /* every GEMM weight of a selected kind must have both scale layouts */
         static const int kind[WS_N32K4_WEIGHTS] = {W_WQKV_A, W_WQ_B, W_WO_A, W_WO_B};
         for (int r = 0; r < EN_RANKS; ++r) for (int L = 0; L < (int)DSV41_MODEL_LAYERS; ++L) for (int s = 0; s < WS_N32K4_WEIGHTS; ++s)
@@ -1057,7 +1173,7 @@ int main(int argc, char **argv) {
             sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0, (unsigned long long)hs.served,
             (unsigned long long)sv.radix_resumes);
     fprintf(stderr, "server: largest step %u rows, %u runs\n", sv.max_step_rows, sv.max_step_runs);
-    if (wide > 16)
+    if (!plain)
         fprintf(stderr, "server: largest verify %u rows, %u runs; steps with <= %u target rows and more draft rows: %llu\n",
                 sv.max_verify_rows, sv.max_verify_runs, SV_BUDGET, (unsigned long long)sv.narrow_wide_steps);
     if (conf_log) { dsv41_serve_conf_log(NULL); fclose(conf_log); }
@@ -1068,6 +1184,9 @@ int main(int argc, char **argv) {
     if (sv.big_steps)
         fprintf(stderr, "server: big prefill steps %llu, %.1f rows each\n", (unsigned long long)sv.big_steps,
                 (double)sv.big_rows / (double)sv.big_steps);
+    if (sv.ride)
+        fprintf(stderr, "server: big mixed steps %llu, %.1f prefill rows each\n", (unsigned long long)sv.ride_steps,
+                sv.ride_steps ? (double)sv.ride_rows / (double)sv.ride_steps : 0.0);
     if (sv.steps)
         fprintf(stderr, "server: host us per step: batch %.1f, prepare %.1f, engine step %.1f, wait %.1f, finish %.1f\n",
                 sv.ns_batch / 1e3 / sv.steps, sv.ns_prepare / 1e3 / sv.steps, sv.ns_step / 1e3 / sv.steps,
@@ -1076,6 +1195,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: engine us per step: plan %.1f, template check %.1f, index %.1f, kargs %.1f, enqueue %.1f\n",
                 e.ns_plan / 1e3 / sv.steps, e.ns_tcheck / 1e3 / sv.steps, e.ns_index / 1e3 / sv.steps,
                 e.ns_kargs / 1e3 / sv.steps, e.ns_enqueue / 1e3 / sv.steps);
+    if (e.split_steps || e.split_fallback)
+        fprintf(stderr, "server: split step: %llu split, %llu plain, %.1f us engine time before the first doorbell\n",
+                (unsigned long long)e.split_steps, (unsigned long long)e.split_fallback, e.split_steps ? e.ns_split_a / 1e3 / e.split_steps : 0.0);
     if (e.tcache && e.tcache->steps)
         fprintf(stderr, "server: index tile cache: %.1f tiles rebuilt per step (%llu steps, %llu same-slot runs packed)\n",
                 (double)e.tcache->built / e.tcache->steps, (unsigned long long)e.tcache->steps,
@@ -1101,6 +1223,17 @@ int main(int argc, char **argv) {
                 (unsigned long long)ofl.cancel_waits, (unsigned long long)ofl.fit_waits,
                 (unsigned long long)ofl.kicks);
     if (sv.ofl) dsv41_serve_offload_fini(&ofl);
+    if (e.lamport_mask)
+        fprintf(stderr, "server: %llu seams started before their producer ended, %llu of them behind the cluster WO_B\n",
+                (unsigned long long)e.lp_launches, (unsigned long long)e.lp_cluster);
+    if (dsv41_par_mask())
+        fprintf(stderr, "server: %llu launches started beside the one before\n", (unsigned long long)e.par_launches);
+    if (dsv41_select1_enabled() || dsv41_select96_enabled()) {
+        uint64_t scans;
+        const uint32_t stuck = dsv41_engine_select1_slow(&e, &scans);
+        fprintf(stderr, "server: index selection: %llu single launches, %llu full scans, %u slots stuck on the slow scan%s\n",
+                (unsigned long long)(e.select1_launches + e.select96_launches), (unsigned long long)scans, stuck, stuck ? " (a workgroup was lost: restart)" : "");
+    }
 #ifdef SV_DRY
     fprintf(stderr, "server: dry: at most %llu launches skipped (no builder or blob), %llu unbuilt per step\n",
             (unsigned long long)dry_skipped_max, (unsigned long long)dry_unbuilt_max);

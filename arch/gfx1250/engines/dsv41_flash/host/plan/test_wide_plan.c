@@ -51,7 +51,7 @@ int main(void) {
     refused("draft embed above 960 rows", K_EMBED, -1, 965, 0);
     refused("draft exchange above 192 runs", K_TOP_EXCHANGE, 5, 193, 0);
     refused("advance above 192 runs", K_ADVANCE, -1, 1020, 193);
-    refused("target exchange above 1024 rows", K_TOP_EXCHANGE, 0, 1025, 0);
+    refused("target exchange above the big step", K_TOP_EXCHANGE, 0, PL_MAX_M_BIG + 1, 0);
     if (!fused_no || !fused_ok) fail("no fused cases", 0, 0, 0, "");
     printf("%s %u plans, fused shared expert accepted %u, refused %u\n", bad ? "WIDE_PLAN_FAIL" : "WIDE_PLAN_OK", plans, fused_ok, fused_no);
     return bad != 0;

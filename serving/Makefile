@@ -33,6 +33,7 @@ SWA_MATCH_TEST := test_radix_swa_match
 STALL_TEST := test_http_write_stall
 BIG_TEST := test_scheduler_big
 RR_TEST := test_scheduler_512
+SHORT_TEST := test_scheduler_short
 SWA_COMMIT_TEST := test_scheduler_swa_commit
 HOST_TIER_TEST := test_kv_host_tier
 SWA_PRESSURE_TEST := test_scheduler_swa_pressure
@@ -47,7 +48,7 @@ OFFLOAD_TEST_OBJS := $(HOST_TIER_TEST_OBJS) kv_offload_w128.o
 
 .PHONY: all objs test test-sanitize verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) $(SHORT_TEST) \
      $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
      $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) $(TOOL_TEST) $(CONN_TEST)
 
@@ -117,6 +118,9 @@ $(STALL_TEST): test_http_write_stall.c http_epoll.o
 $(BIG_TEST): test_scheduler_big.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
+$(SHORT_TEST): test_scheduler_short.c test_scheduler_big.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
+
 scheduler_512_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) -DSCHED_MAX_REQS=512 -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
 
@@ -138,13 +142,14 @@ scheduler_pressure_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
 $(SWA_PRESSURE_TEST): test_scheduler_swa_pressure.c paged_kv_w128.o radix_tree_w128.o scheduler_pressure_w128.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) $(SHORT_TEST) \
       $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
       $(TOOL_TEST) $(CONN_TEST) $(TOOL_LIB) $(SERVE_BIN)
 	./$(TARGET)
 	./$(HOST_TIER_TEST)
 	./$(OFFLOAD_TEST)
 	./$(EVICT_TEST)
+	./$(SHORT_TEST)
 	./$(PREEMPT_TEST)
 	./$(SWA_MATCH_TEST)
 	./$(STALL_TEST)
@@ -228,7 +233,7 @@ verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 
 clean:
 	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) \
-		$(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(HOST_TIER_TEST_OBJS) \
+		$(RR_TEST) $(SHORT_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(HOST_TIER_TEST_OBJS) \
 		$(OFFLOAD_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o \
 		$(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST) $(CONN_TEST)
 	rm -rf $(SAN_DIR)

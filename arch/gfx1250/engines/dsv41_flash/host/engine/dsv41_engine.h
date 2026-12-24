@@ -96,10 +96,16 @@ typedef struct {
     void      *rb_args[EN_RANKS];            /* per rank Dsv41SegCopyArgs (kernarg, PUBLIC VRAM) */
     uint32_t   rb_nseg;
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
+    const Dsv41EngineKernel *step_kern[PL_MAX_LAUNCH];   /* this step's code per launch: looked up once in the checks */
+    const Dsv41Plan *step_plan;              /* plan of the launches being checked and enqueued (split part A: tmpl) */
     int        par_enqueue;                  /* with pool and 4 GPUs: each worker fills its GPU's queue (profiler off) */
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier, 3 Lamport */
     unsigned   lamport_mask;                 /* DSV41_LAMPORT_OVERLAP, zero disables pair matching */
+    uint64_t   lp_launches, lp_cluster;      /* seams started before their producer ended; those behind a cluster WO_B */
     uint64_t   kdiff_lines[K_COUNT];         /* changed kernarg lines per kernel id, steps with the same template (stats) */
+    uint64_t   par_launches;                 /* launches started beside the one before (DSV41_PAR) */
+    uint64_t   select96_launches;            /* K_SELECT96 launches so far (stats) */
+    uint64_t   select1_launches;             /* K_SELECT1 launches so far (stats) */
     uint64_t   tmpl_builds, tmpl_builds_seen, kdiff_steps_same, kdiff_steps_rebuilt;
     float     *rot[EN_RANKS][2];
     float     *first_coef[EN_RANKS];
@@ -110,6 +116,10 @@ typedef struct {
     Dsv41EngineKernel kern_tg2[K_COUNT];   /* seam 2-token-group variants (dsv41_launch_tg2) */
     Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
     Dsv41EngineKernel router_kt64, router_kt128, router_fast_private;
+    uint32_t          split_layer;             /* DSV41_SPLIT_LAYER: 0 off, else part A = the launches before this layer */
+    uint32_t          last_split_at;           /* first launch of part B of the last step, UINT32_MAX when not split */
+    int               split_dead;              /* an error after the part A doorbell: drained, every later step refused */
+    uint64_t          split_steps, split_fallback, ns_split_a;   /* ns_split_a: engine entry to the part A doorbell */
     Dsv41EngineKernel kern_tg8w, kern_tg16w;   /* K_HC_SEAM without the other call shapes (dsv41_launch_seam_wide, push only) */
     Dsv41EngineKernel kern_tg4c[K_COUNT];  /* seam 4-token-cluster variants (dsv41_launch_tg4c, push only) */
     Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only) */
@@ -161,6 +171,9 @@ void dsv41_engine_use_gu_mid(int on);
 void dsv41_engine_use_dn_tile(int on);
 /* Parse DSV41_CODE_COPIES before init. Unset or empty gives one copy. */
 int dsv41_engine_use_code_copies(const char *value);
+/* DSV41_SELECT1: rows that needed the full scan since init, and the task slots of all ranks that scan always
+ * because a workgroup was lost once (exact but slow until a restart). Reads device memory: not in a step. */
+uint32_t dsv41_engine_select1_slow(Dsv41Engine *e, uint64_t *full_scans);
 /* Parse DSV41_SELECT_PACK before init. Unset, empty or 0 uses the standard selector. */
 int dsv41_engine_use_select_pack(const char *value);
 /* rows up to which K_MOE_DN_SH runs the deep build (more registers, fewer waves per CU); above: the normal tiled build */
