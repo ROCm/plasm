@@ -419,7 +419,7 @@ default rel
 %define CK_ATTN_GL              (CK_SCAT_SHADD + 1)     ; kernels/k_cb_attn_gl_bf16_ergo: global layers' decode / verify tiles (--attn-gl)
 %define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
 %define CK_DN2K                 (CK_ATTN_GL_MERGE + 1)  ; kernels/k_cb_dn2k_mNN_ergo, NN = 16, 32, 48, 64: o_proj and shared down of small steps
-%define CK_DN2K_N               4                       ;   (--dn2k-wo, --dn2k-sh; plain and push in one image: Y = 0 -> inboxes)
+%define CK_DN2K_N               4                       ;   (--dn2k-wo, --dn2k-sh; plain, push and owner push in one image: Y = pointer, 0, 1)
 %define CK_REQUIRED             (CK_DN2K + CK_DN2K_N)   ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
@@ -4461,7 +4461,7 @@ cb_disp_sh_new:
 ; cb_disp_dense(edi = g, esi = site DG_*, rdx = Y, rcx = X_bf16, r8 = W_bf16, r9d = M)
 ; cb_dg_nobar = 1: no barrier bit (starts beside the previous dispatch; Gluon images only); cb_dg_alt = 1: second scratch area
 ; cb_dg_push = 1 (site WO, M <= 256, ergo_dense_gl): push build, Y is not written
-; Sites WO and SHDN of up to [ergo_dn2k_wo] / [ergo_dn2k_sh] rows take k_cb_dn2k_mNN_ergo instead (same kernarg, no owner push)
+; Sites WO and SHDN of up to [ergo_dn2k_wo] / [ergo_dn2k_sh] rows take k_cb_dn2k_mNN_ergo instead (same kernarg; Y = 0: push, 1: owner push)
 ; Y[M, N] = X[M, K] W[N, K]^T for one Ergo dense GEMM site (N, K, epilogue fixed per site, ergo_dense_sel.inc):
 ; the site's M ranges pick a Gluon image (one dispatch: split-K fixup and epilogue in-kernel, relu(y)^2 -> bf16 on
 ; the relu2 sites), or -1 = cb_disp_gemm_bf16_opt (relu2 sites: GEMM f32 into ws.ffn_mid, relu2, f32 -> bf16 into Y,
@@ -4505,8 +4505,8 @@ cb_disp_dense:
 .dn2k:
     cmp     r15d, [rcx]
     ja      .no_dn2k
-    cmp     dword [cb_dg_push], 2
-    je      .no_dn2k
+    cmp     dword [ergo_ar_own_img], 0
+    jne     .no_dn2k
     lea     ecx, [r15d - 1]
     cmp     ecx, 16 * CK_DN2K_N
     jae     .no_dn2k
@@ -4558,6 +4558,9 @@ cb_disp_dense:
     cmp     dword [cb_dg_push], 2
     jne     .push_all
     add     edx, [cb_at + CbAt.rs]
+    cmp     dword [rsp + 8], CK_DN2K
+    jb      .push_rs
+    mov     qword [rax + 0x00], 1   ; k_cb_dn2k_*: Y = 1 = owner push
 .push_rs:                           ; owner push: Inbox p = RS inbox of GPU p + slot + (g << 24), the own one + CB_AR2P_OWN_OFF
     mov     rsi, [cb_lamp_rs + rcx*8]
     add     rsi, rdx
@@ -4618,7 +4621,7 @@ cb_disp_dense:
     mov     edi, ebx
     mov     esi, [rsp + 8]
     cmp     esi, CK_DN2K
-    jae     .kid_ok                 ; pushes when Y = 0
+    jae     .kid_ok                 ; Y tells it where the output goes
     cmp     dword [cb_dg_push], 0
     je      .kid_ok
     cmp     dword [cb_dg_push], 2

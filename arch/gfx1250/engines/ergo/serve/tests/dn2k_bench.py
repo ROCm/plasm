@@ -24,10 +24,17 @@ from dense_gemm_bench import bf16_decode, bf16_encode, sel_tables  # noqa: E402
 N, K, NW, NC = 8192, 2048, 12, 24
 
 
+MODE = "push"
+
+
 def today(M, build):
     geo, sel, names = sel_tables()
     i = next(k for mm, k in sel["WO"] if M <= mm)
     bm, nt, sk, lds, block = geo[i]
+    own = names[sel["WO"][3][1]]                                # cb_disp_dense, owner push: the image for 65 .. 256 rows
+    if MODE == "own":
+        bm, nt, sk, lds, block = geo[sel["WO"][3][1]]
+        return dict(img=build / f"{own}_opush.bin", block=block, grid=-(-M // bm) * nt * sk, lds=lds)
     return dict(img=build / f"{names[i]}_push.bin", plain=build / f"{names[i]}.bin", block=block, grid=-(-M // bm) * nt * sk, lds=lds)
 
 
@@ -42,7 +49,7 @@ def image(impl, M, a):
             return None
     head = np.fromfile(p, np.uint32, 1)
     src = (a.build.parent / "kernels" / p.with_suffix(".asm").name if impl == "sel" else p.with_suffix(".asm")).read_text()[:600]
-    return dict(img=p, plain=p, block=32 * int(re.search(r"of (\d+) waves", src)[1]), grid=256, lds=int(head[0]))
+    return dict(img=p, plain=p, block=32 * int(re.search(r"of (\d+) waves", src)[1]), grid=256, lds=int(head[0]), kind="dn2k")
 
 
 def patched(src, dst):
@@ -58,9 +65,18 @@ def patched(src, dst):
 
 def spec(d, M, w, plain, img=None):
     L = [f"kernel {img or d['plain' if plain else 'img']}", f"block {d['block']}", f"grid {d['grid']}", f"lds {d['lds']}", "kargs 96",
-         "arg 0 ptr Y" if plain else "arg 0 null", "arg 8 ptr X", f"arg 16 ptr W{w}"]
+         "arg 0 ptr Y" if plain else f"arg 0 u64 {int(MODE == 'own' and 'dn2k' in str(d.get('kind')))}", "arg 8 ptr X", f"arg 16 ptr W{w}"]
     L += [f"arg {24 + 8 * g} ptr {'Y' if plain else f'IB{g}'}" for g in range(4)]
     return L + ["arg 56 ptr part", "arg 64 ptr cnt", f"arg 72 i32 {M}", f"arg 76 i32 {M}", "arg 80 null", "arg 88 null"]
+
+
+def gather(work, impl, M, outs):
+    """the outputs as [rows, 8192]"""
+    g = [np.fromfile(work / f"{impl}_{M}_{o}.bin", np.uint16) for o in outs]
+    if MODE == "own":                                           # four inboxes of quarters
+        assert all((q[128 * N // 4:] == 0x8000).all() for q in g), "owner push outside its rows"
+        return [np.concatenate([q[:128 * N // 4].reshape(-1, N // 4) for q in g], 1)]
+    return [q.reshape(-1, N) for q in g]
 
 
 def d_waves(d):
@@ -76,8 +92,12 @@ def main():
     ap.add_argument("--rows", default="7,14,21,28,35,42,56")
     ap.add_argument("--impl", default="today,sel")
     ap.add_argument("--no-time", action="store_true")
+    ap.add_argument("--own", action="store_true", help="owner push: quarter r of the columns to inbox r, rows of 4 KiB")
     ap.add_argument("--plain", action="store_true", help="output to Y instead of the inboxes")
     a = ap.parse_args()
+    if a.own:
+        global MODE
+        MODE = "own"
     a.work.mkdir(parents=True, exist_ok=True)
     rows = [int(x) for x in a.rows.split(",")]
     rng = np.random.default_rng(7)
@@ -123,7 +143,7 @@ def main():
     ref = bf16_decode(x).astype(np.float64) @ bf16_decode(w).astype(np.float64).T
     bad = 0
     for M, impl in todo:
-        got = [np.fromfile(a.work / f"{impl}_{M}_{o}.bin", np.uint16).reshape(-1, N) for o in outs]
+        got = gather(a.work, impl, M, outs)
         same = all((g == got[0]).all() for g in got)
         clean = (got[0][M:] == 0x8000).all() and (a.plain or not (got[0][:M] == 0x8000).any())
         y = bf16_decode(got[0][:M]).astype(np.float64)
@@ -131,9 +151,8 @@ def main():
         e = np.abs(y - ref[:M]) / rms
         s = f"M {M:3} {impl:8} max err / row rms {e.max():.2e}, mean {e.mean():.3e}"
         ok = same and clean and e.max() < 2e-2
-        t = a.work / f"today_{M}_{outs[0]}.bin"
         if impl != "today" and (M, "today") in todo:
-            d = np.fromfile(t, np.uint16).reshape(-1, N)[:M] != got[0][:M]
+            d = gather(a.work, "today", M, outs)[0][:M] != got[0][:M]
             s += f", {d.mean() * 100:.2f}% of the words differ from today's"
         bad += not ok
         s += "" if ok else f"   BAD same {same} clean {clean}"

@@ -310,8 +310,7 @@ bits 64
     dd 0xBF06C11C             ; s_cmp_eq_u32 s28, -1
     dd 0x981B1BC1             ; s_cselect_b32 s27, -1, s27
     dd 0xBEFE001B             ; s_mov_b32 exec_lo, s27
-    dd 0x8C1B0908             ; s_or_b32 s27, s8, s9
-    dd 0xBF06801B             ; s_cmp_eq_u32 s27, 0
+    dd 0xBF068009             ; s_cmp_eq_u32 s9, 0
     R4_S_CBRANCH_SCC1 .push_1
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE074008, 0x22080000 ; global_store_b128 v2, v[68:71], s[8:9] offset:0 scope:SCOPE_DEV
@@ -322,6 +321,19 @@ bits 64
     dd 0xCC234045, 0x1A010145 ; v_pk_add_bf16 v69, v69, 0
     dd 0xCC234046, 0x1A010146 ; v_pk_add_bf16 v70, v70, 0
     dd 0xCC234047, 0x1A010147 ; v_pk_add_bf16 v71, v71, 0
+    dd 0xBF068008             ; s_cmp_eq_u32 s8, 0
+    R4_S_CBRANCH_SCC1 .all_2
+    dd 0x32060482             ; v_lshrrev_b32_e32 v3, 2, v2
+    dd 0xD6120002, 0x040E04FF ; v_bfi_b32 v2, 0xfff, v2, v3
+    dd 0x00000FFF
+    dd 0x851B8C1A             ; s_lshr_b32 s27, s26, 12
+    dd 0x847D811B             ; s_lshl_b32 m0, s27, 1
+    dd 0xBEA44110             ; s_movrels_b64 s[36:37], s[16:17]
+    G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
+    dd 0xEE074024, 0x226C0000 ; global_store_b128 v2, v[68:71], s[36:37] offset:0 th:TH_STORE_NT_HT scope:SCOPE_SYS
+    dd 0x00000002
+    R4_S_BRANCH .dn_end
+.all_2:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE074010, 0x226C0000 ; global_store_b128 v2, v[68:71], s[16:17] offset:0 th:TH_STORE_NT_HT scope:SCOPE_SYS
     dd 0x00000002

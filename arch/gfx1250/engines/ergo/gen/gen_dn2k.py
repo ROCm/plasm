@@ -11,7 +11,8 @@ One workgroup a CU (256): 32 output columns, all 2048 columns of K, so that noth
 K range [w, w + 1) * 2048 / NW. An LDS CELL holds 16 rows of X or of W over that range; a wave owns CELLS of them and streams T cells of X
 and 2 of W through them (X first: it is in L2, W comes from HBM). The partial sums meet in LDS behind one barrier, wave u then adds and
 stores rows 8 u .. 8 u + 7.
-Kernarg: the 96 bytes of cb_disp_dense. Y != 0: the output goes to Y; Y = 0: to Inbox0..3, as x + 0.0 (0x8000 = "not arrived")."""
+Kernarg: the 96 bytes of cb_disp_dense. Y = 0: the output goes to Inbox0..3, rows of 16 KiB (k_cb_dense_push.inc); Y = 1: quarter r of the
+columns to Inbox r only, rows of 4 KiB (k_cb_dense_opush.inc), both as x + 0.0 (0x8000 = "not arrived"); any other Y: to Y."""
 import argparse
 import os
 import sys
@@ -143,11 +144,8 @@ class Gen:
         self.addr(a, WA, WP, T1)
 
         # static schedule: loads in the order x0 .. , w0, w1; a cell is free when its rows are in registers
-        order = [("x", t) for t in range(T)] + [("w", g) for g in range(2)]
-        if self.cells < len(order):                             # W on its way as early as possible
-            last = order.pop(T - 1) if self.cells <= T else None
-            if last:
-                order.insert(self.cells, last)
+        order = [("x", t) for t in range(T)] + [("w", 1)]
+        order.insert(min(self.cells - 1, T), ("w", 0))          # W is on its way from the start
         free, where, issued, landed = list(range(self.cells)), {}, [], 0
         todo = list(order)
 
@@ -244,14 +242,24 @@ class Gen:
         push = a.newlabel("push")
         a.c("EXEC: the lanes of rows < M")
         self.exec_rows(a)
-        a.i(f"s_or_b32 {T0}, {YP[0]}, {YP[1]}")
-        a.i(f"s_cmp_eq_u32 {T0}, 0")
+        a.i(f"s_cmp_eq_u32 {YP[1]}, 0")
         a.br("scc1", push)
         a.store(VS0[0], o, YP, 0, "DEV")
         a.br("", end)
         a.label(push)
         for i in range(4):
             a.i(f"v_pk_add_bf16 {o[i]}, {o[i]}, 0")             # -0.0 -> +0.0
+        every = a.newlabel("all")
+        a.i(f"s_cmp_eq_u32 {YP[0]}, 0")
+        a.br("scc1", every)
+        a.i(f"v_lshrrev_b32_e32 {VS0[1]}, 2, {VS0[0]}")         # row * 4 KiB + column byte in the quarter
+        a.i(f"v_bfi_b32 {VS0[0]}, 0xfff, {VS0[0]}, {VS0[1]}")
+        a.i(f"s_lshr_b32 {T0}, {C}, 12")                        # C = column byte: quarter
+        a.i(f"s_lshl_b32 m0, {T0}, 1")
+        a.i(f"s_movrels_b64 {P}, {INB.sub(0, 2)}")
+        a.store(VS0[0], o, P, 0, "SYS")
+        a.br("", end)
+        a.label(every)
         for g in range(4):
             a.store(VS0[0], o, INB.sub(2 * g, 2), 0, "SYS")
         a.label(end)
