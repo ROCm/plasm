@@ -76,6 +76,8 @@ static uint8_t *slurp(const char *path, size_t *n) {
  * table and the Plasm descriptor rules. Whether an active launch has code is checked per step. */
 /* the code a launch runs: the big variant for M > PL_MAX_M where the kernel needs one */
 static const Dsv41EngineKernel *ekern(const Dsv41Engine *e, const Dsv41Launch *l) {
+    const int c64 = dsv41_launch_c64(l);
+    if (c64 >= 0) return &e->c64[c64];
     if (dsv41_launch_gu_bn96(l)) return &e->kern_gu_bn96;
     if (dsv41_launch_router_fast_private(l)) return &e->router_fast_private;
     const unsigned kt = dsv41_launch_router_kt(l);
@@ -199,6 +201,60 @@ static int load_gu(Dsv41Engine *e, const char *const *dirs, const char *name, co
     return rc;
 }
 
+/* One DSV41_C64 image: descriptor, byte count and FNV-1a have to match before any rank receives it. */
+static int load_pinned(Dsv41Engine *e, const char *const *dirs, const Dsv41C64Blob *want, Dsv41EngineKernel *ek, const char **why) {
+    static char msg[300];
+    uint8_t *b = NULL;
+    size_t n = 0;
+    for (int d = 0; dirs[d] && !b; ++d) {
+        char p[4096];
+        snprintf(p, sizeof p, "%s/%s", dirs[d], want->blob);
+        b = slurp(p, &n);
+    }
+    *why = msg;
+    if (!b) { snprintf(msg, sizeof msg, "missing %s (DSV41_C64)", want->blob); return -2; }
+    uint32_t lds = 0, priv = 0, karg = 0;
+    int64_t entry = 0;
+    uint16_t kprops = 0;
+    uint64_t tag = UINT64_C(14695981039346656037);
+    if (n >= 260) {
+        memcpy(&lds, b, 4); memcpy(&priv, b + 4, 4); memcpy(&karg, b + 8, 4);
+        memcpy(&entry, b + 16, 8); memcpy(&kprops, b + 56, 2);
+    }
+    for (size_t i = 0; i < n; ++i) tag = (tag ^ b[i]) * UINT64_C(1099511628211);
+    if (lds != want->lds || karg != want->karg_size || priv || entry != 256 || kprops != 0x0408 || n != want->bytes || tag != want->fnv) {
+        free(b);
+        snprintf(msg, sizeof msg, "wrong image %s (DSV41_C64)", want->blob);
+        return -2;
+    }
+    ek->lds = lds;
+    ek->karg = karg;
+    const int rc = upload_code(e, ek, b, n, why);
+    free(b);
+    return rc;
+}
+
+static int load_c64(Dsv41Engine *e, const char *const *dirs, const char **why) {
+    /* byte counts and FNV-1a of the K_GEMM_C64_0.. table rows; refresh them on a reviewed change of the asm */
+    static const struct { uint32_t bytes; uint64_t fnv; } gemm[K_GEMM_C64_END - K_GEMM_C64_0] = {
+        { 8624, UINT64_C(0x1d6860a3073fe0b7)}, { 8428, UINT64_C(0x52df30c0eab3fa5d)}, { 8512, UINT64_C(0x91e971fe4fd9554a)},
+        {13228, UINT64_C(0xc8a2d0ac17f250d5)}, {12928, UINT64_C(0x0eac3982eb2dbfc2)}, { 8048, UINT64_C(0xc27cbda4a84d2d01)},
+        {24520, UINT64_C(0xb0c0bcadb4f32677)}, {12884, UINT64_C(0xf3bb018c6fc60818)}, {14272, UINT64_C(0x1dd364710d48a2db)},
+        {24432, UINT64_C(0x5803f08d2af6d05a)}, { 8780, UINT64_C(0x4551a4b4c42e07fb)},
+    };
+    for (int k = K_GEMM_C64_0; k < K_GEMM_C64_END; ++k) {
+        const Dsv41KernelInfo *ki = &dsv41_kernels[k];
+        const Dsv41C64Blob want = {ki->blob, ki->block, ki->lds, ki->karg_size, gemm[k - K_GEMM_C64_0].bytes, gemm[k - K_GEMM_C64_0].fnv};
+        const int rc = load_pinned(e, dirs, &want, &e->kern[k], why);
+        if (rc) return rc;
+    }
+    for (int v = 0; v < PL_C64_BLOBS; ++v) {
+        const int rc = load_pinned(e, dirs, dsv41_c64_blobs + v, &e->c64[v], why);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
 static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **why) {
     if (g_gemm_big2d && !g_gemm_plane) { *why = "gemm_big2d requires gemm_plane"; return -2; }
     if (dsv41_gemm_m32_enabled() && !g_gemm_plane) { *why = "gemm_m32x64 requires gemm_plane"; return -2; }
@@ -215,6 +271,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (dsv41_wob_128x160_enabled() && !g_gemm_plane) { *why = "wob_128x160 requires gemm_plane"; return -2; }
     if (dsv41_wob_128x160_enabled() && !kfd_mgpu_cluster_packets) { *why = "wob_128x160 requires a runtime with cluster packets"; return -2; }
     if (dsv41_wob_128x160_enabled() && !(e->flags & PL_FUSE_EPI)) { *why = "wob_128x160 requires PL_FUSE_EPI"; return -2; }
+    if (dsv41_c64_enabled() && !g_gemm_plane) { *why = "DSV41_C64 requires gemm_plane"; return -2; }
+    if (dsv41_c64_enabled() && !kfd_mgpu_cluster_packets) { *why = "DSV41_C64 requires a runtime with cluster packets"; return -2; }
     if (dsv41_wqb_in_enabled() && (dsv41_gemm_k8_mask() & 12) != 12) { *why = "wqb_in requires gemm_k8 mask bits 4 and 8"; return -2; }
     if (dsv41_wqb_in_enabled() && !g_gemm_plane) { *why = "wqb_in requires gemm_plane"; return -2; }
     if (dsv41_wqb_in_enabled() && !(e->flags & PL_FUSE_EPI)) { *why = "wqb_in requires PL_FUSE_EPI"; return -2; }
@@ -273,6 +331,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
         if (dsv41_kernel_is_engram_bigm(k) && !dsv41_engram_bigm_enabled()) continue;
         if (k == K_GEMM_WOB_128X160 && !dsv41_wob_128x160_enabled()) continue;
+        if (dsv41_kernel_is_c64_gemm(k)) continue;      /* load_c64 */
         if (k == K_GEMM_TDM5 && !dsv41_gemm_tdm5_mask()) continue;
         if ((tg16 || tg8) && !g_seam_push) continue;    /* the tg16 / tg8 builds exist only with the push protocol */
         if (tg4c && !dsv41_seam_tg4c_enabled()) continue;
@@ -405,7 +464,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             if (private_rt && (n != 14808u || tag != UINT64_C(0xa64ba0912463bee7))) {
                 free(b); *why = "wrong router_fast_private image"; return -2;
             }
-            if ((rt_kt == 64 && (n != 26092u || tag != UINT64_C(0x6db82edb4c34c5a2))) ||
+            if ((rt_kt == 64 && (n != 26172u || tag != UINT64_C(0xf6ae2427d851633d))) ||
                 (rt_kt == 128 && (n != 25660u || tag != UINT64_C(0x36949030a4b4b038)))) {
                 free(b); *why = "wrong router BF16 TDM image"; return -2;
             }
@@ -476,10 +535,10 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         /* Pin all four opt-in c512 cluster TDM blobs to their reviewed images.
          * Refresh byte counts and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_c512_*.asm. */
         if (dsv41_kernel_is_c512(k)) {
-            static const size_t   c512_sz[4]  = {9392u, 24472u, 24568u, 45404u};
+            static const size_t   c512_sz[4]  = {9440u, 24520u, 24616u, 45452u};
             static const uint64_t c512_fnv[4] = {
-                UINT64_C(0x89ed6c5d4aa85cd7), UINT64_C(0x0e29801a56d97351),
-                UINT64_C(0x91e636737fbef041), UINT64_C(0x8f14ec317b617039),
+                UINT64_C(0x3001e5d60d504763), UINT64_C(0x24dc6a36116cd5b9),
+                UINT64_C(0xe5eb265ccdfad455), UINT64_C(0x462a66a2bf4935b1),
             };
             const int s = k - K_GEMM_C512_0;
             uint64_t tag = UINT64_C(14695981039346656037);
@@ -491,9 +550,9 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         /* Pin both opt-in large-M Engram LDS cluster TDM blobs to their reviewed images.
          * Refresh byte counts and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_bigm_*.asm. */
         if (dsv41_kernel_is_engram_bigm(k)) {
-            static const size_t   eng_sz[2]  = {9256u, 14388u};
+            static const size_t   eng_sz[2]  = {9256u, 14420u};
             static const uint64_t eng_fnv[2] = {
-                UINT64_C(0x8a6e4045dab77da2), UINT64_C(0xa3924b5785894f88),
+                UINT64_C(0x8a6e4045dab77da2), UINT64_C(0xae7d123b0f2475f7),
             };
             const int s = k - K_GEMM_ENG_128;
             uint64_t tag = UINT64_C(14695981039346656037);
@@ -507,7 +566,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_GEMM_WOB_128X160) {
             uint64_t tag = UINT64_C(14695981039346656037);
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
-            if (n != 19852u || tag != UINT64_C(0xbede0052d1d3b46a)) {
+            if (n != 19900u || tag != UINT64_C(0xee304338a2c606a4)) {
                 free(b); *why = "wrong wob_128x160 image"; return -2;
             }
         }
@@ -525,7 +584,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         const int rc = load_gu(e, dirs, "k_dsv41_moe_gu_w4a8_mid_tile.bin", "missing k_dsv41_moe_gu_w4a8_mid_tile.bin", PL_GU_MID_LDS, &e->kern_gu_mid, why);
         if (rc) return rc;
     }
-    return 0;
+    return dsv41_c64_enabled() ? load_c64(e, dirs, why) : 0;
 }
 
 static void free_shadows(Dsv41Engine *e) {
@@ -700,7 +759,7 @@ int dsv41_engine_needs_barrier(const Dsv41Launch *l, uint8_t rd[B_COUNT], uint8_
  * one. All later packets wait again, including the next producer. */
 enum { LP_WO = 1, LP_AR = 2, LP_WIDE = 8 };
 _Static_assert(PL_LAMPORT_SLOTS == 3 && B_INBOX2 == B_INBOX0 + 2, "slot layout");
-_Static_assert(KC_SEAM + 32u*4u <= KC_ROUTER && KC_ROUTER + 4u <= KC_MOE &&
+_Static_assert(KC_SEAM + 32u*4u <= KC_ROUTER && KC_ROUTER + 96u*4u <= KC_MOE &&
                KC_MOE + 80u*4u <= KC_GEMM && KC_GEMM + 160u*4u <= 4096u, "decode counter regions");
 
 /* The slot is polled and rearmed at SYS scope, including the local rank.
@@ -1055,6 +1114,7 @@ int dsv41_engine_threads(Dsv41Engine *e, int on) {
 int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t last, const char **why) {
     static const char *sink;
     if (!why) why = &sink;
+    if (e && e->overlap && dsv41_c64_enabled()) { *why = "DSV41_C64 needs its queue barriers: the overlap mode must be off"; return -2; }
     if (e && e->overlap && dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -2; }
     const int rc = dsv41_engine_prepare(e, M, why);
     if (rc) return rc;
@@ -1104,7 +1164,8 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
              * launch with grid 0 means a binder was left unset */
             if (built && !e->grid[r][i] && l->kernel != K_CSA2) { *why = "built launch with grid 0"; return -12; }
             if (built && e->grid[r][i] && !ekern(e, l)->code[g] && !e->allow_missing) {
-                *why = dsv41_launch_gu_bn96(l) ? "MoE GU BN96 launch without k_dsv41_moe_gu_m16_bn96_k8.bin"
+                *why = dsv41_launch_c64(l) >= 0 ? "DSV41_C64 launch without its blob"
+                     : dsv41_launch_gu_bn96(l) ? "MoE GU BN96 launch without k_dsv41_moe_gu_m16_bn96_k8.bin"
                      : dsv41_launch_gu_mid(l) ? "MoE GU mid launch without k_dsv41_moe_gu_w4a8_mid_tile.bin"
                      : dsv41_launch_seam_wide(l) ? "seam launch without its _tg8w_push / _tg16w_push blob"
                      : dsv41_launch_tg4c(l) ? "seam tg4c launch without the _tg4c_push blob"

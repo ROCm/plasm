@@ -67,6 +67,23 @@ Opt-in environment variables:
   native compact weight scales. It takes priority over K4 at those row counts. The normal dispatch applies outside that range.
   Set `DSV41_GEMM_TDM=10` and `DSV41_GEMM_TDM5=3` to select all four weights. Only WQ_B and WO_B need expanded scales.
   Rebuild with `sh gemm_src/build_tdm5.sh OUT`. Startup checks the image size and FNV-1a checksum.
+- `DSV41_C64=1` (default off; requires `DSV41_GEMM_PLANE=1` and a runtime with cluster packets; conflicts with
+  `DSV41_PAIR_OVERLAP`): kernels tuned for steps of 97 to 384 rows, which is 17 to 64 requests with six rows each.
+  Some of them also replace kernels of smaller and larger steps:
+  - up to 96 rows: dual QKV, CSA2, attention, the index kernels, the seam from 65 rows and the draft router from 80;
+  - above 384 rows: GU, DN, the draft projection, the Engram projection and the index kernels.
+  - GEMMs: `C64_GEMM` in `plan/dsv41_step_plan.c` lists the image, epilogue and row range of each weight. They take
+    priority over `DSV41_GEMM_C512`, `DSV41_GEMM_K4_WIDE` and `DSV41_ENGRAM_BIGM` in their range. The shared-expert GU
+    image includes the SwiGLU.
+  - `dsv41_launch_c64()` lists the other images: router (target 97..384 rows, draft 80..320), LM heads, attention without
+    `DSV41_KV4`, CSA2, dual QKV, routed MoE with `DSV41_MOE_GU_BIG=1` / `DSV41_MOE_DN_BIG=1`, and the index kernels.
+    Some have no upper row limit. With `DSV41_SEAM_TG4C=1` the 4-token seam clusters cover 65..384 rows.
+  - The index selection of a layer takes two launches (`dsv41_select2.h`) instead of up to three `k_dsv41_select` rounds.
+    It adds `B_SEL_SYNC` and `B_SEL_PAIRS` to the arena: 49,728 bytes for each of up to 768 tasks.
+  - Weight layouts and kernel argument blocks stay the same.
+  - Startup checks the descriptor, size and FNV-1a of all 29 images. Refresh them in `plan/dsv41_step_plan.c` and in
+    `load_c64()` of `engine/dsv41_engine.c` on a reviewed change of the asm.
+- `DSV41_GEMM_K4_MASK` bit 32 selects W_SH_DN for the K4 GEMM. It is off by default.
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_MOE_GU_MID=1`: the 8-wave GU kernel for 17 to 96 rows. It needs `DSV41_MOE_GU_TILE=1` and `DSV41_MOE_GU_SH_K4=1`.
 - `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).

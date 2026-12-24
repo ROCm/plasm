@@ -46,9 +46,9 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     }
     // Context uses M target rows, including provisional rows. dsv41_draft_kv
     // suppresses rejected writes, including when zero_after is set.
-    gemm(&c,W_DPROJ,1,DIM,3*DIM,B_TAP_X,B_DPROJ);
+    if (!gemm_c64(&c,W_DPROJ,B_TAP_X,B_DPROJ)) gemm(&c,W_DPROJ,1,DIM,3*DIM,B_TAP_X,B_DPROJ);
     consume_zero(&c,emit(&c,K_DNORM,M,RD(B_DPROJ),WR(B_DX)));
-    gemm(&c,W_DKV,1,3*HDIM,DIM,B_DX,B_DKV);
+    if (!gemm_c64(&c,W_DKV,B_DX,B_DKV)) gemm(&c,W_DKV,1,3*HDIM,DIM,B_DX,B_DKV);
     consume_zero(&c,emit(&c,K_DKV,3*M,RD(B_DKV,B_DROPE,B_DDEST),WR(B_DMAIN)));
     if (seed_only || c.err) return c.err;
 
@@ -68,7 +68,7 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     }
     c.layer=43;
     seam(&c,&st,slot,0,1);
-    emit(&c,c.M<=16?K_BASE16:K_BASE,2020*cdiv(c.M,c.M<=16?16:48),
+    emit(&c,c.M<=16?K_BASE16:K_BASE,dsv41_base_wgs(c.M),
          RD(B_XN),WR(B_DLOGITS));
 
     // Round j consumes prior IDs and mutates only column j of the base

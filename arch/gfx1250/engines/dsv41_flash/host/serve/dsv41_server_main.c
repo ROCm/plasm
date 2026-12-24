@@ -443,7 +443,7 @@ int main(int argc, char **argv) {
         if (k4_mask_env && *k4_mask_env) {
             char *end;
             unsigned long v = strtoul(k4_mask_env, &end, 0);
-            if (*end || v == 0 || v > 31) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..31)\n"); return 2; }
+            if (*end || v == 0 || v > 63) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..63)\n"); return 2; }
             mask = (int)v;
         }
         dsv41_kernels_use_gemm_k4_mask(mask);
@@ -635,6 +635,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: W_WO_B M %u..%u runs k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (256 WGs, cl=8, PUSH)\n",
                 (unsigned)PL_WOB_128X160_MIN_M, (unsigned)PL_WOB_128X160_MAX_M);
     }
+    const char *c64_env = getenv("DSV41_C64");
+    if (c64_env && strcmp(c64_env, "0")) {
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (strcmp(c64_env, "1")) { fprintf(stderr, "server: invalid DSV41_C64 (want 0 or 1)\n"); return 2; }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_C64 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_C64 conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        dsv41_kernels_use_c64(1);
+        fprintf(stderr, "server: DSV41_C64=1: kernels tuned for M %u..%u, some also used outside\n", (unsigned)PL_MAX_M + 1u, (unsigned)PL_C64_MAX_M);
+    }
+    const char *cl2_env = getenv("DSV41_ATTN_CL2");
+    if (cl2_env && *cl2_env && strcmp(cl2_env, "0")) { fprintf(stderr, "server: DSV41_ATTN_CL2 is not supported\n"); return 2; }
     const char *wqb_env = getenv("DSV41_WQB_IN");
     if (wqb_env && !strcmp(wqb_env, "1")) {
         if ((dsv41_gemm_k8_mask() & 12) != 12) { fprintf(stderr, "server: DSV41_WQB_IN=1 requires DSV41_GEMM_K8 with bits 4 (WQ_B) and 8 (WQKV_A)\n"); return 2; }
@@ -843,7 +854,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "server: DSV41_SEAM_TG4C=1 needs DSV41_SEAM_TG1_MAX <= 64\n"); return 2;
         }
         dsv41_kernels_use_seam_tg4c(1);
-        fprintf(stderr, "server: seam %u < M <= %u runs k_dsv41_hc_seam_tg4c_push.bin (4-token clusters, cluster-packet runtime)\n", PL_SEAM_TG4C_MIN_M, PL_SEAM_TG4C_MAX_M);
+        const int c64_seam = dsv41_c64_enabled();
+        fprintf(stderr, "server: seam %u < M <= %u runs k_dsv41_hc_seam_%s.bin (4-token clusters, cluster-packet runtime)\n", PL_SEAM_TG4C_MIN_M,
+                c64_seam ? PL_C64_MAX_M : PL_SEAM_TG4C_MAX_M, c64_seam ? "tg4c_v3_push" : "tg4c_push");
     }
     const char *kv4 = getenv("DSV41_KV4");
     if (kv4 && !strcmp(kv4, "1")) {   /* before engine init (blob variants) and kvmem init (row sizes) */

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
 static int draft_args(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b,
                       Dsv41DraftDispatch *d, int seed) {
     const Dsv41DraftInputs *i = b->draft;
@@ -51,7 +52,7 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
         PACK(d->tap[l->layer-37],m,10*m);
     case K_HEAD16: case K_HEAD:
         if ((l->kernel==K_HEAD16)!=(m<=16)) return -1;
-        PACK(d->target_head,m,d->top_groups);
+        PACK(d->target_head,m,dsv41_launch_c64(l)>=0?dsv41_head_wgs(m):d->top_groups);
     case K_SEED_HEAD: {   /* Dsv41SeedHead: the target head on the T = batch run ends */
         const Dsv41DraftInputs *in=c->b->draft;
         const unsigned t=in->batch;
@@ -83,7 +84,7 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
     case K_DKV: PACK(d->kv,m,3*m);
     case K_BASE16: case K_BASE:
         if ((l->kernel==K_BASE16)!=(5*b<=16)) return -1;
-        PACK(d->base,5*b,d->base_groups);
+        PACK(d->base,5*b,dsv41_launch_c64(l)>=0?dsv41_base_wgs(5*b):d->base_groups);
     case K_MARKOV:
         if (r>=5) return -1;
         PACK(d->markov[r],b,253*((b+15)/16));   /* 253 per 16-request block (phase 2; 253 at B <= 16) */

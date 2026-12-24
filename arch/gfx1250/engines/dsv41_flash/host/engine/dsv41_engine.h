@@ -118,6 +118,7 @@ typedef struct {
     uint32_t   dn_deep_max;                /* 0 = off */
     Dsv41EngineKernel kern_gu_bn96;        /* M<=16 wide-N MoE GU SH variant (dsv41_launch_gu_bn96) */
     Dsv41EngineKernel kern_gu_mid;         /* M 17..96 MoE GU SH variant (dsv41_launch_gu_mid) */
+    Dsv41EngineKernel c64[PL_C64_BLOBS];   /* DSV41_C64 images behind existing kernel ids (dsv41_launch_c64) */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
     int               ix_publish_pending;      /* staged index: each rank publishes at the start of its kargs job */     /* "<stem>_big.bin" of dsv41_kernel_needs_big kernels: launches with M > PL_MAX_M */
