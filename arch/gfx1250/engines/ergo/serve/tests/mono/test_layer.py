@@ -85,8 +85,8 @@ def ar_lines(path, k, outdir):
     return out, {n: p for n, (_, p, _) in res.items()}
 
 
-def reference(cut, m, x, h, W, ex, kv):
-    """-> (x_hidden, x_bf16, [per GPU dict])"""
+def reference(cut, m, x, h, W, ex, kv, picks=None):
+    """-> (x_hidden, x_bf16, [per GPU dict]). picks: ids of the top-8 to use instead of the reference's own"""
     o = [dict() for _ in G4]
     w0 = W[0]
     if cut != "ffn":
@@ -103,7 +103,7 @@ def reference(cut, m, x, h, W, ex, kv):
         xf = x
         q, s = ref.mxfp8(ref.unbf(x))
     logp = ref.p7_router(xf, w0["gate"])
-    wt, ids = ref.p8a_top8(logp, w0["router_bias"])
+    wt, ids = ref.p8a_top8(logp, w0["router_bias"], picks)
     sel = 1 / (1 + np.exp(-np.asarray(logp, np.float64).sum(1))) + w0["router_bias"]
     for g in G4:
         d, w = o[g], W[g]
@@ -125,7 +125,10 @@ def compare(tag, got, want, base, lim=(1.5e-2, .15)):
     return say(not bad and rms < lim[0] and top < lim[1], f"{tag}: rms error {rms:.2e}, largest {top:.2e} of the rms of the update ({upd:.3g})")
 
 
-def top8(tag, t8, o, tol=4e-3):
+NEAR = 4e-3
+
+
+def top8(tag, t8, o, tol=NEAR):
     """the 4 GPUs agree bit for bit; where a pick differs from ref.py the reference's scores of the two experts are a near tie: the router's
     input carries the rounding of the attention half (1.4e-3 of its rms in BF16), which moves a score by about 1e-3. The routes of the kernel are
     then the ones its boxes are compared with"""
@@ -229,7 +232,11 @@ def main():
             h, x = want[-1][:2]
         want.append(reference(A.cut, m, x, h, W, ex, kv))
         for g in G4:
-            need[g] |= set(want[-1][2][g].get("routes", ()))
+            d = want[-1][2][g]
+            need[g] |= set(d.get("routes", ()))
+            if "sel" in d:                                              # a near tie may go the other way in the kernel: those experts too
+                last = np.take_along_axis(d["sel"], d["ids"].astype(np.int64), 1).min(1, keepdims=True)
+                need[g] |= {int(e) & 63 for e in np.nonzero((d["sel"] > last - NEAR).any(0))[0] if e >> 6 == g}
     if A.cut != "ffn":
         need = [set() for _ in G4] if A.cut == "attn" else need
     print("active experts a GPU:", [[len(o.get("routes", ())) for o in w[2]] for w in want], flush=True)
@@ -288,6 +295,8 @@ def main():
         if A.cut == "all":
             t8 = [res.get("T8", g=g) for g in G4]
             top8(tag, t8, o)
+            if (t8[0][1] != o[0]["ids"]).any() and OK[0]:               # a near tie went the other way: the values that belong to the kernel's picks
+                wh, wx, o = reference(A.cut, m, x, h, W, ex, kv, t8[0][1])
         compare(f"{tag}: x_hidden", H[0], wh, h * rc)
         compare(f"{tag}: x_bf16", ref.unbf(X[0]), ref.unbf(wx), 0)
         say(all(a.tobytes() == H[0].tobytes() for a in H) and all(a.tobytes() == X[0].tobytes() for a in X), f"{tag}: x_hidden and x_bf16 bit-identical on 4 GPUs")

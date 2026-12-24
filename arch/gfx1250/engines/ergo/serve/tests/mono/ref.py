@@ -291,14 +291,15 @@ def p7_shup(xf, shared_up):
     return out.reshape(len(x), NSL, 16, 128).transpose(0, 2, 1, 3)
 
 
-def p8a_top8(logp, router_bias):
-    """-> weights [M, 8] f32, ids [M, 8] u32 (global expert 0..255), best first"""
+def p8a_top8(logp, router_bias, ids=None):
+    """-> weights [M, 8] f32, ids [M, 8] u32 (global expert 0..255), best first. ids: these picks instead of the best ones"""
     z = fsum([logp[:, h] for h in range(NSL)]).astype(np.float64)
     s = (1.0 / (1.0 + np.exp(-z))).astype(F32)
     sel = (s + np.asarray(router_bias, F32)).astype(F32)
     e = np.arange(256)
     tie = np.array([int(f"{i & 31:05b}"[::-1], 2) << 3 | i >> 5 for i in e])
-    ids = np.stack([np.lexsort((tie, -row.astype(np.float64)))[:TOPK] for row in sel]).astype(np.uint32)
+    if ids is None:
+        ids = np.stack([np.lexsort((tie, -row.astype(np.float64)))[:TOPK] for row in sel]).astype(np.uint32)
     w = np.take_along_axis(s, ids.astype(np.int64), 1)
     tot = fsum([w[:, k] for k in range(TOPK)])
     w = w * (np.array([0x403504F3], np.uint32).view(F32)[0] * (F32(1) / (tot + F32(1e-20))).astype(F32))[:, None]
