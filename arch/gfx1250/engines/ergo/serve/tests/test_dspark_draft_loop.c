@@ -19,8 +19,8 @@
 #include <unistd.h>
 
 #define STUB __attribute__((force_align_arg_pointer))
-enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16, KCOUNT = 12 };   /* KCOUNT = DSK_COUNT */
-enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 9, K_FINAL_NORM = 10, K_TRUNK_NORM = 11 };
+enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16 };
+enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 11, K_FINAL_NORM = 12, K_TRUNK_NORM = 13 };
 typedef struct { float y; uint32_t id; } Cand;
 typedef struct { float t, top_p; uint64_t seed; } Req;
 typedef struct {
@@ -35,6 +35,7 @@ extern int ergo_cb_dspark_init(const char *dir);
 extern int ergo_cb_dspark_step(const Args *);
 extern uint32_t ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm;
 extern void *dsp_kern[];
+extern const int dsp_kern_count;
 uint32_t g_n_gpus = G, g_stamp_tag;
 const char *g_kern_dir;
 void *g_ergo_output_w[8], *cb_p2p_a[8], *g_dsp_fc[8], *g_dsp_hidden_norm[8], *g_dsp_final_norm[8];
@@ -85,8 +86,8 @@ STUB void cb_disp_gemm_bf16_opt(int g, char *C, const char *A, const char *B, ui
 static void enq(int g, void *kern, const void *ka, uint32_t grid, uint32_t block, uint32_t lds, int sys)
 {
     int kid = 0;
-    while (kid < KCOUNT && dsp_kern[g * KCOUNT + kid] != kern) kid++;
-    CHECK(kid < KCOUNT && nq < 8192);
+    while (kid < dsp_kern_count && dsp_kern[g * dsp_kern_count + kid] != kern) kid++;
+    CHECK(kid < dsp_kern_count && nq < 8192);
     q[nq] = (Disp){ g, kid, sys, ++seq, grid, block, lds, { 0 } };
     memcpy(q[nq].ka, ka, sizeof q[nq].ka);
     count[kid]++;
@@ -126,6 +127,7 @@ static void run(const Disp *d)
     } else if (d->kid == K_FINAL_NORM) {
         uint32_t k = U32(d, 0x20), rcp = U32(d, 0x24);
         CHECK(U64(d, 8) == (uint64_t)br[d->g] && U64(d, 0x10) != 0 && U64(d, 0x18) == (uint64_t)g_dsp_final_norm[d->g]);
+        if (!k) { CHECK(k != 0); return; }
         CHECK(rcp == (65536 + k - 1) / k && d->block == 256 && d->lds == 32 && U32(d, 0x28) == 0x2B8CBCCC);
         for (uint32_t r = 0; r < d->grid / 256; r++) {
             uint32_t req = r * rcp >> 16;
@@ -170,7 +172,7 @@ STUB int64_t kfd_mgpu_sync_all(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { int c, K; } shape[] = { { 1, 6 }, { 3, 6 }, { 6, 6 }, { 2, 7 }, { 3, 1 }, { 9, 2 } };
+    static const struct { int c, K; } shape[] = { { 1, 6 }, { 4, 6 }, { 8, 6 }, { 3, 6 }, { 6, 6 }, { 2, 7 }, { 3, 1 }, { 9, 2 } };
     int mode = argc > 2 ? atoi(argv[2]) : 0;        /* bit 0 top-K, 1 Markov, 2 LM head rows */
     if (argc < 2) return 2;
     g_kern_dir = argv[1];
@@ -195,6 +197,7 @@ int main(int argc, char **argv)
     g_ergo_embed_host = zmap(262144ull * 8192 * 4);
     ergo_fast_topk = mode & 1; g_dsp_fast_markov = mode >> 1 & 1; g_dsp_lm_rows = mode >> 2 & 1;
     g_dsp_fast_norm = mode >> 3 & 1;
+    if (dsp_kern_count > NKERN || dsp_kern_count <= K_TRUNK_NORM) return 2;
     CHECK(ergo_cb_dspark_init("") == 0);
     for (unsigned t = 0; t < sizeof shape / sizeof *shape; t++) {
         int c = shape[t].c, K = shape[t].K;

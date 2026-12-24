@@ -4,7 +4,7 @@
 # arch/gfx1250/engines/ergo/serve/dspark/Makefile -- DSpark drafter for the Ergo TP4 engine.
 #
 #   make -C arch/gfx1250/engines/ergo/serve/dspark            # objects + kernels into dspark/build
-#   make -C arch/gfx1250/engines/ergo/serve/dspark verify     # amdgpu.py on every kernel image, hazard check of k_dsp_attn_*
+#   make -C arch/gfx1250/engines/ergo/serve/dspark verify     # decode and hazard checks on every kernel image
 #   make -C arch/gfx1250/engines/ergo/serve/dspark linkcheck  # links runner + loader against the
 #        engine objects (needs `make -C ..` first) using a generated ergo_batch wrapper that adds the
 #        `global` lines DSPARK.md asks for; output build/ergo_serve_kfd_dspark_linkcheck
@@ -73,9 +73,11 @@ gen:
 
 verify: $(DSPARK_BINS)
 	@for b in $(DSPARK_BINS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b | tail -n 1 || exit 1; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
+		    || { echo "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
+		echo "$$out" | tail -n 1; \
 	done
-	python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(BUILD)/k_dsp_attn_bf16.bin $(BUILD)/k_dsp_attn_merge_bf16.bin
+	python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(DSPARK_BINS)
 
 # --- link check: engine objects + a wrapper of ergo_batch.asm exporting the helpers ---
 DSP_EXPORTS := cb_get_ws cb_alloc_ka cb_disp_gemm_bf16_opt cb_ar_8k_bf16_to_f32 cb_p2p_a

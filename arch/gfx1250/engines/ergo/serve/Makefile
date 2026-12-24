@@ -167,7 +167,7 @@ SERVE_CORE_OBJS := $(BUILD)/http_epoll.o $(BUILD)/paged_kv.o $(BUILD)/radix_tree
 # KV offload tier (#109) replaced; not built until it is ported (see KV_TIER.md).
 EXTRA_SRCS := $(filter-out ergo_batch.asm ergo_serve.asm ergo_serve_main.asm ergo_kv_tier.asm,$(wildcard *.asm))
 EXTRA_OBJS := $(patsubst %.asm,$(BUILD)/%.o,$(EXTRA_SRCS))
-# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 9 kernel images are installed into $(BUILD)/.
+# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 12 kernel images are installed into $(BUILD)/.
 DSPARK_OBJS := dspark/$(BUILD)/dspark_runner.o dspark/$(BUILD)/safetensors_dspark.o
 ENGINE_OBJS := $(BUILD)/ergo_serve_main.o $(BUILD)/ergo_batch.o $(BUILD)/ergo_serve.o $(EXTRA_OBJS) \
 	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS) $(DSPARK_OBJS)
@@ -265,6 +265,7 @@ $(BUILD)/ergo_serve_kfd: $(ENGINE_OBJS)
 	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
 
 verify: kernels $(BUILD)/ergo_serve_kfd
+	$(MAKE) -C dspark verify NASM=$(NASM) OBJDUMP=$(OBJDUMP) ARCH=$(ARCH)
 	@for b in $(KERNEL_BINS); do \
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
 			|| { echo "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
