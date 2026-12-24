@@ -1,17 +1,11 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// DSv4.1 large-M Engram MXFP8 GEMM for gfx1250 (v4: zero-extra-LDS coalesced bf16 epilogue).
+// DSv4.1 large-M Engram MXFP8 GEMM for gfx1250.
 //
 //   y[m][n] = sum_k x[m][k] * w[n][k],   bf16 out, EPI_NONE, groups 1, kslices 1
 //
-// Improvements over v3 (diagnosed from ATT trace of m256n416f):
-//   1. Uniform `rows >= MT && cols16 >= NT/16` fast path: eliminates all 7 serialized
-//      `s_wait_xcnt 0` stalls (16.5k cycles) caused by per-row exec_lo masking.
-//   2. Zero-extra-LDS coalesced bf16 staging (`union BigmSmem`, single-pass full-tile staging) after
-//      `s_wait_tensorcnt(0)` + `s_cluster_barrier()` + `__syncthreads()`: eliminates 16x
-//      row-strided global_store_b128 scatter.
-//   3. Single-instruction packed `v_cvt_pk_bf16_f32` (replaces 832 single-lane converts
-//      + 734 v_mov_b16 pack instructions).
+// After the last tensor load and the cluster barrier the whole tile is staged as bf16 in the LDS of the K loop
+// (union BigmSmem) and stored 128 bits at a time. Full tiles (rows >= MT, cols16 >= NT/16) keep all lanes active.
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -59,9 +53,9 @@ static_assert(sizeof(dsv41_gemm_kargs) == 216, "kernarg layout");
 static constexpr int MT = BM_MT, NT = BM_NT, NBUF = BM_NBUF, KSC = BM_KMAX / 32;
 static constexpr int AT = MT / 32, BT = NT / 32;
 static constexpr int XROW = 128 + 16;
-static constexpr int EPI_STRIDE  = NT / 2 + 4;            // u32 (2x bf16) per row, +16 B bank-conflict pad
+static constexpr int EPI_STRIDE  = NT / 2 + 4;            // u32 (2x bf16) per row, +16 B pad: rows on different LDS banks
 static constexpr int VEC_PER_ROW = NT / 8;                // 52 for NT=416
-static constexpr int EPI_ITERS   = (MT * VEC_PER_ROW) / 128; // 104 (MT=256) or 52 (MT=128) exact!
+static constexpr int EPI_ITERS   = (MT * VEC_PER_ROW) / 128; // 104 (MT=256) or 52 (MT=128), no remainder
 
 static_assert(MT == 128 || MT == 256, "MT must be 128 or 256");
 static_assert(NT % 32 == 0 && NBUF >= 2 && NBUF <= 6, "shape");
@@ -250,7 +244,7 @@ void BM_SYM(dsv41_gemm_kargs) {
     const bool full_tile = (rows >= (uint32_t)MT) && (cols16 >= (uint32_t)(NT / 16));
     uint16_t* y_base = (uint16_t*)a.y;
 
-    // Single-pass staging: all acc[AT][BT] -> sm.bf2[MT][EPI_STRIDE], then acc is 100% dead!
+    // Staging: all acc[AT][BT] -> sm.bf2[MT][EPI_STRIDE]; acc is not used after it
 #pragma unroll
     for (int i = 0; i < AT; ++i) {
         const int lr = wm * (MT / 2) + i * 16 + r16;
@@ -267,8 +261,7 @@ void BM_SYM(dsv41_gemm_kargs) {
     wg_barrier();
 
     if (full_tile) {
-        // Fast path: MT * 52 u32x4 chunks = EPI_ITERS exact iters x 128 threads.
-        // Zero divergent lanes, zero exec_lo changes, zero s_wait_xcnt!
+        // Full tile: MT * VEC_PER_ROW u32x4 = EPI_ITERS x 128 threads, all lanes active
         for (int it = 0; it < EPI_ITERS; ++it) {
             const uint32_t idx = (uint32_t)(it * 128 + tid);
             const uint32_t lr  = idx / (uint32_t)VEC_PER_ROW;

@@ -226,7 +226,7 @@ int main(int argc, char **argv) {
     refuse("c512_2 1-bit flip", f_fused, only_work, "wrong gemm c512 image");
     write_file(dir, C512_NAMES[2], real_c[2], rsz_c[2]);
 
-    /* Swap c512_1 and c512_2 (both LDS 211584, different blobs!) */
+    /* Swap c512_1 and c512_2 (both LDS 211584, different blobs) */
     write_file(dir, C512_NAMES[1], real_c[2], rsz_c[2]);
     refuse("c512_1 swapped with c512_2", f_fused, only_work, "wrong gemm c512 image");
     write_file(dir, C512_NAMES[1], real_c[1], rsz_c[1]);
@@ -317,7 +317,7 @@ int main(int argc, char **argv) {
             CHECK(sc[0] == nr * 3u * PL_LAYERS && sc[1] == 0 && sc[2] == 0 && sc[3] == nr * 2u * PL_LAYERS, "M=%u sc %u,%u,%u,%u", M, sc[0], sc[1], sc[2], sc[3]);
             CHECK(se[0] == (M >= 384u ? nr * 2u : 0u) && se[1] == 0 && sw == 0, "M=%u se/sw %u,%u,%u", M, se[0], se[1], sw);
         } else {
-            /* M > 512: WQ_B stays on PR_big2d, WO_B uses wob_128x160 -> sc[1]=1 (WO_A), sc[2]=2 (WQKV_A, SH_GU), sc[3]=0, sw=1 (WO_B)! */
+            /* M > 512: WQ_B stays on PR_big2d, WO_B uses wob_128x160 -> sc[1]=1 (WO_A), sc[2]=2 (WQKV_A, SH_GU), sc[3]=0, sw=1 (WO_B) */
             CHECK(sc[0] == 0 && sc[1] == nr * PL_LAYERS && sc[2] == nr * 2u * PL_LAYERS && sc[3] == 0,
                   "M=%u sc %u,%u,%u,%u", M, sc[0], sc[1], sc[2], sc[3]);
             CHECK(se[0] == 0 && se[1] == nr * 2u && sw == nr * PL_LAYERS, "M=%u se/sw %u,%u,%u", M, se[0], se[1], sw);

@@ -405,7 +405,7 @@ static int build_moe_mono(const B *c, uint8_t *out) {
     k.M = l->M; k.E = 384; k.top_k = 6; k.out_mode = MM_OUT_PUSH;
     k.gate_temp = 1.0f; k.route_scale = 1.5f;      /* as the separate router */
     k.n_dst = 4; k.dst_ld = DIM;
-    k.timeout_ticks = 10000000u;                   /* 100 ms at 100 MHz: a traced or slow first launch must not trip it */
+    k.timeout_ticks = 10000000u;                   /* 100 MHz ticks: a traced or slow first launch must not trip it */
     put(out, &k, sizeof k);
     return 0;
 }

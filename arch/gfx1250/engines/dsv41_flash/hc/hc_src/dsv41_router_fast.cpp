@@ -1,11 +1,8 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// DSv4.1 MoE BF16 router kernel (dsv41_router_fast): 16x16 per-WG 8-wave in-WG split-K WMMA
-// (zero cross-WG K-split, zero GEMM barriers, branchless pipelined b128 loads),
-// parallel per-16-row-tile wave-collective top-K (6 parallel tiles at M=96,
-// single-pass U=2), and 16-lane coalesced task emitter (zero scalar padding
-// loops). Preserves exact 96-byte Dsv41RouterArgs and 208-byte Dsv41RouterTask
-// ABI on a 1D launch grid and matches dsv41_router.cpp bit-for-bit.
+// DSv4.1 MoE BF16 router (dsv41_router_fast): one 16x16 score tile per workgroup, K split over its 8 waves, top-k
+// per 16-row tile, task list stored 16 lanes at a time. 96-byte Dsv41RouterArgs, 208-byte Dsv41RouterTask, 1D
+// launch grid. Outputs are bit-identical to dsv41_router.cpp.
 //
 // Builds:
 //   -DRT_MAX_M=16 : M <= 16  (MT=16, NT=16, SK=1, 256 thr; 24 WGs E=384, 8 WGs E=128)
@@ -87,7 +84,7 @@ struct RtSplitShared {
 #if RT_PRIVATE_TDM
         alignas(16) uint16_t inputs[8][2][32][72];
 #endif
-        float red[8][256]; // 8,192 B: bank-conflict-free XOR-swizzled [wave][idx]
+        float red[8][256]; // 8,192 B: [wave][idx], XOR-swizzled: 32 lanes on 32 LDS banks
         struct {
             union {
                 uint32_t mask[RT_MAX_E][RT_MASKW];
@@ -127,8 +124,7 @@ DEV int rt_tiles(const Dsv41RouterArgs& a) {
 }
 
 // =========================================================================
-// Phase A: 16x16 8-Wave In-WG Split-K BF16 WMMA + LDS Reduce + sqrt_softplus
-// Zero cross-WG K-split, zero GEMM barriers, 100% PR #121 bit-identical!
+// Phase A: 16x16 BF16 WMMA, K split over 8 waves + LDS reduce + sqrt_softplus
 // =========================================================================
 #ifndef RT_CPU
 
@@ -244,8 +240,7 @@ DEV void rt_gemm_tile_gpu(const Dsv41RouterArgs& a, int tile, int et, int tid, R
 
     rt_f32x8 c = {};
 #if RT_LOAD_BATCH == 10
-    // Double-buffered 5+5 pipeline: 10 load pairs in flight immediately, then
-    // batches 2 & 3 overlap behind WMMA batches 0 & 1 (0 spills, <=192 VGPRs).
+    // Two batches of 5 load pairs in flight: batches 2 and 3 load behind the WMMAs of 0 and 1. Up to 192 VGPRs.
     rt_bf16x16 xf0[5], wf0[5], xf1[5], wf1[5];
     #pragma unroll
     for (int j = 0; j < 5; ++j) { wf0[j] = rt_frag(wp + 32 * j); xf0[j] = rt_frag(xp + 32 * j); }
@@ -289,7 +284,7 @@ DEV void rt_gemm_tile_gpu(const Dsv41RouterArgs& a, int tile, int et, int tid, R
 #endif
 
 #endif
-    // Bank-conflict-free XOR-swizzled LDS write: all 32 lanes hit 32 distinct banks.
+    // idx: the XOR swizzle of u.red
     const int lhi = l >> 4;
     const int llo = l & 15;
     #pragma unroll
@@ -299,7 +294,7 @@ DEV void rt_gemm_tile_gpu(const Dsv41RouterArgs& a, int tile, int et, int tid, R
     }
     LDS_BAR();
 
-    // 256 threads reduce 256 elements (16x16) = 1 element/thread, conflict-free reads!
+    // 256 threads reduce the 16x16 tile, one element each
     const int dm = tid >> 4;
     const int de = tid & 15;
     const int row = m0 + dm;
@@ -359,7 +354,7 @@ static void rt_gemm_tile_cpu(const Dsv41RouterArgs& a, int tile, int et, RtSplit
 #endif // RT_CPU
 
 // =========================================================================
-// Phase B: 8-Wave Collective Top-K (1-slice part[0]) + 16-Lane Coalesced Emit
+// Phase B: top-k on 8 waves from part[0] + task store on 16 lanes
 // =========================================================================
 #ifdef RT_CPU
 #include "dsv41_router_wave_cpu.h"
@@ -414,7 +409,7 @@ DEV void rt_clear_masks(int tid, RtSplitShared& sh) {
 }
 
 DEV void rt_clear_m16_live_flags(int tid, RtSplitShared& sh) {
-    // Contiguous 384-u32 row bitmap (1536 B = 96 u32x4 -> 1 store/thr!)
+    // Row bitmap: 384 contiguous u32, one u32x4 store per thread,
     // plus ntask[0..11] (12 u32s) and toff[12] (duplicate flag).
     static_assert(RT_MAX_E % 4 == 0 && RT_MAX_E <= RT_MAX_E * RT_MASKW, "row bitmap fits in mask");
 #ifndef RT_CPU
@@ -428,9 +423,9 @@ DEV void rt_clear_m16_live_flags(int tid, RtSplitShared& sh) {
     if (tid == 0) sh.u.epi.toff[12] = 0u;
 }
 
-// 1-slice wave top-K reading final scores directly from part[0]:
-// - M<=16: 8 waves x U=1 (M<=8 in 1 pass, M<=16 in 2 passes).
-// - M<=96: 6 parallel 16-row tiles, each 8 waves x U=2 = ALL 16 rows in 1 SINGLE PASS!
+// Top-k of one token per wave and pass slot u, from the final scores in part[0]:
+// - M <= 16: 8 waves x U=1, one pass for M <= 8, two for M <= 16.
+// - M <= 96: 8 waves x U=2 per 16-row tile, one pass.
 template<int N, int K>
 DEV void choose_final(const Dsv41RouterArgs& a, RtRows R, int tid, RtSplitShared& sh, bool write_lds) {
     static_assert(N % 4 == 0, "16-byte score loads");
@@ -478,7 +473,7 @@ DEV void choose_final(const Dsv41RouterArgs& a, RtRows R, int tid, RtSplitShared
             for (int u = 0; u < RT_CHOOSE_U; ++u) {
                 uint32_t loc = 0u;
                 if constexpr (N == 12) {
-                    // Two ordered 6-way local scans seeded at score 0 (cuts dep chain 11->7, exact NaN/tie).
+                    // Two ordered 6-way local scans, both seeded at score 0: same NaN and tie rules as one scan.
                     float mx0 = scores[u][0], raw0 = raw[u][0]; uint32_t at0 = 0u;
                     float mx1 = scores[u][0], raw1 = raw[u][0]; uint32_t at1 = 0u;
                     #pragma unroll
@@ -583,7 +578,7 @@ DEV void choose_final(const Dsv41RouterArgs& a, RtRows R, int tid, RtSplitShared
                 if (write_lds) {
                     sh.u.epi.ids[p] = own_id[u];
                     sh.u.epi.wt[p] = w;
-                    // Compact 1-u32-per-expert row bitmap (1u << t) at base of mask[]!
+                    // Row bitmap at the base of mask[]: one u32 per expert, bit t = token t
                     lds_or(&sh.u.epi.row_bits[own_id[u]], 1u << t);
                     lds_or(&sh.u.epi.ntask[own_id[u] >> 5], 1u << (own_id[u] & 31));
                     if (duplicate) lds_or(&sh.u.epi.toff[12], 1u);
@@ -769,7 +764,7 @@ DEV void rt_live_stage_impl(const Dsv41RouterArgs& a, int tid, RtSplitShared& sh
         *a.n_tasks = total <= (uint32_t)a.max_tasks ? total : 0xFFFFFFFFu;
     }
     if (total > (uint32_t)a.max_tasks) return;
-    // O(1) row-bitmap rank & count (1 ds_load_b32 + 2 popc, exact ascending row == pick order when !duplicate).
+    // Rank and count from the row bitmap: ascending rows are the pick order when !duplicate.
     const uint32_t row = (uint32_t)tid / (uint32_t)K;
     const uint32_t row_bits = sh.u.epi.row_bits[expert];
     const uint32_t c = popc(row_bits);
@@ -947,11 +942,11 @@ extern "C" __global__ __launch_bounds__(RTSK_THREADS, 2) void dsv41_router_fast(
     if ((uint32_t)u >= (uint32_t)n_et) return;
     const int et = u;
 
-    // Phase A: all 8 waves run 20 seq WMMAs, LDS reduce + sqrt_softplus -> part[0].
+    // Phase A: scores of this 16-expert tile -> part[0]
     rt_gemm_tile_gpu(a, 0, et, tid, sh);
     WG_SYNC();
 
-    // Single election across E/16 = 24 (or 8) WGs!
+    // The last of the E/16 workgroups goes on
     if (tid == 0) {
         sh.last = __hip_atomic_fetch_add(a.counter, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) ==
                   (uint32_t)n_et - 1u;
@@ -959,8 +954,7 @@ extern "C" __global__ __launch_bounds__(RTSK_THREADS, 2) void dsv41_router_fast(
     WG_SYNC();
     if (!sh.last) return;
 
-    // Phase B: 8-wave 1-slice top-K + zero-mask live_stage + 16-lane coalesced emitter.
-    // All inter-phase tail data stays in LDS -> LDS_BAR() (no s_wait_storecnt stalls!).
+    // Phase B. Its stages exchange data in LDS only, so LDS_BAR() between them is enough.
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     rt_clear_m16_live_flags(tid, sh);
     if (!rt_fast_pair(a)) rt_clear_masks(tid, sh);
@@ -998,11 +992,11 @@ extern "C" __global__ __launch_bounds__(RTSK_THREADS, 2) void dsv41_router_fast(
     const int tile = u / n_et;
     const int et = u % n_et;
 
-    // Phase A: 144 WGs (M=96, E=384) all 8 waves run 20 seq WMMAs + LDS reduce -> part[0].
+    // Phase A: scores of this tile (16 rows x 16 experts) -> part[0]
     rt_gemm_tile_gpu(a, tile, et, tid, sh);
     WG_SYNC();
 
-    // Level-1 election per 16-row tile across E/16 = 24 WGs -> up to 6 parallel choosers!
+    // First election: the last of the E/16 workgroups of a 16-row tile chooses for it
     if (tid == 0) {
         sh.last = __hip_atomic_fetch_add(a.counter + 1 + tile, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) ==
                   (uint32_t)n_et - 1u;
@@ -1010,7 +1004,7 @@ extern "C" __global__ __launch_bounds__(RTSK_THREADS, 2) void dsv41_router_fast(
     WG_SYNC();
     if (!sh.last) return;
 
-    // Phase B1: 6 parallel CUs, each 8 waves x U=2 = ALL 16 rows in 1 SINGLE PASS!
+    // Phase B1: top-k of the tile's 16 rows, up to 6 tiles in parallel
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const RtRows R = {tile * RT_MT, a.M - tile * RT_MT < RT_MT ? a.M - tile * RT_MT : RT_MT};
     const bool one_tile = (nt == 1);
@@ -1023,7 +1017,7 @@ extern "C" __global__ __launch_bounds__(RTSK_THREADS, 2) void dsv41_router_fast(
     else rt_phase5_generic(a, R, tid, sh, one_tile);
     if (tid == 0) rt_store_dev_u32(a.counter + 1 + tile, 0u);
 
-    // Level-2 election across nt <= 6 M-tiles!
+    // Second election: the last of the nt <= 6 tiles builds the task list
     if (!one_tile) {
         rt_wait_dev_stores();
         WG_SYNC();
