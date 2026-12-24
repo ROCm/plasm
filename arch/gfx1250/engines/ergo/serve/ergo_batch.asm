@@ -902,7 +902,7 @@ global ergo_attn_gl
 ergo_gw_mpar:       dd 64               ; steps of up to this many rows without prefill tiles merge the global layers' splits with
                                         ;    k_cb_gqa_splitkv_merge_par_ergo (a wave every 32 splits), 0: k_cb_gqa_splitkv_merge_bf16_ergo
 global ergo_gw_mpar
-ergo_gq_max:        dd 64               ; steps of up to this many rows run the global layers' decode / verify tiles with k_cb_attn_bf16_q8s_ergo
+ergo_gq_max:        dd 0                ; steps of up to this many rows run the global layers' decode / verify tiles with k_cb_attn_bf16_q8s_ergo
                                         ;    (the same values as k_cb_attn_bf16_q8_ergo; rare code moved out of line, the rest prefetched), 0: _q8
 global ergo_gq_max
 ergo_gd_max:        dd 0                ; steps of up to this many rows without prefill tiles run the global layers' attention with
@@ -956,7 +956,7 @@ ergo_scat_shadd:    dd 0                ; steps of up to this many rows whose sh
 cb_ssa_now:         dd 0                ; this step takes that path
 global ergo_scat_shadd
 ergo_dn2k_wo:       dd 64               ; steps of up to this many rows (at most 64; 0 = off) run o_proj through k_cb_dn2k_mNN_ergo: one
-ergo_dn2k_sh:       dd 64               ;    workgroup a CU with 32 output columns and all of K; .. the shared expert's down projection
+ergo_dn2k_sh:       dd 16               ;    workgroup a CU with 32 output columns and all of K; .. the shared expert's down projection
 global ergo_dn2k_wo, ergo_dn2k_sh
 cb_dg_nobar:        dd 0                ; cb_disp_dense: enqueue without the barrier bit
 cb_dg_alt:          dd 0                ; cb_disp_dense: second split-K scratch area (runs beside another split-K GEMM)
