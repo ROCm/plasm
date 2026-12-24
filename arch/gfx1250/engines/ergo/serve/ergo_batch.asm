@@ -418,7 +418,8 @@ default rel
 %define CK_SCAT_SHADD           (CK_MOE_FUSED_C4 + 1)   ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
 %define CK_ATTN_GL              (CK_SCAT_SHADD + 1)     ; kernels/k_cb_attn_gl_bf16_ergo: global layers' decode / verify tiles (--attn-gl)
 %define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
-%define CK_REQUIRED             (CK_ATTN_GL_MERGE + 1)  ; ids below: always loaded
+%define CK_GQA_MERGE_PAR        (CK_ATTN_GL_MERGE + 1)  ; kernels/k_cb_gqa_splitkv_merge_par_ergo: the merge with a wave every 32 splits (--attn-merge-par)
+%define CK_REQUIRED             (CK_GQA_MERGE_PAR + 1)  ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -710,6 +711,7 @@ kn_sh8_c: db 'k_cb_sh8_conv_ergo.bin',0
 kn_ssa: db 'k_cb_moe_scat_shadd_ergo.bin',0
 kn_gl_a: db 'k_cb_attn_gl_bf16_ergo.bin',0
 kn_gl_m: db 'k_cb_attn_gl_merge_ergo.bin',0
+kn_mrg_par: db 'k_cb_gqa_splitkv_merge_par_ergo.bin',0
 kn_sh16_u: db 'k_cb_sh16_up_ergo.bin',0
 kn_sh16_d: db 'k_cb_sh16_dn_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
@@ -756,6 +758,7 @@ cb_kname_tbl:
     dq kn_moe_fused, kn_moe_fused_c4
     dq kn_ssa
     dq kn_gl_a, kn_gl_m
+    dq kn_mrg_par
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
     dq kn_mono, kn_mono_gl, kn_mono_a, kn_mono_f
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
@@ -882,6 +885,9 @@ global ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_minch, ergo_gw_minlen, ergo
 ergo_attn_gl:       dd 0                ; N > 0: global layers' decode / verify tiles through k_cb_attn_gl_bf16_ergo in about N one-wave
                                         ;    workgroups + k_cb_attn_gl_merge_ergo (steps that use the work maps); 0: k_cb_attn_bf16_q8
 global ergo_attn_gl
+ergo_gw_mpar:       dd 64               ; steps of up to this many rows without prefill tiles merge the global layers' splits with
+                                        ;    k_cb_gqa_splitkv_merge_par_ergo (a wave every 32 splits), 0: k_cb_gqa_splitkv_merge_bf16_ergo
+global ergo_gw_mpar
 ergo_ar1_max:       dd 64               ; plain all-reduces of up to this many rows take the 1-hop kernel, others the 2-hop one
 ergo_ar_tail:       dd 1                ; 1: all-reduce + residual blend + norms in one kernel (CK_AR2_TAIL), and in small steps the
                                         ;    shared expert's all-reduce + norm (CK_AR2_NORM) beside the expert up GEMM; 0: separate kernels
@@ -1019,6 +1025,7 @@ cb_gl_n_mrg:        resd 1           ; entries of CB_SM_GL_MRG
 cb_gl_nw:           resd 1           ; waves of a merge workgroup
 cb_gw_n_dec:        resd 1           ; workgroups of CB_SM_GW_DEC / CB_SM_GW_PF
 cb_gw_n_pf:         resd 1
+cb_gw_ns_max:       resd 1           ; most splits of a tile of CB_SM_GW_DEC
 cb_gw_dec_off:      resd 1           ; CB_SM_ATTN_TILES or CB_SM_ATTN_DEC_TILES
 cb_gw_map:          resq 1           ; cb_attn_bf16_disp: this dispatch's map
 cb_gw_ka:           resb 112         ; cb_gw_attn: the layer block cb_attn_bf16_disp / cb_kv_dequant_disp read
@@ -4855,6 +4862,7 @@ cb_build_gw:
     test    eax, eax
     jz      .done
     mov     [cb_gw_n_dec], eax
+    mov     [cb_gw_ns_max], edx
 .dec_done:
     mov     ecx, [cb_n_pf_tiles]
     test    ecx, ecx
@@ -4885,7 +4893,8 @@ cb_build_gw:
     pop     rbp
     pop     rbx
     ret
-; rsi = tiles, ecx = count, rdi = map, r8d = target workgroups, r9d = order, ebp = most splits -> eax = workgroups (0: no map)
+; rsi = tiles, ecx = count, rdi = map, r8d = target workgroups, r9d = order, ebp = most splits -> eax = workgroups (0: no map),
+; edx = most splits of a tile
 .list:
     cmp     ecx, 1023
     ja      .l_no
@@ -5002,6 +5011,7 @@ cb_build_gw:
     mov     rax, rdi
     sub     rax, r10
     shr     rax, 2
+    mov     edx, r13d
     ret
 .l_no:
     xor     eax, eax
@@ -5368,14 +5378,28 @@ cb_gw_attn:
     mov     r12, rax
     mov     edi, ebx
     mov     esi, CK_ERGO_GQA_MERGE
+    mov     r13d, 32                ; threads a (row, head)
+    cmp     dword [cb_gw_n_pf], 0
+    jne     .merge_k
+    cmp     dword [cb_gl_n], 0
+    jne     .merge_k
+    mov     eax, [rsp + 0]
+    cmp     eax, [ergo_gw_mpar]
+    ja      .merge_k
+    mov     esi, CK_GQA_MERGE_PAR
+    mov     r13d, [cb_gw_ns_max]    ; (1..256) a wave every 32 splits
+    add     r13d, 31
+    and     r13d, ~31
+.merge_k:
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, [rsp + 0]
-    imul    ecx, ecx, (MS_Q_PER_GPU * 32)
+    imul    ecx, ecx, MS_Q_PER_GPU
+    imul    ecx, r13d
     mov     edi, ebx
-    mov     r8d, 32
-    xor     r9d, r9d
+    mov     r8d, r13d
+    xor     r9d, r9d                ; LDS: the descriptor's
     cmp     dword [cb_gl_n], 0
     jne     .merge_nobar
     call    kfd_mgpu_enqueue

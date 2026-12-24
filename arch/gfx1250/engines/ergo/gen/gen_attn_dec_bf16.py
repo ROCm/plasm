@@ -34,6 +34,8 @@ from pathlib import Path
 OUT_DIR = Path(sys.argv[1])
 NAME = sys.argv[2]
 ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
+PREF = int(os.environ.get("PREF", "255"))        # 128-byte lines of code fetched before the waves start (at most 255); 0: the whole code
+OOL = int(os.environ.get("OOL", "1"))            # 1: the boundary tiles' mask code sits behind the kernel's end, so the loop is contiguous
 
 BQ = 8                                 # tokens a tile; 32 rows a wave
 NW = BQ * 8 // 32
@@ -130,6 +132,42 @@ def mode0():
 def label(name):
     mode0()
     e(f"{name}:")
+
+
+PROF = int(os.environ.get("PROF", "0"))          # measurement only: 8 u32 time stamps (100 MHz) a wave to the buffer at kernarg +0x68
+S_STAMP = [48, 49, 50, 51, 71, 72, 73]
+
+
+def stamp(i, once=False):
+    if PROF:
+        if once:                                 # the first pass only
+            e(f"    R4_S_CMP_EQ_U32 {S_STAMP[i]}, R_IMM(0)")
+            br(f"R4_S_CBRANCH_SCC0 .st_{len(out)}")
+            tag = f".st_{len(out) - 1}"
+        e("    dd 0xBECA4D83                                      ; s_sendmsg_rtn_b64 s[74:75], REALTIME")
+        e("    R4_S_WAIT_KMCNT 0")
+        e(f"    R4_S_MOV_B32 {S_STAMP[i]}, 74")
+        if once:
+            label(tag)
+
+
+def stamps_out():
+    if PROF:
+        stamp(6)
+        e("    R4_S_LOAD_B64 74, 0, 104")
+        e(f"    R4_S_LSHL_B32 {S_T0}, 2, R_IMM(6)")
+        e(f"    R4_S_LSHL_B32 {S_T1}, {S_WAVE}, R_IMM(5)")
+        e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, {S_T1}")
+        e("    R4_S_WAIT_KMCNT 0")
+        e(f"    R4_V_MOV_B32_E32 0, {S_T0}")
+        for i, r in enumerate(S_STAMP):
+            e(f"    R4_V_MOV_B32_E32 {2 + i}, {r}")
+        e(f"    R4_V_MOV_B32_E32 9, {S_NITER}")
+        e("    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
+        e("    G1250_S_WAIT_ALU 0x0f9f")
+        e("    G1250_GLOBAL_STORE_B128 0, 2, 74, 0")
+        e("    G1250_GLOBAL_STORE_B128 0, 6, 74, 16")
+        e("    R4_S_WAIT_STORECNT 0")
 
 
 def br(ins):
@@ -387,10 +425,28 @@ def emit_mask_flag(tag):
     label(f".mfd_{tag}")
 
 
+far = []                                         # code placed behind the last s_endpgm
+
+
 def emit_mask(tag):
     """Boundary tiles only (causal edge, window start, split end): S = -inf outside [lo, qpos] / past A1, then rowmax again."""
+    global out
     e(f"    R4_S_CMP_EQ_U32 {S_T5}, R_IMM(0)")
-    br(f"R4_S_CBRANCH_SCC1 .nomask_{tag}")
+    if not OOL:
+        br(f"R4_S_CBRANCH_SCC1 .nomask_{tag}")
+        mask_body(tag)
+        label(f".nomask_{tag}")
+        return
+    br(f"R4_S_CBRANCH_SCC0 .mask_{tag}")
+    label(f".nomask_{tag}")
+    keep, out = out, far
+    label(f".mask_{tag}")
+    mask_body(tag)
+    br(f"R4_S_BRANCH .nomask_{tag}")
+    out = keep
+
+
+def mask_body(tag):
     for b in range(2):
         mode0()
         # v9 = qpos of this lane's row, v10 = window low bound (0 if no window)
@@ -435,7 +491,6 @@ def emit_mask(tag):
         for k in range(0, 64, 2):
             t = TREE[b] + ((k >> 1) & 3)
             max3(t, t, S_[b] + k, S_[b] + k + 1)
-    label(f".nomask_{tag}")
 
 
 def emit_qk(kb, ksb, tag):
@@ -628,10 +683,14 @@ e(f"; {NAME}.asm - gfx1250 Ergo prefill attention, BF16 compute, FP8 KV (generat
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
 vgpr_gran = (VGPRS + 15) // 16 - 1
-e(f"    G1250_KERNEL_DESC_FULL {LDS}, 0, 112, 0x{0xC00F0000 | vgpr_gran:08x}, 0x00000384, 0x00000520, 0x0408, 0x0000")
+e(f"    G1250_KERNEL_DESC_FULL {LDS}, 0, 112, 0x{0xC00F0000 | vgpr_gran:08x}, 0x00000384, 0x{PREF << 4:08x}, 0x0408, 0x0000")
 e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
 e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1")
 e("    R4_S_MOV_B32 2, S_TTMP9")
+if PROF:
+    for r in S_STAMP:
+        e(f"    R4_S_MOV_B32 {r}, R_IMM(0)")
+stamp(0)
 e(f"    R4_S_LOAD_B256 {S_O},     0, 0")
 e(f"    R4_S_LOAD_B256 {S_V},     0, 32")
 e(f"    R4_S_LOAD_B128 {S_TILES}, 0, 64")
@@ -841,6 +900,7 @@ e("    R4_V_LSHLREV_B32_E32 11, R_IMM(2), 1")
 e("    R4_V_ADD_NC_U32_E32 7, R_VSRC(7), 11")
 
 e("    R4_S_WAIT_KMCNT 0")
+stamp(1)
 emit_clamp(S_ID, t_plus(0), "p0")
 PRO_AD = [[(V_B[0] + 4 * n + 2 * i, V_B[0] + 4 * n + 2 * i + 1) for i in range(2)] for n in range(3)]   # V_B: not in use yet
 emit_part(0, 0, S_ID, PRO_AD[0])
@@ -894,6 +954,7 @@ for r in range(V_QTMP, V_QTMP + 64):
 
 e("    G1250_S_WAIT_XCNT 0")                            # the first tile fills V_B, which held PRO_AD
 e(f"    R4_S_MOV_B32 {S_IT}, R_IMM(0)")
+stamp(2)
 e(f"    R4_S_MOV_B32 {S_TCUR}, {S_A0}")
 # main loop, tile t in stage t % 2. Issue order of the parts: K0 V0 K1 | V1 K2 | V2 K3 | ..
 for st in range(NST):
@@ -906,6 +967,8 @@ for st in range(NST):
     more(1, f".last_a{st}")
     emit_wait(2)                                    # K(t) is in; V(t), K(t + 1) may be on the way
     emit_barrier()                                  # both waves' keys; both are through with V(t - 1)
+    if st == 0:
+        stamp(3, True)
     emit_part(st ^ 1, 1, S_ID)                      # V(t + 1)
     more(2, f".go_{st}")
     emit_ids(S_ID, t_plus(256))                     # for K(t + 2) and V(t + 2)
@@ -956,6 +1019,7 @@ for st in range(NST):
 
 # ---- epilogue: see gen/agy/gen_attn_pf_bf16_r32.py
 label(".epilogue")
+stamp(4)
 e(f"    R4_S_CMP_EQ_U32 {S_NSPLITS}, R_IMM(0)")
 br("R4_S_CBRANCH_SCC1 .epi_fused")
 for b in range(2):
@@ -1005,6 +1069,7 @@ for b in range(2):
     e(WAIT_VM_VSRC0)
     e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SAVE}")
 e("    R4_S_WAIT_STORECNT 0")
+stamps_out()
 e("    R4_S_ENDPGM")
 
 label(".epi_fused")
@@ -1050,6 +1115,7 @@ for b in range(2):
     e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SAVE}")
 e("    R4_S_WAIT_STORECNT 0")
 e("    R4_S_ENDPGM")
+out += far
 e("    times 4096 dd 0xBF800000")
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
