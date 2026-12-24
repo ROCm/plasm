@@ -15,8 +15,9 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 5. [Speculative Decoding: DFlash2, MTP-3 & DSpark (`OPT-SPEC-01`..`06`)](#5-speculative-decoding-dflash2-mtp-3--dspark)
 6. [Continuous-Batching Serving & Radix Prefix Cache (`OPT-SERVE-01`..`05`)](#6-continuous-batching-serving--radix-prefix-cache)
 7. [Host, `/dev/kfd`, PM4/AQL Dispatch & Zero-Libc Runtime (`OPT-HOST-01`..`05`)](#7-host-devkfd-pm4aql-dispatch--zero-libc-runtime)
-8. [ISA Toolchain, Cross-Arch Translation & `rocjitsu` CPU Verification (`OPT-TOOL-01`..`04`)](#8-isa-toolchain-cross-arch-translation--rocjitsu-cpu-verification)
-9. [Negative Results & Dead Ends (`DEAD-01`..`13`)](#9-negative-results--dead-ends)
+8. [ISA Toolchain, Cross-Arch Translation & `rocjitsu` CPU Verification (`OPT-TOOL-01`..`06`)](#8-isa-toolchain-cross-arch-translation--rocjitsu-cpu-verification)
+9. [Kernel Micro-Architecture: Scheduling, Instruction & Data-Placement Techniques (`OPT-KERN-01`..`13`)](#9-kernel-micro-architecture-scheduling-instruction--data-placement-techniques)
+10. [Negative Results & Dead Ends (`DEAD-01`..`18`)](#10-negative-results--dead-ends)
 
 ---
 
@@ -550,9 +551,153 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 - **Pitfalls / Regime Boundaries:**
   - Never promote a kernel based on an isolated microbenchmark alone; always gate on full-engine token-hash repeatability and interleaved A/B blocks.
 
+### `OPT-TOOL-05`: Ablation-Driven Kernel Diagnosis (Timing Variants, Wave Stamps, Power, Unique Bytes)
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** finding the real limiter of any kernel before optimizing it.
+- **Mechanism & Repo Files:**
+  - Timing-only builds that drop one part each (no math, no loads, no LDS reads, no stores, skeleton only) price the parts. In the MQA indexer the parts added up linearly, which showed that nothing overlapped and pointed at in-wave scheduling (`OPT-KERN-01`).
+  - Per-wave stamps: `s_sendmsg_rtn_b64 sendmsg(MSG_RTN_GET_REALTIME)` (100 MHz) at wave start / ready / end, plus `HW_REG_WAVE_HW_ID1` for the SIMD slot, reveal tails, slot-age skew and prologue cost. From C++: `__builtin_amdgcn_s_sendmsg_rtnl(0x83)`, followed by an explicit `s_wait_loadcnt` so the stamp does not mark only the issue.
+  - Check the power cap during a loop (`amd-smi monitor -p -u -V`): MI455X caps at 2500 W, and VALU-heavy kernels sit there at 1700–1860 MHz. Compute floors at the loaded clock, not the boost clock.
+  - Report bandwidth as unique bytes / time: duplicated reads and writes count once, so the figure does not reward re-reading.
+- **Pitfalls / Regime Boundaries:**
+  - Timing variants must keep every address, offset and exec setup: a variant that skipped an address computation stored to a garbage address and wedged a GPU.
+  - Continuous launching for ~0.1 s ramps clocks down 20–25%: leave ~50 ms gaps between timed batches, and A/B variants in one process.
+  - Data content changes speed under the power cap: pad rows must be zero (non-zero pad rows made a down GEMM 2–4 us slower).
+
+### `OPT-TOOL-06`: `gfx1250` Hand-ASM Hazard Checklist
+- **Target Archs:** `gfx1250`
+- **Mechanism & Repo Files:** each item below hung a GPU or corrupted output during this work; check them in every generator.
+  - At most 10 TDM ops in flight per wave; more can hang the node.
+  - A workgroup that cannot fit one CU never launches and the dispatch waits forever: assert ceil(waves / 4) x roundup(VGPRs, 16) <= 1024.
+  - Barriers in persistent kernels need the same number of rounds on every participant: a workgroup that exits early leaves its cluster partner waiting forever. Grep the generated code for the barrier sequence before running it.
+  - Keep `s_barrier_signal` and `s_barrier_wait` together; a split signal ... wait gave a rare persistent desync under load.
+  - `global_load_async_to_lds` `offset:` shifts both the global and the LDS address; negative offsets give wrong data.
+  - `s_set_vgpr_msb` reaches v256+ (512 VGPRs at 1 wave a SIMD).
+  - Per-item metadata loaded with vector loads inside a hot loop looked free standalone but cost ~7 us in a chained run (cold caches): use SMEM.
+  - Validate with bitwise checks over thousands of launches at the real shape: three races passed single-launch checks.
+
 ---
 
-## 9. Negative Results & Dead Ends
+## 9. Kernel Micro-Architecture: Scheduling, Instruction & Data-Placement Techniques
+
+General techniques found while hand-writing the `gfx1250` DSv4.1-Flash indexer / MoE and Ergo TEP4 MoE / attention kernels. Each entry states the general pattern first; the kernels are examples, not the limit of where it applies. Numbers are MI455X (`gfx1250`, 256 CUs, wave32), measured as bitwise A/B runs against the previous version unless noted.
+
+### `OPT-KERN-01`: Break Long Dependent VALU Chains into Independent Interleaved Chains
+- **Target Archs:** `gfx1250` (pattern applies to any in-order SIMD)
+- **Generalizes to:** any loop body where one instruction's result feeds the next for many steps: accumulations and dot products done on the VALU, multi-step address arithmetic, reductions, Horner-style evaluation, running max / sum. If two or more such chains exist in the same loop, interleave them so dependent instructions sit at least 4 issues apart.
+- **Mechanism & Repo Files:**
+  - A VALU result becomes usable ~4.6 cycles after issue. An accumulation chain of `v_pk_fma_f32` with 2 chains in flight costs 2.32 cycles per op; with 4 or more chains, 1.25 (microbenchmark `k_ipc`, 4 waves a SIMD).
+  - MQA indexer head sum (`arch/gfx1250/engines/dsv41_flash/kernels/k_dsv41_mqa_indexer.s`): process two 16-key subtiles at once and alternate their accumulation chains, so 4 packed accumulators are in flight. Same instructions, same per-chain order (bit-exact): 16.26 -> 14.57 us (ratio-2 layer), 33.97 -> 30.66 us (layer 20).
+  - Same kernel, key address math: 4 address groups that were computed one after another through one temp register and VCC are now computed stage by stage across the groups. Together with `OPT-KERN-02`: -5 to -6% on every phase.
+- **Why It Works (Hardware Physics):** the SIMD issues in order per wave, so a dependent instruction stalls its wave until the result is forwarded. Other waves on the SIMD can fill single bubbles, but a chain of dozens of back-to-back dependencies leaves the pipe mostly idle in every wave at once.
+- **Pitfalls / Regime Boundaries:**
+  - Keep the add order inside each chain if the result must stay bit-exact; only interleave independent chains.
+  - Isolated distance-1 pairs (one dependent instruction) are already hidden at 4 waves a SIMD: reordering a short row tail and issuing the next iteration's WMMA early gave no gain (`DEAD-16`). Find chains, not pairs.
+
+### `OPT-KERN-02`: Remove VALU Work: Dual Issue, Cheaper Address Forms, Hoisting
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** any VALU-bound loop. Count VALU-pipe cycles per iteration, not instructions: `v_mad_u64_u32` costs 4 cycles, `v_permlane16_swap` and DPP 2, `v_pk_*_f32` and VOPD pairs 1 cycle for 2 ops (`v_pk_fma` with three distinct 64-bit sources 1.24).
+- **Mechanism & Repo Files:**
+  - Elementwise ops with a VOPD form (`v_dual_max_num_f32`, `v_dual_mul_f32`, ...) issue in pairs: MQA indexer ReLU as VOPD pairs, same opcode so bit-exact: 39.4 -> 35.9 us on layer 20.
+  - Addresses: replace 64-bit `v_mad_u64_u32` + `v_add_co` / `v_addc` with a 32-bit offset and the scalar-base load form `global_load ... vOff, s[base:base+1]`, built with `v_lshl_add_u32` / `v_lshl_or_b32` from per-lane constants computed once. MQA indexer: 13 -> 7 VALU per key group.
+  - Hoist values that are constant over a tile out of the per-row loop (the maxima store offset in the MQA indexer).
+- **Why It Works (Hardware Physics):** a VALU-bound kernel's time tracks VALU-pipe cycles; WMMA co-executes on the matrix unit and SALU / VMEM issue does not occupy the VALU pipe.
+- **Pitfalls / Regime Boundaries:**
+  - The 32-bit offset form needs every buffer it addresses to stay below 4 GB; state the limit at the kernarg definition (`Dsv41MqaIndexerArgs` in `dsv41_index.h`).
+  - Removing non-VALU instructions (shared LDS loads, SALU) did not speed up the VALU-bound MQA indexer (`DEAD-16`).
+
+### `OPT-KERN-03`: Specialize the Hot Loop for the Common Case (Mask-Free Copy)
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** any per-element guard that is false almost everywhere: causal / row-end / sliding-window masks, bounds checks, padding tests, tail handling. Decide once per tile (one compare + `s_cbranch`) and run a second copy of the loop without the guard.
+- **Mechanism & Repo Files:**
+  - MQA indexer: per tile, test whether every key id is below the smallest row end; padded blocks carry id -1 and always take the masked loop. The unmasked copy drops a `v_cmp` + `v_cndmask` per output pair: 13.78 -> 13.45 us (ratio 2), 29.4 -> 28.5 us (layer 20). Code grows 7 -> 11 KB.
+  - Ergo verify attention (`arch/gfx1250/engines/ergo/tep4/asm/gen_attn_verify2.py`, on branch `shaoclee/ergo_gfx1250_perf`) applies the causal / window mask on boundary pages only.
+- **Pitfalls / Regime Boundaries:** watch instruction-cache footprint when the duplicated body is large; keep the guarded copy for the first / last tiles.
+
+### `OPT-KERN-04`: Keep Waits Off the Critical Path: Deferred `s_wait_xcnt`, Alternating Register Sets, No Exec Juggling
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** any loop that stores results (or issues loads) every iteration and then reuses the same registers. On `gfx1250`, `s_wait_xcnt` waits until in-flight memory instructions have read their address / data registers.
+- **Mechanism & Repo Files:**
+  - Wait just before the register is overwritten, not right after the store: the MQA indexer moved each row's store wait ~40 issues later, into the next row, and advances the SGPR store pointer after that wait.
+  - Alternate two operand register sets between iterations, so iteration i+1's loads can be issued right after iteration i's wait (MQA indexer rows: sets A and B).
+  - When the lanes that would store already hold the same value for the same address (after a DPP / butterfly reduction), store from all lanes. This avoids the `exec` switch and the waits around it: MQA indexer layer-20 block maxima, 29.4 -> 27.8 us.
+- **Pitfalls / Regime Boundaries:** registers read by an in-flight store must not be rewritten before the wait: move the reduction into registers that the next iteration writes only after its wait. SGPR address operands count too.
+
+### `OPT-KERN-05`: Intra-Workgroup K-Split: Wave-Private Streams, One Reduction per Output Tile
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** any long reduction loop (GEMM K loop, long dot products, attention over a long KV range, scans with an associative combine) where a shared LDS stage plus a workgroup barrier per iteration would make every wave wait for the slowest one. Give each wave its own slice of the reduction axis and its own private stream (TDM ring or async copies with per-wave counters). Synchronize once per output tile, when the partials are combined.
+- **Mechanism & Repo Files:**
+  - Persistent MoE GEMMs: 4 waves a workgroup, each wave streams its own K quarter through a private TDM ring with no barrier in the K loop, then the fp32 partials are reduced in LDS once per item. The ring runs across items, so the next item's loads go out during the current one.
+  - Ergo TEP4 (`arch/gfx1250/engines/ergo/tep4/asm/gen_moe_ksp.py`, on branch `shaoclee/ergo_gfx1250_perf`), against the Gluon kernels: up 77.7 -> 66.9 us, down 81.9 -> 67.6 us, up + down + combine chain -10.8% (S = 448).
+  - DSv4.1-Flash (`arch/gfx1250/engines/dsv41_flash/kernels/gen_dsv41_moe_{gu,dn}_ksp.py`), against the tile kernels: GU 57.3 -> 37.1 us (18.7 TB/s), DN 31.6 -> 20.7 us (L0, M = 96).
+  - Extends `OPT-GEMM-01` (wave-private LDS) from "no barrier per stage" to "no shared stage at all until the end".
+- **Why It Works (Hardware Physics):** waves drift apart by microseconds (memory latency spread, slot age, see `OPT-KERN-10`); a per-iteration barrier turns every drift into idle time on all waves. Independent streams let each wave keep its own TDM queue full.
+- **Pitfalls / Regime Boundaries:**
+  - At most 10 TDM ops in flight per wave (see `OPT-TOOL-06`).
+  - The reduction costs LDS space and one barrier per item; it pays when the K loop per item is long.
+  - Cluster barriers count one signal per workgroup, so they cannot pair individual waves across workgroups.
+
+### `OPT-KERN-06`: Software-Pipeline Operand Fetch Across Iterations and Across the Prologue Barrier
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** loops whose operands come from LDS or global memory every iteration, and kernels that sit behind a workgroup barrier at start-up.
+- **Mechanism & Repo Files:**
+  - Issue iteration i+1's operand loads right after iteration i's wait, into the alternate register set (`OPT-KERN-04`). Keep tile i+1's data and tile i+2's descriptors in flight while tile i is computed.
+  - Issue the first tile's descriptors and data before the start-up barrier, not after it.
+  - MQA indexer: wave duration 7.0 -> 5.8 us; kernel span 16.97 -> 16.29 us (ratio 2). The span gained less than the waves because the extra registers left 4 instead of 5 waves a SIMD.
+- **Pitfalls / Regime Boundaries:** check occupancy after adding register sets; past the point where per-wave latency is hidden, more lookahead only costs waves.
+
+### `OPT-KERN-07`: Share Per-Workgroup Read-Only Operands Through LDS, Copied Once
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** any kernel whose waves each reload the same small operand (query rows, weights, scales, row metadata) from L2 for every work item.
+- **Mechanism & Repo Files:** MQA indexer: the record's q / q-scale / weight rows (13.8 KB) are copied into LDS by async loads, split across the waves (row r by wave r & 3), followed by one barrier. Copy traffic drops from 113 MB to 28 MB per launch: 18.7 -> 16.75 us (ratio 2).
+- **Pitfalls / Regime Boundaries:** any early-exit path must come after the barrier, or waves that exit early leave the barrier short.
+
+### `OPT-KERN-08`: Spread LDS Atomics over Lane-Indexed Copies
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** histograms, counters, bucket counts, or any `ds_add` / `ds_max` where many lanes of a wave can hit the same address.
+- **Mechanism & Repo Files:** keep C copies of each wave's histogram interleaved as `[bin][copy]`, lane l adding into copy `l & (C-1)`; sum a bin's copies with one wide load. Indexer top-k (`arch/gfx1250/engines/dsv41_flash/kernels/k_dsv41_indexer_topk.cpp`), C = 4: first radix pass 7.0 -> 3.1 us median, per-step top-k (with `OPT-KERN-09`) 335 -> 227 us.
+- **Why It Works (Hardware Physics):** the LDS atomic unit serializes lanes that hit the same address, and it is shared by the workgroups on a CU. The cost appears only at real occupancy: at 1 workgroup a CU the same pass took 1.9 us whatever the data.
+- **Pitfalls / Regime Boundaries:** C = 8 / 16 lose (LDS, VGPRs); measure at production occupancy.
+
+### `OPT-KERN-09`: Cooperative Staged Gather Instead of Per-Thread Dependent Chains
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** any epilogue or emit step where a few threads each walk a list with dependent global loads (index -> id -> page id -> store), especially when the work clusters in a few threads.
+- **Mechanism & Repo Files:** write the work list (here the top-k winners' positions) to LDS in output order, then let all threads load stage 1 for every entry, then stage 2, then store, so each stage's loads are in flight together. Indexer top-k final-level emit: 8–9 -> 1.3–4.0 us.
+
+### `OPT-KERN-10`: Dynamic Work Claiming with Spaced Counters, and Slot-Age Arbitration
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** persistent or split work over items of uneven cost (split-KV attention, ragged sequences, expert tiles).
+- **Mechanism & Repo Files:**
+  - Workgroups claim granules from an atomic counter per (sequence, head), so fast workgroups take more and all finish within a few us (Ergo verify attention, `arch/gfx1250/engines/ergo/tep4/asm/gen_attn_verify2.py`).
+  - Place claim counters 256 B apart: packed counters made one L2 channel an atomic hot spot and slowed the whole KV stream by 14%.
+  - The oldest wave on a SIMD wins issue arbitration, so with static splits the youngest waves form the tail (per-item time rose in steps by CU slot, 2.0 -> 3.6 us). `s_setprio` by remaining static work, before each item, flattens the spread.
+  - A grid of several rounds (more waves than slots) self-balances through slot refill; a one-round grid needs claiming or priorities. Pick grid sizes as multiples of the resident-wave count, or pay round quantization (2048 waves on 1280 slots cost +42 us on a 380 us kernel).
+- **Pitfalls / Regime Boundaries:** claiming pays for long, memory-bound items. For short VALU-bound items each blocking claim added 1–1.4 us per item (`DEAD-14`).
+
+### `OPT-KERN-11`: Place Streamed Data on the Reader's AID (MI455X NUMA)
+- **Target Archs:** `gfx1250` (MI455X / MI450 IOD: 2 AIDs, 4 XCCs each)
+- **Generalizes to:** any large stream read by a partitionable set of workgroups: weights of expert or dense GEMMs, KV pages, embedding tables.
+- **Mechanism & Repo Files:**
+  - Every 16 KiB HBM granule has a home AID, from a hash of address bits plus a phase per 32 MiB chunk that depends on physical placement. Remote reads take ~44 vs ~28 ticks and share a link capped at ~10 TB/s.
+  - Measure the phase once per buffer at load time with probe kernels (`arch/gfx1250/engines/ergo/tep4/asm/ergo_asm_iod_*` on branch `shaoclee/ergo_gfx1250_perf`, ~10 ms a buffer). Pack each expert's weights onto one AID (`asm/aid_pack.py`), and map workgroups to the items whose data is local (AID from `MSG_RTN_GET_SE_AID_ID`).
+  - Ergo TEP4 MoE: up -4 to -9%, down -2 to -5% with balanced expert parity; with every read forced remote, up goes 62 -> 115 us.
+- **Pitfalls / Regime Boundaries:** costs footprint (1.34 vs 1.14 GB for 64 experts); unbalanced item counts between the AIDs leave a few remote boundary items on a few workgroups.
+
+### `OPT-KERN-12`: Split a Compute-Bound Work Unit Across Waves, One Wave Owning the Memory Ring
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** a single-wave work unit whose per-item math exceeds its memory time (wide query tiles, many output columns per item).
+- **Mechanism & Repo Files:** Ergo verify attention, 7 query tokens: two waves per split, each owning half the column tiles; wave 0 runs the page ring (claims, TDM issue / wait) and passes each page's start row to wave 1 through a 16 B LDS mailbox, with one barrier a page. 324.9 -> 296.1 us at the production shape (64 sequences x 162k tokens, HBM floor 265.5).
+- **Pitfalls / Regime Boundaries:** one barrier per page is cheap only because a page is a long item; see `DEAD-15` for barrier-heavy phase splitting.
+
+### `OPT-KERN-13`: Narrow Cross-Workgroup Partials
+- **Target Archs:** `gfx1250`
+- **Generalizes to:** split-K / split-KV partial results that go through memory and are merged by a later step.
+- **Mechanism & Repo Files:** Ergo verify attention writes O / l split partials as bf16 (lse stays fp32): 290.5 -> 285.3 us, same accuracy checks (`gen_attn_verify2.py PB=1` with the matching merge).
+- **Pitfalls / Regime Boundaries:** producer and merge must agree on the format; keep the fp32 pair as a fallback.
+
+---
+
+## 10. Negative Results & Dead Ends
 
 Every entry below was built, verified, and **empirically rejected or reverted** based on hardware physics. Documenting these dead ends prevents future re-invention.
 
@@ -656,3 +801,32 @@ Every entry below was built, verified, and **empirically rejected or reverted** 
   1. On a 2-level 8-GPU topology, 7-way simultaneous fan-in at 32 WGs creates cross-pair link contention that is slower than a 2-level intra-pair + cross-pair tree.
   2. Artificial scheduler prefill caps starve prefill tokens, fragmenting `M_TILE=64` GEMM efficiency and regressing both first-token latency and aggregate serving throughput.
 - **Regime Boundary / What Works Instead:** Match collective topology to hardware (`OPT-COLL-03`) and decouple prefill row budgets with wide `PF_MAX_CHUNK=4096` chunks (`OPT-SERVE-03`) rather than throttling the scheduler.
+
+### `DEAD-14`: Dynamic Per-Item Claiming for Short VALU-Bound Items
+- **Target Archs:** `gfx1250`
+- **What Was Tried:** MQA indexer tiles claimed from per-record device counters (1, 2 or 4 tiles a claim, synchronous or one claim always in flight), and a one-round grid with a static share plus a claimed tail.
+- **Why It Failed (Hardware Physics):** each claim is a device atomic plus a load wait, adding 1–1.4 us to a 2–3 us item; claimed-ahead work sets the tail; several hundred waves on one counter also contend. 16.75 -> 22.0 us (ratio 2). A multi-round grid already rebalances through slot refill.
+- **Regime Boundary / What Works Instead:** claim only long, memory-bound items (`OPT-KERN-10`); for short items keep a static split over a multi-round grid.
+
+### `DEAD-15`: Workgroup-Barrier Phase Splitting of Math and Memory Waves (Ping-Pong)
+- **Target Archs:** `gfx1250`
+- **What Was Tried:** MQA indexer with 8 waves split into two groups that alternate [loads + first WMMAs] and [VALU + stores] phases, two workgroup barriers a row.
+- **Why It Failed (Hardware Physics):** every barrier makes all 8 waves wait for the slowest (tile-transition waits, stores), and the other resident workgroups are not phase-locked, so nothing is gained: 16.89 -> 18.23 us.
+- **Regime Boundary / What Works Instead:** independent waves with in-wave pipelining (`OPT-KERN-04`, `OPT-KERN-06`); barriers only per long item (`OPT-KERN-12`).
+
+### `DEAD-16`: Scheduling Tweaks That Do Not Remove VALU-Pipe Work, in a VALU-Bound Kernel
+- **Target Archs:** `gfx1250`
+- **What Was Tried (MQA indexer, all bit-exact):** 128 keys a row iteration sharing LDS loads and SALU (14% fewer instructions per key); issuing the next row's first WMMAs early; reordering the row tail so short dependencies sit apart; a 168-VGPR build for 6 instead of 5 waves a SIMD; `s_setprio` around loads or math.
+- **Why It Failed (Hardware Physics):** at 4–5 waves a SIMD the other waves already hide single-instruction latencies and the WMMA-to-consumer distance, and the time tracks VALU-pipe cycles. None of these removed VALU cycles or broke a long chain.
+- **Regime Boundary / What Works Instead:** break long chains (`OPT-KERN-01`) and remove VALU-pipe cycles (`OPT-KERN-02`, `OPT-KERN-03`).
+
+### `DEAD-17`: Small-K f32 WMMA for Reductions the VALU Does
+- **Target Archs:** `gfx1250`
+- **What Was Tried:** moving the MQA indexer's 32-head weighted sum to `v_wmma_f32_16x16x4_f32` (the WMMA output layout feeds it directly).
+- **Why It Failed (Hardware Physics):** each f32 WMMA runs ~19 cycles: 9.5 -> 28.9 us in the microkernel. A bf16 WMMA would need conversions that cost as much as the VALU sum, and it rounds.
+
+### `DEAD-18`: Fusing a Follow-Up Merge into the Producer by a Last-Arriving Workgroup, When the Merge Is the Long Pole
+- **Target Archs:** `gfx1250`
+- **What Was Tried:** indexer top-k level 2 run by the last level-1 workgroup of each task (device counter, device-scope stores, `global_inv` in the last arriver only).
+- **Why It Failed (Hardware Physics):** back-to-back launches already overlap their dispatch, and the merge (one 256-thread group over 4096 entries, ~9–10 us) stays on the critical path after each task's slowest tile: source 52.2 -> 58.9 us. The first version, with a `global_wb` release in every workgroup, was much worse (121 us).
+- **Regime Boundary / What Works Instead:** fuse only when the merge is short. For the Ergo attention merge, replacing the launch saves at most ~2 us.
