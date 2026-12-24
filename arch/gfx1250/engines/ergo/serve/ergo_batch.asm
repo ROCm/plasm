@@ -890,7 +890,7 @@ ergo_swa1_min:      dd 512              ; ... which take one split in steps of m
 ergo_gsp_tgt:       dd 1024             ; global layers: target workgroups and max split-KV count
 ergo_gsp_cap:       dd 64
 ergo_gw:            dd 1                ; 1: balanced splits on the global layers (work maps), 0: one split count for all tiles
-ergo_gw_tgt:        dd 1000             ; workgroups of the decode / verify tiles (1,024 of them run at once: 4 a CU by LDS)
+ergo_gw_tgt:        dd 512              ; workgroups of the decode / verify tiles (1,024 of them run at once: 4 a CU by LDS)
 ergo_gw_pf_tgt:     dd 2048             ; workgroups of the prefill tiles
 ergo_gw_minch:      dd 4                ; at least this many 128-key chunks a workgroup
 ergo_gw_minlen:     dd 8192             ; longest context of the step from which the maps are used
@@ -956,7 +956,7 @@ ergo_scat_shadd:    dd 0                ; steps of up to this many rows whose sh
 cb_ssa_now:         dd 0                ; this step takes that path
 global ergo_scat_shadd
 ergo_dn2k_wo:       dd 64               ; steps of up to this many rows (at most 64; 0 = off) run o_proj through k_cb_dn2k_mNN_ergo: one
-ergo_dn2k_sh:       dd 16               ;    workgroup a CU with 32 output columns and all of K; .. the shared expert's down projection
+ergo_dn2k_sh:       dd 24               ;    workgroup a CU with 32 output columns and all of K; .. the shared expert's down projection
 global ergo_dn2k_wo, ergo_dn2k_sh
 cb_dg_nobar:        dd 0                ; cb_disp_dense: enqueue without the barrier bit
 cb_dg_alt:          dd 0                ; cb_disp_dense: second split-K scratch area (runs beside another split-K GEMM)
