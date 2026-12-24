@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Kernargs, address map and per-lane math of dsv41_wqb_in. Shared by the GPU kernel, the host and the CPU model.
 #ifndef DSV41_WQB_IN_MATH_H

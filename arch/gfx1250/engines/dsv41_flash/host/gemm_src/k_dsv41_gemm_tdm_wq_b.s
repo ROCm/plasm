@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // WQ_B, 17..96 x 8192 x 1280. Wave32, 32 or 64 clusters, four CTAs per
 // cluster, two waves per CTA. Fixed 216-byte GEMM arguments with QRoPE.

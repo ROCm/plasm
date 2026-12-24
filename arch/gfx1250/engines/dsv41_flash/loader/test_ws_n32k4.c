@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * n32k4 weight scales in the loader: allocations and bytes for every mask (headers only), then real scales of
  * layers 0 and 40 against the compact copy, and refusals. CPU only.  test_ws_n32k4 [MODEL_DIR] */
 #define _POSIX_C_SOURCE 200809L

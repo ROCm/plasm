@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Runs the kernel source on the CPU model and compares with the scalar CPU references of the separate kernels.
 // cpu_check M E mode [fault] [slow]   slow: 1 shared groups, 2 one router group, 3 one gate/up group start 0.3 s late

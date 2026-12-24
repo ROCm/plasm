@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Build the hc blobs (hc_build/): seam, ar_push, router (M <= 96), router_m16 and router_big (M <= 4096,
 # prefill; not in the default set until its GPU check passes). CPU only.
 # Usage: hc_src/build.sh [seam|seam_tg1|seam_tg2|seam_push|seam_tg1_push|seam_tg1_v2_push|seam_tg2_push|seam_tg8_push|
@@ -33,8 +36,7 @@ for t in $targets; do
     # TG 1: one 10-workgroup hardware cluster per token (needs the cluster dispatch packet)
     seam_tg1_push)  one hc_seam_tg1_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
                         "-DHC_TG=1 -DHC_PUSH=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_FN_DEPTH=6" _tg1_push ;;
-    # TG 1, second flow for the common seam (HC_C1, all switches): loads first, sums on 4 waves, phase 4 before Sinkhorn.
-    # Same arguments, LDS and outputs (bit-identical) as seam_tg1_push
+    # TG 1, second flow (HC_C1 in dsv41_hc_seam.cpp, all switches). Same arguments and output bytes as seam_tg1_push
     seam_tg1_v2_push) one hc_seam_tg1_v2_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
                         "-DHC_TG=1 -DHC_PUSH=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_FN_DEPTH=6 -DHC_C1=63" _tg1_v2_push ;;
     seam_tg2_push)  one hc_seam_tg2_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt "-DHC_TG=2 -DHC_PUSH=1" _tg2_push ;;
@@ -44,7 +46,7 @@ for t in $targets; do
                         "-DHC_TG=8 -DHC_PUSH=1 -DHC_BIG=1 -DHC_SPLIT4=1 -DHC_MXALIAS=1 -DHC_P1WIDE=1 -DHC_RELAXF=1 -DHC_P3PAR=1 -DHC_WIDE=1 -DHC_WIDEPRE=1" _tg8w_push ;;
     seam_tg16w_push) one hc_seam_tg16w_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
                         "-DHC_TG=16 -DHC_PUSH=1 -DHC_BIG=1 -DHC_SPLIT4=1 -DHC_MXALIAS=1 -DHC_P1WIDE=1 -DHC_RELAXF=1 -DHC_P3PAR=1 -DHC_WIDE=1" _tg16w_push ;;
-    # 4 tokens per 10-workgroup hardware cluster (64 < M <= 96, DSV41_SEAM_TG4C=1; needs the cluster dispatch packet)
+    # 64 < M <= 96, DSV41_SEAM_TG4C=1 (HC_C4 in dsv41_hc_seam.cpp); cluster dispatch as for TG 1
     seam_tg4c_push) one hc_seam_tg4c_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
                         "-DHC_TG=4 -DHC_PUSH=1 -DHC_BIG=1 -DHC_P1WIDE=1 -DHC_P3PAR=1 -DHC_C4=1" _tg4c_push ;;
     seam_tg8_push)  one hc_seam_tg8_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \

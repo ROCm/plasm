@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
 #endif
         else if (ARG("--seed")) seed = strtoull(v, NULL, 0);
         else if (ARG("--steps")) max_steps = strtoull(v, NULL, 0);
-        else if (!strcmp(a, "--synthetic-405")) synth = 405;   /* old name of --synthetic-al 4.05 */
+        else if (!strcmp(a, "--synthetic-405")) synth = 405;   /* same as --synthetic-al 4.05 */
         else if (ARG("--synthetic-al")) {                      /* exactly N.NN, 1.00 to 6.00 */
             if (strlen(v) != 4 || v[0] < '1' || v[0] > '6' || v[1] != '.' || v[2] < '0' || v[2] > '9' || v[3] < '0' || v[3] > '9' ||
                 (synth = (uint32_t)(v[0] - '0') * 100 + (uint32_t)(v[2] - '0') * 10 + (uint32_t)(v[3] - '0')) > 600) {

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # start-up refusals of the server's switches (dry server, no model): each line is "expected text|flags|environment"
 # usage: test_switches.sh <engram lut> [server]
 LUT="$1"; BIN=${2:-./dsv41_server_dry}; bad=0; n=0

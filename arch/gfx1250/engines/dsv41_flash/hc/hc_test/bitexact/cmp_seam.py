@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Byte-for-byte A/B of the seam CPU model: the reference build (bitexact/dsv41_hc_seam_ref.cpp, the
 scalar seam of 12-19 morning) against libhcseam_cpu.so on every run of test_hc_seam.py. Speed rewrites

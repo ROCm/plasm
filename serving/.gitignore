@@ -1,4 +1,4 @@
-# test binaries built by make test
+# CPU test and server binaries built by this Makefile
 test_serving_phase1
 test_scheduler_evict
 test_scheduler_preempt
@@ -10,3 +10,7 @@ test_kv_host_tier
 test_kv_offload
 test_radix_swa_match
 test_http_write_stall
+test_tool_call
+test_openai_serve_conn
+plasm_openai_serve
+san/

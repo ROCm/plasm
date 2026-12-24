@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // One launch for the MoE half of a layer at small M: bf16 router, routed fp4 + shared fp8 gate/up, down projection.
 // 256 workgroups x 256 threads. Every workgroup waits only on producers with a lower or nearby number:
@@ -9,8 +10,7 @@
 // M > 6 repeats with t += 6. Launch progress needs 76 resident workgroups (shared, router, one token), not all 256.
 // Each workgroup selects the top-k of its own token, so there is no task list and no global step between the stages.
 // Down weights stream behind the gate/up weights and stay in registers. Each output element has one writer: no float atomics.
-// Code size matters: the launch prefetches 32,640 B of code at most, and a miss later costs about 0.5 us per 256 B in every
-// wave. So each blob holds one routing shape (MM_SHAPE = E) and stays below that limit.
+// The launch prefetch covers 32,640 B of code: each blob holds one routing shape (MM_SHAPE = E) and stays below that.
 #include "dsv41_moe_mono_abi.h"
 #ifdef MM_CPU
 #include "mm_cpu.h"

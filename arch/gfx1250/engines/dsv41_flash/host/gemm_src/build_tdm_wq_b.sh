@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 # Offline rebuild of the WQ_B cluster image. Output is a separate directory.
 set -eu

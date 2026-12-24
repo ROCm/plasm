@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* DSV41_SEAM_WIDE on the CPU (fake kfd): blob loading, its error paths, and the code each seam launch runs.
  * usage: test_engine_wide ok|missing|nopush BLOB_DIR... */
 #include "dsv41_engine.c"

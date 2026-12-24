@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU checks for K_GEMM_C512_0..3 (DSV41_GEMM_C512) and K_GEMM_ENG_128/256 (DSV41_ENGRAM_BIGM):
  * default byte-identity, mid-M gap bits (32/64), M=128..1024 dispatch (WQ_B capped <=512),
  * Engram LDS M=384..512/513..1024 dispatch, compact ws kernarg binding (ws_n32k4 == NULL),
@@ -130,7 +131,7 @@ int main(void) {
         if (dsv41_kernel_is_c512(P0.l[i].kernel)) { CHECK(P0.l[i].wt == W_WO_B && P0.l[i].kernel == K_GEMM_C512_0, "c16 M=96 bad"); ++c16_wob; }
     CHECK(c16_wob == PL_LAYERS, "c16 M=96 wob=%u", c16_wob);
 
-    /* 5. Full mask 127 across M=127, 128, 192, 256, 384, 512, 513, 768, 1024 (WQ_B capped <= 512!) */
+    /* 5. Full mask 127 across M=127, 128, 192, 256, 384, 512, 513, 768, 1024 (WQ_B capped at 512) */
     static const uint32_t C_MT[4]  = {32u, 64u, 64u, 128u};
     static const uint32_t C_NT[4]  = {64u, 128u, 128u, 128u};
     static const uint32_t C_CM[4]  = {4u, 4u, 4u, 4u};

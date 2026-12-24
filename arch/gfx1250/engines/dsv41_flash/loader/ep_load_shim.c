@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* Test shim for test_ep_experts.py: run the model loader with heap memory in place of VRAM and expose its buffers. */
 #include <stdio.h>
 #include <stdlib.h>

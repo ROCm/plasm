@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 # Build WO_B 128x160 K=256 cluster TDM (c4x2) MXFP8 GEMM blob for gfx1250 (CPU only).
 set -eu

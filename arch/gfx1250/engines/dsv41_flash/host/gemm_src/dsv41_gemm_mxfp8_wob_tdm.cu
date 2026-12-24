@@ -1,9 +1,10 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// DSv4.1 WO_B MXFP8 GEMM for M = 17..96 with multi-buffered tensor loads (Plasm, own source).
+// DSv4.1 WO_B MXFP8 GEMM for M = 17..96 with multi-buffered tensor loads.
 //
 //   y[g][m][n] = sum_k x[g][m][k] * w[g][n][k],   Kp == 2048, N % 64 == 0, kslices == 1
 //
-// The 216-byte dsv41_gemm_kargs ABI. The kernel is latency bound, so the design removes serial waits:
+// The 216-byte dsv41_gemm_kargs ABI.
 //
 //   workgroup    32 rows x 64 columns, grid = groups * (N / 64) * ceil(M / 32), m-slab index fastest
 //   wave         16 * RT rows x 32 columns: RT * 2 WMMA accumulators, no K split, no partial sums

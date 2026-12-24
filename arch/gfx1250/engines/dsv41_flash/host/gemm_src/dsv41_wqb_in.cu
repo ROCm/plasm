@@ -1,5 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-// DSv4.1 WQ_B with its input preparation, one launch for gfx1250 (Plasm, own source). M <= 16.
+// DSv4.1 WQ_B with its input preparation, one launch for gfx1250. M <= 16.
 //
 // Replaces dual_qkv_prep -> WQ_B (EPI_QROPE). Input: the f32 WQKV_A output [M, 1792].
 //   Q = B (rms(x)^-1 x * w) = rms(x)^-1 B (x * w). The row factor is a scalar, so it is applied after the multiply. The

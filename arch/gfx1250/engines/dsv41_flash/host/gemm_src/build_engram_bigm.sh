@@ -1,4 +1,5 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 # Rebuild the two Engram large-M cluster TDM MXFP8 GEMM blobs (full cluster barrier, LDS-staged
 # coalesced bf16 epilogue) from dsv41_gemm_mxfp8_engram_bigm.cu and verify byte-exact match

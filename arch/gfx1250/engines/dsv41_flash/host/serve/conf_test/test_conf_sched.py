@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Differential test: C cs_schedule_probs vs a numpy reference of the DSpark prefix scheduler
 # (early_stop=True, no STS).
 import struct, subprocess, sys
