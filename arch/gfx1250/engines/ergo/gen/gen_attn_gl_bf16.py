@@ -482,6 +482,7 @@ def gen_attn():
         ):
             o()
         a.smov(T2, 0xF149F2CA)  # -1e30: a split none of whose keys the row sees
+        a.smov(T3, 0x3F000000)  # l and O (terms up to 2^32) take the step in two halves: 2^-step may underflow
         for b in range(NB):
             t = TM[b]
             a.cmp64("G1250_V_CMP_GT_F32_E64", CM[b], V(t), C32)
@@ -490,15 +491,17 @@ def gen_attn():
             s(f"G1250_S_CSELECT_B32 {CM[b]}, R_NEG(1), {CM[b]}")
             a.v3("G1250_V_CNDMASK_B32_E64", t + 2, "R_IMM(0)", V(t), CM[b])
             a.v2("R4_V_SUB_F32_E32", t + 3, "R_IMM(0)", t + 2)
-            a.v1("R4_V_EXP_F32_E32", t, V(t + 3))
+            a.v2("R4_V_MUL_F32_E32", t, T3, t + 3)
+            a.v1("R4_V_EXP_F32_E32", t, V(t))
         s(f"R4_S_CMP_EQ_U32 {IT}, R_IMM(0)")
         a.br(f"R4_S_CBRANCH_SCC1 .m_set{tag}")
         for b in range(NB):
             t = TM[b]
-            for i in range(0, 8, 2):
-                a.pk("G1250_V_PK_MUL_F32", LA[b] + i, V(t), V(LA[b] + i), bc0=True)
-            for i in range(0, 64, 2):
-                a.pk("G1250_V_PK_MUL_F32", O_[b] + i, V(t), V(O_[b] + i), bc0=True)
+            for _ in range(2):
+                for i in range(0, 8, 2):
+                    a.pk("G1250_V_PK_MUL_F32", LA[b] + i, V(t), V(LA[b] + i), bc0=True)
+                for i in range(0, 64, 2):
+                    a.pk("G1250_V_PK_MUL_F32", O_[b] + i, V(t), V(O_[b] + i), bc0=True)
         a.label(f".m_set{tag}")
         for b in range(NB):
             t = TM[b]
@@ -687,10 +690,12 @@ def gen_merge():
             a.v2("R4_V_MAX_NUM_F32_E32", mn, V(mn), MB[q])
         a.label(f".max_{tag}")
         a.v2("R4_V_SUB_F32_E32", al, V(M), mn)
+        a.v2("R4_V_MUL_F32_E32", al, T3, al)  # weights in two halves, as in the attention kernel
         a.v1("R4_V_EXP_F32_E32", al, V(al))
-        a.v2("R4_V_MUL_F32_E32", LL, V(LL), al)
-        for i in range(0, 8, 2):
-            a.pk("G1250_V_PK_MUL_F32", ACC + i, V(al), V(ACC + i), bc0=True)
+        for _ in range(2):
+            a.v2("R4_V_MUL_F32_E32", LL, V(LL), al)
+            for i in range(0, 8, 2):
+                a.pk("G1250_V_PK_MUL_F32", ACC + i, V(al), V(ACC + i), bc0=True)
         a.v1("R4_V_MOV_B32_E32", M, V(mn))
         for q in range(CH):
             if q:
@@ -698,13 +703,18 @@ def gen_merge():
                 a.br(f"R4_S_CBRANCH_SCC0 .sum_{tag}")
             w = T + 4 + 2 * (q & 1)
             a.v2("R4_V_SUB_F32_E32", w, V(MB[q]), M)
+            a.v2("R4_V_MUL_F32_E32", w, T3, w)
             a.v1("R4_V_EXP_F32_E32", w, V(w))
+            a.v2("R4_V_MUL_F32_E32", MB[q] + 1, V(w), MB[q] + 1)
+            for i in range(0, 8, 2):
+                a.pk("G1250_V_PK_MUL_F32", OB[q] + i, V(w), V(OB[q] + i), bc0=True)
             a.v2("R4_V_FMAC_F32_E32", LL, V(w), MB[q] + 1)
             for i in range(0, 8, 2):
                 a.pk("GL_V_PK_FMA_F32", ACC + i, V(w), V(OB[q] + i), V(ACC + i), bc0=True)
         a.label(f".sum_{tag}")
 
     # splits W, W + NW, ..: CH at a time
+    a.smov(T3, 0x3F000000)
     s("G1250_S_WAIT_ALU 0x0f9f")
     a.label(".chunk")
     a.smov(CNT, 0)

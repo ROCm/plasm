@@ -51,37 +51,14 @@ default rel
 %define SAMP_TOPK       0
 %endif
 
-; gfx1151 (-DGFX1151_DEC): the verify step routes and deduplicates its experts in one dispatch (k_dec_router_dedup,
-; up to 4 tokens); 0 = Plasm's k_router_dedup_b8. SERVE_CB stays on k_router_dedup_b8: it lists the experts in
-; ascending order (k_dec_router_dedup: order of first appearance), which keeps a token's MoE sum the same in
-; qwen4_forward_batch4 and in the B=8 pass of qwen4_forward_cb, whichever one decodes the slot.
-%ifdef GFX1151_DEC
-%if B_VERIFY <= 4
-%ifdef SERVE_CB
-%define B4_DEC_RTR      0
-%else
-%define B4_DEC_RTR      1
-%endif
-%else
-%define B4_DEC_RTR      0
-%endif
-%else
-%define B4_DEC_RTR      0
-%endif
-
-; gfx1151 (-DPLE_B4; arch/gfx1151/tools/build_qwen4.sh also replaces k_gemv_bf16 with the gfx1151 kernel): the
-; batched BF16 GEMVs of the verify step (router, PLE key / value, QSA indexer) run on k_gemv_bf16, as the B=1
-; path does; 0 = k_gemv_bf16_b8_fast when K % 1024 == 0. SERVE_CB stays on k_gemv_bf16_b8_fast, the kernel of
-; its B=8 pass (as for B4_DEC_RTR).
-%ifdef PLE_B4
-%ifdef SERVE_CB
-%define B4_BF16_GEMV    0
-%else
-%define B4_BF16_GEMV    1
-%endif
-%else
-%define B4_BF16_GEMV    0
-%endif
+; The B=4 verify pass (qwen4_forward_batch4) routes with k_router_dedup_b8 and runs its batched BF16 GEMVs on
+; k_gemv_bf16_b8_fast when K % 1024 == 0, in every build: the kernels of the B=8 passes (qwen4_verify_b8 for
+; DFlash-2, qwen4_forward_cb). Greedy ids must not depend on the pass or the row a token is verified in, that is
+; on which drafts were proposed or accepted (arch/gfx1151/tests/ctx/dflash2_ids.py). The gfx1151 kernels would
+; break that: k_dec_router_dedup lists a batch's experts in order of first appearance, so a token's MoE sum
+; depends on the rows before it, and it sums the softmax in another order; the gfx1151 k_gemv_bf16 sums in the
+; order of the B=1 kernel. -DGFX1151_DEC keeps k_dec_router_dedup for the one-token router of the MTP draft
+; step, whose tokens the verify step checks.
 
 ; Most prompt + output tokens: one MTP verify step writes MTP_K + 1 positions from its base.
 %define Q4_MAX_TOTAL    (Q4_MAX_SEQ - MTP_K - 1)
@@ -689,7 +666,6 @@ run_gemv_bf16_b4:
     mov edx,ecx
     mov rdi,[g_code_vram]
     mov rsi,r11
-%if B4_BF16_GEMV == 0
     test r8d,1023
     jnz .bf16b4_slow
     shl edx,7                   ; M * 128 (4 Wave32s, b128, K%1024==0, bit-exact w/ B=8!)
@@ -698,7 +674,6 @@ run_gemv_bf16_b4:
     mov r8d,128
     jmp kfd_enqueue
 .bf16b4_slow:
-%endif
     shl edx,5
     add rdi,KSLOT_GEMV_BF16
     mov ecx,32
@@ -2736,7 +2711,7 @@ qwen4_forward_batch4:
 
 %ifdef PLE_B4
     ; ple_key / ple_val for all B_VERIFY tokens: the batched BF16 GEMV reads each weight once
-    ; (32 + 8 MiB) instead of once per token; per-token arithmetic is identical to the B=1 path.
+    ; (32 + 8 MiB) instead of once per token.
     ; x = the PLE lookups the CPU wrote to ACT_PLE_EMB (VRAM) before this batch, not to the
     ; uncached host arena: every wave of the GEMV reads all of x.
     lea rdi,[rbx+ACT_PLE_KEY]
@@ -3210,46 +3185,6 @@ qwen4_forward_batch4:
     mov r10d,8192
     call run_gemv_f32_b4
 
-%if B4_DEC_RTR
-    ; gfx1151: Shexp SwiGLU->Q8_1 + ONE-dispatch Router Top-8 + Dedup (k_dec_router_dedup) IN PARALLEL;
-    ; Shexp Down waits for both (BAR), so the deduplicated MoE Gate+Up needs no barrier of its own.
-    ALLOC_KA r9
-    lea rdx,[rbx+ACT_SHEXP_G]
-    mov [r9+0x00],rdx
-    mov [r9+0x08],rdx
-    lea rdx,[rbx+ACT_SHEXP_U]
-    mov [r9+0x10],rdx
-    mov dword [r9+0x18],(B_VERIFY*Q4_N_FF_SHEXP)
-    lea rdx,[rbx+ACT_SHEXP_G_Q8]
-    mov [r9+0x20],rdx
-    ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 1
-
-    ALLOC_KA r9
-    lea rdx,[rbx+ACT_TOPK_IDS]
-    mov [r9+0x00],rdx
-    lea rdx,[rbx+ACT_TOPK_W]
-    mov [r9+0x08],rdx
-    lea rdx,[rbx+ACT_ROUTER_LOGITS]
-    mov [r9+0x10],rdx
-    lea rdx,[rbx+ACT_UNIQ_IDS]
-    mov [r9+0x18],rdx
-    lea rdx,[rbx+ACT_UNIQ_MASK]
-    mov [r9+0x20],rdx
-    lea rdx,[rbx+ACT_UNIQ_SLOTS]
-    mov [r9+0x28],rdx
-    mov dword [r9+0x30],B_VERIFY
-    ENQ KSLOT_DEC_ROUTER_DEDUP, (B_VERIFY*32), (B_VERIFY*32), 0, 0
-
-    lea rdi,[rbx+ACT_SHEXP_OUT]
-    mov rsi,[r15+Q4Layer.ffn_down_shexp]
-    lea rdx,[rbx+ACT_SHEXP_G_Q8]
-    mov ecx,Q4_N_EMBD
-    mov r8d,Q4_N_FF_SHEXP
-    mov r9d,1
-    mov eax,8192
-    mov r10d,640
-    call run_gemv_q4_0_b4
-%else
     ; ONE Fused Router Softmax + Sorted 64-Elem Dedup (kills 40 dispatches + 40 barriers!)
     ; + Shexp SwiGLU->Q8_1 IN PARALLEL!
     ALLOC_KA r9
@@ -3280,8 +3215,6 @@ qwen4_forward_batch4:
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
 
-%endif
-
     ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
@@ -3304,11 +3237,9 @@ qwen4_forward_batch4:
     mov rsi,r9
     mov eax,[r15+Q4Layer.t_gate_exps]
     mov edx,(B_VERIFY * Q4_N_EXPERT_USED * Q4_N_FF_EXP * 32)
-    mov r9d,(1 - B4_DEC_RTR)
+    mov r9d,1
     call run_moe_gu_by_type
 
-    ; (B4_DEC_RTR has queued the Shexp Down above, before the MoE Gate+Up)
-%if B4_DEC_RTR == 0
     lea rdi,[rbx+ACT_SHEXP_OUT]
     mov rsi,[r15+Q4Layer.ffn_down_shexp]
     lea rdx,[rbx+ACT_SHEXP_G_Q8]
@@ -3318,7 +3249,6 @@ qwen4_forward_batch4:
     mov eax,8192
     mov r10d,640
     call run_gemv_q4_0_b4
-%endif
 
     ; Quantize ACT_EXP_GATE -> ACT_EXP_G_Q8
     lea rdi,[rbx+ACT_EXP_G_Q8]

@@ -100,6 +100,7 @@ def emit_tdm_stage(st, tag):
     e(f"    R4_V_ADD_NC_U32_E32 11, {S_T0}, 7")
     e(WAIT_VA_VDST0)
     e("    G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 11, 8, S_NULL, 0")
+    e("    G1250_S_WAIT_XCNT 0")  # vm_vsrc does not cover the translation of v[8:9] (tools/gluon2plasm/xcnt_fix.py)
     e(WAIT_VM_VSRC0)
     e(f"    G1250_V_ADD_NC_U64_E32 8, R_IMM({SBK}), 8")
     e(f".xs_skip_{tag}_{st}:")

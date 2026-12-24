@@ -280,3 +280,15 @@ clean:
 	rm -rf $(BUILD)
 
 -include $(wildcard $(BUILD)/*.d)
+
+# The monokernel's images (--mono, ergo_mono.inc; generator kernels/gen/mono) are built by the wildcard above once they are checked in.
+# r01 = whole layer, r01a / r01f = --mono-cut attn / ffn. All optional: a step whose image is missing keeps today's kernels; r01g, if present, serves
+# the global layers. make mono-gen writes the sources again (needs llvm-mc; the build does not).
+MONO_KERNELS := k_cb_mono_r01_ergo k_cb_mono_r01g_ergo k_cb_mono_r01a_ergo k_cb_mono_r01f_ergo
+.PHONY: mono
+mono: $(patsubst %,$(BUILD)/%.bin,$(filter $(AGENT_KERNELS),$(MONO_KERNELS)))
+
+.PHONY: mono-gen
+mono-gen: | $(BUILD)
+	cd kernels/gen && for x in r01:1-14 r01a:1-6 r01f:7-14; do \
+		n=k_cb_mono_$${x%%:*}_ergo; python3 -m mono.build --phases $${x#*:} --out ../$$n.asm --bin $(abspath $(BUILD))/$$n.bin || exit 1; done

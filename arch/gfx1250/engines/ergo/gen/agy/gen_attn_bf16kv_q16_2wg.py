@@ -486,6 +486,7 @@ def emit_qk(kb, tag):
             emit_rowmax(j - 1)
     if PRIO:
         e("    dd 0xBFB50000 ; s_setprio 0")
+    e("    R4_V_NOP")  # a WMMA result needs 4 VALU slots before a VALU reads it; the last 3 WMMAs are 3
     emit_rowmax(3)
     emit_mask(tag)
 
