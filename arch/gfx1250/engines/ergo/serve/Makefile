@@ -114,7 +114,7 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_ar2p_tail_tp4_ergo k_cb_scat_opush_ergo \
 	k_cb_sh8_up_ergo k_cb_sh8_dn_ergo k_cb_sh8_conv_ergo k_cb_sh16_up_ergo k_cb_sh16_dn_ergo \
 	k_cb_attn_gl_bf16_ergo k_cb_attn_gl_merge_ergo \
-	k_cb_gqa_splitkv_merge_par_ergo k_cb_attn_bf16_dec_ergo k_cb_attn_bf16_q8s_ergo \
+	k_cb_gqa_splitkv_merge_par_ergo k_cb_attn_bf16_dec_ergo \
 	k_cb_dn2k_m16_ergo k_cb_dn2k_m32_ergo k_cb_dn2k_m48_ergo k_cb_dn2k_m64_ergo
 # dense BF16 GEMM images selected by ergo_dense_sel.inc (gluon/dense_import.py): all are loaded
 AGENT_KERNELS_REQUIRED += $(patsubst kernels/%.asm,%,$(wildcard kernels/k_cb_dense_*_ergo.asm))

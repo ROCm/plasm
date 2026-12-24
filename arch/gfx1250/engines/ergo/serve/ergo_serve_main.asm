@@ -60,12 +60,12 @@ extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
 extern ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm, ergo_lm_dense
-extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles, ergo_router_big, ergo_scat_shadd, ergo_attn_gl, ergo_gw_mpar, ergo_gq_max, ergo_gd_max, ergo_gd_tgt
+extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles, ergo_router_big, ergo_scat_shadd, ergo_attn_gl, ergo_gw_mpar, ergo_gd_max, ergo_gd_tgt
 extern ergo_sh8
 extern ergo_dn2k_wo, ergo_dn2k_sh
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
-extern ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail, ergo_ar1w_max
+extern ergo_gw, ergo_gw_tgt, ergo_gw_sm_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail, ergo_ar1w_max
 extern ergo_ar_push_attn, ergo_ar_push_ffn, ergo_ar_push_sh, ergo_ar_own_attn, ergo_ar_own_ffn, ergo_ar_own_img
 extern g_q2_want
 extern ergo_cb_dspark_init
@@ -164,6 +164,7 @@ s_swa_cf:       db '--swa-commit-first',0
 s_evict_b:      db '--evict-batch',0
 s_gw:           db '--attn-maps',0
 s_gw_tgt:       db '--attn-maps-wg',0
+s_gw_smt:       db '--attn-maps-wg-small',0
 s_gw_pf_tgt:    db '--attn-maps-pf-wg',0
 s_gw_ord:       db '--attn-maps-order',0
 s_sm_ov:        db '--small-overlap',0
@@ -184,7 +185,6 @@ s_scat_shadd:   db '--scat-shadd',0
 s_attn_gl:      db '--attn-gl',0
 s_gw_mpar:      db '--attn-merge-par',0
 s_gd_max:       db '--attn-dec',0
-s_gq_max:       db '--attn-q8s',0
 s_gd_tgt:       db '--attn-dec-wg',0
 s_dn2k_wo:      db '--dn2k-wo',0
 s_dn2k_sh:      db '--dn2k-sh',0
@@ -225,6 +225,7 @@ int_flag_tbl:
     dq s_evict_b,    sched_evict_batch  ; extra pages every eviction frees
     dq s_gw,         ergo_gw            ; 1: balanced splits on the global layers (work maps), 0: one split count for all tiles
     dq s_gw_tgt,     ergo_gw_tgt        ; workgroups of the decode / verify tiles
+    dq s_gw_smt,     ergo_gw_sm_tgt     ; ... in steps of up to 64 rows without prefill tiles
     dq s_gw_pf_tgt,  ergo_gw_pf_tgt     ; workgroups of the prefill tiles
     dq s_gw_ord,     ergo_gw_ord        ; prefill map order: 0 = tile by tile, 1 = split by split
     dq s_sm_ov,      ergo_sm_ov         ; 1: small steps overlap the shared expert with the router
@@ -246,7 +247,6 @@ int_flag_tbl:
     dq s_qkvf,       ergo_qkv_fused     ; 1: steps of up to 224 rows compute QKV, norms, RoPE and the KV write in one kernel
     dq s_attn_gl,    ergo_attn_gl       ; N > 0: global-layer attention of decode / verify tiles through k_cb_attn_gl_bf16 in about N workgroups (at most 512)
     dq s_gd_max,     ergo_gd_max        ; steps of up to this many rows (at most 64 tested; 0 = off): global-layer attention with k_cb_attn_bf16_dec and even splits
-    dq s_gq_max,     ergo_gq_max        ; steps of up to this many rows (0 = off): k_cb_attn_bf16_q8s for the global layers' decode / verify tiles (same values as q8)
     dq s_gd_tgt,     ergo_gd_tgt        ; its workgroups (at most 1,024)
     dq s_gw_mpar,    ergo_gw_mpar       ; steps of up to this many rows (at most 64 tested; 0 = off): the global layers' split merge with a wave every 32 splits
     dq s_swaf,       ergo_swa_fused     ; 1: small steps without prefill tiles run sliding-window attention as one kernel, without a merge

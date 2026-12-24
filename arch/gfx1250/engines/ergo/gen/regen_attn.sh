@@ -7,7 +7,6 @@ set -eu; cd "$(dirname "$0")/.."; O=${1:-serve/kernels}; T=$(mktemp -d); P=${PYT
 g() { local n=$1 s=$2; shift 2; env "$@" $P gen/$s $T $n > /dev/null; { grep '^;' serve/kernels/$n.asm | grep -v ' - gfx1250 \| - Red-team '; grep -v '^;' $T/$n.asm; } > $T/$n.new; mv $T/$n.new $O/$n.asm
     $P $V/g1250_hazard_fix.py --objdump ${OBJDUMP:-/opt/rocm/llvm/bin/llvm-objdump} $O/$n.asm -- -I$V/../isa/ -w-all; }
 g k_cb_attn_bf16_q8_ergo gen_attn_dec_bf16.py PREF=82 OOL=0
-g k_cb_attn_bf16_q8s_ergo gen_attn_dec_bf16.py PREF=255 OOL=1
 g k_cb_attn_bf16_dec_ergo gen_attn_dec_bf16.py DEC=1 NF=8 LA=5
 g k_cb_attn_bf16_q16_ergo agy/gen_attn_pf_bf16_r32.py BQ=16 NST=3
 g k_cb_attn_bf16kv_q16_ergo agy/gen_attn_bf16kv_q16_2wg.py

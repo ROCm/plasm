@@ -311,7 +311,8 @@ def main():
     r = Run(host, kd)
     r.set(ergo_mono=64, ergo_cb_debug_layers=3)
     r.step(base)
-    check(not mono_packets(r.go()[0][0], 0), "gate 'debug layers'")
+    st = r.go()[0][0]                                           # layer 0 takes today's kernels, 1 and 2 the monokernel
+    check(all(len(mono_packets(st, g)) == 2 for g in range(4)), f"debug layers: {[len(mono_packets(st, g)) for g in range(4)]} mono packets, not 2 a GPU")
 
     # ---- 3. cuts, layer types, images
     nopush = {"ergo_ar_push_sh": 0, "ergo_ar_push_attn": 0, "ergo_ar_push_ffn": 0}      # the shared expert's norm then reads cb_at
