@@ -63,9 +63,11 @@
 
 // GC segment 0, gc_9_4_3_offset.h
 #define GRBM_STATUS2 0x0002
+#define GRBM_SOFT_RESET 0x0008
 #define GRBM_GFX_CNTL 0x0022
 #define CP_MEC_CNTL 0x008d
 #define SH_MEM_CONFIG 0x030d
+#define SQ_CMD 0x037b
 #define VM_L2_CNTL 0x0820
 #define VM_L2_CNTL2 0x0821
 #define VM_L2_CNTL3 0x0822
@@ -139,6 +141,7 @@
 #define RLC_SERDES_NONCU_MASTER_BUSY 0x4c62
 
 // fields, gc_9_4_3_sh_mask.h
+#define SOFT_RESET_CP_CPF_CPC 0x60001u
 #define MEC_HALT_BOTH 0x50000000u
 #define MEC_DISABLE 0x503f0010u  // both halts, every pipe reset, MEC_INVALIDATE_ICACHE
 #define RLC_ENABLE_F32 0x1u
@@ -146,6 +149,8 @@
 #define SAFE_MODE_ENTER 0x3u
 #define GUI_IDLE_INTS 0x001c0000u  // CP_INT_CNTL_RING0: CMP_BUSY, CNTX_BUSY, CNTX_EMPTY
 #define GFX_INDEX_INSTANCE_BCAST 0x40000000u
+#define GFX_INDEX_ALL 0xe0000000u  // broadcast to every SE, SH and instance
+#define SQ_CMD_KILL_ALL 0x13u      // KILL, broadcast, VMID 0
 #define SERDES_NONCU_MASK 0x000dffffu
 #define GPM_STAT_RLC_BUSY 0x1u
 #define WPTR_POLL_EN 0x80000000u
@@ -885,20 +890,34 @@ static int queue_barrier(double ms) {
     return -1;
 }
 
+// gfx_v9_4_3_soft_reset. The CPs keep state across a halt of the MECs, even from amdgpu. Without the reset
+// the XCCs can lose step in the packets of the queue, at once or later, and then all of them wait.
+static void cp_reset(int k) {
+    uint64_t r = gc0[k] + GRBM_SOFT_RESET;
+    for (int on = 1; on >= 0; on--) {
+        wreg(r, on ? rreg(r) | SOFT_RESET_CP_CPF_CPC : rreg(r) & ~SOFT_RESET_CP_CPF_CPC);
+        (void)rreg(r);
+        usleep(50);
+    }
+}
+
 // all MECs run before the first XCC gets its queue, as under KFD
 static int queue_start(void) {
     for (int k = 0; k < NXCC; k++)
         mec_enable(k, 0);
+    for (int k = 0; k < NXCC; k++)
+        cp_reset(k);
     ring_build();
+    written = 0;
     for (int k = 0; k < NXCC; k++)
         mqd_build(k);
     hdp_flush();
     for (int k = 0; k < NXCC; k++)
         mec_enable(k, 1);
-    usleep(2000);
+    usleep(50000);
     for (int k = 0; k < NXCC; k++)
         hqd_load(k);
-    usleep(2000);
+    usleep(5000);
     return queue_barrier(500) || queue_barrier(500);
 }
 
@@ -932,6 +951,16 @@ static int queue_stop(void) {
         select_queue(k, 0);
     }
     return forced;
+}
+
+// dbgdev_wave_reset_wavefronts: ends the waves that a failed program left, so that the queue goes on
+static void kill_waves(void) {
+    for (int k = 0; k < NXCC; k++) {
+        wreg(gc1[k] + GRBM_GFX_INDEX, GFX_INDEX_ALL);
+        wreg(gc0[k] + SQ_CMD, SQ_CMD_KILL_ALL);
+        wreg(gc1[k] + GRBM_GFX_INDEX, at_start(k, GC1, GRBM_GFX_INDEX));
+    }
+    usleep(100000);
 }
 
 // ---- the command ----
@@ -1081,8 +1110,10 @@ int main(int argc, char **argv) {
         printf("GPU started\n");
         param_write();
         rc = run_command(argv + 6, atof(argv[5]));
-        written = r64(uc, UC_QUEUE + AQ_WRITE_ID);
         printf("%s: exit %d\n", argv[6], rc);
+        if (rc)
+            kill_waves();
+        written = r64(uc, UC_QUEUE + AQ_WRITE_ID);
         rc |= queue_barrier(3000);
     }
     if (stop_gpu(status2)) {

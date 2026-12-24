@@ -208,7 +208,7 @@ class Run950(unittest.TestCase):
         old = struct.unpack(f"<{2 << 18}I", self.before)
         skip = {MP0 + i for i in (0x80, 0x83, 0x85, 0x86, 0x87)} | {MP1 + i for i in (0x282, 0x292, 0x29A)}
         for k in range(XCC):
-            skip |= {GC0[k] + i for i in (0x821, 0x883, 0x895, 0x8A7, 0x8A8, 0x1084, 0x126D)} | {GC1[k] + 0x4C05}
+            skip |= {GC0[k] + i for i in (0x37B, 0x821, 0x883, 0x895, 0x8A7, 0x8A8, 0x1084, 0x126D)} | {GC1[k] + 0x4C05}
             skip |= {GC0[k] + i for i in range(0x1245, 0x1280)}  # the queue's own registers: next test
         return [hex(i) for i, v in enumerate(self.model.reg) if v != old[i] and i not in skip]
 
