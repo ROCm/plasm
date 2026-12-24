@@ -32,9 +32,85 @@ make server NASM=<nasm>         # serve/dsv41_server
 The server's blob search path is `BLOB_DIRS` in `Makefile`.
 
 Opt-in environment variables:
+- `DSV41_GEMM_TDM=8` selects WO_B with fused BF16 push for 17..64 rows.
+  Use the same prerequisites as WQ_B below. The switch keeps the consumer barrier.
+  For 65..96 rows existing choices apply, including K4 when enabled for WO_B above its threshold.
+  The expanded WO_B scales add 14,090,240 bytes per rank for 43 layers.
+  Set the mask to 10 to enable both WO_B and WQ_B. Both default to off. Bits 1 (WQKV_A) and 4 (WO_A) have no kernel
+  here and fail startup, as does a mask without `PL_FUSE_EPI` in `--flags`.
+  Rebuild WO_B offline with `sh gemm_src/build_tdm_wo_b.sh OUT` and compare with
+  `gemm_build/k_dsv41_gemm_tdm_wo_b.bin` after `make blobs`.
+- `DSV41_GEMM_TDM=2` selects the WQ_B cluster kernel with fused QRoPE for 17..96 rows.
+  Enable `DSV41_GEMM_PLANE=1`, `DSV41_GEMM_M16_INREG=1` and `DSV41_GEMM_BIG2D=1` with fused epilogues.
+  The switch defaults to off. Smaller and larger steps retain their existing dispatch.
+  It adds 14,090,240 bytes of expanded weight scales per rank for 43 layers.
+  `make blobs` assembles the checked-in image. To regenerate from source, run
+  `sh gemm_src/build_tdm_wq_b.sh OUT` and compare with `gemm_build/k_dsv41_gemm_tdm_wq_b.bin`.
+  Update the image size and FNV-1a in `engine/dsv41_engine.c` on a reviewed rebuild.
+- `DSV41_CODE_COPIES=n` accepts 1 through 40. The default is 1. Try 4 to test instruction fetch
+  on repeated layers. Each GPU holds n identical images of every loaded plan kernel, including
+  optional variants. Each image includes its descriptor, page padding and a zeroed 4 KiB guard.
+  Both enqueue paths use the plan layer modulo n. Target prologue and epilogue use layer 40.
+  Draft layers use 40 through 42 and their final launches use 43. Readback and offload stay single-copy.
+  With multiple copies the startup log reports executable bytes per GPU including padding and guards.
+  Compare whole steps across batch sizes, including host enqueue time, before changing the default.
 - `DSV41_SEAM_TG1=1` and `DSV41_SEAM_TG2=1`: small-M seam builds, from `../hc`.
+- `DSV41_SEAM_TG1_V2=1`: the tg1 clusters run the second-flow build. Needs `DSV41_SEAM_TG1=1`, `DSV41_SEAM_PUSH=1` and
+  `DSV41_SEAM_CLUSTER=1`. Default off. With it, `DSV41_SEAM_TG1_MAX` accepts 16..96 instead of 16..64.
+  Startup checks the size and FNV-1a checksum of the reviewed V2 image. Update both in dsv41_engine.c on rebuild.
+  When V2 replaces an 8- or 16-token reduction, rounding can change coefficients, normalized BF16 values,
+  and packed activations. Token choices may change.
+- `DSV41_GEMM_MID_MIN=n`: first row count (exclusive, 32..95) of the M32X64 / K4 GEMMs, default 64. WQKV_A keeps its own
+  limit, `DSV41_GEMM_MID_MIN_WQKV_A`, default 64; the larger of the two counts.
+- `DSV41_GEMM_TDM5=<mask>` (`1` WO_A, `2` WQKV_A, `3` both; default off; requires `DSV41_GEMM_PLANE=1`, and `PL_FUSE_EPI` for WO_A):
+  runs `k_dsv41_gemm_mxfp8_m32x32_tdm5.bin` (5-stage TDM, 32x32, 4 waves, LDS 168960, ks=1) for `17 <= M <= 96` using
+  native compact weight scales. It takes priority over K4 at those row counts. The normal dispatch applies outside that range.
+  Set `DSV41_GEMM_TDM=10` and `DSV41_GEMM_TDM5=3` to select all four weights. Only WQ_B and WO_B need expanded scales.
+  Rebuild with `sh gemm_src/build_tdm5.sh OUT`. Startup checks the image size and FNV-1a checksum.
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
+- `DSV41_MOE_GU_MID=1`: the 8-wave GU kernel for 17 to 96 rows. It needs `DSV41_MOE_GU_TILE=1` and `DSV41_MOE_GU_SH_K4=1`.
+- `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).
+- `DSV41_MONO_MOE=1`: the MoE of each target layer (BF16 router, routed and shared experts, push) in one launch of
+  `k_dsv41_moe_mono_m16_e384.bin`, for M = 1, 2, 3, 4, 5, 6, 7, 12 and 16, the row counts the kernel was checked at. All other M and the
+  draft layers keep the separate launches, so `DSV41_MOE_GU_BN96`, `DSV41_MOE_GU_MID` and `DSV41_MOE_DN_DEEP` still apply there.
+  It is independent of `DSV41_WQB_IN` (attention). It needs `PL_FUSE_MOE` and `PL_FUSE_SHARED` in `--flags`, `DSV41_MOE_GU_TILE=1`,
+  `DSV41_MOE_DN_TILE=1`, `DSV41_ROUTER_FAST=1` and `DSV41_SEAM_PUSH=1`, and `DSV41_PAIR_OVERLAP` off. Any value but 0 or 1 stops the
+  server. Its workgroups wait for each other for at most 100 ms; on a timeout or bad input the step's error word is set and the
+  server stops at that step. Startup checks the image size and FNV-1a checksum.
 - `DSV41_INDEX_STAGE=1` and `DSV41_TILE_CACHE=1`: staged index publish and the per-slot index tile cache.
+- `DSV41_SELECT_PACK=1` uses the packed 256-thread index selector for all selection rounds.
+  Unset, empty or `0` keeps the standard selector. Other values fail startup.
+  The packed build uses the same task list, order, 8,232-byte LDS and 16-byte arguments.
+  Build both with `make blobs`. A missing or mismatched packed image fails engine initialization
+  when enabled. Update its byte count and FNV-1a in `engine/dsv41_engine.c` after a reviewed rebuild.
+  The separate 512-thread wide build is unchanged.
+
+- `DSV41_GEMM_C8=<mask>` (1 WO_A, 2 WQKV_A, 3 both; needs `DSV41_GEMM_PLANE=1`): at 2 <= M <= 16 these GEMMs split K over an
+  8-workgroup hardware cluster (`k_dsv41_gemm_mxfp8_c8.bin`), with 1 MiB of partial sums in the arena.
+- `DSV41_WQB_IN=1` (needs `DSV41_GEMM_K8` bits 4 and 8): at M <= 16 `k_dsv41_wqb_in.bin` does the query and KV prep and WQ_B in one
+  launch behind WQKV_A (either the 16x16 GEMM or, with `DSV41_GEMM_C8` mask value 2, the cluster GEMM).
+  WQB_IN requires PL_FUSE_EPI. Keep DSV41_PAIR_OVERLAP off when using GEMM_C8.
+
+### Lamport overlap (TP4, off by default)
+
+With `DSV41_SEAM_PUSH=1`, set `DSV41_LAMPORT_OVERLAP=11` to overlap a WO_B
+or AR_PUSH with the immediately following HC_SEAM or HC_POST that reads its
+inbox. Only the consumer drops the queue barrier. Both AGENT fences remain.
+The first dispatch keeps its SYSTEM acquire. The kernels, slot protocol,
+timeouts and error flag are unchanged.
+
+The decimal mask selects WO_B (1) and AR_PUSH (2). Add 8 to admit TG8
+consumers. For example, 11 enables WO_B and AR_PUSH for TG1, TG2 and TG8.
+Shared DN always retains its queue barrier.
+Unset the variable or use 0 for the normal schedule. A nonzero mask needs the
+updated runtime, complete kernel loading and four physical GPUs. Leave it
+unset for CPU simulations.
+
+Matching stops at range boundaries and excludes changed grids, mismatched
+slots, unexpected buffer sharing, M > 96, seed-head and mid-prefill plans.
+Profiling, KTIME and broad overlap also disable matching. A short prompt
+using an ordinary plan can still qualify. Check the Lamport error flag and
+outputs when evaluating a new workload.
 
 ## Kernel timings (gfx1250, one GPU, `gemm_test/test_gemm_gpu --bench 200`)
 

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * ============================================================================
  * arch/gfx1250/engines/dsv41_flash/loader/dsv41_model_loader.h
  * DeepSeek-V4.1-Flash E0 TP4 Full Model Weight Loader & Index Scratch Allocator
@@ -79,7 +80,13 @@ typedef struct Dsv41LoadConfig {
     int         skip_fused_shared_fp8;  /* 1 => omit raw W_SH8_GU / W_SH8_DN (default 0: load both) */
     int         tile_moe_gu;            /* 1 => repack routed W1/W3 into 16xK128 tiles (DSV41_MOE_GU_TILE=1) */
     int         plane_gemm;             /* 1 selects contiguous 16-byte lane loads for dense GEMM */
+    int         ws_n32k4;               /* mask (bit = ws_n32k4_slot): also load the n32k4 weight scales of these
+                                         * weights (needs plane_gemm); the compact scales stay (default 0) */
     int         tile_moe_dn;            /* 1 => repack routed W2 into 16xK128 tiles (DSV41_MOE_DN_TILE=1) */
+    int         ep_experts;             /* 1 => expert parallel: rank e / (E / 4) holds routed expert e whole, as
+                                         * local expert e % (E / 4) (96 of 384 target, 32 of 128 draft). Tiled GU
+                                         * [2304, 5120] and DN [5120, 2304]; needs tile_moe_gu and tile_moe_dn.
+                                         * All other weights keep the TP4 layout. */
     int         skip_header_verify;     /* 1 => skip full dsv41_verify_shard_headers_ex (not recommended) */
 
     /* Per-rank Index scratch sizing (0 => skip index scratch allocation) */
@@ -100,6 +107,10 @@ typedef struct Dsv41Model {
     /* Per-rank, per-layer weight references: pass model.w[r] directly to Dsv41Bind.w */
     Dsv41WRef          w[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][W_COUNT];
 
+    /* n32k4 weight scales [rank][layer][ws_n32k4_slot], 0 = not loaded: pass ws_n32k4[r] to Dsv41Bind.ws_n32k4 */
+    uint64_t           ws_n32k4[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][4];
+    uint64_t           ws_n32k4_vram_per_rank;   /* bytes, included in weight_vram_per_rank */
+
     /* Per-rank DSpark / step-level weights: pass directly into Dsv41DraftInputs.weights */
     Dsv41DraftWeights  draft_weights[DSV41_MODEL_TP_RANKS];
 
@@ -117,6 +128,7 @@ typedef struct Dsv41Model {
     /* Accounting & verification statistics */
     uint64_t           layer_mask;
     int                dry_plan_only;
+    int                ep_experts;     /* routed experts are whole and local (see Dsv41LoadConfig) */
     int                skip_engram_tables;
     uint64_t           weight_vram_per_rank[DSV41_MODEL_TP_RANKS];
     uint64_t           scratch_vram_per_rank[DSV41_MODEL_TP_RANKS];
@@ -145,6 +157,12 @@ uint32_t dsv41_model_expected_wref_fields(int layer,
                                           Dsv41Weight wt,
                                           int include_fused_shared_fp8,
                                           uint64_t out_sizes[4]);
+
+/* Expert-parallel placement of routed expert e on `layer`: owner rank and local index. -1 on a bad argument. */
+int dsv41_model_ep_owner(int layer, uint32_t e, uint32_t *rank, uint32_t *local);
+
+/* The same query as above for W_MOE_GU / W_MOE_DN with ep_experts; every other weight as at TP4. */
+uint32_t dsv41_model_ep_wref_fields(int layer, Dsv41Weight wt, int include_fused_shared_fp8, uint64_t out_sizes[4]);
 
 /* Compute exact worst-case B_IDX_SCORE scratch bytes (and u32 words) for
  * (max_m, max_ctx) matching dsv41_index_size(). */

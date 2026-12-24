@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU checks of the DSv4.1 step planner: plan every M in 1..96, replay checks, kernel table vs blob
  * headers, launch histogram; mutations of the plan must be rejected.
  *   test_plan [blob_dir ...]
@@ -10,6 +11,7 @@
 #include "dsv41_rows.h"   /* DSV41_DRAFT_MAX (launch_big test) */
 
 static const char *knames[K_COUNT] = {
+    [K_MOE_MONO] = "moe_mono",
     [K_EMBED] = "embed", [K_AR_PUSH] = "ar_push", [K_HC_SEAM] = "hc_seam", [K_HC_POST] = "hc_post",
     [K_HC_MIX] = "hc_mix", [K_ENGRAM_GATHER] = "engram_gather", [K_ENGRAM_PREP] = "engram_prep",
     [K_ENGRAM_GATE] = "engram_gate", [K_GEMM_M1] = "gemm_m1", [K_GEMM_M2] = "gemm_m2", [K_GEMM_M4] = "gemm_m4",
@@ -18,7 +20,11 @@ static const char *knames[K_COUNT] = {
     [K_SELECT] = "select", [K_ATTN] = "attn", [K_INV_ROPE] = "inv_rope", [K_TO_MXFP8] = "to_mxfp8",
     [K_ROUTER] = "router", [K_ROUTER_M16] = "router_m16", [K_SWIGLU] = "swiglu", [K_MOE_GU] = "moe_gu",
     [K_MOE_DN] = "moe_dn", [K_HEAD] = "head48", [K_HEAD16] = "head16", [K_TOP_EXCHANGE] = "top_exchange",
-    [K_TAP] = "tap", [K_ZERO] = "zero"};
+    [K_TAP] = "tap", [K_ZERO] = "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in",
+    [K_GEMM_C512_0] = "gemm_c512_0", [K_GEMM_C512_1] = "gemm_c512_1",
+    [K_GEMM_C512_2] = "gemm_c512_2", [K_GEMM_C512_3] = "gemm_c512_3",
+    [K_GEMM_ENG_128] = "gemm_eng_128", [K_GEMM_ENG_256] = "gemm_eng_256",
+    [K_GEMM_WOB_128X160] = "gemm_wob_128x160"};
 
 static Dsv41Plan P, Q;
 
@@ -356,10 +362,179 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        /* the default upper limit: 768 rows run tg8 (96 groups), 769 run tg16 (49 groups) */
+        dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        if (dsv41_seam_groups(768) != 96 || dsv41_seam_groups(769) != 49) bad = 1;
         dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
         dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_tg16(0);
         const int good = !bad && n8 > 100 && n16 > 10 && nseam > n8 + n16;
         printf("seam tg8: %u seam launches, %u tg8, %u tg16 over 2 ranges: %s\n", nseam, n8, n16, good ? "PASS" : "FAIL");
+        ok &= good;
+    }
+    /* DSV41_SEAM_TG1_MAX: with the cluster build a raised limit moves exactly the seam launches up to it to tg1 as
+     * 10-workgroup clusters, also where a tg8 range overlaps; without the cluster build it changes nothing. The v2
+     * build (DSV41_SEAM_TG1_V2) raises the cap from 64 to 96 and only that; a limit above the cap is cut to it */
+    {
+        uint32_t moved = 0, nseam = 0, bad = 0, top = 0;
+        for (int v2 = 0; v2 < 2; ++v2) for (int cl = 0; cl < 2 && !bad; ++cl) for (uint32_t mx = 16; mx <= PL_SEAM_TG1_V2_MAX_M && !bad; mx += 8) {
+            const uint32_t cap = !cl ? 16u : v2 ? 96u : 64u, lim = cl ? (mx < cap ? mx : cap) : 16u;
+            dsv41_kernels_use_seam_tg1_v2(v2);
+            dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg8(1, 16, PL_SEAM_TG8_MAX_M);
+            dsv41_kernels_use_seam_cluster(cl); dsv41_kernels_set_seam_tg1_max(mx);
+            if (dsv41_seam_tg1_cap() != cap || dsv41_seam_tg1_max() != lim || dsv41_seam_tg1_v2() != (v2 && cl)) bad = 1;
+            for (uint32_t M = 1; M <= 130 && !bad; ++M) {
+                const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
+                if (dsv41_plan_step(&P, M, f)) continue;
+                for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                    const Dsv41Launch *l = &P.l[i];
+                    if (!dsv41_kernel_has_tg1(l->kernel)) { if (l->cluster) bad = 1; continue; }
+                    const uint32_t want = l->M <= lim ? 1 : 8;
+                    ++nseam; moved += want == 1 && l->M > 16; top += want == 1 && l->M > 64;
+                    if (dsv41_launch_seam_tg(l) != want || l->grid_wgs != (l->M + want - 1) / want * 10 || l->cluster != (cl && want == 1 ? 10 : 0)) bad = 1;
+                    if (bad) printf("  seam tg1 max %u cluster %d M %u launch %u: tg %u grid %u cluster %u\n", mx, cl, M, i,
+                                    dsv41_launch_seam_tg(l), l->grid_wgs, l->cluster);
+                }
+            }
+        }
+        dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M); dsv41_kernels_set_seam_tg1_max(PL_SEAM_TG1_MAX_M);
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_cluster(0); dsv41_kernels_use_seam_tg1_v2(0);
+        const int good = !bad && moved > 100 && nseam > moved && top > 100;
+        printf("seam tg1 max: %u seam launches, %u moved to tg1 clusters, %u of them above M 64 (v2 only): %s\n", nseam, moved, top, good ? "PASS" : "FAIL");
+        ok &= good;
+    }
+    /* DSV41_GEMM_C8: only WO_A (bit 0, fused epilogue) and WQKV_A (bit 1) launches with M 2..16 change, drafts included; every
+     * other launch and the arena layout of the other buffers stay as they were. Then each guard must reject its case. */
+    {
+        static Dsv41Plan O;
+        Dsv41Arena A0, A1;
+        const char *why = "";
+        uint32_t moved[2] = {0, 0}, same = 0, dropped = 0, bad = 0;
+        dsv41_kernels_use_gemm_c8_mask(0);
+        bad |= dsv41_arena_init(&A0, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        dsv41_kernels_use_gemm_c8_mask(3);
+        bad |= dsv41_arena_init(&A1, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        bad |= A0.size[B_GEMM_PART] != 0 || A1.size[B_GEMM_PART] != 1u << 20 || A1.total < A0.total + (1u << 20);
+        for (int b = 0; b < B_GEMM_PART; ++b) bad |= A0.size[b] != A1.size[b] || (A0.size[b] && A0.off[b] != A1.off[b]);
+        for (int k8 = 0; k8 < 3; ++k8) for (int mask = 0; mask <= 3; ++mask) for (uint32_t f = 0; f < 64; ++f) for (uint32_t M = 1; M <= PL_MAX_M && !bad; M += M < 20 ? 1 : 19) for (int d = 0; d < 2 && !bad; ++d) {
+            dsv41_kernels_use_gemm_k8_mask(k8 == 2 ? 31 : 0); dsv41_kernels_use_gemm_m16_inreg(k8 == 1);
+            int rc[2];
+            for (int on = 0; on < 2; ++on) {
+                dsv41_kernels_use_gemm_c8_mask(on ? mask : 0);
+                memset(&P, 0, sizeof P);
+                rc[on] = dsv41_plan_step(&P, M, f);
+                if (!rc[on] && d) rc[on] = dsv41_append_draft_rows(&P, M, M < 3 ? M : 3, 0);
+                if (!on) memcpy(&O, &P, sizeof P);
+            }
+            if (rc[0] != rc[1]) { bad = 1; break; }
+            if (rc[0]) continue;
+            if (dsv41_plan_check(&P, mask ? &A1 : &A0, &why)) { bad = 1; printf("  gemm_c8 mask %d flags %u M %u: %s\n", mask, f, M, why); break; }
+            uint32_t j = 0;   /* launch of the old plan; without PL_FUSE_ZERO its split-K GEMM has a zero launch before it, ours needs none */
+            for (uint32_t i = 0; i < P.n && !bad; ++i, ++j) {
+                const Dsv41Launch *l = &P.l[i], *o = &O.l[j];
+                if (l->kernel == K_GEMM_C8 && o->kernel == K_ZERO && !(f & PL_FUSE_ZERO) && o->wr[0] == l->wr[0]) { o = &O.l[++j]; ++dropped; }
+                const int bit = l->wt == W_WO_A ? 1 : l->wt == W_WQKV_A ? 2 : 0;
+                if ((mask & bit) && l->M >= 2 && l->M <= 16 && (bit == 2 || (f & PL_FUSE_EPI))) {
+                    const uint32_t tiles = bit == 1 ? 64 : 56;
+                    ++moved[bit - 1];
+                    bad |= l->kernel != K_GEMM_C8 || l->cluster != 8 || l->block != 64 || l->grid_wgs != tiles * 8 || l->g_ks != 1 ||
+                           l->rd[0] != o->rd[0] || l->n_rd != 1 || l->wr[0] != o->wr[0] || l->wr[l->n_wr - 1] != B_GEMM_PART ||
+                           l->epi != o->epi || l->M != o->M || l->layer != o->layer || l->wl != o->wl || l->wt != o->wt || (l->epi && l->wr[1] != o->wr[1]);
+                } else { ++same; bad |= memcmp(l, o, sizeof *l) != 0; }
+                if (bad) printf("  gemm_c8 mask %d flags %u M %u launch %u: kernel %d\n", mask, f, M, i, l->kernel);
+            }
+            if (!bad && j != O.n) { bad = 1; printf("  gemm_c8 mask %d flags %u M %u: launch lost\n", mask, f, M); }
+        }
+        const int good = !bad && moved[0] > 1000 && moved[1] > 1000 && same > 100000;
+        printf("gemm c8: %u WO_A and %u WQKV_A launches moved, %u zero launches not needed, %u launches unchanged: %s\n", moved[0], moved[1], dropped, same, good ? "PASS" : "FAIL");
+        ok &= good;
+        dsv41_kernels_use_gemm_c8_mask(3);
+        dsv41_plan_step(&P, 6, PL_FUSE_ZERO | PL_FUSE_EPI);
+        int q = -1, w = -1, other = -1;
+        for (uint32_t i = 0; i < P.n; ++i) {
+            if (P.l[i].kernel == K_GEMM_C8 && P.l[i].wt == W_WQKV_A && q < 0) q = (int)i;
+            if (P.l[i].kernel == K_GEMM_C8 && P.l[i].wt == W_WO_A && w < 0) w = (int)i;
+            if (P.l[i].wt == W_WQ_B && other < 0) other = (int)i;
+        }
+        if (q < 0 || w < 0 || other < 0) { printf("gemm c8 launches not found FAIL\n"); return 1; }
+#define MUT(name, edit, arena, want) do { memcpy(&Q, &P, sizeof P); edit; ok &= expect_reject(name, arena, want); } while (0)
+        MUT("c8 with a plain packet", Q.l[w].cluster = 0, &A1, "gemm_c8 needs 8-workgroup clusters");
+        MUT("c8 in clusters of 4", Q.l[q].cluster = 4, &A1, "gemm_c8 needs 8-workgroup clusters");
+        MUT("c8 at M 17", Q.l[q].M = 17, &A1, NULL);
+        MUT("c8 at M 1", Q.l[q].M = 1, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 with another N", Q.l[q].g_n = 1760, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 with another K", Q.l[q].g_kp = 4096, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 for WQ_B", Q.l[q].wt = W_WQ_B, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 WQKV_A with an epilogue", Q.l[q].epi = 2, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 WO_A without its epilogue", Q.l[w].epi = 0, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 with 2 K slices", Q.l[w].g_ks = 2, &A1, "gemm_c8 allows no K slices, layout flags, accumulation or push");
+        MUT("c8 with planar y", Q.l[w].g_flags = PL_G_PLANAR, &A1, "gemm_c8 allows no K slices, layout flags, accumulation or push");
+        MUT("c8 with a short grid", Q.l[w].grid_wgs = 64, &A1, "gemm_c8 grid mismatch");
+        MUT("c8 with block 128", Q.l[w].block = 128, &A1, "gemm_c8 block or LDS differs from blob");
+        MUT("c8 with less LDS", Q.l[w].lds = 16384, &A1, "gemm_c8 block or LDS differs from blob");
+        MUT("c8 hides its partial buffer", Q.l[q].n_wr = 1, &A1, "gemm_c8 must declare its partial buffer");
+        MUT("another kernel uses the partials", Q.l[other].wr[Q.l[other].n_wr++] = B_GEMM_PART, &A1, "gemm_c8 partial buffer used by another kernel");
+        MUT("cluster packet for a plain kernel", Q.l[other].cluster = 8, &A1, "cluster packet for a kernel without a cluster build");
+        MUT("c8 plan on an arena without the buffer", (void)0, &A0, "gemm_c8 partial buffer too small");
+        dsv41_kernels_use_gemm_c8_mask(1);
+        MUT("c8 WQKV_A while its bit is off", (void)0, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+#undef MUT
+        dsv41_kernels_use_gemm_c8_mask(0); dsv41_kernels_use_gemm_k8_mask(0); dsv41_kernels_use_gemm_m16_inreg(0);
+    }
+    /* seam wide: the switch changes no plan; it selects exactly the K_HC_SEAM launches with mixes in the tg8 / tg16 ranges */
+    {
+        uint32_t w8 = 0, w16 = 0, keep = 0, bad = 0;
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg16(1); dsv41_kernels_use_seam_tg4c(1);
+        for (int rg = 0; rg < 2; ++rg) for (uint32_t M = 1; M <= PL_MAX_M_BIG && !bad; M += M < 130 ? 1 : M < 520 ? 7 : 61) {
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE), mx = rg ? 512 : PL_SEAM_TG8_MAX_M;
+            dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, mx);
+            dsv41_kernels_use_seam_wide(0); const int r0 = dsv41_plan_step(&Q, M, f);
+            for (uint32_t i = 0; !r0 && i < Q.n; ++i) if (dsv41_launch_seam_wide(&Q.l[i])) bad = 1;
+            dsv41_kernels_use_seam_wide(1); const int r1 = dsv41_plan_step(&P, M, f);
+            if (r0 != r1 || (!r0 && P.n != Q.n)) { bad = 2; break; }
+            for (uint32_t i = 0; !r0 && i < P.n; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                const int want = l->kernel == K_HC_SEAM && l->n_wr == 7 && M > 96 ? (M <= mx ? 8 : 16) : 0, got = dsv41_launch_seam_wide(l);
+                if (got != want) bad = 3;
+                if (memcmp(l, &Q.l[i], sizeof *l)) bad = 4;
+                w8 += got == 8; w16 += got == 16; keep += !got && dsv41_kernel_has_tg1(l->kernel);
+                if (bad) { printf("  seam wide: M %u launch %u kernel %u: %d, want %d (%u)\n", M, i, l->kernel, got, want, bad); break; }
+            }
+        }
+        dsv41_kernels_use_seam_wide(0); dsv41_kernels_use_seam_tg4c(0); dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_cluster(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_tg16(0);
+        const int good = !bad && w8 > 1000 && w16 > 1000 && keep > 1000;
+        printf("seam wide: %u tg8w, %u tg16w, %u other seam launches keep their blob: %s\n", w8, w16, keep, good ? "PASS" : "FAIL");
+        ok &= good;
+    }
+    /* seam tg4c: with tg1, cluster, tg2, tg8 and tg16 on, the switch moves exactly the seam launches with 64 < M <= 96 from
+     * tg8 to 4-token clusters (cluster 10, grid ceil(M / 4) x 10) and changes nothing else in any plan */
+    {
+        uint32_t n4 = 0, nsame = 0, bad = 0;
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg16(1);
+        dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        for (uint32_t M = 1; M <= PL_MAX_M_BIG && !bad; M += M < 130 ? 1 : 61) {
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
+            dsv41_kernels_use_seam_tg4c(0); const int r0 = dsv41_plan_step(&Q, M, f);
+            dsv41_kernels_use_seam_tg4c(1); const int r1 = dsv41_plan_step(&P, M, f);
+            if (r0 != r1 || (!r0 && P.n != Q.n)) { bad = 1; break; }
+            if (r0) continue;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                Dsv41Launch a = P.l[i]; const Dsv41Launch *b = &Q.l[i];
+                const int want = dsv41_kernel_has_tg1(a.kernel) && a.M > 64 && a.M <= 96;
+                if (dsv41_launch_tg4c(&a) != want) bad = 2;
+                if (want) {
+                    if (a.cluster != 10 || a.grid_wgs != (a.M + 3) / 4 * 10 || a.grid_wgs % a.cluster || dsv41_launch_seam_tg(&a) != 4 || dsv41_launch_tg8(&a)) bad = 3;
+                    if (b->cluster || b->grid_wgs != (a.M + 7) / 8 * 10) bad = 4;
+                    a.cluster = b->cluster; a.grid_wgs = b->grid_wgs; ++n4;
+                } else ++nsame;
+                if (memcmp(&a, b, sizeof a)) bad = 5;
+                if (bad) printf("  seam tg4c: M %u launch %u kernel %u grid %u cluster %u (%u)\n", M, i, P.l[i].kernel, P.l[i].grid_wgs, P.l[i].cluster, bad);
+            }
+        }
+        dsv41_kernels_use_seam_tg4c(0); dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_cluster(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_tg16(0);
+        const int good = !bad && n4 > 1000 && nsame > n4 && !dsv41_seam_tg4c_enabled();
+        printf("seam tg4c: %u launches on 4-token clusters, %u others unchanged: %s\n", n4, nsame, good ? "PASS" : "FAIL");
         ok &= good;
     }
     /* big plain decode steps (C512_PLAN.md): logits on every row, K_HEAD (48-row tiles) + exchange _big, no DSpark */
@@ -387,6 +562,230 @@ int main(int argc, char **argv) {
         ok &= expect_reject("head16 in a big plain step", &B, "M above the kernel limit");
         Q.flags |= PL_SEED_HEAD;
         ok &= expect_reject("big plain step with the seed head", &B, "big step with the seed head");
+    }
+    /* router_fast opt-in (M <= 96): 16x16 per-WG grid ceil(M/16)*(E/16), LDS 11912 (m16) / 49592 (m96);
+     * M > 96 falls through untouched to router_big / router_v3. */
+    {
+        Dsv41Arena B;
+        const char *why = "";
+        int bad = 0;
+        uint32_t checked = 0;
+        bad |= dsv41_arena_init(&B, PL_MAX_M_BIG, dsv41_moe_tasks_bound(PL_MAX_M_BIG)) != 0;
+        dsv41_kernels_use_router_fast(1);
+        static const uint32_t ms[] = {1, 5, 6, 12, 16, 17, 40, 77, 96, 256};
+        for (unsigned k = 0; k < sizeof ms / sizeof ms[0] && !bad; ++k) {
+            const uint32_t M = ms[k];
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
+            bad |= dsv41_plan_step(&P, M, f) != 0;
+            if (M <= PL_MAX_M && (M == 6 || M == 96)) bad |= dsv41_append_draft(&P, M, M / 6, 0) != 0;
+            bad |= dsv41_plan_check(&P, M > PL_MAX_M ? &B : &A, &why) != 0;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                if (l->kernel != K_ROUTER && l->kernel != K_ROUTER_M16) continue;
+                ++checked;
+                const uint32_t E = l->layer >= 40 ? 128u : 384u;
+                if (l->M <= PL_MAX_M) {
+                    const uint32_t want_lds = l->M <= 16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS;
+                    const uint32_t want_grid = ((l->M + 15u) / 16u) * (E / 16u);
+                    bad |= l->block != 256u || l->lds != want_lds || l->grid_wgs != want_grid;
+                } else {
+                    bad |= l->lds != dsv41_kernels[K_ROUTER].lds || l->grid_wgs != 12u * 8u * dsv41_slabs(l->M);
+                }
+            }
+        }
+        if (!bad) {
+            dsv41_plan_step(&P, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE);
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_ROUTER, 0)].grid_wgs = 96;
+            ok &= expect_reject("router_fast wrong grid", &A, "router_fast block, LDS or grid differs from blob");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_ROUTER, 0)].lds = dsv41_kernels[K_ROUTER].lds;
+            ok &= expect_reject("router_fast wrong LDS", &A, "router_fast block, LDS or grid differs from blob");
+        }
+        dsv41_kernels_use_router_fast(0);
+        printf("router_fast opt-in: %u router launches checked, plan_check %s -> %s\n",
+               checked, why[0] ? why : "ok", !bad && checked > 200 ? "PASS" : "FAIL");
+        ok &= !bad && checked > 200;
+    }
+    /* gu_bn96 opt-in (K_MOE_GU_SH with l->M <= 16 -> block 256, LDS 98304, grid sh*18 + T*6;
+     * l->M > 16 keeps K4 fallback block 128, LDS 12288, grid (T+sh)*18; per-launch l->M in mixed plans). */
+    {
+        const char *why = "";
+        int bad = 0;
+        uint32_t n_bn96 = 0, n_k4 = 0;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        dsv41_kernels_use_gu_sh_k4();
+        dsv41_kernels_use_gu_bn96(1);
+        static const uint32_t ms[] = {1, 5, 6, 12, 16, 17, 42, 96};
+        for (unsigned k = 0; k < sizeof ms / sizeof ms[0] && !bad; ++k) {
+            const uint32_t M = ms[k];
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+            bad |= dsv41_plan_step(&P, M, f) != 0;
+            /* Also test mixed target M > 16 + draft M <= 16 (target M=96, draft B=1 -> M=5) */
+            if (M == 6)  bad |= dsv41_append_draft(&P, 6, 1, 0) != 0;
+            if (M == 96) bad |= dsv41_append_draft_rows(&P, 96, 1, 6) != 0;
+            bad |= dsv41_plan_check(&P, &A, &why) != 0;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                if (l->kernel != K_MOE_GU_SH) continue;
+                const uint32_t sh_t = dsv41_shared_tasks(l->M);
+                const uint32_t p3 = 3u * l->M, u3 = p3 < 128u ? p3 : 128u;
+                const uint32_t t = l->layer >= 40 ? (u3 + (p3 - u3) / 16u) : dsv41_moe_tasks_bound(l->M);
+                if (l->M <= PL_GU_BN96_MAX_M) {
+                    ++n_bn96;
+                    bad |= !dsv41_launch_gu_bn96(l) || l->block != PL_GU_BN96_BLOCK || l->lds != PL_GU_BN96_LDS ||
+                           l->grid_wgs != sh_t * 18u + t * 6u;
+                } else {
+                    ++n_k4;
+                    bad |= dsv41_launch_gu_bn96(l) || l->block != 128u || l->lds != 12288u ||
+                           l->grid_wgs != (t + sh_t) * 18u;
+                }
+            }
+        }
+        if (!bad) {
+            dsv41_plan_step(&P, 6, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED);
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_GU_SH, 0)].block = 128;
+            ok &= expect_reject("gu_bn96 wrong SH block", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_GU_SH, 0)].lds = 12288;
+            ok &= expect_reject("gu_bn96 wrong SH LDS", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_GU_SH, 0)].grid_wgs = 37 * 18;
+            ok &= expect_reject("gu_bn96 wrong SH grid", &A, "MoE grid does not match the task bound");
+            memcpy(&Q, &P, sizeof P);
+            Q.l[find(&Q, K_MOE_DN_SH, 0)].lds = 1024;
+            ok &= expect_reject("dn_sh wrong LDS", &A, "MoE DN SH block or LDS differs from blob");
+        }
+        dsv41_kernels_use_gu_bn96(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        printf("gu_bn96 opt-in: %u bn96 + %u k4-fallback launches checked, plan_check %s -> %s\n",
+               n_bn96, n_k4, why[0] ? why : "ok", !bad && n_bn96 > 200 && n_k4 > 100 ? "PASS" : "FAIL");
+        ok &= !bad && n_bn96 > 200 && n_k4 > 100;
+    }
+    /* gu_mid opt-in: 17 <= l->M <= 96, target and draft layers -> block 256, LDS 49152, grid sh*18 + T*6; the rest unchanged */
+    {
+        const char *why = "";
+        int bad = 0;
+        uint32_t n_mid = 0, n_draft = 0, n_rest = 0;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        dsv41_kernels_use_gu_sh_k4();
+        for (int bn = 0; bn < 2; ++bn) for (uint32_t M = 1; M <= 96 && !bad; ++M) {
+            dsv41_kernels_use_gu_bn96(bn);
+            const uint32_t B = M / 6 < 16 ? M / 6 : 16;        /* draft rows 5 B: up to 80 */
+            for (int on = 0; on < 2; ++on) {
+                dsv41_kernels_use_gu_mid(on);
+                bad |= dsv41_plan_step(on ? &P : &Q, M, f) != 0;
+                if (B) bad |= dsv41_append_draft_rows(on ? &P : &Q, M, B, B > 6 ? 0 : 6) != 0;
+            }
+            bad |= dsv41_plan_check(&P, &A, &why) != 0 || P.n != Q.n;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                Dsv41Launch want = Q.l[i];
+                if (l->kernel == K_MOE_GU_SH && l->M >= 17 && l->M <= 96) {
+                    const uint32_t p3 = 3u * l->M, u3 = p3 < 128u ? p3 : 128u;
+                    const uint32_t t = l->layer >= 40 ? u3 + (p3 - u3) / 16u : dsv41_moe_tasks_bound(l->M);
+                    want.block = 256; want.lds = 49152; want.grid_wgs = 18u * ((l->M + 15u) / 16u) + 6u * t;
+                    ++n_mid; n_draft += l->layer >= 40;
+                    bad |= !dsv41_launch_gu_mid(l);
+                } else { ++n_rest; bad |= dsv41_launch_gu_mid(l); }
+                bad |= memcmp(l, &want, sizeof want) != 0;
+            }
+            if (bad) printf("gu_mid: M=%u bn96=%d differs (%s)\n", M, bn, why);
+        }
+        if (!bad) {
+            dsv41_plan_step(&P, 42, f);
+            memcpy(&Q, &P, sizeof P); Q.l[find(&Q, K_MOE_GU_SH, 0)].block = 128;
+            ok &= expect_reject("gu_mid wrong block", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P); Q.l[find(&Q, K_MOE_GU_SH, 0)].lds = 12288;
+            ok &= expect_reject("gu_mid wrong LDS", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P); Q.l[find(&Q, K_MOE_GU_SH, 0)].grid_wgs -= 6;
+            ok &= expect_reject("gu_mid grid one task short", &A, "MoE grid does not match the task bound");
+        }
+        dsv41_kernels_use_gu_mid(0); dsv41_kernels_use_gu_bn96(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        const int good = !bad && n_mid > 6000 && n_draft > 100 && n_rest > 1000;
+        printf("gu_mid opt-in: %u mid launches (%u draft), %u other launches unchanged, plan_check %s -> %s\n",
+               n_mid, n_draft, n_rest, why[0] ? why : "ok", good ? "PASS" : "FAIL");
+        ok &= good;
+    }
+    /* DSV41_MONO_MOE: at the checked row counts each target layer's router + GU + DN become one launch (80 launches fewer per
+     * step; also the zero launch of moe_out without PL_FUSE_ZERO). Every other launch, M, flag set and the draft layers stay. */
+    {
+        static const uint8_t set[33] = {[1] = 1, [2] = 1, [3] = 1, [4] = 1, [5] = 1, [6] = 1, [7] = 1, [12] = 1, [16] = 1};
+        Dsv41Arena A0, A1;
+        const char *why = "";
+        uint32_t n_mono = 0, n_same = 0, n_draft = 0;
+        int bad = 0;
+        dsv41_kernels_use_moe_mono(0);
+        bad |= dsv41_arena_init(&A0, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        dsv41_kernels_use_moe_mono(1);
+        bad |= dsv41_arena_init(&A1, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        bad |= A0.size[B_MOE_SYNC] != 0 || A1.size[B_MOE_SYNC] != 8192 || A1.total != A0.total + 8192 || (A1.off[B_MOE_SYNC] & 255);
+        bad |= A1.off[B_LAMPORT_ERR] != A1.off[B_MOE_SYNC] + 6400 || A1.size[B_LAMPORT_ERR] != 4;
+        for (int b = 0; b < B_COUNT; ++b) if (b != B_MOE_SYNC && b != B_LAMPORT_ERR) bad |= A0.size[b] != A1.size[b] || A0.off[b] != A1.off[b];
+        if (bad) printf("moe_mono: arena\n");
+        for (uint32_t f = 0; f < 32 && !bad; ++f) for (uint32_t M = 1; M <= PL_MAX_M && !bad; M += M < 33 ? 1 : 9) for (int d = 0; d < 2 && !bad; ++d) {
+            const int on = (f & 12) == 12 && M <= 32 && set[M];
+            if ((f & 12) == 8) continue;                       /* PL_FUSE_SHARED needs PL_FUSE_MOE */
+            int rc[2];
+            for (int s = 0; s < 2; ++s) {
+                dsv41_kernels_use_moe_mono(s);
+                rc[s] = dsv41_plan_step(s ? &P : &Q, M, f);
+                if (d) rc[s] |= dsv41_append_draft_rows(s ? &P : &Q, M, 1, (f & PL_SEED_HEAD) ? 0 : M < 6 ? M : 6);
+            }
+            if (rc[0] != rc[1]) bad = 1;
+            if (rc[0] || rc[1]) continue;
+            bad |= dsv41_plan_check(&P, &A1, &why) != 0 || P.n_allreduce != Q.n_allreduce;
+            const uint32_t less = on ? 40u * ((f & PL_FUSE_ZERO) ? 2u : 3u) : 0u;
+            if (Q.n - P.n != less) { printf("moe_mono: M=%u flags=%u: %u -> %u launches\n", M, f, Q.n, P.n); bad = 1; }
+            uint32_t i = 0, j = 0, here = 0;
+            while (i < P.n && j < Q.n && !bad) {
+                const Dsv41Launch *l = &P.l[i], *o = &Q.l[j];
+                if (l->kernel != K_MOE_MONO) { bad |= memcmp(l, o, sizeof *l) != 0; n_same++; n_draft += l->layer >= 40 && l->layer < 43 && l->kernel == K_ROUTER_M16; ++i; ++j; continue; }
+                const uint32_t k = (f & PL_FUSE_ZERO) ? 3 : 4;
+                bad |= !on || l->layer != here || j + k > Q.n || o->kernel != K_ROUTER_M16 || o[1].kernel != K_MOE_GU_SH || o[k - 1].kernel != K_MOE_DN_SH ||
+                       (k == 4 && o[2].kernel != K_ZERO) || o->layer != here || o[k - 1].layer != here || o[k - 1].lamport_slot != l->lamport_slot || l->M != M ||
+                       l->grid_wgs != 256 || l->block != 256 || l->lds != 32768 || l->cluster > 1;
+                ++here; ++n_mono; ++i; j += k;
+            }
+            bad |= i != P.n || j != Q.n || here != (on ? 40u : 0u);
+            if (bad) printf("moe_mono: M=%u flags=%u draft=%d launch %u differs (%s)\n", M, f, d, i, why);
+        }
+        const uint32_t F = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        printf("moe_mono launches per step (off/on):");
+        for (uint32_t M = 1; M <= 32; ++M) {
+            dsv41_kernels_use_moe_mono(0); bad |= dsv41_plan_step(&Q, M, F) != 0;
+            dsv41_kernels_use_moe_mono(1); bad |= dsv41_plan_step(&P, M, F) != 0;
+            printf(" %u:%u/%u", M, Q.n, P.n);
+            bad |= Q.n - P.n != (set[M] ? 80u : 0u);
+        }
+        printf("\n");
+        if (!bad) {
+#define MONO_MUT(name, edit, msg) do { dsv41_plan_step(&P, 6, F); memcpy(&Q, &P, sizeof P); i = find(&Q, K_MOE_MONO, 7); edit; ok &= expect_reject("moe_mono " name, &A1, msg); } while (0)
+            MONO_MUT("row count not checked", Q.l[i].M = 8, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+            MONO_MUT("draft layer", Q.l[i].layer = 41, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+            MONO_MUT("without the shared flag", Q.flags = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+            MONO_MUT("wrong grid", Q.l[i].grid_wgs = 255, "moe_mono block, LDS, grid or cluster differs from blob");
+            MONO_MUT("wrong LDS", Q.l[i].lds = 0, "moe_mono block, LDS, grid or cluster differs from blob");
+            MONO_MUT("cluster packet", Q.l[i].cluster = 8, "moe_mono block, LDS, grid or cluster differs from blob");
+            MONO_MUT("without its slot", Q.l[i].lamport_slot = 0xFFFF, "moe_mono slot or zero flags");
+            MONO_MUT("slot of another push", Q.l[i].lamport_slot = (uint16_t)((Q.l[i].lamport_slot + 1) % PL_LAMPORT_SLOTS), "moe_mono weights or buffers");
+            MONO_MUT("counters not declared zero", Q.l[i].epi_zero = 0, "moe_mono slot or zero flags");
+            MONO_MUT("error word not declared", Q.l[i].n_wr = 6, "moe_mono weights or buffers");
+            MONO_MUT("weights of another layer", Q.l[i].wl = 3, "moe_mono weights or buffers");
+            MONO_MUT("sync block shared", Q.l[i + 1].wr[Q.l[i + 1].n_wr - 1] = B_MOE_SYNC, "moe_mono sync block used by another kernel");
+            dsv41_plan_step(&P, 6, F); memcpy(&Q, &P, sizeof P);
+            ok &= expect_reject("moe_mono arena of the switch off", &A0, NULL);
+            dsv41_kernels_use_moe_mono(0);
+            ok &= expect_reject("moe_mono plan with the switch off", &A1, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+        }
+        dsv41_kernels_use_moe_mono(0);
+        const int good = !bad && n_mono > 1000 && n_same > 10000 && n_draft > 100;
+        printf("moe_mono opt-in: %u single launches, %u other launches unchanged (%u draft routers), plan_check %s -> %s\n",
+               n_mono, n_same, n_draft, why[0] ? why : "ok", good ? "PASS" : "FAIL");
+        ok &= good;
     }
     ok &= check_blobs(argc, argv);
     printf(ok ? "PLAN_OK\n" : "PLAN_FAIL\n");

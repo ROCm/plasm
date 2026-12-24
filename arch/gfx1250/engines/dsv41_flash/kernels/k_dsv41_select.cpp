@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Stable byte-radix selection for 16-token Plasm pages with an 8192-way tree.
 // Each task consumes a single ordered row. There is no inter-group wait.
@@ -269,6 +270,57 @@ extern "C" GROUP void k_dsv41_select(const Dsv41SelectTask DSV41_GLOBAL *tasks,U
     // Keep exactly the earliest 'need' occurrences of the threshold.
     U keep=greater;
     for(U m=equal; m && seen<need; m&=m-1,seen++) keep|=m&-m;
+#if defined(DSV41_SELECT_PACK) && !defined(DSV41_SELECT_WIDE)
+    // The last scan used totals only. All histogram readers finished
+    // before the final threshold barrier. Rank positions are unique.
+    U at=pos-dst;
+    for(;keep;keep&=keep-1,++at)
+        local.histogram[at>>8][at&255]=base+row+__builtin_ctz(keep);
+    sync_threads();
+    // Each pair covers 512 outputs. Both legal k sizes divide evenly.
+    // Read both source IDs before addressing either physical page.
+    static_assert(THREADS==256);
+    #pragma clang loop unroll(disable)
+    for(U u=0;u<(a.k>>9);u++){
+        U p=dst+tid+512*u;
+        U i=local.histogram[2*u][tid];
+        U j=local.histogram[2*u+1][tid];
+        // The ordered scan yields live indices. Also bound every gather
+        // to this input array if a later scan change violates that rule.
+        i=least(i,base+count-1u);
+        j=least(j,base+count-1u);
+        U x=i,y=j;
+        if(a.flags & DSV41_SELECT_LIFT){
+            x=8*a.ids[i/8]+(i&7);
+            y=8*a.ids[j/8]+(j&7);
+        } else if(a.ids){
+            x=a.ids[i];y=a.ids[j];
+        }
+        if(a.values_out){
+            // Source positions are live. Keep signed zero canonical,
+            // and force the latest block exactly as in get_key().
+            U left=a.scores[i],right=a.scores[j];
+            left=(left<<1)?left:0u;
+            right=(right<<1)?right:0u;
+            if(i==pinned) left=0x7f800000u;
+            if(j==pinned) right=0x7f800000u;
+            a.values_out[p]=left;
+            a.values_out[p+256]=right;
+        }
+        if(a.ids_out){
+            a.ids_out[p]=x;
+            a.ids_out[p+256]=y;
+        }
+        if(a.mapped_out){
+            U shift=(a.flags & DSV41_SELECT_PHYSICAL)?
+                ((a.flags & DSV41_SELECT_RATIO2)?3u:4u):1u;
+            U left=a.pids[x>>shift],right=a.pids[y>>shift];
+            U low=(1u<<shift)-1;
+            a.mapped_out[p]=(left<<shift)+(x&low);
+            a.mapped_out[p+256]=(right<<shift)+(y&low);
+        }
+    }
+#else
     // Re-read winning words only. This avoids a variable register index
     // on the private keys array and keeps scratch use at zero.
     for(;keep;keep&=keep-1){
@@ -276,4 +328,5 @@ extern "C" GROUP void k_dsv41_select(const Dsv41SelectTask DSV41_GLOBAL *tasks,U
         U key=a.values_out?get_key(a,index):0;
         emit(a,pos++,index,key,true);
     }
+#endif
 }

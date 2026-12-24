@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* Append immediately after the target top exchange. Reuse the target's
  * temporaries with an arena sized for max(target rows, 5*batch). Allocate
  * the SWA pools for layers 40-42, the top inboxes and the input metadata
@@ -19,12 +22,12 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
         p->l[p->n-1].kernel!=K_TOP_EXCHANGE || p->l[p->n-1].M!=M ||
         p->l[p->n-1].n_wr!=3 || p->l[p->n-1].wr[0]!=B_TOP_IDS) return -1;
     if (p->flags & PL_MID_PREFILL) {
-        /* The layer-39 tap and DUAL_QKV complete the final persistent
+        /* The layer-39 tap and DUAL_QKV (or WQB_IN) complete the final persistent
          * writes. Remove its attention output and FFN, final collapse,
          * head and exchange. The two skipped pushes have no live readers. */
         if (!seed_only || p->n_allreduce<2) return -1;
         uint32_t keep=p->n, pushes=0;
-        while (keep && !(p->l[keep-1].layer==39 && p->l[keep-1].kernel==K_DUAL_QKV)) {
+        while (keep && !(p->l[keep-1].layer==39 && (p->l[keep-1].kernel==K_DUAL_QKV || p->l[keep-1].kernel==K_WQB_IN))) {
             --keep;
             pushes+=is_pusher(&p->l[keep]);
         }

@@ -1,8 +1,12 @@
 #!/bin/sh
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Build the hc blobs (hc_build/): seam, ar_push, router (M <= 96), router_m16 and router_big (M <= 4096,
 # prefill; not in the default set until its GPU check passes). CPU only.
-# Usage: hc_src/build.sh [seam|seam_tg1|seam_tg2|seam_push|seam_tg1_push|seam_tg2_push|seam_tg8_push|
-#        seam_tg16_push|push|router|router_m16|router_big|router_v3 ...]
+# Usage: hc_src/build.sh [seam|seam_tg1|seam_tg2|seam_push|seam_tg1_push|seam_tg1_v2_push|seam_tg2_push|seam_tg8_push|
+#        seam_tg4c_push|seam_tg8w_push|seam_tg16w_push|
+#        seam_tg16_push|push|router|router_m16|router_big|router_v3|router_v3_kt64|router_v3_kt128|router_fast_private ...]
 #        (default: seam push router router_m16)
 set -e
 # quiet: run a command, print only its last line; on failure print all of it and stop (a "| tail -1"
@@ -32,8 +36,19 @@ for t in $targets; do
     # TG 1: one 10-workgroup hardware cluster per token (needs the cluster dispatch packet)
     seam_tg1_push)  one hc_seam_tg1_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
                         "-DHC_TG=1 -DHC_PUSH=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_FN_DEPTH=6" _tg1_push ;;
+    # TG 1, second flow (HC_C1 in dsv41_hc_seam.cpp, all switches). Same arguments and output bytes as seam_tg1_push
+    seam_tg1_v2_push) one hc_seam_tg1_v2_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
+                        "-DHC_TG=1 -DHC_PUSH=1 -DHC_P3PAR=1 -DHC_CLUSTER=1 -DHC_FN_DEPTH=6 -DHC_C1=63" _tg1_v2_push ;;
     seam_tg2_push)  one hc_seam_tg2_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt "-DHC_TG=2 -DHC_PUSH=1" _tg2_push ;;
     # 8- and 16-token groups (M > 64): WMMA mixes, split phase 4, wide phase 1, half-wave phase 3
+    # the ordinary seams of the tg8 / tg16 ranges, code inside the launch prefetch (DSV41_SEAM_WIDE=1)
+    seam_tg8w_push) one hc_seam_tg8w_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
+                        "-DHC_TG=8 -DHC_PUSH=1 -DHC_BIG=1 -DHC_SPLIT4=1 -DHC_MXALIAS=1 -DHC_P1WIDE=1 -DHC_RELAXF=1 -DHC_P3PAR=1 -DHC_WIDE=1 -DHC_WIDEPRE=1" _tg8w_push ;;
+    seam_tg16w_push) one hc_seam_tg16w_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
+                        "-DHC_TG=16 -DHC_PUSH=1 -DHC_BIG=1 -DHC_SPLIT4=1 -DHC_MXALIAS=1 -DHC_P1WIDE=1 -DHC_RELAXF=1 -DHC_P3PAR=1 -DHC_WIDE=1" _tg16w_push ;;
+    # 64 < M <= 96, DSV41_SEAM_TG4C=1 (HC_C4 in dsv41_hc_seam.cpp); cluster dispatch as for TG 1
+    seam_tg4c_push) one hc_seam_tg4c_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
+                        "-DHC_TG=4 -DHC_PUSH=1 -DHC_BIG=1 -DHC_P1WIDE=1 -DHC_P3PAR=1 -DHC_C4=1" _tg4c_push ;;
     seam_tg8_push)  one hc_seam_tg8_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
                         "-DHC_TG=8 -DHC_PUSH=1 -DHC_BIG=1 -DHC_SPLIT4=1 -DHC_MXALIAS=1 -DHC_P1WIDE=1 -DHC_RELAXF=1 -DHC_P3PAR=1" _tg8_push ;;
     seam_tg16_push) one hc_seam_tg16_push dsv41_hc_seam.cpp dsv41_hc_seam header.txt \
@@ -43,7 +58,15 @@ for t in $targets; do
     router_m16) one router_m16 dsv41_router.cpp dsv41_router header_router_m16.txt "-DRT_MAX_M=16" _m16 ;;
     router_big) one router_big dsv41_router.cpp dsv41_router_big header_router.txt "" "" ;;
     # unified 32-row-tile router for M > 96
-    router_v3)  one router_v3 dsv41_router_v3.cpp dsv41_router_v3 header_router_v3.txt "-Ihc_src" "" ;;
+    router_v3_kt64|router_v3_kt128)
+        kt=${t#router_v3_kt}
+        one "$t" dsv41_router_bf16_tdm.cpp dsv41_router_v3 header_bf16_tdm.txt \
+            "-DRT_BARRIER=1 -DRT_KT=$kt -DRT_DEPTH=2 -DRT_TAIL_COUNTS=1" "_kt$kt" ;;
+    router_v3)       one router_v3 dsv41_router_v3.cpp dsv41_router_v3 header_router_v3.txt "-Ihc_src" "" ;;
+    # fast 16x16 per-WG 8-wave in-WG split-K BF16 router for M <= 96 and M <= 16
+    router_fast_private) one router_fast_private dsv41_router_fast.cpp dsv41_router_fast header_router_fast_private.txt "-Ihc_src -DRT_MAX_M=96 -DRT_PRIVATE_TDM=1" _private ;;
+    router_fast)     one router_fast dsv41_router_fast.cpp dsv41_router_fast header_router_fast.txt "-Ihc_src -DRT_MAX_M=96" "" ;;
+    router_fast_m16) one router_fast_m16 dsv41_router_fast.cpp dsv41_router_fast header_router_fast_m16.txt "-Ihc_src -DRT_MAX_M=16" _m16 ;;
     *) echo "unknown target $t"; exit 1 ;;
     esac
 done

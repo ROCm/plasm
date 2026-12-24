@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # DSv4.1 step planner (E3) and kernarg builders (E3-K): CPU checks only.
 # With index3 (combined.patch): DSpark draft bind, index plan and compression tables from tree.
 CC ?= cc
@@ -11,12 +14,12 @@ MOE_INC = ../../kernels
 E24B_INC = ../../e24b
 FLASH_DIR = ../..
 FREE = -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC)
-KARGS_DEPS = $(MOE_INC)/dsv41_moe_abi.h dsv41_kargs.h dsv41_kargs_abi.h dsv41_step_plan.h ../gemm_src/dsv41_gemm_epi.h \
+KARGS_DEPS = $(MOE_INC)/dsv41_moe_abi.h dsv41_kargs.h dsv41_kargs_abi.h dsv41_step_plan.h ../gemm_src/dsv41_gemm_epi.h ../gemm_src/dsv41_moe_mono_abi.h \
              ../../hc/hc_src/dsv41_hc_seam.h ../../hc/hc_src/dsv41_router.h $(E24A_INC)/dsv41_e24a_abi.h \
-             dsv41_index_step.h index_glue.inc draft_glue.inc append.inc
+             dsv41_index_step.h dsv41_ws_n32k4.h index_glue.inc draft_glue.inc append.inc
 FLASH_OBJS = draft_bind.o index.o index_plan.o compression.o
 
-test: test_plan test_kargs index_test index_validate index_resume_test test_index_tiles test_index_tiles_san
+test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_gemm_tdm5_san test_gemm_c512 test_gemm_c512_san index_test index_validate index_resume_test test_index_tiles test_index_tiles_san
 	./test_index_tiles
 	./test_index_tiles_san
 	./test_plan $(BLOBS)
@@ -25,9 +28,41 @@ test: test_plan test_kargs index_test index_validate index_resume_test test_inde
 	DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 DSV41_SEAM_TG16=1 ./test_kargs
+	DSV41_SEAM_TG1=1 DSV41_SEAM_TG8=1 DSV41_SEAM_TG4C=1 ./test_kargs
+	DSV41_SEAM_TG1=1 DSV41_SEAM_TG8=1 DSV41_SEAM_TG16=1 DSV41_SEAM_WIDE=1 ./test_kargs
+	DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
+	DSV41_SEAM_TG1_V2=1 DSV41_SEAM_TG1_MAX=96 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_KV4=1 ./test_kargs
+	DSV41_WQB_IN=1 ./test_kargs
+	DSV41_WQB_IN=1 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 ./test_kargs
+	DSV41_WQB_IN=1 DSV41_GEMM_C8=2 ./test_kargs
+	DSV41_WQB_IN=1 DSV41_GEMM_C8=3 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
+	DSV41_MONO_MOE=1 ./test_kargs
+	DSV41_MONO_MOE=1 DSV41_WQB_IN=1 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 ./test_kargs
+	DSV41_GEMM_C8=1 ./test_kargs
+	DSV41_GEMM_C8=2 ./test_kargs
+	DSV41_GEMM_C8=3 DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
+	DSV41_GEMM_MID_MIN=64 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 TEST_WQKV_MIN=32 ./test_kargs
+	DSV41_GEMM_MID_MIN=80 TEST_WQKV_MIN=40 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 TEST_M32=0 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 TEST_K4=0 ./test_kargs
+	TEST_WOA_KS1=1 ./test_kargs
+	TEST_K4_WIDE=384 ./test_kargs
+	TEST_K4_WIDE=200 TEST_K4=5 ./test_kargs
+	TEST_K4_WIDE=384 TEST_K4=31 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 TEST_K4=31 ./test_kargs
+	./test_gemm_tdm
+	./test_gemm_tdm_san
+	./test_gemm_tdm5
+	./test_gemm_tdm5_san
+	./test_gemm_c512
+	./test_gemm_c512_san
 	./index_test
 	./index_validate
+	DSV41_WQB_IN=1 ./index_test
+	DSV41_WQB_IN=1 ./index_validate
 	./index_resume_test
 
 # index3 suites (index_test asserts grid 0 for unbuilt launches)
@@ -39,7 +74,7 @@ index_resume_test: index_resume_test.c index_test.c plan_all.o $(E24A_INC)/dsv41
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ index_resume_test.c plan_all.o $(E24A_INC)/dsv41_e24a_host.c -lm
 
 # the planner and the builders are freestanding: no libc symbols allowed
-plan.o: dsv41_step_plan.c dsv41_step_plan.h
+plan.o: dsv41_step_plan.c dsv41_step_plan.h dsv41_ws_n32k4.h
 	$(CC) $(FREE) -c -o $@ $<
 	sh nm_clean.sh $@
 
@@ -71,5 +106,26 @@ test_plan: test_plan.c plan_all.o
 
 test_kargs: test_kargs.c plan_all.o
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ $^
+
+test_gemm_tdm: test_gemm_tdm.c dsv41_ws_n32k4.h plan_all.o
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ test_gemm_tdm.c plan_all.o
+
+test_gemm_tdm_san: test_gemm_tdm.c dsv41_step_plan.c dsv41_kargs.c $(KARGS_DEPS) $(FLASH_OBJS)
+	$(CC) -O1 -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) \
+	    -o $@ test_gemm_tdm.c dsv41_step_plan.c dsv41_kargs.c $(FLASH_OBJS)
+
+test_gemm_tdm5: test_gemm_tdm5.c plan_all.o
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ test_gemm_tdm5.c plan_all.o
+
+test_gemm_tdm5_san: test_gemm_tdm5.c dsv41_step_plan.c dsv41_kargs.c $(KARGS_DEPS) $(FLASH_OBJS)
+	$(CC) -O1 -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) \
+	    -o $@ test_gemm_tdm5.c dsv41_step_plan.c dsv41_kargs.c $(FLASH_OBJS)
+
+test_gemm_c512: test_gemm_c512.c plan_all.o
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ test_gemm_c512.c plan_all.o
+
+test_gemm_c512_san: test_gemm_c512.c dsv41_step_plan.c dsv41_kargs.c $(KARGS_DEPS) $(FLASH_OBJS)
+	$(CC) -O1 -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) \
+	    -o $@ test_gemm_c512.c dsv41_step_plan.c dsv41_kargs.c $(FLASH_OBJS)
 
 .PHONY: test

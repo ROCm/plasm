@@ -4,7 +4,7 @@
  * (kvmem) -> serving core (scheduler, radix, text) -> HTTP SSE front (openai_proxy.py backend protocol).
  *
  *   dsv41_server --model DIR [--port N] [--max-reqs N] [--ctx N] [--pages N] [--flags N]
- *                [--blobs DIR[:DIR...]] [--lut FILE] [--synthetic-405] [--seed N] [--steps N]
+ *                [--blobs DIR[:DIR...]] [--lut FILE] [--synthetic-al N.NN] [--seed N] [--steps N]
  *
  * Real build (kfd_mgpu): GPU window only. Dry build (-DSV_DRY, fake kfd): the loader verifies the shard
  * headers and assigns every weight a lazily mapped (MAP_NORESERVE) address; nothing runs on a device.
@@ -27,6 +27,7 @@
 #include "dsv41_offload.h"
 #include "dsv41_restore_fit.h"
 #include "dsv41_model_loader.h"
+#include "dsv41_ws_n32k4.h"
 #include "dsv41_index_plan.h"
 #include "dsv41_serve.h"
 #ifdef SV_DRY
@@ -206,7 +207,7 @@ int main(int argc, char **argv) {
     const char *conf_log_path = NULL;
     double conf_fixed = 380.0, conf_expert = 10.83;   /* c16 weight-read model */
     const char *seg_blob = "../offload/k_dsv41_seg_copy.bin";
-    int synth = 0;
+    uint32_t synth = 0;                       /* synthetic acceptance length in hundredths */
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 #define ARG(name) (!strcmp(a, name) && v && ++i)
@@ -259,9 +260,16 @@ int main(int argc, char **argv) {
         else if (ARG("--lut")) lut_path = v;
         else if (ARG("--seed")) seed = strtoull(v, NULL, 0);
         else if (ARG("--steps")) max_steps = strtoull(v, NULL, 0);
-        else if (!strcmp(a, "--synthetic-405")) synth = 1;
+        else if (!strcmp(a, "--synthetic-405")) synth = 405;   /* same as --synthetic-al 4.05 */
+        else if (ARG("--synthetic-al")) {                      /* exactly N.NN, 1.00 to 6.00 */
+            if (strlen(v) != 4 || v[0] < '1' || v[0] > '6' || v[1] != '.' || v[2] < '0' || v[2] > '9' || v[3] < '0' || v[3] > '9' ||
+                (synth = (uint32_t)(v[0] - '0') * 100 + (uint32_t)(v[2] - '0') * 10 + (uint32_t)(v[3] - '0')) > 600) {
+                fprintf(stderr, "server: --synthetic-al must be N.NN from 1.00 to 6.00\n");
+                return 2;
+            }
+        }
         else { fprintf(stderr, "usage: %s --model DIR [--port N] [--max-reqs N] [--ctx N] [--pages N] [--swa-pages N] [--host-pages N] [--host-swa-pages N] [--host-threads 0|1] [--par-enqueue 0|1] [--readback 0|1] [--big-prefill ROWS] [--big-prefill-mixed ROWS] [--plain-decode 0|1] [--conf-sched 0|1] [--conf-lone 0|1] [--conf-model FIXED_US,EXPERT_US] [--conf-temps T1,..,T5] [--conf-log FILE] [--seg-blob F] [--flags N] "
-                               "[--blobs D:D] [--lut FILE] [--synthetic-405] [--seed N] [--steps N]\n", argv[0]); return 2; }
+                               "[--blobs D:D] [--lut FILE] [--synthetic-al N.NN] [--seed N] [--steps N]\n", argv[0]); return 2; }
 #undef ARG
     }
     /* ctx + 64 RoPE / index positions (verify width, noise) stay within the 2^20 index limit */
@@ -273,8 +281,39 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: --max-running exceeds --max-reqs\n");
         return 2;
     }
-    if (sched_batch_prefill && (!sched_max_run || sched_max_run > 16)) {
-        fprintf(stderr, "server: batch or burst prefill needs --max-running 1..16 for one verify group\n");
+    /* DSV41_WIDE_DECODE=runs: verify steps of up to that many requests (17..DSV41_DRAFT_MAX, phase-2 build).
+     * Unset, 0 or 16: steps of <= 16 requests and <= 96 rows. */
+    uint32_t wide = 16;
+    const char *wide_env = getenv("DSV41_WIDE_DECODE");
+    if (wide_env && *wide_env && strcmp(wide_env, "0")) {
+        char *end;
+        const unsigned long v = strtoul(wide_env, &end, 10);
+        if (*end || v < 16 || v > DSV41_DRAFT_MAX || dsv41_serve_wide_decode((uint32_t)v)) {
+            fprintf(stderr, "server: DSV41_WIDE_DECODE must be 0 or 16..%u in this build\n", (unsigned)DSV41_DRAFT_MAX);
+            return 2;
+        }
+        wide = (uint32_t)v;
+        if (wide > 16 && (!big || plain)) {
+            fprintf(stderr, "server: DSV41_WIDE_DECODE above 16 needs --big-prefill and DSpark decode\n");
+            return 2;
+        }
+        const uint32_t full = SV_DRAFT_B * wide < DSV41_DRAFT_VERIFY_M ? SV_DRAFT_B * wide : DSV41_DRAFT_VERIFY_M;
+        if (wide > 16 && big < full) {
+            fprintf(stderr, "server: DSV41_WIDE_DECODE=%u needs --big-prefill >= %u (%u rows per request); %u rows hold %u requests\n",
+                    wide, full, SV_DRAFT_B, big, big / SV_DRAFT_B);
+            return 2;
+        }
+        if (wide > 16) fprintf(stderr, "server: verify steps of up to %u requests\n", wide);
+        if (wide > 16 && !sched_batch_prefill) {   /* decode goes first: what full-width decoders leave for prefill */
+            const uint32_t act = sched_max_run && sched_max_run < max_reqs ? sched_max_run : max_reqs, d = SV_DRAFT_B * (act < wide ? act : wide),
+                           dec = d < full ? d : full, tot = big_mixed && big_mixed < big ? big_mixed : big, left = tot > dec ? tot - dec : 0;
+            if (left < big / 4)
+                fprintf(stderr, "server: warning: without --batch-prefill, %u decoding requests leave %u of %u rows per iteration for prefill\n",
+                        act < wide ? act : wide, left, tot);
+        }
+    }
+    if (sched_batch_prefill && (!sched_max_run || sched_max_run > wide)) {
+        fprintf(stderr, "server: batch or burst prefill needs --max-running 1..%u for one verify group\n", wide);
         return 2;
     }
     if (sched_batch_prefill == 2)
@@ -326,10 +365,12 @@ int main(int argc, char **argv) {
     /* on / off switches: unset, empty or 0 is off, 1 is on; anything else would be off without a word */
     static const char *const sw01[] = {
         "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
-        "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG",
+        "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
+        "DSV41_ROUTER_BF16_TDM", "DSV41_ROUTER_FAST_PRIVATE",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
+        "DSV41_SEAM_TG4C", "DSV41_SEAM_WIDE",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
-        "DSV41_PAR_WIRE",
+        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID", "DSV41_WQB_IN",
     };
     for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
         const char *v = getenv(sw01[i]);
@@ -337,13 +378,17 @@ int main(int argc, char **argv) {
     }
     const char *rr_env = getenv("DSV41_DECODE_RR");
     if (rr_env && *rr_env && strcmp(rr_env, "0") && strcmp(rr_env, "1") && strcmp(rr_env, "2")) { fprintf(stderr, "server: DSV41_DECODE_RR=%s: want 0, 1 or 2\n", rr_env); return 2; }
+    const char *sw = getenv("DSV41_SEAM_WIDE");
+    const int seam_wide = sw && !strcmp(sw, "1");
     /* limits and masks of a switch that is off: legal (an A/B run turns the switch alone), but say so */
     static const char *const sub_of[][2] = {
         {"DSV41_GEMM_M32X64_MASK", "DSV41_GEMM_M32X64"}, {"DSV41_GEMM_K4_MASK", "DSV41_GEMM_K4"},
         {"DSV41_SEAM_TG8_MIN", "DSV41_SEAM_TG8"}, {"DSV41_SEAM_TG8_MAX", "DSV41_SEAM_TG8"},
+        {"DSV41_MOE_DN_DEEP_MAX", "DSV41_MOE_DN_DEEP"},
     };
     for (size_t i = 0; i < sizeof sub_of / sizeof *sub_of; ++i) {
         const char *v = getenv(sub_of[i][0]), *on = getenv(sub_of[i][1]);
+        if (seam_wide && !strcmp(sub_of[i][1], "DSV41_SEAM_TG8")) continue;
         if (v && *v && !(on && *on && strcmp(on, "0"))) fprintf(stderr, "server: %s has no effect without %s\n", sub_of[i][0], sub_of[i][1]);
     }
     const char *gu_k4 = getenv("DSV41_MOE_GU_SH_K4");   /* opt-in: 4-wave shared GU blob (A/B) */
@@ -387,7 +432,7 @@ int main(int argc, char **argv) {
             mask = (int)v;
         }
         dsv41_kernels_use_gemm_m32_mask(mask);
-        fprintf(stderr, "server: fused-epi GEMM M in 65..%u (mask=%d) runs k_dsv41_gemm_mxfp8_m32x64.bin (32x64, block %u, LDS %u, ks=1)\n",
+        fprintf(stderr, "server: fused-epi GEMM M in 65..%u by default (mask=%d) runs k_dsv41_gemm_mxfp8_m32x64.bin (32x64, block %u, LDS %u, ks=1)\n",
                 (unsigned)PL_MAX_M, mask, PL_GEMM_M32_BLOCK, PL_GEMM_M32_LDS);
     }
     const char *k4_env = getenv("DSV41_GEMM_K4");
@@ -398,12 +443,47 @@ int main(int argc, char **argv) {
         if (k4_mask_env && *k4_mask_env) {
             char *end;
             unsigned long v = strtoul(k4_mask_env, &end, 0);
-            if (*end || v == 0 || v > 15) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..15)\n"); return 2; }
+            if (*end || v == 0 || v > 31) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..31)\n"); return 2; }
             mask = (int)v;
         }
         dsv41_kernels_use_gemm_k4_mask(mask);
-        fprintf(stderr, "server: GEMM M in 65..%u (mask=%d) runs k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32, block %u, LDS %u, ks=1)\n",
+        fprintf(stderr, "server: GEMM M in 65..%u by default (mask=%d) runs k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32, block %u, LDS %u, ks=1)\n",
                 (unsigned)PL_MAX_M, mask, PL_GEMM_K4_BLOCK, PL_GEMM_K4_LDS);
+    }
+    const char *k4_wide_env = getenv("DSV41_GEMM_K4_WIDE");
+    if (k4_wide_env && *k4_wide_env && strcmp(k4_wide_env, "0")) {
+        char *end;
+        const unsigned long v = strtoul(k4_wide_env, &end, 10);
+        if (*end || v <= PL_MAX_M || v > PL_GEMM_K4_WIDE_LIMIT) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_WIDE, need %u < rows <= %u\n", (unsigned)PL_MAX_M, PL_GEMM_K4_WIDE_LIMIT); return 2; }
+        if (!(k4_env && !strcmp(k4_env, "1"))) { fprintf(stderr, "server: DSV41_GEMM_K4_WIDE requires DSV41_GEMM_K4=1\n"); return 2; }
+        dsv41_kernels_set_gemm_k4_wide((uint32_t)v);
+        fprintf(stderr, "server: the K4 GEMM build also runs big steps of %u < M <= %lu (wo_b up to %u)\n", (unsigned)PL_MAX_M, v, PL_GEMM_K4_WIDE_WO_B);
+    }
+    const char *ks1_env = getenv("DSV41_GEMM_WOA_KS1");
+    if (ks1_env && !strcmp(ks1_env, "1")) {
+        if (!big2d_on) { fprintf(stderr, "server: DSV41_GEMM_WOA_KS1=1 requires DSV41_GEMM_BIG2D=1\n"); return 2; }
+        dsv41_kernels_use_woa_ks1(1);
+        fprintf(stderr, "server: big2d WO_A runs without a K split for M > %u\n", PL_WOA_KS1_MIN_M);
+    }
+    const char *mid_env = getenv("DSV41_GEMM_MID_MIN");
+    if (mid_env && *mid_env) {
+        char *end;
+        const unsigned long v = strtoul(mid_env, &end, 10);
+        if (strspn(mid_env, "0123456789") != strlen(mid_env) || *end || v < 32 || v >= PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_GEMM_MID_MIN, need 32 <= min < %u\n", (unsigned)PL_MAX_M); return 2; }
+        if (!(m32_env && !strcmp(m32_env, "1")) && !(k4_env && !strcmp(k4_env, "1"))) {
+            fprintf(stderr, "server: DSV41_GEMM_MID_MIN requires DSV41_GEMM_M32X64=1 or DSV41_GEMM_K4=1\n"); return 2;
+        }
+        dsv41_kernels_set_gemm_mid_min((uint32_t)v);
+        fprintf(stderr, "server: the M32X64 / K4 GEMM builds run for %lu < M <= %u (wqkv_a: never below its own limit)\n", v, (unsigned)PL_MAX_M);
+    }
+    const char *mid_a_env = getenv("DSV41_GEMM_MID_MIN_WQKV_A");
+    if (mid_a_env && *mid_a_env) {
+        char *end;
+        const unsigned long v = strtoul(mid_a_env, &end, 10);
+        if (strspn(mid_a_env, "0123456789") != strlen(mid_a_env) || *end || v < 32 || v >= PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_GEMM_MID_MIN_WQKV_A, need 32 <= min < %u\n", (unsigned)PL_MAX_M); return 2; }
+        if (!(k4_env && !strcmp(k4_env, "1"))) { fprintf(stderr, "server: DSV41_GEMM_MID_MIN_WQKV_A requires DSV41_GEMM_K4=1\n"); return 2; }
+        dsv41_kernels_set_gemm_mid_min_wqkv_a((uint32_t)v);
+        fprintf(stderr, "server: additional WQKV_A K4 minimum %lu (requires mask bit 2 and M above both limits)\n", v);
     }
     const char *m16_env = getenv("DSV41_GEMM_M16_INREG");
     if (m16_env && !strcmp(m16_env, "1")) {
@@ -421,11 +501,212 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gemm_k8_mask((int)v);
         fprintf(stderr, "server: GEMM M <= 16 mask %lu runs the 8-wave in-LDS split-K blobs (m16x32_k8 / m16x16_k8)\n", v);
     }
+    const char *tdm_env = getenv("DSV41_GEMM_TDM");   /* one mask: loads the n32k4 weight scales and selects the kernels */
+    if (tdm_env && *tdm_env && strcmp(tdm_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(tdm_env, &end, 10);
+        if (strspn(tdm_env, "0123456789") != strlen(tdm_env) || *end || v == 0 || v > WS_N32K4_MASK) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_TDM (want 2 = WQ_B, 8 = WO_B or 10 = both)\n"); return 2;
+        }
+        if (v & ~(unsigned long)PL_TDM_BUILT) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM=%lu: no kernel for mask bits %lu in this build (want 2 = WQ_B, 8 = WO_B or 10 = both)\n", v, v & ~(unsigned long)PL_TDM_BUILT);
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_TDM requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if (!(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_GEMM_TDM=%lu needs PL_FUSE_EPI (%u) in --flags\n", v, (unsigned)PL_FUSE_EPI); return 2; }
+        if (dsv41_kernels_use_gemm_tdm_mask((int)v)) {
+            const char *tw = "a selected weight has no table row";
+            (void)dsv41_gemm_tdm_check(dsv41_gemm_tdm, &tw);
+            fprintf(stderr, "server: DSV41_GEMM_TDM=%lu: %s\n", v, tw); return 2;
+        }
+        for (int i = 0; i < PL_TDM_ROWS; ++i) {
+            const Dsv41GemmTdm *t = &dsv41_gemm_tdm[i];
+            if (dsv41_kernels[K_GEMM_TDM0 + i].blob)
+                fprintf(stderr, "server: GEMM weight %d, %u <= M <= %u runs %s (%ux%u, block %u, cluster %u, LDS %u, n32k4 scales)\n",
+                        t->wt, t->min_m, t->max_m, t->blob, t->m_tile, t->n_tile, t->block, t->cluster > 1 ? t->cluster : 1u, t->lds);
+        }
+    }
+    const char *tdm5_env = getenv("DSV41_GEMM_TDM5"); /* mask: 1 WO_A, 2 WQKV_A, 3 both; M 17..96, native compact ws */
+    if (tdm5_env && *tdm5_env && strcmp(tdm5_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(tdm5_env, &end, 10);
+        if (strspn(tdm5_env, "0123456789") != strlen(tdm5_env) || *end || v == 0 || v > PL_GEMM_TDM5_MASK) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_TDM5 (want 0 or mask 1..%u: 1=WO_A, 2=WQKV_A, 3=both)\n",
+                    (unsigned)PL_GEMM_TDM5_MASK);
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_TDM5 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if ((v & 1u) && !(flags & PL_FUSE_EPI)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5 bit 0 (WO_A) requires PL_FUSE_EPI (%u) in --flags\n",
+                    (unsigned)PL_FUSE_EPI);
+            return 2;
+        }
+        const int tdm_mask = dsv41_gemm_tdm_mask();
+        if ((v & 1u) && (tdm_mask & 4)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5=%lu conflicts with DSV41_GEMM_TDM=%d on WO_A (DSV41_GEMM_TDM bit 2)\n",
+                    v, tdm_mask);
+            return 2;
+        }
+        if ((v & 2u) && (tdm_mask & 1)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5=%lu conflicts with DSV41_GEMM_TDM=%d on WQKV_A (DSV41_GEMM_TDM bit 0)\n",
+                    v, tdm_mask);
+            return 2;
+        }
+        if (dsv41_kernels_use_gemm_tdm5_mask((int)v)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5=%lu rejected by planner\n", v);
+            return 2;
+        }
+        fprintf(stderr, "server: GEMM %s%s%s, %u <= M <= %u runs k_dsv41_gemm_mxfp8_m32x32_tdm5.bin "
+                        "(32x32, block %u, LDS %u, ks=1, native compact ws)\n",
+                (v & 1u) ? "WO_A" : "", (v == 3u) ? "+" : "", (v & 2u) ? "WQKV_A" : "",
+                (unsigned)PL_GEMM_TDM5_MIN_M, (unsigned)PL_GEMM_TDM5_MAX_M,
+                PL_GEMM_TDM5_BLOCK, PL_GEMM_TDM5_LDS);
+    }
+    const char *c8_env = getenv("DSV41_GEMM_C8");
+    if (c8_env && *c8_env && strcmp(c8_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(c8_env, &end, 10);
+        if (strspn(c8_env, "0123456789") != strlen(c8_env) || *end || v == 0 || v > 3) { fprintf(stderr, "server: invalid DSV41_GEMM_C8 (want 0 or mask 1..3)\n"); return 2; }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_C8 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if ((v & 1) && !(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_GEMM_C8 bit 0 (WO_A) requires fused epilogues (--flags with %u)\n", PL_FUSE_EPI); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_GEMM_C8 conflicts with DSV41_PAIR_OVERLAP\n"); return 2;
+        }
+        dsv41_kernels_use_gemm_c8_mask((int)v);
+        fprintf(stderr, "server: GEMM M 2..16 mask %lu (1 WO_A, 2 WQKV_A) runs k_dsv41_gemm_mxfp8_c8.bin (8-workgroup clusters)\n", v);
+    }
+    const char *c512_env = getenv("DSV41_GEMM_C512");
+    if (c512_env && *c512_env && strcmp(c512_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(c512_env, &end, 10);
+        if (strspn(c512_env, "0123456789") != strlen(c512_env) || *end || v == 0 || v > PL_GEMM_C512_MASK) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_C512 (want 0 or mask 1..%u: 1=WO_A, 2=WQKV_A, 4=SH_GU, 8=WQ_B<=512, 16=WO_B, 32=SH_GU_MID, 64=WO_B_MID)\n",
+                    (unsigned)PL_GEMM_C512_MASK);
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_C512 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if ((v & PL_GEMM_C512_EPI_BITS) && !(flags & PL_FUSE_EPI)) {
+            fprintf(stderr, "server: DSV41_GEMM_C512 bits 1/8/16/64 (WO_A/WQ_B/WO_B) require PL_FUSE_EPI (%u) in --flags\n",
+                    (unsigned)PL_FUSE_EPI);
+            return 2;
+        }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_GEMM_C512 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        if (dsv41_kernels_use_gemm_c512_mask((int)v) != 0) {
+            fprintf(stderr, "server: DSV41_GEMM_C512=%lu rejected by planner\n", v);
+            return 2;
+        }
+        fprintf(stderr, "server: GEMM c512 mask %lu runs k_dsv41_gemm_mxfp8_c512_*.bin (cluster TDM, ks=1, native compact ws)\n", v);
+    }
+    const char *eng_bm_env = getenv("DSV41_ENGRAM_BIGM");
+    if (eng_bm_env && *eng_bm_env && strcmp(eng_bm_env, "0")) {
+        if (strcmp(eng_bm_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_ENGRAM_BIGM (want 0 or 1)\n");
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_ENGRAM_BIGM requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_ENGRAM_BIGM conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_engram_bigm(1);
+        fprintf(stderr, "server: Engram W_ENG_WKV M %u..%u runs k_dsv41_gemm_mxfp8_bigm_m{128,256}n416f.bin (cluster TDM LDS)\n",
+                (unsigned)PL_ENG_BIGM_MIN_M, (unsigned)PL_ENG_BIGM_MAX_M);
+    }
+    const char *wob160_env = getenv("DSV41_GEMM_WOB_128X160");
+    if (wob160_env && strcmp(wob160_env, "0")) {
+        if (strcmp(wob160_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_WOB_128X160 (want 0 or 1)\n");
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_WOB_128X160 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if (!(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_GEMM_WOB_128X160 requires PL_FUSE_EPI\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_GEMM_WOB_128X160 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_wob_128x160(1);
+        fprintf(stderr, "server: W_WO_B M %u..%u runs k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (256 WGs, cl=8, PUSH)\n",
+                (unsigned)PL_WOB_128X160_MIN_M, (unsigned)PL_WOB_128X160_MAX_M);
+    }
+    const char *wqb_env = getenv("DSV41_WQB_IN");
+    if (wqb_env && !strcmp(wqb_env, "1")) {
+        if ((dsv41_gemm_k8_mask() & 12) != 12) { fprintf(stderr, "server: DSV41_WQB_IN=1 requires DSV41_GEMM_K8 with bits 4 (WQ_B) and 8 (WQKV_A)\n"); return 2; }
+        if (!(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_WQB_IN=1 needs PL_FUSE_EPI\n"); return 2; }
+        dsv41_kernels_use_wqb_in(1);
+        fprintf(stderr, "server: attention M <= %u runs k_dsv41_wqb_in.bin (dual_qkv prep + WQ_B in one launch)\n", PL_WQB_IN_MAX_M);
+    }
     const char *dn_tile_env = getenv("DSV41_MOE_DN_TILE");
     const int dn_tile_on = dn_tile_env && !strcmp(dn_tile_env, "1");
     if (dn_tile_on) {
         dsv41_engine_use_dn_tile(1);
         fprintf(stderr, "server: routed MoE DN uses 16xK128 tiled layout (*_tile.bin + loader dn_pack_tp4)\n");
+    }
+    const char *gu_bn96_env = getenv("DSV41_MOE_GU_BN96");
+    if (gu_bn96_env && *gu_bn96_env && strcmp(gu_bn96_env, "0")) {
+        if (strcmp(gu_bn96_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_MOE_GU_BN96 (want 0 or 1)\n"); return 2;
+        }
+        if (!gu_tile_on || !gu_k4_on) {
+            fprintf(stderr, "server: DSV41_MOE_GU_BN96=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1\n");
+            return 2;
+        }
+        if (!(flags & PL_FUSE_SHARED)) { fprintf(stderr, "server: DSV41_MOE_GU_BN96=1 needs PL_FUSE_SHARED (%u) in --flags\n", (unsigned)PL_FUSE_SHARED); return 2; }
+        dsv41_kernels_use_gu_bn96(1);
+        dsv41_engine_use_gu_bn96(1);
+        fprintf(stderr, "server: MoE GU SH M <= %u runs k_dsv41_moe_gu_m16_bn96_k8.bin (block %u, LDS %u; M > %u keeps K4)\n",
+                PL_GU_BN96_MAX_M, PL_GU_BN96_BLOCK, PL_GU_BN96_LDS, PL_GU_BN96_MAX_M);
+    }
+    const char *gu_mid_env = getenv("DSV41_MOE_GU_MID");
+    if (gu_mid_env && !strcmp(gu_mid_env, "1")) {
+        if (!gu_tile_on || !gu_k4_on) { fprintf(stderr, "server: DSV41_MOE_GU_MID=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1\n"); return 2; }
+        if (!(flags & PL_FUSE_SHARED)) { fprintf(stderr, "server: DSV41_MOE_GU_MID=1 needs PL_FUSE_SHARED (%u) in --flags\n", (unsigned)PL_FUSE_SHARED); return 2; }
+        dsv41_kernels_use_gu_mid(1);
+        dsv41_engine_use_gu_mid(1);
+        fprintf(stderr, "server: MoE GU SH M %u..%u runs k_dsv41_moe_gu_w4a8_mid_tile.bin (block %u, LDS %u)\n",
+                PL_GU_MID_MIN_M, (unsigned)PL_MAX_M, PL_GU_MID_BLOCK, PL_GU_MID_LDS);
+    }
+    const char *dn_deep_env = getenv("DSV41_MOE_DN_DEEP");
+    if (dn_deep_env && *dn_deep_env && strcmp(dn_deep_env, "0")) {
+        int dn_deep_mode = 0;
+        if (!strcmp(dn_deep_env, "1")) dn_deep_mode = 1;
+        else if (!strcmp(dn_deep_env, "2")) dn_deep_mode = 2;
+        else { fprintf(stderr, "server: invalid DSV41_MOE_DN_DEEP (want 0, 1=deep, or 2=deep+noinv)\n"); return 2; }
+        if (!dn_tile_on) { fprintf(stderr, "server: DSV41_MOE_DN_DEEP=%d requires DSV41_MOE_DN_TILE=1\n", dn_deep_mode); return 2; }
+        if (!(flags & PL_FUSE_SHARED)) { fprintf(stderr, "server: DSV41_MOE_DN_DEEP=%d needs PL_FUSE_SHARED (%u) in --flags\n", dn_deep_mode, (unsigned)PL_FUSE_SHARED); return 2; }
+        const char *dn_max_env = getenv("DSV41_MOE_DN_DEEP_MAX");
+        unsigned long dn_max = EN_DN_DEEP_MAX_M;
+        if (dn_max_env && *dn_max_env) {
+            char *end;
+            dn_max = strtoul(dn_max_env, &end, 10);
+            if (strspn(dn_max_env, "0123456789") != strlen(dn_max_env) || *end || !dn_max || dn_max > PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_MOE_DN_DEEP_MAX, need 1..%u\n", (unsigned)PL_MAX_M); return 2; }
+        }
+        dsv41_engine_use_dn_deep(dn_deep_mode);
+        dsv41_engine_set_dn_deep_max((uint32_t)dn_max);
+        fprintf(stderr, "server: MoE DN SH M <= %lu runs %s\n", dn_max,
+                dn_deep_mode == 2 ? "k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin (5-bank deep + SCOPE_DEV noinv)"
+                                  : "k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin (5-bank deep)");
+    }
+    const char *mono_env = getenv("DSV41_MONO_MOE");
+    if (mono_env && strcmp(mono_env, "0")) {
+        if (strcmp(mono_env, "1")) { fprintf(stderr, "server: DSV41_MONO_MOE=%s: want 0 or 1\n", mono_env); return 2; }
+        const uint32_t need = PL_FUSE_MOE | PL_FUSE_SHARED;
+        if ((flags & need) != need) { fprintf(stderr, "server: DSV41_MONO_MOE=1 needs PL_FUSE_MOE and PL_FUSE_SHARED (%u) in --flags\n", need); return 2; }
+        if (!gu_tile_on || !dn_tile_on) { fprintf(stderr, "server: DSV41_MONO_MOE=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_DN_TILE=1\n"); return 2; }
+        const char *rf = getenv("DSV41_ROUTER_FAST"), *sp = getenv("DSV41_SEAM_PUSH"), *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (!rf || strcmp(rf, "1")) { fprintf(stderr, "server: DSV41_MONO_MOE=1 requires DSV41_ROUTER_FAST=1 (the other row counts)\n"); return 2; }
+        if (!sp || strcmp(sp, "1")) { fprintf(stderr, "server: DSV41_MONO_MOE=1 requires DSV41_SEAM_PUSH=1\n"); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_MONO_MOE=1 conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        dsv41_kernels_use_moe_mono(1);
+        fprintf(stderr, "server: target MoE at M =");
+        for (uint32_t m = 1; m <= PL_MOE_MONO_MAX_M; ++m) if (dsv41_moe_mono_runs(m, 0, flags)) fprintf(stderr, " %u", m);
+        fprintf(stderr, " runs k_dsv41_moe_mono_m16_e384.bin (router BF16, one launch)\n");
     }
     const char *dn_big_env = getenv("DSV41_MOE_DN_BIG");
     const int dn_big_on = dn_big_env && !strcmp(dn_big_env, "1");
@@ -435,6 +716,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: routed DN M > %u runs k_dsv41_moe_dn_w4a8_k640_big_tile.bin (block %u, LDS %u)\n",
                 (unsigned)PL_MAX_M, PL_DN_BIG_BLOCK, PL_DN_BIG_LDS);
     }
+    if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) {
+        fprintf(stderr, "server: DSV41_CODE_COPIES needs 1..%u\n", (unsigned)PL_LAYERS); return 2;
+    }
+    const char *select_pack = getenv("DSV41_SELECT_PACK");
+    if (dsv41_engine_use_select_pack(select_pack)) {
+        fprintf(stderr, "server: DSV41_SELECT_PACK must be 0 or 1\n"); return 2;
+    }
+    if (select_pack && !strcmp(select_pack, "1"))
+        fprintf(stderr, "server: index selection uses k_dsv41_select_pack.bin\n");
     const char *amin = getenv("DSV41_ATTN_INV_MIN_M");
     if (amin && *amin) {
         char *end;
@@ -449,6 +739,12 @@ int main(int argc, char **argv) {
     if (rt_v2_on && rt_v3_on) {
         fprintf(stderr, "server: DSV41_ROUTER_V3=1 and DSV41_ROUTER_BIG_V2=1 are mutually exclusive\n"); return 2;
     }
+    const char *rt_tdm = getenv("DSV41_ROUTER_BF16_TDM");
+    if (rt_tdm && !strcmp(rt_tdm, "1")) {
+        if (!rt_v3_on) { fprintf(stderr, "server: DSV41_ROUTER_BF16_TDM=1 needs DSV41_ROUTER_V3=1\n"); return 2; }
+        dsv41_kernels_use_router_bf16_tdm(1);
+        fprintf(stderr, "server: router target at M=384 uses KT128 and M=1024 uses KT64, other big steps use V3\n");
+    }
     if (rt_v3_on) {
         dsv41_kernels_use_router_v3(1);
         dsv41_engine_use_router_v3(1);
@@ -459,6 +755,22 @@ int main(int argc, char **argv) {
         dsv41_engine_use_router_big_v2(1);
         fprintf(stderr, "server: router M > %u runs k_dsv41_router_big_v2.bin (LDS %u)\n",
                 (unsigned)PL_MAX_M, PL_ROUTER_BIG_V2_LDS);
+    }
+    const char *rt_fast_env = getenv("DSV41_ROUTER_FAST");
+    if (rt_fast_env && !strcmp(rt_fast_env, "1")) {
+        dsv41_kernels_use_router_fast(1);
+        dsv41_engine_use_router_fast(1);
+        fprintf(stderr, "server: router M <= %u runs k_dsv41_router_fast[_m16].bin (LDS %u / %u)\n",
+                (unsigned)PL_MAX_M, PL_ROUTER_FAST_LDS, PL_ROUTER_FAST_M16_LDS);
+    }
+    const char *private_rt = getenv("DSV41_ROUTER_FAST_PRIVATE");
+    if (private_rt && !strcmp(private_rt, "1")) {
+        if (!dsv41_router_fast_enabled()) {
+            fprintf(stderr, "server: DSV41_ROUTER_FAST_PRIVATE=1 needs DSV41_ROUTER_FAST=1\n");
+            return 2;
+        }
+        dsv41_kernels_use_router_fast_private(1);
+        fprintf(stderr, "server: private TDM router at target M42 and M96, LDS %u\n", PL_ROUTER_FAST_PRIVATE_LDS);
     }
     const char *tg1 = getenv("DSV41_SEAM_TG1");
     if (tg1 && !strcmp(tg1, "1")) { dsv41_kernels_use_seam_tg1(1); fprintf(stderr, "server: seam M <= %u runs k_dsv41_hc_seam_tg1.bin (1-token groups)\n", PL_SEAM_TG1_MAX_M); }
@@ -472,29 +784,66 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_seam_cluster(1);
         fprintf(stderr, "server: seam tg1 launches as 10-workgroup clusters (seam v12 blob, cluster-packet runtime)\n");
     }
+    const char *tg1v2 = getenv("DSV41_SEAM_TG1_V2");
+    if (tg1v2 && *tg1v2 && strcmp(tg1v2, "0")) {
+        if (strcmp(tg1v2, "1") || !(scl && !strcmp(scl, "1"))) {
+            fprintf(stderr, "server: DSV41_SEAM_TG1_V2 is 0 or 1 and needs DSV41_SEAM_CLUSTER=1\n"); return 2;
+        }
+        dsv41_kernels_use_seam_tg1_v2(1);
+        fprintf(stderr, "server: seam tg1 clusters run k_dsv41_hc_seam_tg1_v2_push.bin\n");
+    }
+    const char *tg1m = getenv("DSV41_SEAM_TG1_MAX");
+    if (tg1m && *tg1m) {
+        char *end; const unsigned long v = strtoul(tg1m, &end, 10);
+        if (*end || v < PL_SEAM_TG1_MAX_M || v > dsv41_seam_tg1_cap() || !(scl && !strcmp(scl, "1"))) {
+            fprintf(stderr, "server: DSV41_SEAM_TG1_MAX needs %u..%u (%u with DSV41_SEAM_TG1_V2=1) and DSV41_SEAM_CLUSTER=1\n", PL_SEAM_TG1_MAX_M, PL_SEAM_TG1_CLUSTER_MAX_M, PL_SEAM_TG1_V2_MAX_M); return 2;
+        }
+        dsv41_kernels_set_seam_tg1_max((uint32_t)v);
+        fprintf(stderr, "server: seam tg1 clusters run up to M = %lu\n", v);
+    }
     const char *spush = getenv("DSV41_SEAM_PUSH");
     if (spush && !strcmp(spush, "1")) { dsv41_engine_use_seam_push(1); fprintf(stderr, "server: seam runs the push builds (k_dsv41_hc_seam*_push.bin)\n"); }
     const char *tg16 = getenv("DSV41_SEAM_TG16");
-    if (tg16 && !strcmp(tg16, "1")) {
+    const char *tg8 = getenv("DSV41_SEAM_TG8"), *tg4c = getenv("DSV41_SEAM_TG4C");
+    if (seam_wide) {
+        if (!spush || strcmp(spush, "1")) { fprintf(stderr, "server: DSV41_SEAM_WIDE=1 needs DSV41_SEAM_PUSH=1\n"); return 2; }
+        if ((tg4c && !strcmp(tg4c, "0")) || (tg8 && !strcmp(tg8, "0")) || (tg16 && !strcmp(tg16, "0"))) {
+            fprintf(stderr, "server: DSV41_SEAM_WIDE=1 conflicts with disabled TG4C, TG8 or TG16\n"); return 2;
+        }
+        dsv41_kernels_use_seam_wide(1);
+        fprintf(stderr, "server: seam wide groups for mixes: TG4C 65..96, TG8W 97..%u, TG16W above\n", PL_SEAM_WIDE_TG8_MAX_M);
+    }
+    if (seam_wide || (tg16 && !strcmp(tg16, "1"))) {
         const char *ps = getenv("DSV41_SEAM_PUSH");
         if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_TG16=1 needs DSV41_SEAM_PUSH=1 (push-only build)\n"); return 2; }
         dsv41_kernels_use_seam_tg16(1);
-        fprintf(stderr, "server: seam M > %u runs k_dsv41_hc_seam_tg16_push.bin (16-token groups, WMMA mixes)\n", PL_SEAM_TG16_MIN_M);
+        if (!seam_wide) fprintf(stderr, "server: seam M > %u runs k_dsv41_hc_seam_tg16_push.bin (16-token groups, WMMA mixes)\n", PL_SEAM_TG16_MIN_M);
     }
-    const char *tg8 = getenv("DSV41_SEAM_TG8");
-    if (tg8 && !strcmp(tg8, "1")) {
+    if (seam_wide || (tg8 && !strcmp(tg8, "1"))) {
         const char *ps = getenv("DSV41_SEAM_PUSH");
         if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_TG8=1 needs DSV41_SEAM_PUSH=1 (push-only build)\n"); return 2; }
-        unsigned long lo = PL_SEAM_TG8_MIN_M, hi = PL_SEAM_TG8_MAX_M;
+        unsigned long lo = PL_SEAM_TG8_MIN_M, hi = seam_wide ? PL_SEAM_WIDE_TG8_MAX_M : PL_SEAM_TG8_MAX_M;
         const char *s_lo = getenv("DSV41_SEAM_TG8_MIN"), *s_hi = getenv("DSV41_SEAM_TG8_MAX");
         char *end;
         if (s_lo && *s_lo) { lo = strtoul(s_lo, &end, 10); if (*end) lo = 0; else if (!lo) lo = 1; }
         if (s_hi && *s_hi) { hi = strtoul(s_hi, &end, 10); if (*end) hi = 0; }
+        if (seam_wide && ((lo != PL_SEAM_TG8_MIN_M && lo != PL_SEAM_TG4C_MAX_M) || hi != PL_SEAM_WIDE_TG8_MAX_M)) {
+            fprintf(stderr, "server: DSV41_SEAM_WIDE=1 sets the TG8 limits, omit TG8_MIN and TG8_MAX\n"); return 2;
+        }
         if (lo < PL_SEAM_TG1_MAX_M || hi <= lo || hi > PL_MAX_M_BIG) {
             fprintf(stderr, "server: DSV41_SEAM_TG8_MIN/_MAX need %u <= min < max <= %u\n", PL_SEAM_TG1_MAX_M, (unsigned)PL_MAX_M_BIG); return 2;
         }
         dsv41_kernels_use_seam_tg8(1, (uint32_t)lo, (uint32_t)hi);
-        fprintf(stderr, "server: seam %lu < M <= %lu runs k_dsv41_hc_seam_tg8_push.bin (8-token groups, wide phase 1)\n", lo, hi);
+        if (!seam_wide) fprintf(stderr, "server: seam %lu < M <= %lu runs k_dsv41_hc_seam_tg8_push.bin (8-token groups, wide phase 1)\n", lo, hi);
+    }
+    if (seam_wide || (tg4c && !strcmp(tg4c, "1"))) {
+        const char *ps = getenv("DSV41_SEAM_PUSH");
+        if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_TG4C=1 needs DSV41_SEAM_PUSH=1 (push-only build)\n"); return 2; }
+        if (dsv41_seam_tg1_max() > PL_SEAM_TG4C_MIN_M) {
+            fprintf(stderr, "server: DSV41_SEAM_TG4C=1 needs DSV41_SEAM_TG1_MAX <= 64\n"); return 2;
+        }
+        dsv41_kernels_use_seam_tg4c(1);
+        fprintf(stderr, "server: seam %u < M <= %u runs k_dsv41_hc_seam_tg4c_push.bin (4-token clusters, cluster-packet runtime)\n", PL_SEAM_TG4C_MIN_M, PL_SEAM_TG4C_MAX_M);
     }
     const char *kv4 = getenv("DSV41_KV4");
     if (kv4 && !strcmp(kv4, "1")) {   /* before engine init (blob variants) and kvmem init (row sizes) */
@@ -507,6 +856,9 @@ int main(int argc, char **argv) {
     if (dsv41_engine_init(&e, EN_RANKS, big ? big : PL_MAX_M, flags, max_pos, dirs, allow_missing, &why)) {
         fprintf(stderr, "server: engine init: %s\n", why); return 1;
     }
+    if (e.code_copies > 1)
+        fprintf(stderr, "server: %u code copies by layer, %zu bytes per GPU (+%zu)\n",
+                e.code_copies, e.code_bytes, e.code_bytes - e.code_bytes / e.code_copies);
     if (dsv41_attn_inv_enabled() && (!e.kern[K_ATTN_INV].code[0] ||
         (dsv41_kv4() && !e.kern_kv4[K_ATTN_INV].code[0]))) {
         fprintf(stderr, "missing selected H16 fused attention blob\n"); return 2;
@@ -540,14 +892,25 @@ int main(int argc, char **argv) {
     lc.tile_moe_gu = gu_tile_on;
     lc.tile_moe_dn = dn_tile_on;
     lc.plane_gemm = plane_on;
+    lc.ws_n32k4 = dsv41_gemm_tdm_mask();
 #ifdef SV_DRY
     lc.dry_plan_only = 1;
 #endif
     char err[512] = "";
     if (dsv41_model_load(&lc, &ops, &model, err, sizeof err) < 0) { fprintf(stderr, "server: model load: %s\n", err); return 1; }
+    if (model.ep_experts) { fprintf(stderr, "server: expert-parallel weights (ep_experts) need expert-parallel MoE kernels; this build has the TP4 ones\n"); return 2; }
     fprintf(stderr, "server: weights %.2f GB + scratch %.2f GB per rank, Engram host %.2f GB, %u tensors\n",
             model.weight_vram_per_rank[0] / 1e9, model.scratch_vram_per_rank[0] / 1e9, model.total_host_engram_bytes / 1e9,
             model.tensors_loaded ? model.tensors_loaded : model.tensors_verified);
+    if (lc.ws_n32k4) {   /* every GEMM weight of a selected kind must have both scale layouts */
+        static const int kind[WS_N32K4_WEIGHTS] = {W_WQKV_A, W_WQ_B, W_WO_A, W_WO_B};
+        for (int r = 0; r < EN_RANKS; ++r) for (int L = 0; L < (int)DSV41_MODEL_LAYERS; ++L) for (int s = 0; s < WS_N32K4_WEIGHTS; ++s)
+            if (((lc.ws_n32k4 >> s) & 1) && model.w[r][L][kind[s]].b && !model.ws_n32k4[r][L][s]) {
+                fprintf(stderr, "server: n32k4 weight scales missing: rank %d layer %d weight %d\n", r, L, kind[s]); return 1;
+            }
+        fprintf(stderr, "server: n32k4 weight scales (mask %d): %llu bytes per rank\n", lc.ws_n32k4,
+                (unsigned long long)model.ws_n32k4_vram_per_rank);
+    }
     /* ---- KV memory: full pool `pages`, SWA pool the same page ids (the serving core shares them) */
     if (dsv41_kvmem_init(&km, &e, &x, pages, swa_pages, 4 * max_reqs, &why)) { fprintf(stderr, "server: kvmem: %s\n", why); return 1; }
     fprintf(stderr, "server: KV %u full + %u SWA pages (%u per request, %u requests) = %.2f GB per rank\n", pages, swa_pages,
@@ -580,6 +943,8 @@ int main(int argc, char **argv) {
     for (int r = 0; r < EN_RANKS; ++r) {
         Dsv41Bind *b = &e.bind[r];
         b->w = (const Dsv41WRef (*)[W_COUNT])model.w[r];
+        b->ep_experts = model.ep_experts;
+        b->ws_n32k4 = dsv41_gemm_tdm_mask() ? (const uint64_t (*)[4])model.ws_n32k4[r] : NULL;
         b->ext[B_IDX_SCORE] = model.idx_score_va[r];
         x.d[r].weights = model.draft_weights[r];
         x.g[r] = model.engram_base[r];
@@ -668,8 +1033,9 @@ int main(int argc, char **argv) {
                 ((double)host_pages * xf.page_bytes[0] + (double)host_swa_pages * xf.page_bytes[1]) / 1e9);
     }
     if (synth) {
-        sv.synthetic_405 = 1; sv.synthetic_seed = seed;
-        fprintf(stderr, "server: WARNING synthetic acceptance 4.05 is ON: output text is not valid for accuracy\n");
+        sv.synthetic_al = synth; sv.synthetic_seed = seed;
+        fprintf(stderr, "server: WARNING synthetic acceptance %u.%02u is ON: output text is not valid for accuracy\n",
+                synth / 100, synth % 100);
     }
     if (dsv41_http_init(&hs, &sv, (uint16_t)port, &why)) { fprintf(stderr, "server: http: %s\n", why); return 1; }
     const char *rbud = getenv("DSV41_HTTP_READ_BUDGET");   /* opt-in: extra request-body bytes read per poll */
@@ -691,6 +1057,9 @@ int main(int argc, char **argv) {
             sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0, (unsigned long long)hs.served,
             (unsigned long long)sv.radix_resumes);
     fprintf(stderr, "server: largest step %u rows, %u runs\n", sv.max_step_rows, sv.max_step_runs);
+    if (wide > 16)
+        fprintf(stderr, "server: largest verify %u rows, %u runs; steps with <= %u target rows and more draft rows: %llu\n",
+                sv.max_verify_rows, sv.max_verify_runs, SV_BUDGET, (unsigned long long)sv.narrow_wide_steps);
     if (conf_log) { dsv41_serve_conf_log(NULL); fclose(conf_log); }
     if (conf_sched)
         fprintf(stderr, "server: confidence schedule: %llu widths, mean %.2f verify rows (6 without), %llu lone at full width\n",

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash kernel argument builders (E3-K, Plasm, own source; freestanding C, no libc).
  *
  * dsv41_kargs_build() writes the kernarg block of every launch of a plan for one TP rank. Addresses:
@@ -75,6 +76,10 @@ typedef struct {
     const Dsv41DraftInputs *draft; /* required for dsv41_append_draft */
     const struct Dsv41IndexBound *index;
     const Dsv41EngramBind *engram;
+    const uint64_t (*ws_n32k4)[4];        /* [PL_LAYERS + 4][ws_n32k4_slot]: n32k4 weight scales, 0 = not loaded.
+                                             Needed only by the K_GEMM_TDM launches (dsv41_ws_n32k4.h). */
+    int             ep_experts;           /* W_MOE_GU / W_MOE_DN hold whole experts (Dsv41Model.ep_experts): the TP4 MoE
+                                             kernels read another layout, so dsv41_kargs_build refuses */
 } Dsv41Bind;
 
 #define KARGS_ALIGN 64u

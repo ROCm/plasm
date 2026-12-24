@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * ============================================================================
  * arch/gfx1250/engines/dsv41_flash/loader/dsv41_model_loader.c
  * DeepSeek-V4.1-Flash E0 TP4 Full Model Weight Loader & Index Scratch Allocator
@@ -17,6 +18,7 @@
 #include "dsv41_consts.h"
 #include "dsv41_weights.h"
 #include "dense_plane_pack.h"
+#include "dsv41_ws_n32k4.h"
 
 /* Prototype from e24b/dsv41_engram_host.c (avoid macro clash with dsv41_consts.h) */
 extern void dsv41_engram_premultiply_gw(const uint16_t *q_w,
@@ -237,6 +239,35 @@ done:
     return mask;
 }
 
+/* ---- Expert-parallel placement of the routed experts ---- */
+
+static uint32_t ep_per_rank(int layer) {
+    return (layer >= 40 ? (uint32_t)DSV41_DSPARK_N_EXPERTS : (uint32_t)DSV41_N_ROUTED_EXPERTS)
+           / DSV41_MODEL_TP_RANKS;
+}
+
+int dsv41_model_ep_owner(int layer, uint32_t e, uint32_t *rank, uint32_t *local) {
+    if (layer < 0 || layer > 42 || !rank || !local) return -1;
+    const uint32_t per = ep_per_rank(layer);
+    if (e >= per * DSV41_MODEL_TP_RANKS) return -1;
+    *rank = e / per;
+    *local = e % per;
+    return 0;
+}
+
+uint32_t dsv41_model_ep_wref_fields(int layer, Dsv41Weight wt, int include_fused_shared_fp8, uint64_t out_sizes[4]) {
+    uint64_t sz[4];
+    const uint32_t mask = dsv41_model_expected_wref_fields(layer, wt, include_fused_shared_fp8, sz);
+    if (mask && (wt == W_MOE_GU || wt == W_MOE_DN)) {   /* whole experts: 2304 x 5120, no K pad */
+        const uint64_t elems = (uint64_t)ep_per_rank(layer) * DSV41_MOE_INTER * DSV41_HIDDEN;
+        sz[0] = elems / 2U;
+        sz[1] = elems / 32U;
+        if (wt == W_MOE_GU) { sz[2] = sz[0]; sz[3] = sz[1]; }
+    }
+    if (out_sizes) for (int j = 0; j < 4; ++j) out_sizes[j] = mask ? sz[j] : 0;
+    return mask;
+}
+
 /* ---- Index Scratch Sizing (exact match to dsv41_index_plan.c) ---- */
 
 static inline uint32_t idx_div_up(uint32_t a, uint32_t b) {
@@ -313,6 +344,8 @@ enum {
 
 extern void gu_pack_tp4(const uint8_t *restrict src, const uint8_t *restrict scales,
                         uint8_t *restrict data_out, uint8_t *restrict scales_out);
+extern int  dn_pack_ep(const uint8_t *restrict src, const uint8_t *restrict scales,
+                       uint8_t *restrict out, uint8_t *restrict out_scales);
 extern int  dn_pack_tp4(const uint8_t *restrict src, const uint8_t *restrict scales,
                         uint8_t *restrict out, uint8_t *restrict out_scales, unsigned rank);
 
@@ -329,6 +362,7 @@ typedef struct LoadCtx {
 
     /* Per-slot handles (ptr + va + bytes) for writing during shard streaming */
     BufHandle w_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][W_COUNT][4];
+    BufHandle ws_e_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][WS_N32K4_WEIGHTS];   /* n32k4 weight scales */
     BufHandle draft_buf[DSV41_MODEL_TP_RANKS][DRAFT_SLOT_COUNT];
     BufHandle engram_tw[DSV41_MODEL_ENGRAM_LAYERS];
     BufHandle engram_ts[DSV41_MODEL_ENGRAM_LAYERS];
@@ -359,6 +393,8 @@ typedef struct LoadCtx {
     size_t   pack_w_cap;
     uint8_t *pack_s_buf;
     size_t   pack_s_cap;
+    uint8_t *pack_e_buf;
+    size_t   pack_e_cap;
 } LoadCtx;
 
 static int ensure_buf(uint8_t **ptr, size_t *cap, size_t need) {
@@ -533,7 +569,8 @@ static int allocate_all_buffers(LoadCtx *ctx) {
             if (!active) continue;
 
             uint64_t sz[4] = {0, 0, 0, 0};
-            uint32_t fmask = dsv41_model_expected_wref_fields(L, (Dsv41Weight)wt, ctx->incl_sh8, sz);
+            uint32_t fmask = m->ep_experts ? dsv41_model_ep_wref_fields(L, (Dsv41Weight)wt, ctx->incl_sh8, sz)
+                                           : dsv41_model_expected_wref_fields(L, (Dsv41Weight)wt, ctx->incl_sh8, sz);
             if (!fmask) continue;
 
             for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
@@ -546,6 +583,13 @@ static int allocate_all_buffers(LoadCtx *ctx) {
                     int rc = alloc_vram_buf(ctx, r, (size_t)sz[j], 0, &ctx->w_buf[r][L][wt][j]);
                     if (rc != 0) return rc;
                     *fields[j] = ctx->w_buf[r][L][wt][j].va;
+                }
+                const int es = ws_n32k4_slot(wt);
+                if (es >= 0 && ((ctx->cfg->ws_n32k4 >> es) & 1)) {   /* 32 bytes per compact scale byte */
+                    int rc = alloc_vram_buf(ctx, r, (size_t)sz[1] * 32U, 0, &ctx->ws_e_buf[r][L][es]);
+                    if (rc != 0) return rc;
+                    m->ws_n32k4[r][L][es] = ctx->ws_e_buf[r][L][es].va;
+                    if (r == 0) m->ws_n32k4_vram_per_rank += sz[1] * 32U;
                 }
                 m->wref_slots_populated++;
             }
@@ -831,6 +875,24 @@ static int stream_engram_host_table(LoadCtx *ctx, int fd, uint64_t data_off,
     return 0;
 }
 
+/* Expand the packed scales in pack_s_buf into the n32k4 copy of (rank, layer, wt), if that copy is loaded.
+ * s_dst_off = offset of this tensor part in the compact buffer. */
+static int write_ws_n32k4(LoadCtx *ctx, int r, int layer, Dsv41Weight wt,
+                          const dsv41_dense_fp8_wmma_info_t *info, uint32_t n, size_t s_dst_off) {
+    const int es = ws_n32k4_slot(wt);
+    if (es < 0 || !((ctx->cfg->ws_n32k4 >> es) & 1)) return 0;
+    const uint32_t kp = (uint32_t)info->k_pad, rows32 = n / 32U;
+    if (n % 32U || kp % 128U || (uint64_t)rows32 * (kp / 32U) != (uint64_t)info->dst_s_bytes) {
+        set_err(ctx->err_buf, ctx->err_cap, "n32k4 scales: unexpected shape N=%u K=%u", n, kp);
+        return -EINVAL;
+    }
+    const size_t bytes = (size_t)info->dst_s_bytes * 32U;
+    int rc = ensure_buf(&ctx->pack_e_buf, &ctx->pack_e_cap, bytes);
+    if (rc != 0) return rc;
+    ws_n32k4_expand(ctx->pack_s_buf, ctx->pack_e_buf, rows32, kp);
+    return vram_write(ctx, r, &ctx->ws_e_buf[r][layer][es], s_dst_off * 32U, ctx->pack_e_buf, bytes);
+}
+
 /* Pack dense FP8 (weight + scale pair) for replicated or TP4 sharded destination */
 static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
                                const dsv41_tensor_plan_t *tp_w,
@@ -899,6 +961,8 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
                 rc = vram_write(ctx, r, &ctx->w_buf[r][layer][wt][1], s_dst_off,
                                 ctx->pack_s_buf, (size_t)info.dst_s_bytes);
                 if (rc != 0) return rc;
+                rc = write_ws_n32k4(ctx, r, layer, wt, &info, n_full, s_dst_off);
+                if (rc != 0) return rc;
             }
         }
         if (also_write_dkv) {
@@ -951,6 +1015,8 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
         if (rc != 0) return rc;
         rc = vram_write(ctx, r, &ctx->w_buf[r][layer][wt][1], s_dst_off,
                         ctx->pack_s_buf, (size_t)info.dst_s_bytes);
+        if (rc != 0) return rc;
+        rc = write_ws_n32k4(ctx, r, layer, wt, &info, n_len, s_dst_off);
         if (rc != 0) return rc;
 
         /* Also populate raw row-major FP8 W_SH8_GU / W_SH8_DN for PL_FUSE_SHARED */
@@ -1005,6 +1071,36 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
     return 0;
 }
 
+/* Whole routed expert to its owner rank only. The checkpoint tensors are in io_buf_a (codes) and io_buf_b
+ * (scales, already checked). GU: the four 576-row slices of the TP4 tiling, one after another. */
+static int load_mxfp4_expert_ep(LoadCtx *ctx, const dsv41_tensor_plan_t *tp_w, const dsv41_tensor_plan_t *tp_s,
+                                int is_w2) {
+    const size_t w_bytes = (size_t)DSV41_MOE_INTER * DSV41_HIDDEN / 2U, s_bytes = w_bytes / 16U;
+    uint32_t rank, local;
+    if ((size_t)tp_w->hdr_bytes != w_bytes || (size_t)tp_s->hdr_bytes != s_bytes || tp_w->expert_idx < 0 ||
+        dsv41_model_ep_owner(tp_w->layer_idx, (uint32_t)tp_w->expert_idx, &rank, &local) != 0) {
+        set_err(ctx->err_buf, ctx->err_cap, "ep_experts: unexpected shape or expert index for %s", tp_w->name);
+        return -EINVAL;
+    }
+    int rc = ensure_buf(&ctx->pack_w_buf, &ctx->pack_w_cap, w_bytes);
+    if (rc != 0) return rc;
+    rc = ensure_buf(&ctx->pack_s_buf, &ctx->pack_s_cap, s_bytes);
+    if (rc != 0) return rc;
+    if (is_w2) {
+        rc = dn_pack_ep(ctx->io_buf_a, ctx->io_buf_b, ctx->pack_w_buf, ctx->pack_s_buf);
+        if (rc != 0) return rc;
+    } else {
+        for (size_t q = 0; q < 4U; ++q)
+            gu_pack_tp4(ctx->io_buf_a + q * (w_bytes / 4U), ctx->io_buf_b + q * (s_bytes / 4U),
+                        ctx->pack_w_buf + q * (w_bytes / 4U), ctx->pack_s_buf + q * (s_bytes / 4U));
+    }
+    const int f = tp_w->kind == DSV41_TK_EXPERT_W3 ? 2 : 0;
+    BufHandle *dst = ctx->w_buf[rank][tp_w->layer_idx][is_w2 ? W_MOE_DN : W_MOE_GU];
+    rc = vram_write(ctx, (int)rank, &dst[f], (size_t)local * w_bytes, ctx->pack_w_buf, w_bytes);
+    if (rc != 0) return rc;
+    return vram_write(ctx, (int)rank, &dst[f + 1], (size_t)local * s_bytes, ctx->pack_s_buf, s_bytes);
+}
+
 /* Repack routed MXFP4 expert (w1/w3 or w2) + validate zero 0xFF scales */
 static int load_mxfp4_expert_pair(LoadCtx *ctx, int fd, uint64_t data_off,
                                   const dsv41_tensor_plan_t *tp_w,
@@ -1039,6 +1135,7 @@ static int load_mxfp4_expert_pair(LoadCtx *ctx, int fd, uint64_t data_off,
     }
 
     const int is_w2 = (tp_w->kind == DSV41_TK_EXPERT_W2);
+    if (ctx->m->ep_experts) return load_mxfp4_expert_ep(ctx, tp_w, tp_s, is_w2);
     const uint32_t n_full = is_w2 ? (uint32_t)DSV41_HIDDEN : (uint32_t)DSV41_MOE_INTER;
     const uint32_t k_full = is_w2 ? (uint32_t)DSV41_MOE_INTER : (uint32_t)DSV41_HIDDEN;
     const uint32_t n_len  = is_w2 ? (uint32_t)DSV41_HIDDEN : (uint32_t)DSV41_TP4_MOE_INTER;
@@ -1627,6 +1724,14 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
         set_err(err_buf, err_cap, "skip_header_verify is only permitted in dry_plan_only mode");
         return -EINVAL;
     }
+    if ((cfg->ws_n32k4 & ~WS_N32K4_MASK) || (cfg->ws_n32k4 && !cfg->plane_gemm)) {
+        set_err(err_buf, err_cap, "cfg.ws_n32k4=%d: want a mask 0..%d, with plane_gemm", cfg->ws_n32k4, WS_N32K4_MASK);
+        return -EINVAL;
+    }
+    if (cfg->ep_experts && (!cfg->tile_moe_gu || !cfg->tile_moe_dn)) {
+        set_err(err_buf, err_cap, "ep_experts needs tile_moe_gu and tile_moe_dn");
+        return -EINVAL;
+    }
     if (cfg->max_m > 1024u) {
         set_err(err_buf, err_cap, "cfg.max_m=%u exceeds 1024", cfg->max_m);
         return -EINVAL;
@@ -1641,6 +1746,7 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
     out->layer_mask = (cfg->layer_mask == 0ULL) ? DSV41_LAYER_MASK_ALL
                                                 : (cfg->layer_mask & DSV41_LAYER_MASK_ALL);
     out->dry_plan_only = cfg->dry_plan_only ? 1 : 0;
+    out->ep_experts = cfg->ep_experts ? 1 : 0;
     out->skip_engram_tables = cfg->skip_engram_tables ? 1 : 0;
 
     LoadCtx *ctx = (LoadCtx *)calloc(1, sizeof(LoadCtx));
@@ -1906,6 +2012,7 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
     free(ctx->io_buf_b);
     free(ctx->pack_w_buf);
     free(ctx->pack_s_buf);
+    free(ctx->pack_e_buf);
     free(ctx);
     return 0;
 
@@ -1922,6 +2029,7 @@ fail:
     free(ctx->io_buf_b);
     free(ctx->pack_w_buf);
     free(ctx->pack_s_buf);
+    free(ctx->pack_e_buf);
     free(ctx);
     dsv41_model_free(out);
     return rc;

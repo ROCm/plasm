@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash step executor (E3-X, Plasm, own source; host C).
  *
  * One process drives the 4 TP ranks (one GPU each, kfd_mgpu). Per rank: a step arena (P2P-mapped, so
@@ -24,6 +25,7 @@
 typedef struct {
     uint32_t lds, karg;           /* from the blob header */
     void    *code[EN_RANKS];      /* code object copy on every GPU (index = gpu) */
+    size_t   code_stride;         /* bytes per image including padding and guard */
 } Dsv41EngineKernel;
 
 /* Optional caller-owned, zero-initialized CPU staging. Only the launch
@@ -62,6 +64,9 @@ typedef struct {
                                      launch-major order, so every push lands before its seam;
                                      layer ranges only: a whole step exceeds half the AQL ring) */
     uint32_t   max_m, flags, max_pos;
+    uint32_t   code_copies;       /* images per kernel on each GPU, fixed at init */
+    uint8_t    code_slot[PL_LAYERS + 4];  /* layer modulo code_copies, including draft and head */
+    size_t     code_bytes;        /* total executable allocation per GPU for plan kernels */
     int        allow_missing;     /* CPU tests only: skip hooks and unbuilt launches instead of failing */
     int        overlap;           /* TP4 only, off by default until validated on GPU: a launch with no
                                      hazard against the launches since the last barrier is enqueued
@@ -92,8 +97,9 @@ typedef struct {
     uint32_t   rb_nseg;
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
     int        par_enqueue;                  /* with pool and 4 GPUs: each worker fills its GPU's queue (profiler off) */
-    uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier */
-    uint64_t   kdiff_lines[64];              /* changed kernarg lines per kernel id, steps with the same template (stats) */
+    uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier, 3 Lamport */
+    unsigned   lamport_mask;                 /* DSV41_LAMPORT_OVERLAP, zero disables pair matching */
+    uint64_t   kdiff_lines[K_COUNT];         /* changed kernarg lines per kernel id, steps with the same template (stats) */
     uint64_t   tmpl_builds, tmpl_builds_seen, kdiff_steps_same, kdiff_steps_rebuilt;
     float     *rot[EN_RANKS][2];
     float     *first_coef[EN_RANKS];
@@ -103,8 +109,15 @@ typedef struct {
     Dsv41EngineKernel kern_tg1[K_COUNT];   /* seam 1-token-group variants (dsv41_launch_tg1) */
     Dsv41EngineKernel kern_tg2[K_COUNT];   /* seam 2-token-group variants (dsv41_launch_tg2) */
     Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
+    Dsv41EngineKernel router_kt64, router_kt128, router_fast_private;
+    Dsv41EngineKernel kern_tg8w, kern_tg16w;   /* K_HC_SEAM without the other call shapes (dsv41_launch_seam_wide, push only) */
+    Dsv41EngineKernel kern_tg4c[K_COUNT];  /* seam 4-token-cluster variants (dsv41_launch_tg4c, push only) */
     Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only) */
     Dsv41EngineKernel kern_tg16[K_COUNT];  /* seam 16-token-group prefill variants (dsv41_launch_tg16, push only) */
+    Dsv41EngineKernel kern_dn_deep;        /* K_MOE_DN_SH deep build, M <= dn_deep_max */
+    uint32_t   dn_deep_max;                /* 0 = off */
+    Dsv41EngineKernel kern_gu_bn96;        /* M<=16 wide-N MoE GU SH variant (dsv41_launch_gu_bn96) */
+    Dsv41EngineKernel kern_gu_mid;         /* M 17..96 MoE GU SH variant (dsv41_launch_gu_mid) */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
     int               ix_publish_pending;      /* staged index: each rank publishes at the start of its kargs job */     /* "<stem>_big.bin" of dsv41_kernel_needs_big kernels: launches with M > PL_MAX_M */
@@ -143,11 +156,22 @@ void dsv41_rope_table(float *out, uint32_t max_pos, int yarn);
 /* seam push builds: load k_dsv41_hc_seam{,_tg1,_tg2}_push.bin for the seam family (before init) */
 void dsv41_engine_use_seam_push(int on);
 void dsv41_engine_use_gu_tile(int on);
+void dsv41_engine_use_gu_bn96(int on);
+void dsv41_engine_use_gu_mid(int on);
 void dsv41_engine_use_dn_tile(int on);
+/* Parse DSV41_CODE_COPIES before init. Unset or empty gives one copy. */
+int dsv41_engine_use_code_copies(const char *value);
+/* Parse DSV41_SELECT_PACK before init. Unset, empty or 0 uses the standard selector. */
+int dsv41_engine_use_select_pack(const char *value);
+/* rows up to which K_MOE_DN_SH runs the deep build (more registers, fewer waves per CU); above: the normal tiled build */
+#define EN_DN_DEEP_MAX_M 16u
+void dsv41_engine_set_dn_deep_max(uint32_t max_m);
+void dsv41_engine_use_dn_deep(int mode);   /* 0 = stock, 1 = deep (d1), 2 = deep + noinv (d2) */
 void dsv41_engine_use_gemm_plane(int on);
 void dsv41_engine_use_gemm_big2d(int on);
 void dsv41_engine_use_router_big_v2(int on);
 void dsv41_engine_use_router_v3(int on);
+void dsv41_engine_use_router_fast(int on);
 void dsv41_engine_use_gemm_m16_inreg(int on);
 int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags, uint32_t max_pos,
                       const char *const *blob_dirs, int allow_missing, const char **why);

@@ -1,0 +1,5 @@
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+SPDX-License-Identifier: MIT
+
+DSv4.1 BF16 target router with TDM load and eight K partials and packed byte counts.
+Source hc_src/dsv41_router_bf16_tdm.cpp. Regenerate with hc_src/build.sh router_v3_kt64 router_v3_kt128.

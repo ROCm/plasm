@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * E3-K kernarg builder check (CPU only).
  *
  * For every flag set, M = 1..96 and each rank: build the plan's kernargs against a synthetic address
@@ -126,7 +127,7 @@ static void setup(int rank) {
     Bd.w = (const Dsv41WRef (*)[W_COUNT])W;
 }
 
-static int fails, checks, kv4_attn, kv4_csa2;
+static int fails, checks, kv4_attn, kv4_csa2, c8_seen[2], mono_seen;
 static const char *ctx_name;
 static uint32_t ctx_i;
 static void bad(const char *what, const char *field) {
@@ -166,7 +167,7 @@ static void chk(const Dsv41Launch *l, const void *ptr, uint64_t n, const char *f
             return;
         }
         if (r->kind == R_W) {
-            if (wfield < 0 || r->rank != wfield || r->layer != l->wl || (r->id != l->wt && !(l->wt2 && r->id == l->wt2))) { bad("wrong weight entry", field); return; }
+            if (wfield < 0 || r->rank != wfield || r->layer != l->wl || (l->kernel != K_MOE_MONO && r->id != l->wt && !(l->wt2 && r->id == l->wt2))) { bad("wrong weight entry", field); return; }
             if (p != r->lo || n != r->hi - r->lo) { bad("weight size mismatch", field); return; }
             return;
         }
@@ -190,7 +191,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
     const uint64_t M = l->M;
     if (l->wt != W_NONE) EQ(l->wl, l->layer, "weights of another layer");
     switch (l->kernel) {
-    case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: {
+    case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_C8: {
         const GemmKargs *g = (const GemmKargs *)k;
         const uint64_t G = l->g_g, N = l->g_n, Kp = l->g_kp;
         EQ(g->M, M, "M"); EQ(g->N, N, "N"); EQ(g->Kp, Kp, "Kp"); EQ(g->groups, G, "groups"); EQ(g->kslices, l->g_ks, "kslices");
@@ -203,7 +204,16 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         EQ(g->out_bf16, l->wt == W_ENG_WKV, "Engram bf16");
         chk(l, g->y, (l->g_flags & PL_G_PLANAR) ? ((G - 1) * A.max_m * N + M * N) * 4 : M * G * N * (g->out_bf16?2:4), "y", -1);
         EQ(g->epi.mode, l->epi, "epi.mode");
-        if (l->epi) {
+        if (l->kernel == K_GEMM_C8) {   /* f32 partials in the counter field; nothing the kernel would ignore may be set */
+            chk(l, g->epi.cnt, G * (N / 32) * 16384, "epi.cnt (partials)", -1);
+            checks++;
+            if ((uint64_t)(uintptr_t)g->epi.cnt != Bd.arena_va[Bd.rank] + A.off[B_GEMM_PART]) bad("not the partial buffer", "epi.cnt");
+            EQ(g->epi.zero_after, 0, "zero_after"); EQ(g->epi.add2 != 0, 0, "add2"); EQ(g->epi.n_dst, 0, "n_dst"); EQ(g->kslices, 1, "kslices");
+            EQ(l->grid_wgs, G * (N / 32) * 8, "grid"); EQ(l->cluster, 8, "cluster");
+            checks++;
+            if (l->M < 2 || l->M > 16) bad("M outside 2..16", "M");
+            c8_seen[l->wt == W_WO_A]++;
+        } else if (l->epi) {
             const uint64_t sl = dsv41_slabs(l->M), big = l->M > PL_MAX_M;   /* big: [blocks][slabs] */
             chk(l, g->epi.cnt, G * (N / 32) * sl * 4, "epi.cnt", -1);
             counter_range(l, g->epi.cnt, G * (N / 32) * sl * 4, big ? KC_GEMM_BIG : KC_GEMM,
@@ -236,10 +246,11 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, s->norm_w, 10240, "norm_w", 4 * l->wt + 3);
         chk(l, s->xb, M * 10240, "xb", -1); chk(l, s->part, M * 10 * 26 * 4, "part", -1);
         chk(l, s->counters, dsv41_seam_groups(M) * 4, "counters", -1);
-        counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
+        if (!l->cluster) counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
         chk(l, s->xq, M * 5120, "xq", -1); chk(l, s->xs, M * 160, "xs", -1); chk(l, s->xn, M * 10240, "xn", -1);
         chk(l, s->lamport_err, 4, "lamport_err", -1);
         (void)first;
+        if (dsv41_launch_seam_wide(l)) { checks++; if (!s->S || !s->fn || !s->norm_w || s->n_src != 4 || s->src_kind != 1) bad("wide blob: not an ordinary seam", "fn"); }
         break;
     }
     case K_HC_POST: {
@@ -248,7 +259,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         for (int r = 0; r < 4; ++r) chk(l, s->src[r], M * 10240, "src", -1);
         chk(l, s->R, M * 4 * 10240, "R", -1); chk(l, s->S, M * 4 * 10240, "S", -1); chk(l, s->coef_in, M * 96, "coef_in", -1);
         chk(l, s->part, M * 10 * 26 * 4, "part", -1); chk(l, s->counters, dsv41_seam_groups(M) * 4, "counters", -1);
-        counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
+        if (!l->cluster) counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
         chk(l, s->lamport_err, 4, "lamport_err", -1);
         checks++;
         if (s->fn || s->norm_w || s->coef_out || s->xb || s->xq || s->xs || s->xn) bad("post-only seam with mixes or norm outputs", "fn");
@@ -264,7 +275,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, s->xb, M * 10240, "xb", -1); chk(l, s->part, M * 10 * 26 * 4, "part", -1);
         chk(l, s->xq, M * 5120, "xq", -1); chk(l, s->xs, M * 160, "xs", -1); chk(l, s->xn, M * 10240, "xn", -1);
         chk(l, s->lamport_err, 4, "lamport_err", -1);   /* push builds report a part slot timeout here */
-        counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
+        if (!l->cluster) counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
         break;
     }
     case K_AR_PUSH: {
@@ -284,8 +295,8 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, r->xn, M * 10240, "xn", -1); chk(l, r->w, 384ull * 10240, "w", 4 * W_ROUTER); chk(l, r->bias, 384 * 4, "bias", 4 * W_ROUTER + 1);
         const uint64_t sl = dsv41_slabs(l->M), big = l->M > PL_MAX_M;   /* router_big: scratch + 1 + slabs counters */
         chk(l, r->part, 8 * M * 384 * 4 + (big ? (sl * 384 + M * 6) * 4 : 0), "part", -1);
-        chk(l, r->counter, 4 * (big ? 1 + sl : 1), "counter", -1);
-        counter_range(l, r->counter, 4 * (big ? 1 + sl : 4), KC_ROUTER, KC_MOE, "counter");   /* small: [0] + 3 tile counters */
+        chk(l, r->counter, 4 * (big ? 1 + sl : (dsv41_router_fast_enabled() ? 7 : 1)), "counter", -1);
+        counter_range(l, r->counter, 4 * (big ? 1 + sl : 7), KC_ROUTER, KC_MOE, "counter");   /* small: 4 legacy / 7 router_fast */
         chk(l, r->topk_ids, M * 24, "topk_ids", -1); chk(l, r->topk_w, M * 24, "topk_w", -1);
         chk(l, r->tasks, 208 * T, "tasks", -1); chk(l, r->n_tasks, 4, "n_tasks", -1);
         checks++;
@@ -300,6 +311,19 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, d->rot, MAXPOS * 256ull, "rot", -1); chk(l, d->pos, M * 4, "pos", -1); chk(l, d->swa_pids, M * 4, "pids", -1);
         chk(l, d->qr_x, M * 1280, "qr_x", -1); chk(l, d->qr_xs, M * 40, "qr_xs", -1);
         chk(l, d->swa_kv_ptr, 512, "swa_kv", -1); chk(l, d->swa_kv_sc_ptr, 16, "swa_sc", -1);
+        break;
+    }
+    case K_WQB_IN: {
+        const WqbInKargs *d = (const WqbInKargs *)k;
+        EQ(d->M, M, "M"); EQ(d->N, 8192, "N");
+        chk(l, d->in, M * 1792 * 4, "in", -1); chk(l, d->q_norm, 2560, "q_norm", 4 * W_QKV_NORMS); chk(l, d->kv_norm, 1024, "kv_norm", 4 * W_QKV_NORMS + 1);
+        chk(l, d->rot, MAXPOS * 256ull, "rot", -1); chk(l, d->pos, M * 4, "pos", -1); chk(l, d->row, M * 4, "row", -1);
+        chk(l, d->wp, 8192ull * 1280, "wp", 4 * W_WQ_B); chk(l, d->ws, 256 * 40, "ws", 4 * W_WQ_B + 1);
+        chk(l, d->q, M * 8192, "q", -1); chk(l, d->qs, M * 256, "qs", -1); chk(l, d->status, 4, "status", -1);
+        chk(l, d->kv, 512, "swa_kv", -1); chk(l, d->kvs, 16, "swa_sc", -1);
+        checks++;
+        if ((d->qr_x != 0) != dsv41_layer_indexes(l->layer) || (d->qr_xs != 0) != (d->qr_x != 0)) bad("qr_x must be stored exactly on index layers", "qr_x");
+        if (d->qr_x) { chk(l, d->qr_x, M * 1280, "qr_x", -1); chk(l, d->qr_xs, M * 40, "qr_xs", -1); }
         break;
     }
     case K_Q_ROPE: {
@@ -412,6 +436,33 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, P2(d->base.task_list), 208 * T, "tasks", -1); chk(l, P2(d->base.out_ptr), M * 5120 * 4, "out", -1);
         break;
     }
+    case K_MOE_MONO: {
+        const Dsv41MoeMonoArgs *m = (const Dsv41MoeMonoArgs *)k;
+        const uint64_t base = Bd.arena_va[Bd.rank];
+        EQ(m->M, M, "M"); EQ(m->E, 384, "E"); EQ(m->top_k, 6, "top_k"); EQ(m->out_mode, 1, "out_mode"); EQ(m->n_dst, 4, "n_dst"); EQ(m->dst_ld, 5120, "dst_ld");
+        EQ(m->timeout_ticks, 10000000, "timeout_ticks"); EQ(m->flags, 0, "flags"); EQ(m->out != 0, 0, "out"); EQ(m->add2 != 0, 0, "add2");
+        checks++;
+        if (m->gate_temp != 1.0f || m->route_scale != 1.5f) bad("router scalars", "gate_temp");
+        chk(l, m->xn, M * 5120 * 2, "xn", -1); chk(l, m->x, M * 5120, "x", -1); chk(l, m->xs, M * 160, "xs", -1);
+        EQ((uint64_t)(uintptr_t)m->xs, base + A.off[B_XQ] + 5120ull * A.max_m, "xs");
+        chk(l, m->rw, 384ull * 5120 * 2, "rw", 4 * W_ROUTER); chk(l, m->bias, 384 * 4, "bias", 4 * W_ROUTER + 1);
+        chk(l, m->w1, 384ull * 576 * 2560, "w1", 4 * W_MOE_GU); chk(l, m->w1s, 384ull * 576 * 160, "w1s", 4 * W_MOE_GU + 1);
+        chk(l, m->w3, 384ull * 576 * 2560, "w3", 4 * W_MOE_GU + 2); chk(l, m->w3s, 384ull * 576 * 160, "w3s", 4 * W_MOE_GU + 3);
+        chk(l, m->sw1, 576ull * 5120, "sw1", 4 * W_SH8_GU); chk(l, m->sw1s, 18 * 160, "sw1s", 4 * W_SH8_GU + 1);
+        chk(l, m->sw3, 576ull * 5120, "sw3", 4 * W_SH8_GU + 2); chk(l, m->sw3s, 18 * 160, "sw3s", 4 * W_SH8_GU + 3);
+        chk(l, m->w2, 384ull * 5120 * 320, "w2", 4 * W_MOE_DN); chk(l, m->w2s, 384ull * 5120 * 20, "w2s", 4 * W_MOE_DN + 1);
+        chk(l, m->sw2, 5120ull * 640, "sw2", 4 * W_SH8_DN); chk(l, m->sw2s, 160 * 20, "sw2s", 4 * W_SH8_DN + 1);
+        chk(l, m->part, M * 384 * 4, "part", -1); chk(l, m->topk_ids, M * 24, "topk_ids", -1); chk(l, m->topk_w, M * 24, "topk_w", -1);
+        chk(l, m->mid, 112 * 640, "mid", -1); chk(l, m->mids, 112 * 20, "mids", -1); chk(l, m->sync, 8192, "sync", -1);
+        EQ((uint64_t)(uintptr_t)m->mid, base + A.off[B_MOE_ACT], "mid"); EQ((const uint8_t *)m->mids - m->mid, 112 * 640, "mids after mid");
+        EQ((uint64_t)(uintptr_t)m->sync, base + A.off[B_MOE_SYNC], "sync"); EQ((uint64_t)(uintptr_t)(m->sync + 1600), base + A.off[B_LAMPORT_ERR], "error word");
+        for (int q = 0; q < 4; ++q) {
+            chk(l, P2(m->dst[q]), M * 5120 * 2, "dst", -1);
+            EQ(m->dst[q], Bd.arena_va[q] + A.off[B_INBOX0 + l->lamport_slot] + (uint64_t)Bd.rank * dsv41_inbox_sub(&A), "dst rank");
+        }
+        mono_seen++;
+        break;
+    }
     case K_CSA2: {
         const Dsv41Csa2CompressArgs *t = (const Dsv41Csa2CompressArgs *)k;
         const int r2 = dsv41_layer_ratio(l->layer) == 2;
@@ -452,10 +503,15 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
 }
 
 static const char *const knames[K_COUNT] = {
-    "embed", "ar_push", "hc_seam", "hc_post", "hc_mix", "eng_gather", "eng_prep", "eng_gate", "gemm_m1", "gemm_m2",
+    [K_MOE_MONO] = "moe_mono",
+    [K_EMBED] = "embed", "ar_push", "hc_seam", "hc_post", "hc_mix", "eng_gather", "eng_prep", "eng_gate", "gemm_m1", "gemm_m2",
     "gemm_m4", "gemm_m6", "comp_proj", "dual_qkv", "q_rope", "csa2", "index_key", "index_iqw", "index_h32", "select",
     "attn", "inv_rope", "to_mxfp8", "router", "router_m16", "swiglu", "moe_gu", "moe_dn", "head", "head16",
-    "top_exchange", "tap", "zero"};
+    "top_exchange", "tap", "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in",
+    [K_GEMM_C512_0] = "gemm_c512_0", [K_GEMM_C512_1] = "gemm_c512_1",
+    [K_GEMM_C512_2] = "gemm_c512_2", [K_GEMM_C512_3] = "gemm_c512_3",
+    [K_GEMM_ENG_128] = "gemm_eng_128", [K_GEMM_ENG_256] = "gemm_eng_256",
+    [K_GEMM_WOB_128X160] = "gemm_wob_128x160"};
 
 /* seams feed the FFN after the layer's attention, else attention; the last one is W_FINAL at layer 40 */
 static void seam_order(void) {
@@ -510,20 +566,133 @@ static int expect_fail(const char *name) {
     return caught;
 }
 
+/* build expected for one weight above the mid threshold: K_GEMM_K4, K_GEMM_M32 or -1 (neither) */
+static int mid_build(int wt, int fuse_epi, int k4, int m32) {
+    if (wt == W_WQKV_A) return k4 & 2 ? K_GEMM_K4 : -1;
+    if (wt == W_COMP) return k4 & 4 ? K_GEMM_K4 : -1;
+    if (!fuse_epi) return -1;
+    if (wt == W_WO_A) return k4 & 1 ? K_GEMM_K4 : m32 & 2 ? K_GEMM_M32 : -1;
+    if (wt == W_WO_B) return k4 & 8 ? K_GEMM_K4 : m32 & 4 ? K_GEMM_M32 : -1;
+    if (wt == W_WQ_B) return k4 & 16 ? K_GEMM_K4 : m32 & 1 ? K_GEMM_M32 : -1;
+    return -1;
+}
+
 int main(void) {
     int ok = 1;
     /* DSV41_SEAM_TG1=1: the same checks with the seam's 1-token groups (counters M u32 at M <= 16) */
     if (getenv("DSV41_SEAM_TG1")) { dsv41_kernels_use_seam_tg1(1); printf("seam tg1 on\n"); }
+    if (getenv("DSV41_SEAM_TG1_MAX")) {   /* the cluster build uses no counters */
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1);
+        if (getenv("DSV41_SEAM_TG1_V2")) dsv41_kernels_use_seam_tg1_v2(1);
+        dsv41_kernels_set_seam_tg1_max((uint32_t)atoi(getenv("DSV41_SEAM_TG1_MAX"))); printf("seam tg1 clusters up to M %u\n", dsv41_seam_tg1_max());
+    }
     if (getenv("DSV41_SEAM_TG2")) { dsv41_kernels_use_seam_tg2(1); printf("seam tg2 on\n"); }
+    const char *c8 = getenv("DSV41_GEMM_C8");   /* partial-buffer GEMMs at M <= 16 */
+    if (c8) { dsv41_kernels_use_gemm_c8_mask(atoi(c8)); printf("gemm c8 mask %d\n", dsv41_gemm_c8_mask()); }
     if (getenv("DSV41_KV4")) { dsv41_kernels_use_kv4(1); printf("kv4 on\n"); }
+    if (getenv("DSV41_WQB_IN")) { dsv41_kernels_use_gemm_k8_mask(31); dsv41_kernels_use_wqb_in(1); printf("wqb_in on\n"); }
+    if (getenv("DSV41_MONO_MOE")) { dsv41_kernels_use_moe_mono(1); printf("moe_mono on\n"); }
     if (getenv("DSV41_SEAM_TG16")) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 on\n"); }
+    if (getenv("DSV41_SEAM_WIDE")) { dsv41_kernels_use_seam_wide(1); printf("seam wide on\n"); }
+    if (getenv("DSV41_SEAM_TG4C")) { dsv41_kernels_use_seam_tg4c(1); printf("seam tg4c on\n"); }
     if (getenv("DSV41_SEAM_TG8")) { dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M); printf("seam tg8 on\n"); }
+    /* DSV41_GEMM_MID_MIN=n: the M32X64 / K4 GEMM builds (masks TEST_M32 / TEST_K4, default all) for n < M <= 96
+     * (M sweep only, no mutations) */
+    const char *mid = getenv("DSV41_GEMM_MID_MIN"), *t32 = getenv("TEST_M32"), *t4 = getenv("TEST_K4");
+    /* TEST_WQKV_MIN=n: start row of W_WQKV_A alone (default 64); the larger of the two limits counts */
+    const char *tq = getenv("TEST_WQKV_MIN");
+    const uint32_t qmin = tq ? (uint32_t)atoi(tq) : 64u;
+    const int m32 = t32 ? atoi(t32) : 7, k4 = t4 ? atoi(t4) : 15;
+    if (mid) {
+        if (tq) dsv41_kernels_set_gemm_mid_min_wqkv_a(qmin);
+        dsv41_kernels_use_gemm_m32_mask(m32); dsv41_kernels_use_gemm_k4_mask(k4);
+        dsv41_kernels_set_gemm_mid_min((uint32_t)atoi(mid)); printf("gemm m32x64 (mask %d) / k4 (mask %d) above M %s\n", m32, k4, mid);
+    }
+    /* TEST_WOA_KS1=1: big2d WO_A keeps one K slice above 192 rows; every other GEMM keeps the planner's split */
+    if (getenv("TEST_WOA_KS1")) {
+        static Dsv41Plan off;
+        int changed = 0;
+        dsv41_kernels_use_gemm_big2d(1);
+        wsizes();
+        for (uint32_t M = 1; M <= PL_MAX_M_BIG; ++M)
+            for (uint32_t f = 0; f <= (PL_FUSE_ZERO | PL_FUSE_EPI); ++f) {
+                const uint32_t flags = f | (M > PL_MAX_M ? PL_MID_PREFILL : 0);
+                const char *why = "";
+                dsv41_kernels_use_woa_ks1(0);
+                if (dsv41_plan_step(&off, M, flags)) return 1;
+                dsv41_kernels_use_woa_ks1(1);
+                if (dsv41_arena_init(&A, PL_MAX_M_BIG, dsv41_moe_tasks_bound(PL_MAX_M_BIG)) || dsv41_plan_step(&P, M, flags)) return 1;
+                if (dsv41_plan_check(&P, &A, &why)) { printf("woa ks1 plan check M=%u flags=%u: %s\n", M, flags, why); return 1; }
+                uint32_t i = 0, j = 0;
+                while (i < P.n && j < off.n) {   /* without PL_FUSE_ZERO a split WO_A has one zero launch more */
+                    const Dsv41Launch *a = &P.l[i], *b = &off.l[j];
+                    if (a->kernel != b->kernel && b->kernel == K_ZERO && M > 192) { ++j; continue; }
+                    if (a->kernel != b->kernel || a->wt != b->wt) { printf("woa ks1 order M=%u launch %u\n", M, i); return 1; }
+                    if (a->wt == W_WO_A && M > 192) {
+                        if (a->g_ks != 1 || a->acc || a->grid_wgs * b->g_ks != b->grid_wgs) { printf("woa ks1 M=%u ks %u grid %u/%u\n", M, a->g_ks, a->grid_wgs, b->grid_wgs); return 1; }
+                        changed += b->g_ks != 1;
+                    } else if (memcmp(a, b, sizeof *a)) { printf("woa ks1 changed launch %u M=%u weight %d\n", i, M, a->wt); return 1; }
+                    ++i; ++j;
+                }
+                if (i != P.n || j != off.n) { printf("woa ks1 length M=%u\n", M); return 1; }
+                if (M == 193 || M == 256 || M == 384 || M == 385) { setup(2); if (run(M, flags, 2, 1)) ok = 0; }
+            }
+        printf("woa ks1: %d launches lose their K split, pointer checks %d, failures %d\n", changed, checks, fails);
+        if (!changed || fails) ok = 0;
+        printf(ok ? "WOA_KS1_OK\n" : "WOA_KS1_FAIL\n");
+        return !ok;
+    }
+    /* TEST_K4_WIDE=n: K4 on big steps up to n rows; every GEMM's build is checked at each M below */
+    const uint32_t wide = getenv("TEST_K4_WIDE") ? (uint32_t)atoi(getenv("TEST_K4_WIDE")) : 0;
+    if (wide) { dsv41_kernels_use_gemm_k4_mask(k4); dsv41_kernels_use_gemm_big2d(1); dsv41_kernels_set_gemm_k4_wide(wide); }
     wsizes();
+    if (wide) {
+        static const uint32_t wm[] = {97, 128, 129, 192, 255, 256, 257, 300, 383, 384, 385, 512, 1024};
+        int n4 = 0;
+        for (unsigned j = 0; j < sizeof wm / sizeof *wm; ++j)
+            for (uint32_t f = 0; f <= (PL_FUSE_ZERO | PL_FUSE_EPI); ++f)
+                for (int rank = 0; rank < 4; ++rank) {
+                    const uint32_t M = wm[j], flags = f | PL_MID_PREFILL;
+                    const char *why = "";
+                    if (dsv41_arena_init(&A, PL_MAX_M_BIG, dsv41_moe_tasks_bound(PL_MAX_M_BIG)) || dsv41_plan_step(&P, M, flags)) return 1;
+                    if (dsv41_plan_check(&P, &A, &why)) { printf("wide plan check M=%u flags=%u: %s\n", M, flags, why); return 1; }
+                    for (uint32_t i = 0; i < P.n; ++i) {
+                        const int wt = P.l[i].wt, got = P.l[i].kernel == K_GEMM_K4;
+                        if (P.l[i].g_n == 0) continue;
+                        const int in = M <= wide, epi = (f & PL_FUSE_EPI) != 0;
+                        const int want = in && (wt == W_SH_GU || (wt == W_WQKV_A && (k4 & 2)) || (wt == W_COMP && (k4 & 4)) ||
+                            (wt == W_WO_A && (k4 & 1) && epi) || (wt == W_WO_B && (k4 & 8) && epi && M <= 256) || (wt == W_WQ_B && (k4 & 16) && epi && M <= 128));
+                        if (got != want) { printf("wide build M=%u flags=%u weight %d: k4 %d want %d\n", M, flags, wt, got, want); return 1; }
+                        if (got && P.l[i].grid_wgs != P.l[i].g_g * (P.l[i].g_n / 32) * ((M + 31) / 32)) { printf("wide grid M=%u weight %d\n", M, wt); return 1; }
+                        n4 += got;
+                    }
+                    setup(rank);
+                    if (run(M, flags, rank, 1)) ok = 0;
+                }
+        printf("k4 wide %u: %d K4 launches, pointer checks %d, failures %d\n", wide, n4, checks, fails);
+        if (!n4 || fails) ok = 0;
+        printf(ok ? "GEMM_WIDE_OK\n" : "GEMM_WIDE_FAIL\n");
+        return !ok;
+    }
     for (uint32_t flags = 0; flags <= (PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED); ++flags)
         for (uint32_t M = 1; M <= PL_MAX_M; ++M)
             for (int rank = 0; rank < 4; ++rank) {
                 if ((flags & PL_FUSE_SHARED) && !(flags & PL_FUSE_MOE)) continue;
                 if (dsv41_arena_init(&A, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) || dsv41_plan_step(&P, M, flags)) return 1;
+                if (mid) {
+                    const char *why = "";
+                    unsigned seen = 0;
+                    if (dsv41_plan_check(&P, &A, &why)) { printf("plan check M=%u flags=%u: %s\n", M, flags, why); return 1; }
+                    for (uint32_t i = 0; i < P.n; ++i) {
+                        const int wt = P.l[i].wt, k = P.l[i].kernel, got = k == K_GEMM_K4 || k == K_GEMM_M32 ? k : -1;
+                        if (P.l[i].g_n == 0) continue;   /* not a GEMM */
+                        const uint32_t from = wt == W_WQKV_A && qmin > (uint32_t)atoi(mid) ? qmin : (uint32_t)atoi(mid);
+                        const int want = M > from ? mid_build(wt, (flags & PL_FUSE_EPI) != 0, k4, m32) : -1;
+                        if (got != want) { printf("GEMM build choice M=%u flags=%u launch %u weight %d: kernel %d, want %d\n", M, flags, i, wt, k, want); return 1; }
+                        seen |= wt == W_WQKV_A ? 1u : wt == W_COMP ? 2u : wt == W_WO_A ? 4u : wt == W_WO_B ? 8u : wt == W_WQ_B ? 16u : 0u;
+                    }
+                    if (seen != 31u) { printf("GEMM weights seen M=%u flags=%u: %u\n", M, flags, seen); return 1; }
+                }
                 setup(rank);
                 if (run(M, flags, rank, !((M == 6 || M == 96) && rank == 1))) ok = 0;
             }
@@ -560,6 +729,7 @@ int main(void) {
     }
     printf("pointer checks: %d, failures: %d\n", checks, fails);
     if (fails) ok = 0;
+    if (mid) { printf(ok ? "GEMM_MID_OK\n" : "GEMM_MID_FAIL\n"); return !ok; }
 
     /* mutations: each must produce at least one failure */
     dsv41_arena_init(&A, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M));
@@ -602,6 +772,17 @@ int main(void) {
         printf("mutation %-40s %s\n", "CSA2 tables longer than M / ratio-1 tails", r1 && r2 ? "caught PASS" : "missed FAIL");
         ok &= r1 && r2;
     }
+    {   /* expert-parallel weights are refused: every MoE kernel here reads the TP4 layout */
+        const char *why = "";
+        uint32_t ub;
+        RESET(); Bd.ep_experts = 1;
+        const int r1 = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+        const int hit = r1 && !strcmp(why, "expert-parallel weights with the TP4 MoE kernels");
+        Bd.ep_experts = 0;
+        const int r2 = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+        printf("mutation %-40s %s\n", "expert-parallel weights", hit && !r2 ? "caught PASS" : "missed FAIL");
+        ok &= hit && !r2;
+    }
     {   /* PL_FUSE_SHARED: shared weights of another layer are caught; a missing FP8 weight id is refused */
         dsv41_plan_step(&Q, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED);
         RESET(); FIND(K_MOE_GU_SH); for (++i; i < (int)P.n && P.l[i].kernel != K_MOE_GU_SH; ++i) {}
@@ -613,6 +794,87 @@ int main(void) {
         const int r1 = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
         printf("mutation %-40s %s\n", "shared DN with the GU FP8 weight id", r1 ? "caught PASS" : "missed FAIL");
         ok &= r1 != 0;
+    }
+    if (dsv41_gemm_c8_mask()) {   /* the builder itself refuses what the blob would silently skip (no plan check here) */
+        const char *why = "";
+        uint32_t ub;
+        int bad8 = 0, n8 = 0;
+        dsv41_plan_step(&Q, 6, PL_FUSE_ZERO | PL_FUSE_EPI);
+        for (int t = 0; t < 2; ++t) for (int m = 0; m < 12; ++m) {
+            RESET(); for (i = 0; i < (int)P.n && !(P.l[i].kernel == K_GEMM_C8 && P.l[i].wt == (t ? W_WO_A : W_WQKV_A)); ++i) {}
+            if (i == (int)P.n) continue;
+            const uint64_t sz = A.size[B_GEMM_PART];
+            switch (m) {
+            case 0: P.l[i].cluster = 0; break;
+            case 1: P.l[i].M = 17; break;
+            case 2: P.l[i].g_n = t ? 2048 : 1024; break;
+            case 3: P.l[i].g_kp = 2048; break;
+            case 4: P.l[i].g_ks = 2; break;
+            case 5: P.l[i].g_flags = PL_G_PLANAR; break;
+            case 6: P.l[i].epi = t ? 0 : 2; break;
+            case 7: P.l[i].wr[P.l[i].n_wr - 1] = B_COUNTERS; break;
+            case 8: P.l[i].grid_wgs /= 8; break;
+            case 9: A.size[B_GEMM_PART] = 65536; break;
+            case 10: P.l[i].wt = W_WQ_B; break;
+            case 11: P.l[i].M = 1; break;
+            }
+            const int r = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+            ++n8; if (!r) { ++bad8; printf("  gemm_c8 builder accepted case %d of weight %d\n", m, t); }
+            A.size[B_GEMM_PART] = sz;
+        }
+        printf("gemm c8: %d WQKV_A and %d WO_A blocks checked, %d of %d wrong launches refused: %s\n", c8_seen[0], c8_seen[1], n8 - bad8, n8, !bad8 && n8 ? "PASS" : "FAIL");
+        ok &= !bad8 && n8 && (c8_seen[1] > 0) == (dsv41_gemm_c8_mask() & 1) && (c8_seen[0] > 0) == (dsv41_gemm_c8_mask() >> 1);
+    }
+    if (dsv41_wqb_in_enabled()) {
+        dsv41_plan_step(&Q, 6, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE);
+        const char *why = "";
+        uint32_t ub;
+        RESET(); FIND(K_WQB_IN); P.l[i].n_rd = 1;
+#define FAIL6(name) do { const int f0 = fails, rc = run(6, P.flags, 1, 1), c = rc < 0 || fails > f0; fails = f0; printf("mutation %-40s %s\n", name, c ? "caught PASS" : "missed FAIL"); ok &= c; } while (0)
+        FAIL6("planner drops reads of wqb_in");
+        RESET(); FIND(K_WQB_IN); for (; i < (int)P.n && !(P.l[i].kernel == K_WQB_IN && P.l[i].n_wr == 4); ++i) {} P.l[i].n_wr = 3;
+        FAIL6("wqb_in on an index layer without qr_x");
+        RESET(); FIND(K_WQB_IN); P.l[i].rd[0] = B_QKV_A;
+        FAIL6("wqb_in declares the accumulator");
+        RESET(); FIND(K_WQB_IN); P.l[i].wt2 = W_NONE;
+        const int r1 = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+        printf("mutation %-40s %s\n", "wqb_in without its norms", r1 ? "caught PASS" : "missed FAIL");
+        ok &= r1 != 0;
+    }
+    if (dsv41_moe_mono_enabled()) {
+        const char *why = "";
+        uint32_t ub;
+        int miss = 0, n = 0;
+        dsv41_plan_step(&Q, 6, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED);
+        for (int m = 0; m < 13; ++m) {
+            RESET(); FIND(K_MOE_MONO);
+            const Dsv41Arena sA = A;
+            Dsv41WRef sw[W_COUNT]; const int L = P.l[i].layer;
+            memcpy(sw, W[L], sizeof sw);
+            switch (m) {
+            case 0: P.l[i].M = 8; break;
+            case 1: P.l[i].M = 17; break;
+            case 2: P.l[i].lamport_slot = 0xFFFF; break;
+            case 3: P.l[i].wt = W_MOE_GU; break;
+            case 4: P.flags &= ~PL_FUSE_SHARED; break;
+            case 5: A.size[B_MOE_SYNC] = 4096; break;
+            case 6: A.off[B_LAMPORT_ERR] -= 4; break;
+            case 7: A.size[B_MOE_ACT] = 65536; break;
+            case 8: W[L][W_ROUTER].b = 0; break;
+            case 9: W[L][W_MOE_GU].d = 0; break;
+            case 10: W[L][W_MOE_DN].a = 0; break;
+            case 11: W[L][W_SH8_GU].c = 0; break;
+            case 12: W[L][W_SH8_DN].b = 0; break;
+            }
+            const int r = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+            ++n; if (!r) { ++miss; printf("  moe_mono builder accepted case %d\n", m); }
+            A = sA; memcpy(W[L], sw, sizeof sw);
+        }
+        RESET(); FIND(K_MOE_MONO); P.l[i].wr[4] = B_SH_ACT;
+        { const int f0 = fails, rc = run(6, P.flags, 1, 1); ++n; if (!(rc < 0 || fails > f0)) { ++miss; printf("  moe_mono scratch not declared: missed\n"); } fails = f0; }
+        RESET(); if (run(6, P.flags, 1, 1)) { ok = 0; printf("  moe_mono clean plan fails\n"); }
+        printf("moe_mono: %d blocks checked, %d of %d wrong launches refused: %s\n", mono_seen, n - miss, n, !miss && mono_seen > 1000 ? "PASS" : "FAIL");
+        ok &= !miss && mono_seen > 1000;
     }
     if (dsv41_kv4()) {   /* the KV4 strides must have been checked on real launches */
         printf("kv4 attention launches with FP4 strides: %d, CSA2 in FP4 writer mode: %d %s\n", kv4_attn, kv4_csa2,

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash serving core: plasm serving/scheduler (continuous batching, paged KV pools, radix prefix
  * cache; built with the 128-token SWA window) -> text batches -> step executor.
  *
@@ -75,7 +76,7 @@ typedef struct Dsv41Serve {
     /* Opt in once after init for synthetic throughput runs only. Keep
      * zero for real output and accuracy. Set synthetic_seed for repeats.
      * Count full-width runs separately from anchor-only and clipped tails. */
-    uint32_t synthetic_405;
+    uint32_t synthetic_al;                              /* hundredths of a token, 100..600; 0 = off */
     uint64_t synthetic_seed, synthetic_full_runs, synthetic_full_accepted;
     /* stats */
     uint64_t steps, seed_steps, verify_steps, mixed_steps, rows, accepted, verify_runs, radix_resumes;
@@ -90,6 +91,8 @@ typedef struct Dsv41Serve {
      * chunk runs in big mid-prefill steps (no logits, <= big rows, <= 16 runs) except the last row of a
      * prompt-final chunk, which joins the decode rows in the normal step (decode capped at SV_BUDGET) */
     uint32_t  big;
+    /* verify group limits (dsv41_serve_wide_decode before init): 16 runs / SV_BUDGET rows unless raised */
+    uint32_t  vruns, vrows;
     /* plain decode (dsv41_serve_plain before init): no DSpark. Every request runs as seed runs, a decoder as one
      * row (its pending anchor), all in one logits step of <= the budget rows (big rows if set, else SV_BUDGET)
      * and <= DSV41_MAX_RUNS runs. For high concurrency (C512_PLAN.md). */
@@ -97,6 +100,8 @@ typedef struct Dsv41Serve {
     uint32_t  carry[SV_MAX_REQS];    /* rows a big step advanced; reported with the final row's completion */
     uint64_t  big_steps, big_rows;
     uint32_t  max_step_rows, max_step_runs;   /* largest step so far */
+    uint32_t  max_verify_rows, max_verify_runs;   /* the same for the verify runs of a step only (no prefill) */
+    uint64_t  narrow_wide_steps;              /* target rows <= SV_BUDGET but draft rows (5 per verify run) above it */
 } Dsv41Serve;
 
 /* cfg: the text config (LUT, Engram specs, plain RoPE table, rot_rows); swa_pages / slots are set here.
@@ -114,6 +119,10 @@ void dsv41_serve_big(uint32_t rows);
  * bounds the prefill that a decode step waits for (TPOT). Call before init. */
 void dsv41_serve_big_mixed(uint32_t rows);
 void dsv41_serve_plain(uint32_t on);
+/* wide DSpark decode steps: verify groups of up to `runs` requests and min(6 * runs, DSV41_DRAFT_VERIFY_M)
+ * rows, 16 (default) <= runs <= DSV41_DRAFT_MAX, so above 16 only in the phase-2 build. Mid-prefill groups
+ * hold as many runs. 0 on success, -1 if the build does not support it. Call before init. */
+int dsv41_serve_wide_decode(uint32_t runs);
 /* DSpark confidence-scheduled verify widths (DSpark Algorithm 1) with
  * SPS(B) = 1e6 / (fixed_us + expert_us * distinct_experts(B)); fixed_us <= 0 turns it off. Any time. */
 void dsv41_serve_conf_sched(double fixed_us, double expert_us);
@@ -127,7 +136,7 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
                       uint32_t max_reqs, uint32_t max_pages_req, uint32_t pool_pages, uint32_t swa_pages,
                       uint32_t *bt_full, uint32_t *bt_swa, uint32_t eos, const char **why);
 /* Synthetic benchmark cuts for a single verify. These change the text. */
-uint32_t dsv41_synthetic405(uint64_t seed, uint64_t id, uint32_t position, uint32_t width);
+uint32_t dsv41_synthetic_len(uint32_t al, uint64_t seed, uint64_t id, uint32_t position, uint32_t width);
 /* prompt is copied; returns the slot or < 0 (-1 does not fit the limits, -2 no memory, -3 no request slot) */
 int dsv41_serve_submit(Dsv41Serve *s, uint64_t req_id, const uint32_t *prompt, uint32_t len, uint32_t max_new);
 /* the same with flags (SV_SUBMIT_IGNORE_EOS); with offload on, may return SV_DEFERRED: the request
