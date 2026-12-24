@@ -39,17 +39,32 @@ class ComputeTest(unittest.TestCase):
     def test_shared_folder_only_gives_all(self):
         self.assertEqual(tags.compute(files("serving/scheduler.asm")), ("all", "serving", ["serving"]))
 
-    def test_engine_beats_shared_areas(self):
+    def test_ties_go_by_area_order(self):
         arch_tag, area_tag, labels = tags.compute(
             files("serving/scheduler.asm", "arch/gfx1250/engines/muse_spark/x.asm", "toolchain/isa/a.inc")
         )
         self.assertEqual((arch_tag, area_tag), ("gfx1250", "muse_spark"))
         self.assertEqual(labels, ["gfx1250", "serving", "toolchain"])
 
-    def test_fixed_priority_ignores_line_counts(self):
+    def test_area_with_most_lines_wins(self):
         big = files("ci/check_comment_slop.py", changes=500)
         small = files("toolchain/verify/amdgpu.py", changes=1)
-        self.assertEqual(tags.compute(big + small)[1], "toolchain")
+        self.assertEqual(tags.compute(big + small)[1], "ci")
+
+    def test_small_engine_edit_does_not_name_a_ci_pr(self):
+        result = tags.compute(
+            files(".github/workflows/build.yml", changes=144)
+            + files("arch/gfx1201/engines/qwen4-dflash2/cpu_drafter/Makefile", changes=8)
+        )
+        self.assertEqual(result, ("gfx1201", "ci", ["ci", "gfx1201"]))
+
+    def test_engines_count_together_against_other_areas(self):
+        result = tags.compute(
+            files("arch/gfx1250/engines/ergo/a.asm", changes=30)
+            + files("arch/gfx1250/engines/muse_spark/b.asm", changes=40)
+            + files("arch/gfx1250/tests/ergo/t.py", changes=50)
+        )
+        self.assertEqual(result[1], "muse_spark")
 
     def test_engine_with_most_lines_wins(self):
         result = tags.compute(
@@ -90,30 +105,53 @@ class ComputeTest(unittest.TestCase):
         self.assertEqual(tags.compute(moved), ("gfx1151", "tests", ["gfx1151", "tests"]))
 
 
+class TouchedAreasTest(unittest.TestCase):
+    def test_areas_engines_and_docs(self):
+        touched = tags.touched_areas(files("arch/gfx1250/engines/Ergo/a.asm", "ci/x.py", "README.md"))
+        self.assertEqual(touched, {"ergo", "ci", "docs"})
+
+    def test_no_docs_without_md(self):
+        self.assertEqual(tags.touched_areas(files("serving/scheduler.asm")), {"serving"})
+
+
 class RetitleTest(unittest.TestCase):
     def test_plain_title(self):
         self.assertEqual(
-            tags.retitle("perf(gfx1250): add X", "gfx1250", "muse_spark", ENGINES),
+            tags.retitle("perf(gfx1250): add X", "gfx1250", "muse_spark", ENGINES, {"muse_spark"}),
             "[gfx1250][muse_spark] perf(gfx1250): add X",
         )
 
     def test_replaces_stale_managed_tags(self):
         self.assertEqual(
-            tags.retitle("[gfx950][qwen4] Fix X", "gfx1250", "muse_spark", ENGINES),
+            tags.retitle("[gfx950][qwen4] Fix X", "gfx1250", "muse_spark", ENGINES, {"muse_spark"}),
             "[gfx1250][muse_spark] Fix X",
         )
 
     def test_keeps_other_leading_tags(self):
         self.assertEqual(
-            tags.retitle("[WIP] [all][docs] Fix X", "gfx950", "qwen4", ENGINES), "[gfx950][qwen4] [WIP] Fix X"
+            tags.retitle("[WIP] [all][docs] Fix X", "gfx950", "qwen4", ENGINES, {"qwen4"}),
+            "[gfx950][qwen4] [WIP] Fix X",
         )
 
     def test_keeps_tags_after_the_subject_starts(self):
-        self.assertEqual(tags.retitle("Fix [gfx950] offsets", "all", "ci", ENGINES), "[all][ci] Fix [gfx950] offsets")
+        self.assertEqual(
+            tags.retitle("Fix [gfx950] offsets", "all", "ci", ENGINES, {"ci"}), "[all][ci] Fix [gfx950] offsets"
+        )
 
     def test_in_sync_title_is_unchanged(self):
         title = "[gfx1250][muse_spark] Pack FP8 prefill64 scores"
-        self.assertEqual(tags.retitle(title, "gfx1250", "muse_spark", ENGINES), title)
+        self.assertEqual(tags.retitle(title, "gfx1250", "muse_spark", ENGINES, {"muse_spark"}), title)
+
+    def test_keeps_an_author_area_the_pr_touches(self):
+        self.assertEqual(
+            tags.retitle("[gfx950][CI] Fix every ruff finding", "all", "ergo", ENGINES, {"ci", "ergo", "toolchain"}),
+            "[all][ci] Fix every ruff finding",
+        )
+
+    def test_replaces_an_author_area_the_pr_does_not_touch(self):
+        self.assertEqual(
+            tags.retitle("[gfx950][serving] Fix X", "gfx950", "qwen4", ENGINES, {"qwen4"}), "[gfx950][qwen4] Fix X"
+        )
 
 
 class LabelTest(unittest.TestCase):

@@ -4,8 +4,10 @@
 """Keep a pull request's title tags, labels and assignees in sync with its changed files.
 
 Title: "[arch][area] subject" (AGENTS.md, PR-1). The arch tag is the one arch the PR touches, or
-"all". The area tag is the first area in AREA_ORDER that the PR's code touches; for an engine it is
-the engine folder name. A PR that changes only md files gets "docs".
+"all". The area tag is the area with the most changed lines of code, ties going to the one earlier
+in AREA_ORDER; for an engine it is the folder name of the engine with the most changed lines. An
+area tag already in the title stays when the PR touches that area, so the author can pick it. A PR
+that changes only md files gets "docs".
 Labels: one per arch touched, plus the shared areas in SHARED_AREAS. Only these labels are added
 or removed; other labels belong to people.
 Assignees: the PR author and every commit author with a GitHub login. Existing assignees stay.
@@ -46,6 +48,7 @@ AREA_LABEL_COLORS = {
     "docs": "0075ca",
 }
 MAX_ASSIGNEES = 10  # GitHub's limit per issue or PR
+MAX_LISTED_FILES = 3000  # GitHub lists at most this many changed files of a PR
 TOP_LEVEL_AREAS = {
     "serving": "serving",
     "toolchain": "toolchain",
@@ -84,36 +87,55 @@ def area_of(path):
     return "ci", None
 
 
+def line_counts(files):
+    """(changed lines per area, changed lines per engine) of the PR's code; md files do not count.
+
+    A renamed file counts for the area it moves to.
+    """
+    area_lines = {}
+    engine_lines = {}
+    for f in files:
+        if is_doc(f["filename"]):
+            continue
+        area, engine = area_of(f["filename"])
+        lines = max(f.get("changes", 0), 1)
+        area_lines[area] = area_lines.get(area, 0) + lines
+        if engine:
+            engine_lines[engine] = engine_lines.get(engine, 0) + lines
+    return area_lines, engine_lines
+
+
 def compute(files):
     """Tags and labels for a list of {"filename", "previous_filename", "changes"} dicts.
 
-    A renamed file counts for the arch it leaves and the arch it enters, but its area is the one
-    it moves to. Returns (arch_tag, area_tag, labels): labels is a sorted list.
+    A renamed file counts for the arch it leaves and the arch it enters.
+    Returns (arch_tag, area_tag, labels): labels is a sorted list.
     """
     paths = [p for f in files for p in (f["filename"], f.get("previous_filename")) if p]
     arches = sorted({a for a in map(arch_of, paths) if a})
     arch_tag = arches[0] if len(arches) == 1 else "all"
 
-    code = [f for f in files if not is_doc(f["filename"])]
-    areas = set()
-    engine_lines = {}
-    for f in code:
-        area, engine = area_of(f["filename"])
-        areas.add(area)
-        if engine:
-            engine_lines[engine] = engine_lines.get(engine, 0) + max(f.get("changes", 0), 1)
-
-    if not code:
+    area_lines, engine_lines = line_counts(files)
+    if not area_lines:
         area_tag = "docs"
     else:
-        area_tag = next(a for a in AREA_ORDER if a in areas)
+        area_tag = min(area_lines, key=lambda a: (-area_lines[a], AREA_ORDER.index(a)))
         if area_tag == "engine":
             area_tag = min(engine_lines, key=lambda e: (-engine_lines[e], e))
 
-    labels = set(arches) | {a for a in SHARED_AREAS if a in areas}
-    if not code:
+    labels = set(arches) | {a for a in SHARED_AREAS if a in area_lines}
+    if not area_lines:
         labels.add("docs")
     return arch_tag, area_tag, sorted(labels)
+
+
+def touched_areas(files):
+    """Every area tag the PR can carry: the areas and engines its code touches, and docs if it changes md."""
+    area_lines, engine_lines = line_counts(files)
+    touched = {a for a in area_lines if a != "engine"} | {e.lower() for e in engine_lines}
+    if any(is_doc(f["filename"]) for f in files):
+        touched.add("docs")
+    return touched
 
 
 def is_managed_tag(text, engines):
@@ -121,16 +143,23 @@ def is_managed_tag(text, engines):
     return bool(ARCH_RE.match(word)) or word == "all" or word in AREA_ORDER or word in engines
 
 
-def retitle(title, arch_tag, area_tag, engines):
-    """Replace the leading managed tags of `title` with "[arch][area]". Other leading tags stay."""
+def retitle(title, arch_tag, area_tag, engines, touched):
+    """Replace the leading managed tags of `title` with "[arch][area]". Other leading tags stay.
+
+    The first area tag already in the title replaces `area_tag` when it is in `touched`.
+    """
     rest = title
     kept = []
+    author_area = None
     while match := LEADING_TAG_RE.match(rest):
-        if not is_managed_tag(match.group(1), engines):
+        tag = match.group(1).strip().lower()
+        if not is_managed_tag(tag, engines):
             kept.append(f"[{match.group(1)}]")
+        elif author_area is None and tag in touched:
+            author_area = tag
         rest = rest[match.end() :]
     subject = " ".join([*kept, rest.strip()]).strip()
-    return f"[{arch_tag}][{area_tag}] {subject}".strip()
+    return f"[{arch_tag}][{author_area or area_tag}] {subject}".strip()
 
 
 def is_managed_label(name):
@@ -209,13 +238,15 @@ def main():
     base = f"repos/{repo}"
 
     files = gh_list(f"{base}/pulls/{number}/files", "filename, previous_filename, changes")
-    if len(files) != pr["changed_files"]:
+    if len(files) != min(pr["changed_files"], MAX_LISTED_FILES):
         sys.exit(f"Incomplete file list: {len(files)} of {pr['changed_files']}")
+    if len(files) < pr["changed_files"]:
+        print(f"GitHub lists {len(files)} of the {pr['changed_files']} changed files; tagging from those.")
     commits = gh_list(f"{base}/pulls/{number}/commits", "author")
 
     arch_tag, area_tag, labels = compute(files)
     engines = engine_names(".") | {e for f in files for e in [area_of(f["filename"])[1]] if e}
-    title = retitle(pr["title"], arch_tag, area_tag, engines)
+    title = retitle(pr["title"], arch_tag, area_tag, engines, touched_areas(files))
     if title != pr["title"]:
         print(f"Title: {pr['title']!r} -> {title!r}")
         gh("-X", "PATCH", f"{base}/pulls/{number}", "-f", f"title={title}")
