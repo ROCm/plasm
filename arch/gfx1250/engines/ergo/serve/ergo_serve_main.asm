@@ -62,6 +62,7 @@ extern ergo_attn_bf16kv
 extern ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm, ergo_lm_dense
 extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles, ergo_router_big, ergo_scat_shadd, ergo_attn_gl, ergo_gw_mpar, ergo_gd_max, ergo_gd_tgt
 extern ergo_sh8
+extern ergo_dn2k_wo, ergo_dn2k_sh
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
 extern ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail, ergo_ar1w_max
@@ -184,6 +185,8 @@ s_attn_gl:      db '--attn-gl',0
 s_gw_mpar:      db '--attn-merge-par',0
 s_gd_max:       db '--attn-dec',0
 s_gd_tgt:       db '--attn-dec-wg',0
+s_dn2k_wo:      db '--dn2k-wo',0
+s_dn2k_sh:      db '--dn2k-sh',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
 s_dsp_commit5:  db '--dsp-commit5',0
@@ -230,6 +233,8 @@ int_flag_tbl:
     dq s_router_fused, ergo_router_fused ; 1: small steps (<= 224 rows) run router GEMM, top-8 and expert buckets as one dispatch
     dq s_router_big, ergo_router_big    ; larger steps of up to this many rows (at most 2,048; 0 = off) do so too, with 64-row router tiles
     dq s_scat_shadd, ergo_scat_shadd    ; steps of up to this many rows with the shared expert on the second queue (0 = off): one kernel scatters and adds it
+    dq s_dn2k_wo,    ergo_dn2k_wo       ; steps of up to this many rows (at most 64; 0 = off) run o_proj through k_cb_dn2k_mNN_ergo
+    dq s_dn2k_sh,    ergo_dn2k_sh       ; ... the shared expert's down projection
     dq s_shq2_max,   ergo_shq2_max      ; ... in steps of up to this many rows
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
     dq s_fast_topk,  ergo_fast_topk     ; 1: one-pass top-K sampling kernel for the target and the drafter

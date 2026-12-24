@@ -421,7 +421,9 @@ default rel
 %define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
 %define CK_GQA_MERGE_PAR        (CK_ATTN_GL_MERGE + 1)  ; kernels/k_cb_gqa_splitkv_merge_par_ergo: the merge with a wave every 32 splits (--attn-merge-par)
 %define CK_ATTN_BF16_DEC        (CK_GQA_MERGE_PAR + 1)  ; kernels/k_cb_attn_bf16_dec_ergo: k_cb_attn_bf16_q8 for steps of few rows (--attn-dec)
-%define CK_REQUIRED             (CK_ATTN_BF16_DEC + 1)  ; ids below: always loaded
+%define CK_DN2K                 (CK_ATTN_BF16_DEC + 1)  ; kernels/k_cb_dn2k_mNN_ergo, NN = 16, 32, 48, 64: o_proj and shared down of small steps
+%define CK_DN2K_N               4                       ;   (--dn2k-wo, --dn2k-sh; plain, push and owner push in one image: Y = pointer, 0, 1)
+%define CK_REQUIRED             (CK_DN2K + CK_DN2K_N)   ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -715,6 +717,10 @@ kn_gl_a: db 'k_cb_attn_gl_bf16_ergo.bin',0
 kn_gl_m: db 'k_cb_attn_gl_merge_ergo.bin',0
 kn_mrg_par: db 'k_cb_gqa_splitkv_merge_par_ergo.bin',0
 kn_attn_dec: db 'k_cb_attn_bf16_dec_ergo.bin',0
+kn_dn2k_16: db 'k_cb_dn2k_m16_ergo.bin',0
+kn_dn2k_32: db 'k_cb_dn2k_m32_ergo.bin',0
+kn_dn2k_48: db 'k_cb_dn2k_m48_ergo.bin',0
+kn_dn2k_64: db 'k_cb_dn2k_m64_ergo.bin',0
 kn_sh16_u: db 'k_cb_sh16_up_ergo.bin',0
 kn_sh16_d: db 'k_cb_sh16_dn_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
@@ -725,6 +731,7 @@ kn_lm_dense: db 'ergo_dense_lmhead.bin',0
 align 8
 global cb_dg_geom                       ; benchmark hook
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
+%include "ergo_dn2k.inc"                ; cb_dn2k_geom: the same record for CK_DN2K + 0..3
 
 align 4
 cb_t4df_geom:                           ; barrier-free expert GEMMs, 16 / 32 / 64-row tiles: up LDS, down LDS, up / down threads a tile
@@ -762,6 +769,7 @@ cb_kname_tbl:
     dq kn_ssa
     dq kn_gl_a, kn_gl_m
     dq kn_mrg_par, kn_attn_dec
+    dq kn_dn2k_16, kn_dn2k_32, kn_dn2k_48, kn_dn2k_64
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
     dq kn_mono, kn_mono_gl, kn_mono_a, kn_mono_f
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
@@ -941,6 +949,9 @@ ergo_scat_shadd:    dd 0                ; steps of up to this many rows whose sh
                                         ;    scatters the expert rows and adds the shared expert's normed rows (k_cb_moe_scat_shadd_ergo)
 cb_ssa_now:         dd 0                ; this step takes that path
 global ergo_scat_shadd
+ergo_dn2k_wo:       dd 64               ; steps of up to this many rows (at most 64; 0 = off) run o_proj through k_cb_dn2k_mNN_ergo: one
+ergo_dn2k_sh:       dd 64               ;    workgroup a CU with 32 output columns and all of K; .. the shared expert's down projection
+global ergo_dn2k_wo, ergo_dn2k_sh
 cb_dg_nobar:        dd 0                ; cb_disp_dense: enqueue without the barrier bit
 cb_dg_alt:          dd 0                ; cb_disp_dense: second split-K scratch area (runs beside another split-K GEMM)
 ergo_attn_bf16:     dd 1                ; 1: all target attention in BF16 compute (AgentX rule; KV stays FP8):
@@ -4465,6 +4476,7 @@ cb_disp_sh_new:
 ; cb_disp_dense(edi = g, esi = site DG_*, rdx = Y, rcx = X_bf16, r8 = W_bf16, r9d = M)
 ; cb_dg_nobar = 1: no barrier bit (starts beside the previous dispatch; Gluon images only); cb_dg_alt = 1: second scratch area
 ; cb_dg_push = 1 (site WO, M <= 256, ergo_dense_gl): push build, Y is not written
+; Sites WO and SHDN of up to [ergo_dn2k_wo] / [ergo_dn2k_sh] rows take k_cb_dn2k_mNN_ergo instead (same kernarg; Y = 0: push, 1: owner push)
 ; Y[M, N] = X[M, K] W[N, K]^T for one Ergo dense GEMM site (N, K, epilogue fixed per site, ergo_dense_sel.inc):
 ; the site's M ranges pick a Gluon image (one dispatch: split-K fixup and epilogue in-kernel, relu(y)^2 -> bf16 on
 ; the relu2 sites), or -1 = cb_disp_gemm_bf16_opt (relu2 sites: GEMM f32 into ws.ffn_mid, relu2, f32 -> bf16 into Y,
@@ -4499,6 +4511,25 @@ cb_disp_dense:
     jmp     .sel
 .hit:
     mov     eax, [rax + 4]
+    lea     rcx, [ergo_dn2k_wo]
+    cmp     esi, DG_WO
+    je      .dn2k
+    lea     rcx, [ergo_dn2k_sh]
+    cmp     esi, DG_SHDN
+    jne     .no_dn2k
+.dn2k:
+    cmp     r15d, [rcx]
+    ja      .no_dn2k
+    cmp     dword [ergo_ar_own_img], 0
+    jne     .no_dn2k
+    lea     ecx, [r15d - 1]
+    cmp     ecx, 16 * CK_DN2K_N
+    jae     .no_dn2k
+    mov     eax, ecx
+    shr     eax, 4
+    add     eax, CK_DN2K
+    jmp     .kid_sel
+.no_dn2k:
     cmp     dword [cb_dg_push], 2
     jne     .kid_sel
     mov     eax, [ergo_ar_own_img]
@@ -4542,6 +4573,9 @@ cb_disp_dense:
     cmp     dword [cb_dg_push], 2
     jne     .push_all
     add     edx, [cb_at + CbAt.rs]
+    cmp     dword [rsp + 8], CK_DN2K
+    jb      .push_rs
+    mov     qword [rax + 0x00], 1   ; k_cb_dn2k_*: Y = 1 = owner push
 .push_rs:                           ; owner push: Inbox p = RS inbox of GPU p + slot + (g << 24), the own one + CB_AR2P_OWN_OFF
     mov     rsi, [cb_lamp_rs + rcx*8]
     add     rsi, rdx
@@ -4581,9 +4615,14 @@ cb_disp_dense:
     mov     qword [rax + 0x50], 0   ; global_scratch
     mov     qword [rax + 0x58], 0   ; profile_scratch
     mov     ebp, [rsp + 8]
-    sub     ebp, CK_DG_BASE
-    shl     ebp, 5
+    lea     rcx, [cb_dn2k_geom]
+    cmp     ebp, CK_DN2K
+    jae     .geom_dn2k              ; (ids from CK_DN2K on: only these come here)
     lea     rcx, [cb_dg_geom]
+    sub     ebp, CK_DG_BASE - CK_DN2K
+.geom_dn2k:
+    sub     ebp, CK_DN2K
+    shl     ebp, 5
     add     rbp, rcx                ; rbp = geometry entry: BM, N / BN, SPLIT_K, LDS, BLOCK
     mov     eax, r15d
     add     eax, [rbp + 0]
@@ -4596,6 +4635,8 @@ cb_disp_dense:
     mov     r15d, eax
     mov     edi, ebx
     mov     esi, [rsp + 8]
+    cmp     esi, CK_DN2K
+    jae     .kid_ok                 ; Y tells it where the output goes
     cmp     dword [cb_dg_push], 0
     je      .kid_ok
     cmp     dword [cb_dg_push], 2
