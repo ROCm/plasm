@@ -891,7 +891,7 @@ global ergo_attn_gl
 ergo_gw_mpar:       dd 64               ; steps of up to this many rows without prefill tiles merge the global layers' splits with
                                         ;    k_cb_gqa_splitkv_merge_par_ergo (a wave every 32 splits), 0: k_cb_gqa_splitkv_merge_bf16_ergo
 global ergo_gw_mpar
-ergo_gd_max:        dd 64               ; steps of up to this many rows without prefill tiles run the global layers' attention with
+ergo_gd_max:        dd 0                ; steps of up to this many rows without prefill tiles run the global layers' attention with
                                         ;    k_cb_attn_bf16_dec_ergo and splits that differ by at most one chunk (cb_build_gd), 0: k_cb_attn_bf16_q8_ergo
 ergo_gd_tgt:        dd CB_GD_MAX_WG     ; its workgroups, at most CB_GD_MAX_WG
 global ergo_gd_max, ergo_gd_tgt
