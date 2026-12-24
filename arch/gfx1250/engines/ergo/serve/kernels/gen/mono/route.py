@@ -9,6 +9,7 @@
         T8CNT; R.AM = AMASK, R.NEX = number of active local experts"""
 from . import lds as L
 from . import regs as R
+from . import stamps as ST
 from .asm import S
 from .boxes import BOX
 from .phase import Phase
@@ -104,7 +105,7 @@ class Route(Phase):
 
     def prefetch(self, a, sy, rf, under):
         """router_bias for the CUs with a row. A short wait for the pointer, under the long wait of `under`"""
-        skip, bias = a.newlabel("rp"), rf.v(8, 2, "router_bias")
+        skip, bias = a.newlabel("rp"), rf.v(8, 2, "router_bias", top=True)
         a.i(f"s_cmp_ge_u32 {R.C}, {R.M}")
         a.br("scc1", skip)
         self.load_bias(a, sy, rf, bias)
@@ -124,6 +125,8 @@ class Route(Phase):
         """z: 8 logits a lane. Every lane ends with the 8 winners; lane l stores 16 bytes: copy l >> 2, piece l & 3"""
         s, keys, spare, other = rf.v(8, 2, "scores"), rf.v(16, 2, "keys"), rf.v(8, 2, "spare keys"), rf.v(16, 2, "keys of the partner lane")
         r8 = range(8)
+        ST.sub(a, self.cfg, "top8", 18)
+        self.alu_probe(a, s, keys, spare, other)
         a.smov(T[0], 0xBFB8AA3B)                                    # -log2(e)
         for j in r8:
             a.i(f"v_mul_f32_e32 {s[j]}, {T[0]}, {z[j]}")
@@ -147,8 +150,11 @@ class Route(Phase):
         for j in r8:
             a.i(f"v_mov_b32_e32 {keys[2 * j]}, {low[j]}")
         k = Keys([keys.sub(2 * j, 2) for j in r8], [spare.sub(2 * j, 2) for j in range(4)])
+        ST.sub(a, self.cfg, "top8", 19)
         k.sort(a)
+        ST.sub(a, self.cfg, "top8", 20)
         k.merges(a, other, T[10])
+        ST.sub(a, self.cfg, "top8", 21)
         e, w, t = other.sub(0, 8), other.sub(8, 8), z
         for j in r8:
             a.i(f"v_and_b32_e32 {e[j]}, 0xff, {k.k[j][0]}")
@@ -158,6 +164,7 @@ class Route(Phase):
         for j in r8:
             a.ds_load(w[j], t[j], 0, "score")
         a.dneed("score")
+        ST.sub(a, self.cfg, "top8", 22)
         tot = t[0]
         a.i(f"v_add_f32_e32 {tot}, 0, {w[0]}")
         for j in range(1, 8):
@@ -177,7 +184,58 @@ class Route(Phase):
         for j in range(4):
             a.i(f"v_cndmask_b32_e64 {out[j]}, {out[j]}, {e[4 + j]}, {T[3]}")
         a.store(vdst, out, dst, o8, "DEV")
+        ST.sub(a, self.cfg, "top8", 23)
         rf.free(s, keys, spare, other)
+
+    def alu_probe(self, a, s, keys, spare, other):
+        """MONO_SUB=alu<n>: time of 32 instructions of a kind (scratch registers only)"""
+        kinds = {
+            "aluA": (lambda n: f"v_cmp_gt_u64_e64 {T[n % 8]}, {other.sub(2 * (n % 8), 2)}, {keys.sub(2 * (n % 8), 2)}",
+                     lambda n: f"v_cndmask_b32_e64 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}, {T[n % 8]}",
+                     lambda n: f"v_cmp_gt_u32_e64 {T[n % 8]}, {other[n % 16]}, {keys[n % 16]}",
+                     lambda n: f"v_max_u32_e32 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}",
+                     lambda n: f"v_max_u32_e32 {keys[0]}, {other[n % 16]}, {keys[0]}"),
+            "aluB": (lambda n: f"v_mov_b32_dpp {keys[n % 16]}, {other[n % 16]} row_xmask:4 row_mask:0xf bank_mask:0xf",
+                     lambda n: f"v_exp_f32_e32 {keys[n % 16]}, {other[n % 16]}",
+                     lambda n: f"v_cmp_gt_u32_e64 {T[n % 8]}, {other[n % 16]}, {s[n % 8]}" if n % 2 == 0 else f"v_cndmask_b32_e64 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}, {T[(n - 1) % 8]}",
+                     lambda n: f"v_max_num_f32_e32 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}",
+                     lambda n: f"v_pk_add_f32 {keys.sub(2 * (n % 8), 2)}, {other.sub(2 * (n % 8), 2)}, {other.sub(2 * (n % 8), 2)}")}
+        if ST.SUB == "aluC":                                        # 1 round, then 17 rounds: 16 rounds with the code in the cache
+            ST.mark(a, self.cfg, 18, True)
+            for i, (f, n) in enumerate(((kinds["aluA"][0], 1), (kinds["aluA"][0], 17), (kinds["aluA"][1], 17), (kinds["aluA"][3], 17), (kinds["aluA"][4], 17))):
+                lb = a.newlabel("ap")
+                a.smov(T[10], n)
+                a.label(lb)
+                for m in range(32):
+                    a.i(f(m))
+                a.i(f"s_sub_co_u32 {T[10]}, {T[10]}, 1")
+                a.i(f"s_cmp_lg_u32 {T[10]}, 0")
+                a.br("scc1", lb)
+                ST.mark(a, self.cfg, 19 + i, True)
+            return
+        if ST.SUB == "aluD":                                        # does s_prefetch_inst_pc_rel work: cold, prefetched 2 us before, 2 us of sleep only
+            ST.mark(a, self.cfg, 18, True)
+            for i in range(3):
+                lb = a.newlabel("ad")
+                if i:
+                    if i == 1:
+                        a.t(f"    dd 0xF404A7C0, 0xF8000000 | (({lb} - $) & 0xFFFFFF)")
+                    a.i("s_sleep 70")
+                    ST.mark(a, self.cfg, 18 + 2 * i, True)
+                a.br("", lb)
+                a.t("    times 256 dd 0xBF800000")
+                a.label(lb)
+                for m in range(64):
+                    a.i(kinds["aluA"][1](m))
+                ST.mark(a, self.cfg, 19 + 2 * i, True)
+            return
+        if ST.SUB not in kinds:
+            return
+        ST.mark(a, self.cfg, 18, True)
+        for i, f in enumerate(kinds[ST.SUB]):
+            for n in range(32):
+                a.i(f(n))
+            ST.mark(a, self.cfg, 19 + i, True)
 
     def rows(self, a, sy, rf):
         """P8a"""
@@ -214,15 +272,18 @@ class Route(Phase):
         o8 = t8.addr(a, dst, par=R.PAR, row=R.C)
         o = BOX["LOGP"].addr(a, src, row=R.C, h=(R.W, 2, 0))
         sy.poll([Op(z.sub(4 * i, 4), R.VL16, src, o + 512 * i) for i in range(4)], self.site(1))
+        ST.mark(a, self.cfg, 15)
         y = z.sub(0, 8)
         for i in range(0, 8, 2):
             a.i(f"v_pk_add_f32 {y.sub(i, 2)}, {y.sub(i, 2)}, {z.sub(8 + i, 2)}")
         sy.red(0, R.W, 8, y, tmp, lambda: self.top8(a, rf, y, bias, low, dst, o8, vd), self.site(2))
+        ST.mark(a, self.cfg, 16)
         a.label(skip)
         rf.free(bias, src, dst, low, z, tmp, vd)
 
     def run(self, a, sy, rf):
-        self.rows(a, sy, rf)
+        if self.cfg.phases[0] == 7 or self.cfg.phases[0] == 8:     # else P7 has called it
+            self.rows(a, sy, rf)
         a.c("P8: one lane a pick: row 4 w + (l >> 3), pick l & 7")
         p, mask = rf.s(2, name="T8"), rf.s(name="lanes with a row")
         va, w, e, row, le, t, bit = rf.v(), rf.v(name="weight"), rf.v(name="expert"), rf.v(name="row"), rf.v(name="local expert"), rf.v(), rf.v(2, 2)
@@ -270,6 +331,7 @@ class Route(Phase):
         a.label(nolocal)
         a.exec_(-1)
         a.label(none)
+        ST.mark(a, self.cfg, 17)
         sy.arrive("T8CNT")
         sy.await_all("T8CNT", self.site(4))
         a.ds_load(bit, R.VZERO, L.AMASK, "mask")

@@ -20,6 +20,8 @@ class Cfg:
     flag: str = "readback"                         # landing flag: plain | readback | barrier
     nodrain: frozenset = field(default_factory=frozenset)   # test builds: drains left out
     T: int = 1
+    ahead: int = 2                                 # phases whose code is prefetched at the start of a phase
+    stamps: bool = False                           # test builds: stamps.py
 
     @property
     def whole(self):

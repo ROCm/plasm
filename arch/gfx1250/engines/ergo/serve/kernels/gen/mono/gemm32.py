@@ -3,6 +3,7 @@
 """gemm32.py: P5 o_proj and P10 shared down (DESIGN.md 6.6): BF16 rows x 2048 columns -> 8192 hidden columns, one stripe of 32 a CU, pushed
 to the inboxes of the 4 GPUs. The example of README.md."""
 from . import regs as R
+from . import stamps as ST
 from .asm import S
 from .belt import load_block, row_addr
 from .boxes import BOX
@@ -19,6 +20,8 @@ class Gemm32(Phase):
         self.needs, self.gives, self.cells = (src,), (dst,), (cell,)
 
     def run(self, a, sy, rf):
+        g5 = f"p{self.num}"
+        ST.sub(a, self.cfg, g5, 18)
         inbox, src = rf.s(8, name="inbox pointers"), rf.s(2, name="source")
         w = rf.v(128, 2, "weights: 2 x 16 outputs x 8 K blocks")
         x = rf.v(64, 2, "x: 8 K blocks")
@@ -33,19 +36,23 @@ class Gemm32(Phase):
             for b in range(8):
                 load_block(a, w.sub(64 * g + 8 * b, 8), va, b, "w")
             sy.release(cell)
+        ST.sub(a, self.cfg, g5, 19)
 
         a.c("input: columns 256 w ..+255 of all rows, from the copy of this XCD")
         o = BOX[self.src].addr(a, src, copy=R.K, block=(R.W, 16, 0))
         a.exec_(R.XT)
         sy.poll([Op(x.sub(4 * i, 4), R.VTILE, src, o + 512 * i) for i in range(16)], self.site(1))
         a.exec_(-1)
+        ST.sub(a, self.cfg, g5, 20)
 
         for b in range(8):
             for g in range(2):
                 a.wmma(y.sub(8 * g, 8), w.sub(64 * g + 8 * b, 8), x.sub(8 * b, 8), first=b == 0)
+        ST.sub(a, self.cfg, g5, 21)
 
         a.wait0("km")
         sy.drain(self.rule)
+        ST.sub(a, self.cfg, g5, 22)
         rowv = va                                                   # stored: row lane & 15, columns 8 (lane >> 4) + register, F32
         a.i(f"v_and_b32_e32 {rowv}, 15, {R.VLANE}")
         a.i(f"v_lshlrev_b32_e32 {rowv}, 7, {rowv}")
@@ -59,6 +66,7 @@ class Gemm32(Phase):
             for i in range(8):
                 a.i(f"v_cvt_pk_bf16_f32 {bf[i]}, {y[2 * i]}, {y[2 * i + 1]}")
             sy.push(BOX[self.dst], bf, inbox)
+            ST.sub(a, self.cfg, g5, 23)
 
         sy.red(0, R.W, 8, y, x.sub(0, 32), last, self.site(2),
                st=(rowv, [0, 16, 64, 80]), ld=(lane32, [0, 16, 1024, 1040]))

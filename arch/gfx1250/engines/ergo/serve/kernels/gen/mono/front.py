@@ -11,6 +11,7 @@ up matrix, both for the hidden columns of slice h. Weights go to registers befor
 x comes from XF and XF8. A build that starts with P7 (the cut 7-14) has no P6: there x is x_bf16, and CU r < M makes row r of XF8 first."""
 from . import lds as L
 from . import regs as R
+from . import stamps as ST
 from .asm import S
 from .belt import load_block, row_addr
 from .boxes import BOX
@@ -26,10 +27,84 @@ class Front(Phase):
     waves = "C"
     needs, gives = ("XF",), ("XF8", "LOGP", "SPP")                 # XF8: written here only when phases 1-6 are not in the image
     cells, lds = ("RT", "SU"), ("BANK0", "XIN", "XE")
+    prefetch_under, key = 6, "P7 router weights"
 
     @property
     def first(self):
         return self.cfg.phases[0] == 7
+
+    # ---- router
+    def prefetch(self, a, sy, rf, under):
+        """router weights, under the wait of P6"""
+        half, j, va = rf.s(name="router cell"), T[0], rf.v(name="LDS address")
+        wr = rf.v(16, 2, "router: 16 experts x 2 K blocks", top=True)
+        a.c("router weights: K blocks 2 w, 2 w + 1 = blocks 2 (w & 3), +1 of cell w >> 2")
+        a.i(f"s_lshr_b32 {half}, {R.W}, 2")
+        cell = sy.take("RT", 0, k=half, site=self.site(5))
+        row_addr(a, va, cell)
+        a.i(f"s_and_b32 {j}, {R.W}, 3")
+        a.i(f"s_lshl_b32 {T[1]}, {j}, 7")
+        a.i(f"s_lshr_b32 {j}, {j}, 1")
+        a.i(f"s_lshl4_add_u32 {j}, {j}, {T[1]}")
+        a.i(f"v_add_nc_u32_e32 {va}, {j}, {va}")
+        for b in range(2):
+            load_block(a, wr.sub(8 * b, 8), va, b, "wr")
+        sy.release(cell)
+        rf.free(half, va)
+        rf.hold(self.key, wr)
+
+    def router(self, a, sy, rf, wr, x, acc, buf):
+        """x of the wave's columns -> XIN; its part of the router, the sum of the 8 waves -> LOGP. x 16, acc 8, buf 32 free VGPRs"""
+        px, pl, va, vr = rf.s(2, name="x"), rf.s(2, name="LOGP"), rf.v(name="LDS address"), rf.v(name="router lanes")
+        logp, blk = BOX["LOGP"], T[0]
+        ol = logp.addr(a, pl, h=R.H, n=R.N)
+        assert logp.stride["row"] == 16384                         # vr = 16384 (l & 15) + 32 (l >> 4)
+        a.i(f"v_and_b32_e32 {va}, 15, {R.VLANE}")
+        a.i(f"v_lshrrev_b32_e32 {R.VS[0]}, 4, {R.VLANE}")
+        a.i(f"v_lshlrev_b32_e32 {R.VS[1]}, 5, {R.VS[0]}")
+        a.i(f"v_lshl_or_b32 {vr}, {va}, 14, {R.VS[1]}")
+        if self.first:
+            a.i(f"s_lshl_b32 {T[1]}, {R.H}, 10")
+            a.i(f"s_lshl_b32 {T[2]}, {R.W}, 7")
+            a.sadd(T[1], T[1], T[2])
+            a.add64(px, self.xb, T[1])
+            a.i(f"v_lshlrev_b32_e32 {R.VS[1]}, 4, {R.VS[0]}")
+            vx = rf.v(name="x_bf16 lanes")
+            a.i(f"v_lshl_or_b32 {vx}, {va}, 14, {R.VS[1]}")
+            a.c("x of all rows, columns 64 w ..+63 of the slice: written before the launch, no marks")
+            a.exec_(R.XT)
+            for i in range(4):
+                a.load(x.sub(4 * i, 4), vx, px, 32 * i, "x")
+            a.exec_(-1)
+            a.need("x")
+            rf.free(vx)
+        else:
+            a.i(f"s_lshl_b32 {blk}, {R.H}, 5")
+            a.i(f"s_lshl2_add_u32 {blk}, {R.W}, {blk}")
+            ox = BOX["XF"].addr(a, px, block=blk)
+            a.c("x of all rows, columns 64 w ..+63 of the slice")
+            ST.sub(a, self.cfg, "p7", 20)
+            a.exec_(R.XT)
+            sy.poll([Op(x.sub(4 * i, 4), R.VTILE, px, ox + 512 * i) for i in range(4)], self.site(1))
+            a.exec_(-1)
+            ST.sub(a, self.cfg, "p7", 21)
+        a.smul(T[1], R.W, 2048)
+        a.sadd(T[1], T[1], L.XIN.at)
+        a.i(f"v_add_nc_u32_e32 {va}, {T[1]}, {R.VTILE}")
+        for i in range(4):
+            a.ds_store(va, x.sub(4 * i, 4), 512 * i)
+        for b in range(2):
+            a.wmma(acc, wr.sub(8 * b, 8), x.sub(8 * b, 8), first=b == 0)
+
+        def last():
+            a.exec_(R.XT)
+            for i in range(2):
+                a.store(vr, acc.sub(4 * i, 4), pl, ol + 16 * i, "DEV")
+            a.exec_(-1)
+        a.wait0("ds")
+        sy.red(0, R.W, 8, acc, buf, last, self.site(2))
+        ST.sub(a, self.cfg, "p7", 22)
+        rf.free(px, pl, va, vr)
 
     def quantize(self, a, rf):
         """cut 7-14: CU r < M makes row r of XF8 from x_bf16"""
@@ -59,23 +134,13 @@ class Front(Phase):
                 if q.prefetch_under == 6:
                     q.prefetch(a, sy, rf, self)
             self.quantize(a, rf)
-        half, j = rf.s(name="router cell"), T[0]
-        w, wr = rf.v(128, 2, "shared up: 16 outputs x 16 K blocks"), rf.v(16, 2, "router: 16 experts x 2 K blocks")
-        x, acc, buf = rf.v(16, 2, "x: own 2 K blocks"), rf.v(8, 2, "sum"), rf.v(64, 2, "x: 8 K blocks from LDS")
-        va, vr, vp = rf.v(name="LDS address"), rf.v(name="router lanes"), rf.v(name="row, half")
+        if not self.first:                                         # top-8 on the CUs with a row: the whole GPU waits for it, nobody for their shared up
+            next(p for p in self.build.phases if p.num == 8).rows(a, sy, rf)
+        wr, = rf.claim(self.key)
+        w, buf = rf.v(128, 2, "shared up: 16 outputs x 16 K blocks"), rf.v(64, 2, "x: 8 K blocks from LDS")
+        x, acc = rf.v(16, 2, "x: own 2 K blocks"), rf.v(8, 2, "sum")
+        va, vp = rf.v(name="LDS address"), rf.v(name="row, half")
 
-        a.c("router weights: K blocks 2 w, 2 w + 1 = blocks 2 (w & 3), +1 of cell w >> 2")
-        a.i(f"s_lshr_b32 {half}, {R.W}, 2")
-        cell = sy.take("RT", 0, k=half)
-        row_addr(a, va, cell)
-        a.i(f"s_and_b32 {j}, {R.W}, 3")
-        a.i(f"s_lshl_b32 {T[1]}, {j}, 7")
-        a.i(f"s_lshr_b32 {j}, {j}, 1")
-        a.i(f"s_lshl4_add_u32 {j}, {j}, {T[1]}")
-        a.i(f"v_add_nc_u32_e32 {va}, {j}, {va}")
-        for b in range(2):
-            load_block(a, wr.sub(8 * b, 8), va, b, "wr")
-        sy.release(cell)
         a.c("shared up weights")
         for g in range(2):
             cell = sy.take("SU", g)
@@ -85,11 +150,9 @@ class Front(Phase):
             sy.release(cell)
 
         a.c("addresses, all before the wait")
-        px, pl, ps, pe = (rf.s(2, name=n) for n in ("x", "LOGP", "SPP", "XF8"))
+        ps, pe = (rf.s(2, name=n) for n in ("SPP", "XF8"))
         pe2 = rf.s(2, name="XF8, second row")
-        blk = T[0]
-        logp, spp, e = BOX["LOGP"], BOX["SPP"], BOX["XF8"]
-        ol = logp.addr(a, pl, h=R.H, n=R.N)
+        spp, e = BOX["SPP"], BOX["XF8"]
         os_ = spp.addr(a, ps, n=R.N, h=R.H)
         a.smul(T[1], R.W, 64)
         a.add64(ps, ps, T[1])
@@ -102,53 +165,17 @@ class Front(Phase):
         a.add64(pe2, pe, T[1])
         a.smul(T[1], R.W, e.stride["row"])
         a.add64(pe, pe, T[1])
-        # vr = 16384 (l & 15) + 32 (l >> 4): LOGP; vp = 131072 (l & 15) + 32 (l >> 4): SPP
-        assert (logp.stride["row"], spp.stride["row"]) == (16384, 131072)
+        assert spp.stride["row"] == 131072                         # vp = 131072 (l & 15) + 32 (l >> 4)
         a.i(f"v_and_b32_e32 {va}, 15, {R.VLANE}")
         a.i(f"v_lshrrev_b32_e32 {R.VS[0]}, 4, {R.VLANE}")
         a.i(f"v_lshlrev_b32_e32 {R.VS[1]}, 5, {R.VS[0]}")
-        a.i(f"v_lshl_or_b32 {vr}, {va}, 14, {R.VS[1]}")
         a.i(f"v_lshl_or_b32 {vp}, {va}, 17, {R.VS[1]}")
-        if self.first:
-            a.i(f"s_lshl_b32 {T[1]}, {R.H}, 10")
-            a.i(f"s_lshl_b32 {T[2]}, {R.W}, 7")
-            a.sadd(T[1], T[1], T[2])
-            a.add64(px, self.xb, T[1])
-            a.i(f"v_lshlrev_b32_e32 {R.VS[1]}, 4, {R.VS[0]}")
-            vx = rf.v(name="x_bf16 lanes")
-            a.i(f"v_lshl_or_b32 {vx}, {va}, 14, {R.VS[1]}")
-            a.c("x of all rows, columns 64 w ..+63 of the slice: written before the launch, no marks")
-            a.exec_(R.XT)
-            for i in range(4):
-                a.load(x.sub(4 * i, 4), vx, px, 32 * i, "x")
-            a.exec_(-1)
-            a.need("x")
-            rf.free(vx)
-        else:
-            a.i(f"s_lshl_b32 {blk}, {R.H}, 5")
-            a.i(f"s_lshl2_add_u32 {blk}, {R.W}, {blk}")
-            ox = BOX["XF"].addr(a, px, block=blk)
-            a.c("x of all rows, columns 64 w ..+63 of the slice")
-            a.exec_(R.XT)
-            sy.poll([Op(x.sub(4 * i, 4), R.VTILE, px, ox + 512 * i) for i in range(4)], self.site(1))
-            a.exec_(-1)
-        a.smul(T[1], R.W, 2048)
-        a.sadd(T[1], T[1], L.XIN.at)
-        a.i(f"v_add_nc_u32_e32 {va}, {T[1]}, {R.VTILE}")
-        for i in range(4):
-            a.ds_store(va, x.sub(4 * i, 4), 512 * i)
-
-        a.c("router")
-        for b in range(2):
-            a.wmma(acc, wr.sub(8 * b, 8), x.sub(8 * b, 8), first=b == 0)
-
-        def last():
-            a.exec_(R.XT)
-            for i in range(2):
-                a.store(vr, acc.sub(4 * i, 4), pl, ol + 16 * i, "DEV")
-            a.exec_(-1)
-        a.wait0("ds")
-        sy.red(0, R.W, 8, acc, buf.sub(0, 32), last, self.site(2))
+        had = a.newlabel("fr")
+        if not self.first:                                         # CU r < M did it in P6, as soon as x was out
+            a.i(f"s_cmp_lt_u32 {R.C}, {R.M}")
+            a.br("scc1", had)
+        self.router(a, sy, rf, wr, x, acc, buf.sub(0, 32))
+        a.label(had)
         rf.free(wr, x)
 
         a.c("XF8 rows w, w + 8 -> XE")
@@ -169,6 +196,7 @@ class Front(Phase):
         sy.arrive("XINCNT")
         self.reset_point(a, sy, rf, "E2")
         sy.await_all("XINCNT", self.site(4))
+        ST.sub(a, self.cfg, "p7", 23)
 
         a.c("shared up")
         a.i(f"v_add_nc_u32_e32 {va}, 0x{L.XIN.at:x}, {R.VTILE}")
@@ -187,7 +215,7 @@ class Front(Phase):
         for i in range(2):
             a.store(vp, acc.sub(4 * i, 4), ps, os_ + 16 * i, "DEV")
         a.exec_(-1)
-        rf.free(half, w, acc, buf, va, vr, vp, px, pl, ps, pe, pe2, r1)
+        rf.free(w, acc, buf, va, vp, ps, pe, pe2, r1)
         if self.first:
             rf.free(self.xb)
         self.hooks(a, sy, rf)

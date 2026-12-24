@@ -9,6 +9,7 @@ a reduction, and the other six go on to the Q heads of P2.
 XINREL: a CU counts here when all its waves have read XIN for the last time; P2 waits for it at its end, because P3 writes over XIN."""
 from . import lds as L
 from . import regs as R
+from . import stamps as ST
 from .asm import S
 from .belt import load_block, row_addr
 from .boxes import BOX
@@ -92,6 +93,7 @@ class Qkv(Phase):
         a.sadd(R.T[0], R.T[0], XIN)
         a.i(f"v_add_nc_u32_e32 {vt}, {R.T[0]}, {R.VTILE}")
         a.need("x")
+        ST.sub(a, self.cfg, "p1", 18)
         for i in range(4):
             a.ds_store(vt, x.sub(4 * i, 4), 512 * i)
         sy.arrive("XINCNT")
@@ -112,13 +114,16 @@ class Qkv(Phase):
 
         a.c("Q: K 0..255 of the slice")
         cell = sy.take("QKV", 0)
+        ST.sub(a, self.cfg, "p1", 19)
         row_addr(a, va, cell)
         for b in range(8):
             load_block(a, w[0].sub(8 * b, 8), va, b, "w")
         sy.release(cell)                                                     # early: the K / V cell of this loader takes the same slot
         sy.await_all("XINCNT", self.site(1))
+        ST.sub(a, self.cfg, "p1", 20)
         load_x(x, 0)
         cell = sy.take("QKV", 1)
+        ST.sub(a, self.cfg, "p1", 21)
         row_addr(a, va, cell)
         for b in range(8):
             load_block(a, w[1].sub(8 * b, 8), va, b, "w")
@@ -137,6 +142,7 @@ class Qkv(Phase):
         for b in range(8):
             a.wmma(y, w[1].sub(8 * b, 8), x.sub(8 * b, 8))
         store(a, vq, y, qp, o)
+        ST.sub(a, self.cfg, "p1", 22)
         sy.arrive("XINREL")
 
         a.c("K / V: 16 outputs, second half of K first (its x is still there)")
@@ -147,6 +153,7 @@ class Qkv(Phase):
         o = kv_piece(a, qp)
         a.i(f"s_sub_co_u32 {k}, {R.W}, {KV0 - 2}")
         c1 = sy.take("QKV", 2, k=k)
+        ST.sub(a, self.cfg, "p1", 23)
         row_addr(a, va, c1)
         for b in range(8):
             load_block(a, w[1].sub(8 * b, 8), va, b, "w")

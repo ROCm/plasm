@@ -30,8 +30,8 @@ class Regs:
         self.held = {}
         self.vmax = 0
 
-    def _get(self, cls, pool, n, align, name):
-        for r in sorted(pool):
+    def _get(self, cls, pool, n, align, name, top=False):
+        for r in sorted(pool, reverse=top):
             if r % align == 0 and all(x in pool for x in range(r, r + n)):
                 pool.difference_update(range(r, r + n))
                 self.own[(cls.P, r)] = (n, name)
@@ -41,8 +41,9 @@ class Regs:
         raise AssertionError(f"no {n} free {cls.P}-registers for '{name}'; in use: "
                              + ", ".join(f"{k}{r}+{m} {nm}" for (k, r), (m, nm) in sorted(self.own.items()) if k == cls.P))
 
-    def v(self, n=1, align=1, name=""):
-        return self._get(V, self.vf, n, align, name)
+    def v(self, n=1, align=1, name="", top=False):
+        """top: from the upper end, for blocks that are held over several phases"""
+        return self._get(V, self.vf, n, align, name, top)
 
     def s(self, n=1, align=None, name=""):
         return self._get(S, self.sf, n, align or (4 if n >= 4 else 2 if n >= 2 else 1), name)
