@@ -5813,6 +5813,8 @@ _start:
     inc ecx
     jmp .env_cmp
 .env_hit:
+    cmp byte [rdi + rcx + 1],0
+    jne .env_next
     mov al,[rdi + rcx]
     cmp al,'1'
     jne .env_chk0
