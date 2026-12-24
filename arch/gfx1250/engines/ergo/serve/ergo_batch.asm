@@ -167,6 +167,7 @@ default rel
 %define CB_SM_ATTN_PF32_TILES   0x24000         ; AttnTileDesc[<=1024]: the prefill tiles merged to <= 32 tokens (bf16kv)
 %define CB_SM_DQ_LIST           0x28000         ; {slot, n_pages, base, 0}[<=1024]: the dequant pass's requests
 %define CB_SM_GW_DEC            0x2C000         ; u32[<=4096]: work map of the global layers' decode / verify tiles
+%define CB_GD_MAX_WG            1024            ; with --attn-dec it holds 16 B a workgroup (gen/gen_attn_dec_bf16.py, DEC): at most 1,024, 4 a CU
 %define CB_SM_GW_PF             0x30000         ; u32[<=4096]: work map of their prefill tiles
 %define CB_SM_GW_NS             0x34000         ; u32[M]: splits of every row (the merge kernel's row table)
 %define CB_SM_GL_MAP            0x38000         ; 16 B[<=4096]: attention map of k_cb_attn_gl_bf16_ergo (gen/gen_attn_gl_bf16.py)
@@ -419,7 +420,8 @@ default rel
 %define CK_ATTN_GL              (CK_SCAT_SHADD + 1)     ; kernels/k_cb_attn_gl_bf16_ergo: global layers' decode / verify tiles (--attn-gl)
 %define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
 %define CK_GQA_MERGE_PAR        (CK_ATTN_GL_MERGE + 1)  ; kernels/k_cb_gqa_splitkv_merge_par_ergo: the merge with a wave every 32 splits (--attn-merge-par)
-%define CK_REQUIRED             (CK_GQA_MERGE_PAR + 1)  ; ids below: always loaded
+%define CK_ATTN_BF16_DEC        (CK_GQA_MERGE_PAR + 1)  ; kernels/k_cb_attn_bf16_dec_ergo: k_cb_attn_bf16_q8 for steps of few rows (--attn-dec)
+%define CK_REQUIRED             (CK_ATTN_BF16_DEC + 1)  ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -712,6 +714,7 @@ kn_ssa: db 'k_cb_moe_scat_shadd_ergo.bin',0
 kn_gl_a: db 'k_cb_attn_gl_bf16_ergo.bin',0
 kn_gl_m: db 'k_cb_attn_gl_merge_ergo.bin',0
 kn_mrg_par: db 'k_cb_gqa_splitkv_merge_par_ergo.bin',0
+kn_attn_dec: db 'k_cb_attn_bf16_dec_ergo.bin',0
 kn_sh16_u: db 'k_cb_sh16_up_ergo.bin',0
 kn_sh16_d: db 'k_cb_sh16_dn_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
@@ -758,7 +761,7 @@ cb_kname_tbl:
     dq kn_moe_fused, kn_moe_fused_c4
     dq kn_ssa
     dq kn_gl_a, kn_gl_m
-    dq kn_mrg_par
+    dq kn_mrg_par, kn_attn_dec
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
     dq kn_mono, kn_mono_gl, kn_mono_a, kn_mono_f
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
@@ -888,6 +891,10 @@ global ergo_attn_gl
 ergo_gw_mpar:       dd 64               ; steps of up to this many rows without prefill tiles merge the global layers' splits with
                                         ;    k_cb_gqa_splitkv_merge_par_ergo (a wave every 32 splits), 0: k_cb_gqa_splitkv_merge_bf16_ergo
 global ergo_gw_mpar
+ergo_gd_max:        dd 64               ; steps of up to this many rows without prefill tiles run the global layers' attention with
+                                        ;    k_cb_attn_bf16_dec_ergo and splits that differ by at most one chunk (cb_build_gd), 0: k_cb_attn_bf16_q8_ergo
+ergo_gd_tgt:        dd CB_GD_MAX_WG     ; its workgroups, at most CB_GD_MAX_WG
+global ergo_gd_max, ergo_gd_tgt
 ergo_ar1_max:       dd 64               ; plain all-reduces of up to this many rows take the 1-hop kernel, others the 2-hop one
 ergo_ar_tail:       dd 1                ; 1: all-reduce + residual blend + norms in one kernel (CK_AR2_TAIL), and in small steps the
                                         ;    shared expert's all-reduce + norm (CK_AR2_NORM) beside the expert up GEMM; 0: separate kernels
@@ -1025,6 +1032,7 @@ cb_gl_n_mrg:        resd 1           ; entries of CB_SM_GL_MRG
 cb_gl_nw:           resd 1           ; waves of a merge workgroup
 cb_gw_n_dec:        resd 1           ; workgroups of CB_SM_GW_DEC / CB_SM_GW_PF
 cb_gw_n_pf:         resd 1
+cb_gw_dec_dw:       resd 1           ; dwords an entry of CB_SM_GW_DEC: 1, or 4 for k_cb_attn_bf16_dec_ergo
 cb_gw_ns_max:       resd 1           ; most splits of a tile of CB_SM_GW_DEC
 cb_gw_dec_off:      resd 1           ; CB_SM_ATTN_TILES or CB_SM_ATTN_DEC_TILES
 cb_gw_map:          resq 1           ; cb_attn_bf16_disp: this dispatch's map
@@ -4855,6 +4863,22 @@ cb_build_gw:
     mov     [cb_gl_n], r8d
     jmp     .dec_done
 .dec_q8:
+    mov     dword [cb_gw_dec_dw], 1
+    mov     eax, [rsp + 0]
+    cmp     eax, [ergo_gd_max]
+    ja      .dec_list
+    cmp     dword [cb_n_pf_tiles], 0
+    jne     .dec_list
+    cmp     dword [cb_gl_n], 0
+    jne     .dec_list
+    call    cb_build_gd
+    test    eax, eax
+    jz      .dec_list
+    mov     dword [cb_gw_dec_dw], 4
+    mov     [cb_gw_n_dec], eax
+    mov     [cb_gw_ns_max], edx
+    jmp     .dec_done
+.dec_list:
     lea     rdi, [cb_meta_host + CB_SM_GW_DEC]
     mov     r8d, [ergo_gw_tgt]
     xor     r9d, r9d
@@ -5015,6 +5039,158 @@ cb_build_gw:
     ret
 .l_no:
     xor     eax, eax
+    ret
+
+; cb_build_gd(rsi = tiles, ecx = count): CB_SM_GW_DEC with 16 B a workgroup for k_cb_attn_bf16_dec_ergo, and CB_SM_GW_NS -> eax = workgroups
+; (0: not valid), edx = most splits of a tile. Chunks of 128 keys; W = the least number for which ceil(chunks / W) splits (at most
+; CB_GW_MAX_NS) a tile and KV head fit into the target; the splits of a tile differ by at most one chunk. Entry: +0 first row | rows << 16 |
+; kv head << 24, +4 position of the first row, +8 block table row | split << 16, +12 first chunk | chunks << 16. Keeps rsi, rcx, rbp.
+cb_build_gd:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rsi
+    push    rcx
+    mov     r8d, [ergo_gd_tgt]
+    mov     eax, CB_GD_MAX_WG
+    cmp     r8d, eax
+    cmova   r8d, eax                ; target
+    lea     eax, [rcx * 2]
+    cmp     eax, r8d
+    ja      .no                     ; one split a tile and KV head is more than that
+    xor     r12d, r12d              ; all chunks
+    mov     r10, rsi
+    mov     r11d, ecx
+.sum:
+    cmp     dword [r10 + 12], 8
+    ja      .no
+    mov     eax, [r10 + 4]
+    add     eax, [r10 + 12]
+    add     eax, 127
+    shr     eax, 7
+    jz      .no
+    cmp     eax, 0xFFFF
+    ja      .no
+    cmp     dword [r10 + 8], 0xFFFF
+    ja      .no
+    add     r12d, eax
+    add     r10, 16
+    dec     r11d
+    jnz     .sum
+    lea     eax, [r12d * 2]
+    add     eax, r8d
+    dec     eax
+    xor     edx, edx
+    div     r8d
+    mov     r15d, eax               ; W
+.fit:
+    xor     r9d, r9d
+    mov     r10, rsi
+    mov     r11d, ecx
+.fit_t:
+    mov     eax, [r10 + 4]
+    add     eax, [r10 + 12]
+    add     eax, 127
+    shr     eax, 7
+    call    .splits
+    lea     r9d, [r9 + rax*2]
+    add     r10, 16
+    dec     r11d
+    jnz     .fit_t
+    cmp     r9d, r8d
+    jbe     .fit_ok
+    inc     r15d
+    jmp     .fit
+.fit_ok:
+    xor     r14d, r14d              ; most splits
+    lea     rdi, [cb_meta_host + CB_SM_GW_DEC]
+.tile:
+    mov     eax, [rsi + 4]
+    add     eax, [rsi + 12]
+    add     eax, 127
+    shr     eax, 7
+    mov     r12d, eax               ; chunks
+    call    .splits
+    mov     r11d, eax
+    cmp     eax, r14d
+    cmova   r14d, eax
+    mov     eax, [rsi]
+    mov     edx, [rsi + 12]
+.row:
+    mov     [cb_meta_host + CB_SM_GW_NS + rax*4], r11d
+    inc     eax
+    dec     edx
+    jnz     .row
+    mov     eax, r12d
+    xor     edx, edx
+    div     r11d
+    mov     r8d, eax                ; chunks a split
+    mov     r9d, edx                ; splits with one more
+    mov     ebp, [rsi + 12]
+    shl     ebp, 16
+    or      ebp, [rsi]              ; first row | rows << 16
+    xor     r13d, r13d              ; first chunk
+    xor     r10d, r10d              ; split
+.split:
+    mov     ebx, r8d
+    cmp     r10d, r9d
+    adc     ebx, 0                  ; its chunks
+    mov     edx, ebx
+    shl     edx, 16
+    or      edx, r13d
+    add     r13d, ebx
+    mov     ebx, r10d
+    shl     ebx, 16
+    or      ebx, [rsi + 8]          ; block table row | split << 16
+    xor     eax, eax
+.kv:
+    mov     r12d, eax
+    shl     r12d, 24
+    or      r12d, ebp
+    mov     [rdi], r12d
+    mov     r12d, [rsi + 4]
+    mov     [rdi + 4], r12d
+    mov     [rdi + 8], ebx
+    mov     [rdi + 12], edx
+    add     rdi, 16
+    inc     eax
+    cmp     eax, MS_KV_PER_GPU
+    jb      .kv
+    inc     r10d
+    cmp     r10d, r11d
+    jb      .split
+    add     rsi, 16
+    dec     ecx
+    jnz     .tile
+    mov     rax, rdi
+    sub     rax, cb_meta_host + CB_SM_GW_DEC
+    shr     rax, 4
+    mov     edx, r14d
+    jmp     .out
+.no:
+    xor     eax, eax
+.out:
+    pop     rcx
+    pop     rsi
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.splits:                            ; eax = min(ceil(eax / r15d), CB_GW_MAX_NS); edx is lost
+    add     eax, r15d
+    dec     eax
+    xor     edx, edx
+    div     r15d
+    cmp     eax, CB_GW_MAX_NS
+    jbe     .splits_ok
+    mov     eax, CB_GW_MAX_NS
+.splits_ok:
     ret
 
 ; cb_build_gl(rsi = tiles, ecx = count): CB_SM_GL_MAP and CB_SM_GL_MRG for k_cb_attn_gl_bf16_ergo and its merge, zeros in
@@ -5286,6 +5462,10 @@ cb_gw_attn:
     mov     rsi, r12
     mov     r8d, 1
     mov     r9d, 32
+    cmp     dword [cb_gw_dec_dw], 4
+    jne     .dec_go
+    or      r9d, 128
+.dec_go:
     call    cb_attn_bf16_disp
 .dec_out:
     cmp     dword [ergo_pf_overlap], 0
@@ -5481,7 +5661,7 @@ cb_kv_dequant_disp:
 ; bit 2: bf16kv (the cb_dq_kv_dev scratch and bt2 that k_cb_kv_dequant_bf16_ergo wrote): bit 3: 16-token tiles
 ; (k_cb_attn_bf16kv_q16_ergo), else 32-token tiles (_q32_ergo). bit 5: work map [cb_gw_map] (then ecx * r8d = half the
 ; map's workgroups and the splits come from the map). bit 6: k_cb_attn_swa_w16_ergo / _w32_ergo (the same kernarg; tiles of at
-; most 8 rows, a window, BF16 pools, r8d = 0).
+; most 8 rows, a window, BF16 pools, r8d = 0). bit 7, with bit 5: k_cb_attn_bf16_dec_ergo, whose map has 16 B a workgroup.
 cb_attn_bf16_disp:
     push    rbx
     push    rbp
@@ -5589,6 +5769,9 @@ cb_attn_bf16_disp:
     mov     esi, CK_ATTN_BF16W_Q16
     jmp     .kq
 .kpool8:
+    mov     esi, CK_ATTN_BF16_DEC
+    test    ebp, 128
+    jnz     .kq
     mov     esi, CK_ATTN_BF16_Q8
     test    ebp, 4
     jz      .kq8
@@ -8999,6 +9182,7 @@ cb_publish_meta:
     lea     rsi, [cb_meta_host + CB_SM_GW_DEC]
     lea     rdi, [rbp + CB_SM_GW_DEC]
     mov     ecx, [cb_gw_n_dec]
+    imul    ecx, [cb_gw_dec_dw]
     rep     movsd
     mov     ecx, [cb_gl_n]
     test    ecx, ecx
