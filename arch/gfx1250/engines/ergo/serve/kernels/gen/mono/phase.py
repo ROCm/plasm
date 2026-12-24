@@ -22,6 +22,7 @@ class Cfg:
     T: int = 1
     ahead: int = 2                                 # phases whose code is prefetched at the start of a phase
     stamps: bool = False                           # test builds: stamps.py
+    sub: str = ""                                  # ... with marks inside this group
 
     @property
     def whole(self):

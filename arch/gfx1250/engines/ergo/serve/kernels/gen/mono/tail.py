@@ -9,7 +9,6 @@
 Register layout of a row: register 8 i + j of lane l = column 1024 w + 256 i + 8 l + j (i = 0..3), so 128 bits a lane are contiguous in every
 format. Both rms come from one exchange of sums over the 8 waves. All sums have a fixed order: x_hidden has the same bits on the 4 GPUs.
 Outputs: P6 XF and XF8, in the cut 1-6 x_bf16 instead; P14 x_bf16 and the taps."""
-import os
 
 from . import lds as L
 from . import regs as R
@@ -277,7 +276,7 @@ class Tail(Phase):
     # ----
     def run(self, a, sy, rf):
         p14 = self.num == 14
-        early = os.environ.get("MONO_EARLY", "ax") if p14 and self.cfg.whole else ""
+        early = p14 and self.cfg.whole                             # empty the inboxes under the wait for the experts
         self.hooks(a, sy, rf)                                      # preloads of later phases that fit under this wait; for all CUs
         got = rf.claim(self.key)
         skip = a.newlabel("tl")
@@ -337,10 +336,9 @@ class Tail(Phase):
             pk(a, "mul", br, br, sh_norm[0])
             rf.free(*sh_norm)
             sh_norm = []
-            if "a" in early:
+            if early:
                 a.c("under the wait for the experts: empty the shared inbox")
                 self.empty(a, va_in, *ptr[0], self.boxes[0])
-            if "x" in early:
                 a.c("and XF, XF8: the exchange has shown the pushes of all 256 CUs (P10), so P7 is over everywhere")
                 xf, xf8 = Xf(a, rf), Xf8(a, rf)
                 self.empty_x(a, xf, xf8)
@@ -398,12 +396,12 @@ class Tail(Phase):
         if p14:
             self.tap(a, sy, rf, y, inb.sub(16, 16), va_x)
         rf.free(br)
-        if p14 and "x" not in early:
+        if p14 and not early:
             xf, xf8 = Xf(a, rf), Xf8(a, rf)
         a.c("empty what this row has read")
-        for (p, o), n in list(zip(ptr, self.boxes))[1 if "a" in early else 0:]:
+        for (p, o), n in list(zip(ptr, self.boxes))[1 if early else 0:]:
             self.empty(a, va_in, p, o, n)
-        if p14 and "x" not in early:
+        if p14 and not early:
             self.empty_x(a, xf, xf8)
         a.label(skip)
         for b in filter(None, (xf, xf8)):

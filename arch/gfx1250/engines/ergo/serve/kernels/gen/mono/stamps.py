@@ -6,8 +6,6 @@ A record of 128 B a wave lies in the free end of the slab: WS + BASE + ((seq & 3
   0 'MST1'  1 (seq & 31) << 20 | CU << 4 | wave 0..15  2,3 REALTIME at begin  4 cycles at begin  5,6 REALTIME at end  7 cycles at end
   8 + n     cycles behind phase n
 Every stamp is one posted store from lane 0; T[2], T[3] and the scratch of the macros are used."""
-import os
-
 from . import regs as R
 from .asm import S
 
@@ -49,17 +47,14 @@ def begin(a, cfg, role):
     a.exec_()
 
 
-SUB = os.environ.get("MONO_SUB", "")                                # "top8": ids 18..23 are used inside top-8, not in P6 and P14
-
-
 def sub(a, cfg, group, n, ldr=0):
-    """a mark inside `group`, only in builds with MONO_SUB=group; ldr=1: in a loader wave"""
-    if SUB == group:
+    """a mark inside `group`, only in builds with --stamps-in group; ldr=1: in a loader wave"""
+    if cfg.sub == group:
         mark(a, cfg, n, True, ldr)
 
 
 def mark(a, cfg, n, own=False, ldr=0):
-    if not cfg.stamps or (SUB and n >= 18 and not own):
+    if not cfg.stamps or (cfg.sub and n >= 18 and not own):
         return
     a.i(f"s_get_shader_cycles_u64 {CYC}")
     _addr(a, ldr)

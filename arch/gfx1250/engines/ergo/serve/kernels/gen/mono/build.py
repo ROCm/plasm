@@ -105,13 +105,10 @@ class Build:
 
     def code_first(self, a, wave):
         """entry: one wave asks for what the 16 waves run first"""
-        pf = os.environ.get("MONO_PF", "PPL")
-        if not pf:
-            return
         skip = a.newlabel("cf")
         a.i(f"s_cmp_lg_u32 {wave}, 0")
         a.br("scc1", skip)
-        for what, n in ((".loader", pf.count("L")), (".code0", pf.count("P")), (".code1", pf.count("Q"))):
+        for what, n in ((".loader", 1), (".code0", 2)):
             for k in range(n):
                 a.t(f"    dd 0xF404A7C0, 0xF8000000 | (({what} + {4096 * k} - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel")
         a.label(skip)
@@ -347,9 +344,10 @@ def main():
     ap.add_argument("--no-drain", default="")
     ap.add_argument("--ahead", type=int, default=2, help="phases of code to prefetch")
     ap.add_argument("--stamps", action="store_true", help="time stamps behind every phase (stamps.py); not for the engine's images")
+    ap.add_argument("--stamps-in", default="", help="with --stamps: marks 18 - 23 inside this group (top8, p1, p2, p5, p7, p10, ld), not in P6 and P14")
     x = ap.parse_args()
     lo, _, hi = x.phases.partition("-")
-    build(Cfg((int(lo), int(hi or lo)), x.flag, frozenset(filter(None, x.no_drain.split(","))), stamps=x.stamps, ahead=x.ahead), x.out, x.bin)
+    build(Cfg((int(lo), int(hi or lo)), x.flag, frozenset(filter(None, x.no_drain.split(","))), stamps=x.stamps, sub=x.stamps_in, ahead=x.ahead), x.out, x.bin)
 
 
 if __name__ == "__main__":

@@ -126,7 +126,6 @@ class Route(Phase):
         s, keys, spare, other = rf.v(8, 2, "scores"), rf.v(16, 2, "keys"), rf.v(8, 2, "spare keys"), rf.v(16, 2, "keys of the partner lane")
         r8 = range(8)
         ST.sub(a, self.cfg, "top8", 18)
-        self.alu_probe(a, s, keys, spare, other)
         a.smov(T[0], 0xBFB8AA3B)                                    # -log2(e)
         for j in r8:
             a.i(f"v_mul_f32_e32 {s[j]}, {T[0]}, {z[j]}")
@@ -186,56 +185,6 @@ class Route(Phase):
         a.store(vdst, out, dst, o8, "DEV")
         ST.sub(a, self.cfg, "top8", 23)
         rf.free(s, keys, spare, other)
-
-    def alu_probe(self, a, s, keys, spare, other):
-        """MONO_SUB=alu<n>: time of 32 instructions of a kind (scratch registers only)"""
-        kinds = {
-            "aluA": (lambda n: f"v_cmp_gt_u64_e64 {T[n % 8]}, {other.sub(2 * (n % 8), 2)}, {keys.sub(2 * (n % 8), 2)}",
-                     lambda n: f"v_cndmask_b32_e64 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}, {T[n % 8]}",
-                     lambda n: f"v_cmp_gt_u32_e64 {T[n % 8]}, {other[n % 16]}, {keys[n % 16]}",
-                     lambda n: f"v_max_u32_e32 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}",
-                     lambda n: f"v_max_u32_e32 {keys[0]}, {other[n % 16]}, {keys[0]}"),
-            "aluB": (lambda n: f"v_mov_b32_dpp {keys[n % 16]}, {other[n % 16]} row_xmask:4 row_mask:0xf bank_mask:0xf",
-                     lambda n: f"v_exp_f32_e32 {keys[n % 16]}, {other[n % 16]}",
-                     lambda n: f"v_cmp_gt_u32_e64 {T[n % 8]}, {other[n % 16]}, {s[n % 8]}" if n % 2 == 0 else f"v_cndmask_b32_e64 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}, {T[(n - 1) % 8]}",
-                     lambda n: f"v_max_num_f32_e32 {keys[n % 16]}, {other[n % 16]}, {s[n % 8]}",
-                     lambda n: f"v_pk_add_f32 {keys.sub(2 * (n % 8), 2)}, {other.sub(2 * (n % 8), 2)}, {other.sub(2 * (n % 8), 2)}")}
-        if ST.SUB == "aluC":                                        # 1 round, then 17 rounds: 16 rounds with the code in the cache
-            ST.mark(a, self.cfg, 18, True)
-            for i, (f, n) in enumerate(((kinds["aluA"][0], 1), (kinds["aluA"][0], 17), (kinds["aluA"][1], 17), (kinds["aluA"][3], 17), (kinds["aluA"][4], 17))):
-                lb = a.newlabel("ap")
-                a.smov(T[10], n)
-                a.label(lb)
-                for m in range(32):
-                    a.i(f(m))
-                a.i(f"s_sub_co_u32 {T[10]}, {T[10]}, 1")
-                a.i(f"s_cmp_lg_u32 {T[10]}, 0")
-                a.br("scc1", lb)
-                ST.mark(a, self.cfg, 19 + i, True)
-            return
-        if ST.SUB == "aluD":                                        # does s_prefetch_inst_pc_rel work: cold, prefetched 2 us before, 2 us of sleep only
-            ST.mark(a, self.cfg, 18, True)
-            for i in range(3):
-                lb = a.newlabel("ad")
-                if i:
-                    if i == 1:
-                        a.t(f"    dd 0xF404A7C0, 0xF8000000 | (({lb} - $) & 0xFFFFFF)")
-                    a.i("s_sleep 70")
-                    ST.mark(a, self.cfg, 18 + 2 * i, True)
-                a.br("", lb)
-                a.t("    times 256 dd 0xBF800000")
-                a.label(lb)
-                for m in range(64):
-                    a.i(kinds["aluA"][1](m))
-                ST.mark(a, self.cfg, 19 + 2 * i, True)
-            return
-        if ST.SUB not in kinds:
-            return
-        ST.mark(a, self.cfg, 18, True)
-        for i, f in enumerate(kinds[ST.SUB]):
-            for n in range(32):
-                a.i(f(n))
-            ST.mark(a, self.cfg, 19 + i, True)
 
     def rows(self, a, sy, rf):
         """P8a"""

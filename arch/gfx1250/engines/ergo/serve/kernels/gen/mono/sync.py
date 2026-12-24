@@ -3,7 +3,6 @@
 """sync.py: waits, reductions, belt cells, stores into boxes (DESIGN.md 6.1, 6.2, 7). README.md lists what every macro clobbers.
 
 Every macro needs EXEC != 0 at its call, keeps EXEC unless noted, and may clobber MS, VS, VCC and SCC."""
-import os
 from dataclasses import dataclass
 
 from . import lds as L
@@ -35,7 +34,7 @@ class CellRef:
 
 
 # phases whose polls ask for everything that is missing in every round: few waves wait there, and a probe costs them a round trip
-EAGER = {int(x) for x in os.environ.get("MONO_EAGER", "2,4,5,6,9,10,11,13,14").split(",") if x}
+EAGER = {2, 4, 5, 6, 9, 10, 11, 13, 14}
 
 
 class Sync:

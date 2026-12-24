@@ -7,7 +7,6 @@ from . import regs as R
 from .asm import S
 from .boxes import BOX, KARG, LTAB
 from .phase import Phase
-from .qkv import E1
 from . import stamps as ST
 from .sync import Op
 
@@ -255,7 +254,7 @@ class Heads(Phase):
         if any(q.num == 1 for q in self.build.phases):
             sy.await_all("XINREL", self.site(2))                             # P3 writes over XIN
         rf.free(src, dst, x, t, l8, bf, *c.values())
-        if E1 == "2" and self.cfg.whole:                                      # wave 0 has the heads: its resets wait until they are out
+        if self.cfg.whole:                                      # wave 0 has the heads: its resets wait until they are out
             done = a.newlabel("hz")
             a.i(f"s_cmp_lg_u32 {R.W}, 0")
             a.br("scc1", done)
