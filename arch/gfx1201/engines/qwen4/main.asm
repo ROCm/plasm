@@ -51,37 +51,14 @@ default rel
 %define SAMP_TOPK       0
 %endif
 
-; gfx1151 (-DGFX1151_DEC): the verify step routes and deduplicates its experts in one dispatch (k_dec_router_dedup,
-; up to 4 tokens); 0 = Plasm's k_router_dedup_b8. SERVE_CB stays on k_router_dedup_b8: it lists the experts in
-; ascending order (k_dec_router_dedup: order of first appearance), which keeps a token's MoE sum the same in
-; qwen4_forward_batch4 and in the B=8 pass of qwen4_forward_cb, whichever one decodes the slot.
-%ifdef GFX1151_DEC
-%if B_VERIFY <= 4
-%ifdef SERVE_CB
-%define B4_DEC_RTR      0
-%else
-%define B4_DEC_RTR      1
-%endif
-%else
-%define B4_DEC_RTR      0
-%endif
-%else
-%define B4_DEC_RTR      0
-%endif
-
-; gfx1151 (-DPLE_B4; arch/gfx1151/tools/build_qwen4.sh also replaces k_gemv_bf16 with the gfx1151 kernel): the
-; batched BF16 GEMVs of the verify step (router, PLE key / value, QSA indexer) run on k_gemv_bf16, as the B=1
-; path does; 0 = k_gemv_bf16_b8_fast when K % 1024 == 0. SERVE_CB stays on k_gemv_bf16_b8_fast, the kernel of
-; its B=8 pass (as for B4_DEC_RTR).
-%ifdef PLE_B4
-%ifdef SERVE_CB
-%define B4_BF16_GEMV    0
-%else
-%define B4_BF16_GEMV    1
-%endif
-%else
-%define B4_BF16_GEMV    0
-%endif
+; The B=4 verify pass (qwen4_forward_batch4) routes with k_router_dedup_b8 and runs its batched BF16 GEMVs on
+; k_gemv_bf16_b8_fast when K % 1024 == 0, in every build: the kernels of the B=8 passes (qwen4_verify_b8 for
+; DFlash-2, qwen4_forward_cb). Greedy ids must not depend on the pass or the row a token is verified in, that is
+; on which drafts were proposed or accepted (arch/gfx1151/tests/ctx/dflash2_ids.py). The gfx1151 kernels would
+; break that: k_dec_router_dedup lists a batch's experts in order of first appearance, so a token's MoE sum
+; depends on the rows before it, and it sums the softmax in another order; the gfx1151 k_gemv_bf16 sums in the
+; order of the B=1 kernel. -DGFX1151_DEC keeps k_dec_router_dedup for the one-token router of the MTP draft
+; step, whose tokens the verify step checks.
 
 ; Most prompt + output tokens: one MTP verify step writes MTP_K + 1 positions from its base.
 %define Q4_MAX_TOTAL    (Q4_MAX_SEQ - MTP_K - 1)
@@ -689,7 +666,6 @@ run_gemv_bf16_b4:
     mov edx,ecx
     mov rdi,[g_code_vram]
     mov rsi,r11
-%if B4_BF16_GEMV == 0
     test r8d,1023
     jnz .bf16b4_slow
     shl edx,7                   ; M * 128 (4 Wave32s, b128, K%1024==0, bit-exact w/ B=8!)
@@ -698,7 +674,6 @@ run_gemv_bf16_b4:
     mov r8d,128
     jmp kfd_enqueue
 .bf16b4_slow:
-%endif
     shl edx,5
     add rdi,KSLOT_GEMV_BF16
     mov ecx,32
@@ -1201,12 +1176,13 @@ qsa_attn_layer:
     imul eax,r13d,(16*32)
     QENQ KSLOT_GQA_GATE_FAST, eax, 32, 0, 1
 %else
-    ; d. short-context fast path: when (p0 + nrows) <= 512, dense VGPR-resident GQA
-    ;    (1 dispatch, 0 LDS, 0 partials) replaces split-K k_qsa_attn + k_qsa_combine!
+    ; d. short-context fast path, per row (qwen4_ctx.inc section 4): rows with (pos + 1) <= QSA_SHORT_CELLS
+    ;    take dense VGPR-resident GQA (1 dispatch, 0 LDS, 0 partials), the others split-K k_qsa_attn +
+    ;    k_qsa_combine. A step that straddles the boundary launches both, each on its own rows.
     ;    (k_qsa_iprep already ran above, so IK/IP stay populated for long context.)
     lea eax,[r12d+r13d]
-    cmp eax,512
-    jbe .short_dense
+    cmp eax,QSA_SHORT_CELLS
+    jbe .short_dense            ; every row is short
     shr eax,2
     cmp eax,QSA_DENSE_NV
     jbe .dense
@@ -1246,9 +1222,18 @@ qsa_attn_layer:
     shl eax,10
     QENQ KSLOT_QSA_TOPK, eax, 1024, 17920, 1
 .dense:
-    ; e. gathered split-K attention
+    ; ebp = rows of this step that are short: rows 0 .. ebp-1 are left to .short_dense and split-K takes
+    ; rows ebp .. nrows-1. 0 unless the step straddles the boundary (a sparse row is far past it).
+    mov ebp,QSA_SHORT_CELLS
+    sub ebp,r12d
+    jae .split_rows
+    xor ebp,ebp
+.split_rows:
+    ; e. gathered split-K attention (the partials are scratch: indexed by the row within this launch)
     ALLOC_KA r9
-    lea rdx,[rbx+ACT_ATTN_Q]
+    mov eax,ebp
+    shl eax,14                  ; first split-K row * 16384 (row stride of Q, gate and out)
+    lea rdx,[rbx+ACT_ATTN_Q+rax]
     mov [r9+KA_AT_Q],rdx
     CTXP rdx,CTX_K_OFF
     mov [r9+KA_AT_K_CACHE],rdx
@@ -1260,28 +1245,38 @@ qsa_attn_layer:
     mov [r9+KA_AT_PART_O],rdx
     lea rdx,[rbx+ACT_QSA_PART_ML]
     mov [r9+KA_AT_PART_ML],rdx
-    mov [r9+KA_AT_POS0],r12d
-    mov [r9+KA_AT_NROWS],r13d
+    lea eax,[r12d+ebp]
+    mov [r9+KA_AT_POS0],eax
+    mov eax,r13d
+    sub eax,ebp
+    mov [r9+KA_AT_NROWS],eax
     mov dword [r9+KA_AT_SCALE],Q4_ATTN_SCALE_F32
     mov dword [r9+KA_AT_SCALE+4],0
-    imul eax,r13d,(2*QSA_NCH*256)
+    imul eax,eax,(2*QSA_NCH*256)
     QENQ KSLOT_QSA_ATTN, eax, 256, 0, 1
 
     ; f. merge chunks, normalize, sigmoid gate -> ACT_ATTN_OUT
     ALLOC_KA r9
-    lea rdx,[rbx+ACT_ATTN_OUT]
+    mov eax,ebp
+    shl eax,14
+    lea rdx,[rbx+ACT_ATTN_OUT+rax]
     mov [r9+KA_CB_OUT],rdx
-    lea rdx,[rbx+ACT_ATTN_GATE]
+    lea rdx,[rbx+ACT_ATTN_GATE+rax]
     mov [r9+KA_CB_GATE],rdx
     lea rdx,[rbx+ACT_QSA_PART_O]
     mov [r9+KA_CB_PART_O],rdx
     lea rdx,[rbx+ACT_QSA_PART_ML]
     mov [r9+KA_CB_PART_ML],rdx
-    mov [r9+KA_CB_POS0],r12d
-    mov [r9+KA_CB_NROWS],r13d
-    imul eax,r13d,(16*32)
+    lea eax,[r12d+ebp]
+    mov [r9+KA_CB_POS0],eax
+    mov eax,r13d
+    sub eax,ebp
+    mov [r9+KA_CB_NROWS],eax
+    imul eax,eax,(16*32)
     QENQ KSLOT_QSA_COMBINE, eax, 32, 0, 1
-    jmp .qsa_attn_done
+    test ebp,ebp
+    jz .qsa_attn_done
+    mov r13d,ebp                ; straddling step: its short rows p0 .. p0 + ebp - 1 are next
 .short_dense:
 %ifdef QSA_KV_F16
     ; F16 KV short-context fast path: 1 launch of k_qsa_attn_pf (0 LDS, 0 partials, fused /l * sigmoid(gate))
@@ -2716,7 +2711,7 @@ qwen4_forward_batch4:
 
 %ifdef PLE_B4
     ; ple_key / ple_val for all B_VERIFY tokens: the batched BF16 GEMV reads each weight once
-    ; (32 + 8 MiB) instead of once per token; per-token arithmetic is identical to the B=1 path.
+    ; (32 + 8 MiB) instead of once per token.
     ; x = the PLE lookups the CPU wrote to ACT_PLE_EMB (VRAM) before this batch, not to the
     ; uncached host arena: every wave of the GEMV reads all of x.
     lea rdi,[rbx+ACT_PLE_KEY]
@@ -3190,46 +3185,6 @@ qwen4_forward_batch4:
     mov r10d,8192
     call run_gemv_f32_b4
 
-%if B4_DEC_RTR
-    ; gfx1151: Shexp SwiGLU->Q8_1 + ONE-dispatch Router Top-8 + Dedup (k_dec_router_dedup) IN PARALLEL;
-    ; Shexp Down waits for both (BAR), so the deduplicated MoE Gate+Up needs no barrier of its own.
-    ALLOC_KA r9
-    lea rdx,[rbx+ACT_SHEXP_G]
-    mov [r9+0x00],rdx
-    mov [r9+0x08],rdx
-    lea rdx,[rbx+ACT_SHEXP_U]
-    mov [r9+0x10],rdx
-    mov dword [r9+0x18],(B_VERIFY*Q4_N_FF_SHEXP)
-    lea rdx,[rbx+ACT_SHEXP_G_Q8]
-    mov [r9+0x20],rdx
-    ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 1
-
-    ALLOC_KA r9
-    lea rdx,[rbx+ACT_TOPK_IDS]
-    mov [r9+0x00],rdx
-    lea rdx,[rbx+ACT_TOPK_W]
-    mov [r9+0x08],rdx
-    lea rdx,[rbx+ACT_ROUTER_LOGITS]
-    mov [r9+0x10],rdx
-    lea rdx,[rbx+ACT_UNIQ_IDS]
-    mov [r9+0x18],rdx
-    lea rdx,[rbx+ACT_UNIQ_MASK]
-    mov [r9+0x20],rdx
-    lea rdx,[rbx+ACT_UNIQ_SLOTS]
-    mov [r9+0x28],rdx
-    mov dword [r9+0x30],B_VERIFY
-    ENQ KSLOT_DEC_ROUTER_DEDUP, (B_VERIFY*32), (B_VERIFY*32), 0, 0
-
-    lea rdi,[rbx+ACT_SHEXP_OUT]
-    mov rsi,[r15+Q4Layer.ffn_down_shexp]
-    lea rdx,[rbx+ACT_SHEXP_G_Q8]
-    mov ecx,Q4_N_EMBD
-    mov r8d,Q4_N_FF_SHEXP
-    mov r9d,1
-    mov eax,8192
-    mov r10d,640
-    call run_gemv_q4_0_b4
-%else
     ; ONE Fused Router Softmax + Sorted 64-Elem Dedup (kills 40 dispatches + 40 barriers!)
     ; + Shexp SwiGLU->Q8_1 IN PARALLEL!
     ALLOC_KA r9
@@ -3260,8 +3215,6 @@ qwen4_forward_batch4:
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
 
-%endif
-
     ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
@@ -3284,11 +3237,9 @@ qwen4_forward_batch4:
     mov rsi,r9
     mov eax,[r15+Q4Layer.t_gate_exps]
     mov edx,(B_VERIFY * Q4_N_EXPERT_USED * Q4_N_FF_EXP * 32)
-    mov r9d,(1 - B4_DEC_RTR)
+    mov r9d,1
     call run_moe_gu_by_type
 
-    ; (B4_DEC_RTR has queued the Shexp Down above, before the MoE Gate+Up)
-%if B4_DEC_RTR == 0
     lea rdi,[rbx+ACT_SHEXP_OUT]
     mov rsi,[r15+Q4Layer.ffn_down_shexp]
     lea rdx,[rbx+ACT_SHEXP_G_Q8]
@@ -3298,7 +3249,6 @@ qwen4_forward_batch4:
     mov eax,8192
     mov r10d,640
     call run_gemv_q4_0_b4
-%endif
 
     ; Quantize ACT_EXP_GATE -> ACT_EXP_G_Q8
     lea rdi,[rbx+ACT_EXP_G_Q8]
@@ -3789,7 +3739,7 @@ qsa_attn_layer_cb:
     push r12
     push r13
     push r14
-    sub rsp,24                  ; [rsp+0]=batch_n, [rsp+4]=t, [rsp+8]=layer_off, [rsp+16]=first_sparse
+    sub rsp,24                  ; [rsp+0]=batch_n, [rsp+4]=t, [rsp+8]=layer_off, [rsp+16]=first launch of a stage
 
     mov [rsp+0],edi             ; batch_n (1..8)
     mov eax,[r15+Q4Layer.state_idx]
@@ -3891,93 +3841,9 @@ qsa_attn_layer_cb:
     jmp .qcb_ip
 .qcb_ip_done:
 
-    ; d0. Short-context fast path: if ALL active slots have (pos + 1) <= 512,
-    ;     run parallel dense VGPR-resident KSLOT_GQA_GATE_FAST (1 wave, 0 LDS, 0 partials)!
-    xor r12d,r12d
-.qcb_chk_short:
-    cmp r12d,[rsp+0]
-    jae .qcb_short_dense
-    mov eax,[cb_batch_pos + r12*4]
-    inc eax
-    cmp eax,512
-    ja .qcb_not_short
-    inc r12d
-    jmp .qcb_chk_short
-.qcb_short_dense:
-    xor r12d,r12d
-.qcb_sd_lp:
-    cmp r12d,[rsp+0]
-    jae .qcb_cb_done
-    mov r14,[cb_batch_ctx + r12*8]
-    add r14,[rsp+8]
-    ALLOC_KA r9
-    mov eax,r12d
-    shl rax,14                  ; t * 16384
-%ifdef QSA_KV_F16
-    lea rdx,[rbx+ACT_ATTN_OUT+rax]
-    mov [r9+KA_APF_OUT],rdx
-    lea rdx,[rbx+ACT_ATTN_Q+rax]
-    mov [r9+KA_APF_Q],rdx
-    CTXP rdx,CTX_K_OFF
-    mov [r9+KA_APF_K_CACHE],rdx
-    CTXP rdx,CTX_V_OFF
-    mov [r9+KA_APF_V_CACHE],rdx
-    lea rdx,[rbx+ACT_ATTN_GATE+rax]
-    mov [r9+KA_APF_GATE],rdx
-    lea rdx,[rbx+ACT_QSA_SEL]
-    mov [r9+KA_APF_SEL],rdx
-    mov eax,[cb_batch_pos + r12*4]
-    mov [r9+KA_APF_POS0],eax
-    mov dword [r9+KA_APF_NROWS],1
-    mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
-    mov dword [r9+KA_APF_SCALE+4],0
-    mov r10d,1
-    test r12d,r12d
-    jz .qcb_sd_b
-    xor r10d,r10d
-.qcb_sd_b:
-    mov rdi,[g_code_vram]
-    add rdi,KSLOT_QSA_ATTN_PF
-    mov rsi,r9
-    mov edx,(2*256)
-    mov ecx,256
-    xor r8d,r8d
-    mov r9d,r10d
-    call kfd_enqueue
-%else
-    lea rdx,[rbx+ACT_ATTN_OUT+rax]
-    mov [r9+0x00],rdx
-    lea rdx,[rbx+ACT_ATTN_Q+rax]
-    mov [r9+0x08],rdx
-    CTXP rdx,CTX_K_OFF
-    mov [r9+0x10],rdx
-    CTXP rdx,CTX_V_OFF
-    mov [r9+0x18],rdx
-    lea rdx,[rbx+ACT_ATTN_GATE+rax]
-    mov [r9+0x20],rdx
-    mov eax,[cb_batch_pos + r12*4]
-    inc eax                     ; seq_len = pos + 1
-    mov [r9+0x28],eax
-    mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
-    mov qword [r9+0x30],0
-    mov r10d,1
-    test r12d,r12d
-    jz .qcb_sd_b
-    xor r10d,r10d
-.qcb_sd_b:
-    mov rdi,[g_code_vram]
-    add rdi,KSLOT_GQA_GATE_FAST
-    mov rsi,r9
-    mov edx,(16*32)
-    mov ecx,32
-    xor r8d,r8d
-    mov r9d,r10d
-    call kfd_enqueue
-%endif
-    inc r12d
-    jmp .qcb_sd_lp
-
-.qcb_not_short:
+    ; d. Step d of qsa_attn_layer, slot by slot: each slot's own position picks its kernel in stage e,
+    ;    whatever the other slots of the pass hold. A short slot is done after stage e; the others take f,
+    ;    and d1 and d2 when their row is sparse.
     ; d1. k_qsa_score for any sparse slot (nv = (pos + 1) >> 2 > QSA_DENSE_NV)
     mov dword [rsp+16],1        ; first_sparse = 1
     xor r12d,r12d
@@ -4068,7 +3934,8 @@ qsa_attn_layer_cb:
     jmp .qcb_tk
 .qcb_tk_done:
 
-    ; e. k_qsa_attn for t = 0..batch_n-1 (parallel across slots!)
+    ; e. attention for t = 0..batch_n-1 (parallel across slots): k_qsa_attn_pf (k_gqa_gate_fast with F32
+    ;    K/V) -> ACT_ATTN_OUT when (pos + 1) <= QSA_SHORT_CELLS, else k_qsa_attn partials
     xor r12d,r12d
 .qcb_at:
     cmp r12d,[rsp+0]
@@ -4076,6 +3943,75 @@ qsa_attn_layer_cb:
     mov r14,[cb_batch_ctx + r12*8]
     add r14,[rsp+8]
     ALLOC_KA r9
+    mov eax,[cb_batch_pos + r12*4]
+    inc eax
+    cmp eax,QSA_SHORT_CELLS
+    ja .qcb_at_split
+    mov eax,r12d
+    shl rax,14                  ; t * 16384
+%ifdef QSA_KV_F16
+    lea rdx,[rbx+ACT_ATTN_OUT+rax]
+    mov [r9+KA_APF_OUT],rdx
+    lea rdx,[rbx+ACT_ATTN_Q+rax]
+    mov [r9+KA_APF_Q],rdx
+    CTXP rdx,CTX_K_OFF
+    mov [r9+KA_APF_K_CACHE],rdx
+    CTXP rdx,CTX_V_OFF
+    mov [r9+KA_APF_V_CACHE],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE+rax]
+    mov [r9+KA_APF_GATE],rdx
+    lea rdx,[rbx+ACT_QSA_SEL]
+    mov [r9+KA_APF_SEL],rdx
+    mov eax,[cb_batch_pos + r12*4]
+    mov [r9+KA_APF_POS0],eax
+    mov dword [r9+KA_APF_NROWS],1
+    mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
+    mov dword [r9+KA_APF_SCALE+4],0
+    mov r10d,1
+    test r12d,r12d
+    jz .qcb_sd_b
+    xor r10d,r10d
+.qcb_sd_b:
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_QSA_ATTN_PF
+    mov rsi,r9
+    mov edx,(2*256)
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,r10d
+    call kfd_enqueue
+%else
+    lea rdx,[rbx+ACT_ATTN_OUT+rax]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_ATTN_Q+rax]
+    mov [r9+0x08],rdx
+    CTXP rdx,CTX_K_OFF
+    mov [r9+0x10],rdx
+    CTXP rdx,CTX_V_OFF
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE+rax]
+    mov [r9+0x20],rdx
+    mov eax,[cb_batch_pos + r12*4]
+    inc eax                     ; seq_len = pos + 1
+    mov [r9+0x28],eax
+    mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
+    mov qword [r9+0x30],0
+    mov r10d,1
+    test r12d,r12d
+    jz .qcb_sd_b
+    xor r10d,r10d
+.qcb_sd_b:
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GQA_GATE_FAST
+    mov rsi,r9
+    mov edx,(16*32)
+    mov ecx,32
+    xor r8d,r8d
+    mov r9d,r10d
+    call kfd_enqueue
+%endif
+    jmp .qcb_at_next
+.qcb_at_split:
     mov eax,r12d
     shl rax,14                  ; t * 16384
     lea rdx,[rbx+ACT_ATTN_Q+rax]
@@ -4114,15 +4050,21 @@ qsa_attn_layer_cb:
     xor r8d,r8d
     mov r9d,r10d
     call kfd_enqueue
+.qcb_at_next:
     inc r12d
     jmp .qcb_at
 .qcb_at_done:
 
-    ; f. k_qsa_combine for t = 0..batch_n-1 (parallel across slots!)
+    ; f. k_qsa_combine for the split-K slots (parallel across slots)
+    mov dword [rsp+16],1        ; first split-K slot = 1
     xor r12d,r12d
 .qcb_cb:
     cmp r12d,[rsp+0]
     jae .qcb_cb_done
+    mov eax,[cb_batch_pos + r12*4]
+    inc eax
+    cmp eax,QSA_SHORT_CELLS
+    jbe .qcb_cb_next            ; stage e wrote this slot's ACT_ATTN_OUT
     ALLOC_KA r9
     mov eax,r12d
     shl rax,14
@@ -4141,11 +4083,8 @@ qsa_attn_layer_cb:
     mov eax,[cb_batch_pos + r12*4]
     mov [r9+KA_CB_POS0],eax
     mov dword [r9+KA_CB_NROWS],1
-    mov r10d,1
-    test r12d,r12d
-    jz .qcb_cb_b
-    xor r10d,r10d
-.qcb_cb_b:
+    mov r10d,[rsp+16]
+    mov dword [rsp+16],0
     mov rdi,[g_code_vram]
     add rdi,KSLOT_QSA_COMBINE
     mov rsi,r9
@@ -4154,6 +4093,7 @@ qsa_attn_layer_cb:
     xor r8d,r8d
     mov r9d,r10d
     call kfd_enqueue
+.qcb_cb_next:
     inc r12d
     jmp .qcb_cb
 .qcb_cb_done:

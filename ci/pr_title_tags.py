@@ -1,0 +1,242 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""Keep a pull request's title tags, labels and assignees in sync with its changed files.
+
+Title: "[arch][area] subject" (AGENTS.md, PR-1). The arch tag is the one arch the PR touches, or
+"all". The area tag is the first area in AREA_ORDER that the PR's code touches; for an engine it is
+the engine folder name. A PR that changes only md files gets "docs".
+Labels: one per arch touched, plus the shared areas in SHARED_AREAS. Only these labels are added
+or removed; other labels belong to people.
+Assignees: the PR author and every commit author with a GitHub login. Existing assignees stay.
+
+Run by .github/workflows/pr-title-tags.yml with GH_TOKEN set. Unit tests: ci/test_pr_title_tags.py.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+
+ARCH_RE = re.compile(r"^gfx[0-9a-z]+$")
+AREA_ORDER = [
+    "engine",
+    "runtime",
+    "translate",
+    "bench",
+    "tools",
+    "serving",
+    "toolchain",
+    "baremetal",
+    "tests",
+    "ci",
+    "docs",
+]
+SHARED_AREAS = ["serving", "toolchain", "baremetal", "tests", "ci", "docs"]
+ARCH_LABEL_COLOR = "1d76db"
+AREA_LABEL_COLORS = {
+    "serving": "0e8a16",
+    "toolchain": "5319e7",
+    "baremetal": "b60205",
+    "tests": "fbca04",
+    "ci": "bfdadc",
+    "docs": "0075ca",
+}
+MAX_ASSIGNEES = 10  # GitHub's limit per issue or PR
+TOP_LEVEL_AREAS = {
+    "serving": "serving",
+    "toolchain": "toolchain",
+    "baremetal": "baremetal",
+    "tests": "tests",
+    "tools": "tools",
+    ".github": "ci",
+    "ci": "ci",
+}
+ARCH_SUBFOLDER_AREAS = {"runtime", "translate", "bench", "tools", "tests"}
+LEADING_TAG_RE = re.compile(r"^\s*\[([^\]]*)\]")
+
+
+def is_doc(path):
+    return path.endswith(".md") or path.startswith("docs/")
+
+
+def arch_of(path):
+    parts = path.split("/")
+    if len(parts) > 2 and parts[0] == "arch" and ARCH_RE.match(parts[1]):
+        return parts[1]
+    return None
+
+
+def area_of(path):
+    """(area, engine) of a non-doc path. Repo-root files (Makefile, pyproject.toml, ...) count as ci."""
+    parts = path.split("/")
+    if parts[0] == "arch" and len(parts) > 2:
+        if parts[2] == "engines" and len(parts) > 4:
+            return "engine", parts[3]
+        if parts[2] in ARCH_SUBFOLDER_AREAS:
+            return parts[2], None
+        return "tools", None
+    if len(parts) > 1 and parts[0] in TOP_LEVEL_AREAS:
+        return TOP_LEVEL_AREAS[parts[0]], None
+    return "ci", None
+
+
+def compute(files):
+    """Tags and labels for a list of {"filename", "previous_filename", "changes"} dicts.
+
+    A renamed file counts for the arch it leaves and the arch it enters, but its area is the one
+    it moves to. Returns (arch_tag, area_tag, labels): labels is a sorted list.
+    """
+    paths = [p for f in files for p in (f["filename"], f.get("previous_filename")) if p]
+    arches = sorted({a for a in map(arch_of, paths) if a})
+    arch_tag = arches[0] if len(arches) == 1 else "all"
+
+    code = [f for f in files if not is_doc(f["filename"])]
+    areas = set()
+    engine_lines = {}
+    for f in code:
+        area, engine = area_of(f["filename"])
+        areas.add(area)
+        if engine:
+            engine_lines[engine] = engine_lines.get(engine, 0) + max(f.get("changes", 0), 1)
+
+    if not code:
+        area_tag = "docs"
+    else:
+        area_tag = next(a for a in AREA_ORDER if a in areas)
+        if area_tag == "engine":
+            area_tag = min(engine_lines, key=lambda e: (-engine_lines[e], e))
+
+    labels = set(arches) | {a for a in SHARED_AREAS if a in areas}
+    if not code:
+        labels.add("docs")
+    return arch_tag, area_tag, sorted(labels)
+
+
+def is_managed_tag(text, engines):
+    word = text.strip().lower()
+    return bool(ARCH_RE.match(word)) or word == "all" or word in AREA_ORDER or word in engines
+
+
+def retitle(title, arch_tag, area_tag, engines):
+    """Replace the leading managed tags of `title` with "[arch][area]". Other leading tags stay."""
+    rest = title
+    kept = []
+    while match := LEADING_TAG_RE.match(rest):
+        if not is_managed_tag(match.group(1), engines):
+            kept.append(f"[{match.group(1)}]")
+        rest = rest[match.end() :]
+    subject = " ".join([*kept, rest.strip()]).strip()
+    return f"[{arch_tag}][{area_tag}] {subject}".strip()
+
+
+def is_managed_label(name):
+    return bool(ARCH_RE.match(name)) or name in SHARED_AREAS
+
+
+def label_changes(current, wanted):
+    """(labels to add, managed labels to remove)."""
+    add = [n for n in wanted if n not in current]
+    remove = [n for n in current if is_managed_label(n) and n not in wanted]
+    return add, remove
+
+
+def is_bot(user):
+    return not user or user.get("type") == "Bot" or user.get("login", "").endswith("[bot]")
+
+
+def assignees_to_add(author, commits, current):
+    """PR author first, then commit authors in commit order, without bots or people already assigned."""
+    people = [author] + [c.get("author") for c in commits]
+    logins = []
+    for user in people:
+        if is_bot(user):
+            continue
+        login = user["login"]
+        if login not in logins and login not in current:
+            logins.append(login)
+    return logins[: max(MAX_ASSIGNEES - len(current), 0)]
+
+
+def engine_names(root):
+    return {p.name.lower() for p in Path(root).glob("arch/*/engines/*") if p.is_dir()}
+
+
+def gh(*args, input_json=None, ok_status=()):
+    """Run `gh api`; return stdout. A failure whose HTTP status is in ok_status returns None.
+
+    With DRY_RUN=1, a write (`-X` call) is printed and not sent.
+    """
+    data = json.dumps(input_json) if input_json is not None else None
+    if os.environ.get("DRY_RUN") == "1" and args[:1] == ("-X",):
+        print(f"DRY_RUN: gh api {' '.join(args)} {data or ''}".rstrip())
+        return ""
+    cmd = ["gh", "api", *args] + (["--input", "-"] if data is not None else [])
+    result = subprocess.run(cmd, input=data, capture_output=True, text=True, check=False)
+    if result.returncode == 0:
+        return result.stdout
+    if any(f"(HTTP {status})" in result.stderr for status in ok_status):
+        return None
+    sys.exit(f"gh api {' '.join(args)} failed: {result.stderr.strip()}")
+
+
+def gh_list(path, fields):
+    """Every item of a paginated list endpoint, reduced to `fields`, one JSON object per output line."""
+    out = gh("--paginate", path, "--jq", f".[] | {{{fields}}} | tojson")
+    return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def should_run(event):
+    action = event.get("action")
+    if action in ("labeled", "unlabeled"):
+        return is_managed_label(event.get("label", {}).get("name", ""))
+    if action == "edited":
+        return "title" in event.get("changes", {})
+    return True
+
+
+def main():
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    repo = os.environ["GITHUB_REPOSITORY"]
+    pr = event["pull_request"]
+    if pr.get("draft") or not should_run(event):
+        print("Nothing to do for this event.")
+        return
+    number = pr["number"]
+    base = f"repos/{repo}"
+
+    files = gh_list(f"{base}/pulls/{number}/files", "filename, previous_filename, changes")
+    if len(files) != pr["changed_files"]:
+        sys.exit(f"Incomplete file list: {len(files)} of {pr['changed_files']}")
+    commits = gh_list(f"{base}/pulls/{number}/commits", "author")
+
+    arch_tag, area_tag, labels = compute(files)
+    engines = engine_names(".") | {e for f in files for e in [area_of(f["filename"])[1]] if e}
+    title = retitle(pr["title"], arch_tag, area_tag, engines)
+    if title != pr["title"]:
+        print(f"Title: {pr['title']!r} -> {title!r}")
+        gh("-X", "PATCH", f"{base}/pulls/{number}", "-f", f"title={title}")
+
+    current = [label["name"] for label in pr["labels"]]
+    add, remove = label_changes(current, labels)
+    for name in add:
+        color = AREA_LABEL_COLORS.get(name, ARCH_LABEL_COLOR)
+        gh("-X", "POST", f"{base}/labels", "-f", f"name={name}", "-f", f"color={color}", ok_status=(422,))
+    if add:
+        gh("-X", "POST", f"{base}/issues/{number}/labels", input_json={"labels": add})
+    for name in remove:
+        gh("-X", "DELETE", f"{base}/issues/{number}/labels/{urllib.parse.quote(name)}", ok_status=(404,))
+    print(f"Labels: +{add} -{remove}")
+
+    current_assignees = [user["login"] for user in pr["assignees"]]
+    assignees = assignees_to_add(pr["user"], commits, current_assignees)
+    if assignees:
+        gh("-X", "POST", f"{base}/issues/{number}/assignees", input_json={"assignees": assignees})
+    print(f"Assignees: +{assignees}")
+
+
+if __name__ == "__main__":
+    main()
