@@ -112,8 +112,8 @@ int dsv41_engine_use_select_pack(const char *value) {
     return !value || !*value || g_select_pack || !strcmp(value, "0") ? 0 : -1;
 }
 
-/* Both selectors have the same ABI. Check the reviewed image before any rank gets it.
- * Refresh the byte count and FNV-1a when changing the packed build. */
+/* Image pins: builds of one source can share ABI, size and descriptor. The engine therefore checks the reviewed image by
+ * byte count and FNV-1a before any rank gets it. Refresh both when the .asm of a pinned kernel changes. */
 static int select_pack_image(const uint8_t *p, size_t n) {
     if (n != 14696u) return 0;
     uint64_t tag = UINT64_C(14695981039346656037);
@@ -185,8 +185,7 @@ static int load_gu(Dsv41Engine *e, const char *const *dirs, const char *name, co
     if (priv || entry != 256 || kprops != 0x0408) {
         free(b); *why = "blob descriptor: scratch, entry or properties unexpected"; return -2;
     }
-    /* Other 8-wave builds of this source can have the same size and descriptor.
-     * Pin the checked-in image before any rank receives it. */
+    /* Pinned, see select_pack_image: other 8-wave builds of this source can have the same size and descriptor. */
     if (ek == &e->kern_gu_mid) {
         uint64_t tag = UINT64_C(14695981039346656037);
         for (size_t i = 0; i < n; ++i) tag = (tag ^ b[i]) * UINT64_C(1099511628211);
@@ -479,9 +478,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                 free(b); *why = tg4c ? "wrong seam tg4c image" : "wrong seam wide image"; return -2;
             }
         }
-        /* Old push and plain tg1 images also satisfy the descriptor checks. Pin the
-         * opt-in build to the reviewed image. Refresh its byte count and FNV-1a
-         * with k_dsv41_hc_seam_tg1_v2_push.asm when that image changes. */
+        /* Pinned, see select_pack_image: other push builds and plain tg1 also pass the descriptor checks. */
         if (tg1_v2) {
             uint64_t tag = UINT64_C(14695981039346656037);
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
@@ -523,8 +520,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                 }
             }
         }
-        /* Pin the opt-in TDM5 blob to the reviewed image (sha256 8bd3cc32ded9).
-         * Refresh byte count and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_m32x32_tdm5.asm. */
+        /* Pinned, see select_pack_image. */
         if (k == K_GEMM_TDM5) {
             uint64_t tag = UINT64_C(14695981039346656037);
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
@@ -532,8 +528,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                 free(b); *why = "wrong gemm tdm5 image"; return -2;
             }
         }
-        /* Pin all four opt-in c512 cluster TDM blobs to their reviewed images.
-         * Refresh byte counts and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_c512_*.asm. */
+        /* All four pinned, see select_pack_image. */
         if (dsv41_kernel_is_c512(k)) {
             static const size_t   c512_sz[4]  = {9440u, 24520u, 24616u, 45452u};
             static const uint64_t c512_fnv[4] = {
@@ -547,8 +542,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                 free(b); *why = "wrong gemm c512 image"; return -2;
             }
         }
-        /* Pin both opt-in large-M Engram LDS cluster TDM blobs to their reviewed images.
-         * Refresh byte counts and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_bigm_*.asm. */
+        /* Both pinned, see select_pack_image. */
         if (dsv41_kernel_is_engram_bigm(k)) {
             static const size_t   eng_sz[2]  = {9256u, 14420u};
             static const uint64_t eng_fnv[2] = {
@@ -561,8 +555,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                 free(b); *why = "wrong engram bigm image"; return -2;
             }
         }
-        /* Pin the opt-in WO_B 128x160 c4x2 cluster TDM blob to its reviewed image.
-         * Refresh byte count and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.asm. */
+        /* Pinned, see select_pack_image. */
         if (k == K_GEMM_WOB_128X160) {
             uint64_t tag = UINT64_C(14695981039346656037);
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);

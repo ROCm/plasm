@@ -699,7 +699,7 @@ static void zero(Ctx *c, int buf, uint32_t bytes) { emit(c, K_ZERO, cdiv(bytes, 
  * kslices > 1 the f32 output accumulates and must be zero first (a zero launch is emitted). */
 static Dsv41Launch *gemm_ks(Ctx *c, int wt, uint32_t G, uint32_t N, uint32_t Kp, int x, int y, uint32_t max_ks) {
     const uint32_t M = c->M;
-    /* cluster split-K. WO_A only with its fused epilogue (gemm_epi sets it: EPI_MXFP8); without it, the old kernel */
+    /* cluster split-K. WO_A only with its fused epilogue (gemm_epi sets it: EPI_MXFP8), else the builds below */
     const int fused = wt == W_WO_A && (c->p->flags & PL_FUSE_EPI);
     if (c8_shape(wt, M, G, N, Kp, fused ? 2 : 0)) {
         Dsv41Launch *l = emit(c, K_GEMM_C8, G * (N / 32u) * PL_GEMM_C8_CLUSTER, RD((uint8_t)x), WR((uint8_t)y, B_GEMM_PART));

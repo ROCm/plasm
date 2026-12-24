@@ -38,7 +38,7 @@ TAG=_mut16 BIN=./p2/dry_p2_mut16 CFGS="512 128 1500 48 --synthetic-405" bash "$0
 a=$(sed -n 's/.*big prefill steps \([0-9]*\),.*/\1/p' p2/server_dry_c512_512_128.log); b=$(sed -n 's/.*big prefill steps \([0-9]*\),.*/\1/p' p2/server_dry_c512_512_128_mut16.log)
 echo "big prefill steps at c512 FIFO 128: $a, mutant 16 runs: $b"
 [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] && echo "mutant mid-prefill groups of 16: caught PASS" || { echo "mutant not caught"; fail=1; }
-# mutants: decode capped at 96 rows as before; the fused shared expert above its 96 rows
+# mutants: decode capped at 96 rows; the fused shared expert above its 96 rows
 TAG=_cap96 BIN=./p2/dry_p2_cap96 CFGS="512 128 1500 48 --synthetic-405" bash "$0" "$B" "$LUT" > p2/cap96_run.log 2>&1
 grep -q "no verify step near the FIFO cap" p2/cap96_run.log && echo "mutant decode cap of 96 rows: caught PASS" || { echo "mutant cap96 not caught"; fail=1; }
 TAG=_fuse BIN=./p2/dry_p2_fuse CFGS="128 32 700 40 --synthetic-405" bash "$0" "$B" "$LUT" > p2/fuse_run.log 2>&1

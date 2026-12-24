@@ -26,10 +26,17 @@ void c_kfd_fini(void);
 #define KFD_ALLOC_GTT_COHERENT (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT | KFD_MEM_UNCACHED)
 #define KFD_ALLOC_VRAM_PUBLIC (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE)
 
+/* Exit codes (tests/qwen4ctx/gpu_run.sh): 2 fatal setup / usage error, 4 GPU dispatch timeout (a hang: the runner
+   stops and reports, never retries). 3 is reserved for the runtime's queue-start fault (retried by the runner). */
 static inline void die(const char *m) { fprintf(stderr, "FATAL: %s\n", m); exit(2); }
+static inline void gpu_hang(const char *m) { fprintf(stderr, "GPU TIMEOUT: %s (stop and report; do not retry)\n", m); exit(4); }
 
+/* kfd_init: 0, or a negative error. -16 / -17 / -18 (KFD_E_QSTART_*: create, VM fault at create, start fence) are the
+   queue-start fault, which exits 3 so the runners retry it (a runtime that exits by itself on it uses 3 too). */
 static inline void gpu_init(void) {
-    if (c_kfd_init() < 0) die("kfd_init");
+    int64_t rc = c_kfd_init();
+    if (rc <= -16 && rc >= -18) { fprintf(stderr, "queue start failed (kfd_init %lld)\n", (long long)rc); exit(3); }
+    if (rc < 0) die("kfd_init");
 }
 /* GPU buffer, CPU-mapped at the same address (Plasm's VRAM_PUBLIC; GTT on the APU) */
 static inline void *gpu_buf(uint64_t bytes) {
@@ -46,19 +53,25 @@ static inline void *gpu_kernarg(void) {
     return (void *)va;
 }
 /* load a Plasm blob (descriptor + code at 256) into executable memory */
+/* Load a Plasm kernel blob (64-byte descriptor, code at byte 256) into executable GPU memory sized from the file.
+   (It used to copy at most 64 KiB, so a bigger blob ran truncated code and faulted on the GPU.) */
 static inline uint64_t gpu_blob(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) die(path);
-    static unsigned char tmp[1 << 16];
-    size_t n = fread(tmp, 1, sizeof tmp, f);
-    fclose(f);
-    uint64_t va = c_kfd_alloc(1 << 16, KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE);
+    if (fseek(f, 0, SEEK_END) != 0) die(path);
+    long size = ftell(f);
+    if (size < 256 || fseek(f, 0, SEEK_SET) != 0) { fprintf(stderr, "%s: ", path); die("not a kernel blob (< 256 bytes)"); }
+    uint64_t bytes = ((uint64_t)size + 4095) & ~4095ull;  /* whole pages; at least the old 64 KiB */
+    if (bytes < (1u << 16)) bytes = 1u << 16;
+    uint64_t va = c_kfd_alloc(bytes, KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE);
     if (!va) die("kfd_alloc code");
-    memcpy((void *)va, tmp, n);
+    size_t n = fread((void *)va, 1, (size_t)size, f);
+    fclose(f);
+    if (n != (size_t)size) { fprintf(stderr, "%s: read %zu of %ld bytes: ", path, n, size); die("short read"); }
     return va;
 }
 static inline void gpu_run(uint64_t desc, void *ka, uint32_t grid_threads, uint32_t block, uint32_t lds) {
-    if (c_kfd_dispatch(desc, (uint64_t)ka, grid_threads, block, lds) < 0) die("dispatch timeout");
+    if (c_kfd_dispatch(desc, (uint64_t)ka, grid_threads, block, lds) < 0) gpu_hang("dispatch timeout");
 }
 
 /* deterministic generator (splitmix64) */

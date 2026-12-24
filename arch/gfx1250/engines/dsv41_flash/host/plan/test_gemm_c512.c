@@ -131,7 +131,7 @@ int main(void) {
         if (dsv41_kernel_is_c512(P0.l[i].kernel)) { CHECK(P0.l[i].wt == W_WO_B && P0.l[i].kernel == K_GEMM_C512_0, "c16 M=96 bad"); ++c16_wob; }
     CHECK(c16_wob == PL_LAYERS, "c16 M=96 wob=%u", c16_wob);
 
-    /* 5. Full mask 127 across M=127, 128, 192, 256, 384, 512, 513, 768, 1024 (WQ_B capped <= 512!) */
+    /* 5. Full mask 127 across M=127, 128, 192, 256, 384, 512, 513, 768, 1024 (WQ_B capped at 512) */
     static const uint32_t C_MT[4]  = {32u, 64u, 64u, 128u};
     static const uint32_t C_NT[4]  = {64u, 128u, 128u, 128u};
     static const uint32_t C_CM[4]  = {4u, 4u, 4u, 4u};

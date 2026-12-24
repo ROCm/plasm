@@ -1146,6 +1146,16 @@ df_quant_mat_fp8:
     shl rcx,2                   ; N * 4
     add rcx,63
     and rcx,~63
+    mov edi,ebx                 ; FP8 drafter arena (df_fp8_arena.asm, on unless PLASM_DF_FP8_ARENA=0): carve W + scales
+    mov rsi,rbp
+    mov rdx,rcx
+    call df_arena_carve         ; rax = 0: arena off/closed/full -> original path (rcx, rbp preserved)
+    test rax,rax
+    jz .fp8_alloc
+    push rax                    ; save fp8_va (arena)
+    mov rbp,rdx                 ; rbp = scale_va (scale BO)
+    jmp .fp8_have
+.fp8_alloc:
     lea rsi,[rbp + rcx]         ; total_bytes
     mov edi,ebx
     mov edx,KFD_ALLOC_VRAM_PUBLIC
@@ -1154,6 +1164,7 @@ df_quant_mat_fp8:
     jz .ret_zero
     push rax                    ; save fp8_va
     add rbp,rax                 ; rbp = scale_va
+.fp8_have:
 
     mov edi,ebx
     mov esi,32
@@ -1219,6 +1230,8 @@ df_quant_all_weights:
 .q_gpu:
     cmp ebx,r12d
     jge .q_sync
+    mov edi,ebx                 ; open this GPU's FP8 drafter arena (df_fp8_arena.asm)
+    call df_arena_begin
 
     ; 1. Quantize fc.weight [DF_HIDDEN, fc_k_pg]
     lea r8,[g_df_fc]
@@ -1321,6 +1334,8 @@ df_quant_all_weights:
     jmp .q_layer
 
 .q_next_gpu:
+    mov edi,ebx                 ; close it and log "[df] FP8 arena: ..."
+    call df_arena_end
     inc ebx
     jmp .q_gpu
 
@@ -5832,3 +5847,5 @@ df_draft_block:
     pop rbp
     pop rbx
     ret
+
+%include "df_fp8_arena.asm"                ; FP8 drafter arena (on unless PLASM_DF_FP8_ARENA=0)

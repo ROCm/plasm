@@ -36,7 +36,7 @@
     dd (0xD7600000 | (%1))
     dd (0x02000000 | ((%3) << 9) | (256 + (%2)))
 %endmacro
-; Weight loads carry no non-temporal hint: with it this kernel was 5 to 10 us slower.
+; Weight loads carry no non-temporal hint on purpose.
 %macro GM_LOAD_W 4                  ; vdst[4], vaddr, saddr, offset
     R4_GLOBAL_LOAD_B128  %1, %2, %3, %4
 %endmacro
