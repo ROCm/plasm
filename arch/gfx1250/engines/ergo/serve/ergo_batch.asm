@@ -421,7 +421,8 @@ default rel
 %define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
 %define CK_GQA_MERGE_PAR        (CK_ATTN_GL_MERGE + 1)  ; kernels/k_cb_gqa_splitkv_merge_par_ergo: the merge with a wave every 32 splits (--attn-merge-par)
 %define CK_ATTN_BF16_DEC        (CK_GQA_MERGE_PAR + 1)  ; kernels/k_cb_attn_bf16_dec_ergo: k_cb_attn_bf16_q8 for steps of few rows (--attn-dec)
-%define CK_REQUIRED             (CK_ATTN_BF16_DEC + 1)  ; ids below: always loaded
+%define CK_ATTN_BF16_Q8S        (CK_ATTN_BF16_DEC + 1)  ; kernels/k_cb_attn_bf16_q8s_ergo: k_cb_attn_bf16_q8 with its cold code prefetched (--attn-q8s)
+%define CK_REQUIRED             (CK_ATTN_BF16_Q8S + 1)  ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -715,6 +716,7 @@ kn_gl_a: db 'k_cb_attn_gl_bf16_ergo.bin',0
 kn_gl_m: db 'k_cb_attn_gl_merge_ergo.bin',0
 kn_mrg_par: db 'k_cb_gqa_splitkv_merge_par_ergo.bin',0
 kn_attn_dec: db 'k_cb_attn_bf16_dec_ergo.bin',0
+kn_attn_q8s: db 'k_cb_attn_bf16_q8s_ergo.bin',0
 kn_sh16_u: db 'k_cb_sh16_up_ergo.bin',0
 kn_sh16_d: db 'k_cb_sh16_dn_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
@@ -761,7 +763,7 @@ cb_kname_tbl:
     dq kn_moe_fused, kn_moe_fused_c4
     dq kn_ssa
     dq kn_gl_a, kn_gl_m
-    dq kn_mrg_par, kn_attn_dec
+    dq kn_mrg_par, kn_attn_dec, kn_attn_q8s
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
     dq kn_mono, kn_mono_gl, kn_mono_a, kn_mono_f
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
@@ -891,6 +893,9 @@ global ergo_attn_gl
 ergo_gw_mpar:       dd 64               ; steps of up to this many rows without prefill tiles merge the global layers' splits with
                                         ;    k_cb_gqa_splitkv_merge_par_ergo (a wave every 32 splits), 0: k_cb_gqa_splitkv_merge_bf16_ergo
 global ergo_gw_mpar
+ergo_gq_max:        dd 64               ; steps of up to this many rows run the global layers' decode / verify tiles with k_cb_attn_bf16_q8s_ergo
+                                        ;    (the same values as k_cb_attn_bf16_q8_ergo; rare code moved out of line, the rest prefetched), 0: _q8
+global ergo_gq_max
 ergo_gd_max:        dd 0                ; steps of up to this many rows without prefill tiles run the global layers' attention with
                                         ;    k_cb_attn_bf16_dec_ergo and splits that differ by at most one chunk (cb_build_gd), 0: k_cb_attn_bf16_q8_ergo
 ergo_gd_tgt:        dd CB_GD_MAX_WG     ; its workgroups, at most CB_GD_MAX_WG
@@ -5782,7 +5787,13 @@ cb_attn_bf16_disp:
     jmp     .kq
 .kq8:
     test    ebp, 1
-    jz      .kq
+    jnz     .kq16
+    mov     eax, [r12 + 0x54]       ; M_total
+    cmp     eax, [ergo_gq_max]
+    ja      .kq
+    mov     esi, CK_ATTN_BF16_Q8S
+    jmp     .kq
+.kq16:
     mov     esi, CK_ATTN_BF16_Q16
 .kq:
     call    cb_get_kern
