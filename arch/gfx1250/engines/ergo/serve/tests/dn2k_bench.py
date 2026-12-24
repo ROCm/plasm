@@ -8,7 +8,8 @@
 impl 'today' = the image cb_disp_dense picks (its _push build); 'sel' = k_cb_dn2k_mNN_ergo from the build; anything else = <dir>/<impl>.bin
 (name tTwW..: T tiles of 16 rows, W waves). Values: float64 reference, row by row, and the difference to 'today'. Times, us a launch:
   hot    same code, weights rotated over 12 copies (400 MB)
-  cold   chain of 24 launches, each its own copy of the image and of the weights (12), barrier between them"""
+  cold   chain of 48 launches, each its own copy of the image (more code than the instruction cache holds), 12 copies of the weights,
+         barrier between them"""
 import argparse
 import re
 import subprocess
@@ -21,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from dense_gemm_bench import bf16_decode, bf16_encode, sel_tables  # noqa: E402
 
-N, K, NW, NC = 8192, 2048, 12, 24
+N, K, NW, NC = 8192, 2048, 12, 48
 
 
 MODE = "push"
@@ -45,7 +46,7 @@ def image(impl, M, a):
         p = a.build / f"k_cb_dn2k_m{-(-M // 16) * 16}_ergo.bin"
     else:
         p = a.dir / f"{impl}.bin"
-        if M > 16 * int(re.match(r"t(\d)", impl)[1]):
+        if -(-M // 16) != int(re.match(r"t(\d)", impl)[1]):
             return None
     head = np.fromfile(p, np.uint32, 1)
     src = (a.build.parent / "kernels" / p.with_suffix(".asm").name if impl == "sel" else p.with_suffix(".asm")).read_text()[:600]
@@ -111,19 +112,14 @@ def main():
     L += [f"buf IB{g} {size} u16 0x8000" for g in range(4)]
     np.full(size // 2, 0x8000, np.uint16).tofile(a.work / "empty.bin")
     outs = ["Y"] if a.plain else [f"IB{g}" for g in range(4)]
-    todo, line = [], {}
-    for M in rows:
-        for impl in a.impl.split(","):
-            d = image(impl, M, a)
-            if d is None:
-                continue
+    head, todo, line, tm = L, [], {}, {}
+    plan = [(M, impl, d) for M in rows for impl in a.impl.split(",") if (d := image(impl, M, a))]
+    for part in [plan[i:i + 4] for i in range(0, len(plan), 4)]:    # krun takes 256 images
+        L, line = list(head), {}
+        for M, impl, d in part:
             todo.append((M, impl))
             L += [f"load {o} {a.work}/empty.bin" for o in outs] + spec(d, M, 0, a.plain, patched(d["plain" if a.plain else "img"], a.work / f"{impl}_{M}.bin")) + ["run"]
             L += [f"dump {o} {a.work}/{impl}_{M}_{o}.bin" for o in outs]
-            if "prof" in impl:                                  # stamps of a cold launch: another image and other weights before it
-                for j, i in enumerate((1, 2, 3, 0)):
-                    L += spec(d, M, i, a.plain, patched(d["img"], a.work / f"{impl}_{M}_p{j}.bin")) + ["run"]
-                L.append(f"dump part {a.work}/{impl}_{M}_prof.bin 0 {256 * 1024}")
             if not a.no_time:
                 L += [f"rotate 16 {' '.join(f'W{i}' for i in range(NW))}", "time 24 480"]
                 line[(M, impl, "hot")] = len(L)
@@ -132,14 +128,17 @@ def main():
                     p = a.work / f"{impl}_{M}_c{c}.bin"
                     patched(d["plain" if a.plain else "img"], p)
                     L += [*spec(d, M, c % NW, a.plain, p), "stage"]
-                L.append("timestaged 3 40")
+                L.append("timestaged 3 20")
                 line[(M, impl, "cold")] = len(L)
-    (a.work / "spec.txt").write_text("\n".join(L) + "\n")
-    r = subprocess.run([a.krun, str(a.work / "spec.txt")], capture_output=True, text=True, check=False)
-    (a.work / "krun.out").write_text(r.stdout + r.stderr)
-    if r.returncode:
-        sys.exit(f"krun rc {r.returncode}\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
-    tm = {int(m[1]): float(m[2]) for m in re.finditer(r"line (\d+): ([\d.]+) us", r.stdout)}
+                if "prof" in impl:                              # stamps of the last launch of the chain
+                    L.append(f"dump part {a.work}/{impl}_{M}_prof.bin 0 {256 * 1024}")
+        (a.work / "spec.txt").write_text("\n".join(L) + "\n")
+        r = subprocess.run([a.krun, str(a.work / "spec.txt")], capture_output=True, text=True, check=False)
+        (a.work / "krun.out").write_text(r.stdout + r.stderr)
+        if r.returncode:
+            sys.exit(f"krun rc {r.returncode}\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
+        t = {int(m[1]): float(m[2]) for m in re.finditer(r"line (\d+): ([\d.]+) us", r.stdout)}
+        tm.update({k: t[n] for k, n in line.items() if n in t})
     ref = bf16_decode(x).astype(np.float64) @ bf16_decode(w).astype(np.float64).T
     bad = 0
     for M, impl in todo:
@@ -157,9 +156,9 @@ def main():
         bad += not ok
         s += "" if ok else f"   BAD same {same} clean {clean}"
         if not a.no_time:
-            s += f"   hot {tm[line[(M, impl, 'hot')]]:6.2f}   cold {tm[line[(M, impl, 'cold')]] / NC:6.2f}"
+            s += f"   hot {tm[(M, impl, 'hot')]:6.2f}   cold {tm[(M, impl, 'cold')] / NC:6.2f}"
         print(s, flush=True)
-        if "prof" in impl:
+        if "prof" in impl and not a.no_time:
             nw, T = d_waves(image(impl, M, a)), int(impl[1])
             p = np.fromfile(a.work / f"{impl}_{M}_prof.bin", np.uint32).reshape(256, 16, 16)[:, :nw, :T + 7].astype(np.int64)
             p = (p - p[:, :, 0].min()) / 100
