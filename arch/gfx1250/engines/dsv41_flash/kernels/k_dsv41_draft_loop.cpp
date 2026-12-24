@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Draft rounds in one launch, see dsv41_draft_loop.h. A wave keeps its 16 rows of the markov head and the base scores
 // of all five rounds in registers. Round: token and its embedding (one wave a group) -> scores -> best key of the rank

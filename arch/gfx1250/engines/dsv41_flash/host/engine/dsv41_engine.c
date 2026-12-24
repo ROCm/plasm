@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash step executor (E3-X). See dsv41_engine.h.
  */
 #define _GNU_SOURCE   /* pthread_setaffinity_np, sched_getcpu (worker pinning) */
@@ -1145,7 +1146,7 @@ static void *en_worker(void *arg) {
     EnWorker *w = arg;
     EnPool *p = w->pool;
     uint32_t seen = 0;
-    if (p->spin_ns) prctl(PR_SET_TIMERSLACK, 1000ul);   /* naps of an idle server end on time (default slack 50 us) */
+    if (p->spin_ns) prctl(PR_SET_TIMERSLACK, 1000ul);   /* naps of an idle server end on time */
     for (;;) {
         uint32_t g;
         unsigned spins = 0;
@@ -1153,7 +1154,7 @@ static void *en_worker(void *arg) {
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == seen) {
             if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
             if (++spins < 100000) __builtin_ia32_pause();          /* a few ms: the gap between steps */
-            /* a device step is longer than those pauses: a nap here ends up to 100 us after the next job starts */
+            /* spin until the deadline: a nap here can end after the next job has started */
             else if (until && ((spins & 255) || en_ns() < until)) __builtin_ia32_pause();
             else { const struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }   /* idle server */
         }

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # 512-stream host path with wide decode (Makefile server-dry-test-c512). Dry mode, no kernels: FIFO
 # --max-running 128 with --batch-prefill, flags 63 (seed head), DSV41_WIDE_DECODE = the FIFO cap, big steps,
 # the production host switches, the staged index checked against the direct expansion every step, exact

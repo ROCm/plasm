@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // One selection launch for up to 96 rows: the kernel of dsv41_select1.h with a list that names the task of
 // every workgroup, so each task gets the workgroups that its own length needs.

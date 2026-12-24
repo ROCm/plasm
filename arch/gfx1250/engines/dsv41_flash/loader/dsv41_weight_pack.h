@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Placement of the small weights (DSV41_WEIGHT_PACK, off by default).
  * The runtime puts every buffer below 2 MB on the next 64 KB step, so a seam's 1.9 MB matrix lies across two 2 MB pages and each
  * scale, norm and bias has an address translation of its own. Packed, the small weights of a layer share a few pages of 2 MB, each one

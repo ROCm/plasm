@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * The 2,048-row build (DSV41_ROWS=2048), CPU only. Plans of M rows with the kernels of big steps: every launch is within its
  * kernel's rows, and the groups cover all rows and columns: worked out here from the tile sizes, not with the planner's
  * macros. Steps up to 1,024 rows must be planned as in the 1,024-row build: both print the same ROWS_HASH. */

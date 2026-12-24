@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU-only test of the private opt-in and adjacency checks on target + draft plans.
  * Link with fake_kfd, never the runtime. */
 #include "dsv41_engine.c"

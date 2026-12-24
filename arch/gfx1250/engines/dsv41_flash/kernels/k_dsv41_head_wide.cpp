@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // LM head for many rows: 128 rows x 64 vocabulary columns per workgroup.
 // Each of the 8 waves reads 20 of the 160 K fragments of all 8 row tiles and
@@ -22,13 +23,13 @@ static constexpr U NT=4, STEPS=20, DEPTH=DS_DEPTH, HALF=4;
 #ifdef IQ_CPU
 static inline void keep_order(){}
 #else
-// The scheduler must not trade the load window for fewer registers.
+// See keep_order in k_dsv41_head64.cpp.
 static inline void keep_order(){__builtin_amdgcn_sched_barrier(0);}
 #endif
 using Partial=float[8][HALF][NT][8][32];
 
 #ifdef DS_GREEDY
-// Best of 64 columns, lowest token on ties: one update per row and workgroup.
+// Same rule as DS_GREEDY in k_dsv41_head64.cpp.
 static inline void best64(const float *v,U base,U r,Key IQ_GLOBAL *o){
     U best=0;
     float z=v[0];

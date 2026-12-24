@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Kernel source on the CPU against a plain stable sort. Usage: test_select96_cpu SEED CASES
 #define DSV41_SELECT1_POLL 4u

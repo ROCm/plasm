@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // 64-column LM head for 17..96 rows in one weight pass. Same arguments as Dsv41TopHead / Dsv41Head.
 // Grid X = 505 groups of 256 threads. Tiled weights: the layout of dsv41_head64_index().

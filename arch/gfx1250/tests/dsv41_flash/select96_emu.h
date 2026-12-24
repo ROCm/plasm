@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Runs the real kernel source on one CPU thread. Threads yield at each barrier and lane shuffle.
 // Groups run in launch order, so a root finds its filters finished. up=true: in reverse, roots first (filters late). dead: a workgroup that never runs.

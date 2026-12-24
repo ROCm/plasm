@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // LM head for 17..96 rows, 64 vocabulary columns per workgroup, one pass over the weights. A wave
 // multiplies DS_RT x fragments (16 rows each) with four weight tiles per step, so every fragment that
@@ -32,7 +33,7 @@ using BFHalf=unsigned short __attribute__((ext_vector_type(8)));
 static inline void keep_order(){}
 #else
 using BFHalf=__bf16 __attribute__((ext_vector_type(8)));
-// The scheduler must not trade the load window for fewer registers.
+// See keep_order in k_dsv41_head64.cpp.
 static inline void keep_order(){__builtin_amdgcn_sched_barrier(0);}
 #endif
 static inline BFHalf half_load(const unsigned short IQ_GLOBAL *p){
@@ -113,7 +114,7 @@ extern "C" IQ_ENTRY void DS_HEAD_KERNEL(HeadArgs p){
             for(U k=0;k<WAVES;k++)v[t]+=partial[k][t][m][wave][lane];
         }
 #ifdef DS_GREEDY
-        // Best of 64 columns, lowest token on ties: one update per row and workgroup.
+        // Same rule as DS_GREEDY in k_dsv41_head64.cpp.
         U best=0;
         float z=v[0];
         #pragma unroll

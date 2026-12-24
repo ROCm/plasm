@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // draft_weights.head64 on the real checkpoint (layer 0 + global weights): every element equals the row-major head
 // at dsv41_head64_index(), and nothing is allocated without tile_head. CPU only.

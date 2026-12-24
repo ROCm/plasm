@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // The five draft rounds and the confidence scores in one launch: markov bias, top-1 over four ranks, next token.
 // Same results as k_dsv41_markov + k_dsv41_top_exchange (columns 1..5) + k_dsv41_confidence.

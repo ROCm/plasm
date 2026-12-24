@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Exercise the engine loader on a private two-file directory with the fake runtime. */
 #include "dsv41_engine.c"
 #include <assert.h>

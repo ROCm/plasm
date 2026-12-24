@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * n32k4 weight scales and the K_GEMM_TDM build table (DSV41_GEMM_TDM): layout round trip, plan, kernargs, refusals.
  * CPU only. */
 #include <stdio.h>

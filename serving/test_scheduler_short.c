@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/test_scheduler_short.c
  * sched_prefill_short: every prefill grant of random loads against a C model of the rule (least remaining rows minus

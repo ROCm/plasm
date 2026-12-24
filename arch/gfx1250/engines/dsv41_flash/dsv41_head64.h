@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // 64-column LM head for up to 16 rows. Same arguments as Dsv41TopHead / Dsv41Head.
 // Grid X = 505 groups of 256 threads.

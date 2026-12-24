@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // Exact top-k of an index row in one launch. See dsv41_select1.h.
 //

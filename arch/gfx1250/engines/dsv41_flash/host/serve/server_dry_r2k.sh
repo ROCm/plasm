@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Steps of 2,048 rows (Makefile server-dry-test-r2k). Dry mode, no kernels run: continuous admission with the wide-step kernels
 # selected, the staged index checked against the direct expansion every step, exact streams.
 # The run with prompts near the context limit needs the whole index score buffer at 2,048 rows.

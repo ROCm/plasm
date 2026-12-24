@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSV41_PAR: the reordered decode plan has the same launches, and any two launches that share a written buffer keep
  * their order. The buffer sets of a launch are its declared ones (rd, wr; counters, inboxes and cleared inputs count
  * as written). test_split checks the packets and the kernarg pointers. */

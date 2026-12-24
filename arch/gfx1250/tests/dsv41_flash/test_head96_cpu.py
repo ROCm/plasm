@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """One-pass head for 17..96 rows, both images and weight layouts, against an exact reference. CPU only."""
 import ctypes as ct

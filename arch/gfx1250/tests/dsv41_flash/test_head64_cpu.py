@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """64-column head for up to 16 rows, both weight layouts, against an exact reference. CPU only."""
 import ctypes as ct

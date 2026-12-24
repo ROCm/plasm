@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSV41_WEIGHT_PACK: small weights in shared 2 MB pages (dsv41_weight_pack.h).
  *   1  planner, no files: every layer at both levels and random lists. No overlap, borders, alignment, groups together, pages well used;
  *      the check itself must refuse broken plans.

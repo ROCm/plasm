@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Plans with DSV41_HEAD_WIDE (CPU only; phase-2 limits, linked with serve/p2/host_objs.o): for every batch, verify width
  * and prefill rows the plan of modes 1 and 2 is the plan of mode 0 with the head launches replaced, and nothing else;
  * changed head launches are refused. */

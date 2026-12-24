@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // LM head for up to 16 rows, 64 vocabulary columns per workgroup. A wave multiplies
 // each x fragment with four weight tiles, so x is read once for four tiles. DEPTH

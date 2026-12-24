@@ -1,6 +1,9 @@
 #!/bin/bash
-# server_dry_sets.sh BLOBS LUT [NAME ...]: the runs of server_dry_sets.txt on the dry server (no kernel runs), with the staged index checked
-# every step. Checks: exact streams, no skipped launch, no failed step, the switches in the start line, the wanted number of running requests,
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# server_dry_sets.sh BLOBS LUT [NAME ...]: the runs of server_dry_sets.txt on the dry server (no kernel runs), with the index check of
+# server_dry_r2k.sh. Checks: exact streams, no skipped launch, no failed step, the switches in the start line, the wanted number of running requests,
 # a count above 0 for the switches that report one.
 cd "$(dirname "$0")"; B="$1"; LUT="$2"; shift 2; T=server_dry_sets.txt; M=${MODEL:-/mnt/data/models/DeepSeek-V4.1-Flash}; fail=0; n=0; mkdir -p p2
 expand() { local w o=; for w in $1; do case $w in @*) o="$o $(expand "$(sed -n "s/^${w#@}|\\(DSV41\\|@\\)/\\1/p" $T)")";; *) o="$o $w";; esac; done; echo "$o"; }

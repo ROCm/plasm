@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 /* Host side: turn the two or three K_SELECT launches of an index plan into one K_SELECT96 launch. */
 #ifndef DSV41_SELECT96_PLAN_H

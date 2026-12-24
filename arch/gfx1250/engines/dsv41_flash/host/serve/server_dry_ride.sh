@@ -1,7 +1,10 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Mixed steps of prefill and decode (DSV41_RIDE) with the wide head (Makefile server-dry-test-ride). Dry mode, no
-# kernels run: continuous admission, the production host switches, the staged index checked against the direct
-# expansion every step, exact streams. The same load without DSV41_RIDE must have no big mixed step.
+# kernels run: continuous admission, the production host switches, the index check of server_dry_r2k.sh, exact
+# streams. The same load without DSV41_RIDE must have no big mixed step.
 # CFGS: "streams, --max-running (0 = no limit, steps of 170), prompt, gen, big rows, extra" separated by |
 B="$1"; LUT="$2"; BIN=${BIN:-./dsv41_server_dry_p2}; M=/mnt/data/models/DeepSeek-V4.1-Flash; fail=0; mkdir -p p2
 CFGS=${CFGS:-"64 16 700 40 1024|64 32 900 60 1024 --synthetic-al 3.51|64 64 1500 40 1024 --big-prefill-mixed 512|200 170 300 60 1024 --synthetic-al 3.51|96 32 2100 30 512 --conf-sched 1|260 0 20 900 1024"}

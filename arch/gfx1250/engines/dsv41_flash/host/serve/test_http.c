@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU test of the DSv4.1 HTTP front: a forked client sends 6 concurrent token-id /v1/completions
  * requests (the openai_proxy.py backend protocol) to the server running the serving core on 4 fake
  * ranks with the simulated model of test_serve.c; every SSE stream must carry exactly its ground truth.

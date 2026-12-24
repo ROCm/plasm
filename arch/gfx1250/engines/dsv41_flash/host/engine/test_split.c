@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU test (fake kfd) of the split step (DSV41_SPLIT_LAYER) and the early kick with worker threads: hundreds of
  * random steps. At every doorbell the queued packets and the kernargs they point at are recorded; after the step
  * they are compared with an independent full build of the final plan.
