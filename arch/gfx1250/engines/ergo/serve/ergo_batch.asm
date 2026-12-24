@@ -422,7 +422,15 @@ default rel
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
-%define CK_COUNT                (CK_REQUIRED + 3)
+%define CK_MONO                 (CK_REQUIRED + 3)       ; kernels/k_cb_mono_r01_ergo: a whole MoE layer (ergo_mono.inc), loaded with ergo_mono
+%define CK_MONO_GL              (CK_REQUIRED + 4)       ; k_cb_mono_r01g_ergo: global layers, if that image exists
+%define CK_MONO_ATTN            (CK_REQUIRED + 5)       ; k_cb_mono_r01a_ergo: phases 1..6 (--mono-cut attn)
+%define CK_MONO_FFN             (CK_REQUIRED + 6)       ; k_cb_mono_r01f_ergo: phases 7..14 (--mono-cut ffn)
+%define CK_COUNT                (CK_REQUIRED + 7)
+%define CB_MONO_ATTN            1       ; [cb_mono_lay]
+%define CB_MONO_FFN             2
+%define CB_MONO_ALL             3
+%define CB_MONO_RETRY           1000    ; cb_forward_inner: -this = a monokernel of the step failed, run the step again without
 %define LM_M48_ROWS             48
 %define LM_M48_BLOCK            64
 %define LM_M48_GRID             (512 * LM_M48_BLOCK)
@@ -718,6 +726,10 @@ cb_t4df_geom:                           ; barrier-free expert GEMMs, 16 / 32 / 6
     dd ERGO_MOE_UP_M16_N128_K512_DF_LDS, ERGO_MOE_DN_M16_N128_K512_DF_LDS, (MS_MOE_INTER / 128 * 128), (MS_HIDDEN / 128 * 128)
     dd ERGO_MOE_UP_M32_N256_K256_DF_LDS, ERGO_MOE_DN_M32_N256_K256_DF_LDS, (MS_MOE_INTER / 256 * 128), (MS_HIDDEN / 256 * 128)
     dd ERGO_MOE_UP_M64_N256_K256_DF_LDS, ERGO_MOE_DN_M64_N256_K256_DF_LDS, (MS_MOE_INTER / 256 * 128), (MS_HIDDEN / 256 * 128)
+kn_mono:  db 'k_cb_mono_r01_ergo.bin',0
+kn_mono_gl: db 'k_cb_mono_r01g_ergo.bin',0
+kn_mono_a: db 'k_cb_mono_r01a_ergo.bin',0
+kn_mono_f: db 'k_cb_mono_r01f_ergo.bin',0
 align 8
 cb_kname_tbl:
     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
@@ -745,9 +757,12 @@ cb_kname_tbl:
     dq kn_ssa
     dq kn_gl_a, kn_gl_m
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
+    dq kn_mono, kn_mono_gl, kn_mono_a, kn_mono_f
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
+%define CB_QKT_GAP0             1025                    ; from here on ..
+%define CB_QKT_GAP1             1921                    ; .. up to here the GEMM + rope pair (timings: kernels/README.md)
 ; k_cb_qkv_tiles_*: up to that many rows; image, rows a tile, threads a tile, LDS bytes: min(8, 327680 / stage) stages of
 ; 18432 + 144 * rows. 12 / K slices tiles, so at most 240 workgroups for the 256 CUs, up to 2,112 rows
 %macro CB_QKT 4                         ; rows, image, rows a tile, K slices
@@ -1981,7 +1996,7 @@ muse_cb_init:
     test    eax, eax
     js      .no_lm_dense
     inc     ebx
-    cmp     ebx, CK_COUNT
+    cmp     ebx, CK_MONO            ; the monokernel's images: cb_mono_init
     jb      .ld_opt
     jmp     .alloc_shared
 .no_lm_dense:
@@ -2357,6 +2372,10 @@ muse_cb_init:
 %ifdef ERGO_ROUTE_DUMP
     call    cb_route_init
 %endif
+    cmp     dword [ergo_mono], 0
+    je      .no_mono
+    call    cb_mono_init            ; (else on the first step that wants it)
+.no_mono:
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
     call    muse_print_str
@@ -5993,6 +6012,23 @@ cb_shq2_start:
 ; ============================================================================
 ergo_cb_forward:
 muse_cb_forward_816b:
+    mov     dword [cb_mono_allow], 1
+    push    rdi
+    call    cb_forward_inner
+    pop     rdi
+    cmp     eax, -CB_MONO_RETRY
+    jne     .done
+    push    rdi                     ; a monokernel failed and the queues are empty: the same step again on today's kernels
+    call    cb_mono_recover
+    pop     rdi
+    mov     dword [cb_mono_allow], 0
+    push    rdi
+    call    cb_forward_inner
+    pop     rdi
+.done:
+    ret
+
+cb_forward_inner:
     push    rbx
     push    rbp
     push    r12
@@ -6462,6 +6498,9 @@ muse_cb_forward_816b:
     mov     ecx, [rsp + 48]         ; n_lm (row-map entries)
     call    cb_publish_meta
     sfence
+    mov     rdi, [rsp + 0]
+    mov     esi, [rsp + 8]
+    call    cb_mono_setup           ; monokernel step: gates and unit plan
 
     ; --- Stage 0: F32 embedding rows -> x_hidden (host gather into CPU-visible VRAM) ---
     ; GPUs are idle here (every forward ends in kfd_mgpu_sync_all). The first
@@ -6561,6 +6600,11 @@ muse_cb_forward_816b:
     cmp     r14d, eax
     jge     .final_stage
 .layer_go:
+    call    cb_mono_layer
+    cmp     eax, CB_MONO_ALL
+    je      .mono_all
+    cmp     eax, CB_MONO_ATTN
+    je      .mono_attn
 
     ; ======================= Attention =======================
     xor     ebx, ebx
@@ -6629,6 +6673,9 @@ muse_cb_forward_816b:
     ja      .qkv_two                        ; 0 = off
     cmp     eax, CB_QKT_MAX
     ja      .qkv_two
+    lea     ecx, [rax - CB_QKT_GAP0]
+    cmp     ecx, CB_QKT_GAP1 - CB_QKT_GAP0
+    jb      .qkv_two
     lea     r13, [cb_qkt_tbl]
 .qkt_sel:
     cmp     eax, [r13]
@@ -7536,6 +7583,8 @@ muse_cb_forward_816b:
 
     ; ======================= Attention tail + FFN =======================
 .ffn_start:
+    cmp     dword [cb_mono_lay], CB_MONO_FFN
+    je      .mono_ffn
     xor     ebx, ebx
     mov     [cb_ar_of_lay], ebx
     cmp     [cb_ar_of_now], ebx
@@ -8815,6 +8864,20 @@ muse_cb_forward_816b:
     inc     ebx
     jmp     .tail_g
 
+.mono_attn:                         ; cut attn: the kernel's tail leaves x_hidden and x_bf16 as A6 + A7 do
+    KSTAG   PH_ATTN
+    call    cb_mono_enqueue
+    call    cb_mono_at_attn
+    jmp     .ffn_start
+.mono_all:
+    KSTAG   PH_ATTN
+    call    cb_mono_enqueue
+    jmp     .layer_next
+.mono_ffn:                          ; cut ffn: behind today's attention and its tail
+    KSTAG   PH_MOE_UP
+    call    cb_mono_enqueue
+    jmp     .layer_next
+
 .layer_next:
     ; DSpark taps: pack this layer's residual into the drafter's tap buffer (no-op off the 5 tap layers)
     mov     rax, [rsp + 0]
@@ -8943,6 +9006,17 @@ muse_cb_forward_816b:
     or      rax, rdx
     mov     [cb_prof + 16], rax
     KSTAG_FIXED PH_SAMPLE
+    cmp     dword [cb_mono_used], 0         ; monokernel step: nothing is sampled before its error word was read
+    je      .mono_ok
+    cmp     qword [ergo_cb_sample_hook], 0
+    je      .mono_ok                        ; (.lm_argmax syncs itself)
+    call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .ret
+    call    cb_mono_failed
+    test    eax, eax
+    jnz     .mono_retry
+.mono_ok:
     mov     rax, [ergo_cb_sample_hook]
     test    rax, rax
     jz      .lm_argmax
@@ -8961,6 +9035,9 @@ muse_cb_forward_816b:
     call    kfd_mgpu_sync_all
     test    rax, rax
     js      .ret
+    call    cb_mono_failed
+    test    eax, eax
+    jnz     .mono_retry
     mov     r12, [rsp + 0]
     mov     rdi, [r12 + CbFwdArgs.out_preds]
     mov     esi, r14d
@@ -8974,8 +9051,15 @@ muse_cb_forward_816b:
     call    kfd_mgpu_sync_all
     test    rax, rax
     js      .ret
+    call    cb_mono_failed
+    test    eax, eax
+    jnz     .mono_retry
     xor     eax, eax
     call    cb_lamp_err_rc
+    jmp     .ret
+
+.mono_retry:
+    mov     eax, -CB_MONO_RETRY
     jmp     .ret
 
 .err_inval:
@@ -9220,3 +9304,5 @@ muse_cb_dflash2_step:
     call    cb_kstamp_end
     pop     rbx
     ret
+
+%include "ergo_mono.inc"

@@ -342,6 +342,7 @@ code_start:
     G1250_V_ADD3_U32 227, R_IMM(0), 1, R_VSRC(21)                              ; 00734: v_add3_u32 v227, 0, s1, v21
     G1250_S_WAIT_ALU_M 0x3f9f                                                  ; 0073c: s_wait_alu depctr_va_vdst(3)
     G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 1, 0, 22                                ; 00740: global_load_async_to_lds_b64 v1, v0, s[22:23]
+    G1250_S_WAIT_XCNT 0x0                                                      ; plasm: xcnt WAR fix
     G1250_S_LSHL_B32 83, 30, R_IMM(1)                                          ; 0074c: s_lshl_b32 s83, s30, 1
     G1250_S_DELAY_ALU 0x499                                                    ; 00750: s_delay_alu instid0(SALU_CYCLE_1) | instskip(NEXT) | instid1(SALU_CYCLE_1)
     G1250_S_ADD_CO_I32 0, 83, S_LIT32, 0x198e0                                 ; 00754: s_add_co_i32 s0, s83, 0x198e0
@@ -432,6 +433,7 @@ L_00764:
     G1250_TENSOR_LOAD_TO_LDS 60, 44                                            ; 0090c: tensor_load_to_lds s[60:63], s[44:51]
     G1250_S_WAIT_ALU_M 0x7f9f                                                  ; 00918: s_wait_alu depctr_va_vdst(7)
     G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 231, 208, S_NULL                        ; 0091c: global_load_async_to_lds_b64 v231, v[208:209], off
+    G1250_S_WAIT_XCNT 0x0                                                      ; plasm: xcnt WAR fix
     G1250_S_WAIT_ALU_M 0xff83                                                  ; 00928: s_wait_alu depctr_vm_vsrc(0)
     G1250_S_SET_VGPR_MSB 0x400                                                 ; 0092c: s_set_vgpr_msb 0x400
     G1250_V_ADD_NC_U64_E32 208, R_IMM(8), 208                                  ; 00930: v_add_nc_u64_e32 v[208:209], 8, v[208:209]

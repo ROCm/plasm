@@ -21,7 +21,8 @@ the caller the tile group and the cluster size):
   --inter=N  neighbouring workgroups take the same column block of 2^N consecutive tiles; the grid covers whole groups of tiles.
   --mc       with --inter: dispatch in clusters of 2^N workgroups. Wave 0 loads the weights with a multicast mask of the
              cluster's tiles that hold the same expert, so they share one read. Before each stage it waits on the cluster barrier
-             (nobody reads that stage any more), and once more at the end (no load into this LDS is left).
+             (nobody reads that stage any more), and once more at the end (no load into this LDS is left). Correct, but 5-20 us
+             slower than the plain image on every table timed (512 to 2,042 rows).
   --thw=, --thx=  cache hint of the weight and activation loads (TH_NT, TH_HT).
   --wide     two tiles of one expert run as 128 rows x 128 columns (slower than two tasks where measured).
   --claim    workgroups take task after task from a counter in F (not wired).
