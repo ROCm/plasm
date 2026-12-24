@@ -207,6 +207,7 @@ clean:
 	for d in tests/smoke engines/dense engines/qwen4 bench tests/ktest tests/ktest/selftest \
 	         engines/glm53_744b engines/glm53_flash engines/kimi_k3 engines/minimax_m31; do \
 	  $(MAKE) -C $(G950)/$$d clean; $(MAKE) -C $(G942)/$$d clean; $(MAKE) -C $(G90A)/$$d clean; done
+	$(MAKE) -C $(G950)/engines/qwen4-mega clean
 	for d in glm53_744b glm53_flash kimi_k3 minimax_m31; do $(MAKE) -C $(G1250)/engines/$$d clean; done
 	$(MAKE) -C $(G1201)/tests/smoke clean
 	$(MAKE) -C $(G1201)/engines/dense clean

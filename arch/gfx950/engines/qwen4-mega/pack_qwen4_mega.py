@@ -11,7 +11,8 @@ rest stays BF16. The tensors are stored in the order in which the kernel's waves
 
 The file starts with a header (struc Pack in main.asm). Behind it are the kernel's Args and DraftW
 structures, whose pointers are offsets in this file or in the kernel's zeroed buffers, and the lists of
-both kinds of pointers. Needs PyTorch; uses a GPU if there is one.
+both kinds of pointers. Needs PyTorch. It uses a GPU if there is one; on a CPU about one MXFP4 scale in a
+million rounds the other way, which can change the text of an answer.
 """
 
 import glob
