@@ -144,6 +144,7 @@ def label(name):
     e(f"{name}:")
 
 
+assert not int(os.environ.get("PROF", "0")), "PROF overwrites s48-s51, part of the TDM descriptor s44-s51: hung a GPU on 12-24"
 PROF = int(os.environ.get("PROF", "0"))          # measurement only: 8 u32 time stamps (100 MHz) a wave to the buffer at kernarg +0x68
 S_STAMP = [48, 49, 50, 51, 71, 72, 73]
 
