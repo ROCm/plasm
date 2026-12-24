@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Unit tests for ci/check_comment_slop.py: python3 -m unittest discover -s ci -p 'test_*.py'"""
 
 import io
@@ -148,6 +151,13 @@ class Shape(unittest.TestCase):
         diff = "".join(diff_of(f"a/k{i}.asm", [text], start=10 * i + 1) for i in range(3))
         self.assertEqual(len(slop.find_duplicates(slop.collect(diff)[0])), 1)
 
+    def test_licence_headers_are_not_repeated_explanations(self):
+        hdr = ["; Copyright (C) 2026 Advanced Micro Devices, Inc.", "; SPDX-License-Identifier: MIT"]
+        diff = "".join(diff_of(f"a/k{i}.asm", hdr, start=1) for i in range(5))
+        self.assertEqual(slop.find_duplicates(slop.collect(diff)[0]), [])
+        alone = "".join(diff_of(f"a/k{i}.asm", hdr[:1], start=1) for i in range(5))
+        self.assertEqual(slop.find_duplicates(slop.collect(alone)[0]), [])
+
     def test_arch_ports_are_one_site(self):
         text = "; prefetch superblock headers into scalar registers group"
         diff = "".join(diff_of(f"arch/gfx{g}/k.asm", [text]) for g in (1100, 1151, 1201))
@@ -216,6 +226,15 @@ class EndToEnd(unittest.TestCase):
         rc, out = self.run_main("--from-ref", "main")
         self.assertEqual(rc, 1)
         self.assertIn("k.asm:2: mechanism claim", out)
+
+    def test_push_to_the_upstream_branch_checks_the_pushed_range(self):
+        # on main, origin/main and HEAD are the same; the pushed range must still be read
+        before = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.commit("k.asm", "; hides the latency\n")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        rc, out = self.run_main("--from-ref", before)
+        self.assertEqual(rc, 1)
+        self.assertIn("mechanism claim", out)
 
     def test_bad_ref_is_an_error_not_a_pass(self):
         self.assertEqual(self.run_main("--from-ref", "no-such-ref")[0], 2)

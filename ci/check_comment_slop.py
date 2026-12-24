@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ci/check_comment_slop.py - flag comment slop in a diff.
 
 Two kinds of slop are flagged:
@@ -38,6 +41,14 @@ MAX_BLOCK_LINES = 12
 # hand-written assembly is the reference a reader needs, so it gets a larger budget.
 MAX_HEADER_LINES = 40
 DENSITY_WARN_PCT = 50
+
+# A licence notice is legal text: it cannot be reworded ("substantial portions of the Software").
+LICENSE_RE = re.compile(
+    r"Permission is hereby granted|THE SOFTWARE IS PROVIDED|portions of the Software|copyright notice|"
+    r"SPDX-License-Identifier|Copyright\s*(?:\(C\)|©)|"
+    r"Licensed under the Apache",
+    re.IGNORECASE,
+)
 
 TEST_PATH_RE = re.compile(r"(^|/)tests?(/|_|\.)|(^|/)testing(/|_)|_tests?\.|(^|/)test_")
 # The same kernel ported to several arch/<gfx>/ trees carries the same header in each port.
@@ -477,7 +488,7 @@ def find_claims(block):
     """[(category, advice, line, matched text)] for every claim rule the block trips, once per
     rule. A block that cites its evidence makes no unsupported claims."""
     text = block.text
-    if CITATION_RE.search(text):
+    if CITATION_RE.search(text) or LICENSE_RE.search(text):
         return []
     found = []
     for category, advice, pattern in CLAIM_RULES:
@@ -501,6 +512,7 @@ def find_duplicates(blocks):
         and not b.header
         and len(b.terms) >= SHARED_TERMS_THRESHOLD
         and not TEST_PATH_RE.search(b.path)
+        and not LICENSE_RE.search(b.text)
         and not re.search(r"\bsee\s+\S", b.text, re.IGNORECASE)
     ]
     groups = []  # [members, terms common to every member]
@@ -526,12 +538,15 @@ def resolve_base(from_ref, to_ref):
 
     The merge-base with `from_ref`, unless the upstream default branch has a newer one: after a
     rebase and force-push, the old remote tip's merge-base would hand this author every commit
-    the rebase pulled in from main.
+    the rebase pulled in from main. When `to_ref` is itself on the upstream branch (a push to
+    main), that merge-base is `to_ref` and would leave nothing to check, so it is not used.
     """
     bases = [git("merge-base", from_ref, to_ref).strip()]
+    tip = git("rev-parse", to_ref).strip()
     for upstream in ("origin/HEAD", "origin/main"):
         if mb := git("merge-base", upstream, to_ref, allow_fail=True):
-            bases.append(mb.strip())
+            if mb.strip() != tip:
+                bases.append(mb.strip())
             break
     best = bases[0]
     for b in bases[1:]:
