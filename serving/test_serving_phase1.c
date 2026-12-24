@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/test_serving_phase1.c
  * Exhaustive Unit & 100,000-Op Soak Test Suite for plasm-serve Phase 1:
@@ -92,7 +95,7 @@ _Static_assert(offsetof(RadixTree, stat_evictions) == 0x70, "RadixTree.stat_evic
 /* Extern NASM functions (paged_kv.asm) */
 extern void     kv_pool_init(KvPool *pool, uint32_t num_pages, void *mem_arena);
 extern int32_t  kv_pool_alloc(KvPool *pool);
-extern void     kv_pool_retain(KvPool *pool, uint32_t page_id);
+extern uint32_t kv_pool_retain(KvPool *pool, uint32_t page_id);
 extern int32_t  kv_pool_release(KvPool *pool, uint32_t page_id);
 extern uint32_t kv_pool_free_count(const KvPool *pool);
 extern uint32_t kv_hybrid_evict_swa_window(KvPool *swa_pool, uint32_t *swa_block_table, uint32_t seq_len);
@@ -215,13 +218,15 @@ static void test1_paged_kv_and_swa_eviction(void) {
     assert(kv_pool_alloc(&full_pool) == -1);
 
     /* Retain / release refcounting + double-free & OOB guards */
-    kv_pool_retain(&full_pool, (uint32_t)pages[7]);
-    kv_pool_retain(&full_pool, (uint32_t)pages[7]);
+    assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 1);
+    assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 1);
     assert(full_pool.ref_cnt[7] == 3);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 1);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0); /* double-free guard */
+    assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 0);
+    assert(kv_pool_retain(&full_pool, RADIX_NULL) == 0);
     assert(kv_pool_release(&full_pool, RADIX_NULL) == 0);         /* RADIX_NULL guard */
     assert(kv_pool_release(&full_pool, N_FULL + 10) == 0);        /* OOB guard */
     assert(kv_pool_free_count(&full_pool) == 1);

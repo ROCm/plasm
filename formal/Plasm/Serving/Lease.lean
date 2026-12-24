@@ -88,4 +88,37 @@ example :
     (f s (.client .alloc)).2 = .client .empty ∧
     (f (f s (.restore (.complete 1))).1 (.client .alloc)).2 = .client (.got 0) := by decide
 
+theorem publish_keeps_reference {cap id : Nat} {s : State} (h : Valid cap id s)
+    (ready : (Offload.step s.slot (.finish s.slot.generation)).2 = .publish)
+    (acquired : (step cap id s (.client (.retain id))).2 = .client .retained) :
+    let pinned := (step cap id s (.client (.retain id))).1
+    let done := step cap id pinned (.restore (.finish s.slot.generation))
+    done.2 = .restore .publish ∧ done.1.pool.refs id = s.pool.refs id ∧
+    id ∉ done.1.pool.free := by
+  have busy := (Offload.only_ready _ _ ready).2.1
+  have live := h.2.2 busy
+  have ends := (Offload.only_ready _ _ ready).2.2.2.2
+  have within : s.pool.refs id < 65535 := by
+    by_cases full : s.pool.refs id < 65535
+    · exact full
+    simp [step, Pages.step, full] at acquired
+  have valid := valid_step cap id _ (.client (.retain id)) h
+  have after := valid_step cap id _ (.restore (.finish s.slot.generation)) valid
+  have state : (step cap id s (.client (.retain id))).1.slot = s.slot := by
+    simp [step, Pages.step, live, within, Pages.put]
+  have before : (step cap id s (.client (.retain id))).1.pool.refs id = s.pool.refs id + 1 := by
+    simp [step, Pages.step, live, within, Pages.put]
+  have released := release_once (e := .finish s.slot.generation) valid (by rw [state, busy])
+    (by rw [state, ends]; rfl)
+  have eq := released.1
+  rw [before] at eq
+  have count := Nat.succ.inj eq
+  refine ⟨?_, count, ?_⟩
+  · have deliver (t : State) (ht : Valid cap id t) (same : t.slot = s.slot) :
+        (step cap id t (.restore (.finish s.slot.generation))).2 = .restore .publish := by
+      simp [step, ht.2.2 (by rw [same, busy]), same, ready]
+    exact deliver _ valid state
+  · intro mem
+    exact Nat.ne_of_gt live.2 (count.symm.trans ((after.1.2 id).1.mp mem).2)
+
 end Plasm.Lease

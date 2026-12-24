@@ -1610,6 +1610,10 @@ HS_FN hs_stage
     test rax,rax
     jnz .reject
 
+    ; No installation may receive a serial from an earlier use of its cell.
+    cmp qword [rbx+HSX_STAT_STAGES],-1
+    mov rax,HS_E_STATE
+    je .out
     ; the sizes hs_validate checked; every later step uses these copies
     mov [rsp+8],rdx
     mov [rsp+16],rcx
@@ -1754,6 +1758,9 @@ HS_FN hs_commit
     cmp [rax+HST_ENTRIES+rcx+HSE_BUNDLE_VA],r13
     je .ok
 
+    cmp qword [rbx+HSX_EPOCH_SEQ],-1
+    mov rax,HS_E_STATE
+    je .out
     ; resolve the image to its prepared launch record
     cmp r13,[r15+HSR_GOLDEN_VA]
     jne .staged
@@ -1958,7 +1965,11 @@ HS_FN hs_rollback_all
     sfence
     xchg [rbx+HSX_ACTIVE],rax   ; the rollback
     mov r12,rax                 ; the table that was published
+    ; Emergency rollback always selects golden, even at sequence exhaustion.
+    cmp qword [rbx+HSX_EPOCH_SEQ],-1
+    je .saturated
     inc qword [rbx+HSX_EPOCH_SEQ]
+.saturated:
     HS_TSC rcx
     sub rcx,rbp
     mov [rbx+HSX_LAST_SWAP_TSC],rcx

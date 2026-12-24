@@ -176,6 +176,7 @@ class BareMetalMemory:
 class BareMetalSim:
     def __init__(self, lib_path, objdump, *, honour_hdp=True, honour_gli_inv=True, honour_gl1_inv=True,
                  honour_gl2_inv=True, quiet=True, dead_after=None, ack_after=0, ack_from=None):  # fmt: skip
+        self.initial_ack = True
         self.quiet = quiet
         self.dead_after, self.dead_polls = dead_after, 0  # the queue stops answering after that many dispatches
         self.dead = False  # set by a test: the consumer does not read the ring at all
@@ -231,7 +232,7 @@ class BareMetalSim:
                 self.mem.tlb_requests += 1
                 self.regs[REG_INV_ACK] = 0
                 if not (arg & 1 and arg & TLB_REQ_LEVELS == TLB_REQ_LEVELS):
-                    self.regs[REG_INV_ACK] = 1  # the VMID-only request of the GPUVM setup: not under test
+                    self.regs[REG_INV_ACK] = int(self.initial_ack and arg == 1)
                     return 0
                 self.full_requests += 1
                 if self.ack_from is not None and self.full_requests >= self.ack_from:

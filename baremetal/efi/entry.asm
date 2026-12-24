@@ -102,7 +102,7 @@ efi_main:
     call amd_qwen4_load_shards_uefi
 %endif
 
-    ; 4. ExitBootServices (retry once if MapKey changed)
+    ; 4. ExitBootServices (up to four attempts with fresh map keys)
     mov r12d,4
 .ebs_retry:
     mov qword [efi_mmap_sz],32768

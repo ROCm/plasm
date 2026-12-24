@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kv_host_tier.asm
 ; Zero-Libc Host-Memory KV Offload Tier (L2 below the HBM radix prefix cache)
@@ -1164,6 +1167,21 @@ kv_offload_plan_restore:
     mov     [rcx + rbp*4], esi
     mov     rdi, [rdi + RadixTree.swa_pool]
     call    kv_pool_retain
+    test    eax, eax
+    jnz     .win_next
+    ; Release only the pins acquired before this page. No path pin yet.
+    mov     [r13 + OffloadPlan.swa_n], ebp
+    mov     dword [r13 + OffloadPlan.last_node], RADIX_NULL
+    mov     rdi, r12
+    mov     rsi, r13
+    call    kv_offload_plan_release
+    mov     dword [r13 + OffloadPlan.host_pages], 0
+    mov     dword [r13 + OffloadPlan.swa_n], 0
+    mov     dword [r13 + OffloadPlan.win_first], 0
+    xor     ebx, ebx
+    xor     ebp, ebp
+    mov     dword [rsp + 0x40], 0
+    jmp     .win_pad
 .win_next:
     inc     ebp
     jmp     .win_loop

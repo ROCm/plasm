@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx942/runtime/kfd.asm - Pure x86-64 NASM zero-libc /dev/kfd driver (gfx942)
 ;
@@ -121,8 +124,8 @@ va_sig:         resq 1
 va_cwsr:        resq 1
 doorbell_ptr:   resq 1
 wptr_val:       resq 1          ; monotonic 64-bit AQL packet write index
+ring_failed:    resd 1          ; no signal reuse after a timeout
 queued_disps:   resd 1          ; packets queued since the last kfd_sync
-_pad0:          resd 1
 q_cwsr_size:    resd 1          ; node cwsr_size (per XCC)
 q_ctl_size:     resd 1          ; node ctl_stack_size
 q_dbg_size:     resd 1          ; node debug_memory_size (per XCC)
@@ -805,6 +808,7 @@ kfd_init:
     mov rdi,[va_sig]
     mov ecx,4096 / 8
     rep stosq
+    mov dword [ring_failed],0
     mov qword [wptr_val],0
     mov dword [queued_disps],0
 
@@ -1040,13 +1044,19 @@ kfd_alloc:
     ret
 
 ; ----------------------------------------------------------------------------
-; kfd_ring_room(r10 = wptr): returns when the CP has read far enough that a
-; new packet at index r10 does not overwrite an unread one. Clobbers rax, r11.
+; kfd_ring_room(r10 = wptr): CF clear if a packet fits. Publish the prefix
+; before waiting. A timeout retires the queue, including its completion signal.
+; Clobbers rax, r11. The read index is a trusted monotone consumer position.
 ; ----------------------------------------------------------------------------
 kfd_ring_room:
+    cmp dword [ring_failed],0
+    jne .failed
+    cmp r10,-65
+    ja .failed
     mov rax,[va_ptrs]
     mov r11,r10
     sub r11,[rax+AQ_READ_DISPATCH_ID] ; packets the CP has not read yet
+    jc .failed
     cmp r11,KFD_RING_PKTS - 64
     jb .ok
     mov [rax+AQ_WRITE_DISPATCH_ID],r10 ; publish what is queued
@@ -1055,14 +1065,36 @@ kfd_ring_room:
     lea rax,[r10-1]             ; doorbell = index of the last packet
     mov [r11],rax
     mov rax,[va_ptrs]
+    push rcx
+    mov ecx,1 << 28
 .wait:
     pause
     mov r11,r10
     sub r11,[rax+AQ_READ_DISPATCH_ID]
+    jc .timeout
     cmp r11,KFD_RING_PKTS - 64
-    jae .wait
-.ok:
+    jb .ready
+    dec ecx
+    jnz .wait
+.timeout:
+    pop rcx
+.failed:
+    mov dword [ring_failed],1
+    stc
     ret
+.ready:
+    pop rcx
+.ok:
+    clc
+    ret
+
+; Enqueue has a void ABI. Staged callers can poll the missing packet's
+; output before sync, so a lost dispatch must terminate the process.
+kfd_lost_dispatch:
+    mov edi,5
+    mov eax,231                 ; exit_group
+    syscall
+    ud2
 
 ; ----------------------------------------------------------------------------
 ; kfd_dispatch(rdi, rsi, edx, ecx, r8d) -> rax (0 ok, -1 timeout)
@@ -1084,6 +1116,7 @@ kfd_enqueue:
     ja .bad_lds
     mov r10,[wptr_val]
     call kfd_ring_room
+    jc kfd_lost_dispatch
     mov eax,r10d
     and eax,KFD_RING_MASK
     shl eax,6
@@ -1220,12 +1253,12 @@ kfd_sync:
     push rbx
     push r12
     push r13
+    mov r10,[wptr_val]
+    call kfd_ring_room
+    jc .failed
     mov rbx,[va_sig]
     mov qword [rbx+0],AMD_SIGNAL_KIND_USER
     mov qword [rbx+8],1
-
-    mov r10,[wptr_val]
-    call kfd_ring_room
     mov eax,r10d
     and eax,KFD_RING_MASK
     shl eax,6
@@ -1289,6 +1322,8 @@ kfd_sync:
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
+.failed:
+    mov dword [ring_failed],1
     mov rax,-1
     jmp .ret
 .done:

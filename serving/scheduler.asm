@@ -1182,6 +1182,8 @@ sched_build_batch_rr:
     je      .ret_hit_swa
     mov     rdi, [r12 + Scheduler.full_pool]
     call    kv_pool_retain
+    test    eax, eax
+    jz      .undo_hit
 .ret_hit_swa:
     mov     rcx, [rsp + 0x18]
     mov     esi, [rcx + r15*4]
@@ -1189,6 +1191,8 @@ sched_build_batch_rr:
     je      .ret_hit_next
     mov     rdi, [r12 + Scheduler.swa_pool]
     call    kv_pool_retain
+    test    eax, eax
+    jz      .undo_full
 .ret_hit_next:
     inc     r15d
     cmp     r15d, r14d
@@ -1200,7 +1204,38 @@ sched_build_batch_rr:
     je      .admit_done_match
     mov     rdi, [r12 + Scheduler.radix]
     call    radix_pin_path
+    jmp     .admit_done_match
 
+    ; A matched page cannot take another owner. Drop only the references
+    ; acquired by this admission and fall back to cold prefill.
+.undo_hit:
+    test    r15d, r15d
+    jz      .cold
+    dec     r15d
+    mov     rcx, [rsp + 0x18]
+    mov     esi, [rcx + r15*4]
+    cmp     esi, RADIX_NULL
+    je      .undo_full
+    mov     rdi, [r12 + Scheduler.swa_pool]
+    call    kv_pool_release
+.undo_full:
+    mov     rcx, [rsp + 0x10]
+    mov     esi, [rcx + r15*4]
+    cmp     esi, RADIX_NULL
+    je      .undo_hit
+    mov     rdi, [r12 + Scheduler.full_pool]
+    call    kv_pool_release
+    jmp     .undo_hit
+.cold:
+    mov     eax, RADIX_NULL
+    mov     [rsp + 0x08], eax
+    mov     rdi, [rsp + 0x10]
+    mov     ecx, r14d
+    rep stosd
+    mov     rdi, [rsp + 0x18]
+    mov     ecx, r14d
+    rep stosd
+    xor     r14d, r14d
 .admit_done_match:
     mov     [rbp + SchedReq.radix_hit_pages], r14d
     mov     eax, [rsp + 0x08]
@@ -1813,8 +1848,17 @@ sched_step_complete:
     mov     dword [rbp + SchedReq.state], REQ_STATE_DECODING
     jmp     .ret_state
 
+.bad_span:
+    mov     eax, -1
+    jmp     .out
+
 .complete_decode:
     mov     ebx, [rbp + SchedReq.pending_toks]
+    mov     eax, [rbp + SchedReq.seq_len]
+    add     eax, ebx
+    jc      .bad_span
+    cmp     eax, 0xfffffff0                 ; ceil(length / 16) needs length + 15
+    ja      .bad_span
     mov     dword [rbp + SchedReq.pending_toks], 0
     ; Clamp accepted_len to [0 .. pending_toks]
     cmp     r14d, ebx
@@ -1906,6 +1950,7 @@ sched_step_complete:
 
 .ret_state:
     mov     eax, [rbp + SchedReq.state]
+.out:
     add     rsp, 24
     pop     r15
     pop     r14

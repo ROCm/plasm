@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ci/check_comment_slop.py - flag comment slop in a diff.
 
 Two kinds of slop are flagged:
@@ -493,12 +496,15 @@ def find_duplicates(blocks):
     has in common. Matching a single member chains unrelated blocks (A-B, B-C, so A and C group
     despite sharing nothing).
     """
+    # tools/license_headers.py adds this notice to existing files too.
+    notice = ["Copyright (C) 2026 Advanced Micro Devices, Inc.", "SPDX-License-Identifier: MIT"]
     candidates = [
         b
         for b in blocks
         # A family of new kernels shares its file headers' vocabulary (engine, layout, grid).
         if not b.trailing
         and not b.header
+        and not (b.line == 1 and b.lines == notice)
         and len(b.terms) >= SHARED_TERMS_THRESHOLD
         and not TEST_PATH_RE.search(b.path)
         and not re.search(r"\bsee\s+\S", b.text, re.IGNORECASE)

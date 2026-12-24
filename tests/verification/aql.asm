@@ -67,7 +67,18 @@ _start:
     mov qword [g_gpus + GpuCtx.last_kick_wptr],SLOTS - 1
     mov qword [g_gpus + GpuCtx.rd_cache],PROBE_CACHE
 %endif
+%ifdef PROBE_SYNC
+    call kfd_sync                       ; no signal mapping: must fail before arming
+    cmp rax,-1
+    jne probe_wait.bound
+    inc qword [probe_queue + 128]
+    call kfd_sync                       ; a failed queue stays retired
+    mov [probe_sync],eax
+    mov eax,[ring_failed]
+    mov [probe_fatal],eax
+%else
     call probe_enqueue
+%endif
 %ifdef PROBE_MGPU
     mov eax,[g_mgpu_fatal]
     mov [probe_fatal],eax
@@ -133,16 +144,16 @@ probe_wait:
     cmp qword [probe_doorbell],SLOTS - 1
     jne .bell
     inc qword [probe_waits]
-%ifdef PROBE_MGPU
+%ifdef PROBE_PROGRESS
+    cmp qword [probe_waits],2
+    jne .resume
+    inc qword [probe_queue + 128]
+%else
     cmp qword [probe_waits],1
     jne .resume
     cmp ecx,1 << 28
     jne .bound
     mov ecx,2                           ; shorten the timeout in this test build
-%else
-    cmp qword [probe_waits],2
-    jne .resume
-    inc qword [probe_queue + 128]       ; Wave64 waits for the consumer
 %endif
 .resume:
     popfq
@@ -160,7 +171,7 @@ probe_wait:
     mov edi,4
     jmp .fail
 .bound:
-    mov edi,5
+    mov edi,6
 .fail:
     mov eax,60
     syscall

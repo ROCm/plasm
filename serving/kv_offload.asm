@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kv_offload.asm
 ; Zero-Libc KV Offload Engine: moves radix pages between HBM and the host
@@ -787,8 +790,13 @@ kv_offload_restore_begin:
 .find_rs:
     cmp     ebx, [r12 + OffloadEngine.rs_cap]
     jae     .fail
+    ; Never recycle an ID within an initialized engine. Exhausted slots
+    ; stay retired. Refuse before taking a plan if no other slot fits.
+    cmp     dword [rbp + RestoreRec.gen], RID_GEN_MAX
+    jae     .next_rs
     cmp     dword [rbp + RestoreRec.state], RS_FREE
     je      .got_rs
+.next_rs:
     add     rbp, RestoreRec_size
     inc     ebx
     jmp     .find_rs
@@ -977,15 +985,8 @@ kv_offload_restore_begin:
     jne     .ret_id
     mov     dword [rbp + RestoreRec.state], RS_READY
 .ret_id:
-    ; admitted: new generation, so ids handed out for earlier uses of this
-    ; slot go stale (a refused begin hands out no id and burns none). An id
-    ; can alias only after 32,767 admissions to the same slot while the
-    ; caller still holds it.
+    ; Only admitted requests consume a generation.
     mov     eax, [rbp + RestoreRec.gen]
-    cmp     eax, RID_GEN_MAX
-    jb      .gen_ok
-    xor     eax, eax
-.gen_ok:
     inc     eax
     mov     [rbp + RestoreRec.gen], eax
     shl     eax, 16

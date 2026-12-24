@@ -55,16 +55,22 @@ AUTO = object()
 HOOK = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_void_p)
 
 
-def build_lib(tag: str, defines: tuple = ()) -> ctypes.CDLL:
+def build_lib(tag: str, defines: tuple = (), *, managed=False) -> ctypes.CDLL:
     out = BUILD / tag
     out.mkdir(parents=True, exist_ok=True)
     inc = ["-I", str(ROOT / "hotswap") + "/"]
-    for src in ("hotswap_core.asm", "tests/hs_mock.asm"):
+    objs = []
+    sources = ["hotswap_core.asm", "tests/hs_mock.asm"]
+    if managed:
+        sources.append("managed.asm")
+    for src in sources:
         obj = out / (Path(src).stem + ".o")
         cmd = [NASM, *inc, *defines, "-Wall", "-Werror", "-w-reloc-rel", "-w-reloc-abs", "-f", "elf64"]
+        if src == "managed.asm":
+            cmd.append("-w-unknown-warning")  # NASM 3.01 emits warning push/pop in endstruc
         subprocess.check_call([*cmd, str(ROOT / "hotswap" / src), "-o", str(obj)])
+        objs.append(str(obj))
     so = out / "libhs_test.so"
-    objs = [str(out / "hotswap_core.o"), str(out / "hs_mock.o")]
     subprocess.check_call(["ld", "-shared", "-Bsymbolic", "-z", "noexecstack", "-o", str(so), *objs])
     lib = ctypes.CDLL(str(so))
     i64, u64, u32, vp = ctypes.c_int64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p

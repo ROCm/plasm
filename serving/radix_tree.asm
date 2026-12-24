@@ -1080,11 +1080,14 @@ radix_insert_resume:
     mov     esi, [rdx + rbx*4]
     cmp     esi, RADIX_NULL
     je      .full_present
-    mov     [rbp + RadixNode.pid_full], esi
     mov     rdi, [r12 + RadixTree.full_pool]
     test    rdi, rdi
-    jz      .full_present
+    jz      .store_full
     call    kv_pool_retain
+    test    eax, eax
+    jz      .fail
+.store_full:
+    mov     [rbp + RadixNode.pid_full], esi
 .full_present:
     ; Hybrid SWA refill: if node has pid_swa == RADIX_NULL and caller provides a live swa page
     mov     rdx, [rsp + 0x08]
@@ -1095,13 +1098,15 @@ radix_insert_resume:
     mov     esi, [rdx + rbx*4]
     cmp     esi, RADIX_NULL
     je      .existing_touch
-    mov     [rbp + RadixNode.pid_swa], esi
-    or      dword [rbp + RadixNode.flags], RADIX_NODE_SWA_LIVE
     mov     rdi, [r12 + RadixTree.swa_pool]
     test    rdi, rdi
-    jz      .refill_swa_lru
+    jz      .store_swa
     call    kv_pool_retain
-.refill_swa_lru:
+    test    eax, eax
+    jz      .fail
+.store_swa:
+    mov     [rbp + RadixNode.pid_swa], esi
+    or      dword [rbp + RadixNode.flags], RADIX_NODE_SWA_LIVE
     ; If node is unpinned (ref_cnt == 0 && !PINNED_SYS), add to SWA LRU MRU head
     cmp     dword [rbp + RadixNode.ref_cnt], 0
     jne     .existing_touch
@@ -1199,6 +1204,8 @@ radix_insert_resume:
     test    rdi, rdi
     jz      .retain_swa
     call    kv_pool_retain
+    test    eax, eax
+    jz      .undo_node
 
 .retain_swa:
     mov     esi, [rbp + RadixNode.pid_swa]
@@ -1208,6 +1215,20 @@ radix_insert_resume:
     test    rdi, rdi
     jz      .update_parent
     call    kv_pool_retain
+    test    eax, eax
+    jnz     .update_parent
+    mov     esi, [rbp + RadixNode.pid_full]
+    cmp     esi, RADIX_NULL
+    je      .undo_node
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .undo_node
+    call    kv_pool_release
+.undo_node:
+    ; Still unpublished. The free stack entry has not been overwritten.
+    inc     dword [r12 + RadixTree.node_free_top]
+    dec     dword [r12 + RadixTree.live_nodes]
+    jmp     .fail
 
 .update_parent:
     cmp     r14d, RADIX_NULL

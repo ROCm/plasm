@@ -209,4 +209,20 @@ theorem loss_persists {policy : Policy} {cap : Nat} {s : State} (e : Event) (los
   cases e <;> simp [step, lost] <;> split <;> try simp_all
   all_goals split <;> simp_all
 
+/-- The Linux writers charge wrap and a fixed budget before subtracting
+    the last certified floor. Check the addition for carry first. -/
+def pm4Start (cap floor w budget keep : Nat) : Option Nat :=
+  let offset := w % cap
+  let start := if offset ≤ cap - budget then w else w + (cap - offset)
+  let charged := start + budget + keep
+  if floor ≤ w ∧ charged < 2^64 ∧ charged - floor < cap then some start else none
+
+theorem pm4_refines {cap floor w n budget keep : Nat} (size : 0 < n)
+    (fits : n ≤ budget) (chunk : budget ≤ cap) :
+    pm4Start cap floor w budget keep = (take cap floor w n budget keep).map Placement.start := by
+  have same : w % cap ≤ cap - budget ↔ w % cap + budget ≤ cap := by omega
+  simp only [pm4Start, take, pad, same]
+  split <;> try simp only [Nat.add_zero]
+  all_goals split <;> split <;> simp_all <;> omega
+
 end Plasm.Ring

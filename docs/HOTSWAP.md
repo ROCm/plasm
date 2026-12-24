@@ -19,6 +19,11 @@ CPU-kernel swap of the RFC are not part of this deliverable.
 > the L1 and L2 invalidates taken out of the system-scope acquire, which fails there as it must. The
 > bare-metal runtime has been run against the device model only.
 
+The optional [managed controller](VERIFICATION.md#supervisor-interface-and-trust-boundary)
+wraps this raw interface with checked handles, batch ownership and promotion
+checks. Its control records require a trusted supervisor. See the
+[device checks](VERIFICATION.md#device-checks) for the separate golden copy test.
+
 ## The contract
 
 ### Kernel bundle (ABI 1)

@@ -310,6 +310,11 @@ theorem loss_persists_signature {policy : Policy} {cap : Nat} {s : State} (e : E
     r.2 ≠ .success ∧ (r.1.lost = true ∨ (r.2 = .failed ∧ s.completed = s.written)) :=
   @loss_persists policy cap s e lost
 
+theorem pm4_refines_signature {cap floor w n budget keep : Nat} (size : 0 < n)
+    (fits : n ≤ budget) (chunk : budget ≤ cap) :
+    pm4Start cap floor w budget keep = (take cap floor w n budget keep).map Placement.start :=
+  @pm4_refines cap floor w n budget keep size fits chunk
+
 end Plasm.Ring
 
 namespace Plasm.Batch
@@ -364,6 +369,17 @@ theorem stale_cancel_signature {old : Nat} {s : State} (stale : old < s.generati
     step (run step s es) (.cancel old) = (run step s es, .denied) :=
   @stale_cancel old s stale es
 
+theorem restore_id_fields_signature {slot generation id : Nat}
+    (ok : restoreId slot generation = some id) :
+    0 < id ∧ id < 2^31 ∧ id % 65536 = slot ∧ id / 65536 = generation :=
+  @restore_id_fields slot generation id ok
+
+theorem never_reissued_signature (s : State) (events : List Event) (slot id : Nat)
+    (old : restoreId slot s.generation = some id) (n : Nat) (failed : Bool)
+    (admit : (step (run step s events) (.start n failed)).2 = .admitted) :
+    restoreId slot (step (run step s events) (.start n failed)).1.generation ≠ some id :=
+  @never_reissued s events slot id old n failed admit
+
 end Plasm.Offload
 
 namespace Plasm.Lease
@@ -386,6 +402,15 @@ theorem release_once_signature {cap id : Nat} {s : State} {e : Offload.Event} (h
     let p := (step cap id s (.restore e)).1.pool
     p.refs id + 1 = s.pool.refs id ∧ ∀ i, i ≠ id → p.refs i = s.pool.refs i :=
   @release_once cap id s e h busy ended
+
+theorem publish_keeps_reference_signature {cap id : Nat} {s : State} (h : Valid cap id s)
+    (ready : (Offload.step s.slot (.finish s.slot.generation)).2 = .publish)
+    (acquired : (step cap id s (.client (.retain id))).2 = .client .retained) :
+    let pinned := (step cap id s (.client (.retain id))).1
+    let done := step cap id pinned (.restore (.finish s.slot.generation))
+    done.2 = .restore .publish ∧ done.1.pool.refs id = s.pool.refs id ∧
+    id ∉ done.1.pool.free :=
+  @publish_keeps_reference cap id s h ready acquired
 
 end Plasm.Lease
 

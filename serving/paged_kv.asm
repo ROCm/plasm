@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/paged_kv.asm
 ; Zero-Libc Hybrid Paged KV Allocator (FullKvPool + SwaKvPool, page_size = 16)
@@ -88,19 +91,24 @@ kv_pool_alloc:
     ret
 
 ; ----------------------------------------------------------------------------
-; void kv_pool_retain(KvPool *pool, u32 page_id)
+; u32 kv_pool_retain(KvPool *pool, u32 page_id)
 ; rdi = pool
 ; esi = page_id
 ; ----------------------------------------------------------------------------
 kv_pool_retain:
+    xor     eax, eax
     cmp     esi, [rdi + KvPool.num_pages]
     jae     .ret                            ; unsigned bounds check (rejects RADIX_NULL / OOB)
-    mov     rax, [rdi + KvPool.ref_cnt]
-    movzx   ecx, word [rax + rsi*2]
+    mov     esi, esi
+    mov     r8, [rdi + KvPool.ref_cnt]
+    movzx   ecx, word [r8 + rsi*2]
     test    ecx, ecx
-    jz      .ret                            ; do not retain unallocated page
+    jz      .ret
+    cmp     ecx, 65535
+    je      .ret
     inc     ecx
-    mov     [rax + rsi*2], cx
+    mov     [r8 + rsi*2], cx
+    mov     eax, 1                          ; exactly one reference acquired
 .ret:
     ret
 

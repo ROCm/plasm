@@ -1203,7 +1203,10 @@ kfd_ring_take:
 .sized:
     mov edx,edx
     lea rdx,[rdx + r11 + KFD_RING_CHUNK]
+    cmp r10,[ring_floor]
+    jb .full
     add rdx,r10
+    jc .full
     sub rdx,[ring_floor]                ; dwords in use once the group is written, plus the reserve
     cmp rdx,KFD_RING_DWORDS - 1
     ja .full
@@ -1280,8 +1283,8 @@ kfd_ring_reclaim:
 ;     2 = SYS   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_SYS_GFX12: L2, metadata, L1, vector,
 ;                scalar and instruction caches; the first dispatch of a batch gets the same acquire)
 ;   Whatever the flag, a dispatch gets the SYS class when kfd_cache_flush_next asked for it.
-; -1: the ring is full and a fence behind everything queued did not come back within
-; kfd_sync's timeout. Nothing was written, and the batch stays failed until kfd_batch_reset
+; -1 on invalid shape, excessive LDS or failed ring reclamation.
+; No dispatch was written and the batch stays failed until kfd_batch_reset
 ; (see docs/HOTSWAP.md, "Lost dispatches").
 ; Preserves rbx, rbp, r12..r15.
 ;
@@ -1352,7 +1355,32 @@ kfd_enqueue:
     sub rsp,8
     xor r13d,r13d               ; no record: the program state is read from the descriptor at rdi
 .keyed:
-    mov r12d,edx                ; save grid_x
+    test r13,r13
+    jz .descriptor
+    cmp dword [r13 + KFD_PGM_LDS],65536
+    ja .invalid
+    jmp .validate
+.descriptor:
+    cmp dword [rdi],65536
+    ja .invalid
+.validate:
+    ; Direct PM4 accepts only complete Wave32 groups. Validate before
+    ; padding, profiler writes or changes to the register cache.
+    lea eax,[rcx-1]
+    cmp eax,1023
+    ja .invalid
+    test ecx,31
+    jnz .invalid
+    test edx,edx
+    jz .invalid
+    cmp r8d,65536
+    ja .invalid
+    mov eax,edx
+    xor edx,edx
+    div ecx
+    test edx,edx
+    jnz .invalid
+    mov r12d,eax                ; exact number of groups
 
     ; Room for one packet group (at most 33 dwords here, 49 with the profiler's two timestamp
     ; packets), wrap padding included
@@ -1461,8 +1489,6 @@ kfd_enqueue:
 .same_bx:
     ; DISPATCH_DIRECT(num_wg = grid_x / block_x, 1, 1, Wave32)
     mov eax,r12d
-    xor edx,edx
-    div ecx                     ; eax = num_wg
     mov dword [rbx + rbp*4 +  0], PM4_DISPATCH_DIRECT_SC
     mov dword [rbx + rbp*4 +  4], eax
     mov dword [rbx + rbp*4 +  8], 1
@@ -1482,6 +1508,7 @@ kfd_enqueue:
     imul eax,eax,KPROF_REC
     lea rdx,[kprof_rec]
     mov [rdx + rax],rdi
+    imul r12d,ecx               ; profiler records threads, not groups
     mov [rdx + rax + 8],r12d
     mov [rdx + rax + 12],ecx
     call kfd_emit_ts
@@ -1509,6 +1536,10 @@ kfd_enqueue:
     KFD_SIM_EVENT KFD_SIM_EV_DOORBELL
 .no_kick:
     xor eax,eax
+    jmp .out
+.invalid:
+    mov dword [batch_err],1
+    mov rax,-1
 .out:
     add rsp,8
     pop r13

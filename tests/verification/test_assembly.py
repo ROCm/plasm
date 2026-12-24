@@ -52,7 +52,7 @@ class Assembly(unittest.TestCase):
         lib.kv_pool_free_count.argtypes = [PTR]
         lib.kv_pool_release.argtypes = [PTR, U32]
         lib.kv_pool_retain.argtypes = [PTR, U32]
-        lib.kv_pool_retain.restype = None
+        lib.kv_pool_retain.restype = U32
         rng = random.Random(430)
         cases = []
         for cap in (1, 2, 7, 16):
@@ -72,28 +72,124 @@ class Assembly(unittest.TestCase):
                     i = int(op.split()[1])
                     live = i < cap and counts[i] > 0
                     if op.startswith("retain"):
-                        lib.kv_pool_retain(pool, i)
-                        status = "retained" if live else "refused"
+                        status = "retained" if lib.kv_pool_retain(pool, i) else "refused"
                     else:
                         freed = lib.kv_pool_release(pool, i)
                         status = "freed" if freed else "dropped" if live else "refused"
                 observations.append(fields(status, lib.kv_pool_free_count(pool), *counts))
             cases.append((" | ".join([f"pages {cap}", *ops]), " | ".join(observations)))
-        # Isolate the last legal retain and then cross the unchecked ABI
+        # Isolate the last legal retain and then cross the ABI
         # boundary in a disposable pool. A refused retain leaves 65535 intact.
         pool, arena = (U64 * 4)(), (ct.c_ubyte * 6)()
         lib.kv_pool_init(pool, 1, arena)
         self.assertEqual(lib.kv_pool_alloc(pool), 0)
         refs = ct.c_uint16.from_buffer(arena, 4)
         refs.value = 65534
-        lib.kv_pool_retain(pool, 0)
+        self.assertEqual(lib.kv_pool_retain(pool, 0), 1)
         self.assertEqual(refs.value, 65535)
         cases.append(("pages 1 65534 | retain 0", fields("retained", lib.kv_pool_free_count(pool), refs.value)))
-        lib.kv_pool_retain(pool, 0)
-        self.assertIn(refs.value, (0, 65535))
-        if refs.value == 0:
-            print("Page retain wraps at 65535 references. Callers must prevent overflow.")
-        cases.append(("pages 1 65535 | retain 0", "refused 0 65535"))
+        self.assertEqual(lib.kv_pool_retain(pool, 0), 0)
+        cases.append(("pages 1 65535 | retain 0", fields("refused", lib.kv_pool_free_count(pool), refs.value)))
+        compare(PLASM, cases)
+
+    def test_efi_handoff(self):
+        # Execute the retry loop with the firmware call thunk. Each successful
+        # GetMemoryMap supplies a new key and reduces the reported size.
+        efi = ROOT / "baremetal/efi"
+        runtime = (efi / "runtime.inc").read_text()
+        thunk = runtime[runtime.index("efi_call:") : runtime.index("efi_fatal:")]
+        cases = []
+        for file in ("entry.asm", "entry_smp_test.asm"):
+            entry = (efi / file).read_text()
+            macros = entry[entry.index("%macro boot_call") : entry.index('%include "efi/pe32plus.inc"')]
+            begin = entry.index("    mov r12d,4\n.ebs_retry:")
+            stop = entry.index("    call runtime_init_cpu_and_paging", begin)
+            source = self.folder / (file + ".asm")
+            source.write_text(
+                """bits 64
+default rel
+section .text
+global probe_exit
+probe_exit:
+    push r12
+    mov [failures],edi
+    mov [map_error],esi
+    mov qword [attempts],0
+    lea rax,[table]
+    mov [boot_services],rax
+    lea rcx,[get_map]
+    mov [rax+56],rcx
+    lea rcx,[exit_services]
+    mov [rax+232],rcx
+"""
+                + macros
+                + entry[begin:stop]
+                + """
+    mov rax,[attempts]
+    pop r12
+    ret
+efi_fatal:
+    mov rax,[attempts]
+    neg rax
+    pop r12
+    ret
+get_map:
+    cmp qword [rcx],32768
+    jne bad
+    mov qword [rcx],512
+    inc qword [attempts]
+    mov rax,[attempts]
+    mov [r8],rax
+    cmp eax,[map_error]
+    je refused
+    xor eax,eax
+    ret
+exit_services:
+    cmp rdx,[attempts]
+    jne bad
+    cmp edx,[failures]
+    jbe refused
+    xor eax,eax
+    ret
+refused:
+    mov rax,-1
+    ret
+bad:
+    ud2
+"""
+                + thunk
+                + """
+section .bss
+boot_services: resq 1
+image_handle: resq 1
+efi_mmap_sz: resq 1
+efi_mmap_key: resq 1
+efi_desc_sz: resq 1
+efi_desc_ver: resq 1
+efi_mmap_buf: resb 32768
+table: resb 240
+attempts: resq 1
+failures: resd 1
+map_error: resd 1
+"""
+            )
+            lib = self.library(source)
+            lib.probe_exit.argtypes = [U32, U32]
+            for fails, map_error in [(0, 0), (1, 0), (3, 0), (4, 0), (0, 1), (3, 3)]:
+                result = lib.probe_exit(fails, map_error)
+                count = map_error or min(4, fails + 1)
+                self.assertEqual(result, -count if map_error or fails == 4 else count)
+                trace, seen = ["boot"], []
+                for i in range(1, abs(result) + 1):
+                    trace.append("service")
+                    seen.append("service")
+                    if i != map_error:
+                        trace.append(f"exit {int(i > fails)}")
+                        seen.append("ok" if i == result else "retry")
+                if result < 0:
+                    trace.append("timeout")
+                    seen.append("denied")
+                cases.append((" | ".join(trace), " | ".join(seen)))
         compare(PLASM, cases)
 
     def test_gpu_page_walk(self):
@@ -188,7 +284,7 @@ class Assembly(unittest.TestCase):
         subprocess.run(["ld", "-static", "-nostdlib", "-z", "noexecstack", "-o", exe, obj], check=True, timeout=30)
         return exe
 
-    def aql_packet(self, target, grid, wg, fixed, lds, read, *, cached=0, stall=False):
+    def aql_packet(self, target, grid, wg, fixed, lds, read, *, cached=0, stall=False, mode=None):
         obj = assemble(
             self.folder,
             Path("tests/verification/aql.asm"),
@@ -202,13 +298,16 @@ class Assembly(unittest.TestCase):
                 f"PROBE_CACHE={cached}",
                 *(["PROBE_MGPU"] if target == "gfx1250" else []),
                 *(["PROBE_STALL"] if stall else []),
+                *([f"PROBE_{mode}"] if mode else []),
             ],
         )
         exe = self.link_probe(obj)
         try:
             raw = subprocess.check_output([exe], timeout=5)
         except subprocess.CalledProcessError as exc:
-            field = {1: "producer", 2: "packet", 3: "published position", 4: "doorbell", 5: "spin bound"}
+            if mode == "FATAL" and exc.returncode == 5:
+                return None
+            field = {1: "producer", 2: "packet", 3: "published position", 4: "doorbell", 6: "spin bound"}
             if not stall or exc.returncode not in field:
                 raise
             self.fail(f"{target} AQL pause hook, unexpected {field[exc.returncode]}")
@@ -236,7 +335,15 @@ class Assembly(unittest.TestCase):
                         self.assertEqual(packet, ready)
                         self.assertEqual(after, state, f"cached index {cached}")
                 stalled, result = self.aql_packet(
-                    target.name, 256, 256, 0, 0, margin, cached=margin if multi else 0, stall=True
+                    target.name,
+                    256,
+                    256,
+                    0,
+                    0,
+                    margin,
+                    cached=margin if multi else 0,
+                    stall=True,
+                    mode=None if multi else "PROGRESS",
                 )
                 self.assertEqual(result.waits, 2, "AQL writer must wait at the headroom limit")
                 self.assertEqual((result.published, result.bell), (cap, cap - 1))
@@ -246,6 +353,11 @@ class Assembly(unittest.TestCase):
                 else:
                     self.assertEqual(result.written, cap + 1)
                     self.assertEqual(stalled, ready)
+                    blocked = (target.name, 256, 256, 0, 0, margin)
+                    self.assertIsNone(self.aql_packet(*blocked, stall=True, mode="FATAL"))
+                    untouched, failed = self.aql_packet(*blocked, stall=True, mode="SYNC")
+                    self.assertEqual(untouched, b"\xcc" * 64)
+                    self.assertEqual((failed.written, failed.fatal, failed.sync, failed.waits), (cap, 1, -1, 2))
                 cases.append((fields("aql-room", cap, margin, cap, margin), "refused"))
                 cases.append((fields("aql-room", cap, margin, cap, margin + 1), "ok"))
         compare(PLASM, cases)
@@ -278,40 +390,121 @@ class Assembly(unittest.TestCase):
         self.assertTrue(cases)
         compare(PLASM, cases)
 
+    def test_pm4_start(self):
+        cases = []
+        for target in kbundle.TARGETS.values():
+            if kbundle.PM4 not in target.queue_kinds():
+                continue
+            obj = assemble(
+                self.folder,
+                PM4,
+                includes=[f"arch/{target.name}/runtime"],
+                defines=["PROBE_START", "KFD_RING_SIZE=4096"],
+            )
+            exe = self.link_probe(obj)
+            pairs = [
+                (w - max(0, written), w)
+                for w in (1984, 1985, 2047, 2048, 2**64 - 193, 2**64 - 192, 2**64 - 1)
+                for written in (0, 768, 769, 831, 832, 959, 960, 1024)
+            ] + [(33, 32)]
+            for floor, w in pairs:
+                for fence in (0, 1):
+                    raw = subprocess.check_output([exe], input=struct.pack("<QQQ", floor, w, fence), timeout=5)
+                    start = struct.unpack("<Q", raw)[0]
+                    cases.append(
+                        (
+                            fields("pm4-start", 1024, floor, w, 64, 0 if fence else 128),
+                            "refused" if start == 2**64 - 1 else str(start),
+                        )
+                    )
+        compare(PLASM, cases)
+
+    def test_pm4_late_fence(self):
+        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1250"):
+            runtime = ROOT / f"arch/{gpu}/runtime"
+            source = (runtime / "kfd.asm").read_text()
+            # Shorten only the wait. Exercise the original timeout, failed
+            # drain, late completion and new-batch paths with a host ring.
+            before, after = ("cmp rax,15", "cmp rax,0") if gpu == "gfx1030" else ("mov rcx,500000000", "mov rcx,2")
+            self.assertEqual(source.count(before), 1)
+            (self.folder / "kfd.asm").write_text(source.replace(before, after))
+            obj = assemble(
+                self.folder, PM4, includes=[runtime], defines=["KFD_RING_SIZE=4096", "PROBE_RECLAIM", "PROBE_TIMEOUT"]
+            )
+            output = subprocess.check_output([self.link_probe(obj)], timeout=5, stderr=subprocess.STDOUT)
+            self.assertIn(b"0000000000000001", output)
+
     def test_pm4_packets(self):
         cases = []
         for target in kbundle.TARGETS.values():
             if kbundle.PM4 not in target.queue_kinds():
                 continue
-            sizes = [(1, 0), (128, 1), (255, 512), (256, 513), (256, 1024), (257, 1025), (257, 65024), (18432, 65536)]
-            if target.name == "gfx1250":
-                sizes += [(512, 262144), (513, 327680)]
-            observed, expected = [], []
-            for grid, lds in sizes:
+            runtime = [f"arch/{target.name}/runtime"]
+            for grid, block in [
+                (0, 256),
+                (1, 256),
+                (128, 256),
+                (255, 256),
+                (257, 256),
+                (512, 0),
+                (64, 16),
+                (2048, 2048),
+                (4294967295, 32),
+            ]:
                 obj = assemble(
                     self.folder,
                     PM4,
-                    includes=[f"arch/{target.name}/runtime"],
-                    defines=[f"PROBE_GRID={grid}", f"PROBE_LDS={lds}"],
+                    includes=runtime,
+                    defines=[f"PROBE_GRID={grid}", f"PROBE_BLOCK={block}", "PROBE_LDS=0"],
                 )
                 raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
-                words = struct.unpack(f"<{len(raw) // 4}I", raw)
-                self.assertEqual(words[-8:-4], (0xC0017602, 0x207, 256, 0xC0031502))
-                self.assertEqual(words[-3:], (1, 1, 0x8005))
-                groups = words[-4]
-                self.assertEqual(groups, grid // 256, target.name)
-                cases.append((fields("pm4-grid", target.name, grid, 256), "refused" if grid % 256 else str(groups)))
-                [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
-                observed.append(r2)
-                expected.append(kbundle.fold_lds(target, kbundle.PM4, 132, lds))
-                cases.append((fields("lds", target.name, "pm4", 132, lds), str(expected[-1])))
-            known_difference = target.name == "gfx1250" and observed != expected
-            if known_difference:
-                expected = [132 + ((((n + 511) // 512) & 511) << 15) for _, n in sizes]
-            for (_, lds), actual, want in zip(sizes, observed, expected, strict=True):
-                self.assertEqual(actual, want, f"{target.name} PM4 RSRC2 for LDS size {lds} B")
-            if known_difference:
-                print("Unresolved gfx1250 direct PM4 LDS unit of 512 bytes vs contract 1024. No runtime qualification.")
+                self.assertEqual(raw, b"")
+                cases.append((fields("pm4-grid", target.name, grid, block), "refused"))
+            for lds in [
+                0,
+                1,
+                512,
+                513,
+                1024,
+                1025,
+                65024,
+                65536,
+                262144,
+                target.lds_max,
+                target.lds_max + 1,
+                2**32 - 1,
+            ]:
+                for fixed in (False, True):
+                    grid = 18432
+                    obj = assemble(
+                        self.folder,
+                        PM4,
+                        includes=runtime,
+                        defines=[
+                            f"PROBE_GRID={grid}",
+                            f"PROBE_LDS={0 if fixed else lds}",
+                            f"PROBE_FIXED={lds if fixed else 0}",
+                        ],
+                    )
+                    raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
+                    query = fields("lds", target.name, "pm4", 132, lds)
+                    if lds > target.lds_max:
+                        self.assertEqual(raw, b"")
+                        cases.append((query, "refused"))
+                        continue
+                    words = struct.unpack(f"<{len(raw) // 4}I", raw)
+                    self.assertEqual(words[-8:-4], (0xC0017602, 0x207, 256, 0xC0031502))
+                    self.assertEqual(words[-3:], (1, 1, 0x8005))
+                    cases.append((fields("pm4-grid", target.name, grid, 256), str(words[-4])))
+                    [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
+                    self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 132, lds))
+                    cases.append((query, str(r2)))
+            obj = assemble(self.folder, PM4, includes=runtime, defines=["KFD_RING_SIZE=4096", "PROBE_RECLAIM"])
+            raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
+            words = struct.unpack(f"<{len(raw) // 4}I", raw)
+            self.assertEqual(words[-8:], (0xC0017602, 0x207, 256, 0xC0031502, 2, 1, 1, 0x8005))
+            self.assertIn(0x1234, words)
+            self.assertIn(kbundle.fold_lds(target, kbundle.PM4, 132, 1025), words)
         self.assertTrue(cases)
         compare(PLASM, cases)
 
@@ -322,6 +515,8 @@ class Assembly(unittest.TestCase):
         def groups(kernel, grid, wg):
             ring = (U32 * 64)()
             written = lib.probe_packet(kernel, ring, grid, wg, 0)
+            if not written:
+                return None
             self.assertTrue(8 <= written <= 64)
             self.assertEqual(ring[written - 8 : written - 4], [0xC0017602, 0x207, wg, 0xC0031502])
             return ring[written - 4]
@@ -365,22 +560,23 @@ class Assembly(unittest.TestCase):
         emit_groups = self.copy_writer()
         kernel = ct.create_string_buffer(blob)
         cases = []
-        # Feed unrounded threads as in Linux ENQ. The last column counts
-        # words beyond the dispatch, given the reviewed four-word lane mask.
-        for n, needed, missing in [
-            (4, 1, 4),
-            (1020, 1, 1020),
-            (1024, 1, 0),
-            (1028, 2, 4),
-            (2052, 3, 4),
-            (73728, 72, 0),
+        # A partial group must produce no direct dispatch.
+        for n, needed in [
+            (4, 1),
+            (1020, 1),
+            (1024, 1),
+            (1028, 2),
+            (2052, 3),
+            (73728, 72),
         ]:
             threads = n // 4
             groups = emit_groups(kernel, threads, 256)
-            self.assertEqual(n - groups * 1024, missing)
+            self.assertEqual(groups, None if n % 1024 else needed)
             args = fields(n, n, 0, n * 4, 2**32, n * 4, 1, 1, 1)
             cases.append((f"copy {args}", fields(threads, needed, 4 * n)))
-            cases.append((f"direct-copy gfx1201 {args}", "refused" if missing else fields(threads, groups, 4 * n)))
+            cases.append(
+                (f"direct-copy gfx1201 {args}", "refused" if groups is None else fields(threads, groups, 4 * n))
+            )
         compare(PLASM, cases)
 
     def copy_sites(self, main, bm):

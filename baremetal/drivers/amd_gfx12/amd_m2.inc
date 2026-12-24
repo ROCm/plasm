@@ -1315,10 +1315,12 @@ amd_m2_setup_compute_gpuvm:
     dec ebx
     jnz .tlb_ack
 .tlb_done:
+    ; ebx is zero only on exhaustion, including the last unsuccessful poll.
     mov edi,REG_GCVM_INV_ENG0_SEM
     xor esi,esi
     call amd_gc0_w
     call amd_hdp_flush
+    mov eax,ebx
 
     pop r12
     pop rcx
@@ -1397,6 +1399,8 @@ amd_m2_init:
 
     ; --- Test 3: Enable 2 GiB 4-level GFXHUB GPUVM & dispatch Wave32 k_smoke ---
     call amd_m2_setup_compute_gpuvm
+    test eax,eax
+    jz .tlb_fail
 
     lea rdi,[r12+M2_VRAM_CODE_OFF]
     lea rsi,[amd_m2_k_smoke]
@@ -1481,6 +1485,9 @@ amd_m2_init:
 .wd_fail:
     say k_m2a_wd_fail
     jmp .done
+.tlb_fail:
+    say k_m2a_tlb_fail
+    jmp .done
 .disp_fail:
     say k_m2a_disp_fail
 
@@ -1512,6 +1519,7 @@ k_m2a_nop_ok:    db '  PASS: PM4 NOP + RELEASE_MEM fence signaled',13,10,0
 k_m2a_nop_fail:  db '  FAIL: PM4 NOP + RELEASE_MEM fence timeout',13,10,0
 k_m2a_wd_ok:     db '  PASS: PM4 WRITE_DATA 16/16 dwords verified',13,10,0
 k_m2a_wd_fail:   db '  FAIL: PM4 WRITE_DATA timeout or mismatch',13,10,0
+k_m2a_tlb_fail:  db '  FAIL: initial GPUVM invalidation timeout',13,10,0
 k_m2a_disp_fail: db '  FAIL: Wave32 k_smoke DISPATCH_DIRECT fence timeout',13,10,0
 k_m2a_mis:       db '  FAIL: k_smoke mismatch tid=',0
 k_m2a_exp:       db ' exp=',0

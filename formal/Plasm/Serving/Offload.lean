@@ -94,4 +94,39 @@ theorem stale_cancel {old : Nat} {s : State} (stale : old < s.generation) (es : 
   have lt := Nat.lt_of_lt_of_le stale (no_wrap s es)
   simp [step, Nat.ne_of_lt lt]
 
+/-- The signed ABI reserves negative results for failure. -/
+def restoreId (slot generation : Nat) : Option Nat :=
+  if slot < 65536 ∧ 0 < generation ∧ generation ≤ 32767 then
+    some (generation * 65536 + slot)
+  else none
+
+theorem restore_id_fields {slot generation id : Nat}
+    (ok : restoreId slot generation = some id) :
+    0 < id ∧ id < 2^31 ∧ id % 65536 = slot ∧ id / 65536 = generation := by
+  simp only [restoreId] at ok
+  split at ok <;> try contradiction
+  cases ok
+  omega
+
+theorem never_reissued (s : State) (events : List Event) (slot id : Nat)
+    (old : restoreId slot s.generation = some id) (n : Nat) (failed : Bool)
+    (admit : (step (run step s events) (.start n failed)).2 = .admitted) :
+    restoreId slot (step (run step s events) (.start n failed)).1.generation ≠ some id := by
+  have mono : s.generation ≤ (run step s events).generation := by
+    refine preserves (step := step) (P := fun t => s.generation ≤ t.generation) ?_ s (by omega) events
+    intro t e h
+    cases e <;> simp only [step] <;> split <;> try exact h
+    all_goals try split
+    all_goals simp [idle] <;> omega
+  intro again
+  have past := (restore_id_fields old).2.2.2
+  simp only [step] at admit again
+  split at admit
+  · contradiction
+  · rename_i accepted
+    rw [ite_eq_right accepted] at again
+    have future := (restore_id_fields again).2.2.2
+    simp only at future
+    omega
+
 end Plasm.Offload

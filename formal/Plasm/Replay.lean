@@ -116,6 +116,23 @@ private def restore (generation : Nat) (events : List Args) : Parse String := do
       | .denied => "denied"
     return (t, s!"{status} {t.generation} {flag t.busy} {t.pending} {flag t.cancelled}")
 
+/-- One page in a restore plan. Observe both reference ownership and slot
+    state after every event, including failed allocation under pressure. -/
+private def lease (events : List Args) : Parse String := do
+  history ({pool := Pages.init 1} : Lease.State) events fun s e => do
+    let event : Lease.Event ← match e with
+      | ["alloc"] => pure (.client .alloc)
+      | ["retain"] => pure (.client (.retain 0))
+      | ["release"] => pure (.client (.release 0))
+      | ["start", n, stop] => pure (.restore (.start (← number n) (← bit stop)))
+      | ["cancel", id] => pure (.restore (.cancel (← number id)))
+      | ["complete", id] => pure (.restore (.complete (← number id)))
+      | ["finish", id] => pure (.restore (.finish (← number id)))
+      | _ => throw "bad lease operation"
+    let (t, _) := Lease.step 1 0 s event
+    return (t, fields [t.pool.free.length, t.pool.refs 0, t.slot.generation,
+      flag t.slot.busy, t.slot.pending, flag t.slot.cancelled])
+
 private def scope (args : Args) : Parse Factory.Subject := do
   let [a,b,c,d,e,f,g,h,i] ← args.mapM number | throw "expected nine subject fields"
   return ⟨a,b,c,d,e,f,g,h,i⟩
@@ -191,6 +208,13 @@ private def query : Args → Parse String
     let some g := Launch.check (← target arch) (← queue q) (← number n) (← number mul) (← number shr) block
       | return "refused"
     return fields [g.threads, g.groups, g.groups * block]
+  | ["pm4-start", cap, floor, written, budget, keep] => do
+    let some pos := Ring.pm4Start (← number cap) (← number floor) (← number written)
+        (← number budget) (← number keep) | return "refused"
+    return toString pos
+  | ["restore-id", slot, gen] => do
+    let some id := Offload.restoreId (← number slot) (← number gen) | return "refused"
+    return toString id
   | ["pm4-grid", arch, threads, wg] => do
     let some groups := Launch.directPm4 (← target arch) (← number threads) (← number wg)
       | return "refused"
@@ -240,6 +264,7 @@ def replay : Replay
   | ["aql", cap], es => do ring (.aql 64) (← number cap) es
   | ["aql", cap, headroom], es => do ring (.aql (← number headroom)) (← number cap) es
   | ["boot"], es => boot es
+  | ["lease"], es => lease es
   | ["restore"], es => restore 0 es
   | ["restore", generation], es => do restore (← number generation) es
   | "decision" :: now :: author :: qualified :: revoked :: args, es => decision now author qualified revoked args es
