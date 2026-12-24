@@ -16,6 +16,7 @@ from . import regs as R
 from .asm import S
 from .boxes import BOX, LTAB
 from .phase import Phase
+from .qkv import E1
 from .sync import Op
 from .heads import across
 
@@ -250,6 +251,8 @@ class Merge(Phase):
         sy.red(0, R.W, 8, acc, o.sub(0, 60), last, self.site(4))
         a.label(end)
         rf.free(u0, S_, rec, pml, pop, pop1, P, odd, s, own, o, ml, me, va0, va1, vm, vo, vb, acc, g, q)
+        if E1 == "4":
+            self.reset_point(a, sy, rf, "E1")
         self.hooks(a, sy, rf)
 
     def resets(self, a, sy, rf, point, rows, par):

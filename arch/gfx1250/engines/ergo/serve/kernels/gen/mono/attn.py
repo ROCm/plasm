@@ -20,6 +20,7 @@ from .asm import S
 from .boxes import BOX, KARG, LTAB
 from .kvcells import KV
 from .phase import Phase
+from .qkv import E1
 from .sync import Op
 
 QROW = 272                                        # ATQ: [16 tiles of 2 heads.. = 128 rows][256 B + 16]
@@ -147,6 +148,8 @@ class Attn(Phase):
         a.label(out)
         rf.free(*held)
         a.wait0("ds")
+        if E1 == "3":
+            self.reset_point(a, sy, rf, "E1")
         self.hooks(a, sy, rf)
 
     def read_ids(self, a, d, add, pa, base):

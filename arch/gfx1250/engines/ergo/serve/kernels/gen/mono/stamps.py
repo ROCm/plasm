@@ -52,17 +52,17 @@ def begin(a, cfg, role):
 SUB = os.environ.get("MONO_SUB", "")                                # "top8": ids 18..23 are used inside top-8, not in P6 and P14
 
 
-def sub(a, cfg, group, n):
-    """a mark inside `group`, only in builds with MONO_SUB=group"""
+def sub(a, cfg, group, n, ldr=0):
+    """a mark inside `group`, only in builds with MONO_SUB=group; ldr=1: in a loader wave"""
     if SUB == group:
-        mark(a, cfg, n, True)
+        mark(a, cfg, n, True, ldr)
 
 
-def mark(a, cfg, n, own=False):
+def mark(a, cfg, n, own=False, ldr=0):
     if not cfg.stamps or (SUB and n >= 18 and not own):
         return
     a.i(f"s_get_shader_cycles_u64 {CYC}")
-    _addr(a, 0)
+    _addr(a, ldr)
     _put(a, 8 + n, CYC[0])
     a.exec_()
 

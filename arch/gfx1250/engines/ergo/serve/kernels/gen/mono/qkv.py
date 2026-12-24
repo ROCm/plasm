@@ -7,6 +7,8 @@ Unlike DESIGN.md the K / V part is not split over K: its cells arrive one HBM la
 a reduction, and the other six go on to the Q heads of P2.
 
 XINREL: a CU counts here when all its waves have read XIN for the last time; P2 waits for it at its end, because P3 writes over XIN."""
+import os
+
 from . import lds as L
 from . import regs as R
 from . import stamps as ST
@@ -16,6 +18,7 @@ from .boxes import BOX
 from .phase import Phase
 
 L.CNT.setdefault("XINREL", 0x0E8)
+E1 = os.environ.get("MONO_E1", "2")
 KV0 = 6                                                    # first of the two K / V waves
 QPP, XIN = BOX["QPP"], L.XIN.at
 
@@ -98,7 +101,8 @@ class Qkv(Phase):
             a.ds_store(vt, x.sub(4 * i, 4), 512 * i)
         sy.arrive("XINCNT")
         sy.drain("D1")
-        self.reset_point(a, sy, rf, "E1")
+        if E1 == "0":
+            self.reset_point(a, sy, rf, "E1")
         for q in early:
             q.under_p1(a, sy, rf, 2)
         a.i(f"v_add_nc_u32_e32 {vt}, 0x{XIN:x}, {R.VTILE}")
@@ -180,6 +184,14 @@ class Qkv(Phase):
         a.label(end)
         a.wait0("ds")
         rf.free(xp, qp, x, vx, vq, vt, *w, y, z, k, c1.base, c1.st, c0.base, c0.st)
+        if E1 == "1":
+            self.reset_point(a, sy, rf, "E1")
+        elif E1 == "2" and self.cfg.whole:
+            late = a.newlabel("q5")
+            a.i(f"s_cmp_eq_u32 {R.W}, 0")
+            a.br("scc1", late)
+            self.reset_point(a, sy, rf, "E1")
+            a.label(late)
 
     def resets(self, a, sy, rf, point, rows, par):
         """QPP: what this wave stored (rows is M here)"""

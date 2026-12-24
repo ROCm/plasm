@@ -90,6 +90,7 @@ class Phase:
                 q.resets(a, sy, rf, "E2", R.M, R.PAR)
             elif point == "E2" and q.num == 8:
                 q.resets(a, sy, rf, "E2", R.MPREV, other)
+        a.vsrc()                                                   # what follows, also behind a branch, may use the registers of these stores
         rf.free(other)
 
 

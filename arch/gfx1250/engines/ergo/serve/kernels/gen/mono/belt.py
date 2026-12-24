@@ -14,6 +14,7 @@ kinds its phases name. A kind is an object with
 Kinds in other files: put `CELLS = [MyKind()]` into the phase module; build.py calls register() for it."""
 from . import lds as L
 from . import regs as R
+from . import stamps as ST
 from .asm import S, inline
 
 ORDER = ("QKV", "KV", "WO", "RT", "SU", "SD", "W1", "W2")
@@ -36,9 +37,14 @@ class Dense:
     def load(self, b):
         a, rf = b.a, b.rf
         ptr, base, t = rf.s(2, name="ptr"), rf.s(2, name="base"), R.T[0]
+        qkv = self.name == "QKV"
+        if qkv:
+            ST.sub(a, b.cfg, "ld", 18, 1)
         b.sync.ltab(ptr, self.field)
         a.smov(b.D1[5], self.stride)
         a.wait0("km")
+        if qkv:
+            ST.sub(a, b.cfg, "ld", 19, 1)
         old = None
         for i, sp in enumerate(self.spec):
             terms = {k: v for k, v in sp.items() if k not in ("cells", "readers", "at")}
@@ -64,6 +70,8 @@ class Dense:
                 a.add64(S(R.T[2], 2), base, sp.get("at", 0))
                 b.tdm(S(R.T[2], 2), b.D1)
             b.step(self, i, issue, sp.get("readers", 1), 1, (self.LAST,))
+            if qkv:
+                ST.sub(a, b.cfg, "ld", 20 + i, 1)
             if nc < 8:
                 a.br("", end)
                 a.label(none)
