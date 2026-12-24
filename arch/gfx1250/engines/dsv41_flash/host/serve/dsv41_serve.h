@@ -45,6 +45,9 @@ typedef int (*Dsv41ServeWait)(void *ctx, Dsv41Engine *e, Dsv41EngineText *x);
 typedef void (*Dsv41ServeEmit)(void *ctx, uint64_t req_id, uint32_t token, int last);
 
 struct Dsv41ServeOffload;
+#ifdef DSV41_WITH_STEP1
+#include "step1_serve_bridge.h"
+#endif
 typedef struct Dsv41Serve {
     /* plasm scheduler state (opaque, sized like the C tests in plasm/serving) */
     uint64_t    sched[64], full_pool[64], swa_pool[64], tree[64];
@@ -104,6 +107,14 @@ typedef struct Dsv41Serve {
     uint32_t  max_step_rows, max_step_runs;   /* largest step so far */
     uint32_t  max_verify_rows, max_verify_runs;   /* the same for the verify runs of a step only (no prefill) */
     uint64_t  narrow_wide_steps;              /* target rows <= SV_BUDGET but draft rows (5 per verify run) above it */
+#ifdef DSV41_WITH_STEP1
+    Step1ServeBridge *step1;                  /* optional single-launch decode bridge (DSV41_STEP1=1, default OFF) */
+    int  (*step1_bind_req)(void *ctx, uint32_t slot, Step1PagedSwa paged_swa[STEP1_BR_RANKS],
+                           Step1PagedComp paged_comp[STEP1_BR_RANKS]);
+    void     *step1_ctx;
+    const float *step1_draft_rope_cos, *step1_draft_rope_sin;
+    uint64_t  step1_steps, step1_accepted;
+#endif
 } Dsv41Serve;
 
 /* cfg: the text config (LUT, Engram specs, plain RoPE table, rot_rows); swa_pages / slots are set here.
@@ -161,4 +172,11 @@ void dsv41_offload_pressure(Dsv41Serve *s);
 void dsv41_offload_idle(Dsv41Serve *s);
 /* one scheduler iteration; returns the number of engine steps run (0 = idle), < 0 on an error (*why) */
 int dsv41_serve_iteration(Dsv41Serve *s, const char **why);
+#ifdef DSV41_WITH_STEP1
+void dsv41_serve_attach_step1(Dsv41Serve *s, Step1ServeBridge *bridge,
+                              int (*bind_req)(void *ctx, uint32_t slot,
+                                              Step1PagedSwa paged_swa[STEP1_BR_RANKS],
+                                              Step1PagedComp paged_comp[STEP1_BR_RANKS]),
+                              void *ctx, const float *draft_rope_cos, const float *draft_rope_sin);
+#endif
 #endif

@@ -7,12 +7,13 @@
 #   make blobs  every served blob this tree and its dependencies (MoE, E2-4a/b, index, heads, hc) provide
 #   make test   CPU suites (planner, builders, executor, offload, serving core) and dry checks
 #   make server dsv41_server (needs blobs at run time: see BLOB_DIRS)
+#   make server-step1 the server with the one-launch decode step, and its nine code objects (step1/)
 NASM  ?= nasm
 export NASM
 FLASH := ..
 BLOB_DIRS := ../hc/hc_build:big_build:gemm_build:opus_build:$(FLASH)/build:$(FLASH)/e24a/build:$(FLASH)/e24b/build:$(FLASH)/build/index:$(FLASH)/build/head
 
-.PHONY: blobs deps own test server lut
+.PHONY: blobs deps own test server server-step1 lut
 blobs: deps own
 
 # kernels from the other dsv41_flash directories (MoE + loader, persistent MoE, E2-4a/b, index, MQA indexer +
@@ -53,9 +54,13 @@ test:
 	$(MAKE) -C offload test NASM=$(NASM)
 	$(MAKE) -C engine test test-select-pack
 	$(MAKE) -C serve test
+	$(MAKE) -C step1 test
 	$(MAKE) -C ../hc/hc_test libhcseam_cpu.so libarpush_cpu.so
 	$(MAKE) -C gemm_test cpu isa-check
 	$(MAKE) -C big_build test NASM=$(NASM)
 
 server:
 	$(MAKE) -C serve dsv41_server NASM=$(NASM)
+server-step1:
+	$(MAKE) -C step1
+	$(MAKE) -C serve dsv41_server_step1 NASM=$(NASM)
