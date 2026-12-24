@@ -674,6 +674,7 @@ bits 64
     dd 0x11c1e0ff, 0x3b14f209  ; v_mul_f32_e32 v224 /*v736*/, 0x3b14f209, v240 /*v752*/
     dd 0xd50100e0, 0x01a9e5e0  ; v_cndmask_b32_e64 v224 /*v736*/, v224 /*v736*/, 1.0, vcc_lo
     dd 0x7fe255f0  ; v_rcp_f32_e32 v241 /*v753*/, v240 /*v752*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11e3e2ff, 0x43dc0000  ; v_mul_f32_e32 v241 /*v753*/, 0x43dc0000, v241 /*v753*/
     dd 0xd50100ee, 0x01a9e5f1  ; v_cndmask_b32_e64 v238 /*v750*/, v241 /*v753*/, 1.0, vcc_lo
     dd 0xbf86aa66  ; s_set_vgpr_msb 0xaa66
@@ -816,6 +817,7 @@ bits 64
     dd 0x11c5e0ff, 0x3b14f209  ; v_mul_f32_e32 v226 /*v738*/, 0x3b14f209, v240 /*v752*/
     dd 0xd50100e2, 0x01a9e5e2  ; v_cndmask_b32_e64 v226 /*v738*/, v226 /*v738*/, 1.0, vcc_lo
     dd 0x7fe255f0  ; v_rcp_f32_e32 v241 /*v753*/, v240 /*v752*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11e3e2ff, 0x43dc0000  ; v_mul_f32_e32 v241 /*v753*/, 0x43dc0000, v241 /*v753*/
     dd 0xd50100ee, 0x01a9e5f1  ; v_cndmask_b32_e64 v238 /*v750*/, v241 /*v753*/, 1.0, vcc_lo
     dd 0xbf86aa66  ; s_set_vgpr_msb 0xaa66
@@ -958,6 +960,7 @@ bits 64
     dd 0x11c9e0ff, 0x3b14f209  ; v_mul_f32_e32 v228 /*v740*/, 0x3b14f209, v240 /*v752*/
     dd 0xd50100e4, 0x01a9e5e4  ; v_cndmask_b32_e64 v228 /*v740*/, v228 /*v740*/, 1.0, vcc_lo
     dd 0x7fe255f0  ; v_rcp_f32_e32 v241 /*v753*/, v240 /*v752*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11e3e2ff, 0x43dc0000  ; v_mul_f32_e32 v241 /*v753*/, 0x43dc0000, v241 /*v753*/
     dd 0xd50100ee, 0x01a9e5f1  ; v_cndmask_b32_e64 v238 /*v750*/, v241 /*v753*/, 1.0, vcc_lo
     dd 0xbf86aa66  ; s_set_vgpr_msb 0xaa66
@@ -1100,6 +1103,7 @@ bits 64
     dd 0x11cde0ff, 0x3b14f209  ; v_mul_f32_e32 v230 /*v742*/, 0x3b14f209, v240 /*v752*/
     dd 0xd50100e6, 0x01a9e5e6  ; v_cndmask_b32_e64 v230 /*v742*/, v230 /*v742*/, 1.0, vcc_lo
     dd 0x7fe255f0  ; v_rcp_f32_e32 v241 /*v753*/, v240 /*v752*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11e3e2ff, 0x43dc0000  ; v_mul_f32_e32 v241 /*v753*/, 0x43dc0000, v241 /*v753*/
     dd 0xd50100ee, 0x01a9e5f1  ; v_cndmask_b32_e64 v238 /*v750*/, v241 /*v753*/, 1.0, vcc_lo
     dd 0xbf86aa66  ; s_set_vgpr_msb 0xaa66
@@ -1801,10 +1805,12 @@ bits 64
     dd 0x2d1110ff, 0x0d800000  ; v_max_num_f32_e32 v136 /*v904*/, 0xd800000, v136 /*v904*/
     dd 0xbf86eeaa  ; s_set_vgpr_msb 0xeeaa
     dd 0x7fdc55f2  ; v_rcp_f32_e32 v238 /*v750*/, v242 /*v754*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11dddcff, 0x43dc0000  ; v_mul_f32_e32 v238 /*v750*/, 0x43dc0000, v238 /*v750*/
     dd 0x2bdddcff, 0x71800000  ; v_min_num_f32_e32 v238 /*v750*/, 0x71800000, v238 /*v750*/
     dd 0xbf86aaab  ; s_set_vgpr_msb 0xaaab
     dd 0x7fe25588  ; v_rcp_f32_e32 v241 /*v753*/, v136 /*v904*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11e3e384  ; v_mul_f32_e32 v241 /*v753*/, v132 /*v900*/, v241 /*v753*/
     dd 0xbf86abeb  ; s_set_vgpr_msb 0xabeb
     dd 0x110de350  ; v_mul_f32_e32 v134 /*v902*/, v80 /*v848*/, v241 /*v753*/
@@ -2020,10 +2026,12 @@ bits 64
     dd 0x2d1d1cff, 0x0d800000  ; v_max_num_f32_e32 v142 /*v910*/, 0xd800000, v142 /*v910*/
     dd 0xbf86eeaa  ; s_set_vgpr_msb 0xeeaa
     dd 0x7fec55fa  ; v_rcp_f32_e32 v246 /*v758*/, v250 /*v762*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11edecff, 0x43dc0000  ; v_mul_f32_e32 v246 /*v758*/, 0x43dc0000, v246 /*v758*/
     dd 0x2bedecff, 0x71800000  ; v_min_num_f32_e32 v246 /*v758*/, 0x71800000, v246 /*v758*/
     dd 0xbf86aaab  ; s_set_vgpr_msb 0xaaab
     dd 0x7ff2558e  ; v_rcp_f32_e32 v249 /*v761*/, v142 /*v910*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11f3f38a  ; v_mul_f32_e32 v249 /*v761*/, v138 /*v906*/, v249 /*v761*/
     dd 0xbf86abeb  ; s_set_vgpr_msb 0xabeb
     dd 0x1119f352  ; v_mul_f32_e32 v140 /*v908*/, v82 /*v850*/, v249 /*v761*/
@@ -2244,10 +2252,12 @@ bits 64
     dd 0x2d1110ff, 0x0d800000  ; v_max_num_f32_e32 v136 /*v904*/, 0xd800000, v136 /*v904*/
     dd 0xbf86eeaa  ; s_set_vgpr_msb 0xeeaa
     dd 0x7fdc55f2  ; v_rcp_f32_e32 v238 /*v750*/, v242 /*v754*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11dddcff, 0x43dc0000  ; v_mul_f32_e32 v238 /*v750*/, 0x43dc0000, v238 /*v750*/
     dd 0x2bdddcff, 0x71800000  ; v_min_num_f32_e32 v238 /*v750*/, 0x71800000, v238 /*v750*/
     dd 0xbf86aaab  ; s_set_vgpr_msb 0xaaab
     dd 0x7fe25588  ; v_rcp_f32_e32 v241 /*v753*/, v136 /*v904*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11e3e384  ; v_mul_f32_e32 v241 /*v753*/, v132 /*v900*/, v241 /*v753*/
     dd 0xbf86abeb  ; s_set_vgpr_msb 0xabeb
     dd 0x110de354  ; v_mul_f32_e32 v134 /*v902*/, v84 /*v852*/, v241 /*v753*/
@@ -2445,10 +2455,12 @@ bits 64
     dd 0x2d1d1cff, 0x0d800000  ; v_max_num_f32_e32 v142 /*v910*/, 0xd800000, v142 /*v910*/
     dd 0xbf86eeaa  ; s_set_vgpr_msb 0xeeaa
     dd 0x7fec55fa  ; v_rcp_f32_e32 v246 /*v758*/, v250 /*v762*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11edecff, 0x43dc0000  ; v_mul_f32_e32 v246 /*v758*/, 0x43dc0000, v246 /*v758*/
     dd 0x2bedecff, 0x71800000  ; v_min_num_f32_e32 v246 /*v758*/, 0x71800000, v246 /*v758*/
     dd 0xbf86aaab  ; s_set_vgpr_msb 0xaaab
     dd 0x7ff2558e  ; v_rcp_f32_e32 v249 /*v761*/, v142 /*v910*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11f3f38a  ; v_mul_f32_e32 v249 /*v761*/, v138 /*v906*/, v249 /*v761*/
     dd 0xbf86abeb  ; s_set_vgpr_msb 0xabeb
     dd 0x1119f356  ; v_mul_f32_e32 v140 /*v908*/, v86 /*v854*/, v249 /*v761*/
@@ -3472,6 +3484,7 @@ bits 64
     dd 0x09f3e942  ; v_sub_f32_e32 v249 /*v761*/, v66 /*v834*/, v244 /*v756*/
     dd 0xbf86abaa  ; s_set_vgpr_msb 0xabaa
     dd 0x7fdc55f2  ; v_rcp_f32_e32 v238 /*v750*/, v242 /*v754*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11dddcff, 0x43dc0000  ; v_mul_f32_e32 v238 /*v750*/, 0x43dc0000, v238 /*v750*/
     dd 0xbf86aaea  ; s_set_vgpr_msb 0xaaea
     dd 0x7f144bf9  ; v_exp_f32_e32 v138 /*v906*/, v249 /*v761*/
@@ -3829,6 +3842,7 @@ bits 64
     dd 0x09e3d944  ; v_sub_f32_e32 v241 /*v753*/, v68 /*v836*/, v236 /*v748*/
     dd 0xbf86abaa  ; s_set_vgpr_msb 0xabaa
     dd 0x7fec55fa  ; v_rcp_f32_e32 v246 /*v758*/, v250 /*v762*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11edecff, 0x43dc0000  ; v_mul_f32_e32 v246 /*v758*/, 0x43dc0000, v246 /*v758*/
     dd 0xbf86aaea  ; s_set_vgpr_msb 0xaaea
     dd 0x7f084bf1  ; v_exp_f32_e32 v132 /*v900*/, v241 /*v753*/
@@ -4191,6 +4205,7 @@ bits 64
     dd 0x09f3e946  ; v_sub_f32_e32 v249 /*v761*/, v70 /*v838*/, v244 /*v756*/
     dd 0xbf86abaa  ; s_set_vgpr_msb 0xabaa
     dd 0x7fdc55f2  ; v_rcp_f32_e32 v238 /*v750*/, v242 /*v754*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11dddcff, 0x43dc0000  ; v_mul_f32_e32 v238 /*v750*/, 0x43dc0000, v238 /*v750*/
     dd 0xbf86aaea  ; s_set_vgpr_msb 0xaaea
     dd 0x7f144bf9  ; v_exp_f32_e32 v138 /*v906*/, v249 /*v761*/
@@ -4415,10 +4430,12 @@ bits 64
     dd 0x2d1d1cff, 0x0d800000  ; v_max_num_f32_e32 v142 /*v910*/, 0xd800000, v142 /*v910*/
     dd 0xbf86eeaa  ; s_set_vgpr_msb 0xeeaa
     dd 0x7fec55fa  ; v_rcp_f32_e32 v246 /*v758*/, v250 /*v762*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11edecff, 0x43dc0000  ; v_mul_f32_e32 v246 /*v758*/, 0x43dc0000, v246 /*v758*/
     dd 0x2bedecff, 0x71800000  ; v_min_num_f32_e32 v246 /*v758*/, 0x71800000, v246 /*v758*/
     dd 0xbf86aaab  ; s_set_vgpr_msb 0xaaab
     dd 0x7ff2558e  ; v_rcp_f32_e32 v249 /*v761*/, v142 /*v910*/
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x11f3f38a  ; v_mul_f32_e32 v249 /*v761*/, v138 /*v906*/, v249 /*v761*/
     dd 0xbf86abeb  ; s_set_vgpr_msb 0xabeb
     dd 0x1119f356  ; v_mul_f32_e32 v140 /*v908*/, v86 /*v854*/, v249 /*v761*/
@@ -4786,6 +4803,7 @@ bits 64
     dd 0xbf860083  ; s_set_vgpr_msb 0x83
     dd 0x7fe25548  ; v_rcp_f32_e32 v241 /*v753*/, v72 /*v840*/
     dd 0xbf8683cb  ; s_set_vgpr_msb 0x83cb
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x110de350  ; v_mul_f32_e32 v134 /*v902*/, v80 /*v848*/, v241 /*v753*/
     dd 0xbf86cb47  ; s_set_vgpr_msb 0xcb47
     dd 0xcc284000, 0x12020186  ; v_pk_mul_f32 v[0:1] /*v[256:257]*/, v[134:135] /*v[902:903]*/, v[0:1] /*v[256:257]*/ op_sel_hi:[0,1]
@@ -4870,6 +4888,7 @@ bits 64
     dd 0xbf864587  ; s_set_vgpr_msb 0x4587
     dd 0x7fe2554a  ; v_rcp_f32_e32 v241 /*v753*/, v74 /*v842*/
     dd 0xbf8687cb  ; s_set_vgpr_msb 0x87cb
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x110de352  ; v_mul_f32_e32 v134 /*v902*/, v82 /*v850*/, v241 /*v753*/
     dd 0xbf86cb47  ; s_set_vgpr_msb 0xcb47
     dd 0xcc284040, 0x12028186  ; v_pk_mul_f32 v[64:65] /*v[320:321]*/, v[134:135] /*v[902:903]*/, v[64:65] /*v[320:321]*/ op_sel_hi:[0,1]
@@ -4954,6 +4973,7 @@ bits 64
     dd 0xbf864587  ; s_set_vgpr_msb 0x4587
     dd 0x7fe2554c  ; v_rcp_f32_e32 v241 /*v753*/, v76 /*v844*/
     dd 0xbf8687cb  ; s_set_vgpr_msb 0x87cb
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x110de354  ; v_mul_f32_e32 v134 /*v902*/, v84 /*v852*/, v241 /*v753*/
     dd 0xbf86cb47  ; s_set_vgpr_msb 0xcb47
     dd 0xcc284080, 0x12030186  ; v_pk_mul_f32 v[128:129] /*v[384:385]*/, v[134:135] /*v[902:903]*/, v[128:129] /*v[384:385]*/ op_sel_hi:[0,1]
@@ -5038,6 +5058,7 @@ bits 64
     dd 0xbf864587  ; s_set_vgpr_msb 0x4587
     dd 0x7fe2554e  ; v_rcp_f32_e32 v241 /*v753*/, v78 /*v846*/
     dd 0xbf8687cb  ; s_set_vgpr_msb 0x87cb
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     dd 0x110de356  ; v_mul_f32_e32 v134 /*v902*/, v86 /*v854*/, v241 /*v753*/
     dd 0xbf86cb47  ; s_set_vgpr_msb 0xcb47
     dd 0xcc2840c0, 0x12038186  ; v_pk_mul_f32 v[192:193] /*v[448:449]*/, v[134:135] /*v[902:903]*/, v[192:193] /*v[448:449]*/ op_sel_hi:[0,1]

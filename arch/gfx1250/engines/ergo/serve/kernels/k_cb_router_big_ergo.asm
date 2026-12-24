@@ -738,6 +738,7 @@ _code:
     %endrep
     R4_V_ADD_F32_LIT     14, 0x1E3CE508, 14         ; + 1e-20
     R4_V_RCP_F32_E32     14, R_VSRC(14)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     14, S_SCALE, 14
     %assign _j 0
     %rep 8

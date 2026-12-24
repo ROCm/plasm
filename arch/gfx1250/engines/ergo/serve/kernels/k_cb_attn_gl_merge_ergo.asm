@@ -365,6 +365,7 @@ bits 64
     R4_V_SUB_F32_E32 8, R_VSRC(224), 6
     R4_V_MUL_F32_E32 8, 37, 8
     R4_V_EXP_F32_E32 8, R_VSRC(8)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 225, R_VSRC(225), 8
     G1250_V_PK_MUL_F32 216, R_VSRC(8), R_VSRC(216), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 218, R_VSRC(8), R_VSRC(218), R_IMM(0), P_OPSEL_HI(6)
@@ -379,6 +380,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(16), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 17, R_VSRC(10), 17
     G1250_V_PK_MUL_F32 56, R_VSRC(10), R_VSRC(56), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 58, R_VSRC(10), R_VSRC(58), R_IMM(0), P_OPSEL_HI(6)
@@ -394,6 +396,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(18), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 19, R_VSRC(12), 19
     G1250_V_PK_MUL_F32 64, R_VSRC(12), R_VSRC(64), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 66, R_VSRC(12), R_VSRC(66), R_IMM(0), P_OPSEL_HI(6)
@@ -409,6 +412,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(20), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 21, R_VSRC(10), 21
     G1250_V_PK_MUL_F32 72, R_VSRC(10), R_VSRC(72), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 74, R_VSRC(10), R_VSRC(74), R_IMM(0), P_OPSEL_HI(6)
@@ -424,6 +428,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(22), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 23, R_VSRC(12), 23
     G1250_V_PK_MUL_F32 80, R_VSRC(12), R_VSRC(80), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 82, R_VSRC(12), R_VSRC(82), R_IMM(0), P_OPSEL_HI(6)
@@ -439,6 +444,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(24), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 25, R_VSRC(10), 25
     G1250_V_PK_MUL_F32 88, R_VSRC(10), R_VSRC(88), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 90, R_VSRC(10), R_VSRC(90), R_IMM(0), P_OPSEL_HI(6)
@@ -454,6 +460,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(26), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 27, R_VSRC(12), 27
     G1250_V_PK_MUL_F32 96, R_VSRC(12), R_VSRC(96), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 98, R_VSRC(12), R_VSRC(98), R_IMM(0), P_OPSEL_HI(6)
@@ -469,6 +476,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(28), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 29, R_VSRC(10), 29
     G1250_V_PK_MUL_F32 104, R_VSRC(10), R_VSRC(104), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 106, R_VSRC(10), R_VSRC(106), R_IMM(0), P_OPSEL_HI(6)
@@ -484,6 +492,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(30), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 31, R_VSRC(12), 31
     G1250_V_PK_MUL_F32 112, R_VSRC(12), R_VSRC(112), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 114, R_VSRC(12), R_VSRC(114), R_IMM(0), P_OPSEL_HI(6)
@@ -499,6 +508,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(32), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 33, R_VSRC(10), 33
     G1250_V_PK_MUL_F32 120, R_VSRC(10), R_VSRC(120), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 122, R_VSRC(10), R_VSRC(122), R_IMM(0), P_OPSEL_HI(6)
@@ -514,6 +524,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(34), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 35, R_VSRC(12), 35
     G1250_V_PK_MUL_F32 128, R_VSRC(12), R_VSRC(128), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 130, R_VSRC(12), R_VSRC(130), R_IMM(0), P_OPSEL_HI(6)
@@ -529,6 +540,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(36), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 37, R_VSRC(10), 37
     G1250_V_PK_MUL_F32 136, R_VSRC(10), R_VSRC(136), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 138, R_VSRC(10), R_VSRC(138), R_IMM(0), P_OPSEL_HI(6)
@@ -544,6 +556,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(38), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 39, R_VSRC(12), 39
     G1250_V_PK_MUL_F32 144, R_VSRC(12), R_VSRC(144), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 146, R_VSRC(12), R_VSRC(146), R_IMM(0), P_OPSEL_HI(6)
@@ -559,6 +572,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(40), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 41, R_VSRC(10), 41
     G1250_V_PK_MUL_F32 152, R_VSRC(10), R_VSRC(152), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 154, R_VSRC(10), R_VSRC(154), R_IMM(0), P_OPSEL_HI(6)
@@ -574,6 +588,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(42), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 43, R_VSRC(12), 43
     G1250_V_PK_MUL_F32 160, R_VSRC(12), R_VSRC(160), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 162, R_VSRC(12), R_VSRC(162), R_IMM(0), P_OPSEL_HI(6)
@@ -589,6 +604,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(44), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 45, R_VSRC(10), 45
     G1250_V_PK_MUL_F32 168, R_VSRC(10), R_VSRC(168), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 170, R_VSRC(10), R_VSRC(170), R_IMM(0), P_OPSEL_HI(6)
@@ -604,6 +620,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(46), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 47, R_VSRC(12), 47
     G1250_V_PK_MUL_F32 176, R_VSRC(12), R_VSRC(176), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 178, R_VSRC(12), R_VSRC(178), R_IMM(0), P_OPSEL_HI(6)
@@ -619,6 +636,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(48), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 49, R_VSRC(10), 49
     G1250_V_PK_MUL_F32 184, R_VSRC(10), R_VSRC(184), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 186, R_VSRC(10), R_VSRC(186), R_IMM(0), P_OPSEL_HI(6)
@@ -634,6 +652,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(50), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 51, R_VSRC(12), 51
     G1250_V_PK_MUL_F32 192, R_VSRC(12), R_VSRC(192), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 194, R_VSRC(12), R_VSRC(194), R_IMM(0), P_OPSEL_HI(6)
@@ -649,6 +668,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(52), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 53, R_VSRC(10), 53
     G1250_V_PK_MUL_F32 200, R_VSRC(10), R_VSRC(200), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 202, R_VSRC(10), R_VSRC(202), R_IMM(0), P_OPSEL_HI(6)
@@ -664,6 +684,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(54), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 55, R_VSRC(12), 55
     G1250_V_PK_MUL_F32 208, R_VSRC(12), R_VSRC(208), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 210, R_VSRC(12), R_VSRC(210), R_IMM(0), P_OPSEL_HI(6)
@@ -838,6 +859,7 @@ bits 64
     R4_V_SUB_F32_E32 8, R_VSRC(224), 6
     R4_V_MUL_F32_E32 8, 37, 8
     R4_V_EXP_F32_E32 8, R_VSRC(8)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 225, R_VSRC(225), 8
     G1250_V_PK_MUL_F32 216, R_VSRC(8), R_VSRC(216), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 218, R_VSRC(8), R_VSRC(218), R_IMM(0), P_OPSEL_HI(6)
@@ -852,6 +874,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(16), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 17, R_VSRC(10), 17
     G1250_V_PK_MUL_F32 56, R_VSRC(10), R_VSRC(56), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 58, R_VSRC(10), R_VSRC(58), R_IMM(0), P_OPSEL_HI(6)
@@ -867,6 +890,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(18), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 19, R_VSRC(12), 19
     G1250_V_PK_MUL_F32 64, R_VSRC(12), R_VSRC(64), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 66, R_VSRC(12), R_VSRC(66), R_IMM(0), P_OPSEL_HI(6)
@@ -882,6 +906,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(20), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 21, R_VSRC(10), 21
     G1250_V_PK_MUL_F32 72, R_VSRC(10), R_VSRC(72), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 74, R_VSRC(10), R_VSRC(74), R_IMM(0), P_OPSEL_HI(6)
@@ -897,6 +922,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(22), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 23, R_VSRC(12), 23
     G1250_V_PK_MUL_F32 80, R_VSRC(12), R_VSRC(80), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 82, R_VSRC(12), R_VSRC(82), R_IMM(0), P_OPSEL_HI(6)
@@ -912,6 +938,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(24), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 25, R_VSRC(10), 25
     G1250_V_PK_MUL_F32 88, R_VSRC(10), R_VSRC(88), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 90, R_VSRC(10), R_VSRC(90), R_IMM(0), P_OPSEL_HI(6)
@@ -927,6 +954,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(26), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 27, R_VSRC(12), 27
     G1250_V_PK_MUL_F32 96, R_VSRC(12), R_VSRC(96), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 98, R_VSRC(12), R_VSRC(98), R_IMM(0), P_OPSEL_HI(6)
@@ -942,6 +970,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(28), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 29, R_VSRC(10), 29
     G1250_V_PK_MUL_F32 104, R_VSRC(10), R_VSRC(104), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 106, R_VSRC(10), R_VSRC(106), R_IMM(0), P_OPSEL_HI(6)
@@ -957,6 +986,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(30), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 31, R_VSRC(12), 31
     G1250_V_PK_MUL_F32 112, R_VSRC(12), R_VSRC(112), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 114, R_VSRC(12), R_VSRC(114), R_IMM(0), P_OPSEL_HI(6)
@@ -972,6 +1002,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(32), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 33, R_VSRC(10), 33
     G1250_V_PK_MUL_F32 120, R_VSRC(10), R_VSRC(120), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 122, R_VSRC(10), R_VSRC(122), R_IMM(0), P_OPSEL_HI(6)
@@ -987,6 +1018,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(34), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 35, R_VSRC(12), 35
     G1250_V_PK_MUL_F32 128, R_VSRC(12), R_VSRC(128), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 130, R_VSRC(12), R_VSRC(130), R_IMM(0), P_OPSEL_HI(6)
@@ -1002,6 +1034,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(36), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 37, R_VSRC(10), 37
     G1250_V_PK_MUL_F32 136, R_VSRC(10), R_VSRC(136), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 138, R_VSRC(10), R_VSRC(138), R_IMM(0), P_OPSEL_HI(6)
@@ -1017,6 +1050,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(38), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 39, R_VSRC(12), 39
     G1250_V_PK_MUL_F32 144, R_VSRC(12), R_VSRC(144), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 146, R_VSRC(12), R_VSRC(146), R_IMM(0), P_OPSEL_HI(6)
@@ -1032,6 +1066,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(40), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 41, R_VSRC(10), 41
     G1250_V_PK_MUL_F32 152, R_VSRC(10), R_VSRC(152), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 154, R_VSRC(10), R_VSRC(154), R_IMM(0), P_OPSEL_HI(6)
@@ -1047,6 +1082,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(42), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 43, R_VSRC(12), 43
     G1250_V_PK_MUL_F32 160, R_VSRC(12), R_VSRC(160), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 162, R_VSRC(12), R_VSRC(162), R_IMM(0), P_OPSEL_HI(6)
@@ -1062,6 +1098,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(44), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 45, R_VSRC(10), 45
     G1250_V_PK_MUL_F32 168, R_VSRC(10), R_VSRC(168), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 170, R_VSRC(10), R_VSRC(170), R_IMM(0), P_OPSEL_HI(6)
@@ -1077,6 +1114,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(46), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 47, R_VSRC(12), 47
     G1250_V_PK_MUL_F32 176, R_VSRC(12), R_VSRC(176), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 178, R_VSRC(12), R_VSRC(178), R_IMM(0), P_OPSEL_HI(6)
@@ -1092,6 +1130,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(48), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 49, R_VSRC(10), 49
     G1250_V_PK_MUL_F32 184, R_VSRC(10), R_VSRC(184), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 186, R_VSRC(10), R_VSRC(186), R_IMM(0), P_OPSEL_HI(6)
@@ -1107,6 +1146,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(50), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 51, R_VSRC(12), 51
     G1250_V_PK_MUL_F32 192, R_VSRC(12), R_VSRC(192), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 194, R_VSRC(12), R_VSRC(194), R_IMM(0), P_OPSEL_HI(6)
@@ -1122,6 +1162,7 @@ bits 64
     R4_V_SUB_F32_E32 10, R_VSRC(52), 224
     R4_V_MUL_F32_E32 10, 37, 10
     R4_V_EXP_F32_E32 10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 53, R_VSRC(10), 53
     G1250_V_PK_MUL_F32 200, R_VSRC(10), R_VSRC(200), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 202, R_VSRC(10), R_VSRC(202), R_IMM(0), P_OPSEL_HI(6)
@@ -1137,6 +1178,7 @@ bits 64
     R4_V_SUB_F32_E32 12, R_VSRC(54), 224
     R4_V_MUL_F32_E32 12, 37, 12
     R4_V_EXP_F32_E32 12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 55, R_VSRC(12), 55
     G1250_V_PK_MUL_F32 208, R_VSRC(12), R_VSRC(208), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 210, R_VSRC(12), R_VSRC(210), R_IMM(0), P_OPSEL_HI(6)
@@ -1150,6 +1192,7 @@ bits 64
 .sum_w:
 .final:
     R4_V_RCP_F32_E32 6, R_VSRC(225)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     G1250_V_PK_MUL_F32 216, R_VSRC(6), R_VSRC(216), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 218, R_VSRC(6), R_VSRC(218), R_IMM(0), P_OPSEL_HI(6)
     G1250_V_PK_MUL_F32 220, R_VSRC(6), R_VSRC(220), R_IMM(0), P_OPSEL_HI(6)

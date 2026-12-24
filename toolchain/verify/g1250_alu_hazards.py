@@ -6,7 +6,7 @@
 
 gfx1250 does not interlock VGPRs between the VALU and the memory pipes (verified on MI455X 12-17; the
 compiler inserts the waits: in 3,460 compiler-built gfx1250 kernels every adjacent VALU-write ->
-memory-read pair carries `s_wait_alu depctr_va_vdst(N)`). Three hazards:
+memory-read pair carries `s_wait_alu depctr_va_vdst(N)`). Hazards:
 
   RAW  a VMEM/DS instruction reads a VGPR (address or data) that a VALU wrote, with fewer than
        `va_vdst` VALU instructions retired in between: needs `s_wait_alu depctr_va_vdst(k)`
@@ -19,6 +19,12 @@ memory-read pair carries `s_wait_alu depctr_va_vdst(N)`). Three hazards:
        MI455X 12-22: with two waves a SIMD, a matrix instruction of a fragment ring read the data of the
        next load (k_cb_attn_bf16kv_q16_ergo, wrong 16-dim blocks); every such load in compiler-built
        kernels has the wait.
+  TRANS the VALU instruction right behind a 16/32-bit transcendental one (rcp, rsq, sqrt, exp, log, sin, cos, tanh)
+       uses its result or overwrites its source: needs one independent VALU instruction or `v_nop` between (CDNA5
+       ISA 5.7.2: the hardware does not detect it). Without SCHED_MODE bit 2 the arbiter stall seems to hide it.
+  XCNT `s_prefetch_*` while an address translation of an earlier memory instruction may be open: needs
+       `s_wait_xcnt 0` (ISA 8.5.1).
+  MSB  `s_set_vgpr_msb` right behind a `s_setreg` of MODE: needs any instruction between (ISA 5.7.2).
 
 VALU-written SGPRs (v_readfirstlane, v_cmp -> vcc) read by SALU are interlocked (the compiler emits
 no wait for them: 12,183 adjacent readfirstlane -> SALU reads in the same corpus), so they are not
@@ -234,6 +240,58 @@ def memtype(op):
     return 'load'
 
 
+RX_TRANS = re.compile(r'v_(rcp|rcp_iflag|rsq|sqrt|exp|log|sin|cos|tanh)_(f16|bf16|f32)(_|$)')
+XLATE_PREFIX = ("global_", "buffer_", "flat_", "scratch_", "tensor_", "s_load", "s_buffer_load", "s_atomic")
+FIX = {"WAR": "s_wait_alu depctr_vm_vsrc(0)", "TRANS": "v_nop", "XCNT": "s_wait_xcnt 0", "MSB": "s_nop 0"}
+
+
+def srcs_all(x):
+    """VGPRs a VALU instruction reads, the accumulator of fmac-like ones and the source of v_cmp / v_readlane included"""
+    out = set(valu_srcs(x))
+    if x.op.startswith(("v_fmac", "v_mac", "v_cndmask", "v_dual_fmac", "v_swap", "v_permlane")) or '::' in x.args:
+        out |= valu_dsts(x)
+    if x.op.startswith("v_cmp"):
+        for k, o in enumerate(split_ops(x.args)[-2:]):
+            out |= phys(vregs(o), (x.msb >> (2 * k)) & 3)
+    return out
+
+
+def analyze_issue(ins, succ):
+    """TRANS, XCNT, MSB: state = (results, sources of the transcendental instruction in the VALU slot before, translation open)"""
+    n = len(ins)
+    st = [None] * n
+    st[0] = (frozenset(), frozenset(), False)
+    out = {}
+    work = [0]
+    while work:
+        i = work.pop()
+        x = ins[i][0]
+        d, s, xl = st[i]
+        if x.op.startswith("v_"):
+            if x.op != "v_nop":
+                w = valu_dsts(x)
+                if (d & (srcs_all(x) | w)) or (s & w):
+                    out[x.off] = "TRANS"
+            tr = RX_TRANS.match(x.op)
+            d, s = (frozenset(valu_dsts(x)), frozenset(valu_srcs(x))) if tr else (frozenset(), frozenset())
+        elif x.op.startswith("s_prefetch"):
+            if xl:
+                out[x.off] = "XCNT"
+        elif x.op.startswith(XLATE_PREFIX):
+            xl = True
+        elif x.op == "s_wait_xcnt" and re.match(r"\s*(0x0|0)\s*$", x.args):
+            xl = False
+        elif x.op.startswith("s_setreg") and "HW_REG_WAVE_MODE" in x.args and i + 1 < n and ins[i + 1][0].op == "s_set_vgpr_msb":
+            out[ins[i + 1][0].off] = "MSB"
+        for j in succ[i]:
+            o = st[j]
+            new = (d, s, xl) if o is None else (o[0] | d, o[1] | s, o[2] or xl)
+            if new != o:
+                st[j] = new
+                work.append(j)
+    return [(k, off, 0) for off, k in sorted(out.items())]
+
+
 def analyze(ins):
     n = len(ins)
     idx = {x.off: i for i, (x, _) in enumerate(ins)}
@@ -356,14 +414,14 @@ def analyze(ins):
             out.append((va[1], ins[i][0].off, va[0]))
         if vm:
             out.append(('WAR', ins[i][0].off, 0))
-    return out
+    return out + analyze_issue(ins, succ)
 
 
 def check(ins):
     """-> list of hit dicts for (Ins, branch_target) pairs from disasm()."""
     out = []
     for kind, off, k in analyze(ins):
-        fix = ("s_wait_alu depctr_vm_vsrc(0)" if kind == "WAR" else f"s_wait_alu depctr_va_vdst({k})")
+        fix = FIX.get(kind) or f"s_wait_alu depctr_va_vdst({k})"
         x = next(x for x, _ in ins if x.off == off)
         out.append({"kind": kind, "off": off, "ins": f"{x.op} {x.args}", "k": k, "fix": f"{fix} before 0x{off:x}"})
     return out
@@ -383,7 +441,7 @@ def main():
         res[p] = h
         total += len(h)
         if a.summary:
-            print(f"{os.path.basename(p)}: " + " ".join(f"{k} {sum(x['kind'] == k for x in h)}" for k in ("RAW", "WAR", "LOAD")))
+            print(f"{os.path.basename(p)}: " + " ".join(f"{k} {sum(x['kind'] == k for x in h)}" for k in ("RAW", "WAR", "LOAD", "TRANS", "XCNT", "MSB")))
         elif not a.json:
             for x in h:
                 print(f"{os.path.basename(p)} {x['kind']} 0x{x['off']:x}: {x['ins']}   fix: {x['fix']}")

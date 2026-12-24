@@ -223,6 +223,7 @@ bits 64
     R4_V_MUL_F32_LIT     24, 0x39000000, 24         ; / 8192
     R4_V_ADD_F32_LIT     24, 0x2B8CBCCC, 24         ; + 1e-12
     R4_V_RSQ_F32_E32     24, R_VSRC(24)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MOV_B32_E32     25, R_VSRC(24)
 %endmacro
 

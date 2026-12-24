@@ -93,9 +93,11 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 5, 17, 5                   ; max(u, -10.0f)
     R4_V_MUL_F32_E32     5, 18, 5                   ; u * 2 * log2(e)
     R4_V_EXP_F32_E32     5, R_VSRC(5)               ; v5 = e^(2u)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_SUBREV_F32_E32  6, R_F1, 5                 ; v6 = e^(2u) - 1.0f
     R4_V_ADD_F32_E32     7, R_F1, 5                 ; v7 = e^(2u) + 1.0f
     R4_V_RCP_F32_E32     7, R_VSRC(7)               ; v7 = 1 / (e^(2u) + 1)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     6, R_VSRC(6), 7            ; v6 = tanh(u)
     R4_V_MUL_F32_E32     4, 15, 6                   ; v4 = 20.0f * tanh(x / 20.0f)
 
@@ -243,9 +245,11 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 5, 17, 5                   ; max(u, -10.0f)
     R4_V_MUL_F32_E32     5, 18, 5                   ; u * 2 * log2(e)
     R4_V_EXP_F32_E32     5, R_VSRC(5)               ; e^(2u)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_SUBREV_F32_E32  6, R_F1, 5                 ; e^(2u) - 1.0f
     R4_V_ADD_F32_E32     7, R_F1, 5                 ; e^(2u) + 1.0f
     R4_V_RCP_F32_E32     7, R_VSRC(7)               ; 1 / (e^(2u) + 1)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     6, R_VSRC(6), 7            ; tanh(u)
     R4_V_MUL_F32_E32     2, 15, 6                   ; 20.0f * tanh(x / 20.0f)
 .store_res:

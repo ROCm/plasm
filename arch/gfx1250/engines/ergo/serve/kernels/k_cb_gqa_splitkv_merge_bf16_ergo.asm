@@ -140,6 +140,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .sm_acc_nxt_%[_k]
     R4_V_SUB_F32_E32     12, (32 + _k * 2), 3
     R4_V_EXP_F32_E32     12, R_VSRC(12)             ; w_k
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32    9, (33 + _k * 2), 12
     R4_V_FMAC_F32_E32    4, R_VSRC(12), (16 + _k * 4)
     R4_V_FMAC_F32_E32    5, R_VSRC(12), (17 + _k * 4)
@@ -342,6 +343,7 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0
     R4_V_SUB_F32_E32     12, 32, 3
     R4_V_EXP_F32_E32     12, R_VSRC(12)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32    9, 33, 12
     R4_V_FMAC_F32_E32    4, R_VSRC(12), 16
     R4_V_FMAC_F32_E32    5, R_VSRC(12), 17
@@ -356,6 +358,7 @@ times (256 - 64) db 0
 
 .do_out:
     R4_V_RCP_F32_E32     9, R_VSRC(9)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     4, R_VSRC(4), 9
     R4_V_MUL_F32_E32     5, R_VSRC(5), 9
     R4_V_MUL_F32_E32     6, R_VSRC(6), 9

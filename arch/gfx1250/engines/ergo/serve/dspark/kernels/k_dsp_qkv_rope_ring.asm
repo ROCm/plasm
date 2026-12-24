@@ -189,6 +189,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_LIT     10, DSP_EPS_LIT, 10         ; + 1e-12f (DSpark rms_norm_eps)
     R4_V_RSQ_F32_E32     10, R_VSRC(10)
 
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     6, R_VSRC(6), 10
     R4_V_MUL_F32_E32     7, R_VSRC(7), 10
     R4_V_MUL_F32_E32     8, R_VSRC(8), 10
@@ -221,6 +222,7 @@ times (256 - 64) db 0
     R4_V_CVT_F32_U32_E32 10, R_VSRC(10)
     R4_V_MUL_F32_LIT     10, DSP_ROPE_LIT, 10
     R4_V_EXP_F32_E32     10, R_VSRC(10)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     10, R_VSRC(10), 11
     R4_V_MUL_F32_E32     10, R_INV2PI, 10
     DSP_V_FRACT_F32      10, 10                ; revolutions mod 1

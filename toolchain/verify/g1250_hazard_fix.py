@@ -9,7 +9,7 @@
 Assembles SRC with a listing (nasm -f bin -l), runs the checker on that image, maps every hazard's
 code offset (+256 for the descriptor) to the top-level SRC line whose expansion emitted it, and inserts
 `G1250_S_WAIT_ALU imm  ; gfx1250 hazard` before that line (RAW, LOAD: depctr_va_vdst(k) = 0x0f9f | k << 12;
-WAR: depctr_vm_vsrc(0) = 0xff83). Waits are SALU-side instructions, so inserting them all from one
+WAR: depctr_vm_vsrc(0) = 0xff83). TRANS gets `v_nop`, XCNT `s_wait_xcnt 0`, MSB `s_nop 0`. Waits are SALU-side instructions, so inserting them all from one
 checker run is safe: the VALU counts k do not change. A hazard whose instruction is not the first one
 its source line emits (inside a multi-instruction macro) is reported and left alone: fix it by hand.
 Then rebuild and rerun the checker; iterate until clean (an inserted wait can expose nothing new, but a
@@ -86,7 +86,7 @@ def main():
             manual.append((h, f"inside line {li + 1}: {src[li].strip()}"))
             continue
         # several hazards on one line: va_vdst wants the smallest k (strictest); a WAR wait is separate
-        ins.setdefault(li, set()).add(0xFF83 if h["kind"] == "WAR" else ("VA", h["k"]))
+        ins.setdefault(li, set()).add({"WAR": 0xFF83, "TRANS": "TRANS", "XCNT": "XCNT", "MSB": "MSB"}.get(h["kind"], ("VA", h["k"])))
     n = 0
     for li in sorted(ins, reverse=True):
         kinds = ins[li]
@@ -98,6 +98,10 @@ def main():
             lines.append(f"{indent}G1250_S_WAIT_ALU 0x{0x0F9F | (k << 12):04x}   ; gfx1250 hazard: va_vdst({k})")
         if 0xFF83 in kinds:
             lines.append(f"{indent}G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)")
+        for kind, dw, what in (("TRANS", 0x7E000000, "v_nop: a transcendental result needs one slot"), ("XCNT", 0xBFC50000, "s_wait_xcnt 0"),
+                               ("MSB", 0xBF800000, "s_nop 0")):
+            if kind in kinds:
+                lines.append(f"{indent}dd 0x{dw:08x}   ; gfx1250 hazard: {what}")
         src[li:li] = lines
         n += len(lines)
     print(f"{os.path.basename(a.src)}: {len(hits)} hazards, {n} waits inserted at {len(ins)} lines, "
