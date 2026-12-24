@@ -26,7 +26,7 @@
 ;   +0x050 8 profile_scratch
 %include "gfx1250_ext.inc"
 
-    G1250_KERNEL_DESC_FULL 105696, 0, 88, 0xc00f0015, 0x00000384, 0x000002a0, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
+    G1250_KERNEL_DESC_FULL 105696, 0, 88, 0xc00f0015, 0x00000384, 0x000002b0, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
 
 code_start:
     G1250_S_SETREG_IMM32_B32 HWREG(1, 25, 1), 0x1                              ; 00000: s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1
@@ -288,6 +288,7 @@ code_start:
     G1250_V_ADD_NC_U64_E32 0, 24, 0                                            ; 0058c: v_add_nc_u64_e32 v[0:1], s[24:25], v[0:1]
     G1250_S_WAIT_ALU_M 0xf9f                                                   ; 00590: s_wait_alu depctr_va_vdst(0)
     G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 5, 4, 24                                ; 00594: global_load_async_to_lds_b64 v5, v4, s[24:25]
+    G1250_S_WAIT_XCNT 0x0                                                      ; plasm: xcnt WAR fix
     G1250_V_LSHRREV_B32_E32 213, R_IMM(4), 212                                 ; 005a0: v_lshrrev_b32_e32 v213, 4, v212
     G1250_V_ADD_NC_U64_E32 192, R_IMM(8), 0                                    ; 005a4: v_add_nc_u64_e32 v[192:193], 8, v[0:1]
     G1250_S_AND_B32 24, 59, R_IMM(32)                                          ; 005a8: s_and_b32 s24, s59, 32
@@ -332,6 +333,7 @@ L_005d4:
     G1250_S_LSHL_B32 65, 61, R_IMM(7)                                          ; 0066c: s_lshl_b32 s65, s61, 7
     G1250_S_ADD_CO_I32 64, 64, S_LIT32, 0x187f0                                ; 00670: s_add_co_i32 s64, s64, 0x187f0
     G1250_V_NOP                                                                ; 00678: v_nop
+    G1250_V_NOP                                                                ; plasm: WMMA hazard fix
     G1250_V_LSHL_ADD_U32 0, 61, R_IMM(15), R_VSRC(211)                         ; 0067c: v_lshl_add_u32 v0, s61, 15, v211
     G1250_V_LSHL_ADD_U32 1, 61, R_IMM(9), R_VSRC(214)                          ; 00684: v_lshl_add_u32 v1, s61, 9, v214
     G1250_S_SET_VGPR_MSB 0x40                                                  ; 0068c: s_set_vgpr_msb 64
@@ -360,6 +362,7 @@ L_005d4:
     G1250_TENSOR_LOAD_TO_LDS 28, 36                                            ; 0070c: tensor_load_to_lds s[28:31], s[36:43]
     G1250_S_WAIT_ALU_M 0x7f9f                                                  ; 00718: s_wait_alu depctr_va_vdst(7)
     G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 215, 192, S_NULL                        ; 0071c: global_load_async_to_lds_b64 v215, v[192:193], off
+    G1250_S_WAIT_XCNT 0x0                                                      ; plasm: xcnt WAR fix
     G1250_S_WAIT_ALU_M 0xff83                                                  ; 00728: s_wait_alu depctr_vm_vsrc(0)
     G1250_S_SET_VGPR_MSB 0x400                                                 ; 0072c: s_set_vgpr_msb 0x400
     G1250_V_ADD_NC_U64_E32 192, R_IMM(8), 192                                  ; 00730: v_add_nc_u64_e32 v[192:193], 8, v[192:193]

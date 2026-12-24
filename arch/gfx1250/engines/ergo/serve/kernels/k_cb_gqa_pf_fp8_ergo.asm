@@ -4445,7 +4445,7 @@ bits 64
     dd 0xd0710001, 0x7c000000, 0x7c7c5404             ; 06940: tensor_load_to_lds s[4:7], s[84:91]
     dd 0x7e000000    ; 0694c: v_nop
     dd 0xbf864000                                     ; 06950: s_set_vgpr_msb 0x4000
-    dd 0xbfa21396    ; 06954: s_cbranch_scc1 5014
+    dd 0xbfa21397    ; 06954: s_cbranch_scc1 5015
     dd 0xbf860040                                     ; 06958: s_set_vgpr_msb 64
     dd 0xd7610001, 0x02011a21                         ; 0695c: v_writelane_b32 v1 /*v257*/, s33, 13
     dd 0x7e0405fe                                     ; 06964: v_readfirstlane_b32 s2, v254
@@ -4752,7 +4752,7 @@ bits 64
     dd 0xd7610002, 0x02010221                         ; 071c0: v_writelane_b32 v2 /*v258*/, s33, 1
     dd 0xd7610002, 0x02010424                         ; 071c8: v_writelane_b32 v2 /*v258*/, s36, 2
     dd 0xbf864000                                     ; 071d0: s_set_vgpr_msb 0x4000
-    dd 0xbfa008b2                                     ; 071d4: s_branch 2226
+    dd 0xbfa008b3                                     ; 071d4: s_branch 2227
     dd 0xbf8600a0                                     ; 071d8: s_set_vgpr_msb 0xa0
     dd 0xd6350037, 0x04d890ff, 0x00002400             ; 071dc: v_mad_u32 v55 /*v567*/, 0x2400, s72, v54 /*v566*/
     dd 0xbf86a005                                     ; 071e8: s_set_vgpr_msb 0xa005
@@ -6707,7 +6707,7 @@ bits 64
     dd 0xbfc00000                                     ; 09f3c: s_wait_loadcnt 0x0
     dd 0x7e5405a6                                     ; 09f40: v_readfirstlane_b32 s42, v166 /*v678*/
     dd 0xbf860a00                                     ; 09f44: s_set_vgpr_msb 0xa00
-    dd 0xbfa2f4a4    ; 09f48: s_cbranch_scc1 62628
+    dd 0xbfa2f4a3    ; 09f48: s_cbranch_scc1 62627
     dd 0xbf860008                                     ; 09f4c: s_set_vgpr_msb 8
     dd 0xcf41200e, 0x0029000e, 0x4e54084f             ; 09f50: v_dual_add_nc_u32 v79, s14, v41 /*v553*/ :: v_dual_bitop2_b32 v78, s14, v8 /*v520*/ bitop3:0x54
     dd 0xcf41000e, 0x0028000e, 0x51002750             ; 09f5c: v_dual_add_nc_u32 v80, s14, v40 /*v552*/ :: v_dual_add_nc_u32 v81, s14, v39 /*v551*/
@@ -7698,7 +7698,7 @@ bits 64
     dd 0xd50100e3, 0x000bc6ff, 0xff800000             ; 0b784: v_cndmask_b32_e64 v227 /*v483*/, 0xff800000, v227 /*v483*/, s2
     dd 0xbf864400                                     ; 0b790: s_set_vgpr_msb 0x4400
     dd 0x029696ff, 0xff800000                         ; 0b794: v_cndmask_b32_e32 v75, 0xff800000, v75, vcc_lo
-    dd 0xbfa0ee8f    ; 0b79c: s_branch 61071
+    dd 0xbfa0ee8e    ; 0b79c: s_branch 61070
     dd 0xbf860001                                     ; 0b7a0: s_set_vgpr_msb 1
     dd 0xd7600021, 0x02011b01                         ; 0b7a4: v_readlane_b32 s33, v1 /*v257*/, 13
     dd 0xbf860100                                     ; 0b7ac: s_set_vgpr_msb 0x100

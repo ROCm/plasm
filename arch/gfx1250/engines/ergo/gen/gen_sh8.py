@@ -724,7 +724,7 @@ def gemm():
     e(f"    R4_V_MOV_B32_E32 {V_0}, R_IMM(0)")
     for i in range(4):
         e(f"    ; rows {16 * i} .. {16 * i + 15}")
-        e(f"    R4_S_WAIT_LOADCNT {min(63, 48 * (min(4, i + AHEAD) - i - 1))}             ; the later tile rows (the counter ends at 63)")
+        e(f"    R4_S_WAIT_LOADCNT {min(62, 48 * (min(4, i + AHEAD) - i - 1))}             ; the later tile rows (the counter ends at 63)")
         for v in range(0, 64, 2):
             a, (r1, r2, r3) = ACC + 64 * i + v, RED[i]
             pk_add(a, a, r1 + v)
