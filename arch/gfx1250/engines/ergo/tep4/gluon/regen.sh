@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Rebuild the Ergo TEP4 kernels from their Gluon sources.
 #
 #   AITER_DIR=<aiter checkout> LLVM=<llvm bin dir> ./regen.sh [compile] [import]   (default: both)

@@ -762,7 +762,7 @@ cb_kname_tbl:
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
 %define CB_QKT_GAP0             1025                    ; from here on ..
-%define CB_QKT_GAP1             1921                    ; .. up to here the GEMM + rope pair: faster at 1,280 rows, slower at 1,024 and 2,042
+%define CB_QKT_GAP1             1921                    ; .. up to here the GEMM + rope pair (timings: kernels/README.md)
 ; k_cb_qkv_tiles_*: up to that many rows; image, rows a tile, threads a tile, LDS bytes: min(8, 327680 / stage) stages of
 ; 18432 + 144 * rows. 12 / K slices tiles, so at most 240 workgroups for the 256 CUs, up to 2,112 rows
 %macro CB_QKT 4                         ; rows, image, rows a tile, K slices
@@ -862,8 +862,7 @@ global ergo_moe_fused
 ergo_moe_fused:     dd 0                ; > 0: steps of at least this many rows run the expert up and down GEMMs in 64-row tiles as one
                                         ;    dispatch (CK_MOE_FUSED); 0: never
 global ergo_moe_fused_c4
-ergo_moe_fused_c4:  dd 0                ; 1: that dispatch goes out in clusters of 4 workgroups that share weight reads (CK_MOE_FUSED_C4);
-                                        ;    slower than 0 in every kernel timing so far
+ergo_moe_fused_c4:  dd 0                ; 1: that dispatch goes out in clusters of 4 workgroups that share weight reads (CK_MOE_FUSED_C4)
 cb_mf_now:          dd 0                ; this step takes that path
 global ergo_moe_df
 ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
