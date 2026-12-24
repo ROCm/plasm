@@ -119,9 +119,12 @@ rel_s2:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',0
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 
 m_banner:       db '=== QWEN4-35B-A3B PURE-NASM RDNA4 (gfx1201) ZERO-LIBC /dev/kfd ENGINE ===',10,0
-s_opt_wmma_i8:  db '--wmma-i8',0
-s_env_wmma_1:   db 'PLASM_WMMA_I8=1',0
-s_env_wmma_0:   db 'PLASM_WMMA_I8=0',0
+s_opt_wmma_i8:     db '--wmma-i8',0
+s_opt_wmma_i8_dec: db '--wmma-i8-decode',0
+s_env_wmma_1:      db 'PLASM_WMMA_I8=1',0
+s_env_wmma_2:      db 'PLASM_WMMA_I8=2',0
+s_env_wmma_dec:    db 'PLASM_WMMA_I8_DECODE=1',0
+s_env_wmma_0:      db 'PLASM_WMMA_I8=0',0
 m_wmma_i8_on:   db '[WMMA-I8] Enabled (INT8 WMMA QSA attention + Q4_0/Q8_0 B=4..16 GEMM)',10,0
 m_prompt_hdr:   db 'Prompt: ',0
 m_prefill:      db 'Prefilling prompt tokens...',10,0
@@ -5460,7 +5463,7 @@ qwen4_forward_cb:
 
 .cb_ffn_b8_shexp_done:
 
-    ; True Single-Read MoE GU+SwiGLU + Inline Q8_1 Quant (kills 40 k_quant_q8_1 dispatches!) + Shexp Down K512 IN PARALLEL!
+    ; Single-read MoE GU+SwiGLU + inline Q8_1 quant (skips 40 k_quant_q8_1 dispatches) + Shexp Down K512 in parallel
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_G_Q8]
     mov [r9+0x00],rdx
@@ -7992,8 +7995,24 @@ _start:
     lea rsi,[s_env_wmma_1]
     call mp_str_eq
     test eax,eax
-    jz .env_i8_chk0
+    jz .env_i8_chk2
     mov dword [g_wmma_i8],1
+    jmp .env_i8_next
+.env_i8_chk2:
+    mov rdi,[r14]
+    lea rsi,[s_env_wmma_2]
+    call mp_str_eq
+    test eax,eax
+    jz .env_i8_chkdec
+    mov dword [g_wmma_i8],2
+    jmp .env_i8_next
+.env_i8_chkdec:
+    mov rdi,[r14]
+    lea rsi,[s_env_wmma_dec]
+    call mp_str_eq
+    test eax,eax
+    jz .env_i8_chk0
+    mov dword [g_wmma_i8],2
     jmp .env_i8_next
 .env_i8_chk0:
     mov rdi,[r14]
@@ -8027,6 +8046,11 @@ _start:
     test eax,eax
     jnz .arg_wmma_i8
     mov rdi,r15
+    lea rsi,[s_opt_wmma_i8_dec]
+    call mp_str_eq
+    test eax,eax
+    jnz .arg_wmma_i8_dec
+    mov rdi,r15
     lea rsi,[s_opt_nodf]
     call mp_str_eq
     test eax,eax
@@ -8035,6 +8059,9 @@ _start:
     jmp .arg_next
 .arg_wmma_i8:
     mov dword [g_wmma_i8],1
+    jmp .arg_next
+.arg_wmma_i8_dec:
+    mov dword [g_wmma_i8],2
     jmp .arg_next
 .arg_dflash2:
     ; argv[i + 1] is <dir> only if it is not another option and names an existing directory

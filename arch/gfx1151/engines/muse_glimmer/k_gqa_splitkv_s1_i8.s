@@ -657,9 +657,7 @@ k_gqa_splitkv_s1_i8:
     s_barrier
     s_branch .Lsplit_epilogue
 
-    // ========================================================================
-    // BARRIER-FREE FALLBACK PATH (split_id == 0 only, private 2 KiB LDS/wave)
-    // ========================================================================
+    // Tail fallback (see k_gqa_splitkv_s1.s)
 .Lfallback_path:
     s_lshr_b32 s24, s26, 4
     s_lshl_b32 s24, s24, 4

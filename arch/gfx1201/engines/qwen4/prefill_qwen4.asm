@@ -976,8 +976,8 @@ pf_qsa_groups:
     mov [r9+KA_APF_NROWS],r12d
     mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
     mov dword [r9+KA_APF_SCALE+4],0
-    cmp dword [g_wmma_i8],0
-    jne .run_attn_pf_i8
+    cmp dword [g_wmma_i8],1
+    je .run_attn_pf_i8
     mov edx,r12d
     shl edx,9                               ; r12d * 2 * 256
     ENQM KSLOT_QSA_ATTN_PF, 256, 0, 1
@@ -1012,8 +1012,8 @@ pf_qsa_index_gemv:
     lea r10,[rbx+PFA_IQK]
     lea r11,[rbx+PFA_IQK+2048]
     PGSET r8, [r15+Q4Layer.idx_qk], r10, rcx, r11
-    cmp dword [g_wmma_i8],0
-    jne .idx_i8
+    cmp dword [g_wmma_i8],1
+    je .idx_i8
     PGGO PFK_G_INDEXER, BF16_INDEXER, 0     ; parallel with the q/k/v GEMM
     ret
 .idx_i8:
@@ -1788,8 +1788,8 @@ pf_ple_block:
     lea r10,[rbx+PFA_PLE_KEY]
     lea r11,[rbx+PFA_PLE_VAL]
     PGSET r8, [g_ple_key], r10, [g_ple_val], r11
-    cmp dword [g_wmma_i8],0
-    jne .ple_i8
+    cmp dword [g_wmma_i8],1
+    je .ple_i8
     PGGO PFK_G_PLE, BF16_PLE, 1
     jmp .ple_done
 .ple_i8:
@@ -1917,8 +1917,8 @@ pf_ffn_block:
     lea r8,[rbx+PFA_CUR]
     lea r10,[rbx+PFA_ROUTER]
     PGSET r8, [r15+Q4Layer.ffn_gate_inp], r10
-    cmp dword [g_wmma_i8],0
-    jne .rtr_i8
+    cmp dword [g_wmma_i8],1
+    je .rtr_i8
     PGGO PFK_G_ROUTER, BF16_ROUTER, 1
     jmp .rtr_done
 .rtr_i8:

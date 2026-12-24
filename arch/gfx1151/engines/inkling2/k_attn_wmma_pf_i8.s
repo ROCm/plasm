@@ -27,11 +27,7 @@
 .p2align 8
 .type k_attn_wmma_pf_i8,@function
 
-// LDS map during loop (6,656 B total; epilogue reuses 0..12287):
-//   0     .. 2,047 : K_i8[16, 128] (16B XOR swizzle: pos*128 + ((pos&7)^db)*16)
-//   2,048 .. 2,111 : k_scale[16] interleaved by (pos&1)*32 + (pos>>1)*4
-//   4,096 .. 6,143 : V_T_i8[128, 16] (stride 16 B -> 0 bank conflicts on ds_load_b128)
-//   6,144 .. 6,655 : v_scale[128] interleaved by db*64 + (dl&1)*32 + (dl>>1)*4
+// LDS layout: see arch/gfx1201/engines/inkling2/kernels/k_attn_wmma_pf_i8.asm.
 .set LDS_K_I8,    0
 .set LDS_K_SCALE, 2048
 .set LDS_VT_I8,   4096

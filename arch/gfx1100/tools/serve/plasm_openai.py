@@ -147,9 +147,9 @@ class Utf8Stream:
 
 
 class Engine:
-    def __init__(self, path, wmma_i8=False):
+    def __init__(self, path, wmma_i8=0):
         self.path = path
-        self.wmma_i8 = bool(wmma_i8)
+        self.wmma_i8 = int(wmma_i8)
         self.lock = threading.Lock()
         self.p = None
         self.max_total = 0
@@ -160,7 +160,7 @@ class Engine:
         self.ready = False
         env = os.environ.copy()
         if self.wmma_i8:
-            env["PLASM_WMMA_I8"] = "1"
+            env["PLASM_WMMA_I8"] = str(self.wmma_i8)
         self.p = subprocess.Popen(
             [self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
         )
@@ -223,7 +223,10 @@ class App:
     def __init__(self, a):
         self.a = a
         self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine, wmma_i8=getattr(a, "wmma_i8", False))
+        self.eng = Engine(
+            a.engine,
+            wmma_i8=1 if getattr(a, "wmma_i8", False) else (2 if getattr(a, "wmma_i8_decode", False) else 0),
+        )
 
     def prepare(self, body, chat):
         if chat:
@@ -481,7 +484,13 @@ def main():
         "--wmma-i8",
         action="store_true",
         default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
-        help="enable opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+        help="enable full opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
+    ap.add_argument(
+        "--wmma-i8-decode",
+        action="store_true",
+        default=(os.environ.get("PLASM_WMMA_I8", "0") == "2" or os.environ.get("PLASM_WMMA_I8_DECODE", "0") == "1"),
+        help="enable INT8 WMMA for concurrent decode and batched DFlash-2 only (sets PLASM_WMMA_I8=2)",
     )
     a = ap.parse_args()
     Handler.app = App(a)

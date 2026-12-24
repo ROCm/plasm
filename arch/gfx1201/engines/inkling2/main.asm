@@ -259,8 +259,10 @@ opt_min_p:      db '--min-p',0
 opt_seed:       db '--seed',0
 opt_no_vcut:    db '--no-verify-cut',0
 opt_max_draft:  db '--max-draft',0
-opt_wmma_i8:    db '--wmma-i8',0
-env_wmma_i8:    db 'PLASM_WMMA_I8=',0
+opt_wmma_i8:     db '--wmma-i8',0
+opt_wmma_i8_dec: db '--wmma-i8-decode',0
+env_wmma_i8:     db 'PLASM_WMMA_I8=',0
+env_wmma_i8_dec: db 'PLASM_WMMA_I8_DECODE=1',0
 m_banner:       db '=== INKLING-2-MINI PURE-NASM ZERO-LIBC /dev/kfd ENGINE ===',10,0
 m_fail:         db 'INKLING2-KFD FAIL code=0x',0
 m_nl:           db 10,0
@@ -1444,8 +1446,8 @@ run_layer:
     add eax,31
     shr eax,5
     imul eax,eax,1536
-    cmp dword [g_wmma_i8],0
-    jne .attn_pf_i8
+    cmp dword [g_wmma_i8],1
+    je .attn_pf_i8
     ENQ_REG KSLOT_ATTN_WMMA_PF, eax, 192, 12288, 1
     jmp .attn_oproj
 .attn_pf_i8:
@@ -5788,12 +5790,20 @@ _start:
     mov qword [cli_seed_val],0
     mov dword [g_wmma_i8],0
 
-    ; Parse PLASM_WMMA_I8=1/0 from envp (after argv[argc] NULL)
+    ; Parse PLASM_WMMA_I8=0/1/2 and PLASM_WMMA_I8_DECODE=1 from envp
     lea r14,[r13 + r12*8 + 8]
 .env_lp:
     mov rdi,[r14]
     test rdi,rdi
     jz .env_done
+    lea rsi,[env_wmma_i8_dec]
+    call mp_str_eq
+    test eax,eax
+    jz .env_chk_prefix
+    mov dword [g_wmma_i8],2
+    jmp .env_next
+.env_chk_prefix:
+    mov rdi,[r14]
     lea rsi,[env_wmma_i8]
     xor ecx,ecx
 .env_cmp:
@@ -5807,8 +5817,13 @@ _start:
 .env_hit:
     mov al,[rdi + rcx]
     cmp al,'1'
-    jne .env_chk0
+    jne .env_chk2
     mov dword [g_wmma_i8],1
+    jmp .env_next
+.env_chk2:
+    cmp al,'2'
+    jne .env_chk0
+    mov dword [g_wmma_i8],2
     jmp .env_next
 .env_chk0:
     cmp al,'0'
@@ -6005,8 +6020,17 @@ _start:
     lea rsi,[opt_wmma_i8]
     call mp_str_eq
     test eax,eax
-    jz .chk_num
+    jz .chk_wmma_i8_dec
     mov dword [g_wmma_i8],1
+    inc rbx
+    jmp .arg_lp
+.chk_wmma_i8_dec:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[opt_wmma_i8_dec]
+    call mp_str_eq
+    test eax,eax
+    jz .chk_num
+    mov dword [g_wmma_i8],2
     inc rbx
     jmp .arg_lp
 .chk_num:

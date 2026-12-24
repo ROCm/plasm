@@ -457,8 +457,18 @@ df_post_model_init:
 
 ; ============================================================================
 ; enq_df_gemv_b8(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r9d=barrier)
+; Dispatches INT8 WMMA (k_df_q8_wmma_i8, n_tok=8) when g_wmma_i8 != 0.
 ; ============================================================================
 enq_df_gemv_b8:
+    cmp dword [g_wmma_i8],0
+    je enq_df_gemv_b8_dp4a
+    cmp qword [g_df_gemv_slot],KSLOT_GEMV_Q8_B8_FAST
+    jne enq_df_gemv_b8_dp4a
+    test ecx,63
+    jnz enq_df_gemv_b8_dp4a
+    mov eax,8
+    jmp enq_df_wmma_launch
+enq_df_gemv_b8_dp4a:
     ALLOC_KA r11
     mov [r11+0x00],rdi
     mov [r11+0x08],rsi
@@ -495,23 +505,24 @@ enq_df_gemv_b8:
 ; else B=8 GEMV for rows 0..7 + optional overlapped 2nd B=8 pass for rows 8..15
 enq_df_gemv_bN:
     cmp dword [g_wmma_i8],0
-    je .df_bn_dp4a
+    je enq_df_bn_dp4a
     cmp qword [g_df_gemv_slot],KSLOT_GEMV_Q8_B8_FAST
-    jne .df_bn_dp4a
+    jne enq_df_bn_dp4a
     mov eax,[g_df_b]
     cmp eax,4
-    jb .df_bn_dp4a
+    jb enq_df_bn_dp4a
     cmp eax,16
-    ja .df_bn_dp4a
+    ja enq_df_bn_dp4a
     test ecx,63
-    jnz .df_bn_dp4a
+    jnz enq_df_bn_dp4a
+enq_df_wmma_launch:
     ALLOC_KA r11
     mov [r11+0x00],rdi
     mov [r11+0x08],rsi
     mov [r11+0x10],rdx
     mov [r11+0x18],ecx              ; N (= M)
     mov [r11+0x1C],r8d              ; K
-    mov [r11+0x20],eax              ; n_tok (= g_df_b in 4..16)
+    mov [r11+0x20],eax              ; n_tok (4..16)
     mov eax,ecx
     shl eax,2
     mov [r11+0x24],eax              ; y_stride = N * 4
@@ -532,15 +543,15 @@ enq_df_gemv_bN:
     mov ecx,128
     xor r8d,r8d
     jmp kfd_enqueue
-.df_bn_dp4a:
+enq_df_bn_dp4a:
     cmp dword [g_df_b],8
-    jbe enq_df_gemv_b8
+    jbe enq_df_gemv_b8_dp4a
     push rdi
     push rsi
     push rdx
     push rcx
     push r8
-    call enq_df_gemv_b8
+    call enq_df_gemv_b8_dp4a
     pop r8
     pop rcx
     pop rdx
@@ -1470,6 +1481,22 @@ df_gemv_q4_0_b8:
     mov [r11+0x1C],r8d
     mov [r11+0x20],eax
     mov [r11+0x24],r10d
+    cmp dword [g_wmma_i8],0
+    je .q4_def
+    test ecx,63
+    jnz .q4_def
+    test r8d,127
+    jnz .q4_def
+    mov dword [r11+0x28],8
+    mov edx,ecx
+    shl edx,1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_Q4_0_WMMA_B16_I8
+    mov rsi,r11
+    mov ecx,128
+    mov r8d,2560
+    jmp kfd_enqueue
+.q4_def:
     cmp r8d,512
     je .k512
     cmp r8d,2048
@@ -1504,6 +1531,37 @@ df_gemv_q4_0_b8:
     jmp kfd_enqueue
 
 df_gemv_q8_b8:
+    cmp dword [g_wmma_i8],0
+    je .q8_def
+    test ecx,63
+    jnz .q8_def
+    test r8d,31
+    jnz .q8_def
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov dword [r11+0x20],8
+    mov [r11+0x24],eax
+    mov [r11+0x28],r10d
+    mov edx,r8d
+    shr edx,5
+    mov [r11+0x2C],edx
+    mov dword [r11+0x30],0
+    mov edx,ecx
+    shr edx,6
+    mov [r11+0x34],edx
+    mov edx,ecx
+    shl edx,1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_DF_Q8_WMMA_I8
+    mov rsi,r11
+    mov ecx,128
+    xor r8d,r8d
+    jmp kfd_enqueue
+.q8_def:
     ALLOC_KA r11
     mov [r11+0x00],rdi
     mov [r11+0x08],rsi
@@ -2956,7 +3014,13 @@ df_draft_cb2:
     mov dword [r9+0x24],1940
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
+    cmp dword [g_wmma_i8],0
+    jne .dr2_hs_i8
     ENQ KSLOT_HEAD_SCREEN_2BIT, (1940*128), 128, 2048, 0
+    jmp .dr2_hs_done
+.dr2_hs_i8:
+    ENQ KSLOT_HEAD_SCREEN_2BIT_I8, (1940*128), 128, 2048, 0
+.dr2_hs_done:
 
     mov r10,[g_state]
     ALLOC_KA r9

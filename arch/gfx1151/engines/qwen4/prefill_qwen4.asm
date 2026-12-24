@@ -1104,8 +1104,8 @@ pf_qsa_groups:
 .attn:
     ; Opt-in INT8 WMMA QSA prefill attention (--wmma-i8 / PLASM_WMMA_I8=1):
     ; bypasses pf_qsa_fattn mode 1 (KV hi/lo split) and runs k_qsa_attn_pf_i8 directly on CTX_K/V
-    cmp dword [g_wmma_i8],0
-    je .attn_f16
+    cmp dword [g_wmma_i8],1
+    jne .attn_f16
     PF_KA r9
     lea rdx,[rbp+PFA_ATTN_OUT]
     mov [r9+KA_APF_OUT],rdx
@@ -1227,8 +1227,8 @@ pf_qsa_index_gemv:
     lea r10,[rbx+PFA_IQ_Q]
     lea r11,[rbx+PFA_IQ_K]
     PGSET r8, [r15+Q4Layer.idx_qk], r10, rcx, r11
-    cmp dword [g_wmma_i8],0
-    jne .idx_i8
+    cmp dword [g_wmma_i8],1
+    je .idx_i8
     PGGO PFK_G_INDEXER, BF16_INDEXER, 0     ; parallel with the q/k/v GEMM
     jmp .idx_copy
 .idx_i8:
@@ -1314,8 +1314,8 @@ pf_rowcopy:
 
 ; pf_gemm MoE kernel entry by GGML type: eax = type, ecx = 0 gate/up, 1 down -> edi = PFK entry
 pf_pg_moe_kernel:
-    cmp dword [g_wmma_i8],0
-    jne .i8
+    cmp dword [g_wmma_i8],1
+    je .i8
     test ecx,ecx
     jnz .dn
     mov edi,PFK_G_GU_Q4K
@@ -1546,8 +1546,8 @@ phc_cn:
     xor eax,eax
     test dword [phc_sh],2
     jz .noy
-    cmp dword [g_wmma_i8],0
-    jne .moe_i8_out
+    cmp dword [g_wmma_i8],1
+    je .moe_i8_out
 %if PF_MOE_C != PF_C
     mov rax,[pf_obo]                        ; MoE: combine flag (the kernel reads the slots via +0x50)
     add rax,PFO_YPAIR
@@ -1604,8 +1604,8 @@ phc_cn:
     xor edx,edx
     test dword [phc_sh],2
     jz .noy2
-    cmp dword [g_wmma_i8],0
-    jne .noy2                               ; iu8 path already combined Ypair -> MOE_OUT
+    cmp dword [g_wmma_i8],1
+    je .noy2                               ; iu8 path already combined Ypair -> MOE_OUT
 %if PF_MOE_C != PF_C
     mov rax,[pf_obo]                        ; outer-chunk Ypair (slots are outer-chunk global) and
     mov edx,[pf_pidx]                       ; tok_slot rows of this piece
@@ -1780,8 +1780,8 @@ phc_up:
     lea r10,[rbx+PFA_QKVZ]
     lea r11,[rbx+PFA_BA]
 %ifdef PF_H16
-    cmp dword [g_wmma_i8],0
-    jne %%gdn_in_i8
+    cmp dword [g_wmma_i8],1
+    je %%gdn_in_i8
     ; QKVZ (Q4_0 12288, f16 GEMM), beta/alpha (Q8_0 64, iu8) in parallel on the same Q8_1 rows
     PGSET r8, [r15+Q4Layer.attn_q], r10
     PGGO PFK_G_GDN_IN, H16_GDN_IN, %1
@@ -1813,8 +1813,8 @@ phc_up:
     mov [r9+0x08],rdx
 %ifdef PF_H16
     lea rdx,[rbx+PFA_QKVZ+16384]            ; z: halves 8192.. of the f16 row
-    cmp dword [g_wmma_i8],0
-    je %%z_set
+    cmp dword [g_wmma_i8],1
+    jne %%z_set
     lea rdx,[rbx+PFA_QKVZ+32768]            ; z: floats 8192.. of the f32 row (iu8 path)
 %%z_set:
 %else
@@ -1841,8 +1841,8 @@ phc_up:
     mov [r9+0x58],rdx                       ; q/k rows for the scalar loads (16 KiB per v-head)
     mov edx,(32*128)
 %ifdef PF_H16
-    cmp dword [g_wmma_i8],0
-    jne %%gdn_scan_i8
+    cmp dword [g_wmma_i8],1
+    je %%gdn_scan_i8
     ENQP PFK_GDN_SCAN, 128, PF_GDN_LDS, 1
     jmp %%gdn_scan_done
 %%gdn_scan_i8:
@@ -1867,8 +1867,8 @@ phc_up:
     mov [r9+0x20],r12d
 %ifdef PF_H16
     mov dword [r9+0x24],2                   ; mode 2: f16 QKVZ rows
-    cmp dword [g_wmma_i8],0
-    je %%conv_mode_ok
+    cmp dword [g_wmma_i8],1
+    jne %%conv_mode_ok
     mov dword [r9+0x24],1                   ; mode 1: f32 QKVZ rows (iu8 path)
 %%conv_mode_ok:
 %else
@@ -1902,8 +1902,8 @@ phc_up:
 %ifdef PF_H16
     mov edi,PFK_G_QSA_IN
     mov esi,PGGRID(H16_QSA_IN)
-    cmp dword [g_wmma_i8],0
-    je %%qsa_in_go
+    cmp dword [g_wmma_i8],1
+    jne %%qsa_in_go
     mov edi,PFK_G_QSA_IN_I8
     mov esi,PGGRID(QSA_IN)
 %%qsa_in_go:
@@ -2490,8 +2490,8 @@ pf_ple_block:
     lea r10,[rbx+PFA_PLE_KEY]
     lea r11,[rbx+PFA_PLE_VAL]
     PGSET r8, [g_ple_key], r10, [g_ple_val], r11
-    cmp dword [g_wmma_i8],0
-    jne .ple_i8
+    cmp dword [g_wmma_i8],1
+    je .ple_i8
     PGGO PFK_G_PLE, BF16_PLE, 1
     jmp .ple_done
 .ple_i8:
@@ -2622,8 +2622,8 @@ pf_ffn_block:
     lea r8,[rbx+PFA_CUR]
     lea r10,[rbx+PFA_ROUTER]
     PGSET r8, [r15+Q4Layer.ffn_gate_inp], r10
-    cmp dword [g_wmma_i8],0
-    jne .ffn_rtr_i8
+    cmp dword [g_wmma_i8],1
+    je .ffn_rtr_i8
     PGGO PFK_G_ROUTER, BF16_ROUTER, 1
     jmp .ffn_rtr_done
 .ffn_rtr_i8:
@@ -2640,8 +2640,8 @@ pf_ffn_block:
     ENQP PFK_ROWDOT, 32, 0, 0               ; (kept: k_hc_combine reads the gate at 16 B per row)
     lea r8,[rbx+PFA_CUR_Q8]
 %ifdef PF_H16
-    cmp dword [g_wmma_i8],0
-    jne .ffn_shgu_i8
+    cmp dword [g_wmma_i8],1
+    je .ffn_shgu_i8
     lea r10,[rbx+PFA_SHEXP_G]               ; H f16 [rows][512], sigma order, 1 KiB rows (the fallback path's f32 G buffer)
     PGSET r8, [r15+Q4Layer.ffn_gate_shexp], r10, [r15+Q4Layer.ffn_up_shexp], r10
     PGGO PFK_G_SHEXP_GU, H16_SHEXP_GU, 0
@@ -2707,8 +2707,8 @@ pf_ffn_block:
     lea rdx,[rbx+PFA_SLOT_TOK]
     mov [r9+PGF(MOE_HGU_Q4K,SLOT_TOK)],rdx
     mov edx,(PGGRID(MOE_HGU_Q4K) * 128)
-    cmp dword [g_wmma_i8],0
-    je .ffn_gu_go
+    cmp dword [g_wmma_i8],1
+    jne .ffn_gu_go
     mov edx,(PGGRID(MOE_GU_Q4K) * 128)
 .ffn_gu_go:
     mov rdi,[pf_kva + rdi]
@@ -2734,8 +2734,8 @@ pf_ffn_block:
     lea rdx,[rbx+PFA_SLOT_W]
     mov [r9+PGF(MOE_HDN_Q5K_Y16,SLOT_W)],rdx
     mov edx,(PGGRID(MOE_HDN_Q5K_Y16) * 128)
-    cmp dword [g_wmma_i8],0
-    je .ffn_dn_go
+    cmp dword [g_wmma_i8],1
+    jne .ffn_dn_go
     mov edx,(PGGRID(MOE_DN_Q5K) * 128)
 .ffn_dn_go:
     mov rdi,[pf_kva + rdi]
@@ -2747,8 +2747,8 @@ pf_ffn_block:
     ; shared expert down (parallel with the routed down)
     lea r10,[rbx+PFA_SHEXP_OUT]
 %ifdef PF_H16
-    cmp dword [g_wmma_i8],0
-    jne .ffn_shdn_i8
+    cmp dword [g_wmma_i8],1
+    je .ffn_shdn_i8
     lea r8,[rbx+PFA_SHEXP_G]
     PGSET r8, [r15+Q4Layer.ffn_down_shexp], r10
     PGGO PFK_G_SHEXP_DN, H16A_SHEXP_DN, 0
@@ -2815,8 +2815,8 @@ pf_ffn_piece:
     lea r8,[rbx+PFA_CUR]
     lea r10,[rbx+PFA_ROUTER]
     PGSET r8, [r15+Q4Layer.ffn_gate_inp], r10
-    cmp dword [g_wmma_i8],0
-    jne .fp_rtr_i8
+    cmp dword [g_wmma_i8],1
+    je .fp_rtr_i8
     PGGO PFK_G_ROUTER, BF16_ROUTER, 1
     jmp .fp_rtr_done
 .fp_rtr_i8:
@@ -2833,8 +2833,8 @@ pf_ffn_piece:
     ENQP PFK_ROWDOT, 32, 0, 0
     lea r8,[rbx+PFA_CUR_Q8]
 %ifdef PF_H16
-    cmp dword [g_wmma_i8],0
-    jne .fp_shgu_i8
+    cmp dword [g_wmma_i8],1
+    je .fp_shgu_i8
     lea r10,[rbx+PFA_SHEXP_G]               ; H f16 [rows][512] (as pf_ffn_block)
     PGSET r8, [r15+Q4Layer.ffn_gate_shexp], r10, [r15+Q4Layer.ffn_up_shexp], r10
     PGGO PFK_G_SHEXP_GU, H16_SHEXP_GU, 0
@@ -2868,8 +2868,8 @@ pf_ffn_piece:
     ENQP PFK_MOE_TOPK, 256, 0, 1
     lea r10,[rbx+PFA_SHEXP_OUT]
 %ifdef PF_H16
-    cmp dword [g_wmma_i8],0
-    jne .fp_shdn_i8
+    cmp dword [g_wmma_i8],1
+    je .fp_shdn_i8
     lea r8,[rbx+PFA_SHEXP_G]
     PGSET r8, [r15+Q4Layer.ffn_down_shexp], r10
     PGGO PFK_G_SHEXP_DN, H16A_SHEXP_DN, 0
@@ -2946,8 +2946,8 @@ pf_moe_all:
     lea rdx,[rcx+PFO_SLOT_TOK]
     mov [r9+PGF(MOE_HGU_Q4K,SLOT_TOK)],rdx
     mov edx,(PGGRID(MOE_HGU_Q4K) * 128)
-    cmp dword [g_wmma_i8],0
-    je .ma_gu_go
+    cmp dword [g_wmma_i8],1
+    jne .ma_gu_go
     mov edx,(PGGRID(MOE_GU_Q4K) * 128)
 .ma_gu_go:
     mov rdi,[pf_kva + rdi]
@@ -2973,8 +2973,8 @@ pf_moe_all:
     lea rdx,[rcx+PFO_SLOT_W]
     mov [r9+PGF(MOE_HDN_Q5K_Y16,SLOT_W)],rdx
     mov edx,(PGGRID(MOE_HDN_Q5K_Y16) * 128)
-    cmp dword [g_wmma_i8],0
-    je .ma_dn_go
+    cmp dword [g_wmma_i8],1
+    jne .ma_dn_go
     mov edx,(PGGRID(MOE_DN_Q5K) * 128)
 .ma_dn_go:
     mov rdi,[pf_kva + rdi]
@@ -2983,8 +2983,8 @@ pf_moe_all:
     xor r8d,r8d
     mov r9d,1
     call pf_enq
-    cmp dword [g_wmma_i8],0
-    je .ma_done
+    cmp dword [g_wmma_i8],1
+    jne .ma_done
     mov rcx,[pf_obo]
     PF_KA r9
     lea rdx,[rcx+PFO_MOE_OUT]
@@ -3005,8 +3005,8 @@ pf_pg_out:
     lea r10,[rbx+PFA_BLOCK_OUT]
     PGSET r8, [r15+Q4Layer.attn_out], r10
 %ifdef PF_H16
-    cmp dword [g_wmma_i8],0
-    jne .out_i8
+    cmp dword [g_wmma_i8],1
+    je .out_i8
     PGGO PFK_G_OUT, H16_OUT, 1
     ret
 .out_i8:

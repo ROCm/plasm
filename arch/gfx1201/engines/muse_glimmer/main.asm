@@ -144,9 +144,12 @@ rel_gguf:       db 'muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',0
 rel_df_gguf:    db 'muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',0
 opt_ids_file:   db '--ids-file',0
 opt_no_dflash:  db '--no-dflash',0
-opt_wmma_i8:    db '--wmma-i8',0
-env_wmma_i8_1:  db 'PLASM_WMMA_I8=1',0
-env_wmma_i8_0:  db 'PLASM_WMMA_I8=0',0
+opt_wmma_i8:     db '--wmma-i8',0
+opt_wmma_i8_dec: db '--wmma-i8-decode',0
+env_wmma_i8_1:   db 'PLASM_WMMA_I8=1',0
+env_wmma_i8_2:   db 'PLASM_WMMA_I8=2',0
+env_wmma_i8_dec: db 'PLASM_WMMA_I8_DECODE=1',0
+env_wmma_i8_0:   db 'PLASM_WMMA_I8=0',0
 m_wmma_i8_on:   db '[WMMA-I8] Enabled (INT8 WMMA prefill attention + DFlash-2 BF16->INT8 GEMM)',10,0
 opt_tf:         db '--tf',0
 m_tf:           db 'F:',0
@@ -794,8 +797,8 @@ dispatch_dec_attn:
     lea ecx,[ebx + 6]
     mov eax,r13d
     shl eax,cl                  ; n_splits * (1 << log2_rows) * 2 * 32
-    cmp dword [g_wmma_i8],0
-    jne .dec_s1_i8
+    cmp dword [g_wmma_i8],1
+    je .dec_s1_i8
     ENQ_REG KSLOT_GQA_DEC_S1, eax, 32, 4096, 1
     jmp .dec_s1_done
 .dec_s1_i8:
@@ -1036,8 +1039,8 @@ muse_forward_cb:
     shr eax,3                   ; n_rtiles = ceil(B / 8)
     shl eax,9                   ; n_rtiles * 2 * 256
     shl eax,cl                  ; * n_splits
-    cmp dword [g_wmma_i8],0
-    jne .gqa_skv_i8
+    cmp dword [g_wmma_i8],1
+    je .gqa_skv_i8
     ENQ_REG KSLOT_GQA_SPLITKV_S1, eax, 256, 16384, 1
     jmp .gqa_do_splitkv_s2
 .gqa_skv_i8:
@@ -1090,8 +1093,8 @@ muse_forward_cb:
     add eax,7
     shr eax,3                   ; n_rtiles = ceil(B / 8)
     shl eax,9                   ; n_rtiles * 2 * 256 (8-wave BQ=8 cooperative Flash-GQA!)
-    cmp dword [g_wmma_i8],0
-    jne .gqa_enq_i8
+    cmp dword [g_wmma_i8],1
+    je .gqa_enq_i8
     ENQ_REG KSLOT_GQA_WMMA_PF, eax, 256, 16384, 1
     jmp .gqa_done
 .gqa_enq_i8:
@@ -2296,10 +2299,19 @@ dflash_draft_batch:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov [r9+0x1C],r14d
+    cmp dword [g_wmma_i8],0
+    jne .dfb_attn_conv_i8
     lea eax,[r14d + 7]
     shr eax,3
     imul eax,eax,(DF_CONV_PROJ_DIM / 8) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
+    jmp .dfb_attn_conv_done
+.dfb_attn_conv_i8:
+    lea eax,[r14d + 15]
+    shr eax,4
+    imul eax,eax,(DF_CONV_PROJ_DIM / 64) * 128
+    ENQ_REG KSLOT_DF_BF16_MM_I8, eax, 128, 640, 1
+.dfb_attn_conv_done:
 
     ; 3c. attn_conv side=0 (block_k = K) + inline Q8_1 -> ACT_X_Q8
     ALLOC_KA r9
@@ -2448,10 +2460,19 @@ dflash_draft_batch:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov [r9+0x1C],r14d
+    cmp dword [g_wmma_i8],0
+    jne .dfb_ffn_conv_i8
     lea eax,[r14d + 7]
     shr eax,3
     imul eax,eax,(DF_CONV_PROJ_DIM / 8) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
+    jmp .dfb_ffn_conv_done
+.dfb_ffn_conv_i8:
+    lea eax,[r14d + 15]
+    shr eax,4
+    imul eax,eax,(DF_CONV_PROJ_DIM / 64) * 128
+    ENQ_REG KSLOT_DF_BF16_MM_I8, eax, 128, 640, 1
+.dfb_ffn_conv_done:
 
     ; 3k. ffn_conv side=0 (block_k = K) + inline Q8_1 -> ACT_X_Q8
     ALLOC_KA r9
@@ -2573,10 +2594,19 @@ dflash_draft_batch:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_SEL_RANK
     mov [r9+0x1C],r14d
+    cmp dword [g_wmma_i8],0
+    jne .dfb_sel_i8
     lea eax,[r14d + 7]
     shr eax,3
     imul eax,eax,(DF_SEL_RANK / 8) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
+    jmp .dfb_sel_done
+.dfb_sel_i8:
+    lea eax,[r14d + 15]
+    shr eax,4
+    imul eax,eax,(DF_SEL_RANK / 64) * 128
+    ENQ_REG KSLOT_DF_BF16_MM_I8, eax, 128, 640, 1
+.dfb_sel_done:
 
     ; 6. Shared target LM head on all B rows -> ACT_DF_LOGITS
     lea rdi,[r15 + ACT_DF_LOGITS]
@@ -4693,8 +4723,24 @@ _start:
     lea rsi,[env_wmma_i8_1]
     call mp_str_eq
     test eax,eax
-    jz .env_chk0
+    jz .env_chk2
     mov dword [g_wmma_i8],1
+    jmp .env_next
+.env_chk2:
+    mov rdi,[r14]
+    lea rsi,[env_wmma_i8_2]
+    call mp_str_eq
+    test eax,eax
+    jz .env_chk_dec
+    mov dword [g_wmma_i8],2
+    jmp .env_next
+.env_chk_dec:
+    mov rdi,[r14]
+    lea rsi,[env_wmma_i8_dec]
+    call mp_str_eq
+    test eax,eax
+    jz .env_chk0
+    mov dword [g_wmma_i8],2
     jmp .env_next
 .env_chk0:
     mov rdi,[r14]
@@ -4738,8 +4784,17 @@ _start:
     lea rsi,[opt_wmma_i8]
     call mp_str_eq
     test eax,eax
-    jz .chk_ids
+    jz .chk_wmma_i8_dec
     mov dword [g_wmma_i8],1
+    inc rbx
+    jmp .arg_lp
+.chk_wmma_i8_dec:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[opt_wmma_i8_dec]
+    call mp_str_eq
+    test eax,eax
+    jz .chk_ids
+    mov dword [g_wmma_i8],2
     inc rbx
     jmp .arg_lp
 .chk_ids:

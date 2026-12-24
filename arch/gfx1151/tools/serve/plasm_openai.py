@@ -170,12 +170,12 @@ class PlainTokenParser:
 
 
 class Engine:
-    def __init__(self, path, model_dir="", qwen4_stats=True, extra_args=None, spec_mode_label="dflash2", wmma_i8=False):
+    def __init__(self, path, model_dir="", qwen4_stats=True, extra_args=None, spec_mode_label="dflash2", wmma_i8=0):
         self.path = path
         self.model_dir = model_dir
         self.extra_args = list(extra_args or [])
         self.spec_mode_label = spec_mode_label
-        self.wmma_i8 = bool(wmma_i8)
+        self.wmma_i8 = int(wmma_i8)
         # Qwen4 SERVE_CB engines report speculation per request as M: (MTP=3) or F: (DFlash-2) lines; the Muse
         # Glimmer and Inkling-2 engines use R: lines.
         self.qwen4_stats = qwen4_stats
@@ -200,7 +200,7 @@ class Engine:
         if self.model_dir:
             env["PLASM_MODEL_DIR"] = self.model_dir
         if self.wmma_i8:
-            env["PLASM_WMMA_I8"] = "1"
+            env["PLASM_WMMA_I8"] = str(self.wmma_i8)
         self.p = subprocess.Popen(
             [self.path, *self.extra_args],
             stdin=subprocess.PIPE,
@@ -488,7 +488,7 @@ class App:
             qwen4_stats=self.arch == "qwen4",
             extra_args=extra_args,
             spec_mode_label=spec_mode_label,
-            wmma_i8=getattr(a, "wmma_i8", False),
+            wmma_i8=1 if getattr(a, "wmma_i8", False) else (2 if getattr(a, "wmma_i8_decode", False) else 0),
         )
 
     def make_parser(self, chat):
@@ -979,7 +979,13 @@ def main():
         "--wmma-i8",
         action="store_true",
         default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
-        help="enable opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+        help="enable full opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
+    ap.add_argument(
+        "--wmma-i8-decode",
+        action="store_true",
+        default=(os.environ.get("PLASM_WMMA_I8", "0") == "2" or os.environ.get("PLASM_WMMA_I8_DECODE", "0") == "1"),
+        help="enable INT8 WMMA for concurrent decode and batched DFlash-2 only (sets PLASM_WMMA_I8=2)",
     )
     a = ap.parse_args()
     Handler.app = App(a)
