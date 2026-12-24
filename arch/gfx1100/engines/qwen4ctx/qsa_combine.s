@@ -1,4 +1,4 @@
-// arch/gfx1100/engines/qwen4ctx/qsa_combine.s - merge the QSA attention chunk partials, normalize, sigmoid gate.
+// arch/gfx1151/engines/qwen4ctx/qsa_combine.s - merge the QSA attention chunk partials, normalize, sigmoid gate.
 // Contract: arch/gfx1201/engines/qwen4/qwen4_ctx.inc (KA_CB_*, the cell rule, ACT_QSA_PART_*).
 //
 // One wave per (row, head): wg = row*16 + h. n_chunks = ceil(n_cells/64) from the cell rule.

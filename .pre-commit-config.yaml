@@ -1,6 +1,14 @@
-# Lint hooks for Plasm. Run once: `pip install pre-commit && pre-commit install`.
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# Lint hooks for Plasm. Run once: `pip install pre-commit && pre-commit install` (installs the
+# pre-commit and pre-push hooks listed in default_install_hook_types).
 # CI runs the same hooks on every PR (`pre-commit run --all-files`); the versions are pinned so
 # the rule sets do not change under us.
+default_install_hook_types: [pre-commit, pre-push]
+# Hooks run at commit unless they name another stage.
+default_stages: [pre-commit]
+
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.16.5
@@ -12,3 +20,22 @@ repos:
     hooks:
       - id: shellcheck
         args: [--severity=warning]
+  # Comment slop in what a push adds: repeated explanations, oversized blocks, and performance,
+  # mechanism, hype or history claims without evidence (CONTRIBUTING.md#comments). It reads the
+  # pushed diff, so it runs at pre-push only; CI runs it on the PR's diff.
+  - repo: local
+    hooks:
+      - id: comment-slop
+        name: comment slop
+        entry: python3 ci/check_comment_slop.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        require_serial: true
+        stages: [pre-push]
+      - id: license-headers
+        name: license headers (AMD copyright + SPDX MIT)
+        entry: python3 tools/license_headers.py --fix
+        language: system
+        types: [text]
+        files: \.(py|sh|mk|ya?ml|toml|c|h|cpp|hpp|cu|hip|cl|s|asm|inc|ld)$|(^|/)Makefile[^/]*$

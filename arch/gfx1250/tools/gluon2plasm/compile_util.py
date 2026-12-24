@@ -147,8 +147,14 @@ def summarize(asm):
 
 def _no_kernarg_preload():
     """Newer Triton AMD backends mark every kernel argument inreg (kernarg preload into user SGPRs, descriptor
-    bytes 0x3A-0x3B). plasm's dispatch does not fill preloaded SGPRs: such a kernel reads garbage arguments (12-20:
-    CPF page fault at 0x10000000000, GPU timeout). Turn it off so the kernel s_loads its arguments."""
+    bytes 0x3A-0x3B). The CP fills those SGPRs only when the kernarg segment is mapped executable (KFD_ALLOC_KERNARG);
+    12-20 a preload kernel dispatched from non-executable kernargs took a CPF permission fault at 0x10000000000.
+    krun and the Ergo engine now map kernargs executable, so PLASM_KERNARG_PRELOAD=1 keeps the compiler's preload;
+    the default stays off so existing images do not change."""
+    import os
+
+    if os.environ.get("PLASM_KERNARG_PRELOAD") == "1":
+        return
     try:
         from triton.backends.amd import compiler as amdc
     except ImportError:  # pragma: no cover
