@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_gemv_q4_0_b4.asm - CDNA4 (gfx950) B64 4-Token DP4A Q4_0xQ8_1
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_gemv_q4_0_b4.asm (wave32 -> wave64).
@@ -19,8 +22,10 @@
 bits 64
 %include "cdna4_gfx950.inc"
 
+%ifndef BODY_ONLY                   ; -DBODY_ONLY: code only, %included by k_router_dedup_shdn_b4.asm
 CDNA4_KERNEL_DESC 256, 48, 0, 60, 40, 0x80
 times (256 - 64) db 0
+%endif
 
 %macro KERNEL_NTOK_FIXUP 0          ; n_tok = 4
     C4_S_MOV_B32         26, R_IMM(4)
