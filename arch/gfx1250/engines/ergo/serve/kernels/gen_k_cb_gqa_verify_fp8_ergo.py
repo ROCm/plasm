@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Generate k_cb_gqa_verify_fp8_ergo.asm: split-KV paged FP8 GQA for tiles of up to 8 rows
 (DSpark verify, prefill tails, decode), one wave holding all 64 (8 heads x 8 queries) columns.
 cld 12-19 (CPU-only bring-up: emulated, not yet run on a GPU).

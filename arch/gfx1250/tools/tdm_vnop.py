@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """tdm_vnop: put v_nop directly behind every gfx1250 tensor instruction of a decoded kernel.
 

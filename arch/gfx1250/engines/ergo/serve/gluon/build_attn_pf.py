@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Compile the Ergo serve prefill attention (attn_pf.py) for gfx1250 and import it as a plasm image.
 
     python3 build_attn_pf.py [BQ:TILE_N:BUFS:WARPS ...]      (default: the production config)

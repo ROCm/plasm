@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """co2plasm: turn one kernel of a gfx1250 code object that WE compiled into
 Plasm NASM source and a Plasm kernel blob.
 

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """hsaco2plasm.py - turn a compiled gfx1250 code object into a plasm flat kernel.
 
 Input : <tag>.hsaco and <tag>.json from compile_util.compile_kernel().
@@ -173,8 +176,8 @@ def import_kernel(hsaco, meta, out_dir, name, objdump):
     if errs:
         raise SystemExit(f"{name}: import refused:\n  " + "\n  ".join(errs))
 
-    # gfx1250 tdm-context-save-hazard: insert v_nop after every tensor instruction lacking one,
-    # recompute branch displacements, and update compute_pgm_rsrc3 INST_PREF_SIZE.
+    # Add the missing v_nop words (see arch/gfx1250/tools/tdm_vnop.py), then recompute branch
+    # displacements and compute_pgm_rsrc3 INST_PREF_SIZE.
     rel_insts = {a - fn["value"]: insts[a] for a in insts if fn["value"] <= a < fn["value"] + fn["size"]}
     try:
         fixed_code, rows, added = tdm_vnop.add_vnop(code, rel_insts)

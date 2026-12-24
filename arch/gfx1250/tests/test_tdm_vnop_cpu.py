@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU test: every gfx1250 tensor instruction must be immediately followed by v_nop (0x7e000000).
 

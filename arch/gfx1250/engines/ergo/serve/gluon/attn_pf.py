@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Ergo serve prefill attention (gfx1250, Gluon): big query tiles over the engine's paged FP8 KV pool.
 
 One workgroup = one (query block, KV head, split): BLOCK_Q consecutive query tokens of one request times the
