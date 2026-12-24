@@ -286,7 +286,7 @@ class Gen:
         return "\n".join(head + code + ["dn_end_of_code:", "    times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm", ""])
 
 
-ENGINE = ((1, 8, 2), (2, 8, 4), (3, 16, 4), (4, 16, 4))         # tiles, waves, cells (measured: serve/tests/dn2k_bench.py)
+ENGINE = ((1, 8, 2), (2, 8, 2), (3, 16, 2), (4, 16, 2))         # tiles, waves, cells (measured: serve/tests/dn2k_bench.py)
 
 
 def write(g, out, binary=None):

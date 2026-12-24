@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--dir", type=Path, default=Path("."))
     ap.add_argument("--rows", default="7,14,21,28,35,42,56")
     ap.add_argument("--impl", default="today,sel")
+    ap.add_argument("--few", action="store_true", help="few launches: the first test of an image")
     ap.add_argument("--no-time", action="store_true")
     ap.add_argument("--own", action="store_true", help="owner push: quarter r of the columns to inbox r, rows of 4 KiB")
     ap.add_argument("--plain", action="store_true", help="output to Y instead of the inboxes")
@@ -121,14 +122,14 @@ def main():
             L += [f"load {o} {a.work}/empty.bin" for o in outs] + spec(d, M, 0, a.plain, patched(d["plain" if a.plain else "img"], a.work / f"{impl}_{M}.bin")) + ["run"]
             L += [f"dump {o} {a.work}/{impl}_{M}_{o}.bin" for o in outs]
             if not a.no_time:
-                L += [f"rotate 16 {' '.join(f'W{i}' for i in range(NW))}", "time 24 480"]
+                L += [f"rotate 16 {' '.join(f'W{i}' for i in range(NW))}", "time 2 10" if a.few else "time 24 480"]
                 line[(M, impl, "hot")] = len(L)
                 L.append("stage clear")
                 for c in range(NC):
                     p = a.work / f"{impl}_{M}_c{c}.bin"
                     patched(d["plain" if a.plain else "img"], p)
                     L += [*spec(d, M, c % NW, a.plain, p), "stage"]
-                L.append("timestaged 3 20")
+                L.append("timestaged 1 2" if a.few else "timestaged 3 20")
                 line[(M, impl, "cold")] = len(L)
                 if "prof" in impl:                              # stamps of the last launch of the chain
                     L.append(f"dump part {a.work}/{impl}_{M}_prof.bin 0 {256 * 1024}")
