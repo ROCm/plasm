@@ -153,6 +153,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x0
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x0
 	s_add_co_u32 s92, s34, 0x0
 	s_add_co_ci_u32 s93, s35, 0x0
@@ -209,6 +210,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x880
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x0
 	s_add_co_u32 s94, s34, 0xffffd480
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -265,6 +267,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x1100
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffffa900
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -321,6 +324,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x1980
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffff7d80
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -377,6 +381,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x2200
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffff5200
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -435,13 +440,13 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 s5, s26
 	s_add_co_u32 s28, s4, s7
 	s_mov_b32 s26, s5
-.Ladv433:
+.Ladv438:
 	s_cmp_lt_u32 s28, s24
-	s_cbranch_scc1 .Ladv433_d
+	s_cbranch_scc1 .Ladv438_d
 	s_sub_co_u32 s28, s28, s24
 	s_add_co_u32 s26, s26, 1
-	s_branch .Ladv433
-.Ladv433_d:
+	s_branch .Ladv438
+.Ladv438_d:
 	s_cmp_lt_u32 s26, 9
 	s_cselect_b32 s2, 1, 0
 	s_cselect_b32 s28, s28, s4
@@ -507,9 +512,9 @@ k_dsv41_moe_gu_ksp:
 	s_set_vgpr_msb 0x50
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[32:39], v[96:103], v[32:47], 0, v66, v68 matrix_a_fmt:MATRIX_FMT_FP4
 	s_set_vgpr_msb 0
-.Lg505:
+.Lg510:
 	s_cmp_eq_u32 s29, 0
-	s_cbranch_scc1 .Lg505_s
+	s_cbranch_scc1 .Lg510_s
 	s_wait_xcnt 0x0
 	s_mul_i32 s98, s104, 208
 	s_mov_b32 s99, 0
@@ -544,7 +549,7 @@ k_dsv41_moe_gu_ksp:
 	s_wait_dscnt 0x0
 	s_barrier_signal -1
 	s_barrier_wait -1
-.Lg505_s:
+.Lg510_s:
 	s_wait_tensorcnt 0x3
 	s_wait_asynccnt 0xf
 	ds_load_b128 v[48:51], v7 offset:0
@@ -581,6 +586,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x2a80
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0x280
 	s_add_co_ci_u32 s95, s35, 0x0
@@ -706,6 +712,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x3300
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffffd700
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -795,13 +802,13 @@ k_dsv41_moe_gu_ksp:
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[32:39], v[96:103], v[32:47], v[32:39], v66, v68 matrix_a_fmt:MATRIX_FMT_FP4
 	s_set_vgpr_msb 0
 	s_wait_alu depctr_va_vdst(5)
-.Lg793:
+.Lg800:
 	s_cmp_eq_u32 s29, 0
-	s_cbranch_scc1 .Lg793_s
+	s_cbranch_scc1 .Lg800_s
 	s_wait_xcnt 0x0
-.Lr797:
+.Lr804:
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr797_x
+	s_cbranch_scc1 .Lr804_x
 	v_and_b32 v128, 15, v1
 	v_lshrrev_b32 v129, 4, v1
 	s_lshl_b32 s97, s3, 7
@@ -882,11 +889,11 @@ k_dsv41_moe_gu_ksp:
 	ds_load_b128 v[184:187], v227 offset:288
 	ds_load_b128 v[188:191], v227 offset:304
 	s_wait_dscnt 0x0
-.Lr797_x:
+.Lr804_x:
 	s_barrier_signal -1
 	s_barrier_wait -1
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr797_e
+	s_cbranch_scc1 .Lr804_e
 	v_pk_add_f32 v[128:129], v[128:129], v[160:161]
 	v_pk_add_f32 v[130:131], v[130:131], v[162:163]
 	v_pk_add_f32 v[132:133], v[132:133], v[164:165]
@@ -1183,11 +1190,11 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v162, s[102:103]
 	s_mov_b32 exec_lo, -1
-.Lp1181:
+.Lp1188:
 	s_cmp_eq_u32 s105, 8
-	s_cbranch_scc0 .Lp1181_s
+	s_cbranch_scc0 .Lp1188_s
 	s_bitcmp1_b32 s22, 0
-	s_cbranch_scc0 .Lp1181_s
+	s_cbranch_scc0 .Lp1188_s
 	v_mov_b32 v174, 0
 	v_mov_b32 v175, 0
 	v_mov_b32 v176, 0
@@ -1198,9 +1205,9 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v178, s[102:103] offset:2
 	s_mov_b32 exec_lo, -1
-.Lp1181_s:
-.Lr797_e:
-.Lg793_s:
+.Lp1188_s:
+.Lr804_e:
+.Lg800_s:
 	s_wait_tensorcnt 0x3
 	s_wait_asynccnt 0xf
 	ds_load_b128 v[48:51], v15 offset:0
@@ -1237,6 +1244,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x3b80
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffffab80
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -1362,6 +1370,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x4400
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffff8000
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -1487,6 +1496,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x4c80
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffff5480
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -1630,6 +1640,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x0
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0x0
 	s_add_co_ci_u32 s93, s35, 0x0
@@ -1755,6 +1766,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x880
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffffd480
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -1880,6 +1892,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x1100
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffffa900
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -2005,6 +2018,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x1980
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffff7d80
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -2109,6 +2123,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x2200
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffff5200
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -2204,9 +2219,9 @@ k_dsv41_moe_gu_ksp:
 	s_barrier_signal -1
 	s_barrier_wait -1
 	s_wait_xcnt 0x0
-.Lr2202:
+.Lr2217:
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr2202_x
+	s_cbranch_scc1 .Lr2217_x
 	v_and_b32 v128, 15, v1
 	v_lshrrev_b32 v129, 4, v1
 	s_lshl_b32 s97, s3, 7
@@ -2287,9 +2302,9 @@ k_dsv41_moe_gu_ksp:
 	ds_load_b128 v[184:187], v227 offset:288
 	ds_load_b128 v[188:191], v227 offset:304
 	s_wait_dscnt 0x0
-.Lr2202_x:
+.Lr2217_x:
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr2202_e
+	s_cbranch_scc1 .Lr2217_e
 	v_pk_add_f32 v[128:129], v[128:129], v[160:161]
 	v_pk_add_f32 v[130:131], v[130:131], v[162:163]
 	v_pk_add_f32 v[132:133], v[132:133], v[164:165]
@@ -2586,11 +2601,11 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v162, s[102:103]
 	s_mov_b32 exec_lo, -1
-.Lp2584:
+.Lp2599:
 	s_cmp_eq_u32 s105, 8
-	s_cbranch_scc0 .Lp2584_s
+	s_cbranch_scc0 .Lp2599_s
 	s_bitcmp1_b32 s22, 0
-	s_cbranch_scc0 .Lp2584_s
+	s_cbranch_scc0 .Lp2599_s
 	v_mov_b32 v174, 0
 	v_mov_b32 v175, 0
 	v_mov_b32 v176, 0
@@ -2601,21 +2616,21 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v178, s[102:103] offset:2
 	s_mov_b32 exec_lo, -1
-.Lp2584_s:
-.Lr2202_e:
+.Lp2599_s:
+.Lr2217_e:
 	s_branch .Lend
 .Litem1:
 	s_mov_b32 s4, s28
 	s_mov_b32 s5, s26
 	s_add_co_u32 s28, s4, s7
 	s_mov_b32 s26, s5
-.Ladv2607:
+.Ladv2622:
 	s_cmp_lt_u32 s28, s24
-	s_cbranch_scc1 .Ladv2607_d
+	s_cbranch_scc1 .Ladv2622_d
 	s_sub_co_u32 s28, s28, s24
 	s_add_co_u32 s26, s26, 1
-	s_branch .Ladv2607
-.Ladv2607_d:
+	s_branch .Ladv2622
+.Ladv2622_d:
 	s_cmp_lt_u32 s26, 9
 	s_cselect_b32 s2, 1, 0
 	s_cselect_b32 s28, s28, s4
@@ -2681,9 +2696,9 @@ k_dsv41_moe_gu_ksp:
 	s_set_vgpr_msb 0x50
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[160:167], v[96:103], v[32:47], 0, v66, v68 matrix_a_fmt:MATRIX_FMT_FP4
 	s_set_vgpr_msb 0
-.Lg2679:
+.Lg2694:
 	s_cmp_eq_u32 s29, 0
-	s_cbranch_scc1 .Lg2679_s
+	s_cbranch_scc1 .Lg2694_s
 	s_wait_xcnt 0x0
 	s_mul_i32 s98, s104, 208
 	s_mov_b32 s99, 0
@@ -2718,7 +2733,7 @@ k_dsv41_moe_gu_ksp:
 	s_wait_dscnt 0x0
 	s_barrier_signal -1
 	s_barrier_wait -1
-.Lg2679_s:
+.Lg2694_s:
 	s_wait_tensorcnt 0x3
 	s_wait_asynccnt 0xf
 	ds_load_b128 v[48:51], v7 offset:0
@@ -2755,6 +2770,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x2a80
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0x280
 	s_add_co_ci_u32 s95, s35, 0x0
@@ -2880,6 +2896,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x3300
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffffd700
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -2969,13 +2986,13 @@ k_dsv41_moe_gu_ksp:
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[160:167], v[96:103], v[32:47], v[160:167], v66, v68 matrix_a_fmt:MATRIX_FMT_FP4
 	s_set_vgpr_msb 0
 	s_wait_alu depctr_va_vdst(5)
-.Lg2967:
+.Lg2984:
 	s_cmp_eq_u32 s29, 0
-	s_cbranch_scc1 .Lg2967_s
+	s_cbranch_scc1 .Lg2984_s
 	s_wait_xcnt 0x0
-.Lr2971:
+.Lr2988:
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr2971_x
+	s_cbranch_scc1 .Lr2988_x
 	v_and_b32 v128, 15, v1
 	v_lshrrev_b32 v129, 4, v1
 	s_lshl_b32 s97, s3, 7
@@ -3056,11 +3073,11 @@ k_dsv41_moe_gu_ksp:
 	ds_load_b128 v[184:187], v227 offset:288
 	ds_load_b128 v[188:191], v227 offset:304
 	s_wait_dscnt 0x0
-.Lr2971_x:
+.Lr2988_x:
 	s_barrier_signal -1
 	s_barrier_wait -1
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr2971_e
+	s_cbranch_scc1 .Lr2988_e
 	v_pk_add_f32 v[128:129], v[128:129], v[160:161]
 	v_pk_add_f32 v[130:131], v[130:131], v[162:163]
 	v_pk_add_f32 v[132:133], v[132:133], v[164:165]
@@ -3357,11 +3374,11 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v162, s[102:103]
 	s_mov_b32 exec_lo, -1
-.Lp3355:
+.Lp3372:
 	s_cmp_eq_u32 s105, 8
-	s_cbranch_scc0 .Lp3355_s
+	s_cbranch_scc0 .Lp3372_s
 	s_bitcmp1_b32 s22, 0
-	s_cbranch_scc0 .Lp3355_s
+	s_cbranch_scc0 .Lp3372_s
 	v_mov_b32 v174, 0
 	v_mov_b32 v175, 0
 	v_mov_b32 v176, 0
@@ -3372,9 +3389,9 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v178, s[102:103] offset:2
 	s_mov_b32 exec_lo, -1
-.Lp3355_s:
-.Lr2971_e:
-.Lg2967_s:
+.Lp3372_s:
+.Lr2988_e:
+.Lg2984_s:
 	s_wait_tensorcnt 0x3
 	s_wait_asynccnt 0xf
 	ds_load_b128 v[48:51], v15 offset:0
@@ -3411,6 +3428,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x3b80
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffffab80
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -3536,6 +3554,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x4400
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffff8000
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -3661,6 +3680,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x4c80
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffff5480
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -3804,6 +3824,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x0
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0x0
 	s_add_co_ci_u32 s93, s35, 0x0
@@ -3929,6 +3950,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x880
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffffd480
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -4054,6 +4076,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x1100
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffffa900
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -4179,6 +4202,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x1980
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s94, s34, 0xffff7d80
 	s_add_co_ci_u32 s95, s35, 0xffffffff
@@ -4283,6 +4307,7 @@ k_dsv41_moe_gu_ksp:
 	s_add_nc_u64 s[82:83], s[30:31], 0x2200
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[40:47] th:TH_LOAD_NT
+	v_nop
 	s_wait_xcnt 0x6
 	s_add_co_u32 s92, s34, 0xffff5200
 	s_add_co_ci_u32 s93, s35, 0xffffffff
@@ -4378,9 +4403,9 @@ k_dsv41_moe_gu_ksp:
 	s_barrier_signal -1
 	s_barrier_wait -1
 	s_wait_xcnt 0x0
-.Lr4376:
+.Lr4401:
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr4376_x
+	s_cbranch_scc1 .Lr4401_x
 	v_and_b32 v128, 15, v1
 	v_lshrrev_b32 v129, 4, v1
 	s_lshl_b32 s97, s3, 7
@@ -4461,9 +4486,9 @@ k_dsv41_moe_gu_ksp:
 	ds_load_b128 v[184:187], v227 offset:288
 	ds_load_b128 v[188:191], v227 offset:304
 	s_wait_dscnt 0x0
-.Lr4376_x:
+.Lr4401_x:
 	s_cmp_ge_u32 s3, 2
-	s_cbranch_scc1 .Lr4376_e
+	s_cbranch_scc1 .Lr4401_e
 	v_pk_add_f32 v[128:129], v[128:129], v[160:161]
 	v_pk_add_f32 v[130:131], v[130:131], v[162:163]
 	v_pk_add_f32 v[132:133], v[132:133], v[164:165]
@@ -4760,11 +4785,11 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v162, s[102:103]
 	s_mov_b32 exec_lo, -1
-.Lp4758:
+.Lp4783:
 	s_cmp_eq_u32 s105, 8
-	s_cbranch_scc0 .Lp4758_s
+	s_cbranch_scc0 .Lp4783_s
 	s_bitcmp1_b32 s22, 0
-	s_cbranch_scc0 .Lp4758_s
+	s_cbranch_scc0 .Lp4783_s
 	v_mov_b32 v174, 0
 	v_mov_b32 v175, 0
 	v_mov_b32 v176, 0
@@ -4775,8 +4800,8 @@ k_dsv41_moe_gu_ksp:
 	s_mov_b32 exec_lo, 0xffff
 	global_store_b8 v193, v178, s[102:103] offset:2
 	s_mov_b32 exec_lo, -1
-.Lp4758_s:
-.Lr4376_e:
+.Lp4783_s:
+.Lr4401_e:
 	s_branch .Lend
 .Lend:
 	s_wait_tensorcnt 0x0

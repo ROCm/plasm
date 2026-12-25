@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Generate k_cb_gqa_verify_fp8_ergo.asm: split-KV paged FP8 GQA for tiles of up to 8 rows
 (DSpark verify, prefill tails, decode), one wave holding all 64 (8 heads x 8 queries) columns.
 cld 12-19 (CPU-only bring-up: emulated, not yet run on a GPU).
@@ -474,6 +477,7 @@ def issue():
             raw(f"s_add_co_u32 s85, s100, {off + PAGE_ROWS * j}")
             raw(f"s_mov_b32 s90, s{36 + j}")
             raw("tensor_load_to_lds s[84:87], s[88:95]")
+            raw("v_nop")  # tdm-context-save-hazard: v_nop must immediately follow tensor_load_to_lds
     raw("s_wait_xcnt 0x0")
     raw("s_wait_alu 0xff83")
     I("v_mov_b32 {d}, s52", d=V_AOFF)
@@ -1069,6 +1073,12 @@ for ln in dis.splitlines():
     elif re.match(r"^[0-9a-f]+ <(\S+)>:", ln):
         body.append(f"; {ln.strip()}")
 assert nwords == len(words_all), (nwords, len(words_all))
+# gfx1250 tdm-context-save-hazard: every tensor instruction must be immediately followed by v_nop (0x7e000000)
+for wi in range(len(words_all)):
+    if (words_all[wi] & 0xFFFFBFFF) == 0xD0710001 and wi + 2 < len(words_all) and (words_all[wi + 1] >> 24) == 0x7C:
+        assert wi + 3 < len(words_all) and words_all[wi + 3] == 0x7E000000, (
+            f"tensor instruction at +0x{4 * wi:x} lacks immediate v_nop"
+        )
 
 # s_set_vgpr_msb lowering check: llvm-objdump annotates the effective VGPR of every operand
 # (it tracks the msb state linearly; labels and branches are reached in mode 0). Compare the

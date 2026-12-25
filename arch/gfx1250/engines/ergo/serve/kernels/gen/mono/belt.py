@@ -146,6 +146,7 @@ class Belt:
         a.smov(self.D0[2], addr[0])
         a.i(f"s_or_b32 {self.D0[3]}, {addr[1]}, 0x80000000")
         a.i(f"tensor_load_to_lds {self.D0}, {d1}")
+        a.i("v_nop")  # gfx1250: directly behind every tensor instruction
 
     def _slot(self, kind, line):
         """self.line = absolute line; -> parity (integer or None = run time); VS[1] = offset of the slot record"""

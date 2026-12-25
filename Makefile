@@ -184,6 +184,7 @@ test-cpu:
 	python3 -I toolchain/verify/tests/test_amdgpu_verify.py
 	python3 -I toolchain/verify/tests/test_kbundle.py
 	python3 -I toolchain/verify/tests/test_x86_call_clobber.py
+	python3 -I arch/gfx1250/tests/test_tdm_vnop_cpu.py
 	python3 -I hotswap/tests/test_hotswap_core.py
 	$(MAKE) -C $(G1201)/tests/hotswap test
 	$(MAKE) -C baremetal test-hotswap

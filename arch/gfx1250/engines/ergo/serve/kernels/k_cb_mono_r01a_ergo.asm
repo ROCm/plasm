@@ -6295,6 +6295,7 @@ bits 64
     dd 0x8C1BFF53, 0x80000000 ; s_or_b32 s27, s83, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
+    dd 0x7E000000             ; v_nop
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
     R4_S_CBRANCH_SCC1 .bl_240
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
@@ -6402,6 +6403,7 @@ bits 64
     dd 0x8C1BFF53, 0x80000000 ; s_or_b32 s27, s83, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
+    dd 0x7E000000             ; v_nop
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
     R4_S_CBRANCH_SCC1 .bl_248
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
@@ -6524,6 +6526,7 @@ bits 64
     dd 0x8C1BFF53, 0x80000000 ; s_or_b32 s27, s83, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
+    dd 0x7E000000             ; v_nop
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
     R4_S_CBRANCH_SCC1 .bl_256
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
@@ -6710,6 +6713,7 @@ bits 64
     dd 0x8C1BFF51, 0x80000000 ; s_or_b32 s27, s81, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[48:55]
     dd 0x7C7C3018
+    dd 0x7E000000             ; v_nop
     dd 0x84508C45             ; s_lshl_b32 s80, s69, 12
     dd 0x80505042             ; s_add_co_u32 s80, s66, s80
     dd 0x82518043             ; s_add_co_ci_u32 s81, s67, 0
@@ -6718,6 +6722,7 @@ bits 64
     dd 0x8C1BFF51, 0x80000000 ; s_or_b32 s27, s81, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[48:55]
     dd 0x7C7C3018
+    dd 0x7E000000             ; v_nop
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
     R4_S_CBRANCH_SCC1 .bl_270
     dd 0xBFCB0002             ; s_wait_tensorcnt 2
@@ -6877,6 +6882,7 @@ bits 64
     dd 0x8C1BFF51, 0x80000000 ; s_or_b32 s27, s81, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[48:55]
     dd 0x7C7C3018
+    dd 0x7E000000             ; v_nop
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
     R4_S_CBRANCH_SCC1 .bl_281
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
@@ -7006,6 +7012,7 @@ bits 64
     dd 0x8C1BFF53, 0x80000000 ; s_or_b32 s27, s83, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
+    dd 0x7E000000             ; v_nop
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
     R4_S_CBRANCH_SCC1 .bl_289
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
@@ -7115,6 +7122,7 @@ bits 64
     dd 0x8C1BFF53, 0x80000000 ; s_or_b32 s27, s83, 0x80000000
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
+    dd 0x7E000000             ; v_nop
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
     R4_S_CBRANCH_SCC1 .bl_297
     dd 0xBFCB0001             ; s_wait_tensorcnt 1

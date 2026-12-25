@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; toolchain/isa/gfx1250_strict.inc - Pure NASM gfx1250-strict ISA
 ;
@@ -177,6 +180,8 @@
     dd 0xD0710001
     dd (0x7C000000 | (((%3) & 0xFF) << 16))
     dd (0x7C7C0000 | (((%2) & 0x7F) << 8) | ((%1) & 0x7F))
+    dd 0x7E000000    ; v_nop: LLVM/gfx1250 compiler hazard rule (tdm-context-save-hazard)
+                     ; immediately after tensor_load_to_lds / tensor_store_from_lds
 %endmacro
 
 ; tensor_load_to_lds s[d0:d0+3], s[d1:d1+7], s[d2:d2+3], s[d3:d3+3] [flags]
@@ -185,6 +190,8 @@
     dd 0xD0710001
     dd (0x7C000000 | (((%5) & 0xFF) << 16))
     dd ((((%4) & 0x7F) << 24) | (((%3) & 0x7F) << 16) | (((%2) & 0x7F) << 8) | ((%1) & 0x7F))
+    dd 0x7E000000    ; v_nop: LLVM/gfx1250 compiler hazard rule (tdm-context-save-hazard)
+                     ; immediately after tensor_load_to_lds / tensor_store_from_lds
 %endmacro
 
 ; s_wait_tensorcnt N (32-bit SOPP)

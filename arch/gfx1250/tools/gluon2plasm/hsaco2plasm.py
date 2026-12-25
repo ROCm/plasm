@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """hsaco2plasm.py - turn a compiled gfx1250 code object into a plasm flat kernel.
 
 Input : <tag>.hsaco and <tag>.json from compile_util.compile_kernel().
@@ -11,8 +14,11 @@ Output: <out>/<name>.bin  plasm flat image (64 B descriptor, pad to 256, code)
 Checks: one kernel, no relocations, kernel at the start of .text, no private
 segment, no dynamic stack, no VGPR spills, wave32, LDS <= 320 KiB, s_endpgm present,
 no legacy s_waitcnt. The descriptor is copied verbatim except
-kernel_code_entry_byte_offset (set to 256) and group_segment_fixed_size (set to
-the Triton dynamic LDS size, so the image carries its own LDS need).
+kernel_code_entry_byte_offset (set to 256), group_segment_fixed_size (set to
+the Triton dynamic LDS size, so the image carries its own LDS need), and
+INST_PREF_SIZE in compute_pgm_rsrc3 when tdm_vnop.add_vnop inserts v_nop words
+after tensor instructions (gfx1250 tdm-context-save-hazard) and crosses a 128 B
+step; branch displacements across inserted v_nop words are recomputed.
 
 The flat image needs a 1-D grid of num_programs * block_x work-items and
 kernarg_size bytes of kernargs, with the trailing Triton scratch pointers 0.
@@ -25,6 +31,9 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tdm_vnop  # noqa: E402
 
 ENTRY = 256
 MAX_LDS = 320 * 1024
@@ -157,7 +166,6 @@ def import_kernel(hsaco, meta, out_dir, name, objdump):
     # Code: the function bytes, padded to 4 B (s_code_end padding dropped).
     code = raw[va_to_off(secs, fn["value"]) :][: fn["size"]]
     code += b"\0" * (-len(code) % 4)
-    image = bytes(kd) + b"\0" * (ENTRY - 64) + code
 
     insts, _ = disassemble(objdump, hsaco)
     body = "\n".join(insts[a] for a in sorted(insts))
@@ -167,6 +175,22 @@ def import_kernel(hsaco, meta, out_dir, name, objdump):
         errs.append("legacy s_waitcnt")
     if errs:
         raise SystemExit(f"{name}: import refused:\n  " + "\n  ".join(errs))
+
+    # Add the missing v_nop words (see arch/gfx1250/tools/tdm_vnop.py), then recompute branch
+    # displacements and compute_pgm_rsrc3 INST_PREF_SIZE.
+    rel_insts = {a - fn["value"]: insts[a] for a in insts if fn["value"] <= a < fn["value"] + fn["size"]}
+    try:
+        fixed_code, rows, added = tdm_vnop.add_vnop(code, rel_insts)
+    except tdm_vnop.Unsupported as e:
+        raise SystemExit(f"{name}: tdm-context-save-hazard rewrite failed: {e}") from e
+    if added:
+        tdm_vnop.set_pref_size(kd, len(code), len(fixed_code))
+        code = fixed_code
+        rsrc3 = struct.unpack_from("<I", kd, 44)[0]
+    _, bad_tdm = tdm_vnop.check_bytes(code)
+    if bad_tdm:
+        raise SystemExit(f"{name}: {len(bad_tdm)} tensor instructions still lack immediate v_nop")
+    image = bytes(kd) + b"\0" * (ENTRY - 64) + code
 
     # Kernarg names: non-constexpr signature entries in order, then Triton scratch.
     names = [k for k, v in md["signature"].items() if v != "constexpr"] + ["global_scratch", "profile_scratch"]
@@ -227,12 +251,8 @@ def import_kernel(hsaco, meta, out_dir, name, objdump):
         "",
         "; code",
     ]
-    addrs = sorted(a for a in insts if fn["value"] <= a < fn["value"] + fn["size"])
-    for i, a in enumerate(addrs):
-        end = addrs[i + 1] if i + 1 < len(addrs) else fn["value"] + len(code)
-        o = a - fn["value"]
-        words = struct.unpack_from(f"<{(end - a) // 4}I", code, o)
-        asm.append(f"    dd {', '.join(f'0x{w:08x}' for w in words):<46} ; {o:05x}: {insts[a]}")
+    for o, words, txt in rows:
+        asm.append(f"    dd {', '.join(f'0x{w:08x}' for w in words):<46} ; {o:05x}: {txt}")
     (out / f"{name}.asm").write_text("\n".join(asm) + "\n")
     return out / f"{name}.bin", out / f"{name}.asm", len(code), lds
 

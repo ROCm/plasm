@@ -131,6 +131,7 @@ def issue(slot):
     e("s_mov_b64 s[82:83], s[42:43]")
     e("s_bitset1_b32 s83, 31")
     e("tensor_load_to_lds s[80:83], s[84:91]" + (f" th:TH_LOAD_{P['WTH']}" if P.get("WTH") else ""))
+    e("v_nop")  # gfx1250: directly behind every tensor instruction
 
 
 def load_task():
