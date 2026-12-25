@@ -150,7 +150,7 @@ bits 64
     dd 0xCC62004C, 0x1D3259BC ; v_wmma_f32_16x16x32_bf16 v[76:83], v[188:195], v[44:51], v[76:83]
     dd 0xCC62004C, 0x1D3269C4 ; v_wmma_f32_16x16x32_bf16 v[76:83], v[196:203], v[52:59], v[76:83]
     dd 0xCC62004C, 0x1D3279CC ; v_wmma_f32_16x16x32_bf16 v[76:83], v[204:211], v[60:67], v[76:83]
-; partial sums -> own cells: tile t: 16 rows x 32 columns F32, row stride 128 B
+; partial sums -> own cells
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x3602008F             ; v_and_b32_e32 v1, 15, v0
     dd 0x30020287             ; v_lshlrev_b32_e32 v1, 7, v1
@@ -161,7 +161,7 @@ bits 64
     dd 0xDB7C0010, 0x00004801 ; ds_store_b128 v1, v[72:75] offset:16
     dd 0xDB7C0040, 0x00004C01 ; ds_store_b128 v1, v[76:79] offset:64
     dd 0xDB7C0050, 0x00005001 ; ds_store_b128 v1, v[80:83] offset:80
-; the pointers of the stores, while the others arrive
+; store pointers
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0xBE804EC1             ; s_barrier_signal -1
 ; wave u: rows 8 u .. 8 u + 7, lane l: row l >> 2, columns 8 (l & 3) ..

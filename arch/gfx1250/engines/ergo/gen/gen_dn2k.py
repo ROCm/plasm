@@ -139,7 +139,7 @@ class Gen:
         a.wait0("km")
         self.stamp(a)
         a.i(f"s_sub_co_u32 {T0}, {MR}, {16 * (T - 1)}")
-        a.i(f"s_max_i32 {T0}, {T0}, 1")                         # (a smaller M is slower, not wrong)
+        a.i(f"s_max_i32 {T0}, {T0}, 1")                         # (any M from 1 up gives the same values)
         self.shape(a, D1L, T0)
         self.addr(a, XA, XP, KOFF)
         self.addr(a, WA, WP, T1)
@@ -185,7 +185,8 @@ class Gen:
                 done_w = g + 1
         assert done_w == 2
 
-        a.c("partial sums -> own cells: tile t: 16 rows x 32 columns F32, row stride 128 B")
+        # tile t: 16 rows x 32 columns F32, row stride 128 B
+        a.c("partial sums -> own cells")
         a.wait0("ds")
         a.i(f"v_and_b32_e32 {VA}, 15, {VL}")
         a.i(f"v_lshlrev_b32_e32 {VA}, 7, {VA}")
@@ -194,7 +195,7 @@ class Gen:
         for t in range(T):
             for i, o in enumerate((0, 16, 64, 80)):
                 a.ds_store(VA, acc[t].sub(4 * i, 4), 2048 * t + o)
-        a.c("the pointers of the stores, while the others arrive")
+        a.c("store pointers")
         a.wait0("ds")
         self.stamp(a)
         a.i("s_barrier_signal -1")

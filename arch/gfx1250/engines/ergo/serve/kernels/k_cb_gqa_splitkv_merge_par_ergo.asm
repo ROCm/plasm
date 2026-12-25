@@ -5,17 +5,13 @@
 ; ergo/serve/kernels/k_cb_gqa_splitkv_merge_par_ergo.asm
 ; Merge of the split-KV partials of k_cb_attn_bf16_q8_ergo for steps of few rows: the kernarg, the partials and the result
 ; are those of k_cb_gqa_splitkv_merge_bf16_ergo, but a (token, q head) has a workgroup of several waves, wave w takes the
-; splits 32 w .. 32 w + 31, and the statistics and the partial rows are loaded together. So a row of up to 256 splits
-; needs one round trip to memory; the other kernel loads its groups of 32 splits one after the other.
-;
+; splits 32 w .. 32 w + 31, and the statistics and the partial rows are loaded together.
 ; Launch: block_x = 32 * W with W >= ceil(most splits of a row / 32), at most 8; grid = total_heads workgroups; LDS from the
 ;         descriptor; vgprs = 176.
 ; Math per head h: m* = max_k m_k; w_k = 2^(m_k - m*); out[h, d] = bf16_rne(sum_k w_k O_k[h, d] / sum_k w_k l_k); splits with
 ; l_k == +0 are skipped (their O may be uninitialized), but their m still enters the maximum: the producer must write l = +0
 ; (not -0) and an m that cannot win, -inf or about -1e30, for an empty split, and every row needs one split that is not empty.
 ; Otherwise the weights of the real splits underflow and the row becomes NaN. The same holds for the _bf16 merge.
-; Every wave adds its splits in ascending order, wave 0 then adds the waves' sums in ascending order: the result depends on the
-; split counts only.
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"
