@@ -1,0 +1,44 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+name: Formal verification
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proofs-and-replay:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 20
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LLVM: /usr/lib/llvm-22/bin
+      ELAN_TOOLCHAIN: leanprover/lean4:v4.35.0
+      LEAN_NUM_THREADS: "2"
+    steps:
+      - name: Install CPU build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends binutils ca-certificates diffutils elan git libc6-dev llvm-22 make nasm python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show tools and install the pinned Lean release
+        run: |
+          nasm -v
+          "$LLVM/llvm-mc" --version
+          python3 --version
+          cd formal
+          elan toolchain install "$ELAN_TOOLCHAIN"
+          lean --version
+      - name: Build, audit and compare to hosted assembly
+        run: make check-formal

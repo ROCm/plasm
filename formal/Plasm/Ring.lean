@@ -1,0 +1,212 @@
+-- Copyright (C) 2026 Advanced Micro Devices, Inc.
+-- SPDX-License-Identifier: MIT
+
+import Plasm.History
+
+namespace Plasm.Ring
+
+structure Placement where
+  start : Nat
+  next : Nat
+  deriving DecidableEq, Repr
+
+def pad (cap w budget : Nat) : Nat :=
+  if w % cap + budget ≤ cap then 0 else cap - w % cap
+
+/-- Positions count words (PM4) or whole slots (AQL) monotonically. Charge the
+    worst case including wrap, then advance by only the actual packet size. -/
+def take (cap floor w size budget keep : Nat) : Option Placement :=
+  let start := w + pad cap w budget
+  if floor ≤ w ∧ 0 < size ∧ size ≤ budget ∧
+      start + budget + keep < floor + cap ∧ start + budget + keep < 2^64 then
+    some ⟨start, start + size⟩
+  else none
+
+theorem room {c f w n b k : Nat} {p : Placement} (h : take c f w n b k = some p) :
+    f ≤ w ∧ w ≤ p.start ∧ 0 < n ∧ p.next = p.start + n ∧
+    p.next + k < f + c ∧ p.next + k < 2^64 ∧ p.start % c + n ≤ c := by
+  simp only [take] at h
+  split at h <;> try contradiction
+  rename_i fits
+  cases h
+  simp only
+  have hc : 0 < c := by omega
+  have hb : b < c := by omega
+  refine ⟨fits.1, by omega, fits.2.1, True.intro, by omega, by omega, ?_⟩
+  unfold pad
+  split
+  · rw [Nat.add_zero]
+    omega
+  · rw [← Nat.mod_add_mod, Nat.add_sub_of_le (Nat.le_of_lt (Nat.mod_lt _ hc)), Nat.mod_self]
+    omega
+
+/-- Even a padding word cannot alias an unread location from the previous lap. -/
+theorem no_overwrite {c f w n b k : Nat} {p : Placement} (h : take c f w n b k = some p)
+    {old new : Nat} (unread : f ≤ old ∧ old < w) (writing : w ≤ new ∧ new < p.next) :
+    old % c ≠ new % c := by
+  have space := room h
+  intro same
+  have left := Nat.mod_add_div old c
+  have right := Nat.mod_add_div new c
+  by_cases earlier : old / c < new / c
+  · have lap := Nat.mul_le_mul_left c (show (old / c).succ ≤ new / c from earlier)
+    rw [Nat.mul_succ] at lap
+    omega
+  · have reversed := Nat.mul_le_mul_left c (show new / c ≤ old / c by omega)
+    omega
+
+inductive Policy where
+  | pm4 (chunk reserve : Nat) -- chunk = 0 charges the actual size
+  | aql (headroom : Nat)
+  deriving Repr
+
+structure State where
+  written : Nat := 0
+  read : Nat := 0
+  marker : Nat := 0
+  completed : Nat := 0
+  lost : Bool := false
+  deriving DecidableEq, Repr
+
+inductive Event where
+  | dispatch (size : Nat)
+  | consumed (pos : Nat)
+  | fence (size : Nat)
+  | arrived (pos : Nat)
+  | finish
+  deriving Repr
+
+inductive Result where
+  | ok | refused | waiting | failed | success
+  deriving DecidableEq, Repr
+
+def place (policy : Policy) (cap : Nat) (s : State) (n : Nat) (fence : Bool) : Option Placement :=
+  match policy with
+  | .pm4 chunk reserve =>
+    take cap s.read s.written n (if chunk = 0 then n else chunk) (if fence then 0 else reserve)
+  | .aql headroom =>
+    -- The runtime checks headroom before writing the slot. 'take' charges it afterwards.
+    if headroom = 0 then none else take cap s.read s.written n 1 (headroom - 1)
+
+theorem aql_room {cap headroom : Nat} {s : State} (fence : Bool)
+    (capacity : 0 < cap) (margin : 0 < headroom) (order : s.read ≤ s.written)
+    (limit : s.written + headroom < 2^64) :
+    place (.aql headroom) cap s 1 fence = some ⟨s.written, s.written + 1⟩ ↔
+    s.written - s.read < cap - headroom := by
+  have fits := Nat.mod_lt s.written capacity
+  have single : pad cap s.written 1 = 0 := ite_eq_left fits
+  simp [place, take, single, order, Nat.ne_of_gt margin]
+  omega
+
+theorem placed {policy : Policy} {cap n : Nat} {s : State} {fence : Bool} {p : Placement}
+    (h : place policy cap s n fence = some p) :
+    s.written < p.next ∧ p.next < s.read + cap ∧ p.next < 2^64 := by
+  cases policy <;> simp only [place] at h
+  · have bounds := room h
+    omega
+  · split at h <;> try contradiction
+    have bounds := room h
+    omega
+
+/-- A single outstanding fence. Consumption alone never completes work.
+    A lost dispatch can be reported and cleared only after a drain. -/
+def step (policy : Policy) (cap : Nat) (s : State) : Event → State × Result
+  | .dispatch n =>
+    if s.lost then (s, .refused) else
+    match place policy cap s n false with
+    | none => ({s with lost := true}, .refused)
+    | some p => ({s with written := p.next}, .ok)
+  | .fence n =>
+    if s.marker ≠ s.completed then (s, .waiting) else
+    match place policy cap s n true with
+    | none => (s, .refused)
+    | some p => ({s with written := p.next, marker := p.next}, .ok)
+  | .consumed pos =>
+    if s.read ≤ pos ∧ pos ≤ s.written then ({s with read := pos}, .ok) else (s, .refused)
+  | .arrived pos =>
+    if pos = s.marker ∧ s.completed < pos then
+      ({s with completed := pos, read := max s.read pos}, .ok)
+    else (s, .refused)
+  | .finish =>
+    if s.completed ≠ s.written then (s, .waiting)
+    else if s.lost then ({s with lost := false}, .failed) else (s, .success)
+
+def Valid (cap : Nat) (s : State) : Prop :=
+  s.completed ≤ s.read ∧ s.read ≤ s.written ∧ s.completed ≤ s.marker ∧
+  s.marker ≤ s.written ∧ s.written < s.read + cap ∧ s.written < 2^64
+
+theorem valid_step (policy : Policy) (cap : Nat) (s : State) (e : Event) (h : Valid cap s) :
+    Valid cap (step policy cap s e).1 := by
+  unfold Valid at *
+  cases e <;> simp only [step] <;> split <;> try simp only
+  all_goals try exact h
+  all_goals try omega
+  all_goals split <;> try simp only
+  all_goals try exact h
+  all_goals rename_i hp; have bounds := placed hp; omega
+
+theorem valid_history (policy : Policy) {cap : Nat} (hc : 0 < cap) (es : List Event) :
+    Valid cap (run (step policy cap) {} es) :=
+  preserves (valid_step policy cap) _ (by simp [Valid, hc]) es
+
+theorem one_fence (policy : Policy) (cap n : Nat) (s : State) (busy : s.marker ≠ s.completed) :
+    step policy cap s (.fence n) = (s, .waiting) := by simp [step, busy]
+
+/-- Either a fence was last, or the latest dispatch left the reserve intact.
+    Consumer progress can only increase the available space. -/
+private def Reserved (cap reserve : Nat) (s : State) : Prop :=
+  s.written = s.marker ∨ s.written + reserve < s.read + cap
+
+private theorem reserve_step (cap chunk reserve : Nat) (s : State) (e : Event) (h : Reserved cap reserve s) :
+    Reserved cap reserve (step (.pm4 chunk reserve) cap s e).1 := by
+  cases e <;> simp only [step]
+  all_goals repeat' first | exact h | exact Or.inl rfl | split
+  · rename_i placed
+    have fits := room placed
+    exact Or.inr fits.2.2.2.2.1
+  all_goals simp only [Reserved] at *; omega
+
+/-- A reclaiming fence fits even after refusal. Budget for the fence and
+    worst-case wrap padding, and retire the counter before 64-bit exhaustion. -/
+theorem fence_fits {cap chunk reserve n : Nat} (es : List Event)
+    (space : reserve < cap) (size : 0 < n)
+    (fits : n ≤ (if chunk = 0 then n else chunk))
+    (wrap : 2 * (if chunk = 0 then n else chunk) ≤ reserve) :
+    let s := run (step (.pm4 chunk reserve) cap) {} es
+    s.marker = s.completed → s.written + reserve < 2^64 →
+    (step (.pm4 chunk reserve) cap s (.fence n)).2 = .ok := by
+  intro s done limit
+  have valid : Valid cap s := valid_history _ (by omega) es
+  have reserved : Reserved cap reserve s :=
+    preserves (reserve_step cap chunk reserve) {} (Or.inl rfl) es
+  unfold Valid at valid
+  unfold Reserved at reserved
+  let b := if chunk = 0 then n else chunk
+  have padding : pad cap s.written b < b := by unfold pad; split <;> omega
+  have ring : s.written + pad cap s.written b + b < s.read + cap := by omega
+  have word : s.written + pad cap s.written b + b < 2^64 := by omega
+  dsimp [b] at ring word
+  simp [step, done, place, take, valid.2.1, size, fits, ring, word]
+
+theorem fence_prefix {policy : Policy} {cap pos : Nat} {s : State}
+    (ok : (step policy cap s (.arrived pos)).2 = .ok) :
+    (step policy cap s (.arrived pos)).1.completed = s.marker ∧ pos = s.marker := by
+  simp only [step] at *
+  split <;> simp_all
+
+theorem refusal_latched {policy : Policy} {cap n : Nat} {s : State}
+    (lost : (step policy cap s (.dispatch n)).2 = .refused) :
+    (step policy cap s (.dispatch n)).1 = {s with lost := true} := by
+  simp only [step] at *
+  split
+  · rename_i h
+    rw [← h]
+  · split <;> simp_all
+
+theorem loss_persists {policy : Policy} {cap : Nat} {s : State} (e : Event) (lost : s.lost = true) :
+    let r := step policy cap s e
+    r.2 ≠ .success ∧ (r.1.lost = true ∨ (r.2 = .failed ∧ s.completed = s.written)) := by
+  cases e <;> simp [step, lost] <;> split <;> try simp_all
+  all_goals split <;> simp_all
+
+end Plasm.Ring

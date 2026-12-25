@@ -7,6 +7,7 @@
 #                   engine and check that it is static with a non-executable stack
 #   make test-cpu   the tests that run on the CPU (includes the kernel hot-swap host code, Linux and
 #                   bare metal, against a device model: docs/HOTSWAP.md)
+#   make check-formal   Lean proofs and CPU replay (docs/VERIFICATION.md)
 #   make gfx1151    gfx1151 port: translate the gfx1201 kernels, build the native gfx1151 kernels and the qwen4
 #                   serve engine with chunked prefill (arch/gfx1151/README.md; ROCm LLVM >= 20; some kernels do
 #                   not round-trip with newer LLVM)
@@ -174,6 +175,35 @@ verify-serving:
 verify-baremetal:
 	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi
 
+# Keep the clean proof build off the assembly build paths.
+.PHONY: prove prove-hotswap test-replay test-hotswap-replay test-formal-audit check-formal check-formal-reference
+
+# A reviewer can supply an independently approved formal/ directory. Compare
+# definitions, proof sources and audit policy before invoking the submitted tools.
+check-formal-reference:
+	@test -n "$$FORMAL_REFERENCE" || { echo 'Set FORMAL_REFERENCE to the reviewed formal/ directory' >&2; exit 1; }
+	diff -ru --no-dereference --exclude=.lake -- "$$FORMAL_REFERENCE" formal
+
+ifneq ($(origin FORMAL_REFERENCE),undefined)
+prove-hotswap: check-formal-reference
+endif
+
+prove-hotswap:
+	python3 -I -B formal/verify.py
+
+prove: prove-hotswap
+
+test-replay: prove
+	python3 -I -B tests/verification/run.py test_targets test_assembly test_serving test_replay test_hotswap
+
+test-hotswap-replay: prove
+	python3 -I -B tests/verification/run.py test_hotswap
+
+test-formal-audit: prove
+	python3 -I -B tests/verification/run.py test_audit
+
+check-formal: test-replay test-formal-audit
+
 # The last line is the quick form of the gfx1100 pf_gemm emulator suite (its CMAX 128 kernels, python3 and gcc
 # only): the check that fails when a kernel and its tests disagree on a buffer layout or on what a workgroup
 # id selects. The whole suite (run_cpu_checks.sh without arguments) also needs LLVM, NASM and llama.cpp's ggml
@@ -203,6 +233,7 @@ gfx1100:
 	bash $(G1100)/tools/build_qwen4.sh
 
 clean:
+	rm -rf formal/.lake
 	for d in tests/smoke engines/dense engines/qwen4 bench tests/ktest tests/ktest/selftest \
 	         engines/glm53_744b engines/glm53_flash engines/kimi_k3 engines/minimax_m31; do \
 	  $(MAKE) -C $(G950)/$$d clean; $(MAKE) -C $(G942)/$$d clean; $(MAKE) -C $(G90A)/$$d clean; done
