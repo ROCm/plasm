@@ -177,6 +177,11 @@ _start:
     mov [g_gpus + GpuCtx.ib_va],rax
 %endif
     call probe_enqueue
+%ifdef PROBE_DROP
+    ; Retain the historical flag on a refused live reservation. The
+    ; public enqueue ABI is void. Sync still has to report the failure.
+    jnc probe_wait.carry
+%endif
 %endif
 %ifdef PROBE_MGPU
     mov eax,[g_mgpu_fatal]
@@ -186,6 +191,9 @@ _start:
     jz .report
     inc qword [probe_queue + 128]       ; progress must not clear a lost submission
     call probe_enqueue
+%ifdef PROBE_DROP
+    jnc probe_wait.carry
+%endif
     call kfd_mgpu_sync_all
     mov [probe_sync],eax
 .report:
@@ -272,6 +280,9 @@ probe_wait:
     jmp .fail
 .bell:
     mov edi,4
+    jmp .fail
+.carry:
+    mov edi,7
     jmp .fail
 .bound:
     mov edi,6

@@ -77,7 +77,10 @@ probe_ring: resd 64
 section .text
 global _start
 _start:
-    mov dword [probe_desc + 0x34],0x84
+%ifndef PROBE_RSRC2
+    %define PROBE_RSRC2 0x84
+%endif
+    mov dword [probe_desc + 0x34],PROBE_RSRC2
 %ifdef PROBE_FIXED
     mov dword [probe_desc],PROBE_FIXED
 %endif
@@ -422,6 +425,10 @@ section .bss
 alignb 4096
 image: resb 4096
 output: resd KFD_RING_DWORDS
+%ifdef PROBE_INIT
+ptrs:   resb 4096
+signal: resb 4096
+%endif
 
 section .text
 global _start
@@ -465,7 +472,40 @@ _start:
     mov eax,1
     syscall
     ; A reset must also invalidate the cached static size.
+    cmp qword [last_desc_va],0
+    je .bad
+%ifdef PROBE_INIT
+    ; Enter the real queue initialization block with a populated cache,
+    ; a failed batch, and three dirty host pages. No KFD syscall runs.
+    lea rax,[ptrs]
+    mov [va_ptrs],rax
+    lea rax,[signal]
+    mov [va_sig],rax
+    lea rdi,[output]
+    mov ecx,3*4096/8
+    mov rax,-1
+    rep stosq
+    mov qword [ring_floor],1
+    mov qword [fence_seq],2
+    mov dword [batch_err],1
+    mov dword [ring_stalled],1
+    call ..@probe_queue_init
+    lea rdi,[output]
+    mov ecx,3*4096/8
+    xor eax,eax
+    repe scasq
+    jne .bad
+    or rax,[ring_floor]
+    or rax,[fence_seq]
+    or rax,[wptr_val]
+    jnz .bad
+    mov eax,[batch_err]
+    or eax,[ring_stalled]
+    or eax,[queued_disps]
+    jnz .bad
+%else
     call kfd_pgm_cache_reset
+%endif
     cmp qword [last_desc_va],0
     jne .bad
     cmp dword [last_lds_bytes],-1

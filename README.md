@@ -93,13 +93,29 @@ plasm/
 
 ## Build & Verify
 
-### Everything (no GPU needed)
+### Selected builds and CPU tests (no GPU needed)
+
+The eight-architecture build uses NASM 3.01, GNU binutils, GCC 14 or
+newer, Python 3 with NumPy and Jinja2, the HSA runtime development files
+and ROCm LLVM. The EFI drafter uses `-march=znver5`. The default AMD LLVM
+22 decoder cannot decode all gfx1250 instructions. This tested combination
+keeps ROCm LLVM at `/opt/rocm/llvm/bin` and uses LLVM 24 for disassembly.
+Adjust the paths for your installation.
+
 ```bash
-make -j verify   # run the selected assembly, ISA, link and CPU checks across all eight architectures
-make test-cpu    # CPU tests: serving, GPUVM unit test, gfx1151 QSA reference checks
+make -j6 verify CC=gcc-14 OBJDUMP=/usr/lib/llvm-24/bin/llvm-objdump
+make test-cpu
 ```
-Needs NASM >= 3.0, GNU binutils, gcc >= 14 and python3 with numpy, plus ROCm LLVM
-for gfx950, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default).
+
+Run the strict gfx1250 build in a separate clean checkout so existing
+objects cannot mask a toolchain or target change.
+
+```bash
+make -j6 verify-gfx1250-strict CC=gcc-14 LLVM=/usr/lib/llvm-24/bin OBJDUMP=/usr/lib/llvm-24/bin/llvm-objdump
+```
+
+See [toolchain details](docs/VERIFICATION.md) for CI versions, optional
+Python comparisons and the configurations outside these checks.
 
 ### Formal verification
 

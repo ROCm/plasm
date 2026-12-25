@@ -45,20 +45,30 @@ theorem exact_hit {query cached resident : List Nat} {window : Nat}
 /-- Strict checkpoint trimming on a successful append. Arguments count
     complete pages. Skip recent pages and visit up to the returned count
     towards the root. Pinning and checkpoint exceptions can retain a visited
-    page. A zero count means no visit. -/
+    page. Zero keep disables trimming on both paths. Finalization can
+    repeat an append without advancing. A zero count means no visit. -/
 def trimSpan (first : Bool) (before now prompt keep window : Nat) : Nat × Nat :=
-  if now ≤ prompt then
+  if keep = 0 ∨ now ≤ before then (0, 0)
+  else if now ≤ prompt then
     (keep, if now ≤ keep then 0 else if first then 2^32 - 1 else now - before)
   else
     (window, now - window - max prompt (before - window))
 
 theorem trim_span {first : Bool} {before now prompt keep window i : Nat}
-    (advance : before < now) (bound : now < 2^32) :
+    (bound : now < 2^32) :
     let span := trimSpan first before now prompt keep window
     i + span.1 < now ∧ now ≤ i + span.1 + span.2 ↔
-      (now ≤ prompt ∧ i + keep < now ∧ (first = true ∨ before ≤ i + keep)) ∨
-      (prompt < now ∧ prompt ≤ i ∧ before ≤ i + window ∧ i + window < now) := by
+      keep ≠ 0 ∧ before < now ∧
+      ((now ≤ prompt ∧ i + keep < now ∧ (first = true ∨ before ≤ i + keep)) ∨
+       (prompt < now ∧ prompt ≤ i ∧ before ≤ i + window ∧ i + window < now)) := by
   dsimp only [trimSpan]
+  split
+  · simp only
+    omega
+  rename_i active
+  have keepOn : keep ≠ 0 := by omega
+  have advance : before < now := by omega
+  rw [and_iff_right keepOn, and_iff_right advance]
   split
   · split
     · simp only

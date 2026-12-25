@@ -3699,6 +3699,8 @@ def proxy_tests(ctx):
             loop + "{% set ns.s = ns.s ~ key ~ ',' %}{% endfor %}<|im_start|>{{ ns.s }}<|im_end|>",
             loop + "{% set ns.s = (ns.s ~ '<|im_end|>' ~ key ~ ' ') | trim %}{% endfor %}{{ ns.s }}",
         ]
+        # Measure CPU work in this process. Descheduling during the
+        # template or span loop must not count against its CPU budget.
         times = {}
         for si, src in enumerate(srcs):
             tk = op.BPETokenizer(model_dir)
@@ -3713,12 +3715,12 @@ def proxy_tests(ctx):
                 ]
                 req = chat([{"role": "user", "content": "x"}], tools=tools)
                 runs = []
-                gc.disable()  # the best of three, without collector pauses: a loaded machine only adds time
+                gc.disable()  # best of three, without collector pauses
                 try:
                     for _ in range(3):
-                        t0 = time.perf_counter()
+                        t0 = time.process_time()
                         ids = tk.chat_ids(req)
-                        runs.append(time.perf_counter() - t0)
+                        runs.append(time.process_time() - t0)
                 finally:
                     gc.enable()
                 times[si, n] = min(runs)
@@ -3729,7 +3731,7 @@ def proxy_tests(ctx):
                 else:
                     assert ids.count(IM_END) == n, n
             print(
-                "provenance template %d: %s"
+                "provenance template %d CPU time: %s"
                 % (si, ", ".join("%d: %.1f ms" % (n, times[si, n] * 1e3) for n in (1000, 2000, 4000, 8000))),
                 flush=True,
             )
@@ -3747,9 +3749,9 @@ def proxy_tests(ctx):
             gc.disable()
             try:
                 for _ in range(5):
-                    t0 = time.perf_counter()
+                    t0 = time.process_time()
                     op._flatten_spans(acc._t, len(acc))
-                    runs.append(time.perf_counter() - t0)
+                    runs.append(time.process_time() - t0)
             finally:
                 gc.enable()
             times["flatten", n] = min(runs)

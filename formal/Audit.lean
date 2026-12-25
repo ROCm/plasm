@@ -372,12 +372,13 @@ theorem exact_hit_signature {query cached resident : List Nat} {window : Nat}
   @exact_hit query cached resident window ok
 
 theorem trim_span_signature {first : Bool} {before now prompt keep window i : Nat}
-    (advance : before < now) (bound : now < 2^32) :
+    (bound : now < 2^32) :
     let span := trimSpan first before now prompt keep window
     i + span.1 < now ∧ now ≤ i + span.1 + span.2 ↔
-      (now ≤ prompt ∧ i + keep < now ∧ (first = true ∨ before ≤ i + keep)) ∨
-      (prompt < now ∧ prompt ≤ i ∧ before ≤ i + window ∧ i + window < now) :=
-  @trim_span first before now prompt keep window i advance bound
+      keep ≠ 0 ∧ before < now ∧
+      ((now ≤ prompt ∧ i + keep < now ∧ (first = true ∨ before ≤ i + keep)) ∨
+       (prompt < now ∧ prompt ≤ i ∧ before ≤ i + window ∧ i + window < now)) :=
+  @trim_span first before now prompt keep window i bound
 
 theorem cursor_fresh_signature {fast : Bool} {tail saved current : Nat} (mono : saved ≤ current) :
     reuseCursor fast tail (saved % 2^32) current = true ↔

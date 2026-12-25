@@ -217,6 +217,18 @@ static void test1_paged_kv_and_swa_eviction(void) {
     assert(kv_pool_free_count(&full_pool) == 0);
     assert(kv_pool_alloc(&full_pool) == -1);
 
+    /* Saturation must preserve every existing reference and the free list. */
+    for (uint32_t n = 1; n < UINT16_MAX; n++)
+        assert(kv_pool_retain(&full_pool, 0) == 1);
+    assert(full_pool.ref_cnt[0] == UINT16_MAX);
+    assert(kv_pool_retain(&full_pool, 0) == 0);
+    assert(full_pool.ref_cnt[0] == UINT16_MAX);
+    assert(kv_pool_free_count(&full_pool) == 0);
+    for (uint32_t n = 1; n < UINT16_MAX; n++)
+        assert(kv_pool_release(&full_pool, 0) == 0);
+    assert(full_pool.ref_cnt[0] == 1);
+    assert(kv_pool_free_count(&full_pool) == 0);
+
     /* Retain / release refcounting + double-free & OOB guards */
     assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 1);
     assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 1);

@@ -18,10 +18,16 @@ extern hs_golden, hs_seal, hsm_init, hsm_step
 %define SENTINEL 0xdeadbeef
 
 section .rodata
-image: incbin "build/copy.kbn"
+image: incbin COPY_BUNDLE
 image_end:
-receipt: incbin "build/copy.rcpt"
+receipt: incbin COPY_RECEIPT
+%ifdef TEST_VRAM_CODE
+    %define CODE_PLACEMENT KHO_VRAM
+passed: db "PASS managed gfx1201 VRAM code, 73728 and 1028 words, source and guards intact",10,0
+%else
+    %define CODE_PLACEMENT KHO_GTT
 passed: db "PASS managed gfx1201 golden copy, 73728 and 1028 words, source and guards intact",10,0
+%endif
 failed: db "FAIL managed gfx1201 golden copy",10,0
 
 section .bss
@@ -48,7 +54,7 @@ _start:
     mov [r12],r14
     mov [r12+8],r13
     mov [request+HsRequest.data],r12
-    mov dword [cfg+KHO_PLACEMENT],KHO_GTT
+    mov dword [cfg+KHO_PLACEMENT],CODE_PLACEMENT
     mov dword [cfg+KHO_NSLOTS],1
     mov qword [cfg+KHO_GOLD_BYTES],0x4000
     mov qword [cfg+KHO_STAGE_BYTES],0x10000

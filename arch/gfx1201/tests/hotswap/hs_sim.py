@@ -1069,6 +1069,8 @@ def scenario_concurrent(args, name, swaps=120):
     assert lib.hs_golden(ctx, 0, *image[0]) > 0 and lib.hs_seal(ctx) == 0
     stop, seen, problems = threading.Event(), {0: 0, 1: 0, 2: 0}, []
 
+    observed = [threading.Event() for _ in seen]
+
     def dispatcher():
         base = 0x5000
         while not stop.is_set() and not problems:
@@ -1085,6 +1087,7 @@ def scenario_concurrent(args, name, swaps=120):
                 problems.append(f"dispatch status {rc}, output matches generations {gens}")
             else:
                 seen[gens[0]] += 1
+                observed[gens[0]].set()
 
     disp = threading.Thread(target=dispatcher)
     disp.start()
@@ -1092,6 +1095,12 @@ def scenario_concurrent(args, name, swaps=120):
     try:
         for i in range(swaps):
             if problems:
+                break
+            # On one CPU the control thread can finish all swaps before
+            # the dispatcher gets a second turn. Hold each generation once
+            # until a complete dispatch observes it, then race freely.
+            if i < len(observed) and not observed[i].wait(timeout=10):
+                problems.append(f"no complete dispatch for generation {i}")
                 break
             staged = lib.hs_stage(ctx, 0, *image[1 + i % 2])
             if staged <= 0 or lib.hs_commit(ctx, 0, staged) or (prev and lib.hs_release(ctx, prev)):

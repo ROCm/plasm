@@ -33,6 +33,21 @@ object, stale digest, unsupported instruction or unexplained decoder
 disagreement leaves the affected claim open. A change to a shared generator
 or input requires retesting its consumers.
 
+## Check gfx1250 direct PM4 LDS before use
+
+The writer encodes 2,048-byte units. One compiler reports 1,024-byte
+units. If the smaller value applies to the hardware, the allocation
+can be too small. The existing smoke program requests zero bytes.
+Before relying on a nonzero request, use a dedicated, recoverable
+gfx1250 setup. Check requests below, at and above 1,024 and 2,048 bytes,
+at successive unit boundaries and at the supported maximum. Capture
+the emitted register value and independently observe the actual allocation
+and isolation between concurrent workgroups. Include guard checks at
+the ends of each allocation, a zero request and rejection above the limit.
+Compare fresh and cached descriptors. Preserve the device revision and
+results. Neither a successful dispatch alone nor an AQL byte count
+resolves the PM4 encoding.
+
 ## Exercise the implementation
 
 1. On Linux, run the [raw fixture and managed copy](VERIFICATION.md#device-checks).

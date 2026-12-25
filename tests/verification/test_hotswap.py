@@ -21,7 +21,7 @@ from replay import HS, LLVM, PLASM, ROOT, assemble, compare, fields, link, predi
 
 RUNTIME = Path("arch/gfx1201/runtime")
 KERNELS = Path("arch/gfx1201/tests/hotswap")
-sys.path[:0] = [str(ROOT / p) for p in ("hotswap/tests", "baremetal/tests", KERNELS)]
+sys.path[:0] = [str(ROOT / p) for p in ("hotswap/tests", "baremetal/tests", KERNELS, "toolchain/verify")]
 import hs_sim
 import test_hotswap_bm as bm
 import test_hotswap_core as core
@@ -1167,6 +1167,64 @@ class HotSwap(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("synthetic permits are forbidden in flat managed images", run.stderr)
 
+    def test_managed_placements(self):
+        build = self.folder / "placements"
+        subprocess.run(
+            ["make", "-C", ROOT / KERNELS, f"BUILD={build}", f"NASM={core.NASM}", "managed-copy"],
+            check=True,
+            timeout=30,
+        )
+        # Relink each real client object to a recorder. Stop at backend
+        # setup, before any device access or managed request.
+        recorder = build / "placement.asm"
+        recorder.write_text(
+            """bits 64
+default rel
+section .bss
+data: resb 0x95000
+section .text
+global kfd_init, kfd_alloc, kfd_hs_open, kfd_fini, kfd_print_str, hs_golden, hs_seal, hsm_init, hsm_step
+kfd_init:
+    xor eax,eax
+    ret
+kfd_alloc:
+    cmp edi,0x95000
+    jne unexpected
+    cmp esi,0xa6000002
+    jne unexpected
+    lea rax,[data]
+    ret
+kfd_hs_open:
+    mov edx,72
+    mov edi,1
+    mov eax,1
+    syscall
+    xor edi,edi
+    mov eax,60
+    syscall
+unexpected:
+kfd_fini:
+kfd_print_str:
+hs_golden:
+hs_seal:
+hsm_init:
+hsm_step:
+    ud2
+"""
+        )
+        stub = assemble(build, recorder)
+        for placement, client in enumerate(("managed_copy", "managed_copy_vram")):
+            with self.subTest(client=client):
+                exe = build / "probe"
+                obj = build / (client + ".o")
+                subprocess.run(["ld", "-static", "-z", "noexecstack", obj, stub, "-o", exe], check=True, timeout=5)
+                cfg = subprocess.check_output([exe], timeout=5)
+                rules = self.lib.L["KB_RULESET_HASH"] % (1 << 64)
+                self.assertEqual(
+                    struct.unpack("<II3QII3QII", cfg),
+                    (placement, 1, 0x4000, 0x10000, 0x4000, 3, 0, rules, 0, 0, 0, 0),
+                )
+
     def test_managed_link(self):
         build = self.folder / "managed"
         obj = build / "managed_backend.o"
@@ -1404,10 +1462,58 @@ class HotSwap(unittest.TestCase):
             ],
         )
         handler = decode("rt_refuse_paging", "acpi_shutdown")
-        self.assertIn(f"jmp {symbols['acpi_shutdown']:#x}", handler)
-        self.assertIn(f"jne {symbols['rt_refuse_paging.wait']:#x}", handler)
-        self.assertIn("dec ecx", handler)
+        shutdown = symbols["acpi_shutdown"]
+        self.assertEqual(
+            handler,
+            [
+                f"lea rsi,[{symbols['k_paging_refused']:#x}]",
+                "mov ah,BYTE PTR [rsi]",
+                "test ah,ah",
+                f"je {shutdown:#x}",
+                "mov ecx,0x10000",
+                "mov dx,0x3fd",
+                "in al,dx",
+                "test al,0x20",
+                f"jne {symbols['rt_refuse_paging.ready']:#x}",
+                "pause",
+                "dec ecx",
+                f"jne {symbols['rt_refuse_paging.wait']:#x}",
+                f"jmp {shutdown:#x}",
+                "mov dx,0x3f8",
+                "mov al,ah",
+                "out dx,al",
+                "inc rsi",
+                f"jmp {symbols['rt_refuse_paging.next']:#x}",
+            ],
+        )
         self.assertTrue(image.startswith(b"PLASM FATAL: paging takeover refused\r\n\0", symbols["k_paging_refused"]))
+
+    def check_drafter_layout(self, image, pe, table, start):
+        # Exercise the layout checker on a real PE using its last page
+        # as a stand-in for the separate, GCC-built drafter blob.
+        from efi_drafter import check_image
+
+        code = image[-4096:]
+        self.assertEqual(check_image(image, code), start)
+        bss = table + 40
+        for field, offset, value, failure in [
+            ("H", pe + 6, 3, "two-section"),
+            ("I", table + 36, 0xE0000020, "RX text"),
+            ("I", table + 36, 0xC0000040, "RX text"),
+            ("I", bss + 36, 0xE0000080, "RW state"),
+            ("I", bss + 36, 0x40000080, "RW state"),
+            ("I", bss + 8, 4, "RW state"),
+            ("I", bss + 12, start + 4096, "BSS boundary"),
+            ("I", bss + 16, 512, "RW state"),
+            ("I", bss + 20, 4096, "RW state"),
+            ("B", len(image) - len(code), code[0] ^ 1, "missing drafter"),
+            ("B", len(image) - 1, code[-1] ^ 1, "missing drafter"),
+        ]:
+            with self.subTest(offset=offset, value=value):
+                bad = bytearray(image)
+                struct.pack_into("<" + field, bad, offset, value)
+                with self.assertRaisesRegex(ValueError, failure):
+                    check_image(bad, code)
 
     def test_efi_sections(self):
         for options in ((), ("HS_MANAGED_BOOT",)):
@@ -1441,6 +1547,7 @@ class HotSwap(unittest.TestCase):
             data = struct.unpack_from("<8sIIII12xI", image, table + 40)
             self.assertEqual(text, (b".text".ljust(8, b"\0"), raw, 4096, raw, 4096, 0x60000020))
             self.assertEqual(data, (b".bss".ljust(8, b"\0"), bss, 4096 + raw, 0, 0, 0xC0000080))
+            self.check_drafter_layout(image, pe, table, 4096 + raw)
 
     def test_initial_tables(self):
         sim = self.firmware()

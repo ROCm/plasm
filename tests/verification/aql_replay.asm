@@ -3,7 +3,20 @@
 
 ; Two-device fixture for recorded AQL replay. The short cases use slots
 ; 0 and 1 one lap into each queue. LONG exercises a full lap and one tail.
-%ifdef STALL
+%ifdef STAMP
+    %define RESERVE_TEST
+%elifdef BARRIER
+    %define RESERVE_TEST
+%endif
+%ifdef RESERVE_TEST
+    %imacro pause 0
+        mov ecx,1                       ; expire the wait on this iteration
+%ifdef PROGRESS
+        mov qword [queues+AMD_Q_READ_DISP_ID],17
+%endif
+        pause
+    %endmacro
+%elifdef STALL
     ; The second reserve stalls. Inject an impossible read position at PAUSE.
     %imacro pause 0
         mov qword [queues+AMD_Q_READ_DISP_ID],MGPU_AQL_RING_PKTS+2
@@ -32,8 +45,10 @@ packets:
     times (MGPU_AQL_RING_PKTS-2)*64 db 0x42
     times 64 db 0x77
 %endif
-buffers: dq packets,packets
-counts: dd FIRST,SECOND
+; A third, valid but empty recording leaves the device-count guard as
+; the only reason for preflight to refuse three devices on two queues.
+buffers: dq packets,packets,packets
+counts: dd FIRST,SECOND,0
 
 outbuf:
 rings: times 256 db 0xcc
@@ -43,7 +58,21 @@ written: times 2 dq 0
 queued: times 2 dd 0
 fatal: dd 0
 sync: dd 0
+%ifdef STAMP
+stamp_used: dd -1
+stamp_lost: dd -1
+stamp_value: dq -1
+%elifdef BARRIER
+carry: db 0xff
+signal_va: dq signal
+done_va: dq done
+%endif
 outend:
+%ifdef BARRIER
+align 64
+signal: times 8 dq 0
+done: times 8 dq 0
+%endif
 
 section .bss
 %ifdef LONG
@@ -83,7 +112,33 @@ _start:
     mov [pp_out],rax
     mov dword [g_prof_on],1
 %endif
-%ifdef DIRECT
+%ifdef RESERVE_TEST
+    mov qword [g_gpus+GpuCtx.rd_cache],CACHED
+%ifdef STICKY
+    mov dword [g_mgpu_fatal],1
+%endif
+    xor edi,edi
+%ifdef STAMP
+    lea rbp,[g_gpus]
+    lea rax,[stamp_value]
+    mov [g_stamp_vals],rax
+    mov qword [g_stamp_desc],0x4000
+    mov qword [g_stamp_ka],0x5000
+    mov esi,0x6000
+    mov ecx,256
+    mov r8d,64
+    call mgpu_stamp_emit
+    mov eax,[g_stamp_n]
+    mov [stamp_used],eax
+    mov eax,[g_stamp_drops]
+    mov [stamp_lost],eax
+%else
+    lea rsi,[signal]
+    lea rdx,[done]
+    call BARRIER
+    setc [carry]                         ; before any test or stack adjustment
+%endif
+%elifdef DIRECT
     mov edi,DIRECT
     mov rsi,[buffers]
     mov edx,FIRST

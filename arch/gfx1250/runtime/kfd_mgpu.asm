@@ -1640,7 +1640,7 @@ kfd_mgpu_enqueue:
     jne .stamp_hook
 
 .enq_done:
-    add rsp,8
+    lea rsp,[rsp+8]             ; keep the live reservation carry on a dropped packet
     pop rbp
     pop rbx
     ret
@@ -2449,12 +2449,14 @@ m_barrier_pkt:
     clc
 .ret:
     pop rax                             ; (flags kept)
-    add rsp,8
+    lea rsp,[rsp+8]                     ; preserve the reservation carry
     pop r10
     pop rbp
     pop rbx
     ret
 
+; All three signal and wait entries return CF from m_barrier_pkt. On failure
+; the queue is retired and a signal armed before reservation may stay at 1.
 ; kfd_mgpu_signal(edi = gpu, rsi = amd_signal_t VA): value := 1 now; the CP decrements it to 0 when
 ; every packet enqueued before on the selected queue has completed
 kfd_mgpu_signal:
@@ -2466,7 +2468,7 @@ kfd_mgpu_signal:
     xor esi,esi
     sub rsp,8
     call m_barrier_pkt
-    add rsp,8
+    lea rsp,[rsp+8]                     ; preserve the reservation carry
     pop rsi
     pop rdx
     ret
@@ -2484,7 +2486,7 @@ kfd_mgpu_signal_nobar:
     mov eax,AQL_HDR_BARRIER_AND_NOBAR
     sub rsp,8
     call m_barrier_pkt.hdr
-    add rsp,8
+    lea rsp,[rsp+8]                     ; preserve the reservation carry
     pop rsi
     pop rdx
     ret

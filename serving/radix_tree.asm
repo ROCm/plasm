@@ -248,8 +248,10 @@ radix_lru_touch:
     mov     r8, [rdi + RadixTree.nodes]
     test    dword [r8 + rax + RadixNode.flags], RADIX_NODE_IN_LRU
     jz      .ret
+    sub     rsp, 8
     call    radix_lru_unlink
     call    radix_lru_push_head
+    add     rsp, 8
 .ret:
     ret
 
@@ -386,8 +388,10 @@ radix_swa_lru_touch:
     mov     r8, [rdi + RadixTree.nodes]
     test    dword [r8 + rax + RadixNode.flags], RADIX_NODE_IN_SWA_LRU
     jz      .ret
+    sub     rsp, 8
     call    radix_swa_lru_unlink
     call    radix_swa_lru_push_head
+    add     rsp, 8
 .ret:
     ret
 
@@ -1498,6 +1502,7 @@ radix_pin_path:
     push    rbx
     push    r12
     push    r13
+    sub     rsp, 8                          ; each LRU call also saves rax
 
     mov     r12, rdi                        ; tree
     mov     ebx, esi                        ; cur = node_id
@@ -1540,6 +1545,7 @@ radix_pin_path:
     jmp     .pin_loop
 
 .done:
+    add     rsp, 8
     pop     r13
     pop     r12
     pop     rbx
@@ -1558,6 +1564,7 @@ radix_unpin_path:
     push    rbx
     push    r12
     push    r13
+    sub     rsp, 8                          ; each LRU call also saves rax
 
     mov     r12, rdi                        ; tree
     mov     ebx, esi                        ; cur = node_id
@@ -1620,6 +1627,7 @@ radix_unpin_path:
     jmp     .unpin_loop
 
 .done:
+    add     rsp, 8
     pop     r13
     pop     r12
     pop     rbx

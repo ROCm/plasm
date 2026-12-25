@@ -564,6 +564,45 @@ append:
                         refs = ct.c_uint16.from_buffer(arenas[1], 160 + i * 2).value
                         self.assertEqual(refs, 1 if i in expired else 2, i)
 
+        # A first append can start below the window. Capture absence of
+        # a call separately from a call with a count of zero.
+        for before, now, prompt, keep, expected, expired in (
+            (7, 8, 10, 8, None, set()),
+            (9, 9, 10, 8, None, set()),
+            (10, 9, 10, 8, None, set()),
+            (13, 13, 4, 8, None, set()),
+            (14, 13, 4, 8, None, set()),
+            (8, 9, 10, 8, [8, NULL, 0, 16], {0}),
+            (5, 13, 4, 8, [8, 1, 4, 0], {4}),
+            (5, 12, 4, 8, None, set()),
+            (8, 9, 10, 0, None, set()),
+            (5, 13, 4, 0, None, set()),
+        ):
+            with self.subTest(before=before, now=now, prompt=prompt, keep=keep):
+                U32.in_dll(lib, "sched_swa_trim_keep").value = keep
+                pools, arenas, rows = self.pool_pair(40, 40)
+                tree, memory = (U32 * 32)(), BUFFER(40 * 132 + 128 * 16)
+                self.assertEqual(lib.radix_init(tree, 40, 128, memory, *pools), 0)
+                self.assertEqual(lib.radix_insert(tree, tokens, before * 16, *rows), before - 1)
+                req = (U32 * 32)()
+                req[4], req[6], req[28] = prompt * 16, now * 16, before
+                span[:] = [NULL] * 4
+                self.assertEqual(lib.append(tree, tokens, req[6], *rows, req), now - 1)
+                self.assertEqual(span[:], expected if expected else [NULL] * 4)
+                query = fields("trim-span", 1, before, now, prompt, keep, 8)
+                if expected is None:
+                    # Without a call only the zero visit count is observable.
+                    skip, count = map(int, predict(PLASM, [query])[0].split())
+                    self.assertEqual(count, 0)
+                    if not keep or now <= before:
+                        self.assertEqual(skip, 0)
+                else:
+                    cases.append((query, fields(*span[:2])))
+                for i in range(now):
+                    pid = U32.from_buffer(memory, 64 * i + 16).value
+                    self.assertEqual(pid, NULL if i in expired else i, i)
+                    refs = ct.c_uint16.from_buffer(arenas[1], 160 + i * 2).value
+                    self.assertEqual(refs, 1 if i in expired else 2, i)
         compare(PLASM, cases)
 
     def test_cursor_eviction(self):

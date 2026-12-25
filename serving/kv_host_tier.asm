@@ -261,7 +261,9 @@ ht_slot_insert:
 ; Clobbers: rax, rcx, rdx, r8, r9, r10, r11
 ; ----------------------------------------------------------------------------
 ht_slot_delete:
+    sub     rsp, 8
     call    ht_slot_find
+    add     rsp, 8
     cmp     eax, -1
     je      .ret
     mov     r8,  [rdi + HostTier.tbl]
@@ -494,7 +496,9 @@ host_tier_init:
 ; i32 host_tier_find(HostTier *ht [rdi], u64 hash [rsi]) -> pid or -1
 ; ----------------------------------------------------------------------------
 host_tier_find:
+    sub     rsp, 8
     call    ht_slot_find
+    add     rsp, 8
     cmp     eax, -1
     je      .ret
     mov     rcx, rax

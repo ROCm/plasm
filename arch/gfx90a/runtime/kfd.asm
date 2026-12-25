@@ -1196,9 +1196,8 @@ kfd_enqueue:
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
-    mov edi,5
-    mov eax,SYS_exit
-    syscall
+    add rsp,8
+    jmp kfd_lost_dispatch
 
 ; ----------------------------------------------------------------------------
 ; kfd_prof_mark(rdi = value): records {current dispatch index, value} (up to

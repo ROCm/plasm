@@ -10,7 +10,7 @@ the remaining device and recovery requirements.
 
 ## Source and build checks
 
-The source tree before adding this record was `3c1f859914c0871d482829f712d39e22ed82bff6`.
+The source tree before adding this record was `6d7363f3d14486861d27276f880cb63a6dbe4de7`.
 The following command includes the mode, object type, object ID and path
 for every tracked file except this record itself. Use a clean checkout of
 the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
@@ -19,11 +19,11 @@ makes this a historical record.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# 4532917607dfce8235ce02f94bd9d3698c7b6ce00685d9b1807d084dbebd0039  -
+# ae0199304a40aefbd06e68e11ef02e9ad5e3a7360207a1b8add7e792a25ead88  -
 ```
 
-On separate clean exports, `make check-formal` checked 2,422 declarations,
-130 public signatures, 624 dependencies of the statements, 101 comparison
+On separate clean exports, `make check-formal` checked 2,425 declarations,
+130 public signatures, 624 dependencies of the statements, 110 comparison
 tests and six audit tests. `make test-cpu` passed the available cases,
 including 37 Linux and 19 firmware device-model scenarios. Optional Python
 dependencies limited the client and tokenizer comparisons in that run.
@@ -48,8 +48,8 @@ directories for gfx1201 and gfx1250 also build `kfd_mgpu_smoke`.
 The manifest names correspond to files under each test's `build/`
 directory. The `smoke` rows use `kfd_smoke` except on gfx1100 and
 gfx1151, where they use `p1_smoke`. The `mgpu` rows use `kfd_mgpu_smoke`.
-The `hotswap` and `managed_copy` rows use `kfd_hotswap_test` and
-`managed_copy` respectively.
+The `hotswap` row uses `kfd_hotswap_test`. The two managed copy
+programs use their file names.
 
 ```sh
 for a in 90a 942 950 1030 1201 1250
@@ -62,25 +62,33 @@ make -C arch/gfx1201/tests/hotswap all verify managed-copy
 ```
 
 ```text
-a33897fbb9e150aec76fae232d40ae78888bdb4aaad59aa7d4f540b156282616  hotswap
-e338732b205b08242fb040347edefd1f4925a7821078b084daa9471e2009f767  managed_copy
+ed45512955e5af947efedff7b0d60dfe8fb7afce05a36602c14e2125e33843fe  hotswap
+be040bb1a0f989bf85b1ce8cbee80eb0508fd5512a85347cc58b74052b46011a  managed_copy
+b31f29594b9613476796bc395323f2fac16647f964f8fae780da9c7e66010265  managed_copy_vram
 bdbd2d9a55918ef6b450798cbf6e2bb4961c508f2ee5c33fbfe30262299c9420  mgpu1201
-ca461c788ee189f95e06c3c7c6f9d703b633e5228665eea373e5a273c679aada  mgpu1250
+f33951745ae2932d5d7d8db38b9502f01820f41fd752b54673eccc4c2c4b3d51  mgpu1250
 bf339d0e34c27e1bdf93b1222539ab79481cd344fb17e29f3f67313fd0e5f14f  smoke1030
 82e01b166b0b3fb734ceac19f5e61e2e8ac7415d00c16cb598966adaf5888820  smoke1100
 afee38b5749d94612aeb45c9bb975e4ada1ab347f5fdcfe091ec868c6d8f926d  smoke1151
 d36141b3a093b161aacf7771c54149f0f60ceef94db4946844f66290be95f334  smoke1201
 eafa4235ef388cae43a509c50b89a0f0a447d5b23ab86bf7f2a0feeba28a222e  smoke1250
-41a5736366538a5490fa6d9bcf02e443787393fadc05f33acec6abd08b9efd0a  smoke90a
-9a47894fbf226a521f17f60a0eb3e1844b6e8a6eea73ff5d9eadda091cbfed43  smoke942
+e99854e012d6e752639912a7fecc00ccad87526e61cecee77ab327035cfc0355  smoke90a
+bc1fe7676ea3a96821ef9c6aa9ffdf11d2d21b3a6321d75338d72c0811f1bdc7  smoke942
 fb89a75177335024ae58bdfdc732a1e0c3dc483c9ef5f22cd5e1bf5f499b9172  smoke950
 ```
 
 ## What ran
 
-For the Linux observations the programs were first built from tree
-`46ee6cc2ff6841689387fabac8f5d9b998149602`. All twelve rebuilt
-programs from the recorded source have identical SHA-256 digests.
+The three gfx1201 replacement and managed programs and the gfx90a
+and gfx942 smoke programs ran on Linux from the source tree identified
+above. The CDNA reruns use the updated process exit paths. They check
+successful work on the device. A separate host test checks failure from
+a worker thread. Other smoke and P1 observations use binaries from tree
+`46ee6cc2ff6841689387fabac8f5d9b998149602`. The programs used on
+those devices have identical SHA-256 digests in this rebuild. The
+gfx1250 multi-device program changed when the barrier status was
+corrected. Neither gfx1250 program has been tested on hardware.
+
 Each Linux run used a dedicated GPU allocation. The harness checked
 file digests, KFD target, device count and PCI ID before executing the
 programs. One allocation returned a different SKU and stopped at the PCI
@@ -88,8 +96,9 @@ check. Requests without an allocation contributed no observations.
 
 | Target and device | Observed result |
 | --- | --- |
-| gfx1201, Radeon AI PRO R9700, PCI `0x7551` | 256 lanes, 277 GTT checks with zero failures and both managed golden copies. Small BAR prevented the CPU-visible VRAM placement. |
-| gfx1201, Radeon RX 9070 XT, PCI `0x7550` | 256 lanes, 277 checks each for GTT and CPU-visible VRAM with zero failures and both managed golden copies. |
+| gfx1201, Radeon AI PRO R9700, PCI `0x7551`, small BAR | 256 lanes, 277 GTT checks with zero failures and both managed golden copies with GTT code. No VRAM run. |
+| gfx1201, Radeon AI PRO R9700, PCI `0x7551`, large BAR | 256 lanes, 277 checks each in GTT and VRAM with zero failures. Both managed golden copies passed in each code placement. |
+| gfx1201, Radeon RX 9070 XT, PCI `0x7550` | 256 lanes, 277 checks each for GTT and CPU-visible VRAM with zero failures and both managed golden copies with GTT code. |
 | gfx1201, two, three and four R9700s | Multi-device smoke passed on each allocation. Only single-device replacement was exercised. |
 | gfx1100, Radeon RX 7900 XTX and gfx1151, Radeon 8050S | P1 queue, 256 words, 20,000 dependent dispatches and GPU read-modify-write at 4 GiB minus 8 KiB. |
 | gfx1030, Radeon PRO V620 | 256 of 256 lanes. |
@@ -99,7 +108,10 @@ check. Requests without an allocation contributed no observations.
 The gfx1201 hot-swap fixture ran with `200 ro`. It checked replacement,
 rejection and rollback using test kernels. The separate managed path
 executed the resident golden copy for 73,728 and 1,028 words. It checked
-all output words and preserved source and guard regions. Neither test
+all output words and preserved source and guard regions. The large-BAR
+R9700 reported 32,061,259,776 of 32,061,259,776 VRAM bytes CPU-visible
+and a mapped HDP flush page. The managed clients use read-only code in
+GTT or CPU-visible VRAM. Their data buffers stay in GTT. Neither test
 demonstrates authorized production promotion or recovery after device loss.
 
 A separate MI350X experiment used the gfx950 assembly `ktest` runner.

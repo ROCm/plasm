@@ -382,6 +382,7 @@ map_error: resd 1
                 f"PROBE_CACHE={cached}",
                 *(["PROBE_MGPU"] if target == "gfx1250" else []),
                 *(["PROBE_STALL"] if stall else []),
+                *(["PROBE_DROP"] if stall and target == "gfx1250" and mode is None else []),
                 *([f"PROBE_{mode}"] if mode else []),
                 *(["PROBE_SYNC"] if mode == "READ_AHEAD" else []),
                 *(["PROBE_IB"] if mode == "CARRY" else []),
@@ -393,7 +394,14 @@ map_error: resd 1
         except subprocess.CalledProcessError as exc:
             if mode in ("FATAL", "ABORT") and exc.returncode == 5:
                 return None
-            field = {1: "producer", 2: "packet", 3: "published position", 4: "doorbell", 6: "spin bound"}
+            field = {
+                1: "producer",
+                2: "packet",
+                3: "published position",
+                4: "doorbell",
+                6: "spin bound",
+                7: "dropped packet carry",
+            }
             if not stall or exc.returncode not in field:
                 raise
             self.fail(f"{target} AQL pause hook, unexpected {field[exc.returncode]}")
@@ -418,8 +426,59 @@ map_error: resd 1
             ],
         )
         raw = subprocess.check_output([self.link_probe(obj)], cwd=self.folder, timeout=5)
-        state = struct.unpack("<6QIIIi", raw[256:])
+        state = struct.unpack("<6QIIIi", raw[256:320])
+        size = 337 if any(arg.startswith("BARRIER=") for arg in extra) else 320
+        self.assertEqual(len(raw), 336 if "STAMP" in extra else size)
         return raw, state
+
+    def test_aql_barrier(self):
+        for entry in ("m_barrier_pkt", "kfd_mgpu_signal", "kfd_mgpu_signal_nobar", "kfd_mgpu_wait_sig"):
+            self.check_aql_emitter(entry)
+
+    def test_aql_stamp(self):
+        self.check_aql_emitter("mgpu_stamp_emit")
+
+    def check_aql_emitter(self, entry):
+        stamp = entry == "mgpu_stamp_emit"
+        cases = []
+        for read, cached, options in (
+            (17, 17, ()),
+            (17, 0, ()),
+            (16, 0, ("PROGRESS",)),
+            (16, 0, ()),
+            (4097, 0, ()),
+            (17, 4097, ()),
+            (17, 17, ("STICKY",)),
+        ):
+            with self.subTest(entry=entry, read=read, cached=cached, options=options):
+                extra = ("STAMP" if stamp else f"BARRIER={entry}", f"CACHED={cached}", *options)
+                raw, state = self.recorded_aql(0, 0, 2, 0, read, extra)
+                refused = read > 4096 or cached > 4096 or "STICKY" in options or (read == 16 and not options)
+                expected = bytearray(b"\xcc" * 256)
+                if stamp:
+                    used, lost, value = struct.unpack("<IIQ", raw[320:])
+                    self.assertEqual((used, lost, value), (0, 1, 0) if refused else (1, 0, 0))
+                    if not refused:
+                        struct.pack_into(
+                            "<6H5I4Q", expected, 0, 0x102, 1, 32, 1, 1, 0, 32, 1, 1, 0, 0, 0x4000, 0x5000, 0, 0
+                        )
+                else:
+                    lost, signal, done = struct.unpack("<BQQ", raw[320:])
+                    self.assertEqual(lost, int(refused), "barrier return carry")
+                    if not refused:
+                        header = 0x0003 if entry == "kfd_mgpu_signal_nobar" else 0x0B03
+                        dep = signal if entry in ("m_barrier_pkt", "kfd_mgpu_wait_sig") else 0
+                        completion = done if entry == "m_barrier_pkt" else (0 if dep else signal)
+                        struct.pack_into("<QQ40xQ", expected, 0, header, dep, completion)
+                self.assertEqual(state[-2:], (1, -1) if refused else (0, 0))
+                published = 4096 if read == 16 else 4095  # on stall both queues kick
+                self.assertEqual(state[:4], (published, published, published - 1, published - 1))
+                self.assertEqual(state[4:8], (4096 if refused else 4097, 4096, 0, 0))
+                self.assertEqual(raw[:256], expected)
+                if "STICKY" not in options:
+                    observed = 17 if "PROGRESS" in options else max(read, cached)
+                    cases.append((fields("aql-room", 4096, 16, 4096, observed), "refused" if lost else "ok"))
+        compare(PLASM, cases)
 
     def test_aql_split(self):
         cases = []
@@ -607,6 +666,67 @@ map_error: resd 1
         self.assertTrue(cases)
         compare(PLASM, cases)
 
+    def test_gfx1250_smoke_lds(self):
+        # Keep the only direct Linux PM4 client independent of the disputed
+        # unit. Observe the actual dispatch arguments in both smoke builds.
+        arch = ROOT / "arch/gfx1250"
+        smoke = arch / "tests/smoke"
+        callers = set()
+        for path in arch.rglob("*"):
+            if (
+                path.suffix in (".asm", ".inc", ".c", ".h")
+                and arch / "runtime" not in path.parents
+                and "build" not in path.relative_to(arch).parts
+                and re.search(r"\bkfd_(dispatch|enqueue)\b", path.read_text())
+            ):
+                callers.add(path)
+        self.assertEqual(callers, {smoke / "kfd_smoke.asm"})
+        stub = self.folder / "backend.asm"
+        stub.write_text("""
+bits 64
+default rel
+section .bss
+arena: resb 0x40000
+section .text
+global kfd_print_str, kfd_print_hex64, kfd_init, kfd_alloc, kfd_dispatch, kfd_fini
+kfd_print_str:
+kfd_init:
+    xor eax,eax
+    ret
+kfd_alloc:
+    lea rax,[arena]
+    ret
+kfd_dispatch:
+    lea rax,[arena]
+    cmp rdi,rax
+    jne kfd_fini
+    cmp dword [rdi],0
+    jne kfd_fini
+    test r8d,r8d
+    jnz kfd_fini
+    cmp edx,256
+    jne kfd_fini
+    cmp ecx,256
+    jne kfd_fini
+    xor edi,edi
+    mov eax,60
+    syscall
+kfd_print_hex64:
+kfd_fini:
+    ud2
+""")
+        backend = assemble(self.folder, stub)
+        build = self.folder / "build"
+        build.mkdir()
+        for defines in [(), ("GFX1250_STRICT=1",)]:
+            with self.subTest(defines=defines):
+                image = assemble(build, smoke / "k_smoke.asm", includes=("toolchain/isa",), defines=defines, flat=True)
+                self.assertEqual(struct.unpack_from("<I", image.read_bytes())[0], 0)
+                obj = assemble(self.folder, smoke / "kfd_smoke.asm", includes=(arch / "runtime",))
+                exe = self.folder / "smoke"
+                subprocess.run(["ld", "-z", "noexecstack", "-o", exe, obj, backend], check=True)
+                subprocess.run([exe], check=True, timeout=5)
+
     def test_pm4_start(self):
         cases = []
         for target in kbundle.TARGETS.values():
@@ -774,6 +894,12 @@ map_error: resd 1
                         self.assertEqual(struct.unpack("<Q120xQ", shared.read(136)), (fence_end, fence_end))
 
     def test_pm4_cache(self):
+        self.pm4_cache(initialize=False)
+
+    def test_pm4_initialization(self):
+        self.pm4_cache(initialize=True)
+
+    def pm4_cache(self, *, initialize):
         cases = []
         for target in kbundle.TARGETS.values():
             if kbundle.PM4 not in target.queue_kinds():
@@ -785,7 +911,19 @@ map_error: resd 1
                 flags = ["KFD_RING_SIZE=4096", f"PROBE_HIT={target.lds_max}", f"PROBE_STATIC={fixed}"]
                 if target.name == "gfx1201":
                     flags.append("PROBE_PGM")
-                obj = assemble(self.folder, PM4, includes=[f"arch/{target.name}/runtime"], defines=flags)
+                runtime = ROOT / "arch" / target.name / "runtime"
+                if initialize:
+                    # Expose the instructions between allocation and queue
+                    # creation, leaving the reset writes unchanged.
+                    source = (runtime / "kfd.asm").read_text()
+                    start = "    ; Zero ring, ptrs, and completion fence page; reset PM4 queue state"
+                    end = "    ; 10. Create Direct PM4 compute queue"
+                    self.assertEqual((source.count(start), source.count(end)), (1, 1))
+                    self.assertLess(source.index(start), source.index(end))
+                    source = source.replace(start, "..@probe_queue_init:").replace(end, "    ret\n" + end)
+                    (self.folder / "kfd.asm").write_text(source)
+                    flags.append("PROBE_INIT")
+                obj = assemble(self.folder, PM4, includes=[runtime], defines=flags)
                 raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
                 words = struct.unpack(f"<{len(raw) // 4}I", raw)
                 [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
@@ -883,6 +1021,29 @@ map_error: resd 1
                 )
         compare(PLASM, cases)
 
+    def test_pm4_multi_wait(self):
+        runtime = Path("arch/gfx1201/runtime")
+        core = assemble(self.folder, runtime / "kfd.asm", includes=[runtime])
+        obj = assemble(self.folder, Path("tests/verification/pm4_mgpu.asm"), includes=[runtime])
+        exe = self.link_probe(obj, core)
+        cap = 131072
+        cases = []
+        for tail in (1, 63, 64):
+            write = 2 * cap - tail
+            read = write - (cap - 127)
+            for progress in (0, 1):
+                with self.subTest(tail=tail, progress=progress):
+                    data = struct.pack("<4Q", 4 + progress, write, read, 0)
+                    raw = subprocess.check_output([exe], input=data, timeout=5)
+                    message = b"" if progress else b"kfd_mgpu gpu=0 node=0 failed: ring timeout\n"
+                    self.assertEqual(raw[:-16], message)
+                    start, limit = struct.unpack("<QQ", raw[-16:])
+                    self.assertEqual(limit, write if progress else 0)
+                    keep = 63 - (tail if tail < 64 else 0)
+                    query = fields("pm4-start", cap, read + progress, write, 64, keep)
+                    cases.append((query, "refused" if start == 2**64 - 1 else str(start)))
+        compare(PLASM, cases)
+
     def test_pm4_packets(self):
         cases = []
         for target in kbundle.TARGETS.values():
@@ -928,6 +1089,9 @@ map_error: resd 1
                 2**32 - 1,
             ]:
                 for fixed in (False, True):
+                    # Seed the entire LDS field on static requests. Its old
+                    # bits must be replaced, leaving unrelated bits alone.
+                    rsrc2 = 0x84 | ((0x1FF << 15) if fixed else 0)
                     grid = 18432
                     obj = assemble(
                         self.folder,
@@ -937,10 +1101,11 @@ map_error: resd 1
                             f"PROBE_GRID={grid}",
                             f"PROBE_LDS={0 if fixed else lds}",
                             f"PROBE_FIXED={lds if fixed else 0}",
+                            f"PROBE_RSRC2={rsrc2}",
                         ],
                     )
                     raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
-                    query = fields("lds", target.name, "pm4", 132, lds)
+                    query = fields("lds", target.name, "pm4", rsrc2, lds)
                     if lds > target.lds_max:
                         self.assertEqual(raw, b"")
                         cases.append((query, "refused"))
@@ -950,7 +1115,7 @@ map_error: resd 1
                     self.assertEqual(words[-3:], (1, 1, 0x8005))
                     cases.append((fields("pm4-grid", target.name, grid, 256), str(words[-4])))
                     [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
-                    self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 132, lds))
+                    self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, rsrc2, lds))
                     cases.append((query, str(r2)))
             obj = assemble(self.folder, PM4, includes=runtime, defines=["KFD_RING_SIZE=4096", "PROBE_RECLAIM"])
             raw = subprocess.check_output([self.link_probe(obj)], timeout=5)

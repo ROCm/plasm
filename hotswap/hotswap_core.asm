@@ -210,6 +210,7 @@ hs_crc_update:
 HS_FN hs_image_crc
     push r12
     push r13
+    sub rsp,8
     mov r12,rdi
     mov r13,rsi
     mov eax,0xFFFFFFFF
@@ -221,6 +222,7 @@ HS_FN hs_image_crc
     lea rsi,[r13-KB_CODE_OFF]
     call hs_crc_update          ; the code
     not eax
+    add rsp,8
     pop r13
     pop r12
     ret
@@ -473,7 +475,9 @@ hs_crc_line:
 .update:
     mov esi,ecx
     mov eax,[rbp+HS_SHA_CRC]
+    sub rsp,8
     call hs_crc_update
+    add rsp,8
     mov [rbp+HS_SHA_CRC],eax
     ret
 
@@ -1277,7 +1281,9 @@ HS_FN hs_init
     mov ecx,HSX_BYTES / 8
     xor eax,eax
     rep stosq
+    sub rsp,8
     call hs_cpu_features
+    add rsp,8
     mov [rbx+HSX_CPU],eax
     test eax,HS_CPU_SSE42               ; the image checksum and the read-back use crc32 and movntdqa
     mov rax,HS_E_CPU

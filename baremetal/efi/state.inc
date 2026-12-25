@@ -82,11 +82,19 @@ absolute _file_end
 _bss_start:
 %ifdef HAVE_CPU_DRAFTER
 df_cpu_bm_state:    resq 1
+%if (df_cpu_bm_state - _file_end) != 0 || ($ - df_cpu_bm_state) != 8
+%error "CPU drafter g_st must occupy the first eight bytes of BSS"
+%endif
 alignb 64
 %endif
 
 ; UEFI handles & boot services state
 image_handle:       resq 1
+%ifdef HAVE_CPU_DRAFTER
+%if image_handle - df_cpu_bm_state < 8
+%error "UEFI handles must follow the CPU drafter state"
+%endif
+%endif
 system_table:       resq 1
 boot_services:      resq 1
 loaded_image:       resq 1

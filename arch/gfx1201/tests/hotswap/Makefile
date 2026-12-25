@@ -121,9 +121,10 @@ clean:
 
 # Build without running. Execution requires a gfx1201 device with KFD.
 .PHONY: managed-copy
-managed-copy: $(BUILD)/managed_copy
+managed-copy: $(BUILD)/managed_copy $(BUILD)/managed_copy_vram
 	$(KBUNDLE) check --target gfx1201 $(BACKEND) --receipt $(BUILD)/copy.rcpt $(BUILD)/copy.kbn
-	READELF="$(READELF)" python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $<
+	READELF="$(READELF)" python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/managed_copy
+	READELF="$(READELF)" python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/managed_copy_vram
 
 $(BUILD)/copy.bin: ../../engines/qwen4/kernels/k_copy_f32.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	$(NASM) -f bin -I$(ROOT)/toolchain/isa/ $< -o $@
@@ -135,8 +136,9 @@ $(BUILD)/copy.kbn $(BUILD)/copy.rcpt &: $(BUILD)/copy.bin $(ROOT)/toolchain/veri
 $(BUILD)/supervisor.o: $(ROOT)/hotswap/supervisor.asm $(ROOT)/hotswap/hotswap_core.asm $(ROOT)/hotswap/managed.asm $(ROOT)/hotswap/managed.inc $(HOST_INC) | $(BUILD)
 	$(NASM) $(NASM_INC) $(NASM_FLAGS) -w-unknown-warning $< -o $@
 
-$(BUILD)/managed_copy.o: managed_copy.asm $(ROOT)/hotswap/managed.inc $(HOST_INC) $(BUILD)/copy.kbn $(BUILD)/copy.rcpt
-	$(NASM) $(NASM_INC) $(NASM_FLAGS) -w-unknown-warning $< -o $@
+$(BUILD)/managed_copy.o $(BUILD)/managed_copy_vram.o: managed_copy.asm $(ROOT)/hotswap/managed.inc $(HOST_INC) $(BUILD)/copy.kbn $(BUILD)/copy.rcpt
+	$(NASM) $(NASM_INC) $(NASM_FLAGS) -w-unknown-warning $(if $(filter managed_copy_vram.o,$(@F)),-DTEST_VRAM_CODE) \
+		'-DCOPY_BUNDLE="$(BUILD)/copy.kbn"' '-DCOPY_RECEIPT="$(BUILD)/copy.rcpt"' $< -o $@
 
 # Resolve KFD references inside the supervisor, then hide all but the
 # bootstrap and managed API before linking a client. No raw writer,
@@ -147,5 +149,5 @@ $(BUILD)/managed_backend.o: $(BUILD)/supervisor.o $(BUILD)/kfd.o $(BUILD)/kfd_ho
 	$(OBJCOPY) $(addprefix --keep-global-symbol=,$(MANAGED_API)) $@.partial $@
 	rm -f $@.partial
 
-$(BUILD)/managed_copy: $(BUILD)/managed_copy.o $(BUILD)/managed_backend.o
+$(BUILD)/managed_copy $(BUILD)/managed_copy_vram: %: %.o $(BUILD)/managed_backend.o
 	$(LD) -static -nostdlib -z noexecstack -o $@ $^

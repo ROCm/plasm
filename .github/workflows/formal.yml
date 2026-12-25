@@ -17,7 +17,7 @@ concurrency:
 jobs:
   proofs-and-replay:
     runs-on: ubuntu-24.04
-    container: ubuntu:26.04
+    container: ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c # 26.04 amd64
     timeout-minutes: 20
     env:
       DEBIAN_FRONTEND: noninteractive
@@ -45,7 +45,7 @@ jobs:
 
   assembly-verification:
     runs-on: ubuntu-24.04
-    container: ubuntu:26.04
+    container: ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c # 26.04 amd64
     timeout-minutes: 30
     env:
       DEBIAN_FRONTEND: noninteractive

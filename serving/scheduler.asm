@@ -189,7 +189,7 @@ sched_release_slot_pages:
 
     xor     ecx, ecx                        ; p = 0
 .rel_loop:
-    push    rcx
+    mov     [rsp], rcx                      ; save p in the aligned frame
     mov     esi, [r14 + rcx*4]
     cmp     esi, RADIX_NULL
     je      .rel_swa
@@ -211,7 +211,7 @@ sched_release_slot_pages:
     call    kv_pool_release
 
 .rel_next:
-    pop     rcx
+    mov     rcx, [rsp]
     inc     ecx
     cmp     ecx, ebx
     jb      .rel_loop
@@ -1730,6 +1730,7 @@ sched_step_complete:
     ; Stack locals:
     ; [rsp + 0x00] = bt_full_row (u64)
     ; [rsp + 0x08] = bt_swa_row (u64)
+    ; [rsp + 0x10] = rollback page index
 
     mov     r12, rdi                        ; s
     mov     r13d, esi                       ; slot
@@ -1888,9 +1889,9 @@ sched_step_complete:
     je      .rb_swa
     mov     dword [rax + rcx*4], RADIX_NULL
     mov     rdi, [r12 + Scheduler.full_pool]
-    push    rcx
+    mov     [rsp + 0x10], rcx
     call    kv_pool_release
-    pop     rcx
+    mov     rcx, [rsp + 0x10]
 
 .rb_swa:
     mov     rax, [rsp + 0x08]

@@ -1,11 +1,26 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 
+; Exercise the real wait loop without a 15-second delay. The test changes
+; only the deadline or the consumer position once the prefix is published.
+%imacro pause 0
+    pause
+    inc dword [pauses]
+    cmp qword [input],5
+    jne %%expire
+    inc dword [storage+RPTR_OFFSET]
+    jmp %%done
+%%expire:
+    xor r9d,r9d
+%%done:
+%endmacro
 %include "kfd_mgpu.asm"
 
 section .bss
 storage: resb PTRS_OFFSET+4096
 input:   resq 4
+bell:    resq 1
+pauses:  resd 1
 alignb 4096
 desc:    resb 4096
 
@@ -129,6 +144,8 @@ _start:
     mov eax,[input+16]
     and eax,RING_MASK
     mov [storage+RPTR_OFFSET],eax
+    cmp qword [input],4
+    jae .wait
     ; Inspect a full ring without waiting on real time or using a doorbell.
     call refresh_limit
     jc .full
@@ -139,6 +156,45 @@ _start:
 .full:
     mov r10,-1
     jmp .result
+.wait:
+    lea rax,[bell]
+    mov [rbp+GpuCtx.doorbell],rax
+    call reserve_ring
+    setc byte [input+24]
+    mov rax,[input+8]
+    cmp [rbp+GpuCtx.wptr],rax
+    jne .bad
+    cmp [rbp+GpuCtx.published],rax
+    jne .bad
+    cmp [storage+WPTR_OFFSET],rax
+    jne .bad
+    cmp [bell],rax
+    jne .bad
+    cmp qword [input],5
+    je .progress
+    cmp dword [pauses],4096
+    jne .bad
+    cmp byte [input+24],1
+    jne .bad
+    cmp dword [rbp+GpuCtx.failed],1
+    jne .bad
+    ; Even a full drain after expiry must not re-enable the queue.
+    mov [storage+RPTR_OFFSET],eax
+    call reserve_ring
+    jnc .bad
+    lea rdi,[storage]
+    mov ecx,RING_DWORDS
+    xor eax,eax
+    repe scasd
+    jne .bad
+    jmp .full
+.progress:
+    cmp dword [pauses],1
+    jne .bad
+    cmp byte [input+24],0
+    jne .bad
+    cmp dword [rbp+GpuCtx.failed],0
+    jne .bad
 .granted:
     mov rdx,[input+8]
     mov eax,edx

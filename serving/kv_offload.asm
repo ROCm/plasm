@@ -1090,7 +1090,9 @@ kv_offload_restore_begin:
 ; u32 kv_offload_restore_state(eng [rdi], u32 rid [esi])
 ; ----------------------------------------------------------------------------
 kv_offload_restore_state:
+    sub     rsp, 8
     call    ofl_rid_rec
+    add     rsp, 8
     test    rax, rax
     jz      .free
     mov     eax, [rax + RestoreRec.state]
@@ -1171,7 +1173,9 @@ kv_offload_restore_finish:
 ; void kv_offload_restore_cancel(eng [rdi], u32 rid [esi])
 ; ----------------------------------------------------------------------------
 kv_offload_restore_cancel:
+    sub     rsp, 8
     call    ofl_rid_rec                     ; esi = slot
+    add     rsp, 8
     test    rax, rax
     jz      .ret
     mov     ecx, [rax + RestoreRec.state]

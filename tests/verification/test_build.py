@@ -278,6 +278,11 @@ set -eu
 out=${2#.text=}
 case "$FAULT" in
     first) printf x | dd of="$out" conv=notrunc status=none ;;
+    pair)
+        if [ ! -f "$LLVM/seen" ]; then
+            touch "$LLVM/seen"
+            printf x | dd of="$out" conv=notrunc status=none
+        fi ;;
     last) printf x | dd of="$out" bs=1 seek=3 conv=notrunc status=none ;;
     short) truncate -s 3 "$out" ;;
     long) printf x >> "$out" ;;
@@ -289,14 +294,20 @@ esac
             ("good", None, 4),
             ("empty", None, 0),
             ("first", 0, 4),
+            ("pair", 0, 4),
             ("last", 3, 4),
             ("short", 3, 3),
             ("long", 4, 5),
         ):
             with self.subTest(fault=fault):
                 binary.write_bytes(bytes(256) + (b"" if fault == "empty" else bytes.fromhex("000081bf")))
+                inputs = [binary]
+                if fault == "pair":
+                    good = self.folder / "second.bin"
+                    good.write_bytes(binary.read_bytes())
+                    inputs.append(good)
                 run = subprocess.run(
-                    [sys.executable, "-B", script, binary],
+                    [sys.executable, "-B", script, *inputs],
                     env={
                         **os.environ,
                         "LLVM": str(self.folder),
@@ -315,6 +326,9 @@ esac
                     self.assertIn("invalid or incomplete gfx950 listing", run.stderr)
                 else:
                     self.assertIn(f"mismatch at byte {offset}, original 4 bytes, assembled {size}", run.stdout)
+                    if fault == "pair":
+                        self.assertIn("input.bin: mismatch", run.stdout)
+                        self.assertIn("second.bin: reassembled 1 instructions, 4 bytes match", run.stdout)
 
     def test_host_elf(self):
         def obj(name, body):
@@ -355,19 +369,41 @@ esac
                 reader.write_text(f"#!/bin/sh\necho 'known T 0 1'\necho '{row}'\n")
                 inspect("malformed symbol table", "--deny", "io_", imported, nm=reader)
 
+        def program_headers(path):
+            raw = bytearray(path.read_bytes())
+            ph = struct.unpack_from("<Q", raw, 32)[0]
+            size, count = struct.unpack_from("<HH", raw, 54)
+            offsets = range(ph, ph + size * count, size)
+            return raw, offsets, {struct.unpack_from("<I", raw, off)[0]: off for off in offsets}
+
         inspect("", "--static", self.exe)
         dynamic = self.folder / "dynamic"
         subprocess.run(["gcc", "-x", "c", "-", "-o", dynamic], input=b"int main(void) {return 0;}\n", check=True)
         inspect("expected a static executable", "--static", dynamic)
 
-        # Alter the program headers without executing the damaged ELF.
-        raw = bytearray(self.exe.read_bytes())
-        ph = struct.unpack_from("<Q", raw, 32)[0]
-        size, count = struct.unpack_from("<HH", raw, 54)
-        headers = {struct.unpack_from("<I", raw, ph + i * size)[0]: ph + i * size for i in range(count)}
+        # The linked executable has both tags. Neutralize each in turn
+        # so that omitting either exclusion is independently detectable.
         damaged = self.folder / "bad"
+        raw, _, headers = program_headers(dynamic)
+        for tag in (2, 3):  # PT_DYNAMIC, PT_INTERP
+            copy = raw.copy()
+            struct.pack_into("<I", copy, headers[tag], 0)
+            damaged.write_bytes(copy)
+            inspect("expected a static executable", "--static", damaged)
+
+        pie = self.folder / "static-pie"
+        subprocess.run(
+            ["ld", "-pie", "--no-dynamic-linker", "-z", "noexecstack", self.folder / "host.o", "-o", pie], check=True
+        )
+        _, _, tags = program_headers(pie)
+        self.assertIn(2, tags)
+        self.assertNotIn(3, tags)
+        inspect("expected a static executable", "--static", pie)
+
+        # Alter the program headers without executing the damaged ELF.
+        raw, offsets, headers = program_headers(self.exe)
         copy = raw.copy()
-        for offset in range(ph, ph + size * count, size):
+        for offset in offsets:
             if struct.unpack_from("<I", raw, offset)[0] == 1:
                 struct.pack_into("<I", copy, offset, 0)
         damaged.write_bytes(copy)
