@@ -19,6 +19,17 @@ extern hs_release, hs_enqueue, hs_sync
 global hsm_init, hsm_step, hsm_faster
 %endif
 
+; The linked images have fixed workloads. Only the separate general
+; controller depends on the engine to decide when a step is complete.
+%ifdef HS_FLAT
+%ifdef HS_MANAGED_BOOT
+%define HM_REQUIRED 2
+%define HM_BOOT_WORDS 5003
+%else
+%define HM_REQUIRED 1
+%endif
+%endif
+
 ; hsm_faster(candidate, incumbent) -> 1 iff a positive measured duration
 ; improves by at least 2%. Compare the full 128-bit products.
 hsm_faster:
@@ -294,6 +305,27 @@ hsm_step:
 .enqueue:
     cmp byte [rbx+HsManager.lost],0
     jne .lost
+%ifdef HS_FLAT
+    cmp byte [rbx+HsManager.submitted],HM_REQUIRED
+    jae .lost
+    cmp qword [r12+HsRequest.slot],0
+    jne .lost
+%ifdef HS_MANAGED_BOOT
+    cmp rax,HM_ENQUEUE
+    jne .lost
+    cmp qword [r12+HsRequest.count],HM_BOOT_WORDS
+    jne .lost
+    cmp qword [r12+HsRequest.lds],0
+    jne .lost
+    mov rdx,[ht_kernarg_gpu]
+    cmp [r12+HsRequest.data],rdx
+    jne .lost
+%else
+    ; Do not let the unchecked generic operation bypass copy admission.
+    cmp rax,HM_COPY
+    jne .lost
+%endif
+%endif
     mov esi,[r14+HSX_NSLOTS]
     cmp [r12+HsRequest.slot],rsi
     jae .lost
@@ -395,7 +427,11 @@ hsm_step:
     call hs_enqueue
     test rax,rax
     jnz .lost
+%ifdef HS_FLAT
+    inc byte [rbx+HsManager.submitted]       ; bounded by HM_REQUIRED
+%else
     mov byte [rbx+HsManager.submitted],1
+%endif
     mov dword [rbx+HsManager.clear],0
     jmp .ok
 .lost:
@@ -415,8 +451,13 @@ hsm_step:
     mov rax,HS_E_BACKEND
     cmp byte [rbx+HsManager.lost],0
     jne .out
+%ifdef HS_FLAT
+    cmp byte [rbx+HsManager.submitted],HM_REQUIRED
+    jne .out
+%else
     cmp byte [rbx+HsManager.submitted],0
     je .out
+%endif
     jmp .ok
 
 .emergency:

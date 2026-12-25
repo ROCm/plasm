@@ -278,11 +278,10 @@ set -eu
 out=${2#.text=}
 case "$FAULT" in
     first) printf x | dd of="$out" conv=notrunc status=none ;;
-    pair)
-        if [ ! -f "$LLVM/seen" ]; then
-            touch "$LLVM/seen"
-            printf x | dd of="$out" conv=notrunc status=none
-        fi ;;
+    pair|reverse)
+        if [ -f "$LLVM/$FAULT" ]; then position=reverse; else position=pair; fi
+        touch "$LLVM/$FAULT"
+        if [ "$position" = "$FAULT" ]; then printf x | dd of="$out" conv=notrunc status=none; fi ;;
     last) printf x | dd of="$out" bs=1 seek=3 conv=notrunc status=none ;;
     short) truncate -s 3 "$out" ;;
     long) printf x >> "$out" ;;
@@ -295,6 +294,7 @@ esac
             ("empty", None, 0),
             ("first", 0, 4),
             ("pair", 0, 4),
+            ("reverse", 0, 4),
             ("last", 3, 4),
             ("short", 3, 3),
             ("long", 4, 5),
@@ -302,10 +302,10 @@ esac
             with self.subTest(fault=fault):
                 binary.write_bytes(bytes(256) + (b"" if fault == "empty" else bytes.fromhex("000081bf")))
                 inputs = [binary]
-                if fault == "pair":
-                    good = self.folder / "second.bin"
-                    good.write_bytes(binary.read_bytes())
-                    inputs.append(good)
+                if fault in ("pair", "reverse"):
+                    second = self.folder / "second.bin"
+                    second.write_bytes(binary.read_bytes())
+                    inputs.append(second)
                 run = subprocess.run(
                     [sys.executable, "-B", script, *inputs],
                     env={
@@ -326,9 +326,10 @@ esac
                     self.assertIn("invalid or incomplete gfx950 listing", run.stderr)
                 else:
                     self.assertIn(f"mismatch at byte {offset}, original 4 bytes, assembled {size}", run.stdout)
-                    if fault == "pair":
-                        self.assertIn("input.bin: mismatch", run.stdout)
-                        self.assertIn("second.bin: reassembled 1 instructions, 4 bytes match", run.stdout)
+                    if fault in ("pair", "reverse"):
+                        bad, good = inputs if fault == "pair" else reversed(inputs)
+                        self.assertIn(f"{bad.name}: mismatch", run.stdout)
+                        self.assertIn(f"{good.name}: reassembled 1 instructions, 4 bytes match", run.stdout)
 
     def test_host_elf(self):
         def obj(name, body):

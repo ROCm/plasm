@@ -9,6 +9,8 @@
 ; for gfx1250-strict, 256 CUs, Wave32 Direct PM4
 ; compute dispatch (KFD_QUEUE_TYPE_COMPUTE = 0).
 ;
+; Direct PM4 requires zero static and requested LDS. Invalid launches
+; return -1 and fail the batch.
 ; Exports (exact ABI preserved):
 ; kfd_init -> rax (0 on success, <0 negative stage code on error)
 ; kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
@@ -838,6 +840,8 @@ kfd_ring_submit:
 ; kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
 ; edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
 ; Direct PM4 compute dispatch into 512 KiB ring with SH register caching.
+; Until the hardware LDS granule is qualified, fixed and requested bytes
+; must both be zero. AQL has its own byte-counted group segment field.
 ; barrier_flag:
 ; 0 = NOBAR (zero flush/acquire)
 ; 1 = BAR (CS_PARTIAL_FLUSH + ACQUIRE_MEM GLV|GLK|LOWER_WB)
@@ -848,7 +852,6 @@ kfd_enqueue:
     push rbx
     push rbp
     push r12
-    sub rsp,16
 
     ; Direct PM4 accepts only complete Wave32 groups. Validate before
     ; padding, profiler writes or changes to the register cache.
@@ -867,12 +870,11 @@ kfd_enqueue:
     cmp rdi,[last_desc_va]
     je .fixed_ready
     mov eax,[rdi]
-    cmp eax,327680
-    ja .invalid
 .fixed_ready:
-    mov [rsp],eax
-    cmp r8d,327680
-    ja .invalid
+    test eax,eax
+    jnz .invalid
+    test r8d,r8d
+    jnz .invalid
     mov eax,edx
     xor edx,edx
     div ecx
@@ -925,8 +927,7 @@ kfd_enqueue:
     cmp r8d,[last_lds_bytes]
     je .same_pgm
 .emit_pgm:
-    mov eax,[rsp]
-    mov [last_fixed_lds],eax
+    mov dword [last_fixed_lds],0
     mov [last_desc_va],rdi
     mov [last_lds_bytes],r8d
 
@@ -941,16 +942,9 @@ kfd_enqueue:
     mov dword [rbx + rbp*4 + 12], eax
     add ebp,4
 
-    ; rsrc2_lds = ([rdi+0x34] & ~(0x1FF << 15)) | (((max(r8d, [rdi+0x00]) + 2047) >> 11) << 15)
-    mov eax,[rsp]               ; validated static group_segment_fixed_size
-    cmp r8d,eax
-    cmova eax,r8d
-    add eax,2047
-    shr eax,11
-    shl eax,15
+    ; Replace any stale LDS field with zero and preserve all other bits.
     mov r11d,[rdi + 0x34]       ; compute_pgm_rsrc2
     and r11d,~(0x1FF << 15)
-    or r11d,eax
     mov eax,[rdi + 0x30]        ; compute_pgm_rsrc1
     mov dword [rbx + rbp*4 +  0], 0xC0027602
     mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC1
@@ -1013,7 +1007,6 @@ kfd_enqueue:
     mov dword [batch_err],1
     mov rax,-1
 .out:
-    add rsp,16
     pop r12
     pop rbp
     pop rbx

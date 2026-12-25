@@ -101,6 +101,7 @@ global _start
 
 ; fail(edi = exit code, rsi = value, rdx = index)
 fail:
+    sub rsp,8                   ; entered by jump from _start, then three pushes
     push rdx
     push rsi
     push rdi
@@ -119,7 +120,7 @@ fail:
     lea rdi,[m_nl]
     call kfd_print_str
     pop rdi
-    add rsp,16
+    ; The exit syscall does not return. Leave the other slots in place.
     mov eax,SYS_exit
     syscall
 

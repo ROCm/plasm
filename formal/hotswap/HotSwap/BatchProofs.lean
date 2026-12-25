@@ -292,4 +292,26 @@ theorem no_packet_after_loss (c : Config) {s : State} {k : Token} (h : Failed k 
   have lost := bad.2 b current
   split <;> simp_all
 
+/-- The two device images require a fixed number of submissions. Between
+    open and close, project each in-token submission onto its operation,
+    resource and backend checks. An excess or failed submission is sticky.
+    This is the additional finish guard, after a successful drain. -/
+def fixedBatch (required sent : Nat) : List Bool → Bool
+  | [] => sent == required
+  | ok :: tail => ok && decide (sent < required) && fixedBatch required (sent + 1) tail
+
+theorem fixed_batch (required sent : Nat) (checks : List Bool) :
+    fixedBatch required sent checks = true ↔
+      sent + checks.length = required ∧ ∀ check ∈ checks, check = true := by
+  induction checks generalizing sent with
+  | nil => simp [fixedBatch]
+  | cons ok tail ih =>
+    simp only [fixedBatch, Bool.and_eq_true, decide_eq_true_eq, ih,
+      List.length_cons, List.forall_mem_cons]
+    constructor
+    · rintro ⟨⟨accepted, _⟩, count, rest⟩
+      exact ⟨by omega, accepted, rest⟩
+    · rintro ⟨count, accepted, rest⟩
+      exact ⟨⟨accepted, by omega⟩, by omega, rest⟩
+
 end HotSwap.Managed

@@ -65,6 +65,9 @@ default rel
 %ifndef MGPU_RING_HEADROOM
 %define MGPU_RING_HEADROOM      16                      ; keep this many slots between wptr and the CP's read index
 %endif
+%if MGPU_RING_HEADROOM < 1 || MGPU_RING_HEADROOM >= MGPU_AQL_RING_PKTS
+%error "AQL headroom must be positive and smaller than the ring"
+%endif
 %define MGPU_RING_SPIN_MAX      (1 << 28)               ; reserve wait bound (pause iterations), then retire the queue
 %ifndef MGPU_SYNC_TIMEOUT_NS
 %define MGPU_SYNC_TIMEOUT_NS    90000000000             ; kfd_mgpu_sync_all wall-clock timeout (90 s: longer than a
@@ -1429,6 +1432,8 @@ kfd_mgpu_alloc_shared:
 ; ecx = grid_x, r8d = block_x, r9d = lds_bytes)
 ; Emits a 64-byte HSA_PACKET_TYPE_KERNEL_DISPATCH (type=2) AQL packet onto
 ; GPU `edi` (or into active IB buffer if ib_rec_mode == 1).
+; These enqueue variants return void. A dropped packet sets g_mgpu_fatal
+; and makes sync fail. In particular, recording does not report status in CF.
 ;
 ; Header fence scopes:
 ; - First dispatch after sync (queued_disps == 0): SYSTEM acquire & release
@@ -1454,9 +1459,16 @@ kfd_mgpu_set_grid_yz:
     ret
 
 kfd_mgpu_set_cluster:
-    and edi,0xFF
-    and esi,0xFF
-    and edx,0xFF
+    ; Do not silently truncate a dimension or install a zero divisor.
+    lea eax,[rdi-1]
+    cmp eax,15
+    ja .invalid
+    lea eax,[rsi-1]
+    cmp eax,15
+    ja .invalid
+    lea eax,[rdx-1]
+    cmp eax,15
+    ja .invalid
     shl esi,8
     shl edx,16
     or edi,esi
@@ -1466,6 +1478,9 @@ kfd_mgpu_set_cluster:
     cmp edi,0x00010101
     setne al
     mov [g_cluster_on],eax
+    ret
+.invalid:
+    mov dword [g_mgpu_fatal],1
     ret
 
 kfd_mgpu_enqueue_sys:
@@ -1504,7 +1519,66 @@ kfd_mgpu_enqueue:
     mov r11d,AQL_HDR_DISP_AGENT
 
 .enq_common:
-    sub rsp,8
+    sub rsp,8                           ; clustered counts x, y and z
+    cmp dword [g_mgpu_fatal],0
+    jne .invalid
+    cmp edi,[g_n_gpus]
+    jae .invalid
+    test rsi,rsi
+    jz .invalid
+    cmp r9d,320 * 1024
+    ja .invalid
+    test ecx,ecx
+    jz .invalid
+    movzx eax,r8w
+    dec eax
+    cmp eax,1023
+    ja .invalid
+    mov eax,r8d
+    shr eax,16
+    cmp eax,1
+    ja .cluster_1d
+    cmp dword [g_grid_y],0
+    je .invalid
+    cmp dword [g_grid_z],0
+    je .invalid
+    cmp dword [g_cluster_on],0
+    jne .cluster_xyz
+.descriptor:
+    ; Host-cached lookup of desc[0..7] = {group_segment_fixed_size, private_segment_fixed_size}
+    mov rax,rsi
+    shr rax,12
+    mov r10,rsi
+    shr r10,22
+    xor rax,r10
+    and eax,1023
+    ; The 512 GiB rank stride disappears in the low 32 bits of this hash.
+    ; Give each rank 1024 entries and keep comparing the full descriptor VA.
+    mov r10d,edi
+    shl r10d,10
+    or eax,r10d
+    shl rax,4
+    lea r10,[g_desc_cache]
+    add r10,rax
+    cmp qword [r10],rsi
+    je .desc_hit
+    mov rax,[rsi]                       ; single 64-bit VRAM read on cold miss
+    mov [r10],rsi
+    mov [r10 + 8],rax
+    jmp .desc_ready
+.desc_hit:
+    mov rax,[r10 + 8]
+.desc_ready:
+    cmp eax,320 * 1024                  ; fixed minimum, including a cache hit
+    ja .invalid
+    cmp r9d,eax
+    cmovb r9d,eax
+    ; Carry the descriptor's private size and the checked total across
+    ; reservation. Do not advance the live or recorded producer on refusal.
+    shr rax,32                          ; private_segment_size
+    shl r9,32                           ; group_segment_size
+    or r9,rax
+
     mov eax,edi
     shl eax,8
     lea rbp,[g_gpus]
@@ -1536,43 +1610,43 @@ kfd_mgpu_enqueue:
     mov eax,[rbp + GpuCtx.ib_dw_count]
     mov r10d,eax
     add r10d,16                 ; 1 AQL packet = 16 dwords (64 bytes)
-    jc .ib_full
+    jc .invalid
     cmp r10d,[rbp + GpuCtx.ib_max_dw]
-    ja .ib_full
+    ja .invalid
     mov rbx,[rbp + GpuCtx.ib_va]
+    test rbx,rbx
+    jz .invalid
     lea rbx,[rbx + rax*4]
     mov [rbp + GpuCtx.ib_dw_count],r10d
 
 .emit_pkt:
-    ; r8d bits 16..23 = cluster size in workgroups (0 / 1: plain dispatch). > 1: 64-byte
-    ; hsa_amd_ext_kernel_dispatch_packet_t (vendor type 0, amd_format 3), grid counted in clusters.
-    ; The caller guarantees grid_x % (block_x * cluster) == 0 and cluster <= 16.
     mov r10d,r8d
     shr r10d,16
     and r8d,0xFFFF
     cmp r10d,1
-    jbe .plain_pkt
-    and r11d,0xFF00                     ; packet type 0 = HSA_PACKET_TYPE_VENDOR_SPECIFIC
-    mov word  [rbx + 0x02],0x0103       ; amd_format = 3 (EXT_KERNEL_DISPATCH), setup = 1 (1D)
-    mov word  [rbx + 0x04],r8w          ; workgroup_size_x
-    mov word  [rbx + 0x06],1
-    mov word  [rbx + 0x08],1
-    mov word  [rbx + 0x0A],0            ; reserved0
-    push rdx
-    push r10                            ; cluster size
-    mov eax,r8d
-    imul eax,r10d                       ; work-items per cluster
-    mov r10d,eax
-    mov eax,ecx
-    xor edx,edx
-    div r10d                            ; eax = clusters
-    mov dword [rbx + 0x0C],eax          ; cluster_count_x
-    pop rax                             ; cluster size
-    pop rdx
-    mov word  [rbx + 0x10],1            ; cluster_count_y
-    mov word  [rbx + 0x12],1            ; cluster_count_z
-    or eax,0x00010100                   ; cluster_size_x | y = 1 | z = 1 | perf_hint = 0
-    mov dword [rbx + 0x14],eax
+    ja .packed_cluster
+    cmp dword [g_cluster_on],0
+    je .plain_pkt
+    mov r10d,[g_cluster_xyz]
+    mov eax,[g_grid_y]
+    or eax,[g_grid_z]
+    cmp eax,1
+    mov eax,0x0103                      ; AmdFormat 3, setup 1D
+    jbe .cluster_header
+    mov eax,0x0303                      ; AmdFormat 3, setup 3D
+    jmp .cluster_header
+.packed_cluster:
+    or r10d,0x00010100                  ; packed x takes precedence over global dimensions
+    mov eax,0x0103
+.cluster_header:
+    and r11d,0xFF00                     ; vendor-specific packet, keep fences and barrier
+    mov [rbx + 0x02],ax
+    mov [rbx + 0x04],r8w
+    mov word [rbx + 0x06],1
+    mov dword [rbx + 0x08],1
+    mov rax,[rsp]
+    mov [rbx + 0x0C],rax                ; validated u32 x, u16 y, u16 z
+    mov [rbx + 0x14],r10d
     jmp .pkt_desc
 .plain_pkt:
     ; Fill 64-byte aql_dispatch_pkt_t at [rbx]; write header LAST!
@@ -1592,36 +1666,7 @@ kfd_mgpu_enqueue:
     cmova eax,r10d                      ; ... or 3 when y or z > 1
     mov word  [rbx + 0x02],ax
 .pkt_desc:
-    ; Host-cached lookup of desc[0..7] = {group_segment_fixed_size, private_segment_fixed_size}
-    mov rax,rsi
-    shr rax,12
-    mov r10,rsi
-    shr r10,22
-    xor rax,r10
-    and eax,1023
-    ; The 512 GiB rank stride disappears in the low 32 bits of this hash.
-    ; Give each rank 1024 entries and keep comparing the full descriptor VA.
-    mov r10d,edi
-    shl r10d,10
-    or eax,r10d
-    shl rax,4
-    lea r10,[g_desc_cache]
-    add r10,rax
-    cmp qword [r10],rsi
-    je .desc_hit
-    mov rax,[rsi]                       ; single 64-bit VRAM read on cold miss
-    mov [r10],rsi
-    mov [r10 + 8],rax
-    jmp .desc_ready
-.desc_hit:
-    mov rax,[r10 + 8]
-.desc_ready:
-    mov r10,rax
-    shr r10,32
-    mov dword [rbx + 0x18],r10d         ; private_segment_size
-    cmp r9d,eax
-    cmova eax,r9d                       ; max(lds_bytes, desc.group_segment_fixed_size)
-    mov dword [rbx + 0x1C],eax          ; group_segment_size
+    mov [rbx + 0x18],r9                ; private and group sizes
     mov qword [rbx + 0x20],rsi          ; kernel_object = desc_va
     mov qword [rbx + 0x28],rdx          ; kernarg_address = kernarg_va
     mov qword [rbx + 0x30],0            ; reserved2 = 0
@@ -1629,9 +1674,6 @@ kfd_mgpu_enqueue:
     cmp dword [g_prof_on],0
     jne .prof_hook
 .prof_back:
-    cmp dword [g_cluster_on],0
-    jne .cluster_pkt
-.store_hdr:
     ; Release-store header LAST (x86-64 TSO guarantees prior stores are visible)
     mov word  [rbx + 0x00],r11w
 
@@ -1644,45 +1686,61 @@ kfd_mgpu_enqueue:
     pop rbp
     pop rbx
     ret
-.ib_full:
+.invalid:
     mov dword [g_mgpu_fatal],1
+    stc
     jmp .enq_done
-
-.cluster_pkt:
-    test r11d,0xFF                      ; already an ext packet (1D cluster from r8d bits 16..23): keep it
-    jz .store_hdr
-    ; Rewrite the packet as hsa_amd_ext_kernel_dispatch_packet_t (hsa_ext_amd.h): header type 0 (vendor
-    ; specific) with the same barrier / fence bits, AmdFormat 3 at +2, setup (dims) at +3, workgroup
-    ; sizes as before, +0x0C u32 cluster_count_x, +0x10 u16 cluster_count_y, +0x12 u16 cluster_count_z,
-    ; +0x14 u8 cluster_size_x/y/z, +0x17 perf hints 0, +0x18.. as the plain packet, +0x30 dependency
-    ; signal (must be 0: drop a recorded profiler tag), +0x38 completion signal.
+.cluster_1d:
+    cmp eax,16
+    ja .invalid
+    movzx r10d,r8w
+    imul r10d,eax
+    mov eax,ecx
     push rdx
+    xor edx,edx
+    div r10d
+    test edx,edx
+    pop rdx
+    jnz .invalid
+    mov [rsp],eax
+    mov dword [rsp+4],0x00010001
+    jmp .descriptor
+.cluster_xyz:
+    ; All three divisors are in 1..16. The x product is at most 16,384.
+    ; Check exact counts before either queue can observe a new packet.
+    push rdx
+    movzx ebx,byte [g_cluster_xyz]
+    movzx r10d,r8w
+    imul r10d,ebx
     mov eax,ecx
     xor edx,edx
-    div r8d                             ; workgroups in x
-    movzx r10d,byte [g_cluster_xyz]
-    xor edx,edx
     div r10d
-    mov dword [rbx + 0x0C],eax          ; clusters in x
+    test edx,edx
+    jnz .bad_count
+    mov [rsp+8],eax
     mov eax,[g_grid_y]
-    movzx r10d,byte [g_cluster_xyz + 1]
+    movzx r10d,byte [g_cluster_xyz+1]
     xor edx,edx
     div r10d
-    mov word  [rbx + 0x10],ax           ; clusters in y
+    test edx,edx
+    jnz .bad_count
+    cmp eax,65535
+    ja .bad_count
+    mov [rsp+12],ax
     mov eax,[g_grid_z]
-    movzx r10d,byte [g_cluster_xyz + 2]
+    movzx r10d,byte [g_cluster_xyz+2]
     xor edx,edx
     div r10d
-    mov word  [rbx + 0x12],ax           ; clusters in z
-    mov eax,[g_cluster_xyz]
-    mov dword [rbx + 0x14],eax          ; cluster sizes, perf_hint = 0
+    test edx,edx
+    jnz .bad_count
+    cmp eax,65535
+    ja .bad_count
+    mov [rsp+14],ax
     pop rdx
-    mov qword [rbx + 0x30],0
-    mov al,[rbx + 0x02]                 ; dims from the plain packet's setup
-    mov byte  [rbx + 0x03],al
-    mov byte  [rbx + 0x02],3            ; HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH
-    and r11d,0xFF00                     ; HSA_PACKET_TYPE_VENDOR_SPECIFIC (0), same fence / barrier bits
-    jmp .store_hdr
+    jmp .descriptor
+.bad_count:
+    pop rdx
+    jmp .invalid
 
 .prof_hook:
     ; Profiling on. IB recording: park the current tag in reserved2 (+0x30) so
@@ -1923,6 +1981,10 @@ kfd_mgpu_enqueue_ib:
 ; enqueues the first `head_pkts` packets per GPU, calls `kfd_mgpu_kick_all`
 ; (early doorbell), and then enqueues the remaining tail packets.
 ; When `head_pkts == 0`, performs a single pass with no early doorbell.
+; One serialized submitter. Each complete recording must fit the usable
+; ring (4080 packets by default). A refusal latches g_mgpu_fatal for sync.
+; A wait may publish prior work. No packet from this replay is copied
+; until all queues have capacity. Device execution remains asynchronous.
 ; ----------------------------------------------------------------------------
 kfd_mgpu_enqueue_ib_all_split:
     push rbx
@@ -1960,6 +2022,8 @@ kfd_mgpu_enqueue_ib_all_split:
     jnz .invalid
     cmp qword [r12 + rbx*8],0
     je .invalid
+    cmp eax,(MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM) * 16
+    ja .invalid
     inc ecx
 .next:
     inc ebx
@@ -1967,6 +2031,32 @@ kfd_mgpu_enqueue_ib_all_split:
     jb .validate
     test ecx,ecx
     jz .split_done
+
+    ; Preview the final slot with the existing bounded wait. Leave wptr
+    ; unchanged so a kick can only expose previously written packets.
+    ; The read index must never exceed the *original* producer. With no
+    ; intervening producer the cached grant covers every packet in both
+    ; passes, so all subsequent per-slot checks take the fast path.
+    xor ebx,ebx
+    lea rbp,[g_gpus]
+.reserve:
+    mov r10d,[r13 + rbx*4]
+    shr r10d,4
+    jz .reserved
+    dec r10
+    add r10,[rbp + GpuCtx.wptr_val]
+    jc .invalid
+    call mgpu_ring_reserve
+    jc .split_done
+    mov rax,[rbp + GpuCtx.rd_cache]
+    cmp rax,[rbp + GpuCtx.wptr_val]
+    ja .invalid
+.reserved:
+    add rbp,GpuCtx_size
+    inc ebx
+    cmp ebx,r14d
+    jb .reserve
+
     test r15d,r15d
     jnz .split_path
 
@@ -2327,8 +2417,17 @@ m_q_swap:
     xor dword [g_cur_q + rax*4],1
     ret
 
+m_bad_queue:
+    mov dword [g_mgpu_fatal],1
+    stc
+    ret
+
 ; kfd_mgpu_select_queue(edi = gpu, esi = 0 | 1): enqueues on GPU edi go to that queue from now on
 kfd_mgpu_select_queue:
+    cmp edi,[g_n_gpus]
+    jae m_bad_queue
+    cmp esi,1
+    ja m_bad_queue
     cmp dword [g_q2_on],0
     je .ret
     push rsi
@@ -2414,6 +2513,8 @@ m_q2_init:
 ; m_barrier_pkt(edi = gpu, rsi = dep signal VA | 0, rdx = completion signal VA | 0) -> CF = 1 on no ring space
 ; AQL BARRIER_AND, barrier bit, agent-scope acquire / release, on the selected queue.
 m_barrier_pkt:
+    cmp edi,[g_n_gpus]
+    jae m_bad_queue
     mov eax,AQL_HDR_BARRIER_AND_AGENT
 .hdr:                                   ; eax = header
     push rbx
@@ -2455,11 +2556,16 @@ m_barrier_pkt:
     pop rbx
     ret
 
-; All three signal and wait entries return CF from m_barrier_pkt. On failure
+; Invalid GPU indices and null signal pointers fail before arming.
+; Signal and wait entries return CF from the barrier helper. On failure
 ; the queue is retired and a signal armed before reservation may stay at 1.
 ; kfd_mgpu_signal(edi = gpu, rsi = amd_signal_t VA): value := 1 now; the CP decrements it to 0 when
 ; every packet enqueued before on the selected queue has completed
 kfd_mgpu_signal:
+    cmp edi,[g_n_gpus]
+    jae m_bad_queue
+    test rsi,rsi
+    jz m_bad_queue
     push rdx
     push rsi
     mov qword [rsi + AMD_SIG_KIND],1
@@ -2477,6 +2583,10 @@ kfd_mgpu_signal:
 ; packet (no barrier bit, no fences): after a barrier dispatch that is once that dispatch has launched, i.e. everything
 ; before it has completed and released.
 kfd_mgpu_signal_nobar:
+    cmp edi,[g_n_gpus]
+    jae m_bad_queue
+    test rsi,rsi
+    jz m_bad_queue
     push rdx
     push rsi
     mov qword [rsi + AMD_SIG_KIND],1
@@ -2494,6 +2604,8 @@ kfd_mgpu_signal_nobar:
 ; kfd_mgpu_wait_sig(edi = gpu, rsi = amd_signal_t VA): later packets on the selected queue start
 ; after that signal reached 0 (and after the packets before on this queue)
 kfd_mgpu_wait_sig:
+    test rsi,rsi
+    jz m_bad_queue
     push rdx
     xor edx,edx
     call m_barrier_pkt

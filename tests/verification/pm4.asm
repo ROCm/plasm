@@ -145,7 +145,7 @@ _start:
     mov esi,0x1234
     mov edx,512
     mov ecx,256
-    mov r8d,1025
+    mov r8d,PROBE_RECLAIM_LDS
     mov r9d,2
     call kfd_enqueue
 %ifdef PROBE_TIMEOUT
@@ -433,6 +433,7 @@ signal: resb 4096
 section .text
 global _start
 _start:
+    mov dword [last_fixed_lds],-1
     mov dword [image],PROBE_STATIC
     lea rdi,[image]
     lea rsi,[output]
@@ -442,27 +443,52 @@ _start:
     call probe_packet
     test eax,eax
     jle .bad
+    mov r13,rax                 ; first packet contains the program on a zero-only target
     xor edx,edx
     call .protect
     xor r8d,r8d
     call .dispatch
     test rax,rax
     jnz .bad
+    cmp dword [last_fixed_lds],PROBE_STATIC
+    jne .bad
+    mov r12,[wptr_val]
+    mov r14d,[queued_disps]
     ; Even on an exact program hit the requested LDS must be bounded.
     mov r8d,PROBE_HIT+1
     call .dispatch
     cmp rax,-1
     jne .bad
+    cmp dword [batch_err],1
+    jne .bad
+    cmp [wptr_val],r12
+    jne .bad
+    cmp [queued_disps],r14d
+    jne .bad
+    cmp dword [last_lds_bytes],0
+    jne .bad
+    cmp dword [last_fixed_lds],PROBE_STATIC
+    jne .bad
+    lea rdi,[output]
+    lea rdi,[rdi+r12*4]
+    mov ecx,64
+    xor eax,eax
+    repe scasd
+    jne .bad
     mov dword [batch_err],0
     mov edx,3
     call .protect
-    mov r12,[wptr_val]
+%if PROBE_HIT = 0
+    xor r12d,r12d
+    mov rdx,r13
+%else
     mov r8d,1                  ; new dynamic LDS still uses the larger static amount
     call .dispatch
     test rax,rax
     jnz .bad
     mov rdx,[wptr_val]
     sub rdx,r12
+%endif
     cmp rdx,64
     ja .bad
     shl edx,2
@@ -489,6 +515,10 @@ _start:
     mov qword [fence_seq],2
     mov dword [batch_err],1
     mov dword [ring_stalled],1
+%ifdef PROBE_PGM
+    mov qword [fence_wptr],-1
+    mov dword [flush_next],-1
+%endif
     call ..@probe_queue_init
     lea rdi,[output]
     mov ecx,3*4096/8
@@ -497,6 +527,11 @@ _start:
     jne .bad
     or rax,[ring_floor]
     or rax,[fence_seq]
+%ifdef PROBE_PGM
+    or rax,[fence_wptr]
+    mov edx,[flush_next]
+    or rax,rdx
+%endif
     or rax,[wptr_val]
     jnz .bad
     mov eax,[batch_err]
@@ -513,7 +548,7 @@ _start:
     cmp dword [last_block_x],0
     jne .bad
     mov dword [image],PROBE_HIT+1
-    mov r8d,1
+    xor r8d,r8d
     call .dispatch
     cmp rax,-1
     jne .bad

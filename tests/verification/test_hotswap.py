@@ -4,6 +4,7 @@
 """CPU-only comparisons with the assembly loader and the two gfx1201 backends."""
 
 import ctypes as ct
+import itertools
 import os
 import random
 import re
@@ -25,7 +26,9 @@ sys.path[:0] = [str(ROOT / p) for p in ("hotswap/tests", "baremetal/tests", KERN
 import hs_sim
 import test_hotswap_bm as bm
 import test_hotswap_core as core
+import x86_call_clobber as x86
 from test_hotswap_core import kbundle as kb
+from x86_stack import check_frames
 
 OBJDUMP = str(LLVM / "llvm-objdump")
 
@@ -231,6 +234,10 @@ class HotSwap(unittest.TestCase):
             ct.c_uint64.from_address(fx.ctx_p + self.lib.L[name]).value = value
             self.assertEqual(self.lib.hsm_init(manager, fx.ctx_p, 1, 2, 3), -2, name)
         fx, manager = self.controller()
+        # Isolate the state check from the other post-seal invariants.
+        ct.c_uint32.from_address(fx.ctx_p + self.lib.L["HSX_STATE"]).value = 1
+        self.assertEqual(self.lib.hsm_init(manager, fx.ctx_p, 1, 2, 3), -2)
+        fx, manager = self.controller()
         gate = ct.c_uint32.from_buffer(manager, 56)
         gate.value = 1
         before = bytes(manager)
@@ -431,7 +438,7 @@ class HotSwap(unittest.TestCase):
 
     def mock_trace(self, header, images, backend, steps):
         lib, layout = self.lib, self.lib.L
-        fx = core.Fixture(lib, backend=backend, cells=4)
+        fx = core.Fixture(lib, backend=backend, cells=4, nslots=2)
         fx.zero_counters()
         self.assertEqual(fx.init(), 0)
         for slot in (0, 1):
@@ -439,6 +446,8 @@ class HotSwap(unittest.TestCase):
         self.assertEqual(fx.seal(), 0)
         statuses = {
             0: "ok",
+            layout["HS_E_BADIMAGE"]: "denied",
+            layout["HS_E_SLOT"]: "denied",
             **{layout[f"HS_E_{s}"]: s.lower() for s in ("BUSY", "DRAIN", "ICACHE", "REBIND", "PENDING")},
         }
 
@@ -494,6 +503,8 @@ class HotSwap(unittest.TestCase):
             log = fx.log()
             calls = [call for call, _ in log]
             self.assertEqual(calls.count("enqueue"), int(status.startswith("packet ")), line)
+            if op in ("commit", "release") and status == "denied":
+                self.assertEqual((fx.active(), calls), (old, []), line)
             if op == "emergency":
                 self.assertEqual("rebind" in calls, backend == "hs_mock_backend_full" and old != tables[0], line)
             for call, table in log:
@@ -501,7 +512,9 @@ class HotSwap(unittest.TestCase):
                     self.assertEqual(table, tables[0] if op == "emergency" else old, line)
             self.assertIn(fx.active(), tables)
             epoch = ct.c_uint64.from_address(fx.active() + layout["HST_EPOCH"]).value
-            gens = [fx.entry(i)["generation"] for i in (0, 1)]
+            entries = [fx.entry(i) for i in (0, 1)]
+            self.assertTrue(all(entries), line)
+            gens = [entry["generation"] for entry in entries]
             cells = "".join(states[fx.cell_state(i)] for i in range(4))
             seen.append(fields(status, fx.q(layout["HSX_EPOCH_SEQ"]), epoch, *gens, cells))
         compare(HS, [(" | ".join([header, *steps]), " | ".join(seen))])
@@ -511,9 +524,111 @@ class HotSwap(unittest.TestCase):
             self.assertEqual(fx.counter(name), 0, name)
 
     def random_histories(self, header, images, backend):
+        # No cell reuse here. A raw address cannot distinguish installations
+        # once another image has been staged in the same cell.
+        self.mock_trace(
+            header,
+            images,
+            backend,
+            [
+                "stage 0 0 1 ok",
+                "stage 1 1 1 ok",
+                "commit 1 0 1 ok",  # wrong slot, staged
+                "commit 0 0 1 ok",
+                "commit 1 0 1 timeout",  # active, must not even try to drain
+                "commit 2 1 2 ok",  # past the two configured slots
+                "rollback 0 ok",
+                "commit 1 0 1 ok",  # retired, still bound to slot zero
+                "release 0 1",
+                "commit 0 0 1 ok",  # released
+                "release 0 1",
+                "release 1 2",
+                "commit 1 1 2 ok",
+            ],
+        )
         for seed in range(8):
             with self.subTest(backend=backend, seed=seed):
                 self.mock_trace(header, images, backend, registry_steps(seed, len(images)))
+
+    def test_raw_refusals(self):
+        target = kb.TARGETS["gfx1201"]
+
+        def verified(body, *, golden=False):
+            src = core.tiny_kernel(target, body=body)
+            desc, code = core.assemble(target, src, "k_tiny", self.folder / "guard.o")
+            blob = kb.pack_bundle(
+                target,
+                desc,
+                code,
+                OBJDUMP,
+                golden=golden,
+                generation=0 if golden else 1,
+                slot=kb.KB_SLOT_ANY,
+                contract=core.CONTRACT,
+                queue=kb.PM4,
+                wg_size=64,
+                grid_mul=2,
+                name="k_tiny",
+            )
+            return blob, kb.issue_receipt(blob, OBJDUMP, target.name, queue=kb.PM4)
+
+        # Unlike the two populated slots in the model fixture, slot one
+        # here is configured but empty. Slot two is outside the registry.
+        fx = core.Fixture(self.lib, nslots=2, cells=4, cell_bytes=2 * core.PAGE)
+        layout = fx.L
+        self.assertEqual(fx.init(), 0)
+        golden = fx.golden_add(0, *verified("s_nop 0", golden=True))
+        self.assertGreater(golden, 0)
+        self.assertEqual(fx.seal(), 0)
+        old = fx.active()
+        fx.reset_mock()
+        candidate = verified("s_nop 0")
+        self.assertEqual(fx.stage_add(1, *candidate), layout["HS_E_SLOT"])
+        self.assertEqual(fx.commit(1, golden), layout["HS_E_SLOT"])
+        # A missing empty-slot check should fail the assertion, not divide
+        # by zero when it reaches the uninitialized workgroup width.
+        empty = old + layout["HST_ENTRIES"] + layout["HSE_BYTES"]
+        ct.c_uint32.from_address(empty + layout["HSE_WG_SIZE"]).value = 64
+        self.assertEqual(fx.enqueue(1), layout["HS_E_EMPTY"])
+        # Seed unused metadata within the allocated context. Otherwise
+        # the next check (no golden / free cell) masks a missing bound.
+        self.assertGreater(layout["HS_SLOT_CAP"], 2)
+        self.assertGreater(layout["HS_CELL_CAP"], 4)
+        reg = layout["HSX_REG"] + 2 * layout["HSR_BYTES"] + layout["HSR_GOLDEN_VA"]
+        ct.c_uint64.from_buffer(fx.ctx, reg).value = golden
+        self.assertEqual(fx.commit(2, fx.cell_va(0)), layout["HS_E_SLOT"])
+        spare = layout["HSX_CELLS"] + 4 * layout["HSC_BYTES"] + layout["HSC_STATE"]
+        ct.c_uint32.from_buffer(fx.ctx, spare).value = layout["HSC_STAGED"]
+        self.assertEqual(fx.release(fx.cell_va(4)), layout["HS_E_BADIMAGE"])
+        self.assertEqual(fx.cell_state(4), layout["HSC_STAGED"])
+        self.assertEqual((fx.active(), fx.log()), (old, []))
+
+        # 1,024 instructions and a terminator need two code pages plus a guard.
+        large = verified(".rept 1024\ns_nop 0\n.endr")
+        self.assertEqual(fx.stage_add(0, *large), layout["HS_E_TOOBIG"])
+        self.assertEqual((fx.active(), fx.log(), bytes(fx.stage)), (old, [], bytes(len(fx.stage))))
+        handle = fx.stage_add(0, *candidate)
+        self.assertEqual(handle, fx.cell_va(0))
+        fx.reset_mock()
+        for bad in (handle - 1, handle + 1, handle + fx.cell_bytes - 1):
+            self.assertEqual(fx.commit(0, bad), layout["HS_E_BADIMAGE"])
+            self.assertEqual(fx.release(bad), layout["HS_E_BADIMAGE"])
+        self.assertEqual((fx.active(), fx.cell_state(0), fx.log()), (old, layout["HSC_STAGED"], []))
+        self.assertEqual(fx.commit(0, handle), 0)
+        cases = []
+        for n in (2**31 - 32, 2**31 - 1, 2**31, 2**31 + 1):
+            fx.reset_mock()
+            status = fx.enqueue(0, n)
+            if status == 0:
+                grid = fx.last()[2]
+                self.assertEqual(grid, 2**32 - 64)
+                result = fields(2 * n, grid // 64, grid)
+            else:
+                self.assertEqual((status, fx.log()), (layout["HS_E_LAUNCH"], []))
+                result = "refused"
+            cases.append((fields("grid", "gfx1201", "pm4", n, 2, 0, 64), result))
+        compare(PLASM, cases)
+        self.assertEqual(self.lib.hs_sync(fx.ctx_p), 0)
 
     def test_loader_zero_unit(self):
         fx, _ = self.controller()
@@ -715,6 +830,15 @@ class HotSwap(unittest.TestCase):
             )
             images[gen] = data, receipt
         self.managed_copies(images)
+        # Exercise the linked golden supervisor against a real sealed copy
+        # record. Only the queue backend is a mock.
+        obj = assemble(self.folder, Path("hotswap/supervisor.asm"), includes=["hotswap"])
+        supervisor = ct.CDLL(str(link(self.folder, "fixed", [obj])))
+        fx, manager = self.controller(images=images)
+        ka = fx.buf(struct.pack("<QQI4x", 0, 8192, 1028))
+        bounds = (ct.c_uint64 * 6)(2, 4112, 4112, 1, 1, 1)
+        fx.reset_mock()
+        self.fixed_batches(supervisor, manager, ka, bounds, lambda: sum(op == "enqueue" for op, _ in fx.log()))
         self.mock_trace(
             "raw-copy gfx1201 pm4",
             images,
@@ -728,6 +852,46 @@ class HotSwap(unittest.TestCase):
             ],
         )
 
+    def fixed_batches(self, lib, manager, args, bounds, packets):
+        # Use a valid token throughout. A wrong submission consumes no queue
+        # space and poisons finish even if the expected count was reached.
+        lib.hsm_step.argtypes = self.lib.hsm_step.argtypes
+        lib.hsm_step.restype = ct.c_int64
+        boot = bounds is None
+        required, submit, words = (2, 2, 5003) if boot else (1, 11, 1028)
+        cases = []
+
+        def run(attempts):
+            req = (ct.c_uint64 * 11)(1, 1, 7)
+            before = packets()
+            self.assertEqual(lib.hsm_step(manager, req, bounds), 0)
+            accepted = 0
+            lost = False
+            for bad in attempts:
+                req[0], req[5] = submit, 0
+                req[8:11] = [args, words, 0]
+                if bad is not None:
+                    req[bad] = 13 - submit if bad == 0 else req[bad] + 1
+                lost |= bad is not None or accepted >= required
+                self.assertEqual(lib.hsm_step(manager, req, bounds), -30 if lost else 0, attempts)
+                accepted += int(not lost)
+            req[0] = 3
+            self.assertEqual(lib.hsm_step(manager, req, bounds), 0)
+            req[0] = 4
+            result = lib.hsm_step(manager, req, bounds)
+            self.assertIn(result, (0, -28))
+            self.assertEqual(result == 0, not lost and accepted == required, attempts)
+            self.assertEqual(packets() - before, accepted)
+            query = fields("fixed-batch", required, *(int(field is None) for field in attempts))
+            cases.append((query, "success" if result == 0 else "failed"))
+
+        for length in range(required + 2):
+            for attempts in itertools.product((None, 0), repeat=length):
+                run(attempts)
+        for field in [5, 8, 9, 10] if boot else [5, 9, 10]:
+            run([None] * (required - 1) + [field])
+        compare(HS, cases)
+
     def managed_copies(self, images):
         # Mock GPU addresses allow exercising the inclusive last byte of a span.
         valid = [1028, 1028, 0, 4112, 8192, 4112, 1, 1, 1]
@@ -737,18 +901,47 @@ class HotSwap(unittest.TestCase):
             [1028, 1028, 2**64 - 4096, 4112, 0, 4112, 1, 1, 1],
             [1028, 1028, 8192, 4112, 0, 8193, 1, 1, 1],
             [1028, 1028, 8192, 4112, 0, 8192, 1, 1, 1],
+            [1028, 1028, 0, 8193, 8192, 4112, 1, 1, 1],
+            [1028, 1028, 0, 8192, 8192, 4112, 1, 1, 1],
+            [0, 0, *valid[2:]],
         ]
-        for bad in ("HSE_WG_SIZE", "HSE_GRID_SHR", "HSE_GRID_MUL", "HSE_KERNARG_BYTES", "contract", "lds"):
+        for bad in (
+            "HSE_WG_SIZE",
+            "HSE_GRID_SHR",
+            "HSE_GRID_MUL",
+            "HSE_KERNARG_BYTES",
+            "HSE_CELL",
+            "contract",
+            "lds",
+            "null bounds",
+            "null data",
+            "drain",
+        ):
             fx, manager = self.controller(images=images)
             self.call_managed(fx, manager, "begin 7", {})
             ka = fx.buf(struct.pack("<QQI4x", 0, 8192, 1028))
             req = (ct.c_uint64 * 11)(11, 1, 7, 1, 1, 0, 0, 0, ka, 1028, int(bad == "lds"))
             bounds = (ct.c_uint64 * 6)(3 if bad == "contract" else 2, 4112, 4112, 1, 1, 1)
             if bad.startswith("HSE"):
-                ct.c_uint32.from_address(fx.entry(0)["ptr"] + self.lib.L[bad]).value ^= 1
+                field = ct.c_uint32.from_address(fx.entry(0)["ptr"] + self.lib.L[bad])
+                field.value = fx.d(self.lib.L["HSX_NCELLS"]) if bad == "HSE_CELL" else field.value ^ 1
             fx.reset_mock()
+            if bad in ("null data", "null bounds"):
+                # Run missing-pointer probes out of process so an absent
+                # guard cannot crash the rest of the test suite.
+                pid = os.fork()
+                if pid == 0:
+                    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                    if bad == "null data":
+                        req[8] = 0
+                    rc = self.lib.hsm_step(manager, req, None if bad == "null bounds" else bounds)
+                    os._exit(0 if rc == -30 and not fx.log() else 1)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, bad)
+                continue
+            if bad == "drain":
+                fx.fail("drain")
             self.assertEqual(self.lib.hsm_step(manager, req, bounds), -30, bad)
-            self.assertEqual(fx.log(), [], bad)
+            self.assertEqual([name for name, _ in fx.log()], ["drain"] if bad == "drain" else [], bad)
         for field, value in [
             (0, 1024),
             (1, 1024),
@@ -1343,6 +1536,79 @@ hsm_step:
                 diff = next(i for i, (a, b) in enumerate(zip(seen, expected, strict=True)) if a != b)
                 self.fail(f"initial page table mismatch at {start + diff:#x}")
 
+    def check_boot_frames(self, symbols, decode, managed):
+        # Decode actual instruction ranges, stopping before data. Follow
+        # selected routines from the private stack switch. Remaining direct
+        # callees have to preserve their caller's frame.
+        init = "efi_main.ebs_ok"
+        intervals = [
+            (init, "k_plasm_banner"),
+            ("gpu_probe", "k_amdfw_utf16"),
+            ("amd_m1_init", "amd_psp_bl_order"),
+            ("amd_m2_init", "amd_m2_k_smoke"),
+            ("amd_hotswap_run", "k_hsbm_banner"),
+            ("ht_run", "ht_s_pass"),
+            ("ht_open", "ht_expect"),
+        ]
+        if managed:
+            intervals.extend([("ht_managed_boot", "amd_hotswap_run"), ("hsm_step", "amd_hs_backend")])
+        code, names = [], {}
+        for owner, end in intervals:
+            block = list(decode(owner, end, offsets=True))
+            self.assertEqual(block[0][0], symbols[owner])
+            if owner == init:
+                self.assertEqual(
+                    [text for _, text in block[:3]],
+                    [
+                        f"call {symbols['runtime_init_cpu_and_paging']:#x}",
+                        f"lea rsp,[{symbols['rt_stack_top']:#x}]",
+                        "and rsp,0xfffffffffffffff0",
+                    ],
+                )
+                block = block[3:]
+            for addr, text in block:
+                ins = x86.Insn(addr, text)
+                if ins.is_branch():
+                    ins.target = int(text.split()[-1], 16)
+                names[addr] = f"{owner}+{addr - symbols[owner]:#x}"
+                code.append(ins)
+            # A fall-through across an omitted range must fail.
+            code.append(x86.Insn(-1, "ud2"))
+        index = {x.addr: i for i, x in enumerate(code) if x.addr != -1}
+        self.assertEqual(len(index) + len(intervals), len(code))
+        targets = set()
+        for ins in code:
+            if not ins.is_branch():
+                continue
+            targets.add(ins.target)
+            if ins.target not in index:
+                if ins.mnemonic == "call":
+                    ins.extern = hex(ins.target)
+                else:
+                    self.assertEqual((ins.mnemonic, ins.target), ("jmp", symbols["acpi_shutdown"]))
+                    ins.extern = "acpi_shutdown"
+        for name, _ in intervals[1:]:
+            self.assertIn(symbols[name], targets)
+        resume = None
+        if not managed:
+            # ht_lost restores the ht_run frame on a lost fence. Follow
+            # its continuation at the depth actually saved by ht_run.
+            saved = symbols["ht_abort_sp"]
+            self.assertEqual(
+                decode("ht_lost", "ht_stage_gen"),
+                [f"mov rsp,QWORD PTR [{saved:#x}]", f"jmp {symbols['ht_run.lost']:#x}"],
+            )
+            (store,) = (ins for ins in code if ins.text == f"mov QWORD PTR [{saved:#x}],rsp")
+            resume = (store.addr, index[symbols["ht_run.lost"]])
+        obj = SimpleNamespace(
+            insns=code,
+            index=index,
+            where=names.__getitem__,
+            no_return=lambda _: False,
+            path="EFI",
+        )
+        check_frames(obj, [(0, 0, True)], terminal="acpi_shutdown", resume=resume)
+
     def check_takeover(self, image, options, includes):
         # A sidecar symbol map supplies offsets only. Compare the complete
         # flat image before trusting the map, then decode the real bytes.
@@ -1357,7 +1623,7 @@ hsm_step:
             if (m := re.fullmatch(r"\s*[0-9A-Fa-f]+\s+([0-9A-Fa-f]+)\s+(\S+)\s*", line))
         }
 
-        def decode(start, stop):
+        def decode(start, stop, *, offsets=False):
             output = subprocess.check_output(
                 [
                     "objdump",
@@ -1378,13 +1644,15 @@ hsm_step:
             )
             instructions = []
             for line in output.splitlines():
-                if m := re.match(r"^\s*[0-9a-f]+:\s+(.+)$", line):
-                    asm, _, addr = m[1].partition("#")
+                if m := re.match(r"^\s*([0-9a-f]+):\s+(.+)$", line):
+                    asm, _, addr = m[2].partition("#")
                     if addr:
                         asm = re.sub(r"\[rip[^\]]*\]", f"[{int(addr, 16):#x}]", asm)
-                    instructions.append(" ".join(asm.split()))
+                    text = " ".join(asm.split())
+                    instructions.append((int(m[1], 16), text) if offsets else text)
             return instructions
 
+        self.check_boot_frames(symbols, decode, bool(options))
         init = "runtime_init_cpu_and_paging"
         load = init + ".load_cr3"
         mapper = "rt_map_2m_range"
@@ -1496,7 +1764,16 @@ hsm_step:
         code = image[-4096:]
         self.assertEqual(check_image(image, code), start)
         bss = table + 40
+        # Move both ends together. Contiguity alone must not admit an
+        # unaligned start for the writable state.
+        shifted = bytearray(image)
+        va = struct.unpack_from("<I", image, table + 12)[0]
+        struct.pack_into("<I", shifted, table + 12, va + 1)
+        struct.pack_into("<I", shifted, bss + 12, start + 1)
+        with self.assertRaisesRegex(ValueError, "BSS boundary"):
+            check_image(shifted, code)
         for field, offset, value, failure in [
+            ("I", table + 16, 0, "RX text"),
             ("H", pe + 6, 3, "two-section"),
             ("I", table + 36, 0xE0000020, "RX text"),
             ("I", table + 36, 0xC0000040, "RX text"),
@@ -1559,7 +1836,9 @@ hsm_step:
         folder.mkdir()
         (folder / "hotswap_k").symlink_to(self.folder / "build", target_is_directory=True)
         host = (ROOT / "baremetal/tests/hotswap_host.asm").read_text()
-        (folder / "hotswap_host.asm").write_text("%define HS_MANAGED_BOOT 1\n" + host)
+        (folder / "hotswap_host.asm").write_text(
+            "%define HS_MANAGED_BOOT 1\nglobal ht_manager, ht_kernarg_gpu\n" + host
+        )
         with patch.object(bm, "HERE", folder):
             lib = bm.build(SimpleNamespace(nasm=core.NASM, build=folder))
         sim = bm.BareMetalSim(lib, OBJDUMP, quiet=True)
@@ -1567,6 +1846,10 @@ hsm_step:
         self.observe_initial_tables(sim)
         self.assertEqual(len(sim.model.dispatches), 3)
         self.assertEqual(bm.check_stream(sim), [])
+        lib = sim.lib
+        manager = ct.addressof(ct.c_char.in_dll(lib, "ht_manager"))
+        ka = ct.c_uint64.in_dll(lib, "ht_kernarg_gpu").value
+        self.fixed_batches(lib, manager, ka, None, lambda: len(sim.model.dispatches))
         self.assertEqual(sim.errors, [])
 
     def test_managed_firmware(self):

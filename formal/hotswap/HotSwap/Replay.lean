@@ -166,6 +166,10 @@ def replay : Replay
   | ["raw-copy", arch, q], es => do raw (← fixtures arch q true) es
   | ["batch", arch, q], es => do managed (← fixtures arch q) es
   | ["copy", arch, q], es => do managed (← fixtures arch q true) es true
+  | "fixed-batch" :: required :: checks, [] => do
+    let n ← number required
+    if (n != 1 && n != 2) || checks.length > 4096 then throw "bad fixed batch"
+    return if Managed.fixedBatch n 0 (← checks.mapM bit) then "success" else "failed"
   | "layout" :: args, [] => do
     let [a,b,c,d,e,f,g,h] ← args.mapM number | throw "bad layout fields"
     return if layout a b c d e f g h then "ok" else "denied"

@@ -1,9 +1,9 @@
 # Plasm (`pl.asm`) Architecture
 
-**Plasm (`pl.asm`) — Phase-Locked ASM** is a standalone, self-evolving LLM inference engine written in native x86-64 and AMD RDNA4 (`gfx1201`) Wave32 assembly. It executes directly on AMD silicon in two modes:
+**Plasm (`pl.asm`) — Phase-Locked ASM** is a standalone LLM inference engine written in native x86-64 and AMD RDNA4 (`gfx1201`) Wave32 assembly. It executes directly on AMD silicon in two modes:
 
 1. **Bare-Metal UEFI (`baremetal/`)**: Boots directly from UEFI firmware (`BOOTX64_QWEN4.EFI`) with no operating system, initializes the Navi 48 GPU from cold boot, and runs Qwen4-35B-A3B at **214.19 tok/s**.
-2. **Linux `/dev/kfd` (`arch/gfx1201/`)**: Static zero-`libc` x86-64 ELF binaries speaking raw `ioctl(/dev/kfd)` + AQL user-mode queues directly to the GPU, reaching **367.81 tok/s** with DFlash2 speculative decoding.
+2. **Linux `/dev/kfd` (`arch/gfx1201/`)**: Static zero-`libc` x86-64 ELF binaries speaking raw `ioctl(/dev/kfd)` + direct PM4 queues directly to the GPU, reaching **367.81 tok/s** with DFlash2 speculative decoding.
 
 ![Plasm Architecture](plasm_architecture.svg)
 
@@ -32,11 +32,16 @@
 
 ## 3. Linux `/dev/kfd` Engines (`arch/gfx1201/`)
 
-- `kfd.asm` / `kfd_consts.inc`: Raw Linux syscall + `/dev/kfd` `ioctl` driver with direct AQL queue ring submission and hardware doorbell ringing.
+- `kfd.asm` / `kfd_consts.inc`: Raw Linux syscall + `/dev/kfd` `ioctl` driver with direct PM4 queue ring submission and hardware doorbell ringing.
 - `qwen4/`: Qwen4-35B-A3B (40 layers: 30 Gated DeltaNet + 10 Full GQA, 256 MoE experts Top-8, GGUF Q4_K/Q5_K/Q6_K/IQ4_XS) with MTP=3 speculative decoding.
 - `qwen4-dflash2/`: 5-layer DFlash2 parallel block drafter (`B=16` target verification) in both pure-GPU (`qwen4_dflash2_kfd`, **347.82 tok/s**) and AVX-512 CPU drafter (`qwen4_dflash2_kfd_cpu`, **367.81 tok/s**) variants.
 - `qwen4-exl3/`: EXL3 QTIP 4-bit trellis quantization engine with 8 native RDNA4 kernels (MCG + 16×16 Hadamard dequantization, **122.95 tok/s** first-pass scalar FP16 trellis).
 
 ## 4. Autonomous Self-Evolution
 
-See [SELF_EVOLUTION_RFC.md](SELF_EVOLUTION_RFC.md) for the design of Plasm's in-memory native x86-64 / `gfx1201` kernel synthesizer and 4-stage verification gate.
+[RFC-001](SELF_EVOLUTION_RFC.md) proposes a kernel synthesizer and a
+four-stage evaluation process. The [assembly registry](HOTSWAP.md)
+uses a single epoch pointer to select immutable GPU launch records.
+The [device results](VERIFICATION_EVIDENCE.md) cover Linux test kernels.
+Physical UEFI replacement, protected evaluation and recovery during
+inference remain [qualification work](QUALIFICATION.md).

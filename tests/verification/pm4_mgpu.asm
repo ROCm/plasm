@@ -46,8 +46,9 @@ _start:
     jne .room
     mov eax,[input+16]
     mov [desc],eax
-    mov dword [desc+0x34],0x84
-    xor edi,edi
+    mov eax,[input+24]
+    mov [desc+0x34],eax
+    mov edi,[input+28]
     lea rsi,[desc]
     jmp .submit
 .null:
@@ -72,6 +73,20 @@ _start:
 .rejected:
     cmp rax,-1
     jne .bad
+    cmp dword [input+28],0
+    je .local_failure
+    ; An unknown device has no queue to poison. Check all contexts.
+    lea rdi,[contexts]
+    mov ecx,MAX_GPUS * GpuCtx_size
+    xor eax,eax
+    lea rdx,[storage]
+    cmp [rbp+GpuCtx.ring],rdx
+    jne .bad
+    mov qword [rbp+GpuCtx.ring],0
+    repe scasb
+    jne .bad
+    jmp .untouched
+.local_failure:
     cmp dword [rbp+GpuCtx.failed],1
     jne .bad
     xor edi,edi
@@ -88,6 +103,7 @@ _start:
     jne .bad
     cmp qword [rbp+GpuCtx.last_desc],0
     jne .bad
+.untouched:
     lea rdi,[storage]
     mov ecx,64
     xor eax,eax
@@ -96,7 +112,8 @@ _start:
     jmp .done
 .cache:
     mov dword [desc],1025
-    mov dword [desc+0x34],0x84
+    mov eax,[input+24]
+    mov [desc+0x34],eax
     xor r9d,r9d
     call .enqueue
     xor edx,edx

@@ -78,6 +78,14 @@ private def ring (policy : Ring.Policy) (cap : Nat) (events : List Args) : Parse
       | .success => "success"
     return (t, s!"{status} {t.written} {t.read} {t.marker} {t.completed} {flag t.lost}")
 
+private def bootResult (result : Boot.Result) : String :=
+  match result with
+  | .service => "service"
+  | .retry => "retry"
+  | .ok => "ok"
+  | .denied => "denied"
+  | .submit => "submit"
+
 private def boot (events : List Args) : Parse String :=
   history Boot.State.services events fun s e => do
     let event : Boot.Event ← match e with
@@ -89,12 +97,17 @@ private def boot (events : List Args) : Parse String :=
       | ["timeout"] => pure .timeout
       | _ => throw "bad boot operation"
     let (t, result) := Boot.step s event
-    return (t, match result with
-      | .service => "service"
-      | .retry => "retry"
-      | .ok => "ok"
-      | .denied => "denied"
-      | .submit => "submit")
+    return (t, bootResult result)
+
+private def handoff (events : List Args) : Parse String :=
+  history (4, false, Boot.State.services) events fun s e => do
+    let event : Bool × Nat ← match e with
+      | ["map", status] => pure (false, ← number status)
+      | ["exit", status] => pure (true, ← number status)
+      | _ => throw "bad firmware return"
+    if event.2 ≥ 2^64 then throw "oversized EFI status"
+    let (t, result) := Boot.handoff s event
+    return (t, bootResult result)
 
 private def restore (generation : Nat) (events : List Args) : Parse String := do
   if generation > 32767 then throw "invalid restore generation"
@@ -198,6 +211,10 @@ private def query : Args → Parse String
     let mask := flag (t.queues.contains .pm4) + 2 * flag (t.queues.contains .aql)
     return fields [t.wave, mask, t.vgprMax, t.sgprMax, t.vgprBlock, t.sgprBlock, t.rsrc3Mask,
       t.ldsUnit, t.ldsMax, t.wgMax]
+  | ["direct-lds", arch, word, fixed, requested] => do
+    let some out := Launch.directLds (← target arch) (← number word) (← number fixed) (← number requested)
+      | return "refused"
+    return toString out
   | ["lds", arch, q, word, bytes] => do
     let some out := Descriptor.launchWord (← target arch) (← queue q) (← number word) (← number bytes)
       | return "refused"
@@ -279,6 +296,9 @@ private def query : Args → Parse String
   | ["aql-split", words, head] => do
     let some (first, rest) := Ring.aqlSplit (← number words) (← number head) | return "refused"
     return fields [first, rest]
+  | ["aql-grant", capacity, margin, written, read, words] => do
+    return verdict (Ring.aqlGrant (← number capacity) (← number margin) (← number written)
+      (← number read) (← number words))
   | ["aql-room", capacity, headroom, written, read] => do
     let s : Ring.State := {written := ← number written, read := ← number read}
     return verdict (Ring.place (.aql (← number headroom)) (← number capacity) s 1 false).isSome
@@ -295,6 +315,7 @@ def replay : Replay
   | ["aql", cap], es => do ring (.aql 64) (← number cap) es
   | ["aql", cap, headroom], es => do ring (.aql (← number headroom)) (← number cap) es
   | ["boot"], es => boot es
+  | ["handoff"], es => handoff es
   | ["lease"], es => lease es
   | ["restore"], es => restore 0 es
   | ["restore", generation], es => do restore (← number generation) es

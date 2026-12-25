@@ -29,6 +29,23 @@ def directPm4 (t : Target) (threads wg : Nat) : Option Nat :=
     some (threads / wg)
   else none
 
+/-- Direct Linux writer admission is stricter than offline descriptor
+    arithmetic. No nonzero gfx1250 PM4 allocation is device-qualified. -/
+def directLds (t : Target) (word fixed requested : Nat) : Option Nat :=
+  if t.name = "gfx1250" ∧ max fixed requested ≠ 0 then none
+  else Descriptor.launchWord t .pm4 word (max fixed requested)
+
+theorem direct_lds {t : Target} {word fixed requested out : Nat} :
+    directLds t word fixed requested = some out ↔
+    (t.name = "gfx1250" → fixed = 0 ∧ requested = 0) ∧
+    Descriptor.launchWord t .pm4 word (max fixed requested) = some out := by
+  by_cases h : t.name = "gfx1250"
+  · by_cases zero : fixed = 0 ∧ requested = 0
+    · simp [directLds, h, zero.1, zero.2]
+    · have pos : max fixed requested ≠ 0 := by omega
+      simp [directLds, h, pos, zero]
+  · simp [directLds, h]
+
 theorem direct_exact {t : Target} {threads wg groups : Nat}
     (ok : directPm4 t threads wg = some groups) :
     .pm4 ∈ t.queues ∧ 0 < wg ∧ wg ≤ t.wgMax ∧ wg % t.wave = 0 ∧

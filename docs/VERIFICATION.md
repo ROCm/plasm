@@ -71,28 +71,53 @@ This is a host algorithm cost check with machine-dependent thresholds.
 stack offset through direct branches in all eight single-device KFD
 modules, their three Wave64 N_SEQ variants, both multi-device modules,
 the Linux hot-swap adapter, a gfx1151
-profiler build, the shared hot-swap core and six serving modules. They
+profiler build, the standalone profiler, the shared hot-swap core, the
+managed controller, the combined supervisor object and six serving modules.
+The supervisor check skips the bounded inline constants and target table,
+then resumes checking code at the first controller routine. The tests
 check 16-byte call alignment and the original offset at reachable returns
 and external tail transfers. The variable-depth decimal loops get a
 zero-net-change summary only for the paired instruction sequences with
 both back edges checked. This assumes ordinary SysV entry, accurate
 disassembly and well-behaved external and indirect callees. It does not
 verify return-address contents, indirect targets, arbitrary control
-flow, all engine callers or firmware ABI transitions. The C probe records
+flow or all engine callers. The C probe records
 the actual entry stack in an instrumented dispatch wrapper. It stops enqueue and sync before device access. A
 separate CPU fixture runs the profiler with synthetic timestamps and
 checks the emitted dispatch, host records, code bytes and statistics.
 
-Some assembly engines violate the entry assumption. In default builds,
-the gfx1201 Qwen4 main object has 50 misaligned calls to
-`kfd_enqueue_checked` and 28 to other KFD routines. The gfx950 GLM-5.3
-Flash main object has 21 to `kfd_enqueue` and five to other KFD routines.
-These sites remain unchanged. To detect new alignment dependencies the
-test limits explicit KFD memory operands in the disassembly to reviewed
-scalar operations, unaligned vector moves and specific streaming loads.
-The latter assume aligned profiler signal and code buffers. This check
-does not trace pointer origins or aliases, check implicit accesses or
-establish ABI safety for these engines.
+The [EFI checks](../tests/verification/test_hotswap.py) decode the raw and
+managed hot-swap images using a symbol map from a byte-identical second
+assembly. Starting at the private stack switch, they follow direct branches
+in the entry path, GPU probe, M1 and M2 initialization, hot-swap runner,
+`ht_run`, `ht_open` and the managed boot client and step where present. The
+raw fence-loss continuation is checked at the depth of the stack save.
+This assumes the saved pointer survives until use. The test checks call
+alignment in these routines and balance at their returns. It does not
+verify the firmware ABI as a whole, the bodies of other callees, interrupts,
+the initial stack from UEFI or the processor's switch to the new stack.
+
+The [stack checker](../toolchain/verify/x86_stack.py) also starts at
+Linux process entry in the gfx1201 Qwen4 default, stdin and continuous
+batching main objects and the gfx950 GLM-5.3 Flash main object. Linux
+enters `_start` with a 16-byte aligned stack. A call pushes an eight-byte
+return address. Following these paths exposed misaligned calls in the old
+default objects, including 50 Qwen4 calls to `kfd_enqueue_checked` and
+21 GLM calls to `kfd_enqueue`. Counts depend on the build configuration
+and which paths are reachable. The revised frames align calls while
+keeping saved values at their expected offsets.
+The default builds check 383, 391, 445 and 168 reachable call sites,
+respectively. Qwen4's terminal error handler aligns the stack before
+printing. The stdin engine can jump to the stack-free `exit_group(5)`
+stub, whose instructions are checked separately.
+
+The engine checks run in the corresponding Make verification targets.
+They exclude unreachable routines, callees defined in other objects and
+variants outside each build. They do not check saved values or general
+instruction semantics. A separate test limits explicit KFD memory operands
+to reviewed scalar operations, unaligned vector moves and specific streaming
+loads. The latter assume aligned profiler signal and code buffers. That test
+does not trace pointer origins, aliases or implicit accesses.
 
 The [build tests](../tests/verification/test_build.py) pass small input files
 through the actual Make recipes and their parent targets. They isolate one
@@ -113,8 +138,8 @@ the [same checker](../toolchain/verify/cdna_roundtrip.py). They disassemble
 with the selected decoder and compare all bytes after the 256-byte descriptor,
 including branches, with the output of the selected LLVM assembler. Tests
 cover missing instructions, a changed byte at either end, size differences
-and missing dot instructions. A failed first kernel must still fail a
-multi-kernel check when a later kernel passes. The separate linear dot-product check
+and missing dot instructions. A mixed pair must fail whether the
+bad kernel comes first or last. The separate linear dot-product check
 does not establish all wait dependencies.
 
 | Target | Checks |
@@ -260,6 +285,20 @@ establish actual register use, wait dependencies, occupancy or device eligibilit
 ### CPU evidence by queue
 
 The hot-swap core runs with mock backends for all nine target and queue pairs.
+For each pair a fixed history compares commits into the wrong slot with
+staged, active and retired cells, a slot past the registry, commits after
+release and a double release. The comparison checks that refused commits
+leave the active address unchanged and do not call the backend. The raw
+address alone cannot identify an installation after its cell is reused.
+
+A separate gfx1201 mock has an empty slot. It checks the exact assembly
+errors for missing golden images, an oversized candidate, interior
+addresses and indices just beyond the configured tables. Tests seed
+unused metadata inside the allocated context to distinguish bounds
+checks from the next guard. These are assembly checks outside the
+two-populated-slot model. The mock also compares a verified candidate
+with grid multiplier two against `Launch.check` across the 32-bit limit.
+
 The following table covers separate comparisons with the ordinary queue writers.
 The `target_bounds` theorem checks eight distinct names, queue uniqueness
 within each row, nine queue choices in total, wave and workgroup bounds
@@ -275,7 +314,7 @@ Only gfx1201 has hosted Linux and firmware hot-swap backends in this suite.
 | gfx1201 firmware PM4 | Numbered writes, wrap NOP and a 10-dword fence | M2 charges actual size plus 32 dwords. On timeout the batch stays failed until the fence arrives and the owner resets it. |
 | gfx1201 Linux multi-GPU PM4 | Whole groups, block and LDS | Per-device cached limit based on a modulo read pointer. Reserve 64 words plus up to 63 for padding. A failed context refuses subsequent dispatches. |
 | gfx1201 Linux single-GPU PM4 | Workgroups, block size, LDS, Qwen4 copy calls | 64-dword charge, 128 reserved. A lost dispatch requires an explicit batch reset. |
-| gfx1250 PM4 | Whole groups and 2,048-byte LDS units | Same charge and reserve. One bounded reclaim attempt. Failed drain stays latched until reported after completion. |
+| gfx1250 PM4 | Whole groups, zero fixed and requested LDS only | Same charge and reserve. One bounded reclaim attempt. Failed drain stays latched until reported after completion. |
 | gfx1151 and gfx1100 PM4 | Whole groups and LDS with lazy queue setup bypassed | Same charge, reserve and bounded reclaim as gfx1250, including the diagnostic writer. |
 | gfx1030 PM4 | Whole groups and LDS | Same charge, reserve and bounded reclaim as gfx1250. |
 | gfx1250 multi-GPU AQL | Plain dispatch and LDS including the fixed minimum | Default headroom 16 slots. Bounded spin, then sticky fatal status and failed sync. |
@@ -296,9 +335,12 @@ Other reclaim and retry schedules remain possible.
 [The PM4 probe](../tests/verification/pm4.asm) requires all five single-GPU Linux writers
 to refuse zero, fractional or malformed groups and out-of-range LDS before
 padding or updating the register cache. The block must be a multiple of 32
-through 1,024. The packet uses the larger of fixed and requested LDS. On gfx1250
-the samples 1,024, 2,048, 2,049, 65,024, 65,536, 262,144 and 327,680 bytes
-give 1, 1, 2, 32, 32, 128 and 160 units. The AQL packet uses bytes.
+through 1,024. The packet uses the larger of fixed and requested LDS.
+`Launch.direct_lds` separates direct submission from offline encoding.
+The gfx1250 Linux direct path accepts only zero fixed and zero requested
+bytes. Any nonzero amount fails the batch before reservation, including
+on a cached program hit. The offline bundle table still uses 2,048-byte
+units. The separate AQL packet carries a byte count.
 
 The encoding reference is LLVM revision
 `743e1b5d194ad0ee9a55a05d52e3756a67ae2f99`, in
@@ -321,11 +363,11 @@ units for gfx950. LLVM 24 also warns about an initial unclaused VMEM
 workaround for gfx1250 HSA kernels (LLVM change `5ea45502aab0` and its
 follow-ups). The packet tests do not check that prologue. The 2,048-byte gfx1250
 PM4 LDS unit still needs a physical boundary-size allocation test.
-If the hardware instead uses 1,024 bytes, the writer could reserve
-only half of the requested space. Do not rely on nonzero direct PM4 LDS
-before [device qualification](QUALIFICATION.md). The writer still accepts
-such requests. Packet tests seed all nine old LDS field bits on static
-requests and check their replacement on all five Linux writers. The smoke test is the only direct caller found by a source
+Using 2,048-byte units on a device that allocates 1,024 bytes per unit
+could reserve only half of the requested space. The direct writer rejects
+that use pending [device qualification](QUALIFICATION.md). Packet tests seed
+all nine old LDS field bits and check replacement on all six Linux PM4 writers,
+including clearing them for zero on gfx1250. The smoke test is the only direct caller found by a source
 scan under `arch/gfx1250`. Both its ordinary and strict builds pass zero
 LDS in the descriptor and the dispatch request to a host stub. The engines
 use AQL with byte counts. The scan does not cover indirect, generated or
@@ -367,8 +409,11 @@ with code 5. The host draft bridge checks both enqueues and drains before
 returning an error. The raw queue interface remains available to supervisors.
 The probe observes fence publication and the doorbell through shared memory
 after the checked entry exits. Compiled fixtures inject losses in both draft
-bridges, a TP4 drain and the two gfx11 P1 marker submissions. They run no
-model inference. The [source check](../tests/verification/test_assembly.py)
+bridges, a TP4 drain and the two gfx11 P1 marker submissions. The P1
+fixtures check 51 reachable calls per object starting at `_start`,
+including the failure path entered by a jump. The marker refusal must
+print its stage, value and index and exit with status 19. These fixtures
+run no model inference. The [source check](../tests/verification/test_assembly.py)
 matches the comparison, jump polarity and target spelling at selected direct
 assembly sites under engines and bench. It also recognizes specific epilogues
 that pass through a status. Review [the list](../tests/verification/engine_branches.txt)
@@ -391,8 +436,11 @@ rejection of invalid static sizes after single-device reset. The five Linux
 single-device writers are also checked by entering the queue initialization
 block after allocation with dirty host pages and a populated cache, then
 returning before queue creation. This isolates the reset instructions from
-system calls and device setup. Each single-device cache test starts one byte above its target's granule and
-checks for two units after a one-byte request. The
+system calls and device setup. On gfx1201 it also checks the saved fence
+position and pending flush flag directly. Four single-device cache tests
+start one byte above the target granule and check for two units after a
+one-byte request. The gfx1250 test requires zero and rejects a one-byte
+request. The
 [loader probe](../tests/verification/test_hotswap.py) issues receipts for
 seven static sizes from 512 through 4,096 bytes and compares the live
 mock launch record against Lean for both gfx1250 queue kinds.
@@ -418,19 +466,62 @@ status of the entire process on all three targets. A failed sync returns
 failure. The hosted tests check that Wave64 finalization writes profile
 data only on successful sync. They do not force a real GPU hang.
 
+The [Wave64 caller probe](../tests/verification/wave64_callers.asm) runs
+the assembled smoke and dense test clients with the AQL writers on all
+three Wave64 targets. It compares 201 smoke and eight dense dispatches
+per target. Each packet must point to its kernel bytes in a host arena.
+The comparison reads the fixed LDS minimum and resource word there.
+It asks Lean for the packet fields using the fixed workload dimensions
+and zero additional LDS. The probe supplies signal progress and both
+smoke output patterns to let the clients finish. It does not execute
+kernels. A GPU virtual address need not be CPU-readable, so the runtime
+still trusts the caller's total. Other callers, including variable-size
+engine launches and external job files, need separate evidence.
+
+The [gfx1250 dispatch fixture](../tests/verification/aql_admission.asm)
+checks the actual packet in a live ring and during recording. The writer
+rejects an unknown GPU, a null descriptor, zero grid dimensions, a zero
+block or one above 1,024, and static or requested LDS over 320 KiB. It
+checks the cached descriptor too. On refusal, neither producer advances
+and sync reports failure. A cache miss can populate the descriptor cache
+before refusal. A valid mapping, stable descriptor contents, correct
+argument storage, allocation lengths and serialized submission remain
+caller obligations.
+
+Lean compares the plain 1D launch cases with the target limits. The raw
+writer still accepts plain AQL shapes beyond the verified whole-wave,
+rounded-grid subset. The separate hosted comparison checks clustered
+packet bytes, including packed 1D precedence over global dimensions.
+Cluster sizes must be 1 through 16 on each axis. The writer checks exact
+division and rejects y or z cluster counts above 65,535. Clustered packet
+semantics and execution on a physical gfx1250 remain unverified.
+
 For gfx1250, the [two-queue replay probe](../tests/verification/aql_replay.asm)
 checks the raw and split replay interfaces. `Ring.aql_split` proves that
 the first and remaining packet counts cover the entire recording and respect
-the 4,096-packet prefix cap. The probe compares counts against the model
-through a full lap and one tail packet. Input lengths are in dwords. A nonempty
-recording needs a buffer and a multiple of 16 dwords. The split path checks
-the device count and all members before writing any packet or publishing
-an early prefix. A bad count or shape latches failure. A fixed-width replay
-must have that many devices initialized, even for an empty final recording. A stall during a valid replay can still leave an
-already published prefix. The queue counts only the complete packets it
-copied. The caller must supply live, immutable arrays and recordings of the
-stated lengths with valid contents. This check does not validate arbitrary
-packet bytes or establish atomic execution across devices.
+the 4,096-packet prefix cap. Input lengths count dwords. Each nonempty
+recording needs a buffer and a multiple of 16 dwords. Even an empty
+member must refer to an initialized device. Both the one-pass and early
+doorbell modes of `kfd_mgpu_enqueue_ib_all_split` require the **entire**
+recording on each queue to fit the usable ring, by default 4,080 packets
+or 65,280 dwords. This limit applies even if the recording buffer is larger.
+An invalid member or failed reservation latches failure for sync. During
+a bounded wait, a kick can publish work pending before this replay.
+
+The grouped API now checks the final slot on every nonempty queue before
+copying the first packet. `Ring.aql_grant` proves that a grant at that
+read index covers every packet in both passes, including counter and
+headroom bounds. The probe checks second-queue pressure, progress, timeout,
+wrap, profiling and overlong recordings. The separate single-device
+`kfd_mgpu_enqueue_ib` streams one packet at a time. The probe exercises
+a full lap plus one packet there. A stall during streaming can still
+leave a published prefix. The queue counts only complete packets.
+
+This requires a serialized producer, truthful monotone read indices and
+live immutable input arrays and recordings of the stated lengths, with
+valid contents distinct from the destinations. The checks do not validate
+arbitrary packet bytes, guarantee atomic device execution or recover
+from a hardware fault.
 
 The same probe samples the carry flag immediately after the barrier writer
 and its signal and wait wrappers return. It checks the dependency and
@@ -438,8 +529,13 @@ completion fields, both rings, producer positions and doorbells for cached
 room, refresh, progress after a kick, timeout, invalid positions and a
 previous failure. The probe shortens the stalled wait to one iteration.
 A reservation refusal returns carry set, leaves the packet unwritten
-and makes sync fail. A signal wrapper sets the signal to 1 before
-reservation, so a refused signal may never complete. The probe cannot
+and makes sync fail. The fixture checks the complete signal buffers at
+return and samples the first two fields during a stalled reservation.
+The queue selector rejects invalid device and queue numbers. The barrier
+and signal interfaces check the device index before using the context.
+The signal and wait wrappers also refuse a null signal. Valid signal
+wrappers set the kind and value to 1 before waiting for room,
+so a refused signal may never complete. The probe cannot
 establish physical signal completion or memory visibility. The same seven
 conditions exercise the optional timestamp packet writer. The test
 observes the packet, a cleared value slot, the used and dropped counts,
@@ -506,8 +602,10 @@ arch/gfx1201/tests/hotswap/build/managed_copy_vram
 
 Separate two-, three- and four-device gfx1201 allocations passed multi-GPU smoke tests.
 The replacement checks ran on one device at a time.
-Linux gfx1151 and gfx1100 passed P1 including 20,000 dependent dispatches
-and the address check near 4 GiB. The gfx1030 smoke checked 256 lanes.
+The revised gfx1100 and gfx1151 P1 programs each passed 20,000 dependent
+dispatches and the address check near 4 GiB. See the
+[build record](VERIFICATION_EVIDENCE.md) for the binaries used in each run.
+The gfx1030 smoke checked 256 lanes.
 The gfx950, gfx942 and gfx90a smoke tests each checked a barrier, 16,384
 lanes and 200 queued dispatches. These are observations on selected devices.
 No physical gfx1250 or firmware boot is claimed here. The replacement kernels deliberately produce different outputs.
@@ -525,9 +623,25 @@ fault containment or production publication authority follows from these runs.
 | `Serving` | Free-stack uniqueness and reference bounds, accepted token counts and page ceilings, exact prefix and window membership, delayed restore ownership, cancellation and stale IDs. | Allocator, radix matching, decode completion and delayed restores run as assembled code. Token identity, residency, ownership discipline and truthful copy completion remain inputs. |
 | `Factory/Decision` | Four passing reports in order on the same subject, expiry, revocation, independent authorization and the exact 2% duration threshold. | The hosted conformance controller checks supplied records. Managed device images refuse promotion. `hsm_faster` compares two unsigned durations using full-width products. Real authentication, clock, identities, qualification, measurements and signing are external. |
 
+The standalone GPU page-table comparison includes a rejected 1 GiB
+leaf and an attempted descent through a 2 MiB leaf whose physical
+address aliases the synthetic table arena. Every refused map must leave
+the context and arena unchanged. Separate assembly checks reject an
+unaligned arena base and a malformed directory entry targeting the
+first unused table. No device uses these test mappings.
+
 [EFI probes](../tests/verification/test_assembly.py) execute the boot-service
 thunk and the retry loops from both entry sources. Controlled services vary
 the map key, map size, failures and success through the fourth attempt.
+The separate `handoff` model starts with four map/exit pairs available.
+A map error halts the loop. An exit error consumes an attempt and requires
+a fresh map if the budget remains. Both routines test the EFI error bit,
+so nonzero warnings can still advance the loop. The proofs characterize
+the map and exit transitions and exclude admission of a ninth service
+return for every history. This count assumes each firmware call returns.
+The comparison uses observed call order and terminal outcomes for both
+loops with supplied status words. The bounded model derives refusal after the fourth failed exit. Neither
+model verifies firmware's map-key validation or service availability.
 The hosted M2 path stops before the smoke and engine dispatches when the initial
 GPUVM invalidation never completes. Initial setup and later protection changes
 share a 2,000-poll spin followed by up to 100 one-millisecond delays and
@@ -592,7 +706,13 @@ For serving, the prefix probe varies token divergence and missing sliding-window
 pages. It compares the longest usable full-page prefix, page arrays and tail
 node for a 128-token window. Decode replay checks acceptance clamping, page
 ceilings and both pools' released tails. The scheduler refuses length or
-rounding overflow before updating the request. These probes cover the tested
+rounding overflow before updating the request. For active prefill and
+decode requests, cancellation replay compares both pools with Lean after
+release, a repeated cancellation and reallocation. It checks slot metadata,
+neighboring rows, missing window pages, surviving references and free-stack
+order. A separate instruction check verifies the index save in the local
+slot before slot cancellation. The C preemption test also has a 60-second
+timeout. These probes cover the tested
 routines and layout, with no end-to-end inference or concurrency claim.
 
 For a restore, the first refused copy leaves the plan with the caller. After any
@@ -616,7 +736,14 @@ The [DSV4.1 host adapter](../arch/gfx1250/engines/dsv41_flash/host/serve/dsv41_o
 holds IDs only in its deferred records. Its serialized tick asks
 `kv_offload_renew_ids` to renew exhausted generations after the last record
 and copy are gone. Assembly checks that slot zero has retired, the copy
-queue is empty and every slot is free. The owner fixture tests all 64 slots.
+queue is empty and every slot is free. The [compiled owner
+fixture](../tests/verification/restore_owner.c) starts with 64 cancelled
+restores at generation 32,767 and retires one copy at a time. The scheduler
+stub refuses once before accepting each fallback. It checks the live token
+and ID in each deferred record, ownership transfer and disposal. A linker
+wrapper observes calls to the real assembly renewal routine. The test
+compares 128 tick decisions and all resulting generations with
+`Offload.renew`, counting even a deferred fallback as held until submission.
 At continuous load, 64 × 32,767 admissions without such an idle point still
 force fallback to recomputation until renewal. Other owners must implement
 the same lifetime rule. If another slot retires before slot zero, capacity
@@ -639,12 +766,26 @@ a demotion without a deferred record, an untracked busy slot and the server
 exit path. Device teardown after a timeout still needs qualification.
 
 **Page references.** [paged_kv.asm](../serving/paged_kv.asm) returns 1 on retain
-and 0 for an invalid, free or saturated page. Tests include the final legal
+and 0 for an invalid, free or saturated page. Retain and release use the
+low 32 bits of the page ID for both bounds and addressing. A subprocess
+sets bit 55 in the argument register and checks allocation order after
+shared and final releases. Tests include the final legal
 retain and refusal at 65,535, plus rollback on failed acquisition. A failed
 scheduler hit falls back to cold prefill. The radix and restore paths must
 publish only references they have acquired. The lease proof relates successful
 retention followed by restore finish to a surviving reference. Clients still
 must release only references they own.
+
+The [source inventory](../tests/verification/test_serving.py) checks named
+restore and page clients in assembly and C-family files under `arch`,
+`baremetal`, `hotswap` and `serving`. The DSV4.1 adapter is the only
+production restore owner found. Page ownership passes through the pool,
+scheduler, radix tree, host tier and offload assembly. The [object
+check](../tests/verification/test_abi.py) examines the test and branch
+at all seven direct external retain calls in the selected objects. These
+checks do not cover generated or indirect users, other languages, aliases,
+unselected build variants or clients outside the tree. They cannot
+authenticate the owner of an arbitrary release.
 
 `Pages.pair_rollback` proves that a failed two-pool retain leaves both model
 pools unchanged after compensation. A new radix node is cleared before it is
@@ -667,7 +808,7 @@ checks that stripping a sliding-window page unlinks it from the eviction
 list while preserving the full page.
 
 [Batch.trim_span](../formal/Plasm/Serving/Batch.lean) characterizes which
-pages eligible for a visit after a successful strict append with fewer
+pages are eligible for a visit after a successful strict append with fewer
 than 2³² complete pages. The strict path assumes checkpointing is enabled.
 A final commit can repeat an append without advancing the page count.
 An unchanged or smaller count visits no pages. Zero keep
@@ -679,7 +820,12 @@ keep pages in a visited span. A hosted probe
 captures the cursor and span arguments at the assembly boundary, checks
 the resulting pages and reference counts and compares with Lean. It covers
 prompt cache hits, the first append, refills, a checkpoint, reply pages and
-both cursor settings. `Batch.cursor_fresh` assumes a monotone eviction
+both cursor settings. The strict trim probe also checks the sliding-window
+page ID and live flag after each visit. It repeats both cursor cases
+with a synthetic `RADIX_NODE_PINNED_SYS` page in the first trim span.
+No current production caller sets this bit.
+
+`Batch.cursor_fresh` assumes a monotone eviction
 count and a saved low word from that tree. It proves the epoch gate rules
 out reuse at or after eviction 2³², even if the low word matches.
 
@@ -745,7 +891,10 @@ checks the request against the selected contract ID, multiplier 1, shift 2
 and group size 256. The assembly operation `HM_COPY` also requires a 24-byte
 shared-address argument block and checks both full extents, alignment, overlap,
 permissions, ordering and matching counts. The mock tests rejection and rounding,
-including a span ending exactly at 2⁶⁴. The device test uses pinned coherent
+including a span ending exactly at 2⁶⁴. It distinguishes adjacency from a
+one-byte overlap in both address orders and checks zero count with
+nonempty buffers, null bounds, missing data and a failed first drain.
+The device test uses pinned coherent
 buffers and the golden image only.
 
 ### Registry and managed protocol
@@ -788,9 +937,23 @@ the token. Either an emergency or a failed stream rebuild blocks new batches
 until idle, invalidation and checkpoint restoration are reported. Each new
 publication, emergency or successful recovery requires a fresh clear before
 fetch. Only an accepted packet can discharge that obligation.
-The caller must submit the entire intended step,
-route all writers through admission and keep buffers pinned. The model cannot
-infer a missing call from an engine that closes early.
+The general controller relies on the caller to submit the entire intended
+step, route all writers through admission and keep buffers pinned. Its
+nonempty check cannot detect a missing call from an engine that closes early.
+
+The two flat managed images have fixed workloads. The Linux supervisor
+requires exactly one checked copy on slot zero. A generic enqueue cannot
+bypass copy admission. The managed firmware requires two slot-zero
+dispatches of 5,003 elements with the boot argument address and zero
+requested LDS. An extra or mismatched submission with the current token
+poisons the batch before it can write a packet. A short batch fails
+after drain. `Managed.fixed_batch` proves the extra guard succeeds exactly
+when the count matches and every per-submission check passed. It takes
+each check result as input. The host compares 10 Linux histories using
+the linked supervisor and a mock queue, and 19 firmware histories using
+the simulated M2 path. These include omitted, extra and substituted
+operations. This checks the two fixtures. It cannot establish a complete
+inference step or the lifetime of the buffers that the caller supplies.
 
 The [decision rule](../formal/Plasm/Factory/Decision.lean) requires ordered
 admission, contained trial, numerical parity and timing reports. The permit
@@ -819,6 +982,7 @@ Do not mix raw calls or another manager with this session.
 * Begin writes batch and publication sequence. Carry both with session and owner
   on every enqueue, close and finish. Use `HM_COPY` for checked copies. Generic
   enqueue relies on its engine to validate the operation-specific inputs.
+  The Linux copy supervisor refuses generic enqueue.
   A lost enqueue poisons the batch. Close it and finish the drain before reuse.
   Wait for a completed finish before releasing data or consuming results.
 * In the conformance build, promotion reconstructs nine subject fields from
@@ -928,6 +1092,7 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `matrix base size rows stride bytes`, `partition count ranks index` | Row-span verdict or owning rank. |
 | `pm4 capacity chunk reserve`, `aql capacity [headroom]` | `send size`, `read pos`, `fence size`, `arrive pos`, `finish`. Replies include written, read, marker, completed and lost. PM4 uses dwords, chunk 0 charges actual size. AQL uses slots with default headroom 64. |
 | `pm4-start capacity floor written budget keep` | Start position after wrap padding, or refusal. The Linux dispatch budget is 64 and the reserve is 128. |
+| `handoff` | `map status` and `exit status` take decimal 64-bit EFI returns. A successful map yields `service`. Exit yields `ok`, `retry` or terminal `denied`. A failed map, wrong event order or further event after termination yields `denied`. |
 | `vm capacity`, `private-vm capacity`, `boot` | VM uses `map va pa size system execute write` and `walk va`. Private VM refuses system pages and overlapping physical write and execute access. Boot accepts `service`, `exit current`, `edit`, `ack version`, `dispatch`, `timeout`. |
 | `pages capacity` | `alloc`, `retain id`, `release id` report free count and each reference count. Replay caps the pool at 256 pages. `pages 1 refs` initializes one page with a 16-bit count for boundary tests. |
 | `restore` or `restore lastGeneration` | Start from an idle slot. `start queued refusedNext`, `complete id`, `cancel id`, `finish id` report generation, busy, pending and cancelled. |
@@ -968,6 +1133,9 @@ copy image with 256 threads per group and 512 rounded threads.
 * `hs-replay` accepts `layout actual total entry code guard cell flags generation`
   or a history headed by `raw gpu queue [no-rebind]`, `raw-copy gpu queue`,
   `batch gpu queue` or `copy gpu queue`.
+  The separate `fixed-batch required [checks...]` query takes a required
+  count of one or two and up to 4,096 success bits in submission order.
+  It returns `success` or `failed` for the extra finish guard.
   The latter two exercise the managed interface. These are symbolic fixtures.
 * Use `stage cell slot generation evidence`, `release cell serial`, `rollback slot outcome`
   and `emergency outcome`. Evidence can be `ok`, `changed`, `writable`, `untrusted`,

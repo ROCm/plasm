@@ -1104,8 +1104,7 @@ kv_offload_restore_state:
 ; ----------------------------------------------------------------------------
 ; RestoreRec *ofl_rid_rec(eng [rdi], u32 id [esi]) -> record, or NULL if the
 ; id is out of range or stale. Leaves the slot in esi (zero-extended rsi).
-; Private leaf: no stack use, no calls, so callers may call it with the
-; stack 8 mod 16 (state and cancel do). Keep it a leaf.
+; Private leaf. State and cancel use the normal aligned call sequence.
 ; ----------------------------------------------------------------------------
 ofl_rid_rec:
     mov     edx, esi                        ; u32 id: upper half unspecified

@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT
 
 ; Two-device fixture for recorded AQL replay. The short cases use slots
-; 0 and 1 one lap into each queue. LONG exercises a full lap and one tail.
+; 0 and 1 one lap into each queue. LONG provides a full ring and 4097 source packets.
 %ifdef STAMP
     %define RESERVE_TEST
 %elifdef BARRIER
@@ -10,9 +10,26 @@
 %endif
 %ifdef RESERVE_TEST
     %imacro pause 0
+%ifdef BARRIER
+        push rax
+        mov rax,[signal]
+        mov [waiting],rax
+        mov rax,[signal+8]
+        mov [waiting+8],rax
+        pop rax
+%endif
         mov ecx,1                       ; expire the wait on this iteration
 %ifdef PROGRESS
         mov qword [queues+AMD_Q_READ_DISP_ID],17
+%endif
+        pause
+    %endmacro
+%elifdef GROUP_WAIT
+    ; Shorten a bounded wait, optionally providing enough room for the tail.
+    %imacro pause 0
+        mov ecx,1
+%ifdef PROGRESS
+        mov qword [queues+256+AMD_Q_READ_DISP_ID],18
 %endif
         pause
     %endmacro
@@ -66,17 +83,22 @@ stamp_value: dq -1
 carry: db 0xff
 signal_va: dq signal
 done_va: dq done
+waiting: times 2 dq 0
+observed: times 16 dq 0
 %endif
 outend:
 %ifdef BARRIER
 align 64
-signal: times 8 dq 0
-done: times 8 dq 0
+signal: times 64 db 0xcc
+done: times 64 db 0xdd
 %endif
 
 section .bss
 %ifdef LONG
 long_ring: resb MGPU_AQL_RING_PKTS*64
+%endif
+%ifdef SECOND_WRITE
+wrap_ring: resb MGPU_AQL_RING_PKTS*64
 %endif
 queues: resb 2*256
 profile_out: resb 4096
@@ -103,6 +125,25 @@ _start:
 %ifdef LONG
     lea rax,[long_ring]
     mov [g_gpus+GpuCtx.va_ring],rax
+%endif
+%ifdef SECOND_READ
+    mov rax,SECOND_READ
+    mov [queues+256+AMD_Q_READ_DISP_ID],rax
+%endif
+%ifdef SECOND_CACHE
+    mov rax,SECOND_CACHE
+    mov [g_gpus+GpuCtx_size+GpuCtx.rd_cache],rax
+%endif
+%ifdef SECOND_WRITE
+    lea rax,[wrap_ring]
+    mov [g_gpus+GpuCtx_size+GpuCtx.va_ring],rax
+    mov rax,SECOND_WRITE
+    mov [g_gpus+GpuCtx_size+GpuCtx.wptr_val],rax
+    dec rax
+    mov [g_gpus+GpuCtx_size+GpuCtx.last_kick_wptr],rax
+    mov [queues+256+AMD_Q_WRITE_DISP_ID],rax
+    dec rax
+    mov [bells+8],rax
 %endif
 %ifdef NULL_BUFFER
     mov qword [buffers+8*NULL_BUFFER],0
@@ -135,8 +176,28 @@ _start:
 %else
     lea rsi,[signal]
     lea rdx,[done]
+%ifdef INVALID_GPU
+    mov edi,INVALID_GPU
+%endif
+%ifdef NULL_SIGNAL
+    xor esi,esi
+%endif
+%ifidn BARRIER,kfd_mgpu_select_queue
+    mov dword [g_q2_on],1
+    mov esi,SELECT
+%endif
     call BARRIER
     setc [carry]                         ; before any test or stack adjustment
+%ifidn BARRIER,kfd_mgpu_wait_sig
+    cmp rdx,[done_va]
+    je .restored
+    ud2
+.restored:
+%endif
+    lea rsi,[signal]
+    lea rdi,[observed]
+    mov ecx,16
+    rep movsq
 %endif
 %elifdef DIRECT
     mov edi,DIRECT
@@ -171,7 +232,41 @@ _start:
     mov [queued+i*4],eax
 %assign i i+1
 %endrep
+%ifdef SECOND_WRITE
+    ; Return the two slots starting at the original logical producer.
+%assign i 0
+%rep 2
+    lea rsi,[wrap_ring+((SECOND_WRITE+i) & MGPU_AQL_RING_MASK)*64]
+    lea rdi,[rings+128+i*64]
+    mov ecx,8
+    rep movsq
+%assign i i+1
+%endrep
+%endif
 %ifdef LONG
+%ifndef DIRECT
+    ; Check every byte, including unused slots. A refused recording
+    ; must leave the complete destination untouched.
+    lea rsi,[packets]
+    lea rdi,[long_ring]
+    mov ecx,[queued]
+    shl ecx,3
+    cmp ecx,MGPU_AQL_RING_PKTS*8
+    ja .bad
+    test ecx,ecx
+    repe cmpsq
+    jne .bad
+    lea rcx,[long_ring+MGPU_AQL_RING_PKTS*64]
+    sub rcx,rdi
+    shr rcx,3
+    xor eax,eax
+    repe scasq
+    jne .bad
+    jmp .checked
+.bad:
+    ud2
+.checked:
+%endif
     lea rsi,[long_ring]
     lea rdi,[rings]
     mov ecx,16

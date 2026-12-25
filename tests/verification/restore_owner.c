@@ -7,12 +7,33 @@
 #undef main
 #include <assert.h>
 #include <stdlib.h>
+#include <stdio.h>
 
-static int ready;
+static int ready, renewed;
+static unsigned transfers, renewals;
+
+extern int32_t __real_kv_offload_renew_ids(OflEngine *e);
+
+// Observe the compiled adapter at the renewal boundary, then call the assembly.
+int32_t __wrap_kv_offload_renew_ids(OflEngine *e) {
+    Dsv41ServeOffload *o = (Dsv41ServeOffload *)e;  // eng is the first member
+    assert(!o->n_def && !e->ops_count);
+    for (unsigned i = 0; i < OFL_MAX_DEFER; ++i)
+        assert(!o->def[i].used && !o->def[i].tok && o->def[i].rid <= 0);
+    ++renewals;
+    renewed = __real_kv_offload_renew_ids(e);
+    return renewed;
+}
 
 int dsv41_serve_submit_owned(Dsv41Serve *s, uint64_t id, uint32_t *tok, uint32_t len, uint32_t max_new,
                              uint32_t ignore_eos) {
-    return ready ? 0 : -1;
+    if (!ready) return -1;
+    if (tok) {
+        assert(id == transfers && len == 16 && *tok == 42 + id);
+        ++transfers;
+        free(tok);
+    }
+    return 0;
 }
 
 static uint64_t pending(void *ctx) {
@@ -124,9 +145,73 @@ static void shutdown_unowned(int server_exit) {
     assert(!s.ofl && !e->ops && !e->restores);
 }
 
+// A cancellation tick can retire copies but cannot allocate a new ID.
+// Observe generations before the tick and occupancy after polling. Renewal
+// changes only generations, so these are the inputs at the idle boundary.
+static int trace_tick(Dsv41Serve *s) {
+    Dsv41ServeOffload *o = s->ofl;
+    OflEngine *e = &o->eng;
+    unsigned before[OFL_MAX_DEFER];
+    for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) before[i] = e->restores[i].gen;
+    renewed = 0;
+    int busy = dsv41_offload_tick(s);
+    printf("%u %u %d", o->n_def, e->ops_count, renewed);
+    for (unsigned i = 0; i < OFL_MAX_DEFER; ++i)
+        printf(" %u", 2 * before[i] + (e->restores[i].state != 0));
+    for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) printf(" %u", e->restores[i].gen);
+    putchar('\n');
+    return busy;
+}
+
+// All 64 generations are exhausted. Retire cancelled copies one ticket at
+// a time. After each completion the scheduler refuses once before accepting.
+static void tick_cancelled(void) {
+    static OflRestore slots[OFL_MAX_DEFER];
+    static OflOp ops[OFL_MAX_DEFER];
+    static Dsv41ServeOffload o;
+    Dsv41Serve s = {.ofl = &o};
+    o.n_def = OFL_MAX_DEFER;
+    o.eng = (OflEngine){.rs_cap = OFL_MAX_DEFER, .restores = slots, .ops = ops,
+                       .ops_count = OFL_MAX_DEFER, .ops_cap = OFL_MAX_DEFER, .copy_done = done};
+    for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) {
+        OflDeferred *d = &o.def[i];
+        *d = (OflDeferred){.req_id = i, .tok = calloc(16, sizeof *d->tok), .len = 16, .used = 1,
+                           .rid = (32767 << 16) | i};
+        assert(d->tok);
+        *d->tok = 42 + i;
+        slots[i] = (OflRestore){.state = 3, .gen = 32767, .pending = 1, .last_node = UINT32_MAX, .tokens = d->tok};
+        ops[i] = (OflOp){.ticket = i + 1, .kind = 2, .rid = i};
+    }
+    for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) {
+        completed = i + 1;
+        ready = 0;
+        assert(trace_tick(&s) == 1);
+        assert(!renewals && transfers == i && o.n_def == OFL_MAX_DEFER - i);
+        assert(o.eng.ops_count == OFL_MAX_DEFER - i - 1);
+        for (unsigned j = 0; j < OFL_MAX_DEFER; ++j) {
+            OflDeferred *d = &o.def[j];
+            assert(slots[j].gen == 32767 && slots[j].state == (j <= i ? 0 : 3));
+            if (j < i) {
+                assert(!d->used && !d->tok);
+            } else {
+                assert(d->used && d->tok == slots[j].tokens && *d->tok == 42 + j);
+                assert(d->rid == (j == i ? -1 : (32767 << 16) | (int)j));
+            }
+        }
+        ready = 1;
+        int last = i + 1 == OFL_MAX_DEFER;
+        assert(trace_tick(&s) == !last);
+        assert(renewals == (unsigned)last && transfers == i + 1);
+    }
+    assert(!o.n_def && !o.eng.ops_count);
+    for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) assert(!slots[i].gen);
+}
+
 int main(int argc, char **argv) {
     shutdown_active();
     shutdown_unowned(argc > 1);
+    tick_cancelled();
+    ready = 0;
     static OflRestore slots[OFL_MAX_DEFER];
     static OflOp op = {.ticket = 1};
     static Dsv41ServeOffload owner;

@@ -29,7 +29,7 @@ struc HsManager
     .open:          resb 1
     .closed:        resb 1
     .lost:          resb 1
-    .submitted:     resb 1
+    .submitted:     resb 1        ; count in flat images, Boolean otherwise
     .recovering:    resd 1
     .clear:         resd 1
     .minimum:       resd HS_CELL_CAP

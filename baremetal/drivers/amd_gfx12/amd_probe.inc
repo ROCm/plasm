@@ -445,6 +445,7 @@ gpu_probe:
     push r13
     push r14
     push r15
+    sub rsp,8                       ; aligned calls and one saved temporary
 
     ; Clear dynamic IP base table
     lea rdi,[amd_ip_bases]
@@ -670,7 +671,7 @@ gpu_probe:
     jmp .copy_seg
 
 .show_ip:
-    push rcx
+    mov [rsp],rcx
     say k_amd_ip_pfx
     movzx eax,word [rbx+0]
     call amd_print_dec
@@ -688,21 +689,21 @@ gpu_probe:
     call emit
     movzx eax,byte [rbx+6]      ; revision
     call amd_print_dec
-    pop rcx
+    mov rcx,[rsp]
     test ecx,ecx
     jz .show_ip_nl
-    push rcx
+    mov [rsp],rcx
     mov esi,[rbx+8]             ; base_address[0]
     lea rdi,[k_amd_ip_b0]
     call amd_field_reg
-    pop rcx
+    mov rcx,[rsp]
     cmp ecx,2
     jb .show_ip_nl
-    push rcx
+    mov [rsp],rcx
     mov esi,[rbx+12]            ; base_address[1]
     lea rdi,[k_amd_ip_b1]
     call amd_field_reg
-    pop rcx
+    mov rcx,[rsp]
 .show_ip_nl:
     call nl
 
@@ -722,6 +723,7 @@ gpu_probe:
     say k_amd_ipd_fail
 
 .done:
+    add rsp,8
     pop r15
     pop r14
     pop r13

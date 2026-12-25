@@ -747,6 +747,7 @@ amd_m1_init:
     push r13
     push r14
     push r15
+    sub rsp,8                       ; aligned calls and one saved temporary
 
     say k_m1a_banner
 
@@ -802,9 +803,9 @@ amd_m1_init:
     jz .thm_pos
     sub eax,49
 .thm_pos:
-    push rax
+    mov [rsp],rax
     say k_m1a_temp
-    pop rax
+    mov rax,[rsp]
     call amd_print_dec
     say k_m1a_degc
 .skip_thm:
@@ -991,13 +992,13 @@ amd_m1_init:
     jmp .bl_find
 
 .bl_found:
-    push rdx
+    mov [rsp],rdx
     mov edi,REG_MPASP_C2PMSG_35
     mov esi,0x80000000
     mov edx,0x80000000
     mov ecx,1000
     call amd_psp_wait_c2p
-    pop rdx
+    mov rdx,[rsp]
     test eax,eax
     jz .psp_no_bl
 
@@ -1539,6 +1540,7 @@ amd_m1_init:
     call amd_m2_init
 
 .done:
+    add rsp,8
     pop r15
     pop r14
     pop r13

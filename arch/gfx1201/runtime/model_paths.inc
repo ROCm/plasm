@@ -173,6 +173,7 @@ mp_load_env_dir:
 mp_resolve_path:
     push r12
     push r13
+    sub rsp,8
     mov r12,rdi                 ; dst
     mov r13,rsi                 ; rel
 
@@ -234,6 +235,7 @@ mp_resolve_path:
 
 .ret_dst:
     mov rax,r12
+    lea rsp,[rsp+8]
     pop r13
     pop r12
     ret

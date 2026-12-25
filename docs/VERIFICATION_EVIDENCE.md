@@ -10,7 +10,7 @@ the remaining device and recovery requirements.
 
 ## Source and build checks
 
-The source tree before adding this record was `6d7363f3d14486861d27276f880cb63a6dbe4de7`.
+The source tree before adding this record was `684aae9a905c68a699c3773386f4133f510d85d9`.
 The following command includes the mode, object type, object ID and path
 for every tracked file except this record itself. Use a clean checkout of
 the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
@@ -19,11 +19,11 @@ makes this a historical record.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# ae0199304a40aefbd06e68e11ef02e9ad5e3a7360207a1b8add7e792a25ead88  -
+# 823cf6a5a459703b9768a88d3c1ca0c627b31f91888af03dcf90f2389cc1fca0  -
 ```
 
-On separate clean exports, `make check-formal` checked 2,425 declarations,
-130 public signatures, 624 dependencies of the statements, 110 comparison
+On separate clean exports, `make check-formal` checked 2,479 declarations,
+137 public signatures, 643 dependencies of the statements, 119 comparison
 tests and six audit tests. `make test-cpu` passed the available cases,
 including 37 Linux and 19 firmware device-model scenarios. Optional Python
 dependencies limited the client and tokenizer comparisons in that run.
@@ -63,15 +63,15 @@ make -C arch/gfx1201/tests/hotswap all verify managed-copy
 
 ```text
 ed45512955e5af947efedff7b0d60dfe8fb7afce05a36602c14e2125e33843fe  hotswap
-be040bb1a0f989bf85b1ce8cbee80eb0508fd5512a85347cc58b74052b46011a  managed_copy
-b31f29594b9613476796bc395323f2fac16647f964f8fae780da9c7e66010265  managed_copy_vram
+0571e5bf2898fc7bb9dc420b1da3d8effe5212ad6c8210f8bf593defe0b0bbcf  managed_copy
+c9cb08bc33be8d03b69fe4a730aac92631e2e75341595e707a04db5e23055638  managed_copy_vram
 bdbd2d9a55918ef6b450798cbf6e2bb4961c508f2ee5c33fbfe30262299c9420  mgpu1201
-f33951745ae2932d5d7d8db38b9502f01820f41fd752b54673eccc4c2c4b3d51  mgpu1250
+1146e26be03942fff2fa59ccf13d22d8b72134f2ce3706d8e3d2cdcf4a063c6a  mgpu1250
 bf339d0e34c27e1bdf93b1222539ab79481cd344fb17e29f3f67313fd0e5f14f  smoke1030
-82e01b166b0b3fb734ceac19f5e61e2e8ac7415d00c16cb598966adaf5888820  smoke1100
-afee38b5749d94612aeb45c9bb975e4ada1ab347f5fdcfe091ec868c6d8f926d  smoke1151
+1f490d94a1a82a15910f52dccdcb99376aae03ffa8f238e66b5e4a7c41003d1a  smoke1100
+44441b46e681a1c55fa2a3ee9bcfcb60c386a66f6546fa9ec8d6ee68210adffb  smoke1151
 d36141b3a093b161aacf7771c54149f0f60ceef94db4946844f66290be95f334  smoke1201
-eafa4235ef388cae43a509c50b89a0f0a447d5b23ab86bf7f2a0feeba28a222e  smoke1250
+d6b876e22df8aa5f67a5187a49773825b032607fcff4cd31ac8c411a447c7ab3  smoke1250
 e99854e012d6e752639912a7fecc00ccad87526e61cecee77ab327035cfc0355  smoke90a
 bc1fe7676ea3a96821ef9c6aa9ffdf11d2d21b3a6321d75338d72c0811f1bdc7  smoke942
 fb89a75177335024ae58bdfdc732a1e0c3dc483c9ef5f22cd5e1bf5f499b9172  smoke950
@@ -79,20 +79,28 @@ fb89a75177335024ae58bdfdc732a1e0c3dc483c9ef5f22cd5e1bf5f499b9172  smoke950
 
 ## What ran
 
-The three gfx1201 replacement and managed programs and the gfx90a
-and gfx942 smoke programs ran on Linux from the source tree identified
-above. The CDNA reruns use the updated process exit paths. They check
-successful work on the device. A separate host test checks failure from
-a worker thread. Other smoke and P1 observations use binaries from tree
-`46ee6cc2ff6841689387fabac8f5d9b998149602`. The programs used on
-those devices have identical SHA-256 digests in this rebuild. The
-gfx1250 multi-device program changed when the barrier status was
-corrected. Neither gfx1250 program has been tested on hardware.
+The single-card gfx1201 observations below use the rebuilt programs.
+I retested both managed clients on the large-BAR R9700 and the GTT
+client on the small-BAR R9700 and RX 9070 XT. The supervisor now
+requires exactly one checked copy per batch. I also reran both
+gfx11 P1 programs after aligning their failure paths. These device
+runs follow the success path. The refusal and its diagnostic are
+checked on the host. The gfx1030 and three Wave64 results and the
+two-, three- and four-card smoke runs use previous observations from tree
+`7e2686030920ec85c10d8a1e53b5022032dd4d1c` with byte-identical smoke
+programs. Only the smoke results carry over from those multi-card
+allocations. The eight-card run used the rebuilt programs. Both gfx1250 programs
+changed in this revision. Direct PM4 now refuses nonzero LDS and
+grouped AQL replay requires room for each full recording. The multi-device
+AQL writer checks the device index, group memory and cluster counts
+before advancing a producer. Neither program has run on physical gfx1250. The changed Qwen4 and GLM engine
+calls were checked in assembled objects. The smoke tests do not run
+those engines.
 
 Each Linux run used a dedicated GPU allocation. The harness checked
 file digests, KFD target, device count and PCI ID before executing the
-programs. One allocation returned a different SKU and stopped at the PCI
-check. Requests without an allocation contributed no observations.
+programs. Requests without an allocation or the expected PCI ID
+contributed no observations.
 
 | Target and device | Observed result |
 | --- | --- |
@@ -100,10 +108,28 @@ check. Requests without an allocation contributed no observations.
 | gfx1201, Radeon AI PRO R9700, PCI `0x7551`, large BAR | 256 lanes, 277 checks each in GTT and VRAM with zero failures. Both managed golden copies passed in each code placement. |
 | gfx1201, Radeon RX 9070 XT, PCI `0x7550` | 256 lanes, 277 checks each for GTT and CPU-visible VRAM with zero failures and both managed golden copies with GTT code. |
 | gfx1201, two, three and four R9700s | Multi-device smoke passed on each allocation. Only single-device replacement was exercised. |
+| gfx1201, eight Radeon AI Pro R9700S devices, PCI `0x7551` | Multi-device smoke passed all 56 directed peer pairs. On a single device, 256 lanes, 277 raw checks per placement and both managed copy sizes passed with GTT and VRAM code. |
 | gfx1100, Radeon RX 7900 XTX and gfx1151, Radeon 8050S | P1 queue, 256 words, 20,000 dependent dispatches and GPU read-modify-write at 4 GiB minus 8 KiB. |
 | gfx1030, Radeon PRO V620 | 256 of 256 lanes. |
-| gfx90a, Instinct MI210, gfx942, Instinct MI300X and gfx950, Instinct MI350X | Each completed a barrier, 16,384 lanes and 200 enqueues followed by sync. |
+| gfx90a, Instinct MI210, gfx942, Instinct MI300X and gfx950, AMD Instinct MI355 OAM (device ID 30112) | Each completed a barrier, 16,384 lanes and 200 enqueues followed by sync. |
 | gfx1250 | Both smoke programs built. No device execution. |
+
+On the eight-card allocation, each R9700S reported 34,208,743,424
+CPU-visible VRAM bytes. The multi-device smoke used the argument `8`.
+It wrote peer buffers and checked the owner's results. The replacement
+and managed clients ran separately on a single device. None of these
+results establish multi-device live replacement.
+
+Both gfx11 P1 tests passed before and after the failure path changed.
+Compared with the previous builds, all 81 byte differences per binary
+lie in `fail` between file offsets 0x1000 and 0x105b inclusive. The
+entry address, success path, runtime and kernels are unchanged.
+
+One other RX 9070 XT allocation failed in the unchanged smoke program
+before either replacement test ran. At the dispatch timeout the reported
+read index was 0, the write index 73 and the signal 0 instead of 1. The
+RX result in the table is from a different allocation. The failure cause
+and recovery remain unknown.
 
 The gfx1201 hot-swap fixture ran with `200 ro`. It checked replacement,
 rejection and rollback using test kernels. The separate managed path
@@ -114,7 +140,10 @@ and a mapped HDP flush page. The managed clients use read-only code in
 GTT or CPU-visible VRAM. Their data buffers stay in GTT. Neither test
 demonstrates authorized production promotion or recovery after device loss.
 
-A separate MI350X experiment used the gfx950 assembly `ktest` runner.
+A separate AMD Instinct MI350 OAM experiment (device ID 30112) used
+the gfx950 assembly `ktest` runner. These are the reported product names.
+Both this board and the MI355 OAM above reported the marketing name
+AMD Instinct MI350X and the same device ID (0x75a0).
 An independent rebuild of the runner and four-launch input from this
 snapshot matched the tested bytes. The input used 4,133 values including
 ties and a short final group for top-k, a top-16 merge, a 2,048-element

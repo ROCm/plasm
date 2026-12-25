@@ -1535,10 +1535,11 @@ amd_m2_init:
     movzx rsi,ecx
     lea rdi,[k_m2a_mis]
     call amd_field_reg
-    pop rsi
+    mov rsi,[rsp]
     lea rdi,[k_m2a_exp]
     call amd_field_reg
-    pop rsi
+    mov rsi,[rsp+8]
+    add rsp,16
     lea rdi,[k_m2a_got]
     call amd_field_reg
     call nl

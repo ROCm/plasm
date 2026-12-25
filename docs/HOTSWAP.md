@@ -1,10 +1,11 @@
 # Live Kernel Hot-Swap (RFC-001, first deliverable)
 
-Plasm can replace a GPU kernel while the process and the compute queue stay up: no restart, no
-re-initialization, no edited command packet. The mechanism is pure assembly (x86-64 NASM on the
-host, AMDGPU assembly on the GPU) and is implemented for the Radeon AI PRO R9700 (`gfx1201`) on both
-runtimes, Linux `/dev/kfd` and bare-metal UEFI. Its contract is target-agnostic from day one: the
-bundle format, the slot tables and the backend interface carry all eight Plasm targets.
+The Linux `/dev/kfd` test on the Radeon AI PRO R9700 (`gfx1201`) switches
+known kernels while the process and queue stay up. The Linux and UEFI
+backends use x86-64 NASM on the host and AMDGPU assembly on the device.
+The UEFI backend has been exercised with a simulated GPU. The separate
+UEFI guest runs have no GPU. Physical firmware replacement is unqualified.
+The bundle format, slot tables and backend interface cover all eight targets.
 
 This is the registry and swap mechanism of [RFC-001](SELF_EVOLUTION_RFC.md) section 3, plus the
 static gate (Gate 1) of section 5. The assemblers, the dry-run, parity and benchmark gates, and the
@@ -24,7 +25,7 @@ managed device builds refuse promotion, including when supplied with a
 well-formed test permit. Hosted conformance tests use a separate build to
 exercise the promotion predicate. The [qualification procedure](QUALIFICATION.md)
 describes what a protected supervisor and a real device trial would require.
-Use `supervisor.asm` for the managed ELF interface and
+Use `supervisor.asm` for the single-copy managed ELF batch and
 `make -C baremetal managed-efi` for the separate golden firmware test.
 See the [device checks](VERIFICATION.md#device-checks) for the golden copy test.
 

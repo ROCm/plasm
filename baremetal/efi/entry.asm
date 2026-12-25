@@ -128,14 +128,15 @@ efi_main:
     call runtime_init_cpu_and_paging
     lea rsp,[rt_stack_top]
     and rsp,~15
-    sub rsp,8                       ; align for SysV ABI call
 
 %ifdef HAVE_SMP
     ; 5b. Wake all Zen 5 APs (up to 64 cores with AVX-512 XCR0=0xE7) for L3 CPU DFlash2 drafting
     call smp_init
-    push rax
+    sub rsp,16
+    mov [rsp],rax
     say k_plasm_smp
-    pop rax
+    mov rax,[rsp]
+    add rsp,16
     call putdec64
     say k_plasm_smp_end
 %endif

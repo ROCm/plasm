@@ -9,7 +9,7 @@
 ; Exports:
 ; - kv_pool_init(KvPool *pool, u32 num_pages, void *mem_arena)
 ; - kv_pool_alloc(KvPool *pool) -> i32 page_id (-1 if empty, ref_cnt = 1)
-; - kv_pool_retain(KvPool *pool, u32 page_id)
+; - kv_pool_retain(KvPool *pool, u32 page_id) -> u32 acquired (1 on success)
 ; - kv_pool_release(KvPool *pool, u32 page_id) -> i32 freed (1 if freed, 0 else)
 ; - kv_pool_free_count(const KvPool *pool) -> u32
 ; - kv_hybrid_evict_swa_window(KvPool *swa_pool, u32 *swa_block_table, u32 seq_len) -> u32 evicted
@@ -121,6 +121,7 @@ kv_pool_retain:
 kv_pool_release:
     cmp     esi, [rdi + KvPool.num_pages]
     jae     .not_freed
+    mov     esi, esi                        ; only the low 32 bits are an argument
     mov     rax, [rdi + KvPool.ref_cnt]
     movzx   ecx, word [rax + rsi*2]
     test    ecx, ecx

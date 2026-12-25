@@ -6,9 +6,17 @@
 
 ---
 
+**Scope of this proposal.** The diagrams, latency targets and performance
+comparison describe the proposed system. The [current registry](HOTSWAP.md)
+has [Linux device results](VERIFICATION_EVIDENCE.md) for known test
+kernels. The UEFI replacement path has CPU simulation and guest tests.
+Physical boot with a GPU, containment, recovery, whole-step parity and
+protected promotion remain [unqualified](QUALIFICATION.md). The managed
+images refuse candidate promotion.
+
 ## 1. Motivation
 
-Plasm runs `Qwen4-35B-A3B` directly on AMD silicon—both over Linux `/dev/kfd` AQL queues and bare-metal UEFI—using native `gfx1201` GPU kernels and L3-resident Zen 5 AVX-512 CPU drafters.
+Plasm runs `Qwen4-35B-A3B` directly on AMD silicon—both over Linux `/dev/kfd` direct PM4 queues and bare-metal UEFI—using native `gfx1201` GPU kernels and L3-resident Zen 5 AVX-512 CPU drafters.
 
 However, hand-tuning kernels across changing model architectures, quantization formats (e.g., `Q4_K`, `Q8_0`, `IQ4_XS`, `EXL3` trellis), batch sizes, and coupled CPU+GPU speculative decoding pipelines (`DFlash2`) is bottlenecked by human iteration speed.
 
@@ -64,7 +72,7 @@ flowchart TD
     G4 -. "No speedup" .-> BOARD
 
     subgraph Registry["Regime-Specialized Kernel Registry (RegimeKey -> KSlot[] + OpStep[])"]
-        SLOT["O(1) Atomic Swap (<1 ms, no restart)\n(CPU: indirect call table\nGPU: rebake PM4 COMPUTE_PGM_LO/HI)"]
+        SLOT["Proposed swap target under 1 ms\nCPU indirect call table\nGPU epoch table and fresh PM4"]
         PERSIST["Persist Winning .asm + Evolution Corpus\n(Disk on Linux / NVMe-FAT32 on UEFI)"]
     end
 
@@ -78,9 +86,14 @@ flowchart TD
 
 ## 3. Double-Buffered Kernel Registry (`KSlot`)
 
-> **Implementation status (GPU, `gfx1201`).** The GPU side of this section and the static gate of section 5 are implemented in pure assembly for Linux `/dev/kfd` and bare-metal UEFI: see [HOTSWAP.md](HOTSWAP.md). Where the sketch below proved unsafe, the implementation supersedes it: the registry has 256 slots instead of 64; code, `RSRC1`, `RSRC2`, `RSRC3`, LDS and launch shape form one immutable kernel bundle that is published through a single pointer to an epoch table, instead of three fields updated in turn; and no queued or pre-baked PM4 packet is patched in place.
+> **Implementation status on `gfx1201`.** The [assembly implementation](HOTSWAP.md)
+> has 256 slots. Each immutable bundle combines code, `RSRC1`, `RSRC2`,
+> `RSRC3`, LDS and launch shape. One epoch-table pointer publishes the
+> selection. The host static checker issues a receipt that the assembly
+> loader checks. The original 64-slot sketch below is design history.
 
-Every performance-critical CPU and GPU kernel in Plasm is invoked through a fixed-size registry (`KSlot[64]`, 64-byte cacheline-aligned entries):
+The original proposal used a fixed-size registry (`KSlot[64]`, 64-byte
+cacheline-aligned entries).
 
 ```c
 struct KSlot {
@@ -99,9 +112,11 @@ struct KSlot {
 
 ### Atomic Hot-Swap Mechanics
 - **CPU (`Zen 5`):** Call sites dispatch via `call [rel kslot_table + slot*64 + KSLOT_ACTIVE_PTR]`. Promoting a candidate flips the staging page from `RW` to `RX` (W^X), executes an instruction serialization barrier, and performs a single aligned 64-bit store to `active_ptr` at a token boundary.
-- **GPU (`RDNA4 / gfx1201`):**
-  - **Linux `/dev/kfd`:** Staging code is written into an executable VRAM BO; `active_ptr`, `active_rsrc1`, and `active_rsrc2` are updated atomically before the next AQL/PM4 dispatch, followed by `L1/SQ` instruction cache invalidation.
-  - **Bare-Metal UEFI:** Staging code is written via BAR0 WC aperture into a pre-allocated VRAM code arena; the pre-baked PM4 stream patches `COMPUTE_PGM_LO/HI` and `COMPUTE_PGM_RSRC1/2` in place between decode steps, preceded by a `SURFACE_SYNC` / `ACQUIRE_MEM` ICACHE flush.
+- **GPU (`RDNA4 / gfx1201`)** uses fresh PM4 packets from the selected
+  launch records. The Linux backend supports GTT and accessible VRAM.
+  The firmware backend uses its reserved VRAM arena. Neither edits a
+  queued packet. See the [batch and admission rules](VERIFICATION.md#supervisor-interface-and-trust-boundary)
+  for the two managed test images and the limits of the raw interface.
 
 ---
 
@@ -204,7 +219,7 @@ Alongside ISA-level kernel evolution, Plasm uses a tiered cost model (**hardware
 | Dimension | Together Compiler (`TKCC`) | Plasm (`pl.asm`) Online Compiler |
 |---|---|---|
 | **Target Stack** | Python/CUDA datacenter engines (vLLM / SGLang / TRT-LLM) on NVIDIA H100/B200 | Zero-ROCm, zero-`libc` bare-metal UEFI & Linux `/dev/kfd` on AMD Zen 5 + RDNA4 (`gfx1201`) |
-| **Hot-Reload Latency** | **~9.0 s** (down from 467 s cold restart; dominated by 7.3 s CUDA-graph re-capture) | **< 1 ms** (in-memory `uasm_*` emit + atomic `KSlot` pointer / PM4 `COMPUTE_PGM` rebake) |
+| **Hot-Reload Latency** | **~9.0 s** (down from 467 s cold restart; dominated by 7.3 s CUDA-graph re-capture) | Design target under 1 ms (in-memory `uasm_*` emit + atomic `KSlot` pointer / PM4 `COMPUTE_PGM` rebake) |
 | **Codegen Target** | High-level Triton / CUDA C++ / engine forward-pass graphs | Direct native **`x86-64` AVX-512/VNNI** + **`gfx1201` RDNA4 ISA** (`VOPD`, `DP4A`, `WMMA`) |
 | **Kernel Fusion** | Forward-pass graph & megakernel rewrites | Linearized `OpStep[]` fusion windows with composite golden oracle & PM4 rebaking |
 | **Fidelity vs. Speed** | Two-tier persistent engines (fast few-layer + full-layer) on real traffic | Same two-tier persistent eval (`Gate 4a <5 ms` → `Gate 4b` full 40-layer) + Live Trace Ring |

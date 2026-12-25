@@ -186,7 +186,7 @@ probe:
         for file in ("entry.asm", "entry_smp_test.asm"):
             entry = (efi / file).read_text()
             macros = entry[entry.index("%macro boot_call") : entry.index('%include "efi/pe32plus.inc"')]
-            begin = entry.index("    mov r12d,4\n.ebs_retry:")
+            begin = entry.rindex("    mov r12d,", 0, entry.index("\n.ebs_retry:"))
             stop = entry.index("    call runtime_init_cpu_and_paging", begin)
             source = self.folder / (file + ".asm")
             source.write_text(
@@ -196,9 +196,9 @@ section .text
 global probe_exit
 probe_exit:
     push r12
-    mov [failures],edi
-    mov [map_error],esi
-    mov qword [attempts],0
+    mov [statuses],rdi
+    mov [observed],rsi
+    mov qword [calls],0
     lea rax,[table]
     mov [boot_services],rax
     lea rcx,[get_map]
@@ -209,34 +209,40 @@ probe_exit:
                 + macros
                 + entry[begin:stop]
                 + """
-    mov rax,[attempts]
+    mov eax,1
     pop r12
     ret
 efi_fatal:
-    mov rax,[attempts]
-    neg rax
+    mov rdx,[observed]
+    mov [rdx+64],rax
+    xor eax,eax
     pop r12
     ret
 get_map:
     cmp qword [rcx],32768
     jne bad
     mov qword [rcx],512
-    inc qword [attempts]
-    mov rax,[attempts]
+    mov rax,[calls]
+    inc rax
+    bts rax,48
     mov [r8],rax
-    cmp eax,[map_error]
-    je refused
-    xor eax,eax
-    ret
+    mov edx,1
+    jmp respond
 exit_services:
-    cmp rdx,[attempts]
+    mov rax,[calls]
+    bts rax,48
+    cmp rdx,rax
     jne bad
-    cmp edx,[failures]
-    jbe refused
-    xor eax,eax
-    ret
-refused:
-    mov rax,-1
+    mov edx,2
+respond:
+    mov rcx,[calls]
+    cmp rcx,8
+    jae bad
+    mov rax,[observed]
+    mov [rax+rcx*8],rdx
+    mov rax,[statuses]
+    mov rax,[rax+rcx*8]
+    inc qword [calls]
     ret
 bad:
     ud2
@@ -252,28 +258,56 @@ efi_desc_sz: resq 1
 efi_desc_ver: resq 1
 efi_mmap_buf: resb 32768
 table: resb 240
-attempts: resq 1
-failures: resd 1
-map_error: resd 1
+calls: resq 1
+statuses: resq 1
+observed: resq 1
 """
             )
             lib = self.library(source)
-            lib.probe_exit.argtypes = [U32, U32]
-            for fails, map_error in [(0, 0), (1, 0), (3, 0), (4, 0), (0, 1), (3, 3)]:
-                result = lib.probe_exit(fails, map_error)
-                count = map_error or min(4, fails + 1)
-                self.assertEqual(result, -count if map_error or fails == 4 else count)
-                trace, seen = ["boot"], []
-                for i in range(1, abs(result) + 1):
-                    trace.append("service")
-                    seen.append("service")
-                    if i != map_error:
-                        trace.append(f"exit {int(i > fails)}")
-                        seen.append("ok" if i == result else "retry")
-                if result < 0:
-                    trace.append("timeout")
-                    seen.append("denied")
-                cases.append((" | ".join(trace), " | ".join(seen)))
+            lib.probe_exit.argtypes = [PTR, PTR]
+            # Supply errors and non-errors on each possible return. Include
+            # the sign boundary, real stale-key status, and nonzero warnings.
+            sign = 1 << 63
+            for retries in range(4):
+                for warning in (0, 1, sign - 1):
+                    for error in (sign, sign + 2, 2**64 - 1):
+                        for last in ([error], [warning, error], [warning, warning]):
+                            statuses = [warning, error] * retries + last
+                            observed = (U64 * 9)()
+                            success = lib.probe_exit((U64 * 8)(*statuses), observed)
+                            events = [code for code in observed[:8] if code]
+                            self.assertEqual(observed[:8], events + [0] * (8 - len(events)))
+                            self.assertIn(success, (0, 1))
+                            self.assertGreaterEqual(len(events), len(statuses))
+                            if not success:
+                                self.assertEqual(observed[8], statuses[-1])
+                            trace, seen = ["handoff"], []
+                            for i, code in enumerate(events):
+                                self.assertEqual(code, 1 + i % 2)
+                                op = "map" if code == 1 else "exit"
+                                status = statuses[i] if i < len(statuses) else 0
+                                trace.append(fields(op, status))
+                                if i == len(events) - 1:
+                                    seen.append("ok" if success else "denied")
+                                else:
+                                    seen.append("service" if code == 1 else "retry")
+                            cases.append((" | ".join(trace), " | ".join(seen)))
+                            if warning == 0 and error == sign + 2:
+                                # Keep the original, more abstract key-match
+                                # comparison for the stale-key scenarios.
+                                generic, outcomes = ["boot"], []
+                                for i, code in enumerate(events):
+                                    if code == 1:
+                                        generic.append("service")
+                                        outcomes.append("service")
+                                    else:
+                                        ok = i >= len(statuses) or statuses[i] == 0
+                                        generic.append(fields("exit", int(ok)))
+                                        outcomes.append("ok" if ok else "retry")
+                                if not success:
+                                    generic.append("timeout")
+                                    outcomes.append("denied")
+                                cases.append((" | ".join(generic), " | ".join(outcomes)))
         compare(PLASM, cases)
 
     def test_gpu_page_walk(self):
@@ -282,7 +316,22 @@ map_error: resd 1
         lib.amd_gpuvm_map.argtypes = [PTR, U64, U64, U32, U32, U32]
         lib.amd_gpuvm_walk.argtypes = [PTR, U64, PTR]
         small, huge = 4096, 2**21
+        dma = 0x10000000
+        arena = (U64 * (512 * 8))()
+        ctx = (U64 * 6)(ct.addressof(arena), dma + 1, 8, 0, 1, 1)
+        arena[0] = 123
+        self.assertEqual(lib.amd_gpuvm_init(ctx), 0)
+        self.assertEqual((ctx[3], arena[0]), (0, 123))
+        ctx[1] = dma
+        self.assertEqual(lib.amd_gpuvm_init(ctx), 1)
+        # Malformed PDE to the first unused page, inside allocated storage.
+        # The CPU pointer and arena bounds are real. The DMA base is synthetic.
+        arena[0] = (dma + small) | 1
+        before = bytes(arena)
+        self.assertEqual(lib.amd_gpuvm_map(ctx, 0, 0, 12, 0, 0), 0)
+        self.assertEqual((ctx[3], bytes(arena)), (1, before))
         pages = [
+            (0, 0, 2**30, 0, 0),  # aligned but unsupported leaf size
             (huge, 2 * huge, huge, 0, 1),
             (huge, 4 * huge, huge, 0, 0),
             (huge + small, 0, small, 1, 0),
@@ -291,6 +340,10 @@ map_error: resd 1
             (3 * huge, 0, huge, 0, 0),
             (4 * huge + 1, 0, small, 1, 0),
             (4 * huge, 1, small, 0, 0),
+            # Put a leaf at the table arena's DMA base. Descent through
+            # that leaf must fail even though the address is in range.
+            (5 * huge, dma, huge, 0, 1),
+            (5 * huge + small, 0, small, 1, 0),
             (2**30, 7 * huge, huge, 0, 0),
             (2**39, 3 * small, small, 1, 1),
             (2**48 - small, 2**48 - small, small, 0, 0),
@@ -299,13 +352,16 @@ map_error: resd 1
         cases = []
         for cap in (1, 2, 3, 4, 8, 16):
             arena = (U64 * (512 * cap))()
-            ctx = (U64 * 6)(ct.addressof(arena), 0x10000000, cap, 0, 1, 1)
+            ctx = (U64 * 6)(ct.addressof(arena), dma, cap, 0, 1, 1)
             self.assertEqual(lib.amd_gpuvm_init(ctx), 1)
             trace, seen = [f"vm {cap}"], []
             for va, pa, size, sysmem, exec_bit in pages:
                 trace.append(fields("map", va, pa, size, sysmem, exec_bit, 1))
+                before = bytes(ctx), bytes(arena)
                 ok = lib.amd_gpuvm_map(ctx, va, pa, size.bit_length() - 1, sysmem, exec_bit << 2)
                 self.assertIn(ok, [0, 1])
+                if not ok:
+                    self.assertEqual((bytes(ctx), bytes(arena)), before)
                 seen.append(fields("ok" if ok else "refused", ctx[3]))
                 for addr in (va, va + 3, va + size - 1, va + size, huge + 11):
                     trace.append(f"walk {addr}")
@@ -427,13 +483,34 @@ map_error: resd 1
         )
         raw = subprocess.check_output([self.link_probe(obj)], cwd=self.folder, timeout=5)
         state = struct.unpack("<6QIIIi", raw[256:320])
-        size = 337 if any(arg.startswith("BARRIER=") for arg in extra) else 320
+        size = 337 + 16 + 128 if any(arg.startswith("BARRIER=") for arg in extra) else 320
         self.assertEqual(len(raw), 336 if "STAMP" in extra else size)
         return raw, state
 
     def test_aql_barrier(self):
         for entry in ("m_barrier_pkt", "kfd_mgpu_signal", "kfd_mgpu_signal_nobar", "kfd_mgpu_wait_sig"):
             self.check_aql_emitter(entry)
+
+        for entry in (
+            "m_barrier_pkt",
+            "kfd_mgpu_signal",
+            "kfd_mgpu_signal_nobar",
+            "kfd_mgpu_wait_sig",
+            "kfd_mgpu_select_queue",
+        ):
+            invalid = [("INVALID_GPU=2", "SELECT=0"), ("INVALID_GPU=16777216", "SELECT=0")]
+            if entry == "kfd_mgpu_select_queue":
+                invalid.append(("SELECT=2",))
+            elif entry != "m_barrier_pkt":
+                invalid.append(("NULL_SIGNAL",))
+            for args in invalid:
+                with self.subTest(entry=entry, args=args):
+                    raw, state = self.recorded_aql(0, 0, 2, 0, 17, (f"BARRIER={entry}", "CACHED=17", *args))
+                    self.assertEqual(raw[:256], b"\xcc" * 256)
+                    self.assertEqual(state, (4095, 4095, 4094, 4094, 4096, 4096, 0, 0, 1, -1))
+                    if entry != "kfd_mgpu_select_queue":
+                        self.assertEqual(raw[320], 1)
+                    self.assertEqual(raw[337:], bytes(16) + b"\xcc" * 64 + b"\xdd" * 64)
 
     def test_aql_stamp(self):
         self.check_aql_emitter("mgpu_stamp_emit")
@@ -463,7 +540,13 @@ map_error: resd 1
                             "<6H5I4Q", expected, 0, 0x102, 1, 32, 1, 1, 0, 32, 1, 1, 0, 0, 0x4000, 0x5000, 0, 0
                         )
                 else:
-                    lost, signal, done = struct.unpack("<BQQ", raw[320:])
+                    lost, signal, done = struct.unpack("<BQQ", raw[320:337])
+                    armed = entry in ("kfd_mgpu_signal", "kfd_mgpu_signal_nobar")
+                    # Both signal wrappers arm kind and value before reserving.
+                    # A wait or plain barrier must leave both signals alone.
+                    kind_value = struct.pack("<QQ", 1, 1) if armed else b"\xcc" * 16
+                    self.assertEqual(raw[337:353], kind_value if read == 16 else bytes(16))
+                    self.assertEqual(raw[353:], kind_value + b"\xcc" * 48 + b"\xdd" * 64)
                     self.assertEqual(lost, int(refused), "barrier return carry")
                     if not refused:
                         header = 0x0003 if entry == "kfd_mgpu_signal_nobar" else 0x0B03
@@ -490,19 +573,98 @@ map_error: resd 1
             (32, 0),
             (32, 1),
             (32, 2),
+            (4080 * 16, 4079),
+            (4080 * 16, 4080),
+            (4080 * 16, 4096),
+            (4080 * 16, 0xFFFFFFFF),
+            (4081 * 16, 1),
+            (4096 * 16, 0),
             (4097 * 16, 4096),
             (4097 * 16, 4097),
             (4097 * 16, 0xFFFFFFFF),
+            (0xFFFFFFF0, 1),
+            (0xFFFFFFFF, 0),
         ):
             long = count > 32
             raw, state = self.recorded_aql(count, 0, 1, head, 4096, ("LONG",) if long else ())
-            published, written = state[0], state[4]
-            early = max(published - 4096, 0)
-            if long:
-                self.assertEqual(raw[:128], b"\x77" * 64 + bytes(range(64, 128)))
-                self.assertEqual((state[2], state[6], state[-2]), (8191, 4097, 0))
-            observed = "refused" if state[-2] else fields(early, written - 4096 - early)
-            cases.append((fields("aql-split", count, head), observed))
+            refused = count % 16 != 0 or count > 4080 * 16
+            self.assertEqual(state[-2:], (1, -1) if refused else (0, 0))
+            copied = 0 if refused else count // 16
+            self.assertEqual(state[4:8], (4096 + copied, 4096, copied, 0))
+            published = 4096 + min(head, copied) if head and copied else 4095
+            self.assertEqual((state[0], state[2]), (published, published - 1))
+            early = max(state[0] - 4096, 0)
+            cases.append((fields("aql-grant", 4096, 16, 4096, 4096, count), "refused" if state[-2] else "ok"))
+            if count <= 4080 * 16:
+                observed = "refused" if state[-2] else fields(early, state[4] - 4096 - early)
+                cases.append((fields("aql-split", count, head), observed))
+            else:
+                # The pure split operation remains defined even for recordings
+                # too long for a complete group reservation.
+                first = min(count // 16, head, 4096)
+                result = "refused" if count % 16 else fields(first, count // 16 - first)
+                cases.append((fields("aql-split", count, head), result))
+        compare(PLASM, cases)
+
+        # The single-device streaming API still reclaims and crosses a lap.
+        raw, state = self.recorded_aql(4097 * 16, 0, 1, 0, 4096, ("DIRECT=0", "LONG"))
+        self.assertEqual(raw[:128], b"\x77" * 64 + bytes(range(64, 128)))
+        self.assertEqual(state, (8176, 4096, 8175, 4095, 8193, 4096, 4097, 0, 0, 0))
+
+    def test_aql_group_capacity(self):
+        cases = []
+        for head in (0, 1, 2):
+            for profile in ((), ("PROFILE",)):
+                for read, cached, progress in (
+                    (17, 0, False),  # room for a prefix only
+                    (17, 0, True),
+                    (18, 0, False),
+                    (18, 18, False),
+                    (4097, 0, False),
+                    (18, 4097, False),
+                ):
+                    with self.subTest(head=head, profile=profile, read=read, cached=cached, progress=progress):
+                        extra = (*profile, "GROUP_WAIT", f"SECOND_READ={read}", f"SECOND_CACHE={cached}")
+                        if progress:
+                            extra += ("PROGRESS",)
+                        raw, state = self.recorded_aql(32, 32, 2, head, 18, extra)
+                        refused = (read == 17 and not progress) or max(read, cached) > 4096
+                        self.assertEqual(state[-2:], (1, -1) if refused else (0, 0))
+                        packets = bytearray(range(128))
+                        if profile:
+                            packets[48:64] = packets[112:128] = bytes(16)
+                        self.assertEqual(raw[:256], b"\xcc" * 256 if refused else packets * 2)
+                        count = 0 if refused else 2
+                        self.assertEqual(state[4:8], (4096 + count, 4096 + count, count, count))
+                        # A slow preflight kicks only the older pending work.
+                        published = 4096 if read == 17 else 4095
+                        if count and head:
+                            published = 4096 + head
+                        self.assertEqual(state[:4], (published, published, published - 1, published - 1))
+                        observed = 18 if progress else max(read, cached)
+                        cases.append(
+                            (fields("aql-grant", 4096, 16, 4096, observed, 32), "refused" if state[-2] else "ok")
+                        )
+
+        for start, cached in (
+            (8191, 8191),
+            (2**64 - 18, 2**64 - 18),
+            (2**64 - 17, 2**64 - 17),
+            (2**64 - 1, 2**64 - 1),
+            (2**64 - 1, 0),  # a wrapped last slot would look free on this stale cache
+        ):
+            with self.subTest(start=start, cached=cached):
+                extra = (f"SECOND_WRITE={start}", f"SECOND_READ={start}", f"SECOND_CACHE={cached}")
+                raw, state = self.recorded_aql(32, 32, 2, 1, 18, extra)
+                refused = start + 1 + 16 >= 2**64
+                self.assertEqual(state[-2:], (1, -1) if refused else (0, 0))
+                if refused:
+                    self.assertEqual(raw[:256], b"\xcc" * 128 + bytes(128))
+                    self.assertEqual(state[:8], (4095, start - 1, 4094, start - 2, 4096, start, 0, 0))
+                else:
+                    self.assertEqual(raw[:256], bytes(range(128)) * 2)
+                    self.assertEqual(state[:8], (4097, start + 1, 4096, start, 4098, start + 2, 2, 2))
+                cases.append((fields("aql-grant", 4096, 16, start, start, 32), "refused" if state[-2] else "ok"))
         compare(PLASM, cases)
 
     def test_aql_replay(self):
@@ -534,6 +696,7 @@ map_error: resd 1
         for head in (0, 1, 2, 0xFFFFFFFF):
             replay(32, 16, head=head)
             replay(16, 17, head=head, refused=True)
+            replay(16, 4081 * 16, head=head, refused=True)
             replay(16, 16, head=head, extra=("NULL_BUFFER=1",), refused=True)
         replay(0, 16, head=1, extra=("NULL_BUFFER=0",))
         replay(16, devices=3, refused=True)
@@ -595,6 +758,102 @@ map_error: resd 1
                 cases.append((fields("aql-room", cap, margin, cap, margin + 1), "ok"))
         compare(PLASM, cases)
 
+    def test_multi_aql_admission(self):
+        obj = assemble(
+            self.folder, Path("tests/verification/aql_admission.asm"), includes=["arch/gfx1250/runtime", "tools/prof"]
+        )
+        exe = self.link_probe(obj)
+        limit = 320 * 1024
+        plain = (1, 1, 1)
+        cases = []
+
+        def run(
+            record,
+            *,
+            refused=False,
+            gpu=0,
+            grid=(1024, 1, 1),
+            cluster=plain,
+            block=256,
+            fixed=0,
+            requested=0,
+            options=0,
+        ):
+            data = struct.pack("<12I", gpu, *grid, *cluster, block, fixed, requested, record, options)
+            raw = subprocess.check_output([exe], input=data, timeout=5)
+            address, producer, words, queued, fatal, sync = struct.unpack("<QQIIIi", raw[128:])
+            x, y, z = grid
+            packed, wg = divmod(block, 65536)
+            ext = packed > 1 or cluster != plain
+            clean = [b"\xcc" * 64, b"\xdd" * 64]
+            self.assertEqual(fatal, int(refused), data.hex())
+            if refused:
+                self.assertEqual((producer, words, queued, sync), (0, 0, 0, -1))
+            else:
+                self.assertEqual((producer, words, queued, sync), (1 - record, 16 * record, 1, 0))
+                packet = bytearray(64)
+                dims = 1 if packed > 1 or y == z == 1 else 3
+                struct.pack_into("<4H", packet, 4, wg, 1, 1, 0)
+                if ext:
+                    cx, cy, cz = (packed, 1, 1) if packed > 1 else cluster
+                    ny, nz = (1, 1) if packed > 1 else (y // cy, z // cz)
+                    struct.pack_into("<HBB", packet, 0, 0x1500, 3, dims)
+                    struct.pack_into("<IHH3B", packet, 12, x // (wg * cx), ny, nz, cx, cy, cz)
+                else:
+                    struct.pack_into("<HH", packet, 0, 0x1502, dims)
+                    struct.pack_into("<III", packet, 12, x, y, z)
+                struct.pack_into("<IIQQ", packet, 24, 37, max(fixed, requested), address, 0x123456789ABCDEF0)
+                clean[record] = packet
+            self.assertEqual(raw[:128], b"".join(clean))
+            if not ext and not gpu and not (options & 5) and y == z == 1:
+                query = fields("aql-packet", "gfx1250", 132, x, 1, 0, wg, fixed, requested)
+                observed = raw[record * 64 : (record + 1) * 64]
+                cases.append((query, "refused" if fatal else fields(*struct.unpack_from("<H6xI12xI", observed, 4))))
+
+        for record in (0, 1):
+            for options in (0, 2):
+                for fixed, requested in [(0, 0), (1024, 2048), (limit, 0), (0, limit), (limit + 1, 0), (0, limit + 1)]:
+                    run(
+                        record, options=options, fixed=fixed, requested=requested, refused=max(fixed, requested) > limit
+                    )
+            for args in [
+                {"grid": (512, 2, 4)},
+                {"grid": (4096, 1, 1), "block": (16 << 16) | 256},
+                {"grid": (1024, 3, 5), "cluster": (4, 3, 5), "block": (2 << 16) | 256},
+                {"grid": (1024, 1, 1), "cluster": (2, 1, 1)},
+                {"grid": (1024, 131070, 196605), "cluster": (2, 2, 3)},
+                {"grid": (4096, 16, 16), "cluster": (16, 16, 16)},
+            ]:
+                run(record, fixed=512, requested=1024, **args)
+            for args in [
+                {"gpu": 1},
+                {"gpu": 1 << 24},
+                {"gpu": 2**32 - 1},
+                {"options": 4},
+                {"block": 0},
+                {"block": 1025},
+                {"grid": (0, 1, 1)},
+                {"grid": (256, 0, 1)},
+                {"grid": (256, 1, 0)},
+                {"block": 2 << 16},
+                {"block": (17 << 16) | 32},
+                {"block": (3 << 16) | 256},
+                {"cluster": (3, 1, 1)},
+                {"grid": (1025, 1, 1), "cluster": (2, 1, 1)},
+                {"cluster": (2, 2, 1)},
+                {"cluster": (2, 1, 2)},
+                {"grid": (1024, 65536, 1), "cluster": (2, 1, 1)},
+                {"grid": (1024, 1, 65536), "cluster": (2, 1, 1)},
+            ]:
+                run(record, refused=True, **args)
+            for dim in range(3):
+                for bad in (0, 17, 257, 2**32 - 1):
+                    sizes = list(plain)
+                    sizes[dim] = bad
+                    run(record, refused=True, cluster=sizes)
+        run(1, refused=True, options=1)
+        compare(PLASM, cases)
+
     def test_multi_aql_refusal(self):
         args = ("gfx1250", 256, 256, 0, 0)
         self.aql_packet(*args, 17, mode="SIGNAL")
@@ -623,6 +882,72 @@ map_error: resd 1
                         self.assertFalse(profile.exists())
                     else:
                         self.assertEqual(profile.read_bytes()[:4], b"PRF1")
+
+    def test_wave64_callers(self):
+        # Use the descriptor at the actual packet address, including the
+        # bytes copied by the caller. The runtime only sees a GPU VA.
+        # Kernel, active work-items and block size for the fixed test inputs.
+        dense = [
+            ("embed", 256, 64),
+            ("rmsnorm", 256, 256),
+            ("gemv_q8", 4096, 64),
+            ("gemv_q4k", 4096, 64),
+            ("rope", 512, 64),
+            ("attn", 512, 64),
+            ("swiglu", 700, 256),
+            ("argmax", 256, 256),
+        ]
+        build = self.folder / "build"
+        for folder in (build, self.folder / "jobs"):
+            folder.mkdir()
+            (folder / "test_inputs.bin").write_bytes(bytes(0x1F000))
+        cases = []
+        for gpu in ("gfx950", "gfx942", "gfx90a"):
+            arch = ROOT / "arch" / gpu
+            includes = [arch / "runtime", "tools/prof", "toolchain/isa"]
+            backend = assemble(self.folder, Path("tests/verification/wave64_callers.asm"), includes=includes)
+            for smoke in (False, True):
+                with self.subTest(gpu=gpu, smoke=smoke):
+                    path = arch / ("tests/smoke" if smoke else "engines/dense")
+                    kernels = [("smoke", 16384, 256)] if smoke else dense
+                    blobs = [
+                        assemble(build, path / f"k_{name}.asm", includes=includes, flat=True).read_bytes()
+                        for name, _, _ in kernels
+                    ]
+                    caller = path / ("kfd_smoke.asm" if smoke else "test_kernels.asm")
+                    hooks = ["init", "alloc", "fini"] + (["dispatch", "sync"] if smoke else [])
+                    defines = [f"kfd_{name}=probe_{name}" for name in hooks] + ["kfd_print_str=probe_print"]
+                    obj = assemble(self.folder, caller, includes=includes, defines=defines)
+                    raw = subprocess.check_output([self.link_probe(obj, backend)], cwd=self.folder, timeout=5)
+                    base = struct.unpack_from("<Q", raw)[0]
+                    arena = raw[8:0x8008]
+                    ring = raw[0x8008:]
+                    sync, dispatch, enqueue = 0x1503, 0x11502, 0x10B02
+                    if smoke:
+                        headers = [sync, dispatch, sync] + [enqueue] * 200 + [sync]
+                    else:
+                        headers = [dispatch, sync] * len(dense)
+                    self.assertEqual(len(ring), 64 * len(headers))
+                    index = 0
+                    for i, header in enumerate(headers):
+                        packet = ring[i * 64 : (i + 1) * 64]
+                        self.assertEqual(struct.unpack_from("<I", packet)[0], header)
+                        if header == sync:
+                            continue
+                        block, grid, total, address = struct.unpack_from("<H6xI12xIQ", packet, 4)
+                        slot = 0 if smoke else index
+                        offset = address - base
+                        self.assertEqual(offset, slot * 4096)
+                        blob = blobs[slot]
+                        self.assertEqual(arena[offset : offset + len(blob)], blob)
+                        fixed, r2 = struct.unpack_from("<I48xI", arena, offset)
+                        # No additional dynamic allocation in these fixtures.
+                        _, active, wg = kernels[slot]
+                        query = fields("aql-packet", gpu, r2, active, 1, 0, wg, fixed, 0)
+                        cases.append((query, fields(block, grid, total)))
+                        index += 1
+        self.assertEqual(len(cases), 627)
+        compare(PLASM, cases)
 
     def test_wave64_refusal(self):
         for gpu, limit in [("gfx950", 160 * 1024), ("gfx942", 65536), ("gfx90a", 65536)]:
@@ -766,7 +1091,15 @@ kfd_fini:
             self.assertEqual(source.count(before), 1)
             (self.folder / "kfd.asm").write_text(source.replace(before, after))
             obj = assemble(
-                self.folder, PM4, includes=[runtime], defines=["KFD_RING_SIZE=4096", "PROBE_RECLAIM", "PROBE_TIMEOUT"]
+                self.folder,
+                PM4,
+                includes=[runtime],
+                defines=[
+                    "KFD_RING_SIZE=4096",
+                    "PROBE_RECLAIM",
+                    "PROBE_TIMEOUT",
+                    f"PROBE_RECLAIM_LDS={0 if gpu == 'gfx1250' else 1025}",
+                ],
             )
             output = subprocess.check_output([self.link_probe(obj)], timeout=5, stderr=subprocess.STDOUT)
             self.assertIn(b"0000000000000001", output)
@@ -811,11 +1144,20 @@ kfd_fini:
                     Path("tests/verification/p1.asm"),
                 ]
             ]
+            subprocess.run(
+                [sys.executable, "-I", ROOT / "toolchain/verify/x86_stack.py", objs[1]], check=True, timeout=10
+            )
             exe = self.link_probe(
                 *objs, *[f"--wrap=kfd_{name}" for name in ("init", "queue_create", "emit_raw", "kick")]
             )
             run = subprocess.run([exe], capture_output=True, timeout=5, check=False)
             self.assertEqual(run.returncode, 19, gpu)
+            self.assertTrue(
+                run.stdout.endswith(
+                    b"P1 FAIL stage=0000000000000013 value=0xffffffffffffffff index=0x0000000000000000\n"
+                ),
+                gpu,
+            )
 
     def test_engine_calls(self):
         # Guard the direct entry points, including otherwise dormant assembly
@@ -907,8 +1249,10 @@ kfd_fini:
             with self.subTest(gpu=target.name):
                 # The one-byte request on a hit must not hide a missing
                 # static minimum, even when the target granule changes.
-                fixed = target.lds_unit + 1
-                flags = ["KFD_RING_SIZE=4096", f"PROBE_HIT={target.lds_max}", f"PROBE_STATIC={fixed}"]
+                zero_only = target.name == "gfx1250"
+                fixed = 0 if zero_only else target.lds_unit + 1
+                limit = 0 if zero_only else target.lds_max
+                flags = ["KFD_RING_SIZE=4096", f"PROBE_HIT={limit}", f"PROBE_STATIC={fixed}"]
                 if target.name == "gfx1201":
                     flags.append("PROBE_PGM")
                 runtime = ROOT / "arch" / target.name / "runtime"
@@ -928,8 +1272,8 @@ kfd_fini:
                 words = struct.unpack(f"<{len(raw) // 4}I", raw)
                 [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
                 self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 0, fixed))
-                self.assertEqual((r2 >> 15) & 511, 2)
-                cases.append((fields("lds", target.name, "pm4", 0, fixed), str(r2)))
+                self.assertEqual((r2 >> 15) & 511, 0 if zero_only else 2)
+                cases.append((fields("direct-lds", target.name, 0, fixed, 0 if zero_only else 1), str(r2)))
         compare(PLASM, cases)
 
     def test_pm4_invalid_key(self):
@@ -956,10 +1300,11 @@ kfd_fini:
         exe = self.link_probe(obj, core)
         null = struct.pack("<QIIIIQ", 3, 256, 256, 0, 0, 0)
         self.assertEqual(subprocess.check_output([exe], input=null, timeout=5), b"")
-        raw = subprocess.check_output([exe], input=struct.pack("<4Q", 2, 0, 0, 0), timeout=5)
-        words = struct.unpack(f"<{len(raw) // 4}I", raw)
-        [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
-        self.assertEqual(r2, kbundle.fold_lds(kbundle.TARGETS["gfx1201"], kbundle.PM4, 132, 1025))
+        for word in (132, 0x01FFC084):
+            raw = subprocess.check_output([exe], input=struct.pack("<4Q", 2, 0, 0, word), timeout=5)
+            words = struct.unpack(f"<{len(raw) // 4}I", raw)
+            [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
+            self.assertEqual(r2, kbundle.fold_lds(kbundle.TARGETS["gfx1201"], kbundle.PM4, word, 1025))
 
     def test_pm4_multi(self):
         runtime = Path("arch/gfx1201/runtime")
@@ -967,6 +1312,11 @@ kfd_fini:
         obj = assemble(self.folder, Path("tests/verification/pm4_mgpu.asm"), includes=[runtime])
         exe = self.link_probe(obj, core)
         cases = []
+        # Only device zero exists. Even a device number whose scaled
+        # offset would alias it must fail without retiring that queue.
+        for gpu in (1, 2, 1 << 24, 2**32 - 1):
+            request = struct.pack("<Q6I", 0, 256, 256, 0, 0, 0x84, gpu)
+            self.assertEqual(subprocess.check_output([exe], input=request, timeout=5), b"")
         for grid, block in [
             (0, 256),
             (257, 256),
@@ -988,8 +1338,10 @@ kfd_fini:
                 (262144, 0),
                 (0, 2**32 - 1),
             ]:
+                # All nine LDS bits set, plus the adjacent bits to preserve.
+                word = 0x01FFC084
                 raw = subprocess.check_output(
-                    [exe], input=struct.pack("<Q4IQ", 0, grid, block, fixed, dynamic, 0), timeout=5
+                    [exe], input=struct.pack("<Q4IQ", 0, grid, block, fixed, dynamic, word), timeout=5
                 )
                 words = struct.unpack(f"<{len(raw) // 4}I", raw)
                 lds = max(fixed, dynamic)
@@ -997,7 +1349,7 @@ kfd_fini:
                     self.assertFalse(raw)
                     cases.append((fields("pm4-grid", "gfx1201", grid, block), "refused"))
                     continue
-                query = fields("lds", "gfx1201", "pm4", 132, lds)
+                query = fields("direct-lds", "gfx1201", word, fixed, dynamic)
                 if lds > 65536:
                     self.assertFalse(raw)
                     cases.append((query, "refused"))
@@ -1076,6 +1428,7 @@ kfd_fini:
                 1,
                 512,
                 513,
+                1023,
                 1024,
                 1025,
                 2047,
@@ -1105,8 +1458,8 @@ kfd_fini:
                         ],
                     )
                     raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
-                    query = fields("lds", target.name, "pm4", rsrc2, lds)
-                    if lds > target.lds_max:
+                    query = fields("direct-lds", target.name, rsrc2, lds if fixed else 0, 0 if fixed else lds)
+                    if lds > target.lds_max or (target.name == "gfx1250" and lds):
                         self.assertEqual(raw, b"")
                         cases.append((query, "refused"))
                         continue
@@ -1117,12 +1470,18 @@ kfd_fini:
                     [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
                     self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, rsrc2, lds))
                     cases.append((query, str(r2)))
-            obj = assemble(self.folder, PM4, includes=runtime, defines=["KFD_RING_SIZE=4096", "PROBE_RECLAIM"])
+            reclaim = 0 if target.name == "gfx1250" else 1025
+            obj = assemble(
+                self.folder,
+                PM4,
+                includes=runtime,
+                defines=["KFD_RING_SIZE=4096", "PROBE_RECLAIM", f"PROBE_RECLAIM_LDS={reclaim}"],
+            )
             raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
             words = struct.unpack(f"<{len(raw) // 4}I", raw)
             self.assertEqual(words[-8:], (0xC0017602, 0x207, 256, 0xC0031502, 2, 1, 1, 0x8005))
             self.assertIn(0x1234, words)
-            self.assertIn(kbundle.fold_lds(target, kbundle.PM4, 132, 1025), words)
+            self.assertIn(kbundle.fold_lds(target, kbundle.PM4, 132, reclaim), words)
         self.assertTrue(cases)
         compare(PLASM, cases)
 

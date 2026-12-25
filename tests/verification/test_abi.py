@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "tools/prof"))
 import kbundle
 import plasm_prof_report
 import x86_call_clobber as x86
+from x86_stack import check_calls
 
 CALLER = r"""
 #include <stdint.h>
@@ -27,6 +28,33 @@ int main(void) {
     printf("dispatch %lu enqueue %lu sync %lu result %ld\n",
            entries[0] % 16, entries[1] % 16, entries[2] % 16, result);
     return !(entries[0] && entries[1] && entries[2] == entries[0] && result == 37);
+}
+"""
+
+
+# Intentionally set the unspecified upper half of the u32 page ID argument.
+# Run in its own process so a bad indexed address identifies this case.
+PAGE_ID = r"""
+#include <stdint.h>
+#include <assert.h>
+extern void kv_pool_init(void *, uint32_t, void *);
+extern int kv_pool_alloc(void *);
+extern int kv_pool_retain(void *, uint64_t);
+extern int kv_pool_release(void *, uint64_t);
+int main(void) {
+    uint64_t pool[4], arena[2];
+    uint64_t high = UINT64_C(1) << 55;
+    kv_pool_init(pool, 2, arena);
+    assert(kv_pool_alloc(pool) == 0);
+    assert(kv_pool_alloc(pool) == 1);
+    assert(kv_pool_retain(pool, high | 1) == 1);
+    assert(kv_pool_release(pool, high | 1) == 0);
+    assert(kv_pool_release(pool, high | 2) == 0);
+    assert(kv_pool_release(pool, high | 1) == 1);
+    assert(kv_pool_alloc(pool) == 1);
+    assert(kv_pool_release(pool, high) == 1);
+    assert(kv_pool_alloc(pool) == 0);
+    return 0;
 }
 """
 
@@ -50,7 +78,7 @@ int main(void) {
 
 
 def check_runtime_memory(obj):
-    # Some assembly engines enter KFD with only eight-byte alignment.
+    # Assembly callers outside the audited set can be misaligned.
     # Check every explicit memory operand, including indirect addressing.
     # Only the profiler's signal and code buffers use aligned vector loads.
     scalar = {
@@ -89,146 +117,6 @@ def check_runtime_memory(obj):
         raise AssertionError(f"unreviewed KFD memory access at {name}: {ins.text}")
 
 
-def decimal_end(insns, start):
-    """Summarize the paired variable-depth digit loops only on an exact match."""
-    # Starting with ECX zero, division by ten produces 1..20 digits. Every
-    # push increments ECX. Every pop decrements ECX until zero. Check both
-    # back edges as well as the instructions, including the counter setup.
-    if insns[start].ops != ["ecx", "ecx"]:
-        return None
-    for divisor in ("r8d", "ebx", "r8"):
-        wide = divisor == "r8"
-        pattern = [
-            ("xor", ["ecx", "ecx"]),
-            ("mov", ["r8d" if wide else divisor, "0xa"]),
-            ("xor", ["edx", "edx"]),
-            ("div", [divisor]),
-            ("add", ["dl", "0x30"]),
-            ("push", ["rdx"]),
-            ("inc", ["ecx"]),
-            ("test", ["rax" if wide else "eax"] * 2),
-            ("jne", []),
-        ]
-        if wide:
-            # GNU objdump 2.46 omits the implicit ES segment on STOS.
-            store = insns[start + 10 : start + 11]
-            dest = "[rdi]" if store and store[0].ops == ["[rdi]", "al"] else "es:[rdi]"
-            pattern += [("pop", ["rax"]), ("stos", [dest, "al"])]
-        else:
-            pattern += [("pop", ["rdx"]), ("mov", ["[rdi]", "dl"]), ("inc", ["rdi"])]
-        pattern += [("dec", ["ecx"]), ("jne", [])]
-        block = insns[start : start + len(pattern)]
-        if (
-            [(ins.mnemonic, ins.ops) for ins in block] == pattern
-            and not any(ins.rep or ins.extern for ins in block)
-            and block[8].target == block[2].addr
-            and block[-1].target == block[9].addr
-        ):
-            return start + len(pattern)
-    return None
-
-
-def check_calls(obj):
-    """Track the exact byte offset from an aligned caller through direct branches."""
-    seen, calls = {}, set()
-    symbols = subprocess.check_output(["nm", "-g", "--defined-only", obj.path], text=True)
-    roots = {int(line.split()[0], 16) for line in symbols.splitlines() if line.split()[1] == "T"}
-    # The hot-swap backend is a table of relative function offsets in .text.
-    # The profiler calls its clock function through a runtime pointer.
-    roots.update(
-        addr
-        for addr, name in obj.syms.items()
-        if name == "kp_clock" or (name.startswith("kfd_hs_") and "." not in name)
-    )
-    data = {"kfd_hs_backend", "kb_targets"}
-    pending = [(obj.index[addr], -8) for addr in roots if obj.syms[addr] not in data]
-    # The core stores constants and a target table after the last routine.
-    end = next((addr for addr, name in obj.syms.items() if name == "hs_sha_bswap"), None)
-    while pending:
-        i, rsp = pending.pop()
-        ins = obj.insns[i]
-        op = ins.mnemonic
-        name = obj.where(ins.addr)
-        where = f"{name}: {ins.text}"
-        offsets = seen.setdefault(i, set())
-        if rsp in offsets:
-            continue
-        # kfd_batch_abort is reached at two depths on its way to exit.
-        # Reject a growing stack loop instead of dropping any path.
-        if len(offsets) >= 2 or rsp > -8 or (end is not None and ins.addr >= end):
-            raise AssertionError(f"unexpected stack or control flow at {where}")
-        offsets.add(rsp)
-        if (after := decimal_end(obj.insns, i)) is not None:
-            pending.append((after, rsp))
-            continue
-        if ins.is_branch():
-            if op == "call":
-                if rsp % 16:
-                    raise AssertionError(f"misaligned call (rsp mod 16 = {rsp % 16}) at {where}")
-                calls.add(ins.addr)
-                if not ins.extern and ins.target in obj.index:
-                    pending.append((obj.index[ins.target], -8))
-                elif not ins.extern:
-                    # Only the indirect callee's identity is outside the check.
-                    callbacks = {
-                        "pp_calibrate": "call QWORD PTR [rip+0x0]",
-                        "ofl_submit": "call QWORD PTR [r12+0x50]",
-                        "kv_offload_poll": "call QWORD PTR [r12+0x58]",
-                    }
-                    owner = name.split("+")[0].split(".")[0]
-                    allowed = "call rax" if end is not None else callbacks.get(owner)
-                    if ins.text != allowed:
-                        raise AssertionError(f"unresolved call at {where}")
-            else:
-                if ins.extern:
-                    if rsp != -8:
-                        raise AssertionError(f"unbalanced tail transfer at {where}")
-                elif ins.target in obj.index:
-                    pending.append((obj.index[ins.target], rsp))
-                else:
-                    raise AssertionError(f"unresolved jump at {where}")
-                if op == "jmp":
-                    continue
-        elif op == "ret":
-            if rsp != -8 or ins.ops:
-                raise AssertionError(f"unbalanced return (offset {rsp + 8}) at {where}")
-            continue
-        elif op == "ud2" or obj.no_return(i):
-            continue
-        elif op in ("push", "pop"):
-            if ins.ops == ["rsp"] or not ins.ops[0].startswith("r") or ins.ops[0].endswith("w"):
-                raise AssertionError(where)
-            rsp += -8 if op == "push" else 8
-        elif op in ("add", "sub") and ins.ops[0] == "rsp":
-            rsp += (1 if op == "add" else -1) * int(ins.ops[1], 0)
-        elif op == "lea" and ins.ops == ["rsp", "[rsp+0x8]"]:
-            rsp += 8
-        elif op in ("crc32", "bswap"):
-            if "rsp" in x86.regs_in(ins.ops[0]):
-                raise AssertionError(where)
-        elif (
-            op
-            not in (
-                "stc",
-                "clc",
-                "rdtsc",
-                "rdtscp",
-                "cpuid",
-                "clflush",
-                "clflushopt",
-                "movnti",
-                "vzeroupper",
-                "xgetbv",
-            )
-            and "rsp" in x86.effects(op, ins.rep, ins.ops)[1]
-        ):
-            raise AssertionError(f"unknown stack change at {where}")
-        pending.append((i + 1, rsp))
-    missing = {ins.addr for ins in obj.insns if ins.mnemonic == "call" and (end is None or ins.addr < end)} - calls
-    if missing or not calls:
-        raise AssertionError(f"unvisited calls or empty call inventory: {sorted(missing)}")
-
-
 class StackAlignment(unittest.TestCase):
     def test_calls(self):
         targets = [(arch, "kfd", ()) for arch in kbundle.TARGETS]
@@ -243,6 +131,13 @@ class StackAlignment(unittest.TestCase):
                 code = x86.Obj(str(obj))
                 check_calls(code)
                 check_runtime_memory(code)
+                if (arch, module) == ("gfx1201", "kfd"):
+                    # Qwen4 may jump here from process entry without a return address.
+                    (entry,) = (addr for addr, name in code.syms.items() if name == "kfd_batch_abort")
+                    i = code.index[entry]
+                    self.assertEqual(
+                        [x.text for x in code.insns[i : i + 4]], ["mov edi,0x5", "mov eax,0xe7", "syscall", "ud2"]
+                    )
 
     def test_wave64_process_failure(self):
         for arch in ("gfx90a", "gfx942", "gfx950"):
@@ -260,13 +155,52 @@ class StackAlignment(unittest.TestCase):
                 run = subprocess.run([exe], capture_output=True, timeout=10, check=False)
                 self.assertEqual(run.returncode, 5, run.stderr)
 
+    def test_page_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            obj = assemble(folder, Path("serving/paged_kv.asm"), includes=("serving",))
+            exe = folder / "page_id"
+            subprocess.run(
+                ["cc", "-no-pie", "-Wl,-z,noexecstack", "-o", exe, obj, "-x", "c", "-"],
+                text=True,
+                input=PAGE_ID,
+                check=True,
+            )
+            subprocess.run([exe], check=True, timeout=5)
+
     def test_serving_and_core(self):
         modules = {"http_epoll", "kv_host_tier", "kv_offload", "paged_kv", "radix_tree", "scheduler"}
-        sources = [ROOT / "hotswap/hotswap_core.asm", *(ROOT / f"serving/{name}.asm" for name in sorted(modules))]
+        sources = [
+            *(ROOT / f"hotswap/{name}.asm" for name in ("hotswap_core", "managed", "supervisor")),
+            ROOT / "tools/prof/plasm_prof.asm",
+            *(ROOT / f"serving/{name}.asm" for name in sorted(modules)),
+        ]
+        retains = []
         for src in sources:
             with self.subTest(module=src.name), tempfile.TemporaryDirectory() as tmp:
                 obj = assemble(Path(tmp), src, includes=(src.parent,))
-                check_calls(x86.Obj(str(obj)))
+                code = x86.Obj(str(obj))
+                check_calls(code)
+                for i, ins in enumerate(code.insns):
+                    if ins.extern == "kv_pool_retain":
+                        test, branch = code.insns[i + 1 : i + 3]
+                        self.assertEqual(ins.mnemonic, "call")
+                        self.assertEqual(test.text, "test eax,eax")
+                        retains.append((src.stem, branch.mnemonic, code.where(branch.target)))
+        # A zero return must not publish an unowned page. Check the assembled
+        # branches in addition to exercising their rollback paths in the pool tests.
+        self.assertEqual(
+            retains,
+            [
+                ("kv_host_tier", "jne", "kv_offload_plan_restore.win_next"),
+                ("radix_tree", "je", "radix_insert_resume.fail"),
+                ("radix_tree", "je", "radix_insert_resume.undo_refill"),
+                ("radix_tree", "je", "radix_insert_resume.undo_node"),
+                ("radix_tree", "jne", "radix_insert_resume.update_parent"),
+                ("scheduler", "je", "sched_build_batch_rr.undo_hit"),
+                ("scheduler", "je", "sched_build_batch_rr.undo_full"),
+            ],
+        )
 
     def test_stack_controls(self):
         # Keep the call aligned and change only the return depth. A
@@ -284,6 +218,30 @@ class StackAlignment(unittest.TestCase):
                         check_calls(obj)
                 else:
                     check_calls(obj)
+
+    def test_entry_alignment(self):
+        for body, error in (
+            ("call helper\n ud2", None),
+            ("sub rsp,8\n call helper\n ud2", "misaligned call"),
+            ("call helper\n push rax\n ret", "unbalanced return"),
+            ("call helper\n push rax\n jmp external", "unbalanced tail"),
+            ("call helper\n jmp kfd_batch_abort", None),
+            ("call helper\n jmp external", "unbalanced tail"),
+            ("call helper\n jmp edge", "fell through"),
+            ("call helper\nfatal: and rsp,-16\n ret", "unrecognized exit"),
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                src = folder / "start.asm"
+                src.write_text(
+                    f"extern external, kfd_batch_abort\nglobal _start\n_start:\n {body}\nhelper: ret\nedge: nop\n"
+                )
+                obj = x86.Obj(str(assemble(folder, src)))
+                if error:
+                    with self.assertRaisesRegex(AssertionError, error):
+                        check_calls(obj, engine=True)
+                else:
+                    check_calls(obj, engine=True)
 
     def test_dispatch(self):
         # Record the actual entry stack before each prologue. Stop at the

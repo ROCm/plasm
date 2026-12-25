@@ -23,6 +23,9 @@ class Replay(unittest.TestCase):
                     "v1 pages 1 65536 | retain 0",
                     "v1 vm 4 | typo",
                     "v1 boot | edit | ack 01",
+                    "v1 handoff | map 18446744073709551616",
+                    "v1 handoff | service",
+                    "v1 handoff | exit -1",
                     "v1 grid gfx950 bad 1 1 1 64",
                     "v1 restore 32768 | start 1 0",
                     "v1 boot | ack 18446744073709551617",
@@ -30,14 +33,51 @@ class Replay(unittest.TestCase):
                     "v1 boot" + " | edit" * 4097,
                 ],
             ),
-            (HS, ["v1 batch gfx1201 pm4", "v1 raw gfx950 pm4 | quiesce ok", "v1 raw gfx950 aql | emergency typo"]),
+            (
+                HS,
+                [
+                    "v1 batch gfx1201 pm4",
+                    "v1 raw gfx950 pm4 | quiesce ok",
+                    "v1 raw gfx950 aql | emergency typo",
+                ],
+            ),
         ]:
-            for query in ["", "\n", "v2 targets", "v1", "v1 unknown", "v1 boot | exit 2", *extra]:
+            for query in [
+                "",
+                "\n",
+                "v2 targets",
+                "v1",
+                "v1 unknown",
+                "v1 boot | exit 2",
+                *extra,
+            ]:
                 with self.subTest(program=program, query=query):
-                    run = subprocess.run([program], input=query, capture_output=True, text=True, timeout=5, check=False)
+                    run = subprocess.run(
+                        [program],
+                        input=query,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
                     self.assertEqual(run.returncode, 2)
                     self.assertTrue(run.stderr)
                     self.assertEqual(run.stdout, "")
+
+    def test_handoff_terminal(self):
+        # Disallow out-of-order events and further calls on a terminal path.
+        compare(
+            PLASM,
+            [
+                ("handoff | exit 0 | map 0", "denied | denied"),
+                ("handoff | map 0 | map 0 | exit 0", "service | denied | denied"),
+                ("handoff | map 0 | exit 0 | map 0", "service | ok | denied"),
+                (
+                    "handoff" + " | map 0 | exit 9223372036854775810" * 4 + " | map 0",
+                    "service | retry | " * 3 + "service | denied | denied",
+                ),
+            ],
+        )
 
     def test_first_difference(self):
         history = "boot | exit 1 | edit | dispatch | ack 1"

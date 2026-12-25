@@ -59,10 +59,10 @@ extern int64_t kfd_mgpu_init(int n_gpus);
 extern void kfd_mgpu_set_gpu_base(uint32_t base);
 extern void *kfd_mgpu_alloc_vram(int gpu, uint64_t size, uint32_t flags);
 extern void *kfd_mgpu_alloc_vram_p2p(int owner_gpu, uint64_t size);
-extern int64_t kfd_mgpu_enqueue(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x,
-                                uint32_t lds_bytes);
-extern int64_t kfd_mgpu_enqueue_nobar(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x,
-                                      uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x,
+                             uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue_nobar(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x,
+                                   uint32_t lds_bytes);
 extern void kfd_mgpu_set_grid_yz(uint32_t groups_y, uint32_t groups_z);
 extern void kfd_mgpu_set_cluster(uint32_t cx, uint32_t cy, uint32_t cz);
 extern int64_t kfd_mgpu_sync_all(void);

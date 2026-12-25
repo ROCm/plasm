@@ -366,16 +366,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps can arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 
 ; print_u64(rdi = val)
 print_u64:
@@ -1032,6 +1035,7 @@ qsa_attn_layer:
     push r12
     push r13
     push r14
+    sub rsp,8
     mov r12d,edi                ; p0
     mov r13d,esi                ; nrows
     lea eax,[r12d+r13d]
@@ -1324,6 +1328,7 @@ qsa_attn_layer:
 .qsa_attn_done:
 %endif
 
+    lea rsp,[rsp+8]
     pop r14
     pop r13
     pop r12
@@ -1347,6 +1352,7 @@ qwen4_forward_token:
     push r13
     push r14
     push r15
+    sub rsp,8
     push rdx                    ; [rsp] = do_lm_head
 
     mov r12d,edi                ; tok_id
@@ -1869,6 +1875,7 @@ qwen4_forward_token:
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 
     pop rax                     ; do_lm_head
+    lea rsp,[rsp+8]
     test eax,eax
     jz .skip_lm_head
 
@@ -1963,6 +1970,7 @@ qwen4_mtp_step:
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
     mov r14,rdx                 ; h_in_va
+    sub rsp,8
     push rcx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
@@ -2346,6 +2354,7 @@ qwen4_mtp_step:
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 
     pop rcx                     ; do_lm_head
+    lea rsp,[rsp+8]
     test ecx,ecx
     jz .mtp_sync
 
@@ -2415,6 +2424,7 @@ qwen4_mtp_step:
 run_lmhead_2bit:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,edi                ; n_tok (1..8)
     mov rbx,[g_state]
 
@@ -2504,6 +2514,7 @@ run_lmhead_2bit:
     mov r9d,1
     call kfd_enqueue
 
+    lea rsp,[rsp+8]
     pop r12
     pop rbx
     ret
@@ -2888,6 +2899,7 @@ qwen4_forward_batch4:
     shr eax,2
     shl rax,13
     add rax,[g_df_taps]
+    sub rsp,8
     push rax
 %assign _t 0
 %rep B_VERIFY
@@ -2906,6 +2918,7 @@ qwen4_forward_batch4:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    lea rsp,[rsp+8]
 .b4_no_tap:
 
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -2990,9 +3003,11 @@ qwen4_forward_batch4:
 %assign _t (_t + 1)
 %endrep
 %if B_VERIFY == 4
+    sub rsp,8
     push r9
     ENQ KSLOT_DELTA128_B4_FAST, (256*32), 32, 0, 1
     pop r9
+    lea rsp,[rsp+8]
     ENQ KSLOT_GDN_NORM_GATE_Q8, (128*32), 32, 0, 1
 %else
     mov dword [r9+0x70],B_VERIFY
@@ -4123,6 +4138,7 @@ qwen4_forward_cb:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov rbx,[g_state]
     mov r13d,[cb_batch_n]       ; B = 1..8 active slots
@@ -4479,6 +4495,7 @@ qwen4_forward_cb:
     inc ecx
     jmp .cb_sptr
 .cb_sptr_done:
+    sub rsp,8
     push r9
     mov rdi,[g_code_vram]
     add rdi,KSLOT_DELTA128_CB
@@ -4490,6 +4507,7 @@ qwen4_forward_cb:
     mov r9d,1
     call kfd_enqueue
     pop r9
+    lea rsp,[rsp+8]
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GDN_NORM_GATE_Q8
     mov rsi,r9
@@ -5210,6 +5228,7 @@ qwen4_forward_cb:
     test rax,rax
     js .cb_sync_err
 
+    lea rsp,[rsp+8]
     pop r15
     pop r14
     pop r13
@@ -5250,6 +5269,7 @@ cb_print_hex32:
 cb_emit_tok:
     push r12
     push r13
+    sub rsp,8
     mov r12d,edi
     mov r13d,esi
     lea rdi,[m_tok]
@@ -5262,6 +5282,7 @@ cb_emit_tok:
     call cb_print_hex32
     lea rdi,[m_nl]
     call kfd_print_str
+    lea rsp,[rsp+8]
     pop r13
     pop r12
     ret
@@ -5332,6 +5353,7 @@ cb_emit_df:
 cb_emit_done:
     push r12
     push r13
+    sub rsp,8
     mov r12d,edi
     mov r13d,esi
     lea rdi,[m_done]
@@ -5344,6 +5366,7 @@ cb_emit_done:
     call cb_print_hex32
     lea rdi,[m_nl]
     call kfd_print_str
+    lea rsp,[rsp+8]
     pop r13
     pop r12
     ret
@@ -5386,6 +5409,7 @@ cb_read_exact:
 
 ; cb_zero_slot_state(rdi = gpu_va): GPU-zeroes 64 MiB (0x01000000 floats)
 cb_zero_slot_state:
+    sub rsp,8
     mov rax,[g_arena]
     add rax,KSLOT_KERNARG_BASE
     mov [g_ka_ptr],rax
@@ -5396,6 +5420,7 @@ cb_zero_slot_state:
     call kfd_sync
     test rax,rax
     js .z_err
+    lea rsp,[rsp+8]
     ret
 .z_err:
     mov rdi,0xE024
@@ -5403,6 +5428,7 @@ cb_zero_slot_state:
 
 ; cb_copy_gpu_f32(rdi = dst_va, rsi = src_va, edx = n_dwords): GPU copy + sync
 cb_copy_gpu_f32:
+    sub rsp,8
     mov rax,[g_arena]
     add rax,KSLOT_KERNARG_BASE
     mov [g_ka_ptr],rax
@@ -5421,6 +5447,7 @@ cb_copy_gpu_f32:
     call kfd_sync
     test rax,rax
     js .c_err
+    lea rsp,[rsp+8]
     ret
 .c_err:
     mov rdi,0xE025
@@ -5580,9 +5607,11 @@ cb_poll_stdin:
     mov rsi,[rbp+CBSlot.hist_ptr]
     mov edx,r14d
     shl rdx,2
+    sub rsp,8
     push rdx
     call cb_read_exact
     pop rdx
+    lea rsp,[rsp+8]
     cmp rax,rdx
     jne .proto_err
 
@@ -5686,9 +5715,11 @@ cb_poll_stdin:
     mov rdx,4096
 .drain_sz:
     lea rsi,[cb_drain_buf]
+    sub rsp,8
     push rdx
     call cb_read_exact
     pop rdx
+    lea rsp,[rsp+8]
     cmp rax,rdx
     jne .proto_err
     sub rbx,rdx
@@ -6030,6 +6061,7 @@ run_cb_server:
     pop rbp
     pop rcx
 .df_ring_ok:
+    sub rsp,8
     push rcx                        ; save slot index
     call cb_bind_slot
     mov eax,[rbp+CBSlot.mtp_ring_idx]
@@ -6095,10 +6127,12 @@ run_cb_server:
 .cb_df_samp_lp:
     cmp ebx,ecx
     jae .cb_df_samp_bonus
+    sub rsp,8
     push rcx
     mov edi,ebx
     call samp_sample_row
     pop rcx
+    lea rsp,[rsp+8]
     cmp eax,[df_blk_toks + 4 + rbx*4]
     jne .cb_df_samp_rej
     inc ebx
@@ -6115,6 +6149,7 @@ run_cb_server:
 
     ; 4. Commit checkpoint m (0.000 ms O(1)!)
     pop rcx                         ; slot index
+    lea rsp,[rsp+8]
     mov [cb_ring_owner],ecx
     mov eax,[g_b8_slots + rbx*4]
     mov [rbp+CBSlot.mtp_ring_idx],eax
@@ -6245,6 +6280,7 @@ run_cb_server:
     pop r15
 .solo_ring_ok:
     ; Bind slot r15d for MTP=3 step (save r15d across MTP step on stack)
+    sub rsp,8
     push r15
     call cb_bind_slot
     mov eax,[rbp+CBSlot.mtp_ring_idx]
@@ -6329,6 +6365,7 @@ run_cb_server:
     add [rbp+CBSlot.mtp_accepts],ebx
     ; Commit checkpoint k into slot & record this slot as sole g_state MTP ring owner
     pop rcx                     ; slot index r15d
+    lea rsp,[rsp+8]
     mov [cb_ring_owner],ecx
     mov eax,[g_b4_slots+rbx*4]
     mov [rbp+CBSlot.mtp_ring_idx],eax
@@ -6384,6 +6421,7 @@ run_cb_server:
     ; If k == MTP_K, populate blk.40 KV at (old_pos + MTP_K - 1) = (new_pos - 2)
     cmp ebx,MTP_K
     jne .solo_skip_kv3
+    sub rsp,8
     push rbx
     mov edi,[batch_toks + MTP_K*4]
     lea esi,[r14d - 2]
@@ -6392,6 +6430,7 @@ run_cb_server:
     xor ecx,ecx
     call qwen4_mtp_step
     pop rbx
+    lea rsp,[rsp+8]
 .solo_skip_kv3:
     ; Save ACT_H_TRUNK[k] -> slot.h_mtp_va (32 KiB)
     mov rdi,[rbp+CBSlot.h_mtp_va]
@@ -6622,7 +6661,9 @@ read_hdr_or_eof:
     lea rdi,[srv_hdr+rax]
     mov esi,8
     sub esi,eax
+    sub rsp,8
     call read_full
+    lea rsp,[rsp+8]
 .ok:
     mov eax,1
     ret
@@ -7125,10 +7166,12 @@ _start:
     mov rdi,CTX_CHUNK
     cmp r14,rdi
     cmovb rdi,r14
+    sub rsp,8
     push rdi
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     pop rdi
+    lea rsp,[rsp+8]
     test rax,rax
     jz .e_cb_ctx_oom
     test r15,r15
@@ -7171,10 +7214,12 @@ _start:
     mov rdi,CTX_CHUNK
     cmp r14,rdi
     cmovb rdi,r14
+    sub rsp,8
     push rdi
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     pop rdi
+    lea rsp,[rsp+8]
     test rax,rax
     jz .e_alloc
     test r15,r15
@@ -7617,6 +7662,7 @@ _start:
     je .dec_done
     cmp eax,Q4_PLE_EOS_ID
     je .dec_done
+    sub rsp,8
     push rcx
     push rbx
     push r8
@@ -7625,6 +7671,7 @@ _start:
     pop r8
     pop rbx
     pop rcx
+    lea rsp,[rsp+8]
     inc r12d
     cmp r12d,[g_max_new]
     jae .dec_done
@@ -7640,6 +7687,7 @@ _start:
     pop rbx
     mov edi,r14d
     lea esi,[ebx+1]
+    sub rsp,8
     push rbx
     call df_absorb_n
     mov edi,CLOCK_MONOTONIC
@@ -7653,6 +7701,7 @@ _start:
     sub rax,[g_df_ts2+8]
     add [g_df_absorb_ns],rax
     pop rbx
+    lea rsp,[rsp+8]
     lea r14d,[r14d+ebx+1]
 
     ; --- Conditional Pass 2 (ONLY when g_df_b > 8, m == 7, and bonus == df_blk_toks[8]!) ---
@@ -7736,6 +7785,7 @@ _start:
     je .dec_done
     cmp eax,Q4_PLE_EOS_ID
     je .dec_done
+    sub rsp,8
     push rcx
     push rbx
     push r8
@@ -7744,6 +7794,7 @@ _start:
     pop r8
     pop rbx
     pop rcx
+    lea rsp,[rsp+8]
     inc r12d
     cmp r12d,[g_max_new]
     jae .dec_done
@@ -7759,6 +7810,7 @@ _start:
     pop rbx
     mov edi,r14d
     lea esi,[ebx+1]
+    sub rsp,8
     push rbx
     call df_absorb_n
     mov edi,CLOCK_MONOTONIC
@@ -7772,6 +7824,7 @@ _start:
     sub rax,[g_df_ts2+8]
     add [g_df_absorb_ns],rax
     pop rbx
+    lea rsp,[rsp+8]
     lea r14d,[r14d+ebx+1]
     jmp .dec_lp
 
@@ -7840,6 +7893,7 @@ _start:
     je .dec_done
     cmp eax,Q4_PLE_EOS_ID
     je .dec_done
+    sub rsp,8
     push rcx
     push rbx
     push r8
@@ -7848,6 +7902,7 @@ _start:
     pop r8
     pop rbx
     pop rcx
+    lea rsp,[rsp+8]
     inc r12d
     cmp r12d,[g_max_new]
     jae .dec_done
@@ -7870,6 +7925,7 @@ _start:
     ; If k == MTP_K, populate blk.40 KV at r14+(MTP_K-1) with (d_{MTP_K}, ACT_H_TRUNK[MTP_K-1], do_lm_head=0)
     cmp ebx,MTP_K
     jne .skip_kv3
+    sub rsp,8
     push rbx
     mov edi,[batch_toks + MTP_K*4]
     lea esi,[r14d + (MTP_K - 1)]
@@ -7878,6 +7934,7 @@ _start:
     xor ecx,ecx
     call qwen4_mtp_step
     pop rbx
+    lea rsp,[rsp+8]
 .skip_kv3:
     ; Next MTP Draft 1 uses exact trunk hidden state ACT_H_TRUNK[k]!
     mov rax,rbx
@@ -8026,10 +8083,12 @@ _start:
     ja .e_init_other
     mov rdi,0xE100
     sub rdi,rax
+    sub rsp,8
     push rdi
     lea rdi,[m_fail]
     call kfd_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str

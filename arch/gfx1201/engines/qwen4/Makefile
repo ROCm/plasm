@@ -235,6 +235,7 @@ HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_cb.o $(BUILD)/main_serve.o $(BUILD)/g
              $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
 .PHONY: verify-host
 verify-host: $(HOST_OBJS)
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o
 	python3 $(ROOT)/toolchain/verify/x86_call_clobber.py $(HOST_OBJS)
 verify: verify-host
 

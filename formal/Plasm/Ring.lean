@@ -121,6 +121,33 @@ theorem aql_room {cap headroom : Nat} {s : State} (fence : Bool)
   simp [place, take, single, order, Nat.ne_of_gt margin]
   omega
 
+/-- Recorded AQL replay under a single producer. An empty member makes
+    no reservation. For a nonempty member, check the last slot against
+    the read index available after any bounded wait. -/
+def aqlGrant (cap margin written read words : Nat) : Bool :=
+  decide (words = 0 ∨
+    (0 < margin ∧ words < 2^32 ∧ words % 16 = 0 ∧ read ≤ written ∧
+     written - read + words / 16 ≤ cap - margin ∧
+     written + words / 16 - 1 + margin < 2^64))
+
+theorem aql_grant {cap margin written read words head first rest : Nat}
+    (shape : aqlSplit words head = some (first, rest))
+    (grant : aqlGrant cap margin written read words = true)
+    {i : Nat} (slot : i < first + rest) :
+    first + rest ≤ cap - margin ∧ read ≤ written ∧ written + i + margin < 2^64 ∧
+    place (.aql margin) cap { written := written + i, read := read } 1 false =
+      some ⟨written + i, written + i + 1⟩ := by
+  obtain ⟨_, _, _, size⟩ := aql_split.mp shape
+  unfold aqlGrant at grant
+  rcases of_decide_eq_true grant with empty | ⟨m, _, _, order, room, bound⟩
+  · omega
+  have limit : written + i + margin < 2^64 := by omega
+  refine ⟨by omega, order, limit, ?_⟩
+  apply (aql_room (s := {written := written + i, read := read}) false (by omega) m
+    (by simp only; omega) limit).mpr
+  simp only
+  omega
+
 theorem placed {policy : Policy} {cap n : Nat} {s : State} {fence : Bool} {p : Placement}
     (h : place policy cap s n fence = some p) :
     s.written < p.next ∧ p.next < s.read + cap ∧ p.next < 2^64 := by

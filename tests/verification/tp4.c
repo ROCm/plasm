@@ -12,9 +12,8 @@ void *kfd_mgpu_alloc_vram(int gpu, uint64_t size, uint32_t flags) {
     return calloc(1, size);
 }
 
-int64_t kfd_mgpu_enqueue(int gpu, void *code, void *args, uint32_t grid, uint32_t wg, uint32_t lds) {
+void kfd_mgpu_enqueue(int gpu, void *code, void *args, uint32_t grid, uint32_t wg, uint32_t lds) {
     ++queued;
-    return 0;
 }
 
 int64_t kfd_mgpu_sync_all(void) {

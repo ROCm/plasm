@@ -1,15 +1,20 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Single-slot restore histories against the serving assembly and a delayed copy queue."""
+"""Restore lifetimes against the serving assembly, compiled owner and delayed copies."""
 
 import ctypes as ct
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from replay import PLASM, ROOT, assemble, compare, fields, link, predict
+
+sys.path.insert(0, str(ROOT / "toolchain/verify"))
+import x86_call_clobber as x86
 
 U32, U64, PTR = ct.c_uint32, ct.c_uint64, ct.c_void_p
 ADDR, BUFFER = ct.addressof, ct.create_string_buffer
@@ -30,6 +35,8 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
         "kv_pool_init": [PTR, U32, PTR],
         "kv_pool_alloc": [PTR],
         "kv_pool_release": [PTR, U32],
+        "kv_pool_retain": [PTR, U32],
+        "sched_cancel_req": [PTR, U32],
         "radix_insert_resume": [PTR, PTR, U32, PTR, PTR, U64],
         "radix_evict_lru": [PTR, U32, U32],
         "radix_evict_lru_ex": [PTR, U32, U32, PTR, U32, PTR],
@@ -58,6 +65,7 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
     }.items():
         getattr(lib, name).argtypes = args
     lib.radix_hash_block.restype = U64
+    lib.sched_cancel_req.restype = None
     return lib
 
 
@@ -332,6 +340,58 @@ class Restore(unittest.TestCase):
             ],
         )
 
+    def test_restore_clients(self):
+        # Review the lifetime policy of a new direct client before accepting
+        # it. Include declarations and address-taking as well as calls.
+        api = re.compile(rb"\bkv_offload_(?:restore_(?:begin|finish|cancel|state)|renew_ids)\b")
+        pages = re.compile(rb"\bkv_pool_(?:alloc|retain|release)\b")
+        users, pool_users = set(), set()
+        for folder in ("arch", "baremetal", "hotswap", "serving"):
+            for path in (ROOT / folder).rglob("*"):
+                if path.suffix not in (".asm", ".inc", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".cu", ".S", ".s"):
+                    continue
+                if "build" in path.relative_to(ROOT).parts or path.is_symlink() or not path.is_file():
+                    continue
+                code = path.read_bytes()
+                if path.suffix in (".asm", ".inc"):
+                    code = re.sub(rb";[^\n]*", b"", code)
+                else:
+                    code = re.sub(rb"/\*.*?\*/|//[^\n]*", b"", code, flags=re.DOTALL)
+                name = path.relative_to(ROOT).as_posix()
+                if api.search(code):
+                    users.add(name)
+                if pages.search(code):
+                    pool_users.add(name)
+        adapter = "arch/gfx1250/engines/dsv41_flash/host/serve/"
+        self.assertEqual(
+            users,
+            {
+                "serving/kv_offload.asm",
+                "serving/test_kv_offload.c",
+                adapter + "dsv41_offload.c",
+                adapter + "test_offload.c",
+            },
+        )
+
+        self.assertEqual(
+            pool_users,
+            {
+                "serving/paged_kv.asm",
+                "serving/kv_offload.asm",
+                "serving/kv_host_tier.asm",
+                "serving/radix_tree.asm",
+                "serving/scheduler.asm",
+                "serving/test_kv_host_tier.c",
+                "serving/test_kv_offload.c",
+                "serving/test_radix_swa_match.c",
+                "serving/test_scheduler_evict.c",
+                "serving/test_scheduler_swa_pressure.c",
+                "serving/test_serving_phase1.c",
+                "arch/gfx1250/tests/muse_spark/serve_watchdog.c",
+                adapter + "test_offload.c",
+            },
+        )
+
     def test_restore_owner(self):
         host = ROOT / "arch/gfx1250/engines/dsv41_flash/host/serve"
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,6 +417,7 @@ class Restore(unittest.TestCase):
                     "-ffunction-sections",
                     "-fdata-sections",
                     "-Wl,--gc-sections",
+                    "-Wl,--wrap=kv_offload_renew_ids",
                     "dsv41_offload.c",
                     ROOT / "tests/verification/restore_owner.c",
                     *sorted(folder.glob("*.o")),
@@ -367,7 +428,20 @@ class Restore(unittest.TestCase):
                 check=True,
                 timeout=30,
             )
-            subprocess.run([exe], check=True, timeout=5)
+            trace = subprocess.run([exe], text=True, stdout=subprocess.PIPE, check=True, timeout=5)
+            rows = trace.stdout.splitlines()
+            self.assertEqual(len(rows), 128)
+            cases = []
+            for row in rows:
+                held, copies, renewed, *table = map(int, row.split())
+                self.assertEqual(len(table), 128)
+                self.assertIn(renewed, (0, 1))
+                packed, after = table[:64], table[64:]
+                if not renewed:
+                    self.assertEqual(after, [slot // 2 for slot in packed])
+                answer = fields(*after) if renewed else "refused"
+                cases.append((fields("renew", held, copies, *packed), answer))
+            compare(PLASM, cases)
             failed = subprocess.run([exe, "pending"], capture_output=True, timeout=5, check=False)
             self.assertEqual(failed.returncode, 5)
             self.assertIn(b"offload shutdown incomplete", failed.stderr)
@@ -398,6 +472,7 @@ class Scheduler(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.lib = build(Path(folder.name), ROOT / "serving/kv_offload.asm")
+        cls.scheduler = Path(folder.name) / "scheduler.o"
 
     def pool_pair(self, cap, n):
         pools, arenas, rows = [], [], []
@@ -409,6 +484,72 @@ class Scheduler(unittest.TestCase):
             pools.append(pool)
             arenas.append(arena)
         return pools, arenas, rows
+
+    def test_cancel_pages(self):
+        # At .rel_loop the pad slot is free but [rsp+8] holds saved R15.
+        # Check the actual store before an invalid index can hang the probe.
+        obj = x86.Obj(str(self.scheduler))
+        (loop,) = (addr for addr, name in obj.syms.items() if name == "sched_release_slot_pages.rel_loop")
+        self.assertEqual(obj.insns[obj.index[loop]].text, "mov QWORD PTR [rsp],rcx")
+        # Two live slots. A cancelled slot may share pages with another
+        # owner and have holes in its window. The other slot must survive.
+        width = 6
+        cap = 2 * width
+        for state in (2, 3):  # prefill, decode
+            for slot in (0, 1):
+                for holes in ((), (0, 2), (1, 4, 5)):
+                    start = slot * width
+                    pools, arenas, rows = self.pool_pair(cap, cap)
+                    expected_rows, queries = [], []
+                    for pool, row, skip in zip(pools, rows, [(), holes], strict=True):
+                        ops = ["alloc"] * cap
+                        for i in skip:
+                            page = row[start + i]
+                            self.assertEqual(self.lib.kv_pool_release(pool, page), 1)
+                            row[start + i] = NULL
+                            ops.append(fields("release", page))
+                        for i in (1, 3, 5):
+                            page = row[start + i]
+                            if page != NULL:
+                                self.assertEqual(self.lib.kv_pool_retain(pool, page), 1)
+                                ops.append(fields("retain", page))
+                        ops.extend(fields("release", p) for p in row[start : start + width] if p != NULL)
+                        queries.append(" | ".join([fields("pages", cap), *ops, *(["alloc"] * width)]))
+                        expected = row[:]
+                        expected[start : start + width] = [NULL] * width
+                        expected_rows.append(expected)
+
+                    requests = ((U32 * 32) * 2)()
+                    for i, req in enumerate(requests):
+                        req[2], req[3], req[10] = state, i, NULL
+                        req[11:14] = [1, width, 3]  # prefix, page count, pending
+                        req[28], req[30], req[31] = 2, 5, 9  # commit and radix cursor
+                    neighbor = bytes(requests[1 - slot])
+                    sched = (U64 * 16)(ADDR(requests), *map(ADDR, rows), *map(ADDR, pools), 0, 2 + (width << 32))
+                    sched[8], sched[9] = 2, 7  # active, finished
+                    answers = [a.split(" | ") for a in predict(PLASM, queries)]
+                    for _ in range(2):
+                        self.lib.sched_cancel_req(sched, slot)
+                        req = requests[slot]
+                        self.assertEqual(bytes(requests[1 - slot]), neighbor)
+                        self.assertEqual((sched[8], sched[9], req[2]), (1, 8, 4))
+                        self.assertEqual(req[10:14], [NULL, 0, 0, 0])
+                        self.assertEqual(req[28:32], [0] * 4)
+                        for row, want in zip(rows, expected_rows, strict=True):
+                            self.assertEqual(row[:], want)
+                        for pool, arena, trace in zip(pools, arenas, answers, strict=True):
+                            refs = (ct.c_uint16 * cap).from_buffer(arena, 4 * cap)
+                            self.assertEqual(
+                                fields(self.lib.kv_pool_free_count(pool), *refs), trace[-width - 1].split(" ", 1)[1]
+                            )
+                    # Reallocate up to one row, including exhaustion. Check the
+                    # stack order as well as every remaining reference count.
+                    for pool, arena, trace in zip(pools, arenas, answers, strict=True):
+                        refs = (ct.c_uint16 * cap).from_buffer(arena, 4 * cap)
+                        for want in trace[-width:]:
+                            page = self.lib.kv_pool_alloc(pool)
+                            got = "empty" if page == -1 else fields("got", page)
+                            self.assertEqual(fields(got, self.lib.kv_pool_free_count(pool), *refs), want)
 
     def test_commit(self):
         cases = []
@@ -523,13 +664,17 @@ append:
         span = (U32 * 4).in_dll(lib, "span")
         cursor = U64.in_dll(lib, "cursor")
         cases = []
-        for fast in (0, 1):
+        for fast, pinned in ((0, False), (1, False), (0, True), (1, True)):
             U32.in_dll(lib, "sched_fast_radix").value = fast
             pools, arenas, rows = self.pool_pair(40, 40)
             tree, memory = (U32 * 32)(), BUFFER(40 * 132 + 128 * 16)
             tokens = (U32 * 640)(*range(640))
             self.assertEqual(lib.radix_init(tree, 40, 128, memory, *pools), 0)
             self.assertEqual(lib.radix_insert(tree, tokens, 23 * 16, *rows), 22)
+            # No current production caller sets PINNED_SYS. Exercise the
+            # exemption on a would-be victim in the first trim span.
+            if pinned:
+                U32.from_buffer(memory, 64 * 2 + 56).value |= 2
             req = (U32 * 32)()
             req[4], req[28] = 26 * 16, 23
             # On the first append, trim back to the root even on a
@@ -541,7 +686,9 @@ append:
                 (35, [8, 1, 26, 0], {26}),
                 (38, [8, 3, 29, 0], {27, 28, 29}),
             ):
-                with self.subTest(fast=fast, pages=pages):
+                with self.subTest(fast=fast, pages=pages, pinned=pinned):
+                    if pinned:
+                        expired.discard(2)
                     # Cross 2^32 without changing the low 32 bits.
                     if pages == 26:
                         tree[29] = 1
@@ -559,6 +706,9 @@ append:
                     # Each walk refills older pages from the request's
                     # private references. Only newly expired pages leave.
                     for i in range(pages):
+                        flags = U32.from_buffer(memory, 64 * i + 56).value
+                        self.assertEqual(bool(flags & 2), pinned and i == 2, i)
+                        self.assertEqual(bool(flags & 4), i not in expired, i)
                         pid = U32.from_buffer(memory, 64 * i + 16).value
                         self.assertEqual(pid, NULL if i in expired else i, i)
                         refs = ct.c_uint16.from_buffer(arenas[1], 160 + i * 2).value

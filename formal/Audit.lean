@@ -28,6 +28,30 @@ theorem edit_blocks_signature {v a : Nat} (h : a ≤ v) :
     (step (step (.kernel v a) .edit).1 .dispatch).2 = .denied :=
   @edit_blocks v a h
 
+theorem handoff_bound_signature (s : Nat × Bool × State) (es : List (Bool × Nat)) :
+    callsLeft (run handoff s es) ≤ callsLeft s - es.length :=
+  @handoff_bound s es
+
+theorem handoff_exit_signature (n status : Nat) :
+    (handoff (n, true, .services) (true, status) =
+      ((0, false, .kernel 0 0), .ok) ↔ 0 < n ∧ status < 2^63) ∧
+    (handoff (n, true, .services) (true, status) =
+      ((n - 1, false, .services), .retry) ↔ 1 < n ∧ 2^63 ≤ status ∧ status < 2^64) ∧
+    (n = 1 → 2^63 ≤ status → handoff (n, true, .services) (true, status) =
+      ((0, false, .halted), .denied)) :=
+  @handoff_exit n status
+
+theorem handoff_map_signature (n status : Nat) :
+    (handoff (n, false, .services) (false, status) =
+      ((n, true, .services), .service) ↔ 0 < n ∧ status < 2^63) ∧
+    (0 < n → 2^63 ≤ status → handoff (n, false, .services) (false, status) =
+      ((0, false, .halted), .denied)) :=
+  @handoff_map n status
+
+theorem handoff_limit_signature (es : List (Bool × Nat)) (h : 8 ≤ es.length) (e : Bool × Nat) :
+    (handoff (run handoff (4, false, .services) es) e).2 = .denied :=
+  @handoff_limit es h e
+
 end Plasm.Boot
 
 namespace Plasm.Descriptor
@@ -239,6 +263,12 @@ end Plasm
 
 namespace Plasm.Launch
 
+theorem direct_lds_signature {t : Target} {word fixed requested out : Nat} :
+    directLds t word fixed requested = some out ↔
+    (t.name = "gfx1250" → fixed = 0 ∧ requested = 0) ∧
+    Descriptor.launchWord t .pm4 word (max fixed requested) = some out :=
+  @direct_lds t word fixed requested out
+
 theorem direct_exact_signature {t : Target} {threads wg groups : Nat}
     (ok : directPm4 t threads wg = some groups) :
     .pm4 ∈ t.queues ∧ 0 < wg ∧ wg ≤ t.wgMax ∧ wg % t.wave = 0 ∧
@@ -283,6 +313,15 @@ theorem aql_split_signature {words head first rest : Nat} :
     words < 2^32 ∧ head < 2^32 ∧ first = min (min head 4096) (words / 16) ∧
     words = (first + rest) * 16 :=
   @aql_split words head first rest
+
+theorem aql_grant_signature {cap margin written read words head first rest : Nat}
+    (shape : aqlSplit words head = some (first, rest))
+    (grant : aqlGrant cap margin written read words = true)
+    {i : Nat} (slot : i < first + rest) :
+    first + rest ≤ cap - margin ∧ read ≤ written ∧ written + i + margin < 2^64 ∧
+    place (.aql margin) cap { written := written + i, read := read } 1 false =
+      some ⟨written + i, written + i + 1⟩ :=
+  @aql_grant cap margin written read words head first rest shape grant i slot
 
 theorem aql_room_signature {cap headroom : Nat} {s : State} (fence : Bool)
     (capacity : 0 < cap) (margin : 0 < headroom) (order : s.read ≤ s.written)
@@ -556,6 +595,11 @@ theorem valid_step_signature (c : Config) (s : State) (e : Event) (h : Valid c s
 theorem valid_history_signature (c : Config) (es : List Event) :
     Valid c (Plasm.run (step c) {} es) :=
   @valid_history c es
+
+theorem fixed_batch_signature (required sent : Nat) (checks : List Bool) :
+    fixedBatch required sent checks = true ↔
+      sent + checks.length = required ∧ ∀ check ∈ checks, check = true :=
+  fixed_batch required sent checks
 
 theorem one_snapshot_signature {c : Config} {s : State} {key : Token} {i n lds : Nat}
     {room flush : Bool} {r : Record} (h : Valid c s)

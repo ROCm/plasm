@@ -3,6 +3,9 @@
 
 ; A single boot session with no external evaluator. Admit a sealed candidate
 ; to staging, deny promotion, release it and check the golden batch.
+%if HT_N != HM_BOOT_WORDS || HT_SLOT != 0
+%error "managed boot workload differs from controller admission"
+%endif
 ht_managed_boot:
     push rbx
     lea rdi,[ht_manager]

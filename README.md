@@ -1,8 +1,14 @@
 # Plasm (`pl.asm`) — Phase-Locked ASM
 
-**Self-Evolving Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (RDNA4 `gfx1201` + Zen 5)**
+**Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (RDNA4 `gfx1201` + Zen 5)**
 
-Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and Zen 5 CPUs using native x86-64 and `gfx1201` assembly — both over Linux `/dev/kfd` Direct PM4 queues (`KFD_QUEUE_TYPE_COMPUTE = 0`) and directly from bare-metal UEFI. Its **`PLL` (Phase-Locked Loop)** continual compiler closes the hardware feedback loop, profiling live traffic to synthesize, fuse, verify, and hot-swap faster CPU and GPU kernels in `< 1 ms`.
+Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and Zen 5 CPUs using native x86-64 and `gfx1201` assembly — both over Linux `/dev/kfd` Direct PM4 queues (`KFD_QUEUE_TYPE_COMPUTE = 0`) and directly from bare-metal UEFI.
+
+The [continual compiler proposal](docs/SELF_EVOLUTION_RFC.md) builds on a
+[GPU kernel registry](docs/HOTSWAP.md). Linux tests have switched known
+kernels on a running queue. The UEFI replacement path has host and guest
+tests. Physical GPU boot, autonomous promotion and the proposed latency
+target still need [qualification](docs/QUALIFICATION.md).
 
 ![Plasm R9700 Performance](docs/plasm_r9700_perf.svg)
 
@@ -155,9 +161,18 @@ prefill and an OpenAI-style serve mode. It is a separate, opt-in build; see [arc
 
 ## `PLL` — Phase-Locked Loop Continual Compiler
 
-Plasm hosts **`PLL` (Phase-Locked Loop)**, its own continual online compiler — a closed hardware feedback loop that captures live traffic distributions (MoE routing skew, context length, KV fill), coordinates parallel local (`Qwen4-35B-A3B`) and optional external frontier LLM synthesis over a shared message board, emits native x86-64 (`uasm_x86`) and RDNA4 (`uasm_gfx12`) kernels and multi-op fusions directly into staging memory, and hot-swaps winners in **< 1 ms** (vs. ~9 s persistent CUDA-graph reload in datacenter continual compilers like Together Compiler / `TKCC`) through a 4-stage verification and two-tier persistent benchmark gate. See [docs/SELF_EVOLUTION_RFC.md](docs/SELF_EVOLUTION_RFC.md) (including a full comparison against `TKCC`).
+The [PLL proposal](docs/SELF_EVOLUTION_RFC.md) would use traffic profiles
+to select kernels for optimization. The diagram shows the proposed
+synthesis, verification and benchmarking loop. Sub-millisecond replacement
+is a design target.
 
-The first piece of the RFC is implemented: live GPU-kernel hot-swap for the R9700 (`gfx1201`) in pure assembly, on Linux `/dev/kfd` and bare-metal UEFI, with a bundle and slot-table contract that covers all eight targets. See [docs/HOTSWAP.md](docs/HOTSWAP.md).
+The assembly registry publishes immutable GPU kernel bundles. Its format
+covers eight targets. The replacement backends are specific to `gfx1201`.
+[Linux device trials](docs/VERIFICATION_EVIDENCE.md) cover raw fixture
+replacement and managed execution of the resident golden copy. The managed
+images deny candidate promotion. The firmware tests use a device model
+and separate CPU-only UEFI guests. The ordinary inference engines do
+not run this promotion loop.
 
 ```mermaid
 flowchart TD
@@ -198,7 +213,7 @@ flowchart TD
     G4 -. "No speedup" .-> BOARD
 
     subgraph Registry["Regime-Specialized Kernel Registry (RegimeKey -> KSlot[] + OpStep[])"]
-        SLOT["O(1) Atomic Swap (<1 ms, no restart)\n(CPU: indirect call table\nGPU: rebake PM4 COMPUTE_PGM_LO/HI)"]
+        SLOT["Proposed swap target under 1 ms\nCPU indirect call table\nGPU epoch table and fresh PM4"]
         PERSIST["Persist Winning .asm + Evolution Corpus\n(Disk on Linux / NVMe-FAT32 on UEFI)"]
     end
 
