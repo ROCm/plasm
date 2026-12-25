@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash token-id server (Plasm, own source): E0 loader -> engine (4 ranks) -> KV memory
  * (kvmem) -> serving core (scheduler, radix, text) -> HTTP SSE front (openai_proxy.py backend protocol).
  *
@@ -319,8 +320,35 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (plain && (flags & PL_SEED_HEAD)) { fprintf(stderr, "server: --plain-decode needs PL_SEED_HEAD (16) off\n"); return 2; }
+    if ((flags & PL_FUSE_SHARED) && !(flags & PL_FUSE_MOE)) {
+        fprintf(stderr, "server: PL_FUSE_SHARED needs PL_FUSE_MOE in --flags\n"); return 2;
+    }
+    /* on / off switches: unset, empty or 0 is off, 1 is on; anything else would be off without a word */
+    static const char *const sw01[] = {
+        "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
+        "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG",
+        "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
+        "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
+        "DSV41_PAR_WIRE",
+    };
+    for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
+        const char *v = getenv(sw01[i]);
+        if (v && *v && strcmp(v, "0") && strcmp(v, "1")) { fprintf(stderr, "server: %s=%s: want 0 or 1\n", sw01[i], v); return 2; }
+    }
+    const char *rr_env = getenv("DSV41_DECODE_RR");
+    if (rr_env && *rr_env && strcmp(rr_env, "0") && strcmp(rr_env, "1") && strcmp(rr_env, "2")) { fprintf(stderr, "server: DSV41_DECODE_RR=%s: want 0, 1 or 2\n", rr_env); return 2; }
+    /* limits and masks of a switch that is off: legal (an A/B run turns the switch alone), but say so */
+    static const char *const sub_of[][2] = {
+        {"DSV41_GEMM_M32X64_MASK", "DSV41_GEMM_M32X64"}, {"DSV41_GEMM_K4_MASK", "DSV41_GEMM_K4"},
+        {"DSV41_SEAM_TG8_MIN", "DSV41_SEAM_TG8"}, {"DSV41_SEAM_TG8_MAX", "DSV41_SEAM_TG8"},
+    };
+    for (size_t i = 0; i < sizeof sub_of / sizeof *sub_of; ++i) {
+        const char *v = getenv(sub_of[i][0]), *on = getenv(sub_of[i][1]);
+        if (v && *v && !(on && *on && strcmp(on, "0"))) fprintf(stderr, "server: %s has no effect without %s\n", sub_of[i][0], sub_of[i][1]);
+    }
     const char *gu_k4 = getenv("DSV41_MOE_GU_SH_K4");   /* opt-in: 4-wave shared GU blob (A/B) */
-    if (gu_k4 && !strcmp(gu_k4, "1")) { dsv41_kernels_use_gu_sh_k4(); fprintf(stderr, "server: K_MOE_GU_SH = %s (block 128)\n", dsv41_kernels[K_MOE_GU_SH].blob); }
+    const int gu_k4_on = gu_k4 && !strcmp(gu_k4, "1");
+    if (gu_k4_on) { dsv41_kernels_use_gu_sh_k4(); fprintf(stderr, "server: K_MOE_GU_SH = %s (block 128)\n", dsv41_kernels[K_MOE_GU_SH].blob); }
     const char *gu_big = getenv("DSV41_MOE_GU_BIG");
     if (gu_big && !strcmp(gu_big, "1")) {
         dsv41_kernels_use_gu_big(1);
@@ -330,6 +358,8 @@ int main(int argc, char **argv) {
     const char *gu_tile_env = getenv("DSV41_MOE_GU_TILE");
     const int gu_tile_on = gu_tile_env && !strcmp(gu_tile_env, "1");
     if (gu_tile_on) {
+        /* the shared-expert GU (PL_FUSE_SHARED) has a tiled build only with 4 waves */
+        if ((flags & PL_FUSE_SHARED) && !gu_k4_on) { fprintf(stderr, "server: DSV41_MOE_GU_TILE=1 with --flags %u requires DSV41_MOE_GU_SH_K4=1\n", flags); return 2; }
         dsv41_engine_use_gu_tile(1);
         fprintf(stderr, "server: routed MoE GU uses 16xK128 tiled layout (*_tile.bin + loader gu_pack_tp4)\n");
     }

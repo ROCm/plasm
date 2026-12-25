@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # DSv4.1 serving core (plasm scheduler + text + step executor). `test` is CPU only (fake kfd).
 CC ?= cc
 NASM ?= nasm
@@ -91,6 +94,8 @@ dsv41_server: $(SRV_DEPS) ../smoke/kfd_mgpu.o
 
 # CPU: the dry server on the real checkpoint headers (read only) + 4 concurrent streams (mock device)
 DRY_BLOBS = ../big_build:../../hc/hc_build:../gemm_build:../opus_build:../../build:../../e24a/build:../../e24b/build:../../build/index:../../build/head
+switch-test: dsv41_server_dry
+	./test_switches.sh $(LUT)
 server-dry-test: dsv41_server_dry
 	./server_dry_test.sh $(DRY_BLOBS) $(LUT)
 
