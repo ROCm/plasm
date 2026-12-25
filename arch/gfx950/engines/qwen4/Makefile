@@ -1,9 +1,15 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx950/engines/qwen4/Makefile - Qwen4-35B-A3B engine for MI355X (gfx950)
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx950/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
 MTP_K ?= 3
 DF2 ?= 0
+# EXL3=i8 / fp16 (with DF2=1): trunk weights from the packed EXL3-INT8 or 4.36 bpw file (exl3_host.inc);
+# make clean before switching
+EXL3 ?=
 SAMPLING ?= 0
 SMPX := $(if $(filter 1,$(SAMPLING)),_smp)
 SMP_BINS := $(if $(filter 1,$(SAMPLING)),$(BUILD)/k_sample.bin $(BUILD)/k_lmhead_q4_0_b4_r128_smp.bin $(BUILD)/k_lmhead_q4_0_b4_r128_hs_smp.bin smp_host.inc)
@@ -11,6 +17,16 @@ DF_BINS := $(if $(filter 1,$(DF2)),$(patsubst %,$(BUILD)/%.bin,k_df_gemv_q8_b8 k
            k_df_kv_ring k_df_select k_df_lmhead_q4_0_b7 k_df_topk16 k_df_topk16_merge k_df_tapcopy k_df_lmhead_q4_0_b7_hs) df_host.inc)
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 NASMH := nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx950/runtime -I.
+ifneq ($(EXL3),)
+ifneq ($(filter-out i8 fp16,$(EXL3))$(filter-out 1,$(DF2)),)
+$(error EXL3 is i8 or fp16 and needs DF2=1)
+endif
+NASMH += -DEXL3 $(if $(filter fp16,$(EXL3)),-DEXL3_FP16)
+EXL3_KERNELS := $(addprefix k_exl3_,$(if $(filter fp16,$(EXL3)), \
+	k8_b1 k8_b8 qz_b8 qkv_b8 gate_out_b8 moe_gu_k4_b8 moe_gu_k5_b8 moe_dn_k4_b8 moe_dn_k5_b8, \
+	i8_k4_b1 i8_k6_b1 i8_k6_b8 i8_qz_b8 i8_qkv_b8 i8_gate_out_b8 i8_moe_gu_b8 i8_moe_dn_b8))
+EXL3_BINS := $(patsubst %,$(BUILD)/%.bin,$(EXL3_KERNELS))
+endif
 KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe_q6k k_moe_iq4xs \
            k_hc_norm k_hc_pre_mix k_hc_combine k_ple_gate k_ple_conv_add \
            k_conv4_silu k_delta128 k_qk_norm_rope k_gqa_gate \
@@ -63,6 +79,20 @@ $(BUILD)/k_shexp_gu_swiglu_b8.bin: kernels/k_shexp_gu_swiglu_b4.asm $(ROOT)/tool
 
 $(BUILD)/k_gdn_norm_gate_b8.bin: kernels/k_gdn_norm_gate_q8.asm $(ROOT)/toolchain/isa/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -I kernels/ -DB8 -f bin $< -o $@
+
+ifneq ($(EXL3),)
+$(EXL3_BINS): $(ROOT)/toolchain/isa/cdna4_gfx950_ext.inc
+$(BUILD)/main$(SEQX)$(SMPX).o: exl3_host.inc $(BUILD)/k_delta128_f32.bin $(BUILD)/k_tok_embed_fp8.bin $(EXL3_BINS)
+endif
+
+# Compiles kernels/exl3_*.cl and imports them as macro assembly (needs ROCm's LLVM)
+LLVM ?= /opt/rocm/llvm/bin
+exl3-import: | $(BUILD)
+	for v in i8 fp16; do $(LLVM)/clang -x cl -Xclang -finclude-default-header -cl-std=CL2.0 -target amdgcn-amd-amdhsa \
+	  -mcpu=gfx950:xnack- -mcode-object-version=5 -nogpulib -O3 -w -c kernels/exl3_$$v.cl -o $(BUILD)/exl3_$$v.o || exit 1; done
+	python3 $(ROOT)/arch/gfx950/tools/hsaco2plasm.py --llvm $(LLVM) --out kernels \
+	  --inc $(ROOT)/toolchain/isa/cdna4_gfx950_ext.inc $(BUILD)/exl3_i8.o $(BUILD)/exl3_fp16.o
+.PHONY: exl3-import
 
 $(BUILD)/k_gemv_q8_b8_fast.bin: kernels/k_gemv_q8_b4_fast.asm $(ROOT)/toolchain/isa/cdna4_gfx950.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -I kernels/ -DB8 -f bin $< -o $@
@@ -292,8 +322,8 @@ $(BUILD)/main_$(NSTAG).o: main.asm qwen4_consts.inc pf_host.inc ns_host.inc ns_r
 $(BUILD)/qwen4_kfd_$(NSTAG): $(BUILD)/main_$(NSTAG).o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd_ns.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
-	@for k in $(KERNELS); do \
+verify: $(KERNEL_BINS) $(EXL3_BINS) $(BUILD)/qwen4_kfd
+	@for k in $(KERNELS) $(EXL3_KERNELS); do \
 		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
 	done
 	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/qwen4/gguf_qwen4.asm - Multi-Shard GGUF v3 Loader + Engram
 ;
@@ -1088,6 +1091,124 @@ qwen4_load_models:
     mov rdi,0xDEAD0004
     jmp gg_fatal
 
+%ifdef EXL3
+; ============================================================================
+; exl3_load(rdi = path of the packed EXL3 file, as arch/gfx1201/engines/qwen4-exl3 reads it): the
+; whole file -> VRAM; every weight pointer of the trunk, the output head and the token embedding
+; (BF16) then points into it. The Engram table, the tokenizer and the PLE parameters stay those of
+; the GGUF. exl3_recs: the file's 40 layer records with GPU addresses.
+; ============================================================================
+global exl3_load
+global exl3_recs
+section .bss
+exl3_recs:    resb 40*384
+section .rodata
+%ifdef EXL3_FP16
+m_exl3:       db 'QWEN4-KFD: EXL3 4.36 bpw weights loaded.',10,0
+%else
+m_exl3:       db 'QWEN4-KFD: EXL3-INT8 weights loaded.',10,0
+%endif
+; record qword index -> Q4Layer field: common, GDN, full attention
+exl3_map:     db 0,Q4Layer.hc_attn_norm, 1,Q4Layer.hc_attn_down_inject, 2,Q4Layer.hc_attn_up
+            db 3,Q4Layer.hc_ffn_norm, 4,Q4Layer.hc_ffn_down_inject, 5,Q4Layer.hc_ffn_up
+            db 6,Q4Layer.attn_q, 15,Q4Layer.attn_out, 23,Q4Layer.ffn_gate_inp, 24,Q4Layer.ffn_gate_inp_shexp
+            db 25,Q4Layer.ffn_gate_shexp, 28,Q4Layer.ffn_up_shexp, 31,Q4Layer.ffn_down_shexp
+            db 34,Q4Layer.ffn_gate_exps, 37,Q4Layer.ffn_up_exps, 40,Q4Layer.ffn_down_exps, 255
+exl3_map_gdn: db 18,Q4Layer.attn_k, 19,Q4Layer.attn_v, 20,Q4Layer.attn_q_norm, 21,Q4Layer.attn_k_norm
+            db 22,Q4Layer.ssm_norm, 255
+exl3_map_att: db 9,Q4Layer.attn_k, 12,Q4Layer.attn_v, 18,Q4Layer.attn_q_norm, 19,Q4Layer.attn_k_norm, 255
+section .text
+exl3_load:
+    push rbx
+    push r12
+    push r13
+    push r14
+    call mmap_ro_file
+    mov r12,rax
+    cmp dword [r12],0x334C5845      ; 'EXL3'
+    jne .bad
+    mov rdi,[r12+16]                ; file bytes
+    cmp rdi,rdx
+    ja .bad
+    mov rsi,r12
+    call alloc_vram_chunks
+    mov r13,rax
+%macro EXL3_PTR 2
+    mov rax,[r12+8+(%1)*8]
+    add rax,r13
+    mov [%2],rax
+%endmacro
+    EXL3_PTR 2, g_tok_embd_dev
+    mov rax,[r12+8+2*8]
+    add rax,r12
+    mov [g_tok_embd_host],rax
+    EXL3_PTR 3, g_out_hc_norm
+    EXL3_PTR 4, g_out_hc_down
+    EXL3_PTR 5, g_out_hc_up
+    EXL3_PTR 6, g_ple_key
+    EXL3_PTR 7, g_ple_val
+    EXL3_PTR 8, g_ple_nk
+    EXL3_PTR 9, g_ple_nq
+    EXL3_PTR 10, g_ple_nc
+    EXL3_PTR 11, g_ple_conv
+    EXL3_PTR 16, g_output_w              ; Q4_0, 1152 B per row (g_head_split must be 0)
+    EXL3_PTR 16, g_draft_output_q4
+    lea rsi,[r12+0x400]
+    lea rdi,[exl3_recs]
+    mov ecx,40*384/8
+    rep movsq
+    lea rbx,[exl3_recs]
+    lea r8,[g_layers]
+    mov r14d,40
+.lay:
+    xor ecx,ecx
+.rel:
+    mov rax,[rbx+rcx*8]
+    test rax,rax
+    jz .nil
+    add rax,r13
+    mov [rbx+rcx*8],rax
+.nil:
+    inc ecx
+    cmp ecx,43
+    jb .rel
+    lea rsi,[exl3_map]
+    call .fields
+    lea rsi,[exl3_map_gdn]
+    lea rax,[exl3_map_att]
+    cmp dword [r8+Q4Layer.is_full_attn],0
+    cmovne rsi,rax
+    call .fields
+    mov eax,[rbx+0x158]             ; the file must agree on the layer's kind
+    cmp eax,[r8+Q4Layer.is_full_attn]
+    jne .bad
+    add rbx,384
+    add r8,Q4Layer_size
+    dec r14d
+    jnz .lay
+    lea rdi,[m_exl3]
+    call kfd_print_str
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.fields:
+    movzx eax,byte [rsi]
+    cmp eax,255
+    je .fdone
+    movzx ecx,byte [rsi+1]
+    mov rdx,[rbx+rax*8]
+    mov [r8+rcx],rdx
+    add rsi,2
+    jmp .fields
+.fdone:
+    ret
+.bad:
+    mov rdi,0xDEAD0006
+    jmp gg_fatal
+%endif
+
 ; ============================================================================
 ; repack_q8_to_q4(rsi = src_q8_0, rdi = dst_q4_0, rcx = n_blocks)
 ; Quantizes n_blocks of 34-byte Q8_0 -> 18-byte Q4_0 (preserves rbx, r12..r15)
@@ -1438,7 +1559,7 @@ repack_q5k_to_q4:
 ; qwen4_embed_token(edi = tok_id, rsi = dst_f32_2048)
 ; Dequantizes row `tok_id` of Q5_K token_embd.weight (8 super-blocks = 1408B)
 ; ============================================================================
-%ifdef FP8
+%if %isdef(FP8) || %isdef(EXL3)
 qwen4_embed_token:              ; FP8 build: BF16 row (4096 B) -> f32 (exact, = k_tok_embed -DFP8)
     mov eax,edi
     shl rax,12

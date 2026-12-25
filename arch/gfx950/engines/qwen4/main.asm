@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/qwen4/main.asm - Zero-Libc Qwen4-35B-A3B CDNA4 (/dev/kfd) Engine
 ;
@@ -63,6 +66,10 @@ extern g_mtp_hc_up
 extern g_draft_output_q4
 extern g_tok_embd_dev
 extern g_ple_table_dev
+%ifdef EXL3
+extern exl3_load
+extern exl3_recs
+%endif
 extern ple_mult
 
 extern tok_init
@@ -82,6 +89,13 @@ m_load_only:    db 'PLASM_LOAD_ONLY=1: model loaded, exit.',10,0
 %else
 rel_s1:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',0
 rel_s2:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',0
+%ifdef EXL3
+%ifdef EXL3_FP16
+rel_exl3:       db 'qwen4-exl3-v3/qwen4_exl3_v3.bin',0
+%else
+rel_exl3:       db 'qwen4-exl3-int8-4bpw/qwen4_exl3_int8.bin',0
+%endif
+%endif
 %endif
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 m_env_hsplit:   db 'PLASM_HEAD_LAYOUT=split',0
@@ -148,7 +162,11 @@ INCBIN_K bk_hc_combine,  "build/k_hc_combine.bin"
 INCBIN_K bk_ple_gate,    "build/k_ple_gate.bin"
 INCBIN_K bk_ple_conv,    "build/k_ple_conv_add.bin"
 INCBIN_K bk_conv4_silu,  "build/k_conv4_silu.bin"
+%ifdef EXL3
+INCBIN_K bk_delta128,    "build/k_delta128_f32.bin"
+%else
 INCBIN_K bk_delta128,    "build/k_delta128.bin"
+%endif
 INCBIN_K bk_qk_norm_rope,"build/k_qk_norm_rope.bin"
 INCBIN_K bk_gqa_gate,    "build/k_gqa_gate.bin"
 INCBIN_K bk_moe_router,  "build/k_moe_router.bin"
@@ -236,7 +254,11 @@ INCBIN_K bk_gemv_q5k_sk,"build/k_gemv_q5k_sk.bin"
 INCBIN_K bk_tok_embed,  "build/k_tok_embed_fp8.bin"
 INCBIN_K bk_ple_lookup, "build/k_ple_lookup_fp8.bin"
 %else
+%ifdef EXL3
+INCBIN_K bk_tok_embed,  "build/k_tok_embed_fp8.bin"
+%else
 INCBIN_K bk_tok_embed,  "build/k_tok_embed.bin"
+%endif
 INCBIN_K bk_ple_lookup, "build/k_ple_lookup.bin"
 %endif
 %ifdef FP8
@@ -391,6 +413,9 @@ ts_end:         resq 2
 dec_buf:        resb 32
 path_s1:        resb 512
 path_s2:        resb 512
+%ifdef EXL3
+path_exl3:      resb 512
+%endif
 g_pt_ptr:       resq 1          ; GPU decode loop: next kernarg patch entry (VRAM table)
 g_stage_n:      resq 1          ; staged packets
 g_stage_buf:    resb 4096*32    ; staged kfd_enqueue arguments
@@ -541,6 +566,9 @@ q4_flush:
 %endif
 %ifdef DRAFT_DF2
 %include "df_host.inc"        ; DFlash2 block drafter (make MTP_K=7 DF2=1)
+%endif
+%ifdef EXL3
+%include "exl3_host.inc"
 %endif
 %ifdef SAMPLING
 %include "smp_host.inc"
@@ -1896,6 +1924,10 @@ qwen4_forward_token:
     jne .do_full_attn
 
     ; === Gated DeltaNet ===
+%ifdef EXL3
+    EXL3_MV ACT_QKVZ, EXL3R_MQ, ACT_CUR, 8192, 2048, 1, 49152, 8192, EXL3K_MV4_B1, 0
+    EXL3_MV ACT_QKVZ+32768, EXL3R_MK, ACT_CUR, 4096, 2048, 0, 49152, 8192, EXL3K_MV4_B1, 1
+%else
     lea rdi,[rbx+ACT_QKVZ]
     mov rsi,[r15+Q4Layer.attn_q]
     lea rdx,[rbx+DX_CUR]
@@ -1903,6 +1935,7 @@ qwen4_forward_token:
     mov r8d,Q4_N_EMBD
     mov r9d,1
     call Q40D
+%endif
 
     lea rdi,[rbx+ACT_BA]
     mov rsi,[r15+Q4Layer.attn_k]
@@ -1936,7 +1969,11 @@ qwen4_forward_token:
     mov r8,[g_gdn_cur]
     add r8,rax
     ALLOC_KA r9
+%ifdef EXL3
+    lea rdx,[rbx+ACT_ATTN_OUT]      ; f32 (k_delta128_f32)
+%else
     lea rdx,[rbx+DX_MIX]
+%endif
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_QKV_CONV]
     mov [r9+0x08],rdx
@@ -1960,6 +1997,9 @@ qwen4_forward_token:
 .ns_gdn_done:
 %endif
 
+%ifdef EXL3
+    EXL3_MV ACT_BLOCK_OUT, EXL3R_MO, ACT_ATTN_OUT, 2048, 4096, 1, 8192, 16384, EXL3K_MV4_B1, 0
+%else
     lea rdi,[rbx+ACT_BLOCK_OUT]
     mov rsi,[r15+Q4Layer.attn_out]
     lea rdx,[rbx+DX_MIX]
@@ -1967,10 +2007,14 @@ qwen4_forward_token:
     mov r8d,Q4_SSM_VAL_DIM
     mov r9d,1
     call Q40D
+%endif
     jmp .after_mixer
 
 .do_full_attn:
     ; === Full Attention ===
+%ifdef EXL3
+    EXL3_MV ACT_ATTN_QFULL, EXL3R_MQ, ACT_CUR, 8192, 2048, 1, 32768, 8192, EXL3K_MV4_B1, 0
+%else
     lea rdi,[rbx+ACT_ATTN_QFULL]
     mov rsi,[r15+Q4Layer.attn_q]
     lea rdx,[rbx+DX_CUR]
@@ -1978,6 +2022,7 @@ qwen4_forward_token:
     mov r8d,Q4_N_EMBD
     mov r9d,1
     call Q40D
+%endif
 
 %ifdef QSA_IDX
     IDX_KV3                     ; K, V and the index qk projection: one dispatch (parallel with Q)
@@ -1996,6 +2041,10 @@ qwen4_forward_token:
     mov r11d,BFXA(4, 1, 0)
     call run_bfx
 %else
+%ifdef EXL3
+    EXL3_MV ACT_ATTN_K, EXL3R_MK, ACT_CUR, 512, 2048, 0, 2048, 8192, EXL3K_MV6_B1, 1
+    EXL3_MV ACT_ATTN_V, EXL3R_MV, ACT_CUR, 512, 2048, 0, 2048, 8192, EXL3K_MV6_B1, 2
+%else
     lea rdi,[rbx+ACT_ATTN_K]
     mov rsi,[r15+Q4Layer.attn_k]
     lea rdx,[rbx+DX_CUR]
@@ -2011,6 +2060,7 @@ qwen4_forward_token:
     mov r8d,Q4_N_EMBD
     xor r9d,r9d                 ; parallel with Q, K
     call Q40D
+%endif
 %endif
 
     ; Q/gate split + QK RMSNorm + partial RoPE + KV cache store
@@ -2102,6 +2152,7 @@ qwen4_forward_token:
 %endif
 
 %ifndef FP8                      ; FP8: o reads ACT_ATTN_OUT (f32)
+%ifndef EXL3
     lea rdi,[rbx+ACT_MIX_Q8]
     lea rsi,[rbx+ACT_ATTN_OUT]
     mov edx,4096
@@ -2109,10 +2160,14 @@ qwen4_forward_token:
     call run_quant_q8_1
 %endif
 %endif
+%endif
 %if %isdef(NS_GQA) && %isdef(NS_PF)
 .gqa_done:
 %endif
 
+%ifdef EXL3
+    EXL3_MV ACT_BLOCK_OUT, EXL3R_MO, ACT_ATTN_OUT, 2048, 4096, 1, 8192, 16384, EXL3K_MV6_B1, 0
+%else
     lea rdi,[rbx+ACT_BLOCK_OUT]
     mov rsi,[r15+Q4Layer.attn_out]
     lea rdx,[rbx+DX_MIX]
@@ -2120,6 +2175,7 @@ qwen4_forward_token:
     mov r8d,4096
     mov r9d,1
     call Q40D
+%endif
 
 .after_mixer:
     ; --- Post-Attention HC Combine ---
@@ -2152,6 +2208,7 @@ qwen4_forward_token:
 %ifdef FP8
     call run_shexp_gu_b1
 %else
+%ifndef EXL3
     lea rdi,[rbx+ACT_SHEXP_G]
     mov rsi,[r15+Q4Layer.ffn_gate_shexp]
     lea rdx,[rbx+ACT_CUR_Q8]
@@ -2167,6 +2224,7 @@ qwen4_forward_token:
     mov r8d,Q4_N_EMBD
     xor r9d,r9d
     call run_gemv_q4_0
+%endif
 %endif
 
     lea rdi,[rbx+ACT_SHEXP_GATE]
@@ -2197,6 +2255,7 @@ qwen4_forward_token:
 %endif
 
 %ifndef FP8
+%ifndef EXL3
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
     mov [r9+0x00],rdx
@@ -2208,8 +2267,13 @@ qwen4_forward_token:
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, Q4_N_FF_SHEXP, 256, 0, 0
 %endif
+%endif
 
     ; --- Batched 8-Expert DP4A MoE Gate/Up + Shared Expert Down (ALL 3 IN PARALLEL!) ---
+%ifdef EXL3
+    mov ecx,1
+    call exl3_moe
+%else
 %ifdef FP8
     mov ecx,1
     mov r9d,1
@@ -2317,6 +2381,7 @@ qwen4_forward_token:
     mov r9d,1
     call run_moe_by_type
 %endif
+%endif
 
     ; --- Fused Add Shared Expert + Post-FFN HC Combine ---
     ALLOC_KA r9
@@ -2326,9 +2391,17 @@ qwen4_forward_token:
     mov [r9+0x08],rdx
     lea rdx,[rbx+ACT_HC_LO_INJ+1024]
     mov [r9+0x10],rdx
+%ifdef EXL3
+    xor edx,edx
+%else
     lea rdx,[rbx+ACT_SHEXP_OUT]
+%endif
     mov [r9+0x18],rdx
+%ifdef EXL3
+    xor edx,edx
+%else
     lea rdx,[rbx+ACT_SHEXP_GATE]
+%endif
     mov [r9+0x20],rdx
 %ifdef NS_PF
     NSP_PTR 0x08, NSG_MO2       ; PF step: grouped MoE out of the rows (s, t)
@@ -4203,6 +4276,9 @@ qwen4_forward_batch4:
     ENQ KSLOT_BF16_B4_M2, (256 * 256), 256, 4096, 1
 %else
     ; ONE batched QKVZ (Q4_0: 12288 x 2048) + ONE batched BA (Q8_0: 64 x 2048) in parallel!
+%ifdef EXL3
+    call exl3_qz                    ; q k v, z, beta/alpha: one launch
+%else
     lea rdi,[rbx+ACT_QKVZ]
     mov rsi,[r15+Q4Layer.attn_q]
     lea rdx,[rbx+DX_CUR]
@@ -4222,6 +4298,7 @@ qwen4_forward_batch4:
     mov eax,256
     mov r10d,DXS_CUR
     call Q8BA
+%endif
 %endif
 .b8_g1:
 
@@ -4414,6 +4491,9 @@ qwen4_forward_batch4:
 %ifndef B8_HALVES                ; B = 8: k_gdn_conv_delta_b4_b8 did both halves
     B8_SEG .b8_g1
 %endif
+%ifdef EXL3
+    call exl3_ngo                   ; norm + gate + output product: one launch
+%else
 %if %isdef(B8_HALVES) && !%isdef(FP8)
     ALLOC_KA r9                 ; norm + gate + Q8_1 of both halves (half 1 at +ACT_H1_OFF)
     lea rdx,[rbx+ACT_MIX_Q8]
@@ -4464,6 +4544,7 @@ qwen4_forward_batch4:
     mov r10d,DXS_MIX
 %endif
     call Q4LX
+%endif
 %endif
     jmp .b4_after_mixer
 
@@ -4558,6 +4639,9 @@ qwen4_forward_batch4:
     ENQ KSLOT_QKV_IQK_B4, (256 * 256), 256, 3200, 1
 %else
     ; Q, K, V batched IN PARALLEL!
+%ifdef EXL3
+    call exl3_qkv                   ; q, k, v: one launch
+%else
     lea rdi,[rbx+ACT_ATTN_QFULL]
     mov rsi,[r15+Q4Layer.attn_q]
     lea rdx,[rbx+DX_CUR]
@@ -4567,6 +4651,7 @@ qwen4_forward_batch4:
     mov eax,32768
     mov r10d,DXS_CUR
     call Q4LX
+%endif
 .b8_a1:
 %ifdef FP8
 %ifdef QSA_IDX
@@ -4588,6 +4673,7 @@ qwen4_forward_batch4:
     call run_bfx
 %elif B_VERIFY == 4
     ; gfx950: K and V (same shape, same x) in ONE dispatch (k_gemv_q4_0_b4_dual)
+%ifndef EXL3
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_K]
     mov [r9+0x00],rdx
@@ -4610,6 +4696,7 @@ qwen4_forward_batch4:
 .b8_kv_skip:
 %else
     ENQ KSLOT_GEMV_Q4_0_B4_DUAL, (2*(512/4)*64), 64, 0, 0
+%endif
 %endif
 %else
     lea rdi,[rbx+ACT_ATTN_K]
@@ -4791,6 +4878,7 @@ qwen4_forward_batch4:
 %endif
     add rsp,16
 
+%ifndef EXL3
 %if %isdef(B8_HALVES) && !%isdef(FP8)
     cmp byte [g_half],0
     jne .b8_aq_skip             ; half 1: the B = 8 dispatch of half 0 did it
@@ -4808,6 +4896,7 @@ qwen4_forward_batch4:
     mov edx,(B_VERIFY*4096)
     mov r9d,1
     call run_quant_q8_1
+%endif
 %endif
 
     ; ONE batched attn_out (Q4_0: 2048 x 4096) -> ACT_BLOCK_OUT[0..B-1]!
@@ -4833,6 +4922,9 @@ qwen4_forward_batch4:
     mov dword [r9+0x44],0
     ENQ KSLOT_BF16_B4_M3_F32, (256 * 256), 256, 1280, 1
 %else
+%ifdef EXL3
+    EXL3_MV ACT_BLOCK_OUT, EXL3R_MO, ACT_ATTN_OUT, 2048, 4096, 1, 8192, 16384, EXL3K_MV6_B8, 0
+%else
     lea rdi,[rbx+ACT_BLOCK_OUT]
     mov rsi,[r15+Q4Layer.attn_out]
     lea rdx,[rbx+DX_MIX]
@@ -4842,6 +4934,7 @@ qwen4_forward_batch4:
     mov eax,8192
     mov r10d,DXS_MIX
     call Q4LX
+%endif
 %endif
 
 .b4_after_mixer:
@@ -4974,6 +5067,7 @@ qwen4_forward_batch4:
     mov qword [r9+0x88],0
     ENQ KSLOT_FFN_FP8_B4, (256*512), 512, 34816, 1
 %else
+%ifndef EXL3
 %ifdef FP8
     ; BF16 shared expert gate/up + SwiGLU -> ACT_SHEXP_G (f32), parallel with the router
     mov rax,[r15+Q4Layer.ffn_up_shexp]
@@ -5040,6 +5134,7 @@ qwen4_forward_batch4:
     mov r10d,2560
     call run_gemv_q4_0_b4
 %endif
+%endif
 
     ; ONE batched Router GEMV BF16 (42 MB total!) + ONE batched Shexp Gate Inp F32!
     lea rdi,[rbx+ACT_ROUTER_LOGITS]
@@ -5047,7 +5142,11 @@ qwen4_forward_batch4:
     lea rdx,[rbx+ACT_CUR]
     mov ecx,Q4_N_EXPERT
     mov r8d,Q4_N_EMBD
+%ifdef EXL3
+    mov r9d,1                       ; the first launch after the HC mix
+%else
     xor r9d,r9d
+%endif
     mov eax,1024
     mov r10d,8192
     call RTRBF
@@ -5110,6 +5209,13 @@ qwen4_forward_batch4:
 %endif
 
     ; Shexp Down (reads the SwiGLU Q8_1 output: barrier; dedup is in the router now)
+%ifdef EXL3
+    cmp byte [g_half],0
+    jne .exl3_moe_done
+    mov ecx,2*B_VERIFY
+    call exl3_moe
+.exl3_moe_done:
+%else
 %if %isdef(B8_HALVES) && !%isdef(FP8)
     cmp byte [g_half],0
     jne .b8_sd_skip             ; half 1: the B = 8 dispatch of half 0 did it
@@ -5218,6 +5324,7 @@ qwen4_forward_batch4:
     mov r9d,1
     call run_moe_dn_by_type
 %endif ; FP8
+%endif
 %endif ; FP8 && B8_HALVES
 
     ; --- Post-FFN: Layer 0 uses k_hc_combine (before L1 PLE); Layers 1..39 fuse next hc_norm! ---
@@ -5254,9 +5361,17 @@ qwen4_forward_batch4:
     mov qword [r9+0x18],0       ; shexp already fused into ACT_MOE_OUT by k_ffn_fp8_b4!
     mov qword [r9+0x20],0
 %else
+%ifdef EXL3
+    xor edx,edx
+%else
     lea rdx,[rbx+ACT_SHEXP_OUT]
+%endif
     mov [r9+0x18],rdx
+%ifdef EXL3
+    xor edx,edx
+%else
     lea rdx,[rbx+ACT_SHEXP_GATE]
+%endif
     mov [r9+0x20],rdx
 %endif
     ENQ KSLOT_HC_COMBINE, (B_VERIFY*Q4_HC_DIM), 256, 0, 1
@@ -5271,7 +5386,11 @@ qwen4_forward_batch4:
 %if (%isdef(FP8) && %isdef(B8_HALVES)) || %isdef(FP8_B4)
     xor r9d,r9d                 ; shexp already fused into ACT_MOE_OUT by k_ffn_fp8_b8 / k_ffn_fp8_b4!
 %else
+%ifdef EXL3
+    xor r9d,r9d
+%else
     lea r9,[rbx+ACT_SHEXP_OUT]
+%endif
 %endif
     cmp r14d,(Q4_N_LAYER - 1)
     je .b4_post_ffn_final
@@ -6006,6 +6125,11 @@ _start:
 %ifdef DRAFT_DF2
     call df_load_kernels
 %endif
+%ifdef EXL3
+    call exl3_init
+    test rax,rax
+    jz .e_alloc
+%endif
 
     ; Allocate 512 MiB VRAM state + activation + 5-slot checkpoint ring
     mov rdi,ST_TOTAL_SIZE
@@ -6079,6 +6203,13 @@ _start:
     lea rdi,[path_s1]
     lea rsi,[path_s2]
     call qwen4_load_models
+%ifdef EXL3
+    lea rdi,[path_exl3]
+    lea rsi,[rel_exl3]
+    call mp_resolve_path
+    lea rdi,[path_exl3]
+    call exl3_load
+%endif
 %ifdef FP8
     cmp byte [g_load_only],0
     je .fp8_full_run

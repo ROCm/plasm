@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; df_host.inc - DFlash2 block drafter (gfx950) host side: load + enqueue.
 ; Build mode -DDRAFT_DF2 (make MTP_K=7 DF2=1; MTP_K=3 DF2=1 verifies only d0..d2 with B=4): main.asm includes this file
@@ -257,6 +260,13 @@ df_init:
     rep stosq
     lea rdi,[rbx+DF_ST_ATTN_WS]
     mov ecx,(4096 / 8)
+    rep stosq
+    ; k_df_attn_v3 loads ring slots past ring_end too and gives them weight 0: they have to be finite.
+%if DF_ST_VR != DF_ST_KR + 5 * DF_RING
+%error "the K and V rings are not contiguous"
+%endif
+    lea rdi,[rbx+DF_ST_KR]
+    mov ecx,(10 * DF_RING / 8)
     rep stosq
     mov dword [rbx+DF_ST_TOK],DF_MASK_TOK
     mov rax,[g_ka_base]
