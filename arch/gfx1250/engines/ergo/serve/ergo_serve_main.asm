@@ -45,6 +45,9 @@ extern ergo_fault_lamp_skip
 extern sv_slog_fd
 extern ergo_kstamp_period
 extern ergo_kstamp_path
+%ifdef ERGO_ROUTE_DUMP
+extern ergo_route_path
+%endif
 extern ergo_attn_pf
 extern ergo_dense_gl
 extern ergo_shtp_min_m
@@ -132,6 +135,9 @@ msg_st_done:    db '[ERGO-SELFTEST] done',10,0
 s_layers:       db '--layers',0
 s_step_log:     db '--step-log',0
 s_kstamp:       db '--kstamp',0
+%ifdef ERGO_ROUTE_DUMP
+s_route_dump:   db '--route-dump',0
+%endif
 s_fault_lamp:   db '--fault-lamp-skip',0
 s_attn_pf:      db '--attn-pf',0
 s_dense_gl:     db '--dense-gl',0
@@ -1018,6 +1024,21 @@ _start:
     inc     rbx
     jmp     .arg_lp
 .f_fault3:
+%ifdef ERGO_ROUTE_DUMP
+    mov     rdi, r14
+    lea     rsi, [s_route_dump]
+    call    streq
+    test    eax, eax
+    jz      .f_fault3b
+    inc     rbx                     ; --route-dump <file>
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [ergo_route_path], rax
+    inc     rbx
+    jmp     .arg_lp
+.f_fault3b:
+%endif
     mov     rdi, r14
     lea     rsi, [s_fault_lamp]
     call    streq
