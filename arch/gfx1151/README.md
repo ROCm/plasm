@@ -199,3 +199,31 @@ Plasm decode costs 22.0-24.1 ms per MTP=3 step. Time to first token at 16K / 32K
   on the CPU (it does not fit in the 64 MiB L3), 4 to 6 ms on the GPU. The drafter weights
   (RadixArk/Qwen4-35B-A3B-Dflash2, packed by `pack_dflash2.py`) are not in the repository. The EXL3 engine is
   not ported: it uses iu8 WMMA in the gfx12 layout.
+
+## Muse Glimmer 1.5 30B
+
+`arch/gfx1151/tools/build_muse_glimmer.sh` builds the gfx1201 Muse Glimmer engine (`arch/gfx1201/engines/muse_glimmer`,
+`-DGFX1151`) into `arch/gfx1151/build/engine_mg/muse_glimmer/build`: 17 translated kernels
+(`translate/lists/muse_glimmer.txt`), the native WMMA kernels in `engines/muse_glimmer/*.s` and two generated kernels
+(`engines/muse_glimmer/build_native.sh`, also run by `make gfx1151-kernels`):
+
+| Kernel | Generator | Used for |
+|---|---|---|
+| `k_q4k_dot` | `gen_q4k_dot.py` | Q4_K x Q8_1 GEMM for B <= `MG_DOT_MAX_B` rows (default 4, at most 32) and the B = 1 greedy LM head: one lane per row, `v_dot4_i32_iu8` on scalar-loaded x, the float32 order of `k_q4k_wmma_b16` / `pf`, so tokens do not change. |
+| `k_gqa_dsk_s1` | `gen_gqa_dsk.py` | Split-KV decode attention for decode rows and DFlash-2 verify rows below `MG_VERIFY_COOP_MIN_POS`: fixed `1 << MG_DSK_LOG2_CHUNK`-position chunks of the absolute position grid, merged by `k_gqa_splitkv_s2`, so a row's result does not depend on the batch. |
+
+GEMM residency: the decode and verify GEMMs request more LDS than they use (`MG_DOT_LDS`, `MG_B16_CAP_LDS*`,
+`MG_PF_CAP_LDS` in `main.asm`) to cap the workgroups resident per CU. The 8060S streams a GEMM's weights at about
+half bandwidth when every row of the 39936-row GU GEMM is in flight at once (`run_mg_q4k.sh` with `TIME=N` and
+`--dot-lds`, or the KPROF build, shows it).
+
+Build options: `MAX_SEQ`, `MAX_SLOTS`, `DF_B` (DFlash-2 verify block, default 24) and `KPROF=1` (per-kernel GPU
+time to stderr; report with `python3 -I arch/gfx1151/tools/kprof_report.py <stderr>
+arch/gfx1201/engines/muse_glimmer/main.asm`).
+
+Tests (GPU, `arch/gfx1151/tests/muse_glimmer/`, built by `make verify-gfx1151`): `run_mg_q4k.sh` (b16, pf and
+`k_q4k_dot` bit-identical to a CPU float32 emulation, float64, every output written, planted faults; `TIME=N` adds
+bandwidth per Muse shape) and `run_mg_attn.sh` (`k_gqa_gate_q8` and `k_gqa_dsk_s1` + `k_gqa_splitkv_s2` against
+float64 and per-chunk partials; SWA ring wrap, several slots, B = 1 / 4 / 24; planted faults). Engine:
+`python3 -I arch/gfx1201/engines/muse_glimmer/test_parallel_cb.py --engine <build>/muse_glimmer_kfd_cb --model-dir
+<models> --prompt-u32 <prompt>` (continuous-batching invariance, N = 1..16).

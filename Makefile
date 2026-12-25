@@ -139,7 +139,8 @@ verify-gfx1250-strict:
 
 G1151_LISTS := $(G1151)/translate/lists/qwen4_mtp3.txt $(G1151)/translate/lists/qwen4_other.txt
 
-# gfx1151 native kernels (CPU only): QSA (F32 for unit tests + F16 KV for engine), MTP-draft screen, chunked prefill, pf_gemm, decode, Q4_0 / BF16 / Q8 GEMVs
+# gfx1151 native kernels (CPU only): QSA (F32 for unit tests + F16 KV for engine), MTP-draft screen, chunked prefill, pf_gemm, decode, Q4_0 / BF16 / Q8 GEMVs;
+# Muse Glimmer decode GEMM and attention (engines/muse_glimmer/build_native.sh)
 gfx1151-kernels:
 	bash $(G1151)/engines/qwen4ctx/build_qsa.sh
 	QSA_KV_F16=1 OUT=$(CURDIR)/$(G1151)/engines/qwen4ctx/build-f16 bash $(G1151)/engines/qwen4ctx/build_qsa.sh
@@ -149,6 +150,7 @@ gfx1151-kernels:
 	bash $(G1151)/engines/qwen4ctx/build_dec.sh
 	bash $(G1151)/engines/qwen4ctx/build_q4gemv.sh
 	TEST=1 bash $(G1151)/engines/qwen4ctx/gemv/build_gemv.sh
+	bash $(G1151)/engines/muse_glimmer/build_native.sh
 
 # CPU-only checks: every native kernel and GPU test builds, every engine configuration links (placeholder
 # translated blobs), and the QSA CPU tests pass (arch/gfx1151/tests/qwen4ctx/test_*_cpu.py). Not run here: the
@@ -156,6 +158,7 @@ gfx1151-kernels:
 # per pass, and its self-test needs llama.cpp's ggml sources) and the GPU tests (arch/gfx1151/tests/ctx/gates.sh pr)
 verify-gfx1151: gfx1151-kernels
 	bash $(G1151)/tests/qwen4ctx/build_gpu_tests.sh
+	bash $(G1151)/tests/muse_glimmer/build_mg_tests.sh
 	bash $(G1151)/tests/p1/build.sh
 	bash $(G1151)/tests/qwen4ctx/link_check.sh
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
