@@ -10,7 +10,7 @@ the remaining device and recovery requirements.
 
 ## Source and build checks
 
-The source tree before adding this record was `684aae9a905c68a699c3773386f4133f510d85d9`.
+The source tree before adding this record was `cdaf6907702ccae4f16d49b52ce825a7d163945d`.
 The following command includes the mode, object type, object ID and path
 for every tracked file except this record itself. Use a clean checkout of
 the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
@@ -19,7 +19,7 @@ makes this a historical record.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# 823cf6a5a459703b9768a88d3c1ca0c627b31f91888af03dcf90f2389cc1fca0  -
+# 3ab4c647eb241b903540c11e84e9cdcb4253fb658929171978ba953140f028b3  -
 ```
 
 On separate clean exports, `make check-formal` checked 2,479 declarations,
@@ -79,7 +79,10 @@ fb89a75177335024ae58bdfdc732a1e0c3dc483c9ef5f22cd5e1bf5f499b9172  smoke950
 
 ## What ran
 
-The single-card gfx1201 observations below use the rebuilt programs.
+The device runs below preceded the license and comment edits in the
+assembly sources. All thirteen rebuilt programs match the digests from
+the build for `303c1c36`. No additional GPU run is implied by that match.
+The single-card gfx1201 observations use those same binaries.
 I retested both managed clients on the large-BAR R9700 and the GTT
 client on the small-BAR R9700 and RX 9070 XT. The supervisor now
 requires exactly one checked copy per batch. I also reran both
@@ -89,7 +92,7 @@ checked on the host. The gfx1030 and three Wave64 results and the
 two-, three- and four-card smoke runs use previous observations from tree
 `7e2686030920ec85c10d8a1e53b5022032dd4d1c` with byte-identical smoke
 programs. Only the smoke results carry over from those multi-card
-allocations. The eight-card run used the rebuilt programs. Both gfx1250 programs
+allocations. The eight-card run used the same binaries. Both gfx1250 programs
 changed in this revision. Direct PM4 now refuses nonzero LDS and
 grouped AQL replay requires room for each full recording. The multi-device
 AQL writer checks the device index, group memory and cluster counts

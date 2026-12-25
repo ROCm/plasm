@@ -2033,7 +2033,7 @@ kfd_mgpu_enqueue_ib_all_split:
     jz .split_done
 
     ; Preview the final slot with the existing bounded wait. Leave wptr
-    ; unchanged so a kick can only expose previously written packets.
+    ; unchanged so a kick can expose only packets already in the ring.
     ; The read index must never exceed the *original* producer. With no
     ; intervening producer the cached grant covers every packet in both
     ; passes, so all subsequent per-slot checks take the fast path.
