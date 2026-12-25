@@ -145,7 +145,7 @@ EFI_SRCS := \
 	drivers/amd_gfx12/amd_probe.inc drivers/amd_gfx12/amd_m1.inc \
 	drivers/amd_gfx12/amd_m2.inc
 
-.PHONY: all efi qwen4-efi qwen4-dflash2-efi qwen4-exl3-int8-efi qwen4-exl3-int8-b16-efi hotswap-efi verify-q4-kernels verify-df-kernels verify-exl3-kernels verify-exl3-b16-kernels verify-hotswap-kernels test-gpuvm test-hotswap clean
+.PHONY: all efi qwen4-efi qwen4-dflash2-efi qwen4-exl3-int8-efi qwen4-exl3-int8-b16-efi hotswap-efi verify-q4-kernels verify-df-kernels verify-exl3-kernels verify-exl3-b16-kernels verify-hotswap-kernels test-gpuvm test-hotswap run950 test-run950 clean
 
 all: efi qwen4-efi qwen4-dflash2-efi qwen4-exl3-int8-efi
 
@@ -276,6 +276,23 @@ test-gpuvm:
 # CPU-only: the bare-metal M2 bring-up and hot-swap code against the device model
 test-hotswap: $(HS_BUNDLES) $(HS_RECEIPTS)
 	$(PYTHON) tests/test_hotswap_bm.py --nasm $(NASM) --objdump $(LLVM)/llvm-objdump --build $(BUILD)
+
+# MI355X (gfx950): run950 starts the GPU without a driver, from Linux user space. It runs gfx950 programs
+# built with BAREMETAL=1.
+RT950 := $(ROOT)/arch/gfx950/runtime
+run950: $(BUILD)/run950
+
+$(BUILD)/run950: drivers/amd_gfx950/run950.c | $(BUILD)
+	$(CC) -O2 -Wall -Wextra -Werror -static -o $@ $<
+
+$(BUILD)/run950_client: tests/run950_client.asm $(addprefix $(RT950)/,kfd.asm kfd_consts.inc baremetal.inc) | $(BUILD)
+	$(NASM) $(NASM_INC) -I$(RT950)/ -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@.o
+	$(NASM) $(NASM_INC) -I$(RT950)/ -Wall -Werror -w-reloc-rel -w-reloc-abs -DBAREMETAL -f elf64 $(RT950)/kfd.asm -o $@_kfd.o
+	$(LD) -static -nostdlib -z noexecstack -o $@ $@.o $@_kfd.o
+
+# CPU-only: run950 and the runtime against a model of the device
+test-run950: $(BUILD)/run950 $(BUILD)/run950_client
+	$(PYTHON) tests/test_run950.py $^
 
 clean:
 	rm -rf $(BUILD)

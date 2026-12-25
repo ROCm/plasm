@@ -1,9 +1,14 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx950/engines/qwen4/Makefile - Qwen4-35B-A3B engine for MI355X (gfx950)
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx950/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
 MTP_K ?= 3
 DF2 ?= 0
+# BAREMETAL=1: build/qwen4_kfd runs under baremetal/build/run950 without amdgpu; make clean before switching
+BAREMETAL ?= 0
 SAMPLING ?= 0
 SMPX := $(if $(filter 1,$(SAMPLING)),_smp)
 SMP_BINS := $(if $(filter 1,$(SAMPLING)),$(BUILD)/k_sample.bin $(BUILD)/k_lmhead_q4_0_b4_r128_smp.bin $(BUILD)/k_lmhead_q4_0_b4_r128_hs_smp.bin smp_host.inc)
@@ -97,8 +102,8 @@ $(BUILD)/k_hc_up_c8_b8.bin: kernels/k_hc_up_c8_b4.asm $(ROOT)/toolchain/isa/cdna
 $(BUILD)/k_gemv_bf16_b8.bin: kernels/k_gemv_bf16.asm $(ROOT)/toolchain/isa/cdna4_gfx950.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -I kernels/ -DB8 -f bin $< -o $@
 
-$(BUILD)/kfd.o: $(ROOT)/arch/gfx950/runtime/kfd.asm $(ROOT)/arch/gfx950/runtime/kfd_consts.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx950/runtime -f elf64 $< -o $@
+$(BUILD)/kfd.o: $(addprefix $(ROOT)/arch/gfx950/runtime/,kfd.asm kfd_consts.inc baremetal.inc) | $(BUILD)
+	nasm $(NASM_INC) $(if $(filter 1,$(BAREMETAL)),-DBAREMETAL) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx950/runtime -f elf64 $< -o $@
 
 $(BUILD)/gguf_qwen4.o: gguf_qwen4.asm qwen4_consts.inc $(ROOT)/arch/gfx950/runtime/kfd_consts.inc | $(BUILD)
 	$(NASMH) -f elf64 $< -o $@
