@@ -6,6 +6,7 @@ line-length = 120
 target-version = "py310"
 
 [tool.ruff.lint]
-# All of ruff's default rules except printf-style formatting: the code generators build
-# assembly text with "%" formatting on purpose.
-ignore = ["UP031"]
+# All of ruff's default rules except:
+# - UP031: the code generators build assembly text with "%" formatting on purpose.
+# - EXE001, EXE002: scripts run as `python3 x.py`, so their executable bit does not matter.
+ignore = ["UP031", "EXE001", "EXE002"]
