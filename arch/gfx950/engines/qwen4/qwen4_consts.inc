@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/qwen4/qwen4_consts.inc - Qwen4-35B-A3B Engine Constants & ABI
 ; ============================================================================
@@ -313,6 +316,7 @@ endstruc
 %define KSLOT_GEMV_Q4_0_B4_FAST 0x56000     ; 4 KiB (B4: 2-wave b128 Q4_0 B=4, K>=2048, 48 VGPRs)
 %define KSLOT_GEMV_Q8_B4_FAST   0x57000     ; 4 KiB (B4: 2-wave b128 Q8_0 B=4, K>=2048, 48 VGPRs)
 %define KSLOT_GQA_GATE_FAST     0x60000     ; 8 KiB (gfx950: split-K MFMA flash-decode GQA + gate, 6.3 KiB, moved from 0x58000)
+                                            ; FUSE=1: k_gqa_gate_fast_q8 (-DQ8OUT), 8.4 KiB, runs into 0x62000 (free up to 0x64000)
 %define KSLOT_GDN_CONV_DELTA_B4 0x6B400     ; 5 KiB (gfx950 perf bw: chunked conv4+SiLU + delta rule, B=4, 4.5 KiB; was 0x62000)
 %define KSLOT_GEMV_Q4_0_B4_LX   0x6A000     ; 5 KiB (gfx950 perf bw: B=4 Q4_0, x via LDS, 16 vrows/WG, 4.8 KiB)
 %define KSLOT_GEMV_Q5K_SK       0x6C800     ; 2 KiB (gfx950 perf bw: split-K Q5_K, K = 8192, 1.9 KiB)
@@ -418,6 +422,20 @@ endstruc
 %endif
 %ifdef SAMPLING
 %define KSLOT_SAMPLE            0xAC000     ; 16 KiB (agent D range 0xAC000-0xAFFFF: k_sample, 5.5 KiB)
+%endif
+%ifdef Q4_FUSE                  ; make FUSE=1: the fused dispatches after the main code
+%define KSLOT_PLE_GATE_FP8      0x70000     ; 4 KiB (k_ple_gate.asm -DB8: B = 4 layer 1 PLE gate, as FP8)
+%define KSLOT_PLE_CONV4         0x71000     ; 4 KiB (k_ple_conv8.asm -DB4: B = 4 layer 1 PLE conv + add, as FP8)
+%define KSLOT_QKVZ_BA_B4        0x72000     ; 8 KiB (k_qkvz_ba_b4: qkvz Q4_0 + ssm_ba Q8_0 GEMVs, 5.9 KiB)
+%define KSLOT_RTR_DEDUP_SHDN_B4 0x74000     ; 8 KiB (k_router_dedup_shdn_b4: router select + dedup + shexp down, 3.9 KiB)
+%define KSLOT_RTR_SHEXP_GU_B4   0x76000     ; 8 KiB (k_router_shexp_gu_b4: router BF16 GEMV + shexp gate/up, 4.6 KiB)
+%undef KSLOT_CODE_SIZE
+%ifdef Q4_FUSE_HC               ; make FUSE=1 FUSE_HC=1
+%define KSLOT_HC_FUSED_BF16_B4  0x78000     ; 8 KiB (k_hc_fused_bf16_b4: MTP layer HC steps, 6.2 KiB)
+%define KSLOT_CODE_SIZE         0x7A000
+%else
+%define KSLOT_CODE_SIZE         0x78000
+%endif
 %endif
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
