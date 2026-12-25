@@ -350,6 +350,13 @@ class Restore(unittest.TestCase):
                     "-I../..",
                     "-no-pie",
                     "-Wl,-z,noexecstack",
+                    "-D_DEFAULT_SOURCE",
+                    "-I../engine",
+                    "-I../../loader",
+                    "-I../offload",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-Wl,--gc-sections",
                     "dsv41_offload.c",
                     ROOT / "tests/verification/restore_owner.c",
                     *sorted(folder.glob("*.o")),
@@ -361,6 +368,9 @@ class Restore(unittest.TestCase):
                 timeout=30,
             )
             subprocess.run([exe], check=True, timeout=5)
+            failed = subprocess.run([exe, "pending"], capture_output=True, timeout=5, check=False)
+            self.assertEqual(failed.returncode, 5)
+            self.assertIn(b"offload shutdown incomplete", failed.stderr)
 
     def test_cancel_and_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -514,6 +524,23 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(lib.radix_insert_resume(tree, tokens, 32, *rows, (2 << 32) | 2), 1)
         self.assertEqual(refs[:2], [2, 2])
         self.assertEqual(tree[30:32], [1, 0])
+
+    def test_cursor_ancestor_and_depth(self):
+        lib = self.lib
+        tokens = (U32 * 96)(*range(96))
+        pools, arenas, rows = self.pool_pair(8, 6)
+        tree, memory = (U32 * 32)(), BUFFER(8 * 132 + 16 * 16)
+        self.assertEqual(lib.radix_init(tree, 8, 16, memory, *pools), 0)
+        missing = (U32 * 2)(NULL, rows[0][1])
+        self.assertEqual(lib.radix_insert(tree, tokens, 32, missing, rows[1]), 1)
+        refs = (ct.c_uint16 * 8).from_buffer(arenas[0], 32)
+        self.assertEqual(refs[:2], [1, 2])
+        self.assertEqual(lib.radix_insert_resume(tree, tokens, 32, *rows, (2 << 32) | 2), 1)
+        self.assertEqual(refs[:2], [2, 2])
+        # Malformed depths and node indices must fall back to the root.
+        for pages, key in ((5, 2), (1, 2), (0, 2), (9, 2), (2, 0xFFFFFFFF)):
+            self.assertEqual(lib.radix_insert_resume(tree, tokens, 96, *rows, (pages << 32) | key), 5)
+            self.assertEqual(refs[:6], [2] * 6)
 
     def test_new_node_failure(self):
         tokens = (U32 * 32)(*range(32))

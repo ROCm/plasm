@@ -1,14 +1,19 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 
-; Optional single-queue controller. No raw operations may bypass the owner.
+; Single-queue controller. The managed images have no protected evaluator.
+; Only separate hosted conformance tests exercise supplied authorization
+; records. Never enable that path in a linked supervisor or firmware.
 bits 64
 default rel
 %include "managed.inc"
 %ifnidn __?OUTPUT_FORMAT?__,bin
 section .text
 %ifndef HS_FLAT
-extern hs_stage, hs_commit, hs_rollback, hs_rollback_all, hs_quiesce
+%ifdef HS_TEST_PERMITS
+extern hs_commit
+%endif
+extern hs_stage, hs_rollback, hs_rollback_all, hs_quiesce
 extern hs_release, hs_enqueue, hs_sync
 %endif
 global hsm_init, hsm_step, hsm_faster
@@ -166,6 +171,13 @@ hsm_step:
     call hs_release
     jmp .out
 .promote:
+%ifndef HS_TEST_PERMITS
+    ; No trusted promotion source in this build. Do not read a report.
+    jmp .deny
+%else
+%ifdef HS_FLAT
+%error "synthetic permits are forbidden in flat managed images"
+%endif
     cmp dword [r10+HSC_STATE],HSC_ACTIVE
     je .deny
     test r13,r13
@@ -230,6 +242,7 @@ hsm_step:
 .bad_report:
     add rsp,80
     jmp .deny
+%endif
 .rollback:
     call hs_rollback
 .changed:

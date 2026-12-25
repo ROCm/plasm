@@ -104,7 +104,7 @@ class HotSwap(unittest.TestCase):
         build.mkdir()
         cls.images = fixtures(build, kb.TARGETS["gfx1201"], kb.PM4, real=True)
         with patch.object(core, "BUILD", cls.folder):
-            cls.lib = core.build_lib("mock", ("-DHS_TEST_HOOKS",), managed=True)
+            cls.lib = core.build_lib("mock", ("-DHS_TEST_HOOKS", "-DHS_TEST_PERMITS"), managed=True)
         cls.lib.hsm_init.argtypes = [ct.c_void_p] * 2 + [ct.c_uint64] * 3
         cls.lib.hsm_step.argtypes = [ct.c_void_p] * 3
         cls.lib.hsm_init.restype = cls.lib.hsm_step.restype = ct.c_int64
@@ -353,6 +353,28 @@ class HotSwap(unittest.TestCase):
                 self.assertIn(result, (0, 1))
                 cases.append((fields("faster", sample, base), "ok" if result else "refused"))
         compare(PLASM, cases)
+
+    def test_untrusted_permit(self):
+        # Use the same well-formed records accepted by the conformance
+        # fixture. The default controller must fail even without the
+        # second line of defense in the golden-only registry.
+        for registry in ((), ("-DHS_GOLDEN_ONLY",)):
+            with patch.object(core, "BUILD", self.folder):
+                lib = core.build_lib("denied" + str(len(registry)), ("-DHS_TEST_HOOKS", *registry), managed=True)
+            lib.hsm_init.argtypes = self.lib.hsm_init.argtypes
+            lib.hsm_step.argtypes = self.lib.hsm_step.argtypes
+            lib.hsm_init.restype = lib.hsm_step.restype = ct.c_int64
+            with patch.object(self, "lib", lib):
+                fx, manager = self.controller()
+                self.call_managed(fx, manager, "stage 0 0 1 ok", {})
+                permit = self.permit(fx, 0, 1, 1, 0)
+                req = (ct.c_uint64 * 11)(7, 1, 0, 0, 0, 0, 0, 1)
+                fx.reset_mock()
+                self.assertEqual(lib.hsm_step(manager, req, permit), -2)
+                if registry:
+                    self.assertEqual(lib.hs_commit(fx.ctx_p, 0, fx.cell_va(0)), -2)
+                self.assertEqual(fx.log(), [])
+                self.assertEqual(fx.entry(0)["generation"], 0)
 
     def test_managed_permit(self):
         self.controller(policy=1)
@@ -1062,6 +1084,160 @@ class HotSwap(unittest.TestCase):
             if proc.returncode:
                 self.assertIn(target.encode(), proc.stderr)
 
+    def test_managed_link(self):
+        build = self.folder / "managed"
+        obj = build / "managed_backend.o"
+        subprocess.run(
+            ["make", "-C", ROOT / KERNELS, f"BUILD={build}", f"NASM={core.NASM}", obj],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        names = subprocess.check_output(["nm", "-g", obj], text=True, timeout=5)
+        self.assertEqual(
+            {line.split()[-1] for line in names.splitlines()},
+            {
+                "kfd_init",
+                "kfd_fini",
+                "kfd_alloc",
+                "kfd_print_str",
+                "kfd_hs_open",
+                "hs_golden",
+                "hs_seal",
+                "hsm_init",
+                "hsm_step",
+            },
+        )
+        for target in (
+            "hsm_step",
+            "hs_commit",
+            "hs_enqueue",
+            "kfd_enqueue",
+            "kfd_enqueue_pgm",
+            "kfd_hs_backend",
+            "kfd_sync",
+        ):
+            caller = build / "client.asm"
+            caller.write_text(f"bits 64\nextern {target}\nglobal _start\n_start: jmp {target}\n")
+            entry = assemble(build, caller)
+            proc = subprocess.run(
+                ["ld", "-static", "-z", "noexecstack", entry, obj, "-o", build / "app"],
+                check=False,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode == 0, target == "hsm_step")
+            if proc.returncode:
+                self.assertIn(target.encode(), proc.stderr)
+
+    def observe_initial_tables(self, sim):
+        # Observe what the GPU can walk at the first invalidation, before
+        # k_smoke or the backend's later permission changes. Start dirty.
+        root, pool = 0x01050000, 0x01100000
+        for start, length in [(root, 5 * bm.PAGE), (pool, 768 * bm.PAGE)]:
+            sim.vram[start : start + length] = b"\xff" * length
+        observed = []
+        event = sim.event
+
+        def observe(kind, arg):
+            if kind == bm.EV_TLB and not observed:
+                observed.append(
+                    (
+                        len(sim.model.dispatches),
+                        sim.regs[bm.REG_PT_BASE_LO],
+                        sim.mem.gpu_bytes(root, 5 * bm.PAGE),
+                        sim.mem.gpu_bytes(pool, 768 * bm.PAGE),
+                    )
+                )
+            return event(kind, arg)
+
+        hook = type(sim.hook)(observe)
+        ct.c_void_p.in_dll(sim.lib, "bm_hook").value = ct.cast(hook, ct.c_void_p).value
+        try:
+            self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
+        finally:
+            ct.c_void_p.in_dll(sim.lib, "bm_hook").value = ct.cast(sim.hook, ct.c_void_p).value
+        ((executed, base, tables, leaves),) = observed
+        self.assertEqual((executed, base), (0, root | 1))
+        directory, arena = bytearray(len(tables)), bytearray(len(leaves))
+        for index, offset in [(64, 1), (512, 2), (513, 3), (1024, 4)]:
+            struct.pack_into("<Q", directory, index * 8, (root + offset * bm.PAGE) | 1)
+        for i in range(768):
+            struct.pack_into("<Q", directory, (1024 + 16 + i) * 8, (pool + i * bm.PAGE) | 1)
+        history, results = ["private-vm 6"], []
+        regions = set()
+
+        def check_page(buf, index, va, pa, x, w):
+            flags = (1 << 63) | 0x21 | x << 4 | w << 6
+            struct.pack_into("<Q", buf, index * 8, pa | flags)
+            # Walk the actual bytes in a new GPU view, without warming
+            # the simulation's TLB during an in-progress invalidation.
+            found, pte = view.page(va)
+            regions.add(va >> 21)
+            history.extend([fields("map", va, pa, 4096, 0, x, w), fields("walk", va + 4095)])
+            # Abstract charge counts the root, the two shared directory
+            # pages, and one leaf table for each populated 2 MiB region.
+            results.extend(
+                [
+                    fields("ok", 3 + len(regions)),
+                    fields(found + 4095, 4096, (pte >> 1) & 1, (pte >> 4) & 1, (pte >> 6) & 1),
+                ]
+            )
+
+        view = bm.BareMetalMemory(bytearray(), {bm.REG_PT_BASE_LO: base})
+        view.shadow = bytearray(pool + len(leaves))
+        view.shadow[root : root + len(tables)] = tables
+        view.shadow[pool:] = leaves
+        for i, (x, w) in enumerate([(1, 0), (0, 0), (0, 1)]):
+            check_page(directory, 2048 + i, bm.VA_BASE + i * bm.PAGE, 0x01060000 + i * bm.PAGE, x, w)
+        for offset, pages, x, w in [(bm.GOLD_OFF, 64, 1, 0), (bm.STAGE_OFF, 244, 1, 0), (bm.DATA_OFF, 16, 0, 1)]:
+            for i in range(pages):
+                pa = offset + i * bm.PAGE
+                check_page(arena, (pa - bm.GOLD_OFF) // bm.PAGE, bm.VA_BASE + pa, pa, x, w)
+        compare(PLASM, [(" | ".join(history), " | ".join(results))])
+        # Check the entire tables too, including every unused entry and
+        # possible writable alias, without dumping megabytes on failure.
+        for start, seen, expected in [(root, tables, directory), (pool, leaves, arena)]:
+            if seen != expected:
+                diff = next(i for i, (a, b) in enumerate(zip(seen, expected, strict=True)) if a != b)
+                self.fail(f"initial page table mismatch at {start + diff:#x}")
+
+    def test_efi_sections(self):
+        for options in ((), ("HS_MANAGED_BOOT",)):
+            image = assemble(
+                self.folder,
+                Path("baremetal/efi/entry.asm"),
+                includes=[
+                    "baremetal",
+                    "toolchain/isa",
+                    "tools/prof",
+                    "serving",
+                    "hotswap",
+                    "hotswap/tests",
+                    self.folder / "build",
+                ],
+                defines=["HOTSWAP_TEST", *options],
+                flat=True,
+            ).read_bytes()
+            (pe,) = struct.unpack_from("<I", image, 60)
+            self.assertEqual(image[pe : pe + 4], b"PE\0\0")
+            self.assertEqual(struct.unpack_from("<HH", image, pe + 4), (0x8664, 2))
+            opt = pe + 24
+            raw, init, bss, entry = struct.unpack_from("<IIII", image, opt + 4)
+            self.assertEqual((raw % 4096, len(image), init, entry), (0, 4096 + raw, 0, 4096))
+            self.assertGreater(bss, 0)
+            self.assertEqual(struct.unpack_from("<I", image, opt + 56)[0], (4096 + raw + bss + 4095) & -4096)
+            table = opt + struct.unpack_from("<H", image, pe + 20)[0]
+            text = struct.unpack_from("<8sIIII12xI", image, table)
+            data = struct.unpack_from("<8sIIII12xI", image, table + 40)
+            self.assertEqual(text, (b".text".ljust(8, b"\0"), raw, 4096, raw, 4096, 0x60000020))
+            self.assertEqual(data, (b".bss".ljust(8, b"\0"), bss, 4096 + raw, 0, 0, 0xC0000080))
+
+    def test_initial_tables(self):
+        sim = self.firmware()
+        self.observe_initial_tables(sim)
+        self.assertEqual(sim.errors, [])
+
     def test_managed_boot(self):
         folder = self.folder / self._testMethodName
         folder.mkdir()
@@ -1071,7 +1247,7 @@ class HotSwap(unittest.TestCase):
         with patch.object(bm, "HERE", folder):
             lib = bm.build(SimpleNamespace(nasm=core.NASM, build=folder))
         sim = bm.BareMetalSim(lib, OBJDUMP, quiet=True)
-        self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
+        self.observe_initial_tables(sim)
         self.assertEqual(len(sim.model.dispatches), 3)
         self.assertEqual(bm.check_stream(sim), [])
         self.assertEqual(sim.errors, [])
@@ -1094,7 +1270,7 @@ class HotSwap(unittest.TestCase):
         )
         with patch.object(bm, "HERE", folder):
             obj = bm.build(SimpleNamespace(nasm=core.NASM, build=folder)).with_name("hotswap_host.o")
-        controller = assemble(folder, Path("hotswap/managed.asm"), includes=["hotswap"])
+        controller = assemble(folder, Path("hotswap/managed.asm"), includes=["hotswap"], defines=["HS_TEST_PERMITS"])
         sim = bm.BareMetalSim(link(folder, "firmware", [obj, controller]), OBJDUMP, quiet=True)
         self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
         self.assertGreaterEqual(sim.mem.tlb_flushes, 3)
@@ -1133,7 +1309,9 @@ class HotSwap(unittest.TestCase):
             sources[3] = wrapper
             sources.append(Path("hotswap/managed.asm"))
         objects = [
-            assemble(folder, src, includes=["hotswap", "hotswap/tests", RUNTIME], defines=["KFD_SIM"])
+            assemble(
+                folder, src, includes=["hotswap", "hotswap/tests", RUNTIME], defines=["KFD_SIM", "HS_TEST_PERMITS"]
+            )
             for src in sources
         ]
         return SimpleNamespace(lib=link(folder, "sim", objects), objdump=OBJDUMP)

@@ -200,6 +200,21 @@ theorem preserve_other_signature {cap : Nat} {s : State} {m : Mapping} {va : Nat
     walk va (install cap s m).1.pages = walk va s.pages :=
   @preserve_other cap s m va outside
 
+theorem private_step_signature (cap : Nat) (s : State) (m : Mapping) (h : Separated s) :
+    Separated (installPrivate cap s m).1 :=
+  @private_step cap s m h
+
+theorem origin_signature {va : Nat} {t : Translation} {ms : List Mapping} (hit : walk va ms = some t) :
+    ∃ m ∈ ms, t.exec = m.exec ∧ t.writable = m.writable ∧
+      m.pa ≤ t.address ∧ t.address < m.pa + m.size :=
+  @origin va t ms hit
+
+theorem no_writable_code_alias_signature (cap : Nat) (ms : List Mapping) (a b : Nat) (x w : Translation)
+    (fetch : walk a (run (installPrivate cap) {} ms).pages = some x)
+    (store : walk b (run (installPrivate cap) {} ms).pages = some w)
+    (exec : x.exec = true) (write : w.writable = true) : x.address ≠ w.address :=
+  @no_writable_code_alias cap ms a b x w fetch store exec write
+
 end Plasm.GpuVm
 
 namespace Plasm
@@ -392,6 +407,12 @@ theorem renewal_iff_signature (held copies : Nat) (slots next : List State) :
     held = 0 ∧ copies = 0 ∧ slots.head?.map State.generation = some 32767 ∧
     (∀ s ∈ slots, s.busy = false) ∧ next = List.replicate slots.length {} :=
   @renewal_iff held copies slots next
+
+theorem renewal_waits_signature (s : State) (es : List Event) (held copies : Nat)
+    (slots next : List State) (valid : Valid s) (member : run step s es ∈ slots)
+    (ok : renew held copies slots = some next) :
+    s.pending ≤ reports s.generation es :=
+  @renewal_waits s es held copies slots next valid member ok
 
 end Plasm.Offload
 

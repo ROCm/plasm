@@ -124,6 +124,17 @@ _start:
     syscall
 .bad:
     ud2
+%elifdef PROBE_ROOM
+    ; Observe the timeout latch before sync or enqueue handles the failure.
+    mov r10,[WRITE_INDEX]
+    call kfd_ring_room
+    jnc probe_wait.bound
+    mov eax,[FATAL_ADDR]
+    mov [probe_fatal],eax
+    inc qword [probe_queue + 128]
+    mov r10,[WRITE_INDEX]
+    call kfd_ring_room
+    jnc probe_wait.bound
 %elifdef PROBE_WRAP
 %ifdef PROBE_MGPU
     lea rbp,[g_gpus]

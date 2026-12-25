@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU test of the DSv4.1 HTTP front: a forked client sends 6 concurrent token-id /v1/completions
  * requests (the openai_proxy.py backend protocol) to the server running the serving core on 4 fake
  * ranks with the simulated model of test_serve.c; every SSE stream must carry exactly its ground truth.
@@ -11,6 +12,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -111,9 +113,18 @@ static int long_body(uint16_t port, U n, const char *want) {
     return bad;
 }
 
-static int client(uint16_t port) {
+static int client(uint16_t port, int ready) {
     enum { NC = 6 };
     int fd[NC], bad = 0;
+    /* a burst above the request slots (16): the extra requests wait in FIFO order, none is refused */
+    {
+        enum { NB = 18 };
+        int b[NB];
+        for (U q = 0; q < NB; ++q) if ((b[q] = send_req(port, q % 6)) < 0) return 13;
+        if (write(ready, "B", 1) != 1) return 14;
+        close(ready);
+        for (U q = 0; q < NB; ++q) bad |= check_stream(b[q], q % 6);
+    }
     for (U q = 0; q < NC; ++q) if ((fd[q] = send_req(port, q)) < 0) return 10;
     for (U q = 0; q < NC; ++q) bad |= check_stream(fd[q], q);
     /* bad requests: no prompt, negative Content-Length */
@@ -139,13 +150,6 @@ static int client(uint16_t port) {
         const int g = send_req(port, 4);
         if (g < 0) return 12;
         bad |= check_stream(g, 4);
-    }
-    /* a burst above the request slots (16): the extra requests wait in FIFO order, none is refused */
-    {
-        enum { NB = 18 };
-        int b[NB];
-        for (U q = 0; q < NB; ++q) if ((b[q] = send_req(port, q % 6)) < 0) return 13;
-        for (U q = 0; q < NB; ++q) bad |= check_stream(b[q], q % 6);
     }
     return bad;
 }
@@ -175,8 +179,27 @@ int main(int argc, char **argv) {
     hs.read_budget = rb ? strtoull(rb, NULL, 0) : 0;
     http_emit = sv.emit; sv.emit = count_emit;
     fflush(stdout);
+    /* Match the server on disconnect. Queue the entire burst before
+     * starting the event loop so a fast host cannot drain it early. */
+    int ready[2];
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || pipe(ready)) return 1;
     const pid_t pid = fork();
-    if (pid == 0) { const int rc = client(hs.port); fflush(stdout); _exit(rc); }
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        close(ready[0]);
+        const int rc = client(hs.port, ready[1]);
+        fflush(stdout);
+        _exit(rc);
+    }
+    close(ready[1]);
+    struct pollfd start = {ready[0], POLLIN, 0};
+    char marker;
+    if (poll(&start, 1, 10000) != 1 || read(ready[0], &marker, 1) != 1 || marker != 'B') {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return 1;
+    }
+    close(ready[0]);
     int status = -1, polls = 0;
     for (; polls < 200000; ++polls) {
         if (dsv41_http_poll(&hs, 5, &why) < 0) {

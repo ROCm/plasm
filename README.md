@@ -95,7 +95,7 @@ plasm/
 
 ### Everything (no GPU needed)
 ```bash
-make -j verify   # assemble & statically verify every kernel, link & check every engine, all arches
+make -j verify   # run the selected assembly, ISA, link and CPU checks across all eight architectures
 make test-cpu    # CPU tests: serving, GPUVM unit test, gfx1151 QSA reference checks
 ```
 Needs NASM >= 3.0, GNU binutils, gcc >= 14 and python3 with numpy, plus ROCm LLVM

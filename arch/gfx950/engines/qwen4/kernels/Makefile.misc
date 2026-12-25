@@ -23,6 +23,7 @@ $(BUILD)/%.bin: %.asm $(MISC_INC)
 	$(NASM) $(NASM_INC) -f bin -Wall -Werror -I$(ROOT)/ -o $@ $<
 
 verify: $(MISC_BINS)
+	@test -n "$(strip $(MISC_KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(MISC_KERNELS); do \
 		printf '%-26s %6s B  ' $$k $$(stat -c %s $(BUILD)/$$k.bin); \
 		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \

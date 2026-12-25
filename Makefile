@@ -3,8 +3,8 @@
 
 # Plasm top-level build. Nothing here needs a GPU.
 #
-#   make verify     assemble every kernel, run the static ISA verifier (toolchain/verify), link every
-#                   engine and check that it is static with a non-executable stack
+#   make verify     build the architecture targets below and run their selected ISA and ELF checks.
+#                   See docs/VERIFICATION.md for the separate builds and device requirements.
 #   make test-cpu   the tests that run on the CPU (includes the kernel hot-swap host code, Linux and
 #                   bare metal, against a device model: docs/HOTSWAP.md)
 #   make check-formal   Lean proofs and CPU replay (docs/VERIFICATION.md)
@@ -53,6 +53,7 @@ verify-gfx950:
 	$(MAKE) -C $(G950)/engines/dense all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4 all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.dflash all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.misc all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gemv gemv gemv-verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.moe moe moe-verify OBJDUMP=$(OBJDUMP)
@@ -71,6 +72,7 @@ verify-gfx90a:
 	$(MAKE) -C $(G90A)/engines/dense all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G90A)/engines/qwen4 all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.gdn all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.dflash all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.misc all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.gemv gemv gemv-verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.moe moe moe-verify OBJDUMP=$(OBJDUMP)
@@ -88,6 +90,7 @@ verify-gfx942:
 	$(MAKE) -C $(G942)/engines/dense all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G942)/engines/qwen4 all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G942)/engines/qwen4/kernels -f Makefile.gdn all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G942)/engines/qwen4/kernels -f Makefile.dflash all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G942)/engines/qwen4/kernels -f Makefile.misc all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G942)/engines/qwen4/kernels -f Makefile.gemv gemv gemv-verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G942)/engines/qwen4/kernels -f Makefile.moe moe moe-verify OBJDUMP=$(OBJDUMP)
@@ -130,6 +133,7 @@ verify-gfx1250: verify-serving
 	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
 	$(MAKE) -C $(G1250)/engines/muse_spark/serving all ARCH=$(G1250_ARCH)
 	$(MAKE) -C $(G1250)/engines/ergo all ARCH=$(G1250_ARCH)
+	$(MAKE) -C $(G1250)/engines/ergo/serve/dspark verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(if $(filter gfx1250,$(G1250_ARCH)),$(MAKE) -C $(G1250)/engines/ergo/tep4 all verify OBJDUMP=$(OBJDUMP))
 	$(MAKE) -C $(G1250)/engines/glm53_744b all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/glm53_flash all bins verify-isa ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
@@ -196,7 +200,7 @@ prove: prove-hotswap
 
 test-replay: prove
 	python3 -I -B serving/test_fast_radix_cpu.py
-	python3 -I -B tests/verification/run.py test_targets test_assembly test_serving test_replay test_hotswap
+	python3 -I -B tests/verification/run.py test_build test_targets test_assembly test_serving test_replay test_hotswap
 
 test-hotswap-replay: prove
 	python3 -I -B tests/verification/run.py test_hotswap

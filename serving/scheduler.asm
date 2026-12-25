@@ -2003,9 +2003,11 @@ sched_cancel_req:
     ret
 
 ; Internal helper. Same ABI as radix_insert, plus rbp = current request.
-; The cursor starts empty even for cached admissions: a first full walk
-; handles any SWA refill. Previously inserted tokens never change, and
-; earlier BT entries can only go from live to absent until slot release.
+; Even cached admissions start with a full walk. Committed
+; tokens never change, but a shared prefix can lose pages between appends.
+; Validate the cursor on reuse and restart if a refill is needed. Strict
+; trim visits the full eligible span on the first successful append, then
+; only newly expired spans. Older refills can survive until later eviction.
 sched_radix_append:
     push    rbx
     push    r12
@@ -2013,9 +2015,11 @@ sched_radix_append:
     mov     rbx, rdi                        ; save tree
     mov     eax, [rbp + RX_TAIL]
     mov     [rsp], eax                      ; 0: first append of this request
-    cmp     dword [sched_fast_radix], 1
-    jne     .slow_ins
+    ; The reference walk still records successful appends. Strict
+    ; checkpoint trimming uses the previous tail to detect a first turn.
     xor     r9d, r9d
+    cmp     dword [sched_fast_radix], 1
+    jne     .insert
     mov     eax, [rbp + RX_TAIL]
     test    eax, eax
     jz      .insert
@@ -2034,10 +2038,6 @@ sched_radix_append:
     mov     [rbp + RX_TAIL], ecx
     mov     ecx, [rbx + RadixTree.stat_evictions]
     mov     [rbp + RX_EPOCH], ecx
-    jmp     .after_ins
-.slow_ins:
-    call    radix_insert
-.after_ins:
     mov     r12d, eax                       ; preserve leaf_node_id (or -1)
     test    r12d, r12d
     js      .append_ret

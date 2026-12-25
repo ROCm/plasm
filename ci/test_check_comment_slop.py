@@ -161,6 +161,17 @@ class Shape(unittest.TestCase):
         self.assertEqual(groups(header), [])
         self.assertEqual(len(groups(header + ["; prefetch superblock headers into scalar registers group"])), 1)
 
+    def test_required_notice_after_shebang(self):
+        header = ["# Copyright (C) 2026 Advanced Micro Devices, Inc.", "# SPDX-License-Identifier: MIT"]
+
+        def groups(lines, start):
+            diff = "".join(diff_of(f"a/tool{i}.sh", lines, start=start) for i in range(3))
+            return slop.find_duplicates(slop.collect(diff)[0])
+
+        self.assertEqual(groups(header, 2), [])
+        self.assertEqual(len(groups(header, 3)), 1)
+        self.assertEqual(len(groups(header + ["# prefetch superblock headers into scalar registers group"], 2)), 1)
+
     def test_arch_ports_are_one_site(self):
         text = "; prefetch superblock headers into scalar registers group"
         diff = "".join(diff_of(f"arch/gfx{g}/k.asm", [text]) for g in (1100, 1151, 1201))

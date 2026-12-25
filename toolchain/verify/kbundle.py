@@ -198,7 +198,7 @@ class Target:
     kcp: int
     lds_max: int
     endpgm: int
-    lds_unit_log2: int  # log2(bytes per RSRC2.LDS_SIZE unit): LLVM's LDSAlignShift for the target
+    lds_unit: int  # RSRC2.LDS_SIZE encoding granule in bytes
     mc_attrs: tuple = ()
     rsrc1_counts: int = 0x3FF
     lds_field_shift: int = 15
@@ -231,7 +231,7 @@ class Target:
             self.rsrc3_mask,
             self.rsrc3_legacy,
             self.kcp,
-            self.lds_unit_log2,
+            self.lds_unit // 256,
             self.lds_field_shift,
             self.lds_field_mask,
             self.lds_max,
@@ -248,14 +248,14 @@ PM4, AQL = KB_Q_PM4, KB_Q_AQL
 TARGETS = {
     t.name: t
     for t in (
-        Target(1, "gfx1201", 32, PM4, 120001, 256, 106, 8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP, 0xFF0, 0x10, 0x0408, 65536, 0xBFB00000, 9),
-        Target(2, "gfx1250", 32, PM4 | AQL, 120500, 256, 106, 16, 0, KB_R3_INST_PREF, KB_FLUSH_HDP, 0xFF0, 0x10, 0x0408, 327680, 0xBFB00000, 10),
-        Target(3, "gfx1151", 32, PM4, 110501, 256, 106, 8, 0, KB_R3_INST_PREF, KB_FLUSH_NONE, 0x3F0, 0x10, 0x0408, 65536, 0xBFB00000, 9, W32),
-        Target(4, "gfx1100", 32, PM4, 110000, 256, 106, 8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP, 0x3F0, 0x10, 0x0408, 65536, 0xBFB00000, 9, W32),
-        Target(5, "gfx1030", 32, PM4, 100300, 256, 106, 8, 0, KB_R3_ZERO, KB_FLUSH_HDP, 0x000, 0x00, 0x0408, 65536, 0xBF810000, 9, W32),
-        Target(6, "gfx950", 64, AQL, 90500, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 163840, 0xBF810000, 11),
-        Target(7, "gfx942", 64, AQL, 90402, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 65536, 0xBF810000, 9),
-        Target(8, "gfx90a", 64, AQL, 90010, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 65536, 0xBF810000, 9),
+        Target(1, "gfx1201", 32, PM4, 120001, 256, 106, 8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP, 0xFF0, 0x10, 0x0408, 65536, 0xBFB00000, 512),
+        Target(2, "gfx1250", 32, PM4 | AQL, 120500, 256, 106, 16, 0, KB_R3_INST_PREF, KB_FLUSH_HDP, 0xFF0, 0x10, 0x0408, 327680, 0xBFB00000, 2048),
+        Target(3, "gfx1151", 32, PM4, 110501, 256, 106, 8, 0, KB_R3_INST_PREF, KB_FLUSH_NONE, 0x3F0, 0x10, 0x0408, 65536, 0xBFB00000, 512, W32),
+        Target(4, "gfx1100", 32, PM4, 110000, 256, 106, 8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP, 0x3F0, 0x10, 0x0408, 65536, 0xBFB00000, 512, W32),
+        Target(5, "gfx1030", 32, PM4, 100300, 256, 106, 8, 0, KB_R3_ZERO, KB_FLUSH_HDP, 0x000, 0x00, 0x0408, 65536, 0xBF810000, 512, W32),
+        Target(6, "gfx950", 64, AQL, 90500, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 163840, 0xBF810000, 1280),
+        Target(7, "gfx942", 64, AQL, 90402, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 65536, 0xBF810000, 512),
+        Target(8, "gfx90a", 64, AQL, 90010, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 65536, 0xBF810000, 512),
     )
 }  # fmt: skip
 TARGET_BY_ID = {t.ident: t for t in TARGETS.values()}
@@ -350,7 +350,7 @@ SCALAR_REFUSED = (
             sethalt setkill trap setreg_b32 setreg_imm32_b32 setvskip setprio setprio_inc_wg sendmsg sendmsghalt
             sendmsg_rtn_b32 sendmsg_rtn_b64 ttracedata ttracedata_imm incperflevel decperflevel monitor_sleep
             code_end icache_inv dcache_inv dcache_inv_vol dcache_wb dcache_wb_vol dcache_discard dcache_discard_x2
-            gl1_inv
+            gl1_inv wakeup_barrier
             """
         ),
     ),
@@ -485,10 +485,10 @@ def fold_lds(tgt: Target, queue: int, rsrc2: int, lds_bytes: int) -> int:
     """
     if queue != KB_Q_PM4:
         return rsrc2
-    units = (lds_bytes + (1 << tgt.lds_unit_log2) - 1) >> tgt.lds_unit_log2
+    units = (lds_bytes + tgt.lds_unit - 1) // tgt.lds_unit
     if units > tgt.lds_field_mask:
         raise BundleError(
-            f"{lds_bytes} bytes of LDS are {units} units of {1 << tgt.lds_unit_log2} bytes: more than "
+            f"{lds_bytes} bytes of LDS are {units} units of {tgt.lds_unit} bytes: more than "
             f"RSRC2.LDS_SIZE holds on {tgt.name} ({tgt.lds_field_mask})"
         )
     mask = tgt.lds_field_mask << tgt.lds_field_shift

@@ -150,6 +150,24 @@ class Replay(unittest.TestCase):
             ],
         )
 
+    def test_private_vm(self):
+        cases = []
+        for x, w in ((1, 0), (0, 1)):
+            # Different virtual spans, mixed sizes, same physical byte.
+            cases.append(
+                (
+                    (
+                        f"private-vm 8 | map 0 0 2097152 0 {x} {w} | map 2097152 2093056 4096 0 {w} {x}"
+                        f" | walk 2097152 | map 2097152 2097152 4096 0 {w} {x} | walk 2097152"
+                    ),
+                    f"ok 3 | refused 3 | unmapped | ok 4 | 2097152 4096 0 {w} {x}",
+                )
+            )
+        cases.append(
+            ("private-vm 4 | map 0 0 4096 0 1 1 | map 0 4096 4096 1 0 1 | walk 0", "refused 1 | refused 1 | unmapped")
+        )
+        compare(PLASM, cases)
+
     def test_serving(self):
         tokens = fields(*range(17))
         prefix = f"query {tokens} 17 | cached {tokens}"

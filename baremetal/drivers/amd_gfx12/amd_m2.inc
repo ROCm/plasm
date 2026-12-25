@@ -116,6 +116,26 @@
 %define M2_DOORBELL_IDX             0x006       ; DOORBELL_MEC_RING_START
 
 ; GPUVM virtual address space base (flat 2 GiB VRAM window at +0x0200_0000)
+%ifdef HOTSWAP_TEST
+; Only these spans are mapped in the hot-swap pool, from the first walk.
+%define HSBM_GOLD_OFF       0x02000000              ; 256 KiB
+%define HSBM_GOLD_BYTES     0x00040000
+%define HSBM_STAGE_OFF      0x02100000              ; 61 cells of 16 KiB
+%define HSBM_CELL_BYTES     0x00004000
+%define HSBM_CELLS          61
+%define HSBM_STAGE_BYTES    (HSBM_CELLS * HSBM_CELL_BYTES)
+%define HSBM_DATA_OFF       0x02200000              ; kernarg page + output buffer
+%define HSBM_DATA_BYTES     0x00010000
+%define HSBM_WINDOW_LO      0x02000000              ; VRAM offsets mapped with 4 KiB PTEs (PTB pool)
+%define HSBM_WINDOW_HI      0x62000000
+%if (HSBM_GOLD_OFF | HSBM_GOLD_BYTES | HSBM_STAGE_OFF | HSBM_STAGE_BYTES | HSBM_DATA_OFF | HSBM_DATA_BYTES) & 4095
+%error "hot-swap regions must consist of whole pages"
+%endif
+%if HSBM_GOLD_OFF < HSBM_WINDOW_LO || HSBM_GOLD_OFF + HSBM_GOLD_BYTES > HSBM_STAGE_OFF || HSBM_STAGE_OFF + HSBM_STAGE_BYTES > HSBM_DATA_OFF || HSBM_DATA_OFF + HSBM_DATA_BYTES > HSBM_WINDOW_HI
+%error "hot-swap regions overlap or exceed the PTB pool"
+%endif
+%endif
+
 %define M2_VA_BASE                  0x0000200000000000
 %define M2_VA_CODE                  0x0000200000000000
 %define M2_VA_KERNARG               0x0000200000001000
@@ -1166,19 +1186,22 @@ amd_m2_setup_compute_gpuvm:
     mov rax,(M2_VRAM_PDB1_OFF | AMD_PTE_VALID)
     mov [r12 + M2_VRAM_PDB2_OFF + 64*8],rax
 
-    ; Leaf flags for 4 KiB PTB entries: VALID | EXEC | READ | WRITE | IS_PTE
+    ; Base mask for the engine. Narrow the three smoke leaves before the first flush.
     mov rbx,(AMD_PTE_VALID | AMD_PTE_EXECUTABLE | AMD_PTE_READABLE | AMD_PTE_WRITEABLE)
     mov rax,AMD_PDE_PTE_GFX12
     or rbx,rax
 
     mov rax,M2_VRAM_CODE_OFF
     or rax,rbx
+    and rax,~(AMD_PTE_WRITEABLE)
     mov [r12 + M2_VRAM_PTB_OFF + 0*8],rax
     mov rax,M2_VRAM_KERNARG_OFF
     or rax,rbx
+    and rax,~(AMD_PTE_WRITEABLE | AMD_PTE_EXECUTABLE)
     mov [r12 + M2_VRAM_PTB_OFF + 1*8],rax
     mov rax,M2_VRAM_OUT_OFF
     or rax,rbx
+    and rax,~(AMD_PTE_EXECUTABLE)
     mov [r12 + M2_VRAM_PTB_OFF + 2*8],rax
 
 %ifdef HAVE_QWEN4
@@ -1282,6 +1305,12 @@ amd_m2_setup_compute_gpuvm:
 .fill_ptb:
     ; Fill 512 x 4 KiB leaf PTEs for VRAM range [(16 + ptb_idx)*2M .. +2M]
     lea rdi,[r12 + rsi]                 ; CPU ptr to this PTB
+%ifdef HOTSWAP_TEST
+    ; Deny unused pool pages, including gaps between the arenas.
+    xor eax,eax
+    mov ecx,512
+    rep stosq
+%else
     lea rax,[rdx + 16]
     shl rax,21                          ; base 0-based VRAM offset (2 MiB aligned)
     or rax,rbx                          ; | VALID | EXEC | READ | WRITE | IS_PTE
@@ -1292,10 +1321,27 @@ amd_m2_setup_compute_gpuvm:
     add rax,4096
     dec ecx
     jnz .pte_lp
+%endif
 
     inc edx
     jmp .ptb_lp
 .ptb_done:
+%ifdef HOTSWAP_TEST
+    ; CPU writes through BAR0. The GPU sees RX code and RW data only.
+%macro M2_HS_MAP 3
+    lea rdi,[r12 + M2_VRAM_PTB_POOL_OFF + ((%1 - HSBM_WINDOW_LO) >> 12)*8]
+    mov rax,(%1 | AMD_PDE_PTE_GFX12 | AMD_PTE_VALID | AMD_PTE_READABLE | %3)
+    mov ecx,(%2 >> 12)
+%%page:
+    stosq
+    add rax,4096
+    dec ecx
+    jnz %%page
+%endmacro
+    M2_HS_MAP HSBM_GOLD_OFF,  HSBM_GOLD_BYTES,  AMD_PTE_EXECUTABLE
+    M2_HS_MAP HSBM_STAGE_OFF, HSBM_STAGE_BYTES, AMD_PTE_EXECUTABLE
+    M2_HS_MAP HSBM_DATA_OFF,  HSBM_DATA_BYTES,  AMD_PTE_WRITEABLE
+%endif
     pop rdi
     pop rsi
     pop rdx

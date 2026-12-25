@@ -886,13 +886,16 @@ hs_validate:
     jnz .out
     jmp .rsrc2_cmp
 .rsrc2_fold:
-    mov r10d,[r12+KB_LDS_BYTES]
-    movzx ecx,byte [r13+KBT_LDS_UNIT_LOG2]
-    mov eax,1
-    shl rax,cl
-    dec rax
-    add r10,rax
-    shr r10,cl                  ; LDS units, rounded up
+    movzx ecx,byte [r13+KBT_LDS_UNIT_256]
+    test ecx,ecx
+    jz .out
+    shl ecx,8
+    mov eax,[r12+KB_LDS_BYTES]
+    lea rax,[rax+rcx-1]
+    xor edx,edx
+    div rcx                     ; LDS units, rounded up
+    mov r10,rax
+    mov edx,[r12+KD_RSRC2]
     mov rax,HS_E_LDS
     cmp r10,r11
     ja .out                     ; more than RSRC2.LDS_SIZE holds
@@ -1751,6 +1754,13 @@ HS_FN hs_commit
     cmp qword [r15+HSR_GOLDEN_VA],0
     je .out
 
+%ifdef HS_GOLDEN_ONLY
+    ; Defense in depth for managed images. Keep the rollback entry point
+    ; but refuse even a direct commit of a correctly staged image.
+    mov rax,HS_E_STATE
+    cmp r13,[r15+HSR_GOLDEN_VA]
+    jne .out
+%endif
     ; already published: nothing to do (only this thread writes tables and HSX_ACTIVE)
     mov rax,[rbx+HSX_ACTIVE]
     mov ecx,r12d

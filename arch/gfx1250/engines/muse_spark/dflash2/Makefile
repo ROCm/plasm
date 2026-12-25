@@ -79,11 +79,11 @@ $(BUILD)/test_dflash2_bench: $(BUILD)/test_dflash2_bench.o $(BUILD)/dflash2_runn
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: all
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/test_dflash2_bench | grep -q INTERP
-	readelf -lW $(BUILD)/test_dflash2_bench | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/test_dflash2_bench
 
 clean:
 	rm -rf $(BUILD)

@@ -92,6 +92,88 @@ class Assembly(unittest.TestCase):
         cases.append(("pages 1 65535 | retain 0", fields("refused", lib.kv_pool_free_count(pool), refs.value)))
         compare(PLASM, cases)
 
+    def test_efi_permissions(self):
+        runtime = (ROOT / "baremetal/efi/runtime.inc").read_text()
+        mapper = runtime[runtime.index("rt_try_map:") : runtime.index("rt_exc_handler:")]
+        source = self.folder / "map.asm"
+        source.write_text(
+            """bits 64
+default rel
+%define HOTSWAP_TEST
+section .bss
+global rt_pml4_pa, rt_pt_next
+rt_pml4_pa: resq 1
+rt_pt_next: resq 1
+section .text
+global probe
+probe:
+    mov r10,rcx
+    call rt_try_map
+    setc al
+    movzx eax,al
+    ret
+"""
+            + mapper
+        )
+        lib = self.library(source)
+        lib.probe.argtypes = [U64] * 6
+        lib.probe.restype = ct.c_int
+        pool = ct.create_string_buffer(513 * 4096)
+        root = (ct.addressof(pool) + 4095) & -4096
+        nxt = U64.in_dll(lib, "rt_pt_next")
+        U64.in_dll(lib, "rt_pml4_pa").value = root
+        huge, nx = 2**21, 2**63
+
+        def reset():
+            ct.memset(root, 0, 512 * 4096)
+            nxt.value = root + 4096
+
+        def entry(va):
+            ptr = root
+            for shift in (39, 30, 21, 12):
+                self.assertTrue(root <= ptr < nxt.value and ptr % 4096 == 0)
+                pte = U64.from_address(ptr + 8 * ((va >> shift) & 511)).value
+                if shift == 12 or pte & 128:
+                    return pte
+                self.assertEqual(pte & (nx | 4095), 3)
+                ptr = pte & -4096
+            self.fail("no leaf")
+
+        for lo in (4096, huge, huge - 4096, (1 << 30) - 4096, (1 << 32) + 4096):
+            reset()
+            hi = lo + 3 * 4096
+            start = (lo & -huge) - huge if lo >= huge else 0
+            end = (hi + 2 * huge - 1) & -huge
+
+            def populate(va, size, flags, lo=lo, hi=hi):
+                return lib.probe(va, size, flags, hi + 4096, lo, hi)
+
+            self.assertEqual(populate(start, end - start, 0x83), 0)
+            for page in range(start, end, 4096):
+                base = page & -huge
+                if lo <= page < hi:
+                    expected = page | 1
+                elif base < hi and base + huge > lo:
+                    expected = page | 3 | nx
+                else:
+                    expected = base | 0x83 | nx
+                self.assertEqual(entry(page), expected, hex(page))
+            for flags in (0x8B, 0x9B):
+                self.assertEqual(populate(lo, 1, flags), 1)
+                self.assertEqual(entry(lo), lo | 1)
+                self.assertEqual(populate(end, 1, flags), 0)
+                self.assertEqual(entry(end), end | flags | nx)
+            self.assertEqual(populate(2**64 - 1, 2, 0x83), 1)
+            self.assertEqual(populate(2**64 - 4096, 4095, 0x83), 1)
+            self.assertEqual(populate(2**47, 1, 0x83), 1)
+            self.assertEqual(lib.probe(start, huge, 0x83, hi + 4096, lo + 1, hi), 1)
+            self.assertEqual(lib.probe(start, huge, 0x83, hi + 4096, lo, hi - 1), 1)
+            for room in (0, 1, 2):
+                reset()
+                nxt.value = root + (512 - room) * 4096
+                self.assertEqual(populate(lo, 4096, 0x83), 1)
+                self.assertEqual(nxt.value, root + 512 * 4096)
+
     def test_efi_handoff(self):
         # Execute the retry loop with the firmware call thunk. Each successful
         # GetMemoryMap supplies a new key and reduces the reported size.
@@ -358,6 +440,9 @@ map_error: resd 1
                     self.assertEqual(result.written, cap + 1)
                     self.assertEqual(stalled, ready)
                     blocked = (target.name, 256, 256, 0, 0, margin)
+                    packet, retired = self.aql_packet(*blocked, stall=True, mode="ROOM")
+                    self.assertEqual(packet, b"\xcc" * 64)
+                    self.assertEqual((retired.written, retired.fatal, retired.waits), (cap, 1, 2))
                     self.assertIsNone(self.aql_packet(*blocked, stall=True, mode="FATAL"))
                     untouched, failed = self.aql_packet(*blocked, stall=True, mode="SYNC")
                     self.assertEqual(untouched, b"\xcc" * 64)
@@ -617,6 +702,14 @@ map_error: resd 1
                 [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
                 self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 0, 1025))
 
+    def test_pm4_invalid_key(self):
+        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201", "gfx1250"):
+            for key in ["NULL", "ODD"] if gpu == "gfx1201" else ["NULL"]:
+                with self.subTest(gpu=gpu, key=key):
+                    flags = ["PROBE_GRID=256", "PROBE_LDS=0", f"PROBE_{key}"]
+                    obj = assemble(self.folder, PM4, includes=[f"arch/{gpu}/runtime"], defines=flags)
+                    self.assertEqual(subprocess.check_output([self.link_probe(obj)], timeout=5), b"")
+
     def test_pm4_refusal(self):
         for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201", "gfx1250"):
             with self.subTest(gpu=gpu):
@@ -625,6 +718,16 @@ map_error: resd 1
                     flags.append("PROBE_PGM")
                 obj = assemble(self.folder, PM4, includes=[f"arch/{gpu}/runtime"], defines=flags)
                 subprocess.run([self.link_probe(obj)], check=True, timeout=5)
+
+    def test_pm4_multi_cache(self):
+        runtime = Path("arch/gfx1201/runtime")
+        core = assemble(self.folder, runtime / "kfd.asm", includes=[runtime])
+        obj = assemble(self.folder, Path("tests/verification/pm4_mgpu.asm"), includes=[runtime])
+        exe = self.link_probe(obj, core)
+        raw = subprocess.check_output([exe], input=struct.pack("<4Q", 2, 0, 0, 0), timeout=5)
+        words = struct.unpack(f"<{len(raw) // 4}I", raw)
+        [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
+        self.assertEqual(r2, kbundle.fold_lds(kbundle.TARGETS["gfx1201"], kbundle.PM4, 132, 1025))
 
     def test_pm4_multi(self):
         runtime = Path("arch/gfx1201/runtime")
@@ -720,6 +823,9 @@ map_error: resd 1
                 513,
                 1024,
                 1025,
+                2047,
+                2048,
+                2049,
                 65024,
                 65536,
                 262144,

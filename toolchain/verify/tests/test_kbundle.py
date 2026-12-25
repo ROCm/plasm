@@ -7,7 +7,7 @@
 CPU-only; needs llvm-mc, llvm-objdump and llc (LLVM=<dir>, default /opt/rocm/llvm/bin).
   * the per-target facts agree with LLVM for each of the eight -mcpu values: register granules and
     what RSRC1 encodes, the last addressable SGPR, the RSRC3 field, kernel_code_properties, s_endpgm
-    (llvm-mc), and the LDS limit and the unit of RSRC2.LDS_SIZE (llc)
+    (llvm-mc), and the LDS limit (llc) and RSRC2.LDS_SIZE (pinned encoding table)
   * the scalar instruction lists of the gate are exactly the scalar mnemonics llvm-objdump knows:
     the opcode space of the scalar encoding classes is decoded for every target, and each
     mnemonic must be on the allowed list or in one of the refused groups
@@ -22,6 +22,7 @@ CPU-only; needs llvm-mc, llvm-objdump and llc (LLVM=<dir>, default /opt/rocm/llv
 
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -35,7 +36,8 @@ from kbundle import KB_Q_AQL, KB_Q_PM4, BundleError
 
 LLVM = Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin"))
 OBJDUMP = str(LLVM / "llvm-objdump")
-TMP = Path(tempfile.mkdtemp(prefix="kbundle-test-"))
+WORK = tempfile.TemporaryDirectory(prefix="kbundle-test-")
+TMP = Path(WORK.name)
 WAVE64 = ("gfx950", "gfx942", "gfx90a")
 
 
@@ -76,13 +78,32 @@ def assemble(tgt, source, raw_tail=b""):
     return desc, code + raw_tail
 
 
+# LLVM 743e1b5d194ad0ee9a55a05d52e3756a67ae2f99, llvm/unittests/TargetParser/TargetParserTest.cpp
+# getLDSEncodingGranule (bytes), distinct from allocation granularity. AQL packets carry bytes.
+LDS_ENCODING = {
+    "gfx1201": 512,
+    "gfx1250": 2048,
+    "gfx1151": 512,
+    "gfx1100": 512,
+    "gfx1030": 512,
+    "gfx950": 1280,
+    "gfx942": 512,
+    "gfx90a": 512,
+}
+LDS_LLC = Path(os.environ.get("LDS_LLVM", LLVM)) / "llc"
+
+
+def encoding(tgt, nbytes):
+    return -(-nbytes // LDS_ENCODING[tgt.name])
+
+
 def llc_lds(tgt, nbytes):
     """RSRC2.LDS_SIZE as llc programs it for `nbytes` of LDS on the target, or its error message."""
     ll = (
         f"@lds = internal addrspace(3) global [{nbytes} x i8] poison, align 4\n"
         "define amdgpu_cs void @main() {\n  store i8 1, ptr addrspace(3) @lds\n  ret void\n}\n"
     )
-    cmd = [str(LLVM / "llc"), "-mtriple=amdgcn--", f"-mcpu={tgt.name}", "-filetype=asm", "-o", "-"]
+    cmd = [str(LDS_LLC), "-mtriple=amdgcn--", f"-mcpu={tgt.name}", "-filetype=asm", "-o", "-"]
     r = subprocess.run(cmd, input=ll, capture_output=True, text=True, check=False)
     if r.returncode:
         return r.stderr.strip()
@@ -91,13 +112,46 @@ def llc_lds(tgt, nbytes):
     return (int(out[at + 1].split()[1]) >> tgt.lds_field_shift) & tgt.lds_field_mask
 
 
+def check_lds(tgt):
+    unit = LDS_ENCODING[tgt.name]
+    assert tgt.lds_unit == unit, f"{tgt.name}: expected {unit} bytes per LDS_SIZE unit"
+    assert encoding(tgt, tgt.lds_max) <= tgt.lds_field_mask
+    assert f"exceeds limit ({tgt.lds_max})" in str(llc_lds(tgt, tgt.lds_max + 4)), f"{tgt.name}: LDS limit"
+    sizes = [unit, unit + 1, 2 * unit, tgt.lds_max]
+    if tgt.name == "gfx1250":
+        sizes.extend([1024, 1025, 262144])
+    if KB_Q_PM4 in tgt.queue_kinds():
+        for n in sizes:
+            assert kbundle.fold_lds(tgt, KB_Q_PM4, 0, n) == encoding(tgt, n) << tgt.lds_field_shift
+    # Older compilers disagree with the pinned table. Test their known output separately.
+    # LDS_LLVM explicitly requests a matching compiler comparison, including on these two targets.
+    version = subprocess.check_output([LDS_LLC, "--version"], text=True).strip()
+    version = next(line.strip() for line in version.splitlines() if "LLVM version" in line)
+    actual = [llc_lds(tgt, n) for n in sizes]
+    expected = [encoding(tgt, n) for n in sizes]
+    if actual != expected:
+        old = {"gfx1250": 1024, "gfx950": 2048}.get(tgt.name)
+        if not (
+            old
+            and "LDS_LLVM" not in os.environ
+            and (
+                re.search(r"LLVM version 22[.]", version) or (tgt.name == "gfx950" and "LLVM version 23.1." in version)
+            )
+            and actual == [-(-n // old) for n in sizes]
+        ):
+            raise AssertionError(f"{tgt.name}: {version} LDS_SIZE for {sizes} is {actual}, expected {expected}")
+        print(f"{tgt.name}: {version} uses {old} bytes, checking the pinned {unit}-byte table instead")
+    return len(sizes)
+
+
 def scalar_universe(tgt):
     """{mnemonic: a code word that decodes to it}: the scalar encoding classes of the target, opcode by opcode."""
     probes = []
     for op in range(128):  # SOP2, and SOPK in the same space
         probes += [0x80000000 | op << 23 | d << 16 | s1 << 8 | s0 for d, s1, s0 in ((2, 3, 4), (0, 0, 0), (4, 6, 8))]
+    # Some LLVM decoders require M0 for barrier operations.
     for op in range(256):  # SOP1
-        probes += [0xBE800000 | d << 16 | op << 8 | s0 for d, s0 in ((2, 4), (0, 0), (0, 4), (2, 0), (4, 6))]
+        probes += [0xBE800000 | d << 16 | op << 8 | s0 for d, s0 in ((2, 4), (0, 0), (0, 4), (2, 0), (4, 6), (0, 125))]
     for op in range(128):  # SOPC, SOPP
         probes += [0xBF000000 | op << 16 | s1 << 8 | s0 for s1, s0 in ((3, 4), (0, 0), (6, 8))]
         probes += [0xBF800000 | op << 16 | simm for simm in (0, 1, 2, 0x10, 0x80)]
@@ -204,13 +258,7 @@ def main():
             checks += 1
         else:
             raise AssertionError(f"{tgt.name}: llvm-mc knows s{tgt.sgpr_max}, the table says {tgt.sgpr_max} SGPRs")
-        # RSRC2.LDS_SIZE and the LDS limit, against llc: one unit, two units, the limit, and past it
-        unit = 1 << tgt.lds_unit_log2
-        for nbytes, want in ((unit, 1), (unit + 1, 2), (2 * unit, 2), (tgt.lds_max, tgt.lds_max // unit)):
-            assert llc_lds(tgt, nbytes) == want, f"{tgt.name}: llc folds {nbytes} bytes to {llc_lds(tgt, nbytes)}"
-            checks += 1
-        assert f"exceeds limit ({tgt.lds_max})" in str(llc_lds(tgt, tgt.lds_max + 4)), f"{tgt.name}: LDS limit"
-        assert tgt.lds_max // unit <= tgt.lds_field_mask, f"{tgt.name}: the LDS limit does not fit LDS_SIZE"
+        checks += check_lds(tgt)
         # the exception enables are bits a hot-swappable kernel may not set
         for directive in ("fp_ieee_invalid_op", "fp_denorm_src", "fp_ieee_div_zero", "fp_ieee_overflow",
                           "fp_ieee_underflow", "fp_ieee_inexact", "int_div_zero"):  # fmt: skip
@@ -258,9 +306,9 @@ def main():
         assert tgt.queue_kinds(), tgt.name
         for queue in tgt.queue_kinds():
             hdr = kbundle.parse_header(pack(tgt, desc, code, queue=queue))
-            # a PM4 host programs RSRC2 with the static LDS folded in, as llc does; an AQL queue reads the
+            # a PM4 host programs RSRC2 with the static LDS folded in, as the table specifies; an AQL queue reads the
             # descriptor, where the field is zero
-            want_rsrc2 = d_rsrc2 | ((llc_lds(tgt, 1024) << 15) if queue == KB_Q_PM4 else 0)
+            want_rsrc2 = d_rsrc2 | ((encoding(tgt, 1024) << 15) if queue == KB_Q_PM4 else 0)
             assert not d_rsrc2 & (0x1FF << 15)
             assert hdr["rsrc2"] == want_rsrc2 and hdr["lds_bytes"] == 1024, f"{tgt.name}: rsrc2 0x{hdr['rsrc2']:x}"
             assert hdr["queue"] == queue and hdr["user_sgprs"] == 2 and hdr["sgprs"] == 2
@@ -298,6 +346,17 @@ def main():
 
     # the two lists name nothing unknown to LLVM (a misspelt entry would allow or refuse nothing)
     listed = set(kbundle.SCALAR_ALLOWED) | {n for _why, group in kbundle.SCALAR_REFUSED for n in group}
+    # AMD LLVM 22.0.0git predates gfx1250 wakeup_barrier. Require this encoding
+    # to be rejected even by a decoder that does not know its mnemonic.
+    if "s_wakeup_barrier" not in seen_scalar:
+        assert subprocess.check_output([OBJDUMP, "--version"], text=True).startswith("AMD LLVM version 22.0.0git")
+        assert kbundle.instruction_rule("s_wakeup_barrier")
+        target = kbundle.TARGETS["gfx1250"]
+        desc, code = assemble(target, kernel_source(target))
+        checks += rejects(
+            "unknown wakeup_barrier", "instructions:", lambda: pack(target, desc, struct.pack("<I", 0xBE80577D) + code)
+        )
+        listed.remove("s_wakeup_barrier")
     assert listed == seen_scalar, f"not scalar mnemonics of any target: {sorted(listed - seen_scalar)}"
     assert not set(kbundle.SCALAR_ALLOWED) & {n for _why, group in kbundle.SCALAR_REFUSED for n in group}
     for name in ("s_frobnicate_b32", "s_set_pc_b64", "s_mov_b128", "image_load", "lds_direct_load", "exp", "nop"):
@@ -508,20 +567,27 @@ def main():
             checks += rejects(f"{tgt.name}: LDS_SIZE in the descriptor of an AQL kernel", "LDS_SIZE must be 0",
                               lambda b=aql, f=folded: kbundle.check_bundle(
                                   resealed(b, (0x34, "<I", f), (hdr_off("rsrc2"), "<I", f)), OBJDUMP))  # fmt: skip
-    # gfx1250 counts the user SGPRs in six bits: 34 of them set the bit the other targets use for traps
-    desc34, code34 = assemble(q, kernel_source(q, user_sgprs=34, sgprs=40))
+    # LLVM 22 can emit an invalid 34-user-SGPR descriptor. Newer assemblers
+    # reject it. In both cases make the packer inspect the invalid field.
+    try:
+        desc34, code34 = assemble(q, kernel_source(q, user_sgprs=34, sgprs=40))
+    except subprocess.CalledProcessError as exc:
+        if b"too many user SGPRs enabled, found 34, but only 32 are supported" not in exc.stderr:
+            raise
+        desc, code34 = assemble(q, kernel_source(q, user_sgprs=2, sgprs=40))
+        desc34 = desc[:0x34] + bytes([desc[0x34] | 0x40]) + desc[0x35:]
     assert kbundle.parse_descriptor(desc34 + bytes(196))["rsrc2"] & 0x40
     checks += rejects("gfx1250: 34 user SGPRs", "exception or reserved bit",
                       lambda: pack(q, desc34, code34, queue=KB_Q_AQL))  # fmt: skip
     # an LDS size that RSRC2.LDS_SIZE cannot hold is refused, not truncated
     for tgt in kbundle.TARGETS.values():
         if KB_Q_PM4 in tgt.queue_kinds():
-            over = (tgt.lds_field_mask + 1) << tgt.lds_unit_log2
-            assert kbundle.fold_lds(tgt, KB_Q_PM4, 0, tgt.lds_max) >> 15 == tgt.lds_max >> tgt.lds_unit_log2
+            over = (tgt.lds_field_mask + 1) * tgt.lds_unit
+            assert kbundle.fold_lds(tgt, KB_Q_PM4, 0, tgt.lds_max) >> 15 == tgt.lds_max // tgt.lds_unit
             checks += rejects(f"{tgt.name}: {over} bytes of LDS", "more than RSRC2.LDS_SIZE holds",
                               lambda t=tgt, o=over: kbundle.fold_lds(t, KB_Q_PM4, 0, o))  # fmt: skip
     big = pack(q, *assemble(q, kernel_source(q, lds=327680)), queue=KB_Q_PM4)
-    assert kbundle.parse_header(big)["rsrc2"] >> 15 & 0x1FF == 320 == llc_lds(q, 327680), "gfx1250: 320 KiB of LDS"
+    assert kbundle.parse_header(big)["rsrc2"] >> 15 & 0x1FF == 160 == encoding(q, 327680), "gfx1250: 320 KiB of LDS"
     # scalar registers: against the declared count, and that against what the target has
     checks += gate("SGPR above the declared count", "uses s20, the bundle declares 8 SGPRs", "s_mov_b32 s20, s2",
                    declare_sgprs=8)  # fmt: skip
@@ -641,6 +707,14 @@ def main():
     hdr = kbundle.parse_header(pack(g, *odd, golden=True, generation=0))
     assert hdr["flags"] & kbundle.KB_F_NONCANONICAL
     checks += rejects("candidate with a non-canonical encoding", "not gfx1201 instructions", lambda: pack(g, *odd))
+
+    # Some LLVM versions decode all three variants with identical spelling.
+    canonical = desc, struct.pack("<2I", 0xD7690030, 0x00025328) + code
+    assert not kbundle.parse_header(pack(g, *canonical))["flags"] & kbundle.KB_F_NONCANONICAL
+    other = desc, struct.pack("<2I", 0xD7690030, 0x02065328) + code
+    checks += rejects(
+        "unreviewed filler", "not gfx1201 instructions", lambda: pack(g, *other, golden=True, generation=0)
+    )
 
     # --- 5. Wave64 targets: SGPR use against the header, the header against RSRC1, RSRC1 against the target ----
     for name in WAVE64:
@@ -805,13 +879,13 @@ def main():
                           resealed(over, (0x00, "<I", 66048), (hdr_off("lds_bytes"), "<I", 66048),
                                    (hdr_off("rsrc2"), "<I", kbundle.parse_header(over)["rsrc2"] + (1 << 15)),
                                    (hdr_off("lds_dyn_max"), "<I", 0)), OBJDUMP))  # fmt: skip
-    # the fold rounds up, as llc does, also for sizes that are no multiple of the unit
+    # the fold rounds up, also for sizes that are no multiple of the unit
     for tgt in kbundle.TARGETS.values():
         if KB_Q_PM4 in tgt.queue_kinds():
             for nbytes in (1, 513, 1000, 1025, 2049, 4097, tgt.lds_max - 1):
                 got = kbundle.fold_lds(tgt, KB_Q_PM4, 0, nbytes) >> tgt.lds_field_shift
-                assert got == llc_lds(tgt, nbytes), (
-                    f"{tgt.name}: {nbytes} bytes fold to {got}, llc says {llc_lds(tgt, nbytes)}"
+                assert got == encoding(tgt, nbytes), (
+                    f"{tgt.name}: {nbytes} bytes fold to {got}, expected {encoding(tgt, nbytes)}"
                 )
                 checks += 1
     # golden, candidate and the non-canonical flag, on sealed images

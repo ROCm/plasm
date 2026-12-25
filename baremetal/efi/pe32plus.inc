@@ -1,8 +1,11 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; baremetal/efi/pe32plus.inc - Clean-Room Minimal PE32+ EFI_APPLICATION Header
 ;
 ; Plasm (pl.asm) - Standalone AMD RDNA4 (gfx1201) Bare-Metal UEFI Engine
-; Single RWX section (.text + .bss nobits), 100% RIP-relative PIC (0 relocs),
+; Separate RX .text and RW .bss sections, 100% RIP-relative PIC (0 relocs),
 ; safe at any OVMF load address including >4 GiB (0x180000000+).
 ; ============================================================================
 
@@ -18,7 +21,7 @@ _pe_nt_hdr:
 
     ; COFF File Header (20 bytes)
     dw 0x8664                       ; Machine: AMD64
-    dw 1                            ; NumberOfSections
+    dw 2                            ; NumberOfSections
     dd 0                            ; TimeDateStamp
     dd 0                            ; PointerToSymbolTable
     dd 0                            ; NumberOfSymbols
@@ -54,9 +57,9 @@ _pe_opt_hdr:
     times 16 dq 0                   ; Data Directories (128 bytes, all 0)
 _pe_opt_end:
 
-    ; Section Table: 1 section (.text covering code + rodata + nobits BSS)
+    ; Section Table: page-aligned code and constants followed by zero-fill data
     db '.text',0,0,0                ; Name (8 bytes)
-    dd _pe_virt_size                ; VirtualSize
+    dd _pe_raw_size                 ; VirtualSize
     dd 0x1000                       ; VirtualAddress
     dd _pe_raw_size                 ; SizeOfRawData
     dd 0x1000                       ; PointerToRawData
@@ -64,6 +67,14 @@ _pe_opt_end:
     dd 0                            ; PointerToLinenumbers
     dw 0                            ; NumberOfRelocations
     dw 0                            ; NumberOfLinenumbers
-    dd 0xE0000020                   ; CODE | EXECUTE | READ | WRITE
+    dd 0x60000020                   ; CODE | EXECUTE | READ
+
+    db '.bss',0,0,0,0
+    dd _pe_bss_size                 ; VirtualSize
+    dd 0x1000 + _pe_raw_size        ; VirtualAddress
+    dd 0,0                          ; no raw data
+    dd 0,0                          ; no relocations or line numbers
+    dw 0,0
+    dd 0xC0000080                   ; UNINITIALIZED_DATA | READ | WRITE
 
     times (0x1000 - ($ - $$)) db 0

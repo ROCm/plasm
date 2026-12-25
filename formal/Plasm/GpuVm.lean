@@ -98,4 +98,68 @@ theorem preserve_other {cap : Nat} {s : State} {m : Mapping} {va : Nat} (outside
   simp only [install]
   split <;> simp [walk, outside]
 
+/-- A private VRAM tree. Compare physical spans as well as permissions:
+    two virtual leaves must not give distinct access rights to one code byte.
+    This excludes system memory. Other apertures are outside the tree. -/
+def compatible (x w : Mapping) : Bool :=
+  decide (x.exec = false ∨ w.writable = false ∨ x.pa + x.size ≤ w.pa ∨ w.pa + w.size ≤ x.pa)
+
+def installPrivate (cap : Nat) (s : State) (m : Mapping) : State × Bool :=
+  if !m.system && compatible m m &&
+      s.pages.all (fun p => compatible p m && compatible m p) then
+    install cap s m
+  else (s, false)
+
+def Separated (s : State) : Prop :=
+  ∀ x ∈ s.pages, ∀ w ∈ s.pages, compatible x w = true
+
+theorem private_step (cap : Nat) (s : State) (m : Mapping) (h : Separated s) :
+    Separated (installPrivate cap s m).1 := by
+  simp only [installPrivate]
+  split
+  · rename_i good
+    simp only [Bool.and_eq_true, List.all_eq_true] at good
+    simp only [install]
+    split
+    · intro x hx w hw
+      rcases List.mem_cons.mp hx with rfl | hx'
+      · rcases List.mem_cons.mp hw with rfl | hw'
+        · exact good.1.2
+        · exact (good.2 w hw').2
+      · rcases List.mem_cons.mp hw with rfl | hw'
+        · exact (good.2 x hx').1
+        · exact h x hx' w hw'
+    · exact h
+  · exact h
+
+theorem origin {va : Nat} {t : Translation} {ms : List Mapping} (hit : walk va ms = some t) :
+    ∃ m ∈ ms, t.exec = m.exec ∧ t.writable = m.writable ∧
+      m.pa ≤ t.address ∧ t.address < m.pa + m.size := by
+  induction ms with
+  | nil => simp [walk] at hit
+  | cons m ms ih =>
+    simp only [walk] at hit
+    split at hit
+    · rename_i inside
+      have eq := Option.some.inj hit
+      subst t
+      refine ⟨m, List.mem_cons_self, rfl, rfl, ?_⟩
+      simp only [covers, decide_eq_true_eq] at inside
+      dsimp
+      omega
+    · obtain ⟨p, hp, rest⟩ := ih hit
+      exact ⟨p, List.mem_cons_of_mem _ hp, rest⟩
+
+theorem no_writable_code_alias (cap : Nat) (ms : List Mapping) (a b : Nat) (x w : Translation)
+    (fetch : walk a (run (installPrivate cap) {} ms).pages = some x)
+    (store : walk b (run (installPrivate cap) {} ms).pages = some w)
+    (exec : x.exec = true) (write : w.writable = true) : x.address ≠ w.address := by
+  have sep : Separated (run (installPrivate cap) {} ms) :=
+    preserves (private_step cap) _ (by simp [Separated]) ms
+  obtain ⟨p, hp, px, _, lo, hi⟩ := origin fetch
+  obtain ⟨q, hq, _, qw, low, high⟩ := origin store
+  have disjoint := sep p hp q hq
+  simp [compatible, ← px, ← qw, exec, write] at disjoint
+  omega
+
 end Plasm.GpuVm

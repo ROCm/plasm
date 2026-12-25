@@ -145,4 +145,32 @@ theorem renewal_iff (held copies : Nat) (slots next : List State) :
   simp only [renew, List.all_eq_true, Bool.not_eq_true']
   split <;> simp only [Option.some.injEq, reduceCtorEq] <;> grind
 
+/-- Count only completion reports for the generation that was pending
+    on entry. Reports for another generation cannot release this slot. -/
+def reports (generation : Nat) : List Event → Nat
+  | [] => 0
+  | .complete id :: es => (if id = generation then 1 else 0) + reports generation es
+  | _ :: es => reports generation es
+
+theorem renewal_waits (s : State) (es : List Event) (held copies : Nat)
+    (slots next : List State) (valid : Valid s) (member : run step s es ∈ slots)
+    (ok : renew held copies slots = some next) :
+    s.pending ≤ reports s.generation es := by
+  have quiet := ((renewal_iff held copies slots next).mp ok).2.2.2.1 _ member
+  clear member ok
+  induction es generalizing s with
+  | nil =>
+    have h := valid.2.2.1
+    change s.busy = false at quiet
+    have : ¬ 0 < s.pending := fun pos => Bool.noConfusion (quiet.symm.trans (h pos))
+    omega
+  | cons e es ih =>
+    change (run step (step s e).1 es).busy = false at quiet
+    have bound := ih _ (valid_step s e valid) quiet
+    by_cases pos : 0 < s.pending
+    · have busy := valid.2.2.1 pos
+      cases e <;> simp [reports, step, busy, pos, Nat.ne_of_gt pos, idle] at bound ⊢
+      all_goals grind
+    · omega
+
 end Plasm.Offload

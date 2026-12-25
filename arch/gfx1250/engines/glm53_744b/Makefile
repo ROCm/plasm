@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -12,6 +15,7 @@ STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
 endif
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 
+.DELETE_ON_ERROR:
 GLM_KERNELS := \
 	k_glm_embed_lookup \
 	k_glm_rmsnorm_bf16 \
@@ -71,14 +75,14 @@ $(BUILD)/glm53_main.o: glm53_main.asm glm53_consts.inc $(ROOT)/arch/gfx1250/runt
 
 $(BUILD)/glm53_744b_kfd: $(BUILD)/glm53_main.o $(BUILD)/safetensors_glm53.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
-	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
 verify: $(ALL_BINS) $(BUILD)/glm53_744b_kfd
 	@for b in $(ALL_BINS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 "$$b" > /dev/null || exit 1; \
 		echo "ISA_PASS: $$b"; \
 	done
-	@! readelf -lW $(BUILD)/glm53_744b_kfd | grep -q INTERP && echo "STATIC_ELF_OK: $(BUILD)/glm53_744b_kfd"
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/glm53_744b_kfd
 
 clean:
 	rm -rf $(BUILD)

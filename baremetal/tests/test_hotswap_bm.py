@@ -21,7 +21,7 @@ Scenarios:
                    end-to-end hot-swap sequence; then the GPU can no longer write to a code region or
                    execute the data region, and every ACQUIRE_MEM / RELEASE_MEM of the hot-swap
                    backend matches the Linux gfx12 definitions field by field
-  tlb/*            the TLB invalidate is acknowledged late (still passes), or never: with warm,
+  tlb/*            the TLB invalidate is acknowledged late (still passes), or never: with injected stale,
                    writable translations in the TLB the protection change is reported as failed and
                    nothing is published; also when the acknowledge is missing only at hs_seal
   ring/*           numbered packets through amd_m2_ring_append with the consumer held behind for
@@ -198,6 +198,10 @@ class BareMetalSim:
         self.mem = BareMetalMemory(self.vram, self.regs, honour_hdp=honour_hdp)
         self.model = gm.Gfx12Model(self.mem, objdump, amdgpu.wrap_amdgpu_elf, honour_gli_inv=honour_gli_inv,
                                    honour_gl1_inv=honour_gl1_inv, honour_gl2_inv=honour_gl2_inv)  # fmt: skip
+        # Only one RX page belongs to k_smoke. Keep the model's full
+        # lookahead for later kernels and always check RSRC3 prefetch.
+        self.normal_code_window = self.model.code_window
+        self.model.code_window = PAGE
         self.executed, self.published, self.queued = 0, 0, {}  # ring positions; published dwords not yet executed
         self.max_behind, self.delays = 0, 0
         self.console, self.errors, self.events = bytearray(), [], []
@@ -254,6 +258,12 @@ class BareMetalSim:
                     return 0
                 self.full_requests += 1
                 if self.ack_from is not None and self.full_requests >= self.ack_from:
+                    # Inject a stale writable translation from before the
+                    # mapping, even though the initial leaves are already RX.
+                    name = "staging arena" if self.full_requests == 1 else "golden region"
+                    va = self.warm[name]
+                    off, flags = self.mem.page(va)
+                    self.mem.tlb[va] = (off, flags | PTE_WRITE)
                     self.ack_wait = None  # the engine never answers this one
                 elif self.ack_after == 0:
                     self.tlb_done()
@@ -287,11 +297,14 @@ class BareMetalSim:
 
     def on_hotswap_start(self):
         """The M2 bring-up is done. Warm the TLB the way a GPU that has used these pages would have it."""
+        self.model.code_window = self.normal_code_window
         self.hotswap_from, self.delays_at_start = len(self.model.packets), self.delays
         for name, va in (("golden region", VA_BASE + GOLD_OFF), ("staging arena", VA_BASE + STAGE_OFF),
                          ("kernarg/output region", VA_BASE + DATA_OFF)):  # fmt: skip
-            self.mem.lookup(va, 4, "w")  # writable and executable so far
-            self.mem.lookup(va, 4, "x")
+            data = va == VA_BASE + DATA_OFF
+            self.mem.lookup(va, 4, "w" if data else "x")
+            if self.allowed(va, "x" if data else "w"):
+                self.errors.append(f"excess initial access to {name}")
             self.warm[name] = va
 
     def ring(self, start, end):
@@ -487,7 +500,7 @@ def scenario_tlb_withheld(args, name, *, ack_from):
     # the driver waited its bounded time, once: the 100 one-millisecond sleeps of the timeout (+ the clock calibration)
     waited = sim.delays - sim.delays_at_start
     need(100 <= waited <= 105, f"the driver slept {waited} times for the acknowledge")
-    # The GPU still holds the translations it had: had the driver gone on, the GPU could write to pages that
+    # The GPU retains the injected translation. Had the driver gone on, the GPU could write to pages that
     # are meant to be read + execute only. That is what the refused protection change says.
     stale = {what: sim.allowed(va, "w") for what, va in sim.warm.items()}
     target = "staging arena" if ack_from == 1 else "golden region"
@@ -783,6 +796,14 @@ def engine_sim(args, q4_source="amd_qwen4.inc"):
     sim = BareMetalSim(build(args, q4_source), args.objdump, quiet=not args.verbose)
     sim.mem.windows += ((ENGINE_OFF, ENGINE_BYTES),)
     assert sim.lib.bm_test_main() == 0 and not sim.errors, sim.errors[:3]
+    # These separate queue tests supply a synthetic engine arena. The
+    # hot-swap firmware leaves the engine's pages unmapped.
+    for off in range(ENGINE_OFF, ENGINE_OFF + ENGINE_BYTES, PAGE):
+        idx = 0x01100000 + (off - GOLD_OFF) // PAGE * 8
+        assert struct.unpack_from("<Q", sim.vram, idx)[0] == 0
+        rights = PTE_EXEC if off < ENGINE_OFF + ENGINE_OUT else PTE_WRITE
+        struct.pack_into("<Q", sim.vram, idx, off | PTE_IS_LEAF | PTE_VALID | PTE_READ | rights)
+    sim.mem.hdp_flush()
     return sim
 
 

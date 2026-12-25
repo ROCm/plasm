@@ -20,6 +20,7 @@ NASM    ?= nasm
 LLVM    ?= /opt/rocm/llvm/bin
 LD      ?= ld
 READELF ?= readelf
+OBJCOPY ?= objcopy
 PYTHON  ?= python3
 BUILD   := build
 
@@ -85,8 +86,7 @@ verify: $(BUNDLES) $(RECEIPTS) $(BUILD)/kfd_hotswap_test
 			$(BUILD)/k_hs_gen$$g.kbn > $(BUILD)/k_hs_gen$$g.listing || exit 1; \
 		tail -n 1 $(BUILD)/k_hs_gen$$g.listing; \
 	done
-	! $(READELF) -lW $(BUILD)/kfd_hotswap_test | grep -q INTERP
-	$(READELF) -lW $(BUILD)/kfd_hotswap_test | grep GNU_STACK | grep -qv RWE
+	READELF="$(READELF)" python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kfd_hotswap_test
 	@echo "kfd_hotswap_test: static, no interpreter, non-executable stack"
 
 # CPU-only: the same host objects, assembled with -DKFD_SIM (system calls go to the device model),
@@ -123,8 +123,7 @@ clean:
 .PHONY: managed-copy
 managed-copy: $(BUILD)/managed_copy
 	$(KBUNDLE) check --target gfx1201 $(BACKEND) --receipt $(BUILD)/copy.rcpt $(BUILD)/copy.kbn
-	! $(READELF) -lW $< | grep -q INTERP
-	$(READELF) -lW $< | grep GNU_STACK | grep -qv RWE
+	READELF="$(READELF)" python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $<
 
 $(BUILD)/copy.bin: ../../engines/qwen4/kernels/k_copy_f32.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	$(NASM) -f bin -I$(ROOT)/toolchain/isa/ $< -o $@
@@ -139,5 +138,14 @@ $(BUILD)/supervisor.o: $(ROOT)/hotswap/supervisor.asm $(ROOT)/hotswap/hotswap_co
 $(BUILD)/managed_copy.o: managed_copy.asm $(ROOT)/hotswap/managed.inc $(HOST_INC) $(BUILD)/copy.kbn $(BUILD)/copy.rcpt
 	$(NASM) $(NASM_INC) $(NASM_FLAGS) -w-unknown-warning $< -o $@
 
-$(BUILD)/managed_copy: $(BUILD)/managed_copy.o $(BUILD)/supervisor.o $(BUILD)/kfd.o $(BUILD)/kfd_hotswap.o
+# Resolve KFD references inside the supervisor, then hide all but the
+# bootstrap and managed API before linking a client. No raw writer,
+# backend table, queue state or registry mutator is an external symbol.
+MANAGED_API := kfd_init kfd_fini kfd_alloc kfd_print_str kfd_hs_open hs_golden hs_seal hsm_init hsm_step
+$(BUILD)/managed_backend.o: $(BUILD)/supervisor.o $(BUILD)/kfd.o $(BUILD)/kfd_hotswap.o
+	$(LD) -r -o $@.partial $^
+	$(OBJCOPY) $(addprefix --keep-global-symbol=,$(MANAGED_API)) $@.partial $@
+	rm -f $@.partial
+
+$(BUILD)/managed_copy: $(BUILD)/managed_copy.o $(BUILD)/managed_backend.o
 	$(LD) -static -nostdlib -z noexecstack -o $@ $^

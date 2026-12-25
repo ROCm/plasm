@@ -225,10 +225,8 @@ verify: cb-vram-check $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(BUILD)/qwen4_kfd
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py $(OBJDUMP_FLAG) --skip-desc 256 --data-tail $$tab $$b) || exit 1; \
 		echo "$$out" | tail -n 1; \
 	done
-	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_kfd | grep GNU_STACK
-	! readelf -lW $(BUILD)/qwen4_kfd_cb | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_kfd_cb | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd_cb
 
 # Host code of the three engines of this build (PF=1, or PF=0 with its dense attention): no register
 # is read after a call clobbered it. Rules: toolchain/verify/x86_call_clobber.py.

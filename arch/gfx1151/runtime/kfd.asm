@@ -201,6 +201,15 @@ proc_path:      resb 64         ; /sys/class/kfd/kfd/proc/<helper pid>
 last_fixed_lds: resd 1          ; validated static bytes for last_desc_va
 
 section .text
+; Forget the host register cache after quiescence, before descriptor
+; address reuse. This does not wait for the GPU or flush device caches.
+global kfd_pgm_cache_reset
+kfd_pgm_cache_reset:
+    mov qword [last_desc_va],0
+    mov dword [last_lds_bytes],0xFFFFFFFF
+    mov dword [last_block_x],0
+    ret
+
 global kfd_init
 global kfd_lazy_start
 global kfd_eprint_str
@@ -1234,15 +1243,14 @@ kfd_enqueue:
     jnz .invalid
     test edx,edx
     jz .invalid
-    ; A descriptor is immutable while its program key is cached. Preserve
-    ; validated static LDS across a ring reclaim that resets the SH cache.
+    ; A descriptor is immutable while its program key is cached. Reuse
+    ; the validated static LDS size without reading the descriptor on a hit.
     test rdi,rdi
     jz .invalid
     mov eax,[last_fixed_lds]
     cmp rdi,[last_desc_va]
     je .fixed_ready
     mov eax,[rdi]
-.check_fixed:
     cmp eax,65536
     ja .invalid
 .fixed_ready:

@@ -28,11 +28,11 @@ $(BUILD)/test_kernels: $(BUILD)/test_kernels.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(BUILD)/test_kernels
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
 		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/test_kernels | grep -q INTERP
-	readelf -lW $(BUILD)/test_kernels | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/test_kernels
 
 test: all
 	python3 verify_kernels.py --gen

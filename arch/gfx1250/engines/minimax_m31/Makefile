@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -109,7 +112,7 @@ verify: $(KERNEL_BINS) $(CHECK_BINS) $(BUILD)/minimax_m31_kfd
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
 		tail -n 1 $$k.verify; \
 	done
-	! readelf -lW $(BUILD)/minimax_m31_kfd | grep -q INTERP
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/minimax_m31_kfd
 	@echo "STATIC_ELF_OK: $(BUILD)/minimax_m31_kfd"
 
 clean:

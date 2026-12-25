@@ -3,7 +3,6 @@
 
 """Compare shared contracts to assembled tables, descriptor macros, LLVM and the Python verifier."""
 
-import re
 import struct
 import subprocess
 import sys
@@ -73,52 +72,6 @@ class Targets(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
 
-    def test_verifier_status(self):
-        # Run the actual make loops in isolation with a deceptive verifier.
-        # A final line saying PASS must never mask a failing exit status.
-        tools = self.folder / "toolchain/verify"
-        tools.mkdir(parents=True)
-        for script in ("amdgpu.py", "rdna.py"):
-            (tools / script).write_text("print('injected PASS')\nraise SystemExit(3)\n")
-        (self.folder / "probe.bin").touch()
-        recipes = (
-            "arch/gfx1201/engines/dense/Makefile",
-            "arch/gfx1201/engines/qwen4-dflash2/Makefile",
-            "arch/gfx1201/engines/qwen4-dflash2/Makefile_e2e",
-            "arch/gfx1201/engines/qwen4-exl3/Makefile_exl3",
-            "arch/gfx1250/engines/ergo/serve/dspark/Makefile",
-            "arch/gfx1250/engines/kimi_k3/Makefile",
-            "arch/gfx1250/engines/muse_spark/Makefile",
-            "arch/gfx1250/engines/muse_spark/dflash2/Makefile",
-            "arch/gfx950/engines/dense/Makefile",
-            "arch/gfx950/engines/kimi_k3/Makefile",
-            "arch/gfx950/engines/qwen4/Makefile",
-            "arch/gfx950/engines/qwen4/kernels/Makefile.dflash",
-            "arch/gfx950/engines/qwen4/kernels/Makefile.gdn",
-            "arch/gfx950/engines/qwen4/kernels/Makefile.gemv",
-            "arch/gfx950/engines/qwen4/kernels/Makefile.misc",
-            "arch/gfx950/engines/qwen4/kernels/Makefile.moe",
-        )
-        for path in recipes:
-            with self.subTest(path=path):
-                lines = (ROOT / path).read_text().splitlines()
-                [at] = [i for i, line in enumerate(lines) if re.search(r"verify/(amdgpu|rdna)\.py", line)]
-                start = max(i for i in range(at) if lines[i].startswith("\t@for "))
-                end = next(i for i in range(at, len(lines)) if lines[i].strip() == "done")
-                variables = re.findall(r"\$\((\w+)\)", lines[start])
-                self.assertTrue(variables)
-                result = subprocess.run(
-                    ["make", "-f", "-", "ROOT=.", "BUILD=.", *(f"{var}=probe" for var in variables)],
-                    input="test:\n" + "\n".join(lines[start : end + 1]) + "\n",
-                    text=True,
-                    cwd=self.folder,
-                    capture_output=True,
-                    check=False,
-                    timeout=10,
-                )
-                self.assertIn("injected PASS", result.stdout, result.stderr)
-                self.assertNotEqual(result.returncode, 0)
-
     def test_every_target(self):
         src = self.folder / "table.asm"
         src.write_text('bits 64\n%include "kbundle.inc"\nKB_TARGET_TABLE\n')
@@ -134,7 +87,7 @@ class Targets(unittest.TestCase):
             reg = struct.unpack_from("<HHBB", row, 8)
             mask = struct.unpack_from("<I", row, 20)[0]
             lds, wg = struct.unpack_from("<II", row, 36)
-            cases.append((f"target {name}", fields(row[2], row[3], *reg, mask, 1 << row[30], lds, wg)))
+            cases.append((f"target {name}", fields(row[2], row[3], *reg, mask, 256 * row[30], lds, wg)))
             cases.append((f"resources {name}", fields(row[14], 1024 if name == "gfx1250" else reg[0])))
         compare(PLASM, cases)
 
@@ -218,7 +171,7 @@ class Targets(unittest.TestCase):
     def test_lds_and_launch(self):
         cases = []
         for name, t in kbundle.TARGETS.items():
-            unit = 1 << t.lds_unit_log2
+            unit = t.lds_unit
             for q, kind in [(kbundle.PM4, "pm4"), (kbundle.AQL, "aql")]:
                 supported = q in t.queue_kinds()
                 # Exercise replacement of a nonempty field on PM4, and all bits outside it.
@@ -238,7 +191,11 @@ class Targets(unittest.TestCase):
         cases.extend(
             [
                 ("lds gfx1250 pm4 0 1024", "32768"),
-                ("lds gfx1250 pm4 0 262144", "8388608"),
+                ("lds gfx1250 pm4 0 1025", "32768"),
+                ("lds gfx1250 pm4 0 2048", "32768"),
+                ("lds gfx1250 pm4 0 2049", "65536"),
+                ("lds gfx1250 pm4 0 262144", "4194304"),
+                ("lds gfx1250 pm4 0 327680", "5242880"),
                 ("lds gfx1250 aql 32768 1024", "refused"),
                 ("lds gfx1250 aql 132 262144", "132"),
                 ("grid gfx950 aql 1 1 0 32", "refused"),

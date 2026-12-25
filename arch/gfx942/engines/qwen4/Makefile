@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx942/engines/qwen4/Makefile - Qwen4-35B-A3B engine for MI300X (gfx942)
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
@@ -306,8 +309,7 @@ verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
 		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
-	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_kfd | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd
 
 clean:
 	rm -rf $(BUILD)

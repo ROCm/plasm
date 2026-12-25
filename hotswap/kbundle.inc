@@ -143,7 +143,7 @@
 ; hold the rules, toolchain/verify/kbundle.py and amdgpu.py (`kbundle.py ruleset` prints it;
 ; hotswap/tests/test_hotswap_core.py compares). The value a host passes to hs_init to accept only
 ; receipts issued by exactly those rules: it changes whenever either file does.
-%define KB_RULESET_HASH     0xBE870E17B04FFF4A
+%define KB_RULESET_HASH     0x35DD37A3049D6A6E
 
 ; --- header flags ----------------------------------------------------------------
 %define KB_F_GOLDEN         0x00000001      ; reviewed baseline image of its slot
@@ -204,7 +204,7 @@
 %define KBT_RSRC3_MASK      0x14            ; u32 RSRC3 bits a bundle may set
 %define KBT_RSRC3_LEGACY    0x18            ; u32 RSRC3 value a legacy runtime programs once at init
 %define KBT_KCP             0x1C            ; u16 required kernel_code_properties
-%define KBT_LDS_UNIT_LOG2   0x1E            ; u8  log2(bytes per RSRC2.LDS_SIZE unit): LLVM's LDSAlignShift
+%define KBT_LDS_UNIT_256    0x1E            ; u8  RSRC2.LDS_SIZE unit in multiples of 256 bytes
 %define KBT_LDS_FIELD_SHIFT 0x1F            ; u8  bit position of RSRC2.LDS_SIZE
 %define KBT_LDS_FIELD_MASK  0x20            ; u32 RSRC2.LDS_SIZE mask (unshifted)
 %define KBT_LDS_MAX         0x24            ; u32 LDS bytes per workgroup
@@ -216,9 +216,11 @@
 %define KBT_BYTES           64
 
 ; KB_TARGET_ROW id, name, wave, queues, gfx_version, vgpr_max, sgpr_max, vgpr_granule, sgpr_granule,
-;               rsrc3_kind, flush, rsrc3_mask, rsrc3_legacy, kcp, lds_max, endpgm, lds_unit_log2
+;               rsrc3_kind, flush, rsrc3_mask, rsrc3_legacy, kcp, lds_max, endpgm, lds_unit_bytes
 %macro KB_TARGET_ROW 17
-%if (((%15) + (1 << (%17)) - 1) >> (%17)) > 0x1FF
+%if (%17) <= 0 || (%17) > 255 * 256 || ((%17) & 255)
+%error "kbundle.inc: LDS unit must be a positive multiple of 256 that fits the target row"
+%elif ((%15) + (%17) - 1) / (%17) > 0x1FF
 %error "kbundle.inc: the LDS limit of a target does not fit RSRC2.LDS_SIZE in its unit"
 %endif
 %%row:
@@ -230,7 +232,7 @@
     dd 0x000003FF                           ; RSRC1.VGPRS [5:0] + RSRC1.SGPRS [9:6]
     dd (%12), (%13)
     dw (%14)
-    db (%17), 15                            ; RSRC2.LDS_SIZE: 2^(%17)-byte units at bit 15
+    db (%17) / 256, 15                      ; RSRC2.LDS_SIZE at bit 15
     dd 0x000001FF
     dd (%15)
     dd 1024
@@ -252,21 +254,21 @@
 ; KB_TARGET_TABLE - emit kb_targets: one row per target, indexed by (KB_TGT_* - 1).
 ; The values are checked against LLVM for every target by toolchain/verify/tests/test_kbundle.py:
 ; register counts, granules, RSRC3 and kernel_code_properties against llvm-mc's .amdhsa_kernel
-; output, the LDS limit and the LDS_SIZE unit against llc (512 bytes, but 1024 on gfx1250 and
-; 2048 on gfx950). The queue kinds are the ones a Plasm runtime drives the target with today
+; output, LDS limits against llc and LDS_SIZE units against the pinned LLVM TargetParser table
+; (512 bytes except 2048 on gfx1250 and 1280 on gfx950). The queue kinds are the ones a Plasm runtime drives the target with today
 ; (arch/<target>/runtime): direct PM4 on the RDNA targets, AQL on the CDNA targets, and both
 ; on gfx1250 (kfd.asm and kfd_mgpu.asm). Only the gfx1201 row has a hot-swap backend.
 %macro KB_TARGET_TABLE 0
 align 16, db 0
 kb_targets:
-    KB_TARGET_ROW KB_TGT_GFX1201, "gfx1201", 32, KB_Q_PM4,            120001, 256, 106,  8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP,  0x00000FF0, 0x10, 0x0408,  65536, 0xBFB00000,  9
-    KB_TARGET_ROW KB_TGT_GFX1250, "gfx1250", 32, KB_Q_PM4 | KB_Q_AQL, 120500, 256, 106, 16, 0, KB_R3_INST_PREF, KB_FLUSH_HDP,  0x00000FF0, 0x10, 0x0408, 327680, 0xBFB00000, 10
-    KB_TARGET_ROW KB_TGT_GFX1151, "gfx1151", 32, KB_Q_PM4,            110501, 256, 106,  8, 0, KB_R3_INST_PREF, KB_FLUSH_NONE, 0x000003F0, 0x10, 0x0408,  65536, 0xBFB00000,  9
-    KB_TARGET_ROW KB_TGT_GFX1100, "gfx1100", 32, KB_Q_PM4,            110000, 256, 106,  8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP,  0x000003F0, 0x10, 0x0408,  65536, 0xBFB00000,  9
-    KB_TARGET_ROW KB_TGT_GFX1030, "gfx1030", 32, KB_Q_PM4,            100300, 256, 106,  8, 0, KB_R3_ZERO,      KB_FLUSH_HDP,  0x00000000, 0x00, 0x0408,  65536, 0xBF810000,  9
-    KB_TARGET_ROW KB_TGT_GFX950,  "gfx950",  64, KB_Q_AQL,             90500, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008, 163840, 0xBF810000, 11
-    KB_TARGET_ROW KB_TGT_GFX942,  "gfx942",  64, KB_Q_AQL,             90402, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008,  65536, 0xBF810000,  9
-    KB_TARGET_ROW KB_TGT_GFX90A,  "gfx90a",  64, KB_Q_AQL,             90010, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008,  65536, 0xBF810000,  9
+    KB_TARGET_ROW KB_TGT_GFX1201, "gfx1201", 32, KB_Q_PM4,            120001, 256, 106,  8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP,  0x00000FF0, 0x10, 0x0408,  65536, 0xBFB00000,  512
+    KB_TARGET_ROW KB_TGT_GFX1250, "gfx1250", 32, KB_Q_PM4 | KB_Q_AQL, 120500, 256, 106, 16, 0, KB_R3_INST_PREF, KB_FLUSH_HDP,  0x00000FF0, 0x10, 0x0408, 327680, 0xBFB00000, 2048
+    KB_TARGET_ROW KB_TGT_GFX1151, "gfx1151", 32, KB_Q_PM4,            110501, 256, 106,  8, 0, KB_R3_INST_PREF, KB_FLUSH_NONE, 0x000003F0, 0x10, 0x0408,  65536, 0xBFB00000,  512
+    KB_TARGET_ROW KB_TGT_GFX1100, "gfx1100", 32, KB_Q_PM4,            110000, 256, 106,  8, 0, KB_R3_INST_PREF, KB_FLUSH_HDP,  0x000003F0, 0x10, 0x0408,  65536, 0xBFB00000,  512
+    KB_TARGET_ROW KB_TGT_GFX1030, "gfx1030", 32, KB_Q_PM4,            100300, 256, 106,  8, 0, KB_R3_ZERO,      KB_FLUSH_HDP,  0x00000000, 0x00, 0x0408,  65536, 0xBF810000,  512
+    KB_TARGET_ROW KB_TGT_GFX950,  "gfx950",  64, KB_Q_AQL,             90500, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008, 163840, 0xBF810000, 1280
+    KB_TARGET_ROW KB_TGT_GFX942,  "gfx942",  64, KB_Q_AQL,             90402, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008,  65536, 0xBF810000,  512
+    KB_TARGET_ROW KB_TGT_GFX90A,  "gfx90a",  64, KB_Q_AQL,             90010, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008,  65536, 0xBF810000,  512
 kb_targets_end:
 %endmacro
 

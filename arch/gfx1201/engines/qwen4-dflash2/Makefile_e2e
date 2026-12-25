@@ -81,12 +81,15 @@ $(BUILD)/qwen4_dflash2_kfd_cpu: $(BUILD)/dflash2_main_crt.o $(BUILD)/gguf_qwen4.
 	$(MAKE) -C cpu_drafter
 	gcc -no-pie -pthread -z noexecstack -o $@ $^ cpu_drafter/df_crt_entry.o cpu_drafter/libdflash2_cpu.a -lm
 
+LLVM ?= /opt/rocm/llvm/bin
+OBJDUMP ?= $(LLVM)/llvm-objdump
+
 verify: $(ALL_BINS) $(BUILD)/qwen4_dflash2_kfd
+	@test -n "$(strip $(Q4_KERNELS) $(DF_KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(Q4_KERNELS) $(DF_KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_dflash2_kfd
 
 clean:
 	rm -rf $(BUILD)

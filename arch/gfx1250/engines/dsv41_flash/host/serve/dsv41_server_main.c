@@ -203,6 +203,16 @@ static uint32_t pages_for(uint64_t tokens) { return (uint32_t)((tokens + SV_PAGE
  * limit on active prefill and decode sequences. Zero leaves it uncapped. */
 extern uint32_t sched_max_run, sched_batch_prefill;
 
+static void stop_offload(Dsv41Serve *sv) {
+    if (sv->ofl && dsv41_serve_offload_fini(sv->ofl) < 0) {
+        /* No user-space teardown or reuse while the device may still hold a
+         * reference. The OS owns process and queue cleanup after this point. */
+        fprintf(stderr, "server: offload shutdown incomplete, terminating\n");
+        _Exit(5);
+    }
+    sv->ofl = NULL;
+}
+
 int main(int argc, char **argv) {
     const char *model_dir = NULL, *lut_path = NULL;
     char blob_arg[8192] = "";
@@ -711,13 +721,7 @@ int main(int argc, char **argv) {
                 (unsigned long long)ofl.restores_done, (unsigned long long)ofl.restore_pages, (unsigned long long)ofl.restore_fallbacks,
                 (unsigned long long)ofl.cancel_waits, (unsigned long long)ofl.fit_waits,
                 (unsigned long long)ofl.kicks);
-    if (sv.ofl && dsv41_serve_offload_fini(&ofl) < 0) {
-        /* No user-space teardown or reuse while the device may still hold a
-         * reference. The OS owns process and queue cleanup after this point. */
-        fprintf(stderr, "server: offload shutdown incomplete, terminating\n");
-        _Exit(5);
-    }
-    sv.ofl = NULL;
+    stop_offload(&sv);
 #ifdef SV_DRY
     fprintf(stderr, "server: dry: at most %llu launches skipped (no builder or blob), %llu unbuilt per step\n",
             (unsigned long long)dry_skipped_max, (unsigned long long)dry_unbuilt_max);

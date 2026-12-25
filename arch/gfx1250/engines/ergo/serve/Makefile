@@ -1,6 +1,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
+.DELETE_ON_ERROR:
 # arch/gfx1250/engines/ergo/serve/Makefile
 # Ergo TP4/EP4 serving engine (fork of the Muse Spark TP4 continuous-batching engine).
 #
@@ -262,7 +263,7 @@ $(SERVE_CORE_OBJS): $(BUILD)/%.o: $(TOP_SERVE)/%.asm $(TOP_SERVE)/serving_consts
 
 $(BUILD)/ergo_serve_kfd: $(ENGINE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
-	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
 verify: kernels $(BUILD)/ergo_serve_kfd
 	@for b in $(KERNEL_BINS); do \
@@ -273,8 +274,7 @@ verify: kernels $(BUILD)/ergo_serve_kfd
 	@python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(KERNEL_BINS) \
 		&& echo "ALU HAZARDS OK: $(words $(KERNEL_BINS)) images" \
 		|| { echo "ALU HAZARDS FOUND (toolchain/verify/g1250_alu_hazards.py)"; exit 1; }
-	! readelf -lW $(BUILD)/ergo_serve_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/ergo_serve_kfd | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/ergo_serve_kfd
 
 clean:
 	rm -rf $(BUILD)

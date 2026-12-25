@@ -44,14 +44,14 @@ private def pages (capacity : String) (events : List Args) (refs : Nat := 0) : P
     let counts := fields (t.free.length :: (List.range cap).map t.refs)
     return (t, s!"{status} {counts}")
 
-private def vm (capacity : String) (events : List Args) : Parse String := do
+private def vm (capacity : String) (events : List Args) (restricted : Bool := false) : Parse String := do
   let cap ← number capacity
   if cap = 0 then throw "no page-table root"
   history ({} : GpuVm.State) events fun s e => do
     match e with
     | ["map", va, pa, size, sys, x, w] =>
       let m : GpuVm.Mapping := ⟨← number va, ← number pa, ← number size, ← bit sys, ← bit x, ← bit w⟩
-      let (t, ok) := GpuVm.install cap s m
+      let (t, ok) := if restricted then GpuVm.installPrivate cap s m else GpuVm.install cap s m
       return (t, s!"{verdict ok} {t.used}")
     | ["walk", va] =>
       match GpuVm.walk (← number va) s.pages with
@@ -281,6 +281,7 @@ def replay : Replay
   | ["pages", cap], es => pages cap es
   | ["pages", "1", refs], es => do pages "1" es (← number refs)
   | ["vm", cap], es => vm cap es
+  | ["private-vm", cap], es => vm cap es true
   | ["pm4", cap, chunk, reserve], es => do ring (.pm4 (← number chunk) (← number reserve)) (← number cap) es
   | ["aql", cap], es => do ring (.aql 64) (← number cap) es
   | ["aql", cap, headroom], es => do ring (.aql (← number headroom)) (← number cap) es

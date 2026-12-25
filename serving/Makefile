@@ -205,26 +205,10 @@ SERVE_LIBC := $(call NOSP,_exit|abort|calloc|free|malloc|realloc|clock_gettime|t
               strtol|__isoc23_strtol|__isoc99_strtol|$(FORTIFY))
 
 verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
-	@for f in $(CORE_OBJS); do \
-		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^(kv_|radix_|sched_|plasm_|host_tier_)' || true); \
-		if [ -n "$$ext" ]; then \
-			echo "ERROR: $$f has unexpected external symbols: $$ext"; \
-			exit 1; \
-		fi; \
-	done
+	$(PYTHON) -I ../toolchain/verify/host_elf.py --allow '(kv_|radix_|sched_|plasm_|host_tier_).*' $(CORE_OBJS)
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
-	@for f in $(TOOL_OBJS); do \
-		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^($(TOOL_LIBC)|plasm_[a-z0-9_]+)$$' || true); \
-		if [ -n "$$ext" ]; then \
-			echo "ERROR: $$f imports more than the audited libc subset: $$ext"; \
-			exit 1; \
-		fi; \
-	done
-	@ext=$$(nm -u plasm_openai_serve.o | awk '{print $$2}' | grep -Ev '^($(SERVE_LIBC)|plasm_[a-z0-9_]+)$$' || true); \
-	if [ -n "$$ext" ]; then \
-		echo "ERROR: plasm_openai_serve.o imports more than the audited libc subset: $$ext"; \
-		exit 1; \
-	fi
+	$(PYTHON) -I ../toolchain/verify/host_elf.py --allow '$(TOOL_LIBC)|plasm_[a-z0-9_]+' $(TOOL_OBJS)
+	$(PYTHON) -I ../toolchain/verify/host_elf.py --allow '$(SERVE_LIBC)|plasm_[a-z0-9_]+' plasm_openai_serve.o
 	@echo "LIBC_SUBSET_OK: $(TOOL_OBJS) plasm_openai_serve.o (network IO via http_epoll.o)"
 
 clean:

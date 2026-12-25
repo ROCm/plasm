@@ -257,6 +257,7 @@ ht_verify:
     ret
 
 ; ----------------------------------------------------------------------------
+%ifndef HS_MANAGED_BOOT
 ; ht_result(rdi=label, eax=0 pass / else fail, esi=quiet): count one check and print it.
 ; A quiet check prints only when it fails.
 ; ----------------------------------------------------------------------------
@@ -640,6 +641,7 @@ ht_refusals:
     ret
 
 ; ----------------------------------------------------------------------------
+%endif
 ; ht_run(edi=placement, esi=swap-loop iterations) -> eax
 ; ----------------------------------------------------------------------------
 ht_run:
@@ -707,7 +709,7 @@ ht_run:
 %ifdef HS_MANAGED_BOOT
     call ht_managed_boot
     jmp .out
-%endif
+%else
     HT_CHECK ht_l_g0, HT_SLOT, 0
     HT_CHECK ht_l_g0_mid, HT_SLOT_MID, 0
     HT_CHECK ht_l_g0_top, HT_SLOT_TOP, 0
@@ -984,6 +986,7 @@ ht_run:
     HT_SAY ht_s_lost_tail
     inc dword [ht_fails]
     jmp .summary
+%endif
 .fatal:
     mov [rsp+16],rax
     HT_SAY ht_s_fatal

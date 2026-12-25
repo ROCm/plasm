@@ -10,21 +10,23 @@ This is the registry and swap mechanism of [RFC-001](SELF_EVOLUTION_RFC.md) sect
 static gate (Gate 1) of section 5. The assemblers, the dry-run, parity and benchmark gates, and the
 CPU-kernel swap of the RFC are not part of this deliverable.
 
-> **Verification status.** Everything below is built and tested on a CPU-only machine: unit tests of
-> the core (including several threads inside it at once), the static tools against `llvm-mc`,
-> `llvm-objdump` and `llc` for all eight targets, and the real host code of both runtimes executed
-> against a pessimistic device model. The Linux runtime is also tested on an R9700, with the code in
-> system memory and in CPU-visible VRAM: the hardware test of
-> [Running on an R9700](#running-on-an-r9700), and the same test built with the instruction-cache or
-> the L1 and L2 invalidates taken out of the system-scope acquire, which fails there as it must. The
-> bare-metal runtime has been run against the device model only.
+> **Verification status.** CPU tests exercise the core, concurrent calls,
+> static checks and the two gfx1201 backends against a device model.
+> [Linux results and binary identities](VERIFICATION.md#device-checks) for
+> `c7f37f70` separate R9700 GTT from RX 9070 XT GTT and VRAM. The cache
+> invalidation omissions below are negative controls in the device model.
+> Those results do not qualify omission tests on a physical device, R9700
+> VRAM replacement or a physical UEFI boot.
 
 The optional [managed controller](VERIFICATION.md#supervisor-interface-and-trust-boundary)
-wraps this raw interface with checked handles, batch ownership and promotion
-checks. Its control records require a trusted supervisor. Use `supervisor.asm`
-for the managed ELF interface and `make -C baremetal managed-efi` for the
-separate golden firmware test. See the
-[device checks](VERIFICATION.md#device-checks) for the separate golden copy test.
+wraps this raw interface with checked handles and batch ownership. The
+managed device builds refuse promotion, including when supplied with a
+well-formed test permit. Hosted conformance tests use a separate build to
+exercise the promotion predicate. The [qualification procedure](QUALIFICATION.md)
+describes what a protected supervisor and a real device trial would require.
+Use `supervisor.asm` for the managed ELF interface and
+`make -C baremetal managed-efi` for the separate golden firmware test.
+See the [device checks](VERIFICATION.md#device-checks) for the golden copy test.
 
 ## The contract
 
@@ -92,7 +94,10 @@ fields and the registers, `llc` for the LDS limit and unit):
 The row also holds the KFD `gfx_target_version`, the RSRC1 register-count bits, the RSRC1 and RSRC2
 bits no image may set, the required kernel code properties, the RSRC3 value a legacy runtime
 programs once at init, and the LDS limit with the unit of `RSRC2.LDS_SIZE`: 64 KiB in 512-byte units,
-except `gfx1250` (320 KiB, 1024-byte units) and `gfx950` (160 KiB, 2048-byte units).
+except `gfx1250` (320 KiB, 2048-byte units) and `gfx950` (160 KiB, 1280-byte units).
+The internal table represents the encoding granule in multiples of 256 bytes.
+The [verification guide](VERIFICATION.md) records the pinned LLVM reference,
+the older compiler discrepancy and the pending gfx1250 device check.
 
 **Queue kind is a fact of the backend, not of the instruction set.** The row lists the kinds a
 backend of the target may use (the ones a Plasm runtime drives it with today; `gfx1250` has a
@@ -421,13 +426,16 @@ same system and agent `ACQUIRE_MEM` masks as the Linux runtime. Its `drain` fenc
 packets were queued since the last fence, and its `flush_icache` orders the system-scope acquire in
 front of the next dispatch (`hsbm_flush_next`), as on Linux: a swap on an idle queue sends nothing
 to the GPU. Image `BOOTX64_HOTSWAP.EFI` (`-DHOTSWAP_TEST`) runs the end-to-end test after the M2
-bring-up.
+bring-up. Both replacement images start with RX smoke and replacement code,
+read-only smoke arguments and non-executable writable data. Unused pages in the hot-swap
+pool start unmapped. See [initial mapping checks](VERIFICATION.md#shared-obligations)
+and [device qualification](QUALIFICATION.md).
 
 - **`protect`** edits the GPU page-table entries of the compute VM (write bit cleared for the code
   regions, execute bit cleared for data) and then invalidates the TLB of the VM with the request the
-  Linux driver uses. It waits for the invalidate engine's acknowledge, 100 ms at most, and **fails
-  without it**: the GPU may still translate through the old entries, so `hs_seal` (or the setup of
-  the regions) fails and nothing is published.
+  Linux driver uses. After the initial poll loop the driver requests up to 100 one-millisecond
+  delays. Without acknowledgment, setup or `hs_seal` fails and nothing is published. This
+  bounds the number of retries. A device deadline needs independent measurement.
 - **Ring space** (`amd_m2_ring_append` in `amd_m2.inc`, shared with the other bare-metal engines):
   the same rule as on Linux, `(wptr - floor) + padding + dwords + reserve <= ring - 1`. The floor
   moves up when the fence cell proves it. Every engine numbers its fences from one counter and adds
@@ -469,18 +477,21 @@ at an odd register (`; Warning: SGPR_64: scalar reg isn't aligned 73`); the pair
 not the one encoded. Shipping CDNA kernels have such instructions, so the note is tolerated without
 `--strict` and fatal with it. Any other note is fatal.
 
-The only exception is an exact list (`WAIVERS`): instructions a kernel in this tree encodes with a
-filler in an operand field the instruction does not have, which LLVM therefore prints as raw data.
+An exact list (`WAIVERS`) covers encodings that LLVM may print as raw data.
+Some decoders silently ignore unused VOP3 source fields. For the VOP3 entries the
+verifier checks those fields against the shipped bytes even when LLVM prints an instruction.
 Each entry names the target, the opcode, the width of the instruction, the unused field and the one
 reviewed filler value. For exactly those the verifier clears the field in a private copy and requires
 the copy to decode as the named instruction, of that width, without a note; each use is reported as
 `VERIFY NOTE`. Today: `v_cvt_pk_fp8_f32` on gfx1201; on gfx1250 that and `v_cvt_pk_f32_fp8`,
 `v_readlane_b32`, `v_cvt_pk_bf16_f32`, `v_cvt_scale_pk8_bf16_fp8`, `v_cvt_scale_pk8_bf16_fp4`,
 `v_mbcnt_lo_u32_b32`, `v_max_num_f32`, `v_pk_min_i16`, `v_pk_mul_f32`, `v_pk_add_f32`, the WMMA scale
-prefix and `tensor_load_to_lds`. Nothing else is rewritten, and a word LLVM itself decodes, with or
-without a remark, is never waived. The list was checked against every verifier call of every make
-target in the tree and against every kernel source assembled with its default options: none changes
-its result.
+prefix and `tensor_load_to_lds`. A decoder diagnostic on an instruction is never waived.
+For the tensor load, AMD LLVM 22.0.0git emits a zero high byte in the second
+dword. Ubuntu LLVM 22.1.2 and upstream LLVM 23.1.8 emit S_NULL. Each decoder
+rejects the other's form. The TDM waiver only applies if the decoder reports
+the S_NULL form as raw data and then accepts the zero form. Admission and
+receipt reproduction depend on the decoder. Keep its identity with the run.
 
 The compiled Ergo TEP4 kernels of gfx1250 (`arch/gfx1250/engines/ergo/tep4`) have the same `0x80`
 filler on more instructions, and the gfx1250 list names each of them:
@@ -574,6 +585,10 @@ buffers, bounded fence, queue reset), which is future work. A drain that times o
 return `HS_E_DRAIN` with nothing published; recovering the queue is outside this deliverable.
 
 ## Latency
+
+These historical measurements predate the coverage revisions. They lack
+the binary digests and device records required for current qualification.
+They give context for the design only.
 
 Why the swap path looks the way it does. The figures of this section are per-call timings on one
 R9700 (Linux `/dev/kfd`, the queue of `kfd.asm`, one CPU pinned, time-stamp counter; medians unless a

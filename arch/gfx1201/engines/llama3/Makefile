@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 BUILD := build
 RUNTIME := ../../runtime
@@ -64,11 +67,7 @@ verify: all
 	@set -e; for bin in $(KERNEL_BINS) $(TIMED_BINS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $$bin; \
 	done
-	@set -e; for program in $(PROGRAMS); do \
-		headers=$$(readelf -lW $$program); \
-		if echo "$$headers" | grep -q INTERP; then exit 1; fi; \
-		echo "$$headers" | grep 'GNU_STACK.* RW '; \
-	done
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(PROGRAMS)
 
 test: $(BUILD)/test_kernels
 	python3 verify_kernels.py --gen

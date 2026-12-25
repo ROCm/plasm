@@ -21,7 +21,8 @@ page permissions and device execution. Check the failure and recovery paths too.
 A finite trace can find a disagreement. Agreement on a trace does not prove
 assembly refinement for every input. A device-dependent guarantee also needs
 qualification on the actual configuration. Publication additionally requires
-independent, protected authorization.
+independent, protected authorization. See [device qualification](QUALIFICATION.md)
+for the trial conditions, stop criteria and recovery evidence.
 
 ## Run the checks
 
@@ -38,11 +39,30 @@ Use a writable, executable `TMPDIR`. No GPU, weights or boot image are needed.
 make check-formal
 ```
 
-`LLVM` names the directory containing `llvm-mc` and `llvm-objdump`. It defaults to
+`LLVM` names the directory containing `llvm-mc`, `llvm-objdump` and `llvm-objcopy`. It defaults to
 `/opt/rocm/llvm/bin`. For the Ubuntu 26.04 packages use
 `make check-formal LLVM=/usr/lib/llvm-22/bin`. The [workflow](../.github/workflows/formal.yml)
-runs this CPU suite on pull requests. The existing `make verify` and `make test-cpu`
-remain separate.
+runs this CPU suite on pull requests. Its separate assembly job runs the
+eight architecture targets from `make verify`, the serving and EFI targets
+and `verify-gfx1250-strict` in a fresh tree. The two gfx11 P1 reference
+binaries need `libhsa-runtime-dev`. The assembly job uses distribution
+LLVM 22 and the SHA-256 checked LLVM 23.1.8 release decoder for gfx1250. Ubuntu
+LLVM 22.1.2 does not decode the WMMA scale prefix in the gfx1250 smoke
+test. LLVM 23.1.8 rejects some gfx1201 QSA and prefill assembly operands.
+Run the full `make verify` and `make test-cpu` suites separately.
+
+The [build tests](../tests/verification/test_build.py) pass small input files
+through the actual Make recipes and their parent targets. They isolate one
+recipe at a time, bypass unrelated sub-builds and use prebuilt host fixtures.
+They check good inputs, missing terminators, empty kernel lists and nonzero
+exit codes hidden behind plausible success text. They also fail the gfx950
+reassembler independently, inject errors after successful symbol and program
+header reads, and reject an executable stack. The full `make verify` matrix
+builds the selected production programs and kernels, including the three
+Wave64 DFlash targets and DSpark. It leaves additional configurations and
+device requirements to the individual engines. The gfx950 DFlash reassembly
+check compares the entire instruction stream with the bytes from LLVM.
+Its separate linear dot-product check does not establish all wait dependencies.
 
 | Target | Checks |
 | --- | --- |
@@ -156,7 +176,7 @@ describes the bundle ABI.
 | GPU | Wave | Queue | VGPRs per block | PM4 LDS unit in bytes | LDS limit in KiB |
 | --- | ---: | --- | ---: | ---: | ---: |
 | gfx1201 | 32 | PM4 | 8 | 512 | 64 |
-| gfx1250 | 32 | PM4 and AQL | 16 | 1,024 | 320 |
+| gfx1250 | 32 | PM4 and AQL | 16 | 2,048 | 320 |
 | gfx1151 | 32 | PM4 | 8 | 512 | 64 |
 | gfx1100 | 32 | PM4 | 8 | 512 | 64 |
 | gfx1030 | 32 | PM4 | 8 | 512 | 64 |
@@ -195,7 +215,7 @@ Only gfx1201 has hosted Linux and firmware hot-swap backends in this suite.
 | gfx1201 firmware PM4 | Numbered writes, wrap NOP and a 10-dword fence | M2 charges actual size plus 32 dwords. On timeout the batch stays failed until the fence arrives and the owner resets it. |
 | gfx1201 Linux multi-GPU PM4 | Whole groups, block and LDS | Per-device cached limit based on a modulo read pointer. Reserve 64 words plus up to 63 for padding. A failed context refuses subsequent dispatches. |
 | gfx1201 Linux single-GPU PM4 | Workgroups, block size, LDS, Qwen4 copy calls | 64-dword charge, 128 reserved. A lost dispatch requires an explicit batch reset. |
-| gfx1250 PM4 | Whole groups and 1,024-byte LDS units | Same charge and reserve. One bounded reclaim attempt. Failed drain stays latched until reported after completion. |
+| gfx1250 PM4 | Whole groups and 2,048-byte LDS units | Same charge and reserve. One bounded reclaim attempt. Failed drain stays latched until reported after completion. |
 | gfx1151 and gfx1100 PM4 | Whole groups and LDS with lazy queue setup bypassed | Same charge, reserve and bounded reclaim as gfx1250, including the diagnostic writer. |
 | gfx1030 PM4 | Whole groups and LDS | Same charge, reserve and bounded reclaim as gfx1250. |
 | gfx1250 multi-GPU AQL | Plain dispatch and LDS including the fixed minimum | Default headroom 16 slots. Bounded spin, then sticky fatal status and failed sync. |
@@ -217,9 +237,37 @@ Other reclaim and retry schedules remain possible.
 to refuse zero, fractional or malformed groups and out-of-range LDS before
 padding or updating the register cache. The block must be a multiple of 32
 through 1,024. The packet uses the larger of fixed and requested LDS. On gfx1250
-the samples 1,024, 65,024, 65,536 and 262,144 bytes must give 1, 64, 64 and
-256 units. The AQL packet uses bytes. The gfx1250 PM4 encoding still needs
-a device check.
+the samples 1,024, 2,048, 2,049, 65,024, 65,536, 262,144 and 327,680 bytes
+give 1, 1, 2, 32, 32, 128 and 160 units. The AQL packet uses bytes.
+
+The encoding reference is LLVM revision
+`743e1b5d194ad0ee9a55a05d52e3756a67ae2f99`, in
+`llvm/unittests/TargetParser/TargetParserTest.cpp`. Use the encoding column
+of the LDS granule tests. The local AMD LLVM 22.0.0git compiler produced
+1,024-byte units for gfx1250 and 2,048 for gfx950. LLVM 24.0.0 produced
+2,048 and 1,280 respectively, matching the reference. LLVM changes
+`5f38ae4a77d4` and `7d4160e52ba0` explain those corrections. The latter
+size cannot be represented as a power of two. The internal target row now
+stores the unit as a multiple of 256 bytes. gfx950 uses only AQL in Plasm.
+Rebuild bundles and receipts when the rule-set identity changes.
+
+The [bundle tests](../toolchain/verify/tests/test_kbundle.py) use the fixed
+table and report the two known older compiler results separately. To require
+a matching compiler too, set `LDS_LLVM` to the directory containing a corrected
+`llc` and run `python3 -I toolchain/verify/tests/test_kbundle.py`. The ordinary
+`LLVM` setting still selects the assembler and decoder. Ubuntu LLVM 22.1.2 and
+LLVM 23.1.8 agree with the pinned gfx1250 size and still emit 2,048-byte
+units for gfx950. LLVM 24 also warns about an initial unclaused VMEM
+workaround for gfx1250 HSA kernels (LLVM change `5ea45502aab0` and its
+follow-ups). The packet tests do not check that prologue. Physical gfx1250
+and its kernel execution requirements remain unqualified.
+
+Some versions of the decoder omit nonzero unused operand fields from the
+listing. The verifier checks the raw VOP3 source fields covered by
+its waiver table. The hot-swap gate rejects a candidate using a reviewed
+filler even if its listing looks canonical. Golden images require a matching
+waiver and a successful decode of the canonical form. The bundle tests
+exercise both, along with an unreviewed filler.
 
 The [sixth writer](../tests/verification/pm4_mgpu.asm) uses a 131,072-word
 ring per gfx1201 device. A refresh recovers unread words by modular
@@ -258,10 +306,15 @@ Process exit reports a failure and gives no recovery guarantee.
 Descriptors must stay immutable while their program key is cached. A direct
 writer validates static LDS on a new descriptor and can reuse that value at
 the same address. Each dispatch checks requested LDS. On gfx1201 a program
-record has a separate tagged key. Clear the register cache before reuse of
-an address for a different image. All five single-device probes protect the
-descriptor page against reads on a cache hit, then check changed dynamic
-LDS and rejection after reset. These checks do not measure throughput.
+record has a separate tagged key. Before reusing an address for a new image
+on a single-device PM4 queue, quiesce it and call `kfd_pgm_cache_reset`.
+The reset clears host register state. The caller still owes device cache
+maintenance and synchronization. Keep multi-GPU descriptor addresses
+immutable for the life of their registrations. All six PM4 probes protect
+the descriptor page against reads on an exact hit. A changed dynamic size
+can require other descriptor fields again. The probes check the cached
+static minimum, null single-device keys, the reserved gfx1201 tag and
+rejection of invalid static sizes after single-device reset.
 
 [The AQL probe](../tests/verification/aql.asm) checks a packet at wrap, including
 grid, block, descriptor, argument pointer and LDS. The Wave64 caller supplies
@@ -308,13 +361,21 @@ The optional SDK is independent of ordinary builds and the formal CI job.
 
 The checks below require exclusive access to suitable hardware. The normal
 formal target never opens a device. Keep results with their tested binary
-digests. Prior runs on `cc9919bb` sampled seven Linux targets. Changes to
-the binaries require fresh device runs for qualification. The gfx1201 smoke test and live
-replacement test exercised an R9700 with GPU read/execute code in GTT and
-CPU-visible VRAM. Both placements passed 277 checks each, including a 200-swap
-loop. A separate managed batch test runs the real Qwen4 golden copy, verifies
-every destination word for 73,728 and 1,028 words, and checks the source and
-guard regions. The latter case exercises the masked second workgroup.
+digests. The following historical Linux observations are for
+`c7f37f70d80987f93e12aee85cfa81f330296c38`. They cannot qualify changed
+binaries. The gfx1201 test used `200 ro` and performed 277 checks per tested
+placement. A large-BAR Radeon RX 9070 XT (PCI device `0x7550`) exercised
+GTT and CPU-visible VRAM. The Radeon AI PRO R9700 (`0x7551`) exercised GTT
+only. Its small BAR prevented the VRAM run. The separate managed batch
+test checked every destination word, source and guard regions for the
+73,728-word and 1,028-word Qwen4 golden copies. The second case exercises a
+masked final workgroup. These are the SHA-256 digests of the binaries.
+
+| Program | Digest |
+| --- | --- |
+| `kfd_hotswap_test` | `aaee1bae96dea3f1210b86df327738ff8a792b82a94bcae2095a9b094e7ac75c` |
+| `managed_copy` | `2f069aa4171126ca2890bd5ffa7e124b0ef2f3e1d663b9e2061a0de203a41152` |
+| `kfd_mgpu_smoke` | `487b81de0bb755b188be8999d3ae0580ce34edfc39c603adf25134570c29b1bb` |
 
 ```sh
 make -C arch/gfx1201/tests/hotswap all verify managed-copy
@@ -322,7 +383,8 @@ arch/gfx1201/tests/hotswap/build/kfd_hotswap_test 200 ro
 arch/gfx1201/tests/hotswap/build/managed_copy
 ```
 
-A separate two-device gfx1201 allocation passed the multi-GPU smoke test.
+Separate two- and four-device gfx1201 allocations passed multi-GPU smoke tests.
+The replacement checks ran on one device at a time.
 Linux gfx1151 and gfx1100 passed P1 including 20,000 dependent dispatches
 and the address check near 4 GiB. The gfx1030 smoke checked 256 lanes.
 The gfx950, gfx942 and gfx90a smoke tests each checked a barrier, 16,384
@@ -338,9 +400,9 @@ fault containment or production publication authority follows from these runs.
 | `Words`, `Descriptor`, `Launch` | Bit-field round trips, preservation of unrelated bits, register allocation and accumulator bounds, rounding, overflow checks and unique workgroup and lane indices. | Register use comes from a listing or fixture. Instruction semantics and wait dependencies require separate checks. |
 | `Engines` | Strided row bounds, unique partition coverage and the argument layout, exact byte coverage and disjoint accesses of `k_copy_f32`. | The tests inspect the decoded copy instructions, exercise caller excerpts and observe launch packets. Arithmetic performed by other kernels stays outside these proofs. |
 | `Ring` | No overwrite of unread words, including padding, one outstanding fence, late arrival and failure latched until drain and report. With space for twice the fence budget, a reclaiming PM4 fence fits across histories before counter exhaustion. | See the queue table. Queue progress, deadlines, memory ordering, retirement before 64-bit wrap and truthful completion remain external. |
-| `GpuVm`, `Boot` | Aligned disjoint 4 KiB and 2 MiB mappings, shared table charges, atomic capacity rejection, interior translation, boot handoff and versioned invalidation acknowledgments. | Writable mappings in the standalone [builder](../baremetal/drivers/amd_gfx12/amd_gpuvm.asm), EFI retry code and M2 acknowledgment handling run on the host. Physical handoff, all M2 mappings and truthful hardware acknowledgment remain external. |
+| `GpuVm`, `Boot` | Aligned disjoint 4 KiB and 2 MiB mappings, shared table charges, atomic capacity rejection, interior translation, disjoint executable and writable physical bytes in a private tree, boot handoff and versioned invalidation acknowledgments. | The standalone [builder](../baremetal/drivers/amd_gfx12/amd_gpuvm.asm), EFI retry, initial hot-swap mappings and M2 acknowledgment handling run on the host. Other M2 arenas, device isolation, physical handoff and truthful hardware acknowledgment remain open. |
 | `Serving` | Free-stack uniqueness and reference bounds, accepted token counts and page ceilings, exact prefix and window membership, delayed restore ownership, cancellation and stale IDs. | Allocator, radix matching, decode completion and delayed restores run as assembled code. Token identity, residency, ownership discipline and truthful copy completion remain inputs. |
-| `Factory/Decision` | Four passing reports in order on the same subject, expiry, revocation, independent authorization and the exact 2% duration threshold. | The optional controller checks supplied records. `hsm_faster` compares two unsigned durations using full-width products. Real authentication, clock, identities, qualification, measurements and signing are external. |
+| `Factory/Decision` | Four passing reports in order on the same subject, expiry, revocation, independent authorization and the exact 2% duration threshold. | The hosted conformance controller checks supplied records. Managed device images refuse promotion. `hsm_faster` compares two unsigned durations using full-width products. Real authentication, clock, identities, qualification, measurements and signing are external. |
 
 [EFI probes](../tests/verification/test_assembly.py) execute the boot-service
 thunk and the retry loops from both entry sources. Controlled services vary
@@ -356,6 +418,41 @@ semaphore writes. Correctness of this hardware protocol, acknowledgment
 freshness and timing on a real device remain unknown. Tests also delay and
 withhold later acknowledgments. This checks particular boot transitions.
 The model's version numbers still abstract the hardware protocol.
+
+The EFI files separate RX text from RW zero-fill data. On takeover the
+two single-CPU hot-swap images require NX and four-level paging. They
+enable supervisor write protection and make the identity map non-executable
+except for read-only image text. Only the intersecting 2 MiB chunks use
+4 KiB leaves. An MMIO override of the image, an out-of-range mapping or
+exhausted table storage halts boot before activating the tree. The host
+tests inspect both PE files and invoke the mapper with text crossing
+page and directory boundaries. These permissions apply after takeover.
+They do not constrain how firmware loaded the image. Other images, including
+SMP and inference, retain their separate post-exit paging behavior.
+In particular, the DFlash2 CPU drafter is a flat blob with a mutable
+state pointer next to the code. The intermediate ELF can have an RWX
+load segment. That configuration has no post-exit W^X qualification.
+
+The three initial smoke pages are RX code, read-only arguments and RW
+output. In both replacement images the rest of the initial GPU pool maps
+only the golden and staging regions RX and the data region RW. A hosted
+test starts with dirty tables and samples the GPU view at the first
+invalidation, before dispatch. It checks all directory and leaf entries,
+including unused space, and replays 327 mappings and interior translations
+as one `private-vm` history. The model charges only populated regions.
+Firmware reserves the entire PTB pool. The smoke simulator reads one page
+of code, checks the descriptor's prefetch span independently and restores
+its usual lookahead for subsequent kernels. Stale writable translations
+are injected for negative tests. The separate hosted engine queue tests
+add their own synthetic arena after the replacement run.
+
+`GpuVm.no_writable_code_alias` rules out a write to the physical byte
+returned by an executable translation through any other virtual address
+or the same address after any sequence of private installation attempts.
+This applies to the modeled VRAM tree. System memory, alternate apertures,
+other address spaces, CPU writes through BAR0, changes after the snapshot,
+stale translations and device enforcement require separate evidence. The
+general `vm` operation and unrelated engine arenas have no such restriction.
 
 For serving, the prefix probe varies token divergence and missing sliding-window
 pages. It compares the longest usable full-page prefix, page arrays and tail
@@ -391,16 +488,21 @@ force fallback to recomputation until renewal. Other owners must implement
 the same lifetime rule. If another slot retires before slot zero, capacity
 stays reduced until slot zero also retires and the owner becomes idle.
 `Offload.renewal_iff` characterizes the reset of a table of any length,
-including refusal on an empty table. A truthful owner count is an assumption.
-The check cannot find IDs saved outside the owner.
+including refusal on an empty table. `Offload.renewal_waits` covers a
+valid slot carried through any sequence of modeled events. If its final
+state belongs to a successfully renewed table, the number of completion
+reports for its initial generation is at least its initial pending count.
+This assumes the owner reports its handles, slot states and copy completions
+truthfully. The check cannot find IDs saved outside the owner.
 
 The server stops admissions before shutdown, cancels active restores and
 drains the backend before freeing the deferred arrays. Copy tickets include
 demotions. The adapter polls after draining and checks every active ID and
 every slot before release. If shutdown cannot confirm completion it retains
 the storage. The server exits with status 5 and relies on OS process and
-queue cleanup. A host fixture tests failure and retry, including partial
-completion. Device teardown after a timeout still needs qualification.
+queue cleanup. A host fixture exercises failure and retry, partial completion,
+a demotion without a deferred record, an untracked busy slot and the server
+exit path. Device teardown after a timeout still needs qualification.
 
 **Page references.** [paged_kv.asm](../serving/paged_kv.asm) returns 1 on retain
 and 0 for an invalid, free or saturated page. Tests include the final legal
@@ -419,10 +521,23 @@ is per node. Earlier completed prefix nodes can survive a later refusal.
 
 The [cursor comparison](../serving/test_fast_radix_cpu.py) builds the same
 scheduler twice with distinct symbol sets and enables the production cursor
-switch on one. Both use the same eager trim policy. A resumed insert walks
-parent links to check for a required refill or a reordered sliding-window
-list. It repeats the root walk if needed. This avoids rehashing an unchanged
-prefix but still costs a linear scan. Internal timestamps represent subtree
+switch on one. Both variants run the default policy, a 256-page keep
+window with pressure enabled and the strict checkpoint configuration
+with commit before eviction. The first successful append trims the
+eligible prefix. Later strict appends trim the spans that just left
+the window. A page refilled by another walk outside those spans can
+remain resident until eviction. The comparisons also exercise
+unequal full and sliding-window pools and prompts longer than 512 pages.
+With eager trimming disabled, a two-request case crosses page 512 and
+checks that stripping a sliding-window page unlinks it from the eviction
+list while preserving the full page.
+Both paths record the previous successful append for trimming. The cursor
+requires immutable prefix tokens and a matching eviction epoch. Before any
+touch, the resumed path checks depth and ancestors. A missing page supplied
+by the caller or an invalid depth requires the root walk. An order change
+alone relinks sliding-window entries by parent pointers. This still takes
+linear time. Two interleaved requests protect their committed token pages
+against reads on the resumed path. Internal timestamps represent subtree
 maxima lazily. Before clearing an evicted child, save its stamp and raise the
 parent to at least that value. The tests compare expanded timestamps, both
 LRU lists, hash and free space, including forks, recycling and epoch wrap.
@@ -552,7 +667,7 @@ Do not mix raw calls or another manager with this session.
   enqueue relies on its engine to validate the operation-specific inputs.
   A lost enqueue poisons the batch. Close it and finish the drain before reuse.
   Wait for a completed finish before releasing data or consuming results.
-* During promotion the controller reconstructs all nine subject fields from
+* In the conformance build, promotion reconstructs nine subject fields from
   the slot, current publication, staging record and supervisor state. In this
   ABI image IDs are session-local GPU addresses. Bind them to immutable bytes,
   serial and sequence in the protected catalog. The assembly checks the permit,
@@ -571,17 +686,28 @@ try stale handles and replay old evidence. Both hosted gfx1201 backends exercise
 managed golden dispatch, promotion with synthetic reports, dispatch, rollback
 and return to golden. These are test integrations.
 
-The Linux managed copy target links [supervisor.asm](../hotswap/supervisor.asm).
-Only initialization, golden installation, seal and the three managed symbols
-are exported. A negative link test tries raw publication and dispatch. The
-boundary prevents accidental links. It cannot protect writable memory,
-prevent a separate raw build or authenticate a caller.
+The default controller rejects `HM_PROMOTE` even if supplied with every
+field of a well-formed test permit. The separate `HS_TEST_PERMITS` build
+exercises the model's authorization predicate with synthetic records.
+The flat supervisor and firmware refuse to assemble in that mode.
+Both managed images also restrict the underlying registry commit to the
+slot's golden address. This prevents unqualified selection in those
+builds. It supplies no affirmative publication authority.
+
+The Linux managed copy target combines [supervisor.asm](../hotswap/supervisor.asm)
+with its KFD backend before linking the client. The nine exported symbols are
+`kfd_init`, `kfd_fini`, `kfd_alloc`, `kfd_print_str`, `kfd_hs_open`, `hs_golden`,
+`hs_seal`, `hsm_init` and `hsm_step`. Negative links exercise raw registry
+calls, KFD writers and the backend table. This link boundary prevents
+accidental imports. It cannot protect writable memory, prevent a separate
+raw build or authenticate a caller.
 
 `make -C baremetal managed-efi` builds `BOOTX64_MANAGED.EFI`. After the
 initial seal its test driver uses the controller to stage generation 1,
 refuse promotion without evidence, release the handle and submit two golden
 dispatches in a batch. The host runs this path through M2 and checks output
-and packets. The raw replacement stress test has its own EFI image. The
+and packets. The raw replacement stress driver is excluded from this
+configuration and has its own EFI image. The
 ordinary inference engines do not provide a production managed replacement
 service. Physical boot, protected evaluation, mandatory adoption and
 checkpoint recovery remain open.
@@ -647,7 +773,7 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `matrix base size rows stride bytes`, `partition count ranks index` | Row-span verdict or owning rank. |
 | `pm4 capacity chunk reserve`, `aql capacity [headroom]` | `send size`, `read pos`, `fence size`, `arrive pos`, `finish`. Replies include written, read, marker, completed and lost. PM4 uses dwords, chunk 0 charges actual size. AQL uses slots with default headroom 64. |
 | `pm4-start capacity floor written budget keep` | Start position after wrap padding, or refusal. The Linux dispatch budget is 64 and the reserve is 128. |
-| `vm capacity`, `boot` | VM uses `map va pa size system execute write` and `walk va`. Boot accepts `service`, `exit current`, `edit`, `ack version`, `dispatch`, `timeout`. |
+| `vm capacity`, `private-vm capacity`, `boot` | VM uses `map va pa size system execute write` and `walk va`. Private VM refuses system pages and overlapping physical write and execute access. Boot accepts `service`, `exit current`, `edit`, `ack version`, `dispatch`, `timeout`. |
 | `pages capacity` | `alloc`, `retain id`, `release id` report free count and each reference count. Replay caps the pool at 256 pages. `pages 1 refs` initializes one page with a 16-bit count for boundary tests. |
 | `restore` or `restore lastGeneration` | Start from an idle slot. `start queued refusedNext`, `complete id`, `cancel id`, `finish id` report generation, busy, pending and cancelled. |
 | `restore-id slot generation` | Positive signed ID or refusal. |

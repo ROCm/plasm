@@ -112,6 +112,7 @@ GpuCtx:
     .io_links:      resd 1
     .p2p_links:     resd 1
     .peer_from:     resd 1
+    .last_fixed_lds: resd 1              ; validated static bytes for last_desc
     .padding:       resb 256 - ($ - GpuCtx)
 GpuCtx_size equ $ - GpuCtx
 
@@ -1392,6 +1393,7 @@ enqueue:
     push rbp
     push rbx
     push r12
+    sub rsp,16
     GET_CTX rbp,edi
     mov edi,r11d
     mov r12,rdx
@@ -1405,11 +1407,14 @@ enqueue:
     cmp r9d,65536
     ja .bad_dispatch
     ; The per-device register cache requires an immutable host descriptor.
+    mov eax,[rbp+GpuCtx.last_fixed_lds]
     cmp rsi,[rbp+GpuCtx.last_desc]
     je .fixed_ok
-    cmp dword [rsi],65536
+    mov eax,[rsi]
+    cmp eax,65536
     ja .bad_dispatch
 .fixed_ok:
+    mov [rsp],eax
     test ecx,ecx
     jz .bad_dispatch
     mov eax,ecx
@@ -1438,6 +1443,8 @@ enqueue:
     cmp r9d,[rbp+GpuCtx.last_lds]
     je .args
 .update:
+    mov eax,[rsp]
+    mov [rbp+GpuCtx.last_fixed_lds],eax
     mov [rbp+GpuCtx.last_desc],rsi
     mov [rbp+GpuCtx.last_lds],r9d
     mov edi,[arena_count]
@@ -1461,12 +1468,11 @@ enqueue:
     mov dword [rbx],0xC0027602
     mov dword [rbx+4],SH_COMPUTE_PGM_LO
     mov [rbx+8],rax
-    mov eax,[rsi]
+    mov eax,[rsp]
     cmp r9d,eax
     cmova eax,r9d
     add eax,511
     shr eax,9
-    and eax,0x1ff
     shl eax,15
     mov edx,[rsi+0x34]
     and edx,~(0x1ff << 15)
@@ -1516,6 +1522,7 @@ enqueue:
 .fail:
     mov rax,-1
 .out:
+    add rsp,16
     pop r12
     pop rbx
     pop rbp

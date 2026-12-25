@@ -17,7 +17,7 @@
 ## 2. Bare-Metal UEFI Engine (`baremetal/`)
 
 ### Clean-Room AMD-Only UEFI Scaffold (`baremetal/efi/`)
-- `pe32plus.inc`: Minimal single-section RWX PE32+ `EFI_APPLICATION` header, 100% RIP-relative PIC (`0` relocations, safe at OVMF load addresses `> 4 GiB` such as `0x180000000`).
+- `pe32plus.inc`: Minimal PE32+ `EFI_APPLICATION` header with separate RX `.text` and RW `.bss` sections, 100% RIP-relative PIC (`0` relocations, safe at OVMF load addresses `> 4 GiB` such as `0x180000000`).
 - `entry.asm`: Opens the boot volume via `LoadedImage` → `SimpleFileSystem`, discovers ACPI + AMD PCIe BARs, streams `AMDFW.DAT` and GGUF shards pre-`ExitBootServices`, takes over the CPU, invokes the AMD M0→M1→M2→Inference pipeline, and powers off cleanly via ACPI S5.
 - `pci_acpi.inc`: OVMF-safe sequential `EFI_PCI_IO_PROTOCOL.GetBarAttributes` BAR0/BAR2/BAR5 discovery and ACPI RSDP/XSDT/FADT/MCFG parsing (`PM_TMR_BLK`, `PM1a_CNT_BLK`, PCIe ECAM).
 - `runtime.inc`: Post-`ExitBootServices` private 64-bit GDT/IDT, SSE+AVX activation, `IA32_PAT` WC configuration, and dynamic 4-level 2 MiB identity paging mapping RAM as WB, 32 GiB BAR0 VRAM as WC, and BAR2/BAR5/ECAM as UC.

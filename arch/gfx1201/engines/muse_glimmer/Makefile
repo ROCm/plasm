@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/ -I../llama3/kernels/
 BUILD := build
@@ -142,10 +145,8 @@ verify-kernels: $(KERNEL_BINS)
 	done
 
 verify: verify-kernels $(BUILD)/muse_glimmer_kfd $(BUILD)/muse_glimmer_kfd_cb
-	! readelf -lW $(BUILD)/muse_glimmer_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/muse_glimmer_kfd | grep GNU_STACK
-	! readelf -lW $(BUILD)/muse_glimmer_kfd_cb | grep -q INTERP
-	readelf -lW $(BUILD)/muse_glimmer_kfd_cb | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/muse_glimmer_kfd
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/muse_glimmer_kfd_cb
 
 # verify also covers the per-rank kernel builds (build/tp<N>/) and the TP executables
 verify: verify-tp
@@ -154,12 +155,7 @@ verify-tp: $(TP_KERNEL_BINS) $(TP_ENGINES)
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $$bin); \
 		echo "$$(basename $$(dirname $$bin)): $$(printf '%s\n' "$$out" | tail -n 1)"; \
 	done
-	@set -e; for program in $(TP_ENGINES); do \
-		headers=$$(readelf -lW $$program); \
-		if echo "$$headers" | grep -q INTERP; then echo "$$program: INTERP segment"; exit 1; fi; \
-		stack=$$(echo "$$headers" | grep 'GNU_STACK.* RW ') || { echo "$$program: no RW GNU_STACK segment"; exit 1; }; \
-		echo "$$program: $$stack"; \
-	done
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(TP_ENGINES)
 
 clean:
 	rm -rf $(BUILD)

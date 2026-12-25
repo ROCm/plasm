@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1100/tools/build_qwen4.sh - build Plasm's qwen4 /dev/kfd engine (and its unit test) for RDNA3 dGPUs:
 # the arch/gfx1201/engines/qwen4 engine sources built with -DQSA_CTX + the host runtime (arch/gfx1100/runtime) + kernels from
 # the ISA translator (arch/gfx1100/translate) and the gfx11.0 kernels in arch/gfx1100/engines/qwen4ctx.
@@ -91,7 +94,7 @@ ld -static -nostdlib -z noexecstack -o build/qwen4_kfd build/main.o build/gguf_q
 # Plasm's own unit test (test_unit.asm + verify_unit.py oracle)
 "$NASM" $W -I.. -I. -f elf64 test_unit.asm -o build/test_unit.o
 ld -static -nostdlib -z noexecstack -o build/test_unit build/test_unit.o build/kfd.o
-if grep -q INTERP < <(readelf -lW build/qwen4_kfd); then echo "not static" >&2; exit 1; fi
+python3 -I "$PORT/toolchain/verify/host_elf.py" --static "build/qwen4_kfd"
 sha256sum build/qwen4_kfd build/test_unit
 [ "$PLACEHOLDER" = 1 ] && echo "LINK CHECK ONLY: placeholder blobs, do not run" >&2
 echo BUILD OK "$B/qwen4/build" "Q4_MAX_SEQ=$MAX_SEQ"

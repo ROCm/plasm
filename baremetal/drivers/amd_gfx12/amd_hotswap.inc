@@ -14,9 +14,9 @@
 ;   HSBM_STAGE_OFF   staging arena   GPU: read + execute   one cell per staged image
 ;   HSBM_DATA_OFF    kernarg + out   GPU: read + write     never executable
 ;
-; The CPU writes code through the BAR0 mapping. No page is both writable and
-; executable for the GPU (amd_hs_protect), so a kernel, golden or candidate, cannot
-; change any kernel, and rolling back to the golden table is one pointer store.
+; The CPU writes code through BAR0. The compute tree maps code without
+; GPU write permission. This relies on effective invalidation and no
+; writable aliases through other apertures. Rollback selects the golden table.
 ;
 ; Backend operations:
 ;   flush writes   sfence + HDP flush (amd_hdp_flush)
@@ -44,6 +44,9 @@
 %endif
 
 %define HS_FLAT
+%ifdef HS_MANAGED_BOOT
+%define HS_GOLDEN_ONLY
+%endif
 %include "hotswap_core.asm"
 %ifdef HS_MANAGED_BOOT
 %include "managed.asm"
@@ -52,16 +55,6 @@ section .text
 %endif
 %endif
 
-%define HSBM_GOLD_OFF       0x02000000              ; 256 KiB
-%define HSBM_GOLD_BYTES     0x00040000
-%define HSBM_STAGE_OFF      0x02100000              ; 61 cells of 16 KiB
-%define HSBM_CELL_BYTES     0x00004000
-%define HSBM_CELLS          61
-%define HSBM_STAGE_BYTES    (HSBM_CELLS * HSBM_CELL_BYTES)
-%define HSBM_DATA_OFF       0x02200000              ; kernarg page + output buffer
-%define HSBM_DATA_BYTES     0x00010000
-%define HSBM_WINDOW_LO      0x02000000              ; VRAM offsets mapped with 4 KiB PTEs (PTB pool)
-%define HSBM_WINDOW_HI      0x62000000
 %define HSBM_LOOPS          200                     ; swap-loop iterations
 %define HSBM_SPIN           20000                   ; fence polls before falling back to one-millisecond sleeps
 %define HSBM_TIMEOUT_MS     3000

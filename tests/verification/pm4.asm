@@ -81,7 +81,13 @@ _start:
 %ifdef PROBE_FIXED
     mov dword [probe_desc],PROBE_FIXED
 %endif
+%ifdef PROBE_NULL
+    xor edi,edi
+%elifdef PROBE_ODD
+    lea rdi,[probe_desc+1]
+%else
     lea rdi,[probe_desc]
+%endif
     lea rsi,[probe_ring]
     mov edx,PROBE_GRID
 %ifndef PROBE_BLOCK
@@ -459,11 +465,7 @@ _start:
     mov eax,1
     syscall
     ; A reset must also invalidate the cached static size.
-%ifdef PROBE_PGM
     call kfd_pgm_cache_reset
-%else
-    mov qword [last_desc_va],0
-%endif
     mov dword [image],PROBE_HIT+1
     mov r8d,1
     call .dispatch

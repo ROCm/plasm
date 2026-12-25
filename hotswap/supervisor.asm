@@ -8,6 +8,7 @@ bits 64
 default rel
 section .text
 %define HS_FLAT
+%define HS_GOLDEN_ONLY
 %include "hotswap_core.asm"
 global hs_init, hs_golden, hs_seal
 %include "managed.asm"

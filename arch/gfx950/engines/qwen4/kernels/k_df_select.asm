@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_df_select.asm - CDNA4 (gfx950) DFlash2 CandidateSelector:
 ; greedy bigram walk over 7 draft slots on the GPU (1 wave64, 1 dispatch).
@@ -121,7 +124,11 @@ times (256 - 64) db 0
 %macro SET_DMA 3                        ; vaddr base (+m, or same if %1 < 40), saddr pair, LDS set
 %assign %%m 0
 %rep 8
+%if (%3) + 1040 * %%m = 0
+    C4_S_MOV_B32         S_M0, R_IMM(0)
+%else
     C4_S_MOV_B32_LIT     S_M0, (%3) + 1040 * %%m
+%endif
     C4_S_NOP             0
 %if (%1) >= V_DA
     GLOBAL_LOAD_LDS_DWORDX4 (%1) + %%m, %2, 0
@@ -465,7 +472,11 @@ times (256 - 64) db 0
     ; pred = 0: row 0 into all 16 rows of pred set e+1, c* = 0
 %assign _m 0
 %rep 8
+%if 1040 * _m = 0
+    C4_S_ADD_U32         S_M0, 33, R_IMM(0)
+%else
     C4_S_ADD_U32_LIT     S_M0, 33, 1040 * _m
+%endif
     C4_S_NOP             0
     GLOBAL_LOAD_LDS_DWORDX4 V_COL, 14, 0
 %assign _m _m + 1

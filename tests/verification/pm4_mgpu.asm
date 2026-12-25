@@ -6,7 +6,8 @@
 section .bss
 storage: resb PTRS_OFFSET+4096
 input:   resq 4
-desc:    resd 16
+alignb 4096
+desc:    resb 4096
 
 section .text
 global _start
@@ -22,6 +23,8 @@ _start:
     syscall
     cmp eax,32
     jne .bad
+    cmp qword [input],2
+    je .cache
     cmp qword [input],0
     jne .room
     mov eax,[input+16]
@@ -69,6 +72,50 @@ _start:
     repe scasd
     jne .bad
     jmp .done
+.cache:
+    mov dword [desc],1025
+    mov dword [desc+0x34],0x84
+    xor r9d,r9d
+    call .enqueue
+    xor edx,edx
+    call .protect
+    xor r9d,r9d
+    call .enqueue               ; a complete hit must not touch the descriptor
+    mov edx,3
+    call .protect
+    ; Poison the source to distinguish the cached static size from a reload.
+    mov dword [desc],65537
+    mov r12,[rbp+GpuCtx.wptr]
+    mov r9d,1
+    call .enqueue
+    mov rdx,[rbp+GpuCtx.wptr]
+    sub rdx,r12
+    cmp rdx,64
+    ja .bad
+    shl edx,2
+    lea rsi,[storage]
+    lea rsi,[rsi+r12*4]
+    jmp .write
+.enqueue:
+    xor edi,edi
+    lea rsi,[desc]
+    xor edx,edx
+    mov ecx,256
+    mov r8d,256
+    sub rsp,8
+    call kfd_mgpu_enqueue
+    add rsp,8
+    test rax,rax
+    jnz .bad
+    ret
+.protect:
+    mov eax,10
+    lea rdi,[desc]
+    mov esi,4096
+    syscall
+    test rax,rax
+    jnz .bad
+    ret
 .room:
     mov r10,[input+8]
     mov [rbp+GpuCtx.wptr],r10

@@ -1,8 +1,10 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 
-#include "dsv41_offload.h"
-#include "dsv41_serve.h"
+// Compile the server shutdown path. The linker discards unused device entry points.
+#define main unused_server_entry
+#include "dsv41_server_main.c"
+#undef main
 #include <assert.h>
 #include <stdlib.h>
 
@@ -81,8 +83,50 @@ static void shutdown_active(void) {
     assert(dsv41_serve_offload_fini(&o) == 0);
 }
 
-int main(void) {
+static int drained(void *ctx) {
+    kick(ctx);
+    return 0;
+}
+
+static void shutdown_unowned(int server_exit) {
+    Dsv41ServeOffload o = {0};
+    Dsv41Serve s = {.ofl = &o};
+    o.kick = kick;
+    o.kick_ctx = &o;
+    o.drain = drained;
+    OflEngine *e = &o.eng;
+    e->copy_done = done;
+    e->ops_cap = e->rs_cap = 2;
+    e->ops = calloc(2, sizeof *e->ops);
+    e->restores = calloc(2, sizeof *e->restores);
+    assert(e->ops && e->restores);
+
+    // No deferred request names this slot, but teardown still has to check it.
+    e->restores[1].state = 1;
+    assert(dsv41_serve_offload_fini(&o) == -1);
+    assert(e->restores && e->ops);
+    e->restores[1].state = 0;
+
+    // A drain result alone cannot retire a pending demotion.
+    completed = 6;
+    drains = polls = 0;
+    e->ops_count = 1;
+    e->ops[0] = (OflOp){.ticket = 7, .kind = 1};
+    if (server_exit) {
+        stop_offload(&s);
+        abort();
+    }
+    assert(dsv41_serve_offload_fini(&o) == -1);
+    assert(e->ops && e->restores && e->ops_count == 1 && polls == 1 && drains == 1);
+    // Withdraw the synthetic record, then exercise the empty shutdown path.
+    e->ops_count = 0;
+    stop_offload(&s);
+    assert(!s.ofl && !e->ops && !e->restores);
+}
+
+int main(int argc, char **argv) {
     shutdown_active();
+    shutdown_unowned(argc > 1);
     static OflRestore slots[OFL_MAX_DEFER];
     static OflOp op = {.ticket = 1};
     static Dsv41ServeOffload owner;

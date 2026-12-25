@@ -1013,6 +1013,7 @@ radix_insert_resume:
     ; [rsp + 0x1C] = new_node_idx (u32)
     ; [rsp + 0x20] = tok_ptr (u64)
     ; [rsp + 0x28] = full page acquired for this refill, or RADIX_NULL
+    ; [rsp + 0x2C] = parent index during SWA reorder
 
     mov     [rsp + 0x00], rcx
     mov     [rsp + 0x08], r8
@@ -1037,18 +1038,26 @@ radix_insert_resume:
     lea     r14d, [r9 - 1]
     shr     r9, 32
     mov     ebx, r9d
-    ; A fork can reorder the SWA list without evicting the cursor. Trimming
-    ; can also drop pages for which the caller still owns a reference.
-    ; Skip the prefix hash walk only when its refills and SWA touches
-    ; would be no-ops. Check before changing either list or any stamp.
+    ; A cursor must name this immutable prefix in the current eviction
+    ; epoch. Validate depth and refills before mutating either LRU. A
+    ; different request may have reordered the SWA list in the meantime.
+    test    ebx, ebx
+    jz      .restart
+    cmp     ebx, [rsp + 0x18]
+    ja      .restart
     mov     ecx, ebx
     mov     r9d, r14d
     mov     edx, [r12 + RadixTree.lru_swa_head]
+    mov     r11d, RADIX_NULL
 .check_prefix:
+    cmp     r9d, [r12 + RadixTree.max_nodes]
+    jae     .restart
     dec     ecx
     mov     eax, r9d
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
+    test    dword [rax + RadixNode.flags], RADIX_NODE_VALID
+    jz      .restart
     cmp     dword [rax + RadixNode.pid_full], RADIX_NULL
     jne     .check_swa
     mov     r10, [rsp + 0x00]
@@ -1060,21 +1069,62 @@ radix_insert_resume:
     cmp     dword [rax + RadixNode.pid_swa], RADIX_NULL
     jne     .check_order
     test    r8, r8
-    jz      .check_parent
+    jz      .check_order
     cmp     dword [r8 + rcx*4], RADIX_NULL
     jne     .restart
-    jmp     .check_parent
 .check_order:
     test    dword [rax + RadixNode.flags], RADIX_NODE_IN_SWA_LRU
     jz      .check_parent
+    ; After the first mismatch, remember the highest linked ancestor.
+    cmp     r11d, RADIX_NULL
+    jne     .displaced
     cmp     edx, r9d
-    jne     .restart
+    je      .ordered
+.displaced:
+    mov     r11d, r9d
+.ordered:
     mov     edx, [rax + RadixNode.lru_swa_next]
 .check_parent:
     mov     r9d, [rax + RadixNode.parent_idx]
     test    ecx, ecx
     jnz     .check_prefix
-    jmp     .resume
+    cmp     r9d, RADIX_NULL
+    jne     .restart
+    cmp     r11d, RADIX_NULL
+    je      .resume
+
+    ; The root walk would push ancestors first, ending with the child
+    ; at the head. Build that same segment from the child up. Other
+    ; entries keep their relative order. No token blocks are rehashed.
+    mov     r15d, r11d
+    mov     esi, r14d
+    mov     ebp, RADIX_NULL
+    mov     rdi, r12
+.reorder:
+    mov     eax, esi
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    mov     ecx, [rax + RadixNode.parent_idx]
+    mov     [rsp + 0x2c], ecx
+    test    dword [rax + RadixNode.flags], RADIX_NODE_IN_SWA_LRU
+    jz      .up
+    cmp     [rax + RadixNode.lru_swa_prev], ebp
+    je      .placed
+    call    radix_swa_lru_unlink
+    mov     edx, ebp
+    cmp     edx, RADIX_NULL
+    jne     .after_child
+    call    radix_swa_lru_push_head
+    jmp     .placed
+.after_child:
+    call    radix_swa_lru_insert_after
+.placed:
+    cmp     esi, r15d
+    je      .resume
+    mov     ebp, esi
+.up:
+    mov     esi, [rsp + 0x2c]
+    jmp     .reorder
 .restart:
     mov     r14d, RADIX_NULL
     xor     ebx, ebx
@@ -1387,6 +1437,7 @@ radix_insert_resume:
     mov     rbp, r15
     shl     rbp, 6
     add     rbp, [r12 + RadixTree.nodes]
+    mov     r9d, r15d
     mov     r15d, [rbp + RadixNode.parent_idx]
     cmp     dword [r8 + rbx*4], RADIX_NULL
     jne     .strip_nx
@@ -1399,6 +1450,12 @@ radix_insert_resume:
     jne     .strip_nx
     cmp     dword [rbp + RadixNode.child_cnt], 1
     jne     .strip_nx
+    ; A stripped page must leave the eviction list, even when
+    ; eager trimming is off. The full-page link stays intact.
+    mov     rdi, r12
+    mov     esi, r9d
+    call    radix_swa_lru_unlink
+    mov     esi, [rbp + RadixNode.pid_swa]
     mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
     and     dword [rbp + RadixNode.flags], ~RADIX_NODE_SWA_LIVE
     mov     rdi, [r12 + RadixTree.swa_pool]

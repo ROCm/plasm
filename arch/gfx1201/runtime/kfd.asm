@@ -1363,8 +1363,8 @@ kfd_enqueue:
 .descriptor:
     test dil,1                  ; odd keys are reserved for program records
     jnz .invalid
-    ; A descriptor is immutable while its program key is cached. Preserve
-    ; validated static LDS across a ring reclaim that resets the SH cache.
+    ; A descriptor is immutable while its program key is cached. Reuse
+    ; the validated static LDS size without reading the descriptor on a hit.
     test rdi,rdi
     jz .invalid
     mov eax,[last_fixed_lds]
