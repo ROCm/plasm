@@ -10,7 +10,7 @@
 ; stores, the owner lane shifts its list up. No LDS, no barrier.
 ; Lanes >= nlists hold (-inf, 0xFFFFFFFF).
 ;
-; Kernarg (32B):
+; Kernarg (48B):
 ;   +0x00: u64 out_val    (f32[rows][out_stride], top-16 at row start)
 ;   +0x08: u64 out_idx    (u32, same layout)
 ;   +0x10: u64 in_val     (f32, row r list s at in_val + (r*in_stride + s*16)*4)

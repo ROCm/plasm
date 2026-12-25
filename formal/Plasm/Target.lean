@@ -49,4 +49,17 @@ def targets : List Target := [
 def Target.supports (t : Target) (q : Queue) (wg : Nat) : Bool :=
   decide (q ∈ t.queues ∧ 0 < t.wave ∧ 0 < wg ∧ wg ≤ t.wgMax ∧ wg % t.wave = 0)
 
+/-- The concrete table has distinct rows and queue kinds, and the largest
+    resource fields fit their encodings. Hardware agreement is separate. -/
+theorem target_bounds :
+    (targets.map Target.name).Nodup ∧ targets.length = 8 ∧
+    (targets.flatMap Target.queues).length = 9 ∧
+    ∀ t ∈ targets, t.queues ≠ [] ∧ t.queues.Nodup ∧
+      (t.wave = 32 ∨ t.wave = 64) ∧ t.wgMax = 1024 ∧
+      0 < t.ldsUnit ∧ t.ldsUnit % 256 = 0 ∧ t.ldsUnit / 256 < 256 ∧
+      t.ldsMax % t.ldsUnit = 0 ∧ t.ldsMax / t.ldsUnit < 512 ∧
+      0 < t.vgprBlock ∧ t.vgprMax ≤ t.engineVgprMax ∧
+      t.engineVgprMax % t.vgprBlock = 0 ∧ t.engineVgprMax / t.vgprBlock ≤ 64 := by
+  decide
+
 end Plasm

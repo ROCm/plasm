@@ -229,8 +229,10 @@ $(BUILD)/dflash2_cpu_bm.bin: drivers/amd_gfx12/dflash2_cpu_bm.c drivers/amd_gfx1
 		-fno-plt -fPIE -fvisibility=hidden -mno-red-zone -fno-jump-tables \
 		-fno-asynchronous-unwind-tables -fno-ident -fno-tree-loop-distribute-patterns \
 		-Wall -Wextra -Werror -c drivers/amd_gfx12/dflash2_cpu_bm.c -o $(BUILD)/dflash2_cpu_bm.o
-	$(LD) -T drivers/amd_gfx12/dflash2_cpu_bm.ld -nostdlib --gc-sections -o $(BUILD)/dflash2_cpu_bm.elf $(BUILD)/dflash2_cpu_bm.o
-	$(OBJCOPY) -O binary $(BUILD)/dflash2_cpu_bm.elf $@
+	$(LD) -z noexecstack --fatal-warnings --warn-rwx-segments -T drivers/amd_gfx12/dflash2_cpu_bm.ld -nostdlib --gc-sections -o $(BUILD)/dflash2_cpu_bm.elf $(BUILD)/dflash2_cpu_bm.o
+	$(OBJCOPY) -O binary --only-section=.data $(BUILD)/dflash2_cpu_bm.elf $@.init
+	$(PYTHON) -c 'from pathlib import Path; import sys; sys.exit(Path(sys.argv[1]).read_bytes() != bytes(8))' $@.init
+	$(OBJCOPY) -O binary --remove-section=.data $(BUILD)/dflash2_cpu_bm.elf $@
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/amd_qwen4_dflash2.inc drivers/amd_gfx12/prompt_lookup.inc $(BUILD)/dflash2_cpu_bm.bin $(DF_ALL_BINS) | $(BUILD)
@@ -272,10 +274,13 @@ efi: $(BUILD)/BOOTX64.EFI
 qwen4-efi: verify-q4-kernels $(BUILD)/BOOTX64_QWEN4.EFI
 
 qwen4-dflash2-efi: verify-df-kernels $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 qwen4-exl3-int8-efi: verify-exl3-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 qwen4-exl3-int8-b16-efi: verify-exl3-b16-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8_B16.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 test-gpuvm:
 	$(PYTHON) tests/test_amd_gpuvm.py

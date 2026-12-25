@@ -36,5 +36,5 @@ verify: $(DF_BINS)
 		printf '%s\n' "$$result" | tail -n 1; \
 	done
 	@python3 $(ROOT)/toolchain/verify/cdna3_check.py --objdump "$(OBJDUMP)" $(DF_BINS)
-	@LLVM_BIN="$(LLVM_BIN)" python3 $(ROOT)/arch/gfx942/tests/qwen4/gemv/reasm_check.py $(DF_BINS)
-	@LLVM_BIN="$(LLVM_BIN)" python3 $(ROOT)/arch/gfx942/tests/qwen4/gemv/dot_haz_check.py $(BUILD)/k_df_gemv_q8_b8.bin $(BUILD)/k_df_lmhead_q4_0_b7.bin
+	@LLVM="$(LLVM_BIN)" OBJDUMP="$(OBJDUMP)" python3 $(ROOT)/arch/gfx942/tests/qwen4/gemv/reasm_check.py $(DF_BINS)
+	@LLVM="$(LLVM_BIN)" OBJDUMP="$(OBJDUMP)" python3 $(ROOT)/arch/gfx942/tests/qwen4/gemv/dot_haz_check.py $(BUILD)/k_df_gemv_q8_b8.bin $(BUILD)/k_df_lmhead_q4_0_b7.bin

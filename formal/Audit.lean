@@ -219,6 +219,17 @@ end Plasm.GpuVm
 
 namespace Plasm
 
+theorem target_bounds_signature :
+    (targets.map Target.name).Nodup ∧ targets.length = 8 ∧
+    (targets.flatMap Target.queues).length = 9 ∧
+    ∀ t ∈ targets, t.queues ≠ [] ∧ t.queues.Nodup ∧
+      (t.wave = 32 ∨ t.wave = 64) ∧ t.wgMax = 1024 ∧
+      0 < t.ldsUnit ∧ t.ldsUnit % 256 = 0 ∧ t.ldsUnit / 256 < 256 ∧
+      t.ldsMax % t.ldsUnit = 0 ∧ t.ldsMax / t.ldsUnit < 512 ∧
+      0 < t.vgprBlock ∧ t.vgprMax ≤ t.engineVgprMax ∧
+      t.engineVgprMax % t.vgprBlock = 0 ∧ t.engineVgprMax / t.vgprBlock ≤ 64 :=
+  target_bounds
+
 theorem preserves_signature {S E R : Type} {step : S → E → S × R} {P : S → Prop}
     (next : ∀ s e, P s → P (step s e).1) (s : S) (init : P s) (es : List E) :
     P (run step s es) :=
@@ -266,6 +277,12 @@ theorem aql_fields_signature {t : Target} {r2 n mul shr wg fixed requested : Nat
 end Plasm.Launch
 
 namespace Plasm.Ring
+
+theorem aql_split_signature {words head first rest : Nat} :
+    aqlSplit words head = some (first, rest) ↔
+    words < 2^32 ∧ head < 2^32 ∧ first = min (min head 4096) (words / 16) ∧
+    words = (first + rest) * 16 :=
+  @aql_split words head first rest
 
 theorem aql_room_signature {cap headroom : Nat} {s : State} (fence : Bool)
     (capacity : 0 < cap) (margin : 0 < headroom) (order : s.read ≤ s.written)
@@ -353,6 +370,19 @@ theorem exact_hit_signature {query cached resident : List Nat} {window : Nat}
     query.take cached.length = cached ∧ cached ≠ [] ∧
     ∀ i, cached.length - window ≤ i → i < cached.length → i / 16 ∈ resident :=
   @exact_hit query cached resident window ok
+
+theorem trim_span_signature {first : Bool} {before now prompt keep window i : Nat}
+    (advance : before < now) (bound : now < 2^32) :
+    let span := trimSpan first before now prompt keep window
+    i + span.1 < now ∧ now ≤ i + span.1 + span.2 ↔
+      (now ≤ prompt ∧ i + keep < now ∧ (first = true ∨ before ≤ i + keep)) ∨
+      (prompt < now ∧ prompt ≤ i ∧ before ≤ i + window ∧ i + window < now) :=
+  @trim_span first before now prompt keep window i advance bound
+
+theorem cursor_fresh_signature {fast : Bool} {tail saved current : Nat} (mono : saved ≤ current) :
+    reuseCursor fast tail (saved % 2^32) current = true ↔
+    fast = true ∧ tail ≠ 0 ∧ saved = current ∧ current < 2^32 :=
+  @cursor_fresh fast tail saved current mono
 
 end Plasm.Batch
 

@@ -13,7 +13,7 @@ CPU-kernel swap of the RFC are not part of this deliverable.
 > **Verification status.** CPU tests exercise the core, concurrent calls,
 > static checks and the two gfx1201 backends against a device model.
 > [Linux results and binary identities](VERIFICATION.md#device-checks) for
-> `c7f37f70` separate R9700 GTT from RX 9070 XT GTT and VRAM. The cache
+> `d763aebd` separate R9700 GTT from RX 9070 XT GTT and VRAM. The cache
 > invalidation omissions below are negative controls in the device model.
 > Those results do not qualify omission tests on a physical device, R9700
 > VRAM replacement or a physical UEFI boot.

@@ -326,7 +326,9 @@ kfd_parse_prop_u32:
     jmp .cmp
 .matched:
     mov rdi,r9
+    sub rsp,8
     call parse_u32
+    add rsp,8
     mov eax,eax
     ret
 .next_line:
@@ -433,7 +435,7 @@ kfd_init:
     push r13
     push r14
     push r15
-    sub rsp,32
+    sub rsp,40
     ; Stack locals:
     ;   [rsp+0]  qword env_len
     ;   [rsp+8]  dword node_end
@@ -881,7 +883,7 @@ kfd_init:
       jmp .ret
 .e12: mov rax,-12
 .ret:
-    add rsp,32
+    add rsp,40
     pop r15
     pop r14
     pop r13
@@ -1013,8 +1015,10 @@ kfd_map_hdp:
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
+    sub rsp,8
     mov r9d,2
     call kfd_enqueue
+    add rsp,8
     jmp kfd_sync
 
 ; Charge wrap and one whole group before touching the ring, as in gfx1201.
@@ -1062,7 +1066,9 @@ kfd_ring_submit:
     cmp dword [batch_err],0
     jne .failed
     mov edx,KFD_RING_RESERVE
+    sub rsp,8
     call kfd_ring_take
+    add rsp,8
     test rax,rax
     jz .out
     push rdi
@@ -1277,6 +1283,7 @@ kfd_enqueue:
 ; Publishes wptr_val (dwords) and rings BAR2 doorbell without waiting.
 ; ----------------------------------------------------------------------------
 kfd_kick:
+    sub rsp,8
     mov r10,[wptr_val]
     sfence
     call kfd_hdp_flush          ; before the GPU can see the new write pointer
@@ -1286,6 +1293,7 @@ kfd_kick:
     mov rax,[doorbell_ptr]
     mov [rax],r10
     sfence
+    add rsp,8
     ret
 
 ; ----------------------------------------------------------------------------

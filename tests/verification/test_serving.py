@@ -17,13 +17,13 @@ SUBMIT = ct.CFUNCTYPE(U64, PTR, U32, U32, U32, PTR)
 DONE = ct.CFUNCTYPE(U64, PTR)
 
 
-def build(folder, offload):
+def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
     objects = [
         assemble(
             folder, path, includes=["serving"], defines=["KV_SWA_WINDOW_DEFAULT=128", "KV_SWA_MAX_PAGES_DEFAULT=8"]
         )
-        for path in [Path(f"serving/{name}.asm") for name in ("paged_kv", "radix_tree", "kv_host_tier", "scheduler")]
-        + [offload]
+        for path in [Path(f"serving/{name}.asm") for name in ("paged_kv", "radix_tree", "kv_host_tier")]
+        + [scheduler, offload]
     ]
     lib = ct.CDLL(str(link(folder, offload.stem, objects)))
     for name, args in {
@@ -478,6 +478,94 @@ class Scheduler(unittest.TestCase):
                 for row, seen in zip(rows, out, strict=True):
                     self.assertEqual(seen[:], row[:got] + [NULL] * (n - got))
 
+    def test_checkpoint_span(self):
+        # Capture the actual arguments across the scheduler / radix boundary
+        # and tail-call both unmodified tree routines. This assembly build
+        # has 16 tokens per page and an eight-page sliding window.
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        folder = Path(scratch.name)
+        probe = folder / "capture.asm"
+        probe.write_text(
+            """%define radix_insert_resume trace_insert
+%define radix_swa_trim_span trace_span
+%include "scheduler.asm"
+%undef radix_insert_resume
+%undef radix_swa_trim_span
+extern radix_insert_resume, radix_swa_trim_span
+section .bss
+global span, cursor
+cursor: resq 1
+span: resd 4
+section .text
+trace_insert:
+    mov [cursor],r9
+    jmp radix_insert_resume
+trace_span:
+    mov [span],edx
+    mov [span+4],ecx
+    mov [span+8],r8d
+    mov [span+12],r9d
+    jmp radix_swa_trim_span
+global append
+append:
+    push rbp
+    mov rbp,r9
+    call sched_radix_append
+    pop rbp
+    ret
+"""
+        )
+        lib = build(folder, ROOT / "serving/kv_offload.asm", scheduler=probe)
+        lib.append.argtypes = [PTR, PTR, U32, PTR, PTR, PTR]
+        U32.in_dll(lib, "sched_swa_trim_keep").value = 8
+        U32.in_dll(lib, "sched_swa_ckpt").value = 16
+        span = (U32 * 4).in_dll(lib, "span")
+        cursor = U64.in_dll(lib, "cursor")
+        cases = []
+        for fast in (0, 1):
+            U32.in_dll(lib, "sched_fast_radix").value = fast
+            pools, arenas, rows = self.pool_pair(40, 40)
+            tree, memory = (U32 * 32)(), BUFFER(40 * 132 + 128 * 16)
+            tokens = (U32 * 640)(*range(640))
+            self.assertEqual(lib.radix_init(tree, 40, 128, memory, *pools), 0)
+            self.assertEqual(lib.radix_insert(tree, tokens, 23 * 16, *rows), 22)
+            req = (U32 * 32)()
+            req[4], req[28] = 26 * 16, 23
+            # On the first append, trim back to the root even on a
+            # cache hit. Pages 8..15 belong to the checkpoint window.
+            for pages, expected, expired in (
+                (24, [8, NULL, 15, 16], set(range(8))),
+                (25, [8, 1, 16, 16], {16}),
+                (26, [8, 1, 17, 16], {17}),
+                (35, [8, 1, 26, 0], {26}),
+                (38, [8, 3, 29, 0], {27, 28, 29}),
+            ):
+                with self.subTest(fast=fast, pages=pages):
+                    # Cross 2^32 without changing the low 32 bits.
+                    if pages == 26:
+                        tree[29] = 1
+                    previous, tail, low = req[28], req[30], req[31]
+                    req[6] = pages * 16
+                    span[:] = [0] * 4
+                    self.assertEqual(lib.append(tree, tokens, req[6], *rows, req), pages - 1)
+                    self.assertEqual(cursor.value, (previous << 32) | previous if fast and pages == 25 else 0)
+                    self.assertEqual(span[:], expected)
+                    epoch = U64.from_buffer(tree, 0x70).value
+                    cases.append((fields("reuse-cursor", fast, tail, low, epoch), "ok" if cursor.value else "refused"))
+                    cases.append((fields("trim-span", int(not tail), previous, pages, 26, 8, 8), fields(*span[:2])))
+                    self.assertEqual(req[30], pages)
+                    req[28] = pages
+                    # Each walk refills older pages from the request's
+                    # private references. Only newly expired pages leave.
+                    for i in range(pages):
+                        pid = U32.from_buffer(memory, 64 * i + 16).value
+                        self.assertEqual(pid, NULL if i in expired else i, i)
+                        refs = ct.c_uint16.from_buffer(arenas[1], 160 + i * 2).value
+                        self.assertEqual(refs, 1 if i in expired else 2, i)
+
+        compare(PLASM, cases)
+
     def test_cursor_eviction(self):
         lib = self.lib
         tokens = (U32 * 32)(*range(32))
@@ -531,16 +619,49 @@ class Scheduler(unittest.TestCase):
         pools, arenas, rows = self.pool_pair(8, 6)
         tree, memory = (U32 * 32)(), BUFFER(8 * 132 + 16 * 16)
         self.assertEqual(lib.radix_init(tree, 8, 16, memory, *pools), 0)
+        # After eight nodes and sixteen hash slots, the first token block
+        # has the address of a fictitious node 12. Give its bytes the
+        # shape of a valid node with a null parent.
+        tokens[2], tokens[14] = NULL, 1
         missing = (U32 * 2)(NULL, rows[0][1])
         self.assertEqual(lib.radix_insert(tree, tokens, 32, missing, rows[1]), 1)
         refs = (ct.c_uint16 * 8).from_buffer(arenas[0], 32)
         self.assertEqual(refs[:2], [1, 2])
         self.assertEqual(lib.radix_insert_resume(tree, tokens, 32, *rows, (2 << 32) | 2), 1)
         self.assertEqual(refs[:2], [2, 2])
+        block = (U32 * 16).from_buffer(memory, 12 * 64)
+        self.assertEqual(block[:], tokens[:16])
+        self.assertEqual(lib.radix_insert_resume(tree, tokens, 16, None, None, (1 << 32) | 13), 0)
+        self.assertEqual(block[:], tokens[:16])
+
         # Malformed depths and node indices must fall back to the root.
         for pages, key in ((5, 2), (1, 2), (0, 2), (9, 2), (2, 0xFFFFFFFF)):
             self.assertEqual(lib.radix_insert_resume(tree, tokens, 96, *rows, (pages << 32) | key), 5)
             self.assertEqual(refs[:6], [2] * 6)
+
+        # This cursor has the right ancestor chain, but for a longer
+        # request. The shorter call may only return its own last node.
+        self.assertEqual(lib.radix_insert_resume(tree, tokens, 32, *rows, (6 << 32) | 6), 1)
+        self.assertEqual(refs[:6], [2] * 6)
+
+        # A free slot is in bounds and has a null parent. With no page
+        # arrays, neither refill check can mask a missing validity check.
+        self.assertEqual(lib.radix_insert_resume(tree, tokens, 16, None, None, (1 << 32) | 8), 0)
+        self.assertEqual(tree[16], 6)
+        self.assertEqual(refs[:6], [2] * 6)
+
+    def test_cursor_zero_depth(self):
+        lib = self.lib
+        tokens = (U32 * 16)(*range(16))
+        pools, arenas, rows = self.pool_pair(4, 1)
+        tree, memory = (U32 * 32)(), BUFFER(4 * 132 + 8 * 16)
+        self.assertEqual(lib.radix_init(tree, 4, 8, memory, *pools), 0)
+        self.assertEqual(lib.radix_insert(tree, tokens, 16, None, None), 0)
+        # Depth zero with a non-null node must restart before subtracting
+        # one to index the page arrays. The root walk refills both pages.
+        self.assertEqual(lib.radix_insert_resume(tree, tokens, 16, *rows, 1), 0)
+        for arena in arenas:
+            self.assertEqual(ct.c_uint16.from_buffer(arena, 16).value, 2)
 
     def test_new_node_failure(self):
         tokens = (U32 * 32)(*range(32))

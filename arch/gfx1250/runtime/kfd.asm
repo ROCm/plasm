@@ -758,8 +758,10 @@ kfd_alloc:
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
+    sub rsp,8
     mov r9d,2
     call kfd_enqueue
+    add rsp,8
     jmp kfd_sync
 
 ; Charge wrap and one whole group before touching the ring, as in gfx1201.
@@ -807,7 +809,9 @@ kfd_ring_submit:
     cmp dword [batch_err],0
     jne .failed
     mov edx,KFD_RING_RESERVE
+    sub rsp,8
     call kfd_ring_take
+    add rsp,8
     test rax,rax
     jz .out
     push rdi
@@ -1039,6 +1043,7 @@ kfd_kick:
 kfd_sync:
     push rbx
     push r12
+    sub rsp,8
 
     ; Never issue a second fence over an unresolved timeout.
     cmp dword [ring_stalled],0
@@ -1124,6 +1129,7 @@ kfd_sync:
     mov dword [batch_err],0
     neg rax
 .ret:
+    add rsp,8
     pop r12
     pop rbx
     ret

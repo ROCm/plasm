@@ -63,6 +63,15 @@ m3_f_one:       dd 1.0
 
 ; Pad .text to 4096-byte boundary so .bss (vfollows=.text align=4096) is contiguous
 align 4096, db 0
+%ifdef HAVE_CPU_DRAFTER
+; Keep the linker's RIP-relative displacement to g_st. The flat code and
+; constants end at the boundary where the loader supplies a zeroed pointer.
+df_cpu_bm_blob:
+    incbin "build/dflash2_cpu_bm.bin"
+%if ($ - df_cpu_bm_blob) == 0 || (($ - df_cpu_bm_blob) % 4096) != 0
+%error "invalid CPU drafter image size"
+%endif
+%endif
 _file_end:
 
 ; ============================================================================
@@ -71,6 +80,10 @@ _file_end:
 ; ============================================================================
 absolute _file_end
 _bss_start:
+%ifdef HAVE_CPU_DRAFTER
+df_cpu_bm_state:    resq 1
+alignb 64
+%endif
 
 ; UEFI handles & boot services state
 image_handle:       resq 1

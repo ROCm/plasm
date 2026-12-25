@@ -92,3 +92,41 @@ jobs:
             tail -100 "$RUNNER_TEMP/strict.log"
             exit 1
           }
+
+  cpu-tests:
+    runs-on: ubuntu-24.04
+    # ROCm 7.2 supplies the matching llvm-mc, llvm-objdump, llvm-objcopy and llc.
+    container: rocm/dev-ubuntu-24.04@sha256:749f9ee120c739682cc2e1553e62632c2676f98bc49e4d8133f380e0af682bcc
+    timeout-minutes: 30
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LLVM: /opt/rocm-7.2.0/lib/llvm/bin
+      OPENBLAS_NUM_THREADS: "1"
+      JOBS: "2"
+    steps:
+      - name: Install CPU test dependencies from Ubuntu
+        shell: bash
+        run: |
+          sources=(-o Dir::Etc::SourceList=sources.list.d/ubuntu.sources -o Dir::Etc::SourceParts=-)
+          apt-get "${sources[@]}" update
+          apt-get "${sources[@]}" install -y --no-install-recommends autoconf automake binutils ca-certificates curl gcc git libc6-dev make perl python3 python3-jinja2 python3-numpy
+      - name: Build NASM 3.01 for the hosted assembly fixtures
+        env:
+          SOURCE: ${{ github.server_url }}/netwide-assembler/nasm/archive
+          REV: e9fac2faa62647bb50f1a61c26212c63c87090ae
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 "$SOURCE/$REV.tar.gz" -o nasm.tar.gz
+          echo '80eb697056c6aa843abec9edcaa180245ed3c566cf0929499f175b0904277f7d  nasm.tar.gz' | sha256sum -c -
+          tar -xzf nasm.tar.gz --no-same-owner
+          cd "nasm-$REV"
+          ./autogen.sh
+          ./configure
+          make -j2 nasm
+          ./nasm -v
+          install -m 0755 nasm /usr/local/bin/nasm
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run CPU tests including both device models
+        run: make test-cpu

@@ -23,6 +23,8 @@ _start:
     syscall
     cmp eax,32
     jne .bad
+    cmp qword [input],3
+    je .null
     cmp qword [input],2
     je .cache
     cmp qword [input],0
@@ -32,6 +34,11 @@ _start:
     mov dword [desc+0x34],0x84
     xor edi,edi
     lea rsi,[desc]
+    jmp .submit
+.null:
+    xor edi,edi
+    xor esi,esi
+.submit:
     mov edx,0x1234
     mov ecx,[input+8]
     mov r8d,[input+12]

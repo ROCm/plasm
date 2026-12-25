@@ -265,11 +265,20 @@ private def query : Args → Parse String
     let i ← number index
     if k = 0 || i ≥ n then return "refused"
     return toString (i / ceilDiv n k)
+  | ["trim-span", first, before, now, prompt, keep, window] => do
+    let span := Batch.trimSpan (← bit first) (← number before) (← number now)
+      (← number prompt) (← number keep) (← number window)
+    return fields [span.1, span.2]
+  | ["reuse-cursor", fast, tail, low, current] => do
+    return verdict (Batch.reuseCursor (← bit fast) (← number tail) (← number low) (← number current))
   | ["commit", old, proposed, accepted] => do
     let some out := Batch.commit (← number old) (← number proposed) (← number accepted) | return "refused"
     return fields [out.length, out.pages]
   | ["faster", candidate, incumbent] => do
     return verdict (Factory.faster (← number candidate) (← number incumbent))
+  | ["aql-split", words, head] => do
+    let some (first, rest) := Ring.aqlSplit (← number words) (← number head) | return "refused"
+    return fields [first, rest]
   | ["aql-room", capacity, headroom, written, read] => do
     let s : Ring.State := {written := ← number written, read := ← number read}
     return verdict (Ring.place (.aql (← number headroom)) (← number capacity) s 1 false).isSome

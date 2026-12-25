@@ -499,6 +499,7 @@ kfd_mgpu_init:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     cmp edi,1
     jl .bad_n
@@ -966,6 +967,7 @@ kfd_mgpu_init:
       jmp .ret
 .e11: mov rax,-11
 .ret:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -1502,6 +1504,7 @@ kfd_mgpu_enqueue:
     mov r11d,AQL_HDR_DISP_AGENT
 
 .enq_common:
+    sub rsp,8
     mov eax,edi
     shl eax,8
     lea rbp,[g_gpus]
@@ -1637,6 +1640,7 @@ kfd_mgpu_enqueue:
     jne .stamp_hook
 
 .enq_done:
+    add rsp,8
     pop rbp
     pop rbx
     ret
@@ -1775,13 +1779,15 @@ kfd_mgpu_enqueue_ib:
     push rbp
     push r12
 
-    cmp edi,[g_n_gpus]
-    jae .done
-    test rsi,rsi
-    jz .done
-    shr edx,4                   ; ib_dw_count / 16 = n_pkts
     test edx,edx
     jz .done
+    cmp edi,[g_n_gpus]
+    jae .invalid
+    test rsi,rsi
+    jz .invalid
+    test edx,15                 ; even one trailing dword invalidates the whole replay
+    jnz .invalid
+    shr edx,4                   ; ib_dw_count / 16 = n_pkts
 
     mov eax,edi
     shl eax,8
@@ -1790,7 +1796,7 @@ kfd_mgpu_enqueue_ib:
 
     mov r10,[rbp + GpuCtx.wptr_val]
     mov r11,[rbp + GpuCtx.va_ring]
-    mov r12d,edx                ; n_pkts
+    mov r12,r10                 ; account only for packets that reach the ring
     cmp dword [g_prof_on],0
     jne .prof_copy
 
@@ -1836,7 +1842,8 @@ kfd_mgpu_enqueue_ib:
 
 .copy_done:
     mov [rbp + GpuCtx.wptr_val],r10
-    add [rbp + GpuCtx.queued_disps],r12d
+    sub r10,r12
+    add [rbp + GpuCtx.queued_disps],r10d
 
 .done:
     pop r12
@@ -1844,15 +1851,20 @@ kfd_mgpu_enqueue_ib:
     pop rbx
     ret
 
+.invalid:
+    mov dword [g_mgpu_fatal],1
+    jmp .done
+
 .prof_copy:
     ; Profiled replay: same copy, but each packet gets a fresh completion signal
     ; (+0x38) and reserved2 (+0x30, the tag parked at record time) is cleared.
-    PROF_HOST prof_host_begin, kp_n_ib_copy
+    PROF_HOST prof_host_begin, kp_n_ib_copy, aligned
     push rcx
     push r8
     push r9
     push r13
     push r14
+    sub rsp,8
     mov r13,rsi
     mov r14d,edx
 .prof_copy_lp:
@@ -1895,12 +1907,13 @@ kfd_mgpu_enqueue_ib:
     dec r14d
     jnz .prof_copy_lp
 .prof_copy_end:
+    add rsp,8
     pop r14
     pop r13
     pop r9
     pop r8
     pop rcx
-    PROF_HOST prof_host_end, kp_n_ib_copy
+    PROF_HOST prof_host_end, kp_n_ib_copy, aligned
     jmp .copy_done
 
 ; ----------------------------------------------------------------------------
@@ -1918,12 +1931,42 @@ kfd_mgpu_enqueue_ib_all_split:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov r12,rdi                 ; ib_va_arr (qword[n_gpus])
     mov r13,rsi                 ; ib_dw_arr (dword[n_gpus])
     mov r14d,edx                ; n_gpus
     mov r15d,ecx                ; head_pkts
 
+    ; The caller keeps both arrays and all recordings immutable throughout
+    ; replay. Check every member before copying a prefix or ringing a bell.
+    test edx,edx
+    jz .split_done
+    cmp edx,[g_n_gpus]
+    ja .invalid
+    test rdi,rdi
+    jz .invalid
+    test rsi,rsi
+    jz .invalid
+    cmp dword [g_mgpu_fatal],0
+    jne .split_done
+    xor ebx,ebx
+    xor ecx,ecx
+.validate:
+    mov eax,[r13 + rbx*4]
+    test eax,eax
+    jz .next
+    test eax,15
+    jnz .invalid
+    cmp qword [r12 + rbx*8],0
+    je .invalid
+    inc ecx
+.next:
+    inc ebx
+    cmp ebx,r14d
+    jb .validate
+    test ecx,ecx
+    jz .split_done
     test r15d,r15d
     jnz .split_path
 
@@ -1936,6 +1979,8 @@ kfd_mgpu_enqueue_ib_all_split:
     mov rsi,[r12 + rbx*8]
     mov edx,[r13 + rbx*4]
     call kfd_mgpu_enqueue_ib
+    cmp dword [g_mgpu_fatal],0
+    jne .split_done
     inc ebx
     jmp .single_lp
 
@@ -1960,6 +2005,8 @@ kfd_mgpu_enqueue_ib_all_split:
     mov edi,ebx
     mov rsi,[r12 + rbx*8]
     call kfd_mgpu_enqueue_ib
+    cmp dword [g_mgpu_fatal],0
+    jne .split_done
     inc ebx
     jmp .p1_lp
 
@@ -1980,11 +2027,16 @@ kfd_mgpu_enqueue_ib_all_split:
     add rsi,rax
     mov edi,ebx
     call kfd_mgpu_enqueue_ib
+    cmp dword [g_mgpu_fatal],0
+    jne .split_done
 .p2_next:
     inc ebx
     jmp .p2_lp
 
+.invalid:
+    mov dword [g_mgpu_fatal],1
 .split_done:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -2286,7 +2338,9 @@ kfd_mgpu_select_queue:
     mov eax,edi
     cmp [g_cur_q + rax*4],esi
     je .same
+    sub rsp,8
     call m_q_swap
+    add rsp,8
 .same:
     pop rax
     pop rcx
@@ -2365,6 +2419,7 @@ m_barrier_pkt:
     push rbx
     push rbp
     push r10
+    sub rsp,8
     push rax
     mov eax,edi
     shl eax,8
@@ -2394,6 +2449,7 @@ m_barrier_pkt:
     clc
 .ret:
     pop rax                             ; (flags kept)
+    add rsp,8
     pop r10
     pop rbp
     pop rbx
@@ -2408,7 +2464,9 @@ kfd_mgpu_signal:
     mov qword [rsi + AMD_SIG_VALUE],1
     mov rdx,rsi
     xor esi,esi
+    sub rsp,8
     call m_barrier_pkt
+    add rsp,8
     pop rsi
     pop rdx
     ret
@@ -2424,7 +2482,9 @@ kfd_mgpu_signal_nobar:
     mov rdx,rsi
     xor esi,esi
     mov eax,AQL_HDR_BARRIER_AND_NOBAR
+    sub rsp,8
     call m_barrier_pkt.hdr
+    add rsp,8
     pop rsi
     pop rdx
     ret
@@ -2439,6 +2499,7 @@ kfd_mgpu_wait_sig:
     ret
 
 kfd_mgpu_kick_all:
+    sub rsp,8
     lea r8,[g_gpus]
     call m_kick_arr
     cmp dword [g_q2_on],0
@@ -2446,6 +2507,7 @@ kfd_mgpu_kick_all:
     lea r8,[m_q2_ctx]
     call m_kick_arr
 .k1:
+    add rsp,8
     ret
 
 ; m_kick_arr(r8 = GpuCtx array): publish wptrs and ring doorbells of g_n_gpus queues
@@ -2491,7 +2553,7 @@ m_kick_arr:
 
 .done:
     sfence
-    PROF_HOST prof_host_mark, kp_n_kick
+    PROF_HOST prof_host_mark, kp_n_kick, aligned
 .done_nofence:
     pop r8
     ret
@@ -2516,6 +2578,7 @@ m_kick_arr:
 kfd_mgpu_stamp_init:
     push rbx
     push r12
+    sub rsp,8
     cmp qword [g_stamp_vals],0
     jne .ok
     mov rdi,MGPU_MAX_GPUS * MGPU_STAMP_MAX * 8
@@ -2545,11 +2608,13 @@ kfd_mgpu_stamp_init:
     sfence
 .ok:
     xor eax,eax
+    add rsp,8
     pop r12
     pop rbx
     ret
 .fail:
     mov eax,-1
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -2624,6 +2689,7 @@ mgpu_stamp_emit:
     push r10
     push r11
     push r12
+    sub rsp,8
     mov eax,edi
     lea rdx,[g_stamp_n]
     mov r9d,[rdx + rax*4]               ; k = slot in this GPU's array
@@ -2684,6 +2750,7 @@ mgpu_stamp_emit:
     lea rdx,[g_stamp_drops]
     inc dword [rdx + rax*4]
 .out:
+    add rsp,8
     pop r12
     pop r11
     pop r10
@@ -2928,7 +2995,7 @@ kfd_mgpu_sync_all:
 
 .kick:
     call kfd_mgpu_kick_all
-    PROF_HOST prof_host_begin, kp_n_wait
+    PROF_HOST prof_host_begin, kp_n_wait, aligned
 
     ; Wait for all GPUs to decrement amd_signal_t.value from 1 -> 0, at most
     ; MGPU_SYNC_TIMEOUT_NS of wall-clock time (a fixed pause count varied 5-20 s with CPU)
@@ -3007,7 +3074,7 @@ kfd_mgpu_sync_all:
     ret
 
 .prof_sync:
-    PROF_HOST prof_host_end, kp_n_wait
+    PROF_HOST prof_host_end, kp_n_wait, aligned
     call prof_sync_point        ; every queue drained: harvest when rings are filling up
     jmp .ok_ret
 
@@ -3015,7 +3082,9 @@ kfd_mgpu_sync_all:
 ; kfd_mgpu_fini -> destroys all queues and closes fds
 ; ----------------------------------------------------------------------------
 kfd_mgpu_fini:
+    sub rsp,8
     call prof_fini              ; no-op unless profiling is on
+    add rsp,8
     push rbx
     push r12
     xor r12d,r12d
@@ -3058,6 +3127,7 @@ kfd_mgpu_fini:
 kp_setup:
     push rbx
     push r12
+    sub rsp,8
     lea rsi,[kp_env_sig]
     call prof_getenv
     test rax,rax
@@ -3093,6 +3163,7 @@ kp_setup_gtt:
     mov [rdi + ProfBackend.n_queues],eax
     call prof_backend_attach
 .out:
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -3137,6 +3208,7 @@ kp_setup_vram:
     mov [rdi + ProfBackend.n_queues],eax
     call prof_backend_attach
 .out:
+    add rsp,8
     pop r12
     pop rbx
     ret

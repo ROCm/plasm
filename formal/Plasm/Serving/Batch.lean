@@ -42,6 +42,43 @@ theorem exact_hit {query cached resident : List Nat} {window : Nat}
   have need : i / 16 < ceilDiv cached.length 16 := by unfold ceilDiv; omega
   exact (ok.2 _ need).resolve_left (by omega)
 
+/-- Strict checkpoint trimming on a successful append. Arguments count
+    complete pages. Skip recent pages and visit up to the returned count
+    towards the root. Pinning and checkpoint exceptions can retain a visited
+    page. A zero count means no visit. -/
+def trimSpan (first : Bool) (before now prompt keep window : Nat) : Nat × Nat :=
+  if now ≤ prompt then
+    (keep, if now ≤ keep then 0 else if first then 2^32 - 1 else now - before)
+  else
+    (window, now - window - max prompt (before - window))
+
+theorem trim_span {first : Bool} {before now prompt keep window i : Nat}
+    (advance : before < now) (bound : now < 2^32) :
+    let span := trimSpan first before now prompt keep window
+    i + span.1 < now ∧ now ≤ i + span.1 + span.2 ↔
+      (now ≤ prompt ∧ i + keep < now ∧ (first = true ∨ before ≤ i + keep)) ∨
+      (prompt < now ∧ prompt ≤ i ∧ before ≤ i + window ∧ i + window < now) := by
+  dsimp only [trimSpan]
+  split
+  · split
+    · simp only
+      omega
+    · cases first <;> simp <;> omega
+  · simp only
+    omega
+
+/-- Reuse requires the low word stored at the previous append to match
+    the full eviction counter. The owner still supplies the right tree,
+    stable tokens and a counter which has not wrapped. -/
+def reuseCursor (fast : Bool) (tail low current : Nat) : Bool :=
+  fast && decide (tail ≠ 0 ∧ low = current)
+
+theorem cursor_fresh {fast : Bool} {tail saved current : Nat} (mono : saved ≤ current) :
+    reuseCursor fast tail (saved % 2^32) current = true ↔
+    fast = true ∧ tail ≠ 0 ∧ saved = current ∧ current < 2^32 := by
+  cases fast <;> simp [reuseCursor]
+  omega
+
 example : commit 15 4 1 = some ⟨16, 1⟩ ∧ commit 15 4 2 = some ⟨17, 2⟩ := by decide
 
 end Plasm.Batch

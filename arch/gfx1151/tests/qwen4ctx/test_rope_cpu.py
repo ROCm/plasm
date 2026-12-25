@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 """test_rope_cpu.py - CPU-side tests for k_qsa_qk_rope / k_qsa_iprep (no GPU; stdlib only).
 
 1. qsa_rope_tab.inc holds exactly the frequencies of qsa_common.FREQ (gen_rope_tab.py output).
@@ -236,7 +238,11 @@ def run_check(path, plant=False):
 
 
 def test_checker():
-    tmp = tempfile.mkdtemp(prefix="qsa_rope_")
+    with tempfile.TemporaryDirectory(prefix="qsa_rope_") as tmp:
+        check_cases(tmp)
+
+
+def check_cases(tmp):
     cases = [(0, 1), (1, 4), (2, 6), (3, 8), (2045, 8), (16381, 4), (131069, 6), (1048570, 8)]
     for p0, nrows in cases:
         path = os.path.join(tmp, f"c{p0}_{nrows}.bin")

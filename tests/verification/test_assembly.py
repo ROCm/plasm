@@ -168,6 +168,8 @@ probe:
             self.assertEqual(populate(2**47, 1, 0x83), 1)
             self.assertEqual(lib.probe(start, huge, 0x83, hi + 4096, lo + 1, hi), 1)
             self.assertEqual(lib.probe(start, huge, 0x83, hi + 4096, lo, hi - 1), 1)
+            for limit in (lo, lo - 4096):
+                self.assertEqual(lib.probe(start, huge, 0x83, hi + 4096, lo, limit), 1)
             for room in (0, 1, 2):
                 reset()
                 nxt.value = root + (512 - room) * 4096
@@ -400,6 +402,89 @@ map_error: resd 1
         if mode == "SIGNAL" or (mode and mode.startswith("FINI=")):
             return raw
         return raw[:64], AqlState(*struct.unpack("<6QIi", raw[64:]))
+
+    def recorded_aql(self, first, second, devices, head, read, extra):
+        obj = assemble(
+            self.folder,
+            Path("tests/verification/aql_replay.asm"),
+            includes=["arch/gfx1250/runtime", "tools/prof"],
+            defines=[
+                f"FIRST={first}",
+                f"SECOND={second}",
+                f"DEVICES={devices}",
+                f"HEAD={head}",
+                f"READ={read}",
+                *extra,
+            ],
+        )
+        raw = subprocess.check_output([self.link_probe(obj)], cwd=self.folder, timeout=5)
+        state = struct.unpack("<6QIIIi", raw[256:])
+        return raw, state
+
+    def test_aql_split(self):
+        cases = []
+        for count, head in (
+            (0, 1),
+            (1, 0),
+            (16, 2),
+            (31, 1),
+            (32, 0),
+            (32, 1),
+            (32, 2),
+            (4097 * 16, 4096),
+            (4097 * 16, 4097),
+            (4097 * 16, 0xFFFFFFFF),
+        ):
+            long = count > 32
+            raw, state = self.recorded_aql(count, 0, 1, head, 4096, ("LONG",) if long else ())
+            published, written = state[0], state[4]
+            early = max(published - 4096, 0)
+            if long:
+                self.assertEqual(raw[:128], b"\x77" * 64 + bytes(range(64, 128)))
+                self.assertEqual((state[2], state[6], state[-2]), (8191, 4097, 0))
+            observed = "refused" if state[-2] else fields(early, written - 4096 - early)
+            cases.append((fields("aql-split", count, head), observed))
+        compare(PLASM, cases)
+
+    def test_aql_replay(self):
+        def replay(first, second=0, *, devices=2, head=0, read=18, extra=(), refused=False):
+            with self.subTest(first=first, second=second, devices=devices, head=head, read=read, extra=extra):
+                raw, state = self.recorded_aql(first, second, devices, head, read, extra)
+                self.assertEqual(state[-2:], (1, -1) if refused else (0, 0))
+                for i, count in enumerate((first, second)):
+                    copied = 0 if refused else count // 16
+                    if "STALL" in extra:
+                        copied = 1 if i == 0 else 0
+                    expected = bytearray(range(64 * copied))
+                    if "PROFILE" in extra:
+                        # No signal slots configured. Both tag and completion must be cleared.
+                        for j in range(copied):
+                            expected[64 * j + 48 : 64 * j + 64] = bytes(16)
+                    expected = expected.ljust(128, b"\xcc")
+                    self.assertEqual(raw[i * 128 : i * 128 + 128], expected)
+                    self.assertEqual((state[4 + i], state[6 + i]), (4096 + copied, copied))
+                    publish = 4096 + min(copied, head) if head and not refused and (first or second) else 4095
+                    if "STALL" in extra:
+                        publish = 4096 + copied
+                    self.assertEqual((state[i], state[2 + i]), (publish, publish - 1))
+
+        for first in (0, 16, 32, 1, 15, 17, 31):
+            invalid = first % 16 != 0
+            replay(first, extra=("DIRECT=0",), refused=invalid)
+            replay(first, head=1, refused=invalid)
+        for head in (0, 1, 2, 0xFFFFFFFF):
+            replay(32, 16, head=head)
+            replay(16, 17, head=head, refused=True)
+            replay(16, 16, head=head, extra=("NULL_BUFFER=1",), refused=True)
+        replay(0, 16, head=1, extra=("NULL_BUFFER=0",))
+        replay(16, devices=3, refused=True)
+        replay(16, head=1, read=4097, refused=True)
+        replay(17, extra=("DIRECT=0", "PROFILE"), refused=True)
+        replay(32, extra=("DIRECT=0", "PROFILE"))
+        for options in (("DIRECT=0", "STALL"), ("DIRECT=0", "PROFILE", "STALL")):
+            replay(32, extra=options, read=17, refused=True)
+        for fault in (("DIRECT=2",), ("DIRECT=0", "NULL_BUFFER=0"), ("NULL_ARRAY=rdi",), ("NULL_ARRAY=rsi",)):
+            replay(16, extra=fault, refused=True)
 
     def test_aql_headroom(self):
         cases = []
@@ -689,18 +774,25 @@ map_error: resd 1
                         self.assertEqual(struct.unpack("<Q120xQ", shared.read(136)), (fence_end, fence_end))
 
     def test_pm4_cache(self):
+        cases = []
         for target in kbundle.TARGETS.values():
             if kbundle.PM4 not in target.queue_kinds():
                 continue
             with self.subTest(gpu=target.name):
-                flags = ["KFD_RING_SIZE=4096", f"PROBE_HIT={target.lds_max}"]
+                # The one-byte request on a hit must not hide a missing
+                # static minimum, even when the target granule changes.
+                fixed = target.lds_unit + 1
+                flags = ["KFD_RING_SIZE=4096", f"PROBE_HIT={target.lds_max}", f"PROBE_STATIC={fixed}"]
                 if target.name == "gfx1201":
                     flags.append("PROBE_PGM")
                 obj = assemble(self.folder, PM4, includes=[f"arch/{target.name}/runtime"], defines=flags)
                 raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
                 words = struct.unpack(f"<{len(raw) // 4}I", raw)
                 [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
-                self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 0, 1025))
+                self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 0, fixed))
+                self.assertEqual((r2 >> 15) & 511, 2)
+                cases.append((fields("lds", target.name, "pm4", 0, fixed), str(r2)))
+        compare(PLASM, cases)
 
     def test_pm4_invalid_key(self):
         for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201", "gfx1250"):
@@ -724,6 +816,8 @@ map_error: resd 1
         core = assemble(self.folder, runtime / "kfd.asm", includes=[runtime])
         obj = assemble(self.folder, Path("tests/verification/pm4_mgpu.asm"), includes=[runtime])
         exe = self.link_probe(obj, core)
+        null = struct.pack("<QIIIIQ", 3, 256, 256, 0, 0, 0)
+        self.assertEqual(subprocess.check_output([exe], input=null, timeout=5), b"")
         raw = subprocess.check_output([exe], input=struct.pack("<4Q", 2, 0, 0, 0), timeout=5)
         words = struct.unpack(f"<{len(raw) // 4}I", raw)
         [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
@@ -1048,3 +1142,19 @@ section .text
                     cases.append((f"copy-args {args}", str(int.from_bytes(block, "little"))))
                 cases.append((f"direct-copy gfx1201 {args}", fields(threads, groups, 4 * words)))
             compare(PLASM, cases)
+
+    def test_unused_operands(self):
+        # Model a decoder that accepts both forms without a warning.
+        from unittest.mock import patch
+
+        amd = kbundle.amdgpu
+        for filler in (0, 1 << 18, 0x02000000):
+            word = 0x1010A | filler
+            code = struct.pack("<II", 0xD7600020, word)
+            listing = f"v_readlane_b32 s32, v10, 0 // 000000000000: D7600020 {word:08X}\n"
+            with self.subTest(filler=filler), patch.object(amd, "disassemble", return_value=listing):
+                _, _, bad, waived = amd.decode_checked(code, "unused", "gfx1250", strict=True)
+                self.assertEqual(waived, [])
+                self.assertEqual(len(bad), int(bool(filler)))
+                if filler:
+                    self.assertIn("nonzero unused operand", bad[0][1])

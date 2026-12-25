@@ -433,7 +433,9 @@ kfd_parse_prop_u32:
     jmp .cmp
 .matched:
     mov rdi,r9
+    sub rsp,8
     call parse_u32
+    add rsp,8
     mov eax,eax
     ret
 .next_line:
@@ -670,7 +672,7 @@ kfd_init:
     push r13
     push r14
     push r15
-    sub rsp,48
+    sub rsp,56
     ; Stack locals:
     ;   [rsp+0]  qword env_len
     ;   [rsp+8]  dword node_end
@@ -1063,9 +1065,7 @@ kfd_init:
     mov [kprof_fd],eax
     mov rdi,(KPROF_MAX + 1) * 8
     mov rsi,KFD_ALLOC_GTT_COHERENT
-    sub rsp,8                   ; kfd_alloc is an entry point: 16-byte aligned stack at the call
     call kfd_alloc
-    add rsp,8
     mov [kprof_ts],rax
     test rax,rax
     jnz .kprof_off
@@ -1101,7 +1101,7 @@ kfd_init:
       jmp .ret
 .e12: mov rax,-12
 .ret:
-    add rsp,48
+    add rsp,56
     pop r15
     pop r14
     pop r13

@@ -245,21 +245,21 @@ runtime_init_cpu_and_paging:
     ; Require four-level paging and room for the complete identity image.
     mov rax,cr4
     test eax,1 << 12                 ; LA57
-    jnz acpi_shutdown
+    jnz rt_refuse_paging
     mov rdx,0x1000000000
     lea rax,[_bss_end]
     cmp rax,rdx
-    ja acpi_shutdown
+    ja rt_refuse_paging
     cmp rsp,rdx
-    jae acpi_shutdown
+    jae rt_refuse_paging
     mov eax,0x80000000
     cpuid
     cmp eax,0x80000001
-    jb acpi_shutdown
+    jb rt_refuse_paging
     mov eax,0x80000001
     cpuid
     test edx,1 << 20                 ; NX
-    jz acpi_shutdown
+    jz rt_refuse_paging
 %endif
 
     ; Map 0 .. 64 GiB as WB (PAT0: flags = 0x83 = P|RW|PS)
@@ -360,7 +360,7 @@ rt_map_2m_range:
     lea r10,[_bss_end]
 %endif
     call rt_try_map
-    jc acpi_shutdown                 ; never load a partially built tree
+    jc rt_refuse_paging                 ; never load a partially built tree
     ret
 
 ; r8..r9 bounds page-aligned text, r10 ends the image in a hot-swap build.
@@ -517,6 +517,31 @@ rt_exc_handler:
 ; ----------------------------------------------------------------------------
 ; acpi_shutdown() / efi_shutdown() - Clean ACPI S5 poweroff (QEMU/hardware)
 ; ----------------------------------------------------------------------------
+; The normal console waits indefinitely. Bound the diagnostic so that
+; refusal still reaches shutdown with a missing or unresponsive UART.
+rt_refuse_paging:
+    lea rsi,[k_paging_refused]
+.next:
+    mov ah,[rsi]
+    test ah,ah
+    jz acpi_shutdown
+    mov ecx,65536
+    mov dx,0x3fd
+.wait:
+    in al,dx
+    test al,0x20
+    jnz .ready
+    pause
+    dec ecx
+    jnz .wait
+    jmp acpi_shutdown
+.ready:
+    mov dx,0x3f8
+    mov al,ah
+    out dx,al
+    inc rsi
+    jmp .next
+
 efi_shutdown:
 acpi_shutdown:
 halt:
@@ -547,6 +572,7 @@ rt_gdt:
     dq 0x00CF93000000FFFF           ; 0x10: 64-bit kernel data
 rt_gdt_end:
 
+k_paging_refused: db 'PLASM FATAL: paging takeover refused',13,10,0
 k_efi_fatal:    db 'PLASM EFI FATAL status=',0
 k_model_bad:    db 'PLASM FATAL: invalid MODEL.DAT header',13,10,0
 k_rt_exc:       db 13,10,'PLASM FATAL: CPU exception',0

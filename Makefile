@@ -128,9 +128,9 @@ verify-gfx1030:
 
 # muse_spark links the top-level serving objects: build them first, not in parallel with verify-serving
 verify-gfx1250: verify-serving
-	$(MAKE) -C $(G1250)/tests/smoke all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
-	$(MAKE) -C $(G1250)/engines/muse_spark all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
-	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
+	$(MAKE) -C $(G1250)/tests/smoke all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G1250)/engines/muse_spark all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/muse_spark/serving all ARCH=$(G1250_ARCH)
 	$(MAKE) -C $(G1250)/engines/ergo all ARCH=$(G1250_ARCH)
 	$(MAKE) -C $(G1250)/engines/ergo/serve/dspark verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
@@ -200,7 +200,7 @@ prove: prove-hotswap
 
 test-replay: prove
 	python3 -I -B serving/test_fast_radix_cpu.py
-	python3 -I -B tests/verification/run.py test_build test_targets test_assembly test_serving test_replay test_hotswap
+	python3 -I -B tests/verification/run.py test_abi test_build test_targets test_assembly test_serving test_replay test_hotswap
 
 test-hotswap-replay: prove
 	python3 -I -B tests/verification/run.py test_hotswap

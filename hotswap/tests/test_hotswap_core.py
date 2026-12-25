@@ -1312,7 +1312,7 @@ def main() -> None:
 
     # --- 15. queue kind is the backend's: gfx1250 through its direct-PM4 and through its AQL runtime ---------------
     g1250 = kbundle.TARGETS["gfx1250"]
-    desc, code = assemble(g1250, tiny_kernel(g1250, lds=1024), "k_tiny", BUILD / "k_tiny_gfx1250_lds.o")
+    desc, code = assemble(g1250, tiny_kernel(g1250, lds=3072), "k_tiny", BUILD / "k_tiny_gfx1250_lds.o")
     common = {"slot": 3, "contract": 7, "wg_size": 128, "name": "k_tiny_gfx1250"}
     by_queue = {}
     for queue, backend in ((kbundle.KB_Q_PM4, "hs_mock_backend_2"), (kbundle.KB_Q_AQL, "hs_mock_backend_gfx1250_aql")):
@@ -1324,13 +1324,12 @@ def main() -> None:
         assert fq.golden_add(3, gold) > 0 and fq.seal() == 0
         image = fq.stage_add(3, cand)
         assert image > 0 and fq.commit(3, image) == 0 and fq.entry(3)["generation"] == 1, (queue, image)
-        # a PM4 host programs RSRC2 with the LDS size folded in (1024 bytes are one unit on gfx1250); on AQL
-        # the descriptor value stands
+        # On gfx1250 PM4, 3,072 bytes require two 2,048-byte units. AQL uses the descriptor value.
         d_rsrc2 = kbundle.parse_descriptor(cand)["rsrc2"]
-        assert fq.entry(3)["rsrc2"] == d_rsrc2 | ((1 << 15) if queue == kbundle.KB_Q_PM4 else 0), hex(
+        assert fq.entry(3)["rsrc2"] == d_rsrc2 | ((2 << 15) if queue == kbundle.KB_Q_PM4 else 0), hex(
             fq.entry(3)["rsrc2"]
         )
-        assert fq.enqueue(3, 100) == 0 and fq.last()[3] == 1024
+        assert fq.enqueue(3, 100) == 0 and fq.last()[3] == 3072
     for queue, other in ((kbundle.KB_Q_PM4, kbundle.KB_Q_AQL), (kbundle.KB_Q_AQL, kbundle.KB_Q_PM4)):
         gold, cand, backend = by_queue[queue]
         fq = Fixture(lib, backend=by_queue[other][2])

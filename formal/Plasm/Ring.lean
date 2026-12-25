@@ -55,6 +55,29 @@ theorem no_overwrite {c f w n b k : Nat} {p : Placement} (h : take c f w n b k =
   · have reversed := Nat.mul_le_mul_left c (show new / c ≤ old / c by omega)
     omega
 
+/-- Recorded AQL shape. Both arguments are 32-bit. The first is a dword
+    count, the requested early prefix and both results count whole packets.
+    The caller owns the memory. Each live packet still requires a reservation. -/
+def aqlSplit (words head : Nat) : Option (Nat × Nat) :=
+  if words < 2^32 ∧ head < 2^32 ∧ words % 16 = 0 then
+    let prefixWords := min words (min head 4096 * 16)
+    some (prefixWords / 16, (words - prefixWords) / 16)
+  else none
+
+theorem aql_split {words head first rest : Nat} :
+    aqlSplit words head = some (first, rest) ↔
+    words < 2^32 ∧ head < 2^32 ∧ first = min (min head 4096) (words / 16) ∧
+    words = (first + rest) * 16 := by
+  simp only [aqlSplit]
+  split
+  · simp only [Option.some.injEq, Prod.mk.injEq]
+    omega
+  · constructor
+    · intro h
+      contradiction
+    · intro h
+      omega
+
 inductive Policy where
   | pm4 (chunk reserve : Nat) -- chunk = 0 charges the actual size
   | aql (headroom : Nat)

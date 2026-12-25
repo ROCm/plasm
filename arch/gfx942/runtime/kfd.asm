@@ -369,7 +369,9 @@ kfd_parse_prop_u32:
     jmp .cmp
 .matched:
     mov rdi,r9
+    sub rsp,8
     call parse_u32
+    add rsp,8
     mov eax,eax
     ret
 .next_line:
@@ -1060,7 +1062,9 @@ kfd_ring_room:
     cmp r11,KFD_RING_PKTS - 64
     jb .ok
     mov [rax+AQ_WRITE_DISPATCH_ID],r10 ; publish what is queued
+    sub rsp,8
     call kfd_hdp_flush
+    add rsp,8
     mov r11,[doorbell_ptr]
     lea rax,[r10-1]             ; doorbell = index of the last packet
     mov [r11],rax
@@ -1102,8 +1106,10 @@ kfd_lost_dispatch:
 ; kfd_dispatch(rdi, rsi, edx, ecx, r8d) -> rax (0 ok, -1 timeout)
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
+    sub rsp,8
     mov r9d,2
     call kfd_enqueue
+    add rsp,8
     jmp kfd_sync
 
 ; ----------------------------------------------------------------------------
@@ -1117,7 +1123,9 @@ kfd_enqueue:
     cmp r8d,KFD_MAX_LDS_BYTES
     ja .bad_lds
     mov r10,[wptr_val]
+    sub rsp,8
     call kfd_ring_room
+    lea rsp,[rsp+8]             ; preserve the room check carry
     jc kfd_lost_dispatch
     mov eax,r10d
     and eax,KFD_RING_MASK
@@ -1197,6 +1205,7 @@ kfd_enqueue:
     inc qword [prof_n]
     jmp .prof_done
 .bad_lds:
+    sub rsp,8
     lea rdi,[m_lds]
     call kfd_print_str
     mov edi,r8d
@@ -1238,7 +1247,9 @@ kfd_kick:
     sfence
     mov rax,[va_ptrs]
     mov [rax+AQ_WRITE_DISPATCH_ID],r10 ; write_dispatch_id = packet count
+    sub rsp,8
     call kfd_hdp_flush
+    add rsp,8
     dec r10                     ; doorbell = index of the last packet (HSA)
     mov rax,[doorbell_ptr]
     mov [rax],r10
@@ -1341,6 +1352,7 @@ kfd_sync:
 ; kfd_fini() -> void
 ; ----------------------------------------------------------------------------
 kfd_fini:
+    sub rsp,8
     cmp qword [prof_on],0
     je .no_prof
     call kfd_sync
@@ -1394,6 +1406,7 @@ kfd_fini:
 .wr_done:
     ret
 .no_prof:
+    add rsp,8
     lea rdx,[ioc_buf]
     mov eax,[queue_id]
     mov [rdx+0],eax

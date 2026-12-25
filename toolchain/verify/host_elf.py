@@ -24,6 +24,11 @@ def static_elf(path):
     rows = inspect(os.environ.get("READELF", "readelf"), "-lW", path)
     if any(row[0] in ("INTERP", "DYNAMIC") for row in rows) or not any(row[0] == "LOAD" for row in rows):
         sys.exit(f"{path}: expected a static executable")
+    for row in rows:
+        if row[0] == "LOAD":
+            flags = "".join(row[6:-1])
+            if not flags or ("W" in flags and "E" in flags):
+                sys.exit(f"{path}: missing permissions or writable executable LOAD segment")
     stacks = [row for row in rows if row[0] == "GNU_STACK"]
     if len(stacks) != 1 or stacks[0][6:-1] != ["RW"]:
         sys.exit(f"{path}: expected a single non-executable RW GNU_STACK, got {stacks}")

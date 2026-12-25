@@ -97,7 +97,9 @@ default rel
     push r9
     push r10
     push r11
+    sub rsp,8
     call kfd_queue_start
+    add rsp,8
     pop r11
     pop r10
     pop r9
@@ -806,10 +808,12 @@ kfd_queue_start_rc:
     mov ebx,KFD_E_QSTART_FAULT
     mov rax,-2
 .fail:
-    push rax
+    sub rsp,16
+    mov [rsp],rax
     lea rdi,[m_qfail]
     call kfd_eprint_str
-    pop rdi
+    mov rdi,[rsp]
+    add rsp,16
     call kfd_eprint_hex64
     lea rdi,[m_qnl]
     call kfd_eprint_str
@@ -820,7 +824,9 @@ kfd_queue_start_rc:
 ; kfd_queue_start() -> rax = 0, or the process exits with status 3 (KFD_ENSURE_QUEUE's lazy start, which
 ; has no error channel). Preserves rbx, rbp, r12..r15.
 kfd_queue_start:
+    sub rsp,8
     call kfd_queue_start_rc
+    add rsp,8
     test rax,rax
     jnz .exit3
     ret
@@ -841,10 +847,11 @@ kfd_report_fault:
     call kfd_eprint_str
     lea rdi,[m_sp]
     call kfd_eprint_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_eprint_hex64
     lea rdi,[m_qnl]
     call kfd_eprint_str
+    add rsp,8
 .out:
     ret
 
@@ -1134,7 +1141,9 @@ kfd_alloc:
     ret
 .before_queue:
     lea rdi,[m_allocq0]
+    sub rsp,8
     call kfd_eprint_str
+    add rsp,8
     xor eax,eax
     xor edx,edx
     ret
@@ -1145,8 +1154,10 @@ kfd_alloc:
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
+    sub rsp,8
     mov r9d,2
     call kfd_enqueue
+    add rsp,8
     jmp kfd_sync
 
 ; Charge wrap and one whole group before touching the ring, as in gfx1201.
@@ -1194,7 +1205,9 @@ kfd_ring_submit:
     cmp dword [batch_err],0
     jne .failed
     mov edx,KFD_RING_RESERVE
+    sub rsp,8
     call kfd_ring_take
+    add rsp,8
     test rax,rax
     jz .out
     push rdi
@@ -1484,6 +1497,7 @@ kfd_sync:
     KFD_ENSURE_QUEUE
     push rbx
     push r12
+    sub rsp,8
 
     ; Never issue a second fence over an unresolved timeout.
     cmp dword [ring_stalled],0
@@ -1542,10 +1556,10 @@ kfd_sync:
     sfence
     cmp dword [q_starting],0    ; during the start fence only: a GPU VM fault ends the wait at once
     je .no_reknock
-    push rcx
+    mov [rsp],rcx
     xor edi,edi
     call kfd_fault_check
-    pop rcx
+    mov rcx,[rsp]
     test rax,rax
     jnz .timeout
 .no_reknock:
@@ -1596,6 +1610,7 @@ kfd_sync:
     mov dword [batch_err],0
     neg rax
 .ret:
+    add rsp,8
     pop r12
     pop rbx
     ret

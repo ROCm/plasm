@@ -143,8 +143,9 @@ def check_numerics(arch, folder):
     result = run_under_mirage(
         arch, [*cmd, str(HERE / f"test_{name}_kernels.py")], env=env, wait_checking="all", timeout=180
     )
-    if not re.search(rb"^2 passed in ", result.stdout, re.MULTILINE):
-        raise RuntimeError("missing smoke or RMSNorm result")
+    expected = b"5" if arch == "gfx950" else b"2"
+    if not re.search(rb"^" + expected + rb" passed in ", result.stdout, re.MULTILINE):
+        raise RuntimeError(f"missing {arch} numerical or smoke result")
     if arch != name:
         return
     engine = REPO_ROOT / f"arch/{arch}/engines/kimi_k3"

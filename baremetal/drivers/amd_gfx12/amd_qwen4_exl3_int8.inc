@@ -6737,7 +6737,4 @@ Q4_INCBIN_K q4_bk_exl3_i8_k6_b8_preq,"build/qwen4_exl3_k/k_exl3_i8_k6_b8_preq.bi
 Q4_INCBIN_K q4_bk_exl3_moe_fwht_q8_b8,"build/qwen4_exl3_k/k_exl3_moe_fwht_q8_b8.bin"
 Q4_INCBIN_K q4_bk_exl3_i8_moe_gu_preq,"build/qwen4_exl3_k/k_exl3_i8_moe_gu_k4_b8_preq.bin"
 
-; Freestanding 64-core Zen 5 AVX-512 VNNI DFlash2 CPU Drafter flat PIC binary
-align 64, db 0
-df_cpu_bm_blob:
-    incbin "build/dflash2_cpu_bm.bin"
+%define HAVE_CPU_DRAFTER 1

@@ -1,9 +1,14 @@
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ */
+
 /* ============================================================================
  * dflash2_cpu_bm.ld - Flat RIP-relative PIC Linker Script for DFlash2 CPU Drafter
  *
- * Produces a 100% self-contained flat binary (via objcopy -O binary) with:
+ * The image appends the text and constants at a page boundary. The only
+ * writable data is the zero-initialized pointer at the start of EFI BSS.
  *   - .text.entry at exact offset 0x00 (8-byte-aligned jmp trampoline table)
- *   - 64-byte aligned .rodata and .data (for AVX-512 constant pools)
+ *   - 64-byte aligned .rodata (for AVX-512 constant pools)
  *   - ZERO .bss, ZERO .got, ZERO .plt, ZERO dynamic relocations
  * ============================================================================ */
 
@@ -24,9 +29,9 @@ SECTIONS
     . = ALIGN(64);
     .rodata : {
         *(.rodata .rodata.*)
+        . = ALIGN(4096);
     }
 
-    . = ALIGN(64);
     .data : {
         *(.data .data.*)
     }
@@ -57,6 +62,9 @@ SECTIONS
     }
 }
 
+ASSERT(ADDR(.data) == ADDR(.rodata) + SIZEOF(.rodata), "gap before drafter state")
+ASSERT((ADDR(.data) % 4096) == 0, "misaligned drafter state")
+ASSERT(SIZEOF(.data) == 8, "expected a single drafter state pointer")
 ASSERT(SIZEOF(.bss) == 0,  "ERROR: .bss must be empty for flat PIC binary")
 ASSERT(SIZEOF(.got) == 0,  "ERROR: .got must be empty (zero GOT required)")
 ASSERT(SIZEOF(.plt) == 0,  "ERROR: .plt must be empty (zero PLT required)")

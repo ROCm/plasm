@@ -265,15 +265,18 @@ append_decimal:
     ret
 
 format_gpu:
+    sub rsp,8
     lea rdi,[path]
     APPEND m_gpu
     mov eax,[rbp+GpuCtx.rank]
     call append_decimal
     APPEND m_node
     mov eax,[rbp+GpuCtx.node]
+    add rsp,8
     jmp append_decimal
 
 print_gpu:
+    sub rsp,8
     call format_gpu
     APPEND m_id
     mov eax,[rbp+GpuCtx.gpu_id]
@@ -290,24 +293,27 @@ print_gpu:
     cmovne rsi,rax
     call append_string
     lea rdi,[path]
+    add rsp,8
     jmp kfd_print_str
 
 print_error:
     push rax
-    push rsi
+    sub rsp,16
+    mov [rsp],rsi
     call format_gpu
     APPEND m_error
-    pop rsi
+    mov rsi,[rsp]
+    add rsp,16
     call append_string
-    pop rax
+    mov rax,[rsp]
     test rax,rax
     jns .newline
-    push rax
     APPEND m_errno
-    pop rax
+    mov rax,[rsp]
     neg rax
     call append_decimal
 .newline:
+    add rsp,8
     mov word [rdi],10
     lea rdi,[path]
     jmp kfd_print_str
@@ -360,7 +366,9 @@ node_path:
     jmp append_string
 
 read_node:
+    sub rsp,8
     call node_path
+    add rsp,8
 read_properties:
     lea rdi,[path]
     lea rsi,[properties]
@@ -377,7 +385,9 @@ property:
     lea rdi,[properties]
     lea rdx,[properties+4096]
     mov r8d,10
+    sub rsp,8
     call find_key
+    add rsp,8
     test rax,rax
     jz .absent
     mov rdi,rax
@@ -435,6 +445,7 @@ parse_decimal:
     ret
 
 probe_node:
+    sub rsp,8
     lea rsi,[p_id]
     call read_node
     test rax,rax
@@ -489,9 +500,11 @@ probe_node:
     cmp eax,1
     sete [rbp+GpuCtx.large_bar]
     mov eax,1
+    add rsp,8
     ret
 .skip:
     xor eax,eax
+    add rsp,8
     ret
 
 scan_links:
@@ -1189,7 +1202,9 @@ kfd_mgpu_alloc_shared:
     xor edi,edi
     mov edx,KFD_ALLOC_GTT_EXEC
     mov r8d,[gpu_count]
+    sub rsp,8
     call allocate
+    add rsp,8
     test rax,rax
     jz allocation_failed
     mov rdx,rax
@@ -1232,7 +1247,9 @@ allocate:
     and r12,-0x10000
     mov ecx,edx
     mov rdx,r13
+    sub rsp,8
     call alloc_at
+    add rsp,8
     test rax,rax
     jz .fail
     mov [rbx],r12
@@ -1259,7 +1276,9 @@ monotonic_ns:
     ret
 
 deadline:
+    sub rsp,8
     call monotonic_ns
+    add rsp,8
     mov r11,15000000000
     add rax,r11
     ret
@@ -1282,9 +1301,12 @@ reserve_ring:
     ja .exhausted
     cmp r10,[rbp+GpuCtx.limit]
     jbe .ready
+    sub rsp,8
     call refresh_limit
-    jnc .ready
+    jnc .restore
     call wait_space
+.restore:
+    lea rsp,[rsp+8]             ; preserve the reservation carry
     jc .fail
 .ready:
     mov eax,r10d
@@ -1333,6 +1355,7 @@ wait_space:
     push rcx
     push r8
     push r9
+    sub rsp,8
     call kfd_mgpu_kick_all
     call deadline
     mov r9,rax
@@ -1352,6 +1375,7 @@ wait_space:
     call latch_timeout
     stc
 .done:
+    lea rsp,[rsp+8]             ; return carry from refresh or timeout
     pop r9
     pop r8
     pop rcx

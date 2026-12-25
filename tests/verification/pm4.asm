@@ -426,7 +426,7 @@ output: resd KFD_RING_DWORDS
 section .text
 global _start
 _start:
-    mov dword [image],1025
+    mov dword [image],PROBE_STATIC
     lea rdi,[image]
     lea rsi,[output]
     mov edx,1024
@@ -466,6 +466,12 @@ _start:
     syscall
     ; A reset must also invalidate the cached static size.
     call kfd_pgm_cache_reset
+    cmp qword [last_desc_va],0
+    jne .bad
+    cmp dword [last_lds_bytes],-1
+    jne .bad
+    cmp dword [last_block_x],0
+    jne .bad
     mov dword [image],PROBE_HIT+1
     mov r8d,1
     call .dispatch

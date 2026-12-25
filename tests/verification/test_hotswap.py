@@ -6,6 +6,7 @@
 import ctypes as ct
 import os
 import random
+import re
 import resource
 import struct
 import subprocess
@@ -29,7 +30,7 @@ from test_hotswap_core import kbundle as kb
 OBJDUMP = str(LLVM / "llvm-objdump")
 
 
-def fixtures(folder, target, queue, *, real):
+def fixtures(folder, target, queue, *, real, fixed=256):
     """Use the verifier itself for every positive receipt, including the mock backend."""
     images = {}
     for gen in range(4 if real else 2):
@@ -38,7 +39,7 @@ def fixtures(folder, target, queue, *, real):
             src = ROOT / KERNELS / f"{sym}.s"
         else:
             sym = "k_tiny"
-            src = core.tiny_kernel(target, lds=256 * gen)
+            src = core.tiny_kernel(target, lds=fixed * gen)
         path = folder / f"k_hs_gen{gen}"
         desc, code = core.assemble(target, src, sym, path.with_suffix(".o"))
         image = kb.pack_bundle(
@@ -513,6 +514,46 @@ class HotSwap(unittest.TestCase):
         for seed in range(8):
             with self.subTest(backend=backend, seed=seed):
                 self.mock_trace(header, images, backend, registry_steps(seed, len(images)))
+
+    def test_loader_zero_unit(self):
+        fx, _ = self.controller()
+        image, receipt = self.images[1]
+        self.assertEqual(fx.validate(image, receipt=receipt), 0)
+        # Redirect only this fresh context to a private copy of its row.
+        table = ct.c_uint64.from_address(fx.ctx_p + fx.L["HSX_TARGET"])
+        row = (ct.c_uint8 * fx.L["KBT_BYTES"]).from_buffer_copy(ct.string_at(table.value, fx.L["KBT_BYTES"]))
+        table.value = ct.addressof(row)
+        self.assertEqual(fx.validate(image, receipt=receipt), 0)
+        row[fx.L["KBT_LDS_UNIT_256"]] = 0
+        self.assertEqual(fx.validate(image, receipt=receipt), fx.L["HS_E_DESC"])
+
+    def test_loader_lds(self):
+        # Cross both the older 1024-byte and the current 2048-byte
+        # boundaries. AQL must keep the same byte total without a fold.
+        target = kb.TARGETS["gfx1250"]
+        cases = []
+        for queue, kind, backend in (
+            (kb.PM4, "pm4", "hs_mock_backend_2"),
+            (kb.AQL, "aql", "hs_mock_backend_gfx1250_aql"),
+        ):
+            for fixed in (512, 513, 1024, 1025, 2048, 2049, 4096):
+                with self.subTest(kind=kind, fixed=fixed):
+                    images = fixtures(self.folder, target, queue, real=False, fixed=fixed)
+                    fx = core.Fixture(self.lib, backend=backend)
+                    self.assertEqual(fx.init(), 0)
+                    self.assertGreater(fx.golden_add(0, *images[0]), 0)
+                    self.assertEqual(fx.seal(), 0)
+                    addr = fx.stage_add(0, *images[1])
+                    self.assertGreater(addr, 0)
+                    self.assertEqual(fx.commit(0, addr), 0)
+                    self.assertEqual(fx.enqueue(0), 0)
+                    self.assertEqual(fx.last()[3], fixed)
+                    rsrc2 = kb.parse_descriptor(images[1][0])["rsrc2"]
+                    actual = fx.last_record()["rsrc2"]
+                    self.assertEqual(fx.entry(0)["rsrc2"], actual)
+                    cases.append((fields("lds gfx1250", kind, rsrc2, fixed), str(actual)))
+                    self.assertEqual(self.lib.hs_sync(fx.ctx_p), 0)
+        compare(PLASM, cases)
 
     def test_mock_queues(self):
         tiny = self.folder / "tiny"
@@ -1084,6 +1125,48 @@ class HotSwap(unittest.TestCase):
             if proc.returncode:
                 self.assertIn(target.encode(), proc.stderr)
 
+    def check_golden_only(self, supervisor):
+        # Try the private commit entry directly against a valid staged mock image.
+        supervisor.hs_commit.argtypes = self.lib.hs_commit.argtypes
+        supervisor.hs_commit.restype = ct.c_int64
+        fx, manager = self.controller()
+        self.call_managed(fx, manager, "stage 0 0 1 ok", {})
+        fx.reset_mock()
+        golden = fx.entry(0)["va"]
+        self.assertEqual(supervisor.hs_commit(fx.ctx_p, 0, golden), 0)
+        self.assertEqual(supervisor.hs_commit(fx.ctx_p, 0, fx.cell_va(0)), fx.L["HS_E_STATE"])
+        self.assertEqual(fx.log(), [])
+        self.assertEqual(fx.entry(0)["generation"], 0)
+
+    def test_supervisor_policy(self):
+        # Expose the supervisor's private entry only in this test copy.
+        src = Path("hotswap/supervisor.asm")
+        obj = assemble(self.folder, src, includes=["hotswap"])
+        probe = self.folder / "exposed.o"
+        subprocess.run(["objcopy", "--globalize-symbol=hs_commit", obj, probe], check=True)
+        supervisor = ct.CDLL(str(link(self.folder, "exposed", [probe])))
+        self.check_golden_only(supervisor)
+        # The flat image must reject the test-only permit configuration at assembly time.
+        run = subprocess.run(
+            [
+                core.NASM,
+                "-I",
+                str(ROOT / "hotswap") + "/",
+                "-DHS_TEST_PERMITS",
+                "-f",
+                "bin",
+                ROOT / src,
+                "-o",
+                self.folder / "forbidden.bin",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("synthetic permits are forbidden in flat managed images", run.stderr)
+
     def test_managed_link(self):
         build = self.folder / "managed"
         obj = build / "managed_backend.o"
@@ -1202,23 +1285,149 @@ class HotSwap(unittest.TestCase):
                 diff = next(i for i, (a, b) in enumerate(zip(seen, expected, strict=True)) if a != b)
                 self.fail(f"initial page table mismatch at {start + diff:#x}")
 
+    def check_takeover(self, image, options, includes):
+        # A sidecar symbol map supplies offsets only. Compare the complete
+        # flat image before trusting the map, then decode the real bytes.
+        wrapper = self.folder / "symbols.asm"
+        wrapper.write_text('[map symbols takeover.map]\n%include "efi/entry.asm"\n')
+        path = assemble(self.folder, wrapper, includes=includes, defines=["HOTSWAP_TEST", *options], flat=True)
+        self.assertTrue(image == path.read_bytes())
+        lines = (self.folder / "takeover.map").read_text().splitlines()
+        symbols = {
+            m[2]: int(m[1], 16)
+            for line in lines
+            if (m := re.fullmatch(r"\s*[0-9A-Fa-f]+\s+([0-9A-Fa-f]+)\s+(\S+)\s*", line))
+        }
+
+        def decode(start, stop):
+            output = subprocess.check_output(
+                [
+                    "objdump",
+                    "-D",
+                    "-b",
+                    "binary",
+                    "-m",
+                    "i386:x86-64",
+                    "-M",
+                    "intel",
+                    "--no-show-raw-insn",
+                    f"--start-address={symbols[start]}",
+                    f"--stop-address={symbols[stop]}",
+                    path,
+                ],
+                text=True,
+                timeout=5,
+            )
+            instructions = []
+            for line in output.splitlines():
+                if m := re.match(r"^\s*[0-9a-f]+:\s+(.+)$", line):
+                    asm, _, addr = m[1].partition("#")
+                    if addr:
+                        asm = re.sub(r"\[rip[^\]]*\]", f"[{int(addr, 16):#x}]", asm)
+                    instructions.append(" ".join(asm.split()))
+            return instructions
+
+        init = "runtime_init_cpu_and_paging"
+        load = init + ".load_cr3"
+        mapper = "rt_map_2m_range"
+        reject = symbols["rt_refuse_paging"]
+        gdt = symbols["rt_gdt"]
+        gdtr = symbols["rt_gdtr"]
+        end = symbols["_bss_end"]
+        self.assertEqual(struct.unpack_from("<3Q", image, gdt), (0, 0x00AF9B000000FFFF, 0x00CF93000000FFFF))
+        setup = decode(init, load)
+        self.assertEqual(
+            setup[:5],
+            [
+                "cli",
+                f"mov WORD PTR [{gdtr:#x}],0x17",
+                f"lea rax,[{gdt:#x}]",
+                f"mov QWORD PTR [{gdtr + 2:#x}],rax",
+                f"lgdt [{gdtr:#x}]",
+            ],
+        )
+        checks = [
+            f"mov QWORD PTR [{symbols['rt_pt_next']:#x}],rax",
+            "mov rax,cr4",
+            "test eax,0x1000",
+            f"jne {reject:#x}",
+            "movabs rdx,0x1000000000",
+            f"lea rax,[{end:#x}]",
+            "cmp rax,rdx",
+            f"ja {reject:#x}",
+            "cmp rsp,rdx",
+            f"jae {reject:#x}",
+            "mov eax,0x80000000",
+            "cpuid",
+            "cmp eax,0x80000001",
+            f"jb {reject:#x}",
+            "mov eax,0x80000001",
+            "cpuid",
+            "test edx,0x100000",
+            f"je {reject:#x}",
+            "xor edi,edi",
+            "movabs rsi,0x1000000000",
+            "mov edx,0x83",
+            f"call {symbols[mapper]:#x}",
+        ]
+        start = setup.index(checks[0])
+        self.assertEqual(setup[start : start + len(checks)], checks)
+        self.assertEqual(setup.count(checks[-1]), 5)
+        self.assertIn(f"jae {symbols[load]:#x}", setup)
+        self.assertEqual(
+            decode(load, mapper),
+            [
+                "mov ecx,0xc0000080",
+                "rdmsr",
+                "or eax,0x800",
+                "wrmsr",
+                "mov rax,cr4",
+                "and rax,0xffffffffffffff7f",
+                "mov cr4,rax",
+                "mov rax,cr0",
+                "or eax,0x10000",
+                "mov cr0,rax",
+                f"mov rax,QWORD PTR [{symbols['rt_pml4_pa']:#x}]",
+                "mov cr3,rax",
+                "ret",
+            ],
+        )
+        self.assertEqual(
+            decode(mapper, "rt_try_map"),
+            [
+                "lea r8,[0x1000]",
+                f"lea r9,[{len(image):#x}]",
+                f"lea r10,[{end:#x}]",
+                f"call {symbols['rt_try_map']:#x}",
+                f"jb {reject:#x}",
+                "ret",
+            ],
+        )
+        handler = decode("rt_refuse_paging", "acpi_shutdown")
+        self.assertIn(f"jmp {symbols['acpi_shutdown']:#x}", handler)
+        self.assertIn(f"jne {symbols['rt_refuse_paging.wait']:#x}", handler)
+        self.assertIn("dec ecx", handler)
+        self.assertTrue(image.startswith(b"PLASM FATAL: paging takeover refused\r\n\0", symbols["k_paging_refused"]))
+
     def test_efi_sections(self):
         for options in ((), ("HS_MANAGED_BOOT",)):
+            includes = [
+                "baremetal",
+                "toolchain/isa",
+                "tools/prof",
+                "serving",
+                "hotswap",
+                "hotswap/tests",
+                self.folder / "build",
+            ]
             image = assemble(
                 self.folder,
                 Path("baremetal/efi/entry.asm"),
-                includes=[
-                    "baremetal",
-                    "toolchain/isa",
-                    "tools/prof",
-                    "serving",
-                    "hotswap",
-                    "hotswap/tests",
-                    self.folder / "build",
-                ],
+                includes=includes,
                 defines=["HOTSWAP_TEST", *options],
                 flat=True,
             ).read_bytes()
+            self.check_takeover(image, options, includes)
             (pe,) = struct.unpack_from("<I", image, 60)
             self.assertEqual(image[pe : pe + 4], b"PE\0\0")
             self.assertEqual(struct.unpack_from("<HH", image, pe + 4), (0x8664, 2))
@@ -1247,6 +1456,7 @@ class HotSwap(unittest.TestCase):
         with patch.object(bm, "HERE", folder):
             lib = bm.build(SimpleNamespace(nasm=core.NASM, build=folder))
         sim = bm.BareMetalSim(lib, OBJDUMP, quiet=True)
+        self.check_golden_only(sim.lib)
         self.observe_initial_tables(sim)
         self.assertEqual(len(sim.model.dispatches), 3)
         self.assertEqual(bm.check_stream(sim), [])

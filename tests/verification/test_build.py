@@ -54,6 +54,7 @@ for var in $VARIABLES; do
     value=probe
     if [ "$var" = DSPARK_BINS ]; then value=build/probe.bin; fi
     if [ "$MODE" = empty ]; then value=; fi
+    if [ "$MODE" = first ]; then value="first probe"; set -- "$@" -o build/first.bin; fi
     set -- "$@" "$var=$value"
 done
 exec make "$@" ARCH="$CHIP" OBJDUMP="$LLVM/llvm-objdump"
@@ -63,7 +64,12 @@ PRODUCER = """import os, sys
 from pathlib import Path
 tool = Path(__file__).name
 mode = os.environ["MODE"]
-assert Path(sys.argv[-1]).resolve() == Path(os.environ["BINARY"])
+image = Path(sys.argv[-1]).resolve()
+expected = Path(os.environ["BINARY"])
+if mode == "first" and image == expected.with_name("first.bin") and tool == "rdna.py":
+    print("first kernel failed")
+    sys.exit(3)
+assert image == expected
 print("inspecting probe.bin with", tool, flush=True)
 if (mode == "deceptive" and tool != "reasm_check.py") or (mode == "reassembly" and tool == "reasm_check.py"):
     print("injected PASS")
@@ -116,7 +122,7 @@ class Build(unittest.TestCase):
             if gpu == "gfx1201" and engine == "dense":
                 modes.extend(["readelf", "execstack"])
             if recipe == "Makefile.dflash":
-                modes.append("reassembly")
+                modes.extend(["reassembly", "first"])
             jobs = [("all", gpu, mode) for mode in modes]
             if gpu == "gfx1250":
                 jobs += [("verify-gfx1250-strict", "gfx1250-strict", m) for m in modes]
@@ -128,6 +134,8 @@ class Build(unittest.TestCase):
                     if mode != "malformed":
                         struct.pack_into("<I", raw, 256, 0xBF810000 if gpu == "gfx950" else 0xBFB00000)
                     image.write_bytes(raw)
+                    if mode == "first":
+                        (build / "first.bin").write_bytes(raw)
                     env = dict(
                         os.environ,
                         SOURCE=str(ROOT),
@@ -162,6 +170,9 @@ class Build(unittest.TestCase):
                     log = result.stdout
                     if mode == "empty":
                         self.assertIn("empty kernel list", log, log)
+                    elif mode == "first":
+                        self.assertIn("first kernel failed", log, log)
+                        self.assertNotIn("inspecting probe.bin", log, log)
                     else:
                         self.assertIn("inspecting probe.bin", log, log)
                     if mode == "execstack":
@@ -235,31 +246,178 @@ class Build(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("failed (3)", result.stderr, result.stderr)
 
+    def test_gfx1250_decoder(self):
+        # Inspect each recursive invocation. A different LLVM must not
+        # override an explicit decoder on either the normal or strict path.
+        self.submake.write_text(
+            '#!/bin/sh\nif [ "$1" = verify-gfx1250 ]; then exec make "$@"; fi\nprintf "%s\\n" "$*"\n'
+        )
+        for target in ("verify-gfx1250", "verify-gfx1250-strict"):
+            output = subprocess.check_output(
+                ["make", target, "-o", "verify-serving", f"MAKE={self.submake}", "LLVM=/absent", "OBJDUMP=/selected"],
+                cwd=self.folder,
+                text=True,
+            )
+            for path in ("tests/smoke", "engines/muse_spark", "engines/muse_spark/dflash2"):
+                prefix = f"-C arch/gfx1250/{path} "
+                calls = [line for line in output.splitlines() if line.startswith(prefix)]
+                self.assertEqual(len(calls), 1, output)
+                self.assertEqual([a for a in calls[0].split() if a.startswith("OBJDUMP=")], ["OBJDUMP=/selected"])
+
     def test_reassembly_bytes(self):
         script = ROOT / "arch/gfx950/tests/qwen4/gemv/reasm_check.py"
         binary = self.folder / "input.bin"
-        # Preserve the real disassembly and assembly. Inject a same-length byte
-        # change after extraction, independent of LLVM's literal canonicalization.
+        # Keep LLVM disassembly and assembly intact. Change the extracted
+        # bytes to exercise both ends of the stream and both size errors.
         (self.folder / "llvm-mc").symlink_to(LLVM / "llvm-mc")
         objcopy = self.folder / "llvm-objcopy"
         objcopy.write_text(
-            '#!/bin/sh\n"$REAL_OBJCOPY" "$@" || exit 1\nprintf x | dd of="${2#.text=}" conv=notrunc status=none\n'
+            """#!/bin/sh
+set -eu
+"$REAL_OBJCOPY" "$@"
+out=${2#.text=}
+case "$FAULT" in
+    first) printf x | dd of="$out" conv=notrunc status=none ;;
+    last) printf x | dd of="$out" bs=1 seek=3 conv=notrunc status=none ;;
+    short) truncate -s 3 "$out" ;;
+    long) printf x >> "$out" ;;
+esac
+"""
         )
         objcopy.chmod(0o700)
-        for code, tools, ok in [("000081bf", LLVM, True), ("", LLVM, False), ("000081bf", self.folder, False)]:
-            binary.write_bytes(bytes(256) + bytes.fromhex(code))
+        for fault, offset, size in (
+            ("good", None, 4),
+            ("empty", None, 0),
+            ("first", 0, 4),
+            ("last", 3, 4),
+            ("short", 3, 3),
+            ("long", 4, 5),
+        ):
+            with self.subTest(fault=fault):
+                binary.write_bytes(bytes(256) + (b"" if fault == "empty" else bytes.fromhex("000081bf")))
+                run = subprocess.run(
+                    [sys.executable, "-B", script, binary],
+                    env={
+                        **os.environ,
+                        "LLVM": str(self.folder),
+                        "OBJDUMP": str(LLVM / "llvm-objdump"),
+                        "REAL_OBJCOPY": str(LLVM / "llvm-objcopy"),
+                        "FAULT": fault,
+                    },
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(run.returncode, int(fault != "good"), run.stdout + run.stderr)
+                if fault == "good":
+                    self.assertIn("1 instructions, 4 bytes match", run.stdout)
+                elif fault == "empty":
+                    self.assertIn("invalid or incomplete gfx950 listing", run.stderr)
+                else:
+                    self.assertIn(f"mismatch at byte {offset}, original 4 bytes, assembled {size}", run.stdout)
+
+    def test_host_elf(self):
+        def obj(name, body):
+            path = self.folder / f"{name}.o"
+            subprocess.run(["as", "-o", path], input=(body + "\n").encode(), check=True)
+            return path
+
+        def inspect(message, *args, nm="nm"):
             run = subprocess.run(
-                [sys.executable, "-B", script, binary],
-                env={
-                    **os.environ,
-                    "LLVM": str(tools),
-                    "OBJDUMP": str(LLVM / "llvm-objdump"),
-                    "REAL_OBJCOPY": str(LLVM / "llvm-objcopy"),
-                },
+                [sys.executable, self.tools / "host_elf.py", *args],
+                env={**os.environ, "NM": str(nm)},
                 text=True,
                 capture_output=True,
                 check=False,
             )
-            self.assertEqual(run.returncode == 0, ok, run.stdout + run.stderr)
-            if tools == self.folder:
-                self.assertIn("mismatch at byte 0", run.stdout)
+            self.assertEqual(run.returncode, int(bool(message)), run.stderr)
+            if message:
+                self.assertIn(message, run.stderr)
+
+        provider = obj("export", ".globl IO_read\nIO_read: ret")
+        local = obj("local", "IO_read: ret")
+        weak = obj("weak", ".weak IO_read\ncall IO_read")
+        imported = obj("import", "call IO_read")
+        for src in (weak, imported):
+            with self.subTest(obj=src):
+                inspect("", "--allow", "IO_read", src)
+                inspect("IO_read", "--allow", "IO", src)
+                inspect("IO_read", "--deny", "io_", src)
+                inspect("", "--freestanding", src, provider)
+                inspect("IO_read", "--freestanding", src, local)
+
+        reader = self.folder / "symbols"
+        reader.write_text("#!/bin/sh\nexit 0\n")
+        reader.chmod(0o700)
+        inspect("failed (0)", "--deny", "io_", imported, nm=reader)
+        for row in ("IO_read", "IO_read BAD", "IO_read ?"):
+            with self.subTest(row=row):
+                reader.write_text(f"#!/bin/sh\necho 'known T 0 1'\necho '{row}'\n")
+                inspect("malformed symbol table", "--deny", "io_", imported, nm=reader)
+
+        inspect("", "--static", self.exe)
+        dynamic = self.folder / "dynamic"
+        subprocess.run(["gcc", "-x", "c", "-", "-o", dynamic], input=b"int main(void) {return 0;}\n", check=True)
+        inspect("expected a static executable", "--static", dynamic)
+
+        # Alter the program headers without executing the damaged ELF.
+        raw = bytearray(self.exe.read_bytes())
+        ph = struct.unpack_from("<Q", raw, 32)[0]
+        size, count = struct.unpack_from("<HH", raw, 54)
+        headers = {struct.unpack_from("<I", raw, ph + i * size)[0]: ph + i * size for i in range(count)}
+        damaged = self.folder / "bad"
+        copy = raw.copy()
+        for offset in range(ph, ph + size * count, size):
+            if struct.unpack_from("<I", raw, offset)[0] == 1:
+                struct.pack_into("<I", copy, offset, 0)
+        damaged.write_bytes(copy)
+        inspect("expected a static executable", "--static", damaged)
+
+        for offset, value, reason in [
+            (headers[0x6474E551], 0, "RW GNU_STACK"),
+            (headers[1] + 4, 7, "writable executable"),
+        ]:
+            copy = raw.copy()
+            struct.pack_into("<I", copy, offset, value)
+            damaged.write_bytes(copy)
+            inspect(reason, "--static", damaged)
+
+    def test_cdna_checks(self):
+        # v_dot4_i32_i8 v0,v1,v2,v0 then a read of v0 with zero, two or three wait states.
+        dot = bytes.fromhex("0040a8d3 0105021c")
+        read = bytes.fromhex("0003067e")
+        end = bytes.fromhex("000081bf")
+        branch = bytes.fromhex("000082bf")
+        binary = self.folder / "code.bin"
+        decoder = self.folder / "partial"
+        decoder.write_text("#!/bin/sh\necho 's_endpgm // 000000000000: BF810000'\n")
+        decoder.chmod(0o700)
+        padding = self.folder / "padding"
+        padding.write_text(decoder.read_text() + "echo 'v_illegal // 000000000004: 00000000'\n")
+        padding.chmod(0o700)
+        for arch in ("gfx90a", "gfx942", "gfx950"):
+            folder = ROOT / f"arch/{arch}/tests/qwen4/gemv"
+
+            def check(tool, code, status, message, objdump=LLVM / "llvm-objdump", folder=folder):
+                binary.write_bytes(bytes(256) + code)
+                run = subprocess.run(
+                    [sys.executable, folder / tool, binary],
+                    env={**os.environ, "OBJDUMP": str(objdump), "LLVM": str(LLVM)},
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                output = run.stdout + run.stderr
+                self.assertEqual(run.returncode, status, output)
+                self.assertIn(message, output)
+
+            with self.subTest(arch=arch):
+                check("reasm_check.py", branch + end, 0, "8 bytes match")
+                for tool in ("reasm_check.py", "dot_haz_check.py"):
+                    check(tool, branch + end, 1, f"incomplete {arch} listing", decoder)
+                    check(tool, end + bytes(4), 1, f"incomplete {arch} listing", padding)
+                check("dot_haz_check.py", end, 1, "no v_dot4 instructions")
+                check("dot_haz_check.py", dot + read + end, 1, "after 0 wait states")
+                check("dot_haz_check.py", dot + bytes.fromhex("010080bf") + read + end, 1, "after 2 wait states")
+                check("dot_haz_check.py", dot + bytes.fromhex("020080bf") + read + end, 0, "0 dot hazards")
