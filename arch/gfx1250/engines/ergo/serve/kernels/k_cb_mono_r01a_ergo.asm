@@ -7,9 +7,16 @@ bits 64
     G1250_KERNEL_DESC_FULL 327680, 0, 256, 0xC00F000F, 0x00000384, 0xff0, 0x0408, 0
     G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2
     G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1
+    G1250_S_SETREG_IMM32_B32 HWREG(1, 24, 1), 0x1       ; MODE.SCALAR_PREFETCH_EN
+    dd 0x9350FF74, 0x00050019 ; s_bfe_u32 s80, ttmp8, 0x50019
+    dd 0xBF078050             ; s_cmp_lg_u32 s80, 0
+    R4_S_CBRANCH_SCC1 .cf_1
+    dd 0xF404A7C0, 0xF8000000 | ((.loader + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xF404A7C0, 0xF8000000 | ((.code0 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xF404A7C0, 0xF8000000 | ((.code0 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+.cf_1:
     dd 0xF4008600, 0xF8000000 ; s_load_b512 s[24:39], s[0:1], 0
     dd 0xF4002380, 0xF8000048 ; s_load_b64 s[14:15], s[0:1], 0x48
-    dd 0x9350FF74, 0x00050019 ; s_bfe_u32 s80, ttmp8, 0x50019
     dd 0x8B098750             ; s_and_b32 s9, s80, 7
     dd 0x85518350             ; s_lshr_b32 s81, s80, 3
     dd 0xBE880075             ; s_mov_b32 s8, ttmp9
@@ -23,7 +30,7 @@ bits 64
     dd 0x37F80090             ; v_and_b32_e32 v252, 16, v0
     dd 0xD6460003, 0x07F10B03 ; v_lshl_add_u32 v3, v3, 5, v252
     dd 0xBF088850             ; s_cmp_gt_u32 s80, 8
-    R4_S_CBRANCH_SCC1 .en_1
+    R4_S_CBRANCH_SCC1 .en_2
     dd 0x84528950             ; s_lshl_b32 s82, s80, 9
     dd 0xBF068850             ; s_cmp_eq_u32 s80, 8
     dd 0x985252FF, 0x00001800 ; s_cselect_b32 s82, 0x1800, s82
@@ -35,7 +42,7 @@ bits 64
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xDB7C0000, 0x000004FC ; ds_store_b128 v252, v[4:7] offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
-.en_1:
+.en_2:
     dd 0xBE804EC1             ; s_barrier_signal -1
     dd 0xBF94FFFF             ; s_barrier_wait -1
     dd 0xBFC70000             ; s_wait_kmcnt 0
@@ -115,6 +122,18 @@ bits 64
     R4_S_CBRANCH_SCC0 .loader
     dd 0xBFB50001             ; s_setprio 1
 ; ==== P1 qkv
+.code0:
+    dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
+    R4_S_CBRANCH_SCC1 .ca_3
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code1 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code1 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code1 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code1 + 12288 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+.ca_3:
     dd 0xF4002600, 0xF8000078 ; s_load_b64 s[24:25], s[0:1], 0x78
     dd 0x84618809             ; s_lshl_b32 s97, s9, 8
     dd 0x80610861             ; s_add_co_u32 s97, s97, s8
@@ -164,11 +183,11 @@ bits 64
     dd 0xEE05C052, 0x00000046 ; global_load_b128 v[70:73], v2, s[82:83] offset:0
     dd 0x00000002
     dd 0xBF09021C             ; s_cmp_ge_u32 s28, s2
-    R4_S_CBRANCH_SCC1 .h1_2
+    R4_S_CBRANCH_SCC1 .h1_4
     dd 0xBF09921D             ; s_cmp_ge_u32 s29, 18
-    R4_S_CBRANCH_SCC1 .h1_2
+    R4_S_CBRANCH_SCC1 .h1_4
     dd 0xBF07801E             ; s_cmp_lg_u32 s30, 0
-    R4_S_CBRANCH_SCC1 .h1_2
+    R4_S_CBRANCH_SCC1 .h1_4
     dd 0xD761004E, 0x020100F2 ; v_writelane_b32 v78, 0x3f800000, 0
     dd 0xD761004F, 0x020100FF ; v_writelane_b32 v79, 0x3f4e4bad, 0
     dd 0x3F4E4BAD
@@ -296,7 +315,7 @@ bits 64
     dd 0x35CEAF80
     dd 0xD761004F, 0x02013EFF ; v_writelane_b32 v79, 0x35a68e49, 31
     dd 0x35A68E49
-.h1_2:
+.h1_4:
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0x84508C26             ; s_lshl_b32 s80, s38, 12
     dd 0x88D05008             ; s_lshl4_add_u32 s80, s8, s80
@@ -370,11 +389,11 @@ bits 64
     dd 0x98A23E3C             ; s_cselect_b64 s[34:35], s[60:61], s[62:63]
     dd 0x98A44240             ; s_cselect_b64 s[36:37], s[64:65], s[66:67]
     dd 0xBF09021C             ; s_cmp_ge_u32 s28, s2
-    R4_S_CBRANCH_SCC1 .h2_3
+    R4_S_CBRANCH_SCC1 .h2_5
     dd 0xBF09921D             ; s_cmp_ge_u32 s29, 18
-    R4_S_CBRANCH_SCC1 .h2_3
+    R4_S_CBRANCH_SCC1 .h2_5
     dd 0xBF07801E             ; s_cmp_lg_u32 s30, 0
-    R4_S_CBRANCH_SCC1 .h2_3
+    R4_S_CBRANCH_SCC1 .h2_5
     dd 0x7FF80C20             ; v_cvt_f32_u32_e32 v252, s32
     dd 0x11FA9DFC             ; v_mul_f32_e32 v253, v252, v78
     dd 0x11FBFAF8             ; v_mul_f32_e32 v253, 0.15915494, v253
@@ -386,7 +405,7 @@ bits 64
     dd 0x7FFC41FE             ; v_fract_f32_e32 v254, v254
     dd 0x7E986DFE             ; v_cos_f32_e32 v76, v254
     dd 0x7E9A6BFE             ; v_sin_f32_e32 v77, v254
-.h2_3:
+.h2_5:
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0xF4005500, 0xF8000080 ; s_load_b128 s[84:87], s[0:1], 0x80
     dd 0xF4001600, 0xF8000098 ; s_load_b32 s88, s[0:1], 0x98
@@ -512,16 +531,16 @@ bits 64
     dd 0x7FFA023F             ; v_mov_b32_e32 v253, s63
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE9009F             ; s_mov_b32 s105, 31
-.sl_4:
+.sl_6:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068168             ; s_cmp_eq_u32 s104, 1
-    R4_S_CBRANCH_SCC1 .sd_5
+    R4_S_CBRANCH_SCC1 .sd_7
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_6
+    R4_S_CBRANCH_SCC1 .tk_8
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -533,14 +552,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_6
+    R4_S_CBRANCH_SCC1 .tk_8
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_6:
+.tk_8:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_4
-.sd_5:
+    R4_S_BRANCH .sl_6
+.sd_7:
     dd 0x37F8008F             ; v_and_b32_e32 v252, 15, v0
     dd 0xD6460044, 0x040D13FC ; v_lshl_add_u32 v68, v252, 9, v3
     dd 0x4A88883E             ; v_add_nc_u32_e32 v68, s62, v68
@@ -572,16 +591,16 @@ bits 64
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE90091             ; s_mov_b32 s105, 17
-.sl_7:
+.sl_9:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D800C4, 0xFC000001 ; ds_load_b32 v252, v1 offset:196
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF098868             ; s_cmp_ge_u32 s104, 8
-    R4_S_CBRANCH_SCC1 .sd_8
+    R4_S_CBRANCH_SCC1 .sd_10
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_9
+    R4_S_CBRANCH_SCC1 .tk_11
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -593,14 +612,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_9
+    R4_S_CBRANCH_SCC1 .tk_11
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_9:
+.tk_11:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_7
-.sd_8:
+    R4_S_BRANCH .sl_9
+.sd_10:
     dd 0xDBFC0000, 0x04000058 ; ds_load_b128 v[4:7], v88 offset:0
     dd 0xDBFC0200, 0x08000058 ; ds_load_b128 v[8:11], v88 offset:512
     dd 0xDBFC0400, 0x0C000058 ; ds_load_b128 v[12:15], v88 offset:1024
@@ -624,16 +643,16 @@ bits 64
     dd 0x7FFA023F             ; v_mov_b32_e32 v253, s63
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE9009F             ; s_mov_b32 s105, 31
-.sl_10:
+.sl_12:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068268             ; s_cmp_eq_u32 s104, 2
-    R4_S_CBRANCH_SCC1 .sd_11
+    R4_S_CBRANCH_SCC1 .sd_13
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_12
+    R4_S_CBRANCH_SCC1 .tk_14
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -645,14 +664,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_12
+    R4_S_CBRANCH_SCC1 .tk_14
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_12:
+.tk_14:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_10
-.sd_11:
+    R4_S_BRANCH .sl_12
+.sd_13:
     dd 0x37F8008F             ; v_and_b32_e32 v252, 15, v0
     dd 0xD6460044, 0x040D13FC ; v_lshl_add_u32 v68, v252, 9, v3
     dd 0x4A88883E             ; v_add_nc_u32_e32 v68, s62, v68
@@ -712,7 +731,7 @@ bits 64
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
-    R4_S_CBRANCH_SCC1 .q1_13
+    R4_S_CBRANCH_SCC1 .q1_15
     dd 0xDBFC0000, 0x5A000058 ; ds_load_b128 v[90:93], v88 offset:0
     dd 0xDBFC0200, 0x5E000058 ; ds_load_b128 v[94:97], v88 offset:512
     dd 0xDBFC0400, 0x62000058 ; ds_load_b128 v[98:101], v88 offset:1024
@@ -729,7 +748,7 @@ bits 64
     dd 0xDBFC1A00, 0x8E000058 ; ds_load_b128 v[142:145], v88 offset:6656
     dd 0xDBFC1C00, 0x92000058 ; ds_load_b128 v[146:149], v88 offset:7168
     dd 0xDBFC1E00, 0x96000058 ; ds_load_b128 v[150:153], v88 offset:7680
-.q1_13:
+.q1_15:
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
     dd 0x7FFA023F             ; v_mov_b32_e32 v253, s63
@@ -768,7 +787,7 @@ bits 64
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
-    R4_S_CBRANCH_SCC1 .q2_14
+    R4_S_CBRANCH_SCC1 .q2_16
     dd 0x8561820B             ; s_lshr_b32 s97, s11, 2
     dd 0x801AFF0E, 0x00800000 ; s_add_co_u32 s26, s14, 0x800000
     dd 0x821B800F             ; s_add_co_ci_u32 s27, s15, 0
@@ -791,16 +810,16 @@ bits 64
     dd 0x7FFA0240             ; v_mov_b32_e32 v253, s64
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE9009F             ; s_mov_b32 s105, 31
-.sl_16:
+.sl_18:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068368             ; s_cmp_eq_u32 s104, 3
-    R4_S_CBRANCH_SCC1 .sd_17
+    R4_S_CBRANCH_SCC1 .sd_19
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_18
+    R4_S_CBRANCH_SCC1 .tk_20
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -812,14 +831,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_18
+    R4_S_CBRANCH_SCC1 .tk_20
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_18:
+.tk_20:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_16
-.sd_17:
+    R4_S_BRANCH .sl_18
+.sd_19:
     dd 0x37F8008F             ; v_and_b32_e32 v252, 15, v0
     dd 0xD6460044, 0x040D13FC ; v_lshl_add_u32 v68, v252, 9, v3
     dd 0x4A88883F             ; v_add_nc_u32_e32 v68, s63, v68
@@ -848,16 +867,16 @@ bits 64
     dd 0x7FFA0242             ; v_mov_b32_e32 v253, s66
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE9009F             ; s_mov_b32 s105, 31
-.sl_19:
+.sl_21:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068368             ; s_cmp_eq_u32 s104, 3
-    R4_S_CBRANCH_SCC1 .sd_20
+    R4_S_CBRANCH_SCC1 .sd_22
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_21
+    R4_S_CBRANCH_SCC1 .tk_23
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -869,14 +888,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_21
+    R4_S_CBRANCH_SCC1 .tk_23
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_21:
+.tk_23:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_19
-.sd_20:
+    R4_S_BRANCH .sl_21
+.sd_22:
     dd 0xCC6200DA, 0x1A02099A ; v_wmma_f32_16x16x32_bf16 v[218:225], v[154:161], v[4:11], 0
     dd 0xCC6200DA, 0x1F6A19A2 ; v_wmma_f32_16x16x32_bf16 v[218:225], v[162:169], v[12:19], v[218:225]
     dd 0xCC6200DA, 0x1F6A29AA ; v_wmma_f32_16x16x32_bf16 v[218:225], v[170:177], v[20:27], v[218:225]
@@ -943,13 +962,21 @@ bits 64
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
-    R4_S_BRANCH .q3_15
-.q2_14:
-.q3_15:
+    R4_S_BRANCH .q3_17
+.q2_16:
+.q3_17:
     dd 0xBFC60000             ; s_wait_dscnt 0
 ; ==== P2 heads
+.code1:
+    dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
+    R4_S_CBRANCH_SCC1 .ca_24
+    dd 0xF404A7C0, 0xF8000000 | ((.code2 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xF404A7C0, 0xF8000000 | ((.code2 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xF404A7C0, 0xF8000000 | ((.code2 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xF404A7C0, 0xF8000000 | ((.code2 + 12288 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+.ca_24:
     dd 0xBF09021C             ; s_cmp_ge_u32 s28, s2
-    R4_S_CBRANCH_SCC1 .he_22
+    R4_S_CBRANCH_SCC1 .he_25
     dd 0x8469931D             ; s_lshl_b32 s105, s29, 19
     dd 0x8018690E             ; s_add_co_u32 s24, s14, s105
     dd 0x8219800F             ; s_add_co_ci_u32 s25, s15, 0
@@ -959,7 +986,6 @@ bits 64
     dd 0x30880083             ; v_lshlrev_b32_e32 v68, 3, v0
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900A1             ; s_mov_b32 s105, 33
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
     dd 0xEE05C018, 0x00080004 ; global_load_b128 v[4:7], v2, s[24:25] offset:0 scope:SCOPE_DEV
     dd 0x00000002
     dd 0xEE05C018, 0x00080008 ; global_load_b128 v[8:11], v2, s[24:25] offset:512 scope:SCOPE_DEV
@@ -992,7 +1018,7 @@ bits 64
     dd 0x001C0002
     dd 0xEE05C018, 0x00080040 ; global_load_b128 v[64:67], v2, s[24:25] offset:7680 scope:SCOPE_DEV
     dd 0x001E0002
-.pt_28:
+.pt_31:
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBEE30080             ; s_mov_b32 s99, 0
     dd 0xD61E00FC, 0x041A0B04 ; v_max3_u32 v252, v4, v5, v6
@@ -1076,22 +1102,10 @@ bits 64
     dd 0xBF07806A             ; s_cmp_lg_u32 vcc_lo, 0
     dd 0x82636363             ; s_add_co_ci_u32 s99, s99, s99
     dd 0xBF068063             ; s_cmp_eq_u32 s99, 0
-    R4_S_CBRANCH_SCC1 .pd_29
-    dd 0x8B686563             ; s_and_b32 s104, s99, s101
-    R4_S_CBRANCH_SCC1 .pk_32
-    dd 0xBF068065             ; s_cmp_eq_u32 s101, 0
-    R4_S_CBRANCH_SCC1 .pf_31
-    dd 0xBEE40063             ; s_mov_b32 s100, s99
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
-    R4_S_BRANCH .pi_30
-.pf_31:
-    dd 0x80E86380             ; s_sub_co_u32 s104, 0, s99
-    dd 0x8B656863             ; s_and_b32 s101, s99, s104
-    dd 0xBEE40065             ; s_mov_b32 s100, s101
-.pk_32:
+    R4_S_CBRANCH_SCC1 .pd_32
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_33
+    R4_S_CBRANCH_SCC1 .tk_34
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x3f9f   ; va_vdst(3)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -1103,99 +1117,98 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_33
+    R4_S_CBRANCH_SCC1 .tk_34
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_33:
+.tk_34:
     dd 0xBE805807             ; s_sleep_var s7
-.pi_30:
-    dd 0xBF0D8F64             ; s_bitcmp1_b32 s100, 15
-    R4_S_CBRANCH_SCC0 .ps_34
+    dd 0xBF0D8F63             ; s_bitcmp1_b32 s99, 15
+    R4_S_CBRANCH_SCC0 .ps_35
     dd 0xEE05C018, 0x00080004 ; global_load_b128 v[4:7], v2, s[24:25] offset:0 scope:SCOPE_DEV
     dd 0x00000002
-.ps_34:
-    dd 0xBF0D8E64             ; s_bitcmp1_b32 s100, 14
-    R4_S_CBRANCH_SCC0 .ps_35
+.ps_35:
+    dd 0xBF0D8E63             ; s_bitcmp1_b32 s99, 14
+    R4_S_CBRANCH_SCC0 .ps_36
     dd 0xEE05C018, 0x00080008 ; global_load_b128 v[8:11], v2, s[24:25] offset:512 scope:SCOPE_DEV
     dd 0x00020002
-.ps_35:
-    dd 0xBF0D8D64             ; s_bitcmp1_b32 s100, 13
-    R4_S_CBRANCH_SCC0 .ps_36
+.ps_36:
+    dd 0xBF0D8D63             ; s_bitcmp1_b32 s99, 13
+    R4_S_CBRANCH_SCC0 .ps_37
     dd 0xEE05C018, 0x0008000C ; global_load_b128 v[12:15], v2, s[24:25] offset:1024 scope:SCOPE_DEV
     dd 0x00040002
-.ps_36:
-    dd 0xBF0D8C64             ; s_bitcmp1_b32 s100, 12
-    R4_S_CBRANCH_SCC0 .ps_37
+.ps_37:
+    dd 0xBF0D8C63             ; s_bitcmp1_b32 s99, 12
+    R4_S_CBRANCH_SCC0 .ps_38
     dd 0xEE05C018, 0x00080010 ; global_load_b128 v[16:19], v2, s[24:25] offset:1536 scope:SCOPE_DEV
     dd 0x00060002
-.ps_37:
-    dd 0xBF0D8B64             ; s_bitcmp1_b32 s100, 11
-    R4_S_CBRANCH_SCC0 .ps_38
+.ps_38:
+    dd 0xBF0D8B63             ; s_bitcmp1_b32 s99, 11
+    R4_S_CBRANCH_SCC0 .ps_39
     dd 0xEE05C018, 0x00080014 ; global_load_b128 v[20:23], v2, s[24:25] offset:2048 scope:SCOPE_DEV
     dd 0x00080002
-.ps_38:
-    dd 0xBF0D8A64             ; s_bitcmp1_b32 s100, 10
-    R4_S_CBRANCH_SCC0 .ps_39
+.ps_39:
+    dd 0xBF0D8A63             ; s_bitcmp1_b32 s99, 10
+    R4_S_CBRANCH_SCC0 .ps_40
     dd 0xEE05C018, 0x00080018 ; global_load_b128 v[24:27], v2, s[24:25] offset:2560 scope:SCOPE_DEV
     dd 0x000A0002
-.ps_39:
-    dd 0xBF0D8964             ; s_bitcmp1_b32 s100, 9
-    R4_S_CBRANCH_SCC0 .ps_40
+.ps_40:
+    dd 0xBF0D8963             ; s_bitcmp1_b32 s99, 9
+    R4_S_CBRANCH_SCC0 .ps_41
     dd 0xEE05C018, 0x0008001C ; global_load_b128 v[28:31], v2, s[24:25] offset:3072 scope:SCOPE_DEV
     dd 0x000C0002
-.ps_40:
-    dd 0xBF0D8864             ; s_bitcmp1_b32 s100, 8
-    R4_S_CBRANCH_SCC0 .ps_41
+.ps_41:
+    dd 0xBF0D8863             ; s_bitcmp1_b32 s99, 8
+    R4_S_CBRANCH_SCC0 .ps_42
     dd 0xEE05C018, 0x00080020 ; global_load_b128 v[32:35], v2, s[24:25] offset:3584 scope:SCOPE_DEV
     dd 0x000E0002
-.ps_41:
-    dd 0xBF0D8764             ; s_bitcmp1_b32 s100, 7
-    R4_S_CBRANCH_SCC0 .ps_42
+.ps_42:
+    dd 0xBF0D8763             ; s_bitcmp1_b32 s99, 7
+    R4_S_CBRANCH_SCC0 .ps_43
     dd 0xEE05C018, 0x00080024 ; global_load_b128 v[36:39], v2, s[24:25] offset:4096 scope:SCOPE_DEV
     dd 0x00100002
-.ps_42:
-    dd 0xBF0D8664             ; s_bitcmp1_b32 s100, 6
-    R4_S_CBRANCH_SCC0 .ps_43
+.ps_43:
+    dd 0xBF0D8663             ; s_bitcmp1_b32 s99, 6
+    R4_S_CBRANCH_SCC0 .ps_44
     dd 0xEE05C018, 0x00080028 ; global_load_b128 v[40:43], v2, s[24:25] offset:4608 scope:SCOPE_DEV
     dd 0x00120002
-.ps_43:
-    dd 0xBF0D8564             ; s_bitcmp1_b32 s100, 5
-    R4_S_CBRANCH_SCC0 .ps_44
+.ps_44:
+    dd 0xBF0D8563             ; s_bitcmp1_b32 s99, 5
+    R4_S_CBRANCH_SCC0 .ps_45
     dd 0xEE05C018, 0x0008002C ; global_load_b128 v[44:47], v2, s[24:25] offset:5120 scope:SCOPE_DEV
     dd 0x00140002
-.ps_44:
-    dd 0xBF0D8464             ; s_bitcmp1_b32 s100, 4
-    R4_S_CBRANCH_SCC0 .ps_45
+.ps_45:
+    dd 0xBF0D8463             ; s_bitcmp1_b32 s99, 4
+    R4_S_CBRANCH_SCC0 .ps_46
     dd 0xEE05C018, 0x00080030 ; global_load_b128 v[48:51], v2, s[24:25] offset:5632 scope:SCOPE_DEV
     dd 0x00160002
-.ps_45:
-    dd 0xBF0D8364             ; s_bitcmp1_b32 s100, 3
-    R4_S_CBRANCH_SCC0 .ps_46
+.ps_46:
+    dd 0xBF0D8363             ; s_bitcmp1_b32 s99, 3
+    R4_S_CBRANCH_SCC0 .ps_47
     G1250_S_WAIT_ALU 0x7f9f   ; va_vdst(7)
     dd 0xEE05C018, 0x00080034 ; global_load_b128 v[52:55], v2, s[24:25] offset:6144 scope:SCOPE_DEV
     dd 0x00180002
-.ps_46:
-    dd 0xBF0D8264             ; s_bitcmp1_b32 s100, 2
-    R4_S_CBRANCH_SCC0 .ps_47
+.ps_47:
+    dd 0xBF0D8263             ; s_bitcmp1_b32 s99, 2
+    R4_S_CBRANCH_SCC0 .ps_48
     G1250_S_WAIT_ALU 0x6f9f   ; va_vdst(6)
     dd 0xEE05C018, 0x00080038 ; global_load_b128 v[56:59], v2, s[24:25] offset:6656 scope:SCOPE_DEV
     dd 0x001A0002
-.ps_47:
-    dd 0xBF0D8164             ; s_bitcmp1_b32 s100, 1
-    R4_S_CBRANCH_SCC0 .ps_48
+.ps_48:
+    dd 0xBF0D8163             ; s_bitcmp1_b32 s99, 1
+    R4_S_CBRANCH_SCC0 .ps_49
     G1250_S_WAIT_ALU 0x5f9f   ; va_vdst(5)
     dd 0xEE05C018, 0x0008003C ; global_load_b128 v[60:63], v2, s[24:25] offset:7168 scope:SCOPE_DEV
     dd 0x001C0002
-.ps_48:
-    dd 0xBF0D8064             ; s_bitcmp1_b32 s100, 0
-    R4_S_CBRANCH_SCC0 .ps_49
+.ps_49:
+    dd 0xBF0D8063             ; s_bitcmp1_b32 s99, 0
+    R4_S_CBRANCH_SCC0 .ps_50
     G1250_S_WAIT_ALU 0x4f9f   ; va_vdst(4)
     dd 0xEE05C018, 0x00080040 ; global_load_b128 v[64:67], v2, s[24:25] offset:7680 scope:SCOPE_DEV
     dd 0x001E0002
-.ps_49:
-    R4_S_BRANCH .pt_28
-.pd_29:
+.ps_50:
+    R4_S_BRANCH .pt_31
+.pd_32:
     dd 0xCC294004, 0x1A021104 ; v_pk_add_f32 v[4:5], v[4:5], v[8:9]
     dd 0xCC294006, 0x1A021506 ; v_pk_add_f32 v[6:7], v[6:7], v[10:11]
     dd 0xCC294004, 0x1A021904 ; v_pk_add_f32 v[4:5], v[4:5], v[12:13]
@@ -1228,7 +1241,7 @@ bits 64
     dd 0xCC294006, 0x1A028506 ; v_pk_add_f32 v[6:7], v[6:7], v[66:67]
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0xBF09921D             ; s_cmp_ge_u32 s29, 18
-    R4_S_CBRANCH_SCC1 .hv_23
+    R4_S_CBRANCH_SCC1 .hv_26
 ; Q, K: x * rsqrt(mean x^2 + 1e-12) * norm
     dd 0x109C0904             ; v_mul_f32_e32 v78, v4, v4
     dd 0x569C0B05             ; v_fmac_f32_e32 v78, v5, v5
@@ -1243,6 +1256,7 @@ bits 64
     dd 0x109C9CFF, 0x3C000000 ; v_mul_f32_e32 v78, 0x3c000000, v78
     dd 0x069C9CFF, 0x2B8CBCCC ; v_add_f32_e32 v78, 0x2b8cbccc, v78
     dd 0x7E9C5D4E             ; v_rsq_f32_e32 v78, v78
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10089D04             ; v_mul_f32_e32 v4, v4, v78
     dd 0x100A9D05             ; v_mul_f32_e32 v5, v5, v78
     dd 0x100C9D06             ; v_mul_f32_e32 v6, v6, v78
@@ -1252,7 +1266,7 @@ bits 64
     dd 0x100C9106             ; v_mul_f32_e32 v6, v6, v72
     dd 0x100E9307             ; v_mul_f32_e32 v7, v7, v73
     dd 0xBF07801E             ; s_cmp_lg_u32 s30, 0
-    R4_S_CBRANCH_SCC1 .hr_27
+    R4_S_CBRANCH_SCC1 .hr_30
     dd 0x109C9504             ; v_mul_f32_e32 v78, v4, v74
     dd 0x109E9705             ; v_mul_f32_e32 v79, v5, v75
     dd 0x089C9F4E             ; v_sub_f32_e32 v78, v78, v79
@@ -1267,9 +1281,9 @@ bits 64
     dd 0x569E9907             ; v_fmac_f32_e32 v79, v7, v76
     dd 0x7E0C034E             ; v_mov_b32_e32 v6, v78
     dd 0x7E0E034F             ; v_mov_b32_e32 v7, v79
-.hr_27:
+.hr_30:
     dd 0xBF09901D             ; s_cmp_ge_u32 s29, 16
-    R4_S_CBRANCH_SCC1 .hk_24
+    R4_S_CBRANCH_SCC1 .hk_27
 ; Q / sqrt(128) -> QH, 8 copies
     dd 0x801AFF0E, 0x00800000 ; s_add_co_u32 s26, s14, 0x800000
     dd 0x821B800F             ; s_add_co_ci_u32 s27, s15, 0
@@ -1302,9 +1316,9 @@ bits 64
     dd 0x38000044
     dd 0xEE06C01A, 0x29080000 ; global_store_b64 v68, v[82:83], s[26:27] offset:3932160 scope:SCOPE_DEV
     dd 0x3C000044
-    R4_S_BRANCH .he_22
-.hv_23:
-.hk_24:
+    R4_S_BRANCH .he_25
+.hv_26:
+.hk_27:
 ; K, V: index in the page plane = (page * 16 + (pos & 15)) * 2 + kv head
     dd 0x8B558F20             ; s_and_b32 s85, s32, 15
     dd 0x8B54811D             ; s_and_b32 s84, s29, 1
@@ -1313,19 +1327,19 @@ bits 64
     dd 0x87565456             ; s_lshl1_add_u32 s86, s86, s84
     dd 0xBED70080             ; s_mov_b32 s87, 0
     dd 0xBF07801E             ; s_cmp_lg_u32 s30, 0
-    R4_S_CBRANCH_SCC1 .h8_25
+    R4_S_CBRANCH_SCC1 .h8_28
     dd 0xD76D0052, 0x02020B04 ; v_cvt_pk_bf16_f32 v82, v4, v5
     dd 0xD76D0053, 0x02020F06 ; v_cvt_pk_bf16_f32 v83, v6, v7
     dd 0xBF06C11F             ; s_cmp_eq_u32 s31, -1
-    R4_S_CBRANCH_SCC1 .hn_26
+    R4_S_CBRANCH_SCC1 .hn_29
     dd 0x84D68856             ; s_lshl_b64 s[86:87], s[86:87], 8
     dd 0x801A5622             ; s_add_co_u32 s26, s34, s86
     dd 0x821B5723             ; s_add_co_ci_u32 s27, s35, s87
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE06C01A, 0x29080000 ; global_store_b64 v68, v[82:83], s[26:27] offset:0 scope:SCOPE_DEV
     dd 0x00000044
-    R4_S_BRANCH .hn_26
-.h8_25:
+    R4_S_BRANCH .hn_29
+.h8_28:
 ; FP8: scale = amax / 440 (1 if amax is 0), codes = x * 440 / amax
     dd 0xD516034E, 0x02020B04 ; v_max_num_f32_e64 v78, |v4|, |v5|
     dd 0xD516034F, 0x02020F06 ; v_max_num_f32_e64 v79, |v6|, |v7|
@@ -1338,6 +1352,7 @@ bits 64
     dd 0x2C9C9F4E             ; v_max_num_f32_e32 v78, v78, v79
     dd 0x109E9CFF, 0x3B14F209 ; v_mul_f32_e32 v79, 0x3b14f209, v78
     dd 0x7EA0554E             ; v_rcp_f32_e32 v80, v78
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10A0A0FF, 0x43DC0000 ; v_mul_f32_e32 v80, 0x43dc0000, v80
     dd 0x7C949C80             ; v_cmp_eq_u32_e32 vcc_lo, 0, v78
     dd 0xD501004F, 0x01A9E54F ; v_cndmask_b32_e64 v79, v79, 1.0, vcc_lo
@@ -1360,7 +1375,7 @@ bits 64
     dd 0xD76D0052, 0x02020B04 ; v_cvt_pk_bf16_f32 v82, v4, v5
     dd 0xD76D0053, 0x02020F06 ; v_cvt_pk_bf16_f32 v83, v6, v7
     dd 0xBF06C11F             ; s_cmp_eq_u32 s31, -1
-    R4_S_CBRANCH_SCC1 .hp_50
+    R4_S_CBRANCH_SCC1 .hp_51
     dd 0x84D68756             ; s_lshl_b64 s[86:87], s[86:87], 7
     dd 0x801A5622             ; s_add_co_u32 s26, s34, s86
     dd 0x821B5723             ; s_add_co_ci_u32 s27, s35, s87
@@ -1379,8 +1394,8 @@ bits 64
     dd 0x00000001
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
-.hp_50:
-.hn_26:
+.hp_51:
+.hn_29:
     dd 0x801AFF0E, 0x00800000 ; s_add_co_u32 s26, s14, 0x800000
     dd 0x821B800F             ; s_add_co_ci_u32 s27, s15, 0
     dd 0x84698A1C             ; s_lshl_b32 s105, s28, 10
@@ -1392,19 +1407,19 @@ bits 64
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE06C01A, 0x29080000 ; global_store_b64 v68, v[82:83], s[26:27] offset:4190208 scope:SCOPE_DEV
     dd 0x3FF00044
-.he_22:
+.he_25:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900A2             ; s_mov_b32 s105, 34
-.sl_51:
+.sl_52:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D800E8, 0xFC000001 ; ds_load_b32 v252, v1 offset:232
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF098868             ; s_cmp_ge_u32 s104, 8
-    R4_S_CBRANCH_SCC1 .sd_52
+    R4_S_CBRANCH_SCC1 .sd_53
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_53
+    R4_S_CBRANCH_SCC1 .tk_54
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -1416,19 +1431,29 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_53
+    R4_S_CBRANCH_SCC1 .tk_54
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_53:
+.tk_54:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_51
-.sd_52:
+    R4_S_BRANCH .sl_52
+.sd_53:
 ; ==== P3 attention
+.code2:
+    dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
+    R4_S_CBRANCH_SCC1 .ca_55
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code3 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code3 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code3 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+.ca_55:
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0xBF068032             ; s_cmp_eq_u32 s50, 0
-    R4_S_CBRANCH_SCC1 .p3_end_54
+    R4_S_CBRANCH_SCC1 .p3_end_56
     dd 0xF4004808, 0xF8000030 ; s_load_b128 s[32:35], s[16:17], 48
     dd 0x9318FF30, 0x00080008 ; s_bfe_u32 s24, s48, 0x80008
     dd 0x80198132             ; s_add_co_u32 s25, s50, 1
@@ -1455,7 +1480,7 @@ bits 64
     dd 0x982F2F80             ; s_cselect_b32 s47, 0, s47
     dd 0x8C1C581C             ; s_or_b32 s28, s28, s88
     dd 0xBF068026             ; s_cmp_eq_u32 s38, 0
-    R4_S_CBRANCH_SCC1 .p3_ns_55
+    R4_S_CBRANCH_SCC1 .p3_ns_57
     dd 0x8459872C             ; s_lshl_b32 s89, s44, 7
     dd 0x845A872D             ; s_lshl_b32 s90, s45, 7
     dd 0x7FD4025A             ; v_mov_b32_e32 v234, s90
@@ -1491,7 +1516,7 @@ bits 64
     dd 0x000000EB
     dd 0xEE050022, 0x000000E7 ; global_load_b32 v231, v235, s[34:35] offset:0
     dd 0x000000EB
-.p3_ns_55:
+.p3_ns_57:
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0x37F8008F             ; v_and_b32_e32 v252, 15, v0
     dd 0x33FA0084             ; v_lshrrev_b32_e32 v253, 4, v0
@@ -1508,7 +1533,7 @@ bits 64
     dd 0x4BEBFC59             ; v_add_nc_u32_e32 v245, s89, v254
     dd 0x85598209             ; s_lshr_b32 s89, s9, 2
     dd 0xBF068026             ; s_cmp_eq_u32 s38, 0
-    R4_S_CBRANCH_SCC1 .p3_ls_56
+    R4_S_CBRANCH_SCC1 .p3_ls_58
     dd 0x9659FF59, 0x00000090 ; s_mul_i32 s89, s89, 144
     dd 0x17FDF8FF, 0x00000120 ; v_mul_u32_u24_e32 v254, 0x120, v252
     dd 0xD64600FE, 0x07F909FD ; v_lshl_add_u32 v254, v253, 4, v254
@@ -1521,8 +1546,8 @@ bits 64
     dd 0x37FC0084             ; v_and_b32_e32 v254, 4, v0
     dd 0xD64600FC, 0x07F103FE ; v_lshl_add_u32 v252, v254, 1, v252
     dd 0x4BEFF859             ; v_add_nc_u32_e32 v247, s89, v252
-    R4_S_BRANCH .p3_le_57
-.p3_ls_56:
+    R4_S_BRANCH .p3_le_59
+.p3_ls_58:
     dd 0x9659FF59, 0x00000110 ; s_mul_i32 s89, s89, 272
     dd 0x17FDF8FF, 0x00000220 ; v_mul_u32_u24_e32 v254, 0x220, v252
     dd 0xD64600FE, 0x07F90BFD ; v_lshl_add_u32 v254, v253, 5, v254
@@ -1533,7 +1558,7 @@ bits 64
     dd 0x37FC0088             ; v_and_b32_e32 v254, 8, v0
     dd 0xD64600FC, 0x07F103FE ; v_lshl_add_u32 v252, v254, 1, v252
     dd 0x4BEFF859             ; v_add_nc_u32_e32 v247, s89, v252
-.p3_le_57:
+.p3_le_59:
     dd 0x7E083A80             ; v_mov_b64_e32 v[4:5], 0
     dd 0x7E0C3A80             ; v_mov_b64_e32 v[6:7], 0
     G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)
@@ -1689,7 +1714,7 @@ bits 64
     dd 0x00000002
     dd 0xEE05C056, 0x000800A8 ; global_load_b128 v[168:171], v2, s[86:87] offset:0 scope:SCOPE_DEV
     dd 0x00000002
-.pt_58:
+.pt_60:
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBEE30080             ; s_mov_b32 s99, 0
     dd 0xD61E00FC, 0x061B0B84 ; v_max3_u32 v252, v132, v133, v134
@@ -1743,22 +1768,22 @@ bits 64
     dd 0xBF07806A             ; s_cmp_lg_u32 vcc_lo, 0
     dd 0x82636363             ; s_add_co_ci_u32 s99, s99, s99
     dd 0xBF068063             ; s_cmp_eq_u32 s99, 0
-    R4_S_CBRANCH_SCC1 .pd_59
+    R4_S_CBRANCH_SCC1 .pd_61
     dd 0x8B686563             ; s_and_b32 s104, s99, s101
-    R4_S_CBRANCH_SCC1 .pk_62
+    R4_S_CBRANCH_SCC1 .pk_64
     dd 0xBF068065             ; s_cmp_eq_u32 s101, 0
-    R4_S_CBRANCH_SCC1 .pf_61
+    R4_S_CBRANCH_SCC1 .pf_63
     dd 0xBEE40063             ; s_mov_b32 s100, s99
     dd 0xBEE50080             ; s_mov_b32 s101, 0
-    R4_S_BRANCH .pi_60
-.pf_61:
+    R4_S_BRANCH .pi_62
+.pf_63:
     dd 0x80E86380             ; s_sub_co_u32 s104, 0, s99
     dd 0x8B656863             ; s_and_b32 s101, s99, s104
     dd 0xBEE40065             ; s_mov_b32 s100, s101
-.pk_62:
+.pk_64:
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_63
+    R4_S_CBRANCH_SCC1 .tk_65
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x1f9f   ; va_vdst(1)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -1770,71 +1795,71 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_63
+    R4_S_CBRANCH_SCC1 .tk_65
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_63:
+.tk_65:
     dd 0xBE805807             ; s_sleep_var s7
-.pi_60:
+.pi_62:
     dd 0xBF0D8964             ; s_bitcmp1_b32 s100, 9
-    R4_S_CBRANCH_SCC0 .ps_64
+    R4_S_CBRANCH_SCC0 .ps_66
     dd 0xEE05C050, 0x00080084 ; global_load_b128 v[132:135], v172, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000AC
-.ps_64:
+.ps_66:
     dd 0xBF0D8864             ; s_bitcmp1_b32 s100, 8
-    R4_S_CBRANCH_SCC0 .ps_65
+    R4_S_CBRANCH_SCC0 .ps_67
     dd 0xEE05C050, 0x00080088 ; global_load_b128 v[136:139], v173, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000AD
-.ps_65:
+.ps_67:
     dd 0xBF0D8764             ; s_bitcmp1_b32 s100, 7
-    R4_S_CBRANCH_SCC0 .ps_66
+    R4_S_CBRANCH_SCC0 .ps_68
     dd 0xEE05C050, 0x0008008C ; global_load_b128 v[140:143], v174, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000AE
-.ps_66:
+.ps_68:
     dd 0xBF0D8664             ; s_bitcmp1_b32 s100, 6
-    R4_S_CBRANCH_SCC0 .ps_67
+    R4_S_CBRANCH_SCC0 .ps_69
     dd 0xEE05C050, 0x00080090 ; global_load_b128 v[144:147], v175, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000AF
-.ps_67:
+.ps_69:
     dd 0xBF0D8564             ; s_bitcmp1_b32 s100, 5
-    R4_S_CBRANCH_SCC0 .ps_68
+    R4_S_CBRANCH_SCC0 .ps_70
     G1250_S_WAIT_ALU 0xdf9f   ; va_vdst(13)
     dd 0xEE05C050, 0x00080094 ; global_load_b128 v[148:151], v176, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000B0
-.ps_68:
+.ps_70:
     dd 0xBF0D8464             ; s_bitcmp1_b32 s100, 4
-    R4_S_CBRANCH_SCC0 .ps_69
+    R4_S_CBRANCH_SCC0 .ps_71
     G1250_S_WAIT_ALU 0xcf9f   ; va_vdst(12)
     dd 0xEE05C050, 0x00080098 ; global_load_b128 v[152:155], v177, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000B1
-.ps_69:
+.ps_71:
     dd 0xBF0D8364             ; s_bitcmp1_b32 s100, 3
-    R4_S_CBRANCH_SCC0 .ps_70
+    R4_S_CBRANCH_SCC0 .ps_72
     G1250_S_WAIT_ALU 0xbf9f   ; va_vdst(11)
     dd 0xEE05C050, 0x0008009C ; global_load_b128 v[156:159], v178, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000B2
-.ps_70:
+.ps_72:
     dd 0xBF0D8264             ; s_bitcmp1_b32 s100, 2
-    R4_S_CBRANCH_SCC0 .ps_71
+    R4_S_CBRANCH_SCC0 .ps_73
     G1250_S_WAIT_ALU 0xaf9f   ; va_vdst(10)
     dd 0xEE05C050, 0x000800A0 ; global_load_b128 v[160:163], v179, s[80:81] offset:0 scope:SCOPE_DEV
     dd 0x000000B3
-.ps_71:
+.ps_73:
     dd 0xBF0D8164             ; s_bitcmp1_b32 s100, 1
-    R4_S_CBRANCH_SCC0 .ps_72
+    R4_S_CBRANCH_SCC0 .ps_74
     G1250_S_WAIT_ALU 0x3f9f   ; va_vdst(3)
     dd 0xEE05C052, 0x000800A4 ; global_load_b128 v[164:167], v2, s[82:83] offset:0 scope:SCOPE_DEV
     dd 0x00000002
-.ps_72:
+.ps_74:
     dd 0xBF0D8064             ; s_bitcmp1_b32 s100, 0
-    R4_S_CBRANCH_SCC0 .ps_73
+    R4_S_CBRANCH_SCC0 .ps_75
     G1250_S_WAIT_ALU 0x2f9f   ; va_vdst(2)
     dd 0xEE05C056, 0x000800A8 ; global_load_b128 v[168:171], v2, s[86:87] offset:0 scope:SCOPE_DEV
     dd 0x00000002
-.ps_73:
-    R4_S_BRANCH .pt_58
-.pd_59:
+.ps_75:
+    R4_S_BRANCH .pt_60
+.pd_61:
     dd 0x9658FF09, 0x00001100 ; s_mul_i32 s88, s9, 4352
     dd 0x8058FF58, 0x00028000 ; s_add_co_u32 s88, s88, 0x28000
     dd 0x33580084             ; v_lshrrev_b32_e32 v172, 4, v0
@@ -1867,16 +1892,16 @@ bits 64
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900B1             ; s_mov_b32 s105, 49
-.sl_74:
+.sl_76:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D800CC, 0xFC000001 ; ds_load_b32 v252, v1 offset:204
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF098868             ; s_cmp_ge_u32 s104, 8
-    R4_S_CBRANCH_SCC1 .sd_75
+    R4_S_CBRANCH_SCC1 .sd_77
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_76
+    R4_S_CBRANCH_SCC1 .tk_78
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -1888,20 +1913,20 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_76
+    R4_S_CBRANCH_SCC1 .tk_78
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_76:
+.tk_78:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_74
-.sd_75:
+    R4_S_BRANCH .sl_76
+.sd_77:
     dd 0xBE9A002B             ; s_mov_b32 s26, s43
     dd 0xBE9D0081             ; s_mov_b32 s29, 1
     dd 0xBE9B0026             ; s_mov_b32 s27, s38
-.p3_top_77:
+.p3_top_79:
     dd 0xBF09191A             ; s_cmp_ge_u32 s26, s25
-    R4_S_CBRANCH_SCC1 .p3_new_78
+    R4_S_CBRANCH_SCC1 .p3_new_80
     dd 0xBFC70000             ; s_wait_kmcnt 0
 ; scales: take those of this block, load those of the next one, touch the one after it
     dd 0xBF06C134             ; s_cmp_eq_u32 s52, -1
@@ -1913,7 +1938,7 @@ bits 64
     dd 0x98353580             ; s_cselect_b32 s53, 0, s53
     dd 0x8C1C581C             ; s_or_b32 s28, s28, s88
     dd 0xBF068026             ; s_cmp_eq_u32 s38, 0
-    R4_S_CBRANCH_SCC1 .p3_a_81
+    R4_S_CBRANCH_SCC1 .p3_a_83
     dd 0xBFC00002             ; s_wait_loadcnt 2
     dd 0x11D1C8FF, 0x3FB8AA3B ; v_mul_f32_e32 v232, 0x3fb8aa3b, v228
     dd 0x7FD203E5             ; v_mov_b32_e32 v233, v229
@@ -1942,7 +1967,7 @@ bits 64
     dd 0xEE050022, 0x000000E7 ; global_load_b32 v231, v235, s[34:35] offset:0
     dd 0x000000EB
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
-.p3_a_81:
+.p3_a_83:
 ; mask needed: sliding, a missing page, or keys at and behind the cached length
     dd 0x871F311A             ; s_lshl1_add_u32 s31, s26, s49
     dd 0x841F841F             ; s_lshl_b32 s31, s31, 4
@@ -1954,7 +1979,7 @@ bits 64
     dd 0x8D588126             ; s_xor_b32 s88, s38, 1
     dd 0x8C1E581E             ; s_or_b32 s30, s30, s88
     dd 0xBF068026             ; s_cmp_eq_u32 s38, 0
-    R4_S_CBRANCH_SCC1 .p3_ks_82
+    R4_S_CBRANCH_SCC1 .p3_ks_84
     dd 0x8524821A             ; s_lshr_b32 s36, s26, 2
     dd 0x8B58831A             ; s_and_b32 s88, s26, 3
     dd 0x87258058             ; s_lshl1_add_u32 s37, s88, 0
@@ -1968,16 +1993,16 @@ bits 64
     dd 0x7FFA0242             ; v_mov_b32_e32 v253, s66
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900B2             ; s_mov_b32 s105, 50
-.sl_83:
+.sl_85:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_84
+    R4_S_CBRANCH_SCC1 .sd_86
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_85
+    R4_S_CBRANCH_SCC1 .tk_87
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -1989,14 +2014,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_85
+    R4_S_CBRANCH_SCC1 .tk_87
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_85:
+.tk_87:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_83
-.sd_84:
+    R4_S_BRANCH .sl_85
+.sd_86:
     dd 0x4BF1EC41             ; v_add_nc_u32_e32 v248, s65, v246
 ; S = q K^T, global block
     dd 0xDBFC0000, 0x840000F4 ; ds_load_b128 v[132:135], v244 offset:0
@@ -2088,16 +2113,16 @@ bits 64
     dd 0xBEE900B3             ; s_mov_b32 s105, 51
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
-.sl_86:
+.sl_88:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_87
+    R4_S_CBRANCH_SCC1 .sd_89
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_88
+    R4_S_CBRANCH_SCC1 .tk_90
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -2109,14 +2134,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_88
+    R4_S_CBRANCH_SCC1 .tk_90
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_88:
+.tk_90:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_86
-.sd_87:
+    R4_S_BRANCH .sl_88
+.sd_89:
     dd 0x87588C1A             ; s_lshl1_add_u32 s88, s26, 12
     dd 0x89D82A58             ; s_min_u32 s88, s88, s42
     dd 0x84588258             ; s_lshl_b32 s88, s88, 2
@@ -2173,8 +2198,8 @@ bits 64
     dd 0xCC1F64DE, 0x9FB35DDE ; v_pk_fma_f32 v[222:223], v[222:223], v[174:175], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
     dd 0xCC1F64E0, 0x9FB361E0 ; v_pk_fma_f32 v[224:225], v[224:225], v[176:177], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
     dd 0xCC1F64E2, 0x9FB365E2 ; v_pk_fma_f32 v[226:227], v[226:227], v[178:179], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    R4_S_BRANCH .p3_soft_80
-.p3_ks_82:
+    R4_S_BRANCH .p3_soft_82
+.p3_ks_84:
     dd 0x8524811A             ; s_lshr_b32 s36, s26, 1
     dd 0x8B58811A             ; s_and_b32 s88, s26, 1
     dd 0x87A58058             ; s_lshl2_add_u32 s37, s88, 0
@@ -2188,16 +2213,16 @@ bits 64
     dd 0x7FFA0244             ; v_mov_b32_e32 v253, s68
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900B2             ; s_mov_b32 s105, 50
-.sl_89:
+.sl_91:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_90
+    R4_S_CBRANCH_SCC1 .sd_92
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_91
+    R4_S_CBRANCH_SCC1 .tk_93
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -2209,14 +2234,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_91
+    R4_S_CBRANCH_SCC1 .tk_93
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_91:
+.tk_93:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_89
-.sd_90:
+    R4_S_BRANCH .sl_91
+.sd_92:
     dd 0x80258125             ; s_add_co_u32 s37, s37, 1
     dd 0x80648324             ; s_add_co_u32 s100, s36, 3
     dd 0x8B688164             ; s_and_b32 s104, s100, 1
@@ -2228,16 +2253,16 @@ bits 64
     dd 0x7FFA0246             ; v_mov_b32_e32 v253, s70
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900B2             ; s_mov_b32 s105, 50
-.sl_92:
+.sl_94:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_93
+    R4_S_CBRANCH_SCC1 .sd_95
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_94
+    R4_S_CBRANCH_SCC1 .tk_96
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -2249,14 +2274,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_94
+    R4_S_CBRANCH_SCC1 .tk_96
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_94:
+.tk_96:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_92
-.sd_93:
+    R4_S_BRANCH .sl_94
+.sd_95:
     dd 0x4BF1EC43             ; v_add_nc_u32_e32 v248, s67, v246
     dd 0x4BF3EC45             ; v_add_nc_u32_e32 v249, s69, v246
 ; S = q K^T, sliding block
@@ -2348,16 +2373,16 @@ bits 64
     dd 0x7FFA0244             ; v_mov_b32_e32 v253, s68
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900B3             ; s_mov_b32 s105, 51
-.sl_95:
+.sl_97:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_96
+    R4_S_CBRANCH_SCC1 .sd_98
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_97
+    R4_S_CBRANCH_SCC1 .tk_99
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -2369,14 +2394,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_97
+    R4_S_CBRANCH_SCC1 .tk_99
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_97:
+.tk_99:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_95
-.sd_96:
+    R4_S_BRANCH .sl_97
+.sd_98:
     dd 0x80258125             ; s_add_co_u32 s37, s37, 1
     dd 0x80648324             ; s_add_co_u32 s100, s36, 3
     dd 0x8B688164             ; s_and_b32 s104, s100, 1
@@ -2388,16 +2413,16 @@ bits 64
     dd 0x7FFA0246             ; v_mov_b32_e32 v253, s70
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900B3             ; s_mov_b32 s105, 51
-.sl_98:
+.sl_100:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_99
+    R4_S_CBRANCH_SCC1 .sd_101
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_100
+    R4_S_CBRANCH_SCC1 .tk_102
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -2409,14 +2434,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_100
+    R4_S_CBRANCH_SCC1 .tk_102
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_100:
+.tk_102:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_98
-.sd_99:
+    R4_S_BRANCH .sl_100
+.sd_101:
     dd 0x87588C1A             ; s_lshl1_add_u32 s88, s26, 12
     dd 0x89D82A58             ; s_min_u32 s88, s88, s42
     dd 0x84588258             ; s_lshl_b32 s88, s88, 2
@@ -2461,14 +2486,14 @@ bits 64
     dd 0xCC1F64DE, 0x9FB3E5DE ; v_pk_fma_f32 v[222:223], v[222:223], v[242:243], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
     dd 0xCC1F64E0, 0x9FB3E5E0 ; v_pk_fma_f32 v[224:225], v[224:225], v[242:243], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
     dd 0xCC1F64E2, 0x9FB3E5E2 ; v_pk_fma_f32 v[226:227], v[226:227], v[242:243], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    R4_S_BRANCH .p3_soft_80
-.p3_new_78:
+    R4_S_BRANCH .p3_soft_82
+.p3_new_80:
 ; no block left: half 1 of the last unit does the new rows, once
     dd 0xBF06821B             ; s_cmp_eq_u32 s27, 2
-    R4_S_CBRANCH_SCC1 .p3_done_79
+    R4_S_CBRANCH_SCC1 .p3_done_81
     dd 0x85589830             ; s_lshr_b32 s88, s48, 24
     dd 0x8B582B58             ; s_and_b32 s88, s88, s43
-    R4_S_CBRANCH_SCC0 .p3_done_79
+    R4_S_CBRANCH_SCC0 .p3_done_81
     dd 0xBE9B0082             ; s_mov_b32 s27, 2
     dd 0xBE9E0081             ; s_mov_b32 s30, 1
     dd 0xBE9C0080             ; s_mov_b32 s28, 0
@@ -2553,9 +2578,9 @@ bits 64
     dd 0xCC1F64DE, 0x9FB3E5DE ; v_pk_fma_f32 v[222:223], v[222:223], v[242:243], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
     dd 0xCC1F64E0, 0x9FB3E5E0 ; v_pk_fma_f32 v[224:225], v[224:225], v[242:243], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
     dd 0xCC1F64E2, 0x9FB3E5E2 ; v_pk_fma_f32 v[226:227], v[226:227], v[242:243], v[236:237] op_sel:[0,0,1] op_sel_hi:[1,1,1] neg_lo:[0,0,1] neg_hi:[0,0,1]
-.p3_soft_80:
+.p3_soft_82:
     dd 0xBF06801E             ; s_cmp_eq_u32 s30, 0
-    R4_S_CBRANCH_SCC1 .p3_sm_101
+    R4_S_CBRANCH_SCC1 .p3_sm_103
 ; mask: lo < c <= hi, c = key - first key - 8 h; blocks: hi = cached keys, new rows: hi = the row itself
     dd 0x33F80081             ; v_lshrrev_b32_e32 v252, 1, v0
     dd 0x37F9F888             ; v_and_b32_e32 v252, 8, v252
@@ -2671,7 +2696,7 @@ bits 64
     dd 0x8B6A556A             ; s_and_b32 vcc_lo, vcc_lo, s85
     dd 0x03A7A6FF, 0xFF800000 ; v_cndmask_b32_e32 v211, 0xff800000, v211, vcc_lo
     dd 0x03C7C6FF, 0xFF800000 ; v_cndmask_b32_e32 v227, 0xff800000, v227, vcc_lo
-.p3_sm_101:
+.p3_sm_103:
 ; is an S' over 64?
     dd 0xD62A00F2, 0x071B8BC4 ; v_max3_num_f32 v242, v196, v197, v198
     dd 0xD62A00F2, 0x07238FF2 ; v_max3_num_f32 v242, v242, v199, v200
@@ -2692,7 +2717,7 @@ bits 64
     dd 0x2DF9E7F2             ; v_max_num_f32_e32 v252, v242, v243
     dd 0x7C23F8FF, 0x42800000 ; v_cmp_lt_f32_e32 vcc_lo, 0x42800000, v252
     dd 0x8C6A1D6A             ; s_or_b32 vcc_lo, vcc_lo, s29
-    R4_S_CBRANCH_SCC0 .p3_sk_102
+    R4_S_CBRANCH_SCC0 .p3_sk_104
 ; move m to the maximum of this block (down only in rows that have seen no key)
     dd 0xD65C00FC, 0x00FC7DF2 ; v_permlanex16_b32 v252, v242, s62, s63
     dd 0x2DE5F9F2             ; v_max_num_f32_e32 v242, v242, v252
@@ -2706,6 +2731,7 @@ bits 64
     dd 0xD50100F2, 0x01A901F2 ; v_cndmask_b32_e64 v242, v242, 0, vcc_lo
     dd 0x07D9E5EC             ; v_add_f32_e32 v236, v236, v242
     dd 0xD5A500FE, 0x220101F2 ; v_exp_f32_e64 v254, -v242
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0xD50100FE, 0x0143FCF2 ; v_cndmask_b32_e64 v254, 1.0, v254, s80
     dd 0xD65C00FC, 0x00FC7DF3 ; v_permlanex16_b32 v252, v243, s62, s63
     dd 0x2DE7F9F3             ; v_max_num_f32_e32 v243, v243, v252
@@ -2719,6 +2745,7 @@ bits 64
     dd 0xD50100F3, 0x01A901F3 ; v_cndmask_b32_e64 v243, v243, 0, vcc_lo
     dd 0x07DBE7ED             ; v_add_f32_e32 v237, v237, v243
     dd 0xD5A500FF, 0x220101F3 ; v_exp_f32_e64 v255, -v243
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0xD50100FF, 0x0147FEF2 ; v_cndmask_b32_e64 v255, 1.0, v255, s81
     dd 0xCC2942C4, 0x4A03E5C4 ; v_pk_add_f32 v[196:197], v[196:197], v[242:243] op_sel:[0,0] op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
     dd 0xCC2942C6, 0x4A03E5C6 ; v_pk_add_f32 v[198:199], v[198:199], v[242:243] op_sel:[0,0] op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
@@ -2738,7 +2765,7 @@ bits 64
     dd 0xCC2952E2, 0x5A03E5E2 ; v_pk_add_f32 v[226:227], v[226:227], v[242:243] op_sel:[0,1] op_sel_hi:[1,1] neg_lo:[0,1] neg_hi:[0,1]
     dd 0x8B1D1E1D             ; s_and_b32 s29, s29, s30
     dd 0x8C505150             ; s_or_b32 s80, s80, s81
-    R4_S_CBRANCH_SCC0 .p3_sn_103
+    R4_S_CBRANCH_SCC0 .p3_sn_105
     dd 0xCC284004, 0x0A03FD04 ; v_pk_mul_f32 v[4:5], v[4:5], v[254:255] op_sel:[0,0] op_sel_hi:[1,0]
     dd 0xCC284006, 0x0A03FD06 ; v_pk_mul_f32 v[6:7], v[6:7], v[254:255] op_sel:[0,0] op_sel_hi:[1,0]
     dd 0xCC284008, 0x0A03FD08 ; v_pk_mul_f32 v[8:9], v[8:9], v[254:255] op_sel:[0,0] op_sel_hi:[1,0]
@@ -2805,8 +2832,8 @@ bits 64
     dd 0xCC285080, 0x1A03FD80 ; v_pk_mul_f32 v[128:129], v[128:129], v[254:255] op_sel:[0,1] op_sel_hi:[1,1]
     dd 0xCC285082, 0x1A03FD82 ; v_pk_mul_f32 v[130:131], v[130:131], v[254:255] op_sel:[0,1] op_sel_hi:[1,1]
     dd 0xCC2850F0, 0x1A03FDF0 ; v_pk_mul_f32 v[240:241], v[240:241], v[254:255] op_sel:[0,1] op_sel_hi:[1,1]
-.p3_sn_103:
-.p3_sk_102:
+.p3_sn_105:
+.p3_sk_104:
 ; P = 2^S'
     dd 0x7F884BC4             ; v_exp_f32_e32 v196, v196
     dd 0x7FA84BD4             ; v_exp_f32_e32 v212, v212
@@ -2857,9 +2884,9 @@ bits 64
     dd 0xCC2940EE, 0x1A03A5EE ; v_pk_add_f32 v[238:239], v[238:239], v[210:211]
     dd 0xCC2940F0, 0x1A03C5F0 ; v_pk_add_f32 v[240:241], v[240:241], v[226:227]
     dd 0xBF06801B             ; s_cmp_eq_u32 s27, 0
-    R4_S_CBRANCH_SCC1 .p3_vs_105
+    R4_S_CBRANCH_SCC1 .p3_vs_107
     dd 0xBF06821B             ; s_cmp_eq_u32 s27, 2
-    R4_S_CBRANCH_SCC1 .p3_vn_106
+    R4_S_CBRANCH_SCC1 .p3_vn_108
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
@@ -2956,8 +2983,8 @@ bits 64
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
-    R4_S_BRANCH .p3_nx_104
-.p3_vs_105:
+    R4_S_BRANCH .p3_nx_106
+.p3_vs_107:
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
@@ -3014,8 +3041,8 @@ bits 64
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
-    R4_S_BRANCH .p3_nx_104
-.p3_vn_106:
+    R4_S_BRANCH .p3_nx_106
+.p3_vn_108:
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0xD76D00C4, 0x02038BC4 ; v_cvt_pk_bf16_f32 v196, v196, v197
     dd 0xD76D00D4, 0x0203ABD4 ; v_cvt_pk_bf16_f32 v212, v212, v213
@@ -3057,11 +3084,11 @@ bits 64
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
     dd 0x7E000000             ; v_nop
-.p3_nx_104:
+.p3_nx_106:
     dd 0x801A821A             ; s_add_co_u32 s26, s26, 2
     dd 0x851C821C             ; s_lshr_b32 s28, s28, 2
-    R4_S_BRANCH .p3_top_77
-.p3_done_79:
+    R4_S_BRANCH .p3_top_79
+.p3_done_81:
     dd 0xBFC70000             ; s_wait_kmcnt 0
 ; sums of the rows; a row without a key gets m = -1e30
     dd 0x0789DFEE             ; v_add_f32_e32 v196, v238, v239
@@ -3115,16 +3142,16 @@ bits 64
     dd 0x7F980252             ; v_mov_b32_e32 v204, s82
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900B4             ; s_mov_b32 s105, 52
-.sl_107:
+.sl_109:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D800D0, 0xFC0000CC ; ds_load_b32 v252, v204 offset:208
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068268             ; s_cmp_eq_u32 s104, 2
-    R4_S_CBRANCH_SCC1 .sd_108
+    R4_S_CBRANCH_SCC1 .sd_110
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_109
+    R4_S_CBRANCH_SCC1 .tk_111
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -3136,14 +3163,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_109
+    R4_S_CBRANCH_SCC1 .tk_111
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_109:
+.tk_111:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_107
-.sd_108:
+    R4_S_BRANCH .sl_109
+.sd_110:
 ; the other wave's sum of tile 0
     dd 0x8D538109             ; s_xor_b32 s83, s9, 1
     dd 0x84508D53             ; s_lshl_b32 s80, s83, 13
@@ -3180,6 +3207,7 @@ bits 64
     dd 0xD61300CF, 0x073FA3CB ; v_fma_f32 v207, v203, v209, v207
     dd 0x2DA59EFF, 0x0DA24260 ; v_max_num_f32_e32 v210, 0x0da24260, v207
     dd 0x7FA455D2             ; v_rcp_f32_e32 v210, v210
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x11A1A5D0             ; v_mul_f32_e32 v208, v208, v210
     dd 0x11A3A5D1             ; v_mul_f32_e32 v209, v209, v210
     dd 0xCC284004, 0x0A03A104 ; v_pk_mul_f32 v[4:5], v[4:5], v[208:209] op_sel:[0,0] op_sel_hi:[1,0]
@@ -3362,46 +3390,56 @@ bits 64
     dd 0xEE074054, 0x52080000 ; global_store_b128 v214, v[164:167], s[84:85] offset:65536 scope:SCOPE_DEV
     dd 0x010000D6
     dd 0xBF0B8118             ; s_cmp_le_u32 s24, 1
-    R4_S_CBRANCH_SCC1 .p3_op_110
+    R4_S_CBRANCH_SCC1 .p3_op_112
     dd 0xBFC60006             ; s_wait_dscnt 6
     dd 0xEE074054, 0x54080000 ; global_store_b128 v214, v[168:171], s[84:85] offset:1114112 scope:SCOPE_DEV
     dd 0x110000D6
     dd 0xBF0B8218             ; s_cmp_le_u32 s24, 2
-    R4_S_CBRANCH_SCC1 .p3_op_110
+    R4_S_CBRANCH_SCC1 .p3_op_112
     dd 0xBFC60005             ; s_wait_dscnt 5
     dd 0xEE074054, 0x56080000 ; global_store_b128 v214, v[172:175], s[84:85] offset:2162688 scope:SCOPE_DEV
     dd 0x210000D6
     dd 0xBF0B8318             ; s_cmp_le_u32 s24, 3
-    R4_S_CBRANCH_SCC1 .p3_op_110
+    R4_S_CBRANCH_SCC1 .p3_op_112
     dd 0xBFC60004             ; s_wait_dscnt 4
     dd 0xEE074054, 0x58080000 ; global_store_b128 v214, v[176:179], s[84:85] offset:3211264 scope:SCOPE_DEV
     dd 0x310000D6
     dd 0xBF0B8418             ; s_cmp_le_u32 s24, 4
-    R4_S_CBRANCH_SCC1 .p3_op_110
+    R4_S_CBRANCH_SCC1 .p3_op_112
     dd 0xBFC60003             ; s_wait_dscnt 3
     dd 0xEE074054, 0x5A080000 ; global_store_b128 v214, v[180:183], s[84:85] offset:4259840 scope:SCOPE_DEV
     dd 0x410000D6
     dd 0xBF0B8518             ; s_cmp_le_u32 s24, 5
-    R4_S_CBRANCH_SCC1 .p3_op_110
+    R4_S_CBRANCH_SCC1 .p3_op_112
     dd 0xBFC60002             ; s_wait_dscnt 2
     dd 0xEE074054, 0x5C080000 ; global_store_b128 v214, v[184:187], s[84:85] offset:5308416 scope:SCOPE_DEV
     dd 0x510000D6
     dd 0xBF0B8618             ; s_cmp_le_u32 s24, 6
-    R4_S_CBRANCH_SCC1 .p3_op_110
+    R4_S_CBRANCH_SCC1 .p3_op_112
     dd 0xBFC60001             ; s_wait_dscnt 1
     dd 0xEE074054, 0x5E080000 ; global_store_b128 v214, v[188:191], s[84:85] offset:6356992 scope:SCOPE_DEV
     dd 0x610000D6
     dd 0xBF0B8718             ; s_cmp_le_u32 s24, 7
-    R4_S_CBRANCH_SCC1 .p3_op_110
+    R4_S_CBRANCH_SCC1 .p3_op_112
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0xEE074054, 0x60080000 ; global_store_b128 v214, v[192:195], s[84:85] offset:7405568 scope:SCOPE_DEV
     dd 0x710000D6
-.p3_op_110:
+.p3_op_112:
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBFC00000             ; s_wait_loadcnt 0
-.p3_end_54:
+.p3_end_56:
     dd 0xBFC60000             ; s_wait_dscnt 0
 ; ==== P4 merge
+.code3:
+    dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
+    R4_S_CBRANCH_SCC1 .ca_113
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code4 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code4 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code4 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+.ca_113:
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
     dd 0xBFC50000             ; s_wait_xcnt 0
@@ -3411,7 +3449,7 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBF09020A             ; s_cmp_ge_u32 s10, s2
-    R4_S_CBRANCH_SCC1 .mw_111
+    R4_S_CBRANCH_SCC1 .mw_114
 ; addresses: request row, pairs of this wave
     dd 0x9350FF37, 0x00080010 ; s_bfe_u32 s80, s55, 0x80010
     dd 0x80D0500A             ; s_sub_co_u32 s80, s10, s80
@@ -3476,7 +3514,7 @@ bits 64
     dd 0x809A561A             ; s_sub_co_u32 s26, s26, s86
     dd 0x829B801B             ; s_sub_co_ci_u32 s27, s27, 0
     dd 0xBF08A036             ; s_cmp_gt_u32 s54, 32
-    R4_S_CBRANCH_SCC1 .mb_113
+    R4_S_CBRANCH_SCC1 .mb_116
 ; S <= 32: 2 pairs a wave
     dd 0x80D7811E             ; s_sub_co_u32 s87, s30, 1
     dd 0x80588120             ; s_add_co_u32 s88, s32, 1
@@ -3510,7 +3548,7 @@ bits 64
     dd 0x01000058
     dd 0xEE054018, 0x00080054 ; global_load_b64 v[84:85], v89, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x01000059
-.pt_116:
+.pt_119:
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBEE30080             ; s_mov_b32 s99, 0
     dd 0xD61E00FC, 0x041A0B04 ; v_max3_u32 v252, v4, v5, v6
@@ -3532,10 +3570,10 @@ bits 64
     dd 0xBF07806A             ; s_cmp_lg_u32 vcc_lo, 0
     dd 0x82636363             ; s_add_co_ci_u32 s99, s99, s99
     dd 0xBF068063             ; s_cmp_eq_u32 s99, 0
-    R4_S_CBRANCH_SCC1 .pd_117
+    R4_S_CBRANCH_SCC1 .pd_120
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_119
+    R4_S_CBRANCH_SCC1 .tk_122
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x3f9f   ; va_vdst(3)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -3547,40 +3585,40 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_119
+    R4_S_CBRANCH_SCC1 .tk_122
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_119:
+.tk_122:
     dd 0xBE805807             ; s_sleep_var s7
     dd 0xBF0D8363             ; s_bitcmp1_b32 s99, 3
-    R4_S_CBRANCH_SCC0 .ps_120
+    R4_S_CBRANCH_SCC0 .ps_123
     G1250_S_WAIT_ALU 0x5f9f   ; va_vdst(5)
     dd 0xEE05C01A, 0x00080004 ; global_load_b128 v[4:7], v86, s[26:27] offset:65536 scope:SCOPE_DEV
     dd 0x01000056
-.ps_120:
+.ps_123:
     dd 0xBF0D8263             ; s_bitcmp1_b32 s99, 2
-    R4_S_CBRANCH_SCC0 .ps_121
+    R4_S_CBRANCH_SCC0 .ps_124
     G1250_S_WAIT_ALU 0x4f9f   ; va_vdst(4)
     dd 0xEE05C01C, 0x00080008 ; global_load_b128 v[8:11], v87, s[28:29] offset:65536 scope:SCOPE_DEV
     dd 0x01000057
-.ps_121:
+.ps_124:
     dd 0xBF0D8163             ; s_bitcmp1_b32 s99, 1
-    R4_S_CBRANCH_SCC0 .ps_122
+    R4_S_CBRANCH_SCC0 .ps_125
     G1250_S_WAIT_ALU 0x7f9f   ; va_vdst(7)
     dd 0xEE054018, 0x00080044 ; global_load_b64 v[68:69], v88, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x01000058
-.ps_122:
+.ps_125:
     dd 0xBF0D8063             ; s_bitcmp1_b32 s99, 0
-    R4_S_CBRANCH_SCC0 .ps_123
+    R4_S_CBRANCH_SCC0 .ps_126
     G1250_S_WAIT_ALU 0x6f9f   ; va_vdst(6)
     dd 0xEE054018, 0x00080054 ; global_load_b64 v[84:85], v89, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x01000059
-.ps_123:
-    R4_S_BRANCH .pt_116
-.pd_117:
-    R4_S_BRANCH .mp_114
-.mb_113:
+.ps_126:
+    R4_S_BRANCH .pt_119
+.pd_120:
+    R4_S_BRANCH .mp_117
+.mb_116:
 ; up to 256 units: a window of 16 pairs
     dd 0x84578920             ; s_lshl_b32 s87, s32, 9
     dd 0x801A571A             ; s_add_co_u32 s26, s26, s87
@@ -3612,7 +3650,6 @@ bits 64
     dd 0x30B8B883             ; v_lshlrev_b32_e32 v92, 3, v92
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000042 ; s_mov_b32 s105, 0x42
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
     dd 0xEE05C018, 0x00080044 ; global_load_b128 v[68:71], v88, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x01000058
     G1250_S_WAIT_ALU 0xcf9f   ; va_vdst(12)
@@ -3658,7 +3695,7 @@ bits 64
     dd 0x011C0002
     dd 0xEE05C01A, 0x00080040 ; global_load_b128 v[64:67], v2, s[26:27] offset:73216 scope:SCOPE_DEV
     dd 0x011E0002
-.pt_124:
+.pt_127:
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBEE30080             ; s_mov_b32 s99, 0
     dd 0xD61E00FC, 0x051A8B44 ; v_max3_u32 v252, v68, v69, v70
@@ -3766,22 +3803,10 @@ bits 64
     dd 0xBF07806A             ; s_cmp_lg_u32 vcc_lo, 0
     dd 0x82636363             ; s_add_co_ci_u32 s99, s99, s99
     dd 0xBF068063             ; s_cmp_eq_u32 s99, 0
-    R4_S_CBRANCH_SCC1 .pd_125
-    dd 0x8B686563             ; s_and_b32 s104, s99, s101
-    R4_S_CBRANCH_SCC1 .pk_128
-    dd 0xBF068065             ; s_cmp_eq_u32 s101, 0
-    R4_S_CBRANCH_SCC1 .pf_127
-    dd 0xBEE40063             ; s_mov_b32 s100, s99
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
-    R4_S_BRANCH .pi_126
-.pf_127:
-    dd 0x80E86380             ; s_sub_co_u32 s104, 0, s99
-    dd 0x8B656863             ; s_and_b32 s101, s99, s104
-    dd 0xBEE40065             ; s_mov_b32 s100, s101
-.pk_128:
+    R4_S_CBRANCH_SCC1 .pd_128
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_129
+    R4_S_CBRANCH_SCC1 .tk_130
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -3793,132 +3818,131 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_129
+    R4_S_CBRANCH_SCC1 .tk_130
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_129:
+.tk_130:
     dd 0xBE805807             ; s_sleep_var s7
-.pi_126:
-    dd 0xBF0D9464             ; s_bitcmp1_b32 s100, 20
-    R4_S_CBRANCH_SCC0 .ps_130
+    dd 0xBF0D9463             ; s_bitcmp1_b32 s99, 20
+    R4_S_CBRANCH_SCC0 .ps_131
     dd 0xEE05C018, 0x00080044 ; global_load_b128 v[68:71], v88, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x01000058
-.ps_130:
-    dd 0xBF0D9364             ; s_bitcmp1_b32 s100, 19
-    R4_S_CBRANCH_SCC0 .ps_131
+.ps_131:
+    dd 0xBF0D9363             ; s_bitcmp1_b32 s99, 19
+    R4_S_CBRANCH_SCC0 .ps_132
     dd 0xEE05C018, 0x00080048 ; global_load_b128 v[72:75], v90, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x0100005A
-.ps_131:
-    dd 0xBF0D9264             ; s_bitcmp1_b32 s100, 18
-    R4_S_CBRANCH_SCC0 .ps_132
+.ps_132:
+    dd 0xBF0D9263             ; s_bitcmp1_b32 s99, 18
+    R4_S_CBRANCH_SCC0 .ps_133
     dd 0xEE05C018, 0x0008004C ; global_load_b128 v[76:79], v91, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x0100005B
-.ps_132:
-    dd 0xBF0D9164             ; s_bitcmp1_b32 s100, 17
-    R4_S_CBRANCH_SCC0 .ps_133
+.ps_133:
+    dd 0xBF0D9163             ; s_bitcmp1_b32 s99, 17
+    R4_S_CBRANCH_SCC0 .ps_134
     dd 0xEE05C018, 0x00080050 ; global_load_b128 v[80:83], v92, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x0100005C
-.ps_133:
-    dd 0xBF0D9064             ; s_bitcmp1_b32 s100, 16
-    R4_S_CBRANCH_SCC0 .ps_134
+.ps_134:
+    dd 0xBF0D9063             ; s_bitcmp1_b32 s99, 16
+    R4_S_CBRANCH_SCC0 .ps_135
     dd 0xEE054018, 0x00080054 ; global_load_b64 v[84:85], v89, s[24:25] offset:65536 scope:SCOPE_DEV
     dd 0x01000059
-.ps_134:
-    dd 0xBF0D8F64             ; s_bitcmp1_b32 s100, 15
-    R4_S_CBRANCH_SCC0 .ps_135
+.ps_135:
+    dd 0xBF0D8F63             ; s_bitcmp1_b32 s99, 15
+    R4_S_CBRANCH_SCC0 .ps_136
     dd 0xEE05C01A, 0x00080004 ; global_load_b128 v[4:7], v86, s[26:27] offset:65536 scope:SCOPE_DEV
     dd 0x01000056
-.ps_135:
-    dd 0xBF0D8E64             ; s_bitcmp1_b32 s100, 14
-    R4_S_CBRANCH_SCC0 .ps_136
+.ps_136:
+    dd 0xBF0D8E63             ; s_bitcmp1_b32 s99, 14
+    R4_S_CBRANCH_SCC0 .ps_137
     dd 0xEE05C01A, 0x00080008 ; global_load_b128 v[8:11], v2, s[26:27] offset:66048 scope:SCOPE_DEV
     dd 0x01020002
-.ps_136:
-    dd 0xBF0D8D64             ; s_bitcmp1_b32 s100, 13
-    R4_S_CBRANCH_SCC0 .ps_137
+.ps_137:
+    dd 0xBF0D8D63             ; s_bitcmp1_b32 s99, 13
+    R4_S_CBRANCH_SCC0 .ps_138
     dd 0xEE05C01A, 0x0008000C ; global_load_b128 v[12:15], v2, s[26:27] offset:66560 scope:SCOPE_DEV
     dd 0x01040002
-.ps_137:
-    dd 0xBF0D8C64             ; s_bitcmp1_b32 s100, 12
-    R4_S_CBRANCH_SCC0 .ps_138
+.ps_138:
+    dd 0xBF0D8C63             ; s_bitcmp1_b32 s99, 12
+    R4_S_CBRANCH_SCC0 .ps_139
     dd 0xEE05C01A, 0x00080010 ; global_load_b128 v[16:19], v2, s[26:27] offset:67072 scope:SCOPE_DEV
     dd 0x01060002
-.ps_138:
-    dd 0xBF0D8B64             ; s_bitcmp1_b32 s100, 11
-    R4_S_CBRANCH_SCC0 .ps_139
+.ps_139:
+    dd 0xBF0D8B63             ; s_bitcmp1_b32 s99, 11
+    R4_S_CBRANCH_SCC0 .ps_140
     dd 0xEE05C01A, 0x00080014 ; global_load_b128 v[20:23], v2, s[26:27] offset:67584 scope:SCOPE_DEV
     dd 0x01080002
-.ps_139:
-    dd 0xBF0D8A64             ; s_bitcmp1_b32 s100, 10
-    R4_S_CBRANCH_SCC0 .ps_140
+.ps_140:
+    dd 0xBF0D8A63             ; s_bitcmp1_b32 s99, 10
+    R4_S_CBRANCH_SCC0 .ps_141
     dd 0xEE05C01A, 0x00080018 ; global_load_b128 v[24:27], v2, s[26:27] offset:68096 scope:SCOPE_DEV
     dd 0x010A0002
-.ps_140:
-    dd 0xBF0D8964             ; s_bitcmp1_b32 s100, 9
-    R4_S_CBRANCH_SCC0 .ps_141
+.ps_141:
+    dd 0xBF0D8963             ; s_bitcmp1_b32 s99, 9
+    R4_S_CBRANCH_SCC0 .ps_142
     dd 0xEE05C01A, 0x0008001C ; global_load_b128 v[28:31], v2, s[26:27] offset:68608 scope:SCOPE_DEV
     dd 0x010C0002
-.ps_141:
-    dd 0xBF0D8864             ; s_bitcmp1_b32 s100, 8
-    R4_S_CBRANCH_SCC0 .ps_142
+.ps_142:
+    dd 0xBF0D8863             ; s_bitcmp1_b32 s99, 8
+    R4_S_CBRANCH_SCC0 .ps_143
     dd 0xEE05C01A, 0x00080020 ; global_load_b128 v[32:35], v2, s[26:27] offset:69120 scope:SCOPE_DEV
     dd 0x010E0002
-.ps_142:
-    dd 0xBF0D8764             ; s_bitcmp1_b32 s100, 7
-    R4_S_CBRANCH_SCC0 .ps_143
+.ps_143:
+    dd 0xBF0D8763             ; s_bitcmp1_b32 s99, 7
+    R4_S_CBRANCH_SCC0 .ps_144
     dd 0xEE05C01A, 0x00080024 ; global_load_b128 v[36:39], v2, s[26:27] offset:69632 scope:SCOPE_DEV
     dd 0x01100002
-.ps_143:
-    dd 0xBF0D8664             ; s_bitcmp1_b32 s100, 6
-    R4_S_CBRANCH_SCC0 .ps_144
+.ps_144:
+    dd 0xBF0D8663             ; s_bitcmp1_b32 s99, 6
+    R4_S_CBRANCH_SCC0 .ps_145
     dd 0xEE05C01A, 0x00080028 ; global_load_b128 v[40:43], v2, s[26:27] offset:70144 scope:SCOPE_DEV
     dd 0x01120002
-.ps_144:
-    dd 0xBF0D8564             ; s_bitcmp1_b32 s100, 5
-    R4_S_CBRANCH_SCC0 .ps_145
+.ps_145:
+    dd 0xBF0D8563             ; s_bitcmp1_b32 s99, 5
+    R4_S_CBRANCH_SCC0 .ps_146
     dd 0xEE05C01A, 0x0008002C ; global_load_b128 v[44:47], v2, s[26:27] offset:70656 scope:SCOPE_DEV
     dd 0x01140002
-.ps_145:
-    dd 0xBF0D8464             ; s_bitcmp1_b32 s100, 4
-    R4_S_CBRANCH_SCC0 .ps_146
+.ps_146:
+    dd 0xBF0D8463             ; s_bitcmp1_b32 s99, 4
+    R4_S_CBRANCH_SCC0 .ps_147
     G1250_S_WAIT_ALU 0xaf9f   ; va_vdst(10)
     dd 0xEE05C01A, 0x00080030 ; global_load_b128 v[48:51], v2, s[26:27] offset:71168 scope:SCOPE_DEV
     dd 0x01160002
-.ps_146:
-    dd 0xBF0D8364             ; s_bitcmp1_b32 s100, 3
-    R4_S_CBRANCH_SCC0 .ps_147
+.ps_147:
+    dd 0xBF0D8363             ; s_bitcmp1_b32 s99, 3
+    R4_S_CBRANCH_SCC0 .ps_148
     G1250_S_WAIT_ALU 0x9f9f   ; va_vdst(9)
     dd 0xEE05C01A, 0x00080034 ; global_load_b128 v[52:55], v2, s[26:27] offset:71680 scope:SCOPE_DEV
     dd 0x01180002
-.ps_147:
-    dd 0xBF0D8264             ; s_bitcmp1_b32 s100, 2
-    R4_S_CBRANCH_SCC0 .ps_148
+.ps_148:
+    dd 0xBF0D8263             ; s_bitcmp1_b32 s99, 2
+    R4_S_CBRANCH_SCC0 .ps_149
     G1250_S_WAIT_ALU 0x8f9f   ; va_vdst(8)
     dd 0xEE05C01A, 0x00080038 ; global_load_b128 v[56:59], v2, s[26:27] offset:72192 scope:SCOPE_DEV
     dd 0x011A0002
-.ps_148:
-    dd 0xBF0D8164             ; s_bitcmp1_b32 s100, 1
-    R4_S_CBRANCH_SCC0 .ps_149
+.ps_149:
+    dd 0xBF0D8163             ; s_bitcmp1_b32 s99, 1
+    R4_S_CBRANCH_SCC0 .ps_150
     G1250_S_WAIT_ALU 0x7f9f   ; va_vdst(7)
     dd 0xEE05C01A, 0x0008003C ; global_load_b128 v[60:63], v2, s[26:27] offset:72704 scope:SCOPE_DEV
     dd 0x011C0002
-.ps_149:
-    dd 0xBF0D8064             ; s_bitcmp1_b32 s100, 0
-    R4_S_CBRANCH_SCC0 .ps_150
+.ps_150:
+    dd 0xBF0D8063             ; s_bitcmp1_b32 s99, 0
+    R4_S_CBRANCH_SCC0 .ps_151
     G1250_S_WAIT_ALU 0x1f9f   ; va_vdst(1)
     dd 0xEE05C01A, 0x00080040 ; global_load_b128 v[64:67], v2, s[26:27] offset:73216 scope:SCOPE_DEV
     dd 0x011E0002
-.ps_150:
-    R4_S_BRANCH .pt_124
-.pd_125:
+.ps_151:
+    R4_S_BRANCH .pt_127
+.pd_128:
     dd 0x2C888D44             ; v_max_num_f32_e32 v68, v68, v70
     dd 0x2C909548             ; v_max_num_f32_e32 v72, v72, v74
     dd 0x2C989D4C             ; v_max_num_f32_e32 v76, v76, v78
     dd 0x2CA0A550             ; v_max_num_f32_e32 v80, v80, v82
     dd 0xD62A0044, 0x05329144 ; v_max3_num_f32 v68, v68, v72, v76
     dd 0x2C88A144             ; v_max_num_f32_e32 v68, v68, v80
-.mp_114:
+.mp_117:
 ; g = l exp(m - mx) of the own units
     dd 0x2C8888FA, 0xFF00B144 ; v_max_num_f32_dpp v68, v68, v68 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
     dd 0x2C8888FA, 0xFF004E44 ; v_max_num_f32_dpp v68, v68, v68 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
@@ -3929,6 +3953,7 @@ bits 64
     dd 0x08A88954             ; v_sub_f32_e32 v84, v84, v68
     dd 0x10A8A8FF, 0x3FB8AA3B ; v_mul_f32_e32 v84, 0x3fb8aa3b, v84
     dd 0x7EA84B54             ; v_exp_f32_e32 v84, v84
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10A8A955             ; v_mul_f32_e32 v84, v85, v84
     dd 0xD5010066, 0x0086A880 ; v_cndmask_b32_e64 v102, 0, v84, s33
     dd 0x7EBC0280             ; v_mov_b32_e32 v94, 0
@@ -3961,7 +3986,7 @@ bits 64
     dd 0xCC3D0064, 0x0D92BB0B ; v_fma_mix_f32_bf16 v100, v11, v93, v100 op_sel:[0,0,0] op_sel_hi:[1,0,0]
     dd 0xCC3D0865, 0x0D96BB0B ; v_fma_mix_f32_bf16 v101, v11, v93, v101 op_sel:[1,0,0] op_sel_hi:[1,0,0]
     dd 0xBF08A036             ; s_cmp_gt_u32 s54, 32
-    R4_S_CBRANCH_SCC0 .mf_115
+    R4_S_CBRANCH_SCC0 .mf_118
     dd 0x7EBA02FA, 0xFF015266 ; v_mov_b32_dpp v93, v102 row_share:2 row_mask:0xf bank_mask:0xf
     dd 0xCC3D005E, 0x0D7ABB0C ; v_fma_mix_f32_bf16 v94, v12, v93, v94 op_sel:[0,0,0] op_sel_hi:[1,0,0]
     dd 0xCC3D085F, 0x0D7EBB0C ; v_fma_mix_f32_bf16 v95, v12, v93, v95 op_sel:[1,0,0] op_sel_hi:[1,0,0]
@@ -4088,20 +4113,20 @@ bits 64
     dd 0xCC3D0863, 0x0D8EBB42 ; v_fma_mix_f32_bf16 v99, v66, v93, v99 op_sel:[1,0,0] op_sel_hi:[1,0,0]
     dd 0xCC3D0064, 0x0D92BB43 ; v_fma_mix_f32_bf16 v100, v67, v93, v100 op_sel:[0,0,0] op_sel_hi:[1,0,0]
     dd 0xCC3D0865, 0x0D96BB43 ; v_fma_mix_f32_bf16 v101, v67, v93, v101 op_sel:[1,0,0] op_sel_hi:[1,0,0]
-.mf_115:
-.mw_111:
+.mf_118:
+.mw_114:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000043 ; s_mov_b32 s105, 0x43
-.sl_151:
+.sl_152:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D800EC, 0xFC000001 ; ds_load_b32 v252, v1 offset:236
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF098868             ; s_cmp_ge_u32 s104, 8
-    R4_S_CBRANCH_SCC1 .sd_152
+    R4_S_CBRANCH_SCC1 .sd_153
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_153
+    R4_S_CBRANCH_SCC1 .tk_154
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -4113,30 +4138,30 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_153
+    R4_S_CBRANCH_SCC1 .tk_154
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_153:
+.tk_154:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_151
-.sd_152:
+    R4_S_BRANCH .sl_152
+.sd_153:
     dd 0xBF09020A             ; s_cmp_ge_u32 s10, s2
-    R4_S_CBRANCH_SCC1 .me_112
+    R4_S_CBRANCH_SCC1 .me_115
     dd 0x9364FF13, 0x00100000 ; s_bfe_u32 s100, s19, 0x100000
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000044 ; s_mov_b32 s105, 0x44
-.sl_155:
+.sl_156:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80084, 0xFC000001 ; ds_load_b32 v252, v1 offset:132
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0x8B68FF68, 0x0000FFFF ; s_and_b32 s104, s104, 0xffff
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_156
+    R4_S_CBRANCH_SCC1 .sd_157
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_157
+    R4_S_CBRANCH_SCC1 .tk_158
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -4148,14 +4173,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_157
+    R4_S_CBRANCH_SCC1 .tk_158
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_157:
+.tk_158:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_155
-.sd_156:
+    R4_S_BRANCH .sl_156
+.sd_157:
     dd 0x9668FF09, 0x00000600 ; s_mul_i32 s104, s9, 0x600
     dd 0x8068FF68, 0x00028000 ; s_add_co_u32 s104, s104, 0x28000
     dd 0x4BFA0468             ; v_add_nc_u32_e32 v253, s104, v2
@@ -4175,7 +4200,7 @@ bits 64
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068768             ; s_cmp_eq_u32 s104, 7
-    R4_S_CBRANCH_SCC0 .re_154
+    R4_S_CBRANCH_SCC0 .re_155
     dd 0xBEE800FF, 0x00028000 ; s_mov_b32 s104, 0x28000
     dd 0x4BFA0468             ; v_add_nc_u32_e32 v253, s104, v2
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
@@ -4289,6 +4314,7 @@ bits 64
     dd 0xD65C0044, 0x02010166 ; v_permlanex16_b32 v68, v102, 0, 0
     dd 0x06CC8966             ; v_add_f32_e32 v102, v102, v68
     dd 0x7E885566             ; v_rcp_f32_e32 v68, v102
+    dd 0x7E000000   ; v_nop: a transcendental result needs one slot (ISA 5.7.2)
     dd 0x10BC895E             ; v_mul_f32_e32 v94, v94, v68
     dd 0x10BE895F             ; v_mul_f32_e32 v95, v95, v68
     dd 0x10C08960             ; v_mul_f32_e32 v96, v96, v68
@@ -4327,9 +4353,21 @@ bits 64
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
-.re_154:
-.me_112:
+.re_155:
+.me_115:
 ; ==== P5 o_proj
+.code4:
+    dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
+    R4_S_CBRANCH_SCC1 .ca_159
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code5 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code5 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code5 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code5 + 12288 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+.ca_159:
     dd 0xF4006600, 0xF8000050 ; s_load_b256 s[24:31], s[0:1], 0x50
 ; weights: K 256 w ..+255 of outputs 32c ..+31
     dd 0x80648338             ; s_add_co_u32 s100, s56, 3
@@ -4342,16 +4380,16 @@ bits 64
     dd 0x7FFA0223             ; v_mov_b32_e32 v253, s35
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x0000005F ; s_mov_b32 s105, 0x5f
-.sl_158:
+.sl_160:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_159
+    R4_S_CBRANCH_SCC1 .sd_161
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_160
+    R4_S_CBRANCH_SCC1 .tk_162
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -4363,14 +4401,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_160
+    R4_S_CBRANCH_SCC1 .tk_162
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_160:
+.tk_162:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_158
-.sd_159:
+    R4_S_BRANCH .sl_160
+.sd_161:
     dd 0x37F8008F             ; v_and_b32_e32 v252, 15, v0
     dd 0xD64600D4, 0x040D13FC ; v_lshl_add_u32 v212, v252, 9, v3
     dd 0x4BA9A822             ; v_add_nc_u32_e32 v212, s34, v212
@@ -4411,16 +4449,16 @@ bits 64
     dd 0x7FFA0223             ; v_mov_b32_e32 v253, s35
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x0000005F ; s_mov_b32 s105, 0x5f
-.sl_161:
+.sl_163:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC0000FD ; ds_load_b32 v252, v253 offset:0
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF066468             ; s_cmp_eq_u32 s104, s100
-    R4_S_CBRANCH_SCC1 .sd_162
+    R4_S_CBRANCH_SCC1 .sd_164
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_163
+    R4_S_CBRANCH_SCC1 .tk_165
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -4432,14 +4470,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_163
+    R4_S_CBRANCH_SCC1 .tk_165
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_163:
+.tk_165:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_161
-.sd_162:
+    R4_S_BRANCH .sl_163
+.sd_164:
     dd 0x37F8008F             ; v_and_b32_e32 v252, 15, v0
     dd 0xD64600D4, 0x040D13FC ; v_lshl_add_u32 v212, v252, 9, v3
     dd 0x4BA9A822             ; v_add_nc_u32_e32 v212, s34, v212
@@ -4481,7 +4519,6 @@ bits 64
     dd 0xBEFE0015             ; s_mov_b32 exec_lo, s21
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000051 ; s_mov_b32 s105, 0x51
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
     dd 0xEE05C020, 0x00080084 ; global_load_b128 v[132:135], v3, s[32:33] offset:327680 scope:SCOPE_DEV
     dd 0x05000003
     dd 0xEE05C020, 0x00080088 ; global_load_b128 v[136:139], v3, s[32:33] offset:328192 scope:SCOPE_DEV
@@ -4514,7 +4551,7 @@ bits 64
     dd 0x051C0003
     dd 0xEE05C020, 0x000800C0 ; global_load_b128 v[192:195], v3, s[32:33] offset:335360 scope:SCOPE_DEV
     dd 0x051E0003
-.pt_164:
+.pt_166:
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBEE30080             ; s_mov_b32 s99, 0
     dd 0xD61E00FC, 0x061B0B84 ; v_max3_u32 v252, v132, v133, v134
@@ -4598,19 +4635,7 @@ bits 64
     dd 0xBF07806A             ; s_cmp_lg_u32 vcc_lo, 0
     dd 0x82636363             ; s_add_co_ci_u32 s99, s99, s99
     dd 0xBF068063             ; s_cmp_eq_u32 s99, 0
-    R4_S_CBRANCH_SCC1 .pd_165
-    dd 0x8B686563             ; s_and_b32 s104, s99, s101
-    R4_S_CBRANCH_SCC1 .pk_168
-    dd 0xBF068065             ; s_cmp_eq_u32 s101, 0
-    R4_S_CBRANCH_SCC1 .pf_167
-    dd 0xBEE40063             ; s_mov_b32 s100, s99
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
-    R4_S_BRANCH .pi_166
-.pf_167:
-    dd 0x80E86380             ; s_sub_co_u32 s104, 0, s99
-    dd 0x8B656863             ; s_and_b32 s101, s99, s104
-    dd 0xBEE40065             ; s_mov_b32 s100, s101
-.pk_168:
+    R4_S_CBRANCH_SCC1 .pd_167
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
     R4_S_CBRANCH_SCC1 .tk_169
@@ -4631,93 +4656,92 @@ bits 64
     R4_S_CBRANCH_SCC1 .mono_late
 .tk_169:
     dd 0xBE805807             ; s_sleep_var s7
-.pi_166:
-    dd 0xBF0D8F64             ; s_bitcmp1_b32 s100, 15
+    dd 0xBF0D8F63             ; s_bitcmp1_b32 s99, 15
     R4_S_CBRANCH_SCC0 .ps_170
     dd 0xEE05C020, 0x00080084 ; global_load_b128 v[132:135], v3, s[32:33] offset:327680 scope:SCOPE_DEV
     dd 0x05000003
 .ps_170:
-    dd 0xBF0D8E64             ; s_bitcmp1_b32 s100, 14
+    dd 0xBF0D8E63             ; s_bitcmp1_b32 s99, 14
     R4_S_CBRANCH_SCC0 .ps_171
     dd 0xEE05C020, 0x00080088 ; global_load_b128 v[136:139], v3, s[32:33] offset:328192 scope:SCOPE_DEV
     dd 0x05020003
 .ps_171:
-    dd 0xBF0D8D64             ; s_bitcmp1_b32 s100, 13
+    dd 0xBF0D8D63             ; s_bitcmp1_b32 s99, 13
     R4_S_CBRANCH_SCC0 .ps_172
     dd 0xEE05C020, 0x0008008C ; global_load_b128 v[140:143], v3, s[32:33] offset:328704 scope:SCOPE_DEV
     dd 0x05040003
 .ps_172:
-    dd 0xBF0D8C64             ; s_bitcmp1_b32 s100, 12
+    dd 0xBF0D8C63             ; s_bitcmp1_b32 s99, 12
     R4_S_CBRANCH_SCC0 .ps_173
     dd 0xEE05C020, 0x00080090 ; global_load_b128 v[144:147], v3, s[32:33] offset:329216 scope:SCOPE_DEV
     dd 0x05060003
 .ps_173:
-    dd 0xBF0D8B64             ; s_bitcmp1_b32 s100, 11
+    dd 0xBF0D8B63             ; s_bitcmp1_b32 s99, 11
     R4_S_CBRANCH_SCC0 .ps_174
     dd 0xEE05C020, 0x00080094 ; global_load_b128 v[148:151], v3, s[32:33] offset:329728 scope:SCOPE_DEV
     dd 0x05080003
 .ps_174:
-    dd 0xBF0D8A64             ; s_bitcmp1_b32 s100, 10
+    dd 0xBF0D8A63             ; s_bitcmp1_b32 s99, 10
     R4_S_CBRANCH_SCC0 .ps_175
     dd 0xEE05C020, 0x00080098 ; global_load_b128 v[152:155], v3, s[32:33] offset:330240 scope:SCOPE_DEV
     dd 0x050A0003
 .ps_175:
-    dd 0xBF0D8964             ; s_bitcmp1_b32 s100, 9
+    dd 0xBF0D8963             ; s_bitcmp1_b32 s99, 9
     R4_S_CBRANCH_SCC0 .ps_176
     dd 0xEE05C020, 0x0008009C ; global_load_b128 v[156:159], v3, s[32:33] offset:330752 scope:SCOPE_DEV
     dd 0x050C0003
 .ps_176:
-    dd 0xBF0D8864             ; s_bitcmp1_b32 s100, 8
+    dd 0xBF0D8863             ; s_bitcmp1_b32 s99, 8
     R4_S_CBRANCH_SCC0 .ps_177
     dd 0xEE05C020, 0x000800A0 ; global_load_b128 v[160:163], v3, s[32:33] offset:331264 scope:SCOPE_DEV
     dd 0x050E0003
 .ps_177:
-    dd 0xBF0D8764             ; s_bitcmp1_b32 s100, 7
+    dd 0xBF0D8763             ; s_bitcmp1_b32 s99, 7
     R4_S_CBRANCH_SCC0 .ps_178
     dd 0xEE05C020, 0x000800A4 ; global_load_b128 v[164:167], v3, s[32:33] offset:331776 scope:SCOPE_DEV
     dd 0x05100003
 .ps_178:
-    dd 0xBF0D8664             ; s_bitcmp1_b32 s100, 6
+    dd 0xBF0D8663             ; s_bitcmp1_b32 s99, 6
     R4_S_CBRANCH_SCC0 .ps_179
     dd 0xEE05C020, 0x000800A8 ; global_load_b128 v[168:171], v3, s[32:33] offset:332288 scope:SCOPE_DEV
     dd 0x05120003
 .ps_179:
-    dd 0xBF0D8564             ; s_bitcmp1_b32 s100, 5
+    dd 0xBF0D8563             ; s_bitcmp1_b32 s99, 5
     R4_S_CBRANCH_SCC0 .ps_180
     dd 0xEE05C020, 0x000800AC ; global_load_b128 v[172:175], v3, s[32:33] offset:332800 scope:SCOPE_DEV
     dd 0x05140003
 .ps_180:
-    dd 0xBF0D8464             ; s_bitcmp1_b32 s100, 4
+    dd 0xBF0D8463             ; s_bitcmp1_b32 s99, 4
     R4_S_CBRANCH_SCC0 .ps_181
     dd 0xEE05C020, 0x000800B0 ; global_load_b128 v[176:179], v3, s[32:33] offset:333312 scope:SCOPE_DEV
     dd 0x05160003
 .ps_181:
-    dd 0xBF0D8364             ; s_bitcmp1_b32 s100, 3
+    dd 0xBF0D8363             ; s_bitcmp1_b32 s99, 3
     R4_S_CBRANCH_SCC0 .ps_182
     G1250_S_WAIT_ALU 0x7f9f   ; va_vdst(7)
     dd 0xEE05C020, 0x000800B4 ; global_load_b128 v[180:183], v3, s[32:33] offset:333824 scope:SCOPE_DEV
     dd 0x05180003
 .ps_182:
-    dd 0xBF0D8264             ; s_bitcmp1_b32 s100, 2
+    dd 0xBF0D8263             ; s_bitcmp1_b32 s99, 2
     R4_S_CBRANCH_SCC0 .ps_183
     G1250_S_WAIT_ALU 0x6f9f   ; va_vdst(6)
     dd 0xEE05C020, 0x000800B8 ; global_load_b128 v[184:187], v3, s[32:33] offset:334336 scope:SCOPE_DEV
     dd 0x051A0003
 .ps_183:
-    dd 0xBF0D8164             ; s_bitcmp1_b32 s100, 1
+    dd 0xBF0D8163             ; s_bitcmp1_b32 s99, 1
     R4_S_CBRANCH_SCC0 .ps_184
     G1250_S_WAIT_ALU 0x5f9f   ; va_vdst(5)
     dd 0xEE05C020, 0x000800BC ; global_load_b128 v[188:191], v3, s[32:33] offset:334848 scope:SCOPE_DEV
     dd 0x051C0003
 .ps_184:
-    dd 0xBF0D8064             ; s_bitcmp1_b32 s100, 0
+    dd 0xBF0D8063             ; s_bitcmp1_b32 s99, 0
     R4_S_CBRANCH_SCC0 .ps_185
     G1250_S_WAIT_ALU 0x4f9f   ; va_vdst(4)
     dd 0xEE05C020, 0x000800C0 ; global_load_b128 v[192:195], v3, s[32:33] offset:335360 scope:SCOPE_DEV
     dd 0x051E0003
 .ps_185:
-    R4_S_BRANCH .pt_164
-.pd_165:
+    R4_S_BRANCH .pt_166
+.pd_167:
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xCC6200C4, 0x1A030904 ; v_wmma_f32_16x16x32_bf16 v[196:203], v[4:11], v[132:139], 0
@@ -5075,8 +5099,18 @@ bits 64
     dd 0x000C1004
 .tp_190:
 ; ==== P6 tail 1
+.code5:
+    dd 0xBF078009             ; s_cmp_lg_u32 s9, 0
+    R4_S_CBRANCH_SCC1 .ca_191
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code6 + 0 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code6 + 4096 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+    dd 0xBFC50000   ; s_wait_xcnt 0 before s_prefetch (ISA 8.5.1)
+    dd 0xF404A7C0, 0xF8000000 | ((.code6 + 8192 - $) & 0xFFFFFF)   ; s_prefetch_inst_pc_rel
+.ca_191:
     dd 0xBF090208             ; s_cmp_ge_u32 s8, s2
-    R4_S_CBRANCH_SCC1 .tl_191
+    R4_S_CBRANCH_SCC1 .tl_192
 ; addresses, all under the wait
     dd 0x8469960D             ; s_lshl_b32 s105, s13, 22
     dd 0x80186922             ; s_add_co_u32 s24, s34, s105
@@ -5150,7 +5184,6 @@ bits 64
 ; sum of the 4 partials
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000063 ; s_mov_b32 s105, 0x63
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
     dd 0xEE05C018, 0x006C0066 ; global_load_b128 v[102:105], v5, s[24:25] offset:0 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x00000005
     dd 0xEE05C018, 0x006C006A ; global_load_b128 v[106:109], v5, s[24:25] offset:32768 th:TH_LOAD_NT_HT scope:SCOPE_SYS
@@ -5183,7 +5216,7 @@ bits 64
     dd 0x31000005
     dd 0xEE05C018, 0x006C00A2 ; global_load_b128 v[162:165], v5, s[24:25] offset:3244032 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x31800005
-.pt_192:
+.pt_193:
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBEE30080             ; s_mov_b32 s99, 0
     dd 0xD61E00FC, 0x05A2CF66 ; v_max3_u32 v252, v102, v103, v104
@@ -5267,22 +5300,10 @@ bits 64
     dd 0xBF07806A             ; s_cmp_lg_u32 vcc_lo, 0
     dd 0x82636363             ; s_add_co_ci_u32 s99, s99, s99
     dd 0xBF068063             ; s_cmp_eq_u32 s99, 0
-    R4_S_CBRANCH_SCC1 .pd_193
-    dd 0x8B686563             ; s_and_b32 s104, s99, s101
-    R4_S_CBRANCH_SCC1 .pk_196
-    dd 0xBF068065             ; s_cmp_eq_u32 s101, 0
-    R4_S_CBRANCH_SCC1 .pf_195
-    dd 0xBEE40063             ; s_mov_b32 s100, s99
-    dd 0xBEE50080             ; s_mov_b32 s101, 0
-    R4_S_BRANCH .pi_194
-.pf_195:
-    dd 0x80E86380             ; s_sub_co_u32 s104, 0, s99
-    dd 0x8B656863             ; s_and_b32 s101, s99, s104
-    dd 0xBEE40065             ; s_mov_b32 s100, s101
-.pk_196:
+    R4_S_CBRANCH_SCC1 .pd_194
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_197
+    R4_S_CBRANCH_SCC1 .tk_196
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x3f9f   ; va_vdst(3)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -5294,99 +5315,98 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_197
+    R4_S_CBRANCH_SCC1 .tk_196
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_197:
+.tk_196:
     dd 0xBE805807             ; s_sleep_var s7
-.pi_194:
-    dd 0xBF0D8F64             ; s_bitcmp1_b32 s100, 15
-    R4_S_CBRANCH_SCC0 .ps_198
+    dd 0xBF0D8F63             ; s_bitcmp1_b32 s99, 15
+    R4_S_CBRANCH_SCC0 .ps_197
     dd 0xEE05C018, 0x006C0066 ; global_load_b128 v[102:105], v5, s[24:25] offset:0 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x00000005
-.ps_198:
-    dd 0xBF0D8E64             ; s_bitcmp1_b32 s100, 14
-    R4_S_CBRANCH_SCC0 .ps_199
+.ps_197:
+    dd 0xBF0D8E63             ; s_bitcmp1_b32 s99, 14
+    R4_S_CBRANCH_SCC0 .ps_198
     dd 0xEE05C018, 0x006C006A ; global_load_b128 v[106:109], v5, s[24:25] offset:32768 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x00800005
-.ps_199:
-    dd 0xBF0D8D64             ; s_bitcmp1_b32 s100, 13
-    R4_S_CBRANCH_SCC0 .ps_200
+.ps_198:
+    dd 0xBF0D8D63             ; s_bitcmp1_b32 s99, 13
+    R4_S_CBRANCH_SCC0 .ps_199
     dd 0xEE05C018, 0x006C006E ; global_load_b128 v[110:113], v5, s[24:25] offset:65536 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x01000005
-.ps_200:
-    dd 0xBF0D8C64             ; s_bitcmp1_b32 s100, 12
-    R4_S_CBRANCH_SCC0 .ps_201
+.ps_199:
+    dd 0xBF0D8C63             ; s_bitcmp1_b32 s99, 12
+    R4_S_CBRANCH_SCC0 .ps_200
     dd 0xEE05C018, 0x006C0072 ; global_load_b128 v[114:117], v5, s[24:25] offset:98304 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x01800005
-.ps_201:
-    dd 0xBF0D8B64             ; s_bitcmp1_b32 s100, 11
-    R4_S_CBRANCH_SCC0 .ps_202
+.ps_200:
+    dd 0xBF0D8B63             ; s_bitcmp1_b32 s99, 11
+    R4_S_CBRANCH_SCC0 .ps_201
     dd 0xEE05C018, 0x006C0076 ; global_load_b128 v[118:121], v5, s[24:25] offset:1048576 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x10000005
-.ps_202:
-    dd 0xBF0D8A64             ; s_bitcmp1_b32 s100, 10
-    R4_S_CBRANCH_SCC0 .ps_203
+.ps_201:
+    dd 0xBF0D8A63             ; s_bitcmp1_b32 s99, 10
+    R4_S_CBRANCH_SCC0 .ps_202
     dd 0xEE05C018, 0x006C007A ; global_load_b128 v[122:125], v5, s[24:25] offset:1081344 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x10800005
-.ps_203:
-    dd 0xBF0D8964             ; s_bitcmp1_b32 s100, 9
-    R4_S_CBRANCH_SCC0 .ps_204
+.ps_202:
+    dd 0xBF0D8963             ; s_bitcmp1_b32 s99, 9
+    R4_S_CBRANCH_SCC0 .ps_203
     dd 0xEE05C018, 0x006C007E ; global_load_b128 v[126:129], v5, s[24:25] offset:1114112 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x11000005
-.ps_204:
-    dd 0xBF0D8864             ; s_bitcmp1_b32 s100, 8
-    R4_S_CBRANCH_SCC0 .ps_205
+.ps_203:
+    dd 0xBF0D8863             ; s_bitcmp1_b32 s99, 8
+    R4_S_CBRANCH_SCC0 .ps_204
     dd 0xEE05C018, 0x006C0082 ; global_load_b128 v[130:133], v5, s[24:25] offset:1146880 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x11800005
-.ps_205:
-    dd 0xBF0D8764             ; s_bitcmp1_b32 s100, 7
-    R4_S_CBRANCH_SCC0 .ps_206
+.ps_204:
+    dd 0xBF0D8763             ; s_bitcmp1_b32 s99, 7
+    R4_S_CBRANCH_SCC0 .ps_205
     dd 0xEE05C018, 0x006C0086 ; global_load_b128 v[134:137], v5, s[24:25] offset:2097152 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x20000005
-.ps_206:
-    dd 0xBF0D8664             ; s_bitcmp1_b32 s100, 6
-    R4_S_CBRANCH_SCC0 .ps_207
+.ps_205:
+    dd 0xBF0D8663             ; s_bitcmp1_b32 s99, 6
+    R4_S_CBRANCH_SCC0 .ps_206
     dd 0xEE05C018, 0x006C008A ; global_load_b128 v[138:141], v5, s[24:25] offset:2129920 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x20800005
-.ps_207:
-    dd 0xBF0D8564             ; s_bitcmp1_b32 s100, 5
-    R4_S_CBRANCH_SCC0 .ps_208
+.ps_206:
+    dd 0xBF0D8563             ; s_bitcmp1_b32 s99, 5
+    R4_S_CBRANCH_SCC0 .ps_207
     dd 0xEE05C018, 0x006C008E ; global_load_b128 v[142:145], v5, s[24:25] offset:2162688 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x21000005
-.ps_208:
-    dd 0xBF0D8464             ; s_bitcmp1_b32 s100, 4
-    R4_S_CBRANCH_SCC0 .ps_209
+.ps_207:
+    dd 0xBF0D8463             ; s_bitcmp1_b32 s99, 4
+    R4_S_CBRANCH_SCC0 .ps_208
     dd 0xEE05C018, 0x006C0092 ; global_load_b128 v[146:149], v5, s[24:25] offset:2195456 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x21800005
-.ps_209:
-    dd 0xBF0D8364             ; s_bitcmp1_b32 s100, 3
-    R4_S_CBRANCH_SCC0 .ps_210
+.ps_208:
+    dd 0xBF0D8363             ; s_bitcmp1_b32 s99, 3
+    R4_S_CBRANCH_SCC0 .ps_209
     G1250_S_WAIT_ALU 0x7f9f   ; va_vdst(7)
     dd 0xEE05C018, 0x006C0096 ; global_load_b128 v[150:153], v5, s[24:25] offset:3145728 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x30000005
-.ps_210:
-    dd 0xBF0D8264             ; s_bitcmp1_b32 s100, 2
-    R4_S_CBRANCH_SCC0 .ps_211
+.ps_209:
+    dd 0xBF0D8263             ; s_bitcmp1_b32 s99, 2
+    R4_S_CBRANCH_SCC0 .ps_210
     G1250_S_WAIT_ALU 0x6f9f   ; va_vdst(6)
     dd 0xEE05C018, 0x006C009A ; global_load_b128 v[154:157], v5, s[24:25] offset:3178496 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x30800005
-.ps_211:
-    dd 0xBF0D8164             ; s_bitcmp1_b32 s100, 1
-    R4_S_CBRANCH_SCC0 .ps_212
+.ps_210:
+    dd 0xBF0D8163             ; s_bitcmp1_b32 s99, 1
+    R4_S_CBRANCH_SCC0 .ps_211
     G1250_S_WAIT_ALU 0x5f9f   ; va_vdst(5)
     dd 0xEE05C018, 0x006C009E ; global_load_b128 v[158:161], v5, s[24:25] offset:3211264 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x31000005
-.ps_212:
-    dd 0xBF0D8064             ; s_bitcmp1_b32 s100, 0
-    R4_S_CBRANCH_SCC0 .ps_213
+.ps_211:
+    dd 0xBF0D8063             ; s_bitcmp1_b32 s99, 0
+    R4_S_CBRANCH_SCC0 .ps_212
     G1250_S_WAIT_ALU 0x4f9f   ; va_vdst(4)
     dd 0xEE05C018, 0x006C00A2 ; global_load_b128 v[162:165], v5, s[24:25] offset:3244032 th:TH_LOAD_NT_HT scope:SCOPE_SYS
     dd 0x31800005
-.ps_213:
-    R4_S_BRANCH .pt_192
-.pd_193:
+.ps_212:
+    R4_S_BRANCH .pt_193
+.pd_194:
     dd 0x3174CC90             ; v_lshlrev_b32_e32 v186, 16, v102
     dd 0x3776CCFF, 0xFFFF0000 ; v_and_b32_e32 v187, 0xffff0000, v102
     dd 0x3178CE90             ; v_lshlrev_b32_e32 v188, 16, v103
@@ -5623,16 +5643,16 @@ bits 64
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000064 ; s_mov_b32 s105, 0x64
-.sl_214:
+.sl_213:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D800C8, 0xFC000001 ; ds_load_b32 v252, v1 offset:200
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF098868             ; s_cmp_ge_u32 s104, 8
-    R4_S_CBRANCH_SCC1 .sd_215
+    R4_S_CBRANCH_SCC1 .sd_214
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_216
+    R4_S_CBRANCH_SCC1 .tk_215
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -5644,14 +5664,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_216
+    R4_S_CBRANCH_SCC1 .tk_215
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_216:
+.tk_215:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_214
-.sd_215:
+    R4_S_BRANCH .sl_213
+.sd_214:
     dd 0xDBFC0700, 0xB20000A7 ; ds_load_b128 v[178:181], v167 offset:1792
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x076564FA, 0xFF0161B2 ; v_add_f32_dpp v178, v178, v178 row_xmask:1 row_mask:0xf bank_mask:0xf
@@ -5810,16 +5830,16 @@ bits 64
     dd 0x31000005
     dd 0xEE074018, 0x7E080000 ; global_store_b128 v5, v[252:255], s[24:25] offset:3244032 scope:SCOPE_DEV
     dd 0x31800005
-.tl_191:
+    dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
+.tl_192:
 ; ==== P15 exit
+.code6:
     dd 0x8B53FF04, 0x7FFFFFFF ; s_and_b32 s83, s4, 0x7fffffff
     dd 0xBF090208             ; s_cmp_ge_u32 s8, s2
-    R4_S_CBRANCH_SCC1 .xa_217
-    G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)
+    R4_S_CBRANCH_SCC1 .xa_216
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
-    dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD88000E0, 0xFC00FC01 ; ds_add_rtn_u32 v252, v1, v252 offset:224
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
@@ -5827,7 +5847,7 @@ bits 64
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7EA405FC             ; v_readfirstlane_b32 s82, v252
     dd 0xBF068752             ; s_cmp_eq_u32 s82, 7
-    R4_S_CBRANCH_SCC0 .xb_218
+    R4_S_CBRANCH_SCC0 .xb_217
     dd 0x8050FF0E, 0x0E800000 ; s_add_co_u32 s80, s14, 0xe800000
     dd 0x8251800F             ; s_add_co_ci_u32 s81, s15, 0
     dd 0x84698708             ; s_lshl_b32 s105, s8, 7
@@ -5859,36 +5879,34 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
-.xb_218:
-.xa_217:
+.xb_217:
+.xa_216:
     dd 0xBF068009             ; s_cmp_eq_u32 s9, 0
-    R4_S_CBRANCH_SCC0 .xc_219
+    R4_S_CBRANCH_SCC0 .xc_218
     dd 0x8050FF0E, 0x0E800000 ; s_add_co_u32 s80, s14, 0xe800000
     dd 0x8251800F             ; s_add_co_ci_u32 s81, s15, 0
     dd 0x84698D0C             ; s_lshl_b32 s105, s12, 13
     dd 0x80506950             ; s_add_co_u32 s80, s80, s105
     dd 0x82518051             ; s_add_co_ci_u32 s81, s81, 0
     dd 0x8B53FF04, 0x7FFFFFFF ; s_and_b32 s83, s4, 0x7fffffff
-    G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)
     dd 0x31FA0087             ; v_lshlrev_b32_e32 v253, 7, v0
     dd 0x95528002             ; s_bfm_b32 s82, s2, 0
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0052             ; s_mov_b32 exec_lo, s82
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x000000F1 ; s_mov_b32 s105, 0xf1
-.xl_221:
+.xl_220:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE050050, 0x000800FE ; global_load_b32 v254, v253, s[80:81] offset:3145728 scope:SCOPE_DEV
     dd 0x300000FD
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0x7C9BFC53             ; v_cmp_ne_u32_e32 vcc_lo, s83, v254
     dd 0xBF06806A             ; s_cmp_eq_u32 vcc_lo, 0
-    R4_S_CBRANCH_SCC1 .xt_222
+    R4_S_CBRANCH_SCC1 .xt_221
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_223
+    R4_S_CBRANCH_SCC1 .tk_222
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
-    dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0xBFC60000             ; s_wait_dscnt 0
@@ -5898,15 +5916,14 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_223
+    R4_S_CBRANCH_SCC1 .tk_222
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_223:
+.tk_222:
     dd 0xBE805807             ; s_sleep_var s7
-    dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
-    R4_S_BRANCH .xl_221
-.xt_222:
+    R4_S_BRANCH .xl_220
+.xt_221:
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
@@ -5916,21 +5933,20 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBFC60000             ; s_wait_dscnt 0
-    R4_S_BRANCH .xd_220
-.xc_219:
+    R4_S_BRANCH .xd_219
+.xc_218:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x000000F2 ; s_mov_b32 s105, 0xf2
-.sl_224:
-    dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
+.sl_223:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D800E4, 0xFC000001 ; ds_load_b32 v252, v1 offset:228
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068168             ; s_cmp_eq_u32 s104, 1
-    R4_S_CBRANCH_SCC1 .sd_225
+    R4_S_CBRANCH_SCC1 .sd_224
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_226
+    R4_S_CBRANCH_SCC1 .tk_225
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -5942,16 +5958,17 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_226
+    R4_S_CBRANCH_SCC1 .tk_225
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_226:
+.tk_225:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_224
-.sd_225:
-.xd_220:
+    R4_S_BRANCH .sl_223
+.sd_224:
+.xd_219:
 ; PX resets of P1 qkv
+    G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)
     dd 0x3608008F             ; v_and_b32_e32 v4, 15, v0
     dd 0x3008088D             ; v_lshlrev_b32_e32 v4, 13, v4
     dd 0x37F80090             ; v_and_b32_e32 v252, 16, v0
@@ -5979,7 +5996,7 @@ bits 64
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBF0A8609             ; s_cmp_lt_u32 s9, 6
-    R4_S_CBRANCH_SCC1 .qr_227
+    R4_S_CBRANCH_SCC1 .qr_226
     dd 0x8561820B             ; s_lshr_b32 s97, s11, 2
     dd 0x8050FF0E, 0x00800000 ; s_add_co_u32 s80, s14, 0x800000
     dd 0x8251800F             ; s_add_co_ci_u32 s81, s15, 0
@@ -6001,7 +6018,7 @@ bits 64
     dd 0xFFFE9004
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
-.qr_227:
+.qr_226:
 ; PX resets of P2 heads
     dd 0x84618809             ; s_lshl_b32 s97, s9, 8
     dd 0x80610861             ; s_add_co_u32 s97, s97, s8
@@ -6009,13 +6026,13 @@ bits 64
     dd 0x96199418             ; s_mul_i32 s25, s24, 20
     dd 0x80991961             ; s_sub_co_u32 s25, s97, s25
     dd 0xBF090218             ; s_cmp_ge_u32 s24, s2
-    R4_S_CBRANCH_SCC1 .hx_228
+    R4_S_CBRANCH_SCC1 .hx_227
     G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)
     dd 0x30080083             ; v_lshlrev_b32_e32 v4, 3, v0
     dd 0x7FF802C1             ; v_mov_b32_e32 v252, -1
     dd 0x7FFA02C1             ; v_mov_b32_e32 v253, -1
     dd 0xBF099019             ; s_cmp_ge_u32 s25, 16
-    R4_S_CBRANCH_SCC1 .hy_229
+    R4_S_CBRANCH_SCC1 .hy_228
     dd 0x8050FF0E, 0x00800000 ; s_add_co_u32 s80, s14, 0x800000
     dd 0x8251800F             ; s_add_co_ci_u32 s81, s15, 0
     dd 0x84698C18             ; s_lshl_b32 s105, s24, 12
@@ -6042,8 +6059,8 @@ bits 64
     dd 0x38000004
     dd 0xEE06C050, 0x7E080000 ; global_store_b64 v4, v[252:253], s[80:81] offset:3932160 scope:SCOPE_DEV
     dd 0x3C000004
-    R4_S_BRANCH .hx_228
-.hy_229:
+    R4_S_BRANCH .hx_227
+.hy_228:
     dd 0x8050FF0E, 0x00800000 ; s_add_co_u32 s80, s14, 0x800000
     dd 0x8251800F             ; s_add_co_ci_u32 s81, s15, 0
     dd 0x84698A18             ; s_lshl_b32 s105, s24, 10
@@ -6056,7 +6073,7 @@ bits 64
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE06C050, 0x7E080000 ; global_store_b64 v4, v[252:253], s[80:81] offset:4190208 scope:SCOPE_DEV
     dd 0x3FF00004
-.hx_228:
+.hx_227:
 ; PX resets of P3 attention
     dd 0xF4002600, 0xF8000008 ; s_load_b64 s[24:25], s[0:1], 8
     dd 0xF4000688, 0xF80000D0 ; s_load_b32 s26, s[16:17], 0xd0
@@ -6068,7 +6085,7 @@ bits 64
     dd 0xF4004728, 0xF8000000 ; s_load_b128 s[28:31], s[80:81], 0
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0xBF06801E             ; s_cmp_eq_u32 s30, 0
-    R4_S_CBRANCH_SCC1 .p3_r_230
+    R4_S_CBRANCH_SCC1 .p3_r_229
     dd 0x9358FF1C, 0x00080008 ; s_bfe_u32 s88, s28, 0x80008
     G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)
     dd 0x37F80087             ; v_and_b32_e32 v252, 7, v0
@@ -6115,42 +6132,42 @@ bits 64
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:65536 scope:SCOPE_DEV
     dd 0x01000005
     dd 0xBF0B8158             ; s_cmp_le_u32 s88, 1
-    R4_S_CBRANCH_SCC1 .p3_rr_231
+    R4_S_CBRANCH_SCC1 .p3_rr_230
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:1114112 scope:SCOPE_DEV
     dd 0x11000005
     dd 0xBF0B8258             ; s_cmp_le_u32 s88, 2
-    R4_S_CBRANCH_SCC1 .p3_rr_231
+    R4_S_CBRANCH_SCC1 .p3_rr_230
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:2162688 scope:SCOPE_DEV
     dd 0x21000005
     dd 0xBF0B8358             ; s_cmp_le_u32 s88, 3
-    R4_S_CBRANCH_SCC1 .p3_rr_231
+    R4_S_CBRANCH_SCC1 .p3_rr_230
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:3211264 scope:SCOPE_DEV
     dd 0x31000005
     dd 0xBF0B8458             ; s_cmp_le_u32 s88, 4
-    R4_S_CBRANCH_SCC1 .p3_rr_231
+    R4_S_CBRANCH_SCC1 .p3_rr_230
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:4259840 scope:SCOPE_DEV
     dd 0x41000005
     dd 0xBF0B8558             ; s_cmp_le_u32 s88, 5
-    R4_S_CBRANCH_SCC1 .p3_rr_231
+    R4_S_CBRANCH_SCC1 .p3_rr_230
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:5308416 scope:SCOPE_DEV
     dd 0x51000005
     dd 0xBF0B8658             ; s_cmp_le_u32 s88, 6
-    R4_S_CBRANCH_SCC1 .p3_rr_231
+    R4_S_CBRANCH_SCC1 .p3_rr_230
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:6356992 scope:SCOPE_DEV
     dd 0x61000005
     dd 0xBF0B8758             ; s_cmp_le_u32 s88, 7
-    R4_S_CBRANCH_SCC1 .p3_rr_231
+    R4_S_CBRANCH_SCC1 .p3_rr_230
     dd 0xEE074054, 0x7E080000 ; global_store_b128 v5, v[252:255], s[84:85] offset:7405568 scope:SCOPE_DEV
     dd 0x71000005
-.p3_rr_231:
+.p3_rr_230:
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
-.p3_r_230:
+.p3_r_229:
 ; PX resets of P4 merge
     dd 0xBF09020A             ; s_cmp_ge_u32 s10, s2
-    R4_S_CBRANCH_SCC1 .mr_232
+    R4_S_CBRANCH_SCC1 .mr_231
     dd 0x8B52870A             ; s_and_b32 s82, s10, 7
     dd 0xBF070952             ; s_cmp_lg_u32 s82, s9
-    R4_S_CBRANCH_SCC1 .mr_232
+    R4_S_CBRANCH_SCC1 .mr_231
     G1250_S_WAIT_ALU 0xff83   ; vm_vsrc(0)
     dd 0x30080088             ; v_lshlrev_b32_e32 v4, 8, v0
     dd 0x360808FF, 0x00000E00 ; v_and_b32_e32 v4, 0xe00, v4
@@ -6180,10 +6197,11 @@ bits 64
     dd 0x0D000004
     dd 0xEE074050, 0x7E080000 ; global_store_b128 v4, v[252:255], s[80:81] offset:1114112 scope:SCOPE_DEV
     dd 0x11000004
-.mr_232:
+.mr_231:
 ; PX resets of P5 o_proj
 ; PX resets of P6 tail 1
     R4_S_BRANCH .exit
+.code7:
 .loader:
     dd 0xBEA70080             ; s_mov_b32 s39, 0
     dd 0x84258409             ; s_lshl_b32 s37, s9, 4
@@ -6218,6 +6236,7 @@ bits 64
     dd 0x7FF80280             ; v_mov_b32_e32 v252, 0
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
+    dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8800104, 0xFC00FCFE ; ds_add_rtn_u32 v252, v254, v252 offset:260
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
@@ -6228,9 +6247,9 @@ bits 64
     dd 0x98568180             ; s_cselect_b32 s86, 0, 1
     dd 0x8C555655             ; s_or_b32 s85, s85, s86
     dd 0xBF068055             ; s_cmp_eq_u32 s85, 0
-    R4_S_CBRANCH_SCC1 .bg_235
+    R4_S_CBRANCH_SCC1 .bg_234
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_236
+    R4_S_CBRANCH_SCC1 .bl_235
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6247,19 +6266,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_236:
+.bl_235:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000F00 ; s_mov_b32 s105, 0xf00
-.sl_237:
+.sl_236:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80104, 0xFC0000FE ; ds_load_b32 v252, v254 offset:260
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068068             ; s_cmp_eq_u32 s104, 0
-    R4_S_CBRANCH_SCC1 .sd_238
+    R4_S_CBRANCH_SCC1 .sd_237
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_239
+    R4_S_CBRANCH_SCC1 .tk_238
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -6271,15 +6290,15 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_239
+    R4_S_CBRANCH_SCC1 .tk_238
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_239:
+.tk_238:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_237
-.sd_238:
-.bg_235:
+    R4_S_BRANCH .sl_236
+.sd_237:
+.bg_234:
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
@@ -6296,7 +6315,7 @@ bits 64
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_240
+    R4_S_CBRANCH_SCC1 .bl_239
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6313,7 +6332,7 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_240:
+.bl_239:
     dd 0x8027812B             ; s_add_co_u32 s39, s43, 1
     dd 0xBEA8002C             ; s_mov_b32 s40, s44
     dd 0x8029FF24, 0x000021EC ; s_add_co_u32 s41, s36, 0x21ec
@@ -6335,9 +6354,9 @@ bits 64
     dd 0x98568180             ; s_cselect_b32 s86, 0, 1
     dd 0x8C555655             ; s_or_b32 s85, s85, s86
     dd 0xBF068055             ; s_cmp_eq_u32 s85, 0
-    R4_S_CBRANCH_SCC1 .bg_243
+    R4_S_CBRANCH_SCC1 .bg_242
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_244
+    R4_S_CBRANCH_SCC1 .bl_243
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6354,19 +6373,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_244:
+.bl_243:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000F00 ; s_mov_b32 s105, 0xf00
-.sl_245:
+.sl_244:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80104, 0xFC0000FE ; ds_load_b32 v252, v254 offset:260
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068068             ; s_cmp_eq_u32 s104, 0
-    R4_S_CBRANCH_SCC1 .sd_246
+    R4_S_CBRANCH_SCC1 .sd_245
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_247
+    R4_S_CBRANCH_SCC1 .tk_246
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -6378,15 +6397,15 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_247
+    R4_S_CBRANCH_SCC1 .tk_246
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_247:
+.tk_246:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_245
-.sd_246:
-.bg_243:
+    R4_S_BRANCH .sl_244
+.sd_245:
+.bg_242:
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
@@ -6403,7 +6422,7 @@ bits 64
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_248
+    R4_S_CBRANCH_SCC1 .bl_247
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6420,7 +6439,7 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_248:
+.bl_247:
     dd 0x8027812B             ; s_add_co_u32 s39, s43, 1
     dd 0xBEA8002C             ; s_mov_b32 s40, s44
     dd 0x8029FF24, 0x000021EC ; s_add_co_u32 s41, s36, 0x21ec
@@ -6439,7 +6458,7 @@ bits 64
     dd 0x8030502E             ; s_add_co_u32 s48, s46, s80
     dd 0x8231802F             ; s_add_co_ci_u32 s49, s47, 0
     dd 0xBF098409             ; s_cmp_ge_u32 s9, 4
-    R4_S_CBRANCH_SCC1 .nc_249
+    R4_S_CBRANCH_SCC1 .nc_248
     dd 0xBEAB0082             ; s_mov_b32 s43, 2
     dd 0x802C8025             ; s_add_co_u32 s44, s37, 0
     dd 0x80248026             ; s_add_co_u32 s36, s38, 0
@@ -6457,9 +6476,9 @@ bits 64
     dd 0x98568180             ; s_cselect_b32 s86, 0, 1
     dd 0x8C555655             ; s_or_b32 s85, s85, s86
     dd 0xBF068055             ; s_cmp_eq_u32 s85, 0
-    R4_S_CBRANCH_SCC1 .bg_251
+    R4_S_CBRANCH_SCC1 .bg_250
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_252
+    R4_S_CBRANCH_SCC1 .bl_251
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6476,19 +6495,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_252:
+.bl_251:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000F00 ; s_mov_b32 s105, 0xf00
-.sl_253:
+.sl_252:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80104, 0xFC0000FE ; ds_load_b32 v252, v254 offset:260
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068068             ; s_cmp_eq_u32 s104, 0
-    R4_S_CBRANCH_SCC1 .sd_254
+    R4_S_CBRANCH_SCC1 .sd_253
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_255
+    R4_S_CBRANCH_SCC1 .tk_254
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -6500,15 +6519,15 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_255
+    R4_S_CBRANCH_SCC1 .tk_254
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_255:
+.tk_254:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_253
-.sd_254:
-.bg_251:
+    R4_S_BRANCH .sl_252
+.sd_253:
+.bg_250:
     dd 0x7FF80282             ; v_mov_b32_e32 v252, 2
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
@@ -6525,7 +6544,7 @@ bits 64
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_256
+    R4_S_CBRANCH_SCC1 .bl_255
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6542,17 +6561,17 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_256:
+.bl_255:
     dd 0x8027812B             ; s_add_co_u32 s39, s43, 1
     dd 0xBEA8002C             ; s_mov_b32 s40, s44
     dd 0x8029FF24, 0x000021EC ; s_add_co_u32 s41, s36, 0x21ec
     dd 0x802AFF24, 0x000021EC ; s_add_co_u32 s42, s36, 0x21ec
-    R4_S_BRANCH .ne_250
-.nc_249:
-.ne_250:
+    R4_S_BRANCH .ne_249
+.nc_248:
+.ne_249:
 ; ---- belt KV
     dd 0xBF068038             ; s_cmp_eq_u32 s56, 0
-    R4_S_CBRANCH_SCC1 .kv_257
+    R4_S_CBRANCH_SCC1 .kv_256
     dd 0xF4003580, 0xF8000008 ; s_load_b64 s[86:87], s[0:1], 8
     dd 0xF4004D00, 0xF8000080 ; s_load_b128 s[52:55], s[0:1], 0x80
     dd 0xF40014C0, 0xF8000098 ; s_load_b32 s83, s[0:1], 0x98
@@ -6581,7 +6600,7 @@ bits 64
     dd 0xBF0D8050             ; s_bitcmp1_b32 s80, 0
     dd 0x98C23C3E             ; s_cselect_b64 s[66:67], s[62:63], s[60:61]
     dd 0xBF068052             ; s_cmp_eq_u32 s82, 0
-    R4_S_CBRANCH_SCC1 .ks_258
+    R4_S_CBRANCH_SCC1 .ks_257
     dd 0x85508109             ; s_lshr_b32 s80, s9, 1
     dd 0x84418350             ; s_lshl_b32 s65, s80, 3
     dd 0xBEB000FF, 0x07100000 ; s_mov_b32 s48, 0x7100000
@@ -6595,18 +6614,18 @@ bits 64
     dd 0x85508109             ; s_lshr_b32 s80, s9, 1
     dd 0x87D4502D             ; s_lshl2_add_u32 s84, s45, s80
     dd 0xBF094054             ; s_cmp_ge_u32 s84, s64
-    R4_S_CBRANCH_SCC1 .kf_263
+    R4_S_CBRANCH_SCC1 .kf_262
     dd 0x8450852D             ; s_lshl_b32 s80, s45, 5
     dd 0x80504150             ; s_add_co_u32 s80, s80, s65
     dd 0x803E502E             ; s_add_co_u32 s62, s46, s80
     dd 0x823F802F             ; s_add_co_ci_u32 s63, s47, 0
     dd 0xF4002F1F, 0xF8000000 ; s_load_b64 s[60:61], s[62:63], 0
-.kf_263:
-.kl_260:
+.kf_262:
+.kl_259:
     dd 0x85508109             ; s_lshr_b32 s80, s9, 1
     dd 0x87D4502D             ; s_lshl2_add_u32 s84, s45, s80
     dd 0xBF094054             ; s_cmp_ge_u32 s84, s64
-    R4_S_CBRANCH_SCC1 .kn_261
+    R4_S_CBRANCH_SCC1 .kn_260
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0xBF06C13C             ; s_cmp_eq_u32 s60, -1
     dd 0x98443C80             ; s_cselect_b32 s68, 0, s60
@@ -6616,13 +6635,13 @@ bits 64
     dd 0x85508109             ; s_lshr_b32 s80, s9, 1
     dd 0x87D45055             ; s_lshl2_add_u32 s84, s85, s80
     dd 0xBF094054             ; s_cmp_ge_u32 s84, s64
-    R4_S_CBRANCH_SCC1 .ka_264
+    R4_S_CBRANCH_SCC1 .ka_263
     dd 0x84508555             ; s_lshl_b32 s80, s85, 5
     dd 0x80504150             ; s_add_co_u32 s80, s80, s65
     dd 0x803E502E             ; s_add_co_u32 s62, s46, s80
     dd 0x823F802F             ; s_add_co_ci_u32 s63, s47, 0
     dd 0xF4002F1F, 0xF8000000 ; s_load_b64 s[60:61], s[62:63], 0
-.ka_264:
+.ka_263:
     dd 0x802B832D             ; s_add_co_u32 s43, s45, 3
     dd 0x8B55812B             ; s_and_b32 s85, s43, 1
     dd 0x882C2555             ; s_lshl3_add_u32 s44, s85, s37
@@ -6642,9 +6661,9 @@ bits 64
     dd 0x98568180             ; s_cselect_b32 s86, 0, 1
     dd 0x8C555655             ; s_or_b32 s85, s85, s86
     dd 0xBF068055             ; s_cmp_eq_u32 s85, 0
-    R4_S_CBRANCH_SCC1 .bg_265
+    R4_S_CBRANCH_SCC1 .bg_264
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_266
+    R4_S_CBRANCH_SCC1 .bl_265
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6661,19 +6680,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_266:
+.bl_265:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000F01 ; s_mov_b32 s105, 0xf01
-.sl_267:
+.sl_266:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80104, 0xFC0000FE ; ds_load_b32 v252, v254 offset:260
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068068             ; s_cmp_eq_u32 s104, 0
-    R4_S_CBRANCH_SCC1 .sd_268
+    R4_S_CBRANCH_SCC1 .sd_267
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_269
+    R4_S_CBRANCH_SCC1 .tk_268
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -6685,15 +6704,15 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_269
+    R4_S_CBRANCH_SCC1 .tk_268
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_269:
+.tk_268:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_267
-.sd_268:
-.bg_265:
+    R4_S_BRANCH .sl_266
+.sd_267:
+.bg_264:
     dd 0x7FF80284             ; v_mov_b32_e32 v252, 4
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
@@ -6719,7 +6738,7 @@ bits 64
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[48:55]
     dd 0x7C7C3018
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_270
+    R4_S_CBRANCH_SCC1 .bl_269
     dd 0xBFCB0002             ; s_wait_tensorcnt 2
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6736,19 +6755,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_270:
+.bl_269:
     dd 0x8027812B             ; s_add_co_u32 s39, s43, 1
     dd 0xBEA8002C             ; s_mov_b32 s40, s44
     dd 0x8029FF24, 0x000023EC ; s_add_co_u32 s41, s36, 0x23ec
     dd 0x802AFF24, 0x000011EC ; s_add_co_u32 s42, s36, 0x11ec
-    R4_S_BRANCH .kx_262
-.kn_261:
-.kx_262:
+    R4_S_BRANCH .kx_261
+.kn_260:
+.kx_261:
     dd 0x802D812D             ; s_add_co_u32 s45, s45, 1
     dd 0xBF0A382D             ; s_cmp_lt_u32 s45, s56
-    R4_S_CBRANCH_SCC1 .kl_260
-    R4_S_BRANCH .ke_259
-.ks_258:
+    R4_S_CBRANCH_SCC1 .kl_259
+    R4_S_BRANCH .ke_258
+.ks_257:
     dd 0x85508209             ; s_lshr_b32 s80, s9, 2
     dd 0x84418350             ; s_lshl_b32 s65, s80, 3
     dd 0x8B518109             ; s_and_b32 s81, s9, 1
@@ -6764,18 +6783,18 @@ bits 64
     dd 0x85508209             ; s_lshr_b32 s80, s9, 2
     dd 0x8754502D             ; s_lshl1_add_u32 s84, s45, s80
     dd 0xBF094054             ; s_cmp_ge_u32 s84, s64
-    R4_S_CBRANCH_SCC1 .kf_274
+    R4_S_CBRANCH_SCC1 .kf_273
     dd 0x8450842D             ; s_lshl_b32 s80, s45, 4
     dd 0x80504150             ; s_add_co_u32 s80, s80, s65
     dd 0x803E502E             ; s_add_co_u32 s62, s46, s80
     dd 0x823F802F             ; s_add_co_ci_u32 s63, s47, 0
     dd 0xF4000F1F, 0xF8000000 ; s_load_b32 s60, s[62:63], 0
-.kf_274:
-.kl_271:
+.kf_273:
+.kl_270:
     dd 0x85508209             ; s_lshr_b32 s80, s9, 2
     dd 0x8754502D             ; s_lshl1_add_u32 s84, s45, s80
     dd 0xBF094054             ; s_cmp_ge_u32 s84, s64
-    R4_S_CBRANCH_SCC1 .kn_272
+    R4_S_CBRANCH_SCC1 .kn_271
     dd 0xBFC70000             ; s_wait_kmcnt 0
     dd 0xBF06C13C             ; s_cmp_eq_u32 s60, -1
     dd 0x98443C80             ; s_cselect_b32 s68, 0, s60
@@ -6783,13 +6802,13 @@ bits 64
     dd 0x85508209             ; s_lshr_b32 s80, s9, 2
     dd 0x87545055             ; s_lshl1_add_u32 s84, s85, s80
     dd 0xBF094054             ; s_cmp_ge_u32 s84, s64
-    R4_S_CBRANCH_SCC1 .ka_275
+    R4_S_CBRANCH_SCC1 .ka_274
     dd 0x84508455             ; s_lshl_b32 s80, s85, 4
     dd 0x80504150             ; s_add_co_u32 s80, s80, s65
     dd 0x803E502E             ; s_add_co_u32 s62, s46, s80
     dd 0x823F802F             ; s_add_co_ci_u32 s63, s47, 0
     dd 0xF4000F1F, 0xF8000000 ; s_load_b32 s60, s[62:63], 0
-.ka_275:
+.ka_274:
     dd 0x802B832D             ; s_add_co_u32 s43, s45, 3
     dd 0x8B55812B             ; s_and_b32 s85, s43, 1
     dd 0x882C2555             ; s_lshl3_add_u32 s44, s85, s37
@@ -6809,9 +6828,9 @@ bits 64
     dd 0x98568180             ; s_cselect_b32 s86, 0, 1
     dd 0x8C555655             ; s_or_b32 s85, s85, s86
     dd 0xBF068055             ; s_cmp_eq_u32 s85, 0
-    R4_S_CBRANCH_SCC1 .bg_276
+    R4_S_CBRANCH_SCC1 .bg_275
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_277
+    R4_S_CBRANCH_SCC1 .bl_276
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6828,19 +6847,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_277:
+.bl_276:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000F01 ; s_mov_b32 s105, 0xf01
-.sl_278:
+.sl_277:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80104, 0xFC0000FE ; ds_load_b32 v252, v254 offset:260
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068068             ; s_cmp_eq_u32 s104, 0
-    R4_S_CBRANCH_SCC1 .sd_279
+    R4_S_CBRANCH_SCC1 .sd_278
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_280
+    R4_S_CBRANCH_SCC1 .tk_279
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -6852,15 +6871,15 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_280
+    R4_S_CBRANCH_SCC1 .tk_279
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_280:
+.tk_279:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_278
-.sd_279:
-.bg_276:
+    R4_S_BRANCH .sl_277
+.sd_278:
+.bg_275:
     dd 0x7FF80284             ; v_mov_b32_e32 v252, 4
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
@@ -6878,7 +6897,7 @@ bits 64
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[48:55]
     dd 0x7C7C3018
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_281
+    R4_S_CBRANCH_SCC1 .bl_280
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6895,20 +6914,20 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_281:
+.bl_280:
     dd 0x8027812B             ; s_add_co_u32 s39, s43, 1
     dd 0xBEA8002C             ; s_mov_b32 s40, s44
     dd 0x8029FF24, 0x000021EC ; s_add_co_u32 s41, s36, 0x21ec
     dd 0x802AFF24, 0x000021EC ; s_add_co_u32 s42, s36, 0x21ec
-    R4_S_BRANCH .kx_273
-.kn_272:
-.kx_273:
+    R4_S_BRANCH .kx_272
+.kn_271:
+.kx_272:
     dd 0x802D812D             ; s_add_co_u32 s45, s45, 1
     dd 0xBF0A382D             ; s_cmp_lt_u32 s45, s56
-    R4_S_CBRANCH_SCC1 .kl_271
-.ke_259:
+    R4_S_CBRANCH_SCC1 .kl_270
+.ke_258:
     dd 0xBFC70000             ; s_wait_kmcnt 0
-.kv_257:
+.kv_256:
 ; ---- belt WO
     dd 0xF4002B88, 0xF8000008 ; s_load_b64 s[46:47], s[16:17], 8
     dd 0xBEA100FF, 0x00001000 ; s_mov_b32 s33, 0x1000
@@ -6939,9 +6958,9 @@ bits 64
     dd 0x98568180             ; s_cselect_b32 s86, 0, 1
     dd 0x8C555655             ; s_or_b32 s85, s85, s86
     dd 0xBF068055             ; s_cmp_eq_u32 s85, 0
-    R4_S_CBRANCH_SCC1 .bg_284
+    R4_S_CBRANCH_SCC1 .bg_283
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_285
+    R4_S_CBRANCH_SCC1 .bl_284
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -6958,19 +6977,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_285:
+.bl_284:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000F02 ; s_mov_b32 s105, 0xf02
-.sl_286:
+.sl_285:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80104, 0xFC0000FE ; ds_load_b32 v252, v254 offset:260
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068068             ; s_cmp_eq_u32 s104, 0
-    R4_S_CBRANCH_SCC1 .sd_287
+    R4_S_CBRANCH_SCC1 .sd_286
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_288
+    R4_S_CBRANCH_SCC1 .tk_287
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -6982,15 +7001,15 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_288
+    R4_S_CBRANCH_SCC1 .tk_287
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_288:
+.tk_287:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_286
-.sd_287:
-.bg_284:
+    R4_S_BRANCH .sl_285
+.sd_286:
+.bg_283:
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
@@ -7007,7 +7026,7 @@ bits 64
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_289
+    R4_S_CBRANCH_SCC1 .bl_288
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -7024,7 +7043,7 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_289:
+.bl_288:
     dd 0x8027812B             ; s_add_co_u32 s39, s43, 1
     dd 0xBEA8002C             ; s_mov_b32 s40, s44
     dd 0x8029FF24, 0x000021EC ; s_add_co_u32 s41, s36, 0x21ec
@@ -7048,9 +7067,9 @@ bits 64
     dd 0x98568180             ; s_cselect_b32 s86, 0, 1
     dd 0x8C555655             ; s_or_b32 s85, s85, s86
     dd 0xBF068055             ; s_cmp_eq_u32 s85, 0
-    R4_S_CBRANCH_SCC1 .bg_292
+    R4_S_CBRANCH_SCC1 .bg_291
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_293
+    R4_S_CBRANCH_SCC1 .bl_292
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -7067,19 +7086,19 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_293:
+.bl_292:
     dd 0xBEE20080             ; s_mov_b32 s98, 0
     dd 0xBEE900FF, 0x00000F02 ; s_mov_b32 s105, 0xf02
-.sl_294:
+.sl_293:
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80104, 0xFC0000FE ; ds_load_b32 v252, v254 offset:260
     dd 0xBFC60000             ; s_wait_dscnt 0
     dd 0x7ED005FC             ; v_readfirstlane_b32 s104, v252
     dd 0xBF068068             ; s_cmp_eq_u32 s104, 0
-    R4_S_CBRANCH_SCC1 .sd_295
+    R4_S_CBRANCH_SCC1 .sd_294
     dd 0x80628162             ; s_add_co_u32 s98, s98, 1
     dd 0x8B68BF62             ; s_and_b32 s104, s98, 63
-    R4_S_CBRANCH_SCC1 .tk_296
+    R4_S_CBRANCH_SCC1 .tk_295
     dd 0xBEE64D83             ; s_sendmsg_rtn_b64 s[102:103], sendmsg(MSG_RTN_GET_REALTIME)
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xD8D80000, 0xFC000001 ; ds_load_b32 v252, v1 offset:0
@@ -7091,15 +7110,15 @@ bits 64
     dd 0xBF09FF62, 0x01000000 ; s_cmp_ge_u32 s98, 0x1000000
     R4_S_CBRANCH_SCC1 .mono_late
     dd 0xBF068012             ; s_cmp_eq_u32 s18, 0
-    R4_S_CBRANCH_SCC1 .tk_296
+    R4_S_CBRANCH_SCC1 .tk_295
     dd 0x80E61266             ; s_sub_co_u32 s102, s102, s18
     dd 0xBF038066             ; s_cmp_ge_i32 s102, 0
     R4_S_CBRANCH_SCC1 .mono_late
-.tk_296:
+.tk_295:
     dd 0xBF830001             ; s_sleep 1
-    R4_S_BRANCH .sl_294
-.sd_295:
-.bg_292:
+    R4_S_BRANCH .sl_293
+.sd_294:
+.bg_291:
     dd 0x7FF80281             ; v_mov_b32_e32 v252, 1
     dd 0xBFC50000             ; s_wait_xcnt 0
     dd 0xBEFE0081             ; s_mov_b32 exec_lo, 1
@@ -7116,7 +7135,7 @@ bits 64
     dd 0xD0710001, 0x7C000000 ; tensor_load_to_lds s[24:27], s[28:35]
     dd 0x7C7C1C18
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_297
+    R4_S_CBRANCH_SCC1 .bl_296
     dd 0xBFCB0001             ; s_wait_tensorcnt 1
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -7133,13 +7152,13 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_297:
+.bl_296:
     dd 0x8027812B             ; s_add_co_u32 s39, s43, 1
     dd 0xBEA8002C             ; s_mov_b32 s40, s44
     dd 0x8029FF24, 0x000021EC ; s_add_co_u32 s41, s36, 0x21ec
     dd 0x802AFF24, 0x000021EC ; s_add_co_u32 s42, s36, 0x21ec
     dd 0xBF068027             ; s_cmp_eq_u32 s39, 0
-    R4_S_CBRANCH_SCC1 .bl_298
+    R4_S_CBRANCH_SCC1 .bl_297
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0x7FF80229             ; v_mov_b32_e32 v252, s41
     dd 0x7FFA022A             ; v_mov_b32_e32 v253, s42
@@ -7157,7 +7176,7 @@ bits 64
     dd 0xBF88FF83             ; s_wait_alu depctr_vm_vsrc(0)
     dd 0xBEFE00C1             ; s_mov_b32 exec_lo, -1
     dd 0xBEA70080             ; s_mov_b32 s39, 0
-.bl_298:
+.bl_297:
 .exit:
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0xBFC00000             ; s_wait_loadcnt 0
@@ -7186,7 +7205,7 @@ bits 64
     dd 0xD8340000, 0x0000FC01 ; ds_store_b32 v1, v252 offset:0
     dd 0x8C585554             ; s_or_b32 s88, s84, s85
     dd 0xBF068058             ; s_cmp_eq_u32 s88, 0
-    R4_S_CBRANCH_SCC1 .fd_299
+    R4_S_CBRANCH_SCC1 .fd_298
     dd 0x8458885A             ; s_lshl_b32 s88, s90, 8
     dd 0x80587558             ; s_add_co_u32 s88, s88, ttmp9
     dd 0x84588458             ; s_lshl_b32 s88, s88, 4
@@ -7203,12 +7222,12 @@ bits 64
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE074054, 0x046C0000 ; global_store_b128 v253, v[8:11], s[84:85] offset:0 th:TH_STORE_NT_HT scope:SCOPE_SYS
     dd 0x000000FD
-.fd_299:
+.fd_298:
     dd 0x8C585352             ; s_or_b32 s88, s82, s83
     dd 0xBF068058             ; s_cmp_eq_u32 s88, 0
-    R4_S_CBRANCH_SCC1 .fe_300
+    R4_S_CBRANCH_SCC1 .fe_299
     dd 0xBF068050             ; s_cmp_eq_u32 s80, 0
-    R4_S_CBRANCH_SCC1 .fe_300
+    R4_S_CBRANCH_SCC1 .fe_299
     dd 0x8458905A             ; s_lshl_b32 s88, s90, 16
     dd 0x84518851             ; s_lshl_b32 s81, s81, 8
     dd 0x8C585158             ; s_or_b32 s88, s88, s81
@@ -7219,7 +7238,7 @@ bits 64
     G1250_S_WAIT_ALU 0x0f9f   ; va_vdst(0)
     dd 0xEE068052, 0x7F6C0000 ; global_store_b32 v1, v254, s[82:83] offset:0 th:TH_STORE_NT_HT scope:SCOPE_SYS
     dd 0x00000001
-.fe_300:
+.fe_299:
     dd 0xBFCB0000             ; s_wait_tensorcnt 0
     dd 0xBFC00000             ; s_wait_loadcnt 0
     dd 0xBFC10000             ; s_wait_storecnt 0

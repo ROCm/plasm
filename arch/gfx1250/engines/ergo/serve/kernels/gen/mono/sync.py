@@ -33,6 +33,10 @@ class CellRef:
     st: S                              # LDS byte address of its slot record
 
 
+# phases whose polls ask for everything that is missing in every round: few waves wait there, and a probe costs them a round trip
+EAGER = {2, 4, 5, 6, 9, 10, 11, 13, 14}
+
+
 class Sync:
     def __init__(self, a, rf, cfg, belt):
         self.a, self.rf, self.cfg, self.belt = a, rf, cfg, belt
@@ -73,8 +77,9 @@ class Sync:
         assert 1 <= n <= 32
         bit = lambda i: n - 1 - i
         test, done, issue = a.newlabel("pt"), a.newlabel("pd"), a.newlabel("pi")
+        probe = n > 4 and site >> 4 not in EAGER
         self._begin(site)
-        if n > 4:
+        if probe:
             a.smov(prev, 0)
         for o in ops:
             a.load(o.v, o.va, o.sb, o.off, "poll", o.scope)
@@ -97,7 +102,7 @@ class Sync:
                 a.i(f"s_add_co_ci_u32 {miss}, {miss}, {miss}")
         a.i(f"s_cmp_eq_u32 {miss}, 0")
         a.br("scc1", done)
-        if n > 4:                                      # probe the last missing op alone; when it is there, load all missing ones
+        if probe:                                      # probe the last missing op alone; when it is there, load all missing ones
             first, tk = a.newlabel("pf"), a.newlabel("pk")
             a.i(f"s_and_b32 {tmp}, {miss}, {prev}")
             a.br("scc1", tk)
@@ -116,7 +121,7 @@ class Sync:
         else:
             self.tick()
             want_ = miss
-        w = want if n > 4 else want_
+        w = want if probe else want_
         for i, o in enumerate(ops):
             skip = a.newlabel("ps")
             a.i(f"s_bitcmp1_b32 {w}, {bit(i)}")

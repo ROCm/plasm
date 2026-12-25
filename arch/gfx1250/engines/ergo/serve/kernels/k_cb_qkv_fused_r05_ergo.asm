@@ -1604,6 +1604,7 @@ bits 64
     R4_V_MUL_F32_LIT 48, 0x3C000000, 48
     R4_V_ADD_F32_LIT 48, 0x2B8CBCCC, 48
     R4_V_RSQ_F32_E32 48, R_VSRC(48)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 40, R_VSRC(40), 48
     R4_V_MUL_F32_E32 41, R_VSRC(41), 48
     R4_V_MUL_F32_E32 42, R_VSRC(42), 48
@@ -1692,6 +1693,7 @@ bits 64
     R4_V_MOV_B32_E32 51, R_F1
     R4_V_CNDMASK_B32_E32 50, R_VSRC(50), 51     ; scale
     R4_V_RCP_F32_E32 52, R_VSRC(48)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 52, 87, 52
     R4_V_CNDMASK_B32_E32 52, R_VSRC(52), 51     ; 1 / scale
     R4_V_MUL_F32_E32 40, R_VSRC(40), 52
@@ -1798,6 +1800,7 @@ bits 64
     R4_V_MUL_F32_LIT 48, 0x3C000000, 48
     R4_V_ADD_F32_LIT 48, 0x2B8CBCCC, 48
     R4_V_RSQ_F32_E32 48, R_VSRC(48)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 40, R_VSRC(40), 48
     R4_V_MUL_F32_E32 41, R_VSRC(41), 48
     R4_V_MUL_F32_E32 42, R_VSRC(42), 48
@@ -1886,6 +1889,7 @@ bits 64
     R4_V_MOV_B32_E32 51, R_F1
     R4_V_CNDMASK_B32_E32 50, R_VSRC(50), 51     ; scale
     R4_V_RCP_F32_E32 52, R_VSRC(48)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 52, 87, 52
     R4_V_CNDMASK_B32_E32 52, R_VSRC(52), 51     ; 1 / scale
     R4_V_MUL_F32_E32 40, R_VSRC(40), 52

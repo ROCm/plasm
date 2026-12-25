@@ -9,8 +9,10 @@
 Register layout of a row: register 8 i + j of lane l = column 1024 w + 256 i + 8 l + j (i = 0..3), so 128 bits a lane are contiguous in every
 format. Both rms come from one exchange of sums over the 8 waves. All sums have a fixed order: x_hidden has the same bits on the 4 GPUs.
 Outputs: P6 XF and XF8, in the cut 1-6 x_bf16 instead; P14 x_bf16 and the taps."""
+
 from . import lds as L
 from . import regs as R
+from . import stamps as ST
 from .asm import S
 from .boxes import BOX, KARG, LTAB
 from .phase import Phase
@@ -251,9 +253,30 @@ class Tail(Phase):
         a.i(f"v_add_f32_e32 {d}, 0x2b8cbccc, {d}")
         a.i(f"v_rsq_f32_e32 {d}, {d}")
 
+    # ---- resets
+    @staticmethod
+    def empty(a, va, p, o, name):
+        """row C of an inbox, the stripes of this wave, from all 4 sources"""
+        for v in R.VS:
+            a.i(f"v_mov_b32_e32 {v}, -1")
+        for g in range(4):
+            for i in range(4):
+                a.store(va, R.VS, p, o + g * BOX[name].stride["src"] + 8 * i * BOX[name].stride["c"], "DEV")
+        a.vsrc()
+
+    def empty_x(self, a, xf, xf8):
+        for v in R.VS:
+            a.i(f"v_mov_b32_e32 {v}, -1")
+        if self.build.cfg.phases[0] <= 6:                          # without phases 1-6 nobody writes XF
+            for i in range(4):
+                a.store(xf.va, R.VS, xf.p, xf.o + 16 * 512 * i, "DEV")
+        xf8.reset(a, R.VS)
+        a.vsrc()
+
     # ----
     def run(self, a, sy, rf):
         p14 = self.num == 14
+        early = p14 and self.cfg.whole                             # empty the inboxes under the wait for the experts
         self.hooks(a, sy, rf)                                      # preloads of later phases that fit under this wait; for all CUs
         got = rf.claim(self.key)
         skip = a.newlabel("tl")
@@ -300,6 +323,7 @@ class Tail(Phase):
         if p14:
             a.c("shared expert: sum, norm")
             sy.poll(ops(0), self.site(1))
+            ST.mark(a, self.cfg, 20)
             unpack(a, br, src(0))
             for g in range(1, 4):
                 add_bf(a, br, src(g))
@@ -310,8 +334,20 @@ class Tail(Phase):
             a.i(f"v_mov_b32_e32 {k[1]}, {k[0]}")
             pk(a, "mul", br, br, k.sub(0, 2))
             pk(a, "mul", br, br, sh_norm[0])
+            rf.free(*sh_norm)
+            sh_norm = []
+            if early:
+                a.c("under the wait for the experts: empty the shared inbox")
+                self.empty(a, va_in, *ptr[0], self.boxes[0])
+                a.c("and XF, XF8: the exchange has shown the pushes of all 256 CUs (P10), so P7 is over everywhere")
+                xf, xf8 = Xf(a, rf), Xf8(a, rf)
+                self.empty_x(a, xf, xf8)
+                xf.free()
+                xf8.free()
+                xf = xf8 = None
         a.c("sum of the 4 partials")
         sy.poll(ops(len(ptr) - 1), self.site(3))
+        ST.mark(a, self.cfg, 21 if p14 else 18)
         if not p14:
             unpack(a, br, src(0))
         for g in range(0 if p14 else 1, 4):
@@ -322,6 +358,7 @@ class Tail(Phase):
         for i in range(4):
             a.i(f"v_add_f32_e32 {s[i]}, {acc[2 * i]}, {acc[2 * i + 1]}")
         self.exchange(a, sy, s, 4, 1 if p14 else 0, self.site(4))
+        ST.mark(a, self.cfg, 22 if p14 else 19)
         self.rsq(a, k[0], s[0])
         a.i(f"v_add_f32_e32 {s[2]}, {s[2]}, {s[2]}")               # |y|^2 = S1 + inv (2 S2 + inv S3)
         a.i(f"v_fma_f32 {s[2]}, {k[0]}, {s[3]}, {s[2]}")
@@ -341,36 +378,35 @@ class Tail(Phase):
                 a.store(va_x, bf.sub(4 * i, 4), xb, 512 * i, "DEV")
             else:
                 a.store(xf.va, bf.sub(4 * i, 4), xf.p, xf.o + 16 * 512 * i, "DEV")
+        rf.free(post, nw)
+        if not p14:
+            ST.sub(a, self.cfg, "p7", 18)
+        if not self.row_major:                                     # everybody waits for the router part of this CU: before all that is left here
+            wr, = rf.held["P7 router weights"]
+            t16, t8, t32 = rf.v(16, 2, "router: x"), rf.v(8, 2, "router: sum"), rf.v(32, 2, "router: partials")
+            next(p for p in self.build.phases if p.num == 7).router(a, sy, rf, wr, t16, t8, t32)
+            rf.free(t16, t8, t32)
         if not self.row_major:
             unpack(a, z, bf)
             xf8.publish(a, z)
+            ST.sub(a, self.cfg, "p7", 19)
         for i in range(4):
             for h in range(2):
                 a.store(va32, y.sub(8 * i + 4 * h, 4), xh, 1024 * i + 16 * h, "DEV")
         if p14:
             self.tap(a, sy, rf, y, inb.sub(16, 16), va_x)
         rf.free(br)
-        if p14:
+        if p14 and not early:
             xf, xf8 = Xf(a, rf), Xf8(a, rf)
         a.c("empty what this row has read")
-        if p14:
-            a.i("s_wait_storecnt 8")                               # 44 stores follow, then 8 of PX
-        ones = R.VS
-        for v in ones:
-            a.i(f"v_mov_b32_e32 {v}, -1")
-        for (p, o), n in zip(ptr, self.boxes):
-            for g in range(4):
-                for i in range(4):
-                    a.store(va_in, ones, p, o + g * BOX[n].stride["src"] + 8 * i * BOX[n].stride["c"], "DEV")
-        if p14:
-            if self.build.cfg.phases[0] <= 6:                      # without phases 1-6 nobody writes XF
-                for i in range(4):
-                    a.store(xf.va, ones, xf.p, xf.o + 16 * 512 * i, "DEV")
-            xf8.reset(a, ones)
+        for (p, o), n in list(zip(ptr, self.boxes))[1 if early else 0:]:
+            self.empty(a, va_in, p, o, n)
+        if p14 and not early:
+            self.empty_x(a, xf, xf8)
         a.label(skip)
         for b in filter(None, (xf, xf8)):
             b.free()
-        rf.free(xh, mine, xb, va32, post, x, nw, *sh_norm, *(p for p, _ in ptr), va_in, self.rec, va_x, inb, acc, s, k)
+        rf.free(xh, mine, xb, va32, x, *sh_norm, *(p for p, _ in ptr), va_in, self.rec, va_x, inb, acc, s, k)
 
     def tap(self, a, sy, rf, y, bf, va):
         """layers with a tap: bf16(y) -> taps + 81920 row + 16384 tap"""

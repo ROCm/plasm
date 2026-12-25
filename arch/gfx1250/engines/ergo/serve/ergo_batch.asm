@@ -167,6 +167,8 @@ default rel
 %define CB_SM_ATTN_PF32_TILES   0x24000         ; AttnTileDesc[<=1024]: the prefill tiles merged to <= 32 tokens (bf16kv)
 %define CB_SM_DQ_LIST           0x28000         ; {slot, n_pages, base, 0}[<=1024]: the dequant pass's requests
 %define CB_SM_GW_DEC            0x2C000         ; u32[<=4096]: work map of the global layers' decode / verify tiles
+%define CB_GW_SM_ROWS           64              ; steps of up to this many rows without prefill tiles take ergo_gw_sm_tgt workgroups
+%define CB_GD_MAX_WG            1024            ; with --attn-dec it holds 16 B a workgroup (gen/gen_attn_dec_bf16.py, DEC): at most 1,024, 4 a CU
 %define CB_SM_GW_PF             0x30000         ; u32[<=4096]: work map of their prefill tiles
 %define CB_SM_GW_NS             0x34000         ; u32[M]: splits of every row (the merge kernel's row table)
 %define CB_SM_GL_MAP            0x38000         ; 16 B[<=4096]: attention map of k_cb_attn_gl_bf16_ergo (gen/gen_attn_gl_bf16.py)
@@ -418,7 +420,11 @@ default rel
 %define CK_SCAT_SHADD           (CK_MOE_FUSED_C4 + 1)   ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
 %define CK_ATTN_GL              (CK_SCAT_SHADD + 1)     ; kernels/k_cb_attn_gl_bf16_ergo: global layers' decode / verify tiles (--attn-gl)
 %define CK_ATTN_GL_MERGE        (CK_ATTN_GL + 1)        ; kernels/k_cb_attn_gl_merge_ergo: its merge
-%define CK_REQUIRED             (CK_ATTN_GL_MERGE + 1)  ; ids below: always loaded
+%define CK_GQA_MERGE_PAR        (CK_ATTN_GL_MERGE + 1)  ; kernels/k_cb_gqa_splitkv_merge_par_ergo: the merge with a wave every 32 splits (--attn-merge-par)
+%define CK_ATTN_BF16_DEC        (CK_GQA_MERGE_PAR + 1)  ; kernels/k_cb_attn_bf16_dec_ergo: k_cb_attn_bf16_q8 for steps of few rows (--attn-dec)
+%define CK_DN2K                 (CK_ATTN_BF16_DEC + 1)  ; kernels/k_cb_dn2k_mNN_ergo, NN = 16, 32, 48, 64: o_proj and shared down of small steps
+%define CK_DN2K_N               4                       ;   (--dn2k-wo, --dn2k-sh; plain, push and owner push in one image: Y = pointer, 0, 1)
+%define CK_REQUIRED             (CK_DN2K + CK_DN2K_N)   ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -524,6 +530,7 @@ struc CbGpuWs
 endstruc
 ; the largest up pass of a barrier-free pair: 16-row tiles below ERGO_T4_DF_M32_MIN_M rows, else 16 workgroups a tile (all have 4 waves)
 %define CB_MOE_FLAGS            (4 * 32 * CB_MAX_TILES)
+%define CB_MOE_EPOCH_MAX        0xFFFF0000      ; the flag values start again at 1 in the first step that finds the counter here
 %define CB_RF_MAX_M             224             ; rows k_cb_router_fused_ergo takes
 %define CB_RF_PART_B            (CB_RF_MAX_M * 32768)
 %define CB_RF_BYTES             (2 * CB_RF_PART_B + 4096)
@@ -710,6 +717,12 @@ kn_sh8_c: db 'k_cb_sh8_conv_ergo.bin',0
 kn_ssa: db 'k_cb_moe_scat_shadd_ergo.bin',0
 kn_gl_a: db 'k_cb_attn_gl_bf16_ergo.bin',0
 kn_gl_m: db 'k_cb_attn_gl_merge_ergo.bin',0
+kn_mrg_par: db 'k_cb_gqa_splitkv_merge_par_ergo.bin',0
+kn_attn_dec: db 'k_cb_attn_bf16_dec_ergo.bin',0
+kn_dn2k_16: db 'k_cb_dn2k_m16_ergo.bin',0
+kn_dn2k_32: db 'k_cb_dn2k_m32_ergo.bin',0
+kn_dn2k_48: db 'k_cb_dn2k_m48_ergo.bin',0
+kn_dn2k_64: db 'k_cb_dn2k_m64_ergo.bin',0
 kn_sh16_u: db 'k_cb_sh16_up_ergo.bin',0
 kn_sh16_d: db 'k_cb_sh16_dn_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
@@ -720,6 +733,7 @@ kn_lm_dense: db 'ergo_dense_lmhead.bin',0
 align 8
 global cb_dg_geom                       ; benchmark hook
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
+%include "ergo_dn2k.inc"                ; cb_dn2k_geom: the same record for CK_DN2K + 0..3
 
 align 4
 cb_t4df_geom:                           ; barrier-free expert GEMMs, 16 / 32 / 64-row tiles: up LDS, down LDS, up / down threads a tile
@@ -756,6 +770,8 @@ cb_kname_tbl:
     dq kn_moe_fused, kn_moe_fused_c4
     dq kn_ssa
     dq kn_gl_a, kn_gl_m
+    dq kn_mrg_par, kn_attn_dec
+    dq kn_dn2k_16, kn_dn2k_32, kn_dn2k_48, kn_dn2k_64
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
     dq kn_mono, kn_mono_gl, kn_mono_a, kn_mono_f
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
@@ -866,7 +882,8 @@ ergo_moe_fused_c4:  dd 0                ; 1: that dispatch goes out in clusters 
 cb_mf_now:          dd 0                ; this step takes that path
 global ergo_moe_df
 ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
-cb_moe_epoch:       times CB_MAX_GPUS dd 0      ; ... its flag value: a new one for every layer of every step
+global cb_moe_epoch
+cb_moe_epoch:       times CB_MAX_GPUS dd 0      ; ... its flag value: a new one for every layer of every step (cb_moe_epoch_wrap)
 cb_kern_count:      dd CK_COUNT
 ergo_swa_cap:       dd 4                ; max split-KV count of the sliding-window layers
 ergo_swa1_min:      dd 512              ; ... which take one split in steps of more rows than this (0 = never)
@@ -874,14 +891,22 @@ ergo_gsp_tgt:       dd 1024             ; global layers: target workgroups and m
 ergo_gsp_cap:       dd 64
 ergo_gw:            dd 1                ; 1: balanced splits on the global layers (work maps), 0: one split count for all tiles
 ergo_gw_tgt:        dd 1000             ; workgroups of the decode / verify tiles (1,024 of them run at once: 4 a CU by LDS)
+ergo_gw_sm_tgt:     dd 512              ; ... in steps of at most CB_GW_SM_ROWS rows without prefill tiles
 ergo_gw_pf_tgt:     dd 2048             ; workgroups of the prefill tiles
 ergo_gw_minch:      dd 4                ; at least this many 128-key chunks a workgroup
 ergo_gw_minlen:     dd 8192             ; longest context of the step from which the maps are used
 ergo_gw_ord:        dd 1                ; prefill map order: 0 = tile by tile, 1 = split by split (tiles that read the same keys adjacent)
-global ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_minch, ergo_gw_minlen, ergo_gw_ord
+global ergo_gw, ergo_gw_tgt, ergo_gw_sm_tgt, ergo_gw_pf_tgt, ergo_gw_minch, ergo_gw_minlen, ergo_gw_ord
 ergo_attn_gl:       dd 0                ; N > 0: global layers' decode / verify tiles through k_cb_attn_gl_bf16_ergo in about N one-wave
                                         ;    workgroups + k_cb_attn_gl_merge_ergo (steps that use the work maps); 0: k_cb_attn_bf16_q8
 global ergo_attn_gl
+ergo_gw_mpar:       dd 64               ; steps of up to this many rows without prefill tiles merge the global layers' splits with
+                                        ;    k_cb_gqa_splitkv_merge_par_ergo (a wave every 32 splits), 0: k_cb_gqa_splitkv_merge_bf16_ergo
+global ergo_gw_mpar
+ergo_gd_max:        dd 0                ; steps of up to this many rows without prefill tiles run the global layers' attention with
+                                        ;    k_cb_attn_bf16_dec_ergo and splits that differ by at most one chunk (cb_build_gd), 0: k_cb_attn_bf16_q8_ergo
+ergo_gd_tgt:        dd CB_GD_MAX_WG     ; its workgroups, at most CB_GD_MAX_WG
+global ergo_gd_max, ergo_gd_tgt
 ergo_ar1_max:       dd 64               ; plain all-reduces of up to this many rows take the 1-hop kernel, others the 2-hop one
 ergo_ar_tail:       dd 1                ; 1: all-reduce + residual blend + norms in one kernel (CK_AR2_TAIL), and in small steps the
                                         ;    shared expert's all-reduce + norm (CK_AR2_NORM) beside the expert up GEMM; 0: separate kernels
@@ -928,6 +953,9 @@ ergo_scat_shadd:    dd 0                ; steps of up to this many rows whose sh
                                         ;    scatters the expert rows and adds the shared expert's normed rows (k_cb_moe_scat_shadd_ergo)
 cb_ssa_now:         dd 0                ; this step takes that path
 global ergo_scat_shadd
+ergo_dn2k_wo:       dd 64               ; steps of up to this many rows (at most 64; 0 = off) run o_proj through k_cb_dn2k_mNN_ergo: one
+ergo_dn2k_sh:       dd 24               ;    workgroup a CU with 32 output columns and all of K; .. the shared expert's down projection
+global ergo_dn2k_wo, ergo_dn2k_sh
 cb_dg_nobar:        dd 0                ; cb_disp_dense: enqueue without the barrier bit
 cb_dg_alt:          dd 0                ; cb_disp_dense: second split-K scratch area (runs beside another split-K GEMM)
 ergo_attn_bf16:     dd 1                ; 1: all target attention in BF16 compute (AgentX rule; KV stays FP8):
@@ -1019,6 +1047,8 @@ cb_gl_n_mrg:        resd 1           ; entries of CB_SM_GL_MRG
 cb_gl_nw:           resd 1           ; waves of a merge workgroup
 cb_gw_n_dec:        resd 1           ; workgroups of CB_SM_GW_DEC / CB_SM_GW_PF
 cb_gw_n_pf:         resd 1
+cb_gw_dec_dw:       resd 1           ; dwords an entry of CB_SM_GW_DEC: 1, or 4 for k_cb_attn_bf16_dec_ergo
+cb_gw_ns_max:       resd 1           ; most splits of a tile of CB_SM_GW_DEC
 cb_gw_dec_off:      resd 1           ; CB_SM_ATTN_TILES or CB_SM_ATTN_DEC_TILES
 cb_gw_map:          resq 1           ; cb_attn_bf16_disp: this dispatch's map
 cb_gw_ka:           resb 112         ; cb_gw_attn: the layer block cb_attn_bf16_disp / cb_kv_dequant_disp read
@@ -4450,6 +4480,7 @@ cb_disp_sh_new:
 ; cb_disp_dense(edi = g, esi = site DG_*, rdx = Y, rcx = X_bf16, r8 = W_bf16, r9d = M)
 ; cb_dg_nobar = 1: no barrier bit (starts beside the previous dispatch; Gluon images only); cb_dg_alt = 1: second scratch area
 ; cb_dg_push = 1 (site WO, M <= 256, ergo_dense_gl): push build, Y is not written
+; Sites WO and SHDN of up to [ergo_dn2k_wo] / [ergo_dn2k_sh] rows take k_cb_dn2k_mNN_ergo instead (same kernarg; Y = 0: push, 1: owner push)
 ; Y[M, N] = X[M, K] W[N, K]^T for one Ergo dense GEMM site (N, K, epilogue fixed per site, ergo_dense_sel.inc):
 ; the site's M ranges pick a Gluon image (one dispatch: split-K fixup and epilogue in-kernel, relu(y)^2 -> bf16 on
 ; the relu2 sites), or -1 = cb_disp_gemm_bf16_opt (relu2 sites: GEMM f32 into ws.ffn_mid, relu2, f32 -> bf16 into Y,
@@ -4484,6 +4515,25 @@ cb_disp_dense:
     jmp     .sel
 .hit:
     mov     eax, [rax + 4]
+    lea     rcx, [ergo_dn2k_wo]
+    cmp     esi, DG_WO
+    je      .dn2k
+    lea     rcx, [ergo_dn2k_sh]
+    cmp     esi, DG_SHDN
+    jne     .no_dn2k
+.dn2k:
+    cmp     r15d, [rcx]
+    ja      .no_dn2k
+    cmp     dword [ergo_ar_own_img], 0
+    jne     .no_dn2k
+    lea     ecx, [r15d - 1]
+    cmp     ecx, 16 * CK_DN2K_N
+    jae     .no_dn2k
+    mov     eax, ecx
+    shr     eax, 4
+    add     eax, CK_DN2K
+    jmp     .kid_sel
+.no_dn2k:
     cmp     dword [cb_dg_push], 2
     jne     .kid_sel
     mov     eax, [ergo_ar_own_img]
@@ -4527,6 +4577,9 @@ cb_disp_dense:
     cmp     dword [cb_dg_push], 2
     jne     .push_all
     add     edx, [cb_at + CbAt.rs]
+    cmp     dword [rsp + 8], CK_DN2K
+    jb      .push_rs
+    mov     qword [rax + 0x00], 1   ; k_cb_dn2k_*: Y = 1 = owner push
 .push_rs:                           ; owner push: Inbox p = RS inbox of GPU p + slot + (g << 24), the own one + CB_AR2P_OWN_OFF
     mov     rsi, [cb_lamp_rs + rcx*8]
     add     rsi, rdx
@@ -4566,9 +4619,14 @@ cb_disp_dense:
     mov     qword [rax + 0x50], 0   ; global_scratch
     mov     qword [rax + 0x58], 0   ; profile_scratch
     mov     ebp, [rsp + 8]
-    sub     ebp, CK_DG_BASE
-    shl     ebp, 5
+    lea     rcx, [cb_dn2k_geom]
+    cmp     ebp, CK_DN2K
+    jae     .geom_dn2k              ; (ids from CK_DN2K on: only these come here)
     lea     rcx, [cb_dg_geom]
+    sub     ebp, CK_DG_BASE - CK_DN2K
+.geom_dn2k:
+    sub     ebp, CK_DN2K
+    shl     ebp, 5
     add     rbp, rcx                ; rbp = geometry entry: BM, N / BN, SPLIT_K, LDS, BLOCK
     mov     eax, r15d
     add     eax, [rbp + 0]
@@ -4581,6 +4639,8 @@ cb_disp_dense:
     mov     r15d, eax
     mov     edi, ebx
     mov     esi, [rsp + 8]
+    cmp     esi, CK_DN2K
+    jae     .kid_ok                 ; Y tells it where the output goes
     cmp     dword [cb_dg_push], 0
     je      .kid_ok
     cmp     dword [cb_dg_push], 2
@@ -4848,13 +4908,36 @@ cb_build_gw:
     mov     [cb_gl_n], r8d
     jmp     .dec_done
 .dec_q8:
+    mov     dword [cb_gw_dec_dw], 1
+    mov     eax, [rsp + 0]
+    cmp     eax, [ergo_gd_max]
+    ja      .dec_list
+    cmp     dword [cb_n_pf_tiles], 0
+    jne     .dec_list
+    cmp     dword [cb_gl_n], 0
+    jne     .dec_list
+    call    cb_build_gd
+    test    eax, eax
+    jz      .dec_list
+    mov     dword [cb_gw_dec_dw], 4
+    mov     [cb_gw_n_dec], eax
+    mov     [cb_gw_ns_max], edx
+    jmp     .dec_done
+.dec_list:
     lea     rdi, [cb_meta_host + CB_SM_GW_DEC]
     mov     r8d, [ergo_gw_tgt]
+    cmp     dword [cb_n_pf_tiles], 0
+    jne     .dec_wg
+    cmp     dword [rsp + 0], CB_GW_SM_ROWS
+    ja      .dec_wg
+    mov     r8d, [ergo_gw_sm_tgt]
+.dec_wg:
     xor     r9d, r9d
     call    .list
     test    eax, eax
     jz      .done
     mov     [cb_gw_n_dec], eax
+    mov     [cb_gw_ns_max], edx
 .dec_done:
     mov     ecx, [cb_n_pf_tiles]
     test    ecx, ecx
@@ -4885,7 +4968,8 @@ cb_build_gw:
     pop     rbp
     pop     rbx
     ret
-; rsi = tiles, ecx = count, rdi = map, r8d = target workgroups, r9d = order, ebp = most splits -> eax = workgroups (0: no map)
+; rsi = tiles, ecx = count, rdi = map, r8d = target workgroups, r9d = order, ebp = most splits -> eax = workgroups (0: no map),
+; edx = most splits of a tile
 .list:
     cmp     ecx, 1023
     ja      .l_no
@@ -5002,9 +5086,162 @@ cb_build_gw:
     mov     rax, rdi
     sub     rax, r10
     shr     rax, 2
+    mov     edx, r13d
     ret
 .l_no:
     xor     eax, eax
+    ret
+
+; cb_build_gd(rsi = tiles, ecx = count): CB_SM_GW_DEC with 16 B a workgroup for k_cb_attn_bf16_dec_ergo, and CB_SM_GW_NS -> eax = workgroups
+; (0: not valid), edx = most splits of a tile. Chunks of 128 keys; W = the least number for which ceil(chunks / W) splits (at most
+; CB_GW_MAX_NS) a tile and KV head fit into the target; the splits of a tile differ by at most one chunk. Entry: +0 first row | rows << 16 |
+; kv head << 24, +4 position of the first row, +8 block table row | split << 16, +12 first chunk | chunks << 16. Keeps rsi, rcx, rbp.
+cb_build_gd:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rsi
+    push    rcx
+    mov     r8d, [ergo_gd_tgt]
+    mov     eax, CB_GD_MAX_WG
+    cmp     r8d, eax
+    cmova   r8d, eax                ; target
+    lea     eax, [rcx * 2]
+    cmp     eax, r8d
+    ja      .no                     ; one split a tile and KV head is more than that
+    xor     r12d, r12d              ; all chunks
+    mov     r10, rsi
+    mov     r11d, ecx
+.sum:
+    cmp     dword [r10 + 12], 8
+    ja      .no
+    mov     eax, [r10 + 4]
+    add     eax, [r10 + 12]
+    add     eax, 127
+    shr     eax, 7
+    jz      .no
+    cmp     eax, 0xFFFF
+    ja      .no
+    cmp     dword [r10 + 8], 0xFFFF
+    ja      .no
+    add     r12d, eax
+    add     r10, 16
+    dec     r11d
+    jnz     .sum
+    lea     eax, [r12d * 2]
+    add     eax, r8d
+    dec     eax
+    xor     edx, edx
+    div     r8d
+    mov     r15d, eax               ; W
+.fit:
+    xor     r9d, r9d
+    mov     r10, rsi
+    mov     r11d, ecx
+.fit_t:
+    mov     eax, [r10 + 4]
+    add     eax, [r10 + 12]
+    add     eax, 127
+    shr     eax, 7
+    call    .splits
+    lea     r9d, [r9 + rax*2]
+    add     r10, 16
+    dec     r11d
+    jnz     .fit_t
+    cmp     r9d, r8d
+    jbe     .fit_ok
+    inc     r15d
+    jmp     .fit
+.fit_ok:
+    xor     r14d, r14d              ; most splits
+    lea     rdi, [cb_meta_host + CB_SM_GW_DEC]
+.tile:
+    mov     eax, [rsi + 4]
+    add     eax, [rsi + 12]
+    add     eax, 127
+    shr     eax, 7
+    mov     r12d, eax               ; chunks
+    call    .splits
+    mov     r11d, eax
+    cmp     eax, r14d
+    cmova   r14d, eax
+    mov     eax, [rsi]
+    mov     edx, [rsi + 12]
+.row:
+    mov     [cb_meta_host + CB_SM_GW_NS + rax*4], r11d
+    inc     eax
+    dec     edx
+    jnz     .row
+    mov     eax, r12d
+    xor     edx, edx
+    div     r11d
+    mov     r8d, eax                ; chunks a split
+    mov     r9d, edx                ; splits with one more
+    mov     ebp, [rsi + 12]
+    shl     ebp, 16
+    or      ebp, [rsi]              ; first row | rows << 16
+    xor     r13d, r13d              ; first chunk
+    xor     r10d, r10d              ; split
+.split:
+    mov     ebx, r8d
+    cmp     r10d, r9d
+    adc     ebx, 0                  ; its chunks
+    mov     edx, ebx
+    shl     edx, 16
+    or      edx, r13d
+    add     r13d, ebx
+    mov     ebx, r10d
+    shl     ebx, 16
+    or      ebx, [rsi + 8]          ; block table row | split << 16
+    xor     eax, eax
+.kv:
+    mov     r12d, eax
+    shl     r12d, 24
+    or      r12d, ebp
+    mov     [rdi], r12d
+    mov     r12d, [rsi + 4]
+    mov     [rdi + 4], r12d
+    mov     [rdi + 8], ebx
+    mov     [rdi + 12], edx
+    add     rdi, 16
+    inc     eax
+    cmp     eax, MS_KV_PER_GPU
+    jb      .kv
+    inc     r10d
+    cmp     r10d, r11d
+    jb      .split
+    add     rsi, 16
+    dec     ecx
+    jnz     .tile
+    mov     rax, rdi
+    sub     rax, cb_meta_host + CB_SM_GW_DEC
+    shr     rax, 4
+    mov     edx, r14d
+    jmp     .out
+.no:
+    xor     eax, eax
+.out:
+    pop     rcx
+    pop     rsi
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.splits:                            ; eax = min(ceil(eax / r15d), CB_GW_MAX_NS); edx is lost
+    add     eax, r15d
+    dec     eax
+    xor     edx, edx
+    div     r15d
+    cmp     eax, CB_GW_MAX_NS
+    jbe     .splits_ok
+    mov     eax, CB_GW_MAX_NS
+.splits_ok:
     ret
 
 ; cb_build_gl(rsi = tiles, ecx = count): CB_SM_GL_MAP and CB_SM_GL_MRG for k_cb_attn_gl_bf16_ergo and its merge, zeros in
@@ -5276,6 +5513,10 @@ cb_gw_attn:
     mov     rsi, r12
     mov     r8d, 1
     mov     r9d, 32
+    cmp     dword [cb_gw_dec_dw], 4
+    jne     .dec_go
+    or      r9d, 128
+.dec_go:
     call    cb_attn_bf16_disp
 .dec_out:
     cmp     dword [ergo_pf_overlap], 0
@@ -5368,14 +5609,28 @@ cb_gw_attn:
     mov     r12, rax
     mov     edi, ebx
     mov     esi, CK_ERGO_GQA_MERGE
+    mov     r13d, 32                ; threads a (row, head)
+    cmp     dword [cb_gw_n_pf], 0
+    jne     .merge_k
+    cmp     dword [cb_gl_n], 0
+    jne     .merge_k
+    mov     eax, [rsp + 0]
+    cmp     eax, [ergo_gw_mpar]
+    ja      .merge_k
+    mov     esi, CK_GQA_MERGE_PAR
+    mov     r13d, [cb_gw_ns_max]    ; (1..256) a wave every 32 splits
+    add     r13d, 31
+    and     r13d, ~31
+.merge_k:
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, [rsp + 0]
-    imul    ecx, ecx, (MS_Q_PER_GPU * 32)
+    imul    ecx, ecx, MS_Q_PER_GPU
+    imul    ecx, r13d
     mov     edi, ebx
-    mov     r8d, 32
-    xor     r9d, r9d
+    mov     r8d, r13d
+    xor     r9d, r9d                ; LDS: the descriptor's
     cmp     dword [cb_gl_n], 0
     jne     .merge_nobar
     call    kfd_mgpu_enqueue
@@ -5457,7 +5712,7 @@ cb_kv_dequant_disp:
 ; bit 2: bf16kv (the cb_dq_kv_dev scratch and bt2 that k_cb_kv_dequant_bf16_ergo wrote): bit 3: 16-token tiles
 ; (k_cb_attn_bf16kv_q16_ergo), else 32-token tiles (_q32_ergo). bit 5: work map [cb_gw_map] (then ecx * r8d = half the
 ; map's workgroups and the splits come from the map). bit 6: k_cb_attn_swa_w16_ergo / _w32_ergo (the same kernarg; tiles of at
-; most 8 rows, a window, BF16 pools, r8d = 0).
+; most 8 rows, a window, BF16 pools, r8d = 0). bit 7, with bit 5: k_cb_attn_bf16_dec_ergo, whose map has 16 B a workgroup.
 cb_attn_bf16_disp:
     push    rbx
     push    rbp
@@ -5565,6 +5820,9 @@ cb_attn_bf16_disp:
     mov     esi, CK_ATTN_BF16W_Q16
     jmp     .kq
 .kpool8:
+    mov     esi, CK_ATTN_BF16_DEC
+    test    ebp, 128
+    jnz     .kq
     mov     esi, CK_ATTN_BF16_Q8
     test    ebp, 4
     jz      .kq8
@@ -5575,7 +5833,9 @@ cb_attn_bf16_disp:
     jmp     .kq
 .kq8:
     test    ebp, 1
-    jz      .kq
+    jnz     .kq16
+    jmp     .kq
+.kq16:
     mov     esi, CK_ATTN_BF16_Q16
 .kq:
     call    cb_get_kern
@@ -5840,6 +6100,32 @@ cb_shq2_start:
     and     eax, [cb_ar_tail_now]
 %%ret:
 %endmacro
+
+; The barrier-free expert passes wait for flag == epoch. Tiles that no step used for a long time keep old flags, so before the
+; 32-bit counter wraps the flags are cleared and it starts again at 1. Between two steps, all GPUs idle. A flag line that a GPU
+; still has in its cache holds a value just below CB_MOE_EPOCH_MAX, which no layer waits for after the restart.
+cb_moe_epoch_wrap:
+    push    rbx
+    xor     ebx, ebx
+.g:
+    cmp     ebx, [g_n_gpus]
+    jge     .done
+    cmp     dword [cb_moe_epoch + rbx*4], CB_MOE_EPOCH_MAX
+    jb      .next
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rdi, [rax + CbGpuWs.moe_flags]
+    xor     eax, eax
+    mov     ecx, CB_MOE_FLAGS
+    rep stosd
+    mov     [cb_moe_epoch + rbx*4], eax
+    sfence
+.next:
+    inc     ebx
+    jmp     .g
+.done:
+    pop     rbx
+    ret
 
 ; ============================================================================
 ; i32 ergo_cb_forward(rdi = const CbFwdArgs *args) -> eax = 0 or < 0
@@ -6336,6 +6622,7 @@ cb_forward_inner:
     mov     rdi, [rsp + 0]
     mov     esi, [rsp + 8]
     call    cb_mono_setup           ; monokernel step: gates and unit plan
+    call    cb_moe_epoch_wrap
 
     ; --- Stage 0: F32 embedding rows -> x_hidden (host gather into CPU-visible VRAM) ---
     ; GPUs are idle here (every forward ends in kfd_mgpu_sync_all). The first
@@ -8975,6 +9262,7 @@ cb_publish_meta:
     lea     rsi, [cb_meta_host + CB_SM_GW_DEC]
     lea     rdi, [rbp + CB_SM_GW_DEC]
     mov     ecx, [cb_gw_n_dec]
+    imul    ecx, [cb_gw_dec_dw]
     rep     movsd
     mov     ecx, [cb_gl_n]
     test    ecx, ecx

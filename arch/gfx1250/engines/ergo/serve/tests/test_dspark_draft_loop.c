@@ -19,8 +19,8 @@
 #include <unistd.h>
 
 #define STUB __attribute__((force_align_arg_pointer))
-enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16, KCOUNT = 12 };   /* KCOUNT = DSK_COUNT */
-enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 9, K_FINAL_NORM = 10, K_TRUNK_NORM = 11 };
+enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16 };
+enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 11, K_FINAL_NORM = 12, K_TRUNK_NORM = 13, K_C5_PROJ = 14, K_C5_RING = 15 };
 typedef struct { float y; uint32_t id; } Cand;
 typedef struct { float t, top_p; uint64_t seed; } Req;
 typedef struct {
@@ -28,13 +28,15 @@ typedef struct {
     uint32_t *out; uint32_t n_ctx, c; void **taps; uint32_t K, flags; const float *temps, *top_p;
     const uint64_t *seeds; float *logp, *conf; void **q; uint64_t pad;
 } Args;
-typedef struct { int g, kid, sys, seq; uint32_t grid, block, lds; uint8_t ka[288]; } Disp;
+typedef struct { int g, kid, sys, seq; uint32_t grid, block, lds; uint8_t ka[400]; } Disp;
 typedef struct { int g; char *C; const char *A; uint32_t M; int seq; } Gemm;
 
 extern int ergo_cb_dspark_init(const char *dir);
 extern int ergo_cb_dspark_step(const Args *);
 extern uint32_t ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm;
 extern void *dsp_kern[];
+extern const int dsp_kern_count;
+extern uint32_t g_dsp_commit5;
 uint32_t g_n_gpus = G, g_stamp_tag;
 const char *g_kern_dir;
 void *g_ergo_output_w[8], *cb_p2p_a[8], *g_dsp_fc[8], *g_dsp_hidden_norm[8], *g_dsp_final_norm[8];
@@ -85,8 +87,9 @@ STUB void cb_disp_gemm_bf16_opt(int g, char *C, const char *A, const char *B, ui
 static void enq(int g, void *kern, const void *ka, uint32_t grid, uint32_t block, uint32_t lds, int sys)
 {
     int kid = 0;
-    while (kid < KCOUNT && dsp_kern[g * KCOUNT + kid] != kern) kid++;
-    CHECK(kid < KCOUNT && nq < 8192);
+    while (kid < dsp_kern_count && dsp_kern[g * dsp_kern_count + kid] != kern) kid++;
+    CHECK(kid < dsp_kern_count && nq < 8192);
+    if (kid >= dsp_kern_count || nq >= 8192) return;
     q[nq] = (Disp){ g, kid, sys, ++seq, grid, block, lds, { 0 } };
     memcpy(q[nq].ka, ka, sizeof q[nq].ka);
     count[kid]++;
@@ -117,7 +120,29 @@ static void run_gemm(const Gemm *m)
 static void run(const Disp *d)
 {
     static Cand c[V];
-    if (d->kid == K_NORM || d->kid == K_TRUNK_NORM) {       /* tag = row of the all-reduce result */
+    if (d->kid == K_C5_PROJ || d->kid == K_C5_RING) {
+        uint32_t m = norm_rows, sk = m <= 48 ? 16 : 8;
+        int proj = d->kid == K_C5_PROJ;
+        uint32_t groups = proj ? ((m + 15) >> 4) * 8 * sk : m * 4;
+        CHECK(d->grid == groups * 5 * 32 && d->block == 32 && d->lds == (proj ? 34560 : 0));
+        for (int i = 0; i < 5; ++i) {
+            int off = i * (proj ? 64 : 80);
+            void **layer = (void **)layers[d->g][i];
+            if (proj) {
+                CHECK(U64(d,off) == U64(d,0) + (i << 17));
+                CHECK(U64(d,off+8) == U64(d,8) && U64(d,off+16) == (uint64_t)layer[0x88/8]);
+                CHECK(U32(d,off+24) == m && U32(d,off+28) == 512 && U32(d,off+32) == 8192);
+                CHECK(U32(d,off+36) == sk && U32(d,off+40) == 0);
+                CHECK(U64(d,off+48) == U64(d,48) + (i << 21));
+                CHECK(U64(d,off+56) == U64(d,56) + (i << 7));
+            } else {
+                CHECK(U64(d,off+8) == (uint64_t)layer[0x78/8] && U64(d,off+16) == (uint64_t)layer[0x80/8]);
+                CHECK(U64(d,off+24) == U64(d,24) + (i << 17));
+                CHECK(U64(d,off+40) == (uint64_t)layer[0x18/8] && U64(d,off+48) == U64(d,48));
+                CHECK(U32(d,off+56) == m && U32(d,off+60) == 0 && U32(d,off+64) == 2);
+            }
+        }
+    } else if (d->kid == K_NORM || d->kid == K_TRUNK_NORM) {       /* tag = row of the all-reduce result */
         int old = d->kid == K_NORM;
         uint32_t rows = d->grid / 256;
         CHECK(U64(d, old ? 0x30 : 0x18) != 0 && U64(d, old ? 0x28 : 0x10) != 0 && U32(d, old ? 0x3C : 0x28) == 0x2B8CBCCC);
@@ -126,6 +151,7 @@ static void run(const Disp *d)
     } else if (d->kid == K_FINAL_NORM) {
         uint32_t k = U32(d, 0x20), rcp = U32(d, 0x24);
         CHECK(U64(d, 8) == (uint64_t)br[d->g] && U64(d, 0x10) != 0 && U64(d, 0x18) == (uint64_t)g_dsp_final_norm[d->g]);
+        if (!k) { CHECK(k != 0); return; }
         CHECK(rcp == (65536 + k - 1) / k && d->block == 256 && d->lds == 32 && U32(d, 0x28) == 0x2B8CBCCC);
         for (uint32_t r = 0; r < d->grid / 256; r++) {
             uint32_t req = r * rcp >> 16;
@@ -170,7 +196,7 @@ STUB int64_t kfd_mgpu_sync_all(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { int c, K; } shape[] = { { 1, 6 }, { 3, 6 }, { 6, 6 }, { 2, 7 }, { 3, 1 }, { 9, 2 } };
+    static const struct { int c, K; } shape[] = { { 1, 6 }, { 4, 6 }, { 8, 6 }, { 3, 6 }, { 6, 6 }, { 2, 7 }, { 3, 1 }, { 9, 2 } };
     int mode = argc > 2 ? atoi(argv[2]) : 0;        /* bit 0 top-K, 1 Markov, 2 LM head rows */
     if (argc < 2) return 2;
     g_kern_dir = argv[1];
@@ -195,7 +221,26 @@ int main(int argc, char **argv)
     g_ergo_embed_host = zmap(262144ull * 8192 * 4);
     ergo_fast_topk = mode & 1; g_dsp_fast_markov = mode >> 1 & 1; g_dsp_lm_rows = mode >> 2 & 1;
     g_dsp_fast_norm = mode >> 3 & 1;
+    if (dsp_kern_count > NKERN || dsp_kern_count <= K_TRUNK_NORM) return 2;
     CHECK(ergo_cb_dspark_init("") == 0);
+    uint32_t idx[65] = {0};
+    uint64_t meta[65] = {0};
+    const int nctx[] = {1,4,7,16,17,28,32,33,48,49,56,64,65};
+    char available = g_dsp_commit5;
+    for (int on = 0; on <= available; ++on) {
+        g_dsp_commit5 = on;
+        for (unsigned i = 0; i < sizeof nctx / sizeof nctx[0]; ++i) {
+            norm_rows = nctx[i];
+            memset(ka_at, 0, sizeof ka_at); memset(count, 0, sizeof count);
+            Args a = { .n_ctx = norm_rows, .ctx_idx = idx, .ctx_meta = meta, .taps = g_dsp_fc };
+            CHECK(ergo_cb_dspark_step(&a) == 0);
+            int batched = on && norm_rows <= 64;
+            CHECK(count[K_C5_PROJ] == G * batched && count[K_C5_RING] == G * batched);
+            CHECK(count[1] == (batched ? 0 : 5 * G));
+        }
+        printf("commit5 %d, 13 commit-only shapes, %d errors\n", on, bad);
+    }
+    if (argc > 3) return bad != 0;
     for (unsigned t = 0; t < sizeof shape / sizeof *shape; t++) {
         int c = shape[t].c, K = shape[t].K;
         uint32_t cur[MAXR], out[MAXR * 8], want;

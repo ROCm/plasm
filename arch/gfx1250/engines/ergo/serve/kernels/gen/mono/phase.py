@@ -20,6 +20,9 @@ class Cfg:
     flag: str = "readback"                         # landing flag: plain | readback | barrier
     nodrain: frozenset = field(default_factory=frozenset)   # test builds: drains left out
     T: int = 1
+    ahead: int = 2                                 # phases whose code is prefetched at the start of a phase
+    stamps: bool = False                           # test builds: stamps.py
+    sub: str = ""                                  # ... with marks inside this group
 
     @property
     def whole(self):
@@ -88,6 +91,7 @@ class Phase:
                 q.resets(a, sy, rf, "E2", R.M, R.PAR)
             elif point == "E2" and q.num == 8:
                 q.resets(a, sy, rf, "E2", R.MPREV, other)
+        a.vsrc()                                                   # what follows, also behind a branch, may use the registers of these stores
         rf.free(other)
 
 

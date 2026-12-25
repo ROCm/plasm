@@ -51,7 +51,7 @@ extern ergo_shtp_min_m
 extern ergo_attn_verify
 extern ergo_embed_gpu
 extern g_dsp_smd_on
-extern g_dsp_attn2
+extern g_dsp_attn2, g_dsp_commit5
 extern ergo_blend_f32
 extern ergo_pf_overlap
 extern ergo_pf_split_cap
@@ -60,11 +60,12 @@ extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
 extern ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm, ergo_lm_dense
-extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles, ergo_router_big, ergo_scat_shadd, ergo_attn_gl
+extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min, ergo_router_fused, ergo_qkv_fused, ergo_swa_fused, ergo_swa_wave, ergo_qkv_tiles, ergo_router_big, ergo_scat_shadd, ergo_attn_gl, ergo_gw_mpar, ergo_gd_max, ergo_gd_tgt
 extern ergo_sh8
+extern ergo_dn2k_wo, ergo_dn2k_sh
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
-extern ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail, ergo_ar1w_max
+extern ergo_gw, ergo_gw_tgt, ergo_gw_sm_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail, ergo_ar1w_max
 extern ergo_ar_push_attn, ergo_ar_push_ffn, ergo_ar_push_sh, ergo_ar_own_attn, ergo_ar_own_ffn, ergo_ar_own_img
 extern g_q2_want
 extern ergo_cb_dspark_init
@@ -163,6 +164,7 @@ s_swa_cf:       db '--swa-commit-first',0
 s_evict_b:      db '--evict-batch',0
 s_gw:           db '--attn-maps',0
 s_gw_tgt:       db '--attn-maps-wg',0
+s_gw_smt:       db '--attn-maps-wg-small',0
 s_gw_pf_tgt:    db '--attn-maps-pf-wg',0
 s_gw_ord:       db '--attn-maps-order',0
 s_sm_ov:        db '--small-overlap',0
@@ -181,8 +183,14 @@ s_router_fused: db '--router-fused',0
 s_router_big:   db '--router-big',0
 s_scat_shadd:   db '--scat-shadd',0
 s_attn_gl:      db '--attn-gl',0
+s_gw_mpar:      db '--attn-merge-par',0
+s_gd_max:       db '--attn-dec',0
+s_gd_tgt:       db '--attn-dec-wg',0
+s_dn2k_wo:      db '--dn2k-wo',0
+s_dn2k_sh:      db '--dn2k-sh',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
+s_dsp_commit5:  db '--dsp-commit5',0
 s_dsp_attn2:    db '--dsp-attn2',0
 s_fast_topk:    db '--fast-topk',0
 s_dsp_mk:       db '--dsp-fast-markov',0
@@ -217,6 +225,7 @@ int_flag_tbl:
     dq s_evict_b,    sched_evict_batch  ; extra pages every eviction frees
     dq s_gw,         ergo_gw            ; 1: balanced splits on the global layers (work maps), 0: one split count for all tiles
     dq s_gw_tgt,     ergo_gw_tgt        ; workgroups of the decode / verify tiles
+    dq s_gw_smt,     ergo_gw_sm_tgt     ; ... in steps of up to 64 rows without prefill tiles
     dq s_gw_pf_tgt,  ergo_gw_pf_tgt     ; workgroups of the prefill tiles
     dq s_gw_ord,     ergo_gw_ord        ; prefill map order: 0 = tile by tile, 1 = split by split
     dq s_sm_ov,      ergo_sm_ov         ; 1: small steps overlap the shared expert with the router
@@ -226,6 +235,8 @@ int_flag_tbl:
     dq s_router_fused, ergo_router_fused ; 1: small steps (<= 224 rows) run router GEMM, top-8 and expert buckets as one dispatch
     dq s_router_big, ergo_router_big    ; larger steps of up to this many rows (at most 2,048; 0 = off) do so too, with 64-row router tiles
     dq s_scat_shadd, ergo_scat_shadd    ; steps of up to this many rows with the shared expert on the second queue (0 = off): one kernel scatters and adds it
+    dq s_dn2k_wo,    ergo_dn2k_wo       ; steps of up to this many rows (at most 64; 0 = off) run o_proj through k_cb_dn2k_mNN_ergo
+    dq s_dn2k_sh,    ergo_dn2k_sh       ; ... the shared expert's down projection
     dq s_shq2_max,   ergo_shq2_max      ; ... in steps of up to this many rows
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
     dq s_fast_topk,  ergo_fast_topk     ; 1: one-pass top-K sampling kernel for the target and the drafter
@@ -235,6 +246,9 @@ int_flag_tbl:
     dq s_lm_dense,   ergo_lm_dense      ; 1: LM heads of 17..48 / 49..96 rows through k_cb_lmhead_m48 / m96_ergo, larger ones through ergo_dense_lmhead
     dq s_qkvf,       ergo_qkv_fused     ; 1: steps of up to 224 rows compute QKV, norms, RoPE and the KV write in one kernel
     dq s_attn_gl,    ergo_attn_gl       ; N > 0: global-layer attention of decode / verify tiles through k_cb_attn_gl_bf16 in about N workgroups (at most 512)
+    dq s_gd_max,     ergo_gd_max        ; steps of up to this many rows (at most 64 tested; 0 = off): global-layer attention with k_cb_attn_bf16_dec and even splits
+    dq s_gd_tgt,     ergo_gd_tgt        ; its workgroups (at most 1,024)
+    dq s_gw_mpar,    ergo_gw_mpar       ; steps of up to this many rows (at most 64 tested; 0 = off): the global layers' split merge with a wave every 32 splits
     dq s_swaf,       ergo_swa_fused     ; 1: small steps without prefill tiles run sliding-window attention as one kernel, without a merge
     dq s_qkvt,       ergo_qkv_tiles     ; other steps of up to this many rows, but not 1,025..1,920: the same in row tiles (0 = off)
     dq s_swaw,       ergo_swa_wave      ; other steps of up to this many rows: sliding-window attention as one kernel without key splits (0 = off)
@@ -242,6 +256,7 @@ int_flag_tbl:
     dq s_moe_df,     ergo_moe_df        ; 1: expert down GEMM without a barrier behind the up GEMM (per-tile flags), 0: with one
     dq s_moe_fused,  ergo_moe_fused     ; steps of at least this many rows run the expert up and down GEMMs as one dispatch (0 = off)
     dq s_moe_fused_c4, ergo_moe_fused_c4 ; 1: with --moe-fused, workgroups in clusters of 4 that share weight reads
+    dq s_dsp_commit5, g_dsp_commit5     ; batch the five KV projections and ring writes for 1..64 committed rows
     dq s_dsp_attn2,  g_dsp_attn2        ; 1: drafter attention by one-wave splits (k_dsp_attn_bf16), 0: k_dsp_gqa_splitkv
     dq s_ar_push_a,  ergo_ar_push_attn  ; steps of up to this many rows: o_proj pushes its partials to all GPUs (0 = off)
     dq s_ar_push_s,  ergo_ar_push_sh    ; ... the shared expert's down projection does (small steps, 0 = off)

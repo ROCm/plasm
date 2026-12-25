@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_lmhead_sample_topk_ergo.asm
 ; Ergo LM-head sampling prologue: per-row shard softmax normalizer + top-K
@@ -309,6 +312,7 @@ times (256 - 64) db 0
     R4_V_SUB_F32_E32     V_T1, R_VSRC(V_DATA + _j), V_T0
     R4_V_MUL_F32_E32     V_T1, 29, V_T1
     R4_V_EXP_F32_E32     V_T1, R_VSRC(V_T1)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_ADD_F32_E32     V_SUM, R_VSRC(V_SUM), V_T1
     %assign _j _j + 1
     %endrep

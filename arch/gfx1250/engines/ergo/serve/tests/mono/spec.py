@@ -65,7 +65,7 @@ BOXES = {
     "SSQ":  (0x0E700000, (8, 64, 8, 256), F32),
     "END":  (0x0EB00000, (8, 64, 32), U32),             # [copy][row], 128 B
 }
-SLAB = 0x0EB10000
+SLAB = int(os.environ.get("MONO_SLAB", "0x0EB10000"), 0)   # images built with --stamps need 0x10000000
 INBOX = (3, 2, 4, 256, 8, 8, 32)                        # [kind][parity][source][stripe][row group][8 rows][32] BF16
 KINDS = {"AR1": 0, "AR2a": 1, "AR2b": 2}
 LDS, KARG = 327680, 256

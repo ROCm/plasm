@@ -271,6 +271,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_LIT     14, 0x3C000000, 14         ; / 128
     R4_V_ADD_F32_LIT     14, 0x2B8CBCCC, 14         ; + 1e-12
     R4_V_RSQ_F32_E32     14, R_VSRC(14)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     2, R_VSRC(2), 14
     R4_V_MUL_F32_E32     3, R_VSRC(3), 14
     R4_V_MUL_F32_E32     4, R_VSRC(4), 14
@@ -359,6 +360,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     17, R_F1
     R4_V_CNDMASK_B32_E32 16, R_VSRC(16), 17         ; v16 = scale
     R4_V_RCP_F32_E32     18, R_VSRC(14)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     18, 38, 18
     R4_V_CNDMASK_B32_E32 18, R_VSRC(18), 17         ; v18 = inv_scale
 

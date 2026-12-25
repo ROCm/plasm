@@ -113,7 +113,9 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_ar1p_tail_tp4_ergo \
 	k_cb_ar2p_tail_tp4_ergo k_cb_scat_opush_ergo \
 	k_cb_sh8_up_ergo k_cb_sh8_dn_ergo k_cb_sh8_conv_ergo k_cb_sh16_up_ergo k_cb_sh16_dn_ergo \
-	k_cb_attn_gl_bf16_ergo k_cb_attn_gl_merge_ergo
+	k_cb_attn_gl_bf16_ergo k_cb_attn_gl_merge_ergo \
+	k_cb_gqa_splitkv_merge_par_ergo k_cb_attn_bf16_dec_ergo \
+	k_cb_dn2k_m16_ergo k_cb_dn2k_m32_ergo k_cb_dn2k_m48_ergo k_cb_dn2k_m64_ergo
 # dense BF16 GEMM images selected by ergo_dense_sel.inc (gluon/dense_import.py): all are loaded
 AGENT_KERNELS_REQUIRED += $(patsubst kernels/%.asm,%,$(wildcard kernels/k_cb_dense_*_ergo.asm))
 AGENT_KERNELS_REQUIRED += k_cb_qkv_tiles_m288_s3_ergo k_cb_qkv_tiles_m320_s3_ergo $(foreach n,256 288 320 352,k_cb_qkv_tiles_m$(n)_s2_ergo)
@@ -167,7 +169,7 @@ SERVE_CORE_OBJS := $(BUILD)/http_epoll.o $(BUILD)/paged_kv.o $(BUILD)/radix_tree
 # KV offload tier (#109) replaced; not built until it is ported (see KV_TIER.md).
 EXTRA_SRCS := $(filter-out ergo_batch.asm ergo_serve.asm ergo_serve_main.asm ergo_kv_tier.asm,$(wildcard *.asm))
 EXTRA_OBJS := $(patsubst %.asm,$(BUILD)/%.o,$(EXTRA_SRCS))
-# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 9 kernel images are installed into $(BUILD)/.
+# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its kernel images are installed into $(BUILD)/.
 DSPARK_OBJS := dspark/$(BUILD)/dspark_runner.o dspark/$(BUILD)/safetensors_dspark.o
 ENGINE_OBJS := $(BUILD)/ergo_serve_main.o $(BUILD)/ergo_batch.o $(BUILD)/ergo_serve.o $(EXTRA_OBJS) \
 	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS) $(DSPARK_OBJS)
@@ -265,6 +267,7 @@ $(BUILD)/ergo_serve_kfd: $(ENGINE_OBJS)
 	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
 
 verify: kernels $(BUILD)/ergo_serve_kfd
+	$(MAKE) -C dspark verify NASM=$(NASM) OBJDUMP=$(OBJDUMP) ARCH=$(ARCH)
 	@for b in $(KERNEL_BINS); do \
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
 			|| { echo "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \

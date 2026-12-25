@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/kernels/k_ergo_router.asm - Ergo 256-Expert Sigmoid Top-8 Router
 ;
@@ -69,6 +72,7 @@ times (256 - 64) db 0
     %rep 8
     R4_V_MUL_F32_E32     (8 + _j), 16, (8 + _j)
     R4_V_EXP_F32_E32     (8 + _j), R_VSRC(8 + _j)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_ADD_F32_E32     (8 + _j), R_F1, (8 + _j)
     R4_V_RCP_F32_E32     (8 + _j), R_VSRC(8 + _j)
     %assign _j _j + 1
@@ -171,6 +175,7 @@ times (256 - 64) db 0
     ; Step 4: Renormalize & multiply by routed_scaling_factor (sqrt(8))
     R4_V_ADD_F32_LIT     22, 0x1E3CE508, 22         ; sum8 + 1e-20f
     R4_V_RCP_F32_E32     22, R_VSRC(22)             ; inv_sum8
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     22, 12, 22                 ; inv_sum8 * sqrt(8)
     R4_V_MUL_F32_E32     21, R_VSRC(21), 22         ; scaled topk_w
 
