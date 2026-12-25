@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# See LICENSE in the repository root.
+
 """plasm_openai.py: OpenAI-compatible HTTP front for Plasm's persistent serve engine (qwen4_kfd built with
 build_qwen4.sh SERVE=1). Python stdlib only.
 
@@ -143,8 +147,9 @@ class Utf8Stream:
 
 
 class Engine:
-    def __init__(self, path):
+    def __init__(self, path, wmma_i8=0):
         self.path = path
+        self.wmma_i8 = int(wmma_i8)
         self.lock = threading.Lock()
         self.p = None
         self.max_total = 0
@@ -153,7 +158,12 @@ class Engine:
 
     def start(self):
         self.ready = False
-        self.p = subprocess.Popen([self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        env = os.environ.copy()
+        env.pop("PLASM_WMMA_I8_DECODE", None)
+        env["PLASM_WMMA_I8"] = str(self.wmma_i8)
+        self.p = subprocess.Popen(
+            [self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
+        )
         t0 = time.monotonic()
         for raw in self.p.stdout:
             line = raw.decode(errors="replace").rstrip("\n")
@@ -213,7 +223,19 @@ class App:
     def __init__(self, a):
         self.a = a
         self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine)
+        wmma_i8_mode = getattr(a, "wmma_i8_mode", None)
+        if wmma_i8_mode is None:
+            env_i8 = os.environ.get("PLASM_WMMA_I8", "")
+            if env_i8 in ("0", "1", "2"):
+                wmma_i8_mode = int(env_i8)
+            elif os.environ.get("PLASM_WMMA_I8_DECODE", "0") == "1":
+                wmma_i8_mode = 2
+            else:
+                wmma_i8_mode = 0
+        self.eng = Engine(
+            a.engine,
+            wmma_i8=wmma_i8_mode,
+        )
 
     def prepare(self, body, chat):
         if chat:
@@ -467,6 +489,21 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18563)
     ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
+    ap.add_argument(
+        "--wmma-i8",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=1,
+        default=None,
+        help="enable full opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
+    ap.add_argument(
+        "--wmma-i8-decode",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=2,
+        help="enable INT8 WMMA for concurrent decode and batched DFlash-2 only (sets PLASM_WMMA_I8=2)",
+    )
     a = ap.parse_args()
     Handler.app = App(a)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
