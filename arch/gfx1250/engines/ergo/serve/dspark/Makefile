@@ -73,7 +73,7 @@ gen:
 
 verify: $(DSPARK_BINS)
 	@for b in $(DSPARK_BINS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b || exit 1; \
 	done
 	python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(BUILD)/k_dsp_attn_bf16.bin $(BUILD)/k_dsp_attn_merge_bf16.bin
 

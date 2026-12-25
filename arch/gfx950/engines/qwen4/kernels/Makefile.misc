@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Makefile.misc - gfx950 qwen4 "misc" kernel group (HC / PLE / MTP / router / dedup / elementwise)
 # make -f Makefile.misc [all|verify|clean]   (run in the dev container)
 ROOT := ../../../../..
@@ -22,7 +25,7 @@ $(BUILD)/%.bin: %.asm $(MISC_INC)
 verify: $(MISC_BINS)
 	@for k in $(MISC_KERNELS); do \
 		printf '%-26s %6s B  ' $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 
 clean:

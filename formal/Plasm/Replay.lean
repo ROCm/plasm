@@ -99,22 +99,28 @@ private def boot (events : List Args) : Parse String :=
 private def restore (generation : Nat) (events : List Args) : Parse String := do
   if generation > 32767 then throw "invalid restore generation"
   history ({generation} : Offload.State) events fun s e => do
-    let event : Offload.Event ← match e with
-      | ["start", n, stop] => pure (.start (← number n) (← bit stop))
-      | ["cancel", id] => pure (.cancel (← number id))
-      | ["complete", id] => pure (.complete (← number id))
-      | ["finish", id] => pure (.finish (← number id))
-      | _ => throw "bad restore operation"
-    let (t, result) := Offload.step s event
-    let status := match result with
-      | .callerOwns => "caller"
-      | .admitted => "admitted"
-      | .marked => "marked"
-      | .landed => "landed"
-      | .discard => "discard"
-      | .publish => "publish"
-      | .denied => "denied"
-    return (t, s!"{status} {t.generation} {flag t.busy} {t.pending} {flag t.cancelled}")
+    match e with
+    | ["renew", held, copies] =>
+      let some [t] := Offload.renew (← number held) (← number copies) [s]
+        | return (s, "refused")
+      return (t, "renewed")
+    | _ =>
+      let event : Offload.Event ← match e with
+        | ["start", n, stop] => pure (.start (← number n) (← bit stop))
+        | ["cancel", id] => pure (.cancel (← number id))
+        | ["complete", id] => pure (.complete (← number id))
+        | ["finish", id] => pure (.finish (← number id))
+        | _ => throw "bad restore operation"
+      let (t, result) := Offload.step s event
+      let status := match result with
+        | .callerOwns => "caller"
+        | .admitted => "admitted"
+        | .marked => "marked"
+        | .landed => "landed"
+        | .discard => "discard"
+        | .publish => "publish"
+        | .denied => "denied"
+      return (t, s!"{status} {t.generation} {flag t.busy} {t.pending} {flag t.cancelled}")
 
 /-- One page in a restore plan. Observe both reference ownership and slot
     state after every event, including failed allocation under pressure. -/
@@ -212,6 +218,21 @@ private def query : Args → Parse String
     let some pos := Ring.pm4Start (← number cap) (← number floor) (← number written)
         (← number budget) (← number keep) | return "refused"
     return toString pos
+  | ["retain-pair", full, window] => do
+    let f ← number full
+    let w ← number window
+    if f ≥ 65536 || w ≥ 65536 then throw "invalid page reference count"
+    let pool := fun n => if n = 0 then Pages.init 1 else
+      {free := [], refs := Pages.put (fun _ => 0) 0 n : Pages.Pool}
+    let (a, b, ok) := Pages.acquirePair 1 1 0 0 (pool f) (pool w)
+    return fields [flag ok, a.refs 0, b.refs 0]
+  | "renew" :: held :: copies :: slots => do
+    let table ← slots.mapM fun encoded => do
+      let n ← number encoded
+      if n ≥ 65536 then throw "invalid restore slot"
+      return { generation := n / 2, busy := n % 2 == 1 : Offload.State }
+    let some out := Offload.renew (← number held) (← number copies) table | return "refused"
+    return fields (out.map Offload.State.generation)
   | ["restore-id", slot, gen] => do
     let some id := Offload.restoreId (← number slot) (← number gen) | return "refused"
     return toString id

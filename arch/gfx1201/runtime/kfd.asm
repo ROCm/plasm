@@ -214,6 +214,7 @@ render_path_buf:resb 128
 props_buf:      resb 4096
 env_buf:        resb 8192
 kfd_hdp_ptr:    resq 1          ; HDP_MEM_FLUSH_CNTL mapping (0 = none)
+last_fixed_lds: resd 1          ; validated static bytes for last_desc_va
 
 section .text
 global kfd_init
@@ -1293,10 +1294,10 @@ kfd_ring_reclaim:
 ; place of the kernel descriptor, which is not read. The record is the caller's and is
 ; only read during the call. What it is for: see docs/HOTSWAP.md, "Linux /dev/kfd".
 ; ----------------------------------------------------------------------------
-; KFD_EMIT_PGM base, lds, rsrc1, rsrc2, rsrc3: COMPUTE_PGM_LO/HI from rax (code address >> 8), then
+; KFD_EMIT_PGM base, rsrc1, rsrc2, rsrc3: COMPUTE_PGM_LO/HI from rax (code address >> 8), then
 ; RSRC1, RSRC2 with the LDS size of this launch (max(r8d, static), 512-byte units) and RSRC3, from
 ; the dwords at `base` + the given offsets. rbx/rbp = ring cursor. Clobbers rax, r11.
-%macro KFD_EMIT_PGM 5
+%macro KFD_EMIT_PGM 4
     mov dword [rbx + rbp*4 +  0], 0xC0027602
     mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_LO
     mov dword [rbx + rbp*4 +  8], eax
@@ -1304,17 +1305,17 @@ kfd_ring_reclaim:
     mov dword [rbx + rbp*4 + 12], eax
     add ebp,4
 
-    mov eax,[%1 + %2]           ; static LDS bytes
+    mov eax,[rsp]               ; validated static LDS before any ring reclaim
     cmp r8d,eax
     cmova eax,r8d
     add eax,511
     shr eax,9
     and eax,0x1FF
     shl eax,15
-    mov r11d,[%1 + %4]          ; compute_pgm_rsrc2
+    mov r11d,[%1 + %3]          ; compute_pgm_rsrc2
     and r11d,~(0x1FF << 15)
     or r11d,eax
-    mov eax,[%1 + %3]           ; compute_pgm_rsrc1
+    mov eax,[%1 + %2]           ; compute_pgm_rsrc1
     mov dword [rbx + rbp*4 +  0], 0xC0027602
     mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC1
     mov dword [rbx + rbp*4 +  8], eax
@@ -1323,7 +1324,7 @@ kfd_ring_reclaim:
 
     ; COMPUTE_PGM_RSRC3 belongs to the kernel as much as RSRC1/2 (0x10 in every blob built with
     ; RDNA4_KERNEL_DESC)
-    mov eax,[%1 + %5]           ; compute_pgm_rsrc3
+    mov eax,[%1 + %4]           ; compute_pgm_rsrc3
     mov dword [rbx + rbp*4 +  0], 0xC0017602
     mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC3
     mov dword [rbx + rbp*4 +  8], eax
@@ -1357,12 +1358,24 @@ kfd_enqueue:
 .keyed:
     test r13,r13
     jz .descriptor
-    cmp dword [r13 + KFD_PGM_LDS],65536
-    ja .invalid
-    jmp .validate
+    mov eax,[r13 + KFD_PGM_LDS]
+    jmp .check_fixed
 .descriptor:
-    cmp dword [rdi],65536
+    test dil,1                  ; odd keys are reserved for program records
+    jnz .invalid
+    ; A descriptor is immutable while its program key is cached. Preserve
+    ; validated static LDS across a ring reclaim that resets the SH cache.
+    test rdi,rdi
+    jz .invalid
+    mov eax,[last_fixed_lds]
+    cmp rdi,[last_desc_va]
+    je .fixed_ready
+    mov eax,[rdi]
+.check_fixed:
+    cmp eax,65536
     ja .invalid
+.fixed_ready:
+    mov [rsp],eax
 .validate:
     ; Direct PM4 accepts only complete Wave32 groups. Validate before
     ; padding, profiler writes or changes to the register cache.
@@ -1449,6 +1462,8 @@ kfd_enqueue:
     cmp r8d,[last_lds_bytes]
     je .same_pgm
 .emit_pgm:
+    mov eax,[rsp]
+    mov [last_fixed_lds],eax
     mov [last_desc_va],rdi
     mov [last_lds_bytes],r8d
     test r13,r13
@@ -1459,13 +1474,13 @@ kfd_enqueue:
     mov rax,[rdi + 0x10]
     add rax,rdi
     shr rax,8
-    KFD_EMIT_PGM rdi, 0x00, 0x30, 0x34, 0x2C
+    KFD_EMIT_PGM rdi, 0x30, 0x34, 0x2C
     jmp .same_pgm
 .pgm_record:
     ; the same values from the caller's record in host memory
     mov rax,[r13 + KFD_PGM_CODE_VA]
     shr rax,8
-    KFD_EMIT_PGM r13, KFD_PGM_LDS, KFD_PGM_RSRC1, KFD_PGM_RSRC2, KFD_PGM_RSRC3
+    KFD_EMIT_PGM r13, KFD_PGM_RSRC1, KFD_PGM_RSRC2, KFD_PGM_RSRC3
 
 .same_pgm:
     ; COMPUTE_USER_DATA_0/1 = kernarg_va (rsi)
@@ -2026,5 +2041,5 @@ kfd_enqueue_checked:
 kfd_batch_abort:
     mov edi,5
     mov eax,231                 ; exit_group
-    syscall
+    KSYS
     ud2

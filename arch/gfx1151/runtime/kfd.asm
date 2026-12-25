@@ -198,6 +198,7 @@ ev_wait:        resb 24         ; struct kfd_ioctl_wait_events_args
 last_fault_va:  resq 1          ; last GPU VM fault VA seen by kfd_fault_check (0 = none pending)
 helper_status:  resd 2          ; wait4 status of the start helper
 proc_path:      resb 64         ; /sys/class/kfd/kfd/proc/<helper pid>
+last_fixed_lds: resd 1          ; validated static bytes for last_desc_va
 
 section .text
 global kfd_init
@@ -1222,6 +1223,7 @@ kfd_enqueue:
     push rbx
     push rbp
     push r12
+    sub rsp,16
 
     ; Direct PM4 accepts only complete Wave32 groups. Validate before
     ; padding, profiler writes or changes to the register cache.
@@ -1232,8 +1234,19 @@ kfd_enqueue:
     jnz .invalid
     test edx,edx
     jz .invalid
-    cmp dword [rdi],65536
+    ; A descriptor is immutable while its program key is cached. Preserve
+    ; validated static LDS across a ring reclaim that resets the SH cache.
+    test rdi,rdi
+    jz .invalid
+    mov eax,[last_fixed_lds]
+    cmp rdi,[last_desc_va]
+    je .fixed_ready
+    mov eax,[rdi]
+.check_fixed:
+    cmp eax,65536
     ja .invalid
+.fixed_ready:
+    mov [rsp],eax
     cmp r8d,65536
     ja .invalid
     mov eax,edx
@@ -1289,6 +1302,8 @@ kfd_enqueue:
     cmp r8d,[last_lds_bytes]
     je .same_pgm
 .emit_pgm:
+    mov eax,[rsp]
+    mov [last_fixed_lds],eax
     mov [last_desc_va],rdi
     mov [last_lds_bytes],r8d
 
@@ -1304,7 +1319,7 @@ kfd_enqueue:
     add ebp,4
 
     ; rsrc2_lds = ([rdi+0x34] & ~(0x1FF << 15)) | (((max(r8d, [rdi+0x00]) + 511) >> 9) << 15)
-    mov eax,[rdi + 0x00]        ; static group_segment_fixed_size
+    mov eax,[rsp]               ; validated static group_segment_fixed_size
     cmp r8d,eax
     cmova eax,r8d
     add eax,511
@@ -1377,6 +1392,7 @@ kfd_enqueue:
     mov dword [batch_err],1
     mov rax,-1
 .out:
+    add rsp,16
     pop r12
     pop rbp
     pop rbx

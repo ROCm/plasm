@@ -3,7 +3,12 @@
 
 ; Start one lap into a host-backed ring. At the headroom limit the test
 ; scheduler observes the producer at PAUSE, before changing the read index.
-%ifdef PROBE_SIGNAL
+%ifdef PROBE_FINI
+    %imacro pause 0
+        mov qword [probe_signal+8],0
+        pause
+    %endmacro
+%elifdef PROBE_SIGNAL
     %imacro pause 0
 %ifdef PROBE_MGPU
         mov qword [g_sync_deadline],0
@@ -83,7 +88,20 @@ _start:
     mov qword [g_gpus + GpuCtx.last_kick_wptr],SLOTS - 1
     mov qword [g_gpus + GpuCtx.rd_cache],PROBE_CACHE
 %endif
-%ifdef PROBE_SIGNAL
+%ifdef PROBE_ABORT
+    jmp kfd_mgpu_batch_abort
+%elifdef PROBE_FINI
+    lea rax,[probe_signal]
+    mov [va_sig],rax
+    mov dword [fd_kfd],-1
+    mov dword [fd_drm],-1
+    mov dword [ring_failed],PROBE_FINI
+    mov qword [prof_on],1
+    call kfd_fini
+    xor edi,edi
+    mov eax,60
+    syscall
+%elifdef PROBE_SIGNAL
     lea rax,[probe_signal]
     mov [SIGNAL_ADDR],rax
     call SYNC_CALL
@@ -138,7 +156,12 @@ _start:
 %else
 %ifdef PROBE_IB
     mov dword [g_gpus + GpuCtx.ib_rec_mode],1
+%ifdef PROBE_CARRY
+    mov dword [g_gpus + GpuCtx.ib_dw_count],-16
+    mov dword [g_gpus + GpuCtx.ib_max_dw],-1
+%else
     mov dword [g_gpus + GpuCtx.ib_max_dw],15
+%endif
     lea rax,[probe_ring]
     mov [g_gpus + GpuCtx.ib_va],rax
 %endif

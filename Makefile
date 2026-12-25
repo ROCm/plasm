@@ -104,6 +104,7 @@ verify-gfx942:
 verify-gfx1201:
 	$(MAKE) -C $(G1201)/tests/smoke all verify
 	$(MAKE) -C $(G1201)/engines/dense all verify
+	$(MAKE) -C $(G1201)/engines/muse_glimmer verify
 	$(MAKE) -C $(G1201)/engines/llama3 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4 verify-pf-c
@@ -194,6 +195,7 @@ prove-hotswap:
 prove: prove-hotswap
 
 test-replay: prove
+	python3 -I -B serving/test_fast_radix_cpu.py
 	python3 -I -B tests/verification/run.py test_targets test_assembly test_serving test_replay test_hotswap
 
 test-hotswap-replay: prove
@@ -203,6 +205,11 @@ test-formal-audit: prove
 	python3 -I -B tests/verification/run.py test_audit
 
 check-formal: test-replay test-formal-audit
+
+# Optional functional emulation. Requires the host RocJitsu SDK and NumPy.
+.PHONY: check-rocjitsu
+check-rocjitsu:
+	python3 -B tests/rocjitsu/check_contracts.py
 
 # The last line is the quick form of the gfx1100 pf_gemm emulator suite (its CMAX 128 kernels, python3 and gcc
 # only): the check that fails when a kernel and its tests disagree on a buffer layout or on what a workgroup

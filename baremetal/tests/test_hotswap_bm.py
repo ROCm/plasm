@@ -68,7 +68,7 @@ RING_OFF, RING_DWORDS, WPTR_OFF, FENCE_OFF = 0x01000000, 65536, 0x01042000, 0x01
 REG_PT_BASE_LO, REG_INV_ACK = 0x168F, 0x1659
 VA_BASE = 0x0000_2000_0000_0000
 GOLD_OFF, STAGE_OFF, DATA_OFF = 0x02000000, 0x02100000, 0x02200000
-EV_EMIT, EV_DELAY, EV_HDP, EV_TLB = 1, 2, 3, 4
+EV_EMIT, EV_DELAY, EV_HDP, EV_TLB, EV_ACK_READ = 1, 2, 3, 4, 5
 PTE_VALID, PTE_EXEC, PTE_READ, PTE_WRITE, PTE_IS_LEAF = 1 << 0, 1 << 4, 1 << 5, 1 << 6, 1 << 63
 TLB_REQ_LEVELS = 0x00F80000  # GCVM_INVALIDATE_ENG0_REQ: L2 PTEs, L2 PDE0..PDE2, L1 PTEs
 PA_MASK = 0x0000_FFFF_FFFF_F000
@@ -178,6 +178,8 @@ class BareMetalSim:
                  honour_gl2_inv=True, quiet=True, dead_after=None, ack_after=0, ack_from=None):  # fmt: skip
         self.initial_ack_after = 0  # None withholds the first acknowledgment
         self.initial_sleeps = 0
+        self.initial_reads = 0
+        self.initial_ack_read = None
         self.initial_pending = False
         self.semaphore = []
         self.quiet = quiet
@@ -232,6 +234,12 @@ class BareMetalSim:
                 self.note_queued()
                 if self.eager and not self.dead:
                     self.run_gpu()
+            elif kind == EV_ACK_READ and self.initial_pending:
+                self.initial_reads += 1
+                if arg != 1:
+                    self.errors.append("initial invalidation lost the semaphore")
+                if self.initial_reads == self.initial_ack_read:
+                    self.regs[REG_INV_ACK] = 1
             elif kind == EV_TLB:
                 # pessimistic: only a request for VMID 0 that names every cached level drops translations,
                 # and only when the engine gets to process it (then it acknowledges)
@@ -255,6 +263,8 @@ class BareMetalSim:
                 self.delays += 1
                 if self.initial_pending:
                     self.initial_sleeps += 1
+                    if arg != 1 or self.initial_reads != 1999 + self.initial_sleeps:
+                        self.errors.append("unexpected initial ACK delay")
                 if self.revive_at is not None and self.delays >= self.revive_at:
                     self.dead, self.revive_at = False, None
                 if self.ack_wait is not None:

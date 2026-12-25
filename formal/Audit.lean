@@ -387,6 +387,12 @@ theorem never_reissued_signature (s : State) (events : List Event) (slot id : Na
     restoreId slot (step (run step s events) (.start n failed)).1.generation ≠ some id :=
   @never_reissued s events slot id old n failed admit
 
+theorem renewal_iff_signature (held copies : Nat) (slots next : List State) :
+    renew held copies slots = some next ↔
+    held = 0 ∧ copies = 0 ∧ slots.head?.map State.generation = some 32767 ∧
+    (∀ s ∈ slots, s.busy = false) ∧ next = List.replicate slots.length {} :=
+  @renewal_iff held copies slots next
+
 end Plasm.Offload
 
 namespace Plasm.Lease

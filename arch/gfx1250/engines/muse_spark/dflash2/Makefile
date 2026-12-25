@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -77,7 +80,7 @@ $(BUILD)/test_dflash2_bench: $(BUILD)/test_dflash2_bench.o $(BUILD)/dflash2_runn
 
 verify: all
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 	! readelf -lW $(BUILD)/test_dflash2_bench | grep -q INTERP
 	readelf -lW $(BUILD)/test_dflash2_bench | grep GNU_STACK

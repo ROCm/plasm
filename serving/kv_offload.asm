@@ -37,6 +37,7 @@
 ;
 ; Exports:
 ; - kv_offload_init(eng) -> i32
+; - kv_offload_renew_ids(eng) -> 1 on renewal after the owner drops all IDs, else 0
 ; - kv_offload_demote(eng, need_full, need_swa) -> u32 pages evicted from HBM
 ; - kv_offload_poll(eng) -> u32 ops retired
 ; - kv_offload_restore_begin(eng, req, plan, full_pages, swa_pages) -> i32 id,

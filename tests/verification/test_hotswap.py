@@ -6,6 +6,7 @@
 import ctypes as ct
 import os
 import random
+import resource
 import struct
 import subprocess
 import sys
@@ -245,7 +246,23 @@ class HotSwap(unittest.TestCase):
                 self.assertEqual(self.lib.hsm_step(manager, req, ctl), -2)
                 self.assertEqual(fx.q(self.lib.L["HSX_STAT_STAGES"]), 0)
                 self.assertEqual(fx.log(), [])
+            start = req[8]
+            rejects = fx.q(self.lib.L["HSX_STAT_REJECTS"])
+            for data, size in [(0, len(image)), (2**64 - 256, 256), (start, 255)]:
+                # A missing guard may fault on the first header read. Keep
+                # each invalid range in its own process and observe the exit.
+                pid = os.fork()
+                if pid == 0:
+                    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                    req[8], req[9], ctl[1] = data, size, 0
+                    rc = self.lib.hsm_step(manager, req, ctl)
+                    untouched = fx.q(self.lib.L["HSX_STAT_REJECTS"]) == rejects
+                    untouched &= fx.q(self.lib.L["HSX_STAT_STAGES"]) == 0 and not fx.log()
+                    os._exit(0 if rc == -2 and untouched else 1)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0, (data, size))
             req[9], ctl[1] = len(image), maximum
+            self.assertEqual(self.lib.hsm_step(manager, req, None), -2)
+            self.assertEqual(fx.q(self.lib.L["HSX_STAT_REJECTS"]), rejects)
             self.assertEqual(self.lib.hsm_step(manager, req, ctl), 0)
             self.assertEqual(req[7], 1)
 
@@ -297,6 +314,32 @@ class HotSwap(unittest.TestCase):
             seen = [self.call_managed(fx, manager, op, slots) for op in history.split(" | ")]
             compare(HS, [("batch gfx1201 pm4 | " + history, " | ".join(seen))])
             self.assertEqual(fx.stale(), 0)
+
+    def test_managed_interleavings(self):
+        cases = []
+        for seed in range(24):
+            fx, manager = self.controller()
+            slots = {}
+            rng = random.Random(seed)
+            history = ["stage 0 0 1 ok", "stage 1 1 2 ok"]
+            for batch in range(1, 9):
+                owner = rng.randrange(1, 4)
+                token = fields(owner, batch, 1)
+                stale = fields(owner, batch - 1, 1)
+                history.extend([fields("begin", owner), fields("begin", owner + 1), fields("close", stale)])
+                for _ in range(rng.randrange(1, 6)):
+                    used = rng.choice([token, token, token, stale])
+                    if rng.randrange(3) == 0:
+                        history.append(fields("promote", 0, 1, 1, "ok"))
+                    history.append(fields("enqueue", used, rng.randrange(2), 256, 0, rng.randrange(2)))
+                history.extend([fields("close", token), fields("finish", stale, 1)])
+                if rng.randrange(2):
+                    history.append(fields("finish", token, 0))
+                history.append(fields("finish", token, 1))
+            observed = [self.call_managed(fx, manager, op, slots) for op in history]
+            self.assertEqual(fx.stale(), 0)
+            cases.append(("batch gfx1201 pm4 | " + " | ".join(history), " | ".join(observed)))
+        compare(HS, cases)
 
     def test_duration_threshold(self):
         faster = self.lib.hsm_faster
@@ -888,18 +931,27 @@ class HotSwap(unittest.TestCase):
         self.assertIn("initial GPUVM invalidation timeout", sim.text())
         self.assertEqual(sim.mem.tlb_requests, 1)
         self.assertEqual(sim.semaphore, [1, 0])
-        self.assertEqual(sim.initial_sleeps, 100)
+        self.assertEqual((sim.initial_reads, sim.initial_sleeps), (2100, 100))
         self.assertEqual(sim.model.dispatches, [])
         self.assertIsNone(sim.hotswap_from)
         self.assertEqual(sim.errors, [])
         compare(PLASM, [("boot | exit 1 | edit | timeout | dispatch", "ok | ok | denied | denied")])
+
+    def test_last_fast_poll(self):
+        sim = self.firmware()
+        sim.initial_ack_after = None
+        sim.initial_ack_read = 2000
+        self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
+        self.assertEqual((sim.initial_reads, sim.initial_sleeps), (2000, 0))
+        self.assertEqual(sim.semaphore, [1, 0])
+        self.assertEqual(sim.errors, [])
 
     def test_last_invalidation_poll(self):
         sim = self.firmware()
         sim.initial_ack_after = 100
         self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
         self.assertEqual(sim.semaphore, [1, 0])
-        self.assertEqual(sim.initial_sleeps, 100)
+        self.assertEqual((sim.initial_reads, sim.initial_sleeps), (2100, 100))
         self.assertIsNotNone(sim.hotswap_from)
         self.assertTrue(sim.model.dispatches)
         self.assertEqual(sim.errors, [])
@@ -910,7 +962,7 @@ class HotSwap(unittest.TestCase):
         self.assertEqual(lib.bm_test_main(), 0, sim.errors[:3])
         self.assertIn("BARE-METAL PASS", sim.text())
         self.assertEqual(sim.semaphore, [1, 0])
-        self.assertEqual(sim.initial_sleeps, 0)
+        self.assertEqual((sim.initial_reads, sim.initial_sleeps), (1, 0))
         self.assertGreaterEqual(sim.mem.tlb_flushes, 3)
         self.assertTrue(sim.forbidden("write to golden", bm.VA_BASE + bm.GOLD_OFF, "w"))
         ctx = ct.addressof(ct.c_char.in_dll(lib, "ht_ctx"))

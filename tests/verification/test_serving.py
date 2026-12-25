@@ -29,6 +29,10 @@ def build(folder, offload):
     for name, args in {
         "kv_pool_init": [PTR, U32, PTR],
         "kv_pool_alloc": [PTR],
+        "kv_pool_release": [PTR, U32],
+        "radix_insert_resume": [PTR, PTR, U32, PTR, PTR, U64],
+        "radix_evict_lru": [PTR, U32, U32],
+        "radix_evict_lru_ex": [PTR, U32, U32, PTR, U32, PTR],
         "kv_pool_free_count": [PTR],
         "radix_init": [PTR, U32, U32, PTR, PTR, PTR],
         "radix_hash_block": [U64, PTR],
@@ -243,6 +247,11 @@ class Restore(unittest.TestCase):
         self.assertEqual(lib.kv_offload_restore_state(engine, first), 0)
         lib.kv_offload_plan_release(request, plan)
         self.assertEqual(refs.value, 1)
+        # Demote-only engines may have no restore table.
+        engine[14] = 0
+        U32.from_buffer(engine, 0x80).value = 0
+        self.assertEqual(lib.kv_offload_init(engine), 0)
+        self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
         # Exhausting one slot must not disable the remaining slots.
         slots = (U32 * 40)()
         engine[14] = ADDR(slots)
@@ -277,6 +286,51 @@ class Restore(unittest.TestCase):
         self.assertEqual(renewed, 1 << 16)
         lib.kv_offload_restore_cancel(engine, renewed)
         self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
+
+    def test_renew_table(self):
+        # Encode each slot as generation * 2 + busy. The caller owns no
+        # handles. The owner guard itself runs in the compiled C fixture.
+        cases = []
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = build(Path(tmp), ROOT / "serving/kv_offload.asm")
+            for capacity in (0, 1, 2, 64):
+                for first in (5, 32767):
+                    for active in (None, 0, capacity - 1):
+                        if active is not None and not 0 <= active < capacity:
+                            continue
+                        for pending in (0, 1):
+                            table = (U32 * (20 * capacity))()
+                            table[18::20] = [first] + [32767] * (capacity - 1) if capacity else []
+                            if active is not None:
+                                table[active * 20] = 1
+                            engine = (U64 * 24)()
+                            engine[14] = ADDR(table) if capacity else 0
+                            U32.from_buffer(engine, 0x80).value = capacity
+                            U32.from_buffer(engine, 0x88).value = pending
+                            packed = [2 * table[i + 18] + table[i] for i in range(0, len(table), 20)]
+                            before = bytes(table)
+                            renewed = lib.kv_offload_renew_ids(engine)
+                            self.assertIn(renewed, (0, 1))
+                            if not renewed:
+                                self.assertEqual(bytes(table), before)
+                            answer = fields(*table[18::20]) if renewed else "refused"
+                            cases.append((fields("renew", 0, pending, *packed), answer))
+        compare(PLASM, cases)
+        compare(
+            PLASM,
+            [
+                (
+                    (
+                        "restore 32766 | start 1 0 | cancel 32767 | renew 0 0 | complete 32767 | renew 1 0 | "
+                        "renew 0 1 | renew 0 0 | start 1 0"
+                    ),
+                    (
+                        "admitted 32767 1 1 0 | marked 32767 1 1 1 | refused | discard 32767 0 0 0 | "
+                        "refused | refused | renewed | admitted 1 1 1 0"
+                    ),
+                ),
+            ],
+        )
 
     def test_restore_owner(self):
         host = ROOT / "arch/gfx1250/engines/dsv41_flash/host/serve"
@@ -414,6 +468,53 @@ class Scheduler(unittest.TestCase):
                 for row, seen in zip(rows, out, strict=True):
                     self.assertEqual(seen[:], row[:got] + [NULL] * (n - got))
 
+    def test_cursor_eviction(self):
+        lib = self.lib
+        tokens = (U32 * 32)(*range(32))
+        for demote in (False, True):
+            pools, _arenas, rows = self.pool_pair(4, 2)
+            tree, memory = (U32 * 32)(), BUFFER(4 * 132 + 8 * 16)
+            self.assertEqual(lib.radix_init(tree, 4, 8, memory, *pools), 0)
+            leaf = lib.radix_insert(tree, tokens, 32, *rows)
+            self.assertEqual(leaf, 1)
+            for pool in pools:
+                for page in range(2):
+                    self.assertEqual(lib.kv_pool_release(pool, page), 0)
+            parent, child = [(U32 * 16).from_buffer(memory, off) for off in (0, 64)]
+            self.assertEqual(lib.radix_insert_resume(tree, tokens, 32, *rows, (2 << 32) | 2), 1)
+            self.assertEqual((parent[12], child[12]), (1, 2))
+            if demote:
+                rec, count = (U32 * 20)(), U32()
+                self.assertEqual(lib.radix_evict_lru_ex(tree, 3, 0, rec, 1, ADDR(count)), 1)
+                self.assertEqual((count.value, rec[2], rec[3]), (1, 1, 1))
+                for pool in pools:
+                    self.assertEqual(lib.kv_pool_release(pool, 1), 1)
+            else:
+                self.assertEqual(lib.radix_evict_lru(tree, 3, 0), 1)
+            self.assertEqual(parent[12:14], [2, 0])
+            self.assertEqual(parent[6], 0)
+            self.assertEqual(child[:5], [0, 0, NULL, NULL, NULL])
+            self.assertEqual(child[12:15], [0, 0, 0])
+            self.assertEqual(tree[15:20], [3, 1, 0, 0, 1])
+            self.assertEqual(tree[30:32], [0, 0])
+            for pool in pools:
+                self.assertEqual(lib.kv_pool_free_count(pool), 3)
+
+    def test_cursor_refill(self):
+        lib = self.lib
+        tokens = (U32 * 32)(*range(32))
+        pools, arenas, rows = self.pool_pair(4, 2)
+        tree, memory = (U32 * 32)(), BUFFER(4 * 132 + 8 * 16)
+        self.assertEqual(lib.radix_init(tree, 4, 8, memory, *pools), 0)
+        self.assertEqual(lib.radix_insert(tree, tokens, 32, *rows), 1)
+        # SWA pressure can remove both pages while keeping the full cursor valid.
+        lib.radix_evict_lru(tree, 0, 3)
+        refs = (ct.c_uint16 * 4).from_buffer(arenas[1], 16)
+        self.assertEqual(refs[:2], [1, 1])
+        self.assertEqual(lib.radix_insert_resume(tree, tokens, 32, *rows, (2 << 32) | 2), 1)
+        self.assertEqual(refs[:2], [2, 2])
+        self.assertEqual(tree[30:32], [1, 0])
+
     def test_new_node_failure(self):
         tokens = (U32 * 32)(*range(32))
         for tier in (0, 1):
@@ -440,6 +541,20 @@ class Scheduler(unittest.TestCase):
                 self.assertEqual(self.lib.radix_match_prefix(tree, tokens, 32, None, None, None), depth)
                 for i, r in enumerate(refs):
                     self.assertEqual(r[:2], [2] * depth + [65535 if i == tier else 1] + [1] * (1 - depth))
+
+    def test_pair_rollback(self):
+        cases = []
+        for full in (1, 65534, 65535):
+            for window in (1, 65534, 65535):
+                pools, arenas, rows = self.pool_pair(1, 1)
+                tree, memory = BUFFER(128), BUFFER(4 * 132 + 8 * 16)
+                self.assertEqual(self.lib.radix_init(tree, 4, 8, memory, *pools), 0)
+                refs = [ct.c_uint16.from_buffer(arena, 4) for arena in arenas]
+                refs[0].value, refs[1].value = full, window
+                result = self.lib.radix_insert(tree, (U32 * 16)(*range(16)), 16, *rows)
+                self.assertIn(result, (-1, 0))
+                cases.append((fields("retain-pair", full, window), fields(result + 1, refs[0].value, refs[1].value)))
+        compare(PLASM, cases)
 
     def test_refill_failure(self):
         tokens = (U32 * 16)(*range(16))

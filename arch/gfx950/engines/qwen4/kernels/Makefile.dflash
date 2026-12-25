@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Makefile.dflash - gfx950 qwen4 DFlash2 drafter kernels (make -f Makefile.dflash [all|verify])
 # Tests: test/dflash/{df_test,attn_test,lmhead_test,select_test}.py (ktest).
 ROOT := ../../../../..
@@ -20,7 +23,7 @@ $(BUILD)/%.bin: %.asm $(DF_INC)
 verify: $(DF_BINS)
 	@for k in $(DF_KERNELS); do \
 		printf '%-24s %6s B  ' $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 	@python3 $(ROOT)/arch/gfx950/tests/qwen4/gemv/reasm_check.py $(DF_BINS) | tail -n 12
 	@python3 $(ROOT)/arch/gfx950/tests/qwen4/gemv/dot_haz_check.py $(BUILD)/k_df_gemv_q8_b8.bin $(BUILD)/k_df_lmhead_q4_0_b7.bin

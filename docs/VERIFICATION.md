@@ -29,7 +29,7 @@ Use x86-64 Linux. Install Elan and the exact release named in
 [lean-toolchain](../formal/lean-toolchain). The Lake project uses the bundled standard
 library and has no third-party packages. The proof checks use Python 3.10 or newer
 (standard library), GNU make, Git and diffutils. Replay also uses binutils,
-a C11 host compiler for the DSV4.1 adapter fixture, NASM 3.01 and LLVM 22 with the AMDGPU target. The tests link and execute
+GCC for the C caller fixtures, NASM 3.01 and LLVM 22 with the AMDGPU target. The tests link and execute
 x86-64 code in a temporary directory.
 Use a writable, executable `TMPDIR`. No GPU, weights or boot image are needed.
 
@@ -51,6 +51,7 @@ remain separate.
 | `test-hotswap-replay` | Run `prove` and the hot-swap subset, including the hosted firmware and Linux simulations. |
 | `test-formal-audit` | Run `prove` and exercise the audit against deliberate faults in a fresh copy. |
 | `check-formal` | Run both `test-replay` and `test-formal-audit`. |
+| `check-rocjitsu` | Optional emulated queue dispatch, completion, numerical tests and missing-wait controls. |
 
 For a proof-only iteration use `make prove`. Then run an individual case with
 `python3 -I -B tests/verification/run.py test_assembly.Assembly.test_checkpoint_callers`.
@@ -243,11 +244,24 @@ Standalone PM4 engine modules that use void enqueue helpers select
 `kfd_enqueue_checked`. On refusal it attempts a drain and exits the process
 with code 5. The host draft bridge checks both enqueues and drains before
 returning an error. The raw queue interface remains available to supervisors.
-The probe exercises the checked entry and the profiler's thread count. A
-source check covers direct sync and dispatch sites in assembly engine and
-benchmark files. The test checks local control flow only. It does not prove
-that every caller handles every indirect or propagated failure correctly.
-In particular, a process exit is a failure report, with no recovery guarantee.
+The probe observes fence publication and the doorbell through shared memory
+after the checked entry exits. Compiled fixtures inject losses in both draft
+bridges, a TP4 drain and the two gfx11 P1 marker submissions. They run no
+model inference. The [source check](../tests/verification/test_assembly.py)
+matches the comparison, jump polarity and target spelling at selected direct
+assembly sites under engines and bench. It also recognizes specific epilogues
+that pass through a status. Review [the list](../tests/verification/engine_branches.txt)
+when changing a site. This is a syntax check. It cannot follow arbitrary
+control flow or indirect calls, or establish the run-time values of all grids.
+Process exit reports a failure and gives no recovery guarantee.
+
+Descriptors must stay immutable while their program key is cached. A direct
+writer validates static LDS on a new descriptor and can reuse that value at
+the same address. Each dispatch checks requested LDS. On gfx1201 a program
+record has a separate tagged key. Clear the register cache before reuse of
+an address for a different image. All five single-device probes protect the
+descriptor page against reads on a cache hit, then check changed dynamic
+LDS and rejection after reset. These checks do not measure throughput.
 
 [The AQL probe](../tests/verification/aql.asm) checks a packet at wrap, including
 grid, block, descriptor, argument pointer and LDS. The Wave64 caller supplies
@@ -261,15 +275,41 @@ and sticky failure. A timed-out gfx1250 signal retires the queue, as do
 invalid positions and recording beyond the indirect buffer. On Wave64 a lost enqueue calls `exit_group(5)` because the
 void API allows callers to poll for output before sync. A failed sync returns
 −1 and retires the queue to prevent signal reuse. Use a fresh queue after
-failure. The hosted tests do not force a real GPU hang.
+failure. The hosted tests check that Wave64 finalization writes profile
+data only on successful sync. They do not force a real GPU hang.
+
+### Optional emulation
+
+Run `make check-rocjitsu` on x86-64 Linux with NASM, GCC, the shared library
+for the current Python interpreter, NumPy, pytest and Mirage with RocJitsu.
+Use an isolated Python environment. The checks were exercised with Python
+3.12, Mirage 0.2.0, RocJitsu 0.3.0 and LLVM 24 objdump first on `PATH`.
+The gfx11 P1 builds also use ROCm LLVM including `ld.lld` under `LLVM`.
+
+The [driver](../tests/rocjitsu/check_contracts.py) links each assembly
+runtime into a test process. Mirage supplies memory, queue and doorbell
+setup. PM4 starts with the invariant register packets from the corresponding
+runtime. Each of the nine target and queue pairs runs three smoke dispatches
+with different arguments. The check compares every output lane, the signal
+or fence and both positions. The single-device PM4 paths and the one-rank
+gfx1250 AQL path do not exercise multi-device collectives. The gfx1030
+profile warns that shader-array geometry differs from the declared total.
+
+The suite also exercises smoke and RMSNorm on gfx950, gfx1250 and the strict
+gfx1250 build, plus Kimi K3 cases on gfx950 and gfx1250. One gfx1250-only
+case is skipped on gfx950. The runner treats `memory-wait:` diagnostics as
+failures even if the numbers agree. It requires diagnostics when the scalar
+wait is removed from two temporary smoke kernels. This samples dependencies,
+instruction execution and floating-point results on the emulator. It cannot
+establish general wait correctness, real cache visibility or hardware timing.
+The optional SDK is independent of ordinary builds and the formal CI job.
 
 ### Device checks
 
 The checks below require exclusive access to suitable hardware. The normal
 formal target never opens a device. Keep results with their tested binary
-digests. The following R9700, gfx1151 and gfx90a observations were made on
-the earlier coverage candidate `a4c19e8c`. Changes to the host binaries
-require fresh device runs for qualification. The Linux gfx1201 smoke test and live
+digests. Prior runs on `cc9919bb` sampled seven Linux targets. Changes to
+the binaries require fresh device runs for qualification. The gfx1201 smoke test and live
 replacement test exercised an R9700 with GPU read/execute code in GTT and
 CPU-visible VRAM. Both placements passed 277 checks each, including a 200-swap
 loop. A separate managed batch test runs the real Qwen4 golden copy, verifies
@@ -282,12 +322,12 @@ arch/gfx1201/tests/hotswap/build/kfd_hotswap_test 200 ro
 arch/gfx1201/tests/hotswap/build/managed_copy
 ```
 
-Linux gfx1151 passed its P1 test including 20,000 dependent dispatches and
-the address check near 4 GiB. The gfx950, gfx942 and gfx90a smoke tests each
-checked a barrier, 16,384 lanes and 200 queued dispatches. The revised gfx950
-and gfx942 binaries passed the same smoke cases. These are observations
-on selected devices. No gfx1250, gfx1100, gfx1030 or physical firmware run is
-claimed here. The replacement kernels deliberately produce different outputs.
+A separate two-device gfx1201 allocation passed the multi-GPU smoke test.
+Linux gfx1151 and gfx1100 passed P1 including 20,000 dependent dispatches
+and the address check near 4 GiB. The gfx1030 smoke checked 256 lanes.
+The gfx950, gfx942 and gfx90a smoke tests each checked a barrier, 16,384
+lanes and 200 queued dispatches. These are observations on selected devices.
+No physical gfx1250 or firmware boot is claimed here. The replacement kernels deliberately produce different outputs.
 No replacement speedup, model-level numerical parity, general cache visibility,
 fault containment or production publication authority follows from these runs.
 
@@ -308,8 +348,12 @@ the map key, map size, failures and success through the fourth attempt.
 The hosted M2 path stops before the smoke and engine dispatches when the initial
 GPUVM invalidation never completes. Initial setup and later protection changes
 share a 2,000-poll spin followed by up to 100 one-millisecond delays and
-polls. The host checks immediate, last-poll and missing acknowledgments and
-semaphore release. Timing on a real device remains unknown. Tests also delay and
+polls. The host counts ACK reads and checks the immediate response, both
+last polls, the delay argument, missing acknowledgments and semaphore
+release. The initial request writes VMID bit 0. Later protection changes
+also request cached-level invalidation. The fixture observes the implementation's
+semaphore writes. Correctness of this hardware protocol, acknowledgment
+freshness and timing on a real device remain unknown. Tests also delay and
 withhold later acknowledgments. This checks particular boot transitions.
 The model's version numbers still abstract the hardware protocol.
 
@@ -344,7 +388,19 @@ and copy are gone. Assembly checks that slot zero has retired, the copy
 queue is empty and every slot is free. The owner fixture tests all 64 slots.
 At continuous load, 64 × 32,767 admissions without such an idle point still
 force fallback to recomputation until renewal. Other owners must implement
-the same lifetime rule. The check cannot find IDs saved outside the owner.
+the same lifetime rule. If another slot retires before slot zero, capacity
+stays reduced until slot zero also retires and the owner becomes idle.
+`Offload.renewal_iff` characterizes the reset of a table of any length,
+including refusal on an empty table. A truthful owner count is an assumption.
+The check cannot find IDs saved outside the owner.
+
+The server stops admissions before shutdown, cancels active restores and
+drains the backend before freeing the deferred arrays. Copy tickets include
+demotions. The adapter polls after draining and checks every active ID and
+every slot before release. If shutdown cannot confirm completion it retains
+the storage. The server exits with status 5 and relies on OS process and
+queue cleanup. A host fixture tests failure and retry, including partial
+completion. Device teardown after a timeout still needs qualification.
 
 **Page references.** [paged_kv.asm](../serving/paged_kv.asm) returns 1 on retain
 and 0 for an invalid, free or saturated page. Tests include the final legal
@@ -360,6 +416,16 @@ returned to the free stack. A refill delays publishing a newly held full
 page until the sliding-window retain succeeds. Tests inspect free slots,
 live flags, hash reachability and both pools after failures. This guarantee
 is per node. Earlier completed prefix nodes can survive a later refusal.
+
+The [cursor comparison](../serving/test_fast_radix_cpu.py) builds the same
+scheduler twice with distinct symbol sets and enables the production cursor
+switch on one. Both use the same eager trim policy. A resumed insert walks
+parent links to check for a required refill or a reordered sliding-window
+list. It repeats the root walk if needed. This avoids rehashing an unchanged
+prefix but still costs a linear scan. Internal timestamps represent subtree
+maxima lazily. Before clearing an evicted child, save its stamp and raise the
+parent to at least that value. The tests compare expanded timestamps, both
+LRU lists, hash and free space, including forks, recycling and epoch wrap.
 
 ## From an engine call to a batch
 
@@ -585,6 +651,8 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `pages capacity` | `alloc`, `retain id`, `release id` report free count and each reference count. Replay caps the pool at 256 pages. `pages 1 refs` initializes one page with a 16-bit count for boundary tests. |
 | `restore` or `restore lastGeneration` | Start from an idle slot. `start queued refusedNext`, `complete id`, `cancel id`, `finish id` report generation, busy, pending and cancelled. |
 | `restore-id slot generation` | Positive signed ID or refusal. |
+| `renew held copies slots…` | Encode each slot as twice its generation plus a busy bit. Returns the cleared generations or refusal. In a `restore` history use `renew held copies` for the current slot. |
+| `retain-pair full window` | Input one reference count per pool. Returns a success bit and the resulting counts after both retains or compensation. |
 | `lease` | One page with `alloc`, `retain`, `release` and the restore operations. Replies show free count, references, generation, busy, pending and cancelled. |
 | `commit old pending accepted`, `prefix window` | Commit clamps acceptance. Prefix takes `query tokens…`, `cached tokens…`, `resident logicalPages…` in order. |
 | `decision now author qualified revoked subject` | `permit reviewer expiry authenticated subject` followed by `gate status expiry authenticated subject` per report. `faster candidate incumbent` checks positive medians in the same units. |

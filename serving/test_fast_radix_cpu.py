@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only equivalence tests for cursor-resumed RadixAttention commits and SWA advance.
 
 Builds the live x86-64 serving assembly (scheduler.asm, radix_tree.asm, paged_kv.asm)
@@ -16,11 +19,10 @@ Verifies:
      resuming safely via epoch invalidation.
 """
 
-import shutil
 import subprocess
+import tempfile
+import unittest
 from pathlib import Path
-
-import pytest
 
 SERVING_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SERVING_DIR.parent
@@ -643,6 +645,9 @@ run_direct_radix_resume_equivalence(void)
 int
 main(int argc, char **argv)
 {
+    extern uint32_t sched_fast_radix, old_sched_fast_radix;
+    old_sched_fast_radix = 0;
+    sched_fast_radix = 1;
     const char *mode = (argc > 1) ? argv[1] : "fuzz";
     if (strcmp(mode, "direct") == 0) {
         run_direct_radix_resume_equivalence();
@@ -675,12 +680,6 @@ main(int argc, char **argv)
 )
 
 
-def _require_tools():
-    for tool in ("nasm", "gcc", "objcopy", "nm"):
-        if shutil.which(tool) is None:
-            pytest.skip(f"requires {tool}")
-
-
 def _assemble(src: Path, dst: Path, extra_flags: list[str]) -> None:
     subprocess.run(
         ["nasm", *NASM_BASE_FLAGS, *extra_flags, str(src), "-o", str(dst)],
@@ -689,16 +688,8 @@ def _assemble(src: Path, dst: Path, extra_flags: list[str]) -> None:
 
 
 def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str]) -> Path:
-    _require_tools()
-    # Baseline scheduler source: replace cursor helpers with original direct calls.
-    sched_src = (SERVING_DIR / "scheduler.asm").read_text()
-    baseline_sched_src = sched_src.replace("call    sched_radix_append", "call    radix_insert").replace(
-        "call    sched_swa_advance", "call    kv_hybrid_evict_swa_window"
-    )
-    assert baseline_sched_src != sched_src, "expected sched_radix_append / sched_swa_advance calls"
-    baseline_sched = tmp_path / "scheduler_baseline.asm"
-    baseline_sched.write_text(baseline_sched_src)
-
+    # Both paths must run the same trim policy. Select the cursor via
+    # the production switch in one of two independent object sets.
     opt_objs = []
     ref_objs = []
     for name in ("paged_kv", "radix_tree", "scheduler"):
@@ -706,12 +697,9 @@ def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str]) -> Path:
         _assemble(SERVING_DIR / f"{name}.asm", opt_o, extra_nasm_flags)
         opt_objs.append(opt_o)
 
-        ref_raw = tmp_path / f"{name}.ref_raw.o"
-        ref_src = baseline_sched if name == "scheduler" else (SERVING_DIR / f"{name}.asm")
-        _assemble(ref_src, ref_raw, extra_nasm_flags)
         ref_o = tmp_path / f"{name}.ref.o"
         subprocess.run(
-            ["objcopy", "--prefix-symbols=old_", str(ref_raw), str(ref_o)],
+            ["objcopy", "--prefix-symbols=old_", str(opt_o), str(ref_o)],
             check=True,
         )
         ref_objs.append(ref_o)
@@ -739,9 +727,7 @@ def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str]) -> Path:
     return exe
 
 
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-def test_serving_zero_libc_and_phase1(tmp_path: Path, extra_flags: list[str]) -> None:
-    _require_tools()
+def _check_phase1(tmp_path: Path, extra_flags: list[str]) -> None:
     objs = {}
     for name in ("http_epoll", "paged_kv", "radix_tree", "scheduler"):
         obj = tmp_path / f"{name}.o"
@@ -775,25 +761,24 @@ def test_serving_zero_libc_and_phase1(tmp_path: Path, extra_flags: list[str]) ->
     assert res.returncode == 0
 
 
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-def test_radix_insert_resume_direct_equivalence(tmp_path: Path, extra_flags: list[str]) -> None:
-    exe = _build_diff_binary(tmp_path, extra_flags)
-    res = subprocess.run([str(exe), "direct"], capture_output=True, text=True, check=True)
-    assert "PASS direct_radix_resume" in res.stdout
+class FastRadix(unittest.TestCase):
+    def exercise(self, flags):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            _check_phase1(folder, flags)
+            exe = _build_diff_binary(folder, flags)
+            for mode in (["direct"], ["targeted"], *[["fuzz", str(seed)] for seed in (1, 345, 773, 8496)]):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([exe, *mode], text=True, stdout=subprocess.PIPE, check=True)
+                    self.assertIn("PASS " + mode[0], result.stdout)
+                    print(result.stdout.strip())
+
+    def test_default(self):
+        self.exercise([])
+
+    def test_tp4(self):
+        self.exercise(["-DMS_SPX_TP4"])
 
 
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-def test_scheduler_cursor_fork_evict_recycle(tmp_path: Path, extra_flags: list[str]) -> None:
-    exe = _build_diff_binary(tmp_path, extra_flags)
-    res = subprocess.run([str(exe), "targeted"], capture_output=True, text=True, check=True)
-    assert "PASS targeted" in res.stdout
-
-
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-@pytest.mark.parametrize("seed", [1, 345, 773, 8496])
-def test_scheduler_differential_equivalence(
-    tmp_path: Path, extra_flags: list[str], seed: int
-) -> None:
-    exe = _build_diff_binary(tmp_path, extra_flags)
-    res = subprocess.run([str(exe), "fuzz", str(seed)], capture_output=True, text=True, check=True)
-    assert "PASS fuzz" in res.stdout
+if __name__ == "__main__":
+    unittest.main()

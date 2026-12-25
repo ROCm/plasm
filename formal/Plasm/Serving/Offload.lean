@@ -129,4 +129,20 @@ theorem never_reissued (s : State) (events : List Event) (slot id : Nat)
     simp only at future
     omega
 
+/-- Between sessions the sole owner must have dropped all handles, including
+    completed handles kept for retry. The backend must have no live tickets.
+    Slot zero retiring triggers a scan of the entire table, even the last slot. -/
+def renew (held copies : Nat) (slots : List State) : Option (List State) :=
+  if held = 0 ∧ copies = 0 ∧ slots.head?.map State.generation = some 32767 ∧
+      slots.all (fun s => !s.busy) then
+    some (List.replicate slots.length {})
+  else none
+
+theorem renewal_iff (held copies : Nat) (slots next : List State) :
+    renew held copies slots = some next ↔
+    held = 0 ∧ copies = 0 ∧ slots.head?.map State.generation = some 32767 ∧
+    (∀ s ∈ slots, s.busy = false) ∧ next = List.replicate slots.length {} := by
+  simp only [renew, List.all_eq_true, Bool.not_eq_true']
+  split <;> simp only [Option.some.injEq, reduceCtorEq] <;> grind
+
 end Plasm.Offload

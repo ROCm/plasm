@@ -1037,6 +1037,49 @@ radix_insert_resume:
     lea     r14d, [r9 - 1]
     shr     r9, 32
     mov     ebx, r9d
+    ; A fork can reorder the SWA list without evicting the cursor. Trimming
+    ; can also drop pages for which the caller still owns a reference.
+    ; Skip the prefix hash walk only when its refills and SWA touches
+    ; would be no-ops. Check before changing either list or any stamp.
+    mov     ecx, ebx
+    mov     r9d, r14d
+    mov     edx, [r12 + RadixTree.lru_swa_head]
+.check_prefix:
+    dec     ecx
+    mov     eax, r9d
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    cmp     dword [rax + RadixNode.pid_full], RADIX_NULL
+    jne     .check_swa
+    mov     r10, [rsp + 0x00]
+    test    r10, r10
+    jz      .check_swa
+    cmp     dword [r10 + rcx*4], RADIX_NULL
+    jne     .restart
+.check_swa:
+    cmp     dword [rax + RadixNode.pid_swa], RADIX_NULL
+    jne     .check_order
+    test    r8, r8
+    jz      .check_parent
+    cmp     dword [r8 + rcx*4], RADIX_NULL
+    jne     .restart
+    jmp     .check_parent
+.check_order:
+    test    dword [rax + RadixNode.flags], RADIX_NODE_IN_SWA_LRU
+    jz      .check_parent
+    cmp     edx, r9d
+    jne     .restart
+    mov     edx, [rax + RadixNode.lru_swa_next]
+.check_parent:
+    mov     r9d, [rax + RadixNode.parent_idx]
+    test    ecx, ecx
+    jnz     .check_prefix
+    jmp     .resume
+.restart:
+    mov     r14d, RADIX_NULL
+    xor     ebx, ebx
+    jmp     .ins_loop
+.resume:
     mov     rax, r14
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
@@ -1048,9 +1091,6 @@ radix_insert_resume:
     mov     rdi, r12
     mov     esi, r14d
     call    radix_lru_touch
-    mov     rdi, r12
-    mov     esi, r14d
-    call    radix_swa_lru_touch
 
 .ins_loop:
     cmp     ebx, [rsp + 0x18]
@@ -1691,8 +1731,9 @@ radix_evict_lru_ex:
     call    kv_pool_release
 
 .free_node:
-    ; 5. Save parent_idx, reset node, return to node_free_stack
+    ; Preserve the subtree maximum before returning the cleared node to the free stack.
     mov     ecx, [rbp + RadixNode.parent_idx]
+    mov     r8, [rbp + RadixNode.last_access_step]
     call    radix_clear_node
 
     mov     eax, [r12 + RadixTree.node_free_top]
@@ -1714,10 +1755,9 @@ radix_evict_lru_ex:
     ; Internal-node timestamps are lazy. The logical value is the maximum
     ; across the subtree. Preserve that maximum before a child disappears.
     ; LRU order is always explicit and never computed from timestamps.
-    mov     rdx, [rbp + RadixNode.last_access_step]
-    cmp     [rax + RadixNode.last_access_step], rdx
+    cmp     [rax + RadixNode.last_access_step], r8
     jae     .stamp_ok
-    mov     [rax + RadixNode.last_access_step], rdx
+    mov     [rax + RadixNode.last_access_step], r8
 .stamp_ok:
     dec     dword [rax + RadixNode.child_cnt]
     jnz     .evict_loop                     ; parent still has other children

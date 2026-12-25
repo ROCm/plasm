@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU test of KV offload in the DSv4.1 serving core (plasm kv_offload + kv_host_tier, fake copy queue):
  *  A. requests 0..6 run to completion on a small HBM pool (the low marks demote radix pages to the host
  *     while they run); then every cached page goes to the host. Request 7 shares request 2's first 160
@@ -206,7 +207,8 @@ int main(int argc, char **argv) {
           kv_pool_free_count(sv.full_pool), kv_pool_free_count(sv.swa_pool));
     printf("offload: %u tokens, %llu steps, host tier %u full / %u SWA pages, refused %llu\n", total, (unsigned long long)sv.steps,
            ofl.hf.entries, ofl.hs.entries, (unsigned long long)fq.refused);
-    dsv41_serve_offload_fini(&ofl);
+    CHECK(dsv41_serve_offload_fini(&ofl) == 0, "offload shutdown");
+    sv.ofl = NULL;
     printf(fails ? "OFFLOAD_FAIL (%d)\n" : "OFFLOAD_OK\n", fails);
     return fails != 0;
 }

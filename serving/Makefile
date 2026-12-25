@@ -26,7 +26,7 @@ TOOL_LIB  := libplasm_tool_call.so
 SERVE_BIN := plasm_openai_serve
 TOOL_TEST := test_tool_call
 CONN_TEST := test_openai_serve_conn
-TARGET    := test_serving_phase1
+PHASE1    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
 SWA_MATCH_TEST := test_radix_swa_match
@@ -47,7 +47,7 @@ OFFLOAD_TEST_OBJS := $(HOST_TIER_TEST_OBJS) kv_offload_w128.o
 
 .PHONY: all objs test test-sanitize verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+all: $(LIB_OBJS) $(PHASE1) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
      $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
      $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) $(TOOL_TEST) $(CONN_TEST)
 
@@ -99,7 +99,7 @@ $(TOOL_TEST): test_tool_call.c $(TOOL_OBJS)
 $(CONN_TEST): test_openai_serve_conn.c plasm_openai_serve.c $(TOOL_OBJS)
 	$(CC) $(CFLAGS) $< $(TOOL_OBJS) -o $@
 
-$(TARGET): test_serving_phase1.c $(TEST_OBJS)
+$(PHASE1): test_serving_phase1.c $(TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(TEST_OBJS) -o $@
 
 $(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
@@ -138,10 +138,10 @@ scheduler_pressure_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
 $(SWA_PRESSURE_TEST): test_scheduler_swa_pressure.c paged_kv_w128.o radix_tree_w128.o scheduler_pressure_w128.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+test: $(PHASE1) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
       $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
       $(TOOL_TEST) $(CONN_TEST) $(TOOL_LIB) $(SERVE_BIN)
-	./$(TARGET)
+	./$(PHASE1)
 	./$(HOST_TIER_TEST)
 	./$(OFFLOAD_TEST)
 	./$(EVICT_TEST)
@@ -155,6 +155,7 @@ test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(
 	./$(TOOL_TEST)
 	./$(CONN_TEST)
 	$(PYTHON) -I gen_qwen4_ucls.py --check
+	$(PYTHON) -I -B test_fast_radix_cpu.py
 	$(PYTHON) -I test_tool_call_cpu.py
 	$(MAKE) --no-print-directory test-sanitize
 
@@ -227,7 +228,7 @@ verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 	@echo "LIBC_SUBSET_OK: $(TOOL_OBJS) plasm_openai_serve.o (network IO via http_epoll.o)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) \
+	rm -f $(LIB_OBJS) $(PHASE1) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) \
 		$(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(HOST_TIER_TEST_OBJS) \
 		$(OFFLOAD_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o \
 		$(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST) $(CONN_TEST)

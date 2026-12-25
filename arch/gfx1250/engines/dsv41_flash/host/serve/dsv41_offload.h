@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 serving core <-> plasm KV offload (serving/kv_offload.asm + kv_host_tier.asm).
  *
  * Demote: before each scheduler batch, when a pool's free pages drop below its low mark, radix LRU pages
@@ -104,6 +105,7 @@ typedef struct Dsv41ServeOffload {
     uint32_t    low_full, low_swa;              /* demote when free pages drop below these */
     uint32_t  (*kick)(void *ctx);               /* flush pending copies and ring the doorbells */
     void       *kick_ctx;
+    int       (*drain)(void *ctx);              /* optional bounded flush and sync at shutdown, using kick_ctx */
     /* optional admission check before restore_begin (dsv41_restore_fit): 1 room now, 0 retry after
      * prior copies drain, -1 never fits (recompute) */
     int       (*fit)(void *ctx, uint32_t full_pages, uint32_t swa_pages);
@@ -122,5 +124,7 @@ int dsv41_serve_offload_init(struct Dsv41Serve *s, Dsv41ServeOffload *o, uint32_
                              uint32_t host_swa_pages, void *arena_full, void *arena_swa, uint64_t full_page_bytes,
                              uint64_t swa_page_bytes, void *copy_ctx, OflCopySubmit submit, OflCopyDone done,
                              uint32_t (*kick)(void *), void *kick_ctx, uint64_t max_inflight, const char **why);
-void dsv41_serve_offload_fini(Dsv41ServeOffload *o);
+/* Stop admissions and ticks first. On -1 retain owner, queues and arenas and retry
+ * only shutdown. A successful return releases the owner and invalidates s->ofl. */
+int dsv41_serve_offload_fini(Dsv41ServeOffload *o);
 #endif

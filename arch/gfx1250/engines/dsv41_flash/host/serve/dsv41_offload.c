@@ -84,7 +84,33 @@ static void def_free(OflDeferred *d) {
     memset(d, 0, sizeof *d);
 }
 
-void dsv41_serve_offload_fini(Dsv41ServeOffload *o) {
+int dsv41_serve_offload_fini(Dsv41ServeOffload *o) {
+    OflEngine *e = &o->eng;
+    /* kick is installed only after successful initialization. A partial init
+     * has no operations or borrowers and may have no restore table. */
+    if (o->kick) {
+        for (uint32_t i = 0; i < OFL_MAX_DEFER; ++i) {
+            OflDeferred *d = &o->def[i];
+            if (d->used && d->rid >= 0) kv_offload_restore_cancel(e, (uint32_t)d->rid);
+        }
+        /* Tickets also cover demotions. Even a successful backend drain
+         * needs a poll to retire the records and release the references. */
+        if (e->ops_count) {
+            if (o->drain) {
+                if (o->drain(o->kick_ctx) < 0) return -1;
+            } else {
+                o->kick(o->kick_ctx);
+            }
+            kv_offload_poll(e);
+            if (e->ops_count) return -1;
+        }
+        for (uint32_t i = 0; i < OFL_MAX_DEFER; ++i) {
+            OflDeferred *d = &o->def[i];
+            if (d->used && d->rid >= 0 && kv_offload_restore_state(e, (uint32_t)d->rid)) return -1;
+        }
+        for (uint32_t i = 0; i < e->rs_cap; ++i)
+            if (e->restores[i].state) return -1;
+    }
     for (uint32_t i = 0; i < OFL_MAX_DEFER; ++i)
         if (o->def[i].used) {
             if (o->def[i].rid == OFL_RID_WAIT) kv_offload_plan_release(&o->def[i].req, &o->def[i].plan);   /* pins held */
@@ -93,6 +119,7 @@ void dsv41_serve_offload_fini(Dsv41ServeOffload *o) {
     for (int i = 0; i < 4; ++i) free(o->mem[i]);
     free(o->eng.ops); free(o->eng.recs); free(o->eng.restores);
     memset(o, 0, sizeof *o);
+    return 0;
 }
 
 /* start the planned restore of d: 1 begun (rid >= 0), 0 wait for ring room (pins kept), -1 abandoned

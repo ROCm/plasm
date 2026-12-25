@@ -269,8 +269,20 @@ _start:
     lea rax,[packet+64]
     mov [va_sig],rax
     mov qword [rax],1
-    lea rax,[packet+128]
+    ; Publish the fence and doorbell into separate words of a shared file.
+    ; The parent can inspect both even after exit_group.
+    xor edi,edi
+    mov esi,4096
+    mov edx,3
+    mov r10d,1
+    xor r8d,r8d
+    xor r9d,r9d
+    mov eax,9
+    syscall
+    test rax,rax
+    js .bad
     mov [va_ptrs],rax
+    add rax,128
     mov [doorbell_ptr],rax
     lea rdi,[packet]
     xor esi,esi
@@ -395,6 +407,86 @@ _start:
     xor edi,edi
     mov eax,60
     syscall
+.bad:
+    ud2
+%endif
+
+%ifdef PROBE_HIT
+section .bss
+alignb 4096
+image: resb 4096
+output: resd KFD_RING_DWORDS
+
+section .text
+global _start
+_start:
+    mov dword [image],1025
+    lea rdi,[image]
+    lea rsi,[output]
+    mov edx,1024
+    mov ecx,1024
+    xor r8d,r8d
+    call probe_packet
+    test eax,eax
+    jle .bad
+    xor edx,edx
+    call .protect
+    xor r8d,r8d
+    call .dispatch
+    test rax,rax
+    jnz .bad
+    ; Even on an exact program hit the requested LDS must be bounded.
+    mov r8d,PROBE_HIT+1
+    call .dispatch
+    cmp rax,-1
+    jne .bad
+    mov dword [batch_err],0
+    mov edx,3
+    call .protect
+    mov r12,[wptr_val]
+    mov r8d,1                  ; new dynamic LDS still uses the larger static amount
+    call .dispatch
+    test rax,rax
+    jnz .bad
+    mov rdx,[wptr_val]
+    sub rdx,r12
+    cmp rdx,64
+    ja .bad
+    shl edx,2
+    lea rsi,[output]
+    lea rsi,[rsi+r12*4]
+    mov edi,1
+    mov eax,1
+    syscall
+    ; A reset must also invalidate the cached static size.
+%ifdef PROBE_PGM
+    call kfd_pgm_cache_reset
+%else
+    mov qword [last_desc_va],0
+%endif
+    mov dword [image],PROBE_HIT+1
+    mov r8d,1
+    call .dispatch
+    cmp rax,-1
+    jne .bad
+    xor edi,edi
+    mov eax,60
+    syscall
+.protect:
+    lea rdi,[image]
+    mov esi,4096
+    mov eax,10
+    syscall
+    test rax,rax
+    jnz .bad
+    ret
+.dispatch:
+    lea rdi,[image]
+    xor esi,esi
+    mov edx,1024
+    mov ecx,1024
+    xor r9d,r9d
+    jmp kfd_enqueue
 .bad:
     ud2
 %endif

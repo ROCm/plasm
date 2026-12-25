@@ -1404,8 +1404,12 @@ enqueue:
     jnz .bad_dispatch
     cmp r9d,65536
     ja .bad_dispatch
+    ; The per-device register cache requires an immutable host descriptor.
+    cmp rsi,[rbp+GpuCtx.last_desc]
+    je .fixed_ok
     cmp dword [rsi],65536
     ja .bad_dispatch
+.fixed_ok:
     test ecx,ecx
     jz .bad_dispatch
     mov eax,ecx

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx950/engines/qwen4/kernels/Makefile.gdn - gdn group kernels (gfx950)
 # make -f Makefile.gdn [verify OBJDUMP=<llvm-objdump>]
 ROOT := ../../../../..
@@ -21,7 +24,7 @@ $(BUILD)/k_%.bin: k_%.asm $(GDN_INC)
 verify: $(GDN_BINS)
 	@for k in $(GDN_KERNELS); do \
 		printf "%-22s %6d B  " $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 
 clean:

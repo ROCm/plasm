@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -25,7 +28,7 @@ $(BUILD)/test_kernels: $(BUILD)/test_kernels.o $(BUILD)/kfd.o
 
 verify: $(KERNEL_BINS) $(BUILD)/test_kernels
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 	! readelf -lW $(BUILD)/test_kernels | grep -q INTERP
 	readelf -lW $(BUILD)/test_kernels | grep GNU_STACK

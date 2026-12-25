@@ -52,11 +52,13 @@ default rel
 %define AMDFW_ID_GC_PFP     9
 %define REG_RLC_CNTL        0x4C00
 
+%define BM_REG_TLB_ACK      0x1659
 %define BM_REG_TLB_REQ      0x1647          ; GCVM_INVALIDATE_ENG0_REQ (checked against amd_m2.inc below)
 
 %define BM_EV_EMIT          1               ; arg = byte for the console
 %define BM_EV_DELAY         2               ; arg = milliseconds: the GPU gets time to run
 %define BM_EV_HDP           3               ; host data path flush
+%define BM_EV_ACK_READ      5               ; arg = semaphore value before the ACK read
 %define BM_EV_TLB           4               ; VMID 0 TLB invalidate request
 
 %macro say 1
@@ -243,6 +245,12 @@ amd_rreg32_ip:
     and edx,0xFFFF
     or edx,esi
     lea r10,[bm_gc_regs]
+    cmp edx,BM_REG_TLB_ACK
+    jne .read
+    mov edi,BM_EV_ACK_READ
+    mov esi,[r10+0x1635*4]
+    call bm_event
+.read:
     mov eax,[r10+rdx*4]
 .done:
     ret
@@ -269,6 +277,9 @@ amd_fw_blob_ptr:                            ; no firmware bundle here: the calle
 %include "drivers/amd_gfx12/amd_m2.inc"
 %include "drivers/amd_gfx12/amd_hotswap.inc"
 
+%if BM_REG_TLB_ACK != REG_GCVM_INV_ENG0_ACK || REG_GCVM_INV_ENG0_SEM != 0x1635
+%error "check simulated ACK and semaphore offsets"
+%endif
 %if BM_REG_TLB_REQ != REG_GCVM_INV_ENG0_REQ
 %error "hotswap_host.asm: BM_REG_TLB_REQ is not the TLB invalidate request register of amd_m2.inc"
 %endif

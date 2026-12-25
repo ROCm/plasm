@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx950/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -42,7 +45,7 @@ $(BUILD)/kimi_k3_gfx950: $(BUILD)/kimi_k3_host.o $(BUILD)/kfd.o
 
 verify: $(KERNEL_BINS) $(BUILD)/kimi_k3_gfx950
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 	python3 $(ROOT)/toolchain/verify/cdna4_verify.py
 	! readelf -lW $(BUILD)/kimi_k3_gfx950 | grep -q INTERP

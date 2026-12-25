@@ -97,6 +97,7 @@ sysfs_buf:      resb 2048
 render_path:    resb 32
 ioc_buf:        resb 128
 hex_buf:        resb 32
+last_fixed_lds: resd 1          ; validated static bytes for last_desc_va
 
 section .text
 global kfd_init
@@ -834,6 +835,7 @@ kfd_enqueue:
     push rbx
     push rbp
     push r12
+    sub rsp,16
 
     ; Direct PM4 accepts only complete Wave32 groups. Validate before
     ; padding, profiler writes or changes to the register cache.
@@ -844,8 +846,19 @@ kfd_enqueue:
     jnz .invalid
     test edx,edx
     jz .invalid
-    cmp dword [rdi],327680
+    ; A descriptor is immutable while its program key is cached. Preserve
+    ; validated static LDS across a ring reclaim that resets the SH cache.
+    test rdi,rdi
+    jz .invalid
+    mov eax,[last_fixed_lds]
+    cmp rdi,[last_desc_va]
+    je .fixed_ready
+    mov eax,[rdi]
+.check_fixed:
+    cmp eax,327680
     ja .invalid
+.fixed_ready:
+    mov [rsp],eax
     cmp r8d,327680
     ja .invalid
     mov eax,edx
@@ -900,6 +913,8 @@ kfd_enqueue:
     cmp r8d,[last_lds_bytes]
     je .same_pgm
 .emit_pgm:
+    mov eax,[rsp]
+    mov [last_fixed_lds],eax
     mov [last_desc_va],rdi
     mov [last_lds_bytes],r8d
 
@@ -915,7 +930,7 @@ kfd_enqueue:
     add ebp,4
 
     ; rsrc2_lds = ([rdi+0x34] & ~(0x1FF << 15)) | (((max(r8d, [rdi+0x00]) + 1023) >> 10) << 15)
-    mov eax,[rdi + 0x00]        ; static group_segment_fixed_size
+    mov eax,[rsp]               ; validated static group_segment_fixed_size
     cmp r8d,eax
     cmova eax,r8d
     add eax,1023
@@ -986,6 +1001,7 @@ kfd_enqueue:
     mov dword [batch_err],1
     mov rax,-1
 .out:
+    add rsp,16
     pop r12
     pop rbp
     pop rbx

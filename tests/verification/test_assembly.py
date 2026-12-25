@@ -300,13 +300,14 @@ map_error: resd 1
                 *(["PROBE_STALL"] if stall else []),
                 *([f"PROBE_{mode}"] if mode else []),
                 *(["PROBE_SYNC"] if mode == "READ_AHEAD" else []),
+                *(["PROBE_IB"] if mode == "CARRY" else []),
             ],
         )
         exe = self.link_probe(obj)
         try:
-            raw = subprocess.check_output([exe], timeout=5)
+            raw = subprocess.check_output([exe], timeout=5, cwd=self.folder)
         except subprocess.CalledProcessError as exc:
-            if mode == "FATAL" and exc.returncode == 5:
+            if mode in ("FATAL", "ABORT") and exc.returncode == 5:
                 return None
             field = {1: "producer", 2: "packet", 3: "published position", 4: "doorbell", 6: "spin bound"}
             if not stall or exc.returncode not in field:
@@ -314,7 +315,7 @@ map_error: resd 1
             self.fail(f"{target} AQL pause hook, unexpected {field[exc.returncode]}")
         except subprocess.TimeoutExpired:
             self.fail(f"{target} AQL enqueue timed out at read index {read}, cached {cached}")
-        if mode == "SIGNAL":
+        if mode == "SIGNAL" or (mode and mode.startswith("FINI=")):
             return raw
         return raw[:64], AqlState(*struct.unpack("<6QIi", raw[64:]))
 
@@ -368,11 +369,31 @@ map_error: resd 1
     def test_multi_aql_refusal(self):
         args = ("gfx1250", 256, 256, 0, 0)
         self.aql_packet(*args, 17, mode="SIGNAL")
-        for mode, read in [("SYNC", 4097), ("WRAP", 17), ("IB", 17), ("READ_AHEAD", 16)]:
+        self.assertIsNone(self.aql_packet(*args, 17, mode="ABORT"))
+        # An impossible cached position must fail before a plausible refresh
+        # can conceal it. A read-ahead on the first refresh must not kick.
+        for read, cached in [(17, 4097), (4097, 0)]:
+            packet, state = self.aql_packet(*args, read, cached=cached, stall=True)
+            self.assertEqual((state.written, state.fatal, state.sync, state.waits), (4096, 1, -1, 0))
+            self.assertEqual((state.published, state.bell), (4095, 4094))
+            self.assertEqual(packet, b"\xcc" * 64)
+        for mode, read in [("SYNC", 4097), ("WRAP", 17), ("IB", 17), ("CARRY", 17), ("READ_AHEAD", 16)]:
             with self.subTest(mode=mode):
                 packet, state = self.aql_packet(*args, read, mode=mode, stall=True)
                 self.assertEqual((state.written, state.fatal, state.sync), (4096, 1, -1))
                 self.assertEqual(packet, b"\xcc" * 64)
+
+    def test_wave64_profile(self):
+        profile = self.folder / "plasm_prof.bin"
+        for gpu in ("gfx950", "gfx942", "gfx90a"):
+            with self.subTest(gpu=gpu):
+                for failed in (0, 1):
+                    profile.unlink(missing_ok=True)
+                    self.aql_packet(gpu, 256, 256, 0, 0, 65, mode=f"FINI={failed}")
+                    if failed:
+                        self.assertFalse(profile.exists())
+                    else:
+                        self.assertEqual(profile.read_bytes()[:4], b"PRF1")
 
     def test_wave64_refusal(self):
         for gpu, limit in [("gfx950", 160 * 1024), ("gfx942", 65536), ("gfx90a", 65536)]:
@@ -460,14 +481,68 @@ map_error: resd 1
             output = subprocess.check_output([self.link_probe(obj)], timeout=5, stderr=subprocess.STDOUT)
             self.assertIn(b"0000000000000001", output)
 
+    def test_c_callers(self):
+        # No kernel runs. Exercise the compiled callers with fake queue
+        # entry points and inert code buffers, including the two-stage draft.
+        exe = self.folder / "caller"
+        flags = ["cc", "-O0", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+        for gpu in ("gfx1030", "gfx1201"):
+            src = ROOT / f"arch/{gpu}/engines/qwen4-dflash2/cpu_drafter"
+            for name in ("df_cpu_bridge.c", "dflash2_cpu.h"):
+                (self.folder / name).write_bytes((src / name).read_bytes())
+            (self.folder / "df_lmhead_kbin.h").write_text(
+                "static const unsigned char k_df_lmhead_q4_0_b7_topk16_r128_bin[1], k_df_topk16_s2_r128_bin[1];\n"
+            )
+            subprocess.run(
+                [*flags, "-mavx512f", "-I", self.folder, ROOT / "tests/verification/drafter.c", "-lm", "-o", exe],
+                check=True,
+                timeout=30,
+            )
+            subprocess.run([exe], check=True, timeout=5)
+        src = ROOT / "arch/gfx1250/engines/muse_spark/serving"
+        (self.folder / "build").mkdir()
+        (self.folder / "build/k_cb_moe_bucket_m32.bin").write_bytes(bytes(256))
+        subprocess.run([*flags, "-I", src, ROOT / "tests/verification/tp4.c", "-lm", "-o", exe], check=True, timeout=30)
+        run = subprocess.run([exe], cwd=self.folder, check=True, timeout=5, capture_output=True)
+        self.assertEqual(run.stderr, b"FAIL k_cb_moe_bucket_m32.bin sync\n")
+        self.assertFalse(run.stdout)
+
+    def test_p1_refusal(self):
+        (self.folder / "build").mkdir()
+        for name in ("k_smoke", "k_add1"):
+            (self.folder / f"build/{name}.bin").write_bytes(bytes(256))
+        for gpu in ("gfx1100", "gfx1151"):
+            runtime = Path(f"arch/{gpu}/runtime")
+            objs = [
+                assemble(self.folder, src, includes=[runtime])
+                for src in [
+                    runtime / "kfd.asm",
+                    Path(f"arch/{gpu}/tests/p1/p1_smoke.asm"),
+                    Path("tests/verification/p1.asm"),
+                ]
+            ]
+            exe = self.link_probe(
+                *objs, *[f"--wrap=kfd_{name}" for name in ("init", "queue_create", "emit_raw", "kick")]
+            )
+            run = subprocess.run([exe], capture_output=True, timeout=5, check=False)
+            self.assertEqual(run.returncode, 19, gpu)
+
     def test_engine_calls(self):
         # Guard the direct entry points, including otherwise dormant assembly
         # configurations. This local check does not follow indirect calls.
         checked = 0
+        sites = []
+        for gpu in ("gfx1100", "gfx1151"):
+            tree = ROOT / "arch" / gpu
+            for source in (tree / "engines").rglob("*.c"):
+                self.assertNotRegex(source.read_text(), r"\bvoid\s+kfd_enqueue\s*\(", source)
+            for name in ("pf_gpu_test.asm", "kfd_c.asm"):
+                source = tree / "tests/qwen4ctx" / name
+                self.assertNotRegex(source.read_text(), r"\bcall\s+kfd_enqueue\b", source)
         for runtime in sorted((ROOT / "arch").glob("gfx*/runtime")):
             arch = runtime.parent
             for root in ["engines", "bench"]:
-                for path in (arch / root).rglob("*"):
+                for path in sorted((arch / root).rglob("*")):
                     if path.suffix not in (".asm", ".inc"):
                         continue
                     text = path.read_text()
@@ -486,7 +561,7 @@ map_error: resd 1
                         if op.endswith("sv_run_fsm_argmax") and path.name != "ergo_serve.asm":
                             continue
                         checked += 1
-                        after = code[index + 1 : index + 8]
+                        after = code[index + 1 : index + 16]
                         if after[0] == "%ifdef SYNC_RC_FAULT":
                             after = after[5:]
                         if path.name.startswith("glm53_main") and after[0].startswith("pop"):
@@ -496,9 +571,23 @@ map_error: resd 1
                         if path.name == "dspark_runner.asm" and after[0].startswith("add "):
                             self.assertEqual(after[:2], ["add     rsp, 8", "ret"])
                             continue
-                        self.assertRegex(after[0], r"^(?:test|cmp|or) +[re]ax", f"{path}:{index + 1}")
-                        self.assertRegex(after[1], r"^j(?:s|ns|nz|ne|z|e|l|ge) +", f"{path}:{index + 1}")
+                        where = f"{path}:{index + 1}"
+                        self.assertRegex(after[0], r"^test +([re]ax), *\1$", where)
+                        branch, dest = after[1].split()
+                        if dest == ".sync_ok" and path.name == "muse_serve_816b.asm":
+                            self.assertEqual(branch, "jns", where)
+                            self.assertIn("mov     eax, SYS_exit", after[2:])
+                        else:
+                            self.assertIn(branch, ("js", "jnz"), where)
+                        following = next(line for line in after[2:] if line)
+                        self.assertFalse(following.startswith(dest + ":"), where)
+                        sites.append((path.relative_to(ROOT), op.split()[1], branch, dest))
         self.assertGreater(checked, 150)
+        # Review a changed branch target or polarity at its own source site.
+        # The list follows source order inside each file and omits line numbers.
+        snapshot = Path(__file__).with_name("engine_branches.txt")
+        actual = "".join(fields(*site) + "\n" for site in sites)
+        self.assertEqual(snapshot.read_text(), actual)
 
     def test_pm4_engine(self):
         for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201"):
@@ -506,8 +595,27 @@ map_error: resd 1
                 with self.subTest(gpu=gpu, grid=grid):
                     flags = ["KFD_RING_SIZE=4096", "PROBE_REFUSAL", f"PROBE_ENGINE={grid}"]
                     obj = assemble(self.folder, PM4, includes=[f"arch/{gpu}/runtime"], defines=flags)
-                    result = subprocess.run([self.link_probe(obj)], timeout=5, check=False)
-                    self.assertEqual(result.returncode, expected)
+                    with tempfile.TemporaryFile() as shared:
+                        shared.truncate(4096)
+                        result = subprocess.run([self.link_probe(obj)], stdin=shared, timeout=5, check=False)
+                        self.assertEqual(result.returncode, expected)
+                        shared.seek(0)
+                        fence_end = 10 if expected else 0
+                        self.assertEqual(struct.unpack("<Q120xQ", shared.read(136)), (fence_end, fence_end))
+
+    def test_pm4_cache(self):
+        for target in kbundle.TARGETS.values():
+            if kbundle.PM4 not in target.queue_kinds():
+                continue
+            with self.subTest(gpu=target.name):
+                flags = ["KFD_RING_SIZE=4096", f"PROBE_HIT={target.lds_max}"]
+                if target.name == "gfx1201":
+                    flags.append("PROBE_PGM")
+                obj = assemble(self.folder, PM4, includes=[f"arch/{target.name}/runtime"], defines=flags)
+                raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
+                words = struct.unpack(f"<{len(raw) // 4}I", raw)
+                [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
+                self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 0, 1025))
 
     def test_pm4_refusal(self):
         for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201", "gfx1250"):
@@ -524,7 +632,17 @@ map_error: resd 1
         obj = assemble(self.folder, Path("tests/verification/pm4_mgpu.asm"), includes=[runtime])
         exe = self.link_probe(obj, core)
         cases = []
-        for grid, block in [(0, 256), (257, 256), (256, 0), (64, 16), (96, 48), (2048, 2048), (32, 32), (18432, 1024)]:
+        for grid, block in [
+            (0, 256),
+            (257, 256),
+            (256, 0),
+            (64, 16),
+            (96, 48),
+            (2048, 2048),
+            (1056, 1056),
+            (32, 32),
+            (18432, 1024),
+        ]:
             for fixed, dynamic in [
                 (0, 0),
                 (512, 513),
@@ -583,6 +701,7 @@ map_error: resd 1
                 (512, 0),
                 (64, 16),
                 (2048, 2048),
+                (1056, 1056),
                 (4294967295, 32),
             ]:
                 obj = assemble(
