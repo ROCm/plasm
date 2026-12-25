@@ -84,6 +84,7 @@ default rel
 %define AQL_HDR_INVALID         0x0001
 %define AQL_HDR_DISP_AGENT      0x0B02                  ; type=2 | bar=1 | acq=AGENT(1) | rel=AGENT(1)
 %define AQL_HDR_DISP_SYS        0x1502                  ; type=2 | bar=1 | acq=SYSTEM(2) | rel=SYSTEM(2)
+%define AQL_HDR_DISP_LAMPORT    0x0A02                  ; type=2 | bar=0 | acq=AGENT(1) | rel=AGENT(1)
 %define AQL_HDR_DISP_NOBAR      0x0802                  ; type=2 | bar=0 | acq=NONE(0) | rel=AGENT(1)
 %define AQL_HDR_DISP_AGENT_NOREL 0x0302                 ; type=2 | bar=1 | acq=AGENT(1) | rel=NONE(0)
 %define AQL_HDR_DISP_NOBAR_NOREL 0x0002                 ; type=2 | bar=0 | acq=NONE(0) | rel=NONE(0)
@@ -274,6 +275,7 @@ global kfd_mgpu_alloc_vram_p2p
 global kfd_mgpu_alloc_shared
 global kfd_mgpu_enqueue
 global kfd_mgpu_enqueue_sys
+global kfd_mgpu_enqueue_lamport
 global kfd_mgpu_enqueue_nobar
 global kfd_mgpu_enqueue_norel
 global kfd_mgpu_enqueue_nobar_norel
@@ -1470,6 +1472,13 @@ kfd_mgpu_enqueue_sys:
     push rbx
     push rbp
     mov r11d,AQL_HDR_DISP_SYS
+    jmp kfd_mgpu_enqueue.enq_common
+
+; Clear only bit 8. Keep AGENT acquire for unrelated stream and coefficient data.
+kfd_mgpu_enqueue_lamport:
+    push rbx
+    push rbp
+    mov r11d,AQL_HDR_DISP_LAMPORT
     jmp kfd_mgpu_enqueue.enq_common
 
 kfd_mgpu_enqueue_nobar:

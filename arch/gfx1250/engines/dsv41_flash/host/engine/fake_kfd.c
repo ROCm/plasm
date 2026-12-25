@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Host-memory stand-in for kfd_mgpu (CPU tests of the engine only): allocations come from the heap,
  * enqueues are recorded. Nothing runs.
  */
@@ -46,6 +47,9 @@ void kfd_mgpu_enqueue(int gpu, void *desc, void *karg, uint32_t grid_x, uint32_t
 }
 void kfd_mgpu_enqueue_nobar(int gpu, void *desc, void *karg, uint32_t grid_x, uint32_t block_x, uint32_t lds) {
     log_enq((FakeEnq){gpu, desc, karg, grid_x, block_x, lds, 2});
+}
+void kfd_mgpu_enqueue_lamport(int gpu, void *desc, void *karg, uint32_t grid_x, uint32_t block_x, uint32_t lds) {
+    log_enq((FakeEnq){gpu, desc, karg, grid_x, block_x, lds, 3});
 }
 void kfd_mgpu_enqueue_sys(int gpu, void *desc, void *karg, uint32_t grid_x, uint32_t block_x, uint32_t lds) {
     log_enq((FakeEnq){gpu, desc, karg, grid_x, block_x, lds, 1});
