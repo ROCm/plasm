@@ -2444,7 +2444,10 @@ kfd_fini:
                     (self.folder / "kfd.asm").write_text(source)
                     flags.append("PROBE_INIT")
                 obj = assemble(self.folder, PM4, includes=[runtime], defines=flags)
-                raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
+                result = subprocess.run([self.link_probe(obj)], stdout=subprocess.PIPE, timeout=5, check=False)
+                self.assertNotEqual(result.returncode, 2, f"{target.name}: cache hit accepted {limit + 1} LDS bytes")
+                self.assertEqual(result.returncode, 0, target.name)
+                raw = result.stdout
                 words = struct.unpack(f"<{len(raw) // 4}I", raw)
                 [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
                 self.assertEqual(r2, kbundle.fold_lds(target, kbundle.PM4, 0, fixed))

@@ -530,6 +530,15 @@ _start:
     test eax,eax
     jle .bad
     mov r13,rax                 ; first packet contains the program on a zero-only target
+    ; Test the bound with a readable descriptor first. An unchecked
+    ; dispatch could otherwise fault on the protected page below.
+    mov r8d,PROBE_HIT+1
+    call .dispatch
+    cmp rax,-1
+    jne .accepted_lds
+    cmp dword [batch_err],1
+    jne .bad
+    mov dword [batch_err],0
     xor edx,edx
     call .protect
     xor r8d,r8d
@@ -656,6 +665,10 @@ _start:
     mov ecx,1024
     xor r9d,r9d
     jmp kfd_enqueue
+.accepted_lds:
+    mov edi,2
+    mov eax,60
+    syscall
 .bad:
     ud2
 %endif
