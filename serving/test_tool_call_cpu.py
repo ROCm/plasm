@@ -468,10 +468,25 @@ def collect_stream(evs):
     return role, reasoning, content, calls, finish, usage, fin
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def wait_for_port(stream, lines):
+    """Read the port after bind and keep draining the child while the test runs."""
+    port = None
+    ready = threading.Event()
+
+    def pump():
+        nonlocal port
+        for raw in stream:
+            line = raw.decode("utf-8", "replace").rstrip()
+            lines.append(line)
+            if port is None and (m := re.search(r"listening on (?:http://)?[0-9.]+:(\d+)", line)):
+                port = int(m.group(1))
+                ready.set()
+        ready.set()
+
+    threading.Thread(target=pump, daemon=True).start()
+    if not ready.wait(20) or not port:
+        raise RuntimeError("server did not start:\n" + "\n".join(lines))
+    return port
 
 
 class Logs:
@@ -501,24 +516,12 @@ class Server:
             env=env,
         )
         self.lines = []
-        self.port = None
-        ready = threading.Event()
-
-        def pump():
-            for raw in self.p.stderr:
-                line = raw.decode("utf-8", "replace").rstrip()
-                self.lines.append(line)
-                m = re.search(r"listening on [0-9.]+:(\d+)", line)
-                if m:
-                    self.port = int(m.group(1))
-                    ready.set()
-            ready.set()
-
-        threading.Thread(target=pump, daemon=True).start()
-        ready.wait(20)
-        if self.port is None:
-            raise RuntimeError("server did not start:\n" + "\n".join(self.lines))
-        self.wait_healthy()
+        try:
+            self.port = wait_for_port(self.p.stderr, self.lines)
+            self.wait_healthy()
+        except BaseException:
+            self.stop()
+            raise
 
     def wait_healthy(self, timeout=20):
         t0 = time.monotonic()
@@ -2816,13 +2819,11 @@ def proxy_tests(ctx):
             )
             assert (r.returncode == 0) == (err_frag is None), (kw, r.stderr)
 
-    def run_proxy(pure):
-        be = MockBackend()
-        port = free_port()
+    def run_proxy(pure, backend_port):
         env = dict(os.environ, PLASM_TOOL_CALL_LIB=str(LIB))
         if pure:
             env["PLASM_TOOL_CALL_PURE"] = "1"
-        p = subprocess.Popen(
+        return subprocess.Popen(
             [
                 sys.executable,
                 "-I",
@@ -2830,28 +2831,25 @@ def proxy_tests(ctx):
                 "--model-dir",
                 model_dir,
                 "--port",
-                str(port),
+                "0",
                 "--backend-port",
-                str(be.port),
+                str(backend_port),
             ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             env=env,
         )
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < 20:
-            with contextlib.suppress(OSError):
-                if http_json(port, "GET", "/v1/models")[0] == 200:
-                    break
-            if p.poll() is not None:
-                raise RuntimeError(p.stderr.read().decode())
-            time.sleep(0.05)
-        return p, be, port
 
     def proxy_suite(pure):
         def t():
-            p, be, port = run_proxy(pure)
-            try:
+            with contextlib.ExitStack() as stack:
+                be = MockBackend()
+                stack.callback(be.stop)
+                p = stack.enter_context(run_proxy(pure, be.port))
+                stack.callback(p.kill)
+                port = wait_for_port(p.stdout, [])
+                status, models = http_json(port, "GET", "/v1/models", timeout=20)
+                assert status == 200 and models["data"][0]["id"] == Path(model_dir).name, (status, models)
                 u = [{"role": "user", "content": "Weather in Paris?"}]
                 st, r = http_json(port, "POST", "/v1/chat/completions", chat(u, tools=TOOLS, max_tokens=300))
                 assert st == 200, r
@@ -3375,10 +3373,6 @@ def proxy_tests(ctx):
                 be.stop()
                 st, r = http_json(port, "POST", "/v1/chat/completions", chat([{"role": "user", "content": "hi"}]))
                 assert st == 502 and "backend" in r["error"], r
-            finally:
-                p.terminate()
-                p.wait(10)
-                be.stop()
 
         t.__name__ = "t_proxy_" + ("pure_python" if pure else "libplasm_tool_call")
         return t
