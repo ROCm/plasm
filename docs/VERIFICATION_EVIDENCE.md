@@ -10,7 +10,7 @@ the remaining device and recovery requirements.
 
 ## Source and build checks
 
-The source tree before refreshing this record was `684434f88c227ffc250011303b8d11a42b2cb2f1`.
+The source tree before refreshing this record was `6701323505d7f3ac99c76d73691cf8d2ebafc095`.
 The following command includes the mode, object type, object ID and path
 for every tracked file except this record itself. Use a clean checkout of
 the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
@@ -19,7 +19,7 @@ makes this a historical record.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# 012245883ebe081d8d4c45ecd5e800e1309d1912095bcc9397aaf4947d6d92e2  -
+# 2943e62a838c3874f4fa41aeab690be5524b7b10763b0bcb5ee08691b138075d  -
 ```
 
 The local checks for this revision use Lean 4.35.0, NASM 3.01, GNU ld
