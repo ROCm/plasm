@@ -86,6 +86,12 @@ The distribution bundle tests and full CPU tests run separately. Some
 Python client and tokenizer comparisons depend on optional libraries.
 The proxy tests request port zero and read the listener's assigned port
 from the child process. They check the model ID before sending requests.
+The native and proxy fixtures send a tool result with the default Qwen4
+reasoning settings. They check the separation of reasoning and answer
+text in ordinary and streamed responses. Separate cases disable thinking.
+The single-word tokenizer test uses the lowest process CPU time of three
+runs at each size and checks the marker count each time. Time off the
+CPU is excluded. The limits still depend on host speed.
 The template provenance regression measures process CPU time for rendering
 with machine-dependent limits. It also counts Python line executions in
 the span traversal on trees of 2,000, 4,000 and 8,000 properties. It

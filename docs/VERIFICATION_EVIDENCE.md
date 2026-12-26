@@ -22,7 +22,8 @@ The following work is [deferred to follow-up PRs](VERIFICATION.md#scope-and-foll
 ## Source and local checks
 
 The Git tree before refreshing this record was
-`4ef57abe4164b349db37a0cab6cfcdd270b9ca29` (staged from `bb914966` with the guide update).
+`e8b75aaf838b887369371f4818ba68f883e248c8` (staged from `d28b4e57` with the
+serving tests and guide update).
 The command below hashes the mode, object type, object ID and path for
 every tracked file except this record. Use a clean checkout, SHA-1 Git
 objects and GNU grep. A change anywhere else makes the source observations
@@ -31,7 +32,7 @@ historical.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# 48c1fab15ddede9e5d0f7fbf1411e46f604ccdbb4f7e8a809cd2a5bd9a46affa  -
+# e282121c0e9cb656a4659ac04ac0524146c645f8b05e27c5da1e2c96e2bb28e2  -
 ```
 
 * `make check-formal` with Lean 4.35.0 checked 2,717 project declarations,
@@ -82,9 +83,16 @@ git ls-tree -rz HEAD |
 * Integration through 005c734c includes the Qwen4 reasoning defaults
   and repository-wide Ruff workflow. During concurrent checks, a proxy
   startup probe received invalid JSON after releasing its port. The test
-  now reads the port selected at bind time. A separate optional tokenizer
-  check exceeded its wall-clock budget under load. These timings depend
-  on the host and scheduling.
+  now reads the port selected at bind time.
+* At d28b4e57, four optional client tests failed because the simulated
+  replies to a tool result left reasoning open. Three tokenizer comparisons
+  passed the opt-out flag to a template that reads the effort instead.
+  The fixtures now close reasoning when needed and pass the corresponding
+  effort to Transformers. The ordinary HTTP tests check both answer and
+  reasoning text without requiring the SDK. The single-word tokenizer
+  check also exceeded its wall-clock budget under load. It now times
+  process CPU work with the same cost and growth limits. Seventeen
+  focused tests passed with the optional packages installed.
 * In three fault injections, removing or relaxing a dynamic LDS guard
   led to a read from a protected descriptor. With a readable descriptor
   first, the probe reported acceptance of 65,537 bytes on gfx1201 and
