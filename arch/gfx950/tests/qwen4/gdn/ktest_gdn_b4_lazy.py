@@ -28,9 +28,8 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[5]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 RDNA = str(Q4.parents[3] / "toolchain" / "verify" / "rdna.py")
-OBJDUMP = "/opt/rocm/llvm/bin/llvm-objdump"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg, run_job
+from ktest import OBJDUMP, Job, Kernarg, run_job
 
 F32 = np.float32
 D_BUF_STRIDE = 0x54000

@@ -52,7 +52,7 @@ verify-gfx950:
 	$(MAKE) -C $(G950)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/dense all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4 all verify OBJDUMP=$(OBJDUMP)
-	$(MAKE) -C $(G950)/engines/qwen4 FP8=1
+	$(MAKE) -C $(G950)/engines/qwen4 FP8=1 all verify-fp8 OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.misc all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.dflash all verify OBJDUMP=$(OBJDUMP)

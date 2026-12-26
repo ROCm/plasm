@@ -154,6 +154,8 @@ class Job:
 
 
 KTEST = Path(__file__).resolve().parent / "build" / "ktest"
+# llvm-objdump of the ROCm LLVM the build used; the top-level Makefile exports LLVM
+OBJDUMP = os.path.join(os.environ.get("LLVM", "/opt/rocm/llvm/bin"), "llvm-objdump")
 
 
 def run_job(job, timeout=600):
@@ -162,6 +164,8 @@ def run_job(job, timeout=600):
     PLASM_KFD_NODE picks the GPU; a run still going after `timeout` seconds is killed."""
     job = Path(job)
     out = job.with_name(job.name.replace("job", "out", 1))
+    if out == job:
+        raise ValueError(f"{job}: a job file name must contain 'job', which its out file replaces")
     out.unlink(missing_ok=True)
     subprocess.run([str(KTEST), job.name, out.name], cwd=job.parent, check=True, timeout=timeout)
     return out
