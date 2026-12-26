@@ -183,6 +183,19 @@ class Shape(unittest.TestCase):
         body = ["# line %d" % i for i in range(20)]
         self.assertEqual(slop.check(diff_of("tools/new.sh", top + body, start=1, new_file=True), io.StringIO()), 0)
 
+    def test_c_header_after_license_block_markers(self):
+        license_lines = [
+            "/*",
+            " * Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            " * SPDX-License-Identifier: MIT",
+        ]
+        prose = [f" * line {i}" for i in range(20)]
+        for separator in ([" *"], [" */", "", "/*"]):
+            with self.subTest(separator=separator):
+                lines = [*license_lines, *separator, *prose, " */"]
+                diff = diff_of("a/new.c", lines, start=1, new_file=True)
+                self.assertEqual(slop.check(diff, io.StringIO()), 0)
+
     def test_comment_after_code_is_not_a_header(self):
         body = ["# line %d" % i for i in range(20)]
         self.assertEqual(

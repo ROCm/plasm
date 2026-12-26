@@ -457,6 +457,8 @@ def collect(diff):
             in_block, has_code, comment = scan_line(text, in_block, dialect)
             if comment is not None and not has_code:
                 stripped = strip_comment_markers(comment)
+                if not stripped and not seen_comment and not seen_code:
+                    continue
                 if LICENSE_LINE_RE.match(stripped):
                     # tools/license_headers.py adds this to every file a PR touches; it is not prose.
                     current = None
