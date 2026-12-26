@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """accept_test.py - GPU test of k_step_accept (GPU decode loop, host fix 3).
 Reference = the old host decode loop (acceptance, emit / stop order, cap) and
 the patch rule (kind 0: u32 += K*stride, 1: u64 += K*stride, 2: u64 += k*stride).
@@ -14,7 +17,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 EOS, PLE_EOS, IM_END = 248046, 248044, 248045
@@ -164,6 +167,13 @@ def check(out, cases):
                 int((g_f != fref).sum()),
             )
     return nf
+
+
+def test_accept():
+    j, cases = make()
+    d = HERE / "jobs" / "accept"
+    j.write(d / "job.bin")
+    assert check(Job.read(run_job(d / "job.bin")), cases) == 0
 
 
 def main():

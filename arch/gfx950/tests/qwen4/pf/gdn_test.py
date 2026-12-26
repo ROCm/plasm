@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gdn_test.py - ktest check of the c = 1 prefill GDN kernels against T decode steps.
 
     python3 -I gdn_test.py build <job> [check|time]
@@ -22,7 +25,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KD = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 KB = KD / "pf"
@@ -173,6 +176,14 @@ def check(name):
             f"|S| max {np.abs(SA).max():.3f} {'ok' if good else 'FAIL'}"
         )
     print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_pf_gdn():
+    (JOBS / "gdn").mkdir(parents=True, exist_ok=True)
+    build("gdn", "check")
+    run_job(JOBS / "gdn" / "job.bin")
+    assert check("gdn")
 
 
 if __name__ == "__main__":
@@ -180,4 +191,4 @@ if __name__ == "__main__":
         (JOBS / sys.argv[2]).mkdir(parents=True, exist_ok=True)
         build(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "check")
     else:
-        check(sys.argv[2])
+        sys.exit(0 if check(sys.argv[2]) else 1)

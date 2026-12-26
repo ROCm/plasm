@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_ple_l1_fused_b8.py - Verify & cold-VRAM benchmark k_ple_l1_fused_b8 vs 3-dispatch v15 Layer-1 PLE on MI355X."""
 
 import sys
@@ -10,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 Q4 = HERE.parents[1] / "engines" / "qwen4"
 BUILD = Q4 / "build"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 F32 = np.float32
 F16 = np.float16
@@ -218,7 +221,7 @@ def check_acc():
         f"SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} PASS, max_res={max_res_all:.3e}, max_ck={max_ck_all:.3e}, go={go_flag}, wg_flags=[{wg_min}..{wg_max}]"
     )
     assert go_flag == 10 and wg_min == 10 and wg_max == 10
-    sys.exit(1 if n_fail else 0)
+    return n_fail == 0
 
 
 def build_bench(n_sets=8):
@@ -320,12 +323,18 @@ def build_bench(n_sets=8):
         print(f"wrote {d / 'job.bin'} ({n_iters} cold calls, 320 MB working set)")
 
 
+def test_ple_l1_acc():
+    build_acc()
+    run_job(HERE / "jobs" / "ple_l1_acc" / "job.bin")
+    assert check_acc()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "build_acc":
         build_acc()
     elif cmd == "check_acc":
-        check_acc()
+        sys.exit(0 if check_acc() else 1)
     elif cmd == "build_bench":
         build_bench()
     else:

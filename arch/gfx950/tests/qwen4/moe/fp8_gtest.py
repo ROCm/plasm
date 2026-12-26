@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """fp8_gtest.py - GPU test of the grouped (prefill) FP8 MoE kernels k_moe_ggu_fp8 /
 k_moe_gdn_fp8 vs numpy (contract with the prefill host path: notes/perf_moe_fp8.md).
 
@@ -24,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
 from fp8_test import EMBD, F8, FF, NUSED, acts, bdot, gen_w, quant, silu
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 JOB = HERE.parents[2] / "engines" / "qwen4" / "jobs" / "moe_fp8g"
@@ -153,7 +156,17 @@ def check():
     ok_d = np.isfinite(y).all() and ry < 2e-4
     print(f"gdn: y maxabs/max|ref| {ry:.2e}  {'PASS' if ok_d else 'FAIL'}")
     print("ALL PASS" if ok_g and ok_d else "SOME FAIL")
+    return ok_g and ok_d
+
+
+def test_moe_fp8g():
+    build()
+    run_job(JOB / "job.bin")
+    assert check()
 
 
 if __name__ == "__main__":
-    {"build": build, "check": check}[sys.argv[1]]()
+    if sys.argv[1] == "build":
+        build()
+    else:
+        sys.exit(0 if check() else 1)

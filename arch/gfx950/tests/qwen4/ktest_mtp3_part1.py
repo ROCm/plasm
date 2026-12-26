@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_mtp3_part1.py - Verify & cold-VRAM benchmark k_sample_mtp3_v2 and k_ple_l1_fused_b4 on GPU 75."""
 
 import sys
@@ -10,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 Q4 = HERE.parents[1] / "engines" / "qwen4"
 BUILD = Q4 / "build"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 F32 = np.float32
 F16 = np.float16
@@ -201,7 +204,7 @@ def check_smp_acc():
     print(
         f"SAMPLE_MTP3_V2 BIT-EXACT SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} cases ({total_rows} rows) BIT-EXACT PASS"
     )
-    sys.exit(1 if n_fail else 0)
+    return n_fail == 0
 
 
 def build_smp_bench():
@@ -483,7 +486,7 @@ def check_ple_acc():
         f"PLE_L1_FUSED_B4 SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} PASS, max_res={max_r:.3e}, max_ck={max_c:.3e}, max_fp64={max_cpu:.3e}, go={go_flag}, wg=[{wg_min}..{wg_max}]"
     )
     assert go_flag == 10 and wg_min == 10 and wg_max == 10
-    sys.exit(1 if n_fail else 0)
+    return n_fail == 0
 
 
 def build_ple_bench(n_sets=8):
@@ -602,18 +605,30 @@ def build_ple_bench(n_sets=8):
         print(f"wrote {d / 'job.bin'} ({n_iters} cold calls, 320 MB working set)")
 
 
+def test_smp_acc():
+    build_smp_acc()
+    run_job(HERE / "jobs" / "smp_mtp3_acc" / "job.bin")
+    assert check_smp_acc()
+
+
+def test_ple_acc():
+    build_ple_acc()
+    run_job(HERE / "jobs" / "ple_l1_b4_acc" / "job.bin")
+    assert check_ple_acc()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "build_smp_acc":
         build_smp_acc()
     elif cmd == "check_smp_acc":
-        check_smp_acc()
+        sys.exit(0 if check_smp_acc() else 1)
     elif cmd == "build_smp_bench":
         build_smp_bench()
     elif cmd == "build_ple_acc":
         build_ple_acc()
     elif cmd == "check_ple_acc":
-        check_ple_acc()
+        sys.exit(0 if check_ple_acc() else 1)
     elif cmd == "build_ple_bench":
         build_ple_bench()
     else:

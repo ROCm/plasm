@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """sample_test.py - GPU test of k_sample (temperature / top-k / top-p + speculative
 rejection rule, vLLM semantics: scratch fp8/sampling.md) and of the SMP LM head
 (k_lmhead_q4_0_b4_r128 -DSMP: also stores the logits).
@@ -23,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE.parent / "gemv"))
 from gemv_test import gen_q4_0, gen_q8_1, ref_q4_q81, x_strided
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 U32 = 0xFFFFFFFF
@@ -321,6 +324,13 @@ def check(out, cs, sc, hc):
     )
     nf += not (okl and okp)
     return nf
+
+
+def test_sample():
+    j, cs, sc, hc = make()
+    d = HERE / "jobs" / "sample"
+    j.write(d / "job.bin")
+    assert check(Job.read(run_job(d / "job.bin")), cs, sc, hc) == 0
 
 
 def main():

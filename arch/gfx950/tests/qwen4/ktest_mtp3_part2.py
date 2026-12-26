@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_mtp3_part2.py - Verify & cold-VRAM benchmark k_mtp_prep_b1, k_lmhead_mtp_b1, and k_ffn_fp8_b1 on GPU 75."""
 
 import sys
@@ -10,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 Q4 = HERE.parents[1] / "engines" / "qwen4"
 BUILD = Q4 / "build"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 F32 = np.float32
 F16 = np.float16
@@ -138,7 +141,7 @@ def check_prep_acc():
     print(
         f"MTP_PREP_B1 BIT-EXACT SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} cases 0.0-ULP BIT-EXACT PASS"
     )
-    sys.exit(1 if n_fail else 0)
+    return n_fail == 0
 
 
 def build_prep_bench():
@@ -344,7 +347,7 @@ def check_lm_acc():
     ctr = int(Job.view(out, meta["b_scr"] + 8192, np.uint32, 1)[0])
     print(f"LMHEAD_MTP_B1 BIT-EXACT SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} PASS, final_ctr={ctr}")
     assert ctr == 0
-    sys.exit(1 if n_fail else 0)
+    return n_fail == 0
 
 
 def build_lm_bench(n_sets=5):
@@ -616,7 +619,7 @@ def check_ffn_acc():
         if not ok:
             n_fail += 1
     print(f"FFN_FP8_B1 SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} PASS")
-    sys.exit(1 if n_fail else 0)
+    return n_fail == 0
 
 
 def build_ffn_bench(n_sets=10):
@@ -780,24 +783,36 @@ def build_ffn_bench(n_sets=10):
         print(f"wrote {d / 'job.bin'} ({n_iters} cold calls, ~450 MB working set)")
 
 
+def test_prep_acc():
+    build_prep_acc()
+    run_job(HERE / "jobs" / "mtp_prep_acc" / "job.bin")
+    assert check_prep_acc()
+
+
+def test_lm_acc():
+    build_lm_acc()
+    run_job(HERE / "jobs" / "lmhead_mtp_acc" / "job.bin")
+    assert check_lm_acc()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "build_prep_acc":
         build_prep_acc()
     elif cmd == "check_prep_acc":
-        check_prep_acc()
+        sys.exit(0 if check_prep_acc() else 1)
     elif cmd == "build_prep_bench":
         build_prep_bench()
     elif cmd == "build_lm_acc":
         build_lm_acc()
     elif cmd == "check_lm_acc":
-        check_lm_acc()
+        sys.exit(0 if check_lm_acc() else 1)
     elif cmd == "build_lm_bench":
         build_lm_bench()
     elif cmd == "build_ffn_acc":
         build_ffn_acc()
     elif cmd == "check_ffn_acc":
-        check_ffn_acc()
+        sys.exit(0 if check_ffn_acc() else 1)
     elif cmd == "build_ffn_bench":
         build_ffn_bench()
     else:

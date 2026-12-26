@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Bit-exact correctness + full 33-matrix DFlash2 boot timing for k_df_repack_q8_mfma.asm."""
 
 import re
@@ -18,7 +21,7 @@ NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "
 TOOL = Q4.parents[3] / "toolchain"
 DOT_CHK = Q4.parents[1] / "tests" / "qwen4" / "gemv" / "dot_haz_check.py"
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import OBJDUMP, Job, Kernarg, run_job
 
 
 def ref_repack_q8_mfma(raw_q8: bytes, M: int, K: int, flags: int = 0) -> bytes:
@@ -65,7 +68,7 @@ def build_and_verify(bdir: Path):
         check=True,
     )
     subprocess.run(
-        [sys.executable, str(TOOL / "verify" / "rdna.py"), "--arch", "gfx950", str(out)],
+        [sys.executable, str(TOOL / "verify" / "rdna.py"), "--arch", "gfx950", "--objdump", OBJDUMP, str(out)],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -178,6 +181,12 @@ def report_bench(jdir: Path):
     print(
         f"33-matrix DFlash2 boot repack (290.2 MB): wall_med={med:.1f} us ({med / 1000:.3f} ms)  min={np.min(walls):.1f} us  eff_BW={bw:.2f} TB/s"
     )
+
+
+def test_repack_q8(tmp_path):
+    build_jobs(tmp_path)
+    run_job(tmp_path / "job_corr.bin")
+    check_corr(tmp_path)
 
 
 if __name__ == "__main__":

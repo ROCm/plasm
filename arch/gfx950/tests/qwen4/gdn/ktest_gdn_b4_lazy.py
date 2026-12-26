@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_gdn_b4_lazy.py - 10-step bit-exactness / accuracy verification (BF16OUT & F32OUT,
 both EP_SC0=1 and EP_SC0=0) vs exact FP64 & k_gdn_conv_delta_b4_f32 baseline, plus
 30-layer & cold-VRAM benchmark harness for k_gdn_conv_delta_b4_lazy.asm on MI355X (gfx950).
@@ -25,9 +28,8 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[5]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 RDNA = str(Q4.parents[3] / "toolchain" / "verify" / "rdna.py")
-OBJDUMP = "/opt/rocm/llvm/bin/llvm-objdump"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import OBJDUMP, Job, Kernarg, run_job
 
 F32 = np.float32
 D_BUF_STRIDE = 0x54000
@@ -293,7 +295,7 @@ def check_corr10(out_dir: Path):
         if ok
         else "VERIFICATION FAILED!"
     )
-    sys.exit(0 if ok else 1)
+    return ok
 
 
 def build_bench(out_dir: Path):
@@ -429,13 +431,19 @@ def parse_bench(out_dir: Path):
         print(f"{label:28s} {med:8.2f} {mn:8.2f} {avg:8.2f} {med * 30:8.1f} {d30:+9.1f}us")
 
 
+def test_gdn_b4_lazy(tmp_path):
+    build_corr10(tmp_path)
+    run_job(tmp_path / "job_corr10.bin")
+    assert check_corr10(tmp_path)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     d = Path(sys.argv[2])
     if mode == "build_corr10":
         build_corr10(d)
     elif mode == "check_corr10":
-        check_corr10(d)
+        sys.exit(0 if check_corr10(d) else 1)
     elif mode == "build_bench":
         build_bench(d)
     elif mode == "prof_bench":

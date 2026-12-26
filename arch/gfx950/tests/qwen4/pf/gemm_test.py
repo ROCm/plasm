@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gemm_test.py - ktest check and timing of k_pf_gemm_bf16 (+ k_pf_ksum split K).
 
     python3 -I gemm_test.py build <job> [check|time]
@@ -17,7 +20,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "pf"
 JOBS = HERE / "jobs"
@@ -126,6 +129,14 @@ def check(name):
         ok &= bool(good)
         print(f"T={T:5d} N={N:6d} K={K:5d}: max err {err:.3e}  (bound {2e-6 * scale:.3e}) {'ok' if good else 'FAIL'}")
     print("PASS" if ok else "FAIL")
+    return ok
+
+
+def test_pf_gemm():
+    (JOBS / "gemm").mkdir(parents=True, exist_ok=True)
+    build("gemm", "check")
+    run_job(JOBS / "gemm" / "job.bin")
+    assert check("gemm")
 
 
 if __name__ == "__main__":
@@ -133,4 +144,4 @@ if __name__ == "__main__":
         (JOBS / sys.argv[2]).mkdir(parents=True, exist_ok=True)
         build(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "check")
     else:
-        check(sys.argv[2])
+        sys.exit(0 if check(sys.argv[2]) else 1)

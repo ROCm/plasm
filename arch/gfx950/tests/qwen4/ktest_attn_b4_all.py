@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_attn_b4_all.py - FP32-oracle & baseline-exact accuracy + cold-VRAM timing on GPU 65 for:
   1. k_qk_gqa_dense_b4.asm (1-dispatch zero-barrier fused QK-norm+RoPE+KV+IDX+Dense GQA)
   2. k_idx_select_b4_v2.asm (adaptive 8-wave QSA indexer top-512 block selection)
@@ -19,7 +22,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 ATTN_SCALE = float(np.uint32(0x3D800000).view(np.float32))
 ROPE_LOG2_THETA = float(np.uint32(0x41BA0727).view(np.float32))
@@ -603,6 +606,12 @@ def build_time(out_dir: Path, bins):
             j.write(out_dir / f"t_{gtag}_p{base_pos}.bin")
 
     print("Built all attention cold-VRAM timing jobs!")
+
+
+def test_attn_acc(tmp_path):
+    build_acc(tmp_path, compile_all(tmp_path))
+    run_job(tmp_path / "attn_acc_job.bin")
+    check_acc(tmp_path)
 
 
 def main():

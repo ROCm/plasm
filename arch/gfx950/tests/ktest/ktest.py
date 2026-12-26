@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest.py - build ktest job files and run them on an MI355X (gfx950).
 
 Typical use (inside the build container for building, then the
@@ -12,6 +15,7 @@ runner on the host):
     j.launch(k, ka, grid_x=256, block_x=64, lds=0)
     j.write("jobs/x/job.bin")
     # host: arch/gfx950/tests/ktest/ktest_remote.sh jobs/x   -> jobs/x/out.bin
+    # (on the GPU machine itself: run_job("jobs/x/job.bin") -> jobs/x/out.bin)
     out = j.read("jobs/x/out.bin"); got = j.view(out, y, np.float32, 256)
 
 Timing: KTEST_REPS=N when building repeats every launch N times; run with
@@ -21,6 +25,7 @@ Use N > 1 only for kernels whose output does not feed their own input.
 
 import os
 import struct
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -146,3 +151,21 @@ class Job:
     @staticmethod
     def view(out, off, dtype, count):
         return np.frombuffer(out, dtype=dtype, count=count, offset=off).copy()
+
+
+KTEST = Path(__file__).resolve().parent / "build" / "ktest"
+# llvm-objdump of the ROCm LLVM the build used; the top-level Makefile exports LLVM
+OBJDUMP = os.path.join(os.environ.get("LLVM", "/opt/rocm/llvm/bin"), "llvm-objdump")
+
+
+def run_job(job, timeout=600):
+    """Run job file `job` on the GPU with the ktest runner (built by make verify-gfx950) and return
+    the out file it writes next to the job (job.bin -> out.bin, acc_job.bin -> acc_out.bin).
+    PLASM_KFD_NODE picks the GPU; a run still going after `timeout` seconds is killed."""
+    job = Path(job)
+    out = job.with_name(job.name.replace("job", "out", 1))
+    if out == job:
+        raise ValueError(f"{job}: a job file name must contain 'job', which its out file replaces")
+    out.unlink(missing_ok=True)
+    subprocess.run([str(KTEST), job.name, out.name], cwd=job.parent, check=True, timeout=timeout)
+    return out

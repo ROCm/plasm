@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx950/engines/qwen4/Makefile - Qwen4-35B-A3B engine for MI355X (gfx950)
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx950/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
@@ -32,7 +35,7 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_tok_embed k_ple_lookup k_step_accept
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-.PHONY: all verify clean
+.PHONY: all verify verify-fp8 clean
 
 # make MAX_SEQ=8192 (or 4096): build/qwen4_kfd_s8192, c = 1 MTP_K = 3 with 8192 positions (KV + 132 MiB)
 MAX_SEQ ?= 2048
@@ -291,6 +294,16 @@ $(BUILD)/main_$(NSTAG).o: main.asm qwen4_consts.inc pf_host.inc ns_host.inc ns_r
 
 $(BUILD)/qwen4_kfd_$(NSTAG): $(BUILD)/main_$(NSTAG).o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd_ns.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
+
+# After make FP8=1: the ISA verifier on every kernel in build/ (the FP8 engine embeds kernels that
+# KERNELS does not list) and the static-link checks on the FP8 executable
+verify-fp8: $(BUILD)/qwen4_kfd_fp8
+	@for b in $(BUILD)/*.bin; do \
+		out=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
+			|| { echo "$$out" | tail -n 20; echo "rdna.py failed: $$b"; exit 1; }; \
+	done
+	! readelf -lW $< | grep -q INTERP
+	readelf -lW $< | grep GNU_STACK
 
 verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
 	@for k in $(KERNELS); do \

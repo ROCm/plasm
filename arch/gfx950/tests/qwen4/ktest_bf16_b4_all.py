@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_bf16_b4_all.py - FP32-oracle accuracy & cold-VRAM timing on GPU 65 for:
   1. k_gemv_bf16_b4_m2.asm    (fused qkvz + ssm_ba, 12288+64 x 2048)
   2. k_qkv_iqk_b4_mfma.asm    (fused Q+K+V+IQK, 8192+512+512+640 x 2048)
@@ -19,7 +22,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -703,6 +706,12 @@ def build_time(out_dir: Path, bins):
         j.write(out_dir / f"t_{tag}_w{n_wg}.bin")
 
     print("Built all cold-VRAM timing jobs!")
+
+
+def test_bf16_b4_acc(tmp_path):
+    build_acc(tmp_path, compile_all(tmp_path))
+    run_job(tmp_path / "acc_job.bin")
+    check_acc(tmp_path)
 
 
 def main():

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gpuloop_test.py - GPU test of the device-side lookups of the GPU decode loop
 (host fix 2): k_tok_embed and k_ple_lookup must be BIT-IDENTICAL to the host
 functions qwen4_embed_token / qwen4_ple_lookup (gguf_qwen4.asm). The numpy /
@@ -19,7 +22,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 F32 = np.float32
@@ -216,6 +219,13 @@ def check(out, checks):
         nf += bad != 0
         print(f"{st} {name:34s} bit mismatches {bad}/{ref.size}  ({extra})")
     return nf
+
+
+def test_gpuloop():
+    j, checks = make()
+    d = HERE / "jobs" / "gpuloop"
+    j.write(d / "job.bin")
+    assert check(Job.read(run_job(d / "job.bin")), checks) == 0
 
 
 def main():

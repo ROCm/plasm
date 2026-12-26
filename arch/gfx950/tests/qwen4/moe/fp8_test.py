@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """fp8_test.py - GPU test of the FP8 MoE kernels (k_moe_gu_fp8, k_moe_dn_fp8) vs numpy.
 
   python3 fp8_test.py build   -> jobs/moe_fp8/job.bin (+ meta.npz)
@@ -24,7 +27,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 from moe_test import dedup
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
@@ -203,7 +206,17 @@ def check():
             f"n>1e-5 {(err > 1e-5 * mx).sum():5d}  {'PASS' if good else 'FAIL'}"
         )
     print("ALL PASS" if ok else "SOME FAIL")
+    return ok
+
+
+def test_moe_fp8():
+    build()
+    run_job(JOB / "job.bin")
+    assert check()
 
 
 if __name__ == "__main__":
-    {"build": build, "check": check}[sys.argv[1]]()
+    if sys.argv[1] == "build":
+        build()
+    else:
+        sys.exit(0 if check() else 1)

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Build (mode 'build') or check (mode 'check') the reduction self-test job."""
 
 import sys
@@ -61,4 +64,5 @@ def check():
     sys.exit(0 if ok else 1)
 
 
-{"build": build, "check": check}[sys.argv[1]]()
+if __name__ == "__main__":
+    {"build": build, "check": check}[sys.argv[1]]()

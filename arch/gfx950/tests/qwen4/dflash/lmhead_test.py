@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """lmhead_test.py - GPU test of the DFlash2 draft LM head (k_df_lmhead_q4_0_b7)
 and the exact top-16 (k_df_topk16 stage 1 + k_df_topk16_merge stage 2), 3 dispatches.
 
@@ -15,7 +18,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 JOBS = HERE / "jobs"
@@ -241,7 +244,17 @@ def check():
             f"dup ties ordered {tie_ok} | {'PASS' if ok else 'FAIL'}"
         )
     print("ALL PASS" if ok_all else "SOME FAIL")
+    return ok_all
+
+
+def test_lmhead():
+    build()
+    run_job(JOBS / "lmhead" / "job.bin")
+    assert check()
 
 
 if __name__ == "__main__":
-    {"build": build, "check": check}[sys.argv[1]]()
+    if sys.argv[1] == "build":
+        build()
+    else:
+        sys.exit(0 if check() else 1)

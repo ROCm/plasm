@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """reasm_check.py <bin>... - disassemble each gfx950 kernel (skip 256-B desc)
 with llvm-objdump, re-assemble the text with llvm-mc -mcpu=gfx950 and compare
 the bytes. Catches operand rules the decoder accepts but the assembler
 rejects (GFX9 constant bus limit = 1 SGPR/literal per VALU op, VCC counts).
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -12,9 +16,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "toolchain" / "verify"))
-from rdna import wrap_amdgpu_elf
+from amdgpu import wrap_amdgpu_elf
 
-LLVM = "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/"
+LLVM = os.environ.get("LLVM", "/opt/rocm/llvm/bin") + "/"
 
 
 def check(path: Path) -> int:

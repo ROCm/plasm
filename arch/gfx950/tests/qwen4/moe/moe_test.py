@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """moe_test.py - GPU test of the gfx950 MoE kernels (k_moe_*) vs a numpy reference.
 
   python3 moe_test.py build [group]   -> jobs/moe_<group>/job.bin (+ meta.npz)
@@ -20,7 +23,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 KV = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float64)
@@ -349,10 +352,19 @@ def check(group):
         nd = int((ga != gb).sum())
         ok &= nd == 0
         print(f"{name:28s} {int(n):6d} bytes vs k_quant_q8_1: {nd} differ {'OK' if nd == 0 else 'FAIL'}")
-    sys.exit(0 if ok else 1)
+    return ok
+
+
+def test_moe():
+    build("all")
+    run_job(HERE / "jobs" / "moe_all" / "job.bin")
+    assert check("all")
 
 
 if __name__ == "__main__":
     mode = sys.argv[1]
     grp = sys.argv[2] if len(sys.argv) > 2 else "all"
-    {"build": build, "check": check}[mode](grp)
+    if mode == "build":
+        build(grp)
+    else:
+        sys.exit(0 if check(grp) else 1)
