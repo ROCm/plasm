@@ -66,10 +66,10 @@ class WaveAsm(Asm):
             self.done(self.dq, i + 1)
 
     def need(self, tag):
-        """global loads return in order"""
+        """global loads return in order; 62 is the longest wait, the counter's largest value (63) waits for nothing"""
         if tag in self.lq:
             i = len(self.lq) - 1 - self.lq[::-1].index(tag)
-            self.s(f"R4_S_WAIT_LOADCNT {min(63, len(self.lq) - i - 1)}")
+            self.s(f"R4_S_WAIT_LOADCNT {min(62, len(self.lq) - i - 1)}")
             self.done(self.lq, i + 1)
 
     def mul(self, vd, va, vb, acc):

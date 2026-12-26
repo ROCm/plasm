@@ -271,6 +271,37 @@ def check_batch_calls(obj, *, ergo, server):
     calls = [ins for ins in code if ins.mnemonic == "call"]
     roots.update(ins.target for ins in calls if not ins.extern and ins.target in obj.index)
     pending = [(obj.index[addr], -8, False) for addr in roots]
+    sample_call = None
+    if ergo and not server:
+        # The non-TEP4 build returns just before the monokernel setup
+        # prologue. Walk the emitted body with the original entry depth.
+        setup = obj.index[text["cb_mono_setup"]]
+        guard = [op.mnemonic for op in code[setup : setup + 5]]
+        if guard != ["mov", "mov", "mov", "cmp", "je"] or code[setup + 4].target != text["cb_mono_setup.ret0"]:
+            raise AssertionError("unexpected monokernel setup guard")
+        if code[setup + 5].text == "ret":
+            pending.append((setup + 6, -8, False))
+
+        # Only the sampling hook may call through RAX. Identify its call
+        # site between the null check and the shared error handler.
+        start = obj.index[text["cb_forward_inner.mono_ok"]]
+        argmax = text["cb_forward_inner.lm_argmax"]
+        block = code[start : obj.index[argmax]]
+        load = "mov rax,QWORD PTR [rip+0x0]"
+        if (
+            len(block) != 12
+            or [op.text for op in block[:2]] != [load, "test rax,rax"]
+            or block[2].mnemonic != "je"
+            or block[2].target != argmax
+            or block[3].mnemonic != "call"
+            or block[3].extern != "kfd_mgpu_kick_all"
+            or [op.text for op in block[8:10]] != [load, "call rax"]
+            or block[10].mnemonic != "call"
+            or block[10].extern
+            or block[10].target != text["cb_lamp_err_rc"]
+        ):
+            raise AssertionError("unexpected Ergo sample callback")
+        sample_call = block[9].addr
     if not ergo:
         # Conditional options can emit the alternate arm with its incoming
         # branch compiled out. Check even that arm from its parent frame.
@@ -358,7 +389,7 @@ def check_batch_calls(obj, *, ergo, server):
         args("cb_disp_gemm_bf16_opt", 40, ("eax", "eax"))
         if not ergo:
             args("cb_disp_gemm_fp8_opt", 56, ("eax", "eax", "rax", "rax"))
-    return check_frames(obj, pending, batch=True)
+    return check_frames(obj, pending, batch=True, sample_call=sample_call)
 
 
 _STORE = re.compile(r"mov(?:abs)? (BYTE|WORD|DWORD|QWORD) PTR \[rsp([+-]0x[0-9a-f]+)?\],")
@@ -377,6 +408,7 @@ def check_frames(
     efi_frames=None,
     transfers=None,
     batch=False,
+    sample_call=None,
 ):
     """Follow direct edges, checking the original depth at each return."""
     seen, calls = {}, set()
@@ -449,7 +481,7 @@ def check_frames(
                     }
                     owner = name.split("+")[0].split(".")[0]
                     allowed = "call rax" if ins.addr < literals.start else callbacks.get(owner)
-                    if batch and name.startswith("muse_cb_forward_816b.lm_enqueued+"):
+                    if batch and ins.addr == sample_call:
                         allowed = "call rax"
                     if ins.text != allowed:
                         raise AssertionError(f"unresolved call at {where}")

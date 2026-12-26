@@ -182,6 +182,26 @@ class StackAlignment(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, reason):
                         check_batch_calls(x86.Obj(str(obj)), ergo=False, server=server)
 
+    def test_ergo_batch_controls(self):
+        arch = Path("arch/gfx1250")
+        ergo = arch / "engines/ergo/serve"
+        dirs = (ergo, ergo.parent, "toolchain/isa", arch / "runtime", "tools/prof", "serving")
+        flags = ("MS_SPX_TP4", "KV_SWA_WINDOW_DEFAULT=512", "CB_H1")
+        for file, label, original, fault, reason in (
+            ("ergo_batch.asm", ".mono_ok", "call    rax", "call    rbx", "unexpected Ergo sample callback"),
+            ("ergo_batch.asm", ".lm_argmax", "call    cb_reduce_argmax_host", "call    rax", "unresolved call"),
+            ("ergo_mono.inc", "cb_mono_setup", "sub     rsp, 8", "sub     rsp, 0", "misaligned call"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                source = (ROOT / ergo / file).read_text()
+                pos = source.index(original, source.index(f"\n{label}:\n"))
+                (folder / file).write_text(source[:pos] + fault + source[pos + len(original) :])
+                batch = folder / file if file.endswith(".asm") else ergo / "ergo_batch.asm"
+                obj = assemble(folder, batch, includes=dirs, defines=flags)
+                with self.assertRaisesRegex(AssertionError, reason):
+                    check_batch_calls(x86.Obj(str(obj)), ergo=True, server=False)
+
     def test_efi_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

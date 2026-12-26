@@ -357,11 +357,18 @@ basic TP4 options and the default TEP4 and shared token settings.
 The walk starts at nonlocal text symbols and direct call targets.
 It also checks five alternate Muse blocks from their parent frame
 depths, including blocks whose only incoming branch can compile out.
+When Ergo is built without TEP4, `cb_mono_setup` returns before its
+prologue. The checker starts a second walk there with the original
+entry depth so the unused body still gets checked.
 Every decoded call must be visited at a 16-byte aligned RSP. The walk
 tracks temporary alignment through RBP and R13 in Muse's Atom code and
 checks the depth at returns. It assumes that called routines preserve
 the System V callee-saved registers. It checks alignment at the indirect
-Ergo sampling call without determining the callback's identity.
+Ergo sampling call in `cb_forward_inner`. It recognizes one call through
+RAX between the null check and the error handler. This checks the shape
+of the call site, leaving the runtime callback's identity to the caller.
+Controls change the register, add a second indirect call and remove the
+alignment adjustment in the unused setup body.
 
 The server loop now pads its six saves before calling the batch engine.
 The Muse draft step reserves 56 bytes including a kernel save slot.

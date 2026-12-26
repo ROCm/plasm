@@ -185,6 +185,7 @@ def emit_kv_load(st, t_sgpr):
     e(f"    R4_V_ADD_NC_U32_E32 11, {S_T0}, 7")
     e(WAIT_VA_VDST0)
     e("    G1250_ENC_VGLOBAL 0x60, 11, 12, 0, S_NULL, 0, 0")
+    e("    G1250_S_WAIT_XCNT 0")          # vm_vsrc does not cover the translation of v[12:13] (tools/gluon2plasm/xcnt_fix.py)
     e(WAIT_VM_VSRC0)
 
 def emit_qk_ks_rowmax(k_base_v, ks_base_v, tag):
