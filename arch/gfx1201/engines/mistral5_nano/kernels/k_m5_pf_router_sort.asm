@@ -430,7 +430,12 @@ times (256 - 64) db 0
 
 ; ============================================================================
 ; Phase 2B: Parallel Emit BM=32 Tile Descriptors (tile_exp, tile_off, tile_cnt)
+;   Optional +0x68 u64 ws_hist_ptr: stores per-expert token counts exp_counts[0..n_loc-1]
 ; ============================================================================
+    R4_S_LOAD_B64        42, 0, 104                 ; s[42:43] = ws_hist_ptr (or 0)
+    R4_S_WAIT_KMCNT      0
+    R4_S_OR_B32          44, 42, 43                 ; s44 != 0 iff ws_hist_ptr non-null
+
     R4_S_MOV_B32         14, R_IMM(0)               ; base_le = 0 (and 256 if n_loc==512)
 .emit_tiles_pass:
     R4_V_ADD_NC_U32_E32  2,  14, 0                  ; v2 = le = base_le + tid
@@ -443,6 +448,11 @@ times (256 - 64) db 0
     R4_DS_LOAD_B32       5,  3, 0x0800              ; v5 = cur_off = exp_offsets[le]
     R4_DS_LOAD_B32       6,  3, 0x1000              ; v6 = cur_ti = tile_offsets[le]
     R4_S_WAIT_DSCNT      0
+
+    R4_S_CMP_EQ_U32      44, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .no_ws_hist
+    R4_GLOBAL_STORE_B32  3,  4, 42, 0               ; ws_hist_ptr[le] = exp_counts[le]
+.no_ws_hist:
 
     R4_S_MOV_B32         15, S_EXEC_LO              ; save pre-loop EXEC once
 .emit_tile_lp:

@@ -210,8 +210,8 @@ environment:     resb ENV_CAPACITY + 1
 
 section .text
 extern kfd_print_str
-global kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_p2p, kfd_mgpu_vram_bytes
-global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_gtt, kfd_mgpu_alloc_shared, kfd_mgpu_alloc_shared_wb
+global kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_p2p, kfd_mgpu_vram_bytes, kfd_mgpu_dev0_info
+global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_gtt, kfd_mgpu_alloc_shared, kfd_mgpu_alloc_shared_wb, kfd_mgpu_alloc_raw
 global kfd_mgpu_upload, kfd_mgpu_download, kfd_mgpu_load_code
 global kfd_mgpu_enqueue, kfd_mgpu_enqueue_nobar, kfd_mgpu_enqueue_sys
 global kfd_mgpu_kick, kfd_mgpu_kick_all, kfd_mgpu_sync, kfd_mgpu_sync_all
@@ -1214,8 +1214,39 @@ kfd_mgpu_vram_bytes:
     mov rax,[rdx+GpuCtx.vram_size]
     ret
 
+; kfd_mgpu_dev0_info(rdi=&fd_kfd, rsi=&gpu_id, rdx=&cwsr_size, rcx=&ctl_size) -> 0/-1
+kfd_mgpu_dev0_info:
+    cmp dword [gpu_count],0
+    je .fail
+    mov eax,[kfd_fd]
+    mov [rdi],eax
+    lea r8,[contexts]
+    mov eax,[r8+GpuCtx.gpu_id]
+    mov [rsi],eax
+    test rdx,rdx
+    jz .no_cwsr
+    mov eax,[r8+GpuCtx.cwsr_size]
+    mov [rdx],eax
+.no_cwsr:
+    test rcx,rcx
+    jz .ok
+    mov eax,[r8+GpuCtx.ctl_size]
+    mov [rcx],eax
+.ok:
+    xor eax,eax
+    ret
+.fail:
+    mov eax,-1
+    ret
+
 kfd_mgpu_alloc_vram:
     mov edx,KFD_ALLOC_VRAM
+    mov r8d,1
+    jmp allocate
+
+; Exact-size single-GPU allocation with caller KFD flags (no guard page; for Queue #2 ring/wptr/CWSR).
+; kfd_mgpu_alloc_raw(edi=gpu, rsi=bytes, edx=kfd_flags) -> va or 0
+kfd_mgpu_alloc_raw:
     mov r8d,1
     jmp allocate
 

@@ -24,6 +24,7 @@ default rel
 
 extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_gtt
+extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_alloc_shared_wb
 extern kfd_mgpu_upload
 extern kfd_mgpu_enqueue_sys
@@ -349,9 +350,23 @@ global g_m5_globals
 global g_m5_tp
 global g_m5_tok_i8_host
 global g_m5_tok_sc_host
+global g_ws_no_stream
+global g_ws_vram_gb_opt
+global g_ws_active
+global g_ws_pool_a_slots
+global g_ws_pool_a_va
+global g_ws_pool_b_va
+global g_ws_ptr_table
 
 g_m5_tp:            resd 1
+g_ws_no_stream:     resd 1
+g_ws_vram_gb_opt:   resd 1
+g_ws_active:        resd 1
+g_ws_pool_a_slots:  resd 1
                     resd 1
+g_ws_pool_a_va:     resq 1
+g_ws_pool_b_va:     resq 1
+g_ws_ptr_table:     resq 1
 g_m5_layers:        resb M5_MAX_TP * M5_N_TOTAL_LAYERS * M5LayerGPU_size
 g_m5_globals:       resb M5_MAX_TP * M5GlobalGPU_size
 g_m5_tok_i8_host:   resq 1
@@ -1729,6 +1744,45 @@ alloc_moe_experts:
     je .n_ok
     shr ebx,1               ; ebx = n_local_experts (256 TP2, 512 TP1)
 .n_ok:
+    ; When Pool A/B streaming is active (1x discrete GPU), keep only tiny suh/svh
+    ; scales in VRAM (~9.5 MiB/layer = 275 MiB total) and point trellises to ptr_table.
+    cmp dword [g_ws_active],0
+    je .static_alloc
+    mov eax,ebx
+    imul rax,rax,(M5_EXP_W1_SUH_BYTES + M5_EXP_W1_SVH_BYTES + M5_EXP_W2_SUH_BYTES + M5_EXP_W2_SVH_BYTES)
+    add rax,4096
+    mov r14,rax
+    mov edi,[cur_rank]
+    mov rsi,r14
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .oome
+    add [cur_rank_vram_used],r14
+    mov rdx,r12
+    imul rdx,rdx,(M5_N_EXPERTS * 8)
+    add rdx,[g_ws_ptr_table]
+    mov [r13+M5LayerGPU.exp_w1_trellis],rdx
+    mov [r13+M5LayerGPU.exp_w2_trellis],rdx
+    mov [r13+M5LayerGPU.exp_w1_suh],rax
+    mov rdx,rbx
+    imul rdx,rdx,M5_EXP_W1_SUH_BYTES
+    add rax,rdx
+    mov [r13+M5LayerGPU.exp_w1_svh],rax
+    mov rdx,rbx
+    imul rdx,rdx,M5_EXP_W1_SVH_BYTES
+    add rax,rdx
+    mov [r13+M5LayerGPU.exp_w2_suh],rax
+    mov rdx,rbx
+    imul rdx,rdx,M5_EXP_W2_SUH_BYTES
+    add rax,rdx
+    mov [r13+M5LayerGPU.exp_w2_svh],rax
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.static_alloc:
     mov eax,ebx
     imul rax,rax,M5_EXP_W1_TR_STRIDE
     mov r8,rax
@@ -2119,6 +2173,210 @@ upload_broadcast_parallel:
     jmp m5_fatal
 
 ; ----------------------------------------------------------------------------
+; m5_alloc_contig_mgpu(edi=is_vram, rsi=total_bytes) -> rax = base_va (0 on fail)
+; Allocates multi-GiB contiguous VRAM (512 MiB chunks) or GTT (1 GiB chunks)
+; on GPU 0 via kfd_mgpu. All chunks are exact multiples of 64 KiB -> VA-contiguous.
+; ----------------------------------------------------------------------------
+m5_alloc_contig_mgpu:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12d,edi
+    mov r13,rsi
+    add r13,0xFFFF
+    and r13,-0x10000
+    test r13,r13
+    jz .ac_fail
+    xor r14d,r14d
+    xor r15d,r15d
+.ac_lp:
+    mov rbx,0x40000000          ; 1 GiB GTT chunk
+    mov rax,0x20000000          ; 512 MiB VRAM chunk
+    test r12d,r12d
+    cmovnz rbx,rax
+    cmp r13,rbx
+    cmovb rbx,r13
+    xor edi,edi
+    mov rsi,rbx
+    test r12d,r12d
+    jz .ac_gtt
+    call kfd_mgpu_alloc_vram
+    jmp .ac_chk
+.ac_gtt:
+    call kfd_mgpu_alloc_gtt
+.ac_chk:
+    test rax,rax
+    jz .ac_fail
+    test r14,r14
+    jnz .ac_contig
+    mov r14,rax
+    mov r15,rax
+    jmp .ac_next
+.ac_contig:
+    cmp rax,r15
+    jne .ac_fail
+.ac_next:
+    add r15,rbx
+    sub r13,rbx
+    jnz .ac_lp
+    mov rax,r14
+    jmp .ac_ret
+.ac_fail:
+    xor eax,eax
+.ac_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; upload_moe_stream_pool_b(edi=moe_idx)
+; Uploads all 512 routed experts of moe_idx contiguously as [w1_tr | w2_tr]
+; (M5_EXP_SLOT_BYTES = 2,555,904 B/slot) into Pool B GTT via ping-pong k_vram_copy.
+; ----------------------------------------------------------------------------
+upload_moe_stream_pool_b:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,24                  ; [rsp+0]=moe_idx, [rsp+8]=dst_base_va (16B aligned)
+
+    mov [rsp+0],rdi
+    mov eax,edi
+    imul rax,rax,(M5_N_EXPERTS * M5_EXP_SLOT_BYTES)
+    add rax,[g_ws_pool_b_va]
+    mov [rsp+8],rax             ; dst_base_va for moe_idx
+
+    ; r12 = &h_exp_ptrs[moe_idx][0][0]
+    mov eax,edi
+    imul r12,rax,(M5_N_EXPERTS * 6 * 8)
+    lea rax,[h_exp_ptrs]
+    add r12,rax
+
+    xor r13d,r13d               ; e = 0..511
+.sb_lp:
+    cmp r13d,M5_N_EXPERTS
+    jae .sb_done
+
+    ; Batch up to 3 experts per 8 MiB ping-pong slot (3 * 2,555,904 = 7,667,712 B < 8 MiB)
+    mov r14d,M5_N_EXPERTS
+    sub r14d,r13d
+    cmp r14d,3
+    jbe .sb_cnt_ok
+    mov r14d,3
+.sb_cnt_ok:
+    mov eax,[gtt_ping]
+    imul r15,rax,M5_GTT_SLOT_BYTES
+    add r15,[gtt_up_buf]        ; r15 = ping-pong GTT staging buffer
+
+    ; Queue 2 * cnt tasks: [w1_tr | w2_tr] contiguous per expert
+    call ld_get_ns
+    mov [rsp+16],rax
+    lea r8,[g_tasks]
+    xor r9d,r9d                 ; task_cnt
+    mov rdi,r15                 ; dst cursor in gtt_up_buf
+    xor ebx,ebx                 ; i = 0..cnt-1
+.sb_t_lp:
+    cmp ebx,r14d
+    jae .sb_t_go
+    lea rax,[r13+rbx]           ; expert_id
+    imul rax,rax,48
+    add rax,r12                 ; &h_exp_ptrs[moe_idx][e+i][0]
+
+    ; Task A: w1_tr (slot 0)
+    imul r10,r9,24
+    mov [r8+r10+0],rdi
+    mov rsi,[rax+0]
+    mov [r8+r10+8],rsi
+    mov qword [r8+r10+16],M5_EXP_W1_TR_STRIDE
+    inc r9d
+    add rdi,M5_EXP_W1_TR_STRIDE
+
+    ; Task B: w2_tr (slot 3 = +24)
+    imul r10,r9,24
+    mov [r8+r10+0],rdi
+    mov rsi,[rax+24]
+    mov [r8+r10+8],rsi
+    mov qword [r8+r10+16],M5_EXP_W2_TR_STRIDE
+    inc r9d
+    add rdi,M5_EXP_W2_TR_STRIDE
+
+    inc ebx
+    jmp .sb_t_lp
+.sb_t_go:
+    mov [g_task_cnt],r9d
+    call pool_dispatch_copy
+    call ld_get_ns
+    sub rax,[rsp+16]
+    add [ld_t_moe_copy_ns],rax
+
+    ; Wait for previous GPU copy batch
+    call ld_get_ns
+    mov [rsp+16],rax
+    cmp dword [gtt_inflight],0
+    je .sb_nowait
+    call kfd_mgpu_sync_all
+    test eax,eax
+    js .sb_err
+.sb_nowait:
+    ; Enqueue k_vram_copy on GPU 0 -> Pool B slot
+    mov eax,[gtt_ping]
+    shl eax,7                   ; ping * 2 * 64
+    add rax,[gtt_up_buf]
+    add rax,M5_GTT_KA_OFF
+    mov r8,rax
+
+    mov rax,r13
+    imul rax,rax,M5_EXP_SLOT_BYTES
+    add rax,[rsp+8]             ; dst_pool_b + e * M5_EXP_SLOT_BYTES
+    mov [r8+0],rax
+    mov [r8+8],r15              ; src_gtt
+    mov eax,r14d
+    imul eax,eax,M5_EXP_SLOT_BYTES
+    mov [r8+16],eax             ; n_bytes
+    mov dword [r8+20],0
+    mov qword [r8+24],0
+
+    xor edi,edi
+    lea rsi,[k_vram_copy]
+    mov rdx,r8
+    mov ecx,(128 * 256)
+    mov r8d,256
+    xor r9d,r9d
+    call kfd_mgpu_enqueue_sys
+    test eax,eax
+    js .sb_err
+    call kfd_mgpu_kick_all
+    mov dword [gtt_inflight],1
+    xor dword [gtt_ping],1
+
+    call ld_get_ns
+    sub rax,[rsp+16]
+    add [ld_t_moe_dma_ns],rax
+
+    add r13d,r14d
+    jmp .sb_lp
+
+.sb_done:
+    add rsp,24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.sb_err:
+    mov edi,0xBAD00007
+    jmp m5_fatal
+
+; ----------------------------------------------------------------------------
 ; upload_all_moe_parallel(): streams all 29 MoE layers to all ranks in parallel
 ; ----------------------------------------------------------------------------
 upload_all_moe_parallel:
@@ -2145,7 +2403,15 @@ upload_all_moe_parallel:
     test r12d,r12d
     js .next
 
-    ; 6 contiguous expert arrays for MoE layer r12d (grouped layer ebx)
+    cmp dword [g_ws_active],0
+    je .up_static
+
+    ; Streaming mode: upload interleaved [w1_tr | w2_tr] -> Pool B RAM, scales -> VRAM
+    mov edi,r12d
+    call upload_moe_stream_pool_b
+    jmp .up_scales
+
+.up_static:
     mov edi,r12d
     mov esi,ebx
     xor edx,edx
@@ -2160,6 +2426,7 @@ upload_all_moe_parallel:
     mov r8d,M5LayerGPU.exp_w2_trellis
     call upload_moe_slot_parallel
 
+.up_scales:
     mov edi,r12d
     mov esi,ebx
     mov edx,8
@@ -2227,6 +2494,31 @@ m5_load_model:
     mov [g_weight_vram_bgt],rdx
     mov dword [g_moe_vram_cnt],0
     mov dword [g_moe_gtt_cnt],0
+    mov dword [g_ws_active],0
+    mov dword [g_ws_pool_a_slots],0
+    mov qword [g_ws_pool_a_va],0
+    mov qword [g_ws_pool_b_va],0
+    mov qword [g_ws_ptr_table],0
+
+    ; Auto-activate dynamic Pool A VRAM + Pool B RAM streaming on 1x discrete GPU
+    ; when all 29 MoE layers (~40.4 GiB total weights) exceed weight_vram_budget.
+    cmp dword [g_m5_tp],1
+    jne .ws_decide_done
+    cmp dword [g_ws_no_stream],0
+    jne .ws_decide_done
+    mov rax,[g_weight_vram_bgt]
+    test rax,rax
+    jz .ws_decide_done
+    mov rcx,43340000000         ; ~40.36 GiB (4.75 GiB trunk + 29 * 1.228 GiB MoE)
+    cmp rax,rcx
+    jae .ws_decide_done
+    mov rdi,(M5_WS_N_RECORDS * 8)
+    call kfd_mgpu_alloc_shared
+    test rax,rax
+    jz .ws_decide_done
+    mov [g_ws_ptr_table],rax
+    mov dword [g_ws_active],1
+.ws_decide_done:
 
     ; Allocate 16 MiB host staging buffer via anonymous mmap
     xor edi,edi
@@ -2522,6 +2814,9 @@ m5_load_model:
     lea r8,[layer_to_dsa]
     movsx eax,byte [r8+r14]
     mov [r13+M5LayerGPU.dsa_idx],eax
+    lea r8,[layer_to_moe]
+    movsx eax,byte [r8+r14]
+    mov [r13+M5LayerGPU.moe_idx],eax
 
     ; Common wide-residual + norms
     UP_HREC r15+HLayer.attn_norm,  r13+M5LayerGPU.attn_norm
@@ -2601,6 +2896,45 @@ m5_load_model:
     jmp .rank_lp
 
 .all_done:
+    ; If dynamic VRAM streaming is active, allocate Pool A VRAM & Pool B RAM now
+    ; (trunk + all 29 MoE scale arrays are already accounted for in cur_rank_vram_used).
+    cmp dword [g_ws_active],0
+    je .ws_pools_done
+    mov rax,[g_weight_vram_bgt]
+    sub rax,[cur_rank_vram_used]
+    jbe .serr
+    mov ecx,[g_ws_vram_gb_opt]
+    test ecx,ecx
+    jz .ws_bgt_ok
+    mov rdx,rcx
+    shl rdx,30
+    cmp rdx,rax
+    cmovb rax,rdx
+.ws_bgt_ok:
+    xor edx,edx
+    mov rcx,M5_EXP_SLOT_BYTES
+    div rcx                     ; rax = n_vram_slots
+    cmp rax,64
+    jb .serr
+    mov rcx,(M5_WS_N_RECORDS - 1)
+    cmp rax,rcx
+    cmova rax,rcx
+    mov [g_ws_pool_a_slots],eax
+    imul rsi,rax,M5_EXP_SLOT_BYTES
+    mov edi,1                   ; VRAM
+    call m5_alloc_contig_mgpu
+    test rax,rax
+    jz .serr
+    mov [g_ws_pool_a_va],rax
+
+    mov edi,0                   ; GTT
+    mov rsi,(M5_WS_N_RECORDS * M5_EXP_SLOT_BYTES)
+    call m5_alloc_contig_mgpu
+    test rax,rax
+    jz .serr
+    mov [g_ws_pool_b_va],rax
+.ws_pools_done:
+
     call upload_all_moe_parallel
     call pool_stop
     ; Release host staging buffer (only used during weight slicing/upload)

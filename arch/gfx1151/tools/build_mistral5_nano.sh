@@ -71,6 +71,7 @@ build_native "$M5_GFX11/kernels/k_m5_exl3_k12.s"  k_m5_exl3_k12        "$KBIN/k_
 build_native "$M5_GFX11/kernels/k_m5_exl3_k12.s"  k_m5_exl3_k12_crelu2 "$KBIN/k_m5_exl3_k12_crelu2.bin" --defsym FUSE_CRELU2=1
 build_native "$M5_GFX11/kernels/k_m5_moe_w1_k6.s" k_m5_moe_w1_k6       "$KBIN/k_m5_moe_w1_k6.bin"
 build_native "$M5_GFX11/kernels/k_m5_moe_w2_k7.s" k_m5_moe_w2_k7       "$KBIN/k_m5_moe_w2_k7.bin"
+build_native "$M5_GFX11/kernels/k_stream_copy.s"  k_stream_copy        "$KBIN/k_stream_copy.bin"
 
 echo "=== [4/5] Lowering 9 WMMA / software-OCP-FP8 kernels (7 prefill + 2 Split-S/KV DSA) -> gfx1151 ==="
 NASM="$NASM" LLVM="$LLVM" python3 -I "$M5_GFX11/translate_pf_wmma.py" "$WORK/pf_wmma" "$M5_GFX12/kernels/k_m5_dsa_score_topk.asm"
@@ -141,14 +142,16 @@ W=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs "-DM5_MAX_SEQ=$MAX
 
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd_mgpu.asm -o build/kfd_mgpu.o
-"$NASM" "${W[@]}" -I.. -I. -f elf64 safetensors_m5.asm -o build/safetensors_m5.o
-"$NASM" "${W[@]}" -I.. -I. -f elf64 main.asm -o build/main.o
-"$NASM" "${W[@]}" -DSERVE_STDIN -I.. -I. -f elf64 main.asm -o build/main_serve.o
+"$NASM" -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I"$PORT/serving" -f elf64 "$PORT/serving/weight_stream.asm" -o build/weight_stream.o
+"$NASM" -DWS_KFD_MGPU -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I"$PORT/serving" -f elf64 "$PORT/serving/ws_kfd_copy.asm" -o build/ws_kfd_copy.o
+"$NASM" "${W[@]}" -I.. -I"$PORT/serving" -I. -f elf64 safetensors_m5.asm -o build/safetensors_m5.o
+"$NASM" "${W[@]}" -I.. -I"$PORT/serving" -I. -f elf64 main.asm -o build/main.o
+"$NASM" "${W[@]}" -DSERVE_STDIN -I.. -I"$PORT/serving" -I. -f elf64 main.asm -o build/main_serve.o
 
 ld -static -nostdlib -z noexecstack -o build/mistral5_nano_gfx1151 \
-  build/main.o build/safetensors_m5.o build/kfd_mgpu.o build/kfd.o
+  build/main.o build/safetensors_m5.o build/kfd_mgpu.o build/kfd.o build/weight_stream.o build/ws_kfd_copy.o
 ld -static -nostdlib -z noexecstack -o build/mistral5_nano_gfx1151_serve \
-  build/main_serve.o build/safetensors_m5.o build/kfd_mgpu.o build/kfd.o
+  build/main_serve.o build/safetensors_m5.o build/kfd_mgpu.o build/kfd.o build/weight_stream.o build/ws_kfd_copy.o
 
 "$NASM" "${W[@]}" -I.. -I. -f elf64 test_exl3_kernels.asm -o build_ktest/test_exl3_kernels.o
 ld -static -nostdlib -z noexecstack -o build_ktest/test_exl3_kernels_gfx1151 \

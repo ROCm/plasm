@@ -7,7 +7,7 @@
 # Zero libc, zero ROCm, zero HIP, zero C code. Direct /dev/kfd PM4.
 # ============================================================================
 ROOT := ../../../..
-NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I. -Ikernels/
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/serving/ -I. -Ikernels/
 BUILD := build
 OBJDUMP ?= $(shell if [ -x /opt/rocm/llvm/bin/llvm-objdump ]; then echo /opt/rocm/llvm/bin/llvm-objdump; elif [ -x /usr/lib/llvm-21/bin/llvm-objdump ]; then echo /usr/lib/llvm-21/bin/llvm-objdump; else which llvm-objdump; fi)
 
@@ -48,7 +48,7 @@ KERNELS := \
 	k_m5_pf_embed \
 	k_m5_pf_ar_wide_write
 
-KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS)) $(BUILD)/k_m5_exl3_k12_crelu2.bin $(BUILD)/k_m5_pf_exl3_k12_crelu2.bin
+KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS)) $(BUILD)/k_m5_exl3_k12_crelu2.bin $(BUILD)/k_m5_pf_exl3_k12_crelu2.bin $(BUILD)/k_stream_copy.bin
 
 TARGET := $(BUILD)/mistral5_nano_kfd
 TARGET_SERVE := $(BUILD)/mistral5_nano_kfd_serve
@@ -70,8 +70,17 @@ $(BUILD)/k_m5_exl3_k12_crelu2.bin: kernels/k_m5_exl3_k12.asm kernels/exl3_isa.in
 $(BUILD)/k_m5_pf_exl3_k12_crelu2.bin: kernels/k_m5_pf_exl3_k12.asm kernels/exl3_isa.inc kernels/pf_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -DFUSE_CRELU2 -f bin $< -o $@
 
+$(BUILD)/k_stream_copy.bin: $(ROOT)/serving/k_stream_copy.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
+
 $(BUILD)/%.bin: kernels/%.asm kernels/exl3_isa.inc kernels/pf_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/weight_stream.o: $(ROOT)/serving/weight_stream.asm $(ROOT)/serving/weight_stream_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/ws_kfd_copy.o: $(ROOT)/serving/ws_kfd_copy.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -DWS_KFD_MGPU -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
@@ -88,10 +97,10 @@ $(BUILD)/main.o: main.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.
 $(BUILD)/main_serve.o: main.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DSERVE_STDIN -f elf64 $< -o $@
 
-$(TARGET): $(BUILD)/main.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o
+$(TARGET): $(BUILD)/main.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-$(TARGET_SERVE): $(BUILD)/main_serve.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o
+$(TARGET_SERVE): $(BUILD)/main_serve.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(TARGET) $(TARGET_SERVE)

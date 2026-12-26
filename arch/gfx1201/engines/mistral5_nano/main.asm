@@ -21,6 +21,7 @@ default rel
 
 %include "kfd_consts.inc"
 %include "m5_consts.inc"
+%include "weight_stream_consts.inc"
 
 extern kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_fini, kfd_mgpu_p2p
 extern kfd_mgpu_vram_bytes
@@ -32,6 +33,13 @@ extern kfd_print_str, kfd_print_hex64
 
 extern m5_load_model, m5_embed_token
 extern g_m5_layers, g_m5_globals, g_m5_tp, g_m5_layer_flags
+extern g_ws_no_stream, g_ws_vram_gb_opt, g_ws_active, g_ws_pool_a_slots
+extern g_ws_pool_a_va, g_ws_pool_b_va, g_ws_ptr_table
+
+extern ws_meta_size, ws_init, ws_destroy, ws_preload_host, ws_poll
+extern ws_prefetch_batch, ws_wait_batch, ws_unpin_batch, ws_get_stats
+extern ws_kfd_copy_init, ws_kfd_copy_submit, ws_kfd_copy_flush
+extern ws_kfd_copy_done, ws_kfd_copy_fini
 
 %ifndef SYS_exit_group
 %define SYS_exit_group      231
@@ -79,6 +87,9 @@ extern g_m5_layers, g_m5_globals, g_m5_tp, g_m5_layer_flags
 %define GTT_ARGMAX_OUT      0x501000            ; 4 KiB (slot*128 + rank*64 + tok*8 -> {f32 val, u32 idx})
 %define GTT_DRAFT_TOKS      0x501E00            ; 64 B (u32[4] GPU-written draft_toks[cur, d0, d1, d2])
 %define GTT_EMB_STAGE       0x502000            ; 128 KiB (f32[8, 3072] CPU->GPU coherent)
+%define GTT_WS_DEC_LOG      0x530000            ; 16 KiB (32 x u32[128] routed expert logs)
+%define GTT_WS_PF_HIST      0x540000            ; 58 KiB (29 x u32[512] prefill histograms)
+%define GTT_WS_COPY_BIN     0x550000            ; 4 KiB (k_stream_copy executable coherent GTT)
 
 %define MAX_PROMPT_TOKS     M5_MAX_SEQ_LIMIT
 %define MAX_GEN_TOKS        32768
@@ -139,6 +150,11 @@ align 256
 k_code_end:
 K_CODE_SZ equ (k_code_end - k_code_start)
 
+align 256
+k_stream_copy_bin: incbin "build/k_stream_copy.bin"
+k_stream_copy_end:
+K_STREAM_COPY_SZ equ (k_stream_copy_end - k_stream_copy_bin)
+
 ; Default CLI strings and test prompt ("17 * 23 =")
 def_model_dir:  db '/home/tea/plasm-work/models/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8',0
 def_dump_out:   db 'm5_dump.bin',0
@@ -161,6 +177,9 @@ opt_min_p:      db '--min-p',0
 opt_seed:       db '--seed',0
 opt_pf_chunk:   db '--pf-chunk',0
 opt_max_seq:    db '--max-seq',0
+opt_no_stream:  db '--no-stream',0
+opt_ws_vram_gb: db '--stream-vram-gb',0
+opt_ws_promote: db '--stream-promote',0
 env_model_pfx:  db 'PLASM_MODEL_DIR=',0
 m_ctx:          db 'C:',0
 m_ready:        db 'READY',10,0
@@ -210,6 +229,15 @@ m_dec_4:        db ' steps=',0
 m_dec_5:        db ' drafted=',0
 m_dec_6:        db ' accepted=',0
 m_dec_7:        db ' accept_pct=',0
+m_ws_ban1:      db '[m5] ws: mode=RAM->VRAM pool_a_slots=',0
+m_ws_ban2:      db ' (',0
+m_ws_ban3:      db ' MiB) pool_b_slots=14848 (36192 MiB) promote_thresh=',0
+m_ws_dec_hdr:   db '[m5] ws_decode: vram_hits=',0
+m_ws_tot_hdr:   db '[m5] ws_total: vram_hits=',0
+m_ws_st_m:      db ' vram_misses=',0
+m_ws_st_p:      db ' hit_pct=',0
+m_ws_st_h:      db ' h2d_prom=',0
+m_ws_st_e:      db ' vram_evict=',0
 m_dumped:       db '[m5] dumped layer ',0
 m_to:           db ' to ',0
 m_err_fatal:    db '[m5] FATAL code=0x',0
@@ -352,6 +380,22 @@ g_logits_buf:       resd M5_VOCAB
 g_cand_val:         resd M5_MAX_CAND
 g_cand_idx:         resd M5_MAX_CAND
 g_cand_prob:        resd M5_MAX_CAND
+
+; Dynamic Pool A VRAM + Pool B RAM weight streaming state
+alignb 64
+g_ws:               resb WsEngine_size
+alignb 64
+g_ws_copy:          resb 128            ; WsKfdCopy_size = 128 B
+g_ws_stats_pref:    resb WsStats_size
+g_ws_stats_cur:     resb WsStats_size
+g_ws_meta_ptr:      resq 1
+g_ws_meta_sz:       resq 1
+g_ws_inited:        resd 1
+g_ws_promote_thresh: resd 1
+g_ws_mtp_slot:      resd 1
+                    resd 1
+g_ws_batch_ids:     resd M5_WS_N_RECORDS
+g_ws_prom_ids:      resd 512
 
 ; ============================================================================
 ; Code
@@ -2034,7 +2078,19 @@ enq_moe_routed_rank:
     mov [rax + 0x3C], edx       ; tp
     mov [rax + 0x40], r12d      ; rank
     mov dword [rax + 0x44], 0
-    mov qword [rax + 0x48], 0
+    xor rdx, rdx
+    cmp dword [g_ws_active], 0
+    je .mr_nolog
+    mov edx, [r15 + M5LayerGPU.moe_idx]
+    cmp edx, 28
+    jne .mr_slot_ok
+    add edx, [g_ws_mtp_slot]
+.mr_slot_ok:
+    shl rdx, 9                  ; slot * 512
+    add rdx, [g_gtt]
+    add rdx, GTT_WS_DEC_LOG
+.mr_nolog:
+    mov [rax + 0x48], rdx
 
     mov edi, r12d
     lea rsi, [k_router_top10]
@@ -2064,7 +2120,11 @@ enq_moe_routed_rank:
     mov [rax + 0x30], rdx
     lea rdx, [rbx + ACT_UNIQ_SLOTS]
     mov [rax + 0x38], rdx
-    mov dword [rax + 0x40], M5_EXP_W1_TR_STRIDE
+    mov edx, M5_EXP_W1_TR_STRIDE
+    mov ecx, M5_STRIDE_PTR_TABLE
+    cmp dword [g_ws_active], 0
+    cmovne edx, ecx
+    mov [rax + 0x40], edx
     mov dword [rax + 0x44], M5_LATENT_DIM
     mov dword [rax + 0x48], (M5_TOPK_EXPERTS * M5_EXPERT_HIDDEN * 4)
     mov dword [rax + 0x4C], 0
@@ -2102,7 +2162,11 @@ enq_moe_routed_rank:
     mov [rax + 0x38], rdx
     lea rdx, [rbx + ACT_UNIQ_SLOTS]
     mov [rax + 0x40], rdx
-    mov dword [rax + 0x48], M5_EXP_W2_TR_STRIDE
+    mov edx, M5_EXP_W2_TR_STRIDE
+    mov ecx, M5_STRIDE_PTR_TABLE
+    cmp dword [g_ws_active], 0
+    cmovne edx, ecx
+    mov [rax + 0x48], edx
     mov [rax + 0x4C], r14d      ; n_tok = B
     mov [rax + 0x54], ebp       ; max_u = B * 10
     imul edx, r14d, (M5_LATENT_DIM * 4)
@@ -3006,7 +3070,19 @@ enq_me_interleaved_rank:
     mov [rax + 0x3C], edx
     mov [rax + 0x40], r12d
     mov dword [rax + 0x44], 0
-    mov qword [rax + 0x48], 0
+    xor rdx, rdx
+    cmp dword [g_ws_active], 0
+    je .w3_nolog
+    mov edx, [r15 + M5LayerGPU.moe_idx]
+    cmp edx, 28
+    jne .w3_slot_ok
+    add edx, [g_ws_mtp_slot]
+.w3_slot_ok:
+    shl rdx, 9                  ; slot * 512
+    add rdx, [g_gtt]
+    add rdx, GTT_WS_DEC_LOG
+.w3_nolog:
+    mov [rax + 0x48], rdx
     mov edi, r12d
     lea rsi, [k_router_top10]
     mov rdx, rax
@@ -3203,7 +3279,11 @@ enq_me_interleaved_rank:
     mov [rax + 0x30], rdx
     lea rdx, [rbx + ACT_UNIQ_SLOTS]
     mov [rax + 0x38], rdx
-    mov dword [rax + 0x40], M5_EXP_W1_TR_STRIDE
+    mov edx, M5_EXP_W1_TR_STRIDE
+    mov ecx, M5_STRIDE_PTR_TABLE
+    cmp dword [g_ws_active], 0
+    cmovne edx, ecx
+    mov [rax + 0x40], edx
     mov dword [rax + 0x44], M5_LATENT_DIM
     mov dword [rax + 0x48], (M5_TOPK_EXPERTS * M5_EXPERT_HIDDEN * 4)
     mov dword [rax + 0x4C], 0
@@ -3304,7 +3384,11 @@ enq_me_interleaved_rank:
     mov [rax + 0x38], rdx
     lea rdx, [rbx + ACT_UNIQ_SLOTS]
     mov [rax + 0x40], rdx
-    mov dword [rax + 0x48], M5_EXP_W2_TR_STRIDE
+    mov edx, M5_EXP_W2_TR_STRIDE
+    mov ecx, M5_STRIDE_PTR_TABLE
+    cmp dword [g_ws_active], 0
+    cmovne edx, ecx
+    mov [rax + 0x48], edx
     mov [rax + 0x4C], r14d
     mov edx, [rsp]              ; U_max
     mov [rax + 0x54], edx
@@ -4454,6 +4538,10 @@ run_trunk_step:
 .no_lmh_prof:
     call sync_and_reset_ka
     add [g_trunk_pos], r12d
+    cmp dword [g_ws_active], 0
+    je .tr_no_ws
+    call m5_ws_step_decode
+.tr_no_ws:
 
     pop r15
     pop r14
@@ -5206,7 +5294,15 @@ enq_pf_moe_routed_rank:
     mov [rax + 0x5C], edx
     lea rdx, [rbx + PF_SORTED_SLOT]
     mov [rax + 0x60], rdx
-    mov qword [rax + 0x68], 0
+    xor rdx, rdx
+    cmp dword [g_ws_active], 0
+    je .pf_nohist
+    mov edx, [r15 + M5LayerGPU.moe_idx]
+    shl rdx, 11                 ; moe_idx * 512 * 4 = moe_idx * 2048
+    add rdx, [g_gtt]
+    add rdx, GTT_WS_PF_HIST
+.pf_nohist:
+    mov [rax + 0x68], rdx
 
     mov edi, r12d
     lea rsi, [k_pf_router_sort]
@@ -5283,7 +5379,11 @@ enq_pf_moe_routed_rank:
     mov [rax + 0x40], rdx
     lea rdx, [rbx + PF_META]
     mov [rax + 0x48], rdx
-    mov dword [rax + 0x50], M5_EXP_W1_TR_STRIDE
+    mov edx, M5_EXP_W1_TR_STRIDE
+    mov ecx, M5_STRIDE_PTR_TABLE
+    cmp dword [g_ws_active], 0
+    cmovne edx, ecx
+    mov [rax + 0x50], edx
     mov dword [rax + 0x54], M5_LATENT_DIM
     mov rdx, [r15 + M5LayerGPU.exp_w2_suh]
     mov [rax + 0x58], rdx       ; fused w2_suh + FWHT128 -> exp_mid_q8
@@ -5320,7 +5420,11 @@ enq_pf_moe_routed_rank:
     mov [rax + 0x48], rdx
     lea rdx, [rbx + PF_META]
     mov [rax + 0x50], rdx
-    mov dword [rax + 0x58], M5_EXP_W2_TR_STRIDE
+    mov edx, M5_EXP_W2_TR_STRIDE
+    mov ecx, M5_STRIDE_PTR_TABLE
+    cmp dword [g_ws_active], 0
+    cmovne edx, ecx
+    mov [rax + 0x58], edx
     mov dword [rax + 0x5C], 1   ; flags = 1 (exp_mid_q8)
     lea rdx, [rbx + PF_SORTED_SLOT]
     mov [rax + 0x60], rdx
@@ -6397,6 +6501,11 @@ run_prefill_chunk:
 .pf_sync:
     call sync_and_reset_ka
     add [g_trunk_pos], r12d
+    cmp dword [g_ws_active], 0
+    je .pf_no_ws
+    mov edi, r12d
+    call m5_ws_step_prefill
+.pf_no_ws:
 
     pop r15
     pop r14
@@ -6429,6 +6538,14 @@ run_mtp_draft_step:
 
     mov r12, rdi                ; h_off inside act_vram
     mov r13d, esi               ; next_tok_id (or 0x80000000 | slot_id for nosync)
+    xor eax, eax
+    test r13d, r13d
+    jns .mtp_ws_sl_ok
+    mov eax, r13d
+    and eax, 3
+    dec eax
+.mtp_ws_sl_ok:
+    mov [g_ws_mtp_slot], eax
 
     ; Embed single token -> GTT_EMB_STAGE (only in legacy synced mode)
     PROF_BEGIN
@@ -6766,6 +6883,605 @@ run_gdp_rollback_all:
     pop rbx
     ret
 
+; ============================================================================
+; Dynamic Pool A VRAM + Pool B RAM Weight Streaming Integration
+;   Uses hardened serving/weight_stream.asm + serving/ws_kfd_copy.asm (Queue #2).
+;   Zero-sync GPU compute: ptr_table[14848] always holds valid VRAM or Pool B VA;
+;   Queue #2 H2D promotions overlap asynchronously with Queue #1 compute steps,
+;   and all evictions / ptr_table updates execute strictly while Queue #1 is idle.
+; ============================================================================
+
+; m5_ws_init(): initializes Queue #2, weight_stream Pool A/B, pre-warms Pool A.
+m5_ws_init:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 168                ; [rsp+0..143]=WsConfig (144B), 16B aligned
+
+    cmp dword [g_ws_active], 0
+    je .wsi_done
+
+    ; Copy k_stream_copy.bin into coherent executable GTT (CPU + GPU readable)
+    mov rdi, [g_gtt]
+    add rdi, GTT_WS_COPY_BIN
+    lea rsi, [k_stream_copy_bin]
+    mov rcx, K_STREAM_COPY_SZ
+    rep movsb
+    sfence
+
+    ; Init Queue #2 async H2D copy engine (wgs_shift=1 -> 2 WGs/job: saturates PCIe with minimal CU contention)
+    lea rdi, [g_ws_copy]
+    mov rsi, [g_gtt]
+    add rsi, GTT_WS_COPY_BIN
+    mov edx, 1
+    call ws_kfd_copy_init
+    test eax, eax
+    jns .wsi_q2_ok
+    mov edi, eax
+    and edi, 0xFFFF
+    or edi, 0xE0400000
+    jmp fatal
+.wsi_q2_ok:
+
+    ; Allocate zeroed metadata arena for weight_stream
+    mov edi, M5_WS_N_RECORDS
+    mov esi, M5_WS_N_RECORDS
+    mov edx, [g_ws_pool_a_slots]
+    call ws_meta_size
+    add rax, 4095
+    and rax, -4096
+    mov [g_ws_meta_sz], rax
+    mov rsi, rax
+    xor edi, edi
+    mov edx, (PROT_READ | PROT_WRITE)
+    mov r10d, (MAP_PRIVATE | MAP_ANONYMOUS)
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, SYS_mmap
+    syscall
+    test rax, rax
+    jns .wsi_meta_ok
+    mov edi, 0xE0000041
+    jmp fatal
+.wsi_meta_ok:
+    mov [g_ws_meta_ptr], rax
+
+    ; Populate WsConfig on stack
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, (WsConfig_size / 8)
+    rep stosq
+    mov dword [rsp + WsConfig.mode], WS_MODE_RAM_TO_VRAM
+    mov dword [rsp + WsConfig.n_records], M5_WS_N_RECORDS
+    mov eax, [g_ws_promote_thresh]
+    mov [rsp + WsConfig.promote_thresh], eax
+    mov dword [rsp + WsConfig.ssd_fd], -1
+    mov qword [rsp + WsConfig.slot_bytes], M5_EXP_SLOT_BYTES
+    mov qword [rsp + WsConfig.host_arena_cpu], 0
+    mov rax, [g_ws_pool_b_va]
+    mov [rsp + WsConfig.host_arena_gpu], rax
+    mov dword [rsp + WsConfig.n_host_slots], M5_WS_N_RECORDS
+    mov eax, [g_ws_pool_a_slots]
+    mov [rsp + WsConfig.n_vram_slots], eax
+    mov rax, [g_ws_pool_a_va]
+    mov [rsp + WsConfig.vram_arena_gpu], rax
+    mov rax, [g_ws_meta_ptr]
+    mov [rsp + WsConfig.meta_mem], rax
+    mov rax, [g_ws_meta_sz]
+    mov [rsp + WsConfig.meta_bytes], rax
+    mov rax, [g_ws_ptr_table]
+    mov [rsp + WsConfig.ptr_table_gpu], rax
+    lea rax, [g_ws_copy]
+    mov [rsp + WsConfig.copy_ctx], rax
+    lea rax, [ws_kfd_copy_submit]
+    mov [rsp + WsConfig.copy_submit], rax
+    lea rax, [ws_kfd_copy_done]
+    mov [rsp + WsConfig.copy_done], rax
+    lea rax, [ws_kfd_copy_flush]
+    mov [rsp + WsConfig.copy_flush], rax
+
+    lea rdi, [g_ws]
+    mov rsi, rsp
+    call ws_init
+    test eax, eax
+    jns .wsi_inited
+    mov edi, 0xE0000042
+    jmp fatal
+.wsi_inited:
+    mov dword [g_ws_inited], 1
+
+    ; Register all 14,848 experts permanently in Pool B (populates ptr_table -> Pool B)
+    xor ebx, ebx
+.wsi_pl_lp:
+    cmp ebx, M5_WS_N_RECORDS
+    jae .wsi_pl_done
+    lea rdi, [g_ws]
+    mov esi, ebx
+    mov edx, ebx
+    call ws_preload_host
+    inc ebx
+    jmp .wsi_pl_lp
+.wsi_pl_done:
+
+    ; Pre-warm Pool A evenly round-robin across all 29 MoE layers (batches of 64)
+    mov r12d, [g_ws_pool_a_slots] ; target fill count
+    xor r13d, r13d                ; filled so far
+    xor r14d, r14d                ; expert e = 0..511
+    xor r15d, r15d                ; batch_cnt = 0
+.wsi_warm_e:
+    cmp r13d, r12d
+    jae .wsi_warm_flush_tail
+    cmp r14d, M5_N_EXPERTS
+    jae .wsi_warm_flush_tail
+    xor ebx, ebx                  ; moe_idx = 0..28
+.wsi_warm_m:
+    cmp ebx, M5_N_MOE_TOTAL
+    jae .wsi_warm_e_next
+    cmp r13d, r12d
+    jae .wsi_warm_flush_tail
+    mov eax, ebx
+    shl eax, 9                    ; moe_idx * 512
+    add eax, r14d                 ; rec_id
+    lea rdx, [g_ws_batch_ids]
+    mov [rdx + r15 * 4], eax
+    inc r15d
+    inc r13d
+    cmp r15d, 64
+    jb .wsi_warm_m_next
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r15d
+    mov ecx, WS_FLAG_FORCE_VRAM
+    call ws_prefetch_batch
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r15d
+    mov ecx, WS_FLAG_FORCE_VRAM
+    xor r8d, r8d
+    call ws_wait_batch
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r15d
+    call ws_unpin_batch
+    xor r15d, r15d
+.wsi_warm_m_next:
+    inc ebx
+    jmp .wsi_warm_m
+.wsi_warm_e_next:
+    inc r14d
+    jmp .wsi_warm_e
+
+.wsi_warm_flush_tail:
+    test r15d, r15d
+    jz .wsi_warm_done
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r15d
+    mov ecx, WS_FLAG_FORCE_VRAM
+    call ws_prefetch_batch
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r15d
+    mov ecx, WS_FLAG_FORCE_VRAM
+    xor r8d, r8d
+    call ws_wait_batch
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r15d
+    call ws_unpin_batch
+.wsi_warm_done:
+    ; Reset stats & hits after initial pre-warm so telemetry reflects inference only
+    lea rdi, [g_ws + WsEngine.stats]
+    xor eax, eax
+    mov ecx, (WsStats_size / 8)
+    rep stosq
+    mov rdx, [g_ws + WsEngine.recs]
+    xor ecx, ecx
+.wsi_zh_lp:
+    cmp ecx, M5_WS_N_RECORDS
+    jae .wsi_zh_done
+    mov rax, rcx
+    shl rax, 5
+    mov dword [rdx + rax + WsRecState.hits], 0
+    inc ecx
+    jmp .wsi_zh_lp
+.wsi_zh_done:
+
+    ; Init GTT_WS_DEC_LOG sentinels and zero GTT_WS_PF_HIST
+    mov rdx, [g_gtt]
+    add rdx, GTT_WS_DEC_LOG
+    xor ecx, ecx
+.wsi_zl:
+    mov rax, rcx
+    shl rax, 9
+    mov dword [rdx + rax], 0xFFFFFFFF
+    inc ecx
+    cmp ecx, 32
+    jb .wsi_zl
+    mov rdi, [g_gtt]
+    add rdi, GTT_WS_PF_HIST
+    xor eax, eax
+    mov ecx, (M5_WS_N_RECORDS / 2)
+    rep stosq
+    sfence
+
+    ; Print streaming banner
+    lea rdi, [m_ws_ban1]
+    call kfd_print_str
+    mov edi, [g_ws_pool_a_slots]
+    call print_u64
+    lea rdi, [m_ws_ban2]
+    call kfd_print_str
+    mov eax, [g_ws_pool_a_slots]
+    imul rax, rax, M5_EXP_SLOT_BYTES
+    shr rax, 20                 ; MiB
+    mov rdi, rax
+    call print_u64
+    lea rdi, [m_ws_ban3]
+    call kfd_print_str
+    mov edi, [g_ws_promote_thresh]
+    call print_u64
+    lea rdi, [m_nl]
+    call kfd_print_str
+
+.wsi_done:
+    add rsp, 168
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; m5_ws_step_decode(): called while Queue #1 is IDLE right after sync_and_reset_ka.
+; Reads GTT_WS_DEC_LOG[0..30], retires prior Queue #2 H2D promotions, touches LRU,
+; and launches async Queue #2 H2D promotions for hot Pool B misses.
+m5_ws_step_decode:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    cmp dword [g_ws_inited], 0
+    je .wsd_ret
+    lfence
+
+    mov r12, [g_gtt]
+    add r12, GTT_WS_DEC_LOG
+    lea r13, [g_ws_batch_ids]
+    xor r14d, r14d              ; cnt = 0
+    xor ebx, ebx                ; slot = 0..30
+.wsd_slot:
+    cmp ebx, 31
+    jae .wsd_submit
+    mov rax, rbx
+    shl rax, 9                  ; slot * 512
+    lea r15, [r12 + rax]
+    mov eax, [r15]
+    cmp eax, M5_N_EXPERTS
+    jae .wsd_next_slot          ; empty slot (0xFFFFFFFF)
+    mov ecx, ebx
+    cmp ecx, 28
+    jbe .wsd_m_ok
+    mov ecx, 28                 ; MTP draft slots 28..30 -> moe_idx 28
+.wsd_m_ok:
+    shl ecx, 9                  ; moe_idx * 512
+    xor edx, edx                ; j = 0..127
+.wsd_j:
+    cmp edx, 128
+    jae .wsd_clr
+    mov eax, [r15 + rdx * 4]
+    cmp eax, M5_N_EXPERTS
+    jae .wsd_clr
+    add eax, ecx                ; rec_id = moe_idx * 512 + e
+    mov [r13 + r14 * 4], eax
+    inc r14d
+    inc edx
+    jmp .wsd_j
+.wsd_clr:
+    mov dword [r15], 0xFFFFFFFF
+.wsd_next_slot:
+    inc ebx
+    jmp .wsd_slot
+
+.wsd_submit:
+    test r14d, r14d
+    jz .wsd_poll_only
+    lea rdi, [g_ws]
+    mov rsi, r13
+    mov edx, r14d
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    call ws_prefetch_batch
+    lea rdi, [g_ws]
+    mov rsi, r13
+    mov edx, r14d
+    call ws_unpin_batch
+    sfence
+    jmp .wsd_ret
+
+.wsd_poll_only:
+    lea rdi, [g_ws]
+    call ws_poll
+    sfence
+
+.wsd_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; m5_ws_step_prefill(edi=M): called while Queue #1 is IDLE after each prefill chunk.
+; Touches Pool A MRU for hot experts (count >= max(2, M>>6)) and promotes up to
+; 16 hottest Pool B hub misses per layer asynchronously on Queue #2.
+m5_ws_step_prefill:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 136                ; [rsp+0..63]=best_c[16], [rsp+64..127]=best_id[16] (16B aligned)
+
+    cmp dword [g_ws_inited], 0
+    je .wsp_ret
+    lfence
+
+    mov r12d, edi
+    shr r12d, 6                 ; hot_thresh = max(2, M / 64)
+    cmp r12d, 2
+    jae .wsp_th_ok
+    mov r12d, 2
+.wsp_th_ok:
+
+    lea rdi, [g_ws]
+    call ws_poll
+
+    mov r13, [g_gtt]
+    add r13, GTT_WS_PF_HIST
+    xor r14d, r14d              ; vram_cnt = 0
+    xor r15d, r15d              ; prom_cnt = 0
+    xor ebx, ebx                ; moe_idx = 0..28
+.wsp_moe:
+    cmp ebx, M5_N_MOE_TOTAL
+    jae .wsp_apply
+
+    ; Clear top-16 hottest Pool B misses for this layer
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 8
+    rep stosq
+    mov rax, 0xFFFFFFFFFFFFFFFF
+    mov ecx, 8
+    rep stosq
+
+    mov ebp, ebx
+    shl ebp, 9                  ; base_rec = moe_idx * 512
+    xor ecx, ecx                ; e = 0..511
+.wsp_e:
+    cmp ecx, M5_N_EXPERTS
+    jae .wsp_moe_collect
+    lea eax, [ebp + ecx]        ; rec_id
+    mov edx, [r13 + rax * 4]    ; count
+    mov dword [r13 + rax * 4], 0
+    cmp edx, r12d
+    jb .wsp_e_next
+
+    mov r8, [g_ws + WsEngine.recs]
+    mov r9, rax
+    shl r9, 5
+    cmp dword [r8 + r9 + WsRecState.vram_slot], WS_NONE
+    je .wsp_miss
+    ; Hot Pool A hit: record for MRU touch (no promotion)
+    lea r10, [g_ws_batch_ids]
+    mov [r10 + r14 * 4], eax
+    inc r14d
+    jmp .wsp_e_next
+
+.wsp_miss:
+    ; Keep top-16 highest-count Pool B misses for this layer
+    mov r8d, [rsp + 0]
+    xor r9d, r9d                ; min_idx = 0
+    mov r10d, 1
+.wsp_fmin:
+    mov r11d, [rsp + r10 * 4]
+    cmp r11d, r8d
+    jae .wsp_fmin_nx
+    mov r8d, r11d
+    mov r9d, r10d
+.wsp_fmin_nx:
+    inc r10d
+    cmp r10d, 16
+    jb .wsp_fmin
+    cmp edx, r8d
+    jbe .wsp_e_next
+    mov [rsp + r9 * 4], edx
+    mov [rsp + 64 + r9 * 4], eax
+
+.wsp_e_next:
+    inc ecx
+    jmp .wsp_e
+
+.wsp_moe_collect:
+    ; Append up to 16 hottest misses of this layer to g_ws_prom_ids
+    xor ecx, ecx
+.wsp_mc_lp:
+    cmp ecx, 16
+    jae .wsp_moe_next
+    mov eax, [rsp + 64 + rcx * 4]
+    cmp eax, M5_WS_N_RECORDS
+    jae .wsp_mc_nx
+    cmp r15d, 512
+    jae .wsp_mc_nx
+    ; Ensure prefill hub expert meets promote_thresh on this batch
+    mov r8, [g_ws + WsEngine.recs]
+    mov r9, rax
+    shl r9, 5
+    mov edx, [g_ws_promote_thresh]
+    dec edx
+    cmp [r8 + r9 + WsRecState.hits], edx
+    jae .wsp_mc_add
+    mov [r8 + r9 + WsRecState.hits], edx
+.wsp_mc_add:
+    lea r10, [g_ws_prom_ids]
+    mov [r10 + r15 * 4], eax
+    inc r15d
+.wsp_mc_nx:
+    inc ecx
+    jmp .wsp_mc_lp
+
+.wsp_moe_next:
+    inc ebx
+    jmp .wsp_moe
+
+.wsp_apply:
+    test r14d, r14d
+    jz .wsp_do_prom
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r14d
+    mov ecx, (WS_FLAG_NO_PROMOTE | WS_FLAG_ALLOW_DIRECT_GTT)
+    call ws_prefetch_batch
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_batch_ids]
+    mov edx, r14d
+    call ws_unpin_batch
+.wsp_do_prom:
+    test r15d, r15d
+    jz .wsp_sfence
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_prom_ids]
+    mov edx, r15d
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    call ws_prefetch_batch
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_prom_ids]
+    mov edx, r15d
+    call ws_unpin_batch
+.wsp_sfence:
+    sfence
+
+.wsp_ret:
+    add rsp, 136
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; m5_ws_print_row(rdi=hdr_str, rsi=hits, rdx=misses, rcx=h2d, r8=evict)
+m5_ws_print_row:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rsi                ; hits
+    mov r12, rdx                ; misses
+    mov r13, rcx                ; h2d
+    mov r14, r8                 ; evict
+    call kfd_print_str
+    mov rdi, rbx
+    call print_u64
+    lea rdi, [m_ws_st_m]
+    call kfd_print_str
+    mov rdi, r12
+    call print_u64
+    lea rdi, [m_ws_st_p]
+    call kfd_print_str
+    lea rcx, [rbx + r12]
+    test rcx, rcx
+    jz .wsr_z
+    mov rax, rbx
+    imul rax, rax, 10000
+    xor edx, edx
+    div rcx
+    mov rdi, rax
+    call print_fixed2
+    jmp .wsr_h2d
+.wsr_z:
+    xor edi, edi
+    call print_fixed2
+.wsr_h2d:
+    lea rdi, [m_ws_st_h]
+    call kfd_print_str
+    mov rdi, r13
+    call print_u64
+    lea rdi, [m_ws_st_e]
+    call kfd_print_str
+    mov rdi, r14
+    call print_u64
+    lea rdi, [m_nl]
+    call kfd_print_str
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; m5_ws_print_stats(): prints decode-window and total Pool A streaming stats.
+m5_ws_print_stats:
+    push rbx
+    cmp dword [g_ws_inited], 0
+    je .wsps_done
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_stats_cur]
+    call ws_get_stats
+
+    ; Decode-only delta
+    lea rdi, [m_ws_dec_hdr]
+    mov rsi, [g_ws_stats_cur + WsStats.vram_hits]
+    sub rsi, [g_ws_stats_pref + WsStats.vram_hits]
+    mov rdx, [g_ws_stats_cur + WsStats.vram_misses]
+    sub rdx, [g_ws_stats_pref + WsStats.vram_misses]
+    mov rcx, [g_ws_stats_cur + WsStats.h2d_copies]
+    sub rcx, [g_ws_stats_pref + WsStats.h2d_copies]
+    mov r8,  [g_ws_stats_cur + WsStats.vram_evictions]
+    sub r8,  [g_ws_stats_pref + WsStats.vram_evictions]
+    call m5_ws_print_row
+
+    ; Total
+    lea rdi, [m_ws_tot_hdr]
+    mov rsi, [g_ws_stats_cur + WsStats.vram_hits]
+    mov rdx, [g_ws_stats_cur + WsStats.vram_misses]
+    mov rcx, [g_ws_stats_cur + WsStats.h2d_copies]
+    mov r8,  [g_ws_stats_cur + WsStats.vram_evictions]
+    call m5_ws_print_row
+.wsps_done:
+    pop rbx
+    ret
+
+; m5_ws_fini(): drain Queue #2 and tear down weight_stream BEFORE kfd_mgpu_fini.
+m5_ws_fini:
+    push rbx
+    cmp dword [g_ws_inited], 0
+    je .wsf_done
+    lea rdi, [g_ws_copy]
+    call ws_kfd_copy_fini
+    lea rdi, [g_ws]
+    call ws_destroy
+    mov rdi, [g_ws_meta_ptr]
+    test rdi, rdi
+    jz .wsf_clr
+    mov rsi, [g_ws_meta_sz]
+    mov eax, SYS_munmap
+    syscall
+    mov qword [g_ws_meta_ptr], 0
+.wsf_clr:
+    mov dword [g_ws_inited], 0
+.wsf_done:
+    pop rbx
+    ret
+
 ; ----------------------------------------------------------------------------
 ; Entry Point: CLI parse, GPU/VRAM/GTT init, model load, prefill, decode
 ; ----------------------------------------------------------------------------
@@ -6791,6 +7507,11 @@ _start:
     mov dword [g_pf_chunk], M5_PF_MAX_M
     mov dword [g_max_seq], M5_MAX_SEQ
     mov dword [g_max_seq_explicit], 0
+    mov dword [g_ws_no_stream], 0
+    mov dword [g_ws_vram_gb_opt], 0
+    mov dword [g_ws_promote_thresh], 1
+    mov dword [g_ws_inited], 0
+    mov dword [g_ws_mtp_slot], 0
 %ifdef SERVE_STDIN
     mov dword [g_serve], 1
 %else
@@ -7062,7 +7783,7 @@ _start:
     lea rsi, [opt_max_seq]
     call str_eq
     test eax, eax
-    jz .arg_next
+    jz .chk_nostream
     inc r14
     cmp r14, r12
     jae .args_done
@@ -7084,6 +7805,47 @@ _start:
 .ms_store:
     mov [g_max_seq], eax
     mov dword [g_max_seq_explicit], 1
+    jmp .arg_next
+
+.chk_nostream:
+    mov rdi, rbx
+    lea rsi, [opt_no_stream]
+    call str_eq
+    test eax, eax
+    jz .chk_wsvram
+    mov dword [g_ws_no_stream], 1
+    jmp .arg_next
+
+.chk_wsvram:
+    mov rdi, rbx
+    lea rsi, [opt_ws_vram_gb]
+    call str_eq
+    test eax, eax
+    jz .chk_wsprom
+    inc r14
+    cmp r14, r12
+    jae .args_done
+    mov rdi, [r13 + r14 * 8]
+    call parse_i64
+    cmp rax, 1
+    jl .arg_next
+    mov [g_ws_vram_gb_opt], eax
+    jmp .arg_next
+
+.chk_wsprom:
+    mov rdi, rbx
+    lea rsi, [opt_ws_promote]
+    call str_eq
+    test eax, eax
+    jz .arg_next
+    inc r14
+    cmp r14, r12
+    jae .args_done
+    mov rdi, [r13 + r14 * 8]
+    call parse_i64
+    cmp rax, 1
+    jl .arg_next
+    mov [g_ws_promote_thresh], eax
 
 .arg_next:
     inc r14
@@ -7643,6 +8405,9 @@ _start:
     lea rdi, [m_nl]
     call kfd_print_str
 
+    ; Initialize Pool A VRAM + Pool B RAM dynamic streaming engine (when active)
+    call m5_ws_init
+
     ; Build 2-bit Lloyd-Max head_screen shadow from loaded output_i8/output_scales
     xor ebx, ebx
 .hs_build_rk:
@@ -7989,6 +8754,13 @@ _start:
     lea rdi, [m_nl]
     call kfd_print_str
 .skip_pref_log:
+    ; Snapshot weight_stream stats after prefill so decode-window hit rate is exact
+    cmp dword [g_ws_inited], 0
+    je .ws_snap_skip
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_stats_pref]
+    call ws_get_stats
+.ws_snap_skip:
 
     ; ========================================================================
     ; DECODE LOOP (Plain B=1 if --no-mtp or sampling, else MTP-3 Draft + B=4 Verify)
@@ -8409,11 +9181,13 @@ _start:
 .dec_nl:
     lea rdi, [m_nl]
     call kfd_print_str
+    call m5_ws_print_stats
     cmp dword [g_profile], 0
     je .clean_exit
     call print_profile_table
 
 .clean_exit:
+    call m5_ws_fini
     call kfd_mgpu_fini
     xor edi, edi
     mov eax, SYS_exit_group

@@ -78,6 +78,9 @@
 ; w2: [N=768, K=4096] -> (4096/16)*(768/16)*112 = 256*48*112 = 1,376,256 B
 %define M5_EXP_W1_TR_STRIDE 1179648
 %define M5_EXP_W2_TR_STRIDE 1376256
+%define M5_EXP_SLOT_BYTES   (M5_EXP_W1_TR_STRIDE + M5_EXP_W2_TR_STRIDE) ; 2,555,904 B (39 * 64 KiB)
+%define M5_STRIDE_PTR_TABLE 1       ; stride_trellis == 1 => trellis_base is u64[512] slot VA table
+%define M5_WS_N_RECORDS     (M5_N_MOE_TOTAL * M5_N_EXPERTS)             ; 14,848 routed experts
 %define M5_EXP_W1_SUH_BYTES 1536    ; 768 * 2 (FP16)
 %define M5_EXP_W1_SVH_BYTES 8192    ; 4096 * 2 (FP16)
 %define M5_EXP_W2_SUH_BYTES 8192    ; 4096 * 2 (FP16)
@@ -182,6 +185,8 @@ struc M5LayerGPU
     .exp_w2_trellis:    resq 1
     .exp_w2_suh:        resq 1
     .exp_w2_svh:        resq 1
+    .moe_idx:           resd 1      ; 0..28 or -1
+    ._pad_moe:          resd 1
 endstruc
 
 ; ============================================================================

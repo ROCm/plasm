@@ -239,8 +239,19 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        10, 0, 32                  ; s[10:11] = x_f32_base
     R4_S_WAIT_KMCNT      0
 
-    ; Advance trellis ptr: + e * stride_trellis + nb * 768 + wave * 96
+    ; Advance trellis ptr: indirect u64[512] table if stride_trellis == 1, else contiguous + e * stride
+    R4_S_CMP_EQ_U32      18, R_IMM(1)
+    R4_S_CBRANCH_SCC0    .w1_tr_contig
+    R4_S_LSHL_B32        21, 12, R_IMM(3)
+    R4_S_ADD_CO_U32      6,  6,  21
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_S_LOAD_B64        6,  6,  0
+    R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32         21, R_IMM(0)
+    R4_S_BRANCH          .w1_tr_intra
+.w1_tr_contig:
     R4_S_MUL_I32         21, 12, 18                 ; e * stride_trellis
+.w1_tr_intra:
     R4_S_MOV_B32_LIT     25, 768
     R4_S_MUL_I32         25, 15, 25                 ; nb * 768 (8 tiles * 96B)
     R4_S_ADD_CO_U32      21, 21, 25

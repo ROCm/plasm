@@ -516,6 +516,18 @@ times (256 - 64) db 0
 %assign _b (_b + 1)
 %endrep
 
+    ; Optional weight-streaming log mirror (+0x48: u64 ws_log_ptr, u32[128] coherent GTT)
+    R4_S_LOAD_B64        40, 0, 72
+    R4_S_WAIT_KMCNT      0
+    R4_S_OR_B32          42, 40, 41
+    R4_S_CMP_EQ_U32      42, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .done
+%assign _b 0
+%rep 4
+    R4_GLOBAL_STORE_B32  1, (16 + _b), 40, (_b * 128)
+%assign _b (_b + 1)
+%endrep
+
 .done:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

@@ -283,8 +283,19 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        10, 0, 32                  ; exp_in_f32
     R4_S_WAIT_KMCNT      0
 
-    ; trellis += e * stride_trellis + s30
+    ; Resolve expert w2 trellis VA (see M5_STRIDE_PTR_TABLE in m5_consts.inc)
+    R4_S_CMP_EQ_U32      38, R_IMM(1)
+    R4_S_CBRANCH_SCC0    .w2_tr_contig
+    R4_S_LSHL_B32        21, 12, R_IMM(3)
+    R4_S_ADD_CO_U32      6,  6,  21
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_S_LOAD_B64        6,  6,  0
+    R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32_LIT     21, 1179648                ; M5_EXP_W1_TR_STRIDE
+    R4_S_BRANCH          .w2_tr_intra
+.w2_tr_contig:
     R4_S_MUL_I32         21, 12, 38
+.w2_tr_intra:
     R4_S_ADD_CO_U32      21, 21, 30
     R4_S_ADD_CO_U32      6,  6,  21
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
