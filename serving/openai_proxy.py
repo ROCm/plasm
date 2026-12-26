@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """
 OpenAI-compatible BPE + chat_template proxy for plasm-serve.
 
@@ -4385,7 +4388,7 @@ def _request_scalars(req, gen=None):
     top_p = req.get("top_p")
     if top_p is None:
         top_p = gen.get("top_p", 1.0)
-    if type(top_p) not in (int, float) or not (top_p == top_p) or top_p in (float("inf"), float("-inf")):
+    if type(top_p) not in (int, float) or not (top_p == top_p) or top_p in (float("inf"), float("-inf")):  # noqa: PLR0124
         raise ValueError("top_p must be a finite number")
     try:
         top_p = float(top_p)
@@ -4393,7 +4396,7 @@ def _request_scalars(req, gen=None):
         raise ValueError("top_p must be a finite number") from None
     seed = req.get("seed")  # forwarded as given; the backend reads it as a 64-bit value
     if seed is not None and type(seed) is not int:
-        raise ValueError("seed must be an integer")  # noqa: TRY004 - a 400
+        raise ValueError("seed must be an integer")
     for k in ("stream", "ignore_eos"):
         if req.get(k) is not None and not isinstance(req.get(k), bool):
             raise ValueError("%s must be a boolean" % k)
