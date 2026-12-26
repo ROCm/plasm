@@ -1250,7 +1250,7 @@ kfd_mgpu_alloc_raw:
     mov r8d,1
     jmp allocate
 
-; GPU-cached GTT allocation mapped to a single rank (falls back to WB USERPTR if TTM limit hit).
+; GPU-cached GTT allocation mapped to a single rank (falls back to exact-size WB USERPTR if TTM limit hit).
 kfd_mgpu_alloc_gtt:
     cmp edi,[gpu_count]
     jae allocation_failed
@@ -1258,15 +1258,18 @@ kfd_mgpu_alloc_gtt:
     jz allocation_failed
     push rdi
     push rsi
+    sub rsp,8
     mov edx,(KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC)
     mov r8d,1
     call allocate
+    add rsp,8
     pop rsi
     pop rdi
     test rax,rax
     jnz .gtt_ok
-    mov rdi,rsi
-    jmp kfd_mgpu_alloc_shared_wb
+    mov edx,(KFD_MEM_USERPTR | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT)
+    mov r8d,1
+    jmp allocate
 .gtt_ok:
     ret
 

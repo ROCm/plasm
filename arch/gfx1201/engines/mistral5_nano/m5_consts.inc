@@ -99,20 +99,13 @@
 %define M5_PF_MAX_M         1024
 %endif
 
-; FP8 E4M3FN KV + Indexer cache per-layer sizes (contiguous SoA per layer):
-;   k_fp8:    [M5_MAX_SEQ, 256] U8
-;   k_scale:  [M5_MAX_SEQ] F32
-;   v_fp8:    [M5_MAX_SEQ, 256] U8
-;   v_scale:  [M5_MAX_SEQ] F32
-;   ki_fp8:   [M5_MAX_SEQ, 128] U8
-;   ki_scale: [M5_MAX_SEQ] F32
-%define M5_KV_K_FP8_SZ      (M5_MAX_SEQ * 256)
-%define M5_KV_K_SC_SZ       (M5_MAX_SEQ * 4)
-%define M5_KV_V_FP8_SZ      (M5_MAX_SEQ * 256)
-%define M5_KV_V_SC_SZ       (M5_MAX_SEQ * 4)
-%define M5_KV_KI_FP8_SZ     (M5_MAX_SEQ * 128)
-%define M5_KV_KI_SC_SZ      (M5_MAX_SEQ * 4)
-%define M5_KV_LAYER_BYTES   (M5_KV_K_FP8_SZ + M5_KV_K_SC_SZ + M5_KV_V_FP8_SZ + M5_KV_V_SC_SZ + M5_KV_KI_FP8_SZ + M5_KV_KI_SC_SZ)
+; FP8 E4M3FN KV + Indexer cache per-layer SoA layout (sized dynamically at init from g_max_seq):
+;   k_fp8:    [g_max_seq, 256] U8
+;   k_scale:  [g_max_seq] F32
+;   v_fp8:    [g_max_seq, 256] U8
+;   v_scale:  [g_max_seq] F32
+;   ki_fp8:   [g_max_seq, 128] U8
+;   ki_scale: [g_max_seq] F32
 
 ; Alignment helper
 %define M5_ALIGN64(x)       (((x) + 63) & ~63)
@@ -313,12 +306,6 @@ endstruc
 %define PF_MTP_KI           (PF_OV + 0x03200000)                        ; f32[1024, 128]  =  1 MiB
 
 %define PF_SCRATCH_END_A    (PF_MOE_PARTIAL + 0x01E00000)
-%define PF_SCRATCH_END_DSA  (PF_IDX_SCORES + (M5_PF_IDX_TILE * M5_MAX_SEQ * 4))
-%if PF_SCRATCH_END_DSA > PF_SCRATCH_END_A
-%define PF_SCRATCH_BYTES    ((PF_SCRATCH_END_DSA + 0xFFFFF) & ~0xFFFFF)
-%else
-%define PF_SCRATCH_BYTES    ((PF_SCRATCH_END_A + 0xFFFFF) & ~0xFFFFF)
-%endif
 %define PF_P2P_FLAG_OFF     0x638000                                    ; 3MiB INT8 + 96KiB sc (peer & local) + 256B flags
 %define PF_P2P_SLOT_BYTES   0x640000                                    ; 6.25 MiB per slot
 %define PF_P2P_INBOX_BYTES  (4 * PF_P2P_SLOT_BYTES)                     ; 25.0 MiB/GPU (4 call slots, init 0)

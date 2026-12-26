@@ -78,7 +78,6 @@ extern ws_kfd_copy_done, ws_kfd_copy_fini
 
 ; Per-layer DSA KV + Indexer cache offsets are computed dynamically at init
 ; from g_max_seq (supports up to M5_MAX_SEQ_LIMIT = 1,064,960 = 1M + 16K).
-%define KV_OFF_K_FP8        0
 
 ; Shared coherent GTT layout (8 MiB = 0x800000)
 %define GTT_TOTAL_BYTES     0x800000
@@ -7122,7 +7121,7 @@ m5_ws_init:
     call print_u64
     lea rdi, [m_ws_ban3]
     call kfd_print_str
-    mov edi, [g_ws_promote_thresh]
+    mov edi, [g_ws + WsEngine.promote_thresh]
     call print_u64
     lea rdi, [m_nl]
     call kfd_print_str
@@ -7323,7 +7322,9 @@ m5_ws_step_prefill:
     mov r8, [g_ws + WsEngine.recs]
     mov r9, rax
     shl r9, 5
-    mov edx, [g_ws_promote_thresh]
+    mov edx, [g_ws + WsEngine.promote_thresh]
+    test edx, edx
+    jz .wsp_mc_add
     dec edx
     cmp [r8 + r9 + WsRecState.hits], edx
     jae .wsp_mc_add
@@ -7828,7 +7829,13 @@ _start:
     mov rdi, [r13 + r14 * 8]
     call parse_i64
     cmp rax, 1
-    jl .arg_next
+    jge .wsv_lo_ok
+    mov eax, 1
+.wsv_lo_ok:
+    cmp rax, 1024
+    jle .wsv_hi_ok
+    mov eax, 1024
+.wsv_hi_ok:
     mov [g_ws_vram_gb_opt], eax
     jmp .arg_next
 
@@ -7844,7 +7851,13 @@ _start:
     mov rdi, [r13 + r14 * 8]
     call parse_i64
     cmp rax, 1
-    jl .arg_next
+    jge .wsp_lo_ok
+    mov eax, 1
+.wsp_lo_ok:
+    cmp rax, 1000000
+    jle .wsp_hi_ok
+    mov eax, 1000000
+.wsp_hi_ok:
     mov [g_ws_promote_thresh], eax
 
 .arg_next:
@@ -7941,7 +7954,7 @@ _start:
     rep movsd
     mov dword [g_prompt_len], DEF_PROMPT_LEN
 .cli_val_bounds:
-    ; Enforce CLI bounds: 0 <= max_new <= MAX_GEN_TOKS and prompt_len + max_new <= M5_MAX_SEQ_LIMIT
+    ; Enforce CLI bounds: 0 <= max_new <= MAX_GEN_TOKS and prompt_len + max_new + 8 <= M5_MAX_SEQ_LIMIT
     mov eax, [g_max_new]
     test eax, eax
     js .cli_bad_bounds
@@ -7954,15 +7967,17 @@ _start:
     ja .cli_bad_bounds
     mov ecx, edx
     add rcx, rax
-    cmp rcx, M5_MAX_SEQ_LIMIT
+    lea r8, [rcx + 8]
+    cmp r8, M5_MAX_SEQ_LIMIT
     ja .cli_bad_bounds
     mov eax, [g_max_seq]
+    sub eax, 8
     cmp rcx, rax
     jbe .ids_ok
     ; Auto-expand g_max_seq if user didn't explicitly cap --max-seq
     cmp dword [g_max_seq_explicit], 0
     jne .cli_bad_bounds
-    lea rax, [rcx + 255]
+    lea rax, [r8 + 255]
     and rax, ~255
     cmp rax, M5_MAX_SEQ_LIMIT
     jbe .auto_ms_ok

@@ -196,14 +196,152 @@ def emit_d11_to_d12_inplace(out, d_lo, vS, vT, v_xor16, s_hi16, s_exec_save):
     out.append(f"  s_mov_b32 exec_lo, s{s_exec_save}")
 
 
+ZERO_MOV_RE = re.compile(r"^v_mov_b32(?:_e32|_e64)?\s+v(\d+)\s*,\s*0\s*(?:;.*)?$")
+
+
+def sgpr_written_by(code):
+    """Conservative set of SGPR indices written by a stripped gfx1151 instruction."""
+    if not code or code.startswith(".") or code.endswith(":"):
+        return set()
+    parts = code.split(None, 1)
+    if len(parts) < 2:
+        return set()
+    mnem = parts[0]
+    if mnem.startswith(
+        (
+            "s_branch",
+            "s_cbranch",
+            "s_waitcnt",
+            "s_barrier",
+            "s_cmp_",
+            "s_bitcmp",
+            "s_nop",
+            "s_endpgm",
+            "s_setpc",
+            "s_clause",
+            "s_sendmsg",
+            "s_sleep",
+            "s_sethalt",
+            "s_setprio",
+            "s_delay_alu",
+            "s_denorm_mode",
+            "s_store_",
+            "s_buffer_store_",
+        )
+    ):
+        return set()
+    ops = [p.strip() for p in parts[1].split(",")]
+
+    def _parse_sreg(op):
+        m = re.match(r"^s\[(\d+):(\d+)\]$", op)
+        if m:
+            return set(range(int(m.group(1)), int(m.group(2)) + 1))
+        m = re.match(r"^s(\d+)$", op)
+        if m:
+            return {int(m.group(1))}
+        return set()
+
+    if mnem.startswith(("s_", "v_readfirstlane", "v_readlane")) or (
+        mnem.startswith("v_cmp_") and mnem.endswith("_e64")
+    ):
+        return _parse_sreg(ops[0])
+    if mnem.startswith(("v_add_co_", "v_sub_co_", "v_subrev_co_", "v_div_scale_")) and len(ops) >= 2:
+        return _parse_sreg(ops[1])
+    return set()
+
+
+def step_exec_state(t, exec_full, full_sgprs):
+    """Transfer (exec_full, full_sgprs) across one line; exec_full is True iff exec_lo == -1."""
+    code = t.split(";", 1)[0].strip()
+    if not code or code.startswith(".") or code.endswith(":"):
+        return exec_full, full_sgprs
+    if re.match(r"^s_mov_b32\s+exec_lo\s*,\s*(-1|0x[fF]{8})\s*$", code):
+        return True, full_sgprs
+    m_rest = re.match(r"^s_mov_b32\s+exec_lo\s*,\s*s(\d+)\s*$", code)
+    if m_rest:
+        return (int(m_rest.group(1)) in full_sgprs), full_sgprs
+    m_copy = re.match(r"^s_mov_b32\s+s(\d+)\s*,\s*exec_lo\s*$", code)
+    if m_copy:
+        sn = int(m_copy.group(1))
+        return exec_full, ((full_sgprs | {sn}) if exec_full else (full_sgprs - {sn}))
+    m_save = re.match(r"^s_(?:and|or|xor|andn2|orn2|nand|nor|xnor)_saveexec_b32\s+s(\d+)\s*,", code)
+    if m_save:
+        sn = int(m_save.group(1))
+        return False, ((full_sgprs | {sn}) if exec_full else (full_sgprs - {sn}))
+    if code.startswith("s_cbranch_exec"):
+        return exec_full, full_sgprs
+    if "exec" in code or code.startswith("v_cmpx"):
+        return False, full_sgprs - sgpr_written_by(code)
+    w = sgpr_written_by(code)
+    if w:
+        return exec_full, full_sgprs - w
+    return exec_full, full_sgprs
+
+
+def step_wmma_group_state(t, idx, g, gset, st, zmask, exec_full, parsed_wmma):
+    """Single source of truth for per-group D11/D12/ZERO state transitions and WMMA deferral.
+
+    Returns (new_st, new_zmask, need_flush, can_defer), where can_defer is bool when idx is a
+    WMMA targeting g and None otherwise.
+    """
+    d_lo, d_hi = g
+    if not t or t.startswith(".") or t.endswith(":"):
+        return st, zmask, False, None
+    if t.startswith("s_endpgm"):
+        return "D12", 0, False, None
+    if t.startswith("; HAND-REWRITE "):
+        if idx in parsed_wmma:
+            _, d_rng, a_rng, b_rng, c_rng, _ = parsed_wmma[idx]
+            ab_overlap = (a_rng is not None and not (a_rng[1] < d_lo or d_hi < a_rng[0])) or (
+                b_rng is not None and not (b_rng[1] < d_lo or d_hi < b_rng[0])
+            )
+            c_overlap = c_rng is not None and not (c_rng[1] < d_lo or d_hi < c_rng[0])
+            if d_rng == g:
+                can_defer = not ab_overlap and (c_rng is None or (c_rng == g and st in ("ZERO", "D11")))
+                if can_defer:
+                    return "D11", 0, False, True
+                need_flush = st == "D11" and (ab_overlap or c_overlap)
+                return "D12", 0, need_flush, False
+            d_overlap = d_rng is not None and not (d_rng[1] < d_lo or d_hi < d_rng[0])
+            if ab_overlap or c_overlap or d_overlap:
+                return "D12", 0, st == "D11", None
+            return st, zmask, False, None
+        # Non-WMMA HAND-REWRITE (e.g. v_cvt_pk_*): flush and drop to D12 on any overlap
+        if vgprs_referenced_by(t[len("; HAND-REWRITE ") :]) & gset:
+            return "D12", 0, st == "D11", None
+        return st, zmask, False, None
+    if t.startswith(";"):
+        return st, zmask, False, None
+    code = t.split(";", 1)[0].strip()
+    if "exec" in code or code.startswith("v_cmpx"):
+        return st, 0, False, None
+    m_z = ZERO_MOV_RE.match(t)
+    if m_z:
+        vr = int(m_z.group(1))
+        if d_lo <= vr <= d_hi:
+            if not exec_full:
+                return "D12", 0, st == "D11", None
+            need_flush = st == "D11"
+            new_st = "D12" if need_flush else st
+            new_zmask = zmask | (1 << (vr - d_lo))
+            if new_zmask == 0xFF:
+                new_st = "ZERO"
+            return new_st, new_zmask, need_flush, None
+        return st, zmask, False, None
+    if vgprs_referenced_by(t) & gset:
+        return "D12", 0, st == "D11", None
+    return st, zmask, False, None
+
+
 def analyze_wmma_defer(lines):
     """CFG-exact deferred D11->D12 layout analysis for WMMA accumulator groups.
 
-    Returns (groups, bb_of_line, in_state, flush_before_line, flush_at_bb_end, need_vT8):
+    Returns (groups, bbs, flush_before_line, flush_at_bb_end, defer_wmma, need_vT8):
       - groups: sorted list of disjoint (d_lo, d_hi) 8-VGPR WMMA dst tuples
-      - in_state[bb][g]: 'D12' | 'ZERO' | 'D11'
+      - bbs: list of (start_line, end_line) basic blocks
       - flush_before_line[idx]: list of groups g to convert D11->D12 right before lines[idx]
-      - flush_at_bb_end[bb]: list of groups g to convert D11->D12 right before bb's terminator
+      - flush_at_bb_end[bb]: list of groups g to convert D11->D12 at end of bb
+      - defer_wmma[idx]: True iff WMMA at lines[idx] executes in native D11 deferred mode
       - need_vT8: True iff at least one WMMA executes in fallback D12 mode (needs 8-VGPR vT)
     """
     raw_groups = set()
@@ -229,7 +367,8 @@ def analyze_wmma_defer(lines):
         groups.append(g)
 
     if not groups:
-        return [], {}, {}, {}, {}, False
+        defer_wmma = {idx: False for idx in parsed_wmma}
+        return [], [(0, len(lines))], {}, {}, defer_wmma, bool(parsed_wmma)
 
     # Build basic blocks over lines
     label_to_line = {}
@@ -257,7 +396,6 @@ def analyze_wmma_defer(lines):
     preds = [[] for _ in bbs]
     term_idx = [None] * len(bbs)
     for bi, (s, e) in enumerate(bbs):
-        # Find last real instruction in bb
         last_i = None
         for idx in range(e - 1, s - 1, -1):
             t = lines[idx].strip()
@@ -292,10 +430,43 @@ def analyze_wmma_defer(lines):
         for sb in sl:
             preds[sb].append(bi)
 
-    zero_mov_re = re.compile(r"^v_mov_b32(?:_e32|_e64)?\s+v(\d+)\s*,\s*0\s*(?:;.*)?$")
+    # CFG dataflow for exec_full (True iff exec_lo is provably -1)
+    exec_in = [None] * len(bbs)
+    exec_out = [None] * len(bbs)
+    exec_in[0] = (True, frozenset())
+    changed = True
+    while changed:
+        changed = False
+        for bi in range(len(bbs)):
+            if exec_in[bi] is None:
+                continue
+            ef, fs = exec_in[bi]
+            s, e = bbs[bi]
+            for idx in range(s, e):
+                ef, fs = step_exec_state(lines[idx].strip(), ef, fs)
+            out_val = (ef, fs)
+            if out_val != exec_out[bi]:
+                exec_out[bi] = out_val
+                changed = True
+        for bi in range(1, len(bbs)):
+            pvals = [exec_out[p] for p in preds[bi] if exec_out[p] is not None]
+            if not pvals:
+                continue
+            nst = (all(v[0] for v in pvals), frozenset.intersection(*(v[1] for v in pvals)))
+            if nst != exec_in[bi]:
+                exec_in[bi] = nst
+                changed = True
+
+    exec_full_at_line = [False] * len(lines)
+    for bi, (s, e) in enumerate(bbs):
+        if exec_in[bi] is None:
+            continue
+        ef, fs = exec_in[bi]
+        for idx in range(s, e):
+            exec_full_at_line[idx] = ef
+            ef, fs = step_exec_state(lines[idx].strip(), ef, fs)
 
     # Per-group monotonic CFG dataflow (BOT < ZERO < D11 < D12)
-    # force_flush_term[(bi, g)] forces g to flush before terminator of bb bi to resolve split edges
     force_flush_term = set()
 
     def run_group(g):
@@ -306,6 +477,7 @@ def analyze_wmma_defer(lines):
             st = st_in
             zmask = 0
             flushes = []
+            defer_map = {}
             s, e = bbs[bi]
             t_i = term_idx[bi]
             for idx in range(s, e):
@@ -315,67 +487,14 @@ def analyze_wmma_defer(lines):
                         st = "D12"
                     zmask = 0
                 t = lines[idx].strip()
-                if not t or t.startswith(".") or t.endswith(":"):
-                    continue
-                if t.startswith("s_endpgm"):
-                    st = "D12"
-                    zmask = 0
-                    continue
-                if t.startswith("; HAND-REWRITE "):
-                    if idx in parsed_wmma:
-                        _, d_rng, a_rng, b_rng, c_rng, _ = parsed_wmma[idx]
-                        ab_overlap = (a_rng is not None and not (a_rng[1] < d_lo or d_hi < a_rng[0])) or (
-                            b_rng is not None and not (b_rng[1] < d_lo or d_hi < b_rng[0])
-                        )
-                        if d_rng == g and not ab_overlap and (c_rng is None or c_rng == g):
-                            if c_rng is None or st in ("ZERO", "D11"):
-                                st = "D11"
-                                zmask = 0
-                            else:
-                                st = "D12"
-                                zmask = 0
-                        else:
-                            # Uses g as A/B/other-C or overlaps g
-                            c_overlap = c_rng is not None and not (c_rng[1] < d_lo or d_hi < c_rng[0])
-                            d_overlap = d_rng is not None and not (d_rng[1] < d_lo or d_hi < d_rng[0])
-                            if ab_overlap or c_overlap or d_overlap:
-                                if st == "D11":
-                                    flushes.append(idx)
-                                st = "D12"
-                                zmask = 0
-                    else:
-                        # Non-WMMA HAND-REWRITE (FP8 cvt): check VGPR overlap conservatively
-                        if vgprs_referenced_by(t[len("; HAND-REWRITE ") :]) & gset:
-                            if st == "D11":
-                                flushes.append(idx)
-                            st = "D12"
-                            zmask = 0
-                    continue
-                if t.startswith(";"):
-                    continue
-                # Non-WMMA exec changes do NOT touch D; only prevent partial-exec zero-init
-                if "exec" in t.split(";", 1)[0]:
-                    zmask = 0
-                    continue
-                m_z = zero_mov_re.match(t)
-                if m_z:
-                    vr = int(m_z.group(1))
-                    if d_lo <= vr <= d_hi:
-                        if st == "D11":
-                            # Only safe to skip flush if all 8 regs are zeroed before any read;
-                            # conservatively flush first so partial zeroing can never corrupt D11.
-                            flushes.append(idx)
-                            st = "D12"
-                        zmask |= 1 << (vr - d_lo)
-                        if zmask == 0xFF:
-                            st = "ZERO"
-                        continue
-                if vgprs_referenced_by(t) & gset:
-                    if st == "D11":
-                        flushes.append(idx)
-                    st = "D12"
-                    zmask = 0
-            return st, flushes
+                st, zmask, need_flush, can_defer = step_wmma_group_state(
+                    t, idx, g, gset, st, zmask, exec_full_at_line[idx], parsed_wmma
+                )
+                if need_flush:
+                    flushes.append(idx)
+                if can_defer is not None:
+                    defer_map[idx] = can_defer
+            return st, flushes, defer_map
 
         while True:
             in_st = ["BOT"] * len(bbs)
@@ -387,7 +506,7 @@ def analyze_wmma_defer(lines):
                 for bi in range(len(bbs)):
                     if in_st[bi] == "BOT":
                         continue
-                    ost, _ = sim_bb(bi, in_st[bi])
+                    ost, _, _ = sim_bb(bi, in_st[bi])
                     if ost != out_st[bi]:
                         out_st[bi] = ost
                         changed = True
@@ -405,7 +524,6 @@ def analyze_wmma_defer(lines):
                         in_st[bi] = nst
                         changed = True
 
-            # Check edge compatibility: if out_st[p] == D11 and in_st[s] == D12
             split_fixed = False
             bb_end_flush = set()
             for bi in range(len(bbs)):
@@ -417,76 +535,37 @@ def analyze_wmma_defer(lines):
                 if len(d12_succs) == len(succs[bi]):
                     bb_end_flush.add(bi)
                 else:
-                    # Split edge (e.g., conditional branch): force flush before terminator & re-solve
                     force_flush_term.add((bi, g))
                     split_fixed = True
             if not split_fixed:
                 flushes_by_line = {}
+                defer_map = {}
                 for bi in range(len(bbs)):
                     if in_st[bi] == "BOT":
                         continue
-                    _, fl = sim_bb(bi, in_st[bi])
+                    _, fl, dm = sim_bb(bi, in_st[bi])
                     for idx in fl:
                         flushes_by_line.setdefault(idx, []).append(g)
-                return in_st, flushes_by_line, bb_end_flush
+                    defer_map.update(dm)
+                return flushes_by_line, bb_end_flush, defer_map
 
-    in_state = {bi: {} for bi in range(len(bbs))}
     flush_before_line = {}
     flush_at_bb_end = {}
+    defer_wmma = {idx: False for idx in parsed_wmma}
     for g in groups:
-        ist, fbl, fbe = run_group(g)
-        for bi, st in enumerate(ist):
-            in_state[bi][g] = st
+        fbl, fbe, dm = run_group(g)
         for idx, gl in fbl.items():
             flush_before_line.setdefault(idx, []).extend(gl)
         for bi in fbe:
-            # Flush right before terminator if present, else at end of bb
             t_i = term_idx[bi]
             if t_i is not None:
                 flush_before_line.setdefault(t_i, []).append(g)
             else:
                 flush_at_bb_end.setdefault(bi, []).append(g)
+        defer_wmma.update(dm)
 
-    # Check if any WMMA still executes in fallback D12 mode
-    need_vT8 = False
-    bb_of_line = {}
-    for bi, (s, e) in enumerate(bbs):
-        for idx in range(s, e):
-            bb_of_line[idx] = bi
-        st_cur = dict(in_state[bi])
-        zmask = {g: 0 for g in groups}
-        for idx in range(s, e):
-            for fg in flush_before_line.get(idx, ()):
-                st_cur[fg] = "D12"
-                zmask[fg] = 0
-            t = lines[idx].strip()
-            if idx in parsed_wmma:
-                _, d_rng, a_rng, b_rng, c_rng, _ = parsed_wmma[idx]
-                if d_rng in st_cur and (c_rng is None or c_rng == d_rng):
-                    if c_rng is None or st_cur[d_rng] in ("ZERO", "D11"):
-                        st_cur[d_rng] = "D11"
-                        zmask[d_rng] = 0
-                    else:
-                        need_vT8 = True
-                else:
-                    need_vT8 = True
-            else:
-                m_z = zero_mov_re.match(t)
-                if m_z:
-                    vr = int(m_z.group(1))
-                    for g in groups:
-                        if g[0] <= vr <= g[1]:
-                            zmask[g] |= 1 << (vr - g[0])
-                            if zmask[g] == 0xFF:
-                                st_cur[g] = "ZERO"
-                elif t and not t.startswith((";", ".")) and not t.endswith(":"):
-                    refs = vgprs_referenced_by(t)
-                    for g in groups:
-                        if refs & set(range(g[0], g[1] + 1)):
-                            st_cur[g] = "D12"
-                            zmask[g] = 0
-
-    return groups, bbs, in_state, flush_before_line, flush_at_bb_end, need_vT8
+    need_vT8 = any(not defer_wmma[idx] for idx in parsed_wmma)
+    return groups, bbs, flush_before_line, flush_at_bb_end, defer_wmma, need_vT8
 
 
 def lower_gfx11_src(src11: str, rep: dict):
@@ -524,10 +603,9 @@ def lower_gfx11_src(src11: str, rep: dict):
 
     # Run CFG deferred D11->D12 analysis before VGPR allocation (saves 5 VGPRs if all WMMAs defer)
     if has_wmma:
-        wmma_groups, bbs, bb_in_state, flush_before_line, flush_at_bb_end, need_vT8 = analyze_wmma_defer(lines)
+        _, bbs, flush_before_line, flush_at_bb_end, defer_wmma, need_vT8 = analyze_wmma_defer(lines)
     else:
-        wmma_groups, bbs, bb_in_state, flush_before_line, flush_at_bb_end, need_vT8 = (
-            [],
+        bbs, flush_before_line, flush_at_bb_end, defer_wmma, need_vT8 = (
             [(0, len(lines))],
             {},
             {},
@@ -587,11 +665,8 @@ def lower_gfx11_src(src11: str, rep: dict):
     # Intra-block operand cache for A and B replications
     cache_A = None
     cache_B = None
-    zero_mov_re = re.compile(r"^v_mov_b32(?:_e32|_e64)?\s+v(\d+)\s*,\s*0\s*(?:;.*)?$")
 
     for bi, (bb_s, bb_e) in enumerate(bbs):
-        st_cur = dict(bb_in_state.get(bi, {}))
-        zmask = {g: 0 for g in wmma_groups}
         cache_A = cache_B = None
 
         for idx in range(bb_s, bb_e):
@@ -601,8 +676,6 @@ def lower_gfx11_src(src11: str, rep: dict):
             # Emit any scheduled D11->D12 flushes BEFORE this line
             for fg in flush_before_line.get(idx, ()):
                 emit_d11_to_d12_inplace(out, fg[0], vS, vT, v_xor16, s_hi16, s_exec_save)
-                st_cur[fg] = "D12"
-                zmask[fg] = 0
 
             if t == "plasm_kernel:":
                 out.append(ln)
@@ -639,21 +712,6 @@ def lower_gfx11_src(src11: str, rep: dict):
                     cache_A = None
                 if cache_B is not None and any(r in wset for r in range(cache_B[0], cache_B[1] + 1)):
                     cache_B = None
-                if wmma_groups:
-                    m_z = zero_mov_re.match(t)
-                    if m_z:
-                        vr = int(m_z.group(1))
-                        for g in wmma_groups:
-                            if g[0] <= vr <= g[1]:
-                                zmask[g] |= 1 << (vr - g[0])
-                                if zmask[g] == 0xFF:
-                                    st_cur[g] = "ZERO"
-                    elif t and not t.startswith((";", ".")) and not t.endswith(":"):
-                        refs = vgprs_referenced_by(t)
-                        for g in wmma_groups:
-                            if refs & set(range(g[0], g[1] + 1)):
-                                st_cur[g] = "D12"
-                                zmask[g] = 0
                 out.append(ln)
                 continue
 
@@ -709,13 +767,7 @@ def lower_gfx11_src(src11: str, rep: dict):
                         cache_B = (b_lo, b_hi)
 
                 mod_str = (" " + " ".join(mods)) if mods else ""
-                d_key = (d_lo, d_hi)
-                ab_overlap = not (a_hi < d_lo or d_hi < a_lo) or not (b_hi < d_lo or d_hi < b_lo)
-                can_defer = (
-                    d_key in st_cur
-                    and not ab_overlap
-                    and (c_rng is None or (c_rng == d_key and st_cur[d_key] in ("ZERO", "D11")))
-                )
+                can_defer = defer_wmma[idx]
 
                 if can_defer:
                     # Native gfx1151 D11 accumulation (1 instruction, 0 bpermute, 0 waitcnt!)
@@ -723,9 +775,8 @@ def lower_gfx11_src(src11: str, rep: dict):
                     out.append(
                         f"  {mnem} v[{d_lo}:{d_hi}], v[{vA}:{vA + 2 * na - 1}], v[{vB}:{vB + 2 * nb - 1}], {c_op}{mod_str}"
                     )
-                    st_cur[d_key] = "D11"
-                    zmask[d_key] = 0
                 else:
+                    assert need_vT8, "fallback WMMA requires 8-VGPR vT"
                     # Fallback immediate D11 -> D12 lowering via vT[0:7]
                     out.append(
                         f"  {mnem} v[{vT}:{vT + 7}], v[{vA}:{vA + 2 * na - 1}], v[{vB}:{vB + 2 * nb - 1}], 0{mod_str}"
@@ -748,9 +799,6 @@ def lower_gfx11_src(src11: str, rep: dict):
                             out.append(f"  v_cndmask_b32_e64 v{vT + 4 + r}, v{vS + r}, v{vT + 4 + r}, s{s_hi16}")
                             out.append(f"  {add_op} v{d_lo + 2 * r}, v{c_lo + 2 * r}, v{vT + r}")
                             out.append(f"  {add_op} v{d_lo + 2 * r + 1}, v{c_lo + 2 * r + 1}, v{vT + 4 + r}")
-                    if d_key in st_cur:
-                        st_cur[d_key] = "D12"
-                        zmask[d_key] = 0
 
                 dset = set(range(d_lo, d_hi + 1))
                 if cache_A is not None and any(r in dset for r in range(cache_A[0], cache_A[1] + 1)):
@@ -900,13 +948,105 @@ def translate_one(asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list,
     )
 
 
+def run_self_tests():
+    """Unit assertions for WMMA defer analysis (ab_overlap, masked exec zeroing, v_cvt_pk overlap)."""
+    # 1. ab_overlap: dst overlaps A -> fallback WMMA must set need_vT8 and not alias vS
+    src_ab = "plasm_kernel:\n  ; HAND-REWRITE v_wmma_f32_16x16x16_bf16 v[16:23], v[16:19], v[24:27], 0\n  s_endpgm"
+    _, _, _, _, defer_ab, need_vt8_ab = analyze_wmma_defer(src_ab.splitlines())
+    assert defer_ab == {1: False} and need_vt8_ab is True, (defer_ab, need_vt8_ab)
+    out_ab, rep_ab = lower_gfx11_src(src_ab, {"vgprs_desc_out": 28, "sgprs_max_ref": 4})
+    # v_xor16=28, vA=29..36, vB=37..44, vT=45..52 (8 VGPRs), vS=53..56 (must not alias vT[0..7])
+    assert "v_wmma_f32_16x16x16_bf16 v[45:52]," in out_ab, out_ab
+    assert "ds_bpermute_b32 v53," in out_ab, out_ab
+    assert rep_ab["vgprs_desc_out"] >= 57
+
+    # 2a. Split zero across s_and_saveexec_b32 (inline masked exec) must stay D12
+    src_split = "\n".join(
+        [
+            "plasm_kernel:",
+            *[f"  v_mov_b32_e32 v{r}, 0" for r in range(16, 20)],
+            "  s_and_saveexec_b32 s10, vcc_lo",
+            *[f"  v_mov_b32_e32 v{r}, 0" for r in range(20, 24)],
+            "  s_mov_b32 exec_lo, s10",
+            "  ; HAND-REWRITE v_wmma_f32_16x16x16_bf16 v[16:23], v[24:27], v[28:31], v[16:23]",
+            "  s_endpgm",
+        ]
+    )
+    _, _, _, _, defer_split, need_vt8_split = analyze_wmma_defer(src_split.splitlines())
+    assert defer_split == {11: False} and need_vt8_split is True, (defer_split, need_vt8_split)
+
+    # 2b. Full 8-reg zero inside masked-exec BB after s_cbranch_execz must stay D12
+    src_masked_bb = "\n".join(
+        [
+            "plasm_kernel:",
+            "  s_and_saveexec_b32 s10, vcc_lo",
+            "  s_cbranch_execz .skip",
+            *[f"  v_mov_b32_e32 v{r}, 0" for r in range(16, 24)],
+            ".skip:",
+            "  s_mov_b32 exec_lo, s10",
+            "  ; HAND-REWRITE v_wmma_f32_16x16x16_bf16 v[16:23], v[24:27], v[28:31], v[16:23]",
+            "  s_endpgm",
+        ]
+    )
+    _, _, _, _, defer_mbb, need_vt8_mbb = analyze_wmma_defer(src_masked_bb.splitlines())
+    assert defer_mbb == {13: False} and need_vt8_mbb is True, (defer_mbb, need_vt8_mbb)
+
+    # 2c. Positive control: full 8-reg zero after s_mov_b32 exec_lo, s10 restores exec=-1 defers
+    src_full = "\n".join(
+        [
+            "plasm_kernel:",
+            "  s_and_saveexec_b32 s10, vcc_lo",
+            "  s_mov_b32 exec_lo, s10",
+            *[f"  v_mov_b32_e32 v{r}, 0" for r in range(16, 24)],
+            "  ; HAND-REWRITE v_wmma_f32_16x16x16_bf16 v[16:23], v[24:27], v[28:31], v[16:23]",
+            "  s_endpgm",
+        ]
+    )
+    _, _, _, _, defer_full, need_vt8_full = analyze_wmma_defer(src_full.splitlines())
+    assert defer_full == {11: True} and need_vt8_full is False, (defer_full, need_vt8_full)
+
+    # 3. Non-WMMA HAND-REWRITE (v_cvt_pk_*) overlapping accumulator drops state to D12
+    src_cvt = "\n".join(
+        [
+            "plasm_kernel:",
+            *[f"  v_mov_b32_e32 v{r}, 0" for r in range(16, 24)],
+            "  ; HAND-REWRITE v_cvt_pk_f32_fp8_e32 v[16:17], v4",
+            "  ; HAND-REWRITE v_wmma_f32_16x16x16_bf16 v[16:23], v[24:27], v[28:31], v[16:23]",
+            "  s_endpgm",
+        ]
+    )
+    _, _, _, _, defer_cvt, need_vt8_cvt = analyze_wmma_defer(src_cvt.splitlines())
+    assert defer_cvt == {10: False} and need_vt8_cvt is True, (defer_cvt, need_vt8_cvt)
+    out_cvt, _ = lower_gfx11_src(src_cvt, {"vgprs_desc_out": 32, "sgprs_max_ref": 4})
+    assert "HAND-REWRITE" not in out_cvt
+
+    # 3b. D11 -> v_cvt_pk_fp8_f32 reading v16/v17 -> must flush D11->D12 before cvt and drop to D12
+    src_cvt_d11 = (
+        "plasm_kernel:\n"
+        "  ; HAND-REWRITE v_wmma_f32_16x16x16_bf16 v[16:23], v[24:27], v[28:31], 0\n"
+        "  ; HAND-REWRITE v_cvt_pk_fp8_f32 v4, v16, v17\n"
+        "  ; HAND-REWRITE v_wmma_f32_16x16x16_bf16 v[16:23], v[24:27], v[28:31], v[16:23]\n"
+        "  s_endpgm"
+    )
+    _, _, fbl_d11, _, defer_d11, need_vt8_d11 = analyze_wmma_defer(src_cvt_d11.splitlines())
+    assert fbl_d11.get(2) == [(16, 23)], fbl_d11
+    assert defer_d11 == {1: True, 3: False} and need_vt8_d11 is True, (defer_d11, need_vt8_d11)
+    print("OK translate_pf_wmma self-tests (6/6 passed)")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("out_dir")
-    ap.add_argument("asm_path")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("out_dir", nargs="?")
+    ap.add_argument("asm_path", nargs="?")
     ap.add_argument("--out-name", default="")
     ap.add_argument("--nasm-def", action="append", default=[])
     a = ap.parse_args()
+    if a.self_test:
+        run_self_tests()
+        return
+    if not a.out_dir or not a.asm_path:
+        ap.error("out_dir and asm_path are required unless --self-test is given")
     nasm = os.environ.get("NASM", "nasm")
     llvm_dir = Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin"))
     translate_one(Path(a.asm_path).resolve(), Path(a.out_dir), a.out_name, a.nasm_def, nasm, llvm_dir)

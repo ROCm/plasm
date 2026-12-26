@@ -2512,6 +2512,9 @@ m5_load_model:
     mov rcx,43340000000         ; ~40.36 GiB (4.75 GiB trunk + 29 * 1.228 GiB MoE)
     cmp rax,rcx
     jae .ws_decide_done
+    mov rcx,((4864 << 20) + (280 << 20) + (64 * M5_EXP_SLOT_BYTES))
+    cmp rax,rcx
+    jb .ws_decide_done
     mov rdi,(M5_WS_N_RECORDS * 8)
     call kfd_mgpu_alloc_shared
     test rax,rax

@@ -1761,10 +1761,12 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER                                    ; all waves done reading K_bf16[0x0000..0x0FFF]
 
-    ; Step 3: ReLU(dot) * w_idx_scaled -> store S_part[mt, h, row, j] to LDS[0x0000..0x1FFF]
+    ; Step 3: NaN-preserving ReLU(dot) * w_idx_scaled -> store S_part[mt, h, row, j] to LDS[0x0000..0x1FFF]
 %assign _r 0
 %rep 8
-    R4_V_MAX_NUM_F32_E32 (16 + _r), R_IMM(0), (16 + _r)
+    R4_V_MAX_NUM_F32_E32 12, R_IMM(0), (16 + _r)
+    PF_V_CMP_NEQ_F32_E32 R_VSRC(16 + _r), (16 + _r)
+    R4_V_CNDMASK_B32_E32 (16 + _r), R_VSRC(12), (16 + _r)
     R4_V_MUL_F32_E32     (16 + _r), R_VSRC(24 + _r), (16 + _r)
     R4_DS_STORE_B32      5, (16 + _r), (_r * 64)
 %assign _r (_r + 1)
