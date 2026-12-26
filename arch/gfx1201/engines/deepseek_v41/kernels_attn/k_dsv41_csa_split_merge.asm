@@ -134,7 +134,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     8, R_VSRC(8), 6
     R4_V_MUL_F32_E32     9, R_VSRC(9), 6
 
-    ; --- 4. Inverse Tail-64 RoPE ONLY on Wave 7 (dims 448..511, 1 pair/lane!) ---
+    ; --- 4. Inverse Tail-64 RoPE only on Wave 7 (dims 448..511, 1 pair/lane) ---
     R4_S_CMP_EQ_U32      21, R_IMM(7)
     R4_S_CBRANCH_SCC0    .no_rope
     R4_V_LSHLREV_B32_E32 6, R_IMM(2), 3             ; lane * 4

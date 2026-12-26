@@ -1,54 +1,23 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 
-; ============================================================================
-; k_dsv41_wmma_i8_gemm.asm - RDNA4 (gfx1201) Peak-TOPS INT8 WMMA GEMM v4
-; (BM=64 x BN=128 x BK=128, 4 Waves/WG = 2x2 Wave Grid = 8 WMMAs/kt!)
+; k_dsv41_wmma_i8_gemm.asm - RDNA4 (gfx1201) INT8 WMMA GEMM v4
+; (BM=64 x BN=128 x BK=128, 4 Waves/WG = 2x2 Wave Grid = 8 WMMAs/kt)
 ;
-; Shape-optimized 4-wave WG (block_x=128, 24576 B LDS, 224 VGPRs):
-;   - Tile: BM = 64, BN = 128, BK = 128 -> 2x more WGs than BM=128 (zero CU
-;     starvation on shexp_w1/wo_b/MoE GU, exact multiple of 32 WGPs on MoE/wo_a!)
-;   - 2 x 2 wave grid: each wave owns 32 x 64 = 2 M-tiles x 4 N-tiles = 8 WMMAs/kt
-;     = 64 INT8 WMMAs per BK=128 block!
-;   - 24 KiB LDS (16 KiB shared W_i8 + 8 KiB XOR-swizzled X_i8) + 4 waves/WG
-;     (1 wave/SIMD per WG) -> up to 5 WGs/WGP (5 waves/SIMD) + 2x faster barriers!
-;   - Full next-kb W_i8 (16 KiB) + X_i8 (8 KiB) global prefetch overlapped
-;     across ALL 64 WMMAs!
-;   - L2/MALL-optimal grid order: bm INNER so all M-tiles for the same nb
-;     co-execute and share W_i8 simultaneously in L2/MALL!
-;   - Supports Trunk (G=1 or G=8 wo_a) AND Batched MoE (U=1..16 experts)
-;     with ep_mode 0 (plain), 1 (weighted scatter for MoE down), 2 (fused
-;     clamped SwiGLU with gate buffer for MoE up).
+; 4-wave WG (block_x=128, 24576 B LDS, 224 VGPRs):
+;   - 2x2 wave grid: each wave owns 32x64 (2 M-tiles x 4 N-tiles = 64 WMMAs/BK).
+;   - 24 KiB LDS (16 KiB shared W_i8 + 8 KiB XOR-swizzled X_i8), bm inner grid order.
+;   - Supports Trunk (G=1 or G=8 wo_a) and Batched MoE (U=1..16) with ep_mode
+;     0 (plain), 1 (weighted scatter), 2 (fused clamped SwiGLU).
 ;
 ; Kernarg (144B):
-;   +0x00: u64 y_f32          (f32 output)
-;   +0x08: u64 w_i8           (i8[U, G, K/128, N/16, 8, 16, 16])
-;   +0x10: u64 w_scale        (f32[U, G, K/128, N])
-;   +0x18: u64 x_i8           (i8[G, B_total, K])
-;   +0x20: u64 x_scale        (f32[G, K/128, B_total])
-;   +0x28: u64 svh_fp16       (fp16[G, N] if flags&1==0, else u64* svh_ptrs[U])
-;   +0x30: u64 aux_f32        (ep_mode==1: optional topk_w; ep_mode==2: gate_f32)
-;   +0x38: u64 uniq_cnt       (u32[U], used when flags&1==1)
-;   +0x40: u64 uniq_off       (u32[U], used when flags&1==1)
-;   +0x48: u64 tok_list       (optional u32[B_total] for scattered store)
-;   +0x50: u64 slot_list      (optional u32[B_total] for scattered store)
-;   +0x58: u32 N              (output dim, multiple of 128)
-;   +0x5C: u32 K              (input dim, multiple of 128)
-;   +0x60: u32 M              (B for Trunk, B_total for MoE; x_scale kb stride = M*4)
-;   +0x64: u32 G              (0 or 1 -> 1; 8 for wo_a)
-;   +0x68: u32 U              (0 or 1 -> 1; 1..16 for MoE)
-;   +0x6C: u32 max_bm         (ceil(max_cnt/64); 0 -> ceil(M/64))
-;   +0x70: u32 y_row_stride   (bytes between rows in y_f32; 0 -> N*4)
-;   +0x74: u32 y_group_stride (bytes between groups in y_f32; 0 -> 0)
-;   +0x78: u32 topk           (used for scattered store)
-;   +0x7C: u32 flags          (bit0=moe_batch, bits2:1=ep_mode, bit3=skip_fwht)
-;   +0x80: f32 fparam0        (swiglu_limit for ep_mode==2)
-;   +0x84..0x8F: reserved
-;
-; Launch: block_x = 128 (4 Wave32s),
-;         grid_x  = (U * G * (N/128) * max_bm) * 128,
-;         lds_bytes = 24576, VGPRs = 224
-; ============================================================================
+;   +0x00 y_f32, +0x08 w_i8, +0x10 w_scale, +0x18 x_i8, +0x20 x_scale
+;   +0x28 svh_fp16 (or u64* svh_ptrs[U] if flags&1), +0x30 aux_f32
+;   +0x38 uniq_cnt, +0x40 uniq_off, +0x48 tok_list, +0x50 slot_list
+;   +0x58 N, +0x5C K, +0x60 M, +0x64 G, +0x68 U, +0x6C max_bm
+;   +0x70 y_row_stride, +0x74 y_group_stride, +0x78 topk
+;   +0x7C flags (bit0=moe_batch, bits2:1=ep_mode, bit3=skip_fwht), +0x80 fparam0
+; Launch: block_x=128, grid_x=(U*G*(N/128)*max_bm)*128, lds=24576, VGPRs=224
 bits 64
 %include "rdna4_gfx12.inc"
 %include "stq_isa.inc"
@@ -72,7 +41,7 @@ bits 64
 
 ; CU-mode (WGP_MODE=0: 0xC00F0000) 64-byte HSA kernel descriptor:
 ; keeps all 4 waves (24 KiB LDS) on 1 CU (local 32 KiB L0$ + 64 KiB LDS,
-; 2 WGs/CU = 4 waves/SIMD, zero cross-CU barrier/LDS traffic -> +20% TOPS!).
+; 2 WGs/CU = 4 waves/SIMD with CU-local LDS and barriers.
 %macro I8_RDNA4_CU_DESC 6
     dd (%3)
     dd 0
@@ -182,7 +151,7 @@ times (256 - 64) db 0
 %endmacro
 
     ; ========================================================================
-    ; Load kernargs & decode grid indices (L2-optimal: bm INNER!)
+    ; Load kernargs & decode grid indices (bm inner for W_i8 L2 reuse)
     ; ========================================================================
     R4_S_MOV_B32         2,  S_TTMP9
     R4_S_LOAD_B256       4,  0,  0
@@ -455,12 +424,12 @@ times (256 - 64) db 0
     R4_S_MOV_B32         56, R_IMM(0)
 
     ; ========================================================================
-    ; Main K-block Loop: 64 INT8 WMMAs per BK=128 + full next-kb prefetch!
+    ; Main K-block Loop: 64 INT8 WMMAs per BK=128 + full next-kb prefetch
     ; ========================================================================
 .kb_loop:
     I8V4_LD_KT           0, 0
 
-    ; Issue x_scale[kb] (v219, v220) + prefetch kb+1 (24 KiB) overlapped with 64 WMMAs!
+    ; Issue x_scale[kb] (v219, v220) + prefetch kb+1 (24 KiB) overlapped with 64 WMMAs
     R4_GLOBAL_LOAD_B32   219, 218, 12, 0
     R4_GLOBAL_LOAD_B32   220, 0,   12, 0
     R4_S_ADD_CO_U32      12,  12,  52
@@ -472,7 +441,7 @@ times (256 - 64) db 0
     I8V4_PREF_WX         lp
 .no_next_pf:
 
-    ; Ping-pong 8 K-steps x 8 WMMAs = 64 peak-TOPS INT8 WMMAs!
+    ; Ping-pong 8 K-steps x 8 WMMAs = 64 peak-TOPS INT8 WMMAs
     R4_S_WAIT_DSCNT      0
     I8V4_LD_KT           1, 1
     I8V4_WMMA_8          0, 0
@@ -504,7 +473,7 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     I8V4_WMMA_8          7, 1
 
-    ; Wait kb+1 prefetch & write to LDS!
+    ; Wait kb+1 prefetch & write to LDS
     R4_S_WAIT_LOADCNT    0
     R4_S_CMP_LT_U32      57, 19
     R4_S_CBRANCH_SCC0    .skip_lds_st
@@ -523,26 +492,8 @@ times (256 - 64) db 0
     R4_DS_STORE_B128     6, 212, 6144
 .skip_lds_st:
 
-    ; Load ALL 32 w_scale[kb] floats into dead A/B (v[144..167])? No, wait —
-    ; v[168..199] are STILL being read by ds_store_b128 until ds_store issues!
-    ; Use dead A/B v[144..167] (24 regs) + wait: ds_store already read v[168..199]
-    ; ONLY after ds_store completes? NO! RDNA hardware DOES NOT protect VGPRs
-    ; written by global_load against in-flight ds_store (WAR hazard)!
-    ; So put w_scale in v[144..167] (24 regs) + v[208..215] ONLY AFTER dscnt, OR
-    ; put w_scale in v[144..167] + wait: we have 24 regs in v[144..167]!
-    ; Even cleaner: R4_S_WAIT_DSCNT is NOT needed if we load w_scale into
-    ; v[144..167] (24 regs for N0..N2), wait — we need 8 more regs for N3!
-    ; Use v[144..167] + load N3 into v[144..151] AFTER folding N0! No, that's 2 waits!
-    ; Wait: R4_DS_STORE_B128 reads VGPRs at issue on RDNA4? NO, NEVER assume!
-    ; Put N0..N3 w_scale into v[144..167] (24 regs) + wait: we can fold in 2 halves,
-    ; OR wait for dscnt(0) ONLY on the 4 X_i8 stores? Wait: we do 64x v_cvt_f32_i32 FIRST!
-    ; By the time 64x v_cvt_f32_i32 finishes (~64 cycles), all 12 ds_store_b128 are
-    ; 100% DONE! Wait: we want w_scale loads to overlap with 64x v_cvt_f32_i32!
-    ; SOLUTION: Load N0..N2 (6 loads, 24 regs -> v[144..167], ZERO WAR!) BEFORE
-    ; 64x v_cvt_f32_i32; then after 64x v_cvt_f32_i32, wait_dscnt(0) (0-cycle wait
-    ; since ds_stores finished!), load N3 (2 loads -> v[168..175], ZERO WAR!),
-    ; fold N0..N2 while N3 loads (48 cycles > L1/L2 latency!), then fold N3!!
-    ; ZERO WAR HAZARD, ZERO EXTRA LATENCY, 100% OVERLAP!!
+    ; Stage w_scale N0..N2 into v[144..167] while ds_store drains from v[168..215];
+    ; after 64x v_cvt_f32_i32 and wait_dscnt(0), load N3 into v[168..175] and fold.
     R4_GLOBAL_LOAD_B128  144, 7, 8, 0
     R4_GLOBAL_LOAD_B128  148, 7, 8, 16
     R4_GLOBAL_LOAD_B128  152, 7, 8, 64
@@ -550,14 +501,14 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  160, 7, 8, 128
     R4_GLOBAL_LOAD_B128  164, 7, 8, 144
 
-    ; Convert ALL 64 i32 accumulators -> f32 overlapped with ds_store + w_scale N0..N2!
+    ; Convert ALL 64 i32 accumulators -> f32 overlapped with ds_store + w_scale N0..N2
 %assign _r 72
 %rep 64
     R4_V_CVT_F32_I32_E32 _r, R_VSRC(_r)
 %assign _r (_r + 1)
 %endrep
 
-    ; Wait for ds_store_b128 (already done during 64 cvts!) -> v[168..215] 100% SAFE!
+    ; Wait for ds_store_b128 (already done during 64 cvts) -> v[168..215] 100% SAFE
     R4_S_WAIT_DSCNT      0
 
     ; Issue N3 w_scale (2 loads -> v[168..175]) + advance w_scale ptr
@@ -566,10 +517,10 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      8,  8, 51
     R4_S_ADD_CO_CI_U32   9,  9, R_IMM(0)
 
-    ; Wait for N0..N2 w_scale (2 loads for N3 still in flight -> loadcnt(2)!)
+    ; Wait for N0..N2 w_scale (2 loads for N3 still in flight -> loadcnt(2))
     R4_S_WAIT_LOADCNT    2
 
-    ; Fold N0..N2 for BOTH M0 and M1 while N3 w_scale finishes loading!
+    ; Fold N0..N2 for BOTH M0 and M1 while N3 w_scale finishes loading
     R4_V_MOV_B32_E32     202, R_VSRC(219)
     R4_V_MOV_B32_E32     203, R_VSRC(219)
     I8V4_FOLD_TILE       8,  72,  144
@@ -582,7 +533,7 @@ times (256 - 64) db 0
     I8V4_FOLD_TILE       48, 112, 152
     I8V4_FOLD_TILE       56, 120, 160
 
-    ; Wait for N3 w_scale (already done!) & fold N3 for M1 then M0!
+    ; Wait for N3 w_scale (already done) & fold N3 for M1 then M0
     R4_S_WAIT_LOADCNT    0
     I8V4_FOLD_TILE       64, 128, 168
     R4_V_MOV_B32_E32     202, R_VSRC(219)

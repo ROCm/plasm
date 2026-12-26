@@ -24,7 +24,7 @@
     R4_V_MUL_F32_E32     %1, R_VSRC(%1), %3
 %endmacro
 
-; Refine r = rsqrt(x) with one Newton-Raphson step: r = r * (1.5f - 0.5f * x * r * r)
+; One NR iteration on r = rsqrt(x) (see dsv41_moe_isa.inc)
 %macro R4_RSQ_NR_F32 4              ; v_r, v_x, v_tmp0, v_tmp1
     R4_V_RSQ_F32_E32     %1, R_VSRC(%2)
     R4_V_MUL_F32_E32     %3, R_F05, %2

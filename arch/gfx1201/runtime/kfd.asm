@@ -1440,7 +1440,7 @@ kfd_enqueue:
     cmp r9d,3
     je .emit_gl2_chk_cs
 
-    ; barrier_flag == 1: agent-scope data barrier (skip CS_PARTIAL_FLUSH if queued_disps == 0)
+    ; barrier_flag == 1: agent-scope data barrier (see header above)
     cmp dword [queued_disps],0
     je .emit_bar_acq
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH

@@ -1,55 +1,27 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
-; See LICENSE in the repository root.
 
-; ============================================================================
-; arch/gfx1201/runtime/kfd_mgpu2.asm - Pure x86-64 NASM Zero-Libc Dual-GPU
-; /dev/kfd Direct PM4 Runtime for AMD RDNA4 (gfx1201 / Navi 48)
+; arch/gfx1201/runtime/kfd_mgpu2.asm - Zero-Libc Dual-GPU /dev/kfd PM4 Runtime (gfx1201)
+; Drop-in ABI superset of arch/gfx1201/runtime/kfd.asm for 1 or 2 gfx1201 GPUs:
+; one shared /dev/kfd fd, per-device DRM render fd and PM4 queue, disjoint private
+; VRAM VA ranges, and a unified shared GTT/USERPTR VA range mapped into all GPUs.
 ;
-; Drop-in ABI superset of arch/gfx1201/runtime/kfd.asm supporting 1 or 2
-; gfx1201 GPUs in one process (one shared /dev/kfd fd, per-device DRM render
-; fd, per-device PM4 queue, disjoint per-device private VRAM VA ranges, and a
-; unified shared GTT/USERPTR VA range mapped identically into BOTH GPUs).
+; VA Space Layout:
+;   [0x0000_0010_0000_0000, 0x0000_0020_0000_0000) : Dev 0 private VRAM/GTT (64 GiB)
+;   [0x0000_0020_0000_0000, 0x0000_0030_0000_0000) : Dev 1 private VRAM/GTT (64 GiB)
+;   [0x0000_0030_0000_0000, 0x0000_0080_0000_0000) : Shared GTT/USERPTR across GPUs (320 GiB)
 ;
-; VA Space Layout (64-bit unified CPU/GPU virtual addresses):
-;   [0x0000_0010_0000_0000, 0x0000_0020_0000_0000) : Dev 0 internal + private VRAM/GTT (64 GiB)
-;   [0x0000_0020_0000_0000, 0x0000_0030_0000_0000) : Dev 1 internal + private VRAM/GTT (64 GiB)
-;   [0x0000_0030_0000_0000, 0x0000_0080_0000_0000) : Shared GTT / USERPTR mapped to ALL GPUs (320 GiB)
+; Device Discovery:
+;   PLASM_KFD_NODES=2,1 (explicit list), PLASM_KFD_NODE=N (single override), or
+;   topology scan (gfx_target_version == 120001) sorted descending by location_id.
 ;
-; Device Discovery & Ordering:
-;   - PLASM_KFD_NODES=2,1 : explicit comma-separated KFD topology node IDs
-;   - PLASM_KFD_NODE=N    : single-node override (when want_gpus == 1)
-;   - Default             : scan /sys/class/kfd/kfd/topology/nodes/* for
-;                           gfx_target_version == 120001 and sort descending by
-;                           location_id (so on tea-rack-wg: Node 2 / 0b:00.0
-;                           Gen4 x8 = dev 0, Node 1 / 06:00.0 Gen3 x4 = dev 1)
-;
-; Exports (100% ABI compatible with kfd.asm + multi-GPU extensions):
-;   kfd_init() -> rax (0 ok, <0 err; calls kfd_mgpu2_init(1))
-;   kfd_mgpu2_init(edi = want_gpus) -> eax (n_devs: 1 or 2, or <0 err)
-;   kfd_set_device(edi = dev_idx) -> eax (prev dev_idx, or -1 if invalid)
-;   kfd_get_device() -> eax (cur_dev_idx)
-;   kfd_get_num_devices() -> eax (n_devs)
-;   kfd_get_node_info(edi = dev_idx, rsi = *node, rdx = *gpu_id, rcx = *minor, r8 = *loc_id) -> eax (0 / -1)
-;   kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 fail), rdx = handle (on active dev)
-;   kfd_alloc_shared(rdi = size, rsi = flags) -> rax = va (0 fail), rdx = handle (mapped to ALL devs)
-;   kfd_enqueue(rdi = desc_va, rsi = kernarg_va, edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier) -> rax
-;   kfd_enqueue_pgm(rdi = KFD_PGM_*, rsi .. r9d) -> rax
-;   kfd_kick() -> void
-;   kfd_sync() -> rax (0 ok, -1 timeout/batch_err)
-;   kfd_dispatch(rdi = desc_va, rsi = kernarg_va, edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax
-;   kfd_hdp_flush() -> void (preserves all registers)
-;   kfd_pgm_cache_reset() -> void (preserves all registers)
-;   kfd_cache_flush() -> rax
-;   kfd_cache_flush_next() -> rax (0)
-;   kfd_drain() -> rax
-;   kfd_batch_reset() -> rax
-;   kfd_get_device_info(rdi = *fd_kfd, rsi = *gpu_id) -> void
-;   kfd_fini() -> void (tears down ALL initialized GPUs)
-;   kfd_print_str(rdi = zstr) -> void
-;   kfd_print_hex64(rdi = val) -> void
-;   kfd_hdp_ptr (qword), kfd_large_bar (dword) (mirrored for active dev)
-; ============================================================================
+; Exports (kfd.asm ABI + multi-GPU extensions):
+;   kfd_init, kfd_mgpu2_init(want_gpus), kfd_set_device, kfd_get_device,
+;   kfd_get_num_devices, kfd_get_node_info, kfd_alloc, kfd_alloc_shared,
+;   kfd_enqueue, kfd_enqueue_pgm, kfd_kick, kfd_sync, kfd_dispatch,
+;   kfd_hdp_flush, kfd_pgm_cache_reset, kfd_cache_flush, kfd_cache_flush_next,
+;   kfd_drain, kfd_batch_reset, kfd_get_device_info, kfd_fini,
+;   kfd_print_str, kfd_print_hex64, kfd_hdp_ptr, kfd_large_bar.
 
 bits 64
 default rel
@@ -161,7 +133,7 @@ CandRec:
 CandRec_size equ $ - CandRec
 
 ; Tracked allocation record for clean kfd_fini() teardown (48 bytes)
-; First 24 bytes match struct kfd_ioctl_map_memory_to_gpu_args / unmap_memory_from_gpu_args!
+; First 24 bytes match struct kfd_ioctl_map_memory_to_gpu_args / unmap_memory_from_gpu_args
 absolute 0
 BufRec:
     .handle:         resq 1     ; +0x00
@@ -738,7 +710,7 @@ kfd_fence_render_vm_dev:
 ; Internal: kfd_alloc_at_dev(rbp = owner KfdDev*, rdi = va, rsi = size,
 ;                            edx = flags, rcx = &handle, r8d = do_mmap,
 ;                            r9d = n_map_devs [1 = owner only, >1 = gpu_ids[0..r9d-1]])
-; Supports normal VRAM/GTT AND KFD_MEM_USERPTR on both single-GPU and shared!
+; Supports normal VRAM/GTT AND KFD_MEM_USERPTR on both single-GPU and shared
 ; Records successful allocations in bufs[] for clean kfd_fini() teardown.
 ; Returns rax = 0 on success, <0 on error.
 ; ----------------------------------------------------------------------------
@@ -1756,7 +1728,7 @@ kfd_alloc:
 ; ----------------------------------------------------------------------------
 ; kfd_alloc_shared(rdi = size, rsi = flags) -> rax = va (0 fail), rdx = handle
 ; Allocates ONE GTT or USERPTR buffer at shared_va_cursor (owned by dev 0) and
-; maps it into ALL initialized GPUs at the EXACT SAME 64-bit VA!
+; maps it into ALL initialized GPUs at the EXACT SAME 64-bit VA
 ; ----------------------------------------------------------------------------
 kfd_alloc_shared:
     cmp dword [n_devs],0
@@ -1797,7 +1769,7 @@ kfd_alloc_shared:
     mov rsi,r12                 ; size
     mov edx,r13d                ; flags
     lea rcx,[rsp]               ; &handle
-    mov r9d,[n_devs]            ; map to ALL initialized GPUs!
+    mov r9d,[n_devs]            ; map to ALL initialized GPUs
     call kfd_alloc_at_dev
     test rax,rax
     js .fail
@@ -2202,7 +2174,7 @@ kfd_sync:
 
     mov rbx,[r15 + KfdDev.va_sig]
     mov r13,r10
-    ; Fast-path poll before taking first timestamp to avoid syscall overhead on fast hops
+    ; Poll fence before reading clock_gettime for short waits
     xor r14d,r14d
 .fast_wait:
     cmp qword [rbx],r12
@@ -2547,7 +2519,7 @@ kfd_fini:
 .close_drms:
     mov dword [buf_count],0
     ; 3. Close any uncached DRM render fds (cached ones stay open with O_CLOEXEC
-    ;    because KFD binds the process VM to the DRM file struct until process exit)
+    ;    DRM fds stay open until process exit while the KFD VM remains bound)
     xor r12d,r12d
 .drm_lp:
     cmp r12d,KFD_MAX_DEVS

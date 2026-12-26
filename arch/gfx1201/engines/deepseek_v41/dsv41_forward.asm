@@ -1973,7 +1973,7 @@ dsv41_ctx_init:
     mov [rbx + Dsv41Ctx.max_comp2], edx
 
     ; 1. Measure & upload all 27 GPU kernel blobs into executable GTT with
-    ;    a full 4 KiB zero-filled SQC I-cache guard page after EVERY blob!
+    ;    a full 4 KiB zero-filled SQC I-cache guard page after EVERY blob
     xor r13d, r13d                  ; total code bytes
     xor r14d, r14d                  ; idx 0..26
     lea r15, [kblob_table]
@@ -2531,7 +2531,7 @@ dsv41_ctx_init:
     add rax, 8192
     mov [rbx + Dsv41Ctx.c1_topk_idx_va], rax
 
-    ; Shared cross-card hop arena (MTYPE_NC cached GTT for full PCIe burst speed!)
+    ; Shared cross-card hop arena (MTYPE_NC cached GTT for full PCIe burst speed)
     ; Layout: hop_x_hc (10 MiB) + hop_cpre_a (4 KiB) + hop_ds_targets (7.5 MiB)
     ;         + hop_comp_kv3 (max_seq*1024) + hop_idx_k3 (max_seq*256)
     mov r13, (128 * 81920) + 4096 + (128 * 15360 * 4)
@@ -2874,7 +2874,7 @@ dsv41_ctx_init:
     call eng_write_str
     mov rax, r14
     xor edx, edx
-    mov rcx, 100000                 ; 0.1 ms units
+    mov rcx, 100000                 ; decisecond-x1000 tick divisor (1e5 ns)
     div rcx
     xor edx, edx
     mov rcx, 10
@@ -2911,7 +2911,7 @@ dsv41_ctx_init:
     mov eax, [r12 + Dsv41InitCfg.mtp_fixed_r]
     mov [rbx + Dsv41Ctx.ds_fixed_r], eax
 
-    ; Initialize EMA cost priors (ms): Halo unified (52/18/8 ms), R9700 discrete (25/5/3 ms)
+    ; Initialize EMA cost priors (in 1e5-ns ticks): unified (520/180/80), discrete (250/50/30)
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .ds_pri_r97
     mov rax, 0x404A000000000000     ; 52.0
@@ -3253,24 +3253,11 @@ dsv41_step_token:
     push r14
     push r15
     sub rsp, 168
-    ; Stack locals (168 B, aligned: 6 pushes = 48B + 8B ret + 168B = 224B = 14*16B):
-    ;   [rsp + 0x00]: u32 tok_id
-    ;   [rsp + 0x04]: u32 pos
-    ;   [rsp + 0x08]: u32 want_logits
-    ;   [rsp + 0x0C]: u32 comp_tok_id (for Engram hash)
-    ;   [rsp + 0x10]: u32 cur_si (0..3 or -1)
-    ;   [rsp + 0x14]: u32 seen (compressed count)
-    ;   [rsp + 0x18]: u32 n_emit (0 or 1)
-    ;   [rsp + 0x1C]: u32 cur_ratio (0, 1, 2)
-    ;   [rsp + 0x20]: u64 live_vas[6] (48 B: +0x20..+0x4F)
-    ;   [rsp + 0x50]: u32 rec_ids[6]  (24 B: +0x50..+0x67)
-    ;   [rsp + 0x68]: u64 freqs_va
-    ;   [rsp + 0x70]: u64 pack_idx_ptr
-    ;   [rsp + 0x78]: u32 n_blocks (L20)
-    ;   [rsp + 0x7C]: u32 use_cand (L20)
-    ;   [rsp + 0x80]: u64 ssd_reads_before
-    ;   [rsp + 0x88]: u32 moe_gu_barrier (1 or 3)
-    ;   [rsp + 0x8C]: u32 _pad_st
+    ; Frame layout (168 B):
+    ;   +0x00 tok_id, +0x04 pos, +0x08 want_logits, +0x0C comp_tok_id
+    ;   +0x10 cur_si, +0x14 seen, +0x18 n_emit, +0x1C cur_ratio
+    ;   +0x20 live_vas[6], +0x50 rec_ids[6], +0x68 freqs_va, +0x70 pack_idx_ptr
+    ;   +0x78 n_blocks, +0x7C use_cand, +0x80 ssd_reads_before, +0x88 moe_gu_barrier
 
     mov rbx, rdi                    ; ctx
     mov [rsp + 0x00], esi           ; tok_id
@@ -3292,7 +3279,7 @@ dsv41_step_token:
     mov dword [rbx + Dsv41Ctx.engram_async_mask], 0
 
     ; 1. Compute Engram 4-gram row hashes on host + submit async io_uring reads
-    ;    for BOTH L1 and L14 before L0 so SSD latency hides behind L0..L13!
+    ;    for BOTH L1 and L14 before L0 so SSD latency hides behind L0..L13
     cmp dword [rbx + Dsv41Ctx.engram_active_mask], 0
     je .embed_stage
 
@@ -3319,7 +3306,7 @@ dsv41_step_token:
     mov ecx, [rsp + 0x0C]
     mov [rdx + rax*4], ecx
 
-    ; Submit non-blocking async io_uring read for L1 (module 0)
+    ; Queue L1 Engram prefetch (module 0; see engram_io.asm)
     test dword [rbx + Dsv41Ctx.engram_active_mask], 1
     jz .eng_sub_m1
     cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_ENGRAM_LAYER_0
@@ -3335,7 +3322,7 @@ dsv41_step_token:
     or dword [rbx + Dsv41Ctx.engram_async_mask], 1
 
 .eng_sub_m1:
-    ; Submit non-blocking async io_uring read for L14 (module 1)
+    ; Queue L14 Engram prefetch (module 1; see engram_io.asm)
     test dword [rbx + Dsv41Ctx.engram_active_mask], 2
     jz .embed_stage
     cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_ENGRAM_LAYER_1
@@ -3408,7 +3395,7 @@ dsv41_step_token:
     xor r8d, r8d
     call eng_pp2_copy
     ; When split_layer > 20, L20 ran on Card 0 and wrote comp_kv[3][pos] & idx_k[3][pos];
-    ; mirror this 1 row (1024 B + 256 B) to Card 1 so L[split..39] see the latest token!
+    ; mirror this 1 row (1024 B + 256 B) to Card 1 so L[split..39] see the latest token
     cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
     jbe .pp2_tok_sync0
     mov eax, [rsp + 0x04]           ; pos
@@ -3564,7 +3551,7 @@ dsv41_step_token:
     mov r13, [rbx + Dsv41Ctx.engram_raw_s1_va]
 
 .eng_run:
-    ; Reap already-in-flight async io_uring Engram read (submitted before L0!)
+    ; Reap already-in-flight async io_uring Engram read (submitted before L0)
     mov [rsp + 0x90], rdi
     call kfd_kick
     mov rdi, [rsp + 0x90]
@@ -3575,7 +3562,7 @@ dsv41_step_token:
     DEC_PROF_ACC_NOSYNC PROF_DEC_ENGRAM_IO
 
     ; k_dsv41_engram_dequant_mxfp8(6144 elems)
-    ; engram_raw_w/s live in KFD_ALLOC_GTT_COHERENT (uncached in GL2) -> barrier=1!
+    ; engram_raw_w/s live in KFD_ALLOC_GTT_COHERENT (uncached in GL2) -> barrier=1
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.engram_f32_va]
@@ -3848,7 +3835,7 @@ dsv41_step_token:
     je .csa_attn_stage
 
     ; If KV owner emitted a compressed token, project latent_out -> idx_k_in
-    ; Overlapped with idx_wq_b and idx_weights_proj in disjoint split_buf_va slices!
+    ; Overlapped with idx_wq_b and idx_weights_proj in disjoint split_buf_va slices
     mov r12d, 1                     ; barrier for idx_wq_b (1 if idx_wk skipped, 0 if overlapped)
     cmp dword [rsp + 0x18], 0
     je .idx_q_proj
@@ -3871,7 +3858,7 @@ dsv41_step_token:
     mov r9d, (0x10 << 16) | 2       ; off=64 KiB, sk=2
     call eng_spec1_gemv_s1
 
-    ; idx_weights_proj: Dense BF16 [32, 5120] via k_dsv41_gate_logits (parallel!)
+    ; idx_weights_proj: Dense BF16 [32, 5120] via k_dsv41_gate_logits (parallel)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.idx_w_buf_va]
@@ -4112,7 +4099,7 @@ dsv41_step_token:
     ; 3e. CSA/MLA Attention + Grouped wo_a + wo_b + mHC Post-Attn
     ; ------------------------------------------------------------------------
 .csa_attn_stage:
-    ; Split-K=8 BF16 WMMA Decode CSA (16 WGs across 16 WGPs + 64-WG L2/MALL merge!)
+    ; Split-K=8 BF16 WMMA Decode CSA (16 WGs across 16 WGPs + 64-WG L2/MALL merge)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.csa_split_o_va]
@@ -4238,7 +4225,7 @@ dsv41_step_token:
     mov edx, 1                      ; is_ffn = 1 (Pre-FFN)
     call eng_hc_pre_parallel
 
-    ; Gate logits: BF16 [384, 5120] @ h_norm -> router_logits (RUN FIRST!)
+    ; Gate logits: BF16 [384, 5120] @ h_norm -> router_logits (RUN FIRST)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.router_logits_va]
@@ -4263,7 +4250,7 @@ dsv41_step_token:
     mov r9d, 1
     call kfd_enqueue
 
-    ; Router top-6 IMMEDIATELY after gate_logits (before shared expert!)
+    ; Router top-6 IMMEDIATELY after gate_logits (before shared expert)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.topk_ids_va]
@@ -4290,17 +4277,17 @@ dsv41_step_token:
     mov r9d, 1
     call kfd_enqueue
 
-    ; Sync GPU (~15 us for router) so host gets topk_ids & previous layer is done!
+    ; Sync GPU after router so host gets topk_ids and previous layer is done
     call kfd_kick
     call kfd_sync
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     DEC_PROF_ACC_NOSYNC PROF_DEC_FFN_HC_ROUTER_SYNC
 
     ; ------------------------------------------------------------------------
-    ; 3g. Overlap Shared Expert IMMEDIATELY on GPU while host prepares MoE!
+    ; 3g. Overlap Shared Expert IMMEDIATELY on GPU while host prepares MoE
     ; ------------------------------------------------------------------------
-    ; 1. Enqueue & kick shared expert FIRST (zero host-prep bubble!)
-    ;    shexp_w1 (off=0 KiB) + shexp_w3 (off=128 KiB) run concurrently!
+    ; 1. Enqueue & kick shared expert FIRST (zero host-prep bubble)
+    ;    shexp_w1 (off=0 KiB) + shexp_w3 (off=128 KiB) run concurrently
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.shexp_w1]
     mov rdx, [rbx + Dsv41Ctx.h_norm_va]
@@ -4313,7 +4300,7 @@ dsv41_step_token:
     lea rsi, [r15 + Dsv41Layer.shexp_w3]
     mov rdx, [rbx + Dsv41Ctx.h_norm_va]
     mov rcx, [rbx + Dsv41Ctx.shexp_up_va]
-    xor r8d, r8d                    ; barrier=0 (concurrent with shexp_w1!)
+    xor r8d, r8d                    ; barrier=0 (concurrent with shexp_w1)
     mov r9d, (0x20 << 16) | 8       ; off=128 KiB, sk=8
     call eng_spec1_gemv_s1
 
@@ -4327,7 +4314,7 @@ dsv41_step_token:
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.shexp_w3]
     mov rdx, [rbx + Dsv41Ctx.shexp_up_va]
-    xor ecx, ecx                    ; barrier=0 (concurrent with w1 reduce!)
+    xor ecx, ecx                    ; barrier=0 (concurrent with w1 reduce)
     mov r8d, (0x20 << 16) | 8
     call eng_spec1_reduce_s2
 
@@ -4363,7 +4350,7 @@ dsv41_step_token:
 .sw2_go:
     call eng_spec1_gemv_sk
 
-    ; Kick GPU NOW so shared expert runs while host unpins + prefetches + resolves!
+    ; Kick GPU NOW so shared expert runs while host unpins + prefetches + resolves
     call kfd_kick
     DEC_PROF_ACC_SYNC PROF_DEC_SHEXP
 
@@ -4400,7 +4387,7 @@ dsv41_step_token:
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [rsp + 0x50]
     mov edx, DSV41_TOP_K
-    xor ecx, ecx                    ; wait for H2D promotion on discrete GPU (2.1x faster moe_gu+dn!)
+    xor ecx, ecx                    ; wait for H2D promotion on discrete GPU before moe_gu+dn
     call dsv41_weights_prefetch_batch
 
     lea rdi, [rbx + Dsv41Ctx.weights]
@@ -4413,7 +4400,7 @@ dsv41_step_token:
     js .err_dispatch
     mov dword [rbx + Dsv41Ctx.has_prev_pins], 1
 
-    ; If any Pool B SSD read occurred, use barrier=3 (GL2_ONLY, no I$ flush); else barrier=1!
+    ; If any Pool B SSD read occurred, use barrier=3 (GL2_ONLY, no I$ flush); else barrier=1
     mov rdi, rbx
     call eng_agg_ssd_reads
     mov edx, 1
@@ -4598,11 +4585,11 @@ dsv41_step_token:
     mov r9d, 1
     call kfd_enqueue
 
-    ; Fused split_u=6 reduce + residual add directly into shexp_out_va (flags=1)!
+    ; Fused split_u=6 reduce + residual add directly into shexp_out_va (flags=1)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.shexp_out_va]
-    mov [rax + 0x00], rdx           ; out_f32 (accumulated in-place!)
+    mov [rax + 0x00], rdx           ; out_f32 (accumulated in-place)
     mov rdx, [rbx + Dsv41Ctx.split_buf_va]
     mov [rax + 0x08], rdx           ; partial_f32
     mov dword [rax + 0x10], DSV41_HIDDEN        ; total_elems = 5120
@@ -4800,7 +4787,7 @@ dsv41_step_token:
     xor esi, esi
     call eng_pp2_set_dev
 %endif
-    ; Drain any unreaped async Engram io_uring reads before returning error
+    ; Drain any pending Engram prefetch handles before returning error
     test dword [rbx + Dsv41Ctx.engram_async_mask], 1
     jz .err_reap_m1
     and dword [rbx + Dsv41Ctx.engram_async_mask], ~1

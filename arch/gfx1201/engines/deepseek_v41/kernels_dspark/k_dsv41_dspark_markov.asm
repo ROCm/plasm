@@ -18,7 +18,7 @@
 ;   mode=1 (grid_x = 256):
 ;     - Reduces part_val[0..n_wg-1], part_idx[0..n_wg-1] (V field = n_wg)
 ;       with exact lowest-index tie-break, writes pick to picks_out[step]
-;       AND updates prev_tok_ptr[0] on GPU for zero-sync chaining of k=0..4!
+;       AND updates prev_tok_ptr[0] on GPU for zero-sync chaining of k=0..4
 ;
 ; Kernarg (96B):
 ;   +0x00: u64 logits         ; f32[B, V]

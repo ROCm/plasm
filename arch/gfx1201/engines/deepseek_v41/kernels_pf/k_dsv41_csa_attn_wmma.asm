@@ -8,15 +8,15 @@
 ; V3 Shape-Optimized 32-Head/WG Software-Pipelined BF16 WMMA Design:
 ;   - 1 WG (256 threads = 8 Wave32s) = 1 token x 32 query heads (hg = 0..1:
 ;     sub-group A = heads h0..h0+15, sub-group B = heads h0+16..h0+31).
-;   - 2x KV DRAM/L2 reuse, 2x fewer topk_idx loads, 2x fewer K & V^T LDS loads
-;     (each K and V^T fragment drives TWO WMMAs: A & B!), 2x fewer barriers!
+;   - Shared KV/topk_idx/K/V^T LDS staging across both token groups
+;     (each K and V^T fragment drives two WMMAs: A & B)
 ;   - Software-pipelined KV prefetch: next tile's topk_idx + 4x coalesced 512B
 ;     global_load_b128 into v[126:141] runs 100% overlapped with Softmax A&B +
-;     Barrier 3 + VOPD O-rescale + all 8 PV WMMAs (0 extra VGPRs, 0 extra LDS!).
+;     Barrier 3 + VOPD O-rescale + all 8 PV WMMAs (0 extra VGPRs, 0 extra LDS).
 ;   - D = 512 split across the 8 waves: wave w (0..7) owns dims [w*64..w*64+63].
 ;   - Q_bf16[32, 64] (32 VGPRs) and O_f32[32, 64] (64 VGPRs) stay 100% resident
-;     in VGPRs (152 VGPRs, 33.5 KiB LDS -> 3 WGs/WGP = 24 waves/WGP!).
-;   - Pipelined epilogue: exact per-head sink merge, inverse tail-64 RoPE ONLY
+;     in VGPRs (152 VGPRs, 33.5 KiB LDS -> 3 WGs/WGP = 24 waves/WGP).
+;   - Pipelined epilogue: exact per-head sink merge, inverse tail-64 RoPE only
 ;     on Wave 7 (dims 448..511), batched 4-deep ds_load_b64 + global_store_b64
 ;     for flat [n_tok,64,512] or grouped [8,n_tok,8,512].
 ;
@@ -85,7 +85,7 @@ bits 64
     R4_V_PERM_B32        %1, R_VSRC(%3), R_VSRC(%2), R_VSRC(116)
 %endmacro
 
-; Pair-pipelined V^T LDS load (32B-chunk XOR-swizzled) + 4x BF16 WMMA (both A & B!).
+; Pair-pipelined V^T LDS load (32B-chunk XOR-swizzled) + 4x BF16 WMMA (both A & B).
 %macro CSA_WMMA_PV_PAIR_AB 2                ; db0, db1
     CSA_DS_LOAD_U16        142, 110, (0 * 128 + ((%1) ^ 0) * 32)
     CSA_DS_LOAD_U16        143, 110, (2 * 128 + ((%1) ^ 2) * 32)
@@ -229,7 +229,7 @@ bits 64
 %endmacro
 
 ; Prefetch KV tile at t_base (s41): resolves k0=2*w, k1=2*w+1 -> s43/s44, s[46:49]
-; and issues 4x coalesced global_load_b128 into v[126:133] & v[134:141] (non-blocking!).
+; and issues 4x coalesced global_load_b128 into v[126:133] & v[134:141] (non-blocking).
 %macro CSA_PREFETCH_KV 1                    ; tag
     R4_S_LSHL_B32        54, 28, R_IMM(1)
     R4_S_ADD_CO_U32      52, 41, 54
@@ -239,7 +239,7 @@ bits 64
     R4_S_CMP_LT_U32      53, 37
     R4_S_CBRANCH_SCC0    %%rk_slow_%1
 
-    ; Fast path: dual topk_idx load with 1 wait!
+    ; Fast path: dual topk_idx load with 1 wait
     R4_S_SUB_CO_U32      52, 52, 35
     R4_S_LSHL_B32        52, 52, R_IMM(2)
     R4_S_ADD_CO_U32      50, 38, 52
@@ -359,7 +359,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     117, 57
 
     ; =========================================================================
-    ; 2. Load Q_A[16, 64] -> v[72:87] and Q_B[16, 64] -> v[88:103] (RNE BF16!)
+    ; 2. Load Q_A[16, 64] -> v[72:87] and Q_B[16, 64] -> v[88:103] (RNE BF16)
     ; =========================================================================
     R4_S_LSHL_B32        52, 29, R_IMM(6)
     R4_S_LSHL_B32        53, 30, R_IMM(5)
@@ -523,7 +523,7 @@ times (256 - 64) db 0
 .pow2_ok:
 
     ; =========================================================================
-    ; 5. Software-Pipelined KT = 16 Tile Loop (32 heads/WG! Optional Split-K)
+    ; 5. Software-Pipelined KT = 16 Tile Loop (32 heads/WG Optional Split-K)
     ; =========================================================================
     R4_S_MOV_B32         41, R_IMM(0)               ; t_base = 0
     R4_S_CMP_EQ_U32      60, R_IMM(0)
@@ -559,7 +559,7 @@ times (256 - 64) db 0
     R4_DS_STORE_B64      142, 143, 33920
     R4_S_MOV_B32         S_EXEC_LO, 52
 
-    R4_S_WAIT_LOADCNT    0                          ; 0-cycle wait on tiles 1..N-1!
+    R4_S_WAIT_LOADCNT    0                          ; 0-cycle wait on tiles 1..N-1
     R4_DS_STORE_B128     104, 126, 0
     R4_DS_STORE_B128     104, 130, 8192
     R4_DS_STORE_B128     105, 134, 0
@@ -578,7 +578,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      42, R_IMM(0)
     R4_S_CBRANCH_SCC1    .tile_empty
 
-    ; --- 5c. QK^T for BOTH A & B (4x K loads -> 8x BF16 WMMA!) ---
+    ; --- 5c. QK^T for BOTH A & B (4x K loads -> 8x BF16 WMMA) ---
     R4_DS_LOAD_B128      142, 106, 0
     R4_DS_LOAD_B128      146, 107, 0
     R4_S_WAIT_DSCNT      1
@@ -603,19 +603,19 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; --- 5d. OVERLAPPED NEXT-TILE KV PREFETCH (runs in parallel with Softmax + PV!) ---
+    ; --- 5d. OVERLAPPED NEXT-TILE KV PREFETCH (runs in parallel with Softmax + PV) ---
     R4_S_CMP_LT_U32      41, 37
     R4_S_CBRANCH_SCC0    .skip_pf
     CSA_PREFETCH_KV      lp
 .skip_pf:
 
-    ; --- 5e. Parallel 8-Wave S Reduction + Online Softmax for A & B ---
+    ; --- 5e. 8-Wave S Reduce + Softmax (A & B; see macro above) ---
     CSA_SOFTMAX_GRP      0,    0,   33792, 4, 5
     CSA_SOFTMAX_GRP      8192, 512, 33856, 6, 7
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; --- 5f. Load corr A&B + P A&B, VOPD Rescale O_A & O_B, PV (8x WMMA!) ---
+    ; --- 5f. Load corr A&B + P A&B, VOPD Rescale O_A & O_B, PV (8x WMMA) ---
     R4_V_LSHLREV_B32_E32 142, R_IMM(2), 1
     R4_DS_LOAD_B32       150, 142, 33792
     R4_DS_LOAD_B32       143, 142, 33856
@@ -756,7 +756,7 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B64  142, 4, 46, 0              ; {mx_A, den_A}
     R4_GLOBAL_STORE_B64  142, 6, 46, 128            ; {mx_B, den_B}
     R4_S_MOV_B32         S_EXEC_LO, 54
-    R4_S_MOV_B32         55, R_IMM(0)               ; no RoPE in split-K store!
+    R4_S_MOV_B32         55, R_IMM(0)               ; no RoPE in split-K store
 .ep_no_rope:
 
     R4_S_LSHL_B32        52, 28, R_IMM(11)
@@ -806,7 +806,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      48, 46, 32
     R4_S_ADD_CO_CI_U32   49, 47, 33
 
-; Batched 4-deep ds_load_b64 + single wait + Wave-7 RoPE + 4-deep global_store_b64!
+; Batched 4-deep ds_load_b64 + single wait + Wave-7 RoPE + 4-deep global_store_b64
 %macro CSA_EP_BATCH4 4                      ; lds_base_off, s_ptr, g_byte_off, v_cos_base
     R4_DS_LOAD_B64       142, 111, ((%1) + 0)
     R4_DS_LOAD_B64       144, 111, ((%1) + 256)

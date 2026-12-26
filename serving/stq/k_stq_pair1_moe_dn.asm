@@ -161,7 +161,7 @@ times (256 - 64) db 0
     DOT_TILE_1TOK_DUAL   8, 23, 19, 20
 %endmacro
 
-; Peeled final-kb dual-tile consume for n <= 32 (no prefetch, drains LOADCNT to 0)
+; Tail-kb dual-tile consume for n <= 32 (no prefetch; see k_stq_head_verify_n96.asm)
 %macro PAIR1_CONSUME_2T_TAIL 3
     R4_S_WAIT_LOADCNT    %3
     R4_DS_BPERMUTE_B32   32, 3,  %1
@@ -200,7 +200,7 @@ times (256 - 64) db 0
     DOT_TILE_1TOK_DUAL   8, 23, 17, 18
 %endmacro
 
-; Peeled final-4-tile consume for ALL even n in [34..64] (no prefetch, drains LOADCNT to 0)
+; Tail 4-tile consume for even n in [34..64] (no prefetch)
 %macro PAIR1_CONSUME_HI64_TAIL 3
     R4_S_WAIT_LOADCNT    %3
     R4_DS_BPERMUTE_B32   32, 3,  %1

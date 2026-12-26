@@ -6,14 +6,14 @@
 // Kernel for DeepSeek-V4.1-Flash Sparse CSA Attention (64 Q / 1 KV, D=512)
 //
 // V3 Shape-Optimized 32-Head/WG Software-Pipelined BF16 WMMA Design:
-//   - Exact ABI & numerical sibling of k_dsv41_csa_attn_wmma.asm (gfx1201)!
+//   - Exact ABI & numerical sibling of k_dsv41_csa_attn_wmma.asm (gfx1201)
 //   - 1 WG (256 threads = 8 Wave32s) = 1 token x 32 query heads (hg = 0..1:
 //     sub-group A = heads h0..h0+15, sub-group B = heads h0+16..h0+31).
 //   - Software-pipelined KV prefetch: next tile's topk_idx + 4x coalesced 512B
 //     global_load_b128 into v[166:181] runs 100% overlapped with Softmax A&B +
-//     Barrier 3 + VOPD O-rescale + all 8 PV WMMAs (0 extra VGPRs, 0 extra LDS!).
+//     Barrier 3 + VOPD O-rescale + all 8 PV WMMAs (0 extra VGPRs, 0 extra LDS).
 //   - Q_bf16[32, 64] (64 VGPRs, replicated RDNA3.5) and O_f32[32, 64] (64 VGPRs)
-//     stay 100% resident in VGPRs (200 VGPRs, 33.5 KiB LDS -> 3 WGs/WGP!).
+//     stay 100% resident in VGPRs (200 VGPRs, 33.5 KiB LDS -> 3 WGs/WGP).
 //   - Pipelined epilogue: exact per-head sink merge, Wave-7-only inverse tail-64
 //     RoPE, batched 4-deep ds_load_b64 + global_store_b64.
 //
@@ -330,7 +330,7 @@ k_dsv41_csa_attn_wmma:
     v_mov_b32_e32        v149, s57
 
     // =========================================================================
-    // 2. Load Q_A[16, 64] -> v[72:103] and Q_B[16, 64] -> v[104:135] (RNE BF16!)
+    // 2. Load Q_A[16, 64] -> v[72:103] and Q_B[16, 64] -> v[104:135] (RNE BF16)
     // =========================================================================
     s_lshl_b32           s52, s29, 6
     s_lshl_b32           s53, s30, 5
@@ -497,7 +497,7 @@ k_dsv41_csa_attn_wmma:
 .Lpow2_ok:
 
     // =========================================================================
-    // 5. Software-Pipelined KT = 16 Tile Loop (32 heads/WG!)
+    // 5. Software-Pipelined KT = 16 Tile Loop (32 heads/WG)
     // =========================================================================
     s_mov_b32            s41, 0
     s_cmp_eq_u32         s60, 0
@@ -532,7 +532,7 @@ k_dsv41_csa_attn_wmma:
     ds_store_b64         v182, v[183:184] offset:33920
     s_mov_b32            exec_lo, s52
 
-    s_waitcnt            vmcnt(0)                   // 0-cycle wait on tiles 1..N-1!
+    s_waitcnt            vmcnt(0)                   // 0-cycle wait on tiles 1..N-1
     ds_store_b128        v136, v[166:169] offset:0
     ds_store_b128        v136, v[170:173] offset:8192
     ds_store_b128        v137, v[174:177] offset:0
@@ -550,7 +550,7 @@ k_dsv41_csa_attn_wmma:
     s_cmp_eq_u32         s42, 0
     s_cbranch_scc1       .Ltile_empty
 
-    // --- 5c. QK^T for BOTH A & B (4x K loads -> 8x RDNA3.5 BF16 WMMA!) ---
+    // --- 5c. QK^T for BOTH A & B (4x K loads -> 8x RDNA3.5 BF16 WMMA) ---
     ds_load_b128         v[182:185], v138 offset:0
     ds_load_b128         v[186:189], v138 offset:16
     ds_load_b128         v[190:193], v139 offset:0
@@ -579,7 +579,7 @@ k_dsv41_csa_attn_wmma:
     s_waitcnt            lgkmcnt(0)
     s_barrier
 
-    // --- 5d. OVERLAPPED NEXT-TILE KV PREFETCH (runs in parallel with Softmax + PV!) ---
+    // --- 5d. OVERLAPPED NEXT-TILE KV PREFETCH (runs in parallel with Softmax + PV) ---
     s_cmp_lt_u32         s41, s37
     s_cbranch_scc0       .Lskip_pf
     CSA_PREFETCH_KV      lp
@@ -591,7 +591,7 @@ k_dsv41_csa_attn_wmma:
     s_waitcnt            lgkmcnt(0)
     s_barrier
 
-    // --- 5f. Load corr A&B + P A&B, VOPD Rescale O_A & O_B, PV (8x WMMA!) ---
+    // --- 5f. Load corr A&B + P A&B, VOPD Rescale O_A & O_B, PV (8x WMMA) ---
     v_lshlrev_b32_e32    v182, 2, v1
     ds_load_b32          v198, v182 offset:33792
     ds_load_b32          v183, v182 offset:33856
@@ -789,7 +789,7 @@ k_dsv41_csa_attn_wmma:
     s_add_u32            s48, s46, s32
     s_addc_u32           s49, s47, s33
 
-    // Batched 4-deep ds_load_b64 + single wait + Wave-7 RoPE + 4-deep global_store_b64!
+    // Batched 4-deep ds_load_b64 + single wait + Wave-7 RoPE + 4-deep global_store_b64
     .macro CSA_EP_BATCH4 lds_off, sp_lo, sp_hi, g_off, vcos, vsin
         ds_load_b64      v[182:183], v143 offset:(\lds_off + 0)
         ds_load_b64      v[184:185], v143 offset:(\lds_off + 256)

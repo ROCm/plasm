@@ -12,8 +12,8 @@
 ; Key pipeline optimizations:
 ;   - Per-bucket wave slicing (single-wave MoE on Halo 96 GiB, zero mid-layer sync)
 ;   - Safe cnt > 64 expert chunk splitting (up to 512 work items in GTT)
-;   - 16-way parallel Sparse Indexer scoring + radix top-K (16x fewer barriers)
-;   - Dynamic split_k reduction when wide B already saturates GPU CUs
+;   - 16-way parallel Sparse Indexer scoring + radix top-K
+;   - Dynamic split_k reduction when wide B already fills GPU CUs
 ;   - Engram L1/L14 SSD read prefetch overlapped with L0/L13 MoE GPU execution
 ;
 ; Exports (x86-64 System V ABI, zero libc):
@@ -44,7 +44,7 @@ default rel
 %define LM_SLAB_TOTAL_MAX       32
 %define LM_URING_ENTRIES        128
 %define STQ_MOE_FLAG_COMPACT    8
-%define PF_KFD_ALLOC_USERPTR    (0x00000004 | KFD_MEM_WRITABLE) ; non-coherent MTYPE_NC -> cached L2/MALL + full PCIe Gen5 BW (GL2_INV barrier=3 after DMA!)
+%define PF_KFD_ALLOC_USERPTR    (0x00000004 | KFD_MEM_WRITABLE) ; non-coherent MTYPE_NC -> cached L2/MALL + full PCIe Gen5 BW (GL2_INV barrier=3 after DMA)
 %define PF_SYS_sched_yield      24
 %define PF_SYS_clone            56
 %define PF_SYS_exit             60
@@ -243,7 +243,7 @@ g_dedup_e:                  resd DSV41_N_EXPERTS
 g_dedup_cnt:                resd DSV41_N_EXPERTS
 g_dedup_off:                resd DSV41_N_EXPERTS
 
-; Layer-Major Prefill lazy prompt-length arenas & constant-size wave/slab state
+; LM lazy prompt-length arenas & wave/slab state (see dsv41_prefill_layer_major)
 alignb 64
 g_lm_cap:                   resd 1
 g_lm_wave_ready:            resd 1
@@ -302,7 +302,7 @@ g_lm_part_va:               resq 384
 g_pf_b_cap:                 resd 20
 g_pf_b_cnt:                 resd 20
 
-; Constant-size double-buffered Transient Prefill Slab (2x8 discrete / 2x16 unified) + io_uring
+; Slab state (2x8 discrete / 2x16 unified; see lm_run_interleaved_moe)
 alignb 64
 g_lm_slab_ready:            resd 1
 g_lm_ur_fd:                 resd 1
@@ -522,7 +522,7 @@ pf_setup_buffers:
 
 .idx_buf_ok:
     ; 3. If B <= DSV41_MAX_PF_CHUNK (64) AND B <= ctx->pf_chunk AND ctx->pf_act_arena_va != 0,
-    ;    reuse ctx->pf_* directly; any wide B > 64 uses our lazy .bss wide arena!
+    ;    reuse ctx->pf_* directly; any wide B > 64 uses our lazy .bss wide arena
     cmp r12d, DSV41_MAX_PF_CHUNK
     ja .need_wide
     cmp qword [rbx + Dsv41Ctx.pf_act_arena_va], 0
@@ -791,7 +791,7 @@ pf_read_engram_mod:
 ; ============================================================================
 ; Internal: pf_spec1_wmma(ctx [rdi], Dsv41StqLin *lin [rsi], x_va [rdx],
 ;                         y_va [rcx], B [r8d], flags [r9d])
-;   flags[15:0]  = max_split_k (0->1; dynamically trimmed when B saturates CUs)
+;   flags[15:0]  = max_split_k (0->1; trimmed when B fills active CUs)
 ;   flags[23:16] = G (0->1; 8 for grouped wo_a)
 ;   flags[27:24] = xh_slot (0..3; disjoint slice of xh_fp16 when G==1)
 ;   flags[28]    = had_nobar (1 = enqueue had128 with barrier=0)
@@ -1341,40 +1341,15 @@ dsv41_prefill_chunk:
     push r13
     push r14
     push r15
-    ; Stack frame: 0x3268 B (aligned: 6 pushes = 48B + 8B ret + 0x3268 = 0x32A0 = 810*16B)
-    ;   [rsp + 0x0000]: u32 B
-    ;   [rsp + 0x0004]: u32 pos0
-    ;   [rsp + 0x0008]: u32 want_logits
-    ;   [rsp + 0x000C]: u32 cur_si (-1 or 0..3)
-    ;   [rsp + 0x0010]: u32 cur_ratio (0, 1, 2)
-    ;   [rsp + 0x0014]: u32 max_seen
-    ;   [rsp + 0x0018]: u32 n_emit
-    ;   [rsp + 0x001C]: u32 n_uniq
-    ;   [rsp + 0x0020]: u32 wave_work_cnt
-    ;   [rsp + 0x0024]: u32 wave_start
-    ;   [rsp + 0x0028]: u32 wave_cnt
-    ;   [rsp + 0x002C]: u32 idx_t_base
-    ;   [rsp + 0x0030]: u64 pack_idx_ptr
-    ;   [rsp + 0x0038]: u64 freqs_va
-    ;   [rsp + 0x0040]: u64 tok_ids_host
-    ;   [rsp + 0x0048]: u32 idx_batch_n
-    ;   [rsp + 0x004C]: u32 idx_first_bar
-    ;   [rsp + 0x0050]: u32 idx_j
-    ;   [rsp + 0x0054]: i32 eng_pf_mod (-1 none, 0=L1, 1=L14)
-    ;   [rsp + 0x0058]: i32 eng_pf_rc
-    ;   [rsp + 0x005C]: u32 pad
-    ;   [rsp + 0x0060..+0x065F]: u32 exp_cnt[384]   (1536 B)
-    ;   [rsp + 0x0660..+0x0C5F]: u32 exp_pos[384]   (1536 B)
-    ;   [rsp + 0x0C60..+0x125F]: u32 uniq_e[384]    (1536 B)
-    ;   [rsp + 0x1260..+0x185F]: u32 uniq_rec[384]  (1536 B)
-    ;   [rsp + 0x1860..+0x1E5F]: u32 uniq_cnt[384]  (1536 B)
-    ;   [rsp + 0x1E60..+0x245F]: u32 uniq_off[384]  (1536 B)
-    ;   [rsp + 0x2460..+0x305F]: u64 wave_vas[384]  (3072 B)
-    ;   [rsp + 0x3060..+0x307F]: u32 b_cap[4], b_cnt[4] (32 B)
-    ;   [rsp + 0x3080..+0x30BF]: u32 idx_seen[16]   (64 B)
-    ;   [rsp + 0x30C0..+0x30FF]: u32 idx_nblk[16]   (64 B)
-    ;   [rsp + 0x3100..+0x313F]: u32 idx_ucnd[16]   (64 B)
-    ;   [rsp + 0x3140..+0x317F]: u32 idx_mode[16]   (64 B: 0=skip,1=direct,2=gather)
+    ; Frame layout (0x3268 B, 16-byte aligned):
+    ;   +0x0000 B, +0x0004 pos0, +0x0008 want_logits, +0x000C cur_si, +0x0010 cur_ratio
+    ;   +0x0014 max_seen, +0x0018 n_emit, +0x001C n_uniq, +0x0020 wave_work_cnt
+    ;   +0x0024 wave_start, +0x0028 wave_cnt, +0x002C idx_t_base, +0x0030 pack_idx_ptr
+    ;   +0x0038 freqs_va, +0x0040 tok_ids_host, +0x0048 idx_batch_n, +0x004C idx_first_bar
+    ;   +0x0050 idx_j, +0x0054 eng_pf_mod (-1/0/1), +0x0058 eng_pf_rc
+    ;   +0x0060..+0x245F exp_cnt/exp_pos/uniq_e/uniq_rec/uniq_cnt/uniq_off[384]
+    ;   +0x2460..+0x305F wave_vas[384], +0x3060 b_cap/b_cnt[4]
+    ;   +0x3080..+0x317F idx_seen/idx_nblk/idx_ucnd/idx_mode[16]
     sub rsp, 0x3268
     mov rbx, rdi                    ; ctx
     mov [rsp + 0x0040], rsi         ; tok_ids_host
@@ -1581,7 +1556,7 @@ dsv41_prefill_chunk:
 
     ; ------------------------------------------------------------------------
     ; 3a. Batched Engram Injection (L == 1 and L == 14)
-    ;     SSD read is normally already prefetched during L0/L13 MoE execution!
+    ;     SSD read is normally already prefetched during L0/L13 MoE execution
     ; ------------------------------------------------------------------------
 .engram_check:
     cmp r14d, DSV41_ENGRAM_LAYER_0
@@ -1776,7 +1751,7 @@ dsv41_prefill_chunk:
     mov [rax + 0x50], ecx           ; B
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 1       ; mode = 1
-    mov dword [rax + 0x60], 1       ; submode = 1 (4-token batched fn_w reuse!)
+    mov dword [rax + 0x60], 1       ; submode = 1 (4-token batched fn_w reuse)
     xor edx, edx
     cmp byte [r15 + Dsv41Layer.attn_norm + Dsv41DenseRef.dtype], DSV41_DT_F32
     jne .ahc_fl
@@ -1964,7 +1939,7 @@ dsv41_prefill_chunk:
     mov r9d, (1 << 24) | 2          ; slot=1, max_sk=2
     call pf_spec1_wmma
 
-    ; Batched 8-token idx_weights_proj (pf_glue mode=3, sub=2, E=32, 8x less DRAM!) -> idx_w_buf[B, 32]
+    ; Batched 8-token idx_weights_proj (pf_glue mode=3, sub=2, E=32) -> idx_w_buf[B, 32]
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [g_pf_cur + PfBufs.idx_w_buf_va]
@@ -2231,7 +2206,7 @@ dsv41_prefill_chunk:
     mov dword [rsp + 0x004C], 0
     call kfd_enqueue
 
-    ; L20 optional cand_blocks top-2048 (parallel with top-512!)
+    ; L20 optional cand_blocks top-2048 (parallel with top-512)
     cmp dword [rsp + 0x3100 + r13*4], 0
     je .idx_pb_nx
     mov rdi, rbx
@@ -2300,7 +2275,7 @@ dsv41_prefill_chunk:
     jmp .idx_batch_lp
 
     ; ------------------------------------------------------------------------
-    ; 3e. Shared-KV 8-Head CSA/MLA Attention (pf_glue mode=6, 8x less KV DRAM!)
+    ; 3e. Shared-KV 8-Head CSA/MLA Attention (pf_glue mode=6)
     ;     + Grouped WMMA wo_a + WMMA wo_b + hc_post
     ; ------------------------------------------------------------------------
 .csa_attn_stage:
@@ -2401,7 +2376,7 @@ dsv41_prefill_chunk:
     call kfd_enqueue
 
     ; ------------------------------------------------------------------------
-    ; 3f. Batched mHC Pre-FFN + Batched Router (BEFORE Shared Expert!)
+    ; 3f. Batched mHC Pre-FFN + Batched Router (BEFORE Shared Expert)
     ; ------------------------------------------------------------------------
     mov rdi, rbx
     call eng_alloc_karg
@@ -2429,7 +2404,7 @@ dsv41_prefill_chunk:
     mov [rax + 0x50], ecx
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 1       ; mode = 1
-    mov dword [rax + 0x60], 1       ; submode = 1 (4-token batched fn_w reuse!)
+    mov dword [rax + 0x60], 1       ; submode = 1 (4-token batched fn_w reuse)
     xor edx, edx
     cmp byte [r15 + Dsv41Layer.ffn_norm + Dsv41DenseRef.dtype], DSV41_DT_F32
     jne .fhc_fl
@@ -2448,7 +2423,7 @@ dsv41_prefill_chunk:
     mov r9d, 1
     call kfd_enqueue
 
-    ; Batched 8-token gate_logits (pf_glue mode=3, sub=2, E=384, 8x less DRAM!) -> router_logits[B, 384]
+    ; Gate proj (pf_glue mode=3, sub=2, E=384) -> dst[B, 384]
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [g_pf_cur + PfBufs.router_logits_va]
@@ -2511,7 +2486,7 @@ dsv41_prefill_chunk:
     call kfd_sync
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
-    ; Deferred unpin of previous layer's last wave
+    ; Unpin prior wave (see dsv41_forward.asm)
     mov edx, [rbx + Dsv41Ctx.pf_prev_pin_cnt]
     test edx, edx
     jz .host_dedup
@@ -2654,8 +2629,8 @@ dsv41_prefill_chunk:
 .ws_done:
     mov [rsp + 0x0028], r8d         ; wave_cnt
 
-    ; Partition this wave into resident HITS (0 ms SSD!) vs SSD MISSES so GPU
-    ; executes shexp + all ~370 hit experts WHILE NVMe DMAs the ~14 misses!
+    ; Partition this wave into resident hits vs SSD misses so GPU
+    ; executes shexp + all ~370 hit experts WHILE NVMe DMAs the ~14 misses
     xor r9d, r9d                    ; n_hit = 0
     xor r10d, r10d                  ; n_miss = 0
     xor ecx, ecx                    ; i = 0 .. wave_cnt - 1
@@ -2709,8 +2684,8 @@ dsv41_prefill_chunk:
     mov [rsp + 0x0048], r9d         ; n_hit
     mov [rsp + 0x004C], r10d        ; n_miss
 
-    ; Step 1: If n_hit > 0, immediately pin (prefetch_batch: 0 ms I/O, touches LRU & pins!)
-    ;         and resolve all resident hits so prefetch_batch(misses) can NEVER evict any hit!
+    ; Step 1: If n_hit > 0, immediately pin (prefetch_batch: resident hits only, touches LRU & pins)
+    ;         and resolve all resident hits so prefetch_batch(misses) can never evict any hit
     test r9d, r9d
     jz .hm_pf_misses
     lea rdi, [rbx + Dsv41Ctx.weights]
@@ -2731,7 +2706,7 @@ dsv41_prefill_chunk:
     js .err_dispatch
 
 .hm_pf_misses:
-    ; Step 2: Snapshot SSD reads & submit non-blocking io_uring / H2D prefetches for misses!
+    ; Step 2: Snapshot SSD reads & submit non-blocking io_uring / H2D prefetches for misses
     mov qword [rsp + 0x3180], 0     ; miss_ssd_before
     mov edx, [rsp + 0x004C]         ; n_miss
     test edx, edx
@@ -2746,7 +2721,7 @@ dsv41_prefill_chunk:
     call dsv41_weights_prefetch_batch
 
 .hm_shexp_chk:
-    ; Step 3: On wave 0 ONLY, enqueue batched WMMA shared expert
+    ; Step 3: On wave 0 only, enqueue batched WMMA shared expert
     cmp dword [rsp + 0x0024], 0
     jne .hm_disp_hits
 
@@ -2802,7 +2777,7 @@ dsv41_prefill_chunk:
 
 .hm_disp_hits:
     ; Step 4: Fill & dispatch ALL resident hit experts NOW and kick GPU so
-    ;         GPU executes ~370 hit experts WHILE NVMe DMAs the missed experts!
+    ;         GPU executes ~370 hit experts WHILE NVMe DMAs the missed experts
     mov dword [rsp + 0x0020], 0     ; w_hit = 0
     mov r8d, [rsp + 0x0048]         ; n_hit
     test r8d, r8d
@@ -2825,7 +2800,7 @@ dsv41_prefill_chunk:
 .hm_kick_shexp:
     cmp dword [rsp + 0x004C], 0     ; any misses to reap?
     je .hm_wave_done
-    call kfd_kick                   ; overlap GPU execution with NVMe CQE wait!
+    call kfd_kick                   ; overlap GPU execution with NVMe CQE wait
 
     ; Step 5: Reap in-flight NVMe / H2D misses while GPU crunches hit experts
     lea rdi, [rbx + Dsv41Ctx.weights]
@@ -2941,7 +2916,7 @@ dsv41_prefill_chunk:
     mov r9d, 1
     call kfd_enqueue
 
-    ; Overlap next layer's Engram SSD read behind L0 / L13 MoE GPU execution!
+    ; Overlap next layer's Engram SSD read behind L0 / L13 MoE GPU execution
     lea eax, [r14d + 1]
     cmp eax, [rbx + Dsv41Ctx.n_layers]
     jae .layer_nx
@@ -3103,19 +3078,19 @@ dsv41_prefill_chunk:
     ret
 
 ; ============================================================================
-; LAYER-MAJOR PREFILL ENGINE (dsv41_prefill_layer_major)
+; LM PREFILL ENGINE (dsv41_prefill_layer_major)
 ;
-; Processes Layer L=0..39 across ALL N tokens before advancing to L+1 so every
-; routed MoE expert is read AT MOST ONCE per prompt (zero chunk re-reads!).
+; Processes L=0..39 across all N tokens before advancing to L+1 so each
+; routed MoE expert is read at most once per run.
 ; Resident Pool A/B hits run directly from their live VAs with WS_FLAG_NO_PROMOTE;
 ; cold SSD misses stream through a constant-size double-buffered 2x8 Transient
 ; Prefill Slab (io_uring O_DIRECT zero-copy on unified APU, io_uring O_DIRECT
-; anonymous bounce + rep movsq on discrete VM_PFNMAP) without evicting Pool A/B!
+; anonymous bounce + rep movsq on discrete VM_PFNMAP) without evicting Pool A/B
 ; ============================================================================
 
 ; ============================================================================
-; Internal: lm_uring_init() -> eax (0 ok, -1 fallback pread64)
-; Initializes a 128-entry io_uring ring for the Transient Prefill Slab.
+; lm_uring_init() -> eax (0 ok, -1 uses pread64; see serving/weight_stream.asm)
+; Creates a 128-entry ring for the slab.
 ; ============================================================================
 lm_uring_init:
     push rbx
@@ -3252,9 +3227,8 @@ lm_uring_init:
     ret
 
 ; ============================================================================
-; Internal: lm_setup_buffers(ctx [rdi], N [esi]) -> eax (0 ok, <0 err)
-; Lazily allocates constant-size wave MoE scratch, double-buffered 2x8
-; Transient Prefill Slab (+ io_uring), and prompt-length Layer-Major arenas.
+; lm_setup_buffers(ctx [rdi], N [esi]) -> eax (0 ok, <0 err)
+; Lazily allocates wave scratch, slab buffers, and per-token arenas.
 ; ============================================================================
 lm_setup_buffers:
     push rbx
@@ -3353,7 +3327,7 @@ lm_setup_buffers:
     mov dword [g_lm_i8_ready], 1
 
 .i8_ok:
-    ; 2. Constant-size double-buffered Transient Prefill Slab (2x8 discrete / 2x16 unified) + io_uring
+    ; 2. Slab buffers (2x8 / 2x16; see lm_run_interleaved_moe)
     cmp dword [g_lm_slab_ready], 0
     jne .slab_ok
 
@@ -3381,8 +3355,7 @@ lm_setup_buffers:
     mov qword [g_lm_slab_bounce_sz], 0
 
 %ifndef GFX1151
-    ; Discrete GPU: try KFD USERPTR first (shared across BOTH GPUs when --pp2!) so O_DIRECT
-    ; io_uring DMAs straight into GPU-visible slab RAM with ZERO bounce buffer!
+    ; Try KFD USERPTR first (shared in --pp2) so slab RAM needs no bounce copy
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     jne .slab_gtt_alloc
     mov rdi, rbx
@@ -3406,7 +3379,7 @@ lm_setup_buffers:
     mov [g_lm_slab_gpu_va], rax
     add [rbx + Dsv41Ctx.ctx_gpu_bytes], r14
 
-    ; If O_DIRECT bounce mode (VM_PFNMAP discrete GPU), allocate matching MAP_ANONYMOUS slab
+    ; If odirect_active == 2, allocate matching MAP_ANONYMOUS buffer (see dsv41_weights_load.asm)
     cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.odirect_active], 2
     jne .slab_ur
     xor edi, edi
@@ -3456,7 +3429,7 @@ lm_setup_buffers:
     ; Per-token GPU bytes: x_hc(81920) + cpre_a(16) + cpre_b(16) + h_norm(20480)
     ;                    + hc_post(16) + hc_comb(64) + moe_out(20480)
     ;                    + topk_idx(2048) = 125040 -> pad 125440
-    ;                    + cand_blocks(8192) ONLY if cap > 16384
+    ;                    + cand_blocks(8192) only if cap > 16384
     mov r13, r14
     imul r13, r13, 125440
     cmp r14d, 16384
@@ -3757,7 +3730,7 @@ lm_setup_buffers:
 ; Internal: lm_pp2_swap(ctx [rdi], dev [esi], tok_start [edx])
 ; Swaps Layer-Major prefill GPU globals between Card 0 and Card 1 (with
 ; shifted raw - tok_start * stride pointers so all global token indices in
-; [tok_start .. tok_start + 127] map straight into Card 1's 128-row arena!).
+; [tok_start .. tok_start + 127] map straight into Card 1's 128-row arena).
 ; ============================================================================
 lm_pp2_swap:
 %ifdef GFX1151
@@ -3812,7 +3785,7 @@ lm_pp2_swap:
     mov rax, [g_pf_ds_targets_va]
     mov [g_c0_pf_ds_targets_va], rax
 
-    ; Load Card 1 globals (with raw - tok_start * stride virtual base!)
+    ; Load Card 1 globals (with raw - tok_start * stride virtual base)
     lea rdi, [g_pf_cur]
     lea rsi, [g_pf_c1]
     mov ecx, PfBufs_size / 8
@@ -4041,7 +4014,7 @@ lm_eng_start:
     mov eax, PF_SYS_clone
     syscall
     test rax, rax
-    jz lm_eng_worker_entry          ; child thread jumps directly to worker!
+    jz lm_eng_worker_entry          ; child thread jumps directly to worker
     js .es_fail
     mov dword [g_lm_eng_active], 1
     mov eax, 1
@@ -4073,10 +4046,8 @@ lm_eng_join:
     ret
 
 ; ============================================================================
-; Internal: lm_slab_submit(ctx [rdi], half [esi], const u32 *rec_ids [rdx],
-;                          u32 n_exp [ecx]) -> eax (0 ok, -1 err)
-; Submits async io_uring (or pread64 fallback) reads for up to 8 cold experts
-; into Transient Prefill Slab half (0 or 1). Zero Pool A/B eviction!
+; lm_slab_submit(ctx [rdi], half [esi], const u32 *rec_ids [rdx], u32 n_exp [ecx])
+; Queues reads for up to 8 cold experts into slab half 0 or 1 without evicting Pool A/B.
 ; ============================================================================
 lm_slab_submit:
     push rbx
@@ -4282,8 +4253,8 @@ lm_slab_submit:
 
 ; ============================================================================
 ; Internal: lm_slab_wait(ctx [rdi], half [esi]) -> eax (0 ok, -1 err)
-; Reaps all io_uring CQEs for slab half and (in discrete O_DIRECT bounce mode)
-; copies each loaded expert from anonymous bounce RAM into GPU GTT slab.
+; Reaps all io_uring CQEs for slab half and, when using a staging buffer,
+; copies each loaded expert into the GPU GTT slab.
 ; ============================================================================
 lm_slab_wait:
     push rbx
@@ -4580,7 +4551,7 @@ lm_pack_stream:
 ;                                  u32 L [edx], u32 n_hit [ecx], u32 n_miss [r8d]) -> eax
 ; Executes all resident hits and cold SSD misses in combined 4096-assignment
 ; compact waves, double-buffering the Transient Prefill Slab so NVMe DMA and
-; discrete bounce copies overlap 100% behind full GPU waves!
+; discrete bounce copies overlap 100% behind full GPU waves
 ; ============================================================================
 lm_run_interleaved_moe:
     push rbx
@@ -4706,7 +4677,7 @@ lm_run_interleaved_moe:
     mov [rsp + 88], eax             ; carry w_cnt -> hit_state
 
 .pack_hits:
-    ; 2. Fill remaining room in this 4096-assignment wave from resident hits!
+    ; 2. Fill remaining room in this 4096-assignment wave from resident hits
     mov eax, [rsp + 72]
     cmp eax, [rsp + 16]
     jae .build_csr
@@ -4819,7 +4790,7 @@ lm_run_interleaved_moe:
     PF_PROF_T0
 .disp_gpu_go:
 
-    ; 3. Dispatch combined GPU wave (moe_gu + moe_dn + lm_scatter_add) + kfd_kick!
+    ; 3. Dispatch combined GPU wave (moe_gu + moe_dn + lm_scatter_add) + kfd_kick
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [g_lm_moe_mid_va]
@@ -4937,7 +4908,7 @@ lm_run_interleaved_moe:
     call kfd_kick
 
     ; 4. OVERLAP WHILE GPU CRUNCHES THIS WAVE:
-    ;    4a. If no slab DMA in flight & more misses remain, submit into disjoint free_half!
+    ;    4a. If no slab DMA in flight & more misses remain, submit into disjoint free_half
     cmp dword [rsp + 44], 0
     jge .ov_wait_chk
     mov r12d, [rsp + 24]            ; miss_sub
@@ -4953,7 +4924,7 @@ lm_run_interleaved_moe:
     test eax, eax
     js .ov_fh_ok
     mov esi, eax
-    xor esi, 1                      ; disjoint half!
+    xor esi, 1                      ; disjoint half
 .ov_fh_ok:
     mov [rsp + 44], esi             ; inf_half
     mov [rsp + 48], r12d            ; inf_pos
@@ -4966,7 +4937,7 @@ lm_run_interleaved_moe:
     js .err
 
 .ov_wait_chk:
-    ; 4b. If inf_half in flight AND current rdy_half finished (or none), reap + bounce-copy NOW!
+    ; 4b. If inf_half in flight AND current rdy_half finished (or none), reap + bounce-copy NOW
     mov dword [rsp + 56], 0         ; promoted = 0
     cmp dword [rsp + 44], 0
     jl .sync_wave
@@ -5146,7 +5117,7 @@ pf_dequant_i8_slot:
 ;   B_G_slot_ep[19:16] = G (0->1; 8 for wo_a)
 ;   B_G_slot_ep[23:20] = slot (0..9 in g_lm_tr_w_va/wsc_va)
 ;   B_G_slot_ep[25:24] = ep_mode (0=plain, 2=fused clamped SwiGLU(10.0) w/ aux_va)
-; Runs k_dsv41_had128_q8_batch -> k_dsv41_wmma_i8_gemm against pre-decoded W_i8!
+; Runs k_dsv41_had128_q8_batch -> k_dsv41_wmma_i8_gemm against pre-decoded W_i8
 ; ============================================================================
 pf_gemm_i8_slot:
     push rbx
@@ -5298,9 +5269,9 @@ pf_gemm_i8_slot:
 ; Internal: lm_pack_stream_i8(Dsv41Layer *layer [rdi], const u8 *grp_ptr [rsi],
 ;                             const u32 *u_arr [rdx], const u64 *va_arr [rcx],
 ;                             u32 stream_cnt [r8d], u32 *state [r9]) -> eax (1 done, 0 more)
-; Packs WHOLE unique experts (ZERO 64-token splitting!) up to LM_WAVE_MAX_ASSIGN
+; Packs WHOLE unique experts (zero 64-token splitting) up to LM_WAVE_MAX_ASSIGN
 ; rows and LM_I8_MAX_W_CNT experts per wave. Never splits an expert across waves
-; if it fits whole in a fresh wave!
+; if it fits whole in a fresh wave
 ; ============================================================================
 lm_pack_stream_i8:
     push rbx
@@ -5345,13 +5316,13 @@ lm_pack_stream_i8:
     jz .lp
 
 .have_rem:
-    ; Never split an expert that fits whole in a fresh wave!
+    ; Never split an expert that fits whole in a fresh wave
     cmp eax, r14d
     jbe .fit_whole
     test ebp, ebp
     jz .cap_rem                     ; w_cnt == 0 and cnt > 4096: take 4096
     cmp eax, LM_WAVE_MAX_ASSIGN
-    jbe .more                       ; defer whole expert to next wave!
+    jbe .more                       ; defer whole expert to next wave
 .cap_rem:
     mov r15d, r14d
     jmp .do_pack
@@ -5482,7 +5453,7 @@ lm_pack_stream_i8:
 ; Internal: lm_run_interleaved_moe_i8(ctx [rdi], Dsv41Layer *layer [rsi],
 ;                                     u32 L [edx], u32 n_hit [ecx], u32 n_miss [r8d]) -> eax
 ; Decode-Once INT8 WMMA Routed MoE with MALL-resident U_batch (4 on R9700, 2 on
-; Halo), ZERO 64-token splitting, and 100% double-buffered slab DMA overlap!
+; Halo), zero 64-token splitting, and 100% double-buffered slab DMA overlap
 ; ============================================================================
 lm_run_interleaved_moe_i8:
     push rbx
@@ -5516,7 +5487,7 @@ lm_run_interleaved_moe_i8:
     add rax, [rbx + Dsv41Ctx.expert_grp_tbl]
     mov [rsp + 8], rax
 
-    ; 2-way partition hits [heavy (cnt > 64) | light (cnt <= 64)] so light hits coalesce into 1 FP16 launch!
+    ; 2-way partition hits [heavy (cnt > 64) | light (cnt <= 64)] so light hits coalesce into 1 FP16 launch
     mov r12d, [rsp + 16]            ; n_hit
     cmp r12d, 1
     jbe .i8_part_miss
@@ -5549,7 +5520,7 @@ lm_run_interleaved_moe_i8:
     inc r14d
     cmp r14d, 2
     jb .i8_ph_pass
-    ; Copy partitioned hits back (g_hm_hit_rec left intact for post-layer unpin!)
+    ; Copy partitioned hits back (g_hm_hit_rec left intact for post-layer unpin)
     cld
     lea rsi, [g_lm_part_u]
     lea rdi, [g_hm_hit_u]
@@ -5765,7 +5736,7 @@ lm_run_interleaved_moe_i8:
     jmp .i8_csr_c
 
     ; Precompute hybrid mini-batch metadata:
-    ;   - Consecutive light experts (cnt <= LM_I8_MOE_MIN_CNT) -> 1 fused FP16 mini-batch (global uniq_off preserved!)
+    ;   - Consecutive light experts (cnt <= LM_I8_MOE_MIN_CNT) -> 1 fused FP16 mini-batch (global uniq_off preserved)
     ;   - Heavy experts (cnt > LM_I8_MOE_MIN_CNT) -> U_batch INT8 mini-batch (0-based local uniq_off + row_exp)
 .i8_prep_mb:
     mov r8, [g_work_gtt + PfWorkGtt.uniq_cnt_va]
@@ -5808,7 +5779,7 @@ lm_run_interleaved_moe_i8:
     mov edi, [r8 + rsi*4]           ; cnt
     mov ebp, [r9 + rsi*4]           ; global_off
     sub ebp, r12d                   ; local_off = global_off - row0
-    mov [r9 + rsi*4], ebp           ; store local_off (0-based within mini-batch!)
+    mov [r9 + rsi*4], ebp           ; store local_off (0-based within mini-batch)
     add r14d, edi                   ; batch_rows += cnt
 
     ; Fill row_exp[row0 + local_off .. +cnt-1] = k
@@ -5843,7 +5814,7 @@ lm_run_interleaved_moe_i8:
     jmp .i8_pm_lp
 
 .i8_pm_fp16:
-    ; Light run: coalesce ALL consecutive light experts (cnt <= 64) into ONE FP16 mini-batch!
+    ; Light run: coalesce ALL consecutive light experts (cnt <= 64) into ONE FP16 mini-batch
     mov eax, 1
 .i8_pm_lscan:
     lea edx, [ecx + eax]
@@ -5940,7 +5911,7 @@ lm_run_interleaved_moe_i8:
     mov ecx, [g_lm_i8_mb_maxbm + r12*4]
     mov [rsp + 144], ecx            ; max_bm
 
-    ; --- 1. GATE: had128_q8 + dequant_i8 (parallel!) -> wmma_i8_gemm (ep_mode=0 -> gate_tmp) ---
+    ; --- 1. GATE: had128_q8 + dequant_i8 (parallel) -> wmma_i8_gemm (ep_mode=0 -> gate_tmp) ---
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [g_lm_i8_x_va]
@@ -5977,7 +5948,7 @@ lm_run_interleaved_moe_i8:
     mov r9d, 1
     test r12d, r12d
     jnz .i8_hg_bar
-    mov r9d, [rsp + 60]             ; wave_bar (3 for cold slab on first mb!)
+    mov r9d, [rsp + 60]             ; wave_bar (3 for cold slab on first mb)
 .i8_hg_bar:
     call kfd_enqueue
 
@@ -6011,7 +5982,7 @@ lm_run_interleaved_moe_i8:
     mov rsi, rax
     mov ecx, 128
     xor r8d, r8d
-    xor r9d, r9d                    ; parallel with had128_q8!
+    xor r9d, r9d                    ; parallel with had128_q8
     call kfd_enqueue
 
     mov rdi, rbx
@@ -6182,7 +6153,7 @@ lm_run_interleaved_moe_i8:
     mov ecx, [rsp + 136]
     imul rcx, rcx, DSV41_MOE_INTER * 4
     add rcx, [g_lm_moe_mid_va]
-    mov [rax + 0x10], rcx           ; x_f32 = moe_mid[row0..] (contiguous!)
+    mov [rax + 0x10], rcx           ; x_f32 = moe_mid[row0..] (contiguous)
     mov rdx, [g_work_gtt + PfWorkGtt.dn_suh_ptrs_va]
     add rdx, r14
     mov [rax + 0x18], rdx
@@ -6277,7 +6248,7 @@ lm_run_interleaved_moe_i8:
     mov [rax + 0x68], ecx
     mov edx, [rsp + 144]
     mov [rax + 0x6C], edx
-    mov dword [rax + 0x7C], 1 | (1 << 1) ; moe_batch + ep_mode=1 (weighted!)
+    mov dword [rax + 0x7C], 1 | (1 << 1) ; moe_batch + ep_mode=1 (weighted)
 
     imul edx, ecx
     imul edx, edx, (DSV41_HIDDEN / 128) * 128
@@ -6295,7 +6266,7 @@ lm_run_interleaved_moe_i8:
     jmp .i8_mb_lp
 
 .i8_mb_fp16:
-    ; Fused FP16 WMMA for light experts (cnt <= 64: 1 STQ decode, 0 W_i8 DRAM writes!)
+    ; Fused FP16 WMMA for light experts (cnt <= 64: 1 STQ decode, 0 W_i8 DRAM writes)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [g_lm_moe_mid_va]
@@ -6352,7 +6323,7 @@ lm_run_interleaved_moe_i8:
     mov r9d, 1
     test r12d, r12d
     jnz .i8_fp_gu_bar
-    mov r9d, [rsp + 60]             ; wave_bar (3 for cold slab on first mb!)
+    mov r9d, [rsp + 60]             ; wave_bar (3 for cold slab on first mb)
 .i8_fp_gu_bar:
     call kfd_enqueue
     PF_PROF_ACC_SYNC PROF_PF_MOE_GU
@@ -6408,7 +6379,7 @@ lm_run_interleaved_moe_i8:
     jmp .i8_mb_lp
 
 .i8_scatter:
-    ; ONE lm_scatter_add across ALL n_act active tokens in this wave!
+    ; ONE lm_scatter_add across ALL n_act active tokens in this wave
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [g_lm_moe_out_va]
@@ -6439,7 +6410,7 @@ lm_run_interleaved_moe_i8:
 
     call kfd_kick
 
-    ; Overlap next slab DMA + wait while GPU crunches this wave!
+    ; Overlap next slab DMA + wait while GPU crunches this wave
     cmp dword [rsp + 44], 0
     jge .i8_ov_wait_chk
     mov r12d, [rsp + 24]
@@ -6614,7 +6585,7 @@ dsv41_prefill_layer_major:
     mov eax, DSV41_ENGRAM_PAD_ID
 .mc_ok:
     mov eax, [r9 + rax*4]
-    mov [r10 + rcx*4], eax          ; write directly to hist_buf[0..N-1]!
+    mov [r10 + rcx*4], eax          ; write directly to hist_buf[0..N-1]
     inc ecx
     jmp .map_comp
 
@@ -6627,7 +6598,7 @@ dsv41_prefill_layer_major:
     mov r9, [g_lm_engram_rows]
     call engram_hash_rows
 
-    ; Launch background L1 Engram SSD prefetch NOW so it overlaps with Embed + Layer 0!
+    ; Launch background L1 Engram SSD prefetch NOW so it overlaps with Embed + Layer 0
     test dword [rbx + Dsv41Ctx.engram_active_mask], 1
     jz .embed_stage
     cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_ENGRAM_LAYER_0
@@ -6745,7 +6716,7 @@ dsv41_prefill_layer_major:
     mov dword [rsp + 0x005C], 0     ; ced_skip_comp = 0 by default
 
     ; At Layer 2 (after L1's ffn_pre_sync guaranteed L1 engram_dequant finished reading
-    ; g_lm_eng_raw_w/s), launch background L14 Engram SSD prefetch over Layers 2..13!
+    ; g_lm_eng_raw_w/s), launch background L14 Engram SSD prefetch over Layers 2..13
     cmp r14d, 2
     jne .chk_engram_layer
     test dword [rbx + Dsv41Ctx.engram_active_mask], 2
@@ -6778,7 +6749,7 @@ dsv41_prefill_layer_major:
     mov ebp, 1                      ; mod = 1
 
 .eng_sub_init:
-    ; Hoist engram_wkv INT8 dequant ONCE per layer when N >= LM_I8_MIN_ACTIVE_N && !pf_fp16!
+    ; Hoist engram_wkv INT8 dequant ONCE per layer when N >= LM_I8_MIN_ACTIVE_N && !pf_fp16
     mov dword [g_lm_use_i8], 0
     cmp dword [rbx + Dsv41Ctx.pf_fp16], 0
     jne .eng_sub_go
@@ -6813,7 +6784,7 @@ dsv41_prefill_layer_major:
 .eng_b_ok:
     mov [rsp + 0x0014], r13d        ; sub_B
 
-    ; Fast async path: background thread already prefetched g_lm_eng_raw_w/s!
+    ; Fast async path: background thread already prefetched g_lm_eng_raw_w/s
     cmp dword [g_lm_eng_active], 0
     je .eng_sync_fallback
 
@@ -6838,7 +6809,7 @@ dsv41_prefill_layer_major:
     mov esi, 16
     call pf_ensure_karg_room
 
-    ; MXFP8 dequant from full-prompt GTT_CACHED g_lm_eng_raw_w/s[t0..] (barrier=3 GL2_ONLY!)
+    ; MXFP8 dequant from full-prompt GTT_CACHED g_lm_eng_raw_w/s[t0..] (barrier=3 GL2_ONLY)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [g_pf_cur + PfBufs.engram_f32_va]
@@ -6863,7 +6834,7 @@ dsv41_prefill_layer_major:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 256
-    mov r9d, 3                      ; GL2_ONLY: CPU wrote GTT_CACHED raw_w/s!
+    mov r9d, 3                      ; GL2_ONLY: CPU wrote GTT_CACHED raw_w/s
     call kfd_enqueue
     jmp .eng_gpu_wkv
 
@@ -7020,9 +6991,9 @@ dsv41_prefill_layer_major:
     ; 3a2. Architectural CED Split at Layer 20 (Causal Encoder-Decoder):
     ;      Compress ALL N rows -> comp_kv[3][0..N-1] & idx_k[3][0..N-1], then
     ;      switch active range to the last 128 rows [N-128 .. N-1] for the rest
-    ;      of L20 and all of L21..39!
+    ;      of L20 and all of L21..39
     ;      In --pp2 mode: CED runs on Card 0 using w->pp2_l20 replica, then
-    ;      hops comp_kv[3] + idx_k[3] + 128-row tail x_hc/cpre_a to Card 1!
+    ;      hops comp_kv[3] + idx_k[3] + 128-row tail x_hc/cpre_a to Card 1
     ; ------------------------------------------------------------------------
 .chk_ced_l20:
     cmp r14d, DSV41_CED_SPLIT_LAYER
@@ -7082,7 +7053,7 @@ dsv41_prefill_layer_major:
 %endif
 
 .ced_go:
-    ; Hoist L20 CED comp_wkv (slot 0) + idx_wk (slot 1) dequant ONCE across all N rows!
+    ; Hoist L20 CED comp_wkv (slot 0) + idx_wk (slot 1) dequant ONCE across all N rows
     mov dword [g_lm_use_i8], 0
     cmp dword [rbx + Dsv41Ctx.pf_fp16], 0
     jne .ced_lp_start
@@ -7119,7 +7090,7 @@ dsv41_prefill_layer_major:
     lea rsi, [rbx + Dsv41Ctx.weights + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.idx_wk]
 .ced_h_iwk_ok:
 %endif
-    mov edx, 1                      ; G=1, bar=0 (parallel!)
+    mov edx, 1                      ; G=1, bar=0 (parallel)
     mov ecx, 1                      ; slot 1
     lea r8, [rsp + 0x0028]
     call pf_dequant_i8_slot
@@ -7329,7 +7300,7 @@ dsv41_prefill_layer_major:
     mov rdx, [rsp + 0x0038]
     mov [rax + 0x28], rdx
     mov [rax + 0x68], r12d          ; pos0 = sub_t0
-    mov dword [rax + 0x6C], 0       ; n_tok = 0 -> skip idx_q WGs, run ONLY idx_k!
+    mov dword [rax + 0x6C], 0       ; n_tok = 0 -> skip idx_q WGs, run only idx_k
     mov dword [rax + 0x74], 1       ; ratio = 1
     mov dword [rax + 0x78], 1       ; mode = 1
     mov dword [rax + 0x7C], DSV41_RMS_EPS_F32
@@ -7347,10 +7318,10 @@ dsv41_prefill_layer_major:
     jmp .ced_lp
 
 .ced_done:
-    ; Switch active range to LAST 128 tokens [N-128 .. N-1] for rest of L20 & all L21..39!
+    ; Switch active range to LAST 128 tokens [N-128 .. N-1] for rest of L20 & all L21..39
     mov eax, [rsp + 0x0000]
     sub eax, DSV41_SLIDING_WIN
-    mov [rsp + 0x0058], eax         ; tok_start = tail_start (also floor_pos!)
+    mov [rsp + 0x0058], eax         ; tok_start = tail_start (also floor_pos)
     mov dword [rsp + 0x005C], 1     ; ced_skip_comp = 1 for L20 tail-128 pass
 
 %ifndef GFX1151
@@ -7448,7 +7419,7 @@ dsv41_prefill_layer_major:
     jmp .dspark_cap
 
 .chk_pp2_late_split:
-    ; --pp2 handoff when split_layer > 20: L20..split-1 already ran on Card 0!
+    ; --pp2 handoff when split_layer > 20: L20..split-1 already ran on Card 0
     cmp dword [rbx + Dsv41Ctx.pp2], 0
     je .dspark_cap
     cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
@@ -7535,7 +7506,7 @@ dsv41_prefill_layer_major:
     jb .attn_hoist_done
     mov dword [g_lm_use_i8], 1
 
-    ; HOIST ALL ATTENTION TRUNK DEQUANTS TO ONCE PER LAYER (0 re-dequant across sub-chunks!)
+    ; HOIST ALL ATTENTION TRUNK DEQUANTS TO ONCE PER LAYER (0 re-dequant across sub-chunks)
     PF_PROF_T0
     mov rdi, rbx
     mov esi, 16
@@ -7550,7 +7521,7 @@ dsv41_prefill_layer_major:
     mov ecx, 0
     lea r8, [rsp + 0x0028]
     call pf_dequant_i8_slot
-    ; Slot 1: wkv (bar=0, parallel!)
+    ; Slot 1: wkv (bar=0, parallel)
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wkv]
     mov edx, 1
@@ -7605,7 +7576,7 @@ dsv41_prefill_layer_major:
     lea r8, [rsp + 0x0028]
     call pf_dequant_i8_slot
 .hoist_wo:
-    ; Slot 7: wo_a (G=8!)
+    ; Slot 7: wo_a (G=8)
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wo_a]
     mov edx, 8                      ; G=8, bar=0
@@ -7652,7 +7623,7 @@ dsv41_prefill_layer_major:
     shr eax, 1
 .ams_r1:
     mov [rsp + 0x0018], eax
-    cmp dword [rsp + 0x005C], 0     ; ced_skip_comp -> comp_kv[3]/idx_k[3] already built!
+    cmp dword [rsp + 0x005C], 0     ; ced_skip_comp -> comp_kv[3]/idx_k[3] already built
     jne .a_hc_pre
     test dword [r15 + Dsv41Layer.flags], DSV41_LF_KV_SOURCE
     jz .a_hc_pre
@@ -7916,7 +7887,7 @@ dsv41_prefill_layer_major:
     call kfd_enqueue
     PF_PROF_ACC_SYNC PROF_PF_ATTN_HC_PROJ
 
-    ; Sparse Indexer (if INDEX_SOURCE & max_seen > 0)
+    ; Indexer pass (if INDEX_SOURCE & max_seen > 0)
     test dword [r15 + Dsv41Layer.flags], DSV41_LF_INDEX_SOURCE
     jz .a_csa
     cmp dword [rsp + 0x0018], 0
@@ -8315,7 +8286,7 @@ dsv41_prefill_layer_major:
     mov dword [rax + 0x58], (DSV41_WIN_RING_CAP << 16) | DSV41_SLIDING_WIN
     mov dword [rax + 0x5C], 6
     mov dword [rax + 0x60], 0
-    mov edx, [rsp + 0x0058]         ; floor_pos = tok_start (0 normal, N-128 for CED tail!)
+    mov edx, [rsp + 0x0058]         ; floor_pos = tok_start (0 normal, N-128 for CED tail)
     shl edx, 1
     or edx, 1                       ; (floor_pos << 1) | out_grouped=1
     mov [rax + 0x64], edx
@@ -8564,11 +8535,11 @@ dsv41_prefill_layer_major:
     PF_PROF_ACC_SYNC PROF_PF_FFN_HC_ROUTER
 
     ; When INT8 prefill is active, finish hc_pre+router for all N rows first,
-    ; then run Shared Expert ONCE across all N rows (1x dequant_i8 + fused SwiGLU)!
+    ; then run Shared Expert ONCE across all N rows (1x dequant_i8 + fused SwiGLU)
     cmp dword [g_lm_use_i8], 0
     jne .ffn_pre_nx
 
-    ; Shared Expert (FP16 path) -> directly into g_lm_moe_out_va[t0 .. t0+B-1]!
+    ; Shared Expert (FP16 path) -> directly into g_lm_moe_out_va[t0 .. t0+B-1]
     mov rdx, r12
     imul rdx, rdx, 20480
     add rdx, [g_lm_h_norm_va]
@@ -8628,7 +8599,7 @@ dsv41_prefill_layer_major:
     jmp .ffn_pre_lp
 
 .ffn_pre_sync:
-    ; INT8 Shared Expert: 1x dequant_i8(w1, w3, w2) + big GEMM (<=4096 rows) w/ fused SwiGLU!
+    ; INT8 Shared Expert: 1x dequant_i8(w1, w3, w2) + big GEMM (<=4096 rows) w/ fused SwiGLU
     cmp dword [g_lm_use_i8], 0
     je .ffn_do_sync
 
@@ -8665,7 +8636,7 @@ dsv41_prefill_layer_major:
     mov r13d, [rsp + 0x0000]
     sub r13d, r12d
     jbe .sh_i8_done
-    cmp r13d, LM_WAVE_MAX_ASSIGN    ; 4096 rows per launch (1 launch for <=4K, 2 for 8K!)
+    cmp r13d, LM_WAVE_MAX_ASSIGN    ; 4096 rows per launch (1 launch for <=4K, 2 for 8K)
     jbe .sh_i8_b_ok
     mov r13d, LM_WAVE_MAX_ASSIGN
 .sh_i8_b_ok:
@@ -8673,7 +8644,7 @@ dsv41_prefill_layer_major:
     mov esi, 16
     call pf_ensure_karg_room
 
-    ; w1: h_norm[t0..] -> g_lm_dn_tmp_va (gate_tmp, 80 MiB holds up to 9102 rows!)
+    ; w1: h_norm[t0..] -> g_lm_dn_tmp_va (gate_tmp, 80 MiB holds up to 9102 rows)
     mov rdx, r12
     imul rdx, rdx, 20480
     add rdx, [g_lm_h_norm_va]
@@ -8722,8 +8693,8 @@ dsv41_prefill_layer_major:
     PF_PROF_T0
 
     ; ------------------------------------------------------------------------
-    ; 3e. SINGLE-PASS LAYER-MAJOR MoE ACROSS ALL N TOKENS!
-    ;     Every expert read AT MOST ONCE; Pool A/B hot caches 100% preserved!
+    ; 3e. SINGLE-PASS LAYER-MAJOR MoE ACROSS ALL N TOKENS
+    ;     Every expert read AT MOST ONCE; Pool A/B hot caches 100% preserved
     ; ------------------------------------------------------------------------
     ; Global CSR over all 6 * N router assignments
     lea rdi, [rsp + 0x0060]
@@ -8847,7 +8818,7 @@ dsv41_prefill_layer_major:
     mov [rsp + 0x0024], r9d         ; n_hit
     mov [rsp + 0x0028], r10d        ; n_miss
 
-    ; Step 1: Pin & resolve ALL resident hits (0 ms I/O, WS_FLAG_NO_PROMOTE)
+    ; Step 1: Pin & resolve all resident hits (WS_FLAG_NO_PROMOTE)
     test r9d, r9d
     jz .sub_first_miss
     lea rdi, [rbx + Dsv41Ctx.weights]
@@ -8877,8 +8848,7 @@ dsv41_prefill_layer_major:
     mov ecx, [rsp + 0x0028]
     add [g_dsv41_prof + Dsv41Prof.pf_moe_misses + rax*8], rcx
 .prof_hm_skip:
-    ; Step 2: Execute ALL hits & cold misses in combined 4096-assignment waves
-    ;         with double-buffered Transient Prefill Slab DMA overlap!
+    ; Step 2: Run hit + cold MoE waves via interleaved slab (see lm_run_interleaved_moe)
     mov rdi, rbx
     mov rsi, r15
     mov edx, r14d                   ; L
@@ -8895,7 +8865,7 @@ dsv41_prefill_layer_major:
     js .err_dispatch
     PF_PROF_T0
 
-    ; Step 3: Unpin resident hits (zero Pool A/B evictions or promotions!)
+    ; Step 3: Unpin resident hits (zero Pool A/B evictions or promotions)
     mov edx, [rsp + 0x0024]
     test edx, edx
     jz .ffn_post_init

@@ -328,7 +328,7 @@ int main(void) {
     if (!(va_g30 >= 0x3000000000ULL && va_g30 < 0x8000000000ULL))
         die("Shared GTT VA outside [0x30_0000_0000, 0x80_0000_0000)");
 
-    // Load both RDNA4 kernels into ONE shared executable GTT buffer (visible to BOTH GPUs!)
+    // Load both RDNA4 kernels into ONE shared executable GTT buffer (visible to BOTH GPUs)
     void *code_copy_add = kfd_alloc_shared(4096, KFD_ALLOC_GTT_EXEC);
     void *code_stream   = kfd_alloc_shared(4096, KFD_ALLOC_GTT_EXEC);
     if (!code_copy_add || !code_stream) die("Shared GTT_EXEC kernel alloc failed");
@@ -459,7 +459,7 @@ int main(void) {
 
     // ------------------------------------------------------------------------
     // 4. 30 GiB Shared GTT_CACHED Verification (offset 0 & offset 29 GiB on BOTH cards)
-    //    Also round-trips through high offsets of 24 GiB VRAM (Card 0) and 27 GiB VRAM (Card 1)!
+    //    Also round-trips through high offsets of 24 GiB VRAM (Card 0) and 27 GiB VRAM (Card 1)
     // ------------------------------------------------------------------------
     printf("\n--- [4] 30 GiB Shared GTT_CACHED + 24G/27G VRAM Verification ---\n");
     const uint32_t CHK_N = 16384; // 64 KiB
@@ -591,7 +591,7 @@ int main(void) {
         }
         double t_all_1 = now_us();
 
-        // Exact bit-for-bit verification after (WARMUP_RT + BENCH_RT) * 2 hops!
+        // Exact bit-for-bit verification after (WARMUP_RT + BENCH_RT) * 2 hops
         uint32_t expected_delta = (uint32_t)((WARMUP_RT + BENCH_RT) * 2);
         for (uint32_t i = 0; i < HOP_N_U32; i++) {
             uint32_t exp = pat_u32(i, 0x77770000u + (uint32_t)bi) + expected_delta;

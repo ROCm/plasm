@@ -11,6 +11,7 @@
 
 import argparse
 import pathlib
+
 import numpy as np
 
 HIDDEN = 5120
@@ -153,8 +154,7 @@ def generate(out_dir: pathlib.Path) -> None:
     blk_kv_q = bf16_u16_to_f32(blk_kv_b).astype(np.float64)
     lo = min(pos0_a, max(floor_a, max(0, pos0_a - win_a)))
     keys = np.concatenate(
-        [win_ring_q[(lo + t) % ring_cap][None, :] for t in range(pos0_a - lo)]
-        + [blk_kv_q],
+        [win_ring_q[(lo + t) % ring_cap][None, :] for t in range(pos0_a - lo)] + [blk_kv_q],
         axis=0,
     )  # [nw + B, 512]
     attn_ref = np.zeros((B, N_HEADS, HEAD_DIM), dtype=np.float32)
@@ -201,8 +201,10 @@ def generate(out_dir: pathlib.Path) -> None:
         scores = mk_logits[k].astype(np.float64) + mk_head_f.astype(np.float64) @ me
         pick = int(np.argmax(scores))
         ref_picks[k] = pick
-        c_val = float(np.dot(mk_hout[k].astype(np.float64), mk_cw[:HIDDEN].astype(np.float64))
-                      + np.dot(me, mk_cw[HIDDEN:].astype(np.float64)))
+        c_val = float(
+            np.dot(mk_hout[k].astype(np.float64), mk_cw[:HIDDEN].astype(np.float64))
+            + np.dot(me, mk_cw[HIDDEN:].astype(np.float64))
+        )
         ref_conf[k] = np.float32(c_val)
         prev = pick
     ref_picks.tofile(out_dir / "mk_ref_picks.bin")

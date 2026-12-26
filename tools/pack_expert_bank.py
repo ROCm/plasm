@@ -24,17 +24,17 @@ GGUF_MAGIC = b"GGUF"
 
 # (block_elements, block_bytes) for GGML tensor types used by plasm engines
 GGML_TYPES: dict[int, tuple[int, int]] = {
-    0: (1, 4),       # F32
-    1: (1, 2),       # F16
-    2: (32, 18),     # Q4_0
-    8: (32, 34),     # Q8_0
+    0: (1, 4),  # F32
+    1: (1, 2),  # F16
+    2: (32, 18),  # Q4_0
+    8: (32, 34),  # Q8_0
     12: (256, 144),  # Q4_K
     13: (256, 176),  # Q5_K
     14: (256, 210),  # Q6_K
     20: (256, 136),  # IQ4_NL / IQ4_XS
     23: (256, 136),  # IQ4_XS
-    30: (1, 2),      # BF16
-    40: (64, 36),    # NVFP4
+    30: (1, 2),  # BF16
+    40: (64, 36),  # NVFP4
 }
 
 
@@ -113,15 +113,17 @@ def build_records(model: str, data_start: int, tensors: dict[str, dict]) -> list
             u_stride = tu["nbytes"] // n_exp
             d_stride = td["nbytes"] // n_exp
             for e in range(n_exp):
-                records.append({
-                    "layer": layer,
-                    "expert": e,
-                    "segs": [
-                        (data_start + tg["offset"] + e * g_stride, g_stride),
-                        (data_start + tu["offset"] + e * u_stride, u_stride),
-                        (data_start + td["offset"] + e * d_stride, d_stride),
-                    ],
-                })
+                records.append(
+                    {
+                        "layer": layer,
+                        "expert": e,
+                        "segs": [
+                            (data_start + tg["offset"] + e * g_stride, g_stride),
+                            (data_start + tu["offset"] + e * u_stride, u_stride),
+                            (data_start + td["offset"] + e * d_stride, d_stride),
+                        ],
+                    }
+                )
     elif model == "inkling2":
         for layer in range(24):
             tgu = tensors[f"blk.{layer}.ffn_gate_up_exps.weight"]
@@ -130,14 +132,16 @@ def build_records(model: str, data_start: int, tensors: dict[str, dict]) -> list
             gu_stride = tgu["nbytes"] // n_exp
             dn_stride = tdn["nbytes"] // n_exp
             for e in range(n_exp):
-                records.append({
-                    "layer": layer,
-                    "expert": e,
-                    "segs": [
-                        (data_start + tgu["offset"] + e * gu_stride, gu_stride),
-                        (data_start + tdn["offset"] + e * dn_stride, dn_stride),
-                    ],
-                })
+                records.append(
+                    {
+                        "layer": layer,
+                        "expert": e,
+                        "segs": [
+                            (data_start + tgu["offset"] + e * gu_stride, gu_stride),
+                            (data_start + tdn["offset"] + e * dn_stride, dn_stride),
+                        ],
+                    }
+                )
     elif model == "muse":
         for layer in range(52):
             names = [
@@ -222,13 +226,15 @@ def main() -> int:
                 n = min(pad, ALIGN)
                 fout.write(zero_pad[:n])
                 pad -= n
-            manifest["records"].append({
-                "id": idx,
-                "layer": rec["layer"],
-                "expert": rec["expert"],
-                "bank_off": bank_off,
-                "segs": seg_dsts,
-            })
+            manifest["records"].append(
+                {
+                    "id": idx,
+                    "layer": rec["layer"],
+                    "expert": rec["expert"],
+                    "bank_off": bank_off,
+                    "segs": seg_dsts,
+                }
+            )
 
     manifest_path = args.out.with_suffix(".json")
     manifest_path.write_text(json.dumps(manifest, indent=2))

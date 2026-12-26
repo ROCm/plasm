@@ -619,34 +619,13 @@ _start:
     lea r13, [rsp + 8]              ; argv
     and rsp, -16
     sub rsp, 224
-    ; Stack locals:
-    ;   [rsp + 0x00]: const char *model_dir
-    ;   [rsp + 0x08]: const char *prompt_str
-    ;   [rsp + 0x10]: u32 max_tokens
-    ;   [rsp + 0x14]: u32 max_seq
-    ;   [rsp + 0x18]: u32 no_engram
-    ;   [rsp + 0x1C]: u32 chat_mode
-    ;   [rsp + 0x20]: u32 debug_stats
-    ;   [rsp + 0x24]: u32 pf_chunk
-    ;   [rsp + 0x28]: u64 n_prompt
-    ;   [rsp + 0x30]: u64 t_start
-    ;   [rsp + 0x38]: u64 t_first
-    ;   [rsp + 0x40]: u64 t_end
-    ;   [rsp + 0x48]: u64 gen_count
-    ;   [rsp + 0x50]: u32 cur_tok
-    ;   [rsp + 0x54]: u32 cur_pos
-    ;   [rsp + 0x58]: u32 kfd_ok
-    ;   [rsp + 0x5C]: u32 tok_ok
-    ;   [rsp + 0x60]: u32 ctx_ok
-    ;   [rsp + 0x64]: u32 no_head_screen
-    ;   [rsp + 0x80]: u32 smoke_layers
-    ;   [rsp + 0x88]: const char *prompt_file
-    ;   [rsp + 0x90]: u32 no_mtp
-    ;   [rsp + 0x94]: u32 mtp_max_draft
-    ;   [rsp + 0x98]: u32 mtp_fixed_r
-    ;   [rsp + 0xA0]: u64 ds_t0
-    ;   [rsp + 0xA8]: u32 ds_R
-    ;   [rsp + 0xAC]: u32 ds_accepted
+    ; Frame slots (224 B):
+    ;   +0x00 model_dir, +0x08 prompt_str, +0x10 max_tokens, +0x14 max_seq
+    ;   +0x18 no_engram, +0x1C chat_mode, +0x20 debug_stats, +0x24 pf_chunk
+    ;   +0x28 n_prompt, +0x30 t_start, +0x38 t_first, +0x40 t_end, +0x48 gen_count
+    ;   +0x50 cur_tok, +0x54 cur_pos, +0x58 kfd_ok, +0x5C tok_ok, +0x60 ctx_ok, +0x64 no_head_screen
+    ;   +0x80 smoke_layers, +0x88 prompt_file, +0x90 no_mtp, +0x94 mtp_max_draft, +0x98 mtp_fixed_r
+    ;   +0xA0 ds_t0, +0xA8 ds_R, +0xAC ds_accepted
 
     lea rax, [s_default_model]
     mov [rsp + 0x00], rax
@@ -1264,7 +1243,7 @@ _start:
 .tok_ready:
     mov [rsp + 0x28], r14           ; n_prompt
 
-    ; Resolve Layer-Major Prefill decision (default ON for n_prompt >= 512, or any >=2 under --pp2)
+    ; Choose Layer-Major mode (default ON for n_prompt >= 512, or >=2 under --pp2)
     xor eax, eax
     mov ecx, [rsp + 0xB0]
     cmp ecx, -1
@@ -1336,7 +1315,7 @@ _start:
     call m_eprint
 
     ; Pre-allocate Layer-Major prefill arenas BEFORE stamping t_start so TTFT never
-    ; pays cold KFD page-table allocation (~564-657 ms on Halo)!
+    ; pays cold KFD page-table allocation during startup instead of prefill
     cmp dword [rsp + 0xB4], 0
     je .pf_stamp_start
     lea rdi, [g_ctx]
@@ -1346,7 +1325,7 @@ _start:
     js .fail_step
 
 .pf_stamp_start:
-    ; 5. Prefill prompt tokens 0 .. n_prompt - 1 (Layer-Major or batched WMMA chunks)
+    ; 5. Prefill prompt tokens 0 .. n_prompt - 1 (see dsv41_prefill.asm)
     call m_now_ns
     mov [rsp + 0x30], rax           ; t_start
 
@@ -1542,7 +1521,7 @@ _start:
     lea r14d, [ecx + 1]             ; verify up to j, bonus becomes EOS/EOT
 .ds_trunc_done:
 
-    ; Choose optimal verify width R in [1 .. max_r]
+    ; Choose verify width R in [1 .. max_r]
     lea rdi, [g_ctx]
     lea rsi, [g_ds_draft_conf]
     mov edx, r14d
@@ -2083,7 +2062,7 @@ _start:
     syscall
 
 ; ============================================================================
-; Internal: m_print_pf_glob(rdi = label, rsi = ns, xmm0 = total_ms)
+; m_print_pf_glob(rdi, rsi, xmm0) - print global prefill timing line
 ; ============================================================================
 m_print_pf_glob:
     push rbx
@@ -2118,7 +2097,7 @@ m_print_pf_glob:
     ret
 
 ; ============================================================================
-; Internal: m_print_pf_row(rdi = label, rsi = lo_ns, rdx = hi_ns, xmm0 = total_ms)
+; m_print_pf_row(rdi, rsi, rdx, xmm0) - print per-card prefill timing row
 ; ============================================================================
 m_print_pf_row:
     push rbx

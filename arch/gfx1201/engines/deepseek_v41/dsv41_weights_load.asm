@@ -47,9 +47,9 @@ default rel
 %ifdef GFX1151
 %define WL_KFD_GTT_POOL_B       WL_KFD_GTT_CACHED
 %else
-; On discrete RDNA4 (gfx1201), KFD_MEM_COHERENT forces MTYPE_UC (uncached ~2 GB/s PCIe!).
+; On discrete RDNA4 (gfx1201), KFD_MEM_COHERENT selects MTYPE_UC (uncached PCIe).
 ; Pool B is read-only for GPU kernels after CPU/SSD fill + GL2_INV (barrier=3), so drop
-; COHERENT to get MTYPE_NC (full L2/MALL caching + coalesced PCIe Gen5 bursts!).
+; COHERENT to get MTYPE_NC (full L2/MALL caching + coalesced PCIe Gen5 bursts).
 %define WL_KFD_GTT_POOL_B       (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC)
 %endif
 
@@ -338,8 +338,7 @@ wl_join_1digit_path:
     ret
 
 ; ============================================================================
-; Internal: wl_alloc_contig(total_bytes [rdi], kfd_flags [esi]) -> rax (0 fail)
-; Allocates total_bytes in contiguous 1 GiB KFD chunks (64 KiB aligned tail).
+; wl_alloc_contig(rdi, esi) -> rax (0 fail); see serving/ws_bridge.asm:ws_alloc_contig
 ; ============================================================================
 wl_alloc_contig:
     push rbx
@@ -393,8 +392,7 @@ wl_alloc_contig:
     ret
 
 ; ============================================================================
-; Internal: wl_alloc_contig_shared(total_bytes [rdi], kfd_flags [esi]) -> rax
-; Allocates total_bytes in contiguous 1 GiB shared KFD chunks (mapped to ALL GPUs).
+; wl_alloc_contig_shared(rdi, esi) -> rax; shared-GPU variant of wl_alloc_contig
 ; ============================================================================
 wl_alloc_contig_shared:
 %ifdef GFX1151
@@ -1406,7 +1404,7 @@ dsv41_weights_load:
     jne .err_incomplete
 .after_req_chk:
 
-    ; 3. Upload resident model-globals.safetensors (embed, final_norm, lm_head; skips vision)
+    ; 3. Load globals shard (embed, final_norm, lm_head; skips vision)
     cmp dword [rbx + Dsv41Weights.globals_loaded], 0
     je .step_trunks
 
@@ -1711,7 +1709,7 @@ dsv41_weights_load:
     call kfd_set_device
 
 .ut_pp2_l20:
-    ; Only needed when split_layer == 20 (otherwise L20 is already on Card 0!)
+    ; Only needed when split_layer == 20 (otherwise L20 is already on Card 0)
     mov r15d, [rbx + Dsv41Weights.split_layer]
     cmp r15d, DSV41_CED_SPLIT_LAYER
     jne .step_scales
@@ -2312,7 +2310,7 @@ dsv41_weights_load:
     inc r15d
     jmp .umt_lp
 
-    ; Measure & upload resident MTP routed experts (model-mtp-0..2.safetensors).
+    ; Load MTP routed experts (model-mtp-0..2.safetensors).
     ; Allocate one small buffer for all 18 scale vectors (~17 MiB) and one
     ; independent kfd_alloc (~360 MiB) per trellis projection so we never need
     ; a 3.2 GiB multi-chunk contiguous VA span.
@@ -2591,7 +2589,7 @@ dsv41_weights_load:
     mov [rbx + Dsv41Weights.slot_bytes], r14
 
     ; Split Pool A VRAM budget FIRST when not in Unified mode, so Pool B
-    ; allocates proportionally to ACTUAL remaining uncached experts!
+    ; allocates proportionally to ACTUAL remaining uncached experts
     cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_SSD_TO_UNIFIED
     je .split_pb
     mov rsi, [r12 + Dsv41LoadCfg.pool_a_bytes]
@@ -2656,7 +2654,7 @@ dsv41_weights_load:
     mov [rbx + Dsv41Weights.pool_b_slots], edx
 
 .alloc_pools:
-    ; Allocate one contiguous Pool B arena (shared across BOTH GPUs when --pp2!)
+    ; Allocate one contiguous Pool B arena (shared across BOTH GPUs when --pp2)
     mov rdi, [rbx + Dsv41Weights.pool_b_bytes]
     test rdi, rdi
     jz .err_kfd
@@ -3742,9 +3740,7 @@ dsv41_weights_get_stats:
     ret
 
 ; ============================================================================
-; i32 dsv41_weights_prefetch_batch(Dsv41Weights *w [rdi], const u32 *rec_ids [rsi],
-;                                  u32 count [edx], u32 flags [ecx])
-; Partitions rec_ids across size buckets and submits concurrent prefetches.
+; dsv41_weights_prefetch_batch(w, rec_ids, n, flags) - fan out prefetches by size bucket
 ; ============================================================================
 dsv41_weights_prefetch_batch:
     push rbx
@@ -3996,9 +3992,7 @@ dsv41_weights_resolve_batch:
     ret
 
 ; ============================================================================
-; void dsv41_weights_unpin_batch(Dsv41Weights *w [rdi], const u32 *rec_ids [rsi],
-;                                u32 count [edx])
-; Routes unpin calls to each record's size bucket.
+; dsv41_weights_unpin_batch(w, rec_ids, n) - route unpins by size bucket
 ; ============================================================================
 dsv41_weights_unpin_batch:
     push rbx

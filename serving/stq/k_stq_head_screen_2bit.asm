@@ -35,8 +35,7 @@ times (256 - 64) db 0
     dd (0x7C240000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
 %endmacro
 
-; Deterministic lowest-index tie-breaking argmax merge:
-; take = (cval > bval) || (cval == bval && cidx < bidx). Clobbers VCC_LO, %5.
+; Argmax tie-break merge (see k_stq_head_pick_toph.asm); clobbers VCC_LO, %5.
 %macro SCR_ARGMAX_MERGE 5           ; bval, bidx, cval, cidx, stmp
     V_CMP_EQ_F32_E32     R_VSRC(%3), %1
     R4_S_MOV_B32         %5, S_VCC_LO
@@ -229,7 +228,7 @@ times (256 - 64) db 0
 
     ; ========================================================================
     ; B=1 Double-Buffered Group Loop: x_f32[g] issued AHEAD of W_2bit[g] in
-    ; VMEM FIFO so wait_loadcnt 3 never drains the 3 cold W_2bit prefetches!
+    ; VMEM FIFO so wait_loadcnt 3 never drains the 3 cold W_2bit prefetches
     ; ========================================================================
     R4_GLOBAL_LOAD_B32   25, 43, 10, 0              ; x_f32[g=0] (load #1)
     R4_S_ADD_CO_U32      10, 10, 29
@@ -239,13 +238,13 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  28, 1, 8, 2304
 
 .g_loop_b1:
-    ; Wait ONLY for x_f32[g]; all 3 W_2bit[g] loads stay in flight across quant + barrier!
+    ; Wait only for x_f32[g]; all 3 W_2bit[g] loads stay in flight across quant + barrier
     R4_S_WAIT_LOADCNT    3
     QUANT_X_TO_LDS       25, 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; Wait for scale (v27) + first 64 cols (v4..v7); v28..v31 can still be arriving!
+    ; Wait for scale (v27) + first 64 cols (v4..v7); v28..v31 can still be arriving
     R4_S_WAIT_LOADCNT    1
     R4_V_CVT_F32_F16_E32 3,  R_VSRC(27)
 
@@ -262,7 +261,7 @@ times (256 - 64) db 0
 
     UNPACK_64B_TO_8      30, 31
 
-    ; Prefetch group g+1: x_f32 FIRST (into v25), then 3 W_2bit loads!
+    ; Prefetch group g+1: x_f32 FIRST (into v25), then 3 W_2bit loads
     R4_S_ADD_CO_U32      30, 30, R_IMM(1)
     R4_S_CMP_LT_U32      30, 16
     R4_S_CBRANCH_SCC0    .no_gpf_b1
@@ -285,7 +284,7 @@ times (256 - 64) db 0
 
     ; ========================================================================
     ; B=2..8 Zero-Drain Group Loop: issue all n_tok x_f32 loads BEFORE W_2bit,
-    ; then wait_loadcnt 3 so W_2bit streams in parallel with x quantization!
+    ; then wait_loadcnt 3 so W_2bit streams in parallel with x quantization
     ; ========================================================================
 .g_loop_bm:
     R4_S_MOV_B32         32, 10                     ; cur_x lo
@@ -308,7 +307,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 29
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
-    ; Wait ONLY for x_f32[0..n_tok-1]; all 3 W_2bit loads stay in flight!
+    ; Wait only for x_f32[0..n_tok-1]; all 3 W_2bit loads stay in flight
     R4_S_WAIT_LOADCNT    3
 %assign _t 0
 %rep 8

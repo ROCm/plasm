@@ -24,7 +24,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(ROOT / "serving" / "stq"))
-import stq_oracle as stq  # noqa: E402
+import stq_oracle as stq
 
 ORACLE_MAGIC = 0x50463431  # 'PF41'
 
@@ -120,7 +120,7 @@ def ref_hc_post(in_x_hc, y, post, comb):
 
 
 def ref_router(x, gate_w_bf16, bias, route_scale=1.5):
-    B, D = x.shape
+    B, _ = x.shape
     E = gate_w_bf16.shape[0]
     gw = bf16_u16_to_f32(gate_w_bf16).astype(np.float64)
     logits = (x.astype(np.float64) @ gw.T).astype(np.float32)
@@ -206,16 +206,16 @@ def main():
     x_had1 = (rng.standard_normal((16, 512)) * 0.4).astype(np.float32)
     suh_had1 = rand_f16_bits(rng, (512,), 0.8)
     ref_had1 = stq.prepare_input(x_had1, suh_had1).astype(np.float32)
-    add(x_had1)      # 0
-    add(suh_had1)    # 1
-    add(ref_had1)    # 2
+    add(x_had1)  # 0
+    add(suh_had1)  # 1
+    add(ref_had1)  # 2
 
     x_had8 = (rng.standard_normal((8, 16, 256)) * 0.4).astype(np.float32)
     suh_had8 = rand_f16_bits(rng, (8, 256), 0.8)
     ref_had8 = np.stack([stq.prepare_input(x_had8[g], suh_had8[g]) for g in range(8)], axis=0).astype(np.float32)
-    add(x_had8)      # 3
-    add(suh_had8)    # 4
-    add(ref_had8)    # 5
+    add(x_had8)  # 3
+    add(suh_had8)  # 4
+    add(ref_had8)  # 5
 
     # ------------------------------------------------------------------
     # Section 2: k_stq_spec1_n96_wmma_pf
@@ -237,16 +237,16 @@ def main():
     x_64 = (rng.standard_normal((64, K_s)) * 0.35).astype(np.float32)
     y_64 = stq.project_stq(x_64, t_pack, suh_s, svh_s, K_s, N_s, 96, "spec1", "spec1-w15", 15, "pack")
 
-    add(t_pack)      # 6
-    add(t_pm)        # 7
-    add(suh_s)       # 8
-    add(svh_s)       # 9
-    add(x_17)        # 10
-    add(y_17)        # 11
-    add(x_33)        # 12
-    add(y_33)        # 13
-    add(x_64)        # 14
-    add(y_64)        # 15
+    add(t_pack)  # 6
+    add(t_pm)  # 7
+    add(suh_s)  # 8
+    add(svh_s)  # 9
+    add(x_17)  # 10
+    add(y_17)  # 11
+    add(x_33)  # 12
+    add(y_33)  # 13
+    add(x_64)  # 14
+    add(y_64)  # 15
 
     # Grouped wo_a: G=8, B=19, K=256, N=256
     G_w, B_w, K_w, N_w = 8, 19, 256, 256
@@ -258,18 +258,18 @@ def main():
     for g in range(G_w):
         yg = stq.project_stq(x_woa[g], t_woa[g], suh_woa[g], svh_woa[g], K_w, N_w, 96, "spec1", "spec1-w15", 15, "pack")
         y_woa[:, g * N_w : (g + 1) * N_w] = yg
-    add(t_woa)       # 16
-    add(suh_woa)     # 17
-    add(svh_woa)     # 18
-    add(x_woa)       # 19
-    add(y_woa)       # 20
+    add(t_woa)  # 16
+    add(suh_woa)  # 17
+    add(svh_woa)  # 18
+    add(x_woa)  # 19
+    add(y_woa)  # 20
 
     # ------------------------------------------------------------------
     # Section 3: Deduplicated Batched PAIR1 MoE (GU + DN + slot_reduce)
     #   B=20, topk=6, U=8 unique experts with rates cycling {24,28,32,48}
     #   K_m=512, N_gu=256, N_dn=512, pair_major, w16_18, swiglu_limit=10.0f
-    #   Force expert 0 to get 19 tokens (>16 -> 2 M-tiles!), expert 1 gets 20,
-    #   expert 2..7 get varied counts including cnt=1 and cnt=16!
+    #   Force expert 0 to get 19 tokens (>16 -> 2 M-tiles), expert 1 gets 20,
+    #   expert 2..7 get varied counts including cnt=1 and cnt=16
     # ------------------------------------------------------------------
     B_m, TOPK_m, U_m = 20, 6, 8
     K_m, I_m = 512, 256
@@ -283,7 +283,7 @@ def main():
         # Slot 1 -> exp 1 for all b (cnt[1]=20)
         # Slot 2 -> exp 2 for b<16 else exp 6 (cnt[2]=16)
         # Slot 3 -> exp 3 for b<12 else exp 5 (cnt[3]=12)
-        # Slot 4 -> exp 4 for b==0 else exp 5/6/7 (cnt[4]=1!)
+        # Slot 4 -> exp 4 for b==0 else exp 5/6/7 (cnt[4]=1)
         # Slot 5 -> exp 6 or 7
         s0 = 0 if b < 19 else 7
         s1 = 1
@@ -372,26 +372,26 @@ def main():
             dn_slot_ref[b_i, s_i] = (d_out[i].astype(np.float64) * w_i).astype(np.float32)
             moe_final_ref[b_i] += d_out[i].astype(np.float64) * w_i
 
-    add(x_moe)                                        # 21
-    add(shared_out)                                   # 22
-    add(topk_w_m)                                     # 23
-    add(uniq_cnt)                                     # 24
-    add(uniq_off)                                     # 25
-    add(tok_list_arr)                                 # 26
-    add(slot_list_arr)                                # 27
-    add(np.array(rates, dtype=np.uint32))             # 28
-    add(np.concatenate(gate_blobs))                   # 29
-    add(np.concatenate(up_blobs))                     # 30
-    add(np.concatenate(dn_blobs))                     # 31
-    add(np.stack(gate_suhs))                          # 32
-    add(np.stack(gate_svhs))                          # 33
-    add(np.stack(up_suhs))                            # 34
-    add(np.stack(up_svhs))                            # 35
-    add(np.stack(dn_suhs))                            # 36
-    add(np.stack(dn_svhs))                            # 37
-    add(exp_mid_ref)                                  # 38
-    add(dn_slot_ref)                                  # 39
-    add(moe_final_ref.astype(np.float32))             # 40
+    add(x_moe)  # 21
+    add(shared_out)  # 22
+    add(topk_w_m)  # 23
+    add(uniq_cnt)  # 24
+    add(uniq_off)  # 25
+    add(tok_list_arr)  # 26
+    add(slot_list_arr)  # 27
+    add(np.array(rates, dtype=np.uint32))  # 28
+    add(np.concatenate(gate_blobs))  # 29
+    add(np.concatenate(up_blobs))  # 30
+    add(np.concatenate(dn_blobs))  # 31
+    add(np.stack(gate_suhs))  # 32
+    add(np.stack(gate_svhs))  # 33
+    add(np.stack(up_suhs))  # 34
+    add(np.stack(up_svhs))  # 35
+    add(np.stack(dn_suhs))  # 36
+    add(np.stack(dn_svhs))  # 37
+    add(exp_mid_ref)  # 38
+    add(dn_slot_ref)  # 39
+    add(moe_final_ref.astype(np.float32))  # 40
 
     # ------------------------------------------------------------------
     # Section 4: k_dsv41_pf_glue modes 0..5 at B=16, D=512, E=384, V=32
@@ -433,38 +433,38 @@ def main():
     ref_sw = clamped_swiglu(sw_a, sw_b, 10.0)
     ref_add = (sw_a + sw_b).astype(np.float32)
 
-    add(tok_ids_g)   # 41
-    add(emb_w)       # 42
-    add(emb_sc)      # 43
-    add(emb_bi)      # 44
-    add(ref_emb)     # 45
-    add(cpre_g)      # 46
-    add(fn_w)        # 47
-    add(hc_scale)    # 48
-    add(hc_base)     # 49
-    add(norm_w)      # 50
-    add(ref_h)       # 51
-    add(ref_pre)     # 52
-    add(ref_post)    # 53
-    add(ref_comb)    # 54
-    add(sub_y)       # 55
+    add(tok_ids_g)  # 41
+    add(emb_w)  # 42
+    add(emb_sc)  # 43
+    add(emb_bi)  # 44
+    add(ref_emb)  # 45
+    add(cpre_g)  # 46
+    add(fn_w)  # 47
+    add(hc_scale)  # 48
+    add(hc_base)  # 49
+    add(norm_w)  # 50
+    add(ref_h)  # 51
+    add(ref_pre)  # 52
+    add(ref_post)  # 53
+    add(ref_comb)  # 54
+    add(sub_y)  # 55
     add(ref_hc_out)  # 56
-    add(gate_w)      # 57
-    add(r_bias)      # 58
+    add(gate_w)  # 57
+    add(r_bias)  # 58
     add(ref_logits)  # 59
-    add(ref_tids)    # 60
-    add(ref_tw)      # 61
-    add(eng_w)       # 62
-    add(eng_s)       # 63
-    add(ref_eng_deq) # 64
-    add(eng_kv)      # 65
-    add(eng_qw)      # 66
-    add(eng_kw)      # 67
-    add(ref_eng_app) # 68
-    add(sw_a)        # 69
-    add(sw_b)        # 70
-    add(ref_sw)      # 71
-    add(ref_add)     # 72
+    add(ref_tids)  # 60
+    add(ref_tw)  # 61
+    add(eng_w)  # 62
+    add(eng_s)  # 63
+    add(ref_eng_deq)  # 64
+    add(eng_kv)  # 65
+    add(eng_qw)  # 66
+    add(eng_kw)  # 67
+    add(ref_eng_app)  # 68
+    add(sw_a)  # 69
+    add(sw_b)  # 70
+    add(ref_sw)  # 71
+    add(ref_add)  # 72
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -3,12 +3,12 @@
 
 // ============================================================================
 // gfx1151/k_dsv41_wmma_i8_gemm.s - Native RDNA3.5 (gfx1151) Peak-TOPS INT8
-// WMMA GEMM v4 (BM=64 x BN=128 x BK=128, 4 Waves/WG = 2x2 Wave Grid!)
+// WMMA GEMM v4 (BM=64 x BN=128 x BK=128, 4 Waves/WG = 2x2 Wave Grid)
 //
-// Exact 144B kernarg ABI match to gfx1201 k_dsv41_wmma_i8_gemm.asm!
+// Exact 144B kernarg ABI match to gfx1201 k_dsv41_wmma_i8_gemm.asm
 // Launch: block_x = 128 (4 Wave32s),
 //         grid_x  = (U * G * (N/128) * max_bm) * 128,
-//         lds_bytes = 24576, VGPRs = 224 (4 WGs/WGP = 4 waves/SIMD!)
+//         lds_bytes = 24576, VGPRs = 224 (4 WGs/WGP = 4 waves/SIMD)
 // ============================================================================
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text
@@ -16,7 +16,7 @@
 .p2align 8
 .type k_dsv41_wmma_i8_gemm,@function
 
-// Staggered 0-bank-conflict ds_load_b128 + 8x RDNA3.5 INT8 WMMA per kt!
+// Staggered 0-bank-conflict ds_load_b128 + 8x RDNA3.5 INT8 WMMA per kt
 .macro G11V4_KT kt
     ds_load_b128         v[144:147], v2 offset:(0    + \kt * 256)
     ds_load_b128         v[160:163], v[136 + \kt] offset:0
@@ -431,7 +431,7 @@ k_dsv41_wmma_i8_gemm:
     G11V4_PREF_WX        lp
 .Lno_next_pf:
 
-    // 8 K-steps x 8 WMMAs = 64 peak-TOPS RDNA3.5 INT8 WMMAs!
+    // 8 K-steps x 8 WMMAs = 64 peak-TOPS RDNA3.5 INT8 WMMAs
     G11V4_KT             0
     G11V4_KT             1
     G11V4_KT             2
@@ -459,7 +459,7 @@ k_dsv41_wmma_i8_gemm:
     ds_store_b128        v6, v[212:215] offset:6144
 .Lskip_lds_st:
 
-    // Gather N0..N2 w_scale into dead A/B v[144..167] overlapped with ds_store + 64 cvts!
+    // Gather N0..N2 w_scale into dead A/B v[144..167] overlapped with ds_store + 64 cvts
     v_mov_b32_e32        v204, v223
     .irp t, 0,1,2,3,4,5,6,7
         .if \t > 0
@@ -473,7 +473,7 @@ k_dsv41_wmma_i8_gemm:
         ds_bpermute_b32  v[152 + \t], v204, v221
     .endr
 
-    // Convert all 64 i32 accumulators -> f32 overlapped with 12x ds_store_b128 + 24x bpermute!
+    // Convert all 64 i32 accumulators -> f32 overlapped with 12x ds_store_b128 + 24x bpermute
     .irp r, 72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103
         v_cvt_f32_i32_e32 v\r, v\r
     .endr
@@ -481,10 +481,10 @@ k_dsv41_wmma_i8_gemm:
         v_cvt_f32_i32_e32 v\r, v\r
     .endr
 
-    // Wait ds_store_b128 + N0..N2 bpermute -> v[168..215] 100% SAFE!
+    // Wait ds_store_b128 + N0..N2 bpermute -> v[168..215] 100% SAFE
     s_waitcnt            lgkmcnt(0)
 
-    // Gather N3 w_scale into v[168..175] overlapped with folding N0..N2!
+    // Gather N3 w_scale into v[168..175] overlapped with folding N0..N2
     v_add_nc_u32_e32     v204, 64, v223
     .irp t, 0,1,2,3,4,5,6,7
         .if \t > 0

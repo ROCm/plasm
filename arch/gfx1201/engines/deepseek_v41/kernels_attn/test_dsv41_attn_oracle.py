@@ -13,8 +13,7 @@ Modes:
 import argparse
 import math
 import os
-import struct
-import sys
+
 import numpy as np
 
 # Architecture constants (from config.json / dsv41_consts.inc)
@@ -49,8 +48,9 @@ def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
     return (np.asarray(u16, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
 
 
-def inv_freqs(dim: int, orig: int, theta: float, factor: float = 16.0,
-              beta_fast: float = 32.0, beta_slow: float = 1.0) -> np.ndarray:
+def inv_freqs(
+    dim: int, orig: int, theta: float, factor: float = 16.0, beta_fast: float = 32.0, beta_slow: float = 1.0
+) -> np.ndarray:
     """Exact mirror of dsv41_qat.zig:invFreqs."""
     half = dim // 2
     base = np.float32(theta)
@@ -86,8 +86,9 @@ def rms_norm(x: np.ndarray, w: np.ndarray, eps: float = 1e-20) -> np.ndarray:
     return (xf * inv) * wf
 
 
-def tail_rope(x: np.ndarray, freqs: np.ndarray, pos: np.ndarray,
-              rd: int = ROPE_DIM, inverse: bool = False) -> np.ndarray:
+def tail_rope(
+    x: np.ndarray, freqs: np.ndarray, pos: np.ndarray, rd: int = ROPE_DIM, inverse: bool = False
+) -> np.ndarray:
     """Exact mirror of dsv41_qat.zig:rotate on the tail rd channels."""
     out = np.array(x, dtype=np.float32, copy=True)
     D = out.shape[-1]
@@ -100,9 +101,9 @@ def tail_rope(x: np.ndarray, freqs: np.ndarray, pos: np.ndarray,
         if inverse:
             sn = -sn
         a = out[:, head::2].copy()
-        b = out[:, head + 1::2].copy()
+        b = out[:, head + 1 :: 2].copy()
         out[:, head::2] = a * cs - b * sn
-        out[:, head + 1::2] = a * sn + b * cs
+        out[:, head + 1 :: 2] = a * sn + b * cs
     elif out.ndim == 3:
         ang = pos_f[:, None, None] * freqs[None, None, :]
         cs = np.cos(ang).astype(np.float32)
@@ -110,9 +111,9 @@ def tail_rope(x: np.ndarray, freqs: np.ndarray, pos: np.ndarray,
         if inverse:
             sn = -sn
         a = out[:, :, head::2].copy()
-        b = out[:, :, head + 1::2].copy()
+        b = out[:, :, head + 1 :: 2].copy()
         out[:, :, head::2] = a * cs - b * sn
-        out[:, :, head + 1::2] = a * sn + b * cs
+        out[:, :, head + 1 :: 2] = a * sn + b * cs
     else:
         raise ValueError(f"unsupported ndim {out.ndim}")
     return out
@@ -145,8 +146,9 @@ def topk_ascending_exact(scores: np.ndarray, k: int) -> np.ndarray:
     return picked
 
 
-def ref_index_scores(idx_q: np.ndarray, idx_k_bf16: np.ndarray, idx_w: np.ndarray,
-                     seen: int, cand_blocks: np.ndarray | None = None) -> np.ndarray:
+def ref_index_scores(
+    idx_q: np.ndarray, idx_k_bf16: np.ndarray, idx_w: np.ndarray, seen: int, cand_blocks: np.ndarray | None = None
+) -> np.ndarray:
     """Exact mirror of dsv41_mla.zig:indexScores / indexScoresGather."""
     kf = bf16_u16_to_f32(idx_k_bf16)
     ws = idx_w.astype(np.float32) * IDX_WSCALE
@@ -185,10 +187,20 @@ def ref_block_max_pin(scores: np.ndarray, seen: int, bs: int = CAND_BLOCK_SIZE) 
     return out
 
 
-def ref_csa_attn(Q: np.ndarray, win_ring_bf16: np.ndarray, comp_kv_bf16: np.ndarray | None,
-                 topk: np.ndarray | None, sinks: np.ndarray, freqs: np.ndarray,
-                 pos0: int, window: int = WINDOW, ring_cap: int = WINDOW,
-                 ratio: int = 0, floor_pos: int = 0, out_grouped: bool = False) -> np.ndarray:
+def ref_csa_attn(
+    Q: np.ndarray,
+    win_ring_bf16: np.ndarray,
+    comp_kv_bf16: np.ndarray | None,
+    topk: np.ndarray | None,
+    sinks: np.ndarray,
+    freqs: np.ndarray,
+    pos0: int,
+    window: int = WINDOW,
+    ring_cap: int = WINDOW,
+    ratio: int = 0,
+    floor_pos: int = 0,
+    out_grouped: bool = False,
+) -> np.ndarray:
     """Exact mirror of dsv41_mla.zig:attnCore + inverse tail-RoPE + optional grouped layout."""
     n_tok = Q.shape[0]
     win_f = bf16_u16_to_f32(win_ring_bf16)
@@ -259,7 +271,9 @@ def generate_suite(out_dir: str) -> None:
         ring = f32_to_bf16_u16(rng.standard_normal((WINDOW, HEAD_DIM)).astype(np.float32) * 0.25)
 
         q_ref = tail_rope(q_in, freqs_plain, np.array([pos]), rd=ROPE_DIM, inverse=False)
-        kv_row = tail_rope(rms_norm(kv_in, kv_norm, float(RMS_EPS)), freqs_plain, np.array([pos]), rd=ROPE_DIM, inverse=False)
+        kv_row = tail_rope(
+            rms_norm(kv_in, kv_norm, float(RMS_EPS)), freqs_plain, np.array([pos]), rd=ROPE_DIM, inverse=False
+        )
         ring_after = ring.copy()
         ring_after[pos % WINDOW] = f32_to_bf16_u16(kv_row[0])
         attn_ref = ref_csa_attn(q_ref, ring_after, None, None, sinks, freqs_plain, pos, WINDOW, WINDOW, 0)
@@ -297,7 +311,9 @@ def generate_suite(out_dir: str) -> None:
         idx_k_cache = f32_to_bf16_u16(rng.standard_normal((seen, IDX_HEAD_DIM)).astype(np.float32) * 0.25)
 
         q_ref = tail_rope(q_in, freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False)
-        kv_row = tail_rope(rms_norm(kv_in, kv_norm, float(RMS_EPS)), freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False)
+        kv_row = tail_rope(
+            rms_norm(kv_in, kv_norm, float(RMS_EPS)), freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False
+        )
         ring_after = ring.copy()
         ring_after[pos % WINDOW] = f32_to_bf16_u16(kv_row[0])
 
@@ -313,25 +329,48 @@ def generate_suite(out_dir: str) -> None:
             latent_ref[0] = rms_norm(pooled[None, :], comp_norm, float(RMS_EPS))[0]
             comp_rot = tail_rope(latent_ref, freqs_yarn, np.array([g * 2]), rd=ROPE_DIM, inverse=False)
             comp_after[g] = f32_to_bf16_u16(comp_rot[0])
-            ik_rot = tail_rope(rms_norm(idx_k_in, idx_k_norm, float(RMS_EPS)), freqs_yarn, np.array([g * 2]), rd=ROPE_DIM, inverse=False)
+            ik_rot = tail_rope(
+                rms_norm(idx_k_in, idx_k_norm, float(RMS_EPS)),
+                freqs_yarn,
+                np.array([g * 2]),
+                rd=ROPE_DIM,
+                inverse=False,
+            )
             idx_k_after[g] = f32_to_bf16_u16(ik_rot[0])
 
         idx_q_ref = tail_rope(idx_q_in, freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False)
         scores_ref = ref_index_scores(idx_q_ref[0], idx_k_after, idx_w, seen)
         picked = topk_ascending_exact(scores_ref, IDX_TOPK)
         topk_ref = np.full((1, IDX_TOPK), -1, dtype=np.int32)
-        topk_ref[0, :len(picked)] = picked
+        topk_ref[0, : len(picked)] = picked
         attn_ref = ref_csa_attn(q_ref, ring_after, comp_after, topk_ref, sinks, freqs_yarn, pos, WINDOW, WINDOW, 2)
 
         for name, arr in [
-            ("q_in", q_in), ("kv_in", kv_in), ("kv_norm", kv_norm),
-            ("comp_kv_in", comp_kv_in), ("comp_gate_in", comp_gate_in), ("comp_norm", comp_norm),
-            ("pend_kv", pend_kv), ("pend_gate", pend_gate),
-            ("idx_q_in", idx_q_in), ("idx_k_in", idx_k_in), ("idx_k_norm", idx_k_norm), ("idx_w", idx_w),
-            ("sinks", sinks), ("ring_init", ring), ("comp_init", comp_cache), ("idx_k_init", idx_k_cache),
-            ("q_ref", q_ref), ("ring_ref", ring_after), ("latent_ref", latent_ref),
-            ("comp_ref", comp_after), ("idx_k_ref", idx_k_after), ("idx_q_ref", idx_q_ref),
-            ("scores_ref", scores_ref), ("topk_ref", topk_ref), ("attn_ref", attn_ref),
+            ("q_in", q_in),
+            ("kv_in", kv_in),
+            ("kv_norm", kv_norm),
+            ("comp_kv_in", comp_kv_in),
+            ("comp_gate_in", comp_gate_in),
+            ("comp_norm", comp_norm),
+            ("pend_kv", pend_kv),
+            ("pend_gate", pend_gate),
+            ("idx_q_in", idx_q_in),
+            ("idx_k_in", idx_k_in),
+            ("idx_k_norm", idx_k_norm),
+            ("idx_w", idx_w),
+            ("sinks", sinks),
+            ("ring_init", ring),
+            ("comp_init", comp_cache),
+            ("idx_k_init", idx_k_cache),
+            ("q_ref", q_ref),
+            ("ring_ref", ring_after),
+            ("latent_ref", latent_ref),
+            ("comp_ref", comp_after),
+            ("idx_k_ref", idx_k_after),
+            ("idx_q_ref", idx_q_ref),
+            ("scores_ref", scores_ref),
+            ("topk_ref", topk_ref),
+            ("attn_ref", attn_ref),
         ]:
             write_bin(f"{out_dir}/{tag}_{name}.bin", arr)
 
@@ -339,7 +378,6 @@ def generate_suite(out_dir: str) -> None:
     # Also include L20 at pos=2048 (n_blocks=257 <= 2048)
     for tag, pos in [("t4a_l20_pos2048", 2048), ("t4b_l20_pos20000", 20000)]:
         seen = pos + 1
-        n_blocks = (seen + CAND_BLOCK_SIZE - 1) // CAND_BLOCK_SIZE
         q_in = rng.standard_normal((1, N_HEADS, HEAD_DIM)).astype(np.float32) * 0.2
         kv_in = rng.standard_normal((1, HEAD_DIM)).astype(np.float32) * 0.4
         kv_norm = (rng.standard_normal(HEAD_DIM) * 0.2 + 1.0).astype(np.float32)
@@ -355,7 +393,9 @@ def generate_suite(out_dir: str) -> None:
         idx_k_cache = f32_to_bf16_u16(rng.standard_normal((seen, IDX_HEAD_DIM)).astype(np.float32) * 0.2)
 
         q_ref = tail_rope(q_in, freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False)
-        kv_row = tail_rope(rms_norm(kv_in, kv_norm, float(RMS_EPS)), freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False)
+        kv_row = tail_rope(
+            rms_norm(kv_in, kv_norm, float(RMS_EPS)), freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False
+        )
         ring_after = ring.copy()
         ring_after[pos % WINDOW] = f32_to_bf16_u16(kv_row[0])
 
@@ -364,7 +404,9 @@ def generate_suite(out_dir: str) -> None:
         comp_after = comp_cache.copy()
         comp_after[pos] = f32_to_bf16_u16(comp_rot[0])
 
-        ik_rot = tail_rope(rms_norm(idx_k_in, idx_k_norm, float(RMS_EPS)), freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False)
+        ik_rot = tail_rope(
+            rms_norm(idx_k_in, idx_k_norm, float(RMS_EPS)), freqs_yarn, np.array([pos]), rd=ROPE_DIM, inverse=False
+        )
         idx_k_after = idx_k_cache.copy()
         idx_k_after[pos] = f32_to_bf16_u16(ik_rot[0])
 
@@ -373,7 +415,7 @@ def generate_suite(out_dir: str) -> None:
         bmax_ref = ref_block_max_pin(scores_ref, seen, CAND_BLOCK_SIZE)
         cand_picked = topk_ascending_exact(bmax_ref, CAND_BLOCKS)
         cand_ref = np.full(CAND_BLOCKS, -1, dtype=np.int32)
-        cand_ref[:len(cand_picked)] = cand_picked
+        cand_ref[: len(cand_picked)] = cand_picked
         for ci_idx in range(len(cand_picked)):
             if not np.isfinite(bmax_ref[cand_picked[ci_idx]]) and bmax_ref[cand_picked[ci_idx]] < 0:
                 cand_ref[ci_idx] = -1
@@ -382,14 +424,30 @@ def generate_suite(out_dir: str) -> None:
         attn_ref = ref_csa_attn(q_ref, ring_after, comp_after, topk_ref, sinks, freqs_yarn, pos, WINDOW, WINDOW, 1)
 
         for name, arr in [
-            ("q_in", q_in), ("kv_in", kv_in), ("kv_norm", kv_norm),
-            ("comp_kv_in", comp_kv_in), ("comp_norm", comp_norm),
-            ("idx_q_in", idx_q_in), ("idx_k_in", idx_k_in), ("idx_k_norm", idx_k_norm), ("idx_w", idx_w),
-            ("sinks", sinks), ("ring_init", ring), ("comp_init", comp_cache), ("idx_k_init", idx_k_cache),
-            ("q_ref", q_ref), ("ring_ref", ring_after), ("latent_ref", latent_ref),
-            ("comp_ref", comp_after), ("idx_k_ref", idx_k_after), ("idx_q_ref", idx_q_ref),
-            ("scores_ref", scores_ref), ("bmax_ref", bmax_ref), ("cand_ref", cand_ref),
-            ("topk_ref", topk_ref), ("attn_ref", attn_ref),
+            ("q_in", q_in),
+            ("kv_in", kv_in),
+            ("kv_norm", kv_norm),
+            ("comp_kv_in", comp_kv_in),
+            ("comp_norm", comp_norm),
+            ("idx_q_in", idx_q_in),
+            ("idx_k_in", idx_k_in),
+            ("idx_k_norm", idx_k_norm),
+            ("idx_w", idx_w),
+            ("sinks", sinks),
+            ("ring_init", ring),
+            ("comp_init", comp_cache),
+            ("idx_k_init", idx_k_cache),
+            ("q_ref", q_ref),
+            ("ring_ref", ring_after),
+            ("latent_ref", latent_ref),
+            ("comp_ref", comp_after),
+            ("idx_k_ref", idx_k_after),
+            ("idx_q_ref", idx_q_ref),
+            ("scores_ref", scores_ref),
+            ("bmax_ref", bmax_ref),
+            ("cand_ref", cand_ref),
+            ("topk_ref", topk_ref),
+            ("attn_ref", attn_ref),
         ]:
             write_bin(f"{out_dir}/{tag}_{name}.bin", arr)
 
@@ -411,21 +469,29 @@ def generate_suite(out_dir: str) -> None:
                 gid = b * CAND_BLOCK_SIZE + (slot % CAND_BLOCK_SIZE)
                 if b >= 0 and gid < seen and l24_gscores[slot] != -np.inf:
                     l24_topk[0, si] = gid
-            l24_attn = ref_csa_attn(l24_q_ref, l24_ring, comp_after, l24_topk, l24_sinks, freqs_yarn, pos, WINDOW, WINDOW, 1)
+            l24_attn = ref_csa_attn(
+                l24_q_ref, l24_ring, comp_after, l24_topk, l24_sinks, freqs_yarn, pos, WINDOW, WINDOW, 1
+            )
 
             for name, arr in [
-                ("q_in", l24_q_in), ("idx_q_in", l24_idx_q_in), ("idx_w", l24_idx_w),
-                ("sinks", l24_sinks), ("ring", l24_ring),
-                ("q_ref", l24_q_ref), ("idx_q_ref", l24_iq_ref),
-                ("gscores_ref", l24_gscores), ("topk_ref", l24_topk), ("attn_ref", l24_attn),
+                ("q_in", l24_q_in),
+                ("idx_q_in", l24_idx_q_in),
+                ("idx_w", l24_idx_w),
+                ("sinks", l24_sinks),
+                ("ring", l24_ring),
+                ("q_ref", l24_q_ref),
+                ("idx_q_ref", l24_iq_ref),
+                ("gscores_ref", l24_gscores),
+                ("topk_ref", l24_topk),
+                ("attn_ref", l24_attn),
             ]:
                 write_bin(f"{out_dir}/t5_l24_{name}.bin", arr)
 
     # ---- Test 6: Exact tie-breaking torture test (N=4096, K=512) ----
     tie_scores = np.full(4096, -1.5, dtype=np.float32)
-    tie_scores[100:350] = 3.25      # 250 items strictly above threshold
-    tie_scores[500:1200] = 1.0      # 700 tied items straddling K=512 (picks first 262: 500..761)
-    tie_scores[2000:2100] = -0.0    # signed zero test
+    tie_scores[100:350] = 3.25  # 250 items strictly above threshold
+    tie_scores[500:1200] = 1.0  # 700 tied items straddling K=512 (picks first 262: 500..761)
+    tie_scores[2000:2100] = -0.0  # signed zero test
     tie_scores[2100:2200] = +0.0
     tie_scores[3000:3010] = -np.inf
     tie_ref = topk_ascending_exact(tie_scores, IDX_TOPK)
@@ -472,7 +538,7 @@ def generate_suite(out_dir: str) -> None:
             e1 = np.exp(comp_gate_in[t] - m)
             pooled = (pk * e0 + comp_kv_in[t] * e1) / (e0 + e1)
             latents_ref[em] = rms_norm(pooled[None, :], comp_norm, float(RMS_EPS))[0]
-            crot = tail_rope(latents_ref[em:em + 1], freqs_yarn, np.array([g * 2]), rd=ROPE_DIM, inverse=False)
+            crot = tail_rope(latents_ref[em : em + 1], freqs_yarn, np.array([g * 2]), rd=ROPE_DIM, inverse=False)
             comp_after[g] = f32_to_bf16_u16(crot[0])
             em += 1
 
@@ -482,7 +548,9 @@ def generate_suite(out_dir: str) -> None:
         st_seen = (pos0 + t + 1) // 2
         topk_b[t] = np.sort(rng.choice(st_seen, size=IDX_TOPK, replace=False)).astype(np.int32)
 
-    attn_flat = ref_csa_attn(q_ref, ring_after, comp_after, topk_b, sinks, freqs_yarn, pos0, WINDOW, WINDOW, 2, 0, False)
+    attn_flat = ref_csa_attn(
+        q_ref, ring_after, comp_after, topk_b, sinks, freqs_yarn, pos0, WINDOW, WINDOW, 2, 0, False
+    )
     attn_grp = ref_csa_attn(q_ref, ring_after, comp_after, topk_b, sinks, freqs_yarn, pos0, WINDOW, WINDOW, 2, 0, True)
 
     # Grouped o_lora: W_oa [8, 1024, 4096], verify Mode 0 repack, Mode 1 interleave, Mode 2 dense contraction
@@ -491,12 +559,25 @@ def generate_suite(out_dir: str) -> None:
     olora_flat_ref = olora_grp_out.transpose(1, 0, 2).reshape(n_tok, O_GROUPS * O_LORA).copy()
 
     for name, arr in [
-        ("q_in", q_in), ("kv_in", kv_in), ("kv_norm", kv_norm),
-        ("comp_kv_in", comp_kv_in), ("comp_gate_in", comp_gate_in), ("comp_norm", comp_norm),
-        ("sinks", sinks), ("ring_init", ring), ("comp_init", comp_cache), ("topk", topk_b),
-        ("q_ref", q_ref), ("ring_ref", ring_after), ("latents_ref", latents_ref), ("comp_ref", comp_after),
-        ("attn_flat_ref", attn_flat), ("attn_grp_ref", attn_grp),
-        ("w_oa", w_oa), ("olora_grp_in", olora_grp_out), ("olora_flat_ref", olora_flat_ref),
+        ("q_in", q_in),
+        ("kv_in", kv_in),
+        ("kv_norm", kv_norm),
+        ("comp_kv_in", comp_kv_in),
+        ("comp_gate_in", comp_gate_in),
+        ("comp_norm", comp_norm),
+        ("sinks", sinks),
+        ("ring_init", ring),
+        ("comp_init", comp_cache),
+        ("topk", topk_b),
+        ("q_ref", q_ref),
+        ("ring_ref", ring_after),
+        ("latents_ref", latents_ref),
+        ("comp_ref", comp_after),
+        ("attn_flat_ref", attn_flat),
+        ("attn_grp_ref", attn_grp),
+        ("w_oa", w_oa),
+        ("olora_grp_in", olora_grp_out),
+        ("olora_flat_ref", olora_flat_ref),
     ]:
         write_bin(f"{out_dir}/t7_{name}.bin", arr)
 
@@ -514,7 +595,9 @@ def check_f32(name: str, got_path: str, ref_path: str, tol: float) -> float:
     max_err = float(np.max(diff))
     if np.isnan(max_err) or max_err > tol:
         idx = int(np.argmax(np.nan_to_num(diff, nan=1e9)))
-        raise AssertionError(f"FAIL {name}: max_err={max_err:.3e} > tol={tol:.1e} at idx={idx} (got={got[idx]}, ref={ref[idx]})")
+        raise AssertionError(
+            f"FAIL {name}: max_err={max_err:.3e} > tol={tol:.1e} at idx={idx} (got={got[idx]}, ref={ref[idx]})"
+        )
     print(f"  PASS {name:30s} max_abs={max_err:.3e} (tol={tol:.1e})")
     return max_err
 
@@ -526,7 +609,9 @@ def check_bf16(name: str, got_path: str, ref_path: str, tol: float = 1e-2) -> fl
     max_err = float(np.max(np.abs(got - ref)))
     if np.isnan(max_err) or max_err > tol:
         idx = int(np.argmax(np.abs(got - ref)))
-        raise AssertionError(f"FAIL {name}: max_err={max_err:.3e} > tol={tol:.1e} at idx={idx} (got={got[idx]}, ref={ref[idx]})")
+        raise AssertionError(
+            f"FAIL {name}: max_err={max_err:.3e} > tol={tol:.1e} at idx={idx} (got={got[idx]}, ref={ref[idx]})"
+        )
     print(f"  PASS {name:30s} max_abs={max_err:.3e} (bf16)")
     return max_err
 
@@ -538,7 +623,9 @@ def check_i32_exact(name: str, got_path: str, ref_path: str) -> None:
     mism = np.nonzero(got != ref)[0]
     if len(mism) > 0:
         i = int(mism[0])
-        raise AssertionError(f"FAIL {name}: {len(mism)}/{len(ref)} mismatches; first at [{i}] got={got[i]} ref={ref[i]}")
+        raise AssertionError(
+            f"FAIL {name}: {len(mism)}/{len(ref)} mismatches; first at [{i}] got={got[i]} ref={ref[i]}"
+        )
     print(f"  PASS {name:30s} BIT-EXACT ({len(ref)} indices)")
 
 

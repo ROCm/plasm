@@ -54,7 +54,7 @@ struc Dsv41InitCfg
     .smoke_layers:      resd 1      ; +0x40 0 = all 40 layers, >0 = partial smoke N
     ._pad0:             resd 1      ; +0x44
     ._pad1:             resq 1      ; +0x48
-    ; Appended DSpark MTP config fields (zero offset changes above)
+    ; DSpark MTP config fields (appended at tail; see dsv41_consts.inc)
     .no_mtp:            resd 1      ; +0x50 1 = disable DSpark MTP even if shards present
     .mtp_max_draft:     resd 1      ; +0x54 0 = default 5, else 1..5
     .mtp_fixed_r:       resd 1      ; +0x58 0 = adaptive confidence R, else fixed R in 1..6
@@ -289,7 +289,7 @@ struc Dsv41Ctx
     .pf_slot_list_va:       resq 1                  ; u32[B * 6]
 
     ; ========================================================================
-    ; Appended DSpark 3-Stage MTP State & Scratch (zero offset changes above)
+    ; DSpark 3-Stage MTP State & Scratch (appended at tail)
     ; ========================================================================
     ; New DSpark GPU kernel descriptor VAs (3 kernels)
     .k_dspark_attn:         resq 1
@@ -450,7 +450,7 @@ struc Dsv41Ctx
 endstruc
 
 ; ============================================================================
-; Dsv41Prof - Zero-overhead-when-off --profile phase accumulators (.bss global)
+; Dsv41Prof - --profile phase accumulators (.bss global, gated on prof_enabled)
 ; ============================================================================
 ; Prefill per-layer phase indices (each has [2]: idx 0 = L0..19, idx 1 = L20..39)
 %define PROF_PF_ENGRAM_IO           0

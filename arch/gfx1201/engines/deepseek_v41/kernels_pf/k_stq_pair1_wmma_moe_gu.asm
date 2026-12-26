@@ -11,7 +11,7 @@
 ;     H128(x * suh) -> XOR-swizzled 16 KiB LDS X_h[cnt_pad16, 128].
 ;   - Streams gate & up trellis ONCE per chunk, decodes PAIR1 + x4096 in regs,
 ;     transposes directly to WMMA fragment, executes 1..4 M-tile FP16 WMMAs.
-;   - Keeps Pass 0 SiLU(min(gate, L)) in v[96:127] (zero global round-trip!),
+;   - Keeps Pass 0 SiLU(min(gate, L)) in v[96:127] (zero global round-trip),
 ;     writes deterministic exp_mid_f32[(tok * topk + slot) * N + nb*128].
 ;
 ; Kernarg (144B):
@@ -48,9 +48,8 @@ bits 64
 RDNA4_KERNEL_DESC 256, 144, 16384, 128, 0, 0x80
 times (256 - 64) db 0
 
-; Decode 4 PAIR1 pairs from (v72=hi32, v73=lo32) -> x4096 scaled fp16x2 in v66..v69.
-; Uses: s64=mult_lo16, s65=mult_hi16, s33=rshift, s34=mask0, s35=mask1, s36=win_mask,
-;       s37..s39=sh1/3/5, v80=PERM_LO, v81=PERM_HI, v82=4096x2. Clobbers: v70..v75.
+; PAIR1 4-pair unpack (v72=hi32, v73=lo32) -> v66..v69 (see k_stq_pair1_dequant_tile.asm).
+; Uses s64/s65, s33..s39, v80..v82; clobbers v70..v75.
 %macro PAIR1_DEC_4_SCALED 0
     R4_V_ALIGNBIT_B32    66, R_VSRC(72), R_VSRC(73), 37
     R4_V_ALIGNBIT_B32    67, R_VSRC(72), R_VSRC(73), 38
@@ -252,7 +251,7 @@ times (256 - 64) db 0
     R4_V_ALIGNBIT_B32    72, R_VSRC(72), R_VSRC(71), R_VSRC(6)  ; hi32
     PAIR1_DEC_4_SCALED
 
-    ; Prefetch M-tile 0 X_frag while W-transpose bpermutes execute!
+    ; Prefetch M-tile 0 X_frag while W-transpose bpermutes execute
     R4_DS_LOAD_B128      44, _xrd, (_xoff + 0)
     STQ_W_TRANSPOSE_G12  40, 66, 67, 68, 69, 70, 56, 62, 63
 
@@ -536,7 +535,7 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32         26, R_IMM(0)               ; s26 = kb = 0 .. K/128 - 1
 
-    ; Fast path: cnt <= 8 && n <= 32 && w16 -> 8-kb superblock DOT2 (zero transpose, zero 4096 mul!)
+    ; Fast path: cnt <= 8 && n <= 32 && w16 -> 8-kb superblock DOT2 (zero transpose, zero 4096 mul)
     R4_S_CMP_LT_U32      R_IMM(8), 13               ; 8 < cnt?
     R4_S_CBRANCH_SCC1    .kb_loop
     R4_S_CMP_LT_U32      R_IMM(32), 40              ; 32 < n?
@@ -582,7 +581,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      27, 50
     R4_S_CBRANCH_SCC0    .rot_tok_done
 
-    ; Compute XOR-swizzled LDS store address for row i (s27) into v85 (safe across PF_FWHT128!):
+    ; Compute XOR-swizzled LDS store address for row i (s27) into v85 (safe across PF_FWHT128):
     ;   v85 = i*256 + (((lane>>1) ^ (i&7)) * 16) + ((lane&1) * 8)
     R4_S_AND_B32         25, 27, R_IMM(7)
     R4_V_LSHRREV_B32_E32 85, R_IMM(1), 1
@@ -604,7 +603,7 @@ times (256 - 64) db 0
     R4_S_LOAD_B32        42, 4,  0                  ; s42 = tok
     R4_S_WAIT_KMCNT      0
 
-    ; x_ptr = x_f32 + tok * K * 4 + kb * 512 (s[10:11] already advanced by kb*512!)
+    ; x_ptr = x_f32 + tok * K * 4 + kb * 512 (s[10:11] already advanced by kb*512)
     R4_S_LSHL_B32        25, 18, R_IMM(2)           ; K * 4
     R4_S_MUL_I32         43, 42, 25
     R4_S_MUL_HI_U32      21, 42, 25

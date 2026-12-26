@@ -165,7 +165,7 @@ times (256 - 64) db 0
     DOT_TILE_1TOK_DUAL   8, 23, 19, 20
 %endmacro
 
-; Peeled final-kb dual-tile consume for n <= 32 (no prefetch, drains LOADCNT to 0)
+; Tail-kb dual-tile consume for n <= 32 (no prefetch; see k_stq_pair1_moe_dn.asm)
 %macro PAIR1_CONSUME_2T_TAIL 3
     R4_S_WAIT_LOADCNT    %3
     R4_DS_BPERMUTE_B32   32, 3,  %1
@@ -204,7 +204,7 @@ times (256 - 64) db 0
     DOT_TILE_1TOK_DUAL   8, 23, 17, 18
 %endmacro
 
-; Peeled final-4-tile consume for ALL even n in [34..64] (no prefetch, drains LOADCNT to 0)
+; Tail 4-tile consume for even n in [34..64] (no prefetch)
 %macro PAIR1_CONSUME_HI64_TAIL 3
     R4_S_WAIT_LOADCNT    %3
     R4_DS_BPERMUTE_B32   32, 3,  %1
@@ -580,8 +580,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .epilogue_multi
 
     ; ========================================================================
-    ; Fast Path 1: single active token (s62), n <= 32 (W <= 16), 2 tiles/load,
-    ; zero-drain 8-wave parallel x_rot superblock + peeled final kb
+    ; Fast Path 1: single token (s62), n <= 32 (W <= 16), 2 tiles/load (see k_stq_pair1_moe_dn.asm)
     ; ========================================================================
 .fast_n32_entry:
     ; Set s[10:11] = x_f32 + s62 * K * 4 + wave * 512, s[8:9] = suh + wave * 256
@@ -641,7 +640,7 @@ times (256 - 64) db 0
 
     R4_S_CMP_LT_U32      66, 17
     R4_S_CBRANCH_SCC0    .fn32_skip_rot
-    ; Wait ONLY for x + suh; keep all 4 weight loads in flight across FWHT128 + barrier!
+    ; Wait for x + suh; weight loads remain pending during FWHT128 (see k_stq_head_screen_2bit.asm)
     R4_S_WAIT_LOADCNT    4
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
@@ -705,8 +704,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .epilogue_single
 
     ; ========================================================================
-    ; Fast Path 2: single active token (s62), ALL even n in [34..64] (W=17..32),
-    ; 4-tile pipeline, zero-drain 8-wave x_rot superblock + peeled final 4 tiles
+    ; Fast Path 2: single token (s62), even n in [34..64] (W=17..32), 4-tile pipeline
     ; ========================================================================
 .fast_n64_entry:
     R4_S_LOAD_B64        10, 0, 8
@@ -754,7 +752,7 @@ times (256 - 64) db 0
 
     R4_S_CMP_LT_U32      66, 17
     R4_S_CBRANCH_SCC0    .fn64_skip_rot
-    ; Wait ONLY for x + suh; keep all 4 weight loads in flight across FWHT128 + barrier!
+    ; Wait for x + suh; weight loads remain pending during FWHT128 (see k_stq_head_screen_2bit.asm)
     R4_S_WAIT_LOADCNT    4
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28

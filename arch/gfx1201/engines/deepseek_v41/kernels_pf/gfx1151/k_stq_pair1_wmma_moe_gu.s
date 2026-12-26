@@ -64,7 +64,7 @@
     v_pk_mul_f16         v86, v86, v76
 .endm
 
-// Fast bit-exact PAIR1 4-pair decode for n <= 32 & w16, UNSCALED (for DOT2 path, zero 4096 mul!)
+// Fast bit-exact PAIR1 4-pair decode for n <= 32 & w16, UNSCALED (for DOT2 path, zero 4096 mul)
 .macro PAIR1_DEC_4_LO32_UNSCALED
     v_bfe_u32            v83, v90, s37, 16
     v_bfe_u32            v84, v90, s38, 16
@@ -113,7 +113,7 @@
     v_pk_mul_f16         v86, v86, v76
 .endm
 
-// Dual-tile DOT2 consume for cnt <= 8 (n_toks in {2, 4, 8}, zero transpose, zero 4096 mul!)
+// Dual-tile DOT2 consume for cnt <= 8 (n_toks in {2, 4, 8}, zero transpose, zero 4096 mul)
 .macro PAIR1_DOT2_LD_X n_toks, kt_off
     ds_load_b32          v48, v40 offset:(\kt_off + 0)
     ds_load_b32          v49, v40 offset:(\kt_off + 16)
@@ -692,7 +692,7 @@ k_stq_pair1_wmma_moe_gu:
 
     s_mov_b32            s26, 0
 
-    // Fast path for n <= 32 & w16 (98.8% of DeepSeek-V4.1 experts!)
+    // Fast path for n <= 32 & w16 (98.8% of DeepSeek-V4.1 experts)
     s_cmp_le_u32         s40, 32
     s_cbranch_scc0       .Lkb_loop
     s_cmp_eq_u32         s36, 0xFFFF
@@ -710,11 +710,11 @@ k_stq_pair1_wmma_moe_gu:
     v_add_nc_u32_e32     v5,  64, v3                // tile 1 w_last bperm
     v_add_nc_u32_e32     v0,  64, v4                // tile 1 w_prev bperm
 
-    // If cnt <= 8: 8-kb superblock DOT2 fast path (zero transpose, zero 4096 mul, 2 cyc/tok!)
+    // If cnt <= 8: 8-kb superblock DOT2 fast path (zero transpose, zero 4096 mul, 2 cyc/tok)
     s_cmp_le_u32         s13, 8
     s_cbranch_scc1       .Ldot2_sb_loop
 
-    // If m_tiles == 1 (9 <= cnt <= 16) && K/128 >= 4: 4-kb WMMA superblock in 16 KiB LDS!
+    // If m_tiles == 1 (9 <= cnt <= 16) && K/128 >= 4: 4-kb WMMA superblock in 16 KiB LDS
     s_cmp_eq_u32         s49, 1
     s_cbranch_scc0       .Lkb_dual_loop
     s_cmp_ge_u32         s46, 4
@@ -743,7 +743,7 @@ k_stq_pair1_wmma_moe_gu:
     s_branch             .Lsb_prezero
 .Lsb_prezero_done:
 
-    // 4-kb Superblock Loop (processes 4 kb = 512 K elements = 32 K-tiles per iteration!)
+    // 4-kb Superblock Loop (processes 4 kb = 512 K elements = 32 K-tiles per iteration)
 .Lsb_loop:
     // Load suh[kb + k_sub] ONCE per wave
     s_lshl_b32           s25, s66, 8                // k_sub * 256
@@ -814,7 +814,7 @@ k_stq_pair1_wmma_moe_gu:
     s_branch             .Lsb_rot_lp
 
 .Lsb_rot_done:
-    // Prime 4-deep dual-tile weight prefetch (8 K-tiles in flight!) before barrier
+    // Prime 4-deep dual-tile weight prefetch (8 K-tiles in flight) before barrier
     global_load_b32      v7,  v2, s[6:7] offset:0
     s_add_u32            s6,  s6, s63
     s_addc_u32           s7,  s7, 0
@@ -836,7 +836,7 @@ k_stq_pair1_wmma_moe_gu:
     s_add_u32            s10, s10, 2048
     s_addc_u32           s11, s11, 0
 
-    // Consume first 3 kb (24 K-tiles) with continuous 4-deep prefetch (ZERO vmcnt(0) drains!)
+    // Consume first 3 kb (24 K-tiles) with continuous 4-deep prefetch (zero vmcnt(0) drains)
     s_mov_b32            s47, 0
 .Lsb_sub_lp:
     PAIR1_WMMA_2T_MT1    3, 1, v7,  v64, 0,   v65, 0
@@ -1085,7 +1085,7 @@ k_stq_pair1_wmma_moe_gu:
     // 8-kb Superblock DOT2 Fast Path (cnt <= 8, n <= 32, w16):
     //   8 waves rotate 8 consecutive kb blocks into 16 KiB linear LDS
     //   [sb_k * 2048 + t * 256 + lane * 8], then stream 64 K-tiles (32 dual loads)
-    //   with ZERO transpose, ZERO 4096 mul, and v_dual_dot2acc_f32_f16!
+    //   with zero transpose, zero 4096 mul, and v_dual_dot2acc_f32_f16
     // ========================================================================
 .Ldot2_sb_loop:
     s_add_u32            s47, s26, s16              // kb + wave
@@ -1150,7 +1150,7 @@ k_stq_pair1_wmma_moe_gu:
     s_cbranch_scc1       .Ldot2_rot_lp
 
 .Ldot2_rot_done:
-    // Prime 4 dual-tile weight loads (8 K-tiles in flight!) before barrier
+    // Prime 4 dual-tile weight loads (8 K-tiles in flight) before barrier
     global_load_b32      v7,  v2, s[6:7] offset:0
     s_add_u32            s6,  s6, s63
     s_addc_u32           s7,  s7, 0
@@ -1243,7 +1243,7 @@ k_stq_pair1_wmma_moe_gu:
     s_waitcnt            lgkmcnt(0)
     s_barrier
 
-    // Reuse svh load + MOE_GU_FINISH_1TOK for tokens 0..7!
+    // Reuse svh load + MOE_GU_FINISH_1TOK for tokens 0..7
     s_mov_b32            s48, 1                     // flag: DOT2 already scattered to LDS
     s_branch             .Lk_ep_svh
 

@@ -150,7 +150,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     7, 46
     R4_V_MUL_F32_E32     7, 22, 7                   ; s = dot * scale
 
-    ; NaN-proof online softmax update
+    ; Softmax rescale step (see k_dsv41_csa_attn.asm)
     R4_V_MAX_NUM_F32_E32 8, R_VSRC(5), 7            ; nm = max(mx, s)
     R4_V_SUB_F32_E32     9, R_VSRC(5), 8            ; mx - nm
     R4_V_MUL_F32_LIT     9, DSV41_LOG2_E, 9

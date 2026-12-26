@@ -7,7 +7,7 @@
 ; Decodes STQ SPEC1 n=64 (fmt=0), SPEC1 n=96 (fmt=1), or PAIR1 n=24..64 (fmt=2)
 ; weights (pack or pair_major, grouped G >= 1, batched U >= 1) into WMMA-tiled
 ; INT8 + per-(row, K/128) FP32 scale:
-;   w_i8[u, g, kb, tn, kt, r, k16] : exact U * G * N * K bytes (zero padding!)
+;   w_i8[u, g, kb, tn, kt, r, k16] : exact U * G * N * K bytes (zero padding)
 ;   w_scale[u, g, kb, n]           : exact U * G * (K/128) * N * 4 bytes (f32)
 ;
 ; 1 Wave32 owns 1 block (u, g, kb, tn) = 16 output rows x 128 K-elements:
@@ -56,13 +56,13 @@ bits 64
 
 %define F32_INV_127             0x3C010204      ; 1.0f / 127.0f
 %define F32_127                 0x42FE0000      ; 127.0f
-%define F32_128_0               0x43000000      ; 128.0f (v_cvt_pk_u8_f32 uses RNE!)
+%define F32_128_0               0x43000000      ; 128.0f (v_cvt_pk_u8_f32 uses RNE)
 
 RDNA4_KERNEL_DESC 256, 96, 0, 96, 0, 0x80
 times (256 - 64) db 0
 
-; Decode 2 SPEC1 codewords -> x4096 scaled fp16x2 in v_dst.
-; Uses: s64=mult_lo16, s65=mult_hi16, s34=mask, s35=win_mask, v44=4096x2. Clobbers v60..v63.
+; SPEC1 2-cw unpack -> fp16x2 v_dst (see serving/stq/k_stq_spec1_dequant_tile.asm).
+; Uses s64/s65, s34/s35, v44=4096x2; temps v60..v63.
 %macro DQ_SPEC1_PAIR 3              ; v_dst, v_cw0, v_cw1
     R4_V_AND_B32_E32     60, 35, %2
     R4_V_AND_B32_E32     61, 35, %3
@@ -243,14 +243,14 @@ times (256 - 64) db 0
     R4_S_LOAD_B128       20, 0, 64                  ; s20=n_val, s21=mult, s23=mask, s24=win_mask
     R4_S_WAIT_KMCNT      0
 
-    ; Move w_scale -> s[8:9] and trellis -> s[6:7] (swap so s[6:7]=trellis!)
+    ; Move w_scale -> s[8:9] and trellis -> s[6:7] (swap so s[6:7]=trellis)
     R4_S_MOV_B32         28, 6
     R4_S_MOV_B32         29, 7
     R4_S_MOV_B32         6,  8
     R4_S_MOV_B32         7,  9
     R4_S_MOV_B32         8,  28
     R4_S_MOV_B32         9,  29
-    ; Fix: s23/s24 were loaded into s22/s23 by s_load_b128! Move s22->s23, s23->s24 cleanly:
+    ; Fix: s23/s24 were loaded into s22/s23 by s_load_b128 Move s22->s23, s23->s24 cleanly:
     R4_S_MOV_B32         24, 23                     ; win_mask
     R4_S_MOV_B32         23, 22                     ; mask
 
@@ -403,8 +403,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     50, 192
 .tb_ready:
 
-    ; Compute trellis tile_idx & k_stride_bytes (s22)
-    ; IT (s51) = K/16, OT (s42) = N/16, kt_start (s52) = kb * 8
+    ; Trellis tile_idx & k_stride (s22): IT(s51)=K/16, OT(s42)=N/16, kt0(s52)=kb*8
     R4_S_LSHR_B32        51, 15, R_IMM(4)           ; IT
     R4_S_LSHL_B32        52, 27, R_IMM(3)           ; kt_start = kb * 8
     R4_S_MUL_I32         53, 51, 42                 ; IT * OT
@@ -663,7 +662,7 @@ times (256 - 64) db 0
 
     ; w_scale = amax * (1/127) -> store lanes 0..15
     R4_S_MOV_B32_LIT     50, F32_INV_127
-    R4_V_MUL_F32_E32     51, 50, 50                 ; v51 = w_scale (wait: src0=s50, vsrc1=v50!)
+    R4_V_MUL_F32_E32     51, 50, 50                 ; v51 = w_scale (wait: src0=s50, vsrc1=v50)
 
     ; inv_s = (amax > 0) ? (127.0f / amax) : 0.0f
     R4_RCP_NR_F32        52, 50, 53

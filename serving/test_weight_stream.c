@@ -1095,7 +1095,7 @@ static void test_async_direct_gtt_no_stall(void) {
     }
 
     /* Prefetch + wait with ALLOW_DIRECT_GTT while H2D ticket stays UNCOMPLETED:
-     * must return Pool B GTT VAs immediately (zero spin!). */
+     * must return Pool B GTT VAs immediately (no spin). */
     uint32_t b0[2] = { 0, 1 };
     uint64_t vas[2] = {0};
     assert(ws_prefetch_batch(&ws, b0, 2, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
@@ -1106,7 +1106,7 @@ static void test_async_direct_gtt_no_stall(void) {
 
     uint32_t polls_before = cq.done_polls;
     assert(ws_wait_batch(&ws, b0, 2, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
-    /* At most 2 non-blocking polls inside ws_wait_batch (Phase 1 + Phase 3, zero spin-wait!) */
+    /* At most 2 non-blocking polls inside ws_wait_batch (Phase 1 + Phase 3, no spin-wait) */
     assert(cq.done_polls <= polls_before + 2u);
     assert(vas[0] == (uint64_t)(uintptr_t)(host_arena + 0 * SLOT_B));
     assert(vas[1] == (uint64_t)(uintptr_t)(host_arena + 1 * SLOT_B));
@@ -1115,7 +1115,7 @@ static void test_async_direct_gtt_no_stall(void) {
 
     /* Now complete H2D while compute batch is STILL active (before ws_unpin_batch):
      * ws_poll must retire both Pool A slots, swap live_va -> Pool A VRAM, and leave
-     * Pool B pin_cnt == 1 (compute pin still held!). */
+     * Pool B pin_cnt == 1 (compute pin still held). */
     manual_copy_complete_all(&cq);
     assert(ws_poll(&ws) == 2u);
     assert(ws.pool_vram.loading_cnt == 0 && ws.pool_vram.ready_cnt == 2);

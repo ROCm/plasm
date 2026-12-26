@@ -175,8 +175,8 @@ typedef struct {
 } ParityRes;
 
 static ParityRes compare_f32(const float *got_vram, const float *ref_vram, size_t n) {
-    // On discrete GPUs (gfx1201), uncached PCIe BAR reads are ~2-5 MB/s; sample <= 32K
-    // strided elements on giant matrices so parity check finishes in <50 ms!
+    // On discrete GPUs (gfx1201), uncached PCIe BAR reads are slow; sample <= 32K
+    // strided elements on large matrices to keep parity check bounded.
     size_t step = (n > 32768u) ? (n / 32768u) : 1u;
     size_t cnt = (n + step - 1u) / step;
     double sse = 0.0, ssr = 0.0, ssg = 0.0, dot = 0.0, ma = 0.0;
@@ -424,7 +424,7 @@ static int run_moe_test(const Kernels *ks, const char *label,
     void *d_gate_tmp = alloc_vram((size_t)total_rows * N_gu * 4);
     void *d_dn_i8   = alloc_vram((size_t)B_tok * topk * K_gu * 4);
 
-    // Scratch INT8 buffers (reused across gate -> up -> down!)
+    // Scratch INT8 buffers (reused across gate -> up -> down)
     size_t max_w_bytes = (size_t)U * N_gu * K_gu;
     size_t max_wsc_bytes = (size_t)U * ((K_gu > N_gu ? K_gu : N_gu) / 128) * (K_gu > N_gu ? K_gu : N_gu) * 4;
     void *d_wi8 = alloc_vram(max_w_bytes);
@@ -614,7 +614,7 @@ static int run_moe_test(const Kernels *ks, const char *label,
     ka_gmu->aux_f32 = (uint64_t)d_gate_tmp;
     ka_gmu->tok_list = (uint64_t)tok_list; ka_gmu->slot_list = (uint64_t)slot_list;
     ka_gmu->topk = topk;
-    ka_gmu->flags = 1u | (2u << 1); // moe_batch + ep_mode=2 (fused clamped SwiGLU + scatter!)
+    ka_gmu->flags = 1u | (2u << 1); // moe_batch + ep_mode=2 (fused clamped SwiGLU + scatter)
     ka_gmu->fparam0 = f32_bits(10.0f);
 
     KaWmmaI8Gemm *ka_gmd = (KaWmmaI8Gemm *)alloc_gtt(sizeof(KaWmmaI8Gemm));
@@ -627,7 +627,7 @@ static int run_moe_test(const Kernels *ks, const char *label,
     ka_gmd->tok_list = (uint64_t)tok_list; ka_gmd->slot_list = (uint64_t)slot_list;
     ka_gmd->N = K_gu; ka_gmd->K = N_gu; ka_gmd->M = total_rows;
     ka_gmd->G = 1; ka_gmd->U = U; ka_gmd->max_bm = n_bm_i8; ka_gmd->topk = topk;
-    ka_gmd->flags = 1u | (1u << 1); // moe_batch + ep_mode=1 (weighted scatter!)
+    ka_gmd->flags = 1u | (1u << 1); // moe_batch + ep_mode=1 (weighted scatter)
 
     uint32_t g_hgu = ((total_rows * (K_gu / 128) + 3u) / 4u) * 128u;
     uint32_t g_hdn = ((total_rows * (N_gu / 128) + 3u) / 4u) * 128u;

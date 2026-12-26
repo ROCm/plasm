@@ -828,7 +828,7 @@ dsv41_warm_from_usage:
 .tgt_ssd:
     ; Exclusive Pool A + Pool B warm targets:
     ;   warm_a_tgt = hottest experts that fit in Pool A VRAM (0 in Unified mode)
-    ;   warm_b_tgt = NEXT hottest experts that fit in Pool B RAM (zero overlap with Pool A!)
+    ;   warm_b_tgt = NEXT hottest experts that fit in Pool B RAM (zero overlap with Pool A)
     xor eax, eax
     mov ecx, [rbx + Dsv41Weights.bucket_pool_a_slots + r14*4]
     test ecx, ecx
@@ -926,7 +926,7 @@ dsv41_warm_from_usage:
 
     ; Phase A (VRAM FIRST): load hottest [cnt - warm_a_tgt .. cnt) directly into Pool A.
     ; In Mode 2, ws_release_host_slot frees each wave's Pool B staging slots immediately
-    ; after H2D completes so 100% of Pool B remains free for Phase B!
+    ; after H2D completes so 100% of Pool B remains free for Phase B
     mov rax, [rsp + 584]
     test rax, rax
     jz .phase_b_ram
@@ -951,7 +951,7 @@ dsv41_warm_from_usage:
 
 .phase_b_ram:
     ; Phase B (RAM EXCLUSIVE): load NEXT hottest [cnt - warm_a_tgt - warm_b_tgt .. cnt - warm_a_tgt)
-    ; into Pool B ONLY (zero duplicates of Pool A!).
+    ; into Pool B only (zero duplicates of Pool A).
     cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_RAM_TO_VRAM
     je .b_nx
     mov rax, [rsp + 576]

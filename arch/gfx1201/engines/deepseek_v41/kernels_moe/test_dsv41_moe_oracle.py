@@ -133,7 +133,7 @@ def decode_e4m3fn_scalar(code: int) -> float:
     if e == 15 and m == 7:
         return float("nan")
     if e == 0:
-        val = (m / 8.0) * (2.0 ** -6)
+        val = (m / 8.0) * (2.0**-6)
     else:
         val = (1.0 + m / 8.0) * (2.0 ** (e - 7))
     return -val if s else val
@@ -223,12 +223,8 @@ def build_vectors(out_path: Path) -> None:
     hc_base = rng.normal(0.0, 0.3, size=(24,)).astype(np.float32)
     hc_norm_bf16 = f32_to_bf16_u16(rng.uniform(0.5, 1.8, size=(H,)).astype(np.float32))
     hc_norm_f32 = bf16_u16_to_f32(hc_norm_bf16)
-    hc_h_ref, hc_pre_ref, hc_post_ref, hc_comb_ref = ref_hc_pre(
-        hc_x, hc_cpre, hc_fn_w, hc_scale, hc_base, hc_norm_f32
-    )
-    hc_h_self_ref, _, _, _ = ref_hc_pre(
-        hc_x, None, hc_fn_w, hc_scale, hc_base, hc_norm_f32
-    )
+    hc_h_ref, hc_pre_ref, hc_post_ref, hc_comb_ref = ref_hc_pre(hc_x, hc_cpre, hc_fn_w, hc_scale, hc_base, hc_norm_f32)
+    hc_h_self_ref, _, _, _ = ref_hc_pre(hc_x, None, hc_fn_w, hc_scale, hc_base, hc_norm_f32)
 
     # 3. HC Post (D=5120)
     hc_y = rng.normal(0.0, 0.8, size=(H,)).astype(np.float32)
@@ -268,7 +264,7 @@ def build_vectors(out_path: Path) -> None:
     eng_raw_s[0] = np.uint8(127)  # 1.0
     eng_raw_s[1] = np.uint8(120)  # 2^-7
     eng_raw_s[2] = np.uint8(135)  # 2^8
-    eng_raw_s[3] = np.uint8(1)    # 2^-126
+    eng_raw_s[3] = np.uint8(1)  # 2^-126
     eng_raw_s[4] = np.uint8(250)  # 2^123 (keep product finite: max 448 * 2^123 < 2^132, wait -> 2^118 safe)
     eng_raw_s[4] = np.uint8(240)  # 2^113 (448 * 2^113 < 2^122, finite f32)
     eng_deq_ref = ref_engram_dequant_mxfp8(eng_raw_w, eng_raw_s)
@@ -316,32 +312,73 @@ def build_vectors(out_path: Path) -> None:
 
     # Pack header + blobs in deterministic order
     tensors = [
-        emb_w, emb_scales, emb_biases, emb_ref,
-        hc_x, hc_cpre, hc_fn_w, hc_scale, hc_base, hc_norm_bf16,
-        hc_h_ref, hc_pre_ref, hc_post_ref, hc_comb_ref, hc_h_self_ref,
-        hc_y, hc_post_out_ref,
-        rt_x, rt_gate_w_bf16, rt_logits_ref,
-        rt_stress_logits, rt_bias, rt_ids_ref, rt_w_ref,
-        eng_raw_w, eng_raw_s, eng_deq_ref,
-        eng_x, eng_kv, eng_q_bf16, eng_k_bf16, eng_qk_f32, eng_out_ref,
-        sw_g, sw_u, sw_clamped_ref, sw_unclamped_ref, add_a, add_b, add_ref,
-        fn_norm_bf16, fn_rms4_ref, fn_rms1_ref, arg_logits,
+        emb_w,
+        emb_scales,
+        emb_biases,
+        emb_ref,
+        hc_x,
+        hc_cpre,
+        hc_fn_w,
+        hc_scale,
+        hc_base,
+        hc_norm_bf16,
+        hc_h_ref,
+        hc_pre_ref,
+        hc_post_ref,
+        hc_comb_ref,
+        hc_h_self_ref,
+        hc_y,
+        hc_post_out_ref,
+        rt_x,
+        rt_gate_w_bf16,
+        rt_logits_ref,
+        rt_stress_logits,
+        rt_bias,
+        rt_ids_ref,
+        rt_w_ref,
+        eng_raw_w,
+        eng_raw_s,
+        eng_deq_ref,
+        eng_x,
+        eng_kv,
+        eng_q_bf16,
+        eng_k_bf16,
+        eng_qk_f32,
+        eng_out_ref,
+        sw_g,
+        sw_u,
+        sw_clamped_ref,
+        sw_unclamped_ref,
+        add_a,
+        add_b,
+        add_ref,
+        fn_norm_bf16,
+        fn_rms4_ref,
+        fn_rms1_ref,
+        arg_logits,
     ]
     sizes = [add(t) for t in tensors]
     hdr = struct.pack(
         "<IIIIIIII",
-        MAGIC, VERSION, tok_id, arg_best_idx,
-        len(tensors), H, E, V_ARGMAX,
+        MAGIC,
+        VERSION,
+        tok_id,
+        arg_best_idx,
+        len(tensors),
+        H,
+        E,
+        V_ARGMAX,
     )
     toc = struct.pack(f"<{len(sizes)}Q", *sizes)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(hdr)
         f.write(toc)
-        for b in blobs:
-            f.write(b)
+        f.writelines(blobs)
     total_mb = (len(hdr) + len(toc) + sum(sizes)) / (1024 * 1024)
-    print(f"ORACLE_OK: wrote {out_path} ({len(tensors)} tensors, {total_mb:.2f} MiB, argmax={arg_best_idx}, top6={rt_ids_ref.tolist()})")
+    print(
+        f"ORACLE_OK: wrote {out_path} ({len(tensors)} tensors, {total_mb:.2f} MiB, argmax={arg_best_idx}, top6={rt_ids_ref.tolist()})"
+    )
 
 
 def main() -> int:

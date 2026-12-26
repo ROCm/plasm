@@ -10,7 +10,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-
 import stq_oracle as oracle
 
 
@@ -87,12 +86,16 @@ def main():
 
         # Verify 2: SPEC1 dequant bit-exact (0-bit mismatch)
         got_s1 = np.fromfile(d / "spec1_deq_out.bin", dtype=np.uint16).reshape(128, 128)
-        want_s1 = oracle.reconstruct_inner(s1_pm, 128, 128, 96, "spec1", table="spec1-w15", width_bits=15, tile_order="pair_major")
+        want_s1 = oracle.reconstruct_inner(
+            s1_pm, 128, 128, 96, "spec1", table="spec1-w15", width_bits=15, tile_order="pair_major"
+        )
         assert np.array_equal(got_s1, want_s1), f"SPEC1 oracle mismatch: {(got_s1 != want_s1).sum()} diffs"
 
         # Verify 3: SPEC1 GEMV (check relative error vs RNE stq_oracle.py; GPU packs x_h via RTZ)
         got_yg = np.fromfile(d / "spec1_gemv_y.bin", dtype=np.float32).reshape(B_g, N_g)
-        want_yg = oracle.project_stq(x_g, tr_g, suh_g, svh_g, K_g, N_g, n_g, "spec1", table="spec1-w15", width_bits=15, tile_order="pack")
+        want_yg = oracle.project_stq(
+            x_g, tr_g, suh_g, svh_g, K_g, N_g, n_g, "spec1", table="spec1-w15", width_bits=15, tile_order="pack"
+        )
         err_yg = float(np.max(np.abs(got_yg - want_yg)))
         rel_yg = err_yg / max(float(np.max(np.abs(want_yg))), 1e-6)
         assert rel_yg < 5e-3, f"SPEC1 GEMV oracle rel err too large: abs={err_yg} rel={rel_yg}"
@@ -113,7 +116,9 @@ def main():
         want_dn = np.zeros_like(got_dn)
         for u in range(2):
             gt, ut, dt, g_suh, g_svh, u_suh, u_svh, d_suh, d_svh = moe_data[u]
-            do = oracle.project_stq(got_gu[:, u, :], dt, d_suh, d_svh, N_m, K_m, d_ns[u], "pair1", width_bits=16, tile_order="pack")
+            do = oracle.project_stq(
+                got_gu[:, u, :], dt, d_suh, d_svh, N_m, K_m, d_ns[u], "pair1", width_bits=16, tile_order="pack"
+            )
             want_dn += do * tw_m[:, u : u + 1]
         err_dn = float(np.max(np.abs(got_dn - want_dn)))
         rel_dn = err_dn / max(float(np.max(np.abs(want_dn))), 1e-6)

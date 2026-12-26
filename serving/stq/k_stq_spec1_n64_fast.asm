@@ -271,8 +271,7 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 2,  R_IMM(5),  0           ; v2 = wave (0..7)
     R4_V_READFIRSTLANE_B32 16, 2                    ; s16 = wave (0..7)
 
-    ; Compute T_ptr(kt = kb_start*8, tn = nb*8 + wave) and k_stride_bytes (s22)
-    ; tile_bytes = 64 * 2 = 128
+    ; T_ptr(kt = kb_start*8, tn = nb*8 + wave) & k_stride (s22); tile = 128 B
     R4_S_LSHL_B32        51, 2,  R_IMM(3)
     R4_S_ADD_CO_U32      51, 51, 16                 ; s51 = tn
     R4_S_MOV_B32_LIT     52, 128                    ; tile_bytes = 128
@@ -371,7 +370,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .kb_loop
 
     ; ========================================================================
-    ; B=1 Fast Superblock Loop (zero-drain x_rot overlap + peeled final pair)
+    ; B=1 Fast Loop (see k_stq_pair1_moe_dn.asm for pipeline layout)
     ; ========================================================================
 .b1_sb_loop:
     ; Issue x + suh FIRST so they sit ahead of W[0..1] in the VMEM FIFO
@@ -399,7 +398,7 @@ times (256 - 64) db 0
 
     R4_S_CMP_LT_U32      48, 17
     R4_S_CBRANCH_SCC0    .b1_skip_rot
-    ; Wait ONLY for x + suh; keep both weight tile loads in flight across FWHT128 + barrier!
+    ; Wait for x + suh; tile loads remain pending during FWHT128 (see k_stq_head_screen_2bit.asm)
     R4_S_WAIT_LOADCNT    2
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
@@ -469,7 +468,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC0    .kt_loop_b1
 
-    ; --- Peeled final pair of superblock (drains LOADCNT to 0) ---
+    ; --- Tail pair (LOADCNT -> 0) ---
     R4_DS_LOAD_B32       44, 0, 0
     R4_DS_LOAD_B32       45, 0, 16
     R4_S_WAIT_LOADCNT    1

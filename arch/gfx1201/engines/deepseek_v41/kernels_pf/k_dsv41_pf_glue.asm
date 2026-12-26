@@ -620,7 +620,7 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 ; ============================================================================
-; MODE 1, SUB=1: 4-Token Batched hc_pre (4x less fn_w DRAM + 4x parallel Sinkhorn!)
+; MODE 1, SUB=1: 4-Token Batched hc_pre (shared fn_w read + 4-way Sinkhorn)
 ;   grid = ((B + 3) / 4) * 256, block_x = 256, lds_bytes = 512
 ;   LDS: [0..383]=mixes[4][24], [384..447]=cpre_lds[4][4],
 ;        [448..479]=wave_red[8], [480..495]=rs_flat[4]
@@ -750,7 +750,7 @@ times (256 - 64) db 0
     R4_V_READFIRSTLANE_B32 59, 7
     R4_S_BARRIER
 
-    ; Pass 2: mixes[0..3][0..23] reading fn_w ONCE per 4 tokens (4x less DRAM!)
+    ; Pass 2: mixes[0..3][0..23] reading fn_w once per 4 tokens
     R4_S_MUL_I32         28, 24, R_IMM(3)
     R4_S_MUL_I32         30, 28, 26
     R4_S_MUL_HI_U32      31, 28, 26
@@ -830,7 +830,7 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; Pass 3: Waves 0..n_tok-1 run Sinkhorn-20 in parallel!
+    ; Pass 3: Waves 0..n_tok-1 run Sinkhorn-20 in parallel
     R4_S_CMP_LT_U32      24, 61
     R4_S_CBRANCH_SCC0    .m1b_after_sink
 
@@ -1236,7 +1236,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      44, R_IMM(2)
     R4_S_CBRANCH_SCC1    .m3_logits8
 
-    ; --- sub=0: Batched gate_logits (1 Wave32 per (b, e), zero LDS!) ---
+    ; --- sub=0: Batched gate_logits (1 Wave32 per (b, e), zero LDS) ---
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5]=logits, s[6:7]=x
     R4_S_LOAD_B64        8, 0, 16                   ; s[8:9]=gate_w
     R4_S_WAIT_KMCNT      0
@@ -1332,7 +1332,7 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  3, 4, 4, 0
     R4_S_ENDPGM
 
-    ; --- sub=2: 8-Token Batched gate_logits (1 Wave32 = 8 tokens x 1 expert, 8x less DRAM!) ---
+    ; --- sub=2: 8-Token Batched gate_logits (1 Wave32 = 8 tokens x 1 expert) ---
     ;   grid = ((B+7)/8) * ((E+7)/8) * 256, block_x = 256, lds = 256
 .m3_logits8:
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5]=logits, s[6:7]=x
@@ -1431,7 +1431,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  28, 3, 30, 0
     R4_S_WAIT_LOADCNT    0
 .m3b_fma0:
-    ; Load tokens 4..7 while FMACing tokens 0..3!
+    ; Load tokens 4..7 while FMACing tokens 0..3
     R4_GLOBAL_LOAD_B128  32, 3, 32, 0
     R4_GLOBAL_LOAD_B128  36, 3, 34, 0
     R4_GLOBAL_LOAD_B128  40, 3, 36, 0
@@ -2198,21 +2198,12 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 23
     R4_S_ENDPGM
 
-; ============================================================================
-; MODE 6: Shared-KV 8-Head CSA/MLA Sparse Attention (exact FP32 parity)
-;   1 WG (256 threads = 8 Wave32s) = 1 token x 8 heads (1 head group g = 0..7).
-;   8 waves cooperatively load 8 KV rows into 8 KiB LDS (8x less KV DRAM &
-;   topk_idx traffic, zero 4-wave split-K LDS spill/merge!).
-;
-;   Kernarg mapping:
-;     ptr0=out, ptr1=Q, ptr2=win_ring, ptr3=comp_kv, ptr4=topk_idx,
-;     ptr5=sinks, ptr6=freqs
-;     B(+0x50)=n_tok, D(+0x54)=pos0, param0(+0x58)=(ring_cap<<16)|window,
-;     mode(+0x5C)=6, submode(+0x60)=(ratio<<16)|topk_k,
-;     flags(+0x64)=(floor_pos<<1)|out_grouped, fparam0(+0x68)=scale,
-;     param1(+0x70)=n_comp
-;   Launch: block_x = 256, grid_x = (n_tok * 8) * 256, lds_bytes = 8256
-; ============================================================================
+; MODE 6: Shared-KV 8-Head CSA/MLA Sparse Attention (FP32)
+;   1 WG (8 Wave32s) = 1 token x 8 heads; 8 waves stage 8 KV rows in 8 KiB LDS.
+;   Kernarg: ptr0=out, ptr1=Q, ptr2=win_ring, ptr3=comp_kv, ptr4=topk_idx,
+;     ptr5=sinks, ptr6=freqs; B=n_tok, D=pos0, param0=(ring_cap<<16)|window,
+;     mode=6, submode=(ratio<<16)|topk_k, flags=(floor_pos<<1)|out_grouped,
+;     fparam0=scale, param1=n_comp. Grid: (n_tok*8)*256, lds=8256.
 .mode6_csa8:
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=out, s[6:7]=Q, s[8:9]=win_ring, s[10:11]=comp_kv
     R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=topk_idx, s[14:15]=sinks
@@ -2386,7 +2377,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      56, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m6_tile_nx
 
-    ; All 8 heads consume valid KV rows j = 0..7 from LDS!
+    ; All 8 heads consume valid KV rows j = 0..7 from LDS
     R4_S_MOV_B32         55, R_IMM(0)
 .m6_j_lp:
     R4_S_BITCMP1_B32     56, 55
@@ -2418,7 +2409,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     7, 46
     R4_V_MUL_F32_E32     7, 27, 7                   ; s = dot * scale
 
-    ; Exact NaN-proof online softmax update
+    ; Softmax rescale step (see k_dsv41_csa_attn.asm)
     R4_V_MAX_NUM_F32_E32 8, R_VSRC(5), 7            ; nm = max(mx, s)
     R4_V_SUB_F32_E32     9, R_VSRC(5), 8            ; mx - nm
     R4_V_MUL_F32_LIT     9, PF_LOG2_E, 9
@@ -2453,7 +2444,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .m6_tile_lp
 
 .m6_tile_done:
-    ; --- Finalize per-head sink + inverse tail-64 RoPE (ZERO split-K LDS merge!) ---
+    ; --- Finalize per-head sink + inverse tail-64 RoPE (zero split-K LDS merge) ---
     R4_S_LSHL_B32        43, 30, R_IMM(2)           ; h * 4
     R4_S_ADD_CO_U32      46, 14, 43
     R4_S_ADD_CO_CI_U32   47, 15, R_IMM(0)

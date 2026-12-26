@@ -14,7 +14,7 @@
 ;
 ; Kernarg (96B):
 ;   +0x00: u64 x_i8            (i8[G, B, K], contiguous row stride K bytes)
-;   +0x08: u64 x_scale         (f32[G, K/128, B], contiguous along B!)
+;   +0x08: u64 x_scale         (f32[G, K/128, B], contiguous along B)
 ;   +0x10: u64 x_f32           (f32 source activations)
 ;   +0x18: u64 suh_fp16        (fp16[G, K] if flags&1==0, else u64* suh_ptrs[U])
 ;   +0x20: u64 tok_list        (optional u32[B]; 0 -> src_row = b)
@@ -45,7 +45,7 @@ bits 64
 
 %define HAD_OVER_127_F32        0x3A3671D7      ; (1/sqrt(128)) / 127.0f
 %define F32_127                 0x42FE0000      ; 127.0f
-%define F32_128_0               0x43000000      ; 128.0f (v_cvt_pk_u8_f32 uses RNE!)
+%define F32_128_0               0x43000000      ; 128.0f (v_cvt_pk_u8_f32 uses RNE)
 
 RDNA4_KERNEL_DESC 256, 96, 0, 48, 0, 0x80
 times (256 - 64) db 0
@@ -235,7 +235,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     26, R_VSRC(29), 26
     R4_V_MUL_F32_E32     27, R_VSRC(31), 27
 
-    ; 128-point FWHT in registers (v24..v27; unscaled!)
+    ; 128-point FWHT in registers (v24..v27; unscaled)
     STQ_FWHT128_V24_27
 
     ; Block-128 amax across 4 elements/lane x 32 lanes

@@ -277,7 +277,7 @@ static void run_bench(const char *label, void *k_glue, void *k_wmma,
     ka->param0 = (512u << 16) | 128u;
     ka->mode = 6;
     ka->submode = (ratio << 16) | topk_k;
-    ka->flags = (floor_pos << 1) | 1u; // out_grouped = 1 (production path!)
+    ka->flags = (floor_pos << 1) | 1u; // out_grouped = 1 (production path)
     ka->fparam0 = f32_bits(1.0f / sqrtf((float)D));
     ka->param1 = n_comp;
     csa_hdp_flush();

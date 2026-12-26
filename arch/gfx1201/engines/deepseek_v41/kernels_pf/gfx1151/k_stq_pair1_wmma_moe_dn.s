@@ -664,7 +664,7 @@ k_stq_pair1_wmma_moe_dn:
 
     s_mov_b32            s26, 0
 
-    // Fast path for n <= 32 & w16 (98.8% of DeepSeek-V4.1 experts!)
+    // Fast path for n <= 32 & w16 (98.8% of DeepSeek-V4.1 experts)
     s_cmp_le_u32         s40, 32
     s_cbranch_scc0       .Lkb_loop
     s_cmp_eq_u32         s36, 0xFFFF

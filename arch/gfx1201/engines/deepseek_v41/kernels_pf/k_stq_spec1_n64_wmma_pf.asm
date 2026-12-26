@@ -46,9 +46,8 @@ bits 64
 RDNA4_KERNEL_DESC 256, 96, 8192, 96, 0, 0x80
 times (256 - 64) db 0
 
-; Decode two SPEC1 codewords (v_cw0, v_cw1) -> x4096 scaled fp16x2 in v_dst
-; Uses: s64=mult_lo16, s65=mult_hi16, s34=mask, s35=win_mask, v64=PERM_LO, v65=PERM_HI, v66=4096x2
-; Clobbers: v78..v81
+; SPEC1 2-cw unpack (v_cw0, v_cw1) -> fp16x2 v_dst (see k_stq_spec1_dequant_tile.asm)
+; Uses s64/s65, s34/s35, v64..v66; temps v78..v81
 %macro SPEC1_DEC_PAIR_SCALED 3      ; v_dst, v_cw0, v_cw1
     R4_V_AND_B32_E32     78, 35, %2
     R4_V_AND_B32_E32     79, 35, %3
@@ -88,8 +87,7 @@ times (256 - 64) db 0
 
     R4_S_WAIT_DSCNT      0
 
-    ; Extract 8 codewords & decode 4 scaled fp16x2 pairs -> v70, v71, v72, v75
-    ; Shifts for n=64 (W=32, s=0): 28, 24, 20, 16, 12, 8, 4, 0
+    ; Unpack 8 n=64 fields (shifts 28..0 step 4) -> v70, v71, v72, v75
     R4_V_ALIGNBIT_B32    76, R_VSRC(74), R_VSRC(73), R_IMM(28)
     R4_V_ALIGNBIT_B32    77, R_VSRC(74), R_VSRC(73), R_IMM(24)
     SPEC1_DEC_PAIR_SCALED 70, 76, 77                ; p0
@@ -106,7 +104,7 @@ times (256 - 64) db 0
     SPEC1_DEC_PAIR_SCALED 75, 76, 73                ; p3
 
     ; Transpose (p0=v70, p1=v71, p2=v72, p3=v75) -> WMMA fragment v[40:43]
-    ; Prefetch M-tile 0 X_frag into v[44:47] overlapped with bpermute!
+    ; Prefetch M-tile 0 X_frag into v[44:47] overlapped with bpermute
     R4_DS_LOAD_B128      44, _xrd, 0
     STQ_W_TRANSPOSE_G12  40, 70, 71, 72, 75, 76, 54, 62, 63
 
@@ -418,7 +416,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      30, R_IMM(64)
     R4_S_CBRANCH_SCC0    .x_load_partial
 
-    ; Fast full-64-token path (zero EXEC divergence!)
+    ; Fast full-64-token path (zero EXEC divergence)
     R4_GLOBAL_LOAD_B128  92, 56, 8, 0
     R4_GLOBAL_LOAD_B128  88, 57, 8, 0
     ; Prefetch kt=0 (v52) and kt=1 (v82) right behind X_h loads

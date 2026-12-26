@@ -66,7 +66,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        29, 29, R_IMM(8)
 
     ; Integer div: b = wg_id / n_wg_per_tok (s30), cwg = wg_id % n_wg_per_tok (s31)
-    ; (B <= 8 so simple subtraction loop is <= 8 iters, exact for any D!)
+    ; (B <= 8 so simple subtraction loop is <= 8 iters, exact for any D)
     R4_S_MOV_B32         30, R_IMM(0)
     R4_S_MOV_B32         31, 2
 .m0_div:
@@ -204,7 +204,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .m1_c_lp
 .m1_c_done:
     R4_S_MOV_B32         S_EXEC_LO, 46
-    ; Second pass reads from out_norm (already collapsed!)
+    ; Second pass reads from out_norm (already collapsed)
     R4_S_MOV_B32         8, 4
     R4_S_MOV_B32         9, 5
     R4_S_BRANCH          .m1_reduce
@@ -363,9 +363,9 @@ times (256 - 64) db 0
 
     ; Forward tail-64 RoPE on dims 448..511 (tid = 224..255, pair p = tid - 224)
     R4_S_ADD_CO_U32      30, 22, 2                  ; s30 = pos = pos0 + b
-    R4_S_CMP_EQ_U32      28, R_IMM(7)               ; wave 7 = tid 224..255!
+    R4_S_CMP_EQ_U32      28, R_IMM(7)               ; wave 7 = tid 224..255
     R4_S_CBRANCH_SCC0    .m2_pack
-    R4_V_LSHLREV_B32_E32 4, R_IMM(2), 1             ; lane * 4 (p = lane 0..31!)
+    R4_V_LSHLREV_B32_E32 4, R_IMM(2), 1             ; lane * 4 (p = lane 0..31)
     R4_GLOBAL_LOAD_B32   14, 4, 10, 0               ; freqs[p]
     R4_V_CVT_F32_U32_E32 15, 30                     ; float(pos)
     R4_S_WAIT_LOADCNT    0

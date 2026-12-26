@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // ============================================================================
-// test_dsv41_pf_kernels.c - Live Hardware Verification & Roofline Benchmark
+// test_dsv41_pf_kernels.c - Live Hardware Verification & Timing Benchmark
 // for DeepSeek-V4.1-Flash Batched Prefill + FP16 WMMA STQ GEMM Kernels
 // on RDNA4 (gfx1201) and RDNA3.5 (gfx1151).
 // ============================================================================
@@ -783,14 +783,14 @@ int main(int argc, char **argv) {
 
     if (fails == 0) {
         printf("\n=== DeepSeek-V4.1 Real Shape Benchmarks (%s) ===\n", ARCH_NAME);
-        // 5120x5120: sk=1 and sk=2 (fills 64 CUs on R9700!)
+        // 5120x5120: sk=1 and sk=2 (fills 64 CUs on R9700)
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 5120, 16, 1);
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 5120, 16, 2);
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 5120, 32, 1);
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 5120, 32, 2);
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 5120, 64, 1);
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 5120, 64, 2);
-        // 5120x2304: sk=1 and sk=4 (18*4 = 72 WGs -> fills all 64 CUs!)
+        // 5120x2304: sk=1 and sk=4 (18*4 = 72 WGs -> fills all 64 CUs)
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 2304, 16, 4);
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 2304, 32, 4);
         bench_spec1_shape(k_had, k_spec1, k_glue, 5120, 2304, 64, 4);

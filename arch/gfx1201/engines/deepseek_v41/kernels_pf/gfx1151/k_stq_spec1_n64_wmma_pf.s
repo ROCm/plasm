@@ -18,9 +18,8 @@
 .p2align 8
 .type k_stq_spec1_n64_wmma_pf,@function
 
-// Decode two SPEC1 codewords -> x4096 scaled fp16x2 in dst
-// Uses s64=mult_lo16, s65=mult_hi16, s34=mask, s35=win_mask, v84=PERM_LO, v85=PERM_HI, v86=4096x2
-// Clobbers v71..v73, v76
+// SPEC1 2-cw unpack -> fp16x2 dst (see serving/stq/k_stq_spec1_dequant_tile.asm)
+// Uses s64/s65, s34/s35, v84..v86; clobbers v71..v73, v76
 .macro SPEC1_DEC_PAIR_SCALED dst, cw0, cw1
     v_and_b32_e32        v71, s35, \cw0
     v_and_b32_e32        v72, s35, \cw1
@@ -37,8 +36,7 @@
     v_pk_mul_f16         \dst, \dst, v86
 .endm
 
-// Register-only STQ TENSOR_CORE_PERM (p0..p3) -> RDNA3.5 8-VGPR WMMA fragment v[40:47]
-// Stage 2 (quad_perm:[2,3,0,1]) is eliminated on RDNA3.5 by routing bperm(v74/v75) directly!
+// STQ TENSOR_CORE_PERM (p0..p3) -> WMMA v[40:47] (see k_stq_pair1_wmma_moe_gu.s)
 .macro STQ_W_TRANSPOSE_G11 p0, p1, p2, p3
     s_mov_b32            vcc_lo, s62
     v_cndmask_b32_e32    v71, \p2, \p0, vcc_lo

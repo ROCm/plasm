@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; translated from gfx1201 by arch/gfx1151/translate/plasm_isa.py for gfx1151
 .text
 .p2align 8

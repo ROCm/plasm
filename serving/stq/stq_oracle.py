@@ -12,10 +12,8 @@ pack vs pair_major tile order, 128-point Walsh-Hadamard transform, and fused MoE
 
 import hashlib
 import json
-import math
 import re
 import struct
-import sys
 from pathlib import Path
 
 try:
@@ -508,7 +506,7 @@ def _verify_tables_inc(inc_path: Path):
     text = inc_path.read_text(encoding="utf-8")
 
     def extract_macro(name):
-        m = re.search(rf"%macro\s+{name}\s+0(.*?)%endmacro", text, re.S)
+        m = re.search(rf"%macro\s+{name}\s+0(.*?)%endmacro", text, re.DOTALL)
         assert m, f"missing macro {name} in {inc_path}"
         rows = []
         for line in m.group(1).splitlines():
@@ -579,7 +577,9 @@ def self_test():
         _verify_tables_inc(inc_path)
 
     # 4. Cross-check against Sushi's exl3_pair1_tiles.safetensors fixture if present
-    fixture = Path("/Users/davidtai/projects/layr-labs/.worktrees/sushi/upstream-main-read/src/exl3/fixtures/exl3_pair1_tiles.safetensors")
+    fixture = Path(
+        "/Users/davidtai/projects/layr-labs/.worktrees/sushi/upstream-main-read/src/exl3/fixtures/exl3_pair1_tiles.safetensors"
+    )
     if fixture.exists():
         tensors = _parse_safetensors(fixture)
         for n in range(24, 65, 2):

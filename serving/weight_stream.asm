@@ -215,7 +215,7 @@ ws_pool_alloc_slot:
     jmp .alloc_ok
 
 .chk_reuse_empty:
-    ; Exclusive promotion release may leave EMPTY slots below free_next: reuse before evicting!
+    ; Exclusive promotion release may leave EMPTY slots below free_next: reuse before evicting
     mov ecx, [r12 + WsPool.ready_cnt]
     add ecx, [r12 + WsPool.loading_cnt]
     cmp ecx, eax
@@ -870,7 +870,7 @@ ws_resolve_rec_fd:
 ; Lazily allocates a 4 KiB-aligned anonymous bounce buffer:
 ;   - Normal / unaligned fallback: slot_bytes + 8192
 ;   - WS_CFG_ODIRECT_BOUNCE + io_uring: 4096-byte header (u32 used_mask @ +0)
-;     + 32 * slot_bytes for parallel batched async io_uring O_DIRECT reads!
+;     + 32 * slot_bytes for parallel batched async io_uring O_DIRECT reads
 ; ============================================================================
 %define WS_ASYNC_BOUNCE_SLOTS   32
 
@@ -1012,8 +1012,7 @@ ws_ssd_queue_seg:
     je .direct_io
     test dword [rbx + WsEngine.cfg_flags], WS_CFG_ODIRECT_BOUNCE
     jz .chk_4k_align
-    ; If host_slot has an assigned async anonymous bounce slot (ticket != 0),
-    ; dst_cpu is ALREADY in anonymous RAM -> allow zero-copy async io_uring!
+    ; If ticket != 0, dst_cpu is already in RAM; queue directly via io_uring (see ws_ensure_bounce)
     mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
     mov eax, r12d
     shl rax, 5
@@ -1216,7 +1215,7 @@ ws_host_slot_complete:
     jnz .hsc_done
 
     ; Transition LOADING -> READY
-    ; If async O_DIRECT bounce slot was used (ticket = b_idx + 1), copy to Pool B GTT and free it!
+    ; If async O_DIRECT bounce slot was used (ticket = b_idx + 1), copy to Pool B GTT and free it
     mov rax, [r9 + WsSlot.ticket]
     test rax, rax
     jz .hsc_no_bounce
@@ -1852,9 +1851,7 @@ ws_prefetch_batch:
     jz .pb_err
     mov [r9 + WsSlot.io_pending], edx
 
-    ; Compute slot CPU base = host_arena_cpu + host_slot * slot_bytes
-    ; In WS_CFG_ODIRECT_BOUNCE + io_uring mode, allocate an async anonymous bounce
-    ; slot (0..31) so all segments of this batch read in parallel via io_uring!
+    ; Slot CPU base = host_arena_cpu + host_slot * slot_bytes; in bounce mode pick slot 0..31 (see ws_ensure_bounce)
     mov qword [r9 + WsSlot.ticket], 0
     mov rax, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
     mov edx, ecx
@@ -2138,7 +2135,7 @@ ws_wait_batch:
     shl rdx, 5
     cmp dword [r9 + rdx + WsSlot.state], WS_SLOT_LOADING
     jne .wb_cv_next
-    ; In-flight H2D copy: bypass spin if ALLOW_DIRECT_GTT && !FORCE_VRAM && Pool B READY
+    ; In-flight H2D copy: serve Pool B GTT VA immediately if bypass allowed (see Phase 3 above)
     mov rax, [rsp + 8]
     test eax, WS_FLAG_FORCE_VRAM
     jnz .wb_cv_must_wait

@@ -44,8 +44,7 @@ times (256 - 64) db 0
     dd (0x7C240000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
 %endmacro
 
-; Deterministic lowest-index tie-breaking argmax merge:
-; take = (cval > bval) || (cval == bval && cidx < bidx). Clobbers VCC_LO, %5.
+; Argmax tie-break merge (see k_stq_head_pick_toph.asm); clobbers VCC_LO, %5.
 %macro VFY_ARGMAX_MERGE 5           ; bval, bidx, cval, cidx, stmp
     V_CMP_EQ_F32_E32     R_VSRC(%3), %1
     R4_S_MOV_B32         %5, S_VCC_LO
@@ -268,7 +267,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         31, R_IMM(0)               ; lds_ping = 0 / 2048
 
     ; ========================================================================
-    ; 8-Wave Parallel Superblock Loop (zero-drain x_rot + peeled final pair)
+    ; 8-Wave Superblock Loop (see k_stq_pair1_moe_dn.asm for pipeline layout)
     ; ========================================================================
 .sb_loop:
     ; Issue x + suh FIRST so they sit ahead of W[0..1] in the VMEM FIFO
@@ -298,7 +297,7 @@ times (256 - 64) db 0
 
     R4_S_CMP_LT_U32      48, 17
     R4_S_CBRANCH_SCC0    .skip_rot
-    ; Wait ONLY for x + suh; keep both cold weight tile loads in flight!
+    ; Wait only for x + suh; keep both cold weight tile loads in flight
     R4_S_WAIT_LOADCNT    2
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
@@ -370,7 +369,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC0    .kt_loop
 
-    ; Peeled final pair of superblock (drains LOADCNT & KMCNT to 0)
+    ; Tail pair (LOADCNT & KMCNT -> 0)
     R4_DS_LOAD_B32       44, 0, 0
     R4_DS_LOAD_B32       45, 0, 16
     R4_S_WAIT_LOADCNT    1
@@ -472,7 +471,7 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 33, R_VSRC(33), 27
     R4_V_CNDMASK_B32_E32 34, R_VSRC(34), 20
 
-    ; 32-lane deterministic lowest-index argmax reduction
+    ; 32-lane tie-break reduction (see k_stq_head_pick_toph.asm)
     VFY_ARGMAX_DPP       0x00B1
     VFY_ARGMAX_DPP       0x004E
     VFY_ARGMAX_DPP       0x0164
