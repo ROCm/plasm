@@ -322,6 +322,38 @@ class Build(unittest.TestCase):
         source["CC"] = "gcc-14"
         self.assertEqual(matrix.build_environment(source), {"CC": "gcc-14"})
 
+    def test_indexer_tools(self):
+        # Capture the matrix commands up to the CPU suite, then expand the real blob recipes.
+        def capture(command, **kwargs):
+            if command[-1] == "test":
+                raise StopIteration
+
+        with patch.object(subprocess, "run", side_effect=capture) as run, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(StopIteration):
+                matrix.build(self.folder, "dsv41", {}, "/rocm", "/next", self.folder)
+        commands = [call.args[0] for call in run.call_args_list]
+        opts = next(cmd for cmd in commands if cmd[-1] == "blobs")
+        self.assertIn("H32_MC=/next/llvm-mc", opts)
+        flags = [arg for arg in opts if "=" in arg]
+        plan = subprocess.check_output(
+            ["make", "-nB", "-f", "MqaIndexer.mk", "mqa-indexer", "indexer-topk", *flags],
+            cwd=ROOT / matrix.DSV.parent,
+            text=True,
+        )
+        self.assertRegex(plan, r"/next/llvm-mc .*kernels/k_dsv41_mqa_indexer\.s")
+        self.assertIn("mqa_indexer.asm --objdump /next/llvm-objdump", plan)
+        self.assertIn("/rocm/clang++ ", plan)
+        self.assertRegex(plan, r"/rocm/llvm-mc .*mqa/k_dsv41_indexer_topk\.s")
+        self.assertIn("--count 9 --objdump /rocm/llvm-objdump", plan)
+        self.assertEqual(plan.count("--verify"), 2)
+        decoded = [cmd for cmd in commands if "toolchain/verify/amdgpu.py" in cmd]
+        self.assertCountEqual(
+            [Path(cmd[-1]).name for cmd in decoded],
+            ["k_dsv41_seg_copy.bin", "k_dsv41_mqa_indexer.bin", "k_dsv41_indexer_topk.bin"],
+        )
+        for cmd in decoded:
+            self.assertIn("/next/llvm-objdump", cmd)
+
     def test_translation_results(self):
         lists = self.folder / "translate/lists"
         lists.mkdir(parents=True)

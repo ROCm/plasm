@@ -195,21 +195,26 @@ def build(folder, group, env, llvm, newer, model):
             run("python3", "-I", "toolchain/verify/x86_stack.py", str(obj / "main.o"), str(obj / "test_unit.o"))
     elif group == "dsv41":
         # One full host suite, using the actual tokenizer and the committed offload assembly.
-        opts = ("-C", str(DSV), f"LLVM_BIN={llvm}", f"H32_MC={newer}/llvm-mc")
+        opts = ("-C", str(DSV), f"LLVM_BIN={llvm}", f"H32_MC={newer}/llvm-mc", f"MQA_LLVM_BIN={newer}")
         make(*opts, "lut", f"MODEL={model}")
         make(*opts, "blobs", jobs=jobs)
-        run(
-            "python3",
-            "-I",
-            "toolchain/verify/amdgpu.py",
-            "--arch",
-            "gfx1250",
-            "--objdump",
-            f"{newer}/llvm-objdump",
-            "--skip-desc",
-            "256",
-            str(DSV / "offload/k_dsv41_seg_copy.bin"),
-        )
+        for blob in (
+            DSV / "offload/k_dsv41_seg_copy.bin",
+            DSV.parent / "build/k_dsv41_mqa_indexer.bin",
+            DSV.parent / "build/k_dsv41_indexer_topk.bin",
+        ):
+            run(
+                "python3",
+                "-I",
+                "toolchain/verify/amdgpu.py",
+                "--arch",
+                "gfx1250",
+                "--objdump",
+                f"{newer}/llvm-objdump",
+                "--skip-desc",
+                "256",
+                str(blob),
+            )
         command = ["make", "-j1", *opts, "test"]
         print("+", *command, flush=True)
         result = subprocess.run(

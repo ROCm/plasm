@@ -53,7 +53,8 @@ LLVM 22.1.2 does not decode the WMMA scale prefix in the gfx1250 smoke
 test. LLVM 23.1.8 rejects some gfx1201 QSA and prefill assembly operands.
 A third job runs `make test-cpu`, including the Linux and firmware device
 models. It also runs the DSV4.1 host suite on the CPU, using the
-hash-checked tokenizer and LLVM 23.1.8 assembler for H32. It uses the matching tools in the digest-pinned ROCm 7.2 image
+hash-checked tokenizer and LLVM 23.1.8 assembler for H32 and the MQA
+scorer. It uses the matching tools in the digest-pinned ROCm 7.2 image
 for Ubuntu 24.04 and builds NASM 3.01 from pinned source. The NASM check
 covers the generated archive bytes. A repack of the same commit will stop
 the job until the replacement archive is verified and the digest reviewed.
@@ -105,14 +106,17 @@ assembly, with a default of two.
 
 `make verify-dsv41-host` runs just that group. It checks the generated
 Engram table digest, builds the blobs, decodes the assembled segment
-copy and invokes the complete local `host test` target. The CPU tests
+copy, MQA scorer and indexer top-k, and runs `make test` in the host
+directory. The CPU tests
 use a fake device and host references. The matrix also links the real
 device server. It checks missing model inputs with parallel enqueue off
 and the earlier refusal of nonzero parallel enqueue. Each invocation
 ends in argument validation. These checks do not qualify the binaries
-on gfx1250. The H32 kernel needs an assembler supporting
-`instprefsize`. The other GPU compilation steps in this existing
-suite use the matched ROCm compiler, assembler and linker. Regenerating
+on gfx1250. H32 and the MQA scorer need an assembler supporting
+`instprefsize`. The scorer also needs a decoder for scaled WMMA.
+The top-k kernel uses the ROCm compiler and assembler together. Its
+barrier test checks nine workgroup barriers and nine missing-wait
+mutations. Regenerating
 the offload assembly from its reference is a separate maintainer step.
 
 `make verify` also includes Ergo serving kernel checks, ALU hazards,

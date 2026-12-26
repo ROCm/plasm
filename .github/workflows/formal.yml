@@ -130,7 +130,7 @@ jobs:
           persist-credentials: false
       - name: Run CPU tests including both device models
         run: make test-cpu
-      - name: Get the H32 assembler and copy decoder
+      - name: Get the H32 and MQA assembler and gfx1250 decoder
         env:
           RELEASE: ${{ github.server_url }}/llvm/llvm-project/releases/download/llvmorg-23.1.8
         run: |
