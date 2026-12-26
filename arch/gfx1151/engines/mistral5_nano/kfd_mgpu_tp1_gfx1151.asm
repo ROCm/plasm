@@ -40,8 +40,10 @@ extern kfd_fini
 global kfd_mgpu_init
 global kfd_mgpu_count
 global kfd_mgpu_p2p
+global kfd_mgpu_vram_bytes
 global kfd_mgpu_alloc_vram
 global kfd_mgpu_alloc_vram_p2p
+global kfd_mgpu_alloc_gtt
 global kfd_mgpu_alloc_shared
 global kfd_mgpu_alloc_shared_wb
 global kfd_mgpu_upload
@@ -114,6 +116,13 @@ kfd_mgpu_alloc_vram_p2p:
     ret
 
 ; ----------------------------------------------------------------------------
+; kfd_mgpu_vram_bytes(edi = gpu) -> rax = 0 (unified APU: no discrete VRAM cap)
+; ----------------------------------------------------------------------------
+kfd_mgpu_vram_bytes:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_mgpu_alloc_vram(edi = gpu, rsi = bytes) -> rax = va (0 on fail)
 ; Uses KFD_ALLOC_VRAM_PUBLIC so APU memory is CPU+GPU mapped at identical VA.
 ; ----------------------------------------------------------------------------
@@ -126,6 +135,23 @@ kfd_mgpu_alloc_vram:
     jz .fail
     mov rdi, rsi
     mov rsi, KFD_ALLOC_VRAM_PUBLIC
+    jmp kfd_alloc
+.fail:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_mgpu_alloc_gtt(edi = gpu, rsi = bytes) -> rax = va (0 on fail)
+; ----------------------------------------------------------------------------
+kfd_mgpu_alloc_gtt:
+    cmp dword [tp1_inited], 0
+    je .fail
+    test edi, edi
+    jnz .fail
+    test rsi, rsi
+    jz .fail
+    mov rdi, rsi
+    mov rsi, (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC)
     jmp kfd_alloc
 .fail:
     xor eax, eax

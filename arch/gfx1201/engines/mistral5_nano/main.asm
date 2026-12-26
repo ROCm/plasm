@@ -23,6 +23,7 @@ default rel
 %include "m5_consts.inc"
 
 extern kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_fini, kfd_mgpu_p2p
+extern kfd_mgpu_vram_bytes
 extern kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_shared
 extern kfd_mgpu_upload, kfd_mgpu_download, kfd_mgpu_load_code
 extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_nobar, kfd_mgpu_enqueue_sys
@@ -67,15 +68,9 @@ extern g_m5_layers, g_m5_globals, g_m5_tp, g_m5_layer_flags
 ; TP=1 uses H=64 (8,192 rows total), configured at init in g_hs_top_h / g_hs_top_h_log2.
 %define M5_HS_CHUNK_BYTES   104448                      ; 24 groups * 4352 B/group
 
-; Per-layer DSA KV + Indexer cache offsets
+; Per-layer DSA KV + Indexer cache offsets are computed dynamically at init
+; from g_max_seq (supports up to M5_MAX_SEQ_LIMIT = 1,064,960 = 1M + 16K).
 %define KV_OFF_K_FP8        0
-%define KV_OFF_K_SC         (KV_OFF_K_FP8  + M5_KV_K_FP8_SZ)
-%define KV_OFF_V_FP8        (KV_OFF_K_SC   + M5_KV_K_SC_SZ)
-%define KV_OFF_V_SC         (KV_OFF_V_FP8  + M5_KV_V_FP8_SZ)
-%define KV_OFF_KI_FP8       (KV_OFF_V_SC   + M5_KV_V_SC_SZ)
-%define KV_OFF_KI_SC        (KV_OFF_KI_FP8 + M5_KV_KI_FP8_SZ)
-%define KV_LAYER_STRIDE     ((M5_KV_LAYER_BYTES + 4095) & ~4095)
-%define KV_TOTAL_BYTES      (M5_N_DSA_TOTAL * KV_LAYER_STRIDE)
 
 ; Shared coherent GTT layout (8 MiB = 0x800000)
 %define GTT_TOTAL_BYTES     0x800000
@@ -85,9 +80,8 @@ extern g_m5_layers, g_m5_globals, g_m5_tp, g_m5_layer_flags
 %define GTT_DRAFT_TOKS      0x501E00            ; 64 B (u32[4] GPU-written draft_toks[cur, d0, d1, d2])
 %define GTT_EMB_STAGE       0x502000            ; 128 KiB (f32[8, 3072] CPU->GPU coherent)
 
-%define MAX_PROMPT_TOKS     M5_MAX_SEQ
+%define MAX_PROMPT_TOKS     M5_MAX_SEQ_LIMIT
 %define MAX_GEN_TOKS        32768
-%define SERVE_MAX_TOTAL     (M5_MAX_SEQ - 8)
 %define M5_EOS_ID           2
 %define M5_MAX_CAND         8192
 
@@ -166,6 +160,7 @@ opt_top_k:      db '--top-k',0
 opt_min_p:      db '--min-p',0
 opt_seed:       db '--seed',0
 opt_pf_chunk:   db '--pf-chunk',0
+opt_max_seq:    db '--max-seq',0
 env_model_pfx:  db 'PLASM_MODEL_DIR=',0
 m_ctx:          db 'C:',0
 m_ready:        db 'READY',10,0
@@ -197,6 +192,7 @@ m_tp:           db ' tp=',0
 m_mtp:          db ' mtp=',0
 m_plen:         db ' prompt_len=',0
 m_maxnew:       db ' max_new=',0
+m_maxseq:       db ' max_seq=',0
 m_nl:           db 10,0
 m_sp:           db ' ',0
 m_load_ms:      db '[m5] load_ms=',0
@@ -309,6 +305,19 @@ g_w2bit_vram:       resq M5_MAX_TP
 g_p2p_inbox:        resq M5_MAX_TP
 g_pf_scratch:       resq M5_MAX_TP
 g_pf_p2p_inbox:     resq M5_MAX_TP
+g_idx_scores_vram:  resq M5_MAX_TP
+g_kv_off_k_sc:      resq 1
+g_kv_off_v_fp8:     resq 1
+g_kv_off_v_sc:      resq 1
+g_kv_off_ki_fp8:    resq 1
+g_kv_off_ki_sc:     resq 1
+g_kv_layer_stride:  resq 1
+g_kv_total_bytes:   resq 1
+g_pf_scratch_bytes: resq 1
+g_idx_scores_bytes: resq 1
+g_max_seq:          resd 1
+g_max_seq_explicit: resd 1
+g_serve_max_total:  resd 1
 g_pf_chunk:         resd 1
 g_call_pf_p2p:      resd 1
 g_call_p2p:         resd 1
@@ -1292,12 +1301,12 @@ get_global_ptr:
     add rax, rdx
     ret
 
-; get_kv_base(edi=rank, esi=dsa_idx) -> rax = g_kv_vram[rank] + dsa_idx * KV_LAYER_STRIDE
+; get_kv_base(edi=rank, esi=dsa_idx) -> rax = g_kv_vram[rank] + dsa_idx * g_kv_layer_stride
 get_kv_base:
     lea rdx, [g_kv_vram]
     mov rax, [rdx + rdi * 8]
     mov ecx, esi
-    imul rcx, rcx, KV_LAYER_STRIDE
+    imul rcx, [g_kv_layer_stride]
     add rax, rcx
     ret
 
@@ -2496,17 +2505,21 @@ enq_dsa_mixer_rank:
     mov qword [r8 + 0x38], 0
     mov qword [r8 + 0x40], 0
 .kv_q_ok:
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x48], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x48], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x50], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x58], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x60], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x68], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x70], rax
     lea eax, [ebp + r10d]
     mov [r8 + 0x78], eax        ; pos = start_pos + r
@@ -2565,11 +2578,14 @@ enq_dsa_mixer_rank:
     mov [r8 + 0x00], rax
     lea rax, [rbx + ACT_IDX_W]
     mov [r8 + 0x08], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x10], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x18], rax
-    lea rax, [rbx + ACT_IDX_SCORES]
+    lea rax, [g_idx_scores_vram]
+    mov rax, [rax + r12 * 8]
     mov [r8 + 0x20], rax
     lea rax, [rbx + ACT_IDX_TOPK]
     mov [r8 + 0x28], rax
@@ -2579,7 +2595,11 @@ enq_dsa_mixer_rank:
     mov dword [r8 + 0x3C], 0    ; mode = 0 (Pass 0)
     lea rax, [rbx + ACT_SPLITK_TMP]
     mov [r8 + 0x40], rax        ; wg_hist[B, 64, 1024] (1 MiB)
-    mov dword [r8 + 0x48], (M5_MAX_SEQ * 4)
+    lea eax, [ebp + r14d]
+    shl eax, 2
+    add eax, 255
+    and eax, ~255
+    mov [r8 + 0x48], eax        ; scores_stride_bytes = align256((start_pos + B) * 4)
     mov dword [r8 + 0x4C], 0
 
     mov edi, r12d
@@ -2598,11 +2618,14 @@ enq_dsa_mixer_rank:
     mov [r8 + 0x00], rax
     lea rax, [rbx + ACT_IDX_W]
     mov [r8 + 0x08], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x10], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x18], rax
-    lea rax, [rbx + ACT_IDX_SCORES]
+    lea rax, [g_idx_scores_vram]
+    mov rax, [rax + r12 * 8]
     mov [r8 + 0x20], rax
     lea rax, [rbx + ACT_IDX_TOPK]
     mov [r8 + 0x28], rax
@@ -2612,7 +2635,11 @@ enq_dsa_mixer_rank:
     mov dword [r8 + 0x3C], 1    ; mode = 1 (Pass 1)
     lea rax, [rbx + ACT_SPLITK_TMP]
     mov [r8 + 0x40], rax        ; wg_hist
-    mov dword [r8 + 0x48], (M5_MAX_SEQ * 4)
+    lea eax, [ebp + r14d]
+    shl eax, 2
+    add eax, 255
+    and eax, ~255
+    mov [r8 + 0x48], eax
     mov dword [r8 + 0x4C], 0
 
     mov ecx, r14d
@@ -2654,13 +2681,15 @@ enq_dsa_mixer_rank:
     lea rax, [rbx + ACT_DSA_Q]
     add rax, rdx
     mov [r8 + 0x00], rax        ; q
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x08], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x08], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x10], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x18], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x20], rax
 
     lea eax, [ebp + r10d + 1]   ; seq_len
@@ -3120,17 +3149,21 @@ enq_me_interleaved_rank:
     mov qword [r8 + 0x30], 0
     mov qword [r8 + 0x38], 0
     mov qword [r8 + 0x40], 0
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x48], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x48], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x50], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x58], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x60], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x68], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x70], rax
     lea eax, [ebp + r10d]
     mov [r8 + 0x78], eax
@@ -3217,13 +3250,15 @@ enq_me_interleaved_rank:
     lea rax, [rbx + ACT_DSA_Q]
     add rax, rdx
     mov [r8 + 0x00], rax
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x08], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x08], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x10], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x18], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x20], rax
     mov qword [r8 + 0x28], 0    ; dense short-ctx (<= 2048)
     lea rax, [rbx + ACT_DSA_O]
@@ -3475,7 +3510,7 @@ enq_lmhead_all_slot:
     mov rdx, rax
     mov r8d, 128
     mov r9d, 256
-    call kfd_mgpu_enqueue_sys
+    call kfd_mgpu_enqueue
 
     ; 3. k_m5_head_pick_toph(PVAL, PIDX, HOTC, HOTR, n_chunks, H = g_hs_top_h)
     call ka_alloc
@@ -3530,7 +3565,7 @@ enq_lmhead_all_slot:
     mov rdx, rax
     mov r8d, 256
     mov r9d, 64
-    call kfd_mgpu_enqueue_sys
+    call kfd_mgpu_enqueue
 
     ; 5. k_m5_lmhead_reduce_tp(H_red = g_hs_top_h * 4) -> coherent GTT_ARGMAX_OUT + slot*128 + rank*64
     call ka_alloc
@@ -4587,17 +4622,21 @@ run_mtp_prefill_history:
     mov qword [r8 + 0x30], 0
     mov qword [r8 + 0x38], 0
     mov qword [r8 + 0x40], 0
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x48], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x48], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x50], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x58], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x60], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x68], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x70], rax
     mov eax, [g_mtp_pos]
     add eax, r10d
@@ -5606,17 +5645,21 @@ enq_pf_dsa_mixer_rank:
     mov qword [r8 + 0x38], 0
     mov qword [r8 + 0x40], 0
 .pf_dsa_m0_qok:
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x48], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x48], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x50], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x58], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x60], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x68], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x70], rax
     mov [r8 + 0x78], ebp        ; pos_start
     mov dword [r8 + 0x7C], 0    ; mode = 0
@@ -5630,7 +5673,7 @@ enq_pf_dsa_mixer_rank:
     mov r9d, 64
     call kfd_mgpu_enqueue
 
-    ; 3. If need_idx: idx_wq_b + idx_weights_proj + Mode 1 (Lightning Indexer Top-2048)
+    ; 3. If need_idx: idx_wq_b + idx_weights_proj + Mode 1 tiled in M5_PF_IDX_TILE (64) strips
     cmp qword [rsp], 0
     je .pf_dsa_m2
 
@@ -5655,39 +5698,143 @@ enq_pf_dsa_mixer_rank:
     or r11d, (2 << 16)          ; nobar
     call enq_pf_bf16_gemm
 
+    ; Tiled Mode 3 (BF16 WMMA Indexer Score) + Mode 1 (B128 Radix Top-2048) in 64-tok strips:
+    ; caps PF_IDX_SCORES at 64 * seq_len * 4B (<= 260 MiB at 1M) and gives 32x K-reuse + WMMA!
+    push r13
+    xor r13d, r13d              ; t0 = 0
+.pf_dsa_m1_lp:
+    cmp r13d, r14d
+    jae .pf_dsa_m1_done
+    mov ecx, r14d
+    sub ecx, r13d
+    cmp ecx, M5_PF_IDX_TILE
+    jbe .pf_dsa_m1_tok
+    mov ecx, M5_PF_IDX_TILE
+.pf_dsa_m1_tok:
+    lea eax, [ebp + r13d]
+    add eax, ecx                ; max causal_len in this tile
+    cmp eax, M5_DSA_TOPK
+    jbe .pf_dsa_m1_next
+
+    push rcx                    ; [rsp]=tile_m, [rsp+8]=saved r13, [rsp+16]=need_idx, [rsp+24]=kv_base
+
+    ; --- Step 3A: Mode 3 Tiled BF16 WMMA Indexer Scoring -> PF_IDX_SCORES ---
     call ka_alloc
     mov r8, rax
-    mov r9, [rsp + 8]           ; kv_base
-    lea rax, [rbx + PF_IDX_Q]
-    mov [r8 + 0x00], rax
-    lea rax, [rbx + PF_IDX_W]
-    mov [r8 + 0x08], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rcx, [rsp]              ; tile_m (1..64)
+    mov r9, [rsp + 24]          ; kv_base
+
+    mov rax, r13
+    shl rax, 11                 ; t0 * (M5_IDX_Q_DIM * 4)
+    lea rdx, [rbx + PF_IDX_Q]
+    add rdx, rax
+    mov [r8 + 0x00], rdx
+    mov rax, r13
+    shl rax, 4                  ; t0 * (M5_IDX_HEADS * 4)
+    lea rdx, [rbx + PF_IDX_W]
+    add rdx, rax
+    mov [r8 + 0x08], rdx
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x10], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x18], rax
     lea rax, [rbx + PF_IDX_SCORES]
     mov [r8 + 0x20], rax
-    lea rax, [rbx + PF_IDX_TOPK]
-    mov [r8 + 0x28], rax
-    mov dword [r8 + 0x30], M5_DSA_TOPK
-    ; scores_stride_bytes = ((pos_start + M) * 4 + 255) & ~255
-    lea eax, [ebp + r14d]
+    mov qword [r8 + 0x28], 0
+    mov [r8 + 0x30], ecx        ; tile_m
+    lea eax, [ebp + r13d]       ; pos_tile
+    mov [r8 + 0x78], eax
+    add eax, ecx                ; eax = max_causal = pos_tile + tile_m
+    mov r10d, eax               ; save max_causal in r10d
     shl eax, 2
     add eax, 255
     and eax, ~255
-    mov [r8 + 0x34], eax
-    mov [r8 + 0x78], ebp        ; pos_start
-    mov dword [r8 + 0x7C], 5    ; mode=1 | bit2 (skip dense emit when causal_len <= topk)
+    mov [r8 + 0x34], eax        ; scores_stride_bytes
+    ; n_mt = (tile_m > 32) ? 2 : 1; p_chunk_size = (max_causal > 131072) ? 1024 : 512
+    mov edx, 1
+    mov eax, 2
+    cmp ecx, 32
+    cmova edx, eax
+    mov [r8 + 0x38], edx        ; n_mt (1 or 2)
+    mov eax, 512
+    mov r11d, 1024
+    cmp r10d, 131072
+    cmova eax, r11d
+    mov [r8 + 0x3C], eax        ; p_chunk_size (512 or 1024)
+    mov dword [r8 + 0x7C], 3    ; mode = 3 (WMMA Indexer Scoring)
 
-    mov ecx, r14d
-    shl ecx, 8                  ; M * 256
+    ; n_p_chunks = (max_causal + p_chunk_size - 1) / p_chunk_size
+    lea ecx, [r10d + eax - 1]
+    cmp eax, 1024
+    je .pf_m3_sh10
+    shr ecx, 9
+    jmp .pf_m3_grid
+.pf_m3_sh10:
+    shr ecx, 10
+.pf_m3_grid:
+    imul ecx, edx               ; n_p_chunks * n_mt
+    shl ecx, 8                  ; * 256 threads
+    mov edi, r12d
+    lea rsi, [k_pf_dsa_flash]
+    mov rdx, r8
+    mov r8d, 256
+    mov r9d, 9216
+    call kfd_mgpu_enqueue
+
+    ; --- Step 3B: Mode 1 (flags = 1 | 4 | 8 = 13: B128 Radix Top-2048 over PF_IDX_SCORES) ---
+    call ka_alloc
+    mov r8, rax
+    mov rcx, [rsp]              ; tile_m
+    mov r9, [rsp + 24]          ; kv_base
+
+    mov rax, r13
+    shl rax, 11                 ; t0 * (M5_IDX_Q_DIM * 4)
+    lea rdx, [rbx + PF_IDX_Q]
+    add rdx, rax
+    mov [r8 + 0x00], rdx
+    mov rax, r13
+    shl rax, 4                  ; t0 * (M5_IDX_HEADS * 4)
+    lea rdx, [rbx + PF_IDX_W]
+    add rdx, rax
+    mov [r8 + 0x08], rdx
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
+    mov [r8 + 0x10], rax
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
+    mov [r8 + 0x18], rax
+    lea rax, [rbx + PF_IDX_SCORES]
+    mov [r8 + 0x20], rax
+    mov rax, r13
+    shl rax, 13                 ; t0 * (M5_DSA_TOPK * 4)
+    lea rdx, [rbx + PF_IDX_TOPK]
+    add rdx, rax
+    mov [r8 + 0x28], rdx
+    mov dword [r8 + 0x30], M5_DSA_TOPK
+    lea eax, [ebp + r13d]       ; pos_tile
+    mov [r8 + 0x78], eax
+    add eax, ecx                ; pos_tile + tile_m
+    shl eax, 2
+    add eax, 255
+    and eax, ~255
+    mov [r8 + 0x34], eax        ; scores_stride_bytes
+    mov dword [r8 + 0x7C], 13   ; mode=1 | bit2(skip dense) | bit3(skip Pass1 FP8 score)
+
+    shl ecx, 8                  ; tile_m * 256
     mov edi, r12d
     lea rsi, [k_pf_dsa_flash]
     mov rdx, r8
     mov r8d, 256
     mov r9d, 6400
     call kfd_mgpu_enqueue
+    pop rcx
+.pf_dsa_m1_next:
+    add r13d, M5_PF_IDX_TILE
+    jmp .pf_dsa_m1_lp
+.pf_dsa_m1_done:
+    pop r13
 
 .pf_dsa_m2:
     ; 4. k_m5_pf_dsa_flash Mode 2 (Flash-MQA: mode_flags=6 2-tok packed TP2 dense, else mode_flags=2)
@@ -5696,13 +5843,15 @@ enq_pf_dsa_mixer_rank:
     mov r9, [rsp + 8]           ; kv_base
     lea rax, [rbx + PF_DSA_Q]
     mov [r8 + 0x00], rax
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x08], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x08], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x10], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x18], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x20], rax
     xor rax, rax
     cmp qword [rsp], 0
@@ -5919,17 +6068,21 @@ enq_pf_mtp_history:
     mov qword [r8 + 0x30], 0
     mov qword [r8 + 0x38], 0
     mov qword [r8 + 0x40], 0
-    lea rax, [r9 + KV_OFF_K_FP8]
-    mov [r8 + 0x48], rax
-    lea rax, [r9 + KV_OFF_K_SC]
+    mov [r8 + 0x48], r9
+    mov rax, r9
+    add rax, [g_kv_off_k_sc]
     mov [r8 + 0x50], rax
-    lea rax, [r9 + KV_OFF_V_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_v_fp8]
     mov [r8 + 0x58], rax
-    lea rax, [r9 + KV_OFF_V_SC]
+    mov rax, r9
+    add rax, [g_kv_off_v_sc]
     mov [r8 + 0x60], rax
-    lea rax, [r9 + KV_OFF_KI_FP8]
+    mov rax, r9
+    add rax, [g_kv_off_ki_fp8]
     mov [r8 + 0x68], rax
-    lea rax, [r9 + KV_OFF_KI_SC]
+    mov rax, r9
+    add rax, [g_kv_off_ki_sc]
     mov [r8 + 0x70], rax
     mov eax, [g_mtp_pos]
     mov [r8 + 0x78], eax
@@ -6636,6 +6789,8 @@ _start:
     mov qword [g_samp_seed], 42
     mov dword [g_samp_active], 0
     mov dword [g_pf_chunk], M5_PF_MAX_M
+    mov dword [g_max_seq], M5_MAX_SEQ
+    mov dword [g_max_seq_explicit], 0
 %ifdef SERVE_STDIN
     mov dword [g_serve], 1
 %else
@@ -6885,7 +7040,7 @@ _start:
     lea rsi, [opt_pf_chunk]
     call str_eq
     test eax, eax
-    jz .arg_next
+    jz .chk_maxseq
     inc r14
     cmp r14, r12
     jae .args_done
@@ -6900,6 +7055,35 @@ _start:
     mov eax, M5_PF_MAX_M
 .pfc_hi_ok:
     mov [g_pf_chunk], eax
+    jmp .arg_next
+
+.chk_maxseq:
+    mov rdi, rbx
+    lea rsi, [opt_max_seq]
+    call str_eq
+    test eax, eax
+    jz .arg_next
+    inc r14
+    cmp r14, r12
+    jae .args_done
+    mov rdi, [r13 + r14 * 8]
+    call parse_i64
+    cmp rax, 4096
+    jge .ms_lo_ok
+    mov rax, 4096
+.ms_lo_ok:
+    cmp rax, M5_MAX_SEQ_LIMIT
+    jle .ms_hi_ok
+    mov rax, M5_MAX_SEQ_LIMIT
+.ms_hi_ok:
+    add eax, 255
+    and eax, ~255
+    cmp eax, M5_MAX_SEQ_LIMIT
+    jbe .ms_store
+    mov eax, M5_MAX_SEQ_LIMIT
+.ms_store:
+    mov [g_max_seq], eax
+    mov dword [g_max_seq_explicit], 1
 
 .arg_next:
     inc r14
@@ -6995,7 +7179,7 @@ _start:
     rep movsd
     mov dword [g_prompt_len], DEF_PROMPT_LEN
 .cli_val_bounds:
-    ; Enforce CLI bounds: 0 <= max_new <= MAX_GEN_TOKS and prompt_len + max_new <= M5_MAX_SEQ
+    ; Enforce CLI bounds: 0 <= max_new <= MAX_GEN_TOKS and prompt_len + max_new <= M5_MAX_SEQ_LIMIT
     mov eax, [g_max_new]
     test eax, eax
     js .cli_bad_bounds
@@ -7004,16 +7188,75 @@ _start:
     mov edx, [g_prompt_len]
     test edx, edx
     jz .cli_bad_bounds
-    cmp edx, M5_MAX_SEQ
+    cmp edx, M5_MAX_SEQ_LIMIT
     ja .cli_bad_bounds
     mov ecx, edx
     add rcx, rax
-    cmp rcx, M5_MAX_SEQ
+    cmp rcx, M5_MAX_SEQ_LIMIT
+    ja .cli_bad_bounds
+    mov eax, [g_max_seq]
+    cmp rcx, rax
     jbe .ids_ok
+    ; Auto-expand g_max_seq if user didn't explicitly cap --max-seq
+    cmp dword [g_max_seq_explicit], 0
+    jne .cli_bad_bounds
+    lea rax, [rcx + 255]
+    and rax, ~255
+    cmp rax, M5_MAX_SEQ_LIMIT
+    jbe .auto_ms_ok
+    mov eax, M5_MAX_SEQ_LIMIT
+.auto_ms_ok:
+    mov [g_max_seq], eax
+    jmp .ids_ok
 .cli_bad_bounds:
     mov edi, 0xE0000027
     jmp fatal
 .ids_ok:
+    ; Compute dynamic KV cache layout and scratch sizes from g_max_seq
+    mov eax, [g_max_seq]
+    lea edx, [eax - 8]
+    mov [g_serve_max_total], edx
+    mov rcx, rax                ; rcx = S (u64)
+    mov r8, rcx
+    shl r8, 8                   ; k_fp8_sz = S * 256
+    mov r9, rcx
+    shl r9, 2                   ; sc_sz = S * 4
+    mov [g_kv_off_k_sc], r8
+    add r8, r9
+    mov [g_kv_off_v_fp8], r8
+    mov r10, rcx
+    shl r10, 8                  ; v_fp8_sz = S * 256
+    add r8, r10
+    mov [g_kv_off_v_sc], r8
+    add r8, r9
+    mov [g_kv_off_ki_fp8], r8
+    mov r10, rcx
+    shl r10, 7                  ; ki_fp8_sz = S * 128
+    add r8, r10
+    mov [g_kv_off_ki_sc], r8
+    add r8, r9
+    add r8, 4095
+    and r8, ~4095               ; layer_stride (4 KiB aligned)
+    mov [g_kv_layer_stride], r8
+    imul r8, r8, M5_N_DSA_TOTAL
+    mov [g_kv_total_bytes], r8
+
+    ; Decode indexer scores buffer: 4 * S * 4 bytes (4 KiB aligned)
+    mov r8, rcx
+    shl r8, 4
+    add r8, 4095
+    and r8, ~4095
+    mov [g_idx_scores_bytes], r8
+
+    ; Prefill scratch size: max(PF_SCRATCH_END_A, PF_IDX_SCORES + M5_PF_IDX_TILE * S * 4), 1 MiB aligned
+    imul r8, rcx, (M5_PF_IDX_TILE * 4)
+    add r8, PF_IDX_SCORES
+    mov r9, PF_SCRATCH_END_A
+    cmp r8, r9
+    cmovb r8, r9
+    add r8, 0xFFFFF
+    and r8, ~0xFFFFF
+    mov [g_pf_scratch_bytes], r8
 
     ; Initialize multi-GPU KFD driver
     mov edi, [g_opt_tp]
@@ -7089,10 +7332,14 @@ _start:
     call kfd_print_str
     mov edi, [g_max_new]
     call print_u64
+    lea rdi, [m_maxseq]
+    call kfd_print_str
+    mov edi, [g_max_seq]
+    call print_u64
     lea rdi, [m_nl]
     call kfd_print_str
 
-    ; Upload all 19 compiled gfx1201 kernels to executable VRAM on all GPUs
+    ; Upload all compiled GPU kernels to executable VRAM on all GPUs
     lea rdi, [k_code_start]
     mov rsi, K_CODE_SZ
     call kfd_mgpu_load_code
@@ -7101,26 +7348,6 @@ _start:
     mov edi, 0xE0000023
     jmp fatal
 .code_ok:
-
-    ; Load 6-shard safetensors weights to VRAM
-    call get_ns
-    mov [g_t0_ns], rax
-    mov rdi, [g_model_dir]
-    mov esi, [g_tp]
-    call m5_load_model
-    call get_ns
-    sub rax, [g_t0_ns]
-    mov [g_t_load_ns], rax
-    lea rdi, [m_load_ms]
-    call kfd_print_str
-    mov rax, [g_t_load_ns]
-    xor edx, edx
-    mov rcx, 1000000
-    div rcx
-    mov rdi, rax
-    call print_u64
-    lea rdi, [m_nl]
-    call kfd_print_str
 
     ; Allocate coherent GTT (8 MiB) & zero ar_status (4 KiB)
     mov rdi, GTT_TOTAL_BYTES
@@ -7137,8 +7364,9 @@ _start:
     mov ecx, (4096 / 4)
     rep stosd
 
-    ; Allocate per-rank activation, KV cache, GDP live & snap VRAM; zero GDP live
-    ; Use anonymous mmap of 32 MiB zeros to zero GDP live cleanly
+    ; Allocate ALL runtime/KV/scratch/head_screen/P2P buffers in VRAM BEFORE
+    ; loading model weights so single-GPU GTT overflow (e.g., 1x R9700 32 GiB)
+    ; keeps 100% of KV cache, scratch, head_screen, and non-expert weights in VRAM.
     xor edi, edi
     mov rsi, (32 << 20)
     mov edx, (PROT_READ | PROT_WRITE)
@@ -7165,7 +7393,15 @@ _start:
     mov [rdx + rbx * 8], rax
 
     mov edi, ebx
-    mov rsi, KV_TOTAL_BYTES
+    mov rsi, [g_idx_scores_bytes]
+    call kfd_mgpu_alloc_vram
+    test rax, rax
+    jz .aerr
+    lea rdx, [g_idx_scores_vram]
+    mov [rdx + rbx * 8], rax
+
+    mov edi, ebx
+    mov rsi, [g_kv_total_bytes]
     call kfd_mgpu_alloc_vram
     test rax, rax
     jz .aerr
@@ -7173,7 +7409,7 @@ _start:
     mov [rdx + rbx * 8], rax
 
     mov edi, ebx
-    mov rsi, PF_SCRATCH_BYTES
+    mov rsi, [g_pf_scratch_bytes]
     call kfd_mgpu_alloc_vram
     test rax, rax
     jz .aerr
@@ -7205,44 +7441,20 @@ _start:
     lea rdx, [g_gdp_snap]
     mov [rdx + rbx * 8], rax
 
-    ; Allocate & build 2-bit Lloyd-Max head_screen shadow (~102 MiB TP2 / 204 MiB TP1)
-    mov edi, ebx
-    call get_global_ptr
-    mov r14, rax
-    mov eax, [r14 + M5GlobalGPU.vocab_loc]
+    ; Pre-allocate 2-bit Lloyd-Max head_screen shadow (~102 MiB TP2 / 204 MiB TP1)
+    mov eax, M5_VOCAB
+    cmp dword [g_tp], 1
+    je .hs_v_ok
+    shr eax, 1
+.hs_v_ok:
     shr eax, 7                  ; n_chunks = vocab_loc / 128
-    push rax
     imul rsi, rax, M5_HS_CHUNK_BYTES
     mov edi, ebx
     call kfd_mgpu_alloc_vram
-    pop r10                     ; n_chunks
     test rax, rax
     jz .aerr
     lea rdx, [g_w2bit_vram]
     mov [rdx + rbx * 8], rax
-
-    ; Enqueue k_m5_build_head_screen on rank ebx
-    push rax
-    push r10
-    call ka_alloc
-    pop r10
-    pop r9                      ; W_2bit
-    mov [rax + 0x00], r9
-    mov rdx, [r14 + M5GlobalGPU.output_i8]
-    mov [rax + 0x08], rdx
-    mov rdx, [r14 + M5GlobalGPU.output_scales]
-    mov [rax + 0x10], rdx
-    mov edx, [r14 + M5GlobalGPU.vocab_loc]
-    mov [rax + 0x18], edx
-    mov [rax + 0x1C], r10d
-    mov ecx, r10d
-    shl ecx, 8                  ; grid_x = n_chunks * 256
-    mov edi, ebx
-    lea rsi, [k_build_hs]
-    mov rdx, rax
-    mov r8d, 256
-    xor r9d, r9d
-    call kfd_mgpu_enqueue_sys
 
     inc ebx
     jmp .alloc_rk
@@ -7253,7 +7465,6 @@ _start:
     mov edi, 0xE0000026
     jmp fatal
 .alloc_done:
-    call sync_and_reset_ka
 
     ; Fill first 256 KiB of r13 with Lamport sentinel (0x80000000 for FP32, 0x80008000 for FP16)
     mov rdi, r13
@@ -7377,6 +7588,97 @@ _start:
     mov eax, SYS_munmap
     syscall
 
+    ; Compute per-rank VRAM weight budget (0 on unified APU = unlimited; on discrete GPU
+    ; reserves runtime VRAM + 768 MiB driver/headroom so overflow MoE layers use GTT cleanly)
+    xor edi, edi
+    call kfd_mgpu_vram_bytes
+    xor rdx, rdx                ; default budget = 0 (unlimited)
+    test rax, rax
+    jz .have_bgt
+    mov rcx, K_CODE_SZ
+    add rcx, ACT_ARENA_BYTES
+    add rcx, [g_idx_scores_bytes]
+    add rcx, [g_kv_total_bytes]
+    add rcx, [g_pf_scratch_bytes]
+    mov r8d, [g_gdp_live_stride]
+    add r8d, [g_gdp_snap_stride]
+    imul r8, r8, M5_N_GDP_LAYERS
+    add rcx, r8
+    mov r8d, M5_VOCAB
+    cmp dword [g_tp], 1
+    je .bgt_hs_ok
+    shr r8d, 1
+.bgt_hs_ok:
+    shr r8d, 7
+    imul r8, r8, M5_HS_CHUNK_BYTES
+    add rcx, r8
+    add rcx, (262144 + PF_P2P_INBOX_BYTES + (768 << 20))
+    mov rdx, (4864 << 20)       ; floor: keep trunk in VRAM, spill MoE to GTT
+    cmp rax, rcx
+    jbe .have_bgt
+    sub rax, rcx
+    cmp rax, rdx
+    cmova rdx, rax
+.have_bgt:
+    push rdx                    ; save weight_vram_budget
+
+    ; Load 6-shard safetensors weights to VRAM (with automatic GTT overflow on 1x 32 GiB GPU)
+    call get_ns
+    mov [g_t0_ns], rax
+    mov rdi, [g_model_dir]
+    mov esi, [g_tp]
+    pop rdx
+    call m5_load_model
+    call get_ns
+    sub rax, [g_t0_ns]
+    mov [g_t_load_ns], rax
+    lea rdi, [m_load_ms]
+    call kfd_print_str
+    mov rax, [g_t_load_ns]
+    xor edx, edx
+    mov rcx, 1000000
+    div rcx
+    mov rdi, rax
+    call print_u64
+    lea rdi, [m_nl]
+    call kfd_print_str
+
+    ; Build 2-bit Lloyd-Max head_screen shadow from loaded output_i8/output_scales
+    xor ebx, ebx
+.hs_build_rk:
+    cmp ebx, [g_tp]
+    jae .hs_build_done
+    mov edi, ebx
+    call get_global_ptr
+    mov r14, rax
+    mov eax, [r14 + M5GlobalGPU.vocab_loc]
+    shr eax, 7                  ; n_chunks = vocab_loc / 128
+    push rax
+    call ka_alloc
+    pop r10                     ; n_chunks
+    lea rdx, [g_w2bit_vram]
+    mov r9, [rdx + rbx * 8]
+    mov [rax + 0x00], r9
+    mov rdx, [r14 + M5GlobalGPU.output_i8]
+    mov [rax + 0x08], rdx
+    mov rdx, [r14 + M5GlobalGPU.output_scales]
+    mov [rax + 0x10], rdx
+    mov edx, [r14 + M5GlobalGPU.vocab_loc]
+    mov [rax + 0x18], edx
+    mov [rax + 0x1C], r10d
+    mov ecx, r10d
+    shl ecx, 8                  ; grid_x = n_chunks * 256
+    mov edi, ebx
+    lea rsi, [k_build_hs]
+    mov rdx, rax
+    mov r8d, 256
+    xor r9d, r9d
+    call kfd_mgpu_enqueue_sys
+    inc ebx
+    jmp .hs_build_rk
+.hs_build_done:
+    call sync_and_reset_ka
+
     ; ========================================================================
     ; PERSISTENT SERVE MODE (--serve / -DSERVE_STDIN):
     ;   Prints "C:<hex16>\n" once, then loops: "READY\n" -> read binary req ->
@@ -7389,7 +7691,7 @@ _start:
 
     lea rdi, [m_ctx]
     call kfd_print_str
-    mov edi, SERVE_MAX_TOTAL
+    mov edi, [g_serve_max_total]
     call kfd_print_hex64
     lea rdi, [m_nl]
     call kfd_print_str
@@ -7504,9 +7806,9 @@ _start:
     jz .srv_bad_req
     test eax, eax
     jz .srv_bad_req
-    cmp r13d, SERVE_MAX_TOTAL
+    cmp r13d, [g_serve_max_total]
     jae .srv_bad_req
-    mov ecx, SERVE_MAX_TOTAL
+    mov ecx, [g_serve_max_total]
     sub ecx, r13d
     cmp eax, ecx
     ja .srv_bad_req

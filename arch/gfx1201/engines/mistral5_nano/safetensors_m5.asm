@@ -9,7 +9,7 @@
 ; sharded weights into GPU VRAM via kfd_mgpu_alloc_vram / kfd_mgpu_upload.
 ;
 ; Exports:
-;   m5_load_model(rdi=model_dir, esi=tp) -> 0 on success (fatals on error)
+;   m5_load_model(rdi=model_dir, esi=tp, rdx=weight_vram_budget) -> 0 on success
 ;   m5_embed_token(edi=token_id, rsi=f32_out[3072])
 ;   g_m5_layers[M5_MAX_TP][M5_N_TOTAL_LAYERS]   (M5LayerGPU structs)
 ;   g_m5_globals[M5_MAX_TP]                     (M5GlobalGPU structs)
@@ -23,6 +23,7 @@ default rel
 %include "m5_consts.inc"
 
 extern kfd_mgpu_alloc_vram
+extern kfd_mgpu_alloc_gtt
 extern kfd_mgpu_alloc_shared_wb
 extern kfd_mgpu_upload
 extern kfd_mgpu_enqueue_sys
@@ -338,6 +339,8 @@ m_lb_p:     db '[m5] load_bd_ms: parse=',0
 m_lb_t:     db ' trunk=',0
 m_lb_mc:    db ' moe_copy=',0
 m_lb_md:    db ' moe_dma=',0
+m_moe_pl1:  db '[m5] moe_placement: vram_layers=',0
+m_moe_pl2:  db ' gtt_layers=',0
 
 section .bss
 align 16
@@ -379,6 +382,11 @@ stat_buf:           resb 144
 
 ; Current upload rank scratch
 cur_rank:           resd 1
+g_moe_vram_cnt:     resd 1
+g_moe_gtt_cnt:      resd 1
+                    resd 1
+g_weight_vram_bgt:  resq 1
+cur_rank_vram_used: resq 1
 cur_vram_ptr:       resq 1
 cur_vram_end:       resq 1
 gtt_up_buf:         resq 1
@@ -1704,13 +1712,15 @@ put_router_biases:
 
 ; ----------------------------------------------------------------------------
 ; alloc_moe_experts(edi=moe_idx, rsi=&M5LayerGPU)
-; Allocates contiguous VRAM block for local routed experts (upload deferred to
-; upload_all_moe_parallel so all ranks upload concurrently over PCIe).
+; Allocates contiguous VRAM block for local routed experts, automatically
+; spilling overflow layers to GPU-mapped GTT when weight_vram_budget would be
+; exceeded (e.g., TP=1 on a single 32 GiB discrete GPU) or if VRAM OOMs.
 ; ----------------------------------------------------------------------------
 alloc_moe_experts:
     push rbx
     push r12
     push r13
+    push r14
 
     mov r12d,edi            ; moe_idx (0..28)
     mov r13,rsi             ; &M5LayerGPU
@@ -1727,19 +1737,50 @@ alloc_moe_experts:
     mov r9,rax
     mov eax,ebx
     imul rax,rax,(M5_EXP_W1_SUH_BYTES + M5_EXP_W1_SVH_BYTES + M5_EXP_W2_SUH_BYTES + M5_EXP_W2_SVH_BYTES)
-    lea rsi,[r8+r9]
-    add rsi,rax
-    add rsi,4096
+    lea r14,[r8+r9]
+    add r14,rax
+    add r14,4096            ; r14 = total bytes for this MoE layer
 
+    ; Decide VRAM vs GTT based on per-rank VRAM weight budget (0 = unlimited)
+    mov rax,[g_weight_vram_bgt]
+    test rax,rax
+    jz .try_vram
+    mov rcx,[cur_rank_vram_used]
+    add rcx,r14
+    cmp rcx,rax
+    ja .try_gtt
+
+.try_vram:
     push r8
     push r9
     mov edi,[cur_rank]
+    mov rsi,r14
     call kfd_mgpu_alloc_vram
     pop r9
     pop r8
     test rax,rax
-    jz .oome
+    jz .try_gtt
+    add [cur_rank_vram_used],r14
+    cmp dword [cur_rank],0
+    jne .have_mem
+    inc dword [g_moe_vram_cnt]
+    jmp .have_mem
 
+.try_gtt:
+    push r8
+    push r9
+    mov edi,[cur_rank]
+    mov rsi,r14
+    call kfd_mgpu_alloc_gtt
+    pop r9
+    pop r8
+    test rax,rax
+    jz .oome
+    cmp dword [cur_rank],0
+    jne .have_mem
+    inc dword [g_moe_gtt_cnt]
+
+.have_mem:
     mov [r13+M5LayerGPU.exp_w1_trellis],rax
     add rax,r8
     mov [r13+M5LayerGPU.exp_w2_trellis],rax
@@ -1758,6 +1799,7 @@ alloc_moe_experts:
     add rax,rdx
     mov [r13+M5LayerGPU.exp_w2_svh],rax
 
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -2169,7 +2211,8 @@ upload_all_moe_parallel:
     ret
 
 ; ----------------------------------------------------------------------------
-; m5_load_model(rdi=model_dir, esi=tp) -> 0
+; m5_load_model(rdi=model_dir, esi=tp, rdx=weight_vram_budget) -> 0
+;   weight_vram_budget: max VRAM bytes per rank for trunk+MoE (0 = unlimited)
 ; ----------------------------------------------------------------------------
 m5_load_model:
     push rbx
@@ -2181,6 +2224,9 @@ m5_load_model:
 
     mov r12,rdi             ; model_dir
     mov [g_m5_tp],esi
+    mov [g_weight_vram_bgt],rdx
+    mov dword [g_moe_vram_cnt],0
+    mov dword [g_moe_gtt_cnt],0
 
     ; Allocate 16 MiB host staging buffer via anonymous mmap
     xor edi,edi
@@ -2380,11 +2426,11 @@ m5_load_model:
     mov [cur_rank],ebx
 
     ; Allocate single contiguous trunk VRAM block per rank:
-    ; TP=2: ~4.0 GiB covers all dense + global + output_i8 + tok_embeddings; TP=1: ~7 GiB
-    mov rsi,(7 << 30)
+    ; Exact trunk weights: ~4,521 MiB (TP=1) / ~2,836 MiB (TP=2)
+    mov rsi,(4864 << 20)    ; 4.75 GiB (TP=1)
     cmp dword [g_m5_tp],1
     je .tr_alloc
-    mov rsi,(4608 << 20)    ; 4.5 GiB
+    mov rsi,(3200 << 20)    ; 3.125 GiB (TP=2)
 .tr_alloc:
     push rsi
     mov edi,ebx
@@ -2392,6 +2438,7 @@ m5_load_model:
     pop rsi
     test rax,rax
     jz .serr
+    mov [cur_rank_vram_used],rsi
     mov [cur_vram_ptr],rax
     add rax,rsi
     mov [cur_vram_end],rax
@@ -2565,19 +2612,53 @@ m5_load_model:
     syscall
     mov qword [stage_buf],0
 .no_stage_unmap:
-    ; Close the 6 shard fds cleanly (mmap stays alive for tok_embeddings)
+    ; Close the 6 shard fds and munmap shards not holding host tok_embeddings
     xor ebx,ebx
 .cl_sh:
     lea rax,[shard_fds]
     mov edi,[rax+rbx*4]
     mov eax,SYS_close
     syscall
+    lea rax,[shard_bases]
+    mov rdi,[rax+rbx*8]
+    lea rax,[shard_sizes]
+    mov rsi,[rax+rbx*8]
+    lea rdx,[rdi+rsi]
+    mov rax,[g_m5_tok_i8_host]
+    cmp rax,rdi
+    jb .chk_tok_sc
+    cmp rax,rdx
+    jb .keep_sh
+.chk_tok_sc:
+    mov rax,[g_m5_tok_sc_host]
+    cmp rax,rdi
+    jb .unmap_sh
+    cmp rax,rdx
+    jb .keep_sh
+.unmap_sh:
+    mov eax,SYS_munmap
+    syscall
+.keep_sh:
     inc ebx
     cmp ebx,6
     jb .cl_sh
     call ld_get_ns
     sub rax,[ld_t_total_up_ns]
     mov [ld_t_total_up_ns],rax
+
+    cmp dword [g_moe_gtt_cnt],0
+    je .no_moe_pl
+    lea rdi,[m_moe_pl1]
+    call kfd_print_str
+    mov edi,[g_moe_vram_cnt]
+    call ld_print_u64
+    lea rdi,[m_moe_pl2]
+    call kfd_print_str
+    mov edi,[g_moe_gtt_cnt]
+    call ld_print_u64
+    lea rdi,[m_nl]
+    call kfd_print_str
+.no_moe_pl:
 
     lea rdi,[m_lb_p]
     call kfd_print_str

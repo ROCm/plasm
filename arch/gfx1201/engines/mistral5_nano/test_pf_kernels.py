@@ -1056,6 +1056,51 @@ def run_parity(build_dir: Path, bin_path: Path):
         r_out = ref_dsa_mqa(q, kc, ks, vc, vs, g_topk, pos_s, topk)
         check_err(f"dsa_mode2 {tag}", g_out, r_out, max_tol=2e-3, rel_tol=4e-3)
 
+    # Mode 3 (BF16 WMMA Indexer Scoring) + Mode 1 (flags=13 B128 Radix Top-2048)
+    for M_d, pos_s, tag in [(64, 4096, "wmma_sparse4K_M64"), (45, 3000, "wmma_sparse3K_M45_TAIL")]:
+        a = PfArena()
+        max_seq = pos_s + M_d
+        topk = 2048
+        q_idx = rng.standard_normal((M_d, 4, 128), dtype=np.float32) * 0.4
+        w_idx = rng.uniform(0.1, 1.5, size=(M_d, 4)).astype(np.float32)
+        ki_raw = rng.standard_normal((max_seq, 128), dtype=np.float32) * 0.5
+        kis = np.max(np.abs(ki_raw), axis=1) / np.float32(448.0)
+        kic = f32_to_fp8_e4m3(np.clip(ki_raw / kis[:, None], -448.0, 448.0))
+
+        o_qidx = a.alloc_data(q_idx)
+        o_widx = a.alloc_data(w_idx)
+        o_kic = a.alloc_data(kic)
+        o_kis = a.alloc_data(kis)
+        sc_stride = ((max_seq * 4 + 255) // 256) * 256
+        o_sc = a.alloc_zero(M_d * sc_stride)
+        o_topk = a.alloc_zero(M_d * topk * 4)
+
+        n_mt = 2 if M_d > 32 else 1
+        p_chunk = 512
+        n_p = (max_seq + p_chunk - 1) // p_chunk
+        ka3 = bytearray(128)
+        struct.pack_into("<6QIIII", ka3, 0, o_qidx, o_widx, o_kic, o_kis, o_sc, 0, M_d, sc_stride, n_mt, p_chunk)
+        struct.pack_into("<II", ka3, 0x78, pos_s, 3)
+        a.add_cmd(KID_PF_DSA, n_p * n_mt * 256, 256, 9216, 0, 0x1F, bytes(ka3))
+
+        ka1 = bytearray(128)
+        struct.pack_into("<6QII", ka1, 0, o_qidx, o_widx, o_kic, o_kis, o_sc, o_topk, topk, sc_stride)
+        struct.pack_into("<II", ka1, 0x78, pos_s, 13)
+        a.add_cmd(KID_PF_DSA, M_d * 256, 256, 6400, 0, 0x3F, bytes(ka1))
+
+        dtk = a.add_dump(o_topk, M_d * topk * 4)
+        _, dumps = a.run(build_dir, bin_path)
+        g_topk = np.frombuffer(dumps[dtk], dtype=np.int32).reshape(M_d, topk)
+        r_topk, _ = ref_dsa_score_topk(q_idx, w_idx, kic, kis, pos_s, topk)
+        min_overlap = 1.0
+        for t in range(M_d):
+            gs = {int(x) for x in g_topk[t] if 0 <= x < pos_s + t + 1}
+            rs = {int(x) for x in r_topk[t]}
+            assert len(gs) == topk, f"Mode3 {tag} tok={t}: expected {topk} unique keys, got {len(gs)}"
+            min_overlap = min(min_overlap, len(gs & rs) / topk)
+        assert min_overlap > 0.99, f"Mode3 {tag} top-2048 overlap too low: {min_overlap}"
+        print(f"  [PASS] dsa_mode3+1 {tag:34s} top-2048 overlap={min_overlap * 100:.2f}%")
+
     print("\nALL PREFILL KERNEL PARITY TESTS PASSED!")
 
 

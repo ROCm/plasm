@@ -210,8 +210,8 @@ environment:     resb ENV_CAPACITY + 1
 
 section .text
 extern kfd_print_str
-global kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_p2p
-global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_shared, kfd_mgpu_alloc_shared_wb
+global kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_p2p, kfd_mgpu_vram_bytes
+global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_gtt, kfd_mgpu_alloc_shared, kfd_mgpu_alloc_shared_wb
 global kfd_mgpu_upload, kfd_mgpu_download, kfd_mgpu_load_code
 global kfd_mgpu_enqueue, kfd_mgpu_enqueue_nobar, kfd_mgpu_enqueue_sys
 global kfd_mgpu_kick, kfd_mgpu_kick_all, kfd_mgpu_sync, kfd_mgpu_sync_all
@@ -1207,10 +1207,37 @@ kfd_mgpu_alloc_vram_p2p:
     mov edx,KFD_ALLOC_VRAM_PUBLIC
     jmp allocate
 
+kfd_mgpu_vram_bytes:
+    cmp edi,[gpu_count]
+    jae allocation_failed
+    GET_CTX rdx,edi
+    mov rax,[rdx+GpuCtx.vram_size]
+    ret
+
 kfd_mgpu_alloc_vram:
     mov edx,KFD_ALLOC_VRAM
     mov r8d,1
     jmp allocate
+
+; GPU-cached GTT allocation mapped to a single rank (falls back to WB USERPTR if TTM limit hit).
+kfd_mgpu_alloc_gtt:
+    cmp edi,[gpu_count]
+    jae allocation_failed
+    test rsi,rsi
+    jz allocation_failed
+    push rdi
+    push rsi
+    mov edx,(KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC)
+    mov r8d,1
+    call allocate
+    pop rsi
+    pop rdi
+    test rax,rax
+    jnz .gtt_ok
+    mov rdi,rsi
+    jmp kfd_mgpu_alloc_shared_wb
+.gtt_ok:
+    ret
 
 kfd_mgpu_alloc_shared:
     test rdi,rdi

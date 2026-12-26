@@ -39,6 +39,7 @@
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
+%include "exl3_isa.inc"
 
 RDNA4_KERNEL_DESC 256, 80, 320, 56, 0, 0x80
 times (256 - 64) db 0
@@ -98,21 +99,43 @@ times (256 - 64) db 0
 %%done_slot:
 %endmacro
 
-; Intra-bank Wave32 bitonic compare-exchange for all 4 banks (0..3):
+; Intra-bank Wave32 bitonic compare-exchange for NB banks (0..NB-1):
 ;   %1 = j (1, 2, 4, 8, 16)
 ;   %2 = m_asc (32-bit lane mask where ascending bank wants min)
 ;   %3 = flip_mask (4-bit mask: bit b = 1 means bank b is descending, i.e. uses ~m_asc)
-%macro BITONIC_INTRA_4B 3
-    R4_V_XOR_B32_E32     14, R_IMM(%1), 0           ; partner = lane ^ j
+;   %4 = NB (1, 2, or 4 active banks)
+; Uses 1-cycle DPP (0 LDS, 0 waitcnt) for j=1,2,4,8 and ds_bpermute only for j=16!
+%macro BITONIC_INTRA_NB 4
+%if (%1) == 16
+    R4_V_XOR_B32_E32     14, R_IMM(16), 0           ; partner = lane ^ 16
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 14           ; partner * 4
+%endif
     R4_S_MOV_B32_LIT     17, (%2)
     R4_S_MOV_B32_LIT     18, ((~(%2)) & 0xFFFFFFFF)
 %assign _b 0
-%rep 4
+%rep (%4)
+%if (%1) == 1
+    R4_V_MOV_B32_DPP     8,  (16 + _b), 0x00B1
+    R4_V_MOV_B32_DPP     9,  (20 + _b), 0x00B1
+    R4_V_MOV_B32_DPP     10, (24 + _b), 0x00B1
+%elif (%1) == 2
+    R4_V_MOV_B32_DPP     8,  (16 + _b), 0x004E
+    R4_V_MOV_B32_DPP     9,  (20 + _b), 0x004E
+    R4_V_MOV_B32_DPP     10, (24 + _b), 0x004E
+%elif (%1) == 4
+    R4_V_MOV_B32_DPP     8,  (16 + _b), 0x0164
+    R4_V_MOV_B32_DPP     9,  (20 + _b), 0x0164
+    R4_V_MOV_B32_DPP     10, (24 + _b), 0x0164
+%elif (%1) == 8
+    R4_V_MOV_B32_DPP     8,  (16 + _b), 0x0168
+    R4_V_MOV_B32_DPP     9,  (20 + _b), 0x0168
+    R4_V_MOV_B32_DPP     10, (24 + _b), 0x0168
+%else
     R4_DS_BPERMUTE_B32   8,  14, (16 + _b)
     R4_DS_BPERMUTE_B32   9,  14, (20 + _b)
     R4_DS_BPERMUTE_B32   10, 14, (24 + _b)
     R4_S_WAIT_DSCNT      0
+%endif
     R4_V_CMP_LT_U32_E32  R_VSRC(8), (16 + _b)
     R4_S_MOV_B32         15, S_VCC_LO
     R4_V_CMP_GT_U32_E32  R_VSRC(8), (16 + _b)
@@ -238,16 +261,34 @@ times (256 - 64) db 0
 %assign _k (_k + 1)
 %endrep
 
-    ; Cross-lane Wave32 reduction with exact tie-break:
+    ; Cross-lane Wave32 reduction with exact tie-break (4x 1-cycle DPP + 1x ds_bpermute for st=16):
     ;   take partner iff (p_key > best_key) || (p_key == best_key && p_id < best_id)
 %assign _st 16
 %rep 5
-    R4_V_XOR_B32_E32     6, R_IMM(_st), 15
+%if _st == 16
+    R4_V_XOR_B32_E32     6, R_IMM(16), 15
     R4_V_LSHLREV_B32_E32 6, R_IMM(2), 6
     R4_DS_BPERMUTE_B32   7, 6, 2                    ; p_key
     R4_DS_BPERMUTE_B32   8, 6, 3                    ; p_id
     R4_DS_BPERMUTE_B32   9, 6, 4                    ; p_s
     R4_S_WAIT_DSCNT      0
+%elif _st == 8
+    R4_V_MOV_B32_DPP     7, 2, 0x0168
+    R4_V_MOV_B32_DPP     8, 3, 0x0168
+    R4_V_MOV_B32_DPP     9, 4, 0x0168
+%elif _st == 4
+    R4_V_MOV_B32_DPP     7, 2, 0x0164
+    R4_V_MOV_B32_DPP     8, 3, 0x0164
+    R4_V_MOV_B32_DPP     9, 4, 0x0164
+%elif _st == 2
+    R4_V_MOV_B32_DPP     7, 2, 0x004E
+    R4_V_MOV_B32_DPP     8, 3, 0x004E
+    R4_V_MOV_B32_DPP     9, 4, 0x004E
+%else
+    R4_V_MOV_B32_DPP     7, 2, 0x00B1
+    R4_V_MOV_B32_DPP     8, 3, 0x00B1
+    R4_V_MOV_B32_DPP     9, 4, 0x00B1
+%endif
     R4_V_CMP_GT_F32_E32  R_VSRC(7), 2               ; p_key > best_key
     R4_S_MOV_B32         15, S_VCC_LO
     M5_V_CMP_EQ_F32_E32  R_VSRC(7), 2               ; p_key == best_key
@@ -377,48 +418,94 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .dedup_tok_lp
 
 ; ============================================================================
-; Phase 3: Deterministic 128-Element Wave32 VGPR Bitonic Sort (Ascending)
-;   All 4 banks (v16..v19, v20..v23, v24..v27) sorted strictly ascending by ID;
-;   unused 0xFFFFFFFF sentinels naturally sort to [u_cnt..127].
+; Phase 3: Adaptive Deterministic Bitonic Sort (1-Bank / 2-Bank / 4-Bank)
+;   Dispatches on u_cnt (s13): <=32 sorts 1 bank (B=1, 1 bpermute wait!),
+;   <=64 sorts 2 banks (B=4, 2 waits!), >64 sorts all 4 banks (3 waits!).
+;   Unused banks stay 0xFFFFFFFF sentinels at [u_cnt..127] — bit-identical!
 ; ============================================================================
-    ; k = 2
-    BITONIC_INTRA_4B     1,  0x99999999, 0x0
-    ; k = 4
-    BITONIC_INTRA_4B     2,  0xC3C3C3C3, 0x0
-    BITONIC_INTRA_4B     1,  0xA5A5A5A5, 0x0
-    ; k = 8
-    BITONIC_INTRA_4B     4,  0xF00FF00F, 0x0
-    BITONIC_INTRA_4B     2,  0xCC33CC33, 0x0
-    BITONIC_INTRA_4B     1,  0xAA55AA55, 0x0
-    ; k = 16
-    BITONIC_INTRA_4B     8,  0xFF0000FF, 0x0
-    BITONIC_INTRA_4B     4,  0xF0F00F0F, 0x0
-    BITONIC_INTRA_4B     2,  0xCCCC3333, 0x0
-    BITONIC_INTRA_4B     1,  0xAAAA5555, 0x0
-    ; k = 32 (b0 asc, b1 desc, b2 asc, b3 desc -> flip_mask = 0b1010 = 0xA)
-    BITONIC_INTRA_4B     16, 0x0000FFFF, 0xA
-    BITONIC_INTRA_4B     8,  0x00FF00FF, 0xA
-    BITONIC_INTRA_4B     4,  0x0F0F0F0F, 0xA
-    BITONIC_INTRA_4B     2,  0x33333333, 0xA
-    BITONIC_INTRA_4B     1,  0x55555555, 0xA
-    ; k = 64 ((b0,b1) asc, (b2,b3) desc -> flip_mask = 0b1100 = 0xC)
+    R4_S_CMP_GE_U32      R_IMM(32), 13
+    R4_S_CBRANCH_SCC1    .sort_1b
+    R4_S_CMP_GE_U32      R_IMM(64), 13
+    R4_S_CBRANCH_SCC1    .sort_2b
+
+    ; --- 4-Bank (128-element) Bitonic Sort ---
+    BITONIC_INTRA_NB     1,  0x99999999, 0x0, 4
+    BITONIC_INTRA_NB     2,  0xC3C3C3C3, 0x0, 4
+    BITONIC_INTRA_NB     1,  0xA5A5A5A5, 0x0, 4
+    BITONIC_INTRA_NB     4,  0xF00FF00F, 0x0, 4
+    BITONIC_INTRA_NB     2,  0xCC33CC33, 0x0, 4
+    BITONIC_INTRA_NB     1,  0xAA55AA55, 0x0, 4
+    BITONIC_INTRA_NB     8,  0xFF0000FF, 0x0, 4
+    BITONIC_INTRA_NB     4,  0xF0F00F0F, 0x0, 4
+    BITONIC_INTRA_NB     2,  0xCCCC3333, 0x0, 4
+    BITONIC_INTRA_NB     1,  0xAAAA5555, 0x0, 4
+    BITONIC_INTRA_NB     16, 0x0000FFFF, 0xA, 4
+    BITONIC_INTRA_NB     8,  0x00FF00FF, 0xA, 4
+    BITONIC_INTRA_NB     4,  0x0F0F0F0F, 0xA, 4
+    BITONIC_INTRA_NB     2,  0x33333333, 0xA, 4
+    BITONIC_INTRA_NB     1,  0x55555555, 0xA, 4
     BITONIC_CROSS_2B     0, 1, 0
     BITONIC_CROSS_2B     2, 3, 1
-    BITONIC_INTRA_4B     16, 0x0000FFFF, 0xC
-    BITONIC_INTRA_4B     8,  0x00FF00FF, 0xC
-    BITONIC_INTRA_4B     4,  0x0F0F0F0F, 0xC
-    BITONIC_INTRA_4B     2,  0x33333333, 0xC
-    BITONIC_INTRA_4B     1,  0x55555555, 0xC
-    ; k = 128 (all 4 banks ascending -> flip_mask = 0x0)
+    BITONIC_INTRA_NB     16, 0x0000FFFF, 0xC, 4
+    BITONIC_INTRA_NB     8,  0x00FF00FF, 0xC, 4
+    BITONIC_INTRA_NB     4,  0x0F0F0F0F, 0xC, 4
+    BITONIC_INTRA_NB     2,  0x33333333, 0xC, 4
+    BITONIC_INTRA_NB     1,  0x55555555, 0xC, 4
     BITONIC_CROSS_2B     0, 2, 0
     BITONIC_CROSS_2B     1, 3, 0
     BITONIC_CROSS_2B     0, 1, 0
     BITONIC_CROSS_2B     2, 3, 0
-    BITONIC_INTRA_4B     16, 0x0000FFFF, 0x0
-    BITONIC_INTRA_4B     8,  0x00FF00FF, 0x0
-    BITONIC_INTRA_4B     4,  0x0F0F0F0F, 0x0
-    BITONIC_INTRA_4B     2,  0x33333333, 0x0
-    BITONIC_INTRA_4B     1,  0x55555555, 0x0
+    BITONIC_INTRA_NB     16, 0x0000FFFF, 0x0, 4
+    BITONIC_INTRA_NB     8,  0x00FF00FF, 0x0, 4
+    BITONIC_INTRA_NB     4,  0x0F0F0F0F, 0x0, 4
+    BITONIC_INTRA_NB     2,  0x33333333, 0x0, 4
+    BITONIC_INTRA_NB     1,  0x55555555, 0x0, 4
+    R4_S_BRANCH          .sort_done
+
+.sort_2b:
+    ; --- 2-Bank (64-element) Bitonic Sort (b2, b3 already all 0xFFFFFFFF) ---
+    BITONIC_INTRA_NB     1,  0x99999999, 0x0, 2
+    BITONIC_INTRA_NB     2,  0xC3C3C3C3, 0x0, 2
+    BITONIC_INTRA_NB     1,  0xA5A5A5A5, 0x0, 2
+    BITONIC_INTRA_NB     4,  0xF00FF00F, 0x0, 2
+    BITONIC_INTRA_NB     2,  0xCC33CC33, 0x0, 2
+    BITONIC_INTRA_NB     1,  0xAA55AA55, 0x0, 2
+    BITONIC_INTRA_NB     8,  0xFF0000FF, 0x0, 2
+    BITONIC_INTRA_NB     4,  0xF0F00F0F, 0x0, 2
+    BITONIC_INTRA_NB     2,  0xCCCC3333, 0x0, 2
+    BITONIC_INTRA_NB     1,  0xAAAA5555, 0x0, 2
+    BITONIC_INTRA_NB     16, 0x0000FFFF, 0x2, 2
+    BITONIC_INTRA_NB     8,  0x00FF00FF, 0x2, 2
+    BITONIC_INTRA_NB     4,  0x0F0F0F0F, 0x2, 2
+    BITONIC_INTRA_NB     2,  0x33333333, 0x2, 2
+    BITONIC_INTRA_NB     1,  0x55555555, 0x2, 2
+    BITONIC_CROSS_2B     0, 1, 0
+    BITONIC_INTRA_NB     16, 0x0000FFFF, 0x0, 2
+    BITONIC_INTRA_NB     8,  0x00FF00FF, 0x0, 2
+    BITONIC_INTRA_NB     4,  0x0F0F0F0F, 0x0, 2
+    BITONIC_INTRA_NB     2,  0x33333333, 0x0, 2
+    BITONIC_INTRA_NB     1,  0x55555555, 0x0, 2
+    R4_S_BRANCH          .sort_done
+
+.sort_1b:
+    ; --- 1-Bank (32-element) Bitonic Sort (b1..b3 already all 0xFFFFFFFF) ---
+    BITONIC_INTRA_NB     1,  0x99999999, 0x0, 1
+    BITONIC_INTRA_NB     2,  0xC3C3C3C3, 0x0, 1
+    BITONIC_INTRA_NB     1,  0xA5A5A5A5, 0x0, 1
+    BITONIC_INTRA_NB     4,  0xF00FF00F, 0x0, 1
+    BITONIC_INTRA_NB     2,  0xCC33CC33, 0x0, 1
+    BITONIC_INTRA_NB     1,  0xAA55AA55, 0x0, 1
+    BITONIC_INTRA_NB     8,  0xFF0000FF, 0x0, 1
+    BITONIC_INTRA_NB     4,  0xF0F00F0F, 0x0, 1
+    BITONIC_INTRA_NB     2,  0xCCCC3333, 0x0, 1
+    BITONIC_INTRA_NB     1,  0xAAAA5555, 0x0, 1
+    BITONIC_INTRA_NB     16, 0x0000FFFF, 0x0, 1
+    BITONIC_INTRA_NB     8,  0x00FF00FF, 0x0, 1
+    BITONIC_INTRA_NB     4,  0x0F0F0F0F, 0x0, 1
+    BITONIC_INTRA_NB     2,  0x33333333, 0x0, 1
+    BITONIC_INTRA_NB     1,  0x55555555, 0x0, 1
+
+.sort_done:
 
     ; Store sorted 128-entry dedup tables (u_ids=s[24:25], u_mask=s[26:27], u_slots=s[28:29])
 %assign _b 0

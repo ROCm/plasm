@@ -83,10 +83,12 @@
 %define M5_EXP_W2_SUH_BYTES 8192    ; 4096 * 2 (FP16)
 %define M5_EXP_W2_SVH_BYTES 1536    ; 768 * 2 (FP16)
 
-; Context & KV cache defaults (override via -DM5_MAX_SEQ=...)
+; Context & KV cache defaults (runtime --max-seq supports up to M5_MAX_SEQ_LIMIT)
 %ifndef M5_MAX_SEQ
 %define M5_MAX_SEQ          131072
 %endif
+%define M5_MAX_SEQ_LIMIT    1064960 ; 1M (1,048,576) + 16K output headroom
+%define M5_PF_IDX_TILE      64      ; Tiled DSA indexer scoring width (caps PF_IDX_SCORES <= 260 MiB @ 1M)
 %ifndef M5_MAX_B
 %define M5_MAX_B            8
 %endif
@@ -225,8 +227,7 @@ endstruc
 %define ACT_IDX_Q           (ACT_IDX_QIN + 131072)                      ; f32[8, 512]  = 16,384 B
 %define ACT_IDX_K           (ACT_IDX_Q + 32768)                         ; f32[8, 128]  = 4,096 B
 %define ACT_IDX_W           (ACT_IDX_K + 16384)                         ; f32[8, 4]    = 128 B
-%define ACT_IDX_SCORES      (ACT_IDX_W + 4096)                          ; f32[8, M5_MAX_SEQ]
-%define ACT_IDX_TOPK        (ACT_IDX_SCORES + (M5_MAX_B * M5_MAX_SEQ * 4)) ; u32[8, 2048] = 65,536 B
+%define ACT_IDX_TOPK        (ACT_IDX_W + 4096)                          ; u32[8, 2048] = 65,536 B (idx scores allocated dynamically per g_max_seq)
 %define ACT_FFN_MID         (ACT_IDX_TOPK + 65536)                      ; f32[8, 12288] = 393,216 B (dense/shared w1 out)
 %define ACT_ROUTER_LOGITS   (ACT_FFN_MID + 524288)                      ; f32[8, 512]  = 16,384 B
 %define ACT_TOPK_IDS        (ACT_ROUTER_LOGITS + 32768)                 ; u32[8, 10]   = 320 B
@@ -282,7 +283,7 @@ endstruc
 %define PF_GDP_Y            (PF_OV + 0x04A00000)                        ; f32[1024, 1536] =  6 MiB
 %define PF_GDP_WY_WS        (PF_OV + 0x05000000)                        ; 24*64*45056     = 66 MiB
 
-; Phase B-DSA Overlay (58 MiB + M5_PF_MAX_M*M5_MAX_SEQ*4)
+; Phase B-DSA Overlay (58 MiB + M5_PF_IDX_TILE * scores_stride_bytes, dynamically sized at runtime)
 %define PF_DSA_Q            (PF_OV + 0x00000000)                        ; f32[1024, 4096] = 16 MiB
 %define PF_DSA_K            (PF_OV + 0x01000000)                        ; f32[1024, 256]  =  1 MiB
 %define PF_DSA_V            (PF_OV + 0x01100000)                        ; f32[1024, 256]  =  1 MiB
@@ -292,7 +293,7 @@ endstruc
 %define PF_IDX_K            (PF_OV + 0x03000000)                        ; f32[1024, 128]  =  1 MiB
 %define PF_IDX_W            (PF_OV + 0x03100000)                        ; f32[1024, 4]    =  1 MiB
 %define PF_IDX_TOPK         (PF_OV + 0x03200000)                        ; i32[1024, 2048] =  8 MiB
-%define PF_IDX_SCORES       (PF_OV + 0x03A00000)                        ; f32[1024, M5_MAX_SEQ]
+%define PF_IDX_SCORES       (PF_OV + 0x03A00000)                        ; f32[M5_PF_IDX_TILE, g_max_seq] (runtime sized)
 
 ; Phase C Overlay (FFN + MoE latent_norm)
 %define PF_FFN_MID          (PF_OV + 0x00000000)                        ; f32[1024, 12288] = 48 MiB
@@ -307,7 +308,7 @@ endstruc
 %define PF_MTP_KI           (PF_OV + 0x03200000)                        ; f32[1024, 128]  =  1 MiB
 
 %define PF_SCRATCH_END_A    (PF_MOE_PARTIAL + 0x01E00000)
-%define PF_SCRATCH_END_DSA  (PF_IDX_SCORES + (M5_PF_MAX_M * M5_MAX_SEQ * 4))
+%define PF_SCRATCH_END_DSA  (PF_IDX_SCORES + (M5_PF_IDX_TILE * M5_MAX_SEQ * 4))
 %if PF_SCRATCH_END_DSA > PF_SCRATCH_END_A
 %define PF_SCRATCH_BYTES    ((PF_SCRATCH_END_DSA + 0xFFFFF) & ~0xFFFFF)
 %else
