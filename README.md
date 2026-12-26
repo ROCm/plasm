@@ -47,7 +47,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 
 ## Repository Layout
 
-[AGENTS.md](AGENTS.md#layout) says which folder holds what, and where a new file goes.
+[AGENTS.md](AGENTS.md) says which folder holds what.
 
 ---
 
