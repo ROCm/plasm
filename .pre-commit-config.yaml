@@ -3,7 +3,8 @@
 
 # Lint hooks for Plasm. Run once: `pip install pre-commit && pre-commit install` (installs the
 # pre-commit and pre-push hooks listed in default_install_hook_types).
-# Run the local hooks on the whole tree with `pre-commit run --all-files`.
+# CI runs the ruff hooks on all files (.github/workflows/lint.yml) and the comment-slop and license
+# checks on the files or comments that a PR changes.
 default_install_hook_types: [pre-commit, pre-push]
 # Hooks run at commit unless they name another stage.
 default_stages: [pre-commit]

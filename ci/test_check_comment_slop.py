@@ -169,8 +169,18 @@ class Shape(unittest.TestCase):
             return slop.find_duplicates(slop.collect(diff)[0])
 
         self.assertEqual(groups(header, 2), [])
-        self.assertEqual(len(groups(header, 3)), 1)
         self.assertEqual(len(groups(header + ["# prefetch superblock headers into scalar registers group"], 2)), 1)
+
+    def test_license_header_is_not_a_repeated_explanation(self):
+        header = [
+            "# Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "# SPDX-License-Identifier: MIT",
+            "# prefetch superblock headers into scalar registers group",
+        ]
+        diff = "".join(diff_of(f"tools/g{i}.py", header, start=1) for i in range(5))
+        blocks, _ = slop.collect(diff)
+        self.assertEqual(len(blocks), 5)  # only the third line of each file is a comment block
+        self.assertEqual(len(slop.find_duplicates(blocks)), 1)  # which still repeats
 
     def test_arch_ports_are_one_site(self):
         text = "; prefetch superblock headers into scalar registers group"
@@ -182,6 +192,35 @@ class Shape(unittest.TestCase):
         out = io.StringIO()
         self.assertEqual(slop.check(diff_of("a/k.asm", body), out), 1)
         self.assertEqual(slop.check(diff_of("a/new.asm", body, start=1, new_file=True), io.StringIO()), 0)
+
+    def test_header_after_shebang_and_license(self):
+        top = [
+            "#!/usr/bin/env bash",
+            "# Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "# SPDX-License-Identifier: MIT",
+            "",
+        ]
+        body = ["# line %d" % i for i in range(20)]
+        self.assertEqual(slop.check(diff_of("tools/new.sh", top + body, start=1, new_file=True), io.StringIO()), 0)
+
+    def test_c_header_after_license_block_markers(self):
+        license_lines = [
+            "/*",
+            " * Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            " * SPDX-License-Identifier: MIT",
+        ]
+        prose = [f" * line {i}" for i in range(20)]
+        for separator in ([" *"], [" */", "", "/*"]):
+            with self.subTest(separator=separator):
+                lines = [*license_lines, *separator, *prose, " */"]
+                diff = diff_of("a/new.c", lines, start=1, new_file=True)
+                self.assertEqual(slop.check(diff, io.StringIO()), 0)
+
+    def test_comment_after_code_is_not_a_header(self):
+        body = ["# line %d" % i for i in range(20)]
+        self.assertEqual(
+            slop.check(diff_of("tools/new.py", ["x = 1", *body], start=1, new_file=True), io.StringIO()), 1
+        )
 
     def test_plus_prefixed_code_is_not_a_header(self):
         # an added `++i;` arrives as `+++i;`; the hunk count, not the prefix, says it is body
