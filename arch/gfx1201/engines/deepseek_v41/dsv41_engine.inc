@@ -62,7 +62,7 @@ struc Dsv41InitCfg
     .pf_fp16:           resd 1      ; +0x60 1 = force FP16 WMMA prefill (disable INT8 prefill)
     .pp2:               resd 1      ; +0x64 1 = 2-GPU Layer-20 pipeline split
     .split_layer:       resd 1      ; +0x68 split layer (default 20)
-    ._pad2:             resd 1      ; +0x6C
+    .no_prefetch:       resd 1      ; +0x6C 1 = disable L+3 async Pool B->A H2D prefetch
     .pool_a1_bytes:     resq 1      ; +0x70 Card 1 Pool A VRAM budget (bytes)
     ._pad3:             resq 1      ; +0x78
 endstruc                            ; 128 bytes
@@ -447,6 +447,16 @@ struc Dsv41Ctx
     .c1_bmax_va:            resq 1
     .c1_cand_blocks_va:     resq 1
     .c1_topk_idx_va:        resq 1
+
+    ; L+3 async Pool B -> Pool A H2D prefetch & P1-1 GL2 barrier tracking
+    .no_prefetch:           resd 1
+    ._pad_pf_l3:            resd 1
+    .last_io_seq:           resq 1
+    .pred_topk_ids_va:      resq 1                  ; u32[8 * 6] = 256 B in gtt_hs_va
+    .pred_topk_w_va:        resq 1                  ; f32[8 * 6] = 256 B in gtt_hs_va
+    .pred_uniq_ids_va:      resq 1                  ; u32[64] = 256 B in gtt_hs_va
+    .pred_uniq_mask_va:     resq 1                  ; u32[64] = 256 B in gtt_hs_va
+    .pred_uniq_slots_va:    resq 1                  ; u32[64] = 256 B in gtt_hs_va
 endstruc
 
 ; ============================================================================
@@ -488,6 +498,21 @@ endstruc
 %define PROF_DEC_FINAL_HEAD         13
 %define PROF_DEC_N_PHASES           14
 
+; Verify phase indices (accumulated across all dsv41_step_verify calls)
+%define PROF_VFY_EMBED_ENGRAM       0
+%define PROF_VFY_ATTN_PROJ          1
+%define PROF_VFY_INDEXER            2
+%define PROF_VFY_CSA                3
+%define PROF_VFY_ATTN_OUT           4
+%define PROF_VFY_ROUTER_SHEXP       5
+%define PROF_VFY_MOE_RESOLVE_IO     6
+%define PROF_VFY_MOE_GU             7
+%define PROF_VFY_MOE_DN             8
+%define PROF_VFY_FFN_POST           9
+%define PROF_VFY_HEAD               10
+%define PROF_VFY_PP2_HOP            11
+%define PROF_VFY_N_PHASES           12
+
 struc Dsv41Prof
     .enabled:           resd 1          ; +0x00: 1 if --profile active
     .pf_n_tok:          resd 1          ; +0x04: prompt tokens profiled in layer-major
@@ -510,6 +535,10 @@ struc Dsv41Prof
     .fn_t0:             resq 1          ; active function start timestamp
     .cur_half:          resd 1          ; current layer half (0 = L0..19, 1 = L20..39)
     ._pad:              resd 1
+    .vfy_rounds:        resq 1          ; total dsv41_step_verify calls
+    .vfy_rows:          resq 1          ; total B rows verified
+    .vfy_total_ns:      resq 1          ; total dsv41_step_verify wall ns
+    .vfy_ns:            resq PROF_VFY_N_PHASES
 endstruc
 
 %endif

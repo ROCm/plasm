@@ -28,7 +28,13 @@ default rel
 %include "dsv41_engine.inc"
 %include "stq_tables.inc"
 
+%ifdef GFX1151
+%define PF_WIDE_MAX_B           192
+%define LM_SUB_B                192
+%else
 %define PF_WIDE_MAX_B           384
+%define LM_SUB_B                384
+%endif
 %define PF_MAX_WORK_ITEMS       512
 %define PF_IDX_PAR              16
 %define PF_KARG_SOFT_LIMIT      1600
@@ -37,7 +43,6 @@ default rel
 %define PF_ALIGN_256            256
 %define PF_ALIGN_4K             4096
 
-%define LM_SUB_B                384
 %define LM_WAVE_MAX_ASSIGN      4096
 %define LM_SLAB_HALF_DISC       16
 %define LM_SLAB_HALF_UNI        16
@@ -391,6 +396,7 @@ section .text
 
 global dsv41_prefill_chunk
 global dsv41_prefill_layer_major
+global dsv41_prefill_layer_major_pos
 global dsv41_prefill_warmup
 
 ; ============================================================================
@@ -3248,24 +3254,16 @@ lm_setup_buffers:
     test eax, eax
     js .ret
 
-    ; 1. Constant-size compact wave MoE scratch (116 MiB GPU + 128 KiB GTT)
+    ; 1. Constant-size compact wave MoE scratch:
+    ;    Alias moe_mid[4096, 2304] (36 MiB) + dn_tmp[4096, 5120] (80 MiB) = 116 MiB
+    ;    inside g_pf_wide_act_va (>= 120 MiB), which is temporally disjoint from
+    ;    lm_run_interleaved_moe.
     cmp dword [g_lm_wave_ready], 0
     jne .wave_ok
 
-    ; moe_mid[4096, 2304] (37,748,736 B) + dn_tmp[4096, 5120] (83,886,080 B) = 121,634,816 B
-    mov r13, LM_WAVE_MAX_ASSIGN * (DSV41_MOE_INTER + DSV41_HIDDEN) * 4
-    add r13, PF_ALIGN_4K - 1
-    and r13, -PF_ALIGN_4K
-    mov rdi, r13
-    mov esi, KFD_ALLOC_VRAM
-    cmp dword [rbx + Dsv41Ctx.is_unified], 0
-    je .wm_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
-.wm_alloc:
-    call kfd_alloc
+    mov rax, [g_pf_wide_act_va]
     test rax, rax
     jz .err_kfd
-    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r13
     mov [g_lm_moe_mid_va], rax
     add rax, LM_WAVE_MAX_ASSIGN * DSV41_MOE_INTER * 4
     mov [g_lm_dn_tmp_va], rax
@@ -3327,7 +3325,8 @@ lm_setup_buffers:
     mov dword [g_lm_i8_ready], 1
 
 .i8_ok:
-    ; 2. Slab buffers (2x8 / 2x16; see lm_run_interleaved_moe)
+    ; 2. Slab geometry + async Engram worker stack (GPU/bounce slab memory is
+    ;    allocated lazily inside lm_slab_submit on the first cold miss).
     cmp dword [g_lm_slab_ready], 0
     jne .slab_ok
 
@@ -3346,56 +3345,10 @@ lm_setup_buffers:
     add r13, PF_ALIGN_4K - 1
     and r13, -PF_ALIGN_4K
     mov [g_lm_slab_stride], r13
-
-    mov eax, [g_lm_slab_half]
-    shl eax, 1                      ; total_slots = 2 * slab_half
-    mov r14, r13
-    imul r14, rax
+    mov qword [g_lm_slab_gpu_va], 0
     mov qword [g_lm_slab_bounce_va], 0
     mov qword [g_lm_slab_bounce_sz], 0
 
-%ifndef GFX1151
-    ; Try KFD USERPTR first (shared in --pp2) so slab RAM needs no bounce copy
-    cmp dword [rbx + Dsv41Ctx.is_unified], 0
-    jne .slab_gtt_alloc
-    mov rdi, rbx
-    mov rsi, r14
-    mov edx, PF_KFD_ALLOC_USERPTR
-    call eng_alloc_shared
-    test rax, rax
-    jz .slab_gtt_alloc
-    mov [g_lm_slab_gpu_va], rax
-    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r14
-    jmp .slab_ur
-%endif
-
-.slab_gtt_alloc:
-    mov rdi, rbx
-    mov rsi, r14
-    mov edx, KFD_ALLOC_GTT_CACHED
-    call eng_alloc_shared
-    test rax, rax
-    jz .err_kfd
-    mov [g_lm_slab_gpu_va], rax
-    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r14
-
-    ; If odirect_active == 2, allocate matching MAP_ANONYMOUS buffer (see dsv41_weights_load.asm)
-    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.odirect_active], 2
-    jne .slab_ur
-    xor edi, edi
-    mov rsi, r14
-    mov edx, PF_PROT_RW
-    mov r10d, PF_MAP_PRIV_ANON
-    mov r8, -1
-    xor r9d, r9d
-    mov eax, DSV41_SYS_mmap
-    syscall
-    cmp rax, -4095
-    jae .err_mmap
-    mov [g_lm_slab_bounce_va], rax
-    mov [g_lm_slab_bounce_sz], r14
-
-.slab_ur:
     call lm_uring_init
     ; Lazily allocate 64 KiB background Engram worker stack + 40 KiB sub-chunk row_id scratch
     cmp qword [g_lm_eng_stack], 0
@@ -4046,6 +3999,79 @@ lm_eng_join:
     ret
 
 ; ============================================================================
+; lm_ensure_slab(ctx [rdi]) -> eax (0 ok, <0 err)
+; Lazily allocates transient slab GPU/bounce buffers on the first cold miss.
+; ============================================================================
+lm_ensure_slab:
+    cmp qword [g_lm_slab_gpu_va], 0
+    jne .es_ok
+    push rbx
+    push r14
+    sub rsp, 8
+    mov rbx, rdi
+    mov eax, [g_lm_slab_half]
+    shl eax, 1
+    mov r14, [g_lm_slab_stride]
+    imul r14, rax
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Ctx.is_unified], 0
+    jne .es_gtt
+    mov rdi, rbx
+    mov rsi, r14
+    mov edx, PF_KFD_ALLOC_USERPTR
+    call eng_alloc_shared
+    test rax, rax
+    jz .es_gtt
+    mov [g_lm_slab_gpu_va], rax
+    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r14
+    jmp .es_done
+%endif
+.es_gtt:
+    mov rdi, rbx
+    mov rsi, r14
+    mov edx, KFD_ALLOC_GTT_CACHED
+    call eng_alloc_shared
+    test rax, rax
+    jz .es_err_kfd
+    mov [g_lm_slab_gpu_va], rax
+    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r14
+    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.odirect_active], 2
+    jne .es_done
+    xor edi, edi
+    mov rsi, r14
+    mov edx, PF_PROT_RW
+    mov r10d, PF_MAP_PRIV_ANON
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, DSV41_SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .es_err_mmap
+    mov [g_lm_slab_bounce_va], rax
+    mov [g_lm_slab_bounce_sz], r14
+.es_done:
+    xor eax, eax
+    add rsp, 8
+    pop r14
+    pop rbx
+    ret
+.es_err_kfd:
+    mov eax, DSV41_ENG_ERR_KFD
+    add rsp, 8
+    pop r14
+    pop rbx
+    ret
+.es_err_mmap:
+    mov eax, DSV41_ENG_ERR_MMAP
+    add rsp, 8
+    pop r14
+    pop rbx
+    ret
+.es_ok:
+    xor eax, eax
+    ret
+
+; ============================================================================
 ; lm_slab_submit(ctx [rdi], half [esi], const u32 *rec_ids [rdx], u32 n_exp [ecx])
 ; Queues reads for up to 8 cold experts into slab half 0 or 1 without evicting Pool A/B.
 ; ============================================================================
@@ -4062,6 +4088,14 @@ lm_slab_submit:
     mov [rsp + 0], esi              ; half (0 or 1)
     mov [rsp + 4], ecx              ; n_exp (1..8)
     mov [rsp + 8], rdx              ; rec_ids
+    cmp qword [g_lm_slab_gpu_va], 0
+    jne .slab_alloc_ok
+    call lm_ensure_slab
+    test eax, eax
+    js .err
+    mov esi, [rsp + 0]
+    mov ecx, [rsp + 4]
+.slab_alloc_ok:
     PF_PROF_T0
 
     mov eax, esi
@@ -6498,36 +6532,53 @@ lm_run_interleaved_moe_i8:
 ; ============================================================================
 ; i32 dsv41_prefill_layer_major(Dsv41Ctx *ctx [rdi], const u32 *tok_ids [rsi],
 ;                               u32 n_tok [edx], u32 want_logits [ecx])
-; Full-prompt Layer-Major Prefill (0 .. n_tok - 1). Reads every routed MoE
-; expert AT MOST ONCE per prompt; never promotes or evicts Pool A/B decode caches.
+; Wrapper calling dsv41_prefill_layer_major_pos(..., pos0=0, want_logits).
 ; ============================================================================
 dsv41_prefill_layer_major:
+    mov r8d, ecx
+    xor ecx, ecx
+    jmp dsv41_prefill_layer_major_pos
+
+; ============================================================================
+; i32 dsv41_prefill_layer_major_pos(Dsv41Ctx *ctx [rdi], const u32 *tok_ids [rsi],
+;                                   u32 n_tok [edx], u32 pos0 [ecx], u32 want_logits [r8d])
+; Macro-chunked Layer-Major Prefill (pos0 .. pos0 + n_tok - 1). Reads every routed
+; MoE expert AT MOST ONCE per macro-chunk; never promotes or evicts Pool A/B caches.
+; ============================================================================
+dsv41_prefill_layer_major_pos:
     push rbx
     push rbp
     push r12
     push r13
     push r14
     push r15
-    ; Stack frame: 0x1368 (6 pushes=48B + 8B ret + 0x1368 = 0x13A0, 16B aligned)
-    sub rsp, 0x1368
+    ; Stack frame: 0x1378 (6 pushes=48B + 8B ret + 0x1378 = 0x13B0, 16B aligned)
+    ;   +0x1368: u32 pos0 (global prompt offset for this macro-chunk)
+    sub rsp, 0x1378
     mov rbx, rdi                    ; ctx
     mov [rsp + 0x0040], rsi         ; tok_ids_host
     mov [rsp + 0x0000], edx         ; N
-    mov [rsp + 0x0004], ecx         ; want_logits
+    mov [rsp + 0x1368], ecx         ; pos0
+    mov [rsp + 0x0004], r8d         ; want_logits
     mov dword [rsp + 0x0054], 0     ; ced_active
     mov dword [rsp + 0x0058], 0     ; tok_start (0 for L0..19; N-128 for L20..39 under CED)
     mov dword [rsp + 0x005C], 0     ; ced_skip_comp (1 during L20 tail-128 attn)
 
     test edx, edx
     jz .err_param
-    cmp edx, [rbx + Dsv41Ctx.max_seq]
+    lea eax, [ecx + edx]
+    cmp eax, [rbx + Dsv41Ctx.max_seq]
     ja .err_seq
 
-    ; Enable Architectural CED at Layer 20 when N > 128, n_layers == 40, and (!no_ced || pp2)
+    ; Enable Architectural CED at Layer 20 when n_layers == 40, (!no_ced || pp2),
+    ; and either non-final macro-chunk (want_logits == 0) or N > 128
     cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_N_LAYERS
     jne .ced_init_done
+    cmp dword [rsp + 0x0004], 0
+    je .ced_chk_flag
     cmp edx, DSV41_SLIDING_WIN
     jbe .ced_init_done
+.ced_chk_flag:
 %ifndef GFX1151
     cmp dword [rbx + Dsv41Ctx.pp2], 0
     jne .ced_enable
@@ -6540,8 +6591,14 @@ dsv41_prefill_layer_major:
 
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je .prof_pf_init_skip
+    cmp dword [rsp + 0x1368], 0
+    jne .prof_pf_cont
     mov [g_dsv41_prof + Dsv41Prof.pf_n_tok], edx
     call dsv41_prof_begin_fn
+    jmp .prof_pf_init_skip
+.prof_pf_cont:
+    add [g_dsv41_prof + Dsv41Prof.pf_n_tok], edx
+    call dsv41_prof_t0
 .prof_pf_init_skip:
 
     mov rdi, rbx
@@ -6575,6 +6632,8 @@ dsv41_prefill_layer_major:
     mov r8, [rsp + 0x0040]          ; tok_ids_host
     mov r9, [rbx + Dsv41Ctx.token_map]
     mov r10, [rbx + Dsv41Ctx.hist_buf]
+    mov eax, [rsp + 0x1368]         ; pos0
+    lea r10, [r10 + rax*4]          ; &hist_buf[pos0]
     xor ecx, ecx
 .map_comp:
     cmp ecx, [rsp + 0x0000]
@@ -6585,15 +6644,15 @@ dsv41_prefill_layer_major:
     mov eax, DSV41_ENGRAM_PAD_ID
 .mc_ok:
     mov eax, [r9 + rax*4]
-    mov [r10 + rcx*4], eax          ; write directly to hist_buf[0..N-1]
+    mov [r10 + rcx*4], eax          ; write directly to hist_buf[pos0..pos0+N-1]
     inc ecx
     jmp .map_comp
 
 .do_ehash:
     lea rdi, [rbx + Dsv41Ctx.engram_hash]
     mov rsi, [rbx + Dsv41Ctx.hist_buf]
-    xor edx, edx                    ; hist_len = 0 (full prompt from pos 0)
-    mov rcx, [rbx + Dsv41Ctx.hist_buf]
+    mov edx, [rsp + 0x1368]         ; hist_len = pos0
+    lea rcx, [rsi + rdx*4]          ; &hist_buf[pos0]
     mov r8d, [rsp + 0x0000]
     mov r9, [g_lm_engram_rows]
     call engram_hash_rows
@@ -7238,7 +7297,9 @@ dsv41_prefill_layer_major:
     mov [rax + 0x58], rdx
     mov rdx, [rbx + Dsv41Ctx.comp_kv_va + 3*8]
     mov [rax + 0x60], rdx
-    mov [rax + 0x68], r12d          ; pos0 = sub_t0
+    mov edx, r12d
+    add edx, [rsp + 0x1368]
+    mov [rax + 0x68], edx           ; pos0 = chunk_pos0 + sub_t0
     mov [rax + 0x6C], r13d          ; n_tok = sub_B
     mov dword [rax + 0x70], DSV41_WIN_RING_CAP
     mov dword [rax + 0x74], 1       ; compress_ratio = 1
@@ -7299,7 +7360,9 @@ dsv41_prefill_layer_major:
     mov [rax + 0x20], rdx
     mov rdx, [rsp + 0x0038]
     mov [rax + 0x28], rdx
-    mov [rax + 0x68], r12d          ; pos0 = sub_t0
+    mov edx, r12d
+    add edx, [rsp + 0x1368]
+    mov [rax + 0x68], edx           ; pos0 = chunk_pos0 + sub_t0
     mov dword [rax + 0x6C], 0       ; n_tok = 0 -> skip idx_q WGs, run only idx_k
     mov dword [rax + 0x74], 1       ; ratio = 1
     mov dword [rax + 0x78], 1       ; mode = 1
@@ -7318,6 +7381,11 @@ dsv41_prefill_layer_major:
     jmp .ced_lp
 
 .ced_done:
+    ; Non-final macro-chunk (want_logits == 0): L20 compressor wrote comp_kv[3]/idx_k[3]
+    ; for [pos0 .. pos0+N-1]; skip L20 tail-128 & L21..39.
+    cmp dword [rsp + 0x0004], 0
+    je .final_head
+
     ; Switch active range to LAST 128 tokens [N-128 .. N-1] for rest of L20 & all L21..39
     mov eax, [rsp + 0x0000]
     sub eax, DSV41_SLIDING_WIN
@@ -7610,14 +7678,15 @@ dsv41_prefill_layer_major:
     mov esi, 96
     call pf_ensure_karg_room
 
-    ; Compute sub-chunk max_seen and n_emit (pos0 = sub_t0, B = sub_B)
+    ; Compute sub-chunk max_seen and n_emit (global pos0 = chunk_pos0 + sub_t0, B = sub_B)
     mov dword [rsp + 0x0018], 0     ; max_seen
     mov dword [rsp + 0x001C], 0     ; n_emit
     mov ecx, [rsp + 0x000C]         ; ratio
     test ecx, ecx
     jz .a_hc_pre
     mov eax, [rsp + 0x0010]
-    add eax, [rsp + 0x0014]         ; t0 + B
+    add eax, [rsp + 0x1368]         ; chunk_pos0 + t0
+    add eax, [rsp + 0x0014]         ; chunk_pos0 + t0 + B
     cmp ecx, 2
     jne .ams_r1
     shr eax, 1
@@ -7628,6 +7697,7 @@ dsv41_prefill_layer_major:
     test dword [r15 + Dsv41Layer.flags], DSV41_LF_KV_SOURCE
     jz .a_hc_pre
     mov edx, [rsp + 0x0010]
+    add edx, [rsp + 0x1368]         ; chunk_pos0 + t0
     cmp ecx, 2
     jne .ane_r1
     shr edx, 1
@@ -7786,6 +7856,7 @@ dsv41_prefill_layer_major:
     add rcx, [rbx + Dsv41Ctx.q_norm_f32_va]
     mov [rax + 0x18], rcx
     mov edx, [rsp + 0x0010]
+    add edx, [rsp + 0x1368]
     mov [rax + 0x68], edx
     mov ecx, [rsp + 0x0014]
     mov [rax + 0x6C], ecx
@@ -7840,6 +7911,7 @@ dsv41_prefill_layer_major:
     mov rdx, [rsp + 0x0038]
     mov [rax + 0x28], rdx
     mov edx, [rsp + 0x0010]
+    add edx, [rsp + 0x1368]
     mov [rax + 0x68], edx
     mov ecx, [rsp + 0x0014]
     mov [rax + 0x6C], ecx
@@ -7974,6 +8046,7 @@ dsv41_prefill_layer_major:
     mov rdx, [rsp + 0x0038]
     mov [rax + 0x28], rdx
     mov edx, [rsp + 0x0010]
+    add edx, [rsp + 0x1368]
     mov [rax + 0x68], edx
     mov ecx, [rsp + 0x0014]
     mov [rax + 0x6C], ecx
@@ -8033,9 +8106,10 @@ dsv41_prefill_layer_major:
     mov r12d, [rsp + 0x002C]
     add r12d, r13d                  ; local t (0..sub_B-1)
     mov ebp, [rsp + 0x0010]
-    add ebp, r12d                   ; global token g_t = sub_t0 + t
+    add ebp, r12d                   ; chunk-local token idx = sub_t0 + t
 
-    lea eax, [ebp + 1]
+    mov eax, [rsp + 0x1368]
+    lea eax, [rax + rbp + 1]        ; global pos + 1
     cmp dword [rsp + 0x000C], 2
     jne .a_pa_r1
     shr eax, 1
@@ -8282,11 +8356,16 @@ dsv41_prefill_layer_major:
     mov ecx, [rsp + 0x0014]
     mov [rax + 0x50], ecx
     mov edx, [rsp + 0x0010]
+    add edx, [rsp + 0x1368]         ; global D = chunk_pos0 + sub_t0
     mov [rax + 0x54], edx
     mov dword [rax + 0x58], (DSV41_WIN_RING_CAP << 16) | DSV41_SLIDING_WIN
     mov dword [rax + 0x5C], 6
     mov dword [rax + 0x60], 0
-    mov edx, [rsp + 0x0058]         ; floor_pos = tok_start (0 normal, N-128 for CED tail)
+    mov edx, [rsp + 0x0058]         ; floor_pos = 0 (L0..19) or chunk_pos0 + tok_start (CED tail)
+    test edx, edx
+    jz .a_csa_flr_ok
+    add edx, [rsp + 0x1368]
+.a_csa_flr_ok:
     shl edx, 1
     or edx, 1                       ; (floor_pos << 1) | out_grouped=1
     mov [rax + 0x64], edx
@@ -9039,6 +9118,7 @@ dsv41_prefill_layer_major:
     cmp dword [rsp + 0x0004], 0
     jne .fh_ds_commit
     mov eax, [rsp + 0x0000]
+    add eax, [rsp + 0x1368]
     mov [rbx + Dsv41Ctx.ds_win_start], eax
     jmp .sync_done
 
@@ -9054,7 +9134,8 @@ dsv41_prefill_layer_major:
     jbe .fh_nt_ok
     mov r13d, DSV41_SLIDING_WIN
 .fh_nt_ok:
-    sub r12d, r13d                  ; tail_pos0 = N - n_tail
+    sub r12d, r13d                  ; local tail_start = N - n_tail
+    add r12d, [rsp + 0x1368]        ; global tail_pos0 = chunk_pos0 + N - n_tail
     mov [rbx + Dsv41Ctx.ds_win_start], r12d
 
     xor r14d, r14d
@@ -9084,6 +9165,7 @@ dsv41_prefill_layer_major:
 
 .fh_ds_fallback:
     mov eax, [rsp + 0x0000]
+    add eax, [rsp + 0x1368]
     mov [rbx + Dsv41Ctx.ds_win_start], eax
 
 .fh_head_go:
@@ -9109,6 +9191,8 @@ dsv41_prefill_layer_major:
     PF_PROF_ACC_ABS_NOSYNC (g_dsv41_prof + Dsv41Prof.pf_final_head_ns)
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je .prof_pf_end_skip
+    cmp dword [rsp + 0x0004], 0
+    je .prof_pf_end_skip
     call dsv41_prof_end_pf
 .prof_pf_end_skip:
 
@@ -9118,6 +9202,7 @@ dsv41_prefill_layer_major:
     je .read_id
     mov rdi, rbx
     mov esi, [rsp + 0x0000]
+    add esi, [rsp + 0x1368]
     dec esi
     call eng_debug_dump_logits
 .read_id:
@@ -9147,7 +9232,7 @@ dsv41_prefill_layer_major:
     push rax
     call lm_eng_join
     pop rax
-    add rsp, 0x1368
+    add rsp, 0x1378
     pop r15
     pop r14
     pop r13

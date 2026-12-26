@@ -1015,6 +1015,18 @@ dsv41_warm_from_usage:
     mov [r8 + WsEngine.stats + WsStats.ssd_bytes], rax
     mov [r8 + WsEngine.stats + WsStats.vram_evictions], rax
     mov [r8 + WsEngine.stats + WsStats.host_evictions], rax
+    ; Reset per-record LFU hits so warm-up does not satisfy promote_thresh before inference
+    mov r9, [r8 + WsEngine.recs]
+    mov r10d, [r8 + WsEngine.n_records]
+    xor r11d, r11d
+.st_zh:
+    cmp r11d, r10d
+    jae .st_nx
+    mov rax, r11
+    shl rax, 5
+    mov dword [r9 + rax + WsRecState.hits], 0
+    inc r11d
+    jmp .st_zh
 .st_nx:
     inc ecx
     jmp .st_lp

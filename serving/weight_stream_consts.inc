@@ -228,6 +228,7 @@ struc WsEngine
     .odirect:           resd 1      ; +0x1BC 1 if O_DIRECT active (flag or F_GETFL)
     .bounce_buf:        resq 1      ; +0x1C0 4 KiB-aligned mmap bounce buffer (lazy)
     .bounce_sz:         resq 1      ; +0x1C8 size of bounce_buf (slot_bytes + 8192)
-endstruc                            ; total 0x1D0 = 464 bytes
+    .d2h_head_tail:     resq 1      ; +0x1D0 intrusive Pool B D2H list: lo32=head+1, hi32=tail+1
+endstruc                            ; total 0x1D8 = 472 bytes
 
 %endif

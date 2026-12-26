@@ -120,29 +120,31 @@ $(BUILD)/k_stq_%.bin: $(ROOT)/serving/stq/k_stq_%.asm | $(BUILD)
 $(BUILD)/k_stream_copy.bin: $(ROOT)/serving/k_stream_copy.asm | $(BUILD)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) $< -o $@
 
+WS_INC_DEP := $(ROOT)/serving/weight_stream_consts.inc
+
 # --- Host Zero-Libc x86-64 Objects ---
-$(BUILD)/dsv41_main.o: dsv41_main.asm dsv41_engine.inc dsv41_consts.inc | $(BUILD)
+$(BUILD)/dsv41_main.o: dsv41_main.asm dsv41_engine.inc dsv41_consts.inc $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
-$(BUILD)/dsv41_forward.o: dsv41_forward.asm dsv41_engine.inc dsv41_consts.inc dsv41_engram_token_map.bin $(KBINS) | $(BUILD)
+$(BUILD)/dsv41_forward.o: dsv41_forward.asm dsv41_engine.inc dsv41_consts.inc $(WS_INC_DEP) dsv41_engram_token_map.bin $(KBINS) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
-$(BUILD)/dsv41_prefill.o: dsv41_prefill.asm dsv41_engine.inc dsv41_consts.inc | $(BUILD)
+$(BUILD)/dsv41_prefill.o: dsv41_prefill.asm dsv41_engine.inc dsv41_consts.inc $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
-$(BUILD)/dsv41_dspark.o: dsv41_dspark.asm dsv41_engine.inc dsv41_consts.inc | $(BUILD)
+$(BUILD)/dsv41_dspark.o: dsv41_dspark.asm dsv41_engine.inc dsv41_consts.inc $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
-$(BUILD)/dsv41_weights_load.o: dsv41_weights_load.asm dsv41_consts.inc | $(BUILD)
+$(BUILD)/dsv41_weights_load.o: dsv41_weights_load.asm dsv41_consts.inc $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
-$(BUILD)/dsv41_warm.o: dsv41_warm.asm dsv41_consts.inc | $(BUILD)
+$(BUILD)/dsv41_warm.o: dsv41_warm.asm dsv41_consts.inc $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
-$(BUILD)/stq_safetensors.o: stq_safetensors.asm dsv41_consts.inc | $(BUILD)
+$(BUILD)/stq_safetensors.o: stq_safetensors.asm dsv41_consts.inc $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
-$(BUILD)/engram_io.o: engram_io.asm dsv41_consts.inc | $(BUILD)
+$(BUILD)/engram_io.o: engram_io.asm dsv41_consts.inc $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
 $(BUILD)/dsv41_tokenizer.o: dsv41_tokenizer.asm | $(BUILD)
@@ -151,13 +153,13 @@ $(BUILD)/dsv41_tokenizer.o: dsv41_tokenizer.asm | $(BUILD)
 $(BUILD)/kfd_mgpu2.o: $(ROOT)/arch/gfx1201/runtime/kfd_mgpu2.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(RT_INC) $< -o $@
 
-$(BUILD)/weight_stream.o: $(ROOT)/serving/weight_stream.asm | $(BUILD)
+$(BUILD)/weight_stream.o: $(ROOT)/serving/weight_stream.asm $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(SERV_INC) $< -o $@
 
-$(BUILD)/ws_kfd_copy.o: $(ROOT)/serving/ws_kfd_copy.asm | $(BUILD)
+$(BUILD)/ws_kfd_copy.o: $(ROOT)/serving/ws_kfd_copy.asm $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(RT_INC) $(SERV_INC) $< -o $@
 
-$(BUILD)/ws_bridge.o: $(ROOT)/serving/ws_bridge.asm | $(BUILD)
+$(BUILD)/ws_bridge.o: $(ROOT)/serving/ws_bridge.asm $(WS_INC_DEP) | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(RT_INC) $(SERV_INC) $< -o $@
 
 $(ENGINE_BIN): $(ENG_OBJS)
@@ -179,10 +181,10 @@ verify-kernels: $(KBINS)
 	@echo "AMDGPU_VERIFY_OK: 38 kernels"
 
 # --- Standalone Loader C Unit Harness ---
-stq_safetensors.o: stq_safetensors.asm dsv41_consts.inc $(ROOT)/serving/weight_stream_consts.inc
+stq_safetensors.o: stq_safetensors.asm dsv41_consts.inc $(WS_INC_DEP)
 	$(NASM) -I. -I$(ROOT)/serving/ $(NASMFLAGS) $< -o $@
 
-engram_io.o: engram_io.asm dsv41_consts.inc $(ROOT)/serving/weight_stream_consts.inc
+engram_io.o: engram_io.asm dsv41_consts.inc $(WS_INC_DEP)
 	$(NASM) -I. -I$(ROOT)/serving/ $(NASMFLAGS) $< -o $@
 
 $(TEST_BIN): test_dsv41_loader.c $(LOADER_OBJS)

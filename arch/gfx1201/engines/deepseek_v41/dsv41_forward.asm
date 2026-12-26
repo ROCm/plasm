@@ -45,6 +45,7 @@ extern ws_kfd_copy_fini
 extern dsv41_weights_load
 extern dsv41_weights_unload
 extern dsv41_weights_prefetch_batch
+extern dsv41_weights_prefetch_h2d_only
 extern dsv41_weights_resolve_batch
 extern dsv41_weights_unpin_batch
 extern engram_unpack_token_map
@@ -341,10 +342,13 @@ global dsv41_prof_t0
 global dsv41_prof_begin_fn
 global dsv41_prof_end_pf
 global dsv41_prof_end_dec
+global dsv41_prof_end_vfy
 global dsv41_prof_acc_pf_sync
 global dsv41_prof_acc_pf_nosync
 global dsv41_prof_acc_dec_sync
 global dsv41_prof_acc_dec_nosync
+global dsv41_prof_acc_vfy_sync
+global dsv41_prof_acc_vfy_nosync
 global dsv41_prof_acc_abs_sync
 global dsv41_prof_acc_abs_nosync
 
@@ -502,6 +506,35 @@ dsv41_prof_end_dec:
     pop rbp
     ret
 
+dsv41_prof_end_vfy:
+    push rbp
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rbp, rsp
+    and rsp, -16
+    call eng_now_ns
+    sub rax, [g_dsv41_prof + Dsv41Prof.fn_t0]
+    add [g_dsv41_prof + Dsv41Prof.vfy_total_ns], rax
+    mov rsp, rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    pop rbp
+    ret
+
 dsv41_prof_acc_ptr:
     push rbp
     push rbx
@@ -591,6 +624,30 @@ dsv41_prof_acc_dec_nosync:
     push rsi
     mov edi, edi
     lea rsi, [g_dsv41_prof + Dsv41Prof.dec_ns]
+    lea rdi, [rsi + rdi*8]
+    xor esi, esi
+    call dsv41_prof_acc_ptr
+    pop rsi
+    pop rdi
+    ret
+
+dsv41_prof_acc_vfy_sync:
+    push rdi
+    push rsi
+    mov edi, edi
+    lea rsi, [g_dsv41_prof + Dsv41Prof.vfy_ns]
+    lea rdi, [rsi + rdi*8]
+    mov esi, 1
+    call dsv41_prof_acc_ptr
+    pop rsi
+    pop rdi
+    ret
+
+dsv41_prof_acc_vfy_nosync:
+    push rdi
+    push rsi
+    mov edi, edi
+    lea rsi, [g_dsv41_prof + Dsv41Prof.vfy_ns]
     lea rdi, [rsi + rdi*8]
     xor esi, esi
     call dsv41_prof_acc_ptr
@@ -1161,15 +1218,20 @@ eng_widen_dense_f32:
 ; Internal: eng_agg_ssd_reads(ctx [rdi]) -> rax
 ; Returns total aggregate Pool B SSD reads across all 3 size buckets.
 ; ============================================================================
+; Returns aggregate (ssd_reads + h2d_copies) in rax and aggregate Pool A
+; loading_cnt in edx across all buckets (P1-1 GL2_INV barrier tracking).
 eng_agg_ssd_reads:
     xor eax, eax
+    xor edx, edx
     xor ecx, ecx
-    lea rdx, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + WsEngine.stats + WsStats.ssd_reads]
+    lea r8, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets]
 .lp:
     cmp ecx, DSV41_N_BUCKETS
     jae .done
-    add rax, [rdx]
-    add rdx, WsEngine_size
+    add rax, [r8 + WsEngine.stats + WsStats.ssd_reads]
+    add rax, [r8 + WsEngine.stats + WsStats.h2d_copies]
+    add edx, [r8 + WsEngine.pool_vram + WsPool.loading_cnt]
+    add r8, WsEngine_size
     inc ecx
     jmp .lp
 .done:
@@ -1920,6 +1982,8 @@ dsv41_ctx_init:
     mov [rbx + Dsv41Ctx.no_ced], eax
     mov eax, [r12 + Dsv41InitCfg.pf_fp16]
     mov [rbx + Dsv41Ctx.pf_fp16], eax
+    mov eax, [r12 + Dsv41InitCfg.no_prefetch]
+    mov [rbx + Dsv41Ctx.no_prefetch], eax
 %ifndef GFX1151
     mov eax, [r12 + Dsv41InitCfg.pp2]
     mov [rbx + Dsv41Ctx.pp2], eax
@@ -2035,7 +2099,7 @@ dsv41_ctx_init:
     je .load_weights
     lea rdi, [rbx + Dsv41Ctx.kfd_copy]
     mov rsi, [rbx + Dsv41Ctx.k_stream_copy]
-    mov edx, 3                      ; 8 WGs per copy job
+    mov edx, 2                      ; 4 WGs per copy job to limit Queue #2 CU share
     call ws_kfd_copy_init
     test eax, eax
     js .err_copy
@@ -2680,14 +2744,19 @@ dsv41_ctx_init:
     SLICE_ACT engram_raw_w1_va, 6144
     SLICE_ACT engram_raw_s1_va, 256
     SLICE_ACT pp2_copy_jobs_va, 512     ; 16 x 32 B WsCopyJob ring for --pp2 hops
+    SLICE_ACT pred_topk_ids_va, 256     ; L+3 predicted top-6 expert IDs (u32[8*6])
+    SLICE_ACT pred_topk_w_va,   256     ; L+3 predicted top-6 weights (f32[8*6])
+    SLICE_ACT pred_uniq_ids_va, 256     ; L+3 scratch uniq_ids for k_router_top6
+    SLICE_ACT pred_uniq_mask_va,256     ; L+3 scratch uniq_mask for k_router_top6
+    SLICE_ACT pred_uniq_slots_va,256    ; L+3 scratch uniq_slots for k_router_top6
 
-    ; 10. Allocate base batched prefill arenas for min(pf_chunk, 64); B > 64 uses lazy wide arena
+    ; 10. Allocate base batched prefill arenas when 1 < pf_chunk <= 64.
+    ;     Wide/Layer-Major prefill uses lazy g_pf_wide_act_va instead of ctx->pf_act_arena_va.
     mov r14d, [rbx + Dsv41Ctx.pf_chunk]
     cmp r14d, 1
     jbe .build_head_2bit
     cmp r14d, DSV41_MAX_PF_CHUNK
-    jbe .pf_base_ok
-    mov r14d, DSV41_MAX_PF_CHUNK
+    ja .build_head_2bit
 .pf_base_ok:
 
     ; Compute total pf_act_arena_va size = B_cap * 1048576 (1 MiB/tok covers ~945 KiB + align)
@@ -4277,6 +4346,82 @@ dsv41_step_token:
     mov r9d, 1
     call kfd_enqueue
 
+    ; L+3 speculative router prediction (discrete GPU Card 0; rides existing kfd_sync)
+    mov dword [rsp + 0x8C], -1      ; pred_layer = -1 (inactive)
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Ctx.is_unified], 0
+    jne .dec_l3_skip
+    cmp dword [rbx + Dsv41Ctx.no_prefetch], 0
+    jne .dec_l3_skip
+    cmp dword [rbx + Dsv41Ctx.kfd_copy_active], 0
+    je .dec_l3_skip
+    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.pool_a_slots], 0
+    je .dec_l3_skip
+    mov ecx, [rbx + Dsv41Ctx.n_layers]
+    cmp dword [rbx + Dsv41Ctx.pp2], 0
+    je .dec_l3_lim
+    mov ecx, [rbx + Dsv41Ctx.split_layer]
+.dec_l3_lim:
+    lea eax, [r14d + 3]
+    cmp eax, ecx
+    jae .dec_l3_skip
+    mov [rsp + 0x8C], eax           ; pred_layer = L + 3
+    imul rax, rax, Dsv41Layer_size
+    mov r12, [rsp + 0x70]           ; pack_idx
+    lea r12, [r12 + Dsv41PackIndex.layers + rax] ; r12 = &layers[L+3]
+
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.router_logits_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.h_norm_va]
+    mov [rax + 0x08], rdx
+    mov rdx, [r12 + Dsv41Layer.gate_weight + Dsv41DenseRef.gpu_va]
+    mov [rax + 0x10], rdx
+    mov dword [rax + 0x18], DSV41_N_EXPERTS
+    mov dword [rax + 0x1C], DSV41_HIDDEN
+    xor edx, edx
+    cmp byte [r12 + Dsv41Layer.gate_weight + Dsv41DenseRef.dtype], DSV41_DT_F32
+    jne .dec_l3_fl
+    mov edx, 1
+.dec_l3_fl:
+    mov [rax + 0x20], edx
+    mov rdi, [rbx + Dsv41Ctx.k_gate_logits]
+    mov rsi, rax
+    mov edx, DSV41_N_EXPERTS * 128
+    mov ecx, 128
+    mov r8d, 32
+    mov r9d, 1
+    call kfd_enqueue
+
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.pred_topk_ids_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_topk_w_va]
+    mov [rax + 0x08], rdx
+    mov rdx, [rbx + Dsv41Ctx.router_logits_va]
+    mov [rax + 0x10], rdx
+    mov rdx, [r12 + Dsv41Layer.gate_bias + Dsv41DenseRef.gpu_va]
+    mov [rax + 0x18], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_ids_va]
+    mov [rax + 0x20], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_mask_va]
+    mov [rax + 0x28], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_slots_va]
+    mov [rax + 0x30], rdx
+    mov dword [rax + 0x38], DSV41_ROUTED_SCALE_F32
+    mov dword [rax + 0x3C], DSV41_N_EXPERTS
+    mov rdi, [rbx + Dsv41Ctx.k_router_top6]
+    mov rsi, rax
+    mov edx, 32
+    mov ecx, 32
+    xor r8d, r8d
+    mov r9d, 1
+    call kfd_enqueue
+.dec_l3_skip:
+%endif
+
     ; Sync GPU after router so host gets topk_ids and previous layer is done
     call kfd_kick
     call kfd_sync
@@ -4400,15 +4545,46 @@ dsv41_step_token:
     js .err_dispatch
     mov dword [rbx + Dsv41Ctx.has_prev_pins], 1
 
-    ; If any Pool B SSD read occurred, use barrier=3 (GL2_ONLY, no I$ flush); else barrier=1
+    ; P1-1: emit barrier=3 (GL2_INV) whenever ssd_reads + h2d_copies advanced OR
+    ; any Pool A H2D copy is still in flight; only advance last_io_seq once in_flight == 0.
     mov rdi, rbx
     call eng_agg_ssd_reads
-    mov edx, 1
-    cmp rax, [rsp + 0x80]
-    je .gu_bar_ok
-    mov edx, 3
+    mov ecx, 1
+    cmp rax, [rbx + Dsv41Ctx.last_io_seq]
+    jne .gu_bar3
+    test edx, edx
+    jz .gu_bar_ok
+.gu_bar3:
+    mov ecx, 3
+    test edx, edx
+    jnz .gu_bar_ok
+    mov [rbx + Dsv41Ctx.last_io_seq], rax
 .gu_bar_ok:
-    mov [rsp + 0x88], edx
+    mov [rsp + 0x88], ecx
+
+%ifndef GFX1151
+    ; Fire L+3 async Pool B -> Pool A H2D prefetch (non-blocking, Queue #2 overlaps L..L+2)
+    mov eax, [rsp + 0x8C]
+    test eax, eax
+    js .dec_l3_pf_done
+    imul eax, eax, DSV41_N_EXPERTS
+    mov rdx, [rbx + Dsv41Ctx.pred_topk_ids_va]
+    xor ecx, ecx
+.dec_l3_map:
+    cmp ecx, DSV41_TOP_K
+    jae .dec_l3_fire
+    mov r8d, [rdx + rcx*4]
+    add r8d, eax
+    mov [rsp + 0x90 + rcx*4], r8d
+    inc ecx
+    jmp .dec_l3_map
+.dec_l3_fire:
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rsp + 0x90]
+    mov edx, DSV41_TOP_K
+    call dsv41_weights_prefetch_h2d_only
+.dec_l3_pf_done:
+%endif
 
     ; Populate STQ PAIR1 per-expert pointer & rate tables in coherent GTT
     mov eax, r14d

@@ -54,14 +54,15 @@ default rel
 
 %define ENGRAM_ASYNC_CTX_SZ   65536
 %define ENGRAM_ASYNC_MAX_ROWS 7680
-%define AC_UNIQ_IDS           0x0000            ; u32[64]  (256 B)
-%define AC_W_PADS             0x0100            ; u32[64]  (256 B)
-%define AC_S_PADS             0x0200            ; u32[64]  (256 B)
-%define AC_MIN_OK             0x0300            ; u64[128] (1024 B)
-%define AC_WAVE_END           0x0700            ; u32
-%define AC_SQES_REM_SUB       0x0704            ; u32
-%define AC_MISSED             0x0800            ; u32[7680] (30720 B)
-%define AC_ROW_IDS            0x8000            ; u32[7680] (30720 B)
+%define IOSQE_ASYNC_BIT       0x10              ; offload O_DIRECT read SQEs to io-wq workers
+%define AC_UNIQ_IDS           0x0000            ; u32[128] (512 B)
+%define AC_W_PADS             0x0200            ; u32[128] (512 B)
+%define AC_S_PADS             0x0400            ; u32[128] (512 B)
+%define AC_MIN_OK             0x0600            ; u64[256] (2048 B)
+%define AC_WAVE_END           0x0E00            ; u32
+%define AC_SQES_REM_SUB       0x0E04            ; u32
+%define AC_MISSED             0x1000            ; u32[7680] (30720 B)
+%define AC_ROW_IDS            0x8800            ; u32[7680] (30720 B; ends at 0x10000)
 
 ; Copy rcx bytes from rsi -> rdi using rep movsq (256B = 32 qwords, 8B = 1 qword)
 ; with a byte tail only if len is not a multiple of 8. Clobbers rax, rcx, rsi, rdi.
@@ -1765,8 +1766,8 @@ engram_read_wave:
     ;   -0x48: s_head_pads
     ;   -0x50: n_uniq
     ;   -0x58: n_sqes
-    ;   -0x458..-0x59: min_ok[128] (u64, 1024 B)
-    sub rsp, 0x468
+    ;   -0x858..-0x59: min_ok[256] (u64, 2048 B)
+    sub rsp, 0x868
     mov rbx, rdi                    ; tab
     mov [rbp - 0x38], rsi
     mov [rbp - 0x50], edx
@@ -1801,7 +1802,7 @@ engram_read_wave:
     mov r9, rax
     and r9, ~DSV41_PAGE_MASK        ; aligned_off
     lea r10, [r8 + rcx]             ; min_ok = head_pad + w_row
-    mov [rbp - 0x458 + r14*8], r10
+    mov [rbp - 0x858 + r14*8], r10
     lea r11, [r10 + DSV41_PAGE_MASK]
     and r11, ~DSV41_PAGE_MASK       ; aligned_len (4096 or 8192)
 
@@ -1822,6 +1823,7 @@ engram_read_wave:
     mov qword [rax + 48], 0
     mov qword [rax + 56], 0
     mov byte [rax + 0], IORING_OP_READ
+    mov byte [rax + 1], IOSQE_ASYNC_BIT
     mov edx, [rbx + EngramTable.fd]
     mov [rax + 4], edx
     mov [rax + 8], r9               ; off
@@ -1851,7 +1853,7 @@ engram_read_wave:
     mov r9, rax
     and r9, ~DSV41_PAGE_MASK
     lea r10, [r8 + rcx]
-    mov [rbp - 0x458 + r14*8], r10
+    mov [rbp - 0x858 + r14*8], r10
     lea r11, [r10 + DSV41_PAGE_MASK]
     and r11, ~DSV41_PAGE_MASK
 
@@ -1870,6 +1872,7 @@ engram_read_wave:
     mov qword [rax + 48], 0
     mov qword [rax + 56], 0
     mov byte [rax + 0], IORING_OP_READ
+    mov byte [rax + 1], IOSQE_ASYNC_BIT
     mov edx, [rbx + EngramTable.fd]
     mov [rax + 4], edx
     mov [rax + 8], r9
@@ -1934,7 +1937,7 @@ engram_read_wave:
     cmp edi, 0
     jl .erw_cqe_bad
     movsxd rdi, edi
-    cmp rdi, [rbp - 0x458 + rsi*8]
+    cmp rdi, [rbp - 0x858 + rsi*8]
     jae .erw_cqe_ok
 .erw_cqe_bad:
     mov r12d, 1
@@ -2039,7 +2042,7 @@ engram_read_wave:
 .erw_err_read:
     mov eax, DSV41_ERR_READ
 .erw_ret:
-    add rsp, 0x468
+    add rsp, 0x868
     pop r15
     pop r14
     pop r13
@@ -2064,9 +2067,9 @@ engram_table_read_rows:
     ; Stack locals:
     ;   -0x38: row_ids, -0x40: out_w, -0x48: out_s, -0x50: count, -0x4C: n_miss
     ;   -0x58: missed_buf, -0x60: missed_mmap_sz
-    ;   -0x160: uniq_ids[64], -0x260: w_pads[64], -0x360: s_pads[64]
-    ;   -0x760: stack_missed[256]
-    sub rsp, 0x778
+    ;   -0x260: uniq_ids[128], -0x460: w_pads[128], -0x660: s_pads[128]
+    ;   -0xA60: stack_missed[256]
+    sub rsp, 0xA78
     mov rbx, rdi                    ; tab
     mov [rbp - 0x38], rsi
     mov [rbp - 0x50], edx
@@ -2080,7 +2083,7 @@ engram_table_read_rows:
     ; Choose stack or mmap buffer for missed indices
     cmp edx, 256
     ja .etr_mmap_miss
-    lea rax, [rbp - 0x760]
+    lea rax, [rbp - 0xA60]
     mov [rbp - 0x58], rax
     jmp .etr_lookup
 .etr_mmap_miss:
@@ -2150,14 +2153,14 @@ engram_table_read_rows:
 .etr_dedup:
     cmp edx, r13d
     jae .etr_new_u
-    cmp [rbp - 0x160 + rdx*4], esi
+    cmp [rbp - 0x260 + rdx*4], esi
     je .etr_col_nxt                 ; duplicate in wave
     inc edx
     jmp .etr_dedup
 .etr_new_u:
     cmp r13d, DSV41_ENGRAM_BATCH_MAX
     jae .etr_do_read                ; wave full
-    mov [rbp - 0x160 + r13*4], esi
+    mov [rbp - 0x260 + r13*4], esi
     inc r13d
 .etr_col_nxt:
     inc r14d
@@ -2166,10 +2169,10 @@ engram_table_read_rows:
 .etr_do_read:
     ; Read n_uniq distinct rows via io_uring / pread64
     mov rdi, rbx
-    lea rsi, [rbp - 0x160]
+    lea rsi, [rbp - 0x260]
     mov edx, r13d
-    lea rcx, [rbp - 0x260]
-    lea r8, [rbp - 0x360]
+    lea rcx, [rbp - 0x460]
+    lea r8, [rbp - 0x660]
     call engram_read_wave
     test eax, eax
     js .etr_cleanup_err
@@ -2187,7 +2190,7 @@ engram_table_read_rows:
     ; Find u in uniq_ids[0..n_uniq-1]
     xor edx, edx
 .etr_find_u:
-    cmp [rbp - 0x160 + rdx*4], esi
+    cmp [rbp - 0x260 + rdx*4], esi
     je .etr_got_u
     inc edx
     jmp .etr_find_u
@@ -2209,7 +2212,7 @@ engram_table_read_rows:
     mov rsi, r9
     shl rsi, 14
     add rsi, [rbx + EngramTable.bounce_buf]
-    mov eax, [rbp - 0x260 + r9*4]   ; head_pad
+    mov eax, [rbp - 0x460 + r9*4]   ; head_pad
     add rsi, rax
     ENGRAM_COPY_QWORDS
 
@@ -2227,7 +2230,7 @@ engram_table_read_rows:
     shl rsi, 14
     add rsi, 8192
     add rsi, [rbx + EngramTable.bounce_buf]
-    mov eax, [rbp - 0x360 + r9*4]   ; head_pad_s
+    mov eax, [rbp - 0x660 + r9*4]   ; head_pad_s
     add rsi, rax
     ENGRAM_COPY_QWORDS
 
@@ -2267,7 +2270,7 @@ engram_table_read_rows:
     syscall
 .etr_ret:
     mov eax, ebx
-    add rsp, 0x778
+    add rsp, 0xA78
     pop r15
     pop r14
     pop r13
@@ -2277,7 +2280,7 @@ engram_table_read_rows:
     ret
 .etr_ok_fast:
     xor eax, eax
-    add rsp, 0x778
+    add rsp, 0xA78
     pop r15
     pop r14
     pop r13
@@ -2458,6 +2461,7 @@ engram_table_submit_async:
     mov qword [rax + 48], 0
     mov qword [rax + 56], 0
     mov byte [rax + 0], IORING_OP_READ
+    mov byte [rax + 1], IOSQE_ASYNC_BIT
     mov edx, [rbx + EngramTable.fd]
     mov [rax + 4], edx
     mov [rax + 8], r9
@@ -2504,6 +2508,7 @@ engram_table_submit_async:
     mov qword [rax + 48], 0
     mov qword [rax + 56], 0
     mov byte [rax + 0], IORING_OP_READ
+    mov byte [rax + 1], IOSQE_ASYNC_BIT
     mov edx, [rbx + EngramTable.fd]
     mov [rax + 4], edx
     mov [rax + 8], r9

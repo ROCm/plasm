@@ -24,16 +24,42 @@ extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
 extern dsv41_weights_prefetch_batch
+extern dsv41_weights_prefetch_h2d_only
 extern dsv41_weights_resolve_batch
 extern dsv41_weights_unpin_batch
 extern engram_hash_rows
 extern engram_table_submit_async
 extern engram_table_reap_async
 extern eng_alloc_karg
+extern g_dsv41_prof
+extern dsv41_prof_begin_fn
+extern dsv41_prof_end_vfy
+extern dsv41_prof_acc_vfy_sync
+extern dsv41_prof_acc_vfy_nosync
 %ifndef GFX1151
 extern eng_pp2_set_dev
 extern eng_pp2_copy
 %endif
+
+%macro VFY_PROF_ACC_SYNC 1
+    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
+    je %%skip
+    push rdi
+    mov edi, (%1)
+    call dsv41_prof_acc_vfy_sync
+    pop rdi
+%%skip:
+%endmacro
+
+%macro VFY_PROF_ACC_NOSYNC 1
+    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
+    je %%skip
+    push rdi
+    mov edi, (%1)
+    call dsv41_prof_acc_vfy_nosync
+    pop rdi
+%%skip:
+%endmacro
 
 section .rodata
 
@@ -65,15 +91,20 @@ global dsv41_dspark_choose_width
 ; ============================================================================
 ; Internal: ds_agg_ssd_reads(ctx [rdi]) -> rax
 ; ============================================================================
+; Returns aggregate (ssd_reads + h2d_copies) in rax and aggregate Pool A
+; loading_cnt in edx across all buckets (P1-1 GL2_INV barrier tracking).
 ds_agg_ssd_reads:
     xor eax, eax
+    xor edx, edx
     xor ecx, ecx
-    lea rdx, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + WsEngine.stats + WsStats.ssd_reads]
+    lea r8, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets]
 .lp:
     cmp ecx, DSV41_N_BUCKETS
     jae .done
-    add rax, [rdx]
-    add rdx, WsEngine_size
+    add rax, [r8 + WsEngine.stats + WsStats.ssd_reads]
+    add rax, [r8 + WsEngine.stats + WsStats.h2d_copies]
+    add edx, [r8 + WsEngine.pool_vram + WsPool.loading_cnt]
+    add r8, WsEngine_size
     inc ecx
     jmp .lp
 .done:
@@ -1420,8 +1451,8 @@ dsv41_step_verify:
     push r13
     push r14
     push r15
-    sub rsp, 712
-    ; Stack locals (712 B; 16-byte aligned):
+    sub rsp, 904
+    ; Stack locals (904 B; 16-byte aligned; +0x2B4=pred_layer, +0x2C8=pred_recs[48]):
     ;   +0x000 B, +0x004 pos0, +0x008 out_next_toks, +0x010 pack_idx
     ;   +0x018 cur_si, +0x01C cur_ratio, +0x020 max_seen, +0x024 n_emit, +0x028 n_uniq, +0x02C cur_t
     ;   +0x030 freqs_va, +0x038 seen_t, +0x03C n_blocks_t, +0x040 use_cand_t
@@ -1444,6 +1475,14 @@ dsv41_step_verify:
     mov [rsp + 0x010], rbp
     mov qword [rbx + Dsv41Ctx.ds_vfy_cand_active], 0
     mov dword [rbx + Dsv41Ctx.engram_async_mask], 0
+
+    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
+    je .vfy_prof_start_done
+    inc qword [g_dsv41_prof + Dsv41Prof.vfy_rounds]
+    mov eax, edx
+    add [g_dsv41_prof + Dsv41Prof.vfy_rows], rax
+    call dsv41_prof_begin_fn
+.vfy_prof_start_done:
 
     ; Copy tok_ids[0..B-1] into coherent GTT ds_tok_ids_va
     mov rdi, [rbx + Dsv41Ctx.ds_tok_ids_va]
@@ -1609,6 +1648,7 @@ dsv41_step_verify:
     mov r8d, 256
     mov r9d, 1                      ; agent BAR (uncached GTT tok_ids)
     call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_EMBED_ENGRAM
 
     ; ========================================================================
     ; 3. 40-layer backbone loop (r14d = L, r15 = &idx->layers[L])
@@ -1691,7 +1731,7 @@ dsv41_step_verify:
     xor r8d, r8d
     call eng_pp2_copy
     cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
-    jbe .vfy_pp2_l20_done
+    jbe .vfy_pp2_l20_prof
     mov eax, [rsp + 0x004]          ; pos0
     shl rax, 10
     mov rdx, [rbx + Dsv41Ctx.comp_kv_va + 3*8]
@@ -1712,6 +1752,8 @@ dsv41_step_verify:
     mov rsi, [rbx + Dsv41Ctx.hop_idx_k3_va]
     xor r8d, r8d
     call eng_pp2_copy
+.vfy_pp2_l20_prof:
+    VFY_PROF_ACC_SYNC PROF_VFY_PP2_HOP
 .vfy_pp2_l20_done:
 %endif
 
@@ -1869,6 +1911,7 @@ dsv41_step_verify:
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_EMBED_ENGRAM
 
     ; 3b. Capture DSpark target mean(x_hc) when entering layers 37, 38, 39
 .vfy_target_cap:
@@ -2132,6 +2175,7 @@ dsv41_step_verify:
     mov r8d, 64
     mov r9d, 1
     call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_ATTN_PROJ
 
     ; 3e. Indexer pass (INDEX_SOURCE && max_seen > 0)
     test dword [r15 + Dsv41Layer.flags], DSV41_LF_INDEX_SOURCE
@@ -2234,7 +2278,7 @@ dsv41_step_verify:
 .vfy_it_lp:
     mov r12d, [rsp + 0x02C]
     cmp r12d, [rsp + 0x000]
-    jae .vfy_csa
+    jae .vfy_idx_prof_done
     mov eax, [rsp + 0x004]
     add eax, r12d
     inc eax
@@ -2408,6 +2452,9 @@ dsv41_step_verify:
     inc dword [rsp + 0x02C]
     jmp .vfy_it_lp
 
+.vfy_idx_prof_done:
+    VFY_PROF_ACC_SYNC PROF_VFY_INDEXER
+
     ; 3f. Batched BF16 WMMA CSA/MLA Attention (Split-K=2 for B<=6 using ds_vfy_split_buf_va) + wo_a + wo_b + mHC Post-Attn
 .vfy_csa:
     mov rdi, rbx
@@ -2504,6 +2551,7 @@ dsv41_step_verify:
     mov r9d, 1
     call kfd_enqueue
 .vfy_csa_done:
+    VFY_PROF_ACC_SYNC PROF_VFY_CSA
 
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wo_a]
@@ -2547,6 +2595,7 @@ dsv41_step_verify:
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_ATTN_OUT
 
     ; 3g. mHC Pre-FFN + Gate logits + Router top-6 (sync early for NVMe overlap)
     mov rdi, rbx
@@ -2647,10 +2696,90 @@ dsv41_step_verify:
     mov r9d, 1
     call kfd_enqueue
 
+    ; L+3 speculative router prediction (discrete GPU Card 0; rides existing kfd_sync)
+    mov dword [rsp + 0x2B4], -1     ; pred_layer = -1 (inactive)
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Ctx.is_unified], 0
+    jne .vfy_l3_skip
+    cmp dword [rbx + Dsv41Ctx.no_prefetch], 0
+    jne .vfy_l3_skip
+    cmp dword [rbx + Dsv41Ctx.kfd_copy_active], 0
+    je .vfy_l3_skip
+    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.pool_a_slots], 0
+    je .vfy_l3_skip
+    mov ecx, [rbx + Dsv41Ctx.n_layers]
+    cmp dword [rbx + Dsv41Ctx.pp2], 0
+    je .vfy_l3_lim
+    mov ecx, [rbx + Dsv41Ctx.split_layer]
+.vfy_l3_lim:
+    lea eax, [r14d + 3]
+    cmp eax, ecx
+    jae .vfy_l3_skip
+    mov [rsp + 0x2B4], eax          ; pred_layer = L + 3
+    imul rax, rax, Dsv41Layer_size
+    mov r12, [rsp + 0x010]          ; pack_idx
+    lea r12, [r12 + Dsv41PackIndex.layers + rax] ; r12 = &layers[L+3]
+
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_router_logits_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov [rax + 0x08], rdx
+    mov rdx, [r12 + Dsv41Layer.gate_weight + Dsv41DenseRef.gpu_va]
+    mov [rax + 0x10], rdx
+    mov ecx, [rsp + 0x000]
+    mov [rax + 0x50], ecx
+    mov dword [rax + 0x54], DSV41_HIDDEN
+    mov dword [rax + 0x58], DSV41_N_EXPERTS
+    mov dword [rax + 0x5C], 3
+    mov dword [rax + 0x60], 0
+    xor edx, edx
+    cmp byte [r12 + Dsv41Layer.gate_weight + Dsv41DenseRef.dtype], DSV41_DT_F32
+    jne .vfy_l3_fl
+    mov edx, 1
+.vfy_l3_fl:
+    mov [rax + 0x64], edx
+    mov edx, ecx
+    imul edx, edx, (DSV41_N_EXPERTS / 8) * 256
+    mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 256
+    mov r9d, 1
+    call kfd_enqueue
+
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.pred_topk_ids_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_topk_w_va]
+    mov [rax + 0x08], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_router_logits_va]
+    mov [rax + 0x10], rdx
+    mov rdx, [r12 + Dsv41Layer.gate_bias + Dsv41DenseRef.gpu_va]
+    mov [rax + 0x18], rdx
+    mov ecx, [rsp + 0x000]
+    mov [rax + 0x50], ecx
+    mov dword [rax + 0x58], DSV41_N_EXPERTS
+    mov dword [rax + 0x5C], 3
+    mov dword [rax + 0x60], 1
+    mov dword [rax + 0x68], DSV41_ROUTED_SCALE_F32
+    mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
+    mov rsi, rax
+    mov edx, 256
+    mov ecx, 256
+    mov r8d, 256
+    mov r9d, 1
+    call kfd_enqueue
+.vfy_l3_skip:
+%endif
+
     ; Sync GPU -> IMMEDIATELY kick overlapped shared expert -> host unpin/dedup/prefetch/resolve
     call kfd_kick
     call kfd_sync
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+    VFY_PROF_ACC_NOSYNC PROF_VFY_ROUTER_SHEXP
 
     ; 1. Enqueue & kick shared expert FIRST (w1 @ 0 KiB + w3 @ 512 KiB concurrent)
     mov r12d, 4
@@ -2728,6 +2857,7 @@ dsv41_step_verify:
 .vfy_sh2:
     call ds_spec1_batch
     call kfd_kick
+    VFY_PROF_ACC_SYNC PROF_VFY_ROUTER_SHEXP
 
     ; 2. Unpin prior-step experts (see dsv41_forward.asm)
     mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
@@ -2827,15 +2957,62 @@ dsv41_step_verify:
     mov eax, [rsp + 0x028]
     mov [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], eax
 
-    ; Use barrier=3 (GL2_ONLY, no I$ flush) only when SSD misses occurred; else barrier=1
+    ; P1-1: emit barrier=3 (GL2_INV) whenever ssd_reads + h2d_copies advanced OR
+    ; any Pool A H2D copy is still in flight; only advance last_io_seq once in_flight == 0.
     mov rdi, rbx
     call ds_agg_ssd_reads
-    mov edx, 1
-    cmp rax, [rsp + 0x2A8]
-    je .vfy_bar_ok
-    mov edx, 3
+    mov ecx, 1
+    cmp rax, [rbx + Dsv41Ctx.last_io_seq]
+    jne .vfy_bar3
+    test edx, edx
+    jz .vfy_bar_ok
+.vfy_bar3:
+    mov ecx, 3
+    test edx, edx
+    jnz .vfy_bar_ok
+    mov [rbx + Dsv41Ctx.last_io_seq], rax
 .vfy_bar_ok:
-    mov [rsp + 0x2B0], edx
+    mov [rsp + 0x2B0], ecx
+
+%ifndef GFX1151
+    ; Fire L+3 async Pool B -> Pool A H2D prefetch (deduped across B rows; overlaps L..L+2)
+    mov r8d, [rsp + 0x2B4]
+    test r8d, r8d
+    js .vfy_l3_pf_done
+    imul r8d, r8d, DSV41_N_EXPERTS  ; base_rec = (L + 3) * 384
+    mov r9d, [rsp + 0x000]
+    imul r9d, r9d, DSV41_TOP_K      ; total predicted slots = B * 6
+    mov r10, [rbx + Dsv41Ctx.pred_topk_ids_va]
+    lea r11, [rsp + 0x2C8]          ; pred_recs[48]
+    xor edx, edx                    ; n_pred = 0
+    xor ecx, ecx                    ; i = 0 .. B*6-1
+.vfy_l3_dd:
+    cmp ecx, r9d
+    jae .vfy_l3_fire
+    mov esi, [r10 + rcx*4]
+    add esi, r8d                    ; rec_id = (L+3)*384 + e
+    xor edi, edi
+.vfy_l3_chk:
+    cmp edi, edx
+    jae .vfy_l3_add
+    cmp [r11 + rdi*4], esi
+    je .vfy_l3_nx
+    inc edi
+    jmp .vfy_l3_chk
+.vfy_l3_add:
+    mov [r11 + rdx*4], esi
+    inc edx
+.vfy_l3_nx:
+    inc ecx
+    jmp .vfy_l3_dd
+.vfy_l3_fire:
+    test edx, edx
+    jz .vfy_l3_pf_done
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rsp + 0x2C8]
+    call dsv41_weights_prefetch_h2d_only
+.vfy_l3_pf_done:
+%endif
 
     ; Fill per-unique PAIR1 ptr/rate tables
     mov eax, r14d
@@ -2914,6 +3091,7 @@ dsv41_step_verify:
     mov rdx, [rbx + Dsv41Ctx.uniq_mask_va]
     mov dword [rdx + rax*4], 0
     sfence
+    VFY_PROF_ACC_NOSYNC PROF_VFY_MOE_RESOLVE_IO
 
     ; Deduplicated single-read PAIR1 MoE GU (B, topk=6, n_uniq)
     mov rdi, rbx
@@ -2957,6 +3135,7 @@ dsv41_step_verify:
     mov r8d, 4096
     mov r9d, [rsp + 0x2B0]          ; 3 (GL2_ONLY) if SSD miss, else 1 (BAR)
     call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_MOE_GU
 
     ; Deduplicated single-read PAIR1 MoE DN (B, topk=6, split_u=6)
     mov rdi, rbx
@@ -3021,6 +3200,7 @@ dsv41_step_verify:
     xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_MOE_DN
 
     ; mHC Post-FFN (pf_glue mode=2, B)
     mov rdi, rbx
@@ -3046,6 +3226,7 @@ dsv41_step_verify:
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_FFN_POST
 
     inc r14d
     jmp .vfy_ly_lp
@@ -3114,7 +3295,7 @@ dsv41_step_verify:
     xor r8d, r8d
     call eng_pp2_copy
     cmp dword [rbx + Dsv41Ctx.ds_active], 0
-    je .vfy_pp2_ret_done
+    je .vfy_pp2_ret_prof
     mov ecx, [rsp + 0x000]
     imul rcx, rcx, 15360 * 4
     mov rdi, rbx
@@ -3122,6 +3303,8 @@ dsv41_step_verify:
     mov rdx, [rbx + Dsv41Ctx.ds_targets_va]
     xor r8d, r8d
     call eng_pp2_copy
+.vfy_pp2_ret_prof:
+    VFY_PROF_ACC_SYNC PROF_VFY_PP2_HOP
 .vfy_pp2_ret_done:
 %endif
 
@@ -3335,6 +3518,7 @@ dsv41_step_verify:
     call kfd_kick
     call kfd_sync
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+    VFY_PROF_ACC_NOSYNC PROF_VFY_HEAD
 
     mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
     test edx, edx
@@ -3359,6 +3543,10 @@ dsv41_step_verify:
     jmp .vfy_ro_lp
 
 .vfy_ok:
+    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
+    je .vfy_ok_go
+    call dsv41_prof_end_vfy
+.vfy_ok_go:
     xor eax, eax
     jmp .vfy_ret
 .vfy_err_param:
@@ -3387,7 +3575,7 @@ dsv41_step_verify:
 .vfy_err_dret:
     mov eax, DSV41_ENG_ERR_DISPATCH
 .vfy_ret:
-    add rsp, 712
+    add rsp, 904
     pop r15
     pop r14
     pop r13

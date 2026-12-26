@@ -95,6 +95,32 @@ times (256 - 64) db 0
     R4_V_DUAL_DOT2ACC_F32_F16 %1, 25, %4, %2, 26, %3
 %endmacro
 
+; Bit-exact B=1 VOPD dual-issue for odd token (acc1 even, acc0 odd)
+%macro DOT_TILE_1TOK_DUAL_REV 4
+    R4_V_DUAL_DOT2ACC_F32_F16 %1, 27, %4, %2, 24, %3
+    R4_V_DUAL_DOT2ACC_F32_F16 %1, 26, %3, %2, 25, %4
+%endmacro
+
+; Dot active tokens in mask s13 using bit-exact B=1 VOPD dual-issue for every active token.
+; acc1 is stored in slot 16+(t^1) so (acc0, acc1) have opposite parity.
+%macro DOT_ACTIVE_PAIRS 1
+%assign _t 0
+%rep 8
+    R4_S_BITCMP1_B32     13, R_IMM(_t)
+    R4_S_CBRANCH_SCC0    .dap_dn_%1_%[_t]
+    R4_DS_LOAD_B32       30, 41, (_t * 256 + 0)
+    R4_DS_LOAD_B32       31, 41, (_t * 256 + 16)
+    R4_S_WAIT_DSCNT      0
+%if (_t & 1) == 0
+    DOT_TILE_1TOK_DUAL     (8 + _t), (16 + (_t ^ 1)), 30, 31
+%else
+    DOT_TILE_1TOK_DUAL_REV (16 + (_t ^ 1)), (8 + _t), 30, 31
+%endif
+.dap_dn_%1_%[_t]:
+%assign _t (_t + 1)
+%endrep
+%endmacro
+
 ; Fast bit-exact PAIR1 4-pair decode for n <= 32 (lo32=v33 -> v24..v27).
 %macro PAIR1_DECODE_4_LO32 0
     R4_V_LSHRREV_B32_E32 24, 37, 33
@@ -435,11 +461,22 @@ times (256 - 64) db 0
 
 .kb_loop:
     R4_S_BITCMP1_B32     13, 16
-    R4_S_CBRANCH_SCC0    .skip_rot
+    R4_S_CBRANCH_SCC0    .kb_pf_w_only
 
     R4_GLOBAL_LOAD_B128  24, 40, 10, 0
     R4_GLOBAL_LOAD_B64   28, 6,  8,  0
-    R4_S_WAIT_LOADCNT    0
+
+.kb_pf_w_only:
+    R4_GLOBAL_LOAD_B32   47, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_GLOBAL_LOAD_B32   43, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+
+    R4_S_BITCMP1_B32     13, 16
+    R4_S_CBRANCH_SCC0    .skip_rot
+    R4_S_WAIT_LOADCNT    2
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
     R4_V_LSHRREV_B32_E32 31, R_IMM(16), 29
@@ -462,15 +499,9 @@ times (256 - 64) db 0
     R4_V_CVT_PK_RTZ_F16_F32_E32 28, R_VSRC(24), 25
     R4_V_CVT_PK_RTZ_F16_F32_E32 29, R_VSRC(26), 27
     R4_DS_STORE_B64      7, 28, 0
+    R4_S_WAIT_DSCNT      0
 
 .skip_rot:
-    R4_GLOBAL_LOAD_B32   47, 2, 6, 0
-    R4_S_ADD_CO_U32      6,  6, 22
-    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_GLOBAL_LOAD_B32   43, 2, 6, 0
-    R4_S_ADD_CO_U32      6,  6, 22
-    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
     R4_S_ADD_CO_U32      8,  8,  28
@@ -480,6 +511,52 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32         27, R_IMM(0)
     R4_V_MOV_B32_E32     41, R_VSRC(5)
+
+    R4_S_CMP_LT_U32      R_IMM(32), 40
+    R4_S_CBRANCH_SCC1    .kt_loop
+
+.kt_loop_lo32:
+    ; --- Tile A (v47, n <= 32) ---
+    R4_S_WAIT_LOADCNT    1
+    R4_DS_BPERMUTE_B32   32, 3,  47
+    R4_DS_BPERMUTE_B32   33, 4,  47
+    R4_S_WAIT_DSCNT      0
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .no_tpf_a32
+    R4_GLOBAL_LOAD_B32   47, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+.no_tpf_a32:
+    R4_V_ALIGNBIT_B32    33, R_VSRC(33), R_VSRC(32), R_VSRC(45)
+    PAIR1_DECODE_4_LO32
+    DOT_ACTIVE_PAIRS     a32
+    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
+
+    ; --- Tile B (v43, n <= 32) ---
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .wait_b0_32
+    R4_S_WAIT_LOADCNT    1
+    R4_S_BRANCH          .wait_b_ok32
+.wait_b0_32:
+    R4_S_WAIT_LOADCNT    0
+.wait_b_ok32:
+    R4_DS_BPERMUTE_B32   32, 3,  43
+    R4_DS_BPERMUTE_B32   33, 4,  43
+    R4_S_WAIT_DSCNT      0
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .no_tpf_b32
+    R4_GLOBAL_LOAD_B32   43, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+.no_tpf_b32:
+    R4_V_ALIGNBIT_B32    33, R_VSRC(33), R_VSRC(32), R_VSRC(45)
+    PAIR1_DECODE_4_LO32
+    DOT_ACTIVE_PAIRS     b32
+    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
+    R4_S_ADD_CO_U32      27, 27, R_IMM(1)
+    R4_S_CMP_LT_U32      27, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .kt_loop_lo32
+    R4_S_BRANCH          .kb_next_multi
 
 .kt_loop:
     ; --- Tile A (v47) ---
@@ -500,18 +577,7 @@ times (256 - 64) db 0
     R4_V_ALIGNBIT_B32    32, R_VSRC(34), R_VSRC(33), R_VSRC(45)
     R4_V_MOV_B32_E32     33, R_VSRC(28)
     PAIR1_DECODE_4_UNSCALED
-
-%assign _t 0
-%rep 8
-    R4_S_BITCMP1_B32     13, R_IMM(_t)
-    R4_S_CBRANCH_SCC0    .skip_dota_%[_t]
-    R4_DS_LOAD_B32       30, 41, (_t * 256 + 0)
-    R4_DS_LOAD_B32       31, 41, (_t * 256 + 16)
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_1TOK        (8 + _t), (16 + _t), 30, 31
-.skip_dota_%[_t]:
-%assign _t (_t + 1)
-%endrep
+    DOT_ACTIVE_PAIRS     a64
 
     R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
 
@@ -539,24 +605,14 @@ times (256 - 64) db 0
     R4_V_ALIGNBIT_B32    32, R_VSRC(34), R_VSRC(33), R_VSRC(45)
     R4_V_MOV_B32_E32     33, R_VSRC(28)
     PAIR1_DECODE_4_UNSCALED
-
-%assign _t 0
-%rep 8
-    R4_S_BITCMP1_B32     13, R_IMM(_t)
-    R4_S_CBRANCH_SCC0    .skip_dotb_%[_t]
-    R4_DS_LOAD_B32       30, 41, (_t * 256 + 0)
-    R4_DS_LOAD_B32       31, 41, (_t * 256 + 16)
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_1TOK        (8 + _t), (16 + _t), 30, 31
-.skip_dotb_%[_t]:
-%assign _t (_t + 1)
-%endrep
+    DOT_ACTIVE_PAIRS     b64
 
     R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
     R4_S_ADD_CO_U32      27, 27, R_IMM(1)
     R4_S_CMP_LT_U32      27, R_IMM(4)
     R4_S_CBRANCH_SCC1    .kt_loop
 
+.kb_next_multi:
     R4_S_BARRIER
     R4_S_ADD_CO_U32      26, 26, R_IMM(1)
     R4_S_CMP_LT_U32      26, 17
@@ -831,7 +887,7 @@ times (256 - 64) db 0
 %rep 8
     R4_S_BITCMP1_B32     13, R_IMM(_t)
     R4_S_CBRANCH_SCC0    .skip_red_%[_t]
-    STQ_K_RED4_2         (8 + _t), (16 + _t)
+    STQ_K_RED4_2         (8 + _t), (16 + (_t ^ 1))
 .skip_red_%[_t]:
 %assign _t (_t + 1)
 %endrep
@@ -850,8 +906,8 @@ times (256 - 64) db 0
 %rep 8
     R4_S_BITCMP1_B32     13, R_IMM(_t)
     R4_S_CBRANCH_SCC0    .skip_st_%[_t]
-    R4_DS_STORE_B32      29, (8  + _t), (_t * 512 + 0)
-    R4_DS_STORE_B32      29, (16 + _t), (_t * 512 + 32)
+    R4_DS_STORE_B32      29, (8  + _t),       (_t * 512 + 0)
+    R4_DS_STORE_B32      29, (16 + (_t ^ 1)), (_t * 512 + 32)
 .skip_st_%[_t]:
 %assign _t (_t + 1)
 %endrep

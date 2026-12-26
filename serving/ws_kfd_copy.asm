@@ -306,9 +306,19 @@ ws_kfd_copy_submit:
     cmp eax, WS_COPY_MAX_JOBS
     jb .sub_room
     cmp dword [rbx + WsKfdCopy.open_count], 0
-    je .sub_wrap
+    je .sub_drain_wrap
     mov rdi, rbx
     call ws_kfd_copy_flush
+.sub_drain_wrap:
+    ; P0-6: drain in-flight GPU jobs before wrapping va_jobs cursor back to 0
+    mov r8, [rbx + WsKfdCopy.va_sig]
+    mov r9, [rbx + WsKfdCopy.next_ticket]
+.sub_wrap_wait:
+    lfence
+    cmp [r8], r9
+    jae .sub_wrap
+    pause
+    jmp .sub_wrap_wait
 .sub_wrap:
     mov dword [rbx + WsKfdCopy.job_cursor], 0
     mov dword [rbx + WsKfdCopy.open_start], 0
@@ -360,6 +370,20 @@ ws_kfd_copy_flush:
     test r12d, r12d
     jz .fl_done
 
+    ; P0-6: bound in-flight Queue #2 tickets (< 128) so va_kargs (256) and PM4 ring (512 flushes)
+    ; can never wrap onto live GPU packets during async L+3 H2D prefetch.
+    mov r8, [rbx + WsKfdCopy.va_sig]
+    mov r9, [rbx + WsKfdCopy.open_last_ticket]
+.fl_bp_wait:
+    lfence
+    mov rax, r9
+    sub rax, [r8]
+    cmp rax, 128
+    jb .fl_bp_ok
+    pause
+    jmp .fl_bp_wait
+.fl_bp_ok:
+
     ; Populate kernarg slot: { jobs_ptr, n_jobs, wgs_shift }
     mov eax, [rbx + WsKfdCopy.karg_cursor]
     mov ecx, eax
@@ -399,7 +423,7 @@ ws_kfd_copy_flush:
 .fl_emit:
     lea rdx, [r9 + rax*4]           ; ring write cursor
 
-    ; 1. ACQUIRE_MEM (8 dw): invalidate GL2/L1 so GPU sees CPU/SSD GTT writes
+    ; 1. ACQUIRE_MEM (8 dw): invalidate GL2/L1 so GPU sees CPU/SSD GTT writes (never flush I$)
     mov dword [rdx +  0*4], PM4_ACQUIRE_MEM_HDR
     mov dword [rdx +  1*4], 0
     mov dword [rdx +  2*4], 0xFFFFFFFF
@@ -407,7 +431,7 @@ ws_kfd_copy_flush:
     mov dword [rdx +  4*4], 0
     mov dword [rdx +  5*4], 0
     mov dword [rdx +  6*4], 10
-    mov dword [rdx +  7*4], PM4_GCR_SYS_GFX12
+    mov dword [rdx +  7*4], PM4_GCR_GL2_ONLY
 
     ; 2. SET_SH_REG USER_DATA_0..1 = karg_va (4 dw)
     mov dword [rdx +  8*4], 0xC0027602

@@ -100,8 +100,8 @@
 %define DSV41_ENGRAM_CACHE_WAYS     8
 %define DSV41_ENGRAM_CACHE_EMPTY    0xFFFFFFFF
 %define DSV41_ENGRAM_AGE_TICK_MASK  0x00FFFFFF
-%define DSV41_ENGRAM_URING_ENTRIES  128
-%define DSV41_ENGRAM_BATCH_MAX      64          ; max distinct rows per io_uring wave (128 SQEs)
+%define DSV41_ENGRAM_URING_ENTRIES  256
+%define DSV41_ENGRAM_BATCH_MAX      128         ; max distinct rows per io_uring wave (256 SQEs; covers full B=5 verify)
 
 ; --- DSpark MTP ---
 %define DSV41_N_MTP                 3

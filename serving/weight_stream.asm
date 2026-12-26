@@ -45,6 +45,7 @@ global ws_set_rec_file
 global ws_preload_host
 global ws_poll
 global ws_prefetch_batch
+global ws_prefetch_h2d_only
 global ws_wait_batch
 global ws_unpin_batch
 global ws_get_stats
@@ -1393,10 +1394,12 @@ ws_poll:
     mov [r8], r13d
 
 .poll_vram:
-    ; 2. Retire completed Pool A (VRAM) H2D copies in O(inflight) via intrusive loading list
-    ;    (pool_vram.arena_cpu: lo32 = head+1, hi32 = tail+1, 0 = empty; WsSlot.io_pending = next).
+    ; 2. Retire completed Pool A (VRAM) H2D copies & Pool B D2H demotions via copy_done
     cmp dword [rbx + WsEngine.pool_vram + WsPool.loading_cnt], 0
+    jne .poll_get_done
+    cmp qword [rbx + WsEngine.d2h_head_tail], 0
     je .poll_done
+.poll_get_done:
     mov rax, [rbx + WsEngine.copy_done]
     test rax, rax
     jz .poll_done
@@ -1404,14 +1407,16 @@ ws_poll:
     call rax
     mov r13, rax                    ; done_ticket
 
+    cmp dword [rbx + WsEngine.pool_vram + WsPool.loading_cnt], 0
+    je .poll_d2h
     mov r14d, [rbx + WsEngine.pool_vram + WsPool.arena_cpu]
     test r14d, r14d
-    jz .poll_done
+    jz .poll_d2h
     dec r14d                        ; cur slot idx
     mov r15d, WS_NONE               ; prev slot idx
 .vr_loop:
     cmp r14d, WS_NONE
-    je .poll_done
+    je .poll_d2h
     mov r8, [rbx + WsEngine.pool_vram + WsPool.slots]
     mov eax, r14d
     shl rax, 5
@@ -1491,6 +1496,76 @@ ws_poll:
     mov r14d, ebp                   ; cur = next
     jmp .vr_loop
 
+.poll_d2h:
+    ; 3. Retire completed Pool B D2H victim-demotion copies in O(inflight)
+    mov r14d, [rbx + WsEngine.d2h_head_tail]
+    test r14d, r14d
+    jz .poll_done
+    dec r14d                        ; cur host_slot idx
+    mov r15d, WS_NONE               ; prev host_slot idx
+.d2h_loop:
+    cmp r14d, WS_NONE
+    je .poll_done
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, r14d
+    shl rax, 5
+    lea r9, [r8 + rax]
+    mov ebp, [r9 + WsSlot.lru_next] ; next host_slot idx in D2H list
+    cmp dword [r9 + WsSlot.state], WS_SLOT_LOADING
+    jne .d2h_advance
+    mov rcx, [r9 + WsSlot.ticket]
+    cmp rcx, r13
+    ja .d2h_advance
+
+    ; Unlink r14d from intrusive D2H list
+    cmp r15d, WS_NONE
+    jne .d2h_unlink_mid
+    cmp ebp, WS_NONE
+    jne .d2h_new_head
+    mov qword [rbx + WsEngine.d2h_head_tail], 0
+    jmp .d2h_unlinked
+.d2h_new_head:
+    lea eax, [ebp + 1]
+    mov [rbx + WsEngine.d2h_head_tail], eax
+    jmp .d2h_unlinked
+.d2h_unlink_mid:
+    mov eax, r15d
+    shl rax, 5
+    mov [r8 + rax + WsSlot.lru_next], ebp
+    cmp ebp, WS_NONE
+    jne .d2h_unlinked
+    lea eax, [r15d + 1]
+    mov [rbx + WsEngine.d2h_head_tail + 4], eax
+.d2h_unlinked:
+    mov dword [r9 + WsSlot.io_pending], 0
+    mov qword [r9 + WsSlot.ticket], 0
+    mov dword [r9 + WsSlot.state], WS_SLOT_READY
+    dec dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
+    inc dword [rbx + WsEngine.pool_host + WsPool.ready_cnt]
+    dec dword [r9 + WsSlot.pin_cnt] ; drop D2H dst pin
+
+    lea rdi, [rbx + WsEngine.pool_host]
+    mov esi, r14d
+    call ws_lru_push_head
+
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, r14d
+    shl rax, 5
+    mov esi, [r8 + rax + WsSlot.rec_id]
+    cmp esi, WS_NONE
+    je .d2h_inc
+    mov rdi, rbx
+    call ws_update_live_va
+.d2h_inc:
+    inc r12d
+    mov r14d, ebp
+    jmp .d2h_loop
+
+.d2h_advance:
+    mov r15d, r14d
+    mov r14d, ebp
+    jmp .d2h_loop
+
 .poll_done:
     mov eax, r12d
     pop r15
@@ -1502,8 +1577,42 @@ ws_poll:
     ret
 
 ; ============================================================================
+; Internal: ws_pool_alloc_empty_only(WsPool *pool [rdi]) -> i32 (slot or -1)
+; Returns a free EMPTY slot from pool without evicting any READY slot.
+; ============================================================================
+ws_pool_alloc_empty_only:
+    mov eax, [rdi + WsPool.free_next]
+    cmp eax, [rdi + WsPool.num_slots]
+    jae .aeo_scan
+    lea ecx, [eax + 1]
+    mov [rdi + WsPool.free_next], ecx
+    ret
+.aeo_scan:
+    mov r8, [rdi + WsPool.slots]
+    mov r9d, [rdi + WsPool.num_slots]
+    xor ecx, ecx
+.aeo_lp:
+    cmp ecx, r9d
+    jae .aeo_none
+    mov eax, ecx
+    shl rax, 5
+    cmp dword [r8 + rax + WsSlot.state], WS_SLOT_EMPTY
+    je .aeo_hit
+    inc ecx
+    jmp .aeo_lp
+.aeo_hit:
+    mov eax, ecx
+    ret
+.aeo_none:
+    mov eax, -1
+    ret
+
+; ============================================================================
 ; Internal: ws_try_promote_vram(WsEngine *ws [rdi], u32 rec_id [esi]) -> i32
 ; Promotes a Pool B READY record into Pool A VRAM via copy_submit.
+; In Mode 2 exclusive hierarchy, if Pool A must evict an unpinned victim V with
+; host_slot == WS_NONE and Pool B has an EMPTY slot, demotes V via D2H copy +
+; copy_flush BEFORE overwriting va_V with H2D to keep V resident in Pool B.
 ; Returns 1 if promotion submitted, 0 if skipped/backpressure/already in Pool A.
 ; ============================================================================
 ws_try_promote_vram:
@@ -1511,6 +1620,7 @@ ws_try_promote_vram:
     push r12
     push r13
     push r14
+    push r15
     mov rbx, rdi
     mov r12d, esi
 
@@ -1534,6 +1644,123 @@ ws_try_promote_vram:
     cmp dword [r10 + rax + WsSlot.state], WS_SLOT_READY
     jne .pr_skip
 
+    ; Exclusive Mode 2 victim demotion: if Pool A is full (no bump slot), peek the
+    ; LRU victim va_V before ws_pool_alloc_slot evicts it; if its owner V has no
+    ; Pool B copy and Pool B has an EMPTY slot, D2H-copy va_V -> hb_free and flush.
+    cmp dword [rbx + WsEngine.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .pr_alloc_vram
+    cmp qword [rbx + WsEngine.copy_flush], 0
+    je .pr_alloc_vram
+    mov eax, [rbx + WsEngine.pool_vram + WsPool.free_next]
+    cmp eax, [rbx + WsEngine.pool_vram + WsPool.num_slots]
+    jb .pr_alloc_vram
+    ; Peek Pool A LRU tail for first unpinned victim
+    mov ecx, [rbx + WsEngine.pool_vram + WsPool.lru_tail]
+    mov r8, [rbx + WsEngine.pool_vram + WsPool.slots]
+.pr_peek_v:
+    cmp ecx, WS_NONE
+    je .pr_alloc_vram
+    mov eax, ecx
+    shl rax, 5
+    lea r9, [r8 + rax]
+    cmp dword [r9 + WsSlot.pin_cnt], 0
+    je .pr_got_v
+    mov ecx, [r9 + WsSlot.lru_prev]
+    jmp .pr_peek_v
+.pr_got_v:
+    mov r14d, ecx                   ; va_V slot idx
+    mov r15d, [r9 + WsSlot.rec_id]  ; victim rec_id V
+    cmp r15d, WS_NONE
+    je .pr_alloc_vram
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, r15d
+    shl rax, 5
+    cmp dword [r10 + rax + WsRecState.host_slot], WS_NONE
+    jne .pr_alloc_vram              ; victim already has a Pool B copy
+
+    ; Try to grab an EMPTY-only Pool B slot (never evicts Pool B)
+    lea rdi, [rbx + WsEngine.pool_host]
+    call ws_pool_alloc_empty_only
+    test eax, eax
+    js .pr_alloc_vram               ; no empty Pool B slot -> fall back to plain evict
+    push rax                        ; [rsp] = hb_free
+
+    ; Compute V copy bytes
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, r15d
+    shl rax, 5
+    mov ecx, [r10 + rax + WsRecState.total_bytes]
+    test ecx, ecx
+    jnz .pr_v_r16
+    mov rcx, [rbx + WsEngine.slot_bytes]
+    jmp .pr_v_len
+.pr_v_r16:
+    add rcx, 15
+    and rcx, -16
+    mov rax, [rbx + WsEngine.slot_bytes]
+    cmp rcx, rax
+    cmova rcx, rax
+.pr_v_len:
+    mov rax, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
+    mov esi, r14d
+    imul rsi, rax
+    add rsi, [rbx + WsEngine.pool_vram + WsPool.arena_gpu] ; src = va_V
+    mov edx, [rsp]                  ; hb_free
+    imul rdx, rax
+    add rdx, [rbx + WsEngine.pool_host + WsPool.arena_gpu] ; dst = hb_free
+    mov rdi, [rbx + WsEngine.copy_ctx]
+    mov rax, [rbx + WsEngine.copy_submit]
+    call rax
+    pop r9                          ; r9d = hb_free
+    test rax, rax
+    jz .pr_alloc_vram               ; backpressure -> skip demote
+
+    ; Flush Queue #2 NOW so D2H finishes BEFORE H2D writes va_V!
+    push rax                        ; save d2h_ticket
+    push r9                         ; save hb_free
+    mov rdi, [rbx + WsEngine.copy_ctx]
+    mov rax, [rbx + WsEngine.copy_flush]
+    call rax
+    pop r9
+    pop rax
+
+    ; Bind Pool B slot hb_free as LOADING (D2H: io_pending = WS_NONE)
+    mov r10, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov ecx, r9d
+    shl rcx, 5
+    lea r11, [r10 + rcx]
+    mov [r11 + WsSlot.rec_id], r15d
+    mov dword [r11 + WsSlot.state], WS_SLOT_LOADING
+    mov dword [r11 + WsSlot.pin_cnt], 1
+    mov dword [r11 + WsSlot.io_pending], WS_NONE
+    mov dword [r11 + WsSlot.lru_next], WS_NONE
+    mov [r11 + WsSlot.ticket], rax
+    inc dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
+
+    ; Append hb_free to intrusive d2h_head_tail list
+    mov rdx, [rbx + WsEngine.d2h_head_tail]
+    test rdx, rdx
+    jnz .pr_d2h_app
+    lea ecx, [r9d + 1]
+    mov rdx, rcx
+    shl rdx, 32
+    or rcx, rdx
+    mov [rbx + WsEngine.d2h_head_tail], rcx
+    jmp .pr_d2h_bind
+.pr_d2h_app:
+    shr rdx, 32
+    dec edx
+    shl rdx, 5
+    mov [r10 + rdx + WsSlot.lru_next], r9d
+    lea ecx, [r9d + 1]
+    mov [rbx + WsEngine.d2h_head_tail + 4], ecx
+.pr_d2h_bind:
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, r15d
+    shl rax, 5
+    mov [r10 + rax + WsRecState.host_slot], r9d
+
+.pr_alloc_vram:
     ; Allocate a Pool A VRAM slot
     mov rdi, rbx
     lea rsi, [rbx + WsEngine.pool_vram]
@@ -1628,6 +1855,7 @@ ws_try_promote_vram:
     add [rbx + WsEngine.stats + WsStats.h2d_bytes], r8
 
     mov eax, 1
+    pop r15
     pop r14
     pop r13
     pop r12
@@ -1636,6 +1864,76 @@ ws_try_promote_vram:
 
 .pr_skip:
     xor eax, eax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; i32 ws_prefetch_h2d_only(WsEngine *ws [rdi], const u32 *rec_ids [rsi],
+;                          u32 count [edx])
+; Speculative async Pool B -> Pool A H2D prefetcher (e.g. L+3 predictor).
+; NEVER touches SSD, NEVER adds batch_pins, NEVER evicts pinned VRAM slots.
+; Promotes Pool B READY / Pool A miss records via ws_try_promote_vram and
+; flushes Queue #2 once. Returns number of H2D copies submitted.
+; ============================================================================
+ws_prefetch_h2d_only:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi                    ; ws
+    mov r12, rsi                    ; rec_ids
+    mov r13d, edx                   ; count
+    xor r15d, r15d                  ; h2d_queued = 0
+
+    cmp dword [rbx + WsEngine.pool_vram + WsPool.num_slots], 0
+    je .ph_ret
+    cmp qword [rbx + WsEngine.copy_submit], 0
+    je .ph_ret
+    test r13d, r13d
+    jz .ph_ret
+
+    mov rdi, rbx
+    call ws_poll
+
+    xor r14d, r14d
+.ph_lp:
+    cmp r14d, r13d
+    jae .ph_flush
+    cmp r15d, 4                     ; cap per-bucket speculative promotions to avoid PCIe/CU saturation
+    jae .ph_flush
+    mov esi, [r12 + r14*4]
+    cmp esi, [rbx + WsEngine.n_records]
+    jae .ph_nx
+    ; Only speculatively promote warm experts (hits >= 1) to filter out false/one-shot predictions
+    mov r8, [rbx + WsEngine.recs]
+    mov eax, esi
+    shl rax, 5
+    cmp dword [r8 + rax + WsRecState.hits], 1
+    jb .ph_nx
+    mov rdi, rbx
+    call ws_try_promote_vram
+    add r15d, eax
+.ph_nx:
+    inc r14d
+    jmp .ph_lp
+
+.ph_flush:
+    test r15d, r15d
+    jz .ph_ret
+    mov rax, [rbx + WsEngine.copy_flush]
+    test rax, rax
+    jz .ph_ret
+    mov rdi, [rbx + WsEngine.copy_ctx]
+    call rax
+
+.ph_ret:
+    mov eax, r15d
+    pop r15
     pop r14
     pop r13
     pop r12
@@ -2001,12 +2299,12 @@ ws_wait_batch:
     mov [rsp + 8], rcx              ; flags
     mov [rsp + 0], r8               ; out_vas
 
-    ; Phase 1: wait for all Pool B SSD reads needed by this batch
+    ; Phase 1: wait for all Pool B SSD reads or D2H demotions needed by this batch
 .wb_wait_ssd:
     mov rdi, rbx
     call ws_poll
     xor r14d, r14d
-    xor r15d, r15d                  ; any_ssd_pending
+    xor r15d, r15d                  ; bit0=any_ssd_pending, bit1=any_d2h_pending
 .wb_chk_ssd:
     cmp r14d, r13d
     jae .wb_ssd_loop_end
@@ -2021,13 +2319,20 @@ ws_wait_batch:
     shl rdx, 5
     cmp dword [r9 + rdx + WsSlot.state], WS_SLOT_LOADING
     jne .wb_cs_next
-    mov r15d, 1
+    cmp dword [r9 + rdx + WsSlot.io_pending], WS_NONE
+    je .wb_cs_d2h
+    or r15d, 1
+    jmp .wb_cs_next
+.wb_cs_d2h:
+    or r15d, 2
 .wb_cs_next:
     inc r14d
     jmp .wb_chk_ssd
 .wb_ssd_loop_end:
     test r15d, r15d
     jz .wb_promote_new
+    test r15d, 1
+    jz .wb_wait_d2h_spin
     ; Block in io_uring_enter for at least 1 CQE
     cmp dword [rbx + WsEngine.uring_fd], 0
     jl .wb_wait_ssd
@@ -2040,6 +2345,9 @@ ws_wait_batch:
     mov eax, WS_SYS_io_uring_enter
     syscall
     mov dword [rbx + WsEngine.uring_pending_sq], 0
+    jmp .wb_wait_ssd
+.wb_wait_d2h_spin:
+    pause
     jmp .wb_wait_ssd
 
 .wb_promote_new:

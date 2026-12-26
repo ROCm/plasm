@@ -41,6 +41,7 @@ extern dsv41_ctx_fini
 extern dsv41_step_token
 extern dsv41_prefill_chunk
 extern dsv41_prefill_layer_major
+extern dsv41_prefill_layer_major_pos
 extern dsv41_prefill_warmup
 extern dsv41_dspark_draft
 extern dsv41_step_verify
@@ -66,6 +67,8 @@ s_opt_layer_major:  db '--layer-major',0
 s_opt_pf_lm:        db '--pf-layer-major',0
 s_opt_no_lm:        db '--no-layer-major',0
 s_opt_no_ced:       db '--no-ced',0
+s_opt_prefetch:     db '--prefetch',0
+s_opt_no_prefetch:  db '--no-prefetch',0
 s_opt_pf_fp16:      db '--pf-fp16',0
 s_opt_no_head_scr:  db '--no-head-screen',0
 s_opt_smoke_layers: db '--smoke-layers',0
@@ -86,7 +89,7 @@ s_opt_h:            db '-h',0
 s_usage:
     db 'Usage: plasm-dsv41 [--model <dir>] [--prompt <text>|--prompt-file <path>]',10
     db '                   [--max-tokens <N>] [--max-seq <N>] [--pf-chunk <N>]',10
-    db '                   [--layer-major|--pf-layer-major|--no-layer-major] [--no-ced] [--pf-fp16]',10
+    db '                   [--layer-major|--pf-layer-major|--no-layer-major] [--no-ced] [--pf-fp16] [--prefetch|--no-prefetch]',10
     db '                   [--mtp|--no-mtp] [--mtp-depth <1..5>] [--mtp-fixed-r <1..6>]',10
     db '                   [--no-head-screen] [--smoke-layers <N>] [--chat] [--no-engram]',10
     db '                   [--debug-stats] [--profile] [--pp2] [--stream-vram1-gb <G>]',10
@@ -182,6 +185,17 @@ s_pr_dec_mspt:      db ' ms, ',0
 s_pr_dec_mspt_end:  db ' ms/tok) ===',10,0
 s_pr_dec_sep:       db ' ms | ',0
 s_pr_dec_mspt_lp:   db ' ms/tok (',0
+s_pr_hdr_vfy:       db 10,'[PROFILE] === Verify (rounds=',0
+s_pr_vfy_avb:       db ', avg_B=',0
+s_pr_vfy_mspr_end:  db ' ms/rnd) ===',10,0
+s_pr_vfy_mspr_lp:   db ' ms/rnd (',0
+s_mem_pfx:          db '[MEM] GPU=',0
+s_mem_res:          db ' GiB (res=',0
+s_mem_mtp:          db ' mtp=',0
+s_mem_pa:           db ' pool_a=',0
+s_mem_pb:           db ' pool_b=',0
+s_mem_arenas:       db ' arenas=',0
+s_mem_end:          db ' GiB)',10,0
 
 ; 24-char aligned phase labels
 s_pl_pf_setup:      db 'pf_setup                ',0
@@ -222,6 +236,20 @@ s_pl_dec_ffn_post:  db 'dec_ffn_post            ',0
 s_pl_dec_head:      db 'dec_final_head          ',0
 s_pl_dec_sum:       db 'SUM(decode phases)      ',0
 
+s_pl_vfy_emb:       db 'vfy_embed_engram        ',0
+s_pl_vfy_attn_p:    db 'vfy_attn_proj           ',0
+s_pl_vfy_idx:       db 'vfy_indexer             ',0
+s_pl_vfy_csa:       db 'vfy_csa                 ',0
+s_pl_vfy_attn_o:    db 'vfy_attn_out            ',0
+s_pl_vfy_rtr_sh:    db 'vfy_router_shexp        ',0
+s_pl_vfy_moe_io:    db 'vfy_moe_resolve_io      ',0
+s_pl_vfy_moe_gu:    db 'vfy_moe_gu              ',0
+s_pl_vfy_moe_dn:    db 'vfy_moe_dn              ',0
+s_pl_vfy_post:      db 'vfy_ffn_post            ',0
+s_pl_vfy_head:      db 'vfy_head                ',0
+s_pl_vfy_pp2:       db 'vfy_pp2_hop             ',0
+s_pl_vfy_sum:       db 'SUM(verify phases)      ',0
+
 align 8
 pf_phase_labels:
     dq s_pl_pf_eng_io
@@ -256,6 +284,20 @@ dec_phase_labels:
     dq s_pl_dec_moe_dn
     dq s_pl_dec_ffn_post
     dq s_pl_dec_head
+
+vfy_phase_labels:
+    dq s_pl_vfy_emb
+    dq s_pl_vfy_attn_p
+    dq s_pl_vfy_idx
+    dq s_pl_vfy_csa
+    dq s_pl_vfy_attn_o
+    dq s_pl_vfy_rtr_sh
+    dq s_pl_vfy_moe_io
+    dq s_pl_vfy_moe_gu
+    dq s_pl_vfy_moe_dn
+    dq s_pl_vfy_post
+    dq s_pl_vfy_head
+    dq s_pl_vfy_pp2
 
 align 8
 f64_1e9:            dq 1000000000.0
@@ -652,6 +694,7 @@ _start:
     mov dword [rsp + 0xC0], 0       ; pp2 (0=1-GPU, 1=2-GPU pipeline split)
     mov dword [rsp + 0xC4], 0       ; stream_vram1_gb (0=default 27 when --pp2)
     mov dword [rsp + 0xC8], 0       ; pp2_split (0=default DSV41_PP2_SPLIT_LAYER)
+    mov dword [rsp + 0xCC], 1       ; no_prefetch (1=default OFF until SDMA queue; --prefetch enables L+3)
 
     ; Initialize streaming options from env
     lea rdi, [g_ws_opts]
@@ -800,8 +843,26 @@ _start:
     lea rsi, [s_opt_no_ced]
     call m_streq
     test eax, eax
-    jz .chk_pf_fp16
+    jz .chk_prefetch
     mov dword [rsp + 0xB8], 1
+    jmp .arg_inc1
+
+.chk_prefetch:
+    mov rdi, r15
+    lea rsi, [s_opt_prefetch]
+    call m_streq
+    test eax, eax
+    jz .chk_no_prefetch
+    mov dword [rsp + 0xCC], 0
+    jmp .arg_inc1
+
+.chk_no_prefetch:
+    mov rdi, r15
+    lea rsi, [s_opt_no_prefetch]
+    call m_streq
+    test eax, eax
+    jz .chk_pf_fp16
+    mov dword [rsp + 0xCC], 1
     jmp .arg_inc1
 
 .chk_pf_fp16:
@@ -1148,6 +1209,8 @@ _start:
     mov [g_init_cfg + Dsv41InitCfg.no_ced], eax
     mov eax, [rsp + 0xBC]
     mov [g_init_cfg + Dsv41InitCfg.pf_fp16], eax
+    mov eax, [rsp + 0xCC]
+    mov [g_init_cfg + Dsv41InitCfg.no_prefetch], eax
 %ifndef GFX1151
     mov eax, [rsp + 0xC0]
     mov [g_init_cfg + Dsv41InitCfg.pp2], eax
@@ -1320,6 +1383,12 @@ _start:
     je .pf_stamp_start
     lea rdi, [g_ctx]
     mov esi, [rsp + 0x28]
+%ifdef GFX1151
+    cmp esi, 2048
+    jbe .pf_wu_ok
+    mov esi, 2048
+.pf_wu_ok:
+%endif
     call dsv41_prefill_warmup
     test eax, eax
     js .fail_step
@@ -1331,6 +1400,46 @@ _start:
 
     cmp dword [rsp + 0xB4], 0
     je .pf_chunk_start
+%ifdef GFX1151
+    ; Cap Layer-Major macro-chunk to 2048 tokens on unified APU so g_lm_gpu_va stays
+    ; <= 245 MiB across 4K/8K/16K+ prompts (keeps 100% Pool B + MTP cleanly inside GTT cap)
+    xor r15d, r15d                  ; pos0 = 0
+.pf_lm_lp:
+    mov r14, [rsp + 0x28]           ; n_prompt
+    cmp r15, r14
+    jae .pf_done
+    mov rax, r14
+    sub rax, r15                    ; rem = n_prompt - pos0
+    mov r8d, 1                      ; want_logits = 1
+    cmp rax, 2048
+    jbe .pf_lm_go
+    mov rax, 2048
+    mov rdx, r14
+    sub rdx, r15
+    sub rdx, rax                    ; rem_after
+    cmp rdx, 128
+    jae .pf_lm_mid
+    ; Shrink chunk so final chunk keeps >= 128 tokens and chunk is even
+    mov rax, r14
+    sub rax, r15
+    sub rax, 128
+    and rax, ~1
+.pf_lm_mid:
+    xor r8d, r8d                    ; want_logits = 0
+.pf_lm_go:
+    mov rbx, rax                    ; save chunk
+    lea rdi, [g_ctx]
+    lea rsi, [g_prompt_ids]
+    lea rsi, [rsi + r15*4]
+    mov edx, ebx
+    mov ecx, r15d
+    call dsv41_prefill_layer_major_pos
+    test eax, eax
+    js .fail_step
+    mov [rsp + 0x50], eax           ; cur_tok (from final chunk)
+    add r15, rbx
+    jmp .pf_lm_lp
+%else
     lea rdi, [g_ctx]
     lea rsi, [g_prompt_ids]
     mov edx, [rsp + 0x28]
@@ -1341,6 +1450,7 @@ _start:
     mov [rsp + 0x50], eax           ; cur_tok
     mov r15, [rsp + 0x28]           ; cur_pos = n_prompt
     jmp .pf_done
+%endif
 
 .pf_chunk_start:
     xor r15d, r15d                  ; pos = 0
@@ -1837,6 +1947,56 @@ _start:
     lea rdi, [s_m_mem_end]
     call m_eprint
 
+    ; Print [MEM] GPU breakdown (res, mtp, pool_a, pool_b, arenas)
+    lea rdi, [s_mem_pfx]
+    call m_eprint
+    mov rax, [g_ctx + Dsv41Ctx.ctx_gpu_bytes]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_gib]
+    call m_eprint_f64_2
+    lea rdi, [s_mem_res]
+    call m_eprint
+    mov r12, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_globals_bytes]
+    add r12, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_trunk_bytes]
+    add r12, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_trunk_c1_bytes]
+    add r12, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_pp2_l20_bytes]
+    add r12, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_scales_bytes]
+    add r12, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_scales_c1_bytes]
+    cvtsi2sd xmm0, r12
+    divsd xmm0, [f64_gib]
+    call m_eprint_f64_2
+    lea rdi, [s_mem_mtp]
+    call m_eprint
+    mov r13, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_mtp_trunk_bytes]
+    add r13, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.resident_mtp_experts_bytes]
+    cvtsi2sd xmm0, r13
+    divsd xmm0, [f64_gib]
+    call m_eprint_f64_2
+    lea rdi, [s_mem_pa]
+    call m_eprint
+    mov r14, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.pool_a_bytes]
+    cvtsi2sd xmm0, r14
+    divsd xmm0, [f64_gib]
+    call m_eprint_f64_2
+    lea rdi, [s_mem_pb]
+    call m_eprint
+    mov r15, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.pool_b_bytes]
+    cvtsi2sd xmm0, r15
+    divsd xmm0, [f64_gib]
+    call m_eprint_f64_2
+    lea rdi, [s_mem_arenas]
+    call m_eprint
+    mov rax, [g_ctx + Dsv41Ctx.ctx_gpu_bytes]
+    sub rax, r12
+    sub rax, r13
+    sub rax, r14
+    sub rax, r15
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_gib]
+    call m_eprint_f64_2
+    lea rdi, [s_mem_end]
+    call m_eprint
+
     ; Streaming Pool A / Pool B / SSD stats (aggregated across all 3 buckets)
     lea rdi, [g_ctx + Dsv41Ctx.weights]
     lea rsi, [g_ws_stats]
@@ -2224,6 +2384,49 @@ m_print_dec_row:
     ret
 
 ; ============================================================================
+; Internal: m_print_vfy_row(rdi = label, rsi = ns, xmm0 = total_ms, xmm1 = rounds_f64)
+; ============================================================================
+m_print_vfy_row:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rsi
+    movsd [rsp + 0], xmm0           ; total_ms
+    movsd [rsp + 8], xmm1           ; rounds_f64
+
+    lea rdi, [s_pr_pfx]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint
+    lea rdi, [s_pr_tot]
+    call m_eprint
+    cvtsi2sd xmm0, r12
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 16], xmm0          ; ms
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_dec_sep]
+    call m_eprint
+    movsd xmm0, [rsp + 16]
+    divsd xmm0, [rsp + 8]
+    call m_eprint_f64_3
+
+    lea rdi, [s_pr_vfy_mspr_lp]
+    call m_eprint
+    movsd xmm0, [rsp + 16]
+    mulsd xmm0, [f64_100]
+    divsd xmm0, [rsp + 0]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_pct_end]
+    call m_eprint
+
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; Internal: m_print_profile() - prints [PROFILE] prefill & decode tables
 ; ============================================================================
 m_print_profile:
@@ -2362,10 +2565,10 @@ m_print_profile:
 .chk_dec:
     mov rax, [g_dsv41_prof + Dsv41Prof.dec_steps]
     test rax, rax
-    jz .done
+    jz .chk_vfy
     mov rdx, [g_dsv41_prof + Dsv41Prof.dec_total_ns]
     test rdx, rdx
-    jz .done
+    jz .chk_vfy
 
     cvtsi2sd xmm1, rax
     movsd [rsp + 8], xmm1           ; steps_f64
@@ -2411,6 +2614,66 @@ m_print_profile:
     movsd xmm0, [rsp + 0]
     movsd xmm1, [rsp + 8]
     call m_print_dec_row
+
+    ; --- 3. Verify Table ---
+.chk_vfy:
+    mov rax, [g_dsv41_prof + Dsv41Prof.vfy_rounds]
+    test rax, rax
+    jz .done
+    mov rdx, [g_dsv41_prof + Dsv41Prof.vfy_total_ns]
+    test rdx, rdx
+    jz .done
+
+    cvtsi2sd xmm1, rax
+    movsd [rsp + 8], xmm1           ; rounds_f64
+    cvtsi2sd xmm0, rdx
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 0], xmm0           ; vfy_total_ms
+
+    lea rdi, [s_pr_hdr_vfy]
+    call m_eprint
+    mov rdi, [g_dsv41_prof + Dsv41Prof.vfy_rounds]
+    call m_eprint_u64
+    lea rdi, [s_pr_vfy_avb]
+    call m_eprint
+    mov rax, [g_dsv41_prof + Dsv41Prof.vfy_rows]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [rsp + 8]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_dec_tot]
+    call m_eprint
+    movsd xmm0, [rsp + 0]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_dec_mspt]
+    call m_eprint
+    movsd xmm0, [rsp + 0]
+    divsd xmm0, [rsp + 8]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_vfy_mspr_end]
+    call m_eprint
+
+    xor r12d, r12d
+    xor r14d, r14d                  ; sum_ns
+.vfy_row_lp:
+    cmp r12d, PROF_VFY_N_PHASES
+    jae .vfy_rows_done
+    lea rbx, [g_dsv41_prof + Dsv41Prof.vfy_ns]
+    mov rsi, [rbx + r12*8]
+    add r14, rsi
+    lea r13, [vfy_phase_labels]
+    mov rdi, [r13 + r12*8]
+    movsd xmm0, [rsp + 0]
+    movsd xmm1, [rsp + 8]
+    call m_print_vfy_row
+    inc r12d
+    jmp .vfy_row_lp
+
+.vfy_rows_done:
+    lea rdi, [s_pl_vfy_sum]
+    mov rsi, r14
+    movsd xmm0, [rsp + 0]
+    movsd xmm1, [rsp + 8]
+    call m_print_vfy_row
 
 .done:
     add rsp, 32

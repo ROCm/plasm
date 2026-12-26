@@ -94,6 +94,7 @@ extern ws_set_rec
 extern ws_set_rec_file
 extern ws_preload_host
 extern ws_prefetch_batch
+extern ws_prefetch_h2d_only
 extern ws_wait_batch
 extern ws_unpin_batch
 extern dsv41_warm_from_usage
@@ -104,6 +105,7 @@ global dsv41_weights_load
 global dsv41_weights_unload
 global dsv41_weights_print_summary
 global dsv41_weights_prefetch_batch
+global dsv41_weights_prefetch_h2d_only
 global dsv41_weights_resolve_batch
 global dsv41_weights_unpin_batch
 global dsv41_weights_get_stats
@@ -1017,15 +1019,26 @@ wl_split_budget:
     jz .fb_nx
     cmp r14d, 2
     jne .fb_cap_ok
-    ; Pool B exclusive of Pool A: remaining uncached experts, floor min(8, n_recs) for warm staging
-    mov r9d, 8
-    cmp eax, r9d
-    cmovb r9d, eax                  ; staging floor
+    ; Pool B exclusive of Pool A:
+    ;   - Full-VRAM buckets (n_recs <= pool_a_slots, e.g. Card 1): 2 staging slots only
+    ;   - Streaming buckets (n_recs > pool_a_slots): (n_recs - pool_a_slots) + 6 spare
+    ;     swap slots (capped at n_recs) for Pool A -> Pool B victim demotion.
+    mov r10d, eax                   ; save n_recs
     mov edx, [rbx + Dsv41Weights.bucket_pool_a_slots + rcx*4]
     sub eax, edx
     ja .fb_rem_pos
-    xor eax, eax
+    ; Fully VRAM-resident bucket: only 2 staging slots for warm-up
+    mov eax, 2
+    cmp r10d, eax
+    cmovb eax, r10d
+    jmp .fb_cap_ok
 .fb_rem_pos:
+    add eax, 6                      ; +6 spare empty swap slots for D2H victim demotion
+    cmp eax, r10d
+    cmova eax, r10d
+    mov r9d, 8
+    cmp r10d, r9d
+    cmovb r9d, r10d
     cmp eax, r9d
     cmovb eax, r9d
 .fb_cap_ok:
@@ -4079,6 +4092,108 @@ dsv41_weights_unpin_batch:
     jmp .up_chunk
 
 .up_done:
+    add rsp, 4200
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
+; dsv41_weights_prefetch_h2d_only(w [rdi], rec_ids [rsi], n [edx]) -> eax
+; Speculative async Pool B -> Pool A H2D promotion routed by bucket (L+3).
+; Never touches SSD, never adds batch_pins.
+; ============================================================================
+dsv41_weights_prefetch_h2d_only:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4200
+    ; Stack: [0..4095]=b_ids[16][64], [4096..4159]=b_cnt[16], [4168]=rem, [4176]=cur_ids, [4184]=total_h2d
+    mov rbx, rdi
+    mov [rsp + 4176], rsi
+    mov [rsp + 4168], rdx
+    mov qword [rsp + 4184], 0
+    test rbx, rbx
+    jz .ph_done
+    cmp dword [rbx + Dsv41Weights.ws_active], 0
+    je .ph_done
+
+.ph_chunk:
+    mov r12, [rsp + 4168]
+    test r12d, r12d
+    jz .ph_done
+    mov r13d, WL_BATCH_CHUNK
+    cmp r12d, r13d
+    cmovb r13d, r12d
+
+    xor eax, eax
+    mov [rsp + 4096], rax
+    mov [rsp + 4104], rax
+    mov [rsp + 4112], rax
+    mov [rsp + 4120], rax
+    mov [rsp + 4128], rax
+    mov [rsp + 4136], rax
+    mov [rsp + 4144], rax
+    mov [rsp + 4152], rax
+
+    mov r14, [rsp + 4176]
+    xor ecx, ecx
+.ph_part:
+    cmp ecx, r13d
+    jae .ph_disp
+    mov eax, [r14 + rcx*4]
+    cmp eax, DSV41_TOTAL_RECS
+    jae .ph_pnx
+    movzx r8d, byte [rbx + Dsv41Weights.rec_bucket + rax]
+    cmp r8d, DSV41_N_BUCKETS
+    jae .ph_pnx
+    movzx r9d, word [rbx + Dsv41Weights.rec_local_id + rax*2]
+    mov r10d, [rsp + 4096 + r8*4]
+    mov r11, r8
+    shl r11, 8
+    add r11, rsp
+    mov [r11 + r10*4], r9d
+    inc r10d
+    mov [rsp + 4096 + r8*4], r10d
+.ph_pnx:
+    inc ecx
+    jmp .ph_part
+
+.ph_disp:
+    xor r15d, r15d
+.ph_b_lp:
+    cmp r15d, DSV41_N_BUCKETS
+    jae .ph_chunk_nx
+    mov edx, [rsp + 4096 + r15*4]
+    test edx, edx
+    jz .ph_b_nx
+    mov rax, r15
+    imul rax, rax, WsEngine_size
+    lea rdi, [rbx + Dsv41Weights.ws_buckets + rax]
+    mov rsi, r15
+    shl rsi, 8
+    add rsi, rsp
+    call ws_prefetch_h2d_only
+    add [rsp + 4184], rax
+.ph_b_nx:
+    inc r15d
+    jmp .ph_b_lp
+
+.ph_chunk_nx:
+    mov eax, r13d
+    sub [rsp + 4168], rax
+    shl rax, 2
+    add [rsp + 4176], rax
+    jmp .ph_chunk
+
+.ph_done:
+    mov eax, [rsp + 4184]
     add rsp, 4200
     pop r15
     pop r14
