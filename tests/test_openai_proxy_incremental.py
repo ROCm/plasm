@@ -142,7 +142,7 @@ def test_request_preserves_large_tool_integers(monkeypatch):
     tok = object.__new__(op.CheckpointTokenizer)
     tok.chat_ids = capture
     handler = object.__new__(op.ProxyHandler)
-    handler.server = SimpleNamespace(tok=tok, model_name="test")
+    handler.server = SimpleNamespace(tok=tok, model_name="test", gen_defaults={})
     handler.path = "/v1/chat/completions"
     handler.headers = {"Content-Length": str(len(body))}
     handler.rfile = io.BytesIO(body)
