@@ -1,0 +1,19 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+name: check-names
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Files this PR adds follow the names and places in AGENTS.md
+        run: python3 ci/check_names.py --from-ref "origin/${{ github.base_ref }}"

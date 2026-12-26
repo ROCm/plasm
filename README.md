@@ -47,46 +47,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 
 ## Repository Layout
 
-```text
-plasm/
-├── Makefile                    # make verify | test-cpu | gfx1151 | clean (no GPU needed)
-├── toolchain/
-│   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna4_gfx950.inc)
-│   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py), kernel bundle tool (kbundle.py)
-├── arch/                       # One folder per GPU: runtime/, engines/, tests/, bench/, tools/
-│   ├── gfx950/                 # CDNA4 (MI355X)
-│   │   ├── runtime/            # AQL /dev/kfd driver (kfd.asm)
-│   │   ├── engines/            # qwen4, dense, glm53_744b, glm53_flash, kimi_k3, minimax_m31
-│   │   ├── tests/              # smoke/, ktest/ (GPU kernel test runner), qwen4/ (kernel tests)
-│   │   └── bench/              # synthetic benchmarks
-│   ├── gfx1201/                # RDNA4 (Radeon AI PRO R9700)
-│   │   ├── runtime/            # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver (kfd.asm, multi-GPU kfd_mgpu.asm)
-│   │   ├── engines/
-│   │   │   ├── qwen4/          # Qwen4-35B-A3B engine + 55 native Wave32 kernels
-│   │   │   ├── qwen4-dflash2/  # DFlash2 GPU & AVX-512 CPU speculative drafter engines
-│   │   │   ├── qwen4-exl3/     # EXL3 QTIP 4-bit trellis engine (8 native RDNA4 kernels)
-│   │   │   ├── llama3/         # Llama-3 Q8_0 GGUF engine with tensor parallelism over PCIe
-│   │   │   └── dense/          # Dense Qwen3-0.6B /dev/kfd engine
-│   │   ├── tests/              # smoke/ (/dev/kfd single- and multi-GPU smoke tests), hotswap/ (live kernel hot-swap test), tok/ (tokenizer parity)
-│   │   └── bench/dflash-fp4/   # FP4 cosine evaluation tools
-│   ├── gfx1250/                # MI455X: runtime/ (+ multi-GPU), engines/ (muse_spark, ergo, glm53_*, kimi_k3, minimax_m31), tests/smoke/, tools/
-│   └── gfx1151/                # Strix Halo (RDNA 3.5)
-│       ├── runtime/            # Raw /dev/kfd + PM4 compute queue driver (kfd.asm)
-│       ├── engines/qwen4ctx/   # QSA long-context, chunked-prefill & WMMA GEMM kernels
-│       ├── translate/          # gfx1201 -> gfx1151 source-to-source ISA kernel translator
-│       ├── tests/              # qwen4ctx/, p1/, p3/, ctx/ CPU and GPU verification
-│       └── tools/              # mkblob.py, build_qwen4.sh, serve/ (OpenAI HTTP front)
-├── serving/                    # Arch- & model-agnostic zero-libc serving core (http_epoll, paged_kv, radix_tree, scheduler, OpenAI HTTP/SSE)
-├── hotswap/                    # Live kernel hot-swap core (pure NASM): kernel bundle ABI, slot & epoch tables, backend contract
-├── baremetal/
-│   ├── efi/                    # Clean-room AMD-only PIC PE32+ UEFI scaffold (entry, pci_acpi, runtime, console, state)
-│   ├── drivers/amd_gfx12/      # Cold-boot Navi 48 driver (M0 probe, M1 PSP/SMU, M2 MEC/GPUVM, M3 Qwen3, Qwen4)
-│   └── tests/                  # Offline GPUVM unit test & QEMU/VFIO boot harness
-├── tests/                      # rocjitsu CPU-emulator kernel tests (gfx950, gfx1250) and model harnesses
-├── tools/prof/                 # PLASM_KPROF kernel profiler (plasm_prof.asm) and its report scripts
-├── ci/migrate_layout.py        # Moves a branch from the old kernels/<arch>/ layout to arch/<arch>/
-└── docs/                       # Architecture, performance charts & Self-Evolution RFC
-```
+[AGENTS.md](AGENTS.md) says which folder holds what.
 
 ---
 
