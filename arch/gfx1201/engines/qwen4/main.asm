@@ -26,6 +26,9 @@ default rel
 %endif
 
 %ifdef SERVE_CB
+%if Q4_MAX_SLOTS < 1
+%error "SERVE_CB needs at least one slot"
+%endif
 %ifdef SERVE_STDIN
 %error "SERVE_CB and SERVE_STDIN are mutually exclusive"
 %endif
@@ -5686,21 +5689,14 @@ cb_poll_stdin:
     test rbp,rbp
     jz .reject_loaded
     mov [rbp+CBSlot.save_pos],r10d
-    mov [rbp+CBSlot.pf_pos],eax
+    mov dword [rbp+CBSlot.pf_pos],0
     mov [rbp+CBSlot.cached],eax
     lea rsi,[tok_hist]
     mov rdi,[rbp+CBSlot.hist_ptr]
     mov ecx,r14d
     rep movsd
-    test eax,eax
-    jz .slot_ready
-    mov rdi,[rbp+CBSlot.home_state_va]
-    lea rsi,[rdi+ST_SLOT_STRIDE]
-    mov edx,(ST_SLOT_STRIDE / 4)
-    call cb_copy_gpu_f32
-.slot_ready:
 %ifdef CB_PREFIX_CACHE
-    mov esi,[rbp+CBSlot.pf_pos]
+    mov esi,eax
     mov edi,r13d
     call cb_emit_cached
 %endif
@@ -5715,7 +5711,6 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.mtp_ring_idx],0
     mov dword [rbp+CBSlot.mtp_steps],0
     mov dword [rbp+CBSlot.mtp_accepts],0
-    mov dword [rbp+CBSlot.df_valid],1
     mov dword [rbp+CBSlot.df_steps],0
     mov dword [rbp+CBSlot.df_accepts],0
     ; Sanitize & store sampling parameters + deterministic splitmix64 RNG state
@@ -5931,14 +5926,23 @@ run_cb_server:
 
 .do_pf:
     mov dword [cb_pf_tick],1    ; the next tick is a decode tick if any slot is decoding
-    ; Zero slot's 64 MiB GDN+Conv+PLE home state on first prefill chunk
     cmp dword [rbp+CBSlot.pf_pos],0
     jne .pf_not_first
-    ; A PF_CHUNK prefill writes the prompt's tail window into the one DFlash2 KV ring. While the slot
-    ; prefills, df_valid = 1 means "no request added since this chunk": .inv_df_lp clears it on every ADD,
-    ; and such a request may write the ring before this prompt is through. Read at .pf_df_set.
+    ; This tick starts rebuilding the draft window, including on a cache hit.
+    ; A later concurrent ADD can interrupt the replay and clears df_valid.
     mov dword [rbp+CBSlot.df_valid],1
     mov rdi,[rbp+CBSlot.home_state_va]
+%ifdef CB_PREFIX_CACHE
+    mov eax,[rbp+CBSlot.cached]
+    test eax,eax
+    jz .pf_zero
+    mov [rbp+CBSlot.pf_pos],eax
+    lea rsi,[rdi+ST_SLOT_STRIDE]
+    mov edx,(ST_SLOT_STRIDE / 4)
+    call cb_copy_gpu_f32
+    jmp .pf_not_first
+.pf_zero:
+%endif
     call cb_zero_slot_state
 .pf_not_first:
     call cb_bind_slot

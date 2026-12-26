@@ -700,6 +700,7 @@ def native_tests(ctx, mode):
         assert msg == {"role": "assistant", "content": "Echo: Again: 1234 café \U0001f642"}, msg
         assert r["choices"][0]["finish_reason"] == "stop"
         assert r["usage"]["prompt_tokens"] == len(want) and r["object"] == "chat.completion"
+        assert "prompt_tokens_details" not in r["usage"], r["usage"]
         assert r["id"].startswith("chatcmpl-")
         # random contents keep the PR #104 ids
         rnd = random.Random(1)
