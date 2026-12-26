@@ -28,6 +28,8 @@ class Replay(unittest.TestCase):
                     "v1 handoff | exit -1",
                     "v1 grid gfx950 bad 1 1 1 64",
                     "v1 restore 32768 | start 1 0",
+                    "v1 issue-epoch -1",
+                    "v1 renew-at 5 3 0 0 65536",
                     "v1 boot | ack 18446744073709551617",
                     "v1 boot | ack " + "9" * 128,
                     "v1 boot" + " | edit" * 4097,

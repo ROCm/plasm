@@ -368,6 +368,17 @@ class StackAlignment(unittest.TestCase):
                 obj = assemble(Path(tmp), src, includes=(src.parent,))
                 code = x86.Obj(str(obj))
                 check_calls(code)
+                if src.name == "kv_offload.asm":
+                    exports = subprocess.check_output(["nm", "-g", obj], text=True)
+                    self.assertNotIn("ofl_next_epoch", exports)
+                    updates = [op for op in code.insns if op.mnemonic == "cmpxchg"]
+                    self.assertEqual(len(updates), 2)
+                    for op in updates:
+                        self.assertTrue(op.text.startswith("lock cmpxchg "), op.text)
+                        self.assertEqual(op.ops, ["[rip+0x0]", "ecx"])
+                        self.assertEqual(x86.effects(op.mnemonic, op.rep, op.ops), ({"rax", "rcx"}, {"rax"}))
+                    with self.assertRaises(x86.CheckError):
+                        x86.effects("cmpxchg", False, ["rsp", "rcx"])
                 for i, ins in enumerate(code.insns):
                     # Local calls to host_tier_try_pin have no external relocation.
                     callee = ins.extern or code.syms.get(ins.target)

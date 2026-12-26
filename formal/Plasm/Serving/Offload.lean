@@ -174,6 +174,49 @@ theorem epoch_separation {e e' slot gen slot' gen' id : Nat}
   have current := (handle_fields again).2.2.1
   omega
 
+/-- One reservation in a loaded allocator. Assume successful compare-and-exchanges
+    are atomic and ordered. Initialization and renewal share this cursor.
+    Its terminal value fits the counter but cannot be a handle epoch. -/
+def issueEpoch (cursor : Nat) : Option (Nat × Nat) :=
+  if cursor < 2^31 then some (cursor, cursor + 1) else none
+
+theorem issue_epoch_iff {cursor epoch next : Nat} :
+    issueEpoch cursor = some (epoch, next) ↔
+    cursor < 2^31 ∧ epoch = cursor ∧ next = cursor + 1 := by
+  unfold issueEpoch
+  split <;> simp_all [eq_comm] <;> omega
+
+/-- Other engines may take any number of intervening epochs. -/
+theorem reinitialization_separation {clock e next later e' stop slot gen slot' gen' id : Nat}
+    (init : issueEpoch clock = some (e, next))
+    (first : restoreHandle e slot gen = some id) (advance : next ≤ later)
+    (reinit : issueEpoch later = some (e', stop)) :
+    restoreHandle e' slot' gen' ≠ some id := by
+  obtain ⟨_, _, _⟩ := issue_epoch_iff.mp init
+  obtain ⟨_, _, _⟩ := issue_epoch_iff.mp reinit
+  exact epoch_separation first (by omega)
+
+/-- The owner reports its held handles. Assembly checks table state, queued
+    copies and the shared cursor, which other engines can also advance. -/
+def renewAt (cursor epoch held copies : Nat) (slots : List State) :
+    Option (Nat × Nat × List State) := do
+  if epoch ≥ cursor then none else
+    let rows ← renew held copies slots
+    let (e, next) ← issueEpoch cursor
+    return (e, next, rows)
+
+theorem renewal_at_iff {cursor epoch held copies e next : Nat} {slots rows : List State} :
+    renewAt cursor epoch held copies slots = some (e, next, rows) ↔
+    epoch < cursor ∧ cursor < 2^31 ∧ e = cursor ∧ next = cursor + 1 ∧
+      renew held copies slots = some rows := by
+  unfold renewAt issueEpoch
+  by_cases past : epoch ≥ cursor
+  · simp [past, Nat.not_lt.mpr past]
+  · have before := Nat.lt_of_not_ge past
+    cases h : renew held copies slots <;>
+      by_cases live : cursor < 2^31 <;> simp [past, before, live, eq_comm]
+
+/-- The special case in which no other reservation intervenes. -/
 def renewHandles (epoch held copies : Nat) (slots : List State) :
     Option (Nat × List State) :=
   if epoch + 1 < 2^31 then
@@ -187,6 +230,12 @@ theorem renewal_epoch {epoch held copies e : Nat} {slots next : List State} :
   split <;> rename_i h
   · cases renew held copies slots <;> simp [h, eq_comm]
   · simp [h]
+
+theorem renewal_successor {epoch held copies e : Nat} {slots next : List State} :
+    renewAt (epoch + 1) epoch held copies slots = some (e, epoch + 2, next) ↔
+    renewHandles epoch held copies slots = some (e, next) := by
+  rw [renewal_at_iff, renewal_epoch]
+  simp
 
 /-- Count only completion reports for the generation that was pending
     on entry. Reports for another generation cannot release this slot. -/

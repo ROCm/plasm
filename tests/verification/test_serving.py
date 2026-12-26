@@ -3,6 +3,7 @@
 
 """Restore lifetimes against the serving assembly, compiled owner and delayed copies."""
 
+import concurrent.futures
 import ctypes as ct
 import functools
 import itertools
@@ -25,7 +26,7 @@ SUBMIT = ct.CFUNCTYPE(U64, PTR, U32, U32, U32, PTR)
 DONE = ct.CFUNCTYPE(U64, PTR)
 
 
-def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
+def build(folder, offload, *, expose_counter=False, scheduler=Path("serving/scheduler.asm")):
     objects = [
         assemble(
             folder, path, includes=["serving"], defines=["KV_SWA_WINDOW_DEFAULT=128", "KV_SWA_MAX_PAGES_DEFAULT=8"]
@@ -33,6 +34,9 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
         for path in [Path(f"serving/{name}.asm") for name in ("paged_kv", "radix_tree", "kv_host_tier")]
         + [scheduler, offload]
     ]
+    if expose_counter:
+        # Set up near-exhaustion states in private test objects only.
+        subprocess.run(["objcopy", "--globalize-symbol=ofl_next_epoch", objects[-1]], check=True, timeout=5)
     lib = ct.CDLL(str(link(folder, offload.stem, objects)))
     for name, args in {
         "kv_pool_init": [PTR, U32, PTR],
@@ -269,10 +273,29 @@ class Restore(unittest.TestCase):
         self.assertEqual(lib.kv_offload_restore_state64(engine, first), 0)
         lib.kv_offload_plan_release(request, plan)
         self.assertEqual(refs.value, 1)
-        # Demote-only engines may have no restore table.
+        # The identical low word is deliberately reused on the same engine.
+        # The stale ID must neither identify nor release the new restore.
+        self.assertEqual(lib.kv_offload_init(engine), 0)
+        self.assertEqual(epoch.value, 1)
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
+        replacement = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
+        self.assertEqual(replacement, first | (1 << 32))
+        self.assertEqual(lib.kv_offload_restore_state64(engine, first), 0)
+        self.assertEqual(lib.kv_offload_restore_finish64(engine, first), -2)
+        lib.kv_offload_restore_cancel64(engine, first)
+        self.assertEqual(lib.kv_offload_restore_state64(engine, replacement), 2)
+        lib.kv_offload_restore_cancel64(engine, replacement)
+        self.assertEqual(refs.value, 1)
+        counter = U32.in_dll(lib, "ofl_next_epoch")
+        # A missing table with nonzero capacity must fail before allocation.
         engine[14] = 0
+        before = bytes(engine), counter.value
+        self.assertEqual(lib.kv_offload_init(engine), -1)
+        self.assertEqual((bytes(engine), counter.value), before)
+        # Demote-only engines may have no restore table.
         U32.from_buffer(engine, 0x80).value = 0
         self.assertEqual(lib.kv_offload_init(engine), 0)
+        self.assertEqual(counter.value, 2)
         self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
         # Exhausting one slot must not disable the remaining slots.
         slots = (U32 * 40)()
@@ -285,7 +308,8 @@ class Restore(unittest.TestCase):
         compare(
             PLASM,
             [
-                ("restore-id 1 1", str(rid)),
+                ("restore-id 1 1", str(rid & 0xFFFFFFFF)),
+                ("restore-handle 2 1 1", str(rid)),
                 ("restore-id 0 32767", str(generation << 16)),
                 ("restore-id 65536 1", "refused"),
                 ("restore-id 1 32768", "refused"),
@@ -305,8 +329,8 @@ class Restore(unittest.TestCase):
         self.assertEqual(slots[18::20], [0, 0])
         self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
         renewed = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
-        self.assertEqual(renewed, (1 << 32) | (1 << 16))
-        compare(PLASM, [("restore-handle 1 0 1", str(renewed))])
+        self.assertEqual(renewed, (3 << 32) | (1 << 16))
+        compare(PLASM, [("restore-handle 3 0 1", str(renewed))])
         self.assertEqual(lib.kv_offload_restore_state64(engine, first), 0)
         self.assertEqual(lib.kv_offload_restore_finish64(engine, first), -2)
         lib.kv_offload_restore_cancel64(engine, first)
@@ -316,6 +340,7 @@ class Restore(unittest.TestCase):
 
         # Force the last allowed epoch, reuse the same slot and generation
         # as a saved handle, and try to retire the entire table once more.
+        counter.value = 2**31 - 1
         epoch.value = 2**31 - 2
         slots[18] = 32767
         self.assertEqual(lib.kv_offload_renew_ids(engine), 1)
@@ -336,6 +361,11 @@ class Restore(unittest.TestCase):
             lib.kv_offload_restore_cancel64(engine, stale)
             self.assertEqual(lib.kv_offload_restore_state64(engine, last), 2)
         lib.kv_offload_restore_cancel64(engine, last)
+        self.assertEqual(counter.value, 2**31)
+        before = bytes(engine), bytes(slots)
+        self.assertEqual(lib.kv_offload_init(engine), -1)
+        self.assertEqual((bytes(engine), bytes(slots)), before)
+        self.assertEqual(counter.value, 2**31)
         slots[18] = slots[38] = 32767
         before = bytes(engine), bytes(slots)
         self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
@@ -344,13 +374,81 @@ class Restore(unittest.TestCase):
         self.assertEqual(lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window)), -1)
         lib.kv_offload_plan_release(request, plan)
         self.assertEqual(refs.value, 1)
+        engine[14] = 0
+        U32.from_buffer(engine, 0x80).value = 0
+        self.assertEqual(lib.kv_offload_init(engine), 0)
+        self.assertEqual(counter.value, 2**31)
+
+    def test_restore_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = build(Path(tmp), ROOT / "serving/kv_offload.asm", expose_counter=True)
+            counter = U32.in_dll(lib, "ofl_next_epoch")
+
+            def allocate(_):
+                # Separate idle engines share only the loaded allocator.
+                tree = (U64 * 16)()
+                pool, ops, record, restore = BUFFER(32), BUFFER(32), BUFFER(80), (U32 * 20)()
+                tree[4] = ADDR(pool)
+                engine = (U64 * 24)()
+                engine[0] = ADDR(tree)
+                engine[3] = ADDR(pool)
+                engine[7] = 8
+                engine[10:15] = (1, 1, ADDR(ops), ADDR(record), ADDR(restore))
+                (U32 * 3).from_buffer(engine, 0x78)[:] = (1, 1, 1)
+                epoch = U32.from_buffer(engine, 0x8C)
+                issued = []
+                for _ in range(128):
+                    self.assertEqual(lib.kv_offload_init(engine), 0)
+                    issued.append(epoch.value)
+                    restore[18] = 32767
+                    self.assertEqual(lib.kv_offload_renew_ids(engine), 1)
+                    self.assertEqual(restore[18], 0)
+                    issued.append(epoch.value)
+                self.assertEqual(issued, sorted(issued))
+                return issued
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                values = list(itertools.chain.from_iterable(executor.map(allocate, range(8))))
+            self.assertEqual(sorted(values), list(range(2048)))
+            self.assertEqual(counter.value, 2048)
+            cases = [(fields("issue-epoch", i), fields(epoch, i + 1)) for i, epoch in enumerate(sorted(values))]
+            cases.extend(
+                [
+                    (fields("issue-epoch", 2**31 - 1), fields(2**31 - 1, 2**31)),
+                    (fields("issue-epoch", 2**31), "refused"),
+                ]
+            )
+            # Compare a renewal that skips other tables' allocations, a
+            # stale sequence and both sides of the terminal transition.
+            table = (U32 * 20)()
+            engine = (U64 * 24)()
+            engine[14] = ADDR(table)
+            U32.from_buffer(engine, 0x80).value = 1
+            epoch = U32.from_buffer(engine, 0x8C)
+            for old in (0, 1, 2047, 2**31 - 2, 2**31 - 1):
+                for cursor in (0, 1, 2, 2048, 2**31 - 1, 2**31, 2**32 - 1):
+                    counter.value = cursor
+                    table[18] = 32767
+                    epoch.value = old
+                    before = bytes(engine), bytes(table)
+                    ok = lib.kv_offload_renew_ids(engine)
+                    self.assertIn(ok, (0, 1))
+                    result = "refused"
+                    if not ok:
+                        self.assertEqual(before, (bytes(engine), bytes(table)))
+                        self.assertEqual(counter.value, cursor)
+                    else:
+                        result = fields(epoch.value, counter.value, table[18])
+                    cases.append((fields("renew-at", cursor, old, 0, 0, 65534), result))
+            compare(PLASM, cases)
 
     def test_renew_table(self):
         # Encode each slot as generation * 2 + busy. The caller owns no
         # handles. The owner guard itself runs in the compiled C fixture.
         cases = []
         with tempfile.TemporaryDirectory() as tmp:
-            lib = build(Path(tmp), ROOT / "serving/kv_offload.asm")
+            lib = build(Path(tmp), ROOT / "serving/kv_offload.asm", expose_counter=True)
+            counter = U32.in_dll(lib, "ofl_next_epoch")
             for capacity in (0, 1, 2, 64):
                 for first in (5, 32767):
                     for active in (None, 0, capacity - 1):
@@ -369,8 +467,10 @@ class Restore(unittest.TestCase):
                                 packed = [2 * table[i + 18] + table[i] for i in range(0, len(table), 20)]
                                 epoch = U32.from_buffer(engine, 0x8C)
                                 epoch.value = previous
+                                counter.value = previous + 1
                                 before = bytes(table)
                                 renewed = lib.kv_offload_renew_ids(engine)
+                                self.assertEqual(counter.value, previous + 1 + renewed)
                                 self.assertIn(renewed, (0, 1))
                                 if not renewed:
                                     self.assertEqual(bytes(table), before)
@@ -380,6 +480,8 @@ class Restore(unittest.TestCase):
                                     cases.append((fields("renew", 0, pending, *packed), answer))
                                 answer = fields(epoch.value, *table[18::20]) if renewed else "refused"
                                 cases.append((fields("renew-handles", previous, 0, pending, *packed), answer))
+                                answer = fields(epoch.value, counter.value, *table[18::20]) if renewed else "refused"
+                                cases.append((fields("renew-at", previous + 1, previous, 0, pending, *packed), answer))
         compare(PLASM, cases)
         compare(
             PLASM,
@@ -472,7 +574,7 @@ class Restore(unittest.TestCase):
         host = ROOT / "arch/gfx1250/engines/dsv41_flash/host/serve"
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            build(folder, ROOT / "serving/kv_offload.asm")
+            build(folder, ROOT / "serving/kv_offload.asm", expose_counter=True)
             exe = folder / "owner"
             subprocess.run(
                 [
@@ -529,7 +631,7 @@ class Restore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             source = ROOT / "serving/kv_offload.asm"
-            self.exercise(build(folder, source))
+            self.exercise(build(folder, source, expose_counter=True))
 
             # The same schedule must catch freeing the restore as soon as it is cancelled.
             original = source.read_text()
@@ -537,7 +639,7 @@ class Restore(unittest.TestCase):
             self.assertEqual(original.count(needle), 1)
             mutant = folder / "early.asm"
             mutant.write_text(original.replace(needle, ".copying:\n    jmp     ofl_restore_release"))
-            bad = build(folder, mutant)
+            bad = build(folder, mutant, expose_counter=True)
             with self.assertRaisesRegex(AssertionError, "premature destination reuse|lease"):
                 self.exercise(bad)
 

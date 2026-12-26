@@ -46,7 +46,18 @@ Serialize the owner and discard all handles before requesting
 `kv_offload_renew_ids`. A successful renewal invalidates the old epoch.
 Exhaustion leaves slots retired, so use the existing fallback. Never
 carry handles to a different engine or across a new `kv_offload_init`.
-The epoch starts at zero in the 32-bit field at engine offset 0x8C.
+Every successful initialization with a restore table and every renewal
+reserves a fresh epoch from one counter in the loaded offload object.
+The first value is zero. Each engine stores its current value at offset
+0x8C. Interleaved engines can skip values. After 2^31 allocations, renewal
+returns 0 and initializing a restore table fails. A demotion-only engine
+does not consume a value. The allocator does not span distinct loads,
+forks or processes. Never persist a handle or send one to another owner.
+Initialization cannot drain work or retire live resources. Before
+reinitializing, stop admission, finish or cancel every restore, wait for
+the last real copy and reader, release pins and discard all saved handles.
+Retire old clients before linking new code. A checked entry point cannot
+enforce correct release timing in an already running client.
 The internal copy queue stores a slot index and must drain before renewal.
 
 ## Components

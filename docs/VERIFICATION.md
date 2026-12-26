@@ -1198,8 +1198,11 @@ uses 64-bit handles. The low word holds a 16-bit slot and a generation
 from 1 through 32,767. The high word holds an epoch from 0 through
 2,147,483,647. A slot retires after its last generation. The engine tries
 another free slot or refuses before taking ownership. Successful renewal
-increments the epoch and resets generations. At the last epoch it leaves
-both unchanged and returns 0.
+takes a new epoch from the same counter as initialization and resets
+generations. All restore tables in one loaded offload object share that
+counter. Once it reaches 2^31, renewal and initialization with a restore
+table fail before modifying the engine. A demotion-only engine needs
+no epoch.
 
 Lean proves the signed range, field recovery, generation non-reissue within
 an epoch and separation across any two increasing epochs. The tests exhaust
@@ -1208,8 +1211,16 @@ also save an old handle, reuse its slot and generation, and check that
 state, finish and cancel cannot act on the new restore with that handle.
 Truncated and wrong-epoch values are tested. The [migration
 guide](../serving/README.md) lists the new linker names. An engine must
-remain initialized and serialized. Never reuse a handle across engines or
-reinitialization, which restarts the epoch at zero.
+remain initialized and serialized. The earlier counter reset could make a
+stale cancellation retire a new restore with the same low word. The tests
+reuse that word across initialization, run eight independent owners
+against one allocator and compare 2,048 epoch reservations. Replay also
+covers interleaving, stale counters and exhaustion. The Lean proof of
+separation assumes ordered, atomic reservations. The ABI test checks for
+the locked compare-and-exchange instructions in both assembly paths.
+The counter does not protect against
+forks, unloading the image, copying engine state or a caller that resets
+live storage. Real completion and last use remain caller obligations.
 
 The [DSV4.1 host adapter](../arch/gfx1250/engines/dsv41_flash/host/serve/dsv41_offload.c)
 holds IDs only in its deferred records. Its serialized tick asks
@@ -1223,8 +1234,10 @@ and ID in each deferred record, ownership transfer and disposal. A linker
 wrapper observes calls to the real assembly renewal routine. The test
 compares 128 tick decisions, epochs and generations with `Offload.renew`
 and `Offload.renewHandles`. A deferred fallback counts as held until
-submission. `Offload.renewal_epoch` connects the epoch check to the table
-rule and requires the next value to fit.
+submission. `Offload.renewAt` models a shared cursor, including epochs
+skipped while other engines reserve values. `Offload.renewal_successor`
+relates it to `Offload.renewHandles` when the cursor immediately follows
+the engine's epoch, as it does in the compiled owner fixture.
 At continuous load, 64 × 32,767 admissions without such an idle point still
 force fallback to recomputation until renewal. Other owners must implement
 the same lifetime rule. If another slot retires before slot zero, capacity
@@ -1852,7 +1865,9 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `pin-tree start` | Up to 256 records of `parent live count` in node order. Parent 4294967295 terminates the walk. Returns success and all resulting counts. |
 | `restore-id slot generation` | Low word of a restore handle or refusal. |
 | `restore-handle epoch slot generation` | Positive signed 64-bit handle or refusal. |
-| `renew-handles epoch held copies slots…` | Same slot encoding as `renew`. Returns the next epoch and generations or refusal. |
+| `issue-epoch cursor` | Reserved epoch and next cursor, or refusal at or above 2^31. |
+| `renew-at cursor epoch held copies slots…` | Shared allocator. Returns the reserved epoch, next cursor and cleared generations or refusal. Uses the slot encoding below. |
+| `renew-handles epoch held copies slots…` | Consecutive reservations with no intervening owner. Returns the next epoch and generations or refusal. |
 | `renew held copies slots…` | Encode each slot as twice its generation plus a busy bit. Returns the cleared generations or refusal. In a `restore` history use `renew held copies` for the current slot. |
 | `retain-pair full window` | Input one reference count per pool. Returns a success bit and the resulting counts after both retains or compensation. |
 | `lease` | One page with `alloc`, `retain`, `release` and the restore operations. Replies show free count, references, generation, busy, pending and cancelled. |

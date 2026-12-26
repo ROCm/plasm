@@ -143,7 +143,8 @@ endstruc
 
 ; Handle = (epoch << 32) | (gen << 16) | slot. Generations run from
 ; 1 through 0x7FFF. Each successful renewal advances the high word.
-; Never transfer handles across engines or reinitialization.
+; One loaded copy of this engine issues epochs to all of its restore tables.
+; A different process or image has its own sequence. Keep handles local.
 %define RID_EPOCH_MAX       0x7FFFFFFF
 %define RID_SLOT_MASK       0xFFFF
 %define RID_GEN_MAX         0x7FFF
@@ -169,7 +170,28 @@ endstruc
 %define T_HOST              0x0C
 %define T_RID               0x10
 
+section .bss
+alignb 4
+ofl_next_epoch: resd 1
+
 section .text
+
+; Reserve one epoch. Only the sequence is shared across owners. Each
+; owner must still serialize its table and drain it before teardown.
+; The counter stops at 2^31. EAX returns the reserved value. Clobbers ECX.
+%macro OFL_TAKE_EPOCH 2
+    mov     eax, [ofl_next_epoch]
+%%retry:
+    cmp     eax, RID_EPOCH_MAX
+    ja      %1
+%if %2
+    cmp     eax, [rdi + OffloadEngine.rid_epoch]
+    jbe     %1
+%endif
+    lea     ecx, [rax + 1]
+    lock cmpxchg [ofl_next_epoch], ecx
+    jne     %%retry
+%endmacro
 
 global kv_offload_init
 global kv_offload_renew_ids
@@ -202,18 +224,22 @@ kv_offload_renew_ids:
     add     rdx, RestoreRec_size
     dec     ecx
     jnz     .check
-    inc     dword [rdi + OffloadEngine.rid_epoch]
+    OFL_TAKE_EPOCH .exhausted, 1
+    mov     [rdi + OffloadEngine.rid_epoch], eax
     mov     ecx, [rdi + OffloadEngine.rs_cap]
 .clear:
     sub     rdx, RestoreRec_size
     mov     dword [rdx + RestoreRec.gen], 0
     dec     ecx
     jnz     .clear
-    inc     eax
+    mov     eax, 1
+    ret
+.exhausted:
+    xor     eax, eax
 .ret:
     ret
 
-; i32 kv_offload_init(OffloadEngine *eng [rdi]) -> 0, or -1 on a bad field
+; i32 kv_offload_init(OffloadEngine *eng [rdi]) -> 0, or -1 on invalid input or exhausted epochs
 ; ----------------------------------------------------------------------------
 kv_offload_init:
     mov     eax, [rdi + OffloadEngine.ops_cap]
@@ -294,8 +320,17 @@ kv_offload_init:
     mov     rax, [rdi + OffloadEngine.swa_page_bytes]
     shr     rax, 32
     jnz     .bad
+    ; Validate the last pointer before reserving an epoch or publishing
+    ; any changes. Demotion without a restore table consumes no epochs.
     xor     eax, eax
+    cmp     dword [rdi + OffloadEngine.rs_cap], 0
+    je      .assigned
+    cmp     qword [rdi + OffloadEngine.restores], 0
+    je      .bad
+    OFL_TAKE_EPOCH .bad, 0
+.assigned:
     mov     [rdi + OffloadEngine.rid_epoch], eax
+    xor     eax, eax
     mov     [rdi + OffloadEngine.ops_head], eax
     mov     [rdi + OffloadEngine.ops_count], eax
     mov     [rdi + OffloadEngine.pend_full], eax
@@ -310,8 +345,6 @@ kv_offload_init:
     mov     ecx, [rdi + OffloadEngine.rs_cap]
     test    ecx, ecx
     jz      .ok
-    test    rdx, rdx
-    jz      .bad
 .rs_clr:
     mov     dword [rdx + RestoreRec.state], RS_FREE
     mov     dword [rdx + RestoreRec.pending], 0

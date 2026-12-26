@@ -549,10 +549,33 @@ theorem epoch_separation_signature {e e' slot gen slot' gen' id : Nat}
     restoreHandle e' slot' gen' ≠ some id :=
   @epoch_separation e e' slot gen slot' gen' id first later
 
+theorem issue_epoch_iff_signature {cursor epoch next : Nat} :
+    issueEpoch cursor = some (epoch, next) ↔
+    cursor < 2^31 ∧ epoch = cursor ∧ next = cursor + 1 :=
+  @issue_epoch_iff cursor epoch next
+
+theorem reinitialization_separation_signature {clock e next later e' stop slot gen slot' gen' id : Nat}
+    (init : issueEpoch clock = some (e, next))
+    (first : restoreHandle e slot gen = some id) (advance : next ≤ later)
+    (reinit : issueEpoch later = some (e', stop)) :
+    restoreHandle e' slot' gen' ≠ some id :=
+  @reinitialization_separation clock e next later e' stop slot gen slot' gen' id init first advance reinit
+
+theorem renewal_at_iff_signature {cursor epoch held copies e next : Nat} {slots rows : List State} :
+    renewAt cursor epoch held copies slots = some (e, next, rows) ↔
+    epoch < cursor ∧ cursor < 2^31 ∧ e = cursor ∧ next = cursor + 1 ∧
+      renew held copies slots = some rows :=
+  @renewal_at_iff cursor epoch held copies e next slots rows
+
 theorem renewal_epoch_signature {epoch held copies e : Nat} {slots next : List State} :
     renewHandles epoch held copies slots = some (e, next) ↔
     epoch + 1 < 2^31 ∧ e = epoch + 1 ∧ renew held copies slots = some next :=
   @renewal_epoch epoch held copies e slots next
+
+theorem renewal_successor_signature {epoch held copies e : Nat} {slots next : List State} :
+    renewAt (epoch + 1) epoch held copies slots = some (e, epoch + 2, next) ↔
+    renewHandles epoch held copies slots = some (e, next) :=
+  @renewal_successor epoch held copies e slots next
 
 theorem restore_id_fields_signature {slot generation id : Nat}
     (ok : restoreId slot generation = some id) :

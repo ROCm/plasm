@@ -13,6 +13,7 @@ static int ready, renewed;
 static unsigned transfers, renewals;
 
 extern int32_t __real_kv_offload_renew_ids(OflEngine *e);
+extern uint32_t ofl_next_epoch;  // exposed only by the test linker
 
 // Observe the compiled adapter at the renewal boundary, then call the assembly.
 int32_t __wrap_kv_offload_renew_ids(OflEngine *e) {
@@ -168,6 +169,7 @@ static int trace_tick(Dsv41Serve *s) {
 // All 64 generations are exhausted. Retire cancelled copies one ticket at
 // a time. After each completion the scheduler refuses once before accepting.
 static void tick_cancelled(void) {
+    ofl_next_epoch = 8;  // all synthetic deferred handles use epoch 7
     static OflRestore slots[OFL_MAX_DEFER];
     static OflOp ops[OFL_MAX_DEFER];
     static Dsv41ServeOffload o;

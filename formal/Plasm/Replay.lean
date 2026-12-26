@@ -210,6 +210,12 @@ private def counts (t : Target) (word v s : String) : Parse String := do
     | return "refused"
   return toString out
 
+private def restoreTable (slots : Args) : Parse (List Offload.State) :=
+  slots.mapM fun encoded => do
+    let n ← number encoded
+    if n ≥ 65536 then throw "invalid restore slot"
+    return { generation := n / 2, busy := n % 2 == 1 }
+
 private def query : Args → Parse String
   | ["targets"] => pure (String.intercalate " " (targets.map Target.name))
   | ["target", arch] => do
@@ -255,21 +261,23 @@ private def query : Args → Parse String
     let (a, b, ok) := Pages.acquirePair 1 1 0 0 (pool f) (pool w)
     return fields [flag ok, a.refs 0, b.refs 0]
   | "renew" :: held :: copies :: slots => do
-    let table ← slots.mapM fun encoded => do
-      let n ← number encoded
-      if n ≥ 65536 then throw "invalid restore slot"
-      return { generation := n / 2, busy := n % 2 == 1 : Offload.State }
+    let table ← restoreTable slots
     let some out := Offload.renew (← number held) (← number copies) table | return "refused"
     return fields (out.map Offload.State.generation)
   | ["restore-handle", epoch, slot, gen] => do
     let some id := Offload.restoreHandle (← number epoch) (← number slot) (← number gen)
       | return "refused"
     return toString id
+  | ["issue-epoch", cursor] => do
+    let some (epoch, next) := Offload.issueEpoch (← number cursor) | return "refused"
+    return fields [epoch, next]
+  | "renew-at" :: cursor :: epoch :: held :: copies :: slots => do
+    let table ← restoreTable slots
+    let some (after, next, out) := Offload.renewAt (← number cursor) (← number epoch)
+        (← number held) (← number copies) table | return "refused"
+    return fields (after :: next :: out.map Offload.State.generation)
   | "renew-handles" :: epoch :: held :: copies :: slots => do
-    let table ← slots.mapM fun encoded => do
-      let n ← number encoded
-      if n ≥ 65536 then throw "invalid restore slot"
-      return { generation := n / 2, busy := n % 2 == 1 : Offload.State }
+    let table ← restoreTable slots
     let some (after, out) := Offload.renewHandles (← number epoch) (← number held) (← number copies) table
       | return "refused"
     return fields (after :: out.map Offload.State.generation)

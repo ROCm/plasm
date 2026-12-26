@@ -580,7 +580,7 @@ static void test3_cancel_and_refuse(void) {
         r.fq->allow = r.fq->executed;
         rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
         assert(rid >= 0);
-        uint64_t junk = (1ULL << 32) | (uint64_t)rid;
+        uint64_t junk = (1ULL << 32) ^ (uint64_t)rid;
         assert(kv_offload_restore_state64(&r.e, junk) == 0);
         assert(kv_offload_restore_finish64(&r.e, junk) == -2);
         kv_offload_restore_cancel64(&r.e, junk);
