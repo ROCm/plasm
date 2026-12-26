@@ -58,13 +58,31 @@ class ComputeTest(unittest.TestCase):
         )
         self.assertEqual(result, ("gfx1201", "ci", ["ci", "gfx1201"]))
 
+    def test_pure_renames_count_zero_lines(self):
+        renames = [
+            {"filename": f"ci/r{i}.py", "previous_filename": f"ci/old/r{i}.py", "changes": 0} for i in range(101)
+        ]
+        self.assertEqual(tags.compute(renames + files("serving/scheduler.asm", changes=100))[1], "serving")
+
     def test_engines_count_together_against_other_areas(self):
         result = tags.compute(
             files("arch/gfx1250/engines/ergo/a.asm", changes=30)
             + files("arch/gfx1250/engines/muse_spark/b.asm", changes=40)
-            + files("arch/gfx1250/tests/ergo/t.py", changes=50)
+            + files("arch/gfx1250/tests/smoke/t.py", changes=50)
         )
         self.assertEqual(result[1], "muse_spark")
+
+    def test_engine_tests_count_for_the_engine_they_test(self):
+        result = tags.compute(
+            files("arch/gfx1151/engines/muse_glimmer/k.s", changes=40)
+            + files("arch/gfx1151/tests/muse_glimmer/t.py", changes=50)
+            + files("arch/gfx1151/tests/smoke/s.py", changes=60)
+        )
+        self.assertEqual(result, ("gfx1151", "muse_glimmer", ["gfx1151", "tests"]))
+
+    def test_tests_of_an_unchanged_engine_stay_tests(self):
+        result = tags.compute(files("arch/gfx1151/tests/muse_glimmer/t.py", changes=50))
+        self.assertEqual(result, ("gfx1151", "tests", ["gfx1151", "tests"]))
 
     def test_engine_with_most_lines_wins(self):
         result = tags.compute(
@@ -91,6 +109,9 @@ class ComputeTest(unittest.TestCase):
     def test_repo_root_files_are_ci(self):
         self.assertEqual(tags.compute(files(".github/workflows/build.yml", "Makefile")), ("all", "ci", ["ci"]))
 
+    def test_unmapped_top_level_folder_is_tools(self):
+        self.assertEqual(tags.compute(files("formal/Audit.lean", changes=500) + files("Makefile"))[1], "tools")
+
     def test_rename_counts_both_arches(self):
         moved = [{"filename": "arch/gfx942/runtime/kfd.asm", "previous_filename": "arch/gfx950/runtime/kfd.asm"}]
         self.assertEqual(tags.compute(moved)[0], "all")
@@ -112,6 +133,39 @@ class TouchedAreasTest(unittest.TestCase):
 
     def test_no_docs_without_md(self):
         self.assertEqual(tags.touched_areas(files("serving/scheduler.asm")), {"serving"})
+
+
+def rename(old, new, login="alice", kind="User"):
+    return {"from": old, "to": new, "actor": user(login, kind)}
+
+
+BOT = ("github-actions[bot]", "Bot")
+
+
+class AreaOwnerTest(unittest.TestCase):
+    def test_title_area(self):
+        self.assertEqual(tags.title_area("[WIP] [gfx950][CI] Fix X", ENGINES), "ci")
+        self.assertEqual(tags.title_area("[all][qwen4] Fix X", ENGINES), "qwen4")
+        self.assertIsNone(tags.title_area("[gfx950] Fix [ci] X", ENGINES))
+
+    def test_opening_title_is_the_authors(self):
+        self.assertTrue(tags.area_set_by_person([], ENGINES))
+
+    def test_area_the_bot_wrote_is_recomputed(self):
+        renames = [rename("Fix X", "[all][ergo] Fix X", *BOT)]
+        self.assertFalse(tags.area_set_by_person(renames, ENGINES))
+
+    def test_person_who_changed_the_bots_area_owns_it(self):
+        renames = [rename("Fix X", "[all][ergo] Fix X", *BOT), rename("[all][ergo] Fix X", "[all][ci] Fix X")]
+        self.assertTrue(tags.area_set_by_person(renames, ENGINES))
+
+    def test_subject_edits_do_not_change_the_owner(self):
+        renames = [rename("Fix X", "[all][ergo] Fix X", *BOT), rename("[all][ergo] Fix X", "[all][ergo] Fix Y")]
+        self.assertFalse(tags.area_set_by_person(renames, ENGINES))
+
+    def test_bot_keeping_the_area_does_not_take_it_over(self):
+        renames = [rename("[gfx950][ci] Fix X", "[all][ci] Fix X", *BOT)]
+        self.assertTrue(tags.area_set_by_person(renames, ENGINES))
 
 
 class RetitleTest(unittest.TestCase):
