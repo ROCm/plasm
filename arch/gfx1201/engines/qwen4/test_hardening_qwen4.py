@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 """Comprehensive hardening, real-prompt prefill, and CB scaling suite for Qwen4-35B-A3B.
 
 Covers:
@@ -224,6 +226,41 @@ class CBClient:
         rc = self.proc.wait(timeout=15)
         if rc != 0:
             raise RuntimeError(f"CB engine exited with rc={rc}")
+
+
+def check_prefill_scheduling(cb, long_ids, long_ref, short_ids, short_ref):
+    mixed, _ = cb.run_batch([(1, long_ids, 2), (2, short_ids, 2)])
+    long_tokens, _, _, long_first, _ = mixed[1]
+    short_tokens, _, _, _, short_last = mixed[2]
+    assert long_tokens == long_ref[:2] and short_tokens == short_ref[:2]
+    assert len(short_tokens) == 2 and short_last < long_first, "short stream queued behind long prefill"
+
+    # Keep refilling the lower slots with strictly shorter prompts until the last slot gets a turn.
+    last = cb.max_slots - 1
+    pending = set(range(cb.max_slots))
+    for rid in range(cb.max_slots):
+        cb.send_add(rid, long_ids if rid == last else short_ids, 1)
+    seen = set()
+    next_id = cb.max_slots
+    # Even the per-token prefill build consumes up to 32 prompt tokens per turn.
+    limit = 8 * cb.max_slots * ((len(long_ids) + 31) // 32)
+    while pending:
+        parts = cb.readline().split(":")
+        if parts[0] not in ("T", "D"):
+            continue
+        rid, value = (int(field, 16) for field in parts[1:])
+        assert rid in pending
+        if parts[0] == "T":
+            assert rid not in seen and value == (long_ref if rid == last else short_ref)[0]
+            seen.add(rid)
+            continue
+        assert rid in seen and value == 1
+        pending.remove(rid)
+        if last in pending:
+            assert next_id - cb.max_slots < limit, "prefill starved by slot reuse"
+            cb.send_add(next_id, short_ids, 1)
+            pending.add(next_id)
+            next_id += 1
 
 
 def run_cli_spec_stats(cli_path, model_dir, prompt_text, max_new):
@@ -519,6 +556,10 @@ def main():
         n1_ref[i] = res[rid_gen][0]
         n1_ref32[i] = decode_ids(n1_ref[i][:32])
         rid_gen += 1
+
+    if cb.max_slots >= 3:
+        check_prefill_scheduling(cb, p1k_ids, pf_samples["1024-tok"][0], short_ids[0], n1_ref[0])
+        print("  Mixed prefill, decode interleaving and progress under slot churn: PASS", flush=True)
 
     # --- Suite 2: N = 1, 2, 4, 6, 8 CB Parallel Decode Scaling & 100% Exact Parity ---
     print(f"\n=== Suite 2: CB Parallel Decode Scaling N=1,2,4,6,8 (max_new={a.max_new}) ===", flush=True)
