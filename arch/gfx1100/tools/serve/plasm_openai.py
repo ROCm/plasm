@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
+# See LICENSE.
+
 # SPDX-License-Identifier: MIT
 
 """plasm_openai.py: OpenAI-compatible HTTP front for Plasm's persistent serve engine (qwen4_kfd built with

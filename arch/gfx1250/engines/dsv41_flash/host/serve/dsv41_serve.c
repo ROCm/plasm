@@ -1,5 +1,7 @@
 /* Copyright (C) 2026 Advanced Micro Devices, Inc.
- * SPDX-License-Identifier: MIT
+ * See LICENSE. */
+
+/* SPDX-License-Identifier: MIT
  * DSv4.1 Flash serving core. See dsv41_serve.h.
  */
 #define _POSIX_C_SOURCE 200809L

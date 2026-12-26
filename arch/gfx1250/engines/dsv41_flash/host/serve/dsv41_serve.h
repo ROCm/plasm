@@ -1,5 +1,7 @@
 /* Copyright (C) 2026 Advanced Micro Devices, Inc.
- * SPDX-License-Identifier: MIT
+ * See LICENSE. */
+
+/* SPDX-License-Identifier: MIT
  * DSv4.1 Flash serving core: plasm serving/scheduler (continuous batching, paged KV pools, radix prefix
  * cache; built with the 128-token SWA window) -> text batches -> step executor.
  *

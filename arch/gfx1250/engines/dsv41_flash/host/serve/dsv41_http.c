@@ -1,5 +1,7 @@
 /* Copyright (C) 2026 Advanced Micro Devices, Inc.
- * SPDX-License-Identifier: MIT
+ * See LICENSE. */
+
+/* SPDX-License-Identifier: MIT
  * DSv4.1 token-id HTTP front. See dsv41_http.h.
  */
 #include "dsv41_http.h"
