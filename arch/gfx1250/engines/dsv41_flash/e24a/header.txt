@@ -1,0 +1,4 @@
+DSv4.1-Flash E2-4a TP4 Attention Prep/Post, CSA2 Compressor, Shared SwiGLU/K640-Pad & BF16->MXFP8 Glue Kernels
+Source: plasm/arch/gfx1250/engines/dsv41_flash/e24a/dsv41_e24a.cu
+Compiled with ROCm Clang 24 (-x hip --offload-arch=gfx1250 --offload-device-only --no-gpu-bundle-output -O3 -ffp-contract=off).
+SPDX-License-Identifier: MIT

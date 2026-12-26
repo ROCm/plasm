@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_gemm_bf16_m32_n128_tdm.asm
 ; GFX1250 TDM Async DMA Wide-M/N (M_TILE=32, N_TILE=128, K_TILE=64 BF16)
@@ -56,6 +59,7 @@ bits 64
 
 ; Prefetch A[m0, kh=0] -> v[8..15] and A[m1, kh=0] -> v[48..55]
 %macro PREFETCH_A_KH0 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
     R4_GLOBAL_LOAD_B128  8,  3, 6, 0
     R4_GLOBAL_LOAD_B128  12, 3, 6, 16
     R4_GLOBAL_LOAD_B128  48, 5, 6, 0
@@ -72,6 +76,7 @@ bits 64
     R4_V_ADD_NC_U32_E32  6, (48 + (%1)), 4
 
     ; Preload B[sub=0, kh=0] -> v[16..23] and B[sub=1, kh=0] -> v[24..31]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128      16, 6, 0
     R4_DS_LOAD_B128      20, 6, 16
     R4_DS_LOAD_B128      24, 6, B_SUBTILE_BYTES
@@ -84,6 +89,7 @@ bits 64
     G1250_V_WMMA_F32_16X16X32_BF16 64, 48, 16, 64
 
     ; B[sub=0, kh=0] done -> prefetch B[sub=0, kh=1] into v[16..23]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
     R4_DS_LOAD_B128      16, 6, 64
     R4_DS_LOAD_B128      20, 6, 80
 
@@ -93,6 +99,7 @@ bits 64
     G1250_V_WMMA_F32_16X16X32_BF16 72, 48, 24, 72
 
     ; All kh=0 WMMAs done -> issue A[m0, kh=1], A[m1, kh=1], and B[sub=1, kh=1]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
     R4_GLOBAL_LOAD_B128  8,  3, 6, 0
     R4_GLOBAL_LOAD_B128  12, 3, 6, 16
     R4_GLOBAL_LOAD_B128  48, 5, 6, 0
@@ -394,10 +401,12 @@ times (256 - 64) db 0
                 R4_V_CMP_GT_U32_E32  10, 12
                 R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
                 R4_S_CBRANCH_EXECZ   .skip_st32_%[_m]_%[_s]_%[_i]
+                G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
                 R4_GLOBAL_STORE_B32  13, (_acc_base + 8 * _s + _i), 4, 0
 .skip_st32_%[_m]_%[_s]_%[_i]:
                 R4_S_MOV_B32         S_EXEC_LO, 38
                 R4_V_ADD_NC_U32_E32  12, R_IMM(1), 12
+                G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
                 R4_V_ADD_NC_U32_E32  13, 36, 13
                 %assign _i _i + 1
             %endrep
@@ -447,10 +456,12 @@ times (256 - 64) db 0
                 R4_V_ADD_NC_U32_E32  15, 39, (_acc_base + 8 * _s + _i)
                 R4_V_ADD_NC_U32_E32  15, R_VSRC(14), 15
                 R4_V_LSHRREV_B32_E32 15, R_IMM(16), 15
+                G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
                 G1250_GLOBAL_STORE_B16 13, 15, 4, 0
 .skip_st16_%[_m]_%[_s]_%[_i]:
                 R4_S_MOV_B32         S_EXEC_LO, 38
                 R4_V_ADD_NC_U32_E32  12, R_IMM(1), 12
+                G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
                 R4_V_ADD_NC_U32_E32  13, 36, 13
                 %assign _i _i + 1
             %endrep

@@ -1,0 +1,89 @@
+--- a/arch/gfx1250/engines/ergo/serve/ergo_batch.asm	2026-12-19 15:43:03.345782639 +0000
++++ b/arch/gfx1250/engines/ergo/serve/ergo_batch.asm	2026-12-19 15:43:03.352277146 +0000
+@@ -200,7 +200,10 @@
+ %define CK_ERGO_MOE_DN          29  ; kernels/k_cb_moe_dn_mxfp4_persist_tk512_ergo (kernel agent)
+ %define CK_ERGO_GQA_PAIRV       30  ; kernels/k_cb_gqa_pairv_fp8_ergo (tiles <= 8 rows, 128 thr)
+ %define CK_ERGO_GQA_DECODEV     31  ; kernels/k_cb_gqa_decodev_fp8_ergo (tiles <= 2 rows, 32 thr)
+-%define CK_COUNT                32
++%define CK_ERGO_GQA_VERIFY      32  ; kernels/k_cb_gqa_verify_fp8_ergo (tiles <= 8 rows, 32 thr, 1 wave)
++%define CK_COUNT                33
++; k_cb_gqa_verify_fp8_ergo launch: one 1024-VGPR wave a workgroup, NST=3 LDS ring (generator --nst 3)
++%define GQA_VERIFY_LDS          56832
+ 
+ ; Per-GPU CB workspace pointers
+ struc CbGpuWs
+@@ -297,13 +300,14 @@
+ kn_29: db 'k_cb_moe_dn_mxfp4_persist_tk512_ergo.bin',0
+ kn_30: db 'k_cb_gqa_pairv_fp8_ergo.bin',0
+ kn_31: db 'k_cb_gqa_decodev_fp8_ergo.bin',0
++kn_32: db 'k_cb_gqa_verify_fp8_ergo.bin',0
+ 
+ align 8
+ cb_kname_tbl:
+     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
+     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
+     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
+-    dq kn_30, kn_31
++    dq kn_30, kn_31, kn_32
+ %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
+     %error "cb_kname_tbl length mismatch vs CK_COUNT"
+ %endif
+@@ -2230,7 +2234,7 @@
+     mov     r11d, 64
+     mov     edx, [rsp + 8]
+     cmp     edx, [rsp + 12]
+-    jne     .sp_tgt_ok              ; any tile > 1 row: pairv, 4 waves a WG
++    jne     .sp_tgt_ok              ; any tile > 1 row: verify (1 wave a WG, 1 WG a SIMD at 1024 VGPRs)
+     mov     r9d, 4096               ; decode-only: decodev is 1 wave a WG (cdx 12-18: 32 splits at 64 reqs)
+ .sp_tgt_ok:
+     lea     eax, [r9d + r8d - 1]
+@@ -2334,8 +2338,10 @@
+     mov     [rax + 0x60], r9        ; v_scale_pool[il]
+     mov     qword [rax + 0x68], 0
+     mov     r12, rax
+-    ; Packed-head kernels (cdx): decodev (1 wave, 4608 B LDS) when every tile is
+-    ; one row (M_total == n_tiles), else pairv (4 waves, 18432 B LDS).
++    ; Packed-head kernels: decodev (cdx; 1 wave, 4608 B LDS) when every tile is
++    ; one row (M_total == n_tiles), else verify (cld; 1 wave holding all 64 columns,
++    ; K/V once per (tile, KV head, split), GQA_VERIFY_LDS). -DGQA_PAIRV keeps cdx's pairv
++    ; (4 waves, 18432 B LDS) for A/B runs.
+     mov     edx, [rsp + 8]
+     cmp     edx, [rsp + 12]
+     jne     .gqa_pairv
+@@ -2354,6 +2360,7 @@
+     jmp     .gqa_disp_done
+ .gqa_pairv:
+     mov     edi, ebx
++%ifdef GQA_PAIRV
+     mov     esi, CK_ERGO_GQA_PAIRV
+     call    cb_get_kern
+     mov     rsi, rax
+@@ -2364,6 +2371,18 @@
+     mov     edi, ebx
+     mov     r8d, 128
+     mov     r9d, 18432
++%else
++    mov     esi, CK_ERGO_GQA_VERIFY
++    call    cb_get_kern
++    mov     rsi, rax
++    mov     rdx, r12
++    mov     ecx, [rsp + 12]
++    imul    ecx, [rsp + 32]
++    imul    ecx, ecx, (MS_KV_PER_GPU * 32)   ; n_tiles * n_splits * kv_heads workgroups x 32
++    mov     edi, ebx
++    mov     r8d, 32
++    mov     r9d, GQA_VERIFY_LDS
++%endif
+     call    kfd_mgpu_enqueue
+ .gqa_disp_done:
+ 
+--- a/arch/gfx1250/engines/ergo/serve/Makefile	2026-12-19 15:43:03.345821879 +0000
++++ b/arch/gfx1250/engines/ergo/serve/Makefile	2026-12-19 15:43:03.352309276 +0000
+@@ -67,6 +67,7 @@
+ 	k_cb_gqa_splitkv_merge_bf16_ergo \
+ 	k_cb_gqa_pairv_fp8_ergo \
+ 	k_cb_gqa_decodev_fp8_ergo \
++	k_cb_gqa_verify_fp8_ergo \
+ 	k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo \
+ 	k_cb_moe_dn_mxfp4_persist_tk512_ergo
+ AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))

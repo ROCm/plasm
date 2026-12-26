@@ -1,0 +1,1 @@
+DSv4.1 MoE router (Plasm own source: engines/dsv41_flash/hc/hc_src/dsv41_router.cpp), ROCm clang -O3 gfx1250.

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_gemm_bf16_wmma_n128_tdm.asm
 ; GFX1250 TDM Async DMA Wide-Tile (N_TILE=128, K_TILE=64 BF16) Split-K
@@ -99,6 +102,7 @@ bits 64
     R4_V_ADD_NC_U32_E32  6, (48 + (%1)), 4          ; v6 = stage_base + v_B_lds_base
 
     ; Preload B[sub=0, kh=0] into B-Bank 0 (v[16:23])
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128      16, 6, 0
     R4_DS_LOAD_B128      20, 6, 16
 
@@ -116,6 +120,7 @@ bits 64
     R4_S_WAIT_LOADCNT    2
     R4_S_WAIT_DSCNT      2
     G1250_V_WMMA_F32_16X16X32_BF16 32, 8, 16, 32
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     ; Prefetch B[sub=0, kh=1] into B-Bank 0 (v[16:23])
     R4_DS_LOAD_B128      16, 6, 64
@@ -124,6 +129,7 @@ bits 64
     ; Consume B[sub=1, kh=0]
     R4_S_WAIT_DSCNT      2
     G1250_V_WMMA_F32_16X16X32_BF16 40, 8, 24, 40
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     ; Prefetch B[sub=1, kh=1] into B-Bank 1 (v[24:31])
     R4_DS_LOAD_B128      24, 6, (B_SUBTILE_BYTES + 64)
@@ -411,10 +417,12 @@ times (256 - 64) db 0
             R4_V_CMP_GT_U32_E32  10, 12             ; vcc = (M > row)
             R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
             R4_S_CBRANCH_EXECZ   .skip_st_%[_s]_%[_i]
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             R4_GLOBAL_STORE_B32  13, (32 + 8 * _s + _i), 4, 0
 .skip_st_%[_s]_%[_i]:
             R4_S_MOV_B32         S_EXEC_LO, 38
             R4_V_ADD_NC_U32_E32  12, R_IMM(1), 12
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32  13, 36, 13
             %assign _i _i + 1
         %endrep

@@ -54,6 +54,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  1, 20, 1                   ; v1 = byte_off (0..65520)
 
     ; Load local F32 partial -> v[4:7]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_MOV_B32_LIT     21, 0x80000000             ; s21 = -0.0f sentinel
     R4_S_WAIT_LOADCNT    0
@@ -77,18 +78,22 @@ times (256 - 64) db 0
     ; Phase 1: Push sanitized v[4:7] to all 3 remote peers (skip self!)
     R4_S_CMP_EQ_U32      16, R_IMM(0)
     R4_S_CBRANCH_SCC1    .skip_push_0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 2, 4, 8, 0
 .skip_push_0:
     R4_S_CMP_EQ_U32      16, R_IMM(1)
     R4_S_CBRANCH_SCC1    .skip_push_1
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 2, 4, 10, 0
 .skip_push_1:
     R4_S_CMP_EQ_U32      16, R_IMM(2)
     R4_S_CBRANCH_SCC1    .skip_push_2
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 2, 4, 12, 0
 .skip_push_2:
     R4_S_CMP_EQ_U32      16, R_IMM(3)
     R4_S_CBRANCH_SCC1    .skip_push_3
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 2, 4, 14, 0
 .skip_push_3:
 
@@ -129,6 +134,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  3, 30, 1
 
 .poll_lp:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B128_SYS 8, 3, 26, 0
     R4_S_WAIT_LOADCNT    0
 
@@ -144,6 +150,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .poll_lp
 
     ; Accumulate v[4:7] += v[8:11]
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_F32_E32     4, R_VSRC(4), 8
     R4_V_ADD_F32_E32     5, R_VSRC(5), 9
     R4_V_ADD_F32_E32     6, R_VSRC(6), 10
@@ -155,9 +162,13 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .peer_lp
 
     ; Phase 3a: Store final summed result to out_ptr
+    G1250_S_WAIT_ALU 0x3f9f  ; gfx1250 hazard: va_vdst(3)
     R4_GLOBAL_STORE_B32  1, 4, 4, 0
+    G1250_S_WAIT_ALU 0x2f9f  ; gfx1250 hazard: va_vdst(2)
     R4_GLOBAL_STORE_B32  1, 5, 4, 4
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_STORE_B32  1, 6, 4, 8
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 7, 4, 12
 
     ; Phase 3b: Clear clr_slot = (cur_slot + 2) % 3 in own inbox back to 0x80000000
@@ -173,7 +184,9 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .clr_next
     R4_S_LSHL_B32        30, 28, R_IMM(16)
     R4_S_ADD_CO_U32      30, 22, 30
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  3, 30, 1
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 3, 12, 26, 0
 .clr_next:
     R4_S_ADD_CO_U32      28, 28, R_IMM(1)

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_df_gqa_splitkv_merge_fp8.asm
 ; FlashDecoding LSE Merge for Batched DFlash2 GQA (d=128, n_q=8/16)
@@ -22,6 +25,7 @@ bits 64
 %include "gfx1250_strict.inc"
 
 %macro G1250_V_CVT_PK_FP8_F32_LO 3
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     dd (0xD7690000 | ((%1) & 0xFF))
     dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
@@ -165,6 +169,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     8, R_IMM(0)
     R4_S_MOV_B32         18, 8
     R4_S_MOV_B32         19, 9
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     %assign _k 0
     %rep 8
     %if _k >= 2
@@ -270,6 +275,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     ; Issue all non-empty O_part B128 loads in this 8-split block IN PARALLEL!
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     %assign _k 0
     %rep 8
     R4_S_CMP_EQ_U32      (33 + _k * 2), R_IMM(0)
@@ -308,6 +314,8 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC1    .p2_next
 
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  12, 2, 18, 0
     R4_V_SUB_F32_E32     10, 26, 3
     R4_V_EXP_F32_E32     10, R_VSRC(10)             ; w_s = exp2(m_s - m_max)
@@ -353,6 +361,7 @@ times (256 - 64) db 0
     %rep 5
     R4_V_XOR_B32_E32     10, R_IMM(_xor), 1
     R4_V_LSHLREV_B32_E32 10, R_IMM(2), 10
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   11, 10, 9
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 9, R_VSRC(9), 11
@@ -364,6 +373,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_EXECZ   .sk_lds
     R4_S_LSHL_B32        28, 16, R_IMM(2)
     R4_V_MOV_B32_E32     10, 28
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      10, 9, 0
     R4_S_WAIT_DSCNT      0
 .sk_lds:
@@ -371,6 +381,7 @@ times (256 - 64) db 0
     R4_S_BARRIER
 
     R4_V_MOV_B32_E32     10, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       9,  10, 0
     R4_DS_LOAD_B32       11, 10, 4
     R4_DS_LOAD_B32       12, 10, 8
@@ -389,9 +400,12 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 16
     R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  14         ; v9 = amax (waves 0..7)
 %ifdef MS_SPX_TP4
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B32       11, 10, 32
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B32       12, 10, 36
     R4_DS_LOAD_B32       13, 10, 40
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       14, 10, 44
     R4_DS_LOAD_B32       15, 10, 48
     R4_DS_LOAD_B32       16, 10, 52
@@ -424,6 +438,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_EXECZ   .sk_sc
     R4_S_LSHL_B32        28, 2, R_IMM(2)
     R4_V_MOV_B32_E32     13, 28
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  13, 10, 6, 0
 .sk_sc:
     R4_S_MOV_B32         S_EXEC_LO, 29
@@ -444,6 +459,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     7, R_VSRC(7), 12
     G1250_V_CVT_PK_FP8_F32_LO 13, 4, 5
     G1250_V_CVT_PK_FP8_F32_HI 13, 6, 7
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  14, 13, 4, 0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
@@ -462,7 +478,9 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 10, R_IMM(3), 0
     PACK_2F32_BF16       12, 4, 5
     PACK_2F32_BF16       13, 6, 7
+    G1250_S_WAIT_ALU 0xbf9f   ; gfx1250 hazard: va_vdst(11)
     R4_GLOBAL_STORE_B32  10, 12, 4, 0
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  10, 13, 4, 4
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

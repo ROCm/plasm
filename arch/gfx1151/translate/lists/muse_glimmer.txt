@@ -1,0 +1,18 @@
+# Muse Glimmer 1.5 30B + DFlash-2 kernels (100% mechanically translatable to gfx1151)
+muse_glimmer	muse_glimmer/kernels/k_rmsnorm_q8.asm
+muse_glimmer	muse_glimmer/kernels/k_embed_q4k.asm
+muse_glimmer	muse_glimmer/kernels/k_postnorm_res_prenorm_q8.asm
+muse_glimmer	muse_glimmer/kernels/k_qk_norm_rope_kv.asm
+muse_glimmer	muse_glimmer/kernels/k_gqa_gate_q8.asm
+muse_glimmer	muse_glimmer/kernels/k_gqa_splitkv_s2.asm
+muse_glimmer	muse_glimmer/kernels/k_swiglu_q8.asm
+muse_glimmer	muse_glimmer/kernels/k_lmhead_q4k_argmax.asm
+muse_glimmer	muse_glimmer/kernels/k_argmax_partials.asm
+muse_glimmer	muse_glimmer/kernels/k_df_concat_q8.asm
+muse_glimmer	muse_glimmer/kernels/k_df_bf16_mm.asm
+muse_glimmer	muse_glimmer/kernels/k_df_dyn_conv_q8.asm
+muse_glimmer	muse_glimmer/kernels/k_df_qk_rope_kv.asm
+muse_glimmer	muse_glimmer/kernels/k_df_noncausal_gqa_q8.asm
+muse_glimmer	muse_glimmer/kernels/k_df_topk16_s1.asm
+muse_glimmer	muse_glimmer/kernels/k_df_topk16_s2.asm
+muse_glimmer	muse_glimmer/kernels/k_logit_sample.asm

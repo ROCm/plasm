@@ -69,6 +69,7 @@ times (256 - 64) db 0
 
     ; Load Pair A = (head[2l], head[2l+1]) -> v[2:3], Pair B = (head[64+2l], head[64+2l+1]) -> v[4:5]
     R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0             ; v1 = lane * 8
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B64   2, 1, 4, 0
     R4_GLOBAL_LOAD_B64   4, 1, 4, 256
     R4_S_WAIT_LOADCNT    0
@@ -167,9 +168,13 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      6, 6, 29
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
 
+    G1250_S_WAIT_ALU 0x3f9f  ; gfx1250 hazard: va_vdst(3)
     R4_GLOBAL_STORE_B32  1, 2, 6, 0
+    G1250_S_WAIT_ALU 0x2f9f  ; gfx1250 hazard: va_vdst(2)
     R4_GLOBAL_STORE_B32  1, 3, 6, 4
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_STORE_B32  1, 4, 6, 256
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 5, 6, 260
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
@@ -184,9 +189,13 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      8, 8, 28
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
 
+    G1250_S_WAIT_ALU 0x3f9f  ; gfx1250 hazard: va_vdst(3)
     R4_GLOBAL_STORE_B32  1, 2, 8, 0
+    G1250_S_WAIT_ALU 0x2f9f  ; gfx1250 hazard: va_vdst(2)
     R4_GLOBAL_STORE_B32  1, 3, 8, 4
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_STORE_B32  1, 4, 8, 256
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 5, 8, 260
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

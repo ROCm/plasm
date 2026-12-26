@@ -99,11 +99,15 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     41, 0x00FF0000
 
 .k_lp:
+    G1250_S_WAIT_ALU 0xcf9f  ; gfx1250 hazard: va_vdst(12)
     R4_GLOBAL_LOAD_B128  8,  3,  6,  0
     R4_GLOBAL_LOAD_B128  12, 3,  6,  16
+    G1250_S_WAIT_ALU 0xaf9f  ; gfx1250 hazard: va_vdst(10)
     R4_GLOBAL_LOAD_B128  16, 7,  8,  0
     R4_GLOBAL_LOAD_B128  20, 7,  8,  16
+    G1250_S_WAIT_ALU 0x9f9f  ; gfx1250 hazard: va_vdst(9)
     R4_GLOBAL_LOAD_B32   4,  6,  10, 0
+    G1250_S_WAIT_ALU 0x8f9f  ; gfx1250 hazard: va_vdst(8)
     R4_GLOBAL_LOAD_B32   5,  34, 12, 0
     R4_S_WAIT_LOADCNT    0
 
@@ -149,6 +153,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_EXECZ   .done
     R4_V_ADD_NC_U32_E32  35, 29, 0
     R4_V_LSHLREV_B32_E32 35, R_IMM(2), 35
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  35, 24, 4, 0
     R4_S_WAIT_STORECNT   0
 .done:

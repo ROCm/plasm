@@ -15,9 +15,17 @@
 %define CB_MAX_M                4096            ; max ragged tokens per step (TP4)
 %define CB_MAX_TILES            2112            ; covers M=4096 (M16 L0/L61: 2048+64, M32 MXFP4: 1024+64)
 %define CB_MAX_ATTN_TILES       576             ; 512 prefill tiles (4096/8) + 64 decode tiles
-%define CB_KV_POOL_PAGES        262144          ; legacy uniform baseline (16*827392 + 46*65536 == 62*262144)
+%define CB_KV_POOL_PAGES        262144          ; legacy uniform baseline (16*FULL + 46*SWA == 62*262144)
+%ifdef CB_KV_SWA_128K
+%define CB_KV_FULL_PAGES        638976          ; 16 full layers * 638,976 pages = 10,223,616 full tokens
+%define CB_KV_SWA_PAGES         131072          ; 46 SWA layers  * 131,072 pages =  2,097,152 SWA tokens
+%elifdef CB_KV_SWA_98K
+%define CB_KV_FULL_PAGES        733184          ; 16 full layers * 733,184 pages = 11,730,944 full tokens
+%define CB_KV_SWA_PAGES         98304           ; 46 SWA layers  *  98,304 pages =  1,572,864 SWA tokens
+%else
 %define CB_KV_FULL_PAGES        827392          ; 16 full layers * 827,392 pages = 13,238,272 full tokens (3.2x!)
 %define CB_KV_SWA_PAGES         65536           ; 46 SWA layers  *  65,536 pages =  1,048,576 SWA tokens
+%endif
 %define CB_MAX_PAGES_REQ        66560           ; 66,560 * 16 = 1,064,960 tokens/req
 %define CB_DF_RING_STRIDE       0x00100000      ; 1 MiB/req/layer TP4 BF16 rings (2048 * 2 * 128 * 2)
 %else

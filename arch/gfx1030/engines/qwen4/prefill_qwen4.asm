@@ -81,6 +81,7 @@ extern g_mtp_eh_proj
 extern g_state
 extern g_code_vram
 extern g_arena
+extern g_argmax
 extern g_ka_ptr
 extern g_gdn_cur
 extern g_conv_cur
@@ -1423,8 +1424,8 @@ qwen4_prefill_chunk:
     xor eax,eax
     cmp dword [pf_final],0
     je .ret
-    mov rax,[g_arena]
-    mov eax,[rax+KSLOT_HOST_ARGMAX]
+    mov rax,[g_argmax]
+    mov eax,[rax]
 .ret:
     pop r15
     pop r14
@@ -2000,7 +2001,7 @@ pf_lm_tail:
     ENQM KSLOT_ARGMAX_S1, 256, 2048, 1
     mov rax,[g_arena]
     PF_KA r9
-    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov rdx,[g_argmax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x08],rdx

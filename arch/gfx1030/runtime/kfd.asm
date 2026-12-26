@@ -53,6 +53,7 @@ k_prop_cwsr_size:   db 'cwsr_size ',0
 k_prop_ctl_stack:   db 'ctl_stack_size ',0
 m_no_node:          db 'KFD: no accessible gfx1030 GPU found',10,0
 m_vram_fail:        db 'KFD-GFX1030: CPU-visible VRAM allocation failed. Check free VRAM and enable Resizable BAR (large BAR required).',10,0
+m_no_hdp:           db 'KFD-GFX1030: no HDP flush page (engine arenas stay in GTT)',10,0
 
 section .bss
 align 16
@@ -90,6 +91,7 @@ path_buf:       resb 128
 render_path_buf:resb 128
 props_buf:      resb 4096
 env_buf:        resb 8192
+kfd_hdp_ptr:    resq 1          ; HDP_MEM_FLUSH_CNTL mapping (0 = none)
 
 section .text
 global kfd_init
@@ -101,6 +103,7 @@ global kfd_sync
 global kfd_fini
 global kfd_print_str
 global kfd_print_hex64
+global kfd_hdp_ptr
 
 ; ----------------------------------------------------------------------------
 ; Minimal zero-libc print helpers
@@ -775,6 +778,9 @@ kfd_init:
     add rax,r12
     mov [doorbell_ptr],rax
 
+    ; 11b. HDP flush page (optional; kfd_hdp_ptr stays 0 on failure)
+    call kfd_map_hdp
+
     ; 12. Emit invariant GFX10 SH compute registers ONCE at init
     ;     (SH_COMPUTE_PGM_RSRC3=0, TMPRING_SIZE=0, RESTART_X/Y/Z=0,
     ;      RESOURCE_LIMITS=0, START_X/Y/Z=0, NUM_THREAD_Y/Z=1,1, counters off)
@@ -911,6 +917,67 @@ kfd_alloc:
     add rsp,16
     pop r13
     pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_hdp_flush(): flush the HDP write path if the page is mapped. CPU writes to
+; VRAM through the BAR pass the host data path: write HDP_MEM_FLUSH_CNTL (page
+; offset 0) and read it back before publishing a write pointer, so that the GPU
+; sees them before it can run the packets that use them.
+; Clobbers nothing but flags.
+; ----------------------------------------------------------------------------
+kfd_hdp_flush:
+    push rax
+    mov rax,[kfd_hdp_ptr]
+    test rax,rax
+    jz .r
+    sfence
+    mov dword [rax],1
+    mov eax,[rax]               ; read back: the flush write has completed
+.r:
+    pop rax
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_map_hdp(): allocate the MMIO remap page and mmap it (via /dev/kfd).
+; ----------------------------------------------------------------------------
+kfd_map_hdp:
+    push rbx
+    lea rdi,[ioc_buf]
+    xor eax,eax
+    mov ecx,16
+    rep stosq
+    lea rdx,[ioc_buf]
+    mov rax,[va_cursor]
+    mov [rdx+0],rax             ; va_addr (GPUVM range; CPU maps elsewhere)
+    add qword [va_cursor],0x10000
+    mov qword [rdx+8],4096
+    mov eax,[gpu_id]
+    mov [rdx+32],eax
+    mov dword [rdx+36],KFD_MEM_MMIO_REMAP | KFD_MEM_WRITABLE | KFD_MEM_COHERENT
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    syscall
+    test rax,rax
+    js .fail
+    mov r9,[ioc_buf+24]         ; mmap_offset (KFD_MMAP_TYPE_MMIO)
+    xor edi,edi
+    mov esi,4096
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_SHARED
+    mov r8d,[fd_kfd]
+    mov eax,SYS_mmap
+    syscall
+    cmp rax,-4096
+    ja .fail
+    mov [kfd_hdp_ptr],rax
+    pop rbx
+    ret
+.fail:
+    lea rdi,[m_no_hdp]
+    call kfd_print_str
     pop rbx
     ret
 
@@ -1079,6 +1146,7 @@ kfd_enqueue:
     jne .no_kick
 .auto_kick:
     sfence
+    call kfd_hdp_flush          ; before the GPU can see the new write pointer
     mov rax,[va_ptrs]
     mov [rax],r10
     sfence
@@ -1099,6 +1167,7 @@ kfd_enqueue:
 kfd_kick:
     mov r10,[wptr_val]
     sfence
+    call kfd_hdp_flush          ; before the GPU can see the new write pointer
     mov rax,[va_ptrs]
     mov [rax],r10
     sfence
@@ -1166,6 +1235,7 @@ kfd_sync:
     add r10,10
     mov [wptr_val],r10
     sfence
+    call kfd_hdp_flush          ; before the GPU can see the new write pointer
     mov rax,[va_ptrs]
     mov [rax],r10
     sfence

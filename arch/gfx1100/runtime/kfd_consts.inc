@@ -43,6 +43,7 @@
 %define AMDKFD_IOC_FREE_MEMORY_OF_GPU       0x40084b17
 %define AMDKFD_IOC_MAP_MEMORY_TO_GPU        0xc0184b18
 %define AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU    0xc0184b19
+%define AMDKFD_IOC_AVAILABLE_MEMORY         0xc0104b23  ; {u64 available; u32 gpu_id; u32 pad} (kfd_ioctl.h:123-127,1698-1699)
 
 ; --- KFD_IOC_ALLOC_MEM_FLAGS ---
 %define KFD_MEM_VRAM            0x00000001
@@ -59,8 +60,14 @@
 ; --- Convenience allocation flag presets for kfd_alloc ---
 %define KFD_ALLOC_GTT_COHERENT  (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT | KFD_MEM_UNCACHED)
 %define KFD_ALLOC_GTT_EXEC      (KFD_ALLOC_GTT_COHERENT | KFD_MEM_EXECUTABLE)
+%define KFD_ALLOC_VRAM_COHERENT (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT | KFD_MEM_UNCACHED)  ; kfd_alloc's placement of KFD_ALLOC_GTT_COHERENT
 %define KFD_ALLOC_VRAM          (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_NO_SUBSTITUTE)
 %define KFD_ALLOC_VRAM_PUBLIC   (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE)
+
+; kfd_alloc: a VRAM BO of a whole multiple of KFD_BULK_BO_SIZE goes to GTT when less than its size
+; plus KFD_VRAM_RESERVE of VRAM is available.
+%define KFD_BULK_BO_SIZE        0x40000000  ; 1 GiB
+%define KFD_VRAM_RESERVE        0x60000000  ; 1.5 GiB
 
 ; --- KFD_IOC_QUEUE_TYPE ---
 %define KFD_QUEUE_TYPE_COMPUTE      0

@@ -17,6 +17,7 @@ extern kfd_sync
 extern kfd_fini
 extern kfd_print_str
 extern kfd_print_hex64
+extern kfd_hdp_ptr
 
 extern qwen4_load_models
 extern qwen4_embed_token
@@ -51,9 +52,9 @@ extern g_tok_im_end
 %define DF_KSLOT_TOPK16_S2      0x6C000
 %define DF_CODE_VRAM_SIZE       0x80000
 
-; --- Host Exchange Slots inside g_arena (1 MiB GTT_COHERENT) ---
-%define HOST_DF_TOPK_VAL        0x20400     ; float[7 * 16] (448 B)
-%define HOST_DF_TOPK_IDX        0x20800     ; u32[7 * 16]   (448 B)
+; --- Host Exchange Slots read by the CPU, inside the g_argmax page (4 KiB GTT_COHERENT, argmax at +0) ---
+%define HOST_DF_TOPK_VAL        0x400       ; float[7 * 16] (448 B)
+%define HOST_DF_TOPK_IDX        0x800       ; u32[7 * 16]   (448 B)
 
 %ifdef WITH_CPU_DRAFTER
 extern df_cpu_draft_b8
@@ -238,7 +239,7 @@ INCBIN_K bk_df_topk2,        "build_e2e/k_df_topk16_s2.bin"
 
 section .bss
 align 16
-g_arena:        resq 1          ; 1 MiB GTT_COHERENT kernarg + host exchange
+g_arena:        resq 1          ; 1 MiB kernarg ring + HOST_EMB/PLE: VRAM_PUBLIC with the HDP flush page, else GTT
 g_code_vram:    resq 1          ; 512 KiB executable VRAM for all kernels
 g_ka_ptr:       resq 1
 g_state:        resq 1          ; 640 MiB Qwen4 trunk state + activations
@@ -283,6 +284,7 @@ path_s1:        resb 512
 path_s2:        resb 512
 path_df_w:      resb 512
 path_df_cb:     resb 512
+g_argmax:       resq 1          ; 4 KiB GTT_COHERENT page for what the GPU writes and the host reads
 
 section .text
 global _start
@@ -1104,7 +1106,8 @@ hc_b4_body:
     ret
 
 ; ============================================================================
-; qwen4_forward_token(edi = tok_id, esi = pos) -> eax = next_tok_id
+; qwen4_forward_token(edi = tok_id, esi = pos, edx = do_lm_head) -> eax = next_tok_id
+;   do_lm_head = 0 skips the output HC mix, LM head and argmax (eax is then undefined).
 ; Captures DFlash2 taps at layers 20, 24, 28, 32, 36 into
 ;   g_df_state + DF_ST_TAPS_CTX + (pos & 7) * 40960 + col * 8192!
 ; ============================================================================
@@ -1117,6 +1120,7 @@ qwen4_forward_token:
 
     mov r12d,edi
     mov r13d,esi
+    push rdx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
     mov rax,[g_arena]
@@ -1579,6 +1583,10 @@ qwen4_forward_token:
     cmp r14d,Q4_N_LAYER
     jb .layer_loop
 
+    ; Prefill needs the next-token prediction only after the last prompt token
+    cmp dword [rsp],0
+    je .tok_sync
+
     mov rdi,[g_out_hc_norm]
     mov rsi,[g_out_hc_down]
     mov rdx,[g_out_hc_up]
@@ -1605,7 +1613,7 @@ qwen4_forward_token:
 
     mov rax,[g_arena]
     ALLOC_KA r9
-    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov rdx,[g_argmax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x08],rdx
@@ -1613,13 +1621,15 @@ qwen4_forward_token:
     mov [r9+0x10],rdx
     ENQ KSLOT_ARGMAX_S2, 256, 256, 2048, 1
 
+.tok_sync:
     call kfd_sync
     test rax,rax
     js .pf_err
 
-    mov rax,[g_arena]
-    mov eax,[rax+KSLOT_HOST_ARGMAX]
+    mov rax,[g_argmax]
+    mov eax,[rax]
 
+    pop rdx
     pop r15
     pop r14
     pop r13
@@ -1637,7 +1647,7 @@ qwen4_forward_token:
 ;   - Writes 8 checkpoints (GDN + Conv + PLE) into 9-slot ring for 0.000ms O(1) rollback!
 ;   - Captures DFlash2 taps at layers 20, 24, 28, 32, 36 into
 ;     g_df_state + DF_ST_TAPS_CTX + t * 40960 + col * 8192 (t = 0..7)!
-;   - Writes argmax[0..7] into g_arena + KSLOT_HOST_ARGMAX!
+;   - Writes argmax[0..7] into g_argmax!
 ; ============================================================================
 qwen4_verify_b8:
     push rbx
@@ -1710,7 +1720,7 @@ qwen4_verify_b8:
     cmp r14d,1
     jne .b8_skip_ple
 
-    ; Layer 1 PLE: stage 64 KiB host GTT PLE emb -> VRAM ACT_PLE_EMB ONCE so 10K WGs hit L2!
+    ; Layer 1 PLE: stage 64 KiB host-written PLE emb -> VRAM ACT_PLE_EMB ONCE so 10K WGs hit L2!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_PLE_EMB]
     mov [r9+0x00],rdx
@@ -2267,7 +2277,7 @@ qwen4_verify_b8:
 
     mov rax,[g_arena]
     ALLOC_KA r9
-    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov rdx,[g_argmax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x08],rdx
@@ -2841,7 +2851,7 @@ df_draft_b8:
     mov dword [r9+0x1C],0
     ENQ DF_KSLOT_TOPK16_S1, (7 * 64 * 256), 256, 6144, 1
 
-    mov rax,[g_arena]
+    mov rax,[g_argmax]
     ALLOC_KA r9
     lea rdx,[rax+HOST_DF_TOPK_VAL]
     mov [r9+0x00],rdx
@@ -2862,7 +2872,7 @@ df_draft_b8:
     mov r8,[g_df_codebooks]     ; pred_cb base
     mov r9,r8
     add r9,DF_CB_STRIDE_BYTES   ; succ_cb base
-    mov r10,[g_arena]
+    mov r10,[g_argmax]
     lea r11,[r10+HOST_DF_TOPK_IDX]
     add r10,HOST_DF_TOPK_VAL    ; r10 = cand_vals[7,16], r11 = cand_ids[7,16]
 
@@ -3087,13 +3097,29 @@ _start:
     test rax,rax
     js .e_init
 
-    ; 1. Allocate 1 MiB coherent GTT arena
+    ; 1. Allocate 1 MiB arena for kernargs & the host-written vectors (HOST_EMB/PLE)
+    ; With the runtime's HDP flush page the arena lives in CPU-visible VRAM (coherent GTT otherwise):
+    ; kernels load a kernarg per dispatch and the host vectors per token, and a GTT page is host memory
+    ; behind the bus. The host only writes it: the runtime flushes the writes (sfence + HDP) before each
+    ; doorbell and the first acquire of a batch invalidates the GPU caches.
     mov rdi,KSLOT_ARENA_SIZE
     mov rsi,KFD_ALLOC_GTT_COHERENT
+    cmp qword [kfd_hdp_ptr],0
+    je .arena_alloc
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+.arena_alloc:
     call kfd_alloc
     test rax,rax
     jz .e_alloc
     mov [g_arena],rax
+
+    ; The argmax results, written by the GPU and read by the host, stay in coherent GTT
+    mov rdi,4096
+    mov rsi,KFD_ALLOC_GTT_COHERENT
+    call kfd_alloc
+    test rax,rax
+    jz .e_alloc
+    mov [g_argmax],rax
 
     ; 2. Allocate 512 KiB executable VRAM for all Qwen4 + DFlash2 kernels
     mov rdi,DF_CODE_VRAM_SIZE
@@ -3360,6 +3386,10 @@ _start:
 .pf_lp:
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
+    lea rax,[r14+1]
+    xor edx,edx
+    cmp rax,r13
+    setae dl                    ; do_lm_head = 1 on the last prompt token only
     call qwen4_forward_token
     mov r15d,eax                ; predicted next token
 
@@ -3483,8 +3513,7 @@ _start:
     inc qword [g_v4_passes]
 
     ; Count accepted drafts m in 0..7
-    mov r8,[g_arena]
-    add r8,KSLOT_HOST_ARGMAX
+    mov r8,[g_argmax]
     xor ebx,ebx                 ; m = 0..7
 .m_chk:
     cmp ebx,7

@@ -44,6 +44,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  2, 11, 2                   ; v2 = out_byte_off
 
     ; Load pair (lo, hi) F32 into v[4:5]
+    G1250_S_WAIT_ALU 0x2f9f  ; gfx1250 hazard: va_vdst(2)
     R4_GLOBAL_LOAD_B64   4, 1, 6, 0                 ; v4 = lo_f32, v5 = hi_f32
     R4_S_MOV_B32_LIT     12, 0x00007FFF             ; s12 = 0x7FFF rounding bias
     R4_S_MOV_B32_LIT     13, 0xFFFF0000             ; s13 = upper-16 mask for hi
@@ -65,6 +66,7 @@ times (256 - 64) db 0
 
     ; Pack (hi << 16) | lo and store 32-bit pair
     R4_V_OR_B32_E32      4, R_VSRC(4), 5            ; v4 = (bf16_hi << 16) | bf16_lo
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  2, 4, 4, 0                 ; out_bf16[out_byte_off] = v4
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

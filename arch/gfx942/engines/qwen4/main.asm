@@ -187,7 +187,7 @@ INCBIN_K bk_rtr_dedup,   "build/k_router_select_dedup_b4.bin"
 INCBIN_K bk_gemv_q4_0_b6,"build/k_gemv_q4_0_b6.bin"
 INCBIN_K bk_gemv_q8_b6,  "build/k_gemv_q8_b6.bin"
 INCBIN_K bk_conv4_b6,    "build/k_conv4_silu_b6.bin"
-%ifdef N_SEQ                     ; no B = 6 verify: the slot holds k_delta128 -DVCOL
+%if %isdef(N_SEQ) || (B_VERIFY == 4 && !%isdef(FP8)) ; no B = 6 verify: the slot holds k_delta128 -DVCOL
 INCBIN_K bk_delta128_b6, "build/k_delta128_vcol.bin"
 %else
 INCBIN_K bk_delta128_b6, "build/k_delta128_b6.bin"
@@ -404,6 +404,7 @@ g_stage_n:      resq 1          ; staged packets
 g_stage_buf:    resb 4096*32    ; staged kfd_enqueue arguments
 g_pt_on:        resb 1          ; 1: PREG records patch entries
 g_stage:        resb 1          ; 1: q4_enqueue stages the packet
+g_pf_nohead:    resb 1          ; 1: prompt row before the last: no output HC mix, LM head, argmax
 %ifdef B8_HALVES
 alignb 8
 g_b8_other:     resq 4          ; the other half's g_state, g_gdn_cur, g_conv_cur, g_ple_cur
@@ -1761,9 +1762,7 @@ qwen4_forward_token:
 %else
     ENQ KSLOT_PLE_LOOKUP, (16*64), 64, 0, 0
 %endif
-%define NS_PLE_IN lea rdx,[rbx+ACT_PLE_EMB-KSLOT_HOST_PLE]
 %else
-%define NS_PLE_IN mov rdx,[g_arena]
     ; 1. Host-side token embedding (Q5_K) & Layer-1 PLE n-gram lookup (IQ4_NL)
     mov edi,r12d
     mov rsi,[g_arena]
@@ -1794,22 +1793,32 @@ qwen4_forward_token:
     ; --- Layer 1 PLE / Engram ---
     cmp r14d,1
     jne .skip_ple
+%ifndef N_SEQ
+    ; host PLE row -> ACT_PLE_EMB: each wave of the two GEMVs below loads all of x, and the
+    ; arena is host-coherent system memory (one copy dispatch, then x is VRAM)
+    mov rax,[g_arena]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_PLE_EMB]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+KSLOT_HOST_PLE]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],Q4_N_EMBD
+    ENQ KSLOT_COPY_F32, (Q4_N_EMBD / 4), 256, 0, 2
+%endif
 
-    ; ple_key = g_ple_key @ host_ple (BF16: 8192 x 2048)
+    ; ple_key = g_ple_key @ ple_emb (BF16: 8192 x 2048)
     lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
-    NS_PLE_IN
-    add rdx,KSLOT_HOST_PLE
+    lea rdx,[rbx+ACT_PLE_EMB]
     mov ecx,Q4_HC_DIM
     mov r8d,Q4_N_EMBD
     mov r9d,1
     call run_gemv_bf16
 
-    ; ple_val = g_ple_val @ host_ple (BF16: 2048 x 2048) - parallel with ple_key
+    ; ple_val = g_ple_val @ ple_emb (BF16: 2048 x 2048) - parallel with ple_key
     lea rdi,[rbx+ACT_PLE_VAL]
     mov rsi,[g_ple_val]
-    NS_PLE_IN
-    add rdx,KSLOT_HOST_PLE
+    lea rdx,[rbx+ACT_PLE_EMB]
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_EMBD
     xor r9d,r9d
@@ -1959,8 +1968,8 @@ qwen4_forward_token:
     mov [r9+0x30],rdx
     mov rdx,[r15+Q4Layer.ssm_norm]
     mov [r9+0x38],rdx
-%ifdef N_SEQ
-    ENQ KSLOT_DELTA128_B6, (32*128), 128, 2048, 1  ; k_delta128 -DVCOL (B6 slot)
+%if %isdef(N_SEQ) || (B_VERIFY == 4 && !%isdef(FP8))
+    ENQ KSLOT_DELTA128_B6, (32*128), 128, 2048, 1  ; k_delta128 -DVCOL (B6 slot): same bits, S column loaded once
 %else
     ENQ KS_DELTA128, (32*128), 128, 2048, 1
 %endif
@@ -2369,6 +2378,8 @@ qwen4_forward_token:
     mov [r9+0x08],rdx
     mov dword [r9+0x10],Q4_HC_DIM
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
+    cmp byte [g_pf_nohead],0    ; prompt rows before the last: only the next row and the MTP KV
+    jne .pf_nohead              ; fill read this pass (ACT_H_MTP, KV, GDN / conv state)
 
     ; 4. Final Output HC Mix (replaces output_norm)
     mov rdi,[g_out_hc_norm]
@@ -2461,6 +2472,7 @@ qwen4_forward_token:
 %ifdef SAMPLING
 .smp_t_done:
 %endif
+.pf_nohead:
     ; Single GPU sync per token!
     call kfd_sync
     test rax,rax
@@ -5124,7 +5136,7 @@ qwen4_forward_batch4:
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
 %endif
 
-    ; Shexp Down (reads the SwiGLU Q8_1 output: barrier; dedup is in the router now)
+    ; Shexp Down (reads the SwiGLU Q8_1 output; dedup is in the router now)
 %if %isdef(B8_HALVES) && !%isdef(FP8)
     cmp byte [g_half],0
     jne .b8_sd_skip             ; half 1: the B = 8 dispatch of half 0 did it
@@ -5147,8 +5159,8 @@ qwen4_forward_batch4:
     lea rdx,[rbx+DX_SHG]
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_FF_SHEXP
-%ifdef FP8
-    xor r9d,r9d                 ; overlaps with RTR_DEDUP_B4 (1 WG on 256 CUs!)
+%if %isdef(FP8) || B_VERIFY == 4
+    xor r9d,r9d                 ; no barrier: the router barrier above ended the SwiGLU; independent of router / prefetch WGs
 %else
     mov r9d,1
 %endif
@@ -6348,9 +6360,13 @@ _start:
     xor r14d,r14d               ; pos
 %endif
 .pf_lp:
+    lea rax,[r14+1]
+    cmp rax,r13
+    setb byte [g_pf_nohead]     ; only the last prompt row predicts a token
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
     call qwen4_forward_token
+    mov byte [g_pf_nohead],0
     mov r15d,eax                ; predicted next token
 %ifdef DRAFT_DF2
     ; DFlash2: absorb the taps of each chunk of 8 prompt tokens (and the last chunk)
@@ -6377,7 +6393,7 @@ _start:
     mov esi,r14d                ; pos
     mov rdx,[g_state]
     add rdx,ACT_H_MTP
-    xor ecx,ecx                 ; do_lm_head = 0 (KV only!)
+    mov ecx,4                   ; KV fill only (as the decode KV fill): nothing reads the rest of blk.40 here
     call qwen4_mtp_step
 %endif
 .pf_no_mtp:
