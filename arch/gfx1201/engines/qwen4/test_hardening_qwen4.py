@@ -236,6 +236,7 @@ def check_prefill_scheduling(cb, long_ids, long_ref, short_ids, short_ref):
     assert len(short_tokens) == 2 and short_last < long_first, "short stream queued behind long prefill"
 
     # Keep refilling the lower slots with strictly shorter prompts until the last slot gets a turn.
+    cb.send_cancel(1)  # Discard the long prompt's checkpoint so it needs multiple fairness turns.
     last = cb.max_slots - 1
     pending = set(range(cb.max_slots))
     for rid in range(cb.max_slots):
