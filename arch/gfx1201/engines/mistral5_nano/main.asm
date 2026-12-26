@@ -63,8 +63,8 @@ extern g_m5_layers, g_m5_globals, g_m5_tp, g_m5_layer_flags
 %define ACT_HS_PIDX         (ACT_LOGITS + 49152)        ; 32 KiB (4 * 2048 * 4 B)
 %define ACT_HS_HOTC         (ACT_LOGITS + 81920)        ; 4 KiB  (4 * 256 * 4 B)
 %define ACT_HS_HOTR         (ACT_LOGITS + 86016)        ; 4 KiB  (4 * 256 * 4 B)
-%define M5_HS_TOP_H         32                          ; 32 hot chunks/GPU = 4,096 rows/GPU = 8,192 rows TP2
-%define M5_HS_TOP_H_LOG2    5                           ; log2(32)
+; Per-GPU hot chunk budget: TP=2 uses H=32 (4,096 rows/GPU = 8,192 total),
+; TP=1 uses H=64 (8,192 rows total), configured at init in g_hs_top_h / g_hs_top_h_log2.
 %define M5_HS_CHUNK_BYTES   104448                      ; 24 groups * 4352 B/group
 
 ; Per-layer DSA KV + Indexer cache offsets
@@ -80,10 +80,6 @@ extern g_m5_layers, g_m5_globals, g_m5_tp, g_m5_layer_flags
 ; Shared coherent GTT layout (8 MiB = 0x800000)
 %define GTT_TOTAL_BYTES     0x800000
 %define GTT_KA_LIMIT        0x400000            ; 4 MiB = 16,384 x 256B kernarg slots
-%define GTT_SLOTS_3072      0x400000            ; 128 KiB (3*2*3072*4 = 73,728B)
-%define GTT_SLOTS_3840      0x420000            ; 128 KiB (3*2*3840*4 = 92,160B)
-%define GTT_SLOTS_12288     0x440000            ; 384 KiB (3*2*12288*4 = 294,912B)
-%define GTT_SLOTS_15360     0x4A0000            ; 384 KiB (3*2*15360*4 = 368,640B)
 %define GTT_AR_STATUS       0x500000            ; 4 KiB
 %define GTT_ARGMAX_OUT      0x501000            ; 4 KiB (slot*128 + rank*64 + tok*8 -> {f32 val, u32 idx})
 %define GTT_DRAFT_TOKS      0x501E00            ; 64 B (u32[4] GPU-written draft_toks[cur, d0, d1, d2])
@@ -167,18 +163,20 @@ opt_serve:      db '--serve',0
 opt_temp:       db '--temp',0
 opt_top_p:      db '--top-p',0
 opt_top_k:      db '--top-k',0
+opt_min_p:      db '--min-p',0
 opt_seed:       db '--seed',0
 opt_pf_chunk:   db '--pf-chunk',0
 env_model_pfx:  db 'PLASM_MODEL_DIR=',0
 m_ctx:          db 'C:',0
 m_ready:        db 'READY',10,0
-m_tok:          db 'T:',0
+c_hex_digits:   db '0123456789abcdef'
 m_srv_dec:      db 'Decoded tokens: ',0
 m_srv_steps:    db 'MTP steps: ',0
 m_srv_ms:       db 'Decode time (ms): ',0
 
 align 8
 c_f32_neg18:    dd 0xC1900000               ; -18.0f
+c_f32_half:     dd 0x3F000000               ; 0.5f
 c_f32_one:      dd 0x3F800000               ; 1.0f
 c_f32_log2e:    dd 0x3FB8AA3B               ; 1.44269504f
 c_f32_ln2_hi:   dd 0x3F318000               ; 0.693359375f
@@ -276,17 +274,21 @@ g_profile:          resd 1
 g_exact_lmhead:     resd 1
 g_ar_fp16:          resd 1
 g_serve:            resd 1
-g_model_cli_set:    resd 1
 g_samp_temp:        resd 1          ; f32 temperature (0.0 = greedy)
 g_samp_top_p:       resd 1          ; f32 nucleus top_p (1.0 = disabled)
 g_samp_top_k:       resd 1          ; u32 top_k (0 = disabled)
-g_samp_seed:        resd 1          ; u32 PRNG seed
+g_samp_min_p:       resd 1          ; f32 min_p (0.0 = disabled)
 g_samp_active:      resd 1          ; 1 if temp > 0.0f
 g_req_no_mtp:       resd 1          ; effective no_mtp for current request (g_no_mtp | g_samp_active)
+alignb 8
+g_samp_seed:        resq 1          ; u64 PRNG seed
 g_rng_state:        resq 1          ; SplitMix64 state
 g_srv_hdr:          resd 8          ; binary serve request header (up to 32B)
 g_prof_active:      resd 1
 g_prof_in_trunk:    resd 1
+g_prof_bkt:         resd 1
+g_hs_top_h:         resd 1          ; 64 (TP1) or 32 (TP2)
+g_hs_top_h_log2:    resd 1          ; 6 (TP1) or 5 (TP2)
 g_prof_t0:          resq 1
 g_prof_ns:          resq PROF_N_BUCKETS
 g_prof_cnt:         resq PROF_N_BUCKETS
@@ -309,12 +311,6 @@ g_pf_scratch:       resq M5_MAX_TP
 g_pf_p2p_inbox:     resq M5_MAX_TP
 g_pf_chunk:         resd 1
 g_call_pf_p2p:      resd 1
-
-; Independent Lamport call counters + monotonic P2P-push counter (starts at 1)
-g_call_3072:        resd 1
-g_call_3840:        resd 1
-g_call_12288:       resd 1
-g_call_15360:       resd 1
 g_call_p2p:         resd 1
 
 ; Sequence & MTP state
@@ -572,19 +568,52 @@ read_hdr_or_eof:
     jmp fatal
 
 ; emit_serve_tok(edi=tok_id) -> eax=1 if EOS hit in serve mode (do not emit), else 0
+; Formats "T:<hex16>\n" into a single stack buffer and writes with EINTR/short-write retry.
 emit_serve_tok:
     cmp dword [g_serve], 0
     je .not_srv
     cmp edi, M5_EOS_ID
     je .hit_eos
     push rbx
-    mov ebx, edi
-    lea rdi, [m_tok]
-    call kfd_print_str
-    mov edi, ebx
-    call kfd_print_hex64
-    lea rdi, [m_nl]
-    call kfd_print_str
+    push r12
+    sub rsp, 32
+    mov byte [rsp + 0], 'T'
+    mov byte [rsp + 1], ':'
+    mov r8d, edi                ; zero-extended 64-bit token ID
+    lea r9, [c_hex_digits]
+    mov ecx, 16
+.hex_lp:
+    mov rax, r8
+    and eax, 15
+    mov al, [r9 + rax]
+    mov [rsp + rcx + 1], al     ; positions 17 down to 2
+    shr r8, 4
+    dec ecx
+    jnz .hex_lp
+    mov byte [rsp + 18], 10     ; '\n'
+    mov rbx, rsp                ; buf ptr
+    mov r12d, 19                ; remaining bytes
+.wr_lp:
+    test r12d, r12d
+    jz .wr_done
+    mov edi, 1
+    mov rsi, rbx
+    mov edx, r12d
+    mov eax, SYS_write
+    syscall
+    cmp rax, -4                 ; EINTR
+    je .wr_lp
+    test rax, rax
+    jle .wr_err
+    add rbx, rax
+    sub r12d, eax
+    jmp .wr_lp
+.wr_err:
+    mov edi, 0xE0000034
+    jmp fatal
+.wr_done:
+    add rsp, 32
+    pop r12
     pop rbx
 .not_srv:
     xor eax, eax
@@ -667,6 +696,7 @@ sample_or_argmax_tok:
     push r13
     push r14
     push r15
+    sub rsp, 8                  ; keep 16B stack alignment across calls
 
     ; 1. Download exact full-vocab FP32 logits from GPU0 (+ GPU1 if TP=2) -> g_logits_buf
     xor ebx, ebx
@@ -708,20 +738,25 @@ sample_or_argmax_tok:
     divss xmm7, [g_samp_temp]   ; xmm7 = inv_temp
     movss xmm5, [c_f32_neg18]   ; xmm5 = -18.0f threshold
 
-    ; 3. Filter candidates with (logit - max_logit) * inv_temp >= -18.0f
+    ; 3. Pass 1: Filter candidates with (logit - max_logit) * inv_temp >= -18.0f
+    ;    Track total_pass (ebp) so if > M5_MAX_CAND we tighten cutoff adaptively
+    ;    and never drop high-ID top tokens (including argmax).
     lea r12, [g_logits_buf]
     lea r13, [g_cand_val]
     lea r14, [g_cand_idx]
     xor ebx, ebx                ; i = 0..M5_VOCAB-1
     xor r15d, r15d              ; n_cand = 0
+    xor ebp, ebp                ; total_pass = 0
 .filt_lp:
     cmp ebx, M5_VOCAB
-    jae .filt_done
+    jae .filt_chk_ovf
     movss xmm0, [r12 + rbx * 4]
     subss xmm0, xmm6
     mulss xmm0, xmm7
     ucomiss xmm0, xmm5
     jb .filt_next
+    jp .filt_next               ; skip NaN
+    inc ebp
     cmp r15d, M5_MAX_CAND
     jae .filt_next
     movss [r13 + r15 * 4], xmm0
@@ -730,6 +765,89 @@ sample_or_argmax_tok:
 .filt_next:
     inc ebx
     jmp .filt_lp
+
+.filt_chk_ovf:
+    cmp ebp, M5_MAX_CAND
+    jbe .filt_done
+
+    ; Overflow (> M5_MAX_CAND within 18*T of max): binary search tightest cutoff hi in [-18, 0]
+    ; such that count(scaled >= hi) <= M5_MAX_CAND.
+    movss xmm3, [c_f32_neg18]   ; lo = -18.0f
+    xorps xmm4, xmm4            ; hi = 0.0f
+    mov ecx, 24
+.bs_lp:
+    movss xmm2, xmm3
+    addss xmm2, xmm4
+    mulss xmm2, [c_f32_half]    ; mid = 0.5f * (lo + hi)
+    xor ebx, ebx
+    xor ebp, ebp
+.bs_cnt:
+    cmp ebx, M5_VOCAB
+    jae .bs_upd
+    movss xmm0, [r12 + rbx * 4]
+    subss xmm0, xmm6
+    mulss xmm0, xmm7
+    ucomiss xmm0, xmm2
+    jb .bs_cnext
+    jp .bs_cnext
+    inc ebp
+.bs_cnext:
+    inc ebx
+    jmp .bs_cnt
+.bs_upd:
+    cmp ebp, M5_MAX_CAND
+    ja .bs_raise
+    movss xmm4, xmm2            ; fits -> hi = mid
+    jmp .bs_next
+.bs_raise:
+    movss xmm3, xmm2            ; too many -> lo = mid
+.bs_next:
+    dec ecx
+    jnz .bs_lp
+
+    ; Pass 2A: Collect strictly greater (scaled > hi), guaranteed <= M5_MAX_CAND
+    xor ebx, ebx
+    xor r15d, r15d
+.col_gt:
+    cmp ebx, M5_VOCAB
+    jae .col_eq_init
+    movss xmm0, [r12 + rbx * 4]
+    subss xmm0, xmm6
+    mulss xmm0, xmm7
+    ucomiss xmm0, xmm4
+    jbe .col_gt_next
+    jp .col_gt_next
+    cmp r15d, M5_MAX_CAND
+    jae .col_gt_next
+    movss [r13 + r15 * 4], xmm0
+    mov [r14 + r15 * 4], ebx
+    inc r15d
+.col_gt_next:
+    inc ebx
+    jmp .col_gt
+
+.col_eq_init:
+    ; Pass 2B: Fill remaining capacity with ties (scaled == hi, e.g. argmax at 0.0f)
+    cmp r15d, M5_MAX_CAND
+    jae .filt_done
+    xor ebx, ebx
+.col_eq:
+    cmp ebx, M5_VOCAB
+    jae .filt_done
+    movss xmm0, [r12 + rbx * 4]
+    subss xmm0, xmm6
+    mulss xmm0, xmm7
+    ucomiss xmm0, xmm4
+    jne .col_eq_next
+    jp .col_eq_next
+    movss [r13 + r15 * 4], xmm0
+    mov [r14 + r15 * 4], ebx
+    inc r15d
+    cmp r15d, M5_MAX_CAND
+    jae .filt_done
+.col_eq_next:
+    inc ebx
+    jmp .col_eq
 
 .filt_done:
     test r15d, r15d
@@ -798,6 +916,30 @@ sample_or_argmax_tok:
     inc ebx
     jmp .exp_lp
 .exp_done:
+    ; 6b. Apply min_p (if 0 < min_p < 1.0): keep prob[j] >= min_p * prob[0] (always keep j=0)
+    movss xmm0, [g_samp_min_p]
+    xorps xmm1, xmm1
+    ucomiss xmm0, xmm1
+    jbe .minp_ok
+    jp .minp_ok
+    ucomiss xmm0, [c_f32_one]
+    jae .minp_ok
+    mulss xmm0, [r12]           ; thresh_p = min_p * prob[0]
+    cvtss2sd xmm8, [r12]        ; new total_p starts with prob[0]
+    mov ebx, 1
+.minp_lp:
+    cmp ebx, r15d
+    jae .minp_done
+    movss xmm1, [r12 + rbx * 4]
+    ucomiss xmm1, xmm0
+    jb .minp_done
+    cvtss2sd xmm2, xmm1
+    addsd xmm8, xmm2
+    inc ebx
+    jmp .minp_lp
+.minp_done:
+    mov r15d, ebx               ; n_keep >= 1
+.minp_ok:
     ; 7. Apply nucleus top_p (if 0 < top_p < 1.0)
     movss xmm0, [g_samp_top_p]
     xorps xmm1, xmm1
@@ -840,6 +982,7 @@ sample_or_argmax_tok:
 .pick_hit:
     mov eax, [r14 + rbx * 4]
 .s_ret:
+    add rsp, 8
     pop r15
     pop r14
     pop r13
@@ -855,6 +998,8 @@ reset_request_state:
     mov dword [g_mtp_pos], 0
     mov dword [g_gen_len], 0
     mov dword [g_first_draft_done], 0
+    mov dword [g_prof_active], 0
+    mov dword [g_prof_in_trunk], 0
     mov qword [g_decode_steps], 0
     mov qword [g_mtp_drafted], 0
     mov qword [g_mtp_accepted], 0
@@ -961,7 +1106,7 @@ prof_begin_all:
 .ret:
     ret
 
-; prof_end_all(edi=bucket)
+; prof_end_all(): reads bucket index from g_prof_bkt (preserves all GPRs & 16B stack alignment)
 prof_end_all:
     cmp dword [g_prof_active], 0
     je .ret
@@ -979,7 +1124,7 @@ prof_end_all:
     mov rdx, rax
     sub rax, [g_prof_t0]
     mov [g_prof_t0], rdx
-    mov rcx, [rsp + 40]         ; saved rdi = bucket
+    mov ecx, [g_prof_bkt]
     lea r8, [g_prof_ns]
     add [r8 + rcx * 8], rax
     lea r8, [g_prof_cnt]
@@ -996,7 +1141,7 @@ prof_end_all:
 .ret:
     ret
 
-; prof_end_r0(edi=bucket): syncs GPU0 only when g_prof_in_trunk != 0
+; prof_end_r0(): syncs GPU0 only when g_prof_in_trunk != 0 (reads bucket from g_prof_bkt)
 prof_end_r0:
     cmp dword [g_prof_in_trunk], 0
     je .ret
@@ -1015,7 +1160,7 @@ prof_end_r0:
     mov rdx, rax
     sub rax, [g_prof_t0]
     mov [g_prof_t0], rdx
-    mov rcx, [rsp + 40]         ; saved rdi = bucket
+    mov ecx, [g_prof_bkt]
     lea r8, [g_prof_ns]
     add [r8 + rcx * 8], rax
     lea r8, [g_prof_cnt]
@@ -1042,10 +1187,8 @@ prof_end_r0:
 %macro PROF_END_ALL 1
     cmp dword [g_prof_active], 0
     je %%sk
-    push rdi
-    mov edi, %1
+    mov dword [g_prof_bkt], %1
     call prof_end_all
-    pop rdi
 %%sk:
 %endmacro
 
@@ -1054,10 +1197,8 @@ prof_end_r0:
     je %%sk
     test %1, %1
     jnz %%sk
-    push rdi
-    mov edi, %2
+    mov dword [g_prof_bkt], %2
     call prof_end_r0
-    pop rdi
 %%sk:
 %endmacro
 
@@ -3336,7 +3477,7 @@ enq_lmhead_all_slot:
     mov r9d, 256
     call kfd_mgpu_enqueue_sys
 
-    ; 3. k_m5_head_pick_toph(PVAL, PIDX, HOTC, HOTR, n_chunks, H=16)
+    ; 3. k_m5_head_pick_toph(PVAL, PIDX, HOTC, HOTR, n_chunks, H = g_hs_top_h)
     call ka_alloc
     mov r10, [rsp]              ; n_chunks
     lea rdx, [r15 + ACT_HS_PVAL]
@@ -3348,7 +3489,8 @@ enq_lmhead_all_slot:
     lea rdx, [r15 + ACT_HS_HOTR]
     mov [rax + 0x18], rdx
     mov [rax + 0x20], r10d
-    mov dword [rax + 0x24], M5_HS_TOP_H
+    mov edx, [g_hs_top_h]
+    mov [rax + 0x24], edx
     mov qword [rax + 0x28], 0
     mov ecx, r13d
     shl ecx, 6                  ; grid_x = n_tok * 64
@@ -3359,7 +3501,7 @@ enq_lmhead_all_slot:
     mov r9d, 8704
     call kfd_mgpu_enqueue
 
-    ; 4. k_m5_head_verify_i8w32(ARGMAX_VAL, ARGMAX_IDX, W_i8, W_scale, x_f32, HOTC, N_loc, H=16, n_tok, H_log2=4)
+    ; 4. k_m5_head_verify_i8w32(ARGMAX_VAL, ARGMAX_IDX, W_i8, W_scale, x_f32, HOTC, N_loc, H, n_tok, H_log2)
     call ka_alloc
     lea rdx, [r15 + ACT_ARGMAX_VAL]
     mov [rax + 0x00], rdx
@@ -3375,10 +3517,14 @@ enq_lmhead_all_slot:
     mov [rax + 0x28], rdx
     mov edx, [r14 + M5GlobalGPU.vocab_loc]
     mov [rax + 0x30], edx
-    mov dword [rax + 0x34], M5_HS_TOP_H
+    mov edx, [g_hs_top_h]
+    mov [rax + 0x34], edx
     mov [rax + 0x38], r13d
-    mov dword [rax + 0x3C], M5_HS_TOP_H_LOG2
-    imul ecx, r13d, (M5_HS_TOP_H * 4 * 256)
+    mov edx, [g_hs_top_h_log2]
+    mov [rax + 0x3C], edx
+    mov ecx, [g_hs_top_h]
+    shl ecx, 10                 ; H * 4 * 256
+    imul ecx, r13d
     mov edi, ebx
     lea rsi, [k_hs_verify]
     mov rdx, rax
@@ -3386,7 +3532,7 @@ enq_lmhead_all_slot:
     mov r9d, 64
     call kfd_mgpu_enqueue_sys
 
-    ; 5. k_m5_lmhead_reduce_tp(H = M5_HS_TOP_H * 4) -> coherent GTT_ARGMAX_OUT + slot*128 + rank*64
+    ; 5. k_m5_lmhead_reduce_tp(H_red = g_hs_top_h * 4) -> coherent GTT_ARGMAX_OUT + slot*128 + rank*64
     call ka_alloc
     mov rdx, [g_gtt]
     add rdx, GTT_ARGMAX_OUT
@@ -3401,7 +3547,9 @@ enq_lmhead_all_slot:
     mov [rax + 0x08], rdx
     lea rdx, [r15 + ACT_ARGMAX_IDX]
     mov [rax + 0x10], rdx
-    mov dword [rax + 0x18], (M5_HS_TOP_H * 4)
+    mov edx, [g_hs_top_h]
+    shl edx, 2
+    mov [rax + 0x18], edx
     mov [rax + 0x1C], r13d
     mov edx, [r14 + M5GlobalGPU.vocab_offset]
     mov [rax + 0x20], edx
@@ -3575,6 +3723,10 @@ enq_argmax_embed_all:
     mov [r8 + 0x34], ebx        ; rank
     mov [r8 + 0x38], r15d       ; flags
     mov dword [r8 + 0x3C], 0
+    mov rdx, [g_gtt]
+    add rdx, GTT_AR_STATUS
+    mov [r8 + 0x40], rdx        ; status (GTT_AR_STATUS)
+    mov qword [r8 + 0x48], 0    ; timeout=0 (default 200M ticks), reserved2=0
 
     mov edi, ebx
     lea rsi, [k_argmax_embed]
@@ -4942,7 +5094,7 @@ enq_pf_moe_routed_rank:
     or r11d, (2 << 16)
     call enq_pf_bf16_gemm
 
-    ; 3. k_m5_pf_router_sort Mode 1 (parallel Top-10 + zero PF_LATENT_OUT)
+    ; 3. k_m5_pf_router_sort Mode 1 (parallel Top-10; Mode 3 overwrites PF_LATENT_OUT so skip zeroing)
     call ka_alloc
     lea rdx, [rbx + PF_TOPK_IDS]
     mov [rax + 0x00], rdx
@@ -4964,14 +5116,15 @@ enq_pf_moe_routed_rank:
     mov [rax + 0x40], rdx
     lea rdx, [rbx + PF_META]
     mov [rax + 0x48], rdx
-    lea rdx, [rbx + PF_LATENT_OUT]
-    mov [rax + 0x50], rdx       ; moe_out_zero
+    mov qword [rax + 0x50], 0   ; moe_out_zero = 0 (Mode 3 overwrites PF_LATENT_OUT)
     mov [rax + 0x58], r14d      ; M
     mov edx, r12d
     shl edx, 16
     or edx, [g_tp]
     or edx, (1 << 24)           ; mode 1
     mov [rax + 0x5C], edx
+    mov qword [rax + 0x60], 0
+    mov qword [rax + 0x68], 0
 
     lea ecx, [r14d + 7]
     shr ecx, 3
@@ -4983,7 +5136,7 @@ enq_pf_moe_routed_rank:
     mov r9d, 6656
     call kfd_mgpu_enqueue
 
-    ; 4. k_m5_pf_router_sort Mode 2 (1-WG histogram + scan + tiles + scatter)
+    ; 4. k_m5_pf_router_sort Mode 2 (1-WG histogram + scan + tiles + deterministic scatter + sorted_slot)
     call ka_alloc
     lea rdx, [rbx + PF_TOPK_IDS]
     mov [rax + 0x00], rdx
@@ -5012,6 +5165,9 @@ enq_pf_moe_routed_rank:
     or edx, [g_tp]
     or edx, (2 << 24)           ; mode 2
     mov [rax + 0x5C], edx
+    lea rdx, [rbx + PF_SORTED_SLOT]
+    mov [rax + 0x60], rdx
+    mov qword [rax + 0x68], 0
 
     mov edi, r12d
     lea rsi, [k_pf_router_sort]
@@ -5102,9 +5258,9 @@ enq_pf_moe_routed_rank:
     mov r9d, 8192
     call kfd_mgpu_enqueue
 
-    ; 7. k_m5_pf_moe_w2_k7 (flags=1 zero-FWHT exp_mid_q8 -> atomic scatter PF_LATENT_OUT)
+    ; 7. k_m5_pf_moe_w2_k7 (flags=1 zero-FWHT exp_mid_q8 -> deterministic PF_MOE_PARTIAL[tok,slot,768])
     call ka_alloc
-    lea rdx, [rbx + PF_LATENT_OUT]
+    lea rdx, [rbx + PF_MOE_PARTIAL]
     mov [rax + 0x00], rdx
     mov rdx, [r15 + M5LayerGPU.exp_w2_trellis]
     mov [rax + 0x08], rdx
@@ -5127,6 +5283,9 @@ enq_pf_moe_routed_rank:
     mov [rax + 0x50], rdx
     mov dword [rax + 0x58], M5_EXP_W2_TR_STRIDE
     mov dword [rax + 0x5C], 1   ; flags = 1 (exp_mid_q8)
+    lea rdx, [rbx + PF_SORTED_SLOT]
+    mov [rax + 0x60], rdx
+    mov qword [rax + 0x68], 0
 
     imul ecx, ebp, (6 * 256)
     mov edi, r12d
@@ -5134,6 +5293,40 @@ enq_pf_moe_routed_rank:
     mov rdx, rax
     mov r8d, 256
     mov r9d, 8192
+    call kfd_mgpu_enqueue
+
+    ; 8. k_m5_pf_router_sort Mode 3 (deterministic slot=0..9 reduction -> PF_LATENT_OUT[M, 768])
+    call ka_alloc
+    lea rdx, [rbx + PF_TOPK_IDS]
+    mov [rax + 0x00], rdx
+    mov qword [rax + 0x08], 0
+    mov qword [rax + 0x10], 0
+    mov qword [rax + 0x18], 0
+    mov qword [rax + 0x20], 0
+    mov qword [rax + 0x28], 0
+    mov qword [rax + 0x30], 0
+    mov qword [rax + 0x38], 0
+    mov qword [rax + 0x40], 0
+    mov qword [rax + 0x48], 0
+    lea rdx, [rbx + PF_LATENT_OUT]
+    mov [rax + 0x50], rdx
+    mov [rax + 0x58], r14d
+    mov edx, r12d
+    shl edx, 16
+    or edx, [g_tp]
+    or edx, (3 << 24)           ; mode 3
+    mov [rax + 0x5C], edx
+    lea rdx, [rbx + PF_MOE_PARTIAL]
+    mov [rax + 0x60], rdx
+    mov qword [rax + 0x68], 0
+
+    mov ecx, r14d
+    shl ecx, 8                  ; grid_x = M * 256
+    mov edi, r12d
+    lea rsi, [k_pf_router_sort]
+    mov rdx, rax
+    mov r8d, 256
+    xor r9d, r9d
     call kfd_mgpu_enqueue
 
     pop r15
@@ -6435,12 +6628,12 @@ _start:
     mov dword [g_no_mtp], 0
     mov dword [g_seq_prefill], 0
     mov dword [g_dump_layer], -1
-    mov dword [g_model_cli_set], 0
     mov dword [g_samp_temp], 0
     mov eax, 0x3F800000         ; 1.0f
     mov [g_samp_top_p], eax
     mov dword [g_samp_top_k], 0
-    mov dword [g_samp_seed], 42
+    mov dword [g_samp_min_p], 0
+    mov qword [g_samp_seed], 42
     mov dword [g_samp_active], 0
     mov dword [g_pf_chunk], M5_PF_MAX_M
 %ifdef SERVE_STDIN
@@ -6650,13 +6843,27 @@ _start:
     lea rsi, [opt_top_k]
     call str_eq
     test eax, eax
-    jz .chk_seed
+    jz .chk_minp
     inc r14
     cmp r14, r12
     jae .args_done
     mov rdi, [r13 + r14 * 8]
     call parse_i64
     mov [g_samp_top_k], eax
+    jmp .arg_next
+
+.chk_minp:
+    mov rdi, rbx
+    lea rsi, [opt_min_p]
+    call str_eq
+    test eax, eax
+    jz .chk_seed
+    inc r14
+    cmp r14, r12
+    jae .args_done
+    mov rdi, [r13 + r14 * 8]
+    call parse_f32
+    movss [g_samp_min_p], xmm0
     jmp .arg_next
 
 .chk_seed:
@@ -6670,7 +6877,7 @@ _start:
     jae .args_done
     mov rdi, [r13 + r14 * 8]
     call parse_i64
-    mov [g_samp_seed], eax
+    mov [g_samp_seed], rax
     jmp .arg_next
 
 .chk_pfchunk:
@@ -6703,8 +6910,9 @@ _start:
     movss xmm1, [g_samp_temp]
     ucomiss xmm1, xmm0
     jbe .cli_greedy
+    jp .cli_greedy
     mov dword [g_samp_active], 1
-    mov eax, [g_samp_seed]
+    mov rax, [g_samp_seed]
     mov [g_rng_state], rax
 .cli_greedy:
     mov eax, [g_no_mtp]
@@ -6732,7 +6940,7 @@ _start:
 .ids_rd_lp:
     mov edx, (MAX_PROMPT_TOKS * 4)
     sub edx, r15d
-    jle .ids_rd_done
+    jle .ids_rd_chk_eof
     mov edi, r12d
     lea rsi, [r14 + r15]
     mov eax, SYS_read
@@ -6744,15 +6952,39 @@ _start:
     jz .ids_rd_done
     add r15d, eax
     jmp .ids_rd_lp
+.ids_rd_chk_eof:
+    ; Verify file does not exceed MAX_PROMPT_TOKS * 4 bytes
+    mov edi, r12d
+    lea rsi, [g_num_buf]
+    mov edx, 1
+    mov eax, SYS_read
+    syscall
+    cmp rax, -4
+    je .ids_rd_chk_eof
+    test rax, rax
+    jnz .ids_err
 .ids_rd_done:
     test r15d, r15d
     jz .ids_err
+    test r15d, 3
+    jnz .ids_err
     shr r15d, 2
     mov [g_prompt_len], r15d
     mov edi, r12d
     mov eax, SYS_close
     syscall
-    jmp .ids_ok
+    ; Validate every CLI token ID < M5_VOCAB (matches SERVE_STDIN)
+    xor ecx, ecx
+.cli_chk_ids:
+    cmp ecx, r15d
+    jae .cli_val_bounds
+    cmp dword [r14 + rcx * 4], M5_VOCAB
+    jae .cli_bad_id
+    inc ecx
+    jmp .cli_chk_ids
+.cli_bad_id:
+    mov edi, 0xE0000032
+    jmp fatal
 .ids_err:
     mov edi, 0xE0000020
     jmp fatal
@@ -6762,6 +6994,25 @@ _start:
     mov ecx, DEF_PROMPT_LEN
     rep movsd
     mov dword [g_prompt_len], DEF_PROMPT_LEN
+.cli_val_bounds:
+    ; Enforce CLI bounds: 0 <= max_new <= MAX_GEN_TOKS and prompt_len + max_new <= M5_MAX_SEQ
+    mov eax, [g_max_new]
+    test eax, eax
+    js .cli_bad_bounds
+    cmp eax, MAX_GEN_TOKS
+    ja .cli_bad_bounds
+    mov edx, [g_prompt_len]
+    test edx, edx
+    jz .cli_bad_bounds
+    cmp edx, M5_MAX_SEQ
+    ja .cli_bad_bounds
+    mov ecx, edx
+    add rcx, rax
+    cmp rcx, M5_MAX_SEQ
+    jbe .ids_ok
+.cli_bad_bounds:
+    mov edi, 0xE0000027
+    jmp fatal
 .ids_ok:
 
     ; Initialize multi-GPU KFD driver
@@ -6793,22 +7044,28 @@ _start:
 .tp_valid:
     mov [g_tp], edx
 
-    ; Derived TP constants
+    ; Derived TP constants (TP=1 verifies H=64 = 8,192 rows; TP=2 verifies H=32/GPU = 8,192 total)
     mov eax, M5_GDP_HEADS
     mov ecx, M5_DSA_Q_HEADS
     mov r8d, 1048576
     mov r9d, 4194304
+    mov r10d, 64
+    mov r11d, 6
     cmp edx, 1
     je .tp_consts_ok
     shr eax, 1                  ; 12
     shr ecx, 1                  ; 8
     shr r8d, 1                  ; 524288
     shr r9d, 1                  ; 2097152
+    mov r10d, 32
+    mov r11d, 5
 .tp_consts_ok:
     mov [g_gdp_h_loc], eax
     mov [g_dsa_h_loc], ecx
     mov [g_gdp_live_stride], r8d
     mov [g_gdp_snap_stride], r9d
+    mov [g_hs_top_h], r10d
+    mov [g_hs_top_h_log2], r11d
 
     ; Print banner
     lea rdi, [m_banner]
@@ -6865,7 +7122,7 @@ _start:
     lea rdi, [m_nl]
     call kfd_print_str
 
-    ; Allocate coherent GTT (8 MiB) & initialize Lamport slots to -0.0f (0x80000000)
+    ; Allocate coherent GTT (8 MiB) & zero ar_status (4 KiB)
     mov rdi, GTT_TOTAL_BYTES
     call kfd_mgpu_alloc_shared
     test rax, rax
@@ -6874,13 +7131,7 @@ _start:
     jmp fatal
 .gtt_ok:
     mov [g_gtt], rax
-    ; Init slots_3072 + slots_3840 + slots_12288 (0x400000..0x49FFFF = 640 KiB) to -0.0f
-    lea rdi, [rax + GTT_SLOTS_3072]
-    mov eax, 0x80000000
-    mov ecx, ((GTT_AR_STATUS - GTT_SLOTS_3072) / 4)
-    rep stosd
     ; Init ar_status (4 KiB) to 0
-    mov rax, [g_gtt]
     lea rdi, [rax + GTT_AR_STATUS]
     xor eax, eax
     mov ecx, (4096 / 4)
@@ -7163,6 +7414,7 @@ _start:
     mov eax, 0x3F800000
     mov [g_samp_top_p], eax
     mov dword [g_samp_top_k], 0
+    mov dword [g_samp_min_p], 0
     mov dword [g_samp_active], 0
     jmp .srv_val_hdr
 
@@ -7183,31 +7435,62 @@ _start:
     mov eax, [g_srv_hdr + 4]
     mov [g_max_new], eax
     mov dword [g_samp_temp], 0
+    mov dword [g_samp_min_p], 0
     mov dword [g_samp_active], 0
     jmp .srv_val_hdr
 .srv_cmd3:
-    ; cmd=3: {u32 n_prompt, u32 max_new, f32 temp, f32 top_p, u32 top_k, u32 seed} (24B)
+    ; cmd=3: {u32 n_prompt, u32 max_new, f32 temp, f32 top_p, u32 top_k, f32 min_p, u64 seed} (32B)
     lea rdi, [g_srv_hdr]
-    mov esi, 24
+    mov esi, 32
     call read_full
     mov eax, [g_srv_hdr + 0]
     mov [g_prompt_len], eax
     mov eax, [g_srv_hdr + 4]
     mov [g_max_new], eax
+    ; Validate temp is finite and >= 0
     mov eax, [g_srv_hdr + 8]
+    mov edx, eax
+    and edx, 0x7FFFFFFF
+    cmp edx, 0x7F800000
+    jae .srv_bad_req
+    test edx, edx
+    jz .srv_t_ok
+    test eax, 0x80000000
+    jnz .srv_bad_req
+.srv_t_ok:
     mov [g_samp_temp], eax
+    ; Validate top_p is finite
     mov eax, [g_srv_hdr + 12]
+    mov edx, eax
+    and edx, 0x7FFFFFFF
+    cmp edx, 0x7F800000
+    jae .srv_bad_req
     mov [g_samp_top_p], eax
     mov eax, [g_srv_hdr + 16]
     mov [g_samp_top_k], eax
+    ; Validate min_p is finite and in [0, 1)
     mov eax, [g_srv_hdr + 20]
-    mov [g_samp_seed], eax
+    mov edx, eax
+    and edx, 0x7FFFFFFF
+    cmp edx, 0x7F800000
+    jae .srv_bad_req
+    test edx, edx
+    jz .srv_mp_ok
+    test eax, 0x80000000
+    jnz .srv_bad_req
+    cmp edx, 0x3F800000         ; reject min_p >= 1.0f
+    jae .srv_bad_req
+.srv_mp_ok:
+    mov [g_samp_min_p], eax
+    mov rax, [g_srv_hdr + 24]
+    mov [g_samp_seed], rax
     mov [g_rng_state], rax
     mov dword [g_samp_active], 0
     xorps xmm0, xmm0
     movss xmm1, [g_samp_temp]
     ucomiss xmm1, xmm0
     jbe .srv_val_hdr
+    jp .srv_bad_req
     mov dword [g_samp_active], 1
 
 .srv_val_hdr:
@@ -7340,6 +7623,12 @@ _start:
     jmp .pref_lp
 
 .pref_done:
+    ; Handle CLI --max-new 0 cleanly without emitting an extra token
+    cmp dword [g_max_new], 0
+    jg .pref_take_tok
+    mov dword [g_gen_len], 0
+    jmp .pref_time_done
+.pref_take_tok:
     ; Record (and stream if --serve) first generated token from last prefill token
     call sample_or_argmax_tok
     push rax
@@ -7356,9 +7645,13 @@ _start:
     jmp .all_done
 .pref_tok_ok:
     mov [g_cur_tok], eax
+    cmp dword [g_serve], 0
+    jne .pref_no_save
     mov [g_gen_ids], eax
+.pref_no_save:
     mov dword [g_gen_len], 1
 
+.pref_time_done:
     call get_ns
     sub rax, [g_t0_ns]
     mov [g_t_prefill_ns], rax
@@ -7589,8 +7882,13 @@ _start:
     pop rax
     test edx, edx
     jnz .decode_done            ; EOS hit in serve mode -> stop immediately
+    cmp dword [g_serve], 0
+    jne .emit_no_save
+    cmp ecx, MAX_GEN_TOKS
+    jae .emit_no_save
     lea rdx, [g_gen_ids]
     mov [rdx + rcx * 4], eax
+.emit_no_save:
     inc ecx
     mov [g_gen_len], ecx
     inc ebx
@@ -7662,8 +7960,13 @@ _start:
     jnz .decode_done            ; EOS hit in serve mode -> stop immediately
     mov [g_cur_tok], eax
     mov ecx, [g_gen_len]
+    cmp dword [g_serve], 0
+    jne .plain_no_save
+    cmp ecx, MAX_GEN_TOKS
+    jae .plain_no_save
     lea rdx, [g_gen_ids]
     mov [rdx + rcx * 4], eax
+.plain_no_save:
     inc ecx
     mov [g_gen_len], ecx
     inc qword [g_decode_steps]

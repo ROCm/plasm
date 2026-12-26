@@ -14,7 +14,7 @@
 ;   - Writes emb[0..3071] to dst_f32 (if non-null) AND broadcasts to all 3 wide
 ;     streams of streams_row[0..2, 0..3071] (if flags & 2).
 ;
-; Kernarg (64 bytes):
+; Kernarg (80 bytes):
 ;   +0x00: u64 dst_f32        (optional f32[3072], e.g. ACT_MTP_EMB, or 0)
 ;   +0x08: u64 tok_i8         (int8[262144, 3072] in local VRAM)
 ;   +0x10: u64 tok_scales     (fp16[262144, 96] in local VRAM)
@@ -25,6 +25,9 @@
 ;   +0x34: u32 rank           (0 or 1)
 ;   +0x38: u32 flags          (bit0: 1=read draft_toks_gtt, bit1: 1=write streams_row)
 ;   +0x3C: u32 reserved
+;   +0x40: u64 status         (coherent GTT AR status u32*, or 0)
+;   +0x48: u32 timeout        (realtime ticks, 0 => 200000000)
+;   +0x4C: u32 reserved2
 ; Launch: block_x = 32 (1 Wave32 per 32-elem group), grid_x = 96 * 32, lds = 0
 ; VGPRs: 16 (v0..v15)
 ; ============================================================================
@@ -32,15 +35,22 @@ bits 64
 %include "rdna4_gfx12.inc"
 %include "exl3_isa.inc"
 
-RDNA4_KERNEL_DESC 256, 64, 0, 16, 0, 0x80
+RDNA4_KERNEL_DESC 256, 80, 0, 16, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32                2, S_TTMP9          ; s2 = g (0..95)
+    R4_COLL_S_GET_REALTIME      24                  ; s[24:25] = start tick
     R4_S_LOAD_B256              4, 0, 0             ; s[4:5]=dst, s[6:7]=tok_i8, s[8:9]=tok_sc, s[10:11]=argmax_slot
     R4_S_LOAD_B256              12, 0, 32           ; s[12:13]=draft_gtt, s[14:15]=streams_row, s16=tp, s17=rank, s18=flags
+    R4_S_LOAD_B64               26, 0, 64           ; s[26:27]=status
+    R4_S_LOAD_B32               28, 0, 72           ; s28=timeout
     R4_S_WAIT_KMCNT             0
 
     R4_S_MOV_B32                29, 18              ; s29 = flags
+    R4_S_CMP_EQ_U32             28, R_IMM(0)
+    R4_S_CBRANCH_SCC0           .to_ok
+    R4_S_MOV_B32_LIT            28, 200000000
+.to_ok:
     R4_V_MOV_B32_E32            1, R_IMM(0)         ; v1 = 0 offset for scalar-like GTT loads
 
     ; Branch on mode: bit 0 == 1 -> read tok_id directly from draft_toks_gtt
@@ -67,8 +77,37 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32             22, 20
     R4_S_CBRANCH_SCC0           .am_ready
 .poll_sleep:
+    ; Check GTT_AR_STATUS != 0 and s_get_realtime timeout so peer failure never hangs GPU
+    R4_S_OR_B32                 21, 26, 27
+    R4_S_CMP_EQ_U32             21, R_IMM(0)
+    R4_S_CBRANCH_SCC1           .chk_rt
+    R4_S_MOV_B32                S_EXEC_LO, R_IMM(1)
+    R4_COLL_GLOBAL_LOAD_B32_SYS 10, 1, 26, 0
+    R4_S_WAIT_LOADCNT           0
+    R4_V_READFIRSTLANE_B32      21, 10
+    R4_S_MOV_B32                S_EXEC_LO, R_NEG(1)
+    R4_S_CMP_EQ_U32             21, R_IMM(0)
+    R4_S_CBRANCH_SCC0           .done
+.chk_rt:
+    R4_COLL_S_GET_REALTIME      30
+    R4_S_WAIT_KMCNT             0
+    R4_S_SUB_CO_U32             32, 30, 24
+    R4_COLL_S_SUB_CO_CI_U32     33, 31, 25
+    R4_S_CMP_EQ_U32             33, R_IMM(0)
+    R4_S_CBRANCH_SCC0           .set_to
+    R4_S_CMP_LT_U32             32, 28
+    R4_S_CBRANCH_SCC0           .set_to
     R4_COLL_S_SLEEP             1
     R4_S_BRANCH                 .poll_am
+.set_to:
+    R4_S_OR_B32                 21, 26, 27
+    R4_S_CMP_EQ_U32             21, R_IMM(0)
+    R4_S_CBRANCH_SCC1           .done
+    R4_S_MOV_B32                S_EXEC_LO, R_IMM(1)
+    R4_V_MOV_B32_E32            10, R_IMM(1)
+    R4_COLL_GLOBAL_STORE_B32_SYS 1, 10, 26, 0
+    R4_S_MOV_B32                S_EXEC_LO, R_NEG(1)
+    R4_S_BRANCH                 .done
 
 .am_ready:
     ; Resolve global winner in lane 0 -> s19 = win_id (tie goes to GPU0: val1 > val0)

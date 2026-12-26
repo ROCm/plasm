@@ -160,8 +160,13 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     24, 26, 24                 ; dot * ks
     R4_V_MUL_F32_LIT     24, 0x3D800000, 24         ; score = dot * ks * 0.0625f
 
-    ; Online softmax update
+    ; Online softmax update (propagate NaN through max_num)
     R4_V_MAX_NUM_F32_E32 25, 22, 24                 ; v25 = m_new
+    PF_V_CMP_NEQ_F32_E32 R_VSRC(24), 24
+    R4_V_CNDMASK_B32_E32 25, R_VSRC(25), 24
+    R4_V_MOV_B32_E32     28, 22
+    PF_V_CMP_NEQ_F32_E32 R_VSRC(28), 28
+    R4_V_CNDMASK_B32_E32 25, R_VSRC(25), 28
     R4_V_SUB_F32_E32     28, 22, 25                 ; m - m_new
     R4_V_MUL_F32_LIT     28, 0x3FB8AA3B, 28
     R4_V_EXP_F32_E32     28, R_VSRC(28)             ; v28 = alpha
@@ -230,7 +235,7 @@ times (256 - 64) db 0
 %endrep
     R4_S_WAIT_DSCNT      0
 
-    ; m_all = max(m0..m7) -> v18
+    ; m_all = max(m0..m7) -> v18 (propagate NaN from any wave)
     R4_V_MAX_NUM_F32_E32 18, R_VSRC(2), 3
     R4_V_MAX_NUM_F32_E32 19, R_VSRC(4), 5
     R4_V_MAX_NUM_F32_E32 20, R_VSRC(6), 7
@@ -238,6 +243,12 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 18, R_VSRC(18), 19
     R4_V_MAX_NUM_F32_E32 20, R_VSRC(20), 21
     R4_V_MAX_NUM_F32_E32 18, R_VSRC(18), 20
+%assign _w 0
+%rep 8
+    PF_V_CMP_NEQ_F32_E32 R_VSRC(2 + _w), (2 + _w)
+    R4_V_CNDMASK_B32_E32 18, R_VSRC(18), (2 + _w)
+%assign _w (_w + 1)
+%endrep
 
     ; c_w = (l_w > 0) ? exp(m_w - m_all) : 0.0f -> v2..v9
     R4_V_MOV_B32_E32     25, R_IMM(0)
@@ -283,6 +294,8 @@ times (256 - 64) db 0
     R4_V_CMP_LT_F32_E32  R_IMM(0), 19
     R4_V_CNDMASK_B32_E32 26, R_VSRC(25), 26         ; v26 = inv_l
     R4_V_MUL_F32_E32     24, R_VSRC(24), 26         ; out[h, tid]
+    PF_V_CMP_NEQ_F32_E32 R_VSRC(18), 18
+    R4_V_CNDMASK_B32_E32 24, R_VSRC(24), 18         ; preserve NaN if m_all is NaN
     R4_GLOBAL_STORE_B32  20, 24, 16, 0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
@@ -328,6 +341,9 @@ times (256 - 64) db 0
     R4_S_LOAD_B32        28, 26, 1024               ; s28 = m_s
     R4_S_WAIT_KMCNT      0
     R4_V_MAX_NUM_F32_E32 18, 28, 18
+    R4_V_MOV_B32_E32     27, 28
+    PF_V_CMP_NEQ_F32_E32 R_VSRC(27), 27
+    R4_V_CNDMASK_B32_E32 18, R_VSRC(18), 27
     S_ADD64_U32          26, 26, 22                 ; += 1088
     R4_S_ADD_CO_U32      24, 24, R_IMM(1)
     R4_S_CMP_LT_U32      24, 33
@@ -364,6 +380,8 @@ times (256 - 64) db 0
     R4_V_CMP_LT_F32_E32  R_IMM(0), 19
     R4_V_CNDMASK_B32_E32 27, R_VSRC(25), 27
     R4_V_MUL_F32_E32     24, R_VSRC(24), 27
+    PF_V_CMP_NEQ_F32_E32 R_VSRC(18), 18
+    R4_V_CNDMASK_B32_E32 24, R_VSRC(24), 18
     R4_GLOBAL_STORE_B32  20, 24, 16, 0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

@@ -269,6 +269,8 @@ endstruc
 %define PF_META             (PF_OV + 0x0114C000)                        ; u32[16]         = 16 KiB
 %define PF_Z_Q8             (PF_OV + 0x01150000)                        ; 832*6*4224      = 21 MiB
 %define PF_EXP_MID_Q8       (PF_OV + 0x02650000)                        ; 832*32*4224     = 108 MiB
+%define PF_SORTED_SLOT      (PF_EXP_MID_Q8 + 0x06C00000)                ; u32[10240]      = 64 KiB
+%define PF_MOE_PARTIAL      (PF_SORTED_SLOT + 0x00010000)               ; f32[1024,10,768]= 30 MiB
 
 ; Phase B-GDP Overlay (~146 MiB)
 %define PF_GDP_Q            (PF_OV + 0x00000000)                        ; f32[1024, 3072] = 12 MiB
@@ -304,7 +306,7 @@ endstruc
 %define PF_MTP_V            (PF_OV + 0x03100000)                        ; f32[1024, 256]  =  1 MiB
 %define PF_MTP_KI           (PF_OV + 0x03200000)                        ; f32[1024, 128]  =  1 MiB
 
-%define PF_SCRATCH_END_A    (PF_EXP_MID_Q8 + 0x06C00000)
+%define PF_SCRATCH_END_A    (PF_MOE_PARTIAL + 0x01E00000)
 %define PF_SCRATCH_END_DSA  (PF_IDX_SCORES + (M5_PF_MAX_M * M5_MAX_SEQ * 4))
 %if PF_SCRATCH_END_DSA > PF_SCRATCH_END_A
 %define PF_SCRATCH_BYTES    ((PF_SCRATCH_END_DSA + 0xFFFFF) & ~0xFFFFF)

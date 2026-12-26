@@ -154,6 +154,7 @@ alloc_shared_common:
     push rbx
     push r12
     add rdi, 4095
+    jc .fail_pop
     and rdi, -4096
     add rdi, 4096               ; +1 guard page (matches kfd_mgpu.asm)
     jc .fail_pop

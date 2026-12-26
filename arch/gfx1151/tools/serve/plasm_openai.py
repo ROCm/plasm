@@ -417,7 +417,7 @@ class Engine:
         try:
             if sampling is not None and sampling.get("temperature", 0.0) > 0.0:
                 hdr = struct.pack(
-                    "<IIIIffII",
+                    "<IIIIffIfQ",
                     0xFFFFFFFF,
                     3,
                     len(ids),
@@ -425,7 +425,8 @@ class Engine:
                     sampling["temperature"],
                     sampling["top_p"],
                     sampling["top_k"],
-                    sampling["seed"] & 0xFFFFFFFF,
+                    sampling["min_p"],
+                    sampling["seed"] & 0xFFFFFFFFFFFFFFFF,
                 )
             else:
                 hdr = struct.pack("<II", len(ids), max_new)

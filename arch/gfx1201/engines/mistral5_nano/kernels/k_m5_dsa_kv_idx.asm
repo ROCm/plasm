@@ -206,6 +206,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     42, 0x43E00000             ; 448.0f
     R4_S_MOV_B32_LIT     43, 0xC3E00000             ; -448.0f
     R4_S_MOV_B32_LIT     44, 0x3B124925             ; 1/448.0f
+    R4_S_MOV_B32_LIT     45, 0x7FC00000             ; qNaN
 
     R4_S_LOAD_B128       4, 0, 0x00                 ; s[4:5]=k_in, s[6:7]=v_in
     R4_S_LOAD_B128       8, 0, 0x48                 ; s[8:9]=k_cache, s[10:11]=k_scale
@@ -228,8 +229,12 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 13, R_VSRC(15), 14         ; v13 = ks
     R4_V_RCP_F32_E32     14, R_VSRC(13)             ; inv_ks
     R4_V_MUL_F32_E32     10, R_VSRC(10), 14         ; k / ks
+    R4_V_AND_B32_E32     14, 32, 10                 ; preserve NaN across clamp
     R4_V_MAX_NUM_F32_E32 10, 43, 10                 ; clamp >= -448
     R4_V_MIN_NUM_F32_E32 10, 42, 10                 ; clamp <= 448
+    R4_V_CMP_LT_U32_E32  33, 14                     ; 0x7F800000 < |k/ks| (NaN)
+    R4_V_MOV_B32_E32     14, 45                     ; qNaN
+    R4_V_CNDMASK_B32_E32 10, R_VSRC(10), 14
     F32_TO_FP8_E4M3      10, 15                     ; v15 = fp8(k)
 
     R4_S_LSHL_B32        17, 16, R_IMM(8)           ; pos * 256
@@ -252,8 +257,12 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 13, R_VSRC(15), 14         ; v13 = vs
     R4_V_RCP_F32_E32     14, R_VSRC(13)
     R4_V_MUL_F32_E32     11, R_VSRC(11), 14
+    R4_V_AND_B32_E32     14, 32, 11
     R4_V_MAX_NUM_F32_E32 11, 43, 11
     R4_V_MIN_NUM_F32_E32 11, 42, 11
+    R4_V_CMP_LT_U32_E32  33, 14
+    R4_V_MOV_B32_E32     14, 45
+    R4_V_CNDMASK_B32_E32 11, R_VSRC(11), 14
     F32_TO_FP8_E4M3      11, 15                     ; v15 = fp8(v)
 
     S_ADD64_U32          12, 12, 17                 ; v_cache + pos*256
@@ -323,8 +332,12 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 13, R_VSRC(15), 14         ; v13 = is
     R4_V_RCP_F32_E32     14, R_VSRC(13)
     R4_V_MUL_F32_E32     10, R_VSRC(10), 14
+    R4_V_AND_B32_E32     14, 32, 10
     R4_V_MAX_NUM_F32_E32 10, 43, 10
     R4_V_MIN_NUM_F32_E32 10, 42, 10
+    R4_V_CMP_LT_U32_E32  33, 14
+    R4_V_MOV_B32_E32     14, 45
+    R4_V_CNDMASK_B32_E32 10, R_VSRC(10), 14
     F32_TO_FP8_E4M3      10, 15                     ; v15 = fp8(k_idx)
 
     R4_S_LSHL_B32        17, 16, R_IMM(7)           ; pos * 128

@@ -143,27 +143,6 @@ def translate_one(asm_path: Path, out_dir: Path, nasm: str, llvm_dir: Path):
     if rep["needs_hand_rewrite"]:
         raise RuntimeError(f"{k}: needs hand rewrite: {rep['hand_rewrite']}")
 
-    # Fixup for k_m5_pf_router_sort TP=1 (n_loc=512) Phase 2B -> Phase 3 LDS hazard:
-    # Phase 2B reads exp_cursors[le] (LDS+0x0800) across 2 passes, while Phase 3 immediately
-    # atomically increments exp_cursors[e] via ds_add_rtn_u32. Without s_barrier between Phase 2B
-    # and Phase 3, fast waves corrupt exp_cursors while slow waves are still emitting tile_off[ti].
-    # Idempotent: only inserts s_barrier if not already present upstream.
-    if k == "k_m5_pf_router_sort":
-        lines = src11.splitlines()
-        patched = False
-        for idx in range(len(lines) - 2):
-            if (
-                lines[idx].strip() == "s_cmp_lt_u32 s14, s38"
-                and lines[idx + 1].strip().startswith("s_cbranch_scc1 ")
-                and lines[idx + 2].strip() == "s_mov_b32 s14, 0"
-            ):
-                lines.insert(idx + 2, "  s_barrier")
-                patched = True
-                break
-        if patched:
-            src11 = "\n".join(lines) + "\n"
-            print(f"  [fixup] {k}: inserted s_barrier between Phase 2B and Phase 3 (exp_cursors LDS hazard)")
-
     (w / "k.gfx11.s").write_text(src11)
     (w / "report.json").write_text(json.dumps(rep, indent=1, sort_keys=True))
 

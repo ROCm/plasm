@@ -835,6 +835,7 @@ alloc_at:
     lea rbx,[buffers]
     add rbx,rax
     mov [rbx+Buffer.bytes],rdx
+    mov qword [rbx+Buffer.handle],0
     mov qword [rbx+Buffer.cpu_va],0
     mov qword [rbx+Buffer.devices],0
 
@@ -927,10 +928,12 @@ alloc_at:
     jmp .report
 .alloc_error:
     lea rsi,[m_alloc]
+    jmp .rollback
 .report:
     call print_error
 .fail:
     xor eax,eax
+    xor esi,esi
 .done:
     pop r13
     pop r12
@@ -1291,6 +1294,7 @@ allocate:
     jmp .out
 .fail:
     xor eax,eax
+    xor esi,esi
 .out:
     pop r13
     pop r12
@@ -1331,9 +1335,11 @@ reserve_ring:
     cmp r10,[rbp+GpuCtx.limit]
     jbe .ready
     call refresh_limit
-    jnc .ready
+    test eax,eax
+    jz .ready
     call wait_space
-    jc .fail
+    test eax,eax
+    jnz .fail
 .ready:
     mov eax,r10d
     and eax,RING_MASK
@@ -1349,10 +1355,10 @@ reserve_ring:
     xor eax,eax
 .position:
     lea rbx,[rbx+rax*4]
-    clc
+    xor eax,eax
     ret
 .fail:
-    stc
+    mov eax,1
     ret
 
 refresh_limit:
@@ -1365,7 +1371,10 @@ refresh_limit:
     jc .full
     add r11,r10
     mov [rbp+GpuCtx.limit],r11
+    xor eax,eax
+    ret
 .full:
+    mov eax,1
     ret
 
 wait_space:
@@ -1382,7 +1391,8 @@ wait_space:
     xor r8d,r8d
 .wait:
     call refresh_limit
-    jnc .done
+    test eax,eax
+    jz .done
     pause
     inc r8d
     test r8d,4095
@@ -1392,7 +1402,8 @@ wait_space:
     jb .wait
     lea rsi,[m_ring_timeout]
     call latch_timeout
-    stc
+    mov eax,1
+    xor r10d,r10d
 .done:
     pop r9
     pop r8
@@ -1451,7 +1462,8 @@ enqueue:
     jnz .bad_dispatch
     mov ecx,eax
     call reserve_ring
-    jc .fail
+    test eax,eax
+    jnz .fail
 
     mov eax,PM4_GCR_SYS_GFX12
     cmp dword [rbp+GpuCtx.queued],0
@@ -1632,7 +1644,8 @@ sync_range:
     mov rbp,r12
 .emit:
     call reserve_ring
-    jc .fail
+    test eax,eax
+    jnz .fail
     CS_FLUSH
     mov dword [rbx],PM4_RELEASE_MEM_HDR
     mov dword [rbx+4],PM4_RELEASE_MEM_DW1
@@ -1761,7 +1774,8 @@ transfer:
     rep movsb
 .dma:
     call reserve_ring
-    jc .fail
+    test eax,eax
+    jnz .fail
     ACQUIRE PM4_GCR_SYS_GFX12
     mov rax,[rbp+GpuCtx.ring]
     add rax,STAGE_OFFSET

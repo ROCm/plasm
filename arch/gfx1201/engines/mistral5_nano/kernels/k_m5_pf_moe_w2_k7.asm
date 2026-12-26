@@ -3,18 +3,19 @@
 
 ; ============================================================================
 ; mistral5_nano/kernels/k_m5_pf_moe_w2_k7.asm - RDNA4 (gfx1201) Grouped Wide-M
-;   Prefill MoE w2 (K=4096 -> N=768) Weighted Gather-Scatter (global_atomic_add_f32)
+;   Prefill MoE w2 (K=4096 -> N=768) Deterministic Per-Slot Partial Store
 ;   EXL3-INT8 K2=7 (3.5 bpw, 112B/tile, BM=32 = 2x16 INT8 WMMA per weight read)
 ;
 ; Consumes contiguous CSR exp_mid_f32[P, 4096] + BM=32 tiles from k_m5_pf_router_sort:
 ;   - Each WG handles 1 active tile (le, off, cnt in 1..32) x 128 N-cols (nb=0..5)
 ;   - Decodes each K2=7 trellis tile ONCE for all 1..32 tokens routed to expert le
 ;   - Dynamically skips 2nd M-tile WMMA when cnt <= 16
-;   - Multiplies by sorted_w[off+r] and scatter-adds via global_atomic_add_f32
-;     directly into out_f32[sorted_tok[off+r], 768] (pre-zeroed by router_sort)
+;   - Multiplies by sorted_w[off+r] and writes coalesced B128 directly into
+;     out_partial[(sorted_tok[off+r] * 10 + sorted_slot[off+r]), 768] for
+;     deterministic slot=0..9 reduction (zero float atomics).
 ;
-; Kernarg (96B):
-;   +0x00: u64 out_f32          (f32[M, 768], pre-zeroed, stride 3072B)
+; Kernarg (112B):
+;   +0x00: u64 out_partial      (f32[M, 10, 768], stride 3072B per (tok,slot))
 ;   +0x08: u64 w2_trellis_base  (expert le at + le * stride_trellis; 1,376,256B)
 ;   +0x10: u64 w2_suh_base      (fp16[n_loc, 4096], expert le at + le * 8192)
 ;   +0x18: u64 w2_svh_base      (fp16[n_loc, 768], expert le at + le * 1536)
@@ -27,6 +28,8 @@
 ;   +0x50: u64 meta             (u32[4]: meta[0] = n_tiles)
 ;   +0x58: u32 stride_trellis   (1376256)
 ;   +0x5C: u32 flags            (0 = FP32 exp_mid + on-the-fly FWHT128; 1 = fused exp_mid_q8, zero FWHT)
+;   +0x60: u64 sorted_slot      (u32[P], router slot in 0..9)
+;   +0x68: u64 reserved
 ;
 ; Launch:
 ;   block_x   = 256 (8 Wave32s)
@@ -39,7 +42,7 @@ bits 64
 %include "exl3_isa.inc"
 %include "pf_isa.inc"
 
-RDNA4_KERNEL_DESC 256, 96, 8192, 64, 0, 0x80
+RDNA4_KERNEL_DESC 256, 112, 8192, 64, 0, 0x80
 times (256 - 64) db 0
 
 ; K2=7 prefill quad0->v18, quad1->(v29,v28,v30,v31); w0..2=v24..26, s_hi=v13
@@ -505,13 +508,14 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .kb_loop
 
 ; W2 epilogue (2x 8 KiB LDS passes, see k_m5_pf_exl3_k12.asm; Pass 1 skipped if cnt<=16):
-;   FWHT128 + svh*kOutScale*w -> global_atomic_add_f32 into out_f32
+;   FWHT128 + svh*kOutScale*w -> coalesced B128 store into out_partial[tok*10 + slot, 768]
 .w2_epilogue:
-    ; Load epilogue pointers: out_f32 (+0x00), w2_svh (+0x18), sorted_tok (+0x28), sorted_w (+0x30)
-    R4_S_LOAD_B64        4,  0, 0                   ; s[4:5] = out_f32
+    ; Load epilogue pointers: out_partial (+0x00), w2_svh (+0x18), sorted_tok (+0x28), sorted_w (+0x30), sorted_slot (+0x60)
+    R4_S_LOAD_B64        4,  0, 0                   ; s[4:5] = out_partial
     R4_S_LOAD_B64        6,  0, 24                  ; s[6:7] = w2_svh_base
     R4_S_LOAD_B64        8,  0, 40                  ; s[8:9] = sorted_tok
     R4_S_LOAD_B64        10, 0, 48                  ; s[10:11] = sorted_w
+    R4_S_LOAD_B64        36, 0, 96                  ; s[36:37] = sorted_slot
     R4_S_WAIT_KMCNT      0
 
     ; Prefetch w2_svh_base + le*1536 + nb*256 -> v[18:19]
@@ -522,15 +526,16 @@ times (256 - 64) db 0
     PF_S_ADD64_U32       6,  21
     R4_GLOBAL_LOAD_B64   18, 6, 6, 0
 
-    ; Advance out_f32 += nb * 512
+    ; Advance out_partial += nb * 512
     R4_S_LSHL_B32        25, 15, R_IMM(9)
     PF_S_ADD64_U32       4,  25
 
-    ; Advance sorted_tok & sorted_w += (off + wave) * 4
+    ; Advance sorted_tok, sorted_w, sorted_slot += (off + wave) * 4
     R4_S_ADD_CO_U32      21, 13, 16
     R4_S_LSHL_B32        21, 21, R_IMM(2)
     PF_S_ADD64_U32       8,  21
     PF_S_ADD64_U32       10, 21
+    PF_S_ADD64_U32       36, 21
 
     ; v22 = LDS epilogue store addr, v12 = LDS epilogue load addr
     R4_V_AND_B32_E32     28, R_IMM(15), 1
@@ -579,6 +584,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .%[%4]_done
     R4_S_LOAD_B32        32, 8,  (((%3) + _p) * 32) ; s32 = tok
     R4_S_LOAD_B32        33, 10, (((%3) + _p) * 32) ; s33 = w
+    R4_S_LOAD_B32        35, 36, (((%3) + _p) * 32) ; s35 = slot (0..9)
     R4_DS_LOAD_B128      24, 12, (_p * 4096)
     R4_S_WAIT_DSCNT      0
     PF_FWHT128_W2
@@ -592,13 +598,12 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     26, 33, 26
     R4_V_MUL_F32_E32     27, 33, 27
 
-    R4_S_MUL_I32         34, 32, 25                 ; tok * 3072
+    R4_S_MUL_I32         34, 32, R_IMM(10)          ; tok * 10
+    R4_S_ADD_CO_U32      34, 34, 35                 ; tok * 10 + slot
+    R4_S_MUL_I32         34, 34, 25                 ; (tok * 10 + slot) * 3072
     R4_S_ADD_CO_U32      30, 4,  34
     R4_S_ADD_CO_CI_U32   31, 5,  R_IMM(0)
-    PF_GLOBAL_ATOMIC_ADD_F32 10, 24, 30, 0
-    PF_GLOBAL_ATOMIC_ADD_F32 10, 25, 30, 4
-    PF_GLOBAL_ATOMIC_ADD_F32 10, 26, 30, 8
-    PF_GLOBAL_ATOMIC_ADD_F32 10, 27, 30, 12
+    R4_GLOBAL_STORE_B128 10, 24, 30, 0
 %assign _p (_p + 1)
 %endrep
 .%[%4]_done:

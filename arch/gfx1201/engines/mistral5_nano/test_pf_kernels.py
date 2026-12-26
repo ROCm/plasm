@@ -525,12 +525,14 @@ def run_parity(build_dir: Path, bin_path: Path):
         biases_off = a.alloc_data(biases)
         sorted_tok_off = a.alloc_zero(M * 10 * 4)
         sorted_w_off = a.alloc_zero(M * 10 * 4)
+        sorted_slot_off = a.alloc_zero(M * 10 * 4)
         tile_exp_off = a.alloc_zero(max_tiles * 4)
         tile_off_off = a.alloc_zero(max_tiles * 4)
         tile_cnt_off = a.alloc_zero(max_tiles * 4)
         meta_off = a.alloc_zero(64)
-        # Pre-fill moe_out with garbage to prove router_sort zeroes it
+        # Pre-fill moe_out with garbage to prove Mode 3 deterministic reduce overwrites it cleanly
         moe_out_off = a.alloc_data(np.full((M, K_lat), 999.0, dtype=np.float32))
+        moe_partial_off = a.alloc_zero(M * 10 * K_lat * 4)
         exp_mid_off = a.alloc_zero(max(M * 10 * N_hid * 4, max_tiles * 32 * 4224))
         z_q8_off = a.alloc_zero(max_tiles * 6 * 4224)
 
@@ -542,11 +544,11 @@ def run_parity(build_dir: Path, bin_path: Path):
         w2_svh_off = a.alloc_data(w2_svh)
         zin_off = a.alloc_data(z_in)
 
-        # 1) Router + CSR sort + tile build + moe_out zero (test mode=0 on M=64, parallel mode=1+2 on M=73/128)
+        # 1) Router + CSR sort + tile build (test mode=0 on M=64, parallel mode=1+2 on M=73/128)
         tp_rank = (rank << 16) | tp
         if fused_q8:
             ka_r1 = struct.pack(
-                "<QQQQQQQQQQQII",
+                "<QQQQQQQQQQQIIQQ",
                 topk_ids_off,
                 topk_w_off,
                 logits_off,
@@ -557,13 +559,15 @@ def run_parity(build_dir: Path, bin_path: Path):
                 tile_off_off,
                 tile_cnt_off,
                 meta_off,
-                moe_out_off,
+                0,
                 M,
                 tp_rank | (1 << 24),
+                0,
+                0,
             )
-            a.add_cmd(KID_PF_ROUTER, ((M + 7) // 8) * 256, 256, 6656, 0, 0x7FF, ka_r1)
+            a.add_cmd(KID_PF_ROUTER, ((M + 7) // 8) * 256, 256, 6656, 0, 0x3FF, ka_r1)
             ka_r2 = struct.pack(
-                "<QQQQQQQQQQQII",
+                "<QQQQQQQQQQQIIQQ",
                 topk_ids_off,
                 topk_w_off,
                 logits_off,
@@ -577,11 +581,13 @@ def run_parity(build_dir: Path, bin_path: Path):
                 0,
                 M,
                 tp_rank | (2 << 24),
+                sorted_slot_off,
+                0,
             )
-            a.add_cmd(KID_PF_ROUTER, 256, 256, 6656, 0, 0x3FF, ka_r2)
+            a.add_cmd(KID_PF_ROUTER, 256, 256, 6656, 0, 0x13FF, ka_r2)
         else:
             ka_r = struct.pack(
-                "<QQQQQQQQQQQII",
+                "<QQQQQQQQQQQIIQQ",
                 topk_ids_off,
                 topk_w_off,
                 logits_off,
@@ -592,11 +598,13 @@ def run_parity(build_dir: Path, bin_path: Path):
                 tile_off_off,
                 tile_cnt_off,
                 meta_off,
-                moe_out_off,
+                0,
                 M,
                 tp_rank,
+                sorted_slot_off,
+                0,
             )
-            a.add_cmd(KID_PF_ROUTER, 256, 256, 6656, 0, 0x7FF, ka_r)
+            a.add_cmd(KID_PF_ROUTER, 256, 256, 6656, 0, 0x13FF, ka_r)
 
         if fused_q8:
             # 2a) Mode Q: pre-quantize z_in * w1_suh -> z_q8 (0 redundant FWHT128)
@@ -635,10 +643,10 @@ def run_parity(build_dir: Path, bin_path: Path):
                 w2_suh_off,
             )
             a.add_cmd(KID_PF_MOE_W1, (max_tiles * 32) * 256, 256, 8192, 0, 0xBFB, ka_w1)
-            # 3) MoE w2 (flags=1: zero-FWHT exp_mid_q8 in + atomic scatter)
+            # 3) MoE w2 (flags=1: zero-FWHT exp_mid_q8 in -> deterministic per-slot partial)
             ka_w2 = struct.pack(
-                "<QQQQQQQQQQQII",
-                moe_out_off,
+                "<QQQQQQQQQQQIIQQ",
+                moe_partial_off,
                 w2_tr_off,
                 0,
                 w2_svh_off,
@@ -651,8 +659,10 @@ def run_parity(build_dir: Path, bin_path: Path):
                 meta_off,
                 w2_tr[0].nbytes,
                 1,
+                sorted_slot_off,
+                0,
             )
-            a.add_cmd(KID_PF_MOE_W2, (max_tiles * 6) * 256, 256, 8192, 0, 0x7FB, ka_w2)
+            a.add_cmd(KID_PF_MOE_W2, (max_tiles * 6) * 256, 256, 8192, 0, 0x17FB, ka_w2)
         else:
             # Legacy FP32 path
             ka_w1 = struct.pack(
@@ -673,8 +683,8 @@ def run_parity(build_dir: Path, bin_path: Path):
             )
             a.add_cmd(KID_PF_MOE_W1, (max_tiles * 32) * 256, 256, 8192, 0, 0x3FF, ka_w1)
             ka_w2 = struct.pack(
-                "<QQQQQQQQQQQII",
-                moe_out_off,
+                "<QQQQQQQQQQQIIQQ",
+                moe_partial_off,
                 w2_tr_off,
                 w2_suh_off,
                 w2_svh_off,
@@ -687,8 +697,31 @@ def run_parity(build_dir: Path, bin_path: Path):
                 meta_off,
                 w2_tr[0].nbytes,
                 0,
+                sorted_slot_off,
+                0,
             )
-            a.add_cmd(KID_PF_MOE_W2, (max_tiles * 6) * 256, 256, 8192, 0, 0x7FF, ka_w2)
+            a.add_cmd(KID_PF_MOE_W2, (max_tiles * 6) * 256, 256, 8192, 0, 0x17FF, ka_w2)
+
+        # 4) Router Mode 3: deterministic slot=0..9 reduction -> moe_out[M, 768]
+        ka_r3 = struct.pack(
+            "<QQQQQQQQQQQIIQQ",
+            topk_ids_off,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            moe_out_off,
+            M,
+            tp_rank | (3 << 24),
+            moe_partial_off,
+            0,
+        )
+        a.add_cmd(KID_PF_ROUTER, M * 256, 256, 0, 0, 0x1401, ka_r3)
 
         d_ids = a.add_dump(topk_ids_off, M * 10 * 4)
         d_w = a.add_dump(topk_w_off, M * 10 * 4)
@@ -1142,10 +1175,12 @@ def run_benchmarks(build_dir: Path, bin_path: Path):
         o_w2tr = a.alloc_zero(n_loc * 1376256)
         o_w2suh = a.alloc_zero(n_loc * N_hid * 2)
         o_w2svh = a.alloc_zero(n_loc * K_lat * 2)
+        o_ss = a.alloc_zero(M * 10 * 4)
+        o_mpart = a.alloc_zero(M * 10 * K_lat * 4)
         o_zin = a.alloc_data(z_in)
 
         ka_r1 = struct.pack(
-            "<QQQQQQQQQQQII",
+            "<QQQQQQQQQQQIIQQ",
             o_ids,
             o_w,
             o_log,
@@ -1156,13 +1191,15 @@ def run_benchmarks(build_dir: Path, bin_path: Path):
             o_to,
             o_tc,
             o_meta,
-            o_mout,
+            0,
             M,
             2 | (1 << 24),
+            0,
+            0,
         )
-        c_r1 = a.add_cmd(KID_PF_ROUTER, ((M + 7) // 8) * 256, 256, 6656, 20, 0x7FF, ka_r1)
+        c_r1 = a.add_cmd(KID_PF_ROUTER, ((M + 7) // 8) * 256, 256, 6656, 20, 0x3FF, ka_r1)
         ka_r2 = struct.pack(
-            "<QQQQQQQQQQQII",
+            "<QQQQQQQQQQQIIQQ",
             o_ids,
             o_w,
             o_log,
@@ -1176,8 +1213,10 @@ def run_benchmarks(build_dir: Path, bin_path: Path):
             0,
             M,
             2 | (2 << 24),
+            o_ss,
+            0,
         )
-        c_r2 = a.add_cmd(KID_PF_ROUTER, 256, 256, 6656, 20, 0x3FF, ka_r2)
+        c_r2 = a.add_cmd(KID_PF_ROUTER, 256, 256, 6656, 20, 0x13FF, ka_r2)
         ka_q = struct.pack(
             "<QQQQQQQQQQIIQ",
             o_zq8,
@@ -1213,8 +1252,8 @@ def run_benchmarks(build_dir: Path, bin_path: Path):
         )
         c_w1 = a.add_cmd(KID_PF_MOE_W1, (max_tiles * 32) * 256, 256, 8192, 20, 0xBFB, ka_w1)
         ka_w2 = struct.pack(
-            "<QQQQQQQQQQQII",
-            o_mout,
+            "<QQQQQQQQQQQIIQQ",
+            o_mpart,
             o_w2tr,
             0,
             o_w2svh,
@@ -1227,13 +1266,34 @@ def run_benchmarks(build_dir: Path, bin_path: Path):
             o_meta,
             1376256,
             1,
+            o_ss,
+            0,
         )
-        c_w2 = a.add_cmd(KID_PF_MOE_W2, (max_tiles * 6) * 256, 256, 8192, 20, 0x7FB, ka_w2)
+        c_w2 = a.add_cmd(KID_PF_MOE_W2, (max_tiles * 6) * 256, 256, 8192, 20, 0x17FB, ka_w2)
+        ka_r3 = struct.pack(
+            "<QQQQQQQQQQQIIQQ",
+            o_ids,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            o_mout,
+            M,
+            2 | (3 << 24),
+            o_mpart,
+            0,
+        )
+        c_r3 = a.add_cmd(KID_PF_ROUTER, M * 256, 256, 0, 20, 0x1401, ka_r3)
         dm = a.add_dump(o_meta, 16)
         timings, dumps = a.run(build_dir, bin_path)
         meta = np.frombuffer(dumps[dm], dtype=np.uint32)
         n_tiles, n_pairs = int(meta[0]), int(meta[1])
-        us_r = (timings[c_r1] + timings[c_r2]) / 20 / 1e3
+        us_r = (timings[c_r1] + timings[c_r2] + timings[c_r3]) / 20 / 1e3
         us_q = timings[c_q] / 20 / 1e3
         us_w1 = timings[c_w1] / 20 / 1e3
         us_w2 = timings[c_w2] / 20 / 1e3

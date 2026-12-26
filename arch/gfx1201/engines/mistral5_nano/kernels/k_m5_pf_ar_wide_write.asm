@@ -61,15 +61,18 @@ times (256 - 64) db 0
 %endmacro
 
 ; Quantize 128-float Wave32 block v[%1..%1+3] -> packed i8x4 in v%2 + scale in v%3
-; Uses v36..v39, v40=(lane^16)*4, s68=0x7FFFFFFF, s69=1e-12f, s70=127.0f, s71=1/127.0f, s72=0x0400, s73=0x05040100
+; Uses v36..v39, v40=(lane^16)*4, s68=0x7FFFFFFF, s69=1e-12f, s70=127.0f, s71=1/127.0f,
+; s72=0x0400, s73=0x05040100, s74=0x7F800000, s75=wave_nan_mask
 %macro QUANT_I8_128 3
     R4_V_AND_B32_E32            36, 68, ((%1) + 0)
     R4_V_AND_B32_E32            37, 68, ((%1) + 1)
     R4_V_AND_B32_E32            38, 68, ((%1) + 2)
     R4_V_AND_B32_E32            39, 68, ((%1) + 3)
-    R4_V_MAX_NUM_F32_E32        36, R_VSRC(36), 37
-    R4_V_MAX_NUM_F32_E32        38, R_VSRC(38), 39
-    R4_V_MAX_NUM_F32_E32        36, R_VSRC(36), 38
+    PF_V_MAX_U32_E32            36, R_VSRC(36), 37
+    PF_V_MAX_U32_E32            38, R_VSRC(38), 39
+    PF_V_MAX_U32_E32            36, R_VSRC(36), 38
+    R4_V_CMP_LT_U32_E32         74, 36              ; vcc_lo != 0 iff any lane has NaN
+    R4_S_MOV_B32                75, S_VCC_LO
     R4_V_MAX_NUM_F32_DPP        36, 36, 36, 0x00B1
     R4_V_MAX_NUM_F32_DPP        36, 36, 36, 0x004E
     R4_V_MAX_NUM_F32_DPP        36, 36, 36, 0x0164
@@ -79,6 +82,10 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32        36, R_VSRC(36), 37
     R4_V_MAX_NUM_F32_E32        36, 69, 36          ; amax = max(amax, 1e-12f)
     R4_V_MUL_F32_E32            %3, 71, 36          ; sc = amax / 127.0f
+    R4_S_CMP_EQ_U32             75, R_IMM(0)
+    R4_S_CBRANCH_SCC1           %%q_no_nan
+    R4_V_MOV_B32_LIT            %3, 0x7FC00000      ; propagate qNaN in block scale
+%%q_no_nan:
     R4_V_RCP_F32_E32            37, R_VSRC(36)
     R4_V_MUL_F32_E32            37, 70, 37          ; inv_sc = 127.0f / amax
     R4_V_MUL_F32_E32            36, R_VSRC(37), ((%1) + 0)
@@ -99,6 +106,7 @@ times (256 - 64) db 0
 %endmacro
 
 ; Dequantize & sum (v_qloc, v_scloc) + (v_qpeer, v_scpeer) -> v[%1..%1+3] (uses v36, v37)
+; Uses two separate muls + commutative v_add_f32 so both TP=2 ranks get bit-identical sums.
 %macro DEQUANT_SUM_I8_4 5
 %assign _b 0
 %rep 4
@@ -106,8 +114,9 @@ times (256 - 64) db 0
     R4_V_BFE_I32                37, R_VSRC(%4), R_IMM(_b * 8), R_IMM(8)
     R4_V_CVT_F32_I32_E32        36, R_VSRC(36)
     R4_V_CVT_F32_I32_E32        37, R_VSRC(37)
-    R4_V_MUL_F32_E32            ((%1) + _b), R_VSRC(36), %3
-    R4_V_FMAC_F32_E32           ((%1) + _b), R_VSRC(37), %5
+    R4_V_MUL_F32_E32            36, R_VSRC(36), %3
+    R4_V_MUL_F32_E32            37, R_VSRC(37), %5
+    R4_V_ADD_F32_E32            ((%1) + _b), R_VSRC(36), 37
 %assign _b (_b + 1)
 %endrep
 %endmacro
@@ -122,7 +131,11 @@ times (256 - 64) db 0
     R4_S_MOV_B32                29, 17              ; s29 = flags
     R4_S_MOV_B32                30, 18              ; s[30:31] = write_logit
     R4_S_MOV_B32                31, 19
-    R4_S_ADD_CO_U32             3, 15, R_IMM(1)     ; s3 = tag = call + 1 (>= 1)
+    R4_S_ADD_CO_U32             3, 15, R_IMM(1)     ; s3 = tag = call + 1
+    R4_S_CMP_EQ_U32             3, R_IMM(0)
+    R4_S_CBRANCH_SCC0           .tag_ok
+    R4_S_MOV_B32                3, R_IMM(1)         ; avoid tag == 0 wrap
+.tag_ok:
 
     ; Contiguous row slice: r_start (s35) = (wg_id * M) >> 6, r_end (s43) = ((wg_id + 1) * M) >> 6
     R4_S_MUL_I32                24, 2, 34
@@ -142,6 +155,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT            71, 0x3C010204      ; 1/127.0f
     R4_S_MOV_B32_LIT            72, 0x00000400
     R4_S_MOV_B32_LIT            73, 0x05040100
+    R4_S_MOV_B32_LIT            74, 0x7F800000
 
     R4_S_CMP_EQ_U32             16, R_IMM(0)
     R4_S_CBRANCH_SCC0           .to_ok

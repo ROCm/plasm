@@ -212,6 +212,7 @@ class TekkenTokenizer:
             self.ranks[tok_bytes] = rank
 
         self.vocab_size: int = self.default_vocab_size or (self.num_special_tokens + len(self.tokens))
+        self.n_vocab: int = self.vocab_size
 
         # Prebuilt decode tables (compatible with plasm_openai.py Vocab/MuseTokenizer interface).
         total_slots = max(self.vocab_size, self.num_special_tokens + len(self.tokens))
@@ -220,9 +221,9 @@ class TekkenTokenizer:
         for st in self.specials:
             if 0 <= st.id < total_slots:
                 self.raw_piece[st.id] = st.content.encode("utf-8")
-                # Match tekken.zig:decode(..., skip_specials=true): all IDs < num_special_tokens
-                # (including [THINK]=34 / [/THINK]=35 which tekken.json marks is_control=False)
-                # are omitted from `piece` and emitted only in `raw_piece`.
+                # All IDs < num_special_tokens (including [THINK]=34 and [/THINK]=35, which
+                # tekken.json marks is_control=False) are omitted from `piece` and emitted
+                # only in `raw_piece` so skip_special=True strips control delimiters.
                 if st.id >= self.num_special_tokens and not st.is_control:
                     self.piece[st.id] = self.raw_piece[st.id]
         for rank, tok_bytes in enumerate(self.tokens):
@@ -359,7 +360,7 @@ class TekkenTokenizer:
 
 
 def _sanitize_json_obj(val, strip_strict: bool = False):
-    """Sanitizes JSON values matching tool_chat.zig (patch 0010): NaN/Inf -> None, strips function.strict."""
+    """Sanitizes JSON values: converts NaN/Inf to None and optionally strips function.strict."""
     if val is None or isinstance(val, (bool, int, str)):
         return val
     if isinstance(val, float):
@@ -386,7 +387,9 @@ def serialize_tools_json(tools) -> str | None:
 
 
 def append_pixtral_image_tokens(out: list[int], merged_rows: int, merged_cols: int) -> None:
-    """Appends Pixtral image span tokens matching chat.zig: ([IMG]*cols + [IMG_BREAK])*(rows-1) + ... + [IMG_END]."""
+    """Appends Pixtral image span tokens: ([IMG]*cols + [IMG_BREAK])*(rows-1) + ... + [IMG_END]."""
+    if isinstance(merged_rows, bool) or isinstance(merged_cols, bool):
+        raise TypeError("merged_rows and merged_cols must be integers")
     if merged_rows <= 0 or merged_cols <= 0:
         raise ValueError("merged_rows and merged_cols must be positive")
     for r in range(merged_rows):
@@ -427,7 +430,14 @@ def _append_content_ids(tok: TekkenTokenizer, out: list[int], content, bad_req_c
                     if txt:
                         out.extend(tok.encode(str(txt), parse_special=False))
                 elif ptype == "image_grid":
-                    append_pixtral_image_tokens(out, int(part["merged_rows"]), int(part["merged_cols"]))
+                    raw_rows = part.get("merged_rows")
+                    raw_cols = part.get("merged_cols")
+                    if raw_rows is None or raw_cols is None or isinstance(raw_rows, bool) or isinstance(raw_cols, bool):
+                        raise bad_req_cls("image_grid requires integer merged_rows and merged_cols")
+                    try:
+                        append_pixtral_image_tokens(out, int(raw_rows), int(raw_cols))
+                    except (TypeError, ValueError) as exc:
+                        raise bad_req_cls(f"invalid image_grid dimensions: {exc}") from exc
                 else:
                     raise bad_req_cls(f"unsupported content part type {ptype!r}")
         return
@@ -440,7 +450,7 @@ def render_mistral5_chat_ids(
     tools: list[dict] | None = None,
     bad_req_cls=ValueError,
 ) -> list[int]:
-    """Encodes OpenAI chat messages + optional `tools` into exact Tekken v15 token IDs (matching chat.zig)."""
+    """Encodes OpenAI chat messages and optional `tools` into Tekken v15 token IDs."""
     if not isinstance(messages, list) or not messages:
         raise bad_req_cls("messages must be a non-empty list")
 
@@ -511,82 +521,8 @@ def render_mistral5_chat_ids(
     return ids
 
 
-def _content_str(content, bad_req_cls=ValueError) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text"):
-                parts.append(str(part.get("text") or ""))
-            else:
-                raise bad_req_cls(f"unsupported content part {part!r}")
-        return "".join(parts)
-    return json.dumps(_sanitize_json_obj(content), separators=(",", ":"), ensure_ascii=False)
-
-
-def render_mistral5_chat(messages: list[dict], tools: list[dict] | None = None, bad_req_cls=ValueError) -> str:
-    """Renders OpenAI chat messages + optional tools into a Tekken v15 prompt string."""
-    if not isinstance(messages, list) or not messages:
-        raise bad_req_cls("messages must be a non-empty list")
-    tools_json = serialize_tools_json(tools) if tools else None
-    first_user_idx: int | None = None
-    for idx, m in enumerate(messages):
-        if not isinstance(m, dict):
-            raise bad_req_cls("each message must be an object")
-        if m.get("role") == "user" and first_user_idx is None:
-            first_user_idx = idx
-
-    out = ["<s>"]
-    tools_emitted = False
-
-    def emit_tools() -> None:
-        nonlocal tools_emitted
-        if tools_json:
-            out.append(f"[AVAILABLE_TOOLS]{tools_json}[/AVAILABLE_TOOLS]")
-            tools_emitted = True
-
-    for idx, m in enumerate(messages):
-        role = m.get("role")
-        body = _content_str(m.get("content"), bad_req_cls=bad_req_cls)
-        if role in ("system", "developer"):
-            out.append(f"[SYSTEM_PROMPT]{body}[/SYSTEM_PROMPT]")
-        elif role == "user":
-            if tools_json and not tools_emitted and first_user_idx == idx:
-                emit_tools()
-            out.append(f"[INST]{body}[/INST]")
-        elif role == "assistant":
-            reasoning = m.get("reasoning_content")
-            if reasoning is None:
-                reasoning = m.get("reasoning")
-            if isinstance(reasoning, str) and reasoning:
-                out.append(f"[THINK]{reasoning}[/THINK]")
-            out.append(body)
-            for tc in m.get("tool_calls") or []:
-                if not isinstance(tc, dict):
-                    continue
-                name, args = _extract_tool_call(tc)
-                out.append(f"[TOOL_CALLS]{name}[ARGS]{args or '{}'}")
-            out.append("</s>")
-        elif role == "tool":
-            out.append(f"[TOOL_RESULTS]{body}[/TOOL_RESULTS]")
-        else:
-            if tools_json and not tools_emitted and first_user_idx is None:
-                emit_tools()
-            out.append(f"[INST]{body}[/INST]")
-
-    if tools_json and not tools_emitted:
-        emit_tools()
-
-    return "".join(out)
-
-
 class Mistral5StreamParser:
-    """Stateful Tekken v15 chat/reasoning/tool-call parser matching patches 0009-0010 (`tool_chat.zig`).
+    """Stateful Tekken v15 chat, reasoning, and tool-call output parser.
 
     Supports both:
       - `feed_events(tid)` / `finish_events()` -> list of OpenAI delta dicts
@@ -869,7 +805,7 @@ def _run_self_tests() -> None:
     assert split_tekken("don't   go") == [b"don", b"'t", b"  ", b" go"], split_tekken("don't   go")
     assert split_tekken("café naïve") == ["café".encode(), " naïve".encode()]
 
-    # 2. Tekken v15 tokenizer BPE + special tokens + round-trip (matching tekken.zig unit test).
+    # 2. Tekken v15 tokenizer BPE + special tokens + round-trip.
     vocab_entries = [{"rank": b, "token_bytes": base64.b64encode(bytes([b])).decode("ascii")} for b in range(256)]
     vocab_entries.append({"rank": 256, "token_bytes": base64.b64encode(b"hi").decode("ascii")})
     tk = TekkenTokenizer.from_dict(
@@ -907,12 +843,12 @@ def _run_self_tests() -> None:
     assert tk.decode(ids, skip_special=True) == b"hihi"
     assert tk.decode_text(ids, skip_special=False) == "<s>[INST][IMG][IMG_END]hi[/INST][THINK]hi[/THINK]</s>"
 
-    # 3. Pixtral image span layout (matching chat.zig unit test).
+    # 3. Pixtral image span layout.
     img_ids: list[int] = []
     append_pixtral_image_tokens(img_ids, merged_rows=2, merged_cols=3)
     assert img_ids == [10, 10, 10, 12, 10, 10, 10, 13], img_ids
 
-    # 4. Multi-turn chat + tools formatting (matching chat.zig unit test).
+    # 4. Multi-turn chat + tools formatting.
     tk_small = TekkenTokenizer.from_dict(
         {
             "config": {"default_num_special_tokens": 40, "default_vocab_size": 44},
@@ -938,7 +874,7 @@ def _run_self_tests() -> None:
     )
     assert chat_ids == [1, 17, 40, 18, 3, 41, 4, 9, 40, 32, 41, 2, 7, 42, 8, 3, 43, 4], chat_ids
 
-    # 5. serialize_tools_json strips function.strict and sanitizes NaN/Inf (patch 0010).
+    # 5. serialize_tools_json strips function.strict and sanitizes NaN/Inf.
     tools_spec = [
         {
             "type": "function",
@@ -960,7 +896,7 @@ def _run_self_tests() -> None:
     assert '"bad":null' in tjson
     assert "0.5" in tjson
 
-    # 6. Mistral5StreamParser: [THINK] + parallel tool calls with/without [CALL_ID] (patch 0009).
+    # 6. Mistral5StreamParser: [THINK] + parallel tool calls with/without [CALL_ID].
     tk_tc = TekkenTokenizer.from_dict(
         {
             "config": {"default_num_special_tokens": 40, "default_vocab_size": 46},
@@ -997,7 +933,7 @@ def _run_self_tests() -> None:
     assert {"reasoning_content": "hi"} in all_events
     assert {"content": "ok"} in all_events
 
-    # 7. Patch 0010 edge case: streaming empty [ARGS] emits "{}" and stray [/THINK] is ignored.
+    # 7. Edge case: streaming empty [ARGS] emits "{}" and stray [/THINK] is ignored.
     tk_edge = TekkenTokenizer.from_dict(
         {
             "config": {"default_num_special_tokens": 40, "default_vocab_size": 42},

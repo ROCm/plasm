@@ -41,9 +41,13 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   2, 1, 6, 0                 ; v2 = x[lane]
     R4_S_WAIT_LOADCNT    0
 
-    ; Wave32 amax(|x|) -> v3
+    ; Wave32 amax(|x|) -> v3; track NaN across wave in s17 so NaN is never swallowed
     R4_S_MOV_B32_LIT     11, 0x7FFFFFFF
+    R4_S_MOV_B32_LIT     16, 0x7F800000
+    R4_S_MOV_B32_LIT     18, 0x7FC00000
     R4_V_AND_B32_E32     3, 11, 2
+    R4_V_CMP_LT_U32_E32  16, 3                      ; vcc_lo != 0 iff any lane is NaN
+    R4_S_MOV_B32         17, S_VCC_LO
     R4_V_MAX_NUM_F32_DPP 3, 3, 3, 0x00B1
     R4_V_MAX_NUM_F32_DPP 3, 3, 3, 0x004E
     R4_V_MAX_NUM_F32_DPP 3, 3, 3, 0x0164
@@ -54,22 +58,31 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 3, R_VSRC(3), 5            ; v3 = amax (uniform)
 
-    ; dx = amax * (1/127.0f) -> v5, inv = (amax > 0) ? (127.0f / amax) : 0 -> v6
+    ; dx = amax * (1/127.0f) -> v5 (or qNaN if any input lane was NaN)
+    ; inv = (amax > 0) ? (127.0f / amax) : 0 -> v6
     R4_S_MOV_B32_LIT     12, 0x3C010204             ; 1.0f / 127.0f
     R4_S_MOV_B32_LIT     13, 0x42FE0000             ; 127.0f
     R4_V_MUL_F32_E32     5, 12, 3                   ; dx
+    R4_S_CMP_EQ_U32      17, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .dx_no_nan
+    R4_V_MOV_B32_E32     5, 18                      ; propagate qNaN in block scale dx
+.dx_no_nan:
     R4_V_RCP_F32_E32     6, R_VSRC(3)
     R4_V_MUL_F32_E32     6, 13, 6                   ; 127.0f / amax
     R4_V_CMP_LT_F32_E32  R_IMM(0), 3
     R4_V_MOV_B32_E32     7, R_IMM(0)
     R4_V_CNDMASK_B32_E32 6, R_VSRC(7), 6
 
-    ; qi = clamp(rint(x * inv), -127, 127)
+    ; qi = clamp(rint(x * inv), -127, 127); preserve NaN instead of turning into -127
     R4_V_MUL_F32_E32     7, R_VSRC(2), 6
     R4_V_RNDNE_F32_E32   7, R_VSRC(7)
+    R4_V_AND_B32_E32     8, 11, 7
     R4_S_MOV_B32_LIT     14, 0xC2FE0000             ; -127.0f
     R4_V_MAX_NUM_F32_E32 7, 14, 7
     R4_V_MIN_NUM_F32_E32 7, 13, 7
+    R4_V_CMP_LT_U32_E32  16, 8                      ; is NaN?
+    R4_V_MOV_B32_E32     9, 18                      ; qNaN
+    R4_V_CNDMASK_B32_E32 7, R_VSRC(7), 9
 
     ; sum_q = wave32_sum_f32(qi) -> sx = dx * sum_q in v6
     R4_V_MOV_B32_E32     8, R_VSRC(7)

@@ -508,7 +508,7 @@ mmap_ro:
     jmp m5_fatal
 
 ; ----------------------------------------------------------------------------
-; parse_uint(rsi=ptr, rcx=end) -> rax=val, rsi=after digits, cf=1 if no digit
+; parse_uint(rsi=ptr, rcx=end) -> rax=val, rsi=after digits, edx=n_digits (0 if none)
 ; ----------------------------------------------------------------------------
 parse_uint:
     xor eax,eax
@@ -526,12 +526,6 @@ parse_uint:
     inc edx
     jmp .lp
 .done:
-    test edx,edx
-    jz .none
-    clc
-    ret
-.none:
-    stc
     ret
 
 ; ----------------------------------------------------------------------------
@@ -577,7 +571,8 @@ register_tensor:
     lea rsi,[r12+7]
     lea rcx,[r12+r13]
     call parse_uint
-    jc .ret
+    test edx,edx
+    jz .ret
     cmp rax,72
     jae .ret
     cmp rsi,rcx
@@ -621,7 +616,8 @@ register_tensor:
     ; Expert tensor: experts.<eid>.w<1|2>.<trellis|suh|svh|mul1>
     add rsi,8
     call parse_uint
-    jc .ret
+    test edx,edx
+    jz .ret
     cmp rax,M5_N_EXPERTS
     jae .ret
     mov r9,rax              ; r9 = expert_id (0..511)
@@ -763,9 +759,17 @@ parse_safetensors_shard:
     push r13
     push r14
     push r15
+    sub rsp,8               ; [rsp] = data_bytes; keeps 16B stack alignment
 
+    cmp rsi,8
+    jb .bad_st
     mov r12,rdi             ; base
     mov r13,[r12]           ; hdr_len
+    lea rax,[rsi-8]
+    cmp r13,rax
+    ja .bad_st
+    sub rax,r13
+    mov [rsp],rax           ; data_bytes = file_size - 8 - hdr_len
     lea r14,[r12+8]         ; cursor (start of JSON)
     lea r15,[r14+r13]       ; hdr_end == data_base
 
@@ -869,7 +873,10 @@ parse_safetensors_shard:
     cmp al,'"'
     jne .tobj_adv
     inc r14
-    ; Check "dtype" or "data_offsets"
+    ; Check "dtype" or "data_offsets" (ensure 4 readable bytes remain)
+    lea rax,[r14+4]
+    cmp rax,r15
+    ja .done
     cmp dword [r14],'dtyp'
     je .is_dtype
     cmp dword [r14],'data'
@@ -889,6 +896,9 @@ parse_safetensors_shard:
 
 .is_dtype:
     ; Advance to value opening '"'
+    lea rax,[r14+6]
+    cmp rax,r15
+    ja .done
     add r14,6               ; past dtype"
 .dt_q:
     cmp r14,r15
@@ -897,7 +907,10 @@ parse_safetensors_shard:
     inc r14
     cmp al,'"'
     jne .dt_q
-    ; Match dtype string
+    ; Match dtype string (ensure 2 readable bytes remain)
+    lea rax,[r14+2]
+    cmp rax,r15
+    ja .done
     mov ax,[r14]
     cmp ax,'BF'
     je .dt_bf16
@@ -939,6 +952,9 @@ parse_safetensors_shard:
     jmp .tobj_lp
 
 .is_offs:
+    lea rax,[r14+13]
+    cmp rax,r15
+    ja .done
     add r14,13              ; past data_offsets"
 .of_br:
     cmp r14,r15
@@ -961,6 +977,8 @@ parse_safetensors_shard:
     push r8
     call parse_uint
     pop r8
+    test edx,edx
+    jz .bad_st
     mov r9,rax
     ; Skip comma/space
 .of_cm:
@@ -980,22 +998,37 @@ parse_safetensors_shard:
     call parse_uint
     pop r9
     pop r8
+    test edx,edx
+    jz .bad_st
     mov r10,rax
     mov r14,rsi
     jmp .tobj_lp
 
 .tobj_done:
     inc r14                 ; past '}'
+    ; Validate 0 <= off_start <= off_end <= data_bytes and len <= 0xFFFFFFFF
+    cmp r9,r10
+    ja .bad_st
+    cmp r10,[rsp]
+    ja .bad_st
+    mov rcx,r10
+    sub rcx,r9
+    mov rax,0xFFFFFFFF
+    cmp rcx,rax
+    ja .bad_st
     ; Call register_tensor(rbx, ebp, r15+r9, r10-r9, r8d)
     mov rdi,rbx
     mov esi,ebp
     lea rdx,[r15+r9]
-    mov rcx,r10
-    sub rcx,r9
     call register_tensor
     jmp .entry_lp
 
+.bad_st:
+    mov edi,0xBAD0000A
+    jmp m5_fatal
+
 .done:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -1066,6 +1099,7 @@ fast_copy_nt:
     test rax, rax
     jle .do_memcpy
     add r12, rax
+    add r13, rax
     add r10, rax
     sub r14, rax
     jmp .pr_lp
@@ -2182,13 +2216,16 @@ m5_load_model:
 .sh_lp:
     cmp ebx,6
     jae .sh_done
-    ; Build path_buf = model_dir + shard_names[ebx]
+    ; Build path_buf = model_dir + shard_names[ebx] (bounds-checked to 1024B)
     lea rdi,[path_buf]
+    lea r9,[path_buf+1023]
     mov rsi,r12
 .cp1:
     mov al,[rsi]
     test al,al
     jz .cp2_init
+    cmp rdi,r9
+    jae .serr
     mov [rdi],al
     inc rsi
     inc rdi
@@ -2198,11 +2235,16 @@ m5_load_model:
     mov rsi,[r8+rbx*8]
 .cp2:
     mov al,[rsi]
+    test al,al
+    jz .cp2_nul
+    cmp rdi,r9
+    jae .serr
     mov [rdi],al
     inc rsi
     inc rdi
-    test al,al
-    jnz .cp2
+    jmp .cp2
+.cp2_nul:
+    mov byte [rdi],0
 
     lea rdi,[path_buf]
     mov esi,ebx
@@ -2218,6 +2260,104 @@ m5_load_model:
     jmp .sh_lp
 
 .sh_done:
+    ; Validate all required global, layer, and expert tensors before GPU upload
+%macro REQ_PTR 1
+    cmp qword [%1],0
+    je .missing_tensor
+%endmacro
+    REQ_PTR h_tok_i8 + HRec.ptr
+    REQ_PTR h_tok_sc + HRec.ptr
+    REQ_PTR h_wread + HRec.ptr
+    REQ_PTR h_norm + HRec.ptr
+    REQ_PTR h_out_i8 + HRec.ptr
+    REQ_PTR h_out_sc + HRec.ptr
+    REQ_PTR h_mtp_ne + HRec.ptr
+    REQ_PTR h_mtp_nh + HRec.ptr
+    REQ_PTR h_mtp_n + HRec.ptr
+    REQ_PTR h_mtp_lin + HExl3.tr + HRec.ptr
+    REQ_PTR h_mtp_lin + HExl3.suh + HRec.ptr
+    REQ_PTR h_mtp_lin + HExl3.svh + HRec.ptr
+
+    xor r14d,r14d
+.val_lay:
+    cmp r14d,M5_N_TOTAL_LAYERS
+    jae .val_exp
+    imul r15,r14,HLayer_size
+    lea rax,[h_layers]
+    add r15,rax
+    lea r8,[g_m5_layer_flags]
+    movzx ebp,byte [r8+r14]
+
+    test ebp,(M5_HAS_GDP | M5_HAS_DSA)
+    jz .val_ffn_chk
+    REQ_PTR r15 + HLayer.attn_norm + HRec.ptr
+    REQ_PTR r15 + HLayer.wq + HExl3.tr + HRec.ptr
+    REQ_PTR r15 + HLayer.wk + HExl3.tr + HRec.ptr
+    REQ_PTR r15 + HLayer.wv + HExl3.tr + HRec.ptr
+    REQ_PTR r15 + HLayer.wo + HExl3.tr + HRec.ptr
+    test ebp,M5_IS_MTP
+    jnz .val_gdp
+    REQ_PTR r15 + HLayer.attn_read + HRec.ptr
+    REQ_PTR r15 + HLayer.attn_write + HRec.ptr
+    REQ_PTR r15 + HLayer.attn_ret + HRec.ptr
+.val_gdp:
+    test ebp,M5_HAS_GDP
+    jz .val_dsa
+    REQ_PTR r15 + HLayer.wo_gate + HExl3.tr + HRec.ptr
+    REQ_PTR r15 + HLayer.w_decay + HRec.ptr
+    REQ_PTR r15 + HLayer.w_beta + HRec.ptr
+    REQ_PTR r15 + HLayer.q_conv1d + HRec.ptr
+    REQ_PTR r15 + HLayer.k_conv1d + HRec.ptr
+    REQ_PTR r15 + HLayer.v_conv1d + HRec.ptr
+    REQ_PTR r15 + HLayer.decay_a_log + HRec.ptr
+    REQ_PTR r15 + HLayer.decay_dt_bias + HRec.ptr
+    REQ_PTR r15 + HLayer.o_norm + HRec.ptr
+.val_dsa:
+    test ebp,M5_HAS_DSA
+    jz .val_ffn_chk
+    REQ_PTR r15 + HLayer.idx_q_norm_w + HRec.ptr
+    REQ_PTR r15 + HLayer.idx_q_norm_b + HRec.ptr
+    REQ_PTR r15 + HLayer.idx_wq_b + HRec.ptr
+    REQ_PTR r15 + HLayer.idx_wk + HRec.ptr
+    REQ_PTR r15 + HLayer.idx_k_norm_w + HRec.ptr
+    REQ_PTR r15 + HLayer.idx_k_norm_b + HRec.ptr
+    REQ_PTR r15 + HLayer.idx_weights_proj + HRec.ptr
+.val_ffn_chk:
+    test ebp,(M5_HAS_DENSE | M5_HAS_MOE)
+    jz .val_next
+    REQ_PTR r15 + HLayer.ffn_norm + HRec.ptr
+    REQ_PTR r15 + HLayer.ffn_w1 + HExl3.tr + HRec.ptr
+    REQ_PTR r15 + HLayer.ffn_w2 + HExl3.tr + HRec.ptr
+    test ebp,M5_IS_MTP
+    jnz .val_moe
+    REQ_PTR r15 + HLayer.ffn_read + HRec.ptr
+    REQ_PTR r15 + HLayer.ffn_write + HRec.ptr
+    REQ_PTR r15 + HLayer.ffn_ret + HRec.ptr
+.val_moe:
+    test ebp,M5_HAS_MOE
+    jz .val_next
+    REQ_PTR r15 + HLayer.sc_pre_norm + HRec.ptr
+    REQ_PTR r15 + HLayer.gate_w + HRec.ptr
+    REQ_PTR r15 + HLayer.down_proj + HRec.ptr
+    REQ_PTR r15 + HLayer.latent_norm + HRec.ptr
+    REQ_PTR r15 + HLayer.up_proj + HRec.ptr
+    test ebp,M5_IS_MTP
+    jnz .val_next
+    REQ_PTR r15 + HLayer.sc_read + HRec.ptr
+.val_next:
+    inc r14d
+    jmp .val_lay
+
+.val_exp:
+    lea rax,[h_exp_ptrs]
+    mov ecx,(M5_N_MOE_TOTAL * M5_N_EXPERTS * 6)
+.val_exp_lp:
+    cmp qword [rax],0
+    je .missing_tensor
+    add rax,8
+    dec ecx
+    jnz .val_exp_lp
+
     ; Save host pointers for tok_embeddings (kept in host RAM)
     mov rax,[h_tok_i8+HRec.ptr]
     mov [g_m5_tok_i8_host],rax
@@ -2416,6 +2556,15 @@ m5_load_model:
 .all_done:
     call upload_all_moe_parallel
     call pool_stop
+    ; Release host staging buffer (only used during weight slicing/upload)
+    mov rdi,[stage_buf]
+    test rdi,rdi
+    jz .no_stage_unmap
+    mov rsi,M5_STAGE_BYTES
+    mov eax,SYS_munmap
+    syscall
+    mov qword [stage_buf],0
+.no_stage_unmap:
     ; Close the 6 shard fds cleanly (mmap stays alive for tok_embeddings)
     xor ebx,ebx
 .cl_sh:
@@ -2481,6 +2630,9 @@ m5_load_model:
     pop rbp
     pop rbx
     ret
+.missing_tensor:
+    mov edi,0xBAD0000B
+    jmp m5_fatal
 .serr:
     mov edi,0xBAD00006
     jmp m5_fatal

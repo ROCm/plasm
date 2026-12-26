@@ -17,7 +17,7 @@
 ;              BM=32 tile descriptors (tile_exp, tile_off, tile_cnt, meta[0..1])
 ;   - Phase 3: Parallel scatter of (tok, w) into CSR arrays sorted_tok, sorted_w
 ;
-; Kernarg (96B):
+; Kernarg (112B):
 ;   +0x00: u64 topk_ids       (u32[M, 10], global expert IDs 0..511)
 ;   +0x08: u64 topk_w         (f32[M, 10])
 ;   +0x10: u64 logits         (f32[M, 512])
@@ -28,13 +28,17 @@
 ;   +0x38: u64 tile_off       (u32[max_tiles])
 ;   +0x40: u64 tile_cnt       (u32[max_tiles])
 ;   +0x48: u64 meta           (u32[4]: [0]=n_tiles, [1]=total_local_pairs)
-;   +0x50: u64 moe_out_zero   (f32[M, 768] to zero, or 0 to skip)
+;   +0x50: u64 moe_out        (mode 0/1: f32[M, 768] to zero or 0; mode 3: f32[M, 768] output)
 ;   +0x58: u32 M              (tokens >= 1)
 ;   +0x5C: u32 tp_rank        (bits[1:0]=tp in {1,2}, bits[17:16]=rank, bits[25:24]=mode:
-;                              0=all-in-one 1 WG; 1=parallel multi-WG Top-10+zero (grid=((M+7)/8)*256);
-;                              2=1-WG histogram+scan+tiles+scatter reading topk_ids/topk_w)
+;                              0=all-in-one 1 WG; 1=parallel multi-WG Top-10 (grid=((M+7)/8)*256);
+;                              2=1-WG histogram+scan+tiles+deterministic scatter;
+;                              3=deterministic slot 0..9 reduce moe_partial[M,10,768]->moe_out[M,768],
+;                                grid=M*256, lds=0)
+;   +0x60: u64 sorted_slot_or_partial (mode 0/2: u32[M*10] sorted_slot or 0; mode 3: f32[M,10,768] partial)
+;   +0x68: u64 reserved
 ;
-; Launch: block_x = 256, grid_x = 256, lds_bytes = 6656
+; Launch: block_x = 256, grid_x = 256 (or ((M+7)/8)*256 mode 1, M*256 mode 3), lds_bytes = 6656 (0 mode 3)
 ;   LDS+0x0000..0x07FF: exp_counts[512]   (2048B)
 ;   LDS+0x0800..0x0FFF: exp_cursors[512]  (2048B)
 ;   LDS+0x1000..0x17FF: tile_offsets[512] (2048B)
@@ -46,7 +50,7 @@ bits 64
 %include "exl3_isa.inc"
 %include "pf_isa.inc"
 
-RDNA4_KERNEL_DESC 256, 96, 6656, 64, 0, 0x80
+RDNA4_KERNEL_DESC 256, 112, 6656, 64, 0, 0x80
 times (256 - 64) db 0
 
 ; ============================================================================
@@ -72,6 +76,10 @@ times (256 - 64) db 0
     R4_V_READFIRSTLANE_B32 2, 10                    ; s2 = wave (0..7)
     R4_V_AND_B32_E32     15, R_IMM(31), 0           ; v15 = lane (0..31)
     R4_V_LSHLREV_B32_E32 1,  R_IMM(2), 15           ; v1  = lane * 4
+
+    ; Mode 3: deterministic slot 0..9 partial reduction -> moe_out[M, 768]
+    R4_S_CMP_EQ_U32      39, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .mode3_reduce
 
     ; Mode 2: skip Top-10, build LDS histogram from topk_ids -> Phase 2/2B/3
     R4_S_CMP_EQ_U32      39, R_IMM(2)
@@ -462,17 +470,21 @@ times (256 - 64) db 0
     R4_S_BARRIER                                    ; wait for all waves to finish reading LDS+0x0800 before Phase 3 mutates cursors
 
 ; ============================================================================
-; Phase 3: Parallel Scatter (tok, w) -> sorted_tok[p], sorted_w[p] via LDS Cursors
+; Phase 3: Deterministic Wave-Ordered Scatter -> sorted_tok, sorted_w, sorted_slot
 ; ============================================================================
+    R4_S_LOAD_B64        40, 0, 96                  ; s[40:41] = sorted_slot (optional u32[M*10])
+    R4_S_WAIT_KMCNT      0
+    R4_S_OR_B32          42, 40, 41                 ; s42 != 0 iff sorted_slot non-null
+
     R4_S_MOV_B32         14, R_IMM(0)               ; base_t = 0, 256, ...
 .scat_outer:
     R4_V_ADD_NC_U32_E32  2,  14, 0                  ; v2 = t = base_t + tid
     R4_V_CMP_GT_U32_E32  34, 2                      ; M > t
     R4_S_AND_SAVEEXEC_B32 13, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .scat_next
+    R4_S_CBRANCH_EXECZ   .scat_wave_init
 
     R4_V_MUL_LO_U32      3,  R_VSRC(2), R_IMM(40)   ; t * 40
-    ; Burst-load ALL 10 (e, w) pairs in ONE shot (1 wait instead of 10)
+    ; Burst-load ALL 10 (e, w) pairs in parallel across all 8 waves
 %assign _sl 0
 %rep 10
     R4_GLOBAL_LOAD_B32   (16 + _sl), 3, 4, (_sl * 4)
@@ -480,6 +492,14 @@ times (256 - 64) db 0
 %assign _sl (_sl + 1)
 %endrep
     R4_S_WAIT_LOADCNT    0
+
+.scat_wave_init:
+    ; Serialize cursor bump across waves 0..7 so CSR ordering is deterministic
+    R4_S_MOV_B32         17, R_IMM(0)               ; s17 = active_wave = 0..7
+.scat_w_lp:
+    R4_S_CMP_EQ_U32      2,  17
+    R4_S_CBRANCH_SCC0    .scat_w_bar
+    R4_S_CBRANCH_EXECZ   .scat_w_bar
 
 %macro SCAT_ONE_SLOT 1
     ; Filter local expert for slot %1: e in v(16+%1), w in v(32+%1)
@@ -497,6 +517,10 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 8,  R_IMM(2), 8
     R4_GLOBAL_STORE_B32  8,  2, 20, 0
     R4_GLOBAL_STORE_B32  8,  (32 + (%1)), 22, 0
+    R4_S_CMP_EQ_U32      42, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .scat_end_%[%1]
+    R4_V_MOV_B32_E32     9,  R_IMM(%1)
+    R4_GLOBAL_STORE_B32  8,  9, 40, 0
 .scat_end_%[%1]:
     R4_S_MOV_B32         S_EXEC_LO, 16
     R4_S_BRANCH          .scat_nxt_%[%1]
@@ -508,6 +532,10 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 8,  R_IMM(2), 8
     R4_GLOBAL_STORE_B32  8,  2, 20, 0
     R4_GLOBAL_STORE_B32  8,  (32 + (%1)), 22, 0
+    R4_S_CMP_EQ_U32      42, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .scat_nxt_%[%1]
+    R4_V_MOV_B32_E32     9,  R_IMM(%1)
+    R4_GLOBAL_STORE_B32  8,  9, 40, 0
 .scat_nxt_%[%1]:
 %endmacro
 
@@ -517,12 +545,77 @@ times (256 - 64) db 0
 %assign _sl (_sl + 1)
 %endrep
 
+.scat_w_bar:
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+    R4_S_ADD_CO_U32      17, 17, R_IMM(1)
+    R4_S_CMP_LT_U32      17, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .scat_w_lp
+
 .scat_next:
     R4_S_MOV_B32         S_EXEC_LO, 13
     R4_S_MOV_B32_LIT     16, 256
     R4_S_ADD_CO_U32      14, 14, 16
     R4_S_CMP_LT_U32      14, 34
     R4_S_CBRANCH_SCC1    .scat_outer
+    R4_S_BRANCH          .done_exit
+
+; ============================================================================
+; MODE 3: Deterministic Fixed-Order Slot Reduction (slot = 0..9)
+;   grid_x = M * 256, block_x = 256, lds = 0; waves 0..5 = 192 lanes x 4 f32 = 768 f32
+; ============================================================================
+.mode3_reduce:
+    R4_S_MOV_B32         3, S_TTMP9                 ; s3 = tok (0..M-1)
+    R4_S_CMP_LT_U32      3, 34
+    R4_S_CBRANCH_SCC0    .done_exit
+    R4_S_CMP_LT_U32      2, R_IMM(6)                ; waves 0..5 cover 768 floats (192 * B128)
+    R4_S_CBRANCH_SCC0    .done_exit
+
+    R4_S_LOAD_B64        20, 0, 96                  ; s[20:21] = moe_partial (f32[M, 10, 768])
+    R4_S_WAIT_KMCNT      0
+
+    ; Load topk_ids[tok, 0..9] into s40..s49 (scalar broadcast)
+    R4_S_MUL_I32         12, 3, R_IMM(40)
+    PF_S_ADD64_U32       4, 12
+    R4_S_LOAD_B256       40, 4, 0                   ; s40..s47 = slots 0..7
+    R4_S_LOAD_B64        48, 4, 32                  ; s48..s49 = slots 8..9
+
+    ; partial += tok * 30720 (10 * 3072), moe_out += tok * 3072
+    R4_S_MOV_B32_LIT     22, 3072
+    R4_S_MUL_I32         12, 3, 22                  ; tok * 3072
+    PF_S_ADD64_U32       32, 12                     ; moe_out[tok, 0]
+    R4_S_MUL_I32         12, 12, R_IMM(10)          ; tok * 30720 (<= 31,457,280)
+    PF_S_ADD64_U32       20, 12                     ; partial[tok, 0, 0]
+
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = tid * 16 (0..3056)
+    R4_V_MOV_B32_E32     16, R_IMM(0)
+    R4_V_MOV_B32_E32     17, R_IMM(0)
+    R4_V_MOV_B32_E32     18, R_IMM(0)
+    R4_V_MOV_B32_E32     19, R_IMM(0)
+    R4_S_WAIT_KMCNT      0
+
+%assign _s 0
+%rep 10
+    R4_S_CMP_EQ_U32      36, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .m3_add_%[_s]
+    R4_S_AND_B32         12, (40 + _s), R_IMM(1)
+    R4_S_CMP_EQ_U32      12, 37
+    R4_S_CBRANCH_SCC0    .m3_nxt_%[_s]
+.m3_add_%[_s]:
+    R4_GLOBAL_LOAD_B128  20, 1, 20, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_F32_E32     16, R_VSRC(16), 20
+    R4_V_ADD_F32_E32     17, R_VSRC(17), 21
+    R4_V_ADD_F32_E32     18, R_VSRC(18), 22
+    R4_V_ADD_F32_E32     19, R_VSRC(19), 23
+.m3_nxt_%[_s]:
+%if _s < 9
+    PF_S_ADD64_U32       20, 22                     ; partial += 3072 (next slot)
+%endif
+%assign _s (_s + 1)
+%endrep
+
+    R4_GLOBAL_STORE_B128 1, 16, 32, 0
 
 .done_exit:
     R4_S_WAIT_STORECNT   0

@@ -504,11 +504,57 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_V_READFIRSTLANE_B32 35, 4                    ; s35 = cutoff20
 
-    ; 5. Pass 3A: Emit hi20 > cutoff20 (4x-unrolled B128 loads)
-    R4_S_MOV_B32         24, R_IMM(0)
-    R4_S_CMP_LT_U32      24, 36
-    R4_S_CBRANCH_SCC0    .m1_p3a_tail
-.m1_p3a_b128:
+    ; Precompute wave ID (s3) and wave*4 (v22) for deterministic per-wave prefix-sum emit
+    R4_V_LSHRREV_B32_E32 22, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 3, 22                    ; s3 = wave (0..7)
+    R4_V_LSHLREV_B32_E32 22, R_IMM(2), 22           ; v22 = wave * 4
+
+; Macro: deterministic 8-wave prefix-sum over s44 (wave_cnt) -> s44 (wave_base) using LDS[0x0000..0x001F] & LDS[0x100C]
+%macro M1_WAVE_SCAN_8 1
+    R4_V_AND_B32_E32     10, R_IMM(31), 0
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 10
+    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
+    R4_V_MOV_B32_E32     11, 44
+    R4_DS_STORE_B32      22, 11, 0x0000             ; wave_cnt[wave] = s44
+    R4_S_MOV_B32         S_EXEC_LO, 26
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .%[%1]_sc_done
+    R4_V_MOV_B32_E32     10, R_IMM(0)
+    R4_DS_LOAD_B32       11, 10, 0x100C             ; cur = s_out_cnt
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 28, 11                   ; s28 = cur
+    R4_S_MOV_B32         29, R_IMM(0)               ; w = 0..7
+.%[%1]_sc_lp:
+    R4_S_LSHL_B32        30, 29, R_IMM(2)
+    R4_V_MOV_B32_E32     10, 30
+    R4_DS_LOAD_B32       11, 10, 0x0000             ; c = wave_cnt[w]
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 31, 11
+    R4_V_MOV_B32_E32     11, 28
+    R4_DS_STORE_B32      10, 11, 0x0000             ; wave_base[w] = cur
+    R4_S_ADD_CO_U32      28, 28, 31                 ; cur += c
+    R4_S_ADD_CO_U32      29, 29, R_IMM(1)
+    R4_S_CMP_LT_U32      29, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .%[%1]_sc_lp
+    R4_V_MOV_B32_E32     10, R_IMM(0)
+    R4_V_MOV_B32_E32     11, 28
+    R4_DS_STORE_B32      10, 11, 0x100C             ; s_out_cnt = cur
+.%[%1]_sc_done:
+    R4_S_MOV_B32         S_EXEC_LO, 26
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    R4_DS_LOAD_B32       11, 22, 0x0000             ; wave_base[wave]
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 44, 11                   ; s44 = wave_base
+%endmacro
+
+; Macro: deterministic B128 emit in strict ascending p order (cmp_eq=0: hi20>cutoff20; cmp_eq=1: hi20==cutoff20)
+%macro M1_EMIT_B128_DET 2                           ; cmp_eq (0|1), lbl
     R4_S_LSHL_B32        25, 24, R_IMM(2)
     R4_V_ADD_NC_U32_E32  10, 25, 13
     R4_GLOBAL_LOAD_B128  4,  10, 12, 0
@@ -518,27 +564,93 @@ times (256 - 64) db 0
 %rep 4
     FLOAT_SORT_KEY       (4 + _e), 8
     R4_V_LSHRREV_B32_E32 9, R_IMM(12), 8
-    R4_V_CMP_LT_U32_E32  35, 9                      ; cutoff20 < hi20
-    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .m1_p3a_sk_%[_e]
-    R4_V_MOV_B32_E32     10, R_IMM(0)
-    R4_V_MOV_B32_E32     11, R_IMM(1)
-    PF_DS_ADD_RTN_U32    15, 10, 11, 0x100C
-    R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_U32_E32  17, 15
-    R4_S_AND_SAVEEXEC_B32 27, S_VCC_LO
-    R4_V_LSHLREV_B32_E32 15, R_IMM(2), 15
-%if _e == 0
-    R4_GLOBAL_STORE_B32  15, 14, 14, 0
+%if %1 == 0
+    R4_V_CMP_LT_U32_E32  35, 9
 %else
-    R4_V_ADD_NC_U32_E32  16, R_IMM(_e), 14
-    R4_GLOBAL_STORE_B32  15, 16, 14, 0
+    R4_V_CMP_EQ_U32_E32  35, 9
 %endif
-    R4_S_MOV_B32         S_EXEC_LO, 27
-.m1_p3a_sk_%[_e]:
-    R4_S_MOV_B32         S_EXEC_LO, 26
+    R4_S_MOV_B32         (40 + _e), S_VCC_LO
 %assign _e (_e + 1)
 %endrep
+    PF_S_BCNT1_I32_B32   44, 40
+    PF_S_BCNT1_I32_B32   28, 41
+    R4_S_ADD_CO_U32      44, 44, 28
+    PF_S_BCNT1_I32_B32   28, 42
+    R4_S_ADD_CO_U32      44, 44, 28
+    PF_S_BCNT1_I32_B32   28, 43
+    R4_S_ADD_CO_U32      44, 44, 28
+    PF_V_MBCNT_LO_U32_B32 15, 40, R_IMM(0)
+    PF_V_MBCNT_LO_U32_B32 15, 41, R_VSRC(15)
+    PF_V_MBCNT_LO_U32_B32 15, 42, R_VSRC(15)
+    PF_V_MBCNT_LO_U32_B32 15, 43, R_VSRC(15)
+
+    M1_WAVE_SCAN_8       %2
+    R4_V_ADD_NC_U32_E32  15, 44, 15                 ; slot = wave_base + lane_off
+
+%assign _e 0
+%rep 4
+    R4_S_CMP_EQ_U32      (40 + _e), R_IMM(0)
+    R4_S_CBRANCH_SCC1    .%[%2]_sk_%[_e]
+    R4_S_AND_SAVEEXEC_B32 26, (40 + _e)
+    R4_V_CMP_GT_U32_E32  17, 15                     ; slot < topk
+    R4_S_AND_SAVEEXEC_B32 27, S_VCC_LO
+    R4_V_LSHLREV_B32_E32 16, R_IMM(2), 15
+%if _e == 0
+    R4_GLOBAL_STORE_B32  16, 14, 14, 0
+%else
+    R4_V_ADD_NC_U32_E32  18, R_IMM(_e), 14
+    R4_GLOBAL_STORE_B32  16, 18, 14, 0
+%endif
+    R4_S_MOV_B32         S_EXEC_LO, 27
+    R4_V_ADD_NC_U32_E32  15, R_IMM(1), 15
+    R4_S_MOV_B32         S_EXEC_LO, 26
+.%[%2]_sk_%[_e]:
+%assign _e (_e + 1)
+%endrep
+%endmacro
+
+; Macro: deterministic 256-elem tail emit in strict ascending p order
+%macro M1_EMIT_TAIL_DET 2                           ; cmp_eq (0|1), lbl
+    R4_V_ADD_NC_U32_E32  1, 24, 0
+    R4_S_MOV_B32         40, R_IMM(0)               ; default match mask = 0
+    R4_V_CMP_GT_U32_E32  16, 1
+    R4_S_AND_SAVEEXEC_B32 25, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .%[%2]_ld_done
+    R4_V_LSHLREV_B32_E32 10, R_IMM(2), 1
+    R4_GLOBAL_LOAD_B32   4, 10, 12, 0
+    R4_S_WAIT_LOADCNT    0
+    FLOAT_SORT_KEY       4, 8
+    R4_V_LSHRREV_B32_E32 9, R_IMM(12), 8
+%if %1 == 0
+    R4_V_CMP_LT_U32_E32  35, 9
+%else
+    R4_V_CMP_EQ_U32_E32  35, 9
+%endif
+    R4_S_MOV_B32         40, S_VCC_LO
+.%[%2]_ld_done:
+    R4_S_MOV_B32         S_EXEC_LO, 25
+    PF_S_BCNT1_I32_B32   44, 40
+    PF_V_MBCNT_LO_U32_B32 15, 40, R_IMM(0)
+    M1_WAVE_SCAN_8       %2
+    R4_S_CMP_EQ_U32      40, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .%[%2]_st_done
+    R4_V_ADD_NC_U32_E32  15, 44, 15
+    R4_S_AND_SAVEEXEC_B32 26, 40
+    R4_V_CMP_GT_U32_E32  17, 15
+    R4_S_AND_SAVEEXEC_B32 27, S_VCC_LO
+    R4_V_LSHLREV_B32_E32 16, R_IMM(2), 15
+    R4_GLOBAL_STORE_B32  16, 1, 14, 0
+    R4_S_MOV_B32         S_EXEC_LO, 27
+    R4_S_MOV_B32         S_EXEC_LO, 26
+.%[%2]_st_done:
+%endmacro
+
+    ; 5. Pass 3A: Emit hi20 > cutoff20 in strict ascending p order
+    R4_S_MOV_B32         24, R_IMM(0)
+    R4_S_CMP_LT_U32      24, 36
+    R4_S_CBRANCH_SCC0    .m1_p3a_tail
+.m1_p3a_b128:
+    M1_EMIT_B128_DET     0, p3ab
     R4_S_ADD_CO_U32      24, 24, 47
     R4_S_CMP_LT_U32      24, 36
     R4_S_CBRANCH_SCC1    .m1_p3a_b128
@@ -546,31 +658,7 @@ times (256 - 64) db 0
 .m1_p3a_tail:
     R4_S_CMP_LT_U32      24, 16
     R4_S_CBRANCH_SCC0    .m1_p3a_done
-    R4_V_ADD_NC_U32_E32  1, 24, 0
-    R4_V_CMP_GT_U32_E32  16, 1
-    R4_S_AND_SAVEEXEC_B32 25, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .m1_p3a_tnext
-    R4_V_LSHLREV_B32_E32 10, R_IMM(2), 1
-    R4_GLOBAL_LOAD_B32   4, 10, 12, 0
-    R4_S_WAIT_LOADCNT    0
-    FLOAT_SORT_KEY       4, 8
-    R4_V_LSHRREV_B32_E32 9, R_IMM(12), 8
-    R4_V_CMP_LT_U32_E32  35, 9
-    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .m1_p3a_tsk
-    R4_V_MOV_B32_E32     10, R_IMM(0)
-    R4_V_MOV_B32_E32     11, R_IMM(1)
-    PF_DS_ADD_RTN_U32    15, 10, 11, 0x100C
-    R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_U32_E32  17, 15
-    R4_S_AND_SAVEEXEC_B32 27, S_VCC_LO
-    R4_V_LSHLREV_B32_E32 15, R_IMM(2), 15
-    R4_GLOBAL_STORE_B32  15, 1, 14, 0
-    R4_S_MOV_B32         S_EXEC_LO, 27
-.m1_p3a_tsk:
-    R4_S_MOV_B32         S_EXEC_LO, 26
-.m1_p3a_tnext:
-    R4_S_MOV_B32         S_EXEC_LO, 25
+    M1_EMIT_TAIL_DET     0, p3at
     R4_S_ADD_CO_U32      24, 24, 48
     R4_S_BRANCH          .m1_p3a_tail
 
@@ -578,7 +666,7 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; 6. Pass 3B: Emit ties hi20 == cutoff20 until s_out_cnt >= topk (4x-B128)
+    ; 6. Pass 3B: Emit ties hi20 == cutoff20 in strict ascending p order until out_cnt >= topk
     R4_S_MOV_B32         24, R_IMM(0)
     R4_S_CMP_LT_U32      24, 36
     R4_S_CBRANCH_SCC0    .m1_p3b_tail
@@ -590,36 +678,7 @@ times (256 - 64) db 0
     R4_S_CMP_GE_U32      28, 17
     R4_S_CBRANCH_SCC1    .done
 
-    R4_S_LSHL_B32        25, 24, R_IMM(2)
-    R4_V_ADD_NC_U32_E32  10, 25, 13
-    R4_GLOBAL_LOAD_B128  4,  10, 12, 0
-    R4_V_ADD_NC_U32_E32  14, 24, 12
-    R4_S_WAIT_LOADCNT    0
-%assign _e 0
-%rep 4
-    FLOAT_SORT_KEY       (4 + _e), 8
-    R4_V_LSHRREV_B32_E32 9, R_IMM(12), 8
-    R4_V_CMP_EQ_U32_E32  35, 9
-    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .m1_p3b_sk_%[_e]
-    R4_V_MOV_B32_E32     10, R_IMM(0)
-    R4_V_MOV_B32_E32     11, R_IMM(1)
-    PF_DS_ADD_RTN_U32    15, 10, 11, 0x100C
-    R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_U32_E32  17, 15
-    R4_S_AND_SAVEEXEC_B32 27, S_VCC_LO
-    R4_V_LSHLREV_B32_E32 15, R_IMM(2), 15
-%if _e == 0
-    R4_GLOBAL_STORE_B32  15, 14, 14, 0
-%else
-    R4_V_ADD_NC_U32_E32  16, R_IMM(_e), 14
-    R4_GLOBAL_STORE_B32  15, 16, 14, 0
-%endif
-    R4_S_MOV_B32         S_EXEC_LO, 27
-.m1_p3b_sk_%[_e]:
-    R4_S_MOV_B32         S_EXEC_LO, 26
-%assign _e (_e + 1)
-%endrep
+    M1_EMIT_B128_DET     1, p3bb
     R4_S_ADD_CO_U32      24, 24, 47
     R4_S_CMP_LT_U32      24, 36
     R4_S_CBRANCH_SCC1    .m1_p3b_b128
@@ -634,31 +693,7 @@ times (256 - 64) db 0
     R4_S_CMP_GE_U32      28, 17
     R4_S_CBRANCH_SCC1    .done
 
-    R4_V_ADD_NC_U32_E32  1, 24, 0
-    R4_V_CMP_GT_U32_E32  16, 1
-    R4_S_AND_SAVEEXEC_B32 25, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .m1_p3b_tnext
-    R4_V_LSHLREV_B32_E32 10, R_IMM(2), 1
-    R4_GLOBAL_LOAD_B32   4, 10, 12, 0
-    R4_S_WAIT_LOADCNT    0
-    FLOAT_SORT_KEY       4, 8
-    R4_V_LSHRREV_B32_E32 9, R_IMM(12), 8
-    R4_V_CMP_EQ_U32_E32  35, 9
-    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .m1_p3b_tsk
-    R4_V_MOV_B32_E32     10, R_IMM(0)
-    R4_V_MOV_B32_E32     11, R_IMM(1)
-    PF_DS_ADD_RTN_U32    15, 10, 11, 0x100C
-    R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_U32_E32  17, 15
-    R4_S_AND_SAVEEXEC_B32 27, S_VCC_LO
-    R4_V_LSHLREV_B32_E32 15, R_IMM(2), 15
-    R4_GLOBAL_STORE_B32  15, 1, 14, 0
-    R4_S_MOV_B32         S_EXEC_LO, 27
-.m1_p3b_tsk:
-    R4_S_MOV_B32         S_EXEC_LO, 26
-.m1_p3b_tnext:
-    R4_S_MOV_B32         S_EXEC_LO, 25
+    M1_EMIT_TAIL_DET     1, p3bt
     R4_S_ADD_CO_U32      24, 24, 48
     R4_S_BRANCH          .m1_p3b_tail
 

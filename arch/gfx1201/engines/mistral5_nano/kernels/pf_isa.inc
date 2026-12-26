@@ -135,6 +135,17 @@
     dd ((0x14 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
+; SOP1: s_bcnt1_i32_b32 sdst, ssrc0 (popcount of 32-bit scalar bitmask)
+%macro PF_S_BCNT1_I32_B32 2
+    dd (0xBE801800 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+%endmacro
+
+; VOP3: v_mbcnt_lo_u32_b32 vdst, src0, src1 (popcount of src0 & ((1 << lane) - 1) + src1)
+%macro PF_V_MBCNT_LO_U32_B32 3
+    dd (0xD71F0000 | ((%1) & 0xFF))
+    dd ((((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
 ; Helper: 64-bit SGPR pair [%1:%1+1] += u32 SGPR %2
 %macro PF_S_ADD64_U32 2
     R4_S_ADD_CO_U32      %1, %1, %2
