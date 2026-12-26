@@ -158,15 +158,18 @@ struc CBSlot
     .df_valid:      resd 1      ; +0x60 1 if DFlash2 KV ring is in sync with this solo slot
     .df_steps:      resd 1      ; +0x64 DFlash2 verify steps completed for this request
     .df_accepts:    resd 1      ; +0x68 accepted draft tokens across DFlash2 verify steps
-    .df_pad:        resd 1      ; +0x6C
+    .df_drafted:    resd 1      ; +0x6C drafted tokens across DFlash2 verify steps
     .temp:          resd 1      ; +0x70 f32 sampling temperature (0.0 = greedy fast path)
     .top_p:         resd 1      ; +0x74 f32 nucleus probability cutoff (0 < top_p <= 1.0)
     .top_k:         resd 1      ; +0x78 u32 top-k cutoff (0 = full top-512)
     .min_p:         resd 1      ; +0x7C f32 min-p relative cutoff (0.0 <= min_p < 1.0)
     .rng_state:     resq 1      ; +0x80 u64 per-request splitmix64 RNG state
-    .cached:        resd 1      ; processed rows in the saved recurrent state
-    .save_pos:      resd 1      ; prefill boundary to checkpoint for this request
-    .last_used:     resq 1
+    .df_k_ring_va:  resq 1      ; +0x88 GPU VA of this slot's 20 MiB DFlash2 K|V ring
+    .cached:        resd 1      ; +0x90 processed rows in the saved recurrent state
+    .save_pos:      resd 1      ; +0x94 prefill boundary to checkpoint for this request
+    .last_used:     resq 1      ; +0x98 LRU clock when slot last finished
+    .pf_started:    resd 1      ; +0xA0 first tick has restored or zeroed cur_state_va
+    .cb_pad:        resd 1      ; +0xA4 pad to 8-byte alignment (0xA8 = 168 B)
 endstruc
 
 ; --- GPU Runtime State & Activation Buffer Offsets (inside 640 MiB state BO) ---
@@ -385,12 +388,23 @@ endstruc
 %define KSLOT_LMH_SCREEN_B1     0xBC000     ; 8 KiB
 %define KSLOT_LMH_PICK          0xBE000     ; 4 KiB
 %endif
-%define KSLOT_CODE_SIZE         0xC0000     ; 768 KiB code arena
+; Opt-in INT8 WMMA kernels (--wmma-i8 / PLASM_WMMA_I8=1)
+%define KSLOT_DF_Q8_WMMA_I8     0xC0000     ; 4 KiB (Q8_0 x Q8_1 B=1..16 INT8 WMMA)
+%define KSLOT_Q4_0_WMMA_B16_I8  0xC1000     ; 4 KiB (Q4_0 x Q8_1 B=1..16 INT8 WMMA)
+%define KSLOT_QSA_ATTN_PF_I8    0xC2000     ; 16 KiB (QSA prefill attention INT8 WMMA on FP16 KV)
+%define KSLOT_HEAD_SCREEN_2BIT_I8 0xC6000   ; 8 KiB (2-bit LM head screen INT8 WMMA)
+%define KSLOT_QSA_QK_ROPE_KV8   0xC8000     ; 8 KiB (QSA QK RoPE + 8.5-bit affine KV8 writer)
+%define KSLOT_QSA_ATTN_KV8      0xCA000     ; 8 KiB (QSA split-K decode attention on KV8)
+%define KSLOT_QSA_ATTN_PF_KV8   0xCC000     ; 8 KiB (QSA prefill + short-decode F32 attention on KV8)
+%define KSLOT_QSA_ATTN_PF_I8_KV8 0xCE000    ; 16 KiB (QSA prefill attention direct INT8 WMMA on KV8)
+%define KSLOT_CODE_SIZE         0xD2000     ; 840 KiB code arena
 ; DFlash2 host exchange & state BO layout (optional, allocated only when --dflash2 enabled)
 %define HOST_DF_TOPK_VAL        0x20100     ; float[15 * 16] (960 B <= 1 KiB: 0x20100..0x204FF)
 %define HOST_DF_TOPK_IDX        0x20900     ; u32[15 * 16]   (960 B <= 1 KiB: 0x20900..0x20CFF, clear of 0x20800 & 0x21000)
 %define DF_ST_K_RING            0x0000000   ; 5 * 2 MiB = 10 MiB
 %define DF_ST_V_RING            0x0A00000   ; 5 * 2 MiB = 10 MiB
+%define DF_RING_HALF_BYTES      0x0A00000   ; 10 MiB (5 layers * 2048 * 2 * 128 * 4)
+%define DF_RING_SLOT_BYTES      0x1400000   ; 20 MiB per slot (K_ring + V_ring)
 %define DF_ST_TAPS_CTX          0x1400000   ; 8 * 10240 * 4 = 320 KiB
 %define DF_ST_TAPS_Q8           0x1480000   ; 8 * 320 * 40  = 100 KiB
 %define DF_ST_H                 0x14A0000   ; 16 * 8192 = 128 KiB

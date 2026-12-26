@@ -121,11 +121,31 @@ def check_overlays(chip):
         if digest(blob) != digest(muse / blob.name):
             raise ValueError(f"wrong Muse input {blob}")
     native = {path.stem for path in (src / "muse_glimmer").glob("*.s")}
-    if len(native) != 5:
+    if len(native) != 12:
         raise ValueError("changed native Muse kernel inventory")
     for name in native:
         if not any((muse / f"{name}.bin").read_bytes()[256:]):
             raise ValueError(f"empty native kernel {name}")
+
+
+def check_gfx1100_modes(program):
+    # An empty @ path stops the ordinary build at prompt parsing (E035), before KFD.
+    # Unsupported kernels must be refused even earlier (E036).
+    for args, env in (
+        ([], {}),
+        (["--kv8"], {}),
+        (["--wmma-i8"], {}),
+        (["--wmma-i8-decode"], {}),
+        ([], {"PLASM_KV8": "1"}),
+        ([], {"PLASM_WMMA_I8": "1"}),
+        ([], {"PLASM_WMMA_I8": "2"}),
+        ([], {"PLASM_WMMA_I8_DECODE": "1"}),
+    ):
+        result = subprocess.run([program, *args, "@"], env=env, capture_output=True, text=True, timeout=5, check=False)
+        code = 0xE036 if args or env else 0xE035
+        if result.returncode != 1 or not result.stdout.endswith(f"QWEN4-KFD FAIL code=0x{code:016x}\n"):
+            raise ValueError(f"gfx1100 mode check failed for {args} {env}: {result}")
+        print(f"gfx1100 {args} {env} stopped at {code:#x}")
 
 
 def check_server(server, env):
@@ -164,6 +184,7 @@ def build(folder, group, env, llvm, newer, model):
         make(target, f"OBJDUMP={newer}/llvm-objdump", jobs=jobs)
     elif group == "translations":
         make("gfx1100", "gfx1151-kernels", jobs=jobs)
+        check_gfx1100_modes(folder / "arch/gfx1100/build/engine/qwen4/build/qwen4_kfd")
         chip = Path("arch/gfx1151")
         translate = chip / "translate"
         run(
@@ -184,7 +205,7 @@ def build(folder, group, env, llvm, newer, model):
             LLVM=str(newer),
         )
         run("bash", str(chip / "tools/build_muse_glimmer.sh"))
-        check_translations(folder / chip, ("muse_glimmer",), "isa_mg", 17)
+        check_translations(folder / chip, ("muse_glimmer",), "isa_mg", 20)
         check_overlays(folder / chip)
         muse = chip / "build/engine_mg/muse_glimmer/build"
         run("python3", "-I", "toolchain/verify/x86_stack.py", str(muse / "main.o"), str(muse / "main_cb.o"))
@@ -244,6 +265,7 @@ def build_environment(source):
         "PYTHONDONTWRITEBYTECODE",
         "CC",
         "CXX",
+        "PLASM_CPU_MARCH",
         "NASM",
         "LLVM",
         "LLVM_NEXT",

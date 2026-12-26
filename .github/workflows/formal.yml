@@ -18,7 +18,7 @@ jobs:
   proofs-and-replay:
     runs-on: ubuntu-24.04
     container: ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c # 26.04 amd64
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       DEBIAN_FRONTEND: noninteractive
       LLVM: /usr/lib/llvm-22/bin
@@ -46,10 +46,11 @@ jobs:
   assembly-verification:
     runs-on: ubuntu-24.04
     container: ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c # 26.04 amd64
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       DEBIAN_FRONTEND: noninteractive
       LLVM: /usr/lib/llvm-22/bin
+      PLASM_CPU_MARCH: znver4
     steps:
       - name: Install assembly tools
         run: |
@@ -97,7 +98,7 @@ jobs:
     runs-on: ubuntu-24.04
     # ROCm 7.2 supplies the matching llvm-mc, llvm-objdump, llvm-objcopy and llc.
     container: rocm/dev-ubuntu-24.04@sha256:749f9ee120c739682cc2e1553e62632c2676f98bc49e4d8133f380e0af682bcc
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       DEBIAN_FRONTEND: noninteractive
       LLVM: /opt/rocm-7.2.0/lib/llvm/bin

@@ -116,10 +116,17 @@ _start:
     mov [desc+0x34],eax
     xor r9d,r9d
     call .enqueue
+    test rax,rax
+    jnz .bad
+    mov r9d,[input+20]
+    test r9d,r9d
+    jnz .over_limit
     xor edx,edx
     call .protect
     xor r9d,r9d
     call .enqueue               ; a complete hit must not touch the descriptor
+    test rax,rax
+    jnz .bad
     mov edx,3
     call .protect
     ; Poison the source to distinguish the cached static size from a reload.
@@ -127,6 +134,8 @@ _start:
     mov r12,[rbp+GpuCtx.wptr]
     mov r9d,1
     call .enqueue
+    test rax,rax
+    jnz .bad
     mov rdx,[rbp+GpuCtx.wptr]
     sub rdx,r12
     cmp rdx,64
@@ -135,6 +144,19 @@ _start:
     lea rsi,[storage]
     lea rsi,[rsi+r12*4]
     jmp .write
+.over_limit:
+    ; Keep the cached descriptor readable so an invalid launch cannot hide behind a fault.
+    mov r12,[rbp+GpuCtx.wptr]
+    call .enqueue
+    cmp rax,-1
+    jne .bad
+    cmp dword [rbp+GpuCtx.failed],1
+    jne .bad
+    cmp dword [rbp+GpuCtx.queued],1
+    jne .bad
+    cmp [rbp+GpuCtx.wptr],r12
+    jne .bad
+    jmp .done
 .enqueue:
     xor edi,edi
     lea rsi,[desc]
@@ -144,8 +166,6 @@ _start:
     sub rsp,8
     call kfd_mgpu_enqueue
     add rsp,8
-    test rax,rax
-    jnz .bad
     ret
 .protect:
     mov eax,10

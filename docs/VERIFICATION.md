@@ -101,8 +101,14 @@ The counts exclude called functions and native work.
 The separate [build workflow](../.github/workflows/build.yml) runs the
 ten ordinary `verify-*` targets with the [shared toolchain
 action](../.github/actions/setup-toolchain/action.yml). It selects
-GCC 14, NASM 3.02, TheRock ROCm 10.2.0 and `PLASM_CPU_MARCH=znver4`.
-These builds use different tools from the formal workflow.
+GCC 14, NASM 3.02 and TheRock ROCm 10.2.0. Both this workflow and the
+formal assembly job set `PLASM_CPU_MARCH=znver4` to compile the Linux
+DFlash2 CPU drafter on runners with different instruction sets.
+For local `make verify` and `make verify-matrix` builds, the default
+`-march=native` needs AVX-512 with VNNI and BF16. Set
+`PLASM_CPU_MARCH=znver4` for a build on a host without those features.
+The builds only compile and link the drafter. Running it requires a
+compatible CPU.
 
 ### Extended build matrix
 
@@ -118,14 +124,21 @@ revision and tool versions. An inventory cannot show what ran on a GPU
 or recover intermediate outputs overwritten at the same path.
 
 The translation group checks 99 Qwen4 entries on each of gfx1100 and
-gfx1151, the two gfx1151 prefill source overlays and their object, and
-17 Muse Glimmer entries plus five native gfx1151 kernels. It requires
+gfx1151, plus 20 Muse Glimmer translations and 12 native Muse kernels
+on gfx1151. It checks the two gfx1151 prefill overlays for source identity
+and the prefill object for nonzero size. It requires
 the offline census helper and NASM to agree on the gfx1201 bytes for
-all 215 translations. It compares the translated Muse inputs with
+all 218 translations. It compares the translated Muse inputs with
 the copies in the engine build, links both the CLI and server and
 checks calls in both entry objects. The native kernels use a separate
 assembler and decode check. These are build checks. They do not
 establish numerical equivalence between architectures.
+
+The gfx1100 port lacks the optional Qwen4 INT8 WMMA and KV8 kernels.
+Its build omits those blobs. The matrix checks that requests for those
+modes through arguments or environment variables report `0xE036`
+and exit with status 1 before device setup. An empty prompt file name gives `0xE035` in the
+ordinary mode and keeps the check on the CPU.
 
 Point `LLVM` to the ROCm 7.2 LLVM bin directory and `LLVM_NEXT` to
 an LLVM 24 bin directory for the full matrix. Use GCC 14 or newer
@@ -254,8 +267,8 @@ sites in the stated build. They can change with the configuration.
 
 | Architecture | Main object or configuration | Calls checked per object |
 | --- | --- | --- |
-| gfx1201 | Qwen4 default, stdin and continuous batching at each of PF_C 128, 256 and 512 | 383, 391, 448 |
-| gfx1201 | Same three Qwen4 programs with PF disabled | 366, 374, 477 |
+| gfx1201 | Qwen4 default, stdin and continuous batching at each of PF_C 128, 256 and 512 | 413, 413, 622 |
+| gfx1201 | Same three Qwen4 programs with PF disabled | 392, 393, 639 |
 | gfx1030 | Qwen4 default | 210 |
 | gfx90a, gfx942, gfx950 | Qwen4 default, in architecture order | 221, 222, 221 |
 | gfx90a, gfx942, gfx950 | GLM-5.3 Flash | 168 each |
@@ -275,10 +288,10 @@ sites in the stated build. They can change with the configuration.
 | gfx90a, gfx942, gfx950 | Kernel test harness | 23, 23, 22 |
 | gfx90a, gfx942, gfx950 | Kimi K3 and MiniMax host harnesses | 6 each |
 | gfx1100 and gfx1151 | P1 smoke | 51 each |
-| gfx1151 | Qwen4 placeholder links, main and unit test | 386, 392 or 394 in main and 8 in the test |
+| gfx1151 | Qwen4 placeholder links, main and unit test | 411 or 413 in main and 8 in the test |
 | gfx1201 | Managed copy with system memory or VRAM | 14 each |
 | gfx1201 | Llama3 main, all-reduce and kernels tests | 111, 93, 35 |
-| gfx1201 | Muse Glimmer default and continuous batching | 157, 190 |
+| gfx1201 | Muse Glimmer default and continuous batching | 181, 215 |
 | gfx1201 | Muse Glimmer TP1 standalone and serving | 184, 160 |
 | gfx1201 | Muse Glimmer TP2, TP4 and TP8 standalone and serving | 188, 164 for each pair |
 | gfx1250 | Ergo standalone and serving | 146, 138 |
@@ -366,13 +379,14 @@ calls from `run_draft_lmh` in each of the ten configurations that use the
 draft screen. Those links use placeholder kernels and must
 never be executed. The separate gfx1100 link script checks its six
 configurations the same way. It is outside the standard matrix. The
-checks start from the entry object alone. Test-only sources outside the
+checks start from the entry object alone. They do not walk the linked
+gfx1151 prefill overlay. Test-only sources outside the
 matrix include Qwen4 unit tests on gfx1030 and gfx1201, gfx11 prefill
 tests, signal stubs, the prompt lookup test and verification probes.
 
 The translation group in `make verify-matrix` separately checks the
-gfx1151 Muse Glimmer entry objects. It follows 136 reachable calls in
-the default program and 188 in continuous batching. On both gfx1151 and
+gfx1151 Muse Glimmer entry objects. It follows 185 reachable calls in
+the default program and 216 in continuous batching. On both gfx1151 and
 gfx1201, the new batched draft path branches to the terminal diagnostic
 on a failed sync. These checks cover host calls and the failure branch.
 Device results, scheduling fairness and inference accuracy remain untested
@@ -386,7 +400,9 @@ self-test's error slot. Other stores, computed addresses and aliases
 are outside this test.
 
 The entry checks do not follow calls into linked loaders, tokenizers or
-serving libraries. Such calls can also reach a callback in the original
+serving libraries. Calls through relocated memory operands are checked
+for alignment as external calls. Their targets are outside the walk.
+Such calls can also reach a callback in the original
 entry object, such as `muse_serve_get_logits_local`. Misaligned stacks
 in these paths can affect callees in the queue and serving runtimes.
 Passing the entry checks cannot establish end-to-end ABI conformance,
@@ -396,7 +412,7 @@ For gfx1201 Qwen4, `verify-frames` also checks the two separate prefill
 objects when `PF=1`. It starts at the exported allocation and chunk
 functions, the continuous batching head function when present and the
 two local fallback routines `pf_dense` and `pf_moe_experts`. Each starts
-at System V function depth. All 126 ordinary and 129 continuous batching
+at System V function depth. All 130 ordinary and 133 continuous batching
 call sites must be visited at each supported GEMM chunk size. The
 [ABI tests](../tests/verification/test_abi.py) also assemble the GEMV
 fallback with placeholder kernel data and reject missing exports,
@@ -847,9 +863,11 @@ record has a separate tagged key. Before reusing an address for a new image
 on a single-device PM4 queue, quiesce it and call `kfd_pgm_cache_reset`.
 The reset clears host register state. The caller still owes device cache
 maintenance and synchronization. Keep multi-GPU descriptor addresses
-immutable for the life of their registrations. The five single-device
-probes first request one byte beyond the dynamic LDS limit with a readable
-descriptor. This distinguishes incorrect acceptance from a page fault.
+immutable for the life of their registrations. All six PM4 probes request
+one byte beyond the dynamic LDS limit with a readable, cached descriptor.
+The gfx1201 multi-GPU probe requires a failed context with unchanged
+write pointer and queue count. A readable descriptor distinguishes
+incorrect acceptance from a page fault.
 All six PM4 probes protect the descriptor page against reads on an exact
 hit. A changed dynamic size can require other descriptor fields again.
 The probes check the cached
@@ -1515,11 +1533,14 @@ and all six calls to `cb_copy_gpu_f32`. It exercises Linux draft lengths
 3, 4 and 5. The captured
 Linux grid goes through the packet writer. The sampled calls supply whole groups.
 
-For Linux prompt-prefix reuse the excerpts compute the copy addresses for
-saving and reloading a 64 MiB slot and saving the final 32 KiB hidden row.
-The tests compare the packed arguments with Lean using fixed home and
-state bases. They supply the cache hit and the slot. They do not check
-the scheduler's choice, the contents of the cache or a device transfer.
+For Linux prompt-prefix reuse the save copies 64 MiB from `cur_state_va`
+to `home_state_va + ST_SLOT_STRIDE`. The reload reverses that copy.
+The excerpts also compute the address for saving the final 32 KiB hidden
+row. The tests compare the packed arguments with Lean using distinct
+active and home addresses. They supply the cache hit and the slot.
+They do not check the scheduler's choice, the contents of the cache or a
+device transfer. When changing a caller, review the extracted instructions
+and expected addresses in `test_checkpoint_callers` together.
 
 For the first token's convolution checkpoint, the test also executes both
 argument-pointer writes using fixed allocation bases. Firmware maps kernel

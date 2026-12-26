@@ -126,10 +126,13 @@ newer, Python 3 with NumPy and Jinja2, the HSA runtime development files
 and ROCm LLVM. The EFI drafter uses `-march=znver5`. The default AMD LLVM
 22 decoder cannot decode all gfx1250 instructions. This tested combination
 keeps ROCm LLVM at `/opt/rocm/llvm/bin` and uses LLVM 24 for disassembly.
-Adjust the paths for your installation.
+The Linux DFlash2 CPU drafter needs AVX-512 with VNNI and BF16. On hosts
+without these features, set `PLASM_CPU_MARCH=znver4` for `make verify` and
+`make verify-matrix`. These targets build the drafter without running it.
+Run the resulting programs only on compatible CPUs.
 
 ```bash
-make -j6 verify CC=gcc-14 OBJDUMP=/usr/lib/llvm-24/bin/llvm-objdump
+make -j6 verify CC=gcc-14 PLASM_CPU_MARCH=znver4 OBJDUMP=/usr/lib/llvm-24/bin/llvm-objdump
 make test-cpu
 ```
 

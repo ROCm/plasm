@@ -48,6 +48,8 @@ if [ "$QSA_KV_F16" = 1 ] && [ "$PLACEHOLDER" != 1 ] && [ ! -f "$KBIN_QSA/k_qsa_a
   QSA_KV_F16=1 OUT="$KBIN_QSA" bash "$PORT/arch/gfx1100/engines/qwen4ctx/build_qsa.sh"
 fi
 for k in $KERNELS $QSA_KERNELS; do
+  # The shared engine also lists optional native WMMA kernels unavailable on this port.
+  case "$k" in k_df_q8_wmma_i8|k_q4_0_wmma_b16_i8|k_head_screen_2bit_b8_i8) continue ;; esac
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; esac
   if [ -f "$src" ]; then cp "$src" build/
   elif [ "$PLACEHOLDER" = 1 ]; then head -c 512 /dev/zero > "build/$k.bin"; echo "placeholder $k.bin" >&2
@@ -70,7 +72,7 @@ if [ "$PF" = 1 ]; then
     cp "$PF_GEMM_KBIN/pf_gemm_moe_combine.bin" build/
   fi
 fi
-W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DQ4_MAX_SEQ=$MAX_SEQ"
+W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1100 -DQSA_CTX -DQ4_MAX_SEQ=$MAX_SEQ"
 [ "$QSA_KV_F16" = 1 ] && W="$W -DQSA_KV_F16"
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
 "$NASM" $W -I.. -I. -f elf64 gguf_qwen4.asm -o build/gguf_qwen4.o

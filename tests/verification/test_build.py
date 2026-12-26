@@ -329,7 +329,8 @@ class Build(unittest.TestCase):
     def test_matrix_environment(self):
         source = dict.fromkeys(("B", "PORT", "WORK", "KBIN", "NOLINK", "MAKEFLAGS", "PF", "BUILD"), "/outside")
         source["CC"] = "gcc-14"
-        self.assertEqual(matrix.build_environment(source), {"CC": "gcc-14"})
+        source["PLASM_CPU_MARCH"] = "znver4"
+        self.assertEqual(matrix.build_environment(source), {"CC": "gcc-14", "PLASM_CPU_MARCH": "znver4"})
 
     def test_indexer_tools(self):
         # Capture the matrix commands up to the CPU suite, then expand the real blob recipes.
@@ -439,7 +440,7 @@ db 6
             for root in (qwen, src / "qwen4"):
                 (root / f"prefill_qwen4.{ext}").write_text(ext)
         (qwen / "build/prefill_qwen4.o").write_bytes(b"object")
-        for i in range(5):
+        for i in range(12):
             (src / f"muse_glimmer/k_{i}.s").touch()
             (muse / f"k_{i}.bin").write_bytes(bytes(256) + b"code")
         for root in (muse, isa):

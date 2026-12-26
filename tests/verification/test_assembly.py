@@ -2480,6 +2480,8 @@ kfd_fini:
         null = struct.pack("<QIIIIQ", 3, 256, 256, 0, 0, 0)
         self.assertEqual(subprocess.check_output([exe], input=null, timeout=5), b"")
         for word in (132, 0x01FFC084):
+            over_limit = struct.pack("<Q4IQ", 2, 0, 0, 0, 65537, word)
+            self.assertEqual(subprocess.check_output([exe], input=over_limit, timeout=5), b"")
             raw = subprocess.check_output([exe], input=struct.pack("<4Q", 2, 0, 0, word), timeout=5)
             words = struct.unpack(f"<{len(raw) // 4}I", raw)
             [r2] = [words[i + 3] for i in range(len(words) - 3) if words[i : i + 2] == (0xC0027602, 0x212)]
@@ -2770,21 +2772,22 @@ kfd_fini:
         self.assertEqual(main.count("call cb_copy_gpu_f32"), len(calls))
         # For the prefix save, reload and last hidden row, execute the
         # address calculations immediately before the count. On a cache
-        # hit the scheduler already holds the home address in RDI.
-        for call, lines in zip(calls, (0, 2, 1, 4, 0, 0), strict=True):
+        # hit the scheduler loaded the active slot into RDI before testing pf_pos.
+        for call, lines in zip(calls, (0, 3, 2, 4, 0, 0), strict=True):
             setup = "mov edi,4096\nmov rsi,0x100000000"
             if lines:
                 before = main[: call.start()]
                 setup = "\n".join(before.splitlines()[-lines:])
-                if lines == 1:
-                    [home] = re.findall(r"^ +mov rdi,.*$", before[before.rindex(".do_pf:") :], re.MULTILINE)
-                    setup = home + "\n" + setup
+                if lines == 2:
+                    [active] = re.findall(r"^ +mov rdi,.*$", before[before.rindex(".pf_first:") :], re.MULTILINE)
+                    setup = active + "\n" + setup
             sites.append(f"{setup}\n{call[1]}\n{body}")
         return sites
 
     def test_checkpoint_callers(self):
         linux = ROOT / "arch/gfx1201/engines/qwen4"
         firmware = ROOT / "baremetal/drivers/amd_gfx12/amd_qwen4.inc"
+        home, active, stride = 0x100000000, 0x204000000, 0x04000000
         emit_groups = self.copy_writer()
         kernel = ct.create_string_buffer(
             assemble(self.folder, linux / "kernels/k_copy_f32.asm", includes=["toolchain/isa"], flat=True).read_bytes()
@@ -2822,7 +2825,7 @@ section .data
 g_code_vram: dq 0
 g_state: dq 0x200000000
 slot: times 0x30 db 0
-    dq 0x100000000
+    dq {home}, {active}
     times 128 db 0
 section .text
 {snippets}
@@ -2844,10 +2847,9 @@ section .text
                 counts = [2048, 8192, 8192, 73728, 2048, 2048, (draft + 1) * 8192, 8192] + [2**24] * 3 + [8192] * 3
                 barriers = [1, 1, 1, 1, 1, 0, 1, 0] + [1] * 6
             self.assertEqual(len(sites), len(counts))
-            home, stride = 0x100000000, 0x04000000
             prefix_copies = {
-                9: (home + stride, home),
-                10: (home, home + stride),
+                9: (home + stride, active),
+                10: (active, home + stride),
                 11: (home + 2 * stride - 32768, 0x200000000 + 0x22450000),
             }
             cases = []
