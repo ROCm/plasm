@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/muse_spark/muse_main.asm
 ; Zero-libc Static ELF Entry Point & 62-Layer Muse Spark B=1 Decode Engine
@@ -873,6 +876,7 @@ m_print_hex32:
 ; Internal: m_dump_f32_4(rdi = label, rsi = f32_ptr)
 ; Prints "<label><hex32_0> <hex32_1> <hex32_2> <hex32_3>\n"
 m_dump_f32_4:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rsi
@@ -895,6 +899,7 @@ m_dump_f32_4:
     call muse_print_str
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 muse_print_dec:
@@ -995,6 +1000,7 @@ m_streq:
 
 ; Internal: m_verify_loaded_weights -> eax (count of missing required pointers on GPU 0)
 m_verify_loaded_weights:
+    sub rsp,8
     push rbx
     push r12
     xor ebx,ebx                 ; missing count
@@ -1154,6 +1160,7 @@ m_verify_loaded_weights:
     mov eax,ebx
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; Internal: m_get_ws(edi=gpu) -> rax (&g_ws[gpu])
@@ -1166,6 +1173,7 @@ m_get_ws:
 
 ; Internal: m_alloc_ka(edi=gpu, esi=bytes) -> rax (kernarg VA in GPU's pool)
 m_alloc_ka:
+    sub rsp,8
     call m_get_ws
     mov r8d,esi
     add r8d,63
@@ -1180,6 +1188,7 @@ m_alloc_ka:
     mov [rax + MuseGpuWs.ka_cursor],rcx
     mov rax,[rax + MuseGpuWs.kernargs]
     add rax,rdx
+    lea rsp,[rsp+8]
     ret
 
 ; Internal: m_get_kern(edi=gpu, esi=kid) -> rax (desc_va or 0)
@@ -1195,6 +1204,7 @@ m_get_kern:
 ; Reads all 14 kernel .bin files into per-GPU KFD_ALLOC_GTT_EXEC buffers.
 ; ============================================================================
 muse_load_kernels:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -1328,6 +1338,7 @@ muse_load_kernels:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -1335,6 +1346,7 @@ muse_load_kernels:
 ; Allocates per-GPU activation buffers, F32 KV caches, and shared AllReduce GTT.
 ; ============================================================================
 muse_alloc_workspaces:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -1634,6 +1646,7 @@ muse_alloc_workspaces:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -2216,6 +2229,7 @@ m_dispatch_router_gemv_b8_sk_gpu:
 ; N must be even & multiple of 128 (e.g. 1024, 2048, 4096, 8192).
 ; ============================================================================
 m_dispatch_f32_to_bf16_gpu_sys:
+    sub rsp,8
     push rbx
     push r12
     push r13
@@ -2225,6 +2239,7 @@ m_dispatch_f32_to_bf16_gpu_sys:
     jmp m_dispatch_f32_to_bf16_gpu.common
 
 m_dispatch_f32_to_bf16_gpu:
+    sub rsp,8
     push rbx
     push r12
     push r13
@@ -2277,6 +2292,7 @@ m_dispatch_f32_to_bf16_gpu:
     pop r13
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -2285,6 +2301,7 @@ m_dispatch_f32_to_bf16_gpu:
 ; If esi < 0, reads from [g_ar_out] via kfd_mgpu_enqueue_sys (L2 invalidate!).
 ; ============================================================================
 m_dispatch_f32_to_bf16_all:
+    sub rsp,8
     push rbx
     push r12
     push r13
@@ -2320,6 +2337,7 @@ m_dispatch_f32_to_bf16_all:
     pop r13
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -2822,6 +2840,7 @@ m_dispatch_rmsnorm_all:
 ; If y_ws_off < 0, uses [g_ar_out] as y_in.
 ; ============================================================================
 m_dispatch_residual_gate_all:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -2856,11 +2875,13 @@ m_dispatch_residual_gate_all:
     jz .next
 
     ; 32B kernarg: +00 x_io, +08 y_in, +10 gate_w_bf16, +18 N=8192, +1C inv_temp
+    sub rsp,8
     push r8
     mov edi,ebx
     mov esi,32
     call m_alloc_ka
     pop r8
+    lea rsp,[rsp+8]
 
     mov rdx,[rbp + MuseGpuWs.x_hidden]
     mov [rax + 0x00],rdx
@@ -2900,6 +2921,7 @@ m_dispatch_residual_gate_all:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -3101,6 +3123,7 @@ m_dispatch_expert_accum_gpu:
 ; Converts BF16 embed_tokens[token_id, 0..8191] -> F32 x_hidden on all GPUs.
 ; ============================================================================
 m_embed_lookup:
+    sub rsp,8
     push rbx
     push r12
     mov r12d,edi                ; token_id
@@ -3139,6 +3162,7 @@ m_embed_lookup:
     sfence
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -4175,10 +4199,12 @@ muse_forward_token:
     mov eax,[rsp+16]
     shl rax,15                  ; tap_idx * 8192 * 4 = tap_idx * 32768
     add r8,rax                  ; dst = taps_ctx[0, tap_idx, :]
+    sub rsp,8
     push r8
     mov edi,ebx
     call m_get_ws
     pop rsi                     ; dst
+    lea rsp,[rsp+8]
     mov rdx,[rax + MuseGpuWs.x_hidden]
     mov edi,ebx
     mov ecx,MS_HIDDEN
@@ -5723,6 +5749,7 @@ m_dispatch_lamport_ag_postffn_tail_all:
     mov qword [rax + 0xA8],0
     cmp dword [g_use_coll_32wg],0
     je .pffn_tap_done
+    sub rsp,8
     push rax
     mov edi,r12d
     call m_layer_to_tap_idx
@@ -5736,10 +5763,12 @@ m_dispatch_lamport_ag_postffn_tail_all:
     shl r13,15                  ; tap_idx * 32768
     lea rdx,[rax + r13]
     pop rax
+    lea rsp,[rsp+8]
     mov [rax + 0xA0],rdx        ; tap_dst = taps_ctx[g] + tap_idx * 32768
     jmp .pffn_tap_done
 .pffn_tap_pop:
     pop rax
+    lea rsp,[rsp+8]
 .pffn_tap_done:
     mov qword [rax + 0xB0],0    ; wait_flag_ptr (default 0)
     mov qword [rax + 0xB8],0
@@ -8986,10 +9015,12 @@ _start:
     call kfd_mgpu_init
     test rax,rax
     jns .kfd_ok
+    sub rsp,8
     push rax
     lea rdi,[m_init_err]
     call muse_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call muse_print_hex64
     lea rdi,[m_nl]
     call muse_print_str
@@ -9090,10 +9121,12 @@ _start:
     mov rdi,[g_kern_dir]
     mov esi,[g_n_gpus]
     call muse_load_kernels
+    sub rsp,8
     push rax
     lea rdi,[m_kern_ok]
     call muse_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call muse_print_dec
     lea rdi,[m_nl]
     call muse_print_str
@@ -9163,10 +9196,12 @@ _start:
     call st_load_model_dir
     test rax,rax
     jns .load_ok
+    sub rsp,8
     push rax
     lea rdi,[m_load_err]
     call muse_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call muse_print_hex64
     lea rdi,[m_nl]
     call muse_print_str
@@ -9208,10 +9243,12 @@ _start:
     call muse_print_str
     jmp .chk_smoke
 .verify_missing:
+    sub rsp,8
     push rax
     lea rdi,[m_verify_warn]
     call muse_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call muse_print_dec
     lea rdi,[m_nl]
     call muse_print_str
@@ -9617,7 +9654,7 @@ _start:
     lea rsi,[m_ts_t0]
     mov eax,SYS_clock_gettime
     syscall
-    PROF_HOST prof_host_begin, kpm_draft
+    PROF_HOST prof_host_begin, kpm_draft, aligned
     mov edi,r13d
     mov esi,r12d
     lea rdx,[m_draft_ids]
@@ -9628,8 +9665,9 @@ _start:
 .df_call_b16:
     call df_draft_b16
 .df_draft_ret:
+    sub rsp,8
     push rax
-    PROF_HOST prof_host_end, kpm_draft
+    PROF_HOST prof_host_end, kpm_draft, aligned
     mov edi,CLOCK_MONOTONIC
     lea rsi,[m_ts_t1]
     mov eax,SYS_clock_gettime
@@ -9641,17 +9679,20 @@ _start:
     sub rax,[m_ts_t0 + 8]
     add [m_draft_ns],rax
     pop rax
+    lea rsp,[rsp+8]
     test rax,rax
     jns .df_draft_ok
     cmp rax,KFD_ERR_WAIT_TIMEOUT
     je .df_wait_hold
     neg rax
+    sub rsp,8
     push rax
     lea rdi,[m_df_err_draft]
     call muse_print_str
     lea rdi,[m_neg]
     call muse_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call muse_print_dec
     lea rdi,[m_nl]
     call muse_print_str
@@ -9663,13 +9704,14 @@ _start:
     lea rsi,[m_ts_t0]
     mov eax,SYS_clock_gettime
     syscall
-    PROF_HOST prof_host_begin, kpm_verify
+    PROF_HOST prof_host_begin, kpm_verify, aligned
     lea rdi,[m_draft_ids]
     mov esi,r12d
     lea rdx,[m_target_preds]
     call muse_forward_b8
+    sub rsp,8
     push rax
-    PROF_HOST prof_host_end, kpm_verify
+    PROF_HOST prof_host_end, kpm_verify, aligned
     mov edi,CLOCK_MONOTONIC
     lea rsi,[m_ts_t1]
     mov eax,SYS_clock_gettime
@@ -9681,16 +9723,19 @@ _start:
     sub rax,[m_ts_t0 + 8]
     add [m_verify_ns],rax
     pop rax
+    lea rsp,[rsp+8]
     test eax,eax
     jns .df_fwd_ok
     neg eax
     mov edi,eax
+    sub rsp,8
     push rdi
     lea rdi,[m_df_err_fwd]
     call muse_print_str
     lea rdi,[m_neg]
     call muse_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call muse_print_dec
     lea rdi,[m_nl]
     call muse_print_str
@@ -9725,6 +9770,7 @@ _start:
 
     lea r8,[m_target_preds]
     mov eax,[r8 + rcx*4]        ; emitted tok_id
+    sub rsp,8
     push rcx
     push r10
     push rax
@@ -9743,6 +9789,7 @@ _start:
     pop rax
     pop r10
     pop rcx
+    lea rsp,[rsp+8]
 
     inc r14d                    ; total_emitted++
     inc ebp                     ; spec_emitted++

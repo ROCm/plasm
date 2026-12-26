@@ -1759,8 +1759,10 @@ kfd_mgpu_enqueue:
     pop rdx
     jmp .prof_back
 .prof_rec:
-    cmp byte [rbx + 0x02],3             ; ext (cluster) packet: +0x30 is dep_signal, never a tag
-    je .prof_back
+    ; Byte 2 is 3 for both a plain 3D dispatch and a cluster packet.
+    ; Use the pending header type so the cluster dependency stays zero.
+    cmp r11b,2
+    jne .prof_back
     mov eax,[g_prof_tag]
     mov [rbx + 0x30],rax
     jmp .prof_back
@@ -3378,3 +3380,8 @@ kfd_mgpu_batch_abort:
     mov eax,231                 ; exit_group
     syscall
     ud2
+
+%ifidn __OUTPUT_FORMAT__,elf64
+[section .note.GNU-stack noalloc noexec nowrite progbits]
+__?SECT?__
+%endif

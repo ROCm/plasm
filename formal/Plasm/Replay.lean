@@ -235,6 +235,11 @@ private def query : Args → Parse String
     let some pos := Ring.pm4Start (← number cap) (← number floor) (← number written)
         (← number budget) (← number keep) | return "refused"
     return toString pos
+  | "pin-path" :: counts => do
+    let values ← counts.mapM number
+    if values.any (fun n => n ≥ 2^32) then throw "invalid pin count"
+    let (out, ok) := Pages.pinPath values
+    return fields (flag ok :: out)
   | ["retain-pair", full, window] => do
     let f ← number full
     let w ← number window

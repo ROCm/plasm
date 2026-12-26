@@ -194,7 +194,9 @@ amd_hdp_flush:
     mov esi,2
     mov edx,REG_NBIO_HDP_MEM_FLUSH
     xor ecx,ecx
+    sub rsp,8
     call amd_wreg32_ip
+    lea rsp,[rsp+8]
 .ret:
     ret
 
@@ -223,7 +225,9 @@ amd_fw_find:
 
 ; Helper: return raw blob base pointer for fw_id (edi) in rax, or 0
 amd_fw_blob_ptr:
+    sub rsp,8
     call amd_fw_find
+    lea rsp,[rsp+8]
     test rax,rax
     jz .none
     mov r8,[amd_fw_pa]
@@ -243,6 +247,7 @@ amd_psp_wait_c2p:
     push r12
     push r13
     push r14
+    sub rsp,8
     mov r12d,edi
     mov r13d,esi
     mov r14d,edx
@@ -268,6 +273,7 @@ amd_psp_wait_c2p:
 .to:
     xor eax,eax
 .ret:
+    lea rsp,[rsp+8]
     pop r14
     pop r13
     pop r12
@@ -389,6 +395,7 @@ amd_psp_load_ip:
     push r12
     push r13
     push r14
+    sub rsp,8
 
     test edx,edx
     jz .skip
@@ -429,6 +436,7 @@ amd_psp_load_ip:
     xor eax,eax
     xor edx,edx
 .ret:
+    lea rsp,[rsp+8]
     pop r14
     pop r13
     pop r12
@@ -503,6 +511,7 @@ amd_smu_send_msg:
     xor edx,edx
     cmp eax,1
     jne .ret
+    sub rsp,8
     push rax
     mov edi,AMD_IP_MP1
     mov esi,1
@@ -510,6 +519,7 @@ amd_smu_send_msg:
     call amd_rreg32_ip
     mov edx,eax                 ; out_param in edx
     pop rax                     ; eax = 1 (PPSMC_Result_OK)
+    lea rsp,[rsp+8]
     jmp .ret
 .no_rsp:
     xor edx,edx
@@ -526,6 +536,7 @@ amd_smu_send_msg:
 amd_smu_set_clk_max:
     push rbx
     push r12
+    sub rsp,8
     mov ebx,edi
     shl ebx,16                  ; clk << 16
     mov edi,PPSMC_MSG_GetDpmFreqByIndex
@@ -561,6 +572,7 @@ amd_smu_set_clk_max:
 .fail:
     xor eax,eax
 .out:
+    lea rsp,[rsp+8]
     pop r12
     pop rbx
     ret
@@ -599,6 +611,7 @@ amd_smu_check_clocks:
     mov r14d,[rbx + SMU_PPCLK_GFXCLK*4]
     mov r15d,[rbx + SMU_PPCLK_UCLK*4]
     mov eax,[rbx + SMU_PPCLK_FCLK*4]
+    sub rsp,8
     push rax
 
     ; Unlock 300W PPT + COMPUTE workload + Tinygrad set_clocks(level=-1) on UCLK/FCLK/SOCCLK/GFXCLK!
@@ -642,6 +655,7 @@ amd_smu_check_clocks:
     call amd_print_dec
     say k_m1a_clk_fclk
     pop rax
+    lea rsp,[rsp+8]
     mov eax,eax
     call amd_print_dec
     say k_m1a_clk_mhz
@@ -658,6 +672,7 @@ amd_smu_check_clocks:
     mov r14d,[rbx + SMU_PPCLK_GFXCLK*4]
     mov r15d,[rbx + SMU_PPCLK_UCLK*4]
     mov eax,[rbx + SMU_PPCLK_FCLK*4]
+    sub rsp,8
     push rax
 
     say k_m1a_clk_post
@@ -668,6 +683,7 @@ amd_smu_check_clocks:
     call amd_print_dec
     say k_m1a_clk_fclk
     pop rax
+    lea rsp,[rsp+8]
     mov eax,eax
     call amd_print_dec
     say k_m1a_clk_end

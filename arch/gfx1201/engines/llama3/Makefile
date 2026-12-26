@@ -64,6 +64,7 @@ $(BUILD)/test_allreduce: $(BUILD)/test_allreduce.o $(BUILD)/kfd_mgpu.o $(BUILD)/
 	ld $(LINK_FLAGS) -o $@ $^
 
 verify: all
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/llama3_main.o $(BUILD)/test_allreduce.o $(BUILD)/test_kernels.o
 	@set -e; for bin in $(KERNEL_BINS) $(TIMED_BINS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $$bin; \
 	done

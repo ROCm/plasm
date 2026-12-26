@@ -7,7 +7,6 @@ import ctypes as ct
 import itertools
 import os
 import random
-import re
 import resource
 import struct
 import subprocess
@@ -23,17 +22,18 @@ from replay import HS, LLVM, PLASM, ROOT, assemble, compare, fields, link, predi
 RUNTIME = Path("arch/gfx1201/runtime")
 KERNELS = Path("arch/gfx1201/tests/hotswap")
 sys.path[:0] = [str(ROOT / p) for p in ("hotswap/tests", "baremetal/tests", KERNELS, "toolchain/verify")]
+import efi_stack
 import hs_sim
 import test_hotswap_bm as bm
 import test_hotswap_core as core
 import x86_call_clobber as x86
 from test_hotswap_core import kbundle as kb
-from x86_stack import check_frames
+from x86_stack import Unwind, check_frames
 
 OBJDUMP = str(LLVM / "llvm-objdump")
 
 
-def fixtures(folder, target, queue, *, real, fixed=256):
+def fixtures(folder, target, queue, *, real, fixed=256, dynamic=0):
     """Use the verifier itself for every positive receipt, including the mock backend."""
     images = {}
     for gen in range(4 if real else 2):
@@ -58,7 +58,7 @@ def fixtures(folder, target, queue, *, real, fixed=256):
             name=sym,
             wg_size=(256, 64, 128, 64)[gen],
             grid_shr=2 if gen == 2 else 0,
-            lds_dyn_max=8192 if gen == 3 else 0,
+            lds_dyn_max=8192 if gen == 3 else dynamic if gen == 1 else 0,
         )
         proof = kb.issue_receipt(image, OBJDUMP, target.name, queue=queue)
         path.with_suffix(".kbn").write_bytes(image)
@@ -362,6 +362,52 @@ class HotSwap(unittest.TestCase):
                 cases.append((fields("faster", sample, base), "ok" if result else "refused"))
         compare(PLASM, cases)
 
+    def test_restricted_history(self):
+        # Compare the default controller with the model before and after
+        # every emergency outcome, including repeated recovery claims.
+        cases = []
+        for registry in ((), ("-DHS_GOLDEN_ONLY",)):
+            with patch.object(core, "BUILD", self.folder):
+                lib = core.build_lib("stop" + str(len(registry)), ("-DHS_TEST_HOOKS", *registry), managed=True)
+            lib.hsm_init.argtypes = self.lib.hsm_init.argtypes
+            lib.hsm_step.argtypes = self.lib.hsm_step.argtypes
+            lib.hsm_init.restype = lib.hsm_step.restype = ct.c_int64
+            with patch.object(self, "lib", lib):
+                for outcome in ("ok", "timeout", "cache", "stream"):
+                    fx, manager = self.controller()
+                    slots = {}
+                    history = [
+                        "recover 1 1",
+                        "stage 0 0 1 ok",
+                        "promote 0 1 1 ok",
+                        "begin 7",
+                        "enqueue 7 1 1 0 256 0 1",
+                        "emergency " + outcome,
+                        "recover 0 1",
+                        "recover 1 0",
+                        "recover 1 1",
+                        "begin 7",
+                        "enqueue 7 1 1 0 256 0 1",
+                        "close 7 1 1",
+                        "finish 7 1 1 1",
+                        "promote 0 1 2 ok",
+                        "release 0 1",
+                        "rollback 0 ok",
+                        "stage 1 1 2 ok",
+                        "emergency ok",
+                        "recover 1 1",
+                        "begin 8",
+                    ]
+                    seen = []
+                    for op in history:
+                        seen.append(self.call_managed(fx, manager, op, slots))
+                        if op.startswith("recover"):
+                            self.assertEqual(fx.log(), [], (registry, outcome, op))
+                            self.assertTrue(seen[-1].startswith("denied "), (registry, outcome, op))
+                    self.assertEqual(fx.stale(), 0)
+                    cases.append(("restricted gfx1201 pm4 | " + " | ".join(history), " | ".join(seen)))
+        compare(HS, cases)
+
     def test_untrusted_permit(self):
         # Use the same well-formed records accepted by the conformance
         # fixture. The default controller must fail even without the
@@ -643,32 +689,53 @@ class HotSwap(unittest.TestCase):
         self.assertEqual(fx.validate(image, receipt=receipt), fx.L["HS_E_DESC"])
 
     def test_loader_lds(self):
-        # Cross both the older 1024-byte and the current 2048-byte
-        # boundaries. AQL must keep the same byte total without a fold.
+        # Offline encoding crosses the disputed boundaries. The loader
+        # checks static and dynamic admission independently of the header.
         target = kb.TARGETS["gfx1250"]
-        cases = []
+        words, admission = [], []
+        bounds = [(n, 0) for n in (0, 1, 512, 513, 1024, 1025, 2048, 2049, 4096, 327680)]
+        bounds += [(0, 1), (0, 2049), (0, 327680), (512, 1024)]
         for queue, kind, backend in (
             (kb.PM4, "pm4", "hs_mock_backend_2"),
             (kb.AQL, "aql", "hs_mock_backend_gfx1250_aql"),
         ):
-            for fixed in (512, 513, 1024, 1025, 2048, 2049, 4096):
-                with self.subTest(kind=kind, fixed=fixed):
-                    images = fixtures(self.folder, target, queue, real=False, fixed=fixed)
+            for fixed, dynamic in bounds:
+                with self.subTest(kind=kind, fixed=fixed, dynamic=dynamic):
+                    images = fixtures(self.folder, target, queue, real=False, fixed=fixed, dynamic=dynamic)
+                    image, receipt = images[1]
+                    rsrc2 = kb.parse_descriptor(image)["rsrc2"]
+                    header = kb.parse_header(image)["rsrc2"]
+                    words.append((fields("lds gfx1250", kind, rsrc2, fixed), str(header)))
                     fx = core.Fixture(self.lib, backend=backend)
                     self.assertEqual(fx.init(), 0)
                     self.assertGreater(fx.golden_add(0, *images[0]), 0)
                     self.assertEqual(fx.seal(), 0)
-                    addr = fx.stage_add(0, *images[1])
+                    fx.reset_mock()
+                    before = fx.entry(0)
+                    rc = fx.validate(image, receipt=receipt)
+                    addr = fx.stage_add(0, image, receipt)
+                    query = fields("image-lds gfx1250", kind, fixed, dynamic)
+                    admission.append((query, "ok" if rc == 0 else "denied"))
+                    if queue == kb.PM4 and (fixed or dynamic):
+                        self.assertEqual((rc, addr), (fx.L["HS_E_LDS"],) * 2)
+                        self.assertEqual(fx.entry(0), before)
+                        self.assertEqual(fx.log(), [])
+                        continue
+                    self.assertEqual(rc, 0)
                     self.assertGreater(addr, 0)
                     self.assertEqual(fx.commit(0, addr), 0)
-                    self.assertEqual(fx.enqueue(0), 0)
-                    self.assertEqual(fx.last()[3], fixed)
-                    rsrc2 = kb.parse_descriptor(images[1][0])["rsrc2"]
-                    actual = fx.last_record()["rsrc2"]
-                    self.assertEqual(fx.entry(0)["rsrc2"], actual)
-                    cases.append((fields("lds gfx1250", kind, rsrc2, fixed), str(actual)))
-                    self.assertEqual(self.lib.hs_sync(fx.ctx_p), 0)
-        compare(PLASM, cases)
+                    if queue == kb.PM4:
+                        fx.reset_mock()
+                        self.assertEqual(fx.enqueue(0, lds=1), fx.L["HS_E_LDS"])
+                        self.assertEqual(fx.log(), [])
+                    for requested in sorted({0, dynamic}):
+                        self.assertEqual(fx.enqueue(0, lds=requested), 0)
+                        self.assertEqual(fx.last()[3], requested or fixed)
+                        self.assertEqual(fx.last_record()["rsrc2"], header)
+                        self.assertEqual(fx.entry(0)["rsrc2"], header)
+                        self.assertEqual(self.lib.hs_sync(fx.ctx_p), 0)
+        compare(PLASM, words)
+        compare(HS, admission)
 
     def test_mock_queues(self):
         tiny = self.folder / "tiny"
@@ -676,7 +743,8 @@ class HotSwap(unittest.TestCase):
         for target in kb.TARGETS.values():
             for q in target.queue_kinds():
                 with self.subTest(target=target.name, queue=q):
-                    images = fixtures(tiny, target, q, real=False)
+                    fixed = 0 if target.name == "gfx1250" and q == kb.PM4 else 256
+                    images = fixtures(tiny, target, q, real=False, fixed=fixed)
                     backend = f"hs_mock_backend_{target.ident}"
                     if target.name == "gfx1250" and q == kb.AQL:
                         backend = "hs_mock_backend_gfx1250_aql"
@@ -891,6 +959,28 @@ class HotSwap(unittest.TestCase):
         for field in [5, 8, 9, 10] if boot else [5, 9, 10]:
             run([None] * (required - 1) + [field])
         compare(HS, cases)
+
+        # Exercise each linked supervisor too. Revoke an actual token.
+        # Neither a repeated emergency nor a supplied restoration bit
+        # can authorize the old handle or start a new batch.
+        req = (ct.c_uint64 * 11)(1, 1, 7)
+        self.assertEqual(lib.hsm_step(manager, req, None), 0)
+        req[8:11] = [args, words, 0]
+        ctl = (ct.c_uint64 * 74)(0, 0, 1)
+        before = packets()
+        for _ in range(2):
+            req[0] = 9
+            self.assertEqual(lib.hsm_step(manager, req, None), 0)
+            stopped = ct.string_at(manager, 72 + 4 * self.lib.L["HS_CELL_CAP"])
+            # Changing the session ID does not make this an unused context.
+            lib.hsm_init.argtypes = self.lib.hsm_init.argtypes
+            lib.hsm_init.restype = ct.c_int64
+            self.assertEqual(lib.hsm_init(manager, struct.unpack_from("<Q", stopped)[0], 2, 2, 3), -2)
+            for op, control in [(10, None), (10, ctl), (10, ctl), (1, None), (submit, bounds), (4, None)]:
+                req[0] = op
+                self.assertEqual(lib.hsm_step(manager, req, control), -2, (boot, op))
+                self.assertEqual(ct.string_at(manager, len(stopped)), stopped)
+            self.assertEqual(packets(), before)
 
     def managed_copies(self, images):
         # Mock GPU addresses allow exercising the inclusive last byte of a span.
@@ -1427,6 +1517,10 @@ hsm_step:
             capture_output=True,
             timeout=30,
         )
+        sections = subprocess.check_output(["readelf", "-SW", obj], text=True, timeout=5)
+        stack = [line for line in sections.splitlines() if ".note.GNU-stack " in line]
+        self.assertEqual(len(stack), 1)
+        self.assertNotRegex(stack[0], r"\s[A-Z]*X[A-Z]*\s")
         names = subprocess.check_output(["nm", "-g", obj], text=True, timeout=5)
         self.assertEqual(
             {line.split()[-1] for line in names.splitlines()},
@@ -1536,7 +1630,7 @@ hsm_step:
                 diff = next(i for i, (a, b) in enumerate(zip(seen, expected, strict=True)) if a != b)
                 self.fail(f"initial page table mismatch at {start + diff:#x}")
 
-    def check_boot_frames(self, symbols, decode, managed):
+    def check_boot_frames(self, image, symbols, decode, managed, *, smp=False):
         # Decode actual instruction ranges, stopping before data. Follow
         # selected routines from the private stack switch. Remaining direct
         # callees have to preserve their caller's frame.
@@ -1548,10 +1642,15 @@ hsm_step:
             ("amd_m2_init", "amd_m2_k_smoke"),
             ("amd_hotswap_run", "k_hsbm_banner"),
             ("ht_run", "ht_s_pass"),
+            ("ht_puts", "ht_open"),
             ("ht_open", "ht_expect"),
+            ("ht_expect", "ht_run"),
         ]
         if managed:
             intervals.extend([("ht_managed_boot", "amd_hotswap_run"), ("hsm_step", "amd_hs_backend")])
+        callbacks = ("worker_check_avx512", "worker_nop", "worker_bar1000") if smp else ()
+        if smp:
+            intervals = list(zip((init, *callbacks), (*callbacks, "gpu_pci_id_table"), strict=True))
         code, names = [], {}
         for owner, end in intervals:
             block = list(decode(owner, end, offsets=True))
@@ -1577,6 +1676,8 @@ hsm_step:
         index = {x.addr: i for i, x in enumerate(code) if x.addr != -1}
         self.assertEqual(len(index) + len(intervals), len(code))
         targets = set()
+        tail_names = ("acpi_shutdown",) if smp else ("acpi_shutdown", "hex", "putdec64", "hs_stage")
+        tails = {symbols[name]: name for name in tail_names}
         for ins in code:
             if not ins.is_branch():
                 continue
@@ -1585,12 +1686,14 @@ hsm_step:
                 if ins.mnemonic == "call":
                     ins.extern = hex(ins.target)
                 else:
-                    self.assertEqual((ins.mnemonic, ins.target), ("jmp", symbols["acpi_shutdown"]))
-                    ins.extern = "acpi_shutdown"
+                    self.assertEqual(ins.mnemonic, "jmp")
+                    self.assertIn(ins.target, tails)
+                    ins.extern = tails[ins.target]
         for name, _ in intervals[1:]:
-            self.assertIn(symbols[name], targets)
+            if name not in callbacks:
+                self.assertIn(symbols[name], targets)
         resume = None
-        if not managed:
+        if not managed and not smp:
             # ht_lost restores the ht_run frame on a lost fence. Follow
             # its continuation at the depth actually saved by ht_run.
             saved = symbols["ht_abort_sp"]
@@ -1599,7 +1702,7 @@ hsm_step:
                 [f"mov rsp,QWORD PTR [{saved:#x}]", f"jmp {symbols['ht_run.lost']:#x}"],
             )
             (store,) = (ins for ins in code if ins.text == f"mov QWORD PTR [{saved:#x}],rsp")
-            resume = (store.addr, index[symbols["ht_run.lost"]])
+            resume = Unwind(store.addr, symbols["ht_lost"], symbols["ht_run.lost"])
         obj = SimpleNamespace(
             insns=code,
             index=index,
@@ -1607,52 +1710,68 @@ hsm_step:
             no_return=lambda _: False,
             path="EFI",
         )
-        check_frames(obj, [(0, 0, True)], terminal="acpi_shutdown", resume=resume)
+        pending = [(0, 0, True)] + [(index[symbols[name]], -8, False) for name in callbacks]
+        check_frames(obj, pending, terminal="acpi_shutdown", resume=resume)
+        if not smp:
+            efi_stack.check_paths(image, symbols, decode, resume=resume)
 
-    def check_takeover(self, image, options, includes):
+    def efi_decoder(self, image, includes, defines, source):
         # A sidecar symbol map supplies offsets only. Compare the complete
         # flat image before trusting the map, then decode the real bytes.
         wrapper = self.folder / "symbols.asm"
-        wrapper.write_text('[map symbols takeover.map]\n%include "efi/entry.asm"\n')
-        path = assemble(self.folder, wrapper, includes=includes, defines=["HOTSWAP_TEST", *options], flat=True)
+        wrapper.write_text(f'[map symbols takeover.map]\n%include "efi/{source}"\n')
+        path = assemble(self.folder, wrapper, includes=includes, defines=defines, flat=True)
         self.assertTrue(image == path.read_bytes())
-        lines = (self.folder / "takeover.map").read_text().splitlines()
-        symbols = {
-            m[2]: int(m[1], 16)
-            for line in lines
-            if (m := re.fullmatch(r"\s*[0-9A-Fa-f]+\s+([0-9A-Fa-f]+)\s+(\S+)\s*", line))
-        }
+        return efi_stack.decoder(path, self.folder / "takeover.map")
 
-        def decode(start, stop, *, offsets=False):
-            output = subprocess.check_output(
+    def test_smp_frames(self):
+        includes = ["baremetal"]
+        image = assemble(self.folder, Path("baremetal/efi/entry_smp_test.asm"), includes=includes, flat=True)
+        symbols, decode = self.efi_decoder(image.read_bytes(), includes, [], "entry_smp_test.asm")
+        self.check_boot_frames(image.read_bytes(), symbols, decode, False, smp=True)
+
+    def check_takeover(self, image, options, includes):
+        symbols, decode = self.efi_decoder(image, includes, ["HOTSWAP_TEST", *options], "entry.asm")
+        self.check_boot_frames(image, symbols, decode, bool(options))
+        # Check which saved words are reported, independent of call alignment.
+        field = f"call {symbols['amd_field_reg']:#x}"
+        self.assertEqual(
+            decode("amd_m2_init.out_mismatch", "amd_m2_init.nop_fail"),
+            [
+                "push rdx",
+                "push rax",
+                "mov esi,ecx",
+                f"lea rdi,[{symbols['k_m2a_mis']:#x}]",
+                field,
+                "mov rsi,QWORD PTR [rsp]",
+                f"lea rdi,[{symbols['k_m2a_exp']:#x}]",
+                field,
+                "mov rsi,QWORD PTR [rsp+0x8]",
+                "add rsp,0x10",
+                f"lea rdi,[{symbols['k_m2a_got']:#x}]",
+                field,
+                f"call {symbols['nl']:#x}",
+                f"jmp {symbols['amd_m2_init.done']:#x}",
+            ],
+        )
+        if options:
+            # Golden LDS and copy checks downstream can mask missing admission
+            # checks. Require the boot image itself to reject before delegation.
+            admission = decode("hsm_step.enqueue", "hsm_step.resources")
+            lost = f"jne {symbols['hsm_step.lost']:#x}"
+            self.assertEqual(
+                admission[4:12],
                 [
-                    "objdump",
-                    "-D",
-                    "-b",
-                    "binary",
-                    "-m",
-                    "i386:x86-64",
-                    "-M",
-                    "intel",
-                    "--no-show-raw-insn",
-                    f"--start-address={symbols[start]}",
-                    f"--stop-address={symbols[stop]}",
-                    path,
+                    "cmp QWORD PTR [r12+0x28],0x0",
+                    lost,
+                    "cmp rax,0x2",
+                    lost,
+                    "cmp QWORD PTR [r12+0x48],0x138b",
+                    lost,
+                    "cmp QWORD PTR [r12+0x50],0x0",
+                    lost,
                 ],
-                text=True,
-                timeout=5,
             )
-            instructions = []
-            for line in output.splitlines():
-                if m := re.match(r"^\s*([0-9a-f]+):\s+(.+)$", line):
-                    asm, _, addr = m[2].partition("#")
-                    if addr:
-                        asm = re.sub(r"\[rip[^\]]*\]", f"[{int(addr, 16):#x}]", asm)
-                    text = " ".join(asm.split())
-                    instructions.append((int(m[1], 16), text) if offsets else text)
-            return instructions
-
-        self.check_boot_frames(symbols, decode, bool(options))
         init = "runtime_init_cpu_and_paging"
         load = init + ".load_cr3"
         mapper = "rt_map_2m_range"
@@ -1691,6 +1810,7 @@ hsm_step:
             "cpuid",
             "test edx,0x100000",
             f"je {reject:#x}",
+            "sub rsp,0x8",
             "xor edi,edi",
             "movabs rsi,0x1000000000",
             "mov edx,0x83",
@@ -1703,6 +1823,7 @@ hsm_step:
         self.assertEqual(
             decode(load, mapper),
             [
+                "lea rsp,[rsp+0x8]",
                 "mov ecx,0xc0000080",
                 "rdmsr",
                 "or eax,0x800",
@@ -1724,7 +1845,9 @@ hsm_step:
                 "lea r8,[0x1000]",
                 f"lea r9,[{len(image):#x}]",
                 f"lea r10,[{end:#x}]",
+                "sub rsp,0x8",
                 f"call {symbols['rt_try_map']:#x}",
+                "lea rsp,[rsp+0x8]",
                 f"jb {reject:#x}",
                 "ret",
             ],

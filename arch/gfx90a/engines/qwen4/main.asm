@@ -309,16 +309,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 
 ; print_u64(rdi = val)
 print_u64:
@@ -1873,6 +1876,7 @@ qwen4_mtp_step:
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
     mov r14,rdx                 ; h_in_va
+    sub rsp,8
     push rcx                    ; [rsp] = flags
     mov rbx,[g_state]
 
@@ -2231,6 +2235,7 @@ qwen4_mtp_step:
 
 .mtp_tail:
     pop rcx                     ; flags
+    lea rsp,[rsp+8]
     mov r12d,ecx
     test ecx,1                  ; do_lm_head
     jz .mtp_sync
@@ -2967,14 +2972,18 @@ qwen4_forward_batch4:
     mov [r9+0x70],rdx           ; S_out[t] + this = g_b4_bases[t] + ST_GDN_CONV + idx*0x18000
 %ifdef B8_HALVES
     PF_SET r9, 0x78, 4
+    sub rsp,8
     push r9
     ENQ_PF KSLOT_GDN_CONV_DELTA_B8, (256*256), 256, 7424, 1   ; both halves: tokens 4..7 in a second pass
     pop r9
+    lea rsp,[rsp+8]
 %else
     PF_SET r9, 0x78, 4
+    sub rsp,8
     push r9
     ENQ_PF KSLOT_GDN_CONV_DELTA_B4, (256*256), 256, 7424, 1
     pop r9
+    lea rsp,[rsp+8]
     ENQ KS_GDN_NG, (128*64), 64, 0, 1
 %endif
 %else

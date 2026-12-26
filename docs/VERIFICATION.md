@@ -86,38 +86,202 @@ the actual entry stack in an instrumented dispatch wrapper. It stops enqueue and
 separate CPU fixture runs the profiler with synthetic timestamps and
 checks the emitted dispatch, host records, code bytes and statistics.
 
-The [EFI checks](../tests/verification/test_hotswap.py) decode the raw and
-managed hot-swap images using a symbol map from a byte-identical second
-assembly. Starting at the private stack switch, they follow direct branches
-in the entry path, GPU probe, M1 and M2 initialization, hot-swap runner,
-`ht_run`, `ht_open` and the managed boot client and step where present. The
-raw fence-loss continuation is checked at the depth of the stack save.
-This assumes the saved pointer survives until use. The test checks call
-alignment in these routines and balance at their returns. It does not
-verify the firmware ABI as a whole, the bodies of other callees, interrupts,
-the initial stack from UEFI or the processor's switch to the new stack.
+The [EFI checks](../tests/verification/test_hotswap.py) trace both
+replacement images from the private stack switch. They check the probe,
+M1, M2, replacement runner and shared test routines. The
+[image checker](../toolchain/verify/efi_stack.py) follows direct branches
+beyond those routines. It decodes the seven relative backend offsets and
+the empty rebind slot and starts each callback at System V entry depth.
+The raw fence-loss path resumes at the depth of the saved stack, assuming
+the saved pointer survives. The five inference image targets in the
+[firmware build](../baremetal/Makefile) run the same direct branch check.
+Each check uses a symbol map from a second, byte-identical assembly.
 
-The [stack checker](../toolchain/verify/x86_stack.py) also starts at
-Linux process entry in the gfx1201 Qwen4 default, stdin and continuous
-batching main objects and the gfx950 GLM-5.3 Flash main object. Linux
-enters `_start` with a 16-byte aligned stack. A call pushes an eight-byte
-return address. Following these paths exposed misaligned calls in the old
-default objects, including 50 Qwen4 calls to `kfd_enqueue_checked` and
-21 GLM calls to `kfd_enqueue`. Counts depend on the build configuration
-and which paths are reachable. The revised frames align calls while
-keeping saved values at their expected offsets.
-The default builds check 383, 391, 445 and 168 reachable call sites,
-respectively. Qwen4's terminal error handler aligns the stack before
-printing. The stdin engine can jump to the stack-free `exit_group(5)`
-stub, whose instructions are checked separately.
+| EFI image | Reachable call sites in the checked build | Direct calls into the compiled drafter |
+| --- | ---: | ---: |
+| Raw replacement | 705 | 0 |
+| Managed replacement | 500 | 0 |
+| Qwen3 | 460 | 0 |
+| Qwen4 | 891 | 0 |
+| Qwen4 DFlash2 | 1,004 | 9 |
+| Qwen4 EXL3 INT8 | 911 | 6 |
+| Qwen4 EXL3 INT8 B16 | 946 | 9 |
 
-The engine checks run in the corresponding Make verification targets.
-They exclude unreachable routines, callees defined in other objects and
-variants outside each build. They do not check saved values or general
-instruction semantics. A separate test limits explicit KFD memory operands
-to reviewed scalar operations, unaligned vector moves and specific streaming
-loads. The latter assume aligned profiler signal and code buffers. That test
-does not trace pointer origins, aliases or implicit accesses.
+The checks found misaligned calls in the shared console, driver helpers,
+ring management, backend and inference bodies. The repaired mapper
+preserves the carry from its inner call so a failed map still stops boot.
+The Qwen4 fatal path discards an arbitrary caller frame before printing.
+The DFlash2 quantizer masks the stack to a 32-byte boundary. Its checked
+prologue saves RBP. Either possible rounding gives the same alignment at
+a call, and the epilogue uses RBP to recover the original depth. This
+assumes the callee preserves RBP.
+
+The checker follows a call into assembly at its decoded address. For
+indirect calls and the compiled drafter it checks alignment at the call
+site only. It checks depth at reachable assembly returns. This leaves
+the original UEFI stack, execution of the switch, interrupts, other
+processors, aliases to saved data, indirect targets, stack capacity and
+unbuilt configurations outside the argument. Neither these checks nor
+the [drafter layout check](../toolchain/verify/efi_drafter.py) establish
+correct GPU execution.
+
+The three inference images with a CPU drafter also check the count
+printed after `smp_init`. The test decodes its load of `smp_online_cnt`
+and checks the save and reload of that result across the banner call
+before `putdec64`. It assumes the count is accurate and the print
+helper preserves the caller's saved word.
+
+A separate flat-image check starts at the private stack switch in the
+[SMP fixture](../baremetal/efi/entry_smp_test.asm). It also starts each
+of its three callbacks at the System V function entry depth. It checks
+their direct call sites and returns. It does not establish processor
+startup, the calling context on each processor or barrier progress.
+The service stubs in the handoff probe flag a ninth call, a wrong map
+buffer size or a stale key without indexing outside the supplied array.
+
+The [stack checker](../toolchain/verify/x86_stack.py) starts at Linux
+process entry in the following main objects during `make verify`.
+Linux enters `_start` with a 16-byte aligned stack. A call pushes
+an eight-byte return address. Counts refer to distinct reachable call
+sites in the stated build. They can change with the configuration.
+
+| Architecture | Main object or configuration | Calls checked per object |
+| --- | --- | --- |
+| gfx1201 | Qwen4 default, stdin and continuous batching at each of PF_C 128, 256 and 512 | 383, 391, 445 |
+| gfx1201 | Same three Qwen4 programs with PF disabled | 366, 374, 477 |
+| gfx1030 | Qwen4 default | 210 |
+| gfx90a, gfx942, gfx950 | Qwen4 default, in architecture order | 220, 221, 220 |
+| gfx90a, gfx942, gfx950 | GLM-5.3 Flash | 168 each |
+| gfx90a, gfx942, gfx950 | GLM-5.3 744B host harness | 6 each |
+| gfx1201 | Raw Linux hot-swap test | 278 |
+| gfx1030, gfx1201 and gfx1250 | Single-device smoke | 17 each |
+| gfx1201 and gfx1250 | Multi-device smoke | 36 and 19 |
+| gfx90a, gfx942 and gfx950 | Wave64 smoke | 27, 27 and 25 |
+| gfx1030, gfx1201, gfx90a, gfx942, gfx950 | Dense test harness | 25 each |
+| gfx1030 and gfx1201 | Qwen4 DFlash2 benchmark | 86 each |
+| gfx1030 | Qwen4 DFlash2 main and CPU drafter | 226, 229 |
+| gfx1201 | Qwen4 DFlash2 main and CPU drafter | 225, 228 |
+| gfx1030 and gfx1201 | Qwen4 EXL3 main and CPU drafter | 241, 244 |
+| gfx1201 | Qwen4 EXL3 INT8 main and CPU drafter | 239, 242 |
+| gfx1201 | Qwen4 EXL3 INT8 B16 main and CPU drafter | 267, 273 |
+| gfx90a, gfx942, gfx950 | Dispatch benchmark | 23, 21, 21 |
+| gfx90a, gfx942, gfx950 | Kernel test harness | 23, 23, 22 |
+| gfx90a, gfx942, gfx950 | Kimi K3 and MiniMax host harnesses | 6 each |
+| gfx1100 and gfx1151 | P1 smoke | 51 each |
+| gfx1151 | Qwen4 placeholder links, main and unit test | 386, 392 or 394 in main and 8 in the test |
+| gfx1201 | Managed copy with system memory or VRAM | 14 each |
+| gfx1201 | Llama3 main, all-reduce and kernels tests | 111, 93, 35 |
+| gfx1201 | Muse Glimmer default and continuous batching | 157, 156 |
+| gfx1201 | Muse Glimmer TP1 standalone and serving | 184, 160 |
+| gfx1201 | Muse Glimmer TP2, TP4 and TP8 standalone and serving | 188, 164 for each pair |
+| gfx1250 | Ergo, GLM-5.3 744B and GLM-5.3 Flash | 146, 125, 176 |
+| gfx1250 | Kimi K3 and MiniMax M3.1 | 52, 135 |
+| gfx1250 | Muse Spark and its DFlash2 benchmark | 546, 60 |
+
+Before the frame repairs, the default gfx1201 Qwen4 object had 50
+misaligned calls to `kfd_enqueue_checked`. Each Wave64 GLM-5.3 Flash
+port had 21 misaligned calls to `kfd_enqueue`. The Qwen4 and Glimmer terminal error
+handlers align the stack before printing, including when callers jump
+there at different depths. The gfx1201 stdin engine can jump to the
+stack-free `exit_group(5)` stub. Its instructions are checked separately.
+The resolver test assembles all five copies of `mp_resolve_path` and
+checks their six call sites under ordinary System V entry.
+
+The DFlash2 and EXL3 checks include the layer loops, checkpoint copies
+and timing helpers. The CPU drafter variants use the assembly objects
+before the linker renames `_start`. Their C bridge must jump to that
+entry on a 16-byte aligned stack. The check starts at the assembly
+entry and does not follow the C code. The five dense test harnesses
+also check the failure path that calls the KFD diagnostic routines.
+
+The [smoke test backend](../tests/verification/smoke_failure.asm)
+injects initialization refusal and a wrong lane value in the six
+single-device entries above and the gfx1250 multi-device entry. The host
+test checks alignment at the print routines, both diagnostic arguments
+and the exit status. In the two EFI images a separate check follows
+the decoded loads of the expected and observed smoke results. These
+checks do not induce a device fault.
+
+The Linux raw test and both EFI tests share the result verifier.
+The raw paths also share reporting helpers. All three functions align
+the stack before calling other routines. For Linux the checker decodes
+the prologue and validates the save and restore relocations against
+`ht_abort_sp`. For raw EFI it checks the corresponding absolute addresses
+in the decoded instructions. Both checks follow the fence-loss jump
+at the depth of the save in `ht_run`. They assume that the saved value
+is intact and belongs to the active run.
+
+Separate checks cover Qwen4 with `MTP_K=5` on gfx1030 and the three
+Wave64 targets, plus individual `SAMPLING=1` and `DF2=1` builds on
+Wave64. In a clean copy for each variant, use the Qwen4 directory
+under the target and run the following commands. Substitute
+`SAMPLING=1 build/main_smp.o` or `DF2=1 build/main.o` for the two Make
+arguments on Wave64, keep `build/kfd.o` and check the corresponding object.
+
+```sh
+make MTP_K=5 build/main.o build/kfd.o
+python3 -I ../../../../toolchain/verify/x86_stack.py build/main.o
+```
+
+### Caller coverage and limits
+
+A clean standard matrix produced 88 object paths under `arch/` with a
+global `_start`. The checks include all 88. They run on each of the
+11 gfx1151 link configurations before the next build overwrites the
+same two object paths. Checking just the final pair would miss the three
+calls from `run_draft_lmh` in each of the ten configurations that use the
+draft screen. Those links use placeholder kernels and must
+never be executed. The separate gfx1100 link script checks its six
+configurations the same way. It is outside the standard matrix. The
+checks start from the entry object alone.
+They do not visit every routine in other objects, prove argument or
+register values, check every possible flag combination or establish
+end-to-end ABI conformance.
+
+For engine objects and the seven EFI images above, the checker follows
+the registers pushed at each
+stack offset and keeps different save histories separate at a branch join.
+Outside the separately recognized decimal loops, each `pop` must consume a
+slot created by a `push`. A pop into RBX, RBP or R12 through R15 requires
+the same source register. A scratch register may receive another register's
+value. The EXL3 B16 firmware also pushes an eight-byte memory operand
+and must pop back to that same address. The DFlash2 timeout diagnostic
+restores RAX before copying the low 32 bits of the ring read index to EBX
+for the twelve-dword dump.
+
+For example, moving the alignment pad after the push of RDX in
+`qwen4_forward_token` leaves calls aligned but makes the pop into RAX read
+padding. The checker rejects that path in the default and stdin builds.
+Continuous batching does not reach that routine. This check tracks the
+source of a slot. Stores through memory aliases can still corrupt the value.
+
+A branch to `kfd_batch_abort`, `kfd_mgpu_batch_abort` or `l3_fail` can
+abandon a frame because those routines make no calls, do not use the
+stack and terminate the process or thread. The checker requires the
+branch relocation to target the entry exactly. It verifies the code
+bytes and absence of relocations in the exit routine in the adjacent
+`kfd.o`, `kfd_mgpu.o` or `llama3_io.o`. Keep that companion file when
+checking an object separately. This assumes the link uses the checked
+definition and that the exit system call is terminal. Tests substitute
+a return and offset the target to check both failure cases.
+
+The earlier caller inventory was incomplete. In addition to the
+Wave64 GLM ports, the four resolver copies and the Qwen4 variants,
+violations reached KFD through dense and DFlash2 tests, EXL3, Llama3,
+Glimmer, Wave64 benchmarks, several gfx1250 engines and smoke diagnostic
+paths. In particular, following the conditional branch past a possible
+abort in gfx1250 GLM Flash exposed further calls inside a token step.
+Its seventh FP8 argument now occupies the first eight bytes of a 16-byte
+stack reservation. The callee still reads it at the same offset.
+
+A separate test limits explicit KFD memory operands to reviewed scalar
+operations, unaligned vector moves and specific streaming loads. The
+latter assume aligned profiler signal and code buffers. This helps
+explain why some misaligned callers can run successfully. It cannot
+establish ABI safety because it does not trace pointer origins, aliases,
+implicit accesses or arbitrary callees.
+
+### Build and tool checks
 
 The [build tests](../tests/verification/test_build.py) pass small input files
 through the actual Make recipes and their parent targets. They isolate one
@@ -440,10 +604,34 @@ system calls and device setup. On gfx1201 it also checks the saved fence
 position and pending flush flag directly. Four single-device cache tests
 start one byte above the target granule and check for two units after a
 one-byte request. The gfx1250 test requires zero and rejects a one-byte
-request. The
-[loader probe](../tests/verification/test_hotswap.py) issues receipts for
-seven static sizes from 512 through 4,096 bytes and compares the live
-mock launch record against Lean for both gfx1250 queue kinds.
+request.
+
+A separate gfx1250 PM4 test marks entry to reservation and sync on a
+1,024-word ring. The producer is at the last word. A valid request
+either pads and wraps or calls the test sync on a full ring. Nonzero
+fixed and requested sizes are rejected separately before either entry,
+with unchanged producer, floor and ring bytes. It repeats with a warm
+descriptor key, including a deliberately corrupted nonzero cached size.
+
+The [loader probe](../tests/verification/test_hotswap.py) checks 14
+pairs of static size and dynamic maximum for each gfx1250 queue kind,
+including zero, the disputed boundaries and the target maximum. It
+compares the offline header with Lean independently of installation.
+A receipt can describe a nominal PM4 encoding that the loader refuses.
+Validation and staging reject nonzero PM4 bounds with `HS_E_LDS`.
+The probe checks that rejection leaves the active entry intact and
+calls no mock operation. The separate core test also rejects a golden
+image with nonzero static LDS. For admitted images the probe checks
+the actual mock launch record and requested byte count. The AQL backend
+still accepts nonzero LDS. The PM4 backend accepts a zero-sized image
+and refuses a later one-byte request.
+
+The [compatibility predicate](../formal/hotswap/HotSwap/Contract.lean)
+requires both bounds to be zero on gfx1250 PM4. The theorem
+`HotSwap.pm4_zero_lds` proves that even the requested and effective
+sizes are zero for a successful raw launch of a compatible record.
+Only gfx1201 has a device replacement backend. Neither the receipt
+nor these mock launches qualify the gfx1250 field unit.
 
 [The AQL probe](../tests/verification/aql.asm) checks a packet at wrap, including
 grid, block, descriptor, argument pointer and LDS. The Wave64 caller supplies
@@ -492,6 +680,11 @@ Lean compares the plain 1D launch cases with the target limits. The raw
 writer still accepts plain AQL shapes beyond the verified whole-wave,
 rounded-grid subset. The separate hosted comparison checks clustered
 packet bytes, including packed 1D precedence over global dimensions.
+With profiling enabled, the writer uses the pending packet type to
+distinguish a plain 3D dispatch from an extended dispatch. Byte 2
+can be 3 in both. Host tests check that the ordinary recording gets
+its tag at byte 48 and the extended recording keeps its dependency
+field zero, with both cold and seeded descriptor caches.
 Cluster sizes must be 1 through 16 on each axis. The writer checks exact
 division and rejects y or z cluster counts above 65,535. Clustered packet
 semantics and execution on a physical gfx1250 remain unverified.
@@ -516,6 +709,15 @@ wrap, profiling and overlong recordings. The separate single-device
 `kfd_mgpu_enqueue_ib` streams one packet at a time. The probe exercises
 a full lap plus one packet there. A stall during streaming can still
 leave a published prefix. The queue counts only complete packets.
+
+The [DSV4.1 engine](../arch/gfx1250/engines/dsv41_flash/host/engine/dsv41_engine.c)
+rejects parallel enqueue before preparation in device builds. The
+server rejects a nonzero `--par-enqueue` before opening the model or
+device. The rank workers can still prepare arguments. A slow reservation
+can publish every queue, including one another worker is filling. The
+worker submission path is therefore compiled only for fake queues.
+The host check exercises the engine refusal and a fake-build control.
+It does not establish serialization by other callers.
 
 This requires a serialized producer, truthful monotone read indices and
 live immutable input arrays and recordings of the stated lengths, with
@@ -769,15 +971,38 @@ exit path. Device teardown after a timeout still needs qualification.
 and 0 for an invalid, free or saturated page. Retain and release use the
 low 32 bits of the page ID for both bounds and addressing. A subprocess
 sets bit 55 in the argument register and checks allocation order after
-shared and final releases. Tests include the final legal
+shared and final releases. Both this test and the page history put a
+nonzero count just past the final page and check that an out-of-range
+retain or release leaves it intact. Tests include the final legal
 retain and refusal at 65,535, plus rollback on failed acquisition. A failed
 scheduler hit falls back to cold prefill. The radix and restore paths must
 publish only references they have acquired. The lease proof relates successful
 retention followed by restore finish to a surviving reference. Clients still
 must release only references they own.
 
+**Host and radix pins.** These are separate 32-bit reader counts. A
+ready host page or a live node may have zero readers. Under serialized
+access, `host_tier_pin` now returns 1 for acquisition and 0 for refusal.
+A run lookup stops before the first page it cannot pin. The caller owns
+only the returned prefix. `radix_pin_path` preflights the entire path
+before incrementing counts or changing recency. It returns 0 for a dead
+node, invalid parent, cycle or saturated count, and 1 for a pinned path.
+Only a successful acquisition requires an unpin. Callers that previously
+treated either pin routine as void must check its result.
+
+The scheduler releases both pool references for each acquired pair
+and falls back to cold prefill on path refusal. Restore planning unwinds
+earlier host and resident pins if the window or final path cannot be
+acquired. [Pages.pin_exact and Pages.pin_saturated](../formal/Plasm/Serving/Pages.lean)
+cover exact increment, the 32-bit bound, count restoration and refusal
+without change on a stable list of distinct records. The [replay tests](../tests/verification/test_serving.py)
+seed boundary counts directly, compare host and path pins, check list
+membership and observe both caller failures. These checks assume a stable
+tree and an owner that releases each pin once after completion. They do
+not establish a workload that can accumulate billions of readers.
+
 The [source inventory](../tests/verification/test_serving.py) checks named
-restore and page clients in assembly and C-family files under `arch`,
+restore, page and pin clients in assembly and C-family files under `arch`,
 `baremetal`, `hotswap` and `serving`. The DSV4.1 adapter is the only
 production restore owner found. Page ownership passes through the pool,
 scheduler, radix tree, host tier and offload assembly. The [object
@@ -933,10 +1158,23 @@ launch with that token to the record at opening, across arbitrary intervening ev
 Ordinary changes are refused until explicit close and a completed finish. Success
 requires a drain, at least one submission and no lost dispatches. A lost token
 can never issue another packet or finish successfully. Emergency rollback revokes
-the token. Either an emergency or a failed stream rebuild blocks new batches
-until idle, invalidation and checkpoint restoration are reported. Each new
-publication, emergency or successful recovery requires a fresh clear before
-fetch. Only an accepted packet can discharge that obligation.
+the token. An emergency or failed stream rebuild stops admission. Only the
+hosted conformance build can resume on reported idle, invalidation and
+checkpoint restoration. Each new publication, emergency or successful test
+recovery requires a fresh clear before fetch. Only an accepted packet can
+discharge that obligation.
+
+The default build follows `Managed.withoutAuthority`. Starting with the
+initial registry, `golden_packet` proves that every accepted packet in this
+model names the golden record for its slot. After an emergency,
+`emergency_stop` proves that every later non-emergency request is denied
+without changing state, even across further emergency attempts. These
+statements assume exclusive management of a freshly sealed registry.
+The host compares histories on ordinary and golden-only registries for all
+four emergency outcomes. It also checks refusal to resume in the linked
+Linux supervisor and the simulated firmware. This checks admission only.
+Work already issued may still access memory.
+
 The general controller relies on the caller to submit the entire intended
 step, route all writers through admission and keep buffers pinned. Its
 nonempty check cannot detect a missing call from an engine that closes early.
@@ -992,9 +1230,11 @@ Do not mix raw calls or another manager with this session.
   the four ordered reports, expiry, distinct reviewer, qualification and revocation.
   `hsm_faster` checks a supplied pair of medians separately. The promotion path
   trusts the evaluator's timing report.
-* After emergency or failed stream rebuild, the supervisor must restore the
-  external checkpoint and report restoration. Recovery also requires successful
-  quiescence. The controller cannot reconstruct missing engine state.
+* After an emergency or failed stream rebuild, keep the session stopped.
+  Retrying emergency rollback can complete a drain. It cannot restore
+  serving state or reopen the session. Keep every buffer pinned until
+  quiescence is established. Follow the [recovery requirements](QUALIFICATION.md#stop-and-recover)
+  before bringing up a fresh context. Never reinitialize a running one.
 
 The supervisor must own all pointers, authenticate callers and evidence, keep
 request and control memory stable, pin data through completion and enforce
@@ -1004,9 +1244,11 @@ try stale handles and replay old evidence. Both hosted gfx1201 backends exercise
 managed golden dispatch, promotion with synthetic reports, dispatch, rollback
 and return to golden. These are test integrations.
 
-The default controller rejects `HM_PROMOTE` even if supplied with every
-field of a well-formed test permit. The separate `HS_TEST_PERMITS` build
-exercises the model's authorization predicate with synthetic records.
+The default controller rejects `HM_PROMOTE` and `HM_RECOVER` without
+reading a supplied permit or restoration flag. The separate `HS_TEST_PERMITS`
+build exercises authorization and recovery with synthetic records.
+In that build a claimed restoration and successful quiescence allow
+admission to resume. The claim is an input to the model.
 The flat supervisor and firmware refuse to assemble in that mode.
 Both managed images also restrict the underlying registry commit to the
 slot's golden address. This prevents unqualified selection in those
@@ -1096,6 +1338,7 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `vm capacity`, `private-vm capacity`, `boot` | VM uses `map va pa size system execute write` and `walk va`. Private VM refuses system pages and overlapping physical write and execute access. Boot accepts `service`, `exit current`, `edit`, `ack version`, `dispatch`, `timeout`. |
 | `pages capacity` | `alloc`, `retain id`, `release id` report free count and each reference count. Replay caps the pool at 256 pages. `pages 1 refs` initializes one page with a 16-bit count for boundary tests. |
 | `restore` or `restore lastGeneration` | Start from an idle slot. `start queued refusedNext`, `complete id`, `cancel id`, `finish id` report generation, busy, pending and cancelled. |
+| `pin-path counts…` | A nonempty list of 32-bit counts in leaf-to-root order, or one ready host page. Returns success and the resulting counts. |
 | `restore-id slot generation` | Positive signed ID or refusal. |
 | `renew held copies slots…` | Encode each slot as twice its generation plus a busy bit. Returns the cleared generations or refusal. In a `restore` history use `renew held copies` for the current slot. |
 | `retain-pair full window` | Input one reference count per pool. Returns a success bit and the resulting counts after both retains or compensation. |
@@ -1133,10 +1376,17 @@ copy image with 256 threads per group and 512 rounded threads.
 * `hs-replay` accepts `layout actual total entry code guard cell flags generation`
   or a history headed by `raw gpu queue [no-rebind]`, `raw-copy gpu queue`,
   `batch gpu queue` or `copy gpu queue`.
+  The `image-lds gpu queue fixed dynamic` query tests admission of a
+  fixture with the two supplied LDS bounds and a matching receipt.
+  It returns `ok` or `denied`. For gfx1250 PM4 the generation-one
+  history fixture uses zero static LDS so it can still be installed.
   The separate `fixed-batch required [checks...]` query takes a required
   count of one or two and up to 4,096 success bits in submission order.
   It returns `success` or `failed` for the extra finish guard.
-  The latter two exercise the managed interface. These are symbolic fixtures.
+  The `batch` and `copy` histories exercise the managed conformance
+  interface with synthetic evidence. Use `restricted gpu queue` for
+  the same operations as `batch` with promotion and recovery disabled.
+  These are symbolic fixtures.
 * Use `stage cell slot generation evidence`, `release cell serial`, `rollback slot outcome`
   and `emergency outcome`. Evidence can be `ok`, `changed`, `writable`, `untrusted`,
   `rules` or `queue`. Outcomes can be `ok`, `timeout`, `cache` or `stream`.

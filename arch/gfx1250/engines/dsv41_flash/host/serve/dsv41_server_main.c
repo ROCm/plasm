@@ -282,6 +282,12 @@ int main(int argc, char **argv) {
                                "[--blobs D:D] [--lut FILE] [--synthetic-405] [--seed N] [--steps N]\n", argv[0]); return 2; }
 #undef ARG
     }
+#ifndef SV_DRY
+    if (par_enqueue) {
+        fprintf(stderr, "server: --par-enqueue requires the dry server with fake KFD\n");
+        return 2;
+    }
+#endif
     /* ctx + 64 RoPE / index positions (verify width, noise) stay within the 2^20 index limit */
     if (!model_dir || !lut_path || !blob_arg[0] || !max_reqs || max_reqs > SV_MAX_REQS || ctx < 256 || ctx > (1u << 20) - 64 || port > 65535) {
         fprintf(stderr, "server: --model, --lut, --blobs required; 1 <= max-reqs <= %u; 256 <= ctx <= 2^20 - 64\n", SV_MAX_REQS);
@@ -506,8 +512,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (host_threads && dsv41_engine_threads(&e, 1)) { fprintf(stderr, "server: host worker threads\n"); return 1; }
-    /* each worker fills its GPU's queue (serial while the profiler is attached); off by default until the
-     * GPU A/B: a queue-writer race would corrupt AQL packets */
+    /* Only the dry server accepts parallel submission. */
     e.par_enqueue = host_threads && par_enqueue;
     if (readback) {   /* stage step results into coherent host memory with one seg-copy launch per rank */
         FILE *bf = fopen(seg_blob, "rb");

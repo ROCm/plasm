@@ -409,7 +409,7 @@ amd_print_dec:
     push rbx
     push rcx
     push rdx
-    sub rsp,24
+    sub rsp,16
     mov rbx,rsp
     xor ecx,ecx
     test eax,eax
@@ -432,7 +432,7 @@ amd_print_dec:
     call emit
     test ecx,ecx
     jnz .emit_lp
-    add rsp,24
+    add rsp,16
     pop rdx
     pop rcx
     pop rbx

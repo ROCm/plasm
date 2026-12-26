@@ -326,9 +326,11 @@ q4_print_dec:
     ret
 
 q4_fatal:
-    push rdi
+    and rsp,-16                         ; terminal jump from arbitrary depth
+    sub rsp,16
+    mov [rsp],rdi
     say k_q4_fatal
-    pop rax
+    mov rax,[rsp]
     call hex
     call nl
     jmp halt
@@ -609,7 +611,7 @@ q4_gg_find_tensor_req:
     add rsp,8
     ret
 .miss:
-    pop rdi
+    mov rdi,[rsp]
     call puts
     call nl
     mov rdi,0xDEAD0001
@@ -1032,9 +1034,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_gate_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_gate_exp],rax
 
@@ -1049,9 +1053,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_up_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_up_exp],rax
 
@@ -1066,9 +1072,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_down_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_down_exp],rax
 
@@ -1531,7 +1539,9 @@ q4_vslot:
     ret
 
 q4_vid:
+    sub rsp,8
     call q4_vslot
+    lea rsp,[rsp+8]
     test edx,edx
     jz .bad
     lea eax,[rdx-1]
@@ -1604,13 +1614,16 @@ q4_tok_init:
     dec rdx
     call q4_vid
     shl rax,32
+    sub rsp,8
     push rax
     mov rsi,r14
     lea rdx,[r13+8+r15]
     sub rdx,rsi
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
     or r10,rax
+    sub rsp,8
     push r10
 
     lea rsi,[r13+8]
@@ -1628,6 +1641,7 @@ q4_tok_init:
     lea rsi,[q4_merge_buf]
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
 
     mov rdx,Q4_FIB_MULT_64
     imul rdx,r10
@@ -1828,6 +1842,7 @@ q4_encode_piece:
     ret
 
 q4_encode_text_zstr:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rsi
@@ -1860,6 +1875,7 @@ q4_encode_text_zstr:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 .is_alnum:
     cmp dl,'A'
@@ -1884,6 +1900,7 @@ q4_encode_text_zstr:
     ret
 
 q4_tok_encode_chat_prompt:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rdi
@@ -1923,9 +1940,11 @@ q4_tok_encode_chat_prompt:
     shr rax,2
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 q4_tok_print:
+    sub rsp,8
     push rbx
     push r12
     cmp edi,Q4_N_VOCAB
@@ -1971,6 +1990,7 @@ q4_tok_print:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -1986,12 +2006,16 @@ q4_tok_print:
 ; arrive: they do not return then.
 ; They preserve what amd_m2_ring_append preserves (everything but rax, rdx and rsi).
 q4_ring_put:
+    sub rsp,8
     call amd_m2_ring_append
+    lea rsp,[rsp+8]
     test eax,eax
     jnz q4_ring_lost
     ret
 q4_ring_submit:
+    sub rsp,8
     call amd_m2_submit
+    lea rsp,[rsp+8]
     test eax,eax
     jnz q4_ring_lost
     ret
@@ -2004,6 +2028,7 @@ q4_flush_ring:
     cmp dword [q4_queued_disps],0
     je .ret
     push rbx
+    sub rsp,8
     push r12
     push rdi
     push rsi
@@ -2070,6 +2095,7 @@ q4_flush_ring:
     pop rsi
     pop rdi
     pop r12
+    lea rsp,[rsp+8]
     pop rbx
 .ret:
     ret
@@ -2079,7 +2105,9 @@ q4_flush_ring:
 q4_ka_alloc:
     cmp dword [q4_queued_disps],Q4_MAX_BATCH_DISPS
     jb .ok
+    sub rsp,8
     call q4_flush_ring
+    lea rsp,[rsp+8]
 .ok:
     push rax
     mov eax,[q4_ka_idx]
@@ -2101,6 +2129,7 @@ q4_ka_alloc:
 
 ; q4_init_sh_state() - Emit invariant SH regs once + initial I$/L2/V$/K$ acquire
 q4_init_sh_state:
+    sub rsp,8
     push rbx
     push rbp
     mov dword [q4_last_kid], -1
@@ -2152,6 +2181,7 @@ q4_init_sh_state:
     call q4_ring_put
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
@@ -2267,7 +2297,9 @@ q4_dispatch_b:
 ; q4_run_quant_q8_1(rdi=out_q8_1, rsi=in_f32, edx=K, r9d=barrier)
 q4_run_quant_q8_1:
     mov r8d,r9d                         ; barrier
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],edx
@@ -2279,7 +2311,9 @@ q4_run_quant_q8_1:
 ; q4_run_gemv_q8(rdi=y, rsi=W, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_q8:
     mov r10d,r9d                        ; barrier
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2295,7 +2329,9 @@ q4_run_gemv_q8:
 ; q4_run_gemv_q8_b4(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_q8_b4:
     mov r11d,r9d                        ; barrier
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2334,7 +2370,9 @@ q4_run_gemv_q8_b4:
 ; q4_run_gemv_q5k(rdi=y, rsi=W_q5k, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_q5k:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2349,7 +2387,9 @@ q4_run_gemv_q5k:
 ; q4_run_gemv_q4_0_b4(rdi=y, rsi=W_q4_0, rdx=x_q8, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_q4_0_b4:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2373,7 +2413,9 @@ q4_run_gemv_q4_0_b4:
 ; q4_run_gemv_q4_0(rdi=y, rsi=W_q4_0, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_q4_0:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2389,7 +2431,9 @@ q4_run_gemv_q4_0:
 ; q4_run_gemv_f32(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_f32:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2406,7 +2450,9 @@ q4_run_gemv_f32:
 ; q4_run_gemv_f32_b4(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_f32_b4:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2424,7 +2470,9 @@ q4_run_gemv_f32_b4:
 ; q4_run_gemv_bf16(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_bf16:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2441,7 +2489,9 @@ q4_run_gemv_bf16:
 ; q4_run_gemv_bf16_b4(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_bf16_b4:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -3256,6 +3306,7 @@ q4_mtp_step:
     mov r12d,edi
     mov r13d,esi
     mov r14,rdx
+    sub rsp,8
     push rcx                            ; [rsp] = do_lm_head
     mov rbx,[q4_state_va]
 
@@ -3595,6 +3646,7 @@ q4_mtp_step:
     Q4_ENQ Q4_KID_COPY_F32, (Q4_HC_DIM >> 10), 256, 1
 
     pop rcx                             ; do_lm_head
+    lea rsp,[rsp+8]
     test ecx,ecx
     jz .mtp_sync
 
@@ -4536,6 +4588,7 @@ q4_run_prompt:
     je .dec_done
     cmp eax,Q4_PLE_EOS_ID
     je .dec_done
+    sub rsp,8
     push rcx
     push rbx
     push r8
@@ -4544,6 +4597,7 @@ q4_run_prompt:
     pop r8
     pop rbx
     pop rcx
+    lea rsp,[rsp+8]
     inc r12d
     cmp r12,[rsp+16]
     jae .dec_done
@@ -4567,6 +4621,7 @@ q4_run_prompt:
     ; If k == 3, populate blk.40 KV at r14+2 with (d_3, ACT_H_TRUNK[2], do_lm_head=0)
     cmp ebx,3
     jne .skip_kv3
+    sub rsp,8
     push rbx
     mov edi,[q4_batch_toks+12]
     lea esi,[r14d+2]
@@ -4575,6 +4630,7 @@ q4_run_prompt:
     xor ecx,ecx
     call q4_mtp_step
     pop rbx
+    lea rsp,[rsp+8]
 .skip_kv3:
     mov rax,rbx
     shl rax,15
@@ -4613,17 +4669,21 @@ q4_run_prompt:
     xor edx,edx
     mov rcx,100
     div rcx
+    sub rsp,8
     push rdx
     call q4_print_dec
     mov al,'.'
     call emit
     pop rax
+    lea rsp,[rsp+8]
     cmp rax,10
     jae .no_lead0
+    sub rsp,8
     push rax
     mov al,'0'
     call emit
     pop rax
+    lea rsp,[rsp+8]
 .no_lead0:
     call q4_print_dec
     say k_q4_stat_unit
@@ -4643,17 +4703,21 @@ q4_run_prompt:
     xor edx,edx
     mov rcx,100
     div rcx
+    sub rsp,8
     push rdx
     call q4_print_dec
     mov al,'.'
     call emit
     pop rax
+    lea rsp,[rsp+8]
     cmp rax,10
     jae .acc_nl0
+    sub rsp,8
     push rax
     mov al,'0'
     call emit
     pop rax
+    lea rsp,[rsp+8]
 .acc_nl0:
     call q4_print_dec
     call nl

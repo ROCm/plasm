@@ -5,7 +5,9 @@
 
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import x86_call_clobber as x86
@@ -50,12 +52,96 @@ def decimal_end(insns, start):
     return None
 
 
+class Unwind(NamedTuple):
+    save: int
+    restore: int
+    continuation: int
+
+
+def hot_swap_resume(obj, symbols):
+    """Check the Linux raw test's single saved stack and fence-loss continuation."""
+    saved = symbols["ht_abort_sp"]
+    if saved[1] != "b":
+        raise AssertionError("expected local BSS stack save")
+    start = obj.index[symbols["ht_run"][0]]
+    lost = obj.index[symbols["ht_lost"][0]]
+    prologue = ["push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15", "sub rsp,0x18"]
+    if [ins.text for ins in obj.insns[start : start + len(prologue)]] != prologue:
+        raise AssertionError("unexpected ht_run prologue")
+    store = obj.insns[start + len(prologue)]
+    load, jump = obj.insns[lost : lost + 2]
+    if (
+        store.text != "mov QWORD PTR [rip+0x0],rsp"
+        or load.text != "mov rsp,QWORD PTR [rip+0x0]"
+        or jump.mnemonic != "jmp"
+        or jump.extern
+        or jump.target != symbols["ht_run.lost"][0]
+    ):
+        raise AssertionError("unexpected raw test unwind")
+    # Both moves use a 32-bit RIP-relative displacement at byte 3.
+    # The PC-relative addend accounts for the four bytes to the next PC.
+    records = list(text_relocations(obj.path))
+    for move in (store, load):
+        ((kind, value),) = ((k, v) for pos, k, v in records if pos == move.addr + 3)
+        if kind != "R_X86_64_PC32" or not value.startswith(".bss+0x") or int(value[5:], 16) + 4 != saved[0]:
+            raise AssertionError("wrong raw test stack slot")
+    return Unwind(store.addr, load.addr, jump.target)
+
+
+def text_relocations(path):
+    records = subprocess.check_output(["objdump", "-r", "-j", ".text", path], text=True)
+    for line in records.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[1].startswith("R_X86_64_"):
+            yield int(fields[0], 16), fields[1], fields[2]
+
+
+def stackless_exits(obj):
+    """Check the external jumps that can abandon frames without returning.
+
+    Require an exact branch to a stack-free exit in the companion object
+    used by these static links. The symbol alone is insufficient.
+    """
+    # exit_group(5), ud2
+    abort = bytes.fromhex("bf05000000 b8e7000000 0f05 0f0b")
+    # Scan RDI for a NUL, write the message to stderr, exit(1).
+    fail = bytes.fromhex("4889fe 31d2 803c1600 7404 ffc2 ebf6 bf02000000 b801000000 0f05 bf01000000 b83c000000 0f05")
+    providers = {
+        "kfd_batch_abort": ("kfd.o", abort),
+        "kfd_mgpu_batch_abort": ("kfd_mgpu.o", abort),
+        "l3_fail": ("llama3_io.o", fail),
+    }
+    jumps = [x for x in obj.insns if x.extern in providers and x.mnemonic.startswith("j")]
+    if not jumps:
+        return set()
+    relocs = list(text_relocations(obj.path))
+    for jump in jumps:
+        pos = jump.addr + (1 if jump.mnemonic == "jmp" else 2)
+        expected = (pos, "R_X86_64_PC32", f"{jump.extern}-0x0000000000000004")
+        if [r for r in relocs if jump.addr <= r[0] < pos + 4] != [expected]:
+            raise AssertionError(f"unexpected exit relocation at {obj.where(jump.addr)}")
+    for name in {x.extern for x in jumps}:
+        filename, pattern = providers[name]
+        path = Path(obj.path).with_name(filename)
+        if not path.is_file():
+            raise AssertionError(f"missing companion for {name}")
+        symbols = subprocess.check_output(["nm", "-g", "--defined-only", path], text=True)
+        (entry,) = (int(a, 16) for a, k, n in map(str.split, symbols.splitlines()) if n == name and k == "T")
+        end = entry + len(pattern)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "text.bin"
+            subprocess.run(["objcopy", "-O", "binary", "-j", ".text", path, out], check=True)
+            body = out.read_bytes()[entry:end]
+        if body != pattern or any(entry <= offset < end for offset, _, _ in text_relocations(path)):
+            raise AssertionError(f"unexpected stackless exit {name}")
+    return {x.addr for x in jumps}
+
+
 def check_calls(obj, *, engine=False):
     """Track the exact byte offset from an aligned caller through direct branches."""
     symbols = subprocess.check_output(["nm", "--defined-only", obj.path], text=True)
-    text = {
-        name: (int(addr, 16), kind) for addr, kind, name in map(str.split, symbols.splitlines()) if kind in ("T", "t")
-    }
+    definitions = {name: (int(addr, 16), kind) for addr, kind, name in map(str.split, symbols.splitlines())}
+    text = {name: pair for name, pair in definitions.items() if pair[1] in ("T", "t")}
     roots = {addr for addr, kind in text.values() if kind == "T"}
     # The supervisor includes the managed controller after the core's
     # constants. nm retains both names where kb_targets_end aliases hsm_faster.
@@ -81,19 +167,32 @@ def check_calls(obj, *, engine=False):
     )
     data = {"kfd_hs_backend", "kb_targets"}
     pending = [(obj.index[addr], -8, False) for addr in roots if obj.syms[addr] not in data]
+    resume = None
     if engine:
         # Linux enters _start with no return address. A nested CALL
         # pushes eight bytes and must enter its callee at offset -8.
         (start,) = (addr for addr in roots if obj.syms[addr] == "_start")
         pending = [(obj.index[start], 0, True)]
-    return check_frames(obj, pending, literals=literals, engine=engine, terminal="kfd_batch_abort")
+        if "hs_test_main" in text:
+            resume = hot_swap_resume(obj, definitions)
+    exits = stackless_exits(obj) if engine else set()
+    return check_frames(obj, pending, literals=literals, engine=engine, exits=exits, resume=resume)
 
 
-def check_frames(obj, pending, *, literals=range(0), engine=False, terminal=None, resume=None):
+def check_frames(
+    obj, pending, *, literals=range(0), engine=False, terminal=None, exits=(), resume=None, efi_frames=None
+):
     """Follow direct edges, checking the original depth at each return."""
     seen, calls = {}, set()
+    track_saves = engine or efi_frames is not None
+    # A caller may save a scratch value for another register to
+    # consume. POP still needs a PUSH at that offset, not alignment padding.
+    # Keep distinct save histories at joins even when depths coincide.
+    pending = [(*state, ()) for state in pending]
     while pending:
-        i, rsp, process = pending.pop()
+        i, rsp, process, saved = pending.pop()
+        while saved and saved[-1][0] < rsp:
+            saved = saved[:-1]
         if i >= len(obj.insns):
             raise AssertionError(f"{obj.path}: execution fell through the end of .text")
         ins = obj.insns[i]
@@ -102,18 +201,22 @@ def check_frames(obj, pending, *, literals=range(0), engine=False, terminal=None
         op = ins.mnemonic
         name = obj.where(ins.addr)
         where = f"{name}: {ins.text}"
-        offsets = seen.setdefault((i, process), set())
-        if rsp in offsets:
+        states = seen.setdefault((i, process), set())
+        if (rsp, saved) in states:
             continue
         # kfd_batch_abort is reached at two depths on its way to exit.
         # Reject a growing stack loop instead of dropping any path.
-        if len(offsets) >= (16 if engine else 2) or rsp > (0 if process else -8) or ins.addr in literals:
+        if len(states) >= (16 if track_saves else 2) or rsp > (0 if process else -8) or ins.addr in literals:
             raise AssertionError(f"unexpected stack or control flow at {where}")
-        offsets.add(rsp)
-        if resume is not None and ins.addr == resume[0]:
-            pending.append((resume[1], rsp, process))
+        states.add((rsp, saved))
+        if resume is not None and ins.addr == resume.restore:
+            # The restore and following jump were checked separately. The
+            # destination is visited with the exact depth at the save.
+            continue
+        if resume is not None and ins.addr == resume.save:
+            pending.append((obj.index[resume.continuation], rsp, process, saved))
         if (after := decimal_end(obj.insns, i)) is not None:
-            pending.append((after, rsp, process))
+            pending.append((after, rsp, process, saved))
             continue
         if ins.is_branch():
             if op == "call":
@@ -121,7 +224,7 @@ def check_frames(obj, pending, *, literals=range(0), engine=False, terminal=None
                     raise AssertionError(f"misaligned call (rsp mod 16 = {rsp % 16}) at {where}")
                 calls.add(ins.addr)
                 if not ins.extern and ins.target in obj.index:
-                    pending.append((obj.index[ins.target], -8, False))
+                    pending.append((obj.index[ins.target], -8, False, ()))
                 elif not ins.extern:
                     # Only the indirect callee's identity is outside the check.
                     callbacks = {
@@ -138,10 +241,10 @@ def check_frames(obj, pending, *, literals=range(0), engine=False, terminal=None
                     # An entry point can jump to its known terminal
                     # routine without a return address.
                     abort = process and rsp == 0 and ins.extern == terminal
-                    if (process or rsp != -8) and not abort:
+                    if (process or rsp != -8) and not abort and ins.addr not in exits:
                         raise AssertionError(f"unbalanced tail transfer at {where}")
                 elif ins.target in obj.index:
-                    pending.append((obj.index[ins.target], rsp, process))
+                    pending.append((obj.index[ins.target], rsp, process, saved))
                 else:
                     raise AssertionError(f"unresolved jump at {where}")
                 if op == "jmp":
@@ -152,28 +255,58 @@ def check_frames(obj, pending, *, literals=range(0), engine=False, terminal=None
             continue
         elif op == "ud2" or obj.no_return(i):
             continue
-        elif engine and name == "fatal" and ins.text == "and rsp,0xfffffffffffffff0":
-            # Qwen4 jumps here at different depths. Round down from
+        elif engine and name in ("fatal", "fail_exit") and ins.text == "and rsp,0xfffffffffffffff0":
+            # Qwen4 and Glimmer jump here at different depths. Round down from
             # the known aligned base. Require a terminal path with no branches
             # except calls, and keep checking those calls as usual.
-            body = obj.insns[i : i + 13]
+            ops = ["and", "sub", "mov", "lea", "call", "mov", "call", "lea", "call"]
+            exit_calls = ["kfd_print_str", "kfd_print_hex64", "kfd_print_str"]
+            if name == "fail_exit" and i + 9 < len(obj.insns) and obj.insns[i + 9].mnemonic == "call":
+                ops.append("call")
+                exit_calls.append("kfd_mgpu_fini")
+            ops += ["mov", "mov", "syscall", "ud2"]
+            body = obj.insns[i : i + len(ops)]
             if (
-                [x.mnemonic for x in body]
-                != ["and", "sub", "mov", "lea", "call", "mov", "call", "lea", "call", "mov", "mov", "syscall", "ud2"]
-                or [x.extern for x in body if x.is_branch()] != ["kfd_print_str", "kfd_print_hex64", "kfd_print_str"]
-                or not obj.no_return(i + 11)
+                [x.mnemonic for x in body] != ops
+                or [x.extern for x in body if x.is_branch()] != exit_calls
+                or not obj.no_return(i + len(ops) - 2)
             ):
                 raise AssertionError(f"unrecognized exit at {where}")
             rsp -= rsp % 16
-        elif op in ("push", "pop"):
-            if ins.ops == ["rsp"] or not ins.ops[0].startswith("r") or ins.ops[0].endswith("w"):
+        elif engine and process and ins.text == "and rsp,0xfffffffffffffff0":
+            rsp -= rsp % 16
+        elif efi_frames is not None and ins.addr in efi_frames:
+            before, after = efi_frames[ins.addr]
+            if rsp != before:
+                raise AssertionError(f"unexpected EFI frame at {where}")
+            rsp = after
+        elif efi_frames is not None and op in ("cli", "hlt", "in", "out", "rdmsr", "wrmsr"):
+            pass
+        elif efi_frames is not None and op == "xadd":
+            if any("rsp" in x86.regs_in(operand) for operand in ins.ops):
                 raise AssertionError(where)
+        elif op in ("push", "pop"):
+            # The EXL3 B16 path saves the current kernel argument pointer
+            # in memory across a dispatch and restores the same slot.
+            memory = efi_frames is not None and ins.text.startswith(f"{op} QWORD PTR [0x")
+            reg = ins.ops[0]
+            if not memory and (reg == "rsp" or not reg.startswith("r") or reg.endswith("w")):
+                raise AssertionError(where)
+            if track_saves:
+                if op == "push":
+                    saved += ((rsp - 8, reg),)
+                elif not saved or saved[-1][0] != rsp:
+                    raise AssertionError(f"pop without push at {where}")
+                elif (
+                    memory or saved[-1][1].startswith("[") or reg in ("rbx", "rbp", "r12", "r13", "r14", "r15")
+                ) and saved[-1][1] != reg:
+                    raise AssertionError(f"wrong saved register or memory slot at {where}")
             rsp += -8 if op == "push" else 8
         elif op in ("add", "sub") and ins.ops[0] == "rsp":
             rsp += (1 if op == "add" else -1) * int(ins.ops[1], 0)
         elif op == "lea" and ins.ops == ["rsp", "[rsp+0x8]"]:
             rsp += 8
-        elif op in ("crc32", "bswap", "bsr"):
+        elif op in ("crc32", "bswap", "bsr", "bsf"):
             if "rsp" in x86.regs_in(ins.ops[0]):
                 raise AssertionError(where)
         elif (
@@ -193,7 +326,11 @@ def check_frames(obj, pending, *, literals=range(0), engine=False, terminal=None
             and "rsp" in x86.effects(op, ins.rep, ins.ops)[1]
         ):
             raise AssertionError(f"unknown stack change at {where}")
-        pending.append((i + 1, rsp, process))
+        pending.append((i + 1, rsp, process, saved))
+    if resume is not None:
+        for address in (resume.save, resume.restore):
+            if (obj.index[address], False) not in seen:
+                raise AssertionError("unreachable stack save or restore")
     missing = {ins.addr for ins in obj.insns if ins.mnemonic == "call" and ins.addr not in literals} - calls
     # Engine variants link in routines their entry point never uses.
     # Ordinary library objects must cover every call in the object.

@@ -1025,6 +1025,14 @@ hs_validate:
     mov rax,HS_E_LDS
     mov ecx,[r12+KB_LDS_BYTES]
     mov edx,[r13+KBT_LDS_MAX]
+    ; The bundle format records a nominal unit. Until allocation is
+    ; qualified, match the Linux gfx1250 PM4 writer for both LDS bounds.
+    cmp word [r13+KBT_ID],KB_TGT_GFX1250
+    jne .lds_limit
+    cmp dword [rbx+HSX_QUEUE],KB_Q_PM4
+    jne .lds_limit
+    xor edx,edx
+.lds_limit:
     cmp ecx,edx
     ja .out
     mov r10d,[r12+KB_LDS_DYN_MAX]

@@ -108,6 +108,7 @@ $(BUILD)/minimax_m31_kfd: $(BUILD)/serve_c1.o $(BUILD)/http_epoll.o $(BUILD)/min
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(CHECK_BINS) $(BUILD)/minimax_m31_kfd
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/minimax_main.o
 	@for k in $(KERNEL_BINS) $(CHECK_BINS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
 		tail -n 1 $$k.verify; \

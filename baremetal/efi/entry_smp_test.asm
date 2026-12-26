@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; baremetal/efi/entry_smp_test.asm - Standalone 64-Core Bare-Metal UEFI SMP Test
 ;
@@ -77,7 +80,6 @@ efi_main:
     call runtime_init_cpu_and_paging
     lea rsp,[rt_stack_top]
     and rsp,~15
-    sub rsp,8
 
     ; 4. Calibrate TSC frequency (MHz) over 10 ms ACPI PM timer window
     rdtsc
@@ -270,6 +272,7 @@ worker_nop:
 worker_bar1000:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,edi                    ; worker_id
 
     ; Sync all 64 cores before starting timer
@@ -296,6 +299,7 @@ worker_bar1000:
     sub rax,[test_bar_t0]
     mov [test_bar_ticks],rax
 .done:
+    add rsp,8
     pop r12
     pop rbx
     ret

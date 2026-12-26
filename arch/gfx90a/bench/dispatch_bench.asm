@@ -61,6 +61,7 @@ section .text
 
 ; rdi = header, esi = grid, edx = kernel, ecx = count
 run_n:
+    sub rsp,8
     push rbx
     push r12
     push r13
@@ -94,6 +95,7 @@ run_n:
     pop r13
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 _start:
@@ -222,10 +224,12 @@ _start:
     mov eax,SYS_exit
     syscall
 .mismatch:
+    sub rsp,8
     push rax
     lea rdi,[m_mis]
     call kfd_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     jmp .fail

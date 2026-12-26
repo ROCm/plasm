@@ -262,6 +262,7 @@ runtime_init_cpu_and_paging:
     jz rt_refuse_paging
 %endif
 
+    sub rsp,8                       ; align the five mapper call sites
     ; Map 0 .. 64 GiB as WB (PAT0: flags = 0x83 = P|RW|PS)
     xor edi,edi
     mov rsi,0x1000000000            ; 64 GiB
@@ -333,6 +334,7 @@ runtime_init_cpu_and_paging:
     jmp .bar_lp
 
 .load_cr3:
+    lea rsp,[rsp+8]
 %ifdef HOTSWAP_TEST
     mov ecx,0xC0000080               ; EFER.NXE
     rdmsr
@@ -359,7 +361,9 @@ rt_map_2m_range:
     lea r9,[_file_end]
     lea r10,[_bss_end]
 %endif
+    sub rsp,8
     call rt_try_map
+    lea rsp,[rsp+8]                 ; preserve the failure carry
     jc rt_refuse_paging                 ; never load a partially built tree
     ret
 

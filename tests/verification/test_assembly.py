@@ -56,10 +56,15 @@ class Assembly(unittest.TestCase):
         rng = random.Random(430)
         cases = []
         for cap in (1, 2, 7, 16):
-            pool, arena = (U64 * 4)(), (ct.c_ubyte * (6 * cap))()
+            pool, arena = (U64 * 4)(), (ct.c_ubyte * (6 * cap + 2))()
+            # A release just past the last page must neither decrement this
+            # nonzero count nor free the out-of-range ID.
+            guard = ct.c_uint16.from_buffer(arena, 6 * cap)
+            guard.value = 1
             lib.kv_pool_init(pool, cap, arena)
             counts = (ct.c_uint16 * cap).from_buffer(arena, cap * 4)
-            ops = ["alloc"] * (cap + 1) + ["retain 0", "release 0", "release 0", "release 0", "alloc"]
+            ops = ["alloc"] * (cap + 1) + [f"release {cap}", f"retain {cap}"]
+            ops += ["retain 0", "release 0", "release 0", "release 0", "alloc"]
             for _ in range(300):
                 i = rng.choice([rng.randrange(cap + 1), 0xFFFFFFFF])
                 ops.append(rng.choice(["alloc", f"release {i}", f"retain {i}"]))
@@ -76,6 +81,7 @@ class Assembly(unittest.TestCase):
                     else:
                         freed = lib.kv_pool_release(pool, i)
                         status = "freed" if freed else "dropped" if live else "refused"
+                self.assertEqual(guard.value, 1, (cap, op))
                 observations.append(fields(status, lib.kv_pool_free_count(pool), *counts))
             cases.append((" | ".join([f"pages {cap}", *ops]), " | ".join(observations)))
         # Isolate the last legal retain and then cross the ABI
@@ -245,7 +251,10 @@ respond:
     inc qword [calls]
     ret
 bad:
-    ud2
+    mov rax,[observed]
+    mov qword [rax+72],1
+    mov rax,0x8000000000000001
+    ret
 """
                 + thunk
                 + """
@@ -273,8 +282,9 @@ observed: resq 1
                     for error in (sign, sign + 2, 2**64 - 1):
                         for last in ([error], [warning, error], [warning, warning]):
                             statuses = [warning, error] * retries + last
-                            observed = (U64 * 9)()
+                            observed = (U64 * 10)()
                             success = lib.probe_exit((U64 * 8)(*statuses), observed)
+                            self.assertEqual(observed[9], 0, (source, "invalid EFI service call", statuses))
                             events = [code for code in observed[:8] if code]
                             self.assertEqual(observed[:8], events + [0] * (8 - len(events)))
                             self.assertIn(success, (0, 1))
@@ -802,6 +812,8 @@ observed: resq 1
                 else:
                     struct.pack_into("<HH", packet, 0, 0x1502, dims)
                     struct.pack_into("<III", packet, 12, x, y, z)
+                    if options & 8:
+                        struct.pack_into("<Q", packet, 48, 0x7321D4EF)
                 struct.pack_into("<IIQQ", packet, 24, 37, max(fixed, requested), address, 0x123456789ABCDEF0)
                 clean[record] = packet
             self.assertEqual(raw[:128], b"".join(clean))
@@ -823,6 +835,8 @@ observed: resq 1
                 {"grid": (1024, 1, 1), "cluster": (2, 1, 1)},
                 {"grid": (1024, 131070, 196605), "cluster": (2, 2, 3)},
                 {"grid": (4096, 16, 16), "cluster": (16, 16, 16)},
+                {"grid": (4096, 1, 1), "cluster": (16, 1, 1)},
+                {"grid": (512, 1, 1), "block": (16 << 16) | 32},
             ]:
                 run(record, fixed=512, requested=1024, **args)
             for args in [
@@ -836,6 +850,13 @@ observed: resq 1
                 {"grid": (256, 0, 1)},
                 {"grid": (256, 1, 0)},
                 {"block": 2 << 16},
+                # Exactly divisible grids isolate the size guard from the tail checks.
+                {"grid": (4352, 1, 1), "cluster": (17, 1, 1)},
+                {"grid": (544, 1, 1), "block": (17 << 16) | 32},
+                # A premature byte truncation would turn 257 into one.
+                {"grid": (8224, 1, 1), "block": (257 << 16) | 32},
+                {"grid": (256, 17, 1), "cluster": (1, 17, 1)},
+                {"grid": (256, 1, 17), "cluster": (1, 1, 17)},
                 {"block": (17 << 16) | 32},
                 {"block": (3 << 16) | 256},
                 {"cluster": (3, 1, 1)},
@@ -851,6 +872,13 @@ observed: resq 1
                     sizes = list(plain)
                     sizes[dim] = bad
                     run(record, refused=True, cluster=sizes)
+        # Only ordinary dispatch packets may store a profiler tag at byte 48.
+        for options in (8, 10):
+            run(1, options=options)
+            run(1, options=options, grid=(512, 2, 4))
+            run(1, options=options, grid=(512, 2, 4), cluster=(2, 2, 2))
+            run(1, options=options, cluster=(2, 1, 1))
+            run(1, options=options, block=(2 << 16) | 256)
         run(1, refused=True, options=1)
         compare(PLASM, cases)
 
@@ -1052,6 +1080,38 @@ kfd_fini:
                 subprocess.run(["ld", "-z", "noexecstack", "-o", exe, obj, backend], check=True)
                 subprocess.run([exe], check=True, timeout=5)
 
+    def test_pm4_lds_order(self):
+        runtime = Path("arch/gfx1250/runtime")
+        source = (ROOT / runtime / "kfd.asm").read_text()
+        # Mark entry without disturbing flags. A test sync returns failure
+        # immediately so no regression can reach a device or poll a fence.
+        for label, entry in (
+            ("kfd_ring_submit", "mov byte [order_reserved],1"),
+            ("kfd_sync", "mov byte [order_synced],1\n    mov rax,-1\n    ret"),
+        ):
+            anchor = f"\n{label}:\n"
+            self.assertEqual(source.count(anchor), 1)
+            source = source.replace(anchor, f"{anchor}    {entry}\n")
+        (self.folder / "kfd.asm").write_text(source)
+        for floor in (0, 1023):
+            for warm in (False, True):
+                # A poisoned fixed-size cache entry also tests the guard
+                # independently of the cold descriptor validation.
+                for fixed, requested in ((1, 0), (0, 1), (0, 0)):
+                    with self.subTest(floor=floor, warm=warm, fixed=fixed, requested=requested):
+                        flags = [
+                            "PROBE_LDS_ORDER",
+                            "KFD_RING_SIZE=4096",
+                            f"PROBE_FLOOR={floor}",
+                            f"PROBE_FIXED={fixed}",
+                            f"PROBE_LDS={requested}",
+                        ]
+                        if warm:
+                            flags.append("PROBE_WARM")
+                        obj = assemble(self.folder, PM4, includes=[runtime], defines=flags)
+                        result = subprocess.run([self.link_probe(obj)], timeout=5, check=False)
+                        self.assertEqual(result.returncode, 0)
+
     def test_pm4_start(self):
         cases = []
         for target in kbundle.TARGETS.values():
@@ -1213,6 +1273,11 @@ kfd_fini:
                             self.assertIn(branch, ("js", "jnz"), where)
                         following = next(line for line in after[2:] if line)
                         self.assertFalse(following.startswith(dest + ":"), where)
+                        if path.name == "df_host.inc":
+                            self.assertEqual(dest, ".lost", where)
+                            self.assertEqual(code.count(".lost:"), 1, where)
+                            lost = code.index(".lost:")
+                            self.assertEqual(code[lost + 1 : lost + 3], ["call kfd_batch_abort", "ud2"], where)
                         sites.append((path.relative_to(ROOT), op.split()[1], branch, dest))
         self.assertGreater(checked, 150)
         # Review a changed branch target or polarity at its own source site.

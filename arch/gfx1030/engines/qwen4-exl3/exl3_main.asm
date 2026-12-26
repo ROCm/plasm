@@ -296,16 +296,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,231
     syscall
+    ud2
 
 print_u64:
     lea rsi,[dec_buf+31]
@@ -449,6 +452,7 @@ run_exl3_dense_common:
     mov r13,rsi                 ; trellis
     mov r14,rcx                 ; svh_fp16
     mov r15d,r9d                ; N
+    sub rsp,8
     push r8                     ; [rsp+32] = x_f32
     push rdx                    ; [rsp+24] = suh_fp16
     push rax                    ; [rsp+16] = K
@@ -568,7 +572,7 @@ run_exl3_dense_common:
     call kfd_enqueue
 .sk_done:
 
-    add rsp,40
+    add rsp,48
     pop r15
     pop r14
     pop r13
@@ -589,6 +593,7 @@ enq_exl3_k8_split:
 enq_exl3_split_common:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,r11d               ; barrier
     ALLOC_KA rbx
     mov [rbx+0x00],rdi          ; partials
@@ -633,6 +638,7 @@ enq_exl3_split_common:
 %endif
     mov r9d,r12d                ; barrier
     call kfd_enqueue
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -642,6 +648,7 @@ enq_exl3_split_common:
 enq_exl3_red_split:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,r9d                ; barrier
     ALLOC_KA rbx
     mov [rbx+0x00],rdi
@@ -666,6 +673,7 @@ enq_exl3_red_split:
     xor r8d,r8d
     mov r9d,r12d                ; barrier
     call kfd_enqueue
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -989,6 +997,7 @@ hc_b8_body:
 run_lm_head_exl3:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,edi                ; n_tok
     mov rbx,[g_state]
 
@@ -1076,6 +1085,7 @@ run_lm_head_exl3:
     mov r9d,1
     call kfd_enqueue
 
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -1176,6 +1186,7 @@ run_lm_head_exl3:
     call kfd_enqueue
 %endif
 
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -2045,6 +2056,7 @@ qwen4_verify_b8:
     shr eax,2
     shl rax,13
     add rax,[g_df_taps]
+    sub rsp,8
     push rax
 %assign _t 0
 %ifdef EXL3_INT8_B16
@@ -2068,6 +2080,7 @@ qwen4_verify_b8:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    add rsp,8
 .b8_no_tap:
 
     cmp dword [r15+Exl3Layer.is_full_attn],0
@@ -2162,9 +2175,11 @@ qwen4_verify_b8:
     mov [r9 + 0x20 + _t*8],rdx
 %assign _t (_t + 1)
 %endrep
+    sub rsp,8
     push rax
     ENQ KSLOT_CONV4_SILU_B8, Q4_SSM_CONV_DIM, 256, 0, 1
     pop rax
+    add rsp,8
 
 %ifdef EXL3_INT8_B16
     ALLOC_KA r9
@@ -2889,6 +2904,7 @@ df_absorb_n:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -2911,6 +2927,7 @@ df_absorb_n:
     call enq_df_gemv_b8
 
     pop rax
+    add rsp,8
     ALLOC_KA r9
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -3248,7 +3265,7 @@ df_draft_b8:
     mov r9d,1
     call enq_df_gemv_b8
 
-    pop rax
+    mov rax,[rsp]
     ALLOC_KA r9
     lea rdx,[rbx+DF_ST_H]
     mov [r9+0x00],rdx
@@ -3265,6 +3282,7 @@ df_draft_b8:
     mov dword [r9+0x30],1
     mov dword [r9+0x34],8
     ENQ DF_KSLOT_DYN_CONV, (8*2048), 256, 0, 1
+    pop rax
 
     inc r15d
     cmp r15d,5
@@ -4038,6 +4056,7 @@ _start:
 
     mov r15d,[r8+rbx*4]
 
+    sub rsp,8
     push rbx
     lea rdi,[ts_t1]
     call get_time
@@ -4046,6 +4065,7 @@ _start:
     call elapsed_us_pair
     add [g_verify_us],rax
     pop rbx
+    add rsp,8
 
     xor ecx,ecx
 .emit_lp:
@@ -4078,6 +4098,7 @@ _start:
     mov [g_pending_pos0],r14d
     jmp .abs_step_done
 .abs_gpu_step:
+    sub rsp,8
     push rbx
     lea rdi,[ts_t0]
     call get_time
@@ -4112,6 +4133,7 @@ _start:
     call elapsed_us_pair
     add [g_absorb_us],rax
     pop rbx
+    add rsp,8
 .abs_step_done:
 
     lea r14d,[r14d+ebx+1]

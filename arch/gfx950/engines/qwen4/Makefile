@@ -301,6 +301,7 @@ verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
 		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o
 
 clean:
 	rm -rf $(BUILD)

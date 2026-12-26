@@ -423,6 +423,7 @@ print_u64:
 ; k_argmax_partials. The draft only proposes tokens; the verify head (exact Q4_0) decides every output token, so a
 ; screen miss can cost acceptance but never changes the generated ids. rbx = g_state; preserves rbx, r12..r15.
 run_draft_lmh:
+    sub rsp,8
     ALLOC_KA r9
     lea rax,[rbx+ACT_LMH_T]
     mov [r9+0x00],rax
@@ -490,6 +491,7 @@ run_draft_lmh:
     mov r8d,2048
     mov r9d,1
     call kfd_enqueue
+    lea rsp,[rsp+8]
     ret
 %endif
 

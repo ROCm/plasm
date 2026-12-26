@@ -146,4 +146,36 @@ theorem pair_rollback (c d i j : Nat) (full window : Pool)
       simp [acquirePair, step, first, second, atId, live, undo]
   · simp [acquirePair, step, first]
 
+/-- Pin a nonempty sequence of distinct, live metadata records. The caller
+    supplies a stable path from leaf to root, or one ready host page.
+    Unlike a pool reference, a reader pin can start at zero. -/
+def pinPath (counts : List Nat) : List Nat × Bool :=
+  if counts ≠ [] ∧ counts.all (fun n => n < 4294967295) then
+    (counts.map Nat.succ, true)
+  else (counts, false)
+
+theorem pin_exact (counts : List Nat) (ok : (pinPath counts).2 = true) :
+    (pinPath counts).1 = counts.map Nat.succ ∧
+    (∀ n ∈ (pinPath counts).1, 0 < n ∧ n < 2^32) ∧
+    (pinPath counts).1.map Nat.pred = counts := by
+  unfold pinPath at *
+  split
+  · rename_i room
+    refine ⟨rfl, ?_, ?_⟩
+    · intro n mem
+      obtain ⟨m, inside, rfl⟩ := List.mem_map.mp mem
+      have h : m < 4294967295 := of_decide_eq_true (List.all_eq_true.mp room.2 m inside)
+      omega
+    · simp [List.map_map, Function.comp_def]
+  · split at ok <;> simp_all
+
+theorem pin_saturated (counts : List Nat) (full : 4294967295 ∈ counts) :
+    pinPath counts = (counts, false) := by
+  unfold pinPath
+  split
+  · rename_i room
+    have h := List.all_eq_true.mp room.2 4294967295 full
+    contradiction
+  · rfl
+
 end Plasm.Pages

@@ -108,7 +108,7 @@ extern uint32_t radix_match_prefix(RadixTree *tree, const uint32_t *tokens, uint
                                    uint32_t *out_last_node);
 extern int32_t  radix_insert(RadixTree *tree, const uint32_t *tokens, uint32_t n_tokens,
                              const uint32_t *full_pages, const uint32_t *swa_pages);
-extern void     radix_pin_path(RadixTree *tree, uint32_t node_id);
+extern uint32_t radix_pin_path(RadixTree *tree, uint32_t node_id);
 extern void     radix_unpin_path(RadixTree *tree, uint32_t node_id);
 extern uint32_t radix_evict_lru(RadixTree *tree, uint32_t need_full_pages, uint32_t need_swa_pages);
 
@@ -448,9 +448,9 @@ static void test3_cow_pin_protection(void) {
     verify_invariants(&tree);
 
     /* Pin branch 0 (twice, simulating 2 concurrent CoW readers!) and branch 2 (once) */
-    radix_pin_path(&tree, (uint32_t)leaves[0]);
-    radix_pin_path(&tree, (uint32_t)leaves[0]);
-    radix_pin_path(&tree, (uint32_t)leaves[2]);
+    assert(radix_pin_path(&tree, (uint32_t)leaves[0]) == 1);
+    assert(radix_pin_path(&tree, (uint32_t)leaves[0]) == 1);
+    assert(radix_pin_path(&tree, (uint32_t)leaves[2]) == 1);
     verify_invariants(&tree);
 
     /* Extreme LRU eviction pressure: request all 32 pages! */
@@ -536,7 +536,7 @@ static void test4_agentic_workload_500(void) {
         uint32_t matched = radix_match_prefix(&tree, req_toks, n_pages * KV_PAGE_SIZE,
                                               req_fp, req_sp, &last_node);
         if (last_node != RADIX_NULL) {
-            radix_pin_path(&tree, last_node);
+            assert(radix_pin_path(&tree, last_node) == 1);
         }
 
         uint32_t miss_pages = n_pages - matched;
@@ -647,7 +647,7 @@ static void test5_soak_100k(void) {
 
                 /* Pin matched prefix while allocating suffix so eviction never steals it */
                 if (last_node != RADIX_NULL) {
-                    radix_pin_path(&tree, last_node);
+                    assert(radix_pin_path(&tree, last_node) == 1);
                 }
 
                 uint32_t miss = n_pages - matched;
@@ -684,7 +684,7 @@ static void test5_soak_100k(void) {
                     int32_t leaf = radix_insert(&tree, toks, n_pages * KV_PAGE_SIZE, fp, sp);
                     assert(leaf >= 0);
                     /* Pin full new path, then unpin old prefix pin */
-                    radix_pin_path(&tree, (uint32_t)leaf);
+                    assert(radix_pin_path(&tree, (uint32_t)leaf) == 1);
                     if (last_node != RADIX_NULL) {
                         radix_unpin_path(&tree, last_node);
                     }

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 bits 64
 default rel
 %include "kfd_consts.inc"
@@ -47,7 +50,7 @@ l3_fixed:
     ret
 
 l3_print_uint:
-    sub rsp,32
+    sub rsp,40
     mov rdi,rsp
     call l3_uint
     mov rdx,rdi
@@ -55,7 +58,7 @@ l3_print_uint:
     mov rsi,rsp
     mov edi,1
     call l3_write
-    add rsp,32
+    add rsp,40
     ret
 
 l3_write:

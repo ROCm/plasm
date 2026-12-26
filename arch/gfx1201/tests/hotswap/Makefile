@@ -87,6 +87,7 @@ verify: $(BUNDLES) $(RECEIPTS) $(BUILD)/kfd_hotswap_test
 		tail -n 1 $(BUILD)/k_hs_gen$$g.listing; \
 	done
 	READELF="$(READELF)" python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kfd_hotswap_test
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/kfd_hotswap_test.o
 	@echo "kfd_hotswap_test: static, no interpreter, non-executable stack"
 
 # CPU-only: the same host objects, assembled with -DKFD_SIM (system calls go to the device model),
@@ -145,7 +146,7 @@ $(BUILD)/managed_copy.o $(BUILD)/managed_copy_vram.o: managed_copy.asm $(ROOT)/h
 # backend table, queue state or registry mutator is an external symbol.
 MANAGED_API := kfd_init kfd_fini kfd_alloc kfd_print_str kfd_hs_open hs_golden hs_seal hsm_init hsm_step
 $(BUILD)/managed_backend.o: $(BUILD)/supervisor.o $(BUILD)/kfd.o $(BUILD)/kfd_hotswap.o
-	$(LD) -r -o $@.partial $^
+	$(LD) -r -z noexecstack -o $@.partial $^
 	$(OBJCOPY) $(addprefix --keep-global-symbol=,$(MANAGED_API)) $@.partial $@
 	rm -f $@.partial
 

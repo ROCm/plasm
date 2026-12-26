@@ -36,7 +36,9 @@ or input requires retesting its consumers.
 ## Check gfx1250 direct PM4 LDS before use
 
 The Linux direct writer rejects nonzero fixed or requested LDS. The
-existing smoke program requests zero bytes. Offline descriptors use
+hot-swap loader also refuses gfx1250 PM4 images with a nonzero static
+size or dynamic maximum. Only gfx1201 has a device hot-swap backend.
+The existing gfx1250 smoke program requests zero bytes. Offline descriptors use
 2,048-byte units. One compiler reports 1,024-byte units, which would
 make some allocations too small. Before changing admission, qualify an
 instrumented test writer on a dedicated, recoverable gfx1250 setup. Check requests below, at and above 1,024 and 2,048 bytes,
@@ -88,7 +90,10 @@ reset procedure, re-establish mappings, rebuild affected streams, invalidate
 caches and restore a known-good checkpoint including serving state. Check
 the restored state and the next golden step against the reference before
 resuming. Without that evidence keep the device out of service. A claimed
-restoration bit does not perform this recovery.
+restoration bit does not perform this recovery. The default managed
+controller refuses recovery and leaves the session stopped even after
+a successful emergency drain. It has no checkpoint service. Use only a
+fresh context for any subsequent authorized trial.
 
 ## Conditions for a future promotion
 

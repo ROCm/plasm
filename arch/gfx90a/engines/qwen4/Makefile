@@ -169,6 +169,7 @@ verify: $(KERNEL_BINS) $(ENGINE)
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(ENGINE)
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main$(SMPX).o
 
 clean:
 	rm -rf $(BUILD)

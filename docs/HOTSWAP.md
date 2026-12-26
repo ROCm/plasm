@@ -99,6 +99,10 @@ except `gfx1250` (320 KiB, 2048-byte units) and `gfx950` (160 KiB, 1280-byte uni
 The internal table represents the encoding granule in multiples of 256 bytes.
 The [verification guide](VERIFICATION.md) records the pinned LLVM reference,
 the older compiler discrepancy and the pending gfx1250 device check.
+Until that check passes, the loader rejects a gfx1250 PM4 image if
+either the static LDS size or the dynamic maximum is nonzero. This
+applies to golden and candidate images, including those with a valid
+offline receipt. The gfx1250 AQL queue continues to take byte counts.
 
 **Queue kind is a fact of the backend, not of the instruction set.** The row lists the kinds a
 backend of the target may use (the ones a Plasm runtime drives it with today; `gfx1250` has a

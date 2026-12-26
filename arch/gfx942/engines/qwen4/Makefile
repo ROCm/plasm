@@ -310,6 +310,7 @@ verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o
 
 clean:
 	rm -rf $(BUILD)

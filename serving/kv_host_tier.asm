@@ -47,7 +47,7 @@
 ; - host_tier_unpin(ht, pids, n)
 ; - host_tier_evict(ht, need_free_pages) -> u32 evicted
 ; - host_tier_page_ptr(ht, pid) -> void*
-; - host_tier_pin(ht, pid)                       (pin a page found by find)
+; - host_tier_pin(ht, pid) -> u32                (1 if pinned, else 0)
 ; - host_tier_drop(ht, pid) -> i32               (remove a READY unpinned page)
 ; - kv_offload_plan_restore(req, plan) -> u32 resume_pages (pins what it plans)
 ; - kv_offload_plan_release(req, plan)            (drops a plan's pins)
@@ -692,7 +692,7 @@ host_tier_put_abort:
 ; Walks pages 0..n_pages-1 of `tokens` (16 tokens each), chaining the radix
 ; block hash from parent_hash (RADIX_FNV_OFFSET for the root, else the last
 ; matched HBM node's block_hash). Stops at the first page that is absent or
-; whose stored tokens differ. Each returned page is pinned and leaves the LRU
+; whose tokens differ or pin count is full. Each returned page leaves the LRU
 ; until host_tier_unpin. Returns the run length.
 ; ----------------------------------------------------------------------------
 host_tier_lookup_run:
@@ -750,11 +750,10 @@ host_tier_lookup_run:
     ; pin and leave LRU
     mov     rdi, r12
     mov     esi, [rsp + 4]
-    call    ht_lru_unlink
+    call    host_tier_pin
+    test    eax, eax
+    jz      .done
     mov     esi, [rsp + 4]
-    mov     rdi, r12
-    META_PTR esi
-    inc     dword [rax + HostPageMeta.pin]
     mov     [r15 + rbx*4], esi
     inc     ebx
     mov     r13, rbp                        ; parent = h
@@ -811,19 +810,26 @@ host_tier_page_ptr:
     ret
 
 ; ----------------------------------------------------------------------------
-; void host_tier_pin(HostTier *ht [rdi], u32 pid [esi])
+; u32 host_tier_pin(HostTier *ht [rdi], u32 pid [esi])
 ; Pins a READY page (H2D in flight) and removes it from the LRU.
-; Release with host_tier_unpin.
+; Return 1 on success. Only a successful caller owes host_tier_unpin.
 ; ----------------------------------------------------------------------------
 host_tier_pin:
     cmp     esi, [rdi + HostTier.num_pages]
-    jae     .ret
+    jae     .refuse
     META_PTR esi
     test    dword [rax + HostPageMeta.flags], HT_PAGE_READY
-    jz      .ret
+    jz      .refuse
+    cmp     dword [rax + HostPageMeta.pin], -1
+    je      .refuse
     inc     dword [rax + HostPageMeta.pin]
-    jmp     ht_lru_unlink                   ; tail call
-.ret:
+    sub     rsp, 8
+    call    ht_lru_unlink
+    add     rsp, 8
+    mov     eax, 1
+    ret
+.refuse:
+    xor     eax, eax
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1157,6 +1163,8 @@ kv_offload_plan_restore:
     mov     rdi, [r12 + OffloadPlanReq.host_swa]
     mov     esi, eax
     call    host_tier_pin
+    test    eax, eax
+    jz      .undo_window
     jmp     .win_next
 .win_hbm:
     ; hold our own reference to the node's live SWA page
@@ -1173,8 +1181,10 @@ kv_offload_plan_restore:
     call    kv_pool_retain
     test    eax, eax
     jnz     .win_next
-    ; Release only the pins acquired before this page. No path pin yet.
+.undo_window:
+    ; Only the first ebp window pins succeeded. No path pin yet.
     mov     [r13 + OffloadPlan.swa_n], ebp
+.undo_plan:
     mov     dword [r13 + OffloadPlan.last_node], RADIX_NULL
     mov     rdi, r12
     mov     rsi, r13
@@ -1219,6 +1229,8 @@ kv_offload_plan_restore:
     mov     rdi, [r12 + OffloadPlanReq.tree]
     mov     esi, edx
     call    radix_pin_path
+    test    eax, eax
+    jz      .undo_plan                      ; release the entire window, not the path
 .no_path_pin:
     mov     [r13 + OffloadPlan.resume_pages], ebx
     mov     eax, [rsp + 0x40]

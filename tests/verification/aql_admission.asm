@@ -53,6 +53,11 @@ _start:
     mov dword [g_gpus + GpuCtx.ib_max_dw],16
     mov eax,[record]
     mov [g_gpus + GpuCtx.ib_rec_mode],eax
+    test byte [options],8
+    jz .mode
+    mov dword [g_prof_on],1
+    mov dword [g_prof_tag],0x7321d4ef
+.mode:
     mov eax,[fixed]
     mov [descriptor],eax
     mov dword [descriptor+4],37

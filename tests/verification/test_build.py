@@ -36,6 +36,28 @@ RECIPES = (
     ("gfx950", "qwen4/kernels", "Makefile.moe", "moe-verify", "MOE_KERNELS", ""),
 )
 
+# The parent Makefile checks these objects directly after its recursive
+# builds. Supply them even when the fixture selects just one submake.
+PARENT_FRAMES = {
+    "gfx1201": ("tests/hotswap/build/managed_copy.o", "tests/hotswap/build/managed_copy_vram.o"),
+    "gfx1250": ("engines/ergo/build/ergo_main.o", "engines/glm53_flash/build/glm53_main.o"),
+    "gfx950": (
+        "bench/build/dispatch_bench.o",
+        "tests/ktest/build/ktest.o",
+        "engines/kimi_k3/build/kimi_k3_host.o",
+        "engines/minimax_m31/build/minimax_host_gfx950.o",
+    ),
+}
+
+
+def assemble_entry(path, misaligned=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = b".global _start\n_start: "
+    if misaligned:
+        entry += b"push %rax\n"
+    subprocess.run(["as", "-o", path], input=entry + b"call helper\nud2\nhelper: ret\n", check=True)
+
+
 # Filter unrelated builds. The root recipe has to select this exact subdirectory,
 # makefile and target. Leave its exit handling and the entire local target intact.
 SUBMAKE = """#!/bin/sh
@@ -50,6 +72,7 @@ case " $* " in *" $GOAL "*) ;; *) exit 0;; esac
 cd "$DIRECTORY"
 set -- -f "$file" -o all -o build/probe.bin BUILD=build ALL_BINS=build/probe.bin "$GOAL"
 if [ -n "$PROGRAM" ]; then set -- "$@" -o "build/$PROGRAM"; fi
+for obj in $FRAMES; do set -- "$@" -o "build/$obj"; done
 for var in $VARIABLES; do
     value=probe
     if [ "$var" = DSPARK_BINS ]; then value=build/probe.bin; fi
@@ -99,19 +122,19 @@ class Build(unittest.TestCase):
         # These checks need other kernels, exercised by the full architecture builds.
         for script in (gemv / "dot_haz_check.py", self.tools / "g1250_alu_hazards.py", self.tools / "cdna4_verify.py"):
             script.write_text("print('separate check')\n")
-        shutil.copy(ROOT / "toolchain/verify/host_elf.py", self.tools)
+        for tool in ("host_elf.py", "x86_stack.py", "x86_call_clobber.py"):
+            shutil.copy(ROOT / "toolchain/verify" / tool, self.tools)
         self.exe = self.folder / "program"
         subprocess.run(["as", "-o", self.folder / "host.o"], input=b".global _start\n_start: ret\n", check=True)
         subprocess.run(["ld", "-z", "noexecstack", self.folder / "host.o", "-o", self.exe], check=True)
 
     def test_verifier_status(self):
+        exercised = set()
         for gpu, engine, recipe, goal, variables, program in RECIPES:
             directory = Path("arch") / gpu / "engines" / engine
             build = self.folder / directory / "build"
             build.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / directory / recipe, build.parent)
-            if program:
-                shutil.copy(self.exe, build / program)
             image = build / "probe.bin"
             unrelated = [
                 f"verify-gfx{target}" for target in ("950", "90a", "942", "1201", "1030", "1250", "1151", "1100")
@@ -121,6 +144,24 @@ class Build(unittest.TestCase):
             modes = ["good", "malformed", "deceptive", "empty"]
             if gpu == "gfx1201" and engine == "dense":
                 modes.extend(["readelf", "execstack"])
+            frames = {
+                "kimi_k3_kfd": ["kimi_k3_main.o"],
+                "muse_spark_kfd": ["muse_main.o"],
+                "test_dflash2_bench": ["test_dflash2_bench.o"],
+                "qwen4_kfd": ["main.o"],
+                "test_kernels": ["test_kernels.o"],
+                "bench_dflash2": ["bench_dflash2.o"],
+                "qwen4_dflash2_kfd": ["dflash2_main.o", "dflash2_main_cpu.o"],
+                "qwen4_exl3_kfd": [
+                    f"exl3{precision}_main{drafter}.o"
+                    for precision in ("", "_int8", "_int8_b16")
+                    for drafter in ("", "_cpu")
+                ],
+            }.get(program, [])
+            modes.extend("misaligned-" + obj for obj in frames)
+            if gpu not in exercised:
+                modes.extend("misaligned-" + obj for obj in PARENT_FRAMES[gpu])
+                exercised.add(gpu)
             if recipe == "Makefile.dflash":
                 modes.extend(["reassembly", "first"])
             jobs = [("all", gpu, mode) for mode in modes]
@@ -128,6 +169,8 @@ class Build(unittest.TestCase):
                 jobs += [("verify-gfx1250-strict", "gfx1250-strict", m) for m in modes]
             for parent, chip, mode in jobs:
                 with self.subTest(path=directory / recipe, mode=mode, parent=parent):
+                    if program:
+                        shutil.copy(self.exe, build / program)
                     raw = bytearray(260)
                     struct.pack_into("<Q", raw, 16, 256)
                     struct.pack_into("<H", raw, 56, 8 if gpu == "gfx950" else 0x408)
@@ -144,11 +187,16 @@ class Build(unittest.TestCase):
                         GOAL=goal,
                         VARIABLES=variables,
                         PROGRAM=program,
+                        FRAMES=" ".join(frames),
                         MODE=mode,
                         BINARY=str(image),
                         CHIP=chip,
                         LLVM=str(LLVM),
                     )
+                    for obj in frames:
+                        assemble_entry(build / obj, mode == "misaligned-" + obj)
+                    for obj in PARENT_FRAMES[gpu]:
+                        assemble_entry(self.folder / "arch" / gpu / obj, mode == "misaligned-" + obj)
                     if mode == "execstack":
                         subprocess.run(
                             ["ld", "-z", "execstack", self.folder / "host.o", "-o", build / program], check=True
@@ -181,6 +229,8 @@ class Build(unittest.TestCase):
                         self.assertIn("failed (3)", log, log)
                     if mode == "good":
                         self.assertIn("VERIFY PASS", log, log)
+                    if mode.startswith("misaligned-"):
+                        self.assertIn("misaligned call", log, log)
                     if mode == "malformed":
                         self.assertIn("VERIFY FAIL", log, log)
                     if mode in ("deceptive", "reassembly"):
@@ -196,6 +246,99 @@ class Build(unittest.TestCase):
         path.write_text(f'#!/bin/sh\n{name} "$@" || exit 4\nexit 3\n')
         path.chmod(0o700)
         return path
+
+    def test_krun_stack(self):
+        build = self.folder / "krun"
+        result = subprocess.run(
+            ["make", "-C", ROOT / "arch/gfx1250/engines/ergo/tep4", f"BUILD={build}", "krun"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sections = subprocess.check_output(["readelf", "-SW", build / "kfd_mgpu.o"], text=True, timeout=5)
+        self.assertIn(".note.GNU-stack ", sections)
+        headers = subprocess.check_output(["readelf", "-lW", build / "krun"], text=True, timeout=5)
+        self.assertEqual([line.split()[6] for line in headers.splitlines() if "GNU_STACK" in line], ["RW"])
+
+    def test_dsv41_producer(self):
+        # Compile the normal engine with inert KFD calls. A missing engine
+        # must still fail preparation without dereferencing a null pointer.
+        flash = Path("arch/gfx1250/engines/dsv41_flash")
+        dst = self.folder / flash
+        # Copy only sources needed by the host planner, keeping its path
+        # to the ELF checker. Build products and weights stay outside.
+        shutil.copy(ROOT / "toolchain/verify/host_elf.py", self.tools)
+        for part in (
+            "",
+            "host/plan",
+            "host/engine",
+            "host/gemm_src",
+            "host/offload",
+            "hc/hc_src",
+            "e24a",
+            "e24b",
+            "kernels",
+        ):
+            (dst / part).mkdir(parents=True, exist_ok=True)
+            for path in (ROOT / flash / part).iterdir():
+                if path.suffix in (".c", ".h", ".inc") or path.name in ("Makefile", "nm_clean.sh"):
+                    shutil.copy(path, dst / part)
+        engine = dst / "host/engine"
+        subprocess.run(["make", "-C", dst / "host/plan", "plan_all.o"], check=True, timeout=60)
+        probe = self.folder / "producer.c"
+        probe.write_text(
+            """
+#include "dsv41_engine.h"
+#include <assert.h>
+#include <string.h>
+int main(void) {
+    static Dsv41Engine engine;
+    const char *why = 0;
+    assert(dsv41_engine_step(NULL, 1, NULL) == -1);
+    assert(dsv41_engine_step(&engine, 1, &why) == -1);
+    assert(!strcmp(why, "engine not initialized"));
+    engine.par_enqueue = 1;
+#ifdef FAKE_KFD
+    assert(dsv41_engine_step(&engine, 1, &why) == -1);
+    assert(!strcmp(why, "engine not initialized"));
+#else
+    assert(dsv41_engine_step(&engine, 1, &why) == -14);
+    assert(!strcmp(why, "parallel enqueue requires fake KFD"));
+    engine.par_enqueue = -1;
+    assert(dsv41_engine_step_range(&engine, 1, 0, 1, NULL) == -14);
+#endif
+}
+"""
+        )
+        for flags in ([], ["-DFAKE_KFD"]):
+            exe = self.folder / "producer"
+            subprocess.run(
+                [
+                    "cc",
+                    "-std=c11",
+                    "-O2",
+                    "-I.",
+                    "-I../plan",
+                    "-I../../e24a",
+                    "-I../../kernels",
+                    "-I../..",
+                    *flags,
+                    probe,
+                    "dsv41_engine.c",
+                    "fake_kfd.c",
+                    "../plan/plan_all.o",
+                    "-lm",
+                    "-lpthread",
+                    "-o",
+                    exe,
+                ],
+                cwd=engine,
+                check=True,
+                timeout=60,
+            )
+            subprocess.run([exe], check=True, timeout=5)
 
     def test_symbol_audits(self):
         bad = self.folder / "forbidden.o"
@@ -252,6 +395,8 @@ class Build(unittest.TestCase):
         self.submake.write_text(
             '#!/bin/sh\nif [ "$1" = verify-gfx1250 ]; then exec make "$@"; fi\nprintf "%s\\n" "$*"\n'
         )
+        for obj in PARENT_FRAMES["gfx1250"]:
+            assemble_entry(self.folder / "arch/gfx1250" / obj)
         for target in ("verify-gfx1250", "verify-gfx1250-strict"):
             output = subprocess.check_output(
                 ["make", target, "-o", "verify-serving", f"MAKE={self.submake}", "LLVM=/absent", "OBJDUMP=/selected"],

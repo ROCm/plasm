@@ -14,7 +14,8 @@ private def image (t : Target) (q : Queue) (slot gen : Nat) : Record :=
   {image := gen, generation := gen, slot, contract := 1, target := t.name, queue := q,
    wg := if gen = 0 then 256 else if gen = 2 then 128 else 64
    mul := 1, shr := if gen = 2 then 2 else 0
-   lds := if gen = 1 then 256 else if gen = 2 then 4096 else if gen = 3 then 512 else 0
+   lds := if gen = 1 then (if t.name = "gfx1250" ∧ q = .pm4 then 0 else 256)
+          else if gen = 2 then 4096 else if gen = 3 then 512 else 0
    dynamic := if gen = 3 then 8192 else 0
    minimum := if gen = 3 then 6400 else 0}
 
@@ -139,10 +140,11 @@ private def managedEvent (c : Config) (s : Managed.State) (copy : Bool) : Args �
   | ["finish", owner, id, seq, done] => do return .finish (← key c owner id seq) (← bit done)
   | _ => throw "unknown managed operation"
 
-private def managed (c : Config) (es : List Args) (copy : Bool := false) : Parse String :=
+private def managed (c : Config) (es : List Args) (copy : Bool := false)
+    (restricted : Bool := false) : Parse String :=
   history ({} : Managed.State) es fun s e => do
     let op ← managedEvent c s copy e
-    let (t, result) := Managed.step c s op
+    let (t, result) := if restricted then Managed.withoutAuthority c s op else Managed.step c s op
     let response := match result with
       | .control r => status r
       | .opened k => s!"opened {k.id}"
@@ -161,9 +163,15 @@ private def managed (c : Config) (es : List Args) (copy : Bool := false) : Parse
     return (t, s!"{response} {describe c t.core}")
 
 def replay : Replay
+  | ["image-lds", arch, q, fixed, dynamic], [] => do
+    let c ← fixtures arch q
+    let r := {image c.target c.queue 0 1 with lds := ← number fixed, dynamic := ← number dynamic}
+    let config := {c with catalog := fun i g => if i = 0 ∧ g = 1 then some r else none}
+    return if admitImage config r ⟨1, 1, c.rules, true, true, true⟩ then "ok" else "denied"
   | ["raw", arch, q], es => do raw (← fixtures arch q) es
   | ["raw", arch, q, "no-rebind"], es => do raw (← fixtures arch q) es false
   | ["raw-copy", arch, q], es => do raw (← fixtures arch q true) es
+  | ["restricted", arch, q], es => do managed (← fixtures arch q) es false true
   | ["batch", arch, q], es => do managed (← fixtures arch q) es
   | ["copy", arch, q], es => do managed (← fixtures arch q true) es true
   | "fixed-batch" :: required :: checks, [] => do

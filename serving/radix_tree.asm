@@ -18,7 +18,7 @@
 ; - radix_init(tree, max_nodes, hash_cap, arena_mem, full_pool, swa_pool) -> i32
 ; - radix_match_prefix(tree, tokens, n_tokens, out_full_pages, out_swa_pages, out_last_node) -> u32
 ; - radix_insert(tree, tokens, n_tokens, full_pages, swa_pages) -> i32 leaf_node_id
-; - radix_pin_path(tree, node_id)
+; - radix_pin_path(tree, node_id) -> 1 on success, 0 otherwise
 ; - radix_unpin_path(tree, node_id)
 ; - radix_evict_lru(tree, need_full_pages, need_swa_pages) -> u32 evicted_nodes
 ; ============================================================================
@@ -1492,12 +1492,28 @@ radix_insert_resume:
     ret
 
 ; ----------------------------------------------------------------------------
-; void radix_pin_path(RadixTree *tree [rdi], u32 node_id [esi])
-; Walks from node_id up to root, incrementing ref_cnt and unlinking from LRU.
+; u32 radix_pin_path(RadixTree *tree [rdi], u32 node_id [esi])
+; With the tree serialized, check every ancestor before changing any count,
+; access time or LRU link. Return 1 for the whole path, 0 for no acquisition.
 ; ----------------------------------------------------------------------------
 radix_pin_path:
-    cmp     esi, [rdi + RadixTree.max_nodes]
-    jae     .ret
+    mov     ecx, [rdi + RadixTree.max_nodes]
+    mov     r8, [rdi + RadixTree.nodes]
+    mov     edx, esi
+.check:
+    cmp     edx, [rdi + RadixTree.max_nodes]
+    jae     .refuse
+    test    ecx, ecx
+    jz      .refuse                         ; cycle
+    dec     ecx
+    shl     rdx, 6
+    test    dword [r8 + rdx + RadixNode.flags], RADIX_NODE_VALID
+    jz      .refuse
+    cmp     dword [r8 + rdx + RadixNode.ref_cnt], -1
+    je      .refuse
+    mov     edx, [r8 + rdx + RadixNode.parent_idx]
+    cmp     edx, RADIX_NULL
+    jne     .check
 
     push    rbx
     push    r12
@@ -1511,11 +1527,6 @@ radix_pin_path:
     mov     [r12 + RadixTree.access_step], r13
 
 .pin_loop:
-    cmp     ebx, RADIX_NULL
-    je      .done
-    cmp     ebx, [r12 + RadixTree.max_nodes]
-    jae     .done
-
     mov     rax, rbx
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
@@ -1542,14 +1553,17 @@ radix_pin_path:
 
 .next_parent:
     mov     ebx, [rax + RadixNode.parent_idx]
-    jmp     .pin_loop
+    cmp     ebx, RADIX_NULL
+    jne     .pin_loop
 
-.done:
     add     rsp, 8
     pop     r13
     pop     r12
     pop     rbx
-.ret:
+    mov     eax, 1
+    ret
+.refuse:
+    xor     eax, eax
     ret
 
 ; ----------------------------------------------------------------------------

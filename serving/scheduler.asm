@@ -1204,7 +1204,8 @@ sched_build_batch_rr:
     je      .admit_done_match
     mov     rdi, [r12 + Scheduler.radix]
     call    radix_pin_path
-    jmp     .admit_done_match
+    test    eax, eax
+    jnz     .admit_done_match
 
     ; A matched page cannot take another owner. Drop only the references
     ; acquired by this admission and fall back to cold prefill.

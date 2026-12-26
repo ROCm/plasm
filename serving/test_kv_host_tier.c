@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/test_kv_host_tier.c
  * CPU tests for the host-memory KV offload tier (kv_host_tier.asm) and its
@@ -93,7 +96,7 @@ extern uint32_t host_tier_lookup_run(HostTier *ht, uint64_t parent_hash, const u
 extern void     host_tier_unpin(HostTier *ht, const uint32_t *pids, uint32_t n);
 extern uint32_t host_tier_evict(HostTier *ht, uint32_t need_free);
 extern void    *host_tier_page_ptr(HostTier *ht, uint32_t pid);
-extern void     host_tier_pin(HostTier *ht, uint32_t pid);
+extern uint32_t host_tier_pin(HostTier *ht, uint32_t pid);
 extern int32_t  host_tier_drop(HostTier *ht, uint32_t pid);
 
 typedef struct {
@@ -736,7 +739,7 @@ static void test7_writing_vs_ready(void) {
     assert(host_tier_find(&r.ht, h0) == -1);
     assert(host_tier_lookup_run(&r.ht, RADIX_FNV_OFFSET, toks, 2, out) == 0);
     assert(host_tier_put_begin(&r.ht, h0, toks) == -2);
-    host_tier_pin(&r.ht, (uint32_t)p0);
+    assert(host_tier_pin(&r.ht, (uint32_t)p0) == 0);
     assert(page_pin(&r.ht, (uint32_t)p0) == 1);              /* writer pin only */
     host_tier_unpin(&r.ht, (const uint32_t *)&p0, 1);        /* reader unpin ignores WRITING */
     assert(page_pin(&r.ht, (uint32_t)p0) == 1);

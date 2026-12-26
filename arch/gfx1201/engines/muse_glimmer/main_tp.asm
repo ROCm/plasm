@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/main_tp.asm
 ; Tensor-parallel Muse-Glimmer-1.5-30B engine: one process drives MG_TP GPUs
@@ -276,18 +279,20 @@ diff_time_ms:
 
 ; fail_exit(rdi = code)
 fail_exit:
-    push rdi
+    and rsp,-16
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
-    and rsp,-16
     call kfd_mgpu_fini
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 
 ; ----------------------------------------------------------------------------
 ; Dispatch helpers for the current rank r12 (TPRank).
@@ -362,6 +367,7 @@ gemm:
 
 ; ar(rbp = layer, ebx = call offset, rsi = post_w, rdx = pre_w) on rank r12
 ar_sandwich:
+    sub rsp,8
     mov r13,[r12+TPRank.act]
     KA
     lea rax,[r13+TA_X]
@@ -415,10 +421,12 @@ ar_sandwich:
     mov dword [r9+0x64],0
     imul ecx,eax,832
     ENQ k_ar, 832, 26656
+    lea rsp,[rsp+8]
     ret
 
 ; emit_embed(r12 = rank): embedding + layer-0 pre-norm
 emit_embed:
+    sub rsp,8
     mov r13,[r12+TPRank.act]
     KA
     lea rax,[r13+TA_X]
@@ -447,6 +455,7 @@ emit_embed:
     mov ecx,[fw_b]
     shl ecx,8
     ENQ k_rmsnorm, 256, 32
+    lea rsp,[rsp+8]
     ret
 
 ; emit_layer(r12 = rank, r14d = il)
@@ -612,7 +621,7 @@ emit_splitkv:
     push rbx
     push r14
     push r15
-    sub rsp,8
+    sub rsp,16
     cmp dword [fw_pf_rows],0
     je .decode
     xor r14d,r14d               ; start row
@@ -647,7 +656,7 @@ emit_splitkv:
     mov eax,1                   ; no cooperative blocks
     call skv_dispatch
 .done:
-    add rsp,8
+    add rsp,16
     pop r15
     pop r14
     pop rbx
@@ -655,6 +664,7 @@ emit_splitkv:
 
 ; skv_dispatch(r14d = first row, r15d = rows, ebx = log2 splits, eax = s1 flags)
 skv_dispatch:
+    sub rsp,8
     push rax
     mov r13,[r12+TPRank.act]
     KA
@@ -719,10 +729,12 @@ skv_dispatch:
     mov ecx,r15d
     shl ecx,MG_L_QSH + 7        ; rows * NQ * 128
     ENQ k_skv2, 128, 0
+    lea rsp,[rsp+8]
     ret
 
 ; emit_lm(r12 = rank): fused LM head shard + argmax over this rank's rows
 emit_lm:
+    sub rsp,8
     mov r13,[r12+TPRank.act]
     KA
     lea rax,[r13+TA_LM_PVAL]
@@ -757,11 +769,13 @@ emit_lm:
     mov dword [r9+0x24],0
     mov ecx,32
     ENQ k_argmax, 32, 0
+    lea rsp,[rsp+8]
     ret
 
 ; emit_lm_sample(r12 = rank): logits of this rank's vocab rows for row
 ; fw_lm_row and their exact top candidates (k_logit_sample) into SH_SAMP
 emit_lm_sample:
+    sub rsp,8
     mov r13,[r12+TPRank.act]
     lea rdi,[r13+TA_FFN_GU]
     mov rsi,[r12+TPRank.output_w]
@@ -797,6 +811,7 @@ emit_lm_sample:
     mov ecx,r10d
     shl ecx,8
     ENQ k_lsample, 256, 3072
+    lea rsp,[rsp+8]
     ret
 
 ; samp_merge_row(edi = row, rsi = params: f32 temp, top_p, u32 top_k, f32 min_p,
@@ -873,6 +888,7 @@ samp_merge_row:
 ; emit_lm_multi(r12 = rank): logits of this rank's vocab rows for all B rows,
 ; then exact per-row top-16 (k_df_topk16_s1/s2) into SH_TOPK of this rank.
 emit_lm_multi:
+    sub rsp,8
     mov r13,[r12+TPRank.act]
     lea rdi,[r13+TA_FFN_GU]
     mov rsi,[r12+TPRank.output_w]
@@ -939,6 +955,7 @@ emit_lm_multi:
     shl ecx,8                   ; one 256-thread WG per row
     ENQ k_row_nll, 256, 1040
 .no_nll:
+    lea rsp,[rsp+8]
     ret
 
 ; tp_ar_bases(edi = B, esi = AR calls per row) -> rax = GPU-visible u32[B]
@@ -1326,11 +1343,15 @@ emit_token:
     lea rdi,[m_colon]
     call kfd_print_str
     pop rdi
+    sub rsp,8
     call print_hex32
+    lea rsp,[rsp+8]
     lea rdi,[m_nl]
     jmp kfd_print_str
 .cli:
+    sub rsp,8
     call kfd_print_hex64
+    lea rsp,[rsp+8]
     lea rdi,[m_nl]
     jmp kfd_print_str
 
@@ -1468,6 +1489,7 @@ srv_read_add:
 
 ; srv_emit_done(edi = rid, esi = emitted) -> "D:<rid>:<n>"
 srv_emit_done:
+    sub rsp,8
     push rbx
     push r12
     mov ebx,edi
@@ -1484,6 +1506,7 @@ srv_emit_done:
     call kfd_print_str
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; srv_poll() -> eax = 1 if the running request must stop (CANCEL of it, EOF)
@@ -2143,8 +2166,10 @@ run_cli_tf:
 
 ; tf_line(edi = id, esi = top1 bits, edx = top2 bits); tf_line_nn: no newline
 tf_line:
+    sub rsp,8
     call tf_line_nn
     lea rdi,[m_nl]
+    lea rsp,[rsp+8]
     jmp kfd_print_str
 tf_line_nn:
     push rbx
@@ -2226,6 +2251,7 @@ ar_setup:
     mov rcx,[g_sh]
     mov [rcx+SH_INBOX_TAB+rbx*8],rax
     mov r12,rax
+    sub rsp,8
     push rbp
     xor ebp,ebp
 .fill:
@@ -2240,6 +2266,7 @@ ar_setup:
     cmp rbp,AR_INBOX_BYTES
     jb .fill
     pop rbp
+    lea rsp,[rsp+8]
     inc ebx
     cmp ebx,TP_N
     jb .vram
@@ -2247,6 +2274,7 @@ ar_setup:
     jmp .table
 .fill_fail:
     pop rbp
+    lea rsp,[rsp+8]
     jmp .done
 .gtt_inbox:
     xor ebx,ebx

@@ -293,16 +293,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too!)
     syscall
+    ud2
 
 print_u64:
     lea rsi,[dec_buf+31]
@@ -1850,6 +1853,7 @@ qwen4_verify_b8:
     shr eax,2                   ; col = 0..4
     shl rax,13                  ; col * 8192
     add rax,[g_df_taps]         ; base dst for t=0
+    sub rsp,8
     push rax
 %assign _t 0
 %rep 8
@@ -1868,6 +1872,7 @@ qwen4_verify_b8:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    add rsp,8
 .b8_no_tap:
 
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -1944,10 +1949,12 @@ qwen4_verify_b8:
     mov [r9 + 0x40 + _t*8],rdx
 %assign _t (_t + 1)
 %endrep
+    sub rsp,8
     push r9
     ENQ KSLOT_DELTA128_B8_FAST, (256*32), 32, 0, 1
     PROF_ACC 5
     pop r9
+    add rsp,8
     ENQ KSLOT_GDN_NORM_GATE_Q8, (256*32), 32, 0, 1
 
     lea rdi,[rbx+ACT_BLOCK_OUT]
@@ -2396,6 +2403,7 @@ df_absorb_n:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -2418,6 +2426,7 @@ df_absorb_n:
     call enq_df_gemv_b8
 
     pop rax
+    add rsp,8
     ALLOC_KA r9
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -2775,7 +2784,7 @@ df_draft_b8:
     call enq_df_gemv_b8
 
     ; 2.15 h = h2 + dyn_conv(down, dyn_m, mlp_conv_base, side=1)
-    pop rax
+    mov rax,[rsp]
     ALLOC_KA r9
     lea rdx,[rbx+DF_ST_H]
     mov [r9+0x00],rdx
@@ -2792,6 +2801,7 @@ df_draft_b8:
     mov dword [r9+0x30],1
     mov dword [r9+0x34],8
     ENQ DF_KSLOT_DYN_CONV, (8*2048), 256, 0, 1
+    pop rax
 
     inc r15d
     cmp r15d,5
@@ -3518,6 +3528,7 @@ _start:
 
     mov r15d,[r8+rbx*4]         ; bonus next anchor token pred[m]
 
+    sub rsp,8
     push rbx
     lea rdi,[ts_t1]
     call get_time
@@ -3526,6 +3537,7 @@ _start:
     call elapsed_us_pair
     add [g_verify_us],rax
     pop rbx
+    add rsp,8
 
     ; Emit accepted draft tokens df_blk_toks[1 .. ebx]
     xor ecx,ecx
@@ -3560,6 +3572,7 @@ _start:
     mov [g_pending_pos0],r14d
     jmp .abs_step_done
 .abs_gpu_step:
+    sub rsp,8
     push rbx
     lea rdi,[ts_t0]
     call get_time
@@ -3575,6 +3588,7 @@ _start:
     call elapsed_us_pair
     add [g_absorb_us],rax
     pop rbx
+    add rsp,8
 .abs_step_done:
 
     lea r14d,[r14d+ebx+1]

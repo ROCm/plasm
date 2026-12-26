@@ -145,12 +145,14 @@ verify-kernels: $(KERNEL_BINS)
 	done
 
 verify: verify-kernels $(BUILD)/muse_glimmer_kfd $(BUILD)/muse_glimmer_kfd_cb
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o $(BUILD)/main_cb.o
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/muse_glimmer_kfd
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/muse_glimmer_kfd_cb
 
 # verify also covers the per-rank kernel builds (build/tp<N>/) and the TP executables
 verify: verify-tp
 verify-tp: $(TP_KERNEL_BINS) $(TP_ENGINES)
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(foreach n,$(TP_SIZES),$(BUILD)/main_tp$(n).o $(BUILD)/main_tp$(n)_serve.o)
 	@set -e; for bin in $(TP_KERNEL_BINS); do \
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $$bin); \
 		echo "$$(basename $$(dirname $$bin)): $$(printf '%s\n' "$$out" | tail -n 1)"; \

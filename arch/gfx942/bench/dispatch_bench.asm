@@ -60,6 +60,7 @@ section .text
 
 ; rdi = header, esi = grid, edx = kernel, ecx = count
 run_n:
+    sub rsp,8
     push rbx
     push r12
     push r13
@@ -93,6 +94,7 @@ run_n:
     pop r13
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 _start:

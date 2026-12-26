@@ -314,4 +314,65 @@ theorem fixed_batch (required sent : Nat) (checks : List Bool) :
     · rintro ⟨count, accepted, rest⟩
       exact ⟨⟨accepted, by omega⟩, by omega, rest⟩
 
+private def Stopped (s : State) : Prop :=
+  s.recovering = true ∧ s.current = none ∧ s.needsClear = true
+
+private theorem stopped_denies (c : Config) (s : State) (e : Event) (h : Stopped s)
+    (ordinary : ∀ o, e ≠ .emergency o) : withoutAuthority c s e = (s, .denied) := by
+  cases e with
+  | emergency o => exact False.elim (ordinary o rfl)
+  | control op => cases op <;> simp [withoutAuthority, step, h.1]
+  | _ => simp [withoutAuthority, step, h.1, h.2.1]
+
+private theorem stays_stopped (c : Config) (s : State) (e : Event) (h : Stopped s) :
+    Stopped (withoutAuthority c s e).1 := by
+  by_cases emergency : ∃ o, e = .emergency o
+  · obtain ⟨o, rfl⟩ := emergency
+    exact ⟨rfl, rfl, rfl⟩
+  · rw [stopped_denies c s e h (fun o eq => emergency ⟨o, eq⟩)]
+    exact h
+
+/-- Even a successful retry of the emergency drain cannot reopen admission. -/
+theorem emergency_stop (c : Config) (s : State) (o : Outcome) (es : List Event)
+    (e : Event) (ordinary : ∀ outcome, e ≠ .emergency outcome) :
+    let stopped := (withoutAuthority c s (.emergency o)).1
+    let later := Plasm.run (withoutAuthority c) stopped es
+    later.recovering = true ∧ later.current = none ∧ later.needsClear = true ∧
+      withoutAuthority c later e = (later, .denied) := by
+  intro stopped later
+  have h : Stopped later := Plasm.preserves (stays_stopped c) stopped ⟨rfl, rfl, rfl⟩ es
+  exact ⟨h.1, h.2.1, h.2.2, stopped_denies c later e h ordinary⟩
+
+private theorem remains_golden (c : Config) (s : State) (e : Event)
+    (h : Valid c s ∧ ∀ i, s.core.active i = none) :
+    Valid c (withoutAuthority c s e).1 ∧ ∀ i, (withoutAuthority c s e).1.core.active i = none := by
+  have safe := valid_step c s e h.1
+  cases e with
+  | recover => exact h
+  | control op =>
+    cases op with
+    | promote => exact h
+    | stage | release | rollback =>
+      refine ⟨safe, ?_⟩
+      simp only [withoutAuthority, step, command, stage, release, change, h.2]
+      repeat' first | exact h.2 | split
+      all_goals simp [h.2] at *
+  | emergency o =>
+    refine ⟨safe, ?_⟩
+    cases o <;> intro i <;> rfl
+  | _ =>
+    refine ⟨safe, ?_⟩
+    simp only [withoutAuthority, step]
+    repeat' first | exact h.2 | split
+
+/-- A staged image cannot be dispatched by an authority-free controller. -/
+theorem golden_packet (c : Config) (es : List Event) {k : Token} {i n lds : Nat}
+    {room flush : Bool} {r : Record}
+    (ok : (withoutAuthority c (Plasm.run (withoutAuthority c) {} es)
+      (.enqueue k i n lds room)).2 = .packet r flush) :
+    r = c.golden i := by
+  have inv := Plasm.preserves (remains_golden c) {} ⟨⟨initial c, by simp⟩, by simp⟩ es
+  obtain ⟨_, _, _, _, _, snap, record, _⟩ := one_snapshot inv.1 ok
+  simpa [snap, read, inv.2] using record
+
 end HotSwap.Managed

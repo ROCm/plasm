@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/minimax_m31/minimax_main.asm
 ; Zero-libc Static ELF64 TP4/EP4 or TP8/EP8 Inference Engine for MiniMax M3.1 Flash
@@ -324,6 +327,7 @@ parse_u32:
 
 ; Parse comma-separated prompt IDs from rdi
 parse_prompt_csv:
+    sub rsp,8
     xor r9d,r9d
     lea r8,[g_prompt_ids]
 .lp:
@@ -357,6 +361,7 @@ parse_prompt_csv:
     syscall
 .store:
     mov [g_n_prompt],r9d
+    lea rsp,[rsp+8]
     ret
 
 ; Reset per-GPU kernarg cursors
@@ -384,9 +389,12 @@ karg_alloc:
     mov r8,[r8 + rdi*8]
     add r8,SZ_KARG_RING
     cmp rdx,r8
-    ja replay_error
+    ja .overflow
     mov [rcx + rdi*8],rdx
     ret
+.overflow:
+    sub rsp,8
+    jmp replay_error
 
 ; kdesc_va(edi=kid) -> rax = g_kcode_va + kid * KSLOT_SIZE
 kdesc_va:
@@ -420,6 +428,7 @@ kdesc_va:
 ; Enqueues k_lamport_ar_8gpu_res: g_hidden[gpu] += sum_r in_local_r
 ; ============================================================================
 emit_lamport_ar_safe:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -479,6 +488,7 @@ emit_lamport_ar_safe:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -486,6 +496,7 @@ emit_lamport_ar_safe:
 ; Records the entire 60-layer + embed + lm_head + argmax AQL stream once per GPU.
 ; ============================================================================
 record_step_ib:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -1165,6 +1176,7 @@ record_step_ib:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -1281,6 +1293,7 @@ forward_one_token:
 ; Replay [r12d, r13d) in dwords on all ranks. sync_all appends a system
 ; barrier and kicks the queues. The normal path calls this once per token.
 replay_range:
+    sub rsp,8
     xor ebx,ebx
 .rank:
     mov edi,ebx
@@ -1297,12 +1310,14 @@ replay_range:
     call kfd_mgpu_sync_all
     test rax,rax
     jnz sync_error
+    lea rsp,[rsp+8]
     ret
 
 ; Replay the same packets in smaller ranges for optional phase timings
 ; and layer dumps. Only split before a barrier packet, never inside a
 ; group of concurrent dispatches. r14d is the end of this token's stream.
 replay_diagnostic:
+    sub rsp,8
     TIME_MARK -1
     xor r13d,r13d
     xor r15d,r15d               ; two reductions per layer
@@ -1354,6 +1369,7 @@ replay_diagnostic:
     call replay_range
     TIME_MARK 4
 .done:
+    lea rsp,[rsp+8]
     ret
 
 replay_error:
@@ -1801,9 +1817,11 @@ _start:
     jnz .run_decode
     xor edi,edi
 .exit_fini:
+    sub rsp,8
     push rdi
     call kfd_mgpu_fini
     pop rdi
+    lea rsp,[rsp+8]
 .exit:
     mov eax,SYS_exit_group
     syscall

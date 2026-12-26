@@ -244,6 +244,7 @@ verify: $(KERNEL_BINS) $(BUILD)/muse_spark_kfd
 	@for k in $(KERNELS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/muse_main.o
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/muse_spark_kfd
 
 clean:

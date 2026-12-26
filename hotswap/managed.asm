@@ -1,9 +1,9 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 
-; Single-queue controller. The managed images have no protected evaluator.
-; Only separate hosted conformance tests exercise supplied authorization
-; records. Never enable that path in a linked supervisor or firmware.
+; Single-queue controller. Only hosted conformance tests exercise
+; authorization and recovery using synthetic supervisor records.
+; Linked images have no protected evaluator or checkpoint service.
 bits 64
 default rel
 %include "managed.inc"
@@ -467,6 +467,11 @@ hsm_step:
     call hs_rollback_all
     jmp .out
 .recover:
+%ifndef HS_TEST_PERMITS
+    ; A restoration flag cannot prove that an external checkpoint was
+    ; restored. Keep the session stopped, even after a successful drain.
+    jmp .deny
+%else
     cmp dword [rbx+HsManager.recovering],0
     je .deny
     test r13,r13
@@ -478,6 +483,7 @@ hsm_step:
     jnz .out
     mov dword [rbx+HsManager.recovering],0
     mov dword [rbx+HsManager.clear],1
+%endif
 .ok:
     xor eax,eax
     jmp .out

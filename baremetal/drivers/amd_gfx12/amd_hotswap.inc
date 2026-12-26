@@ -260,6 +260,7 @@ amd_hs_enqueue:
     push r13
     push r14
     push r15
+    sub rsp,8
     mov r12,rsi
     mov r13,rdx
     mov r14d,ecx
@@ -367,6 +368,7 @@ amd_hs_enqueue:
     call amd_hs_invalidate
     mov rax,-1
 .out:
+    lea rsp,[rsp+8]
     pop r15
     pop r14
     pop r13
@@ -382,6 +384,7 @@ amd_hs_enqueue:
 amd_hs_sh_init:
     push rbx
     push rbp
+    sub rsp,8
     lea rbx,[amd_m2_pkt_buf]
     xor ebp,ebp
     HSBM_DW 0xC0017602
@@ -415,6 +418,7 @@ amd_hs_sh_init:
 .out:
     call amd_hs_invalidate
     mov rax,rbp
+    lea rsp,[rsp+8]
     pop rbp
     pop rbx
     ret
@@ -516,6 +520,7 @@ amd_hs_protect:
 ht_puts:                                            ; LF -> CR LF for the serial console
     push rax
     push rdi
+    sub rsp,8
 .char:
     mov al,[rdi]
     test al,al
@@ -530,6 +535,7 @@ ht_puts:                                            ; LF -> CR LF for the serial
     inc rdi
     jmp .char
 .done:
+    lea rsp,[rsp+8]
     pop rdi
     pop rax
     ret
@@ -556,9 +562,10 @@ hsbm_calibrate:
     rdtsc
     shl rdx,32
     or rax,rdx
-    mov r8,rax
+    push rax
     mov edi,20
     call amd_delay_ms
+    pop r8
     rdtsc
     shl rdx,32
     or rax,rdx

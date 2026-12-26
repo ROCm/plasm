@@ -3,7 +3,7 @@
 
 /* krun - run plasm gfx1250 flat kernels from a text spec, over the kfd_mgpu runtime.
  *
- *   krun SPEC          (gcc -O2 -no-pie krun.c kfd_mgpu.o -lm; see engines/ergo/tep4/Makefile)
+ *   krun SPEC          (gcc -O2 -no-pie -Wl,-z,noexecstack krun.c kfd_mgpu.o -lm, see engines/ergo/tep4/Makefile)
  *
  * The spec is one directive a line ('#' starts a comment). Buffers live in host-visible VRAM and
  * persist across kernels, so one spec can chain dispatches (expert up -> down -> combine).

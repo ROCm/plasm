@@ -113,6 +113,82 @@ _start:
     ud2
 %endif
 
+%ifdef PROBE_LDS_ORDER
+; The last ring word needs padding if there is room, or a sync to
+; reclaim space if full. Neither is allowed on an LDS refusal.
+section .bss
+order_desc: resd 16
+order_ring: resd KFD_RING_DWORDS
+order_reserved: resb 1
+order_synced: resb 1
+
+section .text
+global _start
+_start:
+    lea rax,[order_ring]
+    mov [va_ring],rax
+    mov qword [wptr_val],KFD_RING_DWORDS - 1
+    mov qword [ring_floor],PROBE_FLOOR
+    lea rdi,[order_desc]
+    mov dword [rdi],PROBE_FIXED
+%ifdef PROBE_WARM
+    mov [last_desc_va],rdi
+    mov dword [last_fixed_lds],PROBE_FIXED
+%endif
+    xor esi,esi
+    mov edx,256
+    mov ecx,256
+    mov r8d,PROBE_LDS
+    xor r9d,r9d
+    call kfd_enqueue
+    mov edi,1
+    cmp qword [ring_floor],PROBE_FLOOR
+    jne .exit
+%if PROBE_FIXED || PROBE_LDS
+    ; Cold and warm refusals must not even try to reserve a slot.
+    cmp byte [order_reserved],0
+    jne .exit
+    cmp byte [order_synced],0
+    jne .exit
+%else
+    ; Positive controls must enter reservation. Only the full ring
+    ; attempts sync. The near-wrap case writes padding then a group.
+    cmp byte [order_reserved],1
+    jne .exit
+%if PROBE_FLOOR
+    cmp byte [order_synced],0
+    jne .exit
+    test rax,rax
+    jnz .exit
+    cmp qword [wptr_val],KFD_RING_DWORDS
+    jbe .exit
+    cmp dword [order_ring + 4 * (KFD_RING_DWORDS - 1)],PM4_NOP_1DW
+    jne .exit
+    jmp .passed
+%else
+    cmp byte [order_synced],1
+    jne .exit
+%endif
+%endif
+    cmp rax,-1
+    jne .exit
+    cmp dword [batch_err],1
+    jne .exit
+    cmp qword [wptr_val],KFD_RING_DWORDS - 1
+    jne .exit
+    lea rdi,[order_ring]
+    mov ecx,KFD_RING_DWORDS
+    xor eax,eax
+    repe scasd
+    mov edi,1
+    jne .exit
+.passed:
+    xor edi,edi
+.exit:
+    mov eax,60
+    syscall
+%endif
+
 %ifdef PROBE_RECLAIM
 ; Fill the 1024-dword ring to the first refusal. Simulate the consumer
 ; completing exactly the fence. Only then may enqueue reuse the ring.

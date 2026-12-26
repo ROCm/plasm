@@ -235,6 +235,7 @@ amd_m2_ring_put:
     push r14
     push r15
     push rbp
+    sub rsp,8
     mov ebp,edx                 ; reserve
 
     mov r12,[gpu_bar0]
@@ -333,6 +334,7 @@ amd_m2_ring_put:
     mov [amd_m2_wptr],r14
     xor eax,eax
 .out:
+    lea rsp,[rsp+8]
     pop rbp
     pop r15
     pop r14
@@ -357,7 +359,7 @@ amd_m2_ring_reclaim:
     push r10
     push r11
     push r12
-    sub rsp,48
+    sub rsp,56
     mov rbx,[gpu_bar0]
     add rbx,M2_VRAM_FENCE_OFF
 
@@ -442,7 +444,7 @@ amd_m2_ring_reclaim:
     mov dword [amd_m2_ring_dead],0
     xor eax,eax
 .out:
-    add rsp,48
+    add rsp,56
     pop r12
     pop r11
     pop r10
@@ -498,6 +500,7 @@ amd_m2_batch_reset:
 amd_m2_ring_kick:
     push r12
     push r14
+    sub rsp,8
     mov r12,[gpu_bar0]
     mov r14,[amd_m2_wptr]
     mov [r12+M2_VRAM_WPTR_OFF],r14
@@ -525,6 +528,7 @@ amd_m2_ring_kick:
     mov [rax + M2_DOORBELL_IDX*4],r14
     sfence
 .done:
+    lea rsp,[rsp+8]
     pop r14
     pop r12
     ret
@@ -532,12 +536,14 @@ amd_m2_ring_kick:
 ; amd_m2_submit(rsi = pm4_dwords_ptr, ecx = num_dwords) -> eax (0 appended and kicked, -1 not appended:
 ; the ring is full, or the batch lost a packet before)
 amd_m2_submit:
+    sub rsp,8
     call amd_m2_ring_append
     test eax,eax
     jnz .full
     call amd_m2_ring_kick
     xor eax,eax
 .full:
+    lea rsp,[rsp+8]
     ret
 
 ; ----------------------------------------------------------------------------
@@ -596,6 +602,7 @@ amd_m2_emit_acquire:
 amd_m2_queue_dispatch:
     push rbx
     push rbp
+    sub rsp,8
     lea rbx,[amd_m2_pkt_buf]
     xor ebp,ebp
 
@@ -683,6 +690,7 @@ amd_m2_queue_dispatch:
     mov rsi,rbx
     mov ecx,ebp
     call amd_m2_ring_append
+    lea rsp,[rsp+8]
     pop rbp
     pop rbx
     ret
@@ -693,6 +701,7 @@ amd_m2_queue_dispatch:
 amd_m2_fence_kick_wait:
     push rbx
     push r12
+    sub rsp,8
     mov ebx,edi                 ; timeout_ms
     mov r12,[amd_m2_fence_seq]
     inc r12
@@ -723,6 +732,7 @@ amd_m2_fence_kick_wait:
     mov esi,ebx
     call amd_m2_wait_fence
 .out:
+    lea rsp,[rsp+8]
     pop r12
     pop rbx
     ret

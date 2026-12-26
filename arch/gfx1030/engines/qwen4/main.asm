@@ -202,16 +202,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 
 ; print_u64(rdi = val)
 print_u64:
@@ -999,6 +1002,7 @@ qwen4_forward_token:
 
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
+    sub rsp,8
     push rdx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
@@ -1536,6 +1540,7 @@ qwen4_forward_token:
     mov eax,[rax]
 
     pop rdx
+    lea rsp,[rsp+8]
     pop r15
     pop r14
     pop r13
@@ -1563,6 +1568,7 @@ qwen4_mtp_step:
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
     mov r14,rdx                 ; h_in_va
+    sub rsp,8
     push rcx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
@@ -1719,6 +1725,7 @@ qwen4_mtp_step:
     cmp dword [rsp],0
     jne .mtp_attn
     pop rcx
+    lea rsp,[rsp+8]
     jmp .mtp_sync
 .mtp_attn:
     ; GQA decode + sigmoid(gate) + fused inline Q8_1 -> ACT_MIX_Q8!
@@ -1938,6 +1945,7 @@ qwen4_mtp_step:
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 
     pop rcx                     ; do_lm_head
+    lea rsp,[rsp+8]
     test ecx,ecx
     jz .mtp_sync
 
@@ -2391,9 +2399,11 @@ qwen4_forward_batch4:
 %assign _t (_t + 1)
 %endrep
 %if B_VERIFY == 4
+    sub rsp,8
     push r9
     ENQ KSLOT_DELTA128_B4_FAST, (256*32), 32, 0, 1
     pop r9
+    lea rsp,[rsp+8]
     ENQ KSLOT_GDN_NORM_GATE_Q8, (128*32), 32, 0, 1
 %else
     mov dword [r9+0x70],B_VERIFY
@@ -3510,6 +3520,7 @@ _start:
     je .dec_done
     cmp eax,Q4_PLE_EOS_ID
     je .dec_done
+    sub rsp,8
     push rcx
     push rbx
     push r8
@@ -3518,6 +3529,7 @@ _start:
     pop r8
     pop rbx
     pop rcx
+    lea rsp,[rsp+8]
     inc r12d
     cmp r12d,[g_max_new]
     jae .dec_done
@@ -3540,6 +3552,7 @@ _start:
     ; If k == MTP_K, populate blk.40 KV at r14+(MTP_K-1) with (d_{MTP_K}, ACT_H_TRUNK[MTP_K-1], do_lm_head=0)
     cmp ebx,MTP_K
     jne .skip_kv3
+    sub rsp,8
     push rbx
     mov edi,[batch_toks + MTP_K*4]
     lea esi,[r14d + (MTP_K - 1)]
@@ -3548,6 +3561,7 @@ _start:
     xor ecx,ecx
     call qwen4_mtp_step
     pop rbx
+    lea rsp,[rsp+8]
 .skip_kv3:
     ; Next MTP Draft 1 uses exact trunk hidden state ACT_H_TRUNK[k]!
     mov rax,rbx

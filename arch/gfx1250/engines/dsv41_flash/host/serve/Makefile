@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # DSv4.1 serving core (plasm scheduler + text + step executor). `test` is CPU only (fake kfd).
 CC ?= cc
 NASM ?= nasm
@@ -86,7 +89,7 @@ dsv41_server: $(SRV_DEPS) ../smoke/kfd_mgpu.o
 	$(CC) $(SRV_FLAGS) -o $@ $(SRV_SRC) ../smoke/kfd_mgpu.o dsv41_weights.o $(ENG)/text_objs.o $(PLAN)/plan_all.o \
 	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
 
-../smoke/kfd_mgpu.o:
+../smoke/kfd_mgpu.o: ../../../../runtime/kfd_mgpu.asm
 	$(MAKE) -C ../smoke kfd_mgpu.o
 
 # CPU: the dry server on the real checkpoint headers (read only) + 4 concurrent streams (mock device)

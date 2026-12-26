@@ -33,6 +33,7 @@ verify: $(KERNEL_BINS) $(BUILD)/test_kernels
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/test_kernels
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/test_kernels.o
 
 test: all
 	python3 verify_kernels.py --gen

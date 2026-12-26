@@ -36,6 +36,7 @@ verify: $(KERNEL_BINS) $(BUILD)/bench_dflash2
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/bench_dflash2
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/bench_dflash2.o
 
 clean:
 	rm -rf $(BUILD)

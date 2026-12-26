@@ -132,4 +132,10 @@ def step (c : Config) (s : State) : Event → State × Result
       ({s with core := settle s.core .ready, recovering := false, needsClear := true}, .recovered)
     else (s, .denied)
 
+/-- The default controller has neither a protected publisher nor a checkpoint
+    service. Supplied reports and restoration flags cannot authorize either. -/
+def withoutAuthority (c : Config) (s : State) : Event → State × Result
+  | .control (.promote _ _ _ _) | .recover _ _ => (s, .denied)
+  | e => step c s e
+
 end HotSwap.Managed

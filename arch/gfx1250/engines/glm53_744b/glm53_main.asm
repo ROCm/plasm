@@ -251,10 +251,12 @@ load_all_kernels:
     shl     rax, 4
     mov     r13, [r12 + rax]
     mov     rdi, [r12 + rax + 8]
+    sub     rsp, 8
     push    rdi
     add     rdi, 4096                       ; +4096B executable guard padding
     call    kfd_mgpu_alloc_shared
     pop     rcx
+    lea     rsp, [rsp + 8]
     lea     rdx, [g_kdesc]
     mov     [rdx + rbx*8], rax
     mov     rdi, rax
@@ -399,7 +401,9 @@ alloc_workspaces:
     mov     edi, ebx
     mov     rsi, (GLM_MAX_SEQ * GLM_HEADS_PER_GPU * GLM_V_HEAD_DIM * 4)
     mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    sub     rsp, 8
     call    kfd_mgpu_alloc_vram
+    lea     rsp, [rsp + 8]
     push    rax
     mov     edi, ebx
     mov     esi, r13d
@@ -456,6 +460,7 @@ alloc_workspaces:
 ; Enqueue 1-hop Lamport AllReduce + Fused Residual Add on GPU ebx, slot r15d (0..2)
 ; Uses r12 = GlmGpuState* for GPU ebx, clobbers r13, rax, rcx, rdx, rdi, rsi, r8, r9
 enq_lamport_ar_res:
+    sub     rsp, 8
     mov     edi, ebx
     call    alloc_ka
     mov     r13, rax
@@ -468,11 +473,13 @@ enq_lamport_ar_res:
     ; Fill inbox_p0..inbox_p7
     xor     ecx, ecx
 .p_lp:
+    sub     rsp, 8
     push    rcx
     mov     edi, ecx
     call    gpu_state
     mov     rax, [rax + GlmGpuState.lamport_inbox]
     pop     rcx
+    lea     rsp, [rsp + 8]
     mov     [r13 + 0x10 + rcx*8], rax
     inc     ecx
     cmp     ecx, 8
@@ -497,11 +504,13 @@ enq_lamport_ar_res:
     mov     [r13 + 0x5C], eax
 
     ENQ     KID_LAMPORT_AR_RES, r13, ((GLM_HIDDEN / 128) * 64), 64, 0
+    lea     rsp, [rsp + 8]
     ret
 
 ; Record the ENTIRE 78-layer + LM head + argmax forward pass into 1 static AQL IB
 ; per GPU (1399 packets/GPU). Called ONCE at startup!
 record_token_ib:
+    sub     rsp, 8
     push    rbx
     push    rbp
     push    r12
@@ -953,6 +962,7 @@ record_token_ib:
     pop     r12
     pop     rbp
     pop     rbx
+    lea     rsp, [rsp + 8]
     ret
 
 ; glm_forward_token(edi=token_id, esi=pos) -> eax=next_token_id
@@ -1200,21 +1210,21 @@ _start:
     call    puts
 
     call    kfd_mgpu_fini
-    mov     eax, SYS_exit
     xor     edi, edi
+    mov     eax, SYS_exit
     syscall
 
 .init_fail:
     lea     rdi, [msg_init_err]
     call    puts
-    mov     eax, SYS_exit
     mov     edi, 1
+    mov     eax, SYS_exit
     syscall
 
 .load_fail:
     lea     rdi, [msg_load_err]
     call    puts
     call    kfd_mgpu_fini
-    mov     eax, SYS_exit
     mov     edi, 2
+    mov     eax, SYS_exit
     syscall

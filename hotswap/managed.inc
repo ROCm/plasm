@@ -77,7 +77,7 @@ endstruc
 struc HsControl
     .receipt:       resq 1        ; stage only
     .minimum:       resq 1        ; stage only, reviewed LDS minimum
-    .restored:      resq 1        ; recover only, after external checkpoint restoration
+    .restored:      resq 1        ; synthetic checkpoint claim in conformance tests only
     .now:           resq 1
     .author:        resq 1
     .reviewer:      resq 1

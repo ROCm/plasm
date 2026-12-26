@@ -555,6 +555,16 @@ theorem pair_rollback_signature (c d i j : Nat) (full window : Pool)
     acquirePair c d i j full window = (full, window, false) :=
   @pair_rollback c d i j full window failed
 
+theorem pin_exact_signature (counts : List Nat) (ok : (pinPath counts).2 = true) :
+    (pinPath counts).1 = counts.map Nat.succ ∧
+    (∀ n ∈ (pinPath counts).1, 0 < n ∧ n < 2^32) ∧
+    (pinPath counts).1.map Nat.pred = counts :=
+  @pin_exact counts ok
+
+theorem pin_saturated_signature (counts : List Nat) (full : 4294967295 ∈ counts) :
+    pinPath counts = (counts, false) :=
+  @pin_saturated counts full
+
 end Plasm.Pages
 
 namespace Plasm
@@ -595,6 +605,21 @@ theorem valid_step_signature (c : Config) (s : State) (e : Event) (h : Valid c s
 theorem valid_history_signature (c : Config) (es : List Event) :
     Valid c (Plasm.run (step c) {} es) :=
   @valid_history c es
+
+theorem emergency_stop_signature (c : Config) (s : State) (o : Outcome) (es : List Event)
+    (e : Event) (ordinary : ∀ outcome, e ≠ .emergency outcome) :
+    let stopped := (withoutAuthority c s (.emergency o)).1
+    let later := Plasm.run (withoutAuthority c) stopped es
+    later.recovering = true ∧ later.current = none ∧ later.needsClear = true ∧
+      withoutAuthority c later e = (later, .denied) :=
+  emergency_stop c s o es e ordinary
+
+theorem golden_packet_signature (c : Config) (es : List Event) {k : Token} {i n lds : Nat}
+    {room flush : Bool} {r : Record}
+    (ok : (withoutAuthority c (Plasm.run (withoutAuthority c) {} es)
+      (.enqueue k i n lds room)).2 = .packet r flush) :
+    r = c.golden i :=
+  @golden_packet c es k i n lds room flush r ok
 
 theorem fixed_batch_signature (required sent : Nat) (checks : List Bool) :
     fixedBatch required sent checks = true ↔
@@ -709,6 +734,12 @@ theorem raw_bounds_signature {c : Config} {i n req : Nat} {r : Record} {g : Laun
     i < c.slots ∧ r.lds ≤ ldsBytes r req ∧ ldsBytes r req ≤ max r.lds r.dynamic ∧
     Launch.check c.target c.queue n r.mul r.shr r.wg = some g :=
   @raw_bounds c i n req r g ok
+
+theorem pm4_zero_lds_signature {c : Config} {i n req : Nat} {r : Record} {g : Launch.Grid}
+    (arch : c.target.name = "gfx1250") (queue : c.queue = .pm4)
+    (fit : compatible c i r = true) (launch : rawLaunch c i r n req = some g) :
+    r.lds = 0 ∧ r.dynamic = 0 ∧ req = 0 ∧ ldsBytes r req = 0 :=
+  @pm4_zero_lds c i n req r g arch queue fit launch
 
 theorem launch_bounds_signature {c : Config} {i n req : Nat} {r : Record} (ok : canLaunch c i r n req = true) :
     i < c.slots ∧ r.slot = i ∧ r.contract = (c.golden i).contract ∧

@@ -65,6 +65,8 @@ verify-gfx950:
 	$(MAKE) -C $(G950)/engines/glm53_flash all bins verify-isa OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/kimi_k3 all kernels verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/minimax_m31 all verify OBJDUMP=$(OBJDUMP)
+	python3 -I toolchain/verify/x86_stack.py $(G950)/bench/build/dispatch_bench.o $(G950)/tests/ktest/build/ktest.o \
+		$(G950)/engines/kimi_k3/build/kimi_k3_host.o $(G950)/engines/minimax_m31/build/minimax_host_gfx950.o
 
 # gfx90a (MI250 / MI210, CDNA2): arch/gfx90a (ported from arch/gfx950), kernels checked by cdna2_check.py
 verify-gfx90a:
@@ -83,6 +85,8 @@ verify-gfx90a:
 	$(MAKE) -C $(G90A)/engines/glm53_flash all bins verify-isa OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G90A)/engines/kimi_k3 all kernels verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G90A)/engines/minimax_m31 all verify OBJDUMP=$(OBJDUMP)
+	python3 -I toolchain/verify/x86_stack.py $(G90A)/bench/build/dispatch_bench.o $(G90A)/tests/ktest/build/ktest.o \
+		$(G90A)/engines/kimi_k3/build/kimi_k3_host.o $(G90A)/engines/minimax_m31/build/minimax_host_gfx90a.o
 	python3 toolchain/verify/cdna2_check.py --objdump "$(OBJDUMP)" $(G90A)/bench/build $(G90A)/tests/smoke/build $(G90A)/tests/ktest/selftest/build $(G90A)/engines/*/build $(G90A)/engines/qwen4/kernels/build
 # gfx942 (MI300X, CDNA3): arch/gfx942 (ported from arch/gfx950), kernels checked by cdna3_check.py
 verify-gfx942:
@@ -102,6 +106,8 @@ verify-gfx942:
 	$(MAKE) -C $(G942)/engines/glm53_flash all bins verify-isa OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G942)/engines/kimi_k3 all kernels verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G942)/engines/minimax_m31 all verify OBJDUMP=$(OBJDUMP)
+	python3 -I toolchain/verify/x86_stack.py $(G942)/bench/build/dispatch_bench.o $(G942)/tests/ktest/build/ktest.o \
+		$(G942)/engines/kimi_k3/build/kimi_k3_host.o $(G942)/engines/minimax_m31/build/minimax_host_gfx942.o
 	python3 toolchain/verify/cdna3_check.py --objdump "$(OBJDUMP)" $(G942)/bench/build $(G942)/tests/smoke/build $(G942)/tests/ktest/selftest/build $(G942)/engines/*/build $(G942)/engines/qwen4/kernels/build
 
 verify-gfx1201:
@@ -116,6 +122,7 @@ verify-gfx1201:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 all cpu int8 int8_cpu int8_b16 int8_b16_cpu verify
 	$(MAKE) -C $(G1201)/tests/hotswap all verify managed-copy
+	python3 -I toolchain/verify/x86_stack.py $(G1201)/tests/hotswap/build/managed_copy.o $(G1201)/tests/hotswap/build/managed_copy_vram.o
 
 # gfx1030 (RDNA2): arch/gfx1030 (ported from arch/gfx1201). The EXL3 INT8 variants need WMMA, which RDNA2 lacks.
 verify-gfx1030:
@@ -139,6 +146,7 @@ verify-gfx1250: verify-serving
 	$(MAKE) -C $(G1250)/engines/glm53_flash all bins verify-isa ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/kimi_k3 all kernels verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/minimax_m31 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
+	python3 -I toolchain/verify/x86_stack.py $(G1250)/engines/ergo/build/ergo_main.o $(G1250)/engines/glm53_flash/build/glm53_main.o
 
 verify-gfx1250-strict:
 	$(MAKE) verify-gfx1250 TARGET=gfx1250-strict OBJDUMP=$(OBJDUMP)
@@ -163,6 +171,7 @@ gfx1151-kernels:
 verify-gfx1151: gfx1151-kernels
 	bash $(G1151)/tests/qwen4ctx/build_gpu_tests.sh
 	bash $(G1151)/tests/p1/build.sh
+	python3 -I toolchain/verify/x86_stack.py $(G1151)/tests/p1/build/p1_smoke.o
 	bash $(G1151)/tests/qwen4ctx/link_check.sh
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 
@@ -173,6 +182,7 @@ verify-gfx1100:
 	bash $(G1100)/engines/qwen4ctx/pf_gemm/build_pf.sh
 	bash $(G1100)/tests/qwen4ctx/build_gpu_tests.sh
 	bash $(G1100)/tests/p1/build.sh
+	python3 -I toolchain/verify/x86_stack.py $(G1100)/tests/p1/build/p1_smoke.o
 
 verify-serving:
 	$(MAKE) -C serving all verify-zero-libc

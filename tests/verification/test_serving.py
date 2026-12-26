@@ -50,6 +50,11 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
         "sched_submit_req": [PTR, U64, PTR, U32, U32, U32],
         "sched_build_batch": [PTR, PTR],
         "sched_step_complete": [PTR, U32, U32, U32],
+        "radix_pin_path": [PTR, U32],
+        "radix_unpin_path": [PTR, U32],
+        "host_tier_pin": [PTR, U32],
+        "host_tier_unpin": [PTR, PTR, U32],
+        "host_tier_lookup_run": [PTR, U64, PTR, U32, PTR],
         "host_tier_init": [PTR, PTR, U32, PTR, PTR, U64],
         "host_tier_put_begin": [PTR, U64, PTR],
         "host_tier_put_end": [PTR, U32],
@@ -345,7 +350,8 @@ class Restore(unittest.TestCase):
         # it. Include declarations and address-taking as well as calls.
         api = re.compile(rb"\bkv_offload_(?:restore_(?:begin|finish|cancel|state)|renew_ids)\b")
         pages = re.compile(rb"\bkv_pool_(?:alloc|retain|release)\b")
-        users, pool_users = set(), set()
+        pins = re.compile(rb"\b(?:host_tier_(?:lookup_run|pin|unpin)|radix_(?:pin|unpin)_path)\b")
+        users, pool_users, pin_users = set(), set(), set()
         for folder in ("arch", "baremetal", "hotswap", "serving"):
             for path in (ROOT / folder).rglob("*"):
                 if path.suffix not in (".asm", ".inc", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".cu", ".S", ".s"):
@@ -362,6 +368,20 @@ class Restore(unittest.TestCase):
                     users.add(name)
                 if pages.search(code):
                     pool_users.add(name)
+                if pins.search(code):
+                    pin_users.add(name)
+        self.assertEqual(
+            pin_users,
+            {
+                "serving/kv_host_tier.asm",
+                "serving/kv_offload.asm",
+                "serving/radix_tree.asm",
+                "serving/scheduler.asm",
+                "serving/test_kv_host_tier.c",
+                "serving/test_kv_offload.c",
+                "serving/test_serving_phase1.c",
+            },
+        )
         adapter = "arch/gfx1250/engines/dsv41_flash/host/serve/"
         self.assertEqual(
             users,
@@ -910,6 +930,69 @@ append:
             self.assertEqual(self.lib.radix_insert(tree, tokens, 16, *rows), 0)
             self.assertEqual([r.value for r in refs], [2, 2])
 
+    def test_pin_counts(self):
+        # One serialized reader already owns the path when counts are raised
+        # to boundary values. A failed acquisition cannot touch even the leaf.
+        lib = self.lib
+        cases = []
+        tokens = (U32 * 48)(*range(48))
+        for counts in ((0, 0, 0), (1, 2, 3), (NULL - 1,) * 3, (1, 1, NULL), (1, NULL, NULL), (NULL,) * 3):
+            tree, memory = BUFFER(128), BUFFER(4 * 132 + 8 * 16)
+            self.assertEqual(lib.radix_init(tree, 4, 8, memory, None, None), 0)
+            self.assertEqual(lib.radix_insert(tree, tokens, 48, None, None), 2)
+            pins = [U32.from_buffer(memory, i * 64 + 0x14) for i in (2, 1, 0)]
+            if counts[0]:
+                self.assertEqual(lib.radix_pin_path(tree, 2), 1)
+                for pin, value in zip(pins, counts, strict=True):
+                    pin.value = value
+            old = tree.raw, memory.raw
+            ok = lib.radix_pin_path(tree, 2)
+            cases.append((fields("pin-path", *counts), fields(ok, *(p.value for p in pins))))
+            if ok:
+                lib.radix_unpin_path(tree, 2)
+                self.assertEqual(tuple(p.value for p in pins), counts)
+            else:
+                self.assertEqual((tree.raw, memory.raw), old)
+        # Start with a free node, then an invalid ancestor and a cycle.
+        for node, parent in ((3, NULL), (2, 4), (2, 3), (2, 2)):
+            for pin in pins:
+                pin.value = 1
+            U32.from_buffer(memory, 8).value = parent
+            old = tree.raw, memory.raw
+            self.assertEqual(lib.radix_pin_path(tree, node), 0)
+            self.assertEqual((tree.raw, memory.raw), old)
+
+        pool, arena, tier, meta, data = BUFFER(32), BUFFER(6), BUFFER(128), BUFFER(4 * 16 + 96), U64(42)
+        lib.kv_pool_init(pool, 1, arena)
+        self.assertEqual(lib.host_tier_init(tier, meta, 4, pool, ADDR(data), 8), 0)
+        seed = 0xCBF29CE484222325
+        self.assertEqual(lib.host_tier_put_begin(tier, lib.radix_hash_block(seed, tokens), tokens), 0)
+        self.assertEqual(lib.host_tier_pin(tier, 0), 0)
+        lib.host_tier_put_end(tier, 0)
+        self.assertEqual(lib.host_tier_pin(tier, 1), 0)
+        pin = U32.from_buffer(meta, 4 * 16 + 16)
+        lru = U32.from_buffer(tier, 0x48)
+        for count in (0, 1, NULL - 1, NULL):
+            if count:
+                self.assertEqual(lib.host_tier_pin(tier, 0), 1)
+                pin.value = count
+            for lookup in (False, True):
+                pid = U32(NULL if lookup else 0)
+                if lookup:
+                    ok = lib.host_tier_lookup_run(tier, seed, tokens, 1, ct.byref(pid))
+                    self.assertEqual(pid.value, 0 if ok else NULL)
+                else:
+                    ok = lib.host_tier_pin(tier, 0)
+                cases.append((fields("pin-path", count), fields(ok, pin.value)))
+                self.assertEqual(lru.value, 0)
+                if ok:
+                    lib.host_tier_unpin(tier, ct.byref(pid), 1)
+                self.assertEqual((pin.value, lru.value), (count, int(count == 0)))
+            if count:
+                pin.value = 1
+                lib.host_tier_unpin(tier, ct.byref(U32(0)), 1)
+        compare(PLASM, cases)
+
     def test_window_unwind(self):
         # Two resident pages followed by a host page. Refuse the second
         # resident retain after the plan already owns a host and an HBM pin.
@@ -938,6 +1021,28 @@ append:
         self.assertEqual(lib.kv_offload_plan_restore(request, plan), 3)
         self.assertEqual((refs[:2], plan[2], plan[9]), ([3, 3], 1, 3))
         lib.kv_offload_plan_release(request, plan)
+        # Saturate the last host SWA page or the root after prior acquisitions.
+        # Check that neither the error path nor a later release steals a pin.
+        host_pin = U32.from_buffer(keep[1][2], 4 * 16 + 16)
+        root, leaf = [U32.from_buffer(memory, i * 64 + 20) for i in (0, 1)]
+        for counter in (host_pin, root):
+            if counter is host_pin:
+                self.assertEqual(lib.host_tier_pin(tiers[1], 0), 1)
+            else:
+                self.assertEqual(lib.radix_pin_path(tree, 0), 1)
+            counter.value = NULL
+            before = (root.value, leaf.value, host_pin.value)
+            self.assertEqual(lib.kv_offload_plan_restore(request, plan), 0)
+            self.assertEqual((plan[1], plan[2], plan[3], plan[5], plan[9]), (0, 0, 0, NULL, 0))
+            lib.kv_offload_plan_release(request, plan)
+            self.assertEqual((root.value, leaf.value, host_pin.value), before)
+            self.assertEqual(refs[:2], [2, 2])
+            self.assertEqual(U32.from_buffer(tiers[0], 0x48).value, 1)
+            counter.value = 1
+            if counter is host_pin:
+                lib.host_tier_unpin(tiers[1], ct.byref(U32(0)), 1)
+            else:
+                lib.radix_unpin_path(tree, 0)
         refs[1] = 65535
         self.assertEqual(lib.kv_offload_plan_restore(request, plan), 0)
         self.assertEqual((plan[1], plan[2], plan[3], plan[5], plan[9]), (0, 0, 0, NULL, 0))
@@ -947,19 +1052,24 @@ append:
         self.assertEqual(refs[:2], [2, 65535])
 
     def test_retain_rollback(self):
-        for tier in (0, 1):
+        for tier in (0, 1, 2):
             pools, arenas, rows = self.pool_pair(8, 2)
             tree, memory = BUFFER(128), BUFFER(4 * 132 + 8 * 16)
             tokens = (U32 * 33)(*range(33))
             self.assertEqual(self.lib.radix_init(tree, 4, 8, memory, *pools), 0)
             refs = [(ct.c_uint16 * 8).from_buffer(arena, 32) for arena in arenas]
-            refs[tier][0] = 65535
-            self.assertEqual(self.lib.radix_insert(tree, tokens, 32, *rows), -1)
-            self.assertEqual([r[0] for r in refs], [65535 if i == tier else 1 for i in range(2)])
-            self.assertEqual(self.lib.radix_match_prefix(tree, tokens, 32, None, None, None), 0)
-            refs[tier][0] = 1
+            if tier < 2:
+                refs[tier][0] = 65535
+                self.assertEqual(self.lib.radix_insert(tree, tokens, 32, *rows), -1)
+                self.assertEqual([r[0] for r in refs], [65535 if i == tier else 1 for i in range(2)])
+                self.assertEqual(self.lib.radix_match_prefix(tree, tokens, 32, None, None, None), 0)
+                refs[tier][0] = 1
             self.assertGreaterEqual(self.lib.radix_insert(tree, tokens, 32, *rows), 0)
-            refs[tier][1] = 65535
+            if tier < 2:
+                refs[tier][1] = 65535
+            else:
+                self.assertEqual(self.lib.radix_pin_path(tree, 0), 1)
+                U32.from_buffer(memory, 0x14).value = NULL
             entries = (U32 * 32)()
             full, swa = (U32 * 8)(), (U32 * 8)()
             cfg = (U64 * 8)(*map(ADDR, [entries, full, swa, *pools, tree]), 1 + (8 << 32), 16 + (1 << 32))
@@ -970,5 +1080,7 @@ append:
             self.assertEqual(self.lib.sched_build_batch(sched, batch), 16)
             self.assertEqual(entries[10:12], [NULL, 0])
             self.assertEqual((full[1], swa[1]), (NULL, NULL))
+            if tier == 2:
+                self.assertEqual([U32.from_buffer(memory, i * 64 + 20).value for i in (0, 1)], [NULL, 0])
             for i, r in enumerate(refs):
                 self.assertEqual(r[:2], [2, 65535 if i == tier else 2])

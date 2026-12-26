@@ -78,6 +78,7 @@ $(BUILD)/glm53_744b_kfd: $(BUILD)/glm53_main.o $(BUILD)/safetensors_glm53.o $(BU
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
 verify: $(ALL_BINS) $(BUILD)/glm53_744b_kfd
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/glm53_main.o
 	@for b in $(ALL_BINS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 "$$b" > /dev/null || exit 1; \
 		echo "ISA_PASS: $$b"; \

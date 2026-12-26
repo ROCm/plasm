@@ -270,16 +270,21 @@ verify-hotswap-kernels: $(HS_BUNDLES) $(HS_RECEIPTS)
 hotswap-efi: verify-hotswap-kernels $(BUILD)/BOOTX64_HOTSWAP.EFI
 
 efi: $(BUILD)/BOOTX64.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 0 $(NASM) $(NASM_INC)
 
 qwen4-efi: verify-q4-kernels $(BUILD)/BOOTX64_QWEN4.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 0 $(NASM) $(NASM_INC) -DQWEN4_ENGINE
 
 qwen4-dflash2-efi: verify-df-kernels $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 9 $(NASM) $(NASM_INC) -DQWEN4_DFLASH2
 	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 qwen4-exl3-int8-efi: verify-exl3-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 6 $(NASM) $(NASM_INC) -DQWEN4_EXL3_INT8
 	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 qwen4-exl3-int8-b16-efi: verify-exl3-b16-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8_B16.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 9 $(NASM) $(NASM_INC) -DQWEN4_EXL3_INT8_B16
 	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 test-gpuvm:

@@ -70,7 +70,9 @@ def compatible (c : Config) (i : Nat) (r : Record) : Bool :=
   decide (i < c.slots ∧ r.slot = i ∧ r.contract = (c.golden i).contract ∧
     r.target = c.target.name ∧ r.queue = c.queue ∧ c.target.supports c.queue r.wg ∧
     0 < r.mul ∧ r.mul < 2^32 ∧ r.shr ≤ 31 ∧ (r.dynamic = 0 ∨ r.lds ≤ r.dynamic) ∧
-    max r.lds r.dynamic ≤ c.target.ldsMax ∧ r.minimum ≤ max r.lds r.dynamic ∧ c.catalog i r.image = some r)
+    max r.lds r.dynamic ≤ c.target.ldsMax ∧ r.minimum ≤ max r.lds r.dynamic ∧
+    (c.target.name = "gfx1250" → c.queue = .pm4 → r.lds = 0 ∧ r.dynamic = 0) ∧
+    c.catalog i r.image = some r)
 
 def admitImage (c : Config) (r : Record) (receipt : Receipt) : Bool :=
   decide (compatible c r.slot r ∧ 0 < r.generation ∧ r.generation < 2^64 ∧
@@ -104,6 +106,22 @@ theorem raw_bounds {c : Config} {i n req : Nat} {r : Record} {g : Launch.Grid}
   simp only [rawLaunch] at ok
   split at ok <;> grind
 
+theorem pm4_zero_lds {c : Config} {i n req : Nat} {r : Record} {g : Launch.Grid}
+    (arch : c.target.name = "gfx1250") (queue : c.queue = .pm4)
+    (fit : compatible c i r = true) (launch : rawLaunch c i r n req = some g) :
+    r.lds = 0 ∧ r.dynamic = 0 ∧ req = 0 ∧ ldsBytes r req = 0 := by
+  unfold compatible at fit
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, bound, _⟩ := of_decide_eq_true fit
+  obtain ⟨fixed, dynamic⟩ := bound arch queue
+  obtain ⟨_, _, upper, _⟩ := raw_bounds launch
+  rw [fixed, dynamic, Nat.max_self] at upper
+  have zero := Nat.eq_zero_of_le_zero upper
+  refine ⟨fixed, dynamic, ?_, zero⟩
+  by_cases h : req = 0
+  · exact h
+  · rw [ldsBytes, ite_eq_right h] at zero
+    exact zero
+
 def canLaunch (c : Config) (i : Nat) (r : Record) (n requested : Nat) : Bool :=
   compatible c i r && decide (r.minimum ≤ ldsBytes r requested) && (rawLaunch c i r n requested).isSome
 
@@ -113,7 +131,7 @@ theorem launch_bounds {c : Config} {i n req : Nat} {r : Record} (ok : canLaunch 
     ldsBytes r req ≤ c.target.ldsMax ∧
     ∃ g, Launch.check c.target c.queue n r.mul r.shr r.wg = some g := by
   simp only [canLaunch, Bool.and_eq_true, compatible, decide_eq_true_eq, Option.isSome_iff_exists] at ok
-  obtain ⟨⟨⟨slot, bound, abi, arch, queue, _, _, _, _, _, limit, _, reviewed⟩, lo⟩, g, raw⟩ := ok
+  obtain ⟨⟨⟨slot, bound, abi, arch, queue, _, _, _, _, _, limit, _, _, reviewed⟩, lo⟩, g, raw⟩ := ok
   obtain ⟨_, _, hi, grid⟩ := raw_bounds raw
   exact ⟨slot, bound, abi, arch, queue, reviewed, lo, Nat.le_trans hi limit, g, grid⟩
 

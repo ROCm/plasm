@@ -233,9 +233,11 @@ verify: cb-vram-check $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(BUILD)/qwen4_kfd
 HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_cb.o $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o \
              $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS) \
              $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
-.PHONY: verify-host
-verify-host: $(HOST_OBJS)
+.PHONY: verify-host verify-frames
+verify-frames: $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o
 	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o
+
+verify-host: $(HOST_OBJS) verify-frames
 	python3 $(ROOT)/toolchain/verify/x86_call_clobber.py $(HOST_OBJS)
 verify: verify-host
 
@@ -250,7 +252,7 @@ endif
 verify-pf-c: $(VERIFY_PF_C)
 
 $(VERIFY_PF_C): verify-pf-c-%:
-	$(MAKE) BUILD=$(BUILD)/pf_c$* PF_C=$* all cb serve
+	$(MAKE) BUILD=$(BUILD)/pf_c$* PF_C=$* all cb serve verify-frames
 
 run: $(BUILD)/qwen4_kfd
 	./$(BUILD)/qwen4_kfd

@@ -337,15 +337,19 @@ q4_print_fixed2:
     call emit
     pop rax
 .no0:
+    sub rsp,8
     call q4_print_dec
+    lea rsp,[rsp+8]
     pop rcx
     pop rdx
     ret
 
 q4_fatal:
-    push rdi
+    and rsp,-16                         ; terminal jump from arbitrary depth
+    sub rsp,16
+    mov [rsp],rdi
     say k_q4_fatal
-    pop rax
+    mov rax,[rsp]
     call hex
     call nl
     jmp halt
@@ -681,7 +685,7 @@ q4_gg_find_tensor_req:
     add rsp,8
     ret
 .miss:
-    pop rdi
+    mov rdi,[rsp]
     call puts
     call nl
     mov rdi,0xDEAD0001
@@ -1117,9 +1121,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_gate_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_gate_exp],rax
 
@@ -1134,9 +1140,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_up_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_up_exp],rax
 
@@ -1151,9 +1159,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_down_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_down_exp],rax
 
@@ -1206,6 +1216,7 @@ q4_init_models:
     mov rsi,[q4_output_w]
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]
+    sub rsp,8
     push rsi
     mov rdi,r14
     mov [q4_output_w],r15
@@ -1215,6 +1226,7 @@ q4_init_models:
     ; 6b. Build 135.1 MB Lloyd-Max 2-bit head_screen shadow (W_2bit) into VRAM
     say k_q4_build_w2bit
     pop rsi
+    lea rsp,[rsp+8]
     mov rdi,[gpu_bar0]
     mov rax,Q4_VRAM_W2BIT_OFF
     add rdi,rax
@@ -1553,7 +1565,9 @@ q4_build_w2bit_from_q8:
     jnz .nb_chk
     push rsi
     mov al,'.'
+    sub rsp,8
     call emit_serial_only
+    lea rsp,[rsp+8]
     pop rsi
 .nb_chk:
     cmp r12d,1940
@@ -1826,7 +1840,9 @@ q4_vslot:
     ret
 
 q4_vid:
+    sub rsp,8
     call q4_vslot
+    lea rsp,[rsp+8]
     test edx,edx
     jz .bad
     lea eax,[rdx-1]
@@ -1899,13 +1915,16 @@ q4_tok_init:
     dec rdx
     call q4_vid
     shl rax,32
+    sub rsp,8
     push rax
     mov rsi,r14
     lea rdx,[r13+8+r15]
     sub rdx,rsi
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
     or r10,rax
+    sub rsp,8
     push r10
 
     lea rsi,[r13+8]
@@ -1923,6 +1942,7 @@ q4_tok_init:
     lea rsi,[q4_merge_buf]
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
 
     mov rdx,Q4_FIB_MULT_64
     imul rdx,r10
@@ -2123,6 +2143,7 @@ q4_encode_piece:
     ret
 
 q4_encode_text_zstr:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rsi
@@ -2155,6 +2176,7 @@ q4_encode_text_zstr:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 .is_alnum:
     cmp dl,'A'
@@ -2179,6 +2201,7 @@ q4_encode_text_zstr:
     ret
 
 q4_tok_encode_chat_prompt:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rdi
@@ -2218,9 +2241,11 @@ q4_tok_encode_chat_prompt:
     shr rax,2
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 q4_tok_print:
+    sub rsp,8
     push rbx
     push r12
     cmp edi,Q4_N_VOCAB
@@ -2266,6 +2291,7 @@ q4_tok_print:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -2276,12 +2302,16 @@ q4_tok_print:
 ; and amd_m2_submit for this engine; a refused packet ends the run (see q4_ring_put in amd_qwen4.inc).
 ; They preserve what amd_m2_ring_append preserves (everything but rax, rdx and rsi).
 q4_ring_put:
+    sub rsp,8
     call amd_m2_ring_append
+    lea rsp,[rsp+8]
     test eax,eax
     jnz q4_ring_lost
     ret
 q4_ring_submit:
+    sub rsp,8
     call amd_m2_submit
+    lea rsp,[rsp+8]
     test eax,eax
     jnz q4_ring_lost
     ret
@@ -2294,6 +2324,7 @@ q4_flush_ring:
     cmp dword [q4_queued_disps],0
     je .ret
     push rbx
+    sub rsp,8
     push r12
     push rdi
     push rsi
@@ -2358,9 +2389,11 @@ q4_flush_ring:
     call amd_grbm_select
     mov edi,REG_CP_HQD_PQ_RPTR
     call amd_gc0_r
+    sub rsp,8
     push rax
     call amd_grbm_deselect
     pop rax
+    lea rsp,[rsp+8]
     mov eax,eax
     call hex
     say k_df_to_wptr
@@ -2399,9 +2432,12 @@ q4_flush_ring:
     call amd_grbm_select
     mov edi,REG_CP_HQD_PQ_RPTR
     call amd_gc0_r
+    sub rsp,8
     push rax
     call amd_grbm_deselect
-    pop rbx
+    pop rax
+    mov ebx,eax
+    lea rsp,[rsp+8]
     sub ebx,12
     mov r10,[gpu_bar0]
     add r10,M2_VRAM_RING_OFF
@@ -2409,11 +2445,13 @@ q4_flush_ring:
 .rng_dmp:
     and ebx,(M2_RING_DWORDS - 1)
     mov eax,[r10+rbx*4]
+    sub rsp,8
     push rcx
     call hex
     mov al,' '
     call emit
     pop rcx
+    lea rsp,[rsp+8]
     inc ebx
     dec ecx
     jnz .rng_dmp
@@ -2435,6 +2473,7 @@ q4_flush_ring:
     pop rsi
     pop rdi
     pop r12
+    lea rsp,[rsp+8]
     pop rbx
 .ret:
     ret
@@ -2444,7 +2483,9 @@ q4_ka_alloc:
     jne .ib_ka
     cmp dword [q4_queued_disps],Q4_MAX_BATCH_DISPS
     jb .ok
+    sub rsp,8
     call q4_flush_ring
+    lea rsp,[rsp+8]
 .ok:
     push rax
     mov eax,[q4_ka_idx]
@@ -2478,6 +2519,7 @@ q4_ka_alloc:
 
 ; q4_init_sh_state() - Emit invariant SH regs once + initial I$/L2/V$/K$ acquire
 q4_init_sh_state:
+    sub rsp,8
     push rbx
     push rbp
     mov dword [q4_last_kid], -1
@@ -2529,6 +2571,7 @@ q4_init_sh_state:
     call q4_ring_put
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
@@ -2631,7 +2674,9 @@ q4_dispatch_b:
     and eax,31
     cmp eax,16
     jne .disp_ret
+    sub rsp,8
     call amd_m2_ring_kick
+    lea rsp,[rsp+8]
     jmp .disp_ret
 .ib_append:
     ; recorded into an indirect buffer, not queued: the register state is that of the recording
@@ -2669,7 +2714,9 @@ q4_dispatch_b:
 ; --- B=1 & Shared GEMV / Quant Helpers ---
 q4_run_quant_q8_1:
     mov r8d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],edx
@@ -2680,7 +2727,9 @@ q4_run_quant_q8_1:
 
 q4_run_gemv_q8:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2695,7 +2744,9 @@ q4_run_gemv_q8:
 
 q4_run_gemv_f32:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2710,7 +2761,9 @@ q4_run_gemv_f32:
 
 q4_run_gemv_bf16:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2725,7 +2778,9 @@ q4_run_gemv_bf16:
 
 q4_run_gemv_q4_0:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2741,7 +2796,9 @@ q4_run_gemv_q4_0:
 ; --- B=8 Single-Read GEMV Helpers ---
 q4_run_gemv_f32_b8:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2757,7 +2814,9 @@ q4_run_gemv_f32_b8:
 
 q4_run_gemv_bf16_b8:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2782,7 +2841,9 @@ q4_run_gemv_bf16_b8:
 
 q4_run_gemv_q8_b8:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2822,7 +2883,9 @@ q4_run_gemv_q8_b8:
 
 q4_run_gemv_q4_0_b8:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -3678,6 +3741,7 @@ q4_verify_b8:
 ; Emits all ~913 B=8 verify dispatches (used by both q4_bake_verify_ibs and fallback)
 ; ----------------------------------------------------------------------------
 q4_verify_b8_body:
+    sub rsp,8
     push r14
     push r15
 
@@ -3827,6 +3891,7 @@ q4_verify_b8_body:
     shl rax,13
     add rax,[df_state_va]
     add rax,DF_ST_TAPS_CTX
+    sub rsp,8
     push rax
 %assign _t 0
 %rep 8
@@ -3845,6 +3910,7 @@ q4_verify_b8_body:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    lea rsp,[rsp+8]
 .b8_no_tap:
 
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -4306,6 +4372,7 @@ q4_verify_b8_body:
 
     pop r15
     pop r14
+    lea rsp,[rsp+8]
     ret
 
 ; ----------------------------------------------------------------------------
@@ -4409,10 +4476,12 @@ q4_bake_verify_ibs:
 
     say k_q4_ib_baked
     mov eax,[q4_ib_dw_cnt]
+    sub rsp,8
     push rax
     call q4_print_dec
     say k_q4_ib_dw_u
     pop rax
+    lea rsp,[rsp+8]
     shl rax,2                           ; bytes
     add rax,1023
     shr rax,10                          ; KiB
@@ -4439,7 +4508,7 @@ q4_gdn_sparse_replay:
     push r13
     push r14
     push r15
-    sub rsp,32                          ; [rsp+0]=S_in_base, [rsp+8]=S_out_base, [rsp+16]=qkv_tok_off, [rsp+24]=ba_tok_off
+    sub rsp,40                          ; [rsp+0]=S_in_base, [rsp+8]=S_out_base, [rsp+16]=qkv_tok_off, [rsp+24]=ba_tok_off
 
     mov eax,edi                         ; m
     lea r10,[q4_b8_bases]
@@ -4543,7 +4612,7 @@ q4_gdn_sparse_replay:
 .rep_sync_wait:
     call q4_flush_ring
 .rep_done:
-    add rsp,32
+    add rsp,40
     pop r15
     pop r14
     pop r13
@@ -4559,7 +4628,9 @@ q4_gdn_sparse_replay:
 ; df_enq_gemv_b8(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r9d=barrier)
 df_enq_gemv_b8:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -4581,7 +4652,9 @@ df_enq_gemv_b8:
 ; df_enq_wmma_fp4_b8(rdi=y_f32, rsi=W_fp4, rdx=x_f32, ecx=N, r8d=K, r9d=barrier)
 df_enq_wmma_fp4_b8:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -4679,6 +4752,7 @@ df_absorb_n:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14                         ; host RAM ptr to LayerTable[r15]
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -4703,6 +4777,7 @@ df_absorb_n:
     call df_enq_lin_b8
 
     pop rax
+    lea rsp,[rsp+8]
     call q4_ka_alloc
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -4739,7 +4814,9 @@ df_absorb_n:
     pop rdx
     test edx,edx
     jz .no_sync
+    sub rsp,8
     call q4_flush_ring
+    lea rsp,[rsp+8]
 .no_sync:
 
     pop r15
@@ -4870,6 +4947,7 @@ df_draft_b8:
     call q4_ring_put
 .df_ib_no_prebar:
     pop rax                             ; mode (0..4)
+    sub rsp,8
     lea r8,[df_ib_dw_cnt]
     mov ecx,[r8+rax*4]                  ; ib_dw_cnt
     or ecx,0x00800000                   ; | INDIRECT_BUFFER_VALID (1 << 23)
@@ -4893,11 +4971,13 @@ df_draft_b8:
     mov dword [q4_last_block_x],0
     call q4_flush_ring
 %else
+    sub rsp,8
     mov edi,r15d                        ; ring_begin
     mov esi,r13d                        ; ring_end
     call df_draft_b8_body
     call q4_flush_ring
 %endif
+    lea rsp,[rsp+8]
     jmp df_draft_b8_cpu_sel
 
 ; ----------------------------------------------------------------------------
@@ -4905,6 +4985,7 @@ df_draft_b8:
 ; Emits all ~100 DFlash2 draft dispatches (used by q4_bake_df_ibs and fallback)
 ; ----------------------------------------------------------------------------
 df_draft_b8_body:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -5116,7 +5197,9 @@ df_draft_b8_body:
     mov ecx,5
 .df_sp_ok:
     push rcx                            ; [rsp]=split_shift, [rsp+8]=LayerTable, [rsp+16]=ring_begin
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     lea rdx,[rbx+DF_ST_GQA_PACC]
     mov [r9+0x00],rdx
     lea rdx,[rbx+DF_ST_GQA_PML]
@@ -5160,7 +5243,9 @@ df_draft_b8_body:
     mov edi,DF_KID_GQA_SPLITKV
     mov ecx,64
     mov r8d,1
+    sub rsp,8
     call q4_dispatch_b
+    lea rsp,[rsp+8]
 
     pop rcx                             ; split_shift
     call q4_ka_alloc
@@ -5333,7 +5418,9 @@ df_draft_b8_body:
 
     ; 2.15 h = h2 + dyn_conv(down, dyn_m, mlp_conv_base, side=1)
     pop rax
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     lea rdx,[rbx+DF_ST_H]
     mov [r9+0x00],rdx
     lea rdx,[rbx+DF_ST_DOWN]
@@ -5348,7 +5435,9 @@ df_draft_b8_body:
     mov qword [r9+0x28],0
     mov dword [r9+0x30],1
     mov dword [r9+0x34],8
+    sub rsp,8
     Q4_ENQ DF_KID_DYN_CONV, 64, 256, 1
+    lea rsp,[rsp+8]
 
     inc r15d
     cmp r15d,5
@@ -5454,6 +5543,7 @@ df_draft_b8_body:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ----------------------------------------------------------------------------
@@ -5664,10 +5754,12 @@ q4_bake_df_ibs:
 
     say k_df_ib_baked
     mov eax,[df_ib_dw_cnt]
+    sub rsp,8
     push rax
     call q4_print_dec
     say k_q4_ib_dw_u
     pop rax
+    lea rsp,[rsp+8]
     shl rax,2
     add rax,1023
     shr rax,10
@@ -6129,10 +6221,12 @@ q4_run_prompt:
     and eax,3
     cmp eax,3
     je .gdn_ckpt_ready
+    sub rsp,8
     push r8
     mov edi,ebx
     call q4_gdn_sparse_replay
     pop r8
+    lea rsp,[rsp+8]
 .gdn_ckpt_ready:
     ; O(1) checkpoint commit for slot m in 0..7!
     lea r10,[q4_b8_slots]
