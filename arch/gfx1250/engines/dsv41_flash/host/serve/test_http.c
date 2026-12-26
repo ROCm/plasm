@@ -113,6 +113,12 @@ static int long_body(uint16_t port, U n, const char *want) {
     return bad;
 }
 
+static int await_client(int fd, char expected) {
+    struct pollfd p = {fd, POLLIN, 0};
+    char marker;
+    return poll(&p, 1, 10000) == 1 && read(fd, &marker, 1) == 1 && marker == expected;
+}
+
 static int client(uint16_t port, int ready) {
     enum { NC = 6 };
     int fd[NC], bad = 0;
@@ -122,7 +128,6 @@ static int client(uint16_t port, int ready) {
         int b[NB];
         for (U q = 0; q < NB; ++q) if ((b[q] = send_req(port, q % 6)) < 0) return 13;
         if (write(ready, "B", 1) != 1) return 14;
-        close(ready);
         for (U q = 0; q < NB; ++q) bad |= check_stream(b[q], q % 6);
     }
     for (U q = 0; q < NC; ++q) if ((fd[q] = send_req(port, q)) < 0) return 10;
@@ -140,13 +145,15 @@ static int client(uint16_t port, int ready) {
         if (f < 0) return 11;
         char b[4096];
         size_t n = 0;
+        int received = 0;
         while (n < sizeof b - 1) {
             const ssize_t r = read(f, b + n, sizeof b - 1 - n);
             if (r <= 0) break;
             n += (size_t)r; b[n] = 0;
-            if (strstr(b, "data: {")) break;
+            if (strstr(b, "data: {")) { received = 1; break; }
         }
-        close(f);
+        if (close(f) || !received || write(ready, "D", 1) != 1) return 15;
+        close(ready);
         const int g = send_req(port, 4);
         if (g < 0) return 12;
         bad |= check_stream(g, 4);
@@ -192,26 +199,39 @@ int main(int argc, char **argv) {
         _exit(rc);
     }
     close(ready[1]);
-    struct pollfd start = {ready[0], POLLIN, 0};
-    char marker;
-    if (poll(&start, 1, 10000) != 1 || read(ready[0], &marker, 1) != 1 || marker != 'B') {
+    if (!await_client(ready[0], 'B')) {
+        close(ready[0]);
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
         return 1;
     }
-    close(ready[0]);
-    int status = -1, polls = 0;
+    int status = -1, polls = 0, disconnected = 0;
     for (; polls < 200000; ++polls) {
         if (dsv41_http_poll(&hs, 5, &why) < 0) {
             printf("  poll: %s\n", why); ++fails;
             kill(pid, SIGKILL); waitpid(pid, &status, 0);   /* never leave the client blocked */
             break;
         }
+        /* Poll flushes the first token batch before returning. After four full
+         * streams for request 3, let the client close the fifth before the
+         * next generation step, even when the client is slow to get CPU time. */
+        if (!disconnected && toks_of[3] > 4 * gen[3]) {
+            if (!await_client(ready[0], 'D')) {
+                printf("  client did not close after the first stream data\n");
+                ++fails;
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                break;
+            }
+            disconnected = 1;
+        }
         if (waitpid(pid, &status, WNOHANG) == pid) {
             for (int k = 0; k < 64; ++k) if (dsv41_http_poll(&hs, 1, &why) < 0) break;   /* drain the dropped request */
             break;
         }
     }
+    close(ready[0]);
+    CHECK(disconnected, "no mid-stream disconnect");
     if (polls == 200000) { kill(pid, SIGKILL); waitpid(pid, &status, 0); printf("  client timed out\n"); ++fails; }
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "client status %d", status);
     printf("http: port %u, %d polls, %llu streams served, %llu steps, acceptance %.2f\n", hs.port, polls,

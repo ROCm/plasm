@@ -10,7 +10,7 @@ the remaining device and recovery requirements.
 
 ## Source and build checks
 
-The source tree before refreshing this record was `e81f5bd7647fda7418024fa8be964d3b1bbc12c4`.
+The source tree before refreshing this record was `d573c0b75b6cfe66c6221849ffb6bd719a7c8170`.
 The following command includes the mode, object type, object ID and path
 for every tracked file except this record itself. Use a clean checkout of
 the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
@@ -19,7 +19,7 @@ makes this a historical record.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# da415a77278b231af140eb5f076809ff7e80d70e192e9d8966247c780e3f6aab  -
+# 94d3005bb35a372b292ee4cb9025f2e78cbd2802c8b0e8da4d12ecfc40a85b4d  -
 ```
 
 The local checks for this revision use Lean 4.35.0, NASM 3.01, GNU ld
@@ -29,10 +29,11 @@ separate dependencies. Its proposed DSV4.1 jobs use the LLVM 23.1.8
 assembler for H32. A local run cannot certify a hosted result.
 
 The formal inventory has 148 public signatures and 668 statement
-dependencies. Relative to the parent this adds six statements and
+dependencies. Since 8eb76db5 this adds six statements and
 18 dependencies without changing any existing pins. The [guide](VERIFICATION.md)
 describes the kernel and compiler checks, comparison tests and limits.
-On the source snapshot above,
+On the first preflight tree
+`e81f5bd7647fda7418024fa8be964d3b1bbc12c4`,
 `make check-formal` checked 2,587 declarations, 140 comparisons and
 six audit tests. Two synthetic ABI fixtures exercise five previously
 unguarded checker branches. Removing each branch separately caused
@@ -55,7 +56,7 @@ pinned ROCm layer. The rehearsal used cached, digest-checked inputs.
 
 The [EFI checks](../toolchain/verify/efi_stack.py) use symbol maps
 from separate assemblies with byte comparisons. Two replacement images
-have changed since the parent. In the three builds with Qwen4 tap
+have changed since 8eb76db5. In the three builds with Qwen4 tap
 copies, moving a pad, loading the wrong saved destination or changing
 a source offset escaped the earlier stack checks. All 65 such edits
 failed the revised checks. These checks cannot establish the contents of
@@ -66,6 +67,20 @@ two restores in the console printer on each image. All seven edits
 failed, as did changing the destination at each of 35 intentional
 register transfers across the images. Stack checks also cover the
 EXL3 dense argument reads on both Linux ports.
+
+The first commit, 24c2fda7, also exposed a scheduling race in the
+DSV4.1 HTTP cancellation test. It counted 284 tokens over five streams
+when the client closed too late. A three-millisecond delay reproduced
+the count. The host test now waits for the client to receive a batch
+and close the final stream before running another step. All 14 tested
+delay settings and 30 repetitions over three read budgets passed. An
+incorrect acknowledgment and disabled cancellation each failed.
+The token threshold and production HTTP code are unchanged.
+
+The only change in the source snapshot at the top of this record
+since that first commit is the HTTP test. Separate exports of it passed
+the standard, strict and real-input builds. The program and firmware
+digests in this document are unchanged.
 
 The seven EFI files in `baremetal/build/` after `make verify-baremetal`
 had these digests.
