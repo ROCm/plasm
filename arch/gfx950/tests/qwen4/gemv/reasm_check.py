@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "toolchain" / "verify"))
 from amdgpu import wrap_amdgpu_elf
 
-LLVM = os.environ.get("LLVM", "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin") + "/"
+LLVM = os.environ.get("LLVM", "/opt/rocm/llvm/bin") + "/"
 
 
 def check(path: Path) -> int:

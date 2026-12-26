@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "toolchain" / "verify"))
 from amdgpu import wrap_amdgpu_elf
 
-OD = os.environ.get("LLVM", "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin") + "/llvm-objdump"
+OD = os.environ.get("LLVM", "/opt/rocm/llvm/bin") + "/llvm-objdump"
 bad = 0
 for p in sys.argv[1:]:
     p = Path(p)
