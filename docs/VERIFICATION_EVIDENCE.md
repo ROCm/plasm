@@ -21,9 +21,8 @@ The following work is [deferred to follow-up PRs](VERIFICATION.md#scope-and-foll
 
 ## Source and local checks
 
-The Git tree before refreshing this record was
-`e8b75aaf838b887369371f4818ba68f883e248c8` (staged from `d28b4e57` with the
-serving tests and guide update).
+Commit `9c55ce05` integrated upstream through `a1ad1e7d`. Its tree before
+refreshing this record was `4f0cd927b60fcc13c64a6d3fa96dd863682869dd`.
 The command below hashes the mode, object type, object ID and path for
 every tracked file except this record. Use a clean checkout, SHA-1 Git
 objects and GNU grep. A change anywhere else makes the source observations
@@ -32,8 +31,29 @@ historical.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# e282121c0e9cb656a4659ac04ac0524146c645f8b05e27c5da1e2c96e2bb28e2  -
+# 273c203793e218b68cabe6f3f210f4c4379e582dbf8ee741102e99db5e516fe2  -
 ```
+
+* The first merge trial failed both `test_engine_calls` and
+  `test_checkpoint_callers`. The three new DFlash sync sites test the
+  signed return and branch to fatal errors. The prefix save and reload
+  use the active state address and a home-relative buffer. Both comparisons
+  passed with the reviewed branch list and distinct fixture addresses.
+* The shared Qwen4 build requested kernels missing from the gfx1100 port.
+  With its 99 translations and native QSA kernels the engine linked.
+  Requests for INT8 WMMA or KV8 failed before prompt input or device setup.
+  The gfx1151 Muse build used 20 translations and 12 native kernels.
+* The gfx1201 multi-GPU probe checked a request for 65,537 LDS bytes
+  on a cached descriptor. The context failed and neither the write pointer
+  nor the queue count advanced. The formal assembly job now specifies
+  `PLASM_CPU_MARCH=znver4` for the Linux CPU drafter. Hosted results
+  require a separate run.
+
+### Earlier checks through d68600a8
+
+The following checks and regressions were recorded before the integration
+above. The same source digest command at `d68600a8` produced
+`e282121c0e9cb656a4659ac04ac0524146c645f8b05e27c5da1e2c96e2bb28e2`.
 
 * `make check-formal` with Lean 4.35.0 checked 2,717 project declarations,
   165 public signatures and 696 statement dependencies. The replay and
