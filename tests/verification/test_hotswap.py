@@ -233,10 +233,20 @@ class HotSwap(unittest.TestCase):
             before = bytes(manager)
             self.assertEqual(self.lib.hsm_init(manager, fx.ctx_p, session, config, policy), -2)
             self.assertEqual(bytes(manager), before)
-        for name, value in [("HSX_RULESET", 0), ("HSX_EPOCH_SEQ", 2), ("HSX_STAT_STAGES", 1)]:
+        pinned = self.lib.L["KB_RULESET_HASH"] % (1 << 64)
+        for name, value in [
+            ("HSX_RULESET", 0),
+            ("HSX_RULESET", pinned ^ 1),
+            ("HSX_RULESET", pinned ^ (1 << 63)),
+            ("HSX_EPOCH_SEQ", 2),
+            ("HSX_STAT_STAGES", 1),
+        ]:
             fx, manager = self.controller()
             ct.c_uint64.from_address(fx.ctx_p + self.lib.L[name]).value = value
-            self.assertEqual(self.lib.hsm_init(manager, fx.ctx_p, 1, 2, 3), -2, name)
+            ct.memset(manager, 0xA5, len(manager))
+            before = bytes(manager)
+            self.assertEqual(self.lib.hsm_init(manager, fx.ctx_p, 1, 2, 3), -2, (name, value))
+            self.assertEqual(bytes(manager), before, (name, value))
         fx, manager = self.controller()
         # Isolate the state check from the other post-seal invariants.
         ct.c_uint32.from_address(fx.ctx_p + self.lib.L["HSX_STATE"]).value = 1
