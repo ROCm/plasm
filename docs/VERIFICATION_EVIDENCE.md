@@ -22,7 +22,7 @@ The following work is [deferred to follow-up PRs](VERIFICATION.md#scope-and-foll
 ## Source and local checks
 
 The Git tree before refreshing this record was
-`e1fc13637cb3da84e93d16eedcb5a453b7497e41` (commit `1123de80`).
+`0c2e55ef024f4d78e38a1fbd3962aab5d16b9aac` (commit `37cbae46`).
 The command below hashes the mode, object type, object ID and path for
 every tracked file except this record. Use a clean checkout, SHA-1 Git
 objects and GNU grep. A change anywhere else makes the source observations
@@ -31,12 +31,12 @@ historical.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# dc9a7a16d62f4a8a7d09465cb360bd8315660871604d791de8570ceb4c9152aa  -
+# b2e5167133eb3e5fde178f6bce2a995d3091db927f3ce74e92e3aa0be90be596  -
 ```
 
 * `make check-formal` with Lean 4.35.0 checked 2,717 project declarations,
   165 public signatures and 696 statement dependencies. The replay and
-  comparison driver ran 169 tests, the audit driver six, and the separate
+  comparison driver ran 170 tests, the audit driver six, and the separate
   radix comparison two. All passed. All 161 signatures and 693 dependency
   pins from 204eb98b remain. Since a5a1c478 the only replaced dependency
   pin is `HotSwap.compatible`, narrowed to zero LDS for gfx1250 direct
@@ -70,6 +70,14 @@ git ls-tree -rz HEAD |
   Top-k keeps the ROCm compiler and assembler together. The [ordinary
   builds](../.github/workflows/build.yml) use TheRock ROCm 10.2.0.
   Local rehearsals cannot certify a hosted result.
+* Integration through 91797f0c retained HTTP context errors and Linux
+  Qwen4 prompt-prefix reuse. The HTTP test waits for the full burst and
+  the mid-stream disconnect. The Qwen4 checks cover the separate prefill
+  objects and compare all six copy helper launches, including three
+  prefix address calculations on fixture bases. Integration through
+  ed98448f added a batched Muse Glimmer draft path. The host checks
+  cover the new sync branch and the gfx1201 and gfx1151 entry frames.
+  These are CPU and build checks. They do not exercise a live replacement.
 
 ## Historical observations through 204eb98b
 
