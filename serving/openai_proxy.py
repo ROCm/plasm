@@ -4069,8 +4069,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if not isinstance(req_obj, dict):
             self._send_json(400, {"error": "body must be a JSON object"})
             return
+        max_param = "max_completion_tokens" if req_obj.get("max_completion_tokens") is not None else "max_tokens"
         try:
             opts = _request_scalars(req_obj, self.server.gen_defaults)
+        except _ContextLengthExceeded as e:
+            error = {
+                "message": str(e),
+                "type": "invalid_request_error",
+                "param": max_param,
+                "code": "context_length_exceeded",
+            }
+            self._send_json(400, {"error": error})
+            return
         except (ValueError, TypeError, OverflowError) as e:
             self._send_json(400, {"error": str(e)})
             return
@@ -4139,6 +4149,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if resp.status != 200:
                 # Surface admission failures before sending a successful SSE header.
                 body = resp.read()
+                if resp.status == 400 and b"context_length_exceeded" in body:
+                    # The token backend sees prompt_token_ids and max_tokens on both routes.
+                    try:
+                        data = _json_loads(body)
+                    except (ValueError, RecursionError):
+                        data = None
+                    error = data.get("error") if isinstance(data, dict) else None
+                    if isinstance(error, dict) and error.get("code") == "context_length_exceeded":
+                        if error.get("param") == "prompt_token_ids" and not req_obj.get("prompt_token_ids"):
+                            error["param"] = "messages" if is_chat else "prompt"
+                        elif error.get("param") == "max_tokens":
+                            error["param"] = max_param
+                        body = _json_dumps_bytes(data)
                 self.send_response(resp.status)
                 self.send_header("Content-Type", resp.getheader("Content-Type", "application/json"))
                 self.send_header("Content-Length", str(len(body)))
@@ -4362,6 +4385,10 @@ def _usage(n_prompt, n_completion, radix_hits):
     }
 
 
+class _ContextLengthExceeded(ValueError):
+    pass
+
+
 def _request_scalars(req, gen=None):
     """(model, max_tokens, stream, ignore_eos, temperature, top_p, seed, include_usage: True / False / None);
     ValueError -> 400. gen: the model's generation_config.json sampling defaults, which a request that omits
@@ -4374,8 +4401,10 @@ def _request_scalars(req, gen=None):
         mt = 256
     if type(mt) is not int or mt < 1:
         raise ValueError("max_tokens must be a positive integer")
-    if mt > MAX_TOKEN_ID:  # the backend reads 32 bits; a context is far smaller anyway
-        raise ValueError("max_tokens is larger than any context (at most %d)" % MAX_TOKEN_ID)
+    if mt > MAX_TOKEN_ID:  # an upper bound even before the backend checks the model's context
+        raise _ContextLengthExceeded(
+            f"Requesting {mt} output tokens exceeds the maximum number of tokens allowed by this server ({MAX_TOKEN_ID})."
+        )
     temperature = req.get("temperature")
     if temperature is None:
         temperature = gen.get("temperature", 1.0)
@@ -4388,7 +4417,7 @@ def _request_scalars(req, gen=None):
     top_p = req.get("top_p")
     if top_p is None:
         top_p = gen.get("top_p", 1.0)
-    if type(top_p) not in (int, float) or not (top_p == top_p) or top_p in (float("inf"), float("-inf")):  # noqa: PLR0124
+    if type(top_p) not in (int, float) or not (float("-inf") < top_p < float("inf")):
         raise ValueError("top_p must be a finite number")
     try:
         top_p = float(top_p)
