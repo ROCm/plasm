@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_moe_bucket_fast.asm
 ; 8-Wave32 (256-thread, 1024B LDS) 4x-Unrolled Prefetched MoE Token Bucketing
@@ -11,18 +14,48 @@
 ; * Exact same deterministic per-expert token order as 1-wave and 4-wave versions!
 ;
 ; Kernarg (64B):
-; +0x00: u64 topk_ids (i32[M, 8])
-; +0x08: u64 tile_local_e (i32[max_tiles])
-; +0x10: u64 tile_tok_ids (i32[max_tiles * 16])
-; +0x18: u64 tok_tile_slot (i32[M, 8])
-; +0x20: u64 meta_out (u32[4])
-; +0x28: u32 M (1..1024)
-; +0x2C: u32 max_tiles
-; +0x30: u64 _pad
+;   +0x00: u64 topk_ids       (i32[M, 8])
+;   +0x08: u64 tile_local_e   (i32[max_tiles])
+;   +0x10: u64 tile_tok_ids   (i32[max_tiles * 16])
+;   +0x18: u64 tok_tile_slot  (i32[M, 8])
+;   +0x20: u64 meta_out       (u32[4])
+;   +0x28: u32 M              (1..1024)
+;   +0x2C: u32 max_tiles
+;   +0x30: u64 _pad           (-DGFOLD build: u64 done_flag, u32* in VRAM)
+;   +0x38: u64 _pad           (-DGFOLD build: u32 seq at +0x38, u32 _pad at +0x3C)
 ; Launch: block_x = 256, grid_x = 256, lds_bytes = 1024, vgprs = 24
+;
+; -DGFOLD (k_cb_moe_bucket_fast_gf.bin, [GFOLD], itl/GFOLD_PROPOSAL.md): same outputs, plus a done flag for
+;   k_cb_lamp_ag_preexp_norm_q4_gf, which runs CONCURRENTLY (its packet has no barrier bit) and scatters its rows into the
+;   expert tiles itself. Every tile_tok_ids and tok_tile_slot store (the -1 fills and the pass-2 scatter) is SCOPE_DEV, so it
+;   is visible device-wide (all XCCs) once STORECNT drains; after the final s_wait_storecnt 0 + s_barrier (all 8 waves'
+;   stores acknowledged) wave 0 lane 0 stores seq to *done_flag with SCOPE_DEV. seq is a per-call value from the host
+;   (never 0; the flag is zeroed at init), so a flag left by an earlier call never equals the seq being polled for.
+;   It also writes tok_tile_pad[m*8 + k] = 16 - min(16, end_e - slot) for every local hit (end_e = tile_off_e*16 + cnt_e), i.e. for the
+;   first slot of a tile the number of padding slots at the tail of that tile (SCOPE_DEV, at tok_tile_slot + GF_PAD_OFF: the slice is
+;   128 KiB and tok_tile_slot uses at most CB_MAX_M * 32 B = 64 KiB), so the preexp WG gets its slots and padding counts in one load.
+;   meta_out and tile_local_e keep their plain stores: only gu (behind a barrier packet) reads them.
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+
+%define G1250_SCOPE_DEV     0x00080000
+%define GF_PAD_OFF          0x00010000      ; tok_tile_pad = tok_tile_slot + GF_PAD_OFF (same constant in muse_batch_816b.asm)
+
+%macro G1250_GLOBAL_STORE_B32_DEV 4     ; vaddr, vdata, saddr, offset (R4_GLOBAL_STORE_B32 + scope:SCOPE_DEV)
+    dd (0xEE068000 | ((%3) & 0x7F))
+    dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+; TT_STORE_B32: stores to tile_tok_ids / tok_tile_slot (SCOPE_DEV in the GFOLD build, plain otherwise)
+%macro TT_STORE_B32 4
+%ifdef GFOLD
+    G1250_GLOBAL_STORE_B32_DEV %1, %2, %3, %4
+%else
+    R4_GLOBAL_STORE_B32  %1, %2, %3, %4
+%endif
+%endmacro
 
 %macro G1250_V_READLANE_B32_IMM 3 ; sdst, vsrc, lane_imm (0..31)
     dd (0xD7600000 | ((%1) & 0x7F))
@@ -120,6 +153,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        22, 16, R_IMM(8)
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12
     R4_V_ADD_NC_U32_E32  15, 22, 14
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      15, 1,  0
     R4_DS_STORE_B32      15, 11, 128
     R4_S_WAIT_DSCNT      0
@@ -131,6 +165,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     18, R_IMM(0)
     %assign _w 0
     %rep 8
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): v17, v19 of the step before
     R4_DS_LOAD_B32       17, 14, (_w * 256)
     R4_DS_LOAD_B32       19, 14, (_w * 256 + 128)
     R4_S_WAIT_DSCNT      0
@@ -157,6 +192,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     4, R_IMM(0)
     R4_V_CNDMASK_B32_E32 3, R_VSRC(4), 3
     R4_V_LSHLREV_B32_E32 3, R_IMM(2), 3
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   4, 3, 2
     R4_S_WAIT_DSCNT      0
     R4_V_ADD_NC_U32_E32  5, R_VSRC(2), 4
@@ -181,6 +217,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     4, R_IMM(0)
     R4_V_CNDMASK_B32_E32 9, R_VSRC(4), 9
     R4_V_LSHLREV_B32_E32 9, R_IMM(2), 9
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   4, 9, 8
     R4_S_WAIT_DSCNT      0
     R4_V_ADD_NC_U32_E32  5, R_VSRC(8), 4
@@ -204,10 +241,13 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        22, 16, R_IMM(2)
     R4_S_ADD_CO_U32      22, 22, R_IMM(32)
     R4_V_MOV_B32_E32     15, 22
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      15, 16, 0
     R4_S_CMP_EQ_U32      16, R_IMM(0)
     R4_S_CBRANCH_SCC0    .skip_w0_lds_lo
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     15, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      15, 1, 0
     R4_DS_STORE_B32      15, 6, 4
     R4_DS_STORE_B32      15, 3, 8
@@ -221,10 +261,13 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        22, 16, R_IMM(2)
     R4_S_ADD_CO_U32      22, 22, R_IMM(32)
     R4_V_MOV_B32_E32     15, 22
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      15, 18, 0
     R4_S_CMP_EQ_U32      16, R_IMM(0)
     R4_S_CBRANCH_SCC0    .skip_w0_lds_hi
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     15, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      15, 11, 0
     R4_DS_STORE_B32      15, 7,  4
     R4_DS_STORE_B32      15, 9,  8
@@ -235,11 +278,14 @@ times (256 - 64) db 0
     R4_S_BARRIER
 
     R4_V_MOV_B32_E32     15, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       1, 15, 0
     R4_DS_LOAD_B32       6, 15, 4
     R4_DS_LOAD_B32       3, 15, 8
     R4_S_LSHL_B32        22, 16, R_IMM(2)
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     15, 22
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       16, 15, 32
     R4_S_WAIT_DSCNT      0
     R4_V_READFIRSTLANE_B32 66, 1                    ; s66 = cnt_my
@@ -259,6 +305,7 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_V_MOV_B32_E32     4, R_IMM(0)
     R4_V_MOV_B32_E32     5, 25
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  4, 5, 12, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
 .skip_meta_st:
@@ -268,10 +315,12 @@ times (256 - 64) db 0
 .init_le_tail:
     R4_S_CMP_LT_U32      24, 15
     R4_S_CBRANCH_SCC0    .skip_wg0_meta
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 24, 0
     R4_V_CMP_GT_U32_E32  15, 4
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  5, 15, 6, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
     R4_S_ADD_CO_U32      24, 24, 27
@@ -288,12 +337,14 @@ times (256 - 64) db 0
     R4_S_LOAD_B32        70, 0, 48
     R4_S_WAIT_KMCNT      0
 
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     5, 2                       ; v5 = e_my (plain local_e if pack_valid == 0)
     R4_V_MOV_B32_E32     6, R_IMM(16)               ; v6 = 16 (max valid rows per M16 tile)
     R4_S_MOV_B32         24, R_IMM(0)
 .fill_le_e:
     R4_S_CMP_LT_U32      24, 67
     R4_S_CBRANCH_SCC0    .fill_le_e_done
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 24, 12
     R4_V_CMP_GT_U32_E32  67, 4
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
@@ -308,6 +359,7 @@ times (256 - 64) db 0
 .le_plain:
     R4_V_ADD_NC_U32_E32  4, 68, 4
     R4_V_LSHLREV_B32_E32 4, R_IMM(2), 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  4, 5, 6, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
     R4_S_ADD_CO_U32      24, 24, R_IMM(32)
@@ -315,6 +367,7 @@ times (256 - 64) db 0
 .fill_le_e_done:
 
     R4_S_LSHL_B32        26, 67, R_IMM(4)           ; n_tiles_my * 16
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 66, 12                  ; cnt_my + lane
     R4_V_CMP_GT_U32_E32  26, 4
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
@@ -322,6 +375,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        27, 68, R_IMM(4)           ; tile_off_my * 16
     R4_V_ADD_NC_U32_E32  4, 27, 4
     R4_V_LSHLREV_B32_E32 4, R_IMM(2), 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  4, 15, 8, 0
 .skip_pad_st:
     R4_S_MOV_B32         S_EXEC_LO, 28
@@ -351,7 +405,9 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     3, 30
     R4_V_CMP_LT_U32_E32  30, 2
     R4_V_CNDMASK_B32_E32 3, R_VSRC(2), 3
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_LSHLREV_B32_E32 4, R_IMM(5), 3
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  16, 4, 64, 0
     R4_GLOBAL_LOAD_B128  20, 4, 64, 16
     R4_S_WAIT_LOADCNT    0
@@ -389,15 +445,18 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      24, 19
     R4_S_CBRANCH_SCC0    .done
 
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  2, 24, 12
     R4_V_MOV_B32_E32     3, 30
     R4_V_CMP_LT_U32_E32  30, 2
     R4_V_CNDMASK_B32_E32 3, R_VSRC(2), 3
     R4_V_LSHLREV_B32_E32 3, R_IMM(5), 3
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  16, 3, 64, 0
     R4_GLOBAL_LOAD_B128  20, 3, 64, 16
     R4_S_WAIT_LOADCNT    0
 
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     4, R_IMM(0)
     R4_V_MOV_B32_E32     5, R_IMM(0)
     %assign _k 0
@@ -422,6 +481,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     10, R_IMM(0)
     R4_V_CNDMASK_B32_E32 9, R_VSRC(10), 9
     R4_V_LSHLREV_B32_E32 9, R_IMM(2), 9
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   10, 9, 8
     R4_S_WAIT_DSCNT      0
     R4_V_ADD_NC_U32_E32  11, R_VSRC(8), 10
@@ -440,10 +500,12 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(1), 4
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_V_LSHLREV_B32_E32 10, R_IMM(2), 9
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  10, 2, 8, 0
     R4_V_LSHLREV_B32_E32 11, R_IMM(3), 2
     R4_V_ADD_NC_U32_E32  11, R_VSRC(11), 5
     R4_V_LSHLREV_B32_E32 11, R_IMM(2), 11
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  11, 9, 10, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
 
@@ -475,9 +537,12 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .p2_sk_%2_%[_k]
     R4_V_LSHLREV_B32_E32 8, R_IMM(2), 7
-    R4_GLOBAL_STORE_B32  8, 9, 8, 0                 ; tile_tok_ids[slot] = m
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    TT_STORE_B32         8, 9, 8, 0                 ; tile_tok_ids[slot] = m
     R4_V_MOV_B32_E32     10, 27
-    R4_GLOBAL_STORE_B32  10, 7, 10, (_k * 4)        ; tok_tile_slot[m*8 + k] = slot
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    TT_STORE_B32         10, 7, 10, (_k * 4)        ; tok_tile_slot[m*8 + k] = slot
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  7, R_IMM(1), 7
 .p2_sk_%2_%[_k]:
     R4_S_MOV_B32         S_EXEC_LO, 28
@@ -557,6 +622,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        22, 16, R_IMM(7)
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12           ; e * 4
     R4_V_ADD_NC_U32_E32  15, 22, 14
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      15, 1, 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
@@ -589,6 +655,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     4, R_IMM(0)
     R4_V_CNDMASK_B32_E32 3, R_VSRC(4), 3
     R4_V_LSHLREV_B32_E32 3, R_IMM(2), 3
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   4, 3, 2
     R4_S_WAIT_DSCNT      0
     R4_V_ADD_NC_U32_E32  5, R_VSRC(2), 4
@@ -607,6 +674,7 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_V_MOV_B32_E32     4, R_IMM(0)
     R4_V_MOV_B32_E32     5, 25
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  4, 5, 12, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
 .skip_meta:
@@ -621,10 +689,12 @@ times (256 - 64) db 0
 .init_le_lp:
     R4_S_CMP_LT_U32      24, 15
     R4_S_CBRANCH_SCC0    .init_le_done
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 24, 0
     R4_V_CMP_GT_U32_E32  15, 4
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  5, 11, 6, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
     R4_S_ADD_CO_U32      24, 24, 30
@@ -637,11 +707,13 @@ times (256 - 64) db 0
 .init_tt_lp:
     R4_S_CMP_LT_U32      24, 26
     R4_S_CBRANCH_SCC0    .init_tt_done
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 24, 0
     R4_V_CMP_GT_U32_E32  26, 4
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 4
-    R4_GLOBAL_STORE_B32  5, 11, 8, 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    TT_STORE_B32         5, 11, 8, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
     R4_S_ADD_CO_U32      24, 24, 30
     R4_S_BRANCH          .init_tt_lp
@@ -653,11 +725,13 @@ times (256 - 64) db 0
 .init_ts_lp:
     R4_S_CMP_LT_U32      24, 26
     R4_S_CBRANCH_SCC0    .init_ts_done
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 24, 0
     R4_V_CMP_GT_U32_E32  26, 4
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 4
-    R4_GLOBAL_STORE_B32  5, 11, 10, 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    TT_STORE_B32         5, 11, 10, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
     R4_S_ADD_CO_U32      24, 24, 30
     R4_S_BRANCH          .init_ts_lp
@@ -674,8 +748,10 @@ times (256 - 64) db 0
     R4_V_CMP_LT_U32_E32  24, 6
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .fill_le_done
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 24, 3
     R4_V_LSHLREV_B32_E32 4, R_IMM(2), 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  4, 12, 6, 0
     R4_S_MOV_B32         S_EXEC_LO, 28
     R4_S_ADD_CO_U32      24, 24, R_IMM(1)
@@ -687,6 +763,14 @@ times (256 - 64) db 0
     ; --- Pass 2 (8x parallel, 4-token batched prefetch): scatter tokens ---
     R4_V_LSHLREV_B32_E32 7, R_IMM(4), 3
     R4_V_ADD_NC_U32_E32  7, R_VSRC(7), 16
+%ifdef GFOLD
+    R4_V_LSHLREV_B32_E32 18, R_IMM(4), 3
+    R4_V_ADD_NC_U32_E32  18, R_VSRC(18), 1          ; v18 = end_e = tile_off_e*16 + cnt_e
+    R4_V_MOV_B32_E32     20, R_IMM(16)
+    R4_S_MOV_B32_LIT     66, GF_PAD_OFF
+    R4_S_ADD_CO_U32      64, 10, 66
+    R4_S_ADD_CO_CI_U32   65, 11, R_IMM(0)           ; s[64:65] = tok_tile_pad
+%endif
     R4_S_MOV_B32         4, 20
     R4_S_MOV_B32         5, 21
     R4_S_MOV_B32         24, 18
@@ -720,5 +804,21 @@ times (256 - 64) db 0
 .p2_done:
 
     R4_S_WAIT_STORECNT   0
+%ifdef GFOLD
+    ; Release: every wave's SCOPE_DEV stores are acknowledged (STORECNT 0) before the barrier; then one store of seq.
+    R4_S_BARRIER
+    R4_S_CMP_EQ_U32      16, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .gf_done
+    R4_S_LOAD_B128       20, 0, 0x30                ; s[20:21] = done_flag, s22 = seq
+    R4_S_WAIT_KMCNT      0
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 12
+    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_MOV_B32_E32     5, 22
+    G1250_GLOBAL_STORE_B32_DEV 4, 5, 20, 0          ; *done_flag = seq
+    R4_S_MOV_B32         S_EXEC_LO, 28
+    R4_S_WAIT_STORECNT   0
+.gf_done:
+%endif
     R4_S_ENDPGM
 %endif

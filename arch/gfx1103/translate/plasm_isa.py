@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Plasm gfx1201 (RDNA4) -> gfx1103 (RDNA3 APU) kernel lift and translation.
 
 The gfx1103 encoding is identical to gfx1100/1101/1102 (same gfx11.0 ISA): every packed
@@ -1249,7 +1252,8 @@ def native_source(name, source):
     """Keep code, data, .size, descriptor and ROCr metadata together. In particular,
     s_getpc-relative expressions such as .Ltab-.Lpc must be resolved *after* waits
     move the table; objdump alone would have lost these expressions."""
-    lines = source.splitlines()
+    # newer ROCm LLVM prints .amdgcn_target after the label; the target comes from --mcpu, so drop it
+    lines = [line for line in source.splitlines() if not line.strip().startswith(".amdgcn_target")]
     try:
         start = lines.index(name + ":") + 1
         end = max(index + 1 for index, line in enumerate(lines) if line.strip() == "s_endpgm")
@@ -1462,7 +1466,7 @@ def main(argv):
                     raise Fail("round trip differs at code byte 0x%x (%d vs %d bytes)" % (first, len(a), len(b)))
                 # Allowed difference: the unused src2 field (VOP3 dword 1, bits 26:18) of a
                 # two-source VOP3 instruction. Plasm's macros leave it 0 (s0); llvm-mc writes 0x80
-                # (inline 0). The hardware does not read src2 for these opcodes, so both words
+                # (inline 0). These two-source operations use only src0 and src1, so both words
                 # are the same instruction. Every other difference fails.
                 by_addr = {}
                 for i in parse_dis(argv[4]):
@@ -1518,7 +1522,9 @@ def main(argv):
         elif cmd == "verify":
             native = argv[-1] == "--native"
             if len(argv) != 8 + native:
-                raise Fail("verify <gfx1103.dis> <kernel.s> <blob.bin> <gfx1100.dis> <gfx1101.dis> <gfx1102.dis> [--native]")
+                raise Fail(
+                    "verify <gfx1103.dis> <kernel.s> <blob.bin> <gfx1100.dis> <gfx1101.dis> <gfx1102.dis> [--native]"
+                )
             verify(argv[2], argv[3], argv[4], argv[5:8], native)
         else:
             sys.stderr.write("unknown command %s\n" % cmd)

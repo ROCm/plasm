@@ -7,14 +7,21 @@
 # Output: $OUT/k_qsa_<name>.bin (+ .so, .dis), one summary line per kernel (code bytes, VGPRs, SGPRs, LDS).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-OUT="${OUT:-$HERE/build}"
+QSA_KV_F16="${QSA_KV_F16:-0}"
+if [ -z "${OUT:-}" ]; then
+  if [ "$QSA_KV_F16" = 1 ]; then
+    OUT="$HERE/build-f16"
+  else
+    OUT="$HERE/build"
+  fi
+fi
 mkdir -p "$OUT"
 SRCS=("$@")
 [ ${#SRCS[@]} -gt 0 ] || SRCS=("$HERE"/qsa_*.s)
 for s in "${SRCS[@]}"; do
   b=$(basename "$s" .s)          # qsa_score
   k="k_${b}"                     # k_qsa_score (symbol and blob name)
-  bash "$HERE/../../translate/build_kernels.sh" --native "$k" "$s" "$OUT/$k" "$OUT/$k.bin"
+  QSA_KV_F16="$QSA_KV_F16" bash "$HERE/../../translate/build_kernels.sh" --native "$k" "$s" "$OUT/$k" "$OUT/$k.bin"
   python3 -I "$HERE/../../tests/qwen4ctx/kd_check.py" "$OUT/$k.bin"
 done
 echo QSA BUILD OK "$OUT"

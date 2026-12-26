@@ -1,0 +1,1 @@
+DSv4.1 hc seam (Plasm own source: engines/dsv41_flash/hc/hc_src/dsv41_hc_seam.cpp), ROCm clang -O3 gfx1250.

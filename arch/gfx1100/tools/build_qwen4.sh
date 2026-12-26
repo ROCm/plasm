@@ -14,7 +14,14 @@ WORK="${WORK:-$PORT/arch/gfx1100/build}"
 B="${B:-$WORK/engine}"
 NASM="${NASM:-nasm}"
 KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx11.0 kernel blobs from arch/gfx1100/translate/build_kernels.sh
-KBIN_QSA="${KBIN_QSA:-$PORT/arch/gfx1100/engines/qwen4ctx/build}"  # QSA blobs from arch/gfx1100/engines/qwen4ctx/build_qsa.sh
+QSA_KV_F16="${QSA_KV_F16:-1}"                    # 1: F16 K/V cache (26.0 KB/pos, matching llama.cpp default); 0: F32 (48.6 KB/pos)
+if [ -z "${KBIN_QSA:-}" ]; then
+  if [ "$QSA_KV_F16" = 1 ]; then
+    KBIN_QSA="$PORT/arch/gfx1100/engines/qwen4ctx/build-f16"
+  else
+    KBIN_QSA="$PORT/arch/gfx1100/engines/qwen4ctx/build"
+  fi
+fi
 MAX_SEQ="${MAX_SEQ:-16384}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
 QSA_LEGACY="${QSA_LEGACY:-0}"                    # 1: Plasm's dense attention kernels (contexts <= 2048 only; A/B)
 PLACEHOLDER="${PLACEHOLDER:-0}"                  # 1: zero-filled blobs for missing kernels (link check only, never run)
@@ -33,7 +40,10 @@ cp "$PORT/arch/gfx1201/runtime/model_paths.inc" "$B/model_paths.inc"
 cp "$PORT"/arch/gfx1201/engines/qwen4/*.asm "$PORT"/arch/gfx1201/engines/qwen4/*.inc "$PORT"/arch/gfx1201/engines/qwen4/verify_unit.py "$B/qwen4/"
 cd "$B/qwen4"
 KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwen4/Makefile" | grep -o 'k_[a-z0-9_]*')
-QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine"
+QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_pack_w2bit k_qsa_samp_topk"
+if [ "$QSA_KV_F16" = 1 ] && [ "$PLACEHOLDER" != 1 ] && [ ! -f "$KBIN_QSA/k_qsa_attn.bin" ]; then
+  QSA_KV_F16=1 OUT="$KBIN_QSA" bash "$PORT/arch/gfx1100/engines/qwen4ctx/build_qsa.sh"
+fi
 for k in $KERNELS $QSA_KERNELS; do
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; esac
   if [ -f "$src" ]; then cp "$src" build/
@@ -47,7 +57,7 @@ if [ "$PF" = 1 ]; then
   done
   if [ "$PF_GEMV" != 1 ]; then
     cp "$PORT/arch/gfx1100/engines/qwen4ctx/pf_gemm/pf_abi.inc" .
-    for k in gdn_in qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer moe_group \
+    for k in gdn_in gdn_ba qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer moe_group \
              moe_gu_q4k moe_gu_q5k moe_gu_iq4xs moe_dn_q5k moe_dn_q6k mtp_eh mtp_hc_dn mtp_hc_up mtp_qsa_in; do
       f="pf_gemm_${k}_c$PF_C.bin"
       [ -f "$PF_GEMM_KBIN/$f" ] || { echo "missing pf_gemm kernel $f in $PF_GEMM_KBIN (run pf_gemm/build_pf.sh; PF_C 128|256|512)" >&2; exit 1; }
@@ -58,6 +68,7 @@ if [ "$PF" = 1 ]; then
   fi
 fi
 W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DQ4_MAX_SEQ=$MAX_SEQ"
+[ "$QSA_KV_F16" = 1 ] && W="$W -DQSA_KV_F16"
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
 "$NASM" $W -I.. -I. -f elf64 gguf_qwen4.asm -o build/gguf_qwen4.o
 DEFS=()
@@ -80,7 +91,7 @@ ld -static -nostdlib -z noexecstack -o build/qwen4_kfd build/main.o build/gguf_q
 # Plasm's own unit test (test_unit.asm + verify_unit.py oracle)
 "$NASM" $W -I.. -I. -f elf64 test_unit.asm -o build/test_unit.o
 ld -static -nostdlib -z noexecstack -o build/test_unit build/test_unit.o build/kfd.o
-if readelf -lW build/qwen4_kfd | grep -q INTERP; then echo "not static" >&2; exit 1; fi
+if grep -q INTERP < <(readelf -lW build/qwen4_kfd); then echo "not static" >&2; exit 1; fi
 sha256sum build/qwen4_kfd build/test_unit
 [ "$PLACEHOLDER" = 1 ] && echo "LINK CHECK ONLY: placeholder blobs, do not run" >&2
 echo BUILD OK "$B/qwen4/build" "Q4_MAX_SEQ=$MAX_SEQ"

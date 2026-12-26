@@ -125,4 +125,16 @@ struc RadixTree
     .lru_swa_tail:      resd 1      ; +0x7C LRU tail of unpinned live-SWA nodes (tombstone from here)
 endstruc
 
+; ============================================================================
+; RadixDemoteRec (80 bytes): one page handed from radix_evict_lru_ex to the
+; host offload tier (kv_host_tier.asm). The caller owns pid_full's reference.
+; ============================================================================
+struc RadixDemoteRec
+    .block_hash:        resq 1      ; +0x00 chained block hash of the evicted node
+    .pid_full:          resd 1      ; +0x08 full-pool page (reference owned by caller)
+    .pid_swa:           resd 1      ; +0x0C live SWA page (reference owned by caller) or RADIX_NULL
+    .tok:               resd 16     ; +0x10 the node's 16 tokens
+endstruc
+
+
 %endif ; SERVING_CONSTS_INC

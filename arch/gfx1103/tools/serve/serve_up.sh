@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Start the plasm serve stack (container) on gfx1103 and wait until the API answers.
 # Manual-operation variant of tools/serve/plasm-qwen4-docker.service (nothing is installed).
 # Env: SRC, MODELS, LLAMA (a llama.cpp checkout for unicode-data.cpp), IMG, PORT_OUT.

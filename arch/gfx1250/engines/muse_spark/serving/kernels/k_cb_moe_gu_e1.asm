@@ -1261,11 +1261,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     47, 0x01010101             ; EXEC mask for FP4 dword stores (lanes 0,8,16,24)
     R4_S_MOV_B32_LIT     50, 0x3E800000             ; 0.25f
     R4_S_MOV_B32_LIT     51, 0x3F400000             ; 0.75f
-    R4_S_MOV_B32_LIT     52, 0x3FA00000             ; 1.25f
-    R4_S_MOV_B32_LIT     53, 0x3FE00000             ; 1.75f
-    R4_S_MOV_B32_LIT     54, 0x40200000             ; 2.50f
-    R4_S_MOV_B32_LIT     55, 0x40600000             ; 3.50f
-    R4_S_MOV_B32_LIT     56, 0x40A00000             ; 5.00f
+    R4_S_MOV_B32_LIT     52, 0xC11FFFFF             ; -0x3EE00001 (78a304d biased FP4 bin bias)
     R4_V_AND_B32_E32     18, R_IMM(31), 0
     R4_V_LSHRREV_B32_E32 18, R_IMM(3), 18
     R4_V_LSHLREV_B32_E32 18, R_IMM(2), 18
@@ -1450,24 +1446,19 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 11, R_IMM(23), 11
     R4_V_MUL_F32_E32     3, R_VSRC(11), 3
 
-    R4_V_LSHRREV_B32_E32 6, R_IMM(28), 3
-    R4_V_AND_B32_E32     6, R_IMM(8), 6
+    ; Biased-integer FP4 bin selection (78a304d, 100% bit-exact):
+    R4_V_LSHRREV_B32_E32 7, R_IMM(28), 3
     R4_V_AND_B32_E32     4, 29, 3
-
-    R4_V_CMP_LT_F32_E32  50, 4
-    G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6
+    R4_V_ADD_NC_U32_E32  6, 52, 4
+    R4_V_LSHRREV_B32_E32 6, R_IMM(22), 6
+    dd (0xD6210000 | 6)                             ; v_med3_u32 v6, 2, 7, v6
+    dd ((R_VSRC(6) << 18) | (R_IMM(7) << 9) | R_IMM(2))
     R4_V_CMP_LT_F32_E32  51, 4
-    G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6
-    R4_V_CMP_LT_F32_E32  52, 4
-    G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6
-    R4_V_CMP_LT_F32_E32  53, 4
-    G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6
-    R4_V_CMP_LT_F32_E32  54, 4
-    G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6
-    R4_V_CMP_LT_F32_E32  55, 4
-    G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6
-    R4_V_CMP_LT_F32_E32  56, 4
-    G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6
+    R4_V_CNDMASK_B32_E32 6, R_IMM(1), 6
+    R4_V_CMP_LT_F32_E32  50, 4
+    R4_V_CNDMASK_B32_E32 6, R_IMM(0), 6
+    dd (0xD6570000 | 6)                             ; v_and_or_b32 v6, v7, 8, v6
+    dd ((R_VSRC(6) << 18) | (R_IMM(8) << 9) | R_VSRC(7))
 
     G1250_V_MOV_B32_DPP  8, 6, 0x00B1
     G1250_V_LSHL_OR_B32  6, R_VSRC(8), R_IMM(4), R_VSRC(6)

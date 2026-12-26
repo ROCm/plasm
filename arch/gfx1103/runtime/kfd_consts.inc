@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1103/runtime/kfd_consts.inc - AMDKFD ioctl ABI and PM4 values for the RDNA3 APU (gfx1103)
 ;

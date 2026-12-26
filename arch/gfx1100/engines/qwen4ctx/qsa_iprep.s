@@ -1,4 +1,4 @@
-// qsa_iprep.s - k_qsa_iprep (gfx11.0): QSA indexer prep for nrows rows at positions p0 .. p0+nrows-1.
+// qsa_iprep.s - k_qsa_iprep (gfx1151): QSA indexer prep for nrows rows at positions p0 .. p0+nrows-1.
 //   phase A (tasks (row, head), head 0..3 = indexer q, head 4 = raw k; wave w takes tasks w, w+8, ...):
 //     q[row][h] = rope(RMSNorm(iqk[row][h*128 ..]) * q_norm, p0+row)  -> iq_out[row][h]   (f32)
 //     k_raw     = f16_rne(iqk[row][512 ..])                              -> IK[p0+row]      (f16)
@@ -37,7 +37,22 @@ k_qsa_iprep:
     v_lshlrev_b32   v20, 1, v1                    // l*2
     global_load_b32 v3, v2, s[28:29]              // freq[l]
     s_waitcnt       lgkmcnt(0)
-    s_mul_i32       s19, s17, 5                   // tasks = nrows*5
+    // Multi-WG batching: WG g owns rows [8g .. min(nrows, 8g+8)).
+    // Safe across WGs whenever (p0 & 3) == 0 (all 4 members of each pooled block live in one WG's 8 rows),
+    // or for single-WG decode (nrows <= 8, g = 0).
+    s_lshl_b32      s32, s2, 3                    // r0 = wg * 8
+    s_cmp_ge_u32    s32, s17
+    s_cbranch_scc1  .Lend
+    s_sub_u32       s17, s17, s32                 // rem = nrows - r0
+    s_min_u32       s17, s17, 8                   // local nrows (1..8)
+    s_add_u32       s16, s16, s32                 // local p0 = p0 + r0
+    s_mul_i32       s33, s32, 2560
+    s_add_u32       s4, s4, s33
+    s_addc_u32      s5, s5, 0                     // iqk += r0 * 2560
+    s_lshl_b32      s33, s32, 11
+    s_add_u32       s6, s6, s33
+    s_addc_u32      s7, s7, 0                     // iq_out += r0 * 2048
+    s_mul_i32       s19, s17, 5                   // tasks = local_nrows * 5
     s_mov_b32       s34, s18                      // task = wave id
 
 .Ltask:

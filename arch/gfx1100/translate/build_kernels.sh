@@ -29,6 +29,8 @@ MC="$LLVM/llvm-mc"
 OBJDUMP="$LLVM/llvm-objdump"
 TOOL="$HERE/plasm_isa.py"
 MCFLAGS11=(-triple=amdgcn-amd-amdhsa -mcpu=gfx1100 -mattr=+wavefrontsize32)
+MCDEFS11=()
+[ "${QSA_KV_F16:-0}" = 1 ] && MCDEFS11+=(--defsym QSA_KV_F16=1)
 
 verify() {
   local base="$1" blob="$2" target dis asm="$1.s"
@@ -53,8 +55,8 @@ if [ "${1:-}" = --native ]; then
   name="$2" src="$3" base="$4" blob="$5"
   # Let llvm-mc expand macros and includes but retain labels, expressions and
   # descriptor directives. Require the complete unmodified object to round trip.
-  "$MC" "${MCFLAGS11[@]}" -I "$(dirname "$src")" -filetype=obj "$src" -o "$base.raw.o"
-  "$MC" "${MCFLAGS11[@]}" -I "$(dirname "$src")" -filetype=asm "$src" -o "$base.raw.s"
+  "$MC" "${MCFLAGS11[@]}" "${MCDEFS11[@]}" -I "$(dirname "$src")" -filetype=obj "$src" -o "$base.raw.o"
+  "$MC" "${MCFLAGS11[@]}" "${MCDEFS11[@]}" -I "$(dirname "$src")" -filetype=asm "$src" -o "$base.raw.s"
   "$MC" "${MCFLAGS11[@]}" -filetype=obj "$base.raw.s" -o "$base.rt.o"
   cmp "$base.raw.o" "$base.rt.o"
   data_bytes=$("$PY" -I "$TOOL" native "$name" "$base.raw.s" "$base.native.s" "$base.report.json")

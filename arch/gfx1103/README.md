@@ -50,7 +50,7 @@ bash arch/gfx1103/tools/docker/run.sh            # shell at /work/plasm, PLASM_M
 ```
 
 ```bash
-make gfx1103                 # translate 62 kernels, QSA blobs, engine link (CPU only)
+make gfx1103                 # translate the Qwen4 kernels, build QSA blobs, engine link (CPU only)
 make verify-gfx1103          # static: assemble+verify every kernel, link the P1 and GPU tests
 make test-cpu                # CPU reference checks (all arches; gfx1103 tests included)
 ```

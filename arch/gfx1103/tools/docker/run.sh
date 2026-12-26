@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # plasm-tools container with GPU access: one-shot shell or command on the host's gfx1103 node.
 #
 #   run.sh [cmd...]        interactive shell (default) or a command inside /work/plasm

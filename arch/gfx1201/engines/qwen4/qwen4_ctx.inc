@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/qwen4_ctx.inc - QSA long-context layout and kernel ABI (gfx1151 port, -DQSA_CTX)
 ;
@@ -45,8 +49,12 @@
 ;
 ; Precision stored by llama.cpp (llama-server default cache_type_k = cache_type_v = f16, indexer cache = type_k):
 ;   K, V: F16. Indexer raw keys and pooled keys: F16 (one F16[256] row per cell: raw | pooled).
-; Stored by Plasm here: K, V F32 (Plasm's existing precision, higher than llama.cpp), indexer raw and pooled
-; keys F16 (the same rounding as llama.cpp: f32 -> f16 round to nearest even at store).
+; Stored by Plasm here:
+;   Default (F32 KV): K, V F32 (2048 B/pos each; 4416 B/pos/layer, 48,576 B/pos across 11 layers).
+;   With -DQSA_KV_F16 (default for gfx1201, gfx1151, gfx1100): K, V F16 RNE (1024 B/pos each; 2368 B/pos/layer,
+;   26,048 B/pos across 11 layers — matching llama.cpp default cache_type_k=f16, cache_type_v=f16
+;   while keeping Q and softmax weights in F32 via v_fma_mix_f32).
+;   Indexer raw and pooled keys are always F16 (f32 -> f16 RNE at store).
 ;
 ; ---------------------------------------------------------------------------------------------------------
 ; 2. Context store (one KFD BO "g_ctx", contiguous VA made of 1 GiB chunks, sized by Q4_MAX_SEQ)
@@ -100,6 +108,11 @@
 ;   e. k_qsa_attn      (barrier) split-K gathered attention partials (64 cells per chunk)
 ;   f. k_qsa_combine   (barrier) merge chunks, / sum, * sigmoid(gate) -> ACT_ATTN_OUT f32 [rows][16][256]
 ;   then Plasm's run_quant_q8_1 + attn_output GEMV as before.
+; Decode (main.asm qsa_attn_layer and qsa_attn_layer_cb) replaces e and f by one dense launch (k_qsa_attn_pf, or
+; k_gqa_gate_fast with F32 K/V) for a row with pos + 1 <= QSA_SHORT_CELLS. The dense launch and e + f do not
+; round alike, so the choice is made per row from that row's position alone, never from the other rows of
+; the step or the other slots of a fused pass: a row gets the same attention kernel in an MTP step, a
+; DFlash-2 step and a fused SERVE_CB pass.
 ; Prefill (prefill_qwen4.asm): call c..f per group of <= 8 rows in position order (each group sees the raw keys and pooled
 ; keys of earlier groups), with ncols = llama's value for its ubatch if exact tie order matters.
 ; ============================================================================
@@ -114,18 +127,31 @@
 %define QSA_KPOOL           4
 %define QSA_TOPB            512         ; top_k 2048 / kpool 4 blocks
 %define QSA_DENSE_NV        512         ; nv <= 512: every visible block is selected
-%define QSA_B_MAX           8           ; rows per QSA launch
+%define QSA_SHORT_CELLS     512         ; decode row with pos + 1 <= 512: one dense launch (section 4)
+; qsa_attn_layer does not offset the selection rows of a step that straddles the boundary (up to 8 rows)
+%if QSA_SHORT_CELLS + 7 > (4 * QSA_DENSE_NV + 3)
+%error "QSA_SHORT_CELLS: a step that holds a short row must hold no sparse row"
+%endif
+%define QSA_B_MAX           64          ; rows per QSA launch (fills all 64 R9700 CUs on topk, 8x less score IP traffic)
 %define QSA_CHUNK           64          ; cells per attention chunk
 %define QSA_NCH             33          ; ceil((4*512 + 3) / 64) chunks per row
 %define QSA_CTX_LAYERS      11          ; 10 trunk QSA layers + MTP blk.40
 %define QSA_IDX_SCALE_F32   0x3DB504F3  ; 1/sqrt(128)
 
 ; --- Context store (g_ctx) ---
+%ifdef QSA_KV_F16
+%define CTX_K_OFF           0
+%define CTX_V_OFF           (Q4_MAX_SEQ * 1024)
+%define CTX_IK_OFF          (Q4_MAX_SEQ * 2048)
+%define CTX_IP_OFF          (Q4_MAX_SEQ * 2304)
+%define CTX_LAYER_STRIDE    (Q4_MAX_SEQ * 2368)
+%else
 %define CTX_K_OFF           0
 %define CTX_V_OFF           (Q4_MAX_SEQ * 2048)
 %define CTX_IK_OFF          (Q4_MAX_SEQ * 4096)
 %define CTX_IP_OFF          (Q4_MAX_SEQ * 4352)
 %define CTX_LAYER_STRIDE    (Q4_MAX_SEQ * 4416)
+%endif
 %define QSA_NPOOL_CAP       (Q4_MAX_SEQ / 4 + 64)          ; >= max llama ncols = pad64(MAX_SEQ/4 + 1)
 %define CTX_SCORES_OFF      (QSA_CTX_LAYERS * CTX_LAYER_STRIDE)
 %define CTX_TOTAL_RAW       (CTX_SCORES_OFF + QSA_B_MAX * QSA_NPOOL_CAP * 4)
@@ -133,14 +159,14 @@
 %define CTX_CHUNK           0x40000000  ; allocated as contiguous 1 GiB BOs (the last one smaller)
 
 ; --- Per-launch scratch in the state BO (former ST_KV_K / ST_KV_V region 0x1C000000..0x22000000) ---
-%define ACT_QSA_IQK         0x1C000000  ; f32 [8][640]            (20 KiB)
+%define ACT_QSA_IQK         0x1C000000  ; f32 [64][640]           (160 KiB, padded to 192 KiB)
 %define ACT_QSA_IQK_STRIDE  2560
-%define ACT_QSA_IQ          0x1C008000  ; f32 [8][4][128]         (16 KiB)
+%define ACT_QSA_IQ          0x1C030000  ; f32 [512][4][128]       (1 MiB; holds full PF_C=512 1-launch iprep)
 %define ACT_QSA_IQ_STRIDE   2048
-%define ACT_QSA_SEL         0x1C010000  ; u32 [8][1024]           (32 KiB)
+%define ACT_QSA_SEL         0x1C130000  ; u32 [512][1024]         (2 MiB; holds full PF_C=512 1-launch attn_pf)
 %define QSA_SEL_STRIDE      4096
-%define ACT_QSA_PART_ML     0x1C020000  ; f32 [8][16][33][2]      (33 KiB)
-%define ACT_QSA_PART_O      0x1C030000  ; f32 [8][16][33][256]    (4.125 MiB, ends 0x1C450000)
+%define ACT_QSA_PART_ML     0x1C330000  ; f32 [64][16][33][2]     (264 KiB, padded to 320 KiB)
+%define ACT_QSA_PART_O      0x1C380000  ; f32 [64][16][33][256]   (33 MiB, ends 0x1E480000 << 0x22000000)
 
 ; --- Kernarg layouts (all <= KSLOT_KERNARG_STRIDE = 128 B) ---
 ; k_qsa_qk_rope   block 32, grid nrows*18*32 (wg = row*18 + h; h < 16 Q head, 16..17 KV head), lds 0
@@ -204,6 +230,17 @@
 %define KA_CB_POS0          0x20        ; u32
 %define KA_CB_NROWS         0x24        ; u32
 %define KA_CB_SIZE          0x28
+; k_qsa_attn_pf   block 256 (8 waves = 8 q heads per kv head), grid nrows*2*256, lds 0
+%define KA_APF_OUT          0x00        ; u64 f32 [rows][16][256]
+%define KA_APF_Q            0x08        ; u64 f32 [rows][16][256]
+%define KA_APF_K_CACHE      0x10        ; u64 ctx layer + CTX_K_OFF
+%define KA_APF_V_CACHE      0x18        ; u64 ctx layer + CTX_V_OFF
+%define KA_APF_GATE         0x20        ; u64 f32 [rows][16][256]
+%define KA_APF_SEL          0x28        ; u64 ACT_QSA_SEL [rows][1024]
+%define KA_APF_POS0         0x30        ; u32
+%define KA_APF_NROWS        0x34        ; u32
+%define KA_APF_SCALE        0x38        ; f32 (0x3D800000)
+%define KA_APF_SIZE         0x40
 
 ; Cells kept for row r (both attention kernels use this):
 ;   nv = (r+1) >> 2;  dense if nv <= 512: n_cells = r+1, cell(i) = i

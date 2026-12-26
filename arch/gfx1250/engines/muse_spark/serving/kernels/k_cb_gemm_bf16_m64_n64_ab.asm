@@ -48,6 +48,7 @@ bits 64
     %rep 2
         %assign row 0
         %rep 8
+            G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
             R4_DS_LOAD_B128 (16 + 8 * row), 0, (row * 2304 + half*64)
             R4_DS_LOAD_B128 (20 + 8 * row), 0, (row * 2304 + half*64 + 16)
             %assign row row+1
@@ -224,15 +225,18 @@ times (256 - 64) db 0
             %assign col 0
             %rep 4
                 %assign dest (ACC + 8*(row * 4 + col) + i)
+                G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
                 R4_GLOBAL_STORE_B32 13, dest, 4, (64*col)
                 %assign col col+1
             %endrep
             R4_S_MOV_B32 S_EXEC_LO, 38
             %if i == 7
                 R4_V_ADD_NC_U32_E32 10, R_IMM(9), 10
+                G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
                 R4_V_ADD_NC_U32_E32 13, 37, 13
             %else
                 R4_V_ADD_NC_U32_E32 10, R_IMM(1), 10
+                G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
                 R4_V_ADD_NC_U32_E32 13, 36, 13
             %endif
             %assign i i+1

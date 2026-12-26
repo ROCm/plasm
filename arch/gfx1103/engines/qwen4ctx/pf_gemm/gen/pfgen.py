@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """pfgen.py - generator for the qwen4 chunked-prefill matrix kernels on RDNA3 (gfx11.0, wave32).
 
 Writes LLVM AMDGPU assembly (llvm-mc -mcpu=gfx1103) for every pf_* kernel and a manifest
@@ -44,12 +47,23 @@ FMT = {
 IQ4NL = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
 WG = 128  # threads per workgroup (4 waves) for every GEMM kernel
 Q8B = 40  # Plasm Q8_1 block bytes
+# The einfo buffer pf_gemm_moe_group writes and the moe_gu / moe_dn kernels read: {u32 off, u32 cnt}[256] at 0,
+# then per M-tile height BM a u32 tile count at "cnt" and one {u32 e, u32 row0, u32 R, u32 0} per tile at "list"
+# (R <= BM slots of expert e from slot row0, experts ascending). A moe_gu / moe_dn workgroup runs one tile.
+# The tests take their buffer sizes and offsets from here (pf_kernels.h, tests/emu_test.py).
+EINFO_BYTES = 0x10000
+EINFO_TILES = {16: {"cnt": 0x0800, "list": 0x1000}, 32: {"cnt": 0x0804, "list": 0x3000}}
 
 
 def rowbytes(fmt, k):
     f = FMT[fmt]
     assert k % f["qk"] == 0
     return k // f["qk"] * f["bb"]
+
+
+def moe_max_tiles(cmax, bm):
+    """Upper bound, a multiple of 16, of the M-tiles of bm rows that cmax * 8 slots of 256 experts split into."""
+    return ((cmax * 8 - 256) // bm + 256 + 15) // 16 * 16
 
 
 def u32(x):
@@ -613,9 +627,7 @@ def build_mm(cfg):
     sW2 = k.sa(2, "W2", align=2)  # second weight group base (swiglu up)
     sY = k.sa(2, "Y", align=2)
     sN0 = k.sa(1, "n0")  # first output column of this WG within its segment
-    sCnt = k.sa(1, "cnt")
     sMg = k.sa(1, "mg")  # M-group start (MoE)
-    sOff = k.sa(1, "off")
 
     if mode == "dense":
         MB = CMAX // BM
@@ -673,28 +685,37 @@ def build_mm(cfg):
     else:
         NTe = (512 if mode == "gu" else 2048) // BNout
         lg = NTe.bit_length() - 1
-        sE_ = k.sa(1)
+        assert BM in EINFO_TILES
+        max_tiles = moe_max_tiles(CMAX, BM)
+        cnt_off, list_off = EINFO_TILES[BM]["cnt"], EINFO_TILES[BM]["list"]
+        sTile = k.sa(1)
+        sNtiles = k.sa(1)
         k("s_and_b32 s%d, s2, %d" % (sN0, NTe - 1))
         k("s_mul_i32 s%d, s%d, %d" % (sN0, sN0, BNout))
-        k("s_lshr_b32 s%d, s2, %d" % (sE_, lg))
+        k("s_lshr_b32 s%d, s2, %d" % (sTile, lg))
         k.notes["NT"] = NTe
-        k.notes["grid_wg"] = 256 * NTe
-        ei = k.sa(2, align=2)
-        k("s_lshl_b32 s%d, s%d, 3" % (ei, sE_))
-        k("s_load_b64 s[%d:%d], s[%d:%d], s%d" % (ei, ei + 1, sE, sE + 1, ei))
+        k.notes["max_tiles"] = max_tiles
+        k.notes["grid_wg"] = max_tiles * NTe
+        k("s_load_b32 s%d, s[%d:%d], %d" % (sNtiles, sE, sE + 1, cnt_off))
         k("s_waitcnt lgkmcnt(0)")
-        k("s_mov_b32 s%d, s%d" % (sOff, ei))
-        k("s_mov_b32 s%d, s%d" % (sCnt, ei + 1))
-        k("s_cmp_eq_u32 s%d, 0" % sCnt)
+        k("s_cmp_ge_u32 s%d, s%d" % (sTile, sNtiles))
         k("s_cbranch_scc1 %s" % lend)
+        td = k.sa(4, align=4)
+        k("s_lshl_b32 s%d, s%d, 4" % (sNtiles, sTile))
+        k("s_add_u32 s%d, s%d, %d" % (sNtiles, sNtiles, list_off))
+        k("s_load_b128 s[%d:%d], s[%d:%d], s%d" % (td, td + 3, sE, sE + 1, sNtiles))
+        k("s_waitcnt lgkmcnt(0)")
+        sE_ = td
+        k("s_mov_b32 s%d, s%d" % (sRow0, td + 1))
+        k("s_mov_b32 s%d, s%d" % (sR, td + 2))
         f = fmts[0]
         NE = 512 if mode == "gu" else 2048
         KE = K
         estride = NE * rowbytes(f, KE)
-        k("s_mul_i32 s%d, s%d, %d" % (ei, sE_, estride))
-        s_add64(k, sW, sWk[0], "s%d" % ei)
+        k("s_mul_i32 s%d, s%d, %d" % (sNtiles, sE_, estride))
+        s_add64(k, sW, sWk[0], "s%d" % sNtiles)
         if mode == "gu":
-            s_add64(k, sW2, sWk[1], "s%d" % ei)
+            s_add64(k, sW2, sWk[1], "s%d" % sNtiles)
         k("s_mov_b32 s%d, %d" % (sNseg, NE))
         k("s_mov_b64 s[%d:%d], s[%d:%d]" % (sY, sY + 1, sYk[0], sYk[0] + 1))
         bodies = {f: k.new("fmt")}
@@ -731,7 +752,8 @@ def build_mm(cfg):
     vacc = k.va(NACC, "acc")
     nT2 = 2 if FMT[fmts[0]]["sub"] == 16 else 1
     vT = k.va(2 * TN * 8 * nT2, "T")
-    vA = k.va(3 * 8, "A")  # 3 buffers: loads for tm+1 never overwrite what tm-1 (epilogue) or tm (WMMA) read
+    a_stride = 8
+    vA = k.va(3 * a_stride, "A")  # 3 buffers: loads for tm+1 never overwrite what tm-1 (epilogue) or tm (WMMA) read
     vdv = k.va(3 * 2, "dval")  # [buf][dval, sval]
     vtmp = k.va(1)
     decs = {}
@@ -868,11 +890,11 @@ def build_mm(cfg):
         for g in range(wgroups):
             for i in range(nwp):
                 src = vwpf + (g * nwp + i) * ldw
-                off = WOFF + g * rows_per_group * sb + WG * i * piece
                 partial = WG * (i + 1) > P
                 if partial:
                     k("v_cmp_gt_u32_e32 vcc_lo, %d, v0" % (P - WG * i))
                     k("s_and_saveexec_b32 s%d, vcc_lo" % sEx)
+                off = WOFF + g * rows_per_group * sb + WG * i * piece
                 if piece == 16:
                     k("ds_store_b128 v%d, v[%d:%d] offset:%d" % (vtid16, src, src + 3, off))
                 else:
@@ -929,18 +951,7 @@ def build_mm(cfg):
             s_add64(k, sW2, sW2, "s%d" % sTmp)
         nwp, ppr = w_offsets(f)
 
-        # ------------- M-group loop (dense: exactly one group)
-        lmg = k.new("mg")
-        lmg_end = k.new("mgend")
-        if mode == "dense":
-            pass  # sRow0, sR already set
-        else:
-            k("s_mov_b32 s%d, 0" % sMg)
-        k.lab(lmg)
-        if mode != "dense":
-            k("s_sub_u32 s%d, s%d, s%d" % (sR, sCnt, sMg))
-            k("s_min_u32 s%d, s%d, %d" % (sR, sR, BM))
-            k("s_add_u32 s%d, s%d, s%d" % (sRow0, sOff, sMg))
+        # ------------- single M-tile (dense and dynamic MoE both dispatch 1 M-tile per WG)
         # nT = ceil(R/16)
         k("s_add_u32 s%d, s%d, 15" % (sNT, sR))
         k("s_lshr_b32 s%d, s%d, 4" % (sNT, sNT))
@@ -950,23 +961,12 @@ def build_mm(cfg):
         if epi == "swiglu":
             k("s_mov_b64 s[%d:%d], s[%d:%d]" % (sW2c, sW2c + 1, sW2, sW2 + 1))
         k("s_mov_b64 s[%d:%d], s[%d:%d]" % (sXc, sXc + 1, sX, sX + 1))
-        # prologue: chunk 0 (MoE single-chunk kernels keep the weight tile resident across M-groups)
-        resident = nK == 1 and mode != "dense"
-        lskipw = k.new("wres")
-        lskipw2 = k.new("wres")
-        if resident:
-            k("s_cmp_lg_u32 s%d, 0" % sMg)
-            k("s_cbranch_scc1 %s" % lskipw)
+        # prologue: chunk 0
         issue_w(f, nwp, ppr, sWc, sW2c)
-        k.lab(lskipw)
         issue_x(sXc)
         k("s_waitcnt vmcnt(0)")
         k("s_barrier")
-        if resident:
-            k("s_cmp_lg_u32 s%d, 0" % sMg)
-            k("s_cbranch_scc1 %s" % lskipw2)
         store_w(f, nwp, ppr)
-        k.lab(lskipw2)
         store_x()
         k("s_waitcnt lgkmcnt(0)")
         k("s_barrier")
@@ -1049,13 +1049,6 @@ def build_mm(cfg):
             )
         else:
             emit_swiglu_q8(k, mode, TM, vacc, v16, vh, sw, sR, sRow0, sY, sN0, sAct, sTmp, vt2, vtmp, vT, vA, HP, BM, c)
-        if mode != "dense":
-            k("s_add_u32 s%d, s%d, %d" % (sMg, sMg, BM))
-            k("s_cmp_lt_u32 s%d, s%d" % (sMg, sCnt))
-            k("s_cbranch_scc0 %s" % lmg_end)
-            k("s_barrier")  # LDS reuse by the next M-group
-            k("s_branch %s" % lmg)
-        k.lab(lmg_end)
         k("s_branch %s" % lend)
     k.lab(lend)
     k("s_endpgm")
@@ -1086,13 +1079,14 @@ def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtm
     mn = fm["mn"]
     nb = 2 if q6 else 1
     neg = "[1,1,0]" if fm["sb"] else "[1,0,0]"
+    a_stride = 8
     for j in range(nsteps):
         # LDS loads: weights for every tn, A + dval (+sval) for tm 0
         for tn in range(TN):
             decs[tn].loads(j, vWr + tn)
 
         def a_loads(tm, buf, j=j):
-            a = vA + 8 * buf
+            a = vA + a_stride * buf
             base = tm * 16 * k_XP[0]
             o = base + 40 * j
             for q in range(4):
@@ -1109,7 +1103,7 @@ def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtm
             buf = tm % 3
             if tm + 1 < nt:
                 a_loads(tm + 1, (tm + 1) % 3)
-            a = vA + 8 * buf
+            a = vA + a_stride * buf
             for tn in range(TN):
                 d = decs[tn]
                 T = vT + ((tm % 2) * TN + tn) * 8 * nb
@@ -1156,13 +1150,14 @@ def epi_tile(k, tm, buf, decs, TN, vT, vacc, vdv, vtmp, mn, q6, nb):
             Th = T + 8 * half
             dw = d.dw if half == 0 else d.dw1
             for v in range(8):
+                rs = 2 * v
                 k("v_cvt_f32_i32_e32 v%d, v%d" % (Th + v, Th + v))
-                k("v_mul_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf" % (vtmp, dval, dw, 2 * v))
+                k("v_mul_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf" % (vtmp, dval, dw, rs))
                 k("v_fmac_f32_e32 v%d, v%d, v%d" % (acc + v, Th + v, vtmp))
                 if mn and half == 0:
                     k(
                         "v_fmac_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf"
-                        % (acc + v, sval, d.nm, 2 * v)
+                        % (acc + v, sval, d.nm, rs)
                     )
 
 
@@ -1188,7 +1183,7 @@ def emit_row_store(
             k("s_cbranch_scc1 %s" % ltm)
             acc = vacc + (tm * TN + tn) * 8
             for v in range(8):
-                r0 = 16 * tm + 2 * v
+                r0 = 16 * tm + (2 * v)
                 lskip = k.new("st_v")
                 k("s_sub_i32 s%d, s%d, %d" % (sTmp + 1, sR, r0))
                 k("s_cmp_lt_i32 s%d, 1" % (sTmp + 1))
@@ -1240,8 +1235,9 @@ def emit_store(
     k("s_cbranch_scc1 %s" % lend)
     if mode == "dense":
         segs = cfg["segs"]
-        # per-segment ldy: N_seg * 4 (each segment's Y is a dense [C][N_seg] matrix)
-        ldys = sorted({n * 4 for _, n in segs})
+        # per-segment ldy: override cfg["ldy"] or N_seg * 4
+        ldy_ovr = cfg.get("ldy", None)
+        ldys = [ldy_ovr] if ldy_ovr is not None else sorted({n * 4 for _, n in segs})
         sYrow = k.sa(2, align=2)
         sColW = k.sa(1)
         k("s_mul_i32 s%d, s%d, %d" % (sColW, sw, 16 * TN))
@@ -1296,9 +1292,10 @@ def emit_store(
             for tn in range(TN):
                 acc = vacc + (tm * TN + tn) * 8
                 for v in range(8):
+                    rs = 2 * v
                     k(
                         "v_mul_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf"
-                        % (acc + v, vw, acc + v, 2 * v)
+                        % (acc + v, vw, acc + v, rs)
                     )
             k.lab(ltm)
         emit_row_store(k, TM, TN, vacc, v16, vh, sw, sR, sYrow, ld, sColW, sNseg, sTmp, sCm, vt2, vtmp, 16)
@@ -1339,7 +1336,8 @@ def emit_swiglu_q8(k, mode, TM, vacc, v16, vh, sw, sR, sRow0, sH, sN0, sAct, sTm
         for v in range(8):
             k("v_mul_f32_e32 v%d, v%d, v%d" % (e + v, g + v, e + v))
             k("v_mul_f32_e32 v%d, v%d, v%d" % (e + v, e + v, u + v))
-            k("ds_store_b32 v%d, v%d offset:%d" % (va, e + v, (16 * tm + 2 * v) * HP))
+            r_off = (16 * tm + (2 * v)) * HP
+            k("ds_store_b32 v%d, v%d offset:%d" % (va, e + v, r_off))
         k.lab(ltm)
     k.lab(lskip)
     k("s_waitcnt lgkmcnt(0)")
@@ -1578,7 +1576,7 @@ def build_bf16(cfg):
         k("ds_load_b128 v[%d:%d], v%d offset:%d" % (vB, vB + 3, vWa, 32 * kk))
         k("ds_load_b128 v[%d:%d], v%d offset:%d" % (vB + 4, vB + 7, vWa, 32 * kk + 16))
         for tm in range(TM):
-            for part, base, dst in ((0, XHI, vAh), (1, XLO, vAl)):
+            for _part, base, dst in ((0, XHI, vAh), (1, XLO, vAl)):
                 o = base + tm * 16 * XP + 32 * kk
                 a = dst + 8 * tm
                 k("ds_load_b128 v[%d:%d], v%d offset:%d" % (a, a + 3, vXa, o))
@@ -1612,23 +1610,30 @@ def build_bf16(cfg):
     sColW = k.sa(1)
     k("s_lshl_b32 s%d, s%d, 4" % (sColW, sw))
     k("s_add_u32 s%d, s%d, s%d" % (sColW, sColW, sN0))
-    ldys = sorted({n * 4 for _, n in segs})
+    ldy_ovr = cfg.get("ldy", None)
+    ldys = [ldy_ovr] if ldy_ovr is not None else sorted({n * 4 for _, n in segs})
     sYrow = k.sa(2, align=2)
     vt2 = k.va(4)
-    for ld in ldys:
-        lnx = k.new("ld")
-        lgo = k.new("ldgo")
-        for _, n in segs:
-            if n * 4 == ld:
-                k("s_cmp_eq_u32 s%d, %d" % (sNseg, n))
-                k("s_cbranch_scc1 %s" % lgo)
-        k("s_branch %s" % lnx)
-        k.lab(lgo)
+    if len(ldys) == 1:
+        ld = ldys[0]
         k("s_mul_i32 s%d, s%d, %d" % (sTmp, sRow0, ld))
         s_add64(k, sYrow, sY, "s%d" % sTmp)
         emit_row_store(k, TM, TN, vacc, v16, vh, sw, sR, sYrow, ld, sColW, sNseg, sTmp, sCm, vt2, vt, 16)
-        k("s_branch %s" % lse)
-        k.lab(lnx)
+    else:
+        for ld in ldys:
+            lnx = k.new("ld")
+            lgo = k.new("ldgo")
+            for _, n in segs:
+                if n * 4 == ld:
+                    k("s_cmp_eq_u32 s%d, %d" % (sNseg, n))
+                    k("s_cbranch_scc1 %s" % lgo)
+            k("s_branch %s" % lnx)
+            k.lab(lgo)
+            k("s_mul_i32 s%d, s%d, %d" % (sTmp, sRow0, ld))
+            s_add64(k, sYrow, sY, "s%d" % sTmp)
+            emit_row_store(k, TM, TN, vacc, v16, vh, sw, sR, sYrow, ld, sColW, sNseg, sTmp, sCm, vt2, vt, 16)
+            k("s_branch %s" % lse)
+            k.lab(lnx)
     k.lab(lse)
     k.lab(lend)
     k("s_endpgm")
@@ -1656,7 +1661,8 @@ def build_bf16(cfg):
 # ----------------------------------------------------------------------------------------------
 def build_group(CMAX):
     """One workgroup of 1024 threads. In: topk_ids u32[C][8], topk_w f32[C][8], C.
-    Out: einfo {u32 off, u32 cnt}[256], slot_tok u32[C*8], slot_w f32[C*8], tok_slot u32[C][8].
+    Out: einfo {u32 off, u32 cnt}[256] followed by the M-tile lists (EINFO_TILES), slot_tok u32[C*8],
+    slot_w f32[C*8], tok_slot u32[C][8].
     Slots of expert e are off[e] .. off[e]+cnt[e]-1 in ascending token order (bitmap ranks)."""
     name = "pf_gemm_moe_group_c%d" % CMAX
     k = Kern(name)
@@ -1787,6 +1793,79 @@ def build_group(CMAX):
         k("s_waitcnt vmcnt(0)")
         k("global_store_b32 v%d, v%d, s[%d:%d]" % (v[7], v[6], sSW, sSW + 1))
         k("s_mov_b32 exec_lo, -1")
+    # 7. the M-tile worklists of the einfo buffer (EINFO_TILES)
+    k("s_waitcnt lgkmcnt(0)")
+    k("s_barrier")
+    vdesc = k.va(4)
+    for bm in sorted(EINFO_TILES):
+        sh_bm, cnt_off, list_off = bm.bit_length() - 1, EINFO_TILES[bm]["cnt"], EINFO_TILES[bm]["list"]
+        k("s_mov_b32 exec_lo, s%d" % sM256)
+        k("v_lshlrev_b32 v%d, 2, v0" % v[3])
+        k("ds_load_b32 v%d, v%d offset:%d" % (v[4], v[3], CNT))
+        k("s_waitcnt lgkmcnt(0)")
+        k("v_add_nc_u32 v%d, %d, v%d" % (v[5], bm - 1, v[4]))
+        k("v_lshrrev_b32 v%d, %d, v%d" % (v[5], sh_bm, v[5]))
+        k("ds_store_b32 v%d, v%d offset:0" % (v[3], v[5]))
+        k("ds_store_b32 v%d, v%d offset:1024" % (v[3], v[5]))
+        k("s_mov_b32 exec_lo, -1")
+        k("s_waitcnt lgkmcnt(0)")
+        k("s_barrier")
+        for st in range(8):
+            d = 1 << st
+            k("v_cmp_le_u32_e64 s%d, %d, v0" % (sMd, d))
+            k("s_and_b32 s%d, s%d, s%d" % (sMd, sMd, sM256))
+            k("s_mov_b32 exec_lo, s%d" % sM256)
+            k("v_lshlrev_b32 v%d, 2, v0" % v[3])
+            k("v_mov_b32 v%d, 0" % v[4])
+            k("ds_load_b32 v%d, v%d offset:1024" % (v[5], v[3]))
+            k("s_mov_b32 exec_lo, s%d" % sMd)
+            k("ds_load_b32 v%d, v%d offset:%d" % (v[4], v[3], 1024 - 4 * d))
+            k("s_mov_b32 exec_lo, s%d" % sM256)
+            k("s_waitcnt lgkmcnt(0)")
+            k("v_add_nc_u32 v%d, v%d, v%d" % (v[5], v[5], v[4]))
+            k("s_mov_b32 exec_lo, -1")
+            k("s_barrier")
+            k("s_mov_b32 exec_lo, s%d" % sM256)
+            k("ds_store_b32 v%d, v%d offset:1024" % (v[3], v[5]))
+            k("s_mov_b32 exec_lo, -1")
+            k("s_waitcnt lgkmcnt(0)")
+            k("s_barrier")
+        k("s_mov_b32 exec_lo, s%d" % sM256)
+        k("v_lshlrev_b32 v%d, 2, v0" % v[3])
+        k("ds_load_b32 v%d, v%d offset:%d" % (v[4], v[3], CNT))
+        k("ds_load_b32 v%d, v%d offset:%d" % (v[5], v[3], CNT + 1024))
+        k("ds_load_b32 v%d, v%d offset:0" % (v[6], v[3]))
+        k("ds_load_b32 v%d, v%d offset:1024" % (v[7], v[3]))
+        k("s_waitcnt lgkmcnt(0)")
+        k("v_sub_nc_u32 v%d, v%d, v%d" % (v[5], v[5], v[4]))  # off
+        k("v_sub_nc_u32 v%d, v%d, v%d" % (v[8], v[7], v[6]))  # t0
+        k("v_cmp_eq_u32_e32 vcc_lo, 255, v0")
+        k("s_and_saveexec_b32 s%d, vcc_lo" % sx)
+        k("v_mov_b32 v%d, %d" % (v[9], cnt_off))
+        k("global_store_b32 v%d, v%d, s[%d:%d]" % (v[9], v[7], sE, sE + 1))
+        k("s_mov_b32 exec_lo, s%d" % sx)
+        k("v_mov_b32 v%d, v0" % (vdesc + 0))
+        k("v_mov_b32 v%d, 0" % (vdesc + 3))
+        k("v_mov_b32 v%d, 0" % v[9])
+        lt_loop = k.new("tile_lp")
+        lt_done = k.new("tile_dn")
+        k.lab(lt_loop)
+        k("v_cmp_lt_u32_e32 vcc_lo, v%d, v%d" % (v[9], v[6]))
+        k("s_and_b32 exec_lo, exec_lo, vcc_lo")
+        k("s_cbranch_execz %s" % lt_done)
+        k("v_lshlrev_b32 v%d, %d, v%d" % (v[10], sh_bm, v[9]))
+        k("v_add_nc_u32 v%d, v%d, v%d" % (vdesc + 1, v[5], v[10]))
+        k("v_sub_nc_u32 v%d, v%d, v%d" % (vdesc + 2, v[4], v[10]))
+        k("v_min_u32 v%d, %d, v%d" % (vdesc + 2, bm, vdesc + 2))
+        k("v_add_nc_u32 v%d, v%d, v%d" % (v[11], v[8], v[9]))
+        k("v_lshlrev_b32 v%d, 4, v%d" % (v[11], v[11]))
+        k("v_add_nc_u32 v%d, %d, v%d" % (v[11], list_off, v[11]))
+        k("global_store_b128 v%d, v[%d:%d], s[%d:%d]" % (v[11], vdesc, vdesc + 3, sE, sE + 1))
+        k("v_add_nc_u32 v%d, 1, v%d" % (v[9], v[9]))
+        k("s_branch %s" % lt_loop)
+        k.lab(lt_done)
+        k("s_mov_b32 exec_lo, -1")
+        k("s_barrier")
     k("s_endpgm")
     k.notes.update({"block": 1024, "grid_wg": 1, "LDS": k.lds, "mode": "group", "CMAX": CMAX})
     return k
@@ -1805,19 +1884,32 @@ def build_combine():
     vo = k.va(1)
     k("v_lshlrev_b32 v%d, 5, v0" % vo)  # 8 floats per thread
     acc = k.va(8)
-    x = k.va(8)
+    x0 = k.va(8)
+    x1 = k.va(8)
     vrow = k.va(1)
     k("s_waitcnt lgkmcnt(0)")
-    for j in range(8):
-        k("s_lshl_b32 s%d, s%d, 13" % (st, sl + j))  # slot * 8192
-        k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
-        dst = acc if j == 0 else x
-        k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (dst, dst + 3, vrow, sY, sY + 1))
-        k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (dst + 4, dst + 7, vrow, sY, sY + 1))
-        k("s_waitcnt vmcnt(0)")
-        if j:
-            for i in range(8):
-                k("v_add_f32_e32 v%d, v%d, v%d" % (acc + i, acc + i, x + i))
+    # Pipelined 8-expert gather: keep next expert's 2x global_load_b128 in flight while adding current
+    k("s_lshl_b32 s%d, s%d, 13" % (st, sl + 0))
+    k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (acc, acc + 3, vrow, sY, sY + 1))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (acc + 4, acc + 7, vrow, sY, sY + 1))
+    k("s_lshl_b32 s%d, s%d, 13" % (st, sl + 1))
+    k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (x0, x0 + 3, vrow, sY, sY + 1))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (x0 + 4, x0 + 7, vrow, sY, sY + 1))
+    for j in range(1, 8):
+        cur = x0 if (j & 1) else x1
+        nxt = x1 if (j & 1) else x0
+        if j + 1 < 8:
+            k("s_lshl_b32 s%d, s%d, 13" % (st, sl + j + 1))
+            k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
+            k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (nxt, nxt + 3, vrow, sY, sY + 1))
+            k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (nxt + 4, nxt + 7, vrow, sY, sY + 1))
+            k("s_waitcnt vmcnt(2)")
+        else:
+            k("s_waitcnt vmcnt(0)")
+        for i in range(8):
+            k("v_add_f32_e32 v%d, v%d, v%d" % (acc + i, acc + i, cur + i))
     k("s_lshl_b32 s%d, s2, 13" % st)
     k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
     k("global_store_b128 v%d, v[%d:%d], s[%d:%d]" % (vrow, acc, acc + 3, sO, sO + 1))
@@ -1879,10 +1971,9 @@ def variants(CMAX):
     c = CMAX
     V = []
     d = {"mode": "dense", "CMAX": c, "xpf": True}
-    # trunk dense (Q4_0 repack + Q8_0 HC/beta-alpha)
-    V.append(
-        dict(d, name="pf_gemm_gdn_in_c%d" % c, K=2048, segs=[("Q4_0", 12288), ("Q8_0", 64)], TM=4, TN=1, epi="f32")
-    )
+    # trunk dense (Q4_0 repack + Q8_0 HC/beta-alpha; split gdn_ba so gdn_in stays <= 32 KiB LDS)
+    V.append(dict(d, name="pf_gemm_gdn_in_c%d" % c, K=2048, segs=[("Q4_0", 12288)], TM=4, TN=1, epi="f32"))
+    V.append(dict(d, name="pf_gemm_gdn_ba_c%d" % c, K=2048, segs=[("Q8_0", 64)], TM=2, TN=1, epi="f32"))
     V.append(
         dict(
             d,
@@ -1899,8 +1990,8 @@ def variants(CMAX):
         dict(d, name="pf_gemm_shexp_gu_c%d" % c, K=2048, segs=[("Q4_0", 512), ("Q4_0", 512)], TM=2, TN=2, epi="swiglu")
     )
     V.append(dict(d, name="pf_gemm_shexp_dn_c%d" % c, K=512, segs=[("Q4_0", 2048)], TM=4, TN=1, epi="f32"))
-    V.append(dict(d, name="pf_gemm_hc_dn_c%d" % c, K=8192, segs=[("Q8_0", 260)], TM=2, TN=1, epi="f32"))
-    V.append(dict(d, name="pf_gemm_hc_up_c%d" % c, K=256, segs=[("Q8_0", 8192)], TM=4, TN=1, epi="f32"))
+    V.append(dict(d, name="pf_gemm_hc_dn_c%d" % c, K=8192, segs=[("Q8_0", 260)], TM=2, TN=1, epi="f32", ldy=2048))
+    V.append(dict(d, name="pf_gemm_hc_up_c%d" % c, K=256, segs=[("Q8_0", 8192)], TM=2, TN=1, epi="f32"))
     # MTP layer blk.40 (all Q5_K)
     V.append(dict(d, name="pf_gemm_mtp_eh_c%d" % c, K=4096, segs=[("Q5_K", 2048)], TM=4, TN=1, epi="f32"))
     V.append(
@@ -1927,9 +2018,9 @@ def variants(CMAX):
         )
     )
     V.append(dict(d, name="pf_gemm_mtp_shexp_dn_c%d" % c, K=512, segs=[("Q5_K", 2048)], TM=4, TN=1, epi="f32"))
-    V.append(dict(d, name="pf_gemm_mtp_hc_dn_c%d" % c, K=8192, segs=[("Q5_K", 260)], TM=2, TN=1, epi="f32"))
+    V.append(dict(d, name="pf_gemm_mtp_hc_dn_c%d" % c, K=8192, segs=[("Q5_K", 260)], TM=2, TN=1, epi="f32", ldy=2048))
     V.append(dict(d, name="pf_gemm_mtp_hc_up_c%d" % c, K=256, segs=[("Q5_K", 8192)], TM=4, TN=1, epi="f32"))
-    # MoE experts
+    # MoE experts (Q5_K uses TM=1 so LDS stays <= 32 KiB for 2 WG/CU; IQ4_XS/Q4_K use TM=2 for 2x weight reuse)
     for f in ("IQ4_XS", "Q4_K", "Q5_K"):
         V.append(
             {
@@ -1939,7 +2030,7 @@ def variants(CMAX):
                 "name": "pf_gemm_moe_gu_%s_c%d" % (f.lower().replace("_", ""), c),
                 "K": 2048,
                 "segs": [(f, 512), (f, 512)],
-                "TM": 2,
+                "TM": 1 if f == "Q5_K" else 2,
                 "TN": 2,
                 "epi": "swiglu",
             }
@@ -1956,13 +2047,21 @@ def variants(CMAX):
                 "TM": 1,
                 "TN": 1,
                 "epi": "wstore",
-                "BK": 512,
+                "BK": 256 if f == "Q5_K" else 512,
             }
         )
     B = []
     B.append({"name": "pf_gemm_bf16_router_c%d" % c, "K": 2048, "segs": [("BF16", 256)], "CMAX": c})
     B.append({"name": "pf_gemm_bf16_ple_c%d" % c, "K": 2048, "segs": [("BF16", 8192), ("BF16", 2048)], "CMAX": c})
-    B.append({"name": "pf_gemm_bf16_indexer_c%d" % c, "K": 2048, "segs": [("BF16", 512), ("BF16", 128)], "CMAX": c})
+    B.append(
+        {
+            "name": "pf_gemm_bf16_indexer_c%d" % c,
+            "K": 2048,
+            "segs": [("BF16", 512), ("BF16", 128)],
+            "CMAX": c,
+            "ldy": 2560,
+        }
+    )
     return V, B
 
 
@@ -2008,11 +2107,21 @@ def write_abi(outdir, man):
         "// pf_kernels.h - generated by gen/pfgen.py; do not edit. One row per pf_* kernel.",
         "#ifndef PF_KERNELS_H",
         "#define PF_KERNELS_H",
-        "typedef struct { const char *name; int kind, K, CMAX, TM, nseg, segt[4], segn[4], block, lds, grid_wg,",
+        "// ldy: bytes per output row when the kernel writes into rows wider than a segment (0: N_seg * 4)",
+        "typedef struct { const char *name; int kind, K, CMAX, TM, nseg, segt[4], segn[4], ldy, block, lds, grid_wg,",
         "                 karg_size, nk; struct { int off, size; const char *name; } ka[12]; } pf_kernel;",
+        "// einfo buffer of pf_gemm_moe_group (gen/pfgen.py EINFO_TILES): per M-tile height bm the offset of the",
+        "// u32 tile count and of the tile list",
+        "#define PF_EINFO_BYTES %d" % EINFO_BYTES,
+        "static const struct { int bm, cnt, list; } PF_EINFO_TILES[] = {%s};"
+        % ", ".join("{%d, %d, %d}" % (bm, o["cnt"], o["list"]) for bm, o in sorted(EINFO_TILES.items())),
+        "#define PF_EINFO_NTILES (int)(sizeof(PF_EINFO_TILES) / sizeof(PF_EINFO_TILES[0]))",
         "static const pf_kernel PF_KERNELS[] = {",
     ]
     inc = [
+        "; Copyright (C) 2026 Advanced Micro Devices, Inc.",
+        "; SPDX-License-Identifier: MIT",
+        "",
         "; pf_abi.inc - generated by gen/pfgen.py; do not edit.",
         "; Prefill matrix kernels (pf_gemm). Per kernel: kernarg field offsets (PFK_<kernel>_<field>), kernarg size,",
         "; block size, LDS bytes (also in the descriptor, so lds_bytes = 0 works), grid in workgroups",
@@ -2047,7 +2156,7 @@ def write_abi(outdir, man):
         sn = [x for _, x in segs] + [0] * (4 - len(segs))
         ka = ", ".join('{%d, %d, "%s"}' % (o, z, nm) for o, z, nm in e["kargs"])
         h.append(
-            '  {"%s", %d, %d, %d, %d, %d, {%s}, {%s}, %d, %d, %d, %d, %d, {%s}},'
+            '  {"%s", %d, %d, %d, %d, %d, {%s}, {%s}, %d, %d, %d, %d, %d, %d, {%s}},'
             % (
                 name,
                 kind,
@@ -2057,6 +2166,7 @@ def write_abi(outdir, man):
                 len(segs),
                 ", ".join(map(str, st)),
                 ", ".join(map(str, sn)),
+                cfg.get("ldy", 0),
                 n.get("block", 128),
                 e["lds"],
                 grid,

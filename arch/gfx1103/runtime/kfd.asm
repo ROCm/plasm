@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1103/runtime/kfd.asm - Plasm host runtime for the RDNA3 APU (gfx1103, GC 11.0.3).
 ;
 ; Same engine ABI as arch/gfx1201. Select the first accessible gfx11.0 node, or restrict the
 ; scan to PLASM_KFD_NODE=<topology index>. PLASM_RENDER_NODE=<path> overrides its render path.
-; Read the queue sizes from KFD topology, or derive them as KFD does on drivers that don't
+; Read the queue sizes from KFD topology, or use the gfx11.0 fallback on drivers that don't
 ; export them (gfx1103's driver exports both, so the derivation is the fallback). PUBLIC VRAM
 ; is CPU-visible through the large BAR; allocations that don't fit spill to host GTT at the
 ; same CPU/GPU virtual address, whole weight chunks first so that the buffers allocated after
@@ -1019,7 +1022,7 @@ kfd_alloc:
     mov r13d,KFD_ALLOC_VRAM_COHERENT
 .placed:
 
-    ; A GPU read of GTT crosses PCIe, far slower than VRAM. On a board smaller than the engine the
+    ; On a discrete board with less VRAM than the engine needs, the
     ; allocations that would fail are the last ones, and an engine allocates its bulk data, in whole
     ; KFD_BULK_BO_SIZE chunks, before the buffers every decode step reads in full (repacked weights,
     ; routers). So such a chunk goes to GTT as soon as it would cut into KFD_VRAM_RESERVE. That is
