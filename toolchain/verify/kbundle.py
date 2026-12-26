@@ -44,8 +44,9 @@ A kernel bundle is one immutable, self-describing code object (layout: hotswap/k
   * descriptor and header agree, and both fit the target (wave size, RSRC1/2/3, limits); the
     descriptor preloads nothing but the kernarg pointer, its reserved bytes are zero, and
     RSRC1/RSRC2 set no priority, privilege, debug, trap or exception bit
-  * the image fits the backend it is sealed for: its queue kind is one the target is qualified
-    for, and it needs no capability (per-image RSRC3, per-launch LDS, scratch) the backend lacks
+  * the image fits the selected backend. The queue kind must be supported, and the image needs
+    no capability (per-image RSRC3, per-launch LDS, scratch) the backend lacks. Direct PM4 on
+    gfx1250 supports only zero static LDS and zero dynamic maximum, regardless of capabilities
 
 Trust: a bundle cannot vouch for itself. Its CRC detects damage, and its rule-set field is only
 what the producer claims; anyone can write both. What tells a loader that the gate accepted an
@@ -478,7 +479,9 @@ def resolve_queue(tgt: Target, queue: int | None) -> int:
 
 
 def fold_lds(tgt: Target, queue: int, rsrc2: int, lds_bytes: int) -> int:
-    """RSRC2 as the backend's queue kind consumes it.
+    """Compute the nominal header field. This arithmetic does not establish admission.
+
+    In particular, check_bundle refuses nonzero LDS for direct PM4 on gfx1250.
 
     A PM4 host programs COMPUTE_PGM_RSRC2 itself: the descriptor value with the static LDS size
     in LDS_SIZE. On an AQL queue the command processor reads the descriptor, unchanged.
@@ -642,7 +645,7 @@ def check_bundle(
     """Validate a sealed bundle completely; return its header. Raises BundleError.
 
     target, queue   what the caller expects (the backend the image is meant for); None = any
-                    target, and any queue kind the bundle's target is qualified for
+                    target and any queue kind supported by its backends
     caps            capabilities of that backend (CAP_*): an image that needs more is refused
     """
     hdr = parse_header(bundle)
@@ -761,6 +764,8 @@ def check_bundle(
 
     if hdr["lds_bytes"] > tgt.lds_max or hdr["lds_dyn_max"] > tgt.lds_max:
         raise BundleError(f"LDS {hdr['lds_bytes']} / {hdr['lds_dyn_max']} exceeds {tgt.lds_max} bytes on {tgt.name}")
+    if tgt.name == "gfx1250" and hdr["queue"] == KB_Q_PM4 and (hdr["lds_bytes"] or hdr["lds_dyn_max"]):
+        raise BundleError("gfx1250 PM4 requires zero static LDS and zero dynamic maximum")
     if hdr["lds_dyn_max"] and hdr["lds_dyn_max"] < hdr["lds_bytes"]:
         raise BundleError("lds_dyn_max is smaller than the static LDS size")
     if hdr["lds_dyn_max"] and not caps & CAP_LDS_DYN:

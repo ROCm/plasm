@@ -21,6 +21,14 @@ scale comes from an SGPR returns wrong results without faulting.
 
 ## Build and test
 
+The root `make verify-dsv41-host` target runs this CPU suite in isolation.
+See the [tool and tokenizer requirements](../../../../../docs/VERIFICATION.md#extended-build-matrix).
+When building locally with ROCm 7.2, set `H32_MC` to the path to
+LLVM 23.1.8 or newer llvm-mc for the H32 prefetch expression. The
+ordinary offload build assembles the checked-in segment copy. To
+regenerate it after changing its source, run `make -C offload regen`
+with ROCm installed, inspect the resulting assembly and repeat the checks.
+
 ```
 make blobs NASM=<nasm>          # every blob the server loads (this tree + ../, ../e24a, ../e24b, ../hc)
 make lut MODEL=<checkpoint dir>  # Engram LUT (loader/engram_lut.u32)

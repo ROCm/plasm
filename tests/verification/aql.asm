@@ -13,7 +13,7 @@
 %ifdef PROBE_MGPU
         mov qword [g_sync_deadline],0
 %else
-        mov r13,-20                     ; expire the wait after the first clock check
+        mov qword [ts_buf],-20          ; expire the wait after the first clock check
 %endif
         pause
     %endmacro

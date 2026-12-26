@@ -4,6 +4,9 @@
 """Restore lifetimes against the serving assembly, compiled owner and delayed copies."""
 
 import ctypes as ct
+import functools
+import itertools
+import os
 import re
 import subprocess
 import sys
@@ -38,6 +41,7 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
         "kv_pool_retain": [PTR, U32],
         "sched_cancel_req": [PTR, U32],
         "radix_insert_resume": [PTR, PTR, U32, PTR, PTR, U64],
+        "radix_swa_trim": [PTR, U32, U32],
         "radix_evict_lru": [PTR, U32, U32],
         "radix_evict_lru_ex": [PTR, U32, U32, PTR, U32, PTR],
         "kv_pool_free_count": [PTR],
@@ -486,6 +490,27 @@ class Restore(unittest.TestCase):
 NULL = 2**32 - 1
 
 
+def bounded_walk(test):
+    # Python cannot interrupt a stuck assembly call. Run cyclic graphs
+    # in a child that the parent can terminate even inside the preflight.
+    @functools.wraps(test)
+    def run(self):
+        case = self.id()
+        if os.environ.get("PLASM_WALK_CASE") == case:
+            return test(self)
+        try:
+            subprocess.run(
+                [sys.executable, "-I", "-B", Path(__file__).with_name("run.py"), case],
+                env=dict(os.environ, PLASM_WALK_CASE=case),
+                timeout=30,
+                check=True,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail(f"{case} did not finish within 30 seconds")
+
+    return run
+
+
 class Scheduler(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -930,12 +955,82 @@ append:
             self.assertEqual(self.lib.radix_insert(tree, tokens, 16, *rows), 0)
             self.assertEqual([r.value for r in refs], [2, 2])
 
+    @bounded_walk
+    def test_pin_tree(self):
+        # Isolate parent links and counts. No node in these synthetic tables
+        # belongs to an LRU. The initialized-tree tests exercise both lists.
+        lib = self.lib
+        cases = []
+        accepted = 0
+
+        def check(start, nodes):
+            nonlocal accepted
+            size = len(nodes)
+            tree, arena = BUFFER(128), BUFFER(64 * (size + 1))
+            U64.from_buffer(tree).value = ADDR(arena)
+            U32.from_buffer(tree, 0x30).value = size
+            U64.from_buffer(tree, 0x50).value = 41
+            counts = []
+            query = [fields("pin-tree", start)]
+            # A live node just past the end exposes a missing index check.
+            for i, (parent, live, value) in enumerate((*nodes, (NULL, 1, 11))):
+                U32.from_buffer(arena, 64 * i + 8).value = parent
+                U32.from_buffer(arena, 64 * i + 0x38).value = live | 2
+                pin = U32.from_buffer(arena, 64 * i + 0x14)
+                pin.value = value
+                if i < size:
+                    counts.append(pin)
+                    query.append(fields(parent, live, value))
+            before = tree.raw, arena.raw
+            ok = lib.radix_pin_path(tree, start)
+            self.assertIn(ok, (0, 1))
+            accepted += ok
+            if not ok:
+                self.assertEqual((tree.raw, arena.raw), before)
+            else:
+                self.assertEqual(U64.from_buffer(tree, 0x50).value, 42)
+                for i, pin in enumerate(counts):
+                    stamp = U64.from_buffer(arena, 64 * i + 0x30).value
+                    self.assertEqual(stamp, 42 if pin.value != nodes[i][2] else 0)
+                self.assertEqual(arena.raw[size * 64 :], before[1][size * 64 :])
+            cases.append((" | ".join(query), fields(ok, *(pin.value for pin in counts))))
+
+        # Check an invalid ancestor before trying cycles. A preflight that
+        # stopped at the leaf could otherwise enter an unbounded update pass.
+        check(0, [(1, 1, 1), (NULL, 0, 1)])
+        compare(PLASM, cases)
+        cases.clear()
+        # Every parent map on three slots with either a sentinel or an
+        # out-of-range edge, every live/free/saturated labeling and all starts.
+        states = ((0, 1), (1, NULL - 1), (1, NULL))
+        choices = [(p, live, n) for p in (0, 1, 2, 3, NULL) for live, n in states]
+        for nodes in itertools.product(choices, repeat=3):
+            for i in (0, 1, 2, 3, NULL):
+                check(i, nodes)
+        for size in (0, 1, 2, 4, 256):
+            check(0, [(i + 1 if i + 1 < size else NULL, 1, i) for i in range(size)])
+            check(0, [((i + 1) % size, 1, i) for i in range(size)])
+        self.assertEqual(len(cases), 16885)
+        self.assertEqual(accepted, 775)
+        compare(PLASM, cases)
+
+    @bounded_walk
     def test_pin_counts(self):
         # One serialized reader already owns the path when counts are raised
         # to boundary values. A failed acquisition cannot touch even the leaf.
         lib = self.lib
         cases = []
         tokens = (U32 * 48)(*range(48))
+        # An initialized tree at capacity needs the entire preflight
+        # budget, including the root token block.
+        full, backing = BUFFER(128), BUFFER(3 * 132 + 8 * 16)
+        self.assertEqual(lib.radix_init(full, 3, 8, backing, None, None), 0)
+        self.assertEqual(lib.radix_insert(full, tokens, 48, None, None), 2)
+        chain = [U32.from_buffer(backing, i * 64 + 0x14) for i in (2, 1, 0)]
+        self.assertEqual(lib.radix_pin_path(full, 2), 1)
+        self.assertEqual(tuple(pin.value for pin in chain), (1, 1, 1))
+        lib.radix_unpin_path(full, 2)
+        self.assertEqual(tuple(pin.value for pin in chain), (0, 0, 0))
         for counts in ((0, 0, 0), (1, 2, 3), (NULL - 1,) * 3, (1, 1, NULL), (1, NULL, NULL), (NULL,) * 3):
             tree, memory = BUFFER(128), BUFFER(4 * 132 + 8 * 16)
             self.assertEqual(lib.radix_init(tree, 4, 8, memory, None, None), 0)
@@ -1050,6 +1145,23 @@ append:
         self.assertEqual([U32.from_buffer(t, 0x48).value for t in tiers], [1, 1])
         lib.kv_offload_plan_release(request, plan)
         self.assertEqual(refs[:2], [2, 65535])
+
+        # Trim the first resident window page. A one-page rewind now
+        # chooses an approximate two-page plan. Failure to acquire its
+        # second page must return a cold plan with the approximation cleared.
+        refs[1] = 2
+        self.assertEqual(lib.radix_swa_trim(tree, 1, 1), 1)
+        request[8] = 1
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 2)
+        self.assertEqual((plan[3], plan[4], plan[6], plan[9]), (2, 1, 32, 2))
+        lib.kv_offload_plan_release(request, plan)
+        self.assertEqual(refs[:2], [1, 2])
+        refs[1] = 65535
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 0)
+        self.assertEqual(plan[:], [2, 0, 0, 0, 0, NULL, 0, 49, 0, 0])
+        lib.kv_offload_plan_release(request, plan)
+        self.assertEqual(refs[:2], [1, 65535])
+        self.assertEqual((root.value, leaf.value, host_pin.value), (0, 0, 0))
 
     def test_retain_rollback(self):
         for tier in (0, 1, 2):

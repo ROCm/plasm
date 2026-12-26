@@ -224,6 +224,10 @@ _start:
     mov r8d,PROBE_RECLAIM_LDS
     mov r9d,2
     call kfd_enqueue
+    ; With 832 unread words this enqueue must first issue a reclaim
+    ; fence, including on the path that eventually times out.
+    cmp qword [fence_seq],1
+    jne .no_reclaim
 %ifdef PROBE_TIMEOUT
     cmp rax,-1
     jne .bad
@@ -294,8 +298,14 @@ _start:
     xor edi,edi
     mov eax,60
     syscall
+.no_reclaim:
+    mov edi,2
+    jmp .exit
 .bad:
-    ud2
+    mov edi,1
+.exit:
+    mov eax,60
+    syscall
 %endif
 
 %ifdef PROBE_START

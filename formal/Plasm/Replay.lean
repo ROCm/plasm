@@ -304,12 +304,35 @@ private def query : Args → Parse String
   | ["aql-grant", capacity, margin, written, read, words] => do
     return verdict (Ring.aqlGrant (← number capacity) (← number margin) (← number written)
       (← number read) (← number words))
+  | ["wait-open", first, second, s, ns, t, nt] => do
+    let (start, frac, now, subsec) := (← number s, ← number ns, ← number t, ← number nt)
+    if [start, frac, now, subsec].any (fun v => v ≥ 2^64) then throw "invalid clock field"
+    return verdict (Ring.waitOpen (← bit first) (← bit second) start frac now subsec)
   | ["aql-room", capacity, headroom, written, read] => do
     let s : Ring.State := {written := ← number written, read := ← number read}
     return verdict (Ring.place (.aql (← number headroom)) (← number capacity) s 1 false).isSome
   | _ => throw "unknown query or wrong arity"
 
+private def pinNode : Args → Parse (Nat × Bool × Nat)
+  | [parent, live, pins] => do
+    let p ← number parent
+    let n ← number pins
+    if p ≥ 2^32 || n ≥ 2^32 then throw "invalid node field"
+    return (p, ← bit live, n)
+  | _ => throw "bad pin node"
+
+private def pinTree (leaf : String) (es : List Args) : Parse String := do
+  let i ← number leaf
+  if i ≥ 2^32 || es.length > 256 then throw "invalid pin tree"
+  let nodes ← es.mapM pinNode
+  let get := fun j => nodes[j]?.getD (0, false, 0)
+  let t : Pages.PinTree :=
+    ⟨nodes.length, fun j => (get j).2.1, fun j => (get j).1, fun j => (get j).2.2⟩
+  let (counts, ok) := Pages.pinTree t i
+  return fields (flag ok :: (List.range t.size).map counts)
+
 def replay : Replay
+  | ["pin-tree", leaf], es => pinTree leaf es
   | ["prefix", window], ["query" :: q, "cached" :: k, "resident" :: ps] => do
     return verdict (Batch.hit (← q.mapM number) (← k.mapM number) (← ps.mapM number) (← number window))
   | ["pages", cap], es => pages cap es

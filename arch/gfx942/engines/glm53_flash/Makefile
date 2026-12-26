@@ -54,7 +54,7 @@ $(BUILD)/glm53_flash_gfx942_kfd: $(BUILD)/glm53_main_942.o $(BUILD)/safetensors_
 	ld -static -nostdlib -z noexecstack -o $@ $^
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
-verify-isa: $(ALL_BINS) $(BUILD)/glm53_main_942.o
+verify-isa: $(ALL_BINS) $(BUILD)/glm53_main_942.o $(BUILD)/kfd.o
 	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/glm53_main_942.o
 	@OBJDUMP=$${LLVM_OBJDUMP:-$$(command -v llvm-objdump || echo /opt/rocm/llvm/bin/llvm-objdump)}; \
 	PASS=0; TOTAL=0; \

@@ -84,7 +84,7 @@ fields and the registers, `llc` for the LDS limit and unit):
 | Target | Wave | Queue kinds | VGPR granule | SGPRs in RSRC1 | RSRC3 | Host flush | `s_endpgm` |
 |---|---|---|---|---|---|---|---|
 | `gfx1201` (R9700) | 32 | PM4 | 8 | not encoded (106) | instruction prefetch, mask `0xFF0` | HDP | `0xBFB00000` |
-| `gfx1250` | 32 | PM4, AQL | 16 | not encoded (106) | instruction prefetch, mask `0xFF0` | HDP | `0xBFB00000` |
+| `gfx1250` | 32 | PM4 (zero LDS only), AQL | 16 | not encoded (106) | instruction prefetch, mask `0xFF0` | HDP | `0xBFB00000` |
 | `gfx1151` | 32 | PM4 | 8 | not encoded (106) | instruction prefetch, mask `0x3F0` | none (unified memory) | `0xBFB00000` |
 | `gfx1100` | 32 | PM4 | 8 | not encoded (106) | instruction prefetch, mask `0x3F0` | HDP | `0xBFB00000` |
 | `gfx1030` | 32 | PM4 | 8 | not encoded (106) | must be zero | HDP | `0xBF810000` |
@@ -99,10 +99,15 @@ except `gfx1250` (320 KiB, 2048-byte units) and `gfx950` (160 KiB, 1280-byte uni
 The internal table represents the encoding granule in multiples of 256 bytes.
 The [verification guide](VERIFICATION.md) records the pinned LLVM reference,
 the older compiler discrepancy and the pending gfx1250 device check.
-Until that check passes, the loader rejects a gfx1250 PM4 image if
-either the static LDS size or the dynamic maximum is nonzero. This
-applies to golden and candidate images, including those with a valid
-offline receipt. The gfx1250 AQL queue continues to take byte counts.
+The gfx1250 direct PM4 contract permits **zero LDS only**. Packing,
+checking and receipt issuance require zero static size and zero dynamic
+maximum for both golden and candidate images. The loader enforces the
+same bounds independently, even with a matching receipt. The direct
+writer refuses a nonzero request before reserving space. No capability
+flag can enable nonzero LDS on this queue. The table's 320 KiB limit
+applies to gfx1250 AQL, which carries byte counts. The nominal PM4
+granule is retained for arithmetic comparisons only. Rebuild bundles
+and receipts for every target when updating the rule set.
 
 **Queue kind is a fact of the backend, not of the instruction set.** The row lists the kinds a
 backend of the target may use (the ones a Plasm runtime drives it with today; `gfx1250` has a

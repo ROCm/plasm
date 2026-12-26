@@ -13,7 +13,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from replay import LLVM, ROOT
+from replay import LLVM, ROOT, assemble
+
+sys.path.insert(0, str(ROOT / "toolchain/verify"))
+import matrix
 
 # (architecture, engine, Makefile, target, list variables, prebuilt host program)
 RECIPES = (
@@ -21,6 +24,7 @@ RECIPES = (
     ("gfx1201", "qwen4-dflash2", "Makefile", "verify", "KERNELS", "bench_dflash2"),
     ("gfx1201", "qwen4-dflash2", "Makefile_e2e", "verify", "Q4_KERNELS DF_KERNELS", "qwen4_dflash2_kfd"),
     ("gfx1201", "qwen4-exl3", "Makefile_exl3", "verify", "EXTRA_KERNELS EXL3_KERNELS", "qwen4_exl3_kfd"),
+    ("gfx1250", "ergo/serve", "Makefile", "verify", "KERNEL_BINS REQUIRED_BINS", "ergo_serve_kfd"),
     ("gfx1250", "ergo/serve/dspark", "Makefile", "verify", "DSPARK_BINS", ""),
     ("gfx1250", "kimi_k3", "Makefile", "verify", "KERNELS", "kimi_k3_kfd"),
     ("gfx1250", "muse_spark", "Makefile", "verify", "KERNELS", "muse_spark_kfd"),
@@ -75,8 +79,13 @@ if [ -n "$PROGRAM" ]; then set -- "$@" -o "build/$PROGRAM"; fi
 for obj in $FRAMES; do set -- "$@" -o "build/$obj"; done
 for var in $VARIABLES; do
     value=probe
-    if [ "$var" = DSPARK_BINS ]; then value=build/probe.bin; fi
-    if [ "$MODE" = empty ]; then value=; fi
+    case "$var" in DSPARK_BINS|KERNEL_BINS|REQUIRED_BINS) value=build/probe.bin;; esac
+    if [ "$var" = REQUIRED_BINS ]; then
+        if [ "$MODE" = empty-required ]; then value=; fi
+        if [ "$MODE" = missing-required ]; then value=build/missing.bin; fi
+    elif [ "$MODE" = empty ]; then
+        value=
+    fi
     if [ "$MODE" = first ]; then value="first probe"; set -- "$@" -o build/first.bin; fi
     set -- "$@" "$var=$value"
 done
@@ -93,7 +102,7 @@ if mode == "first" and image == expected.with_name("first.bin") and tool == "rdn
     print("first kernel failed")
     sys.exit(3)
 assert image == expected
-print("inspecting probe.bin with", tool, flush=True)
+print("inspecting probe.bin with", tool, file=sys.stderr, flush=True)
 if (mode == "deceptive" and tool != "reasm_check.py") or (mode == "reassembly" and tool == "reasm_check.py"):
     print("injected PASS")
     sys.exit(3)
@@ -128,6 +137,136 @@ class Build(unittest.TestCase):
         subprocess.run(["as", "-o", self.folder / "host.o"], input=b".global _start\n_start: ret\n", check=True)
         subprocess.run(["ld", "-z", "noexecstack", self.folder / "host.o", "-o", self.exe], check=True)
 
+    def test_frame_companions(self):
+        # Ask Make what the standalone checks would build when the entry
+        # objects exist but the object containing the abort routine is absent.
+        for chip in ("1201", "950", "942", "90a"):
+            qwen = chip == "1201"
+            port = self.folder / "arch" / f"gfx{chip}"
+            folder = port / "engines" / ("qwen4" if qwen else "glm53_flash")
+            (folder / "build").mkdir(parents=True)
+            (port / "runtime").mkdir()
+            for name in ("kfd.asm", "kfd_consts.inc"):
+                (port / "runtime" / name).touch()
+            shutil.copy(ROOT / folder.relative_to(self.folder) / "Makefile", folder)
+            entries = ("main", "main_serve", "main_cb") if qwen else (f"glm53_main_{chip}",)
+            args = [arg for entry in entries for arg in ("-o", f"build/{entry}.o")]
+            if qwen:
+                args.append(f"Q4CTX={ROOT / 'arch/gfx1151/engines/qwen4ctx'}")
+            goal = "verify-frames" if qwen else "verify-isa"
+            with self.subTest(chip=chip):
+                plan = subprocess.check_output(["make", "-n", *args, goal, "ALL_BINS="], cwd=folder, text=True)
+                self.assertIn("-o build/kfd.o", plan)
+                compile_at = plan.index("-o build/kfd.o")
+                self.assertLess(compile_at, plan.index("x86_stack.py"))
+
+    def test_suite_results(self):
+        singles = "PLAN_OK COMPRESSION_OK KV_XFER_OK ENGINE_L0_DRY_OK CONF_SCHED_OK FIT_STS_OK SERVE_OK "
+        lines = (singles + "OFFLOAD_OK GEMM_EPI_CPU_OK WMMA_SCALE_VGPR_OK TOP_EXCHANGE_BIG_OK BIG_BUILD_OK").split()
+        lines += ["DRAFT_KARGS_OK", "E3_INDEX_OK", "RESUME_OK", "TEXT_DISTINCT_OK", "TEXT_WINDOW_OK"]
+        lines += ["INDEX_TILES_OK", "KVMEM_OK"] * 2
+        lines += ["INDEX_PLAN_OK"] * 2 + ["KARGS_OK"] * 6 + ["ENGINE_OK"] * 3 + ["ENGINE_TEXT_OK"] * 3 + ["HTTP_OK"] * 4
+        matrix.check_suite(lines + ["", "unrelated PASS"])
+        for i, marker in enumerate(lines):
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "missing DSV4.1"):
+                matrix.check_suite(lines[:i] + [marker + "_OLD"] + lines[i + 1 :])
+
+    def test_matrix_environment(self):
+        source = dict.fromkeys(("B", "PORT", "WORK", "KBIN", "NOLINK", "MAKEFLAGS", "PF", "BUILD"), "/outside")
+        source["CC"] = "gcc-14"
+        self.assertEqual(matrix.build_environment(source), {"CC": "gcc-14"})
+
+    def test_translation_results(self):
+        lists = self.folder / "translate/lists"
+        lists.mkdir(parents=True)
+        isa = self.folder / "build/isa"
+        (isa / "bin").mkdir(parents=True)
+        for name in ("mtp3", "other"):
+            (lists / f"qwen4_{name}.txt").write_text(f"# list\nqwen4\tqwen4/kernels/k_{name}.asm\n")
+            (isa / f"bin/k_{name}.bin").write_bytes(bytes(256) + b"code")
+        status = isa / "status.tsv"
+        ok = "qwen4\tk_mtp3\tOK\t-\tcensus-bytes-equal\nqwen4\tk_other\tOK\t-\tcensus-bytes-equal\n"
+        for damaged in (
+            ok.splitlines()[0],
+            ok.replace("OK", "FAIL"),
+            ok.replace("k_mtp3", "k_other"),
+            ok.replace("equal", "DIFFER"),
+        ):
+            status.write_text(damaged)
+            with self.assertRaisesRegex(ValueError, "translation"):
+                matrix.check_translations(self.folder, count=2)
+        status.write_text(ok)
+        matrix.check_translations(self.folder, count=2)
+        (isa / "bin/k_other.bin").write_bytes(bytes(512))
+        with self.assertRaisesRegex(ValueError, "empty code"):
+            matrix.check_translations(self.folder, count=2)
+
+    def test_census_conditionals(self):
+        src = self.folder / "conditions.asm"
+        src.write_text(
+            """bits 64
+%define ENABLED 0
+%ifdef ENABLED
+%ifndef OTHER
+db 1
+%else
+db 9
+%endif
+%endif
+%assign INDEX 0
+%rep 4
+%if INDEX == 0
+db 2
+%elif INDEX == 1
+db 3
+%elif INDEX == 2
+db 4
+%else
+db 5
+%endif
+%assign INDEX INDEX + 1
+%endrep
+%ifdef INDEX
+db 6
+%endif
+"""
+        )
+        reference = assemble(self.folder, src, flat=True)
+        self.assertEqual(reference.read_bytes(), bytes(range(1, 7)))
+        lite = ROOT / "arch/gfx1151/translate/nasm_lite.py"
+        output = self.folder / "census.bin"
+        subprocess.run([sys.executable, "-I", lite, src, self.folder, "--bin", output], check=True, timeout=10)
+        self.assertEqual(output.read_bytes(), reference.read_bytes())
+
+    def test_translation_inputs(self):
+        qwen = self.folder / "build/engine/qwen4"
+        muse = self.folder / "build/engine_mg/muse_glimmer/build"
+        src = self.folder / "engines"
+        isa = self.folder / "build/isa_mg/bin"
+        for directory in (qwen / "build", muse, isa, src / "qwen4", src / "muse_glimmer"):
+            directory.mkdir(parents=True)
+        for ext in ("asm", "inc"):
+            for root in (qwen, src / "qwen4"):
+                (root / f"prefill_qwen4.{ext}").write_text(ext)
+        (qwen / "build/prefill_qwen4.o").write_bytes(b"object")
+        for i in range(5):
+            (src / f"muse_glimmer/k_{i}.s").touch()
+            (muse / f"k_{i}.bin").write_bytes(bytes(256) + b"code")
+        for root in (muse, isa):
+            (root / "translated.bin").write_bytes(b"expected")
+        matrix.check_overlays(self.folder)
+        for path, message in (
+            (qwen / "prefill_qwen4.inc", "wrong prefill source"),
+            (qwen / "build/prefill_qwen4.o", "empty prefill object"),
+            (muse / "translated.bin", "wrong Muse input"),
+            (muse / "k_0.bin", "empty native kernel"),
+        ):
+            original = path.read_bytes()
+            path.write_bytes(b"")
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, message):
+                matrix.check_overlays(self.folder)
+            path.write_bytes(original)
+
     def test_verifier_status(self):
         exercised = set()
         for gpu, engine, recipe, goal, variables, program in RECIPES:
@@ -142,9 +281,12 @@ class Build(unittest.TestCase):
             unrelated.remove(f"verify-{gpu}")
             skip = [f"--old-file={item}" for item in (*unrelated, "verify-serving", "verify-baremetal")]
             modes = ["good", "malformed", "deceptive", "empty"]
+            if engine == "ergo/serve":
+                modes.extend(["empty-required", "missing-required"])
             if gpu == "gfx1201" and engine == "dense":
                 modes.extend(["readelf", "execstack"])
             frames = {
+                "ergo_serve_kfd": ["ergo_serve_main.o"],
                 "kimi_k3_kfd": ["kimi_k3_main.o"],
                 "muse_spark_kfd": ["muse_main.o"],
                 "test_dflash2_bench": ["test_dflash2_bench.o"],
@@ -218,6 +360,10 @@ class Build(unittest.TestCase):
                     log = result.stdout
                     if mode == "empty":
                         self.assertIn("empty kernel list", log, log)
+                    elif mode == "empty-required":
+                        self.assertIn("empty required kernel list", log, log)
+                    elif mode == "missing-required":
+                        self.assertIn("MISSING KERNEL (engine init will fail): build/missing.bin", log, log)
                     elif mode == "first":
                         self.assertIn("first kernel failed", log, log)
                         self.assertNotIn("inspecting probe.bin", log, log)

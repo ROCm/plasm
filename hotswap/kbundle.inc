@@ -143,7 +143,7 @@
 ; hold the rules, toolchain/verify/kbundle.py and amdgpu.py (`kbundle.py ruleset` prints it;
 ; hotswap/tests/test_hotswap_core.py compares). The value a host passes to hs_init to accept only
 ; receipts issued by exactly those rules: it changes whenever either file does.
-%define KB_RULESET_HASH     0x35DD37A3049D6A6E
+%define KB_RULESET_HASH     0x5E8AC530678D798A
 
 ; --- header flags ----------------------------------------------------------------
 %define KB_F_GOLDEN         0x00000001      ; reviewed baseline image of its slot

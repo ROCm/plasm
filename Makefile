@@ -17,13 +17,24 @@
 #
 # Needs NASM >= 3.0 (baremetal), GNU binutils, gcc >= 14 (baremetal: -march=znver5), python3 with
 # numpy, and ROCm LLVM (llvm-mc, llvm-objdump, ld.lld) in $(LLVM) for gfx950, gfx1100, gfx1151 and
-# gfx1250.
+# gfx1250. The gfx1250 verifier also needs a decoder newer than ROCm 7.2.
+# Pass OBJDUMP=/path/to/llvm-objdump from LLVM 23.1.8 or 24.
 
+.DEFAULT_GOAL := all
 LLVM ?= /opt/rocm/llvm/bin
 export LLVM
 # some gfx950 builds call llvm-mc / llvm-objdump by name
 export PATH := $(PATH):$(LLVM)
 OBJDUMP := $(LLVM)/llvm-objdump
+
+# Extended verification also needs LLVM_NEXT and DSV41_MODEL. Each group
+# builds a fresh copy of tracked files. The ordinary assembly build is independent.
+.PHONY: verify-matrix verify-dsv41-host
+verify-matrix:
+	python3 -I -B toolchain/verify/matrix.py
+
+verify-dsv41-host:
+	python3 -I -B toolchain/verify/matrix.py --group dsv41
 
 G1201 := arch/gfx1201
 G1030 := arch/gfx1030
@@ -140,6 +151,7 @@ verify-gfx1250: verify-serving
 	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/muse_spark/serving all ARCH=$(G1250_ARCH)
 	$(MAKE) -C $(G1250)/engines/ergo all ARCH=$(G1250_ARCH)
+	$(MAKE) -C $(G1250)/engines/ergo/serve verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/ergo/serve/dspark verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(if $(filter gfx1250,$(G1250_ARCH)),$(MAKE) -C $(G1250)/engines/ergo/tep4 all verify OBJDUMP=$(OBJDUMP))
 	$(MAKE) -C $(G1250)/engines/glm53_744b all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
@@ -255,10 +267,10 @@ gfx1100:
 
 clean:
 	rm -rf formal/.lake
-	for d in tests/smoke engines/dense engines/qwen4 bench tests/ktest tests/ktest/selftest \
+	set -e; for d in tests/smoke engines/dense engines/qwen4 bench tests/ktest tests/ktest/selftest \
 	         engines/glm53_744b engines/glm53_flash engines/kimi_k3 engines/minimax_m31; do \
 	  $(MAKE) -C $(G950)/$$d clean; $(MAKE) -C $(G942)/$$d clean; $(MAKE) -C $(G90A)/$$d clean; done
-	for d in glm53_744b glm53_flash kimi_k3 minimax_m31; do $(MAKE) -C $(G1250)/engines/$$d clean; done
+	set -e; for d in glm53_744b glm53_flash kimi_k3 minimax_m31; do $(MAKE) -C $(G1250)/engines/$$d clean; done
 	$(MAKE) -C $(G1201)/tests/smoke clean
 	$(MAKE) -C $(G1201)/engines/dense clean
 	$(MAKE) -C $(G1201)/engines/llama3 clean
@@ -281,6 +293,8 @@ clean:
 	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 clean
 	$(MAKE) -C $(G1250)/engines/muse_spark/serving clean
 	$(MAKE) -C $(G1250)/engines/ergo clean
+	$(MAKE) -C $(G1250)/engines/ergo/serve clean
+	$(MAKE) -C $(G1250)/engines/ergo/serve/dspark clean
 	$(MAKE) -C serving clean
 	$(MAKE) -C baremetal clean
 	rm -rf $(G1151)/engines/qwen4ctx/build $(G1151)/engines/qwen4ctx/build-f16 $(G1151)/engines/qwen4ctx/build-prefill \

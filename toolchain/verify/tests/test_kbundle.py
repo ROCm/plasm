@@ -301,16 +301,17 @@ def main():
         assert by_rule >= len(set(universe) & set(refused)) - 2, f"{tgt.name}: only {by_rule} refused by the rule"
 
         # --- 2. pack + check round trip, for every queue kind the target is qualified for -----------------------
-        desc, code = assemble(tgt, kernel_source(tgt, lds=1024))
-        d_rsrc2 = kbundle.parse_descriptor(desc + bytes(196))["rsrc2"]
         assert tgt.queue_kinds(), tgt.name
         for queue in tgt.queue_kinds():
+            fixed = 0 if tgt.name == "gfx1250" and queue == KB_Q_PM4 else 1024
+            desc, code = assemble(tgt, kernel_source(tgt, lds=fixed))
+            d_rsrc2 = kbundle.parse_descriptor(desc + bytes(196))["rsrc2"]
             hdr = kbundle.parse_header(pack(tgt, desc, code, queue=queue))
             # a PM4 host programs RSRC2 with the static LDS folded in, as the table specifies; an AQL queue reads the
             # descriptor, where the field is zero
-            want_rsrc2 = d_rsrc2 | ((encoding(tgt, 1024) << 15) if queue == KB_Q_PM4 else 0)
+            want_rsrc2 = d_rsrc2 | ((encoding(tgt, fixed) << 15) if queue == KB_Q_PM4 else 0)
             assert not d_rsrc2 & (0x1FF << 15)
-            assert hdr["rsrc2"] == want_rsrc2 and hdr["lds_bytes"] == 1024, f"{tgt.name}: rsrc2 0x{hdr['rsrc2']:x}"
+            assert hdr["rsrc2"] == want_rsrc2 and hdr["lds_bytes"] == fixed, f"{tgt.name}: rsrc2 0x{hdr['rsrc2']:x}"
             assert hdr["queue"] == queue and hdr["user_sgprs"] == 2 and hdr["sgprs"] == 2
             for golden in (True, False):
                 b = pack(tgt, desc, code, golden=golden, generation=0 if golden else 3, slot=5, name=f"t_{tgt.name}",
@@ -412,13 +413,34 @@ def main():
     checks += rejects("gfx1250 packed without a queue kind", "name the queue kind",
                       lambda: kbundle.pack_bundle(q, desc, code, OBJDUMP, golden=True, generation=0, slot=1, contract=1,
                                                   wg_size=128))  # fmt: skip
-    b_pm4, b_aql = pack(q, desc, code, queue=KB_Q_PM4), pack(q, desc, code, queue=KB_Q_AQL)
-    assert b_pm4 != b_aql and kbundle.parse_header(b_pm4)["rsrc2"] != kbundle.parse_header(b_aql)["rsrc2"]
+    zero = assemble(q, kernel_source(q))
+    b_pm4 = pack(q, *zero, queue=KB_Q_PM4)
+    b_aql = pack(q, desc, code, queue=KB_Q_AQL)
+    assert kbundle.issue_receipt(b_pm4, OBJDUMP, "gfx1250", queue=KB_Q_PM4)
+    denial = "gfx1250 PM4 requires zero static LDS and zero dynamic maximum"
+    for fixed, dynamic in ((0, 1), (1, 0), (1024, 0), (1024, 2048), (327680, 0), (0, 327680)):
+        d, c = assemble(q, kernel_source(q, lds=fixed))
+        for golden in (False, True):
+            opts = {"golden": golden, "generation": 0 if golden else 1, "lds_dyn_max": dynamic}
+            checks += rejects("nonzero gfx1250 PM4 bounds", denial,
+                              lambda d=d, c=c, opts=opts: pack(q, d, c, queue=KB_Q_PM4, **opts))  # fmt: skip
+            aql = pack(q, d, c, queue=KB_Q_AQL, **opts)
+            assert kbundle.issue_receipt(aql, OBJDUMP, "gfx1250", queue=KB_Q_AQL)
+            nominal = kbundle.parse_header(aql)["rsrc2"] | (encoding(q, fixed) << 15)
+            pm4 = resealed(aql, (hdr_off("queue"), "<B", KB_Q_PM4), (hdr_off("rsrc2"), "<I", nominal))
+            checks += rejects("PM4 nominal header", denial,
+                              lambda b=pm4: kbundle.check_bundle(b, OBJDUMP, decode=False))  # fmt: skip
+            checks += rejects("PM4 receipt", denial, lambda b=pm4: kbundle.issue_receipt(b, OBJDUMP))
+    # A correctly folded nonzero PM4 header is forbidden even before it is relabelled.
+    folded = kbundle.parse_header(b_aql)["rsrc2"] | (encoding(q, 1024) << 15)
+    nominal_pm4 = resealed(b_aql, (hdr_off("queue"), "<B", KB_Q_PM4), (hdr_off("rsrc2"), "<I", folded))
+    checks += rejects("nonzero PM4 header", denial, lambda: kbundle.check_bundle(nominal_pm4, OBJDUMP))
     for mine, theirs, bundle in ((KB_Q_PM4, KB_Q_AQL, b_pm4), (KB_Q_AQL, KB_Q_PM4, b_aql)):
         assert kbundle.check_bundle(bundle, OBJDUMP, "gfx1250", queue=mine)["queue"] == mine
         checks += rejects("image sealed for the other queue kind", "expected",
                           lambda b=bundle, t=theirs: kbundle.check_bundle(b, OBJDUMP, "gfx1250", queue=t))  # fmt: skip
-        relabelled = resealed(bundle, (hdr_off("queue"), "<B", theirs))  # only the label changed, not RSRC2
+        wrong = nominal_pm4 if mine == KB_Q_PM4 else b_aql
+        relabelled = resealed(wrong, (hdr_off("queue"), "<B", theirs))  # only the label changed, not RSRC2
         checks += rejects("queue byte changed without RSRC2", "is not what a",
                           lambda b=relabelled: kbundle.check_bundle(b, OBJDUMP, "gfx1250"))  # fmt: skip
     # an AQL backend consumes RSRC3 from the descriptor; a PM4 one needs the capability or the legacy value
@@ -586,8 +608,7 @@ def main():
             assert kbundle.fold_lds(tgt, KB_Q_PM4, 0, tgt.lds_max) >> 15 == tgt.lds_max // tgt.lds_unit
             checks += rejects(f"{tgt.name}: {over} bytes of LDS", "more than RSRC2.LDS_SIZE holds",
                               lambda t=tgt, o=over: kbundle.fold_lds(t, KB_Q_PM4, 0, o))  # fmt: skip
-    big = pack(q, *assemble(q, kernel_source(q, lds=327680)), queue=KB_Q_PM4)
-    assert kbundle.parse_header(big)["rsrc2"] >> 15 & 0x1FF == 160 == encoding(q, 327680), "gfx1250: 320 KiB of LDS"
+    assert kbundle.fold_lds(q, KB_Q_PM4, 0, 327680) >> 15 == 160 == encoding(q, 327680)
     # scalar registers: against the declared count, and that against what the target has
     checks += gate("SGPR above the declared count", "uses s20, the bundle declares 8 SGPRs", "s_mov_b32 s20, s2",
                    declare_sgprs=8)  # fmt: skip
@@ -997,7 +1018,19 @@ def main():
     r = subprocess.run([*tool, "pack", "--target", "gfx1250", "--elf", str(TMP / "k.o"), "--symbol", "k", "--golden",
                         "--wg-size", "64", "-o", str(TMP / "q.kbn")], capture_output=True, text=True, check=False)  # fmt: skip
     assert r.returncode == 1 and "name the queue kind" in r.stderr, r.stderr
+    forbidden = TMP / "nonzero.kbn"
+    receipt = TMP / "nonzero.rcpt"
+    r = subprocess.run([*tool, "pack", "--target", "gfx1250", "--elf", str(TMP / "k.o"), "--symbol", "k",
+                        "--golden", "--wg-size", "64", "--queue", "pm4", "-o", str(forbidden), "--receipt",
+                        str(receipt)], capture_output=True, text=True, check=False)  # fmt: skip
+    assert r.returncode == 1 and denial in r.stderr and not forbidden.exists() and not receipt.exists()
+    forbidden.write_bytes(nominal_pm4)
+    r = subprocess.run(
+        [*tool, "receipt", str(forbidden), "-o", str(receipt)], capture_output=True, text=True, check=False
+    )
+    assert r.returncode == 1 and denial in r.stderr and not receipt.exists()
     for kind in ("pm4", "aql"):
+        assemble(q, kernel_source(q, lds=0 if kind == "pm4" else 1024))
         subprocess.run([*tool, "pack", "--target", "gfx1250", "--elf", str(TMP / "k.o"), "--symbol", "k", "--golden",
                         "--wg-size", "64", "--queue", kind, "-o", str(TMP / f"q_{kind}.kbn")], check=True,
                        capture_output=True)  # fmt: skip

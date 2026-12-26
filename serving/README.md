@@ -2,6 +2,25 @@
 
 Zero-libc x86-64 NASM serving primitives and an optional C11 OpenAI HTTP/1.1 + SSE server library shared across all Plasm targets (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and future backends).
 
+## Migration for pin callers
+
+Rebuild external callers of [host_tier_pin](kv_host_tier.asm) and
+[radix_pin_path](radix_tree.asm) with a 32-bit unsigned return value.
+Existing binaries that ignore this result can release another reader's
+pin after their own acquisition failed. The symbol names have not changed.
+
+* Check EAX after every call. A result of 1 grants one pin on the
+  requested host page or on each node of the requested path. Unpin
+  once after all users of that pin have finished.
+* A result of 0 grants nothing. Do not use or unpin the requested
+  page or path. Unwind earlier successful acquisitions before retrying
+  or falling back to a cold prefill.
+* Serialize acquisition and release with cache mutation. For a host
+  lookup that returns a shorter run, only the returned prefix is pinned.
+
+The [verification guide](../docs/VERIFICATION.md) describes the lifetime
+assumptions and refusal tests.
+
 ## Components
 
 | File | Role | Dependencies |

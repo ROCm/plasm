@@ -10,7 +10,7 @@ the remaining device and recovery requirements.
 
 ## Source and build checks
 
-The source tree before adding this record was `c19611ca262a5d330f67f0e240fc117ded1218c5`.
+The source tree before refreshing this record was `e81f5bd7647fda7418024fa8be964d3b1bbc12c4`.
 The following command includes the mode, object type, object ID and path
 for every tracked file except this record itself. Use a clean checkout of
 the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
@@ -19,41 +19,66 @@ makes this a historical record.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# cad7811bd9ec637a58ae5db4c262e2336e6b8575dfe09d346416e0deabbd9053  -
+# da415a77278b231af140eb5f076809ff7e80d70e192e9d8966247c780e3f6aab  -
 ```
 
-On separate clean exports, `make check-formal` checked 2,507 declarations,
-142 public signatures, 650 dependencies of the statements, 128 comparison
-tests and six audit tests. `make test-cpu` passed the available cases,
-including 37 Linux and 19 firmware device-model scenarios. Optional Python
-dependencies limited the client and tokenizer comparisons in that run.
-A separate offline serving run with Transformers 4.57.6, tokenizers 0.22.2
-and Python SDK 2.54.0 passed the 169 tool-call tests and 79 sanitizer
-cases without a reported skip. It used local fixtures and no model weights.
-On a preceding draft the real tokenizer took 1,132.1 ms for 4,000
-messages, above the one-second limit. A fresh isolated repeat on that
-draft took 724.4 ms with the same limit. The cause is unknown.
-The standard `make verify` matrix passed for eight architectures, serving and EFI.
-It ran 108 process-entry frame checks on 88 distinct object paths,
-including checks on the source slots of reachable pops.
-Two paths are reused in 11 gfx1151 placeholder link configurations. The
-checks follow reachable calls inside each entry object. They do not
-establish stack discipline in every linked routine.
-The EFI tests and matrix followed 5,417 call sites across seven images
-from the private stack switch and the replacement callback entries.
-These include 24 calls to the compiled CPU drafter. The checks stop at
-that boundary. The image tests used separate builds for symbol maps
-and compared all bytes. Forty-four deliberately altered images failed the
-corresponding frame, callback or saved CPU count checks. None of these checks
-establishes physical boot or accelerator behavior.
-`make verify-gfx1250-strict` passed separately. These are local results.
-They cannot attest to a hosted pull-request check or branch protection.
+The local checks for this revision use Lean 4.35.0, NASM 3.01, GNU ld
+2.42 and AMD LLVM 22. For the matrix the additional tools are GCC 14
+and LLVM 24. The [workflow](../.github/workflows/formal.yml) has
+separate dependencies. Its proposed DSV4.1 jobs use the LLVM 23.1.8
+assembler for H32. A local run cannot certify a hosted result.
 
-The builds used Lean 4.35.0, NASM 3.01, GNU ld 2.42 and AMD LLVM 22.
-The assembly matrix used GCC 14 and the LLVM 24 decoder, with the full
-LLVM 24 tools for the separate strict build. The [workflow](../.github/workflows/formal.yml)
-uses its own pinned tools. Compiler agreement and compiler correctness
-are separate from these results.
+The formal inventory has 148 public signatures and 668 statement
+dependencies. Relative to the parent this adds six statements and
+18 dependencies without changing any existing pins. The [guide](VERIFICATION.md)
+describes the kernel and compiler checks, comparison tests and limits.
+On the source snapshot above,
+`make check-formal` checked 2,587 declarations, 140 comparisons and
+six audit tests. Two synthetic ABI fixtures exercise five previously
+unguarded checker branches. Removing each branch separately caused
+its test to fail.
+
+In a clean local trial the [matrix driver](../toolchain/verify/matrix.py)
+recorded 4,030 standard outputs, 566 strict outputs, 1,745 translation
+and configuration outputs and 181 DSV4.1 outputs. These are file counts
+within each group. They can include the same kernel on multiple paths.
+The standard build ran 109 process entry checks across 89 object paths.
+Some paths are reused for distinct configurations. These checks do not
+establish stack discipline in every linked routine. The linked Muse
+serving example in the guide is one known exception.
+
+A separate local Ubuntu 24.04 rehearsal on an earlier draft passed
+the available CPU cases with optional skips and the DSV4.1 host suite.
+The initial setup needed the linker's XML library, HIP headers and
+the system C++ alternative. I checked 470 selected files against the
+pinned ROCm layer. The rehearsal used cached, digest-checked inputs.
+
+The [EFI checks](../toolchain/verify/efi_stack.py) use symbol maps
+from separate assemblies with byte comparisons. Two replacement images
+have changed since the parent. In the three builds with Qwen4 tap
+copies, moving a pad, loading the wrong saved destination or changing
+a source offset escaped the earlier stack checks. All 65 such edits
+failed the revised checks. These checks cannot establish the contents of
+incoming pointers, physical boot or accelerator behavior.
+
+For the firmware scratch registers I also tested a swap of the
+two restores in the console printer on each image. All seven edits
+failed, as did changing the destination at each of 35 intentional
+register transfers across the images. Stack checks also cover the
+EXL3 dense argument reads on both Linux ports.
+
+The seven EFI files in `baremetal/build/` after `make verify-baremetal`
+had these digests.
+
+```text
+24a5002531c8d1a381d2c128b81b7ba9e5d9b06265f0f669c33207b5f1f45ebe  BOOTX64.EFI
+27ac1085af97d76b7f38e4f08c7ce61cac7c22c1ba5be5417d39cb639f3e7ede  BOOTX64_HOTSWAP.EFI
+7e87d34930ce31192ce2dd010ecac83ecbe3dd9cdbd422bba095a4ade8c72e7c  BOOTX64_MANAGED.EFI
+3aed1ea63251e3227ef54bdf5bc8d3288aeae98658f8a69c96b33b4e4a2d9efb  BOOTX64_QWEN4.EFI
+9ed9a188efea28d5cd3fa794436d74fafb8aa3ebec32e367cc06742a79be86bd  BOOTX64_QWEN4_DFLASH2.EFI
+cb2856d00b65b5bb5b4df6fcc866d466db0681f44f3b178bafe9dbc62611435e  BOOTX64_QWEN4_EXL3_INT8.EFI
+8c3bfe7de99b79d9771d7b0e484bc71c8b4ebbfbbe2fc736207295bc17d77ecb  BOOTX64_QWEN4_EXL3_INT8_B16.EFI
+```
 
 ## Linux programs
 
@@ -77,9 +102,9 @@ make -C arch/gfx1201/tests/hotswap all verify managed-copy
 ```
 
 ```text
-d46ef23f5081fbf9ad3558669397dc079b89b56418180dfb0fd997fa20346e74  hotswap
-67020946bd16f39288cb0ad393b5aac3e95bbf1f9d6c1efed1b044cd54c35b6e  managed_copy
-a5771ccdd00f4d38588df67243ac731ed9d5b2c14f6f6d4fa80253c0eb5df7df  managed_copy_vram
+f363ec00a5523c0302777a3a048368dd7fd84fce945f5ee8c3c20ebf39988ac4  hotswap
+48a5b4ff2b99d12b1722a8a4b821a1f6dec72e3cdba8e7a83098c2e339fe977f  managed_copy
+3c031bc96b86bbc83662ffbfdac38ddb7cdb4a91349ff9327782744a129aa8e9  managed_copy_vram
 bdbd2d9a55918ef6b450798cbf6e2bb4961c508f2ee5c33fbfe30262299c9420  mgpu1201
 940ef5d8ed498731ee1ee42ca8224b1cad50c225fc5ff3da5b428a2173d1f1d8  mgpu1250
 ffe63266934079c594a32441dbb34a36a6f4b82e9b666a14f0eb757bc7915610  smoke1030
@@ -87,36 +112,30 @@ ffe63266934079c594a32441dbb34a36a6f4b82e9b666a14f0eb757bc7915610  smoke1030
 44441b46e681a1c55fa2a3ee9bcfcb60c386a66f6546fa9ec8d6ee68210adffb  smoke1151
 eb46e3a3fedbb14a57dbea9f2453e4538d27e411efe4c79dbbee5b4f6b8cf189  smoke1201
 ac4eeb3dd0de7a72d02e9704a62cb7193c22fac6ba3a20901d31fdf32895b80c  smoke1250
-d7c07c82c8c7e618db035a43260f9e58738b7d652a2a107619df56bd03339953  smoke90a
-68e78561578eccaa819e777df1ab96d5c842eace60f96e2d360217cd5183029d  smoke942
-67d2fa9232413763aa6a2dba7173822e949a0dada85fac799f61cf93dfdaa497  smoke950
+88b0a857557b87e8a93ab7f426c1edfc6529ca9fdaa750a84cc5533baf7090e3  smoke90a
+eb00d908a805a3691a1138de9974abc6a76bb782d883f36572e2736d1b5ba988  smoke942
+a9e182878a42d08838f250a04002b551720bd80822f5e098dba05e9c2f373c9a  smoke950
 ```
 
 ## What ran
 
-The smoke and replacement programs from source tree
-`cbab33fd54583755df2cb5eb5c47498de3003f23` ran on 2026-12-26 UTC
-on the gfx1030, Wave64 and gfx1201 allocations listed below, except
-for the two-, three- and four-card runs. The single-device smoke
-programs have revised diagnostic frames. The gfx1201 message now
-identifies the PM4 queue. The loader change affected all three
-replacement programs. The raw fixture has revised frames and both
-managed clients now refuse recovery. Earlier replacement observations
-used different programs. The smoke tests do not run Qwen4 or GLM.
-
-Three programs match the previous revision. Earlier results for the
-two gfx11 P1 programs and the gfx1201 multi-device smoke program
-carry over by byte identity. The two-, three- and four-device rows
-use only that multi-device program from the previous observations on
-tree `7e2686030920ec85c10d8a1e53b5022032dd4d1c`. No result for the
-older single-device or replacement binaries carries over from those
-allocations. All Linux programs in the manifest above were rebuilt
-from the source snapshot identified at the top of this file.
+The Wave64 smoke observations below use the elapsed-deadline programs
+from tree `febec9141b0a7abbe007007a727eeb71a0fc8cb1`. The three
+gfx1201 replacement programs were built from tree
+`ddb76d3ab0eafe3a39568d5a0b9f38f1671a3ea4` with the revised rule
+identity. These six changed binaries ran on dedicated Linux devices
+on 2026-12-26 UTC. I rebuilt all 13 programs from the source snapshot
+above and compared hashes. The other seven builds, including the two
+untested gfx1250 programs, matched the previous revision. Observations
+for unchanged programs carry over by byte identity. The previous
+replacement results for the RX 9070 XT and R9700S use other binaries
+and do not carry over. A smoke pass does not run Qwen4 or GLM.
 
 On gfx1250, direct PM4 refuses nonzero LDS and grouped AQL replay
 requires room for each full recording. The multi-device AQL writer
 checks the device index, group memory and cluster counts before
-advancing a producer. Neither program has run on a physical gfx1250.
+advancing a producer. Physical gfx1250 trials are deferred. Neither
+program has run on that target.
 
 Each Linux run used a dedicated GPU allocation. The harness checked
 file digests, KFD target, device count and PCI ID before executing the
@@ -127,9 +146,9 @@ contributed no observations.
 | --- | --- |
 | gfx1201, Radeon AI PRO R9700, PCI `0x7551`, small BAR | 256 lanes, 277 GTT checks with zero failures and both managed golden copies with GTT code. No VRAM run. |
 | gfx1201, Radeon AI PRO R9700, PCI `0x7551`, large BAR | 256 lanes, 277 checks each in GTT and VRAM with zero failures. Both managed golden copies passed in each code placement. |
-| gfx1201, Radeon RX 9070 XT, PCI `0x7550` | 256 lanes, 277 checks each for GTT and CPU-visible VRAM with zero failures and both managed golden copies with GTT code. |
+| gfx1201, Radeon RX 9070 XT, PCI `0x7550` | 256 lanes. |
 | gfx1201, two, three and four R9700s | The multi-device smoke passed on each allocation. |
-| gfx1201, eight Radeon AI Pro R9700S devices, PCI `0x7551` | Multi-device smoke passed all 56 directed peer pairs. On a single device, 256 lanes, 277 raw checks per placement and both managed copy sizes passed with GTT and VRAM code. |
+| gfx1201, eight Radeon AI Pro R9700S devices, PCI `0x7551` | Multi-device smoke passed all 56 directed peer pairs. |
 | gfx1100, Radeon RX 7900 XTX and gfx1151, Radeon 8050S | P1 queue, 256 words, 20,000 dependent dispatches and GPU read-modify-write at 4 GiB minus 8 KiB. |
 | gfx1030, Radeon PRO V620 | 256 of 256 lanes. |
 | gfx90a, Instinct MI210, gfx942, Instinct MI300X and gfx950, AMD Instinct MI355 OAM (device ID 30112) | Each completed a barrier, 16,384 lanes and 200 enqueues followed by sync. |
@@ -142,14 +161,13 @@ A marketing name or device ID alone does not identify a board.
 
 | Smoke log | Product field | Marketing field | Log SHA-256 |
 | --- | --- | --- | --- |
-| `gfx950.log` | AMD Instinct MI355 OAM | AMD Instinct MI350X | `e695cb065ddcfd30940f55a1afb825980bb4bc393c14fd3d0ab14e3d05a1d3a0` |
+| `gfx950.log` | AMD Instinct MI355 OAM | AMD Instinct MI350X | `e642ef90b22fa3f0fde206eb5ee3a3418ccc4421dc3e7f4d67d24fff32d13dcf` |
 | `gfx1030.log` | AMD INSTINCT V620 | AMD Radeon Pro V620 | `6ee596f565c67fa645f0899522b0334803c5ea23388e106209507f7c997fe0d3` |
 
 On the eight-card allocation, each R9700S reported 34,208,743,424
 CPU-visible VRAM bytes. The multi-device smoke used the argument `8`.
-It wrote peer buffers and checked the owner's results. The replacement
-and managed clients ran separately on a single device. None of these
-results establish multi-device live replacement.
+It wrote peer buffers and checked the owner's results. This exercise does
+not establish multi-device live replacement.
 
 Both gfx11 P1 tests passed before and after the failure path changed.
 Compared with the previous builds, all 81 byte differences per binary
@@ -157,7 +175,7 @@ lie in `fail` between file offsets 0x1000 and 0x105b inclusive. The
 entry address, success path, runtime and kernels are unchanged.
 
 Two trials on a different RX 9070 XT allocation timed out before
-either replacement program ran. Both used the previous smoke binary
+either replacement program ran. Both used an older smoke binary
 (`d36141b3a093b161aacf7771c54149f0f60ceef94db4946844f66290be95f334`).
 The old banner said AQL although [the first dispatch](../arch/gfx1201/runtime/kfd.asm)
 used direct PM4. At stage 3, the observed read index was 0, the host
@@ -174,12 +192,22 @@ and a mapped HDP flush page. The managed clients use read-only code in
 GTT or CPU-visible VRAM. Their data buffers stay in GTT. Neither test
 demonstrates authorized production promotion or recovery after device loss.
 
-A separate AMD Instinct MI350 OAM experiment (device ID 30112) used
-the gfx950 assembly `ktest` runner. These are the reported product names.
-Both this board and the MI355 OAM above reported the marketing name
-AMD Instinct MI350X and the same device ID (0x75a0).
-An independent rebuild of the runner and four-launch input from this
-snapshot matched the tested bytes. The input used 4,133 values including
+A separate diagnostic outside the 13-program manifest exercised the
+actual Qwen4 `k_copy_f32` kernel, a variant with one added
+`s_nop 0`, and the original after slot rollback and release. The runtime and kernel came
+from tree `210c24f3b62d3211f1b56823ca9a890317af3c3b`. On R9700
+each of three code placements passed nine copies, with 73,728, 1,024
+and 1,028 words at each epoch. The diagnostic checked packet contents,
+code addresses, output, source and guards. The initial attempt expected
+a cache hit after sync. The successful checks require all 31 dwords
+because sync clears the host register cache. The two images compute
+the same values. These observations cannot identify which instructions
+the GPU fetched, qualify cache invalidation, or prove inference parity.
+
+A separate AMD Instinct MI355 OAM experiment (device ID 30112) used
+the gfx950 assembly `ktest` runner with the new deadlines. The device
+reported the marketing name AMD Instinct MI350X. I reran the four
+launches after the program changed. The input used 4,133 values including
 ties and a short final group for top-k, a top-16 merge, a 2,048-element
 alternating-sign row for RMS normalization and quantization, and a cyclic
 selector starting at token 13. The CPU comparison checked indices, values,
@@ -189,7 +217,7 @@ scales used a relative tolerance of 0.000002. These finite examples do
 not establish general arithmetic or wait correctness.
 
 ```text
-be723283eabfd2a55fb0eb39f3394125e278001d2b601e1e8d4988436dd2f470  ktest
+3267fde0b5ed713101e94fd653d0f221442df5dd029e77b1dfc66c60b96df9b5  ktest
 10e8f3e51ad8098b923d0fca33b1f78bc98ae9d39924689a9f8193e80fe9e0dd  dispatch.bin
 ```
 

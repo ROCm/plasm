@@ -132,6 +132,96 @@ def require_body(insns, offset, expected):
         raise ValueError(f"unexpected frame at {insns[offset].addr:#x}")
 
 
+def check_tap_copies(insns, index, symbols):
+    # The tap base is the destination (first kernel argument). A balanced
+    # sequence can put padding at [rsp] for the duration of every copy.
+    first = index[symbols["q4_verify_b8_body.b8_pre_attn_done"]]
+    stop = symbols["q4_verify_b8_body.b8_no_tap"]
+    b16 = "q4_bk_exl3_i8_k4_b16" in symbols
+    exl = b16 or "q4_bk_exl3_i8_k4_b8" in symbols
+    code = ["mov r11d,0x1"] if exl else []
+    code += [
+        "mov eax,r14d",
+        "sub eax,0x14",
+        "cmp eax,0x10",
+        f"ja {stop:#x}",
+        "test eax,0x3",
+        f"jne {stop:#x}",
+        "shr eax,0x2",
+        "shl rax,0xd",
+        f"add rax,QWORD PTR [{symbols['df_state_va']:#x}]",
+        "add rax,0x1400000",
+        "sub rsp,0x8",
+        "push rax",
+    ]
+    activation = 0x4A100000 if b16 else 0x2A080000
+    for token in range(15 if b16 else 8):
+        code += [
+            f"call {symbols['q4_ka_alloc']:#x}",
+            "mov rdx,QWORD PTR [rsp]",
+            f"add rdx,{token * 40960:#x}",
+            "mov QWORD PTR [r9],rdx",
+            f"lea rdx,[rbx+{activation + token * 8192:#x}]",
+            "mov QWORD PTR [r9+0x8],rdx",
+            "mov DWORD PTR [r9+0x10],0x800",
+            "mov edi,0x11" if exl else "mov edi,0x19",
+            "mov edx,0x2",
+            "mov ecx,0x100",
+            f"mov r8d,{int(token == 0):#x}",
+            f"call {symbols['q4_dispatch_b']:#x}",
+        ]
+    code += ["pop rax", "lea rsp,[rsp+0x8]"]
+    if exl:
+        code.append("xor r11d,r11d")
+    last = index[stop]
+    if [ins.text for ins in insns[first:last]] != code:
+        raise ValueError("wrong Qwen4 tap frame or copy arguments")
+    if any(ins.target in index and first < index[ins.target] < last for ins in insns):
+        raise ValueError("branch into Qwen4 tap capture")
+
+
+def scratch_transfers(insns, index, symbols):
+    """Identify intentional scratch transfers by label and pop order within that label."""
+    blocks = {
+        "amd_field_reg": (("rsi", "rax"),),
+        "amd_m3_run_prompt.gen_done": (("rdx", "rax"),),
+        "hsbm_calibrate": (("rax", "r8"),),
+        "q4_tok_init.m_lp": (("rax", "r10"),),
+        "q4_dispatch_b.same_bx": (("rcx", "rax"),),
+        "q4_run_prompt.no_tmr2": (("rdx", "rax"),),
+        "q4_print_fixed2": (("rdx", "rax"),),
+        "q4_pm_sample": (("rax", "rdx"),),
+        "q4_run_prompt.pf_abs": (("rsi", "rdx"), ("rdi", "rsi")),
+        "df_draft_b8.df_ib_no_prebar": (("rdx", "rax"),),
+    }
+    # Only the plain Qwen4 path inlines the fractional part here.
+    if "q4_print_fixed2" not in symbols:
+        blocks["q4_run_prompt.no_acc"] = (("rdx", "rax"),)
+    transfers = {}
+    labels = set(symbols.values())
+    for name, pairs in blocks.items():
+        start = symbols.get(name)
+        if start not in index:
+            continue
+        pending = iter(pairs)
+        pair = next(pending)
+        for i in range(index[start], len(insns)):
+            ins = insns[i]
+            if ins.addr < 0 or (ins.addr != start and ins.addr in labels):
+                break
+            if ins.mnemonic != "pop":
+                continue
+            if ins.addr in transfers or ins.ops != [pair[1]]:
+                raise ValueError(f"unexpected scratch transfer at {name}")
+            transfers[ins.addr] = pair
+            pair = next(pending, None)
+            if pair is None:
+                break
+        if pair is not None:
+            raise ValueError(f"missing scratch transfer at {name}")
+    return transfers
+
+
 def check_paths(image, symbols, decode, *, resume=None):
     head = decode("efi_main.ebs_ok", "k_plasm_banner", offsets=True)
     if [line for _, line in head[:3]] != [
@@ -156,6 +246,8 @@ def check_paths(image, symbols, decode, *, resume=None):
     )
     pending = [(index[start], 0, True)] + [(index[pc], -8, False) for pc in callbacks]
     frames = {}
+    if compiled or "q4_verify_b8_body" in symbols:
+        check_tap_copies(insns, index, symbols)
     if "df_cpu_bm_blob" in symbols:
         # The SMP banner must print the number of online CPUs returned in
         # EAX. Balanced frames alone cannot detect a wrong saved value.
@@ -235,7 +327,8 @@ def check_paths(image, symbols, decode, *, resume=None):
                 raise ValueError("branch into the middle of the aligned frame")
         frames[insns[func + 7].addr] = (-56, -64)
         frames[insns[end].addr] = (-704, -56)
-    count = check_frames(obj, pending, exits=exits, resume=resume, efi_frames=frames)
+    transfers = scratch_transfers(insns, index, symbols)
+    count = check_frames(obj, pending, exits=exits, resume=resume, efi_frames=frames, transfers=transfers)
     return count, compiled
 
 

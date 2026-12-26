@@ -35,11 +35,11 @@ or input requires retesting its consumers.
 
 ## Check gfx1250 direct PM4 LDS before use
 
-The Linux direct writer rejects nonzero fixed or requested LDS. The
-hot-swap loader also refuses gfx1250 PM4 images with a nonzero static
-size or dynamic maximum. Only gfx1201 has a device hot-swap backend.
-The existing gfx1250 smoke program requests zero bytes. Offline descriptors use
-2,048-byte units. One compiler reports 1,024-byte units, which would
+Only zero LDS is supported on direct gfx1250 PM4. The Linux writer
+rejects nonzero fixed or requested LDS. The packer, static gate, receipt
+issuer and loader refuse a nonzero static size or dynamic maximum.
+Only gfx1201 has a device hot-swap backend. The existing gfx1250 PM4
+smoke program requests zero bytes. The nominal table uses 2,048-byte units. One compiler reports 1,024-byte units, which would
 make some allocations too small. Before changing admission, qualify an
 instrumented test writer on a dedicated, recoverable gfx1250 setup. Check requests below, at and above 1,024 and 2,048 bytes,
 at successive unit boundaries and at the supported maximum. Capture

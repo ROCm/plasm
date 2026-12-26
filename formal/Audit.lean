@@ -393,6 +393,13 @@ theorem cached_pm4_room_signature {cap floor w n budget : Nat}
       some ⟨w + pad cap w budget, w + pad cap w budget + n⟩ :=
   @cached_pm4_room cap floor w n budget order size fits grant counter
 
+theorem wait_open_exact_signature (first second : Bool) (s ns t nt : Nat) :
+    waitOpen first second s ns t nt = true ↔
+      first = true ∧ second = true ∧ s < 2^63 ∧ t < 2^63 ∧ ns < 1000000000 ∧ nt < 1000000000 ∧
+      s * 1000000000 + ns ≤ t * 1000000000 + nt ∧
+      t * 1000000000 + nt < s * 1000000000 + ns + 15000000000 :=
+  @wait_open_exact first second s ns t nt
+
 end Plasm.Ring
 
 namespace Plasm.Batch
@@ -564,6 +571,30 @@ theorem pin_exact_signature (counts : List Nat) (ok : (pinPath counts).2 = true)
 theorem pin_saturated_signature (counts : List Nat) (full : 4294967295 ∈ counts) :
     pinPath counts = (counts, false) :=
   @pin_saturated counts full
+
+theorem pin_walk_iff_signature (t : PinTree) (fuel i : Nat) (path : List Nat) :
+    pinWalk t fuel i = some path ↔ pinChain t i path ∧ path.length ≤ fuel :=
+  @pin_walk_iff t fuel i path
+
+theorem pin_chain_distinct_signature {t : PinTree} {i : Nat} {path : List Nat}
+    (chain : pinChain t i path) : path.Nodup :=
+  @pin_chain_distinct t i path chain
+
+theorem pin_walk_capacity_signature (t : PinTree) (i : Nat) (path : List Nat) :
+    pinWalk t t.size i = some path ↔ pinChain t i path :=
+  @pin_walk_capacity t i path
+
+theorem pin_tree_refusal_signature (t : PinTree) (i : Nat) :
+    pinTree t i = (t.count, false) ↔ ¬ ∃ path, pinChain t i path :=
+  @pin_tree_refusal t i
+
+theorem pin_tree_acquired_signature {t : PinTree} {i : Nat} {path : List Nat}
+    (chain : pinChain t i path) :
+    (pinTree t i).2 = true ∧
+    (∀ j ∈ path, (pinTree t i).1 j = t.count j + 1 ∧ (pinTree t i).1 j < 2^32) ∧
+    (∀ j, j ∉ path → (pinTree t i).1 j = t.count j) ∧
+    pinPath (path.map t.count) = (path.map (pinTree t i).1, true) :=
+  @pin_tree_acquired t i path chain
 
 end Plasm.Pages
 

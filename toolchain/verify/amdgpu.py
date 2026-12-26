@@ -233,7 +233,7 @@ WAIVERS = {
         _two_sources("v_ldexp_f32", 0xD71C0000),
         _two_sources("v_mul_lo_u32", 0xD72C0000, _LITERAL_SRC0),
         _two_sources("v_mul_hi_u32", 0xD72D0000),
-        _two_sources("v_writelane_b32", 0xD7610000),
+        _two_sources("v_writelane_b32", 0xD7610000, _LITERAL_SRC0),
         _two_sources("v_maximum_f32", 0xD7660000),
         # ... and VOP3 opcodes 0x280 and 0x284, one source
         _one_source("v_s_exp_f32", 0xD6800000),

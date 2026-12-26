@@ -233,10 +233,11 @@ $(BUILD)/k_cb_scat_ar1p_tail_tp4_ergo.bin: kernels/k_cb_ar1p_tail_tp4_ergo.asm M
 $(BUILD)/k_cb_ar1p_norm_tp4_ergo.bin: kernels/k_cb_ar1p_tail_tp4_ergo.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DAR_NORM $< -o $@
 
-check-kernels:
+check-kernels: kernels
+	@test -n "$(strip $(REQUIRED_BINS))" || { echo "empty required kernel list"; exit 1; }
 	@missing=0; for b in $(REQUIRED_BINS); do \
 		if [ ! -f $$b ]; then echo "MISSING KERNEL (engine init will fail): $$b"; missing=1; fi; \
-	done; if [ $$missing = 0 ]; then echo "all $(words $(REQUIRED_BINS)) engine kernels present in $(BUILD)/"; fi
+	done; test $$missing = 0 || exit 1; echo "all $(words $(REQUIRED_BINS)) engine kernels present in $(BUILD)/"
 
 # Host objects --------------------------------------------------------------
 $(BUILD)/ergo_batch.o: ergo_batch.asm $(FORK_INCS) Makefile | $(BUILD)
@@ -265,16 +266,18 @@ $(BUILD)/ergo_serve_kfd: $(ENGINE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
-verify: kernels $(BUILD)/ergo_serve_kfd
+verify: check-kernels $(BUILD)/ergo_serve_kfd
+	@test -n "$(strip $(KERNEL_BINS))" || { echo "empty kernel list"; exit 1; }
 	@for b in $(KERNEL_BINS); do \
-		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
-			|| { echo "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
-		echo "$$out" | tail -n 1; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b) \
+			|| { printf '%s\n' "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
+		printf '%s\n' "$$out" | tail -n 1; \
 	done
 	@python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(KERNEL_BINS) \
 		&& echo "ALU HAZARDS OK: $(words $(KERNEL_BINS)) images" \
 		|| { echo "ALU HAZARDS FOUND (toolchain/verify/g1250_alu_hazards.py)"; exit 1; }
 	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/ergo_serve_kfd
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/ergo_serve_main.o
 
 clean:
 	rm -rf $(BUILD)

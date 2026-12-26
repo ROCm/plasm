@@ -701,8 +701,23 @@ class HotSwap(unittest.TestCase):
         ):
             for fixed, dynamic in bounds:
                 with self.subTest(kind=kind, fixed=fixed, dynamic=dynamic):
-                    images = fixtures(self.folder, target, queue, real=False, fixed=fixed, dynamic=dynamic)
-                    image, receipt = images[1]
+                    denied = queue == kb.PM4 and (fixed or dynamic)
+                    if denied:
+                        why = "gfx1250 PM4 requires zero static LDS and zero dynamic maximum"
+                        with self.assertRaisesRegex(kb.BundleError, why):
+                            fixtures(self.folder, target, queue, real=False, fixed=fixed, dynamic=dynamic)
+                        images = fixtures(self.folder, target, queue, real=False, fixed=0)
+                        aql = fixtures(self.folder, target, kb.AQL, real=False, fixed=fixed, dynamic=dynamic)
+                        image = core.rejected_pm4_image(aql[1][0])
+                        with self.assertRaisesRegex(kb.BundleError, why):
+                            kb.check_bundle(image, OBJDUMP, decode=False)
+                        with self.assertRaisesRegex(kb.BundleError, why):
+                            kb.issue_receipt(image, OBJDUMP, target.name, queue=queue)
+                        # Only the negative loader probe supplies a synthetic receipt.
+                        receipt = core.receipt_for(image)
+                    else:
+                        images = fixtures(self.folder, target, queue, real=False, fixed=fixed, dynamic=dynamic)
+                        image, receipt = images[1]
                     rsrc2 = kb.parse_descriptor(image)["rsrc2"]
                     header = kb.parse_header(image)["rsrc2"]
                     words.append((fields("lds gfx1250", kind, rsrc2, fixed), str(header)))
@@ -716,7 +731,7 @@ class HotSwap(unittest.TestCase):
                     addr = fx.stage_add(0, image, receipt)
                     query = fields("image-lds gfx1250", kind, fixed, dynamic)
                     admission.append((query, "ok" if rc == 0 else "denied"))
-                    if queue == kb.PM4 and (fixed or dynamic):
+                    if denied:
                         self.assertEqual((rc, addr), (fx.L["HS_E_LDS"],) * 2)
                         self.assertEqual(fx.entry(0), before)
                         self.assertEqual(fx.log(), [])

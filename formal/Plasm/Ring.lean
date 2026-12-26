@@ -288,4 +288,18 @@ theorem cached_pm4_room {cap floor w n budget : Nat}
   · rfl
   · omega
 
+/-- Linux Wave64 slow path. Seconds and nanoseconds are unsigned views
+    of the signed timespec fields. Count completed seconds with a borrow. -/
+def waitOpen (first second : Bool) (s ns t nt : Nat) : Bool :=
+  decide (first ∧ second ∧ s < 2^63 ∧ t < 2^63 ∧ ns < 1000000000 ∧ nt < 1000000000 ∧
+    s ≤ t ∧ if nt < ns then s < t ∧ t - s - 1 < 15 else t - s < 15)
+
+theorem wait_open_exact (first second : Bool) (s ns t nt : Nat) :
+    waitOpen first second s ns t nt = true ↔
+      first = true ∧ second = true ∧ s < 2^63 ∧ t < 2^63 ∧ ns < 1000000000 ∧ nt < 1000000000 ∧
+      s * 1000000000 + ns ≤ t * 1000000000 + nt ∧
+      t * 1000000000 + nt < s * 1000000000 + ns + 15000000000 := by
+  by_cases f : first = true <;> by_cases b : second = true <;> simp [waitOpen, f, b]
+  split <;> omega
+
 end Plasm.Ring

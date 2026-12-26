@@ -13,10 +13,11 @@ from replay import ROOT, assemble
 
 sys.path.insert(0, str(ROOT / "toolchain/verify"))
 sys.path.insert(0, str(ROOT / "tools/prof"))
+import efi_stack
 import kbundle
 import plasm_prof_report
 import x86_call_clobber as x86
-from x86_stack import check_calls
+from x86_stack import check_calls, engine_slots
 
 CALLER = r"""
 #include <stdint.h>
@@ -123,6 +124,89 @@ def check_runtime_memory(obj):
 
 
 class StackAlignment(unittest.TestCase):
+    def test_efi_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+
+            def check(**changes):
+                options = {
+                    "CALLBACK_DELTA": 0,
+                    "SMP_SLOT": 0,
+                    "FATAL_SLOT": 0,
+                    "FRAME_SIZE": 640,
+                    "SOURCE_STRIDE": 8192,
+                } | changes
+                defines = [f"{k}={v}" for k, v in options.items()]
+                src = Path(__file__).with_name("efi_frames.asm")
+                image = assemble(folder, src, defines=defines, flat=True)
+                return efi_stack.check_paths(image.read_bytes(), *efi_stack.decoder(image, folder / "fixture.map"))
+
+            # Five startup calls, 16 tap calls, three fatal-path calls and one callback call.
+            self.assertEqual(check(), (25, 0))
+            for field in ("SWAP_SCRATCH", "WRONG_SOURCE"):
+                with self.subTest(field=field), self.assertRaisesRegex(AssertionError, "wrong saved register"):
+                    check(**{field: 1})
+            for field in ("WRONG_DEST", "OMIT_POP"):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "scratch transfer"):
+                    check(**{field: 1})
+            with self.assertRaisesRegex(ValueError, "wrong Qwen4 tap frame"):
+                check(PAD_AFTER_SAVE=1)
+            with self.assertRaisesRegex(ValueError, "wrong Qwen4 tap frame"):
+                check(SOURCE_STRIDE=8196)
+            with self.assertRaisesRegex(ValueError, "branch into Qwen4 tap"):
+                check(TAP_INTERIOR=1)
+            with self.assertRaisesRegex(ValueError, "incorrect replacement backend table"):
+                check(CALLBACK_DELTA=1)
+            for field, value in (("SMP_SLOT", 8), ("FATAL_SLOT", 8), ("FRAME_SIZE", 624)):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "unexpected frame at"):
+                    check(**{field: value})
+
+    def test_exl3_dense_slots(self):
+        # Assemble the entry object with inert kernel data. Only inspect
+        # the host instructions. The matrix checks the production builds.
+        root = ROOT / "arch/gfx1201"
+        src = root / "engines/qwen4-exl3"
+        text = (src / "exl3_main.asm").read_text().replace("incbin %2", "dd 0")
+        name = "run_exl3_dense_common"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "entry.asm"
+
+            def check(body):
+                path.write_text(body)
+                obj = x86.Obj(
+                    assemble(folder, path, includes=(src, root / "runtime", "toolchain/isa", "tools/prof", "serving"))
+                )
+                (address,) = (pc for pc, label in obj.syms.items() if label == name)
+                engine_slots(obj, {name: (address, "t")})
+
+            check(text)
+            begin = text.index("    sub rsp,8", text.index(name + ":"))
+            end = text.index("    push r10", begin)
+            pad = "    sub rsp,8\n"
+            self.assertTrue(text.startswith(pad, begin))
+            with self.assertRaisesRegex(AssertionError, "EXL3 dense argument"):
+                check(text[:begin] + text[begin + len(pad) : end] + pad + text[end:])
+            with self.assertRaisesRegex(AssertionError, "EXL3 dense argument"):
+                check(text[:end] + text[end:].replace("mov rax,[rsp+48]", "mov rax,[rsp+40]", 1))
+
+    def test_raw_unwind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def check(save, load):
+                defines = (f"SAVE_DELTA={save}", f"LOAD_DELTA={load}")
+                src = Path(__file__).with_name("raw_unwind.asm")
+                obj = assemble(Path(tmp), src, defines=defines)
+                return check_calls(x86.Obj(str(obj)), engine=True)
+
+            self.assertEqual(check(0, 0), 1)
+            for save, load in ((8, 0), (0, 8), (8, 8)):
+                with (
+                    self.subTest(save=save, load=load),
+                    self.assertRaisesRegex(AssertionError, "wrong raw test stack slot"),
+                ):
+                    check(save, load)
+
     def test_calls(self):
         targets = [(arch, "kfd", ()) for arch in kbundle.TARGETS]
         targets += [(arch, "kfd_mgpu", ()) for arch in ("gfx1201", "gfx1250")]
@@ -220,18 +304,25 @@ class StackAlignment(unittest.TestCase):
             ROOT / "tools/prof/plasm_prof.asm",
             *(ROOT / f"serving/{name}.asm" for name in sorted(modules)),
         ]
-        retains = []
+        retains, pins = [], []
         for src in sources:
             with self.subTest(module=src.name), tempfile.TemporaryDirectory() as tmp:
                 obj = assemble(Path(tmp), src, includes=(src.parent,))
                 code = x86.Obj(str(obj))
                 check_calls(code)
                 for i, ins in enumerate(code.insns):
-                    if ins.extern == "kv_pool_retain":
+                    # Local calls to host_tier_pin have no external relocation.
+                    callee = ins.extern or code.syms.get(ins.target)
+                    if callee in ("kv_pool_retain", "radix_pin_path", "host_tier_pin"):
                         test, branch = code.insns[i + 1 : i + 3]
                         self.assertEqual(ins.mnemonic, "call")
                         self.assertEqual(test.text, "test eax,eax")
-                        retains.append((src.stem, branch.mnemonic, code.where(branch.target)))
+                        self.assertIn(branch.target, code.index)
+                        edge = src.stem, branch.mnemonic, code.where(branch.target)
+                        if callee == "kv_pool_retain":
+                            retains.append(edge)
+                        else:
+                            pins.append((callee, *edge))
         # A zero return must not publish an unowned page. Check the assembled
         # branches in addition to exercising their rollback paths in the pool tests.
         self.assertEqual(
@@ -244,6 +335,16 @@ class StackAlignment(unittest.TestCase):
                 ("radix_tree", "jne", "radix_insert_resume.update_parent"),
                 ("scheduler", "je", "sched_build_batch_rr.undo_hit"),
                 ("scheduler", "je", "sched_build_batch_rr.undo_full"),
+            ],
+        )
+
+        self.assertEqual(
+            pins,
+            [
+                ("host_tier_pin", "kv_host_tier", "je", "host_tier_lookup_run.done"),
+                ("host_tier_pin", "kv_host_tier", "je", "kv_offload_plan_restore.undo_window"),
+                ("radix_pin_path", "kv_host_tier", "je", "kv_offload_plan_restore.undo_plan"),
+                ("radix_pin_path", "scheduler", "jne", "sched_build_batch_rr.admit_done_match"),
             ],
         )
 
@@ -263,6 +364,69 @@ class StackAlignment(unittest.TestCase):
                         check_calls(obj)
                 else:
                     check_calls(obj)
+
+    def test_argument_slots(self):
+        # Each variant keeps call depth, padding and register saves identical.
+        # Only the address of a stack operand changes.
+        layer = "mov rax,[rsp]"
+        body = [
+            "global _start",
+            "df_absorb_n:",
+            ".abs_lyr: sub rsp,8",
+            "push rax",
+            layer,
+            "pop rax",
+            "add rsp,8",
+            "ret",
+            "df_draft_b8:",
+            ".rb_ok: push rax",
+            ".df_lyr: push rax",
+            *([layer] * 6),
+            "mov eax,[rsp+8]",
+            *([layer] * 9),
+            "pop rax",
+            "pop rax",
+            "ret",
+            "enq_gemv_fp8: jmp enq_gemv_fp8_ex",
+            "enq_gemv_fp8_nobar: nop",
+            "enq_gemv_fp8_ex:",
+            "push rbx",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "mov r10d,[rsp+48]",
+            "ud2",
+            "_start:",
+        ]
+        for dimension in (4096, 4096, 1536, 8192, 4096, 4096, 6144):
+            body.extend(
+                [
+                    "sub rsp,16",
+                    f"mov qword [rsp],{dimension}",
+                    "times 6 nop",
+                    "call enq_gemv_fp8",
+                    "add rsp,16",
+                ]
+            )
+        source = "\n".join([*body, "ud2"])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            src = folder / "slots.asm"
+
+            def check(text):
+                src.write_text(text)
+                check_calls(x86.Obj(str(assemble(folder, src))), engine=True)
+
+            check(source)
+            for good, bad, error in (
+                (layer, "mov rax,[rsp+8]", "layer or ring"),
+                ("mov eax,[rsp+8]", "mov eax,[rsp]", "layer or ring"),
+                ("qword [rsp]", "qword [rsp+8]", "outgoing FP8"),
+                ("[rsp+48]", "[rsp+56]", "incoming FP8"),
+            ):
+                with self.subTest(good=good), self.assertRaisesRegex(AssertionError, error):
+                    check(source.replace(good, bad, 1))
 
     def test_entry_alignment(self):
         for body, error in (

@@ -137,6 +137,86 @@ def stackless_exits(obj):
     return {x.addr for x in jumps}
 
 
+def engine_slots(obj, text):
+    """Check selected layer, ring and argument slots in decoded Linux entry objects."""
+    code = obj.insns
+
+    def at(name):
+        return obj.index[text[name][0]]
+
+    # DFlash2 saves the ring start, then pushes a fresh layer pointer each
+    # iteration. Absorb has a single layer pointer above alignment padding.
+    absorb = "df_absorb_from.abs_lyr" if "df_absorb_from.abs_lyr" in text else "df_absorb_n.abs_lyr"
+    if "df_draft_b8.df_lyr" in text or absorb in text:
+        layer = "mov rax,QWORD PTR [rsp]"
+        ring = "mov eax,DWORD PTR [rsp+0x8]"
+        tail = 8 if "df_draft_b8.df_b_ok" in text else 9
+        for name, reads in (
+            (absorb, [layer]),
+            ("df_draft_b8.df_lyr", [layer] * 6 + [ring] + [layer] * tail),
+        ):
+            stack = []
+            for ins in code[at(name) :]:
+                if ins.mnemonic in ("push", "pop") or "rsp" in ins.text:
+                    stack.append(ins.text)
+                if ins.mnemonic == "pop":
+                    break
+            padding = ["sub rsp,0x8"] if name == absorb else []
+            if stack != [*padding, "push rax", *reads, "pop rax"]:
+                raise AssertionError(f"{obj.path}: wrong layer or ring stack slot at {name}")
+        if code[at("df_draft_b8.rb_ok")].text != "push rax":
+            raise AssertionError(f"{obj.path}: missing ring save")
+
+    if "run_exl3_dense_common" in text:
+        # The pad precedes all five arguments. Two additional saves shift
+        # the kernel argument reads by 16 bytes until the reduction step.
+        stack = []
+        for ins in code[at("run_exl3_dense_common") :]:
+            if ins.mnemonic in ("push", "pop") or "rsp" in ins.text:
+                stack.append(ins.text)
+            if ins.mnemonic == "ret":
+                break
+        preserved = ("rbx", "r12", "r13", "r14", "r15")
+        args = ("r8", "rdx", "rax", "r10", "r11")
+        expected = [
+            *(f"push {reg}" for reg in preserved),
+            "sub rsp,0x8",
+            *(f"push {reg}" for reg in args),
+            "mov edx,DWORD PTR [rsp+0x10]",
+            "push r10",
+            "push rdx",
+            "mov eax,DWORD PTR [rsp+0x18]",
+            "mov rax,QWORD PTR [rsp+0x30]",
+            "mov eax,DWORD PTR [rsp+0x20]",
+            "mov eax,DWORD PTR [rsp+0x10]",
+            "mov eax,DWORD PTR [rsp]",
+            "mov rax,QWORD PTR [rsp+0x28]",
+            "pop rdx",
+            "pop r10",
+            "mov eax,DWORD PTR [rsp+0x8]",
+            "mov edx,DWORD PTR [rsp]",
+            "add rsp,0x30",
+            *(f"pop {reg}" for reg in reversed(preserved)),
+        ]
+        if stack != expected:
+            raise AssertionError(f"{obj.path}: wrong EXL3 dense argument stack slot")
+
+    # The seventh SysV argument is K, stored at the caller's RSP. The
+    # return address and five pushes put it at RSP + 48 in the common body.
+    if "enq_gemv_fp8_ex" in text:
+        start = at("enq_gemv_fp8_ex")
+        prefix = [f"push {reg}" for reg in ("rbx", "r12", "r13", "r14", "r15")]
+        if [i.text for i in code[start : start + 6]] != [*prefix, "mov r10d,DWORD PTR [rsp+0x30]"]:
+            raise AssertionError(f"{obj.path}: wrong incoming FP8 dimension slot")
+        targets = {text[name][0] for name in ("enq_gemv_fp8", "enq_gemv_fp8_nobar")}
+        sites = [i for i, ins in enumerate(code) if ins.mnemonic == "call" and ins.target in targets]
+        sizes = (4096, 4096, 1536, 8192, 4096, 4096, 6144)
+        for i, size in zip(sites, sizes, strict=True):
+            args = [x.text for x in code[i - 8 : i + 2] if "rsp" in x.text or x.mnemonic in ("push", "pop")]
+            if args != ["sub rsp,0x10", f"mov QWORD PTR [rsp],{size:#x}", "add rsp,0x10"]:
+                raise AssertionError(f"{obj.path}: wrong outgoing FP8 dimension slot at {code[i].addr:#x}")
+
+
 def check_calls(obj, *, engine=False):
     """Track the exact byte offset from an aligned caller through direct branches."""
     symbols = subprocess.check_output(["nm", "--defined-only", obj.path], text=True)
@@ -169,6 +249,7 @@ def check_calls(obj, *, engine=False):
     pending = [(obj.index[addr], -8, False) for addr in roots if obj.syms[addr] not in data]
     resume = None
     if engine:
+        engine_slots(obj, text)
         # Linux enters _start with no return address. A nested CALL
         # pushes eight bytes and must enter its callee at offset -8.
         (start,) = (addr for addr in roots if obj.syms[addr] == "_start")
@@ -180,13 +261,24 @@ def check_calls(obj, *, engine=False):
 
 
 def check_frames(
-    obj, pending, *, literals=range(0), engine=False, terminal=None, exits=(), resume=None, efi_frames=None
+    obj,
+    pending,
+    *,
+    literals=range(0),
+    engine=False,
+    terminal=None,
+    exits=(),
+    resume=None,
+    efi_frames=None,
+    transfers=None,
 ):
     """Follow direct edges, checking the original depth at each return."""
     seen, calls = {}, set()
     track_saves = engine or efi_frames is not None
-    # A caller may save a scratch value for another register to
-    # consume. POP still needs a PUSH at that offset, not alignment padding.
+    if transfers is None:
+        transfers = {}
+    # Firmware uses a finite set of intentional cross-register transfers.
+    # A POP must always consume a PUSH at that offset, never padding.
     # Keep distinct save histories at joins even when depths coincide.
     pending = [(*state, ()) for state in pending]
     while pending:
@@ -297,10 +389,14 @@ def check_frames(
                     saved += ((rsp - 8, reg),)
                 elif not saved or saved[-1][0] != rsp:
                     raise AssertionError(f"pop without push at {where}")
-                elif (
-                    memory or saved[-1][1].startswith("[") or reg in ("rbx", "rbp", "r12", "r13", "r14", "r15")
-                ) and saved[-1][1] != reg:
-                    raise AssertionError(f"wrong saved register or memory slot at {where}")
+                else:
+                    src = saved[-1][1]
+                    if efi_frames is not None:
+                        expected = transfers.get(ins.addr, (reg, reg))
+                        if (src, reg) != expected:
+                            raise AssertionError(f"wrong saved register or memory slot at {where}")
+                    elif reg in ("rbx", "rbp", "r12", "r13", "r14", "r15") and src != reg:
+                        raise AssertionError(f"wrong saved register or memory slot at {where}")
             rsp += -8 if op == "push" else 8
         elif op in ("add", "sub") and ins.ops[0] == "rsp":
             rsp += (1 if op == "add" else -1) * int(ins.ops[1], 0)

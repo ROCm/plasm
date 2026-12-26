@@ -95,7 +95,7 @@ _Static_assert(offsetof(RadixTree, stat_evictions) == 0x70, "RadixTree.stat_evic
 /* Extern NASM functions (paged_kv.asm) */
 extern void     kv_pool_init(KvPool *pool, uint32_t num_pages, void *mem_arena);
 extern int32_t  kv_pool_alloc(KvPool *pool);
-extern uint32_t kv_pool_retain(KvPool *pool, uint32_t page_id);
+extern uint32_t __attribute__((warn_unused_result)) kv_pool_retain(KvPool *pool, uint32_t page_id);
 extern int32_t  kv_pool_release(KvPool *pool, uint32_t page_id);
 extern uint32_t kv_pool_free_count(const KvPool *pool);
 extern uint32_t kv_hybrid_evict_swa_window(KvPool *swa_pool, uint32_t *swa_block_table, uint32_t seq_len);
@@ -108,7 +108,7 @@ extern uint32_t radix_match_prefix(RadixTree *tree, const uint32_t *tokens, uint
                                    uint32_t *out_last_node);
 extern int32_t  radix_insert(RadixTree *tree, const uint32_t *tokens, uint32_t n_tokens,
                              const uint32_t *full_pages, const uint32_t *swa_pages);
-extern uint32_t radix_pin_path(RadixTree *tree, uint32_t node_id);
+extern uint32_t __attribute__((warn_unused_result)) radix_pin_path(RadixTree *tree, uint32_t node_id);
 extern void     radix_unpin_path(RadixTree *tree, uint32_t node_id);
 extern uint32_t radix_evict_lru(RadixTree *tree, uint32_t need_full_pages, uint32_t need_swa_pages);
 
@@ -670,8 +670,8 @@ static void test5_soak_100k(void) {
                     tree.node_free_top >= miss) {
                     /* Retain matched prefix pages for this request */
                     for (uint32_t p = 0; p < matched; p++) {
-                        kv_pool_retain(&full_pool, fp[p]);
-                        if (sp[p] != RADIX_NULL) kv_pool_retain(&swa_pool, sp[p]);
+                        if (kv_pool_retain(&full_pool, fp[p]) != 1) abort();
+                        if (sp[p] != RADIX_NULL && kv_pool_retain(&swa_pool, sp[p]) != 1) abort();
                     }
                     /* Allocate new suffix pages */
                     for (uint32_t p = matched; p < n_pages; p++) {

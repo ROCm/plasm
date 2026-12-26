@@ -96,7 +96,7 @@ extern uint32_t host_tier_lookup_run(HostTier *ht, uint64_t parent_hash, const u
 extern void     host_tier_unpin(HostTier *ht, const uint32_t *pids, uint32_t n);
 extern uint32_t host_tier_evict(HostTier *ht, uint32_t need_free);
 extern void    *host_tier_page_ptr(HostTier *ht, uint32_t pid);
-extern uint32_t host_tier_pin(HostTier *ht, uint32_t pid);
+extern uint32_t __attribute__((warn_unused_result)) host_tier_pin(HostTier *ht, uint32_t pid);
 extern int32_t  host_tier_drop(HostTier *ht, uint32_t pid);
 
 typedef struct {

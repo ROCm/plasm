@@ -977,6 +977,56 @@ observed: resq 1
         self.assertEqual(len(cases), 627)
         compare(PLASM, cases)
 
+    def test_wave64_deadline(self):
+        # The fixture supplies timespec fields and raw syscall results. It
+        # also checks that a waiting enqueue retains all packet arguments.
+        cases = []
+        for gpu in ("gfx90a", "gfx942", "gfx950"):
+            obj = assemble(
+                self.folder,
+                Path("tests/verification/wave64_deadline.asm"),
+                includes=[f"arch/{gpu}/runtime"],
+            )
+            program = self.link_probe(obj)
+
+            def sample(mode, s, ns, t, nt, first=0, second=0, program=program):
+                data = struct.pack("<QqQQqQQ", mode, first, s, ns, second, t, nt)
+                raw = subprocess.check_output([program], input=data, timeout=5)
+                ok, reads, polls, retired = struct.unpack("<4Q", raw[-32:])
+                if mode == 0:
+                    self.assertEqual((ok, reads, polls, retired), (1, 0, 0, 0))
+                    return
+                valid = first == 0 and s < 2**63 and ns < 10**9
+                expected = {1: (2, 1), 2: (2, 1024), 3: (2, 1), 4: (2, 65536), 5: (4, 2049)}
+                self.assertEqual((reads, polls), expected[mode] if valid else (1, 0))
+                elapsed = (t - s) * 10**9 + nt - ns
+                allow = valid and second == 0 and t < 2**63 and nt < 10**9 and 0 <= elapsed < 15 * 10**9
+                self.assertEqual((ok, retired), (int(allow), int(not allow)))
+                query = fields("wait-open", int(first == 0), int(second == 0), s, ns, t, nt)
+                cases.append((query, "ok" if ok else "refused"))
+
+            # Free slot, progress during reservation, completion during sync.
+            sample(0, 0, 0, 0, 0, first=-1)
+            sample(5, 75, 500, 90, 499)
+            for mode in (1, 3):
+                for secs, nanos in [(0, 0), (12, 123), (2**63 - 16, 999999999)]:
+                    for delta in (-1, 0, 1, 14_999_999_999, 15_000_000_000, 15_000_000_001):
+                        t, nt = divmod(secs * 10**9 + nanos + delta, 10**9)
+                        sample(mode, secs, nanos, t % 2**64, nt)
+                sample(mode, 1, 2, 1, 2, first=-1)
+                sample(mode, 1, 2, 1, 2, second=-1)
+                sample(mode, 1, 10**9, 2, 0)
+                sample(mode, 1, 0, 1, 10**9)
+                sample(mode, 2**63, 1, 2**63, 2)
+                sample(mode, 2**63 - 1, 0, 2**63, 1)
+                sample(mode, 2, 0, 1, 999999999)
+            # Neither the reader nor the signal makes progress.
+            for mode in (2, 4):
+                sample(mode, 5, 123, 20, 123)
+                sample(mode, 5, 123, 5, 124, second=-1)
+        self.assertEqual(len(cases), 165)
+        compare(PLASM, cases)
+
     def test_wave64_refusal(self):
         for gpu, limit in [("gfx950", 160 * 1024), ("gfx942", 65536), ("gfx90a", 65536)]:
             with self.subTest(gpu=gpu):
@@ -1141,6 +1191,14 @@ kfd_fini:
                     )
         compare(PLASM, cases)
 
+    def reclaim_probe(self, obj, gpu):
+        result = subprocess.run(
+            [self.link_probe(obj)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=5
+        )
+        self.assertNotEqual(result.returncode, 2, f"{gpu}: missing PM4 reservation fence with 832 unread words")
+        self.assertEqual(result.returncode, 0, f"{gpu}: PM4 reclaim or late completion failed")
+        return result.stdout
+
     def test_pm4_late_fence(self):
         for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1250"):
             runtime = ROOT / f"arch/{gpu}/runtime"
@@ -1161,7 +1219,7 @@ kfd_fini:
                     f"PROBE_RECLAIM_LDS={0 if gpu == 'gfx1250' else 1025}",
                 ],
             )
-            output = subprocess.check_output([self.link_probe(obj)], timeout=5, stderr=subprocess.STDOUT)
+            output = self.reclaim_probe(obj, gpu)
             self.assertIn(b"0000000000000001", output)
 
     def test_c_callers(self):
@@ -1542,7 +1600,7 @@ kfd_fini:
                 includes=runtime,
                 defines=["KFD_RING_SIZE=4096", "PROBE_RECLAIM", f"PROBE_RECLAIM_LDS={reclaim}"],
             )
-            raw = subprocess.check_output([self.link_probe(obj)], timeout=5)
+            raw = self.reclaim_probe(obj, target.name)
             words = struct.unpack(f"<{len(raw) // 4}I", raw)
             self.assertEqual(words[-8:], (0xC0017602, 0x207, 256, 0xC0031502, 2, 1, 1, 0x8005))
             self.assertIn(0x1234, words)

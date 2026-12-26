@@ -234,7 +234,7 @@ HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_cb.o $(BUILD)/main_serve.o $(BUILD)/g
              $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS) \
              $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
 .PHONY: verify-host verify-frames
-verify-frames: $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o
+verify-frames: $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o $(BUILD)/kfd.o
 	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o
 
 verify-host: $(HOST_OBJS) verify-frames

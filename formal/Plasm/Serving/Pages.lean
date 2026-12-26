@@ -178,4 +178,177 @@ theorem pin_saturated (counts : List Nat) (full : 4294967295 ∈ counts) :
     contradiction
   · rfl
 
+/-- The node table stays fixed between the preflight and the update pass.
+    Parent index 0xffffffff marks the end of the path. -/
+structure PinTree where
+  size : Nat
+  live : Nat → Bool
+  parent : Nat → Nat
+  count : Nat → Nat
+
+def pinWalk (t : PinTree) : Nat → Nat → Option (List Nat)
+  | 0, _ => none
+  | fuel + 1, i =>
+    if i < t.size ∧ t.live i ∧ t.count i < 4294967295 then
+      if t.parent i = 4294967295 then some [i]
+      else (pinWalk t fuel (t.parent i)).map (i :: ·)
+    else none
+
+/-- Nonempty, exact leaf-to-root chain with room for one reader. -/
+def pinChain (t : PinTree) : Nat → List Nat → Prop
+  | _, [] => False
+  | i, j :: tail =>
+    i = j ∧ i < t.size ∧ t.live i = true ∧ t.count i < 4294967295 ∧
+      if t.parent i = 4294967295 then tail = [] else pinChain t (t.parent i) tail
+
+theorem pin_walk_iff (t : PinTree) (fuel i : Nat) (path : List Nat) :
+    pinWalk t fuel i = some path ↔ pinChain t i path ∧ path.length ≤ fuel := by
+  induction fuel generalizing i path with
+  | zero => cases path <;> simp [pinWalk, pinChain]
+  | succ fuel ih =>
+    by_cases ok : i < t.size ∧ t.live i ∧ t.count i < 4294967295
+    · rw [pinWalk, ite_eq_left ok]
+      by_cases stop : t.parent i = 4294967295
+      · cases path <;> simp [pinChain, stop, ok.1, ok.2.1, ok.2.2] <;> grind
+      · cases path <;> simp [pinChain, stop, ok.1, ok.2.1, ok.2.2, Option.map_eq_some_iff, ih] <;> grind
+    · rw [pinWalk, ite_eq_right ok]
+      cases path <;> simp [pinChain] <;> grind
+
+private theorem pin_chain_unique {t : PinTree} {i : Nat} {p q : List Nat}
+    (x : pinChain t i p) (y : pinChain t i q) : p = q := by
+  induction p generalizing i q with
+  | nil => simp [pinChain] at x
+  | cons a p ih =>
+    cases q with
+    | nil => simp [pinChain] at y
+    | cons b q =>
+      simp only [pinChain] at x y
+      obtain ⟨rfl, _, _, _, xp⟩ := x
+      obtain ⟨rfl, _, _, _, yq⟩ := y
+      split at xp <;> rename_i h
+      · rw [ite_eq_left h] at yq
+        rw [xp, yq]
+      · rw [ite_eq_right h] at yq
+        rw [ih xp yq]
+
+private theorem pin_chain_suffix {t : PinTree} {i j : Nat} {p : List Nat}
+    (x : pinChain t i p) (mem : j ∈ p) :
+    ∃ q, pinChain t j q ∧ q.length ≤ p.length := by
+  induction p generalizing i with
+  | nil => simp at mem
+  | cons a p ih =>
+    rcases List.mem_cons.mp mem with eq | inside
+    · have head := x
+      rw [pinChain] at head
+      have h : i = a := head.1
+      rw [eq, ← h]
+      exact ⟨_, x, Nat.le_refl _⟩
+    · rw [pinChain] at x
+      obtain ⟨_, _, _, _, parent⟩ := x
+      split at parent
+      · simp [parent] at inside
+      · obtain ⟨q, chain, len⟩ := ih parent inside
+        exact ⟨q, chain, Nat.le_trans len (Nat.le_succ _)⟩
+
+theorem pin_chain_distinct {t : PinTree} {i : Nat} {path : List Nat}
+    (chain : pinChain t i path) : path.Nodup := by
+  induction path generalizing i with
+  | nil => simp
+  | cons a path ih =>
+    have full := chain
+    rw [pinChain] at chain
+    obtain ⟨rfl, _, _, _, parent⟩ := chain
+    split at parent
+    · simp [parent]
+    · refine List.nodup_cons.mpr ⟨?_, ih parent⟩
+      intro mem
+      obtain ⟨q, suffixChain, len⟩ := pin_chain_suffix parent mem
+      rw [pin_chain_unique suffixChain full, List.length_cons] at len
+      omega
+
+private theorem member_bounds {t : PinTree} {i j : Nat} {p : List Nat}
+    (x : pinChain t i p) (mem : j ∈ p) :
+    j < t.size ∧ t.live j = true ∧ t.count j < 4294967295 := by
+  obtain ⟨q, chain, _⟩ := pin_chain_suffix x mem
+  cases q with
+  | nil => simp [pinChain] at chain
+  | cons a q =>
+    rw [pinChain] at chain
+    exact ⟨chain.2.1, chain.2.2.1, chain.2.2.2.1⟩
+
+theorem pin_walk_capacity (t : PinTree) (i : Nat) (path : List Nat) :
+    pinWalk t t.size i = some path ↔ pinChain t i path := by
+  rw [pin_walk_iff]
+  refine ⟨fun h => h.1, fun chain => ⟨chain, ?_⟩⟩
+  have size := (pin_chain_distinct chain).length_le_of_subset
+    (l₂ := List.range t.size) (fun _ mem => List.mem_range.mpr (member_bounds chain mem).1)
+  simpa using size
+
+/-- Count projection of the second pass. Each visit increments one node. -/
+def applyPins (counts : Nat → Nat) : List Nat → Nat → Nat
+  | [], j => counts j
+  | k :: rest, j => if k = j then applyPins counts rest j + 1 else applyPins counts rest j
+
+def pinTree (t : PinTree) (i : Nat) : (Nat → Nat) × Bool :=
+  match pinWalk t t.size i with
+  | none => (t.count, false)
+  | some path => (applyPins t.count path, true)
+
+private theorem apply_distinct (counts : Nat → Nat) (path : List Nat) (j : Nat)
+    (unique : path.Nodup) :
+    applyPins counts path j = if j ∈ path then counts j + 1 else counts j := by
+  induction path with
+  | nil => simp [applyPins]
+  | cons k path ih =>
+    obtain ⟨fresh, tail⟩ := List.nodup_cons.mp unique
+    rw [applyPins, ih tail]
+    by_cases h : k = j
+    · subst k
+      simp [fresh]
+    · simp [h, Ne.symm h]
+
+theorem pin_tree_refusal (t : PinTree) (i : Nat) :
+    pinTree t i = (t.count, false) ↔ ¬ ∃ path, pinChain t i path := by
+  unfold pinTree
+  cases h : pinWalk t t.size i with
+  | none =>
+    refine ⟨fun _ => ?_, fun _ => rfl⟩
+    rintro ⟨path, chain⟩
+    rw [(pin_walk_capacity t i path).mpr chain] at h
+    contradiction
+  | some path =>
+    have chain := (pin_walk_capacity t i path).mp h
+    simp [show ∃ p, pinChain t i p from ⟨path, chain⟩]
+
+theorem pin_tree_acquired {t : PinTree} {i : Nat} {path : List Nat}
+    (chain : pinChain t i path) :
+    (pinTree t i).2 = true ∧
+    (∀ j ∈ path, (pinTree t i).1 j = t.count j + 1 ∧ (pinTree t i).1 j < 2^32) ∧
+    (∀ j, j ∉ path → (pinTree t i).1 j = t.count j) ∧
+    pinPath (path.map t.count) = (path.map (pinTree t i).1, true) := by
+  unfold pinTree
+  rw [(pin_walk_capacity t i path).mpr chain]
+  have exactCount := fun j => apply_distinct t.count path j (pin_chain_distinct chain)
+  refine ⟨rfl, ?_, ?_, ?_⟩
+  · intro j mem
+    have bound := (member_bounds chain mem).2.2
+    simp [exactCount, mem]
+    omega
+  · intro j absent
+    simp [exactCount, absent]
+  · have nonempty : path ≠ [] := by
+      intro empty
+      simp [empty, pinChain] at chain
+    have space : (path.map t.count).all (fun n => n < 4294967295) = true := by
+      apply List.all_eq_true.mpr
+      intro n mem
+      obtain ⟨j, inside, rfl⟩ := List.mem_map.mp mem
+      exact decide_eq_true (member_bounds chain inside).2.2
+    rw [pinPath, ite_eq_left ⟨by simpa using nonempty, space⟩, List.map_map]
+    have same : path.map (Nat.succ ∘ t.count) = path.map (applyPins t.count path) := by
+      apply List.map_congr_left
+      intro j mem
+      simp [exactCount, mem]
+    exact congrArg (fun xs => (xs, true)) same
+
 end Plasm.Pages

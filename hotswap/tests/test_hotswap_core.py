@@ -143,6 +143,18 @@ def reseal(bundle: bytearray) -> bytes:
     return bytes(bundle)
 
 
+def rejected_pm4_image(aql: bytes) -> bytes:
+    """Construct a forbidden gfx1250 PM4 image solely to test the independent loader check."""
+    t = kbundle.TARGETS["gfx1250"]
+    h = dict(zip(kbundle.HDR_FIELDS, kbundle.HDR_STRUCT.unpack_from(aql, kbundle.KB_HDR_OFF)))
+    assert h["target"] == t.ident and h["queue"] == kbundle.AQL and (h["lds_bytes"] or h["lds_dyn_max"])
+    h["queue"] = kbundle.PM4
+    h["rsrc2"] = kbundle.fold_lds(t, kbundle.PM4, h["rsrc2"], h["lds_bytes"])
+    image = bytearray(aql)
+    kbundle.HDR_STRUCT.pack_into(image, kbundle.KB_HDR_OFF, *(h[field] for field in kbundle.HDR_FIELDS))
+    return reseal(image)
+
+
 def receipt_for(data: bytes, ruleset: int = kbundle.KB_RULESET_HASH, magic: int = kbundle.KR_MAGIC,
                 version: int = kbundle.KR_VERSION) -> bytes:  # fmt: skip
     """What the trusted host would hold for `data` had its gate accepted it (this test plays that host)."""
@@ -1317,13 +1329,13 @@ def main() -> None:
     zero_desc, zero_code = assemble(g1250, tiny_kernel(g1250), "k_tiny", BUILD / "k_tiny_gfx1250_zero.o")
     by_queue = {}
     for queue, backend in ((kbundle.KB_Q_PM4, "hs_mock_backend_2"), (kbundle.KB_Q_AQL, "hs_mock_backend_gfx1250_aql")):
-        gold = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=True, generation=0, queue=queue, **common)
-        cand = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=False, generation=1, queue=queue, **common)
+        gold = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=True, generation=0, queue=kbundle.AQL, **common)
+        cand = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=False, generation=1, queue=kbundle.AQL, **common)
         fq = Fixture(lib, backend=backend)
         assert fq.init() == 0 and fq.d(L["HSX_QUEUE"]) == queue
         if queue == kbundle.KB_Q_PM4:
-            # The header arithmetic is defined offline. Even a correctly
-            # folded image must be refused for installation on this queue.
+            # Supply a matching test receipt for a pair the verifier refuses.
+            gold, cand = rejected_pm4_image(gold), rejected_pm4_image(cand)
             assert kbundle.parse_header(cand)["rsrc2"] == kbundle.parse_descriptor(cand)["rsrc2"] | (2 << 15)
             assert fq.golden_add(3, gold) == E["LDS"]
             gold = kbundle.pack_bundle(

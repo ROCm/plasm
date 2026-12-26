@@ -52,7 +52,8 @@ LLVM 22 and the SHA-256 checked LLVM 23.1.8 release decoder for gfx1250. Ubuntu
 LLVM 22.1.2 does not decode the WMMA scale prefix in the gfx1250 smoke
 test. LLVM 23.1.8 rejects some gfx1201 QSA and prefill assembly operands.
 A third job runs `make test-cpu`, including the Linux and firmware device
-models. It uses the matching tools in the digest-pinned ROCm 7.2 image
+models. It also runs the DSV4.1 host suite on the CPU, using the
+hash-checked tokenizer and LLVM 23.1.8 assembler for H32. It uses the matching tools in the digest-pinned ROCm 7.2 image
 for Ubuntu 24.04 and builds NASM 3.01 from pinned source. The NASM check
 covers the generated archive bytes. A repack of the same commit will stop
 the job until the replacement archive is verified and the digest reviewed.
@@ -66,6 +67,56 @@ Python client and tokenizer comparisons depend on optional libraries.
 The template provenance regression measures process CPU time for rendering
 and flattening. Wall time depends on how often the worker is scheduled.
 This is a host algorithm cost check with machine-dependent thresholds.
+
+### Extended build matrix
+
+Use `make verify-matrix` in a Git checkout to test the standard assembly
+build, strict gfx1250, real gfx1100 and gfx1151 translations, and the
+DSV4.1 host suite. The [driver](../toolchain/verify/matrix.py) uses a
+fresh directory for each group, copies the tracked working files and
+checks their content before and after the builds. Include new sources
+in the index. Untracked files and old build outputs are excluded. The
+log lists the commands, tool paths, selected tool digests and digests
+of final images and executable files. Save the complete log with the
+revision and tool versions. An inventory cannot show what ran on a GPU
+or recover intermediate outputs overwritten at the same path.
+
+The translation group checks 99 Qwen4 entries on each of gfx1100 and
+gfx1151, the two gfx1151 prefill source overlays and their object, and
+17 Muse Glimmer entries plus five native gfx1151 kernels. It requires
+the offline census helper and NASM to agree on the gfx1201 bytes for
+all 215 translations. It compares the translated Muse inputs with
+the copies in the engine build, links both the CLI and server and
+checks calls in both entry objects. The native kernels use a separate
+assembler and decode check. These are build checks. They do not
+establish numerical equivalence between architectures.
+
+Point `LLVM` to the ROCm 7.2 LLVM bin directory and `LLVM_NEXT` to
+an LLVM 24 bin directory for the full matrix. Use GCC 14 or newer
+and the other assembly dependencies above. The gfx1151 translation
+uses the newer tools. The native kernels use the ROCm tools. Install
+`tokenizers` 0.23.3 and set `DSV41_MODEL` to a directory containing
+the tokenizer.json from DeepSeek-V4.1-Flash at revision
+`314113f8a7dadb388215396ba5fbee2c610a04d6`. No model weights are
+needed. The build does not fetch assets. Set `JOBS` for parallel
+assembly, with a default of two.
+
+`make verify-dsv41-host` runs just that group. It checks the generated
+Engram table digest, builds the blobs, decodes the assembled segment
+copy and invokes the complete local `host test` target. The CPU tests
+use a fake device and host references. The matrix also links the real
+device server. It checks missing model inputs with parallel enqueue off
+and the earlier refusal of nonzero parallel enqueue. Each invocation
+ends in argument validation. These checks do not qualify the binaries
+on gfx1250. The H32 kernel needs an assembler supporting
+`instprefsize`. The other GPU compilation steps in this existing
+suite use the matched ROCm compiler, assembler and linker. Regenerating
+the offload assembly from its reference is a separate maintainer step.
+
+`make verify` also includes Ergo serving kernel checks, ALU hazards,
+the required kernel list, the static executable and the call stack
+reachable in its entry object. These checks also run for strict gfx1250.
+The ordinary assembly targets require neither Lean nor tokenizer files.
 
 [System V stack tests](../tests/verification/test_abi.py) track the exact
 stack offset through direct branches in all eight single-device KFD
@@ -96,6 +147,12 @@ The raw fence-loss path resumes at the depth of the saved stack, assuming
 the saved pointer survives. The five inference image targets in the
 [firmware build](../baremetal/Makefile) run the same direct branch check.
 Each check uses a symbol map from a second, byte-identical assembly.
+The tests assemble a [small image](../tests/verification/efi_frames.asm)
+with one call reachable only through the backend table. They require all
+25 calls and reject a changed callback offset, two wrong saved values,
+a shortened quantizer frame and incorrect tap capture. An [ELF fixture](../tests/verification/raw_unwind.asm)
+also moves the Linux stack save, restore or both to the wrong BSS slot.
+These controls exercise the checker without executing either fixture.
 
 | EFI image | Reachable call sites in the checked build | Direct calls into the compiled drafter |
 | --- | ---: | ---: |
@@ -106,6 +163,17 @@ Each check uses a symbol map from a second, byte-identical assembly.
 | Qwen4 DFlash2 | 1,004 | 9 |
 | Qwen4 EXL3 INT8 | 911 | 6 |
 | Qwen4 EXL3 INT8 B16 | 946 | 9 |
+
+In the DFlash2 and two EXL3 images, the checker decodes the complete
+tap capture block in `q4_verify_b8_body`. It checks the layer filters,
+the stack save above the padding, each load of the destination pointer
+from that save, the source address, the length, the copy dispatch and
+the final stack restore. DFlash2 and EXL3 INT8 each copy eight tokens.
+EXL3 INT8 B16 copies fifteen. An interior branch, swapped pad or
+different source stride fails the check. This assumes valid incoming
+base addresses and callees that preserve the saved slot. Other stack
+loads and the actual values of those addresses still require separate
+checks.
 
 The checks found misaligned calls in the shared console, driver helpers,
 ring management, backend and inference bodies. The repaired mapper
@@ -174,7 +242,8 @@ sites in the stated build. They can change with the configuration.
 | gfx1201 | Muse Glimmer default and continuous batching | 157, 156 |
 | gfx1201 | Muse Glimmer TP1 standalone and serving | 184, 160 |
 | gfx1201 | Muse Glimmer TP2, TP4 and TP8 standalone and serving | 188, 164 for each pair |
-| gfx1250 | Ergo, GLM-5.3 744B and GLM-5.3 Flash | 146, 125, 176 |
+| gfx1250 | Ergo standalone and serving | 146, 134 |
+| gfx1250 | GLM-5.3 744B and GLM-5.3 Flash | 125, 176 |
 | gfx1250 | Kimi K3 and MiniMax M3.1 | 52, 135 |
 | gfx1250 | Muse Spark and its DFlash2 benchmark | 546, 60 |
 
@@ -188,7 +257,14 @@ The resolver test assembles all five copies of `mp_resolve_path` and
 checks their six call sites under ordinary System V entry.
 
 The DFlash2 and EXL3 checks include the layer loops, checkpoint copies
-and timing helpers. The CPU drafter variants use the assembly objects
+and timing helpers. For the Qwen4 DFlash2 absorb and draft loops the
+checker inspects the decoded layer-pointer and ring-start stack operands.
+For gfx1250 GLM Flash it checks the seven FP8 calls that pass K on the
+stack and the corresponding load after five pushes in the common helper.
+These checks depend on the named local symbols and current instruction
+patterns. They do not track arbitrary stack contents or live flags.
+Pre-switch EFI console and loader calls and exception entry are outside
+the private-stack check. The CPU drafter variants use the assembly objects
 before the linker renames `_start`. Their C bridge must jump to that
 entry on a 16-byte aligned stack. The check starts at the assembly
 entry and does not follow the C code. The five dense test harnesses
@@ -225,29 +301,56 @@ python3 -I ../../../../toolchain/verify/x86_stack.py build/main.o
 
 ### Caller coverage and limits
 
-A clean standard matrix produced 88 object paths under `arch/` with a
-global `_start`. The checks include all 88. They run on each of the
-11 gfx1151 link configurations before the next build overwrites the
+A clean standard matrix produced 89 object paths under `arch/` with a
+global `_start`, including the Ergo serving entry. The checks
+include all 89. They run on each of the 11 gfx1151 link configurations before the next build overwrites the
 same two object paths. Checking just the final pair would miss the three
 calls from `run_draft_lmh` in each of the ten configurations that use the
 draft screen. Those links use placeholder kernels and must
 never be executed. The separate gfx1100 link script checks its six
 configurations the same way. It is outside the standard matrix. The
-checks start from the entry object alone.
-They do not visit every routine in other objects, prove argument or
-register values, check every possible flag combination or establish
-end-to-end ABI conformance.
+checks start from the entry object alone. Test-only sources outside the
+matrix include Qwen4 unit tests on gfx1030 and gfx1201, gfx11 prefill
+tests, signal stubs, the prompt lookup test and verification probes.
+
+The entry checks do not follow calls into linked loaders, tokenizers or
+serving libraries. Such calls can also reach a callback in the original
+entry object, such as `muse_serve_get_logits_local`. Misaligned stacks
+in these paths can affect callees in the queue and serving runtimes.
+Passing the entry checks cannot establish end-to-end ABI conformance,
+argument values or behavior across all build flags.
+
+One known exception is the linked gfx1250 Muse server. Given System V
+entry to `muse_serve_loop`, its six pushes leave RSP at 8 modulo 16 at
+the call to `sv_cb_run_engine`. Under System V entry to
+`muse_cb_dflash2_step`, its six pushes and 48-byte frame likewise leave
+RSP at 8 before `muse_cb_init` and two `kfd_mgpu_enqueue_sys` calls.
+An incoming misalignment can cancel an outgoing one on a particular
+path. A passing entry check cannot certify these linked functions or
+establish that all callers meet the KFD entry assumption.
 
 For engine objects and the seven EFI images above, the checker follows
-the registers pushed at each
-stack offset and keeps different save histories separate at a branch join.
+the registers pushed at each stack offset and keeps different save
+histories separate at a branch join.
 Outside the separately recognized decimal loops, each `pop` must consume a
 slot created by a `push`. A pop into RBX, RBP or R12 through R15 requires
-the same source register. A scratch register may receive another register's
-value. The EXL3 B16 firmware also pushes an eight-byte memory operand
-and must pop back to that same address. The DFlash2 timeout diagnostic
+the same source register. Engine scratch registers may receive another
+register's value. In firmware each register must instead match its saved
+source unless the [EFI checker](../toolchain/verify/efi_stack.py) lists
+the transfer by assembly label and pop order. For example, the field
+printer transfers RSI into RAX after printing the label. Swapping the two
+scratch restores in `puts` must fail. The EXL3 B16 firmware also pushes
+an eight-byte memory operand and must pop back to that same address. The DFlash2
+timeout diagnostic
 restores RAX before copying the low 32 bits of the ring read index to EBX
 for the twelve-dword dump.
+
+On gfx1201 and gfx1030, the EXL3 dense path saves five arguments above
+the alignment pad. It saves the split count and block shift before
+reading the arguments for the first dispatch. The checker compares
+the sequence of pushes, reads and releases through the reduction.
+The host fixture moves the pad past three pushes or selects a wrong
+input offset. Both edits leave calls aligned and must fail.
 
 For example, moving the alignment pad after the push of RDX in
 `qwen4_forward_token` leaves calls aligned but makes the pop into RAX read
@@ -418,7 +521,7 @@ describes the bundle ABI.
 | GPU | Wave | Queue | VGPRs per block | PM4 LDS unit in bytes | LDS limit in KiB |
 | --- | ---: | --- | ---: | ---: | ---: |
 | gfx1201 | 32 | PM4 | 8 | 512 | 64 |
-| gfx1250 | 32 | PM4 and AQL | 16 | 2,048 | 320 |
+| gfx1250 | 32 | PM4 (zero LDS only) and AQL | 16 | 2,048 (nominal) | 320 (AQL) |
 | gfx1151 | 32 | PM4 | 8 | 512 | 64 |
 | gfx1100 | 32 | PM4 | 8 | 512 | 64 |
 | gfx1030 | 32 | PM4 | 8 | 512 | 64 |
@@ -503,8 +606,11 @@ through 1,024. The packet uses the larger of fixed and requested LDS.
 `Launch.direct_lds` separates direct submission from offline encoding.
 The gfx1250 Linux direct path accepts only zero fixed and zero requested
 bytes. Any nonzero amount fails the batch before reservation, including
-on a cached program hit. The offline bundle table still uses 2,048-byte
-units. The separate AQL packet carries a byte count.
+on a cached program hit. Packing, checking and receipt issuance also
+require zero static size and zero dynamic maximum on this queue, even
+if the backend advertises dynamic LDS. This policy applies to all
+gfx1250 PM4 bundles. The 2,048-byte unit remains in the target table
+for arithmetic comparisons. The separate AQL packet carries a byte count.
 
 The encoding reference is LLVM revision
 `743e1b5d194ad0ee9a55a05d52e3756a67ae2f99`, in
@@ -617,8 +723,12 @@ The [loader probe](../tests/verification/test_hotswap.py) checks 14
 pairs of static size and dynamic maximum for each gfx1250 queue kind,
 including zero, the disputed boundaries and the target maximum. It
 compares the offline header with Lean independently of installation.
-A receipt can describe a nominal PM4 encoding that the loader refuses.
-Validation and staging reject nonzero PM4 bounds with `HS_E_LDS`.
+For a nonzero PM4 bound it requires the packer, structural check and
+receipt issuer to refuse the image. It then constructs a negative
+fixture from an AQL image, changing the queue, folding the nominal
+field, recomputing the checksum and supplying a matching synthetic
+receipt only in memory. Validation and staging must still return
+`HS_E_LDS`.
 The probe checks that rejection leaves the active entry intact and
 calls no mock operation. The separate core test also rejects a golden
 image with nonzero static LDS. For admitted images the probe checks
@@ -636,11 +746,32 @@ nor these mock launches qualify the gfx1250 field unit.
 [The AQL probe](../tests/verification/aql.asm) checks a packet at wrap, including
 grid, block, descriptor, argument pointer and LDS. The Wave64 caller supplies
 a valid rounded grid and total group segment size including the fixed minimum.
-At the headroom limit the runtime publishes the prefix, then waits up to
-2²⁸ pauses. This is an iteration bound, with no wall-clock guarantee. The model
-answers the instantaneous room question. A test hook checks the packet, producer,
-published position, doorbell and original spin bound. It advances the consumer
-or shortens the wait to two pauses. On gfx1250 it also checks the cached index
+On Wave64, if the read index leaves too little room, the writer publishes
+the prefix, samples Linux `CLOCK_MONOTONIC` and waits. The slow path
+samples time every 1,024 stalled polls and immediately before granting
+a slot. It refuses an interval of 15 seconds or more and keeps the
+2²⁸-pause limit, which can expire earlier. A free slot needs no clock
+read. Sync separately starts its completion timer after ringing the
+doorbell, checks every 65,536 polls and checks again on completion.
+It also retires the queue if its 32-bit poll counter wraps. A failed
+clock call, invalid sample or time before the start fails the wait.
+
+`Ring.wait_open_exact` relates the fractional-second borrow to an exact
+nanosecond interval. The [clock fixture](../tests/verification/wave64_deadline.asm)
+substitutes two Linux clock readings and selected consumer or signal
+updates. It checks argument registers, timeout, late progress, a delayed
+grant after two clock checks, and the retirement latch. The ordinary AQL
+probe runs with the real clock. It checks the packet, producer, published
+position, doorbell and original spin bound. It advances the consumer or
+shortens the wait to two pauses.
+
+These are separate sampled deadlines. They assume serialized queue
+ownership, a reliable clock and returning system calls and MMIO accesses.
+A descheduled thread cannot enforce an elapsed bound on return. The
+polling limits do not guarantee device progress, a whole-operation
+deadline, safe resource reuse or recovery.
+
+On gfx1250 the AQL probe also checks the cached index
 and sticky failure. The probe observes the previous carry behavior on
 a dropped live gfx1250 enqueue. That API remains void. Callers must
 check sync for batch failure. A timed-out gfx1250 signal retires the queue, as do
@@ -998,8 +1129,32 @@ cover exact increment, the 32-bit bound, count restoration and refusal
 without change on a stable list of distinct records. The [replay tests](../tests/verification/test_serving.py)
 seed boundary counts directly, compare host and path pins, check list
 membership and observe both caller failures. These checks assume a stable
-tree and an owner that releases each pin once after completion. They do
+tree and an owner that releases each pin once after completion. A
+full three-node tree checks that the traversal budget permits acquiring
+and releasing a valid path at capacity. They do
 not establish a workload that can accumulate billions of readers.
+
+The radix walk also has a separate proof. `Pages.pin_walk_iff` checks
+the walk against an exact chain of valid, in-range, unsaturated nodes
+ending at the null parent. No node can occur twice in such a chain.
+Consequently the node capacity suffices as the walk budget.
+`pin_tree_refusal` leaves every count unchanged when there is no such
+chain. `pin_tree_acquired` relates the second pass to the count model,
+including the counts outside the path. These results require stable
+parents and exclusive access. They cover counts only. They leave list
+updates, timestamp semantics, memory layout and completion to other checks.
+
+The host comparison enumerates 16,875 three-slot inputs, varying parent
+links, validity, saturation and the starting index. It also exercises
+an invalid ancestor before any cycle and ten chain and cycle examples
+with up to 256 slots. The synthetic slots have no LRU links. The test
+checks byte preservation on refusal and checks access stamps on success.
+Initialized tree tests exercise the lists separately. Each of the two
+cycle probes runs in its own child with a 30-second test timeout. A
+separate restore case trims an ancestor window page, confirms an
+approximate resume, saturates the remaining page and checks that undo
+returns a cold plan with all ten fields set, including a zero approximate
+flag. The timeout detects stalled tests and does not bound device progress.
 
 The [source inventory](../tests/verification/test_serving.py) checks named
 restore, page and pin clients in assembly and C-family files under `arch`,
@@ -1007,7 +1162,11 @@ restore, page and pin clients in assembly and C-family files under `arch`,
 production restore owner found. Page ownership passes through the pool,
 scheduler, radix tree, host tier and offload assembly. The [object
 check](../tests/verification/test_abi.py) examines the test and branch
-at all seven direct external retain calls in the selected objects. These
+at all seven direct retain calls and all four direct single-pin or
+path-pin calls in the selected objects. This includes two same-object
+calls without external relocations. The C tests declare these acquisition
+results with compiler warnings for unused results. The stress client
+aborts on a failed retain before it records the matched prefix. These
 checks do not cover generated or indirect users, other languages, aliases,
 unselected build variants or clients outside the tree. They cannot
 authenticate the owner of an arbitrary release.
@@ -1328,6 +1487,7 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `counts gpu word v s`, `registers gpu r1 r2 r3 v s a dv ds da` | Encode the low ten count bits of RSRC1 or check used and declared register counts against a bundle allocation. Use `engine-counts` and `engine-registers` with the same fields for the engine cap. |
 | `lds gpu queue word bytes`, `grid gpu queue n mul shr wg` | Resulting RSRC2 or active threads, workgroups and rounded thread count as in `hs_enqueue`. |
 | `aql-split words head` | Early and remaining packet counts for a recorded stream, or refusal on a partial packet or out-of-range input. |
+| `wait-open first second s ns t nt` | Two clock-success bits and two timespecs as unsigned 64-bit fields. Returns `ok` for valid samples with elapsed time in [0, 15 seconds), otherwise `refused`. |
 | `pm4-grid gpu threads wg`, `aql-room capacity headroom written read` | Whole workgroups for a direct PM4 call, or the AQL single-slot room verdict. |
 | `aql-packet gpu r2 n mul shr wg fixed requested` | Block size, rounded grid and maximum of fixed and requested LDS bytes. |
 | `copy n argN dst dstSize src srcSize read write ordered` | Active threads, rounded workgroups, copied bytes. `copy-args` takes the same inputs and returns the packed integer. `direct-copy gpu` followed by those inputs requires whole workgroups. |
@@ -1339,6 +1499,7 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `pages capacity` | `alloc`, `retain id`, `release id` report free count and each reference count. Replay caps the pool at 256 pages. `pages 1 refs` initializes one page with a 16-bit count for boundary tests. |
 | `restore` or `restore lastGeneration` | Start from an idle slot. `start queued refusedNext`, `complete id`, `cancel id`, `finish id` report generation, busy, pending and cancelled. |
 | `pin-path counts…` | A nonempty list of 32-bit counts in leaf-to-root order, or one ready host page. Returns success and the resulting counts. |
+| `pin-tree start` | Up to 256 records of `parent live count` in node order. Parent 4294967295 terminates the walk. Returns success and all resulting counts. |
 | `restore-id slot generation` | Positive signed ID or refusal. |
 | `renew held copies slots…` | Encode each slot as twice its generation plus a busy bit. Returns the cleared generations or refusal. In a `restore` history use `renew held copies` for the current slot. |
 | `retain-pair full window` | Input one reference count per pool. Returns a success bit and the resulting counts after both retains or compensation. |
@@ -1378,6 +1539,8 @@ copy image with 256 threads per group and 512 rounded threads.
   `batch gpu queue` or `copy gpu queue`.
   The `image-lds gpu queue fixed dynamic` query tests admission of a
   fixture with the two supplied LDS bounds and a matching receipt.
+  The negative PM4 fixtures use a synthetic receipt to exercise the
+  loader independently of verifier refusal.
   It returns `ok` or `denied`. For gfx1250 PM4 the generation-one
   history fixture uses zero static LDS so it can still be installed.
   The separate `fixed-batch required [checks...]` query takes a required

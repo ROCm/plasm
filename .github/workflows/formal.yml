@@ -109,7 +109,7 @@ jobs:
         run: |
           sources=(-o Dir::Etc::SourceList=sources.list.d/ubuntu.sources -o Dir::Etc::SourceParts=-)
           apt-get "${sources[@]}" update
-          apt-get "${sources[@]}" install -y --no-install-recommends autoconf automake binutils ca-certificates curl gcc git libc6-dev make perl python3 python3-jinja2 python3-numpy
+          apt-get "${sources[@]}" install -y --no-install-recommends autoconf automake binutils ca-certificates curl g++ gcc git libc6-dev libxml2 make perl python3 python3-jinja2 python3-numpy python3-filelock python3-fsspec python3-packaging python3-pip python3-requests python3-tqdm python3-typing-extensions python3-yaml zstd
       - name: Build NASM 3.01 for the hosted assembly fixtures
         env:
           SOURCE: ${{ github.server_url }}/netwide-assembler/nasm/archive
@@ -130,3 +130,29 @@ jobs:
           persist-credentials: false
       - name: Run CPU tests including both device models
         run: make test-cpu
+      - name: Get the H32 assembler and copy decoder
+        env:
+          RELEASE: ${{ github.server_url }}/llvm/llvm-project/releases/download/llvmorg-23.1.8
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 "$RELEASE/LLVM-23.1.8-Linux-X64.tar.zst" -o llvm.tar.zst
+          echo 'd14d3b1a4aa77813d489e79ea27c9dd8f9d560f6be416ece307dffaf8e3a4c0b  llvm.tar.zst' | sha256sum -c -
+          tar --no-same-owner --use-compress-program='zstd --long=30' -xf llvm.tar.zst LLVM-23.1.8-Linux-X64/bin/llvm-objdump LLVM-23.1.8-Linux-X64/bin/llvm-mc
+          "$RUNNER_TEMP/LLVM-23.1.8-Linux-X64/bin/llvm-objdump" --version
+      - name: Check the DSV4.1 host suite with the reference tokenizer
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LLVM_NEXT="$RUNNER_TEMP/LLVM-23.1.8-Linux-X64/bin"
+          export DSV41_MODEL="$RUNNER_TEMP/dsv41"
+          export PYTHONPATH="$RUNNER_TEMP/dsv41-python"
+          mkdir "$DSV41_MODEL"
+          python3 -m pip install --only-binary=:all: --require-hashes --no-deps --target "$PYTHONPATH" -r ci/dsv41-requirements.txt
+          url=$(python3 -c 'from huggingface_hub import hf_hub_url; print(hf_hub_url("deepseek-ai/DeepSeek-V4.1-Flash", "tokenizer.json", revision="314113f8a7dadb388215396ba5fbee2c610a04d6"))')
+          curl -fLsS --retry 3 "$url" -o "$DSV41_MODEL/tokenizer.json"
+          echo "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b  $DSV41_MODEL/tokenizer.json" | sha256sum -c -
+          make verify-dsv41-host > "$RUNNER_TEMP/dsv41.log" 2>&1 || {
+            tail -100 "$RUNNER_TEMP/dsv41.log"
+            exit 1
+          }
+          tail -1 "$RUNNER_TEMP/dsv41.log"
