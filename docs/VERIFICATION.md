@@ -1,6 +1,6 @@
 # Formal verification
 
-**Run `make check-formal` for the minimum full check.** It checks the Lean 4
+**Run `make check-formal` for the proof and replay suite.** It checks the Lean 4
 contracts and compares their executable predictions with CPU observations.
 A change to a kernel, queue or allocator can use
 the shared [Plasm library](../formal/Plasm/) on its own. The [HotSwap library](../formal/hotswap/HotSwap/)
@@ -13,7 +13,26 @@ The [comparisons](../tests/verification/) exercise specific paths with assembled
 code or fixed specification cases. The same passing test can establish a packet's
 contents while leaving its effect on hardware open.
 
-**Full coverage is still open.** For each stated contract we need a reviewed
+## Scope and follow-up PRs
+
+The scope of PR #166 is the Lean models, assembly checks, finite replay
+and fail-closed changes to the implementation. The target table covers
+eight architectures. Only gfx1201 has replacement backends. The raw
+fixture switches test kernels. The managed supervisors accept only
+golden selections. A separate hosted build accepts synthetic permits
+to test the decision rules. A test result or static receipt gives no
+authority to deploy a candidate.
+
+The following work is **deferred to follow-up PRs**.
+
+| Item | What is enforced or tested here | Deferred implementation or qualification |
+| --- | --- | --- |
+| D1 | The default controller denies `HM_PROMOTE` and `HM_RECOVER`. An emergency stops admission even when the drain succeeds. | Production live promotion and recovery outside `HS_TEST_PERMITS`, with a supervisor able to authorize non-golden images. |
+| D2 | The standard Qwen4 firmware checks its direct PM4 schedule. A separate supervisor checks batches against a supplied plan. | End-to-end Qwen4 inference through the managed hot-swap controller, including every writer and buffer lifetime. |
+| D3 | Gate 1 checks selected static properties. Lean models decisions on supplied reports and authority fields. | Gates 2–4 for contained trials, numerical parity and timing, plus a protected evaluator and signing authority. |
+| D4 | Replay checks selected checkpoint indices and modeled completion. EFI builds, simulated devices and earlier CPU-only guests have distinct coverage. | Checkpoint capture and restoration, service resumption and physical gfx1201 and gfx1250 bare-metal GPU qualification. |
+
+**Proof boundaries.** For each broader guarantee we need a reviewed
 statement and proof, a link to the implementing code for each applicable
 target and queue, and evidence for each assumption at its point of use. Examples
 include control of every writer, actual read progress, memory visibility, real
@@ -41,7 +60,7 @@ make check-formal
 
 `LLVM` names the directory containing `llvm-mc`, `llvm-objdump` and `llvm-objcopy`. It defaults to
 `/opt/rocm/llvm/bin`. For the Ubuntu 26.04 packages use
-`make check-formal LLVM=/usr/lib/llvm-22/bin`. The [workflow](../.github/workflows/formal.yml)
+`make check-formal LLVM=/usr/lib/llvm-22/bin`. The [formal workflow](../.github/workflows/formal.yml)
 runs this CPU suite on pull requests. The proofs and assembly jobs pin
 the Ubuntu 26.04 amd64 base image by digest. Their package installs
 still depend on the distribution repositories. The assembly job runs the
@@ -70,6 +89,12 @@ with machine-dependent limits. It also counts Python line executions in
 the span traversal on trees of 2,000, 4,000 and 8,000 properties. It
 checks the flattened spans and bounds the growth at each doubling.
 The counts exclude called functions and native work.
+
+The separate [build workflow](../.github/workflows/build.yml) runs the
+ten ordinary `verify-*` targets with the [shared toolchain
+action](../.github/actions/setup-toolchain/action.yml). It selects
+GCC 14, NASM 3.02, TheRock ROCm 10.2.0 and `PLASM_CPU_MARCH=znver4`.
+These builds use different tools from the formal workflow.
 
 ### Extended build matrix
 
@@ -107,8 +132,8 @@ assembly, with a default of two.
 `make verify-dsv41-host` runs just that group. It checks the generated
 Engram table digest, builds the blobs, decodes the assembled segment
 copy, MQA scorer and indexer top-k, and runs `make test` in the host
-directory. The CPU tests
-use a fake device and host references. The matrix also links the real
+directory. The CPU tests use a fake device and host references.
+The matrix also links the real
 device server. It checks missing model inputs with parallel enqueue off
 and the earlier refusal of nonzero parallel enqueue. Each invocation
 ends in argument validation. These checks do not qualify the binaries
@@ -116,8 +141,8 @@ on gfx1250. H32 and the MQA scorer need an assembler supporting
 `instprefsize`. The scorer also needs a decoder for scaled WMMA.
 The top-k kernel uses the ROCm compiler and assembler together. Its
 barrier test checks nine workgroup barriers and nine missing-wait
-mutations. Regenerating
-the offload assembly from its reference is a separate maintainer step.
+mutations. Regenerating the offload assembly from its reference is a
+separate maintainer step.
 
 `make verify` also includes Ergo serving kernel checks, ALU hazards,
 the required kernel list, the static executable and the call stack
@@ -248,7 +273,7 @@ sites in the stated build. They can change with the configuration.
 | gfx1201 | Muse Glimmer default and continuous batching | 157, 156 |
 | gfx1201 | Muse Glimmer TP1 standalone and serving | 184, 160 |
 | gfx1201 | Muse Glimmer TP2, TP4 and TP8 standalone and serving | 188, 164 for each pair |
-| gfx1250 | Ergo standalone and serving | 146, 134 |
+| gfx1250 | Ergo standalone and serving | 146, 138 |
 | gfx1250 | GLM-5.3 744B and GLM-5.3 Flash | 125, 176 |
 | gfx1250 | Kimi K3 and MiniMax M3.1 | 52, 135 |
 | gfx1250 | Muse Spark and its DFlash2 benchmark | 546, 60 |
@@ -748,7 +773,10 @@ Frozen clocks still exhaust the 32-bit gfx1201 counters, the
 2²⁸-pause AQL reservation limit or the shared budget of 65,536
 full groups of AQL completion polls. Partial groups can occur for
 each signal. A clock failure after observed progress still fails
-the wait.
+the wait. Completion first sampled at or after the deadline also fails.
+Descheduling alone can produce this result. The error cannot distinguish
+late completion from lost work. Stop submitting and independently establish
+quiescence before reusing the queue or any affected buffer.
 
 The [queue clock fixture](../tests/verification/queue_clock.asm)
 compares 154 synthetic histories with Lean, including conversion
@@ -1720,14 +1748,15 @@ the simulated M2 path. These include omitted, extra and substituted
 operations. This checks the two fixtures. It cannot establish a complete
 inference step or the lifetime of the buffers that the caller supplies.
 
-The [decision rule](../formal/Plasm/Factory/Decision.lean) requires ordered
+The modeled [decision rule](../formal/Plasm/Factory/Decision.lean) requires ordered
 admission, contained trial, numerical parity and timing reports. The permit
 must be current, independent of the author and bound to the exact installation,
 configuration, slot, contract, incumbent, publication sequence and policy in
-that session. A successful managed promotion consumes its permit even if the
-winner later changes back. A trusted catalog binds symbolic image IDs to
-immutable bytes and resource minima. A receipt alone gives no publication
-authority.
+that session. A successful promotion in the model consumes its permit even
+if the winner later changes back. The model assumes a trusted catalog
+binding symbolic image IDs to immutable bytes and resource minima. It
+assumes the truth of authentication, revocation and qualification inputs.
+The implementation has no such protected issuer.
 
 ### Supervisor interface and trust boundary
 
@@ -1737,7 +1766,11 @@ context. The fixed images use `HsManager`, `hsm_init` and `hsm_step`.
 The scheduled supervisor uses the larger manager and planned calls above.
 Supply a fresh nonzero session, configuration and policy ID. Both verified
 receipts and GPU read-only code are mandatory, as is the exact rule-set
-pin. Submit each request under exclusive supervisor ownership. A concurrent attempt returns busy. Retry a busy emergency.
+pin. The raw registry can disable receipt checking or accept any rule
+set with a zero pin. The managed admission test checks refusal of zero
+and changes in either half of the 64-bit pin. Submit each request under
+exclusive supervisor ownership. A concurrent attempt returns busy.
+Retry a busy emergency.
 Do not mix raw calls or another manager with this session.
 
 * Save the cell and serial from stage. Use both and the session for release

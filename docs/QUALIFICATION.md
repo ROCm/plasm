@@ -1,12 +1,22 @@
 # Qualifying a Plasm replacement
 
 **No current managed image can promote a candidate on a device.**
-The raw Linux and firmware stress tests switch known fixtures with
-different outputs. The managed images can test the golden path and
-refusal. The hosted tests can exercise promotion with synthetic records.
+The raw Linux test has switched known fixtures with different outputs.
+The corresponding firmware trace used a simulated GPU. The managed
+images can test the golden path and refusal. The hosted tests can
+exercise promotion with synthetic records.
 None supplies evidence from a protected evaluator. This procedure describes
 the additional work needed for a qualified trial under the
 [self-evolution proposal](SELF_EVOLUTION_RFC.md).
+
+The work below is [deferred to follow-up PRs](VERIFICATION.md#scope-and-follow-up-prs).
+It covers production live promotion and recovery outside synthetic tests
+and a supervisor able to select non-golden images (D1), end-to-end managed
+Qwen4 inference (D2), Gates 2–4 and protected evaluation and signing (D3),
+and checkpoint capture, restoration, service resumption and physical
+gfx1201 and gfx1250 bare-metal GPU qualification (D4). The checklist
+describes a future device trial. Passing the host suite does not authorize
+that trial.
 
 ## Identify the exact configuration
 

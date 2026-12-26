@@ -45,7 +45,9 @@ structure Permit where
   reports : List Report
   deriving Repr
 
-/-- Supplied by the trusted controller at publication, independently of the proposal. -/
+/-- The model assumes independent, truthful values for these fields and
+    authentication flags. Gates 2–4 and protected evaluation and signing
+    are deferred to follow-up PRs (D3). -/
 structure Authority where
   now : Nat
   author : Nat
@@ -114,8 +116,8 @@ theorem cannot_replay {a a' : Authority} {s s' : Subject} {p : Permit}
   have next := (authorization again).2.2.2.1
   exact changed (congrArg Subject.sequence (next.symm.trans old))
 
-/-- Gate 4 uses positive, independently measured medians. Cross multiplication
-    keeps the two-percent boundary exact even for short samples. -/
+/-- Compare supplied durations at the inclusive two-percent threshold.
+    This arithmetic neither collects medians nor produces a timing report. -/
 def faster (candidate incumbent : Nat) : Bool :=
   decide (0 < candidate ∧ 100 * candidate ≤ 98 * incumbent)
 

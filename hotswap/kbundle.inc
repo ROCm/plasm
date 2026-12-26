@@ -11,23 +11,20 @@
 ;   +0x040 .. +0x0FF   192-byte bundle header (this file), sealed by a CRC-32C
 ;   +0x100 ..          machine code (entry offset is always 256)
 ;
-; Bytes 64..255 are zero padding in the legacy kernel blobs, which every
-; runtime ignores, so a bundle is also a valid legacy blob: the address of a
-; bundle IS a kernel descriptor address for kfd_enqueue on all eight targets.
+; The header occupies the padding of a blob with a 256-byte entry offset.
+; Using the descriptor address directly does not acquire a registry lease.
 ;
 ; Everything a launch needs travels with the code and is published by one
 ; pointer: RSRC1, RSRC2 (static LDS folded in for a PM4 queue), RSRC3, the wave
 ; size, the LDS, scratch and kernarg sizes, the launch shape and the generation.
-; Nothing is kept in separately updated fields, so a swap can never pair new
-; code with old resources.
+; The caller must keep installed code immutable and serialize publication
+; with dispatch through the admission gate.
 ;
-; Trust boundary. A bundle is untrusted data: nothing inside it can vouch for
-; it. The CRC detects damage, not forgery, and the header's rule-set field only
-; says what the producer claims. That an image passed the static gate is stated
-; by a RECEIPT (KR_*): a separate record the trusted host produces when its
-; verifier (toolchain/verify/kbundle.py) accepts the image, and hands to the
-; loader next to the image. The receipt names the rule set and binds to the
-; exact bytes by SHA-256; the loader recomputes the digest itself.
+; The CRC and the header's rule set come from the producer. Under
+; HS_POL_REQUIRE_VERIFIED the loader checks a separate receipt (KR_*)
+; against the image digest and any configured nonzero rule-set pin.
+; Managed initialization requires the exact pin. Anyone can issue a receipt.
+; Trust in the issuer and protection of the records are external obligations.
 ;
 ; The same layout is defined for the tools in toolchain/verify/kbundle.py
 ; (which builds, checks and seals bundles); the two are compared by

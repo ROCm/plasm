@@ -2,6 +2,15 @@
 
 Zero-libc x86-64 NASM serving primitives and an optional C11 OpenAI HTTP/1.1 + SSE server library shared across all Plasm targets (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and future backends).
 
+These APIs manage page and request lifetimes. A restored KV page
+does not establish a recoverable inference checkpoint. Work
+[deferred to follow-up PRs](../docs/VERIFICATION.md#scope-and-follow-up-prs)
+includes production live promotion and recovery beyond the golden-only
+supervisor (D1), end-to-end managed Qwen4 inference (D2), Gates 2–4 and
+protected evaluation and signing (D3), and checkpoint capture, restoration,
+service resumption and physical gfx1201 and gfx1250 bare-metal GPU
+qualification (D4).
+
 ## Migration for retain and pin callers
 
 Update declarations and rebuild the entire serving library and its clients together.

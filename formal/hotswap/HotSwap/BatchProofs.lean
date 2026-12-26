@@ -176,8 +176,8 @@ private theorem published {c : Config} {s : State} {r : Resident} {a : Authority
   exact ⟨approved.1, approved.2.2.2⟩
 
 open Plasm.Factory in
-/-- A successful publication consumes its permit, even if later changes return
-    to the same winner or reset the table epoch to zero. -/
+/-- A successful promotion in the model prevents reuse of that permit in
+    the session even after returning to the same winner or table epoch. -/
 theorem one_use {c : Config} {s : State} {r : Resident} {a : Authority} {p : Permit} {o : Outcome}
     (ok : (step c s (.control (.promote r a p o))).2 = .control .ok)
     (es : List Event) (next : Resident) (a' : Authority) (o' : Outcome) :
@@ -365,7 +365,8 @@ private theorem remains_golden (c : Config) (s : State) (e : Event)
     simp only [withoutAuthority, step]
     repeat' first | exact h.2 | split
 
-/-- A staged image cannot be dispatched by an authority-free controller. -/
+/-- From the initial state, the default managed model can emit only the
+    golden record for the requested slot. This excludes raw registry calls. -/
 theorem golden_packet (c : Config) (es : List Event) {k : Token} {i n lds : Nat}
     {room flush : Bool} {r : Record}
     (ok : (withoutAuthority c (Plasm.run (withoutAuthority c) {} es)
@@ -375,8 +376,9 @@ theorem golden_packet (c : Config) (es : List Event) {k : Token} {i n lds : Nat}
   obtain ⟨_, _, _, _, _, snap, record, _⟩ := one_snapshot inv.1 ok
   simpa [snap, read, inv.2] using record
 
-/-- Managed operation, slot, pinned argument address, count and requested LDS.
-    The supervisor provides the ordered list before opening the batch. -/
+/-- Operation, slot, argument address, count and requested LDS. The caller
+    must supply the complete plan and pin the arguments through last use.
+    Managed Qwen4 inference is deferred to a follow-up PR (D2). -/
 abbrev Submission := Nat × Nat × Nat × Nat × Nat
 
 /-- Project the current token's submissions onto their request fields and

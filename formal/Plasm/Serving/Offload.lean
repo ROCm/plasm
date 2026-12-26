@@ -5,8 +5,9 @@ import Plasm.History
 
 namespace Plasm.Offload
 
-/-- One restore slot in one session. Retire this session before a generation repeats.
-    Each pending copy has a distinct, truthful, exactly-once completion. -/
+/-- One KV restore slot in one epoch. Assume a distinct, truthful,
+    exactly-once completion for each pending copy. This is page ownership.
+    Service checkpoint capture and restoration are deferred to follow-up PRs (D4). -/
 structure State where
   generation : Nat := 0
   busy : Bool := false

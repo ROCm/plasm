@@ -8,8 +8,9 @@ namespace HotSwap.Managed
 
 open Plasm
 
-/-- An engine checks the selected image against its expected operation under the
-    same admission lock. A refused copy fails the batch just like lack of room. -/
+/-- The managed copy fixture checks the selected record under the admission
+    lock. Failure of a current, open token's copy check loses the batch.
+    This event models admission only. It does not execute the kernel. -/
 def copyEvent (c : Config) (s : State) (key : Token) (slot contract : Nat)
     (req : Copy.Request) (room : Bool) : Event :=
   let r := read c s.core.active slot

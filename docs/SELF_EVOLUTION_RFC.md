@@ -2,17 +2,27 @@
 
 - **Status:** Draft / Proposed
 - **Target Silicon:** AMD Zen 5 (`x86-64` AVX-512 / VNNI) + AMD RDNA4 (`gfx1201`, Navi 48 — Radeon AI PRO R9700 / RX 9070 XT)
-- **Runtimes:** Zero-`libc` Linux (`/dev/kfd` + `mmap`) and Zero-Linux Bare-Metal UEFI (`BOOTX64_PLASM.EFI`)
+- **Proposed runtimes** include zero-`libc` Linux (`/dev/kfd` and `mmap`) and bare-metal UEFI.
 
 ---
 
-**Scope of this proposal.** The diagrams, latency targets and performance
-comparison describe the proposed system. The [current registry](HOTSWAP.md)
-has [Linux device results](VERIFICATION_EVIDENCE.md) for known test
-kernels. The UEFI replacement path has CPU simulation and guest tests.
-Physical boot with a GPU, containment, recovery, whole-step parity and
-protected promotion remain [unqualified](QUALIFICATION.md). The managed
-images refuse candidate promotion.
+**Proposal and implementation status.** The diagrams, interfaces,
+latency targets, evaluation stages and rollout below are design proposals.
+The current [registry](HOTSWAP.md) has [Linux device observations](VERIFICATION_EVIDENCE.md)
+for known raw fixtures and managed golden copies. The firmware tests
+use a simulated GPU. A separate CPU-only guest checks boot paths.
+The default controller refuses
+`HM_PROMOTE` and `HM_RECOVER`. Only a separate conformance build accepts
+synthetic permits or restoration claims.
+
+The following work is [deferred to follow-up PRs](VERIFICATION.md#scope-and-follow-up-prs).
+
+- **D1** covers production live promotion and recovery with a supervisor
+  able to select non-golden images.
+- **D2** covers end-to-end Qwen4 inference through the managed controller.
+- **D3** covers Gates 2–4, a protected evaluator and signing authority.
+- **D4** covers checkpoint capture and restoration, service resumption and
+  physical gfx1201 and gfx1250 bare-metal GPU qualification.
 
 ## 1. Motivation
 
@@ -20,14 +30,21 @@ Plasm runs `Qwen4-35B-A3B` directly on AMD silicon—both over Linux `/dev/kfd` 
 
 However, hand-tuning kernels across changing model architectures, quantization formats (e.g., `Q4_K`, `Q8_0`, `IQ4_XS`, `EXL3` trellis), batch sizes, and coupled CPU+GPU speculative decoding pipelines (`DFlash2`) is bottlenecked by human iteration speed.
 
-This RFC defines a **clean-room, zero-external-toolchain self-evolution architecture** that allows Plasm to **profile, rewrite, verify, benchmark, and atomically hot-swap its own native CPU and GPU assembly kernels at runtime**—without sacrificing numerical correctness or system stability.
+This design would use profiles to propose, check and time new CPU and
+GPU kernels. A candidate must remain isolated from live data throughout
+evaluation. A golden selection alone cannot reverse writes to live state.
+A timeout alone cannot establish that a device has stopped accessing memory.
 
-### Core Design Principles
-1. **Native silicon, not interpreted bytecode:** Candidates compile directly to native `x86-64` (AVX-512/VNNI) and `gfx1201` (RDNA4 ISA) machine code.
-2. **Atomic staging & zero-corruption rollback:** Candidates are assembled, verified, and benchmarked strictly in isolated staging buffers. A live `active_ptr` is never mutated until all gates pass.
-3. **Immutable golden reference:** Every evolvable kernel slot retains its original verified baseline (`golden_ptr`) for continuous numerical parity checking and instant rollback.
-4. **Hardware-enforced containment:** CPU faults are caught via guard pages + IDT/`sigsetjmp`; GPU hangs are caught via scratch-only VRAM pointers + fence timeouts + queue reset.
-5. **Closed-loop diagnostics:** Assembler syntax errors, static verifier rejections, fault dumps, ULP drift, and cycle/occupancy telemetry are fed directly back into the model's context window for iterative refinement.
+### Design requirements
+
+1. Generate native instructions for the selected CPU or GPU.
+2. Keep staging separate from live service until a protected supervisor
+   has authorized an exact installation at a safe boundary.
+3. Preserve a reviewed golden baseline and sufficient state for recovery.
+4. Qualify CPU and GPU containment, failure detection and reset before
+   running untrusted trials. Guard pages and scratch pointers alone do
+   not isolate arbitrary machine code.
+5. Return diagnostics only through the evaluator's approved interface.
 
 ---
 
@@ -55,7 +72,7 @@ flowchart TD
     LLM -->|"x86-64 asm"| U_CPU
     LLM -->|"gfx1201 asm"| U_GPU
 
-    subgraph Gate["Serialized Persistent Eval Queue: 4-Stage Verification & Two-Tier Bench"]
+    subgraph Gate["Proposed evaluation and authorization"]
         G1["Gate 1: Static Verifier\n(Legal ops, VGPR/SGPR/LDS bounds,\ns_wait_* hazards, no privileged ops)"]
         G2["Gate 2: Fault-Contained Dry Run\n(CPU: guard pages + IDT/sigsetjmp\nGPU: scratch VRAM + fence timeout)"]
         G3["Gate 3: Real-Trace Numerical Parity\n(Replay captured MoE/KV traces vs\ngolden_ptr / composite window)"]
@@ -76,8 +93,9 @@ flowchart TD
         PERSIST["Persist Winning .asm + Evolution Corpus\n(Disk on Linux / NVMe-FAT32 on UEFI)"]
     end
 
-    COST --> SLOT
-    G4 -->|"PASS"| SLOT
+    COST --> BOARD
+    G4 -->|"Reports"| AUTH["Protected supervisor at a safe boundary"]
+    AUTH -->|"Authorized"| SLOT
     SLOT --> PERSIST
     SLOT -->|"Updated tok/s & trace telemetry"| PROF
 ```
@@ -87,10 +105,11 @@ flowchart TD
 ## 3. Double-Buffered Kernel Registry (`KSlot`)
 
 > **Implementation status on `gfx1201`.** The [assembly implementation](HOTSWAP.md)
-> has 256 slots. Each immutable bundle combines code, `RSRC1`, `RSRC2`,
+> defaults to 256 slots. Each immutable bundle combines code, `RSRC1`, `RSRC2`,
 > `RSRC3`, LDS and launch shape. One epoch-table pointer publishes the
-> selection. The host static checker issues a receipt that the assembly
-> loader checks. The original 64-slot sketch below is design history.
+> selection. Managed initialization requires the assembly loader's
+> receipt policy, the pinned rule set and GPU read-only code. The
+> original 64-slot sketch below is design history.
 
 The original proposal used a fixed-size registry (`KSlot[64]`, 64-byte
 cacheline-aligned entries).
@@ -110,8 +129,10 @@ struct KSlot {
 };
 ```
 
-### Atomic Hot-Swap Mechanics
-- **CPU (`Zen 5`):** Call sites dispatch via `call [rel kslot_table + slot*64 + KSLOT_ACTIVE_PTR]`. Promoting a candidate flips the staging page from `RW` to `RX` (W^X), executes an instruction serialization barrier, and performs a single aligned 64-bit store to `active_ptr` at a token boundary.
+### Proposed CPU dispatch and current GPU registry
+
+- The CPU design would use an indirect call table, write protection and
+  instruction serialization. No CPU promotion path is implemented here.
 - **GPU (`RDNA4 / gfx1201`)** uses fresh PM4 packets from the selected
   launch records. The Linux backend supports GTT and accessible VRAM.
   The firmware backend uses its reserved VRAM arena. Neither edits a
@@ -122,7 +143,8 @@ struct KSlot {
 
 ## 4. In-Memory Native Assemblers
 
-To enable true self-evolution on both Linux and zero-OS UEFI without shelling out to `nasm`, `gcc`, or `llvm-mc`, Plasm embeds two compact, single-pass in-memory assemblers (~1.5–2.5K LOC each) covering the exact instruction subsets used by LLM kernels.
+The proposal calls for two single-pass in-memory assemblers. Current
+builds use host tools including NASM and LLVM.
 
 ### 4.1 `uasm_x86` (Zen 5 CPU Emitter)
 - **Scope:** General-purpose 64-bit ALU/control flow, `AVX2` (`ymm`), `AVX-512F/BW/DQ/VL/VNNI` (`zmm`, `vpdpbusd`, `vfmadd231ps`, `vcvtph2ps`, `vpermb`, masked loads/stores), `prefetcht0`, and local label resolution.
@@ -130,31 +152,36 @@ To enable true self-evolution on both Linux and zero-OS UEFI without shelling ou
 - **Diagnostics:** Returns exact `"Line N: <reason>"` strings (invalid register width, out-of-range displacement, unsupported opcode) directly into the agent tool response.
 
 ### 4.2 `uasm_gfx12` (RDNA4 `gfx1201` GPU Emitter)
-- **Scope:** Derived directly from Plasm's verified `toolchain/isa/rdna4_gfx12.inc` tables—covering `SOP1/2/C/K/P`, `SMEM`, `VOP1/2/3/3P/VOPD` (dual-issue), `VINTERP`, `DS` (LDS), `GLOBAL` / `FLAT` loads & stores, `v_dot4_i32_i8` (DP4A), `v_wmma_*`, and `s_wait_loadcnt` / `s_wait_dscnt` / `s_wait_alu` / `s_barrier_*`.
+- **Scope:** Would draw on Plasm's `toolchain/isa/rdna4_gfx12.inc` tables—covering `SOP1/2/C/K/P`, `SMEM`, `VOP1/2/3/3P/VOPD` (dual-issue), `VINTERP`, `DS` (LDS), `GLOBAL` / `FLAT` loads & stores, `v_dot4_i32_i8` (DP4A), `v_wmma_*`, and `s_wait_loadcnt` / `s_wait_dscnt` / `s_wait_alu` / `s_barrier_*`.
 - **Metadata emission:** Automatically computes `COMPUTE_PGM_RSRC1` (`VGPR` granularity) and `COMPUTE_PGM_RSRC2` (`LDS` blocks, `USER_SGPR` count) from the registers and directives actually used in the candidate source.
-- **Bootstrap verification:** During development (Phase A), every emitted instruction stream is cross-checked against `llvm-objdump -mcpu=gfx1201` (`0` invalid instructions, bit-exact encoding parity).
+- **Bootstrap verification:** During development (Phase A), compare each emitted instruction stream against `llvm-objdump -mcpu=gfx1201` (`0` invalid instructions, bit-exact encoding parity).
 
 ---
 
 ## 5. Four-Stage Verification & Containment Gate
 
-No candidate kernel can ever corrupt live weights, KV-cache, or the host runtime. Every candidate submitted to `emit_and_bench` must pass four sequential gates:
+The following table describes requirements for a future `emit_and_bench`.
+The [current GPU static gate](HOTSWAP.md#static-gate-gate-1) covers a
+subset of the first row. It cannot establish memory safety, termination or
+all instruction dependencies. The [decision model](VERIFICATION.md#registry-and-managed-protocol)
+consumes reports. It does not run experiments or authenticate a signer.
+A passing duration comparison alone cannot authorize publication.
 
 | Stage | CPU (`Zen 5`) | GPU (`RDNA4 / gfx1201`) | Failure Action |
 |---|---|---|---|
 | **1. Static Verifier** | Whitelist-only opcodes; forbid `syscall`, `int`, `hlt`, `cli/sti`, `cr*`/`msr`, and indirect branches targeting outside the staging page. Verify callee-saved register balance and `ret` termination. | Whitelist-only `gfx1201` opcodes; enforce `VGPR <= 256`, `SGPR <= 106`, `LDS <= 64 KiB`, valid `s_endpgm`, and conservative `s_wait_*` hazard checks before dependent reads. | Reject immediately; return verifier diagnostic to LLM. |
-| **2. Fault-Contained Dry Run** | Execute on a **guard-paged scratch arena** (`PROT_NONE` pages flanking all input/output buffers). Catch `#PF`/`#UD`/`#GP`/`#DE` via IDT trap (UEFI) or `sigaction` + `sigsetjmp` + watchdog alarm (Linux). | Dispatch via PM4/KFD using **scratch-only VRAM buffers** (zero pointers to live weights or KV-cache) with a bounded fence timeout (e.g., `50 ms`). On timeout, reset the compute ring/queue cleanly. | Abort candidate; return faulting RIP/opcode or timeout state to LLM. |
+| **2. Fault-Contained Dry Run** | Execute on a **guard-paged scratch arena** (`PROT_NONE` pages flanking all input/output buffers). Catch `#PF`/`#UD`/`#GP`/`#DE` via IDT trap (UEFI) or `sigaction` + `sigsetjmp` + watchdog alarm (Linux). | Dispatch via PM4/KFD using **scratch-only VRAM buffers** (zero pointers to live weights or KV-cache) with a bounded fence timeout (e.g., `50 ms`). On timeout, stop admission and require independent confirmation of quiescence or reset. | Abort candidate; return faulting RIP/opcode or timeout state to LLM. |
 | **3. Numerical Parity** | Execute candidate and `golden_ptr` on deterministic + randomized edge-case tensors (zeros, subnormals, large magnitudes, unaligned tail lengths). Require `max_abs_err <= eps` and `cosine >= 0.99999` (bit-exact for integer/quant ops). | Same comparison on GPU scratch output buffers; reject on any `NaN`, `Inf`, or ULP drift exceeding the slot's tolerance class. | Reject candidate; return worst index, expected vs. actual values, and cosine similarity. |
-| **4. Cycle / Timestamp Bench** | Pin thread, warm caches, measure median `RDTSC`/`APERF` over `N` iterations. Require `candidate_cycles < best_cycles * 0.98` (2% noise margin). | Measure GPU-side `s_memrealtime` / PM4 `WRITE_DATA` hardware timestamps over `N` dispatches (eliminating host jitter). Require strictly faster median duration (`>= 2%` gain). | Keep `active_ptr` unchanged if slower; promote and update `best_cycles` if faster. |
+| **4. Cycle / Timestamp Bench** | Pin thread, warm caches, measure median `RDTSC`/`APERF` over `N` iterations. Require positive medians and `100 * candidate_cycles <= 98 * best_cycles`. | Measure GPU-side `s_memrealtime` / PM4 `WRITE_DATA` hardware timestamps over `N` dispatches. Require a reduction of at least 2% in positive median duration. | Refuse any failure. A passing report still needs independent authorization. |
 
 ---
 
 ## 6. Evolutionary Kernel Fusion (Multi-Slot Subgraph Rewrites)
 
-Single-kernel tuning often hits a memory-bandwidth wall when adjacent ops bounce intermediate activations through VRAM/L2 and pay repeated PM4/AQL dispatch + barrier overhead. Plasm extends `KSlot` evolution to **multi-slot kernel fusion**:
+Single-kernel tuning often hits a memory-bandwidth wall when adjacent ops bounce intermediate activations through VRAM/L2 and pay repeated PM4/AQL dispatch + barrier overhead. The proposal would extend `KSlot` evolution to **multi-slot kernel fusion**.
 
 ### 6.1 Linearized Execution Plan (`OpStep[]`)
-Instead of hardcoding a fixed sequence of dispatches, a layer's forward pass is represented as a compact table of `OpStep` descriptors:
+The proposed forward pass would use a table of `OpStep` descriptors.
 
 ```c
 struct OpStep {
@@ -167,29 +194,29 @@ struct OpStep {
 ```
 
 ### 6.2 Fusion Window Verification & Promotion
-The profiler automatically flags adjacent windows `[i .. j]` with high intermediate traffic or dispatch overhead (e.g., `RMSNorm + Q8_1 quant + GEMV`, `SwiGLU + MoE Down`, `GQA gate + RoPE + KV write`, `PLE gate + conv + add`, or `EXL3` trellis dequant + FMA).
+A future profiler could flag adjacent windows `[i .. j]` with high intermediate traffic or dispatch overhead (e.g., `RMSNorm + Q8_1 quant + GEMV`, `SwiGLU + MoE Down`, `GQA gate + RoPE + KV write`, `PLE gate + conv + add`, or `EXL3` trellis dequant + FMA).
 
 1. **Composite Golden Oracle:** To verify a fused candidate for `[i .. j]`, Gate 3 executes the original **unfused golden sequence** `golden(i) -> ... -> golden(j)` on the scratch arena and snapshots only the **live-out buffers** (`out_buf_mask`, ignoring dead intermediates in `scratch_mask`).
 2. **End-to-End Window Timing:** Gate 4 benchmarks the single fused dispatch against the **total wall time of the unfused sequence including inter-kernel barriers and PM4 launch latency** (via a single start/end `s_memrealtime` or `RDTSC` bracket).
-3. **Atomic Plan Swap:** On `commit_fusion(start_step, end_step)`, Plasm atomically replaces `OpStep[i..j]` with one fused `OpStep` (rebaking the PM4 stream / CPU call loop) while preserving the original unfused steps in a rollback stack.
+3. **Atomic Plan Swap:** On `commit_fusion(start_step, end_step)`, the controller would atomically replace `OpStep[i..j]` with one fused `OpStep` (rebaking the PM4 stream / CPU call loop) while preserving the original unfused steps in a rollback stack.
 4. **Cross-Device Boundary Shifting:** On `DFlash2` (`--draft cpu`), the same window mechanism can test moving small boundary ops (e.g., router top-K, argmax, or small reductions) between Zen 5 and RDNA4 to minimize total step latency.
 
 ---
 
 ## 7. Continual Compilation Extensions (Inspired by Together Compiler / TKCC)
 
-Together AI's **Together Compiler (`TKCC`)** demonstrated that continual, agent-driven online compilation can outperform hand-tuned baselines and megakernels by up to `1.7x–2.6x` when experimentation throughput and measurement fidelity are co-designed. Plasm incorporates five key continual-compilation mechanisms adapted for bare-metal AMD silicon:
+Together AI's **Together Compiler (`TKCC`)** demonstrated that continual, agent-driven online compilation can outperform hand-tuned baselines and megakernels by up to `1.7x–2.6x` when experimentation throughput and measurement fidelity are co-designed. This RFC proposes five mechanisms for bare-metal AMD silicon.
 
-### 7.1 Live Traffic-Distribution Replay (Real Traces, Not Random Tensors)
-Standalone random-input microbenchmarks mislead optimizers on data-dependent primitives (MoE routing skew, PLE N-grams, attention sparsity, and speculative draft acceptance). Plasm maintains a low-overhead **Live Trace Ring** that snapshots real router indices, active expert histograms, prompt lengths, KV-cache fill levels, and `DFlash2` acceptance lengths from live traffic, replaying those exact distributions inside Gates 3 and 4.
+### 7.1 Proposed traffic replay
+Standalone random-input microbenchmarks mislead optimizers on data-dependent primitives (MoE routing skew, PLE N-grams, attention sparsity, and speculative draft acceptance). The proposed evaluator would maintain a **Live Trace Ring** that snapshots real router indices, active expert histograms, prompt lengths, KV-cache fill levels, and `DFlash2` acceptance lengths from live traffic, replaying those exact distributions inside Gates 3 and 4.
 
 ### 7.2 Two-Tier Persistent Evaluation (Fast Screen → Full-Model Fidelity)
 To balance experimentation throughput against full-system L2/L3 cache and VRAM contention fidelity, Gate 4 is split into two persistent tiers with zero process restarts:
-- **Gate 4a (Fast 1–2 Layer Screen, `< 5 ms`):** Executes the candidate on captured single-layer activations to rapidly prune ~95% of non-improving mutations with low variance.
+- **Gate 4a (Fast 1–2 Layer Screen, `< 5 ms`):** Executes the candidate on captured single-layer activations to screen out non-improving mutations. The time budget is a design target.
 - **Gate 4b (Full 40-Layer Replay):** Only winners from Gate 4a are benchmarked across the full model forward pass under real KV-cache pressure and captured traffic traces before promotion to `active_ptr`.
 
 ### 7.3 Continual Regime Specialization (`RegimeKey -> KSlot[] + OpStep[]`)
-Because traffic shapes drift continuously (e.g., short interactive chat → long-context agentic prompts, bursty batches, shifting MoE skew), Plasm indexes compiled kernel tables and fusion plans by a **Regime Key**:
+Because traffic shapes drift continuously (e.g., short interactive chat → long-context agentic prompts, bursty batches, shifting MoE skew), the design would index compiled kernel tables and fusion plans by a **Regime Key**.
 
 ```c
 struct RegimeKey {
@@ -200,15 +227,17 @@ struct RegimeKey {
 };
 ```
 
-Plasm switches active kernel/fusion profiles in `O(1)` as traffic shifts and directs evolution budget toward whichever regime currently accounts for the most wall-clock time.
+Lookup would select a profile by key. Publication still requires
+admission control, drain and invalidation. Lookup complexity alone
+does not bound elapsed time.
 
 ### 7.4 Parallel Multi-Agent Synthesis + Shared Message Board
-To prevent the R9700 + Zen 5 eval hardware from sitting idle while a single agent reasons, Plasm decouples **Candidate Generation** from **Evaluation**:
+To prevent the R9700 + Zen 5 eval hardware from sitting idle while a single agent reasons, the proposal separates **Candidate Generation** from **Evaluation**.
 - Multiple concurrent synthesis workers (local `Qwen4-35B-A3B` + optional Tier-2 external frontier API) coordinate through an append-only **Shared Message Board (`board.jsonl`)** recording hypotheses, failed verifier/fault diagnostics, dead-ends, and verified wins.
-- All candidates feed into a **serialized Persistent Eval Queue** so only one candidate runs on the R9700/Zen 5 hardware at a time, guaranteeing zero cross-experiment timing interference.
+- All candidates feed into a **serialized Persistent Eval Queue** so only one candidate runs on the R9700/Zen 5 hardware at a time. The evaluator must still measure timing variation and interference.
 
 ### 7.5 Tiered Macro Cost Model
-Alongside ISA-level kernel evolution, Plasm uses a tiered cost model (**hardware roofline specs → microbenchmarks → measured forward passes**) to prune and continuously adapt macro execution parameters as traffic drifts:
+Alongside ISA-level kernel evolution, the proposal calls for a tiered cost model (**hardware roofline specs → microbenchmarks → measured forward passes**) to prune and continuously adapt macro execution parameters as traffic drifts:
 - `--draft cpu` (Zen 5 L3 AVX-512) vs. `--draft gpu` (RDNA4)
 - `DFlash2` speculation block size `B` and MTP depth
 - Split-KV partition count and MoE tile variant (`b128` vs. `r4`)
@@ -216,7 +245,7 @@ Alongside ISA-level kernel evolution, Plasm uses a tiered cost model (**hardware
 
 ### 7.6 Comparison: Plasm vs. Together Compiler (`TKCC`)
 
-| Dimension | Together Compiler (`TKCC`) | Plasm (`pl.asm`) Online Compiler |
+| Dimension | Together Compiler (`TKCC`) | Proposed Plasm online compiler |
 |---|---|---|
 | **Target Stack** | Python/CUDA datacenter engines (vLLM / SGLang / TRT-LLM) on NVIDIA H100/B200 | Zero-ROCm, zero-`libc` bare-metal UEFI & Linux `/dev/kfd` on AMD Zen 5 + RDNA4 (`gfx1201`) |
 | **Hot-Reload Latency** | **~9.0 s** (down from 467 s cold restart; dominated by 7.3 s CUDA-graph re-capture) | Design target under 1 ms (in-memory `uasm_*` emit + atomic `KSlot` pointer / PM4 `COMPUTE_PGM` rebake) |
@@ -225,28 +254,35 @@ Alongside ISA-level kernel evolution, Plasm uses a tiered cost model (**hardware
 | **Fidelity vs. Speed** | Two-tier persistent engines (fast few-layer + full-layer) on real traffic | Same two-tier persistent eval (`Gate 4a <5 ms` → `Gate 4b` full 40-layer) + Live Trace Ring |
 | **Traffic Drift** | Continual recompilation + tiered cost model (TP/EP/DCP) | `RegimeKey` `O(1)` profile switching + tiered macro cost model (`--draft cpu|gpu`, `B`, tiles, CCD/TP-EP) |
 | **Agent Orchestration** | Multi-agent cloud synthesis + shared message board | Hybrid **local self-hosted (`Qwen4-35B-A3B`)** + optional **periodic/plateau external frontier API** over `board.jsonl` |
-| **Zero-OS Capability** | Requires Linux + CUDA runtime + host cluster | Runs on Linux `/dev/kfd` **and** zero-OS Bare-Metal UEFI (`BOOTX64_PLASM.EFI`) |
+| **Zero-OS Capability** | Requires Linux + CUDA runtime + host cluster | Targets Linux `/dev/kfd` and bare-metal UEFI |
 
 ---
 
 ## 8. Hybrid Local + Periodic External Frontier LLM Escalation
 
-Plasm supports two complementary synthesis tiers sharing the **exact same local Verification & Containment Gate**:
+Both proposed synthesis tiers would submit untrusted code to the same
+protected evaluator.
 
 | Tier | Trigger | Strengths | Trust Model |
 |---|---|---|---|
-| **Tier 1: Local Model (`Qwen4-35B-A3B`)** | Continuous / background | Zero cost, 214–367 tok/s, 100% offline & bare-metal capable; ideal for high-frequency micro-mutations (tiling, unrolling, register pressure, prefetching, `VOPD` packing). | Untrusted — must pass Gates 1–4. |
-| **Tier 2: External Frontier LLM API** *(optional)* | Periodic schedule (e.g., nightly/every `M` steps) or **local plateau** (`N` rounds with `< 1%` gain) | Deep architectural rewrites: multi-kernel fusion, novel `gfx1201` `WMMA`/`VOPD` schedules, `EXL3` trellis bit-unpacking, and cross-device CPU+GPU restructuring. | **100% Untrusted** — passes through identical Gates 1–4 before execution or commit. |
+| **Tier 1: Local Model (`Qwen4-35B-A3B`)** | Continuous / background | Proposed local generation of small changes (tiling, unrolling, register pressure, prefetching, `VOPD` packing). | Untrusted — must pass Gates 1–4. |
+| **Tier 2: External Frontier LLM API** *(optional)* | Periodic schedule (e.g., nightly/every `M` steps) or **local plateau** (`N` rounds with `< 1%` gain) | Deep architectural rewrites: multi-kernel fusion, novel `gfx1201` `WMMA`/`VOPD` schedules, `EXL3` trellis bit-unpacking, and cross-device CPU+GPU restructuring. | Untrusted. Require the same four gates before a live commit. |
 
-### Transport & Self-Distillation
-- **Transport:** On Linux, Plasm sends a compact, privacy-scoped **Evolution Packet** (only the target kernel `.asm`, ABI contract, roofline telemetry, and recent failed diagnostics—never user prompts or weights) to any OpenAI/Anthropic/Gemini-compatible HTTPS endpoint. On bare-metal UEFI, the same packet travels over `virtio-vsock` / host bridge (or LAN NIC) to a thin host relay.
-- **Self-Distillation Corpus:** Every verified speedup discovered by an external frontier model is logged to `kernels/evolved/corpus.jsonl` as `(hardware_profile, before_asm, telemetry, after_asm, speedup_pct)`. Plasm feeds top corpus entries back as **few-shot exemplars** (or offline LoRA/GRPO data) to continuously raise the local model's own assembly-writing ceiling.
+### Proposed transport and training data
+
+With explicit authorization, a controller could send reviewed kernel
+source, the ABI contract, telemetry and filtered diagnostics over HTTPS
+or through a UEFI relay. The proposal excludes user prompts and weights.
+The evaluator could record verified improvements in
+`kernels/evolved/corpus.jsonl` for future examples or offline training.
 
 ---
 
 ## 9. Autonomous Co-Evolution Loop & Tool Interface
 
-Plasm exposes five minimal tools to its own running `Qwen4-35B-A3B` model (or the Tier-2 external API controller):
+These are proposed operations. A proposal generator cannot authorize its
+own publication. The protected controller would have to enforce each
+precondition and reject stale or unauthorized requests.
 
 1. `inspect_kernel(slot_id)` / `inspect_window(start_step, end_step)`
    Returns the current assembly source(s), ABI contract, live-in/live-out buffers, `best_cycles`, achieved bandwidth (`GB/s`) or `TFLOP/s` vs. hardware roofline, and microarchitectural stats (`VGPR`/`SGPR`/`LDS` occupancy on RDNA4; L1/L2 miss / IPC counters on Zen 5).
@@ -257,19 +293,19 @@ Plasm exposes five minimal tools to its own running `Qwen4-35B-A3B` model (or th
 4. `commit_kernel(slot_id)` / `commit_fusion(start_step, end_step)`
    Atomically swaps `active_ptr` or `OpStep[]`, increments `generation`, persists the winning `.asm` source, and appends to `corpus.jsonl`.
 5. `rollback_kernel(slot_id)`
-   Restores `active_ptr = golden_ptr` (or the prior unfused `OpStep[]` span) immediately if an end-to-end regression is observed.
+   Requests golden selection or a previous plan after a regression. Service must remain stopped until independent recovery checks pass.
 
 ### End-to-End CPU + GPU Co-Optimization
-Because Plasm's `DFlash2` engine overlaps **Zen 5 L3-resident drafting** (`--draft cpu`) with **RDNA4 target verification**, the outer evolution loop tracks both:
+Because Plasm's `DFlash2` engine overlaps **Zen 5 L3-resident drafting** (`--draft cpu`) with **RDNA4 target verification**, the proposed loop would track both quantities.
 - **Per-kernel / fusion-window micro-speedup** (e.g., fusing and vectorizing `qwen4-exl3` trellis decode via `VOPD` dual-issue, register tiling, and LDS staging).
 - **End-to-end `tok/s`** across the coupled CPU+GPU pipeline, automatically prioritizing whichever side (`Zen 5` draft or `RDNA4` verify) is currently on the critical path.
 
 ---
 
-## 10. Persistence
+## 10. Proposed persistence
 
-- **Linux:** Winning kernel sources are written atomically to `kernels/evolved/<slot_name>.gen<N>.asm` with a JSON receipt (commit hash, hardware ID, median cycles, parity cosine, tier source `local|external`) and can be promoted into the static build.
-- **Bare-Metal UEFI:** Winning `.asm` sources and verified binaries are stored in a dedicated RAM-FS overlay and optionally flushed to an NVMe / FAT32 partition so evolved kernels survive power cycles.
+- **Linux:** Winning kernel sources would be written atomically to `kernels/evolved/<slot_name>.gen<N>.asm` with a JSON receipt (commit hash, hardware ID, median cycles, parity cosine, tier source `local|external`) and can be promoted into the static build.
+- **Bare-Metal UEFI:** Winning `.asm` sources and reviewed binaries would be stored in a dedicated RAM-FS overlay and optionally flushed to an NVMe / FAT32 partition so evolved kernels survive power cycles.
 
 ---
 
@@ -278,5 +314,5 @@ Because Plasm's `DFlash2` engine overlaps **Zen 5 L3-resident drafting** (`--dra
 | Phase | Environment | Deliverables | First Target |
 |---|---|---|---|
 | **Phase A** | Linux `/dev/kfd` + `mmap` | `KSlot` + `OpStep[]` registry, Gates 2–4 harness (`sigsetjmp` + KFD fence timeout + composite fusion parity + GPU timestamps), optional Tier-2 external API relay, bootstrap emitter oracle (`llvm-mc` / `amdgpu.py`). | Optimize & fuse `qwen4-exl3` (`122.95 tok/s` scalar FP16 trellis → vectorized/fused RDNA4) and `dflash2_cpu`. |
-| **Phase B** | Zero-external-tool Linux | Self-contained `uasm_x86` and `uasm_gfx12` in-memory assemblers + Gate 1 static verifier (100% `llvm-objdump` verified) + `corpus.jsonl` self-distillation. | Autonomous multi-round local evolution with periodic Tier-2 frontier escalation. |
+| **Phase B** | Zero-external-tool Linux | Self-contained `uasm_x86` and `uasm_gfx12` in-memory assemblers + Gate 1 static checks with LLVM disassembly comparisons + `corpus.jsonl` self-distillation. | Autonomous multi-round local evolution with periodic Tier-2 frontier escalation. |
 | **Phase C** | Bare-Metal UEFI (`BOOTX64_PLASM.EFI`) | Plug `KSlot`/`OpStep[]`, `uasm_*`, IDT fault trap, PM4 ring-reset timeout, and optional `vsock` relay directly into the clean-room AMD UEFI OS. | Zero-OS live self-evolving `Qwen4-35B-A3B` on R9700 + Zen 5. |

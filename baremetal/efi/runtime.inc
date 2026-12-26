@@ -131,8 +131,9 @@ gpu_match_pci_id:
 ;   1. Disable interrupts, load private 64-bit GDT & IDT
 ;   2. Enable SSE + AVX (CR0/CR4/XCR0)
 ;   3. Program IA32_PAT (PAT0=WB, PAT1=WC, PAT2=UC-, PAT3=UC)
-;   4. Build 4-level identity page tables (2 MiB huge pages):
-;        - 0..64 GiB RAM: WB (PAT0)
+;   4. Build 4-level identity page tables with 2 MiB leaves.
+;      HOTSWAP_TEST splits leaves intersecting .text into 4 KiB pages.
+;        - 0..64 GiB default: WB (PAT0)
 ;        - AMD BAR0 (VRAM): WC (PAT1: PWT=1, PCD=0)
 ;        - AMD BAR2 (Doorbell), BAR5 (MMIO), ECAM: UC (PAT3: PWT=1, PCD=1)
 ;   5. Load CR3

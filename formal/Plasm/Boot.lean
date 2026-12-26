@@ -5,7 +5,9 @@ import Plasm.History
 
 namespace Plasm.Boot
 
-/-- 'version' changes on each table edit, including permission reductions. -/
+/-- The version changes on each accepted table edit. An acknowledgment
+    is an input. Physical gfx1201 and gfx1250 bare-metal GPU qualification
+    is deferred to follow-up PRs (D4). -/
 inductive State where
   | services
   | kernel (version visible : Nat)

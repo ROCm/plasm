@@ -12,7 +12,8 @@ def subject (c : Config) (s : Registry) (r : Resident) : Subject :=
   ⟨c.session, c.configuration, i, (c.golden i).contract, r.record.image, r.key.serial,
    (read c s.active i).image, s.sequence, c.policy⟩
 
-/-- Ordinary changes are only permitted between completed batches. -/
+/-- The model's step function blocks ordinary control while a batch is open
+    or the session is stopped. The command function alone lacks this guard. -/
 inductive Command where
   | stage (cell : Nat) (r : Record) (proof : Receipt)
   | release (r : Resident)
@@ -88,8 +89,11 @@ inductive Result where
   | denied | lost | closed | waiting | failed | recovered
   deriving DecidableEq, Repr
 
-/-- One ordered queue and one admission lock. A packet effect requires the cache
-    operation (if indicated) before fetch. A refusal cannot discharge that obligation. -/
+/-- Model one ordered queue and one admission lock. A packet with a pending
+    clear requires invalidation before fetch. A refusal leaves the obligation.
+    Promotion and recovery here take reports and restoration as inputs.
+    The conformance build supplies synthetic records. Production promotion
+    and checkpoint recovery are deferred to follow-up PRs (D1 and D4). -/
 def step (c : Config) (s : State) : Event → State × Result
   | .control op =>
     if s.recovering || s.current.isSome then (s, .denied) else

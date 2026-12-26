@@ -1,15 +1,26 @@
-# Live Kernel Hot-Swap (RFC-001, first deliverable)
+# GPU kernel registry and replacement tests
 
-The Linux `/dev/kfd` test on the Radeon AI PRO R9700 (`gfx1201`) switches
-known kernels while the process and queue stay up. The Linux and UEFI
-backends use x86-64 NASM on the host and AMDGPU assembly on the device.
-The UEFI backend has been exercised with a simulated GPU. The separate
-UEFI guest runs have no GPU. Physical firmware replacement is unqualified.
-The bundle format, slot tables and backend interface cover all eight targets.
+The raw Linux `/dev/kfd` fixture has switched known kernels on a running
+Radeon AI PRO R9700 (`gfx1201`) queue. Both gfx1201 backends use x86-64
+NASM on the host and AMDGPU assembly on the device. The UEFI tests use
+a simulated GPU or a separate guest without GPU access. All eight
+targets have bundle definitions. Only gfx1201 has replacement backends.
 
-This is the registry and swap mechanism of [RFC-001](SELF_EVOLUTION_RFC.md) section 3, plus the
-static gate (Gate 1) of section 5. The assemblers, the dry-run, parity and benchmark gates, and the
-CPU-kernel swap of the RFC are not part of this deliverable.
+The registry implements part of [RFC-001](SELF_EVOLUTION_RFC.md).
+[Gate 1](#static-gate-gate-1) checks selected static properties of GPU
+bundles. Raw calls can change the active table between dispatches.
+The managed supervisors restrict selection to the resident golden images.
+The default controller denies `HM_PROMOTE` and `HM_RECOVER` even if a
+caller claims that the gates passed or a checkpoint was restored.
+Only a separate `HS_TEST_PERMITS` build accepts synthetic evidence.
+
+[Deferred to follow-up PRs](VERIFICATION.md#scope-and-follow-up-prs)
+are production live promotion and recovery with a supervisor that can
+select non-golden images (D1), end-to-end Qwen4 inference through the
+managed controller (D2), Gates 2–4 with a protected evaluator and signing
+authority (D3), and checkpoint capture, restoration, service resumption
+and physical gfx1201 and gfx1250 bare-metal GPU qualification (D4).
+Selecting the golden table cannot undo a write by an earlier dispatch.
 
 > **Verification status.** CPU tests exercise the core, concurrent calls,
 > static checks and the two gfx1201 backends against a device model.
@@ -19,15 +30,14 @@ CPU-kernel swap of the RFC are not part of this deliverable.
 > controls in the device model. These tests leave physical omission trials,
 > UEFI boot and protected promotion unqualified.
 
-The optional [managed controller](VERIFICATION.md#supervisor-interface-and-trust-boundary)
-wraps this raw interface with checked handles and batch ownership. The
-managed device builds refuse promotion, including when supplied with a
-well-formed test permit. Hosted conformance tests use a separate build to
-exercise the promotion predicate. The [qualification procedure](QUALIFICATION.md)
-describes what a protected supervisor and a real device trial would require.
-Use `supervisor.asm` for the single-copy managed ELF batch and
-`make -C baremetal managed-efi` for the separate golden firmware test.
-See the [device checks](VERIFICATION.md#device-checks) for the golden copy test.
+The [managed controller](VERIFICATION.md#supervisor-interface-and-trust-boundary)
+adds checked handles and batch ownership. `plan_supervisor.asm` checks
+the ordered submissions against a supplied schedule. It relies on the
+caller for a complete plan, stable arguments and buffer lifetimes.
+`supervisor.asm` is the fixed Linux copy fixture. The separate
+`make -C baremetal managed-efi` image requires two golden dispatches.
+See the [device checks](VERIFICATION.md#device-checks) and
+[qualification procedure](QUALIFICATION.md).
 
 ## The contract
 
@@ -42,38 +52,52 @@ A kernel is one immutable, self-describing object. `hotswap/kbundle.inc` is the 
 | `0x040..0x0FF` | Bundle header: magic `PLKB`, ABI, target, wave size, queue kind, flags, generation, slot, contract id, sizes, copies of RSRC1 / RSRC2 / RSRC3, register counts (VGPR, SGPR, AGPR, user SGPR), LDS (static and the largest a launch may ask for), scratch, kernarg bytes, launch shape (workgroup size, grid rule), barrier class, guard size, assembler / rule-set / source identities, name, CRC-32C of the whole bundle |
 | `0x100..` | Machine code |
 
-Bytes 64..255 are zero padding in today's kernel blobs and every runtime ignores them, so a bundle is
-also a valid legacy blob: **the address of a bundle is a kernel descriptor address** for `kfd_enqueue`
-(PM4 queues) and for an AQL packet's `kernel_object` (AQL queues). Code, RSRC1, RSRC2, RSRC3, LDS,
-workgroup size and generation therefore always travel together and are published by one pointer.
+The header occupies the gap before the entry point in a legacy blob
+with 256-byte entry offset. A compatible PM4 caller can use the bundle
+address as a descriptor address. An AQL implementation would use it as
+`kernel_object`. The registry publishes the associated launch record by
+one epoch pointer. A direct descriptor user does not acquire ownership
+or enforce a managed batch by using that address.
 
-Flags: `GOLDEN` (reviewed baseline of a slot, generation 0), `CANDIDATE` (evolved image, generation
-> 0), `NONCANONICAL` (goldens only; see [Static gate](#static-gate-gate-1)). No flag says "verified".
+`GOLDEN` marks the generation-zero baseline and `CANDIDATE` marks a
+positive generation. Only golden images can carry `NONCANONICAL`
+(see [Static gate](#static-gate-gate-1)). No flag certifies review.
 
 ### Trust boundary: the receipt
 
-A bundle is untrusted data. Nothing inside it can vouch for it: the CRC detects damage, not forgery,
-and the header's rule-set field is what the producer claims. Anyone who can form a bundle can write
-both.
+The bundle producer controls the header and CRC. The CRC can detect
+damage. It cannot authenticate the producer or an evaluation.
 
-That the static gate accepted an image is stated by a **receipt**: a separate 48-byte record (magic
-`PLRC`, version, rule-set identity, SHA-256 of the sealed image) that `kbundle.py` writes after the
-gate passed (`pack --receipt`, or `receipt`). The receipt is host state. The trusted host keeps it
-out of reach of whoever produced the bundle and hands it to `hs_golden` / `hs_stage` beside the
-image. Under `HS_POL_REQUIRE_VERIFIED` the core
+After the static check, `kbundle.py` can write a separate 48-byte receipt
+with magic `PLRC`, version, rule-set identity and SHA-256 of the sealed
+image (`pack --receipt` or `receipt`). Anyone able to write both records
+can generate a matching pair. The contract assumes a trusted host keeps
+the receipt outside the producer's control and supplies it to
+`hs_golden` or `hs_stage` with the image. The tools do not establish this
+separation or issue a signature.
 
-- refuses an image without a receipt, with a receipt of another rule set, or with a receipt whose
-  digest is not the SHA-256 of exactly these bytes (`HS_E_UNVERIFIED`); it computes the digest
-  itself, in assembly (`hs_sha256`);
-- compares the digest again with the copy it installed in GPU-visible memory, so what runs is byte
-  for byte what the gate saw (`HS_E_READBACK` otherwise). The installed copy is read back once, through
-  the same mapping it was written through and after the writes were flushed; its digest and its
-  checksum are computed from that one reading, and so is the launch record.
+With `HS_POL_REQUIRE_VERIFIED`, the core computes SHA-256 in assembly
+and refuses a missing or malformed receipt, a mismatched digest or
+a rule set that differs from a nonzero pin (`HS_E_UNVERIFIED`).
+The raw interface allows a zero pin to accept any rule set. It also
+allows a policy that omits receipt checks. Managed initialization
+rejects both configurations and requires the full `KB_RULESET_HASH`
+and GPU read-only code.
 
-A producer that changes an image and recomputes the CRC therefore gets nowhere: it has no receipt for
-the new bytes. The receipt is trusted because of where it comes from, never because of its content;
-moving it between processes is the host's responsibility. The test programs embed the receipts their
-build wrote, as their own read-only data beside the bundles.
+After flushing the writes, the core reads the installation back
+through the same mapping and checks it again
+(`HS_E_READBACK` on mismatch). The checksum, launch record and, when
+required, digest come from that read. The caller must keep the code
+immutable and ensure that the device sees those bytes.
+The test programs embed the receipts
+from their own build. Recomputing a CRC alone cannot repair a stale
+receipt.
+
+Run `python3 -I toolchain/verify/kbundle.py ruleset` after changing
+`kbundle.py` or `amdgpu.py`. Review the rules, compare the result with
+`KB_RULESET_HASH` in `hotswap/kbundle.inc` and rebuild affected receipts.
+`test_receipt_ruleset` checks the issued identity against the assembled
+pin. Changing a pin cannot qualify a device or approve a candidate.
 
 ### Targets
 
@@ -145,8 +169,9 @@ the core has no writable static data, makes no system call and needs no relocati
   launch may ask for, workgroup size, grid rule, barrier class, wave size, kernarg and scratch size.
   Everything a dispatch needs; it is filled from the installed copy of the image, as the loader read
   it back, and lives in host memory: a dispatch never reads the image itself.
-- **Epoch table**: `HS_SLOT_CAP` launch records. The default is **256 slots**; the build refuses
-  fewer than 128 and is tested at 512. The engines use up to 86 slots today.
+- Each **epoch table** has `HS_SLOT_CAP` launch records. The default
+  is **256 slots**. The build refuses fewer than 128. The tests also
+  exercise 512. Engine kernel IDs are separate from managed registrations.
 - **`HSX_ACTIVE`**: the one mutable word of the data plane, a pointer to the published epoch table.
 - Three tables per context: the **golden table** (written by `hs_seal`, never again) and an A/B
   pair. A commit builds the complete next table in the spare buffer and publishes it. The spare is
@@ -165,14 +190,18 @@ hs_stage         validate a candidate (with its receipt), copy it into a fresh s
                  the guard with s_endpgm, flush host writes, check the installed copy. Publishes nothing.
 hs_commit        the swap (below)
 hs_rollback      publish the golden image of one slot again (same sequence as a commit)
-hs_rollback_all  publish the golden table: one store, before anything else; then prove the queue
-                 idle and order the cache invalidate (a backend with baked streams re-records them)
-hs_quiesce       prove the queue idle and order the cache invalidate (after a rollback whose proof failed)
+hs_rollback_all  select the golden table before requesting a drain and cache invalidation
+hs_quiesce       retry drain and invalidation after a failed rollback
 hs_release       give a staged or retired cell back
 hs_enqueue       dispatch a slot through the published epoch;  hs_sync  wait for the queue
 ```
 
-`hs_commit`, in this order; a failure at any step leaves the published epoch untouched:
+The following is the raw `hs_commit` contract. Failure leaves the
+published selection unchanged. These effects assume a single control
+owner, a common admission lock, stable mappings and code, accurate fence
+completion, and a backend that orders cache operations before fetch.
+[Lean and replay](VERIFICATION.md#registry-and-managed-protocol) check the
+model and selected traces. Device visibility and progress remain external.
 
 0. **close admission**: no dispatch is between its load of `HSX_ACTIVE` and the command ring, and
    none starts until the swap is published.
@@ -193,23 +222,19 @@ hs_enqueue       dispatch a slot through the published epoch;  hs_sync  wait for
    that table is discarded as a whole (the next commit copies the published one again).
 7. **publish**: `sfence`, then `xchg [HSX_ACTIVE], spare`, one atomic 64-bit store; reopen admission.
 
-A retired image stays resident until it is released, so switching back to it is a pointer-only
-commit. Staging cells are handed out next-fit, so an address is reused as late as possible; address
-reuse is still safe because of step 4.
+A retired image stays resident until release. A new commit can select
+that record again. Safe address reuse depends on the drain and
+invalidation requirements above. Next-fit placement alone cannot prevent
+stale fetches.
 
-**A swap between two batches costs no round trip to the GPU.** On an R9700 a fence is a wake-up of
-the command processor: about 10 us whatever is queued with it, ten times that after a millisecond of
-idling (see [Latency](#latency)). Steps 2 and 4 used to be one fence each. They are none when the
-queue is already proved idle, which is the normal case, and what a caller observes is the same: when
-`hs_commit` returns 0 every dispatch queued before it has retired, the image it replaced is
-releasable, and the next dispatch runs the new image from freshly fetched code. With dispatches
-queued and not yet synced, step 2 is one fence, and those dispatches run the image that was published
-when they were queued. One thing changes: a commit on an idle queue sends nothing to the GPU, so it
-cannot notice a GPU that stopped answering; the next `hs_sync` reports that. `hs_rollback`,
-`hs_rollback_all` and `hs_quiesce` behave the same way.
+The gfx1201 backends can avoid issuing a new fence when the previous one
+covers all work. They can order invalidation ahead of the next dispatch.
+An idle commit on this path does not establish current device health.
+An unresponsive device can first become apparent in a later wait.
+[Historical timings](#latency) provide no deadline guarantee.
 
 `hs_stage` refuses, without side effects on the published epoch: a wrong magic, ABI, target, wave
-size or queue kind; inconsistent sizes; a CRC mismatch; a missing or foreign receipt; a header that
+size or queue kind; inconsistent sizes; a CRC mismatch; a missing or foreign receipt when required; a header that
 disagrees with its descriptor, or a descriptor with a preload or a reserved byte set; a privilege,
 debug, trap or exception bit; an RSRC3 outside the target's mask; register counts that do not fit
 RSRC1, or an RSRC1 that allocates more than the target has; LDS or launch shape out of range; a
@@ -222,11 +247,13 @@ the source once; the checksum, the digest and the copy all use those values.
 `hs_enqueue(ctx, slot, kernarg, n, barrier, lds_bytes)` takes the launch shape from the image.
 `lds_bytes` is 0 for the image's static LDS, or the LDS of this launch: at least the static size and
 at most the image's dynamic maximum, otherwise `HS_E_LDS`. It returns `HS_E_NOROOM` when the command
-ring is full and the GPU does not consume it; nothing is queued then. That batch has a hole, and the
-backend keeps it from ending as a success: every later `hs_enqueue` returns `HS_E_NOROOM` and
-`hs_sync` returns `HS_E_DRAIN`, also when the GPU has caught up in the meantime. The `hs_sync` that
-finds the queue drained reports the failure one last time and ends the batch; the next dispatch
-starts a new one. Until then control operations fail with `HS_E_DRAIN` and publish nothing.
+ring cannot make space. The refused dispatch is absent from the ring.
+On the gfx1201 backends the loss stays latched. Later valid submissions
+are refused and the owner's `hs_sync` reports `HS_E_DRAIN`. Even after
+the queue drains, a control drain cannot consume the owner's error.
+A successful drain during the owner's sync reports the loss once more
+and permits the next batch. An ordinary commit that fails its drain
+cannot publish. Emergency `hs_rollback_all` selects golden before draining.
 
 ### Dispatch admission and reclamation
 
@@ -242,39 +269,41 @@ The **admission gate** (`HSX_GATE`, `HSX_CLOSING`) makes these mutually exclusiv
 - every backend operation, on either kind of thread;
 - a control operation from its drain to its publication and the bookkeeping after it.
 
-`hs_enqueue` and `hs_sync` hold the gate for their whole body. A control operation closes admission
-first (while `HSX_CLOSING` is not zero no new dispatch enters, so a stream of dispatches cannot
-starve a swap), waits until the dispatch that is inside has left, and reopens admission only after
-it has published. It is a spin lock: the core has no operating system to sleep on.
+`hs_enqueue` and `hs_sync` hold the gate throughout each call.
+A control operation that needs exclusive access signals its intent via
+`HSX_CLOSING`, waits for the gate and reopens admission on exit, including
+failure. This spin lock assumes scheduling progress and returning backend
+calls. It imposes no wall-clock bound. Raw calls share a batch, so the
+caller must designate the owner that will observe the sync result.
 
-What follows:
+Under the stated ordering, ownership and lifetime assumptions, an
+ordinary successful change has the following effects.
 
-- The drain of a commit runs with admission closed, so it is a real boundary: every packet that
-  names the outgoing image is in front of the fence, and the fence proves the GPU finished them.
+- The drain runs with admission closed. A truthful completion must
+  cover every previously queued packet naming the outgoing image.
 - No dispatch holds the outgoing epoch across the publication: a reader is either completely before
   the drain, or it loads `HSX_ACTIVE` after the store.
 - An epoch table is rewritten only as the spare of a later commit, again with admission closed, so a
   dispatch never reads a table that is being rebuilt (no A -> B -> A reuse under a reader).
-- So the cell of the outgoing image is `RETIRED` with nothing left that can refer to it, on the GPU
-  or on a CPU, and `hs_release` may hand it out again at once.
+- A displaced candidate becomes `RETIRED`. Reuse requires that no caller
+  retains the old pointer or can replay old packet or stream contents.
 
-`hs_rollback_all` is the one operation that publishes first and proves afterwards. The golden table
-is immutable and always valid, so the store is safe at any time, also when the GPU no longer
-answers: it waits only for the dispatch that is inside the gate, that is for one backend operation,
-and those are bounded (a full ring or a fence that does not arrive ends with an error after the
-backend's timeout). The cells it unpublishes are not `RETIRED` but `DRAINING`: still resident, **not
-releasable** (`HS_E_PENDING`), because packets queued before the rollback may still run them. They
-become `RETIRED` when a quiescence proof succeeds: the drain, and the cache invalidate (completed,
-or ordered ahead of the next dispatch), of `hs_rollback_all` itself, of a later `hs_commit`, or of
-`hs_quiesce`. If the proof fails
-(`HS_E_DRAIN`, `HS_E_ICACHE`), the golden table is published and the cells stay `DRAINING`. A backend
-with baked streams is asked to re-record them for the golden table before admission reopens;
-`HS_E_REBIND` then means the rollback stands and the queue was proved idle, but the streams were not
-re-recorded.
+`hs_rollback_all` selects the immutable golden table with admission closed
+before it tries to drain. Displaced candidates stay resident in
+`DRAINING` and `hs_release` returns `HS_E_PENDING`. Earlier packets may
+still run. A successful drain and invalidation by the rollback, a later
+commit or `hs_quiesce` permits retirement. If either fails
+(`HS_E_DRAIN` or `HS_E_ICACHE`), golden remains selected and the cells
+remain in `DRAINING`. On a change to the golden table, a backend with
+recorded streams is asked to rebuild them before the drain.
+`HS_E_REBIND` means the selection changed, the backend reported a
+successful drain and invalidation, and rebuilding the streams failed.
 
-**Rule for reclamation: a cell becomes releasable only through a completed drain and a cache
-invalidate that is in effect for the next dispatch (completed, or ordered ahead of it), both with
-admission closed.**
+A backend that stores streams must prevent replay of stale streams even
+on rebind failure. Both current gfx1201 backends build fresh packets.
+A cell that was only staged can be released without a drain. Reusing a
+displaced cell requires the completed drain and effective invalidation
+described above.
 
 `hs_entry` returns a pointer into the published table; it is for the control thread, which is the
 only writer of tables. A backend operation must not call back into the core.
@@ -310,17 +339,17 @@ an open obtained (a kernel without the flush page, a driver that refuses read-on
 the opener passes those to `hs_init`, and the context's `HSX_CAPS` is the union. Both gfx1201
 backends provide `RSRC3` and `LDS_DYN` and **no scratch**: they program `COMPUTE_TMPRING_SIZE = 0`.
 
-**PM4 backends** program `COMPUTE_PGM_LO/HI` and `RSRC1/2/3` from the launch record. **AQL backends**
-put the bundle address in `kernel_object`; the command processor reads the same descriptor. Neither
-edits a packet that was already queued: `drain` comes first and new packets are written for the new
-epoch.
+The gfx1201 PM4 backends program `COMPUTE_PGM_LO/HI` and `RSRC1/2/3`
+from the launch record. They leave queued packets intact. A future
+AQL backend would supply the bundle address as `kernel_object` and
+would need its own ownership, ordering and retirement checks.
 
 ## What the mechanism fixes
 
-| Defect found in the RFC evaluations | Fix | Proved by |
+| Defect found in the RFC evaluations | Fix | Test or observation |
 |---|---|---|
 | Code address, RSRC1 and RSRC2 updated as three fields; RSRC3 missing | One immutable bundle and one launch record per image; RSRC3 is part of both | core unit test; `rewrite` scenario |
-| Registry of 64 slots (DFlash2 uses 84 to 86, bare metal 69 to 70 ids) | 256 slots by default, at least 128 enforced | tests run slots 0, 85 and the last slot; 512-slot build |
+| The original 64-slot proposal cannot address slot 85 | 256 slots by default, at least 128 enforced | Tests exercise slots 0, 85 and the last slot, including a 512-slot build |
 | Swap that patches live PM4 packets | Epoch tables published by one `xchg` at a drained boundary with admission closed; no queued packet is touched | device model compares every queued packet at execution with what was published |
 | `kfd_enqueue` kept `(descriptor address, LDS)` across `kfd_sync` and reused stale `COMPUTE_PGM_*` | `kfd_sync` and `kfd_pgm_cache_reset` drop the cache; RSRC3 is written with RSRC1/2 on every program change | `rewrite` scenario (the unfixed runtime runs the new code with the old RSRC1 there) |
 | No HDP flush on the gfx1201 Linux runtime | `kfd_hdp_flush` through the KFD MMIO remap page; `hs_stage` flushes and checks the installed copy | `control/no-hdp-flush` must fail |
@@ -344,17 +373,16 @@ makes two calls with the stack re-aligned (`kfd_sync`, and `kfd_batch_reset` whe
 "Lost dispatches" below), `enqueue` one. The control plane's `drain` is `kfd_drain`: `kfd_sync`,
 or nothing at all on a queue that is proved idle. Its `flush_icache` is `kfd_cache_flush_next`.
 
-`flush_writes` flushes the HDP only for a context whose code is in VRAM (the backend context says
-which); writes to system memory do not pass the host data path, and the flush is a register write
-of 0.17 us.
+`flush_writes` uses the HDP flush register only for a context with code
+in VRAM. System memory writes do not pass through the HDP.
 
 `enqueue` is `kfd_enqueue_pgm` with a program record built from the published launch record: code
 address, RSRC1/2/3 and the static LDS come from host memory, where the core put them when the
 image was staged (from the installed copy). The bundle in GPU-visible memory is not read on the
-dispatch path. For code in VRAM that matters: a load through the BAR mapping is a bus read of
-more than a microsecond, and `kfd_enqueue` makes five of them from the descriptor whenever it
-programs a kernel (12.8 us per batch at 62d4ffc, measured). It also means that what is programmed
-is what the loader verified, whatever the GPU-visible copy holds later.
+dispatch path. The host therefore avoids descriptor reads across the BAR
+for VRAM code. The historical measurement at 62d4ffc was 12.8 us per
+batch for the descriptor path. A cached record cannot detect a later
+change to the actual instructions. Code immutability remains a requirement.
 
 Changes to the runtime itself (`kfd.asm`), which also benefit the existing engines:
 
@@ -372,7 +400,8 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
   producer and unread packets, and room for a fence always remains. When a group does not fit, the
   producer places a fence behind the queued work. A successful wait frees that prefix.
   The wait samples a 15-second monotonic interval, including on completion. Clock failure,
-  expiry or poll exhaustion fails the wait. Descheduling can delay the return.
+  expiry or poll exhaustion fails the wait. Descheduling can cause failure
+  even when the device completed the work. The error cannot establish idle.
   On failure `kfd_enqueue` refuses the dispatch and returns -1. The fence can still arrive.
   When a fence that timed out in `kfd_sync` arrives late, with dispatches queued behind it, the
   producer takes the room in front of it and no more, and leaves the batch state alone: dispatches
@@ -437,8 +466,8 @@ from the launch record, fences with `RELEASE_MEM`, flushes the HDP after host wr
 same system and agent `ACQUIRE_MEM` masks as the Linux runtime. Its `drain` fences only when
 packets were queued since the last fence, and its `flush_icache` orders the system-scope acquire in
 front of the next dispatch (`hsbm_flush_next`), as on Linux: a swap on an idle queue sends nothing
-to the GPU. Image `BOOTX64_HOTSWAP.EFI` (`-DHOTSWAP_TEST`) runs the end-to-end test after the M2
-bring-up. Both replacement images start with RX smoke and replacement code,
+to the GPU. Image `BOOTX64_HOTSWAP.EFI` (`-DHOTSWAP_TEST`) contains the raw
+fixture that follows M2 bring-up. Both replacement images start with RX smoke and replacement code,
 read-only smoke arguments and non-executable writable data. Unused pages in the hot-swap
 pool start unmapped. See [initial mapping checks](VERIFICATION.md#shared-obligations)
 and [device qualification](QUALIFICATION.md).
@@ -471,9 +500,9 @@ and [device qualification](QUALIFICATION.md).
 
 ## Static gate (Gate 1)
 
-`toolchain/verify/amdgpu.py` (all kernels, all targets). Every word of a stream is listed by
-`llvm-objdump` (zero words too: nothing is elided) and every line of the listing is accounted for.
-Fatal on every target:
+`toolchain/verify/amdgpu.py` checks the instruction range supplied by
+each caller. It asks LLVM to list zero words too and checks coverage of
+the range. These checks reject the following cases.
 
 - a word LLVM cannot decode (`.long`, `<unknown>`);
 - an instruction it decodes with a remark in its operands: `/*Invalid immediate*/`,
@@ -545,15 +574,17 @@ Three more things come with those kernels:
   checked there. The `VERIFY NOTE` reports them as `true16:v_mov_b16_e32` and `true16:v_mov_b16_e64`.
   The VOP3 form without the filler matches no entry and fails.
 
-With these entries all 52 TEP4 kernels pass `make verify` there. The kernel bytes are not changed,
-`--strict` still takes no entry, and a raw word that matches no entry still fails.
+The standard gfx1250 build checks 62 TEP4 kernels. The waivers do not
+change the kernel bytes. The verifier's `--strict` flag disables waivers.
+The separate `verify-gfx1250-strict` target omits the TEP4 directory.
 
 A kernel may keep a constant table behind its code; the two rope kernels of the gfx1201 Qwen4 engine
 end with 32 frequencies behind their last `s_endpgm`. Every word of a stream is judged as an
 instruction, so such a table is declared with its size: `--data-tail BYTES`. Those bytes are not
-judged; the instructions in front of them are, and they must end with `s_endpgm`, so that nothing
-runs into the table. A table that is not declared, or declared with another size, fails as raw data
-does anywhere else, and `--strict` takes no table: a hot-swap bundle is code only.
+judged. The preceding instructions must end with `s_endpgm`. This is
+a layout check. It cannot show that a branch never enters the data,
+or that bytes which decode as instructions were intended as code.
+`--strict` refuses a data tail. A hot-swap bundle is code only.
 
 `--strict` accepts no waiver, no note and no `v_illegal`, and requires the stream to end with
 `s_endpgm`.
@@ -625,12 +656,10 @@ calls. First, raw PM4 on the queue, 1000 samples per row:
 | 20 us | 16.2 us |
 | 1 ms | 121 us |
 
-A round trip is a wake-up of the command processor. Its cost does not depend on what is queued,
-only on how long the queue was idle, and work that reaches a processor that is awake is nearly free.
-A control operation is therefore fast exactly when it needs no answer from the GPU, and that is how
-the sequence above is built: the drain is taken from the last fence when that fence already covers
-everything queued, and the cache invalidate travels in the ring in front of the dispatch that needs
-it.
+In these measurements, elapsed idle time affected the observed fence
+latency. The gfx1201 path uses an existing completion when it covers
+all queued work and can place the cache invalidate before the next dispatch.
+Timing depends on workload, device state, placement and scheduling.
 
 Code in VRAM is written and read back through the PCI BAR, a write-combined mapping:
 
@@ -714,7 +743,9 @@ make -C baremetal hotswap-efi                            # BOOTX64_HOTSWAP.EFI
 make -C baremetal test-hotswap                           # bare-metal runtime against the device model
 ```
 
-`make test-cpu` runs all of them; `make verify` includes the builds and static checks.
+`make test-cpu` runs the CPU tests and both device models. `make verify`
+includes the image builds and their static checks. Use `make check-formal`
+for the Lean contracts and finite replay.
 
 `test_hotswap_core.py` also runs several threads inside the core. A dispatch is held right after it
 loaded the published epoch, and at the backend's enqueue, while the control thread swaps the slot
@@ -801,17 +832,26 @@ everything else:
 | 2 | four elements per thread, LDS at offsets 3584..4095 | 128 | 24 | 4096 B + barrier | `0xE00F0002` / `0x40084` / `0x30` |
 | 3 | LDS mirror at byte 6144 and up: more than it allocates | 64 | 16 | 512 B static, launched with 8192 B | `0xE00F0001` / `0x80084` (as launched) / `0x40` |
 
-Generation 1 run with generation 0's RSRC1 would use unallocated registers, and without its LDS
-allocation would have no LDS; the reverse mismatches produce wrong launch shapes. Generation 3 run
-without the LDS its launch asks for stores out of range and produces a wrong output. A stale cache
-or a lost launch parameter of any kind therefore shows up as a wrong output, not as a silent pass.
+The differing shapes and resource requirements help expose stale
+launch state. Generation 1 uses registers beyond generation 0's
+allocation. Generation 3 needs the larger dynamic LDS request. A wrong
+program address, register allocation or LDS limit can corrupt results,
+fault, hang or leave the checked outputs unchanged. Passing these
+fixtures cannot rule out every stale fetch or resource mismatch.
 
-Bare metal (UEFI, GPU passed through to a VM or booted directly):
+### Physical firmware trial deferred to a follow-up PR
+
+The following commands describe a future raw fixture trial on an
+authorized setup with an assigned GPU. Follow the
+[qualification procedure](QUALIFICATION.md) first. A CPU-only guest
+cannot run the GPU part of this test.
 
 ```sh
 make -C baremetal hotswap-efi
 cd baremetal && python3 tests/boot_vfio_amd.py --efi build/BOOTX64_HOTSWAP.EFI shutdown
 ```
 
-The image prints the same check lines on the console and ends with
+On success the raw image would emit this console marker. No physical
+result is claimed here.
+
 `*** HOTSWAP-GFX1201 BARE-METAL PASS: live hot-swap gen0 -> gen1 -> gen2 -> gen3 -> golden verified ***`.

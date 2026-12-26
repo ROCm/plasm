@@ -53,6 +53,12 @@ The device server refuses nonzero `--par-enqueue`. Parallel enqueue is
 available only with fake KFD. Rebuild clients for the
 [64-bit restore handles](../../../../../serving/README.md#migration-for-restore-handles).
 Restoring a KV page does not restore a service after a queue fault.
+The [verification scope](../../../../../docs/VERIFICATION.md#scope-and-follow-up-prs)
+defers production live promotion and recovery beyond golden images (D1),
+end-to-end managed Qwen4 inference (D2), Gates 2–4 and protected evaluation
+and signing (D3), and checkpoint capture, restoration, service resumption
+and physical gfx1201 and gfx1250 bare-metal GPU qualification (D4) to
+follow-up PRs.
 
 Opt-in environment variables:
 - `DSV41_SEAM_TG1=1` and `DSV41_SEAM_TG2=1`: small-M seam builds, from `../hc`.
