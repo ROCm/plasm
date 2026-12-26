@@ -660,7 +660,7 @@ def sdk_round_trips(port, label):
     try:
         cl.chat.completions.create(model="qwen4-35b-a3b-plasm", messages=msgs, reasoning_effort="medium")
     except sdk.BadRequestError as e:
-        assert "reasoning_effort" in str(e), e
+        assert "reasoning_effort" in e.response.text, e.response.text
     else:
         raise AssertionError("reasoning_effort=medium was accepted")
 
