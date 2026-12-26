@@ -258,7 +258,30 @@ def check_calls(obj, *, engine=False):
         if "hs_test_main" in text:
             resume = hot_swap_resume(obj, definitions)
     exits = stackless_exits(obj) if engine else set()
-    return check_frames(obj, pending, literals=literals, engine=engine, exits=exits, resume=resume)
+    # Entry objects can contain routines unused by this variant of _start.
+    return check_frames(
+        obj, pending, literals=literals, engine=engine, exits=exits, resume=resume, require_all=not engine
+    )
+
+
+def check_prefill_calls(obj, *, continuous):
+    """Verify the separate gfx1201 Qwen4 prefill object at SysV entry depth."""
+    symbols = subprocess.check_output(["nm", "--defined-only", obj.path], text=True)
+    text = {
+        name: (int(addr, 16), kind) for addr, kind, name in map(str.split, symbols.splitlines()) if kind in ("T", "t")
+    }
+    exports = {"qwen4_prefill_alloc", "qwen4_prefill_chunk"}
+    if continuous:
+        exports.add("qwen4_prefill_head")
+    if {name for name, (_, kind) in text.items() if kind == "T"} != exports:
+        raise AssertionError(f"{obj.path}: unexpected prefill exports")
+    # The GEMM builds retain two unused fallback routines. Other local
+    # labels such as pf_init_gpu continue with their caller's stack.
+    roots = exports | {"pf_dense", "pf_moe_experts"}
+    if not roots <= text.keys():
+        raise AssertionError(f"{obj.path}: missing prefill fallback")
+    pending = [(obj.index[text[name][0]], -8, False) for name in roots]
+    return check_frames(obj, pending, engine=True)
 
 
 def check_batch_calls(obj, *, ergo, server):
@@ -409,6 +432,7 @@ def check_frames(
     transfers=None,
     batch=False,
     sample_call=None,
+    require_all=True,
 ):
     """Follow direct edges, checking the original depth at each return."""
     seen, calls = {}, set()
@@ -504,7 +528,7 @@ def check_frames(
             continue
         elif op == "ud2" or obj.no_return(i):
             continue
-        elif engine and name in ("fatal", "fail_exit") and ins.text == "and rsp,0xfffffffffffffff0":
+        elif engine and name in ("fatal", "pf_fatal", "fail_exit") and ins.text == "and rsp,0xfffffffffffffff0":
             # Qwen4 and Glimmer jump here at different depths. Round down from
             # the known aligned base. Require a terminal path with no branches
             # except calls, and keep checking those calls as usual.
@@ -608,9 +632,7 @@ def check_frames(
             if (obj.index[address], False) not in seen:
                 raise AssertionError("unreachable stack save or restore")
     missing = {ins.addr for ins in obj.insns if ins.mnemonic == "call" and ins.addr not in literals} - calls
-    # Engine variants link in routines their entry point never uses.
-    # Ordinary library objects must cover every call in the object.
-    if (missing and not engine) or not calls:
+    if (missing and require_all) or not calls:
         raise AssertionError(f"unvisited calls or empty call inventory: {sorted(missing)}")
     return len(calls)
 
@@ -618,6 +640,13 @@ def check_frames(
 if __name__ == "__main__":
     if not sys.argv[1:]:
         raise SystemExit("expected at least one host engine object")
-    for path in sys.argv[1:]:
-        count = check_calls(x86.Obj(path), engine=True)
-        print(f"{path} checked {count} calls reachable from _start")
+    if sys.argv[1] == "--qwen4-prefill":
+        if len(sys.argv) != 4:
+            raise SystemExit("expected ordinary and continuous batching prefill objects")
+        for path, continuous in zip(sys.argv[2:], (False, True), strict=True):
+            count = check_prefill_calls(x86.Obj(path), continuous=continuous)
+            print(f"{path} checked all {count} prefill calls")
+    else:
+        for path in sys.argv[1:]:
+            count = check_calls(x86.Obj(path), engine=True)
+            print(f"{path} checked {count} calls reachable from _start")

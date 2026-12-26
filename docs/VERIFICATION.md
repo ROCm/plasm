@@ -246,7 +246,7 @@ sites in the stated build. They can change with the configuration.
 
 | Architecture | Main object or configuration | Calls checked per object |
 | --- | --- | --- |
-| gfx1201 | Qwen4 default, stdin and continuous batching at each of PF_C 128, 256 and 512 | 383, 391, 445 |
+| gfx1201 | Qwen4 default, stdin and continuous batching at each of PF_C 128, 256 and 512 | 383, 391, 448 |
 | gfx1201 | Same three Qwen4 programs with PF disabled | 366, 374, 477 |
 | gfx1030 | Qwen4 default | 210 |
 | gfx90a, gfx942, gfx950 | Qwen4 default, in architecture order | 221, 222, 221 |
@@ -375,6 +375,18 @@ entry object, such as `muse_serve_get_logits_local`. Misaligned stacks
 in these paths can affect callees in the queue and serving runtimes.
 Passing the entry checks cannot establish end-to-end ABI conformance,
 argument values or behavior across all build flags.
+
+For gfx1201 Qwen4, `verify-frames` also checks the two separate prefill
+objects when `PF=1`. It starts at the exported allocation and chunk
+functions, the continuous batching head function when present and the
+two local fallback routines `pf_dense` and `pf_moe_experts`. Each starts
+at System V function depth. All 126 ordinary and 129 continuous batching
+call sites must be visited at each supported GEMM chunk size. The
+[ABI tests](../tests/verification/test_abi.py) also assemble the GEMV
+fallback with placeholder kernel data and reject missing exports,
+misaligned calls, a changed fatal exit and an unreachable call.
+Linux prompt-prefix reuse within a running process provides no evidence
+of service checkpoint capture, restoration or resumption.
 
 The gfx1250 Muse and Ergo servers have a separate object check.
 [The batch tests](../tests/verification/test_abi.py) assemble each

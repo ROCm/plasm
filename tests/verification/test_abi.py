@@ -17,7 +17,7 @@ import efi_stack
 import kbundle
 import plasm_prof_report
 import x86_call_clobber as x86
-from x86_stack import check_batch_calls, check_calls, engine_slots
+from x86_stack import check_batch_calls, check_calls, check_prefill_calls, engine_slots
 
 CALLER = r"""
 #include <stdint.h>
@@ -124,6 +124,41 @@ def check_runtime_memory(obj):
 
 
 class StackAlignment(unittest.TestCase):
+    def test_prefill_calls(self):
+        arch = Path("arch/gfx1201")
+        engine = arch / "engines/qwen4"
+        dirs = (engine, arch / "runtime", "toolchain/isa", "tools/prof", "serving")
+        flags = ("PF_GEMV_FALLBACK", "PF_CHUNK", "MTP_K=3")
+        cb = ("SERVE_CB", "CB_PREFIX_CACHE", "Q4_MAX_SLOTS=8", "PF_QSA", "QSA_CTX", "Q4_MAX_SEQ=32768", "QSA_KV_F16")
+        # Only the read-only GPU blobs are placeholders. The matrix checks
+        # the production GEMM builds with generated blobs and pf_abi.inc.
+        source = (ROOT / engine / "prefill_qwen4.asm").read_text().replace("incbin %%p", "dd 0")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "prefill.asm"
+
+            def build(text, options):
+                path.write_text(text)
+                return x86.Obj(str(assemble(folder, path, includes=dirs, defines=flags + options)))
+
+            for options in ((), cb):
+                obj = build(source, options)
+                count = check_prefill_calls(obj, continuous=bool(options))
+                self.assertGreater(count, 100)
+                self.assertEqual(count, sum(ins.mnemonic == "call" for ins in obj.insns))
+            for original, fault, reason in (
+                ("pf_copy_last_hidden:\n    sub rsp,8", "pf_copy_last_hidden:", "misaligned call"),
+                ("qwen4_prefill_head:\n    sub rsp,8", "qwen4_prefill_head:", "misaligned call"),
+                ("global qwen4_prefill_head", "", "unexpected prefill exports"),
+                ("    syscall\n    ud2", "    syscall\n    ret", "unrecognized exit"),
+                ("\npf_sync:", "\nunreachable: call pf_sync\npf_sync:", "unvisited calls"),
+            ):
+                with self.subTest(original=original):
+                    self.assertIn(original, source)
+                    obj = build(source.replace(original, fault, 1), cb)
+                    with self.assertRaisesRegex(AssertionError, reason):
+                        check_prefill_calls(obj, continuous=True)
+
     def test_batch_calls(self):
         arch = Path("arch/gfx1250")
         includes = ("toolchain/isa", arch / "runtime", "tools/prof", "serving")

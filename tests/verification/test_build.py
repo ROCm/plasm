@@ -157,12 +157,21 @@ class Build(unittest.TestCase):
             args = [arg for entry in entries for arg in ("-o", f"build/{entry}.o")]
             if qwen:
                 args.append(f"Q4CTX={ROOT / 'arch/gfx1151/engines/qwen4ctx'}")
+                for name in ("prefill_qwen4.asm", "prefill_qwen4.inc", "qwen4_consts.inc", "qwen4_ctx.inc"):
+                    (folder / name).touch()
             goal = "verify-frames" if qwen else "verify-isa"
             with self.subTest(chip=chip):
                 plan = subprocess.check_output(["make", "-n", *args, goal, "ALL_BINS="], cwd=folder, text=True)
                 self.assertIn("-o build/kfd.o", plan)
                 compile_at = plan.index("-o build/kfd.o")
                 self.assertLess(compile_at, plan.index("x86_stack.py"))
+                if qwen:
+                    check = plan.index("x86_stack.py --qwen4-prefill build/prefill_qwen4.o build/prefill_qwen4_cb.o")
+                    for obj in ("prefill_qwen4.o", "prefill_qwen4_cb.o"):
+                        self.assertLess(plan.index(f"-o build/{obj}"), check)
+                    dense = subprocess.check_output(["make", "-n", *args, "PF=0", goal], cwd=folder, text=True)
+                    self.assertIn("x86_stack.py", dense)
+                    self.assertNotIn("prefill_qwen4", dense)
 
     def test_suite_results(self):
         singles = "PLAN_OK COMPRESSION_OK KV_XFER_OK ENGINE_L0_DRY_OK CONF_SCHED_OK FIT_STS_OK SERVE_OK "
