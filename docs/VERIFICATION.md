@@ -270,7 +270,7 @@ sites in the stated build. They can change with the configuration.
 | gfx1151 | Qwen4 placeholder links, main and unit test | 386, 392 or 394 in main and 8 in the test |
 | gfx1201 | Managed copy with system memory or VRAM | 14 each |
 | gfx1201 | Llama3 main, all-reduce and kernels tests | 111, 93, 35 |
-| gfx1201 | Muse Glimmer default and continuous batching | 157, 156 |
+| gfx1201 | Muse Glimmer default and continuous batching | 157, 190 |
 | gfx1201 | Muse Glimmer TP1 standalone and serving | 184, 160 |
 | gfx1201 | Muse Glimmer TP2, TP4 and TP8 standalone and serving | 188, 164 for each pair |
 | gfx1250 | Ergo standalone and serving | 146, 138 |
@@ -361,6 +361,14 @@ configurations the same way. It is outside the standard matrix. The
 checks start from the entry object alone. Test-only sources outside the
 matrix include Qwen4 unit tests on gfx1030 and gfx1201, gfx11 prefill
 tests, signal stubs, the prompt lookup test and verification probes.
+
+The translation group in `make verify-matrix` separately checks the
+gfx1151 Muse Glimmer entry objects. It follows 136 reachable calls in
+the default program and 188 in continuous batching. On both gfx1151 and
+gfx1201, the new batched draft path branches to the terminal diagnostic
+on a failed sync. These checks cover host calls and the failure branch.
+Device results, scheduling fairness and inference accuracy remain untested
+by this walk.
 
 While a nonvolatile register is saved by a push, the engine entry
 checker rejects overlapping direct scalar `mov` stores through `rsp`
