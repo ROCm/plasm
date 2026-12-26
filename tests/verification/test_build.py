@@ -328,9 +328,12 @@ class Build(unittest.TestCase):
             if command[-1] == "test":
                 raise StopIteration
 
-        with patch.object(subprocess, "run", side_effect=capture) as run, contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(StopIteration):
-                matrix.build(self.folder, "dsv41", {}, "/rocm", "/next", self.folder)
+        with (
+            patch.object(subprocess, "run", side_effect=capture) as run,
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(StopIteration),
+        ):
+            matrix.build(self.folder, "dsv41", {}, "/rocm", "/next", self.folder)
         commands = [call.args[0] for call in run.call_args_list]
         opts = next(cmd for cmd in commands if cmd[-1] == "blobs")
         self.assertIn("H32_MC=/next/llvm-mc", opts)
