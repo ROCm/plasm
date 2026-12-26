@@ -68,10 +68,10 @@ default rel
 %define KSLOT_GQA_DEC_S1_I8_KV8   0x98000
 %define KSLOT_CODE_SIZE           0x9C000       ; 624 KiB (39 slots x 16 KiB)
 ; -DGFX1151 (arch/gfx1151/tools/build_muse_glimmer.sh): gfx1151 has no k_q4k_wmma_sk,
-; k_gqa_dec_sk_s1/_s2, k_gather_rows or k_row_nll (their slots stay empty). It keeps the forward
+; k_gqa_dec_sk_s1/_s2 or k_gather_rows (their slots stay empty). It keeps the forward
 ; of its own kernels: b16 GEMM + k_swiglu_q8 up to MG_MAX_B rows and pf above, k_gqa_gate_q8
 ; decode attention, coop Split-KV verify from pos0 512, the unpacked LM head and, with it,
-; unmixed CB batches (a mixed step packs its LM rows with k_gather_rows). --tf is not built.
+; unmixed CB batches (a mixed step packs its LM rows with k_gather_rows).
 %ifdef GFX1151
 %ifndef MG_B16_MAX_B
 %define MG_B16_MAX_B            MG_MAX_B
@@ -248,8 +248,8 @@ INCBIN_K bk_gqa_dec_s1_kv8,    "build/k_gqa_dec_sk_s1_kv8.bin"
 INCBIN_K bk_gqa_dec_s1_i8_kv8, "build/k_gqa_dec_sk_s1_i8_kv8.bin"
 INCBIN_K bk_gqa_dec_s2,       "build/k_gqa_dec_sk_s2.bin"
 INCBIN_K bk_gather_rows,      "build/k_gather_rows.bin"
-INCBIN_K bk_row_nll,          "build/k_row_nll.bin"
 %endif
+INCBIN_K bk_row_nll,          "build/k_row_nll.bin"
 
 align 8
 samp_zero:      dq 0x0000000000000000       ; 0.0
@@ -351,10 +351,8 @@ cli_tf_n:       resd 1          ; --tf N: last N ids of --ids-file are teacher-f
 g_kld_dump_fd:  resd 1          ; fd for PLASM_KLD_DUMP (-1 if disabled)
 g_kld_dump_path: resq 1         ; path from PLASM_KLD_DUMP=<path> env var
 %ifndef SERVE_CB
-%ifndef GFX1151
 alignb 16
 kld_copy_buf:   resb 65536      ; 64 KiB host staging buffer for VRAM->file logit dump
-%endif
 %endif
 
 %include "model_paths.inc"
@@ -4425,10 +4423,8 @@ run_cli_request:
 .pf_done_inj:
     mov dword [g_save_taps],0
     mov ebx,r12d
-%ifndef GFX1151
     cmp dword [cli_tf_n],0
     jne .tf_run
-%endif
 
     mov edi,CLOCK_MONOTONIC
     lea rsi,[ts_t1]
@@ -4689,7 +4685,6 @@ run_cli_request:
     call kfd_print_str
     jmp .cli_ret
 
-%ifndef GFX1151                 ; needs k_row_nll
     ; Teacher forcing (--tf N): run the forced ids through the DFlash-2 verify forward in
     ; blocks of MG_MAX_B rows (the last block holds the N % MG_MAX_B remainder); per row print
     ; "F:<argmax>:<top1 logit f32>:<top2 logit f32>:<lse f32>:<logit of the next forced id f32>"
@@ -4926,7 +4921,6 @@ run_cli_request:
     mov eax,SYS_close
     syscall
     mov dword [g_kld_dump_fd],-1
-%endif
 .cli_ret:
 
     pop r15
@@ -5101,7 +5095,6 @@ _start:
     inc rbx
     jmp .arg_lp
 .chk_num:
-%ifndef GFX1151                 ; --tf needs k_row_nll
     mov rdi,[r13 + rbx*8]
     lea rsi,[opt_tf]
     call mp_str_eq
@@ -5116,7 +5109,6 @@ _start:
     inc rbx
     jmp .arg_lp
 .chk_num2:
-%endif
     mov rdi,[r13 + rbx*8]
     call parse_u32_zstr
     test eax,eax
@@ -5213,8 +5205,8 @@ _start:
     COPY_K KSLOT_GQA_DEC_S2,        bk_gqa_dec_s2
     COPY_K KSLOT_Q4K_WMMA_SK,       bk_q4k_wmma_sk
     COPY_K KSLOT_GATHER_ROWS,       bk_gather_rows
-    COPY_K KSLOT_ROW_NLL,           bk_row_nll
 %endif
+    COPY_K KSLOT_ROW_NLL,           bk_row_nll
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC

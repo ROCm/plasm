@@ -18,3 +18,4 @@ muse_glimmer	muse_glimmer/kernels/k_df_noncausal_gqa_q8.asm
 muse_glimmer	muse_glimmer/kernels/k_df_topk16_s1.asm
 muse_glimmer	muse_glimmer/kernels/k_df_topk16_s2.asm
 muse_glimmer	muse_glimmer/kernels/k_logit_sample.asm
+muse_glimmer	muse_glimmer/kernels/k_row_nll.asm

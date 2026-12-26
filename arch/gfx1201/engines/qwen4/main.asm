@@ -4355,7 +4355,7 @@ qsa_attn_layer_cb2:
     sub rsp,24                  ; [rsp+0]=layer_off, [rsp+8]=first_flag, [rsp+12]=any_sparse, [rsp+16..23]=n_short[0..1]
 
     mov eax,[r15+Q4Layer.state_idx]
-    mov rcx,CTX_LAYER_STRIDE
+    mov rcx,[g_ctx_layer_stride]
     imul rax,rcx
     mov [rsp+0],rax
 
@@ -4395,7 +4395,8 @@ qsa_attn_layer_cb2:
     mov [r9+KA_QR_V_IN],rdx
     CTXP rdx,CTX_K_OFF
     mov [r9+KA_QR_K_CACHE],rdx
-    CTXP rdx,CTX_V_OFF
+    mov rdx,[g_ctx_v_off]
+    add rdx,r14
     mov [r9+KA_QR_V_CACHE],rdx
     mov rdx,[r15+Q4Layer.attn_q_norm]
     mov [r9+KA_QR_Q_NORM],rdx
@@ -4410,7 +4411,12 @@ qsa_attn_layer_cb2:
     xor r10d,r10d
 .q2_qr_b:
     mov rdi,[g_code_vram]
-    add rdi,KSLOT_QSA_QK_ROPE
+    mov eax,KSLOT_QSA_QK_ROPE
+    cmp dword [g_kv8],0
+    je .q2_qr_slot
+    mov eax,KSLOT_QSA_QK_ROPE_KV8
+.q2_qr_slot:
+    add rdi,rax
     mov rsi,r9
     mov edx,(4 * 18 * 32)
     mov ecx,32
@@ -4437,9 +4443,11 @@ qsa_attn_layer_cb2:
     shl rax,13                  ; g * 4 * 2048
     lea rdx,[rbx+ACT_QSA_IQ+rax]
     mov [r9+KA_IP_IQ_OUT],rdx
-    CTXP rdx,CTX_IK_OFF
+    mov rdx,[g_ctx_ik_off]
+    add rdx,r14
     mov [r9+KA_IP_IK],rdx
-    CTXP rdx,CTX_IP_OFF
+    mov rdx,[g_ctx_ip_off]
+    add rdx,r14
     mov [r9+KA_IP_IP],rdx
     mov rdx,[r15+Q4Layer.idx_q_norm]
     mov [r9+KA_IP_Q_NORM],rdx
@@ -4474,9 +4482,10 @@ qsa_attn_layer_cb2:
     shl rax,13
     lea rdx,[rbx+ACT_QSA_IQ+rax]
     mov [r9+KA_SC_IQ],rdx
-    CTXP rdx,CTX_IP_OFF
+    mov rdx,[g_ctx_ip_off]
+    add rdx,r14
     mov [r9+KA_SC_IP],rdx
-    mov rdx,CTX_SCORES_OFF
+    mov rdx,[g_ctx_scores_off]
     add rdx,rcx
     mov [r9+KA_SC_SCORES],rdx
     mov [r9+KA_SC_POS0],r13d
@@ -4514,7 +4523,7 @@ qsa_attn_layer_cb2:
     jbe .q2_tk_next
     mov rcx,[df_cb2_ctx + r12*8]
     ALLOC_KA r9
-    mov rdx,CTX_SCORES_OFF
+    mov rdx,[g_ctx_scores_off]
     add rdx,rcx
     mov [r9+KA_TK_SCORES],rdx
     mov eax,r12d
@@ -4573,35 +4582,9 @@ qsa_attn_layer_cb2:
     ALLOC_KA r9
     mov eax,r12d
     shl rax,16                  ; g * 4 * 16384
-%ifdef QSA_KV_F16
-    lea rdx,[rbx+ACT_ATTN_OUT+rax]
-    mov [r9+KA_APF_OUT],rdx
-    lea rdx,[rbx+ACT_ATTN_Q+rax]
-    mov [r9+KA_APF_Q],rdx
-    CTXP rdx,CTX_K_OFF
-    mov [r9+KA_APF_K_CACHE],rdx
-    CTXP rdx,CTX_V_OFF
-    mov [r9+KA_APF_V_CACHE],rdx
-    lea rdx,[rbx+ACT_ATTN_GATE+rax]
-    mov [r9+KA_APF_GATE],rdx
-    lea rdx,[rbx+ACT_QSA_SEL]
-    mov [r9+KA_APF_SEL],rdx
-    mov [r9+KA_APF_POS0],r13d
-    mov [r9+KA_APF_NROWS],ebp
-    mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
-    mov dword [r9+KA_APF_SCALE+4],0
-    mov edx,ebp
-    shl edx,9                   ; n_short * 2 * 256
-    mov r10d,[rsp+8]
-    mov dword [rsp+8],0
-    mov rdi,[g_code_vram]
-    add rdi,KSLOT_QSA_ATTN_PF
-    mov rsi,r9
-    mov ecx,256
-    xor r8d,r8d
-    mov r9d,r10d
-    call kfd_enqueue
-%else
+%ifndef QSA_KV_F16
+    cmp dword [g_kv8],0
+    jne .q2_sd_cache
     lea rdx,[rbx+ACT_ATTN_OUT+rax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ATTN_Q+rax]
@@ -4626,7 +4609,42 @@ qsa_attn_layer_cb2:
     xor r8d,r8d
     mov r9d,r10d
     call kfd_enqueue
+    jmp .q2_at_split
+.q2_sd_cache:
 %endif
+    lea rdx,[rbx+ACT_ATTN_OUT+rax]
+    mov [r9+KA_APF_OUT],rdx
+    lea rdx,[rbx+ACT_ATTN_Q+rax]
+    mov [r9+KA_APF_Q],rdx
+    CTXP rdx,CTX_K_OFF
+    mov [r9+KA_APF_K_CACHE],rdx
+    mov rdx,[g_ctx_v_off]
+    add rdx,r14
+    mov [r9+KA_APF_V_CACHE],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE+rax]
+    mov [r9+KA_APF_GATE],rdx
+    lea rdx,[rbx+ACT_QSA_SEL]
+    mov [r9+KA_APF_SEL],rdx
+    mov [r9+KA_APF_POS0],r13d
+    mov [r9+KA_APF_NROWS],ebp
+    mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
+    mov dword [r9+KA_APF_SCALE+4],0
+    mov edx,ebp
+    shl edx,9                   ; n_short * 2 * 256
+    mov r10d,[rsp+8]
+    mov dword [rsp+8],0
+    mov rdi,[g_code_vram]
+    mov eax,KSLOT_QSA_ATTN_PF
+    cmp dword [g_kv8],0
+    je .q2_dense_slot
+    mov eax,KSLOT_QSA_ATTN_PF_KV8
+.q2_dense_slot:
+    add rdi,rax
+    mov rsi,r9
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,r10d
+    call kfd_enqueue
 
 .q2_at_split:
     mov eax,4
@@ -4641,7 +4659,8 @@ qsa_attn_layer_cb2:
     mov [r9+KA_AT_Q],rdx
     CTXP rdx,CTX_K_OFF
     mov [r9+KA_AT_K_CACHE],rdx
-    CTXP rdx,CTX_V_OFF
+    mov rdx,[g_ctx_v_off]
+    add rdx,r14
     mov [r9+KA_AT_V_CACHE],rdx
     mov ecx,r12d
     shl ecx,2
@@ -4666,7 +4685,12 @@ qsa_attn_layer_cb2:
     mov r10d,[rsp+8]
     mov dword [rsp+8],0
     mov rdi,[g_code_vram]
-    add rdi,KSLOT_QSA_ATTN
+    mov eax,KSLOT_QSA_ATTN
+    cmp dword [g_kv8],0
+    je .q2_split_slot
+    mov eax,KSLOT_QSA_ATTN_KV8
+.q2_split_slot:
+    add rdi,rax
     mov rsi,r9
     mov ecx,256
     xor r8d,r8d
@@ -8524,6 +8548,9 @@ _start:
     call read_prompt_file
     mov r12,rax
 .no_file:
+%ifdef QSA_LEGACY_DENSE
+    mov dword [g_kv8],0         ; the legacy QK writer and dense attention both require F32 K/V
+%endif
 %ifndef SERVE_CB
 %ifndef SERVE_STDIN
     cmp dword [g_wmma_i8],0
