@@ -340,7 +340,10 @@ cb_eof:         resd 1
 cb_dec_rr:      resd 1
 cb_ring_owner:  resd 1          ; slot index currently owning g_state MTP ring, or -1 (none)
 cb_pf_tick:     resd 1          ; 1 = the previous scheduler tick ran prefill: decode gets the next tick
-cb_pf_pad:      resd 1          ; keeps the qword tables below 8-byte aligned
+cb_pf_rr:       resd 1
+cb_pf_chunks:   resd 1
+alignb 8
+cb_last_pf:     resq 1
 cb_batch_n:     resd 1
 cb_pad_b:       resd 1          ; 4 when cb_batch_n <= 4, 8 when cb_batch_n > 4
 cb_batch_slots: resd 8
@@ -5753,6 +5756,8 @@ run_cb_server:
     mov dword [cb_dec_rr],0
     mov dword [cb_ring_owner],-1
     mov dword [cb_pf_tick],0
+    mov dword [cb_pf_rr],0
+    mov dword [cb_pf_chunks],0
 
     ; Announce capabilities: C:<max_total>, S:<max_slots>, READY
     lea rdi,[m_ctx]
@@ -5809,29 +5814,57 @@ run_cb_server:
     inc ecx
     jmp .find_dec
 .pf_scan:
-    xor ecx,ecx
-    lea rbp,[cb_slots]
+    ; Reserve every eighth prefill chunk for the next waiting slot in circular order.
+    ; Only that turn advances the cursor, so repeated short arrivals cannot skip a long slot.
+    ; Other turns minimize remaining prompt tokens, breaking ties in scan order.
+    mov ecx,[cb_pf_rr]
+    mov esi,Q4_MAX_SLOTS
+    mov edx,-1                  ; best remaining length
+    mov eax,[cb_pf_chunks]
+    inc eax
+    and eax,7
 .find_pf:
-    cmp ecx,Q4_MAX_SLOTS
-    jae .no_pf
-    cmp dword [rbp+CBSlot.state],SLOT_PREFILL
-    je .do_pf
-    add rbp,CBSlot_size
+    imul rdi,rcx,CBSlot_size
+    lea rdi,[cb_slots+rdi]
     inc ecx
-    jmp .find_pf
-
+    cmp ecx,Q4_MAX_SLOTS
+    jb .pf_in_range
+    xor ecx,ecx
+.pf_in_range:
+    cmp dword [rdi+CBSlot.state],SLOT_PREFILL
+    jne .pf_next
+    mov r8d,[rdi+CBSlot.n_prompt]
+    sub r8d,[rdi+CBSlot.pf_pos]
+    cmp r8d,edx
+    jae .pf_next
+    mov edx,r8d
+    mov rbp,rdi
+    test eax,eax
+    jnz .pf_next
+    mov [cb_pf_rr],ecx
+    jmp .do_pf
+.pf_next:
+    dec esi
+    jnz .find_pf
+    cmp edx,-1
+    je .no_pf
 .do_pf:
+    mov [cb_pf_chunks],eax
     mov dword [cb_pf_tick],1    ; the next tick is a decode tick if any slot is decoding
     ; Zero slot's 64 MiB GDN+Conv+PLE home state on first prefill chunk
     cmp dword [rbp+CBSlot.pf_pos],0
-    jne .pf_not_first
-    ; A PF_CHUNK prefill writes the prompt's tail window into the one DFlash2 KV ring. While the slot
-    ; prefills, df_valid = 1 means "no request added since this chunk": .inv_df_lp clears it on every ADD,
-    ; and such a request may write the ring before this prompt is through. Read at .pf_df_set.
+    je .pf_first
+    ; A prefill that resumes after another slot's chunk can have holes in its DFlash2 tail window.
+    cmp rbp,[cb_last_pf]
+    je .pf_not_first
+    mov dword [rbp+CBSlot.df_valid],0
+    jmp .pf_not_first
+.pf_first:
     mov dword [rbp+CBSlot.df_valid],1
     mov rdi,[rbp+CBSlot.home_state_va]
     call cb_zero_slot_state
 .pf_not_first:
+    mov [cb_last_pf],rbp
     call cb_bind_slot
     xor eax,eax
     cmp dword [rbp+CBSlot.temp],0
@@ -6173,15 +6206,8 @@ run_cb_server:
     jmp .cb_sched_loop
 
 .chk_pass2:
-    ; --- Pass 2: N <= 2 Round-Robin MTP=3 Fast-Path (ZERO regression at N=1 AND N=2!) ---
-    ; Uses MTP=3 when 1 or 2 active slots are decoding and ALL active slots are MTP-eligible.
-    ; Single-owner invariant (cb_ring_owner) flushes the 64 MiB MTP ring to home_state_va ONLY
-    ; when switching slots (0.000 ms for N=1, ~0.2 ms for N=2; zero cross-slot clobbering!).
-    ; cb_active counts prefilling slots too: one decoding + one prefilling slot takes this path.
-    cmp dword [cb_active],2
-    ja .do_parallel_cb
-
-    ; Verify every active SLOT_DECODE slot is MTP-eligible (prevents starving a non-MTP peer)
+    ; A lone decoder can use MTP while peers prefill. With two decoders and a
+    ; pending prefill, batch both so neither waits through two prefill chunks.
     xor ecx,ecx
     xor edx,edx                 ; eligible decode count
     lea rbp,[cb_slots]
@@ -6201,6 +6227,10 @@ run_cb_server:
     cmp eax,2
     jb .do_parallel_cb
     inc edx
+    cmp edx,2
+    jb .chk_rr_next
+    cmp dword [cb_active],2
+    ja .do_parallel_cb
 .chk_rr_next:
     add rbp,CBSlot_size
     inc ecx
