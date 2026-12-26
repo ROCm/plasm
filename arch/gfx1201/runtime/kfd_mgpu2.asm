@@ -7,9 +7,9 @@
 ; VRAM VA ranges, and a unified shared GTT/USERPTR VA range mapped into all GPUs.
 ;
 ; VA Space Layout:
-;   [0x0000_0010_0000_0000, 0x0000_0020_0000_0000) : Dev 0 private VRAM/GTT (64 GiB)
-;   [0x0000_0020_0000_0000, 0x0000_0030_0000_0000) : Dev 1 private VRAM/GTT (64 GiB)
-;   [0x0000_0030_0000_0000, 0x0000_0080_0000_0000) : Shared GTT/USERPTR across GPUs (320 GiB)
+;   [0x0000_0010_0000_0000, 0x0000_0050_0000_0000) : Dev 0 private VRAM/GTT (256 GiB)
+;   [0x0000_0050_0000_0000, 0x0000_0090_0000_0000) : Dev 1 private VRAM/GTT (256 GiB)
+;   [0x0000_0090_0000_0000, 0x0000_0110_0000_0000) : Shared GTT/USERPTR across GPUs (512 GiB)
 ;
 ; Device Discovery:
 ;   PLASM_KFD_NODES=2,1 (explicit list), PLASM_KFD_NODE=N (single override), or
@@ -45,9 +45,9 @@ default rel
 %define KFD_MAX_CANDS       16
 %define KFD_MAX_BUFS        8192
 %define KFD_DEV0_BASE       0x0000001000000000
-%define KFD_DEV_STRIDE      0x0000001000000000  ; 64 GiB per device private VA aperture
-%define KFD_SHARED_BASE     0x0000003000000000  ; gpuvm_base + 128 GiB
-%define KFD_SHARED_LIMIT    0x0000008000000000  ; 320 GiB shared aperture
+%define KFD_DEV_STRIDE      0x0000004000000000  ; 256 GiB per device private VA aperture
+%define KFD_SHARED_BASE     0x0000009000000000  ; gpuvm_base + 512 GiB
+%define KFD_SHARED_LIMIT    0x0000011000000000  ; 512 GiB shared aperture
 
 %define KFD_MEM_USERPTR     0x00000004          ; KFD_IOC_ALLOC_MEM_FLAGS_USERPTR (1 << 2)
 %define MAP_PRIVATE         0x02
@@ -1396,12 +1396,14 @@ kfd_mgpu2_init:
     test rax,rax
     js .rb_e8
 
-    ; 5e. CWSR buffer
+    ; 5e. CWSR buffer (guard against overlapping va_hdp at KFD_HDP_VA_OFF)
     mov eax,[rbp + KfdDev.cwsr_size]
-    add eax,KFD_CWSR_DEBUG_PAD + 4095
-    and eax,-4096
+    add rax,KFD_CWSR_DEBUG_PAD + 4095
+    and rax,-4096
+    cmp rax,(KFD_HDP_VA_OFF - 0x00400000)
+    ja .rb_e9
     mov rdi,[rbp + KfdDev.va_cwsr]
-    mov esi,eax
+    mov rsi,rax
     mov edx,KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT
     lea rcx,[rbp + KfdDev.h_cwsr]
     xor r8d,r8d

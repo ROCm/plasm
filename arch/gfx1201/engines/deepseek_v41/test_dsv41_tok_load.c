@@ -176,36 +176,64 @@ typedef struct {
 _Static_assert(sizeof(Dsv41Globals) == 0x200, "Dsv41Globals size");
 
 typedef struct {
-    Dsv41Globals globals;
-    uint64_t loaded_trunk_mask;
-    uint64_t loaded_expert_mask;
-    uint64_t total_trunk_bytes;
-    uint64_t total_scale_bytes;
-    uint64_t total_trellis_bytes;
-    uint64_t trellis_spans_total;
-    uint64_t trellis_spans_4k;
-    uint64_t trellis_spans_16k;
-    uint64_t group_trellis_total;
-    uint64_t group_trellis_4k;
-    uint64_t group_trellis_16k;
-    uint32_t min_rec_bytes;
-    uint32_t max_rec_bytes;
-    uint32_t n_pads_skipped;
-    uint32_t n_records_built;
-    int32_t  last_err;
-    uint8_t  _pad[148];
-    Dsv41Layer layers[40];
+    uint32_t      loaded_mtp_trunk_mask;
+    uint32_t      loaded_mtp_expert_mask;
+    uint64_t      total_mtp_trunk_bytes;
+    uint64_t      total_mtp_expert_bytes;
+    Dsv41StqLin   main_proj;
+    Dsv41DenseRef main_norm;
+    Dsv41DenseRef final_norm;
+    Dsv41DenseRef markov_embed;
+    Dsv41DenseRef markov_head;
+    Dsv41DenseRef conf_proj;
+    uint64_t      mtp_expert_gate_tr_va[3];
+    uint64_t      mtp_expert_up_tr_va[3];
+    uint64_t      mtp_expert_dn_tr_va[3];
+    uint8_t       _pad_ds[136];
+    Dsv41Layer    stages[3];
+} Dsv41DsparkIndex;
+_Static_assert(sizeof(Dsv41DsparkIndex) == 0x7A00, "Dsv41DsparkIndex size");
+
+typedef struct {
+    Dsv41Globals     globals;
+    uint64_t         loaded_trunk_mask;
+    uint64_t         loaded_expert_mask;
+    uint64_t         total_trunk_bytes;
+    uint64_t         total_scale_bytes;
+    uint64_t         total_trellis_bytes;
+    uint64_t         trellis_spans_total;
+    uint64_t         trellis_spans_4k;
+    uint64_t         trellis_spans_16k;
+    uint64_t         group_trellis_total;
+    uint64_t         group_trellis_4k;
+    uint64_t         group_trellis_16k;
+    uint32_t         min_rec_bytes;
+    uint32_t         max_rec_bytes;
+    uint32_t         n_pads_skipped;
+    uint32_t         n_records_built;
+    int32_t          last_err;
+    uint8_t          _pad[148];
+    Dsv41Layer       layers[40];
+    Dsv41DsparkIndex dspark;
 } Dsv41PackIndex;
-_Static_assert(sizeof(Dsv41PackIndex) == 0x64300, "Dsv41PackIndex size");
+_Static_assert(sizeof(Dsv41PackIndex) == 0x6BD00, "Dsv41PackIndex size");
 
 // --- Mirrors of dsv41_weights_load.asm ---
 #define DSV41_LOAD_QUIET            1u
 #define DSV41_LOAD_ALLOW_PARTIAL    2u
-#define DSV41_N_BUCKETS             3u
+#define DSV41_LOAD_NO_MTP           4u
+#define DSV41_N_SIZE_CLASSES        8u
+#define DSV41_N_BUCKETS             16u
 #define DSV41_TOTAL_RECS            15360u
-#define DSV41_BUCKET_CEIL_0         7004160ULL
-#define DSV41_BUCKET_CEIL_1         8847360ULL
+#define DSV41_BUCKET_CEIL_0         6635520ULL
+#define DSV41_BUCKET_CEIL_1         7004160ULL
+#define DSV41_BUCKET_CEIL_2         7372800ULL
+#define DSV41_BUCKET_CEIL_3         7741440ULL
+#define DSV41_BUCKET_CEIL_4         8110080ULL
+#define DSV41_BUCKET_CEIL_5         8847360ULL
+#define DSV41_BUCKET_CEIL_6         10321920ULL
 #define DSV41_BUCKET_NONE           0xFFu
+#define WS_ENGINE_SIZE              472u
 
 typedef struct {
     const char *pack_dir;
@@ -225,8 +253,23 @@ typedef struct {
     int32_t     warm_cache;
     uint32_t    warm_pct;
     uint32_t    _pad_end;
+    uint32_t    pp2;
+    uint32_t    split_layer;
+    uint64_t    pool_a1_bytes;
+    void       *copy_ctx_c1;
+    uint64_t    _pad_pp2;
 } Dsv41LoadCfg;
-_Static_assert(sizeof(Dsv41LoadCfg) == 0x60, "Dsv41LoadCfg size");
+_Static_assert(sizeof(Dsv41LoadCfg) == 0x80, "Dsv41LoadCfg size");
+
+typedef struct {
+    Dsv41StqLin   comp_wkv;
+    Dsv41StqLin   idx_wk;
+    Dsv41DenseRef attn_norm;
+    Dsv41DenseRef hc_attn_fn;
+    Dsv41DenseRef hc_attn_scale;
+    Dsv41DenseRef hc_attn_base;
+} Dsv41Pp2L20;
+_Static_assert(sizeof(Dsv41Pp2L20) == 0x140, "Dsv41Pp2L20 size");
 
 typedef struct {
     Dsv41PackIndex *idx;
@@ -263,7 +306,7 @@ typedef struct {
     int32_t         last_err;
     int32_t         layer_fds[40];
     uint64_t        _pad0[2];
-    uint8_t         ws_raw[464];
+    uint8_t         ws_raw[WS_ENGINE_SIZE];
     uint8_t         engram_tab0[256];
     uint8_t         engram_tab1[256];
     uint8_t         engram_cache0[128];
@@ -282,16 +325,34 @@ typedef struct {
     uint32_t        bucket_n_recs[DSV41_N_BUCKETS];
     uint32_t        bucket_pool_a_slots[DSV41_N_BUCKETS];
     uint32_t        bucket_pool_b_slots[DSV41_N_BUCKETS];
-    uint32_t        _pad_b;
-    uint8_t         ws_buckets[DSV41_N_BUCKETS][464];
+    uint8_t         ws_buckets[DSV41_N_BUCKETS][WS_ENGINE_SIZE];
     uint8_t         rec_bucket[DSV41_TOTAL_RECS];
     uint16_t        rec_local_id[DSV41_TOTAL_RECS];
+    uint64_t        resident_mtp_trunk_va;
+    uint64_t        resident_mtp_trunk_bytes;
+    uint64_t        resident_mtp_experts_va;
+    uint64_t        resident_mtp_experts_bytes;
+    uint32_t        mtp_loaded;
+    uint32_t        _pad_mtp;
+    uint32_t        pp2;
+    uint32_t        split_layer;
+    uint64_t        resident_trunk_c1_va;
+    uint64_t        resident_trunk_c1_bytes;
+    uint64_t        resident_scales_c1_va;
+    uint64_t        resident_scales_c1_bytes;
+    uint64_t        resident_pp2_l20_va;
+    uint64_t        resident_pp2_l20_bytes;
+    uint64_t        pool_a1_va;
+    uint64_t        pool_a1_bytes;
+    uint32_t        pool_a1_slots;
+    uint32_t        _pad_pp2_w;
+    Dsv41Pp2L20     pp2_l20;
 } Dsv41Weights;
 _Static_assert(offsetof(Dsv41Weights, ws_raw) == 0x180, "Dsv41Weights ws offset");
-_Static_assert(offsetof(Dsv41Weights, ws_buckets) == 0x710, "Dsv41Weights ws_buckets offset");
-_Static_assert(offsetof(Dsv41Weights, rec_bucket) == 0xC80, "Dsv41Weights rec_bucket offset");
-_Static_assert(offsetof(Dsv41Weights, rec_local_id) == 0x4880, "Dsv41Weights rec_local_id offset");
-_Static_assert(sizeof(Dsv41Weights) == 0xC080, "Dsv41Weights size");
+_Static_assert(offsetof(Dsv41Weights, ws_buckets) == 0x9B8, "Dsv41Weights ws_buckets offset");
+_Static_assert(offsetof(Dsv41Weights, rec_bucket) == 0x2738, "Dsv41Weights rec_bucket offset");
+_Static_assert(offsetof(Dsv41Weights, rec_local_id) == 0x6338, "Dsv41Weights rec_local_id offset");
+_Static_assert(sizeof(Dsv41Weights) == 0xDCF0, "Dsv41Weights size");
 
 // --- ASM exports: dsv41_tokenizer.asm ---
 extern int32_t  dsv41_tok_init(const char *path);
@@ -690,16 +751,16 @@ static void test_weights_loader(const char *pack_dir, int mode2_test, int warm_m
         CHECK(sum_pb_bytes == wp->pool_b_bytes, "bucket pb bytes mismatch");
         CHECK(sum_pa_bytes == wp->pool_a_bytes, "bucket pa bytes mismatch");
         if (wp->n_expert_loaded == 40) {
-            CHECK(wp->bucket_active_mask == 0x7u, "full pack should activate all 3 buckets (mask=0x%x)",
+            CHECK(wp->bucket_active_mask == 0xFFu, "full pack should activate all 8 size classes (mask=0x%x)",
                   wp->bucket_active_mask);
-            // 512 MiB 3-bucket must hold strictly more slots than 1-bucket (512 MiB / 12.66 MiB = 40)
-            CHECK(wp->pool_b_slots > 40u, "3-bucket Pool B slots %u did not beat 1-bucket (40)", wp->pool_b_slots);
+            // 512 MiB multi-bucket must hold strictly more slots than 1-bucket (512 MiB / 12.66 MiB = 40)
+            CHECK(wp->pool_b_slots > 40u, "multi-bucket Pool B slots %u did not beat 1-bucket (40)", wp->pool_b_slots);
         }
-        printf("[PASS] 3-bucket invariants verified (mask=0x%x, B0=%u@%.2fMiB B1=%u@%.2fMiB B2=%u@%.2fMiB, total_pb=%u, total_pa=%u)\n",
+        printf("[PASS] multi-bucket invariants verified (mask=0x%x, B0=%u@%.2fMiB B1=%u@%.2fMiB B7=%u@%.2fMiB, total_pb=%u, total_pa=%u)\n",
                wp->bucket_active_mask,
                wp->bucket_pool_b_slots[0], (double)wp->bucket_slot_bytes[0] / 1048576.0,
                wp->bucket_pool_b_slots[1], (double)wp->bucket_slot_bytes[1] / 1048576.0,
-               wp->bucket_pool_b_slots[2], (double)wp->bucket_slot_bytes[2] / 1048576.0,
+               wp->bucket_pool_b_slots[7], (double)wp->bucket_slot_bytes[7] / 1048576.0,
                wp->pool_b_slots, wp->pool_a_slots);
 
         // Verify warm-up telemetry and clean post-warm runtime stat reset

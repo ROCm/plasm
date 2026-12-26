@@ -66,11 +66,19 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     19, 24, 17                 ; dx = amax / 127.0f
     R4_V_RCP_F32_E32     20, R_VSRC(19)             ; 1 / dx
     R4_V_MOV_B32_E32     21, R_IMM(0)
+    R4_S_MOV_B32_LIT     37, 0x7F800000             ; +Inf bits
+    R4_V_CMP_GT_U32_E32  37, 17                     ; amax finite?
+    R4_S_MOV_B32         35, S_VCC_LO
     R4_V_CMP_LT_F32_E32  R_IMM(0), 17               ; 0 < amax?
+    R4_S_AND_B32         S_VCC_LO, S_VCC_LO, 35     ; 0 < amax < +Inf
     R4_V_CNDMASK_B32_E32 20, R_VSRC(21), 20
 
     R4_V_MUL_F32_E32     20, R_VSRC(16), 20
     R4_V_RNDNE_F32_E32   20, R_VSRC(20)
+    ; Zero NaN/+-Inf before min_num/max_num so NaN/+Inf never becomes +127/-128
+    R4_V_AND_B32_E32     22, 23, 20                 ; |q| bits
+    R4_V_CMP_GT_U32_E32  37, 22                     ; finite?
+    R4_V_CNDMASK_B32_E32 20, R_VSRC(21), 20
     R4_V_MIN_NUM_F32_E32 20, 25, 20
     R4_V_MAX_NUM_F32_E32 20, 26, 20
     R4_V_CVT_I32_F32_E32 20, R_VSRC(20)

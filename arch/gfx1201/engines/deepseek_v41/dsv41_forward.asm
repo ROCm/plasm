@@ -101,10 +101,6 @@ kb_embed:
     incbin "build/k_dsv41_embed_q4g64.bin"
 kb_embed_end:
 align 256
-kb_hc_pre:
-    incbin "build/k_dsv41_hc_pre.bin"
-kb_hc_pre_end:
-align 256
 kb_hc_pre_matvec:
     incbin "build/k_dsv41_hc_pre_matvec.bin"
 kb_hc_pre_matvec_end:
@@ -148,10 +144,6 @@ align 256
 kb_idx_score:
     incbin "build/k_dsv41_index_score_topk.bin"
 kb_idx_score_end:
-align 256
-kb_csa_attn:
-    incbin "build/k_dsv41_csa_attn.bin"
-kb_csa_attn_end:
 align 256
 kb_spec1:
     incbin "build/k_stq_spec1_gemv.bin"
@@ -253,11 +245,10 @@ kb_pf_wmma_i8:
     incbin "build/k_dsv41_wmma_i8_gemm.bin"
 kb_pf_wmma_i8_end:
 
-; Kernel table: { src_ptr, byte_len, Dsv41Ctx_va_offset } (24 B per entry, 38 entries)
+; Kernel table: { src_ptr, byte_len, Dsv41Ctx_va_offset } (24 B per entry, 37 entries)
 align 8
 kblob_table:
     dq kb_embed,            kb_embed_end            - kb_embed,            Dsv41Ctx.k_embed
-    dq kb_hc_pre,           kb_hc_pre_end           - kb_hc_pre,           Dsv41Ctx.k_hc_pre
     dq kb_hc_pre_matvec,    kb_hc_pre_matvec_end    - kb_hc_pre_matvec,    Dsv41Ctx.k_hc_pre_matvec
     dq kb_hc_pre_finalize,  kb_hc_pre_finalize_end  - kb_hc_pre_finalize,  Dsv41Ctx.k_hc_pre_finalize
     dq kb_hc_post,          kb_hc_post_end          - kb_hc_post,          Dsv41Ctx.k_hc_post
@@ -269,7 +260,6 @@ kblob_table:
     dq kb_rms_argmax,       kb_rms_argmax_end       - kb_rms_argmax,       Dsv41Ctx.k_rms_argmax
     dq kb_qk_rope,          kb_qk_rope_end          - kb_qk_rope,          Dsv41Ctx.k_qk_rope
     dq kb_idx_score,        kb_idx_score_end        - kb_idx_score,        Dsv41Ctx.k_idx_score
-    dq kb_csa_attn,         kb_csa_attn_end         - kb_csa_attn,         Dsv41Ctx.k_csa_attn
     dq kb_spec1,            kb_spec1_end            - kb_spec1,            Dsv41Ctx.k_spec1
     dq kb_spec1_n64_fast,   kb_spec1_n64_fast_end   - kb_spec1_n64_fast,   Dsv41Ctx.k_spec1_n64_fast
     dq kb_spec1_fast,       kb_spec1_fast_end       - kb_spec1_fast,       Dsv41Ctx.k_spec1_fast
@@ -295,7 +285,7 @@ kblob_table:
     dq kb_pf_had128_q8,     kb_pf_had128_q8_end     - kb_pf_had128_q8,     Dsv41Ctx.k_pf_had128_q8
     dq kb_stq_dequant_i8,   kb_stq_dequant_i8_end   - kb_stq_dequant_i8,   Dsv41Ctx.k_stq_dequant_i8
     dq kb_pf_wmma_i8,       kb_pf_wmma_i8_end       - kb_pf_wmma_i8,       Dsv41Ctx.k_pf_wmma_i8
-%define KBLOB_COUNT 39
+%define KBLOB_COUNT 37
 
 kv_src_layers:
     dd 2, 8, 14, 20
@@ -1231,6 +1221,7 @@ eng_agg_ssd_reads:
     add rax, [r8 + WsEngine.stats + WsStats.ssd_reads]
     add rax, [r8 + WsEngine.stats + WsStats.h2d_copies]
     add edx, [r8 + WsEngine.pool_vram + WsPool.loading_cnt]
+    add edx, [r8 + WsEngine.pool_host + WsPool.loading_cnt]
     add r8, WsEngine_size
     inc ecx
     jmp .lp
@@ -1565,7 +1556,7 @@ eng_spec1_wo_a:
     push r13
     push r14
     push r15
-    sub rsp, 32
+    sub rsp, 40                     ; SysV 16-byte stack alignment
     mov rbx, rdi
     mov r12, rsi                    ; wo_a Dsv41StqLin*
     mov r13, rdx                    ; attn_out_va
@@ -1732,7 +1723,7 @@ eng_spec1_wo_a:
     inc r15d
     jmp .grp_lp
 .done:
-    add rsp, 32
+    add rsp, 40
     pop r15
     pop r14
     pop r13
@@ -2597,8 +2588,8 @@ dsv41_ctx_init:
 
     ; Shared cross-card hop arena (MTYPE_NC cached GTT for full PCIe burst speed)
     ; Layout: hop_x_hc (10 MiB) + hop_cpre_a (4 KiB) + hop_ds_targets (7.5 MiB)
-    ;         + hop_comp_kv3 (max_seq*1024) + hop_idx_k3 (max_seq*256)
-    mov r13, (128 * 81920) + 4096 + (128 * 15360 * 4)
+    ;         + hop_cand_blocks (1 MiB) + hop_comp_kv3 (max_seq*1024) + hop_idx_k3 (max_seq*256)
+    mov r13, (128 * 81920) + 4096 + (128 * 15360 * 4) + (128 * 8192)
     add r13, [rsp + 136]
     add r13, [rsp + 152]
     add r13, ENG_ALIGN_4K - 1
@@ -2618,6 +2609,8 @@ dsv41_ctx_init:
     add rax, 4096
     mov [rbx + Dsv41Ctx.hop_ds_targets_va], rax
     add rax, 128 * 15360 * 4
+    mov [rbx + Dsv41Ctx.hop_cand_blocks_va], rax
+    add rax, 128 * 8192
     mov [rbx + Dsv41Ctx.hop_comp_kv3_va], rax
     add rax, [rsp + 136]
     mov [rbx + Dsv41Ctx.hop_idx_k3_va], rax
@@ -2750,130 +2743,7 @@ dsv41_ctx_init:
     SLICE_ACT pred_uniq_mask_va,256     ; L+3 scratch uniq_mask for k_router_top6
     SLICE_ACT pred_uniq_slots_va,256    ; L+3 scratch uniq_slots for k_router_top6
 
-    ; 10. Allocate base batched prefill arenas when 1 < pf_chunk <= 64.
-    ;     Wide/Layer-Major prefill uses lazy g_pf_wide_act_va instead of ctx->pf_act_arena_va.
-    mov r14d, [rbx + Dsv41Ctx.pf_chunk]
-    cmp r14d, 1
-    jbe .build_head_2bit
-    cmp r14d, DSV41_MAX_PF_CHUNK
-    ja .build_head_2bit
-.pf_base_ok:
-
-    ; Compute total pf_act_arena_va size = B_cap * 1048576 (1 MiB/tok covers ~945 KiB + align)
-    mov r13, r14
-    shl r13, 20                     ; B_cap * 1 MiB
-    mov esi, KFD_ALLOC_VRAM
-    cmp dword [rbx + Dsv41Ctx.is_unified], 0
-    je .pf_act_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
-.pf_act_alloc:
-    mov rdi, r13
-    call kfd_alloc
-    test rax, rax
-    jz .err_kfd
-    mov [rbx + Dsv41Ctx.pf_act_arena_va], rax
-    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r13
-
-    %macro SLICE_PF 2
-        mov [rbx + Dsv41Ctx.%1], rax
-        mov rcx, r14
-        imul rcx, rcx, (%2)
-        add rcx, 255
-        and rcx, -256
-        add rax, rcx
-    %endmacro
-
-    SLICE_PF pf_x_hc_va,          81920
-    SLICE_PF pf_cpre_a_va,        16
-    SLICE_PF pf_cpre_b_va,        16
-    SLICE_PF pf_hc_post_va,       16
-    SLICE_PF pf_hc_comb_va,       64
-    SLICE_PF pf_h_norm_va,        20480
-    SLICE_PF pf_xh_fp16_va,       65536
-    SLICE_PF pf_qr_buf_va,        5120
-    SLICE_PF pf_q_buf_va,         131072
-    SLICE_PF pf_kv_in_va,         2048
-    SLICE_PF pf_comp_kv_in_va,    2048
-    SLICE_PF pf_comp_gate_in_va,  2048
-    SLICE_PF pf_latent_out_va,    2048
-    SLICE_PF pf_idx_q_buf_va,     16384
-    SLICE_PF pf_idx_k_in_va,      512
-    SLICE_PF pf_idx_w_buf_va,     128
-    SLICE_PF pf_attn_out_va,      131072
-    SLICE_PF pf_wo_mid_va,        32768
-    SLICE_PF pf_sublayer_out_va,  20480
-    SLICE_PF pf_router_logits_va, 1536
-    SLICE_PF pf_moe_mid_va,       55296
-    SLICE_PF pf_dn_slot_va,       122880
-    SLICE_PF pf_shexp_gate_va,    9216
-    SLICE_PF pf_shexp_up_va,      9216
-    SLICE_PF pf_shexp_out_va,     20480
-    SLICE_PF pf_engram_f32_va,    24576
-    SLICE_PF pf_engram_kv_va,     102400
-    SLICE_PF pf_split_buf_va,     81920
-    SLICE_PF pf_topk_idx_va,      2048
-    SLICE_PF pf_cand_blocks_va,   8192
-
-    ; Prefill coherent GTT handshake arena: B_cap * 8192 + 65536 (4K aligned, shared if --pp2)
-    mov r13, r14
-    shl r13, 13                     ; B_cap * 8 KiB
-    add r13, 65536
-    mov rdi, rbx
-    mov rsi, r13
-    mov edx, KFD_ALLOC_GTT_COHERENT
-    call eng_alloc_shared
-    test rax, rax
-    jz .err_kfd
-    mov [rbx + Dsv41Ctx.pf_gtt_hs_va], rax
-    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r13
-
-    mov rdi, rax
-    mov rdx, rax
-    mov rcx, r13
-    shr rcx, 3
-    xor eax, eax
-    rep stosq
-    mov rax, rdx
-
-    SLICE_PF  pf_tok_ids_va,      4
-    SLICE_PF  pf_topk_ids_va,     24
-    SLICE_PF  pf_topk_w_va,       24
-    SLICE_PF  pf_engram_raw_w_va, 6144
-    SLICE_PF  pf_engram_raw_s_va, 192
-    SLICE_PF  pf_tok_list_va,     24
-    SLICE_PF  pf_slot_list_va,    24
-    SLICE_ACT pf_gate_ptrs_va,    3072    ; 384 * 8
-    SLICE_ACT pf_up_ptrs_va,      3072
-    SLICE_ACT pf_dn_ptrs_va,      3072
-    SLICE_ACT pf_gate_suh_ptrs_va,3072
-    SLICE_ACT pf_gate_svh_ptrs_va,3072
-    SLICE_ACT pf_up_suh_ptrs_va,  3072
-    SLICE_ACT pf_up_svh_ptrs_va,  3072
-    SLICE_ACT pf_dn_suh_ptrs_va,  3072
-    SLICE_ACT pf_dn_svh_ptrs_va,  3072
-    SLICE_ACT pf_gate_n_va,       1536    ; 384 * 4
-    SLICE_ACT pf_up_n_va,         1536
-    SLICE_ACT pf_dn_n_va,         1536
-    SLICE_ACT pf_uniq_cnt_va,     1536
-    SLICE_ACT pf_uniq_off_va,     1536
-
-    ; Host mmap for prefill Engram row IDs: B_cap * (48 + 24) * 4 = B_cap * 288
-    mov rax, r14
-    imul rax, rax, 288
-    add rax, ENG_ALIGN_4K - 1
-    and rax, -ENG_ALIGN_4K
-    mov [rbx + Dsv41Ctx.pf_engram_rows_sz], rax
-    xor edi, edi
-    mov rsi, rax
-    mov edx, ENG_PROT_READ | ENG_PROT_WRITE
-    mov r10d, ENG_MAP_PRIVATE | ENG_MAP_ANONYMOUS
-    mov r8, -1
-    xor r9d, r9d
-    mov eax, DSV41_SYS_mmap
-    syscall
-    cmp rax, -4095
-    jae .err_mmap
-    mov [rbx + Dsv41Ctx.pf_engram_rows], rax
+    ; 10. Batched prefill arenas are allocated lazily inside dsv41_prefill.asm (g_pf_wide)
 
     ; 11. Build 167.7 MiB 2-bit lm_head shadow once at init (unless --no-head-screen)
 .build_head_2bit:
@@ -3059,7 +2929,6 @@ dsv41_ctx_init:
     SLICE_ACT ds_vfy_q_buf_va,          8 * 131072
     SLICE_ACT ds_vfy_kv_in_va,          8 * 2048
     SLICE_ACT ds_vfy_comp_kv_in_va,     8 * 2048
-    SLICE_ACT ds_vfy_comp_gate_in_va,   8 * 2048
     SLICE_ACT ds_vfy_latent_out_va,     8 * 2048
     SLICE_ACT ds_vfy_idx_q_buf_va,      8 * 16384
     SLICE_ACT ds_vfy_idx_k_in_va,       8 * 512
@@ -3176,6 +3045,12 @@ dsv41_ctx_init:
     mov edx, DSV41_HIDDEN + DSV41_DSPARK_MARKOV_RANK
     call eng_widen_dense_f32
 
+    ; Flush CPU writes to ds_arena_va (BAR2 VRAM on discrete GPUs) before GPU reads
+    sfence
+%ifndef GFX1151
+    call kfd_hdp_flush
+%endif
+
     mov dword [rbx + Dsv41Ctx.ds_active], 1
 
 .init_ret_ok:
@@ -3290,19 +3165,11 @@ dsv41_ctx_fini:
 .un_eg:
     mov rdi, [rbx + Dsv41Ctx.expert_grp_tbl]
     test rdi, rdi
-    jz .un_pfer
+    jz .done
     mov rsi, [rbx + Dsv41Ctx.expert_grp_sz]
     mov eax, DSV41_SYS_munmap
     syscall
     mov qword [rbx + Dsv41Ctx.expert_grp_tbl], 0
-.un_pfer:
-    mov rdi, [rbx + Dsv41Ctx.pf_engram_rows]
-    test rdi, rdi
-    jz .done
-    mov rsi, [rbx + Dsv41Ctx.pf_engram_rows_sz]
-    mov eax, DSV41_SYS_munmap
-    syscall
-    mov qword [rbx + Dsv41Ctx.pf_engram_rows], 0
 .done:
     pop rbx
     ret
@@ -3485,6 +3352,15 @@ dsv41_step_token:
     mov rcx, 256
     xor r8d, r8d
     call eng_pp2_copy
+    ; P0-1: copy L20 cand_blocks (8 KiB) when seen > 16384 (cand_active != 0)
+    cmp dword [rbx + Dsv41Ctx.cand_active], 0
+    je .pp2_tok_sync0
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.cand_blocks_va]
+    mov rdx, [rbx + Dsv41Ctx.hop_cand_blocks_va]
+    mov rcx, 8192
+    xor r8d, r8d
+    call eng_pp2_copy
 .pp2_tok_sync0:
     call kfd_kick
     call kfd_sync
@@ -3531,6 +3407,15 @@ dsv41_step_token:
     mov rdi, rbx
     mov rsi, [rbx + Dsv41Ctx.hop_idx_k3_va]
     mov rcx, 256
+    xor r8d, r8d
+    call eng_pp2_copy
+    ; P0-1: copy L20 cand_blocks (8 KiB) from hop -> Card 1 when cand_active != 0
+    cmp dword [rbx + Dsv41Ctx.cand_active], 0
+    je .pp2_l20_done
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_cand_blocks_va]
+    mov rdx, [rbx + Dsv41Ctx.cand_blocks_va]
+    mov rcx, 8192
     xor r8d, r8d
     call eng_pp2_copy
 .pp2_l20_done:
@@ -4534,6 +4419,8 @@ dsv41_step_token:
     mov edx, DSV41_TOP_K
     xor ecx, ecx                    ; wait for H2D promotion on discrete GPU before moe_gu+dn
     call dsv41_weights_prefetch_batch
+    test eax, eax
+    js .err_dispatch
 
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [rsp + 0x50]
@@ -4958,6 +4845,18 @@ dsv41_step_token:
     mov eax, DSV41_ENG_ERR_SEQ
     jmp .ret
 .err_dispatch:
+    ; P1-11: drain active GPU queue and release any held compute pins before returning error
+    call kfd_kick
+    call kfd_sync
+    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+    cmp dword [rbx + Dsv41Ctx.has_prev_pins], 0
+    je .err_pp2_reset
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rbx + Dsv41Ctx.prev_rec_ids]
+    mov edx, DSV41_TOP_K
+    call dsv41_weights_unpin_batch
+    mov dword [rbx + Dsv41Ctx.has_prev_pins], 0
+.err_pp2_reset:
 %ifndef GFX1151
     mov rdi, rbx
     xor esi, esi

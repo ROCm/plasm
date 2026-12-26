@@ -557,7 +557,7 @@ endstruc                            ; 64 bytes (0x40)
 %define DSV41_DEFAULT_WARM_PCT      99
 
 ; ============================================================================
-; Dsv41LoadCfg (96 bytes = 0x60)
+; Dsv41LoadCfg (128 bytes = 0x80)
 ; ============================================================================
 struc Dsv41LoadCfg
     .pack_dir:          resq 1      ; +0x00 NUL-terminated pack directory path
@@ -598,7 +598,7 @@ struc Dsv41Pp2L20
 endstruc                                        ; 320 bytes (0x140)
 
 ; ============================================================================
-; Dsv41Weights (49280 bytes = 0xC080)
+; Dsv41Weights (16-bucket size-class streaming + DSpark + --pp2 state)
 ; ============================================================================
 struc Dsv41Weights
     .idx:                   resq 1  ; +0x000 mmap'd Dsv41PackIndex*
@@ -635,29 +635,28 @@ struc Dsv41Weights
     .last_err:              resd 1  ; +0x0CC
     .layer_fds:             resd DSV41_N_LAYERS ; +0x0D0..+0x16F (160 B)
     ._pad0:                 resq 2              ; +0x170..+0x17F (16 B)
-    .ws:                    resb WsEngine_size       ; +0x180..+0x34F (464 B) aggregate stats/mode mirror
-    .engram_tab0:           resb EngramTable_size    ; +0x350..+0x44F (256 B)
-    .engram_tab1:           resb EngramTable_size    ; +0x450..+0x54F (256 B)
-    .engram_cache0:         resb EngramRowCache_size ; +0x550..+0x5CF (128 B)
-    .engram_cache1:         resb EngramRowCache_size ; +0x5D0..+0x64F (128 B)
-    .bucket_active_mask:    resd 1                   ; +0x650 bitmask of active size buckets (bits 0..2)
-    .load_flags:            resd 1                   ; +0x654 copy of Dsv41LoadCfg.flags
-    .warm_slots_loaded:     resd 1                   ; +0x658 Pool B slots pre-warmed at startup
-    .warm_vram_loaded:      resd 1                   ; +0x65C Pool A VRAM slots pre-warmed at startup
-    .warm_bytes_loaded:     resq 1                   ; +0x660 bytes read during pre-warm
-    .warm_time_ns:          resq 1                   ; +0x668 pre-warm elapsed ns
-    .bucket_slot_bytes:     resq DSV41_N_BUCKETS     ; +0x670..+0x687 (24 B)
-    .bucket_pool_a_va:      resq DSV41_N_BUCKETS     ; +0x688..+0x69F (24 B)
-    .bucket_pool_b_va:      resq DSV41_N_BUCKETS     ; +0x6A0..+0x6B7 (24 B)
-    .bucket_pool_a_bytes:   resq DSV41_N_BUCKETS     ; +0x6B8..+0x6CF (24 B)
-    .bucket_pool_b_bytes:   resq DSV41_N_BUCKETS     ; +0x6D0..+0x6E7 (24 B)
-    .bucket_n_recs:         resd DSV41_N_BUCKETS     ; +0x6E8..+0x6F3 (12 B)
-    .bucket_pool_a_slots:   resd DSV41_N_BUCKETS     ; +0x6F4..+0x6FF (12 B)
-    .bucket_pool_b_slots:   resd DSV41_N_BUCKETS     ; +0x700..+0x70B (12 B)
-    ._pad_b:                resd 1                   ; +0x70C..+0x70F (4 B)
-    .ws_buckets:            resb DSV41_N_BUCKETS * WsEngine_size ; +0x710..+0xC7F (1392 B)
-    .rec_bucket:            resb DSV41_TOTAL_RECS    ; +0xC80..+0x487F (15360 B)
-    .rec_local_id:          resw DSV41_TOTAL_RECS    ; +0x4880..+0xC07F (30720 B)
+    .ws:                    resb WsEngine_size       ; +0x180..+0x357 (472 B) aggregate stats/mode mirror
+    .engram_tab0:           resb EngramTable_size    ; +0x358..+0x457 (256 B)
+    .engram_tab1:           resb EngramTable_size    ; +0x458..+0x557 (256 B)
+    .engram_cache0:         resb EngramRowCache_size ; +0x558..+0x5D7 (128 B)
+    .engram_cache1:         resb EngramRowCache_size ; +0x5D8..+0x657 (128 B)
+    .bucket_active_mask:    resd 1                   ; bitmask of active size buckets (bits 0..15)
+    .load_flags:            resd 1                   ; copy of Dsv41LoadCfg.flags
+    .warm_slots_loaded:     resd 1                   ; Pool B slots pre-warmed at startup
+    .warm_vram_loaded:      resd 1                   ; Pool A VRAM slots pre-warmed at startup
+    .warm_bytes_loaded:     resq 1                   ; bytes read during pre-warm
+    .warm_time_ns:          resq 1                   ; pre-warm elapsed ns
+    .bucket_slot_bytes:     resq DSV41_N_BUCKETS     ; 16 * 8 = 128 B
+    .bucket_pool_a_va:      resq DSV41_N_BUCKETS     ; 16 * 8 = 128 B
+    .bucket_pool_b_va:      resq DSV41_N_BUCKETS     ; 16 * 8 = 128 B
+    .bucket_pool_a_bytes:   resq DSV41_N_BUCKETS     ; 16 * 8 = 128 B
+    .bucket_pool_b_bytes:   resq DSV41_N_BUCKETS     ; 16 * 8 = 128 B
+    .bucket_n_recs:         resd DSV41_N_BUCKETS     ; 16 * 4 = 64 B
+    .bucket_pool_a_slots:   resd DSV41_N_BUCKETS     ; 16 * 4 = 64 B
+    .bucket_pool_b_slots:   resd DSV41_N_BUCKETS     ; 16 * 4 = 64 B
+    .ws_buckets:            resb DSV41_N_BUCKETS * WsEngine_size ; 16 * 472 = 7552 B
+    .rec_bucket:            resb DSV41_TOTAL_RECS    ; 15360 B
+    .rec_local_id:          resw DSV41_TOTAL_RECS    ; 30720 B
     ; Appended DSpark MTP resident weight state (zero offset changes above)
     .resident_mtp_trunk_va:     resq 1
     .resident_mtp_trunk_bytes:  resq 1

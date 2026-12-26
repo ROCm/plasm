@@ -260,19 +260,31 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     39, HAD_OVER_127_F32
     R4_V_MUL_F32_E32     39, 39, 35                 ; v39 = x_scale
 
-    ; inv_s = (amax_raw > 0) ? (127.0f / amax_raw) : 0.0f
+    ; inv_s = (0 < amax_raw < +Inf) ? (127.0f / amax_raw) : 0.0f
     R4_RCP_NR_F32        36, 35, 37
     R4_S_MOV_B32_LIT     40, F32_127
     R4_V_MUL_F32_E32     36, 40, 36
+    R4_S_MOV_B32_LIT     40, 0x7F800000             ; +Inf bits
+    R4_V_CMP_GT_U32_E32  40, 35                     ; amax_raw finite?
+    R4_S_MOV_B32         41, S_VCC_LO
     R4_V_CMP_LT_F32_E32  R_IMM(0), 35               ; 0.0f < amax_raw?
+    R4_S_AND_B32         S_VCC_LO, S_VCC_LO, 41
     R4_V_CNDMASK_B32_E32 36, R_IMM(0), 36           ; v36 = inv_s
 
-    ; Quantize v24..v27 -> packed signed i8x4 in v38
+    ; Quantize v24..v27 -> packed signed i8x4 in v38; guard NaN/+-Inf -> 128.0f (i8 0)
     R4_V_MOV_B32_LIT     37, F32_128_0
+    R4_S_MOV_B32_LIT     39, 0x7FFFFFFF
     R4_V_FMA_F32         24, R_VSRC(24), R_VSRC(36), R_VSRC(37)
     R4_V_FMA_F32         25, R_VSRC(25), R_VSRC(36), R_VSRC(37)
     R4_V_FMA_F32         26, R_VSRC(26), R_VSRC(36), R_VSRC(37)
     R4_V_FMA_F32         27, R_VSRC(27), R_VSRC(36), R_VSRC(37)
+%assign _q 24
+%rep 4
+    R4_V_AND_B32_E32     38, 39, _q
+    R4_V_CMP_GT_U32_E32  40, 38
+    R4_V_CNDMASK_B32_E32 _q, R_VSRC(37), _q
+%assign _q (_q + 1)
+%endrep
 
     R4_V_CVT_PK_U8_F32   38, R_VSRC(24), 0, R_IMM(0)
     R4_V_CVT_PK_U8_F32   38, R_VSRC(25), 1, R_VSRC(38)

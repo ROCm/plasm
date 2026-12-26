@@ -278,6 +278,12 @@ times (256 - 64) db 0
     ; Also reduce conf sum in wave 0 (only used on WG 0 when conf_w && conf_out)
     R4_WAVE32_SUM_F32    30, 31
 
+    ; Clamp all-NaN/-Inf sentinel 0x7FFFFFFF -> 0 before storing part_idx
+    R4_S_MOV_B32_LIT     42, 0x7FFFFFFF
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_V_CMP_EQ_U32_E32  42, 7
+    R4_V_CNDMASK_B32_E32 7, R_VSRC(7), 28
+
     ; Lane 0 writes part_val[wg_id], part_idx[wg_id] (and conf_out[step] on WG 0)
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 44, S_VCC_LO
@@ -373,6 +379,12 @@ times (256 - 64) db 0
     MK_ARGMAX_UPD        6, 7, 28, 29
 %assign _st (_st >> 1)
 %endrep
+
+    ; Clamp all-NaN/-Inf sentinel 0x7FFFFFFF -> 0 before writing picks/prev_tok
+    R4_S_MOV_B32_LIT     42, 0x7FFFFFFF
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_V_CMP_EQ_U32_E32  42, 7
+    R4_V_CNDMASK_B32_E32 7, R_VSRC(7), 28
 
     ; Lane 0 writes picks_out[step] and updates prev_tok_ptr[0]
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1

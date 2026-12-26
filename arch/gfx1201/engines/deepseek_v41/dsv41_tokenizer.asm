@@ -754,6 +754,7 @@ tok_trie_lookup_exact:
     push r12
     push r13
     push r14
+    sub rsp, 8                      ; SysV 16-byte stack alignment
     mov rbx, rdi
     mov r12, rsi
     xor r13d, r13d                  ; cur node = 0
@@ -772,6 +773,7 @@ tok_trie_lookup_exact:
 .done:
     mov rax, [tok_arena]
     mov eax, [rax + ARENA_TRIE_TOK_OFF + r13*4]
+    add rsp, 8
     pop r14
     pop r13
     pop r12
@@ -779,6 +781,7 @@ tok_trie_lookup_exact:
     ret
 .miss:
     mov eax, -1
+    add rsp, 8
     pop r14
     pop r13
     pop r12
@@ -2078,6 +2081,7 @@ ds_bpe_add:
     push r12
     push r13
     push r14
+    sub rsp, 8                      ; SysV 16-byte stack alignment
     mov rbx, rdi
     mov r12, rsi
     mov r13d, edx                   ; left
@@ -2101,6 +2105,7 @@ ds_bpe_add:
     mov ecx, r14d
     call ds_heap_push
 .done:
+    add rsp, 8
     pop r14
     pop r13
     pop r12

@@ -602,7 +602,11 @@ k_stq_dequant_i8:
     v_mul_f32_e32        v52, v52, v53
     s_mov_b32            s50, 0x42FE0000
     v_mul_f32_e32        v52, s50, v52
+    s_mov_b32            s50, 0x7F800000
+    v_cmp_gt_u32_e32     vcc_lo, s50, v50
+    s_mov_b32            s52, vcc_lo
     v_cmp_lt_f32_e32     vcc_lo, 0, v50
+    s_and_b32            vcc_lo, vcc_lo, s52
     v_cndmask_b32_e32    v52, 0, v52, vcc_lo
 
     v_cmp_gt_u32_e32     vcc_lo, 16, v1
@@ -614,7 +618,9 @@ k_stq_dequant_i8:
     s_mov_b32            exec_lo, s50
 
     v_mov_b32_e32        v53, 0x43000000
+    s_mov_b32            s50, 0x7FFFFFFF
     s_mov_b32            s51, 0x80808080
+    s_mov_b32            s52, 0x7F800000
 
     .irp kt, 0, 1, 2, 3, 4, 5, 6, 7
         v_lshrrev_b32_e32 v55, 16, v[8 + \kt * 4 + 0]
@@ -627,6 +633,11 @@ k_stq_dequant_i8:
         v_fma_f32         v55, v55, v52, v53
         v_fma_f32         v56, v56, v52, v53
         v_fma_f32         v57, v57, v52, v53
+        .irp q, 54, 55, 56, 57
+            v_and_b32_e32     v58, s50, v\q
+            v_cmp_gt_u32_e32  vcc_lo, s52, v58
+            v_cndmask_b32_e32 v\q, v53, v\q, vcc_lo
+        .endr
         v_cvt_pk_u8_f32   v62, v54, 0, 0
         v_cvt_pk_u8_f32   v62, v55, 1, v62
         v_cvt_pk_u8_f32   v62, v56, 2, v62
@@ -643,6 +654,11 @@ k_stq_dequant_i8:
         v_fma_f32         v55, v55, v52, v53
         v_fma_f32         v56, v56, v52, v53
         v_fma_f32         v57, v57, v52, v53
+        .irp q, 54, 55, 56, 57
+            v_and_b32_e32     v58, s50, v\q
+            v_cmp_gt_u32_e32  vcc_lo, s52, v58
+            v_cndmask_b32_e32 v\q, v53, v\q, vcc_lo
+        .endr
         v_cvt_pk_u8_f32   v63, v54, 0, 0
         v_cvt_pk_u8_f32   v63, v55, 1, v63
         v_cvt_pk_u8_f32   v63, v56, 2, v63

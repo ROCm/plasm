@@ -664,11 +664,15 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     50, F32_INV_127
     R4_V_MUL_F32_E32     51, 50, 50                 ; v51 = w_scale (wait: src0=s50, vsrc1=v50)
 
-    ; inv_s = (amax > 0) ? (127.0f / amax) : 0.0f
+    ; inv_s = (0 < amax < +Inf) ? (127.0f / amax) : 0.0f
     R4_RCP_NR_F32        52, 50, 53
     R4_S_MOV_B32_LIT     50, F32_127
     R4_V_MUL_F32_E32     52, 50, 52
+    R4_S_MOV_B32_LIT     50, 0x7F800000             ; +Inf bits
+    R4_V_CMP_GT_U32_E32  50, 50                     ; amax finite? (s50 > v50)
+    R4_S_MOV_B32         52, S_VCC_LO
     R4_V_CMP_LT_F32_E32  R_IMM(0), 50               ; 0.0f < amax?
+    R4_S_AND_B32         S_VCC_LO, S_VCC_LO, 52
     R4_V_CNDMASK_B32_E32 52, R_IMM(0), 52           ; v52 = inv_s
 
     ; Store 16 contiguous f32 w_scale[u, g, kb, tn*16 + 0..15] (lanes 0..15)
@@ -681,8 +685,11 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 50
 
     ; Quantize 8 K-tiles (4 fp16x2 -> 8 int8 = b64) and store coalesced 256B/kt
+    ; Guard NaN/+-Inf -> 128.0f (i8 0) before v_cvt_pk_u8_f32
     R4_V_MOV_B32_LIT     53, F32_128_0
+    R4_S_MOV_B32_LIT     50, 0x7FFFFFFF
     R4_S_MOV_B32_LIT     51, 0x80808080
+    R4_S_MOV_B32_LIT     52, 0x7F800000
 
 %assign _kt 0
 %rep 8
@@ -698,6 +705,13 @@ times (256 - 64) db 0
     R4_V_FMA_F32         55, R_VSRC(55), R_VSRC(52), R_VSRC(53)
     R4_V_FMA_F32         56, R_VSRC(56), R_VSRC(52), R_VSRC(53)
     R4_V_FMA_F32         57, R_VSRC(57), R_VSRC(52), R_VSRC(53)
+    %assign _q 54
+    %rep 4
+        R4_V_AND_B32_E32     58, 50, _q
+        R4_V_CMP_GT_U32_E32  52, 58
+        R4_V_CNDMASK_B32_E32 _q, R_VSRC(53), _q
+    %assign _q (_q + 1)
+    %endrep
     R4_V_CVT_PK_U8_F32   62, R_VSRC(54), 0, R_IMM(0)
     R4_V_CVT_PK_U8_F32   62, R_VSRC(55), 1, R_VSRC(62)
     R4_V_CVT_PK_U8_F32   62, R_VSRC(56), 2, R_VSRC(62)
@@ -715,6 +729,13 @@ times (256 - 64) db 0
     R4_V_FMA_F32         55, R_VSRC(55), R_VSRC(52), R_VSRC(53)
     R4_V_FMA_F32         56, R_VSRC(56), R_VSRC(52), R_VSRC(53)
     R4_V_FMA_F32         57, R_VSRC(57), R_VSRC(52), R_VSRC(53)
+    %assign _q 54
+    %rep 4
+        R4_V_AND_B32_E32     58, 50, _q
+        R4_V_CMP_GT_U32_E32  52, 58
+        R4_V_CNDMASK_B32_E32 _q, R_VSRC(53), _q
+    %assign _q (_q + 1)
+    %endrep
     R4_V_CVT_PK_U8_F32   63, R_VSRC(54), 0, R_IMM(0)
     R4_V_CVT_PK_U8_F32   63, R_VSRC(55), 1, R_VSRC(63)
     R4_V_CVT_PK_U8_F32   63, R_VSRC(56), 2, R_VSRC(63)

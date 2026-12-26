@@ -21,6 +21,7 @@ default rel
 %include "ws_bridge.inc"
 
 extern kfd_alloc
+extern kfd_get_device_info
 extern kfd_print_str
 extern kfd_print_hex64
 
@@ -89,20 +90,39 @@ ws_str_eq:
     xor eax, eax
     ret
 
-; Internal: parse_u32(rdi = zstr) -> eax
+; Internal: parse_u32(rdi = zstr) -> eax (val), edx = 1 if valid u32 else 0
+; Rejects empty strings, non-digit trailing chars, and values > 0xFFFFFFFF.
 ws_parse_u32:
     xor eax, eax
+    xor edx, edx
     test rdi, rdi
     jz .done
-.lp:
     movzx ecx, byte [rdi]
     sub ecx, '0'
     cmp ecx, 9
     ja .done
-    imul eax, eax, 10
-    add eax, ecx
+    xor r8d, r8d                    ; 64-bit accumulator
+.lp:
+    movzx ecx, byte [rdi]
+    test ecx, ecx
+    jz .valid
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .invalid
+    imul r8, r8, 10
+    add r8, rcx
+    mov r9, 0xFFFFFFFF
+    cmp r8, r9
+    ja .invalid
     inc rdi
     jmp .lp
+.valid:
+    mov eax, r8d
+    mov edx, 1
+    ret
+.invalid:
+    xor eax, eax
+    xor edx, edx
 .done:
     ret
 
@@ -192,14 +212,15 @@ ws_parse_env:
     mov rbx, rdi
     mov r12d, esi
 
-    ; Zero WsCliOpts
+    ; Zero WsCliOpts; use_odirect = -1 (unset/auto) so PLASM_STREAM_ODIRECT=0 is distinguishable
     xor eax, eax
     mov ecx, WsCliOpts_size / 8
     rep stosq
     mov [rbx + WsCliOpts.is_unified], r12d
     mov dword [rbx + WsCliOpts.promote_thresh], 2
+    mov dword [rbx + WsCliOpts.use_odirect], -1
 
-    ; Read /proc/self/environ
+    ; Read /proc/self/environ in a loop (retrying EINTR and short reads)
     mov eax, SYS_openat
     mov edi, AT_FDCWD
     lea rsi, [s_env_path]
@@ -208,17 +229,26 @@ ws_parse_env:
     syscall
     test eax, eax
     js .env_done
-    mov r13d, eax                   ; fd
-    mov edi, r13d
-    lea rsi, [ws_env_buf]
+    mov r12d, eax                   ; fd
+    xor r13d, r13d                  ; total bytes read
+.env_rd_lp:
     mov edx, 16383
+    sub edx, r13d
+    jle .env_rd_done
+    mov edi, r12d
+    lea rsi, [ws_env_buf + r13]
     mov eax, SYS_read
     syscall
-    push rax
-    mov edi, r13d
+    cmp rax, -4                     ; EINTR
+    je .env_rd_lp
+    test rax, rax
+    jle .env_rd_done
+    add r13, rax
+    jmp .env_rd_lp
+.env_rd_done:
+    mov edi, r12d
     mov eax, SYS_close
     syscall
-    pop r13                         ; len
     test r13, r13
     jle .env_done
     mov byte [ws_env_buf + r13], 0
@@ -242,6 +272,8 @@ ws_parse_env:
     jz .e_ram
     mov rdi, rax
     call ws_parse_u32
+    test edx, edx
+    jz .e_ram
     mov [rbx + WsCliOpts.vram_gb], eax
 
 .e_ram:
@@ -253,6 +285,8 @@ ws_parse_env:
     jz .e_ssd
     mov rdi, rax
     call ws_parse_u32
+    test edx, edx
+    jz .e_ssd
     mov [rbx + WsCliOpts.ram_gb], eax
 
 .e_ssd:
@@ -264,6 +298,8 @@ ws_parse_env:
     jz .e_odirect
     mov rdi, rax
     call ws_parse_u32
+    test edx, edx
+    jz .e_odirect
     mov [rbx + WsCliOpts.use_ssd], eax
 
 .e_odirect:
@@ -275,6 +311,8 @@ ws_parse_env:
     jz .e_prom
     mov rdi, rax
     call ws_parse_u32
+    test edx, edx
+    jz .e_prom
     mov [rbx + WsCliOpts.use_odirect], eax
 
 .e_prom:
@@ -286,6 +324,8 @@ ws_parse_env:
     jz .e_bank
     mov rdi, rax
     call ws_parse_u32
+    test edx, edx
+    jz .e_bank
     test eax, eax
     jz .e_bank
     mov [rbx + WsCliOpts.promote_thresh], eax
@@ -375,7 +415,10 @@ ws_parse_arg:
     jz .not_ours
     mov rdi, r13
     call ws_parse_u32
+    test edx, edx
+    jz .vram_done
     mov [rbx + WsCliOpts.vram_gb], eax
+.vram_done:
     mov eax, 2
     jmp .ret
 
@@ -389,7 +432,10 @@ ws_parse_arg:
     jz .not_ours
     mov rdi, r13
     call ws_parse_u32
+    test edx, edx
+    jz .ram_done
     mov [rbx + WsCliOpts.ram_gb], eax
+.ram_done:
     mov eax, 2
     jmp .ret
 
@@ -403,6 +449,8 @@ ws_parse_arg:
     jz .not_ours
     mov rdi, r13
     call ws_parse_u32
+    test edx, edx
+    jz .p_done
     test eax, eax
     jz .p_done
     mov [rbx + WsCliOpts.promote_thresh], eax
@@ -500,32 +548,48 @@ ws_resolve_opts:
 ; ============================================================================
 ; u64 ws_alloc_contig(u64 total_bytes [rdi], u32 kfd_flags [esi])
 ; Allocates total_bytes in contiguous 1 GiB KFD chunks (64 KiB aligned tail).
+; Rolls back all allocated chunks if any chunk fails or is non-contiguous.
 ; Returns base GPU/CPU VA, or 0 on failure.
 ; ============================================================================
+%define WS_AC_MAX_CHUNKS        256
 ws_alloc_contig:
     push rbx
+    push rbp
     push r12
     push r13
     push r14
     push r15
+    ; Stack: [0..31]=ioctl buf, [32]=fd_kfd, [36]=gpu_id, [40]=n_chunks,
+    ;        [48..48+256*24-1]=chunks[i]{va, size, handle}
+    sub rsp, 48 + WS_AC_MAX_CHUNKS * 24 + 8
     mov r12, rdi
     add r12, 0xFFFF
     and r12, -0x10000               ; 64 KiB aligned remaining bytes
     test r12, r12
-    jz .ac_fail
+    jz .ac_fail_early
     mov r13d, esi                   ; kfd_flags
     xor r14d, r14d                  ; base_va
     xor r15d, r15d                  ; expected next_va
+    mov qword [rsp + 40], 0         ; n_chunks = 0
 
 .ac_loop:
+    mov rbp, [rsp + 40]
+    cmp rbp, WS_AC_MAX_CHUNKS
+    jae .ac_rollback
     mov rdi, 0x40000000             ; 1 GiB chunk
     cmp r12, rdi
     cmovb rdi, r12
     mov rbx, rdi
     mov esi, r13d
-    call kfd_alloc
+    call kfd_alloc                  ; rax = va, rdx = handle
     test rax, rax
-    jz .ac_fail
+    jz .ac_rollback
+    ; Record chunk before contiguity check so non-contiguous chunk is rolled back too
+    imul rcx, rbp, 24
+    mov [rsp + 48 + rcx + 0], rax
+    mov [rsp + 48 + rcx + 8], rbx
+    mov [rsp + 48 + rcx + 16], rdx
+    inc qword [rsp + 40]
     test r14, r14
     jnz .ac_chk
     mov r14, rax
@@ -533,24 +597,69 @@ ws_alloc_contig:
     jmp .ac_next
 .ac_chk:
     cmp rax, r15
-    jne .ac_fail
+    jne .ac_rollback
 .ac_next:
     add r15, rbx
     sub r12, rbx
     jnz .ac_loop
     mov rax, r14
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.ac_fail:
+    jmp .ac_ret
+
+.ac_rollback:
+    mov rbp, [rsp + 40]
+    test rbp, rbp
+    jz .ac_fail_early
+    lea rdi, [rsp + 32]             ; &fd_kfd
+    lea rsi, [rsp + 36]             ; &gpu_id
+    call kfd_get_device_info
+    mov r14d, [rsp + 32]            ; fd_kfd
+    test r14d, r14d
+    js .ac_fail_early
+.ac_rb_lp:
+    dec rbp
+    imul rcx, rbp, 24
+    mov rbx, [rsp + 48 + rcx + 16]  ; handle
+    test rbx, rbx
+    jz .ac_rb_nx
+    ; Unmap from GPU
+    mov [rsp + 0], rbx
+    lea rax, [rsp + 36]
+    mov [rsp + 8], rax              ; &gpu_id
+    mov dword [rsp + 16], 1
+    mov dword [rsp + 20], 0
+    mov edi, r14d
+    mov esi, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU
+    mov rdx, rsp
+    mov eax, SYS_ioctl
+    syscall
+    ; Unmap CPU mapping if KFD_MEM_PUBLIC
+    test r13d, KFD_MEM_PUBLIC
+    jz .ac_rb_free
+    imul rcx, rbp, 24
+    mov rdi, [rsp + 48 + rcx + 0]
+    mov rsi, [rsp + 48 + rcx + 8]
+    mov eax, SYS_munmap
+    syscall
+.ac_rb_free:
+    mov [rsp + 0], rbx
+    mov edi, r14d
+    mov esi, AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov rdx, rsp
+    mov eax, SYS_ioctl
+    syscall
+.ac_rb_nx:
+    test rbp, rbp
+    jnz .ac_rb_lp
+
+.ac_fail_early:
     xor eax, eax
+.ac_ret:
+    add rsp, 48 + WS_AC_MAX_CHUNKS * 24 + 8
     pop r15
     pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret
 

@@ -172,6 +172,22 @@ times (256 - 64) db 0
     R4_S_LOAD_B32        2,  48, 0                  ; s2 = nb
     R4_S_WAIT_KMCNT      0
 
+    ; Guard nb < (N >> 7) against OOB hot_chunks[tgid]
+    R4_S_LSHR_B32        46, 18, R_IMM(7)
+    R4_S_CMP_LT_U32      2,  46
+    R4_S_CBRANCH_SCC1    .nb_ok
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 48, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .done
+    R4_S_LSHL_B32        46, 3, R_IMM(2)
+    R4_V_MOV_B32_E32     1,  46
+    R4_V_MOV_B32_LIT     2,  0xF1000000             ; -2^99
+    R4_V_MOV_B32_E32     3,  R_IMM(0)               ; idx = 0
+    R4_GLOBAL_STORE_B32  1,  2, 4, 0
+    R4_GLOBAL_STORE_B32  1,  3, 6, 0
+    R4_S_BRANCH          .done
+.nb_ok:
+
     ; Save scalar config
     R4_S_MOV_B32         20, 18                     ; s20 = N
     R4_S_MOV_B32         21, 19                     ; s21 = K

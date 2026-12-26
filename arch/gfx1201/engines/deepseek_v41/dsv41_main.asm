@@ -104,6 +104,10 @@ s_err_ctx:          db 'ERROR: dsv41_ctx_init failed: ',0
 s_err_enc:          db 'ERROR: dsv41_tok_encode failed',10,0
 s_err_step:         db 'ERROR: dsv41_step_token failed: ',0
 s_err_pfile:        db 'ERROR: failed to read --prompt-file',10,0
+s_err_pfile_big:    db 'ERROR: --prompt-file exceeds 256 KiB buffer',10,0
+s_err_pp2_nolm:     db 'ERROR: --no-layer-major is incompatible with --pp2',10,0
+s_err_prompt_seq:   db 'ERROR: prompt token count exceeds --max-seq',10,0
+s_warn_pp2_noced:   db '[DSV41] WARN: --no-ced ignored under --pp2 (CED at L20 required for Card 1 hop)',10,0
 
 s_hdr_prompt:       db '[DSV41] prompt_toks=',0
 s_hdr_maxtok:       db ' max_tokens=',0
@@ -383,23 +387,40 @@ m_streq:
     ret
 
 ; ============================================================================
-; Internal: m_parse_u32(rdi = zstr) -> eax (and edx = 1 if >=1 digit else 0)
+; Internal: m_parse_u32(rdi = zstr) -> eax (val), edx = 1 if valid u32 else 0
+; Rejects empty strings, non-digit trailing chars, and values > 0xFFFFFFFF.
 ; ============================================================================
 m_parse_u32:
     xor eax, eax
     xor edx, edx
     test rdi, rdi
     jz .done
-.lp:
     movzx ecx, byte [rdi]
     sub ecx, '0'
     cmp ecx, 9
     ja .done
-    mov edx, 1
-    imul eax, eax, 10
-    add eax, ecx
+    xor r8d, r8d                    ; 64-bit accumulator
+.lp:
+    movzx ecx, byte [rdi]
+    test ecx, ecx
+    jz .valid
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .invalid
+    imul r8, r8, 10
+    add r8, rcx
+    mov r9, 0xFFFFFFFF
+    cmp r8, r9
+    ja .invalid
     inc rdi
     jmp .lp
+.valid:
+    mov eax, r8d
+    mov edx, 1
+    ret
+.invalid:
+    xor eax, eax
+    xor edx, edx
 .done:
     ret
 
@@ -773,9 +794,9 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
-    test eax, eax
+    test edx, edx
     jz .mt_skip
-    mov [rsp + 0x10], eax
+    mov [rsp + 0x10], eax           ; allow 0 (prefill-only mode)
 .mt_skip:
     add r14, 2
     jmp .arg_lp
@@ -790,6 +811,8 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
+    test edx, edx
+    jz .ms_skip
     test eax, eax
     jz .ms_skip
     mov [rsp + 0x14], eax
@@ -807,6 +830,8 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
+    test edx, edx
+    jz .pfc_skip
     test eax, eax
     jz .pfc_skip
     mov [rsp + 0x24], eax
@@ -893,7 +918,10 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
+    test edx, edx
+    jz .sl_skip
     mov [rsp + 0x80], eax
+.sl_skip:
     add r14, 2
     jmp .arg_lp
 
@@ -934,7 +962,10 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
+    test edx, edx
+    jz .md_skip
     mov [rsp + 0x94], eax
+.md_skip:
     add r14, 2
     jmp .arg_lp
 
@@ -948,7 +979,10 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
+    test edx, edx
+    jz .mfr_skip
     mov [rsp + 0x98], eax
+.mfr_skip:
     add r14, 2
     jmp .arg_lp
 
@@ -998,6 +1032,8 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
+    test edx, edx
+    jz .pp2s_skip
     cmp eax, 20
     jb .pp2s_skip
     cmp eax, 37
@@ -1017,6 +1053,8 @@ _start:
     jz .arg_inc1
     mov rdi, rbx
     call m_parse_u32
+    test edx, edx
+    jz .v1_skip
     test eax, eax
     jz .v1_skip
     mov [rsp + 0xC4], eax
@@ -1048,9 +1086,7 @@ _start:
     call m_parse_u32
     test edx, edx
     jz .arg_inc1
-    test eax, eax
-    jz .arg_inc1
-    mov [rsp + 0x10], eax
+    mov [rsp + 0x10], eax           ; allow 0 (prefill-only mode)
 
 .arg_inc1:
     inc r14
@@ -1064,7 +1100,21 @@ _start:
     syscall
 
 .args_done:
-    ; If --prompt-file was supplied, read it into g_prompt_file_buf
+%ifndef GFX1151
+    ; P1-8: reject --no-layer-major under --pp2 (chunked prefill has no Card 1 hop)
+    cmp dword [rsp + 0xC0], 0
+    je .pp2_flags_ok
+    cmp dword [rsp + 0xB0], -1
+    je .fail_pp2_nolm
+    ; P2-4: warn when --no-ced is combined with --pp2
+    cmp dword [rsp + 0xB8], 0
+    je .pp2_flags_ok
+    lea rdi, [s_warn_pp2_noced]
+    call m_eprint
+.pp2_flags_ok:
+%endif
+
+    ; If --prompt-file was supplied, read it into g_prompt_file_buf (reject > 256 KiB)
     mov rsi, [rsp + 0x88]
     test rsi, rsi
     jz .chk_def_prompt
@@ -1080,7 +1130,7 @@ _start:
 .pf_rd_lp:
     mov edx, 262143
     sub edx, r14d
-    jle .pf_rd_done
+    jle .pf_rd_chk_trunc
     mov eax, SYS_read
     mov edi, ebx
     lea rsi, [g_prompt_file_buf + r14]
@@ -1088,9 +1138,31 @@ _start:
     cmp rax, -4
     je .pf_rd_lp
     test rax, rax
-    jle .pf_rd_done
+    js .pf_rd_err
+    jz .pf_rd_done
     add r14, rax
     jmp .pf_rd_lp
+.pf_rd_chk_trunc:
+    ; Probe 1 extra byte to detect truncation (> 262143 B)
+    mov eax, SYS_read
+    mov edi, ebx
+    lea rsi, [rsp + 0xD0]           ; 1-byte scratch slot
+    mov edx, 1
+    syscall
+    cmp rax, -4
+    je .pf_rd_chk_trunc
+    test rax, rax
+    js .pf_rd_err
+    jz .pf_rd_done
+    mov eax, SYS_close
+    mov edi, ebx
+    syscall
+    jmp .fail_pfile_big
+.pf_rd_err:
+    mov eax, SYS_close
+    mov edi, ebx
+    syscall
+    jmp .fail_pfile
 .pf_rd_done:
     mov eax, SYS_close
     mov edi, ebx
@@ -1136,8 +1208,8 @@ _start:
 %endif
     lea rdi, [g_ws_opts]
     call ws_resolve_opts
-    ; Default to O_DIRECT unless env explicitly set it to 0
-    cmp dword [g_ws_opts + WsCliOpts.use_odirect], 0
+    ; Default to O_DIRECT only when unset (-1), so PLASM_STREAM_ODIRECT=0 disables it cleanly
+    cmp dword [g_ws_opts + WsCliOpts.use_odirect], -1
     jne .od_ok
     mov dword [g_ws_opts + WsCliOpts.use_odirect], 1
 .od_ok:
@@ -1305,6 +1377,10 @@ _start:
 
 .tok_ready:
     mov [rsp + 0x28], r14           ; n_prompt
+    ; P1-9: reject n_prompt > max_seq BEFORE pre-allocating warmup arenas
+    mov eax, [g_ctx + Dsv41Ctx.max_seq]
+    cmp r14, rax
+    ja .fail_prompt_seq
 
     ; Choose Layer-Major mode (default ON for n_prompt >= 512, or >=2 under --pp2)
     xor eax, eax
@@ -1497,6 +1573,10 @@ _start:
     mov [rsp + 0x38], rax           ; t_first
     mov [rsp + 0x54], r15d          ; cur_pos = n_prompt
     mov qword [rsp + 0x48], 0       ; gen_count = 0
+
+    ; P1-9: --max-tokens 0 runs prefill-only without emitting or decoding tokens
+    cmp dword [rsp + 0x10], 0
+    je .dec_done
 
     ; 6. Autoregressive greedy decode loop (DSpark speculative or B=1 serial)
     cmp dword [g_ctx + Dsv41Ctx.ds_active], 0
@@ -1997,7 +2077,7 @@ _start:
     lea rdi, [s_mem_end]
     call m_eprint
 
-    ; Streaming Pool A / Pool B / SSD stats (aggregated across all 3 buckets)
+    ; Streaming Pool A / Pool B / SSD stats (aggregated across active buckets)
     lea rdi, [g_ctx + Dsv41Ctx.weights]
     lea rsi, [g_ws_stats]
     call dsv41_weights_get_stats
@@ -2191,6 +2271,26 @@ _start:
     lea rdi, [s_err_pfile]
     call m_eprint
     mov ebx, 6
+    jmp .cleanup
+
+.fail_pfile_big:
+    lea rdi, [s_err_pfile_big]
+    call m_eprint
+    mov ebx, 6
+    jmp .cleanup
+
+%ifndef GFX1151
+.fail_pp2_nolm:
+    lea rdi, [s_err_pp2_nolm]
+    call m_eprint
+    mov ebx, 1
+    jmp .cleanup
+%endif
+
+.fail_prompt_seq:
+    lea rdi, [s_err_prompt_seq]
+    call m_eprint
+    mov ebx, 4
     jmp .cleanup
 
 .fail_step:

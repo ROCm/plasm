@@ -69,6 +69,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     37, 131072                 ; o split stride (64 * 2048)
     R4_V_MOV_B32_E32     4, 22                      ; v4 = M = sink[h]
     R4_V_MOV_B32_LIT     5, DSV41_NEG_INF           ; v5 = -INF
+    R4_V_MOV_B32_LIT     11, 0x7FC00000             ; canonical qNaN
     R4_S_MOV_B32         24, 32
     R4_S_MOV_B32         25, 33
     R4_S_MOV_B32         23, R_IMM(0)
@@ -83,7 +84,12 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     7, 26                      ; v7 = mx
     R4_V_CMP_LT_F32_E32  R_IMM(0), 6                ; 0.0f < den
     R4_V_CNDMASK_B32_E32 7, R_VSRC(5), 7            ; valid ? mx : -INF
-    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 7            ; M = max(M, valid_mx)
+    R4_V_MAX_NUM_F32_E32 10, R_VSRC(4), 7           ; max_num(M, valid_mx)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(4), 4               ; !isnan(M)
+    R4_S_MOV_B32         50, S_VCC_LO
+    R4_V_CMP_EQ_F32_E32  R_VSRC(7), 7               ; !isnan(valid_mx)
+    R4_S_AND_B32         S_VCC_LO, S_VCC_LO, 50
+    R4_V_CNDMASK_B32_E32 4, R_VSRC(11), 10          ; preserve NaN if either is NaN
     R4_S_ADD_CO_U32      23, 23, R_IMM(1)
     R4_S_BRANCH          .p1_lp
 
@@ -124,12 +130,16 @@ times (256 - 64) db 0
     R4_S_BRANCH          .p2_lp
 
 .p2_done:
-    ; inv_total = (total > 0) ? rcp_nr(total) : 0.0f -> v6
+    ; inv_total = (0 < total < +Inf) ? rcp_nr(total) : 0.0f -> v6
     R4_V_RCP_F32_E32     6, R_VSRC(5)
     R4_V_MUL_F32_E32     7, R_VSRC(5), 6
     R4_V_SUB_F32_E32     7, R_F2, 7
     R4_V_MUL_F32_E32     6, R_VSRC(6), 7
-    R4_V_CMP_LT_F32_E32  R_IMM(0), 5
+    R4_S_MOV_B32_LIT     50, 0x7F800000             ; +Inf bits
+    R4_V_CMP_GT_U32_E32  50, 5                      ; finite non-negative?
+    R4_S_MOV_B32         51, S_VCC_LO
+    R4_V_CMP_LT_F32_E32  R_IMM(0), 5                ; 0.0f < total?
+    R4_S_AND_B32         S_VCC_LO, S_VCC_LO, 51     ; 0.0f < total < +Inf
     R4_V_CNDMASK_B32_E32 6, R_IMM(0), 6
     R4_V_MUL_F32_E32     8, R_VSRC(8), 6
     R4_V_MUL_F32_E32     9, R_VSRC(9), 6

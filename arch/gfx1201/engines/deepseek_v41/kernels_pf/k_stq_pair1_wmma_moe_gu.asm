@@ -869,15 +869,18 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      20, R_IMM(0)
     R4_S_CBRANCH_SCC0    %%up_store
 
-    ; Pass 0: optional upper clamp g = min(g, limit), then SiLU -> v[gate_save_base..+3]
+    ; Pass 0: optional upper clamp g = min(g, limit) (NaN-preserving), then SiLU -> v[gate_save_base..+3]
     R4_S_CMP_EQ_U32      41, R_IMM(0)
     R4_S_CBRANCH_SCC1    %%g_noclamp
     R4_S_BITCMP1_B32     41, R_IMM(31)
     R4_S_CBRANCH_SCC1    %%g_noclamp
-    R4_V_MIN_NUM_F32_E32 66, 41, 66
-    R4_V_MIN_NUM_F32_E32 67, 41, 67
-    R4_V_MIN_NUM_F32_E32 68, 41, 68
-    R4_V_MIN_NUM_F32_E32 69, 41, 69
+%assign _c 0
+%rep 4
+    R4_V_MIN_NUM_F32_E32 70, 41, (66 + _c)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(66 + _c), (66 + _c)
+    R4_V_CNDMASK_B32_E32 (66 + _c), R_VSRC(66 + _c), 70
+%assign _c (_c + 1)
+%endrep
 %%g_noclamp:
     R4_S_MOV_B32_LIT     21, 0xBFB8AA3B             ; -log2(e)
 %assign _c 0
@@ -892,20 +895,20 @@ times (256 - 64) db 0
     R4_S_BRANCH          %%skip_tok
 
 %%up_store:
-    ; Pass 1: optional two-sided clamp u = clip(u, -limit, limit)
+    ; Pass 1: optional two-sided clamp u = clip(u, -limit, limit) (NaN-preserving)
     R4_S_CMP_EQ_U32      41, R_IMM(0)
     R4_S_CBRANCH_SCC1    %%u_noclamp
     R4_S_BITCMP1_B32     41, R_IMM(31)
     R4_S_CBRANCH_SCC1    %%u_noclamp
     R4_S_XOR_B32_LIT     21, 41, 0x80000000
-    R4_V_MIN_NUM_F32_E32 66, 41, 66
-    R4_V_MIN_NUM_F32_E32 67, 41, 67
-    R4_V_MIN_NUM_F32_E32 68, 41, 68
-    R4_V_MIN_NUM_F32_E32 69, 41, 69
-    R4_V_MAX_NUM_F32_E32 66, 21, 66
-    R4_V_MAX_NUM_F32_E32 67, 21, 67
-    R4_V_MAX_NUM_F32_E32 68, 21, 68
-    R4_V_MAX_NUM_F32_E32 69, 21, 69
+%assign _c 0
+%rep 4
+    R4_V_MIN_NUM_F32_E32 70, 41, (66 + _c)
+    R4_V_MAX_NUM_F32_E32 70, 21, 70
+    R4_V_CMP_EQ_F32_E32  R_VSRC(66 + _c), (66 + _c)
+    R4_V_CNDMASK_B32_E32 (66 + _c), R_VSRC(66 + _c), 70
+%assign _c (_c + 1)
+%endrep
 %%u_noclamp:
     R4_V_MUL_F32_E32     66, R_VSRC((%2) + 0), 66
     R4_V_MUL_F32_E32     67, R_VSRC((%2) + 1), 67

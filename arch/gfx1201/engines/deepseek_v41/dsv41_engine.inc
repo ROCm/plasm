@@ -97,7 +97,6 @@ struc Dsv41Ctx
     .prev_rec_ids:          resd 6
     .engram_row_ids:        resd 48                 ; 2 modules x 24 cols
     .pf_prev_rec_ids:       resd DSV41_N_EXPERTS    ; deferred unpin for prefill wave
-    .pf_cand_active:        resb DSV41_MAX_PF_CHUNK ; per-token L20 cand flag
 
     ; Host mmap pointers
     .token_map:             resq 1                  ; u32[129280]
@@ -106,8 +105,6 @@ struc Dsv41Ctx
     .hist_buf_sz:           resq 1
     .expert_grp_tbl:        resq 1                  ; u8[40 * 384]
     .expert_grp_sz:         resq 1
-    .pf_engram_rows:        resq 1                  ; u32[pf_chunk * 48] + [pf_chunk * 24]
-    .pf_engram_rows_sz:     resq 1
 
     ; Total GPU bytes allocated by engine (weights + KV + scratch + kernels)
     .ctx_gpu_bytes:         resq 1
@@ -117,12 +114,9 @@ struc Dsv41Ctx
     .gtt_hs_va:             resq 1
     .norms_f32_va:          resq 1
     .head_w2bit_va:         resq 1                  ; 167.7 MiB 2-bit lm_head shadow
-    .pf_act_arena_va:       resq 1                  ; Batched prefill scratch arena
-    .pf_gtt_hs_va:          resq 1                  ; Batched prefill GTT handshake
 
-    ; GPU kernel descriptor VAs (29 kernels)
+    ; GPU kernel descriptor VAs (37 active kernels across decode, prefill, DSpark)
     .k_embed:               resq 1
-    .k_hc_pre:              resq 1
     .k_hc_post:             resq 1
     .k_gate_logits:         resq 1
     .k_router_top6:         resq 1
@@ -132,7 +126,6 @@ struc Dsv41Ctx
     .k_rms_argmax:          resq 1
     .k_qk_rope:             resq 1
     .k_idx_score:           resq 1
-    .k_csa_attn:            resq 1
     .k_spec1:               resq 1
     .k_spec1_n64_fast:      resq 1
     .k_spec1_fast:          resq 1
@@ -233,61 +226,6 @@ struc Dsv41Ctx
     .engram_raw_w_va:       resq 1                  ; u8[6144]
     .engram_raw_s_va:       resq 1                  ; u8[192]
 
-    ; Batched prefill GPU activation scratch VAs (allocated when pf_chunk > 1)
-    .pf_x_hc_va:            resq 1                  ; f32[B, 4, 5120]
-    .pf_cpre_a_va:          resq 1                  ; f32[B, 4]
-    .pf_cpre_b_va:          resq 1                  ; f32[B, 4]
-    .pf_hc_post_va:         resq 1                  ; f32[B, 4]
-    .pf_hc_comb_va:         resq 1                  ; f32[B, 16]
-    .pf_h_norm_va:          resq 1                  ; f32[B, 5120]
-    .pf_xh_fp16_va:         resq 1                  ; fp16[8, B, 4096]
-    .pf_qr_buf_va:          resq 1                  ; f32[B, 1280]
-    .pf_q_buf_va:           resq 1                  ; f32[B, 64, 512]
-    .pf_kv_in_va:           resq 1                  ; f32[B, 512]
-    .pf_comp_kv_in_va:      resq 1                  ; f32[B, 512]
-    .pf_comp_gate_in_va:    resq 1                  ; f32[B, 512]
-    .pf_latent_out_va:      resq 1                  ; f32[B, 512]
-    .pf_idx_q_buf_va:       resq 1                  ; f32[B, 32, 128]
-    .pf_idx_k_in_va:        resq 1                  ; f32[B, 128]
-    .pf_idx_w_buf_va:       resq 1                  ; f32[B, 32]
-    .pf_attn_out_va:        resq 1                  ; f32[8, B, 4096]
-    .pf_wo_mid_va:          resq 1                  ; f32[B, 8192]
-    .pf_sublayer_out_va:    resq 1                  ; f32[B, 5120]
-    .pf_router_logits_va:   resq 1                  ; f32[B, 384]
-    .pf_moe_mid_va:         resq 1                  ; f32[B, 6, 2304]
-    .pf_dn_slot_va:         resq 1                  ; f32[B, 6, 5120]
-    .pf_shexp_gate_va:      resq 1                  ; f32[B, 2304]
-    .pf_shexp_up_va:        resq 1                  ; f32[B, 2304]
-    .pf_shexp_out_va:       resq 1                  ; f32[B, 5120]
-    .pf_engram_f32_va:      resq 1                  ; f32[B, 6144]
-    .pf_engram_kv_va:       resq 1                  ; f32[B, 25600]
-    .pf_split_buf_va:       resq 1                  ; f32[4, B, 5120]
-    .pf_topk_idx_va:        resq 1                  ; i32[B, 512]
-    .pf_cand_blocks_va:     resq 1                  ; i32[B, 2048]
-
-    ; Batched prefill coherent GTT handshake VAs
-    .pf_tok_ids_va:         resq 1                  ; u32[B]
-    .pf_topk_ids_va:        resq 1                  ; u32[B, 6]
-    .pf_topk_w_va:          resq 1                  ; f32[B, 6]
-    .pf_engram_raw_w_va:    resq 1                  ; u8[B * 6144]
-    .pf_engram_raw_s_va:    resq 1                  ; u8[B * 192]
-    .pf_gate_ptrs_va:       resq 1                  ; u64[384]
-    .pf_up_ptrs_va:         resq 1                  ; u64[384]
-    .pf_dn_ptrs_va:         resq 1                  ; u64[384]
-    .pf_gate_suh_ptrs_va:   resq 1                  ; u64[384]
-    .pf_gate_svh_ptrs_va:   resq 1                  ; u64[384]
-    .pf_up_suh_ptrs_va:     resq 1                  ; u64[384]
-    .pf_up_svh_ptrs_va:     resq 1                  ; u64[384]
-    .pf_dn_suh_ptrs_va:     resq 1                  ; u64[384]
-    .pf_dn_svh_ptrs_va:     resq 1                  ; u64[384]
-    .pf_gate_n_va:          resq 1                  ; u32[384]
-    .pf_up_n_va:            resq 1                  ; u32[384]
-    .pf_dn_n_va:            resq 1                  ; u32[384]
-    .pf_uniq_cnt_va:        resq 1                  ; u32[384]
-    .pf_uniq_off_va:        resq 1                  ; u32[384]
-    .pf_tok_list_va:        resq 1                  ; u32[B * 6]
-    .pf_slot_list_va:       resq 1                  ; u32[B * 6]
-
     ; ========================================================================
     ; DSpark 3-Stage MTP State & Scratch (appended at tail)
     ; ========================================================================
@@ -347,7 +285,6 @@ struc Dsv41Ctx
     .ds_vfy_q_buf_va:       resq 1                  ; f32[8, 64, 512]
     .ds_vfy_kv_in_va:       resq 1                  ; f32[8, 512]
     .ds_vfy_comp_kv_in_va:  resq 1                  ; f32[8, 512]
-    .ds_vfy_comp_gate_in_va:resq 1                  ; f32[8, 512]
     .ds_vfy_latent_out_va:  resq 1                  ; f32[8, 512]
     .ds_vfy_idx_q_buf_va:   resq 1                  ; f32[8, 32, 128]
     .ds_vfy_idx_k_in_va:    resq 1                  ; f32[8, 128]
@@ -427,6 +364,7 @@ struc Dsv41Ctx
     .hop_ds_targets_va:     resq 1                  ; 128 * 15360 * 4 = 7.5 MiB
     .hop_comp_kv3_va:       resq 1                  ; max_seq * 1024 B
     .hop_idx_k3_va:         resq 1                  ; max_seq * 256 B
+    .hop_cand_blocks_va:    resq 1                  ; 128 * 8192 = 1 MiB (P0-1 L20 cand_blocks hop)
 
     .kv_arena_c1_va:        resq 1                  ; Card 1 KV + indexer arena
     .act_arena_c1_va:       resq 1                  ; Card 1 4 MiB decode activation arena

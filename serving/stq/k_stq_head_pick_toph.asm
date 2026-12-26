@@ -169,6 +169,11 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     PICK_ARGMAX_MERGE    12, 13, 14, 15, 23
 
+    ; Clamp all-NaN/-Inf sentinel 0xFFFFFFFF -> 0 before LDS/global store
+    R4_V_MOV_B32_E32     14, R_IMM(0)
+    R4_V_CMP_EQ_U32_E32  R_NEG(1), 13
+    R4_V_CNDMASK_B32_E32 13, R_VSRC(13), 14
+
     ; Lane 0 writes out_ids[h] = win_chunk and masks LDS[win_chunk] = -2^99
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 19, S_VCC_LO
@@ -216,6 +221,11 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   15, 16, 13
     R4_S_WAIT_DSCNT      0
     PICK_ARGMAX_MERGE    12, 13, 14, 15, 23
+
+    ; Clamp all-NaN/-Inf sentinel 0xFFFFFFFF -> 0 before global store
+    R4_V_MOV_B32_E32     14, R_IMM(0)
+    R4_V_CMP_EQ_U32_E32  R_NEG(1), 13
+    R4_V_CNDMASK_B32_E32 13, R_VSRC(13), 14
 
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 19, S_VCC_LO

@@ -27,7 +27,7 @@ struc WsCliOpts
     .bank_path:         resq 1      ; +0x18 optional .experts.bin path (0 = use GGUF directly)
     .vram_bytes:        resq 1      ; +0x20 resolved Pool A bytes
     .ram_bytes:         resq 1      ; +0x28 resolved Pool B bytes
-    .use_odirect:       resd 1      ; +0x30 1 if --stream-odirect / PLASM_STREAM_ODIRECT=1
+    .use_odirect:       resd 1      ; +0x30 -1=unset/auto, 0=off, 1=on (--stream-odirect / PLASM_STREAM_ODIRECT)
     ._pad0:             resd 1      ; +0x34
     ._pad1:             resq 1      ; +0x38 -> 64 bytes
 endstruc

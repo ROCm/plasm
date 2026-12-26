@@ -159,6 +159,7 @@ typedef struct {
     uint32_t    odirect;
     void       *bounce_buf;
     uint64_t    bounce_sz;
+    uint64_t    d2h_head_tail;
 } WsEngine;
 
 _Static_assert(sizeof(WsRecDesc) == 64, "WsRecDesc");
@@ -167,7 +168,7 @@ _Static_assert(sizeof(WsSlot) == 32, "WsSlot");
 _Static_assert(sizeof(WsPool) == 64, "WsPool");
 _Static_assert(sizeof(WsStats) == 96, "WsStats");
 _Static_assert(sizeof(WsConfig) == 144, "WsConfig");
-_Static_assert(sizeof(WsEngine) == 464, "WsEngine");
+_Static_assert(sizeof(WsEngine) == 472, "WsEngine");
 
 extern uint64_t ws_meta_size(uint32_t n_records, uint32_t n_host_slots, uint32_t n_vram_slots);
 extern int32_t  ws_init(WsEngine *ws, const WsConfig *cfg);

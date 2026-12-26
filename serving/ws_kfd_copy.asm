@@ -203,7 +203,7 @@ ws_kfd_copy_init:
     syscall
     pop r8
     cmp rax, -4095
-    jae .fail
+    jae .fail_destroy_q
     mov [rbx + WsKfdCopy.doorbell_mmap], rax
     add rax, r8
     mov [rbx + WsKfdCopy.doorbell_ptr], rax
@@ -277,6 +277,15 @@ ws_kfd_copy_init:
     pop rbx
     ret
 
+.fail_destroy_q:
+    mov eax, [rbx + WsKfdCopy.queue_id]
+    mov [rsp + 0], eax
+    mov dword [rsp + 4], 0
+    mov edi, [rbx + WsKfdCopy.fd_kfd]
+    mov esi, AMDKFD_IOC_DESTROY_QUEUE
+    mov rdx, rsp
+    mov eax, SYS_ioctl
+    syscall
 .fail:
     mov eax, -1
     add rsp, 128
@@ -296,6 +305,7 @@ ws_kfd_copy_submit:
     push r12
     push r13
     push r14
+    sub rsp, 8                      ; 16-byte stack alignment for call ws_kfd_copy_flush
     mov rbx, rdi
     mov r12, rsi                    ; src_va
     mov r13, rdx                    ; dst_va
@@ -350,6 +360,7 @@ ws_kfd_copy_submit:
     mov [rbx + WsKfdCopy.next_ticket], rax
     mov [rbx + WsKfdCopy.open_last_ticket], rax
 
+    add rsp, 8
     pop r14
     pop r13
     pop r12
@@ -370,14 +381,18 @@ ws_kfd_copy_flush:
     test r12d, r12d
     jz .fl_done
 
-    ; P0-6: bound in-flight Queue #2 tickets (< 128) so va_kargs (256) and PM4 ring (512 flushes)
-    ; can never wrap onto live GPU packets during async L+3 H2D prefetch.
+    ; P0-6: bound already-flushed in-flight Queue #2 tickets (< 128) so va_kargs (256) and
+    ; PM4 ring (512 flushes) can never wrap onto live GPU packets. Subtract open_count so an
+    ; unsubmitted batch of >= 128 jobs can never deadlock waiting on itself.
     mov r8, [rbx + WsKfdCopy.va_sig]
     mov r9, [rbx + WsKfdCopy.open_last_ticket]
+    mov eax, r12d
+    sub r9, rax                     ; highest already-flushed ticket
 .fl_bp_wait:
     lfence
     mov rax, r9
     sub rax, [r8]
+    jbe .fl_bp_ok
     cmp rax, 128
     jb .fl_bp_ok
     pause
@@ -497,18 +512,58 @@ ws_kfd_copy_done:
 
 ; ============================================================================
 ; void ws_kfd_copy_fini(WsKfdCopy *ctx [rdi])
+; Drains any in-flight Queue #2 work, destroys the compute queue, and unmaps
+; the BAR2 doorbell page.
 ; ============================================================================
 ws_kfd_copy_fini:
+    push rbx
     sub rsp, 16
-    mov eax, [rdi + WsKfdCopy.queue_id]
+    mov rbx, rdi
+    test rbx, rbx
+    jz .fi_done
+
+    ; Flush any open batch and wait for all submitted tickets to complete
+    cmp qword [rbx + WsKfdCopy.doorbell_ptr], 0
+    je .fi_unmap
+    cmp dword [rbx + WsKfdCopy.open_count], 0
+    je .fi_drain
+    mov rdi, rbx
+    call ws_kfd_copy_flush
+.fi_drain:
+    mov r8, [rbx + WsKfdCopy.va_sig]
+    test r8, r8
+    jz .fi_destroy
+    mov r9, [rbx + WsKfdCopy.next_ticket]
+.fi_wait:
+    lfence
+    cmp [r8], r9
+    jae .fi_destroy
+    pause
+    jmp .fi_wait
+
+.fi_destroy:
+    mov eax, [rbx + WsKfdCopy.queue_id]
     mov [rsp + 0], eax
     mov dword [rsp + 4], 0
-    mov edi, [rdi + WsKfdCopy.fd_kfd]
+    mov edi, [rbx + WsKfdCopy.fd_kfd]
     mov esi, AMDKFD_IOC_DESTROY_QUEUE
     mov rdx, rsp
     mov eax, SYS_ioctl
     syscall
+    mov qword [rbx + WsKfdCopy.doorbell_ptr], 0
+
+.fi_unmap:
+    mov rdi, [rbx + WsKfdCopy.doorbell_mmap]
+    test rdi, rdi
+    jz .fi_done
+    mov rsi, 8192
+    mov eax, SYS_munmap
+    syscall
+    mov qword [rbx + WsKfdCopy.doorbell_mmap], 0
+
+.fi_done:
     add rsp, 16
+    pop rbx
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits

@@ -336,6 +336,8 @@ g_lm_ur_cq_ring:            resq 1
 g_lm_ur_cq_head:            resq 1
 g_lm_ur_cq_tail:            resq 1
 g_lm_ur_cqes:               resq 1
+g_lm_ur_exp_len:            resd 256            ; P0-8: expected min_ok bytes per SQE slot
+g_lm_ur_half_err:           resd 2              ; P0-8: sticky CQE short-read/error per slab half
 
 ; Async Background Engram Prefetcher state (overlaps L1 with L0, L14 with L2..13)
 alignb 64
@@ -527,60 +529,7 @@ pf_setup_buffers:
     mov [g_idx_cap_seq], r13d
 
 .idx_buf_ok:
-    ; 3. If B <= DSV41_MAX_PF_CHUNK (64) AND B <= ctx->pf_chunk AND ctx->pf_act_arena_va != 0,
-    ;    reuse ctx->pf_* directly; any wide B > 64 uses our lazy .bss wide arena
-    cmp r12d, DSV41_MAX_PF_CHUNK
-    ja .need_wide
-    cmp qword [rbx + Dsv41Ctx.pf_act_arena_va], 0
-    je .need_wide
-    cmp r12d, [rbx + Dsv41Ctx.pf_chunk]
-    ja .need_wide
-
-    %macro COPY_CTX_PF 2
-        mov rax, [rbx + Dsv41Ctx.%2]
-        mov [g_pf_cur + PfBufs.%1], rax
-    %endmacro
-    COPY_CTX_PF x_hc_va,            pf_x_hc_va
-    COPY_CTX_PF cpre_a_va,          pf_cpre_a_va
-    COPY_CTX_PF cpre_b_va,          pf_cpre_b_va
-    COPY_CTX_PF hc_post_va,         pf_hc_post_va
-    COPY_CTX_PF hc_comb_va,         pf_hc_comb_va
-    COPY_CTX_PF h_norm_va,          pf_h_norm_va
-    COPY_CTX_PF xh_fp16_va,         pf_xh_fp16_va
-    COPY_CTX_PF qr_buf_va,          pf_qr_buf_va
-    COPY_CTX_PF q_buf_va,           pf_q_buf_va
-    COPY_CTX_PF kv_in_va,           pf_kv_in_va
-    COPY_CTX_PF comp_kv_in_va,      pf_comp_kv_in_va
-    COPY_CTX_PF comp_gate_in_va,    pf_comp_gate_in_va
-    COPY_CTX_PF latent_out_va,      pf_latent_out_va
-    COPY_CTX_PF idx_q_buf_va,       pf_idx_q_buf_va
-    COPY_CTX_PF idx_k_in_va,        pf_idx_k_in_va
-    COPY_CTX_PF idx_w_buf_va,       pf_idx_w_buf_va
-    COPY_CTX_PF attn_out_va,        pf_attn_out_va
-    COPY_CTX_PF wo_mid_va,          pf_wo_mid_va
-    COPY_CTX_PF sublayer_out_va,    pf_sublayer_out_va
-    COPY_CTX_PF router_logits_va,   pf_router_logits_va
-    COPY_CTX_PF moe_mid_va,         pf_moe_mid_va
-    COPY_CTX_PF dn_slot_va,         pf_dn_slot_va
-    COPY_CTX_PF shexp_gate_va,      pf_shexp_gate_va
-    COPY_CTX_PF shexp_up_va,        pf_shexp_up_va
-    COPY_CTX_PF shexp_out_va,       pf_shexp_out_va
-    COPY_CTX_PF engram_f32_va,      pf_engram_f32_va
-    COPY_CTX_PF engram_kv_va,       pf_engram_kv_va
-    COPY_CTX_PF split_buf_va,       pf_split_buf_va
-    COPY_CTX_PF topk_idx_va,        pf_topk_idx_va
-    COPY_CTX_PF cand_blocks_va,     pf_cand_blocks_va
-    COPY_CTX_PF tok_ids_va,         pf_tok_ids_va
-    COPY_CTX_PF topk_ids_va,        pf_topk_ids_va
-    COPY_CTX_PF topk_w_va,          pf_topk_w_va
-    COPY_CTX_PF engram_raw_w_va,    pf_engram_raw_w_va
-    COPY_CTX_PF engram_raw_s_va,    pf_engram_raw_s_va
-    COPY_CTX_PF tok_list_va,        pf_tok_list_va
-    COPY_CTX_PF slot_list_va,       pf_slot_list_va
-    COPY_CTX_PF engram_rows,        pf_engram_rows
-    xor eax, eax
-    jmp .ret
-
+    ; 3. Always use our lazy .bss wide arena (single owner for all B in 2..384)
 .need_wide:
     ; Lazily allocate wide scratch arena for PF_WIDE_MAX_B (384) tokens ONCE
     cmp dword [g_pf_wide_cap], r12d
@@ -1364,6 +1313,8 @@ dsv41_prefill_chunk:
     mov [rsp + 0x0008], r8d         ; want_logits
     mov dword [rsp + 0x0054], -1    ; eng_pf_mod = none
     mov dword [rsp + 0x0058], 0
+    mov dword [rsp + 0x3188], 0     ; P0-9: hit_pinned = 0
+    mov dword [rsp + 0x318C], 0     ; P0-9: miss_pinned = 0
 
     test edx, edx
     jz .err_param
@@ -1587,7 +1538,7 @@ dsv41_prefill_chunk:
     mov dword [rsp + 0x0054], -1
     mov eax, [rsp + 0x0058]
     test eax, eax
-    js .attn_hc_pre
+    js .err_dispatch
     jmp .eng_gpu_stage
 
 .eng_read_now:
@@ -1597,7 +1548,7 @@ dsv41_prefill_chunk:
     mov edx, r13d
     call pf_read_engram_mod
     test eax, eax
-    js .attn_hc_pre
+    js .err_dispatch
 
 .eng_gpu_stage:
     sfence
@@ -1624,7 +1575,7 @@ dsv41_prefill_chunk:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 256
-    mov r9d, 1                      ; agent BAR (uncached GTT raw_w/s)
+    mov r9d, 3                      ; P1-2: GL2_ONLY so GPU invalidates stale L2 lines for raw_w/s
     call kfd_enqueue
 
     ; Batched WMMA engram_wkv (6144 -> 25600, sk=1) -> engram_kv[B, 25600]
@@ -2701,6 +2652,8 @@ dsv41_prefill_chunk:
     call dsv41_weights_prefetch_batch
     test eax, eax
     js .err_dispatch
+    mov eax, [rsp + 0x0048]
+    mov [rsp + 0x3188], eax         ; hit_pinned = n_hit
 
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [g_hm_hit_rec]
@@ -2725,6 +2678,10 @@ dsv41_prefill_chunk:
     mov edx, [rsp + 0x004C]
     mov ecx, WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_NO_PROMOTE
     call dsv41_weights_prefetch_batch
+    test eax, eax
+    js .err_dispatch
+    mov eax, [rsp + 0x004C]
+    mov [rsp + 0x318C], eax         ; miss_pinned = n_miss
 
 .hm_shexp_chk:
     ; Step 3: On wave 0 only, enqueue batched WMMA shared expert
@@ -2859,6 +2816,8 @@ dsv41_prefill_chunk:
     lea rsi, [rsp + 0x1260 + r12*4]
     mov edx, [rsp + 0x0028]
     call dsv41_weights_unpin_batch
+    mov dword [rsp + 0x3188], 0
+    mov dword [rsp + 0x318C], 0
     mov eax, [rsp + 0x0028]
     add [rsp + 0x0024], eax
     jmp .wave_lp
@@ -2870,6 +2829,8 @@ dsv41_prefill_chunk:
     lea rsi, [rsp + 0x1260 + r12*4]
     lea rdi, [rbx + Dsv41Ctx.pf_prev_rec_ids]
     rep movsd
+    mov dword [rsp + 0x3188], 0
+    mov dword [rsp + 0x318C], 0
 
 .moe_reduce_post:
     ; Batched moe_slot_reduce + add shared (pf_glue mode=5, sub=2)
@@ -3072,6 +3033,34 @@ dsv41_prefill_chunk:
     mov eax, DSV41_ENG_ERR_SEQ
     jmp .ret
 .err_dispatch:
+    ; P0-9: drain GPU and unpin any active hit/miss/prev records on error
+    call kfd_kick
+    call kfd_sync
+    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+    mov edx, [rsp + 0x3188]
+    test edx, edx
+    jz .ed_unpin_miss
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [g_hm_hit_rec]
+    call dsv41_weights_unpin_batch
+    mov dword [rsp + 0x3188], 0
+.ed_unpin_miss:
+    mov edx, [rsp + 0x318C]
+    test edx, edx
+    jz .ed_unpin_prev
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [g_hm_miss_rec]
+    call dsv41_weights_unpin_batch
+    mov dword [rsp + 0x318C], 0
+.ed_unpin_prev:
+    mov edx, [rbx + Dsv41Ctx.pf_prev_pin_cnt]
+    test edx, edx
+    jz .ed_ret
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rbx + Dsv41Ctx.pf_prev_rec_ids]
+    call dsv41_weights_unpin_batch
+    mov dword [rbx + Dsv41Ctx.pf_prev_pin_cnt], 0
+.ed_ret:
     mov eax, DSV41_ENG_ERR_DISPATCH
 .ret:
     add rsp, 0x3268
@@ -3385,7 +3374,7 @@ lm_setup_buffers:
     ;                    + cand_blocks(8192) only if cap > 16384
     mov r13, r14
     imul r13, r13, 125440
-    cmp r14d, 16384
+    cmp dword [rbx + Dsv41Ctx.max_seq], 16384
     jbe .gpu_sz_ok
     mov rax, r14
     shl rax, 13                     ; cap * 8192
@@ -3422,7 +3411,7 @@ lm_setup_buffers:
     SLICE_LM g_lm_moe_out_va,   20480
     SLICE_LM g_lm_topk_idx_va,  2048
     mov qword [g_lm_cand_blocks_va], 0
-    cmp r14d, 16384
+    cmp dword [rbx + Dsv41Ctx.max_seq], 16384
     jbe .gtt_alloc
     SLICE_LM g_lm_cand_blocks_va, 8192
 
@@ -4101,6 +4090,7 @@ lm_slab_submit:
     mov eax, esi
     mov [g_lm_slab_half_cnt + rax*4], ecx
     mov dword [g_lm_slab_half_inflight + rax*4], 0
+    mov dword [g_lm_ur_half_err + rax*4], 0
     mov qword [rsp + 16], 0         ; i = 0
 
 .exp_lp:
@@ -4190,6 +4180,75 @@ lm_slab_submit:
     jnz .do_pread
 
 .do_sqe:
+    ; P0-8: ensure free SQ slot before writing SQE; flush & reap if ring full
+    mov r9, [g_lm_ur_sq_tail]
+    mov eax, [r9]
+    mov r10, [g_lm_ur_sq_head]
+    mov ecx, [r10]
+    sub eax, ecx
+    cmp eax, [g_lm_ur_sq_entries]
+    jb .sqe_room_ok
+.sqe_flush_lp:
+    mov esi, [g_lm_ur_pending_sq]
+    mov edi, [g_lm_ur_fd]
+    mov edx, 1
+    mov r10d, IORING_ENTER_GETEVENTS
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, WS_SYS_io_uring_enter
+    syscall
+    cmp rax, -4                     ; -EINTR
+    je .sqe_flush_lp
+    test rax, rax
+    js .err
+    mov ecx, [g_lm_ur_pending_sq]
+    sub ecx, eax
+    jge .sqe_fl_pend_ok
+    xor ecx, ecx
+.sqe_fl_pend_ok:
+    mov [g_lm_ur_pending_sq], ecx
+    test ecx, ecx
+    jnz .sqe_flush_lp
+    ; Reap available CQEs (validating short reads) so SQ/CQ stay drained
+    mov r8, [g_lm_ur_cq_head]
+    mov r9, [g_lm_ur_cq_tail]
+    mov eax, [r8]
+    mov ecx, [r9]
+    lfence
+.sqe_reap_lp:
+    cmp eax, ecx
+    je .sqe_reap_done
+    mov edx, eax
+    and edx, [g_lm_ur_cq_mask]
+    shl rdx, 4
+    add rdx, [g_lm_ur_cqes]
+    mov r10, [rdx + 0x00]           ; user_data = (sq_idx << 1) | half
+    mov r11d, [rdx + 0x08]          ; res
+    mov esi, r10d
+    and esi, 1                      ; half
+    shr r10d, 1
+    and r10d, 255                   ; sq_idx
+    test r11d, r11d
+    js .sqe_reap_bad
+    cmp r11d, [g_lm_ur_exp_len + r10*4]
+    jae .sqe_reap_ok
+.sqe_reap_bad:
+    mov dword [g_lm_ur_half_err + rsi*4], -1
+.sqe_reap_ok:
+    dec dword [g_lm_slab_half_inflight + rsi*4]
+    inc eax
+    jmp .sqe_reap_lp
+.sqe_reap_done:
+    mov [r8], eax
+    mov r9, [g_lm_ur_sq_tail]
+    mov eax, [r9]
+    mov r10, [g_lm_ur_sq_head]
+    mov ecx, [r10]
+    sub eax, ecx
+    cmp eax, [g_lm_ur_sq_entries]
+    jae .err
+
+.sqe_room_ok:
     mov r9, [g_lm_ur_sq_tail]
     mov eax, [r9]
     mov ecx, [g_lm_ur_sq_mask]
@@ -4215,8 +4274,15 @@ lm_slab_submit:
     mov [r11 + 0x08], rbp           ; file_off
     mov [r11 + 0x10], r14           ; addr
     mov [r11 + 0x18], r15d          ; len
-    mov r8d, [rsp + 0]              ; user_data = half (0 or 1)
-    mov [r11 + 0x20], r8
+    ; P0-8: record expected min_ok length per SQE slot & pack (idx << 1) | half in user_data
+    mov edx, ecx
+    and edx, 255
+    mov [g_lm_ur_exp_len + rdx*4], r15d
+    mov r8d, [rsp + 0]              ; half (0 or 1)
+    mov r10d, edx
+    shl r10d, 1
+    or r10d, r8d
+    mov [r11 + 0x20], r10
 
     mov r10, [g_lm_ur_sq_array]
     mov [r10 + rcx*4], ecx
@@ -4255,6 +4321,8 @@ lm_slab_submit:
     jmp .exp_lp
 
 .flush_ur:
+    ; P0-8: retry -EINTR and loop on partial submissions until g_lm_ur_pending_sq == 0
+.flush_ur_lp:
     mov esi, [g_lm_ur_pending_sq]
     test esi, esi
     jz .ok
@@ -4265,9 +4333,17 @@ lm_slab_submit:
     xor r9d, r9d
     mov eax, WS_SYS_io_uring_enter
     syscall
+    cmp rax, -4                     ; -EINTR
+    je .flush_ur_lp
     test rax, rax
-    js .err
-    mov dword [g_lm_ur_pending_sq], 0
+    jle .err
+    mov ecx, [g_lm_ur_pending_sq]
+    sub ecx, eax
+    jge .fl_upd
+    xor ecx, ecx
+.fl_upd:
+    mov [g_lm_ur_pending_sq], ecx
+    jmp .flush_ur_lp
 
 .ok:
     PF_PROF_ACC_NOSYNC PROF_PF_MOE_IO_WAIT
@@ -4317,12 +4393,19 @@ lm_slab_wait:
     and eax, [g_lm_ur_cq_mask]
     shl rax, 4
     mov r10, [g_lm_ur_cqes]
-    mov ecx, [r10 + rax + 0x00]     ; user_data = half
-    and ecx, 1
-    mov edx, [r10 + rax + 0x08]     ; res
+    mov r11, [r10 + rax + 0x00]     ; user_data = (sq_idx << 1) | half
+    mov ecx, r11d
+    and ecx, 1                      ; half
+    shr r11d, 1
+    and r11d, 255                   ; sq_idx
+    mov edx, [r10 + rax + 0x08]     ; res (i32)
+    ; P0-8: require res >= 0 AND res >= expected min_ok length (reject short reads)
     test edx, edx
-    jns .cq_ok
-    mov r15d, -1
+    js .cq_bad
+    cmp edx, [g_lm_ur_exp_len + r11*4]
+    jae .cq_ok
+.cq_bad:
+    mov dword [g_lm_ur_half_err + rcx*4], -1
 .cq_ok:
     dec dword [g_lm_slab_half_inflight + rcx*4]
     inc r13d
@@ -4349,6 +4432,7 @@ lm_slab_wait:
     jmp .wait_lp
 
 .wait_done:
+    or r15d, [g_lm_ur_half_err + r12*4]
     test r15d, r15d
     js .err
     PF_PROF_ACC_NOSYNC PROF_PF_MOE_IO_WAIT
@@ -6563,6 +6647,7 @@ dsv41_prefill_layer_major_pos:
     mov dword [rsp + 0x0054], 0     ; ced_active
     mov dword [rsp + 0x0058], 0     ; tok_start (0 for L0..19; N-128 for L20..39 under CED)
     mov dword [rsp + 0x005C], 0     ; ced_skip_comp (1 during L20 tail-128 attn)
+    mov dword [rsp + 0x136C], 0     ; P0-9: lm_hits_pinned = 0
 
     test edx, edx
     jz .err_param
@@ -6570,19 +6655,25 @@ dsv41_prefill_layer_major_pos:
     cmp eax, [rbx + Dsv41Ctx.max_seq]
     ja .err_seq
 
-    ; Enable Architectural CED at Layer 20 when n_layers == 40, (!no_ced || pp2),
-    ; and either non-final macro-chunk (want_logits == 0) or N > 128
-    cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_N_LAYERS
-    jne .ced_init_done
+    ; Enable Architectural CED at Layer 20 when:
+    ;   - (n_layers == 40 && !no_ced) OR (pp2 && n_layers > DSV41_CED_SPLIT_LAYER)
+    ;   - AND (want_logits == 0 || N > 128)
+    ; P0-7: enabling CED whenever pp2 && n_layers > 20 guarantees active_N <= 128 before any Card 1 hop.
     cmp dword [rsp + 0x0004], 0
-    je .ced_chk_flag
+    je .ced_chk_mode
     cmp edx, DSV41_SLIDING_WIN
     jbe .ced_init_done
-.ced_chk_flag:
+.ced_chk_mode:
 %ifndef GFX1151
     cmp dword [rbx + Dsv41Ctx.pp2], 0
-    jne .ced_enable
+    je .ced_chk_full
+    cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_CED_SPLIT_LAYER
+    ja .ced_enable
+    jmp .ced_init_done
+.ced_chk_full:
 %endif
+    cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_N_LAYERS
+    jne .ced_init_done
     cmp dword [rbx + Dsv41Ctx.no_ced], 0
     jne .ced_init_done
 .ced_enable:
@@ -6860,7 +6951,7 @@ dsv41_prefill_layer_major_pos:
     jmp .eng_aw_lp
 .eng_aw_chk_err:
     cmp dword [g_lm_eng_err], 0
-    js .eng_sub_done
+    js .err_dispatch
 .eng_aw_ok:
     PF_PROF_ACC_NOSYNC PROF_PF_ENGRAM_IO
 
@@ -6950,7 +7041,7 @@ dsv41_prefill_layer_major_pos:
     mov r8,  [g_pf_cur + PfBufs.engram_raw_s_va]
     call engram_table_read_rows
     test eax, eax
-    js .eng_sub_done
+    js .err_dispatch
     sfence
     PF_PROF_ACC_NOSYNC PROF_PF_ENGRAM_IO
 
@@ -6979,7 +7070,7 @@ dsv41_prefill_layer_major_pos:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 256
-    mov r9d, 1
+    mov r9d, 3                      ; P1-2: GL2_ONLY for CPU-written Engram raw_w/s
     call kfd_enqueue
 
 .eng_gpu_wkv:
@@ -7066,6 +7157,9 @@ dsv41_prefill_layer_major_pos:
     je .dspark_cap
     cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
     jne .dspark_cap
+    ; P0-7 guard: never overflow 10 MiB hop_x_hc_va / g_c1_lm_x_hc_raw
+    cmp dword [rsp + 0x0000], DSV41_SLIDING_WIN
+    ja .err_param
     mov rdi, rbx
     mov esi, 16
     call pf_ensure_karg_room
@@ -7399,8 +7493,13 @@ dsv41_prefill_layer_major_pos:
     cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
     jne .dspark_cap
 .pp2_do_hop_c1:
+    ; P0-7 guard: active_N must fit inside 128-row Card 1 & hop buffers (10 MiB)
+    mov eax, [rsp + 0x0000]
+    sub eax, [rsp + 0x0058]
+    cmp eax, DSV41_SLIDING_WIN
+    ja .err_param
     mov rdi, rbx
-    mov esi, 16
+    mov esi, 20
     call pf_ensure_karg_room
 
     mov ecx, [rsp + 0x0000]         ; N
@@ -7441,6 +7540,25 @@ dsv41_prefill_layer_major_pos:
     mov rdx, [rbx + Dsv41Ctx.hop_cpre_a_va]
     xor r8d, r8d
     call eng_pp2_copy
+
+    ; P0-1: when split_layer > 20 and cand_blocks allocated (seen > 16384 possible),
+    ; copy active_N * 8 KiB cand_blocks[tok_start..N-1] Card 0 -> shared hop buffer
+    cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
+    jbe .pp2_lm_hop_sync0
+    mov rsi, [g_lm_cand_blocks_va]
+    test rsi, rsi
+    jz .pp2_lm_hop_sync0
+    mov eax, [rsp + 0x0058]         ; tok_start
+    mov ecx, [rsp + 0x0000]
+    sub ecx, eax                    ; active_N (<= 128)
+    shl rax, 13                     ; tok_start * 8192
+    add rsi, rax
+    shl rcx, 13                     ; active_N * 8192
+    mov rdi, rbx
+    mov rdx, [rbx + Dsv41Ctx.hop_cand_blocks_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+.pp2_lm_hop_sync0:
 
     call kfd_kick
     call kfd_sync
@@ -7484,6 +7602,21 @@ dsv41_prefill_layer_major_pos:
     mov rdx, [g_c1_lm_cpre_a_raw]
     xor r8d, r8d
     call eng_pp2_copy
+
+    ; P0-1: copy active_N * 8 KiB cand_blocks from hop -> Card 1 g_c1_lm_cand_blocks_raw
+    cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
+    jbe .pp2_lm_hop_done
+    cmp qword [g_c0_lm_cand_blocks_va], 0
+    je .pp2_lm_hop_done
+    mov ecx, [rsp + 0x0000]
+    sub ecx, [rsp + 0x0058]         ; active_N (<= 128)
+    shl rcx, 13                     ; active_N * 8192
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_cand_blocks_va]
+    mov rdx, [g_c1_lm_cand_blocks_raw]
+    xor r8d, r8d
+    call eng_pp2_copy
+.pp2_lm_hop_done:
     jmp .dspark_cap
 
 .chk_pp2_late_split:
@@ -7564,8 +7697,13 @@ dsv41_prefill_layer_major_pos:
     ; 3c. Causal Attention Sublayer across active tokens [tok_start .. N-1]
     ; ------------------------------------------------------------------------
 .attn_sub_init:
-    ; Enable Decode-Once INT8 prefill for this layer iff !pf_fp16 && active_n >= 192
+    ; Enable Decode-Once INT8 prefill for this layer iff !pf_fp16 && active_n >= 192 && on Card 0
+    ; P0-7: never enable g_lm_use_i8 on Card 1 (g_lm_i8_w_va is Card-0-private)
     mov dword [g_lm_use_i8], 0
+%ifndef GFX1151
+    cmp dword [g_c1_pf_swapped], 0
+    jne .attn_hoist_done
+%endif
     cmp dword [rbx + Dsv41Ctx.pf_fp16], 0
     jne .attn_hoist_done
     mov eax, [rsp + 0x0000]
@@ -8907,6 +9045,8 @@ dsv41_prefill_layer_major_pos:
     call dsv41_weights_prefetch_batch
     test eax, eax
     js .err_dispatch
+    mov eax, [rsp + 0x0024]
+    mov [rsp + 0x136C], eax         ; P0-9: lm_hits_pinned = n_hit
 
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [g_hm_hit_rec]
@@ -8951,6 +9091,7 @@ dsv41_prefill_layer_major_pos:
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [g_hm_hit_rec]
     call dsv41_weights_unpin_batch
+    mov dword [rsp + 0x136C], 0     ; lm_hits_pinned = 0
 
     ; ------------------------------------------------------------------------
     ; 3f. FFN Post-Pass (hc_post) across ALL N tokens in LM_SUB_B sub-chunks
@@ -9220,6 +9361,18 @@ dsv41_prefill_layer_major_pos:
     mov eax, DSV41_ENG_ERR_SEQ
     jmp .ret
 .err_dispatch:
+    ; P0-9: drain GPU and unpin active g_hm_hit_rec before swapping back to Card 0
+    call kfd_kick
+    call kfd_sync
+    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+    mov edx, [rsp + 0x136C]
+    test edx, edx
+    jz .lm_ed_swap
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [g_hm_hit_rec]
+    call dsv41_weights_unpin_batch
+    mov dword [rsp + 0x136C], 0
+.lm_ed_swap:
 %ifndef GFX1151
     mov rdi, rbx
     xor esi, esi
@@ -9229,9 +9382,10 @@ dsv41_prefill_layer_major_pos:
     call lm_eng_join
     mov eax, DSV41_ENG_ERR_DISPATCH
 .ret:
-    push rax
+    ; P1-10: keep 16-byte stack alignment across call lm_eng_join (no push rax)
+    mov [rsp + 0x1370], rax
     call lm_eng_join
-    pop rax
+    mov rax, [rsp + 0x1370]
     add rsp, 0x1378
     pop r15
     pop r14

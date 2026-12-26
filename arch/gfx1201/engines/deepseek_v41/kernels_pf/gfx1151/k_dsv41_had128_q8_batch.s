@@ -259,21 +259,31 @@ k_dsv41_had128_q8_batch:
     s_mov_b32            s39, 0x3A3671D7
     v_mul_f32_e32        v39, s39, v35
 
-    // inv_s = (amax_raw > 0) ? (127.0f / amax_raw) : 0.0f
+    // inv_s = (0 < amax_raw < +Inf) ? (127.0f / amax_raw) : 0.0f
     v_rcp_f32_e32        v36, v35
     v_mul_f32_e32        v37, v35, v36
     v_sub_f32_e32        v37, 2.0, v37
     v_mul_f32_e32        v36, v36, v37
     s_mov_b32            s40, 0x42FE0000
     v_mul_f32_e32        v36, s40, v36
+    s_mov_b32            s40, 0x7F800000
+    v_cmp_gt_u32_e32     vcc_lo, s40, v35
+    s_mov_b32            s41, vcc_lo
     v_cmp_lt_f32_e32     vcc_lo, 0, v35
+    s_and_b32            vcc_lo, vcc_lo, s41
     v_cndmask_b32_e32    v36, 0, v36, vcc_lo
 
     v_mov_b32_e32        v37, 0x43000000
+    s_mov_b32            s39, 0x7FFFFFFF
     v_fma_f32            v24, v24, v36, v37
     v_fma_f32            v25, v25, v36, v37
     v_fma_f32            v26, v26, v36, v37
     v_fma_f32            v27, v27, v36, v37
+    .irp q, 24, 25, 26, 27
+        v_and_b32_e32    v38, s39, v\q
+        v_cmp_gt_u32_e32 vcc_lo, s40, v38
+        v_cndmask_b32_e32 v\q, v37, v\q, vcc_lo
+    .endr
 
     v_cvt_pk_u8_f32      v38, v24, 0, 0
     v_cvt_pk_u8_f32      v38, v25, 1, v38

@@ -25,12 +25,12 @@ BUILD       := build
 ENGINE_BIN  := $(BUILD)/plasm-dsv41
 TEST_BIN    := test_dsv41_loader
 
-MOE_K       := k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_pre_matvec \
+MOE_K       := k_dsv41_embed_q4g64 k_dsv41_hc_pre_matvec \
                k_dsv41_hc_pre_finalize k_dsv41_hc_post \
                k_dsv41_gate_logits k_dsv41_router_top6 \
                k_dsv41_engram_dequant_mxfp8 k_dsv41_engram_apply \
                k_dsv41_swiglu_clamp_add k_dsv41_rmsnorm_argmax
-ATTN_K      := k_dsv41_qk_rope_kv_store k_dsv41_index_score_topk k_dsv41_csa_attn k_dsv41_csa_split_merge
+ATTN_K      := k_dsv41_qk_rope_kv_store k_dsv41_index_score_topk k_dsv41_csa_split_merge
 STQ_K       := k_stq_spec1_gemv k_stq_spec1_n64_fast k_stq_spec1_n96_fast \
                k_stq_split_reduce k_stq_pair1_moe_gu k_stq_pair1_moe_dn \
                k_stq_build_head_2bit k_stq_head_screen_2bit \
@@ -178,7 +178,7 @@ verify-kernels: $(KBINS)
 	@for k in $(KBINS); do \
 		$(PYTHON) $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1201 --skip-desc 256 "$$k" | tail -n 1 || exit 1; \
 	done
-	@echo "AMDGPU_VERIFY_OK: 38 kernels"
+	@echo "AMDGPU_VERIFY_OK: 37 kernels"
 
 # --- Standalone Loader C Unit Harness ---
 stq_safetensors.o: stq_safetensors.asm dsv41_consts.inc $(WS_INC_DEP)

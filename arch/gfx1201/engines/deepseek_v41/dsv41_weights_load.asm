@@ -866,8 +866,36 @@ wl_open_engram_slot:
     mov rdi, rbx
     mov rsi, rsp
     call engram_table_open
+    test eax, eax
+    jns .ret
+    ; P2-4: unmap engram_cache_mem on engram_table_open error
+    push rax
+    mov rdx, [rsp + 72]             ; mem_out* (shifted +8 by push rax)
+    mov rcx, [rsp + 80]             ; sz_out*
+    mov rdi, [rdx]
+    test rdi, rdi
+    jz .open_err_done
+    mov rsi, [rcx]
+    mov qword [rdx], 0
+    mov qword [rcx], 0
+    mov eax, DSV41_SYS_munmap
+    syscall
+.open_err_done:
+    pop rax
     jmp .ret
 .err:
+    ; Unmap engram_cache_mem if engram_cache_init failed after mmap
+    mov rdx, [rsp + 64]
+    mov rcx, [rsp + 72]
+    mov rdi, [rdx]
+    test rdi, rdi
+    jz .err_code
+    mov rsi, [rcx]
+    mov qword [rdx], 0
+    mov qword [rcx], 0
+    mov eax, DSV41_SYS_munmap
+    syscall
+.err_code:
     mov eax, WL_ERR_ENGRAM
 .ret:
     add rsp, EngramTableCfg_size + 24
@@ -1209,7 +1237,7 @@ dsv41_weights_load:
     push r13
     push r14
     push r15
-    sub rsp, 1280
+    sub rsp, 1288                   ; SysV 16-byte stack alignment (6 pushes + 1288 = 1336 + 8 ret = 1344 = 0 mod 16)
     ; Stack layout: [0..511]=path_buf, [512..655]=stat, [656..799]=WsConfig,
     ; [800]=start_ns, [808]=stage_buf, [816]=scan_tmp, [824]=scan_tmp_sz,
     ; [832]=res_kfd_flags, [840]=cursor, [848]=complete_expert_mask,
@@ -1243,9 +1271,21 @@ dsv41_weights_load:
     rep stosb
     mov dword [rbx + Dsv41Weights.engram_tab0 + EngramTable.fd], -1
     mov dword [rbx + Dsv41Weights.engram_tab1 + EngramTable.fd], -1
+    ; Mark every bucket's uring_fd = -1 so partial-init teardown never closes fd 0
+    xor ecx, ecx
+.init_b_ufd:
+    cmp ecx, DSV41_N_BUCKETS
+    jae .init_b_ufd_done
+    mov rax, rcx
+    imul rax, rax, WsEngine_size
+    mov dword [rbx + Dsv41Weights.ws_buckets + rax + WsEngine.uring_fd], -1
+    inc ecx
+    jmp .init_b_ufd
+.init_b_ufd_done:
 
     mov qword [rsp + 808], 0
     mov qword [rsp + 816], 0
+    mov dword [rsp + 864], -1       ; cur_fd = -1 for clean error rollback
     mov eax, [r12 + Dsv41LoadCfg.flags]
     mov [rsp + 880], rax
     mov [rbx + Dsv41Weights.load_flags], eax
@@ -3100,6 +3140,7 @@ dsv41_weights_load:
     mov eax, DSV41_SYS_close
     mov edi, [rsp + 864]
     syscall
+    mov dword [rsp + 864], -1
     jmp .err_read
 
 .pl_reg:
@@ -3134,6 +3175,7 @@ dsv41_weights_load:
     js .reg_l_nx
     mov eax, DSV41_SYS_close
     syscall
+    mov dword [rsp + 864], -1
 .reg_l_nx:
     inc r15d
     jmp .reg_l
@@ -3328,6 +3370,13 @@ dsv41_weights_load:
     mov r15d, WL_ERR_WS_INIT
 .cleanup_err:
     mov [rbx + Dsv41Weights.last_err], r15d
+    mov edi, [rsp + 864]
+    test edi, edi
+    js .ce_stage
+    mov eax, DSV41_SYS_close
+    syscall
+    mov dword [rsp + 864], -1
+.ce_stage:
     mov rdi, [rsp + 808]
     test rdi, rdi
     jz .ce_scan
@@ -3347,7 +3396,7 @@ dsv41_weights_load:
     mov [rbx + Dsv41Weights.last_err], r15d
     mov eax, r15d
 .ret:
-    add rsp, 1280
+    add rsp, 1288
     pop r15
     pop r14
     pop r13
@@ -3398,19 +3447,20 @@ dsv41_weights_unload:
     mov qword [rbx + Dsv41Weights.engram_cache_mem1], 0
 
 .u_ws:
-    cmp dword [rbx + Dsv41Weights.ws_active], 0
-    je .u_fds
+    ; P1-11: unconditionally destroy any initialized ws_buckets[b] (even if partial init failed)
     xor r12d, r12d
 .u_ws_lp:
     cmp r12d, DSV41_N_BUCKETS
     jae .u_ws_done
-    mov eax, [rbx + Dsv41Weights.bucket_active_mask]
-    bt eax, r12d
-    jnc .u_ws_nx
     mov rax, r12
     imul rax, rax, WsEngine_size
     lea rdi, [rbx + Dsv41Weights.ws_buckets + rax]
+    cmp dword [rdi + WsEngine.mode], 0
+    je .u_ws_nx
     call ws_destroy
+    mov rax, r12
+    imul rax, rax, WsEngine_size
+    mov dword [rbx + Dsv41Weights.ws_buckets + rax + WsEngine.mode], 0
 .u_ws_nx:
     inc r12d
     jmp .u_ws_lp

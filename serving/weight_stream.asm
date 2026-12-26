@@ -203,6 +203,7 @@ ws_pool_alloc_slot:
     push r12
     push r13
     push r14
+    sub rsp, 8                      ; SysV 16-byte stack alignment
     mov rbx, rdi                    ; ws
     mov r12, rsi                    ; pool
     mov r13d, edx                   ; is_vram
@@ -328,6 +329,7 @@ ws_pool_alloc_slot:
 .alloc_fail:
     mov eax, -1
 .alloc_ok:
+    add rsp, 8
     pop r14
     pop r13
     pop r12
@@ -872,6 +874,7 @@ ws_resolve_rec_fd:
 ;   - Normal / unaligned fallback: slot_bytes + 8192
 ;   - WS_CFG_ODIRECT_BOUNCE + io_uring: 4096-byte header (u32 used_mask @ +0)
 ;     + 32 * slot_bytes for parallel batched async io_uring O_DIRECT reads
+;     + (slot_bytes + 8192) dedicated non-overlapping sync bounce slot
 ; ============================================================================
 %define WS_ASYNC_BOUNCE_SLOTS   32
 
@@ -886,8 +889,11 @@ ws_ensure_bounce:
     jz .eb_single
     cmp dword [rbx + WsEngine.uring_fd], 0
     jl .eb_single
+    mov rcx, rsi
     imul rsi, rsi, WS_ASYNC_BOUNCE_SLOTS
     add rsi, WS_PAGE_SIZE           ; +4096 header page (u32 used_mask at +0)
+    add rsi, rcx                    ; +dedicated sync bounce slot (slot_bytes + 8192)
+    add rsi, WS_BOUNCE_PAD
     jmp .eb_do_mmap
 .eb_single:
     add rsi, WS_BOUNCE_PAD
@@ -921,6 +927,7 @@ ws_ensure_bounce:
 ws_preload_host:
     push rbx
     push r12
+    sub rsp, 8
     mov rbx, rdi
     mov r12d, esi
 
@@ -970,24 +977,88 @@ ws_preload_host:
     call ws_update_live_va
 
     xor eax, eax
+    add rsp, 8
     pop r12
     pop rbx
     ret
 .pl_bad:
     mov eax, -1
+    add rsp, 8
     pop r12
     pop rbx
     ret
 
 ; ============================================================================
-; Internal: ws_ssd_queue_seg(WsEngine *ws [rdi], u32 host_slot [esi],
+; Internal: ws_uring_enter_all(WsEngine *ws [rdi], u32 min_complete [esi],
+;                              u32 flags [edx]) -> i32 (0 ok, <0 errno)
+; Submits all ws->uring_pending_sq SQEs (retrying -EINTR and looping partial
+; submissions) and optionally waits for min_complete CQEs.
+; ============================================================================
+ws_uring_enter_all:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi                    ; ws
+    mov r12d, esi                   ; min_complete
+    mov r13d, edx                   ; flags
+.ue_lp:
+    mov esi, [rbx + WsEngine.uring_pending_sq]
+    test esi, esi
+    jnz .ue_call
+    test r12d, r12d
+    jz .ue_ok
+.ue_call:
+    mov edi, [rbx + WsEngine.uring_fd]
+    mov edx, r12d
+    xor r10d, r10d
+    test r12d, r12d
+    cmovnz r10d, r13d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, WS_SYS_io_uring_enter
+    syscall
+    cmp rax, -4                     ; -EINTR
+    je .ue_lp
+    test rax, rax
+    js .ue_ret
+    ; Subtract submitted count from uring_pending_sq (clamped to 0)
+    mov ecx, [rbx + WsEngine.uring_pending_sq]
+    test ecx, ecx
+    jz .ue_chk_wait
+    test eax, eax
+    jz .ue_eio                      ; 0 submitted while pending > 0
+    sub ecx, eax
+    jge .ue_upd_pend
+    xor ecx, ecx
+.ue_upd_pend:
+    mov [rbx + WsEngine.uring_pending_sq], ecx
+.ue_chk_wait:
+    ; If we asked for GETEVENTS, clear min_complete once the syscall returned >= 0
+    ; (if pending_sq is still > 0, loop to finish submitting remaining SQEs)
+    xor r12d, r12d
+    cmp dword [rbx + WsEngine.uring_pending_sq], 0
+    jne .ue_lp
+.ue_ok:
+    xor eax, eax
+    jmp .ue_ret
+.ue_eio:
+    mov eax, -5
+.ue_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: ws_ssd_queue_seg(WsEngine *ws [rdi], u64 slot_and_seg [rsi],
 ;                            u64 file_off [rdx], void *dst_cpu [rcx],
 ;                            u32 len [r8d], i32 fd [r9d]) -> i32
+; slot_and_seg = (seg_idx << 32) | host_slot.
 ; Queues one SSD read via io_uring (preferred) or synchronous pread64 fallback.
 ; When O_DIRECT is active:
 ;   - 4 KiB-aligned (file_off, len, dst_cpu) takes zero-copy direct io_uring/pread64
-;   - Unaligned segment uses outward 4 KiB-aligned pread64 into per-engine bounce
-;     buffer (slot_bytes + 8192) and rep movsb into dst_cpu.
+;   - Unaligned segment uses outward 4 KiB-aligned pread64 into dedicated sync
+;     bounce slot (slot_bytes + 8192) and rep movsb into dst_cpu.
 ; Returns 0 if async io_uring SQE queued, 1 if completed synchronously, -1 on error.
 ; ============================================================================
 ws_ssd_queue_seg:
@@ -1000,7 +1071,7 @@ ws_ssd_queue_seg:
     sub rsp, 40                     ; [0]=bounce, [8]=lead, [16]=min_need, [24]=al_off, [32]=al_len
     mov rbx, rdi
     mov ebp, r9d                    ; resolved fd
-    mov r12d, esi                   ; host_slot
+    mov r12, rsi                    ; (seg_idx << 32) | host_slot
     mov r13, rdx                    ; file_off
     mov r14, rcx                    ; dst_cpu
     mov r15d, r8d                   ; len
@@ -1032,7 +1103,7 @@ ws_ssd_queue_seg:
     cmp dword [rbx + WsEngine.uring_fd], 0
     jl .use_pread
 
-    ; Check SQ ring space: if full, flush pending SQEs first
+    ; Check SQ ring space: if full, submit pending SQEs and wait for >= 1 event
     mov r9, [rbx + WsEngine.uring_sq_tail]
     mov eax, [r9]
     mov r10, [rbx + WsEngine.uring_sq_head]
@@ -1040,18 +1111,22 @@ ws_ssd_queue_seg:
     sub eax, ecx
     cmp eax, [rbx + WsEngine.uring_sq_entries]
     jb .sq_has_room
-    ; Flush SQ and wait for at least 1 event
-    mov edi, [rbx + WsEngine.uring_fd]
-    mov esi, [rbx + WsEngine.uring_pending_sq]
-    mov edx, 1
-    mov r10d, IORING_ENTER_GETEVENTS
-    xor r8d, r8d
-    xor r9d, r9d
-    mov eax, WS_SYS_io_uring_enter
-    syscall
-    mov dword [rbx + WsEngine.uring_pending_sq], 0
+    mov rdi, rbx
+    mov esi, 1
+    mov edx, IORING_ENTER_GETEVENTS
+    call ws_uring_enter_all
+    test eax, eax
+    js .pr_err
     mov rdi, rbx
     call ws_poll
+    ; Re-verify SQ ring space after flush
+    mov r9, [rbx + WsEngine.uring_sq_tail]
+    mov eax, [r9]
+    mov r10, [rbx + WsEngine.uring_sq_head]
+    mov ecx, [r10]
+    sub eax, ecx
+    cmp eax, [rbx + WsEngine.uring_sq_entries]
+    jae .pr_err
 
 .sq_has_room:
     mov r9, [rbx + WsEngine.uring_sq_tail]
@@ -1080,8 +1155,7 @@ ws_ssd_queue_seg:
     mov [r11 + 0x08], r13           ; off
     mov [r11 + 0x10], r14           ; addr
     mov [r11 + 0x18], r15d          ; len
-    mov r8d, r12d
-    mov [r11 + 0x20], r8            ; user_data = host_slot
+    mov [r11 + 0x20], r12           ; user_data = (seg_idx << 32) | host_slot
 
     ; Write sq_array[idx] = idx and advance sq_tail with release semantics
     mov r10, [rbx + WsEngine.uring_sq_array]
@@ -1119,19 +1193,24 @@ ws_ssd_queue_seg:
     jmp .seg_ret
 
 .odirect_bounce:
-    ; Unaligned O_DIRECT segment: outward 4 KiB-aligned read into bounce_buf, then rep movsb
+    ; Unaligned O_DIRECT segment: outward 4 KiB-aligned read into dedicated non-overlapping
+    ; sync bounce slot (never collides with async bounce slots 0..31), then copy to dst_cpu.
     mov rdi, rbx
     call ws_ensure_bounce
     test rax, rax
     jz .pr_err
-    ; Skip 4 KiB header page if bounce_buf is multi-slot async bounce pool
     mov rcx, [rbx + WsEngine.slot_bytes]
-    add rcx, WS_BOUNCE_PAD
-    cmp [rbx + WsEngine.bounce_sz], rcx
-    jbe .ob_base_ok
-    add rax, WS_PAGE_SIZE
+    add rcx, WS_BOUNCE_PAD          ; single_slot_cap = slot_bytes + 8192
+    test dword [rbx + WsEngine.cfg_flags], WS_CFG_ODIRECT_BOUNCE
+    jz .ob_base_ok
+    cmp dword [rbx + WsEngine.uring_fd], 0
+    jl .ob_base_ok
+    ; Multi-slot async pool: dedicated sync slot sits after header + 32 async slots
+    mov r8, [rbx + WsEngine.slot_bytes]
+    imul r8, r8, WS_ASYNC_BOUNCE_SLOTS
+    lea rax, [rax + WS_PAGE_SIZE + r8]
 .ob_base_ok:
-    mov [rsp + 0], rax              ; bounce_buf
+    mov [rsp + 0], rax              ; sync bounce base
 
     mov r10, r13
     and r10, -WS_PAGE_SIZE          ; aligned_off
@@ -1139,12 +1218,12 @@ ws_ssd_queue_seg:
     mov r11, r13
     and r11, WS_PAGE_MASK           ; lead
     mov [rsp + 8], r11
-    mov ecx, r15d                   ; seg_len (zero-extended)
-    lea rdx, [r11 + rcx]            ; min_needed = lead + seg_len
+    mov edx, r15d                   ; seg_len (zero-extended)
+    add rdx, r11                    ; min_needed = lead + seg_len
     mov [rsp + 16], rdx
     lea rax, [rdx + WS_PAGE_MASK]
     and rax, -WS_PAGE_SIZE          ; aligned_len = align4k(lead + seg_len)
-    cmp rax, [rbx + WsEngine.bounce_sz]
+    cmp rax, rcx                    ; aligned_len <= single_slot_cap?
     ja .pr_err
     mov [rsp + 32], rax
 
@@ -1155,7 +1234,7 @@ ws_ssd_queue_seg:
     mov rdx, [rsp + 32]
     sub rdx, r9                     ; rem = aligned_len - done
     mov rsi, [rsp + 0]
-    add rsi, r9                     ; buf = bounce_buf + done
+    add rsi, r9                     ; buf = sync_bounce + done
     mov r10, [rsp + 24]
     add r10, r9                     ; off = aligned_off + done
     mov edi, ebp                    ; resolved fd
@@ -1171,7 +1250,9 @@ ws_ssd_queue_seg:
 .ob_copy:
     mov rdi, r14                    ; dst_cpu
     mov rsi, [rsp + 0]
-    add rsi, [rsp + 8]              ; bounce_buf + lead
+    add rsi, [rsp + 8]              ; sync_bounce + lead
+    cmp rdi, rsi
+    je .ob_done
     mov ecx, r15d                   ; seg_len
     cld
     mov edx, ecx
@@ -1180,6 +1261,7 @@ ws_ssd_queue_seg:
     mov ecx, edx
     and ecx, 7
     rep movsb
+.ob_done:
     mov eax, 1                      ; 1 = synchronous complete
     jmp .seg_ret
 
@@ -1196,13 +1278,16 @@ ws_ssd_queue_seg:
     ret
 
 ; ============================================================================
-; Internal: ws_host_slot_complete(WsEngine *ws [rdi], u32 host_slot [esi])
-; Decrements io_pending on a LOADING Pool B slot; when 0, transitions
-; LOADING -> READY, drops the SSD I/O pin, links MRU, and updates live_va.
+; Internal: ws_host_slot_complete(WsEngine *ws [rdi], u32 host_slot [esi],
+;                                 u32 io_err [edx])
+; Decrements io_pending on a LOADING Pool B slot; when 0, either aborts the
+; slot to WS_SLOT_EMPTY (if any segment erred) or transitions LOADING -> READY,
+; drops the SSD I/O pin, links MRU, and updates live_va.
 ; ============================================================================
 ws_host_slot_complete:
     push rbx
     push r12
+    sub rsp, 8                      ; SysV 16-byte stack alignment
     mov rbx, rdi
     mov r12d, esi
 
@@ -1212,8 +1297,16 @@ ws_host_slot_complete:
     lea r9, [r8 + rax]
     cmp dword [r9 + WsSlot.state], WS_SLOT_LOADING
     jne .hsc_done
+    test edx, edx
+    jz .hsc_dec
+    mov dword [r9 + WsSlot.lru_prev], 1 ; poison slot error flag (unused during LOADING)
+.hsc_dec:
     dec dword [r9 + WsSlot.io_pending]
     jnz .hsc_done
+
+    ; If any segment of this slot failed, abort LOADING -> EMPTY cleanly
+    cmp dword [r9 + WsSlot.lru_prev], WS_NONE
+    jne .hsc_abort
 
     ; Transition LOADING -> READY
     ; If async O_DIRECT bounce slot was used (ticket = b_idx + 1), copy to Pool B GTT and free it
@@ -1282,8 +1375,41 @@ ws_host_slot_complete:
     je .hsc_done
     mov rdi, rbx
     call ws_update_live_va
+    jmp .hsc_done
+
+.hsc_abort:
+    ; Release async bounce slot if allocated
+    mov rax, [r9 + WsSlot.ticket]
+    test rax, rax
+    jz .hsc_ab_no_b
+    dec eax
+    mov qword [r9 + WsSlot.ticket], 0
+    mov r10, [rbx + WsEngine.bounce_buf]
+    mov ecx, eax
+    mov edx, 1
+    shl edx, cl
+    not edx
+    and [r10], edx
+.hsc_ab_no_b:
+    mov esi, [r9 + WsSlot.rec_id]
+    mov dword [r9 + WsSlot.rec_id], WS_NONE
+    mov dword [r9 + WsSlot.state], WS_SLOT_EMPTY
+    mov dword [r9 + WsSlot.pin_cnt], 0
+    mov dword [r9 + WsSlot.lru_prev], WS_NONE
+    mov dword [r9 + WsSlot.lru_next], WS_NONE
+    mov dword [r9 + WsSlot.io_pending], 0
+    dec dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
+    cmp esi, WS_NONE
+    je .hsc_done
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, esi
+    shl rax, 5
+    mov dword [r10 + rax + WsRecState.host_slot], WS_NONE
+    mov rdi, rbx
+    call ws_update_live_va
 
 .hsc_done:
+    add rsp, 8
     pop r12
     pop rbx
     ret
@@ -1364,6 +1490,7 @@ ws_poll:
     push r13
     push r14
     push r15
+    sub rsp, 24                     ; [0]=saved rsi/slot, [8]=rem_dst, [16]=rem_off (16B aligned)
     mov rbx, rdi
     xor r12d, r12d                  ; retired count
 
@@ -1382,9 +1509,87 @@ ws_poll:
     and eax, [rbx + WsEngine.uring_cq_mask]
     shl rax, 4                      ; cqe * 16
     mov r10, [rbx + WsEngine.uring_cqes]
-    mov esi, [r10 + rax + 0x00]     ; user_data = host_slot
+    mov r15, [r10 + rax + 0x00]     ; user_data = (seg_idx << 32) | host_slot
+    mov ebp, [r10 + rax + 0x08]     ; cqe->res (signed i32)
     dec dword [rbx + WsEngine.uring_inflight]
+
+    ; P0-2: validate cqe->res against expected segment length
+    xor edx, edx                    ; io_err = 0
+    test ebp, ebp
+    js .cq_io_err
+    mov eax, r15d                   ; host_slot
+    shl rax, 5
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    lea r9, [r8 + rax]
+    mov esi, [r9 + WsSlot.rec_id]
+    cmp esi, WS_NONE
+    je .cq_io_err
+    mov rcx, r15
+    shr rcx, 32                     ; seg_idx (0..3)
+    cmp ecx, 4
+    jae .cq_io_err
+    mov r10, [rbx + WsEngine.descs]
+    mov eax, esi
+    shl rax, 6
+    lea r11, [r10 + rax]            ; &descs[rec_id]
+    mov eax, [r11 + WsRecDesc.seg_len + rcx*4]
+    cmp ebp, eax
+    jae .cq_complete                ; res >= seg_len: full read
+
+    ; Short read (0 <= res < seg_len): complete remainder via pread64 loop
+    mov [rsp + 0], eax              ; target seg_len
+    mov rdx, [r11 + WsRecDesc.seg_off + rcx*8]
+    mov [rsp + 16], rdx             ; base file_off
+    mov eax, [r11 + WsRecDesc.seg_dst_off + rcx*4]
+    ; Compute io_dst_base (async bounce slot if ticket != 0, else Pool B GTT slot)
+    mov r8, [r9 + WsSlot.ticket]
+    test r8, r8
+    jz .cq_sr_gtt
+    dec r8                          ; b_idx
+    imul r8, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
+    add r8, [rbx + WsEngine.bounce_buf]
+    add r8, WS_PAGE_SIZE
+    jmp .cq_sr_dst
+.cq_sr_gtt:
+    mov r8d, r15d
+    imul r8, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
+    add r8, [rbx + WsEngine.pool_host + WsPool.arena_cpu]
+.cq_sr_dst:
+    add r8, rax                     ; dst_ptr = io_dst_base + seg_dst_off
+    mov [rsp + 8], r8
+
     mov rdi, rbx
+    call ws_resolve_rec_fd          ; esi = rec_id -> eax = fd
+    test eax, eax
+    js .cq_io_err
+    mov [rsp + 4], eax              ; fd (survives syscall, unlike r11)
+    mov r8d, ebp                    ; done = cqe->res
+.cq_sr_lp:
+    cmp r8d, [rsp + 0]
+    jae .cq_sr_ok
+    mov edi, [rsp + 4]
+    mov rsi, [rsp + 8]
+    add rsi, r8
+    mov edx, [rsp + 0]
+    sub edx, r8d
+    mov r10, [rsp + 16]
+    add r10, r8
+    mov eax, WS_SYS_pread64
+    syscall
+    cmp rax, -4                     ; -EINTR
+    je .cq_sr_lp
+    test rax, rax
+    jle .cq_io_err
+    add r8, rax
+    jmp .cq_sr_lp
+.cq_sr_ok:
+    xor edx, edx
+    jmp .cq_complete
+.cq_io_err:
+    mov edx, 1
+.cq_complete:
+    mov rdi, rbx
+    mov esi, r15d                   ; host_slot
     call ws_host_slot_complete
     inc r12d
     inc r13d
@@ -1480,10 +1685,10 @@ ws_poll:
     shl rdx, 5
     dec dword [r11 + rdx + WsSlot.pin_cnt]
 .vr_upd:
-    push rsi
+    mov [rsp + 0], rsi
     mov rdi, rbx
     call ws_update_live_va
-    pop rsi
+    mov rsi, [rsp + 0]
     mov rdi, rbx
     call ws_release_host_slot
 .vr_inc:
@@ -1568,6 +1773,7 @@ ws_poll:
 
 .poll_done:
     mov eax, r12d
+    add rsp, 24
     pop r15
     pop r14
     pop r13
@@ -1621,6 +1827,7 @@ ws_try_promote_vram:
     push r13
     push r14
     push r15
+    sub rsp, 32                     ; [0]=hb_free/bytes, [8]=d2h_ticket (16B aligned)
     mov rbx, rdi
     mov r12d, esi
 
@@ -1683,7 +1890,7 @@ ws_try_promote_vram:
     call ws_pool_alloc_empty_only
     test eax, eax
     js .pr_alloc_vram               ; no empty Pool B slot -> fall back to plain evict
-    push rax                        ; [rsp] = hb_free
+    mov [rsp + 0], rax              ; [rsp+0] = hb_free
 
     ; Compute V copy bytes
     mov r10, [rbx + WsEngine.recs]
@@ -1705,24 +1912,22 @@ ws_try_promote_vram:
     mov esi, r14d
     imul rsi, rax
     add rsi, [rbx + WsEngine.pool_vram + WsPool.arena_gpu] ; src = va_V
-    mov edx, [rsp]                  ; hb_free
+    mov edx, [rsp + 0]              ; hb_free
     imul rdx, rax
     add rdx, [rbx + WsEngine.pool_host + WsPool.arena_gpu] ; dst = hb_free
     mov rdi, [rbx + WsEngine.copy_ctx]
     mov rax, [rbx + WsEngine.copy_submit]
     call rax
-    pop r9                          ; r9d = hb_free
     test rax, rax
     jz .pr_alloc_vram               ; backpressure -> skip demote
 
     ; Flush Queue #2 NOW so D2H finishes BEFORE H2D writes va_V!
-    push rax                        ; save d2h_ticket
-    push r9                         ; save hb_free
+    mov [rsp + 8], rax              ; save d2h_ticket
     mov rdi, [rbx + WsEngine.copy_ctx]
     mov rax, [rbx + WsEngine.copy_flush]
     call rax
-    pop r9
-    pop rax
+    mov r9d, [rsp + 0]              ; hb_free
+    mov rax, [rsp + 8]              ; d2h_ticket
 
     ; Bind Pool B slot hb_free as LOADING (D2H: io_pending = WS_NONE)
     mov r10, [rbx + WsEngine.pool_host + WsPool.slots]
@@ -1801,10 +2006,10 @@ ws_try_promote_vram:
     ; Call copy_submit(copy_ctx, src_va, dst_va, bytes)
     mov rdi, [rbx + WsEngine.copy_ctx]
     mov rcx, r8                     ; arg4 = bytes
-    push r8                         ; save bytes
+    mov [rsp + 0], r8               ; save bytes
     mov rax, [rbx + WsEngine.copy_submit]
     call rax
-    pop r8
+    mov r8, [rsp + 0]
     test rax, rax
     jz .pr_skip                     ; backpressure (slot still EMPTY)
 
@@ -1855,6 +2060,7 @@ ws_try_promote_vram:
     add [rbx + WsEngine.stats + WsStats.h2d_bytes], r8
 
     mov eax, 1
+    add rsp, 32
     pop r15
     pop r14
     pop r13
@@ -1864,6 +2070,7 @@ ws_try_promote_vram:
 
 .pr_skip:
     xor eax, eax
+    add rsp, 32
     pop r15
     pop r14
     pop r13
@@ -1971,7 +2178,7 @@ ws_prefetch_batch:
     jae .pb_flush
     mov r14d, [r12 + rax*4]         ; rec_id
     cmp r14d, [rbx + WsEngine.n_records]
-    jae .pb_err
+    jae .pb_err_rollback_prev
 
     mov r8, [rbx + WsEngine.recs]
     mov eax, r14d
@@ -2107,7 +2314,7 @@ ws_prefetch_batch:
     mov esi, r14d
     call ws_resolve_rec_fd
     test eax, eax
-    js .pb_err
+    js .pb_err_pre_slot
     mov [rsp + 24], eax             ; resolved fd
     inc qword [rbx + WsEngine.stats + WsStats.host_misses]
 
@@ -2116,7 +2323,7 @@ ws_prefetch_batch:
     xor edx, edx
     call ws_pool_alloc_slot
     test eax, eax
-    js .pb_err
+    js .pb_err_pre_slot
     mov ecx, eax                    ; new host_slot
 
     ; Transition Pool B slot: EMPTY -> LOADING (pin = 2: 1 SSD I/O + 1 compute)
@@ -2127,6 +2334,7 @@ ws_prefetch_batch:
     mov [r9 + WsSlot.rec_id], r14d
     mov dword [r9 + WsSlot.state], WS_SLOT_LOADING
     mov dword [r9 + WsSlot.pin_cnt], 2
+    mov dword [r9 + WsSlot.lru_prev], WS_NONE ; clear error flag
     mov [r15 + WsRecState.host_slot], ecx
     inc dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
 
@@ -2146,7 +2354,7 @@ ws_prefetch_batch:
     cmp eax, 4
     jb .pb_cnt_seg
     test edx, edx
-    jz .pb_err
+    jz .pb_err_empty_segs
     mov [r9 + WsSlot.io_pending], edx
 
     ; Slot CPU base = host_arena_cpu + host_slot * slot_bytes; in bounce mode pick slot 0..31 (see ws_ensure_bounce)
@@ -2207,7 +2415,9 @@ ws_prefetch_batch:
     test r8d, r8d
     jz .pb_seg_next
     mov rdi, rbx
-    mov rsi, [rsp + 8]              ; host_slot
+    mov rsi, rax
+    shl rsi, 32
+    or rsi, [rsp + 8]               ; (seg_idx << 32) | host_slot
     mov rdx, [r11 + WsRecDesc.seg_off + rax*8]
     mov rcx, [rsp + 16]             ; slot_cpu_base
     mov eax, [r11 + WsRecDesc.seg_dst_off + rax*4]
@@ -2219,7 +2429,8 @@ ws_prefetch_batch:
     jz .pb_seg_next
     ; Synchronous read completed segment (pread64 or O_DIRECT bounce)
     mov rdi, rbx
-    mov rsi, [rsp + 8]
+    mov esi, [rsp + 8]
+    xor edx, edx                    ; io_err = 0
     call ws_host_slot_complete
 .pb_seg_next:
     inc qword [rsp + 24]
@@ -2230,26 +2441,99 @@ ws_prefetch_batch:
     jmp .pb_next
 
 .pb_io_err:
+    ; P0-5: roll back failing item k cleanly (release slot/bounce if no SQEs queued,
+    ; or mark error + drop compute pin so ws_poll frees slot once queued SQEs complete)
+    mov r11, [rsp + 0]              ; desc
+    mov rcx, [rsp + 8]              ; host_slot
+    mov rax, [rsp + 24]             ; failing seg_idx
+    xor edx, edx                    ; unqueued non-empty segments in [seg_idx..3]
+.pb_cnt_unq:
+    cmp eax, 4
+    jae .pb_unq_done
+    cmp dword [r11 + WsRecDesc.seg_len + rax*4], 0
+    je .pb_unq_nx
+    inc edx
+.pb_unq_nx:
+    inc eax
+    jmp .pb_cnt_unq
+.pb_unq_done:
     add rsp, 48
-    jmp .pb_err
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, ecx
+    shl rax, 5
+    lea r9, [r8 + rax]
+    sub [r9 + WsSlot.io_pending], edx
+    jg .pb_io_err_inflight
+    ; No async SQEs in flight for this host_slot: abort to EMPTY immediately
+    mov rax, [r9 + WsSlot.ticket]
+    test rax, rax
+    jz .pb_io_ab_nob
+    dec eax
+    mov qword [r9 + WsSlot.ticket], 0
+    mov r10, [rbx + WsEngine.bounce_buf]
+    push rcx
+    mov ecx, eax
+    mov edx, 1
+    shl edx, cl
+    not edx
+    and [r10], edx
+    pop rcx
+.pb_io_ab_nob:
+    mov dword [r9 + WsSlot.rec_id], WS_NONE
+    mov dword [r9 + WsSlot.state], WS_SLOT_EMPTY
+    mov dword [r9 + WsSlot.pin_cnt], 0
+    mov dword [r9 + WsSlot.lru_prev], WS_NONE
+    mov dword [r9 + WsSlot.lru_next], WS_NONE
+    mov dword [r9 + WsSlot.io_pending], 0
+    dec dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
+    mov dword [r15 + WsRecState.host_slot], WS_NONE
+    mov dword [r15 + WsRecState.batch_pins], 0
+    dec dword [r15 + WsRecState.hits]
+    mov rdi, rbx
+    mov esi, r14d
+    call ws_update_live_va
+    jmp .pb_err_rollback_prev
+.pb_io_err_inflight:
+    ; Some earlier segments of this slot are queued in io_uring: poison slot & drop compute pin
+    mov dword [r9 + WsSlot.lru_prev], 1
+    dec dword [r9 + WsSlot.pin_cnt]
+    mov dword [r15 + WsRecState.batch_pins], 0
+    dec dword [r15 + WsRecState.hits]
+    jmp .pb_err_rollback_prev
+
+.pb_err_empty_segs:
+    ; Undo slot bound before seg count check (no bounce bit or SQEs allocated)
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, ecx
+    shl rax, 5
+    lea r9, [r8 + rax]
+    mov dword [r9 + WsSlot.rec_id], WS_NONE
+    mov dword [r9 + WsSlot.state], WS_SLOT_EMPTY
+    mov dword [r9 + WsSlot.pin_cnt], 0
+    mov dword [r9 + WsSlot.lru_prev], WS_NONE
+    mov dword [r9 + WsSlot.io_pending], 0
+    mov qword [r9 + WsSlot.ticket], 0
+    dec dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
+    mov dword [r15 + WsRecState.host_slot], WS_NONE
+.pb_err_pre_slot:
+    mov dword [r15 + WsRecState.batch_pins], 0
+    dec dword [r15 + WsRecState.hits]
+    jmp .pb_err_rollback_prev
 
 .pb_next:
     inc dword [rsp + 0]
     jmp .pb_loop
 
 .pb_flush:
-    ; Submit all queued io_uring SQEs in one syscall
-    mov esi, [rbx + WsEngine.uring_pending_sq]
-    test esi, esi
-    jz .pb_flush_copy
-    mov edi, [rbx + WsEngine.uring_fd]
+    ; Submit all queued io_uring SQEs cleanly (retrying -EINTR and partial submits)
+    cmp dword [rbx + WsEngine.uring_pending_sq], 0
+    je .pb_flush_copy
+    mov rdi, rbx
+    xor esi, esi
     xor edx, edx
-    xor r10d, r10d
-    xor r8d, r8d
-    xor r9d, r9d
-    mov eax, WS_SYS_io_uring_enter
-    syscall
-    mov dword [rbx + WsEngine.uring_pending_sq], 0
+    call ws_uring_enter_all
+    test eax, eax
+    js .pb_err_rollback_prev
 
 .pb_flush_copy:
     cmp dword [rsp + 8], 0
@@ -2270,7 +2554,31 @@ ws_prefetch_batch:
     pop rbx
     ret
 
-.pb_err:
+.pb_err_rollback_prev:
+    ; P0-5: flush any already-queued SQEs and H2D work so nothing is orphaned,
+    ; then unpin prior items 0..k-1 (k = [rsp + 0]).
+    cmp dword [rbx + WsEngine.uring_pending_sq], 0
+    je .pb_rb_copy
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    call ws_uring_enter_all
+.pb_rb_copy:
+    cmp dword [rsp + 8], 0
+    je .pb_rb_unpin
+    mov rax, [rbx + WsEngine.copy_flush]
+    test rax, rax
+    jz .pb_rb_unpin
+    mov rdi, [rbx + WsEngine.copy_ctx]
+    call rax
+.pb_rb_unpin:
+    mov edx, [rsp + 0]
+    test edx, edx
+    jz .pb_err_ret
+    mov rdi, rbx
+    mov rsi, r12
+    call ws_unpin_batch
+.pb_err_ret:
     mov eax, -1
     add rsp, 32
     pop r15
@@ -2292,7 +2600,7 @@ ws_wait_batch:
     push r13
     push r14
     push r15
-    sub rsp, 24                     ; [rsp+0]=out_vas, [rsp+8]=flags, [rsp+16]=h2d_new
+    sub rsp, 32                     ; [rsp+0]=out_vas, [rsp+8]=flags, [rsp+16]=h2d_new (16B aligned)
     mov rbx, rdi
     mov r12, rsi                    ; rec_ids
     mov r13d, edx                   ; count
@@ -2330,25 +2638,39 @@ ws_wait_batch:
     jmp .wb_chk_ssd
 .wb_ssd_loop_end:
     test r15d, r15d
-    jz .wb_promote_new
+    jz .wb_chk_ssd_err
     test r15d, 1
     jz .wb_wait_d2h_spin
-    ; Block in io_uring_enter for at least 1 CQE
+    ; Block in io_uring_enter for at least 1 CQE (retrying -EINTR / partial submits)
     cmp dword [rbx + WsEngine.uring_fd], 0
     jl .wb_wait_ssd
-    mov edi, [rbx + WsEngine.uring_fd]
-    mov esi, [rbx + WsEngine.uring_pending_sq]
-    mov edx, 1
-    mov r10d, IORING_ENTER_GETEVENTS
-    xor r8d, r8d
-    xor r9d, r9d
-    mov eax, WS_SYS_io_uring_enter
-    syscall
-    mov dword [rbx + WsEngine.uring_pending_sq], 0
+    mov rdi, rbx
+    mov esi, 1
+    mov edx, IORING_ENTER_GETEVENTS
+    call ws_uring_enter_all
+    test eax, eax
+    js .wb_err
     jmp .wb_wait_ssd
 .wb_wait_d2h_spin:
     pause
     jmp .wb_wait_ssd
+
+.wb_chk_ssd_err:
+    ; P0-2: if any batch record aborted its SSD load (both slots WS_NONE), fail batch cleanly
+    xor r14d, r14d
+    mov r8, [rbx + WsEngine.recs]
+.wb_se_lp:
+    cmp r14d, r13d
+    jae .wb_promote_new
+    mov eax, [r12 + r14*4]
+    shl rax, 5
+    cmp dword [r8 + rax + WsRecState.host_slot], WS_NONE
+    jne .wb_se_nx
+    cmp dword [r8 + rax + WsRecState.vram_slot], WS_NONE
+    je .wb_err
+.wb_se_nx:
+    inc r14d
+    jmp .wb_se_lp
 
 .wb_promote_new:
     ; Phase 2: if Pool A is enabled and flags demand VRAM promotion for newly-landed Pool B slots
@@ -2512,10 +2834,8 @@ ws_wait_batch:
     jmp .wb_pin_sync
 
 .wb_emit_vas:
-    ; Populate out_vas[i] if requested
+    ; Verify every record resolved to a valid live VA and populate out_vas[i] if requested
     mov r9, [rsp + 0]
-    test r9, r9
-    jz .wb_ok
     mov r8, [rbx + WsEngine.recs]
     xor r14d, r14d
 .wb_em_loop:
@@ -2524,13 +2844,22 @@ ws_wait_batch:
     mov eax, [r12 + r14*4]
     shl rax, 5
     mov rcx, [r8 + rax + WsRecState.live_va]
+    test rcx, rcx
+    jz .wb_err
+    test r9, r9
+    jz .wb_em_nx
     mov [r9 + r14*8], rcx
+.wb_em_nx:
     inc r14d
     jmp .wb_em_loop
 
 .wb_ok:
     xor eax, eax
-    add rsp, 24
+    jmp .wb_ret
+.wb_err:
+    mov eax, -1
+.wb_ret:
+    add rsp, 32
     pop r15
     pop r14
     pop r13
@@ -2591,8 +2920,10 @@ ws_unpin_batch:
     push rdx
     push rsi
     push rdi
+    sub rsp, 8                      ; SysV 16-byte stack alignment
     mov esi, [rsi + rcx*4]
     call ws_release_host_slot
+    add rsp, 8
     pop rdi
     pop rsi
     pop rdx

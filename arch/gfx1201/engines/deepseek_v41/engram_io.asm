@@ -1631,31 +1631,13 @@ engram_table_open:
 
 ; ============================================================================
 ; void engram_table_close(EngramTable *tab [rdi])
+; Close io_uring fd and unmap rings BEFORE unmapping bounce_buf/async_ctx so
+; no in-flight kernel DMA can target unmapped memory.
 ; ============================================================================
 engram_table_close:
     push rbx
     mov rbx, rdi
 
-    mov rdi, [rbx + ET_ASYNC_CTX]
-    test rdi, rdi
-    jz .etc_bounce
-    mov rsi, ENGRAM_ASYNC_CTX_SZ
-    mov eax, DSV41_SYS_munmap
-    syscall
-    mov qword [rbx + ET_ASYNC_CTX], 0
-    mov dword [rbx + ET_ASYNC_FLAGS], 0
-    mov dword [rbx + ET_ASYNC_PEND], 0
-
-.etc_bounce:
-    mov rdi, [rbx + EngramTable.bounce_buf]
-    test rdi, rdi
-    jz .etc_ur1
-    mov rsi, [rbx + EngramTable.bounce_sz]
-    mov eax, DSV41_SYS_munmap
-    syscall
-    mov qword [rbx + EngramTable.bounce_buf], 0
-
-.etc_ur1:
     mov rdi, [rbx + EngramTable.uring_sqes]
     test rdi, rdi
     jz .etc_ur2
@@ -1685,11 +1667,31 @@ engram_table_close:
 .etc_ur4:
     mov edi, [rbx + EngramTable.uring_fd]
     cmp edi, 0
-    jl .etc_fd
+    jl .etc_async
     mov eax, DSV41_SYS_close
     syscall
     mov dword [rbx + EngramTable.uring_fd], -1
     mov dword [rbx + EngramTable.uring_active], 0
+
+.etc_async:
+    mov rdi, [rbx + ET_ASYNC_CTX]
+    test rdi, rdi
+    jz .etc_bounce
+    mov rsi, ENGRAM_ASYNC_CTX_SZ
+    mov eax, DSV41_SYS_munmap
+    syscall
+    mov qword [rbx + ET_ASYNC_CTX], 0
+    mov dword [rbx + ET_ASYNC_FLAGS], 0
+    mov dword [rbx + ET_ASYNC_PEND], 0
+
+.etc_bounce:
+    mov rdi, [rbx + EngramTable.bounce_buf]
+    test rdi, rdi
+    jz .etc_fd
+    mov rsi, [rbx + EngramTable.bounce_sz]
+    mov eax, DSV41_SYS_munmap
+    syscall
+    mov qword [rbx + EngramTable.bounce_buf], 0
 
 .etc_fd:
     mov edi, [rbx + EngramTable.fd]
@@ -1780,6 +1782,7 @@ engram_read_wave:
     ; --- io_uring batched read path ---
     mov r12, [rbx + EngramTable.uring_sq_tail]
     mov r13d, [r12]                 ; local sq_tail
+    mov [rbp - 0x54], r13d          ; old sq_tail (for rollback if submit fails)
     xor r14d, r14d                  ; n_sqes = 0
     xor r15d, r15d                  ; u = 0 .. n_uniq - 1
 
@@ -1896,10 +1899,11 @@ engram_read_wave:
     sfence
     mov [r12], r13d                 ; publish sq_tail
     mov [rbp - 0x58], r14d          ; n_sqes
+    mov dword [rbp - 0x4C], 0       ; accumulated cqe err flag
 
-    ; Submit all n_sqes and wait for all n_sqes CQEs in one syscall
+    ; Submit all n_sqes and wait for all n_sqes CQEs; always reap all submitted CQEs
     mov r15d, r14d                  ; remaining to submit
-    mov r13d, r14d                  ; remaining to reap
+    mov r13d, r14d                  ; remaining to reap (submitted + pending)
 .erw_ur_enter:
     mov eax, DSV41_SYS_io_uring_enter
     mov edi, [rbx + EngramTable.uring_fd]
@@ -1912,11 +1916,24 @@ engram_read_wave:
     cmp rax, -DSV41_EINTR
     je .erw_ur_enter
     test rax, rax
-    js .erw_err_read
+    js .erw_enter_err
     sub r15d, eax
     cmp r15d, 0
     jge .erw_ur_reap
     xor r15d, r15d
+    jmp .erw_ur_reap
+
+.erw_enter_err:
+    ; Roll back unsubmitted SQEs from sq_tail so ring stays synced
+    mov r12, [rbx + EngramTable.uring_sq_tail]
+    mov eax, [r12]
+    sub eax, r15d
+    mov [r12], eax
+    sub r13d, r15d                  ; only reap SQEs that were actually submitted
+    xor r15d, r15d
+    mov dword [rbp - 0x4C], 1
+    cmp r13d, 0
+    jle .erw_err_read
 
 .erw_ur_reap:
     mov r8, [rbx + EngramTable.uring_cq_head]
@@ -1924,7 +1941,6 @@ engram_read_wave:
     mov ecx, [r8]                   ; head
     mov edx, [r9]                   ; tail
     lfence
-    xor r12d, r12d                  ; err flag
 .erw_cqe_lp:
     cmp ecx, edx
     je .erw_cqe_upd
@@ -1940,7 +1956,7 @@ engram_read_wave:
     cmp rdi, [rbp - 0x858 + rsi*8]
     jae .erw_cqe_ok
 .erw_cqe_bad:
-    mov r12d, 1
+    mov dword [rbp - 0x4C], 1
 .erw_cqe_ok:
     inc ecx
     dec r13d
@@ -1948,10 +1964,11 @@ engram_read_wave:
 .erw_cqe_upd:
     sfence
     mov [r8], ecx
-    test r12d, r12d
-    jnz .erw_err_read
+    ; Always finish reaping all submitted CQEs before returning error
     cmp r13d, 0
     jg .erw_ur_enter
+    cmp dword [rbp - 0x4C], 0
+    jne .erw_err_read
     xor eax, eax
     jmp .erw_ret
 
@@ -2424,6 +2441,7 @@ engram_table_submit_async:
 .esa_uring:
     mov rax, [rbx + EngramTable.uring_sq_tail]
     mov r13d, [rax]                 ; local sq_tail
+    mov [rbp - 0x3C], r13d          ; save old sq_tail for rollback on enter error
     xor r14d, r14d                  ; n_sqes = 0
     xor r15d, r15d                  ; u = 0 .. n_uniq - 1
 
@@ -2547,7 +2565,14 @@ engram_table_submit_async:
     cmp rax, -DSV41_EINTR
     je .esa_enter
     test rax, rax
-    js .esa_err_read
+    jns .esa_enter_ok
+    ; Roll back sq_tail on submit failure so SQ ring never desyncs
+    mov rdx, [rbx + EngramTable.uring_sq_tail]
+    mov ecx, [rbp - 0x3C]
+    mov [rdx], ecx
+    mov dword [rbx + ET_ASYNC_NSQES], 0
+    jmp .esa_err_read
+.esa_enter_ok:
 
     mov ecx, r14d
     sub ecx, eax
@@ -2613,9 +2638,10 @@ engram_table_reap_async:
     test dword [rbp - 0x38], 2      ; uring_submitted?
     jz .era_fallback_waves
 
-    ; --- Reap wave 0 io_uring CQEs ---
+    ; --- Reap wave 0 io_uring CQEs (always reap all submitted CQEs before returning error) ---
     mov r15d, [r12 + AC_SQES_REM_SUB] ; remaining to submit
     mov r13d, [rbx + ET_ASYNC_NSQES]  ; remaining to reap
+    mov dword [rbp - 0x3C], 0         ; accumulated cqe err flag
 .era_ur_enter:
     mov eax, DSV41_SYS_io_uring_enter
     mov edi, [rbx + EngramTable.uring_fd]
@@ -2628,11 +2654,23 @@ engram_table_reap_async:
     cmp rax, -DSV41_EINTR
     je .era_ur_enter
     test rax, rax
-    js .era_err_read
+    js .era_enter_err
     sub r15d, eax
     cmp r15d, 0
     jge .era_ur_reap
     xor r15d, r15d
+    jmp .era_ur_reap
+
+.era_enter_err:
+    mov r8, [rbx + EngramTable.uring_sq_tail]
+    mov eax, [r8]
+    sub eax, r15d
+    mov [r8], eax
+    sub r13d, r15d
+    xor r15d, r15d
+    mov dword [rbp - 0x3C], 1
+    cmp r13d, 0
+    jle .era_err_read
 
 .era_ur_reap:
     mov r8, [rbx + EngramTable.uring_cq_head]
@@ -2640,7 +2678,6 @@ engram_table_reap_async:
     mov ecx, [r8]
     mov edx, [r9]
     lfence
-    xor r14d, r14d                  ; err flag
 .era_cqe_lp:
     cmp ecx, edx
     je .era_cqe_upd
@@ -2656,7 +2693,7 @@ engram_table_reap_async:
     cmp rdi, [r12 + AC_MIN_OK + rsi*8]
     jae .era_cqe_ok
 .era_cqe_bad:
-    mov r14d, 1
+    mov dword [rbp - 0x3C], 1
 .era_cqe_ok:
     inc ecx
     dec r13d
@@ -2664,10 +2701,10 @@ engram_table_reap_async:
 .era_cqe_upd:
     sfence
     mov [r8], ecx
-    test r14d, r14d
-    jnz .era_err_read
     cmp r13d, 0
     jg .era_ur_enter
+    cmp dword [rbp - 0x3C], 0
+    jne .era_err_read
 
     ; Scatter wave 0 [0, wave_end) from bounce_buf -> dst_w / dst_s via rep movsq
     xor r15d, r15d                  ; m = 0

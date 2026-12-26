@@ -558,17 +558,49 @@ kfd_alloc_at:
     mov [rdx+8],rax             ; device_ids_array_ptr
     mov dword [rdx+16],1        ; n_devices
     mov dword [rdx+20],0        ; n_success
-
+.map_retry:
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_MAP_MEMORY_TO_GPU
+    lea rdx,[ioc_buf]
     mov eax,SYS_ioctl
     KSYS
+    cmp rax,-EINTR
+    je .map_retry
     test rax,rax
-    js .err
+    js .rollback_map
+    cmp dword [ioc_buf+20],1
+    jne .rollback_map_partial
 
     xor eax,eax
     jmp .done
+.rollback_map_partial:
+    mov rax,-5
+.rollback_map:
+    push rax
+    test ebx,ebx
+    jz .rb_free
+    mov rdi,r12
+    mov rsi,r13
+    mov eax,SYS_munmap
+    KSYS
+.rb_free:
+    lea rdx,[ioc_buf]
+    mov rax,[r15]
+    mov [rdx+0],rax
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    KSYS
+    pop rax
+    jmp .err
 .mmap_err:
+    lea rdx,[ioc_buf]
+    mov rax,[r15]
+    mov [rdx+0],rax
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    KSYS
     mov rax,-12
 .err:
 .done:

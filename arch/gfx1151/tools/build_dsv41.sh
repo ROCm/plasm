@@ -86,8 +86,8 @@ build_native_s_kblob() {
   python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$w/k.so" "$name" "build/$name.bin"
 }
 
-# 1. Translate & pack all 29 gfx1201 -> gfx1151 GPU kernel blobs
-for k in k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_pre_matvec \
+# 1. Translate & pack all 28 gfx1201 -> gfx1151 GPU kernel blobs
+for k in k_dsv41_embed_q4g64 k_dsv41_hc_pre_matvec \
          k_dsv41_hc_pre_finalize k_dsv41_hc_post \
          k_dsv41_gate_logits k_dsv41_router_top6 \
          k_dsv41_engram_dequant_mxfp8 k_dsv41_engram_apply \
@@ -95,7 +95,7 @@ for k in k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_pre_matvec \
   build_translated_kblob "$k" "$SRC/kernels_moe/$k.asm" "$SRC/kernels_moe/"
 done
 
-for k in k_dsv41_qk_rope_kv_store k_dsv41_index_score_topk k_dsv41_csa_attn k_dsv41_csa_split_merge; do
+for k in k_dsv41_qk_rope_kv_store k_dsv41_index_score_topk k_dsv41_csa_split_merge; do
   build_translated_kblob "$k" "$SRC/kernels_attn/$k.asm" "$SRC/kernels_attn/"
 done
 
@@ -130,7 +130,7 @@ if grep -qiE 'invalid|<unknown>' "$B/work/k_stream_copy.dis"; then
 fi
 python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$B/work/k_stream_copy.o" "k_stream_copy" "build/k_stream_copy.bin"
 
-# Verify all 34 gfx1151 kernel blobs via amdgpu.py
+# Verify all 37 gfx1151 kernel blobs via amdgpu.py
 for kb in build/*.bin; do
   python3 -I "$AMDGPU" --arch gfx1151 --skip-desc 256 --objdump "$OBJDUMP" "$kb" | tail -n 1
 done

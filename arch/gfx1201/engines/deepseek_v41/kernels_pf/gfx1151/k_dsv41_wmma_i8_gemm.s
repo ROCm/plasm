@@ -626,18 +626,17 @@ k_dsv41_wmma_i8_gemm:
     s_bitcmp1_b32        s30, 31
     s_cbranch_scc1       .Lsw_noclamp_\@
     s_xor_b32            s44, s30, 0x80000000
-    v_min_f32_e32        v96, s30, v96
-    v_min_f32_e32        v97, s30, v97
-    v_min_f32_e32        v98, s30, v98
-    v_min_f32_e32        v99, s30, v99
-    v_min_f32_e32        v80, s30, v80
-    v_min_f32_e32        v81, s30, v81
-    v_min_f32_e32        v82, s30, v82
-    v_min_f32_e32        v83, s30, v83
-    v_max_f32_e32        v80, s44, v80
-    v_max_f32_e32        v81, s44, v81
-    v_max_f32_e32        v82, s44, v82
-    v_max_f32_e32        v83, s44, v83
+    .irp c, 96, 97, 98, 99
+        v_min_f32_e32     v88, s30, v\c
+        v_cmp_eq_f32_e32  vcc_lo, v\c, v\c
+        v_cndmask_b32_e32 v\c, v\c, v88, vcc_lo
+    .endr
+    .irp c, 80, 81, 82, 83
+        v_min_f32_e32     v88, s30, v\c
+        v_max_f32_e32     v88, s44, v88
+        v_cmp_eq_f32_e32  vcc_lo, v\c, v\c
+        v_cndmask_b32_e32 v\c, v\c, v88, vcc_lo
+    .endr
 .Lsw_noclamp_\@:
     s_mov_b32            s44, 0xBFB8AA3B
     .irp c, 0, 1, 2, 3

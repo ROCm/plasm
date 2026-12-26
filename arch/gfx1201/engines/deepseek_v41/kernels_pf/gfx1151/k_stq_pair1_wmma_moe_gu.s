@@ -1304,10 +1304,11 @@ k_stq_pair1_wmma_moe_gu:
     s_cbranch_scc1       .Lg_noclamp_\@
     s_bitcmp1_b32        s41, 31
     s_cbranch_scc1       .Lg_noclamp_\@
-    v_min_f32_e32        v83, s41, v83
-    v_min_f32_e32        v84, s41, v84
-    v_min_f32_e32        v85, s41, v85
-    v_min_f32_e32        v86, s41, v86
+    .irp c, 83, 84, 85, 86
+        v_min_f32_e32     v87, s41, v\c
+        v_cmp_eq_f32_e32  vcc_lo, v\c, v\c
+        v_cndmask_b32_e32 v\c, v\c, v87, vcc_lo
+    .endr
 .Lg_noclamp_\@:
     s_mov_b32            s21, 0xBFB8AA3B
     v_mul_f32_e32        v87, s21, v83
@@ -1338,14 +1339,12 @@ k_stq_pair1_wmma_moe_gu:
     s_bitcmp1_b32        s41, 31
     s_cbranch_scc1       .Lu_noclamp_\@
     s_xor_b32            s21, s41, 0x80000000
-    v_min_f32_e32        v83, s41, v83
-    v_min_f32_e32        v84, s41, v84
-    v_min_f32_e32        v85, s41, v85
-    v_min_f32_e32        v86, s41, v86
-    v_max_f32_e32        v83, s21, v83
-    v_max_f32_e32        v84, s21, v84
-    v_max_f32_e32        v85, s21, v85
-    v_max_f32_e32        v86, s21, v86
+    .irp c, 83, 84, 85, 86
+        v_min_f32_e32     v87, s41, v\c
+        v_max_f32_e32     v87, s21, v87
+        v_cmp_eq_f32_e32  vcc_lo, v\c, v\c
+        v_cndmask_b32_e32 v\c, v\c, v87, vcc_lo
+    .endr
 .Lu_noclamp_\@:
     v_mul_f32_e32        v83, \g0, v83
     v_mul_f32_e32        v84, \g1, v84

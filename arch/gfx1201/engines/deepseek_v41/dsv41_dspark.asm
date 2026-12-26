@@ -104,6 +104,7 @@ ds_agg_ssd_reads:
     add rax, [r8 + WsEngine.stats + WsStats.ssd_reads]
     add rax, [r8 + WsEngine.stats + WsStats.h2d_copies]
     add edx, [r8 + WsEngine.pool_vram + WsPool.loading_cnt]
+    add edx, [r8 + WsEngine.pool_host + WsPool.loading_cnt]
     add r8, WsEngine_size
     inc ecx
     jmp .lp
@@ -1700,6 +1701,23 @@ dsv41_step_verify:
     mov rdx, [rbx + Dsv41Ctx.hop_idx_k3_va]
     xor r8d, r8d
     call eng_pp2_copy
+    ; P0-1: copy B * 8 KiB L20 cand_blocks if any row in [0..B-1] has cand_active != 0
+    xor eax, eax
+    mov ecx, [rsp + 0x000]
+.vfy_chk_ca0:
+    cmp eax, ecx
+    jae .vfy_pp2_sync0
+    cmp byte [rbx + Dsv41Ctx.ds_vfy_cand_active + rax], 0
+    jne .vfy_cp_cb0
+    inc eax
+    jmp .vfy_chk_ca0
+.vfy_cp_cb0:
+    shl rcx, 13                     ; B * 8192
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.ds_vfy_cand_blocks_va]
+    mov rdx, [rbx + Dsv41Ctx.hop_cand_blocks_va]
+    xor r8d, r8d
+    call eng_pp2_copy
 .vfy_pp2_sync0:
     call kfd_kick
     call kfd_sync
@@ -1750,6 +1768,23 @@ dsv41_step_verify:
     shl rcx, 8
     mov rdi, rbx
     mov rsi, [rbx + Dsv41Ctx.hop_idx_k3_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+    ; P0-1: copy B * 8 KiB L20 cand_blocks from hop -> Card 1 if any row has cand_active != 0
+    xor eax, eax
+    mov ecx, [rsp + 0x000]
+.vfy_chk_ca1:
+    cmp eax, ecx
+    jae .vfy_pp2_l20_prof
+    cmp byte [rbx + Dsv41Ctx.ds_vfy_cand_active + rax], 0
+    jne .vfy_cp_cb1
+    inc eax
+    jmp .vfy_chk_ca1
+.vfy_cp_cb1:
+    shl rcx, 13                     ; B * 8192
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_cand_blocks_va]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_cand_blocks_va]
     xor r8d, r8d
     call eng_pp2_copy
 .vfy_pp2_l20_prof:
@@ -2945,6 +2980,8 @@ dsv41_step_verify:
     mov edx, r12d
     mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
     call dsv41_weights_prefetch_batch
+    test eax, eax
+    js .vfy_err_dispatch
 
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [rsp + 0x068]
@@ -3556,6 +3593,18 @@ dsv41_step_verify:
     mov eax, DSV41_ENG_ERR_SEQ
     jmp .vfy_ret
 .vfy_err_dispatch:
+    ; P1-11: drain active GPU queue and release any held compute pins before returning error
+    call kfd_kick
+    call kfd_sync
+    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+    mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
+    test edx, edx
+    jz .vfy_err_pp2_reset
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rbx + Dsv41Ctx.ds_vfy_prev_pins]
+    call dsv41_weights_unpin_batch
+    mov dword [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], 0
+.vfy_err_pp2_reset:
 %ifndef GFX1151
     mov rdi, rbx
     xor esi, esi
@@ -3598,6 +3647,7 @@ dsv41_dspark_finish_verify:
     push r13
     push r14
     push r15
+    sub rsp, 16                     ; [rsp+0]=saved si (SysV 16-byte stack alignment)
     mov rbx, rdi                    ; ctx
     mov r12d, esi                   ; pos0
     mov r13d, edx                   ; n_tok (R)
@@ -3617,12 +3667,11 @@ dsv41_dspark_finish_verify:
 .fv_rb_lp:
     cmp ecx, 3
     jae .fv_commit
-    push rcx
+    mov [rsp + 0], rcx
 
     mov rdi, rbx
     call eng_alloc_karg
-    pop rcx
-    push rcx
+    mov rcx, [rsp + 0]
     mov rdx, [rbx + Dsv41Ctx.pend_kv_va + rcx*8]
     mov [rax + 0x00], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_comp_kv_va + rcx*8]
@@ -3640,8 +3689,7 @@ dsv41_dspark_finish_verify:
 
     mov rdi, rbx
     call eng_alloc_karg
-    pop rcx
-    push rcx
+    mov rcx, [rsp + 0]
     mov rdx, [rbx + Dsv41Ctx.pend_gate_va + rcx*8]
     mov [rax + 0x00], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_comp_gate_va + rcx*8]
@@ -3657,7 +3705,7 @@ dsv41_dspark_finish_verify:
     xor r9d, r9d
     call kfd_enqueue
 
-    pop rcx
+    mov rcx, [rsp + 0]
     inc ecx
     jmp .fv_rb_lp
 
@@ -3675,6 +3723,7 @@ dsv41_dspark_finish_verify:
     call kfd_kick
     xor eax, eax
 
+    add rsp, 16
     pop r15
     pop r14
     pop r13

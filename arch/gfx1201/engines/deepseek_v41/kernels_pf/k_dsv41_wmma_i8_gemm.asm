@@ -661,18 +661,21 @@ times (256 - 64) db 0
     R4_S_BITCMP1_B32     30, R_IMM(31)
     R4_S_CBRANCH_SCC1    %%sw_noclamp
     R4_S_XOR_B32_LIT     44, 30, 0x80000000
-    R4_V_MIN_NUM_F32_E32 96, 30, 96
-    R4_V_MIN_NUM_F32_E32 97, 30, 97
-    R4_V_MIN_NUM_F32_E32 98, 30, 98
-    R4_V_MIN_NUM_F32_E32 99, 30, 99
-    R4_V_MIN_NUM_F32_E32 80, 30, 80
-    R4_V_MIN_NUM_F32_E32 81, 30, 81
-    R4_V_MIN_NUM_F32_E32 82, 30, 82
-    R4_V_MIN_NUM_F32_E32 83, 30, 83
-    R4_V_MAX_NUM_F32_E32 80, 44, 80
-    R4_V_MAX_NUM_F32_E32 81, 44, 81
-    R4_V_MAX_NUM_F32_E32 82, 44, 82
-    R4_V_MAX_NUM_F32_E32 83, 44, 83
+%assign _c 0
+%rep 4
+    R4_V_MIN_NUM_F32_E32 88, 30, (96 + _c)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(96 + _c), (96 + _c)
+    R4_V_CNDMASK_B32_E32 (96 + _c), R_VSRC(96 + _c), 88
+%assign _c (_c + 1)
+%endrep
+%assign _c 0
+%rep 4
+    R4_V_MIN_NUM_F32_E32 88, 30, (80 + _c)
+    R4_V_MAX_NUM_F32_E32 88, 44, 88
+    R4_V_CMP_EQ_F32_E32  R_VSRC(80 + _c), (80 + _c)
+    R4_V_CNDMASK_B32_E32 (80 + _c), R_VSRC(80 + _c), 88
+%assign _c (_c + 1)
+%endrep
 %%sw_noclamp:
     R4_S_MOV_B32_LIT     44, 0xBFB8AA3B
 %assign _c 0
