@@ -84,6 +84,8 @@ Ubuntu LLVM 22 and upstream LLVM 23 require S_NULL. Mixing assemblers and
 decoders can cause a different rejection from the one a test expects.
 The distribution bundle tests and full CPU tests run separately. Some
 Python client and tokenizer comparisons depend on optional libraries.
+The proxy tests request port zero and read the listener's assigned port
+from the child process. They check the model ID before sending requests.
 The template provenance regression measures process CPU time for rendering
 with machine-dependent limits. It also counts Python line executions in
 the span traversal on trees of 2,000, 4,000 and 8,000 properties. It
@@ -839,9 +841,12 @@ record has a separate tagged key. Before reusing an address for a new image
 on a single-device PM4 queue, quiesce it and call `kfd_pgm_cache_reset`.
 The reset clears host register state. The caller still owes device cache
 maintenance and synchronization. Keep multi-GPU descriptor addresses
-immutable for the life of their registrations. All six PM4 probes protect
-the descriptor page against reads on an exact hit. A changed dynamic size
-can require other descriptor fields again. The probes check the cached
+immutable for the life of their registrations. The five single-device
+probes first request one byte beyond the dynamic LDS limit with a readable
+descriptor. This distinguishes incorrect acceptance from a page fault.
+All six PM4 probes protect the descriptor page against reads on an exact
+hit. A changed dynamic size can require other descriptor fields again.
+The probes check the cached
 static minimum, null single-device keys, the reserved gfx1201 tag and
 rejection of invalid static sizes after single-device reset. The five Linux
 single-device writers are also checked by entering the queue initialization

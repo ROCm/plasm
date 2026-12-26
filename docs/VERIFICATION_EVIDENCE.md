@@ -22,7 +22,7 @@ The following work is [deferred to follow-up PRs](VERIFICATION.md#scope-and-foll
 ## Source and local checks
 
 The Git tree before refreshing this record was
-`0c2e55ef024f4d78e38a1fbd3962aab5d16b9aac` (commit `37cbae46`).
+`4ef57abe4164b349db37a0cab6cfcdd270b9ca29` (staged from `bb914966` with the guide update).
 The command below hashes the mode, object type, object ID and path for
 every tracked file except this record. Use a clean checkout, SHA-1 Git
 objects and GNU grep. A change anywhere else makes the source observations
@@ -31,7 +31,7 @@ historical.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# b2e5167133eb3e5fde178f6bce2a995d3091db927f3ce74e92e3aa0be90be596  -
+# 48c1fab15ddede9e5d0f7fbf1411e46f604ccdbb4f7e8a809cd2a5bd9a46affa  -
 ```
 
 * `make check-formal` with Lean 4.35.0 checked 2,717 project declarations,
@@ -52,7 +52,8 @@ git ls-tree -rz HEAD |
   client and tokenizer comparisons skipped in the base environment.
   `make check-rocjitsu` covered nine queue and target pairs, detected
   both missing scalar waits and passed 32 numerical or smoke tests.
-  One gfx1250-only case was skipped on gfx950. These are CPU observations.
+  One gfx1250-only case was skipped on gfx950. The gfx1030 emulator
+  reported a shader-array geometry mismatch. These are CPU observations.
 * Before this change, reinitializing a restore table could issue
   `0x10000` again. Cancelling the first handle then freed a new ready
   request. With shared epoch allocation, the stale cancellation left
@@ -78,6 +79,16 @@ git ls-tree -rz HEAD |
   ed98448f added a batched Muse Glimmer draft path. The host checks
   cover the new sync branch and the gfx1201 and gfx1151 entry frames.
   These are CPU and build checks. They do not exercise a live replacement.
+* Integration through 005c734c includes the Qwen4 reasoning defaults
+  and repository-wide Ruff workflow. During concurrent checks, a proxy
+  startup probe received invalid JSON after releasing its port. The test
+  now reads the port selected at bind time. A separate optional tokenizer
+  check exceeded its wall-clock budget under load. These timings depend
+  on the host and scheduling.
+* In three fault injections, removing or relaxing a dynamic LDS guard
+  led to a read from a protected descriptor. With a readable descriptor
+  first, the probe reported acceptance of 65,537 bytes on gfx1201 and
+  one byte on gfx1250. The original protected-page check still runs.
 
 ## Historical observations through 204eb98b
 
