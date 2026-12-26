@@ -2754,8 +2754,8 @@ kfd_fini:
             self.assertRegex(main, r"Q4_LOAD_K Q4_KID_COPY_F32, +Q4_KSLOT_COPY_F32, +q4_bk_copy_f32\b")
             return sites
 
-        # Linux also launches directly from the batched save path, and
-        # cb_copy_gpu_f32 takes its word count from three separate callers.
+        # Linux also launches directly from the batched save path. Each
+        # cb_copy_gpu_f32 caller supplies its own word count.
         self.assertEqual(main.count(slot), len(sites) + 3)  # two manual launches and load
         first, helper = [m.start() for m in re.finditer(r"add rdi,KSLOT_COPY_F32\b", main)]
         tail = "call kfd_enqueue"
@@ -2763,9 +2763,20 @@ kfd_fini:
         sites.append(main[start : main.index(tail, first) + len(tail)])
         start = main.rindex("mov [r9+0x00],rdi", 0, helper)
         body = main[start : main.index(tail, helper) + len(tail)]
-        self.assertEqual(main.count("call cb_copy_gpu_f32"), 3)
-        for count in re.findall(r"^ +(mov edx,.*)\n +call cb_copy_gpu_f32$", main, re.MULTILINE):
-            sites.append(f"mov edi,4096\nmov rsi,0x100000000\n{count}\n{body}")
+        calls = list(re.finditer(r"^ +(mov edx,.*)\n +call cb_copy_gpu_f32$", main, re.MULTILINE))
+        self.assertEqual(main.count("call cb_copy_gpu_f32"), len(calls))
+        # For the prefix save, reload and last hidden row, execute the
+        # address calculations immediately before the count. On a cache
+        # hit the scheduler already holds the home address in RDI.
+        for call, lines in zip(calls, (0, 2, 1, 4, 0, 0), strict=True):
+            setup = "mov edi,4096\nmov rsi,0x100000000"
+            if lines:
+                before = main[: call.start()]
+                setup = "\n".join(before.splitlines()[-lines:])
+                if lines == 1:
+                    [home] = re.findall(r"^ +mov rdi,.*$", before[before.rindex(".do_pf:") :], re.MULTILINE)
+                    setup = home + "\n" + setup
+            sites.append(f"{setup}\n{call[1]}\n{body}")
         return sites
 
     def test_checkpoint_callers(self):
@@ -2777,19 +2788,21 @@ kfd_fini:
         )
         for bm, draft in [(True, 3), (False, 3), (False, 4), (False, 5)]:
             main = (firmware if bm else linux / "main.asm").read_text()
-            constants = main if bm else (linux / "qwen4_consts.inc").read_text()
             prefix, globals_prefix = ("Q4_", "q4") if bm else ("", "g")
             macro = prefix + "ENQ"
             callee = "q4_dispatch_b" if bm else "kfd_enqueue"
-            defines = re.findall(
-                rf"^%define (?:{prefix}(?:ST_PLE_CONV|KSLOT_COPY_F32|KID_COPY_F32)|Q4_HC_DIM|Q4_N_EMBD|B_VERIFY|ST_SLOT_STRIDE) +.*$",
-                constants,
-                re.MULTILINE,
-            )
+            if bm:
+                defines = re.findall(
+                    r"^%define (?:Q4_(?:ST_PLE_CONV|KSLOT_COPY_F32|KID_COPY_F32|HC_DIM|N_EMBD)|B_VERIFY|ST_SLOT_STRIDE) +.*$",
+                    main,
+                    re.MULTILINE,
+                )
+            else:
+                defines = [(linux / "qwen4_consts.inc").read_text()]
             [enqueue] = re.findall(rf"^%macro {macro} .*?^%endmacro", main, re.MULTILINE | re.DOTALL)
             sites = self.copy_sites(main, bm)
             snippets = "\n".join(
-                f"global capture{i}\ncapture{i}:\nmov r9,rdi\nmov r10,rsi\nsub rsp,8\n{site}\nadd rsp,8\nret"
+                f"global capture{i}\ncapture{i}:\nmov r9,rdi\nmov r10,rsi\npush rbp\nlea rbp,[slot]\n{site}\npop rbp\nret"
                 for i, site in enumerate(sites)
             )
             src = self.folder / f"{callee}_{draft}.asm"
@@ -2804,6 +2817,10 @@ section .data
 {globals_prefix}_b4_bases: dq 0x100001000
 {globals_prefix}_ple_cur: dq 0x200002000
 g_code_vram: dq 0
+g_state: dq 0x200000000
+slot: times 0x30 db 0
+    dq 0x100000000
+    times 128 db 0
 section .text
 {snippets}
 {callee}:
@@ -2821,9 +2838,15 @@ section .text
                 counts = [8192, 8192, 73728, 32768]
                 barriers = [1, 1, 1, 1]
             else:
-                counts = [2048, 8192, 8192, 73728, 2048, 2048, (draft + 1) * 8192, 8192, 2**24, 8192, 8192]
-                barriers = [1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1]
+                counts = [2048, 8192, 8192, 73728, 2048, 2048, (draft + 1) * 8192, 8192] + [2**24] * 3 + [8192] * 3
+                barriers = [1, 1, 1, 1, 1, 0, 1, 0] + [1] * 6
             self.assertEqual(len(sites), len(counts))
+            home, stride = 0x100000000, 0x04000000
+            prefix_copies = {
+                9: (home + stride, home),
+                10: (home, home + stride),
+                11: (home + 2 * stride - 32768, 0x200000000 + 0x22450000),
+            }
             cases = []
             for i, (words, barrier) in enumerate(zip(counts, barriers, strict=True)):
                 capture = getattr(lib, f"capture{i}")
@@ -2833,7 +2856,7 @@ section .text
                 slot, grid, wg, bar, offset, lds = launch
                 self.assertEqual((slot, wg, bar, offset, lds), (27 if bm else 0x1B000, 256, barrier, 0x1B000, 0))
                 threads, groups = (grid * wg, grid) if bm else (grid, emit_groups(kernel, grid, wg))
-                dst, src_va = 4096, 2**32
+                dst, src_va = prefix_copies.get(i, (4096, 2**32))
                 if words == 73728:
                     dst, src_va = 0x100001000 + 0x03F00000, 0x200002000
                 arg_words = struct.unpack_from("<I", block, 16)[0]

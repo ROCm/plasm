@@ -1498,10 +1498,17 @@ recover discarded bits or check that the kernarg count matches the grid.
 [test_assembly.py](../tests/verification/test_assembly.py) checks the decoded
 [copy kernel](../arch/gfx1201/engines/qwen4/kernels/k_copy_f32.asm) and measures
 the direct packet or refusal with an unrounded input. It also assembles count
-and launch excerpts from the four firmware sites and the eleven Linux sites,
-including both barriers, the manual batched save and the three calls to
-`cb_copy_gpu_f32`. It exercises Linux draft lengths 3, 4 and 5. The captured
+and launch excerpts from four firmware sites and 14 sites in the Linux
+entry source, including both barrier values, the manual batched save
+and all six calls to `cb_copy_gpu_f32`. It exercises Linux draft lengths
+3, 4 and 5. The captured
 Linux grid goes through the packet writer. The sampled calls supply whole groups.
+
+For Linux prompt-prefix reuse the excerpts compute the copy addresses for
+saving and reloading a 64 MiB slot and saving the final 32 KiB hidden row.
+The tests compare the packed arguments with Lean using fixed home and
+state bases. They supply the cache hit and the slot. They do not check
+the scheduler's choice, the contents of the cache or a device transfer.
 
 For the first token's convolution checkpoint, the test also executes both
 argument-pointer writes using fixed allocation bases. Firmware maps kernel
