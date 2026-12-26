@@ -135,9 +135,12 @@ bits 64
 %define LDS_VT_F16      4096
 
 ; Quantize 4 floats -> packed i8x4 in dst (Q setup only). Uses s25=0xFF, s41=+127, s42=-127.
+; Guard NaN before v_min_num_f32 (min_num(127.0, NaN) == +127.0 on RDNA4).
 %macro QUANT4_I8_PACK 8
     R4_V_MUL_F32_E32     %7, R_VSRC(%2), %6
     R4_V_RNDNE_F32_E32   %7, R_VSRC(%7)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(%7), %7
+    R4_V_CNDMASK_B32_E32 %7, R_IMM(0), %7
     R4_V_MIN_NUM_F32_E32 %7, 41, %7
     R4_V_MAX_NUM_F32_E32 %7, 42, %7
     R4_V_CVT_I32_F32_E32 %1, R_VSRC(%7)
@@ -145,6 +148,8 @@ bits 64
 
     R4_V_MUL_F32_E32     %7, R_VSRC(%3), %6
     R4_V_RNDNE_F32_E32   %7, R_VSRC(%7)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(%7), %7
+    R4_V_CNDMASK_B32_E32 %7, R_IMM(0), %7
     R4_V_MIN_NUM_F32_E32 %7, 41, %7
     R4_V_MAX_NUM_F32_E32 %7, 42, %7
     R4_V_CVT_I32_F32_E32 %8, R_VSRC(%7)
@@ -154,6 +159,8 @@ bits 64
 
     R4_V_MUL_F32_E32     %7, R_VSRC(%4), %6
     R4_V_RNDNE_F32_E32   %7, R_VSRC(%7)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(%7), %7
+    R4_V_CNDMASK_B32_E32 %7, R_IMM(0), %7
     R4_V_MIN_NUM_F32_E32 %7, 41, %7
     R4_V_MAX_NUM_F32_E32 %7, 42, %7
     R4_V_CVT_I32_F32_E32 %8, R_VSRC(%7)
@@ -163,6 +170,8 @@ bits 64
 
     R4_V_MUL_F32_E32     %7, R_VSRC(%5), %6
     R4_V_RNDNE_F32_E32   %7, R_VSRC(%7)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(%7), %7
+    R4_V_CNDMASK_B32_E32 %7, R_IMM(0), %7
     R4_V_MIN_NUM_F32_E32 %7, 41, %7
     R4_V_MAX_NUM_F32_E32 %7, 42, %7
     R4_V_CVT_I32_F32_E32 %8, R_VSRC(%7)

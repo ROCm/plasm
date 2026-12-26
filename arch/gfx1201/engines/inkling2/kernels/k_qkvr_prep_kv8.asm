@@ -355,9 +355,12 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 8, R_IMM(0), 8
 
     ; q_u8 = clamp(rndne((x - b_q) * inv_s), 0, 255) -> v9
+    ; Guard NaN before v_min_num_f32 (min_num(255.0, NaN) == 255.0 on RDNA4).
     R4_V_SUB_F32_E32     9, R_VSRC(5), 6
     R4_V_MUL_F32_E32     9, R_VSRC(9), 8
     R4_V_RNDNE_F32_E32   9, R_VSRC(9)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(9), 9
+    R4_V_CNDMASK_B32_E32 9, R_IMM(0), 9
     R4_S_MOV_B32_LIT     37, F32_255
     R4_V_MIN_NUM_F32_E32 9, 37, 9
     R4_V_MAX_NUM_F32_E32 9, R_IMM(0), 9

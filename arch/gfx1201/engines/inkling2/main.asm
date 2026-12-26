@@ -593,6 +593,43 @@ read_exact:
     pop rbx
     ret
 
+; write_all_fd(edi = fd, rsi = buf, rdx = len) -> eax (0 ok, -1 error)
+write_all_fd:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12d,edi
+    mov r13,rsi
+    mov r14,rdx
+    xor ebx,ebx
+.lp:
+    cmp rbx,r14
+    jae .ok
+    mov edi,r12d
+    lea rsi,[r13+rbx]
+    mov rdx,r14
+    sub rdx,rbx
+    mov eax,SYS_write
+    syscall
+    cmp rax,-4                  ; -EINTR: retry
+    je .lp
+    test rax,rax
+    jle .err
+    add rbx,rax
+    jmp .lp
+.err:
+    mov eax,-1
+    jmp .out
+.ok:
+    xor eax,eax
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 fail_exit:
     push rdi
     lea rdi,[m_fail]
@@ -5546,6 +5583,7 @@ run_cli_request:
     push r13
     push r14
     push r15
+    sub rsp,8                   ; SysV 16-byte stack alignment before calls
 
     mov r12d,edi                ; n_prompt
     mov r13d,esi                ; max_new
@@ -5589,13 +5627,17 @@ run_cli_request:
     mov rsi,[g_kld_dump_path]
     test rsi,rsi
     jz .tf_pf_start
+.tf_open_lp:
     mov edi,AT_FDCWD
+    mov rsi,[g_kld_dump_path]
     mov edx,0x241               ; O_WRONLY | O_CREAT | O_TRUNC
     mov r10d,0x1A4              ; 0644
     mov eax,SYS_openat
     syscall
+    cmp rax,-4                  ; -EINTR: retry
+    je .tf_open_lp
     test rax,rax
-    js .tf_pf_start
+    js .tf_io_err
     mov [g_kld_dump_fd],eax
     sub rsp,16
     mov rax,[mslgt_magic]
@@ -5605,9 +5647,10 @@ run_cli_request:
     mov edi,[g_kld_dump_fd]
     mov rsi,rsp
     mov edx,16
-    mov eax,SYS_write
-    syscall
+    call write_all_fd
     add rsp,16
+    test eax,eax
+    jnz .tf_io_err
 
 .tf_pf_start:
     xor ebx,ebx                 ; pos = 0
@@ -5664,22 +5707,12 @@ run_cli_request:
     mov edi,[g_kld_dump_fd]
     test edi,edi
     js .tf_no_wr
-    mov r8,[g_act]
-    add r8,ACT_LM_LOGITS
-    mov r9,IK_VOCAB * 4
-.tf_wr_lp:
-    test r9,r9
-    jz .tf_no_wr
-    mov edi,[g_kld_dump_fd]
-    mov rsi,r8
-    mov rdx,r9
-    mov eax,SYS_write
-    syscall
-    test rax,rax
-    jle .tf_no_wr
-    add r8,rax
-    sub r9,rax
-    jmp .tf_wr_lp
+    mov rsi,[g_act]
+    add rsi,ACT_LM_LOGITS
+    mov rdx,IK_VOCAB * 4
+    call write_all_fd
+    test eax,eax
+    jnz .tf_io_err
 .tf_no_wr:
     mov rax,[g_arena]
     mov r14d,[rax + ARENA_OUT_IDS]
@@ -5717,6 +5750,18 @@ run_cli_request:
     syscall
     mov dword [g_kld_dump_fd],-1
     jmp .dec_done
+
+.tf_io_err:
+    mov edi,[g_kld_dump_fd]
+    test edi,edi
+    js .tf_io_fail
+    mov eax,SYS_close
+    syscall
+    mov dword [g_kld_dump_fd],-1
+.tf_io_fail:
+    call kfd_fini
+    mov rdi,0xE014
+    jmp fail_exit
 
 .cli_normal_pf:
     ; Chunked prefill (chunks up to IK_PF_CHUNK = 1024)
@@ -5962,6 +6007,7 @@ run_cli_request:
     call kfd_print_str
 
 .cli_ret:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -6026,9 +6072,11 @@ _start:
     inc ecx
     jmp .env_cmp
 .env_hit:
+    mov al,[rdi + rcx]
+    test al,al
+    jz .env_next
     cmp byte [rdi + rcx + 1],0
     jne .env_next
-    mov al,[rdi + rcx]
     cmp al,'1'
     jne .env_chk2
     mov dword [g_wmma_i8],1
@@ -6058,9 +6106,11 @@ _start:
     inc ecx
     jmp .env_kv8_cmp
 .env_kv8_hit:
+    mov al,[rdi + rcx]
+    test al,al
+    jz .env_next
     cmp byte [rdi + rcx + 1],0
     jne .env_next
-    mov al,[rdi + rcx]
     cmp al,'1'
     jne .env_kv8_chk0
     mov dword [g_kv8],1
@@ -6310,6 +6360,10 @@ _start:
     jae .e_args
     mov rdi,[r13 + rbx*8]
     call parse_u64_zstr
+    cmp rax,IK_MAX_SEQ
+    jbe .tf_u32_ok
+    mov eax,IK_MAX_SEQ
+.tf_u32_ok:
     mov [cli_tf_steps],eax
     inc rbx
     jmp .arg_lp
