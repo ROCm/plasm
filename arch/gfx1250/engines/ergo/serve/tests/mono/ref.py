@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """numpy reference of the phases P1..P14 of one monokernel layer (DESIGN.md sections 6 and 8, V0.md). CPU only.

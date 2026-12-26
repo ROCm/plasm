@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """dsp_attn_test.py: the drafter attention k_dsp_attn_bf16 + k_dsp_attn_merge_bf16 against a float64 numpy reference and against

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU check of the MXFP8 GEMM fused epilogues (dsv41_gemm_epi.h) against numpy references of

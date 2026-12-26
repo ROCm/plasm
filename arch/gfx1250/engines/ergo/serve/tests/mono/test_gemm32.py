@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P5 (o_proj) and P10 (shared down) alone on the CPU emulator: 4 GPUs with different weights, every inbox against numpy.

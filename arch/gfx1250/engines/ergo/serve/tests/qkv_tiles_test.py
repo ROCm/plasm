@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """k_cb_qkv_tiles_mNNN_sS_ergo (QKV GEMM + q/k norm + RoPE + paged KV write of a large step in one dispatch) against a numpy reference

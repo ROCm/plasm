@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P4 (merge) alone on the CPU emulator: OP, ML of random units -> ATT against numpy.

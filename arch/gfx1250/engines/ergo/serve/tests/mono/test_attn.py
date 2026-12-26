@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P3 attention and the KV cells of the belt, alone on the CPU emulator, against numpy (float64 with the exact values of the cache).

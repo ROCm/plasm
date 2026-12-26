@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """moe_fused_test.py: tests and times k_cb_moe_fused_m64_ergo (gen/gen_moe_fused.py) against the expert GEMM pair

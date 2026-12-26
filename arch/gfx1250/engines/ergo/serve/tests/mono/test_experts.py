@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P11 (expert up, reduce), P12 (down), P13 (fold, push) on the CPU emulator against ref.py and against the engine's expert kernel.

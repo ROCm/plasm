@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Test the kernels of --lm-dense, --dsp-lm-rows and --dsp-fast-norm on one GPU.

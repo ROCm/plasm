@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """test_ref.py: ref.py and the weight packing of spec.py against the references of the existing kernel tests (CPU, numpy

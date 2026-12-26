@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """k_cb_attn_swa_fused_pN_ergo (sliding-window attention of a small step in one dispatch) against a numpy reference and against

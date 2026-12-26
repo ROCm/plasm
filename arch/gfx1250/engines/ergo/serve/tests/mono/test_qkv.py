@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P1 (qkv) alone on the CPU emulator: QPP against numpy; free registers and LDS hold NaNs before it starts, rows >= M of x_bf16 are NaN.

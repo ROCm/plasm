@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Run the end of a drafter step on one GPU: final norm, LM head, then Markov bias + top-K for each of

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """k_cb_qkv_fused_rNN_ergo (QKV GEMM + q/k norm + RoPE + paged KV write in one dispatch, M <= 224) against a numpy reference

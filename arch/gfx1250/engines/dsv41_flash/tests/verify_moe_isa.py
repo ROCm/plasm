@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU-only static ISA, AMDHSA descriptor, dual-NASM, and Category-0 WMMA

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Engine side of the monokernel on the CPU (no GPU, no KFD, no weights): test_host.c links the real ergo_batch.o to a fake

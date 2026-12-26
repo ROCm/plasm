@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Global-layer attention of decode / verify tiles: k_cb_attn_gl_bf16_ergo + k_cb_attn_gl_merge_ergo against numpy and against

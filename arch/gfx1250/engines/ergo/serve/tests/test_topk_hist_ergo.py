@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Test k_cb_lmhead_topk_hist_ergo against numpy and k_cb_lmhead_sample_topk_ergo.

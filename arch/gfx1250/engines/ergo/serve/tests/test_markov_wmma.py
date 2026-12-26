@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Test k_dsp_markov_wmma against numpy (float64) and k_dsp_markov_bias.

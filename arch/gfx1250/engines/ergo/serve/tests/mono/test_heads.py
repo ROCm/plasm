@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P2 (heads) alone, or P1 + P2 (--phases 1-2), on the CPU emulator: QH, KVN and the KV pages against numpy, sliding and global.

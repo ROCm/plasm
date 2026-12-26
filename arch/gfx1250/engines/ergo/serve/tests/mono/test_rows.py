@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P6, P14 (tail.py), P7 (front.py), P8 (route.py), P9 (shmid.py) on the CPU emulator against ref.py.

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """spec.py: builds CPU-emulator (krun) specs for monokernel images, fills boxes from ref.py and reads them back.

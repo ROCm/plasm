@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """The frame of the generator (sync.py, belt.py, phase.py, build.py) on the CPU emulator, 4 GPUs.

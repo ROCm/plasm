@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """The real image on 4 emulated GPUs against ref.py: a cut or the whole layer, several launches in a row on the same slab and inboxes.
