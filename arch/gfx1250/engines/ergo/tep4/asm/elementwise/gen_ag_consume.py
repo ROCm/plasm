@@ -23,6 +23,8 @@ Key optimizations over Gluon:
 import sys
 from pathlib import Path
 
+LICENSE_HEADER = "; Copyright (C) 2026 Advanced Micro Devices, Inc.\n; SPDX-License-Identifier: MIT\n\n"
+
 MX = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 CH = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
 BLOCK = int(sys.argv[3]) if len(sys.argv) > 3 else 256
@@ -233,5 +235,5 @@ e("    R4_S_ENDPGM")
 e("    times 4096 dd 0xBF800000")
 
 OUT.mkdir(parents=True, exist_ok=True)
-(OUT / f"{NAME}.asm").write_text("\n".join(out) + "\n")
+(OUT / f"{NAME}.asm").write_text(LICENSE_HEADER + "\n".join(out) + "\n")
 print(f"{NAME}: MX={MX} CH={CH} BLOCK={BLOCK} NVEC={NVEC}")
