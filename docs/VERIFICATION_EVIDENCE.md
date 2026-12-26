@@ -1,59 +1,90 @@
-# Coverage revision evidence
+# Verification evidence
 
-**Partial implementation coverage, 2026-12-26 UTC.** These are developer
-observations for a specific source snapshot. A reviewer can check the inputs,
-rebuild the programs and compare the hashes below. This record does not
-authenticate the operator, device, measurements or results. It grants no
-permission to promote a candidate. The [verification guide](VERIFICATION.md)
-describes the contracts and [qualification guide](QUALIFICATION.md) lists
-the remaining device and recovery requirements.
+**Local developer checks, 2026-12-26 UTC.** The checks below cover
+Lean models, selected assembly paths, finite replay and fail-closed
+behavior. The [verification guide](VERIFICATION.md) lists the assumptions
+by target. The raw gfx1201 fixtures can change generations. The managed
+supervisors permit only golden selections. A separate host test build
+uses synthetic permits. No receipt, test result or developer observation
+authorizes deployment.
 
-## Source and build checks
+The following work is [deferred to follow-up PRs](VERIFICATION.md#scope-and-follow-up-prs).
 
-The source tree before refreshing this record was `6701323505d7f3ac99c76d73691cf8d2ebafc095`.
-The following command includes the mode, object type, object ID and path
-for every tracked file except this record itself. Use a clean checkout of
-the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
-makes this a historical record.
+* **D1** covers production live promotion and recovery (`HM_PROMOTE` and
+  `HM_RECOVER` outside synthetic tests) with a supervisor that can
+  authorize non-golden images.
+* **D2** covers end-to-end Qwen4 inference through the managed controller.
+* **D3** covers Gates 2–4, a protected evaluator and signing authority.
+* **D4** covers checkpoint capture and restoration, service resumption and
+  physical gfx1201 and gfx1250 bare-metal GPU qualification. See the
+  [qualification procedure](QUALIFICATION.md).
+
+## Source and local checks
+
+The Git tree before refreshing this record was
+`e1fc13637cb3da84e93d16eedcb5a453b7497e41` (commit `1123de80`).
+The command below hashes the mode, object type, object ID and path for
+every tracked file except this record. Use a clean checkout, SHA-1 Git
+objects and GNU grep. A change anywhere else makes the source observations
+historical.
 
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# 2943e62a838c3874f4fa41aeab690be5524b7b10763b0bcb5ee08691b138075d  -
+# dc9a7a16d62f4a8a7d09465cb360bd8315660871604d791de8570ceb4c9152aa  -
 ```
 
-The local checks for this revision use Lean 4.35.0, NASM 3.01, GNU ld
-2.42 and AMD LLVM 22. For the matrix the additional tools are GCC 14
-and LLVM 24. The [workflow](../.github/workflows/formal.yml) has
-separate dependencies. Its proposed DSV4.1 jobs use the LLVM 23.1.8
-assembler for H32. A local run cannot certify a hosted result.
+* `make check-formal` with Lean 4.35.0 checked 2,717 project declarations,
+  165 public signatures and 696 statement dependencies. The replay and
+  comparison driver ran 169 tests, the audit driver six, and the separate
+  radix comparison two. All passed. All 161 signatures and 693 dependency
+  pins from 204eb98b remain. Since a5a1c478 the only replaced dependency
+  pin is `HotSwap.compatible`, narrowed to zero LDS for gfx1250 direct
+  PM4. The repository controls its own reference files.
+* The integration of a5a1c478 with 4097b317 reproduced the three failures
+  in `test_baremetal`, `test_linux` and `test_receipt_ruleset`. The issuer
+  returned `0xBE870E17B04FFF4A` while the loader expected
+  `0x61714924C98AC0E2`. Both now use `0x5E8AC530678D798A`.
+  All three comparisons passed. Separate controls exercise zero and
+  altered managed pins, including a change confined to the high 32 bits.
+* `make test-cpu` ran with NASM 3.01, GNU ld 2.42 and ROCm 7.2 LLVM.
+  Both gfx1201 device models and the CPU suite passed with optional
+  client and tokenizer comparisons skipped in the base environment.
+  `make check-rocjitsu` covered nine queue and target pairs, detected
+  both missing scalar waits and passed 32 numerical or smoke tests.
+  One gfx1250-only case was skipped on gfx950. These are CPU observations.
+* Before this change, reinitializing a restore table could issue
+  `0x10000` again. Cancelling the first handle then freed a new ready
+  request. With shared epoch allocation, the stale cancellation left
+  each new request ready across three reinitializations. The regression
+  suite also checks 2,048 reservations by eight independent owners,
+  interleaving and refusal at exhaustion. This protection applies within
+  one continuously loaded offload object. Callers still own serialization,
+  completion, last use and teardown. See the [caller guide](../serving/README.md).
+* Integration with 7dfc8c93 brought new Ergo monokernel calls and DSV4.1
+  index kernels. The Ergo checks follow the loop and synchronization
+  branches. The [formal workflow](../.github/workflows/formal.yml) uses
+  Ubuntu LLVM 22 for proofs and most assembly, LLVM 23.1.8 to decode
+  gfx1250 in the assembly job, and ROCm 7.2 in the CPU job. That job uses
+  LLVM 23.1.8 to assemble H32 and the MQA scorer and to decode the scorer.
+  Top-k keeps the ROCm compiler and assembler together. The [ordinary
+  builds](../.github/workflows/build.yml) use TheRock ROCm 10.2.0.
+  Local rehearsals cannot certify a hosted result.
 
-The source snapshot passed `make check-formal` and `make test-cpu`
-with optional skips in the CPU suite. Lean checked 2,704 declarations,
-161 public signatures and 693 dependencies. The suite ran 166 comparison
-tests and six audits. The 13 new signatures and 25 new dependency
-pins preserve all pins from 2ebcc717. Relative to the original
-a5a1c478, `HotSwap.compatible` changed to reject nonzero LDS on the
-direct gfx1250 path. These are developer checks of a candidate-controlled
-reference. See [the guide](VERIFICATION.md) for the trusted inputs.
+## Historical observations through 204eb98b
 
-Three other clean exports passed the standard, strict gfx1250 and
-translation builds. The output inventories contain 3,347, 541
-and 2,958 files ending in `.bin` or `.EFI` respectively. The groups
-overlap. The earlier [matrix driver](../toolchain/verify/matrix.py)
-results at 2ebcc717 recorded 4,030 standard, 566 strict, 1,745
-translation and configuration, and 181 DSV4.1 outputs under different
-counting rules. These counts do not establish that all build options
-or callers were checked.
-
-## What changed since 2ebcc717
+The following experiments and earlier failures concern previous source
+snapshots. The seven firmware images and 13 Linux programs listed below
+were rebuilt locally with matching SHA-256 values. Matching bytes do not
+establish a fresh device run, authenticate an operator or resolve a prior
+failure. No physical GPU was used for this source refresh.
 
 * The M2 producer checks ring placement before numbering an engine
   fence. A CPU reconstruction reproduced reversed identifiers when
   only 33 words were free. The previous engine returned with eight
   fence words unread. The corrected producer waited for its own
   identifier. The comparison covers six paths with simulated progress.
-* The four Qwen4 EFI variants now separate GPU code from writable
+* The four Qwen4 EFI variants separate GPU code from writable
   data in the initial compute tree. Replay checks every leaf in
   groups. Standard prefill, draft, KV-only and four-token verification
   require ordered batches of 1,157, 45, 38 and 1,162 dispatches
@@ -81,10 +112,11 @@ or callers were checked.
   its supplied plan. It requires a trusted issuer for that plan.
   Production promotion and recovery remain disabled.
 * New serving symbols make pin and retain refusal visible at the
-  interface. Restore handles now carry a renewal epoch within one
-  initialized engine. The linked Muse and Ergo frame checks exercise
-  direct calls in selected configurations. Caller discipline, actual
-  last use and other configurations need independent verification.
+  interface. At 204eb98b, renewal epochs separated handles only
+  within one initialized engine. Reinitialization reset the counter.
+  The linked Muse and Ergo frame checks exercise direct calls in selected
+  configurations. Caller discipline, actual last use and other
+  configurations need independent verification.
 * Wave64 tests cover the completion counter rollover, ring room and
   Qwen4 decode mirror waits. Host poll bounds assume returning loads
   and calls. They cannot establish device progress or quiescence.
@@ -94,7 +126,6 @@ or callers were checked.
 * The frame checker rejects selected scalar writes into saved registers.
   The tests also exercise an early Wave64 completion, firmware transfers,
   the ring save and input, exit and artifact checks in the matrix driver.
-
 * The [DSV4.1 offload comparison](VERIFICATION.md#offload-regeneration)
   keeps trial output separate. In two clean compiler invocations,
   the first mismatch was at byte 45. The tracked descriptor and code
@@ -104,6 +135,10 @@ or callers were checked.
   remain open.
 
 ### Earlier failures
+
+An earlier two-CPU guest reached the separate SMP diagnostic but
+failed its 64-core AVX-512 test. A clean guest shutdown alone cannot
+show that the test passed.
 
 At 24c2fda7 the DSV4.1 HTTP cancellation test counted 284 tokens
 over five streams if the client closed too late. A three-millisecond
@@ -125,7 +160,7 @@ A separate single-CPU run failed the initial burst assertion. Only
 one request waited. A client write can finish before a server has
 processed all connections. The test now lets the HTTP front accept
 the 18 requests before running the first simulated engine iteration.
-The assertion still requires at least two queued requests. In my
+The assertion still requires at least two queued requests. In a separate set of
 single-CPU runs, the earlier binary overflowed three times in 810
 runs and the corrected test passed 810 of 810. Each run used one
 of three read budgets. Delaying the last request by 180 milliseconds
@@ -147,11 +182,11 @@ time checks still depend on the host.
 
 ## Firmware builds
 
-All seven images changed since 2ebcc717. The [EFI checks](../toolchain/verify/efi_stack.py)
+All seven images changed between 2ebcc717 and 204eb98b. The [EFI checks](../toolchain/verify/efi_stack.py)
 use separate assemblies and byte comparisons for the symbol maps.
 They cannot establish physical boot or GPU execution. The files in
 `baremetal/build/` from `make verify-baremetal` matched those from
-the standard export.
+the standard export at 204eb98b.
 
 ```text
 1e1964fd17500075d349239a3c2e54f07b538e7a057c621f8589f860c2a3ebc7  BOOTX64.EFI
@@ -202,12 +237,15 @@ a9e182878a42d08838f250a04002b551720bd80822f5e098dba05e9c2f373c9a  smoke950
 
 ## What ran
 
-Seven of the 13 programs changed from 2ebcc717. The six changed
+These Linux device observations are historical. No device tests ran for
+this source refresh.
+
+Seven of the 13 programs changed between 2ebcc717 and 204eb98b. The six changed
 programs for gfx1030 and gfx1201 ran on dedicated Linux allocations
-on 2026-12-26 UTC. I built them from tree
+on 2026-12-26 UTC. They came from tree
 `f78a51f7ce2c60d9a07bbe783c0ea852bc2bc294`. The preflight
-of the source snapshot above reproduced the same binaries. The
-seventh change is the untested gfx1250 multi-device program.
+at 204eb98b reproduced the same binaries. The
+seventh change was the untested gfx1250 multi-device program.
 The two-, three- and four-card gfx1201 observations on the previous
 binary are historical. No multi-device live replacement was tested.
 
@@ -240,7 +278,7 @@ contributed no observations.
 | gfx1250 | Both smoke programs built. No device execution. |
 
 These two rows identify the smoke receipts in the developer records.
-The current gfx950 result is distinct from the prior MI350 OAM smoke
+The recorded gfx950 result is distinct from the prior MI350 OAM smoke
 receipt, which used an older binary. Both reported device ID 30112.
 A marketing name or device ID alone does not identify a board.
 
@@ -291,8 +329,8 @@ the GPU fetched, qualify cache invalidation, or prove inference parity.
 
 A separate AMD Instinct MI355 OAM experiment (device ID 30112) used
 the gfx950 assembly `ktest` runner with the new deadlines. The device
-reported the marketing name AMD Instinct MI350X. I reran the four
-launches after the program changed. The input used 4,133 values including
+reported the marketing name AMD Instinct MI350X. The four launches were
+repeated after the program changed. The input used 4,133 values including
 ties and a short final group for top-k, a top-16 merge, a 2,048-element
 alternating-sign row for RMS normalization and quantization, and a cyclic
 selector starting at token 13. The CPU comparison checked indices, values,
