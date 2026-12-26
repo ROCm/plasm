@@ -17,7 +17,7 @@ from .boxes import BOX
 from .phase import Phase
 
 L.CNT.setdefault("XINREL", 0x0E8)
-KV0 = 6                                                    # first of the two K / V waves
+KV0 = 6  # first of the two K / V waves
 QPP, XIN = BOX["QPP"], L.XIN.at
 
 
@@ -64,7 +64,9 @@ class Qkv(Phase):
     gives, cells, lds = ("QPP",), ("QKV",), ("XIN",)
 
     def run(self, a, sy, rf):
-        early = [q for q in self.build.phases if hasattr(q, "under_p1")]       # P2 and P4 prepare their addresses under the waits of P1
+        early = [
+            q for q in self.build.phases if hasattr(q, "under_p1")
+        ]  # P2 and P4 prepare their addresses under the waits of P1
         xp, qp = rf.s(2, name="x_bf16"), rf.s(2, name="QPP piece")
         x = rf.v(64, 2, "x: 8 K blocks")
         vx = rf.v(name="lane address")
@@ -105,7 +107,7 @@ class Qkv(Phase):
 
         w = [rf.v(64, 2, f"weights {g}: 16 outputs x 8 K blocks") for g in range(2)]
         y = rf.v(8, 2, "16 outputs")
-        va = vx                                                              # its loads are done
+        va = vx  # its loads are done
 
         def load_x(v, half):
             for b in range(8):
@@ -118,7 +120,7 @@ class Qkv(Phase):
         row_addr(a, va, cell)
         for b in range(8):
             load_block(a, w[0].sub(8 * b, 8), va, b, "w")
-        sy.release(cell)                                                     # early: the K / V cell of this loader takes the same slot
+        sy.release(cell)  # early: the K / V cell of this loader takes the same slot
         sy.await_all("XINCNT", self.site(1))
         ST.sub(a, self.cfg, "p1", 20)
         load_x(x, 0)
@@ -166,7 +168,7 @@ class Qkv(Phase):
         for b in range(8):
             load_block(a, x.sub(8 * b, 8), va, b, "w")
         a.wait0("ds")
-        for c in (c1, c0):                                                   # the only reader, but the cell counts two
+        for c in (c1, c0):  # the only reader, but the cell counts two
             sy._one(lambda: a.ds_op("sub_u32", R.VS[1], R.VS[0], 4), 2, c.st)
         for b in range(8):
             a.wmma(z, x.sub(8 * b, 8), w[0].sub(8 * b, 8))
@@ -174,7 +176,7 @@ class Qkv(Phase):
         a.wait0("ds")
         a.br("", end)
         a.label(skip)
-        if self.cfg.flag == "barrier":                                       # every C wave meets the loaders at every line
+        if self.cfg.flag == "barrier":  # every C wave meets the loaders at every line
             a.wait0("ds")
             sy.barrier()
         a.label(end)

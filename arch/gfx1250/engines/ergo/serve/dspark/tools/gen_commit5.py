@@ -5,8 +5,10 @@
 Emit only build artifacts. Each workgroup uses its layer's original kernarg
 record. At M<=64 the largest dispatch has 5*4*8*16 = 2560 workgroups.
 """
-from pathlib import Path
+
 import sys
+from pathlib import Path
+
 
 def batch(path, out, stride):
     text = Path(path).read_text()
@@ -27,15 +29,20 @@ def batch(path, out, stride):
     R4_S_ADD_CO_CI_U32   1, 1, R_IMM(0)
 """
     start = text.index(entry)
-    text = text[:start] + body + text[text.index("\n", start)+1:]
+    text = text[:start] + body + text[text.index("\n", start) + 1 :]
     if stride == 80:
         # Mode 0 only, two K and two V heads per token.
         start = text.index("    ; Exact 13-bit binary long division")
         stop = text.index("    R4_S_CMP_LT_U32      24, 18", start)
-        text = text[:start] + """    R4_S_LSHR_B32        24, 2, R_IMM(2)
+        text = (
+            text[:start]
+            + """    R4_S_LSHR_B32        24, 2, R_IMM(2)
     R4_S_AND_B32         25, 2, R_IMM(3)
-""" + text[stop:]
+"""
+            + text[stop:]
+        )
     Path(out).write_text(text)
+
 
 if __name__ == "__main__":
     batch(sys.argv[1], sys.argv[2], int(sys.argv[3]))

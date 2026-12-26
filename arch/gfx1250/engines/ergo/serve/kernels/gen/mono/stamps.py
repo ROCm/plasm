@@ -6,6 +6,7 @@ A record of 128 B a wave lies in the free end of the slab: WS + BASE + ((seq & 3
   0 'MST1'  1 (seq & 31) << 20 | CU << 4 | wave 0..15  2,3 REALTIME at begin  4 cycles at begin  5,6 REALTIME at end  7 cycles at end
   8 + n     cycles behind phase n
 Every stamp is one posted store from lane 0; T[2], T[3] and the scratch of the macros are used."""
+
 from . import regs as R
 from .asm import S
 

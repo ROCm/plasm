@@ -10,6 +10,7 @@ impl 'today' = the image cb_disp_dense picks (its _push build); 'sel' = k_cb_dn2
   hot    same code, weights rotated over 12 copies (400 MB)
   cold   chain of 48 launches, each its own copy of the image (more code than the instruction cache holds), 12 copies of the weights,
          barrier between them"""
+
 import argparse
 import re
 import subprocess
@@ -20,7 +21,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from dense_gemm_bench import bf16_decode, bf16_encode, sel_tables  # noqa: E402
+from dense_gemm_bench import bf16_decode, bf16_encode, sel_tables
 
 N, K, NW, NC = 8192, 2048, 12, 48
 
@@ -32,11 +33,17 @@ def today(M, build):
     geo, sel, names = sel_tables()
     i = next(k for mm, k in sel["WO"] if M <= mm)
     bm, nt, sk, lds, block = geo[i]
-    own = names[sel["WO"][3][1]]                                # cb_disp_dense, owner push: the image for 65 .. 256 rows
+    own = names[sel["WO"][3][1]]  # cb_disp_dense, owner push: the image for 65 .. 256 rows
     if MODE == "own":
         bm, nt, sk, lds, block = geo[sel["WO"][3][1]]
-        return dict(img=build / f"{own}_opush.bin", block=block, grid=-(-M // bm) * nt * sk, lds=lds)
-    return dict(img=build / f"{names[i]}_push.bin", plain=build / f"{names[i]}.bin", block=block, grid=-(-M // bm) * nt * sk, lds=lds)
+        return {"img": build / f"{own}_opush.bin", "block": block, "grid": -(-M // bm) * nt * sk, "lds": lds}
+    return {
+        "img": build / f"{names[i]}_push.bin",
+        "plain": build / f"{names[i]}.bin",
+        "block": block,
+        "grid": -(-M // bm) * nt * sk,
+        "lds": lds,
+    }
 
 
 def image(impl, M, a):
@@ -49,8 +56,17 @@ def image(impl, M, a):
         if -(-M // 16) != int(re.match(r"t(\d)", impl)[1]):
             return None
     head = np.fromfile(p, np.uint32, 1)
-    src = (a.build.parent / "kernels" / p.with_suffix(".asm").name if impl == "sel" else p.with_suffix(".asm")).read_text()[:600]
-    return dict(img=p, plain=p, block=32 * int(re.search(r"of (\d+) waves", src)[1]), grid=256, lds=int(head[0]), kind="dn2k")
+    src = (
+        a.build.parent / "kernels" / p.with_suffix(".asm").name if impl == "sel" else p.with_suffix(".asm")
+    ).read_text()[:600]
+    return {
+        "img": p,
+        "plain": p,
+        "block": 32 * int(re.search(r"of (\d+) waves", src)[1]),
+        "grid": 256,
+        "lds": int(head[0]),
+        "kind": "dn2k",
+    }
 
 
 def patched(src, dst):
@@ -65,8 +81,16 @@ def patched(src, dst):
 
 
 def spec(d, M, w, plain, img=None):
-    L = [f"kernel {img or d['plain' if plain else 'img']}", f"block {d['block']}", f"grid {d['grid']}", f"lds {d['lds']}", "kargs 96",
-         "arg 0 ptr Y" if plain else f"arg 0 u64 {int(MODE == 'own' and 'dn2k' in str(d.get('kind')))}", "arg 8 ptr X", f"arg 16 ptr W{w}"]
+    L = [
+        f"kernel {img or d['plain' if plain else 'img']}",
+        f"block {d['block']}",
+        f"grid {d['grid']}",
+        f"lds {d['lds']}",
+        "kargs 96",
+        "arg 0 ptr Y" if plain else f"arg 0 u64 {int(MODE == 'own' and 'dn2k' in str(d.get('kind')))}",
+        "arg 8 ptr X",
+        f"arg 16 ptr W{w}",
+    ]
     L += [f"arg {24 + 8 * g} ptr {'Y' if plain else f'IB{g}'}" for g in range(4)]
     return L + ["arg 56 ptr part", "arg 64 ptr cnt", f"arg 72 i32 {M}", f"arg 76 i32 {M}", "arg 80 null", "arg 88 null"]
 
@@ -74,9 +98,9 @@ def spec(d, M, w, plain, img=None):
 def gather(work, impl, M, outs):
     """the outputs as [rows, 8192]"""
     g = [np.fromfile(work / f"{impl}_{M}_{o}.bin", np.uint16) for o in outs]
-    if MODE == "own":                                           # four inboxes of quarters
-        assert all((q[128 * N // 4:] == 0x8000).all() for q in g), "owner push outside its rows"
-        return [np.concatenate([q[:128 * N // 4].reshape(-1, N // 4) for q in g], 1)]
+    if MODE == "own":  # four inboxes of quarters
+        assert all((q[128 * N // 4 :] == 0x8000).all() for q in g), "owner push outside its rows"
+        return [np.concatenate([q[: 128 * N // 4].reshape(-1, N // 4) for q in g], 1)]
     return [q.reshape(-1, N) for q in g]
 
 
@@ -107,19 +131,29 @@ def main():
     w = bf16_encode((rng.standard_normal((N, K)) / 45).astype(np.float32))
     x.tofile(a.work / "x.bin")
     w.tofile(a.work / "w.bin")
-    size = 128 * N * 2                                          # twice the rows: nothing may land behind row M
-    L = ["gpu 0", f"buf X {x.nbytes} file {a.work}/x.bin", f"buf Y {size} u16 0x8000", "buf part 268435456 zero", "buf cnt 65536 zero"]
+    size = 128 * N * 2  # twice the rows: nothing may land behind row M
+    L = [
+        "gpu 0",
+        f"buf X {x.nbytes} file {a.work}/x.bin",
+        f"buf Y {size} u16 0x8000",
+        "buf part 268435456 zero",
+        "buf cnt 65536 zero",
+    ]
     L += [f"buf W{i} {w.nbytes} file {a.work}/w.bin" for i in range(4 if a.no_time else NW)]
     L += [f"buf IB{g} {size} u16 0x8000" for g in range(4)]
     np.full(size // 2, 0x8000, np.uint16).tofile(a.work / "empty.bin")
     outs = ["Y"] if a.plain else [f"IB{g}" for g in range(4)]
     head, todo, line, tm = L, [], {}, {}
     plan = [(M, impl, d) for M in rows for impl in a.impl.split(",") if (d := image(impl, M, a))]
-    for part in [plan[i:i + 4] for i in range(0, len(plan), 4)]:    # krun takes 256 images
+    for part in [plan[i : i + 4] for i in range(0, len(plan), 4)]:  # krun takes 256 images
         L, line = list(head), {}
         for M, impl, d in part:
             todo.append((M, impl))
-            L += [f"load {o} {a.work}/empty.bin" for o in outs] + spec(d, M, 0, a.plain, patched(d["plain" if a.plain else "img"], a.work / f"{impl}_{M}.bin")) + ["run"]
+            L += (
+                [f"load {o} {a.work}/empty.bin" for o in outs]
+                + spec(d, M, 0, a.plain, patched(d["plain" if a.plain else "img"], a.work / f"{impl}_{M}.bin"))
+                + ["run"]
+            )
             L += [f"dump {o} {a.work}/{impl}_{M}_{o}.bin" for o in outs]
             if not a.no_time:
                 L += [f"rotate 16 {' '.join(f'W{i}' for i in range(NW))}", "time 2 10" if a.few else "time 24 480"]
@@ -131,7 +165,7 @@ def main():
                     L += [*spec(d, M, c % NW, a.plain, p), "stage"]
                 L.append("timestaged 1 2" if a.few else "timestaged 3 20")
                 line[(M, impl, "cold")] = len(L)
-                if "prof" in impl:                              # stamps of the last launch of the chain
+                if "prof" in impl:  # stamps of the last launch of the chain
                     L.append(f"dump part {a.work}/{impl}_{M}_prof.bin 0 {256 * 1024}")
         (a.work / "spec.txt").write_text("\n".join(L) + "\n")
         r = subprocess.run([a.krun, str(a.work / "spec.txt")], capture_output=True, text=True, check=False)
@@ -161,10 +195,22 @@ def main():
         print(s, flush=True)
         if "prof" in impl and not a.no_time:
             nw, T = d_waves(image(impl, M, a)), int(impl[1])
-            p = np.fromfile(a.work / f"{impl}_{M}_prof.bin", np.uint32).reshape(256, 16, 16)[:, :nw, :T + 7].astype(np.int64)
+            p = (
+                np.fromfile(a.work / f"{impl}_{M}_prof.bin", np.uint32)
+                .reshape(256, 16, 16)[:, :nw, : T + 7]
+                .astype(np.int64)
+            )
             p = (p - p[:, :, 0].min()) / 100
-            print("      us, min / median / max: " + "  ".join(f"{n} {q.min():.2f} {np.median(q):.2f} {q.max():.2f}" for n, q in zip(
-                ["entry", "args", *[f"cell{i}" for i in range(T + 2)], "sums", "barrier", "end"], np.moveaxis(p, 2, 0))))
+            print(
+                "      us, min / median / max: "
+                + "  ".join(
+                    f"{n} {q.min():.2f} {np.median(q):.2f} {q.max():.2f}"
+                    for n, q in zip(
+                        ["entry", "args", *[f"cell{i}" for i in range(T + 2)], "sums", "barrier", "end"],
+                        np.moveaxis(p, 2, 0),
+                    )
+                )
+            )
     sys.exit(bool(bad))
 
 

@@ -14,6 +14,7 @@ stores rows 8 u .. 8 u + 7.
 Kernarg: the 96 bytes of cb_disp_dense. Y = 0: the output goes to Inbox0..3, rows of 16 KiB (k_cb_dense_push.inc); Y = 1: quarter r of the
 columns to Inbox r only, rows of 4 KiB (k_cb_dense_opush.inc), both as x + 0.0 (0x8000 = "not arrived"); any other Y: to Y, which
 must be an address of at least 4 GiB, because the kernel looks at its high half only (the engine allocates VRAM from 1 TiB)."""
+
 import argparse
 import os
 import sys
@@ -21,8 +22,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../serve/kernels/gen"))
-from mono.asm import Asm, S, V                                  # noqa: E402
-from mono.build import fix_hazards                              # noqa: E402
+from mono.asm import Asm, S, V
+from mono.build import fix_hazards
 
 N, K, NWG = 8192, 2048, 256
 KARG = S(0, 2)
@@ -30,17 +31,17 @@ YP, XP, WP, INB, MR = S(8, 2), S(10, 2), S(12, 2), S(16, 8), S(24)
 W, C, T0, T1, KOFF, CELL0 = S(25), S(26), S(27), S(28), S(29), S(30)
 XA, WA, P = S(32, 2), S(34, 2), S(36, 2)
 D0, D1X, D1W = S(40, 4), S(44, 8), S(52, 8)
-D1L = S(60, 8)                                                  # last X cell: M - 16 (T - 1) rows
+D1L = S(60, 8)  # last X cell: M - 16 (T - 1) rows
 VL, VA, VS0 = V(0), V(1), V(2, 2)
-VB = 4                                                          # first free VGPR
+VB = 4  # first free VGPR
 
 
 class Gen:
     def __init__(self, tiles, waves, cells=None, prof=False):
         self.T, self.NW, self.prof, self.ns = tiles, waves, prof, 0
-        self.kb = K * 2 // waves                                # bytes of a row of a cell
-        self.nb = self.kb // 64                                 # K blocks of 32
-        self.row = self.kb + self.kb // 256 * 16                # 16 B of padding after every 256
+        self.kb = K * 2 // waves  # bytes of a row of a cell
+        self.nb = self.kb // 64  # K blocks of 32
+        self.row = self.kb + self.kb // 256 * 16  # 16 B of padding after every 256
         self.cell = 16 * self.row
         want = tiles + 2
         self.cells = cells or max(2, min(want, 327680 // (waves * self.cell)) if tiles > 1 else 2)
@@ -117,7 +118,7 @@ class Gen:
         a.t("    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
         a.t("    G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1")
         self.stamp(a)
-        a.s_load(S(8, 4), KARG, 0x00)                           # Y, X
+        a.s_load(S(8, 4), KARG, 0x00)  # Y, X
         a.s_load(WP, KARG, 0x10)
         a.s_load(INB, KARG, 0x18)
         a.s_load(MR, KARG, 0x48)
@@ -139,15 +140,15 @@ class Gen:
         a.wait0("km")
         self.stamp(a)
         a.i(f"s_sub_co_u32 {T0}, {MR}, {16 * (T - 1)}")
-        a.i(f"s_max_i32 {T0}, {T0}, 1")                         # (any M from 1 up gives the same values)
+        a.i(f"s_max_i32 {T0}, {T0}, 1")  # (any M from 1 up gives the same values)
         self.shape(a, D1L, T0)
         self.addr(a, XA, XP, KOFF)
         self.addr(a, WA, WP, T1)
 
         # static schedule: loads in the order x0 .. , w0, w1; a cell is free when its rows are in registers
         order = [("x", t) for t in range(T)] + [("w", 1)]
-        order.insert(min(self.cells - 1, T), ("w", 0))          # W is on its way from the start
-        free, where, issued, landed = list(range(self.cells)), {}, [], 0
+        order.insert(min(self.cells - 1, T), ("w", 0))  # W is on its way from the start
+        free, where, issued = list(range(self.cells)), {}, []
         todo = list(order)
 
         def issue():
@@ -156,6 +157,7 @@ class Gen:
                 where[q] = free.pop(0)
                 self.tdm(a, q, where[q])
                 issued.append(q)
+
         issue()
         done_w = 0
         for n in range(len(order)):
@@ -173,7 +175,7 @@ class Gen:
                 free.append(where[q])
                 issue()
             # products as soon as their operands are here
-            have = set(issued[:n + 1])
+            have = set(issued[: n + 1])
             ready = [g for g in range(done_w, 2) if ("w", g) in have and all(("x", t) in have for t in range(T))]
             for g in ready:
                 for t in range(T):
@@ -205,17 +207,17 @@ class Gen:
         a.i(f"s_sub_co_i32 {T1}, {MR}, {T0}")
         a.i(f"s_max_i32 {T1}, {T1}, 0")
         a.i(f"s_min_i32 {T1}, {T1}, 8")
-        a.i(f"s_lshl_b32 {T1}, {T1}, 2")                        # lanes in use
+        a.i(f"s_lshl_b32 {T1}, {T1}, 2")  # lanes in use
         a.i(f"s_lshl_b32 {CELL0}, {W}, 10")
         a.i(f"v_lshlrev_b32_e32 {VA}, 5, {VL}")
         a.i(f"v_add_nc_u32_e32 {VA}, {CELL0}, {VA}")
         a.i(f"v_lshrrev_b32_e32 {VS0[0]}, 2, {VL}")
         a.i(f"v_add_nc_u32_e32 {VS0[0]}, {T0}, {VS0[0]}")
-        a.i(f"v_lshlrev_b32_e32 {VS0[0]}, 14, {VS0[0]}")        # row * 16 KiB
+        a.i(f"v_lshlrev_b32_e32 {VS0[0]}, 14, {VS0[0]}")  # row * 16 KiB
         a.i(f"v_and_b32_e32 {VS0[1]}, 3, {VL}")
         a.i(f"v_lshl_add_u32 {VS0[0]}, {VS0[1]}, 4, {VS0[0]}")
         a.i(f"s_lshl_b32 {C}, {C}, 6")
-        a.i(f"v_add_nc_u32_e32 {VS0[0]}, {C}, {VS0[0]}")        # + column * 2
+        a.i(f"v_add_nc_u32_e32 {VS0[0]}, {C}, {VS0[0]}")  # + column * 2
         a.i("s_barrier_wait -1")
         self.stamp(a)
         a.i(f"s_cmp_eq_u32 {T1}, 0")
@@ -223,7 +225,7 @@ class Gen:
         s = [V(VB + 8 * p, 8) for p in range(NW)]
         ad = V(VB + 8 * NW + 4, 8)
         own = self.cells * self.cell
-        per = 65535 // own                                      # partials within reach of one address register
+        per = 65535 // own  # partials within reach of one address register
         for p in range(NW):
             if p and p % per == 0:
                 a.i(f"v_add_nc_u32_e32 {ad[p // per]}, 0x{p * own:x}, {VA}")
@@ -231,7 +233,7 @@ class Gen:
             for i in range(2):
                 a.ds_load(s[p].sub(4 * i, 4), ad[p // per] if p >= per else VA, p % per * own + 16 * i, ("p", p))
         step = 1
-        while step < NW:                                        # fixed order: ((0 + 1) + (2 + 3)) + ..
+        while step < NW:  # fixed order: ((0 + 1) + (2 + 3)) + ..
             for p in range(0, NW, 2 * step):
                 a.dneed(("p", p + 2 * step - 1))
                 for i in range(0, 8, 2):
@@ -250,13 +252,13 @@ class Gen:
         a.br("", end)
         a.label(push)
         for i in range(4):
-            a.i(f"v_pk_add_bf16 {o[i]}, {o[i]}, 0")             # -0.0 -> +0.0
+            a.i(f"v_pk_add_bf16 {o[i]}, {o[i]}, 0")  # -0.0 -> +0.0
         every = a.newlabel("all")
         a.i(f"s_cmp_eq_u32 {YP[0]}, 0")
         a.br("scc1", every)
-        a.i(f"v_lshrrev_b32_e32 {VS0[1]}, 2, {VS0[0]}")         # row * 4 KiB + column byte in the quarter
+        a.i(f"v_lshrrev_b32_e32 {VS0[1]}, 2, {VS0[0]}")  # row * 4 KiB + column byte in the quarter
         a.i(f"v_bfi_b32 {VS0[0]}, 0xfff, {VS0[0]}, {VS0[1]}")
-        a.i(f"s_lshr_b32 {T0}, {C}, 12")                        # C = column byte: quarter
+        a.i(f"s_lshr_b32 {T0}, {C}, 12")  # C = column byte: quarter
         a.i(f"s_lshl_b32 m0, {T0}, 1")
         a.i(f"s_movrels_b64 {P}, {INB.sub(0, 2)}")
         a.store(VS0[0], o, P, 0, "SYS")
@@ -270,7 +272,7 @@ class Gen:
         return a
 
     def exec_rows(self, a):
-        a.i(f"s_not_b32 {T0}, {T1}")                            # T1 = -1 << lanes; lanes = 32: a shift by 0
+        a.i(f"s_not_b32 {T0}, {T1}")  # T1 = -1 << lanes; lanes = 32: a shift by 0
         a.i(f"s_cmp_eq_u32 {T1}, -1")
         a.i(f"s_cselect_b32 {T0}, -1, {T0}")
         a.exec_(T0)
@@ -280,15 +282,27 @@ class Gen:
         size = sum(ln.count("0x") for ln in (z.split(";")[0] for z in code) if "dd " in ln) * 4
         pref = min(255, (size * 21 // 20 + 127) // 128)
         rsrc1 = 0xC00F0000 | ((self.vmax + 15) // 16 - 1)
-        head = ["; Copyright (C) 2026 Advanced Micro Devices, Inc.", "; SPDX-License-Identifier: MIT",
-                f"; {name}: BF16 GEMM [M, 2048] x [8192, 2048]^T -> BF16, M <= {16 * self.T}, 256 workgroups of {self.NW} waves, LDS {self.lds}",
-                f"; generated by gen/gen_dn2k.py --tiles {self.T} --waves {self.NW} --cells {self.cells}; regenerate, do not edit.", "bits 64",
-                '%include "gfx1250_ext.inc"',
-                f"    G1250_KERNEL_DESC_FULL {self.lds}, 0, 96, 0x{rsrc1:08X}, 0x00000384, 0x{pref << 4:x}, 0x0408, 0"]
-        return "\n".join(head + code + ["dn_end_of_code:", "    times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm", ""])
+        head = [
+            "; Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "; SPDX-License-Identifier: MIT",
+            f"; {name}: BF16 GEMM [M, 2048] x [8192, 2048]^T -> BF16, M <= {16 * self.T}, 256 workgroups of {self.NW} waves, LDS {self.lds}",
+            f"; generated by gen/gen_dn2k.py --tiles {self.T} --waves {self.NW} --cells {self.cells}; regenerate, do not edit.",
+            "bits 64",
+            '%include "gfx1250_ext.inc"',
+            f"    G1250_KERNEL_DESC_FULL {self.lds}, 0, 96, 0x{rsrc1:08X}, 0x00000384, 0x{pref << 4:x}, 0x0408, 0",
+        ]
+        return "\n".join(
+            head
+            + code
+            + [
+                "dn_end_of_code:",
+                "    times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm",
+                "",
+            ]
+        )
 
 
-ENGINE = ((1, 8, 2), (2, 8, 2), (3, 16, 2), (4, 16, 2))         # tiles, waves, cells (measured: serve/tests/dn2k_bench.py)
+ENGINE = ((1, 8, 2), (2, 8, 2), (3, 16, 2), (4, 16, 2))  # tiles, waves, cells (measured: serve/tests/dn2k_bench.py)
 
 
 def write(g, out, binary=None):
@@ -297,13 +311,18 @@ def write(g, out, binary=None):
         f.write(g.text(name))
     b = binary or os.path.splitext(out)[0] + ".bin"
     n = fix_hazards(out, b)
-    print(f"{name}: {os.path.getsize(b) - 256 - 16384} B, {g.vmax} VGPRs, {g.cells} cells, LDS {g.lds}, block {32 * g.NW}, {n} waits")
+    print(
+        f"{name}: {os.path.getsize(b) - 256 - 16384} B, {g.vmax} VGPRs, {g.cells} cells, LDS {g.lds}, block {32 * g.NW}, {n} waits"
+    )
 
 
 def engine(serve):
-    t = ["; Copyright (C) 2026 Advanced Micro Devices, Inc.", "; SPDX-License-Identifier: MIT",
-         "; ergo_dn2k.inc - generated by gen/gen_dn2k.py --all: the images k_cb_dn2k_mNN_ergo for cb_disp_dense, records as in cb_dg_geom",
-         "cb_dn2k_geom:                           ; rows, workgroups a launch, 1, LDS bytes, threads a workgroup"]
+    t = [
+        "; Copyright (C) 2026 Advanced Micro Devices, Inc.",
+        "; SPDX-License-Identifier: MIT",
+        "; ergo_dn2k.inc - generated by gen/gen_dn2k.py --all: the images k_cb_dn2k_mNN_ergo for cb_disp_dense, records as in cb_dg_geom",
+        "cb_dn2k_geom:                           ; rows, workgroups a launch, 1, LDS bytes, threads a workgroup",
+    ]
     for z in ENGINE:
         g = Gen(*z)
         with tempfile.TemporaryDirectory() as d:

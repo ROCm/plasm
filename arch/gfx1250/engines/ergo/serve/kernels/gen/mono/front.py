@@ -9,6 +9,7 @@ up matrix, both for the hidden columns of slice h. Weights go to registers befor
   XE       x of the slice, MXFP8, 528 B a row, for P11. Complete when XINCNT is
 
 x comes from XF and XF8. A build that starts with P7 (the cut 7-14) has no P6: there x is x_bf16, and CU r < M makes row r of XF8 first."""
+
 from . import lds as L
 from . import regs as R
 from . import stamps as ST
@@ -25,7 +26,7 @@ T = R.T
 class Front(Phase):
     num, name = 7, "front"
     waves = "C"
-    needs, gives = ("XF",), ("XF8", "LOGP", "SPP")                 # XF8: written here only when phases 1-6 are not in the image
+    needs, gives = ("XF",), ("XF8", "LOGP", "SPP")  # XF8: written here only when phases 1-6 are not in the image
     cells, lds = ("RT", "SU"), ("BANK0", "XIN", "XE")
     prefetch_under, key = 6, "P7 router weights"
 
@@ -58,7 +59,7 @@ class Front(Phase):
         px, pl, va, vr = rf.s(2, name="x"), rf.s(2, name="LOGP"), rf.v(name="LDS address"), rf.v(name="router lanes")
         logp, blk = BOX["LOGP"], T[0]
         ol = logp.addr(a, pl, h=R.H, n=R.N)
-        assert logp.stride["row"] == 16384                         # vr = 16384 (l & 15) + 32 (l >> 4)
+        assert logp.stride["row"] == 16384  # vr = 16384 (l & 15) + 32 (l >> 4)
         a.i(f"v_and_b32_e32 {va}, 15, {R.VLANE}")
         a.i(f"v_lshrrev_b32_e32 {R.VS[0]}, 4, {R.VLANE}")
         a.i(f"v_lshlrev_b32_e32 {R.VS[1]}, 5, {R.VS[0]}")
@@ -101,6 +102,7 @@ class Front(Phase):
             for i in range(2):
                 a.store(vr, acc.sub(4 * i, 4), pl, ol + 16 * i, "DEV")
             a.exec_(-1)
+
         a.wait0("ds")
         sy.red(0, R.W, 8, acc, buf, last, self.site(2))
         ST.sub(a, self.cfg, "p7", 22)
@@ -130,13 +132,13 @@ class Front(Phase):
             self.xb = rf.s(2, name="x_bf16")
             sy.karg(self.xb, "x_bf16")
             a.wait0("km")
-            for q in self.build.phases:                            # P8 asks for its preload under P6, which is not here
+            for q in self.build.phases:  # P8 asks for its preload under P6, which is not here
                 if q.prefetch_under == 6:
                     q.prefetch(a, sy, rf, self)
             self.quantize(a, rf)
-        if not self.first:                                         # top-8 on the CUs with a row: the whole GPU waits for it, nobody for their shared up
+        if not self.first:  # top-8 on the CUs with a row: the whole GPU waits for it, nobody for their shared up
             next(p for p in self.build.phases if p.num == 8).rows(a, sy, rf)
-        wr, = rf.claim(self.key)
+        (wr,) = rf.claim(self.key)
         w, buf = rf.v(128, 2, "shared up: 16 outputs x 16 K blocks"), rf.v(64, 2, "x: 8 K blocks from LDS")
         x, acc = rf.v(16, 2, "x: own 2 K blocks"), rf.v(8, 2, "sum")
         va, vp = rf.v(name="LDS address"), rf.v(name="row, half")
@@ -158,20 +160,20 @@ class Front(Phase):
         a.add64(ps, ps, T[1])
         oe = e.addr(a, pe, h=R.H)
         r1 = rf.s(name="second XF8 row")
-        a.sadd(r1, R.W, 8)                                         # rows w and w + 8; without the second one: w twice
+        a.sadd(r1, R.W, 8)  # rows w and w + 8; without the second one: w twice
         a.i(f"s_cmp_lt_u32 {r1}, {R.M}")
         a.i(f"s_cselect_b32 {r1}, {r1}, {R.W}")
         a.smul(T[1], r1, e.stride["row"])
         a.add64(pe2, pe, T[1])
         a.smul(T[1], R.W, e.stride["row"])
         a.add64(pe, pe, T[1])
-        assert spp.stride["row"] == 131072                         # vp = 131072 (l & 15) + 32 (l >> 4)
+        assert spp.stride["row"] == 131072  # vp = 131072 (l & 15) + 32 (l >> 4)
         a.i(f"v_and_b32_e32 {va}, 15, {R.VLANE}")
         a.i(f"v_lshrrev_b32_e32 {R.VS[0]}, 4, {R.VLANE}")
         a.i(f"v_lshlrev_b32_e32 {R.VS[1]}, 5, {R.VS[0]}")
         a.i(f"v_lshl_or_b32 {vp}, {va}, 17, {R.VS[1]}")
         had = a.newlabel("fr")
-        if not self.first:                                         # CU r < M did it in P6, as soon as x was out
+        if not self.first:  # CU r < M did it in P6, as soon as x was out
             a.i(f"s_cmp_lt_u32 {R.C}, {R.M}")
             a.br("scc1", had)
         self.router(a, sy, rf, wr, x, acc, buf.sub(0, 32))
@@ -182,8 +184,14 @@ class Front(Phase):
         none = a.newlabel("fe")
         a.i(f"s_cmp_ge_u32 {R.W}, {R.M}")
         a.br("scc1", none)
-        sy.poll([Op(buf.sub(8 * i + 4 * s, 4), R.VZERO if s else R.VL16, (pe, pe2)[i], oe + 512 * s) for i in range(2) for s in range(2)],
-                self.site(3))
+        sy.poll(
+            [
+                Op(buf.sub(8 * i + 4 * s, 4), R.VZERO if s else R.VL16, (pe, pe2)[i], oe + 512 * s)
+                for i in range(2)
+                for s in range(2)
+            ],
+            self.site(3),
+        )
         for i, r in enumerate((R.W, r1)):
             a.smul(T[1], r, 528)
             a.sadd(T[1], T[1], L.XE.at)
@@ -204,13 +212,14 @@ class Front(Phase):
         def fetch(b):
             for i in range(2):
                 a.ds_load(buf.sub(8 * (b & 7) + 4 * i, 4), va, 1024 * b + 512 * i, ("x", b))
+
         for b in range(8):
             fetch(b)
         for b in range(16):
             a.dneed(("x", b))
             a.wmma(acc, w.sub(8 * b, 8), buf.sub(8 * (b & 7), 8), first=b == 0)
             if 4 <= b < 12:
-                fetch(b + 4)                                       # into the registers of the product 4 before
+                fetch(b + 4)  # into the registers of the product 4 before
         a.exec_(R.XT)
         for i in range(2):
             a.store(vp, acc.sub(4 * i, 4), ps, os_ + 16 * i, "DEV")
@@ -230,7 +239,7 @@ class Front(Phase):
         for k in range(4):
             a.i(f"v_mov_b32_e32 {R.VS[k]}, -1")
         p = S(T[0], 2)
-        a.i(f"s_bfm_b32 {mask}, {rows}, 0")                         # row = l & 15
+        a.i(f"s_bfm_b32 {mask}, {rows}, 0")  # row = l & 15
         a.i(f"s_lshl_b32 {T[2]}, {mask}, 16")
         a.i(f"s_or_b32 {mask}, {mask}, {T[2]}")
         o = BOX["SPP"].addr(a, p, n=R.N, h=R.H)
@@ -241,7 +250,7 @@ class Front(Phase):
             a.store(v, R.VS, p, o + 16 * i, "DEV")
         a.exec_(-1)
         a.vsrc()
-        a.i(f"s_cmp_lt_u32 {R.W}, {rows}")                          # row = w + 8 (l >> 2)
+        a.i(f"s_cmp_lt_u32 {R.W}, {rows}")  # row = w + 8 (l >> 2)
         a.i(f"s_cselect_b32 {mask}, 15, 0")
         a.sadd(T[2], R.W, 8)
         a.i(f"s_cmp_lt_u32 {T[2]}, {rows}")
