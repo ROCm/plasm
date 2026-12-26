@@ -942,7 +942,7 @@ def scenario_engine_batch(args, name, *, lib_path):
     return ok
 
 
-def scenario_ring_dead_core(args, name, *, lib_path):
+def scenario_ring_dead_core(args, name, *, lib_path, observe_loss=None):
     """The same through the hot-swap core and its Linux backend: hs_enqueue into a ring nobody reads."""
     sim = KfdSim(lib_path, args.objdump, quiet=True, eager=False)
     lib, why = bind(sim.lib), []
@@ -982,9 +982,30 @@ def scenario_ring_dead_core(args, name, *, lib_path):
     sim.dead_after = None
     sim.run_pending()
     need(lib.hs_enqueue(ctx, 0, kernarg, n, -1, 0) == HS_E_NOROOM, "hs_enqueue once the reclaim fence was in")
-    need(lib.hs_sync(ctx) == HS_E_DRAIN, "hs_sync succeeded for a batch that lost dispatches")
+    # Repeated control drains cannot take the owner's failure.
+    at = sim.executed
+    need(at == sim.published(), "pending work after the consumer returned")
+
+    def observe(rc):
+        if observe_loss:
+            latched = ctypes.c_uint32.in_dll(lib, "batch_err").value
+            observe_loss(ring, at, sim.executed, rc, latched)
+        return rc
+
+    results = (
+        observe(lib.hs_quiesce(ctx)),
+        observe(lib.hs_quiesce(ctx)),
+        observe(lib.hs_sync(ctx)),
+        observe(lib.hs_sync(ctx)),
+    )
+    need(results == (HS_E_DRAIN, HS_E_DRAIN, HS_E_DRAIN, 0), f"loss reporting {results}")
+    need(sim.published() == sim.executed == at + 40, "loss-report fences did not drain")
+    if sim.executed == at + 40:
+        for pos in range(at, at + 40, 10):
+            words = sim.ring_dwords(pos, pos + 10)
+            need(words[0] == 0xC0004600 and words[2] == 0xC0064900, "unexpected loss-report packet")
     need(len(sim.model.dispatches) == ran + first and not sim.pending, "the queued dispatches did not all run")
-    need(lib.hs_sync(ctx) == 0 and flood(300) == 300 and lib.hs_sync(ctx) == 0, "the queue is not usable again")
+    need(flood(300) == 300 and lib.hs_sync(ctx) == 0, "the queue is not usable again")
     need(len(sim.model.dispatches) == ran + first + 300, "dispatches after the recovery")
     got = struct.unpack(f"<{n}I", ctypes.string_at(out, 4 * n))
     need(all(got[i] == expected(0, i, 0x700) for i in range(n)), "output")

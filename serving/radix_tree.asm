@@ -18,7 +18,7 @@
 ; - radix_init(tree, max_nodes, hash_cap, arena_mem, full_pool, swa_pool) -> i32
 ; - radix_match_prefix(tree, tokens, n_tokens, out_full_pages, out_swa_pages, out_last_node) -> u32
 ; - radix_insert(tree, tokens, n_tokens, full_pages, swa_pages) -> i32 leaf_node_id
-; - radix_pin_path(tree, node_id) -> 1 on success, 0 otherwise
+; - radix_try_pin_path(tree, node_id) -> 1 on success, 0 otherwise
 ; - radix_unpin_path(tree, node_id)
 ; - radix_evict_lru(tree, need_full_pages, need_swa_pages) -> u32 evicted_nodes
 ; ============================================================================
@@ -28,7 +28,7 @@ default rel
 
 %include "serving_consts.inc"
 
-extern kv_pool_retain
+extern kv_pool_try_retain
 extern kv_pool_release
 
 section .data
@@ -43,7 +43,7 @@ section .text
 global radix_init
 global radix_match_prefix
 global radix_insert
-global radix_pin_path
+global radix_try_pin_path
 global radix_unpin_path
 global radix_evict_lru
 global radix_evict_lru_ex
@@ -1190,7 +1190,7 @@ radix_insert_resume:
     mov     rdi, [r12 + RadixTree.full_pool]
     test    rdi, rdi
     jz      .store_full
-    call    kv_pool_retain
+    call    kv_pool_try_retain
     test    eax, eax
     jz      .fail
 .store_full:
@@ -1208,7 +1208,7 @@ radix_insert_resume:
     mov     rdi, [r12 + RadixTree.swa_pool]
     test    rdi, rdi
     jz      .store_swa
-    call    kv_pool_retain
+    call    kv_pool_try_retain
     test    eax, eax
     jz      .undo_refill
 .store_swa:
@@ -1328,7 +1328,7 @@ radix_insert_resume:
     mov     rdi, [r12 + RadixTree.full_pool]
     test    rdi, rdi
     jz      .retain_swa
-    call    kv_pool_retain
+    call    kv_pool_try_retain
     test    eax, eax
     jz      .undo_node
 
@@ -1339,7 +1339,7 @@ radix_insert_resume:
     mov     rdi, [r12 + RadixTree.swa_pool]
     test    rdi, rdi
     jz      .update_parent
-    call    kv_pool_retain
+    call    kv_pool_try_retain
     test    eax, eax
     jnz     .update_parent
     mov     esi, [rbp + RadixNode.pid_full]
@@ -1492,11 +1492,11 @@ radix_insert_resume:
     ret
 
 ; ----------------------------------------------------------------------------
-; u32 radix_pin_path(RadixTree *tree [rdi], u32 node_id [esi])
+; u32 radix_try_pin_path(RadixTree *tree [rdi], u32 node_id [esi])
 ; With the tree serialized, check every ancestor before changing any count,
 ; access time or LRU link. Return 1 for the whole path, 0 for no acquisition.
 ; ----------------------------------------------------------------------------
-radix_pin_path:
+radix_try_pin_path:
     mov     ecx, [rdi + RadixTree.max_nodes]
     mov     r8, [rdi + RadixTree.nodes]
     mov     edx, esi

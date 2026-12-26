@@ -162,6 +162,15 @@ private def managed (c : Config) (es : List Args) (copy : Bool := false)
       | .recovered => "recovered"
     return (t, s!"{response} {describe c t.core}")
 
+private def submission : Args → Parse Managed.Submission
+  | [kind, slot, arg, count, lds] => do
+    return (← number kind, ← number slot, ← number arg, ← number count, ← number lds)
+  | _ => throw "bad submission"
+
+private def attempt : Args → Parse (Managed.Submission × Bool)
+  | ok :: args => do return (← submission args, ← bit ok)
+  | _ => throw "missing submission result"
+
 def replay : Replay
   | ["image-lds", arch, q, fixed, dynamic], [] => do
     let c ← fixtures arch q
@@ -174,6 +183,12 @@ def replay : Replay
   | ["restricted", arch, q], es => do managed (← fixtures arch q) es false true
   | ["batch", arch, q], es => do managed (← fixtures arch q) es
   | ["copy", arch, q], es => do managed (← fixtures arch q true) es true
+  | ["scheduled-batch", required], rows => do
+    let n ← number required
+    if n > rows.length || rows.length > 4096 then throw "bad schedule"
+    let plan ← (rows.take n).mapM submission
+    let attempts ← (rows.drop n).mapM attempt
+    return if Managed.scheduledBatch plan attempts then "success" else "failed"
   | "fixed-batch" :: required :: checks, [] => do
     let n ← number required
     if (n != 1 && n != 2) || checks.length > 4096 then throw "bad fixed batch"

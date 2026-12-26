@@ -28,11 +28,11 @@ extern int32_t  kv_offload_init(OflEngine *e);
 extern int32_t  kv_offload_renew_ids(OflEngine *e);
 extern uint32_t kv_offload_demote(OflEngine *e, uint32_t need_full, uint32_t need_swa);
 extern uint32_t kv_offload_poll(OflEngine *e);
-extern int32_t  kv_offload_restore_begin(OflEngine *e, const OflPlanReq *req, const OflPlan *plan, uint32_t *full,
+extern int64_t  kv_offload_restore_begin64(OflEngine *e, const OflPlanReq *req, const OflPlan *plan, uint32_t *full,
                                          uint32_t *swa);
-extern uint32_t kv_offload_restore_state(OflEngine *e, uint32_t rid);
-extern int32_t  kv_offload_restore_finish(OflEngine *e, uint32_t rid);
-extern void     kv_offload_restore_cancel(OflEngine *e, uint32_t rid);
+extern uint32_t kv_offload_restore_state64(OflEngine *e, uint64_t rid);
+extern int32_t  kv_offload_restore_finish64(OflEngine *e, uint64_t rid);
+extern void     kv_offload_restore_cancel64(OflEngine *e, uint64_t rid);
 
 static uint32_t pow2_above(uint32_t n) { uint32_t c = 1; while (c <= n) c <<= 1; return c; }
 
@@ -91,7 +91,7 @@ int dsv41_serve_offload_fini(Dsv41ServeOffload *o) {
     if (o->kick) {
         for (uint32_t i = 0; i < OFL_MAX_DEFER; ++i) {
             OflDeferred *d = &o->def[i];
-            if (d->used && d->rid >= 0) kv_offload_restore_cancel(e, (uint32_t)d->rid);
+            if (d->used && d->rid >= 0) kv_offload_restore_cancel64(e, (uint64_t)d->rid);
         }
         /* Tickets also cover demotions. Even a successful backend drain
          * needs a poll to retire the records and release the references. */
@@ -106,7 +106,7 @@ int dsv41_serve_offload_fini(Dsv41ServeOffload *o) {
         }
         for (uint32_t i = 0; i < OFL_MAX_DEFER; ++i) {
             OflDeferred *d = &o->def[i];
-            if (d->used && d->rid >= 0 && kv_offload_restore_state(e, (uint32_t)d->rid)) return -1;
+            if (d->used && d->rid >= 0 && kv_offload_restore_state64(e, (uint64_t)d->rid)) return -1;
         }
         for (uint32_t i = 0; i < e->rs_cap; ++i)
             if (e->restores[i].state) return -1;
@@ -137,7 +137,7 @@ static int def_begin(Dsv41ServeOffload *o, OflDeferred *d) {
         }
         if (f <= 0) { kv_offload_plan_release(&d->req, &d->plan); d->rid = -1; o->restore_fallbacks++; return -1; }
     }
-    const int32_t rid = kv_offload_restore_begin(&o->eng, &d->req, &d->plan, d->fullp, d->swap);
+    const int64_t rid = kv_offload_restore_begin64(&o->eng, &d->req, &d->plan, d->fullp, d->swap);
     if (rid < 0) {                                        /* no HBM pages or ring room: recompute instead */
         kv_offload_plan_release(&d->req, &d->plan);
         d->rid = -1; o->restore_fallbacks++;
@@ -196,11 +196,11 @@ int dsv41_offload_tick(Dsv41Serve *s) {
         if (d->rid >= 0) {
             /* plasm contract: the record reads tokens, host_pids, swa_src, full_pages and swa_pages until
              * restore_state returns 0, also after a cancel (queued copies still land) */
-            uint32_t st = kv_offload_restore_state(&o->eng, (uint32_t)d->rid);
+            uint32_t st = kv_offload_restore_state64(&o->eng, (uint64_t)d->rid);
             if (st == 1) continue;                        /* copies in flight */
             if (st == 2) {
-                if (kv_offload_restore_finish(&o->eng, (uint32_t)d->rid) >= 0) { o->restores_done++; st = 0; }
-                else { kv_offload_restore_cancel(&o->eng, (uint32_t)d->rid); st = kv_offload_restore_state(&o->eng, (uint32_t)d->rid); d->cancelled = 1; o->restore_fallbacks++; }
+                if (kv_offload_restore_finish64(&o->eng, (uint64_t)d->rid) >= 0) { o->restores_done++; st = 0; }
+                else { kv_offload_restore_cancel64(&o->eng, (uint64_t)d->rid); st = kv_offload_restore_state64(&o->eng, (uint64_t)d->rid); d->cancelled = 1; o->restore_fallbacks++; }
             } else if (st == 3 && !d->cancelled) { d->cancelled = 1; o->restore_fallbacks++; }   /* backend refused a copy */
             if (st != 0) { o->cancel_waits++; continue; }  /* wait for the queued copies: keep the arrays */
             d->rid = -1;                                  /* the restore holds nothing any more */

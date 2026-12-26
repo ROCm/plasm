@@ -412,6 +412,19 @@ bm_ring_reset:
     sub rsp,8
     call amd_m2_batch_reset
     add rsp,8
+    test eax,eax
+    jnz .out
+    cmp qword [q4_plan_rows],0
+    je .out
+    ; Only the owner, after a confirmed drain, can retire a failed
+    ; fixture plan and reuse the standard engine's argument slots.
+    mov qword [q4_plan_rows],0
+    mov dword [q4_plan_count],0
+    mov qword [q4_step_left],0
+    mov dword [q4_step_open],0
+    mov dword [q4_queued_disps],0
+    mov dword [q4_ka_idx],0
+.out:
     ret
 
 ; --- the queue routines of the existing engines ---------------------------------------------------
@@ -475,11 +488,32 @@ bm_q4_start:
 ; q4_ka_alloc holds {out + 4j, j, 1} for the test kernel (it writes j to out[j]); kernel j & 1 of
 ; q4_k_meta, 32 << (j & 1) threads in one workgroup, so that every dispatch programs another kernel
 ; and another workgroup size than the one before it.
+%ifdef Q4_PREFILL_COUNT
+align 8, db 0
+bm_q4_schedule:
+%rep 201
+    dw 0,1,32,1, 1,1,64,1
+%endrep
+%endif
 bm_q4_batch:
     BM_ENGINE_ENTER
     mov r12d,edi
     mov r13d,esi
     mov dword [bm_q4_done],0
+%ifdef Q4_PREFILL_COUNT
+    cmp r12d,400
+    ja q4_plan_invalid
+    cmp qword [q4_plan_rows],0
+    jne .next
+    mov eax,r13d
+    and eax,1
+    lea rdx,[bm_q4_schedule]
+    lea rdx,[rdx+rax*8]
+    mov [q4_plan_rows],rdx
+    mov [q4_plan_count],r12d
+    mov [q4_step_left],r12
+    mov dword [q4_step_open],1
+%endif
 .next:
     cmp [bm_q4_done],r12d
     jae .done
@@ -509,6 +543,10 @@ bm_q4_batch:
 bm_q4_flush:
     BM_ENGINE_ENTER
     call q4_flush_ring
+    mov qword [q4_plan_rows],0
+    mov dword [q4_plan_count],0
+    mov qword [q4_step_left],0
+    mov dword [q4_step_open],0
     xor eax,eax
     jmp bm_engine_leave
 
@@ -559,6 +597,11 @@ q4_arena_cpu:       resq 1
 q4_arena_va:        resq 1
 q4_cur_ka_va:       resq 1
 q4_ka_idx:          resq 1
+q4_plan_rows:       resq 1
+q4_plan_layers:     resq 1
+q4_plan_count:      resd 1
+q4_step_open:       resd 1
+q4_step_left:       resq 1
 q4_queued_disps:    resd 1
 q4_last_kid:        resd 1
 q4_last_block_x:    resd 1

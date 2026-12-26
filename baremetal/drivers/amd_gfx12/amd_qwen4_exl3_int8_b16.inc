@@ -1223,6 +1223,10 @@ q4_tok_init:
     test rax,rax
     jz .bad
     mov r12,[rax+8]
+    test r12,r12
+    jz .bad
+    cmp r12,262144               ; number of q4_vstrings pointers
+    ja .bad
     lea r13,[rax+16]
     mov [q4_vsize],r12
 
@@ -1254,16 +1258,29 @@ q4_tok_init:
     test rax,rax
     jz .bad
     mov r12,[rax+8]
+    test r12,r12
+    jz .bad
+    cmp r12,Q4_HT_SIZE           ; leave an empty slot for lookup termination
+    jae .bad
     lea r13,[rax+16]
     xor ebx,ebx
 .m_lp:
     mov r15,[r13]
+    cmp r15,3
+    jb .bad
+    cmp r15,513                  ; remove the separator before copying 512 bytes
+    ja .bad
     lea rsi,[r13+8]
     mov rdi,rsi
     mov rcx,r15
     mov al,' '
     repne scasb
     jne .bad
+    lea rdx,[rsi+1]
+    cmp rdi,rdx
+    je .bad
+    test rcx,rcx
+    jz .bad
     mov r14,rdi
     mov rdx,rdi
     sub rdx,rsi
@@ -1691,9 +1708,11 @@ q4_flush_ring:
     push r10
     push r11
 
-    mov r12,[amd_m2_fence_seq]
-    inc r12
-    mov [amd_m2_fence_seq],r12
+    mov ecx,10
+    call amd_m2_next_fence
+    test rax,rax
+    jz q4_ring_lost
+    mov r12,rax
 
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4], 0xC0004600
@@ -1724,7 +1743,7 @@ q4_flush_ring:
 .spin_inner:
     mov rax,[rbx]
     cmp rax,r12
-    jae .fence_ok
+    je .fence_ok
     pause
     dec edx
     jnz .spin_inner
@@ -6350,11 +6369,7 @@ amd_qwen4_run:
 
 %assign _q4_koff 0
 %macro Q4_LOAD_K 2                      ; kid, blob_label (8 KiB slot)
-    mov edi,%1
-    mov esi,_q4_koff
-    lea rdx,[%2]
-    mov ecx,%2_SZ
-    call q4_load_one_kernel
+    M2_Q4_UPLOAD %1,_q4_koff,0x2000,%2
     %assign _q4_koff (_q4_koff + 0x2000)
 %endmacro
 
@@ -6415,6 +6430,7 @@ amd_qwen4_run:
     Q4_LOAD_K DF_KID_HEAD_VERIFY_CHUNK,     df_bk_head_verify_chunk
     Q4_LOAD_K Q4_KID_HEAD_SCREEN_2BIT_B16,  q4_bk_head_screen_2bit_b16
 
+    M2_Q4_COVERED
     sfence
     call amd_hdp_flush
     call q4_init_sh_state

@@ -120,7 +120,8 @@ class HotSwap(unittest.TestCase):
         for slot in (0, 1):
             self.assertGreater(fx.golden_add(slot, *(images or self.images)[0]), 0)
         self.assertEqual(fx.seal(), 0)
-        manager = ct.create_string_buffer(72 + 4 * self.lib.L["HS_CELL_CAP"])
+        extra = 16 if hasattr(self.lib, "hsm_plan_init") else 0
+        manager = ct.create_string_buffer(72 + 4 * self.lib.L["HS_CELL_CAP"] + extra)
         ct.memset(manager, 0xA5, len(manager))
         rc = self.lib.hsm_init(manager, fx.ctx_p, 1, 2, 3)
         self.assertEqual(rc, 0 if policy == 3 else self.lib.L["HS_E_STATE"])
@@ -171,6 +172,9 @@ class HotSwap(unittest.TestCase):
             req[5] = int(args[0])
         elif op == "begin":
             req[2] = int(args[0])
+            if hasattr(self.lib, "hsm_plan_step"):
+                ctl[0] = fx.buf(struct.pack("<5Q", 2, 0, 0x1234000, 256, 0))
+                ctl[1] = 1
         elif op == "recover":
             ctl[2] = int(args[1])
             if not int(args[0]):
@@ -362,6 +366,107 @@ class HotSwap(unittest.TestCase):
                 cases.append((fields("faster", sample, base), "ok" if result else "refused"))
         compare(PLASM, cases)
 
+    def bind_planned(self, lib):
+        # The planned manager has two more words. An old unplanned object
+        # must fail to link, even when its caller ignores the new arguments.
+        self.assertFalse(hasattr(lib, "hsm_init"))
+        self.assertFalse(hasattr(lib, "hsm_step"))
+        lib.hsm_init = lib.hsm_plan_init
+        lib.hsm_step = lib.hsm_plan_step
+        lib.hsm_init.argtypes = self.lib.hsm_init.argtypes
+        lib.hsm_step.argtypes = self.lib.hsm_step.argtypes
+        lib.hsm_init.restype = lib.hsm_step.restype = ct.c_int64
+
+    def test_scheduled_batches(self):
+        with patch.object(core, "BUILD", self.folder):
+            lib = core.build_lib("planned", ("-DHS_TEST_HOOKS",), managed=True)
+        self.bind_planned(lib)
+        with patch.object(self, "lib", lib):
+            fx, manager = self.controller()
+
+        def schedule(address, size):
+            return (ct.c_uint64 * 2)(address, size)
+
+        # Header checks precede ticket allocation. The length product and
+        # its addition to the start must both fit without wrapping.
+        for header in (None, schedule(0, 1), schedule(8, 0), schedule(8, 2**64 // 40 + 1), schedule(2**64 - 40, 1)):
+            request = (ct.c_uint64 * 11)(1, 1, 7)
+            before = bytes(manager), bytes(request)
+            self.assertEqual(lib.hsm_step(manager, request, header), -2)
+            self.assertEqual(before, (bytes(manager), bytes(request)))
+
+        cases = []
+        first = (2, 0, 0x1234000, 256, 0)
+        second = (2, 1, 0x1235000, 512, 0)
+
+        def run(plan, actual, lost=None):
+            data = b"".join(struct.pack("<5Q", *row) for row in plan)
+            rows = fx.buf(data)
+            req = (ct.c_uint64 * 11)(1, 1, 7)
+            self.assertEqual(lib.hsm_step(manager, req, schedule(rows, len(plan))), 0)
+            accepted = 0
+            failed = False
+            # Stale tokens do not advance or poison this batch.
+            req[0] = 2
+            req[3] -= 1
+            self.assertEqual(lib.hsm_step(manager, req, None), -2)
+            req[3] += 1
+            trace = [fields("scheduled-batch", len(plan)), *(fields(*row) for row in plan)]
+            for i, row in enumerate(actual):
+                req[0], req[5], req[8], req[9], req[10] = row
+                fx.reset_mock()
+                if i == lost:
+                    fx.fail("enqueue")
+                rc = lib.hsm_step(manager, req, None)
+                calls = [name for name, _ in fx.log()]
+                trace.append(fields(int(i != lost), *row))
+                if failed or i >= len(plan) or plan[i] != row:
+                    self.assertEqual(calls, [])
+                    failed = True
+                else:
+                    self.assertEqual(calls[-1], "enqueue")
+                    failed = i == lost
+                    if not failed:
+                        accepted += 1
+                        self.assertEqual(fx.last()[1], row[2])
+                self.assertEqual(rc, -30 if failed else 0, (plan, actual, i))
+                self.assertEqual(
+                    struct.unpack_from("<QQ", manager, len(manager) - 16), (rows + 40 * accepted, rows + len(data))
+                )
+            req[0] = 3
+            self.assertEqual(lib.hsm_step(manager, req, None), 0)
+            req[0] = 4
+            if accepted:
+                fx.reset_mock()
+                fx.fail("sync")
+                self.assertEqual(lib.hsm_step(manager, req, None), -23)
+            fx.reset_mock()
+            status = lib.hsm_step(manager, req, None)
+            self.assertIn(status, (0, -28))
+            self.assertEqual(status == 0, not failed and accepted == len(plan))
+            self.assertEqual(ct.string_at(rows, len(data)), data)
+            cases.append((" | ".join(trace), "success" if status == 0 else "failed"))
+
+        for size in range(5):
+            for actual in itertools.product((first, second), repeat=size):
+                run([first, second], actual)
+        for delta in (1, 2**32):
+            for field in range(1, 5):
+                wrong = list(second)
+                wrong[field] += delta
+                run([first, second], [first, tuple(wrong), second])
+                # Isolate the schedule check. When only the expected row
+                # differs, a missing comparison would send a valid request.
+                run([first, tuple(wrong)], [first, second])
+        # HM_COPY is another submission kind. It cannot stand in for
+        # HM_ENQUEUE and an invalid argument pointer must not be loaded.
+        run([first], [(11, *first[1:])])
+        run([(11, *first[1:])], [first])
+        for fault in (0, 1):
+            run([first, second], [first, second], fault)
+        run([first] * 257, [first] * 257)
+        compare(HS, cases)
+
     def test_restricted_history(self):
         # Compare the default controller with the model before and after
         # every emergency outcome, including repeated recovery claims.
@@ -369,9 +474,7 @@ class HotSwap(unittest.TestCase):
         for registry in ((), ("-DHS_GOLDEN_ONLY",)):
             with patch.object(core, "BUILD", self.folder):
                 lib = core.build_lib("stop" + str(len(registry)), ("-DHS_TEST_HOOKS", *registry), managed=True)
-            lib.hsm_init.argtypes = self.lib.hsm_init.argtypes
-            lib.hsm_step.argtypes = self.lib.hsm_step.argtypes
-            lib.hsm_init.restype = lib.hsm_step.restype = ct.c_int64
+            self.bind_planned(lib)
             with patch.object(self, "lib", lib):
                 for outcome in ("ok", "timeout", "cache", "stream"):
                     fx, manager = self.controller()
@@ -415,9 +518,7 @@ class HotSwap(unittest.TestCase):
         for registry in ((), ("-DHS_GOLDEN_ONLY",)):
             with patch.object(core, "BUILD", self.folder):
                 lib = core.build_lib("denied" + str(len(registry)), ("-DHS_TEST_HOOKS", *registry), managed=True)
-            lib.hsm_init.argtypes = self.lib.hsm_init.argtypes
-            lib.hsm_step.argtypes = self.lib.hsm_step.argtypes
-            lib.hsm_init.restype = lib.hsm_step.restype = ct.c_int64
+            self.bind_planned(lib)
             with patch.object(self, "lib", lib):
                 fx, manager = self.controller()
                 self.call_managed(fx, manager, "stage 0 0 1 ok", {})
@@ -913,6 +1014,7 @@ class HotSwap(unittest.TestCase):
             )
             images[gen] = data, receipt
         self.managed_copies(images)
+        self.planned_copies(images)
         # Exercise the linked golden supervisor against a real sealed copy
         # record. Only the queue backend is a mock.
         obj = assemble(self.folder, Path("hotswap/supervisor.asm"), includes=["hotswap"])
@@ -1144,18 +1246,144 @@ class HotSwap(unittest.TestCase):
             self.assertEqual(expected.split()[0], "ok")
         self.assertEqual(packet_count, 4)
 
-    def firmware(self, *, expose_reclaim=False):
+    def firmware(self, *, expose_reclaim=False, source="amd_qwen4.inc", suffix=""):
         # Each shared object has its own queue and fence counters.
-        folder = self.folder / self._testMethodName
+        folder = self.folder / (self._testMethodName + suffix)
         folder.mkdir()
         (folder / "hotswap_k").symlink_to(self.folder / "build", target_is_directory=True)
         args = SimpleNamespace(nasm=core.NASM, build=folder)
         if expose_reclaim:
-            # Observe a single reclaim before the writer can enter its retry loop.
-            (folder / "hotswap_host.asm").write_text('global amd_m2_ring_reclaim\n%include "tests/hotswap_host.asm"\n')
+            # Expose individual fence and reclaim routines in the hosted fixture.
+            (folder / "hotswap_host.asm").write_text(
+                "global q4_plan_rows, q4_plan_count, q4_step_open, q4_step_left\n"
+                'global amd_m2_ring_reclaim, amd_hs_sync, hsbm_queued, amd_m2_wait_fence\n%include "tests/hotswap_host.asm"\n'
+            )
             with patch.object(bm, "HERE", folder):
-                return bm.BareMetalSim(bm.build(args), OBJDUMP, quiet=True)
-        return bm.BareMetalSim(bm.build(args), OBJDUMP, quiet=True)
+                return bm.BareMetalSim(bm.build(args, source), OBJDUMP, quiet=True)
+        return bm.BareMetalSim(bm.build(args, source), OBJDUMP, quiet=True)
+
+    def test_m2_engine_fences(self):
+        # A full ring requires its own fence. Polling the *first* value
+        # must never release the second fence's buffers. Use real numbered
+        # writes as the occupied prefix, not an artificial write pointer.
+        cases = []
+        for path in (
+            "generic",
+            "hotswap",
+            "amd_qwen4.inc",
+            "amd_qwen4_dflash2.inc",
+            "amd_qwen4_exl3_int8.inc",
+            "amd_qwen4_exl3_int8_b16.inc",
+        ):
+            size = 8 if path == "generic" else 10
+            # Full, one word short, and an exact fit with the 32-word reserve.
+            for free in (33, 32 + size, 33 + size):
+                with self.subTest(path=path, free=free):
+                    source = path if path.endswith(".inc") else "amd_qwen4.inc"
+                    sim = self.firmware(expose_reclaim=True, source=source, suffix=path + str(free))
+                    lib = sim.lib
+                    seq = ct.c_uint64.in_dll(lib, "amd_m2_fence_seq")
+                    w = ct.c_uint64.in_dll(lib, "amd_m2_wptr")
+                    data = ct.c_uint32.in_dll(lib, "bm_flood_data")
+                    data.value = 60
+                    for _ in range(1023):
+                        self.assertEqual(lib.bm_ring_flood(1, 0), 1)
+                    data.value = 60 - free
+                    self.assertEqual(lib.bm_ring_flood(1, 0), 1)
+                    start = w.value
+                    self.assertEqual(start, bm.RING_DWORDS - free)
+                    if path == "generic":
+                        self.assertEqual(lib.bm_ring_sync(), 1)
+                    elif path == "hotswap":
+                        queued = ct.c_uint32.in_dll(lib, "hsbm_queued")
+                        queued.value = 1
+                        lib.amd_hs_sync.restype = ct.c_int64
+                        self.assertEqual(lib.amd_hs_sync(), 0)
+                        self.assertEqual(queued.value, 0)
+                    else:
+                        # Qwen polls BAR directly. Let the consumer run on each kick.
+                        sim.eager = True
+                        queued = ct.c_uint32.in_dll(lib, "q4_queued_disps")
+                        idx = ct.c_uint32.in_dll(lib, "q4_ka_idx")
+                        queued.value = idx.value = 1
+                        if path == "amd_qwen4.inc":
+                            # A completed standard prefix needs its plan.
+                            # The counters alone cannot authorize a fence.
+                            self.assertEqual(lib.bm_q4_flush(), 0xE0FD)
+                            self.assertEqual((seq.value, w.value, queued.value, idx.value), (0, start, 1, 1))
+                            row = (ct.c_uint16 * 4)(0, 1, 32, 1)
+                            ct.c_uint64.in_dll(lib, "q4_plan_rows").value = ct.addressof(row)
+                            ct.c_uint32.in_dll(lib, "q4_plan_count").value = 1
+                            ct.c_uint64.in_dll(lib, "q4_step_left").value = 1
+                            self.assertEqual(lib.bm_q4_flush(), 0xE0FD)
+                            ct.c_uint32.in_dll(lib, "q4_step_open").value = 1
+                            self.assertEqual((seq.value, w.value, queued.value, idx.value), (0, start, 1, 1))
+                        self.assertEqual(lib.bm_q4_flush(), 0)
+                        self.assertEqual((queued.value, idx.value), (0, 0))
+                    self.assertEqual(sim.errors, [])
+                    reclaimed = free <= size + 32
+                    final = 2 if reclaimed else 1
+                    self.assertEqual((seq.value, sim.published, sim.executed), (final, w.value, w.value))
+                    self.assertEqual(w.value, start + (10 if reclaimed else 0) + size)
+                    packet = sim.ring(start, w.value)
+                    if reclaimed:
+                        self.assertEqual(packet[7:9], [1, 0])
+                    self.assertEqual(packet[-3:], [final, 0, 0])
+                    self.assertEqual(struct.unpack_from("<Q", sim.vram, bm.FENCE_OFF)[0], final)
+                    query = fields("engine-fence", bm.RING_DWORDS, 0, start, size, 32, 0)
+                    cases.append((query, fields(w.value, seq.value)))
+                    ct.c_void_p.in_dll(lib, "bm_hook").value = None
+                    sim.hook = None
+        compare(PLASM, cases)
+
+    def test_m2_wrong_signal(self):
+        sim = self.firmware(expose_reclaim=True)
+        lib = sim.lib
+        queued = ct.c_uint32.in_dll(lib, "hsbm_queued")
+        queued.value = 1
+        lib.amd_hs_sync.restype = ct.c_int64
+        sim.dead = True
+        struct.pack_into("<Q", sim.vram, bm.FENCE_OFF, 2)
+        self.assertEqual(lib.amd_hs_sync(), -1)
+        self.assertEqual(ct.c_uint64.in_dll(lib, "amd_m2_fence_seq").value, 1)
+        self.assertEqual((queued.value, sim.delays, sim.executed), (1, 3000, 0))
+
+    def test_m2_counter_limits(self):
+        sim = self.firmware(expose_reclaim=True)
+        lib = sim.lib
+        w = ct.c_uint64.in_dll(lib, "amd_m2_wptr")
+        floor = ct.c_uint64.in_dll(lib, "amd_m2_rfloor")
+        seq = ct.c_uint64.in_dll(lib, "amd_m2_fence_seq")
+        failed = ct.c_uint32.in_dll(lib, "amd_m2_batch_err")
+        limit = 2**64 - 1
+        seq.value = limit - 1
+        self.assertEqual(lib.bm_ring_sync(), 1)
+        self.assertEqual((w.value, seq.value, sim.executed), (8, limit, 8))
+        self.assertEqual(sim.ring(0, 8)[5:7], [2**32 - 1, 2**32 - 1])
+        cases = [(fields("engine-fence", bm.RING_DWORDS, 0, 0, 8, 32, limit - 1), fields(8, limit))]
+        # Independent corrupt or exhausted states. No consumer is allowed
+        # to rescue a wrapped issue, a wrapped pointer or a reversed floor.
+        sim.dead = True
+        for low, pos, serial in (
+            (8, 8, limit),
+            (0, bm.RING_DWORDS - 33, limit),
+            (limit - 31, limit - 31, 0),
+            (1, 0, 0),
+            (limit, 0, 0),
+        ):
+            failed.value = 0
+            floor.value, w.value, seq.value = low, pos, serial
+            # Never ask the simulator to materialize a 64-bit span if a
+            # counter check regresses. No doorbell may be published here.
+            with patch.object(sim, "note_queued") as published:
+                self.assertEqual(lib.bm_ring_sync(), 0)
+                published.assert_not_called()
+            self.assertEqual((w.value, seq.value, failed.value, sim.published), (pos, serial, 1, 8))
+            cases.append((fields("engine-fence", bm.RING_DWORDS, low, pos, 8, 32, serial), "refused"))
+        compare(PLASM, cases)
+        lib.amd_m2_wait_fence.argtypes = [ct.c_uint64, ct.c_uint32]
+        self.assertEqual(lib.amd_m2_wait_fence(limit - 1, 0), 0)
+        self.assertEqual(lib.amd_m2_wait_fence(limit, 0), 1)
 
     def test_m2_ring(self):
         sim = self.firmware(expose_reclaim=True)
@@ -1236,8 +1464,8 @@ class HotSwap(unittest.TestCase):
         # rfloor on reset, after the owner has observed the failed sync.
         observe(f"arrive {completed}", "ok", read=completed)
         self.assertEqual(lib.bm_ring_sync(), 0)
-        # The refused sync takes a sequence number without publishing its fence.
-        self.assertEqual((seq.value, w.value, sim.published), (2, marker, marker))
+        # The refused sync cannot issue another fence.
+        self.assertEqual((seq.value, w.value, sim.published), (1, marker, marker))
         self.assertEqual(lib.bm_ring_reset(), 0)
         observe("finish", "failed")
         send(28)
@@ -1254,7 +1482,7 @@ class HotSwap(unittest.TestCase):
         data.value = 46
         self.assertEqual(lib.bm_ring_flood(1, 0), 1)
         marker = sim.published
-        self.assertEqual((seq.value, marker, sim.executed), (3, start + 10, start + 10))
+        self.assertEqual((seq.value, marker, sim.executed), (2, start + 10, start + 10))
         self.assertEqual(floor.value, marker, "writer fence must advance the read floor")
         self.assertEqual(w.value, marker + 50, "a packet that fits exactly needs no padding")
         self.assertEqual(struct.unpack_from("<I", sim.vram, bm.RING_OFF + 4 * (marker % bm.RING_DWORDS))[0], 0xC0303700)
@@ -1267,8 +1495,8 @@ class HotSwap(unittest.TestCase):
         # On reclamation it certifies the position *before* that packet.
         mark = w.value
         self.assertEqual(lib.bm_ring_sync(), 1)
-        self.assertEqual((seq.value, sim.published, sim.executed), (4, mark + 8, mark + 8))
-        self.assertEqual(struct.unpack_from("<Q", sim.vram, bm.FENCE_OFF)[0], 4)
+        self.assertEqual((seq.value, sim.published, sim.executed), (3, mark + 8, mark + 8))
+        self.assertEqual(struct.unpack_from("<Q", sim.vram, bm.FENCE_OFF)[0], 3)
         observe("send 8", "ok")
         send(64, 1022)
         send(37)
@@ -1278,7 +1506,7 @@ class HotSwap(unittest.TestCase):
         lib.amd_m2_ring_reclaim.restype = ct.c_int
         self.assertEqual(lib.amd_m2_ring_reclaim(), 0)
         self.assertEqual(floor.value, mark, "completed engine fence must advance the read floor")
-        self.assertEqual((seq.value, w.value), (4, before), "reclaim must use the existing engine fence")
+        self.assertEqual((seq.value, w.value), (3, before), "reclaim must use the existing engine fence")
         observe(f"read {mark}", "ok")
         send(50)
         self.assertEqual(w.value - floor.value, bm.RING_DWORDS - 33)
@@ -1435,6 +1663,32 @@ class HotSwap(unittest.TestCase):
         self.assertEqual(supervisor.hs_commit(fx.ctx_p, 0, fx.cell_va(0)), fx.L["HS_E_STATE"])
         self.assertEqual(fx.log(), [])
         self.assertEqual(fx.entry(0)["generation"], 0)
+
+    def test_planned_policy(self):
+        src = Path("hotswap/plan_supervisor.asm")
+        obj = assemble(self.folder, src, includes=["hotswap"])
+        probe = self.folder / "planned-probe.o"
+        subprocess.run(["objcopy", "--globalize-symbol=hs_commit", obj, probe], check=True)
+        self.check_golden_only(ct.CDLL(str(link(self.folder, "planned-probe", [probe]))))
+        result = subprocess.run(
+            [
+                core.NASM,
+                "-I",
+                str(ROOT / "hotswap") + "/",
+                "-DHS_TEST_PERMITS",
+                "-f",
+                "elf64",
+                ROOT / src,
+                "-o",
+                self.folder / "forbidden.o",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("a scheduled supervisor cannot accept test permits", result.stderr)
 
     def test_supervisor_policy(self):
         # Expose the supervisor's private entry only in this test copy.
@@ -1990,7 +2244,101 @@ hsm_step:
         self.fixed_batches(lib, manager, ka, None, lambda: len(sim.model.dispatches))
         self.assertEqual(sim.errors, [])
 
+    def planned_copies(self, images):
+        # Seal once. The explicit schedule must agree with both the operation
+        # and the argument address, and must not replace the span checks.
+        lib = self.planned_supervisor()
+        fx = core.Fixture(self.lib, backend="hs_mock_backend_full", nslots=2, cells=4, policy=3)
+        self.assertEqual(fx.init(), 0)
+        for slot in (0, 1):
+            self.assertGreater(fx.golden_add(slot, *images[0]), 0)
+        self.assertEqual(fx.seal(), 0)
+        manager = ct.create_string_buffer(88 + 4 * self.lib.L["HS_CELL_CAP"])
+        self.assertEqual(lib.hsm_plan_init(manager, fx.ctx_p, 1, 2, 3), 0)
+        ka = fx.buf(struct.pack("<QQI4x", 0, 8192, 1028))
+        first = (11, 0, ka, 1028, 0)
+        second = (11, 1, ka, 1028, 0)
+        rows = (ct.c_uint64 * 10)(*first, *second)
+        schedule = (ct.c_uint64 * 2)(ct.addressof(rows), 2)
+        cases = []
+        for fault in ("short", "wrong kind", "wrong argument", "span", "no fault"):
+            bounds = (ct.c_uint64 * 6)(2, 4112, 4112, 1, 1, 1)
+            req = (ct.c_uint64 * 11)(1, 1, 7)
+            self.assertEqual(lib.hsm_plan_step(manager, req, schedule), 0)
+            trace = ["scheduled-batch 2", fields(*first), fields(*second)]
+            fx.reset_mock()
+            for i, row in enumerate((first, second)):
+                if i and fault == "short":
+                    break
+                req[0], req[5], req[8], req[9], req[10] = row
+                if i and fault == "wrong kind":
+                    req[0] = 2
+                if i and fault == "wrong argument":
+                    req[8] = 0
+                if i and fault == "span":
+                    bounds[1] -= 1
+                trace.append(fields(int(bounds[1] == 4112), req[0], req[5], *req[8:11]))
+                rc = lib.hsm_plan_step(manager, req, bounds)
+                self.assertEqual(rc, 0 if i == 0 or fault == "no fault" else -30)
+            req[0] = 3
+            self.assertEqual(lib.hsm_plan_step(manager, req, None), 0)
+            req[0] = 4
+            rc = lib.hsm_plan_step(manager, req, None)
+            self.assertEqual(rc, 0 if fault == "no fault" else -28)
+            self.assertEqual(sum(op == "enqueue" for op, _ in fx.log()), 2 if fault == "no fault" else 1)
+            cases.append((" | ".join(trace), "success" if rc == 0 else "failed"))
+        compare(HS, cases)
+
+    def planned_supervisor(self):
+        obj = assemble(self.folder, Path("hotswap/plan_supervisor.asm"), includes=["hotswap"])
+        symbols = subprocess.check_output(["nm", "-g", "--defined-only", obj], text=True, timeout=5)
+        self.assertEqual(
+            {row.split()[-1] for row in symbols.splitlines()},
+            {"hs_init", "hs_golden", "hs_seal", "hsm_plan_init", "hsm_plan_step", "hsm_faster"},
+        )
+        lib = ct.CDLL(str(link(self.folder, self._testMethodName, [obj])))
+        self.bind_planned(lib)
+        return lib
+
+    def planned_backend(self, ctx, sim, kernarg, prepare, exact):
+        # The fixture bootstraps a fresh sealed context. Only the linked,
+        # golden-only planned supervisor drives this queue after handoff.
+        lib = self.planned_supervisor()
+        manager = ct.create_string_buffer(88 + 4 * self.lib.L["HS_CELL_CAP"])
+        self.assertEqual(lib.hsm_plan_init(manager, ctx, 1, 2, 3), 0)
+        row = (2, 0, kernarg, 1003, 0)
+        wrong = (2, 0, kernarg, 1004, 0)
+        rows = (ct.c_uint64 * 10)(*row, *row)
+        schedule = (ct.c_uint64 * 2)(ct.addressof(rows), 2)
+        for actual, count, result in (
+            ((row,), 1, -28),
+            ((wrong, row), 0, -28),
+            ((row, row, row), 2, -28),
+            ((row, row), 2, 0),
+        ):
+            prepare()
+            before = len(sim.model.dispatches)
+            req = (ct.c_uint64 * 11)(1, 1, 7)
+            self.assertEqual(lib.hsm_plan_step(manager, req, schedule), 0)
+            for i, op in enumerate(actual):
+                req[0], req[5], req[8], req[9], req[10] = op
+                self.assertEqual(lib.hsm_plan_step(manager, req, None), 0 if i < count else -30)
+            req[0] = 3
+            self.assertEqual(lib.hsm_plan_step(manager, req, None), 0)
+            req[0] = 4
+            self.assertEqual(lib.hsm_plan_step(manager, req, None), result)
+            self.assertEqual(len(sim.model.dispatches), before + count)
+            self.assertEqual(exact(0), count > 0)
+            self.assertFalse(any(d["stale"] for d in sim.model.dispatches[before:]))
+            self.assertEqual(sim.errors, [])
+
     def test_managed_firmware(self):
+        self.firmware_controller(planned=False)
+
+    def test_planned_firmware(self):
+        self.firmware_controller(planned=True)
+
+    def firmware_controller(self, *, planned):
         # Stop the existing end-to-end driver immediately after seal, before
         # any raw stage or dispatch. Keep the M2 initialization and callbacks.
         folder = self.folder / self._testMethodName
@@ -2008,8 +2356,12 @@ hsm_step:
         )
         with patch.object(bm, "HERE", folder):
             obj = bm.build(SimpleNamespace(nasm=core.NASM, build=folder)).with_name("hotswap_host.o")
-        controller = assemble(folder, Path("hotswap/managed.asm"), includes=["hotswap"], defines=["HS_TEST_PERMITS"])
-        sim = bm.BareMetalSim(link(folder, "firmware", [obj, controller]), OBJDUMP, quiet=True)
+        objects = [obj]
+        if not planned:
+            objects.append(
+                assemble(folder, Path("hotswap/managed.asm"), includes=["hotswap"], defines=["HS_TEST_PERMITS"])
+            )
+        sim = bm.BareMetalSim(link(folder, "firmware", objects), OBJDUMP, quiet=True)
         self.assertEqual(sim.lib.bm_test_main(), 0, sim.errors)
         self.assertGreaterEqual(sim.mem.tlb_flushes, 3)
         ctx = ct.addressof(ct.c_char.in_dll(sim.lib, "ht_ctx"))
@@ -2026,10 +2378,13 @@ hsm_step:
             actual = struct.unpack_from(f"<{n}I", sim.vram, out)
             return all(x == bm.expected(gen, i, base) for i, x in enumerate(actual))
 
-        self.managed_backend(sim.lib, ctx, sim, bm.VA_BASE + args, prepare, exact)
+        if planned:
+            self.planned_backend(ctx, sim, bm.VA_BASE + args, prepare, exact)
+        else:
+            self.managed_backend(sim.lib, ctx, sim, bm.VA_BASE + args, prepare, exact)
         self.assertEqual(bm.check_stream(sim), [])
 
-    def linux(self, managed=False):
+    def linux(self, managed=False, planned=False, small_ring=False):
         folder = self.folder / self._testMethodName
         folder.mkdir()
         (folder / "build").symlink_to(self.folder / "build", target_is_directory=True)
@@ -2045,16 +2400,26 @@ hsm_step:
             wrapper = folder / "strict.asm"
             wrapper.write_text(f'global ht_mode\n%include "{ROOT / sources[3]}"\n')
             sources[3] = wrapper
-            sources.append(Path("hotswap/managed.asm"))
+            if not planned:
+                sources.append(Path("hotswap/managed.asm"))
+        defines = ["KFD_SIM"] if planned else ["KFD_SIM", "HS_TEST_PERMITS"]
+        if small_ring:
+            defines.append("KFD_RING_SIZE=0x4000")
+            wrapper = folder / "loss.asm"
+            wrapper.write_text(f'global batch_err\n%include "{ROOT / sources[0]}"\n')
+            sources[0] = wrapper
         objects = [
-            assemble(
-                folder, src, includes=["hotswap", "hotswap/tests", RUNTIME], defines=["KFD_SIM", "HS_TEST_PERMITS"]
-            )
-            for src in sources
+            assemble(folder, src, includes=["hotswap", "hotswap/tests", RUNTIME], defines=defines) for src in sources
         ]
         return SimpleNamespace(lib=link(folder, "sim", objects), objdump=OBJDUMP)
 
     def test_managed_linux(self):
+        self.linux_controller(planned=False)
+
+    def test_planned_linux(self):
+        self.linux_controller(planned=True)
+
+    def linux_controller(self, *, planned):
         # The KFD simulator reserves fixed virtual addresses until process exit.
         if "PLASM_MANAGED_SIM_CHILD" not in os.environ:
             subprocess.run(
@@ -2064,13 +2429,66 @@ hsm_step:
                 timeout=60,
             )
             return
-        args = self.linux(managed=True)
+        args = self.linux(managed=True, planned=planned)
         lib = ct.CDLL(str(args.lib))
         ct.c_uint32.in_dll(lib, "ht_mode").value = hs_sim.HT_MODE_RO
         with patch.object(hs_sim, "HERE", self.folder):
             swap = hs_sim.Swapper(args)
-            self.managed_backend(swap.lib, swap.ctx, swap.sim, swap.kernarg, swap.prepare, swap.exact)
+            if planned:
+                self.planned_backend(swap.ctx, swap.sim, swap.kernarg, swap.prepare, swap.exact)
+            else:
+                self.managed_backend(swap.lib, swap.ctx, swap.sim, swap.kernarg, swap.prepare, swap.exact)
             self.assertTrue(swap.finish(), swap.why)
+
+    def test_lost_batch_owner(self):
+        # Isolate KFD's fixed mappings from the other simulator runs.
+        if "PLASM_LOSS_CHILD" not in os.environ:
+            subprocess.run(
+                [sys.executable, "-I", "-B", ROOT / "tests/verification/run.py", self.id()],
+                env={**os.environ, "PLASM_LOSS_CHILD": "1"},
+                check=True,
+                timeout=90,
+            )
+            return
+        records = []
+
+        def loss(capacity, start, end, rc, latched):
+            records.append((capacity, start, end, rc, latched))
+
+        args = self.linux(small_ring=True)
+        with patch.object(hs_sim, "HERE", self.folder):
+            self.assertTrue(hs_sim.scenario_ring_dead_core(args, "linux-loss", lib_path=args.lib, observe_loss=loss))
+        folder = self.folder / "firmware-loss"
+        folder.mkdir()
+        (folder / "hotswap_k").symlink_to(self.folder / "build", target_is_directory=True)
+        args = SimpleNamespace(nasm=core.NASM, build=folder, objdump=OBJDUMP, verbose=False)
+        self.assertTrue(bm.scenario_ring_dead(args, "firmware-loss", through_core=True, observe_loss=loss))
+        # Model the consumed, fully executed prefix at the control
+        # boundary. Observe the actual latch after each operation.
+        self.assertEqual(len(records), 8)
+        cases = []
+        for group in (records[:4], records[4:]):
+            cap, cursor = group[0][:2]
+            self.assertEqual({r[:2] for r in group}, {(cap, cursor)})
+            ops, replies = [fields("lost-pm4", cap, cursor)], []
+            status = {0: "success", -23: "failed"}
+            before = 1
+            for op, (_, _, end, rc, lost) in zip(("quiesce", "quiesce", "finish", "finish"), group, strict=True):
+                # Linux emits an additional completion fence on each
+                # call. Firmware reports the loss without another kick.
+                if cap == 4096:
+                    self.assertEqual(end, cursor + 10)
+                    ops.extend(["fence 10", fields("arrive", end)])
+                    replies.extend(
+                        [fields("ok", end, cursor, end, cursor, before), fields("ok", end, end, end, end, before)]
+                    )
+                else:
+                    self.assertEqual(end, cursor)
+                ops.append(op)
+                replies.append(fields(status[rc], end, end, end, end, lost))
+                cursor, before = end, lost
+            cases.append((" | ".join(ops), " | ".join(replies)))
+        compare(PLASM, cases)
 
     def test_linux(self):
         args = self.linux()

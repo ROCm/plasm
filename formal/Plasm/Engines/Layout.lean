@@ -34,4 +34,29 @@ theorem separate {m : Matrix} (h : valid m = true) {i j b : Nat} (rows : i < j)
   rw [Nat.succ_mul] at next
   omega
 
+/-- A serialized producer owns one argument row per submitted operation.
+    Its plan fixes the kernel, group count, block size and barrier at each
+    index. The plan, layout and previous rows remain stable until drain. -/
+def admit (m : Matrix) (sent allocated arg : Nat)
+    (expected actual : Nat × Nat × Nat × Nat) : Bool :=
+  valid m && decide (sent < m.rows ∧ allocated = sent + 1 ∧ actual = expected ∧
+    arg = m.storage.base + sent * m.stride)
+
+theorem admitted_slot {m : Matrix} {sent allocated arg : Nat}
+    {expected actual : Nat × Nat × Nat × Nat}
+    (ok : admit m sent allocated arg expected actual = true) :
+    sent < m.rows ∧ allocated = sent + 1 ∧ actual = expected ∧
+    arg = m.storage.base + sent * m.stride ∧
+    (∀ b, b < m.bytes → arg + b < m.storage.base + m.storage.size ∧ arg + b < 2^64) ∧
+    (∀ i b, i < sent → b < m.bytes → m.storage.base + i * m.stride + b < arg) := by
+  simp only [admit, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨bounds, row, count, same, slot⟩ := ok
+  refine ⟨row, count, same, slot, ?_, ?_⟩
+  · intro b within
+    have bound := in_bounds bounds row within
+    omega
+  · intro i b before within
+    have disjoint := separate bounds before within
+    omega
+
 end Plasm.Layout

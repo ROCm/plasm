@@ -36,7 +36,7 @@
 ;   keep them stable through sync. All enqueue variants return 0 / -1.
 ; kfd_mgpu_kick(edi=gpu), kfd_mgpu_kick_all(): publish queued packets.
 ; kfd_mgpu_sync(edi=gpu), kfd_mgpu_sync_all() -> 0 / -1. Kick and wait on
-;   RELEASE_MEM fences. Ring and fence timeouts (15 s) latch until teardown.
+;   RELEASE_MEM fences. Sampled 15 s ring and fence timeouts latch until teardown.
 ; kfd_mgpu_fini(): destroy queues and release allocations. KFD binds the
 ;   process VM to a DRM file, not its minor: retain one close-on-exec render
 ;   fd per acquired GPU for re-init (kfd_chardev.c: kfd_ioctl_acquire_vm).
@@ -717,6 +717,9 @@ fence_render_vm:
     lea rax,[rbx+VM_SYNCOBJ]
     mov [rbx+VM_WAIT],rax
     call deadline
+    lea rsi,[m_drm_SYNCOBJ_WAIT]
+    test rax,rax
+    js .out
     mov [rbx+VM_WAIT+8],rax
     mov dword [rbx+VM_WAIT+16],1
 .update:
@@ -1270,18 +1273,51 @@ monotonic_ns:
     mov rsi,rsp
     mov eax,SYS_clock_gettime
     syscall
+    test rax,rax
+    jnz .bad
+    cmp qword [rsp],0
+    jl .bad
+    cmp qword [rsp+8],1000000000
+    jae .bad
     imul rax,[rsp],1000000000
+    jo .bad
     add rax,[rsp+8]
+    jo .bad
     add rsp,16
     ret
+.bad:
+    add rsp,16
+    mov rax,-1
+    ret
 
+%define MGPU_WAIT_NS 15000000000
 deadline:
     sub rsp,8
     call monotonic_ns
     add rsp,8
-    mov r11,15000000000
+    test rax,rax
+    js .bad
+    mov r11,MGPU_WAIT_NS
     add rax,r11
+    jno .out
+.bad:
+    mov rax,-1
+.out:
     ret
+
+; An observed interval is open iff 0 < deadline - now <= duration.
+; Reject clock errors and samples earlier than the starting sample.
+%macro MGPU_BEFORE 2
+    call monotonic_ns
+    test rax,rax
+    js %2
+    mov r11,%1
+    sub r11,rax
+    dec r11
+    mov rax,MGPU_WAIT_NS
+    cmp r11,rax
+    jae %2
+%endmacro
 
 latch_timeout:
     mov dword [rbp+GpuCtx.failed],1
@@ -1358,19 +1394,26 @@ wait_space:
     sub rsp,8
     call kfd_mgpu_kick_all
     call deadline
+    test rax,rax
+    js .timeout
     mov r9,rax
     mov r10,[rbp+GpuCtx.wptr]
     xor r8d,r8d
 .wait:
     call refresh_limit
-    jnc .done
+    jnc .ready
     pause
     inc r8d
+    jz .timeout
     test r8d,4095
     jnz .wait
-    call monotonic_ns
-    cmp rax,r9
-    jb .wait
+    MGPU_BEFORE r9,.timeout
+    jmp .wait
+.ready:
+    MGPU_BEFORE r9,.timeout
+    clc
+    jmp .done
+.timeout:
     lea rsi,[m_ring_timeout]
     call latch_timeout
     stc
@@ -1659,6 +1702,9 @@ sync_range:
     call kfd_mgpu_kick_all
 .start:
     call deadline
+    mov r9,r12
+    test rax,rax
+    js .timeout
     mov r14,rax
     xor ebx,ebx
 .poll:
@@ -1676,11 +1722,12 @@ sync_range:
     jz .complete
     pause
     inc ebx
+    jz .timeout
     test ebx,4095
     jnz .poll
-    call monotonic_ns
-    cmp rax,r14
-    jb .poll
+    MGPU_BEFORE r14,.timeout
+    jmp .poll
+.timeout:
     mov rbp,r9
     lea rsi,[m_sync_timeout]
     call latch_timeout
@@ -1688,6 +1735,8 @@ sync_range:
     mov rax,-1
     jmp .out
 .complete:
+    mov r9,r12
+    MGPU_BEFORE r14,.timeout
     lfence
 .reset:
     mov dword [r12+GpuCtx.queued],0

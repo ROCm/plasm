@@ -25,9 +25,14 @@ The root `make verify-dsv41-host` target runs this CPU suite in isolation.
 See the [tool and tokenizer requirements](../../../../../docs/VERIFICATION.md#extended-build-matrix).
 When building locally with ROCm 7.2, set `H32_MC` to the path to
 LLVM 23.1.8 or newer llvm-mc for the H32 prefetch expression. The
-ordinary offload build assembles the checked-in segment copy. To
-regenerate it after changing its source, run `make -C offload regen`
-with ROCm installed, inspect the resulting assembly and repeat the checks.
+ordinary offload build assembles the checked-in segment copy.
+With ROCm installed, `make -C offload regen` generates a trial in a
+new directory under `offload/build/`. It verifies the generated assembly
+against the compiled blob, then compares the blob with a fresh assembly
+of the tracked file. A mismatch fails the target and leaves both versions
+for inspection. ROCm 7.2 produces different bytes. No compiler version
+that reproduces the tracked kernel is established. See the
+[offload check](../../../../../docs/VERIFICATION.md#offload-regeneration).
 
 ```
 make blobs NASM=<nasm>          # every blob the server loads (this tree + ../, ../e24a, ../e24b, ../hc)

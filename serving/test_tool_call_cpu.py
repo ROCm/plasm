@@ -3700,7 +3700,7 @@ def proxy_tests(ctx):
             loop + "{% set ns.s = (ns.s ~ '<|im_end|>' ~ key ~ ' ') | trim %}{% endfor %}{{ ns.s }}",
         ]
         # Measure CPU work in this process. Descheduling during the
-        # template or span loop must not count against its CPU budget.
+        # template loop must not count against its CPU budget.
         times = {}
         for si, src in enumerate(srcs):
             tk = op.BPETokenizer(model_dir)
@@ -3738,25 +3738,44 @@ def proxy_tests(ctx):
             # copying the accumulated spans at every step took 0.9 s for 4,000 properties and 3.8 s for 8,000;
             # what is left is the string copy Jinja itself makes per step (tens of milliseconds)
             assert times[si, 4000] < 0.4 and times[si, 8000] < 1.2, times
-        # the span work itself is linear: one flatten of the final tree, whatever the accumulation pattern
+
+        # Count Python line executions in a fresh traversal. Ratios of
+        # short CPU timings vary under load even with the collector off.
+        # Keep the separate rendering budgets above for native work.
+        def traversal(tree, size):
+            lines = 0
+
+            def count(frame, event, _arg):
+                nonlocal lines
+                if frame.f_code is not op._flatten_spans.__code__:
+                    return None
+                if event == "line":
+                    lines += 1
+                return count
+
+            previous = sys.gettrace()
+            try:
+                sys.settrace(count)
+                result = op._flatten_spans(tree, size)
+            finally:
+                sys.settrace(previous)
+            return result, lines
+
+        work = {}
         for n in (2000, 4000, 8000):
             acc = op._Trusted("")
             for i in range(n):
                 acc = (acc + ("k%d" % i) + op._Trusted(",")).strip()
             spans = acc.spans
             assert len(spans) == n and all(acc[a:b] == "," for a, b in spans), n
-            runs = []
-            gc.disable()
-            try:
-                for _ in range(5):
-                    t0 = time.process_time()
-                    op._flatten_spans(acc._t, len(acc))
-                    runs.append(time.process_time() - t0)
-            finally:
-                gc.enable()
-            times["flatten", n] = min(runs)
-        # 4x the spans: about 4x the time (a copy per step would be 16x)
-        assert times["flatten", 8000] < 10 * max(times["flatten", 2000], 2e-4), times
+            actual, work[n] = traversal(acc._t, len(acc))
+            assert actual == spans, n
+            assert work[n] >= n, work
+            if n > 2000:
+                # Doubling the tree should double the traversal work.
+                # A repeated scan of every prefix would quadruple it.
+                assert work[n] <= 2 * work[n // 2] + 100, work
+        print("provenance flatten line counts", work, flush=True)
 
     # ---------------------------------------------------------------------------------- sixth review
 

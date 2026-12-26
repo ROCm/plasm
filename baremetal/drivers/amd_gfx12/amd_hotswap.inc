@@ -182,9 +182,11 @@ amd_hs_sync:
     push rbx
     push r12
     push r13
-    mov r12,[amd_m2_fence_seq]
-    inc r12
-    mov [amd_m2_fence_seq],r12
+    mov ecx,10
+    call amd_m2_next_fence
+    test rax,rax
+    jz .timeout
+    mov r12,rax
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4],0xC0004600
     mov dword [rdi+1*4],0x80000407                  ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE
@@ -212,14 +214,14 @@ amd_hs_sync:
     mov ecx,HSBM_SPIN
 .spin:
     cmp [rbx],r12
-    jae .done
+    je .done
     pause
     dec ecx
     jnz .spin
     mov r13d,HSBM_TIMEOUT_MS
 .sleep:
     cmp [rbx],r12
-    jae .done
+    je .done
     mov edi,1
     call amd_delay_ms
     dec r13d

@@ -71,13 +71,14 @@ static void shutdown_active(void) {
     e->copy_done = done;
     e->ops_count = e->ops_cap = 2;
     e->ops = calloc(2, sizeof *e->ops);
+    e->rid_epoch = 5;
     e->rs_cap = 3;
     e->restores = calloc(3, sizeof *e->restores);
     assert(e->ops && e->restores);
     for (unsigned i = 0; i < 3; ++i) {
         OflDeferred *d = &o.def[i];
         d->used = 1;
-        d->rid = (1 << 16) | i;
+        d->rid = (5LL << 32) | (1 << 16) | i;
         d->tok = calloc(16, sizeof *d->tok);
         assert(d->tok);
         *d->tok = 42 + i;
@@ -147,15 +148,16 @@ static void shutdown_unowned(int server_exit) {
 
 // A cancellation tick can retire copies but cannot allocate a new ID.
 // Observe generations before the tick and occupancy after polling. Renewal
-// changes only generations, so these are the inputs at the idle boundary.
+// advances the epoch only when every generation can be reset.
 static int trace_tick(Dsv41Serve *s) {
     Dsv41ServeOffload *o = s->ofl;
     OflEngine *e = &o->eng;
+    unsigned epoch = e->rid_epoch;
     unsigned before[OFL_MAX_DEFER];
     for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) before[i] = e->restores[i].gen;
     renewed = 0;
     int busy = dsv41_offload_tick(s);
-    printf("%u %u %d", o->n_def, e->ops_count, renewed);
+    printf("%u %u %d %u %u", o->n_def, e->ops_count, renewed, epoch, e->rid_epoch);
     for (unsigned i = 0; i < OFL_MAX_DEFER; ++i)
         printf(" %u", 2 * before[i] + (e->restores[i].state != 0));
     for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) printf(" %u", e->restores[i].gen);
@@ -171,12 +173,12 @@ static void tick_cancelled(void) {
     static Dsv41ServeOffload o;
     Dsv41Serve s = {.ofl = &o};
     o.n_def = OFL_MAX_DEFER;
-    o.eng = (OflEngine){.rs_cap = OFL_MAX_DEFER, .restores = slots, .ops = ops,
+    o.eng = (OflEngine){.rid_epoch = 7, .rs_cap = OFL_MAX_DEFER, .restores = slots, .ops = ops,
                        .ops_count = OFL_MAX_DEFER, .ops_cap = OFL_MAX_DEFER, .copy_done = done};
     for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) {
         OflDeferred *d = &o.def[i];
         *d = (OflDeferred){.req_id = i, .tok = calloc(16, sizeof *d->tok), .len = 16, .used = 1,
-                           .rid = (32767 << 16) | i};
+                           .rid = (7LL << 32) | (32767 << 16) | i};
         assert(d->tok);
         *d->tok = 42 + i;
         slots[i] = (OflRestore){.state = 3, .gen = 32767, .pending = 1, .last_node = UINT32_MAX, .tokens = d->tok};
@@ -195,7 +197,7 @@ static void tick_cancelled(void) {
                 assert(!d->used && !d->tok);
             } else {
                 assert(d->used && d->tok == slots[j].tokens && *d->tok == 42 + j);
-                assert(d->rid == (j == i ? -1 : (32767 << 16) | (int)j));
+                assert(d->rid == (j == i ? -1 : (7LL << 32) | (32767 << 16) | (int)j));
             }
         }
         ready = 1;
@@ -203,7 +205,7 @@ static void tick_cancelled(void) {
         assert(trace_tick(&s) == !last);
         assert(renewals == (unsigned)last && transfers == i + 1);
     }
-    assert(!o.n_def && !o.eng.ops_count);
+    assert(!o.n_def && !o.eng.ops_count && o.eng.rid_epoch == 8);
     for (unsigned i = 0; i < OFL_MAX_DEFER; ++i) assert(!slots[i].gen);
 }
 

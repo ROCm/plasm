@@ -302,4 +302,160 @@ theorem wait_open_exact (first second : Bool) (s ns t nt : Nat) :
   by_cases f : first = true <;> by_cases b : second = true <;> simp [waitOpen, f, b]
   split <;> omega
 
+/-- The multi-device paths use nonnegative signed nanoseconds.
+    The unsigned comparison is on deadline minus current time minus one.
+    With valid samples the subtraction wraps at most once. -/
+def windowOpen (budget : Nat) (first second : Bool) (s ns t nt : Nat) : Bool :=
+  let deadline := s * 1000000000 + ns + budget
+  let now := t * 1000000000 + nt
+  let remaining := if now < deadline then deadline - now - 1 else 2^64 + deadline - now - 1
+  decide (first ∧ second ∧ ns < 1000000000 ∧ nt < 1000000000 ∧
+    deadline < 2^63 ∧ now < 2^63 ∧ remaining < budget)
+
+theorem window_open_exact (budget : Nat) (first second : Bool)
+    (s ns t nt : Nat) :
+    windowOpen budget first second s ns t nt = true ↔
+      first = true ∧ second = true ∧ ns < 1000000000 ∧ nt < 1000000000 ∧
+      s * 1000000000 + ns + budget < 2^63 ∧
+      s * 1000000000 + ns ≤ t * 1000000000 + nt ∧
+      t * 1000000000 + nt < s * 1000000000 + ns + budget := by
+  by_cases f : first = true <;> by_cases b : second = true <;> simp [windowOpen, f, b]
+  split <;> omega
+
+/-- Project a serialized producer onto its mirror reads after printing any
+    pending tokens. None means the engine stopped. At the final pause the
+    producer drains once and must still observe progress. The result is
+    the engine action (build 1, stop 2, abort 5) and number of pauses. -/
+def mirrorWait (stepId : Nat) (drained : Bool) : Nat → List (Option Nat) → Nat × Nat
+  | _, [] => (5, 0)
+  | _, none :: _ => (2, 0)
+  | budget, some acc :: rest =>
+    if stepId ≤ (acc + 1) % 2^32 then (1, 0)
+    else match budget with
+    | 0 => (5, 0)
+    | n + 1 =>
+      if n = 0 ∧ drained = false then (5, 1)
+      else
+        let result := mirrorWait stepId drained n rest
+        (result.1, result.2 + 1)
+
+theorem mirror_progress (stepId : Nat) (drained : Bool) (budget : Nat) (reads : List (Option Nat)) :
+    let result := mirrorWait stepId drained budget reads
+    result.2 ≤ budget ∧ (result.1 = 1 →
+      (0 < budget → result.2 = budget → drained = true) ∧
+      ∃ acc, reads[result.2]? = some (some acc) ∧ stepId ≤ acc + 1) := by
+  induction reads generalizing budget with
+  | nil => simp [mirrorWait]
+  | cons head rest ih =>
+    cases head with
+    | none => simp [mirrorWait]
+    | some acc =>
+      by_cases ok : stepId ≤ (acc + 1) % 2^32
+      · have bound := Nat.mod_le (acc + 1) (2^32)
+        cases budget <;> simp [mirrorWait, ok] <;> omega
+      cases budget with
+      | zero => simp [mirrorWait, ok]
+      | succ n =>
+        by_cases fail : n = 0 ∧ drained = false
+        · simp [mirrorWait, ok, fail]
+        have h := ih n
+        simp only [mirrorWait, ok, fail, ite_false, Nat.add_le_add_iff_right]
+        refine ⟨h.1, fun success => ?_⟩
+        obtain ⟨last, acc', read, enough⟩ := h.2 success
+        refine ⟨?_, acc', ?_, enough⟩
+        · intro _ eq
+          cases drained with
+          | true => rfl
+          | false =>
+            simp only [and_true] at fail
+            exact last (by omega) (by omega)
+        · simpa using read
+
+/-- Serialized PM4 producer after crediting any completed mark. When the
+    engine packet does not fit, the producer issues a ten-word reclaim
+    fence and waits for it before numbering the engine packet. A successful
+    result gives the next write position and the engine fence number. -/
+def engineFence (cap floor w size reserve seq : Nat) : Option (Nat × Nat) :=
+  match take cap floor w size size reserve with
+  | some p => if seq + 1 < 2^64 then some (p.next, seq + 1) else none
+  | none => do
+    let reclaim ← take cap floor w 10 10 0
+    let p ← take cap reclaim.next reclaim.next size size reserve
+    if seq + 2 < 2^64 then some (p.next, seq + 2) else none
+
+theorem engine_fence_order (cap floor w size reserve seq : Nat) (result : Nat × Nat)
+    (h : engineFence cap floor w size reserve seq = some result) :
+    seq < result.2 ∧ result.2 < 2^64 ∧ result.1 + reserve < 2^64 ∧
+    w + size ≤ result.1 ∧
+    (take cap floor w size size reserve = none → seq + 1 < result.2) := by
+  unfold engineFence at h
+  split at h
+  · rename_i p placed
+    have bound := room placed
+    split at h <;> try contradiction
+    cases h
+    simp only [placed, reduceCtorEq, false_implies, and_true]
+    omega
+  · cases first : take cap floor w 10 10 0 with
+    | none => simp [first] at h
+    | some reclaim =>
+      cases second : take cap reclaim.next reclaim.next size size reserve with
+      | none => simp [first, second] at h
+      | some p =>
+        have left := room first
+        have right := room second
+        simp [first, second] at h
+        obtain ⟨fits, rfl⟩ := h
+        simp only
+        omega
+
+/-- A plan gives the number of dispatches before each required drain.
+    The observer reports that count and the acknowledged fence ID.
+    Intervening ring reclamations can consume additional IDs. -/
+def drains (previous : Nat) : List Nat → List (Nat × Nat) → Bool
+  | [], [] => true
+  | n :: ns, (count, serial) :: rest =>
+    decide (0 < n ∧ count = n ∧ previous < serial ∧ serial < 2^64) && drains serial ns rest
+  | _, _ => false
+
+theorem drains_exact (previous : Nat) (plan : List Nat) (observed : List (Nat × Nat))
+    (ok : drains previous plan observed = true) :
+    observed.map Prod.fst = plan ∧
+    (∀ e ∈ observed, 0 < e.1 ∧ previous < e.2 ∧ e.2 < 2^64) ∧
+    observed.Pairwise (fun a b => a.2 < b.2) := by
+  induction plan generalizing previous observed with
+  | nil =>
+    cases observed <;> simp_all [drains]
+  | cons n ns ih =>
+    cases observed with
+    | nil => simp [drains] at ok
+    | cons e rest =>
+      obtain ⟨count, serial⟩ := e
+      simp only [drains, Bool.and_eq_true, decide_eq_true_eq] at ok
+      obtain ⟨⟨pos, rfl, fresh, bound⟩, next⟩ := ok
+      obtain ⟨counts, bounds, order⟩ := ih serial rest next
+      refine ⟨by simp [counts], ?_, List.pairwise_cons.mpr ⟨?_, order⟩⟩
+      · intro row member
+        rcases List.mem_cons.mp member with same | later
+        · subst row
+          exact ⟨pos, fresh, bound⟩
+        · obtain ⟨a, b, c⟩ := bounds row later
+          exact ⟨a, Nat.lt_trans fresh b, c⟩
+      · intro row later
+        exact (bounds row later).2.1
+
+/-- Quiescence observes the queue without consuming the owner's failure.
+    As for finish, the caller supplies evidence of any device progress. -/
+def quiesce (s : State) : State × Result :=
+  if s.lost then (s, .failed)
+  else if s.completed = s.written then (s, .success) else (s, .waiting)
+
+theorem owner_failure (policy : Policy) (cap : Nat) (s : State)
+    (lost : s.lost = true) (idle : s.completed = s.written) :
+    let q := quiesce s
+    let finish := step policy cap q.1 .finish
+    q = (s, .failed) ∧ finish = ({s with lost := false}, .failed) ∧
+      step policy cap finish.1 .finish = (finish.1, .success) := by
+  simp [quiesce, step, lost, idle]
+
 end Plasm.Ring

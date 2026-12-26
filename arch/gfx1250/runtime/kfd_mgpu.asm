@@ -2916,7 +2916,7 @@ kfd_mgpu_snapshot:
     ret
 
 ; ----------------------------------------------------------------------------
-; mgpu_now_ns -> rax = CLOCK_MONOTONIC in ns. Preserves every other register.
+; mgpu_now_ns -> rax = signed CLOCK_MONOTONIC ns, or -1 on error. Preserves all other registers.
 ; ----------------------------------------------------------------------------
 mgpu_now_ns:
     push rcx
@@ -2928,9 +2928,20 @@ mgpu_now_ns:
     mov edi,MGPU_CLOCK_MONOTONIC
     lea rsi,[g_mgpu_ts]
     syscall
+    test rax,rax
+    jnz .bad
     mov rax,[g_mgpu_ts]
+    test rax,rax
+    js .bad
+    cmp qword [g_mgpu_ts+8],1000000000
+    jae .bad
     imul rax,rax,1000000000
-    add rax,[g_mgpu_ts + 8]
+    jo .bad
+    add rax,[g_mgpu_ts+8]
+    jno .out
+.bad:
+    mov rax,-1
+.out:
     pop r11
     pop rdi
     pop rsi
@@ -2939,6 +2950,21 @@ mgpu_now_ns:
     ret
 
 ; ----------------------------------------------------------------------------
+%define MGPU_ROOM_NS 15000000000
+; Require a positive remainder no greater than the original interval.
+; Preserve the read pointer and the pause budget across clock reads.
+%macro MGPU_CHECK_WINDOW 3
+    call mgpu_now_ns
+    test rax,rax
+    js %3
+    mov r11,%1
+    sub r11,rax
+    dec r11
+    mov rax,%2
+    cmp r11,rax
+    jae %3
+%endmacro
+
 ; mgpu_ring_reserve(rbp = &g_gpus[gpu], r10 = index of the packet about to be
 ; written) -> waits until the CP has read far enough that slot r10 & MASK holds
 ; no unread packet. The enqueue paths never checked: a step that queued more than
@@ -2981,6 +3007,12 @@ mgpu_ring_reserve:
     ; running a collective that waits on a peer whose packets the host has not kicked.
     call kfd_mgpu_kick_all
     mov r10,[rsp + 8]                   ; restore r10 (kick_all clobbers it)
+    call mgpu_now_ns
+    test rax,rax
+    js .failed
+    mov r8,MGPU_ROOM_NS
+    add r8,rax
+    jo .failed
     mov ecx,MGPU_RING_SPIN_MAX
 .spin:
     pause
@@ -2992,7 +3024,11 @@ mgpu_ring_reserve:
     cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
     jb .seen
     dec ecx
+    jz .failed
+    test ecx,1023
     jnz .spin
+    MGPU_CHECK_WINDOW r8,MGPU_ROOM_NS,.failed
+    jmp .spin
     ; No progress: never write over an unread packet. Fail sticky; the caller drops the
     ; packet and the next kfd_mgpu_sync_all returns -1.
 .failed:
@@ -3008,6 +3044,7 @@ mgpu_ring_reserve:
     stc
     ret
 .seen:
+    MGPU_CHECK_WINDOW r8,MGPU_ROOM_NS,.failed
     mov [rbp + GpuCtx.rd_cache],rdx
 .out:
     pop r11
@@ -3113,12 +3150,16 @@ kfd_mgpu_sync_all:
     call kfd_mgpu_kick_all
     PROF_HOST prof_host_begin, kp_n_wait, aligned
 
-    ; Wait for all GPUs to decrement amd_signal_t.value from 1 -> 0, at most
-    ; MGPU_SYNC_TIMEOUT_NS of wall-clock time (a fixed pause count varied 5-20 s with CPU)
+    ; All signals share a sampled interval and a fallback budget of
+    ; 65536 groups of 65536 unsuccessful polls across both queues.
     call mgpu_now_ns
+    test rax,rax
+    js .sync_fail
     mov rdx,MGPU_SYNC_TIMEOUT_NS
     add rax,rdx
+    jo .sync_fail
     mov [g_sync_deadline],rax
+    mov edx,65536
     xor r12d,r12d
 .wait_gpu:
     cmp r12d,[g_n_gpus]
@@ -3136,9 +3177,10 @@ kfd_mgpu_sync_all:
     pause
     dec ecx
     jnz .spin
-    call mgpu_now_ns
-    cmp rax,[g_sync_deadline]
-    jb .spin_outer
+    dec edx
+    jz .sync_fail
+    MGPU_CHECK_WINDOW [g_sync_deadline],MGPU_SYNC_TIMEOUT_NS,.sync_fail
+    jmp .spin_outer
 .sync_fail:
     ; A timed-out signal may still arrive. Never arm it a second time.
     mov dword [g_mgpu_fatal],1
@@ -3169,15 +3211,16 @@ kfd_mgpu_sync_all:
     pause
     dec ecx
     jnz .spin2
-    call mgpu_now_ns
-    cmp rax,[g_sync_deadline]
-    jb .spin2_outer
-    jmp .sync_fail
+    dec edx
+    jz .sync_fail
+    MGPU_CHECK_WINDOW [g_sync_deadline],MGPU_SYNC_TIMEOUT_NS,.sync_fail
+    jmp .spin2_outer
 .next_q2:
     mov dword [rbp + GpuCtx.queued_disps],0
     inc r12d
     jmp .wait_q2
 .ok_q:
+    MGPU_CHECK_WINDOW [g_sync_deadline],MGPU_SYNC_TIMEOUT_NS,.sync_fail
     lfence
     cmp dword [g_prof_on],0
     jne .prof_sync

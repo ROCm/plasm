@@ -95,7 +95,7 @@ typedef struct {
     OffloadOp *ops;
     RadixDemoteRec *recs;
     RestoreRec *restores;
-    uint32_t   ops_cap, rec_cap, rs_cap, ops_head, ops_count, _pad;
+    uint32_t   ops_cap, rec_cap, rs_cap, ops_head, ops_count, rid_epoch;
     uint64_t   inflight_bytes, max_inflight;
     uint64_t   stat_demoted, stat_demote_drop, stat_restored, stat_restores;
 } OffloadEngine;
@@ -131,11 +131,11 @@ extern void     kv_offload_plan_release(const OffloadPlanReq *req, const Offload
 extern int32_t  kv_offload_init(OffloadEngine *e);
 extern uint32_t kv_offload_demote(OffloadEngine *e, uint32_t need_full, uint32_t need_swa);
 extern uint32_t kv_offload_poll(OffloadEngine *e);
-extern int32_t  kv_offload_restore_begin(OffloadEngine *e, const OffloadPlanReq *req,
+extern int64_t  kv_offload_restore_begin64(OffloadEngine *e, const OffloadPlanReq *req,
                                          const OffloadPlan *plan, uint32_t *full, uint32_t *swa);
-extern uint32_t kv_offload_restore_state(OffloadEngine *e, uint32_t rid);
-extern int32_t  kv_offload_restore_finish(OffloadEngine *e, uint32_t rid);
-extern void     kv_offload_restore_cancel(OffloadEngine *e, uint32_t rid);
+extern uint32_t kv_offload_restore_state64(OffloadEngine *e, uint64_t rid);
+extern int32_t  kv_offload_restore_finish64(OffloadEngine *e, uint64_t rid);
+extern void     kv_offload_restore_cancel64(OffloadEngine *e, uint64_t rid);
 
 /* ---------------------------------------------------------------- fake copy queue
  * The HBM side is plane-separated like the DSv4 pools: page p of a pool is
@@ -468,20 +468,20 @@ static void test2_restore_roundtrip(void) {
     uint32_t k = plan(&r, &s, toks, NP * PAGE_TOKS + 3);
     assert(k == NP && s.plan.walk_pages == 4 && s.plan.host_pages == NP - 4 && !s.plan.approx);
     r.fq->allow = r.fq->executed;
-    int32_t rid = kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap);
-    assert(rid >= 0 && kv_offload_restore_state(&r.e, (uint32_t)rid) == 1);
+    int64_t rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
+    assert(rid >= 0 && kv_offload_restore_state64(&r.e, (uint64_t)rid) == 1);
     assert(r.e.ops_count == (NP - 4) + WIN_PAGES);
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)rid) == -2);        /* not ready */
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)rid) == -2);        /* not ready */
     /* the pinned HBM path survives a demote request meanwhile */
     kv_offload_demote(&r.e, 48, 0);
     assert(r.tree.live_nodes == 4);
     r.fq->allow = r.fq->executed + 3;
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_state(&r.e, (uint32_t)rid) == 1);
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)rid) == 1);
     r.fq->allow = UINT64_MAX;
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_state(&r.e, (uint32_t)rid) == 2);
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)rid) >= 0);
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)rid) == 2);
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)rid) >= 0);
     check_hit(&r, toks, NP, NP);
     uint32_t last;
     assert(radix_match_prefix(&r.tree, toks, NP * PAGE_TOKS, NULL, NULL, &last) == NP);
@@ -507,15 +507,15 @@ static void test3_cancel_and_refuse(void) {
     Restore s;
     assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
     r.fq->allow = r.fq->executed;
-    int32_t rid = kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap);
+    int64_t rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
     assert(rid >= 0);
     assert(kv_pool_free_count(&r.full) == 48 - NP);
-    kv_offload_restore_cancel(&r.e, (uint32_t)rid);
-    assert(kv_offload_restore_state(&r.e, (uint32_t)rid) == 3);
+    kv_offload_restore_cancel64(&r.e, (uint64_t)rid);
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)rid) == 3);
     assert(kv_pool_free_count(&r.full) == 48 - NP);           /* copies still writing */
     r.fq->allow = UINT64_MAX;
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_state(&r.e, (uint32_t)rid) == 0);
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)rid) == 0);
     assert(kv_pool_free_count(&r.full) == 48 && kv_pool_free_count(&r.swa) == 48);
     check_quiet(&r);
     /* refusal after 5 submits: the engine owns the plan.
@@ -524,14 +524,14 @@ static void test3_cancel_and_refuse(void) {
     assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
     r.fq->allow = r.fq->executed;
     r.fq->refuse_after = r.fq->submitted + 5;
-    rid = kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap);
-    assert(rid >= 0 && kv_offload_restore_state(&r.e, (uint32_t)rid) == 3);
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)rid) == -2);
-    kv_offload_restore_cancel(&r.e, (uint32_t)rid);          /* no-op */
-    assert(kv_offload_restore_state(&r.e, (uint32_t)rid) == 3);
+    rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
+    assert(rid >= 0 && kv_offload_restore_state64(&r.e, (uint64_t)rid) == 3);
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)rid) == -2);
+    kv_offload_restore_cancel64(&r.e, (uint64_t)rid);          /* no-op */
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)rid) == 3);
     r.fq->refuse_after = UINT64_MAX;
     /* the copies land in steps; the restore frees itself at the last one */
-    while (kv_offload_restore_state(&r.e, (uint32_t)rid) != 0) {
+    while (kv_offload_restore_state64(&r.e, (uint64_t)rid) != 0) {
         r.fq->allow = r.fq->executed + 1;
         kv_offload_poll(&r.e);
     }
@@ -543,7 +543,7 @@ static void test3_cancel_and_refuse(void) {
      * owns every pin of the plan */
     assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
     r.fq->refuse_after = r.fq->submitted;
-    assert(kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -1);
+    assert(kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -1);
     r.fq->refuse_after = UINT64_MAX;
     assert(r.hf.lru_count == r.hf.entries - s.plan.host_pages);
     assert(kv_pool_free_count(&r.full) == 48);
@@ -553,12 +553,12 @@ static void test3_cancel_and_refuse(void) {
     /* the same plan can be begun after a -1 */
     assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
     r.fq->refuse_after = r.fq->submitted;
-    assert(kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -1);
+    assert(kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -1);
     r.fq->refuse_after = UINT64_MAX;
-    rid = kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap);
+    rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
     assert(rid >= 0);
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)rid) >= 0);
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)rid) >= 0);
     check_hit(&r, toks, NP, NP);
     kv_offload_demote(&r.e, 48, 48);
     kv_offload_poll(&r.e);
@@ -567,34 +567,33 @@ static void test3_cancel_and_refuse(void) {
     assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
     uint32_t cap = r.e.ops_cap;
     r.e.ops_cap = 16;
-    assert(kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -3);
+    assert(kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -3);
     r.e.ops_cap = cap;
     kv_offload_plan_release(&s.req, &s.plan);
     check_quiet(&r);
-    /* u32 rid with garbage in the upper half of %rsi */
+    /* A handle with a different epoch cannot cancel the current copy. */
     {
-        uint32_t (*state64)(OffloadEngine *, uint64_t) = (uint32_t (*)(OffloadEngine *, uint64_t))(void *)kv_offload_restore_state;
-        int32_t (*finish64)(OffloadEngine *, uint64_t) = (int32_t (*)(OffloadEngine *, uint64_t))(void *)kv_offload_restore_finish;
-        void (*cancel64)(OffloadEngine *, uint64_t) = (void (*)(OffloadEngine *, uint64_t))(void *)kv_offload_restore_cancel;
         assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
         r.fq->allow = r.fq->executed;
-        rid = kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap);
+        rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
         assert(rid >= 0);
-        uint64_t junk = 0xDEADBEEF00000000ULL | (uint32_t)rid;
-        assert(state64(&r.e, junk) == 1);
-        assert(finish64(&r.e, junk) == -2);
-        cancel64(&r.e, junk);
-        assert(state64(&r.e, junk) == 3);
+        uint64_t junk = (1ULL << 32) | (uint64_t)rid;
+        assert(kv_offload_restore_state64(&r.e, junk) == 0);
+        assert(kv_offload_restore_finish64(&r.e, junk) == -2);
+        kv_offload_restore_cancel64(&r.e, junk);
+        assert(kv_offload_restore_state64(&r.e, rid) == 1);
+        kv_offload_restore_cancel64(&r.e, rid);
+        assert(kv_offload_restore_state64(&r.e, rid) == 3);
         r.fq->allow = UINT64_MAX;
         kv_offload_poll(&r.e);
-        assert(state64(&r.e, junk) == 0);
+        assert(kv_offload_restore_state64(&r.e, rid) == 0);
         check_quiet(&r);
     }
     /* no HBM room: -1, and the plan's pins stay with the caller */
     assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
     uint32_t hog[48], nh = 0;
     while (kv_pool_free_count(&r.full) > NP - 1) hog[nh++] = (uint32_t)kv_pool_alloc(&r.full);
-    assert(kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -1);
+    assert(kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap) == -1);
     assert(r.hf.lru_count == r.hf.entries - s.plan.host_pages);
     kv_offload_plan_release(&s.req, &s.plan);
     for (uint32_t i = 0; i < nh; i++) kv_pool_release(&r.full, hog[i]);
@@ -652,7 +651,7 @@ static void test4_soak(void) {
             assert(writing);
             lost++;
         }
-        int32_t rid = kv_offload_restore_begin(&r.e, &st.req, &st.plan, st.fullp, st.swap);
+        int64_t rid = kv_offload_restore_begin64(&r.e, &st.req, &st.plan, st.fullp, st.swap);
         if (rid < 0) {
             /* give the plan back, make room, plan again */
             kv_offload_plan_release(&st.req, &st.plan);
@@ -660,20 +659,20 @@ static void test4_soak(void) {
             r.fq->allow = UINT64_MAX;
             kv_offload_poll(&r.e);
             k = plan(&r, &st, toks[s], ntok);
-            rid = kv_offload_restore_begin(&r.e, &st.req, &st.plan, st.fullp, st.swap);
+            rid = kv_offload_restore_begin64(&r.e, &st.req, &st.plan, st.fullp, st.swap);
             retries++;
         }
         assert(rid >= 0);
         restores++;
         host_loads += st.plan.host_pages;
         /* copies land in random steps; demote pressure in between */
-        while (kv_offload_restore_state(&r.e, (uint32_t)rid) == 1) {
+        while (kv_offload_restore_state64(&r.e, (uint64_t)rid) == 1) {
             r.fq->allow = r.fq->executed + rnd(4);
             kv_offload_poll(&r.e);
             if (rnd(3) == 0) kv_offload_demote(&r.e, 40 + rnd(40), rnd(40));
         }
-        assert(kv_offload_restore_state(&r.e, (uint32_t)rid) == 2);
-        kv_offload_restore_finish(&r.e, (uint32_t)rid);
+        assert(kv_offload_restore_state64(&r.e, (uint64_t)rid) == 2);
+        kv_offload_restore_finish64(&r.e, (uint64_t)rid);
         if (k) { check_hit(&r, toks[s], nfull, k); exact_hits++; }
         /* the turn appends 1..3 pages, committed with a fresh window */
         uint32_t np = (len[s] > k ? len[s] : k) + 1 + rnd(3);
@@ -715,7 +714,7 @@ static void test5_trim_during_restore(void) {
     assert(s.plan.walk_pages == 12 && s.plan.host_pages == 4 && s.plan.win_first == 8);
     for (uint32_t i = 0; i < 4; i++) assert(s.src[i] == -1 && s.hbm_ref[i] != RADIX_NULL);
     r.fq->allow = r.fq->executed;                        /* hold the copies */
-    int32_t rid = kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap);
+    int64_t rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
     assert(rid >= 0);
     /* another request: 20 pages on the same path, then trim keep=8 */
     assert(commit_pages(&r, toks, NX));
@@ -724,7 +723,7 @@ static void test5_trim_during_restore(void) {
     assert(radix_swa_trim(&r.tree, last, 8) > 0);
     r.fq->allow = UINT64_MAX;
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)rid) >= 0);
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)rid) >= 0);
     check_hit(&r, toks, NP, NP);
     kv_offload_demote(&r.e, 64, 64);
     kv_offload_poll(&r.e);
@@ -751,10 +750,10 @@ static void test6_small_record_list(void) {
     assert(r.hf.entries == NP && r.hs.entries == WIN_PAGES);
     Restore s;
     assert(plan(&r, &s, toks, NP * PAGE_TOKS + 1) == NP);
-    int32_t rid = kv_offload_restore_begin(&r.e, &s.req, &s.plan, s.fullp, s.swap);
+    int64_t rid = kv_offload_restore_begin64(&r.e, &s.req, &s.plan, s.fullp, s.swap);
     assert(rid >= 0);
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)rid) >= 0);
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)rid) >= 0);
     check_hit(&r, toks, NP, NP);
     kv_offload_demote(&r.e, 64, 64);
     kv_offload_poll(&r.e);
@@ -779,23 +778,23 @@ static void test7_ids_pending_init(void) {
     Restore a, b;
     assert(plan(&r, &a, toks, NP * PAGE_TOKS + 1) == NP);
     r.fq->allow = r.fq->executed;
-    int32_t ida = kv_offload_restore_begin(&r.e, &a.req, &a.plan, a.fullp, a.swap);
+    int64_t ida = kv_offload_restore_begin64(&r.e, &a.req, &a.plan, a.fullp, a.swap);
     assert(ida >= 0);
-    kv_offload_restore_cancel(&r.e, (uint32_t)ida);
+    kv_offload_restore_cancel64(&r.e, (uint64_t)ida);
     r.fq->allow = UINT64_MAX;
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_state(&r.e, (uint32_t)ida) == 0);
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)ida) == 0);
     assert(plan(&r, &b, toks, NP * PAGE_TOKS + 1) == NP);
     r.fq->allow = r.fq->executed;
-    int32_t idb = kv_offload_restore_begin(&r.e, &b.req, &b.plan, b.fullp, b.swap);
+    int64_t idb = kv_offload_restore_begin64(&r.e, &b.req, &b.plan, b.fullp, b.swap);
     assert(idb >= 0 && idb != ida && (idb & 0xFFFF) == (ida & 0xFFFF));   /* same slot, new id */
-    assert(kv_offload_restore_state(&r.e, (uint32_t)ida) == 0);           /* not B's state */
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)ida) == -2);
-    kv_offload_restore_cancel(&r.e, (uint32_t)ida);                       /* must not touch B */
-    assert(kv_offload_restore_state(&r.e, (uint32_t)idb) == 1);
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)ida) == 0);           /* not B's state */
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)ida) == -2);
+    kv_offload_restore_cancel64(&r.e, (uint64_t)ida);                       /* must not touch B */
+    assert(kv_offload_restore_state64(&r.e, (uint64_t)idb) == 1);
     r.fq->allow = UINT64_MAX;
     kv_offload_poll(&r.e);
-    assert(kv_offload_restore_finish(&r.e, (uint32_t)idb) >= 0);
+    assert(kv_offload_restore_finish64(&r.e, (uint64_t)idb) >= 0);
     check_hit(&r, toks, NP, NP);
     /* refused begins burn no generation: 40,000 refusals
      * on the slot, then one admission -> exactly one generation later */
@@ -806,15 +805,15 @@ static void test7_ids_pending_init(void) {
         assert(plan(&r, &c, toks, NP * PAGE_TOKS + 1) == NP);
         for (int i = 0; i < 40000; i++) {
             r.fq->refuse_after = r.fq->submitted;
-            assert(kv_offload_restore_begin(&r.e, &c.req, &c.plan, c.fullp, c.swap) == -1);
+            assert(kv_offload_restore_begin64(&r.e, &c.req, &c.plan, c.fullp, c.swap) == -1);
         }
         r.fq->refuse_after = UINT64_MAX;
-        int32_t idc = kv_offload_restore_begin(&r.e, &c.req, &c.plan, c.fullp, c.swap);
+        int64_t idc = kv_offload_restore_begin64(&r.e, &c.req, &c.plan, c.fullp, c.swap);
         assert(idc >= 0 && (idc & 0xFFFF) == (idb & 0xFFFF) && (idc >> 16) == (idb >> 16) + 1);
-        assert(kv_offload_restore_state(&r.e, (uint32_t)ida) == 0);
-        assert(kv_offload_restore_state(&r.e, (uint32_t)idb) == 0);
+        assert(kv_offload_restore_state64(&r.e, (uint64_t)ida) == 0);
+        assert(kv_offload_restore_state64(&r.e, (uint64_t)idb) == 0);
         kv_offload_poll(&r.e);
-        assert(kv_offload_restore_finish(&r.e, (uint32_t)idc) >= 0);
+        assert(kv_offload_restore_finish64(&r.e, (uint64_t)idc) >= 0);
         check_hit(&r, toks, NP, NP);
     }
     /* (2) demote(goal) twice before the copies land evicts no extra page.

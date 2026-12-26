@@ -11,15 +11,19 @@ test: test_kv_xfer k_dsv41_seg_copy.bin
 
 blob: k_dsv41_seg_copy.bin
 
-# The deployed source is the checked-in assembly. Regenerate it explicitly
-# with a matching ROCm installation after changing the reference kernel.
 k_dsv41_seg_copy.bin: k_dsv41_seg_copy.asm
 	$(NASM) -f bin $< -o $@
 
-regen: dsv41_seg_copy.cpp dsv41_seg_copy.h header.txt
-	$(CLANG) $(FLAGS) -c dsv41_seg_copy.cpp -o seg_copy.co
-	cd .. && NASM=$(NASM) python3 -I ../../../tools/co2plasm.py offload/seg_copy.co k_dsv41_seg_copy \
-	    offload/k_dsv41_seg_copy.asm --blob offload/k_dsv41_seg_copy.bin --header offload/header.txt --verify
+# A compiler change can alter both descriptor and instructions. Compare
+# freshly assembled bytes without replacing either deployed input.
+regen: dsv41_seg_copy.cpp dsv41_seg_copy.h header.txt k_dsv41_seg_copy.asm
+	@set -eu; mkdir -p build; out=$$(mktemp -d build/regen.XXXXXXXX); \
+	echo "Segment copy trial in $$out"; \
+	$(CLANG) $(FLAGS) -c dsv41_seg_copy.cpp -o "$$out/seg_copy.co"; \
+	NASM=$(NASM) python3 -I ../../../../tools/co2plasm.py "$$out/seg_copy.co" k_dsv41_seg_copy \
+	    "$$out/k_dsv41_seg_copy.asm" --blob "$$out/k_dsv41_seg_copy.bin" --header header.txt --verify; \
+	$(NASM) -f bin k_dsv41_seg_copy.asm -o "$$out/committed.bin"; \
+	cmp "$$out/committed.bin" "$$out/k_dsv41_seg_copy.bin"
 
 seg_copy_cpu.o: dsv41_seg_copy.cpp dsv41_seg_copy.h
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -DSEG_CPU -c -o $@ dsv41_seg_copy.cpp

@@ -158,6 +158,15 @@ theorem separate_signature {m : Matrix} (h : valid m = true) {i j b : Nat} (rows
     (col : b < m.bytes) : i * m.stride + b < j * m.stride :=
   @separate m h i j b rows col
 
+theorem admitted_slot_signature {m : Matrix} {sent allocated arg : Nat}
+    {expected actual : Nat × Nat × Nat × Nat}
+    (ok : admit m sent allocated arg expected actual = true) :
+    sent < m.rows ∧ allocated = sent + 1 ∧ actual = expected ∧
+    arg = m.storage.base + sent * m.stride ∧
+    (∀ b, b < m.bytes → arg + b < m.storage.base + m.storage.size ∧ arg + b < 2^64) ∧
+    (∀ i b, i < sent → b < m.bytes → m.storage.base + i * m.stride + b < arg) :=
+  @admitted_slot m sent allocated arg expected actual ok
+
 end Plasm.Layout
 
 namespace Plasm.Partitions
@@ -400,6 +409,44 @@ theorem wait_open_exact_signature (first second : Bool) (s ns t nt : Nat) :
       t * 1000000000 + nt < s * 1000000000 + ns + 15000000000 :=
   @wait_open_exact first second s ns t nt
 
+theorem window_open_exact_signature (budget : Nat) (first second : Bool)
+    (s ns t nt : Nat) :
+    windowOpen budget first second s ns t nt = true ↔
+      first = true ∧ second = true ∧ ns < 1000000000 ∧ nt < 1000000000 ∧
+      s * 1000000000 + ns + budget < 2^63 ∧
+      s * 1000000000 + ns ≤ t * 1000000000 + nt ∧
+      t * 1000000000 + nt < s * 1000000000 + ns + budget :=
+  @window_open_exact budget first second s ns t nt
+
+theorem mirror_progress_signature (stepId : Nat) (drained : Bool) (budget : Nat) (reads : List (Option Nat)) :
+    let result := mirrorWait stepId drained budget reads
+    result.2 ≤ budget ∧ (result.1 = 1 →
+      (0 < budget → result.2 = budget → drained = true) ∧
+      ∃ acc, reads[result.2]? = some (some acc) ∧ stepId ≤ acc + 1) :=
+  @mirror_progress stepId drained budget reads
+
+theorem engine_fence_order_signature (cap floor w size reserve seq : Nat) (result : Nat × Nat)
+    (h : engineFence cap floor w size reserve seq = some result) :
+    seq < result.2 ∧ result.2 < 2^64 ∧ result.1 + reserve < 2^64 ∧
+    w + size ≤ result.1 ∧
+    (take cap floor w size size reserve = none → seq + 1 < result.2) :=
+  @engine_fence_order cap floor w size reserve seq result h
+
+theorem drains_exact_signature (previous : Nat) (plan : List Nat) (observed : List (Nat × Nat))
+    (ok : drains previous plan observed = true) :
+    observed.map Prod.fst = plan ∧
+    (∀ e ∈ observed, 0 < e.1 ∧ previous < e.2 ∧ e.2 < 2^64) ∧
+    observed.Pairwise (fun a b => a.2 < b.2) :=
+  @drains_exact previous plan observed ok
+
+theorem owner_failure_signature (policy : Policy) (cap : Nat) (s : State)
+    (lost : s.lost = true) (idle : s.completed = s.written) :
+    let q := quiesce s
+    let finish := step policy cap q.1 .finish
+    q = (s, .failed) ∧ finish = ({s with lost := false}, .failed) ∧
+      step policy cap finish.1 .finish = (finish.1, .success) :=
+  @owner_failure policy cap s lost idle
+
 end Plasm.Ring
 
 namespace Plasm.Batch
@@ -410,6 +457,29 @@ theorem exact_commit_signature {old pending accepted : Nat} {out : Commit}
     out.length + 15 < 2^32 ∧ out.length ≤ out.pages * 16 ∧
     out.pages * 16 < out.length + 16 ∧ out.pages ≤ ceilDiv (old + pending) 16 :=
   @exact_commit old pending accepted out ok
+
+theorem checkpoint_exact_signature (capacity pos current : Nat) (a b c : Bool)
+    (next slot : Nat) (ok : checkpoint capacity pos current a b c = some (next, slot)) :
+    0 < pos ∧ pos < next ∧ next ≤ pos + 4 ∧ next ≤ capacity ∧ next < 2^32 ∧
+    (pos + 1 < next ↔ a = true) ∧
+    (pos + 2 < next ↔ a = true ∧ b = true) ∧
+    (pos + 3 < next ↔ a = true ∧ b = true ∧ c = true) ∧
+    slot = (current + (next - pos)) % 5 ∧ slot < 5 ∧ slot ≠ current :=
+  @checkpoint_exact capacity pos current a b c next slot ok
+
+theorem checkpoint_admits_signature (capacity pos current : Nat) (a b c : Bool) :
+    (checkpoint capacity pos current a b c).isSome = true ↔
+    0 < pos ∧ pos + 4 ≤ capacity ∧ capacity < 2^32 ∧ current < 5 :=
+  @checkpoint_admits capacity pos current a b c
+
+theorem draft_output_exact_signature (accepted budget stop : Nat) (ready : Bool) :
+    let out := draftOutput accepted budget stop ready
+    out.1 ≤ accepted ∧ out.1 ≤ budget ∧ out.1 ≤ stop ∧
+    (out.2 = true ↔ accepted < budget ∧ accepted ≤ stop ∧ ready = true) ∧
+    (out.2 = true → out.1 = accepted) ∧
+    (budget ≤ accepted ∨ stop < accepted → out.1 = min budget stop) ∧
+    (accepted < budget → accepted ≤ stop → ready = false → out.1 = 0) :=
+  @draft_output_exact accepted budget stop ready
 
 theorem exact_hit_signature {query cached resident : List Nat} {window : Nat}
     (ok : hit query cached resident window = true) :
@@ -467,6 +537,22 @@ theorem no_wrap_signature (s : State) (es : List Event) :
 theorem stale_cancel_signature {old : Nat} {s : State} (stale : old < s.generation) (es : List Event) :
     step (run step s es) (.cancel old) = (run step s es, .denied) :=
   @stale_cancel old s stale es
+
+theorem handle_fields_signature {epoch slot generation id : Nat}
+    (ok : restoreHandle epoch slot generation = some id) :
+    0 < id ∧ id < 2^63 ∧ id / 2^32 = epoch ∧
+    restoreId slot generation = some (id % 2^32) :=
+  @handle_fields epoch slot generation id ok
+
+theorem epoch_separation_signature {e e' slot gen slot' gen' id : Nat}
+    (first : restoreHandle e slot gen = some id) (later : e < e') :
+    restoreHandle e' slot' gen' ≠ some id :=
+  @epoch_separation e e' slot gen slot' gen' id first later
+
+theorem renewal_epoch_signature {epoch held copies e : Nat} {slots next : List State} :
+    renewHandles epoch held copies slots = some (e, next) ↔
+    epoch + 1 < 2^31 ∧ e = epoch + 1 ∧ renew held copies slots = some next :=
+  @renewal_epoch epoch held copies e slots next
 
 theorem restore_id_fields_signature {slot generation id : Nat}
     (ok : restoreId slot generation = some id) :
@@ -656,6 +742,11 @@ theorem fixed_batch_signature (required sent : Nat) (checks : List Bool) :
     fixedBatch required sent checks = true ↔
       sent + checks.length = required ∧ ∀ check ∈ checks, check = true :=
   fixed_batch required sent checks
+
+theorem scheduled_batch_signature (plan : List Submission) (attempts : List (Submission × Bool)) :
+    scheduledBatch plan attempts = true ↔
+      plan ≠ [] ∧ plan = attempts.map Prod.fst ∧ ∀ item ∈ attempts, item.2 = true :=
+  scheduled_batch plan attempts
 
 theorem one_snapshot_signature {c : Config} {s : State} {key : Token} {i n lds : Nat}
     {room flush : Bool} {r : Record} (h : Valid c s)

@@ -17,7 +17,7 @@ import efi_stack
 import kbundle
 import plasm_prof_report
 import x86_call_clobber as x86
-from x86_stack import check_calls, engine_slots
+from x86_stack import check_batch_calls, check_calls, engine_slots
 
 CALLER = r"""
 #include <stdint.h>
@@ -40,7 +40,7 @@ PAGE_ID = r"""
 #include <assert.h>
 extern void kv_pool_init(void *, uint32_t, void *);
 extern int kv_pool_alloc(void *);
-extern int kv_pool_retain(void *, uint64_t);
+extern int kv_pool_try_retain(void *, uint64_t);
 extern int kv_pool_release(void *, uint64_t);
 int main(void) {
     uint64_t pool[4];
@@ -50,11 +50,11 @@ int main(void) {
     kv_pool_init(pool, 2, arena);
     assert(kv_pool_alloc(pool) == 0);
     assert(kv_pool_alloc(pool) == 1);
-    assert(kv_pool_retain(pool, high | 1) == 1);
+    assert(kv_pool_try_retain(pool, high | 1) == 1);
     assert(kv_pool_release(pool, high | 1) == 0);
     assert(kv_pool_release(pool, high | 2) == 0);
     assert(arena[6] == 1 && arena[7] == 0xa55a);
-    assert(kv_pool_retain(pool, high | 2) == 0);
+    assert(kv_pool_try_retain(pool, high | 2) == 0);
     assert(arena[6] == 1 && arena[7] == 0xa55a);
     assert(kv_pool_release(pool, high | 1) == 1);
     assert(kv_pool_alloc(pool) == 1);
@@ -124,6 +124,64 @@ def check_runtime_memory(obj):
 
 
 class StackAlignment(unittest.TestCase):
+    def test_batch_calls(self):
+        arch = Path("arch/gfx1250")
+        includes = ("toolchain/isa", arch / "runtime", "tools/prof", "serving")
+        muse = arch / "engines/muse_spark/serving"
+        ergo = arch / "engines/ergo/serve"
+        tp = ("MS_SPX_TP4",)
+        profile = ("CB_PROFILE",)
+        options = ("CB_S3", "CB_S4", "CB_S7", "CB_D3", "CB_DECODE_KNOBS", "CB_KV_SWA_128K", "CB_META_VRAM")
+        base = tp + ("KV_SWA_WINDOW_DEFAULT=512", "CB_H1")
+        default = base + ("ERGO_MOE_TEP4", "ERGO_SHARED_TOKPAR", "ERGO_SHTP_MIN_M=192")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for path, configs in (
+                (muse, ((), profile, tp, tp + profile, tp + profile + options)),
+                (ergo, (base, default)),
+            ):
+                for flags in configs:
+                    for kind in ("serve", "batch"):
+                        with self.subTest(path=path, flags=flags, kind=kind):
+                            src = f"ergo_{kind}.asm" if path == ergo else f"muse_{kind}_816b.asm"
+                            dirs = (path, path.parent, *includes)
+                            out = assemble(folder, path / src, includes=dirs, defines=flags)
+                            obj = x86.Obj(str(out))
+                            count = check_batch_calls(obj, ergo=path == ergo, server=kind == "serve")
+                            self.assertGreater(count, 200)
+                            self.assertEqual(count, sum(ins.mnemonic == "call" for ins in obj.insns))
+
+    def test_batch_call_controls(self):
+        arch = Path("arch/gfx1250")
+        muse = arch / "engines/muse_spark/serving"
+        dirs = (muse, muse.parent, "toolchain/isa", arch / "runtime", "tools/prof", "serving")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for server, routine, change, fault, reason in (
+                (True, "muse_serve_loop", "sub     rsp, 8", "sub     rsp, 0", "misaligned call"),
+                (True, "sv_cb_run_engine", "kps_http, aligned", "kps_http", "misaligned call"),
+                (False, "muse_cb_dflash2_step", "sub     rsp, 56", "sub     rsp, 48", "misaligned call"),
+                (False, "muse_cb_dflash2_step", "rsi, [rsp + 48]", "rsi, [rsp + 40]", "incorrect draft"),
+                (False, "cb_disp_gemm_fp8_opt", "rax, [rsp + 136]", "rax, [rsp + 128]", "incoming stack"),
+                (
+                    False,
+                    "muse_cb_forward_816b",
+                    "mov     r13, rsp",
+                    "mov r13, rsp\n    xor r13d, r13d",
+                    "overwritten frame",
+                ),
+            ):
+                with self.subTest(routine=routine, change=change):
+                    src = "muse_serve_816b.asm" if server else "muse_batch_816b.asm"
+                    source = (ROOT / muse / src).read_text()
+                    start = source.index(f"\n{routine}:\n")
+                    pos = source.index(change, start)
+                    path = folder / src
+                    path.write_text(source[:pos] + fault + source[pos + len(change) :])
+                    obj = assemble(folder, path, includes=dirs, defines=("MS_SPX_TP4", "CB_PROFILE"))
+                    with self.assertRaisesRegex(AssertionError, reason):
+                        check_batch_calls(x86.Obj(str(obj)), ergo=False, server=server)
+
     def test_efi_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -146,7 +204,7 @@ class StackAlignment(unittest.TestCase):
             for field in ("SWAP_SCRATCH", "WRONG_SOURCE"):
                 with self.subTest(field=field), self.assertRaisesRegex(AssertionError, "wrong saved register"):
                     check(**{field: 1})
-            for field in ("WRONG_DEST", "OMIT_POP"):
+            for field in ("WRONG_DEST", "OMIT_POP", "EXTRA_POP"):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, "scratch transfer"):
                     check(**{field: 1})
             with self.assertRaisesRegex(ValueError, "wrong Qwen4 tap frame"):
@@ -300,7 +358,7 @@ class StackAlignment(unittest.TestCase):
     def test_serving_and_core(self):
         modules = {"http_epoll", "kv_host_tier", "kv_offload", "paged_kv", "radix_tree", "scheduler"}
         sources = [
-            *(ROOT / f"hotswap/{name}.asm" for name in ("hotswap_core", "managed", "supervisor")),
+            *(ROOT / f"hotswap/{name}.asm" for name in ("hotswap_core", "managed", "supervisor", "plan_supervisor")),
             ROOT / "tools/prof/plasm_prof.asm",
             *(ROOT / f"serving/{name}.asm" for name in sorted(modules)),
         ]
@@ -311,15 +369,15 @@ class StackAlignment(unittest.TestCase):
                 code = x86.Obj(str(obj))
                 check_calls(code)
                 for i, ins in enumerate(code.insns):
-                    # Local calls to host_tier_pin have no external relocation.
+                    # Local calls to host_tier_try_pin have no external relocation.
                     callee = ins.extern or code.syms.get(ins.target)
-                    if callee in ("kv_pool_retain", "radix_pin_path", "host_tier_pin"):
+                    if callee in ("kv_pool_try_retain", "radix_try_pin_path", "host_tier_try_pin"):
                         test, branch = code.insns[i + 1 : i + 3]
                         self.assertEqual(ins.mnemonic, "call")
                         self.assertEqual(test.text, "test eax,eax")
                         self.assertIn(branch.target, code.index)
                         edge = src.stem, branch.mnemonic, code.where(branch.target)
-                        if callee == "kv_pool_retain":
+                        if callee == "kv_pool_try_retain":
                             retains.append(edge)
                         else:
                             pins.append((callee, *edge))
@@ -341,12 +399,38 @@ class StackAlignment(unittest.TestCase):
         self.assertEqual(
             pins,
             [
-                ("host_tier_pin", "kv_host_tier", "je", "host_tier_lookup_run.done"),
-                ("host_tier_pin", "kv_host_tier", "je", "kv_offload_plan_restore.undo_window"),
-                ("radix_pin_path", "kv_host_tier", "je", "kv_offload_plan_restore.undo_plan"),
-                ("radix_pin_path", "scheduler", "jne", "sched_build_batch_rr.admit_done_match"),
+                ("host_tier_try_pin", "kv_host_tier", "je", "host_tier_lookup_run.done"),
+                ("host_tier_try_pin", "kv_host_tier", "je", "kv_offload_plan_restore.undo_window"),
+                ("radix_try_pin_path", "kv_host_tier", "je", "kv_offload_plan_restore.undo_plan"),
+                ("radix_try_pin_path", "scheduler", "jne", "sched_build_batch_rr.admit_done_match"),
             ],
         )
+
+        # An old void caller must not silently bind to an acquisition that can refuse.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            objs = [assemble(folder, Path(f"serving/{name}.asm"), includes=["serving"]) for name in sorted(modules)]
+            for old, new in [
+                ("kv_pool_retain", "kv_pool_try_retain"),
+                ("host_tier_pin", "host_tier_try_pin"),
+                ("radix_pin_path", "radix_try_pin_path"),
+                ("kv_offload_restore_begin", "kv_offload_restore_begin64"),
+                ("kv_offload_restore_cancel", "kv_offload_restore_cancel64"),
+                ("kv_offload_restore_finish", "kv_offload_restore_finish64"),
+                ("kv_offload_restore_state", "kv_offload_restore_state64"),
+            ]:
+                for name in (new, old):
+                    probe = folder / "client.asm"
+                    probe.write_text(f"bits 64\nextern {name}\nglobal _start\n_start: jmp {name}\n")
+                    obj = assemble(folder, probe)
+                    result = subprocess.run(
+                        ["ld", "-o", folder / "client", obj, *objs], capture_output=True, text=True, check=False
+                    )
+                    if name == new:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(name, result.stderr)
 
     def test_stack_controls(self):
         # Keep the call aligned and change only the return depth. A
@@ -420,6 +504,7 @@ class StackAlignment(unittest.TestCase):
 
             check(source)
             for good, bad, error in (
+                (".rb_ok: push rax", ".rb_ok: push rdx", "missing ring save"),
                 (layer, "mov rax,[rsp+8]", "layer or ring"),
                 ("mov eax,[rsp+8]", "mov eax,[rsp]", "layer or ring"),
                 ("qword [rsp]", "qword [rsp+8]", "outgoing FP8"),
@@ -437,11 +522,15 @@ class StackAlignment(unittest.TestCase):
             ("sub rsp,8\n push rdx\n call helper\n pop rax\n add rsp,8\n ud2", None),
             ("push rdx\n sub rsp,8\n call helper\n pop rax\n add rsp,8\n ud2", "pop without push"),
             ("push r12\n push r13\n call helper\n pop r12\n pop r13\n ud2", "wrong saved register"),
-            ("push r12\n push r13\n call helper\n pop r13\n pop r12\n ud2", None),
+            ("push r12\n push r13\n call helper\n pop r13\n pop r12\n call helper\n ud2", None),
             # The two branches reach the same instruction with the same
             # depth but only one has saved the register that will be read.
             ("jz bad\n push r12\n jmp join\nbad: sub rsp,8\njoin: pop r12\n call helper\n ud2", "pop without push"),
             ("push r12\n add rsp,8\n sub rsp,8\n pop r12\n call helper\n ud2", "pop without push"),
+            ("push r15\n sub rsp,8\n mov [rsp],rax\n add rsp,8\n pop r15\n call helper\n ud2", None),
+            ("push r15\n sub rsp,8\n mov [rsp+8],rax\n add rsp,8\n pop r15\n call helper\n ud2", "overwrite"),
+            ("push r12\n sub rsp,8\n mov [rsp+5],eax\n add rsp,8\n pop r12\n call helper\n ud2", "overwrite"),
+            ("push rbx\n mov byte [rsp+7],0\n pop rbx\n call helper\n ud2", "overwrite"),
             ("bsf eax,eax\n call helper\n ud2", None),
             ("bsf rsp,rax\n call helper\n ud2", "bsf"),
             ("sub rsp,8\n call helper\n ud2", "misaligned call"),

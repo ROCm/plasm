@@ -42,6 +42,10 @@ puts:
     pop rax
 %endif
 amd_field_reg:
+%ifdef EXTRA_POP
+    push rdi
+    pop rdi
+%endif
 %ifdef WRONG_SOURCE
     push rdx
 %else

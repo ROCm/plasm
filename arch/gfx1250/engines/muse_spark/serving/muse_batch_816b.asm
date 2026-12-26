@@ -1937,7 +1937,9 @@ cb_plan_s4:
 ; Neither S4 nor this control changes the one-split direct BF16 path.
 cb_select_s4:
 %ifdef MS_SPX_TP4
+    sub     rsp, 8
     call    cb_pick_swa_kid
+    lea     rsp, [rsp + 8]
 %else
     mov     esi, CK_GQA_MIXED_SPLITKV_FP8
 %endif
@@ -2285,17 +2287,23 @@ cb_pick_moe_dn_wgs_lds:
     ret
 
 cb_v11_dn_wgs:
+    sub     rsp, 8
     call    cb_pick_moe_dn_wgs_lds
+    lea     rsp, [rsp + 8]
     mov     eax, edx
     ret
 
 cb_v11_dn_lds:
+    sub     rsp, 8
     call    cb_pick_moe_dn_wgs_lds
+    lea     rsp, [rsp + 8]
     mov     eax, r9d
     ret
 
 cb_v11_dn_gridx:
+    sub     rsp, 8
     call    cb_pick_moe_dn_wgs_lds
+    lea     rsp, [rsp + 8]
     mov     eax, ecx
     ret
 
@@ -2453,6 +2461,7 @@ cb_prof_now_ns:
 
 ; edi = M
 cb_prof_check_start:
+    sub     rsp, 8
     mov     dword [cb_prof_active], 0
     xor     ecx, ecx
     cmp     edi, 6
@@ -2498,8 +2507,10 @@ cb_prof_check_start:
     mov     [cb_prof_t0], rax
 .already:
     xor     eax, eax
+    lea     rsp, [rsp + 8]
     ret
 .fault:
+    lea     rsp, [rsp + 8]
     ret
 
 ; edi = slot (0..8)
@@ -2534,6 +2545,7 @@ cb_prof_dump:
     je      .skip
     push    rbx
     push    r12
+    sub     rsp, 8
     lea     rdi, [m_prof_hdr]
     call    muse_print_str
     mov     edi, [cb_prof_M]
@@ -2563,6 +2575,7 @@ cb_prof_dump:
     lea     rdi, [m_cb_nl]
     call    muse_print_str
     mov     dword [cb_prof_active], 0
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
 .skip:
@@ -2583,6 +2596,7 @@ cb_prof_dump:
 
 %ifdef CB_PROFILE
 cb_prof_sub_start:
+    sub     rsp, 8
     cmp     dword [cb_prof_active], 0
     je      .sk
     call    kfd_mgpu_sync_all
@@ -2592,8 +2606,10 @@ cb_prof_sub_start:
     mov     [cb_prof_sub_t0], rax
 .sk:
     xor     eax, eax
+    lea     rsp, [rsp + 8]
     ret
 .fault:
+    lea     rsp, [rsp + 8]
     ret
 
 ; edi = sub_slot (0..7)
@@ -2628,6 +2644,7 @@ cb_prof_sub_dump:
     je      .sk
     push    rbx
     push    r12
+    sub     rsp, 8
     lea     rdi, [m_prof_sub_hdr]
     call    muse_print_str
     mov     edi, [cb_prof_M]
@@ -2654,6 +2671,7 @@ cb_prof_sub_dump:
 .end:
     lea     rdi, [m_cb_nl]
     call    muse_print_str
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
 .sk:
@@ -2971,6 +2989,7 @@ cb_trace_stamp_off:
     ret
 
 cb_print_v9_cfg:
+    sub     rsp, 8
     lea     rdi, [m_v9_cfg_hdr]
     call    muse_print_str
     mov     edi, [cb_vram_contig_cfg]
@@ -3245,10 +3264,12 @@ cb_print_v9_cfg:
     call    muse_print_dec
     lea     rdi, [m_cb_nl]
     call    muse_print_str
+    lea     rsp, [rsp + 8]
     ret
 
 ; Print v16 dispatch coverage & fallback counters (called on clean shutdown)
 muse_cb_print_v16_stats:
+    sub     rsp, 8
     lea     rdi, [m_v16_st_hdr]
     call    muse_print_str
 %ifdef MS_SPX_TP4
@@ -3358,7 +3379,7 @@ muse_cb_print_v16_stats:
 %ifdef MS_SPX_TP4
     cmp     dword [cb_v16_timing_en], 0
     je      .v16_tm_done
-    push    rbx
+    mov     [rsp], rbx
     mov     rbx, [cb_v16_t_steps]
     lea     rdi, [m_v16_tm_hdr]
     call    muse_print_str
@@ -3432,14 +3453,16 @@ muse_cb_print_v16_stats:
 
     lea     rdi, [m_cb_nl]
     call    muse_print_str
-    pop     rbx
+    mov     rbx, [rsp]
 .v16_tm_done:
 %endif
     call    muse_cb_print_v17_stats
+    lea     rsp, [rsp + 8]
     ret
 
 ; Print v17 fused kernel dispatch counters (called on clean shutdown)
 muse_cb_print_v17_stats:
+    sub     rsp, 8
     lea     rdi, [m_v17_st_hdr]
     call    muse_print_str
 %ifdef MS_SPX_TP4
@@ -3467,10 +3490,12 @@ muse_cb_print_v17_stats:
     lea     rdi, [m_cb_nl]
     call    muse_print_str
     call    muse_cb_print_v18_stats
+    lea     rsp, [rsp + 8]
     ret
 
 ; Print v18 dispatch counters (called on clean shutdown)
 muse_cb_print_v18_stats:
+    sub     rsp, 8
     lea     rdi, [m_v18_st_hdr]
     call    muse_print_str
 %ifdef MS_SPX_TP4
@@ -3498,6 +3523,7 @@ muse_cb_print_v18_stats:
     lea     rdi, [m_cb_nl]
     call    muse_print_str
     call    muse_cb_print_v19_stats
+    lea     rsp, [rsp + 8]
     ret
 
 ; Set v19 EP Ring-1 loader state (called by muse_main after st_load_model_dir, before muse_cb_init)
@@ -3515,6 +3541,7 @@ muse_cb_set_ep_ring_state:
 
 ; Print v19 EP Ring-1 dispatch & fallback counters (called on clean shutdown)
 muse_cb_print_v19_stats:
+    sub     rsp, 8
     lea     rdi, [m_v19_st_hdr]
     call    muse_print_str
 %ifdef MS_SPX_TP4
@@ -3533,6 +3560,7 @@ muse_cb_print_v19_stats:
     call    muse_print_dec
     lea     rdi, [m_cb_nl]
     call    muse_print_str
+    lea     rsp, [rsp + 8]
     ret
 
 ; Strict unsigned decimal parser: rdi = NUL-terminated ASCII string
@@ -3568,6 +3596,7 @@ cb_parse_u32:
 cb_parse_fp8_kv_env:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     dword [cb_fp8_kv_enabled], 0        ; default OFF until verified; flip after A/B
     mov     dword [cb_4wg_enabled], 1           ; default ON on TP4 (PLASM_CB_4WG=0 to disable)
     mov     dword [cb_df_top1_raw], 1           ; main 16fce6a default ON (PLASM_CB_DF_TOP1_RAW=0 restores softcap compare)
@@ -4461,6 +4490,7 @@ cb_parse_fp8_kv_env:
     mov     eax, SYS_write
     syscall
 .env_done:
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -4480,6 +4510,7 @@ muse_cb_init:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8                  ; call alignment and temporary save slot
 
     call    cb_parse_fp8_kv_env
 %ifdef MS_SPX_TP4
@@ -4929,18 +4960,18 @@ muse_cb_init:
 .fail_oom:
     mov     rax, -12
 .fail:
-    push    rax
+    mov     [rsp], rax
     lea     rdi, [m_cb_init_err]
     call    muse_print_str
-    pop     rax
-    push    rax
+    mov     rax, [rsp]
     movsxd  rdi, eax
     neg     rdi
     call    muse_print_dec
     lea     rdi, [m_cb_nl]
     call    muse_print_str
-    pop     rax
+    mov     rax, [rsp]
 .ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
@@ -6746,14 +6777,14 @@ cb_disp_gemm_bf16:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24
+    sub     rsp, 32
     mov     ebx, edi                ; g
     mov     r12, rsi                ; C_out
     mov     r13, rdx                ; A_bf16
     mov     r14, rcx                ; B_bf16
     mov     [rsp + 0], r8d          ; M
     mov     [rsp + 4], r9d          ; N
-    mov     eax, [rsp + 24 + 40 + 8] ; K (5 pushes=40, sub=24, ret=8)
+    mov     eax, [rsp + 32 + 40 + 8] ; K (5 pushes=40, sub=32, ret=8)
     mov     [rsp + 8], eax
 
     mov     edi, ebx
@@ -6790,7 +6821,7 @@ cb_disp_gemm_bf16:
     mov     r9d, 55296
     call    kfd_mgpu_enqueue
 
-    add     rsp, 24
+    add     rsp, 32
     pop     r15
     pop     r14
     pop     r13
@@ -6810,7 +6841,7 @@ cb_disp_gemm_bf16_opt:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 32
+    sub     rsp, 40
     ; [rsp+0]=M, [rsp+4]=N, [rsp+8]=K, [rsp+12]=out_bf16, [rsp+16]=sk, [rsp+20]=base_wgs
     mov     ebx, edi                ; g
     mov     r12, rsi                ; C_out
@@ -6818,10 +6849,10 @@ cb_disp_gemm_bf16_opt:
     mov     r14, rcx                ; B_bf16
     mov     [rsp + 0], r8d          ; M
     mov     [rsp + 4], r9d          ; N
-    ; 6 pushes = 48, sub 32 = 80, ret = 8 -> arg7 at [rsp+88], arg8 at [rsp+96]
-    mov     eax, [rsp + 88]
-    mov     [rsp + 8], eax          ; K
+    ; 6 pushes = 48, sub 40 = 88, ret = 8 -> arg7 at [rsp+96], arg8 at [rsp+104]
     mov     eax, [rsp + 96]
+    mov     [rsp + 8], eax          ; K
+    mov     eax, [rsp + 104]
     mov     dword [rsp + 28], 0     ; no_reduce = 0
     cmp     eax, 2
     jne     .ob_ok
@@ -7303,7 +7334,7 @@ cb_disp_gemm_bf16_opt:
     mov     eax, 1                  ; reduced into C_out!
 
 .opt_done:
-    add     rsp, 32
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
@@ -7375,7 +7406,7 @@ cb_disp_gemm_fp8_opt:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 48
+    sub     rsp, 56
     ; [rsp+0]=M, [rsp+4]=N, [rsp+8]=K, [rsp+12]=out_bf16, [rsp+16]=sk, [rsp+20]=base_wgs
     ; [rsp+24]=scale_B, [rsp+32]=scale_A
     mov     ebx, edi
@@ -7384,14 +7415,14 @@ cb_disp_gemm_fp8_opt:
     mov     r14, rcx
     mov     [rsp + 0], r8d
     mov     [rsp + 4], r9d
-    ; 6 pushes=48, sub 48=96, ret=8 -> args at +104, +112, +120, +128
-    mov     eax, [rsp + 104]
-    mov     [rsp + 8], eax          ; K
+    ; 6 pushes=48, sub 56=104, ret=8 -> args at +112, +120, +128, +136
     mov     eax, [rsp + 112]
+    mov     [rsp + 8], eax          ; K
+    mov     eax, [rsp + 120]
     mov     [rsp + 12], eax         ; out_bf16
-    mov     rax, [rsp + 120]
-    mov     [rsp + 24], rax         ; scale_B
     mov     rax, [rsp + 128]
+    mov     [rsp + 24], rax         ; scale_B
+    mov     rax, [rsp + 136]
     mov     [rsp + 32], rax         ; scale_A
 
     ; Under MS_SPX_TP4 select triple-buffered TDM A+B FP8 ([rsp+40]: 2=M16_N64_AB, 1=M64_N64_AB):
@@ -7643,7 +7674,7 @@ cb_disp_gemm_fp8_opt:
     call    kfd_mgpu_enqueue
 
 .fp8_done:
-    add     rsp, 48
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13
@@ -7911,7 +7942,7 @@ cb_ar_attn_tail_bf16_nopush:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16
+    sub     rsp, 24
     mov     r12d, edi               ; M
     mov     r13d, esi               ; il
     mov     [rsp + 0], edx          ; rs_slot_off
@@ -8022,7 +8053,7 @@ cb_ar_attn_tail_bf16_nopush:
     inc     ebx
     jmp     .ag_lp
 .done:
-    add     rsp, 16
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -8038,6 +8069,7 @@ cb_lamp_bcast8k:
     push    r12
     push    r13
     push    r14
+    sub     rsp, 8
     mov     r12d, edi               ; M
     mov     r13d, edx               ; rs_slot_off
     xor     ebx, ebx
@@ -8078,6 +8110,7 @@ cb_lamp_bcast8k:
     inc     ebx
     jmp     .lp
 .done:
+    lea     rsp, [rsp + 8]
     pop     r14
     pop     r13
     pop     r12
@@ -8093,7 +8126,7 @@ cb_ar_attn_tail_bf16:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16
+    sub     rsp, 24
     mov     r12d, edi               ; M
     mov     r13d, esi               ; il
 
@@ -8222,7 +8255,7 @@ cb_ar_attn_tail_bf16:
     inc     ebx
     jmp     .ag_lp
 .done:
-    add     rsp, 16
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -8240,7 +8273,7 @@ cb_ag_preexp_norm_q4:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16
+    sub     rsp, 24
     mov     r12d, edi               ; M
     mov     r13d, esi               ; il
 
@@ -8310,7 +8343,7 @@ cb_ag_preexp_norm_q4:
     inc     ebx
     jmp     .ag_lp
 .done:
-    add     rsp, 16
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -8439,7 +8472,7 @@ cb_ar_moe_bf16:
     push    rbp
     push    r12
     push    r14
-    sub     rsp, 16
+    sub     rsp, 24
     mov     r12d, edi               ; M
 
     call    cb_next_rs_slot
@@ -8492,7 +8525,7 @@ cb_ar_moe_bf16:
     inc     ebx
     jmp     .ag_lp
 .done:
-    add     rsp, 16
+    add     rsp, 24
     pop     r14
     pop     r12
     pop     rbp
@@ -8508,7 +8541,7 @@ cb_ag_postffn_tail_bf16:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16
+    sub     rsp, 24
     mov     r12d, edi               ; M
     mov     r13d, esi               ; il
 
@@ -8586,7 +8619,7 @@ cb_ag_postffn_tail_bf16:
     inc     ebx
     jmp     .ag_lp
 .done:
-    add     rsp, 16
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -8605,7 +8638,7 @@ cb_ag_postffn_tail_bf16_nopush:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16
+    sub     rsp, 24
     mov     r12d, edi               ; M
     mov     r13d, esi               ; il
     mov     [rsp + 8], edx          ; ag_slot_off
@@ -8675,7 +8708,7 @@ cb_ag_postffn_tail_bf16_nopush:
     inc     ebx
     jmp     .ag_lp
 .done:
-    add     rsp, 16
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -8994,7 +9027,7 @@ cb_ar_attn_tail_1hop_nopush:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16
+    sub     rsp, 24
     mov     r12d, edi               ; M
     mov     r13d, esi               ; il
     mov     [rsp + 0], edx          ; rs_slot_off
@@ -13788,7 +13821,7 @@ muse_cb_dflash2_step:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 48
+    sub     rsp, 56
     ; Stack locals:
     ; [rsp+0] = CbDfArgs*
     ; [rsp+8] = n_ctx
@@ -15427,12 +15460,12 @@ muse_cb_dflash2_step:
     mov     esi, CK_DF_CONV_NORM_FP8
 %endif
     call    cb_get_kern
-    push    rax
+    mov     [rsp + 48], rax       ; kernel across cb_alloc_ka
 
     mov     edi, ebx
     mov     esi, 80
     call    cb_alloc_ka
-    mov     r8, [rsp + 8 + 24]
+    mov     r8, [rsp + 24]
     mov     rdx, [rbp + CbGpuWs.df_ctx_taps]
     mov     [rax + 0x00], rdx
     add     rdx, 0x00800000
@@ -15448,14 +15481,14 @@ muse_cb_dflash2_step:
     mov     qword [rax + 0x30], 0
     mov     qword [rax + 0x38], 0
     mov     dword [rax + 0x40], 0   ; mode = 0 (side=0 -> FP8)
-    mov     ecx, [rsp + 8 + 16]
+    mov     ecx, [rsp + 16]
     mov     [rax + 0x44], ecx
     mov     dword [rax + 0x48], DF_RMS_EPS_F32
     mov     dword [rax + 0x4C], 0
 
     shl     ecx, 8
     mov     edi, ebx
-    pop     rsi
+    mov     rsi, [rsp + 48]
     mov     rdx, rax
     mov     r8d, 256
     mov     r9d, 32
@@ -16100,7 +16133,7 @@ muse_cb_dflash2_step:
 .ok_ret:
     xor     eax, eax
 .ret:
-    add     rsp, 48
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13

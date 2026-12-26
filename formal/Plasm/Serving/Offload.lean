@@ -145,6 +145,49 @@ theorem renewal_iff (held copies : Nat) (slots next : List State) :
   simp only [renew, List.all_eq_true, Bool.not_eq_true']
   split <;> simp only [Option.some.injEq, reduceCtorEq] <;> grind
 
+/-- A public restore handle extends the slot and generation with a
+    non-wrapping epoch. The sign bit is reserved for begin errors. -/
+def restoreHandle (epoch slot generation : Nat) : Option Nat :=
+  if epoch < 2^31 then
+    (restoreId slot generation).map fun id => epoch * 2^32 + id
+  else none
+
+theorem handle_fields {epoch slot generation id : Nat}
+    (ok : restoreHandle epoch slot generation = some id) :
+    0 < id ∧ id < 2^63 ∧ id / 2^32 = epoch ∧
+    restoreId slot generation = some (id % 2^32) := by
+  unfold restoreHandle at ok
+  split at ok <;> try contradiction
+  cases low : restoreId slot generation with
+  | none => simp [low] at ok
+  | some value =>
+    obtain ⟨_, _, _, _⟩ := restore_id_fields low
+    simp only [low, Option.map_some, Option.some.injEq] at ok
+    simp only [Option.some.injEq]
+    omega
+
+theorem epoch_separation {e e' slot gen slot' gen' id : Nat}
+    (first : restoreHandle e slot gen = some id) (later : e < e') :
+    restoreHandle e' slot' gen' ≠ some id := by
+  intro again
+  have old := (handle_fields first).2.2.1
+  have current := (handle_fields again).2.2.1
+  omega
+
+def renewHandles (epoch held copies : Nat) (slots : List State) :
+    Option (Nat × List State) :=
+  if epoch + 1 < 2^31 then
+    (renew held copies slots).map fun rows => (epoch + 1, rows)
+  else none
+
+theorem renewal_epoch {epoch held copies e : Nat} {slots next : List State} :
+    renewHandles epoch held copies slots = some (e, next) ↔
+    epoch + 1 < 2^31 ∧ e = epoch + 1 ∧ renew held copies slots = some next := by
+  unfold renewHandles
+  split <;> rename_i h
+  · cases renew held copies slots <;> simp [h, eq_comm]
+  · simp [h]
+
 /-- Count only completion reports for the generation that was pending
     on entry. Reports for another generation cannot release this slot. -/
 def reports (generation : Nat) : List Event → Nat

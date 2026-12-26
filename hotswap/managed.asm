@@ -6,21 +6,42 @@
 ; Linked images have no protected evaluator or checkpoint service.
 bits 64
 default rel
+
+; Keep the larger HsPlanManager ABI distinct from both fixed images and
+; the historical conformance harness. No normal build accepts a caller's
+; claim of a complete batch without checking an explicit schedule.
+%ifdef HM_PLANNED
+%error "the controller selects its own schedule format"
+%endif
+%ifndef HS_FLAT
+%ifndef HS_TEST_PERMITS
+%define HM_PLANNED
+%endif
+%endif
+%ifdef HM_PLANNED
+%include "plan.inc"
+%else
 %include "managed.inc"
+%endif
 %ifnidn __?OUTPUT_FORMAT?__,bin
 section .text
 %ifndef HS_FLAT
 %ifdef HS_TEST_PERMITS
 extern hs_commit
 %endif
+%ifndef HS_PLAN_SUPERVISOR
 extern hs_stage, hs_rollback, hs_rollback_all, hs_quiesce
 extern hs_release, hs_enqueue, hs_sync
 %endif
+%endif
+%ifdef HM_PLANNED
+global hsm_plan_init, hsm_plan_step, hsm_faster
+%else
 global hsm_init, hsm_step, hsm_faster
 %endif
+%endif
 
-; The linked images have fixed workloads. Only the separate general
-; controller depends on the engine to decide when a step is complete.
+; The two linked images have fixed workloads.
 %ifdef HS_FLAT
 %ifdef HS_MANAGED_BOOT
 %define HM_REQUIRED 2
@@ -51,7 +72,11 @@ hsm_faster:
 
 ; hsm_init(manager, newly sealed context, fresh session, configuration, policy)
 ; The supervisor owns initialization and all pointers passed to this interface.
+%ifdef HM_PLANNED
+hsm_plan_init:
+%else
 hsm_init:
+%endif
     cmp dword [rsi+HSX_STATE],HS_ST_LIVE
     jne .deny
     cmp dword [rsi+HSX_POLICY],HS_POL_REQUIRE_VERIFIED | HS_POL_REQUIRE_CODE_RO
@@ -73,7 +98,11 @@ hsm_init:
     mov [rdi+HsManager.session],rdx
     mov [rdi+HsManager.configuration],rcx
     mov [rdi+HsManager.policy],r8
+%ifdef HM_PLANNED
+    mov ecx,HsPlanManager_size - HsManager.issued
+%else
     mov ecx,HsManager_size - HsManager.issued
+%endif
     mov r9,rdi
     add rdi,HsManager.issued
     xor eax,eax
@@ -87,7 +116,11 @@ hsm_init:
 ; hsm_step(manager, request, trusted control or NULL) -> HS_* status.
 ; A supervisor must serialize callers. A concurrent attempt returns BUSY
 ; before admission. This includes emergencies, which must then be retried.
+%ifdef HM_PLANNED
+hsm_plan_step:
+%else
 hsm_step:
+%endif
     mov eax,1
     xchg [rdi+HsManager.gate],eax
     test eax,eax
@@ -270,6 +303,28 @@ hsm_step:
     mov rax,[rbx+HsManager.issued]
     inc rax
     jz .deny
+%ifdef HM_PLANNED
+    ; Reject an empty, missing or wrapping list before issuing the token.
+    ; The protected supervisor establishes accessibility and lifetime.
+    test r13,r13
+    jz .deny
+    mov r8,rax
+    mov rax,[r13+HsSchedule.count]
+    test rax,rax
+    jz .deny
+    mov edx,HsSubmission_size
+    mul rdx
+    test rdx,rdx
+    jnz .deny
+    mov rdx,[r13+HsSchedule.rows]
+    test rdx,rdx
+    jz .deny
+    add rax,rdx
+    jc .deny
+    mov [rbx+HsPlanManager.next],rdx
+    mov [rbx+HsPlanManager.limit],rax
+    mov rax,r8
+%endif
     mov [rbx+HsManager.issued],rax
     mov [r12+HsRequest.batch],rax
     mov rcx,[r12+HsRequest.owner]
@@ -305,6 +360,27 @@ hsm_step:
 .enqueue:
     cmp byte [rbx+HsManager.lost],0
     jne .lost
+%ifdef HM_PLANNED
+    ; Match all fields before quiescence, argument loads or packet writes.
+    mov rdx,[rbx+HsPlanManager.next]
+    cmp rdx,[rbx+HsPlanManager.limit]
+    jae .lost
+    mov rcx,[rdx+HsSubmission.op]
+    cmp [r12+HsRequest.op],rcx
+    jne .lost
+    mov rcx,[rdx+HsSubmission.slot]
+    cmp [r12+HsRequest.slot],rcx
+    jne .lost
+    mov rcx,[rdx+HsSubmission.data]
+    cmp [r12+HsRequest.data],rcx
+    jne .lost
+    mov rcx,[rdx+HsSubmission.count]
+    cmp [r12+HsRequest.count],rcx
+    jne .lost
+    mov rcx,[rdx+HsSubmission.lds]
+    cmp [r12+HsRequest.lds],rcx
+    jne .lost
+%endif
 %ifdef HS_FLAT
     cmp byte [rbx+HsManager.submitted],HM_REQUIRED
     jae .lost
@@ -430,6 +506,10 @@ hsm_step:
 %ifdef HS_FLAT
     inc byte [rbx+HsManager.submitted]       ; bounded by HM_REQUIRED
 %else
+%ifdef HM_PLANNED
+    ; An unsuccessful enqueue never consumes a row. Loss is sticky.
+    add qword [rbx+HsPlanManager.next],HsSubmission_size
+%endif
     mov byte [rbx+HsManager.submitted],1
 %endif
     mov dword [rbx+HsManager.clear],0
@@ -455,6 +535,11 @@ hsm_step:
     cmp byte [rbx+HsManager.submitted],HM_REQUIRED
     jne .out
 %else
+%ifdef HM_PLANNED
+    mov rdx,[rbx+HsPlanManager.next]
+    cmp rdx,[rbx+HsPlanManager.limit]
+    jne .out
+%endif
     cmp byte [rbx+HsManager.submitted],0
     je .out
 %endif

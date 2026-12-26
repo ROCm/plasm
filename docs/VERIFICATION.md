@@ -65,8 +65,10 @@ decoders can cause a different rejection from the one a test expects.
 The distribution bundle tests and full CPU tests run separately. Some
 Python client and tokenizer comparisons depend on optional libraries.
 The template provenance regression measures process CPU time for rendering
-and flattening. Wall time depends on how often the worker is scheduled.
-This is a host algorithm cost check with machine-dependent thresholds.
+with machine-dependent limits. It also counts Python line executions in
+the span traversal on trees of 2,000, 4,000 and 8,000 properties. It
+checks the flattened spans and bounds the growth at each doubling.
+The counts exclude called functions and native work.
 
 ### Extended build matrix
 
@@ -156,13 +158,13 @@ These controls exercise the checker without executing either fixture.
 
 | EFI image | Reachable call sites in the checked build | Direct calls into the compiled drafter |
 | --- | ---: | ---: |
-| Raw replacement | 705 | 0 |
-| Managed replacement | 500 | 0 |
-| Qwen3 | 460 | 0 |
-| Qwen4 | 891 | 0 |
-| Qwen4 DFlash2 | 1,004 | 9 |
-| Qwen4 EXL3 INT8 | 911 | 6 |
-| Qwen4 EXL3 INT8 B16 | 946 | 9 |
+| Raw replacement | 708 | 0 |
+| Managed replacement | 503 | 0 |
+| Qwen3 | 462 | 0 |
+| Qwen4 | 894 | 0 |
+| Qwen4 DFlash2 | 1,007 | 9 |
+| Qwen4 EXL3 INT8 | 914 | 6 |
+| Qwen4 EXL3 INT8 B16 | 949 | 9 |
 
 In the DFlash2 and two EXL3 images, the checker decodes the complete
 tap capture block in `q4_verify_b8_body`. It checks the layer filters,
@@ -218,7 +220,7 @@ sites in the stated build. They can change with the configuration.
 | gfx1201 | Qwen4 default, stdin and continuous batching at each of PF_C 128, 256 and 512 | 383, 391, 445 |
 | gfx1201 | Same three Qwen4 programs with PF disabled | 366, 374, 477 |
 | gfx1030 | Qwen4 default | 210 |
-| gfx90a, gfx942, gfx950 | Qwen4 default, in architecture order | 220, 221, 220 |
+| gfx90a, gfx942, gfx950 | Qwen4 default, in architecture order | 221, 222, 221 |
 | gfx90a, gfx942, gfx950 | GLM-5.3 Flash | 168 each |
 | gfx90a, gfx942, gfx950 | GLM-5.3 744B host harness | 6 each |
 | gfx1201 | Raw Linux hot-swap test | 278 |
@@ -299,6 +301,24 @@ make MTP_K=5 build/main.o build/kfd.o
 python3 -I ../../../../toolchain/verify/x86_stack.py build/main.o
 ```
 
+### Offload regeneration
+
+The [offload target](../arch/gfx1250/engines/dsv41_flash/host/offload/Makefile)
+assembles the tracked segment copy. Its descriptor and padding occupy
+256 bytes and its code occupies 888 bytes. A [host test](../tests/verification/test_build.py)
+pins the blob and the two C++ reference inputs separately. It uses a
+stand-in converter to check the Make recipe on equal and unequal bytes
+and a failed conversion. No GPU compiler is required by this test.
+
+To compare a compiler, run `make -C arch/gfx1250/engines/dsv41_flash/host/offload regen`.
+The command prints its new output directory and fails on a byte mismatch.
+With ROCm 7.2.0, AMD clang 22.0.0git produced 768 code bytes. The
+register descriptor and the initial wave mode and prefetch instructions
+differ. The compiler that produced the tracked file is unknown. Treat a
+new output as a separate proposed kernel change. Neither the CPU reference
+nor the byte checks establish equivalent device behavior. The deployed
+kernel still needs an independent review and a physical transfer test.
+
 ### Caller coverage and limits
 
 A clean standard matrix produced 89 object paths under `arch/` with a
@@ -313,6 +333,13 @@ checks start from the entry object alone. Test-only sources outside the
 matrix include Qwen4 unit tests on gfx1030 and gfx1201, gfx11 prefill
 tests, signal stubs, the prompt lookup test and verification probes.
 
+While a nonvolatile register is saved by a push, the engine entry
+checker rejects overlapping direct scalar `mov` stores through `rsp`
+with constant displacement. This includes partial writes across a
+slot boundary, for example into the saved `r15` above the Ergo
+self-test's error slot. Other stores, computed addresses and aliases
+are outside this test.
+
 The entry checks do not follow calls into linked loaders, tokenizers or
 serving libraries. Such calls can also reach a callback in the original
 entry object, such as `muse_serve_get_logits_local`. Misaligned stacks
@@ -320,14 +347,30 @@ in these paths can affect callees in the queue and serving runtimes.
 Passing the entry checks cannot establish end-to-end ABI conformance,
 argument values or behavior across all build flags.
 
-One known exception is the linked gfx1250 Muse server. Given System V
-entry to `muse_serve_loop`, its six pushes leave RSP at 8 modulo 16 at
-the call to `sv_cb_run_engine`. Under System V entry to
-`muse_cb_dflash2_step`, its six pushes and 48-byte frame likewise leave
-RSP at 8 before `muse_cb_init` and two `kfd_mgpu_enqueue_sys` calls.
-An incoming misalignment can cancel an outgoing one on a particular
-path. A passing entry check cannot certify these linked functions or
-establish that all callers meet the KFD entry assumption.
+The gfx1250 Muse and Ergo servers have a separate object check.
+[The batch tests](../tests/verification/test_abi.py) assemble each
+server and batch pair. Muse runs with and without each of TP4 and
+profiling, plus a TP4 profiling build with S3, S4, S7, D3, decode
+knobs, a 128K SWA window and metadata in VRAM. Ergo runs with the
+basic TP4 options and the default TEP4 and shared token settings.
+
+The walk starts at nonlocal text symbols and direct call targets.
+It also checks five alternate Muse blocks from their parent frame
+depths, including blocks whose only incoming branch can compile out.
+Every decoded call must be visited at a 16-byte aligned RSP. The walk
+tracks temporary alignment through RBP and R13 in Muse's Atom code and
+checks the depth at returns. It assumes that called routines preserve
+the System V callee-saved registers. It checks alignment at the indirect
+Ergo sampling call without determining the callback's identity.
+
+The server loop now pads its six saves before calling the batch engine.
+The Muse draft step reserves 56 bytes including a kernel save slot.
+The tests check the trace and draft slots and the incoming stack
+arguments to the BF16 and FP8 GEMM helpers. Fault controls remove
+padding, change a profiler call, move a slot and overwrite a frame
+pointer. These are checks of specific relocatable objects. They leave
+other linked code, other build options, general register and memory
+preservation, and on-device inference results open.
 
 For engine objects and the seven EFI images above, the checker follows
 the registers pushed at each stack offset and keeps different save
@@ -597,7 +640,18 @@ into its floor on reset. With the consumer running, a second fill checks
 reclamation from the writer's own fence and a retry that fits exactly at the
 ring end. A completed engine fence separately certifies the position before
 its packet. The test checks both read positions before the next append.
-Other reclaim and retry schedules remain possible.
+The writer checks room before numbering each engine fence. With 33 free
+words, requesting an eight- or ten-word fence requires reclamation. The
+test exercises that case through the generic helper, hot-swap backend
+and four Qwen4 flush paths. It checks both packet values, the consumer
+position and the engine acknowledgment. It also checks a final legal
+sequence number, exhaustion, reversed floor and position overflow.
+`Ring.engine_fence_order` proves the engine number exceeds the reclaim
+number after a required reclaim. It bounds the final position including
+the reserve. This model starts after crediting any usable read mark and
+assumes serialized publication and truthful, ordered fence writes. A
+successful reclaim alone cannot acknowledge the later engine fence.
+Physical progress, observation and reset remain unqualified.
 
 [The PM4 probe](../tests/verification/pm4.asm) requires all five single-GPU Linux writers
 to refuse zero, fractional or malformed groups and out-of-range LDS before
@@ -663,6 +717,34 @@ At three wrap positions the probe checks the published prefix, doorbell,
 return carry, padding on success and an untouched ring after timeout. A
 subsequent drain cannot revive the failed context. This tests the deadline
 branch without measuring the 15-second wait.
+
+The gfx1030 and gfx1201 single-device PM4 completion waits compare
+the seconds and nanoseconds of two monotonic samples. `Ring.wait_open_exact`
+checks the 15-second interval with the fractional borrow. A failed
+clock call, invalid timespec, sample before the start or 32-bit poll
+counter wrap fails the wait. The loop samples at each multiple of
+65,536 unsuccessful checks and on completion.
+
+The multi-device runtimes use signed 64-bit nanoseconds. They reject
+conversion and deadline overflow. For ring space the interval is 15
+seconds on both gfx1201 PM4 and gfx1250 AQL. For completion it is 15
+seconds on gfx1201 and 90 seconds across both queues on gfx1250.
+`Ring.window_open_exact` proves the unsigned remainder test for
+representable samples. The slow paths check the clock on success
+and every 4,096 unsuccessful polls on gfx1201, every 1,024 pauses
+for space and every 65,536 unsuccessful polls per signal on gfx1250.
+Frozen clocks still exhaust the 32-bit gfx1201 counters, the
+2²⁸-pause AQL reservation limit or the shared budget of 65,536
+full groups of AQL completion polls. Partial groups can occur for
+each signal. A clock failure after observed progress still fails
+the wait.
+
+The [queue clock fixture](../tests/verification/queue_clock.asm)
+compares 154 synthetic histories with Lean, including conversion
+limits and both AQL queues. Seven additional cases accelerate the
+poll counters. These are sampled checks on particular waits. They
+require returning calls and serialized ownership, and do not bound
+the time to drain an entire application or to recover a device.
 
 For a 1,024-dword ring with no padding, 831 unread words allow a dispatch,
 832 require reclamation and a fence still fits. Replay checks padding, the
@@ -758,12 +840,41 @@ clock call, invalid sample or time before the start fails the wait.
 
 `Ring.wait_open_exact` relates the fractional-second borrow to an exact
 nanosecond interval. The [clock fixture](../tests/verification/wave64_deadline.asm)
-substitutes two Linux clock readings and selected consumer or signal
+substitutes Linux clock readings and selected consumer or signal
 updates. It checks argument registers, timeout, late progress, a delayed
-grant after two clock checks, and the retirement latch. The ordinary AQL
-probe runs with the real clock. It checks the packet, producer, published
+grant after two clock checks, a signal already clear at the first
+load and the retirement latch. For the frozen
+clock cases, the first pause moves the sync counter to two polls before
+its final periodic sample. The test changes the signal on the last pause
+and one pause earlier. It checks the exact poll and sample counts,
+success before wrap and retirement at wrap on all three targets. The
+fixture skips the earlier iterations. The room test leaves 1,025
+polls, checks that the counter survives a periodic clock sample and
+distinguishes a grant on the last poll from a grant after retirement.
+The ordinary AQL probe runs with the real clock. It checks the packet, producer, published
 position, doorbell and original spin bound. It advances the consumer or
-shortens the wait to two pauses.
+shortens the wait to two pauses. The 200-launch Wave64 device smoke
+test cannot fill a 4,194,304-packet ring. Evidence for this room wait
+comes from host tests.
+
+Wave64 Qwen4 speculative decode also waits on an acknowledgment
+before reusing a half of the argument buffer. The three single-stream
+loops and both four-stream loops allow 2²⁴ pauses per step. Printing
+tokens cannot reset this limit. After the last pause they attempt one
+bounded sync and reread the mirror. A failed sync or continued stall
+exits the process with status 5. Before printing, the host rejects a
+count above the sequence capacity. The 8,192-position configurations
+reserve an extra page so the output ring ends before the first of
+5,632 fallback argument slots.
+
+`Ring.mirror_progress` bounds pauses in a supplied read history. It
+requires an observed acknowledgment to build and a successful drain
+if the positive budget was exhausted. The [decode probe](../tests/verification/wave64_decode.asm)
+executes the five loop bodies with shortened counts, synthetic mirror
+updates and a sync stub. It checks early and late progress, stopping,
+failed drains, lack of progress, count checks and the retry after token
+output. It assumes truthful GPU writes and returning output operations.
+It does not establish physical visibility or progress.
 
 These are separate sampled deadlines. They assume serialized queue
 ownership, a reliable clock and returning system calls and MMIO accesses.
@@ -952,7 +1063,7 @@ fault containment or production publication authority follows from these runs.
 | `Words`, `Descriptor`, `Launch` | Bit-field round trips, preservation of unrelated bits, register allocation and accumulator bounds, rounding, overflow checks and unique workgroup and lane indices. | Register use comes from a listing or fixture. Instruction semantics and wait dependencies require separate checks. |
 | `Engines` | Strided row bounds, unique partition coverage and the argument layout, exact byte coverage and disjoint accesses of `k_copy_f32`. | The tests inspect the decoded copy instructions, exercise caller excerpts and observe launch packets. Arithmetic performed by other kernels stays outside these proofs. |
 | `Ring` | No overwrite of unread words, including padding, one outstanding fence, late arrival and failure latched until drain and report. With space for twice the fence budget, a reclaiming PM4 fence fits across histories before counter exhaustion. | See the queue table. Queue progress, deadlines, memory ordering, retirement before 64-bit wrap and truthful completion remain external. |
-| `GpuVm`, `Boot` | Aligned disjoint 4 KiB and 2 MiB mappings, shared table charges, atomic capacity rejection, interior translation, disjoint executable and writable physical bytes in a private tree, boot handoff and versioned invalidation acknowledgments. | The standalone [builder](../baremetal/drivers/amd_gfx12/amd_gpuvm.asm), EFI retry, initial hot-swap mappings and M2 acknowledgment handling run on the host. Other M2 arenas, device isolation, physical handoff and truthful hardware acknowledgment remain open. |
+| `GpuVm`, `Boot` | Aligned disjoint 4 KiB and 2 MiB mappings, shared table charges, atomic capacity rejection, interior translation, disjoint executable and writable physical bytes in a private tree, boot handoff and versioned invalidation acknowledgments. | The standalone [builder](../baremetal/drivers/amd_gfx12/amd_gpuvm.asm), EFI retry, initial hot-swap and Qwen4 mappings and M2 acknowledgment handling run on the host. Other M2 arenas, device isolation, physical handoff and truthful hardware acknowledgment remain open. |
 | `Serving` | Free-stack uniqueness and reference bounds, accepted token counts and page ceilings, exact prefix and window membership, delayed restore ownership, cancellation and stale IDs. | Allocator, radix matching, decode completion and delayed restores run as assembled code. Token identity, residency, ownership discipline and truthful copy completion remain inputs. |
 | `Factory/Decision` | Four passing reports in order on the same subject, expiry, revocation, independent authorization and the exact 2% duration threshold. | The hosted conformance controller checks supplied records. Managed device images refuse promotion. `hsm_faster` compares two unsigned durations using full-width products. Real authentication, clock, identities, qualification, measurements and signing are external. |
 
@@ -1027,13 +1138,37 @@ its usual lookahead for subsequent kernels. Stale writable translations
 are injected for negative tests. The separate hosted engine queue tests
 add their own synthetic arena after the replacement run.
 
+All four Qwen4 variants split the mixed 2 MiB region at VRAM offset
+32 MiB into 512 separate 4 KiB leaves. The GPU gets read and execute
+permissions for the kernel slots. The rest of that region and the
+remaining 2 MiB leaves are readable and writable with execution
+disabled. The standard layout puts additional kernels above the
+argument ring. The other three layouts have contiguous slots. NASM
+checks slot alignment, occupancy, placement and the size of each
+included kernel after its 256-byte descriptor. It also requires all
+executable pages in the split region to belong to slots. The checks
+do not validate the instructions, padding or execution on a device.
+
+A [host probe](../tests/verification/qwen4_vm.asm) runs the firmware
+table builder with substituted register access, delays and flushes.
+It records the tables on the invalidation request and checks both
+acknowledgment and timeout. The comparison checks the entire initial
+table image against a separate layout, including unused entries, and
+checks physical order and permissions across all 13,810 leaves per
+variant. Replay groups the observed mappings and walks of their final
+bytes into independent `private-vm` histories of at most 64 leaves.
+The table charges in those histories apply to each group separately.
+No full firmware boot or device invalidation occurs in this fixture.
+
 `GpuVm.no_writable_code_alias` rules out a write to the physical byte
 returned by an executable translation through any other virtual address
 or the same address after any sequence of private installation attempts.
 This applies to the modeled VRAM tree. System memory, alternate apertures,
 other address spaces, CPU writes through BAR0, changes after the snapshot,
 stale translations and device enforcement require separate evidence. The
-general `vm` operation and unrelated engine arenas have no such restriction.
+general `vm` operation and the M3 engine arena have no such restriction.
+The Qwen4 GPU still has write access to weights, state and command data.
+Separating executable pages alone cannot contain a candidate kernel.
 
 For serving, the prefix probe varies token divergence and missing sliding-window
 pages. It compares the longest usable full-page prefix, page arrays and tail
@@ -1058,12 +1193,23 @@ sliding-window pools, delays copies, applies pressure and reuses a slot. A
 disposable change that releases on cancellation must fail at the first premature
 allocation.
 
-**Restore lifetime.** [kv_offload.asm](../serving/kv_offload.asm) uses generations
-1–32,767 and a 16-bit slot. A slot retires after its last generation. The engine
-tries another free slot or refuses before taking ownership. The tests exhaust a
-slot, check fallback and replay delayed ownership using `lease`. Lean proves
-the signed ID range, field recovery and non-reissue on later admissions to a
-slot. Starting a new session permits ID reuse. Discard all prior IDs first.
+**Restore lifetime.** [kv_offload.asm](../serving/kv_offload.asm)
+uses 64-bit handles. The low word holds a 16-bit slot and a generation
+from 1 through 32,767. The high word holds an epoch from 0 through
+2,147,483,647. A slot retires after its last generation. The engine tries
+another free slot or refuses before taking ownership. Successful renewal
+increments the epoch and resets generations. At the last epoch it leaves
+both unchanged and returns 0.
+
+Lean proves the signed range, field recovery, generation non-reissue within
+an epoch and separation across any two increasing epochs. The tests exhaust
+a slot, check fallback and replay delayed ownership using `lease`. They
+also save an old handle, reuse its slot and generation, and check that
+state, finish and cancel cannot act on the new restore with that handle.
+Truncated and wrong-epoch values are tested. The [migration
+guide](../serving/README.md) lists the new linker names. An engine must
+remain initialized and serialized. Never reuse a handle across engines or
+reinitialization, which restarts the epoch at zero.
 
 The [DSV4.1 host adapter](../arch/gfx1250/engines/dsv41_flash/host/serve/dsv41_offload.c)
 holds IDs only in its deferred records. Its serialized tick asks
@@ -1075,8 +1221,10 @@ restores at generation 32,767 and retires one copy at a time. The scheduler
 stub refuses once before accepting each fallback. It checks the live token
 and ID in each deferred record, ownership transfer and disposal. A linker
 wrapper observes calls to the real assembly renewal routine. The test
-compares 128 tick decisions and all resulting generations with
-`Offload.renew`, counting even a deferred fallback as held until submission.
+compares 128 tick decisions, epochs and generations with `Offload.renew`
+and `Offload.renewHandles`. A deferred fallback counts as held until
+submission. `Offload.renewal_epoch` connects the epoch check to the table
+rule and requires the next value to fit.
 At continuous load, 64 × 32,767 admissions without such an idle point still
 force fallback to recomputation until renewal. Other owners must implement
 the same lifetime rule. If another slot retires before slot zero, capacity
@@ -1087,7 +1235,8 @@ valid slot carried through any sequence of modeled events. If its final
 state belongs to a successfully renewed table, the number of completion
 reports for its initial generation is at least its initial pending count.
 This assumes the owner reports its handles, slot states and copy completions
-truthfully. The check cannot find IDs saved outside the owner.
+truthfully. Renewal invalidates saved handles in the same engine lifetime.
+It cannot identify the holder, find escaped pointers or attest to completion.
 
 The server stops admissions before shutdown, cancels active restores and
 drains the backend before freeing the deferred arrays. Copy tickets include
@@ -1098,9 +1247,9 @@ queue cleanup. A host fixture exercises failure and retry, partial completion,
 a demotion without a deferred record, an untracked busy slot and the server
 exit path. Device teardown after a timeout still needs qualification.
 
-**Page references.** [paged_kv.asm](../serving/paged_kv.asm) returns 1 on retain
-and 0 for an invalid, free or saturated page. Retain and release use the
-low 32 bits of the page ID for both bounds and addressing. A subprocess
+**Page references.** [paged_kv.asm](../serving/paged_kv.asm) implements
+`kv_pool_try_retain`. It returns 1 on retain and 0 for an invalid, free or
+saturated page. Retain and release use the low 32 bits of the page ID for both bounds and addressing. A subprocess
 sets bit 55 in the argument register and checks allocation order after
 shared and final releases. Both this test and the page history put a
 nonzero count just past the final page and check that an out-of-range
@@ -1113,13 +1262,16 @@ must release only references they own.
 
 **Host and radix pins.** These are separate 32-bit reader counts. A
 ready host page or a live node may have zero readers. Under serialized
-access, `host_tier_pin` now returns 1 for acquisition and 0 for refusal.
+access, `host_tier_try_pin` now returns 1 for acquisition and 0 for refusal.
 A run lookup stops before the first page it cannot pin. The caller owns
-only the returned prefix. `radix_pin_path` preflights the entire path
+only the returned prefix. `radix_try_pin_path` preflights the entire path
 before incrementing counts or changing recency. It returns 0 for a dead
 node, invalid parent, cycle or saturated count, and 1 for a pinned path.
-Only a successful acquisition requires an unpin. Callers that previously
-treated either pin routine as void must check its result.
+Only a successful acquisition requires an unpin. The
+[migration guide](../serving/README.md) lists the three new linker names. The assembled serving objects must resolve the new
+entry points and reject references to the old void ABI. This catches stale
+direct clients when linking against these objects alone. It cannot force an
+external client to check EAX or observe its last use.
 
 The scheduler releases both pool references for each acquired pair
 and falls back to cold prefill on path refusal. Restore planning unwinds
@@ -1226,6 +1378,25 @@ maxima lazily. Before clearing an evicted child, save its stamp and raise the
 parent to at least that value. The tests compare expanded timestamps, both
 LRU lists, hash and free space, including forks, recycling and epoch wrap.
 
+### Reporting a lost batch
+
+The Linux and firmware simulators fill the gfx1201 ring through
+`hs_enqueue`, hold the consumer until the writer refuses work, then
+execute the accepted prefix. Both issue two `hs_quiesce` calls and
+two `hs_sync` calls. Both control calls and the first owner call
+must report `HS_E_DRAIN`. Only the owner may clear the failure.
+A second owner call can succeed on the drained queue. Linux emits
+an additional ten-word fence on each call in this fixture. Firmware
+writes no further packets. The tests inspect the cursor, latch and
+return codes and compare them with the ring replay.
+
+`Ring.owner_failure` separates reporting from waiting. After a loss
+and an established drain, quiescence preserves the failure for the
+owner. The owner's first finish reports failure and clears the latch.
+The theorem assumes exclusive ownership, a trustworthy completion
+and no intervening submissions. This concerns reporting a failed
+batch. It does not restore a stopped managed session.
+
 ## From an engine call to a batch
 
 The [copy contract](../formal/Plasm/Engines/Copy.lean) requires matching positive
@@ -1281,6 +1452,143 @@ nonempty buffers, null bounds, missing data and a failed first drain.
 The device test uses pinned coherent
 buffers and the golden image only.
 
+### Firmware state and the prefill producer
+
+The [standard Qwen4 image](../baremetal/efi/state.inc) stores the active
+DeltaNet, convolution and PLE addresses, the three PLE normalization
+pointers and the MTP counter in eight-byte fields. Each PLE metadata
+array needs 16 eight-byte entries. Token decoding can index 512 reverse
+bytes. The tokenizer initializes 524,288 four-byte hash slots and
+524,288 sixteen-byte merge slots. The vocabulary index has room for
+262,144 pointers. Previously several fields overlapped and the merge
+table clear extended four MiB past its reservation.
+
+The [layout probe](../tests/verification/test_assembly.py) measures 15
+spans between assembled labels. It compares each required extent and
+a one-byte short case with the shared matrix contract. The
+[tokenizer probe](../tests/verification/qwen4_tokenizer.asm) runs the
+common routine text from the four variants using the standard layout
+and resident metadata. It exercises a 512-byte merged token and checks
+the resulting index, neighboring fields and malformed lengths. The
+routines require nonempty vocabulary and merge arrays within capacity,
+a spare merge hash slot and a rule with two nonempty parts. The rule
+must fit the merge buffer after removing the separator. These checks
+assume the loader supplied accessible strings and tables. They do not
+validate arbitrary GGUF files.
+
+The [prefill probe](../tests/verification/qwen4_step.asm) runs the standard
+firmware's single-token forward pass on the CPU. It sets up 30 DeltaNet
+and ten attention layers with synthetic weights and records the producer's
+packets and current argument slot at the M2 boundary. An independent
+schedule checks the initial registers, each of 1,157 dispatches and
+the final fence, including cached state, barriers, program, arguments,
+block and grid. The tests compare the actual recurrent and PLE pointers
+and the post-layer copy against the expected offsets. They replay the
+grid conversions, argument matrix and 8,192-word copy against Plasm.
+
+The standard EFI producer checks each step against an ordered
+schedule in the image. It requires an empty batch at entry, a fresh
+128-byte slot for each dispatch and a complete schedule before flush.
+Each row fixes the kernel, group count, threads and barrier. The
+expert rows resolve their kernel from the corresponding layer and
+quantization field. A mismatch halts with 0xE0FD. Already submitted
+work can still be in flight. No other writer may enter the step.
+
+`Layout.admitted_slot` relates the checked request and the next argument
+address to a supplied valid matrix. It proves every byte lies in the
+argument arena and follows every earlier slot. The fixture also seeds
+prefixes, changes one field at a time, exercises all four allowed expert
+types, rejects mismatched and unknown types and checks incomplete
+flushes, extra rows and overlapping step entry. These checks assume
+stable metadata, truthful counters and serialized access. They cannot
+prove that the immutable plan is the correct numerical algorithm.
+
+The same fixture executes the standard draft, KV update and four-token
+verification routines. It checks the 38-dispatch KV prefix against the
+45-dispatch draft and compares every packet for all six combinations
+of the supported fused gate/up and down kernels. Each four-token pass
+issues 1,162 dispatches. All 30 pairs of recurrent update and normalization
+kernels use separate slots with the same 12 argument words. The test
+checks each group's previous state, four output addresses and the final
+32,768-element hidden-state copy. The fused kernel takes one type and
+one stride for two matrices. The producer refuses mismatches or a stride
+that cannot fit the argument field. Missing schedules and attempts to
+reinitialize the queue during a step fail before submission.
+
+The probe substitutes embedding and PLE lookup, code metadata, ring
+acceptance, completion and the argmax result. It uses synthetic weights.
+The standard producer holds a step open across intermediate drains.
+Each 16-bit field specifies the length of the next required batch.
+A prefill token requires a KV update unless it ends the prompt.
+A speculative step requires three drafts and one verification batch.
+Continuing after three agreements also requires a final KV update.
+The code checks the active length at allocation, dispatch, fence
+and retirement. It consumes the length only after a strictly newer
+fence and an empty queue. A lost step halts with its remaining
+work recorded. This assumes a single serialized producer. There is
+no generation handle or concurrent publication on this direct path.
+Firmware still uses its own M2 queue. Other variants, saved streams,
+promotion, numerical results and device ordering remain unqualified.
+
+The [combined fixture](../tests/verification/qwen4_sequence.asm) runs
+two prefill tokens and the speculative loop through the real M2 ring
+writer, including wrap padding and fence allocation. It reads back
+the published packets and checks program and argument addresses,
+selected resources and the 64-bit fence sequence. Twelve histories
+vary the initial ring cursor and the agreement prefix. Eight more
+inject a latched queue failure before one of the required batches.
+The cursor stays at slot zero on loss, even when output has started.
+Seven omission tests remove entire producer calls. Eight more cases
+perturb the owner, schedule or fence at entry or completion. The
+host fixture checks the refusal position and the number of kicks.
+
+`Ring.drains_exact` proves that an accepted sequence of observed
+drains has the planned dispatch counts in order. Each count is positive.
+Fence IDs fit in 64 bits and strictly increase, with gaps allowed for
+internal reclamation. The fixture provides controlled values for the
+registers, completion word, embeddings and GPU outputs. Neither an
+observed count nor a simulated acknowledgment establishes device
+visibility, last use or an authenticated restore point.
+
+### Standard firmware checkpoint selection
+
+The [prompt fixture](../tests/verification/qwen4_prompt.asm) exercises
+the standard Qwen4 token writer with a no-merge stub and stops before
+the embedding load. It checks both ends of the vocabulary, 4,096
+scratch IDs per piece and the 2,048-position output limit including
+special tokens. The trusted model still has to supply the actual
+embedding rows and lookup tables.
+
+One decode iteration reserves four positions and uses the preceding
+position for the first draft. The standard image stops on an invalid
+slot, position, token, pending step or incomplete queue drain. Draft
+IDs are limited to 65,536 choices. It copies four verified IDs from
+the arena after completion and checks each against the 248,320-entry
+vocabulary. It assumes that the device published all four results
+before the fence and that they remain stable through the copy.
+When all drafts agree, the final MTP KV update must finish before
+the host selects a new slot. For a continuing step, the console
+prints accepted drafts only after that selection. A failure during the
+last KV update or slot validation leaves the previously verified token
+visible and suppresses the drafts. A stop or output limit can end the
+request without selecting another slot.
+
+`Batch.checkpoint_admits` and `Batch.checkpoint_exact` characterize
+the position and five-slot rotation for a continuing iteration.
+The [checkpoint fixture](../tests/verification/qwen4_checkpoint.asm)
+executes the loop and slot planner with controlled outputs. It checks
+288 combinations including every agreement mask, wrap and invalid
+windows. An additional 85 runs compare draft counts and checkpoint
+changes with `Batch.draft_output_exact`. The model takes the agreed
+prefix, output budget, first stop index and readiness as inputs. Separate cases check print limits, early stops, malformed IDs,
+dirty queue state, changed results, a failed KV update and a damaged
+slot or base. The fixture assumes a single owner, supplies a fixed
+state base, replaces device work and observes the host pointers.
+Terminal output can stop before commitment. An earlier print or KV
+write cannot be undone by refusing a cursor update. The test cannot
+establish numerical parity, actual KV contents, a durable checkpoint
+or recovery after a crash. Other decode variants need separate checks.
+
 ### Registry and managed protocol
 
 The [registry](../formal/hotswap/HotSwap/Protocol.lean) starts after seal. It models
@@ -1334,9 +1642,45 @@ four emergency outcomes. It also checks refusal to resume in the linked
 Linux supervisor and the simulated firmware. This checks admission only.
 Work already issued may still access memory.
 
-The general controller relies on the caller to submit the entire intended
-step, route all writers through admission and keep buffers pinned. Its
-nonempty check cannot detect a missing call from an engine that closes early.
+The [scheduled supervisor](../hotswap/plan_supervisor.asm) checks an
+explicit list before the general controller can return success. Its public
+entry points are `hs_init`, `hs_golden`, `hs_seal`, `hsm_plan_init`,
+`hsm_plan_step` and `hsm_faster`. The registry is local and golden-only.
+The separate names keep older clients from allocating a manager that
+lacks the two schedule pointers. The standalone default controller
+exports the same three managed calls and requires a separate registry.
+
+For this interface include [plan.inc](../hotswap/plan.inc) and allocate
+`HsPlanManager`. Call `hsm_plan_init` on a
+freshly sealed context and pass `HsSchedule` as the control argument to
+`hsm_plan_step` for `HM_BEGIN`. Its count and array pointer describe a
+nonempty ordered list of `HsSubmission` records. The supervisor supplies
+the schedule and keeps its rows and argument blocks immutable through
+drain. It must establish mapping, accessibility and disjointness from
+mutable state. Begin rejects a missing schedule, a null or empty array,
+or a byte product or endpoint that would wrap. Each enqueue or checked
+copy must match the next operation, slot, argument address, count and
+requested LDS before the controller reads copy arguments or invokes the
+queue. A mismatch or extra submission poisons that token. Only a successful
+enqueue advances the cursor. After explicit close and drain, a short
+batch fails even if its prefix succeeded. Stale tokens cannot consume rows.
+
+`Managed.scheduled_batch` proves that the extra guard succeeds exactly
+when the plan is nonempty, the submitted rows match it in order and all
+remaining admission and backend results are successful. Those results
+are inputs. Replay compares generic and checked copy schedules with
+hosted assembly. Both gfx1201 simulations also run the linked supervisor
+after seal. Tests check omitted, substituted and excess calls, the
+successful schedule, observed dispatch counts and output. A separate
+conformance build retains the original variable-length batch tests with
+synthetic permits.
+
+The guard cannot tell whether a trusted plan contains every operation
+in a real inference step. It compares argument addresses and relies on
+their contents remaining stable. The engine must supply the correct
+schedule, route all writers through admission and retain every buffer
+until the last actual use. No inference engine currently supplies this
+integration.
 
 The two flat managed images have fixed workloads. The Linux supervisor
 requires exactly one checked copy on slot zero. A generic enqueue cannot
@@ -1364,11 +1708,12 @@ authority.
 ### Supervisor interface and trust boundary
 
 [managed.inc](../hotswap/managed.inc) defines the SysV request and control
-records. Initialize one `HsManager` with `hsm_init` exactly once on a freshly
-sealed context. Supply a fresh nonzero session, configuration and policy ID.
-Both verified receipts and GPU read-only code are mandatory, as is the exact
-rule-set pin. Submit `hsm_step(manager, request, control)` under exclusive
-supervisor ownership. A concurrent attempt returns busy. Retry a busy emergency.
+records. Initialize the selected manager exactly once on a freshly sealed
+context. The fixed images use `HsManager`, `hsm_init` and `hsm_step`.
+The scheduled supervisor uses the larger manager and planned calls above.
+Supply a fresh nonzero session, configuration and policy ID. Both verified
+receipts and GPU read-only code are mandatory, as is the exact rule-set
+pin. Submit each request under exclusive supervisor ownership. A concurrent attempt returns busy. Retry a busy emergency.
 Do not mix raw calls or another manager with this session.
 
 * Save the cell and serial from stage. Use both and the session for release
@@ -1408,8 +1753,8 @@ reading a supplied permit or restoration flag. The separate `HS_TEST_PERMITS`
 build exercises authorization and recovery with synthetic records.
 In that build a claimed restoration and successful quiescence allow
 admission to resume. The claim is an input to the model.
-The flat supervisor and firmware refuse to assemble in that mode.
-Both managed images also restrict the underlying registry commit to the
+The scheduled supervisor, fixed copy supervisor and managed firmware
+refuse to assemble in that mode. All three restrict the underlying registry commit to the
 slot's golden address. This prevents unqualified selection in those
 builds. It supplies no affirmative publication authority.
 
@@ -1487,12 +1832,17 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `counts gpu word v s`, `registers gpu r1 r2 r3 v s a dv ds da` | Encode the low ten count bits of RSRC1 or check used and declared register counts against a bundle allocation. Use `engine-counts` and `engine-registers` with the same fields for the engine cap. |
 | `lds gpu queue word bytes`, `grid gpu queue n mul shr wg` | Resulting RSRC2 or active threads, workgroups and rounded thread count as in `hs_enqueue`. |
 | `aql-split words head` | Early and remaining packet counts for a recorded stream, or refusal on a partial packet or out-of-range input. |
+| `wait-window budget first second s ns t nt` | Unsigned 64-bit budget in nanoseconds and the arguments of `wait-open`. Checks signed nanosecond conversion and deadline range. Returns `ok` only for a valid elapsed interval in [0, budget). |
 | `wait-open first second s ns t nt` | Two clock-success bits and two timespecs as unsigned 64-bit fields. Returns `ok` for valid samples with elapsed time in [0, 15 seconds), otherwise `refused`. |
 | `pm4-grid gpu threads wg`, `aql-room capacity headroom written read` | Whole workgroups for a direct PM4 call, or the AQL single-slot room verdict. |
 | `aql-packet gpu r2 n mul shr wg fixed requested` | Block size, rounded grid and maximum of fixed and requested LDS bytes. |
 | `copy n argN dst dstSize src srcSize read write ordered` | Active threads, rounded workgroups, copied bytes. `copy-args` takes the same inputs and returns the packed integer. `direct-copy gpu` followed by those inputs requires whole workgroups. |
+| `admit-slot base size rows stride bytes sent allocated arg k g b f kernel groups block barrier` | Check the next slot, allocation count, argument address and expected and supplied dispatch rows. |
+| `drains previous counts…` | One or more planned counts, followed by `count serial` events from completed batches. The first fence must exceed `previous`. Returns `ok` or `refused`. |
 | `matrix base size rows stride bytes`, `partition count ranks index` | Row-span verdict or owning rank. |
-| `pm4 capacity chunk reserve`, `aql capacity [headroom]` | `send size`, `read pos`, `fence size`, `arrive pos`, `finish`. Replies include written, read, marker, completed and lost. PM4 uses dwords, chunk 0 charges actual size. AQL uses slots with default headroom 64. |
+| `pm4 capacity chunk reserve`, `aql capacity [headroom]` | `send size`, `read pos`, `fence size`, `arrive pos`, `quiesce`, `finish`. Replies include written, read, marker, completed and lost. PM4 uses dwords, chunk 0 charges actual size. AQL uses slots with default headroom 64. |
+| `lost-pm4 capacity end` | Resume PM4 replay after a loss with the published prefix completed at `end`. The owner has yet to receive the failure. The reserve is 32 words. |
+| `engine-fence capacity floor written size reserve serial` | Reserve space, account for any required reclamation and return the position after the fence and the next serial, or `refused`. |
 | `pm4-start capacity floor written budget keep` | Start position after wrap padding, or refusal. The Linux dispatch budget is 64 and the reserve is 128. |
 | `handoff` | `map status` and `exit status` take decimal 64-bit EFI returns. A successful map yields `service`. Exit yields `ok`, `retry` or terminal `denied`. A failed map, wrong event order or further event after termination yields `denied`. |
 | `vm capacity`, `private-vm capacity`, `boot` | VM uses `map va pa size system execute write` and `walk va`. Private VM refuses system pages and overlapping physical write and execute access. Boot accepts `service`, `exit current`, `edit`, `ack version`, `dispatch`, `timeout`. |
@@ -1500,12 +1850,16 @@ in order. `prefix` and `decision` take several input records for a single verdic
 | `restore` or `restore lastGeneration` | Start from an idle slot. `start queued refusedNext`, `complete id`, `cancel id`, `finish id` report generation, busy, pending and cancelled. |
 | `pin-path counts…` | A nonempty list of 32-bit counts in leaf-to-root order, or one ready host page. Returns success and the resulting counts. |
 | `pin-tree start` | Up to 256 records of `parent live count` in node order. Parent 4294967295 terminates the walk. Returns success and all resulting counts. |
-| `restore-id slot generation` | Positive signed ID or refusal. |
+| `restore-id slot generation` | Low word of a restore handle or refusal. |
+| `restore-handle epoch slot generation` | Positive signed 64-bit handle or refusal. |
+| `renew-handles epoch held copies slots…` | Same slot encoding as `renew`. Returns the next epoch and generations or refusal. |
 | `renew held copies slots…` | Encode each slot as twice its generation plus a busy bit. Returns the cleared generations or refusal. In a `restore` history use `renew held copies` for the current slot. |
 | `retain-pair full window` | Input one reference count per pool. Returns a success bit and the resulting counts after both retains or compensation. |
 | `lease` | One page with `alloc`, `retain`, `release` and the restore operations. Replies show free count, references, generation, busy, pending and cancelled. |
 | `trim-span first before now prompt keep window` | Strict trim skip and count in pages. The first flag is 0 or 1. Use after a successful append. Zero keep or a non-advancing count returns `0 0` on both branches. |
 | `reuse-cursor fast tail low current` | Whether the switch, nonzero encoded tail and eviction epoch permit a cursor attempt. The tree must still validate the path. |
+| `draft-output accepted budget stop ready` | Drafts to print and whether to advance. Budget excludes the previous verified token. Stop is the number of drafts before a terminator. Ready means the checkpoint was validated after all drains. |
+| `checkpoint capacity pos slot a b c` | Nonzero next position and three agreement bits. Returns the position and circular slot after the required token and contiguous agreeing prefix, or `refused` for invalid bounds. |
 | `commit old pending accepted`, `prefix window` | Commit clamps acceptance. Prefix takes `query tokens…`, `cached tokens…`, `resident logicalPages…` in order. |
 | `decision now author qualified revoked subject` | `permit reviewer expiry authenticated subject` followed by `gate status expiry authenticated subject` per report. `faster candidate incumbent` checks positive medians in the same units. |
 
@@ -1543,6 +1897,9 @@ copy image with 256 threads per group and 512 rounded threads.
   loader independently of verifier refusal.
   It returns `ok` or `denied`. For gfx1250 PM4 the generation-one
   history fixture uses zero static LDS so it can still be installed.
+  The `scheduled-batch required` query takes that many rows of
+  `op slot argument count lds`, then one row of `ok op slot argument count lds`
+  per attempt. The combined replay limit is 4,096 rows.
   The separate `fixed-batch required [checks...]` query takes a required
   count of one or two and up to 4,096 success bits in submission order.
   It returns `success` or `failed` for the extra finish guard.

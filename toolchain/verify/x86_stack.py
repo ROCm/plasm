@@ -3,6 +3,7 @@
 
 """Follow x86-64 stack changes from SysV functions or Linux process entry."""
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -260,6 +261,110 @@ def check_calls(obj, *, engine=False):
     return check_frames(obj, pending, literals=literals, engine=engine, exits=exits, resume=resume)
 
 
+def check_batch_calls(obj, *, ergo, server):
+    """Start at each procedure and local call target, including unused helpers."""
+    code = obj.insns
+    # nm preserves the Muse and Ergo aliases at shared entry addresses.
+    symbols = subprocess.check_output(["nm", "--defined-only", obj.path], text=True)
+    text = {name: int(addr, 16) for addr, kind, name in map(str.split, symbols.splitlines()) if kind in ("T", "t")}
+    roots = {addr for name, addr in text.items() if "." not in name}
+    calls = [ins for ins in code if ins.mnemonic == "call"]
+    roots.update(ins.target for ins in calls if not ins.extern and ins.target in obj.index)
+    pending = [(obj.index[addr], -8, False) for addr in roots]
+    if not ergo:
+        # Conditional options can emit the alternate arm with its incoming
+        # branch compiled out. Check even that arm from its parent frame.
+        # Both frames push six registers after the return address.
+        for name, size in (
+            ("muse_serve_loop.cb_init_err", 8),
+            ("muse_serve_loop.run_c1_fast", 8),
+            ("muse_cb_forward_816b.d2_std", 56),
+            ("muse_cb_forward_816b.d3_std", 56),
+            ("muse_cb_dflash2_step.df_gqa_small", 56),
+        ):
+            if name in text:
+                pending.append((obj.index[text[name]], -8 - 48 - size, False))
+
+    def within(name):
+        start = text[name]
+        end = min((addr for label, addr in text.items() if addr > start and "." not in label), default=None)
+        return [ins for ins in calls if start <= ins.addr and (end is None or ins.addr < end)]
+
+    if server:
+        if not ergo:
+            (i,) = (
+                obj.index[a.addr]
+                for a in within("sv_cb_run_engine")
+                if not a.extern and a.target == text["sv_step_trace_begin"]
+            )
+            if (code[i - 1].text, code[i + 1].text) != ("mov QWORD PTR [rsp+0x30],r8", "mov r8,QWORD PTR [rsp+0x30]"):
+                raise AssertionError("incorrect trace save slot")
+        if not any(ins.target == text["sv_cb_run_engine"] and not ins.extern for ins in within("muse_serve_loop")):
+            raise AssertionError("missing server batch call")
+        step = "ergo_cb_dflash2_step" if ergo else "muse_cb_dflash2_step"
+        if not any(ins.extern == step for ins in within("sv_cb_run_engine")):
+            raise AssertionError("missing draft call")
+    else:
+        if not ergo:
+            draft = within("muse_cb_dflash2_step")
+            if not any(ins.target == text["muse_cb_init"] and not ins.extern for ins in draft):
+                raise AssertionError("missing draft initialization")
+            # The convolution kernel survives allocation in a dedicated
+            # slot. The layer and row count remain in their original slots.
+            (i,) = (
+                obj.index[a.addr]
+                for a in draft
+                if a.target == text["cb_alloc_ka"]
+                and not a.extern
+                and code[obj.index[a.addr] - 3].text == "mov QWORD PTR [rsp+0x30],rax"
+            )
+            accesses = [a.text for a in code[i + 1 : i + 28] if "rsp" in a.text or a.mnemonic in ("push", "pop")]
+            if accesses != [
+                "mov r8,QWORD PTR [rsp+0x18]",
+                "mov ecx,DWORD PTR [rsp+0x10]",
+                "mov rsi,QWORD PTR [rsp+0x30]",
+            ]:
+                raise AssertionError("incorrect draft argument or kernel slot")
+            if sum(ins.extern == "kfd_mgpu_enqueue_sys" for ins in draft) != 2:
+                raise AssertionError("unexpected system enqueue inventory")
+
+        # The first stack argument follows the return address. Check the
+        # prologue and the loads together, since moving a load by one slot
+        # does not affect call alignment or return balance.
+        def args(name, size, loads):
+            start = obj.index[text[name]]
+            saves = ["rbx", "r12", "r13", "r14", "r15"]
+            if size != 32:
+                saves.insert(1, "rbp")
+            offset = 8 + 8 * len(saves) + size
+            expected = [f"push {reg}" for reg in saves] + [
+                f"sub rsp,{size:#x}",
+                "mov DWORD PTR [rsp],r8d",
+                "mov DWORD PTR [rsp+0x4],r9d",
+            ]
+            for i, reg in enumerate(loads):
+                width = "QWORD" if reg == "rax" else "DWORD"
+                expected.append(f"mov {reg},{width} PTR [rsp+{offset + 8 * i:#x}]")
+                if i + 1 < len(loads):
+                    slot = (8, 12, 24)[i]
+                    expected.append(f"mov {width} PTR [rsp+{slot:#x}],{reg}")
+            stack = [
+                ins.text for ins in code[start : start + 32] if "rsp" in ins.text or ins.mnemonic in ("push", "pop")
+            ]
+            if stack[: len(expected)] != expected:
+                raise AssertionError(f"unexpected incoming stack arguments in {name}")
+
+        args("cb_disp_gemm_bf16", 32, ("eax",))
+        args("cb_disp_gemm_bf16_opt", 40, ("eax", "eax"))
+        if not ergo:
+            args("cb_disp_gemm_fp8_opt", 56, ("eax", "eax", "rax", "rax"))
+    return check_frames(obj, pending, batch=True)
+
+
+_STORE = re.compile(r"mov(?:abs)? (BYTE|WORD|DWORD|QWORD) PTR \[rsp([+-]0x[0-9a-f]+)?\],")
+_NONVOLATILE = ("rbx", "rbp", "r12", "r13", "r14", "r15")
+
+
 def check_frames(
     obj,
     pending,
@@ -271,6 +376,7 @@ def check_frames(
     resume=None,
     efi_frames=None,
     transfers=None,
+    batch=False,
 ):
     """Follow direct edges, checking the original depth at each return."""
     seen, calls = {}, set()
@@ -280,9 +386,9 @@ def check_frames(
     # Firmware uses a finite set of intentional cross-register transfers.
     # A POP must always consume a PUSH at that offset, never padding.
     # Keep distinct save histories at joins even when depths coincide.
-    pending = [(*state, ()) for state in pending]
+    pending = [(*state, (), None) for state in pending]
     while pending:
-        i, rsp, process, saved = pending.pop()
+        i, rsp, process, saved, anchor = pending.pop()
         while saved and saved[-1][0] < rsp:
             saved = saved[:-1]
         if i >= len(obj.insns):
@@ -294,29 +400,46 @@ def check_frames(
         name = obj.where(ins.addr)
         where = f"{name}: {ins.text}"
         states = seen.setdefault((i, process), set())
-        if (rsp, saved) in states:
+        if (rsp, saved, anchor) in states:
             continue
         # kfd_batch_abort is reached at two depths on its way to exit.
         # Reject a growing stack loop instead of dropping any path.
         if len(states) >= (16 if track_saves else 2) or rsp > (0 if process else -8) or ins.addr in literals:
             raise AssertionError(f"unexpected stack or control flow at {where}")
-        states.add((rsp, saved))
+        states.add((rsp, saved, anchor))
+        # A matching push/pop pair alone cannot protect a spill from a
+        # store into the wrong local slot. Check direct scalar MOV stores
+        # through RSP including partial overlaps with nonvolatile saves.
+        if engine and saved and op in ("mov", "movabs") and (store := _STORE.match(ins.text)):
+            start = rsp + int(store[2] or "0", 0)
+            end = start + {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8}[store[1]]
+            for offset, reg in saved:
+                if reg in _NONVOLATILE and start < offset + 8 and offset < end:
+                    raise AssertionError(f"overwrite of saved {reg} at {where}")
         if resume is not None and ins.addr == resume.restore:
             # The restore and following jump were checked separately. The
             # destination is visited with the exact depth at the save.
             continue
         if resume is not None and ins.addr == resume.save:
-            pending.append((obj.index[resume.continuation], rsp, process, saved))
+            pending.append((obj.index[resume.continuation], rsp, process, saved, anchor))
         if (after := decimal_end(obj.insns, i)) is not None:
-            pending.append((after, rsp, process, saved))
+            pending.append((after, rsp, process, saved, anchor))
             continue
+        if (
+            batch
+            and anchor
+            and not ins.is_branch()
+            and op not in ("rdtscp", "rdtsc", "cpuid", "vzeroupper")
+            and anchor[0] in x86.effects(op, ins.rep, ins.ops)[1]
+        ):
+            raise AssertionError(f"overwritten frame pointer at {where}")
         if ins.is_branch():
             if op == "call":
                 if rsp % 16:
                     raise AssertionError(f"misaligned call (rsp mod 16 = {rsp % 16}) at {where}")
                 calls.add(ins.addr)
                 if not ins.extern and ins.target in obj.index:
-                    pending.append((obj.index[ins.target], -8, False, ()))
+                    pending.append((obj.index[ins.target], -8, False, (), None))
                 elif not ins.extern:
                     # Only the indirect callee's identity is outside the check.
                     callbacks = {
@@ -326,6 +449,8 @@ def check_frames(
                     }
                     owner = name.split("+")[0].split(".")[0]
                     allowed = "call rax" if ins.addr < literals.start else callbacks.get(owner)
+                    if batch and name.startswith("muse_cb_forward_816b.lm_enqueued+"):
+                        allowed = "call rax"
                     if ins.text != allowed:
                         raise AssertionError(f"unresolved call at {where}")
             else:
@@ -333,16 +458,16 @@ def check_frames(
                     # An entry point can jump to its known terminal
                     # routine without a return address.
                     abort = process and rsp == 0 and ins.extern == terminal
-                    if (process or rsp != -8) and not abort and ins.addr not in exits:
+                    if (process or rsp != -8 or anchor) and not abort and ins.addr not in exits:
                         raise AssertionError(f"unbalanced tail transfer at {where}")
                 elif ins.target in obj.index:
-                    pending.append((obj.index[ins.target], rsp, process, saved))
+                    pending.append((obj.index[ins.target], rsp, process, saved, anchor))
                 else:
                     raise AssertionError(f"unresolved jump at {where}")
                 if op == "jmp":
                     continue
         elif op == "ret":
-            if process or rsp != -8 or ins.ops:
+            if process or rsp != -8 or ins.ops or anchor:
                 raise AssertionError(f"unbalanced return (offset {rsp + 8}) at {where}")
             continue
         elif op == "ud2" or obj.no_return(i):
@@ -367,6 +492,29 @@ def check_frames(
             rsp -= rsp % 16
         elif engine and process and ins.text == "and rsp,0xfffffffffffffff0":
             rsp -= rsp % 16
+        # Muse temporarily rounds RSP down for Atom calls. RBP or R13
+        # preserves the original stack across calls under the System V ABI.
+        # The saved depth is path-specific, as is the check for clobbers.
+        elif batch and not anchor and ins.text in ("mov rbp,rsp", "mov r13,rsp"):
+            anchor = ins.ops[0], rsp
+        elif batch and anchor and ins.text == "and rsp,0xfffffffffffffff0":
+            rsp -= rsp % 16
+        elif batch and anchor and ins.text == f"mov rsp,{anchor[0]}":
+            rsp, anchor = anchor[1], None
+        elif (
+            batch
+            and anchor
+            and anchor[0] == "rbp"
+            and ins.text
+            in (
+                "lea rsp,[rbp-0x8]",
+                "lea rsp,[rbp-0x10]",
+                "lea rsp,[rbp-0x18]",
+                "lea rsp,[rbp-0x20]",
+                "lea rsp,[rbp-0x28]",
+            )
+        ):
+            rsp, anchor = anchor[1] - int(ins.ops[1][5:-1], 16), None
         elif efi_frames is not None and ins.addr in efi_frames:
             before, after = efi_frames[ins.addr]
             if rsp != before:
@@ -395,7 +543,7 @@ def check_frames(
                         expected = transfers.get(ins.addr, (reg, reg))
                         if (src, reg) != expected:
                             raise AssertionError(f"wrong saved register or memory slot at {where}")
-                    elif reg in ("rbx", "rbp", "r12", "r13", "r14", "r15") and src != reg:
+                    elif reg in _NONVOLATILE and src != reg:
                         raise AssertionError(f"wrong saved register or memory slot at {where}")
             rsp += -8 if op == "push" else 8
         elif op in ("add", "sub") and ins.ops[0] == "rsp":
@@ -422,7 +570,7 @@ def check_frames(
             and "rsp" in x86.effects(op, ins.rep, ins.ops)[1]
         ):
             raise AssertionError(f"unknown stack change at {where}")
-        pending.append((i + 1, rsp, process, saved))
+        pending.append((i + 1, rsp, process, saved, anchor))
     if resume is not None:
         for address in (resume.save, resume.restore):
             if (obj.index[address], False) not in seen:

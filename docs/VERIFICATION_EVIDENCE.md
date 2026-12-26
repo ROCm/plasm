@@ -10,7 +10,7 @@ the remaining device and recovery requirements.
 
 ## Source and build checks
 
-The source tree before refreshing this record was `d573c0b75b6cfe66c6221849ffb6bd719a7c8170`.
+The source tree before refreshing this record was `684434f88c227ffc250011303b8d11a42b2cb2f1`.
 The following command includes the mode, object type, object ID and path
 for every tracked file except this record itself. Use a clean checkout of
 the recorded revision in a SHA-1 Git repository with GNU grep. A change anywhere else
@@ -19,7 +19,7 @@ makes this a historical record.
 ```sh
 git ls-tree -rz HEAD |
   LC_ALL=C grep -zvE '^100644 blob [0-9a-f]{40}[[:blank:]]docs/VERIFICATION_EVIDENCE[.]md$' | sha256sum
-# 94d3005bb35a372b292ee4cb9025f2e78cbd2802c8b0e8da4d12ecfc40a85b4d  -
+# 012245883ebe081d8d4c45ecd5e800e1309d1912095bcc9397aaf4947d6d92e2  -
 ```
 
 The local checks for this revision use Lean 4.35.0, NASM 3.01, GNU ld
@@ -28,71 +28,139 @@ and LLVM 24. The [workflow](../.github/workflows/formal.yml) has
 separate dependencies. Its proposed DSV4.1 jobs use the LLVM 23.1.8
 assembler for H32. A local run cannot certify a hosted result.
 
-The formal inventory has 148 public signatures and 668 statement
-dependencies. Since 8eb76db5 this adds six statements and
-18 dependencies without changing any existing pins. The [guide](VERIFICATION.md)
-describes the kernel and compiler checks, comparison tests and limits.
-On the first preflight tree
-`e81f5bd7647fda7418024fa8be964d3b1bbc12c4`,
-`make check-formal` checked 2,587 declarations, 140 comparisons and
-six audit tests. Two synthetic ABI fixtures exercise five previously
-unguarded checker branches. Removing each branch separately caused
-its test to fail.
+The source snapshot passed `make check-formal` and `make test-cpu`
+with optional skips in the CPU suite. Lean checked 2,704 declarations,
+161 public signatures and 693 dependencies. The suite ran 166 comparison
+tests and six audits. The 13 new signatures and 25 new dependency
+pins preserve all pins from 2ebcc717. Relative to the original
+a5a1c478, `HotSwap.compatible` changed to reject nonzero LDS on the
+direct gfx1250 path. These are developer checks of a candidate-controlled
+reference. See [the guide](VERIFICATION.md) for the trusted inputs.
 
-In a clean local trial the [matrix driver](../toolchain/verify/matrix.py)
-recorded 4,030 standard outputs, 566 strict outputs, 1,745 translation
-and configuration outputs and 181 DSV4.1 outputs. These are file counts
-within each group. They can include the same kernel on multiple paths.
-The standard build ran 109 process entry checks across 89 object paths.
-Some paths are reused for distinct configurations. These checks do not
-establish stack discipline in every linked routine. The linked Muse
-serving example in the guide is one known exception.
+Three other clean exports passed the standard, strict gfx1250 and
+translation builds. The output inventories contain 3,347, 541
+and 2,958 files ending in `.bin` or `.EFI` respectively. The groups
+overlap. The earlier [matrix driver](../toolchain/verify/matrix.py)
+results at 2ebcc717 recorded 4,030 standard, 566 strict, 1,745
+translation and configuration, and 181 DSV4.1 outputs under different
+counting rules. These counts do not establish that all build options
+or callers were checked.
 
-A separate local Ubuntu 24.04 rehearsal on an earlier draft passed
-the available CPU cases with optional skips and the DSV4.1 host suite.
-The initial setup needed the linker's XML library, HIP headers and
-the system C++ alternative. I checked 470 selected files against the
-pinned ROCm layer. The rehearsal used cached, digest-checked inputs.
+## What changed since 2ebcc717
 
-The [EFI checks](../toolchain/verify/efi_stack.py) use symbol maps
-from separate assemblies with byte comparisons. Two replacement images
-have changed since 8eb76db5. In the three builds with Qwen4 tap
-copies, moving a pad, loading the wrong saved destination or changing
-a source offset escaped the earlier stack checks. All 65 such edits
-failed the revised checks. These checks cannot establish the contents of
-incoming pointers, physical boot or accelerator behavior.
+* The M2 producer checks ring placement before numbering an engine
+  fence. A CPU reconstruction reproduced reversed identifiers when
+  only 33 words were free. The previous engine returned with eight
+  fence words unread. The corrected producer waited for its own
+  identifier. The comparison covers six paths with simulated progress.
+* The four Qwen4 EFI variants now separate GPU code from writable
+  data in the initial compute tree. Replay checks every leaf in
+  groups. Standard prefill, draft, KV-only and four-token verification
+  require ordered batches of 1,157, 45, 38 and 1,162 dispatches
+  respectively. The sole producer checks their order across drains
+  and requires strictly increasing completion IDs within a step.
+  One CPU fixture runs the prompt and decode loops
+  through the M2 ring. All 12 continuing histories and eight loss
+  histories agreed with the drain replay. Seven missing calls and
+  eight faulty entries or completions were rejected. The host substitutes inputs,
+  kernel metadata, completion and output. The engine uses its direct
+  queue. No replacement is authorized or performed by that fixture.
+* Two control drains followed by two owner calls preserve a reported
+  loss until the first owner call. The simulation checks both gfx1201
+  backends, including the four additional Linux fences.
+* The standard firmware checks token and position bounds, takes a
+  snapshot of returned IDs and selects the next checkpoint after
+  the required KV update. In 288 controlled cases, the host loop
+  agreed with the model for slot and position. A failed final KV update
+  left the old slot selected in the fixture. Another 85 cases compare
+  draft output and advancement against the model. For a continuing
+  step the host prints drafts after slot selection. A terminal prefix
+  can still be printed without advancing. These checks assume the
+  device supplied truthful and complete results.
+* The separate scheduled controller compares every submission with
+  its supplied plan. It requires a trusted issuer for that plan.
+  Production promotion and recovery remain disabled.
+* New serving symbols make pin and retain refusal visible at the
+  interface. Restore handles now carry a renewal epoch within one
+  initialized engine. The linked Muse and Ergo frame checks exercise
+  direct calls in selected configurations. Caller discipline, actual
+  last use and other configurations need independent verification.
+* Wave64 tests cover the completion counter rollover, ring room and
+  Qwen4 decode mirror waits. Host poll bounds assume returning loads
+  and calls. They cannot establish device progress or quiescence.
+* Further sampled waits cover gfx1030 and gfx1201 PM4 completion,
+  multi-device gfx1201 PM4 and both gfx1250 AQL queues. Of 161 clock
+  tests, 154 compare with Lean. Seven accelerate the poll counters.
+* The frame checker rejects selected scalar writes into saved registers.
+  The tests also exercise an early Wave64 completion, firmware transfers,
+  the ring save and input, exit and artifact checks in the matrix driver.
 
-For the firmware scratch registers I also tested a swap of the
-two restores in the console printer on each image. All seven edits
-failed, as did changing the destination at each of 35 intentional
-register transfers across the images. Stack checks also cover the
-EXL3 dense argument reads on both Linux ports.
+* The [DSV4.1 offload comparison](VERIFICATION.md#offload-regeneration)
+  keeps trial output separate. In two clean compiler invocations,
+  the first mismatch was at byte 45. The tracked descriptor and code
+  assembled to 1,144 bytes. ROCm 7.2 produced 1,024 bytes. The deployed
+  files stayed unchanged. Twelve controls caught changes to the trial,
+  comparison and pinned inputs. Reproduction and device equivalence
+  remain open.
 
-The first commit, 24c2fda7, also exposed a scheduling race in the
-DSV4.1 HTTP cancellation test. It counted 284 tokens over five streams
-when the client closed too late. A three-millisecond delay reproduced
-the count. The host test now waits for the client to receive a batch
-and close the final stream before running another step. All 14 tested
-delay settings and 30 repetitions over three read budgets passed. An
-incorrect acknowledgment and disabled cancellation each failed.
-The token threshold and production HTTP code are unchanged.
+### Earlier failures
 
-The only change in the source snapshot at the top of this record
-since that first commit is the HTTP test. Separate exports of it passed
-the standard, strict and real-input builds. The program and firmware
-digests in this document are unchanged.
+At 24c2fda7 the DSV4.1 HTTP cancellation test counted 284 tokens
+over five streams if the client closed too late. A three-millisecond
+delay reproduced it. The change at 2ebcc717 waits for the client to
+receive a batch and close the final stream before running another step.
+All 14 tested delay settings and 30 repetitions over three read budgets
+passed. An incorrect acknowledgment and disabled cancellation failed.
+Production HTTP handling and the threshold were unchanged.
 
-The seven EFI files in `baremetal/build/` after `make verify-baremetal`
-had these digests.
+A reviewer reproduced four fake GPU log overflows in 810 HTTP
+test runs on a single CPU. The server could exceed the 262,144-entry
+test log when it needed more steps. The test now reuses the log between
+synchronous polls. The sanitizer test uses 16,384 entries to exercise
+that reuse. A parent-death signal protects against a blocked child if
+the test server aborts. The production server and cancellation
+thresholds are unchanged.
+
+A separate single-CPU run failed the initial burst assertion. Only
+one request waited. A client write can finish before a server has
+processed all connections. The test now lets the HTTP front accept
+the 18 requests before running the first simulated engine iteration.
+The assertion still requires at least two queued requests. In my
+single-CPU runs, the earlier binary overflowed three times in 810
+runs and the corrected test passed 810 of 810. Each run used one
+of three read budgets. Delaying the last request by 180 milliseconds
+exposed the burst race in all six controls. All nine corresponding
+tests with the first step held passed.
+
+A later local Ubuntu 24.04 CPU rehearsal at 2ebcc717 terminated with
+status 143 during `test_http_write_stall`. The cause remains unknown.
+Three isolated runs and a clean CPU and DSV4.1 rerun passed. That
+rehearsal used cached, digest-checked inputs. The HTTP stall test now
+has a separate timeout.
+
+A reviewer also observed an intermittent CPU failure on 2ebcc717.
+A traversal took 10.02 times as long for four times as many spans.
+An immediate rerun passed. The revised test measures the Python work
+of the traversal separately from rendering. It rejected an added
+nested scan and gave identical counts in 12 runs. The rendering
+time checks still depend on the host.
+
+## Firmware builds
+
+All seven images changed since 2ebcc717. The [EFI checks](../toolchain/verify/efi_stack.py)
+use separate assemblies and byte comparisons for the symbol maps.
+They cannot establish physical boot or GPU execution. The files in
+`baremetal/build/` from `make verify-baremetal` matched those from
+the standard export.
 
 ```text
-24a5002531c8d1a381d2c128b81b7ba9e5d9b06265f0f669c33207b5f1f45ebe  BOOTX64.EFI
-27ac1085af97d76b7f38e4f08c7ce61cac7c22c1ba5be5417d39cb639f3e7ede  BOOTX64_HOTSWAP.EFI
-7e87d34930ce31192ce2dd010ecac83ecbe3dd9cdbd422bba095a4ade8c72e7c  BOOTX64_MANAGED.EFI
-3aed1ea63251e3227ef54bdf5bc8d3288aeae98658f8a69c96b33b4e4a2d9efb  BOOTX64_QWEN4.EFI
-9ed9a188efea28d5cd3fa794436d74fafb8aa3ebec32e367cc06742a79be86bd  BOOTX64_QWEN4_DFLASH2.EFI
-cb2856d00b65b5bb5b4df6fcc866d466db0681f44f3b178bafe9dbc62611435e  BOOTX64_QWEN4_EXL3_INT8.EFI
-8c3bfe7de99b79d9771d7b0e484bc71c8b4ebbfbbe2fc736207295bc17d77ecb  BOOTX64_QWEN4_EXL3_INT8_B16.EFI
+1e1964fd17500075d349239a3c2e54f07b538e7a057c621f8589f860c2a3ebc7  BOOTX64.EFI
+7f7798b2448674f755afe1648131b446bcdb24f752c058d9fe787300e6d14c64  BOOTX64_HOTSWAP.EFI
+b5d6b52bb911fd93af93249f989c49d47eeb7fcb30070aebddb92501a822bfa0  BOOTX64_MANAGED.EFI
+d4c6cb4eddb1ffd541aeb11d3b311da0f71ac563010f003d0243b3bc0c8c3c90  BOOTX64_QWEN4.EFI
+5322506af2ea43a89e58c68cc7fdb6809a4a6f64df2fecab384261101ba9fb92  BOOTX64_QWEN4_DFLASH2.EFI
+d512d2034c7d96a664a9d3fc87265766519fa06dcd038c45e0436bebed27fead  BOOTX64_QWEN4_EXL3_INT8.EFI
+63d50727acdab7872030411bf161cf6ab0a862c9b62f0e3d85dfe54df70255cb  BOOTX64_QWEN4_EXL3_INT8_B16.EFI
 ```
 
 ## Linux programs
@@ -117,15 +185,15 @@ make -C arch/gfx1201/tests/hotswap all verify managed-copy
 ```
 
 ```text
-f363ec00a5523c0302777a3a048368dd7fd84fce945f5ee8c3c20ebf39988ac4  hotswap
-48a5b4ff2b99d12b1722a8a4b821a1f6dec72e3cdba8e7a83098c2e339fe977f  managed_copy
-3c031bc96b86bbc83662ffbfdac38ddb7cdb4a91349ff9327782744a129aa8e9  managed_copy_vram
-bdbd2d9a55918ef6b450798cbf6e2bb4961c508f2ee5c33fbfe30262299c9420  mgpu1201
-940ef5d8ed498731ee1ee42ca8224b1cad50c225fc5ff3da5b428a2173d1f1d8  mgpu1250
-ffe63266934079c594a32441dbb34a36a6f4b82e9b666a14f0eb757bc7915610  smoke1030
+84b8bbdbf9a1ee70287affefeac0ee040495ce517f73850501564005628aa456  hotswap
+0c5a2931013b342dd871269da5b1de3adc339b721e7b1d7c543713409fc15f89  managed_copy
+7fea87a13e98ad65cd871f5b551e247ecc0132df26adb07663eb5068dbf30f78  managed_copy_vram
+c4f7abfed6de0d0213a408aa37c094f2423551072ad59f2df88d61b4d2085a68  mgpu1201
+f0257dd19775edc71836a98d04a3ad0e51140a0f18be3e752a3a62db47e96772  mgpu1250
+5304477b6a961949dc99ff06d3ec04ebda01f192285d3f823aa3be54f5fef106  smoke1030
 1f490d94a1a82a15910f52dccdcb99376aae03ffa8f238e66b5e4a7c41003d1a  smoke1100
 44441b46e681a1c55fa2a3ee9bcfcb60c386a66f6546fa9ec8d6ee68210adffb  smoke1151
-eb46e3a3fedbb14a57dbea9f2453e4538d27e411efe4c79dbbee5b4f6b8cf189  smoke1201
+1edc0f611b0bbf34a3d03155331bcb6c753ade2f5168e77dcc8f459727f2fad7  smoke1201
 ac4eeb3dd0de7a72d02e9704a62cb7193c22fac6ba3a20901d31fdf32895b80c  smoke1250
 88b0a857557b87e8a93ab7f426c1edfc6529ca9fdaa750a84cc5533baf7090e3  smoke90a
 eb00d908a805a3691a1138de9974abc6a76bb782d883f36572e2736d1b5ba988  smoke942
@@ -134,17 +202,20 @@ a9e182878a42d08838f250a04002b551720bd80822f5e098dba05e9c2f373c9a  smoke950
 
 ## What ran
 
-The Wave64 smoke observations below use the elapsed-deadline programs
-from tree `febec9141b0a7abbe007007a727eeb71a0fc8cb1`. The three
-gfx1201 replacement programs were built from tree
-`ddb76d3ab0eafe3a39568d5a0b9f38f1671a3ea4` with the revised rule
-identity. These six changed binaries ran on dedicated Linux devices
-on 2026-12-26 UTC. I rebuilt all 13 programs from the source snapshot
-above and compared hashes. The other seven builds, including the two
-untested gfx1250 programs, matched the previous revision. Observations
-for unchanged programs carry over by byte identity. The previous
-replacement results for the RX 9070 XT and R9700S use other binaries
-and do not carry over. A smoke pass does not run Qwen4 or GLM.
+Seven of the 13 programs changed from 2ebcc717. The six changed
+programs for gfx1030 and gfx1201 ran on dedicated Linux allocations
+on 2026-12-26 UTC. I built them from tree
+`f78a51f7ce2c60d9a07bbe783c0ea852bc2bc294`. The preflight
+of the source snapshot above reproduced the same binaries. The
+seventh change is the untested gfx1250 multi-device program.
+The two-, three- and four-card gfx1201 observations on the previous
+binary are historical. No multi-device live replacement was tested.
+
+The Wave64 smoke observations used programs from tree
+`febec9141b0a7abbe007007a727eeb71a0fc8cb1`. The three Wave64
+and two gfx11 smoke programs still have identical hashes.
+A smoke pass does not run Qwen4 or GLM. In particular, 200
+enqueues cannot fill a 4,194,304-packet Wave64 ring.
 
 On gfx1250, direct PM4 refuses nonzero LDS and grouped AQL replay
 requires room for each full recording. The multi-device AQL writer
@@ -161,9 +232,8 @@ contributed no observations.
 | --- | --- |
 | gfx1201, Radeon AI PRO R9700, PCI `0x7551`, small BAR | 256 lanes, 277 GTT checks with zero failures and both managed golden copies with GTT code. No VRAM run. |
 | gfx1201, Radeon AI PRO R9700, PCI `0x7551`, large BAR | 256 lanes, 277 checks each in GTT and VRAM with zero failures. Both managed golden copies passed in each code placement. |
-| gfx1201, Radeon RX 9070 XT, PCI `0x7550` | 256 lanes. |
-| gfx1201, two, three and four R9700s | The multi-device smoke passed on each allocation. |
-| gfx1201, eight Radeon AI Pro R9700S devices, PCI `0x7551` | Multi-device smoke passed all 56 directed peer pairs. |
+| gfx1201, Radeon RX 9070 XT, PCI `0x7550` | Alternate allocation. 256 lanes, 277 raw checks per placement in GTT and VRAM and managed golden copies with GTT code. |
+| gfx1201, eight Radeon AI Pro R9700S devices, PCI `0x7551` | Multi-device smoke passed all 56 directed peer pairs. A single-device test passed 256 lanes, both raw placements and both managed golden code placements. |
 | gfx1100, Radeon RX 7900 XTX and gfx1151, Radeon 8050S | P1 queue, 256 words, 20,000 dependent dispatches and GPU read-modify-write at 4 GiB minus 8 KiB. |
 | gfx1030, Radeon PRO V620 | 256 of 256 lanes. |
 | gfx90a, Instinct MI210, gfx942, Instinct MI300X and gfx950, AMD Instinct MI355 OAM (device ID 30112) | Each completed a barrier, 16,384 lanes and 200 enqueues followed by sync. |
@@ -177,7 +247,7 @@ A marketing name or device ID alone does not identify a board.
 | Smoke log | Product field | Marketing field | Log SHA-256 |
 | --- | --- | --- | --- |
 | `gfx950.log` | AMD Instinct MI355 OAM | AMD Instinct MI350X | `e642ef90b22fa3f0fde206eb5ee3a3418ccc4421dc3e7f4d67d24fff32d13dcf` |
-| `gfx1030.log` | AMD INSTINCT V620 | AMD Radeon Pro V620 | `6ee596f565c67fa645f0899522b0334803c5ea23388e106209507f7c997fe0d3` |
+| `gfx1030.log` | AMD INSTINCT V620 | AMD Radeon Pro V620 | `7f6f325f9a60b1137fad0d6a288c028ba881b90e891da47922b262e3c4600248` |
 
 On the eight-card allocation, each R9700S reported 34,208,743,424
 CPU-visible VRAM bytes. The multi-device smoke used the argument `8`.

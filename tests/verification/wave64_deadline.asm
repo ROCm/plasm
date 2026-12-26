@@ -13,12 +13,17 @@
     jb %%fetch
     ; A delayed grant spans two periodic checks and a final clock sample.
     cmp qword [mode],5
-    jne probe_bad
+    jb probe_bad
     cmp rcx,4
     jae probe_bad
     mov ecx,1
 %%fetch:
     inc qword [samples]
+    cmp qword [mode],10
+    jne %%no_signal
+    ; The device completed before the first signal load.
+    mov qword [signal+8],0
+%%no_signal:
     imul rcx,24
     lea r11,[probe_samples]
     add r11,rcx
@@ -39,6 +44,43 @@
     pause
     pushfq
     inc qword [polls]
+    cmp qword [mode],8
+    jb %%sync
+    ; Keep a real clock sample between the first and last room polls.
+    cmp qword [polls],1
+    jne %%room
+    cmp ecx,1 << 28
+    jne probe_bad
+    mov ecx,1025
+%%room:
+    cmp qword [polls],1026
+    jae %%advance
+    cmp qword [mode],9
+    jne %%done
+    cmp qword [polls],1025
+    je %%advance
+    jmp %%done
+%%sync:
+    cmp qword [mode],6
+    jb %%normal
+    ; Begin two polls before the last periodic sample. A late signal
+    ; stores zero during the pause that will exhaust the poll budget.
+    cmp qword [polls],1
+    jne %%near
+    test r12d,r12d
+    jnz probe_bad
+    mov r12d,-65538
+%%near:
+    cmp qword [mode],6
+    jne %%early
+    cmp qword [polls],65538
+    jne %%done
+    jmp %%complete
+%%early:
+    cmp qword [polls],65537
+    jne %%done
+    jmp %%complete
+%%normal:
     cmp qword [mode],1
     je %%advance
     cmp qword [mode],5
@@ -50,6 +92,7 @@
 %%signal:
     cmp qword [mode],3
     jne %%done
+%%complete:
     mov qword [signal+8],0
 %%done:
     popfq
@@ -91,6 +134,10 @@ _start:
     mov [doorbell_ptr],rax
     mov qword [wptr_val],KFD_RING_PKTS
     mov qword [queue+AQ_READ_DISPATCH_ID],65
+    cmp qword [mode],10
+    je .sync
+    cmp qword [mode],8
+    jae .full
     cmp qword [mode],5
     je .full
     cmp qword [mode],3

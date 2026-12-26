@@ -3,6 +3,9 @@
 
 """Run the verifier recipes through their real Make parents on tiny fixtures."""
 
+import contextlib
+import hashlib
+import io
 import os
 import re
 import shutil
@@ -12,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from replay import LLVM, ROOT, assemble
 
@@ -170,6 +174,148 @@ class Build(unittest.TestCase):
         for i, marker in enumerate(lines):
             with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "missing DSV4.1"):
                 matrix.check_suite(lines[:i] + [marker + "_OLD"] + lines[i + 1 :])
+
+    def test_matrix_inputs(self):
+        root = self.folder.resolve()
+        make = root / "Makefile"
+        make.write_text("original")
+        build = root / "export"
+        build.mkdir()
+        copy = build / "Makefile"
+        shutil.copy(make, copy)
+        with (
+            patch.object(matrix, "ROOT", root),
+            patch.object(subprocess, "check_output", return_value=b"Makefile\0"),
+        ):
+            inputs = matrix.tracked()
+            self.assertEqual(inputs, {Path("Makefile"): matrix.digest(make)})
+            with self.assertRaisesRegex(ValueError, "no images"):
+                matrix.inventory(build, "fixture", inputs)
+            out = build / "kernel.bin"
+            out.write_bytes(b"code")
+            with contextlib.redirect_stdout(io.StringIO()) as recorded:
+                matrix.inventory(build, "fixture", inputs)
+            self.assertIn(f"artifact fixture {matrix.digest(out)} kernel.bin", recorded.getvalue())
+            copy.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "changed Makefile"):
+                matrix.inventory(build, "fixture", inputs)
+            backup = root / "original"
+            make.rename(backup)
+            backup.write_text("original")
+            make.symlink_to(backup)
+            copy.unlink()
+            copy.symlink_to(backup)
+            with self.assertRaisesRegex(ValueError, "linked source"):
+                matrix.tracked()
+            with self.assertRaisesRegex(ValueError, "changed Makefile"):
+                matrix.inventory(build, "fixture", inputs)
+
+    def test_matrix_rehash(self):
+        root = self.folder.resolve()
+        make = root / "Makefile"
+        make.write_text("original")
+        for name in ("llvm-objdump", "llvm-mc"):
+            (root / name).write_bytes(b"fixture")
+
+        def build(folder, group, *_):
+            self.assertEqual(group, "standard")
+            self.assertNotEqual(folder, root)
+            self.assertEqual((folder / "Makefile").read_text(), "original")
+            (folder / "result.EFI").write_bytes(b"code")
+            if change:
+                make.write_text("changed")
+
+        env = {"LLVM": str(root), "LLVM_NEXT": str(root)}
+        with (
+            patch.object(matrix, "ROOT", root),
+            patch.object(matrix, "build", build),
+            patch.object(subprocess, "check_output", return_value=b"Makefile\0"),
+            patch.object(sys, "argv", ["matrix.py", "--group", "standard"]),
+            patch.dict(os.environ, env),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            change = False
+            matrix.main()
+            change = True
+            with self.assertRaisesRegex(ValueError, "tracked inputs changed"):
+                matrix.main()
+
+    def test_offload_regeneration(self):
+        root = Path("arch/gfx1250")
+        src = root / "engines/dsv41_flash/host/offload"
+        d = self.folder / src
+        d.mkdir(parents=True)
+        asm = "k_dsv41_seg_copy.asm"
+        blob = "k_dsv41_seg_copy.bin"
+        inputs = {
+            "dsv41_seg_copy.cpp": "6563eb4001b4aca753e83f66cdf51dca1d16b6c1c13c78b9b40501b905a47bdd",
+            "dsv41_seg_copy.h": "12806c1a60d3028d03202f4d2103a7c69dc1fd09cd429b438cc8e37489df667f",
+        }
+        for name in (*inputs, "Makefile", "header.txt", asm):
+            shutil.copy(ROOT / src / name, d)
+        for name, expected in inputs.items():
+            self.assertEqual(hashlib.sha256((d / name).read_bytes()).hexdigest(), expected, name)
+        subprocess.run(["make", "blob"], cwd=d, check=True, capture_output=True)
+        data = (d / blob).read_bytes()
+        self.assertEqual(len(data), 1144)
+        self.assertEqual(
+            hashlib.sha256(data).hexdigest(), "51f03d8221cfe9c2bc53a2dd17e03d0d7acf3a4e9286e48bbea72705292889c1"
+        )
+        # A stale deployed binary must neither decide the result nor be replaced.
+        (d / blob).write_bytes(b"stale")
+        original = (d / asm).read_bytes()
+        (d / "trial").write_bytes(data)
+        converter = self.folder / root / "tools/co2plasm.py"
+        converter.parent.mkdir()
+        converter.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "assert '--verify' in sys.argv\n"
+            "assert sys.argv[2] == 'k_dsv41_seg_copy'\n"
+            "out = Path(sys.argv[3])\n"
+            "out.write_text('; trial assembly')\n"
+            "data = Path(sys.argv[1]).read_bytes()\n"
+            "Path(sys.argv[sys.argv.index('--blob') + 1]).write_bytes(data)\n"
+            "sys.exit(3 if Path('fail').exists() else 0)\n"
+        )
+        compiler = d / "compiler"
+        compiler.write_text(
+            '#!/bin/sh\nwhile [ "$1" != -o ]; do [ "$#" -gt 1 ] || exit 1; shift; done\ncp trial "$2"\n'
+        )
+        compiler.chmod(0o700)
+        for name in ("match", "descriptor", "code", "failed"):
+            with self.subTest(name=name):
+                trial = bytearray(data)
+                if name in ("descriptor", "code"):
+                    trial[0 if name == "descriptor" else 256] ^= 1
+                if name == "failed":
+                    (d / "fail").touch()
+                (d / "trial").write_bytes(trial)
+                result = subprocess.run(
+                    ["make", "regen", "CLANG=./compiler"], cwd=d, capture_output=True, timeout=15, check=False
+                )
+                self.assertEqual(result.returncode == 0, name == "match", result.stdout + result.stderr)
+                self.assertEqual((d / asm).read_bytes(), original)
+                self.assertEqual((d / blob).read_bytes(), b"stale")
+        self.assertEqual(len(list((d / "build").glob("regen.*/seg_copy.co"))), 4)
+
+    def test_matrix_server(self):
+        server = self.folder.resolve() / "server"
+        server.write_text(
+            "#!/bin/sh\n"
+            'if [ "$2" = 0 ]; then\n'
+            '    echo "server: --model, --lut, --blobs required" >&2\n'
+            "else\n"
+            '    echo "server: --par-enqueue requires the dry server with fake KFD" >&2\n'
+            "fi\n"
+            'if [ "$2" = "$BAD" ]; then exit 0; fi\n'
+            "exit 2\n"
+        )
+        server.chmod(0o700)
+        with contextlib.redirect_stdout(io.StringIO()):
+            matrix.check_server(server, {})
+            for value in ("0", "1", "2"):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, f"enqueue {value} gave 0"):
+                    matrix.check_server(server, {"BAD": value})
 
     def test_matrix_environment(self):
         source = dict.fromkeys(("B", "PORT", "WORK", "KBIN", "NOLINK", "MAKEFLAGS", "PF", "BUILD"), "/outside")

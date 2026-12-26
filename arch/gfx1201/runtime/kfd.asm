@@ -1233,7 +1233,7 @@ kfd_ring_take:
 ; ----------------------------------------------------------------------------
 ; kfd_ring_reclaim() -> rax (0 the ring has room again, -1 the GPU does not consume it)
 ; Bounded backpressure for a full ring: a fence behind everything queued, and a wait
-; for it (kfd_sync: 15 s at most). After a timeout the ring counts as stalled: later
+; for it (kfd_sync samples a 15 s interval). After a timeout the ring counts as stalled: later
 ; calls only look whether that fence has arrived meanwhile and otherwise fail at once.
 ; -1 means the group of the caller is refused: the batch has lost it, and batch_err is
 ; set for kfd_enqueue, kfd_cache_flush and kfd_sync to see until kfd_batch_reset.
@@ -1721,25 +1721,47 @@ kfd_sync:
     mov rbx,[va_sig]
     mov r13,r10                 ; preserve wptr_val across syscalls
     mov edi,CLOCK_MONOTONIC
-    lea rsi,[rsp]               ; &ts_start
+    mov rsi,rsp
     mov eax,SYS_clock_gettime
     KSYS
-    xor r14d,r14d               ; spin counter
+    test rax,rax
+    jnz .timeout
+    cmp qword [rsp],0
+    jl .timeout
+    cmp qword [rsp+8],1000000000
+    jae .timeout
+    xor r14d,r14d
 .wait:
     cmp qword [rbx],r12
-    jae .done
+    jae .arrived
     inc r14d
+    jz .timeout                 ; finite fallback if the clock stops
     test r14d,0xFFFF
     jnz .spin_pause
-    ; Every 65,536 iterations (~5-10 ms): check 15s wall-clock timeout
+    jmp .sample
+.arrived:
+    xor r14d,r14d               ; distinguish a final from a periodic sample
+.sample:
     mov edi,CLOCK_MONOTONIC
-    lea rsi,[rsp+16]            ; &ts_now
+    lea rsi,[rsp+16]
     mov eax,SYS_clock_gettime
     KSYS
-    mov rax,[rsp+16]            ; ts_now.tv_sec
-    sub rax,[rsp]               ; - ts_start.tv_sec
+    test rax,rax
+    jnz .timeout
+    mov rax,[rsp+16]
+    test rax,rax
+    js .timeout
+    mov r11,[rsp+24]
+    cmp r11,1000000000
+    jae .timeout
+    sub rax,[rsp]
+    jc .timeout
+    cmp r11,[rsp+8]
+    sbb rax,0                   ; a same-second regression underflows
     cmp rax,15
-    jge .timeout
+    jae .timeout
+    test r14d,r14d
+    jz .done
     ; Every 1,048,576 iterations: re-knock BAR2 doorbell
     test r14d,0xFFFFF
     jnz .spin_pause

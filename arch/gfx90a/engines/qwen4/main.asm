@@ -246,7 +246,8 @@ INCBIN_K bk_ns_bf16, "build/k_ns_gemv_bf16.bin"
 
 section .bss
 align 16
-g_arena:        resq 1          ; 1 MiB GTT_COHERENT kernarg + host exchange
+g_step_polls:   resq 1          ; serialized host decode, preserved across token printing
+g_arena:        resq 1          ; GTT_COHERENT kernarg + host exchange
 g_code_vram:    resq 1          ; cached executable VRAM for all kernel binaries
 g_ka_base:      resq 1          ; kernarg ring base (VRAM if the HDP flush page exists, else GTT arena)
 g_ka_ptr:       resq 1          ; bump pointer inside kernarg ring (reset per token/batch)
@@ -3781,7 +3782,7 @@ _start:
     test rax,rax
     js .e_init
 
-    ; Allocate 1 MiB coherent GTT arena for kernargs & host exchange (HOST_EMB/PLE/ARGMAX)
+    ; Allocate coherent GTT arena for kernargs & host exchange (HOST_EMB/PLE/ARGMAX)
     mov rdi,KSLOT_ARENA_SIZE
     mov rsi,KFD_ALLOC_GTT_COHERENT
     call kfd_alloc
@@ -4357,16 +4358,21 @@ _start:
     mov r15d,3                  ; draft 1 flags: lm_head | staged (step 0: h = ACT_H_MTP)
     xor ebp,ebp                 ; step N
 .dec_lp:
+    mov dword [g_step_polls],1 << 24
+.dec_poll:
     ; Print the ring. Step N reuses the kernarg half of step N-2: wait until
     ; the accept packet of step N-2 (first packet of step N-1) ran (acc >= N-1)
     mov r8,[g_arena]
     mov ecx,[r8+KSLOT_STEP_MIRROR+4]        ; stop (read before count)
-    cmp r12d,[r8+KSLOT_STEP_MIRROR+8]       ; count
+    mov eax,[r8+KSLOT_STEP_MIRROR+8]
+    cmp eax,Q4_MAX_SEQ
+    ja kfd_batch_abort
+    cmp r12d,eax
     jae .dec_printed
     mov edi,[r8+r12*4+KSLOT_STEP_RING]
     call tok_print
     inc r12d
-    jmp .dec_lp
+    jmp .dec_poll
 .dec_printed:
     test ecx,ecx
     jnz .dec_stop
@@ -4374,8 +4380,17 @@ _start:
     inc eax
     cmp eax,ebp
     jae .dec_build
+    ; A slow producer gets one bounded drain. Reread the mirror before
+    ; reusing storage. A successful sync alone cannot release the step.
+    cmp dword [g_step_polls],0
+    je kfd_batch_abort
     pause
-    jmp .dec_lp
+    dec dword [g_step_polls]
+    jnz .dec_poll
+    call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
+    jmp .dec_poll
 .dec_build:
     ; Step N: kernarg half N & 1, patch table N & 1; the verify reads checkpoint
     ; group N & 1 (slot k_last: patch) and writes group (N + 1) & 1

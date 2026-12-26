@@ -47,7 +47,7 @@
 ; - host_tier_unpin(ht, pids, n)
 ; - host_tier_evict(ht, need_free_pages) -> u32 evicted
 ; - host_tier_page_ptr(ht, pid) -> void*
-; - host_tier_pin(ht, pid) -> u32                (1 if pinned, else 0)
+; - host_tier_try_pin(ht, pid) -> u32                (1 if pinned, else 0)
 ; - host_tier_drop(ht, pid) -> i32               (remove a READY unpinned page)
 ; - kv_offload_plan_restore(req, plan) -> u32 resume_pages (pins what it plans)
 ; - kv_offload_plan_release(req, plan)            (drops a plan's pins)
@@ -63,11 +63,11 @@ default rel
 
 extern kv_pool_alloc
 extern kv_pool_release
-extern kv_pool_retain
+extern kv_pool_try_retain
 extern radix_hash_block
 extern radix_match_prefix
 extern radix_match_walk
-extern radix_pin_path
+extern radix_try_pin_path
 extern radix_unpin_path
 
 %define HT_NULL             0xFFFFFFFF
@@ -195,7 +195,7 @@ global host_tier_lookup_run
 global host_tier_unpin
 global host_tier_evict
 global host_tier_page_ptr
-global host_tier_pin
+global host_tier_try_pin
 global host_tier_drop
 global kv_offload_plan_restore
 global kv_offload_plan_release
@@ -750,7 +750,7 @@ host_tier_lookup_run:
     ; pin and leave LRU
     mov     rdi, r12
     mov     esi, [rsp + 4]
-    call    host_tier_pin
+    call    host_tier_try_pin
     test    eax, eax
     jz      .done
     mov     esi, [rsp + 4]
@@ -810,11 +810,11 @@ host_tier_page_ptr:
     ret
 
 ; ----------------------------------------------------------------------------
-; u32 host_tier_pin(HostTier *ht [rdi], u32 pid [esi])
+; u32 host_tier_try_pin(HostTier *ht [rdi], u32 pid [esi])
 ; Pins a READY page (H2D in flight) and removes it from the LRU.
 ; Return 1 on success. Only a successful caller owes host_tier_unpin.
 ; ----------------------------------------------------------------------------
-host_tier_pin:
+host_tier_try_pin:
     cmp     esi, [rdi + HostTier.num_pages]
     jae     .refuse
     META_PTR esi
@@ -973,8 +973,8 @@ ht_plan_exact_le:
 ; 7. Host full pages past k are unpinned; host SWA pages of the window are
 ;    pinned; window pages whose SWA is in HBM get a plan-held SWA reference
 ;    (req->swa_hbm), so radix_swa_trim cannot take them; the HBM path
-;    [0, min(W, k)) is pinned (radix_pin_path), so no eviction can
-;    invalidate the plan. kv_offload_restore_begin takes over
+;    [0, min(W, k)) is pinned (radix_try_pin_path), so no eviction can
+;    invalidate the plan. kv_offload_restore_begin64 takes over
 ;    these pins; kv_offload_plan_release drops them.
 ; Returns k (resume_pages).
 ; ----------------------------------------------------------------------------
@@ -1162,7 +1162,7 @@ kv_offload_plan_restore:
     js      .win_next
     mov     rdi, [r12 + OffloadPlanReq.host_swa]
     mov     esi, eax
-    call    host_tier_pin
+    call    host_tier_try_pin
     test    eax, eax
     jz      .undo_window
     jmp     .win_next
@@ -1178,7 +1178,7 @@ kv_offload_plan_restore:
     mov     esi, [rax + RadixNode.pid_swa]
     mov     [rcx + rbp*4], esi
     mov     rdi, [rdi + RadixTree.swa_pool]
-    call    kv_pool_retain
+    call    kv_pool_try_retain
     test    eax, eax
     jnz     .win_next
 .undo_window:
@@ -1228,7 +1228,7 @@ kv_offload_plan_restore:
     je      .no_path_pin
     mov     rdi, [r12 + OffloadPlanReq.tree]
     mov     esi, edx
-    call    radix_pin_path
+    call    radix_try_pin_path
     test    eax, eax
     jz      .undo_plan                      ; release the entire window, not the path
 .no_path_pin:
@@ -1254,7 +1254,7 @@ kv_offload_plan_restore:
 ; void kv_offload_plan_release(const OffloadPlanReq *req [rdi], const OffloadPlan *plan [rsi])
 ; Drops every pin a plan holds (host full pages, window host SWA pages, HBM
 ; SWA references, HBM path) when the plan is not handed to
-; kv_offload_restore_begin, or when begin returned -1.
+; kv_offload_restore_begin64, or when begin returned -1.
 ; ----------------------------------------------------------------------------
 kv_offload_plan_release:
     push    rbx

@@ -625,7 +625,7 @@ sv_append_str:
 
 ; sv_append_u64(rdi=dst, rsi=val) -> rax = new dst
 sv_append_u64:
-    sub     rsp, 32
+    sub     rsp, 40
     mov     r8, rdi
     mov     rax, rsi
     lea     r9, [rsp + 28]
@@ -649,7 +649,7 @@ sv_append_u64:
     mov     rdi, r8
     mov     rsi, r9
     call    sv_append_str
-    add     rsp, 32
+    add     rsp, 40
     ret
 
 ; sv_startswith(rdi=buf, rsi=prefix) -> eax = 1 if match else 0
@@ -912,7 +912,9 @@ sv_skip_to_value:
 ; Clobbers rax, rcx, rdx, r8-r11, xmm0, xmm1.
 ; ============================================================================
 sv_parse_f32_after_colon:
+    sub     rsp, 8
     call    sv_skip_to_value
+    lea     rsp, [rsp + 8]
     test    rax, rax
     jz      .fail
     mov     rcx, rax
@@ -1058,7 +1060,9 @@ sv_parse_f32_after_colon:
 ; Clobbers rax, rcx, rdx, r8, r9.
 ; ============================================================================
 sv_parse_i64_after_colon:
+    sub     rsp, 8
     call    sv_skip_to_value
+    lea     rsp, [rsp + 8]
     test    rax, rax
     jz      .fail
     mov     rcx, rax
@@ -1443,7 +1447,9 @@ sv_append_tok_text:
     ret
 .num_mode:
     mov     esi, esi                ; zero-extend
+    sub     rsp, 8
     call    sv_append_u64
+    lea     rsp, [rsp + 8]
     mov     byte [rax], ' '
     inc     rax
     mov     byte [rax], 0
@@ -1456,6 +1462,7 @@ sv_append_tok_text:
 sv_fmt_sse_chunk:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     rbx, rsi                ; conn
     mov     r12d, edx               ; tok_id
 
@@ -1497,6 +1504,7 @@ sv_fmt_sse_chunk:
 .do_p4:
     call    sv_append_str
 
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -1561,6 +1569,7 @@ sv_write_cstr:
 sv_send_health:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     ebx, edi
 
     lea     rdi, [sv_tx_buf]
@@ -1641,6 +1650,7 @@ sv_send_health:
     mov     rdx, r12
     call    plasm_http_write_all
 
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -1657,6 +1667,7 @@ sv_parse_request_json:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
 
     mov     r12d, edi               ; conn_idx
     imul    rax, r12, ConnMeta_size
@@ -1922,6 +1933,7 @@ sv_parse_request_json:
     mov     eax, -1                 ; -> 400 bad json body
 .parse_return:
 %endif
+    lea     rsp, [rsp + 8]
     pop     r15
     pop     r14
     pop     r13
@@ -1943,6 +1955,7 @@ sv_poll_epoll:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
 
     mov     r12d, edi               ; timeout_ms
     mov     edi, [sv_epfd]
@@ -2305,6 +2318,7 @@ sv_poll_epoll:
     jmp     .ev_lp
 
 .ret:
+    lea     rsp, [rsp + 8]
     pop     r15
     pop     r14
     pop     r13
@@ -3293,6 +3307,7 @@ sv_cb_fail_batch:
 sv_fault_record:
     push    rbx
     push    r12
+    sub     rsp, 8
     lea     rdi, [m_fr_head]
     call    muse_print_str
     movsxd  rdi, dword [sv_fault_rc]
@@ -3337,26 +3352,26 @@ sv_fault_record:
     imul    rax, rbx, 48
     lea     rcx, [sv_fault_snap + rax]
 %macro FR_FIELD 2
-    push    rcx
+    mov     [rsp], rcx
     lea     rdi, [%1]
     call    muse_print_str
     mov     rcx, [rsp]
     mov     rdi, [rcx + %2]
     call    muse_print_dec
-    pop     rcx
+    mov     rcx, [rsp]
 %endmacro
     FR_FIELD m_fr_q, 0
     FR_FIELD m_fr_w, 8
     FR_FIELD m_fr_k, 16
     FR_FIELD m_fr_r, 24
     FR_FIELD m_fr_pw, 32
-    push    rcx
+    mov     [rsp], rcx
     lea     rdi, [m_fr_sig]
     call    muse_print_str
     mov     rcx, [rsp]
     mov     rdi, [rcx + 40]
     call    sv_print_signed
-    pop     rcx
+    mov     rcx, [rsp]
     lea     rdi, [m_fr_nl]
     call    muse_print_str
     inc     ebx
@@ -3403,6 +3418,7 @@ sv_fault_record:
     add     rsp, 16
     lea     rdi, [m_fr_nl]
     call    muse_print_str
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -3500,6 +3516,7 @@ sv_cb_reap_cancelled:
 sv_cb_send_sse_hdr:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     rbx, rdi
     mov     r12, rsi
     cmp     dword [rbx + ConnMeta.is_stream], 0
@@ -3535,6 +3552,7 @@ sv_cb_send_sse_hdr:
     mov     edi, [rbx + ConnMeta.fd]
     call    plasm_http_write_all
 .done:
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -3548,6 +3566,7 @@ sv_cb_finish_slot:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
 
     mov     r15d, edi               ; sched_slot
     imul    rax, r15, CbReqState_size
@@ -3811,6 +3830,7 @@ sv_cb_finish_slot:
     mov     edi, r14d
     call    sv_close_conn
 .ret:
+    lea     rsp, [rsp + 8]
     pop     r15
     pop     r14
     pop     r13
@@ -4331,6 +4351,7 @@ sv_cb_mirror_c1_prefix:
 sv_defer_flush:
     push    rbx
     push    r12
+    sub     rsp, 8
     xor     ebx, ebx
 .sdf_lp:
     cmp     ebx, [sv_def_n]
@@ -4348,6 +4369,7 @@ sv_defer_flush:
 .sdf_done:
     mov     dword [sv_def_n], 0
     mov     qword [sv_def_cur], 0
+    add     rsp, 8
     pop     r12
     pop     rbx
     ret
@@ -4380,26 +4402,26 @@ sv_cb_run_engine:
     jne     .cb_done
 
     ; 1. Non-blocking epoll poll + admit any newly arrived CONN_QUEUED requests!
-    PROF_HOST prof_host_begin, kps_http
+    PROF_HOST prof_host_begin, kps_http, aligned
     xor     edi, edi
     call    sv_poll_epoll
     cmp     dword [sv_stop_flag], 0
     jne     .cb_http_stop
     call    sv_cb_reap_cancelled
     call    sv_cb_admit_queued
-    PROF_HOST prof_host_end, kps_http
+    PROF_HOST prof_host_end, kps_http, aligned
     jmp     .cb_http_done
 .cb_http_stop:
-    PROF_HOST prof_host_end, kps_http
+    PROF_HOST prof_host_end, kps_http, aligned
     jmp     .cb_done
 .cb_http_done:
 
     ; 2. Build next ragged mixed batch via scheduler.o
-    PROF_HOST prof_host_begin, kps_sched
+    PROF_HOST prof_host_begin, kps_sched, aligned
     lea     rdi, [sv_cb_sched]
     lea     rsi, [sv_cb_batch]
     call    sched_build_batch
-    PROF_HOST prof_host_end, kps_sched
+    PROF_HOST prof_host_end, kps_sched, aligned
     mov     eax, [sv_cb_batch + SchedBatch.M_total]
     test    eax, eax
     jg      .cb_has_work
@@ -4596,9 +4618,9 @@ sv_cb_run_engine:
     mov     [r8 + CbFwdArgs.n_lm], r10d
 
     mov     rdi, r8
-    PROF_HOST prof_host_begin, kps_fwd
+    PROF_HOST prof_host_begin, kps_fwd, aligned
     call    ergo_cb_forward
-    PROF_HOST prof_host_end, kps_fwd
+    PROF_HOST prof_host_end, kps_fwd, aligned
     call    sv_slog_fwd_done
     test    eax, eax
     jns     .cb_fwd_ok
@@ -5063,9 +5085,9 @@ sv_cb_run_engine:
     mov     [cb_df_overlap_fn], rax
 .df_noovl:
     mov     rdi, r8
-    PROF_HOST prof_host_begin, kps_draft
+    PROF_HOST prof_host_begin, kps_draft, aligned
     call    ergo_cb_dflash2_step
-    PROF_HOST prof_host_end, kps_draft
+    PROF_HOST prof_host_end, kps_draft, aligned
     mov     qword [cb_df_overlap_fn], 0
     test    eax, eax
     jns     .df_ok
@@ -5179,9 +5201,11 @@ sv_slog_top:
     mov     dword [sv_slog_pend], 0
     cmp     dword [sv_slog_n], 4096
     jb      .start
-    push    rax
+    sub     rsp, 16
+    mov     [rsp], rax
     call    sv_slog_flush
-    pop     rax
+    mov     rax, [rsp]
+    add     rsp, 16
 .start:
     mov     [sv_slog_cur + 0], rax
     SLOG_RESTORE
@@ -5293,6 +5317,7 @@ sv_mmap_anon:
     ret
 
 sv_ensure_arenas:
+    sub     rsp, 8
     cmp     dword [sv_arenas_inited], 0
     jne     .ea_ret
     mov     rdi, (SV_MAX_CONNS * SV_RX_BUF_SZ)
@@ -5326,6 +5351,7 @@ sv_ensure_arenas:
     mov     [sv_cb_bt_swa_p], rax
     mov     dword [sv_arenas_inited], 1
 .ea_ret:
+    lea     rsp, [rsp + 8]
     ret
 %endif
 
@@ -5333,6 +5359,7 @@ sv_ensure_arenas:
 ; sv_reset_cache - Reinitializes BOTH c=1 & CB KvPools, RadixTrees, Schedulers
 ; ============================================================================
 sv_reset_cache:
+    sub     rsp, 8
 %ifdef MS_SPX_TP4
     call    sv_ensure_arenas
 %endif
@@ -5459,6 +5486,7 @@ sv_reset_cache:
     inc     ecx
     jmp     .clr_cb_st
 .rst_done:
+    lea     rsp, [rsp + 8]
     ret
 
 ; ============================================================================
@@ -5484,6 +5512,7 @@ muse_serve_loop:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8                  ; align calls, including the batch engine
 
     mov     r12d, edi               ; requested port
     mov     dword [sv_stop_flag], 0
@@ -5818,10 +5847,10 @@ muse_serve_loop:
     call    sv_slog_top
     call    sv_slog_flush
     call    sv_close_all_clients
-    push    rax
+    mov     [rsp], rax              ; closed client count
     lea     rdi, [m_fr_closed]
     call    muse_print_str
-    pop     rdi
+    mov     rdi, [rsp]
     call    muse_print_dec
     lea     rdi, [m_fr_nl]
     call    muse_print_str
@@ -5840,6 +5869,7 @@ muse_serve_loop:
     mov     eax, 2                  ; SV_RET_GPU_FAULT = 2 (hold idle, skip kfd_mgpu_fini)
 
 .ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13

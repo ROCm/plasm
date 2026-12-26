@@ -730,7 +730,7 @@ def scenario_round_trips(args, name):
     return ok
 
 
-def scenario_ring_dead(args, name, *, through_core):
+def scenario_ring_dead(args, name, *, through_core, observe_loss=None):
     """A consumer that never reads: the writer refuses, before it reaches a published dword."""
     sim = BareMetalSim(build(args), args.objdump, quiet=not args.verbose)
     assert sim.lib.bm_test_main() == 0 and not sim.errors, sim.errors[:3]
@@ -770,8 +770,27 @@ def scenario_ring_dead(args, name, *, through_core):
     sim.run_gpu()
     if through_core:
         need(flood(1) == 0 and status.value == HS_E_NOROOM, "hs_enqueue was accepted into the lost batch")
-        need(sim.lib.bm_hs_sync() == HS_E_DRAIN, "hs_sync succeeded for a batch that lost dispatches")
-        need(sim.lib.bm_hs_sync() == 0, "hs_sync after the consumer came back")
+        # A control operation may observe a loss but never report it
+        # on behalf of the dispatcher, even after all packets ran.
+        ctx = ctypes.addressof(ctypes.c_char.in_dll(sim.lib, "ht_ctx"))
+        sim.lib.hs_quiesce.argtypes, sim.lib.hs_quiesce.restype = (ctypes.c_void_p,), ctypes.c_int64
+        at = sim.executed
+        need(at == sim.published, "pending work after the consumer returned")
+
+        def observe(rc):
+            if observe_loss:
+                latched = ctypes.c_uint32.in_dll(sim.lib, "amd_m2_batch_err").value
+                observe_loss(RING_DWORDS, at, sim.executed, rc, latched)
+            return rc
+
+        results = (
+            observe(sim.lib.hs_quiesce(ctx)),
+            observe(sim.lib.hs_quiesce(ctx)),
+            observe(sim.lib.bm_hs_sync()),
+            observe(sim.lib.bm_hs_sync()),
+        )
+        need(results == (HS_E_DRAIN, HS_E_DRAIN, HS_E_DRAIN, 0), f"loss reporting {results}")
+        need(at == sim.published == sim.executed, "loss reporting issued packets")
         need(len(sim.model.dispatches) - executed == first, "the queued dispatches did not all run")
         need(flood(300) == 300 and sim.lib.bm_hs_sync() == 0, "the ring is not usable again")
         need(len(sim.model.dispatches) - executed == first + 300, "dispatches after the recovery")
@@ -867,6 +886,11 @@ def scenario_q4_lost_dispatch(args, name, *, source):
         """Whether `status` is the engine's q4_fatal code for a packet the ring refused."""
         return status == (Q4_E_RING if source == "amd_qwen4.inc" else Q4_E_RING << 16 | queued.value)
 
+    def incomplete(status):
+        # Standard Qwen4 rejects the unfinished schedule before a
+        # second allocation or any attempt to fence the missing work.
+        return status == 0xE0FD if source == "amd_qwen4.inc" else lost(status)
+
     def report(n=0, waited=0):
         ok = not why
         print(f"  {'ok  ' if ok else 'FAIL'} {name}: {source}: q4_dispatch_b ended the batch in q4_fatal "
@@ -901,8 +925,8 @@ def scenario_q4_lost_dispatch(args, name, *, source):
         return report(n, waited)
     # 4. whatever the engine did next (it has halted): refused at once, nothing queued, no fence waited for
     at_refusal = wptr.value
-    need(lost(lib.bm_q4_batch(3, 40 + n)) and done.value == 0, "a dispatch behind the refused one")
-    need(lost(lib.bm_q4_flush()), "q4_flush_ring of a batch that lost a dispatch")
+    need(incomplete(lib.bm_q4_batch(3, 40 + n)) and done.value == 0, "a dispatch behind the refused one")
+    need(incomplete(lib.bm_q4_flush()), "q4_flush_ring of a batch that lost a dispatch")
     need(wptr.value == at_refusal and sim.delays == delays + waited and state() == (n, last & 1, 32 << (last & 1)),
          f"something was queued or waited for: {state()}")  # fmt: skip
     need(lib.bm_ring_reset() == -1, "the lost batch was ended while packets of it were unread")
@@ -912,7 +936,7 @@ def scenario_q4_lost_dispatch(args, name, *, source):
     sim.run_gpu()
     need(ran() == shape(40 + n) and out(0, 40 + n) == list(range(40 + n)), "the dispatches that were queued")
     need(set(out(40 + n, 400 - n)) == {0xEEEEEEEE}, "a refused dispatch ran")
-    need(lost(lib.bm_q4_flush()) and lost(lib.bm_q4_batch(1, 40 + n)), "the lost batch came back")
+    need(incomplete(lib.bm_q4_flush()) and incomplete(lib.bm_q4_batch(1, 40 + n)), "the lost batch came back")
     need(wptr.value == at_refusal and sim.delays == delays + waited, "something was queued or waited for")
     # 6. the owner of the queue ends the lost batch. The refused dispatch left the queue state alone, so the
     #    same dispatch, queued now, programs its kernel and its workgroup size and runs with them

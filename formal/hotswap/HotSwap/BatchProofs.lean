@@ -375,4 +375,36 @@ theorem golden_packet (c : Config) (es : List Event) {k : Token} {i n lds : Nat}
   obtain ⟨_, _, _, _, _, snap, record, _⟩ := one_snapshot inv.1 ok
   simpa [snap, read, inv.2] using record
 
+/-- Managed operation, slot, pinned argument address, count and requested LDS.
+    The supervisor provides the ordered list before opening the batch. -/
+abbrev Submission := Nat × Nat × Nat × Nat × Nat
+
+/-- Project the current token's submissions onto their request fields and
+    the result of the remaining admission and backend checks. A wrong or
+    extra submission fails immediately. Closing early leaves a nonempty suffix. -/
+def matchSubmissions : List Submission → List (Submission × Bool) → Bool
+  | [], [] => true
+  | row :: rest, (actual, ok) :: tail =>
+      decide (row = actual) && ok && matchSubmissions rest tail
+  | _, _ => false
+
+def scheduledBatch (plan : List Submission) (attempts : List (Submission × Bool)) : Bool :=
+  !plan.isEmpty && matchSubmissions plan attempts
+
+theorem scheduled_batch (plan : List Submission) (attempts : List (Submission × Bool)) :
+    scheduledBatch plan attempts = true ↔
+      plan ≠ [] ∧ plan = attempts.map Prod.fst ∧ ∀ item ∈ attempts, item.2 = true := by
+  have exactRows : matchSubmissions plan attempts = true ↔
+      plan = attempts.map Prod.fst ∧ ∀ item ∈ attempts, item.2 = true := by
+    induction plan generalizing attempts with
+    | nil => cases attempts <;> simp [matchSubmissions]
+    | cons row rest ih =>
+      cases attempts with
+      | nil => simp [matchSubmissions]
+      | cons pair tail =>
+        obtain ⟨actual, ok⟩ := pair
+        simp [matchSubmissions, ih, and_assoc, and_left_comm, and_comm]
+  simp only [scheduledBatch, Bool.and_eq_true, exactRows]
+  cases plan <;> simp
+
 end HotSwap.Managed

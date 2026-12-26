@@ -43,7 +43,11 @@ def compare(program: Path, cases: list[tuple[str, str]]) -> None:
         lhs, rhs = actual.split(" | "), expected.split(" | ")
         first = next(i for i in range(max(len(lhs), len(rhs))) if lhs[i : i + 1] != rhs[i : i + 1])
         # Prefix and decision consume multiple records for a single reply.
-        prefix = query if query.startswith(("prefix ", "decision ")) else " | ".join(query.split(" | ")[: first + 2])
+        prefix = (
+            query
+            if query.startswith(("prefix ", "decision ", "scheduled-batch "))
+            else " | ".join(query.split(" | ")[: first + 2])
+        )
         raise AssertionError(
             f"event {first + 1} model {lhs[first : first + 1]} vs reference {rhs[first : first + 1]}\n"
             f"printf '%s\\n' 'v1 {prefix}' | formal/.lake/build/bin/{program.name}"

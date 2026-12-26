@@ -27,12 +27,12 @@
 ; a full op ring releases the HBM page at once (the cached copy is lost).
 ;
 ; Restore: kv_offload_plan_restore (kv_host_tier.asm) gives the plan and
-; pins the host pages and the HBM prefix path. kv_offload_restore_begin
+; pins the host pages and the HBM prefix path. The copy engine
 ; takes over those pins, allocates HBM pages, and queues the H2D copies.
 ; kv_offload_poll retires copies; a restore becomes READY when its last
-; copy lands. kv_offload_restore_finish inserts the pages into the radix
+; copy lands. kv_offload_restore_finish64 inserts the pages into the radix
 ; tree (the scheduler's radix match then returns k for exact plans) and
-; drops every reference the restore held. kv_offload_restore_cancel is
+; drops every reference the restore held. kv_offload_restore_cancel64 is
 ; safe while copies are in flight: the pages are freed when they land.
 ;
 ; Exports:
@@ -40,12 +40,12 @@
 ; - kv_offload_renew_ids(eng) -> 1 on renewal after the owner drops all IDs, else 0
 ; - kv_offload_demote(eng, need_full, need_swa) -> u32 pages evicted from HBM
 ; - kv_offload_poll(eng) -> u32 ops retired
-; - kv_offload_restore_begin(eng, req, plan, full_pages, swa_pages) -> i32 id,
+; - kv_offload_restore_begin64(eng, req, plan, full_pages, swa_pages) -> i64 id,
 ;   -1 (nothing consumed: the caller still owns the plan), -3 (too large for
 ;   the op ring: plan fewer tokens)
-; - kv_offload_restore_state(eng, id) -> u32 (0 free or stale id, 1 copying, 2 ready, 3 cancelled)
-; - kv_offload_restore_finish(eng, id) -> i32 leaf node, -1 none, -2 not ready
-; - kv_offload_restore_cancel(eng, id)
+; - kv_offload_restore_state64(eng, id) -> u32 (0 free or stale id, 1 copying, 2 ready, 3 cancelled)
+; - kv_offload_restore_finish64(eng, id) -> i32 leaf node, -1 none, -2 not ready
+; - kv_offload_restore_cancel64(eng, id)
 ; ============================================================================
 
 bits 64
@@ -102,7 +102,7 @@ struc OffloadEngine
     .rs_cap:            resd 1      ; +0x80
     .ops_head:          resd 1      ; +0x84 oldest op
     .ops_count:         resd 1      ; +0x88
-    ._pad:              resd 1      ; +0x8C
+    .rid_epoch:         resd 1      ; +0x8C non-wrapping epoch, 0..0x7FFFFFFF
     .inflight_bytes:    resq 1      ; +0x90
     .max_inflight:      resq 1      ; +0x98 demote budget in bytes (0 = no limit)
     .stat_demoted:      resq 1      ; +0xA0 pages queued to host
@@ -118,7 +118,7 @@ struc OffloadOp
     .pool:              resd 1      ; +0x0C 0 full, 1 SWA
     .hbm:               resd 1      ; +0x10 HBM page
     .host:              resd 1      ; +0x14 host page
-    .rid:               resd 1      ; +0x18 restore id (restore ops)
+    .rid:               resd 1      ; +0x18 internal restore slot (restore ops)
     .bytes:             resd 1      ; +0x1C
 endstruc
 
@@ -141,8 +141,10 @@ struc RestoreRec
     ._pad:              resd 1      ; +0x4C
 endstruc
 
-; restore id = (gen << 16) | slot, gen 1..0x7FFF: a stale id never names a
-; reused record
+; Handle = (epoch << 32) | (gen << 16) | slot. Generations run from
+; 1 through 0x7FFF. Each successful renewal advances the high word.
+; Never transfer handles across engines or reinitialization.
+%define RID_EPOCH_MAX       0x7FFFFFFF
 %define RID_SLOT_MASK       0xFFFF
 %define RID_GEN_MAX         0x7FFF
 %define HT_PAGE_BYTES       0x28        ; HostTier.page_bytes (kv_host_tier.asm)
@@ -173,17 +175,19 @@ global kv_offload_init
 global kv_offload_renew_ids
 global kv_offload_demote
 global kv_offload_poll
-global kv_offload_restore_begin
-global kv_offload_restore_state
-global kv_offload_restore_finish
-global kv_offload_restore_cancel
+global kv_offload_restore_begin64
+global kv_offload_restore_state64
+global kv_offload_restore_finish64
+global kv_offload_restore_cancel64
 
 ; ----------------------------------------------------------------------------
 ; Start a new ID session only after the sole owner has discarded every ID.
 ; Keep copy state and counters intact. Allocation visits slot zero first.
-; Returns 1 on renewal, 0 if not needed or still busy.
+; Returns 1 on renewal, 0 if not needed, still busy or out of epochs.
 kv_offload_renew_ids:
     xor     eax, eax
+    cmp     dword [rdi + OffloadEngine.rid_epoch], RID_EPOCH_MAX
+    jae     .ret
     cmp     dword [rdi + OffloadEngine.ops_count], 0
     jne     .ret
     mov     ecx, [rdi + OffloadEngine.rs_cap]
@@ -198,6 +202,7 @@ kv_offload_renew_ids:
     add     rdx, RestoreRec_size
     dec     ecx
     jnz     .check
+    inc     dword [rdi + OffloadEngine.rid_epoch]
     mov     ecx, [rdi + OffloadEngine.rs_cap]
 .clear:
     sub     rdx, RestoreRec_size
@@ -290,6 +295,7 @@ kv_offload_init:
     shr     rax, 32
     jnz     .bad
     xor     eax, eax
+    mov     [rdi + OffloadEngine.rid_epoch], eax
     mov     [rdi + OffloadEngine.ops_head], eax
     mov     [rdi + OffloadEngine.ops_count], eax
     mov     [rdi + OffloadEngine.pend_full], eax
@@ -785,7 +791,7 @@ kv_offload_poll:
     ret
 
 ; ----------------------------------------------------------------------------
-; i32 kv_offload_restore_begin(eng [rdi], const OffloadPlanReq *req [rsi],
+; i64 kv_offload_restore_begin64(eng [rdi], const OffloadPlanReq *req [rsi],
 ;                              const OffloadPlan *plan [rdx],
 ;                              u32 *full_pages [rcx], u32 *swa_pages [r8])
 ; Ownership contract:
@@ -798,9 +804,9 @@ kv_offload_poll:
 ;       or CANCELLED if the backend refused a later copy (it is freed when
 ;       the queued copies land). req->tokens, req->host_pids, req->swa_src,
 ;       full_pages and swa_pages (u32[k]) must stay valid until
-;       kv_offload_restore_state(id) returns 0 (free).
+;       kv_offload_restore_state64(id) returns 0 (free).
 ; ----------------------------------------------------------------------------
-kv_offload_restore_begin:
+kv_offload_restore_begin64:
     push    rbx
     push    rbp
     push    r12
@@ -1022,6 +1028,9 @@ kv_offload_restore_begin:
     mov     [rbp + RestoreRec.gen], eax
     shl     eax, 16
     or      eax, [rsp + 0x28]
+    mov     edx, [r12 + OffloadEngine.rid_epoch]
+    shl     rdx, 32
+    or      rax, rdx
     jmp     .out
 .submit_failed:
     cmp     dword [rbp + RestoreRec.pending], 0
@@ -1072,10 +1081,10 @@ kv_offload_restore_begin:
     mov     dword [rbp + RestoreRec.state], RS_FREE
     mov     dword [rbp + RestoreRec.pending], 0
 .fail:
-    mov     eax, -1
+    mov     rax, -1
     jmp     .out
 .too_large:
-    mov     eax, -3
+    mov     rax, -3
 .out:
     add     rsp, 0x38
     pop     r15
@@ -1087,9 +1096,9 @@ kv_offload_restore_begin:
     ret
 
 ; ----------------------------------------------------------------------------
-; u32 kv_offload_restore_state(eng [rdi], u32 rid [esi])
+; u32 kv_offload_restore_state64(eng [rdi], u64 rid [rsi])
 ; ----------------------------------------------------------------------------
-kv_offload_restore_state:
+kv_offload_restore_state64:
     sub     rsp, 8
     call    ofl_rid_rec
     add     rsp, 8
@@ -1102,15 +1111,19 @@ kv_offload_restore_state:
     ret
 
 ; ----------------------------------------------------------------------------
-; RestoreRec *ofl_rid_rec(eng [rdi], u32 id [esi]) -> record, or NULL if the
+; RestoreRec *ofl_rid_rec(eng [rdi], u64 id [rsi]) -> record, or NULL if the
 ; id is out of range or stale. Leaves the slot in esi (zero-extended rsi).
 ; Private leaf. State and cancel use the normal aligned call sequence.
 ; ----------------------------------------------------------------------------
 ofl_rid_rec:
-    mov     edx, esi                        ; u32 id: upper half unspecified
+    xor     eax, eax
+    mov     rdx, rsi
+    shr     rdx, 32
+    cmp     edx, [rdi + OffloadEngine.rid_epoch]
+    jne     .ret
+    mov     edx, esi
     shr     edx, 16                         ; generation
     and     esi, RID_SLOT_MASK
-    xor     eax, eax
     cmp     esi, [rdi + OffloadEngine.rs_cap]
     jae     .ret
     imul    rcx, rsi, RestoreRec_size
@@ -1124,13 +1137,13 @@ ofl_rid_rec:
     ret
 
 ; ----------------------------------------------------------------------------
-; i32 kv_offload_restore_finish(eng [rdi], u32 rid [esi])
+; i32 kv_offload_restore_finish64(eng [rdi], u64 rid [rsi])
 ; READY restores only: radix_insert of tokens [0, 16k) with the restored
 ; pages, then every restore reference is dropped. Returns the leaf node,
 ; -1 without a complete leaf, -2 if not READY. Earlier complete nodes can
 ; remain cached on -1. Their references are separate from the restore's.
 ; ----------------------------------------------------------------------------
-kv_offload_restore_finish:
+kv_offload_restore_finish64:
     push    rbx
     push    r12
     push    r13
@@ -1169,9 +1182,9 @@ kv_offload_restore_finish:
     ret
 
 ; ----------------------------------------------------------------------------
-; void kv_offload_restore_cancel(eng [rdi], u32 rid [esi])
+; void kv_offload_restore_cancel64(eng [rdi], u64 rid [rsi])
 ; ----------------------------------------------------------------------------
-kv_offload_restore_cancel:
+kv_offload_restore_cancel64:
     sub     rsp, 8
     call    ofl_rid_rec                     ; esi = slot
     add     rsp, 8

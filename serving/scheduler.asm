@@ -30,7 +30,7 @@ default rel
 %include "scheduler_consts.inc"
 
 extern kv_pool_alloc
-extern kv_pool_retain
+extern kv_pool_try_retain
 extern kv_pool_release
 extern kv_pool_free_count
 extern kv_hybrid_evict_swa_window
@@ -59,7 +59,7 @@ sched_swa_ckpt: dd 0                  ; != 0: strict SWA trim. Of a cached promp
 global sched_evict_batch
 sched_evict_batch: dd 0               ; extra pages an eviction frees. Every eviction resets all append cursors, so under
                                       ; pressure many small ones make each append walk its path from the root
-extern radix_pin_path
+extern radix_try_pin_path
 extern radix_unpin_path
 extern radix_evict_lru
 extern radix_swa_trim
@@ -1181,7 +1181,7 @@ sched_build_batch_rr:
     cmp     esi, RADIX_NULL
     je      .ret_hit_swa
     mov     rdi, [r12 + Scheduler.full_pool]
-    call    kv_pool_retain
+    call    kv_pool_try_retain
     test    eax, eax
     jz      .undo_hit
 .ret_hit_swa:
@@ -1190,7 +1190,7 @@ sched_build_batch_rr:
     cmp     esi, RADIX_NULL
     je      .ret_hit_next
     mov     rdi, [r12 + Scheduler.swa_pool]
-    call    kv_pool_retain
+    call    kv_pool_try_retain
     test    eax, eax
     jz      .undo_full
 .ret_hit_next:
@@ -1203,7 +1203,7 @@ sched_build_batch_rr:
     cmp     esi, RADIX_NULL
     je      .admit_done_match
     mov     rdi, [r12 + Scheduler.radix]
-    call    radix_pin_path
+    call    radix_try_pin_path
     test    eax, eax
     jnz     .admit_done_match
 

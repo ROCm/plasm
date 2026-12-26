@@ -59,17 +59,23 @@ private def vm (capacity : String) (events : List Args) (restricted : Bool := fa
       | some t => return (s, fields [t.address, t.size, flag t.system, flag t.exec, flag t.writable])
     | _ => throw "bad VM operation"
 
-private def ring (policy : Ring.Policy) (cap : Nat) (events : List Args) : Parse String := do
+private def ringTick (policy : Ring.Policy) (cap : Nat) (s : Ring.State) (e : Args) :
+    Parse (Ring.State × Ring.Result) := do
+  if e = ["quiesce"] then return Ring.quiesce s
+  let event : Ring.Event ← match e with
+    | ["send", n] => pure (.dispatch (← number n))
+    | ["read", pos] => pure (.consumed (← number pos))
+    | ["fence", n] => pure (.fence (← number n))
+    | ["arrive", pos] => pure (.arrived (← number pos))
+    | ["finish"] => pure .finish
+    | _ => throw "bad queue operation"
+  return Ring.step policy cap s event
+
+private def ring (policy : Ring.Policy) (cap : Nat) (events : List Args)
+    (initial : Ring.State := {}) : Parse String := do
   if cap = 0 || cap ≥ 2^64 then throw "invalid capacity"
-  history ({} : Ring.State) events fun s e => do
-    let event : Ring.Event ← match e with
-      | ["send", n] => pure (.dispatch (← number n))
-      | ["read", pos] => pure (.consumed (← number pos))
-      | ["fence", n] => pure (.fence (← number n))
-      | ["arrive", pos] => pure (.arrived (← number pos))
-      | ["finish"] => pure .finish
-      | _ => throw "bad queue operation"
-    let (t, result) := Ring.step policy cap s event
+  history initial events fun s e => do
+    let (t, result) ← ringTick policy cap s e
     let status := match result with
       | .ok => "ok"
       | .refused => "refused"
@@ -255,6 +261,18 @@ private def query : Args → Parse String
       return { generation := n / 2, busy := n % 2 == 1 : Offload.State }
     let some out := Offload.renew (← number held) (← number copies) table | return "refused"
     return fields (out.map Offload.State.generation)
+  | ["restore-handle", epoch, slot, gen] => do
+    let some id := Offload.restoreHandle (← number epoch) (← number slot) (← number gen)
+      | return "refused"
+    return toString id
+  | "renew-handles" :: epoch :: held :: copies :: slots => do
+    let table ← slots.mapM fun encoded => do
+      let n ← number encoded
+      if n ≥ 65536 then throw "invalid restore slot"
+      return { generation := n / 2, busy := n % 2 == 1 : Offload.State }
+    let some (after, out) := Offload.renewHandles (← number epoch) (← number held) (← number copies) table
+      | return "refused"
+    return fields (after :: out.map Offload.State.generation)
   | ["restore-id", slot, gen] => do
     let some id := Offload.restoreId (← number slot) (← number gen) | return "refused"
     return toString id
@@ -279,6 +297,12 @@ private def query : Args → Parse String
     let r ← copyRequest args
     if !Copy.accepts r then return "refused"
     return toString (Copy.arguments r)
+  | ["admit-slot", base, size, rows, stride, bytes, sent, allocated, arg,
+      k, g, b, f, kernel, groups, block, barrier] => do
+    let m : Layout.Matrix := ⟨⟨← number base, ← number size⟩, ← number rows, ← number stride, ← number bytes⟩
+    return verdict (Layout.admit m (← number sent) (← number allocated) (← number arg)
+      (← number k, ← number g, ← number b, ← number f)
+      (← number kernel, ← number groups, ← number block, ← number barrier))
   | ["matrix", base, size, rows, stride, bytes] => do
     return verdict (Layout.valid ⟨⟨← number base, ← number size⟩, ← number rows, ← number stride, ← number bytes⟩)
   | ["partition", count, ranks, index] => do
@@ -293,6 +317,14 @@ private def query : Args → Parse String
     return fields [span.1, span.2]
   | ["reuse-cursor", fast, tail, low, current] => do
     return verdict (Batch.reuseCursor (← bit fast) (← number tail) (← number low) (← number current))
+  | ["draft-output", accepted, budget, stop, ready] => do
+    let out := Batch.draftOutput (← number accepted) (← number budget) (← number stop) (← bit ready)
+    return fields [out.1, if out.2 then 1 else 0]
+  | ["checkpoint", capacity, pos, slot, a, b, c] => do
+    let choice := Batch.checkpoint (← number capacity) (← number pos) (← number slot)
+      (← bit a) (← bit b) (← bit c)
+    let some (next, keep) := choice | return "refused"
+    return fields [next, keep]
   | ["commit", old, proposed, accepted] => do
     let some out := Batch.commit (← number old) (← number proposed) (← number accepted) | return "refused"
     return fields [out.length, out.pages]
@@ -304,6 +336,25 @@ private def query : Args → Parse String
   | ["aql-grant", capacity, margin, written, read, words] => do
     return verdict (Ring.aqlGrant (← number capacity) (← number margin) (← number written)
       (← number read) (← number words))
+  | ["engine-fence", cap, floor, written, size, keep, seq] => do
+    let result := Ring.engineFence (← number cap) (← number floor) (← number written)
+      (← number size) (← number keep) (← number seq)
+    match result with
+    | none => return "refused"
+    | some (pos, serial) => return fields [pos, serial]
+  | "mirror-wait" :: stepId :: budget :: drained :: samples => do
+    let reads ← samples.mapM fun field => do
+      if field = "stop" then return none
+      let n ← number field
+      if n ≥ 2^32 then throw "invalid acknowledgment"
+      return some n
+    let result := Ring.mirrorWait (← number stepId) (← bit drained) (← number budget) reads
+    return fields [result.1, result.2]
+  | ["wait-window", budget, first, second, s, ns, t, nt] => do
+    let limit ← number budget
+    let (start, frac, now, subsec) := (← number s, ← number ns, ← number t, ← number nt)
+    if [limit, start, frac, now, subsec].any (fun v => v ≥ 2^64) then throw "invalid clock field"
+    return verdict (Ring.windowOpen limit (← bit first) (← bit second) start frac now subsec)
   | ["wait-open", first, second, s, ns, t, nt] => do
     let (start, frac, now, subsec) := (← number s, ← number ns, ← number t, ← number nt)
     if [start, frac, now, subsec].any (fun v => v ≥ 2^64) then throw "invalid clock field"
@@ -339,9 +390,20 @@ def replay : Replay
   | ["pages", "1", refs], es => do pages "1" es (← number refs)
   | ["vm", cap], es => vm cap es
   | ["private-vm", cap], es => vm cap es true
+  | ["lost-pm4", cap, endPos], es => do
+    let pos ← number endPos
+    if pos ≥ 2^64 then throw "invalid completed cursor"
+    ring (.pm4 0 32) (← number cap) es
+      { written := pos, read := pos, marker := pos, completed := pos, lost := true }
   | ["pm4", cap, chunk, reserve], es => do ring (.pm4 (← number chunk) (← number reserve)) (← number cap) es
   | ["aql", cap], es => do ring (.aql 64) (← number cap) es
   | ["aql", cap, headroom], es => do ring (.aql (← number headroom)) (← number cap) es
+  | "drains" :: previous :: counts, es => do
+    if counts.isEmpty then throw "missing drain plan"
+    let observed ← es.mapM fun event => do
+      let [n, serial] := event | throw "expected dispatch count and acknowledged fence"
+      return (← number n, ← number serial)
+    return verdict (Ring.drains (← number previous) (← counts.mapM number) observed)
   | ["boot"], es => boot es
   | ["handoff"], es => handoff es
   | ["lease"], es => lease es

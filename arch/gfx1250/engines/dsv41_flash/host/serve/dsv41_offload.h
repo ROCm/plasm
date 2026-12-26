@@ -72,7 +72,7 @@ typedef struct {
     OflOp     *ops;
     OflDemoteRec *recs;
     OflRestore *restores;
-    uint32_t   ops_cap, rec_cap, rs_cap, ops_head, ops_count, _pad;
+    uint32_t   ops_cap, rec_cap, rs_cap, ops_head, ops_count, rid_epoch;
     uint64_t   inflight_bytes, max_inflight;
     uint64_t   stat_demoted, stat_demote_drop, stat_restored, stat_restores;
 } OflEngine;
@@ -86,7 +86,7 @@ typedef struct {
     uint64_t  req_id;
     uint32_t *tok;              /* prompt (owned; handed to the request at submit) */
     uint32_t  len, max_new, ignore_eos, used;
-    int32_t   rid;              /* restore id, -1 = none (submit as soon as a slot is free) */
+    int64_t   rid;              /* restore id, -1 = none (submit as soon as a slot is free) */
     OflPlanReq req;
     OflPlan    plan;
     uint32_t  *nodes, *pids, *fullp, *swap;

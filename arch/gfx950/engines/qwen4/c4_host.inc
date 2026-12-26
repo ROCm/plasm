@@ -472,6 +472,8 @@ c4_resume:
     mov byte [c4_hp],1
 
 c4_loop:
+    mov dword [g_step_polls],1 << 24
+.poll:
     call c4_poll
     mov rdx,[g_mp_cur]
     cmp byte [rdx],0
@@ -486,8 +488,17 @@ c4_loop:
     inc eax
     cmp eax,ebp
     jae .build
+    ; A slow producer gets one bounded drain. Reread the mirror before
+    ; reusing storage. A successful sync alone cannot release the step.
+    cmp dword [g_step_polls],0
+    je kfd_batch_abort
     pause
-    jmp c4_loop
+    dec dword [g_step_polls]
+    jnz .poll
+    call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
+    jmp .poll
 .build:
     mov qword [c4_p0_n],0
 %ifdef QSA_IDX
@@ -671,6 +682,8 @@ c4_out_free:
     shl r8,C4_HX_SHIFT
     add r8,[g_arena]
     mov eax,[r8+KSLOT_STEP_MIRROR+8]
+    cmp eax,Q4_MAX_SEQ
+    ja kfd_batch_abort
     mov [c4_osl+r12*4],eax
     call c4_print_seq
     mov byte [c4_occ+r12],0

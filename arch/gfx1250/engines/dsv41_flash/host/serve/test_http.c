@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -119,12 +120,29 @@ static int await_client(int fd, char expected) {
     return poll(&p, 1, 10000) == 1 && read(fd, &marker, 1) == 1 && marker == expected;
 }
 
+enum { NB = 18 };
+
+/* The sender's write can complete before all connections are readable.
+ * Hold the fake engine until the HTTP front has handled the entire burst,
+ * so a fast completion cannot release a slot before request 18 arrives. */
+int __real_dsv41_serve_iteration(Dsv41Serve *, const char **);
+int __wrap_dsv41_serve_iteration(Dsv41Serve *s, const char **why) {
+    static int started;
+    if (!started) {
+        int submitted = 0;
+        for (int i = 0; i < HT_CONNS; ++i)
+            submitted += hs.c[i].fd >= 0 && (hs.c[i].state == 1 || hs.c[i].state == 4);
+        if (submitted < NB) return 0;
+        started = 1;
+    }
+    return __real_dsv41_serve_iteration(s, why);
+}
+
 static int client(uint16_t port, int ready) {
     enum { NC = 6 };
     int fd[NC], bad = 0;
     /* a burst above the request slots (16): the extra requests wait in FIFO order, none is refused */
     {
-        enum { NB = 18 };
         int b[NB];
         for (U q = 0; q < NB; ++q) if ((b[q] = send_req(port, q % 6)) < 0) return 13;
         if (write(ready, "B", 1) != 1) return 14;
@@ -161,6 +179,14 @@ static int client(uint16_t port, int ready) {
     return bad;
 }
 
+static int poll_once(int timeout, const char **why) {
+    /* Each poll runs at most one synchronous iteration. The HTTP checks
+     * consume streams, so completed packet logs can be reused even if a
+     * slow client stretches the test over many more steps. */
+    fake_n = fake_kicks = 0;
+    return dsv41_http_poll(&hs, timeout, why);
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s ENGRAM_LUT BLOB_DIR...\n", argv[0]); return 2; }
     FILE *f = fopen(argv[1], "rb");
@@ -190,9 +216,13 @@ int main(int argc, char **argv) {
      * starting the event loop so a fast host cannot drain it early. */
     int ready[2];
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || pipe(ready)) return 1;
+    const pid_t parent = getpid();
     const pid_t pid = fork();
     if (pid < 0) return 1;
     if (pid == 0) {
+        /* The inherited listener can keep the client blocked on a dead
+         * server. Check for parent death before the signal was armed. */
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(16);
         close(ready[0]);
         const int rc = client(hs.port, ready[1]);
         fflush(stdout);
@@ -207,7 +237,7 @@ int main(int argc, char **argv) {
     }
     int status = -1, polls = 0, disconnected = 0;
     for (; polls < 200000; ++polls) {
-        if (dsv41_http_poll(&hs, 5, &why) < 0) {
+        if (poll_once(5, &why) < 0) {
             printf("  poll: %s\n", why); ++fails;
             kill(pid, SIGKILL); waitpid(pid, &status, 0);   /* never leave the client blocked */
             break;
@@ -226,7 +256,7 @@ int main(int argc, char **argv) {
             disconnected = 1;
         }
         if (waitpid(pid, &status, WNOHANG) == pid) {
-            for (int k = 0; k < 64; ++k) if (dsv41_http_poll(&hs, 1, &why) < 0) break;   /* drain the dropped request */
+            for (int k = 0; k < 64; ++k) if (poll_once(1, &why) < 0) break;   /* drain the dropped request */
             break;
         }
     }

@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from typing import NamedTuple
 
-from replay import LLVM, PLASM, ROOT, assemble, compare, fields, link
+from replay import LLVM, NASM, PLASM, ROOT, assemble, compare, fields, link
 
 sys.path.insert(0, str(ROOT / "toolchain/verify"))
 import kbundle
@@ -51,8 +51,8 @@ class Assembly(unittest.TestCase):
         lib.kv_pool_alloc.argtypes = [PTR]
         lib.kv_pool_free_count.argtypes = [PTR]
         lib.kv_pool_release.argtypes = [PTR, U32]
-        lib.kv_pool_retain.argtypes = [PTR, U32]
-        lib.kv_pool_retain.restype = U32
+        lib.kv_pool_try_retain.argtypes = [PTR, U32]
+        lib.kv_pool_try_retain.restype = U32
         rng = random.Random(430)
         cases = []
         for cap in (1, 2, 7, 16):
@@ -77,7 +77,7 @@ class Assembly(unittest.TestCase):
                     i = int(op.split()[1])
                     live = i < cap and counts[i] > 0
                     if op.startswith("retain"):
-                        status = "retained" if lib.kv_pool_retain(pool, i) else "refused"
+                        status = "retained" if lib.kv_pool_try_retain(pool, i) else "refused"
                     else:
                         freed = lib.kv_pool_release(pool, i)
                         status = "freed" if freed else "dropped" if live else "refused"
@@ -91,10 +91,10 @@ class Assembly(unittest.TestCase):
         self.assertEqual(lib.kv_pool_alloc(pool), 0)
         refs = ct.c_uint16.from_buffer(arena, 4)
         refs.value = 65534
-        self.assertEqual(lib.kv_pool_retain(pool, 0), 1)
+        self.assertEqual(lib.kv_pool_try_retain(pool, 0), 1)
         self.assertEqual(refs.value, 65535)
         cases.append(("pages 1 65534 | retain 0", fields("retained", lib.kv_pool_free_count(pool), refs.value)))
-        self.assertEqual(lib.kv_pool_retain(pool, 0), 0)
+        self.assertEqual(lib.kv_pool_try_retain(pool, 0), 0)
         cases.append(("pages 1 65535 | retain 0", fields("refused", lib.kv_pool_free_count(pool), refs.value)))
         compare(PLASM, cases)
 
@@ -977,6 +977,97 @@ observed: resq 1
         self.assertEqual(len(cases), 627)
         compare(PLASM, cases)
 
+    def test_queue_clocks(self):
+        cases = []
+        for target, flags, period, duration in (
+            (1030, ["DIRECT"], 65536, 15),
+            (1201, ["DIRECT"], 65536, 15),
+            (1201, [], 4096, 15),
+            (1201, ["ROOM"], 4096, 15),
+            (1250, ["AQL", "ROOM"], 1024, 15),
+            (1250, ["AQL"], 65536, 90),
+            (1250, ["AQL", "SECOND"], 65536, 90),
+        ):
+            obj = assemble(
+                self.folder,
+                Path("tests/verification/queue_clock.asm"),
+                includes=[f"arch/gfx{target}/runtime", "tools/prof"],
+                defines=flags,
+            )
+            parts = [obj]
+            if target == 1201 and "DIRECT" not in flags:
+                runtime = Path("arch/gfx1201/runtime")
+                parts.append(assemble(self.folder, runtime / "kfd.asm", includes=[runtime]))
+            program = self.link_probe(*parts)
+            direct = "DIRECT" in flags
+            limit = 2**63 - 1
+            s, f = divmod(limit - duration * 10**9, 10**9)
+            for mode, start, ns, finish, fraction, first, second in [
+                (0, 10, 25, 10, 25, 0, 0),
+                (0, 10, 25, 10, 24, 0, 0),
+                (0, 10, 25, 9, 999999999, 0, 0),
+                (0, 10, 25, 10 + duration, 24, 0, 0),
+                (0, 10, 25, 10 + duration, 25, 0, 0),
+                (0, 10, 25, 10 + duration, 26, 0, 0),
+                (0, 10, 25, 10, 25, -1, 0),
+                (0, 10, 25, 10, 25, 0, -1),
+                (0, 10, 10**9, 11, 0, 0, 0),
+                (0, 10, 0, 11, 10**9, 0, 0),
+                (0, 2**63, 0, 11, 0, 0, 0),
+                (0, 10, 0, 2**63, 0, 0, 0),
+                (1, 10, 25, 10 + duration, 25, 0, 0),
+                (1, 10, 25, 10, 25, 0, -1),
+                (2, 10, 25, 10, 25, 0, 0),
+                (3, 10, 25, 10 + duration, 24, 0, 0),
+                (0, s, f, s + duration, f - 1, 0, 0),
+                (0, s, f + 1, s + duration, f, 0, 0),
+                (0, s + duration, f + 1, s + duration, f + 1, 0, 0),
+                (0, s + duration + 1, 0, s + duration + 1, 0, 0, 0),
+                (0, s, f, s + duration, f + 1, 0, 0),
+                (0, 0, 0, 2**63 // 10**9 + 1, 0, 0, 0),
+                (0, 0, 0, 2**64 // 10**9 + 1, 0, 0, 0),
+            ]:
+                with self.subTest(
+                    target=target,
+                    flags=flags,
+                    mode=mode,
+                    start=start,
+                    ns=ns,
+                    finish=finish,
+                    fraction=fraction,
+                    first=first,
+                    second=second,
+                ):
+                    data = struct.pack("<QqQQqQQ", mode, first, start, ns, second, finish, fraction)
+                    run = subprocess.run([program], input=data, capture_output=True, timeout=5, check=True)
+                    reads, polls, rc, retired = struct.unpack("<QQqQ", run.stdout[-32:])
+                    valid = first == 0 and start < 2**63 and ns < 10**9
+                    if not direct:
+                        valid = valid and (start + duration) * 10**9 + ns <= limit
+                    expected_polls = {0: 1, 1: period, 2: 1, 3: period + 1}[mode]
+                    if "DIRECT" in flags and mode in (1, 3):
+                        expected_polls -= 1
+                    self.assertEqual(
+                        (reads, polls),
+                        ((1 if mode == 2 else 3 if mode == 3 else 2), expected_polls) if valid else (1, 0),
+                    )
+                    elapsed = (finish - start) * 10**9 + fraction - ns
+                    allow = (
+                        valid
+                        and not second
+                        and finish < 2**63
+                        and fraction < 10**9
+                        and 0 <= elapsed < duration * 10**9
+                        and mode in (0, 3)
+                    )
+                    self.assertEqual((rc, retired), (0, 0) if allow else (-1, 1))
+                    if mode != 2:
+                        kind = "wait-open" if direct else fields("wait-window", duration * 10**9)
+                        query = fields(kind, int(first == 0), int(second == 0), start, ns, finish, fraction)
+                        cases.append((query, "ok" if rc == 0 else "refused"))
+        self.assertEqual(len(cases), 154)
+        compare(PLASM, cases)
+
     def test_wave64_deadline(self):
         # The fixture supplies timespec fields and raw syscall results. It
         # also checks that a waiting enqueue retains all packet arguments.
@@ -997,7 +1088,7 @@ observed: resq 1
                     self.assertEqual((ok, reads, polls, retired), (1, 0, 0, 0))
                     return
                 valid = first == 0 and s < 2**63 and ns < 10**9
-                expected = {1: (2, 1), 2: (2, 1024), 3: (2, 1), 4: (2, 65536), 5: (4, 2049)}
+                expected = {1: (2, 1), 2: (2, 1024), 3: (2, 1), 4: (2, 65536), 5: (4, 2049), 10: (2, 0)}
                 self.assertEqual((reads, polls), expected[mode] if valid else (1, 0))
                 elapsed = (t - s) * 10**9 + nt - ns
                 allow = valid and second == 0 and t < 2**63 and nt < 10**9 and 0 <= elapsed < 15 * 10**9
@@ -1008,7 +1099,7 @@ observed: resq 1
             # Free slot, progress during reservation, completion during sync.
             sample(0, 0, 0, 0, 0, first=-1)
             sample(5, 75, 500, 90, 499)
-            for mode in (1, 3):
+            for mode in (1, 3, 10):
                 for secs, nanos in [(0, 0), (12, 123), (2**63 - 16, 999999999)]:
                     for delta in (-1, 0, 1, 14_999_999_999, 15_000_000_000, 15_000_000_001):
                         t, nt = divmod(secs * 10**9 + nanos + delta, 10**9)
@@ -1024,8 +1115,970 @@ observed: resq 1
             for mode in (2, 4):
                 sample(mode, 5, 123, 20, 123)
                 sample(mode, 5, 123, 5, 124, second=-1)
-        self.assertEqual(len(cases), 165)
+        self.assertEqual(len(cases), 240)
         compare(PLASM, cases)
+
+    def qwen4_firmware(self):
+        engine = (ROOT / "baremetal/drivers/amd_gfx12/amd_qwen4.inc").read_text()
+        state = (ROOT / "baremetal/efi/state.inc").read_text()
+        self.assertEqual(state.count("%elifdef QWEN4_ENGINE\n"), 1)
+        self.assertEqual(state.count("%elifdef HOTSWAP_TEST\n"), 1)
+        bss = state.split("%elifdef QWEN4_ENGINE\n")[1].split("%elifdef HOTSWAP_TEST\n")[0]
+        constants, entry = engine.split("q4_print_dec:\n")
+        return constants, bss, entry
+
+    def test_qwen4_firmware_state(self):
+        # Measure the distance to the next actual label. An undersized
+        # object can silently redirect later writes into another field.
+        constants, bss, _ = self.qwen4_firmware()
+        labels = re.findall(r"^(q4_\w+):", bss, re.MULTILINE)
+        spans = dict.fromkeys(["conv_cur", "gdn_cur", "ple_cur", "ple_nc", "ple_nk", "ple_nq", "mtp_steps"], (1, 8))
+        spans.update(
+            ple_mult=(3, 8),
+            ple_off=(16, 8),
+            ple_voc=(16, 8),
+            rev_bytes=(512, 1),
+            byte_ids=(256, 4),
+            vtable=(524288, 4),
+            vstrings=(248320, 8),
+            mtable=(524288, 16),
+        )
+        path = self.folder / "layout.asm"
+        lines = ["bits 64", constants, "section .bss", "state_start:", bss, "state_end:", "section .data"]
+        labels.append("state_end")
+        for name in spans:
+            label = "q4_" + name
+            next_label = labels[labels.index(label) + 1]
+            lines.append(f"dq {label} - state_start, {next_label} - {label}")
+        path.write_text("\n".join(lines) + "\n")
+        data = assemble(self.folder, path, flat=True).read_bytes()
+        cases = []
+        for (name, (count, width)), (start, size) in zip(spans.items(), struct.iter_unpack("<QQ", data), strict=True):
+            with self.subTest(field=name):
+                self.assertGreaterEqual(size, count * width, name)
+            cases.append((fields("matrix", start, size, count, width, width), "ok"))
+            cases.append((fields("matrix", start, count * width - 1, count, width, width), "refused"))
+        compare(PLASM, cases)
+
+    def test_qwen4_tokenizer(self):
+        constants, bss, _ = self.qwen4_firmware()
+        variants = sorted((ROOT / "baremetal/drivers/amd_gfx12").glob("amd_qwen4*.inc"))
+        self.assertEqual(len(variants), 4)
+        code = set()
+        for path in variants:
+            text = path.read_text()
+            code.add(text[text.index("q4_vslot:\n") : text.index("q4_encode_piece:\n")])
+        # Each image has its own copy of the same routines.
+        (tokenizer,) = code
+        strings = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+        labels = ("im_start", "im_end", "think", "think_end")
+        data = [f"s_q4_{k}: db '{s}'" for k, s in zip(labels, strings, strict=True)]
+        (self.folder / "q4_token.inc").write_text(
+            "\n".join([constants, "section .bss", bss, "state_end: resq 1", "section .text", tokenizer, *data, ""])
+        )
+
+        def entry(s):
+            raw = s.encode()
+            return struct.pack("<Q", len(raw)) + raw
+
+        remap = iter(range(256, 512))
+        alphabet = [chr(i if 33 <= i <= 126 or 161 <= i <= 172 or i >= 174 else next(remap)) for i in range(256)]
+        left, right = "X" * 256, "Y" * 256
+        vocab = [*alphabet, *strings, left, right, left + right]
+        (self.folder / "vocab.bin").write_bytes(b"".join(map(entry, vocab)))
+        for line in (left + " " + right, " XX", "XX ", "XXX"):
+            (self.folder / "merge.bin").write_bytes(entry(line))
+            program = self.link_probe(assemble(self.folder, Path("tests/verification/qwen4_tokenizer.asm")))
+            cases = [(len(vocab), 1, len(line), int(len(line) != 513))]
+            if len(line) == 513:
+                cases.extend((n, 1, 513, 1) for n in (0, 262145, 2**32 + 263))
+                cases.extend((263, n, 513, 1) for n in (0, 524288, 2**32 + 1))
+                cases.extend((263, 1, n, 1) for n in (0, 1, 2, 514, 2**32 + 513))
+            for count, merges, length, status in cases:
+                with self.subTest(count=count, merges=merges, length=length):
+                    data = struct.pack("<3Q", count, merges, length)
+                    run = subprocess.run([program], input=data, timeout=5, check=False)
+                    self.assertEqual(run.returncode, status)
+
+    def qwen4_vm_source(self):
+        m2 = (ROOT / "baremetal/drivers/amd_gfx12/amd_m2.inc").read_text()
+        defs = m2[: m2.index("amd_grbm_select:\n")]
+        body = m2[m2.index("%ifdef HAVE_QWEN4\n") : m2.index("amd_m2_init:\n")]
+        return defs + body
+
+    def test_qwen4_code_slots(self):
+        m2 = self.qwen4_vm_source()
+        macro = m2[m2.index("%ifdef HAVE_QWEN4\n") : m2.index("amd_m2_wait_tlb:\n")]
+        probe = self.folder / "slot.asm"
+        for offset, size, ok in [
+            (0, 257, True),
+            (0x2B000, 4352, True),
+            (0x140000, 257, True),
+            (0x14E000, 4352, True),
+            (0x140000, 256, False),
+            (0, 0, False),
+            (0x2B000, 4353, False),
+            (1, 257, False),
+            (0x2C000, 257, False),
+            (0x13F000, 257, False),
+            (0x14F000, 257, False),
+            (0x1000, 257, False),
+            (0x2000, 257, False),
+        ]:
+            probe.write_text(
+                "%define HAVE_QWEN4\n%define QWEN4_ENGINE\n%define Q4_VRAM_ARENA_OFF 0x2000000\n"
+                "%define Q4_SLOT_HOST_EMB 0x2C000\n%define Q4_SLOT_KERNARG 0x40000\n"
+                + macro
+                + "M2_Q4_SLOT 0x1000,0x2000,8448\n"
+                + f"M2_Q4_SLOT {offset},4096,blob_size\nblob_size equ {size}\n"
+            )
+            result = subprocess.run(
+                [NASM, "-Wall", "-Werror", "-f", "bin", "-o", self.folder / "probe.bin", probe],
+                timeout=5,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode == 0, ok, (offset, size, result.stderr))
+            if not ok:
+                self.assertRegex(result.stderr, rb"(?:division by zero|kernel slot|outside RX pages)")
+
+    def test_qwen4_initial_vm(self):
+        (self.folder / "q4_vm.inc").write_text(self.qwen4_vm_source())
+        root, smoke, pool = 0x1050000, 0x1054000, 0x1100000
+        page, huge = 4096, 2**21
+        ptb = pool + 26 * page
+        base = 0x200000000000
+        layouts = {
+            "QWEN4_ENGINE": set(range(44)) | set(range(320, 335)),
+            "QWEN4_DFLASH2": set(range(143)),
+            "QWEN4_EXL3_INT8": set(range(122)),
+            "QWEN4_EXL3_INT8_B16": set(range(112)),
+        }
+        cases = []
+
+        def check(variant, code):
+            def probe(*defines):
+                obj = assemble(
+                    self.folder, Path("tests/verification/qwen4_vm.asm"), includes=["."], defines=[variant, *defines]
+                )
+                return subprocess.check_output([self.link_probe(obj)], timeout=5)
+
+            raw = probe()
+            self.assertEqual(probe("TIMEOUT"), raw)
+            expected = bytearray(b"\xa5" * (ptb + page - root))
+            expected[: 5 * page] = bytes(5 * page)
+            expected[pool - root :] = bytes(27 * page)
+            leaves = []
+
+            def put(table, index, value):
+                struct.pack_into("<Q", expected, table - root + 8 * index, value)
+
+            def leaf(table, index, offset, pa, size, x, w):
+                flags = (1 << 63) | 0x21 | (x << 4) | (w << 6) | ((9 << 7) if size == huge else 0)
+                put(table, index, pa | flags)
+                (value,) = struct.unpack_from("<Q", raw, table - root + 8 * index)
+                leaves.append((base + offset, value & 0xFFFFFFFFF000, size, (value >> 4) & 1, (value >> 6) & 1))
+
+            put(root, 64, (root + page) | 1)
+            for g in range(26):
+                put(root + page, g, (pool + g * page) | 1)
+            put(pool, 0, smoke | 1)
+            put(pool, 16, ptb | 1)
+            for i, (x, w) in enumerate(((1, 0), (0, 0), (0, 1))):
+                leaf(smoke, i, i * page, 0x1060000 + i * page, page, x, w)
+            for i in range(512):
+                off = 16 * huge + i * page
+                leaf(ptb, i, off, off, page, int(i in code), int(i not in code))
+            for i in range(17, 26 * 512):
+                leaf(pool + (i // 512) * page, i % 512, i * huge, i * huge, huge, 0, 1)
+            self.assertEqual(len(raw), len(expected))
+            for pos in range(0, len(raw), 8):
+                self.assertEqual(raw[pos : pos + 8], expected[pos : pos + 8], (variant, hex(root + pos)))
+            # Check separation across all the chunks, including the smoke
+            # pages. The replay bounds the cost of pairwise admission.
+            end = 0
+            for _, pa, size, x, w in leaves:
+                self.assertGreaterEqual(pa, end)
+                self.assertFalse(x and w)
+                end = pa + size
+            for first in range(0, len(leaves), 64):
+                trace, results = ["private-vm 31"], []
+                tables = set()
+                for va, pa, size, x, w in leaves[first : first + 64]:
+                    tables.update((shift, va >> shift) for shift in ((39, 30, 21) if size == page else (39, 30)))
+                    trace.extend([fields("map", va, pa, size, 0, x, w), fields("walk", va + size - 1)])
+                    results.extend([fields("ok", 1 + len(tables)), fields(pa + size - 1, size, 0, x, w)])
+                cases.append((" | ".join(trace), " | ".join(results)))
+
+        for variant, code in layouts.items():
+            check(variant, code)
+        compare(PLASM, cases)
+
+    def test_qwen4_prompt_bounds(self):
+        constants, bss, source = self.qwen4_firmware()
+        encoder = source[source.index("q4_encode_piece:\n") : source.index("q4_tok_print:\n")]
+        embed = source[source.index("q4_embed_token:\n") :]
+        (self.folder / "q4_prompt.inc").write_text(
+            "\n".join(
+                [constants, "section .bss", bss, "section .text", encoder, embed[: embed.index("    mov r12,rax\n")]]
+            )
+        )
+        program = self.link_probe(assemble(self.folder, Path("tests/verification/qwen4_prompt.asm")))
+        empty = 2**32 - 1
+
+        def run(mode, length=0, start=0, token=7):
+            data = struct.pack("<4I", mode, length, start, token)
+            raw = subprocess.check_output([program], input=data, timeout=5)
+            failed, first, last, guard, scratch, address = struct.unpack("<5IQ", raw)
+            self.assertEqual(guard, empty)
+            return failed, first, last, scratch, address
+
+        for token in (0, 248319, 248320, empty):
+            valid = token < 248320
+            self.assertEqual(
+                run(2, token=token), (int(not valid), empty, empty, empty, 4096 + 1408 * token if valid else 0)
+            )
+            self.assertEqual(run(0, 1, 2047, token), (int(not valid), empty, token if valid else empty, empty, 0))
+            self.assertEqual(run(1, 0, 0, token)[0], int(not valid))
+        self.assertEqual(run(0, 0, 2048), (0, empty, empty, empty, 0))
+        self.assertEqual(run(0, 1, 2048), (1, empty, empty, empty, 0))
+        self.assertEqual(run(0, 2048), (0, 7, 7, empty, 0))
+        self.assertEqual(run(0, 2049), (1, 7, 7, empty, 0))
+        self.assertEqual(run(0, 4096), (1, 7, 7, 7, 0))
+        self.assertEqual(run(0, 4097), (1, empty, empty, empty, 0))
+        # Seven special tokens and a segment without any merges.
+        self.assertEqual(run(1, 2041), (0, 0, 7, empty, 2048))
+        self.assertEqual(run(1, 2042), (1, 0, 0, empty, 0))
+
+    def test_qwen4_checkpoint(self):
+        constants, bss, source = self.qwen4_firmware()
+        prompt = source[source.index("q4_run_prompt:\n") :]
+        iteration = prompt[prompt.index(".dec_lp:\n") + len(".dec_lp:\n") : prompt.index(".dec_done:\n")]
+        planner = source[source.index("q4_forward_batch4:\n") :]
+        (self.folder / "q4_commit.inc").write_text(
+            "\n".join(
+                [
+                    constants,
+                    "section .bss",
+                    bss,
+                    "section .text",
+                    source[source.index("%macro Q4_REQUIRE_STEP 0") : source.index("%define Q4_PREFILL_COUNT")],
+                    "q4_run_prompt:",
+                    ".dec_lp: jmp report",
+                    ".enter:",
+                    iteration,
+                    ".dec_done: mov dword [status],1",
+                    "    jmp report",
+                    planner[: planner.index("    call q4_ka_alloc\n")],
+                ]
+            )
+        )
+        program = self.link_probe(assemble(self.folder, Path("tests/verification/qwen4_checkpoint.asm")))
+        base = 0x120000000
+        initial = base + 0x1A250000
+        cases = []
+
+        def step(pos, slot, tokens, target, limit=10, fault=0):
+            data = struct.pack("<12I", pos, slot, limit, *tokens, *target, fault)
+            raw = subprocess.check_output([program], input=data, timeout=5)
+            state, nxt, keep, bonus, count, steps, *tail = struct.unpack("<10I4Q", raw)
+            self.assertLessEqual(count, 4)
+            self.assertEqual(tail[:4], tokens[:count] + [0] * (4 - count))
+            if state:
+                self.assertEqual((nxt, keep, tail[4:]), (pos, slot, [0, 0, 0, initial]))
+            return state, nxt, keep, bonus, count, steps, tail[4:]
+
+        inputs = [21, 31, 41, 51]
+        for pos in (0, 1, 16, 2044, 2045, 2048):
+            for slot in range(6):
+                for mask in range(8):
+                    match = [(mask >> i) & 1 for i in range(3)]
+                    outputs = [x if yes else x + 1 for x, yes in zip(inputs[1:], match, strict=True)] + [61]
+                    with self.subTest(pos=pos, slot=slot, mask=mask):
+                        state, nxt, keep, bonus, count, steps, ptrs = step(pos, slot, inputs, outputs)
+                        query = fields("checkpoint", 2048, pos, slot, *match)
+                        if slot >= 5 or not 1 <= pos <= 2044:
+                            self.assertEqual((state, steps), (2, 0))
+                            cases.append((query, "refused"))
+                            continue
+                        accepted = (match + [0]).index(0)
+                        expected = (slot + 1 + accepted) % 5
+                        self.assertEqual(
+                            (state, nxt, keep, bonus), (0, pos + 1 + accepted, expected, outputs[accepted])
+                        )
+                        self.assertEqual((count, steps), (1 + accepted, 3 + int(accepted == 3)))
+                        gdn = base + (expected << 26)
+                        self.assertEqual(
+                            ptrs, [gdn, gdn + 0x3C00000, gdn + 0x3F00000, base + 0x1A230000 + 32768 * accepted]
+                        )
+                        cases.append((query, fields(nxt, keep)))
+        self.assertEqual(len(cases), 288)
+        compare(PLASM, cases)
+        target = inputs[1:] + [61]
+        outputs = []
+        for accepted in range(4):
+            votes = target.copy()
+            votes[accepted] = 61
+            for stop in range(4):
+                for budget in range(5):
+                    with self.subTest(accepted=accepted, stop=stop, budget=budget):
+                        code = 12 + stop if stop < 3 else 0
+                        result = step(7, 3, inputs, votes, limit=1 + budget, fault=code)
+                        continuing = accepted < budget and accepted <= stop
+                        self.assertEqual(result[0], int(not continuing))
+                        self.assertEqual(result[4], 1 + min(accepted, budget, stop))
+                        advanced = int(result[2] != 3)
+                        self.assertEqual(advanced, int(continuing))
+                        query = fields("draft-output", accepted, budget, stop, 1)
+                        outputs.append((query, fields(result[4] - 1, advanced)))
+        for fault in (1, 2, 3, 4, 5, 6, 7, 9, 10, 11):
+            with self.subTest(fault=fault):
+                result = step(7, 3, inputs, target, fault=fault)
+                self.assertEqual(result[0], 2)
+                if fault in (1, 2, 5, 6, 7):
+                    # A damaged slot or failed KV update leaves only the
+                    # previous verified token on the console.
+                    self.assertEqual(result[4], 1)
+                    outputs.append((fields("draft-output", 3, 9, 3, 0), fields(result[4] - 1, int(result[2] != 3))))
+                if fault in (3, 4):
+                    # An incomplete verifier cannot emit drafts or issue
+                    # the final KV write, even if a later check also fails.
+                    self.assertEqual(result[4:6], (1, 3))
+                if fault >= 9:
+                    self.assertEqual(result[4:6], (0, 0))
+        self.assertEqual(len(outputs), 85)
+        compare(PLASM, outputs)
+        self.assertEqual(step(7, 3, inputs, target, fault=8), step(7, 3, inputs, target))
+        self.assertEqual(step(7, 3, [248319, 65535, 65535, 65535], [65535, 65535, 65535, 248319])[3], 248319)
+        for limit in range(5):
+            with self.subTest(limit=limit):
+                result = step(7, 3, inputs, target, limit=limit)
+                self.assertEqual((result[0], result[4]), (1, limit))
+        for value in (248044, 248045, 248046):
+            tokens = [value, *inputs[1:]]
+            self.assertEqual(step(7, 3, tokens, target)[0:6], (1, 7, 3, value, 0, 0))
+        for i in range(4):
+            for value in (248320 if i == 0 else 65536, 2**32 - 1):
+                tokens = inputs.copy()
+                tokens[i] = value
+                with self.subTest(token=i, value=value):
+                    self.assertEqual(step(7, 3, tokens, target)[0], 2)
+            for value in (248320, 2**32 - 1):
+                bad = target.copy()
+                bad[i] = value
+                with self.subTest(vote=i, value=value):
+                    self.assertEqual(step(7, 3, inputs, bad)[0], 2)
+
+    def qwen4_producers(self):
+        constants, bss, source = self.qwen4_firmware()
+        m2 = (ROOT / "baremetal/drivers/amd_gfx12/amd_m2.inc").read_text()
+        defs = [
+            line
+            for line in m2.splitlines()
+            if line.startswith(("%define SH_COMPUTE_", "%define M2_VA_BASE ", "%define M2_VRAM_FENCE_OFF "))
+        ]
+        producer = source[source.index("q4_ring_put:\n") : source.index("q4_load_one_kernel:\n")]
+        init = source[source.index("    mov dword [q4_cur_slot],0") : source.index("    mov qword [q4_mtp_steps],0")]
+        (self.folder / "q4_step.inc").write_text(
+            "\n".join(
+                [
+                    constants,
+                    *defs,
+                    "section .bss",
+                    bss,
+                    "section .text",
+                    producer,
+                    "initial_slots:",
+                    init,
+                    "    ret",
+                    "",
+                ]
+            )
+        )
+
+    def check_qwen4_packets(self, plan, data):
+        self.assertEqual(len(data), 384 * (len(plan) + 2))
+
+        def record(i):
+            start = i * 384
+            (n,) = struct.unpack_from("<I", data, start)
+            self.assertLessEqual(n, 63)
+            return list(struct.unpack_from(f"<{n}I", data, start + 4)), struct.unpack_from("<16Q", data, start + 256)
+
+        def regs(offset, *values):
+            return [0xC0007602 | len(values) << 16, offset, *values]
+
+        def acquire(scope):
+            return [0xC0065800, 0, 0xFFFFFFFF, 0xFFFFFF, 0, 0, 10, scope]
+
+        init = regs(0x228, 16) + regs(0x218, 0) + regs(0x21B, 0, 0, 0) + regs(0x215, 0)
+        init += regs(0x204, 0, 0, 0, 0, 1, 1, 0, 0) + acquire(0x1C1C1)
+        self.assertEqual(record(0)[0], init)
+        event = [0xC0004600, 0x80000407]
+        arena = 0x200002000000
+        snapshots = []
+        last_kernel = last_block = None
+        cases = [(fields("matrix", arena + 0x40000, 2**20, len(plan), 128, 128), "ok")]
+        for i, (kid, groups, block, barrier) in enumerate(plan):
+            words, args = record(i + 1)
+            expected = acquire(0x1C1C0) if i == 0 else event + acquire(0x101C0) if barrier else []
+            if kid != last_kernel:
+                pgm = (arena + kid * 4096) >> 8
+                expected += regs(0x20C, pgm & 0xFFFFFFFF, pgm >> 32) + regs(0x212, kid, kid)
+            arg = arena + 0x40000 + i * 128
+            expected += regs(0x240, arg & 0xFFFFFFFF, arg >> 32)
+            if block != last_block:
+                expected += regs(0x207, block)
+            expected += [0xC0031502, groups, 1, 1, 0x8005]
+            self.assertEqual(words, expected, ("dispatch", i, kid))
+            cases.append((fields("pm4-grid", "gfx1201", groups * block, block), str(words[-4])))
+            last_kernel, last_block = kid, block
+            snapshots.append(args)
+        self.assertEqual(record(-1)[0], event + [0xC0064900, 0x6600514, 0x40000000, 0x1044000, 0, 1, 0, 0])
+
+        return snapshots, cases
+
+    def test_qwen4_firmware_step(self):
+        self.qwen4_producers()
+        program = self.link_probe(assemble(self.folder, Path("tests/verification/qwen4_step.asm")))
+        data = subprocess.check_output([program], timeout=5)
+
+        # Independent schedule for the B=1 firmware prefill. Rows name
+        # the kernel, workgroups, threads per group and barrier policy.
+        def mix(width):
+            return [(7, 4, 256, 1), (0, width // 2, 32, 1), (18, 1, 256, 1), (0, 4096, 32, 1), (8, 8, 256, 1)]
+
+        ple = [
+            (2, 8192, 32, 1),
+            (2, 2048, 32, 0),
+            (7, 4, 256, 1),
+            (7, 4, 256, 0),
+            (10, 4, 256, 1),
+            (7, 4, 256, 1),
+            (11, 32, 256, 1),
+        ]
+        delta = [(31, 3072, 32, 1), (0, 32, 32, 0), (12, 32, 256, 1), (13, 32, 128, 1), (31, 512, 32, 1)]
+        attention = [
+            (31, 2048, 32, 1),
+            (31, 128, 32, 0),
+            (31, 128, 32, 0),
+            (14, 18, 256, 1),
+            (52, 16, 32, 1),
+            (24, 128, 32, 1),
+            (31, 512, 32, 1),
+        ]
+        experts = [
+            (2, 256, 32, 1),
+            (31, 128, 32, 0),
+            (31, 128, 32, 0),
+            (1, 1, 32, 0),
+            (16, 1, 256, 1),
+            (17, 2, 256, 0),
+            (3, 4096, 32, 1),
+            (4, 4096, 32, 0),
+            (31, 512, 32, 0),
+            (17, 16, 256, 1),
+            (5, 2048, 32, 1),
+        ]
+        combine = (9, 32, 256, 1)
+        plan = [(23, 8, 256, 1)]
+        for layer in range(40):
+            if layer == 1:
+                plan.extend(ple)
+            plan.extend(mix(260))
+            plan.extend(attention if layer % 4 == 3 else delta)
+            plan.append(combine)
+            plan.extend(mix(260))
+            plan.extend(experts)
+            plan.append(combine)
+        plan.append((27, 8, 256, 1))
+        plan.extend(mix(256))
+        plan.extend([(31, 62080, 32, 1), (20, 256, 256, 1), (21, 1, 256, 1)])
+        self.assertEqual(len(plan), 1157)
+        snapshots, cases = self.check_qwen4_packets(plan, data)
+        arena, state = 0x200002000000, 0x200002200000
+        steps = 0
+        for i, ((kid, groups, block, _), args) in enumerate(zip(plan, snapshots, strict=True)):
+            if i in (31, 32, 34):
+                slot = (31, 32, 34).index(i) + 1
+                self.assertEqual(args[2], 0x1234567800000000 + slot * 4096)
+            if kid == 11:
+                self.assertEqual(args[3], state + 0x3F00000)
+            if kid == 12:
+                self.assertEqual(args[2], state + 0x3C00000 + steps * 0x18000)
+            if kid == 13:
+                self.assertEqual(args[4], state + steps * 0x200000)
+                steps += 1
+            if kid == 27:
+                self.assertEqual(args[:3], (state + 0x1A250000, state + 0x1A000000, 8192))
+                dst, src, count = args[:3]
+                query = fields("direct-copy", "gfx1201", count, 8192, src, 32768, dst, 32768, 1, 1, 1)
+                cases.append((query, fields(groups * block, groups, 4 * count)))
+        self.assertEqual(steps, 30)
+
+        # Seed the last observed state immediately before a dispatch,
+        # allocation or drain. A refusal cannot append a packet or fence.
+        probe = self.link_probe(
+            assemble(self.folder, Path("tests/verification/qwen4_step.asm"), defines=["CHECK_ADMISSION"])
+        )
+
+        def attempt(op, i, allocated, row, ptr, quant, expected, counters):
+            request = struct.pack("<8IQ", op, i, allocated, *row, quant, ptr)
+            raw = subprocess.check_output([probe], input=request, timeout=5)
+            code, used, queued, index, serial = struct.unpack("<4IQ", raw)
+            self.assertEqual(
+                (code, used, queued, index, serial), (0, *counters) if expected else (0xE0FD, 0, i, allocated, 0)
+            )
+            return "refused" if code else "ok"
+
+        base = arena + 0x40000
+        gate = plan.index((3, 4096, 32, 1))
+        for i in (0, 1, gate, gate + 1, gate + 4, 31, len(plan) - 1):
+            row = plan[i]
+            ptr = base + 128 * i
+            trials = [(row, ptr, i + 1, True), (row, ptr + 128, i + 1, False), (row, ptr, i, False)]
+            for j in range(4):
+                other = list(row)
+                other[j] ^= 1
+                trials.append((tuple(other), ptr, i + 1, False))
+            for values, address, n, accept in trials:
+                with self.subTest(i=i, values=values, address=address, n=n):
+                    result = attempt(0, i, n, values, address, 12, accept, (1, i + 1, n, 0))
+                    query = fields("admit-slot", base, 2**20, len(plan), 128, 128, i, n, address, *row, *values)
+                    cases.append((query, result))
+        for quant, kid in [(12, 3), (13, 4), (14, 5), (23, 6), (15, None)]:
+            for actual in range(3, 7):
+                row = (actual, 4096, 32, 1)
+                attempt(0, gate, gate + 1, row, base + gate * 128, quant, actual == kid, (1, gate + 1, gate + 1, 0))
+        last = len(plan)
+        for op, i, n in [
+            (0, last, last + 1),
+            (1, 0, 0),
+            (1, last - 1, last - 1),
+            (1, last - 1, last),
+            (1, last, last - 1),
+            (2, last, last),
+            (2, 1, 2),
+            (3, 0, 1),
+            (3, 1, 0),
+            (4, 0, 0),
+            (6, 0, 1),
+            (7, 0, 0),
+            (8, last, last),
+            (9, 0, 0),
+            (10, 0, 1),
+            (11, last, last),
+            (12, 0, 0),
+            (13, 0, 1),
+            (14, last, last),
+            (15, 0, 0),
+        ]:
+            attempt(op, i, n, plan[0], base + i * 128, 12, False, ())
+        attempt(5, 0, 1, plan[0], 0, 12, False, ())
+        attempt(1, last, last, plan[0], 0, 12, True, (1, 0, 0, 1))
+        attempt(2, last - 1, last - 1, plan[0], 0, 12, True, (0, last - 1, last, 0))
+        compare(PLASM, cases)
+
+        # Model an incomplete reset at return from the actual drain.
+        path = self.folder / "q4_step.inc"
+        clean = path.read_text()
+        head, tail = clean.split("q4_forward_token:\n")
+        self.assertEqual(tail.count("    call q4_flush_ring\n"), 3)
+        for counter in ("q4_queued_disps", "q4_ka_idx"):
+            faulty = tail.replace(
+                "    call q4_flush_ring\n", f"    call q4_flush_ring\n    mov dword [{counter}],1\n", 1
+            )
+            path.write_text(head + "q4_forward_token:\n" + faulty)
+            broken = self.link_probe(
+                assemble(self.folder, Path("tests/verification/qwen4_step.asm"), defines=["CHECK_DRAIN"])
+            )
+            self.assertEqual(subprocess.run([broken], capture_output=True, timeout=5, check=False).returncode, 42)
+        path.write_text(clean)
+
+    def test_qwen4_firmware_decode(self):
+        self.qwen4_producers()
+        asm = Path("tests/verification/qwen4_step.asm")
+        state = 0x200002200000
+
+        def replay(plan, *defines):
+            probe = self.link_probe(assemble(self.folder, asm, defines=defines))
+            raw = subprocess.check_output([probe], timeout=5)
+            snapshots, cases = self.check_qwen4_packets(plan, raw)
+            compare(PLASM, cases)
+            return snapshots
+
+        def mix(width):
+            return [(7, 4, 256, 1), (25, width, 32, 1), (18, 1, 256, 1), (25, 8192, 32, 1), (8, 8, 256, 1)]
+
+        # Layer 40 consumes the previous hidden state, updates KV, and
+        # produces a new hidden state with or without a 64K head.
+        kv = [(7, 1, 256, 1), (7, 4, 256, 0), (26, 3, 256, 1)]
+        kv.extend((25, 2048, 32, int(i == 0)) for i in range(4))
+        kv += mix(260)
+        kv += [
+            (25, 8192, 32, 1),
+            (25, 512, 32, 0),
+            (25, 512, 32, 0),
+            (14, 18, 256, 1),
+            (52, 16, 32, 1),
+            (24, 128, 32, 1),
+            (25, 2048, 32, 1),
+            (9, 32, 256, 1),
+        ]
+        kv += mix(260)
+        kv += [
+            (2, 256, 32, 1),
+            (25, 512, 32, 0),
+            (25, 512, 32, 0),
+            (1, 1, 32, 0),
+            (16, 1, 256, 1),
+            (17, 2, 256, 0),
+            (3, 4096, 32, 1),
+            (4, 4096, 32, 0),
+            (25, 2048, 32, 0),
+            (17, 16, 256, 1),
+            (5, 2048, 32, 1),
+            (9, 32, 256, 1),
+            (27, 8, 256, 1),
+        ]
+        draft = kv + mix(256) + [(44, 512, 64, 1), (45, 1, 256, 1)]
+        self.assertEqual((len(kv), len(draft)), (38, 45))
+        prefix = replay(kv, "DRAFT_HEAD=0")
+        self.assertEqual(prefix, replay(draft, "DRAFT_HEAD=1")[: len(kv)])
+        self.assertEqual(prefix[1][1], state + 0x1A230000)
+        self.assertEqual(prefix[-1][:3], (state + 0x1A250000, state + 0x1A000000, 8192))
+
+        def mix4(width):
+            return [(54, width, 256, 1), (18, 4, 256, 1), (53, 2048, 32, 1), (8, 32, 256, 1)]
+
+        ple = []
+        for i in range(4):
+            ple.extend([(2, 8192, 32, int(i == 0)), (2, 2048, 32, 0)])
+        for kid, count in ((7, 8), (10, 4), (7, 4)):
+            ple.extend((kid, 4, 256, int(i == 0)) for i in range(count))
+        ple += [(27, 72, 256, 1), (11, 32, 256, 1)] * 4
+        delta = [(50, 12288, 64, 1), (51, 64, 64, 0), (30, 32, 256, 1), (41, 256, 32, 1), (42, 128, 32, 1)]
+        attention = [(50, 8192, 64, 1), (50, 512, 64, 0), (50, 512, 64, 0)]
+        attention.extend((14, 18, 256, int(i == 0)) for i in range(4))
+        attention += [(52, 64, 32, 1), (24, 512, 32, 1)]
+        fused = (32, 16, 256, 1)
+        for gate, gkid in [(12, 40), (13, 46), (23, 47)]:
+            for down, dkid in [(13, 48), (14, 49)]:
+                experts = [
+                    (50, 512, 64, 1),
+                    (50, 512, 64, 0),
+                    (2, 256, 32, 0),
+                    (1, 1, 32, 0),
+                    (16, 4, 256, 1),
+                    (17, 8, 256, 0),
+                    (37, 1, 32, 1),
+                    (36, 2048, 32, 0),
+                    (gkid, 16384, 32, 1),
+                    (24, 512, 32, 1),
+                    (dkid, 2048, 32, 1),
+                ]
+                plan = [(23, 32, 256, 1)]
+                for layer in range(40):
+                    if layer == 1:
+                        plan += ple
+                    if layer < 2:
+                        plan.append((7, 16, 256, 1))
+                    plan += mix4(260)
+                    plan += attention if layer % 4 == 3 else delta
+                    plan += [(50, 2048, 64, 1), fused]
+                    plan += mix4(260) + experts
+                    plan.append(fused if layer else (9, 128, 256, 1))
+                plan += [(27, 32, 256, 1)] + mix4(256) + [(43, 1940, 64, 1), (45, 4, 256, 1)]
+                self.assertEqual(len(plan), 1162)
+                snapshots = replay(plan, "VERIFY_FOUR", f"GATE={gate}", f"DOWN={down}")
+                recurrent = 0
+                for i, (kid, *_) in enumerate(plan):
+                    if kid == 41:
+                        # Two fresh slots, same input and four output states.
+                        self.assertEqual(snapshots[i][:12], snapshots[i + 1][:12])
+                        base = state + recurrent * 2**21
+                        self.assertEqual(snapshots[i][4], base)
+                        self.assertEqual(snapshots[i][8:12], tuple(base + j * 2**26 for j in range(1, 5)))
+                        recurrent += 1
+                self.assertEqual(recurrent, 30)
+                self.assertEqual(snapshots[-7][:3], (state + 0x1A230000, state + 0x1A000000, 32768))
+
+        for name in ("t_up_exps", "stride_up_exp", "stride_gate_exp+4", "stride_down_exp+4"):
+            changes = ["VERIFY_FOUR", "GATE=12", "DOWN=13", f"BREAK_FIELD=Q4Layer.{name}"]
+            if name == "stride_gate_exp+4":
+                changes.append("BOTH_STRIDES")
+            program = self.link_probe(assemble(self.folder, asm, defines=changes))
+            self.assertEqual(
+                subprocess.run([program], capture_output=True, timeout=5, check=False).returncode, 42, name
+            )
+
+    def test_qwen4_inference_step(self):
+        self.qwen4_producers()
+        _, _, source = self.qwen4_firmware()
+        state = (ROOT / "baremetal/efi/state.inc").read_text()
+        m2 = (ROOT / "baremetal/drivers/amd_gfx12/amd_m2.inc").read_text()
+        definitions = [
+            line
+            for line in m2.splitlines()
+            if line.startswith(
+                (
+                    "%define M2_RING_",
+                    "%define REG_CP_HQD_PQ_WPTR_",
+                    "%define M2_VRAM_RING_OFF ",
+                    "%define M2_VRAM_WPTR_OFF ",
+                    "%define M2_DOORBELL_IDX ",
+                )
+            )
+        ]
+        prompt = source[source.index("q4_run_prompt:\n") :]
+        (self.folder / "q4_sequence.inc").write_text(
+            "\n".join(
+                [
+                    *definitions,
+                    "section .bss",
+                    state[state.index("amd_m2_wptr:") : state.index("\n\n", state.index("amd_m2_batch_err:"))],
+                    "section .text",
+                    m2[m2.index("amd_m2_next_fence:\n") : m2.index("amd_m2_wait_fence:\n")],
+                    "%macro say 1",
+                    "%endmacro",
+                    "q4_run_prompt:",
+                    prompt[prompt.index("    ; Prefill prompt tokens") : prompt.index(".dec_done:\n")],
+                    ".dec_done: jmp report",
+                    "",
+                ]
+            )
+        )
+        # Omit an entire producer after the previous producer has
+        # drained. An idle ring alone cannot establish step completion.
+        wrapper = self.folder / "q4_sequence.inc"
+        complete = wrapper.read_text()
+        for call, index, finished in (
+            ("q4_forward_token", 0, 0),
+            ("q4_mtp_step", 0, 1),
+            ("q4_mtp_step", 1, 5),
+            ("q4_mtp_step", 2, 5),
+            ("q4_mtp_step", 3, 5),
+            ("q4_forward_batch4", 0, 6),
+            ("q4_mtp_step", 4, 7),
+        ):
+            with self.subTest(call=call, index=index):
+                marker = f"    call {call}\n"
+                parts = complete.split(marker)
+                # A plausible return value prevents an unrelated token
+                # bound from rejecting the omitted call first.
+                parts[index] += "    mov eax,17\n" + parts.pop(index + 1)
+                wrapper.write_text(marker.join(parts))
+                faulty = self.link_probe(assemble(self.folder, Path("tests/verification/qwen4_sequence.asm")))
+                payload = struct.pack("<IIQ", 3, 0, 0)
+                raw = subprocess.check_output([faulty], input=payload, timeout=5)
+                code, selected, lost, printed = struct.unpack_from("<4I", raw)
+                drains = struct.unpack_from("<Q", raw, 32)[0]
+                self.assertEqual((code, selected, lost, drains), (0xE0FD, 0, 0, finished))
+                self.assertEqual(printed, int(index > 0 or call == "q4_forward_batch4"))
+        wrapper.write_text(complete)
+        program = self.link_probe(assemble(self.folder, Path("tests/verification/qwen4_sequence.asm")))
+        for fault in range(9, 17):
+            with self.subTest(fault=fault):
+                payload = struct.pack("<IIQ", 3, fault, 0)
+                raw = subprocess.check_output([program], input=payload, timeout=5)
+                self.assertEqual(struct.unpack_from("<4I", raw), (0xE0FD, 0, 0, 0))
+                self.assertEqual(struct.unpack_from("<Q", raw, 32)[0], int(fault <= 13))
+        base = 0x200002200000
+
+        cases = []
+
+        def step(k, start, lose=0):
+            raw = subprocess.check_output([program], input=struct.pack("<IIQ", k, lose, start), timeout=5)
+            status, slot, lost, emitted, *data = struct.unpack_from("<8I4Q8I", raw)
+            tokens = data[:4]
+            kicks, wptr, current, hidden = data[4:8]
+            counts = data[8:]
+            batches = [1157, 38, 1157, 45, 45, 45, 1162] + ([38] if k == 3 else [])
+            done = batches[: lose - 1] if lose else batches
+            self.assertEqual((status, lost), (0xE0FE, 1) if lose else (0, 0))
+            self.assertEqual((kicks, counts), (len(done), done + [0] * (8 - len(done))))
+            self.assertEqual(len(raw), 96 + 4 * (wptr - start))
+            self.assertEqual(slot, 0 if lose else k + 1)
+            self.assertEqual(current, base + (slot << 26))
+            if not lose:
+                self.assertEqual(hidden, base + 0x1A230000 + k * 32768)
+            n = (0 if lose <= 3 else 1) if lose else k + 1
+            self.assertEqual((emitted, tokens), (n, list(range(17, 17 + n)) + [0] * (4 - n)))
+            # Parse the observed stream and count dispatches between
+            # ordered end-of-pipe writes. A packet may not straddle wrap.
+            words = struct.unpack_from(f"<{wptr - start}I", raw, 96)
+            i = dispatched = 0
+            observed = []
+            acknowledgments = []
+            arena = 0x200002000000
+            kid = resource = arg = None
+            first_fetch = False
+            endpoints = {1157: (23, 21), 38: (7, 27), 45: (7, 45), 1162: (23, 45)}
+            while i < len(words):
+                header = words[i]
+                self.assertEqual(header >> 30, 3)
+                size = 1 if header == 0xFFFF1000 else 2 + ((header >> 16) & 0x3FFF)
+                self.assertLessEqual((start + i) % 65536 + size, 65536)
+                self.assertLessEqual(i + size, len(words))
+                if header == 0xC0065800 and words[i + 7] == 0x1C1C0:
+                    self.assertEqual(dispatched, 0)
+                    first_fetch = True
+                if header == 0xC0027602:
+                    offset, a, b = words[i + 1 : i + 4]
+                    if offset == 0x20C:
+                        kid, extra = divmod(((a + (b << 32)) << 8) - arena, 4096)
+                        self.assertEqual(extra, 0)
+                        self.assertIn(kid, range(55))
+                    if offset == 0x212:
+                        self.assertEqual(a, b)
+                        resource = a
+                    if offset == 0x240:
+                        self.assertIsNone(arg)
+                        arg = a + (b << 32)
+                if header == 0xC0031502:
+                    self.assertTrue(first_fetch)
+                    self.assertEqual(kid, resource)
+                    self.assertEqual(arg, arena + 0x40000 + 128 * dispatched)
+                    if not dispatched:
+                        self.assertEqual(kid, endpoints[done[len(observed)]][0])
+                    arg = None
+                    dispatched += 1
+                if header == 0xC0064900:
+                    self.assertIsNone(arg)
+                    self.assertIn(dispatched, endpoints)
+                    self.assertEqual(kid, endpoints[dispatched][1])
+                    first_fetch = False
+                    observed.append(dispatched)
+                    dispatched = 0
+                    serial = 0xFFFFFFFC + len(observed)
+                    acknowledgments.append(fields(observed[-1], words[i + 5] + (words[i + 6] << 32)))
+                    self.assertEqual(words[i + 3 : i + 8], (0x1044000, 0, serial & 0xFFFFFFFF, serial >> 32, 0))
+                i += size
+            self.assertEqual((observed, dispatched), (done, 0))
+            query = " | ".join([fields("drains", 0xFFFFFFFC, *batches), *acknowledgments])
+            cases.append((query, "refused" if status else "ok"))
+
+        for start in (0, 65535, 2**32 - 7):
+            for k in range(4):
+                with self.subTest(start=start, k=k):
+                    step(k, start)
+        for lose in range(1, 9):
+            with self.subTest(lose=lose):
+                step(3, 65535, lose)
+        self.assertEqual(len(cases), 20)
+        cases += [
+            ("drains 8 5 7 | 5 9 | 7 11", "ok"),
+            ("drains 8 5 7 | 5 8 | 7 11", "refused"),
+            ("drains 8 5 7 | 5 9 | 7 9", "refused"),
+            ("drains 8 5 7 | 5 9 | 7 8", "refused"),
+            ("drains 8 5 7 | 5 9 | 6 11", "refused"),
+            ("drains 8 5 | 5 9 | 7 11", "refused"),
+            ("drains 8 0 | 0 9", "refused"),
+            (fields("drains 8 5 | 5", 2**64), "refused"),
+        ]
+        compare(PLASM, cases)
+
+    def test_wave64_decode(self):
+        # Exercise each production loop, including its retry destination.
+        # A successful drain must still be followed by an acknowledgment
+        # or an observed stop before the host reuses a kernarg buffer.
+        cases = []
+        for gpu in ("gfx90a", "gfx942", "gfx950"):
+            root = ROOT / "arch" / gpu / "engines/qwen4"
+            loops = [("main.asm", ".dec_lp:", ".dec_build:")]
+            if gpu != "gfx90a":
+                loops.append(("c4_host.inc", "c4_loop:", ".build:"))
+            for name, label, end in loops:
+                text = (root / name).read_text()
+                self.assertEqual(text.count(label), 1)
+                body = text[text.index(label) :]
+                (self.folder / "poll.inc").write_text(body[: body.index(end)])
+                multi = name == "c4_host.inc"
+                if multi:
+                    release = text[text.index("c4_out_free:") :]
+                    (self.folder / "release.inc").write_text(release[: release.index("    call c4_print_seq")])
+                flags = ("C4", "MULTI", "FP8", "MULTI_PROMPT", "MTP_K=3") if multi else ()
+                obj = assemble(
+                    self.folder, Path("tests/verification/wave64_decode.asm"), includes=[root], defines=flags
+                )
+                program = self.link_probe(obj)
+                outcomes = [
+                    (1, 0, 0, 0),  # already acknowledged
+                    (1, 2, 0, 0),  # early progress
+                    (5, 3, 1, 0),  # sync fails even though the mirror changes
+                    (1, 3, 1, 0),  # progress during the drain
+                    (5, 3, 1, 0),  # successful drain without progress
+                    (2, 2, 0, 0),  # early stop
+                    (2, 3, 1, 0),  # stop during drain
+                ]
+                # Start the wait at step 2 with ack 0, except for immediate
+                # success. The probe shortens the first pause budget to 3.
+                samples = [
+                    [1],
+                    [0, 0, 1],
+                    [0, 0, 0, 1],
+                    [0, 0, 0, 1],
+                    [0, 0, 0, 0],
+                    [0, 0, "stop"],
+                    [0, 0, 0, "stop"],
+                ]
+                if multi:
+                    # Head of the separate output routine, count at limit and above it.
+                    outcomes.extend([(3, 0, 0, 0), (5, 0, 0, 0)])
+                else:
+                    samples.append([0, 0, 0, 0])
+                    outcomes.extend([(5, 3, 1, 1), (5, 0, 0, 0)])
+                for mode, expected in enumerate(outcomes):
+                    with self.subTest(gpu=gpu, path=name, mode=mode):
+                        raw = subprocess.check_output([program], input=struct.pack("<I", mode), timeout=5)
+                        actual = struct.unpack("<4I", raw)
+                        self.assertEqual(actual, expected)
+                        if mode < len(samples):
+                            query = fields("mirror-wait", 2, 3, int(mode != 2), *samples[mode])
+                            cases.append((query, fields(*actual[:2])))
+            layout = self.folder / "decode-layout.asm"
+            layout.write_text(
+                'bits 64\n%include "qwen4_consts.inc"\ndq KSLOT_STEP_RING, Q4_MAX_SEQ, KSLOT_KERNARG_BASE, KSLOT_ARENA_SIZE\n'
+            )
+            for capacity in [2048] if gpu == "gfx90a" else [2048, 4096, 8192]:
+                flags = [] if capacity == 2048 else [f"Q4_MAX_SEQ={capacity}", "MTP_K=3"]
+                data = assemble(self.folder, layout, includes=[root], defines=flags, flat=True).read_bytes()
+                ring, n, base, size = struct.unpack("<4Q", data)
+                self.assertEqual((ring, n, base % 4096, size - base), (0x48400, capacity, 0, 5632 * 128))
+                self.assertGreaterEqual(base, ring + 4 * n)
+                cases.append((fields("matrix", ring, base - ring, n, 4, 4), "ok"))
+        cases.extend(
+            [
+                ("mirror-wait 2 0 1 0 1", "5 0"),
+                ("mirror-wait 2 0 0 1", "1 0"),
+                ("mirror-wait 2 1 1 4294967295 1", "1 1"),
+                ("mirror-wait 2 1 0 4294967295 1", "5 1"),
+            ]
+        )
+        compare(PLASM, cases)
+
+    def test_wave64_frozen_clock(self):
+        for gpu in ("gfx90a", "gfx942", "gfx950"):
+            obj = assemble(
+                self.folder,
+                Path("tests/verification/wave64_deadline.asm"),
+                includes=[f"arch/{gpu}/runtime"],
+            )
+            program = self.link_probe(obj)
+            # One poll earlier, completion is observed before wrap and
+            # samples the clock again. At wrap, the queue must retire.
+            for mode, expected in [
+                (7, (1, 3, 65537, 0)),
+                (6, (0, 2, 65538, 1)),
+                # A room grant during the last poll is still usable.
+                # A later grant cannot rescue a stalled producer.
+                (9, (1, 3, 1025, 0)),
+                (8, (0, 2, 1025, 1)),
+            ]:
+                with self.subTest(gpu=gpu, mode=mode):
+                    data = struct.pack("<QqQQqQQ", mode, 0, 5, 123, 0, 5, 123)
+                    raw = subprocess.check_output([program], input=data, timeout=5)
+                    self.assertEqual(struct.unpack("<4Q", raw[-32:]), expected)
 
     def test_wave64_refusal(self):
         for gpu, limit in [("gfx950", 160 * 1024), ("gfx942", 65536), ("gfx90a", 65536)]:

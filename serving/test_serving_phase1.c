@@ -95,7 +95,7 @@ _Static_assert(offsetof(RadixTree, stat_evictions) == 0x70, "RadixTree.stat_evic
 /* Extern NASM functions (paged_kv.asm) */
 extern void     kv_pool_init(KvPool *pool, uint32_t num_pages, void *mem_arena);
 extern int32_t  kv_pool_alloc(KvPool *pool);
-extern uint32_t __attribute__((warn_unused_result)) kv_pool_retain(KvPool *pool, uint32_t page_id);
+extern uint32_t __attribute__((warn_unused_result)) kv_pool_try_retain(KvPool *pool, uint32_t page_id);
 extern int32_t  kv_pool_release(KvPool *pool, uint32_t page_id);
 extern uint32_t kv_pool_free_count(const KvPool *pool);
 extern uint32_t kv_hybrid_evict_swa_window(KvPool *swa_pool, uint32_t *swa_block_table, uint32_t seq_len);
@@ -108,7 +108,7 @@ extern uint32_t radix_match_prefix(RadixTree *tree, const uint32_t *tokens, uint
                                    uint32_t *out_last_node);
 extern int32_t  radix_insert(RadixTree *tree, const uint32_t *tokens, uint32_t n_tokens,
                              const uint32_t *full_pages, const uint32_t *swa_pages);
-extern uint32_t __attribute__((warn_unused_result)) radix_pin_path(RadixTree *tree, uint32_t node_id);
+extern uint32_t __attribute__((warn_unused_result)) radix_try_pin_path(RadixTree *tree, uint32_t node_id);
 extern void     radix_unpin_path(RadixTree *tree, uint32_t node_id);
 extern uint32_t radix_evict_lru(RadixTree *tree, uint32_t need_full_pages, uint32_t need_swa_pages);
 
@@ -219,9 +219,9 @@ static void test1_paged_kv_and_swa_eviction(void) {
 
     /* Saturation must preserve every existing reference and the free list. */
     for (uint32_t n = 1; n < UINT16_MAX; n++)
-        assert(kv_pool_retain(&full_pool, 0) == 1);
+        assert(kv_pool_try_retain(&full_pool, 0) == 1);
     assert(full_pool.ref_cnt[0] == UINT16_MAX);
-    assert(kv_pool_retain(&full_pool, 0) == 0);
+    assert(kv_pool_try_retain(&full_pool, 0) == 0);
     assert(full_pool.ref_cnt[0] == UINT16_MAX);
     assert(kv_pool_free_count(&full_pool) == 0);
     for (uint32_t n = 1; n < UINT16_MAX; n++)
@@ -230,15 +230,15 @@ static void test1_paged_kv_and_swa_eviction(void) {
     assert(kv_pool_free_count(&full_pool) == 0);
 
     /* Retain / release refcounting + double-free & OOB guards */
-    assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 1);
-    assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 1);
+    assert(kv_pool_try_retain(&full_pool, (uint32_t)pages[7]) == 1);
+    assert(kv_pool_try_retain(&full_pool, (uint32_t)pages[7]) == 1);
     assert(full_pool.ref_cnt[7] == 3);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 1);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0); /* double-free guard */
-    assert(kv_pool_retain(&full_pool, (uint32_t)pages[7]) == 0);
-    assert(kv_pool_retain(&full_pool, RADIX_NULL) == 0);
+    assert(kv_pool_try_retain(&full_pool, (uint32_t)pages[7]) == 0);
+    assert(kv_pool_try_retain(&full_pool, RADIX_NULL) == 0);
     assert(kv_pool_release(&full_pool, RADIX_NULL) == 0);         /* RADIX_NULL guard */
     assert(kv_pool_release(&full_pool, N_FULL + 10) == 0);        /* OOB guard */
     assert(kv_pool_free_count(&full_pool) == 1);
@@ -448,9 +448,9 @@ static void test3_cow_pin_protection(void) {
     verify_invariants(&tree);
 
     /* Pin branch 0 (twice, simulating 2 concurrent CoW readers!) and branch 2 (once) */
-    assert(radix_pin_path(&tree, (uint32_t)leaves[0]) == 1);
-    assert(radix_pin_path(&tree, (uint32_t)leaves[0]) == 1);
-    assert(radix_pin_path(&tree, (uint32_t)leaves[2]) == 1);
+    assert(radix_try_pin_path(&tree, (uint32_t)leaves[0]) == 1);
+    assert(radix_try_pin_path(&tree, (uint32_t)leaves[0]) == 1);
+    assert(radix_try_pin_path(&tree, (uint32_t)leaves[2]) == 1);
     verify_invariants(&tree);
 
     /* Extreme LRU eviction pressure: request all 32 pages! */
@@ -536,7 +536,7 @@ static void test4_agentic_workload_500(void) {
         uint32_t matched = radix_match_prefix(&tree, req_toks, n_pages * KV_PAGE_SIZE,
                                               req_fp, req_sp, &last_node);
         if (last_node != RADIX_NULL) {
-            assert(radix_pin_path(&tree, last_node) == 1);
+            assert(radix_try_pin_path(&tree, last_node) == 1);
         }
 
         uint32_t miss_pages = n_pages - matched;
@@ -647,7 +647,7 @@ static void test5_soak_100k(void) {
 
                 /* Pin matched prefix while allocating suffix so eviction never steals it */
                 if (last_node != RADIX_NULL) {
-                    assert(radix_pin_path(&tree, last_node) == 1);
+                    assert(radix_try_pin_path(&tree, last_node) == 1);
                 }
 
                 uint32_t miss = n_pages - matched;
@@ -670,8 +670,8 @@ static void test5_soak_100k(void) {
                     tree.node_free_top >= miss) {
                     /* Retain matched prefix pages for this request */
                     for (uint32_t p = 0; p < matched; p++) {
-                        if (kv_pool_retain(&full_pool, fp[p]) != 1) abort();
-                        if (sp[p] != RADIX_NULL && kv_pool_retain(&swa_pool, sp[p]) != 1) abort();
+                        if (kv_pool_try_retain(&full_pool, fp[p]) != 1) abort();
+                        if (sp[p] != RADIX_NULL && kv_pool_try_retain(&swa_pool, sp[p]) != 1) abort();
                     }
                     /* Allocate new suffix pages */
                     for (uint32_t p = matched; p < n_pages; p++) {
@@ -684,7 +684,7 @@ static void test5_soak_100k(void) {
                     int32_t leaf = radix_insert(&tree, toks, n_pages * KV_PAGE_SIZE, fp, sp);
                     assert(leaf >= 0);
                     /* Pin full new path, then unpin old prefix pin */
-                    assert(radix_pin_path(&tree, (uint32_t)leaf) == 1);
+                    assert(radix_try_pin_path(&tree, (uint32_t)leaf) == 1);
                     if (last_node != RADIX_NULL) {
                         radix_unpin_path(&tree, last_node);
                     }

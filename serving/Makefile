@@ -147,7 +147,7 @@ test: $(PHASE1) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(
 	./$(EVICT_TEST)
 	timeout -k 5s 60s ./$(PREEMPT_TEST)
 	./$(SWA_MATCH_TEST)
-	./$(STALL_TEST)
+	timeout -k 5s 60s ./$(STALL_TEST)
 	./$(BIG_TEST)
 	./$(RR_TEST)
 	./$(SWA_COMMIT_TEST)

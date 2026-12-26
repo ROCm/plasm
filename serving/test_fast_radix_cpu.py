@@ -187,7 +187,7 @@ _Static_assert(sizeof(Scheduler) == 128, "Scheduler size");
     extern int32_t  p##radix_init(RadixTree *, uint32_t, uint32_t, void *, KvPool *, KvPool *); \
     extern uint32_t p##radix_match_prefix(RadixTree *, const uint32_t *, uint32_t, uint32_t *, uint32_t *, uint32_t *); \
     extern int32_t  p##radix_insert(RadixTree *, const uint32_t *, uint32_t, const uint32_t *, const uint32_t *); \
-    extern uint32_t p##radix_pin_path(RadixTree *, uint32_t); \
+    extern uint32_t p##radix_try_pin_path(RadixTree *, uint32_t); \
     extern void     p##radix_unpin_path(RadixTree *, uint32_t); \
     extern uint32_t p##radix_evict_lru(RadixTree *, uint32_t, uint32_t); \
     extern int32_t  p##sched_init(Scheduler *, const Scheduler *); \
@@ -644,8 +644,8 @@ run_direct_radix_resume_equivalence(void)
     assert_tree_equivalent(&ref_run.t, &opt_run.t, 1);
 
     /* Pin B, evict A completely, unpin B, evict remainder */
-    assert(old_radix_pin_path(&ref_run.t, (uint32_t)b_ref) == 1);
-    assert(radix_pin_path(&opt_run.t, (uint32_t)b_opt) == 1);
+    assert(old_radix_try_pin_path(&ref_run.t, (uint32_t)b_ref) == 1);
+    assert(radix_try_pin_path(&opt_run.t, (uint32_t)b_opt) == 1);
     evict_both(100);
     assert_lookup_same(seq_a, 64u * 16u);
     assert_lookup_same(seq_b, 48u * 16u);

@@ -163,6 +163,7 @@ arch/gfx90a/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx90a/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx90a/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx90a/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
+arch/gfx90a/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx90a/bench/dispatch_bench.asm kfd_sync js kfd_batch_abort
 arch/gfx942/engines/dense/test_kernels.asm kfd_dispatch js .e11
 arch/gfx942/engines/dense/test_kernels.asm kfd_dispatch js .e12
@@ -178,9 +179,11 @@ arch/gfx942/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx942/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx942/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx942/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
+arch/gfx942/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx942/engines/qwen4/df_host.inc kfd_sync js .lost
 arch/gfx942/engines/qwen4/main.asm kfd_sync js .disp_err
 arch/gfx942/engines/qwen4/main.asm kfd_sync js .mtp_err
+arch/gfx942/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx942/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx942/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx942/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
@@ -205,9 +208,11 @@ arch/gfx950/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
+arch/gfx950/engines/qwen4/c4_host.inc kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/df_host.inc kfd_sync js .lost
 arch/gfx950/engines/qwen4/main.asm kfd_sync js .disp_err
 arch/gfx950/engines/qwen4/main.asm kfd_sync js .mtp_err
+arch/gfx950/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/main.asm kfd_sync js kfd_batch_abort

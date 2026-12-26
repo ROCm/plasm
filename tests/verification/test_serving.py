@@ -38,7 +38,7 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
         "kv_pool_init": [PTR, U32, PTR],
         "kv_pool_alloc": [PTR],
         "kv_pool_release": [PTR, U32],
-        "kv_pool_retain": [PTR, U32],
+        "kv_pool_try_retain": [PTR, U32],
         "sched_cancel_req": [PTR, U32],
         "radix_insert_resume": [PTR, PTR, U32, PTR, PTR, U64],
         "radix_swa_trim": [PTR, U32, U32],
@@ -54,9 +54,9 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
         "sched_submit_req": [PTR, U64, PTR, U32, U32, U32],
         "sched_build_batch": [PTR, PTR],
         "sched_step_complete": [PTR, U32, U32, U32],
-        "radix_pin_path": [PTR, U32],
+        "radix_try_pin_path": [PTR, U32],
         "radix_unpin_path": [PTR, U32],
-        "host_tier_pin": [PTR, U32],
+        "host_tier_try_pin": [PTR, U32],
         "host_tier_unpin": [PTR, PTR, U32],
         "host_tier_lookup_run": [PTR, U64, PTR, U32, PTR],
         "host_tier_init": [PTR, PTR, U32, PTR, PTR, U64],
@@ -66,13 +66,15 @@ def build(folder, offload, *, scheduler=Path("serving/scheduler.asm")):
         "kv_offload_renew_ids": [PTR],
         "kv_offload_plan_restore": [PTR, PTR],
         "kv_offload_plan_release": [PTR, PTR],
-        "kv_offload_restore_begin": [PTR] * 5,
-        "kv_offload_restore_state": [PTR, U32],
-        "kv_offload_restore_cancel": [PTR, U32],
-        "kv_offload_restore_finish": [PTR, U32],
+        "kv_offload_restore_begin64": [PTR] * 5,
+        "kv_offload_restore_state64": [PTR, U64],
+        "kv_offload_restore_cancel64": [PTR, U64],
+        "kv_offload_restore_finish64": [PTR, U64],
         "kv_offload_poll": [PTR],
     }.items():
         getattr(lib, name).argtypes = args
+    lib.kv_offload_restore_begin64.restype = ct.c_int64
+    lib.kv_offload_restore_cancel64.restype = None
     lib.radix_hash_block.restype = U64
     lib.sched_cancel_req.restype = None
     return lib
@@ -126,7 +128,10 @@ class Restore(unittest.TestCase):
             ADDR(slot),
         )
         (U32 * 3).from_buffer(engine, 0x78)[:] = (2, 1, 1)
+        epoch = U32.from_buffer(engine, 0x8C)
+        epoch.value = 0xDEADBEEF
         self.assertEqual(lib.kv_offload_init(engine), 0)
+        self.assertEqual(epoch.value, 0)
         nodes, pids, hashes = U32(), U32(), U64()
         sources, pinned = (U32 * 8)(), (U32 * 8)()
         # OffloadPlanReq for one complete 16-token page and the next token.
@@ -167,7 +172,7 @@ class Restore(unittest.TestCase):
         def observe(event, status):
             trace.append(event)
             state, pending, generation = slot[0], slot[1], slot[18]
-            self.assertEqual(lib.kv_offload_restore_state(engine, generation << 16), state)
+            self.assertEqual(lib.kv_offload_restore_state64(engine, generation << 16), state)
             seen.append(fields(status, generation, int(state != 0), pending, int(state == 3)))
             if status == "caller":
                 project("alloc", event, "release")
@@ -182,7 +187,7 @@ class Restore(unittest.TestCase):
             nonlocal limit
             self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
             limit = len(copies) + accepted
-            result = lib.kv_offload_restore_begin(engine, request, plan, ADDR(full), ADDR(window))
+            result = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
             if result < 0:
                 self.assertEqual(result, -1)
                 self.assertEqual([lib.kv_pool_free_count(p) for p in pools[:2]], [1, 1])
@@ -216,15 +221,15 @@ class Restore(unittest.TestCase):
         self.assertEqual(begin(0), -1)
         released()
         first = begin(1)
-        self.assertEqual(lib.kv_offload_restore_finish(engine, first), -2)
+        self.assertEqual(lib.kv_offload_restore_finish64(engine, first), -2)
         observe("finish 1", "denied")
         pressure()
         complete(first)
         released()
         second = begin(2)
-        lib.kv_offload_restore_cancel(engine, first)
+        lib.kv_offload_restore_cancel64(engine, first)
         observe("cancel 1", "denied")
-        lib.kv_offload_restore_cancel(engine, second)
+        lib.kv_offload_restore_cancel64(engine, second)
         observe("cancel 2", "marked")
         pressure()
         complete(second)
@@ -234,7 +239,7 @@ class Restore(unittest.TestCase):
         last = begin(2)
         complete(last)
         complete(last)
-        self.assertGreaterEqual(lib.kv_offload_restore_finish(engine, last), 0)
+        self.assertGreaterEqual(lib.kv_offload_restore_finish64(engine, last), 0)
         observe("finish 3", "publish")
         self.assertEqual(lib.radix_match_prefix(tree, tokens, 16, None, None, ADDR(nodes)), 1)
         self.assertEqual([word.value for word in device], [17, 93])
@@ -252,16 +257,16 @@ class Restore(unittest.TestCase):
         # Exercise actual slot reuse up to the model's session retirement point.
         for generation in range(4, 32768):
             self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
-            rid = lib.kv_offload_restore_begin(engine, request, plan, ADDR(full), ADDR(window))
+            rid = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
             self.assertEqual(rid, generation << 16)
-            self.assertEqual(lib.kv_offload_restore_state(engine, rid), 2)
-            lib.kv_offload_restore_cancel(engine, rid)
+            self.assertEqual(lib.kv_offload_restore_state64(engine, rid), 2)
+            lib.kv_offload_restore_cancel64(engine, rid)
         compare(PLASM, [("restore 32767 | start 0 0", "caller 32767 0 0 0")])
         self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
-        rid = lib.kv_offload_restore_begin(engine, request, plan, ADDR(full), ADDR(window))
+        rid = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
         self.assertEqual(rid, -1)
         self.assertEqual(slot[18], 32767)
-        self.assertEqual(lib.kv_offload_restore_state(engine, first), 0)
+        self.assertEqual(lib.kv_offload_restore_state64(engine, first), 0)
         lib.kv_offload_plan_release(request, plan)
         self.assertEqual(refs.value, 1)
         # Demote-only engines may have no restore table.
@@ -276,7 +281,7 @@ class Restore(unittest.TestCase):
         self.assertEqual(lib.kv_offload_init(engine), 0)
         slots[18] = 32767
         self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
-        rid = lib.kv_offload_restore_begin(engine, request, plan, ADDR(full), ADDR(window))
+        rid = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
         compare(
             PLASM,
             [
@@ -286,10 +291,10 @@ class Restore(unittest.TestCase):
                 ("restore-id 1 32768", "refused"),
             ],
         )
-        self.assertEqual(lib.kv_offload_restore_state(engine, first), 0)
+        self.assertEqual(lib.kv_offload_restore_state64(engine, first), 0)
         self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
         self.assertEqual(slots[18], 32767)
-        lib.kv_offload_restore_cancel(engine, rid)
+        lib.kv_offload_restore_cancel64(engine, rid)
         self.assertEqual(refs.value, 1)
         # The owner has discarded all IDs. Another pending copy still blocks renewal.
         pending = U32.from_buffer(engine, 0x88)
@@ -299,10 +304,46 @@ class Restore(unittest.TestCase):
         self.assertEqual(lib.kv_offload_renew_ids(engine), 1)
         self.assertEqual(slots[18::20], [0, 0])
         self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
-        renewed = lib.kv_offload_restore_begin(engine, request, plan, ADDR(full), ADDR(window))
-        self.assertEqual(renewed, 1 << 16)
-        lib.kv_offload_restore_cancel(engine, renewed)
+        renewed = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
+        self.assertEqual(renewed, (1 << 32) | (1 << 16))
+        compare(PLASM, [("restore-handle 1 0 1", str(renewed))])
+        self.assertEqual(lib.kv_offload_restore_state64(engine, first), 0)
+        self.assertEqual(lib.kv_offload_restore_finish64(engine, first), -2)
+        lib.kv_offload_restore_cancel64(engine, first)
+        self.assertEqual(lib.kv_offload_restore_state64(engine, renewed), 2)
+        lib.kv_offload_restore_cancel64(engine, renewed)
         self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
+
+        # Force the last allowed epoch, reuse the same slot and generation
+        # as a saved handle, and try to retire the entire table once more.
+        epoch.value = 2**31 - 2
+        slots[18] = 32767
+        self.assertEqual(lib.kv_offload_renew_ids(engine), 1)
+        self.assertEqual(epoch.value, 2**31 - 1)
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
+        last = lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window))
+        compare(
+            PLASM,
+            [
+                (fields("restore-handle", 2**31 - 1, 0, 1), str(last)),
+                (fields("restore-handle", 2**31 - 1, 65535, 32767), str((2**31 - 1) * 2**32 + 2**31 - 1)),
+                (fields("restore-handle", 2**31, 0, 1), "refused"),
+            ],
+        )
+        for stale in (first, renewed, last & 0xFFFFFFFF, last | 2**63):
+            self.assertEqual(lib.kv_offload_restore_state64(engine, stale), 0)
+            self.assertEqual(lib.kv_offload_restore_finish64(engine, stale), -2)
+            lib.kv_offload_restore_cancel64(engine, stale)
+            self.assertEqual(lib.kv_offload_restore_state64(engine, last), 2)
+        lib.kv_offload_restore_cancel64(engine, last)
+        slots[18] = slots[38] = 32767
+        before = bytes(engine), bytes(slots)
+        self.assertEqual(lib.kv_offload_renew_ids(engine), 0)
+        self.assertEqual((bytes(engine), bytes(slots)), before)
+        self.assertEqual(lib.kv_offload_plan_restore(request, plan), 1)
+        self.assertEqual(lib.kv_offload_restore_begin64(engine, request, plan, ADDR(full), ADDR(window)), -1)
+        lib.kv_offload_plan_release(request, plan)
+        self.assertEqual(refs.value, 1)
 
     def test_renew_table(self):
         # Encode each slot as generation * 2 + busy. The caller owns no
@@ -316,22 +357,29 @@ class Restore(unittest.TestCase):
                         if active is not None and not 0 <= active < capacity:
                             continue
                         for pending in (0, 1):
-                            table = (U32 * (20 * capacity))()
-                            table[18::20] = [first] + [32767] * (capacity - 1) if capacity else []
-                            if active is not None:
-                                table[active * 20] = 1
-                            engine = (U64 * 24)()
-                            engine[14] = ADDR(table) if capacity else 0
-                            U32.from_buffer(engine, 0x80).value = capacity
-                            U32.from_buffer(engine, 0x88).value = pending
-                            packed = [2 * table[i + 18] + table[i] for i in range(0, len(table), 20)]
-                            before = bytes(table)
-                            renewed = lib.kv_offload_renew_ids(engine)
-                            self.assertIn(renewed, (0, 1))
-                            if not renewed:
-                                self.assertEqual(bytes(table), before)
-                            answer = fields(*table[18::20]) if renewed else "refused"
-                            cases.append((fields("renew", 0, pending, *packed), answer))
+                            for previous in (0, 1, 2**31 - 2, 2**31 - 1):
+                                table = (U32 * (20 * capacity))()
+                                table[18::20] = [first] + [32767] * (capacity - 1) if capacity else []
+                                if active is not None:
+                                    table[active * 20] = 1
+                                engine = (U64 * 24)()
+                                engine[14] = ADDR(table) if capacity else 0
+                                U32.from_buffer(engine, 0x80).value = capacity
+                                U32.from_buffer(engine, 0x88).value = pending
+                                packed = [2 * table[i + 18] + table[i] for i in range(0, len(table), 20)]
+                                epoch = U32.from_buffer(engine, 0x8C)
+                                epoch.value = previous
+                                before = bytes(table)
+                                renewed = lib.kv_offload_renew_ids(engine)
+                                self.assertIn(renewed, (0, 1))
+                                if not renewed:
+                                    self.assertEqual(bytes(table), before)
+                                    self.assertEqual(epoch.value, previous)
+                                if previous == 0:
+                                    answer = fields(*table[18::20]) if renewed else "refused"
+                                    cases.append((fields("renew", 0, pending, *packed), answer))
+                                answer = fields(epoch.value, *table[18::20]) if renewed else "refused"
+                                cases.append((fields("renew-handles", previous, 0, pending, *packed), answer))
         compare(PLASM, cases)
         compare(
             PLASM,
@@ -352,9 +400,12 @@ class Restore(unittest.TestCase):
     def test_restore_clients(self):
         # Review the lifetime policy of a new direct client before accepting
         # it. Include declarations and address-taking as well as calls.
-        api = re.compile(rb"\bkv_offload_(?:restore_(?:begin|finish|cancel|state)|renew_ids)\b")
-        pages = re.compile(rb"\bkv_pool_(?:alloc|retain|release)\b")
-        pins = re.compile(rb"\b(?:host_tier_(?:lookup_run|pin|unpin)|radix_(?:pin|unpin)_path)\b")
+        api = re.compile(rb"\bkv_offload_(?:restore_(?:begin|finish|cancel|state)64|renew_ids)\b")
+        pages = re.compile(rb"\bkv_pool_(?:alloc|try_retain|release)\b")
+        pins = re.compile(rb"\b(?:host_tier_(?:lookup_run|try_pin|unpin)|radix_(?:try_pin|unpin)_path)\b")
+        retired = re.compile(
+            rb"\b(?:kv_pool_retain|host_tier_pin|radix_pin_path|kv_offload_restore_(?:begin|finish|cancel|state))\b"
+        )
         users, pool_users, pin_users = set(), set(), set()
         for folder in ("arch", "baremetal", "hotswap", "serving"):
             for path in (ROOT / folder).rglob("*"):
@@ -368,6 +419,7 @@ class Restore(unittest.TestCase):
                 else:
                     code = re.sub(rb"/\*.*?\*/|//[^\n]*", b"", code, flags=re.DOTALL)
                 name = path.relative_to(ROOT).as_posix()
+                self.assertNotRegex(code, retired, name)
                 if api.search(code):
                     users.add(name)
                 if pages.search(code):
@@ -457,7 +509,7 @@ class Restore(unittest.TestCase):
             self.assertEqual(len(rows), 128)
             cases = []
             for row in rows:
-                held, copies, renewed, *table = map(int, row.split())
+                held, copies, renewed, epoch, new_epoch, *table = map(int, row.split())
                 self.assertEqual(len(table), 128)
                 self.assertIn(renewed, (0, 1))
                 packed, after = table[:64], table[64:]
@@ -465,6 +517,9 @@ class Restore(unittest.TestCase):
                     self.assertEqual(after, [slot // 2 for slot in packed])
                 answer = fields(*after) if renewed else "refused"
                 cases.append((fields("renew", held, copies, *packed), answer))
+                self.assertEqual(new_epoch, epoch + renewed)
+                answer = fields(new_epoch, *after) if renewed else "refused"
+                cases.append((fields("renew-handles", epoch, held, copies, *packed), answer))
             compare(PLASM, cases)
             failed = subprocess.run([exe, "pending"], capture_output=True, timeout=5, check=False)
             self.assertEqual(failed.returncode, 5)
@@ -556,7 +611,7 @@ class Scheduler(unittest.TestCase):
                         for i in (1, 3, 5):
                             page = row[start + i]
                             if page != NULL:
-                                self.assertEqual(self.lib.kv_pool_retain(pool, page), 1)
+                                self.assertEqual(self.lib.kv_pool_try_retain(pool, page), 1)
                                 ops.append(fields("retain", page))
                         ops.extend(fields("release", p) for p in row[start : start + width] if p != NULL)
                         queries.append(" | ".join([fields("pages", cap), *ops, *(["alloc"] * width)]))
@@ -982,7 +1037,7 @@ append:
                     counts.append(pin)
                     query.append(fields(parent, live, value))
             before = tree.raw, arena.raw
-            ok = lib.radix_pin_path(tree, start)
+            ok = lib.radix_try_pin_path(tree, start)
             self.assertIn(ok, (0, 1))
             accepted += ok
             if not ok:
@@ -1027,7 +1082,7 @@ append:
         self.assertEqual(lib.radix_init(full, 3, 8, backing, None, None), 0)
         self.assertEqual(lib.radix_insert(full, tokens, 48, None, None), 2)
         chain = [U32.from_buffer(backing, i * 64 + 0x14) for i in (2, 1, 0)]
-        self.assertEqual(lib.radix_pin_path(full, 2), 1)
+        self.assertEqual(lib.radix_try_pin_path(full, 2), 1)
         self.assertEqual(tuple(pin.value for pin in chain), (1, 1, 1))
         lib.radix_unpin_path(full, 2)
         self.assertEqual(tuple(pin.value for pin in chain), (0, 0, 0))
@@ -1037,11 +1092,11 @@ append:
             self.assertEqual(lib.radix_insert(tree, tokens, 48, None, None), 2)
             pins = [U32.from_buffer(memory, i * 64 + 0x14) for i in (2, 1, 0)]
             if counts[0]:
-                self.assertEqual(lib.radix_pin_path(tree, 2), 1)
+                self.assertEqual(lib.radix_try_pin_path(tree, 2), 1)
                 for pin, value in zip(pins, counts, strict=True):
                     pin.value = value
             old = tree.raw, memory.raw
-            ok = lib.radix_pin_path(tree, 2)
+            ok = lib.radix_try_pin_path(tree, 2)
             cases.append((fields("pin-path", *counts), fields(ok, *(p.value for p in pins))))
             if ok:
                 lib.radix_unpin_path(tree, 2)
@@ -1054,7 +1109,7 @@ append:
                 pin.value = 1
             U32.from_buffer(memory, 8).value = parent
             old = tree.raw, memory.raw
-            self.assertEqual(lib.radix_pin_path(tree, node), 0)
+            self.assertEqual(lib.radix_try_pin_path(tree, node), 0)
             self.assertEqual((tree.raw, memory.raw), old)
 
         pool, arena, tier, meta, data = BUFFER(32), BUFFER(6), BUFFER(128), BUFFER(4 * 16 + 96), U64(42)
@@ -1062,14 +1117,14 @@ append:
         self.assertEqual(lib.host_tier_init(tier, meta, 4, pool, ADDR(data), 8), 0)
         seed = 0xCBF29CE484222325
         self.assertEqual(lib.host_tier_put_begin(tier, lib.radix_hash_block(seed, tokens), tokens), 0)
-        self.assertEqual(lib.host_tier_pin(tier, 0), 0)
+        self.assertEqual(lib.host_tier_try_pin(tier, 0), 0)
         lib.host_tier_put_end(tier, 0)
-        self.assertEqual(lib.host_tier_pin(tier, 1), 0)
+        self.assertEqual(lib.host_tier_try_pin(tier, 1), 0)
         pin = U32.from_buffer(meta, 4 * 16 + 16)
         lru = U32.from_buffer(tier, 0x48)
         for count in (0, 1, NULL - 1, NULL):
             if count:
-                self.assertEqual(lib.host_tier_pin(tier, 0), 1)
+                self.assertEqual(lib.host_tier_try_pin(tier, 0), 1)
                 pin.value = count
             for lookup in (False, True):
                 pid = U32(NULL if lookup else 0)
@@ -1077,7 +1132,7 @@ append:
                     ok = lib.host_tier_lookup_run(tier, seed, tokens, 1, ct.byref(pid))
                     self.assertEqual(pid.value, 0 if ok else NULL)
                 else:
-                    ok = lib.host_tier_pin(tier, 0)
+                    ok = lib.host_tier_try_pin(tier, 0)
                 cases.append((fields("pin-path", count), fields(ok, pin.value)))
                 self.assertEqual(lru.value, 0)
                 if ok:
@@ -1122,9 +1177,9 @@ append:
         root, leaf = [U32.from_buffer(memory, i * 64 + 20) for i in (0, 1)]
         for counter in (host_pin, root):
             if counter is host_pin:
-                self.assertEqual(lib.host_tier_pin(tiers[1], 0), 1)
+                self.assertEqual(lib.host_tier_try_pin(tiers[1], 0), 1)
             else:
-                self.assertEqual(lib.radix_pin_path(tree, 0), 1)
+                self.assertEqual(lib.radix_try_pin_path(tree, 0), 1)
             counter.value = NULL
             before = (root.value, leaf.value, host_pin.value)
             self.assertEqual(lib.kv_offload_plan_restore(request, plan), 0)
@@ -1180,7 +1235,7 @@ append:
             if tier < 2:
                 refs[tier][1] = 65535
             else:
-                self.assertEqual(self.lib.radix_pin_path(tree, 0), 1)
+                self.assertEqual(self.lib.radix_try_pin_path(tree, 0), 1)
                 U32.from_buffer(memory, 0x14).value = NULL
             entries = (U32 * 32)()
             full, swa = (U32 * 8)(), (U32 * 8)()

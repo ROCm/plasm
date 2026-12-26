@@ -2,24 +2,52 @@
 
 Zero-libc x86-64 NASM serving primitives and an optional C11 OpenAI HTTP/1.1 + SSE server library shared across all Plasm targets (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and future backends).
 
-## Migration for pin callers
+## Migration for retain and pin callers
 
-Rebuild external callers of [host_tier_pin](kv_host_tier.asm) and
-[radix_pin_path](radix_tree.asm) with a 32-bit unsigned return value.
-Existing binaries that ignore this result can release another reader's
-pin after their own acquisition failed. The symbol names have not changed.
+Update declarations and rebuild the entire serving library and its clients together.
+The three acquisition routines now return an unsigned 32-bit result. The previous
+linker names have been removed so an object compiled for the old void ABI cannot
+silently continue after refusal.
 
-* Check EAX after every call. A result of 1 grants one pin on the
-  requested host page or on each node of the requested path. Unpin
-  once after all users of that pin have finished.
-* A result of 0 grants nothing. Do not use or unpin the requested
-  page or path. Unwind earlier successful acquisitions before retrying
-  or falling back to a cold prefill.
+| Old entry point | Checked entry point |
+| --- | --- |
+| `kv_pool_retain` | [kv_pool_try_retain](paged_kv.asm) |
+| `host_tier_pin` | [host_tier_try_pin](kv_host_tier.asm) |
+| `radix_pin_path` | [radix_try_pin_path](radix_tree.asm) |
+
+* Check EAX after every call. A result of 1 grants a reference on the pool
+  page, a pin on the host page or one pin per node on the path. Release or
+  unpin exactly once after all users have finished.
+* A result of 0 grants nothing. Unwind only the acquisitions that succeeded.
+  Using or releasing a rejected reference can affect another reader.
 * Serialize acquisition and release with cache mutation. For a host
   lookup that returns a shorter run, only the returned prefix is pinned.
 
-The [verification guide](../docs/VERIFICATION.md) describes the lifetime
+An older library, a caller-defined alias or a client that ignores the new
+return value can bypass the link boundary. Remove stale objects and libraries
+from the link. The [verification guide](../docs/VERIFICATION.md) describes the lifetime
 assumptions and refusal tests.
+
+## Migration for restore handles
+
+Rebuild all restore callers. The public handle includes a renewal epoch
+in its high word. Storing only the low 32 bits loses the epoch.
+
+| Former entry point | Replacement |
+| --- | --- |
+| `kv_offload_restore_begin` | `kv_offload_restore_begin64` returns a signed 64-bit handle or a negative error |
+| `kv_offload_restore_state` | `kv_offload_restore_state64` takes an unsigned 64-bit handle |
+| `kv_offload_restore_finish` | `kv_offload_restore_finish64` takes an unsigned 64-bit handle |
+| `kv_offload_restore_cancel` | `kv_offload_restore_cancel64` takes an unsigned 64-bit handle |
+
+Treat the handle as opaque. Check for errors before saving or passing
+it. Retain the plan, argument storage and data through completion.
+Serialize the owner and discard all handles before requesting
+`kv_offload_renew_ids`. A successful renewal invalidates the old epoch.
+Exhaustion leaves slots retired, so use the existing fallback. Never
+carry handles to a different engine or across a new `kv_offload_init`.
+The epoch starts at zero in the 32-bit field at engine offset 0x8C.
+The internal copy queue stores a slot index and must drain before renewal.
 
 ## Components
 

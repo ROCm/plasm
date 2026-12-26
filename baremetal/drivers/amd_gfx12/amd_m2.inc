@@ -207,6 +207,30 @@ amd_gc1_r:
     jmp amd_rreg32_ip
 
 ; ----------------------------------------------------------------------------
+; amd_m2_next_fence(ecx = packet length) -> rax (nonzero sequence, or 0)
+; A full ring may need a fence of its own. Finish that reclamation
+; before numbering the engine fence. The serialized producer must
+; immediately submit the promised packet, with no intervening writes.
+amd_m2_next_fence:
+    cmp dword [amd_m2_batch_err],0
+    jne .refused
+    mov edx,M2_RING_RESERVE | 0x80000000
+    sub rsp,8
+    call amd_m2_ring_put
+    lea rsp,[rsp+8]
+    test eax,eax
+    jnz .refused
+    mov rax,[amd_m2_fence_seq]
+    inc rax
+    jz .exhausted
+    mov [amd_m2_fence_seq],rax
+    ret
+.exhausted:
+    mov dword [amd_m2_batch_err],1
+.refused:
+    xor eax,eax
+    ret
+
 ; amd_m2_ring_append(rsi = pm4_dwords_ptr, ecx = num_dwords) -> eax (0 appended, -1 ring full)
 ; Appends PM4 dwords to the ring with a TYPE-3 NOP wrap-pad guard, so that a packet
 ; never straddles the end of the ring. Does NOT kick the doorbell.
@@ -227,6 +251,8 @@ amd_m2_ring_append:
     jne amd_m2_ring_refused     ; the batch lost a packet: nothing more goes in
     mov edx,M2_RING_RESERVE
 ; amd_m2_ring_put(rsi, ecx, edx = dwords to keep free behind the packet) -> eax
+; Bit 31 requests a space check only. Reclaim if needed but do not
+; consume the space yet. Use the same padding and reserve in both calls.
 ; edx = 0 is for the reclaiming fence itself: it may use the reserve, and it does not reclaim.
 amd_m2_ring_put:
     push rbx
@@ -236,7 +262,9 @@ amd_m2_ring_put:
     push r15
     push rbp
     sub rsp,8
-    mov ebp,edx                 ; reserve
+    mov ebp,edx                 ; reserve and probe flag
+    test ecx,ecx
+    jz .full
 
     mov r12,[gpu_bar0]
     lea r13,[r12+M2_VRAM_RING_OFF]
@@ -263,12 +291,19 @@ amd_m2_ring_put:
     ; room, counted against the position the command processor is known to have passed
     mov rbx,r14
     sub rbx,[amd_m2_rfloor]
-    add rbx,rdx
-    mov r15d,ecx
-    add rbx,r15
-    add rbx,rbp
+    jc .full
     cmp rbx,M2_RING_DWORDS - 1
-    jbe .pad_chunk
+    ja .full
+    mov eax,ebp
+    and eax,0x7FFFFFFF
+    mov r15d,ecx
+    add rax,rdx
+    add rax,r15
+    add rbx,rax
+    add rax,r14                 ; written + padding + size + reserve
+    jc .full
+    cmp rbx,M2_RING_DWORDS - 1
+    jbe .room
     test ebp,ebp
     jz .full                    ; the reclaiming fence itself: never recurse
     cmp r14,[amd_m2_rfloor]
@@ -284,6 +319,9 @@ amd_m2_ring_put:
     mov eax,-1
     jmp .out
 
+.room:
+    test ebp,ebp
+    js .accepted
     ; Pad tail of ring with TYPE-3 NOPs (max 16384 dwords per NOP packet) so next packet starts at 0
 .pad_chunk:
     mov eax,r14d
@@ -332,6 +370,7 @@ amd_m2_ring_put:
     pop rcx
     pop rdi
     mov [amd_m2_wptr],r14
+.accepted:
     xor eax,eax
 .out:
     lea rsp,[rsp+8]
@@ -383,6 +422,7 @@ amd_m2_ring_reclaim:
     jnz .wait
     mov r12,[amd_m2_fence_seq]
     inc r12
+    jz .dead
     mov [amd_m2_fence_seq],r12
     mov dword [rsp+0*4],0xC0004600
     mov dword [rsp+1*4],0x80000407          ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE
@@ -415,21 +455,21 @@ amd_m2_ring_reclaim:
     mov ecx,M2_RING_SPIN
 .spin:
     cmp [rbx],r12
-    jae .arrived
+    je .arrived
     pause
     dec ecx
     jnz .spin
     mov dword [rsp+40],M2_RING_WAIT_MS
 .sleep:
     cmp [rbx],r12
-    jae .arrived
+    je .arrived
     mov edi,1
     call amd_delay_ms
     dec dword [rsp+40]
     jnz .sleep
 .look:
     cmp [rbx],r12
-    jae .arrived
+    je .arrived
 .dead:
     mov dword [amd_m2_ring_dead],1
     mov eax,-1
@@ -474,7 +514,7 @@ amd_m2_batch_reset:
     jz .floor
     mov rdx,[gpu_bar0]
     cmp [rdx+M2_VRAM_FENCE_OFF],rax
-    jb .unread
+    jne .unread
     mov rax,[amd_m2_force_wptr]         ; as in amd_m2_ring_reclaim: everything below that fence was read
     cmp rax,[amd_m2_rfloor]
     jbe .kept
@@ -558,7 +598,7 @@ amd_m2_wait_fence:
 .poll:
     mov rax,[r12]
     cmp rax,rdi
-    jae .ok
+    je .ok
     test ebx,ebx
     jz .to
     push rdi
@@ -703,9 +743,11 @@ amd_m2_fence_kick_wait:
     push r12
     sub rsp,8
     mov ebx,edi                 ; timeout_ms
-    mov r12,[amd_m2_fence_seq]
-    inc r12
-    mov [amd_m2_fence_seq],r12
+    mov ecx,8
+    call amd_m2_next_fence
+    test rax,rax
+    jz .not_queued
+    mov r12,rax
 
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4], 0xC0064900
@@ -914,7 +956,7 @@ amd_m2_enable_mec:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_m2_activate_hqd() - Direct MMIO MEC pipe 0 queue 0 HQD (64 KiB ring)
+; amd_m2_activate_hqd() - Direct MMIO MEC pipe 0 queue 0 HQD (256 KiB ring)
 ; ----------------------------------------------------------------------------
 amd_m2_activate_hqd:
     push rbx
@@ -924,7 +966,7 @@ amd_m2_activate_hqd:
     mov r12,[gpu_bar0]
     mov r13,[amd_fb_start]
 
-    ; Zero 64 KiB RING + 6 x 4 KiB control pages (88 KiB total)
+    ; Zero 256 KiB ring and six 4 KiB control pages
     lea rdi,[r12+M2_VRAM_RING_OFF]
     xor eax,eax
     mov ecx,(M2_RING_SIZE + 6 * 4096) / 8
@@ -1117,6 +1159,80 @@ amd_m2_activate_hqd:
     ret
 
 ; ----------------------------------------------------------------------------
+; The Qwen4 code shares the first 2 MiB with host exchange and
+; arguments. Split that leaf. Keep the other 2 MiB leaves RW, NX.
+%ifdef HAVE_QWEN4
+%define M2_Q4_PTB (M2_VRAM_PTB_POOL_OFF + 26*4096)
+%define M2_Q4_START 0x02000000
+%ifdef QWEN4_EXL3_INT8_B16
+%define M2_Q4_END 0x70000
+%elifdef QWEN4_EXL3_INT8
+%define M2_Q4_END 0x7A000
+%elifdef QWEN4_DFLASH2
+%define M2_Q4_END 0x8F000
+%elifdef QWEN4_ENGINE
+%define M2_Q4_END 0x2C000
+%define M2_Q4_EXTRA 0x140000
+%define M2_Q4_LIMIT 0x14F000
+%else
+%error "Missing Qwen4 arena layout"
+%endif
+
+; Check the slot used by each kernel upload. The blob size includes
+; the 256-byte descriptor. NASM resolves the forward size in the final
+; pass, so a failed size assertion makes the division undefined.
+%assign M2_Q4_ASSIGNED 0
+%macro M2_Q4_SLOT 3
+%if Q4_VRAM_ARENA_OFF != M2_Q4_START || M2_Q4_END > Q4_SLOT_HOST_EMB
+%error "Qwen4 code and host exchange overlap"
+%endif
+%if ((%1) | (%2)) & 4095 || (%1) < 0 || (%2) <= 0
+%error "Invalid Qwen4 kernel slot"
+%endif
+%ifdef M2_Q4_EXTRA
+%if M2_Q4_EXTRA < (Q4_SLOT_KERNARG + 8192*128) || M2_Q4_LIMIT > 0x200000
+%error "Qwen4 upper code range overlaps data"
+%endif
+%if (%1)+(%2) > M2_Q4_END && ((%1) < M2_Q4_EXTRA || (%1)+(%2) > M2_Q4_LIMIT)
+%error "Qwen4 code outside RX pages"
+%endif
+%elif (%1)+(%2) > M2_Q4_END
+%error "Qwen4 code outside RX pages"
+%endif
+%assign %%page (%1) >> 12
+%rep (%2) >> 12
+%ifdef M2_Q4_USED_%[%%page]
+%error "Overlapping Qwen4 kernel slots"
+%endif
+%define M2_Q4_USED_%[%%page] 1
+%assign M2_Q4_ASSIGNED M2_Q4_ASSIGNED + 4096
+%assign %%page %%page + 1
+%endrep
+%%fits equ 1 / (((%3) > 256) && ((%3) - 256 <= (%2)))
+%endmacro
+
+; Use the same offset and length for the layout check and the copy.
+%macro M2_Q4_UPLOAD 4
+    M2_Q4_SLOT %2,%3,%4_SZ
+    mov edi,%1
+    mov esi,%2
+    lea rdx,[%4]
+    mov ecx,%4_SZ
+    call q4_load_one_kernel
+%endmacro
+
+; Disjoint slots in the RX ranges must fill those ranges exactly.
+%macro M2_Q4_COVERED 0
+%ifdef M2_Q4_EXTRA
+%if M2_Q4_ASSIGNED != M2_Q4_END + M2_Q4_LIMIT - M2_Q4_EXTRA
+%error "Unassigned Qwen4 code pages"
+%endif
+%elif M2_Q4_ASSIGNED != M2_Q4_END
+%error "Unassigned Qwen4 code pages"
+%endif
+%endmacro
+%endif
+
 ; Both initial setup and permission changes hold the semaphore until the
 ; acknowledge arrives or the final delayed poll fails. Return zero on timeout.
 amd_m2_wait_tlb:
@@ -1216,11 +1332,12 @@ amd_m2_setup_compute_gpuvm:
 
 %ifdef HAVE_QWEN4
     ; Map 26 GiB of contiguous flat VRAM (0x0200_0000 .. 0x6_7FFF_FFFF) via
-    ; 26 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB huge-page leaves
-    ; (AMDGPU_PDE_PTE_GFX12 | FRAG(9) | MTYPE_NC(0) | VALID|EXEC|READ|WRITE).
+    ; 26 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB leaves
+    ; except for the first mixed code and data region.
     ;   - PDB0[0][0]       -> M2_VRAM_PTB_OFF (4 KiB leaves for k_smoke)
-    ;   - PDB0[0][16..511] -> 496 x 2 MiB huge pages (0x0200_0000 .. 0x3FFF_FFFF)
-    ;   - PDB0[1..25][0..511] -> 25 * 512 x 2 MiB huge pages (0x4000_0000 .. 0x6_7FFF_FFFF)
+    ;   - PDB0[0][16]      -> 4 KiB PTB for the kernel and exchange arena
+    ;   - PDB0[0][17..511] -> 495 x 2 MiB pages (0x0220_0000 .. 0x3FFF_FFFF)
+    ;   - PDB0[1..25][0..511] -> 25 * 512 x 2 MiB pages (0x4000_0000 .. 0x6_7FFF_FFFF)
     push rdx
     push rsi
     push rdi
@@ -1231,7 +1348,8 @@ amd_m2_setup_compute_gpuvm:
     mov ecx,(26 * 4096) / 8
     rep stosq
 
-    ; r8 = 2 MiB huge-page leaf flags (rbx | FRAG(9))
+    ; rbx = RW data, r8 = RW 2 MiB leaf with FRAG(9)
+    and rbx,~AMD_PTE_EXECUTABLE
     mov r8,rbx
     or r8,(9 << AMD_PTE_FRAG_SHIFT)
 
@@ -1253,7 +1371,33 @@ amd_m2_setup_compute_gpuvm:
     ; PDB0[0][0] -> 4 KiB PTB for k_smoke
     mov rax,(M2_VRAM_PTB_OFF | AMD_PTE_VALID)
     mov [rdi],rax
-    mov ecx,16                          ; start huge pages at 32 MiB (0x0200_0000)
+    mov qword [rdi+16*8],M2_Q4_PTB | AMD_PTE_VALID
+    xor ecx,ecx
+.q4_page:
+    mov eax,ecx
+    shl eax,12
+    cmp eax,M2_Q4_END
+    jb .q4_code
+%ifdef M2_Q4_EXTRA
+    cmp eax,M2_Q4_EXTRA
+    jb .q4_data
+    cmp eax,M2_Q4_LIMIT
+    jb .q4_code
+%endif
+.q4_data:
+    or rax,rbx
+    jmp .q4_store
+.q4_code:
+    or rax,rbx
+    and rax,~AMD_PTE_WRITEABLE
+    or rax,AMD_PTE_EXECUTABLE
+.q4_store:
+    or rax,M2_Q4_START
+    mov [r12 + M2_Q4_PTB + rcx*8],rax
+    inc ecx
+    cmp ecx,512
+    jb .q4_page
+    mov ecx,17
 .q4_ent_lp:
     cmp ecx,512
     jae .q4_gib_next
@@ -1261,7 +1405,7 @@ amd_m2_setup_compute_gpuvm:
     shl rax,9
     add rax,rcx
     shl rax,21                          ; 0-based VRAM PA (2 MiB aligned)
-    or rax,r8                           ; | VALID|EXEC|READ|WRITE|FRAG(9)|IS_PTE
+    or rax,r8                           ; | VALID|READ|WRITE|FRAG(9)|IS_PTE
     mov [rdi + rcx*8],rax
     inc ecx
     jmp .q4_ent_lp

@@ -599,18 +599,24 @@ q4_state_va:        resq 1
 q4_weights_va:      resq 1
 q4_cur_ka_va:       resq 1
 q4_ka_idx:          resq 1
+q4_plan_rows:       resq 1
+q4_plan_layers:     resq 1
+q4_plan_count:      resd 1
+q4_step_open:       resd 1
+q4_step_left:       resq 1
+q4_step_fence:      resq 1
 q4_cur_slot:        resd 1
 q4_queued_disps:    resd 1
 q4_last_kid:        resd 1
 q4_last_block_x:    resd 1
-q4_conv_cur:        resd 1
-q4_gdn_cur:         resd 1
-q4_ple_cur:         resd 1
-q4_ple_nc:          resd 1
-q4_ple_nk:          resd 1
-q4_ple_nq:          resd 1
-q4_ple_voc:         resd 1
-q4_ple_off:         resq 1
+q4_conv_cur:        resq 1
+q4_gdn_cur:         resq 1
+q4_ple_cur:         resq 1
+q4_ple_nc:          resq 1
+q4_ple_nk:          resq 1
+q4_ple_nq:          resq 1
+q4_ple_voc:         resq 16
+q4_ple_off:         resq 16
 q4_ple_table_host:  resq 1
 q4_tok_embd_host:   resq 1
 q4_h_mtp_ptr:       resq 1
@@ -625,18 +631,19 @@ q4_mtp_eh_proj:     resq 1
 q4_mtp_hc_norm:     resq 1
 q4_mtp_hc_up:       resq 1
 q4_mtp_hc_down:     resq 1
-q4_mtp_steps:       resd 1
+q4_mtp_steps:       resq 1
 q4_tok_im_start:    resd 1
 q4_tok_im_end:      resd 1
 q4_tok_think:       resd 1
 q4_tok_think_end:   resd 1
-q4_rev_bytes:       resb 256
+q4_rev_bytes:       resb 512
 q4_ple_mult:        resq 4
 q4_ple_conv:        resq 64
 q4_ple_key:         resq 64
 q4_ple_val:         resq 64
 q4_b4_bases:        resq 16
 q4_b4_slots:        resd 16
+q4_b4_votes:        resd 4
 q4_batch_toks:      resd 16
 q4_byte_ids:        resd 256
 q4_piece_ids:       resd 4096
@@ -651,9 +658,9 @@ q4_tensors:         resb 1024 * Q4GGTensor_size
 q4_layers:          resb 48 * Q4Layer_size
 q4_meta_tbl:        resb 128 * 64
 alignb 4096
-q4_vtable:          resq 262144 * 2
-q4_vstrings:        resb 4 * 1024 * 1024
-q4_mtable:          resq 262144 * 2
+q4_vtable:          resd 524288
+q4_vstrings:        resq 262144
+q4_mtable:          resq 524288 * 2
 %elifdef HOTSWAP_TEST
 ; Live kernel hot-swap test state (drivers/amd_gfx12/amd_hotswap.inc)
     HSBM_BSS

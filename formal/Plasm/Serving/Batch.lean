@@ -25,6 +25,44 @@ theorem exact_commit {old pending accepted : Nat} {out : Commit}
   simp [ceilDiv]
   omega
 
+/-- One required token followed by the contiguous agreeing prefix of
+    three drafts. The fifth slot holds the incumbent until completion. -/
+def checkpoint (capacity pos current : Nat) (a b c : Bool) : Option (Nat × Nat) :=
+  let count := if !a then 1 else if !b then 2 else if !c then 3 else 4
+  if 0 < pos ∧ pos + 4 ≤ capacity ∧ capacity < 2^32 ∧ current < 5 then
+    some (pos + count, (current + count) % 5)
+  else none
+
+theorem checkpoint_exact (capacity pos current : Nat) (a b c : Bool)
+    (next slot : Nat) (ok : checkpoint capacity pos current a b c = some (next, slot)) :
+    0 < pos ∧ pos < next ∧ next ≤ pos + 4 ∧ next ≤ capacity ∧ next < 2^32 ∧
+    (pos + 1 < next ↔ a = true) ∧
+    (pos + 2 < next ↔ a = true ∧ b = true) ∧
+    (pos + 3 < next ↔ a = true ∧ b = true ∧ c = true) ∧
+    slot = (current + (next - pos)) % 5 ∧ slot < 5 ∧ slot ≠ current := by
+  cases a <;> cases b <;> cases c <;> simp [checkpoint] at ok ⊢ <;> omega
+
+theorem checkpoint_admits (capacity pos current : Nat) (a b c : Bool) :
+    (checkpoint capacity pos current a b c).isSome = true ↔
+    0 < pos ∧ pos + 4 ≤ capacity ∧ capacity < 2^32 ∧ current < 5 := by
+  simp only [checkpoint]
+  split <;> simp_all
+
+/-- After the previous verified token, stop counts drafts before the
+    first terminator. A continuing step needs an acknowledged checkpoint. -/
+def draftOutput (accepted budget stop : Nat) (ready : Bool) : Nat × Bool :=
+  if budget ≤ accepted ∨ stop < accepted then (min budget stop, false)
+  else if ready then (accepted, true) else (0, false)
+
+theorem draft_output_exact (accepted budget stop : Nat) (ready : Bool) :
+    let out := draftOutput accepted budget stop ready
+    out.1 ≤ accepted ∧ out.1 ≤ budget ∧ out.1 ≤ stop ∧
+    (out.2 = true ↔ accepted < budget ∧ accepted ≤ stop ∧ ready = true) ∧
+    (out.2 = true → out.1 = accepted) ∧
+    (budget ≤ accepted ∨ stop < accepted → out.1 = min budget stop) ∧
+    (accepted < budget → accepted ≤ stop → ready = false → out.1 = 0) := by
+  cases ready <;> simp only [draftOutput] <;> split <;> simp <;> omega
+
 /-- Page identifiers in 'resident' are logical indices within this request.
     The caller establishes that each resident mapping is still pinned. -/
 def hit (query cached resident : List Nat) (window : Nat) : Bool :=

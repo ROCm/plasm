@@ -370,8 +370,10 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
   is placed by `kfd_ring_take`, which refuses a group unless
   `(wptr - floor) + padding + group + reserve <= ring - 1`: one dword always stays between the
   producer and unread packets, and room for a fence always remains. When a group does not fit, the
-  producer puts that fence behind everything queued and waits for it (15 s at most); the whole ring
-  is free afterwards. If the GPU does not answer, nothing is written and `kfd_enqueue` returns -1.
+  producer places a fence behind the queued work. A successful wait frees that prefix.
+  The wait samples a 15-second monotonic interval, including on completion. Clock failure,
+  expiry or poll exhaustion fails the wait. Descheduling can delay the return.
+  On failure `kfd_enqueue` refuses the dispatch and returns -1. The fence can still arrive.
   When a fence that timed out in `kfd_sync` arrives late, with dispatches queued behind it, the
   producer takes the room in front of it and no more, and leaves the batch state alone: dispatches
   queued behind that fence are not proved finished, so the next one keeps the barrier its caller
@@ -448,11 +450,13 @@ and [device qualification](QUALIFICATION.md).
   bounds the number of retries. A device deadline needs independent measurement.
 - **Ring space** (`amd_m2_ring_append` in `amd_m2.inc`, shared with the other bare-metal engines):
   the same rule as on Linux, `(wptr - floor) + padding + dwords + reserve <= ring - 1`. The floor
-  moves up when the fence cell proves it. Every engine numbers its fences from one counter and adds
-  one before it appends the packet; the writer notes the ring position at which it first sees a
-  number, so once the fence cell reaches that number everything below the position was read. If
-  that is not enough, the writer queues a fence of its own behind everything, kicks, and waits for
-  it (15 s at most). If the GPU does not answer, the append returns -1 and writes nothing.
+  moves up when the fence cell proves it. The serialized producer first checks that the engine
+  fence fits. The check can reclaim space by issuing a fence, kicking the ring and waiting for
+  that exact value. Only then does the producer number its engine fence and immediately append
+  the promised packet. Both checks charge the same padding and reserve. This keeps sequence
+  numbers in issue order even when the ring is full. Neither counter can wrap. The writer records
+  the position before the packet as a conservative read floor once the fence arrives. A failed
+  reclaim may have published its own fence. The requested packet stays out of the ring.
 - **Lost packets.** On this queue the fence that ends a batch is appended like every other packet,
   so the refusal is latched in the writer (`amd_m2_batch_err`): every later append fails at once,
   the fence included, also when the GPU has caught up. `amd_m2_submit` and `amd_m2_fence_kick_wait`
