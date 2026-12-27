@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_moe_unpermute_accum.asm
 ; Atomic-Free Gather-Accumulate of Tile Down-Proj Outputs -> ar_partial[M, 4096]
@@ -11,7 +14,7 @@
 ; acc += local_w[m * 8 + k] * tile_dn_out[sf, c*256 + tid*4 .. +3]
 ; out_f32[m, c*256 + tid*4 .. +3] = acc
 ;
-; 100% race-free, zero atomics, zero LDS, zero barriers, coalesced B128 loads & stores!
+; 100% race-free, zero atomics, zero LDS, zero barriers, coalesced B128 loads & stores
 ;
 ; Kernarg (40B):
 ; +0x00: u64 out_f32 (f32[M, 4096])

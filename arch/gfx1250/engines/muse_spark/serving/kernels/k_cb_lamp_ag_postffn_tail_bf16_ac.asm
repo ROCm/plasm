@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; [T tail a+c] post-FFN tail, a+c build. Generated from k_cb_lamp_ag_postffn_tail_bf16.asm by tailvar/gen*.py (Agent T) and built with -DGATE_TAB -DFAST_POLL:
 ;   a = per-layer gate tables (g60/g61 f32[8192], built once per layer by k_cb_lamp_gate_tables_bf16, pointers in kernarg pad) replace the per-element exp/rcp/rsq gate math
 ;   Host uses it only where the stock tail is selected (M > LTPF_MAX_M); HW_PACK (variant b) is not built.
@@ -274,7 +277,7 @@ times (256 - 64) db 0
     %assign _d _d - 1
     %endrep
 
-    ; Multiply by (1 + post_ffn_w) and compute sum_sq_post into v4 (2x batched B128 loads!)
+    ; Multiply by (1 + post_ffn_w) and compute sum_sq_post into v4 (2x batched B128 loads)
     R4_V_MOV_B32_E32     4, R_IMM(0)
     %assign _b 0
     %rep 2

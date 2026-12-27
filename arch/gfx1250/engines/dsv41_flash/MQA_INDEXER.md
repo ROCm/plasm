@@ -1,24 +1,46 @@
 # Flash indexer: MQA indexer scorer and indexer top-k
 
-`k_dsv41_mqa_indexer` and `k_dsv41_indexer_topk` replace the two GPU kernels of the DSv4.1-Flash sparse-attention indexer:
+`k_dsv41_mqa_indexer` and `k_dsv41_indexer_topk` are proposed replacements
+for the two GPU kernels of the DSv4.1-Flash sparse-attention indexer.
+
 - `k_dsv41_mqa_indexer` replaces `k_dsv41_index_h32`, the MQA scorer: score[key] = Σ over 32 heads of w_h · ReLU(q_h · k), with FP4 q and keys.
 - `k_dsv41_indexer_topk` replaces `k_dsv41_select`, the top-512 selection over those scores.
 
-Both produce bit-identical output to the kernels they replace. They read the same records: `Dsv41ScoreRecord` and `Dsv41SelectTask`.
+They read the same records, `Dsv41ScoreRecord` and `Dsv41SelectTask`.
+The [earlier benchmark](#measurements) reported matching scorer words
+and byte-identical top-k output against its CPU reference on the measured
+inputs. It reported about 330 µs per indexer step, down from 470 µs.
+The build checks below cannot establish those results for a new binary.
 
 The server does not load them yet. Integration needs an env flag and the changes listed under Open items below.
 
-Together they take the per-step indexer kernel time from ~470 µs to ~330 µs on the 128k bench model.
+The [verification scope](../../../../docs/VERIFICATION.md#scope-and-follow-up-prs)
+defers production live promotion and recovery beyond golden selections
+(D1), managed Qwen4 inference (D2), Gates 2–4 and protected evaluation
+and signing (D3), and checkpoint capture, restoration, service resumption
+and physical gfx1201 and gfx1250 bare-metal GPU qualification (D4) to
+follow-up PRs.
 
 ## Build and check
 
-Run from this directory. You need LLVM (`LLVM_BIN`, default `/opt/rocm/llvm/bin`) and NASM; no GPU is needed.
+Run from this directory with NASM and LLVM. `LLVM_BIN` defaults to
+`/opt/rocm/llvm/bin` and supplies the top-k compiler, assembler and
+decoder, plus the linker for both kernels. `MQA_LLVM_BIN` defaults
+to the same directory. With ROCm 7.2 set `MQA_LLVM_BIN` to an LLVM
+23.1.8 or 24 bin directory to assemble the scorer's `instprefsize`
+expression and decode scaled WMMA. See the [host build](host/README.md#build-and-test)
+for the H32 setting and the CPU suite.
 
 ```sh
 make -f MqaIndexer.mk mqa-indexer indexer-topk   # build/k_dsv41_mqa_indexer.bin, build/k_dsv41_indexer_topk.bin
 ```
 
-`host/Makefile` `deps` (`make blobs`) runs both targets. The top-k target first runs `check_select_barriers.py`, which requires 9 barriers, each with drained LDS on every path. `k_dsv41_select` has 8; the cooperative emit adds one.
+`make -C host blobs` builds both targets. The top-k target runs
+`check_select_barriers.py`, which checks nine barriers for outstanding
+DS operations along the branches it follows in the disassembly.
+`k_dsv41_select` has eight. The cooperative emit adds one.
+The table lists the benchmark configuration. Compiler versions can
+change the register allocation.
 
 | Kernel | Grid | Workgroup | LDS | VGPRs | Kernarg |
 |---|---|---:|---:|---:|---|

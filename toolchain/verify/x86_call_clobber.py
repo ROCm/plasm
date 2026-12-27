@@ -113,6 +113,10 @@ def effects(mnemonic, rep, ops):
         if VECTOR_TO_GPR.match(mnemonic) and dst:
             return reads | rest, dst
         return reads | dst | rest, set()
+    if mnemonic == "cmpxchg" and len(ops) == 2 and ops[0].startswith("[rip") and ops[1] == "ecx":
+        # Epoch reservation reads EAX and ECX. Failure loads the observed
+        # dword into EAX. Success writes memory and preserves EAX.
+        return reads | {"rax", "rcx"}, {"rax"}
     if mnemonic in ("div", "idiv"):
         return reads | dst | {"rax", "rdx"}, {"rax", "rdx"}
     if mnemonic == "mul" or (mnemonic == "imul" and len(ops) == 1):

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Comprehensive 20-iter back-to-back verification & 40-layer cold-HBM (338.2 MiB) benchmark
 for k_hc_fused_bf16_b8_v4.asm vs k_hc_fused_bf16_b8_v3.asm on MI355X (gfx950).
 
@@ -234,7 +237,7 @@ def build(out_dir: Path):
             meta[m["name"]][role] = offs
     (out_dir / "acc_meta.json").write_text(json.dumps(meta))
 
-    # Build 40-layer cold-HBM (338.2 MiB > 256 MiB MALL) benchmarks (220 launches, skip 20 -> 200 timed reps!)
+    # Build 40-layer cold-HBM (338.2 MiB > 256 MiB MALL) benchmarks (220 launches, skip 20 -> 200 timed reps)
     wd_sz = 260 * 8192 * 2
     wu_sz = 8192 * 256 * 2
     n_slots = 40

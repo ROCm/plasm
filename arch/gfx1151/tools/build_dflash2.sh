@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1151/tools/build_dflash2.sh - build Plasm's DFlash2 engine (arch/gfx1201/engines/qwen4-dflash2) for gfx1151:
 # its unchanged sources + the gfx1151 host runtime (arch/gfx1151/runtime) + the 88 kernels it uses (Makefile_e2e + cpu_drafter)
 # translated by arch/gfx1151/translate (list: translate/lists/dflash2_e2e.txt). Builds both binaries:
@@ -59,6 +62,6 @@ gcc "${CF[@]}" "$SRC/cpu_drafter/bench_dflash2_cpu.c" libdflash2_cpu.a -o bench_
 cd "$B/qwen4-dflash2"
 gcc -no-pie -pthread -z noexecstack -o $O/qwen4_dflash2_kfd_cpu $O/dflash2_main_crt.o $O/gguf_qwen4.o \
     $O/tokenizer_qwen4.o $O/kfd.o ../cpu_drafter/df_crt_entry.o ../cpu_drafter/libdflash2_cpu.a -lm
-if readelf -lW $O/qwen4_dflash2_kfd | grep -q INTERP; then echo "not static" >&2; exit 1; fi
+python3 -I "$PORT/toolchain/verify/host_elf.py" --static "$O/qwen4_dflash2_kfd"
 sha256sum $O/qwen4_dflash2_kfd $O/qwen4_dflash2_kfd_cpu
 echo BUILD OK "$B/qwen4-dflash2/$O"

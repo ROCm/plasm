@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/q4_kernels/k_delta128_b8_sparse.asm - RDNA4 (gfx1201) 256-WG
 ; Sparse-Checkpoint B=8 GDN + 1..3-Token Replay Kernel
@@ -7,8 +10,8 @@
 ;   - Normal B=8 verify (n_tok = 8):
 ;       * Reads q, k, v from read-only qkv_in_base (+0x40)
 ;       * Writes pre-norm out to qkv_out_base (+0x08, +16384) for k_gdn_norm_gate_q8
-;       * Writes ONLY S_out_3 (+0x58, at t==3) and S_out_last (+0x78, at t==7)
-;       * Cuts VRAM state writes 4x (480 MiB -> 120 MiB, -0.54 ms/step!)
+;       * Writes only S_out_3 (+0x58, at t==3) and S_out_last (+0x78, at t==7)
+;       * Writes 2 of the 8 states (120 MiB)
 ;   - Sparse rollback replay (n_tok in {1, 2, 3}):
 ;       * Reads q, k, v from saved qkv_in_base (+0x40) & ba_base (+0x18)
 ;       * Skips qkv_out_base write; writes final state at t == n_tok-1 to S_out_last (+0x78)
@@ -294,7 +297,7 @@ times (256 - 64) db 0
 %endrep
 .skip_store:
 
-    ; Write pre-norm out to qkv_out_base (s[6:7] + s51) ONLY in B=8 verify mode (n_tok == 8)
+    ; Write pre-norm out to qkv_out_base (s[6:7] + s51) only in B=8 verify mode (n_tok == 8)
     R4_S_CMP_EQ_U32      46, R_IMM(8)
     R4_S_CBRANCH_SCC0    .skip_vout
     REDUCE_8K_4V         24

@@ -35,6 +35,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tools"))
+from license_headers import fix_text
+
 KD_SIZE = 64
 CODE_OFF = 256
 
@@ -172,7 +175,8 @@ def main():
         words = [struct.unpack_from("<I", code, o)[0] for o in range(off, nxt, 4)]
         lines.append("    dd " + ", ".join(f"0x{w:08x}" for w in words) + f"    ; {off:05x}: {txt}")
         off = nxt
-    open(a.out_asm, "w").write("\n".join(lines) + "\n")  # noqa: SIM115
+    text = "\n".join(lines) + "\n"
+    open(a.out_asm, "w").write(fix_text(a.out_asm, text) or text)  # noqa: SIM115
 
     blob = bytes(kd) + bytes(CODE_OFF - KD_SIZE) + code
     if a.blob:

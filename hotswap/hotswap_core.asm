@@ -210,6 +210,7 @@ hs_crc_update:
 HS_FN hs_image_crc
     push r12
     push r13
+    sub rsp,8
     mov r12,rdi
     mov r13,rsi
     mov eax,0xFFFFFFFF
@@ -221,6 +222,7 @@ HS_FN hs_image_crc
     lea rsi,[r13-KB_CODE_OFF]
     call hs_crc_update          ; the code
     not eax
+    add rsp,8
     pop r13
     pop r12
     ret
@@ -473,7 +475,9 @@ hs_crc_line:
 .update:
     mov esi,ecx
     mov eax,[rbp+HS_SHA_CRC]
+    sub rsp,8
     call hs_crc_update
+    add rsp,8
     mov [rbp+HS_SHA_CRC],eax
     ret
 
@@ -886,13 +890,16 @@ hs_validate:
     jnz .out
     jmp .rsrc2_cmp
 .rsrc2_fold:
-    mov r10d,[r12+KB_LDS_BYTES]
-    movzx ecx,byte [r13+KBT_LDS_UNIT_LOG2]
-    mov eax,1
-    shl rax,cl
-    dec rax
-    add r10,rax
-    shr r10,cl                  ; LDS units, rounded up
+    movzx ecx,byte [r13+KBT_LDS_UNIT_256]
+    test ecx,ecx
+    jz .out
+    shl ecx,8
+    mov eax,[r12+KB_LDS_BYTES]
+    lea rax,[rax+rcx-1]
+    xor edx,edx
+    div rcx                     ; LDS units, rounded up
+    mov r10,rax
+    mov edx,[r12+KD_RSRC2]
     mov rax,HS_E_LDS
     cmp r10,r11
     ja .out                     ; more than RSRC2.LDS_SIZE holds
@@ -1018,6 +1025,14 @@ hs_validate:
     mov rax,HS_E_LDS
     mov ecx,[r12+KB_LDS_BYTES]
     mov edx,[r13+KBT_LDS_MAX]
+    ; The bundle format records a nominal unit. Until allocation is
+    ; qualified, match the Linux gfx1250 PM4 writer for both LDS bounds.
+    cmp word [r13+KBT_ID],KB_TGT_GFX1250
+    jne .lds_limit
+    cmp dword [rbx+HSX_QUEUE],KB_Q_PM4
+    jne .lds_limit
+    xor edx,edx
+.lds_limit:
     cmp ecx,edx
     ja .out
     mov r10d,[r12+KB_LDS_DYN_MAX]
@@ -1274,7 +1289,9 @@ HS_FN hs_init
     mov ecx,HSX_BYTES / 8
     xor eax,eax
     rep stosq
+    sub rsp,8
     call hs_cpu_features
+    add rsp,8
     mov [rbx+HSX_CPU],eax
     test eax,HS_CPU_SSE42               ; the image checksum and the read-back use crc32 and movntdqa
     mov rax,HS_E_CPU
@@ -1610,6 +1627,10 @@ HS_FN hs_stage
     test rax,rax
     jnz .reject
 
+    ; No installation may receive a serial from an earlier use of its cell.
+    cmp qword [rbx+HSX_STAT_STAGES],-1
+    mov rax,HS_E_STATE
+    je .out
     ; the sizes hs_validate checked; every later step uses these copies
     mov [rsp+8],rdx
     mov [rsp+16],rcx
@@ -1747,6 +1768,13 @@ HS_FN hs_commit
     cmp qword [r15+HSR_GOLDEN_VA],0
     je .out
 
+%ifdef HS_GOLDEN_ONLY
+    ; Defense in depth for managed images. Keep the rollback entry point
+    ; but refuse even a direct commit of a correctly staged image.
+    mov rax,HS_E_STATE
+    cmp r13,[r15+HSR_GOLDEN_VA]
+    jne .out
+%endif
     ; already published: nothing to do (only this thread writes tables and HSX_ACTIVE)
     mov rax,[rbx+HSX_ACTIVE]
     mov ecx,r12d
@@ -1754,6 +1782,9 @@ HS_FN hs_commit
     cmp [rax+HST_ENTRIES+rcx+HSE_BUNDLE_VA],r13
     je .ok
 
+    cmp qword [rbx+HSX_EPOCH_SEQ],-1
+    mov rax,HS_E_STATE
+    je .out
     ; resolve the image to its prepared launch record
     cmp r13,[r15+HSR_GOLDEN_VA]
     jne .staged
@@ -1958,7 +1989,11 @@ HS_FN hs_rollback_all
     sfence
     xchg [rbx+HSX_ACTIVE],rax   ; the rollback
     mov r12,rax                 ; the table that was published
+    ; Emergency rollback always selects golden, even at sequence exhaustion.
+    cmp qword [rbx+HSX_EPOCH_SEQ],-1
+    je .saturated
     inc qword [rbx+HSX_EPOCH_SEQ]
+.saturated:
     HS_TSC rcx
     sub rcx,rbp
     mov [rbx+HSX_LAST_SWAP_TSC],rcx

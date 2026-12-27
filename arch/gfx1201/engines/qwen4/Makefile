@@ -228,18 +228,22 @@ verify: cb-vram-check $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(BUILD)/qwen4_kfd
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py $(OBJDUMP_FLAG) --skip-desc 256 --data-tail $$tab $$b) || exit 1; \
 		echo "$$out" | tail -n 1; \
 	done
-	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_kfd | grep GNU_STACK
-	! readelf -lW $(BUILD)/qwen4_kfd_cb | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_kfd_cb | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd_cb
 
 # Host code of the three engines of this build (PF=1, or PF=0 with its dense attention): no register
 # is read after a call clobbered it. Rules: toolchain/verify/x86_call_clobber.py.
+PREFILL_OBJS := $(PF_OBJS) $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
 HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_cb.o $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o \
-             $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS) \
-             $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
-.PHONY: verify-host
-verify-host: $(HOST_OBJS)
+             $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PREFILL_OBJS)
+.PHONY: verify-host verify-frames
+verify-frames: $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o $(BUILD)/kfd.o $(PREFILL_OBJS)
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/main_cb.o
+ifeq ($(PF),1)
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py --qwen4-prefill $(PREFILL_OBJS)
+endif
+
+verify-host: $(HOST_OBJS) verify-frames
 	python3 $(ROOT)/toolchain/verify/x86_call_clobber.py $(HOST_OBJS)
 verify: verify-host
 
@@ -254,7 +258,7 @@ endif
 verify-pf-c: $(VERIFY_PF_C)
 
 $(VERIFY_PF_C): verify-pf-c-%:
-	$(MAKE) BUILD=$(BUILD)/pf_c$* PF_C=$* all cb serve
+	$(MAKE) BUILD=$(BUILD)/pf_c$* PF_C=$* all cb serve verify-frames
 
 run: $(BUILD)/qwen4_kfd
 	./$(BUILD)/qwen4_kfd
