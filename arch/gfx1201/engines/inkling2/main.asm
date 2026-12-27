@@ -86,11 +86,11 @@ default rel
 %define DRAFT_DF2_TOPK_PV   (DRAFT_HIST_BYTES + 0x4DE0000) ; F32[16, 1024]
 %define DRAFT_DF2_TOPK_PI   (DRAFT_HIST_BYTES + 0x4DF0000) ; U32[16, 1024]
 %define DRAFT_DF2_ROWMETA   (DRAFT_HIST_BYTES + 0x4E00000) ; {u32 pos, u32 slot}[1024]
-%define DRAFT_HOT_CHUNKS    (DRAFT_HIST_BYTES + 0x4E10000) ; U32[16, 16]
+%define DRAFT_HOT_CHUNKS    (DRAFT_HIST_BYTES + 0x4E10000) ; U32[16, 32]
 %define DRAFT_TOTAL_BYTES   (DRAFT_HIST_BYTES + 0x4E20000)
 
 %define IK_N_DRAFT          (IK_SPEC_BLOCK - 1) ; 7
-%define IK_SCREEN_H         16
+%define IK_SCREEN_H         32
 %define SLOT_FREE           0
 %define SLOT_PREFILL        1
 %define SLOT_DECODE         2
@@ -2093,7 +2093,7 @@ inkling2_forward:
     ENQ_REG KSLOT_HEAD_PICK_TOPH, eax, 64, 8704, 1
 
     ; Stage 3a: parallel k_head_verify_q8_ik -> ACT_LM_PID / ACT_LM_PVAL
-    ; sm=3 (P=4H=64) for B=1, sm=2 (P=2H=32) for B=2..3, sm=1 (P=H=16) for B>=4
+    ; sm=3 (P=4H=128) for B=1, sm=2 (P=2H=64) for B=2..3, sm=1 (P=H=32) for B>=4
     mov ecx,1
     mov ebx,IK_SCREEN_H
     cmp r12d,1

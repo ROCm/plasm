@@ -6,13 +6,14 @@
 ; 24 Q heads, 8 KV heads (kv_h = q_h / 3), D = 128, F16 KV cache (2048 B/pos).
 ; Score = dot(Q, K) * (1/sqrt(128)) + (dist < 1024 ? dot(R, rel_bias[dist]) : 0).
 ;
-; Three specialized paths sharing block_x = 96 (3 Wave32s, 6144 B LDS, 96 VGPRs):
-;   Path 1 (n_tok == 1):  32 lanes = 4 dims/lane, 4-pos ping-pong, VOPD.
-;   Path 2 (n_tok 2..4):  4 sub-waves x 8 lanes (16 dims/lane), b128 KV, v_fma_mix.
-;   Path 3 (n_tok 5..8):  4 sub-waves x 8 lanes x 2 token-halves (A: 0..3, B: 4..7),
-;     cooperative 96-thread 6-pos ping-pong LDS (1.0x global KV reads, 4-way
-;     zero-bank-conflict LDS broadcast), interleaved dot2/DPP/exp/v_fma_mix,
-;     zero-branch fast loops for interior Full (no-rb) and interior SWA (always-rb).
+; Unified cooperative-LDS path sharing block_x = 96 (3 Wave32s, 6144 B LDS, 96 VGPRs):
+;   n_tok in 1..8: 4 sub-waves x 8 lanes (16 dims/lane) x up to 2 token-halves
+;     (A: 0..3, B: 4..7), cooperative 96-thread 6-pos ping-pong LDS (1.0x global
+;     KV reads, 4-way zero-bank-conflict LDS broadcast), interleaved dot2/DPP/exp/
+;     v_fma_mix, zero-branch fast loops for interior Full (no-rb) and interior SWA
+;     (always-rb). Keeping n_tok == 1 on the same 8-lane 1-pos reduction order as
+;     n_tok == 2..8 guarantees bit-exact batch invariance between plain decode and
+;     DSpark/DFlash-2 speculative verification.
 ;
 ; Kernarg (88B):
 ;   +0x00 u64 O_part        (F32[B, 24, n_chunks, 128])
@@ -66,18 +67,8 @@ times (256 - 64) db 0
     dd (0x10000000 | ((R_VSRC(%1) & 0x1FF) << 18) | ((R_VSRC(%3) & 0x1FF) << 9) | (R_VSRC(%2) & 0x1FF))
 %endmacro
 
-%macro R4_V_DUAL_FMAC_F32 6
-    dd (0xC8000000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
-    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
-%endmacro
-
 %macro R4_V_DUAL_MUL_F32 6
     dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
-    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
-%endmacro
-
-%macro R4_V_DUAL_ADD_F32 6
-    dd (0xC9080000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
     dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
 %endmacro
 
@@ -116,41 +107,6 @@ times (256 - 64) db 0
 %%done:
 %endmacro
 
-%macro WAVE32_SUM4 8
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x00B1
-    R4_V_ADD_F32_DPP     %2, %2, %2, 0x00B1
-    R4_V_ADD_F32_DPP     %3, %3, %3, 0x00B1
-    R4_V_ADD_F32_DPP     %4, %4, %4, 0x00B1
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x004E
-    R4_V_ADD_F32_DPP     %2, %2, %2, 0x004E
-    R4_V_ADD_F32_DPP     %3, %3, %3, 0x004E
-    R4_V_ADD_F32_DPP     %4, %4, %4, 0x004E
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0164
-    R4_V_ADD_F32_DPP     %2, %2, %2, 0x0164
-    R4_V_ADD_F32_DPP     %3, %3, %3, 0x0164
-    R4_V_ADD_F32_DPP     %4, %4, %4, 0x0164
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0168
-    R4_V_ADD_F32_DPP     %2, %2, %2, 0x0168
-    R4_V_ADD_F32_DPP     %3, %3, %3, 0x0168
-    R4_V_ADD_F32_DPP     %4, %4, %4, 0x0168
-    R4_DS_BPERMUTE_B32   %5, 1, %1
-    R4_DS_BPERMUTE_B32   %6, 1, %2
-    R4_DS_BPERMUTE_B32   %7, 1, %3
-    R4_DS_BPERMUTE_B32   %8, 1, %4
-    R4_S_WAIT_DSCNT      0
-    R4_V_DUAL_ADD_F32    %1, R_VSRC(%1), %5, %2, R_VSRC(%2), %6
-    R4_V_DUAL_ADD_F32    %3, R_VSRC(%3), %7, %4, R_VSRC(%4), %8
-%endmacro
-
-%macro UNPACK_F16X4 6
-    R4_V_LSHRREV_B32_E32 %2, R_IMM(16), %5
-    R4_V_CVT_F32_F16_E32 %1, R_VSRC(%5)
-    R4_V_CVT_F32_F16_E32 %2, R_VSRC(%2)
-    R4_V_LSHRREV_B32_E32 %4, R_IMM(16), %6
-    R4_V_CVT_F32_F16_E32 %3, R_VSRC(%6)
-    R4_V_CVT_F32_F16_E32 %4, R_VSRC(%4)
-%endmacro
-
 %macro PACK_F16_PAIR 6
     R4_V_CVT_F16_F32_E32 %5, R_VSRC(%2)
     R4_V_CVT_F16_F32_E32 %6, R_VSRC(%3)
@@ -160,184 +116,7 @@ times (256 - 64) db 0
 %endmacro
 
 ; ============================================================================
-; Path 1 Macros (1 token/wave, 32 lanes = 4 dims/lane)
-; ============================================================================
-%macro LOAD4_KV 4
-    R4_S_ADD_CO_U32      40, %1, R_IMM(3)
-    R4_S_CMP_GE_U32      37, 40
-    R4_S_CBRANCH_SCC0    %%slow
-    R4_S_AND_B32         40, %1, 16
-    R4_S_CMP_EQ_U32      47, R_IMM(0)
-    R4_S_CBRANCH_SCC1    %%fast
-    R4_S_MOV_B32_LIT     41, 2044
-    R4_S_CMP_GE_U32      41, 40
-    R4_S_CBRANCH_SCC0    %%slow
-%%fast:
-    R4_S_LSHL_B32        40, 40, R_IMM(11)
-    R4_V_ADD_NC_U32_E32  %4, 40, 0
-    R4_GLOBAL_LOAD_B64   (%2 + 0), %4, 12, 0
-    R4_GLOBAL_LOAD_B64   (%3 + 0), %4, 14, 0
-    R4_GLOBAL_LOAD_B64   (%2 + 2), %4, 12, 2048
-    R4_GLOBAL_LOAD_B64   (%3 + 2), %4, 14, 2048
-    R4_V_ADD_NC_U32_E32  %4, 39, %4
-    R4_GLOBAL_LOAD_B64   (%2 + 4), %4, 12, 0
-    R4_GLOBAL_LOAD_B64   (%3 + 4), %4, 14, 0
-    R4_GLOBAL_LOAD_B64   (%2 + 6), %4, 12, 2048
-    R4_GLOBAL_LOAD_B64   (%3 + 6), %4, 14, 2048
-    R4_S_BRANCH          %%done
-%%slow:
-%assign _p 0
-%rep 4
-    R4_S_ADD_CO_U32      40, %1, R_IMM(_p)
-    R4_S_CMP_GE_U32      37, 40
-    R4_S_CBRANCH_SCC0    %%done
-    R4_S_AND_B32         40, 40, 16
-    R4_S_LSHL_B32        40, 40, R_IMM(11)
-    R4_V_ADD_NC_U32_E32  %4, 40, 0
-    R4_GLOBAL_LOAD_B64   (%2 + _p * 2), %4, 12, 0
-    R4_GLOBAL_LOAD_B64   (%3 + _p * 2), %4, 14, 0
-%assign _p (_p + 1)
-%endrep
-%%done:
-%endmacro
-
-%macro STEP4_1TOK 4
-    R4_S_SUB_CO_U32      40, 33, 36
-    R4_S_MOV_B32_LIT     41, 1027
-    R4_S_CMP_LT_U32      40, 41
-    R4_S_CBRANCH_SCC0    %%dot_norb_or_slow
-    R4_S_CMP_LT_U32      40, 43
-    R4_S_CBRANCH_SCC0    %%dot_norb_or_slow
-    R4_S_ADD_CO_U32      41, 36, R_IMM(3)
-    R4_S_CMP_GE_U32      37, 41
-    R4_S_CBRANCH_SCC0    %%dot_norb_or_slow
-
-    R4_S_MOV_B32         S_EXEC_LO, 46
-    R4_S_LSHL_B32        41, 40, R_IMM(6)
-    R4_V_ADD_NC_U32_E32  4, 41, 3
-    R4_GLOBAL_LOAD_B32   52, 4, 10, 0
-    R4_GLOBAL_LOAD_B32   53, 4, 10, -64
-    R4_GLOBAL_LOAD_B32   54, 4, 10, -128
-    R4_GLOBAL_LOAD_B32   55, 4, 10, -192
-    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-    R4_S_WAIT_LOADCNT    4
-%assign _p 0
-%rep 4
-    R4_V_DOT2_F32_F16    (56 + _p), R_VSRC(10), R_VSRC(%1 + _p * 2),     R_IMM(0)
-    R4_V_DOT2_F32_F16    (56 + _p), R_VSRC(11), R_VSRC(%1 + _p * 2 + 1), R_VSRC(56 + _p)
-%assign _p (_p + 1)
-%endrep
-    R4_S_WAIT_LOADCNT    0
-    R4_S_MOV_B32         S_EXEC_LO, 46
-    R4_V_FMAC_F32_E32    56, R_VSRC(14), 52
-    R4_V_FMAC_F32_E32    57, R_VSRC(14), 53
-    R4_V_FMAC_F32_E32    58, R_VSRC(14), 54
-    R4_V_FMAC_F32_E32    59, R_VSRC(14), 55
-    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-    R4_S_BRANCH          %%after_rb
-
-%%dot_norb_or_slow:
-    R4_S_WAIT_LOADCNT    0
-%assign _p 0
-%rep 4
-    R4_V_DOT2_F32_F16    (56 + _p), R_VSRC(10), R_VSRC(%1 + _p * 2),     R_IMM(0)
-    R4_V_DOT2_F32_F16    (56 + _p), R_VSRC(11), R_VSRC(%1 + _p * 2 + 1), R_VSRC(56 + _p)
-%assign _p (_p + 1)
-%endrep
-    R4_S_CMP_LT_U32      40, 41
-    R4_S_CBRANCH_SCC0    %%after_rb
-    R4_S_MOV_B32         S_EXEC_LO, 46
-    R4_S_MOV_B32         44, R_IMM(0)
-%assign _p 0
-%rep 4
-    R4_S_ADD_CO_U32      40, 36, R_IMM(_p)
-    R4_S_CMP_GE_U32      37, 40
-    R4_S_CBRANCH_SCC0    %%rb1_ld_%+_p
-    R4_S_SUB_CO_U32      41, 33, 40
-    R4_S_CMP_LT_U32      41, 43
-    R4_S_CBRANCH_SCC0    %%rb1_ld_%+_p
-    R4_S_OR_B32          44, 44, R_IMM(1 << _p)
-    R4_S_LSHL_B32        41, 41, R_IMM(6)
-    R4_V_ADD_NC_U32_E32  4, 41, 3
-    R4_GLOBAL_LOAD_B32   (52 + _p), 4, 10, 0
-%%rb1_ld_%+_p:
-%assign _p (_p + 1)
-%endrep
-    R4_S_CMP_EQ_U32      44, R_IMM(0)
-    R4_S_CBRANCH_SCC1    %%rb1_rest
-    R4_S_WAIT_LOADCNT    0
-%assign _p 0
-%rep 4
-    R4_COLL_S_BITCMP1_B32 44, R_IMM(_p)
-    R4_S_CBRANCH_SCC0    %%rb1_acc_%+_p
-    R4_V_FMAC_F32_E32    (56 + _p), R_VSRC(14), (52 + _p)
-%%rb1_acc_%+_p:
-%assign _p (_p + 1)
-%endrep
-%%rb1_rest:
-    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-
-%%after_rb:
-    R4_S_ADD_CO_U32      45, 36, R_IMM(4)
-    R4_S_CMP_GE_U32      37, 45
-    R4_S_CBRANCH_SCC0    %%no_pref
-    LOAD4_KV             45, %3, %4, 4
-%%no_pref:
-
-    WAVE32_SUM4          56, 57, 58, 59, 60, 61, 62, 63
-
-%assign _p 1
-%rep 3
-    R4_S_ADD_CO_U32      40, 36, R_IMM(_p)
-    R4_S_CMP_GE_U32      37, 40
-    R4_S_CBRANCH_SCC1    %%sc_ok_%+_p
-    R4_V_MOV_B32_E32     (56 + _p), R_VSRC(2)
-%%sc_ok_%+_p:
-%assign _p (_p + 1)
-%endrep
-
-    R4_V_MAX_NUM_F32_E32 64, R_VSRC(56), 57
-    R4_V_MAX_NUM_F32_E32 65, R_VSRC(58), 59
-    R4_V_MAX_NUM_F32_E32 64, R_VSRC(64), 65
-    R4_V_MAX_NUM_F32_E32 64, R_VSRC(18), 64
-
-    R4_V_SUB_F32_E32     65, R_VSRC(18), 64
-    R4_V_EXP_F32_E32     65, R_VSRC(65)
-    R4_V_MOV_B32_E32     18, R_VSRC(64)
-    R4_V_SUB_F32_E32     56, R_VSRC(56), 64
-    R4_V_SUB_F32_E32     57, R_VSRC(57), 64
-    R4_V_SUB_F32_E32     58, R_VSRC(58), 64
-    R4_V_SUB_F32_E32     59, R_VSRC(59), 64
-    R4_V_READFIRSTLANE_B32 56, 65
-    R4_V_MUL_F32_E32     19, 56, 19
-    R4_V_DUAL_MUL_F32    6,  56, 6, 7, 56, 7
-    R4_V_DUAL_MUL_F32    8,  56, 8, 9, 56, 9
-
-    R4_V_EXP_F32_E32     56, R_VSRC(56)
-    R4_V_EXP_F32_E32     57, R_VSRC(57)
-    R4_V_EXP_F32_E32     58, R_VSRC(58)
-    R4_V_EXP_F32_E32     59, R_VSRC(59)
-
-%assign _p 0
-%rep 4
-%if _p > 0
-    R4_S_ADD_CO_U32      40, 36, R_IMM(_p)
-    R4_S_CMP_GE_U32      37, 40
-    R4_S_CBRANCH_SCC0    %%acc_done
-%endif
-    UNPACK_F16X4         60, 61, 62, 63, (%2 + _p * 2), (%2 + _p * 2 + 1)
-    R4_V_READFIRSTLANE_B32 56, (56 + _p)
-    R4_V_ADD_F32_E32     19, 56, 19
-    R4_V_DUAL_FMAC_F32   6,  56, 60, 7, 56, 61
-    R4_V_DUAL_FMAC_F32   8,  56, 62, 9, 56, 63
-%assign _p (_p + 1)
-%endrep
-%%acc_done:
-    R4_S_MOV_B32         36, 45
-%endmacro
-
-; ============================================================================
-; Path 2/3 Cooperative 6-Pos LDS Tile Load (96 threads = 6 pos x 16 B/chunk)
+; Cooperative 6-Pos LDS Tile Load (96 threads = 6 pos x 16 B/chunk)
 ;   v88 = t_sub*256 + d_sub*16 (LDS store offset)
 ;   Loads 1x b128 K -> v68..v71, 1x b128 V -> v72..v75 (1.0x global traffic)
 ; ============================================================================
@@ -620,7 +399,6 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      8,  8,  41
     R4_S_ADD_CO_CI_U32   9,  9,  42
 
-    R4_S_MOV_B32_LIT     39, 4096
     R4_S_MOV_B32_LIT     42, 2047
     R4_S_MOV_B32_LIT     43, 1024
     R4_S_MOV_B32_LIT     46, 0x0000FFFF
@@ -631,116 +409,8 @@ times (256 - 64) db 0
     R4_S_MOV_B32         16, 42
 .rmask_ok:
 
-    R4_S_CMP_EQ_U32      23, R_IMM(1)
-    R4_S_CBRANCH_SCC0    .path_multi
-
 ; ============================================================================
-; Path 1: Single Token (B=1 decode, CB multi-slot, or tail == 1)
-; ============================================================================
-    R4_V_LSHLREV_B32_E32 0, R_IMM(3), 5
-    R4_V_XOR_B32_E32     1, R_IMM(16), 5
-    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 1
-    R4_V_MOV_B32_LIT     2, 0xF149F2CA
-    R4_V_LSHLREV_B32_E32 3, R_IMM(2), 5
-
-    R4_S_LSHL_B32        40, 30, R_IMM(2)
-    R4_S_ADD_CO_U32      18, 18, 40
-    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
-    R4_S_LOAD_B32        33, 18, 0
-    R4_S_WAIT_KMCNT      0
-
-    R4_S_MUL_I32         40, 30, R_IMM(24)
-    R4_S_ADD_CO_U32      40, 40, 31
-    R4_S_MUL_I32         40, 40, 25
-    R4_S_ADD_CO_U32      40, 40, 29
-    R4_S_LSHL_B32        41, 40, R_IMM(9)
-    R4_S_LSHR_B32        44, 40, R_IMM(23)
-    R4_S_ADD_CO_U32      4, 4, 41
-    R4_S_ADD_CO_CI_U32   5, 5, 44
-    R4_S_LSHL_B32        41, 40, R_IMM(3)
-    R4_S_LSHR_B32        44, 40, R_IMM(29)
-    R4_S_ADD_CO_U32      6, 6, 41
-    R4_S_ADD_CO_CI_U32   7, 7, 44
-
-    R4_S_MOV_B32         35, R_IMM(0)
-    R4_S_CMP_EQ_U32      47, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .ts1_done
-    R4_S_CMP_GE_U32      33, 43
-    R4_S_CBRANCH_SCC0    .ts1_done
-    R4_S_MOV_B32_LIT     40, 1023
-    R4_S_SUB_CO_U32      35, 33, 40
-.ts1_done:
-    R4_S_MUL_I32         40, 29, 26
-    R4_S_ADD_CO_U32      36, 35, 40
-
-    R4_S_CMP_GE_U32      33, 36
-    R4_S_CBRANCH_SCC1    .non_empty_1
-
-    R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
-    R4_V_MOV_B32_E32     4,  R_IMM(0)
-    R4_V_MOV_B32_E32     19, R_IMM(0)
-    R4_GLOBAL_STORE_B32  4, 2,  6, 0
-    R4_GLOBAL_STORE_B32  4, 19, 6, 4
-    R4_S_ENDPGM
-
-.non_empty_1:
-    R4_S_ADD_CO_U32      37, 36, 26
-    R4_S_SUB_CO_U32      37, 37, R_IMM(1)
-    R4_S_CMP_LT_U32      37, 33
-    R4_S_CBRANCH_SCC1    .ce1_ok
-    R4_S_MOV_B32         37, 33
-.ce1_ok:
-
-    R4_V_LSHLREV_B32_E32 5, R_IMM(1), 0
-    R4_S_LSHL_B32        40, 31, R_IMM(9)
-    R4_V_ADD_NC_U32_E32  4, 40, 5
-    R4_GLOBAL_LOAD_B128  20, 4, 8, 0
-
-    R4_S_MOV_B32_LIT     40, 12288
-    R4_S_LSHL_B32        41, 31, R_IMM(6)
-    R4_S_ADD_CO_U32      40, 40, 41
-    R4_S_ADD_CO_U32      8,  8,  40
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_MOV_B32         S_EXEC_LO, 46
-    R4_GLOBAL_LOAD_B32   14, 3, 8, 0
-    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-    R4_S_WAIT_LOADCNT    0
-
-    R4_V_MUL_F32_LIT     20, 0x3E0295B5, 20
-    R4_V_MUL_F32_LIT     21, 0x3E0295B5, 21
-    R4_V_MUL_F32_LIT     22, 0x3E0295B5, 22
-    R4_V_MUL_F32_LIT     23, 0x3E0295B5, 23
-    R4_V_MUL_F32_LIT     14, 0x3FB8AA3B, 14
-    PACK_F16_PAIR        10, 20, 21, 46, 60, 61
-    PACK_F16_PAIR        11, 22, 23, 46, 60, 61
-
-    R4_V_MOV_B32_E32     6,  R_IMM(0)
-    R4_V_MOV_B32_E32     7,  R_IMM(0)
-    R4_V_MOV_B32_E32     8,  R_IMM(0)
-    R4_V_MOV_B32_E32     9,  R_IMM(0)
-    R4_V_MOV_B32_E32     18, R_VSRC(2)
-    R4_V_MOV_B32_E32     19, R_IMM(0)
-    LOAD4_KV             36, 20, 28, 4
-
-.kv_1tok_lp:
-    STEP4_1TOK           20, 28, 36, 44
-    R4_S_CMP_GE_U32      37, 36
-    R4_S_CBRANCH_SCC0    .store_1tok
-    STEP4_1TOK           36, 44, 20, 28
-    R4_S_CMP_GE_U32      37, 36
-    R4_S_CBRANCH_SCC1    .kv_1tok_lp
-
-.store_1tok:
-    R4_V_MUL_F32_LIT     18, 0x3F317218, 18
-    R4_COLL_GLOBAL_STORE_B128 5, 6, 4, 0
-    R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
-    R4_V_MOV_B32_E32     4, R_IMM(0)
-    R4_GLOBAL_STORE_B32  4, 18, 6, 0
-    R4_GLOBAL_STORE_B32  4, 19, 6, 4
-    R4_S_ENDPGM
-
-; ============================================================================
-; Path 2 & 3 Shared Setup (n_tok in 2..8, 4 quarters x 8 lanes, 6-pos Coop LDS)
+; Unified Decode Path (n_tok in 1..8, 4 quarters x 8 lanes, 6-pos Coop LDS)
 ; ============================================================================
 .path_multi:
     R4_V_AND_B32_E32     90, R_IMM(7), 5            ; dl = 0..7

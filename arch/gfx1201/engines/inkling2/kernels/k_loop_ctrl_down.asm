@@ -187,13 +187,14 @@ times (256 - 64) db 0
     DS_LOAD_B128         28, 12, 80                 ; w5
     R4_S_WAIT_DSCNT      0
 
+    ; Match .sb_batch linear 6-wave sum order ((((w0+w1)+w2)+w3)+w4)+w5 for B=1/B>1 parity
     %assign _k 0
     %rep 4
         R4_V_ADD_F32_E32     4 + _k, R_VSRC(4 + _k), 8 + _k
-        R4_V_ADD_F32_E32     16 + _k, R_VSRC(16 + _k), 20 + _k
-        R4_V_ADD_F32_E32     24 + _k, R_VSRC(24 + _k), 28 + _k
         R4_V_ADD_F32_E32     4 + _k, R_VSRC(4 + _k), 16 + _k
+        R4_V_ADD_F32_E32     4 + _k, R_VSRC(4 + _k), 20 + _k
         R4_V_ADD_F32_E32     4 + _k, R_VSRC(4 + _k), 24 + _k
+        R4_V_ADD_F32_E32     4 + _k, R_VSRC(4 + _k), 28 + _k
         %assign _k _k + 1
     %endrep
 
