@@ -660,7 +660,7 @@ class App:
             or temp_raw > 3.4028234663852886e38
         ):
             raise BadRequest("temperature must be a finite float32 >= 0")
-        temp = float(temp_raw)
+        temp = struct.unpack("<f", struct.pack("<f", float(temp_raw)))[0]
 
         top_p_raw = body.get("top_p", 1.0)
         if top_p_raw is None:

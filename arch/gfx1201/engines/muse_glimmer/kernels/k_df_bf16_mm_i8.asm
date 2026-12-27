@@ -115,6 +115,8 @@ times (256 - 64) db 0
 
     ; b_base = bt * 32 -> s12; b_cnt = min(32, B - b_base) -> s15
     R4_S_LSHL_B32        12, 12, R_IMM(5)
+    R4_S_CMP_LT_U32      12, 11
+    R4_S_CBRANCH_SCC0    .done
     R4_S_SUB_CO_U32      15, 11, 12
     R4_S_CMP_LT_U32      15, R_IMM(32)
     R4_S_CBRANCH_SCC1    .bcnt_ok

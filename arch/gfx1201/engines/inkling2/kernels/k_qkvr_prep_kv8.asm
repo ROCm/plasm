@@ -3,7 +3,7 @@
 ; ============================================================================
 ; arch/gfx1201/engines/inkling2/kernels/k_qkvr_prep_kv8.asm
 ; Fused Q/R clip + tau scaling, K norm-clip + 8.5-bit affine KV8 cache write,
-; and V RMSNorm_0 + 8.5-bit affine KV8 cache write (--wmma-i8 / PLASM_WMMA_I8=1).
+; and V RMSNorm_0 + 8.5-bit affine KV8 cache write (--kv8 / PLASM_KV8=1).
 ;
 ; Sushi-style 8.5-bit affine KV layout per sequence slot (bits=8, group_size=64):
 ;   kv_seq_stride = n_pos * 1088  (n_pos = 2048 for SWA, IK_MAX_SEQ for Full)

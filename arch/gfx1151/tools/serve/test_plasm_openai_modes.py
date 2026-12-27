@@ -143,6 +143,28 @@ class TestPlasmOpenAIModePrecedence(unittest.TestCase):
         self.assertEqual(mod.resolve_wmma_i8_mode(a2.wmma_i8_mode, {"PLASM_WMMA_I8": "0"}), 2)
         self.assertTrue(mod.resolve_kv8_mode(a2.kv8, {"PLASM_KV8": "0"}))
 
+        # Regression checks for gfx1100 prepare() validation parity
+        app1100 = object.__new__(mod.App)
+        app1100.vocab = type("V", (), {"encode": staticmethod(lambda _t: [1, 2, 3])})()
+        app1100.eng = type("E", (), {"max_total": 128})()
+        _ids, mt, stops = app1100.prepare({"prompt": "hi", "max_completion_tokens": None, "max_tokens": 16}, False)
+        self.assertEqual(mt, 16)
+        self.assertEqual(stops, [])
+        with self.assertRaises(mod.BadRequest):
+            app1100.prepare({"prompt": "hi", "max_tokens": True}, False)
+        with self.assertRaises(mod.BadRequest):
+            app1100.prepare({"prompt": "hi", "stop": [123]}, False)
+        with self.assertRaises(mod.BadRequest):
+            app1100.prepare({"prompt": "hi", "stream_options": ["bad"]}, False)
+
+    def test_subnormal_float32_temperature_normalizes_to_greedy(self):
+        app = object.__new__(po.App)
+        app.arch = "qwen4"
+        app.vocab = type("V", (), {"encode": staticmethod(lambda _t: [1, 2, 3]), "piece": [b""] * 16})()
+        app.eng = type("E", (), {"max_total": 128, "is_cb": True})()
+        _ids, _mt, _stops, samp = app.prepare({"prompt": "hi", "temperature": 1e-300}, False)
+        self.assertEqual(samp["temperature"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

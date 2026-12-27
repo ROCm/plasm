@@ -99,7 +99,7 @@
 %define MG_SWA_SLOT_BYTES   (MG_SWA_RING * MG_KV_POS_BYTES)     ; 2 MiB (4096-entry ring)
 %define MG_FULL_SLOT_BYTES  (MG_MAX_SEQ * MG_KV_POS_BYTES)      ; 16 MiB at 32K
 
-; Sushi 8.5-bit affine KV (bits=8, group_size=64; --wmma-i8 / PLASM_WMMA_I8=1):
+; Sushi 8.5-bit affine KV (bits=8, group_size=64; --kv8 / PLASM_KV8=1):
 ;   Per pos (2 KV heads, HD=128): 256 B q_u8 + 16 B sb_f16 = 272 B/pos (17/32 of FP16)
 ;   Split-array per slot: [0 .. n_pos*256 - 1] = q_u8, [n_pos*256 .. n_pos*272 - 1] = sb_f16
 %define MG_KV_POS_BYTES_KV8    272

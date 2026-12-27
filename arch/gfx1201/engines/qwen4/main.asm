@@ -340,7 +340,7 @@ g_ple_cur:      resq 1          ; active 288 KiB PLE conv state pointer
 g_b4_bases:     resq 6          ; up to 6 target slot base VAs (g_state + slot*64MiB)
 g_h_mtp_ptr:    resq 1          ; GPU VA of post-L39 h for next MTP Draft 1
 g_ctx:          resq 1          ; context store (qwen4_ctx.inc): K/V + indexer keys, Q4_MAX_SEQ positions
-g_ctx_v_off:    resq 1          ; runtime CTX_V_OFF (FP16) or CTX_KV8_V_OFF (KV8 under --wmma-i8)
+g_ctx_v_off:    resq 1          ; runtime CTX_V_OFF (FP16) or CTX_KV8_V_OFF (KV8 under --kv8)
 g_ctx_ik_off:   resq 1          ; runtime CTX_IK_OFF or CTX_KV8_IK_OFF
 g_ctx_ip_off:   resq 1          ; runtime CTX_IP_OFF or CTX_KV8_IP_OFF
 g_ctx_layer_stride: resq 1      ; runtime CTX_LAYER_STRIDE or CTX_KV8_LAYER_STRIDE
@@ -407,7 +407,7 @@ prompt_buf:     resb PROMPT_FILE_MAX
 path_s1:        resb 512
 path_s2:        resb 512
 global g_wmma_i8, g_kv8
-g_wmma_i8:      resd 1          ; 1 if --wmma-i8 or PLASM_WMMA_I8=1
+g_wmma_i8:      resd 1          ; 0 = FP16/DP4A default, 1 = --wmma-i8, 2 = --wmma-i8-decode
 g_kv8:          resd 1          ; 1 if --kv8 or PLASM_KV8=1 (orthogonal to g_wmma_i8)
 g_tf_n:         resd 1          ; --tf N: teacher-forced logit dump count (0 = normal generate)
 g_tf_total_n:   resd 1          ; original n_prompt saved when --tf N active
@@ -1211,7 +1211,7 @@ qsa_attn_layer:
 .lg_grid:
     QENQ KSLOT_QK_NORM_ROPE, eax, 256, 1024, 1
 %else
-    ; b. k_qsa_qk_rope (or k_qsa_qk_rope_kv8 under --wmma-i8)
+    ; b. k_qsa_qk_rope (or k_qsa_qk_rope_kv8 under --kv8)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_Q]
     mov [r9+KA_QR_Q_OUT],rdx

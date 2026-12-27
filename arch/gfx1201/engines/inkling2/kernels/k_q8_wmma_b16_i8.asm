@@ -39,6 +39,16 @@ bits 64
     dd ((0x13 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
+%macro R4_V_DUAL_MUL_F32 6
+    dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
+%endmacro
+
+%macro R4_V_DUAL_FMAC_F32 6
+    dd (0xC8000000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
+%endmacro
+
 RDNA4_KERNEL_DESC 256, 48, 0, 64, 0, 0x80
 times (256 - 64) db 0
 
@@ -48,6 +58,10 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     R4_S_LSHR_B32        16, 11, R_IMM(5)           ; s16 = blk_total = K / 32
+    R4_S_CMP_EQ_U32      12, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .done
+    R4_S_CMP_EQ_U32      16, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .done
 
     R4_V_AND_B32_E32     1, R_IMM(31), 0            ; lane (0..31)
     R4_V_LSHRREV_B32_E32 2, R_IMM(5),  0
@@ -148,13 +162,18 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   (38 + _t), 46, 50
 %assign _t (_t + 1)
 %endrep
-    R4_S_WAIT_DSCNT      0
-
+    R4_V_MOV_B32_E32     50, R_VSRC(51)             ; d_w pair (v50 even, v51 odd)
 %assign _t 0
 %rep 8
     R4_V_CVT_F32_I32_E32 (16 + _t), R_VSRC(16 + _t)
-    R4_V_MUL_F32_E32     47, R_VSRC(38 + _t), 51
-    R4_V_FMA_F32         (8 + _t), R_VSRC(16 + _t), R_VSRC(47), R_VSRC(8 + _t)
+%assign _t (_t + 1)
+%endrep
+    R4_S_WAIT_DSCNT      0
+
+%assign _t 0
+%rep 4
+    R4_V_DUAL_MUL_F32    (38 + _t * 2), R_VSRC(50), (38 + _t * 2), (39 + _t * 2), R_VSRC(51), (39 + _t * 2)
+    R4_V_DUAL_FMAC_F32   (8  + _t * 2), R_VSRC(16 + _t * 2), (38 + _t * 2), (9 + _t * 2), R_VSRC(17 + _t * 2), (39 + _t * 2)
 %assign _t (_t + 1)
 %endrep
 
@@ -211,4 +230,5 @@ times (256 - 64) db 0
 %endif
 %assign _t (_t + 1)
 %endrep
+.done:
     R4_S_ENDPGM

@@ -394,7 +394,7 @@ g_last_n_draft: resd 1          ; actual draft tokens verified in last spec_run_
 g_pend_conv_n:  resd 1          ; >0: chain dispatch_sconv4_commit inside spec_inject_taps
 global g_wmma_i8
 global g_kv8
-g_wmma_i8:      resd 1          ; 1 = opt-in INT8 WMMA path (--wmma-i8 / PLASM_WMMA_I8=1)
+g_wmma_i8:      resd 1          ; 0 = FP16/DP4A default, 1 = --wmma-i8, 2 = --wmma-i8-decode
 g_kv8:          resd 1          ; 1 = opt-in 8.5-bit affine KV8 cache (--kv8 / PLASM_KV8=1)
 g_want_logits:  resd 1          ; 1 = force full LM head + write ACT_LM_LOGITS (--tf / KLD)
 cli_tf_steps:   resd 1          ; >0: teacher-forcing steps for exact KLD / PPL measurement
@@ -2172,7 +2172,8 @@ inkling2_forward:
     lea r13,[r15 + ACT_XQ8]
 
 .lm_select:
-    ; Use 2-bit head_screen when greedy, enabled, not dumping logits, and lm_B <= 8
+    ; Use 2-bit head_screen when greedy, enabled, and not dumping logits (sliced <= 8 rows/pass
+    ; so N=4/8 batched DFlash-2 CB verify uses 2-bit WMMA screen instead of full Q8_0 DP4A).
     cmp dword [g_want_sample],0
     jne .lm_full
     cmp dword [g_want_logits],0
@@ -2181,10 +2182,21 @@ inkling2_forward:
     jne .lm_full
     cmp qword [g_lmh_w2bit],0
     je .lm_full
-    cmp r12d,8
-    ja .lm_full
 
-    ; Stage 1: k_head_screen_2bit_ik
+    xor r14d,r14d               ; row_off = 0
+.lm_scr_slice_lp:
+    cmp r14d,r12d
+    jae .kick_sync
+    mov ebp,r12d
+    sub ebp,r14d
+    cmp ebp,8
+    jbe .lm_scr_sb_ok
+    mov ebp,8                   ; slice_B (1..8)
+.lm_scr_sb_ok:
+    imul rax,r14,IK_D_Q8_BYTES
+    lea rdx,[r13 + rax]         ; slice_x_q8
+
+    ; Stage 1: k_head_screen_2bit_ik[_i8]
     ALLOC_KA r9
     lea rax,[r15 + ACT_LM_PVAL]
     mov [r9+0x00],rax
@@ -2192,10 +2204,10 @@ inkling2_forward:
     mov [r9+0x08],rax
     mov rax,[g_lmh_w2bit]
     mov [r9+0x10],rax
-    mov [r9+0x18],r13
+    mov [r9+0x18],rdx
     mov dword [r9+0x20],IK_VOCAB
     mov dword [r9+0x24],IK_LM_CHUNKS
-    mov [r9+0x28],r12d
+    mov [r9+0x28],ebp
     mov dword [r9+0x2C],IK_D_Q8_BYTES
     cmp dword [g_wmma_i8],0
     jne .lm_scr_i8
@@ -2217,23 +2229,23 @@ inkling2_forward:
     mov qword [r9+0x18],0
     mov dword [r9+0x20],IK_LM_CHUNKS
     mov dword [r9+0x24],IK_SCREEN_H
-    mov [r9+0x28],r12d
+    mov [r9+0x28],ebp
     mov dword [r9+0x2C],0
-    mov eax,r12d
-    shl eax,6                   ; lm_B * 64
+    mov eax,ebp
+    shl eax,6                   ; slice_B * 64
     ENQ_REG KSLOT_HEAD_PICK_TOPH, eax, 64, 8704, 1
 
     ; Stage 3a: parallel k_head_verify_q8_ik -> ACT_LM_PID / ACT_LM_PVAL
     ; sm=3 (P=4H=128) for B=1, sm=2 (P=2H=64) for B=2..3, sm=1 (P=H=32) for B>=4
     mov ecx,1
     mov ebx,IK_SCREEN_H
-    cmp r12d,1
+    cmp ebp,1
     jne .hv_chk23
     mov ecx,3
     mov ebx,IK_SCREEN_H * 4
     jmp .hv_go
 .hv_chk23:
-    cmp r12d,3
+    cmp ebp,3
     ja .hv_go
     mov ecx,2
     mov ebx,IK_SCREEN_H * 2
@@ -2250,12 +2262,14 @@ inkling2_forward:
     mov [r9+0x10],rax
     mov rax,[g_output_w]
     mov [r9+0x18],rax
-    mov [r9+0x20],r13
-    mov [r9+0x28],r12d
+    imul rax,r14,IK_D_Q8_BYTES
+    add rax,r13
+    mov [r9+0x20],rax
+    mov [r9+0x28],ebp
     mov dword [r9+0x2C],IK_SCREEN_H
     mov dword [r9+0x30],IK_VOCAB
     mov [r9+0x34],ecx
-    mov eax,r12d
+    mov eax,ebp
     imul eax,ebx
     shl eax,8
     ENQ_REG KSLOT_HEAD_VERIFY_Q8, eax, 256, 256, 1
@@ -2263,20 +2277,21 @@ inkling2_forward:
     ; Stage 3b: k_argmax_partials (n_chunks = P) -> ARENA_OUT_IDS / ARENA_OUT_VALS
     ALLOC_KA r9
     mov rdx,[g_arena]
-    lea rax,[rdx + ARENA_OUT_IDS]
+    lea rax,[rdx + ARENA_OUT_IDS + r14*4]
     mov [r9+0x00],rax
-    lea rax,[rdx + ARENA_OUT_VALS]
+    lea rax,[rdx + ARENA_OUT_VALS + r14*4]
     mov [r9+0x08],rax
     lea rax,[r15 + ACT_LM_PVAL]
     mov [r9+0x10],rax
     lea rax,[r15 + ACT_LM_PID]
     mov [r9+0x18],rax
-    mov [r9+0x20],r12d
+    mov [r9+0x20],ebp
     mov [r9+0x24],ebx
-    mov eax,r12d
+    mov eax,ebp
     shl eax,8
     ENQ_REG KSLOT_ARGMAX_PARTIALS, eax, 256, 2048, 1
-    jmp .kick_sync
+    add r14d,ebp
+    jmp .lm_scr_slice_lp
 
 .lm_full:
     ; Slice LM head + argmax/sampling in chunks <= 16 rows (fits ACT_LM_LOGITS[16])

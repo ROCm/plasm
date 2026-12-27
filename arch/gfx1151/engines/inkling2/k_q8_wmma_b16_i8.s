@@ -29,17 +29,46 @@
 .macro EMIT_COMP_BLK dw_v, dx_v, w_v, x_v
     v_wmma_i32_16x16x16_iu8 v[16:23], v[\x_v : \x_v + 3], v[\w_v : \w_v + 3], 0 neg_lo:[1,1,0]
     v_wmma_i32_16x16x16_iu8 v[16:23], v[\x_v + 4 : \x_v + 7], v[\w_v + 4 : \w_v + 7], v[16:23] neg_lo:[1,1,0]
-    v_cvt_f32_f16_e32 v62, v\dw_v
+    // Batch all 8 d_x bpermutes into dead v[\w_v : \w_v+7] and overlap i32->f32 + d_w cvt
     v_mov_b32_e32 v24, v25
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
         .if \t > 0
             v_add_nc_u32_e32 v24, 8, v24
         .endif
-        ds_bpermute_b32 v63, v24, v\dx_v
-        s_waitcnt lgkmcnt(0)
+        ds_bpermute_b32 v[\w_v + \t], v24, v\dx_v
+    .endr
+    v_cvt_f32_f16_e32 v62, v\dw_v
+    v_mov_b32_e32     v63, v62
+    .irp t, 0, 1, 2, 3, 4, 5, 6, 7
         v_cvt_f32_i32_e32 v[16 + \t], v[16 + \t]
-        v_mul_f32_e32 v63, v63, v62
-        v_fma_f32 v[8 + \t], v[16 + \t], v63, v[8 + \t]
+    .endr
+    s_waitcnt lgkmcnt(0)
+    .irp t, 0, 2, 4, 6
+        v_dual_mul_f32  v[\w_v + \t], v62, v[\w_v + \t] :: v_dual_mul_f32  v[\w_v + \t + 1], v63, v[\w_v + \t + 1]
+        v_dual_fmac_f32 v[8 + \t], v[16 + \t], v[\w_v + \t] :: v_dual_fmac_f32 v[9 + \t], v[17 + \t], v[\w_v + \t + 1]
+    .endr
+.endm
+
+// Specialized B<=8 compute: skips dead tokens 8..15 (t=4..7), cutting bpermute & VALU in half.
+.macro EMIT_COMP_BLK_B8 dw_v, dx_v, w_v, x_v
+    v_wmma_i32_16x16x16_iu8 v[16:23], v[\x_v : \x_v + 3], v[\w_v : \w_v + 3], 0 neg_lo:[1,1,0]
+    v_wmma_i32_16x16x16_iu8 v[16:23], v[\x_v + 4 : \x_v + 7], v[\w_v + 4 : \w_v + 7], v[16:23] neg_lo:[1,1,0]
+    v_mov_b32_e32 v24, v25
+    .irp t, 0, 1, 2, 3
+        .if \t > 0
+            v_add_nc_u32_e32 v24, 8, v24
+        .endif
+        ds_bpermute_b32 v[\w_v + \t], v24, v\dx_v
+    .endr
+    v_cvt_f32_f16_e32 v62, v\dw_v
+    v_mov_b32_e32     v63, v62
+    .irp t, 0, 1, 2, 3
+        v_cvt_f32_i32_e32 v[16 + \t], v[16 + \t]
+    .endr
+    s_waitcnt lgkmcnt(0)
+    .irp t, 0, 2
+        v_dual_mul_f32  v[\w_v + \t], v62, v[\w_v + \t] :: v_dual_mul_f32  v[\w_v + \t + 1], v63, v[\w_v + \t + 1]
+        v_dual_fmac_f32 v[8 + \t], v[16 + \t], v[\w_v + \t] :: v_dual_fmac_f32 v[9 + \t], v[17 + \t], v[\w_v + \t + 1]
     .endr
 .endm
 
@@ -49,6 +78,10 @@ k_q8_wmma_b16_i8:
     s_waitcnt lgkmcnt(0)
 
     s_lshr_b32 s16, s11, 5                  // blk_total = K / 32
+    s_cmp_eq_u32 s12, 0
+    s_cbranch_scc1 .Ldone
+    s_cmp_eq_u32 s16, 0
+    s_cbranch_scc1 .Ldone
     v_and_b32_e32 v1, 31, v0
     v_lshrrev_b32_e32 v2, 5, v0
     v_readfirstlane_b32 s23, v2             // wave (0..3)
@@ -81,6 +114,8 @@ k_q8_wmma_b16_i8:
 
     EMIT_LOAD_BLK 26, 27, 28, 36
     s_mov_b32 s28, 0
+    s_cmp_le_u32 s12, 8
+    s_cbranch_scc1 .Lblk_lp_b8
 
 .Lblk_lp:
     s_add_u32 s28, s28, 1
@@ -106,6 +141,32 @@ k_q8_wmma_b16_i8:
 .Lblk_last1:
     s_waitcnt vmcnt(0)
     EMIT_COMP_BLK 44, 45, 46, 54
+    s_branch .Lepi
+
+.Lblk_lp_b8:
+    s_add_u32 s28, s28, 1
+    s_cmp_lt_u32 s28, s16
+    s_cbranch_scc0 .Lblk_last0_b8
+    EMIT_LOAD_BLK 44, 45, 46, 54
+    s_waitcnt vmcnt(6)
+    EMIT_COMP_BLK_B8 26, 27, 28, 36
+
+    s_add_u32 s28, s28, 1
+    s_cmp_lt_u32 s28, s16
+    s_cbranch_scc0 .Lblk_last1_b8
+    EMIT_LOAD_BLK 26, 27, 28, 36
+    s_waitcnt vmcnt(6)
+    EMIT_COMP_BLK_B8 44, 45, 46, 54
+    s_branch .Lblk_lp_b8
+
+.Lblk_last0_b8:
+    s_waitcnt vmcnt(0)
+    EMIT_COMP_BLK_B8 26, 27, 28, 36
+    s_branch .Lepi
+
+.Lblk_last1_b8:
+    s_waitcnt vmcnt(0)
+    EMIT_COMP_BLK_B8 44, 45, 46, 54
 
 .Lepi:
     s_lshl_b32 s27, s24, 2
@@ -154,6 +215,7 @@ k_q8_wmma_b16_i8:
             v_add_nc_u32_e32 v30, s29, v30
         .endif
     .endr
+.Ldone:
     s_endpgm
 .size k_q8_wmma_b16_i8, .-k_q8_wmma_b16_i8
 
