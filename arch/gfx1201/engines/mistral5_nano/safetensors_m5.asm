@@ -69,6 +69,8 @@ extern kfd_print_hex64
 %define ST_DTYPE_I8     4
 %define ST_DTYPE_I16    5
 %define ST_DTYPE_U32    6
+%define ST_DTYPE_U16    7
+%define ST_DTYPE_I32    8
 
 %define M5_STAGE_BYTES  (16 << 20)  ; 16 MiB host staging buffer for slicing/upload
 
@@ -270,6 +272,10 @@ align 8
     dd %2
     dd %3
 %endmacro
+
+expert_tensor_bytes:
+    dd M5_EXP_W1_TR_STRIDE, M5_EXP_W1_SUH_BYTES, M5_EXP_W1_SVH_BYTES
+    dd M5_EXP_W2_TR_STRIDE, M5_EXP_W2_SUH_BYTES, M5_EXP_W2_SVH_BYTES
 
 layer_suffix_tbl:
     LTBL s_l_anorm,  21, HLayer.attn_norm
@@ -675,21 +681,39 @@ register_tensor:
 .exp_tr:
     cmp dword [rsi],'trel'
     jne .ret
+    cmp dword [rsi+3],'llis'
+    jne .ret
+    ; The same packed words may be stored as 16-bit or 32-bit integers.
+    cmp ebx,ST_DTYPE_I16
+    je .exp_store
+    cmp ebx,ST_DTYPE_U16
+    je .exp_store
+    cmp ebx,ST_DTYPE_I32
+    je .exp_store
+    cmp ebx,ST_DTYPE_U32
+    jne .bad_tensor
     jmp .exp_store
 .exp_s:
+    cmp byte [rsi+2],'h'
+    jne .ret
     cmp word [rsi],'su'
     je .exp_suh
     cmp word [rsi],'sv'
     jne .ret
     add eax,2
-    jmp .exp_store
+    jmp .exp_scale
 .exp_suh:
     add eax,1
+.exp_scale:
+    cmp ebx,ST_DTYPE_F16
+    jne .bad_tensor
     jmp .exp_store
 .exp_m1:
     ; Verify mul1 == 0x00DCD12D
     cmp dword [rsi],'mul1'
     jne .ret
+    cmp r15d,4
+    jb .bad_tensor
     cmp dword [r14],M5_EXL3_MUL24
     je .ret
     mov edi,0xBAD00001
@@ -699,6 +723,9 @@ register_tensor:
     movsx r8d,byte [r8+rbp]
     test r8d,r8d
     js .ret
+    lea r10,[expert_tensor_bytes]
+    cmp r15d,[r10+rax*4]
+    jne .bad_tensor
     imul r8,r8,M5_N_EXPERTS
     add r8,r9
     imul r8,r8,6
@@ -706,6 +733,9 @@ register_tensor:
     lea r10,[h_exp_ptrs]
     mov [r10+r8*8],r14
     jmp .ret
+.bad_tensor:
+    mov edi,0xBAD0000A
+    jmp m5_fatal
 
 .layer_non_exp:
     ; Match rsi (len rdx) against layer_suffix_tbl
@@ -930,48 +960,47 @@ parse_safetensors_shard:
     inc r14
     cmp al,'"'
     jne .dt_q
-    ; Match dtype string (ensure 2 readable bytes remain)
-    lea rax,[r14+2]
-    cmp rax,r15
-    ja .done
-    mov ax,[r14]
-    cmp ax,'BF'
-    je .dt_bf16
-    cmp ax,'F3'
-    je .dt_f32
-    cmp ax,'F1'
-    je .dt_f16
-    cmp ax,'I8'
-    je .dt_i8
-    cmp ax,'I1'
-    je .dt_i16
-    cmp ax,'U3'
-    je .dt_u32
-    jmp .dt_end
-.dt_bf16:
-    mov r8d,ST_DTYPE_BF16
-    jmp .dt_end
-.dt_f32:
-    mov r8d,ST_DTYPE_F32
-    jmp .dt_end
-.dt_f16:
-    mov r8d,ST_DTYPE_F16
-    jmp .dt_end
-.dt_i8:
-    mov r8d,ST_DTYPE_I8
-    jmp .dt_end
-.dt_i16:
-    mov r8d,ST_DTYPE_I16
-    jmp .dt_end
-.dt_u32:
-    mov r8d,ST_DTYPE_U32
+    mov rsi,r14
 .dt_end:
     cmp r14,r15
-    jae .done
+    jae .bad_st
     mov al,[r14]
     inc r14
     cmp al,'"'
     jne .dt_end
+    mov rcx,r14
+    sub rcx,rsi             ; includes closing quote
+    xor r8d,r8d
+    cmp rcx,3
+    jne .dt_long
+    cmp word [rsi],'I8'
+    jne .tobj_lp
+    mov r8d,ST_DTYPE_I8
+    jmp .tobj_lp
+.dt_long:
+    cmp rcx,5
+    jne .dt_three
+    cmp dword [rsi],'BF16'
+    jne .tobj_lp
+    mov r8d,ST_DTYPE_BF16
+    jmp .tobj_lp
+.dt_three:
+    cmp rcx,4
+    jne .tobj_lp
+    mov eax,[rsi]
+%macro MATCH_DTYPE 2
+    cmp eax,%1
+    jne %%next
+    mov r8d,%2
+    jmp .tobj_lp
+%%next:
+%endmacro
+    MATCH_DTYPE 'F32"',ST_DTYPE_F32
+    MATCH_DTYPE 'F16"',ST_DTYPE_F16
+    MATCH_DTYPE 'I16"',ST_DTYPE_I16
+    MATCH_DTYPE 'U16"',ST_DTYPE_U16
+    MATCH_DTYPE 'I32"',ST_DTYPE_I32
+    MATCH_DTYPE 'U32"',ST_DTYPE_U32
     jmp .tobj_lp
 
 .is_offs:
