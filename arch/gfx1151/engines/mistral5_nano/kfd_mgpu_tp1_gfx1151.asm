@@ -32,6 +32,7 @@ default rel
 
 extern kfd_init
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -248,12 +249,12 @@ kfd_mgpu_upload:
     push rdx
     push rcx
     call kfd_sync
+    test rax, rax
+    js .sync_bad
     mov dword [tp1_queued], 0
     pop rcx
     pop rdx
     pop rsi
-    test rax, rax
-    js .bad
 .do_copy:
     mov rdi, rsi                ; dst = gpu_dst (CPU-mapped)
     mov rsi, rdx                ; src = host_src
@@ -267,6 +268,11 @@ kfd_mgpu_upload:
 .ok:
     xor eax, eax
     ret
+.sync_bad:
+    mov dword [tp1_queued], 0
+    pop rcx
+    pop rdx
+    pop rsi
 .bad:
     mov rax, -1
     ret
@@ -292,12 +298,12 @@ kfd_mgpu_download:
     push rdx
     push rcx
     call kfd_sync
+    test rax, rax
+    js .sync_bad
     mov dword [tp1_queued], 0
     pop rcx
     pop rdx
     pop rsi
-    test rax, rax
-    js .bad
 .do_copy:
     lfence
     mov rdi, rsi                ; dst = host_dst
@@ -311,6 +317,11 @@ kfd_mgpu_download:
 .ok:
     xor eax, eax
     ret
+.sync_bad:
+    mov dword [tp1_queued], 0
+    pop rcx
+    pop rdx
+    pop rsi
 .bad:
     mov rax, -1
     ret
@@ -467,6 +478,11 @@ kfd_mgpu_sync_all:
     cmp dword [tp1_inited], 0
     je tp1_err_ret
     call kfd_sync
+    test rax, rax
+    js .sync_err
+    mov dword [tp1_queued], 0
+    ret
+.sync_err:
     mov dword [tp1_queued], 0
     ret
 

@@ -2494,6 +2494,8 @@ upload_all_moe_parallel:
     cmp dword [gtt_inflight],0
     je .no_tail
     call kfd_mgpu_sync_all
+    test eax,eax
+    js .tail_err
     mov dword [gtt_inflight],0
 .no_tail:
     call ld_get_ns
@@ -2505,6 +2507,10 @@ upload_all_moe_parallel:
     pop r12
     pop rbx
     ret
+.tail_err:
+    mov dword [gtt_inflight],0
+    mov edi,0xBAD00007
+    jmp m5_fatal
 
 ; ----------------------------------------------------------------------------
 ; m5_load_model(rdi=model_dir, esi=tp, rdx=weight_vram_budget) -> 0

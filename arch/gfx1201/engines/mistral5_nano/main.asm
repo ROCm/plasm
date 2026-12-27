@@ -1042,10 +1042,7 @@ ka_alloc:
 sync_and_reset_ka:
     call kfd_mgpu_sync_all
     test eax, eax
-    jns .chk_ar
-    mov edi, 0xE0000002
-    jmp fatal
-.chk_ar:
+    js .sync_err
     mov rax, [g_gtt]
     mov eax, [rax + GTT_AR_STATUS]
     test eax, eax
@@ -1063,6 +1060,9 @@ sync_and_reset_ka:
 .ok:
     mov qword [g_ka_cursor], 0
     ret
+.sync_err:
+    mov edi, 0xE0000002
+    jmp fatal
 
 ; Lightweight profiler helpers (zero-cost when g_prof_active == 0)
 ; All preserve EVERY GPR
@@ -1079,6 +1079,8 @@ prof_begin_all:
     push r10
     push r11
     call kfd_mgpu_sync_all
+    test eax, eax
+    js .sync_err
     call get_ns
     mov [g_prof_t0], rax
     pop r11
@@ -1092,6 +1094,10 @@ prof_begin_all:
     pop rax
 .ret:
     ret
+.sync_err:
+    add rsp, 72
+    mov edi, 0xE0000002
+    jmp fatal
 
 ; prof_end_all(): reads bucket index from g_prof_bkt (preserves all GPRs & 16B stack alignment)
 prof_end_all:
@@ -1107,6 +1113,8 @@ prof_end_all:
     push r10
     push r11
     call kfd_mgpu_sync_all
+    test eax, eax
+    js .sync_err
     call get_ns
     mov rdx, rax
     sub rax, [g_prof_t0]
@@ -1127,6 +1135,10 @@ prof_end_all:
     pop rax
 .ret:
     ret
+.sync_err:
+    add rsp, 72
+    mov edi, 0xE0000002
+    jmp fatal
 
 ; prof_end_r0(): syncs GPU0 only when g_prof_in_trunk != 0 (reads bucket from g_prof_bkt)
 prof_end_r0:
@@ -1200,6 +1212,8 @@ print_profile_table:
     mov ebx, 100
 .cal:
     call kfd_mgpu_sync_all
+    test eax, eax
+    js .sync_err
     dec ebx
     jnz .cal
     call get_ns
@@ -1259,6 +1273,13 @@ print_profile_table:
     pop r12
     pop rbx
     ret
+.sync_err:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    mov edi, 0xE0000002
+    jmp fatal
 
 ; get_layer_ptr(edi=rank, esi=L) -> rax = &g_m5_layers[rank][L]
 get_layer_ptr:

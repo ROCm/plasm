@@ -352,6 +352,8 @@ bench_2gpu_ar:
     xor r9d, r9d
     call kfd_mgpu_enqueue
     call kfd_mgpu_sync_all
+    test eax, eax
+    js fail_exit
     dec dword [h_tmp]
     jnz .wlp2
 
@@ -414,6 +416,8 @@ bench_2gpu_ar:
     dec dword [h_tmp]
     jnz .tlp2
     call kfd_mgpu_sync_all
+    test eax, eax
+    js fail_exit
 
     call get_ns
     sub rax, [ts1]
@@ -768,6 +772,8 @@ _start:
     xor r9d, r9d
     call kfd_mgpu_enqueue
     call kfd_mgpu_sync_all
+    test eax, eax
+    js fail_exit
     mov dword [g_ar_call], 1
 
     ; Copy GPU1 OUT_AR_TP2_G1 -> h_out directly so python sees GPU1 output too
@@ -816,6 +822,8 @@ _start:
     xor r9d, r9d
     call kfd_mgpu_enqueue
     call kfd_mgpu_sync_all
+    test eax, eax
+    js fail_exit
 
 ; ============================================================================
 ; TEST 3: k_m5_ar_wide_write (Bonus Fused TP=2 H=3840 Pair AR + wideWrite + tail 768)
@@ -889,6 +897,8 @@ _start:
     xor r9d, r9d
     call kfd_mgpu_enqueue
     call kfd_mgpu_sync_all
+    test eax, eax
+    js fail_exit
 
     ; Copy GPU1 S1 & EX1 directly to h_out, and copy status
     mov edi, 1

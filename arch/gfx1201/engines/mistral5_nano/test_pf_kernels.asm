@@ -31,7 +31,9 @@ default rel
 
 %include "kfd_consts.inc"
 
-extern kfd_init, kfd_alloc, kfd_dispatch, kfd_enqueue, kfd_sync, kfd_fini
+extern kfd_init, kfd_alloc, kfd_dispatch, kfd_sync, kfd_fini
+%define kfd_enqueue kfd_enqueue_checked
+extern kfd_enqueue
 extern kfd_print_str, kfd_print_hex64
 
 %define VRAM_ARENA_SZ   0x50000000      ; 1.25 GiB VRAM
@@ -335,13 +337,7 @@ _start:
     mov r8d,[r13 + 0x0C]
     call kfd_dispatch
     test rax,rax
-    jns .corr_ok
-    lea rdi,[m_err_disp]
-    call kfd_print_str
-    mov edi,4
-    mov eax,SYS_exit
-    syscall
-.corr_ok:
+    js .disp_err
 
     ; 2. Optional benchmark loop
     mov ebx,[r13 + 0x10]
@@ -369,6 +365,8 @@ _start:
     dec ecx
     jnz .warm_lp
     call kfd_sync
+    test rax,rax
+    js .disp_err
     mov edi,CLOCK_MONOTONIC
     lea rsi,[ts1]
     mov eax,SYS_clock_gettime
@@ -400,6 +398,8 @@ _start:
     dec ecx
     jnz .bench_lp
     call kfd_sync
+    test rax,rax
+    js .disp_err
 
     mov edi,CLOCK_MONOTONIC
     lea rsi,[ts1]
@@ -473,6 +473,13 @@ _start:
 
     call kfd_fini
     xor edi,edi
+    mov eax,SYS_exit
+    syscall
+
+.disp_err:
+    lea rdi,[m_err_disp]
+    call kfd_print_str
+    mov edi,4
     mov eax,SYS_exit
     syscall
 
