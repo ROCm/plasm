@@ -815,6 +815,7 @@ run_selftest:
     jmp     .dec_lp
 
 .print_tok:                             ; prints "TOK <r14d> <ebp> us=<r15>"
+    sub     rsp, 8
     lea     rdi, [msg_st_tok]
     call    muse_print_str
     mov     edi, r14d
@@ -829,15 +830,16 @@ run_selftest:
     call    muse_print_dec
     lea     rdi, [msg_nl]
     call    muse_print_str
+    add     rsp, 8
     ret
 
 .fwd_err:
     mov     [g_st_rc], eax
     neg     eax
-    push    rax
+    mov     [rsp], rax             ; use the self-test frame's local slot
     lea     rdi, [msg_st_err]
     call    muse_print_str
-    pop     rdi
+    mov     rdi, [rsp]
     call    muse_print_dec
     lea     rdi, [msg_st_lamp]
     call    muse_print_str
@@ -1351,10 +1353,12 @@ _start:
     jge     .st_tok_done
     cmp     ecx, ST_MAX_PROMPT
     jge     .st_tok_done
-    push    rcx
+    sub     rsp, 16
+    mov     [rsp], rcx
     mov     rdi, [r13 + rbx*8]
     call    atoi_u32
-    pop     rcx
+    mov     rcx, [rsp]
+    add     rsp, 16
     lea     rdx, [g_st_prompt]
     mov     [rdx + rcx*4], eax
     inc     ecx

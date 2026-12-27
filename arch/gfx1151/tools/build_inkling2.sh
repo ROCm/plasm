@@ -61,6 +61,7 @@ TRANS_KERNELS=(
   k_attn_dec_s1
   k_attn_dec_s1_kv8
   k_attn_dec_s2
+  k_attn_dec_s2_kv8
   k_router_ik
   k_router_dedup_ik
   k_moe_reduce

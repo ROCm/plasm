@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; P7S DECODE KERNEL v2: k_cb_gqa_extend_fp8.asm (Agent T's P7X with VT + DPPB + PK, 7e2ce34) built
 ; with T=1 and without K64 — one 8-token tile per WG, 4 waves (2 q heads x 8 tokens each) share every 32-key K/V chunk
 ; (+ scales) through a double-buffered LDS tile. Agent T's VT (V^T built once per WG by the loader -> 2x ds_load_b128 per
@@ -10,10 +13,10 @@
 ;
 ; Loader skeleton trims (bit-exact: identical addresses -> identical loaded bytes):
 ;  P7X_FA (default on; -DP7X_NO_FA to disable): fast address path for full 32-key chunks (t + 32 <= U_end: the U_end clamp cannot fire;
-;    t is 16-aligned, so key row = chunk offset & 15 and page select = offset >= 16 are thread-invariant). ~-50 VALU per chunk per wave
-;    (4 of 5 v_mul_lo gone). T0 (pp4): -13..-18% on c16 shapes, 24/24 shapes bit-identical to the previous kernel, 10/10 deterministic.
+;    t is 16-aligned, so key row = chunk offset & 15 and page select = offset >= 16 are thread-invariant): 4 of the 5 v_mul_lo are
+;    skipped. Bit-identical to the -DP7X_NO_FA build on 24/24 shapes, 10/10 deterministic.
 ;  P7X_PF (default on; -DP7X_NO_PF to disable): prefetch the next chunk's two block-table entries into s78/s79 (NOT s106/s107: those are
-;    VCC_LO/HI) at the end of COOP_ISSUE; the next COOP_ISSUE only waits and moves them. T0 (pp5): PFFA2 -9.7..-19.8% (+1.5..3 points over FA alone),
+;    VCC_LO/HI) at the end of COOP_ISSUE; the next COOP_ISSUE only waits and moves them.
 ;    24/24 shapes bit-identical, 10/10 deterministic, no GPU faults.
 %ifndef P7X_NO_FA
 %define P7X_FA
@@ -39,8 +42,8 @@
 %ifndef P7X_NO_DPPB
 %define P7X_DPPB
 %endif
-; Agent T (PK4) default: P7X_PK = packed-FP32 VALU (v_pk_mul/add/fma_f32) + QK WMMA C=inline 0; bit-exact (p1: 56/56 EXACT,
-; -18% with T=4 at chunk 2048 x 32K-160K). Opt out with -DP7X_NO_PK; -DP7X_T=2 for the 2-tile layout (dispatch must match).
+; Agent T (PK4) default: P7X_PK = packed-FP32 VALU (v_pk_mul/add/fma_f32) + QK WMMA C=inline 0; bit-exact (p1: 56/56 EXACT
+; with T=4 at chunk 2048 x 32K-160K). Opt out with -DP7X_NO_PK; -DP7X_T=2 for the 2-tile layout (dispatch must match).
 %ifndef P7X_NO_PK
 %define P7X_PK
 %endif
@@ -145,9 +148,9 @@ bits 64
 %endif
 %define P7X_NW (P7X_T * 4)
 %define V_ROW_STRIDE    68                          ; 64B FP8 + 4B bank-pad
-%define V_WAVE_STRIDE   (32 * V_ROW_STRIDE)         ; 2176 B/wave (>= 2112 B epilogue!)
+%define V_WAVE_STRIDE   (32 * V_ROW_STRIDE)         ; 2176 B/wave (>= 2112 B epilogue)
 %define WAVE_LDS        (2 * V_WAVE_STRIDE)         ; 4352 B/wave: V staging; epilogue head A | head B
-%define LDS_BYTES       (4 * WAVE_LDS)              ; 17408 B total (zero barriers!)
+%define LDS_BYTES       (4 * WAVE_LDS)              ; 17408 B total (zero barriers)
 
 %macro G1250_V_READLANE_B32_IMM 3 ; sdst, vsrc, lane_imm (0..31)
     dd (0xD7600000 | ((%1) & 0x7F))
@@ -576,7 +579,7 @@ bits 64
     R4_S_MOV_B32         24, 69                     ; restore t
 %endif
 %ifdef P7X_PF
-    ; prefetch the two page-table entries of the next chunk (t + 32): consumed by the next COOP_ISSUE (hides the s_load latency)
+    ; prefetch the two page-table entries of the next chunk (t + 32): consumed by the next COOP_ISSUE
     R4_S_ADD_CO_U32      30, 24, R_IMM(32)
     R4_S_LSHR_B32        30, 30, R_IMM(4)
     R4_S_AND_B32         31, 30, 19
@@ -658,7 +661,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   43, 43, R_IMM(0)
 
     ; FP8 KV strides & constants
-    R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride!)
+    R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride)
     R4_S_LSHL_B32        41, 18, R_IMM(10)          ; s41 = page_bytes = 16 * kv_stride (2048B for TP8)
     R4_S_MOV_B32_LIT     26, 0x43DC0000             ; 440.0f
     R4_S_MOV_B32_LIT     27, 0x3B14F209             ; 1.0f / 440.0f
@@ -949,7 +952,7 @@ times (256 - 64) db 0
 
     R4_S_CMP_EQ_U32      97, R_IMM(0)
     R4_S_CBRANCH_SCC1    .wave_init_done
-    ; Initialize per-wave softmax & O accumulators (m = -1e30f for NaN-free empty-row safety!)
+    ; Initialize per-wave softmax & O accumulators (m = -1e30f for NaN-free empty-row safety)
     R4_V_MOV_B32_LIT     8, 0xF149F2CA              ; m = -1e30f
     R4_V_MOV_B32_E32     9, R_IMM(0)                ; l = 0.0f
     %assign _r 32
@@ -1051,7 +1054,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     15, 26, 15
     R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 11         ; v15 = inv_q_scale
 
-    ; Quantize Q -> FP8 E4M3 in v[16:23] (8 VGPRs!)
+    ; Quantize Q -> FP8 E4M3 in v[16:23] (8 VGPRs)
     %assign _p 0
     %rep 8
     R4_V_MUL_F32_E32     (64 + 4*_p + 0), R_VSRC(64 + 4*_p + 0), 15
@@ -1637,7 +1640,7 @@ times (256 - 64) db 0
     %endrep
 %endif
 
-    ; Sum P (unscaled!) -> update l = l * alpha + l_tile
+    ; Sum P (unscaled) -> update l = l * alpha + l_tile
     R4_V_ADD_F32_E32     14, R_VSRC(64), 65
     R4_V_ADD_F32_E32     15, R_VSRC(66), 67
     R4_V_ADD_F32_E32     11, R_VSRC(68), 69
@@ -1700,7 +1703,7 @@ times (256 - 64) db 0
 %endif
 
 
-    ; Compute per-row pv_max across all 32 keys (Pv >= 0 always!) -> p_scale[0..7] in s[32:39]
+    ; Compute per-row pv_max across all 32 keys (Pv >= 0 always) -> p_scale[0..7] in s[32:39]
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(64), 65
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(66), 67
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(68), 69
@@ -1756,7 +1759,7 @@ times (256 - 64) db 0
     %endrep
 %endif
 
-    ; Quantize Pv -> FP8 E4M3 in v[64:71] (lane_half=0 holds all 32 keys, lane_half=1 zeroed!)
+    ; Quantize Pv -> FP8 E4M3 in v[64:71] (lane_half=0 holds all 32 keys, lane_half=1 zeroed)
 %ifdef P7X_PK
     %assign _r 0
     %rep 4
@@ -1847,7 +1850,7 @@ times (256 - 64) db 0
     PV_ACC_T             56, 96
 %endif
 %else
-    ; Pipelined 4 d-tiles: overlap next PV_LOAD_DT between WMMA and FMAC (hides WMMA RAW + LDS latency!)
+    ; Pipelined 4 d-tiles: next PV_LOAD_DT issued between WMMA and FMAC
     PV_LOAD_DT           0
     R4_S_WAIT_DSCNT      0
     PV_PERM_WMMA
@@ -1866,7 +1869,7 @@ times (256 - 64) db 0
 
     R4_S_WAIT_DSCNT      0
     PV_PERM_WMMA
-    ; (WMMA -> VALU guard: v_nop at the end of PV_PERM_WMMA replaces the former 2x s_nop 15 here)
+    ; (WMMA -> VALU guard: the v_nop at the end of PV_PERM_WMMA)
     PV_ACC               56
 %endif
 

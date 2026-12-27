@@ -12,7 +12,7 @@
 ;   - 30x Gated DeltaNet (B=4 batched k_delta128_b4 + k_conv4_silu_b4)
 ;   - 10x Full Attention with partial RoPE + causal B=4 GQA
 ;   - 256-expert top-8 DP4A MoE + BF16 routers + shared expert
-;   - Layer-40 MTP=3 with compact 64K Q4_0 draft head + 0ms 5-slot rollback
+;   - Layer-40 MTP=3 with compact 64K Q4_0 draft head + 5-slot checkpoint rollback
 ;   - Direct MEC HQD batched PM4 submission (barrier=0 concurrent wave launch)
 ;     + sub-microsecond fence spin-poll (zero Linux, zero amdgpu.ko, zero ROCm)
 ; ============================================================================
@@ -65,11 +65,11 @@
 %define Q4_HT_SIZE              524288
 %define Q4_HT_MASK              524287
 %define Q4_FIB_MULT_64          0x9E3779B97F4A7C15
-%define Q4_MAX_BATCH_DISPS      1400        ; entire B=4 (~1137 disps) fits in 1 kick!
+%define Q4_MAX_BATCH_DISPS      1400        ; the largest schedule has 1,162 dispatches
 %define Q4_NUM_KERNELS          55
 
-; --- VRAM Layout inside 24.97 GiB Flat Huge-Page Window (VA = M2_VA_BASE + off) ---
-%define Q4_VRAM_ARENA_OFF       0x02000000  ; 2 MiB: 40 kernels + host exchange + 1 MiB kernarg ring
+; --- VRAM Layout inside 24.97 GiB Flat 2 MiB-Page Window (VA = M2_VA_BASE + off) ---
+%define Q4_VRAM_ARENA_OFF       0x02000000  ; 2 MiB: 55 kernels + host exchange + 1 MiB kernarg ring
 %define Q4_VRAM_STATE_OFF       0x02200000  ; 512 MiB: 5x 64 MiB checkpoint slots + KV + B=4 activations
 %define Q4_VRAM_DRAFT_Q4_OFF    0x22200000  ; 72 MiB (0x04800000): 64K Q4_0 draft LM head
 %define Q4_VRAM_ROUTERS_OFF     0x26A00000  ; 42 MiB (0x02A00000): 41x BF16 MoE routers
@@ -137,7 +137,7 @@
 %define Q4_KSLOT_GEMV_Q8_B4_K256 0x14D000   ; 4 KiB (4-Row/Wave32 b128 Q8_0 B=4, K=256 hc_up, 0 B LDS)
 %define Q4_KSLOT_GEMV_Q8_B4_K8192 0x14E000  ; 4 KiB (8-Wave b128 zero-K-loop Q8_0 B=4, K=8192 hc_dn, 128 B LDS)
 
-; Kernel table indices (0..32)
+; Kernel table indices (0..54)
 %define Q4_KID_GEMV_Q8          0
 %define Q4_KID_GEMV_F32         1
 %define Q4_KID_GEMV_BF16        2
@@ -299,6 +299,71 @@ struc Q4GGTensor
 endstruc
 
 ; ============================================================================
+; The sole firmware producer retains the step across intermediate drains.
+; Each low word gives the next required plan length, including the verifier.
+%macro Q4_BEGIN_STEP 1
+    cmp dword [q4_step_open],0
+    jne q4_plan_invalid
+    cmp qword [q4_step_left],0
+    jne q4_plan_invalid
+    mov rax,[amd_m2_fence_seq]
+    mov [q4_step_fence],rax
+    mov rax,%1
+    mov [q4_step_left],rax
+    mov dword [q4_step_open],1
+%endmacro
+
+%macro Q4_STEP_DRAINED 0
+    cmp dword [q4_step_open],1
+    jne q4_plan_invalid
+    cmp qword [q4_step_left],0
+    jne q4_plan_invalid
+    cmp qword [q4_plan_rows],0
+    jne q4_plan_invalid
+    cmp dword [q4_plan_count],0
+    jne q4_plan_invalid
+    cmp dword [q4_queued_disps],0
+    jne q4_plan_invalid
+    cmp dword [q4_ka_idx],0
+    jne q4_plan_invalid
+%endmacro
+
+%macro Q4_BEGIN_PLAN 2
+    cmp dword [q4_step_open],1
+    jne q4_plan_invalid
+    cmp word [q4_step_left],%2
+    jne q4_plan_invalid
+    cmp qword [q4_plan_rows],0
+    jne q4_plan_invalid
+    cmp dword [q4_queued_disps],0
+    jne q4_plan_invalid
+    cmp dword [q4_ka_idx],0
+    jne q4_plan_invalid
+    cmp dword [q4_plan_count],0
+    jne q4_plan_invalid
+    mov dword [q4_plan_count],%2
+    lea rax,[q4_layers]
+    mov [q4_plan_layers],rax
+    lea rax,[%1]
+    mov [q4_plan_rows],rax
+%endmacro
+
+%macro Q4_END_PLAN 0
+    Q4_REQUIRE_STEP
+    cmp dword [q4_queued_disps],0
+    jne q4_plan_invalid
+    cmp dword [q4_ka_idx],0
+    jne q4_plan_invalid
+    mov rax,[amd_m2_fence_seq]
+    cmp rax,[q4_step_fence]
+    jbe q4_plan_invalid
+    mov [q4_step_fence],rax
+    shr qword [q4_step_left],16
+    mov qword [q4_plan_rows],0
+    mov qword [q4_plan_layers],0
+    mov dword [q4_plan_count],0
+%endmacro
+
 ; Console helper: q4_print_dec(rax = u64)
 ; ============================================================================
 q4_print_dec:
@@ -326,9 +391,11 @@ q4_print_dec:
     ret
 
 q4_fatal:
-    push rdi
+    and rsp,-16                         ; terminal jump from arbitrary depth
+    sub rsp,16
+    mov [rsp],rdi
     say k_q4_fatal
-    pop rax
+    mov rax,[rsp]
     call hex
     call nl
     jmp halt
@@ -609,7 +676,7 @@ q4_gg_find_tensor_req:
     add rsp,8
     ret
 .miss:
-    pop rdi
+    mov rdi,[rsp]
     call puts
     call nl
     mov rdi,0xDEAD0001
@@ -960,7 +1027,7 @@ q4_init_models:
     Q4_RESOLVE_GLOBAL t_q4_mtp_hc_down, q4_mtp_hc_down
     Q4_RESOLVE_GLOBAL t_q4_mtp_hc_up,   q4_mtp_hc_up
 
-    ; 5. Resolve all 40 trunk layers + layer 40 (MTP!)
+    ; 5. Resolve all 40 trunk layers + layer 40 (MTP)
     xor r13d,r13d                       ; il = 0..40
     xor r14d,r14d                       ; gdn_idx = 0..29
     xor r15d,r15d                       ; attn_idx = 0..10
@@ -1032,9 +1099,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_gate_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_gate_exp],rax
 
@@ -1049,9 +1118,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_up_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_up_exp],rax
 
@@ -1066,9 +1137,11 @@ q4_init_models:
     mov edx,[rax+Q4GGTensor.n]
     mov eax,[rax+Q4GGTensor.type]
     mov [rbx+Q4Layer.t_down_exps],eax
+    sub rsp,8
     push rdx
     call q4_calc_row_bytes
     pop rdx
+    lea rsp,[rsp+8]
     imul rax,rdx
     mov [rbx+Q4Layer.stride_down_exp],rax
 
@@ -1091,7 +1164,7 @@ q4_init_models:
     mov rcx,(65536 * 64)
     call q4_repack_q8_to_q4
 
-    ; 6b. Repack heavy non-MoE trunk Q8_0 projections -> Q4_0 (-702.5 MB/step DRAM!)
+    ; 6b. Repack heavy non-MoE trunk Q8_0 projections -> Q4_0 (-702.5 MB/step DRAM)
     ;     (30x GDN attn_q/out + 10x Full Attn q/k/v/out + 40x Shexp gate/up/down = 790.5 MB)
     mov r14,[gpu_bar0]
     add r14,Q4_VRAM_Q4_TRUNK_OFF        ; dst CPU BAR0 WC bump ptr
@@ -1106,7 +1179,7 @@ q4_init_models:
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]
     mov rdi,r14
-    mov [rbx+%1],r15                    ; replace with Q4_0 GPU VA!
+    mov [rbx+%1],r15                    ; replace with Q4_0 GPU VA
     mov rcx,(%2)
     call q4_repack_q8_to_q4
     add r14,((%2) * 18)
@@ -1141,7 +1214,7 @@ q4_init_models:
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]
     mov rdi,r14
-    mov [q4_output_w],r15               ; replace with Q4_0 GPU VA!
+    mov [q4_output_w],r15               ; replace with Q4_0 GPU VA
     mov rcx,(Q4_N_VOCAB * 64)
     call q4_repack_q8_to_q4
 
@@ -1158,7 +1231,7 @@ q4_init_models:
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]                ; src F32 in host RAM
     mov rdi,r14
-    mov [rbx+Q4Layer.ffn_gate_inp],r15  ; replace with BF16 GPU VA!
+    mov [rbx+Q4Layer.ffn_gate_inp],r15  ; replace with BF16 GPU VA
     mov ecx,(256 * 2048)
 .rtr_cvt:
     mov eax,[rsi]
@@ -1275,6 +1348,8 @@ q4_repack_q8_to_q4:
 ; q4_embed_token(edi = tok_id, rsi = dst_f32_2048) - Q5_K host dequant
 ; ============================================================================
 q4_embed_token:
+    cmp edi,Q4_N_VOCAB
+    jae q4_plan_invalid
     push rbx
     push r12
     push r13
@@ -1531,7 +1606,9 @@ q4_vslot:
     ret
 
 q4_vid:
+    sub rsp,8
     call q4_vslot
+    lea rsp,[rsp+8]
     test edx,edx
     jz .bad
     lea eax,[rdx-1]
@@ -1557,6 +1634,10 @@ q4_tok_init:
     test rax,rax
     jz .bad
     mov r12,[rax+8]
+    test r12,r12
+    jz .bad
+    cmp r12,262144               ; number of q4_vstrings pointers
+    ja .bad
     lea r13,[rax+16]
     mov [q4_vsize],r12
 
@@ -1588,29 +1669,45 @@ q4_tok_init:
     test rax,rax
     jz .bad
     mov r12,[rax+8]
+    test r12,r12
+    jz .bad
+    cmp r12,Q4_HT_SIZE           ; leave an empty slot for lookup termination
+    jae .bad
     lea r13,[rax+16]
     xor ebx,ebx
 .m_lp:
     mov r15,[r13]
+    cmp r15,3
+    jb .bad
+    cmp r15,513                  ; remove the separator before copying 512 bytes
+    ja .bad
     lea rsi,[r13+8]
     mov rdi,rsi
     mov rcx,r15
     mov al,' '
     repne scasb
     jne .bad
+    lea rdx,[rsi+1]
+    cmp rdi,rdx
+    je .bad
+    test rcx,rcx
+    jz .bad
     mov r14,rdi
     mov rdx,rdi
     sub rdx,rsi
     dec rdx
     call q4_vid
     shl rax,32
+    sub rsp,8
     push rax
     mov rsi,r14
     lea rdx,[r13+8+r15]
     sub rdx,rsi
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
     or r10,rax
+    sub rsp,8
     push r10
 
     lea rsi,[r13+8]
@@ -1628,6 +1725,7 @@ q4_tok_init:
     lea rsi,[q4_merge_buf]
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
 
     mov rdx,Q4_FIB_MULT_64
     imul rdx,r10
@@ -1747,6 +1845,18 @@ q4_lookup_merge:
     ret
 
 q4_encode_piece:
+; The standard prompt builder writes only to q4_tok_hist. Bound both
+; word scratch and the output, including delimiters and special IDs.
+%macro Q4_APPEND_PROMPT 0
+    cmp eax,Q4_N_VOCAB
+    jae q4_plan_invalid
+    lea rdx,[q4_tok_hist+Q4_MAX_SEQ*4]
+    cmp rdi,rdx
+    jae q4_plan_invalid
+    stosd
+%endmacro
+    cmp rcx,4096
+    ja q4_plan_invalid
     push rbx
     push r12
     push r13
@@ -1812,7 +1922,7 @@ q4_encode_piece:
     xor ebx,ebx
 .em_lp:
     mov eax,[r11+rbx*4]
-    stosd
+    Q4_APPEND_PROMPT
     inc rbx
     cmp rbx,r12
     jb .em_lp
@@ -1828,6 +1938,7 @@ q4_encode_piece:
     ret
 
 q4_encode_text_zstr:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rsi
@@ -1860,6 +1971,7 @@ q4_encode_text_zstr:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 .is_alnum:
     cmp dl,'A'
@@ -1884,6 +1996,7 @@ q4_encode_text_zstr:
     ret
 
 q4_tok_encode_chat_prompt:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rdi
@@ -1891,41 +2004,44 @@ q4_tok_encode_chat_prompt:
     mov rdi,rsi
 
     mov eax,[q4_tok_im_start]
-    stosd
+    Q4_APPEND_PROMPT
     lea rsi,[s_q4_sys_hdr]
     call q4_encode_text_zstr
     mov eax,[q4_tok_im_end]
-    stosd
+    Q4_APPEND_PROMPT
     lea rsi,[s_q4_nl_only]
     call q4_encode_text_zstr
 
     mov eax,[q4_tok_im_start]
-    stosd
+    Q4_APPEND_PROMPT
     lea rsi,[s_q4_user_nl]
     call q4_encode_text_zstr
     mov rsi,r12
     call q4_encode_text_zstr
     mov eax,[q4_tok_im_end]
-    stosd
+    Q4_APPEND_PROMPT
     lea rsi,[s_q4_nl_only]
     call q4_encode_text_zstr
     mov eax,[q4_tok_im_start]
-    stosd
+    Q4_APPEND_PROMPT
     lea rsi,[s_q4_asst_nl]
     call q4_encode_text_zstr
     mov eax,[q4_tok_think]
-    stosd
+    Q4_APPEND_PROMPT
     mov eax,[q4_tok_think_end]
-    stosd
+    Q4_APPEND_PROMPT
 
     mov rax,rdi
     sub rax,rbx
     shr rax,2
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
+%unmacro Q4_APPEND_PROMPT 0
 q4_tok_print:
+    sub rsp,8
     push rbx
     push r12
     cmp edi,Q4_N_VOCAB
@@ -1971,12 +2087,13 @@ q4_tok_print:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
 ; 4. High-Performance Batched PM4 Dispatch + Sub-Microsecond Fence Spin-Poll
 ;    Supports barrier=0 (concurrent CU wave execution) and barrier=1
-;    (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x381 before dependent dispatch)!
+;    (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x381 before dependent dispatch)
 ; ============================================================================
 
 ; q4_ring_put(rsi = PM4 dwords, ecx = count) and q4_ring_submit (the same, and kick): amd_m2_ring_append
@@ -1986,24 +2103,57 @@ q4_tok_print:
 ; arrive: they do not return then.
 ; They preserve what amd_m2_ring_append preserves (everything but rax, rdx and rsi).
 q4_ring_put:
+    sub rsp,8
     call amd_m2_ring_append
+    lea rsp,[rsp+8]
     test eax,eax
     jnz q4_ring_lost
     ret
 q4_ring_submit:
+    sub rsp,8
     call amd_m2_submit
+    lea rsp,[rsp+8]
     test eax,eax
     jnz q4_ring_lost
     ret
+q4_plan_invalid:
+    mov edi,0xE0FD
+    jmp q4_fatal
 q4_ring_lost:
     mov rdi,0xE0FE
     jmp q4_fatal
 
-; q4_flush_ring() - Trailing CS_PARTIAL_FLUSH + RELEASE_MEM + tight spin-poll!
+; q4_flush_ring() - Trailing CS_PARTIAL_FLUSH + RELEASE_MEM + tight spin-poll
+; All standard producers own the queue through one successful drain.
+; Never submit a fence for an incomplete or unscheduled batch.
+%macro Q4_REQUIRE_STEP 0
+    cmp dword [q4_step_open],1
+    jne q4_plan_invalid
+    push rax
+    movzx eax,word [q4_step_left]
+    cmp eax,[q4_plan_count]
+    jne q4_plan_invalid
+    pop rax
+%endmacro
+
+%define Q4_PREFILL_COUNT 1157
 q4_flush_ring:
-    cmp dword [q4_queued_disps],0
-    je .ret
+    Q4_REQUIRE_STEP
+    cmp qword [q4_plan_rows],0
+    je q4_plan_invalid
+    push rax
+    mov eax,[q4_plan_count]
+    test eax,eax
+    jz q4_plan_invalid
+    cmp eax,Q4_MAX_BATCH_DISPS
+    ja q4_plan_invalid
+    cmp eax,[q4_queued_disps]
+    jne q4_plan_invalid
+    cmp eax,[q4_ka_idx]
+    jne q4_plan_invalid
+    pop rax
     push rbx
+    sub rsp,8
     push r12
     push rdi
     push rsi
@@ -2015,9 +2165,11 @@ q4_flush_ring:
     push r11
 
     ; Emit trailing CS_PARTIAL_FLUSH + RELEASE_MEM fence
-    mov r12,[amd_m2_fence_seq]
-    inc r12
-    mov [amd_m2_fence_seq],r12
+    mov ecx,10
+    call amd_m2_next_fence
+    test rax,rax
+    jz q4_ring_lost
+    mov r12,rax
 
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4], 0xC0004600
@@ -2049,7 +2201,7 @@ q4_flush_ring:
 .spin_inner:
     mov rax,[rbx]
     cmp rax,r12
-    jae .fence_ok
+    je .fence_ok
     pause
     dec edx
     jnz .spin_inner
@@ -2059,6 +2211,8 @@ q4_flush_ring:
     jmp q4_fatal
 
 .fence_ok:
+    cmp r12,[amd_m2_fence_seq]
+    jne q4_plan_invalid
     mov dword [q4_queued_disps],0
     mov dword [q4_ka_idx],0
     pop r11
@@ -2070,19 +2224,25 @@ q4_flush_ring:
     pop rsi
     pop rdi
     pop r12
+    lea rsp,[rsp+8]
     pop rbx
-.ret:
     ret
 
 ; q4_ka_alloc() -> r9 = kernarg CPU ptr (BAR0 WC), [q4_cur_ka_va] = GPU VA
 ; Preserves rbx, r12..r15, rdi, rsi, rdx, rcx, r8, r10, rax
 q4_ka_alloc:
-    cmp dword [q4_queued_disps],Q4_MAX_BATCH_DISPS
-    jb .ok
-    call q4_flush_ring
-.ok:
+    Q4_REQUIRE_STEP
+    cmp qword [q4_plan_rows],0
+    je q4_plan_invalid
+    ; One fresh slot per row. Check before writing through the CPU alias.
     push rax
     mov eax,[q4_ka_idx]
+    cmp eax,Q4_MAX_BATCH_DISPS
+    jae q4_plan_invalid
+    cmp eax,[q4_plan_count]
+    jae q4_plan_invalid
+    cmp eax,[q4_queued_disps]
+    jne q4_plan_invalid
     inc dword [q4_ka_idx]
     shl rax,7                           ; * 128 bytes
     add rax,Q4_SLOT_KERNARG
@@ -2101,6 +2261,15 @@ q4_ka_alloc:
 
 ; q4_init_sh_state() - Emit invariant SH regs once + initial I$/L2/V$/K$ acquire
 q4_init_sh_state:
+    cmp dword [q4_step_open],0
+    jne q4_plan_invalid
+    cmp qword [q4_plan_rows],0
+    jne q4_plan_invalid
+    cmp dword [q4_queued_disps],0
+    jne q4_plan_invalid
+    cmp dword [q4_ka_idx],0
+    jne q4_plan_invalid
+    sub rsp,8
     push rbx
     push rbp
     mov dword [q4_last_kid], -1
@@ -2152,12 +2321,102 @@ q4_init_sh_state:
     call q4_ring_put
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
-; Lean hrx-loom PM4 dispatch with SH register state caching (15-30 DW vs 46 DW)!
+; Lean hrx-loom PM4 dispatch with SH register state caching (15-30 DW vs 46 DW)
 ; Preserves rbx, r12..r15
 q4_dispatch_b:
+    Q4_REQUIRE_STEP
+    mov r10,[q4_plan_rows]
+    test r10,r10
+    jz q4_plan_invalid
+    mov eax,[q4_queued_disps]
+    cmp eax,Q4_MAX_BATCH_DISPS
+    jae q4_plan_invalid
+    cmp eax,[q4_plan_count]
+    jae q4_plan_invalid
+    lea r10,[r10+rax*8]
+    lea r11d,[rax+1]
+    cmp r11d,[q4_ka_idx]
+    jne q4_plan_invalid
+    shl rax,7
+    add rax,Q4_SLOT_KERNARG
+    add rax,[q4_arena_va]
+    jc q4_plan_invalid
+    cmp rax,[q4_cur_ka_va]
+    jne q4_plan_invalid
+    movzx eax,word [r10+2]
+    cmp eax,edx
+    jne q4_plan_invalid
+    movzx eax,word [r10+4]
+    cmp eax,ecx
+    jne q4_plan_invalid
+    movzx eax,word [r10+6]
+    cmp eax,r8d
+    jne q4_plan_invalid
+    movzx eax,word [r10]
+    ; Low 14 bits hold a literal kernel or a byte offset in q4_layers.
+    ; Classes 1, 2 and 3 select fused gate/up, single and down experts.
+    mov r11d,eax
+    shr r11d,14
+    jz .kernel
+    and eax,0x3FFF
+    add rax,[q4_plan_layers]
+    cmp r11d,1
+    je .gate_up
+    cmp r11d,3
+    je .down
+    mov r11d,[rax]
+    mov eax,3                       ; Q4_K and Q5_K, Q6_K, IQ4_XS use slots 3 through 6
+    cmp r11d,12
+    je .kernel
+    inc eax
+    cmp r11d,13
+    je .kernel
+    inc eax
+    cmp r11d,14
+    je .kernel
+    inc eax
+    cmp r11d,23
+    jne q4_plan_invalid
+    jmp .kernel
+.gate_up:
+    ; The fused kernel gets one quantization and one 32-bit stride.
+    ; Both matrices must agree. Offsets are relative to t_gate_exps.
+    mov r11d,[rax]
+    cmp r11d,[rax+4]
+    jne q4_plan_invalid
+    mov r10,[rax+16]
+    cmp r10,[rax+24]
+    jne q4_plan_invalid
+    shr r10,32
+    jnz q4_plan_invalid
+    mov eax,40
+    cmp r11d,12
+    je .kernel
+    mov eax,46
+    cmp r11d,13
+    je .kernel
+    inc eax
+    cmp r11d,23
+    jne q4_plan_invalid
+    jmp .kernel
+.down:
+    ; The down kernel also takes its stride as a dword.
+    cmp dword [rax+28],0
+    jne q4_plan_invalid
+    mov r11d,[rax]
+    mov eax,48
+    cmp r11d,13
+    je .kernel
+    inc eax
+    cmp r11d,14
+    jne q4_plan_invalid
+.kernel:
+    cmp eax,edi
+    jne q4_plan_invalid
     push rbx
     push rbp
     lea rbx,[amd_m2_pkt_buf]
@@ -2267,7 +2526,9 @@ q4_dispatch_b:
 ; q4_run_quant_q8_1(rdi=out_q8_1, rsi=in_f32, edx=K, r9d=barrier)
 q4_run_quant_q8_1:
     mov r8d,r9d                         ; barrier
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],edx
@@ -2279,7 +2540,9 @@ q4_run_quant_q8_1:
 ; q4_run_gemv_q8(rdi=y, rsi=W, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_q8:
     mov r10d,r9d                        ; barrier
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2295,7 +2558,9 @@ q4_run_gemv_q8:
 ; q4_run_gemv_q8_b4(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_q8_b4:
     mov r11d,r9d                        ; barrier
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2334,7 +2599,9 @@ q4_run_gemv_q8_b4:
 ; q4_run_gemv_q5k(rdi=y, rsi=W_q5k, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_q5k:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2349,7 +2616,9 @@ q4_run_gemv_q5k:
 ; q4_run_gemv_q4_0_b4(rdi=y, rsi=W_q4_0, rdx=x_q8, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_q4_0_b4:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2373,7 +2642,9 @@ q4_run_gemv_q4_0_b4:
 ; q4_run_gemv_q4_0(rdi=y, rsi=W_q4_0, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_q4_0:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2389,7 +2660,9 @@ q4_run_gemv_q4_0:
 ; q4_run_gemv_f32(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_f32:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2406,7 +2679,9 @@ q4_run_gemv_f32:
 ; q4_run_gemv_f32_b4(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_f32_b4:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2424,7 +2699,9 @@ q4_run_gemv_f32_b4:
 ; q4_run_gemv_bf16(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier)
 q4_run_gemv_bf16:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2441,7 +2718,9 @@ q4_run_gemv_bf16:
 ; q4_run_gemv_bf16_b4(rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride)
 q4_run_gemv_bf16_b4:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2742,15 +3021,178 @@ q4_hc_b4_body:
     ret
 
 ; ============================================================================
+; Admission schedule for a standard 40-layer, single-token prefill.
+; Each row is kernel, groups, threads, barrier. Tagged IDs reference
+; a GGML quantization field in the immutable layer metadata.
+; Row i owns argument slot i until the trailing fence is acknowledged.
+%macro Q4_PLAN_MIX 1
+    dw 7,4,256,1, 0,%1,32,1, 18,1,256,1, 0,4096,32,1, 8,8,256,1
+%endmacro
+align 8, db 0
+q4_prefill_rows:
+    dw 23,8,256,1
+%assign Q4_PLAN_LAYER 0
+%rep 40
+%if Q4_PLAN_LAYER == 1
+    ; PLE
+    dw 2,8192,32,1, 2,2048,32,0, 7,4,256,1, 7,4,256,0
+    dw 10,4,256,1, 7,4,256,1, 11,32,256,1
+%endif
+    Q4_PLAN_MIX 130
+%if (Q4_PLAN_LAYER & 3) == 3
+    ; Full attention
+    dw 31,2048,32,1, 31,128,32,0, 31,128,32,0, 14,18,256,1
+    dw 52,16,32,1, 24,128,32,1, 31,512,32,1
+%else
+    ; DeltaNet
+    dw 31,3072,32,1, 0,32,32,0, 12,32,256,1, 13,32,128,1, 31,512,32,1
+%endif
+    dw 9,32,256,1
+    Q4_PLAN_MIX 130
+    ; Routed and shared experts
+    dw 2,256,32,1, 31,128,32,0, 31,128,32,0, 1,1,32,0
+    dw 16,1,256,1, 17,2,256,0
+    dw 0x8000 + Q4_PLAN_LAYER*Q4Layer_size + Q4Layer.t_gate_exps,4096,32,1
+    dw 0x8000 + Q4_PLAN_LAYER*Q4Layer_size + Q4Layer.t_up_exps,4096,32,0
+    dw 31,512,32,0, 17,16,256,1
+    dw 0x8000 + Q4_PLAN_LAYER*Q4Layer_size + Q4Layer.t_down_exps,2048,32,1
+    dw 9,32,256,1
+%assign Q4_PLAN_LAYER Q4_PLAN_LAYER+1
+%endrep
+%undef Q4_PLAN_LAYER
+    ; Save hidden state, final mix, logits and argmax
+    dw 27,8,256,1
+    Q4_PLAN_MIX 128
+    dw 31,62080,32,1, 20,256,256,1, 21,1,256,1
+%unmacro Q4_PLAN_MIX 1
+%if ($ - q4_prefill_rows) != Q4_PREFILL_COUNT * 8 || Q4_PREFILL_COUNT > Q4_MAX_BATCH_DISPS
+%error "bad prefill schedule size"
+%endif
+
+; Layer 40 has a shared prefix. A KV-only update ends just after
+; saving the hidden state. Drafting also requires the LM head.
+%define Q4_MTP_KV_COUNT 38
+%define Q4_MTP_COUNT 45
+%macro Q4_MTP_MIX 1
+    dw 7,4,256,1, 25,%1,32,1, 18,1,256,1, 25,8192,32,1, 8,8,256,1
+%endmacro
+q4_mtp_rows:
+    dw 7,1,256,1, 7,4,256,0, 26,3,256,1, 25,2048,32,1
+%rep 3
+    dw 25,2048,32,0
+%endrep
+    Q4_MTP_MIX 260
+    dw 25,8192,32,1, 25,512,32,0, 25,512,32,0, 14,18,256,1
+    dw 52,16,32,1, 24,128,32,1, 25,2048,32,1, 9,32,256,1
+    Q4_MTP_MIX 260
+    dw 2,256,32,1, 25,512,32,0, 25,512,32,0, 1,1,32,0
+    dw 16,1,256,1, 17,2,256,0
+    dw 0x8000 + 40*Q4Layer_size + Q4Layer.t_gate_exps,4096,32,1
+    dw 0x8000 + 40*Q4Layer_size + Q4Layer.t_up_exps,4096,32,0
+    dw 25,2048,32,0, 17,16,256,1
+    dw 0x8000 + 40*Q4Layer_size + Q4Layer.t_down_exps,2048,32,1
+    dw 9,32,256,1, 27,8,256,1
+%if ($ - q4_mtp_rows) != Q4_MTP_KV_COUNT*8
+%error "bad MTP KV prefix"
+%endif
+    Q4_MTP_MIX 256
+    dw 44,512,64,1, 45,1,256,1
+%unmacro Q4_MTP_MIX 1
+%if ($ - q4_mtp_rows) != Q4_MTP_COUNT*8 || Q4_MTP_COUNT > Q4_MAX_BATCH_DISPS
+%error "bad MTP schedule"
+%endif
+
+; Standard four-token verifier. The normalization starting a layer
+; can be fused into the previous combine only after the PLE block.
+%define Q4_B4_COUNT 1162
+%macro Q4_B4_MIX 1
+    dw 54,%1,256,1, 18,4,256,1, 53,2048,32,1, 8,32,256,1
+%endmacro
+q4_b4_rows:
+    dw 23,32,256,1
+%assign Q4_PLAN_LAYER 0
+%rep 40
+%if Q4_PLAN_LAYER == 1
+    dw 2,8192,32,1, 2,2048,32,0
+%rep 3
+    dw 2,8192,32,0, 2,2048,32,0
+%endrep
+    dw 7,4,256,1
+%rep 7
+    dw 7,4,256,0
+%endrep
+    dw 10,4,256,1
+%rep 3
+    dw 10,4,256,0
+%endrep
+    dw 7,4,256,1
+%rep 3
+    dw 7,4,256,0
+%endrep
+%rep 4
+    dw 27,72,256,1, 11,32,256,1
+%endrep
+%endif
+%if Q4_PLAN_LAYER < 2
+    dw 7,16,256,1
+%endif
+    Q4_B4_MIX 260
+%if (Q4_PLAN_LAYER & 3) == 3
+    dw 50,8192,64,1, 50,512,64,0, 50,512,64,0, 14,18,256,1
+%rep 3
+    dw 14,18,256,0
+%endrep
+    dw 52,64,32,1, 24,512,32,1, 50,2048,64,1
+%else
+    dw 50,12288,64,1, 51,64,64,0, 30,32,256,1
+    dw 41,256,32,1, 42,128,32,1, 50,2048,64,1
+%endif
+    dw 32,16,256,1
+    Q4_B4_MIX 260
+    dw 50,512,64,1, 50,512,64,0, 2,256,32,0, 1,1,32,0
+    dw 16,4,256,1, 17,8,256,0, 37,1,32,1, 36,2048,32,0
+    dw 0x4000 + Q4_PLAN_LAYER*Q4Layer_size + Q4Layer.t_gate_exps,16384,32,1
+    dw 24,512,32,1
+    dw 0xC000 + Q4_PLAN_LAYER*Q4Layer_size + Q4Layer.t_down_exps,2048,32,1
+%if Q4_PLAN_LAYER == 0
+    dw 9,128,256,1
+%else
+    dw 32,16,256,1
+%endif
+%assign Q4_PLAN_LAYER Q4_PLAN_LAYER+1
+%endrep
+%undef Q4_PLAN_LAYER
+    dw 27,32,256,1
+    Q4_B4_MIX 256
+    dw 43,1940,64,1, 45,4,256,1
+%unmacro Q4_B4_MIX 1
+%if ($ - q4_b4_rows) != Q4_B4_COUNT*8 || Q4_B4_COUNT > Q4_MAX_BATCH_DISPS
+%error "bad verifier schedule"
+%endif
+; q4_dispatch_b also assembles in the isolated ring harness.
+; Keep its displacements tied to the actual layer structure.
+%if Q4Layer.t_up_exps - Q4Layer.t_gate_exps != 4 || Q4Layer.stride_gate_exp - Q4Layer.t_gate_exps != 16
+%error "wrong gate/up offsets"
+%endif
+%if Q4Layer.stride_up_exp - Q4Layer.t_gate_exps != 24 || Q4Layer.stride_down_exp - Q4Layer.t_down_exps != 24
+%error "wrong expert stride offsets"
+%endif
+%if 41*Q4Layer_size > 0x4000
+%error "layer offset overlaps the expert class"
+%endif
+
 ; 6. B=1 Prefill Forward Pass: q4_forward_token(edi = tok_id, esi = pos) -> eax
 ; ============================================================================
 q4_forward_token:
+    cmp esi,Q4_MAX_SEQ
+    jae q4_plan_invalid
     push rbx
     push r12
     push r13
     push r14
     push r15
 
+    Q4_BEGIN_PLAN q4_prefill_rows, Q4_PREFILL_COUNT
     mov r12d,edi
     mov r13d,esi
     mov rbx,[q4_state_va]
@@ -3232,6 +3674,7 @@ q4_forward_token:
     Q4_ENQ Q4_KID_ARGMAX_S2, 1, 256, 1
 
     call q4_flush_ring
+    Q4_END_PLAN
 
     mov rax,[q4_arena_cpu]
     mov eax,[rax+Q4_SLOT_HOST_ARGMAX]
@@ -3247,6 +3690,17 @@ q4_forward_token:
 ; 7. Layer-40 MTP Draft Step: q4_mtp_step(edi=tok_id, esi=pos, rdx=h_in_va, ecx=do_lm_head)
 ; ============================================================================
 q4_mtp_step:
+    cmp esi,Q4_MAX_SEQ
+    jae q4_plan_invalid
+    cmp ecx,1
+    ja q4_plan_invalid
+    test ecx,ecx
+    jz .kv
+    Q4_BEGIN_PLAN q4_mtp_rows, Q4_MTP_COUNT
+    jmp .start
+.kv:
+    Q4_BEGIN_PLAN q4_mtp_rows, Q4_MTP_KV_COUNT
+.start:
     push rbx
     push r12
     push r13
@@ -3256,6 +3710,7 @@ q4_mtp_step:
     mov r12d,edi
     mov r13d,esi
     mov r14,rdx
+    sub rsp,8
     push rcx                            ; [rsp] = do_lm_head
     mov rbx,[q4_state_va]
 
@@ -3595,6 +4050,7 @@ q4_mtp_step:
     Q4_ENQ Q4_KID_COPY_F32, (Q4_HC_DIM >> 10), 256, 1
 
     pop rcx                             ; do_lm_head
+    lea rsp,[rsp+8]
     test ecx,ecx
     jz .mtp_sync
 
@@ -3604,7 +4060,7 @@ q4_mtp_step:
     mov ecx,256
     call q4_run_hc_mix_q5k
 
-    ; B3: Chunked R=128 64K Q4_0 Draft LM Head (512 WGs, 603 GB/s!) + Stage-2 Argmax!
+    ; B3: Chunked R=128 64K Q4_0 Draft LM Head (512 WGs) + Stage-2 Argmax
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -3633,6 +4089,7 @@ q4_mtp_step:
 
 .mtp_sync:
     call q4_flush_ring
+    Q4_END_PLAN
 
     mov rax,[q4_arena_cpu]
     mov eax,[rax+Q4_SLOT_HOST_ARGMAX]
@@ -3646,9 +4103,14 @@ q4_mtp_step:
 
 ; ============================================================================
 ; 8. B=4 Batched Trunk Verification: q4_forward_batch4(rdi=&toks[4], esi=base_pos)
-;    Reads all Q8_0 / BF16 weights ONCE for 4 tokens, writes 4 checkpoint slots!
+;    Reads all Q8_0 / BF16 weights ONCE for 4 tokens, writes 4 checkpoint slots
 ; ============================================================================
 q4_forward_batch4:
+    cmp esi,Q4_MAX_SEQ-4
+    ja q4_plan_invalid
+    cmp dword [q4_cur_slot],5
+    jae q4_plan_invalid
+    Q4_BEGIN_PLAN q4_b4_rows, Q4_B4_COUNT
     push rbx
     push r12
     push r13
@@ -3681,7 +4143,7 @@ q4_forward_batch4:
     cmp r14d,4
     jb .b4_emb
 
-    ; 2. Compute 4 target checkpoint slot bases (cur_slot + 1..4) % 5 (100% PIC!)
+    ; 2. Compute 4 target checkpoint slot bases (cur_slot + 1..4) % 5 (100% PIC)
     mov ecx,[q4_cur_slot]
     xor r8d,r8d
     lea r10,[q4_b4_slots]
@@ -3913,6 +4375,9 @@ q4_forward_batch4:
     mov [r9+0x38],rdx
     Q4_ENQ Q4_KID_CONV4_SILU_B4, (Q4_SSM_CONV_DIM / 256), 256, 1
 
+    ; Both kernels consume the same fields. Populate independent
+    ; argument slots without reading back write-combined memory.
+%macro Q4_DELTA_ARGS 0
     call q4_ka_alloc
     mov eax,[r15+Q4Layer.state_idx]
     shl rax,21
@@ -3945,8 +4410,12 @@ q4_forward_batch4:
     mov rdx,[q4_b4_bases+24]
     add rdx,rax
     mov [r9+0x58],rdx
+%endmacro
+    Q4_DELTA_ARGS
     Q4_ENQ Q4_KID_DELTA128_B4_FAST, 256, 32, 1
+    Q4_DELTA_ARGS
     Q4_ENQ Q4_KID_GDN_NORM_GATE_Q8, 128, 32, 1
+%unmacro Q4_DELTA_ARGS 0
 
     lea rdi,[rbx+Q4_ACT_BLOCK_OUT]
     mov rsi,[r15+Q4Layer.attn_out]
@@ -4089,7 +4558,7 @@ q4_forward_batch4:
     mov ecx,260
     call q4_run_hc_mix_b4_after_norm
 
-    ; Batched Shared Expert Gate/Up (Q4_0) + BF16 Router + Shexp Gate Inp IN PARALLEL!
+    ; Batched Shared Expert Gate/Up (Q4_0) + BF16 Router + Shexp Gate Inp IN PARALLEL
     lea rdi,[rbx+Q4_ACT_SHEXP_G]
     mov rsi,[r15+Q4Layer.ffn_gate_shexp]
     lea rdx,[rbx+Q4_ACT_CUR_Q8]
@@ -4150,7 +4619,7 @@ q4_forward_batch4:
     mov [r9+0x20],rdx
     Q4_ENQ Q4_KID_SWIGLU, ((4 * Q4_N_FF_SHEXP) / 256), 256, 0
 
-    ; Deduplicate 4x8 MoE expert IDs + Shared Expert Down (Q4_0) IN PARALLEL!
+    ; Deduplicate 4x8 MoE expert IDs + Shared Expert Down (Q4_0) IN PARALLEL
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -4173,7 +4642,7 @@ q4_forward_batch4:
     mov r10d,640
     call q4_run_gemv_q4_0_b4
 
-    ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU (reads each unique expert ONCE across B=4!)
+    ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU (reads each unique expert ONCE across B=4)
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -4204,7 +4673,7 @@ q4_forward_batch4:
     mov r9d,1
     call q4_run_quant_q8_1
 
-    ; ONE Deduplicated B=4 MoE Down-Reduce across ALL 4 tokens (reads each unique expert ONCE!)
+    ; ONE Deduplicated B=4 MoE Down-Reduce across ALL 4 tokens (reads each unique expert ONCE)
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_MOE_OUT]
     mov [r9+0x00],rdx
@@ -4228,7 +4697,7 @@ q4_forward_batch4:
     mov r8d,1
     call q4_run_moe_dn_by_type
 
-    ; Post-FFN: Layer 0 uses k_hc_combine; Layers 1..39 fuse next hc_norm!
+    ; Post-FFN: Layer 0 uses k_hc_combine; Layers 1..39 fuse next hc_norm
     test r14d,r14d
     jnz .b4_post_ffn_fused
 
@@ -4290,7 +4759,7 @@ q4_forward_batch4:
     mov ecx,256
     call q4_run_hc_mix_b4_after_norm
 
-    ; B3: Chunked R=128 248K Q4_0 LM Head (1940 WGs, 577 GB/s!) + 1-dispatch Stage-2 Argmax!
+    ; B3: Chunked R=128 248K Q4_0 LM Head (1940 WGs) + 1-dispatch Stage-2 Argmax
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -4319,6 +4788,7 @@ q4_forward_batch4:
     Q4_ENQ Q4_KID_ARGMAX_PARTIALS, 4, 256, 1
 
     call q4_flush_ring
+    Q4_END_PLAN
 
     pop r15
     pop r14
@@ -4332,6 +4802,8 @@ q4_forward_batch4:
 ; ============================================================================
 
 q4_load_one_kernel:
+    cmp dword [q4_step_open],0
+    jne q4_plan_invalid
     push rbx
     mov eax,edi
     shl rax,4
@@ -4358,6 +4830,8 @@ q4_load_one_kernel:
 
 ; q4_run_prompt(rdi = prompt_zstr, esi = max_gen)
 q4_run_prompt:
+    cmp dword [q4_step_open],0
+    jne q4_plan_invalid
     push rbx
     push r12
     push r13
@@ -4365,6 +4839,7 @@ q4_run_prompt:
     push r15
     sub rsp,32                          ; [rsp+0]=ticks_acc, [rsp+8]=pm_last, [rsp+16]=max_gen, [rsp+24]=prompt_ptr
     mov [rsp+24],rdi
+    mov esi,esi                        ; max_gen is a 32-bit argument
     mov [rsp+16],rsi
 
     ; Reset recurrent/conv state slot 0 (64 MiB) + pointers
@@ -4396,6 +4871,10 @@ q4_run_prompt:
     mov rdi,[rsp+24]
     lea rsi,[q4_tok_hist]
     call q4_tok_encode_chat_prompt
+    test rax,rax
+    jz q4_plan_invalid
+    cmp rax,Q4_MAX_SEQ
+    ja q4_plan_invalid
     mov r13,rax                         ; n_prompt
 
     say k_q4_prefill
@@ -4403,6 +4882,14 @@ q4_run_prompt:
     ; Prefill prompt tokens (pos = 0 .. n_prompt - 1) + populate blk.40 MTP KV cache
     xor r14d,r14d
 .pf_lp:
+    lea rax,[r14+1]
+    cmp rax,r13
+    je .last_prompt
+    Q4_BEGIN_STEP (Q4_PREFILL_COUNT | (Q4_MTP_KV_COUNT << 16))
+    jmp .prefill
+.last_prompt:
+    Q4_BEGIN_STEP Q4_PREFILL_COUNT
+.prefill:
     lea rax,[q4_tok_hist]
     mov edi,[rax+r14*4]
     mov esi,r14d
@@ -4417,9 +4904,11 @@ q4_run_prompt:
     mov esi,r14d
     mov rdx,[q4_state_va]
     add rdx,Q4_ACT_H_MTP
-    xor ecx,ecx                         ; do_lm_head = 0 (KV only!)
+    xor ecx,ecx                         ; do_lm_head = 0 (KV only)
     call q4_mtp_step
 .pf_no_mtp:
+    Q4_STEP_DRAINED
+    mov dword [q4_step_open],0
     inc r14d
     cmp r14,r13
     jb .pf_lp
@@ -4441,6 +4930,10 @@ q4_run_prompt:
 
     xor r12d,r12d                       ; decoded count
 .dec_lp:
+    cmp r12,[rsp+16]
+    jae .dec_done
+    cmp r15d,Q4_N_VOCAB
+    jae q4_plan_invalid
     cmp r15d,Q4_EOS_ID
     je .dec_done
     cmp r15d,[q4_tok_im_end]
@@ -4448,7 +4941,27 @@ q4_run_prompt:
     cmp r15d,Q4_PLE_EOS_ID
     je .dec_done
 
-    ; Emit t_0 (verified!)
+    ; The first draft reads the preceding position. Reserve the full
+    ; four-token window before printing or writing speculative history.
+    test r14d,r14d
+    jz q4_plan_invalid
+    cmp r14d,Q4_MAX_SEQ-4
+    ja q4_plan_invalid
+    cmp dword [q4_cur_slot],5
+    jae q4_plan_invalid
+    cmp qword [q4_plan_rows],0
+    jne q4_plan_invalid
+    cmp dword [q4_queued_disps],0
+    jne q4_plan_invalid
+    cmp dword [q4_ka_idx],0
+    jne q4_plan_invalid
+
+    cmp dword [q4_step_open],0
+    jne q4_plan_invalid
+    cmp qword [q4_step_left],0
+    jne q4_plan_invalid
+
+    ; Emit t_0 (verified)
     lea rax,[q4_tok_hist]
     mov [rax+r14*4],r15d
     mov [q4_batch_toks+0],r15d
@@ -4458,12 +4971,15 @@ q4_run_prompt:
     cmp r12,[rsp+16]
     jae .dec_done
 
+    Q4_BEGIN_STEP (Q4_MTP_COUNT * 0x100010001 | (Q4_B4_COUNT << 48))
     ; Draft d_1, d_2, d_3 using blk.40 MTP + 64K Q4_0 draft head
     mov edi,[q4_batch_toks+0]
     lea esi,[r14d-1]
     mov rdx,[q4_h_mtp_ptr]
     mov ecx,1
     call q4_mtp_step
+    cmp eax,65536                       ; draft vocabulary
+    jae q4_plan_invalid
     mov [q4_batch_toks+4],eax
     lea rdx,[q4_tok_hist]
     mov [rdx+r14*4+4],eax
@@ -4474,6 +4990,8 @@ q4_run_prompt:
     add rdx,Q4_ACT_H_MTP
     mov ecx,1
     call q4_mtp_step
+    cmp eax,65536                       ; draft vocabulary
+    jae q4_plan_invalid
     mov [q4_batch_toks+8],eax
     lea rdx,[q4_tok_hist]
     mov [rdx+r14*4+8],eax
@@ -4484,17 +5002,20 @@ q4_run_prompt:
     add rdx,Q4_ACT_H_MTP
     mov ecx,1
     call q4_mtp_step
+    cmp eax,65536                       ; draft vocabulary
+    jae q4_plan_invalid
     mov [q4_batch_toks+12],eax
     lea rdx,[q4_tok_hist]
     mov [rdx+r14*4+12],eax
 
-    ; Verify [t_0, d_1, d_2, d_3] in ONE B=4 Batched DP4A Trunk Pass!
+    ; Verify [t_0, d_1, d_2, d_3] in ONE B=4 Batched DP4A Trunk Pass
     lea rdi,[q4_batch_toks]
     mov esi,r14d
     call q4_forward_batch4
+    Q4_STEP_DRAINED
     inc qword [q4_mtp_steps]
 
-    ; Update PM timer accumulator after each MTP step (prevents 24-bit wrap!)
+    ; Update PM timer accumulator after each MTP step (prevents 24-bit wrap)
     mov dx,[timer_port]
     test dx,dx
     jz .no_tmr1
@@ -4509,6 +5030,20 @@ q4_run_prompt:
     ; Count accepted drafts k (0..3) in ebx
     mov r8,[q4_arena_cpu]
     add r8,Q4_SLOT_HOST_ARGMAX
+    ; Snapshot all four results after the drain. Do not reread the GPU
+    ; buffer across output calls or use a malformed ID as an embedding.
+    mov rax,[r8]
+    mov rdx,[r8+8]
+    lea r8,[q4_b4_votes]
+    mov [r8],rax
+    mov [r8+8],rdx
+%assign _vote 0
+%rep 4
+    cmp dword [r8+_vote*4],Q4_N_VOCAB
+    jae q4_plan_invalid
+%assign _vote (_vote + 1)
+%endrep
+%undef _vote
     xor ebx,ebx
     mov eax,[r8+0]
     cmp eax,[q4_batch_toks+4]
@@ -4523,50 +5058,36 @@ q4_run_prompt:
     jne .acc_done
     inc ebx
 .acc_done:
-    ; Emit accepted draft tokens d_1..d_k (100% PIC!)
+    ; A terminal prefix needs no next checkpoint. On a continuing
+    ; step a failed KV update or invalid slot must suppress draft output.
     xor ecx,ecx
-.emit_lp:
+.scan_lp:
     cmp ecx,ebx
-    jae .emit_done
+    jae .continuing
     lea r9,[q4_batch_toks]
     mov eax,[r9+4+rcx*4]
     cmp eax,Q4_EOS_ID
-    je .dec_done
+    je .terminal
     cmp eax,[q4_tok_im_end]
-    je .dec_done
+    je .terminal
     cmp eax,Q4_PLE_EOS_ID
-    je .dec_done
-    push rcx
-    push rbx
-    push r8
-    mov edi,eax
-    call q4_tok_print
-    pop r8
-    pop rbx
-    pop rcx
-    inc r12d
-    cmp r12,[rsp+16]
-    jae .dec_done
+    je .terminal
     inc ecx
-    jmp .emit_lp
-.emit_done:
+    lea rax,[r12+rcx]
+    cmp rax,[rsp+16]
+    jb .scan_lp
+.terminal:
+    mov ebx,ecx
+    mov r15d,Q4_EOS_ID
+    jmp .emit
+.continuing:
     mov r15d,[r8+rbx*4]
-
-    ; === 0.000 ms O(1) Checkpoint Commit for EVERY k in {0, 1, 2, 3}! ===
-    lea r9,[q4_b4_slots]
-    mov eax,[r9+rbx*4]
-    mov [q4_cur_slot],eax
-    lea r9,[q4_b4_bases]
-    mov rax,[r9+rbx*8]
-    mov [q4_gdn_cur],rax
-    lea rdx,[rax+Q4_ST_GDN_CONV]
-    mov [q4_conv_cur],rdx
-    lea rdx,[rax+Q4_ST_PLE_CONV]
-    mov [q4_ple_cur],rdx
 
     ; If k == 3, populate blk.40 KV at r14+2 with (d_3, ACT_H_TRUNK[2], do_lm_head=0)
     cmp ebx,3
     jne .skip_kv3
+    mov qword [q4_step_left],Q4_MTP_KV_COUNT
+    sub rsp,8
     push rbx
     mov edi,[q4_batch_toks+12]
     lea esi,[r14d+2]
@@ -4575,13 +5096,58 @@ q4_run_prompt:
     xor ecx,ecx
     call q4_mtp_step
     pop rbx
+    lea rsp,[rsp+8]
 .skip_kv3:
+    ; Commit only after the extra KV write, if needed. Recompute the
+    ; selected slot and compare its address before publishing any cursor.
+    Q4_STEP_DRAINED
+    mov ecx,[q4_cur_slot]
+    lea ecx,[rcx+rbx+1]
+    cmp ecx,5
+    jb .no_wrap
+    sub ecx,5
+.no_wrap:
+    lea r9,[q4_b4_slots]
+    cmp ecx,[r9+rbx*4]
+    jne q4_plan_invalid
+    mov eax,ecx
+    shl rax,26
+    add rax,[q4_state_va]
+    jc q4_plan_invalid
+    lea r9,[q4_b4_bases]
+    cmp rax,[r9+rbx*8]
+    jne q4_plan_invalid
+    mov [q4_cur_slot],ecx
+    mov [q4_gdn_cur],rax
+    lea rdx,[rax+Q4_ST_GDN_CONV]
+    mov [q4_conv_cur],rdx
+    lea rdx,[rax+Q4_ST_PLE_CONV]
+    mov [q4_ple_cur],rdx
     mov rax,rbx
     shl rax,15
     add rax,[q4_state_va]
     add rax,Q4_ACT_H_TRUNK
     mov [q4_h_mtp_ptr],rax
     lea r14d,[r14d+ebx+1]
+.emit:
+    mov dword [q4_step_open],0
+    xor ecx,ecx
+.emit_lp:
+    cmp ecx,ebx
+    jae .emit_done
+    lea r9,[q4_batch_toks]
+    mov edi,[r9+4+rcx*4]
+    push rcx
+    push rbx
+    call q4_tok_print
+    pop rbx
+    pop rcx
+    inc r12d
+    inc ecx
+    jmp .emit_lp
+.emit_done:
+    cmp r15d,Q4_EOS_ID
+    je .dec_done
     jmp .dec_lp
 
 .dec_done:
@@ -4613,17 +5179,21 @@ q4_run_prompt:
     xor edx,edx
     mov rcx,100
     div rcx
+    sub rsp,8
     push rdx
     call q4_print_dec
     mov al,'.'
     call emit
     pop rax
+    lea rsp,[rsp+8]
     cmp rax,10
     jae .no_lead0
+    sub rsp,8
     push rax
     mov al,'0'
     call emit
     pop rax
+    lea rsp,[rsp+8]
 .no_lead0:
     call q4_print_dec
     say k_q4_stat_unit
@@ -4643,17 +5213,21 @@ q4_run_prompt:
     xor edx,edx
     mov rcx,100
     div rcx
+    sub rsp,8
     push rdx
     call q4_print_dec
     mov al,'.'
     call emit
     pop rax
+    lea rsp,[rsp+8]
     cmp rax,10
     jae .acc_nl0
+    sub rsp,8
     push rax
     mov al,'0'
     call emit
     pop rax
+    lea rsp,[rsp+8]
 .acc_nl0:
     call q4_print_dec
     call nl
@@ -4699,11 +5273,13 @@ amd_qwen4_run:
     mov dword [q4_ka_idx],0
 
 %macro Q4_LOAD_K 3
-    mov edi,%1
-    mov esi,%2
-    lea rdx,[%3]
-    mov ecx,%3_SZ
-    call q4_load_one_kernel
+%if %2 == Q4_KSLOT_HC_COMB_NORM
+    M2_Q4_UPLOAD %1,%2,0x2000,%3
+%elif %2 == Q4_KSLOT_DELTA128_B4
+    M2_Q4_UPLOAD %1,%2,0x4000,%3
+%else
+    M2_Q4_UPLOAD %1,%2,0x1000,%3
+%endif
 %endmacro
 
     Q4_LOAD_K Q4_KID_GEMV_Q8,      Q4_KSLOT_GEMV_Q8,      q4_bk_gemv_q8
@@ -4762,6 +5338,7 @@ amd_qwen4_run:
     Q4_LOAD_K Q4_KID_GEMV_Q8_B4_K256,  Q4_KSLOT_GEMV_Q8_B4_K256,  q4_bk_gemv_q8_b4_k256
     Q4_LOAD_K Q4_KID_GEMV_Q8_B4_K8192, Q4_KSLOT_GEMV_Q8_B4_K8192, q4_bk_gemv_q8_b4_k8192
 
+    M2_Q4_COVERED
     sfence
     call amd_hdp_flush
     call q4_init_sh_state

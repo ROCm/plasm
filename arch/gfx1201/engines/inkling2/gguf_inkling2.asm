@@ -940,7 +940,7 @@ inkling2_load_model:
 .layers_done:
     ; Allocate KV cache: 40 SWA + 8 Full slots x IK_MAX_SLOTS x (K + V)
     ;   g_kv8 == 0: F16 (2048 B/pos)
-    ;   g_kv8 != 0: 8.5-bit affine KV8 (1088 B/pos, 1.88x smaller)
+    ;   g_kv8 != 0: FAST8/HINT8 H_128 KV8 (1040 B/pos, 1.97x smaller)
     cmp dword [g_kv8],0
     jne .kv_alloc_kv8
     mov rax,IK_N_SWA_SLOTS * IK_MAX_SLOTS * IK_SWA_SLOT_BYTES * 2

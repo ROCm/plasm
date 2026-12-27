@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/glm53_flash/glm53_consts.inc
 ; GLM-5.3-Flash (amd/GLM-5.3-Flash-Quark-MXFP4) 1x gfx950 (CDNA4) Constants
@@ -93,7 +96,7 @@ struc Glm53Layer
     .sh_u_s:            resq 1
     .sh_d_w:            resq 1
     .sh_d_s:            resq 1
-    ; All 288 routed experts on 1 gfx950 GPU!
+    ; All 288 routed experts on 1 gfx950 GPU
     .exp_g_w:           resq 1
     .exp_g_s:           resq 1
     .exp_u_w:           resq 1

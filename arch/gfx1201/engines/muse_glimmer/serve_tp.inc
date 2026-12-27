@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/serve_tp.inc
 ; Continuous-batching server of the tensor-parallel engine (-DTP_SERVE), on the
@@ -65,6 +68,7 @@ section .text
 
 ; cb_emit_tok(rdi = slot, esi = tok): "T:<rid>:<tok>"
 cb_emit_tok:
+    sub rsp,8
     push rbx
     push r12
     mov rbx,rdi
@@ -81,6 +85,7 @@ cb_emit_tok:
     call kfd_print_str
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; cb_finish(rdi = slot): R: line (if DFlash ran), D: line, free the slot

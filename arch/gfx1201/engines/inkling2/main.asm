@@ -192,6 +192,7 @@ endstruc
 
 extern kfd_init
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -354,6 +355,7 @@ INCBIN_K bk_q8_wmma_b16_i8,     "build/k_q8_wmma_b16_i8.bin"
 INCBIN_K bk_head_screen_2bit_i8,"build/k_head_screen_2bit_ik_i8.bin"
 INCBIN_K bk_qkvr_prep_kv8,      "build/k_qkvr_prep_kv8.bin"
 INCBIN_K bk_attn_dec_s1_kv8,    "build/k_attn_dec_s1_kv8.bin"
+INCBIN_K bk_attn_dec_s2_kv8,    "build/k_attn_dec_s2_kv8.bin"
 INCBIN_K bk_attn_wmma_pf_kv8,   "build/k_attn_wmma_pf_kv8.bin"
 INCBIN_K bk_attn_wmma_pf_i8_kv8,"build/k_attn_wmma_pf_i8_kv8.bin"
 
@@ -395,7 +397,7 @@ g_pend_conv_n:  resd 1          ; >0: chain dispatch_sconv4_commit inside spec_i
 global g_wmma_i8
 global g_kv8
 g_wmma_i8:      resd 1          ; 0 = FP16/DP4A default, 1 = --wmma-i8, 2 = --wmma-i8-decode
-g_kv8:          resd 1          ; 1 = opt-in 8.5-bit affine KV8 cache (--kv8 / PLASM_KV8=1)
+g_kv8:          resd 1          ; 1 = opt-in FAST8/HINT8 H_128 KV8 cache (--kv8 / PLASM_KV8=1)
 g_want_logits:  resd 1          ; 1 = force full LM head + write ACT_LM_LOGITS (--tf / KLD)
 cli_tf_steps:   resd 1          ; >0: teacher-forcing steps for exact KLD / PPL measurement
 g_kld_dump_fd:  resd 1          ; fd for PLASM_KLD_DUMP binary f32[N, IK_VOCAB], -1 if closed
@@ -1335,13 +1337,19 @@ run_layer:
     je .qkvr_fl_ok
     or edx,2
 .qkvr_fl_ok:
-    mov [r9+0x54],edx
-    imul eax,eax,40 * 128
     cmp dword [g_kv8],0
     jne .qkvr_kv8
+    mov [r9+0x54],edx
+    imul eax,eax,40 * 128
     ENQ_REG KSLOT_QKVR_PREP, eax, 128, 512, 1
     jmp .qkvr_done
 .qkvr_kv8:
+    cmp dword [g_wmma_i8],1
+    je .qkvr_kv8_fl
+    or edx,4                    ; bit 2: FAST8 H_128 SplitMix64 signs (FP16/BF16 WMMA)
+.qkvr_kv8_fl:
+    mov [r9+0x54],edx
+    imul eax,eax,40 * 128
     ENQ_REG KSLOT_QKVR_PREP_KV8, eax, 128, 512, 1
 .qkvr_done:
 
@@ -1480,7 +1488,18 @@ run_layer:
     mov [r9+0x28],eax
     mov [r9+0x2C],r8d
     imul eax,eax,IK_N_HEAD * 128
+    cmp dword [g_kv8],0
+    jne .dec_s2_kv8
     ENQ_REG KSLOT_ATTN_DEC_S2, eax, 128, 512, 1
+    jmp .attn_oproj
+.dec_s2_kv8:
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    je .dec_s2_kv8_fl
+    mov edx,1                   ; bit 0: FAST8 H_128 SplitMix64 signs (FP16/BF16 WMMA)
+.dec_s2_kv8_fl:
+    mov [r9+0x30],edx
+    ENQ_REG KSLOT_ATTN_DEC_S2_KV8, eax, 128, 512, 1
     jmp .attn_oproj
 
 .attn_prefill:
@@ -6488,6 +6507,7 @@ _start:
     COPY_K KSLOT_HEAD_SCREEN_2BIT_I8, bk_head_screen_2bit_i8, 0x4000
     COPY_K KSLOT_QKVR_PREP_KV8,     bk_qkvr_prep_kv8,      0x4000
     COPY_K KSLOT_ATTN_DEC_S1_KV8,   bk_attn_dec_s1_kv8,    0x8000
+    COPY_K KSLOT_ATTN_DEC_S2_KV8,   bk_attn_dec_s2_kv8,    0x4000
     COPY_K KSLOT_ATTN_WMMA_PF_KV8,  bk_attn_wmma_pf_kv8,   0x8000
     COPY_K KSLOT_ATTN_WMMA_PF_I8_KV8, bk_attn_wmma_pf_i8_kv8, 0x8000
 

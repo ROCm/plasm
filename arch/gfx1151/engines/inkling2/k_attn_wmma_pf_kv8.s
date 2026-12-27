@@ -3,20 +3,22 @@
 // ============================================================================
 // arch/gfx1151/engines/inkling2/k_attn_wmma_pf_kv8.s
 // RDNA3.5 (gfx1151) Cooperative FP16-WMMA Flash-GQA prefill attention on
-// Sushi-style 8.5-bit affine KV8 cache (bits=8, group_size=64).
+// FAST8 H_128 KV8 cache (8.125 bpe, symmetric signed int8 [-127, 127]).
 //
 // Identical FP16 WMMA QK/PV math, 12,288 B LDS, and 176 VGPRs as
-// k_attn_wmma_pf.s, reading 8.5-bit KV8 (1088 B/pos: q_u8[kv_cap,8,128]
-// + sb_f16[kv_cap,8,4]) at 1088 B/pos vs 2048 B/pos (see PR #173) and dequantizing
-// scale*u8 + bias -> RNE FP16 on load (64-bit safe to 1M+ ctx).
+// k_attn_wmma_pf.s, reading FAST8 H_128 KV8 (1040 B/pos: q_i8[kv_cap,8,128]
+// + sc_f16[kv_cap,8]) and dequantizing scale*i8 -> RNE FP16 on load (64-bit
+// safe to 1M+ ctx), then applying inverse sm64_fwht128 (H_128 / sqrt(128)
+// followed by SplitMix64 per-dim signs) in the epilogue before * sigmoid(Gate)
+// + Q8_1 quantization.
 //
 // Kernarg (64B):
 //   +0x00: u64 out_q8     (Q8_1[B, 96], stride 3840 B)
-//   +0x08: u64 qrgkv_f32  (float[B, 8576], stride 34304 B)
+//   +0x08: u64 qrgkv_f32  (float[B, 8576], stride 34304 B, rotated Q' at +0)
 //   +0x10: u64 rel_bias   (float[1024, 16], stride 64 B)
 //   +0x18: u64 sinks_f32  (float[B, 24], stride 96 B)
-//   +0x20: u64 k_cache    (KV8: q_u8[kv_cap,8,128] then sb_f16[kv_cap,8,4])
-//   +0x28: u64 v_cache    (KV8: q_u8[kv_cap,8,128] then sb_f16[kv_cap,8,4])
+//   +0x20: u64 k_cache    (KV8: q_i8[kv_cap,8,128] then sc_f16[kv_cap,8])
+//   +0x28: u64 v_cache    (KV8: q_i8[kv_cap,8,128] then sc_f16[kv_cap,8])
 //   +0x30: u32 B          (1..1024)
 //   +0x34: u32 pos0       (sequence position of row 0)
 //   +0x38: u32 is_swa     (1 = SWA-1024 ring-2048, 0 = Full causal)
@@ -37,22 +39,22 @@
 .endm
 
 // Issue full-tile cooperative KV8 global loads (Waves 0..3):
-//   1x b128 (16 u8 dims for 1 pos) -> v[168:171], 1x b32 (sb_f16) -> v172.
-//   Uses precomputed v173 = g_sb_off; preserves v173..v175.
-.macro FAR_ISSUE_KV8_COOP q_lo, q_hi, sb_lo, sb_hi
+//   1x b128 (16 i8 dims for 1 pos) -> v[168:171], 1x u16 (sc_f16) -> v172.
+//   Uses precomputed v173 = g_sc_off; preserves v173..v175.
+.macro FAR_ISSUE_KV8_COOP q_lo, q_hi, sc_lo, sc_hi
     global_load_b128 v[168:171], v1,   s[\q_lo:\q_hi]   offset:0
-    global_load_b32  v172,       v173, s[\sb_lo:\sb_hi] offset:0
+    global_load_u16  v172,       v173, s[\sc_lo:\sc_hi] offset:0
 .endm
 
-// Dequantize 4 u8 bytes -> 2 packed FP16x2 VGPRs via bit-exact 1024+u8 trick + v_pk_fma_f16. (see k_attn_wmma_pf_i8_kv8.s)
-// Uses s60=0x64646464, s61=0x04010400, s62=0x04030402, s63=0xE400E400 (-1024.0f16x2).
-.macro DEQUANT4_PACK2_F16_S src_v, sb_v, dst0, dst1, t0, t1
-    v_perm_b32   \t0, s60, \src_v, s61
-    v_perm_b32   \t1, s60, \src_v, s62
-    v_pk_add_f16 \t0, \t0, s63
-    v_pk_add_f16 \t1, \t1, s63
-    v_pk_fma_f16 \dst0, \t0, \sb_v, \sb_v op_sel:[0,0,1] op_sel_hi:[1,0,1]
-    v_pk_fma_f16 \dst1, \t1, \sb_v, \sb_v op_sel:[0,0,1] op_sel_hi:[1,0,1]
+// Unpack 4 i8 -> 2x f16x2 (see k_attn_wmma_pf_kv8.asm).
+.macro DEQUANT4_PACK2_F16_S src_v, sc_v, dst0, dst1, t0, t1
+    v_xor_b32_e32 \t0, 0x80808080, \src_v
+    v_perm_b32    \t1, s60, \t0, s62
+    v_perm_b32    \t0, s60, \t0, s61
+    v_pk_add_f16  \t0, \t0, s63
+    v_pk_add_f16  \t1, \t1, s63
+    v_pk_mul_f16  \dst0, \t0, \sc_v op_sel:[0,0] op_sel_hi:[1,0]
+    v_pk_mul_f16  \dst1, \t1, \sc_v op_sel:[0,0] op_sel_hi:[1,0]
 .endm
 
 // QK^T 8-WMMA ping-pong: K from LDS 0..4095 -> v[144:159], Q in v[80:143].
@@ -538,13 +540,13 @@ k_attn_wmma_pf_kv8:
     s_addc_u32 s11, s11, 0
 
     // Compute 64-bit KV8 bases (safe at 1M+ ctx):
-    //   s[52:53] = k_sb_base = k_cache + (kv_cap << 10) + kvh * 8
-    //   s[54:55] = v_sb_base = v_cache + (kv_cap << 10) + kvh * 8
+    //   s[52:53] = k_sc_base = k_cache + (kv_cap << 10) + kvh * 2
+    //   s[54:55] = v_sc_base = v_cache + (kv_cap << 10) + kvh * 2
     //   s[12:13] = k_q_base  = k_cache + kvh * 128
     //   s[14:15] = v_q_base  = v_cache + kvh * 128
     s_lshl_b32 s32, s51, 10
     s_lshr_b32 s33, s51, 22
-    s_lshl_b32 s19, s20, 3
+    s_lshl_b32 s19, s20, 1
     s_add_u32  s32, s32, s19
     s_addc_u32 s33, s33, 0
     s_add_u32  s52, s12, s32
@@ -639,7 +641,7 @@ k_attn_wmma_pf_kv8:
 
     // Precompute cooperative KV8 loader VGPRs (Waves 0..3):
     //   v1   = g_q_off    = pos*1024 + db*16
-    //   v173 = g_sb_off   = pos*64 + g*4
+    //   v173 = g_sc_off   = pos*16
     //   v174 = k_st_addr  = pos*256 + ((pos & 3) ^ db) * 32
     //   v175 = vt_st_addr = 4096 + db*784 + (pos & 1)*384 + (pos >> 1)*4
     v_lshrrev_b32_e32 v144, 3, v0           // pos (0..15)
@@ -648,9 +650,7 @@ k_attn_wmma_pf_kv8:
     v_lshlrev_b32_e32 v146, 4,  v145        // db * 16
     v_add_nc_u32_e32  v1,   v1, v146        // v1 = g_q_off
 
-    v_lshlrev_b32_e32 v173, 6, v144         // pos * 64
-    v_and_b32_e32     v146, 4, v0           // g * 4
-    v_add_nc_u32_e32  v173, v173, v146      // v173 = g_sb_off
+    v_lshlrev_b32_e32 v173, 4, v144         // v173 = g_sc_off = pos * 16
 
     v_and_b32_e32     v146, 3, v144         // pos & 3
     v_xor_b32_e32     v146, v145, v146      // db ^ (pos & 3)
@@ -686,7 +686,7 @@ k_attn_wmma_pf_kv8:
     s_mov_b32 s60, 0x64646464
     s_mov_b32 s61, 0x04010400
     s_mov_b32 s62, 0x04030402
-    s_mov_b32 s63, 0xE400E400
+    s_mov_b32 s63, 0xE480E480
 
     // k_base (s24)
     s_mov_b32 s24, 0
@@ -719,7 +719,7 @@ k_attn_wmma_pf_kv8:
     s_mov_b32 s57, s53
     s_mov_b32 s58, s54
     s_mov_b32 s59, s55
-    s_mov_b32 s30, 16384                    // 16 * 1024 B/tile (sb step is s46=1024)
+    s_mov_b32 s30, 16384                    // 16 * 1024 B/tile (sc step is 256 B)
 
     s_cmp_lt_u32 s21, 4
     s_cbranch_scc0 .Lfar_pro_bar
@@ -734,9 +734,9 @@ k_attn_wmma_pf_kv8:
     s_addc_u32 s33, s33, 0
     s_add_u32  s34, s34, s30
     s_addc_u32 s35, s35, 0
-    s_add_u32  s56, s56, s46
+    s_add_u32  s56, s56, 256
     s_addc_u32 s57, s57, 0
-    s_add_u32  s58, s58, s46
+    s_add_u32  s58, s58, 256
     s_addc_u32 s59, s59, 0
 
 .Lfar_loop:
@@ -752,7 +752,7 @@ k_attn_wmma_pf_kv8:
     FAR_ISSUE_KV8_COOP 32, 33, 56, 57
     s_add_u32  s32, s32, s30
     s_addc_u32 s33, s33, 0
-    s_add_u32  s56, s56, s46
+    s_add_u32  s56, s56, 256
     s_addc_u32 s57, s57, 0
 
 .Lfar_sm:
@@ -772,7 +772,7 @@ k_attn_wmma_pf_kv8:
     FAR_ISSUE_KV8_COOP 34, 35, 58, 59
     s_add_u32  s34, s34, s30
     s_addc_u32 s35, s35, 0
-    s_add_u32  s58, s58, s46
+    s_add_u32  s58, s58, 256
     s_addc_u32 s59, s59, 0
     s_waitcnt lgkmcnt(0)
 .Lfar_bar2:
@@ -799,8 +799,8 @@ k_attn_wmma_pf_kv8:
     s_addc_u32 s35, s15, s33
     s_add_u32  s32, s12, s32
     s_addc_u32 s33, s13, s33
-    s_lshl_b32 s56, s19, 6
-    s_lshr_b32 s57, s19, 26
+    s_lshl_b32 s56, s19, 4
+    s_lshr_b32 s57, s19, 28
     s_add_u32  s58, s54, s56
     s_addc_u32 s59, s55, s57
     s_add_u32  s56, s52, s56
@@ -922,8 +922,8 @@ k_attn_wmma_pf_kv8:
     s_addc_u32 s35, s15, s33
     s_add_u32  s32, s12, s32
     s_addc_u32 s33, s13, s33
-    s_lshl_b32 s56, s19, 6
-    s_lshr_b32 s57, s19, 26
+    s_lshl_b32 s56, s19, 4
+    s_lshr_b32 s57, s19, 28
     s_add_u32  s58, s54, s56
     s_addc_u32 s59, s55, s57
     s_add_u32  s56, s52, s56
@@ -948,7 +948,8 @@ k_attn_wmma_pf_kv8:
     s_branch .Lnear_loop
 
     // =========================================================================
-    // Epilogue: normalize O / l, apply sigmoid(Gate), quantize to Q8_1 (see k_attn_wmma_pf.s)
+    // Epilogue: normalize O' / l, inverse FAST8 sm64_fwht128 (H_128 / sqrt(128)
+    // in-register + SplitMix64 sign flip per chunk), * sigmoid(Gate), Q8_1
     // =========================================================================
 .Lepilogue:
     s_barrier
@@ -956,12 +957,68 @@ k_attn_wmma_pf_kv8:
     s_cbranch_scc1 .Lexit
 
     v_rcp_f32_e32 v156, v6
+    v_mul_f32_e32 v156, 0x3DB504F3, v156    // (1 / l) * (1 / sqrt(128))
     v_mov_b32_e32 v157, v156
     .irp ob, 8, 16, 24, 32, 40, 48, 56, 64
         v_dual_mul_f32 v[\ob + 0], v156, v[\ob + 0] :: v_dual_mul_f32 v[\ob + 1], v157, v[\ob + 1]
         v_dual_mul_f32 v[\ob + 2], v156, v[\ob + 2] :: v_dual_mul_f32 v[\ob + 3], v157, v[\ob + 3]
         v_dual_mul_f32 v[\ob + 4], v156, v[\ob + 4] :: v_dual_mul_f32 v[\ob + 5], v157, v[\ob + 5]
         v_dual_mul_f32 v[\ob + 6], v156, v[\ob + 6] :: v_dual_mul_f32 v[\ob + 7], v157, v[\ob + 7]
+    .endr
+
+    // In-register 7-stage H_128 on v[8:71] (dim = db*16 + k*2 + half)
+    .macro BF2_EP ra, rb
+        v_add_f32_e32 v152, v[\ra], v[\rb]
+        v_sub_f32_e32 v[\rb], v[\ra], v[\rb]
+        v_mov_b32_e32 v[\ra], v152
+    .endm
+
+    // Stage 0: half^1 cross-half butterfly via v4 = (lane ^ 16) * 4
+    v_and_b32_e32     v153, 16, v0
+    v_lshlrev_b32_e32 v153, 27, v153        // 0 (half=0) or 0x80000000 (half=1)
+    .irp ob, 8, 16, 24, 32, 40, 48, 56, 64
+        .irp k, 0, 1, 2, 3, 4, 5, 6, 7
+            ds_bpermute_b32 v[144 + \k], v4, v[\ob + \k]
+        .endr
+        .irp k, 0, 1, 2, 3, 4, 5, 6, 7
+            v_xor_b32_e32 v[\ob + \k], v153, v[\ob + \k]
+        .endr
+        s_waitcnt lgkmcnt(0)
+        .irp k, 0, 1, 2, 3, 4, 5, 6, 7
+            v_add_f32_e32 v[\ob + \k], v[144 + \k], v[\ob + \k]
+        .endr
+    .endr
+
+    // Stages 1..3: k^1, k^2, k^4 within each db (0..7)
+    .irp ob, 8, 16, 24, 32, 40, 48, 56, 64
+        BF2_EP (\ob + 0), (\ob + 1)
+        BF2_EP (\ob + 2), (\ob + 3)
+        BF2_EP (\ob + 4), (\ob + 5)
+        BF2_EP (\ob + 6), (\ob + 7)
+        BF2_EP (\ob + 0), (\ob + 2)
+        BF2_EP (\ob + 1), (\ob + 3)
+        BF2_EP (\ob + 4), (\ob + 6)
+        BF2_EP (\ob + 5), (\ob + 7)
+        BF2_EP (\ob + 0), (\ob + 4)
+        BF2_EP (\ob + 1), (\ob + 5)
+        BF2_EP (\ob + 2), (\ob + 6)
+        BF2_EP (\ob + 3), (\ob + 7)
+    .endr
+
+    // Stages 4..6: db^1, db^2, db^4 across db = 0..7
+    .irp k, 0, 1, 2, 3, 4, 5, 6, 7
+        BF2_EP (8 + 0*8 + \k), (8 + 1*8 + \k)
+        BF2_EP (8 + 2*8 + \k), (8 + 3*8 + \k)
+        BF2_EP (8 + 4*8 + \k), (8 + 5*8 + \k)
+        BF2_EP (8 + 6*8 + \k), (8 + 7*8 + \k)
+        BF2_EP (8 + 0*8 + \k), (8 + 2*8 + \k)
+        BF2_EP (8 + 1*8 + \k), (8 + 3*8 + \k)
+        BF2_EP (8 + 4*8 + \k), (8 + 6*8 + \k)
+        BF2_EP (8 + 5*8 + \k), (8 + 7*8 + \k)
+        BF2_EP (8 + 0*8 + \k), (8 + 4*8 + \k)
+        BF2_EP (8 + 1*8 + \k), (8 + 5*8 + \k)
+        BF2_EP (8 + 2*8 + \k), (8 + 6*8 + \k)
+        BF2_EP (8 + 3*8 + \k), (8 + 7*8 + \k)
     .endr
 
     s_lshl_b32 s28, s21, 11
@@ -978,8 +1035,9 @@ k_attn_wmma_pf_kv8:
     s_mov_b32 s29, 128
     s_mov_b32 s30, 34304
     s_mov_b32 s31, 3840
+    v_mov_b32_e32 v155, 0x80000000
 
-    .macro EPILOGUE_CHUNK_IK ch, ob0, ob1
+    .macro EPILOGUE_CHUNK_IK ch, ob0, ob1, f8mask
         ds_store_b32 v158, v[\ob0 + 0] offset:0
         ds_store_b32 v158, v[\ob0 + 1] offset:8
         ds_store_b32 v158, v[\ob0 + 2] offset:16
@@ -1012,10 +1070,15 @@ k_attn_wmma_pf_kv8:
         v_and_b32_e32    v6, 31, v0
         v_add_nc_u32_e32 v6, s19, v6
 
+        // FAST8 inverse SplitMix64 sign-flip mask for dims [ch*32 .. ch*32+31]
+        s_mov_b32 vcc_lo, \f8mask
+        v_cndmask_b32_e32 v154, 0, v155, vcc_lo
+
     .Lch_lp_\ch:
         ds_load_b32     v152, v7 offset:0
         global_load_b32 v153, v2, s[32:33] offset:(\ch * 128)
         s_waitcnt vmcnt(0) lgkmcnt(0)
+        v_xor_b32_e32   v152, v154, v152
 
         GATE_QUANT_IK v152, v153
 
@@ -1029,10 +1092,10 @@ k_attn_wmma_pf_kv8:
         s_cbranch_scc1 .Lch_lp_\ch
     .endm
 
-    EPILOGUE_CHUNK_IK 0, 8,  16
-    EPILOGUE_CHUNK_IK 1, 24, 32
-    EPILOGUE_CHUNK_IK 2, 40, 48
-    EPILOGUE_CHUNK_IK 3, 56, 64
+    EPILOGUE_CHUNK_IK 0, 8,  16, 0xC331F555
+    EPILOGUE_CHUNK_IK 1, 24, 32, 0xD9B5E8FE
+    EPILOGUE_CHUNK_IK 2, 40, 48, 0x7D386C8A
+    EPILOGUE_CHUNK_IK 3, 56, 64, 0xA4A9A903
 
 .Lexit:
     s_endpgm

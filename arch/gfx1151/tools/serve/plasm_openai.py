@@ -524,7 +524,7 @@ def build_arg_parser(env=None):
         "--kv8",
         action="store_true",
         default=None,
-        help="enable opt-in 8.5-bit affine KV8 cache in the child engine (sets PLASM_KV8=1)",
+        help="enable opt-in FAST8/HINT8 H_128 KV8 cache in the child engine (sets PLASM_KV8=1)",
     )
     return ap
 
