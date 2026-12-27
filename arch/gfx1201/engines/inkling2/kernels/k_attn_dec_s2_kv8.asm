@@ -139,7 +139,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_LIT     _x,      F32_INV_SQRT_128, _x
 %endmacro
 
-; Inline Wave32 FP32 -> Q8_1 quantizer (40 B/block at out_sbase + (gid >> 5) * 40).
+; Same Q8_1 emitter as k_attn_dec_s2.asm.
 %macro WAVE32_QUANT_Q8_1 5          ; val_v, gid_v, out_sbase, v_tmp_base(12), s_tmp_base(6, even)
     %assign _val  (%1)
     %assign _gid  (%2)

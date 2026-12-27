@@ -25,10 +25,7 @@
 .p2align 8
 .type k_attn_wmma_pf_i8_kv8,@function
 
-// LDS map during loop (10,368 B <= 12,288 B; epilogue reuses 0..12287):
-//   0     .. 2,047 : K_i8[16, 128] (16B XOR swizzle: pos*128 + ((pos&7)^db)*16)
-//   2,048 .. 2,111 : interleaved K_sc[16] F32 (64 B)
-//   4,096 .. 10,367: V_T_f16[8, 16, 16] (db stride 784 B, row stride 48 B)
+// Loop LDS offsets (see k_attn_wmma_pf_i8.s).
 .set LDS_K_I8,   0
 .set LDS_K_S,    2048
 .set LDS_VT_F16, 4096
@@ -78,8 +75,7 @@
     v_or_b32_e32    \dst, \dst, \vt1
 .endm
 
-// Dequantize 4 signed i8 bytes -> 2 packed FP16x2 VGPRs via 1152+i8 trick + v_pk_mul_f16.
-// Uses s45=0x64646464, s51=0x04010400, s52=0x04030402, s53=0xE480E480 (-1152.0f16x2).
+// Unpack 4 i8 -> 2x f16x2 (see k_attn_wmma_pf_kv8.asm).
 .macro DEQUANT4_PACK2_F16_S src_v, sc_v, dst0, dst1, t0, t1
     v_xor_b32_e32 \t0, 0x80808080, \src_v
     v_perm_b32    \t1, s45, \t0, s52
@@ -90,8 +86,7 @@
     v_pk_mul_f16  \dst1, \t1, \sc_v op_sel:[0,0] op_sel_hi:[1,0]
 .endm
 
-// Compute near-range tile pointers (64-bit safe, handles SWA ring-2048):
-//   s[32:33]=K_q, s[34:35]=V_q, s[58:59]=K_sc, s[60:61]=V_sc
+// Near-range tile KV pointers (see k_attn_wmma_pf_i8.s).
 .macro COMPUTE_KV_PTRS
     s_mov_b32 s19, s24
     s_cmp_eq_u32 s18, 0
@@ -1032,10 +1027,7 @@ k_attn_wmma_pf_i8_kv8:
     s_barrier
     s_branch .Lnear_loop
 
-    // =========================================================================
-    // Epilogue: normalize O' / l, inverse H_128 / sqrt(128) in-register,
-    // apply sigmoid(Gate), quantize to Q8_1
-    // =========================================================================
+    // Inverse H_128 + output tail (see k_attn_wmma_pf.s)
 .Lepilogue:
     s_barrier
     s_cmp_eq_u32 s23, 0

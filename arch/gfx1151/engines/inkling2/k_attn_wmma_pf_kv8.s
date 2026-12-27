@@ -46,8 +46,7 @@
     global_load_u16  v172,       v173, s[\sc_lo:\sc_hi] offset:0
 .endm
 
-// Dequantize 4 signed i8 bytes -> 2 packed FP16x2 VGPRs via bit-exact 1152+i8 trick + v_pk_mul_f16.
-// Uses s60=0x64646464, s61=0x04010400, s62=0x04030402, s63=0xE480E480 (-1152.0f16x2).
+// Unpack 4 i8 -> 2x f16x2 (see k_attn_wmma_pf_kv8.asm).
 .macro DEQUANT4_PACK2_F16_S src_v, sc_v, dst0, dst1, t0, t1
     v_xor_b32_e32 \t0, 0x80808080, \src_v
     v_perm_b32    \t1, s60, \t0, s62

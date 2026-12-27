@@ -10,7 +10,7 @@
 ;       * K: 1x global_load_b128 (q_i8) + 1x global_load_u16 (sc_f16) -> stored
 ;            directly as i8 in XOR-swizzled LDS (zero K dequant)
 ;       * QK: 8x v_wmma_i32_16x16x16_iu8 (signed i8 x i8, 1 accumulator) +
-;            pure symmetric scale dequant (zero bias, zero q_gsum!)
+;            pure symmetric scale dequant (zero bias, zero q_gsum)
 ;       * V: 1x global_load_b128 (q_i8) + 1x global_load_u16 (sc_f16) ->
 ;            packed FP16x2 v_pk_mul_f16 dequant + 1-cycle DPP row_xmask:8
 ;            -> zero-conflict LDS_V_T (48 B row stride)
@@ -130,10 +130,7 @@ bits 64
     R4_V_PACK_B32_F16    %1, R_VSRC(%1), R_VSRC(%4)
 %endmacro
 
-; LDS map during loop (10,368 B <= 12,288 B; epilogue reuses 0..12287):
-;   0     .. 2,047 : K_i8[16, 128] (16B XOR swizzle)
-;   2,048 .. 2,111 : K_sc[16] F32
-;   4,096 .. 10,367: V_T_f16[8, 16, 16] (db stride 784 B, row stride 48 B -> 0 conflicts)
+; Loop LDS offsets (same layout as k_attn_wmma_pf_i8.s):
 %define LDS_K_I8        0
 %define LDS_K_S         2048
 %define LDS_VT_F16      4096
@@ -184,8 +181,7 @@ bits 64
     R4_V_OR_B32_E32      %1, R_VSRC(%1), %8
 %endmacro
 
-; Dequantize 4 signed i8 bytes -> 2 packed FP16x2 VGPRs via 1152+i8 trick + v_pk_mul_f16.
-; Uses s45=0x64646464, s51=0x04010400, s52=0x04030402, s53=0xE480E480 (-1152.0f16x2).
+; Unpack 4 i8 -> 2x f16x2 (see k_attn_wmma_pf_kv8.asm).
 %macro DEQUANT4_PACK2_F16_S 6
     R4_V_XOR_B32_LIT     %5, 0x80808080, %1
     R4_V_PERM_B32        %6, 45, R_VSRC(%5), 52
@@ -222,8 +218,7 @@ bits 64
 %endrep
 %endmacro
 
-; Compute tile pointers for near-range tile s24 (handles SWA ring-2048):
-;   s[32:33]=K_q, s[34:35]=V_q, s[58:59]=K_sc, s[60:61]=V_sc
+; Near-range tile KV pointers (see k_attn_wmma_pf_i8.s).
 %macro COMPUTE_KV_PTRS 0
     R4_S_MOV_B32         19, 24
     R4_S_CMP_EQ_U32      18, R_IMM(0)
@@ -1063,10 +1058,7 @@ times (256 - 64) db 0
     R4_S_BARRIER
     R4_S_BRANCH          .near_loop
 
-    ; =========================================================================
-    ; Epilogue: normalize O' / l, inverse H_128 / sqrt(128) in-register,
-    ; apply sigmoid(Gate), quantize to Q8_1
-    ; =========================================================================
+    ; Inverse H_128 + output tail (see k_attn_wmma_pf.s)
 .epilogue:
     R4_S_BARRIER
     R4_S_CMP_EQ_U32      23, R_IMM(0)
