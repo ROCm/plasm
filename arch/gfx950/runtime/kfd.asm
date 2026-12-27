@@ -123,8 +123,8 @@ va_sig:         resq 1
 va_cwsr:        resq 1
 doorbell_ptr:   resq 1
 wptr_val:       resq 1          ; monotonic 64-bit AQL packet write index
+ring_failed:    resd 1          ; no signal reuse after a timeout
 queued_disps:   resd 1          ; packets queued since the last kfd_sync
-_pad0:          resd 1
 q_cwsr_size:    resd 1          ; node cwsr_size (per XCC)
 q_ctl_size:     resd 1          ; node ctl_stack_size
 q_dbg_size:     resd 1          ; node debug_memory_size (per XCC)
@@ -368,7 +368,9 @@ kfd_parse_prop_u32:
     jmp .cmp
 .matched:
     mov rdi,r9
+    sub rsp,8
     call parse_u32
+    add rsp,8
     mov eax,eax
     ret
 .next_line:
@@ -486,6 +488,7 @@ kfd_cwsr_sizes:
     push r13
     push r14
     push r15
+    sub rsp,8
 %macro KFD_PROP 2                       ; %1 = dst reg32, %2 = key label
     lea rdi,[props_buf]
     lea rsi,[%2]
@@ -552,6 +555,7 @@ kfd_cwsr_sizes:
 .bad:
     mov rax,-1
 .out:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -808,6 +812,7 @@ kfd_init:
     mov rdi,[va_sig]
     mov ecx,4096 / 8
     rep stosq
+    mov dword [ring_failed],0
     mov qword [wptr_val],0
     mov dword [queued_disps],0
 
@@ -1045,40 +1050,139 @@ kfd_alloc:
     pop rbx
     ret
 
+; Read a nonnegative Linux CLOCK_MONOTONIC timespec at rsi. CF on error.
+; The serialized producer owns both halves of ts_buf for the whole wait.
+kfd_wait_sample:
+    mov edi,CLOCK_MONOTONIC
+    mov eax,SYS_clock_gettime
+    syscall
+    test rax,rax
+    jnz .bad
+    mov rax,[rsi]
+    test rax,rax
+    js .bad
+    mov r11,[rsi+8]
+    cmp r11,1000000000
+    jae .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; CF clear exactly for an observed interval in [0,15 s). Subtract
+; whole seconds with a borrow for the fraction. Preserve the poll count.
+kfd_wait_open:
+    push rcx
+    lea rsi,[ts_buf+16]
+    call kfd_wait_sample
+    pop rcx
+    jc .expired
+    sub rax,[ts_buf]
+    jc .expired
+    cmp r11,[ts_buf+8]
+    sbb rax,0                   ; underflow within a second also fails
+    cmp rax,15
+    jae .expired
+    clc
+    ret
+.expired:
+    stc
+    ret
+
 ; ----------------------------------------------------------------------------
-; kfd_ring_room(r10 = wptr): returns when the CP has read far enough that a
-; new packet at index r10 does not overwrite an unread one. Clobbers rax, r11.
+; kfd_ring_room(r10 = wptr): CF clear if a packet fits. Publish the prefix
+; before waiting. A timeout retires the queue, including its completion signal.
+; Clobbers rax, r11. The read index is a trusted monotone consumer position.
 ; ----------------------------------------------------------------------------
 kfd_ring_room:
-%ifdef BAREMETAL
-    jmp bm_ring_room
-%endif
+    cmp dword [ring_failed],0
+    jne .failed
+    cmp r10,-65
+    ja .failed
     mov rax,[va_ptrs]
     mov r11,r10
+%ifdef BAREMETAL
+    ; Reading the consumer index in VRAM costs a PCIe round trip. A stale
+    ; index can only overestimate the number of unread packets.
+    sub r11,[bm_rptr_seen]
+    jc .failed
+    cmp r11,KFD_RING_PKTS - 64
+    jb .ok
+    mov r11,[rax+AQ_READ_DISPATCH_ID]
+    mov [bm_rptr_seen],r11
+    mov r11,r10
+    sub r11,[bm_rptr_seen]
+%else
     sub r11,[rax+AQ_READ_DISPATCH_ID] ; packets the CP has not read yet
+%endif
+    jc .failed
     cmp r11,KFD_RING_PKTS - 64
     jb .ok
     mov [rax+AQ_WRITE_DISPATCH_ID],r10 ; publish what is queued
+    sub rsp,8
     call kfd_hdp_flush
+    add rsp,8
     mov r11,[doorbell_ptr]
     lea rax,[r10-1]             ; doorbell = index of the last packet
     mov [r11],rax
-    mov rax,[va_ptrs]
+    push rcx
+    push rdi
+    push rsi
+    lea rsi,[ts_buf]
+    call kfd_wait_sample
+    jc .timeout
+    mov ecx,1 << 28
 .wait:
     pause
+    mov rax,[va_ptrs]
     mov r11,r10
     sub r11,[rax+AQ_READ_DISPATCH_ID]
+    jc .timeout
     cmp r11,KFD_RING_PKTS - 64
-    jae .wait
-.ok:
+    jb .ready
+    dec ecx
+    jz .timeout
+    test ecx,1023               ; sample every 1024 stalled polls
+    jnz .wait
+    call kfd_wait_open
+    jnc .wait
+.timeout:
+    stc
+    jmp .finish
+.ready:
+    call kfd_wait_open          ; check even when the consumer just advanced
+.finish:
+    pop rsi
+    pop rdi
+    pop rcx
+    jnc .ok
+.failed:
+    mov dword [ring_failed],1
+    stc
     ret
+.ok:
+    clc
+    ret
+
+; Enqueue has a void ABI. Staged callers can poll the missing packet's
+; output before sync, so a lost dispatch must terminate the process.
+global kfd_batch_abort
+kfd_batch_abort:
+kfd_lost_dispatch:
+    mov edi,5
+    mov eax,231                 ; exit_group
+    syscall
+    ud2
 
 ; ----------------------------------------------------------------------------
 ; kfd_dispatch(rdi, rsi, edx, ecx, r8d) -> rax (0 ok, -1 timeout)
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
+    sub rsp,8
     mov r9d,2
     call kfd_enqueue
+    add rsp,8
     jmp kfd_sync
 
 ; ----------------------------------------------------------------------------
@@ -1089,8 +1193,13 @@ kfd_dispatch:
 ; while the host still writes packets. Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_enqueue:
+    cmp r8d,160 * 1024
+    ja kfd_lost_dispatch
     mov r10,[wptr_val]
+    sub rsp,8
     call kfd_ring_room
+    lea rsp,[rsp+8]             ; preserve the room check carry
+    jc kfd_lost_dispatch
     mov eax,r10d
     and eax,KFD_RING_MASK
     shl eax,6
@@ -1200,7 +1309,9 @@ kfd_kick:
     sfence
     mov rax,[va_ptrs]
     mov [rax+AQ_WRITE_DISPATCH_ID],r10 ; write_dispatch_id = packet count
+    sub rsp,8
     call kfd_hdp_flush
+    add rsp,8
     dec r10                     ; doorbell = index of the last packet (HSA)
     mov rax,[doorbell_ptr]
     mov [rax],r10
@@ -1217,12 +1328,12 @@ kfd_sync:
     push rbx
     push r12
     push r13
+    mov r10,[wptr_val]
+    call kfd_ring_room
+    jc .failed
     mov rbx,[va_sig]
     mov qword [rbx+0],AMD_SIGNAL_KIND_USER
     mov qword [rbx+8],1
-
-    mov r10,[wptr_val]
-    call kfd_ring_room
     mov eax,r10d
     and eax,KFD_RING_MASK
     shl eax,6
@@ -1242,31 +1353,24 @@ kfd_sync:
     mov dword [queued_disps],0
     call kfd_kick
 
-    mov edi,CLOCK_MONOTONIC
     lea rsi,[ts_buf]
-    mov eax,SYS_clock_gettime
-    syscall
-    mov r13,[ts_buf]            ; start seconds
+    call kfd_wait_sample
+    jc .failed
     xor r12d,r12d
 .wait:
     cmp qword [rbx+8],0
     je .done
     pause
     inc r12d
+    jz .failed                  ; finite fallback even if time stops
     test r12d,0xFFFF
     jnz .wait
     mov rax,[doorbell_ptr]      ; re-ring (harmless if already seen)
     mov r10,[wptr_val]
     dec r10
     mov [rax],r10
-    mov edi,CLOCK_MONOTONIC
-    lea rsi,[ts_buf+16]
-    mov eax,SYS_clock_gettime
-    syscall
-    mov rax,[ts_buf+16]
-    sub rax,r13
-    cmp rax,15
-    jl .wait
+    call kfd_wait_open
+    jnc .wait
     lea rdi,[m_timeout]
     call kfd_print_str
     mov rax,[va_ptrs]
@@ -1286,9 +1390,13 @@ kfd_sync:
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
+.failed:
+    mov dword [ring_failed],1
     mov rax,-1
     jmp .ret
 .done:
+    call kfd_wait_open
+    jc .failed
     lfence
     xor eax,eax
 .ret:
@@ -1304,9 +1412,12 @@ kfd_fini:
 %ifdef BAREMETAL
     ret
 %endif
+    sub rsp,8
     cmp qword [prof_on],0
     je .no_prof
     call kfd_sync
+    test rax,rax
+    js .no_prof
     mov dword [prof_hdr+0],0x31465250   ; 'PRF1'
     mov rax,[prof_n]
     mov [prof_hdr+4],eax
@@ -1355,6 +1466,7 @@ kfd_fini:
 .wr_done:
     ret
 .no_prof:
+    add rsp,8
     lea rdx,[ioc_buf]
     mov eax,[queue_id]
     mov [rdx+0],eax

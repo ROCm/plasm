@@ -232,17 +232,3 @@ bm_alloc:
 .none:
     xor edx,edx
     ret
-
-; kfd_ring_room(r10 = wptr): the ring is in VRAM and a look at the CP's read index is a PCIe round
-; trip, so look only when the ring could be full
-bm_ring_room:
-    mov r11,r10
-    sub r11,[bm_rptr_seen]
-    cmp r11,KFD_RING_PKTS - 64
-    jb .room
-    mov rax,[va_ptrs]
-    mov rax,[rax+AQ_READ_DISPATCH_ID]
-    mov [bm_rptr_seen],rax
-    jmp bm_ring_room
-.room:
-    ret

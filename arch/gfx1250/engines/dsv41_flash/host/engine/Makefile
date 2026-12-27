@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # DSv4.1 step executor (E3-X). `test` and `dry` are CPU only (fake kfd); `gpu` is for the GPU window.
 CC ?= cc
 PLAN = ../plan
@@ -59,7 +62,7 @@ gpu: test_engine_l0
 $(PLAN)/plan_all.o:
 	$(MAKE) -C $(PLAN) plan_all.o
 
-../smoke/kfd_mgpu.o:
+../smoke/kfd_mgpu.o: ../../../../runtime/kfd_mgpu.asm
 	$(MAKE) -C ../smoke kfd_mgpu.o
 
 test_engine: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
@@ -73,7 +76,7 @@ text_objs.o: $(TEXT_SRC) text/dsv41_text.h
 	ld -r text_t.o text_a.o text_r.o text_e.o -o $@
 
 test_engine_text: test_engine_text.c dsv41_engine_text.c dsv41_engine_text.h fake_kfd.c fake_kfd.h text_objs.o $(ENGINE) ../offload/seg_copy_cpu.o
-	$(CC) $(CFLAGS) -I$(E24B) -o $@ test_engine_text.c dsv41_engine_text.c dsv41_engine.c fake_kfd.c text_objs.o ../offload/seg_copy_cpu.o $(OBJS) -lm -lpthread -lstdc++
+	$(CC) $(CFLAGS) -I$(E24B) -DFAKE_KFD -o $@ test_engine_text.c dsv41_engine_text.c dsv41_engine.c fake_kfd.c text_objs.o ../offload/seg_copy_cpu.o $(OBJS) -lm -lpthread -lstdc++
 
 # differential test of the text SWA window check (hash vs the original scan)
 test_text_window: test_text_window.c text/dsv41_text.c text/dsv41_text.h

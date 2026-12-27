@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -237,11 +240,12 @@ $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUIL
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(BUILD)/muse_spark_kfd
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/muse_spark_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/muse_spark_kfd | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/muse_main.o
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/muse_spark_kfd
 
 clean:
 	rm -rf $(BUILD)

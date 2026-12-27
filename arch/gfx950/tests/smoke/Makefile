@@ -20,7 +20,7 @@ $(BUILD)/k_smoke.bin: k_smoke.asm $(INC) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
 
 $(BUILD)/kfd.o: $(addprefix $(ROOT)/arch/gfx950/runtime/,kfd.asm kfd_consts.inc baremetal.inc) | $(BUILD)
-	nasm $(NASM_INC) $(if $(filter 1,$(BAREMETAL)),-DBAREMETAL) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+	nasm $(NASM_INC) -Wall -Werror $(if $(filter 1,$(BAREMETAL)),-DBAREMETAL -w-unknown-warning) -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
 $(BUILD)/kfd_smoke.o: kfd_smoke.asm $(ROOT)/arch/gfx950/runtime/kfd_consts.inc $(BUILD)/k_smoke.bin | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
@@ -32,8 +32,8 @@ $(BUILD)/kfd_smoke: $(BUILD)/kfd_smoke.o $(BUILD)/kfd.o
 verify: $(BUILD)/k_smoke.bin $(BUILD)/kfd_smoke
 	python3 $(ROOT)/toolchain/verify/cdna4_verify.py
 	python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/k_smoke.bin
-	! readelf -lW $(BUILD)/kfd_smoke | grep -q INTERP
-	readelf -lW $(BUILD)/kfd_smoke | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kfd_smoke
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/kfd_smoke.o
 
 run: $(BUILD)/kfd_smoke
 	./$(BUILD)/kfd_smoke

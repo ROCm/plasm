@@ -16,8 +16,11 @@ Upgrades over cld's k_cb_kv_dequant_bf16_ergo (28.5 us @ 147K tokens, 13.3 us HB
 
 Usage: gen_kv_dequant_bf16_agy.py <out_dir> <name>
 """
+
 import sys
 from pathlib import Path
+
+LICENSE_HEADER = "; Copyright (C) 2026 Advanced Micro Devices, Inc.\n; SPDX-License-Identifier: MIT\n"
 
 OUT_DIR = Path(sys.argv[1])
 NAME = sys.argv[2]
@@ -29,18 +32,24 @@ S_T0, S_T1, S_T2, S_T3 = 32, 33, 34, 35
 S_SRC, S_ROW = 36, 37
 
 out = []
+
+
 def e(s=""):
     out.append(s)
 
+
 def cvt_f32_fp8(vd, vs, hi):
     e(f"    dd 0x{0xD5EE0000 | (0x800 if hi else 0) | vd:08x}, 0x{0x02010100 | vs:08x}")
+
 
 def pk_bcast_mul(vd, scal, vec):
     # v[vd:vd+1] = {scal, scal} * v[vec:vec+1] (op_sel_hi = [0, 1])
     e(f"    dd 0x{0xCC284000 | vd:08x}, 0x{0x12000000 | (256 + scal) | ((256 + vec) << 9):08x}")
 
+
 def cvt_bf16(vd, a, b):
     e(f"    dd 0x{0xD76D0000 | vd:08x}, 0x{0x02000000 | (256 + a) | ((256 + b) << 9):08x}")
+
 
 # VGPR map (32 VGPRs):
 #   v[0]     : tid (0..255)
@@ -148,7 +157,7 @@ e("    R4_S_ENDPGM")
 e("    times 4096 dd 0xBF800000")
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-(OUT_DIR / f"{NAME}.asm").write_text("\n".join(out) + "\n")
+(OUT_DIR / f"{NAME}.asm").write_text(LICENSE_HEADER + "\n".join(out) + "\n")
 (OUT_DIR / f"{NAME}.inc").write_text(
     f"%define {NAME.upper()}_BLOCK_X 256\n%define {NAME.upper()}_LDS 0\n%define {NAME.upper()}_KARG_SIZE 80\n"
 )

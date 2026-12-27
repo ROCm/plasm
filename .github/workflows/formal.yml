@@ -1,0 +1,159 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+name: Formal verification
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proofs-and-replay:
+    runs-on: ubuntu-24.04
+    container: ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c # 26.04 amd64
+    timeout-minutes: 45
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LLVM: /usr/lib/llvm-22/bin
+      ELAN_TOOLCHAIN: leanprover/lean4:v4.35.0
+      LEAN_NUM_THREADS: "2"
+    steps:
+      - name: Install CPU build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends binutils ca-certificates diffutils elan gcc git libc6-dev llvm-22 make nasm python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show tools and install the pinned Lean release
+        run: |
+          nasm -v
+          "$LLVM/llvm-mc" --version
+          python3 --version
+          cd formal
+          elan toolchain install "$ELAN_TOOLCHAIN"
+          lean --version
+      - name: Build, audit and compare to hosted assembly
+        run: make check-formal
+
+  assembly-verification:
+    runs-on: ubuntu-24.04
+    container: ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c # 26.04 amd64
+    timeout-minutes: 60
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LLVM: /usr/lib/llvm-22/bin
+      PLASM_CPU_MARCH: znver4
+    steps:
+      - name: Install assembly tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends binutils ca-certificates curl gcc git libc6-dev libhsa-runtime-dev lld-22 llvm-22 make nasm python3 python3-numpy zstd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare bundle fields and admission rules with the distribution tools
+        run: python3 -I toolchain/verify/tests/test_kbundle.py
+      - name: Verify Wave64, gfx10, gfx11, gfx1201, serving and EFI builds
+        run: |
+          make -j2 verify-gfx1201 verify-gfx950 verify-gfx942 verify-gfx90a \
+            verify-gfx1030 verify-gfx1100 verify-gfx1151 verify-serving verify-baremetal > "$RUNNER_TEMP/verify.log" || {
+            tail -100 "$RUNNER_TEMP/verify.log"
+            exit 1
+          }
+      - name: Get the decoder for gfx1250 WMMA
+        env:
+          RELEASE: ${{ github.server_url }}/llvm/llvm-project/releases/download/llvmorg-23.1.8
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 "$RELEASE/LLVM-23.1.8-Linux-X64.tar.zst" -o llvm.tar.zst
+          echo 'd14d3b1a4aa77813d489e79ea27c9dd8f9d560f6be416ece307dffaf8e3a4c0b  llvm.tar.zst' | sha256sum -c -
+          tar --no-same-owner --use-compress-program='zstd --long=30' -xf llvm.tar.zst LLVM-23.1.8-Linux-X64/bin/llvm-objdump
+          "$RUNNER_TEMP/LLVM-23.1.8-Linux-X64/bin/llvm-objdump" --version
+      - name: Verify gfx1250 kernels, host programs and serving objects
+        run: |
+          decoder="$RUNNER_TEMP/LLVM-23.1.8-Linux-X64/bin"
+          make -j2 verify-gfx1250 LLVM="$decoder" OBJDUMP="$decoder/llvm-objdump" > "$RUNNER_TEMP/gfx1250.log" || {
+            tail -100 "$RUNNER_TEMP/gfx1250.log"
+            exit 1
+          }
+      - name: Verify strict gfx1250 in a fresh tree
+        run: |
+          strict="$RUNNER_TEMP/strict"
+          decoder="$RUNNER_TEMP/LLVM-23.1.8-Linux-X64/bin"
+          git -c safe.directory="$PWD" checkout-index -a --prefix="$strict/"
+          make -C "$strict" -j2 verify-gfx1250-strict LLVM="$decoder" OBJDUMP="$decoder/llvm-objdump" > "$RUNNER_TEMP/strict.log" || {
+            tail -100 "$RUNNER_TEMP/strict.log"
+            exit 1
+          }
+
+  cpu-tests:
+    runs-on: ubuntu-24.04
+    # ROCm 7.2 supplies the matching llvm-mc, llvm-objdump, llvm-objcopy and llc.
+    container: rocm/dev-ubuntu-24.04@sha256:749f9ee120c739682cc2e1553e62632c2676f98bc49e4d8133f380e0af682bcc
+    timeout-minutes: 60
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LLVM: /opt/rocm-7.2.0/lib/llvm/bin
+      OPENBLAS_NUM_THREADS: "1"
+      JOBS: "2"
+    steps:
+      - name: Install CPU test dependencies from Ubuntu
+        shell: bash
+        run: |
+          sources=(-o Dir::Etc::SourceList=sources.list.d/ubuntu.sources -o Dir::Etc::SourceParts=-)
+          apt-get "${sources[@]}" update
+          apt-get "${sources[@]}" install -y --no-install-recommends autoconf automake binutils ca-certificates curl g++ gcc git libc6-dev libxml2 make perl python3 python3-jinja2 python3-numpy python3-filelock python3-fsspec python3-packaging python3-pip python3-requests python3-tqdm python3-typing-extensions python3-yaml zstd
+      - name: Build NASM 3.01 for the hosted assembly fixtures
+        env:
+          SOURCE: ${{ github.server_url }}/netwide-assembler/nasm/archive
+          REV: e9fac2faa62647bb50f1a61c26212c63c87090ae
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 "$SOURCE/$REV.tar.gz" -o nasm.tar.gz
+          echo '80eb697056c6aa843abec9edcaa180245ed3c566cf0929499f175b0904277f7d  nasm.tar.gz' | sha256sum -c -
+          tar -xzf nasm.tar.gz --no-same-owner
+          cd "nasm-$REV"
+          ./autogen.sh
+          ./configure
+          make -j2 nasm
+          ./nasm -v
+          install -m 0755 nasm /usr/local/bin/nasm
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run CPU tests including both device models
+        run: make test-cpu
+      - name: Get the H32 and MQA assembler and gfx1250 decoder
+        env:
+          RELEASE: ${{ github.server_url }}/llvm/llvm-project/releases/download/llvmorg-23.1.8
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 "$RELEASE/LLVM-23.1.8-Linux-X64.tar.zst" -o llvm.tar.zst
+          echo 'd14d3b1a4aa77813d489e79ea27c9dd8f9d560f6be416ece307dffaf8e3a4c0b  llvm.tar.zst' | sha256sum -c -
+          tar --no-same-owner --use-compress-program='zstd --long=30' -xf llvm.tar.zst LLVM-23.1.8-Linux-X64/bin/llvm-objdump LLVM-23.1.8-Linux-X64/bin/llvm-mc
+          "$RUNNER_TEMP/LLVM-23.1.8-Linux-X64/bin/llvm-objdump" --version
+      - name: Check the DSV4.1 host suite with the reference tokenizer
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LLVM_NEXT="$RUNNER_TEMP/LLVM-23.1.8-Linux-X64/bin"
+          export DSV41_MODEL="$RUNNER_TEMP/dsv41"
+          export PYTHONPATH="$RUNNER_TEMP/dsv41-python"
+          mkdir "$DSV41_MODEL"
+          python3 -m pip install --only-binary=:all: --require-hashes --no-deps --target "$PYTHONPATH" -r ci/dsv41-requirements.txt
+          url=$(python3 -c 'from huggingface_hub import hf_hub_url; print(hf_hub_url("deepseek-ai/DeepSeek-V4.1-Flash", "tokenizer.json", revision="314113f8a7dadb388215396ba5fbee2c610a04d6"))')
+          curl -fLsS --retry 3 "$url" -o "$DSV41_MODEL/tokenizer.json"
+          echo "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b  $DSV41_MODEL/tokenizer.json" | sha256sum -c -
+          make verify-dsv41-host > "$RUNNER_TEMP/dsv41.log" 2>&1 || {
+            tail -100 "$RUNNER_TEMP/dsv41.log"
+            exit 1
+          }
+          tail -1 "$RUNNER_TEMP/dsv41.log"

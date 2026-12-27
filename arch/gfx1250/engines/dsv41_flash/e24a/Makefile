@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # ============================================================================
 # arch/gfx1250/engines/dsv41_flash/e24a/Makefile
 # DeepSeek-V4.1-Flash E2-4a TP4 Attention Prep/Post + CSA2 Compressor +
@@ -72,7 +75,7 @@ $(BUILD)/libdsv41_e24a.so: $(BUILD)/dsv41_e24a_host.o | $(BUILD)
 	$(CC) $(CFLAGS) -shared $< -lm -o $@
 
 sym-check: $(BUILD)/dsv41_e24a_host.o $(BUILD)/libdsv41_e24a.so
-	@! nm -u $^ | grep -iE 'kfd|dri|hip_|amdgpu'
+	python3 -I ../../../../../toolchain/verify/host_elf.py --deny 'kfd|dri|hip_|amdgpu' $^
 	@echo "[OK] nm -u clean: zero kfd|dri|hip_|amdgpu symbols in E2-4a host artifacts"
 
 # ---- 4. 1-GPU KFD test harness (--dry safe default) ----

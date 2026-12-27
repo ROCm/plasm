@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 // pf_gpu.c - GPU harness for the pf_* prefill kernels on a Halo (gfx1151), through the runtime's kfd.o
 // (arch/gfx1151/runtime/kfd.asm: kfd_init/kfd_alloc/kfd_enqueue/kfd_sync, the same calls the engine makes).
 // For each kernel: random inputs in Plasm's in-memory formats, the full grid at C = CMAX and at a
@@ -20,7 +23,7 @@
 
 extern int64_t kfd_init(void);
 extern uint64_t kfd_alloc(uint64_t size, uint64_t flags);
-extern void kfd_enqueue(uint64_t desc, uint64_t kernarg, uint32_t grid_x, uint32_t block_x, uint32_t lds, uint32_t bar);
+extern void kfd_enqueue_checked(uint64_t desc, uint64_t kernarg, uint32_t grid_x, uint32_t block_x, uint32_t lds, uint32_t bar);
 extern int64_t kfd_sync(void);
 
 #define KFD_MEM_VRAM 0x00000001ULL
@@ -80,12 +83,12 @@ static uint64_t new_ka(void) {
 }
 
 static double run(const pf_kernel *k, uint64_t code, uint64_t ka, int nwg, int reps) {
-    kfd_enqueue(code, ka, (uint32_t)nwg * k->block, k->block, k->lds, 2);
+    kfd_enqueue_checked(code, ka, (uint32_t)nwg * k->block, k->block, k->lds, 2);
     if (kfd_sync() < 0) { fprintf(stderr, "%s: GPU timeout (stop and report; do not retry)\n", k->name); exit(4); }
     if (!reps) return 0;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int r = 0; r < reps; r++) kfd_enqueue(code, ka, (uint32_t)nwg * k->block, k->block, k->lds, 1);
+    for (int r = 0; r < reps; r++) kfd_enqueue_checked(code, ka, (uint32_t)nwg * k->block, k->block, k->lds, 1);
     if (kfd_sync() < 0) exit(4);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     return ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / reps / 1e3;   // us per dispatch

@@ -103,7 +103,7 @@ $(BUILD)/k_gemv_bf16_b8.bin: kernels/k_gemv_bf16.asm $(ROOT)/toolchain/isa/cdna4
 	nasm $(NASM_INC) -Wall -Werror -I kernels/ -DB8 -f bin $< -o $@
 
 $(BUILD)/kfd.o: $(addprefix $(ROOT)/arch/gfx950/runtime/,kfd.asm kfd_consts.inc baremetal.inc) | $(BUILD)
-	nasm $(NASM_INC) $(if $(filter 1,$(BAREMETAL)),-DBAREMETAL) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx950/runtime -f elf64 $< -o $@
+	nasm $(NASM_INC) -Wall -Werror $(if $(filter 1,$(BAREMETAL)),-DBAREMETAL -w-unknown-warning) -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx950/runtime -f elf64 $< -o $@
 
 $(BUILD)/gguf_qwen4.o: gguf_qwen4.asm qwen4_consts.inc $(ROOT)/arch/gfx950/runtime/kfd_consts.inc | $(BUILD)
 	$(NASMH) -f elf64 $< -o $@
@@ -298,11 +298,12 @@ $(BUILD)/qwen4_kfd_$(NSTAG): $(BUILD)/main_$(NSTAG).o $(BUILD)/gguf_qwen4.o $(BU
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_kfd | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_kfd
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main.o
 
 clean:
 	rm -rf $(BUILD)

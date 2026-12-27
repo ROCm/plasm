@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash step executor (E3-X, Plasm, own source; host C).
  *
  * One process drives the 4 TP ranks (one GPU each, kfd_mgpu). Per rank: a step arena (P2P-mapped, so
@@ -91,7 +92,7 @@ typedef struct {
     void      *rb_args[EN_RANKS];            /* per rank Dsv41SegCopyArgs (kernarg, PUBLIC VRAM) */
     uint32_t   rb_nseg;
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
-    int        par_enqueue;                  /* with pool and 4 GPUs: each worker fills its GPU's queue (profiler off) */
+    int        par_enqueue;                  /* fake KFD only, real step rejects nonzero before preparation */
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier */
     uint64_t   kdiff_lines[64];              /* changed kernarg lines per kernel id, steps with the same template (stats) */
     uint64_t   tmpl_builds, tmpl_builds_seen, kdiff_steps_same, kdiff_steps_rebuilt;
