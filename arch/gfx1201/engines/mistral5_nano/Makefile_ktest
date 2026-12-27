@@ -35,7 +35,7 @@ $(BUILD)/test_exl3_kernels: $(BUILD)/test_exl3_kernels.o $(BUILD)/kfd.o
 
 verify: $(KERNEL_BINS) $(BUILD)/test_exl3_kernels
 	@for b in $(KERNEL_BINS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump $(OBJDUMP) --skip-desc 256 $$b | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump $(OBJDUMP) --skip-desc 256 $$b || exit 1; \
 	done
 	! readelf -lW $(BUILD)/test_exl3_kernels | grep -q INTERP
 	readelf -lW $(BUILD)/test_exl3_kernels | grep GNU_STACK

@@ -39,7 +39,7 @@ kernels: $(KERNEL_BINS)
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+$(BUILD)/%.bin: kernels/%.asm kernels/exl3_isa.inc kernels/pf_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -I kernels -f bin $< -o $@
 
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
@@ -56,7 +56,7 @@ $(BUILD)/test_nonlin_kernels: $(BUILD)/test_nonlin_kernels.o $(BUILD)/kfd_mgpu.o
 
 verify: $(KERNEL_BINS)
 	@for k in $(NONLIN_KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 
 test: verify $(BUILD)/test_nonlin_kernels

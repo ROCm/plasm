@@ -92,10 +92,10 @@ $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1201/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1
 $(BUILD)/safetensors_m5.o: safetensors_m5.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
-$(BUILD)/main.o: main.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
+$(BUILD)/main.o: main.asm m5_consts.inc $(ROOT)/serving/weight_stream_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
-$(BUILD)/main_serve.o: main.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
+$(BUILD)/main_serve.o: main.asm m5_consts.inc $(ROOT)/serving/weight_stream_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DSERVE_STDIN -f elf64 $< -o $@
 
 $(TARGET): $(BUILD)/main.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o
