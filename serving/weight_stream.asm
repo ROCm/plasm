@@ -786,6 +786,24 @@ ws_destroy:
 ws_set_rec:
     cmp esi, [rdi + WsEngine.n_records]
     jae .sr_bad
+    ; Compute max(seg_dst_off[i] + seg_len[i]) over 4 segments
+    xor r10d, r10d                  ; max_end = 0
+    xor ecx, ecx
+.sr_span:
+    mov eax, [rdx + WsRecDesc.seg_len + rcx*4]
+    test eax, eax
+    jz .sr_sn
+    add eax, [rdx + WsRecDesc.seg_dst_off + rcx*4]
+    jc .sr_bad
+    cmp rax, [rdi + WsEngine.slot_bytes]
+    ja .sr_bad
+    cmp eax, r10d
+    cmova r10d, eax
+.sr_sn:
+    inc ecx
+    cmp ecx, 4
+    jb .sr_span
+
     mov r8, [rdi + WsEngine.descs]
     mov eax, esi
     shl rax, 6                      ; rec_id * 64
@@ -797,21 +815,6 @@ ws_set_rec:
     inc ecx
     cmp ecx, 8
     jb .sr_cp
-
-    ; Compute max(seg_dst_off[i] + seg_len[i]) over 4 segments
-    xor r10d, r10d                  ; max_end = 0
-    xor ecx, ecx
-.sr_span:
-    mov eax, [rdx + WsRecDesc.seg_len + rcx*4]
-    test eax, eax
-    jz .sr_sn
-    add eax, [rdx + WsRecDesc.seg_dst_off + rcx*4]
-    cmp eax, r10d
-    cmova r10d, eax
-.sr_sn:
-    inc ecx
-    cmp ecx, 4
-    jb .sr_span
 
     mov r8, [rdi + WsEngine.recs]
     mov eax, esi
