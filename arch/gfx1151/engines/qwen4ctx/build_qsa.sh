@@ -58,8 +58,8 @@ for s in "${SRCS[@]}"; do
 done
 # Also assemble the hosted WMMA QSA prefill attention kernels:
 #   - k_qsa_attn_pf_i8.bin      (Arm 2: direct FP16 WMMA on FP16/F32 KV)
-#   - k_qsa_attn_pf_f16_kv8.bin (Arm 3/6: direct FP16 WMMA on 8.5-bit affine KV8)
-#   - k_qsa_attn_pf_i8_kv8.bin  (Arm 4: direct zero-requant INT8 WMMA on 8.5-bit affine KV8)
+#   - k_qsa_attn_pf_f16_kv8.bin (Arm 3/6: direct FP16 WMMA on FAST8 H_128 8.125-bit KV8)
+#   - k_qsa_attn_pf_i8_kv8.bin  (Arm 4: direct zero-requant INT8 WMMA on HINT8 H_128 8.125-bit KV8)
 if [ $# -eq 0 ]; then
   PF_I8_SRC="k_qsa_attn_pf_i8.${MCPU}.s"
   [ "$QSA_KV_F16" = 1 ] && PF_I8_SRC="k_qsa_attn_pf_i8_kv16.${MCPU}.s"

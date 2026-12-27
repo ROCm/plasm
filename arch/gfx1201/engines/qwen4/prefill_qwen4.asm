@@ -956,6 +956,10 @@ pf_qsa_groups:
     ENQM KSLOT_QSA_ATTN, 256, 0, 1
     jmp .splitk_at_done
 .splitk_at_kv8:
+    xor ecx,ecx
+    cmp dword [g_wmma_i8],1
+    setne cl
+    mov [r9+KA_AT_FLAGS],ecx
     ENQM KSLOT_QSA_ATTN_KV8, 256, 0, 1
 .splitk_at_done:
     mov r10d,[rsp+8]
@@ -1744,6 +1748,10 @@ pf_qk_rope:
     ENQM KSLOT_QSA_QK_ROPE, 32, 0, 1
     jmp .done
 .pf_qr_kv8:
+    xor ecx,ecx
+    cmp dword [g_wmma_i8],1
+    setne cl
+    mov [r9+KA_QR_FLAGS],ecx
     ENQM KSLOT_QSA_QK_ROPE_KV8, 32, 0, 1
 %else
     mov [r9+0x28],rax
