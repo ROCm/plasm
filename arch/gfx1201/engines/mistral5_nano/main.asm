@@ -6916,7 +6916,7 @@ m5_ws_init:
     rep movsb
     sfence
 
-    ; Init Queue #2 async H2D copy engine (wgs_shift=1 -> 2 WGs/job: saturates PCIe with minimal CU contention)
+    ; Use two workgroups per copy job to leave CUs available for inference.
     lea rdi, [g_ws_copy]
     mov rsi, [g_gtt]
     add rsi, GTT_WS_COPY_BIN

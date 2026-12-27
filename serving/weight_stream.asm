@@ -1908,7 +1908,7 @@ ws_try_promote_vram:
     test rax, rax
     jz .pr_alloc_vram               ; backpressure -> skip demote
 
-    ; Flush Queue #2 NOW so D2H finishes BEFORE H2D writes va_V!
+    ; Submit the eviction copy before reusing its VRAM slot for the incoming record.
     mov [rsp + 8], rax              ; save d2h_ticket
     mov rdi, [rbx + WsEngine.copy_ctx]
     mov rax, [rbx + WsEngine.copy_flush]
