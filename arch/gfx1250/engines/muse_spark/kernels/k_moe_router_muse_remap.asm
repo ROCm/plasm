@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_moe_router_muse_remap.asm
 ; Muse Spark 256-Expert Top-8 Router with Optional Profile-Guided EP8 Remap
@@ -15,7 +18,7 @@
 ; * If ep_remap_layer == 0: contiguous EP8/EP4 fallback
 ; [ep_rank * experts_per_gpu, (ep_rank + 1) * experts_per_gpu)
 ;
-; 1 Wave32 (block_x=32) per token, ZERO LDS.
+; 1 Wave32 (block_x=32) per token, zero LDS.
 ;
 ; Kernarg (64B, 16B-aligned):
 ; +0x00: u64 local_ids_out (i32[B, 8]: 0..experts_per_gpu-1 or -1)

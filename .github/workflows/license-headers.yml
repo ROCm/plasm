@@ -4,6 +4,7 @@ name: license-headers
 
 on:
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -15,5 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Files this PR adds or changes have the AMD copyright + SPDX MIT header
-        run: python3 tools/license_headers.py --from-ref "origin/${{ github.base_ref }}"
+      - name: Check license headers in added or changed files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: python3 tools/license_headers.py --from-ref "$BASE_SHA"

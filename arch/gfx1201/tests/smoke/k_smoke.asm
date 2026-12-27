@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/tests/smoke/k_smoke.asm - Hand-Assembled RDNA4 (gfx1201) Smoke Kernel
 ;
@@ -10,7 +13,7 @@
 bits 64
 %include "rdna4_gfx12.inc"
 
-; 64-byte HSA kernel_descriptor_t (entry_off=256 REQUIRED for 256B COMPUTE_PGM alignment!)
+; 64-byte HSA kernel_descriptor_t (entry_off=256 REQUIRED for 256B COMPUTE_PGM alignment)
 RDNA4_KERNEL_DESC 256, 12, 0, 2, 0, 0x80
 times (256 - 64) db 0
 

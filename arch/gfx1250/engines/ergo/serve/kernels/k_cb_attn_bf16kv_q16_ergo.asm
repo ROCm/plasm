@@ -980,6 +980,7 @@ bits 64
     dd 0xcc622038, 0x1ce25158
     dd 0xcc620078, 0x1de29158
     dd 0xBFB50000 ; s_setprio 0
+    R4_V_NOP
     G1250_S_SET_VGPR_MSB 0x5055
     dd 0xd62a0080, 0x04c66180
     dd 0xd62a0081, 0x04ce6581
@@ -3164,6 +3165,7 @@ bits 64
     dd 0xcc622038, 0x1ce25158
     dd 0xcc620078, 0x1de29158
     dd 0xBFB50000 ; s_setprio 0
+    R4_V_NOP
     G1250_S_SET_VGPR_MSB 0x5055
     dd 0xd62a0080, 0x04c66180
     dd 0xd62a0081, 0x04ce6581
@@ -6242,6 +6244,7 @@ bits 64
     dd 0xcc622038, 0x1ce25158
     dd 0xcc620078, 0x1de29158
     dd 0xBFB50000 ; s_setprio 0
+    R4_V_NOP
     G1250_S_SET_VGPR_MSB 0x5055
     dd 0xd62a0080, 0x04c66180
     dd 0xd62a0081, 0x04ce6581
