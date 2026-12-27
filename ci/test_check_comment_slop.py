@@ -139,6 +139,17 @@ class Claims(unittest.TestCase):
         self.assertEqual(claims("a/k.asm", "; included in all copies or substantial portions of the Software."), [])
         self.assertEqual(claims("x/opus_src/inc/opus/opus.hpp", "// previously we used __umulhi()"), [])
 
+    def test_license_text_does_not_exempt_adjacent_claim(self):
+        for notice in (
+            ["# Keep the copyright notice when copying this file."],
+            ["# included in all copies or substantial", "# portions of the Software."],
+        ):
+            with self.subTest(notice=notice):
+                diff = diff_of("a/x.py", [*notice, "# This implementation is 100x faster."])
+                blocks, _ = slop.collect(diff)
+                found = [(c, line, text) for b in blocks for c, _, line, text in slop.find_claims(b)]
+                self.assertEqual(found, [("performance claim", 10 + len(notice), "100x faster")])
+
     def test_citation_exempts_claim(self):
         for text in (
             "; ~60x faster (see docs/OPTIMIZATION_PLAYBOOK.md)",
@@ -230,6 +241,17 @@ class Shape(unittest.TestCase):
         self.assertEqual(slop.check(diff, io.StringIO()), 0)
         grown = diff.replace("@@ -1,20 +1,20 @@", "@@ -1,20 +1,21 @@") + "+; and one more line\n"
         self.assertEqual(slop.check(grown, io.StringIO()), 1)
+
+    def test_commented_out_code_is_a_new_block(self):
+        calls = [f"    queue.publish({i})" for i in range(13)]
+        diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -2,13 +2,14 @@\n"
+        diff += "".join(f"-{call}\n" for call in calls)
+        diff += "".join(f"+    # {call.strip()}\n" for call in calls)
+        diff += "+    queue.publish_batch(range(13))\n"
+        out = io.StringIO()
+        self.assertEqual(slop.check(diff, out), 1)
+        self.assertIn("x.py:2: 13-line comment block (limit 12)", out.getvalue())
+        self.assertIn("13 added comment lines to 1 of code", out.getvalue())
 
     def test_plus_prefixed_code_is_not_a_header(self):
         # an added `++i;` arrives as `+++i;`; the hunk count, not the prefix, says it is body

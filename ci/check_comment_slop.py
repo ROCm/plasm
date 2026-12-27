@@ -45,12 +45,6 @@ DENSITY_WARN_PCT = 50
 
 # Third-party sources kept verbatim; their comments are upstream's, not ours to rewrite.
 VENDORED_RE = re.compile(r"(^|/)opus_src/inc/")
-# A licence notice is legal text: it cannot be reworded ("substantial portions of the Software").
-LICENSE_RE = re.compile(
-    r"Permission is hereby granted|THE SOFTWARE IS PROVIDED|portions of the Software|copyright notice|"
-    r"Licensed under the Apache",
-    re.IGNORECASE,
-)
 
 TEST_PATH_RE = re.compile(r"(^|/)tests?(/|_|\.)|(^|/)testing(/|_)|_tests?\.|(^|/)test_")
 # The same kernel ported to several arch/<gfx>/ trees carries the same header in each port.
@@ -124,7 +118,8 @@ CLAIM_RULES = [
         "hype",
         "state the fact plainly",
         re.compile(
-            r"(?i:\b(?:massive(?:ly)?|huge(?:ly)?(?![- ]pages?)|dramatic(?:ally)?|significant(?:ly)?(?!\s+(?:digits?|bits?|figures?))|substantial(?:ly)?|"
+            r"(?i:\b(?:massive(?:ly)?|huge(?:ly)?(?![- ]pages?)|dramatic(?:ally)?|significant(?:ly)?(?!\s+(?:digits?|bits?|figures?))|"
+            r"substantially|substantial(?!\s+portions\s+of\s+the\s+Software\b)|"
             r"blazing(?:ly)?|insanely|crucial(?:ly)?|game[- ]chang\w+|perfect(?:ly)?|seamless(?:ly)?|"
             r"elegant(?:ly)?|state[- ]of[- ]the[- ]art|best[- ]in[- ]class|world[- ]class)\b)"
             # emphasis by exclamation or by shouting a plain word
@@ -162,7 +157,7 @@ class Block:
     lines: list = field(default_factory=list)
     trailing: bool = False  # a comment after code on the same line
     header: bool = False  # the first comment of a file the diff creates
-    removed: list = field(default_factory=list)  # lines the same hunk removed
+    removed: list = field(default_factory=list)  # full-line comments the same hunk removed
 
     @property
     def edited(self):
@@ -388,6 +383,16 @@ def strip_comment_markers(text):
     return re.sub(r"^\s*(//+|#+|;+|/\*+|\*+/?)\s?", "", text).strip()
 
 
+def removed_comments(lines, dialect):
+    comments = []
+    in_block = False
+    for text in lines:
+        in_block, has_code, comment = scan_line(text, in_block, dialect)
+        if comment is not None and not has_code:
+            comments.append(strip_comment_markers(comment))
+    return comments
+
+
 # ---------------------------------------------------------------------------------------------
 # Diff parsing.
 
@@ -469,7 +474,11 @@ def collect(diff):
         if dialect == "inc":
             dialect = inc_dialect([r[1] for r in rows])
         current, in_block, expected, seen_comment, seen_code = None, False, None, False, False
+        previous_removed = None
         for lineno, text, new_file, removed in rows:
+            if removed is not previous_removed:
+                old_comments = removed_comments(removed, dialect)
+                previous_removed = removed
             # Whether a line sits inside /* */ depends on the lines before it, which is only
             # known across contiguous added lines; over a gap the comment may have closed.
             if expected != lineno:
@@ -490,7 +499,7 @@ def collect(diff):
                     current.lines.append(stripped)
                 else:
                     header = new_file and not seen_comment and not seen_code
-                    current = Block(path, lineno, [stripped], header=header, removed=removed)
+                    current = Block(path, lineno, [stripped], header=header, removed=old_comments)
                     blocks.append(current)
                 seen_comment = True
                 continue
@@ -511,7 +520,7 @@ def find_claims(block):
     """[(category, advice, line, matched text)] for every claim rule the block trips, once per
     rule. A block that cites its evidence makes no unsupported claims."""
     text = block.text
-    if CITATION_RE.search(text) or LICENSE_RE.search(text):
+    if CITATION_RE.search(text):
         return []
     found = []
     for category, advice, pattern in CLAIM_RULES:
