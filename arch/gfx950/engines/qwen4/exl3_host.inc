@@ -162,7 +162,9 @@ exl3_init:
     mov ecx,256
     mov r8d,(%3)
     mov r9d,(%4)
+    sub rsp,8
     call kfd_enqueue
+    lea rsp,[rsp+8]
 %endmacro
 
 ; Dense product y = W x. rdi = y, esi = record offset, rdx = x, ecx = N, r8d = K, r9d = barrier,

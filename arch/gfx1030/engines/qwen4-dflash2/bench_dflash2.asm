@@ -15,6 +15,8 @@ bits 64
 default rel
 %include "kfd_consts.inc"
 
+extern kfd_batch_abort
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_init, kfd_alloc, kfd_enqueue, kfd_sync, kfd_fini, kfd_print_str
 
 %define SYS_fstat           5
@@ -293,6 +295,7 @@ run_absorb_8:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14                 ; rax = LayerTable[i]
+    sub rsp,8
     push rax
 
     ; K = thn @ k_proj^T ([8, 256])
@@ -306,6 +309,8 @@ run_absorb_8:
     call enq_gemv_b8
 
     pop rax
+    add rsp,8
+    sub rsp,8
     push rax
     ; V = thn @ v_proj^T ([8, 256]) (parallel with K)
     lea rdi,[rbx+ST_V]
@@ -318,6 +323,7 @@ run_absorb_8:
     call enq_gemv_b8
 
     pop rax
+    add rsp,8
     ; k_norm + RoPE + store into ring layer i (offset = i * 0x200000)
     ALLOC_KA r11
     mov qword [r11+0x00],0
@@ -384,6 +390,7 @@ run_draft_b8:
 .lyr_loop:
     mov rax,[r14+0x60+r15*8]
     add rax,r14                 ; LayerTable[i]
+    sub rsp,8
     push rax
 
     ; 1. x = rmsnorm(h, input_norm) + fused Q8_1 -> ST_X_Q8
@@ -684,6 +691,7 @@ run_draft_b8:
 
     ; 15. h = h2 + dyn_conv(down, dyn_m, mlp_conv_base, side=1)
     pop rax
+    add rsp,8
     ALLOC_KA r11
     lea rdx,[rbx+ST_H]
     mov [r11+0x00],rdx
@@ -922,6 +930,8 @@ _start:
     mov esi,16
     call run_draft_b8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 
     ; Write GPU outputs: rows 1..7 of ST_X (offset +8192) and ST_HP (offset +1024)
     lea rdi,[p_out_xf]
@@ -948,6 +958,8 @@ _start:
     xor esi,esi
     call run_absorb_8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .w_abs
 
@@ -961,6 +973,8 @@ _start:
     xor esi,esi
     call run_absorb_8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .b_abs
     lea rdi,[g_ts1]
@@ -969,10 +983,12 @@ _start:
     xor edx,edx
     mov rcx,200
     div rcx
+    sub rsp,8
     push rax
     lea rdi,[s_b_abs]
     call kfd_print_str
     pop rdi
+    add rsp,8
     call print_u64
     lea rdi,[s_us]
     call kfd_print_str
@@ -986,6 +1002,8 @@ _start:
     mov esi,%1
     call run_draft_b8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .w_%1
 
@@ -998,6 +1016,8 @@ _start:
     mov esi,%1
     call run_draft_b8
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     dec r15d
     jnz .b_%1
     lea rdi,[g_ts1]
@@ -1006,10 +1026,12 @@ _start:
     xor edx,edx
     mov rcx,200
     div rcx
+    sub rsp,8
     push rax
     lea rdi,[%2]
     call kfd_print_str
     pop rdi
+    add rsp,8
     call print_u64
     lea rdi,[s_us]
     call kfd_print_str

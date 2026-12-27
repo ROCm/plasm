@@ -75,6 +75,7 @@ default rel
 %endif
 
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync

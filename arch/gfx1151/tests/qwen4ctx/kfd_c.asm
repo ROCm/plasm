@@ -18,7 +18,7 @@ extern kfd_init
 extern kfd_alloc
 extern kfd_dispatch
 extern kfd_fini
-extern kfd_enqueue
+extern kfd_enqueue_checked
 extern kfd_sync
 global c_kfd_init
 global c_kfd_alloc
@@ -69,7 +69,7 @@ c_kfd_fini:
     ret
 c_kfd_enqueue:
     SAVE
-    call kfd_enqueue
+    call kfd_enqueue_checked
     RESTORE
     ret
 c_kfd_sync:

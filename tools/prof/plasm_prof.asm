@@ -126,7 +126,9 @@ pp_strlen:
 
 ; pp_eprint(rdi = cstr) -> writes to fd 2. Clobbers rax, rcx, rdx, rsi, r11.
 pp_eprint:
+    sub rsp,8
     call    pp_strlen
+    add rsp,8
     mov     rdx, rax
     mov     rsi, rdi
     push    rdi
@@ -138,7 +140,7 @@ pp_eprint:
 
 ; pp_eprint_u(edi = value) -> decimal to fd 2. Clobbers rax, rcx, rdx, rsi, rdi, r8, r11.
 pp_eprint_u:
-    sub     rsp, 32
+    sub     rsp, 40
     lea     r8, [rsp + 31]
     mov     byte [r8], 0
     mov     eax, edi
@@ -153,7 +155,7 @@ pp_eprint_u:
     jnz     .lp
     mov     rdi, r8
     call    pp_eprint
-    add     rsp, 32
+    add     rsp, 40
     ret
 
 ; pp_now_mono() -> rax = CLOCK_MONOTONIC ns. Clobbers rcx, rdx, rsi, rdi, r11.
@@ -203,7 +205,9 @@ pp_write_all:
 pp_room:
     cmp     qword [pp_out_len], PP_OUT_HIWAT
     jb      .ok
+    sub rsp,8
     call    pp_write_all
+    add rsp,8
 .ok:
     ret
 
@@ -231,7 +235,9 @@ pp_emit_named:
     call    pp_room
     pop     rsi
     mov     rdi, rsi
+    sub rsp,8
     call    pp_strlen
+    add rsp,8
     mov     rdx, rax
     mov     rdi, [pp_out]
     add     rdi, [pp_out_len]
@@ -409,7 +415,9 @@ prof_init:
 .fail:
     push    rdi
     lea     rdi, [pp_msg_fail]
+    sub rsp,8
     call    pp_eprint
+    add rsp,8
     pop     rdi
     call    pp_eprint_u
     lea     rdi, [pp_msg_nl]
@@ -562,7 +570,9 @@ prof_backend_attach:
     mov     [rdi + 16], rdx
     push    rdi
     add     rdi, 24
+    sub rsp,8
     call    pp_put_bytes
+    add rsp,8
     pop     rdi
     sub     rax, [pp_out]
     mov     [pp_out_len], rax
@@ -668,7 +678,9 @@ prof_register_kernel:
     push    r9
     push    r11
     mov     eax, PROF_K_KNAME
+    sub rsp,8
     call    pp_emit_named
+    add rsp,8
     pop     r11
     pop     r9
     pop     r8
@@ -719,6 +731,7 @@ pp_host_common:
     push    r9
     push    r10
     push    r11
+    sub rsp,8
     mov     ebx, eax                ; flag
     mov     r10, rdi                ; name
     call    pp_room
@@ -738,6 +751,7 @@ pp_host_common:
     mov     ecx, [g_prof_step]
     mov     [rdi + 24], rcx
     add     qword [pp_out_len], 32
+    add rsp,8
     pop     r11
     pop     r10
     pop     r9
@@ -1065,7 +1079,9 @@ pp_blob_once:
     mov     [rdx + rax*8], rdi
     mov     r10, rdi
     mov     r9d, esi
+    sub rsp,8
     call    pp_room                 ; keeps r9, r10
+    add rsp,8
     mov     rdi, [pp_out]
     add     rdi, [pp_out_len]
     mov     rax, r9
@@ -1103,7 +1119,9 @@ prof_fini:
     jne     .on
     ret
 .on:
+    sub rsp,8
     call    prof_flush
+    add rsp,8
     push    rax
     push    rcx
     push    rdi

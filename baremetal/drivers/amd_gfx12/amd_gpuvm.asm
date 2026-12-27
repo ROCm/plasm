@@ -216,7 +216,9 @@ amd_api amd_gpuvm_map
     jmp .descend
 
 .existing:
+    sub rsp,8
     call amd_gpuvm_table
+    lea rsp,[rsp+8]
     jc .bad
 
 .descend:
@@ -277,7 +279,9 @@ amd_api amd_gpuvm_walk
     jz .bad
     cmp ecx,21
     je .chk_pdb0
+    sub rsp,8
     call amd_gpuvm_table
+    lea rsp,[rsp+8]
     jc .bad
     sub ecx,9
     jmp .walk_dir
@@ -285,7 +289,9 @@ amd_api amd_gpuvm_walk
 .chk_pdb0:
     bt rax,63                   ; 2 MiB page leaf?
     jc .leaf_2m
+    sub rsp,8
     call amd_gpuvm_table
+    lea rsp,[rsp+8]
     jc .bad
     mov rax,rsi
     shr rax,12

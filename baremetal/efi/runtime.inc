@@ -131,8 +131,9 @@ gpu_match_pci_id:
 ;   1. Disable interrupts, load private 64-bit GDT & IDT
 ;   2. Enable SSE + AVX (CR0/CR4/XCR0)
 ;   3. Program IA32_PAT (PAT0=WB, PAT1=WC, PAT2=UC-, PAT3=UC)
-;   4. Build 4-level identity page tables (2 MiB pages):
-;        - 0..64 GiB RAM: WB (PAT0)
+;   4. Build 4-level identity page tables with 2 MiB leaves.
+;      HOTSWAP_TEST splits leaves intersecting .text into 4 KiB pages.
+;        - 0..64 GiB default: WB (PAT0)
 ;        - AMD BAR0 (VRAM): WC (PAT1: PWT=1, PCD=0)
 ;        - AMD BAR2 (Doorbell), BAR5 (MMIO), ECAM: UC (PAT3: PWT=1, PCD=1)
 ;   5. Load CR3
@@ -240,6 +241,29 @@ runtime_init_cpu_and_paging:
     add rax,4096
     mov [rt_pt_next],rax
 
+%ifdef HOTSWAP_TEST
+    ; The two single-CPU replacement images execute only their own text.
+    ; Require four-level paging and room for the complete identity image.
+    mov rax,cr4
+    test eax,1 << 12                 ; LA57
+    jnz rt_refuse_paging
+    mov rdx,0x1000000000
+    lea rax,[_bss_end]
+    cmp rax,rdx
+    ja rt_refuse_paging
+    cmp rsp,rdx
+    jae rt_refuse_paging
+    mov eax,0x80000000
+    cpuid
+    cmp eax,0x80000001
+    jb rt_refuse_paging
+    mov eax,0x80000001
+    cpuid
+    test edx,1 << 20                 ; NX
+    jz rt_refuse_paging
+%endif
+
+    sub rsp,8                       ; align the five mapper call sites
     ; Map 0 .. 64 GiB as WB (PAT0: flags = 0x83 = P|RW|PS)
     xor edi,edi
     mov rsi,0x1000000000            ; 64 GiB
@@ -311,6 +335,19 @@ runtime_init_cpu_and_paging:
     jmp .bar_lp
 
 .load_cr3:
+    lea rsp,[rsp+8]
+%ifdef HOTSWAP_TEST
+    mov ecx,0xC0000080               ; EFER.NXE
+    rdmsr
+    or eax,1 << 11
+    wrmsr
+    mov rax,cr4
+    and rax,~(1 << 7)                ; drop any global firmware translations
+    mov cr4,rax
+    mov rax,cr0
+    or eax,1 << 16                   ; enforce write protection at CPL 0
+    mov cr0,rax
+%endif
     mov rax,[rt_pml4_pa]
     mov cr3,rax
     ret
@@ -320,6 +357,20 @@ runtime_init_cpu_and_paging:
 ; Identity-maps [base_pa, base_pa + size_bytes) using 2 MiB pages.
 ; ----------------------------------------------------------------------------
 rt_map_2m_range:
+%ifdef HOTSWAP_TEST
+    lea r8,[_text_start]
+    lea r9,[_file_end]
+    lea r10,[_bss_end]
+%endif
+    sub rsp,8
+    call rt_try_map
+    lea rsp,[rsp+8]                 ; preserve the failure carry
+    jc rt_refuse_paging                 ; never load a partially built tree
+    ret
+
+; r8..r9 bounds page-aligned text, r10 ends the image in a hot-swap build.
+; On carry, discard the entire unactivated tree. No concurrent consumers.
+rt_try_map:
     push rbx
     push r12
     push r13
@@ -329,9 +380,34 @@ rt_map_2m_range:
     ; Align base down to 2 MiB, end up to 2 MiB
     mov r12,rdi
     and r12,~0x1FFFFF
-    lea r13,[rdi+rsi+0x1FFFFF]
+    mov r13,rdi
+    add r13,rsi
+    jc .failed
+    add r13,0x1FFFFF
+    jc .failed
     and r13,~0x1FFFFF
     mov r14,rdx                     ; leaf flags
+    mov r11,[rt_pml4_pa]
+    add r11,512 * 4096              ; usable end of the aligned pool
+%ifdef HOTSWAP_TEST
+    mov rax,1 << 47
+    cmp r13,rax                      ; low canonical identity addresses
+    ja .failed
+    test r8d,4095
+    jnz .failed
+    test r9d,4095
+    jnz .failed
+    cmp r8,r9
+    jae .failed
+    bts r14,63                       ; RAM, BARs and ECAM are NX by default
+    cmp edx,0x83
+    je .pg_lp
+    ; Reject any MMIO override of a 2 MiB chunk containing text or BSS.
+    cmp r12,r10
+    jae .pg_lp
+    cmp r13,r8
+    ja .failed
+%endif
 
 .pg_lp:
     cmp r12,r13
@@ -346,6 +422,8 @@ rt_map_2m_range:
     test rcx,1
     jnz .have_pdpt
     mov rcx,[rt_pt_next]
+    cmp rcx,r11
+    jae .failed
     add qword [rt_pt_next],4096
     or rcx,0x03                     ; P | RW
     mov [rbx+rax*8],rcx
@@ -360,6 +438,8 @@ rt_map_2m_range:
     test rbx,1
     jnz .have_pd
     mov rbx,[rt_pt_next]
+    cmp rbx,r11
+    jae .failed
     add qword [rt_pt_next],4096
     or rbx,0x03                     ; P | RW
     mov [rcx+rax*8],rbx
@@ -370,14 +450,54 @@ rt_map_2m_range:
     mov rax,r12
     shr rax,21
     and eax,0x1FF
+%ifdef HOTSWAP_TEST
+    ; Split just the 2 MiB pages intersecting .text. A page belongs
+    ; entirely to one class, even when text crosses a 2 MiB boundary.
+    cmp r12,r9
+    jae .huge
+    lea rcx,[r12+0x200000]
+    cmp rcx,r8
+    jbe .huge
+    mov rdi,[rt_pt_next]
+    cmp rdi,r11
+    jae .failed
+    add qword [rt_pt_next],4096
+    lea rcx,[rdi+3]                  ; aligned, P | RW
+    mov [rbx+rax*8],rcx
+    mov r15,r12
+    mov ecx,512
+.page:
+    mov rax,r15
+    or rax,1
+    cmp r15,r8
+    jb .data
+    cmp r15,r9
+    jb .emit                         ; RX
+.data:
+    or rax,2
+    bts rax,63                       ; RW, NX
+.emit:
+    stosq
+    add r15,4096
+    dec ecx
+    jnz .page
+    jmp .next
+.huge:
+%endif
     mov rcx,r12
     or rcx,r14
     mov [rbx+rax*8],rcx
 
+.next:
     add r12,0x200000
     jmp .pg_lp
 
+.failed:
+    stc
+    jmp .out
 .done:
+    clc
+.out:
     pop r15
     pop r14
     pop r13
@@ -402,6 +522,31 @@ rt_exc_handler:
 ; ----------------------------------------------------------------------------
 ; acpi_shutdown() / efi_shutdown() - Clean ACPI S5 poweroff (QEMU/hardware)
 ; ----------------------------------------------------------------------------
+; The normal console waits indefinitely. Bound the diagnostic so that
+; refusal still reaches shutdown with a missing or unresponsive UART.
+rt_refuse_paging:
+    lea rsi,[k_paging_refused]
+.next:
+    mov ah,[rsi]
+    test ah,ah
+    jz acpi_shutdown
+    mov ecx,65536
+    mov dx,0x3fd
+.wait:
+    in al,dx
+    test al,0x20
+    jnz .ready
+    pause
+    dec ecx
+    jnz .wait
+    jmp acpi_shutdown
+.ready:
+    mov dx,0x3f8
+    mov al,ah
+    out dx,al
+    inc rsi
+    jmp .next
+
 efi_shutdown:
 acpi_shutdown:
 halt:
@@ -426,11 +571,13 @@ halt:
 
 align 16, db 0
 rt_gdt:
+    ; Set the accessed bits up front. The descriptors reside in RX text.
     dq 0x0000000000000000           ; 0x00: null
-    dq 0x00AF9A000000FFFF           ; 0x08: 64-bit kernel code
-    dq 0x00CF92000000FFFF           ; 0x10: 64-bit kernel data
+    dq 0x00AF9B000000FFFF           ; 0x08: 64-bit kernel code
+    dq 0x00CF93000000FFFF           ; 0x10: 64-bit kernel data
 rt_gdt_end:
 
+k_paging_refused: db 'PLASM FATAL: paging takeover refused',13,10,0
 k_efi_fatal:    db 'PLASM EFI FATAL status=',0
 k_model_bad:    db 'PLASM FATAL: invalid MODEL.DAT header',13,10,0
 k_rt_exc:       db 13,10,'PLASM FATAL: CPU exception',0

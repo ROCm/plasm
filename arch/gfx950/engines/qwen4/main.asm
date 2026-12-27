@@ -24,6 +24,7 @@ default rel
 %define FP8_B4                  ; Strict native MTP-3 (B=4 verify + B=1 MTP) XCC-local suite
 %endif
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
 extern kfd_dispatch
@@ -375,7 +376,8 @@ section .bss
 g_load_only:    resb 16         ; PLASM_LOAD_ONLY=1: exit after the model load (16: keeps the align)
 %endif
 align 16
-g_arena:        resq 1          ; 1 MiB GTT_COHERENT kernarg + host exchange
+g_step_polls:   resq 1          ; serialized host decode, preserved across token printing
+g_arena:        resq 1          ; GTT_COHERENT kernarg + host exchange
 g_code_vram:    resq 1          ; 320 KiB cached executable VRAM for all kernel binaries
 g_ka_base:      resq 1          ; kernarg ring base (VRAM if the HDP flush page exists, else GTT arena)
 g_ka_ptr:       resq 1          ; bump pointer inside kernarg ring (reset per token/batch)
@@ -445,16 +447,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 
 ; print_u64(rdi = val)
 print_u64:
@@ -2565,6 +2570,7 @@ qwen4_mtp_step:
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
     mov r14,rdx                 ; h_in_va
+    sub rsp,8
     push rcx                    ; [rsp] = flags
     mov rbx,[g_state]
 
@@ -3146,6 +3152,7 @@ qwen4_mtp_step:
 
 .mtp_tail:
     pop rcx                     ; flags
+    lea rsp,[rsp+8]
     mov r12d,ecx
     test ecx,1                  ; do_lm_head
     jz .mtp_sync
@@ -4464,9 +4471,11 @@ qwen4_forward_batch4:
 .b8_gdn_done:
 %elifdef B8_HALVES
     PF_SET r9, 0x78, 4
+    sub rsp,8
     push r9
     ENQ_PF KSLOT_GDN_CONV_DELTA_B8, (256*256), 256, 7424, 1   ; both halves: tokens 4..7 in a second pass
     pop r9
+    lea rsp,[rsp+8]
 %elifdef FP8
     mov rdx,[g_hc8_ctr]
     add rdx,0xB00               ; 32 generation-counted per-head counters for fused norm+gate
@@ -4477,9 +4486,11 @@ qwen4_forward_batch4:
 %endif
 %else
     PF_SET r9, 0x78, 4
+    sub rsp,8
     push r9
     ENQ_PF KSLOT_GDN_CONV_DELTA_B4, (256*256), 256, 7424, 1
     pop r9
+    lea rsp,[rsp+8]
     ENQ KS_GDN_NG, (128*64), 64, 0, 1
 %endif
 %else
@@ -5825,7 +5836,7 @@ _start:
     test rax,rax
     js .e_init
 
-    ; Allocate 1 MiB coherent GTT arena for kernargs & host exchange (HOST_EMB/PLE/ARGMAX)
+    ; Allocate coherent GTT arena for kernargs & host exchange (HOST_EMB/PLE/ARGMAX)
     mov rdi,KSLOT_ARENA_SIZE
     mov rsi,KFD_ALLOC_GTT_COHERENT
     call kfd_alloc
@@ -6253,6 +6264,8 @@ _start:
 
     ; Warm up AQL queue (1 empty BARRIER_AND) so first prefill packet never hits cold MES wakeup
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 
     ; Initialize BPE tokenizer & encode chat prompt
     call tok_init
@@ -6473,6 +6486,8 @@ _start:
     xor edx,edx
     call df_enq_absorb
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 %else
     ; Populate blk.40 MTP KV cache for prompt positions 0..n_prompt-2
     lea rax,[r14+1]
@@ -6562,6 +6577,8 @@ _start:
     cmp ecx,30
     jb .seed_gdn_conv_lp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 %elifdef FP8_B4
     ; Pre-zero ACT_BLOCK_OUT (B=4: 8192 f32) for SK2=1 atomic M3 before decode step 0
     mov rax,[g_ka_base]
@@ -6593,6 +6610,8 @@ _start:
     cmp ecx,30
     jb .seed_gdn_conv_b4_lp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
 %endif
     mov qword [mtp_steps],0
     mov rax,[g_state]
@@ -6644,16 +6663,21 @@ _start:
     mov r15d,3                  ; draft 1 flags: lm_head | staged (step 0: h = ACT_H_MTP)
     xor ebp,ebp                 ; step N
 .dec_lp:
+    mov dword [g_step_polls],1 << 24
+.dec_poll:
     ; Print the ring. Step N reuses the kernarg half of step N-2: wait until
     ; the accept packet of step N-2 (first packet of step N-1) ran (acc >= N-1)
     mov r8,[g_arena]
     mov ecx,[r8+KSLOT_STEP_MIRROR+4]        ; stop (read before count)
-    cmp r12d,[r8+KSLOT_STEP_MIRROR+8]       ; count
+    mov eax,[r8+KSLOT_STEP_MIRROR+8]
+    cmp eax,Q4_MAX_SEQ
+    ja kfd_batch_abort
+    cmp r12d,eax
     jae .dec_printed
     mov edi,[r8+r12*4+KSLOT_STEP_RING]
     call tok_print
     inc r12d
-    jmp .dec_lp
+    jmp .dec_poll
 .dec_printed:
     test ecx,ecx
     jnz .dec_stop
@@ -6661,8 +6685,17 @@ _start:
     inc eax
     cmp eax,ebp
     jae .dec_build
+    ; A slow producer gets one bounded drain. Reread the mirror before
+    ; reusing storage. A successful sync alone cannot release the step.
+    cmp dword [g_step_polls],0
+    je kfd_batch_abort
     pause
-    jmp .dec_lp
+    dec dword [g_step_polls]
+    jnz .dec_poll
+    call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
+    jmp .dec_poll
 .dec_build:
 %ifdef QSA_IDX
     mov eax,[r8+KSLOT_STEP_MIRROR+8]        ; count (>= count after step N - 2): positions <= P0 + count + 6/14
@@ -6808,6 +6841,8 @@ _start:
     call q4_flush               ; the packets of step N + doorbell
 %ifdef GPU_LOOP_SYNC
     call kfd_sync               ; A/B: no host / GPU overlap
+    test rax,rax
+    js kfd_batch_abort
 %endif
     mov rax,[g_state]
     add rax,ACT_H_TRUNK
@@ -6827,6 +6862,8 @@ _start:
     mov eax,SYS_clock_gettime
     syscall
     call kfd_sync               ; drain the speculative next step
+    test rax,rax
+    js kfd_batch_abort
 
     lea rdi,[m_gen_end]
     call kfd_print_str

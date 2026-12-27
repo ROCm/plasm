@@ -49,7 +49,7 @@ $(BUILD)/kfd_mgpu.o: $(RT)/kfd_mgpu.asm $(RT)/kfd_consts.inc $(ROOT)/tools/prof/
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
 $(BUILD)/krun: $(ROOT)/arch/gfx1250/tools/krun/krun.c $(BUILD)/kfd_mgpu.o
-	gcc -O2 -Wall -Wextra -Werror -no-pie -o $@ $^ -lm
+	gcc -O2 -Wall -Wextra -Werror -no-pie -Wl,-z,noexecstack -o $@ $^ -lm
 
 krun: $(BUILD)/krun
 
