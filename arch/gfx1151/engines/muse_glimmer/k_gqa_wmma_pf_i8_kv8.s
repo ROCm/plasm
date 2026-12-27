@@ -3,16 +3,15 @@
 // ============================================================================
 // arch/gfx1151/engines/muse_glimmer/k_gqa_wmma_pf_i8_kv8.s
 // Native RDNA3.5 (gfx1151) 8-Wave Cooperative INT8-WMMA Flash-GQA Prefill SDPA
-// Reading Sushi 8.5-bit affine KV8 cache directly (no on-the-fly K/V quant)
-// (32 Q / 2 KV = 16 Q heads per KV head, HD=128, bits=8, group_size=64)
-// + SWA-2048 Ring / Global Full Causal + Sigmoid Output Gate + inline Q8_1
+// for HINT8 H_128 KV8 (layout: see k_qk_norm_rope_kv_kv8.asm).
+// (32 Q / 2 KV = 16 Q heads per KV head, HD=128)
+// + SWA-2048 Ring / Global Full Causal + Pure Inverse H_128 + Sigmoid Gate + inline Q8_1
 //
 // Opt-in --wmma-i8 + --kv8 (PLASM_WMMA_I8=1 PLASM_KV8=1) path:
-//   - Even/odd grouped LDS SB layout -> ds_load_b128 broadcast
-//   - Overlapped S0 dequant with Group 1 K@Q WMMAs
-//   - Running bias_run_g0/g1 (v128/v129) added ONCE in epilogue (kills 64 adds/tile)
-//   - Fused PREP_P_BOTH_GROUPS using v_dual_fmaak_f32 + v_cvt_pk_u8_f32 + 1 bperm wait
-//   - Ping-pong WMMA_PV_U8_QUAD with VOPD v_dual_fmac_f32
+//   - Even/odd grouped LDS scale layout -> ds_load_b128 broadcast
+//   - Single-accumulator 8x I8_I8 WMMA for S = K_i8 @ Q_i8^T (zero bias, zero XOR)
+//   - Single 128-dim PREP_P_HEAD128 using v_dual_fmaak_f32 + v_cvt_pk_u8_f32
+//   - Ping-pong WMMA_PV_I8_QUAD with VOPD v_dual_fmac_f32
 //   - Cooperative BQ=8 tiling is 100% causally exact & batch-invariant on ALL tiles.
 //   - 64-bit safe slot addressing (supports up to 1M+ context per slot).
 //
@@ -24,17 +23,11 @@
 .p2align 8
 .type k_gqa_wmma_pf_i8_kv8,@function
 
-.set LDS_VT_U8,    0
-.set LDS_V_U8,     2048
-.set LDS_K_U8,     4224
-.set LDS_K_SCALE0, 6528
-.set LDS_K_BIAS0,  6592
-.set LDS_K_SCALE1, 6656
-.set LDS_K_BIAS1,  6720
-.set LDS_V_SCALE0, 6784
-.set LDS_V_BIAS0,  6848
-.set LDS_V_SCALE1, 6912
-.set LDS_V_BIAS1,  6976
+.set LDS_VT_I8,   0
+.set LDS_V_I8,    2048
+.set LDS_K_I8,    4224
+.set LDS_K_SCALE, 6528
+.set LDS_V_SCALE, 6592
 
 .macro Q4_I8_PACK dst, f0, f1, f2, f3, vinv, vt0, vt1
     v_mul_f32_e32     \vt0, \f0, \vinv
@@ -119,16 +112,15 @@
         v_dual_mul_f32 v[\ob + 4], v130, v[\ob + 4] :: v_dual_mul_f32 v[\ob + 5], v131, v[\ob + 5]
         v_dual_mul_f32 v[\ob + 6], v130, v[\ob + 6] :: v_dual_mul_f32 v[\ob + 7], v131, v[\ob + 7]
     .endr
-    v_dual_mul_f32 v128, v130, v128 :: v_dual_mul_f32 v129, v131, v129
 \skip_lbl:
     s_mov_b32 s30, 0
 .endm
 
-// Tail of S dequantization (after S0_i32 in v[72:79] and S1_i32 in v[144:151] are ready).
-// Preserves v[132:135] (in-flight V_u8 & V_sb) and v[128:129] (bias_run).
-.macro DEQUANT_S_KV8 off_s0, off_b0, off_s1, off_b1
-    ds_load_b128 v[152:155], v125 offset:(\off_s0 + 0)
-    ds_load_b128 v[156:159], v125 offset:(\off_s0 + 16)
+// Symmetric HINT8 S dequantization (single accumulator v[72:79], zero bias).
+// Preserves v[132:134] (in-flight V_i8 & V_sc).
+.macro DEQUANT_S_HINT8 off_sc
+    ds_load_b128 v[152:155], v125 offset:(\off_sc + 0)
+    ds_load_b128 v[156:159], v125 offset:(\off_sc + 16)
     v_mov_b32_e32 v130, v120
     v_mov_b32_e32 v131, v120
     .irp r, 0, 1, 2, 3, 4, 5, 6, 7
@@ -141,99 +133,28 @@
     .irp r, 0, 2, 4, 6
         v_dual_mul_f32 v[72 + \r], v[152 + \r], v[72 + \r] :: v_dual_mul_f32 v[73 + \r], v[153 + \r], v[73 + \r]
     .endr
-
-    ds_load_b128 v[152:155], v125 offset:(\off_b0 + 0)
-    ds_load_b128 v[156:159], v125 offset:(\off_b0 + 16)
-    v_mov_b32_e32 v130, v122
-    v_mov_b32_e32 v131, v122
-    .irp r, 0, 1, 2, 3, 4, 5, 6, 7
-        v_cvt_f32_i32_e32 v[144 + \r], v[144 + \r]
-    .endr
-    .irp r, 0, 2, 4, 6
-        v_dual_mul_f32 v[144 + \r], v130, v[144 + \r] :: v_dual_mul_f32 v[145 + \r], v131, v[145 + \r]
-    .endr
-    v_mov_b32_e32 v130, v121
-    v_mov_b32_e32 v131, v121
-    s_waitcnt lgkmcnt(0)
-    .irp r, 0, 2, 4, 6
-        v_dual_fmac_f32 v[72 + \r], v130, v[152 + \r] :: v_dual_fmac_f32 v[73 + \r], v131, v[153 + \r]
-    .endr
-
-    ds_load_b128 v[152:155], v125 offset:(\off_s1 + 0)
-    ds_load_b128 v[156:159], v125 offset:(\off_s1 + 16)
-    v_mov_b32_e32 v130, v123
-    v_mov_b32_e32 v131, v123
-    s_waitcnt lgkmcnt(0)
-    .irp r, 0, 2, 4, 6
-        v_dual_fmac_f32 v[72 + \r], v[144 + \r], v[152 + \r] :: v_dual_fmac_f32 v[73 + \r], v[145 + \r], v[153 + \r]
-    .endr
-
-    ds_load_b128 v[152:155], v125 offset:(\off_b1 + 0)
-    ds_load_b128 v[156:159], v125 offset:(\off_b1 + 16)
-    s_waitcnt lgkmcnt(0)
-    .irp r, 0, 2, 4, 6
-        v_dual_fmac_f32 v[72 + \r], v130, v[152 + \r] :: v_dual_fmac_f32 v[73 + \r], v131, v[153 + \r]
-    .endr
 .endm
 
-// Fused 2-group P preparation using even/odd ds_load_b128 + VOPD + v_cvt_pk_u8_f32.
-// Updates v128 += bias_g0, v129 += bias_g1.
-// Outputs replicated P_u8_g0 in v[112:115], P_u8_g1 in v[116:119],
-// p_scale_g0 in v130/v131, p_scale_g1 in v127. Preserves v7, v126, v128, v129.
-.macro PREP_P_BOTH_GROUPS off_s0, off_b0, off_s1, off_b1
-    ds_load_b128 v[144:147], v125 offset:(\off_b0 + 0)
-    ds_load_b128 v[148:151], v125 offset:(\off_b0 + 16)
-    ds_load_b128 v[152:155], v125 offset:(\off_b1 + 0)
-    ds_load_b128 v[156:159], v125 offset:(\off_b1 + 16)
-    s_waitcnt lgkmcnt(0)
-
-    v_dual_mul_f32  v132, v72, v144 :: v_dual_mul_f32  v133, v73, v145
-    v_dual_fmac_f32 v132, v74, v146 :: v_dual_fmac_f32 v133, v75, v147
-    v_dual_fmac_f32 v132, v76, v148 :: v_dual_fmac_f32 v133, v77, v149
-    v_dual_fmac_f32 v132, v78, v150 :: v_dual_fmac_f32 v133, v79, v151
-    v_add_f32_e32   v132, v132, v133
-
-    v_dual_mul_f32  v134, v72, v152 :: v_dual_mul_f32  v135, v73, v153
-    v_dual_fmac_f32 v134, v74, v154 :: v_dual_fmac_f32 v135, v75, v155
-    v_dual_fmac_f32 v134, v76, v156 :: v_dual_fmac_f32 v135, v77, v157
-    v_dual_fmac_f32 v134, v78, v158 :: v_dual_fmac_f32 v135, v79, v159
-    v_add_f32_e32   v134, v134, v135
-
-    ds_bpermute_b32 v133, v4, v132
-    ds_bpermute_b32 v135, v4, v134
-    ds_load_b128 v[144:147], v125 offset:(\off_s0 + 0)
-    ds_load_b128 v[148:151], v125 offset:(\off_s0 + 16)
-    ds_load_b128 v[152:155], v125 offset:(\off_s1 + 0)
-    ds_load_b128 v[156:159], v125 offset:(\off_s1 + 16)
-    s_waitcnt lgkmcnt(4)
-    v_dual_add_f32 v132, v132, v133 :: v_dual_add_f32 v135, v134, v135
-    v_dual_add_f32 v128, v128, v132 :: v_dual_add_f32 v129, v129, v135
-
+// Single-group 128-dim P preparation using even/odd ds_load_b128 + VOPD + v_cvt_pk_u8_f32.
+// Outputs replicated P_u8 in v[112:115], p_scale in v130/v131. Preserves v7, v126.
+.macro PREP_P_HEAD128 off_sc
+    ds_load_b128 v[144:147], v125 offset:(\off_sc + 0)
+    ds_load_b128 v[148:151], v125 offset:(\off_sc + 16)
     s_waitcnt lgkmcnt(0)
 
     .irp r, 0, 2, 4, 6
         v_dual_mul_f32 v[144 + \r], v[72 + \r], v[144 + \r] :: v_dual_mul_f32 v[145 + \r], v[73 + \r], v[145 + \r]
     .endr
-    .irp r, 0, 2, 4, 6
-        v_dual_mul_f32 v[152 + \r], v[72 + \r], v[152 + \r] :: v_dual_mul_f32 v[153 + \r], v[73 + \r], v[153 + \r]
-    .endr
 
-    // p_max_g0 -> v130, p_max_g1 -> v127 (all banks distinct)
     v_dual_max_f32 v72, v144, v145 :: v_dual_max_f32 v73, v146, v147
     v_dual_max_f32 v74, v148, v149 :: v_dual_max_f32 v75, v150, v151
-    v_dual_max_f32 v76, v152, v153 :: v_dual_max_f32 v77, v154, v155
-    v_dual_max_f32 v78, v156, v157 :: v_dual_max_f32 v79, v158, v159
     v_dual_max_f32 v72, v72, v73   :: v_dual_max_f32 v75, v74, v75
-    v_dual_max_f32 v77, v76, v77   :: v_dual_max_f32 v78, v78, v79
-    v_dual_max_f32 v130, v72, v75  :: v_dual_max_f32 v127, v77, v78
+    v_max_f32_e32  v130, v72, v75
 
     ds_bpermute_b32 v131, v4, v130
-    ds_bpermute_b32 v133, v4, v127
     s_waitcnt lgkmcnt(0)
     v_max_f32_e32 v130, v130, v131
-    v_max_f32_e32 v127, v127, v133
 
-    // Group 0: inv_p0 -> v72/v73, p_scale_g0 -> v130/v131, own bytes -> v136/v137
     v_rcp_f32_e32     v72, v130
     v_mul_f32_e32     v72, s33, v72
     v_cmp_lt_f32_e32  vcc_lo, 0, v130
@@ -254,31 +175,8 @@
     v_cvt_pk_u8_f32 v137, v150, 2, v137
     v_cvt_pk_u8_f32 v137, v151, 3, v137
 
-    // Group 1: inv_p1 -> v72/v73, p_scale_g1 -> v127, own bytes -> v138/v139
-    v_rcp_f32_e32     v72, v127
-    v_mul_f32_e32     v72, s33, v72
-    v_cmp_lt_f32_e32  vcc_lo, 0, v127
-    v_cndmask_b32_e32 v72, 0, v72, vcc_lo
-    v_mov_b32_e32     v73, v72
-    v_mul_f32_e32     v127, 0x3B808081, v127
-
-    .irp r, 0, 2, 4, 6
-        v_dual_fmaak_f32 v[152 + \r], v72, v[152 + \r], 0x3F000000 :: v_dual_fmaak_f32 v[153 + \r], v73, v[153 + \r], 0x3F000000
-    .endr
-    v_cvt_pk_u8_f32 v138, v152, 0, 0
-    v_cvt_pk_u8_f32 v138, v153, 1, v138
-    v_cvt_pk_u8_f32 v138, v154, 2, v138
-    v_cvt_pk_u8_f32 v138, v155, 3, v138
-    v_cvt_pk_u8_f32 v139, v156, 0, 0
-    v_cvt_pk_u8_f32 v139, v157, 1, v139
-    v_cvt_pk_u8_f32 v139, v158, 2, v139
-    v_cvt_pk_u8_f32 v139, v159, 3, v139
-
-    // Swap even/odd half-waves for BOTH groups in ONE wait
     ds_bpermute_b32 v140, v4, v136
     ds_bpermute_b32 v141, v4, v137
-    ds_bpermute_b32 v142, v4, v138
-    ds_bpermute_b32 v143, v4, v139
     s_waitcnt lgkmcnt(0)
 
     v_cmp_eq_u32_e32  vcc_lo, 0, v124
@@ -290,15 +188,69 @@
     v_perm_b32 v113, v145, v144, s47
     v_perm_b32 v114, v147, v146, s44
     v_perm_b32 v115, v147, v146, s47
+.endm
 
-    v_cndmask_b32_e32 v144, v142, v138, vcc_lo
-    v_cndmask_b32_e32 v145, v138, v142, vcc_lo
-    v_cndmask_b32_e32 v146, v143, v139, vcc_lo
-    v_cndmask_b32_e32 v147, v139, v143, vcc_lo
-    v_perm_b32 v116, v145, v144, s44
-    v_perm_b32 v117, v145, v144, s47
-    v_perm_b32 v118, v147, v146, s44
-    v_perm_b32 v119, v147, v146, s47
+// Wave32 H_128 macro (see k_gqa_wmma_pf_kv8.asm).
+.macro WAVE32_FWHT128_STRIDE32 x0, x1, x2, x3
+    v_xor_b32_e32 v106, v96, \x0
+    v_add_f32_dpp \x0, \x0, v106 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v96, \x1
+    v_add_f32_dpp \x1, \x1, v106 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v96, \x2
+    v_add_f32_dpp \x2, \x2, v106 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v96, \x3
+    v_add_f32_dpp \x3, \x3, v106 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+
+    v_xor_b32_e32 v106, v97, \x0
+    v_add_f32_dpp \x0, \x0, v106 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v97, \x1
+    v_add_f32_dpp \x1, \x1, v106 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v97, \x2
+    v_add_f32_dpp \x2, \x2, v106 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v97, \x3
+    v_add_f32_dpp \x3, \x3, v106 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+
+    v_xor_b32_e32 v106, v98, \x0
+    v_add_f32_dpp \x0, \x0, v106 row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v98, \x1
+    v_add_f32_dpp \x1, \x1, v106 row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v98, \x2
+    v_add_f32_dpp \x2, \x2, v106 row_xmask:4 row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v98, \x3
+    v_add_f32_dpp \x3, \x3, v106 row_xmask:4 row_mask:0xf bank_mask:0xf
+
+    v_xor_b32_e32 v106, v99, \x0
+    v_add_f32_dpp \x0, \x0, v106 row_xmask:8 row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v99, \x1
+    v_add_f32_dpp \x1, \x1, v106 row_xmask:8 row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v99, \x2
+    v_add_f32_dpp \x2, \x2, v106 row_xmask:8 row_mask:0xf bank_mask:0xf
+    v_xor_b32_e32 v106, v99, \x3
+    v_add_f32_dpp \x3, \x3, v106 row_xmask:8 row_mask:0xf bank_mask:0xf
+
+    ds_bpermute_b32 v106, v4, \x0
+    ds_bpermute_b32 v107, v4, \x1
+    ds_bpermute_b32 v108, v4, \x2
+    ds_bpermute_b32 v109, v4, \x3
+    s_waitcnt lgkmcnt(0)
+    v_xor_b32_e32 v110, v100, \x0
+    v_add_f32_e32 \x0, v106, v110
+    v_xor_b32_e32 v110, v100, \x1
+    v_add_f32_e32 \x1, v107, v110
+    v_xor_b32_e32 v110, v100, \x2
+    v_add_f32_e32 \x2, v108, v110
+    v_xor_b32_e32 v110, v100, \x3
+    v_add_f32_e32 \x3, v109, v110
+
+    v_add_f32_e32 v106, \x0, \x1
+    v_sub_f32_e32 v107, \x0, \x1
+    v_add_f32_e32 v108, \x2, \x3
+    v_sub_f32_e32 v109, \x2, \x3
+
+    v_add_f32_e32 \x0, v106, v108
+    v_add_f32_e32 \x1, v107, v109
+    v_sub_f32_e32 \x2, v106, v108
+    v_sub_f32_e32 \x3, v107, v109
 .endm
 
 // Ping-pong 4x V_T_i8 @ P_u8_g with VOPD v_dual_fmac_f32 (bias folded outside loop)
@@ -521,7 +473,7 @@ k_gqa_wmma_pf_i8_kv8:
     s_add_u32  s22, s6, 18432
     s_addc_u32 s23, s7, 0
 
-    // 64-bit slot offset + sb_base
+    // 64-bit slot offset + sc_base (n_pos = slot_bytes / 260)
     s_mul_i32    s19, s21, s15
     s_mul_hi_u32 s32, s21, s15
     s_add_u32    s8, s8, s19
@@ -529,12 +481,10 @@ k_gqa_wmma_pf_i8_kv8:
     s_add_u32    s10, s10, s19
     s_addc_u32   s11, s11, s32
 
-    s_lshr_b32   s19, s15, 4
-    s_mul_hi_u32 s19, s19, 0xF0F0F0F1
-    s_lshr_b32   s19, s19, 4
+    s_mul_hi_u32 s19, s15, 0x00FC0FC1
     s_lshl_b32   s19, s19, 8
 
-    s_lshl_b32   s32, s18, 3
+    s_lshl_b32   s32, s18, 1
     s_add_u32    s19, s19, s32
     s_add_u32    s12, s8, s19
     s_addc_u32   s13, s9, 0
@@ -563,58 +513,44 @@ k_gqa_wmma_pf_i8_kv8:
     s_mov_b32 s45, 0x05040100
     s_mov_b32 s46, 0x07060302
     s_mov_b32 s47, 0x07030602
-    s_mov_b32 s48, 0x80808080
-    s_mov_b32 s49, 0x43000000
 
+    // Quantize Q'[16, 128] ONCE per 128-dim head (symmetric, zero q_sum)
     v_lshlrev_b32_e32 v72, 9, v1
-
-.macro QUANT_Q_GROUP64 grp_id, qdst_base, v_qscale, v_qsum
     v_mov_b32_e32 v136, 0
-    v_mov_b32_e32 v137, 0
-    .if \grp_id == 0
-        v_mov_b32_e32 v73, v72
-    .else
-        v_add_nc_u32_e32 v73, 256, v72
-    .endif
+    v_mov_b32_e32 v73, v72
     s_mov_b32 s19, 0
-.Lq_amax_\grp_id:
+.Lq_amax:
     global_load_b128 v[140:143], v73, s[6:7] offset:0
     global_load_b128 v[144:147], v73, s[6:7] offset:16
     global_load_b128 v[148:151], v73, s[6:7] offset:32
     global_load_b128 v[152:155], v73, s[6:7] offset:48
     s_waitcnt vmcnt(0)
     .irp j, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-        v_add_f32_e32 v137, v137, v[140 + \j]
         v_and_b32_e32 v138, s34, v[140 + \j]
         v_max_f32_e32 v136, v136, v138
     .endr
     v_add_nc_u32_e32 v73, 64, v73
     s_add_u32 s19, s19, 1
-    s_cmp_lt_u32 s19, 4
-    s_cbranch_scc1 .Lq_amax_\grp_id
+    s_cmp_lt_u32 s19, 8
+    s_cbranch_scc1 .Lq_amax
 
-    v_mul_f32_e32 \v_qscale, 0x3A839B24, v136
-    v_mul_f32_e32 \v_qsum,   0x3E0295B5, v137
+    v_mul_f32_e32 v120, 0x3A839B24, v136
     v_rcp_f32_e32 v138, v136
     v_mul_f32_e32 v138, s36, v138
     v_cmp_lt_f32_e32 vcc_lo, 0, v136
     v_cndmask_b32_e32 v138, 0, v138, vcc_lo
 
-    .irp ldb, 0, 1, 2, 3
-        global_load_b128 v[140:143], v72, s[6:7] offset:((\grp_id * 4 + \ldb) * 64 + 0)
-        global_load_b128 v[144:147], v72, s[6:7] offset:((\grp_id * 4 + \ldb) * 64 + 16)
-        global_load_b128 v[148:151], v72, s[6:7] offset:((\grp_id * 4 + \ldb) * 64 + 32)
-        global_load_b128 v[152:155], v72, s[6:7] offset:((\grp_id * 4 + \ldb) * 64 + 48)
+    .irp ldb, 0, 1, 2, 3, 4, 5, 6, 7
+        global_load_b128 v[140:143], v72, s[6:7] offset:(\ldb * 64 + 0)
+        global_load_b128 v[144:147], v72, s[6:7] offset:(\ldb * 64 + 16)
+        global_load_b128 v[148:151], v72, s[6:7] offset:(\ldb * 64 + 32)
+        global_load_b128 v[152:155], v72, s[6:7] offset:(\ldb * 64 + 48)
         s_waitcnt vmcnt(0)
-        Q4_I8_PACK v[\qdst_base + \ldb * 4 + 0], v140, v141, v142, v143, v138, v136, v137
-        Q4_I8_PACK v[\qdst_base + \ldb * 4 + 1], v144, v145, v146, v147, v138, v136, v137
-        Q4_I8_PACK v[\qdst_base + \ldb * 4 + 2], v148, v149, v150, v151, v138, v136, v137
-        Q4_I8_PACK v[\qdst_base + \ldb * 4 + 3], v152, v153, v154, v155, v138, v136, v137
+        Q4_I8_PACK v[80 + \ldb * 4 + 0], v140, v141, v142, v143, v138, v136, v137
+        Q4_I8_PACK v[80 + \ldb * 4 + 1], v144, v145, v146, v147, v138, v136, v137
+        Q4_I8_PACK v[80 + \ldb * 4 + 2], v148, v149, v150, v151, v138, v136, v137
+        Q4_I8_PACK v[80 + \ldb * 4 + 3], v152, v153, v154, v155, v138, v136, v137
     .endr
-.endm
-
-    QUANT_Q_GROUP64 0, 80, v120, v121
-    QUANT_Q_GROUP64 1, 96, v122, v123
 
     s_mov_b32 s26, 0
     s_cmp_eq_u32 s14, 0
@@ -634,8 +570,6 @@ k_gqa_wmma_pf_i8_kv8:
         v_mov_b32_e32 v[\ob + 6], 0
         v_mov_b32_e32 v[\ob + 7], 0
     .endr
-    v_mov_b32_e32 v128, 0                   // bias_run_g0
-    v_mov_b32_e32 v129, 0                   // bias_run_g1
     v_mov_b32_e32 v5, 0xF1000000
     v_mov_b32_e32 v6, 0
     s_mov_b32 s27, 4095
@@ -659,8 +593,8 @@ k_gqa_wmma_pf_i8_kv8:
 .Lcoop_ts_ok:
 
     v_mul_lo_u32 v2, 144, v1
-    v_add_nc_u32_e32 v2, LDS_K_U8, v2       // v2 = LDS_K_U8 + m * 144
-    v_lshlrev_b32_e32 v3, 4, v1             // v3 = LDS_VT_U8 + m * 16
+    v_add_nc_u32_e32 v2, LDS_K_I8, v2       // v2 = LDS_K_I8 + m * 144
+    v_lshlrev_b32_e32 v3, 4, v1             // v3 = LDS_VT_I8 + m * 16
     v_lshlrev_b32_e32 v125, 5, v124         // v125 = half * 32 (even/odd ds_load_b128 base)
 
     v_lshrrev_b32_e32 v136, 4, v0
@@ -668,11 +602,11 @@ k_gqa_wmma_pf_i8_kv8:
     v_mul_lo_u32      v7, 144, v136
     v_lshlrev_b32_e32 v138, 3, v137
     v_add_nc_u32_e32  v7, v7, v138
-    v_add_nc_u32_e32  v7, LDS_K_U8, v7
+    v_add_nc_u32_e32  v7, LDS_K_I8, v7
 
     v_mul_lo_u32      v126, 136, v136
     v_add_nc_u32_e32  v126, v126, v138
-    v_add_nc_u32_e32  v126, LDS_V_U8, v126
+    v_add_nc_u32_e32  v126, LDS_V_I8, v126
 
 .Lcoop_loop:
     v_lshrrev_b32_e32 v138, 4, v0
@@ -698,17 +632,17 @@ k_gqa_wmma_pf_i8_kv8:
     s_cbranch_scc0 .Lcoop_full_v_other
     v_add_nc_u32_e32 v138, s24, v0
     s_cmp_eq_u32 s14, 0
-    s_cbranch_scc1 .Lcoop_fsb_nowrap
+    s_cbranch_scc1 .Lcoop_fsc_nowrap
     v_and_b32_e32 v138, s27, v138
-.Lcoop_fsb_nowrap:
-    v_lshlrev_b32_e32 v138, 4, v138
+.Lcoop_fsc_nowrap:
+    v_lshlrev_b32_e32 v138, 2, v138
     v_cmp_gt_u32_e32 vcc_lo, 16, v0
     s_and_saveexec_b32 s32, vcc_lo
-    global_load_b64 v[140:141], v138, s[12:13]
+    global_load_u16 v140, v138, s[12:13]
     s_mov_b32 exec_lo, s32
     global_load_b64 v[132:133], v139, s[10:11]
     s_and_saveexec_b32 s32, vcc_lo
-    global_load_b64 v[134:135], v138, s[42:43]
+    global_load_u16 v134, v138, s[42:43]
     s_mov_b32 exec_lo, s32
     s_waitcnt vmcnt(2)
     s_branch .Lcoop_w0_store_k
@@ -730,31 +664,27 @@ k_gqa_wmma_pf_i8_kv8:
     s_cbranch_scc0 .Lcoop_wait_k_other
 
     v_mov_b32_e32 v140, 0
-    v_mov_b32_e32 v141, 0
     v_mov_b32_e32 v134, 0
-    v_mov_b32_e32 v135, 0
     v_add_nc_u32_e32 v138, s24, v0
     v_cmp_gt_u32_e32 vcc_lo, 16, v0
     s_mov_b32 s31, vcc_lo
     v_cmp_ge_u32_e32 vcc_lo, s28, v138
     s_and_b32 s31, vcc_lo, s31
     s_cmp_eq_u32 s14, 0
-    s_cbranch_scc1 .Lcoop_sb_nowrap
+    s_cbranch_scc1 .Lcoop_sc_nowrap
     v_and_b32_e32 v138, s27, v138
-.Lcoop_sb_nowrap:
-    v_lshlrev_b32_e32 v138, 4, v138
+.Lcoop_sc_nowrap:
+    v_lshlrev_b32_e32 v138, 2, v138
     s_and_saveexec_b32 s32, s31
-    global_load_b64 v[140:141], v138, s[12:13]
-    global_load_b64 v[134:135], v138, s[42:43]
+    global_load_u16 v140, v138, s[12:13]
+    global_load_u16 v134, v138, s[42:43]
     s_mov_b32 exec_lo, s32
 
     s_waitcnt vmcnt(1)
 .Lcoop_w0_store_k:
-    v_xor_b32_e32 v136, s48, v136
-    v_xor_b32_e32 v137, s48, v137
     ds_store_b64 v7, v[136:137]
 
-    // Store K_sb in even/odd grouped layout: ((t&1)<<5) | ((t>>1)<<2)
+    // Store K_sc in even/odd grouped layout: ((t&1)<<5) | ((t>>1)<<2)
     v_cmp_gt_u32_e32 vcc_lo, 16, v0
     s_and_saveexec_b32 s32, vcc_lo
     v_and_b32_e32     v138, 1, v0
@@ -763,24 +693,12 @@ k_gqa_wmma_pf_i8_kv8:
     v_lshlrev_b32_e32 v139, 2, v139
     v_or_b32_e32      v138, v138, v139
     v_cvt_f32_f16_e64 v142, v140
-    v_lshrrev_b32_e32 v143, 16, v140
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
-    ds_store_b32 v138, v142 offset:LDS_K_SCALE0
-    ds_store_b32 v138, v143 offset:LDS_K_BIAS0
-    v_cvt_f32_f16_e64 v142, v141
-    v_lshrrev_b32_e32 v143, 16, v141
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
-    ds_store_b32 v138, v142 offset:LDS_K_SCALE1
-    ds_store_b32 v138, v143 offset:LDS_K_BIAS1
+    ds_store_b32 v138, v142 offset:LDS_K_SCALE
     s_mov_b32 exec_lo, s32
     s_branch .Lcoop_k_bar
 
 .Lcoop_wait_k_other:
     s_waitcnt vmcnt(1)
-    v_xor_b32_e32 v136, s48, v136
-    v_xor_b32_e32 v137, s48, v137
     ds_store_b64 v7, v[136:137]
 
 .Lcoop_k_bar:
@@ -793,8 +711,7 @@ k_gqa_wmma_pf_i8_kv8:
     s_cmp_ge_u32 s19, s26
     s_cbranch_scc0 .Lcoop_v_store
 
-    // S0_i32 -> v[72:79], S1_i32 -> v[144:151] (8x I8_I8 WMMA)
-    // Overlap K_SCALE0 load + S0 cvt/mul with Group 1 WMMAs
+    // Single-accumulator symmetric S_i32 = K_i8 @ Q_i8^T (8x I8_I8 WMMA)
     ds_load_b128 v[136:139], v2 offset:0
     ds_load_b128 v[140:143], v2 offset:16
     s_waitcnt lgkmcnt(1)
@@ -808,70 +725,19 @@ k_gqa_wmma_pf_i8_kv8:
     ds_load_b128 v[136:139], v2 offset:64
     s_waitcnt lgkmcnt(1)
     v_wmma_i32_16x16x16_iu8 v[72:79], v[140:143], v[92:95], v[72:79] neg_lo:[1,1,0]
-
-    // Group 1 WMMAs overlapped with K_SCALE0 + S0 cvt/mul + K_BIAS0 loads
     ds_load_b128 v[140:143], v2 offset:80
-    ds_load_b128 v[152:155], v125 offset:(LDS_K_SCALE0 + 0)
-    ds_load_b128 v[156:159], v125 offset:(LDS_K_SCALE0 + 16)
-    s_waitcnt lgkmcnt(3)
-    v_wmma_i32_16x16x16_iu8 v[144:151], v[136:139], v[96:99], 0 neg_lo:[1,1,0]
-    v_mov_b32_e32 v130, v120
-    v_mov_b32_e32 v131, v120
-    .irp r, 0, 1, 2, 3
-        v_cvt_f32_i32_e32 v[72 + \r], v[72 + \r]
-    .endr
-
+    s_waitcnt lgkmcnt(1)
+    v_wmma_i32_16x16x16_iu8 v[72:79], v[136:139], v[96:99], v[72:79] neg_lo:[1,1,0]
     ds_load_b128 v[136:139], v2 offset:96
-    s_waitcnt lgkmcnt(3)
-    v_wmma_i32_16x16x16_iu8 v[144:151], v[140:143], v[100:103], v[144:151] neg_lo:[1,1,0]
-    .irp r, 4, 5, 6, 7
-        v_cvt_f32_i32_e32 v[72 + \r], v[72 + \r]
-    .endr
-    .irp r, 0, 2, 4, 6
-        v_dual_mul_f32 v[72 + \r], v130, v[72 + \r] :: v_dual_mul_f32 v[73 + \r], v131, v[73 + \r]
-    .endr
-
+    s_waitcnt lgkmcnt(1)
+    v_wmma_i32_16x16x16_iu8 v[72:79], v[140:143], v[100:103], v[72:79] neg_lo:[1,1,0]
     ds_load_b128 v[140:143], v2 offset:112
     s_waitcnt lgkmcnt(1)
-    v_wmma_i32_16x16x16_iu8 v[144:151], v[136:139], v[104:107], v[144:151] neg_lo:[1,1,0]
-    .irp r, 0, 2, 4, 6
-        v_dual_mul_f32 v[72 + \r], v[152 + \r], v[72 + \r] :: v_dual_mul_f32 v[73 + \r], v[153 + \r], v[73 + \r]
-    .endr
-    ds_load_b128 v[152:155], v125 offset:(LDS_K_BIAS0 + 0)
-    ds_load_b128 v[156:159], v125 offset:(LDS_K_BIAS0 + 16)
-    s_waitcnt lgkmcnt(2)
-    v_wmma_i32_16x16x16_iu8 v[144:151], v[140:143], v[108:111], v[144:151] neg_lo:[1,1,0]
-
-    v_mov_b32_e32 v130, v121
-    v_mov_b32_e32 v131, v121
+    v_wmma_i32_16x16x16_iu8 v[72:79], v[136:139], v[104:107], v[72:79] neg_lo:[1,1,0]
     s_waitcnt lgkmcnt(0)
-    .irp r, 0, 2, 4, 6
-        v_dual_fmac_f32 v[72 + \r], v130, v[152 + \r] :: v_dual_fmac_f32 v[73 + \r], v131, v[153 + \r]
-    .endr
+    v_wmma_i32_16x16x16_iu8 v[72:79], v[140:143], v[108:111], v[72:79] neg_lo:[1,1,0]
 
-    ds_load_b128 v[152:155], v125 offset:(LDS_K_SCALE1 + 0)
-    ds_load_b128 v[156:159], v125 offset:(LDS_K_SCALE1 + 16)
-    v_mov_b32_e32 v130, v122
-    v_mov_b32_e32 v131, v122
-    .irp r, 0, 1, 2, 3, 4, 5, 6, 7
-        v_cvt_f32_i32_e32 v[144 + \r], v[144 + \r]
-    .endr
-    .irp r, 0, 2, 4, 6
-        v_dual_mul_f32 v[144 + \r], v130, v[144 + \r] :: v_dual_mul_f32 v[145 + \r], v131, v[145 + \r]
-    .endr
-    v_mov_b32_e32 v130, v123
-    v_mov_b32_e32 v131, v123
-    s_waitcnt lgkmcnt(0)
-    .irp r, 0, 2, 4, 6
-        v_dual_fmac_f32 v[72 + \r], v[144 + \r], v[152 + \r] :: v_dual_fmac_f32 v[73 + \r], v[145 + \r], v[153 + \r]
-    .endr
-
-    ds_load_b128 v[152:155], v125 offset:(LDS_K_BIAS1 + 0)
-    ds_load_b128 v[156:159], v125 offset:(LDS_K_BIAS1 + 16)
-    s_waitcnt lgkmcnt(0)
-    .irp r, 0, 2, 4, 6
-        v_dual_fmac_f32 v[72 + \r], v130, v[152 + \r] :: v_dual_fmac_f32 v[73 + \r], v131, v[153 + \r]
-    .endr
+    DEQUANT_S_HINT8 LDS_K_SCALE
 
     s_cmp_ge_u32 s24, s26
     s_cbranch_scc0 .Lcoop_mask
@@ -898,8 +764,6 @@ k_gqa_wmma_pf_i8_kv8:
 
 .Lcoop_v_store:
     s_waitcnt vmcnt(0)
-    v_xor_b32_e32 v132, s48, v132
-    v_xor_b32_e32 v133, s48, v133
     ds_store_b64 v126, v[132:133]
 
     s_cmp_eq_u32 s17, 0
@@ -912,17 +776,7 @@ k_gqa_wmma_pf_i8_kv8:
     v_lshlrev_b32_e32 v139, 2, v139
     v_or_b32_e32      v138, v138, v139
     v_cvt_f32_f16_e64 v142, v134
-    v_lshrrev_b32_e32 v143, 16, v134
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
-    ds_store_b32 v138, v142 offset:LDS_V_SCALE0
-    ds_store_b32 v138, v143 offset:LDS_V_BIAS0
-    v_cvt_f32_f16_e64 v142, v135
-    v_lshrrev_b32_e32 v143, 16, v135
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
-    ds_store_b32 v138, v142 offset:LDS_V_SCALE1
-    ds_store_b32 v138, v143 offset:LDS_V_BIAS1
+    ds_store_b32 v138, v142 offset:LDS_V_SCALE
     s_mov_b32 exec_lo, s32
 
 .Lcoop_v_bar:
@@ -935,7 +789,7 @@ k_gqa_wmma_pf_i8_kv8:
     v_mul_lo_u32      v144, 544, v137
     v_lshlrev_b32_e32 v145, 1, v136
     v_add_nc_u32_e32  v144, v144, v145
-    v_add_nc_u32_e32  v144, LDS_V_U8, v144
+    v_add_nc_u32_e32  v144, LDS_V_I8, v144
 
     v_lshlrev_b32_e32 v145, 5, v136
     v_lshlrev_b32_e32 v146, 2, v137
@@ -963,12 +817,10 @@ k_gqa_wmma_pf_i8_kv8:
     s_cmp_ge_u32 s19, s26
     s_cbranch_scc0 .Lcoop_next_blk
 
-    PREP_P_BOTH_GROUPS LDS_V_SCALE0, LDS_V_BIAS0, LDS_V_SCALE1, LDS_V_BIAS1
+    PREP_P_HEAD128 LDS_V_SCALE
 
     WMMA_PV_U8_QUAD 0, 0, 112
-    v_mov_b32_e32 v130, v127
-    v_mov_b32_e32 v131, v127
-    WMMA_PV_U8_QUAD 4, 4, 116
+    WMMA_PV_U8_QUAD 4, 4, 112
 
 .Lcoop_next_blk:
     s_add_u32 s24, s24, 16
@@ -1003,18 +855,16 @@ k_gqa_wmma_pf_i8_kv8:
     s_cbranch_scc1 .Lfb_nowrap
     v_and_b32_e32 v7, s27, v7
 .Lfb_nowrap:
-    v_lshlrev_b32_e32 v126, 4, v7           // t_slot * 16 (sb_vaddr)
+    v_lshlrev_b32_e32 v126, 2, v7           // t_slot * 4 (sc_vaddr)
     v_lshlrev_b32_e32 v7, 8, v7             // t_slot * 256 (q_vaddr)
 
     v_mov_b32_e32 v136, 0
-    v_mov_b32_e32 v137, 0
     v_mov_b32_e32 v138, 0
-    v_mov_b32_e32 v139, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v124
     s_and_b32 s31, vcc_lo, s28
     s_and_saveexec_b32 s19, s31
-    global_load_b64 v[136:137], v126, s[12:13]
-    global_load_b64 v[138:139], v126, s[42:43]
+    global_load_u16 v136, v126, s[12:13]
+    global_load_u16 v138, v126, s[42:43]
     s_mov_b32 exec_lo, s19
     s_waitcnt vmcnt(0)
 
@@ -1027,32 +877,12 @@ k_gqa_wmma_pf_i8_kv8:
     v_or_b32_e32      v140, v140, v141
     v_add_nc_u32_e32  v140, s32, v140
     v_cvt_f32_f16_e64 v142, v136
-    v_lshrrev_b32_e32 v143, 16, v136
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
     ds_store_b32 v140, v142 offset:1536
-    ds_store_b32 v140, v143 offset:1600
-    v_cvt_f32_f16_e64 v142, v137
-    v_lshrrev_b32_e32 v143, 16, v137
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
-    ds_store_b32 v140, v142 offset:1664
-    ds_store_b32 v140, v143 offset:1728
     v_cvt_f32_f16_e64 v142, v138
-    v_lshrrev_b32_e32 v143, 16, v138
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
-    ds_store_b32 v140, v142 offset:1792
-    ds_store_b32 v140, v143 offset:1856
-    v_cvt_f32_f16_e64 v142, v139
-    v_lshrrev_b32_e32 v143, 16, v139
-    v_cvt_f32_f16_e64 v143, v143
-    v_fmac_f32_e32    v143, s49, v142
-    ds_store_b32 v140, v142 offset:1920
-    ds_store_b32 v140, v143 offset:1984
+    ds_store_b32 v140, v142 offset:1600
     s_mov_b32 exec_lo, s19
 
-.macro FB_K_LOAD_WMMA db, acc_base, is_first
+.macro FB_K_LOAD_WMMA db, is_first
     v_mov_b32_e32 v136, 0
     v_mov_b32_e32 v137, 0
     v_mov_b32_e32 v138, 0
@@ -1061,28 +891,24 @@ k_gqa_wmma_pf_i8_kv8:
     global_load_b128 v[136:139], v7, s[8:9] offset:(\db * 16)
     s_mov_b32 exec_lo, s19
     s_waitcnt vmcnt(0)
-    v_xor_b32_e32 v136, s48, v136
-    v_xor_b32_e32 v137, s48, v137
-    v_xor_b32_e32 v138, s48, v138
-    v_xor_b32_e32 v139, s48, v139
     .if \is_first
-        v_wmma_i32_16x16x16_iu8 v[\acc_base : \acc_base + 7], v[136:139], v[80 + \db * 4 : 80 + \db * 4 + 3], 0 neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[72:79], v[136:139], v[80 + \db * 4 : 80 + \db * 4 + 3], 0 neg_lo:[1,1,0]
     .else
-        v_wmma_i32_16x16x16_iu8 v[\acc_base : \acc_base + 7], v[136:139], v[80 + \db * 4 : 80 + \db * 4 + 3], v[\acc_base : \acc_base + 7] neg_lo:[1,1,0]
+        v_wmma_i32_16x16x16_iu8 v[72:79], v[136:139], v[80 + \db * 4 : 80 + \db * 4 + 3], v[72:79] neg_lo:[1,1,0]
     .endif
 .endm
 
-    FB_K_LOAD_WMMA 0, 72,  1
-    FB_K_LOAD_WMMA 1, 72,  0
-    FB_K_LOAD_WMMA 2, 72,  0
-    FB_K_LOAD_WMMA 3, 72,  0
-    FB_K_LOAD_WMMA 4, 144, 1
-    FB_K_LOAD_WMMA 5, 144, 0
-    FB_K_LOAD_WMMA 6, 144, 0
-    FB_K_LOAD_WMMA 7, 144, 0
+    FB_K_LOAD_WMMA 0, 1
+    FB_K_LOAD_WMMA 1, 0
+    FB_K_LOAD_WMMA 2, 0
+    FB_K_LOAD_WMMA 3, 0
+    FB_K_LOAD_WMMA 4, 0
+    FB_K_LOAD_WMMA 5, 0
+    FB_K_LOAD_WMMA 6, 0
+    FB_K_LOAD_WMMA 7, 0
 
     s_waitcnt lgkmcnt(0)
-    DEQUANT_S_KV8 0, 64, 128, 192
+    DEQUANT_S_HINT8 0
 
     s_cmp_ge_u32 s24, s26
     s_cbranch_scc0 .Lfb_mask
@@ -1106,7 +932,7 @@ k_gqa_wmma_pf_i8_kv8:
 .Lfb_softmax:
     ONLINE_SOFTMAX_RESCALE .Lfb_skip_resc
 
-    PREP_P_BOTH_GROUPS 256, 320, 384, 448
+    PREP_P_HEAD128 64
 
     // Fallback V: 2 passes x 64 dims -> 1,024 B V_T_i8 in wave_lds + 0..1023
     v_lshlrev_b32_e32 v134, 3, v124
@@ -1124,8 +950,6 @@ k_gqa_wmma_pf_i8_kv8:
     global_load_b64 v[136:137], v134, s[10:11]
     s_mov_b32 exec_lo, s31
     s_waitcnt vmcnt(0)
-    v_xor_b32_e32 v136, s48, v136
-    v_xor_b32_e32 v137, s48, v137
 
     ds_store_b8 v135, v136 offset:0
     v_lshrrev_b32_e32 v138, 8, v136
@@ -1155,46 +979,17 @@ k_gqa_wmma_pf_i8_kv8:
     s_mov_b32 s41, 1
     s_branch .Lfb_vpass
 .Lfb_vwmma_hi:
-    v_mov_b32_e32 v130, v127
-    v_mov_b32_e32 v131, v127
-    WMMA_PV_U8_QUAD 4, 0, 116
+    WMMA_PV_U8_QUAD 4, 0, 112
 
     s_add_u32 s24, s24, 16
     s_cmp_ge_u32 s20, s24
     s_cbranch_scc1 .Lfb_loop
 
-    // ========================================================================
-    // PARALLEL 8-WAVE EPILOGUE (Add bias_run ONCE, normalize, gate, Q8_1)
-    // ========================================================================
+    // Epilogue: O'/l * inv_sqrt_128 -> pure HINT8 H_128 -> Gate -> Q8_1
 .Lepilogue:
-    v_mov_b32_e32 v131, v128
-    .irp ob, 8, 16, 24, 32
-        v_dual_add_f32 v[\ob + 0], v128, v[\ob + 0] :: v_dual_add_f32 v[\ob + 1], v131, v[\ob + 1]
-        v_dual_add_f32 v[\ob + 2], v128, v[\ob + 2] :: v_dual_add_f32 v[\ob + 3], v131, v[\ob + 3]
-        v_dual_add_f32 v[\ob + 4], v128, v[\ob + 4] :: v_dual_add_f32 v[\ob + 5], v131, v[\ob + 5]
-        v_dual_add_f32 v[\ob + 6], v128, v[\ob + 6] :: v_dual_add_f32 v[\ob + 7], v131, v[\ob + 7]
-    .endr
-    v_mov_b32_e32 v130, v129
-    .irp ob, 40, 48, 56, 64
-        v_dual_add_f32 v[\ob + 0], v130, v[\ob + 0] :: v_dual_add_f32 v[\ob + 1], v129, v[\ob + 1]
-        v_dual_add_f32 v[\ob + 2], v130, v[\ob + 2] :: v_dual_add_f32 v[\ob + 3], v129, v[\ob + 3]
-        v_dual_add_f32 v[\ob + 4], v130, v[\ob + 4] :: v_dual_add_f32 v[\ob + 5], v129, v[\ob + 5]
-        v_dual_add_f32 v[\ob + 6], v130, v[\ob + 6] :: v_dual_add_f32 v[\ob + 7], v129, v[\ob + 7]
-    .endr
-
     v_rcp_f32_e32 v136, v6
+    v_mul_f32_e32 v136, 0x3DB504F3, v136    // (1/l) * (1/sqrt(128))
     v_mov_b32_e32 v137, v136
-
-    s_lshl_b32 s28, s17, 11
-    v_and_b32_e32 v124, 31, v0
-    v_lshlrev_b32_e32 v2, 2, v124
-    v_lshrrev_b32_e32 v125, 4, v124
-
-    v_lshlrev_b32_e32 v138, 7, v1
-    v_lshlrev_b32_e32 v139, 2, v125
-    v_add_nc_u32_e32  v138, v138, v139
-    v_add_nc_u32_e32  v138, s28, v138
-
     .irp ob, 8, 16, 24, 32, 40, 48, 56, 64
         v_dual_mul_f32 v[\ob + 0], v136, v[\ob + 0] :: v_dual_mul_f32 v[\ob + 1], v137, v[\ob + 1]
         v_dual_mul_f32 v[\ob + 2], v136, v[\ob + 2] :: v_dual_mul_f32 v[\ob + 3], v137, v[\ob + 3]
@@ -1202,71 +997,87 @@ k_gqa_wmma_pf_i8_kv8:
         v_dual_mul_f32 v[\ob + 6], v136, v[\ob + 6] :: v_dual_mul_f32 v[\ob + 7], v137, v[\ob + 7]
     .endr
 
-    s_mov_b32 s29, 128
+    s_lshl_b32        s28, s17, 11          // s28 = wave_id * 2048
+    v_and_b32_e32     v124, 31, v0          // v124 = lane (0..31)
+    v_lshlrev_b32_e32 v2, 2, v124           // v2 = lane * 4
+    v_lshrrev_b32_e32 v125, 4, v124         // v125 = half (0 or 1)
+    v_lshrrev_b32_e32 v126, 2, v1           // v126 = head group = col >> 2 (0..3)
+
+    // v138 = wave_id*2048 + (col & 3)*512 + half*4 (RDNA3.5 O[db, r] at db*64 + r*8)
+    v_and_b32_e32     v138, 3, v1
+    v_lshlrev_b32_e32 v138, 9, v138
+    v_lshlrev_b32_e32 v139, 2, v125
+    v_add_nc_u32_e32  v138, v138, v139
+    v_add_nc_u32_e32  v138, s28, v138
+
+    // Precompute H_128 lane butterfly sign masks in v[96:100] (Q in v[80:111] is dead)
+    v_lshlrev_b32_e32 v96, 31, v124
+    v_and_b32_e32     v97, 2, v124
+    v_lshlrev_b32_e32 v97, 30, v97
+    v_and_b32_e32     v98, 4, v124
+    v_lshlrev_b32_e32 v98, 29, v98
+    v_and_b32_e32     v99, 8, v124
+    v_lshlrev_b32_e32 v99, 28, v99
+    v_and_b32_e32     v100, 16, v124
+    v_lshlrev_b32_e32 v100, 27, v100
+
     s_mov_b32 s30, 512
-    s_mov_b32 s40, 0
-.Lepi_ch_lp:
-    s_cmp_eq_u32 s40, 0
-    s_cbranch_scc0 .Lepi_chk1
-    .irp r, 0, 1, 2, 3, 4, 5, 6, 7
-        ds_store_b32 v138, v[8 + \r]      offset:(\r * 8)
-        ds_store_b32 v138, v[16 + \r]     offset:(64 + \r * 8)
+    s_mov_b32 s24, s22                      // running Gate_ptr
+    s_mov_b32 s25, s23
+    s_lshl_b32 s19, s18, 4                  // running h_abs = kvh * 16
+    s_mov_b32 s26, 0                        // g = 0..3
+
+.Lepi_g_lp:
+    v_cmp_eq_u32_e32 vcc_lo, s26, v126
+    s_and_saveexec_b32 s31, vcc_lo
+    .irp db, 0, 1, 2, 3, 4, 5, 6, 7
+        .irp r, 0, 1, 2, 3, 4, 5, 6, 7
+            ds_store_b32 v138, v[8 + \db * 8 + \r] offset:(\db * 64 + \r * 8)
+        .endr
     .endr
-    s_branch .Lepi_st_done
-.Lepi_chk1:
-    s_cmp_eq_u32 s40, 1
-    s_cbranch_scc0 .Lepi_chk2
-    .irp r, 0, 1, 2, 3, 4, 5, 6, 7
-        ds_store_b32 v138, v[24 + \r]     offset:(\r * 8)
-        ds_store_b32 v138, v[32 + \r]     offset:(64 + \r * 8)
-    .endr
-    s_branch .Lepi_st_done
-.Lepi_chk2:
-    s_cmp_eq_u32 s40, 2
-    s_cbranch_scc0 .Lepi_chk3
-    .irp r, 0, 1, 2, 3, 4, 5, 6, 7
-        ds_store_b32 v138, v[40 + \r]     offset:(\r * 8)
-        ds_store_b32 v138, v[48 + \r]     offset:(64 + \r * 8)
-    .endr
-    s_branch .Lepi_st_done
-.Lepi_chk3:
-    .irp r, 0, 1, 2, 3, 4, 5, 6, 7
-        ds_store_b32 v138, v[56 + \r]     offset:(\r * 8)
-        ds_store_b32 v138, v[64 + \r]     offset:(64 + \r * 8)
-    .endr
-.Lepi_st_done:
+    s_mov_b32 exec_lo, s31
     s_waitcnt lgkmcnt(0)
 
-    v_add_nc_u32_e32 v7, s28, v2
-    s_lshl_b32 s24, s40, 7
-    s_add_u32  s24, s22, s24
-    s_addc_u32 s25, s23, 0
-    s_lshl_b32 s19, s18, 4
-    s_mov_b32  s26, 0
-    s_lshl_b32 s41, s40, 5
-.Lch_lp:
-    ds_load_b32     v134, v7
-    global_load_b32 v135, v2, s[24:25]
-    s_waitcnt vmcnt(0) lgkmcnt(0)
+    v_add_nc_u32_e32 v7, s28, v2            // v7 = wave_id*2048 + lane*4
+    s_mov_b32 s27, 0                        // hh = 0..3
 
-    s_lshl_b32 s27, s19, 7
-    s_add_u32  s27, s27, s41
-    v_and_b32_e32    v6, 31, v0
-    v_add_nc_u32_e32 v6, s27, v6
+.Lepi_h_lp:
+    ds_load_b32     v114, v7 offset:0
+    ds_load_b32     v115, v7 offset:128
+    ds_load_b32     v116, v7 offset:256
+    ds_load_b32     v117, v7 offset:384
+    global_load_b32 v120, v2, s[24:25] offset:0
+    global_load_b32 v121, v2, s[24:25] offset:128
+    global_load_b32 v122, v2, s[24:25] offset:256
+    global_load_b32 v123, v2, s[24:25] offset:384
+    s_waitcnt lgkmcnt(0)
 
-    GATE_QUANT_EP v134, v135
+    // Pure HINT8 H_128 inverse (NO SplitMix64 sign XOR)
+    WAVE32_FWHT128_STRIDE32 v114, v115, v116, v117
+    s_waitcnt vmcnt(0)
 
-    v_add_nc_u32_e32 v7, s29, v7
+    s_lshl_b32       s29, s19, 7
+    v_add_nc_u32_e32 v6, s29, v124
+
+    GATE_QUANT_EP v114, v120
+    v_add_nc_u32_e32 v6, 32, v6
+    GATE_QUANT_EP v115, v121
+    v_add_nc_u32_e32 v6, 32, v6
+    GATE_QUANT_EP v116, v122
+    v_add_nc_u32_e32 v6, 32, v6
+    GATE_QUANT_EP v117, v123
+
+    v_add_nc_u32_e32 v7, s30, v7
     s_add_u32  s24, s24, s30
     s_addc_u32 s25, s25, 0
     s_add_u32  s19, s19, 1
-    s_add_u32  s26, s26, 1
-    s_cmp_lt_u32 s26, 16
-    s_cbranch_scc1 .Lch_lp
+    s_add_u32  s27, s27, 1
+    s_cmp_lt_u32 s27, 4
+    s_cbranch_scc1 .Lepi_h_lp
 
-    s_add_u32 s40, s40, 1
-    s_cmp_lt_u32 s40, 4
-    s_cbranch_scc1 .Lepi_ch_lp
+    s_add_u32  s26, s26, 1
+    s_cmp_lt_u32 s26, 4
+    s_cbranch_scc1 .Lepi_g_lp
 
     s_endpgm
 .size k_gqa_wmma_pf_i8_kv8, .-k_gqa_wmma_pf_i8_kv8

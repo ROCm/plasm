@@ -66,7 +66,9 @@ default rel
 %define KSLOT_GQA_SPLITKV_S1_I8_KV8 0x90000
 %define KSLOT_GQA_DEC_S1_KV8      0x94000
 %define KSLOT_GQA_DEC_S1_I8_KV8   0x98000
-%define KSLOT_CODE_SIZE           0x9C000       ; 624 KiB (39 slots x 16 KiB)
+%define KSLOT_GQA_SPLITKV_S2_KV8  0x9C000
+%define KSLOT_GQA_DEC_S2_KV8      0xA0000
+%define KSLOT_CODE_SIZE           0xA4000       ; 656 KiB (41 slots x 16 KiB)
 ; -DGFX1151 (arch/gfx1151/tools/build_muse_glimmer.sh): gfx1151 has no k_q4k_wmma_sk,
 ; k_gqa_dec_sk_s1/_s2 or k_gather_rows (their slots stay empty). It keeps the forward
 ; of its own kernels: b16 GEMM + k_swiglu_q8 up to MG_MAX_B rows and pf above, k_gqa_gate_q8
@@ -165,7 +167,8 @@ env_kv8_0:       db 'PLASM_KV8=0',0
 env_kld_dump:    db 'PLASM_KLD_DUMP=',0
 m_wmma_i8_on:     db '[WMMA-I8] Enabled (INT8 WMMA attention + DFlash-2 BF16->INT8 GEMM)',10,0
 m_wmma_i8_dec_on: db '[WMMA-I8] Decode-only mode (INT8 WMMA DFlash-2 GEMM; FP16 attention)',10,0
-m_kv8_on:         db '[KV8] Enabled (8.5-bit affine KV cache: bits=8, group_size=64, 272 B/pos)',10,0
+m_kv8_on:         db '[KV8] Enabled (FAST8 H_128 8.125-bit KV8: sm64_fwht128, 260 B/pos, 1 scale/head)',10,0
+m_kv8_hint8_on:   db '[KV8] Enabled (HINT8 H_128 8.125-bit KV8: pure H_128, 260 B/pos, 1 scale/head)',10,0
 opt_tf:         db '--tf',0
 m_tf:           db 'F:',0
 m_banner:       db '=== MUSE-GLIMMER-1.5-30B PURE-NASM ZERO-LIBC /dev/kfd ENGINE ===',10,0
@@ -235,7 +238,8 @@ INCBIN_K bk_gqa_splitkv_s1,        "build/k_gqa_splitkv_s1.bin"
 INCBIN_K bk_gqa_splitkv_s1_i8,     "build/k_gqa_splitkv_s1_i8.bin"
 INCBIN_K bk_gqa_splitkv_s1_kv8,    "build/k_gqa_splitkv_s1_kv8.bin"
 INCBIN_K bk_gqa_splitkv_s1_i8_kv8, "build/k_gqa_splitkv_s1_i8_kv8.bin"
-INCBIN_K bk_gqa_splitkv_s2,   "build/k_gqa_splitkv_s2.bin"
+INCBIN_K bk_gqa_splitkv_s2,     "build/k_gqa_splitkv_s2.bin"
+INCBIN_K bk_gqa_splitkv_s2_kv8, "build/k_gqa_splitkv_s2_kv8.bin"
 INCBIN_K bk_q4k_wmma_pf_gu,   "build/k_q4k_wmma_pf_gu.bin"
 INCBIN_K bk_embed_q4k,        "build/k_embed_q4k.bin"
 %ifndef GFX1151
@@ -248,6 +252,7 @@ INCBIN_K bk_gqa_dec_s1_i8,     "build/k_gqa_dec_sk_s1_i8.bin"
 INCBIN_K bk_gqa_dec_s1_kv8,    "build/k_gqa_dec_sk_s1_kv8.bin"
 INCBIN_K bk_gqa_dec_s1_i8_kv8, "build/k_gqa_dec_sk_s1_i8_kv8.bin"
 INCBIN_K bk_gqa_dec_s2,       "build/k_gqa_dec_sk_s2.bin"
+INCBIN_K bk_gqa_dec_s2_kv8,   "build/k_gqa_dec_sk_s2_kv8.bin"
 INCBIN_K bk_gather_rows,      "build/k_gather_rows.bin"
 %endif
 INCBIN_K bk_row_nll,          "build/k_row_nll.bin"
@@ -302,7 +307,7 @@ cli_no_dflash:  resd 1          ; 1 if --no-dflash passed
 global g_wmma_i8
 global g_kv8
 g_wmma_i8:      resd 1          ; 1 if --wmma-i8 or PLASM_WMMA_I8=1
-g_kv8:          resd 1          ; 1 if --kv8 or PLASM_KV8=1 (orthogonal 8.5-bit KV cache)
+g_kv8:          resd 1          ; 1 if --kv8 or PLASM_KV8=1 (orthogonal 8.125-bit H_128 KV8)
 df_inp_ids:     resd DF_BLOCK_SIZE
 df_draft_ids:   resd DF_N_DRAFT
 df_tot_acc:     resq 1
@@ -688,7 +693,10 @@ dispatch_dec_attn:
 .sb_set_gate:
     mov [r9+0x2C],edx
     mov [r9+0x30],r12d
-    mov dword [r9+0x34],0
+    xor eax,eax
+    cmp dword [g_wmma_i8],1
+    setne al
+    mov [r9+0x34],eax           ; fast8_signs (1=FAST8 for FP16 WMMA, 0=HINT8 for INT8 WMMA)
     mov eax,r12d
     shl eax,10                  ; rows * 32 Q heads * 32 lanes
     cmp dword [g_kv8],0
@@ -784,9 +792,20 @@ dispatch_dec_attn:
     mov [r9+0x18],rax           ; ml_part
     mov [r9+0x20],r12d          ; B
     mov [r9+0x24],edx           ; n_splits
+    cmp dword [g_kv8],0
+    jne .g11_skv_s2_kv8
     mov eax,r12d
     shl eax,12                  ; B * 32 * 128
     ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+    jmp .g11_ret
+.g11_skv_s2_kv8:
+    xor eax,eax
+    cmp dword [g_wmma_i8],1
+    setne al
+    mov [r9+0x28],eax           ; fast8_signs
+    mov eax,r12d
+    shl eax,12                  ; B * 32 * 128
+    ENQ_REG KSLOT_GQA_SPLITKV_S2_KV8, eax, 128, 512, 1
     jmp .g11_ret
 %else
     sub rsp,8
@@ -909,9 +928,20 @@ dispatch_dec_attn:
     mov [r9+0x18],rax
     mov [r9+0x20],r12d
     mov [r9+0x24],r13d
+    cmp dword [g_kv8],0
+    jne .dec_s2_kv8
     mov eax,r12d
     shl eax,12                  ; B * 32 * 128
     ENQ_REG KSLOT_GQA_DEC_S2, eax, 128, 0, 1
+    jmp .done
+.dec_s2_kv8:
+    xor eax,eax
+    cmp dword [g_wmma_i8],1
+    setne al
+    mov [r9+0x28],eax           ; fast8_signs
+    mov eax,r12d
+    shl eax,12                  ; B * 32 * 128
+    ENQ_REG KSLOT_GQA_DEC_S2_KV8, eax, 128, 512, 1
 .done:
     pop r14
     pop r12
@@ -1043,6 +1073,10 @@ muse_forward_cb:
     ENQ_REG KSLOT_QK_NORM_ROPE_KV, eax, 32, 0, 1
     jmp .qkr_done
 .enq_qkr_kv8:
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+0x40],edx           ; fast8_signs (1=FAST8 for FP16 WMMA, 0=HINT8 for INT8 WMMA)
     ENQ_REG KSLOT_QK_NORM_ROPE_KV_KV8, eax, 32, 0, 1
 .qkr_done:
 
@@ -1186,9 +1220,20 @@ muse_forward_cb:
     mov [r9+0x18],rax           ; ml_part
     mov [r9+0x20],r12d          ; B
     mov [r9+0x24],edx           ; n_splits
+    cmp dword [g_kv8],0
+    jne .gqa_skv_s2_kv8
     mov eax,r12d
     shl eax,12                  ; B * 32 * 128
     ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+    jmp .gqa_done
+.gqa_skv_s2_kv8:
+    xor eax,eax
+    cmp dword [g_wmma_i8],1
+    setne al
+    mov [r9+0x28],eax           ; fast8_signs
+    mov eax,r12d
+    shl eax,12                  ; B * 32 * 128
+    ENQ_REG KSLOT_GQA_SPLITKV_S2_KV8, eax, 128, 512, 1
     jmp .gqa_done
 
 .gqa_use_wmma_pf:
@@ -5177,6 +5222,10 @@ _start:
     cmp dword [g_kv8],0
     je .no_kv8_msg
     lea rdi,[m_kv8_on]
+    cmp dword [g_wmma_i8],1
+    jne .print_kv8_msg
+    lea rdi,[m_kv8_hint8_on]
+.print_kv8_msg:
     call kfd_print_str
 .no_kv8_msg:
 %endif
@@ -5236,7 +5285,8 @@ _start:
     COPY_K KSLOT_GQA_SPLITKV_S1_I8,    bk_gqa_splitkv_s1_i8
     COPY_K KSLOT_GQA_SPLITKV_S1_KV8,   bk_gqa_splitkv_s1_kv8
     COPY_K KSLOT_GQA_SPLITKV_S1_I8_KV8,bk_gqa_splitkv_s1_i8_kv8
-    COPY_K KSLOT_GQA_SPLITKV_S2,    bk_gqa_splitkv_s2
+    COPY_K KSLOT_GQA_SPLITKV_S2,     bk_gqa_splitkv_s2
+    COPY_K KSLOT_GQA_SPLITKV_S2_KV8, bk_gqa_splitkv_s2_kv8
     COPY_K KSLOT_Q4K_WMMA_PF_GU,    bk_q4k_wmma_pf_gu
     COPY_K KSLOT_EMBED_Q4K,         bk_embed_q4k
     COPY_K KSLOT_LOGIT_SAMPLE,      bk_logit_sample
@@ -5246,6 +5296,7 @@ _start:
     COPY_K KSLOT_GQA_DEC_S1_KV8,    bk_gqa_dec_s1_kv8
     COPY_K KSLOT_GQA_DEC_S1_I8_KV8, bk_gqa_dec_s1_i8_kv8
     COPY_K KSLOT_GQA_DEC_S2,        bk_gqa_dec_s2
+    COPY_K KSLOT_GQA_DEC_S2_KV8,    bk_gqa_dec_s2_kv8
     COPY_K KSLOT_Q4K_WMMA_SK,       bk_q4k_wmma_sk
     COPY_K KSLOT_GATHER_ROWS,       bk_gather_rows
 %endif
