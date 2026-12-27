@@ -1,8 +1,11 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; minimax_m31/kernels/k_argmax_f32.asm - gfx1250 Local Vocab Argmax
 ;
 ; Finds (max_val, vocab_offset + max_idx) over f32[vocab_local].
-; 1 Wave32 (block_x = 32), ZERO LDS.
+; 1 Wave32 (block_x = 32), zero LDS.
 ;
 ; Kernarg (32B):
 ;   +0x00: u64 out_val     (f32[1])

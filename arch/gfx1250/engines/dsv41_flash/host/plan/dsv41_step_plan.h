@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash step planner (E3, Plasm, own source; freestanding C, no libc).
  *
  * Builds the per-rank launch list of one target decode/verify step at TP4 for
@@ -269,7 +270,7 @@ int dsv41_launch_tg16(const Dsv41Launch *l);
  * LDS PL_SEAM_TG8_LDS; same kernargs; outputs bit-identical to the tg16 build). The range wins over tg2 / tg16;
  * tg1 keeps M <= PL_SEAM_TG1_MAX_M. Defaults below; DSV41_SEAM_TG8_MIN / _MAX override (validated). */
 #define PL_SEAM_TG8_MIN_M  64u
-#define PL_SEAM_TG8_MAX_M  256u   /* crossover: TG8 beats tg2 at 64 (by 0.8 us, kept tg2), tg4 at 80..96, tg16 at 200; tg16 wins at 512 */
+#define PL_SEAM_TG8_MAX_M  256u   /* upper end of the TG8 range */
 #define PL_SEAM_TG8_LDS    50980u
 void dsv41_kernels_use_seam_tg8(int on, uint32_t min_m, uint32_t max_m);
 int dsv41_launch_tg8(const Dsv41Launch *l);

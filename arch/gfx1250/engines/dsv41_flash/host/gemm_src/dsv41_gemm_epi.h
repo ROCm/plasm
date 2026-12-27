@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 MXFP8 GEMM fused epilogues (Plasm, own source). Shared by the GPU
 // kernel (dsv41_gemm_mxfp8.cu) and the CPU test build (-DGEMM_EPI_CPU).
@@ -5,7 +6,7 @@
 // The epilogue runs once per (group, 32-column block) on the final f32 value
 // in y: with kslices > 1 the last arriving slice runs it (device counter per
 // block, reset by that slice), else the only slice runs it after a workgroup
-// barrier. It replaces the launch that used to follow the GEMM:
+// barrier, in place of a separate launch after the GEMM:
 //   EPI_PUSH  : v = y (+ add2) -> canonical bf16 (-0.0 written as +0.0) ->
 //               system-scope dword stores into n_dst Lamport inbox slots
 //               (dsv41_ar_push semantics; consumer dsv41_hc_seam src_kind 1)

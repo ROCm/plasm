@@ -132,7 +132,7 @@
 %if QSA_SHORT_CELLS + 7 > (4 * QSA_DENSE_NV + 3)
 %error "QSA_SHORT_CELLS: a step that holds a short row must hold no sparse row"
 %endif
-%define QSA_B_MAX           64          ; rows per QSA launch (fills all 64 R9700 CUs on topk, 8x less score IP traffic)
+%define QSA_B_MAX           64          ; rows per QSA launch (64 rows: one per R9700 CU on topk)
 %define QSA_CHUNK           64          ; cells per attention chunk
 %define QSA_NCH             33          ; ceil((4*512 + 3) / 64) chunks per row
 %define QSA_CTX_LAYERS      11          ; 10 trunk QSA layers + MTP blk.40
@@ -156,6 +156,18 @@
 %define CTX_SCORES_OFF      (QSA_CTX_LAYERS * CTX_LAYER_STRIDE)
 %define CTX_TOTAL_RAW       (CTX_SCORES_OFF + QSA_B_MAX * QSA_NPOOL_CAP * 4)
 %define CTX_TOTAL           ((CTX_TOTAL_RAW + 0xFFFF) & ~0xFFFF)
+; Sushi-style 8.5-bit affine KV8 layout (bits=8, group_size=64; active at runtime when g_wmma_i8 == 1):
+;   q_u8[256] = 512 B/pos (2 KV heads) + sb_f16[4] = 32 B/pos (2 KV heads) = 544 B/pos per K and V;
+;   + 256 B IK + 64 B IP = 1,408 B/pos/layer (1.68x smaller than FP16 2,368 B/pos/layer; 15.13 GiB at 1M ctx)
+%define CTX_KV8_K_OFF           0
+%define CTX_KV8_SB_OFF          (Q4_MAX_SEQ * 512)
+%define CTX_KV8_V_OFF           (Q4_MAX_SEQ * 544)
+%define CTX_KV8_IK_OFF          (Q4_MAX_SEQ * 1088)
+%define CTX_KV8_IP_OFF          (Q4_MAX_SEQ * 1344)
+%define CTX_KV8_LAYER_STRIDE    (Q4_MAX_SEQ * 1408)
+%define CTX_KV8_SCORES_OFF      (QSA_CTX_LAYERS * CTX_KV8_LAYER_STRIDE)
+%define CTX_KV8_TOTAL_RAW       (CTX_KV8_SCORES_OFF + QSA_B_MAX * QSA_NPOOL_CAP * 4)
+%define CTX_KV8_TOTAL           ((CTX_KV8_TOTAL_RAW + 0xFFFF) & ~0xFFFF)
 %define CTX_CHUNK           0x40000000  ; allocated as contiguous 1 GiB BOs (the last one smaller)
 
 ; --- Per-launch scratch in the state BO (former ST_KV_K / ST_KV_V region 0x1C000000..0x22000000) ---
