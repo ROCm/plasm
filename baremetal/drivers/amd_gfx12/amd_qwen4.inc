@@ -12,7 +12,7 @@
 ;   - 30x Gated DeltaNet (B=4 batched k_delta128_b4 + k_conv4_silu_b4)
 ;   - 10x Full Attention with partial RoPE + causal B=4 GQA
 ;   - 256-expert top-8 DP4A MoE + BF16 routers + shared expert
-;   - Layer-40 MTP=3 with compact 64K Q4_0 draft head + 0ms 5-slot rollback
+;   - Layer-40 MTP=3 with compact 64K Q4_0 draft head + 5-slot checkpoint rollback
 ;   - Direct MEC HQD batched PM4 submission (barrier=0 concurrent wave launch)
 ;     + sub-microsecond fence spin-poll (zero Linux, zero amdgpu.ko, zero ROCm)
 ; ============================================================================
@@ -68,7 +68,7 @@
 %define Q4_MAX_BATCH_DISPS      1400        ; the largest schedule has 1,162 dispatches
 %define Q4_NUM_KERNELS          55
 
-; --- VRAM Layout inside 24.97 GiB Flat Huge-Page Window (VA = M2_VA_BASE + off) ---
+; --- VRAM Layout inside 24.97 GiB Flat 2 MiB-Page Window (VA = M2_VA_BASE + off) ---
 %define Q4_VRAM_ARENA_OFF       0x02000000  ; 2 MiB: 55 kernels + host exchange + 1 MiB kernarg ring
 %define Q4_VRAM_STATE_OFF       0x02200000  ; 512 MiB: 5x 64 MiB checkpoint slots + KV + B=4 activations
 %define Q4_VRAM_DRAFT_Q4_OFF    0x22200000  ; 72 MiB (0x04800000): 64K Q4_0 draft LM head
@@ -1027,7 +1027,7 @@ q4_init_models:
     Q4_RESOLVE_GLOBAL t_q4_mtp_hc_down, q4_mtp_hc_down
     Q4_RESOLVE_GLOBAL t_q4_mtp_hc_up,   q4_mtp_hc_up
 
-    ; 5. Resolve all 40 trunk layers + layer 40 (MTP!)
+    ; 5. Resolve all 40 trunk layers + layer 40 (MTP)
     xor r13d,r13d                       ; il = 0..40
     xor r14d,r14d                       ; gdn_idx = 0..29
     xor r15d,r15d                       ; attn_idx = 0..10
@@ -1164,7 +1164,7 @@ q4_init_models:
     mov rcx,(65536 * 64)
     call q4_repack_q8_to_q4
 
-    ; 6b. Repack heavy non-MoE trunk Q8_0 projections -> Q4_0 (-702.5 MB/step DRAM!)
+    ; 6b. Repack heavy non-MoE trunk Q8_0 projections -> Q4_0 (-702.5 MB/step DRAM)
     ;     (30x GDN attn_q/out + 10x Full Attn q/k/v/out + 40x Shexp gate/up/down = 790.5 MB)
     mov r14,[gpu_bar0]
     add r14,Q4_VRAM_Q4_TRUNK_OFF        ; dst CPU BAR0 WC bump ptr
@@ -1179,7 +1179,7 @@ q4_init_models:
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]
     mov rdi,r14
-    mov [rbx+%1],r15                    ; replace with Q4_0 GPU VA!
+    mov [rbx+%1],r15                    ; replace with Q4_0 GPU VA
     mov rcx,(%2)
     call q4_repack_q8_to_q4
     add r14,((%2) * 18)
@@ -1214,7 +1214,7 @@ q4_init_models:
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]
     mov rdi,r14
-    mov [q4_output_w],r15               ; replace with Q4_0 GPU VA!
+    mov [q4_output_w],r15               ; replace with Q4_0 GPU VA
     mov rcx,(Q4_N_VOCAB * 64)
     call q4_repack_q8_to_q4
 
@@ -1231,7 +1231,7 @@ q4_init_models:
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]                ; src F32 in host RAM
     mov rdi,r14
-    mov [rbx+Q4Layer.ffn_gate_inp],r15  ; replace with BF16 GPU VA!
+    mov [rbx+Q4Layer.ffn_gate_inp],r15  ; replace with BF16 GPU VA
     mov ecx,(256 * 2048)
 .rtr_cvt:
     mov eax,[rsi]
@@ -2093,7 +2093,7 @@ q4_tok_print:
 ; ============================================================================
 ; 4. High-Performance Batched PM4 Dispatch + Sub-Microsecond Fence Spin-Poll
 ;    Supports barrier=0 (concurrent CU wave execution) and barrier=1
-;    (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x381 before dependent dispatch)!
+;    (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x381 before dependent dispatch)
 ; ============================================================================
 
 ; q4_ring_put(rsi = PM4 dwords, ecx = count) and q4_ring_submit (the same, and kick): amd_m2_ring_append
@@ -2123,7 +2123,7 @@ q4_ring_lost:
     mov rdi,0xE0FE
     jmp q4_fatal
 
-; q4_flush_ring() - Trailing CS_PARTIAL_FLUSH + RELEASE_MEM + tight spin-poll!
+; q4_flush_ring() - Trailing CS_PARTIAL_FLUSH + RELEASE_MEM + tight spin-poll
 ; All standard producers own the queue through one successful drain.
 ; Never submit a fence for an incomplete or unscheduled batch.
 %macro Q4_REQUIRE_STEP 0
@@ -2325,7 +2325,7 @@ q4_init_sh_state:
     ret
 
 ; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
-; Lean hrx-loom PM4 dispatch with SH register state caching (15-30 DW vs 46 DW)!
+; Lean hrx-loom PM4 dispatch with SH register state caching (15-30 DW vs 46 DW)
 ; Preserves rbx, r12..r15
 q4_dispatch_b:
     Q4_REQUIRE_STEP
@@ -4060,7 +4060,7 @@ q4_mtp_step:
     mov ecx,256
     call q4_run_hc_mix_q5k
 
-    ; B3: Chunked R=128 64K Q4_0 Draft LM Head (512 WGs, 603 GB/s!) + Stage-2 Argmax!
+    ; B3: Chunked R=128 64K Q4_0 Draft LM Head (512 WGs) + Stage-2 Argmax
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -4103,7 +4103,7 @@ q4_mtp_step:
 
 ; ============================================================================
 ; 8. B=4 Batched Trunk Verification: q4_forward_batch4(rdi=&toks[4], esi=base_pos)
-;    Reads all Q8_0 / BF16 weights ONCE for 4 tokens, writes 4 checkpoint slots!
+;    Reads all Q8_0 / BF16 weights ONCE for 4 tokens, writes 4 checkpoint slots
 ; ============================================================================
 q4_forward_batch4:
     cmp esi,Q4_MAX_SEQ-4
@@ -4143,7 +4143,7 @@ q4_forward_batch4:
     cmp r14d,4
     jb .b4_emb
 
-    ; 2. Compute 4 target checkpoint slot bases (cur_slot + 1..4) % 5 (100% PIC!)
+    ; 2. Compute 4 target checkpoint slot bases (cur_slot + 1..4) % 5 (100% PIC)
     mov ecx,[q4_cur_slot]
     xor r8d,r8d
     lea r10,[q4_b4_slots]
@@ -4558,7 +4558,7 @@ q4_forward_batch4:
     mov ecx,260
     call q4_run_hc_mix_b4_after_norm
 
-    ; Batched Shared Expert Gate/Up (Q4_0) + BF16 Router + Shexp Gate Inp IN PARALLEL!
+    ; Batched Shared Expert Gate/Up (Q4_0) + BF16 Router + Shexp Gate Inp IN PARALLEL
     lea rdi,[rbx+Q4_ACT_SHEXP_G]
     mov rsi,[r15+Q4Layer.ffn_gate_shexp]
     lea rdx,[rbx+Q4_ACT_CUR_Q8]
@@ -4619,7 +4619,7 @@ q4_forward_batch4:
     mov [r9+0x20],rdx
     Q4_ENQ Q4_KID_SWIGLU, ((4 * Q4_N_FF_SHEXP) / 256), 256, 0
 
-    ; Deduplicate 4x8 MoE expert IDs + Shared Expert Down (Q4_0) IN PARALLEL!
+    ; Deduplicate 4x8 MoE expert IDs + Shared Expert Down (Q4_0) IN PARALLEL
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -4642,7 +4642,7 @@ q4_forward_batch4:
     mov r10d,640
     call q4_run_gemv_q4_0_b4
 
-    ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU (reads each unique expert ONCE across B=4!)
+    ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU (reads each unique expert ONCE across B=4)
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -4673,7 +4673,7 @@ q4_forward_batch4:
     mov r9d,1
     call q4_run_quant_q8_1
 
-    ; ONE Deduplicated B=4 MoE Down-Reduce across ALL 4 tokens (reads each unique expert ONCE!)
+    ; ONE Deduplicated B=4 MoE Down-Reduce across ALL 4 tokens (reads each unique expert ONCE)
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_MOE_OUT]
     mov [r9+0x00],rdx
@@ -4697,7 +4697,7 @@ q4_forward_batch4:
     mov r8d,1
     call q4_run_moe_dn_by_type
 
-    ; Post-FFN: Layer 0 uses k_hc_combine; Layers 1..39 fuse next hc_norm!
+    ; Post-FFN: Layer 0 uses k_hc_combine; Layers 1..39 fuse next hc_norm
     test r14d,r14d
     jnz .b4_post_ffn_fused
 
@@ -4759,7 +4759,7 @@ q4_forward_batch4:
     mov ecx,256
     call q4_run_hc_mix_b4_after_norm
 
-    ; B3: Chunked R=128 248K Q4_0 LM Head (1940 WGs, 577 GB/s!) + 1-dispatch Stage-2 Argmax!
+    ; B3: Chunked R=128 248K Q4_0 LM Head (1940 WGs) + 1-dispatch Stage-2 Argmax
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -4904,7 +4904,7 @@ q4_run_prompt:
     mov esi,r14d
     mov rdx,[q4_state_va]
     add rdx,Q4_ACT_H_MTP
-    xor ecx,ecx                         ; do_lm_head = 0 (KV only!)
+    xor ecx,ecx                         ; do_lm_head = 0 (KV only)
     call q4_mtp_step
 .pf_no_mtp:
     Q4_STEP_DRAINED
@@ -4961,7 +4961,7 @@ q4_run_prompt:
     cmp qword [q4_step_left],0
     jne q4_plan_invalid
 
-    ; Emit t_0 (verified!)
+    ; Emit t_0 (verified)
     lea rax,[q4_tok_hist]
     mov [rax+r14*4],r15d
     mov [q4_batch_toks+0],r15d
@@ -5008,14 +5008,14 @@ q4_run_prompt:
     lea rdx,[q4_tok_hist]
     mov [rdx+r14*4+12],eax
 
-    ; Verify [t_0, d_1, d_2, d_3] in ONE B=4 Batched DP4A Trunk Pass!
+    ; Verify [t_0, d_1, d_2, d_3] in ONE B=4 Batched DP4A Trunk Pass
     lea rdi,[q4_batch_toks]
     mov esi,r14d
     call q4_forward_batch4
     Q4_STEP_DRAINED
     inc qword [q4_mtp_steps]
 
-    ; Update PM timer accumulator after each MTP step (prevents 24-bit wrap!)
+    ; Update PM timer accumulator after each MTP step (prevents 24-bit wrap)
     mov dx,[timer_port]
     test dx,dx
     jz .no_tmr1

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
+
 """Run the gfx90a DFlash dot haz check on kernels with a 256-byte descriptor."""
 
 import sys

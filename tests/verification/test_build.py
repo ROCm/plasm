@@ -257,8 +257,8 @@ class Build(unittest.TestCase):
         asm = "k_dsv41_seg_copy.asm"
         blob = "k_dsv41_seg_copy.bin"
         inputs = {
-            "dsv41_seg_copy.cpp": "6563eb4001b4aca753e83f66cdf51dca1d16b6c1c13c78b9b40501b905a47bdd",
-            "dsv41_seg_copy.h": "12806c1a60d3028d03202f4d2103a7c69dc1fd09cd429b438cc8e37489df667f",
+            "dsv41_seg_copy.cpp": "1ecd5b0d18d757ec608e9ff94f7253d868cedf1587f16e9e94b5ce7f11d9c0aa",
+            "dsv41_seg_copy.h": "e42cf43edca9e626cb5521e71d4b817bf43261bac43723edfa63ffa93b5a3ce4",
         }
         for name in (*inputs, "Makefile", "header.txt", asm):
             shutil.copy(ROOT / src / name, d)

@@ -267,7 +267,7 @@ runtime_init_cpu_and_paging:
     ; Map 0 .. 64 GiB as WB (PAT0: flags = 0x83 = P|RW|PS)
     xor edi,edi
     mov rsi,0x1000000000            ; 64 GiB
-    mov edx,0x83                    ; WB 2 MiB huge page
+    mov edx,0x83                    ; WB 2 MiB page
     call rt_map_2m_range
 
     ; Map ECAM (256 MiB) as UC (PAT3: flags = 0x9B = P|RW|PWT|PCD|PS)
@@ -299,7 +299,7 @@ runtime_init_cpu_and_paging:
     jz .b2
     test rsi,rsi
     jz .b2
-    mov edx,0x8B                    ; WC 2 MiB huge page
+    mov edx,0x8B                    ; WC 2 MiB page
     call rt_map_2m_range
 
 .b2:
@@ -354,7 +354,7 @@ runtime_init_cpu_and_paging:
 
 ; ----------------------------------------------------------------------------
 ; rt_map_2m_range(rdi = base_pa, rsi = size_bytes, rdx = leaf_flags)
-; Identity-maps [base_pa, base_pa + size_bytes) using 2 MiB huge pages.
+; Identity-maps [base_pa, base_pa + size_bytes) using 2 MiB pages.
 ; ----------------------------------------------------------------------------
 rt_map_2m_range:
 %ifdef HOTSWAP_TEST

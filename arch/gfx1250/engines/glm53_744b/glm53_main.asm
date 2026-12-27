@@ -8,7 +8,7 @@
 ;
 ; B=1 Optimizations:
 ;   - 1-hop XGMI P2P 8-GPU Lamport AllReduce (exact F32 wire) + fused ResAdd
-;     (ZERO per-layer host syncs: 312 host syncs/tok -> 1 host sync/tok!)
+;     (zero per-layer host syncs: 312 host syncs/tok -> 1 host sync/tok)
 ;   - Static AQL IB recording & split-kick replay (1399 pkts/GPU/tok) with
 ;     in-place kernarg patching of token_id & pos
 ;   - NOBAR parallel overlap for independent Attention & MoE/Shared projections
@@ -363,7 +363,7 @@ alloc_workspaces:
     ALLOC_HBM logits_f32,        (GLM_VOCAB_PER_GPU * 4)
     ALLOC_HBM ar_partial,        (GLM_HIDDEN * 4)
 
-    ; 3-slot Lamport inbox ring in XGMI P2P VRAM (mapped to ALL 8 GPUs!)
+    ; 3-slot Lamport inbox ring in XGMI P2P VRAM (mapped to ALL 8 GPUs)
     mov     edi, ebx
     mov     rsi, GLM_LAMPORT_RING_BYTES
     call    kfd_mgpu_alloc_vram_p2p
@@ -443,7 +443,7 @@ alloc_workspaces:
     test    rax, rax
     js      kfd_mgpu_batch_abort
 
-    ; Reset kernarg offset to 0 before recording the static per-token IB!
+    ; Reset kernarg offset to 0 before recording the static per-token IB
     xor     ebx, ebx
 .rst_ka:
     lea     rcx, [g_ka_off]
@@ -508,7 +508,7 @@ enq_lamport_ar_res:
     ret
 
 ; Record the ENTIRE 78-layer + LM head + argmax forward pass into 1 static AQL IB
-; per GPU (1399 packets/GPU). Called ONCE at startup!
+; per GPU (1399 packets/GPU). Called ONCE at startup
 record_token_ib:
     sub     rsp, 8
     push    rbx
@@ -545,7 +545,7 @@ record_token_ib:
     mov     [rcx + rbx*8], rax
     ENQ     KID_EMBED, r13, ((GLM_HIDDEN / 256) * 64), 64, 0
 
-    ; 2. 78 Transformer Layers (156 Lamport ARs total -> 156 % 3 == 0!)
+    ; 2. 78 Transformer Layers (156 Lamport ARs total -> 156 % 3 == 0)
     xor     ebp, ebp                        ; layer = 0..77
     xor     r15d, r15d                      ; lamport slot = 0..2
 .layer_lp:
@@ -585,7 +585,7 @@ record_token_ib:
     mov     dword [r13 + 0x24], GLM_HIDDEN
     ENQ     KID_GEMV_FP8, r13, (GLM_Q_LORA_RANK * 8), 32, 0
 
-    ; kv_a_proj (FP8 [576, 6144]): norm_f32 -> kv_a_f32 (NOBAR overlap with q_a_proj!)
+    ; kv_a_proj (FP8 [576, 6144]): norm_f32 -> kv_a_f32 (NOBAR overlap with q_a_proj)
     mov     edi, ebx
     call    alloc_ka
     mov     r13, rax
@@ -615,7 +615,7 @@ record_token_ib:
     mov     dword [r13 + 0x1C], GLM_RMS_EPS_F32
     ENQ     KID_RMSNORM, r13, 128, 128, 16
 
-    ; kv_a_layernorm (dim=512): kv_a_f32 -> c_kv_f32 (NOBAR overlap with q_a_norm!)
+    ; kv_a_layernorm (dim=512): kv_a_f32 -> c_kv_f32 (NOBAR overlap with q_a_norm)
     mov     edi, ebx
     call    alloc_ka
     mov     r13, rax
@@ -645,7 +645,7 @@ record_token_ib:
     mov     dword [r13 + 0x24], GLM_Q_LORA_RANK
     ENQ     KID_GEMV_FP8, r13, (GLM_Q_B_PER_GPU * 8), 32, 0
 
-    ; kv_b_proj (FP8 [3584, 512] TP8): c_kv_f32 -> kv_b_f32 (NOBAR overlap with q_b_proj!)
+    ; kv_b_proj (FP8 [3584, 512] TP8): c_kv_f32 -> kv_b_f32 (NOBAR overlap with q_b_proj)
     mov     edi, ebx
     call    alloc_ka
     mov     r13, rax
@@ -723,7 +723,7 @@ record_token_ib:
     mov     dword [r13 + 0x24], GLM_Q_B_PER_GPU
     ENQ     KID_GEMV_FP8, r13, (GLM_HIDDEN * 8), 32, 0
 
-    ; 1-Hop XGMI Lamport AllReduce + Fused Residual Add (ZERO host sync!)
+    ; 1-Hop XGMI Lamport AllReduce + Fused Residual Add (zero host sync)
     call    enq_lamport_ar_res
     inc     r15d
     cmp     r15d, 3
@@ -806,7 +806,7 @@ record_token_ib:
     mov     dword [r13 + 0x34], GLM_HIDDEN
     ENQ     KID_DENSE_GU_SWIGLU, r13, (GLM_SHARED_INTER_PER_GPU * 16), 32, 0
 
-    ; 2. Router GEMV (BF16 [256, 6144], NOBAR overlap with Shared GU+SwiGLU!)
+    ; 2. Router GEMV (BF16 [256, 6144], NOBAR overlap with Shared GU+SwiGLU)
     mov     edi, ebx
     call    alloc_ka
     mov     r13, rax
@@ -836,7 +836,7 @@ record_token_ib:
     mov     dword [r13 + 0x24], GLM_SHARED_INTER_PER_GPU
     ENQ     KID_GEMV_MXFP4, r13, (GLM_HIDDEN * 8), 32, 0
 
-    ; 4. Router Top-8 Sigmoid + Bias (NOBAR_REL overlap with Shared Down!)
+    ; 4. Router Top-8 Sigmoid + Bias (NOBAR_REL overlap with Shared Down)
     mov     edi, ebx
     call    alloc_ka
     mov     r13, rax
@@ -893,7 +893,7 @@ record_token_ib:
     ENQ     KID_MOE_DN_ACCUM, r13, ((GLM_HIDDEN / 4) * 32), 32, 0
 
 .ffn_ar:
-    ; 1-Hop XGMI Lamport AllReduce + Fused Residual Add (ZERO host sync!)
+    ; 1-Hop XGMI Lamport AllReduce + Fused Residual Add (zero host sync)
     call    enq_lamport_ar_res
     inc     r15d
     cmp     r15d, 3
@@ -967,7 +967,7 @@ record_token_ib:
 
 ; glm_forward_token(edi=token_id, esi=pos) -> eax=next_token_id
 ; Patches token_id & pos into static kernargs, replays AQL IBs with early kick,
-; and performs ONE single host sync at the end for 8-GPU argmax reduction!
+; and performs ONE single host sync at the end for 8-GPU argmax reduction
 glm_forward_token:
     push    rbx
     push    r12
@@ -1001,7 +1001,7 @@ glm_forward_token:
     jl      .patch_gpu
     sfence
 
-    ; Split-kick IB replay across all 8 GPUs -> 1 single sync at token end!
+    ; Split-kick IB replay across all 8 GPUs -> 1 single sync at token end
     lea     rdi, [g_ib_va]
     lea     rsi, [g_ib_dw]
     mov     edx, GLM_TP_SIZE

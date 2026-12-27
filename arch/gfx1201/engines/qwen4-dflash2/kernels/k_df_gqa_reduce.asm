@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/kernels/k_df_gqa_reduce.asm - RDNA4 (gfx1201) Split-KV Reduce
 ;
 ; Reduces n_splits partial (acc[128], m, l) outputs from k_df_causal_gqa_splitkv
 ; for each (tok, h) -> normalized att[tok, h, d], writing optional out_f32 and/or
-; fused out_q8 (exact same output contract as k_df_causal_gqa.asm!).
+; fused out_q8 (exact same output contract as k_df_causal_gqa.asm).
 ;
 ; Kernarg (48B):
 ;   +0x00: u64 out_f32     (float[B, 16, 128], optional 0)

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/tokenizer_qwen4.asm - Zero-Libc GGUF BPE Tokenizer
 ;
@@ -313,7 +316,7 @@ encode_piece:
     push r13
     push r14
     push r15
-    push rdi                    ; save out_ids_ptr!
+    push rdi                    ; save out_ids_ptr
 
     test rcx,rcx
     jz .done_pop
@@ -368,7 +371,7 @@ encode_piece:
     jmp .shift
 
 .emit:
-    pop rdi                     ; restore out_ids_ptr!
+    pop rdi                     ; restore out_ids_ptr
     xor ebx,ebx
 .em_lp:
     mov eax,[piece_ids+rbx*4]

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; toolchain/isa/cdna4_gfx950.inc - Pure NASM AMD CDNA4 (gfx950, MI350X/MI355X) ISA
 ;
@@ -476,8 +479,8 @@
 %endmacro
 
 ; ============================================================================
-; Hazard wait states (CDNA3/CDNA4 ISA "manually inserted wait states"; the
-; hardware does not interlock these). Kept on the safe side.
+; Hazard wait states (CDNA3/CDNA4 ISA "manually inserted wait states"; these
+; are not interlocked, so software inserts them). Kept on the safe side.
 ; ============================================================================
 %macro C4_HAZ_TRANS 0                   ; trans VALU -> non-trans VALU reads result: 1
     C4_S_NOP 0

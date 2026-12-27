@@ -1,6 +1,5 @@
 /* Copyright (C) 2026 Advanced Micro Devices, Inc.
- * SPDX-License-Identifier: MIT
- */
+ * SPDX-License-Identifier: MIT */
 
 /* ============================================================================
  * dflash2_cpu_bm.ld - Flat RIP-relative PIC Linker Script for DFlash2 CPU Drafter
