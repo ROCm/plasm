@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_allreduce_8gpu.asm - Zero-RCCL 8-GPU F32 AllReduce
 ;
@@ -6,7 +9,7 @@
 ;
 ; Designed for DPX TP8/EP8 on 8-way gfx1250 nodes with zero RCCL / HIP overhead.
 ; 1 WG = 64 threads, each thread processes 4 F32s (GLOBAL_LOAD_B128 = 256 F32/WG).
-; For hidden=8192 (B=1): 32 WGs -> single-digit microsecond AllReduce!
+; For hidden=8192 (B=1): 32 WGs -> single-digit microsecond AllReduce
 ;
 ; Kernarg (80B):
 ; +0x00: u64 out_ptr (f32[N])

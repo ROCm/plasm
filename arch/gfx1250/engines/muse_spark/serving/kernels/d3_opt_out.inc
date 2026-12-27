@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; Multi-WG Split-K epilogue for d3_opt.asm.
 ; Producer ABI: s2 tile, s3 global split, s27 local_split (when D3_KG>1),
 ; s4:5 output, s10 M (1..8), s11 N, s18 nbase, s60:61 sk_partials & s62:63 tile_done
@@ -229,7 +232,7 @@
     R4_S_CMP_EQ_U32 28, R_IMM(D3_KG - 1)
     R4_S_CBRANCH_SCC0 .exit
 %else
-    ; Single wave/WG: zero barriers, zero LDS broadcast!
+    ; Single wave/WG: zero barriers, zero LDS broadcast
     R4_S_LSHL_B32 22, 2, R_IMM(2)             ; s22 = tile * 4
     R4_V_MOV_B32_E32 9, 22
     R4_V_MOV_B32_E32 10, R_IMM(1)

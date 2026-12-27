@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_m1.inc - M1-AMD Navi 48 (gfx1201) Cold Boot Bring-Up
 ;
@@ -163,7 +166,7 @@ amd_delay_ms:
     in eax,dx
     sub eax,ebx
     and eax,0x00ffffff
-    cmp eax,3580                ; ~1 ms at 3.579545 MHz ACPI PM timer
+    cmp eax,3580                ; PM timer ticks per millisecond (3.579545 MHz)
     jb .tick_lp
     dec ecx
     jnz .ms_lp
@@ -343,7 +346,7 @@ amd_psp_submit_cmd:
     mov ecx,r14d
     call amd_wreg32_ip
 
-    ; Poll fence in VRAM for up to 2000 ms
+    ; Poll fence in VRAM; r14d = timeout in milliseconds
     lea r15,[r12+AMD_VRAM_PSP_FENCE_OFF]
     mov r14d,2000
 .wait_fence:
@@ -442,7 +445,7 @@ amd_smu_send_msg:
     mov r12d,edi
     mov r13d,esi
 
-    ; 1. Wait for previous response != 0 (up to 200 ms)
+    ; 1. Wait for previous response != 0 (timeout in ebx, milliseconds)
     mov ebx,200
 .wait_pre:
     mov edi,AMD_IP_MP1
@@ -480,7 +483,7 @@ amd_smu_send_msg:
     mov ecx,r12d
     call amd_wreg32_ip
 
-    ; 5. Poll C2PMSG_90 until != 0 (up to 500 ms)
+    ; 5. Poll C2PMSG_90 until != 0 (timeout in ebx, milliseconds)
     mov ebx,500
 .wait_rsp:
     mov edi,AMD_IP_MP1
@@ -518,7 +521,7 @@ amd_smu_send_msg:
 
 ; Helper: Tinygrad AM_SMU.set_clocks(level=-1) for one ppclk in edi
 ; Queries GetDpmFreqByIndex(clk<<16|0xFF) -> cnt, then (cnt-1) -> max_mhz,
-; then sets BOTH SetSoftMinByFreq(0x19) and SetSoftMaxByFreq(0x1A) to max_mhz!
+; then sets BOTH SetSoftMinByFreq(0x19) and SetSoftMaxByFreq(0x1A) to max_mhz
 ; Returns eax = max_mhz (0 on fail).
 amd_smu_set_clk_max:
     push rbx
@@ -563,7 +566,7 @@ amd_smu_set_clk_max:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_smu_check_clocks() - Tinygrad AM_SMU set_clocks(level=-1) post-RLC unlock!
+; amd_smu_check_clocks() - Tinygrad AM_SMU set_clocks(level=-1) post-RLC unlock
 ; ----------------------------------------------------------------------------
 amd_smu_check_clocks:
     push rbx
@@ -598,7 +601,7 @@ amd_smu_check_clocks:
     mov eax,[rbx + SMU_PPCLK_FCLK*4]
     push rax
 
-    ; Unlock 300W PPT + COMPUTE workload + Tinygrad set_clocks(level=-1) on UCLK/FCLK/SOCCLK/GFXCLK!
+    ; Unlock 300W PPT + COMPUTE workload + Tinygrad set_clocks(level=-1) on UCLK/FCLK/SOCCLK/GFXCLK
     mov edi,PPSMC_MSG_SetPptLimit
     mov esi,300
     call amd_smu_send_msg
@@ -609,7 +612,7 @@ amd_smu_check_clocks:
     mov edi,SMU_PPCLK_UCLK
     call amd_smu_set_clk_max
     mov r13d,eax                ; max_uclk (1258 MHz)
-    ; Lock UCLK with HardMinByFreq so GDDR6 stays at full 1258 MHz (SoftMin alone only reaches 1124 MHz!)
+    ; Lock UCLK with HardMinByFreq so GDDR6 stays at full 1258 MHz (SoftMin alone only reaches 1124 MHz)
     test r13d,r13d
     jz .uclk_hard_skip
     mov edi,PPSMC_MSG_SetHardMinByFreq
@@ -618,7 +621,7 @@ amd_smu_check_clocks:
     call amd_smu_send_msg
 .uclk_hard_skip:
     mov edi,SMU_PPCLK_FCLK
-    call amd_smu_set_clk_max    ; FCLK -> 2400 MHz!
+    call amd_smu_set_clk_max    ; FCLK -> 2400 MHz
     mov edi,SMU_PPCLK_SOCCLK
     call amd_smu_set_clk_max
     mov edi,SMU_PPCLK_GFXCLK
@@ -946,7 +949,7 @@ amd_m1_init:
 
     ; --- 4. PSP 14.0.3 SOS Check & GPCOM Ring Init ---
     ; Fast-path: if RLC_RLCS_BOOTLOAD_STATUS bit 31 is already set (warm boot
-    ; after an earlier M1 bring-up), skip redundant PSP autoload and go to M2!
+    ; after an earlier M1 bring-up), skip redundant PSP autoload and go to M2
 .psp_check:
     mov edi,AMD_IP_GC
     mov esi,1
@@ -1214,7 +1217,7 @@ amd_m1_init:
     call amd_field_reg
     call nl
 
-    ; --- 4c. LITE_MES_RECIPE Step 3: GFX batch (RLC_G LAST!) ---
+    ; --- 4c. LITE_MES_RECIPE Step 3: GFX batch (RLC_G LAST) ---
 .recipe_sdma:
     ; SDMA_UCODE_TH0 (71): sdma v3_0 header u_off @+36, u_sz @+40
     mov edi,AMDFW_ID_SDMA0
@@ -1385,7 +1388,7 @@ amd_m1_init:
     call amd_psp_load_ip
 
 .recipe_rlc_g:
-    ; RLC_G (8) MUST BE LAST!
+    ; RLC_G (8) must be last
     mov edi,AMDFW_ID_GC_RLC
     call amd_fw_blob_ptr
     test rax,rax
@@ -1431,7 +1434,7 @@ amd_m1_init:
     call amd_smu_send_msg
 
     mov edi,PPSMC_MSG_EnableAllSmuFeat
-    xor esi,esi                 ; 0 = ALL features (critical for IMU/RLC bootload!)
+    xor esi,esi                 ; 0 = ALL features (critical for IMU/RLC bootload)
     call amd_smu_send_msg
     mov r13d,eax
 
@@ -1448,7 +1451,7 @@ amd_m1_init:
     call amd_field_reg
     call nl
 
-    ; --- 6. Poll RLC_RLCS_BOOTLOAD_STATUS bit 31 (up to 5000 ms) ---
+    ; --- 6. Poll RLC_RLCS_BOOTLOAD_STATUS bit 31 (timeout in ebx, milliseconds) ---
     mov ebx,5000
 .poll_bl:
     mov edi,AMD_IP_GC
@@ -1535,7 +1538,7 @@ amd_m1_init:
 .m1_pass:
     mov dword [amd_m1_status],1
     say k_m1a_pass
-    ; Proceed directly into M2-AMD (MEC HQD + PM4 + Wave32 k_smoke dispatch!)
+    ; Proceed directly into M2-AMD (MEC HQD + PM4 + Wave32 k_smoke dispatch)
     call amd_m2_init
 
 .done:

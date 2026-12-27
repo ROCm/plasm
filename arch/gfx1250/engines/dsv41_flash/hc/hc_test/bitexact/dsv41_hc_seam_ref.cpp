@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 hyper-connection seam kernel (see dsv41_hc_seam.h). Written as
 // phases between workgroup barriers so the same code runs on the GPU and in
@@ -6,7 +7,7 @@
 #include "dsv41_hc_seam.h"   // ../hc_src via -I
 
 // No FMA contraction: S and xb then match the reference rounding bit for bit
-// on the GPU too (the kernel is memory bound, the cost is nil).
+// on the GPU too.
 #ifdef __clang__
 #pragma clang fp contract(off)
 #endif
