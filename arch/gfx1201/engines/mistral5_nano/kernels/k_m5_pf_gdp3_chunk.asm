@@ -203,7 +203,11 @@ times (256 - 64) db 0
 %elif %7 == 2
     R4_V_ADD_F32_E32     14, R_VSRC(20), 14
 %endif
+%if %6 == 64
+    R4_S_MOV_B32         16, R_IMM(64)
+%else
     R4_S_MOV_B32_LIT     16, (%6)
+%endif
     R4_V_MUL_LO_U32      15, 16, R_VSRC(10)         ; r * c_stride
     R4_V_ADD_NC_U32_E32  15, R_VSRC(15), 13         ; + c * 4
     R4_DS_STORE_B32      15, 14, (%5)

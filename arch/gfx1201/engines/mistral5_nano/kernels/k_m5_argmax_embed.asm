@@ -58,7 +58,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1           .mode_direct
 
     ; --- Mode 0: Poll argmax_slot until both GPUs have published (idx != 0xFFFFFFFF) ---
-    R4_S_MOV_B32_LIT            20, 0xFFFFFFFF
+    R4_S_MOV_B32                20, R_NEG(1)
 .poll_am:
     R4_S_MOV_B32                S_EXEC_LO, R_IMM(1) ; lane 0 only
     R4_COLL_GLOBAL_LOAD_B64_SYS 4, 1, 10, 0         ; {v4=val0, v5=idx0}

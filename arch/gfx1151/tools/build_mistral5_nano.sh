@@ -165,6 +165,10 @@ ld -static -nostdlib -z noexecstack -o build_nonlin/test_nonlin_kernels_gfx1151 
 ld -static -nostdlib -z noexecstack -o build_pf/test_pf_kernels_gfx1151 \
   build_pf/test_pf_kernels.o build/kfd.o
 
+# The staged Python drivers look up these executable names.
+ln -s test_exl3_kernels_gfx1151 build_ktest/test_exl3_kernels
+ln -s test_pf_kernels_gfx1151 build_pf/test_pf_kernels
+
 for bin in build/mistral5_nano_gfx1151 build/mistral5_nano_gfx1151_serve \
            build_ktest/test_exl3_kernels_gfx1151 build_nonlin/test_nonlin_kernels_gfx1151 \
            build_pf/test_pf_kernels_gfx1151; do

@@ -90,7 +90,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        23, 11, R_IMM(1)           ; s23 = w_stride = K * 2
     R4_S_LSHR_B32        24, 11, R_IMM(5)           ; s24 = k_iters = K / 32
     R4_S_MOV_B32_LIT     25, 128                    ; x step (32 * 4B)
-    R4_S_MOV_B32_LIT     26, 64                     ; W step (32 * 2B)
+    R4_S_MOV_B32         26, R_IMM(64)              ; W step (32 * 2B)
     R4_S_MOV_B32_LIT     30, 0x00007FFF
     R4_S_MOV_B32_LIT     31, 0x07060302
 

@@ -154,7 +154,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        17, 36, R_IMM(7)           ; s17 = total_kb
 
     ; Trellis ptr
-    R4_S_MOV_B32_LIT     22, 12
+    R4_S_MOV_B32         22, R_IMM(12)
     R4_S_MUL_I32         22, 35, 22                 ; s22 = N * 12
     R4_S_MOV_B32_LIT     18, 1536
     R4_S_MUL_I32         18, 2,  18

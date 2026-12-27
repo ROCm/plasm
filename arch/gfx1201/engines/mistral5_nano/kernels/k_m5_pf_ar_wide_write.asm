@@ -515,8 +515,8 @@ times (256 - 64) db 0
     R4_S_BRANCH                 .m1_tp1_copy
 
 .m1_push_init:
-    R4_S_MOV_B32_LIT            62, 24              ; stride 1 row sc (all waves need it)
-    R4_S_MOV_B32_LIT            24, 24
+    R4_S_MOV_B32                62, R_IMM(24)       ; stride 1 row sc (all waves need it)
+    R4_S_MOV_B32                24, R_IMM(24)
     R4_S_MUL_I32                24, 35, 24
     R4_S_MOV_B32                58, 8
     R4_S_MOV_B32                59, 9
@@ -646,7 +646,7 @@ times (256 - 64) db 0
     PF_S_ADD64_U32              56, 25
     PF_S_ADD64_U32              56, 24
 
-    R4_S_MOV_B32_LIT            24, 24
+    R4_S_MOV_B32                24, R_IMM(24)
     R4_S_MUL_I32                24, 35, 24
     R4_S_MOV_B32                58, 10
     R4_S_MOV_B32                59, 11
