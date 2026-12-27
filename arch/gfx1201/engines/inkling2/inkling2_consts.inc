@@ -119,13 +119,13 @@
 %define IK_SWA_SLOT_BYTES   (IK_SWA_RING * IK_KV_POS_BYTES)     ; 4 MiB per K or V
 %define IK_FULL_SLOT_BYTES  (IK_MAX_SEQ * IK_KV_POS_BYTES)      ; 256 MiB at 128K per K or V
 
-; Sushi-style 8.5-bit affine KV cache (bits=8, group_size=64, --wmma-i8 / PLASM_WMMA_I8=1):
-;   q_u8[n_pos, 8, 128] (1024 B/pos) followed by sb_f16[n_pos, 8, 4] (64 B/pos) = 1088 B/pos.
-%define IK_KV8_Q_POS_BYTES      1024        ; 8 KV heads * 128 * 1 B (uint8)
-%define IK_KV8_SB_POS_BYTES     64          ; 8 KV heads * 4 * 2 B (f16 s0,b0,s1,b1)
-%define IK_KV8_POS_BYTES        1088        ; 1024 + 64 = 8.5 bits/element (1.88x smaller)
-%define IK_KV8_SWA_SLOT_BYTES   (IK_SWA_RING * IK_KV8_POS_BYTES)    ; 2.125 MiB per K or V
-%define IK_KV8_FULL_SLOT_BYTES  (IK_MAX_SEQ * IK_KV8_POS_BYTES)     ; 136 MiB@128K, 1088 MiB@1M
+; HINT8 H_128 KV cache (8.125 bpe, normalized H_128 + symmetric signed int8 [-127, 127], --kv8):
+;   q_i8[n_pos, 8, 128] (1024 B/pos) followed by sc_f16[n_pos, 8] (16 B/pos) = 1040 B/pos.
+%define IK_KV8_Q_POS_BYTES      1024        ; 8 KV heads * 128 * 1 B (int8)
+%define IK_KV8_SC_POS_BYTES     16          ; 8 KV heads * 1 * 2 B (f16 scale)
+%define IK_KV8_POS_BYTES        1040        ; 1024 + 16 = 8.125 bits/element (1.969x smaller)
+%define IK_KV8_SWA_SLOT_BYTES   (IK_SWA_RING * IK_KV8_POS_BYTES)    ; 2.03125 MiB per K or V
+%define IK_KV8_FULL_SLOT_BYTES  (IK_MAX_SEQ * IK_KV8_POS_BYTES)     ; 130 MiB@128K, 1040 MiB@1M
 
 ; Split-KV decode attention chunking
 %ifndef IK_DEC_LOG2_CHUNK

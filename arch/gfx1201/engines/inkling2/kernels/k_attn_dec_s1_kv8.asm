@@ -2,28 +2,29 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; arch/gfx1201/engines/inkling2/kernels/k_attn_dec_s1_kv8.asm
-; RDNA4 (gfx1201) Split-KV 8.5-bit Affine KV8 Decode Attention Stage 1.
-; 24 Q heads, 8 KV heads (kv_h = q_h / 3), D = 128, KV8 cache (1088 B/pos).
-; Score = dot(Q, K_hat) * (1/sqrt(128)) + (dist < 1024 ? dot(R, rel_bias[dist]) : 0).
+; RDNA4 (gfx1201) Split-KV HINT8 H_128 Decode Attention Stage 1.
+; 24 Q heads, 8 KV heads (kv_h = q_h / 3), D = 128, HINT8 H_128 KV8 (1040 B/pos).
+; Reads rotated Q' from qrgkv_f32, signed int8 K'/V' + 1 f16 scale/head (zero
+; bias, zero q_sum), outputs rotated partial O_part' for k_attn_dec_s2_kv8.
 ;
 ; Exact 88B kernarg ABI, launch grid, and O_part/ML_part output format of
-; k_attn_dec_s1.asm (zero changes to k_attn_dec_s2.asm). 64-bit safe at 1M ctx.
+; k_attn_dec_s1.asm. 64-bit safe at 1M+ ctx.
 ;
 ; Three paths sharing block_x = 96 (3 Wave32s, 8192 B static LDS, 112 VGPRs):
 ;   Path 1 (n_tok == 1):  32 lanes = 4 dims/lane, 4-pos ping-pong,
-;     global_load_b32 for q_K/q_V (128 B/pos) + scalar s_load_b64 for sb_K/sb_V.
-;   Path 2/3 (n_tok 2..8): 4 sub-waves x 8 lanes (16 contiguous dims/lane, 1 group/lane),
-;     cooperative 96-thread 12-pos ping-pong LDS (1.0x global KV reads, full b128 loads),
-;     exact FP32 QK dot + FP32 affine V accumulation (parity with Path 1).
+;     global_load_b32 for q_K/q_V (128 B/pos) + 4B-aligned scalar s_load_b32 for sc_K/sc_V.
+;   Path 2/3 (n_tok 2..8): 4 sub-waves x 8 lanes (16 contiguous dims/lane),
+;     cooperative 96-thread 12-pos ping-pong LDS (1.0x global KV reads, b128 q + u16 scale),
+;     exact FP32 Q'K' dot + FP32 symmetric V' accumulation (parity with Path 1).
 ;
 ; Kernarg (88B):
 ;   +0x00 u64 O_part        (F32[B, 24, n_chunks, 128])
 ;   +0x08 u64 ML_part       (F32[B, 24, n_chunks, 2])
-;   +0x10 u64 qrgkv_f32     (F32[B, 8576], Q at +0, R at +3072*4)
+;   +0x10 u64 qrgkv_f32     (F32[B, 8576], rotated Q' at +0, R at +3072*4)
 ;   +0x18 u64 rel_bias      (F32[1024, 16])
 ;   +0x20 u64 k_cache_base  (KV8[MAX_SLOTS, kv_cap, ...])
 ;   +0x28 u64 v_cache_base  (KV8[MAX_SLOTS, kv_cap, ...])
-;   +0x30 u64 kv_seq_stride (bytes between sequence slots = kv_cap * 1088)
+;   +0x30 u64 kv_seq_stride (bytes between sequence slots = kv_cap * 1040)
 ;   +0x38 u64 pos_ptr       (U32[B])
 ;   +0x40 u64 slot_ids      (U32[B] or 0)
 ;   +0x48 u32 B
@@ -43,22 +44,6 @@ times (256 - 64) db 0
     dd (0x96800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
-%macro R4_V_CVT_F32_UBYTE0_E32 2
-    dd (0x7E002200 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
-%endmacro
-
-%macro R4_V_CVT_F32_UBYTE1_E32 2
-    dd (0x7E002400 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
-%endmacro
-
-%macro R4_V_CVT_F32_UBYTE2_E32 2
-    dd (0x7E002600 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
-%endmacro
-
-%macro R4_V_CVT_F32_UBYTE3_E32 2
-    dd (0x7E002800 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
-%endmacro
-
 %macro R4_V_DUAL_MUL_F32 6
     dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
     dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
@@ -67,11 +52,6 @@ times (256 - 64) db 0
 %macro R4_V_DUAL_ADD_F32 6
     dd (0xC9080000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
     dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
-%endmacro
-
-%macro R4_DS_STORE_B64 3
-    dd (0xD9340000 | ((%3) & 0xFFFF))
-    dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 %macro R4_DS_STORE_B128 3
@@ -138,6 +118,7 @@ times (256 - 64) db 0
 ; ============================================================================
 ; Path 1 Macros (1 token/wave, 32 lanes = 4 dims/lane)
 ;   LOAD4_KV_KV8 kp_sreg, vk_base, vv_base, sk_base, sv_base, vtmp
+;   Uses 4B-aligned s[60:61]=k_sc_base, s[62:63]=v_sc_base (16 B/pos)
 ; ============================================================================
 %macro LOAD4_KV_KV8 6
     R4_S_ADD_CO_U32      40, %1, R_IMM(3)
@@ -161,21 +142,21 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   (%3 + 2), %6, 14, 2048
     R4_GLOBAL_LOAD_B32   (%2 + 3), %6, 12, 3072
     R4_GLOBAL_LOAD_B32   (%3 + 3), %6, 14, 3072
-    ; sb_K/sb_V: scalar loads at +0, +64, +128, +192 (64-bit safe)
-    R4_S_LSHL_B32        41, 40, R_IMM(6)
-    R4_S_LSHR_B32        50, 40, R_IMM(26)
+    ; sc_K/sc_V: 4B-aligned scalar loads at +0, +16, +32, +48 (64-bit safe)
+    R4_S_LSHL_B32        41, 40, R_IMM(4)
+    R4_S_LSHR_B32        50, 40, R_IMM(28)
     R4_S_ADD_CO_U32      52, 60, 41
     R4_S_ADD_CO_CI_U32   53, 61, 50
     R4_S_ADD_CO_U32      54, 62, 41
     R4_S_ADD_CO_CI_U32   55, 63, 50
-    R4_S_LOAD_B64        (%4 + 0), 52, 0
-    R4_S_LOAD_B64        (%5 + 0), 54, 0
-    R4_S_LOAD_B64        (%4 + 2), 52, 64
-    R4_S_LOAD_B64        (%5 + 2), 54, 64
-    R4_S_LOAD_B64        (%4 + 4), 52, 128
-    R4_S_LOAD_B64        (%5 + 4), 54, 128
-    R4_S_LOAD_B64        (%4 + 6), 52, 192
-    R4_S_LOAD_B64        (%5 + 6), 54, 192
+    R4_S_LOAD_B32        (%4 + 0), 52, 0
+    R4_S_LOAD_B32        (%5 + 0), 54, 0
+    R4_S_LOAD_B32        (%4 + 1), 52, 16
+    R4_S_LOAD_B32        (%5 + 1), 54, 16
+    R4_S_LOAD_B32        (%4 + 2), 52, 32
+    R4_S_LOAD_B32        (%5 + 2), 54, 32
+    R4_S_LOAD_B32        (%4 + 3), 52, 48
+    R4_S_LOAD_B32        (%5 + 3), 54, 48
     R4_S_BRANCH          %%done
 %%slow:
 %assign _p 0
@@ -188,39 +169,38 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  %6, 41, 0
     R4_GLOBAL_LOAD_B32   (%2 + _p), %6, 12, 0
     R4_GLOBAL_LOAD_B32   (%3 + _p), %6, 14, 0
-    R4_S_LSHL_B32        41, 40, R_IMM(6)
-    R4_S_LSHR_B32        50, 40, R_IMM(26)
+    R4_S_LSHL_B32        41, 40, R_IMM(4)
+    R4_S_LSHR_B32        50, 40, R_IMM(28)
     R4_S_ADD_CO_U32      52, 60, 41
     R4_S_ADD_CO_CI_U32   53, 61, 50
     R4_S_ADD_CO_U32      54, 62, 41
     R4_S_ADD_CO_CI_U32   55, 63, 50
-    R4_S_LOAD_B64        (%4 + _p * 2), 52, 0
-    R4_S_LOAD_B64        (%5 + _p * 2), 54, 0
+    R4_S_LOAD_B32        (%4 + _p), 52, 0
+    R4_S_LOAD_B32        (%5 + _p), 54, 0
 %assign _p (_p + 1)
 %endrep
 %%done:
 %endmacro
 
-; Compute 4-dim lane Q.K_hat dot product into v_dst (uses v10..v13=Q, v15=q_sum, s46=0xFFFF)
-%macro DOT4_1TOK_KV8 3              ; v_dst, v_ku8, s_sbk_even
-    R4_S_MOV_B32         S_VCC_LO, 46
-    R4_V_MOV_B32_E32     60, (%3 + 0)               ; group 0 [s0, b0]
-    R4_V_CNDMASK_B32_E32 60, (%3 + 1), 60           ; lane<16 ? g0 : g1
-    R4_V_CVT_F32_F16_E32 61, R_VSRC(60)             ; scale_k
-    R4_V_LSHRREV_B32_E32 60, R_IMM(16), 60
-    R4_V_CVT_F32_F16_E32 60, R_VSRC(60)             ; bias_k
+; Compute 4-dim lane Q'.K'_hat dot product into v_dst (uses v10..v13=Q', s57=sc_shift)
+%macro DOT4_1TOK_KV8 3              ; v_dst, v_ki8, s_sck
+    R4_S_LSHR_B32        58, %3, 57                 ; select f16 half for kv_h
+    R4_V_CVT_F32_F16_E32 61, 58                     ; scale_k
 
-    R4_V_CVT_F32_UBYTE0_E32 62, R_VSRC(%2)
-    R4_V_CVT_F32_UBYTE1_E32 63, R_VSRC(%2)
+    R4_V_BFE_I32         62, R_VSRC(%2), R_IMM(0),  R_IMM(8)
+    R4_V_BFE_I32         63, R_VSRC(%2), R_IMM(8),  R_IMM(8)
+    R4_V_CVT_F32_I32_E32 62, R_VSRC(62)
+    R4_V_CVT_F32_I32_E32 63, R_VSRC(63)
     R4_V_MUL_F32_E32     %1, R_VSRC(62), 10
     R4_V_FMAC_F32_E32    %1, R_VSRC(63), 11
-    R4_V_CVT_F32_UBYTE2_E32 62, R_VSRC(%2)
-    R4_V_CVT_F32_UBYTE3_E32 63, R_VSRC(%2)
+    R4_V_BFE_I32         62, R_VSRC(%2), R_IMM(16), R_IMM(8)
+    R4_V_BFE_I32         63, R_VSRC(%2), R_IMM(24), R_IMM(8)
+    R4_V_CVT_F32_I32_E32 62, R_VSRC(62)
+    R4_V_CVT_F32_I32_E32 63, R_VSRC(63)
     R4_V_FMAC_F32_E32    %1, R_VSRC(62), 12
     R4_V_FMAC_F32_E32    %1, R_VSRC(63), 13
 
     R4_V_MUL_F32_E32     %1, R_VSRC(%1), 61         ; * scale_k
-    R4_V_FMAC_F32_E32    %1, R_VSRC(15), 60         ; + q_sum_lane * bias_k
 %endmacro
 
 ; STEP4_1TOK_KV8 cur_vk, cur_vv, cur_sk, cur_sv, nxt_vk, nxt_vv, nxt_sk, nxt_sv
@@ -247,7 +227,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 %assign _p 0
 %rep 4
-    DOT4_1TOK_KV8        (56 + _p), (%1 + _p), (%3 + _p * 2)
+    DOT4_1TOK_KV8        (56 + _p), (%1 + _p), (%3 + _p)
 %assign _p (_p + 1)
 %endrep
     R4_S_WAIT_LOADCNT    0
@@ -264,7 +244,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 %assign _p 0
 %rep 4
-    DOT4_1TOK_KV8        (56 + _p), (%1 + _p), (%3 + _p * 2)
+    DOT4_1TOK_KV8        (56 + _p), (%1 + _p), (%3 + _p)
 %assign _p (_p + 1)
 %endrep
     R4_S_CMP_LT_U32      40, 41
@@ -333,7 +313,6 @@ times (256 - 64) db 0
     R4_V_SUB_F32_E32     59, R_VSRC(59), 64
     R4_V_READFIRSTLANE_B32 56, 65
     R4_V_MUL_F32_E32     19, 56, 19
-    R4_V_MUL_F32_E32     17, 56, 17                 ; rescale deferred V bias accumulator
     R4_V_DUAL_MUL_F32    6,  56, 6, 7, 56, 7
     R4_V_DUAL_MUL_F32    8,  56, 8, 9, 56, 9
 
@@ -351,18 +330,17 @@ times (256 - 64) db 0
 %endif
     R4_V_READFIRSTLANE_B32 56, (56 + _p)
     R4_V_ADD_F32_E32     19, 56, 19
-    R4_S_MOV_B32         S_VCC_LO, 46
-    R4_V_MOV_B32_E32     60, (%4 + _p * 2 + 0)
-    R4_V_CNDMASK_B32_E32 60, (%4 + _p * 2 + 1), 60
-    R4_V_CVT_F32_F16_E32 61, R_VSRC(60)             ; scale_v
-    R4_V_LSHRREV_B32_E32 60, R_IMM(16), 60
-    R4_V_CVT_F32_F16_E32 60, R_VSRC(60)             ; bias_v
+    R4_S_LSHR_B32        58, (%4 + _p), 57          ; select f16 half for kv_h
+    R4_V_CVT_F32_F16_E32 61, 58                     ; scale_v
     R4_V_MUL_F32_E32     61, 56, 61                 ; w_s = p_w * scale_v
-    R4_V_FMAC_F32_E32    17, 56, 60                 ; v17 += p_w * bias_v (deferred)
-    R4_V_CVT_F32_UBYTE0_E32 62, R_VSRC(%2 + _p)
-    R4_V_CVT_F32_UBYTE1_E32 63, R_VSRC(%2 + _p)
-    R4_V_CVT_F32_UBYTE2_E32 64, R_VSRC(%2 + _p)
-    R4_V_CVT_F32_UBYTE3_E32 65, R_VSRC(%2 + _p)
+    R4_V_BFE_I32         62, R_VSRC(%2 + _p), R_IMM(0),  R_IMM(8)
+    R4_V_BFE_I32         63, R_VSRC(%2 + _p), R_IMM(8),  R_IMM(8)
+    R4_V_BFE_I32         64, R_VSRC(%2 + _p), R_IMM(16), R_IMM(8)
+    R4_V_BFE_I32         65, R_VSRC(%2 + _p), R_IMM(24), R_IMM(8)
+    R4_V_CVT_F32_I32_E32 62, R_VSRC(62)
+    R4_V_CVT_F32_I32_E32 63, R_VSRC(63)
+    R4_V_CVT_F32_I32_E32 64, R_VSRC(64)
+    R4_V_CVT_F32_I32_E32 65, R_VSRC(65)
     R4_V_FMAC_F32_E32    6, R_VSRC(61), 62
     R4_V_FMAC_F32_E32    7, R_VSRC(61), 63
     R4_V_FMAC_F32_E32    8, R_VSRC(61), 64
@@ -377,7 +355,7 @@ times (256 - 64) db 0
 ; Path 2/3 Cooperative 12-Pos LDS Tile Load (96 threads = 12 pos x 8 chunks x 16 B)
 ;   v88 = t_sub*128 + d_sub*16 (LDS store offset)
 ;   Loads q_K (b128 -> v68..v71), q_V (b128 -> v72..v75),
-;         sb_K (b64 -> v58..v59), sb_V (b64 -> v66..v67) on d_sub==0.
+;         sc_K (u16 -> v58), sc_V (u16 -> v66) on d_sub==0.
 ; ============================================================================
 %macro COOP12_LOAD_MASKED 1         ; kp_sreg (clobbers v90, v91, s40, s59)
     R4_V_LSHRREV_B32_E32 90, R_IMM(7), 88           ; t_sub (0..11)
@@ -387,22 +365,21 @@ times (256 - 64) db 0
     R4_V_CMP_GE_U32_E32  37, 90                     ; c_end_incl >= t_pos
     R4_S_AND_SAVEEXEC_B32 59, S_VCC_LO
     R4_V_AND_B32_E32     90, 16, 90                 ; t_pos & ring_mask
-    R4_V_LSHLREV_B32_E32 91, R_IMM(0), 91           ; keep d_sub*16 in v91
     R4_V_LSHLREV_B32_E32 90, R_IMM(10), 90          ; pos * 1024
     R4_V_ADD_NC_U32_E32  91, R_VSRC(90), 91
     R4_GLOBAL_LOAD_B128  68, 91, 12, 0
     R4_GLOBAL_LOAD_B128  72, 91, 14, 0
-    ; sb_K / sb_V on d_sub == 0 lanes (v90 >> 4 == pos * 64)
+    ; sc_K / sc_V on d_sub == 0 lanes (v90 >> 6 == pos * 16)
     R4_V_AND_B32_E32     91, 40, 88
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 91
     R4_S_AND_SAVEEXEC_B32 40, S_VCC_LO
-    R4_V_LSHRREV_B32_E32 90, R_IMM(4), 90           ; pos * 64
-    R4_GLOBAL_LOAD_B64   58, 90, 60, 0
-    R4_GLOBAL_LOAD_B64   66, 90, 62, 0
+    R4_V_LSHRREV_B32_E32 90, R_IMM(6), 90           ; pos * 16
+    R4_GLOBAL_LOAD_U16   58, 90, 60, 0
+    R4_GLOBAL_LOAD_U16   66, 90, 62, 0
     R4_S_MOV_B32         S_EXEC_LO, 59
 %endmacro
 
-; Store v68..v75 and v58..v59/v66..v67 into LDS buffer s_buf (0 or 4096) + barrier.
+; Store v68..v75 and f32-converted v58/v66 into LDS buffer s_buf (0 or 4096) + barrier.
 %macro COOP12_STORE_LDS 1           ; s_buf_sreg (clobbers v90, v91, s40, s59)
     R4_S_WAIT_LOADCNT    0
     R4_V_ADD_NC_U32_E32  90, %1, 88
@@ -413,97 +390,85 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 91
     R4_S_AND_SAVEEXEC_B32 59, S_VCC_LO
     R4_V_LSHRREV_B32_E32 90, R_IMM(7), 88           ; t_sub
-    R4_V_LSHLREV_B32_E32 90, R_IMM(3), 90           ; t_sub * 8
+    R4_V_LSHLREV_B32_E32 90, R_IMM(2), 90           ; t_sub * 4
     R4_V_ADD_NC_U32_E32  90, %1, 90
-    R4_DS_STORE_B64      90, 58, 3072               ; sb_K at buf + 3072
-    R4_DS_STORE_B64      90, 66, 3200               ; sb_V at buf + 3200
+    R4_V_CVT_F32_F16_E32 58, R_VSRC(58)             ; scale_k f32
+    R4_V_CVT_F32_F16_E32 66, R_VSRC(66)             ; scale_v f32
+    R4_DS_STORE_B32      90, 58, 3072               ; sc_K at buf + 3072 (48 B)
+    R4_DS_STORE_B32      90, 66, 3136               ; sc_V at buf + 3136 (48 B)
     R4_S_MOV_B32         S_EXEC_LO, 59
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 %endmacro
 
-; Load LDS K_u8 (v52..v55) and sb_K (v64) for step j (s51) in buf (s48)
-%macro LDS_ISSUE_K_KV8 0            ; uses v89 (q off), s48 (buf), s51 (j), v0 (dl*16); clobbers v90, v91
+; Load LDS K_i8 (v52..v55) and sc_K_f32 (v64) for step j (s51) in buf (s48)
+%macro LDS_ISSUE_K_KV8 0            ; uses v89 (q off), s48 (buf), s51 (j); clobbers v90, s40
     R4_DS_LOAD_B128      52, 89, 0
-    R4_V_AND_B32_E32     90, R_IMM(64), 0           ; (dl >= 4) ? 64 : 0
-    R4_V_LSHRREV_B32_E32 90, R_IMM(4), 90           ; g * 4 (0 or 4)
-    R4_S_LSHL_B32        40, 51, R_IMM(3)           ; j * 8
-    R4_S_ADD_CO_U32      40, 48, 40                 ; buf + j * 8
-    R4_V_ADD_NC_U32_E32  90, 40, 90                 ; buf + j*8 + g*4
+    R4_S_LSHL_B32        40, 51, R_IMM(2)           ; j * 4
+    R4_S_ADD_CO_U32      40, 48, 40                 ; buf + j * 4
+    R4_V_MOV_B32_E32     90, 40
     R4_DS_LOAD_B32       64, 90, 3072
 %endmacro
 
-; Load LDS V_u8 (v60..v63) and sb_V (v65) for step j (s51) in buf (s48)
-%macro LDS_ISSUE_V_KV8 0            ; uses v89, s48, s51, v0; clobbers v90, s40
+; Load LDS V_i8 (v60..v63) and sc_V_f32 (v65) for step j (s51) in buf (s48)
+%macro LDS_ISSUE_V_KV8 0            ; uses v89, s48, s51; clobbers v90, s40
     R4_DS_LOAD_B128      60, 89, 1536
-    R4_V_AND_B32_E32     90, R_IMM(64), 0
-    R4_V_LSHRREV_B32_E32 90, R_IMM(4), 90           ; g * 4
-    R4_S_LSHL_B32        40, 51, R_IMM(3)
+    R4_S_LSHL_B32        40, 51, R_IMM(2)           ; j * 4
     R4_S_ADD_CO_U32      40, 48, 40
-    R4_V_ADD_NC_U32_E32  90, 40, 90
-    R4_DS_LOAD_B32       65, 90, 3200
+    R4_V_MOV_B32_E32     90, 40
+    R4_DS_LOAD_B32       65, 90, 3136
 %endmacro
 
-; Compute 16-dim lane exact FP32 Q_A.K_hat -> v94 and Q_B.K_hat -> v95
-; (v36..v51=Q_A_f32, v96..v111=Q_B_f32, v52..v55=K_u8, v64=sb_K)
+; Compute 16-dim lane exact FP32 Q'_A.K'_hat -> v94 and Q'_B.K'_hat -> v95
+; (v36..v51=Q'_A_f32, v96..v111=Q'_B_f32, v52..v55=K_i8, v64=sc_K_f32)
 %macro DOT16_AB_KV8 0               ; clobbers v90..v91
     R4_V_MOV_B32_E32     94, R_IMM(0)
     R4_V_MOV_B32_E32     95, R_IMM(0)
 %assign _dw 0
 %rep 4
-    R4_V_CVT_F32_UBYTE0_E32 90, R_VSRC(52 + _dw)
-    R4_V_CVT_F32_UBYTE1_E32 91, R_VSRC(52 + _dw)
+    R4_V_BFE_I32         90, R_VSRC(52 + _dw), R_IMM(0),  R_IMM(8)
+    R4_V_BFE_I32         91, R_VSRC(52 + _dw), R_IMM(8),  R_IMM(8)
+    R4_V_CVT_F32_I32_E32 90, R_VSRC(90)
+    R4_V_CVT_F32_I32_E32 91, R_VSRC(91)
     R4_V_FMAC_F32_E32    94, R_VSRC(90), (36 + _dw*4 + 0)
     R4_V_FMAC_F32_E32    94, R_VSRC(91), (36 + _dw*4 + 1)
     R4_V_FMAC_F32_E32    95, R_VSRC(90), (96 + _dw*4 + 0)
     R4_V_FMAC_F32_E32    95, R_VSRC(91), (96 + _dw*4 + 1)
-    R4_V_CVT_F32_UBYTE2_E32 90, R_VSRC(52 + _dw)
-    R4_V_CVT_F32_UBYTE3_E32 91, R_VSRC(52 + _dw)
+    R4_V_BFE_I32         90, R_VSRC(52 + _dw), R_IMM(16), R_IMM(8)
+    R4_V_BFE_I32         91, R_VSRC(52 + _dw), R_IMM(24), R_IMM(8)
+    R4_V_CVT_F32_I32_E32 90, R_VSRC(90)
+    R4_V_CVT_F32_I32_E32 91, R_VSRC(91)
     R4_V_FMAC_F32_E32    94, R_VSRC(90), (36 + _dw*4 + 2)
     R4_V_FMAC_F32_E32    94, R_VSRC(91), (36 + _dw*4 + 3)
     R4_V_FMAC_F32_E32    95, R_VSRC(90), (96 + _dw*4 + 2)
     R4_V_FMAC_F32_E32    95, R_VSRC(91), (96 + _dw*4 + 3)
 %assign _dw (_dw + 1)
 %endrep
-    R4_V_CVT_F32_F16_E32 90, R_VSRC(64)             ; scale_k
-    R4_V_LSHRREV_B32_E32 91, R_IMM(16), 64
-    R4_V_CVT_F32_F16_E32 91, R_VSRC(91)             ; bias_k
-    R4_V_MUL_F32_E32     94, R_VSRC(94), 90
-    R4_V_FMAC_F32_E32    94, R_VSRC(56), 91         ; + q_sum_A * bias_k
-    R4_V_MUL_F32_E32     95, R_VSRC(95), 90
-    R4_V_FMAC_F32_E32    95, R_VSRC(57), 91         ; + q_sum_B * bias_k
+    R4_V_MUL_F32_E32     94, R_VSRC(94), 64         ; * scale_k
+    R4_V_MUL_F32_E32     95, R_VSRC(95), 64
 %endmacro
 
-; Accumulate O_A (v4..v19) and O_B (v20..v35) with V_u8 (v60..v63) and sb_V (v65)
-; Expects p_A in v90, p_B in v92. Clobbers v90..v95.
+; Accumulate O'_A (v4..v19) and O'_B (v20..v35) with V_i8 (v60..v63) and sc_V_f32 (v65)
+; Expects p_A in v90, p_B in v92. Clobbers v90, v92, v94..v95.
 %macro VACC16_AB_KV8 0
-    R4_V_CVT_F32_F16_E32 94, R_VSRC(65)             ; scale_v
-    R4_V_LSHRREV_B32_E32 95, R_IMM(16), 65
-    R4_V_CVT_F32_F16_E32 95, R_VSRC(95)             ; bias_v
-    R4_V_MUL_F32_E32     91, R_VSRC(90), 95         ; w_bA = p_A * bias_v
-    R4_V_MUL_F32_E32     90, R_VSRC(90), 94         ; w_sA = p_A * scale_v
-    R4_V_MUL_F32_E32     93, R_VSRC(92), 95         ; w_bB = p_B * bias_v
-    R4_V_MUL_F32_E32     92, R_VSRC(92), 94         ; w_sB = p_B * scale_v
+    R4_V_MUL_F32_E32     90, R_VSRC(90), 65         ; w_sA = p_A * scale_v
+    R4_V_MUL_F32_E32     92, R_VSRC(92), 65         ; w_sB = p_B * scale_v
 %assign _dw 0
 %rep 4
-    R4_V_CVT_F32_UBYTE0_E32 94, R_VSRC(60 + _dw)
-    R4_V_CVT_F32_UBYTE1_E32 95, R_VSRC(60 + _dw)
-    R4_V_ADD_F32_E32     (4  + _dw*4 + 0), R_VSRC(4  + _dw*4 + 0), 91
-    R4_V_ADD_F32_E32     (4  + _dw*4 + 1), R_VSRC(4  + _dw*4 + 1), 91
+    R4_V_BFE_I32         94, R_VSRC(60 + _dw), R_IMM(0),  R_IMM(8)
+    R4_V_BFE_I32         95, R_VSRC(60 + _dw), R_IMM(8),  R_IMM(8)
+    R4_V_CVT_F32_I32_E32 94, R_VSRC(94)
+    R4_V_CVT_F32_I32_E32 95, R_VSRC(95)
     R4_V_FMAC_F32_E32    (4  + _dw*4 + 0), R_VSRC(90), 94
     R4_V_FMAC_F32_E32    (4  + _dw*4 + 1), R_VSRC(90), 95
-    R4_V_ADD_F32_E32     (20 + _dw*4 + 0), R_VSRC(20 + _dw*4 + 0), 93
-    R4_V_ADD_F32_E32     (20 + _dw*4 + 1), R_VSRC(20 + _dw*4 + 1), 93
     R4_V_FMAC_F32_E32    (20 + _dw*4 + 0), R_VSRC(92), 94
     R4_V_FMAC_F32_E32    (20 + _dw*4 + 1), R_VSRC(92), 95
-    R4_V_CVT_F32_UBYTE2_E32 94, R_VSRC(60 + _dw)
-    R4_V_CVT_F32_UBYTE3_E32 95, R_VSRC(60 + _dw)
-    R4_V_ADD_F32_E32     (4  + _dw*4 + 2), R_VSRC(4  + _dw*4 + 2), 91
-    R4_V_ADD_F32_E32     (4  + _dw*4 + 3), R_VSRC(4  + _dw*4 + 3), 91
+    R4_V_BFE_I32         94, R_VSRC(60 + _dw), R_IMM(16), R_IMM(8)
+    R4_V_BFE_I32         95, R_VSRC(60 + _dw), R_IMM(24), R_IMM(8)
+    R4_V_CVT_F32_I32_E32 94, R_VSRC(94)
+    R4_V_CVT_F32_I32_E32 95, R_VSRC(95)
     R4_V_FMAC_F32_E32    (4  + _dw*4 + 2), R_VSRC(90), 94
     R4_V_FMAC_F32_E32    (4  + _dw*4 + 3), R_VSRC(90), 95
-    R4_V_ADD_F32_E32     (20 + _dw*4 + 2), R_VSRC(20 + _dw*4 + 2), 93
-    R4_V_ADD_F32_E32     (20 + _dw*4 + 3), R_VSRC(20 + _dw*4 + 3), 93
     R4_V_FMAC_F32_E32    (20 + _dw*4 + 2), R_VSRC(92), 94
     R4_V_FMAC_F32_E32    (20 + _dw*4 + 3), R_VSRC(92), 95
 %assign _dw (_dw + 1)
@@ -511,24 +476,20 @@ times (256 - 64) db 0
 %endmacro
 
 ; Single-half V accumulation (for masked generic loop): o_base (4 or 20), p_vreg (90 or 92), vt0, vt1
-%macro VACC16_ONE_KV8 4             ; o_base, p_vreg, vt0, vt1 (clobbers p_vreg, p_vreg+1, vt0, vt1)
-    R4_V_CVT_F32_F16_E32 %3, R_VSRC(65)             ; scale_v
-    R4_V_LSHRREV_B32_E32 %4, R_IMM(16), 65
-    R4_V_CVT_F32_F16_E32 %4, R_VSRC(%4)             ; bias_v
-    R4_V_MUL_F32_E32     (%2 + 1), R_VSRC(%2), %4   ; w_b
-    R4_V_MUL_F32_E32     %2,       R_VSRC(%2), %3   ; w_s
+%macro VACC16_ONE_KV8 4             ; o_base, p_vreg, vt0, vt1 (clobbers p_vreg, vt0, vt1)
+    R4_V_MUL_F32_E32     %2, R_VSRC(%2), 65         ; w_s = p * scale_v
 %assign _dw 0
 %rep 4
-    R4_V_CVT_F32_UBYTE0_E32 %3, R_VSRC(60 + _dw)
-    R4_V_CVT_F32_UBYTE1_E32 %4, R_VSRC(60 + _dw)
-    R4_V_ADD_F32_E32     (%1 + _dw*4 + 0), R_VSRC(%1 + _dw*4 + 0), (%2 + 1)
-    R4_V_ADD_F32_E32     (%1 + _dw*4 + 1), R_VSRC(%1 + _dw*4 + 1), (%2 + 1)
+    R4_V_BFE_I32         %3, R_VSRC(60 + _dw), R_IMM(0),  R_IMM(8)
+    R4_V_BFE_I32         %4, R_VSRC(60 + _dw), R_IMM(8),  R_IMM(8)
+    R4_V_CVT_F32_I32_E32 %3, R_VSRC(%3)
+    R4_V_CVT_F32_I32_E32 %4, R_VSRC(%4)
     R4_V_FMAC_F32_E32    (%1 + _dw*4 + 0), R_VSRC(%2), %3
     R4_V_FMAC_F32_E32    (%1 + _dw*4 + 1), R_VSRC(%2), %4
-    R4_V_CVT_F32_UBYTE2_E32 %3, R_VSRC(60 + _dw)
-    R4_V_CVT_F32_UBYTE3_E32 %4, R_VSRC(60 + _dw)
-    R4_V_ADD_F32_E32     (%1 + _dw*4 + 2), R_VSRC(%1 + _dw*4 + 2), (%2 + 1)
-    R4_V_ADD_F32_E32     (%1 + _dw*4 + 3), R_VSRC(%1 + _dw*4 + 3), (%2 + 1)
+    R4_V_BFE_I32         %3, R_VSRC(60 + _dw), R_IMM(16), R_IMM(8)
+    R4_V_BFE_I32         %4, R_VSRC(60 + _dw), R_IMM(24), R_IMM(8)
+    R4_V_CVT_F32_I32_E32 %3, R_VSRC(%3)
+    R4_V_CVT_F32_I32_E32 %4, R_VSRC(%4)
     R4_V_FMAC_F32_E32    (%1 + _dw*4 + 2), R_VSRC(%2), %3
     R4_V_FMAC_F32_E32    (%1 + _dw*4 + 3), R_VSRC(%2), %4
 %assign _dw (_dw + 1)
@@ -685,14 +646,14 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 .slot_ready:
 
-    ; Derive n_pos = (kv_seq_stride >> 6) / 17, sb_off = n_pos << 10 (64-bit safe at 1M ctx)
-    R4_S_LSHR_B32        44, 16, R_IMM(6)
-    R4_S_LSHL_B32        45, 17, R_IMM(26)
+    ; Derive n_pos = (kv_seq_stride >> 4) / 65, sc_off = n_pos << 10 (64-bit safe up to 66M ctx)
+    R4_S_LSHR_B32        44, 16, R_IMM(4)
+    R4_S_LSHL_B32        45, 17, R_IMM(28)
     R4_S_OR_B32          44, 44, 45
-    R4_COLL_S_MUL_HI_U32_LIT 44, 44, 0xF0F0F0F1
-    R4_S_LSHR_B32        44, 44, R_IMM(4)           ; s44 = n_pos
-    R4_S_LSHR_B32        45, 44, R_IMM(22)          ; sb_off hi
-    R4_S_LSHL_B32        44, 44, R_IMM(10)          ; sb_off lo
+    R4_COLL_S_MUL_HI_U32_LIT 44, 44, 0xFC0FC0FD
+    R4_S_LSHR_B32        44, 44, R_IMM(6)           ; s44 = n_pos
+    R4_S_LSHR_B32        45, 44, R_IMM(22)          ; sc_off hi
+    R4_S_LSHL_B32        44, 44, R_IMM(10)          ; sc_off lo
 
     ; slot_off (s[40:41]) = slot_id (s34) * kv_seq_stride (s[16:17])
     R4_S_MUL_I32         40, 34, 16
@@ -700,11 +661,11 @@ times (256 - 64) db 0
     R4_S_MUL_I32         42, 34, 17
     R4_S_ADD_CO_U32      41, 41, 42
 
-    ; k_sb_base (s[60:61]) = Kc + slot_off + sb_off + kv_h * 8
-    ; v_sb_base (s[62:63]) = Vc + slot_off + sb_off + kv_h * 8
+    ; k_sc_base (s[60:61]) = Kc + slot_off + sc_off + kv_h * 2
+    ; v_sc_base (s[62:63]) = Vc + slot_off + sc_off + kv_h * 2
     R4_S_ADD_CO_U32      44, 44, 40
     R4_S_ADD_CO_CI_U32   45, 45, 41
-    R4_S_LSHL_B32        42, 32, R_IMM(3)           ; kv_h * 8
+    R4_S_LSHL_B32        42, 32, R_IMM(1)           ; kv_h * 2
     R4_S_ADD_CO_U32      44, 44, 42
     R4_S_ADD_CO_CI_U32   45, 45, R_IMM(0)
     R4_S_ADD_CO_U32      60, 12, 44
@@ -745,6 +706,13 @@ times (256 - 64) db 0
 ; ============================================================================
 ; Path 1: Single Token (B=1 decode, CB multi-slot, or tail == 1)
 ; ============================================================================
+    ; Align k_sc_base/v_sc_base down to 4B for SMEM s_load_b32; s57 = (kv_h & 1) << 4
+    R4_S_AND_B32         57, 32, R_IMM(1)
+    R4_S_LSHL_B32        57, 57, R_IMM(4)
+    R4_S_MOV_B32_LIT     40, 0xFFFFFFFC
+    R4_S_AND_B32         60, 60, 40
+    R4_S_AND_B32         62, 62, 40
+
     R4_V_LSHLREV_B32_E32 0, R_IMM(2), 5             ; v0 = lane * 4 (q_K/q_V byte off)
     R4_V_XOR_B32_E32     1, R_IMM(16), 5
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 1             ; v1 = (lane ^ 16) * 4
@@ -799,7 +767,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         37, 33
 .ce1_ok:
 
-    ; Load Q[4] -> v10..v13 (exact F32, pre-scaled by log2(e)/sqrt(128)) and R -> v14
+    ; Load rotated Q'[4] -> v10..v13 (exact F32, pre-scaled by log2(e)/sqrt(128)) and R -> v14
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 0             ; v5 = lane * 16 (F32 b128 off)
     R4_S_LSHL_B32        40, 31, R_IMM(9)
     R4_V_ADD_NC_U32_E32  4, 40, 5
@@ -820,32 +788,24 @@ times (256 - 64) db 0
     R4_V_MUL_F32_LIT     12, 0x3E0295B5, 12
     R4_V_MUL_F32_LIT     13, 0x3E0295B5, 13
     R4_V_MUL_F32_LIT     14, 0x3FB8AA3B, 14
-    R4_V_ADD_F32_E32     15, R_VSRC(10), 11
-    R4_V_ADD_F32_E32     60, R_VSRC(12), 13
-    R4_V_ADD_F32_E32     15, R_VSRC(15), 60         ; v15 = q_sum_lane
 
     R4_V_MOV_B32_E32     6,  R_IMM(0)
     R4_V_MOV_B32_E32     7,  R_IMM(0)
     R4_V_MOV_B32_E32     8,  R_IMM(0)
     R4_V_MOV_B32_E32     9,  R_IMM(0)
-    R4_V_MOV_B32_E32     17, R_IMM(0)               ; deferred V bias accumulator
     R4_V_MOV_B32_E32     18, R_VSRC(2)
     R4_V_MOV_B32_E32     19, R_IMM(0)
-    LOAD4_KV_KV8         36, 20, 24, 64, 72, 4
+    LOAD4_KV_KV8         36, 20, 24, 64, 68, 4
 
 .kv_1tok_lp:
-    STEP4_1TOK_KV8       20, 24, 64, 72, 28, 32, 80, 88
+    STEP4_1TOK_KV8       20, 24, 64, 68, 28, 32, 72, 76
     R4_S_CMP_GE_U32      37, 36
     R4_S_CBRANCH_SCC0    .store_1tok
-    STEP4_1TOK_KV8       28, 32, 80, 88, 20, 24, 64, 72
+    STEP4_1TOK_KV8       28, 32, 72, 76, 20, 24, 64, 68
     R4_S_CMP_GE_U32      37, 36
     R4_S_CBRANCH_SCC1    .kv_1tok_lp
 
 .store_1tok:
-    R4_V_ADD_F32_E32     6, R_VSRC(6), 17
-    R4_V_ADD_F32_E32     7, R_VSRC(7), 17
-    R4_V_ADD_F32_E32     8, R_VSRC(8), 17
-    R4_V_ADD_F32_E32     9, R_VSRC(9), 17
     R4_V_MUL_F32_LIT     18, 0x3F317218, 18
     R4_COLL_GLOBAL_STORE_B128 5, 6, 4, 0
     R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
@@ -856,7 +816,7 @@ times (256 - 64) db 0
 
 ; ============================================================================
 ; Path 2 & 3 Shared Setup (n_tok in 2..8, 4 quarters x 8 lanes, 12-pos Coop LDS)
-;   Lane dl = 0..7 owns contiguous 16 dims [dl*16 .. dl*16+15] (purely in group dl>>2).
+;   Lane dl = 0..7 owns contiguous 16 dims [dl*16 .. dl*16+15].
 ; ============================================================================
 .path_multi:
     R4_V_AND_B32_E32     90, R_IMM(7), 5            ; dl = 0..7
@@ -1012,7 +972,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         37, 33
 .cem_ok:
 
-    ; Load contiguous FP32 Q_A -> v36..v51, R_A -> v76..v77; Q_B -> v96..v111, R_B -> v78..v79
+    ; Load contiguous rotated FP32 Q'_A -> v36..v51, R_A -> v76..v77; Q'_B -> v96..v111, R_B -> v78..v79
     ; Offset per lane = dl * 64 = v0 << 2 (contiguous 16 floats per lane)
     R4_V_LSHLREV_B32_E32 90, R_IMM(2), 0            ; dl * 64
     R4_S_LSHL_B32        44, 31, R_IMM(9)
@@ -1081,12 +1041,10 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
     R4_S_WAIT_LOADCNT    0
 
-    ; Scale FP32 Q_A (v36..v51), exact q_sum_A -> v56, R_A -> v76..v77; zero O_A (v4..v19)
-    R4_V_MOV_B32_E32     56, R_IMM(0)
+    ; Scale FP32 Q'_A (v36..v51), R_A -> v76..v77; zero O'_A (v4..v19)
 %assign _r 36
 %rep 16
     R4_V_MUL_F32_LIT     _r, 0x3E0295B5, _r
-    R4_V_ADD_F32_E32     56, R_VSRC(56), _r
 %assign _r (_r + 1)
 %endrep
     R4_V_MUL_F32_LIT     76, 0x3FB8AA3B, 76
@@ -1099,12 +1057,10 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     80, R_VSRC(87)
     R4_V_MOV_B32_E32     81, R_IMM(0)
 
-    ; Scale FP32 Q_B (v96..v111), exact q_sum_B -> v57, R_B -> v78..v79; zero O_B (v20..v35)
-    R4_V_MOV_B32_E32     57, R_IMM(0)
+    ; Scale FP32 Q'_B (v96..v111), R_B -> v78..v79; zero O'_B (v20..v35)
 %assign _r 96
 %rep 16
     R4_V_MUL_F32_LIT     _r, 0x3E0295B5, _r
-    R4_V_ADD_F32_E32     57, R_VSRC(57), _r
 %assign _r (_r + 1)
 %endrep
     R4_V_MUL_F32_LIT     78, 0x3FB8AA3B, 78
@@ -1385,7 +1341,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .fg_tile_lp
 
 ; ============================================================================
-; Store O_part and ML_part for tokens 0..n_tok-1 (contiguous dl*64 + 0,16,32,48)
+; Store O_part' and ML_part for tokens 0..n_tok-1 (contiguous dl*64 + 0,16,32,48)
 ; ============================================================================
 .store_multi:
     R4_V_MUL_F32_LIT     90, 0x3F317218, 80

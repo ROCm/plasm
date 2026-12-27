@@ -16,6 +16,7 @@ inkling2	inkling2/kernels/k_gemv_small.asm
 inkling2	inkling2/kernels/k_attn_dec_s1.asm
 inkling2	inkling2/kernels/k_attn_dec_s1_kv8.asm
 inkling2	inkling2/kernels/k_attn_dec_s2.asm
+inkling2	inkling2/kernels/k_attn_dec_s2_kv8.asm
 inkling2	inkling2/kernels/k_router_ik.asm
 inkling2	inkling2/kernels/k_router_dedup_ik.asm
 inkling2	inkling2/kernels/k_moe_reduce.asm

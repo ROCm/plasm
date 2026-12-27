@@ -2,21 +2,22 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; arch/gfx1201/engines/inkling2/kernels/k_attn_wmma_pf_kv8.asm
-; Cooperative FP16-WMMA Flash-GQA prefill attention on 8.5-bit affine KV8
-; cache (bits=8, group_size=64) for Inkling-2-Mini (--kv8 / PLASM_KV8=1).
+; Cooperative FP16-WMMA Flash-GQA prefill attention on HINT8 H_128 KV8
+; cache (8.125 bpe, symmetric signed int8 [-127, 127], 1 f16 scale/head).
 ;
 ; Identical FP16 WMMA QK/PV math, 12,288 B LDS, and 128 VGPRs as
-; k_attn_wmma_pf.asm, reading 8.5-bit KV8 (1088 B/pos: q_u8[kv_cap,8,128]
-; + sb_f16[kv_cap,8,4]) at 1088 B/pos vs 2048 B/pos (see PR #173) and dequantizing
-; scale*u8 + bias -> RNE FP16 on load (64-bit safe to 1M+ ctx).
+; k_attn_wmma_pf.asm, reading HINT8 H_128 KV8 (1040 B/pos: q_i8[kv_cap,8,128]
+; + sc_f16[kv_cap,8]) and dequantizing scale*i8 -> RNE FP16 on load (64-bit
+; safe to 1M+ ctx), then applying inverse H_128 / sqrt(128) in-register in the
+; epilogue before * sigmoid(Gate) + Q8_1 quantization.
 ;
 ; Kernarg (64B):
 ;   +0x00: u64 out_q8     (Q8_1[B, 96], stride 3840 B)
-;   +0x08: u64 qrgkv_f32  (float[B, 8576], stride 34304 B)
+;   +0x08: u64 qrgkv_f32  (float[B, 8576], stride 34304 B, rotated Q' at +0)
 ;   +0x10: u64 rel_bias   (float[1024, 16], stride 64 B)
 ;   +0x18: u64 sinks_f32  (float[B, 24], stride 96 B)
-;   +0x20: u64 k_cache    (KV8: q_u8[kv_cap,8,128] then sb_f16[kv_cap,8,4])
-;   +0x28: u64 v_cache    (KV8: q_u8[kv_cap,8,128] then sb_f16[kv_cap,8,4])
+;   +0x20: u64 k_cache    (KV8: q_i8[kv_cap,8,128] then sc_f16[kv_cap,8])
+;   +0x28: u64 v_cache    (KV8: q_i8[kv_cap,8,128] then sc_f16[kv_cap,8])
 ;   +0x30: u32 B          (1..1024)
 ;   +0x34: u32 pos0       (sequence position of row 0)
 ;   +0x38: u32 is_swa     (1 = SWA-1024 ring-2048, 0 = Full causal)
@@ -46,9 +47,19 @@ bits 64
     dd (0x18000000 | (((%3) & 0x1FF) << 9) | (R_VSRC(%2) & 0x1FF))
 %endmacro
 
-%macro R4_V_PK_FMA_F16_SB 3                 ; vdst, vsrc0(f16x2), vsrc_sb(f16 scale|bias)
-    dd (0xCC0E6000 | ((%1) & 0xFF))
-    dd (0x08000000 | ((R_VSRC(%3) & 0x1FF) << 18) | ((R_VSRC(%3) & 0x1FF) << 9) | (R_VSRC(%2) & 0x1FF))
+%macro R4_V_PK_MUL_F16_SC 3                 ; vdst, vsrc0(f16x2), vsrc_sc(lo f16 broadcast)
+    dd (0xCC104000 | ((%1) & 0xFF))
+    dd (0x08000000 | ((R_VSRC(%3) & 0x1FF) << 9) | (R_VSRC(%2) & 0x1FF))
+%endmacro
+
+%macro R4_V_XOR_B32_LIT 3                   ; vdst, lit32, vsrc1
+    dd (0x3A0000FF | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9))
+    dd (%2)
+%endmacro
+
+%macro R4_S_ADD_CO_U32_LIT 3                ; sdst, ssrc0, lit32
+    dd (0x8000FF00 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+    dd (%3)
 %endmacro
 
 %macro R4_V_MOV_B32_DPP 3                   ; vdst, vsrc0, dpp_ctrl16
@@ -113,16 +124,14 @@ bits 64
 %endmacro
 
 ; Precompute cooperative KV8 loader VGPRs (Waves 0..3):
-;   v117 = g_sb_off   = pos*64 + g*4
+;   v117 = g_sc_off   = pos * 16
 ;   v118 = k_st_addr  = pos*256 + ((pos & 7) ^ (db*2)) * 16
 ;   v119 = vt_st_addr = 4096 + db*784 + (pos & 1)*384 + (pos >> 1)*4
 %macro PRECOMPUTE_KV8_ADDRS 0
     R4_V_LSHRREV_B32_E32 120, R_IMM(3), 0           ; pos (0..15)
     R4_V_AND_B32_E32     121, R_IMM(7), 0           ; db  (0..7)
 
-    R4_V_LSHLREV_B32_E32 117, R_IMM(6), 120         ; pos * 64
-    R4_V_AND_B32_E32     122, R_IMM(4), 0           ; g * 4
-    R4_V_ADD_NC_U32_E32  117, R_VSRC(117), 122      ; v117 = g_sb_off
+    R4_V_LSHLREV_B32_E32 117, R_IMM(4), 120         ; v117 = g_sc_off = pos * 16
 
     R4_V_AND_B32_E32     122, R_IMM(7), 120         ; pos & 7
     R4_V_LSHLREV_B32_E32 123, R_IMM(1), 121         ; db * 2
@@ -145,22 +154,23 @@ bits 64
 %endmacro
 
 ; Issue full-tile cooperative KV8 global loads (Waves 0..3):
-;   1x b128 (16 u8 dims for 1 pos) -> v[112:115], 1x b32 (sb_f16) -> v116.
-;   Matches fp16_fp16's 2 VMEM ops/stage (1088 vs 2048 B/pos); preserves v117..v119.
-%macro FAR_ISSUE_KV8_COOP 2                 ; q_sreg, sb_sreg
+;   1x b128 (16 i8 dims for 1 pos) -> v[112:115], 1x u16 (sc_f16) -> v116.
+;   Matches fp16_fp16's 2 VMEM ops/stage (1040 vs 2048 B/pos); preserves v117..v119.
+%macro FAR_ISSUE_KV8_COOP 2                 ; q_sreg, sc_sreg
     R4_GLOBAL_LOAD_B128  112, 1,   %1, 0
-    R4_GLOBAL_LOAD_B32   116, 117, %2, 0
+    R4_GLOBAL_LOAD_U16   116, 117, %2, 0
 %endmacro
 
-; Dequantize 4 u8 bytes -> 2 packed FP16x2 VGPRs via bit-exact 1024+u8 trick + v_pk_fma_f16. (see k_attn_wmma_pf_i8_kv8.s)
-; Uses s60=0x64646464, s61=0x04010400, s62=0x04030402, s63=0xE400E400 (-1024.0f16x2).
-%macro DEQUANT4_PACK2_F16_S 6               ; src_u32_v, v_sb, dst0_v, dst1_v, tmp0_v, tmp1_v
-    R4_V_PERM_B32        %5, 60, R_VSRC(%1), 61
-    R4_V_PERM_B32        %6, 60, R_VSRC(%1), 62
+; Dequantize 4 signed i8 bytes -> 2 packed FP16x2 VGPRs via bit-exact 1152+i8 trick + v_pk_mul_f16.
+; Uses s60=0x64646464, s61=0x04010400, s62=0x04030402, s63=0xE480E480 (-1152.0f16x2).
+%macro DEQUANT4_PACK2_F16_S 6               ; src_i8_v, v_sc, dst0_v, dst1_v, tmp0_v, tmp1_v
+    R4_V_XOR_B32_LIT     %5, 0x80808080, %1
+    R4_V_PERM_B32        %6, 60, R_VSRC(%5), 62
+    R4_V_PERM_B32        %5, 60, R_VSRC(%5), 61
     R4_V_PK_ADD_F16      %5, %5, 63
     R4_V_PK_ADD_F16      %6, %6, 63
-    R4_V_PK_FMA_F16_SB   %3, %5, %2
-    R4_V_PK_FMA_F16_SB   %4, %6, %2
+    R4_V_PK_MUL_F16_SC   %3, %5, %2
+    R4_V_PK_MUL_F16_SC   %4, %6, %2
 %endmacro
 
 ; Continuous ping-pong QK^T (8 WMMAs): K from LDS 0..4095 -> v120..v127, Q in v80..v111 -> S in v72..v79. (see k_attn_wmma_pf_kv8.s)
@@ -540,13 +550,13 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
     ; Compute 64-bit KV8 bases (safe at 1M+ ctx):
-    ;   s[52:53] = k_sb_base = k_cache + (kv_cap << 10) + kvh * 8
-    ;   s[54:55] = v_sb_base = v_cache + (kv_cap << 10) + kvh * 8
+    ;   s[52:53] = k_sc_base = k_cache + (kv_cap << 10) + kvh * 2
+    ;   s[54:55] = v_sc_base = v_cache + (kv_cap << 10) + kvh * 2
     ;   s[12:13] = k_q_base  = k_cache + kvh * 128
     ;   s[14:15] = v_q_base  = v_cache + kvh * 128
     R4_S_LSHL_B32        32, 51, R_IMM(10)
     R4_S_LSHR_B32        33, 51, R_IMM(22)
-    R4_S_LSHL_B32        19, 20, R_IMM(3)
+    R4_S_LSHL_B32        19, 20, R_IMM(1)
     R4_S_ADD_CO_U32      32, 32, 19
     R4_S_ADD_CO_CI_U32   33, 33, R_IMM(0)
     R4_S_ADD_CO_U32      52, 12, 32
@@ -669,10 +679,10 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     48, 0xFFFFFFC0             ; -64
     R4_S_MOV_B32_LIT     50, 0x3FB8AA3B             ; log2(e)
     R4_S_MOV_B32_LIT     29, 0xF1000000
-    R4_S_MOV_B32_LIT     60, 0x64646464             ; high byte for FP16 1024.0 + u8
-    R4_S_MOV_B32_LIT     61, 0x04010400             ; v_perm u8[0,1] -> f16x2(1024+b0, 1024+b1)
-    R4_S_MOV_B32_LIT     62, 0x04030402             ; v_perm u8[2,3] -> f16x2(1024+b2, 1024+b3)
-    R4_S_MOV_B32_LIT     63, 0xE400E400             ; f16x2(-1024.0, -1024.0)
+    R4_S_MOV_B32_LIT     60, 0x64646464             ; high byte for FP16 1152.0 + i8
+    R4_S_MOV_B32_LIT     61, 0x04010400             ; v_perm u8[0,1] -> f16x2(1152+i0, 1152+i1)
+    R4_S_MOV_B32_LIT     62, 0x04030402             ; v_perm u8[2,3] -> f16x2(1152+i2, 1152+i3)
+    R4_S_MOV_B32_LIT     63, 0xE480E480             ; f16x2(-1152.0, -1152.0)
 
     ; k_base (s24) = is_swa && q_pos_min_wg >= 1024 ? ((q_pos_min_wg - 1023) & ~15) : 0
     R4_S_MOV_B32         24, R_IMM(0)
@@ -700,7 +710,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        25, 25, R_IMM(4)
     R4_S_LSHL_B32        25, 25, R_IMM(4)           ; s25 = far_end (>= 16)
 
-    ; Running tile ptrs: q steps by s30=16384 B/tile; sb steps by s46=1024 B/tile
+    ; Running tile ptrs: q steps by s30=16384 B/tile; sc steps by 256 B/tile
     R4_S_MOV_B32         32, 12
     R4_S_MOV_B32         33, 13
     R4_S_MOV_B32         34, 14
@@ -725,9 +735,9 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   33, 33, R_IMM(0)
     R4_S_ADD_CO_U32      34, 34, 30
     R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
-    R4_S_ADD_CO_U32      56, 56, 46
+    R4_S_ADD_CO_U32_LIT  56, 56, 256
     R4_S_ADD_CO_CI_U32   57, 57, R_IMM(0)
-    R4_S_ADD_CO_U32      58, 58, 46
+    R4_S_ADD_CO_U32_LIT  58, 58, 256
     R4_S_ADD_CO_CI_U32   59, 59, R_IMM(0)
 
 .far_loop:
@@ -745,7 +755,7 @@ times (256 - 64) db 0
     FAR_ISSUE_KV8_COOP   32, 56                     ; prefetch K[t+1] overlapped with softmax + PV
     R4_S_ADD_CO_U32      32, 32, 30
     R4_S_ADD_CO_CI_U32   33, 33, R_IMM(0)
-    R4_S_ADD_CO_U32      56, 56, 46
+    R4_S_ADD_CO_U32_LIT  56, 56, 256
     R4_S_ADD_CO_CI_U32   57, 57, R_IMM(0)
 
 .far_sm:
@@ -768,7 +778,7 @@ times (256 - 64) db 0
     FAR_ISSUE_KV8_COOP   34, 58                     ; prefetch V[t+1] overlapped with next QK
     R4_S_ADD_CO_U32      34, 34, 30
     R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
-    R4_S_ADD_CO_U32      58, 58, 46
+    R4_S_ADD_CO_U32_LIT  58, 58, 256
     R4_S_ADD_CO_CI_U32   59, 59, R_IMM(0)
     R4_S_WAIT_DSCNT      0
 .far_bar2:
@@ -796,8 +806,8 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   35, 15, 33
     R4_S_ADD_CO_U32      32, 12, 32
     R4_S_ADD_CO_CI_U32   33, 13, 33
-    R4_S_LSHL_B32        56, 19, R_IMM(6)
-    R4_S_LSHR_B32        57, 19, R_IMM(26)
+    R4_S_LSHL_B32        56, 19, R_IMM(4)
+    R4_S_LSHR_B32        57, 19, R_IMM(28)
     R4_S_ADD_CO_U32      58, 54, 56
     R4_S_ADD_CO_CI_U32   59, 55, 57
     R4_S_ADD_CO_U32      56, 52, 56
@@ -928,8 +938,8 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   35, 15, 33
     R4_S_ADD_CO_U32      32, 12, 32
     R4_S_ADD_CO_CI_U32   33, 13, 33
-    R4_S_LSHL_B32        56, 19, R_IMM(6)
-    R4_S_LSHR_B32        57, 19, R_IMM(26)
+    R4_S_LSHL_B32        56, 19, R_IMM(4)
+    R4_S_LSHR_B32        57, 19, R_IMM(28)
     R4_S_ADD_CO_U32      58, 54, 56
     R4_S_ADD_CO_CI_U32   59, 55, 57
     R4_S_ADD_CO_U32      56, 52, 56
@@ -956,7 +966,8 @@ times (256 - 64) db 0
     R4_S_BRANCH          .near_loop
 
     ; =========================================================================
-    ; Epilogue: normalize O / l, apply sigmoid(Gate), quantize to Q8_1 (see k_attn_wmma_pf.s)
+    ; Epilogue: normalize O' / l, inverse H_128 / sqrt(128) in-register,
+    ; apply sigmoid(Gate), quantize to Q8_1
     ; =========================================================================
 .epilogue:
     R4_S_BARRIER
@@ -964,11 +975,81 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .exit
 
     R4_V_RCP_F32_E32     116, R_VSRC(6)
+    R4_V_MUL_F32_LIT     116, 0x3DB504F3, 116       ; (1 / l) * (1 / sqrt(128))
     R4_V_MOV_B32_E32     117, R_VSRC(116)
 %assign _r 8
 %rep 32
     R4_V_DUAL_MUL_F32    _r, R_VSRC(116), _r, (_r + 1), R_VSRC(117), (_r + 1)
 %assign _r (_r + 2)
+%endrep
+
+    ; In-register 7-stage H_128 on v[8..71] (dim = db*16 + half*8 + k)
+%macro BF2_EP 2
+    R4_V_ADD_F32_E32     112, R_VSRC(%1), %2
+    R4_V_SUB_F32_E32     %2,  R_VSRC(%1), %2
+    R4_V_MOV_B32_E32     %1,  R_VSRC(112)
+%endmacro
+
+    ; Stages 0..2: k^1, k^2, k^4 within each db (0..7)
+%assign _db 0
+%rep 8
+    %assign _b (8 + _db * 8)
+    BF2_EP (_b + 0), (_b + 1)
+    BF2_EP (_b + 2), (_b + 3)
+    BF2_EP (_b + 4), (_b + 5)
+    BF2_EP (_b + 6), (_b + 7)
+    BF2_EP (_b + 0), (_b + 2)
+    BF2_EP (_b + 1), (_b + 3)
+    BF2_EP (_b + 4), (_b + 6)
+    BF2_EP (_b + 5), (_b + 7)
+    BF2_EP (_b + 0), (_b + 4)
+    BF2_EP (_b + 1), (_b + 5)
+    BF2_EP (_b + 2), (_b + 6)
+    BF2_EP (_b + 3), (_b + 7)
+%assign _db (_db + 1)
+%endrep
+
+    ; Stage 3: half^1 cross-half butterfly via v4 = (lane ^ 16) * 4
+    R4_V_AND_B32_E32     113, R_IMM(16), 0
+    R4_V_LSHLREV_B32_E32 113, R_IMM(27), 113        ; 0 (half=0) or 0x80000000 (half=1)
+%assign _db 0
+%rep 8
+    %assign _b (8 + _db * 8)
+    %assign _k 0
+    %rep 8
+        R4_DS_BPERMUTE_B32 (120 + _k), 4, (_b + _k)
+    %assign _k (_k + 1)
+    %endrep
+    %assign _k 0
+    %rep 8
+        R4_V_XOR_B32_E32 (_b + _k), R_VSRC(113), (_b + _k)
+    %assign _k (_k + 1)
+    %endrep
+    R4_S_WAIT_DSCNT      0
+    %assign _k 0
+    %rep 8
+        R4_V_ADD_F32_E32 (_b + _k), R_VSRC(120 + _k), (_b + _k)
+    %assign _k (_k + 1)
+    %endrep
+%assign _db (_db + 1)
+%endrep
+
+    ; Stages 4..6: db^1, db^2, db^4 across db = 0..7
+%assign _k 0
+%rep 8
+    BF2_EP (8 + 0*8 + _k), (8 + 1*8 + _k)
+    BF2_EP (8 + 2*8 + _k), (8 + 3*8 + _k)
+    BF2_EP (8 + 4*8 + _k), (8 + 5*8 + _k)
+    BF2_EP (8 + 6*8 + _k), (8 + 7*8 + _k)
+    BF2_EP (8 + 0*8 + _k), (8 + 2*8 + _k)
+    BF2_EP (8 + 1*8 + _k), (8 + 3*8 + _k)
+    BF2_EP (8 + 4*8 + _k), (8 + 6*8 + _k)
+    BF2_EP (8 + 5*8 + _k), (8 + 7*8 + _k)
+    BF2_EP (8 + 0*8 + _k), (8 + 4*8 + _k)
+    BF2_EP (8 + 1*8 + _k), (8 + 5*8 + _k)
+    BF2_EP (8 + 2*8 + _k), (8 + 6*8 + _k)
+    BF2_EP (8 + 3*8 + _k), (8 + 7*8 + _k)
+%assign _k (_k + 1)
 %endrep
 
     R4_S_LSHL_B32        28, 21, R_IMM(11)
