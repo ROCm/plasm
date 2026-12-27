@@ -44,8 +44,9 @@ extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_sys, kfd_mgpu_sync, kfd_mgpu_sync_all
 
 %define GTT_KA0_OFF         0x000000            ; kernargs GPU 0 (64 KiB)
 %define GTT_KA1_OFF         0x010000            ; kernargs GPU 1 (64 KiB)
-%define GTT_SLOTS_OFF       0x020000            ; Lamport slots (256 KiB, init -0.0f)
-%define GTT_STATUS_OFF      0x060000            ; Lamport status (256 B, init 0)
+%define GTT_INBOX0_OFF      0x020000            ; GPU 0 Lamport inbox (256 KiB, init -0.0f)
+%define GTT_INBOX1_OFF      0x060000            ; GPU 1 Lamport inbox (256 KiB, init -0.0f)
+%define GTT_STATUS_OFF      0x0A0000            ; Lamport status (256 B, init 0)
 
 ; Input offsets
 %define IN_WR_STREAMS       0x000000
@@ -211,12 +212,12 @@ get_ns:
     add rax, [ts0 + 8]
     ret
 
-; Helper: reset Lamport slots to -0.0f (0x80000000) and status to 0, g_ar_call = 0
+; Helper: reset both Lamport inboxes to -0.0f (0x80000000) and status to 0, g_ar_call = 0
 reset_lamport:
     mov rdi, [g_gtt]
-    add rdi, GTT_SLOTS_OFF
+    add rdi, GTT_INBOX0_OFF
     mov eax, 0x80000000
-    mov ecx, 0x40000 / 4
+    mov ecx, 0x80000 / 4
     rep stosd
     mov rdi, [g_gtt]
     add rdi, GTT_STATUS_OFF
@@ -333,7 +334,7 @@ bench_2gpu_ar:
 
     ; Prepare 100 distinct 128B kernarg slots for pipelined 2-GPU timing (no host sync per iter)
     mov rax, [g_gtt]
-    lea rdi, [rax + 0x70000]
+    lea rdi, [rax + 0xB0000]
     xor ecx, ecx
 .prep_ka:
     push rcx
@@ -346,7 +347,7 @@ bench_2gpu_ar:
     mov eax, [g_ar_call]
     add eax, ecx
     mov [rdi + 0x2C], eax
-    ; Copy rank 1 kernarg into g_gtt + 0x80000 + i*128
+    ; Copy rank 1 kernarg into g_gtt + 0xC0000 + i*128
     push rdi
     add rdi, 0x10000
     mov rsi, r14
@@ -367,8 +368,8 @@ bench_2gpu_ar:
     call get_ns
     mov [ts1], rax
     mov rax, [g_gtt]
-    lea r13, [rax + 0x70000]
-    lea r14, [rax + 0x80000]
+    lea r13, [rax + 0xB0000]
+    lea r14, [rax + 0xC0000]
     mov dword [h_tmp], BENCH_ITERS
 .tlp2:
     xor edi, edi
@@ -566,15 +567,15 @@ _start:
     mov [r13 + 0x00], rax
     lea rax, [rbx + IN_AR_PART0]
     mov [r13 + 0x08], rax
-    mov qword [r13 + 0x10], 0
-    mov qword [r13 + 0x18], 0
-    mov dword [r13 + 0x20], 3840
-    mov dword [r13 + 0x24], 1                   ; n=1
-    mov dword [r13 + 0x28], 0
-    mov dword [r13 + 0x2C], 0
-    mov dword [r13 + 0x30], 0
-    mov dword [r13 + 0x34], 0
-    mov qword [r13 + 0x38], 0
+    mov qword [r13 + 0x10], 0                   ; peer_inbox
+    mov qword [r13 + 0x18], 0                   ; own_inbox
+    mov qword [r13 + 0x20], 0                   ; status
+    mov dword [r13 + 0x28], 1                   ; n = 1
+    mov dword [r13 + 0x2C], 0                   ; call
+    mov dword [r13 + 0x30], 0                   ; timeout
+    mov dword [r13 + 0x34], 0                   ; flags
+    mov dword [r13 + 0x38], 3840                ; H
+    mov dword [r13 + 0x3C], 0
     xor edi, edi
     lea rsi, [k_ar_pair]
     mov rdx, r13
@@ -590,31 +591,33 @@ _start:
     mov [r13 + 0x00], rax
     lea rax, [rbx + IN_AR_PART0]
     mov [r13 + 0x08], rax
-    lea rax, [r13 + GTT_SLOTS_OFF]
+    lea rax, [r13 + GTT_INBOX1_OFF]             ; peer_inbox = GPU1
     mov [r13 + 0x10], rax
-    lea rax, [r13 + GTT_STATUS_OFF]
+    lea rax, [r13 + GTT_INBOX0_OFF]             ; own_inbox = GPU0
     mov [r13 + 0x18], rax
-    mov dword [r13 + 0x20], 3840
-    mov dword [r13 + 0x24], 2
-    mov dword [r13 + 0x28], 0
-    mov dword [r13 + 0x2C], 0
+    lea rax, [r13 + GTT_STATUS_OFF]
+    mov [r13 + 0x20], rax
+    mov dword [r13 + 0x28], 2                   ; n = 2
+    mov dword [r13 + 0x2C], 0                   ; call = 0
     mov dword [r13 + 0x30], 0
     mov dword [r13 + 0x34], 0
+    mov dword [r13 + 0x38], 3840
 
     lea rax, [r12 + VRAM_OUT_OFF + OUT_AR_TP2_G1]
     mov [r14 + 0x00], rax
     lea rax, [r12 + IN_AR_PART0]
     mov [r14 + 0x08], rax
-    lea rax, [r13 + GTT_SLOTS_OFF]
+    lea rax, [r13 + GTT_INBOX0_OFF]             ; peer_inbox = GPU0
     mov [r14 + 0x10], rax
-    lea rax, [r13 + GTT_STATUS_OFF]
+    lea rax, [r13 + GTT_INBOX1_OFF]             ; own_inbox = GPU1
     mov [r14 + 0x18], rax
-    mov dword [r14 + 0x20], 3840
-    mov dword [r14 + 0x24], 2
-    mov dword [r14 + 0x28], 1
+    lea rax, [r13 + GTT_STATUS_OFF]
+    mov [r14 + 0x20], rax
+    mov dword [r14 + 0x28], 2
     mov dword [r14 + 0x2C], 0
     mov dword [r14 + 0x30], 0
     mov dword [r14 + 0x34], 0
+    mov dword [r14 + 0x38], 3840
 
     xor edi, edi
     lea rsi, [k_ar_pair]
@@ -655,14 +658,14 @@ _start:
 
     lea rax, [rbx + VRAM_OUT_OFF + OUT_AR_ACC]
     mov [r13 + 0x00], rax
-    mov dword [r13 + 0x20], 3072
     mov dword [r13 + 0x2C], 0
     mov dword [r13 + 0x34], 2                   ; flags = accumulate
+    mov dword [r13 + 0x38], 3072
     lea rax, [r12 + VRAM_OUT_OFF + OUT_AR_ACC]
     mov [r14 + 0x00], rax
-    mov dword [r14 + 0x20], 3072
     mov dword [r14 + 0x2C], 0
     mov dword [r14 + 0x34], 2
+    mov dword [r14 + 0x38], 3072
 
     xor edi, edi
     lea rsi, [k_ar_pair]
@@ -699,16 +702,16 @@ _start:
     mov [r13 + 0x00], rax
     lea rax, [rbx + IN_AR_PART0]
     mov [r13 + 0x08], rax
-    lea rax, [r13 + GTT_SLOTS_OFF]
+    lea rax, [r13 + GTT_INBOX1_OFF]
     mov [r13 + 0x10], rax
-    lea rax, [r13 + GTT_STATUS_OFF]
+    lea rax, [r13 + GTT_INBOX0_OFF]
     mov [r13 + 0x18], rax
-    mov dword [r13 + 0x20], 3840
-    mov dword [r13 + 0x24], 2
-    mov dword [r13 + 0x28], 0
+    lea rax, [r13 + GTT_STATUS_OFF]
+    mov [r13 + 0x20], rax
+    mov dword [r13 + 0x28], 2
     mov dword [r13 + 0x2C], 0
     mov dword [r13 + 0x30], 0
-    mov dword [r13 + 0x34], 0
+    mov dword [r13 + 0x34], (1 << 16)           ; rows = 1
     lea rax, [rbx + IN_WR_WRITE_LOGIT]
     mov [r13 + 0x38], rax
     lea rax, [rbx + IN_WR_RET_LOGIT]
@@ -720,16 +723,16 @@ _start:
     mov [r14 + 0x00], rax
     lea rax, [r12 + IN_AR_PART0]
     mov [r14 + 0x08], rax
-    lea rax, [r13 + GTT_SLOTS_OFF]
+    lea rax, [r13 + GTT_INBOX0_OFF]
     mov [r14 + 0x10], rax
-    lea rax, [r13 + GTT_STATUS_OFF]
+    lea rax, [r13 + GTT_INBOX1_OFF]
     mov [r14 + 0x18], rax
-    mov dword [r14 + 0x20], 3840
-    mov dword [r14 + 0x24], 2
-    mov dword [r14 + 0x28], 1
+    lea rax, [r13 + GTT_STATUS_OFF]
+    mov [r14 + 0x20], rax
+    mov dword [r14 + 0x28], 2
     mov dword [r14 + 0x2C], 0
     mov dword [r14 + 0x30], 0
-    mov dword [r14 + 0x34], 0
+    mov dword [r14 + 0x34], (1 << 16)
     lea rax, [r12 + IN_WR_WRITE_LOGIT]
     mov [r14 + 0x38], rax
     lea rax, [r12 + IN_WR_RET_LOGIT]
@@ -926,7 +929,7 @@ _start:
     call kfd_mgpu_download
 
 ; ============================================================================
-; TEST 6: k_m5_dsa_score_topk (seq_len=3000 -> top-2048)
+; TEST 6: k_m5_dsa_score_topk (seq_len=3000 -> top-2048, 4-pass parallel)
 ; ============================================================================
     lea rax, [rbx + IN_MQA_QIDX]
     mov [r13 + 0x00], rax
@@ -940,16 +943,31 @@ _start:
     mov [r13 + 0x20], rax
     lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_TOPK]
     mov [r13 + 0x28], rax
-    mov dword [r13 + 0x30], 3000
+    mov dword [r13 + 0x30], 2999
     mov dword [r13 + 0x34], 2048
-    mov qword [r13 + 0x38], 0
+    mov dword [r13 + 0x38], 1
+    mov dword [r13 + 0x3C], 0
+    lea rax, [rbx + VRAM_SCR_OFF + 0x200000]
+    mov [r13 + 0x40], rax
+    mov dword [r13 + 0x48], 12288
+    mov dword [r13 + 0x4C], 0
+    xor edi, edi
+    lea rsi, [k_dsa_score]
+    mov rdx, r13
+    mov ecx, 64 * 256
+    mov r8d, 256
+    mov r9d, 16384
+    call kfd_mgpu_enqueue
+    xor edi, edi
+    call kfd_mgpu_sync
 
+    mov dword [r13 + 0x3C], 5
     xor edi, edi
     lea rsi, [k_dsa_score]
     mov rdx, r13
     mov ecx, 256
     mov r8d, 256
-    mov r9d, 6400
+    mov r9d, 4672
     call kfd_mgpu_enqueue
     xor edi, edi
     call kfd_mgpu_sync
@@ -974,6 +992,8 @@ _start:
     mov [r13 + 0x30], rax
     mov dword [r13 + 0x38], 3000
     mov dword [r13 + 0x3C], 2048
+    mov qword [r13 + 0x40], 0
+    mov qword [r13 + 0x48], 0
 
     xor edi, edi
     lea rsi, [k_dsa_mqa]
@@ -1151,28 +1171,32 @@ _start:
     mov [r13 + 0x00], rax
     lea rax, [rbx + IN_AR_PART0]
     mov [r13 + 0x08], rax
-    lea rax, [r13 + GTT_SLOTS_OFF]
+    lea rax, [r13 + GTT_INBOX1_OFF]
     mov [r13 + 0x10], rax
-    lea rax, [r13 + GTT_STATUS_OFF]
+    lea rax, [r13 + GTT_INBOX0_OFF]
     mov [r13 + 0x18], rax
-    mov dword [r13 + 0x20], 3072
-    mov dword [r13 + 0x24], 2
-    mov dword [r13 + 0x28], 0
+    lea rax, [r13 + GTT_STATUS_OFF]
+    mov [r13 + 0x20], rax
+    mov dword [r13 + 0x28], 2
+    mov dword [r13 + 0x2C], 0
     mov dword [r13 + 0x30], 0
     mov dword [r13 + 0x34], 0
+    mov dword [r13 + 0x38], 3072
     lea rax, [r12 + VRAM_SCR_OFF + SCR_BENCH_OUT]
     mov [r14 + 0x00], rax
     lea rax, [r12 + IN_AR_PART0]
     mov [r14 + 0x08], rax
-    lea rax, [r13 + GTT_SLOTS_OFF]
+    lea rax, [r13 + GTT_INBOX0_OFF]
     mov [r14 + 0x10], rax
-    lea rax, [r13 + GTT_STATUS_OFF]
+    lea rax, [r13 + GTT_INBOX1_OFF]
     mov [r14 + 0x18], rax
-    mov dword [r14 + 0x20], 3072
-    mov dword [r14 + 0x24], 2
-    mov dword [r14 + 0x28], 1
+    lea rax, [r13 + GTT_STATUS_OFF]
+    mov [r14 + 0x20], rax
+    mov dword [r14 + 0x28], 2
+    mov dword [r14 + 0x2C], 0
     mov dword [r14 + 0x30], 0
     mov dword [r14 + 0x34], 0
+    mov dword [r14 + 0x38], 3072
     lea rdi, [k_ar_pair]
     mov rsi, r13
     mov rdx, r14
@@ -1183,8 +1207,8 @@ _start:
 
     ; Slot 3: k_m5_ar_pair TP=2 H=3840 Pair
     call reset_lamport
-    mov dword [r13 + 0x20], 3840
-    mov dword [r14 + 0x20], 3840
+    mov dword [r13 + 0x38], 3840
+    mov dword [r14 + 0x38], 3840
     lea rdi, [k_ar_pair]
     mov rsi, r13
     mov rdx, r14
@@ -1197,6 +1221,7 @@ _start:
     call reset_lamport
     lea rax, [rbx + VRAM_SCR_OFF + SCR_BENCH_S]
     mov [r13 + 0x00], rax
+    mov dword [r13 + 0x34], (1 << 16)
     lea rax, [rbx + IN_WR_WRITE_LOGIT]
     mov [r13 + 0x38], rax
     lea rax, [rbx + IN_WR_RET_LOGIT]
@@ -1205,6 +1230,7 @@ _start:
     mov [r13 + 0x48], rax
     lea rax, [r12 + VRAM_SCR_OFF + SCR_BENCH_S]
     mov [r14 + 0x00], rax
+    mov dword [r14 + 0x34], (1 << 16)
     lea rax, [r12 + IN_WR_WRITE_LOGIT]
     mov [r14 + 0x38], rax
     lea rax, [r12 + IN_WR_RET_LOGIT]
@@ -1320,7 +1346,7 @@ _start:
     mov r9d, 7
     call bench_1gpu
 
-    ; Slot 8: k_m5_dsa_score_topk (seq=3000)
+    ; Slot 8: k_m5_dsa_score_topk (seq=3000, mode 0)
     lea rax, [rbx + IN_MQA_QIDX]
     mov [r13 + 0x00], rax
     lea rax, [rbx + IN_MQA_WIDX]
@@ -1333,13 +1359,19 @@ _start:
     mov [r13 + 0x20], rax
     lea rax, [rbx + VRAM_SCR_OFF + SCR_BENCH_OUT + 0x10000]
     mov [r13 + 0x28], rax
-    mov dword [r13 + 0x30], 3000
+    mov dword [r13 + 0x30], 2999
     mov dword [r13 + 0x34], 2048
+    mov dword [r13 + 0x38], 1
+    mov dword [r13 + 0x3C], 0
+    lea rax, [rbx + VRAM_SCR_OFF + 0x200000]
+    mov [r13 + 0x40], rax
+    mov dword [r13 + 0x48], 12288
+    mov dword [r13 + 0x4C], 0
     lea rdi, [k_dsa_score]
     mov rsi, r13
-    mov edx, 256
+    mov edx, 64 * 256
     mov ecx, 256
-    mov r8d, 6400
+    mov r8d, 16384
     mov r9d, 8
     call bench_1gpu
 
@@ -1360,6 +1392,8 @@ _start:
     mov [r13 + 0x30], rax
     mov dword [r13 + 0x38], 3000
     mov dword [r13 + 0x3C], 2048
+    mov qword [r13 + 0x40], 0
+    mov qword [r13 + 0x48], 0
     lea rdi, [k_dsa_mqa]
     mov rsi, r13
     mov edx, 8 * 256

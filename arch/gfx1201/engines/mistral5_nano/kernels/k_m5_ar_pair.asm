@@ -148,6 +148,16 @@ times (256 - 64) db 0
 .tp1:
     R4_S_WAIT_LOADCNT           0
 .store_out:
+    R4_COLL_S_BITCMP1_B32       29, R_IMM(1)        ; flags & 2 = accumulate into out
+    R4_S_CBRANCH_SCC0           .store_ow
+    R4_GLOBAL_LOAD_B128         16, 1, 4, 0
+    R4_S_WAIT_LOADCNT           0
+%assign _e 0
+%rep 4
+    R4_V_ADD_F32_E32            (4 + _e), R_VSRC(4 + _e), (16 + _e)
+%assign _e (_e + 1)
+%endrep
+.store_ow:
     R4_COLL_GLOBAL_STORE_B128   1, 4, 4, 0
     R4_S_WAIT_STORECNT          0
     R4_S_ENDPGM

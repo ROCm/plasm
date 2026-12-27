@@ -395,7 +395,9 @@ g_ws_promote_thresh: resd 1
 g_ws_mtp_slot:      resd 1
                     resd 1
 g_ws_batch_ids:     resd M5_WS_N_RECORDS
-g_ws_prom_ids:      resd 512
+g_ws_prom_ids:      resd 896
+g_ws_warm_order:    resw (M5_N_MOE_LAYERS * M5_N_EXPERTS)
+g_ws_bias_tmp:      resd M5_N_EXPERTS
 
 ; ============================================================================
 ; Code
@@ -2633,11 +2635,18 @@ enq_dsa_mixer_rank:
     or r11d, (2 << 16)          ; nobar: concurrent with idx_wq_b
     call enq_bf16_gemv
 
-    ; 2-Pass 64-CU Split-S HW-FP8 Lightning Indexer + B128 Radix Top-2048 (ALL B tokens at once)
-    ; Pass 0 (mode=0): 64 WGs score k_idx ONCE for all B tokens + per-WG coarse hist -> ACT_SPLITK_TMP
+    ; Adaptive Lightning Indexer + Top-2048 (ALL B tokens, shared-K):
+    ;   max_seq <= 8192: 2-pass (mode 0 exact FP32 + mode 5 L2-hot single-dispatch top-2048)
+    ;   max_seq >  8192: 5-pass (mode 0 BF16-WMMA 16x16x16 + modes 1..4 64-CU parallel top-2048)
+    xor r10d, r10d              ; pass mode = 0 (then 5 if <=8192, or 1..4 if >8192)
+.dsa_sc_lp:
+    cmp r10d, 6
+    jae .mqa_start
+    push r10
     call ka_alloc
     mov r8, rax
-    mov r9, [rsp + 8]           ; kv_base
+    mov r10, [rsp]
+    mov r9, [rsp + 16]          ; kv_base (r10 pushed on top of need_idx & kv_base)
     lea rax, [rbx + ACT_IDX_Q]
     mov [r8 + 0x00], rax
     lea rax, [rbx + ACT_IDX_W]
@@ -2656,9 +2665,9 @@ enq_dsa_mixer_rank:
     mov [r8 + 0x30], ebp        ; start_pos
     mov dword [r8 + 0x34], M5_DSA_TOPK
     mov [r8 + 0x38], r14d       ; B
-    mov dword [r8 + 0x3C], 0    ; mode = 0 (Pass 0)
+    mov [r8 + 0x3C], r10d       ; mode = 0..5
     lea rax, [rbx + ACT_SPLITK_TMP]
-    mov [r8 + 0x40], rax        ; wg_hist[B, 64, 1024] (1 MiB)
+    mov [r8 + 0x40], rax        ; 2.008 MiB scratch (wg_coarse_hist + wg_fine_hist + meta)
     lea eax, [ebp + r14d]
     shl eax, 2
     add eax, 255
@@ -2666,54 +2675,49 @@ enq_dsa_mixer_rank:
     mov [r8 + 0x48], eax        ; scores_stride_bytes = align256((start_pos + B) * 4)
     mov dword [r8 + 0x4C], 0
 
-    mov edi, r12d
-    lea rsi, [k_dsa_score]
-    mov rdx, r8
-    mov ecx, (64 * 256)
-    mov r8d, 256
-    mov r9d, 16384
-    call kfd_mgpu_enqueue
-
-    ; Pass 1 (mode=1): B WGs reduce wg_hist + 4x-B128 fine hist + emit top-2048 in parallel
-    call ka_alloc
-    mov r8, rax
-    mov r9, [rsp + 8]           ; kv_base
-    lea rax, [rbx + ACT_IDX_Q]
-    mov [r8 + 0x00], rax
-    lea rax, [rbx + ACT_IDX_W]
-    mov [r8 + 0x08], rax
-    mov rax, r9
-    add rax, [g_kv_off_ki_fp8]
-    mov [r8 + 0x10], rax
-    mov rax, r9
-    add rax, [g_kv_off_ki_sc]
-    mov [r8 + 0x18], rax
-    lea rax, [g_idx_scores_vram]
-    mov rax, [rax + r12 * 8]
-    mov [r8 + 0x20], rax
-    lea rax, [rbx + ACT_IDX_TOPK]
-    mov [r8 + 0x28], rax
-    mov [r8 + 0x30], ebp        ; start_pos
-    mov dword [r8 + 0x34], M5_DSA_TOPK
-    mov [r8 + 0x38], r14d       ; B
-    mov dword [r8 + 0x3C], 1    ; mode = 1 (Pass 1)
-    lea rax, [rbx + ACT_SPLITK_TMP]
-    mov [r8 + 0x40], rax        ; wg_hist
-    lea eax, [ebp + r14d]
-    shl eax, 2
-    add eax, 255
-    and eax, ~255
-    mov [r8 + 0x48], eax
-    mov dword [r8 + 0x4C], 0
-
+    cmp r10d, 0
+    je .dsa_sc_m0
+    cmp r10d, 2
+    je .dsa_sc_m2
+    cmp r10d, 4
+    je .dsa_sc_m4
+    ; mode 1, 3, or 5: B * 256, LDS 4672
     mov ecx, r14d
-    shl ecx, 8                  ; B * 256
+    shl ecx, 8
+    mov r9d, 4672
+    jmp .dsa_sc_enq
+.dsa_sc_m0:
+    mov ecx, (64 * 256)
+    mov r9d, 16384
+    jmp .dsa_sc_enq
+.dsa_sc_m2:
+    mov ecx, r14d
+    shl ecx, 14                 ; B * 64 * 256
+    mov r9d, 4224
+    jmp .dsa_sc_enq
+.dsa_sc_m4:
+    mov ecx, r14d
+    shl ecx, 14                 ; B * 64 * 256
+    mov r9d, 128
+.dsa_sc_enq:
     mov edi, r12d
     lea rsi, [k_dsa_score]
     mov rdx, r8
     mov r8d, 256
-    mov r9d, 4160
     call kfd_mgpu_enqueue
+    pop r10
+    cmp r10d, 0
+    jne .dsa_sc_inc
+    lea eax, [ebp + r14d]       ; max_seq_len = start_pos + B
+    cmp eax, 8192
+    ja .dsa_sc_inc
+    mov r10d, 5                 ; short context: jump directly to mode 5 (2 passes total)
+    jmp .dsa_sc_lp
+.dsa_sc_inc:
+    cmp r10d, 4
+    je .mqa_start               ; long context done after mode 4
+    inc r10d
+    jmp .dsa_sc_lp
 
 .mqa_start:
     ; 4. k_m5_dsa_mqa for r = 0..B-1 (Split-KV S=8 for B=1, S=2 for B>1 when seq_len >= 512)
@@ -7006,25 +7010,88 @@ m5_ws_init:
     jmp .wsi_pl_lp
 .wsi_pl_done:
 
-    ; Pre-warm Pool A evenly round-robin across all 29 MoE layers (batches of 64)
+    ; Build per-layer pre-warm expert order sorted by model-intrinsic router_biases
+    ; (descending = highest additive router_bias first -> highest Chunk-0 Pool A hit rate).
+    xor r12d, r12d                ; L = 0..43
+.wsi_ord_l:
+    cmp r12d, M5_N_MAIN_LAYERS
+    jae .wsi_ord_done
+    lea rax, [g_m5_layer_flags]
+    test byte [rax + r12], M5_HAS_MOE
+    jz .wsi_ord_l_nx
+    xor edi, edi
+    mov esi, r12d
+    call get_layer_ptr
+    mov r13, rax                  ; M5LayerGPU*
+    mov r14d, [r13 + M5LayerGPU.moe_idx]
+    cmp r14d, M5_N_MOE_LAYERS
+    jae .wsi_ord_l_nx
+    xor edi, edi
+    lea rsi, [g_ws_bias_tmp]
+    mov rdx, [r13 + M5LayerGPU.router_biases]
+    mov ecx, (M5_N_EXPERTS * 4)
+    call kfd_mgpu_download
+    ; Init order[moe_idx, 0..511] = 0..511
+    mov rax, r14
+    shl rax, 10                   ; moe_idx * 512 * 2
+    lea r15, [g_ws_warm_order]
+    add r15, rax
+    xor ecx, ecx
+.wsi_oi:
+    mov [r15 + rcx * 2], cx
+    inc ecx
+    cmp ecx, M5_N_EXPERTS
+    jb .wsi_oi
+    ; Insertion sort order[0..511] by bias descending (highest router_bias first)
+    lea rbx, [g_ws_bias_tmp]
+    mov ecx, 1
+.wsi_sort_i:
+    cmp ecx, M5_N_EXPERTS
+    jae .wsi_ord_l_nx
+    movzx edx, word [r15 + rcx * 2]
+    movss xmm0, [rbx + rdx * 4]
+    lea r9, [rcx - 1]
+.wsi_sort_j:
+    movzx r8d, word [r15 + r9 * 2]
+    movss xmm1, [rbx + r8 * 4]
+    ucomiss xmm1, xmm0
+    jae .wsi_sort_ins             ; xmm1 >= xmm0 -> done
+    mov [r15 + r9 * 2 + 2], r8w
+    dec r9
+    jns .wsi_sort_j
+.wsi_sort_ins:
+    mov [r15 + r9 * 2 + 2], dx
+    inc ecx
+    jmp .wsi_sort_i
+.wsi_ord_l_nx:
+    inc r12d
+    jmp .wsi_ord_l
+.wsi_ord_done:
+
+    ; Pre-warm Pool A evenly round-robin across the 28 main trunk MoE layers (batches of 64).
+    ; Skip L44 MTP (moe_idx=28) during init so all +348 VRAM slots (+889 MiB) serve prefill
+    ; immediately; decode promotes L44 MTP hot experts automatically within 1-2 steps.
     mov r12d, [g_ws_pool_a_slots] ; target fill count
     xor r13d, r13d                ; filled so far
-    xor r14d, r14d                ; expert e = 0..511
+    xor r14d, r14d                ; rank k = 0..511
     xor r15d, r15d                ; batch_cnt = 0
 .wsi_warm_e:
     cmp r13d, r12d
     jae .wsi_warm_flush_tail
     cmp r14d, M5_N_EXPERTS
     jae .wsi_warm_flush_tail
-    xor ebx, ebx                  ; moe_idx = 0..28
+    xor ebx, ebx                  ; moe_idx = 0..27 (main trunk only)
 .wsi_warm_m:
-    cmp ebx, M5_N_MOE_TOTAL
+    cmp ebx, M5_N_MOE_LAYERS
     jae .wsi_warm_e_next
     cmp r13d, r12d
     jae .wsi_warm_flush_tail
     mov eax, ebx
     shl eax, 9                    ; moe_idx * 512
-    add eax, r14d                 ; rec_id
+    lea rcx, [g_ws_warm_order]
+    lea rdx, [rax + r14]          ; moe_idx * 512 + rank
+    movzx edx, word [rcx + rdx * 2]
+    add eax, edx                  ; rec_id = moe_idx * 512 + order[moe_idx, rank]
     lea rdx, [g_ws_batch_ids]
     mov [rdx + r15 * 4], eax
     inc r15d
@@ -7230,8 +7297,8 @@ m5_ws_step_decode:
     ret
 
 ; m5_ws_step_prefill(edi=M): called while Queue #1 is IDLE after each prefill chunk.
-; Touches Pool A MRU for hot experts (count >= max(2, M>>6)) and promotes up to
-; 16 hottest Pool B hub misses per layer asynchronously on Queue #2.
+; Touches Pool A MRU for hot experts (count >= max(2, M>>7)) and promotes up to
+; 32 hottest Pool B hub misses per layer asynchronously on Queue #2 (cap 896).
 m5_ws_step_prefill:
     push rbx
     push rbp
@@ -7239,14 +7306,14 @@ m5_ws_step_prefill:
     push r13
     push r14
     push r15
-    sub rsp, 136                ; [rsp+0..63]=best_c[16], [rsp+64..127]=best_id[16] (16B aligned)
+    sub rsp, 264                ; [rsp+0..127]=best_c[32], [rsp+128..255]=best_id[32] (16B aligned)
 
     cmp dword [g_ws_inited], 0
     je .wsp_ret
     lfence
 
     mov r12d, edi
-    shr r12d, 6                 ; hot_thresh = max(2, M / 64)
+    shr r12d, 7                 ; hot_thresh = max(2, M / 128)
     cmp r12d, 2
     jae .wsp_th_ok
     mov r12d, 2
@@ -7264,13 +7331,13 @@ m5_ws_step_prefill:
     cmp ebx, M5_N_MOE_TOTAL
     jae .wsp_apply
 
-    ; Clear top-16 hottest Pool B misses for this layer
+    ; Clear top-32 hottest Pool B misses for this layer
     mov rdi, rsp
     xor eax, eax
-    mov ecx, 8
+    mov ecx, 16
     rep stosq
     mov rax, 0xFFFFFFFFFFFFFFFF
-    mov ecx, 8
+    mov ecx, 16
     rep stosq
 
     mov ebp, ebx
@@ -7297,7 +7364,7 @@ m5_ws_step_prefill:
     jmp .wsp_e_next
 
 .wsp_miss:
-    ; Keep top-16 highest-count Pool B misses for this layer
+    ; Keep top-32 highest-count Pool B misses for this layer
     mov r8d, [rsp + 0]
     xor r9d, r9d                ; min_idx = 0
     mov r10d, 1
@@ -7309,27 +7376,27 @@ m5_ws_step_prefill:
     mov r9d, r10d
 .wsp_fmin_nx:
     inc r10d
-    cmp r10d, 16
+    cmp r10d, 32
     jb .wsp_fmin
     cmp edx, r8d
     jbe .wsp_e_next
     mov [rsp + r9 * 4], edx
-    mov [rsp + 64 + r9 * 4], eax
+    mov [rsp + 128 + r9 * 4], eax
 
 .wsp_e_next:
     inc ecx
     jmp .wsp_e
 
 .wsp_moe_collect:
-    ; Append up to 16 hottest misses of this layer to g_ws_prom_ids
+    ; Append up to 32 hottest misses of this layer to g_ws_prom_ids (cap 896)
     xor ecx, ecx
 .wsp_mc_lp:
-    cmp ecx, 16
+    cmp ecx, 32
     jae .wsp_moe_next
-    mov eax, [rsp + 64 + rcx * 4]
+    mov eax, [rsp + 128 + rcx * 4]
     cmp eax, M5_WS_N_RECORDS
     jae .wsp_mc_nx
-    cmp r15d, 512
+    cmp r15d, 896
     jae .wsp_mc_nx
     ; Ensure prefill hub expert meets promote_thresh on this batch
     mov r8, [g_ws + WsEngine.recs]
@@ -7382,7 +7449,7 @@ m5_ws_step_prefill:
     sfence
 
 .wsp_ret:
-    add rsp, 136
+    add rsp, 264
     pop r15
     pop r14
     pop r13

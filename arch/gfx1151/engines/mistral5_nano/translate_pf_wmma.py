@@ -568,7 +568,7 @@ def analyze_wmma_defer(lines):
     return groups, bbs, flush_before_line, flush_at_bb_end, defer_wmma, need_vT8
 
 
-def lower_gfx11_src(src11: str, rep: dict):
+def lower_gfx11_src(src11: str, rep: dict, lut_off: int | None = None):
     lines = src11.splitlines()
 
     # Scan for HAND-REWRITE categories & true max VGPR/SGPR used in src11
@@ -643,20 +643,27 @@ def lower_gfx11_src(src11: str, rep: dict):
     else:
         vA = vB = vT = vS = vSB = None
 
+    use_fp8_lut = has_fp8_dec and lut_off is not None
+
     s_fp8 = {}
     if has_fp8_dec or has_fp8_enc:
-        v_fp8_src = alloc_v(1)
+        v_fp8_src = alloc_v(1) if (has_fp8_enc or not use_fp8_lut) else None
         v_fp8_b0 = alloc_v(1)
         v_fp8_t0 = alloc_v(1)
         v_fp8_t1 = alloc_v(1)
         v_fp8_t2 = alloc_v(1)
-        v_fp8_t3 = alloc_v(1)
+        v_fp8_t3 = alloc_v(1) if has_fp8_enc else None
         s_fp8["vcc"] = alloc_s(1)
         for k in ("7f", "80", "960", "16k", "qnan"):
             s_fp8[k] = alloc_s(1)
         if has_fp8_enc:
             for k in ("abs", "inf", "sub", "rnd", "n960", "7e", "512"):
                 s_fp8[k] = alloc_s(1)
+            if use_fp8_lut:
+                s_fp8["3fc"] = alloc_s(1)
+        elif use_fp8_lut:
+            # Reuse s_fp8["7f"] after prologue LUT build (zero extra SGPRs)
+            s_fp8["3fc"] = s_fp8["7f"]
 
     assert vcur <= 256, f"VGPR overflow: {vcur} > 256"
     assert scur <= 106, f"SGPR overflow: {scur} > 106"
@@ -665,9 +672,11 @@ def lower_gfx11_src(src11: str, rep: dict):
     # Intra-block operand cache for A and B replications
     cache_A = None
     cache_B = None
+    pending_fp8_dsts = set()
 
     for bi, (bb_s, bb_e) in enumerate(bbs):
         cache_A = cache_B = None
+        pending_fp8_dsts.clear()
 
         for idx in range(bb_s, bb_e):
             ln = lines[idx]
@@ -691,6 +700,14 @@ def lower_gfx11_src(src11: str, rep: dict):
                     out.append(f"  s_mov_b32 s{s_fp8['960']}, 960")
                     out.append(f"  s_mov_b32 s{s_fp8['16k']}, 0x46800000")
                     out.append(f"  s_mov_b32 s{s_fp8['qnan']}, 0x7FC00000")
+                if use_fp8_lut:
+                    # Build exact 256-entry OCP FP8 E4M3FN -> F32 LUT in LDS[lut_off..lut_off+1023]
+                    emit_fp8_to_f32_byte(out, 0, v_fp8_b0, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
+                    out.append(f"  v_lshlrev_b32_e32 v{v_fp8_t0}, 2, v0")
+                    out.append(f"  ds_store_b32 v{v_fp8_t0}, v{v_fp8_b0} offset:{lut_off}")
+                    out.append("  s_waitcnt lgkmcnt(0)")
+                    out.append("  s_barrier")
+                    out.append(f"  s_mov_b32 s{s_fp8['3fc']}, 0x3FC")
                 if has_fp8_enc:
                     out.append(f"  s_mov_b32 s{s_fp8['abs']}, 0x7FFFFFFF")
                     out.append(f"  s_mov_b32 s{s_fp8['inf']}, 0x7F800000")
@@ -814,17 +831,49 @@ def lower_gfx11_src(src11: str, rep: dict):
                 s_lo, _ = parse_vrange(ops[1])
                 assert d_hi - d_lo == 1
                 is_hi = ("op_sel:[1" in " ".join(mods)) or ops[1].strip().endswith(".h")
-                out.append(f"  v_mov_b32_e32 v{v_fp8_src}, v{s_lo}")
-                if is_hi:
-                    out.append(f"  v_lshrrev_b32_e32 v{v_fp8_b0}, 16, v{v_fp8_src}")
-                    emit_fp8_to_f32_byte(out, v_fp8_b0, d_lo, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
-                    out.append(f"  v_lshrrev_b32_e32 v{v_fp8_b0}, 24, v{v_fp8_src}")
-                    emit_fp8_to_f32_byte(out, v_fp8_b0, d_lo + 1, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
-                else:
-                    emit_fp8_to_f32_byte(out, v_fp8_src, d_lo, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
-                    out.append(f"  v_lshrrev_b32_e32 v{v_fp8_b0}, 8, v{v_fp8_src}")
-                    emit_fp8_to_f32_byte(out, v_fp8_b0, d_lo + 1, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
                 dset = {d_lo, d_lo + 1}
+                if use_fp8_lut:
+                    if s_lo in pending_fp8_dsts or (dset & pending_fp8_dsts):
+                        out.append("  s_waitcnt lgkmcnt(0)")
+                        pending_fp8_dsts.clear()
+                    s3fc = s_fp8["3fc"]
+                    if is_hi:
+                        out.append(f"  v_lshrrev_b32_e32 v{v_fp8_t0}, 14, v{s_lo}")
+                        out.append(f"  v_and_b32_e32 v{v_fp8_t0}, s{s3fc}, v{v_fp8_t0}")
+                        out.append(f"  v_lshrrev_b32_e32 v{v_fp8_t1}, 22, v{s_lo}")
+                        out.append(f"  v_and_b32_e32 v{v_fp8_t1}, s{s3fc}, v{v_fp8_t1}")
+                    else:
+                        out.append(f"  v_lshlrev_b32_e32 v{v_fp8_t0}, 2, v{s_lo}")
+                        out.append(f"  v_and_b32_e32 v{v_fp8_t0}, s{s3fc}, v{v_fp8_t0}")
+                        out.append(f"  v_lshrrev_b32_e32 v{v_fp8_t1}, 6, v{s_lo}")
+                        out.append(f"  v_and_b32_e32 v{v_fp8_t1}, s{s3fc}, v{v_fp8_t1}")
+                    out.append(f"  ds_load_b32 v{d_lo}, v{v_fp8_t0} offset:{lut_off}")
+                    out.append(f"  ds_load_b32 v{d_lo + 1}, v{v_fp8_t1} offset:{lut_off}")
+                    pending_fp8_dsts.update(dset)
+                    # Batch consecutive v_cvt_pk_f32_fp8 into one s_waitcnt lgkmcnt(0)
+                    can_batch = False
+                    if idx + 1 < bb_e and not flush_before_line.get(idx + 1) and len(pending_fp8_dsts) < 16:
+                        nxt = lines[idx + 1].strip()
+                        if nxt.startswith("; HAND-REWRITE v_cvt_pk_f32_fp8"):
+                            _, nops, _ = plasm_isa.parse_one(nxt[len("; HAND-REWRITE ") :].strip())
+                            nd_lo, _ = parse_vrange(nops[0])
+                            ns_lo, _ = parse_vrange(nops[1])
+                            if ns_lo not in pending_fp8_dsts and not ({nd_lo, nd_lo + 1} & pending_fp8_dsts):
+                                can_batch = True
+                    if not can_batch:
+                        out.append("  s_waitcnt lgkmcnt(0)")
+                        pending_fp8_dsts.clear()
+                else:
+                    out.append(f"  v_mov_b32_e32 v{v_fp8_src}, v{s_lo}")
+                    if is_hi:
+                        out.append(f"  v_lshrrev_b32_e32 v{v_fp8_b0}, 16, v{v_fp8_src}")
+                        emit_fp8_to_f32_byte(out, v_fp8_b0, d_lo, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
+                        out.append(f"  v_lshrrev_b32_e32 v{v_fp8_b0}, 24, v{v_fp8_src}")
+                        emit_fp8_to_f32_byte(out, v_fp8_b0, d_lo + 1, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
+                    else:
+                        emit_fp8_to_f32_byte(out, v_fp8_src, d_lo, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
+                        out.append(f"  v_lshrrev_b32_e32 v{v_fp8_b0}, 8, v{v_fp8_src}")
+                        emit_fp8_to_f32_byte(out, v_fp8_b0, d_lo + 1, v_fp8_t0, v_fp8_t1, v_fp8_t2, s_fp8)
                 if cache_A is not None and any(r in dset for r in range(cache_A[0], cache_A[1] + 1)):
                     cache_A = None
                 if cache_B is not None and any(r in dset for r in range(cache_B[0], cache_B[1] + 1)):
@@ -922,8 +971,15 @@ def translate_one(asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list,
     raw11, rep = plasm_isa.translate(f"mistral5_nano/{k}", insns12, desc)
     (w / "k.gfx11.raw.s").write_text(raw11)
 
-    # 6. Lower WMMA + software FP8 -> pure gfx1151 assembly
-    src11, rep = lower_gfx11_src(raw11, rep)
+    # 6. Lower WMMA + software FP8 -> pure gfx1151 assembly (1 KiB LDS LUT when fits <= 32 KiB)
+    lut_off = None
+    if "; HAND-REWRITE v_cvt_pk_f32_fp8" in raw11:
+        cand_off = (desc["lds"] + 15) & ~15
+        if cand_off + 1024 <= 32768:
+            lut_off = cand_off
+    src11, rep = lower_gfx11_src(raw11, rep, lut_off=lut_off)
+    if lut_off is not None:
+        desc["lds"] = lut_off + 1024
     assert "HAND-REWRITE" not in src11, f"{k}: remaining HAND-REWRITE!"
     (w / "k.gfx11.s").write_text(src11)
     (w / "report.json").write_text(json.dumps(rep, indent=1, sort_keys=True))
@@ -1031,7 +1087,18 @@ def run_self_tests():
     _, _, fbl_d11, _, defer_d11, need_vt8_d11 = analyze_wmma_defer(src_cvt_d11.splitlines())
     assert fbl_d11.get(2) == [(16, 23)], fbl_d11
     assert defer_d11 == {1: True, 3: False} and need_vt8_d11 is True, (defer_d11, need_vt8_d11)
-    print("OK translate_pf_wmma self-tests (6/6 passed)")
+    # 4. 1 KiB LDS FP8 LUT + run-batched LO+HI decode (1 single s_waitcnt lgkmcnt(0))
+    src_lut = (
+        "plasm_kernel:\n"
+        "  ; HAND-REWRITE v_cvt_pk_f32_fp8_e32 v[8:9], v4\n"
+        "  ; HAND-REWRITE v_cvt_pk_f32_fp8_e64 v[10:11], v4 op_sel:[1,0]\n"
+        "  s_endpgm"
+    )
+    out_lut, _ = lower_gfx11_src(src_lut, {"vgprs_desc_out": 16, "sgprs_max_ref": 4}, lut_off=8256)
+    assert "ds_store_b32 " in out_lut and "offset:8256" in out_lut, out_lut
+    assert out_lut.count("ds_load_b32 ") == 4, out_lut
+    assert out_lut.count("s_waitcnt lgkmcnt(0)") == 2, out_lut  # 1 prologue + 1 batched LO+HI
+    print("OK translate_pf_wmma self-tests (7/7 passed)")
 
 
 def main():

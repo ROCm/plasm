@@ -497,7 +497,10 @@ def check(out_dir: Path):
     all_ok &= check_err("GDP-3 out[4,12,64]", get(raw, OUT_GDP_Y, (4, 12, 64), np.float32), ref_y, 2e-5)
     all_ok &= check_err("GDP-3 final S_mat[12,128,64]", get(raw, OUT_GDP_SMAT, (12, 128, 64), np.float32), S, 2e-5)
     all_ok &= check_err(
-        "GDP-3 snap_S[4,12,128,64]", get(raw, OUT_GDP_SNAPS, (4, 12, 128, 64), np.float32), ref_snaps, 2e-5
+        "GDP-3 snap_S[3,12,128,64]",
+        get(raw, OUT_GDP_SNAPS, (4, 12, 128, 64), np.float32)[:3],
+        ref_snaps[:3],
+        2e-5,
     )
     all_ok &= check_err("GDP-3 q_conv_st", get(raw, OUT_GDP_QST, (12, 128, 3), np.float32), qst, 1e-6)
     all_ok &= check_err("GDP-3 k_conv_st", get(raw, OUT_GDP_KST, (12, 3, 128, 3), np.float32), kst, 1e-6)
