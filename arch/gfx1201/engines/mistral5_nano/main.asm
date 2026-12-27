@@ -7026,11 +7026,6 @@ m5_ws_init:
     mov r14d, [r13 + M5LayerGPU.moe_idx]
     cmp r14d, M5_N_MOE_LAYERS
     jae .wsi_ord_l_nx
-    xor edi, edi
-    lea rsi, [g_ws_bias_tmp]
-    mov rdx, [r13 + M5LayerGPU.router_biases]
-    mov ecx, (M5_N_EXPERTS * 4)
-    call kfd_mgpu_download
     ; Init order[moe_idx, 0..511] = 0..511
     mov rax, r14
     shl rax, 10                   ; moe_idx * 512 * 2
@@ -7042,6 +7037,17 @@ m5_ws_init:
     inc ecx
     cmp ecx, M5_N_EXPERTS
     jb .wsi_oi
+    ; Layers without router biases keep expert ID order.
+    mov rdx, [r13 + M5LayerGPU.router_biases]
+    test rdx, rdx
+    jz .wsi_ord_l_nx
+    xor edi, edi
+    lea rsi, [g_ws_bias_tmp]
+    mov ecx, (M5_N_EXPERTS * 4)
+    call kfd_mgpu_download
+    test eax, eax
+    js .wsi_warm_err
+
     ; Insertion sort order[0..511] by bias descending (highest router_bias first)
     lea rbx, [g_ws_bias_tmp]
     mov ecx, 1
