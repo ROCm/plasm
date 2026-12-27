@@ -4591,6 +4591,7 @@ def main():
         args.backend_port,
         backend_timeout=args.backend_timeout,
     )
+    args.port = srv.server_port
     gc_path = os.path.join(args.model_dir, "generation_config.json")
     if os.path.isfile(gc_path):
         with open(gc_path, encoding="utf-8") as f:

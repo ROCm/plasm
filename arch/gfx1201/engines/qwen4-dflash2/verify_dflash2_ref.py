@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """
 Reference DFlash2 forward pass (BF16 vs packed Q4_0 / Q8_0) for RadixArk/Qwen4-35B-A3B-Dflash2.
 Verifies:
@@ -206,7 +209,7 @@ def run_dflash2(w, taps_ctx: np.ndarray, emb_block: np.ndarray, pos0_ctx: int = 
         K_ring[i] = k
         V_ring[i] = v
 
-    # 2. Draft block forward (causal!)
+    # 2. Draft block forward (causal)
     blk_pos = np.arange(pos0_ctx + L_ctx, pos0_ctx + L_ctx + B, dtype=np.int32)
     h = emb_block.copy()
     scale = 1.0 / math.sqrt(128.0)
@@ -229,7 +232,7 @@ def run_dflash2(w, taps_ctx: np.ndarray, emb_block: np.ndarray, pos0_ctx: int = 
         # Causal GQA attention (16 Q heads, 2 KV heads, ratio 8)
         att = np.zeros((B, 16, 128), dtype=np.float32)
         for q_idx in range(B):
-            n_vis = L_ctx + q_idx + 1  # causal within block!
+            n_vis = L_ctx + q_idx + 1  # causal within block
             for head in range(16):
                 kvh = head // 8
                 scores = (K_all[:n_vis, kvh, :] @ q[q_idx, head, :]) * scale

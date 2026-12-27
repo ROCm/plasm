@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -52,11 +55,12 @@ $(BUILD)/kimi_k3_kfd: $(BUILD)/kimi_k3_main.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(BUILD)/kimi_k3_kfd
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/kimi_k3_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/kimi_k3_kfd | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/kimi_k3_main.o
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kimi_k3_kfd
 
 clean:
 	rm -rf $(BUILD)

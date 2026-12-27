@@ -277,7 +277,8 @@ def script(ids):
     if "NULNAME" in content:
         return [TC] + text_ids('{"name": "get_weather\\u0000x", "arguments": {}}') + [TC_END]
     if role == "tool":
-        return text_ids("It is sunny in Paris.")
+        prefix = text_ids("Forecast received.") + [THINK_END] if think_open else []
+        return prefix + text_ids("It is sunny in Paris.")
     if "# Tools" in flat and role == "user" and "NOTOOL" not in content:
         o = []
         if think_open:
@@ -468,10 +469,25 @@ def collect_stream(evs):
     return role, reasoning, content, calls, finish, usage, fin
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def wait_for_port(stream, lines):
+    """Read the port after bind and keep draining the child while the test runs."""
+    port = None
+    ready = threading.Event()
+
+    def pump():
+        nonlocal port
+        for raw in stream:
+            line = raw.decode("utf-8", "replace").rstrip()
+            lines.append(line)
+            if port is None and (m := re.search(r"listening on (?:http://)?[0-9.]+:(\d+)", line)):
+                port = int(m.group(1))
+                ready.set()
+        ready.set()
+
+    threading.Thread(target=pump, daemon=True).start()
+    if not ready.wait(20) or not port:
+        raise RuntimeError("server did not start:\n" + "\n".join(lines))
+    return port
 
 
 class Logs:
@@ -501,24 +517,12 @@ class Server:
             env=env,
         )
         self.lines = []
-        self.port = None
-        ready = threading.Event()
-
-        def pump():
-            for raw in self.p.stderr:
-                line = raw.decode("utf-8", "replace").rstrip()
-                self.lines.append(line)
-                m = re.search(r"listening on [0-9.]+:(\d+)", line)
-                if m:
-                    self.port = int(m.group(1))
-                    ready.set()
-            ready.set()
-
-        threading.Thread(target=pump, daemon=True).start()
-        ready.wait(20)
-        if self.port is None:
-            raise RuntimeError("server did not start:\n" + "\n".join(self.lines))
-        self.wait_healthy()
+        try:
+            self.port = wait_for_port(self.p.stderr, self.lines)
+            self.wait_healthy()
+        except BaseException:
+            self.stop()
+            raise
 
     def wait_healthy(self, timeout=20):
         t0 = time.monotonic()
@@ -628,6 +632,22 @@ def check_call(call, index=0):
     args = call["function"]["arguments"]
     assert ('"days":' + BIG) in args, args  # verbatim, no float64 round trip
     assert json.loads(args) == {"city": "Paris", "days": int(BIG)}, args
+
+
+def check_default_tool_reply(port, messages):
+    """Exercise the SDK's second turn even when the optional client is absent."""
+    body = chat(messages, tools=TOOLS, max_tokens=50)
+    path = "/v1/chat/completions"
+    status, result = http_json(port, "POST", path, body)
+    assert status == 200, result
+    choice = result["choices"][0]
+    expected = {"role": "assistant", "reasoning_content": "Forecast received.", "content": "It is sunny in Paris."}
+    assert choice["finish_reason"] == "stop" and choice["message"] == expected, choice
+    status, events, done = http_sse(port, path, {**body, "stream": True})
+    assert status == 200 and done, events
+    role, reasoning, content, calls, finish, _, _ = collect_stream(events)
+    assert finish == "stop" and not calls, events
+    assert {"role": role, "reasoning_content": reasoning, "content": content} == expected, events
 
 
 SDK_MODULE = "open" + "ai"  # the official Python SDK package (pip name of the same spelling)
@@ -741,9 +761,7 @@ def native_tests(ctx, mode):
             {"role": "assistant", "content": " Sure. ", "reasoning_content": "  ok "},
             {"role": "user", "content": "Again: 1234 café \U0001f642"},
         ]
-        st, r = http_json(
-            port, "POST", "/v1/chat/completions", chat(msgs, max_tokens=64, enable_thinking=False)
-        )
+        st, r = http_json(port, "POST", "/v1/chat/completions", chat(msgs, max_tokens=64, enable_thinking=False))
         assert st == 200, r
         want = ref.tokenize(pr104_render(msgs).encode("utf-8"), parse_special=True)
         got = log.last_prompt()
@@ -760,9 +778,7 @@ def native_tests(ctx, mode):
         alph = ["a", "Z", " ", "\n", "\t", "'s", "1", "!?", "é", "中", "\U0001f642", " the", "  ", "\r\n"]
         for _ in range(6):
             msgs = [{"role": "user", "content": "".join(rnd.choice(alph) for _ in range(rnd.randint(1, 30)))}]
-            st, r = http_json(
-                port, "POST", "/v1/chat/completions", chat(msgs, max_tokens=8, enable_thinking=False)
-            )
+            st, r = http_json(port, "POST", "/v1/chat/completions", chat(msgs, max_tokens=8, enable_thinking=False))
             assert st == 200, r
             assert log.last_prompt()["prompt"] == ref.tokenize(pr104_render(msgs).encode(), parse_special=True)
         # non-text content is json.dumps of what json.loads made of it: floats normalized, integers exact
@@ -778,8 +794,7 @@ def native_tests(ctx, mode):
             "0.1000000000000000055511151231257827",
         ):
             raw = (
-                '{"model":"m","max_tokens":8,"enable_thinking":false,'
-                '"messages":[{"role":"user","content":%s}]}' % lit
+                '{"model":"m","max_tokens":8,"enable_thinking":false,"messages":[{"role":"user","content":%s}]}' % lit
             ).encode()
             st, r = http_json(port, "POST", "/v1/chat/completions", raw=raw)
             assert st == 200, (lit, r)
@@ -871,6 +886,7 @@ def native_tests(ctx, mode):
         ) in flat2, flat2[-400:]
         assert b"<248045>tool\n22C, sunny\n<248046>" in flat2
         assert b"<248045>assistant\n<248068><248069>Checking.<248058>" in flat2
+        check_default_tool_reply(port, msgs2)
 
     def t_tool_round_trip_stream():
         msgs = [{"role": "user", "content": "Weather in Paris, streaming?"}]
@@ -993,9 +1009,7 @@ def native_tests(ctx, mode):
 
     def t_stop_strings():
         u = [{"role": "user", "content": "STOPWORD"}]
-        _st, r = http_json(
-            port, "POST", "/v1/chat/completions", chat(u, stop=["STOP", "zzz"], enable_thinking=False)
-        )
+        _st, r = http_json(port, "POST", "/v1/chat/completions", chat(u, stop=["STOP", "zzz"], enable_thinking=False))
         assert r["choices"][0]["message"]["content"] == "alpha beta " and r["choices"][0]["finish_reason"] == "stop", r
         _st, evs, done = http_sse(
             port, "/v1/chat/completions", chat(u, stop="STOP", stream=True, enable_thinking=False)
@@ -2113,7 +2127,9 @@ class MockBackend:
                         + list(b"<function=get_weather><parameter=city>partial and more text")
                     )
                 elif role == "tool":
-                    out = list(b"It is sunny in Paris.")
+                    if think_open:
+                        out += list(b"Forecast received.") + [THINK_END]
+                    out += list(b"It is sunny in Paris.")
                 elif "# Tools" in flat.decode("utf-8", "replace") and role == "user" and "NOTOOL" not in content:
                     if think_open:
                         out += list(b"\nThe user wants weather.\n") + [THINK_END] + list(b"\n\n")
@@ -2823,13 +2839,11 @@ def proxy_tests(ctx):
             )
             assert (r.returncode == 0) == (err_frag is None), (kw, r.stderr)
 
-    def run_proxy(pure):
-        be = MockBackend()
-        port = free_port()
+    def run_proxy(pure, backend_port):
         env = dict(os.environ, PLASM_TOOL_CALL_LIB=str(LIB))
         if pure:
             env["PLASM_TOOL_CALL_PURE"] = "1"
-        p = subprocess.Popen(
+        return subprocess.Popen(
             [
                 sys.executable,
                 "-I",
@@ -2837,28 +2851,25 @@ def proxy_tests(ctx):
                 "--model-dir",
                 model_dir,
                 "--port",
-                str(port),
+                "0",
                 "--backend-port",
-                str(be.port),
+                str(backend_port),
             ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             env=env,
         )
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < 20:
-            with contextlib.suppress(OSError):
-                if http_json(port, "GET", "/v1/models")[0] == 200:
-                    break
-            if p.poll() is not None:
-                raise RuntimeError(p.stderr.read().decode())
-            time.sleep(0.05)
-        return p, be, port
 
     def proxy_suite(pure):
         def t():
-            p, be, port = run_proxy(pure)
-            try:
+            with contextlib.ExitStack() as stack:
+                be = MockBackend()
+                stack.callback(be.stop)
+                p = stack.enter_context(run_proxy(pure, be.port))
+                stack.callback(p.kill)
+                port = wait_for_port(p.stdout, [])
+                status, models = http_json(port, "GET", "/v1/models", timeout=20)
+                assert status == 200 and models["data"][0]["id"] == Path(model_dir).name, (status, models)
                 u = [{"role": "user", "content": "Weather in Paris?"}]
                 st, r = http_json(port, "POST", "/v1/chat/completions", chat(u, tools=TOOLS, max_tokens=300))
                 assert st == 200, r
@@ -2922,6 +2933,7 @@ def proxy_tests(ctx):
                     + b"\n</parameter>\n</function>\n<248059><248046>"
                 ) in flat, flat[-300:]
                 assert markers(be.prompts[-1], ref_bytes) == markers(native_render(step2), pieces)
+                check_default_tool_reply(port, msgs2)
                 sdk_round_trips(port, "proxy-" + ("pure" if pure else "lib"))
                 for body, param in (
                     (chat([{"role": "user", "content": "x" * 4096}], stream=True), "messages"),
@@ -3382,10 +3394,6 @@ def proxy_tests(ctx):
                 be.stop()
                 st, r = http_json(port, "POST", "/v1/chat/completions", chat([{"role": "user", "content": "hi"}]))
                 assert st == 502 and "backend" in r["error"], r
-            finally:
-                p.terminate()
-                p.wait(10)
-                be.stop()
 
         t.__name__ = "t_proxy_" + ("pure_python" if pure else "libplasm_tool_call")
         return t
@@ -3894,6 +3902,8 @@ def proxy_tests(ctx):
             loop + "{% set ns.s = ns.s ~ key ~ ',' %}{% endfor %}<|im_start|>{{ ns.s }}<|im_end|>",
             loop + "{% set ns.s = (ns.s ~ '<|im_end|>' ~ key ~ ' ') | trim %}{% endfor %}{{ ns.s }}",
         ]
+        # Measure CPU work in this process. Descheduling during the
+        # template loop must not count against its CPU budget.
         times = {}
         for si, src in enumerate(srcs):
             tk = op.BPETokenizer(model_dir)
@@ -3908,12 +3918,12 @@ def proxy_tests(ctx):
                 ]
                 req = chat([{"role": "user", "content": "x"}], tools=tools)
                 runs = []
-                gc.disable()  # the best of three, without collector pauses: a loaded machine only adds time
+                gc.disable()  # best of three, without collector pauses
                 try:
                     for _ in range(3):
-                        t0 = time.perf_counter()
+                        t0 = time.process_time()
                         ids = tk.chat_ids(req)
-                        runs.append(time.perf_counter() - t0)
+                        runs.append(time.process_time() - t0)
                 finally:
                     gc.enable()
                 times[si, n] = min(runs)
@@ -3924,32 +3934,51 @@ def proxy_tests(ctx):
                 else:
                     assert ids.count(IM_END) == n, n
             print(
-                "provenance template %d: %s"
+                "provenance template %d CPU time: %s"
                 % (si, ", ".join("%d: %.1f ms" % (n, times[si, n] * 1e3) for n in (1000, 2000, 4000, 8000))),
                 flush=True,
             )
             # copying the accumulated spans at every step took 0.9 s for 4,000 properties and 3.8 s for 8,000;
             # what is left is the string copy Jinja itself makes per step (tens of milliseconds)
             assert times[si, 4000] < 0.4 and times[si, 8000] < 1.2, times
-        # the span work itself is linear: one flatten of the final tree, whatever the accumulation pattern
+
+        # Count Python line executions in a fresh traversal. Ratios of
+        # short CPU timings vary under load even with the collector off.
+        # Keep the separate rendering budgets above for native work.
+        def traversal(tree, size):
+            lines = 0
+
+            def count(frame, event, _arg):
+                nonlocal lines
+                if frame.f_code is not op._flatten_spans.__code__:
+                    return None
+                if event == "line":
+                    lines += 1
+                return count
+
+            previous = sys.gettrace()
+            try:
+                sys.settrace(count)
+                result = op._flatten_spans(tree, size)
+            finally:
+                sys.settrace(previous)
+            return result, lines
+
+        work = {}
         for n in (2000, 4000, 8000):
             acc = op._Trusted("")
             for i in range(n):
                 acc = (acc + ("k%d" % i) + op._Trusted(",")).strip()
             spans = acc.spans
             assert len(spans) == n and all(acc[a:b] == "," for a, b in spans), n
-            runs = []
-            gc.disable()
-            try:
-                for _ in range(5):
-                    t0 = time.perf_counter()
-                    op._flatten_spans(acc._t, len(acc))
-                    runs.append(time.perf_counter() - t0)
-            finally:
-                gc.enable()
-            times["flatten", n] = min(runs)
-        # 4x the spans: about 4x the time (a copy per step would be 16x)
-        assert times["flatten", 8000] < 10 * max(times["flatten", 2000], 2e-4), times
+            actual, work[n] = traversal(acc._t, len(acc))
+            assert actual == spans, n
+            assert work[n] >= n, work
+            if n > 2000:
+                # Doubling the tree should double the traversal work.
+                # A repeated scan of every prefix would quadruple it.
+                assert work[n] <= 2 * work[n // 2] + 100, work
+        print("provenance flatten line counts", work, flush=True)
 
     # ---------------------------------------------------------------------------------- sixth review
 
@@ -4305,9 +4334,7 @@ def proxy_tests(ctx):
             assert op._token_id_ok(end, op._vocab_size(tk), op._vocab_ids(tk)), label
             tc, tc_end = tok_ids(tk, "<tool_call>"), tok_ids(tk, "</tool_call>")
             call = [tc] + list(b'{"name": "get_weather", "arguments": {"city": "X"}}') + [tc_end]
-            req = chat(
-                [{"role": "user", "content": "w"}], tools=TOOLS, max_tokens=300, enable_thinking=False
-            )
+            req = chat([{"role": "user", "content": "w"}], tools=TOOLS, max_tokens=300, enable_thinking=False)
             for pure in (False, True):
                 for tail, ok in [
                     (b'data: {"choices": [{"text": "%d 65", "finish_reason": "stop"}]}\n\n' % end, False),
@@ -4482,9 +4509,7 @@ def proxy_tests(ctx):
         error with no finish), both parsers; the EOS id alone finishes the call"""
         tc, tc_end = tok_ids(tk, "<tool_call>"), tok_ids(tk, "</tool_call>")
         call = [tc] + list(b'{"name": "get_weather", "arguments": {"city": "X"}}') + [tc_end]
-        req = chat(
-            [{"role": "user", "content": "w"}], tools=TOOLS, max_tokens=300, enable_thinking=False
-        )
+        req = chat([{"role": "user", "content": "w"}], tools=TOOLS, max_tokens=300, enable_thinking=False)
         for pure in (False, True):
             for tail, ok in [
                 (b'data: {"choices": [{"text": "%d 65", "finish_reason": "stop"}]}\n\n' % end, False),
@@ -4938,8 +4963,7 @@ def proxy_tests(ctx):
             post_eos_rejected(label, tk, end)
 
     def t_proxy_single_word_linear():
-        """perf: normalized single_word markers are judged in linear time: a 4,000-message request whose template
-        emits one marker per message takes tens of milliseconds (not seconds), each path"""
+        """Bound CPU time and its growth when the template emits one single_word marker per message."""
         rules = {"<tool_response>": {"single_word": True}}
         tpl = (
             "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<tool_response>x <tool_response>\n"
@@ -4955,14 +4979,17 @@ def proxy_tests(ctx):
                 gc.collect()
                 gc.freeze()  # (the earlier tests' objects: no collection walks them during the timing)
                 try:
-                    t0 = time.perf_counter()
-                    ids = tk.chat_ids(chat(msgs))
-                    times[n] = time.perf_counter() - t0
+                    runs = []
+                    for _ in range(3):
+                        t0 = time.process_time()
+                        ids = tk.chat_ids(chat(msgs))
+                        runs.append(time.process_time() - t0)
+                        assert ids.count(tr) == n, (label, n, ids.count(tr))
+                    times[n] = min(runs)
                 finally:
                     gc.unfreeze()
-                assert ids.count(tr) == n, (label, n, ids.count(tr))
             print(
-                "  single_word markers %s: 1000 msgs %.1f ms, 4000 msgs %.1f ms"
+                "  single_word markers %s CPU time: 1000 msgs %.1f ms, 4000 msgs %.1f ms"
                 % (label, 1e3 * times[1000], 1e3 * times[4000])
             )
             assert times[4000] < 1.0, (label, times)
@@ -5684,10 +5711,14 @@ def proxy_tests(ctx):
         ]
         return reqs
 
-    def qwen_ref(tk, req):
+    def qwen_ref(tokenizer, req):
         kw = dict(req.get("chat_template_kwargs") or {})
+        # The Qwen3 fixture reads the boolean. Qwen4 reads the corresponding
+        # effort. Supply both independently of the proxy's option parser.
+        if kw.get("enable_thinking") is False:
+            kw.setdefault("reasoning_effort", "off")
         return input_ids(
-            tk.hf.apply_chat_template(
+            tokenizer.apply_chat_template(
                 req["messages"], tools=req.get("tools"), tokenize=True, add_generation_prompt=True, **kw
             )
         )
@@ -5708,8 +5739,11 @@ def proxy_tests(ctx):
                 got = {label: tk.chat_ids(req) for label, tk in tks}
                 bpe = got["bpe"]
                 assert bpe[:1] != [tks[0][1].bos_id], bpe[:3]  # (apply_chat_template adds no BOS)
+                if src == QWEN4_FIXTURE_TEMPLATE.strip("\n"):
+                    off = req.get("chat_template_kwargs", {}).get("enable_thinking") is False
+                    assert bpe[-1] == tok_ids(tks[0][1], "</think>" if off else "<think>"), bpe[-2:]
                 if "real" in got:
-                    ref = qwen_ref(dict(tks)["real"], req)
+                    ref = qwen_ref(dict(tks)["real"].hf, req)
                     assert bpe == got["real"] == ref, (req["messages"], bpe, got["real"], ref)
                     n += 1
         assert n in (0, 32), n
@@ -6210,11 +6244,7 @@ def proxy_tests(ctx):
                 for req in qwen_requests():
                     got = {label: tk.chat_ids(req) for label, tk in tks}
                     if len(tks) == 2:
-                        kw = dict(req.get("chat_template_kwargs") or {})
-                        want = ref.apply_chat_template(
-                            req["messages"], tools=req.get("tools"), tokenize=True, add_generation_prompt=True, **kw
-                        )
-                        want = input_ids(want)
+                        want = qwen_ref(ref, req)
                         assert got["bpe"] == got["real"] == want, (req["messages"], got, want)
                         n += 1
                 for pl in ("<think>", "<|im_end|>", "x</think>y", "<|image_pad|>"):
@@ -7128,14 +7158,14 @@ def proxy_tests(ctx):
         if have_hf():
             tk = op.CheckpointTokenizer(qwen35_dir("q35_only"))
             for req in thai_requests():
-                assert tk.chat_ids(req) == qwen_ref(tk, req), (req["messages"], tk.chat_ids(req))
+                assert tk.chat_ids(req) == qwen_ref(tk.hf, req), (req["messages"], tk.chat_ids(req))
             assert qwen35_merged(tk, thai_requests()) == (3 if tf4() else 0)  # (the two versions differ here)
         for qwen35, d in ((True, qwen35_dir("q35_cfg", "qwen3_5")), (False, qwen35_dir("q3_only", split=QWEN_SPLIT))):
             tks = both_paths(d)
             for req in thai_requests():
                 got = {label: tk.chat_ids(req) for label, tk in tks}
                 if "real" in got:
-                    assert got["bpe"] == got["real"] == qwen_ref(dict(tks)["real"], req), (d, req["messages"], got)
+                    assert got["bpe"] == got["real"] == qwen_ref(dict(tks)["real"].hf, req), (d, req["messages"], got)
             # (the requests tell the two regexes apart: Qwen3.5's alone keeps x + U+0301 in one word)
             n = qwen35_merged(tks[0][1], thai_requests())
             assert n == 3 if qwen35 else n == 0, (d, n)
@@ -7177,7 +7207,7 @@ def proxy_tests(ctx):
             assert bpe.bos_id == real.bos_id and bpe._special_map == real._special_tokens(), bpe._special_map
             for req in reqs:
                 want = bpe.chat_ids(req)
-                assert real.chat_ids(req) == qwen_ref(real, req) == want, req["messages"]
+                assert real.chat_ids(req) == qwen_ref(real.hf, req) == want, req["messages"]
         else:
             for req in reqs:
                 assert bpe.chat_ids(req), req["messages"]
@@ -7329,7 +7359,7 @@ def proxy_tests(ctx):
                 for req in thai_requests():
                     got = {label: tk.chat_ids(req) for label, tk in tks}
                     if "real" in got:
-                        assert got["real"] == qwen_ref(dict(tks)["real"], req), (amap, q2, req["messages"], got)
+                        assert got["real"] == qwen_ref(dict(tks)["real"].hf, req), (amap, q2, req["messages"], got)
                         assert not q2 or got["bpe"] == got["real"], (amap, req["messages"], got)
                 if have_hf():
                     n = qwen35_merged(dict(tks)["real"], thai_requests())

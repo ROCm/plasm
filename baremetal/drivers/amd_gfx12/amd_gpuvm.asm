@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_gpuvm.asm - AMD GFX12 (RDNA4) 4-Level GPUVM & GART
 ;
 ; Pure-NASM 4-level page-table builder (PDB2 -> PDB1 -> PDB0 -> PTB) matching
 ; Linux drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h and gmc_v12_0.c encodings:
-;   - 2 MiB VRAM/sysmem huge pages in PDB0 (AMDGPU_PDE_PTE_GFX12 + FRAG(9))
+;   - 2 MiB VRAM/sysmem pages in PDB0 (AMDGPU_PDE_PTE_GFX12 + FRAG(9))
 ;   - 4 KiB VRAM/sysmem pages in PTB
 ;   - 1-level flat GART table helper (VMID0, 512 MiB = 128K x 4 KiB pages)
 ;
@@ -132,7 +135,7 @@ amd_api amd_gpuvm_map
     or rax,r10
     cmp ecx,21
     jne .pte_ready
-    ; 2 MiB huge page leaf in PDB0: additionally set FRAG(9)
+    ; 2 MiB page leaf in PDB0: additionally set FRAG(9)
     or rax,(9 << AMD_PTE_FRAG_SHIFT)
 .pte_ready:
     mov r8,rax                  ; r8 = encoded leaf PTE
@@ -213,7 +216,9 @@ amd_api amd_gpuvm_map
     jmp .descend
 
 .existing:
+    sub rsp,8
     call amd_gpuvm_table
+    lea rsp,[rsp+8]
     jc .bad
 
 .descend:
@@ -274,15 +279,19 @@ amd_api amd_gpuvm_walk
     jz .bad
     cmp ecx,21
     je .chk_pdb0
+    sub rsp,8
     call amd_gpuvm_table
+    lea rsp,[rsp+8]
     jc .bad
     sub ecx,9
     jmp .walk_dir
 
 .chk_pdb0:
-    bt rax,63                   ; 2 MiB huge page leaf?
+    bt rax,63                   ; 2 MiB page leaf?
     jc .leaf_2m
+    sub rsp,8
     call amd_gpuvm_table
+    lea rsp,[rsp+8]
     jc .bad
     mov rax,rsi
     shr rax,12

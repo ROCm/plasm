@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/dflash2_main.asm - End-to-End Pure-NASM Zero-Libc /dev/kfd
 ; Qwen4-35B-A3B + DFlash2 (B=8 Block Drafting) Engine on RDNA4 (gfx1201)
@@ -10,8 +13,10 @@ default rel
 %include "kfd_consts.inc"
 %include "qwen4_consts.inc"
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_sync
 extern kfd_fini
@@ -290,16 +295,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
-    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too!)
+    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too)
     syscall
+    ud2
 
 print_u64:
     lea rsi,[dec_buf+31]
@@ -380,6 +388,8 @@ prof_mark_start:
     push r10
     push r11
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     lea rdi,[ts_p0]
     call get_time
     pop r11
@@ -406,6 +416,8 @@ prof_acc:
     push r11
     push rdi
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     lea rdi,[ts_p1]
     call get_time
     lea rdi,[ts_p0]
@@ -1001,7 +1013,7 @@ hc_b8_body:
     call run_gemv_q8_b8
     PROF_ACC 2
 
-    ; Fused scale_silu + HC up + HC pre_mix + parallel 8-wave Q8_1 (1 dispatch instead of 3!)
+    ; Fused scale_silu + HC up + HC pre_mix + parallel 8-wave Q8_1 (1 dispatch instead of 3)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_CUR]
     mov [r9+0x00],rdx
@@ -1109,7 +1121,7 @@ hc_b4_body:
 ; qwen4_forward_token(edi = tok_id, esi = pos, edx = do_lm_head) -> eax = next_tok_id
 ;   do_lm_head = 0 skips the output HC mix, LM head and argmax (eax is then undefined).
 ; Captures DFlash2 taps at layers 20, 24, 28, 32, 36 into
-;   g_df_state + DF_ST_TAPS_CTX + (pos & 7) * 40960 + col * 8192!
+;   g_df_state + DF_ST_TAPS_CTX + (pos & 7) * 40960 + col * 8192
 ; ============================================================================
 qwen4_forward_token:
     push rbx
@@ -1120,6 +1132,7 @@ qwen4_forward_token:
 
     mov r12d,edi
     mov r13d,esi
+    sub rsp,8
     push rdx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
@@ -1377,7 +1390,7 @@ qwen4_forward_token:
     mov dword [r9+0x4C],Q4_ROPE_LOG2_THETA
     ENQ KSLOT_QK_NORM_ROPE, (18*256), 256, 1024, 1
 
-    ; Unfused out_q8=0 + run_quant_q8_1 for 100% clean output!
+    ; Unfused out_q8=0 + run_quant_q8_1 for 100% clean output
     mov eax,[r15+Q4Layer.state_idx]
     shl rax,22
     lea r8,[rbx+ST_KV_K]
@@ -1630,6 +1643,7 @@ qwen4_forward_token:
     mov eax,[rax]
 
     pop rdx
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -1642,12 +1656,12 @@ qwen4_forward_token:
 
 ; ============================================================================
 ; qwen4_verify_b8(rdi = &toks[8], esi = base_pos)
-; True single-read B=8 verify pass (1x kfd_sync per 8-token verify!):
-;   - Reads EVERY weight matrix ONCE from GDDR6 for all 8 tokens!
-;   - Writes 8 checkpoints (GDN + Conv + PLE) into 9-slot ring for 0.000ms O(1) rollback!
+; True single-read B=8 verify pass (1x kfd_sync per 8-token verify):
+;   - Reads EVERY weight matrix ONCE from GDDR6 for all 8 tokens
+;   - Writes 8 checkpoints (GDN + Conv + PLE) into 9-slot ring for O(1) rollback
 ;   - Captures DFlash2 taps at layers 20, 24, 28, 32, 36 into
-;     g_df_state + DF_ST_TAPS_CTX + t * 40960 + col * 8192 (t = 0..7)!
-;   - Writes argmax[0..7] into g_argmax!
+;     g_df_state + DF_ST_TAPS_CTX + t * 40960 + col * 8192 (t = 0..7)
+;   - Writes argmax[0..7] into g_argmax
 ; ============================================================================
 qwen4_verify_b8:
     push rbx
@@ -1720,7 +1734,7 @@ qwen4_verify_b8:
     cmp r14d,1
     jne .b8_skip_ple
 
-    ; Layer 1 PLE: stage 64 KiB host-written PLE emb -> VRAM ACT_PLE_EMB ONCE so 10K WGs hit L2!
+    ; Layer 1 PLE: stage 64 KiB host-written PLE emb -> VRAM ACT_PLE_EMB ONCE so 10K WGs hit L2
     ALLOC_KA r9
     lea rdx,[rbx+ACT_PLE_EMB]
     mov [r9+0x00],rdx
@@ -1730,7 +1744,7 @@ qwen4_verify_b8:
     mov dword [r9+0x10],(8 * Q4_N_EMBD)
     ENQ KSLOT_COPY_F32, ((8 * Q4_N_EMBD) / 4), 256, 0, 1
 
-    ; Layer 1 PLE: single-read B=8 BF16 GEMVs for ple_key & ple_val from VRAM!
+    ; Layer 1 PLE: single-read B=8 BF16 GEMVs for ple_key & ple_val from VRAM
     lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
     lea rdx,[rbx+ACT_PLE_EMB]
@@ -1851,6 +1865,7 @@ qwen4_verify_b8:
     shr eax,2                   ; col = 0..4
     shl rax,13                  ; col * 8192
     add rax,[g_df_taps]         ; base dst for t=0
+    sub rsp,8
     push rax
 %assign _t 0
 %rep 8
@@ -1869,12 +1884,13 @@ qwen4_verify_b8:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    add rsp,8
 .b8_no_tap:
 
     cmp dword [r15+Q4Layer.is_full_attn],0
     jne .b8_full_attn
 
-    ; === Gated DeltaNet (B = 8, single-read!) ===
+    ; === Gated DeltaNet (B = 8, single-read) ===
     lea rdi,[rbx+ACT_QKVZ]
     mov rsi,[r15+Q4Layer.attn_q]
     lea rdx,[rbx+ACT_CUR_Q8]
@@ -1945,10 +1961,12 @@ qwen4_verify_b8:
     mov [r9 + 0x40 + _t*8],rdx
 %assign _t (_t + 1)
 %endrep
+    sub rsp,8
     push r9
     ENQ KSLOT_DELTA128_B8_FAST, (256*32), 32, 0, 1
     PROF_ACC 5
     pop r9
+    add rsp,8
     ENQ KSLOT_GDN_NORM_GATE_Q8, (256*32), 32, 0, 1
 
     lea rdi,[rbx+ACT_BLOCK_OUT]
@@ -2083,7 +2101,7 @@ qwen4_verify_b8:
     mov ecx,260
     call run_hc_mix_b8_after_norm
 
-    ; Fused Shared-Expert Gate + Up + SwiGLU (1 dispatch instead of 2 + SwiGLU!)
+    ; Fused Shared-Expert Gate + Up + SwiGLU (1 dispatch instead of 2 + SwiGLU)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
     mov [r9+0x00],rdx
@@ -2117,7 +2135,7 @@ qwen4_verify_b8:
     mov r10d,8192
     call run_gemv_f32_b8
 
-    ; Fused 1-WG MoE Router + 32-Wide Vectorized Dedup (eliminates 40 dispatches + 40 barriers!)
+    ; Fused 1-WG MoE Router + 32-Wide Vectorized Dedup (eliminates 40 dispatches + 40 barriers)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -2150,7 +2168,7 @@ qwen4_verify_b8:
     call run_gemv_q4_0_b8
     PROF_ACC 8
 
-    ; Overlap k_moe_gu (barrier=0!) with ffn_down_shexp — k_moe_gu doesn't read ACT_SHEXP_OUT!
+    ; Overlap k_moe_gu (barrier=0) with ffn_down_shexp — k_moe_gu doesn't read ACT_SHEXP_OUT
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -2259,7 +2277,7 @@ qwen4_verify_b8:
     mov ecx,256
     call run_hc_mix_b8_after_norm
 
-    ; Single-read R=128 LM head (reads 286 MB output.weight ONCE for all 8 tokens!)
+    ; Single-read R=128 LM head (reads 286 MB output.weight ONCE for all 8 tokens)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -2332,7 +2350,7 @@ enq_df_gemv_b8:
 
 ; df_absorb_n(edi = pos0, esi = n_toks in 1..8)
 ; Quantizes DF_ST_TAPS_CTX[0..n_toks-1] -> DF_ST_TAPS_Q8, runs fc + hidden_norm
-; + 5x(K, V + k_norm + NeoX RoPE) -> DF_ST_K_RING / DF_ST_V_RING, and syncs!
+; + 5x(K, V + k_norm + NeoX RoPE) -> DF_ST_K_RING / DF_ST_V_RING, and syncs
 df_absorb_n:
     push rbx
     push r12
@@ -2397,6 +2415,7 @@ df_absorb_n:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -2419,6 +2438,7 @@ df_absorb_n:
     call enq_df_gemv_b8
 
     pop rax
+    add rsp,8
     ALLOC_KA r9
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -2470,7 +2490,7 @@ df_absorb_n:
     jmp fatal
 
 ; df_draft_b8(edi = anchor_tok, esi = ring_end)
-; Writes df_blk_toks[0..7] = [anchor_tok, d0, d1, d2, d3, d4, d5, d6]!
+; Writes df_blk_toks[0..7] = [anchor_tok, d0, d1, d2, d3, d4, d5, d6]
 df_draft_b8:
     push rbx
     push r12
@@ -2514,7 +2534,7 @@ df_draft_b8:
     jns .rb_ok
     xor eax,eax
 .rb_ok:
-    push rax                    ; [rsp] = ring_begin (stays at [rsp] across layer loop!)
+    push rax                    ; [rsp] = ring_begin (stays at [rsp] across layer loop)
 
     ; 2. 5 DFlash2 layers
     xor r15d,r15d
@@ -2523,7 +2543,7 @@ df_draft_b8:
     add rax,r14
     push rax                    ; [rsp] = LayerTable[i], [rsp+8] = ring_begin
 
-    ; 2.1 rmsnorm(h, input_norm) + Q8_1 -> DF_ST_X_Q8 (layer 0 uses barrier=2 for CPU->GPU H!)
+    ; 2.1 rmsnorm(h, input_norm) + Q8_1 -> DF_ST_X_Q8 (layer 0 uses barrier=2 for CPU->GPU H)
     ALLOC_KA r9
     lea rdx,[rbx+DF_ST_X]
     mov [r9+0x00],rdx
@@ -2776,7 +2796,7 @@ df_draft_b8:
     call enq_df_gemv_b8
 
     ; 2.15 h = h2 + dyn_conv(down, dyn_m, mlp_conv_base, side=1)
-    pop rax
+    mov rax,[rsp]
     ALLOC_KA r9
     lea rdx,[rbx+DF_ST_H]
     mov [r9+0x00],rdx
@@ -2793,6 +2813,7 @@ df_draft_b8:
     mov dword [r9+0x30],1
     mov dword [r9+0x34],8
     ENQ DF_KSLOT_DYN_CONV, (8*2048), 256, 0, 1
+    pop rax
 
     inc r15d
     cmp r15d,5
@@ -2815,7 +2836,7 @@ df_draft_b8:
     mov dword [r9+0x24],DF_RMS_EPS
     ENQ DF_KSLOT_RMSNORM, (8*256), 256, 32, 1
 
-    ; 4. sel_hproj ([8, 256]) AND target lm_head (Q4_0 [8, 248320]) IN PARALLEL!
+    ; 4. sel_hproj ([8, 256]) AND target lm_head (Q4_0 [8, 248320]) IN PARALLEL
     lea rdi,[rbx+DF_ST_HP]
     mov rsi,[r14+0x58]
     add rsi,r14
@@ -2825,7 +2846,7 @@ df_draft_b8:
     mov r9d,1
     call enq_df_gemv_b8
 
-    ; Target lm_head via k_df_gemv_q4_0_b8 (reads 286 MB Q4_0 output.weight ONCE for all 8 rows!)
+    ; Target lm_head via k_df_gemv_q4_0_b8 (reads 286 MB Q4_0 output.weight ONCE for all 8 rows)
     ALLOC_KA r9
     lea rdx,[rbx+DF_ST_LOGITS]
     mov [r9+0x00],rdx
@@ -2845,7 +2866,7 @@ df_draft_b8:
     mov [r9+0x00],rdx
     lea rdx,[rbx+DF_ST_TOPK_PIDX]
     mov [r9+0x08],rdx
-    lea rdx,[rbx+DF_ST_LOGITS + (Q4_N_VOCAB * 4)]  ; start at row 1!
+    lea rdx,[rbx+DF_ST_LOGITS + (Q4_N_VOCAB * 4)]  ; start at row 1
     mov [r9+0x10],rdx
     mov dword [r9+0x18],Q4_N_VOCAB
     mov dword [r9+0x1C],0
@@ -2867,7 +2888,7 @@ df_draft_b8:
     test rax,rax
     js .dr_err
 
-    ; 6. CPU CandidateSelector Greedy Bigram Walk (SSE2, < 20 us!)
+    ; 6. CPU CandidateSelector Greedy Bigram Walk (SSE2)
     ; pred_id = r12d (anchor_tok)
     mov r8,[g_df_codebooks]     ; pred_cb base
     mov r9,r8
@@ -3025,7 +3046,7 @@ _start:
     lea rdi,[m_bad_draft]
     call kfd_print_str
     mov edi,1
-    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too!)
+    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too)
     syscall
 .arg_chk_mdir:
     mov rdi,r15
@@ -3081,7 +3102,7 @@ _start:
     lea rdi,[m_cpu_nolink]
     call kfd_print_str
     mov edi,1
-    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too!)
+    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too)
     syscall
 %else
     lea rdi,[m_draft_cpu]
@@ -3101,7 +3122,7 @@ _start:
     ; With the runtime's HDP flush page the arena lives in CPU-visible VRAM (coherent GTT otherwise):
     ; kernels load a kernarg per dispatch and the host vectors per token, and a GTT page is host memory
     ; behind the bus. The host only writes it: the runtime flushes the writes (sfence + HDP) before each
-    ; doorbell and the first acquire of a batch invalidates the GPU caches.
+    ; doorbell, and the first dispatch of a batch carries a cache-invalidating acquire.
     mov rdi,KSLOT_ARENA_SIZE
     mov rsi,KFD_ALLOC_GTT_COHERENT
     cmp qword [kfd_hdp_ptr],0
@@ -3256,7 +3277,7 @@ _start:
     jz .e_alloc
     mov [g_df_state],rax
 
-    ; 4b. Allocate 512 KiB VRAM_PUBLIC tap buffer (keeps verify at 17.5ms; df_cpu_bridge uses AVX-512 vmovntdqa!)
+    ; 4b. Allocate 512 KiB VRAM_PUBLIC tap buffer (df_cpu_bridge reads it with AVX-512 vmovntdqa)
     mov rdi,0x80000
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
@@ -3358,12 +3379,14 @@ _start:
     lea rsi,[path_s2]
     call qwen4_load_models
 
-    ; Cache target embedding of <|MASK|> token (248077) once!
+    ; Cache target embedding of <|MASK|> token (248077) once
     mov edi,DF_MASK_TOK_ID
     lea rsi,[g_mask_emb]
     call qwen4_embed_token
 
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     call tok_init
 
     lea rdi,[m_prompt_hdr]
@@ -3381,7 +3404,7 @@ _start:
     lea rdi,[m_prefill]
     call kfd_print_str
 
-    ; 8. Prefill prompt tokens & absorb taps into DFlash2 KV ring in chunks of 8!
+    ; 8. Prefill prompt tokens & absorb taps into DFlash2 KV ring in chunks of 8
     xor r14d,r14d               ; pos
 .pf_lp:
     mov edi,[tok_hist+r14*4]
@@ -3443,7 +3466,7 @@ _start:
     lea rdi,[ts_start]
     call get_time
 
-    ; === DFlash2 (B=8) Speculative Decode Loop (Single-Read B=8 Verify, 100% Exact Greedy!) ===
+    ; === DFlash2 (B=8) Speculative Decode Loop (Single-Read B=8 Verify, 100% Exact Greedy) ===
     xor r12d,r12d               ; decoded token count
 .dec_lp:
     cmp r15d,Q4_EOS_ID
@@ -3494,7 +3517,7 @@ _start:
 
     inc qword [g_df_steps]
 
-    ; --- Phase B: Single-Read B=8 Verify Pass (1x kfd_sync per 8-token verify!) ---
+    ; --- Phase B: Single-Read B=8 Verify Pass (1x kfd_sync per 8-token verify) ---
     lea rdi,[ts_t0]
     call get_time
 
@@ -3524,7 +3547,7 @@ _start:
     inc ebx
     jmp .m_chk
 .m_done:
-    ; 0.000 ms O(1) checkpoint commit for slot m in 0..7!
+    ; O(1) checkpoint commit for slot m in 0..7
     mov eax,[g_b8_slots+rbx*4]
     mov [g_cur_slot],eax
     mov rax,[g_b8_bases+rbx*8]
@@ -3536,6 +3559,7 @@ _start:
 
     mov r15d,[r8+rbx*4]         ; bonus next anchor token pred[m]
 
+    sub rsp,8
     push rbx
     lea rdi,[ts_t1]
     call get_time
@@ -3544,6 +3568,7 @@ _start:
     call elapsed_us_pair
     add [g_verify_us],rax
     pop rbx
+    add rsp,8
 
     ; Emit accepted draft tokens df_blk_toks[1 .. ebx]
     xor ecx,ecx
@@ -3578,6 +3603,7 @@ _start:
     mov [g_pending_pos0],r14d
     jmp .abs_step_done
 .abs_gpu_step:
+    sub rsp,8
     push rbx
     lea rdi,[ts_t0]
     call get_time
@@ -3593,6 +3619,7 @@ _start:
     call elapsed_us_pair
     add [g_absorb_us],rax
     pop rbx
+    add rsp,8
 .abs_step_done:
 
     lea r14d,[r14d+ebx+1]
@@ -3720,7 +3747,7 @@ _start:
 
     call kfd_fini
     xor edi,edi
-    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too!)
+    mov eax,231                 ; SYS_exit_group (cleanly terminates CPU drafter worker threads too)
     syscall
 
 .e_init:

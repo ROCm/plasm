@@ -196,6 +196,7 @@ ht_verify:
     push r12
     push r13
     push r14
+    sub rsp,8
     mov r12d,edi
     mov r13,[ht_out_cpu]
     xor ebx,ebx
@@ -250,6 +251,7 @@ ht_verify:
     HT_SAY ht_s_nl
     mov eax,1
 .out:
+    add rsp,8
     pop r14
     pop r13
     pop r12
@@ -257,12 +259,14 @@ ht_verify:
     ret
 
 ; ----------------------------------------------------------------------------
+%ifndef HS_MANAGED_BOOT
 ; ht_result(rdi=label, eax=0 pass / else fail, esi=quiet): count one check and print it.
 ; A quiet check prints only when it fails.
 ; ----------------------------------------------------------------------------
 ht_result:
     push rbx
     push r12
+    sub rsp,8
     mov r12,rdi
     mov ebx,eax
     inc dword [ht_checks]
@@ -281,6 +285,7 @@ ht_result:
     HT_SAY ht_s_nl
 .out:
     mov eax,ebx
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -506,6 +511,7 @@ ht_commit_timed:
 
 ; ht_print_swap(): "      stage A ns + commit B ns"
 ht_print_swap:
+    sub rsp,8
     HT_SAY ht_s_swap_stage
     mov rdi,[ht_last_stage_ns]
     call ht_putdec
@@ -513,6 +519,7 @@ ht_print_swap:
     mov rdi,[ht_last_commit_ns]
     call ht_putdec
     HT_SAY ht_s_ns_nl
+    add rsp,8
     ret
 
 ; ht_scratch_gen1(): private copy of the generation-1 bundle for the refusal checks
@@ -640,6 +647,7 @@ ht_refusals:
     ret
 
 ; ----------------------------------------------------------------------------
+%endif
 ; ht_run(edi=placement, esi=swap-loop iterations) -> eax
 ; ----------------------------------------------------------------------------
 ht_run:
@@ -704,6 +712,10 @@ ht_run:
     call hs_seal
     test rax,rax
     jnz .fatal
+%ifdef HS_MANAGED_BOOT
+    call ht_managed_boot
+    jmp .out
+%else
     HT_CHECK ht_l_g0, HT_SLOT, 0
     HT_CHECK ht_l_g0_mid, HT_SLOT_MID, 0
     HT_CHECK ht_l_g0_top, HT_SLOT_TOP, 0
@@ -980,6 +992,7 @@ ht_run:
     HT_SAY ht_s_lost_tail
     inc dword [ht_fails]
     jmp .summary
+%endif
 .fatal:
     mov [rsp+16],rax
     HT_SAY ht_s_fatal

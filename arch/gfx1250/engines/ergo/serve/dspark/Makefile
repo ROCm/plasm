@@ -22,7 +22,7 @@ ERGO      := $(ENG)/ergo
 SERVE     := ..
 TOP_SERVE := $(ROOT)/serving
 BUILD     := build
-NASM      ?= $(HOME)/plasm_work/tools/nasm/usr/bin/nasm
+NASM      ?= nasm
 OBJDUMP   ?= /opt/rocm/llvm/bin/llvm-objdump
 ARCH      ?= gfx1250
 DSP_WINDOW ?= 32768
@@ -81,10 +81,11 @@ gen:
 	python3 $(ERGO)/gen/gen_dsp_attn_bf16.py kernels
 
 verify: $(DSPARK_BINS)
+	@test -n "$(strip $(DSPARK_BINS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for b in $(DSPARK_BINS); do \
-		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
-		    || { echo "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
-		echo "$$out" | tail -n 1; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b) \
+			|| { printf '%s\n' "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
+		printf '%s\n' "$$out" | tail -n 1; \
 	done
 	python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(DSPARK_BINS)
 
@@ -101,7 +102,7 @@ $(BUILD)/ergo_batch_dspark.o: $(BUILD)/ergo_batch_dspark.asm $(SERVE)/ergo_batch
 linkcheck: $(DSPARK_OBJS) $(BUILD)/ergo_batch_dspark.o
 	ld -static -nostdlib -z noexecstack -o $(BUILD)/ergo_serve_kfd_dspark_linkcheck \
 		$(BUILD)/ergo_batch_dspark.o $(ENGINE_OBJS_NO_BATCH) $(DSPARK_OBJS)
-	@nm $(BUILD)/ergo_serve_kfd_dspark_linkcheck | grep -E ' T (ergo_cb_dspark_init|ergo_cb_dspark_step)$$'
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --text ergo_cb_dspark_init,ergo_cb_dspark_step $(BUILD)/ergo_serve_kfd_dspark_linkcheck
 
 install: $(DSPARK_BINS)
 	cp $(DSPARK_BINS) $(SERVE)/$(BUILD)/

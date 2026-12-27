@@ -6,7 +6,7 @@
 ; Ergo (1.1T-A55B, 4x gfx1250 TP4/EP4) OpenAI HTTP/1.1 + SSE serving front end
 ; (`--serve <port>`). Forked from muse_spark/serving/muse_serve_816b.asm.
 ;
-; 100% Zero-Libc x86-64 NASM (0 undefined libc symbols!).
+; 100% Zero-Libc x86-64 NASM (0 undefined libc symbols).
 ; Links alongside http_epoll.o, paged_kv.o, radix_tree.o, scheduler.o,
 ; ergo_batch.o (CB engine) and ergo_sample_host.o (sampling merge).
 ;
@@ -73,7 +73,7 @@ default rel
 %define SV_MAX_CONNS            256
 %ifdef MS_SPX_TP4
 %define SV_RX_BUF_SZ            8388608         ; 8 MiB per HTTP connection (covers 1M prompt_token_ids)
-%define SV_MAX_PROMPT_TOKS      1048576         ; up to 1,048,576 prompt tokens (1M AgentX contexts!)
+%define SV_MAX_PROMPT_TOKS      1048576         ; up to 1,048,576 prompt tokens (1M AgentX contexts)
 %define SV_MAX_GEN_TOKS         65536           ; generation bound, also subject to total below
 %define SV_MAX_TOTAL_TOKS       (CB_MAX_PAGES_REQ * 16) ; cap prompt + output at table capacity
 %define SV_KV_POOL_PAGES        2048            ; unused c=1 legacy pool
@@ -95,7 +95,7 @@ default rel
 %define SV_KV_POOL_PAGES        2048            ; c=1 Radix pool (32,768 tokens)
 %define SV_RADIX_MAX_NODES      4096
 %define SV_RADIX_HASH_CAP       8192
-%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..128 Paged KV pool (40960 pages = 655,360 toks!)
+%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..128 Paged KV pool (40960 pages = 655,360 toks)
 %define SV_CB_KV_SWA_PAGES      CB_KV_POOL_PAGES
 %define SV_CB_RADIX_MAX_NODES   65536
 %define SV_CB_RADIX_HASH_CAP    131072
@@ -153,7 +153,6 @@ extern g_spec_debug                 ; --spec-debug: print every draft block
 %ifdef ERGO_SERVE_MUSE_LEGACY
 extern g_argmax_vals
 extern g_argmax_ids
-extern g_draft_len
 extern muse_forward_token
 extern muse_forward_b8
 extern muse_serve_reset_lamport
@@ -506,7 +505,7 @@ sv_spec_syn_acc:    resd SV_SCHED_MAX_REQS      ; synthetic acceptance error-dif
 sv_spec_steps:      resq 1                      ; verify steps (cnt > 1), real or synthetic acceptance
 sv_spec_drafts:     resq 1                      ; drafts accepted in them
 
-; DFlash2 per-slot ring prefix tracker (zero-copy shared donor prefix on warm Radix hits!)
+; DFlash2 per-slot ring prefix tracker (zero-copy shared donor prefix on warm Radix hits)
 ; Drafter ring capacity = the DSpark context window (dspark_consts.inc DSP_WINDOW, default 32768); was
 ; Muse DFlash2's 2048. The tracker covers the whole ring: one entry per 16-token page.
 %ifndef DSP_WINDOW
@@ -559,7 +558,7 @@ sv_def_cur:         resq 1
 sv_req_start:       resq 1
 sv_def_n:           resd 1
 sv_hdr_buf:         resb 512
-sv_epoll_ev:        resb (SV_MAX_CONNS * 12) ; struct epoll_event[SV_MAX_CONNS] (packed 12 bytes on x86-64!)
+sv_epoll_ev:        resb (SV_MAX_CONNS * 12) ; struct epoll_event[SV_MAX_CONNS] (packed 12 bytes on x86-64)
 sv_stat_buf:        resb STAT_BUF_SIZE
 sv_ts0:             resq 2
 sv_ts1:             resq 2
@@ -626,7 +625,7 @@ sv_append_str:
 
 ; sv_append_u64(rdi=dst, rsi=val) -> rax = new dst
 sv_append_u64:
-    sub     rsp, 32
+    sub     rsp, 40
     mov     r8, rdi
     mov     rax, rsi
     lea     r9, [rsp + 28]
@@ -650,7 +649,7 @@ sv_append_u64:
     mov     rdi, r8
     mov     rsi, r9
     call    sv_append_str
-    add     rsp, 32
+    add     rsp, 40
     ret
 
 ; sv_startswith(rdi=buf, rsi=prefix) -> eax = 1 if match else 0
@@ -909,11 +908,13 @@ sv_skip_to_value:
 ; ============================================================================
 ; sv_parse_f32_after_colon(rdi = key ptr, rsi = end) -> eax = 1 and xmm0 = f32
 ; for a JSON number [-]d*[.d*][(e|E)[+-]d+]; eax = 0 (xmm0 undefined) for
-; null / non-numbers. Mantissa keeps 18 significant digits; scaled in double.
+; null / non-numbers. Mantissa keeps 18 digits (leading zeros not counted); scaled in double.
 ; Clobbers rax, rcx, rdx, r8-r11, xmm0, xmm1.
 ; ============================================================================
 sv_parse_f32_after_colon:
+    sub     rsp, 8
     call    sv_skip_to_value
+    lea     rsp, [rsp + 8]
     test    rax, rax
     jz      .fail
     mov     rcx, rax
@@ -926,7 +927,7 @@ sv_parse_f32_after_colon:
     xor     eax, eax                ; mantissa (u64)
     xor     r8d, r8d                ; digits seen
     xor     r10d, r10d              ; decimal exponent
-    xor     r11d, r11d              ; significant digits kept
+    xor     r11d, r11d              ; mantissa digits kept
 .i_lp:
     cmp     rcx, rsi
     jae     .scale
@@ -940,7 +941,7 @@ sv_parse_f32_after_colon:
     imul    rax, rax, 10
     add     rax, rdx
     test    rax, rax
-    jz      .i_next                 ; leading zeros are not significant
+    jz      .i_next                 ; leading zeros are not counted
     inc     r11d
     jmp     .i_next
 .i_drop:
@@ -1059,7 +1060,9 @@ sv_parse_f32_after_colon:
 ; Clobbers rax, rcx, rdx, r8, r9.
 ; ============================================================================
 sv_parse_i64_after_colon:
+    sub     rsp, 8
     call    sv_skip_to_value
+    lea     rsp, [rsp + 8]
     test    rax, rax
     jz      .fail
     mov     rcx, rax
@@ -1382,6 +1385,8 @@ sv_run_fsm_argmax:
 
 .gpu_sync:
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .done
 
     ; 4. Cross-GPU host argmax across g_argmax_vals[0..g_n_gpus-1]
     mov     r8, [g_argmax_vals]
@@ -1442,7 +1447,9 @@ sv_append_tok_text:
     ret
 .num_mode:
     mov     esi, esi                ; zero-extend
+    sub     rsp, 8
     call    sv_append_u64
+    lea     rsp, [rsp + 8]
     mov     byte [rax], ' '
     inc     rax
     mov     byte [rax], 0
@@ -1455,6 +1462,7 @@ sv_append_tok_text:
 sv_fmt_sse_chunk:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     rbx, rsi                ; conn
     mov     r12d, edx               ; tok_id
 
@@ -1496,6 +1504,7 @@ sv_fmt_sse_chunk:
 .do_p4:
     call    sv_append_str
 
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -1560,6 +1569,7 @@ sv_write_cstr:
 sv_send_health:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     ebx, edi
 
     lea     rdi, [sv_tx_buf]
@@ -1640,6 +1650,7 @@ sv_send_health:
     mov     rdx, r12
     call    plasm_http_write_all
 
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -1656,6 +1667,7 @@ sv_parse_request_json:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
 
     mov     r12d, edi               ; conn_idx
     imul    rax, r12, ConnMeta_size
@@ -1921,6 +1933,7 @@ sv_parse_request_json:
     mov     eax, -1                 ; -> 400 bad json body
 .parse_return:
 %endif
+    lea     rsp, [rsp + 8]
     pop     r15
     pop     r14
     pop     r13
@@ -1942,6 +1955,7 @@ sv_poll_epoll:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
 
     mov     r12d, edi               ; timeout_ms
     mov     edi, [sv_epfd]
@@ -2055,7 +2069,7 @@ sv_poll_epoll:
     cmp     [rbx + ConnMeta.rx_len], eax
     jb      .ev_next                ; wait for rest of body
 
-    ; Complete HTTP request received! Route it:
+    ; Complete HTTP request received. Route it:
     ; 1. GET /health
     mov     rdi, rbp
     lea     rsi, [s_route_health]
@@ -2250,7 +2264,7 @@ sv_poll_epoll:
     jl      .ev_next
     mov     ebp, eax                ; client_fd
 
-    ; Set TCP_NODELAY=1 immediately to eliminate Nagle delayed-ACK SSE stalls
+    ; Set TCP_NODELAY=1 (Nagle off) so SSE chunks go out as written
     sub     rsp, 16
     mov     dword [rsp], 1
     mov     edi, ebp
@@ -2304,6 +2318,7 @@ sv_poll_epoll:
     jmp     .ev_lp
 
 .ret:
+    lea     rsp, [rsp + 8]
     pop     r15
     pop     r14
     pop     r13
@@ -2315,8 +2330,8 @@ sv_poll_epoll:
 %ifdef ERGO_SERVE_MUSE_LEGACY      ; Muse c=1 fast path + GPU FSM (needs muse_main symbols)
 ; ============================================================================
 ; sv_execute_request(edi = conn_idx)
-; Runs real live 816B-A42B prefill (with RadixAttention prefix cache skip!)
-; + DFlash2 B=8 speculative decode (or B=1 in-kernel FSM decode) + HTTP/SSE!
+; Runs real live 816B-A42B prefill (with RadixAttention prefix cache skip)
+; + DFlash2 B=8 speculative decode (or B=1 in-kernel FSM decode) + HTTP/SSE
 ; ============================================================================
 sv_execute_request:
     push    rbx
@@ -2360,7 +2375,7 @@ sv_execute_request:
     mov     [rbx + ConnMeta.sched_slot], eax
 .c1_sub_ok:
 
-    ; 1. Drive scheduler batch admission -> runs radix_match_prefix & pins Radix path!
+    ; 1. Drive scheduler batch admission -> runs radix_match_prefix & pins Radix path
     lea     rdi, [sv_sched]
     lea     rsi, [sv_batch]
     call    sched_build_batch
@@ -2407,7 +2422,7 @@ sv_execute_request:
 .sk_ok:
     mov     [rsp + 0], eax          ; skip_toks
 
-    ; 3. If streaming, send HTTP 200 text/event-stream headers immediately!
+    ; 3. If streaming, send HTTP 200 text/event-stream headers immediately
     cmp     dword [rbx + ConnMeta.is_stream], 0
     je      .no_sse_hdr
     lea     rdi, [sv_hdr_buf]
@@ -2445,7 +2460,7 @@ sv_execute_request:
     ; 5. Prefill remaining prompt tokens p = skip_toks .. prompt_len - 1
     ; Fast B=8 Warm-Tail Path: when DFlash2 is active, non-FSM, skip_toks > 0, and
     ; prompt_len >= 8, clamp skip_toks <= prompt_len - 8. If exactly 8 tokens remain,
-    ; run single B=8 muse_forward_b8 ; otherwise run chunked causal prefill!
+    ; run single B=8 muse_forward_b8 ; otherwise run chunked causal prefill
     mov     r12d, [rsp + 0]         ; p = skip_toks
     mov     r14d, [rbx + ConnMeta.prompt_len]
     xor     r13d, r13d              ; last_pred
@@ -2476,16 +2491,16 @@ sv_execute_request:
     call    muse_forward_b8
     test    eax, eax
     js      .req_gpu_fault
-    mov     r13d, [sv_target_preds + 7*4] ; exact tok[0] predicted from pos = prompt_len - 1!
+    mov     r13d, [sv_target_preds + 7*4] ; exact tok[0] predicted from pos = prompt_len - 1
     mov     r12d, r14d              ; pos = prompt_len
-    mov     dword [rsp + 24], 1     ; used_b8_prefill = 1 (Lamport + IB step already in lockstep!)
+    mov     dword [rsp + 24], 1     ; used_b8_prefill = 1 (Lamport + IB step already in lockstep)
     jmp     .tok0_ready
 
 .pf_chunked:
     ; Inform prefill engine of current c=1 DFlash2 committed_pos for exact tail tap sync
     mov     edi, [sv_c1_df_committed_pos]
     call    muse_prefill_set_df_committed_pos
-    ; Chunked Causal Prefill (M_CHUNK=4096, 62 layers, 8x gfx1250 TP8/EP8 + 2048-tok DFlash2 ring!)
+    ; Chunked Causal Prefill (M_CHUNK=4096, 62 layers, 8x gfx1250 TP8/EP8 + 2048-tok DFlash2 ring)
     mov     rdi, rbp                ; tok_buf (pos 0)
     mov     esi, r12d               ; start_pos = skip_toks
     mov     edx, r14d
@@ -2499,7 +2514,7 @@ sv_execute_request:
     jmp     .pf_done
 
 .pf_done:
-    ; If FSM mode enabled & kernel ready, re-run argmax on GPU with FSM bitmask for tok[0]!
+    ; If FSM mode enabled & kernel ready, re-run argmax on GPU with FSM bitmask for tok[0]
     cmp     dword [rbx + ConnMeta.is_fsm], 0
     je      .tok0_ready
     cmp     dword [sv_fsm_ready], 0
@@ -2507,6 +2522,8 @@ sv_execute_request:
     xor     edi, edi                ; step 0 -> '{'
     mov     esi, [rbx + ConnMeta.max_tokens]
     call    sv_run_fsm_argmax
+    test    eax, eax
+    js      .req_gpu_fault
     mov     r13d, eax
 
 .tok0_ready:
@@ -2537,7 +2554,7 @@ sv_execute_request:
     call    sv_send_sse_chunk
 
 .after_t0:
-    ; Mark prefill complete in scheduler (multi-chunk Radix commit for prompt_len > 1024!)
+    ; Mark prefill complete in scheduler (multi-chunk Radix commit for prompt_len > 1024)
 .sc_pf_lp:
     mov     eax, [rbx + ConnMeta.sched_slot]
     imul    rax, rax, SchedReq_size
@@ -2579,7 +2596,7 @@ sv_execute_request:
     je      .b1_decode_lp
 
     ; --- 6a. DFlash2 B=8 Speculative Decode Loop ---
-    ; Reset ALL 4 Lamport rings + indices + g_b8_ib_step = 0 unless B=8 warm-tail already did!
+    ; Reset ALL 4 Lamport rings + indices + g_b8_ib_step = 0 unless B=8 warm-tail already did
     cmp     dword [rsp + 24], 0
     jne     .df_lp
     call    muse_serve_reset_lamport
@@ -2591,7 +2608,7 @@ sv_execute_request:
     cmp     eax, [rbx + ConnMeta.max_tokens]
     jge     .gen_done
 
-    ; Non-blocking epoll poll so concurrent clients can connect & /health responds!
+    ; Non-blocking epoll poll so concurrent clients can connect & /health responds
     xor     edi, edi
     call    sv_poll_epoll
     cmp     dword [sv_stop_flag], 0
@@ -2633,7 +2650,7 @@ sv_execute_request:
 .ver_done:
     mov     r14d, ecx               ; accepted (0..7)
     lea     rax, [sv_tx_buf]
-    mov     [rsp + 32], rax         ; batch all accepted SSE chunks into 1 write syscall!
+    mov     [rsp + 32], rax         ; batch all accepted SSE chunks into 1 write syscall
     xor     r15d, r15d              ; k = 0..accepted
 .emit_lp:
     cmp     r15d, r14d
@@ -2708,7 +2725,7 @@ sv_execute_request:
     inc     dword [rsp + 44]        ; verify_steps++
     mov     r13d, eax
 
-    ; Apply in-kernel GPU FSM bitmask if enabled!
+    ; Apply in-kernel GPU FSM bitmask if enabled
     cmp     dword [rbx + ConnMeta.is_fsm], 0
     je      .b1_emit
     cmp     dword [sv_fsm_ready], 0
@@ -2716,6 +2733,8 @@ sv_execute_request:
     mov     edi, [rsp + 4]          ; step_idx
     mov     esi, [rbx + ConnMeta.max_tokens]
     call    sv_run_fsm_argmax
+    test    eax, eax
+    js      .req_gpu_fault
     mov     r13d, eax
 
 .b1_emit:
@@ -2767,7 +2786,7 @@ sv_execute_request:
     call    sched_reap_finished
 
     ; Mirror c=1 prompt prefix into sv_cb_radix + cb_kv_pool + cb_df_kv_base
-    ; so an immediate c=4..64 wave gets full RadixAttention hit + warm DFlash2 AL!
+    ; so an immediate c=4..64 wave gets full RadixAttention hit + warm DFlash2 AL
     mov     rdi, rbp                ; tok_buf
     mov     esi, [rbx + ConnMeta.prompt_len]
     call    sv_cb_mirror_c1_prefix
@@ -3073,7 +3092,7 @@ sv_execute_request:
 ; sv_cb_admit_queued -> eax = number of newly admitted connections
 ; Strict FCFS admission by ConnMeta.req_id with KV page-reservation admission
 ; control: stops at the oldest queued request if its page reservation doesn't
-; fit (zero starvation tails on 8k c=64 and fair c=128 queueing!).
+; fit (zero starvation tails on 8k c=64 and fair c=128 queueing).
 sv_cb_admit_queued:
     push    rbx
     push    rbp
@@ -3111,7 +3130,7 @@ sv_cb_admit_queued:
     lea     rbp, [sv_conns + rax]
 
     ; Compute unshared KV pages needed: probe sv_cb_radix so shared-prefix warm waves
-    ; only reserve their unshared tail + decode pages, while distinct prompts reserve full!
+    ; only reserve their unshared tail + decode pages, while distinct prompts reserve full
     imul    rax, rbx, (SV_MAX_TOTAL_TOKS * 4)
 %ifdef MS_SPX_TP4
     mov     r15, [sv_tok_bufs_ptr]
@@ -3152,13 +3171,13 @@ sv_cb_admit_queued:
 .rp_ok:
     mov     [rsp + 4], ecx          ; save req_pages
 
-    ; Always allow at least 1 active request; otherwise enforce strict FCFS page budget!
+    ; Always allow at least 1 active request; otherwise enforce strict FCFS page budget
     cmp     dword [sv_cb_active_cnt], 0
     je      .admit_go
     mov     eax, [sv_cb_reserved_pages]
     add     eax, ecx
     cmp     eax, (SV_CB_KV_POOL_PAGES - SV_CB_ADMIT_HEADROOM)
-    ja      .done                   ; head-of-line blocked: stop so newer reqs cannot starve oldest!
+    ja      .done                   ; head-of-line blocked: stop so newer reqs cannot starve oldest
 
 .admit_go:
     ; Submit to sv_cb_sched
@@ -3288,6 +3307,7 @@ sv_cb_fail_batch:
 sv_fault_record:
     push    rbx
     push    r12
+    sub     rsp, 8
     lea     rdi, [m_fr_head]
     call    muse_print_str
     movsxd  rdi, dword [sv_fault_rc]
@@ -3332,26 +3352,26 @@ sv_fault_record:
     imul    rax, rbx, 48
     lea     rcx, [sv_fault_snap + rax]
 %macro FR_FIELD 2
-    push    rcx
+    mov     [rsp], rcx
     lea     rdi, [%1]
     call    muse_print_str
     mov     rcx, [rsp]
     mov     rdi, [rcx + %2]
     call    muse_print_dec
-    pop     rcx
+    mov     rcx, [rsp]
 %endmacro
     FR_FIELD m_fr_q, 0
     FR_FIELD m_fr_w, 8
     FR_FIELD m_fr_k, 16
     FR_FIELD m_fr_r, 24
     FR_FIELD m_fr_pw, 32
-    push    rcx
+    mov     [rsp], rcx
     lea     rdi, [m_fr_sig]
     call    muse_print_str
     mov     rcx, [rsp]
     mov     rdi, [rcx + 40]
     call    sv_print_signed
-    pop     rcx
+    mov     rcx, [rsp]
     lea     rdi, [m_fr_nl]
     call    muse_print_str
     inc     ebx
@@ -3398,6 +3418,7 @@ sv_fault_record:
     add     rsp, 16
     lea     rdi, [m_fr_nl]
     call    muse_print_str
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -3495,6 +3516,7 @@ sv_cb_reap_cancelled:
 sv_cb_send_sse_hdr:
     push    rbx
     push    r12
+    sub     rsp, 8
     mov     rbx, rdi
     mov     r12, rsi
     cmp     dword [rbx + ConnMeta.is_stream], 0
@@ -3530,6 +3552,7 @@ sv_cb_send_sse_hdr:
     mov     edi, [rbx + ConnMeta.fd]
     call    plasm_http_write_all
 .done:
+    lea     rsp, [rsp + 8]
     pop     r12
     pop     rbx
     ret
@@ -3543,6 +3566,7 @@ sv_cb_finish_slot:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
 
     mov     r15d, edi               ; sched_slot
     imul    rax, r15, CbReqState_size
@@ -3561,7 +3585,7 @@ sv_cb_finish_slot:
     lea     rbp, [sv_tok_bufs + rax]
 %endif
 
-    ; Reap slot in sv_cb_sched (releases paged KV back to pool!)
+    ; Reap slot in sv_cb_sched (releases paged KV back to pool)
     lea     rdi, [sv_cb_sched]
     mov     esi, r15d
     call    sched_reap_finished
@@ -3806,6 +3830,7 @@ sv_cb_finish_slot:
     mov     edi, r14d
     call    sv_close_conn
 .ret:
+    lea     rsp, [rsp + 8]
     pop     r15
     pop     r14
     pop     r13
@@ -3818,7 +3843,7 @@ sv_cb_finish_slot:
 ; sv_df_ring_on_write(edi = slot, esi = w_start, edx = w_end)
 ; Tracks the rolling 128-page (2048-token) window of 16-tok physical full-KV
 ; pages validly cached in DFlash2 ring slot `slot` (indexed by page & 127,
-; matching hardware ring pos & 2047 — works for 1k, 8k, and any context!).
+; matching hardware ring pos & 2047 — works for 1k, 8k, and any context).
 ; ============================================================================
 sv_df_ring_on_write:
     push    rbx
@@ -3851,7 +3876,7 @@ sv_df_ring_on_write:
     shl     rax, SV_DF_TRACK_SHIFT  ; * SV_DF_MAX_TRACK_PAGES * 4
     lea     rbp, [sv_df_ring_pages + rax]
 
-    ; Case 1: cold write starting at seq_pos == 0 OR full-ring write (w_end - w_start >= 2048) -> replace slot tracking!
+    ; Case 1: cold write starting at seq_pos == 0 OR full-ring write (w_end - w_start >= 2048) -> replace slot tracking
     test    r13d, r13d
     jz      .ow_case1
     mov     eax, r14d
@@ -3891,7 +3916,7 @@ sv_df_ring_on_write:
     ; Case 2: w_start > 0 (continuation chunk, warm prefill tail, or decode)
     cmp     [sv_df_ring_evict_gen + r12*8], r15
     je      .ow_gen_ok
-    ; Radix evicted pages since this ring was recorded -> invalidate!
+    ; Radix evicted pages since this ring was recorded -> invalidate
     mov     dword [sv_df_ring_valid_lo + r12*4], 0
     mov     dword [sv_df_ring_valid_hi + r12*4], 0
     mov     dword [sv_df_ring_n_pages + r12*4], 0
@@ -3908,10 +3933,10 @@ sv_df_ring_on_write:
 .ow_no_wrap:
     mov     eax, [sv_df_ring_valid_hi + r12*4]
     cmp     r13d, eax
-    jg      .ow_chk_empty           ; strictly past valid_hi -> prefix untouched (except wrap)!
+    jg      .ow_chk_empty           ; strictly past valid_hi -> prefix untouched (except wrap)
     je      .ow_chk_ext             ; contiguous extension (w_start == valid_hi)
 
-    ; w_start < valid_hi: verify existing valid pages [cmp_p0 .. (w_start >> 4) - 1] match!
+    ; w_start < valid_hi: verify existing valid pages [cmp_p0 .. (w_start >> 4) - 1] match
     mov     ecx, [sv_df_ring_valid_lo + r12*4]
     add     ecx, 15
     shr     ecx, KV_PAGE_SHIFT      ; cmp_p0
@@ -4015,8 +4040,8 @@ sv_df_ring_on_write:
 ; sv_df_find_donor(edi = req_slot, esi = skip_toks)
 ; -> eax = packed_slot ((prefix_len << 16) | (donor_slot << 8) | req_slot)
 ; -> edx = req_ring_begin (best_lo on donor hit, else fallback skip_toks)
-; Supports ANY skip_toks <= 65535 (including 8k = 8176!) via rolling 128-page
-; circular page verification matching hardware ring pos & 2047!
+; Supports ANY skip_toks <= 65535 (including 8k = 8176) via rolling 128-page
+; circular page verification matching hardware ring pos & 2047
 ; ============================================================================
 sv_df_find_donor:
     push    rbx
@@ -4096,7 +4121,7 @@ sv_df_find_donor:
     mov     r9d, eax                ; best_lo = eff_lo
     lea     edx, [r10d + 16]
     cmp     r9d, edx
-    jbe     .fd_done                ; optimal full 2048-tok window donor!
+    jbe     .fd_done                ; full 2048-tok window donor
 .fd_next:
     inc     ebp
     jmp     .fd_lp
@@ -4145,8 +4170,8 @@ sv_df_find_donor:
 ; sv_cb_mirror_c1_prefix(rdi = u32* tok_buf, esi = u32 prompt_len)
 ; Ensures a c=1 prompt's full 16-tok pages are committed into sv_cb_radix,
 ; cb_kv_pool, AND cb_df_kv_base (DFlash2 5-layer context ring) so that a
-; subsequent c=4..64 wave gets an immediate warm Radix hit + full AL!
-; Zero overhead when the prefix is already cached in sv_cb_radix!
+; subsequent c=4..64 wave gets an immediate warm Radix hit + full AL
+; Returns after the probe when the prefix is already cached in sv_cb_radix
 ; ============================================================================
 sv_cb_mirror_c1_prefix:
     push    rbx
@@ -4155,7 +4180,7 @@ sv_cb_mirror_c1_prefix:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24                 ; [rsp+0]=last_node (u32), 16B aligned!
+    sub     rsp, 24                 ; [rsp+0]=last_node (u32), 16B aligned
 
     mov     r12, rdi                ; tok_buf
     mov     r13d, esi
@@ -4212,7 +4237,7 @@ sv_cb_mirror_c1_prefix:
     mov     ecx, r15d
     rep     movsd
 
-    ; Run 62-layer batched forward (NO LM head: out_preds = 0!)
+    ; Run 62-layer batched forward (NO LM head: out_preds = 0)
     lea     r8, [sv_cb_fwd_args]
     lea     rax, [sv_cb_tok_ids]
     mov     [r8 + CbFwdArgs.tok_ids], rax
@@ -4250,7 +4275,7 @@ sv_cb_mirror_c1_prefix:
     test    eax, eax
     js      .mir_abort
 
-    ; Commit prefill tokens into DFlash2 5-layer context KV ring (Phase A only!)
+    ; Commit prefill tokens into DFlash2 5-layer context KV ring (Phase A only)
     cmp     qword [g_dflash2_dir], 0
     je      .mir_step
     xor     ecx, ecx
@@ -4282,7 +4307,7 @@ sv_cb_mirror_c1_prefix:
     test    eax, eax
     js      .mir_abort
 
-    ; Record DFlash2 donor ring metadata for cb_slot!
+    ; Record DFlash2 donor ring metadata for cb_slot
     mov     edi, r14d
     mov     esi, ebx
     lea     edx, [ebx + r15d]
@@ -4292,7 +4317,7 @@ sv_cb_mirror_c1_prefix:
     lea     eax, [ebx + r15d]
     xor     ecx, ecx
     cmp     eax, r13d
-    setge   cl                      ; is_eos = 1 on final chunk -> commits to sv_cb_radix!
+    setge   cl                      ; is_eos = 1 on final chunk -> commits to sv_cb_radix
     lea     rdi, [sv_cb_sched]
     mov     esi, r14d
     mov     edx, r15d
@@ -4326,6 +4351,7 @@ sv_cb_mirror_c1_prefix:
 sv_defer_flush:
     push    rbx
     push    r12
+    sub     rsp, 8
     xor     ebx, ebx
 .sdf_lp:
     cmp     ebx, [sv_def_n]
@@ -4343,11 +4369,12 @@ sv_defer_flush:
 .sdf_done:
     mov     dword [sv_def_n], 0
     mov     qword [sv_def_cur], 0
+    add     rsp, 8
     pop     r12
     pop     rbx
     ret
 
-; Runs true continuous batching loop until all active & queued CB requests complete!
+; Runs true continuous batching loop until all active & queued CB requests complete
 sv_cb_run_engine:
     push    rbx
     push    rbp
@@ -4374,37 +4401,37 @@ sv_cb_run_engine:
     cmp     dword [sv_stop_flag], 0
     jne     .cb_done
 
-    ; 1. Non-blocking epoll poll + admit any newly arrived CONN_QUEUED requests!
-    PROF_HOST prof_host_begin, kps_http
+    ; 1. Non-blocking epoll poll + admit any newly arrived CONN_QUEUED requests
+    PROF_HOST prof_host_begin, kps_http, aligned
     xor     edi, edi
     call    sv_poll_epoll
     cmp     dword [sv_stop_flag], 0
     jne     .cb_http_stop
     call    sv_cb_reap_cancelled
     call    sv_cb_admit_queued
-    PROF_HOST prof_host_end, kps_http
+    PROF_HOST prof_host_end, kps_http, aligned
     jmp     .cb_http_done
 .cb_http_stop:
-    PROF_HOST prof_host_end, kps_http
+    PROF_HOST prof_host_end, kps_http, aligned
     jmp     .cb_done
 .cb_http_done:
 
     ; 2. Build next ragged mixed batch via scheduler.o
-    PROF_HOST prof_host_begin, kps_sched
+    PROF_HOST prof_host_begin, kps_sched, aligned
     lea     rdi, [sv_cb_sched]
     lea     rsi, [sv_cb_batch]
     call    sched_build_batch
-    PROF_HOST prof_host_end, kps_sched
+    PROF_HOST prof_host_end, kps_sched, aligned
     mov     eax, [sv_cb_batch + SchedBatch.M_total]
     test    eax, eax
     jg      .cb_has_work
-    ; No-progress watchdog: if no active CB requests remain, exit cleanly!
+    ; No-progress watchdog: if no active CB requests remain, exit cleanly
     cmp     dword [sv_cb_active_cnt], 0
     jle     .cb_done
     inc     dword [sv_cb_wd_stalls]
     cmp     dword [sv_cb_wd_stalls], 3
     jl      .cb_step
-    ; Watchdog triggered: cleanly finish all stalled active slots so no client hangs!
+    ; Watchdog triggered: cleanly finish all stalled active slots so no client hangs
     lea     rdi, [m_sv_wd_warn]
     call    muse_print_str
     xor     r12d, r12d
@@ -4495,8 +4522,8 @@ sv_cb_run_engine:
     jmp     .build_ids
 
 .ids_ready:
-    ; 4. Run 62-Layer Batched 816B Target Forward Pass with Selective LM Head!
-    ; Collect ONLY rows that actually need logits: all decode/verify rows + final prefill token of finishing prompts!
+    ; 4. Run 62-Layer Batched 816B Target Forward Pass with Selective LM Head
+    ; Collect only rows that actually need logits: all decode/verify rows + final prefill token of finishing prompts
     xor     ecx, ecx                ; n_lm = 0
     xor     r12d, r12d              ; i = 0..n_active-1
 .sel_lm_lp:
@@ -4539,19 +4566,19 @@ sv_cb_run_engine:
     inc     r12d
     jmp     .sel_lm_lp
 .sel_lm_done:
-    mov     dword [rsp + 4], 0      ; lm_start_tok = 0 (always original-row indexed in sv_cb_preds!)
+    mov     dword [rsp + 4], 0      ; lm_start_tok = 0 (always original-row indexed in sv_cb_preds)
     xor     r9d, r9d                ; r9 = lm_row_idx (0 = contiguous)
     xor     r10d, r10d              ; r10d = n_lm
     test    ecx, ecx
     jz      .fwd_skip_lm
     lea     rdx, [sv_cb_preds]      ; out_preds
     cmp     ecx, [sv_cb_batch + SchedBatch.M_total]
-    je      .fwd_go                 ; all rows needed (pure decode) -> contiguous fast path!
+    je      .fwd_go                 ; all rows needed (pure decode) -> contiguous fast path
     lea     r9, [sv_cb_lm_rows]
     mov     r10d, ecx
     jmp     .fwd_go
 .fwd_skip_lm:
-    xor     edx, edx                ; zero LM rows needed (all intermediate prefill) -> skip LM head!
+    xor     edx, edx                ; zero LM rows needed (all intermediate prefill) -> skip LM head
 
 .fwd_go:
     lea     r8, [sv_cb_fwd_args]
@@ -4591,9 +4618,9 @@ sv_cb_run_engine:
     mov     [r8 + CbFwdArgs.n_lm], r10d
 
     mov     rdi, r8
-    PROF_HOST prof_host_begin, kps_fwd
+    PROF_HOST prof_host_begin, kps_fwd, aligned
     call    ergo_cb_forward
-    PROF_HOST prof_host_end, kps_fwd
+    PROF_HOST prof_host_end, kps_fwd, aligned
     call    sv_slog_fwd_done
     test    eax, eax
     jns     .cb_fwd_ok
@@ -4685,7 +4712,7 @@ sv_cb_run_engine:
     cmp     dword [rbx + CbReqState.emitted], 0
     jne     .pf_resume_done
 
-    ; Final initial prefill chunk -> emit tok[0]!
+    ; Final initial prefill chunk -> emit tok[0]
     mov     eax, [rsp + 20]
     add     eax, [rsp + 24]
     dec     eax
@@ -4849,7 +4876,7 @@ sv_cb_run_engine:
     mov     rax, rcx
 .dei_set:
     mov     [sv_req_start], rax
-    mov     [rsp + 32], rax         ; batch all accepted SSE chunks into 1 write syscall!
+    mov     [rsp + 32], rax         ; batch all accepted SSE chunks into 1 write syscall
     xor     r12d, r12d              ; k = 0..accepted
 .dec_emit_lp:
     cmp     r12d, r15d
@@ -4908,7 +4935,7 @@ sv_cb_run_engine:
     jmp     .dec_emit_lp
 
 .dec_emit_done:
-    ; Flush batched SSE chunks for this request in ONE write syscall!
+    ; Flush batched SSE chunks for this request in ONE write syscall
     cmp     dword [r14 + ConnMeta.is_stream], 0
     je      .dec_flushed
     mov     rsi, [sv_req_start]
@@ -4951,7 +4978,7 @@ sv_cb_run_engine:
     mov     eax, [rdi + rcx*4 - 4]
     mov     [rbx + CbReqState.cur_tok], eax
 
-    ; Queue only input rows for outputs actually sent into DFlash2 context KV ring!
+    ; Queue only input rows for outputs actually sent into DFlash2 context KV ring
     cmp     qword [g_dflash2_dir], 0
     je      .dec_schedule
     mov     ecx, [rsp + 8]          ; n_ctx
@@ -5023,7 +5050,7 @@ sv_cb_run_engine:
     inc     dword [rsp + 16]
     jmp     .proc_lp
 
-    ; 6. Batched DFlash2 Context KV Commit + B=8 Draft for all active requests!
+    ; 6. Batched DFlash2 Context KV Commit + B=8 Draft for all active requests
 .do_dflash2:
     cmp     dword [sv_stop_flag], 0
     jne     .cb_step
@@ -5058,9 +5085,9 @@ sv_cb_run_engine:
     mov     [cb_df_overlap_fn], rax
 .df_noovl:
     mov     rdi, r8
-    PROF_HOST prof_host_begin, kps_draft
+    PROF_HOST prof_host_begin, kps_draft, aligned
     call    ergo_cb_dflash2_step
-    PROF_HOST prof_host_end, kps_draft
+    PROF_HOST prof_host_end, kps_draft, aligned
     mov     qword [cb_df_overlap_fn], 0
     test    eax, eax
     jns     .df_ok
@@ -5174,9 +5201,11 @@ sv_slog_top:
     mov     dword [sv_slog_pend], 0
     cmp     dword [sv_slog_n], 4096
     jb      .start
-    push    rax
+    sub     rsp, 16
+    mov     [rsp], rax
     call    sv_slog_flush
-    pop     rax
+    mov     rax, [rsp]
+    add     rsp, 16
 .start:
     mov     [sv_slog_cur + 0], rax
     SLOG_RESTORE
@@ -5288,6 +5317,7 @@ sv_mmap_anon:
     ret
 
 sv_ensure_arenas:
+    sub     rsp, 8
     cmp     dword [sv_arenas_inited], 0
     jne     .ea_ret
     mov     rdi, (SV_MAX_CONNS * SV_RX_BUF_SZ)
@@ -5321,6 +5351,7 @@ sv_ensure_arenas:
     mov     [sv_cb_bt_swa_p], rax
     mov     dword [sv_arenas_inited], 1
 .ea_ret:
+    lea     rsp, [rsp + 8]
     ret
 %endif
 
@@ -5328,6 +5359,7 @@ sv_ensure_arenas:
 ; sv_reset_cache - Reinitializes BOTH c=1 & CB KvPools, RadixTrees, Schedulers
 ; ============================================================================
 sv_reset_cache:
+    sub     rsp, 8
 %ifdef MS_SPX_TP4
     call    sv_ensure_arenas
 %endif
@@ -5454,6 +5486,7 @@ sv_reset_cache:
     inc     ecx
     jmp     .clr_cb_st
 .rst_done:
+    lea     rsp, [rsp + 8]
     ret
 
 ; ============================================================================
@@ -5479,6 +5512,7 @@ muse_serve_loop:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8                  ; align calls, including the batch engine
 
     mov     r12d, edi               ; requested port
     mov     dword [sv_stop_flag], 0
@@ -5487,7 +5521,7 @@ muse_serve_loop:
     mov     dword [sv_epfd], -1
     mov     qword [sv_req_counter], 0
 
-    ; Ignore SIGPIPE (13) so dropped client connections never kill the server!
+    ; Ignore SIGPIPE (13) so dropped client connections never kill the server
     sub     rsp, 32
     mov     qword [rsp + 0], 1      ; sa_handler = SIG_IGN
     mov     qword [rsp + 8], 0      ; sa_flags = 0
@@ -5542,7 +5576,7 @@ muse_serve_loop:
     ; 2. Initialize FullKvPool, SwaKvPool, RadixTree, Scheduler
     call    sv_reset_cache
 %ifdef MS_SPX_TP4
-    ; Eagerly initialize CB engine (allocates 131.75 GiB/GPU FP8 KV pool once at startup!)
+    ; Eagerly initialize CB engine (allocates 131.75 GiB/GPU FP8 KV pool once at startup)
     call    ergo_cb_init
     test    eax, eax
     js      .cb_init_err
@@ -5688,7 +5722,7 @@ muse_serve_loop:
     jne     .do_shutdown
 
     ; Drain any in-flight CONN_READING sockets so concurrent
-    ; c=4..64 waves enter sv_cb_run_engine together in the very first batch!
+    ; c=4..64 waves enter sv_cb_run_engine together in the very first batch
     xor     ebp, ebp                ; drain_iters = 0
 .drain_lp:
     xor     ebx, ebx
@@ -5738,7 +5772,7 @@ muse_serve_loop:
     cmp     r14d, 1
     je      .run_c1_fast
 %endif
-    ; c >= 2 (or c >= 1 in native 4x SPX TP4/EP4) -> True Continuous Batching Engine!
+    ; c >= 2 (or c >= 1 in native 4x SPX TP4/EP4) -> True Continuous Batching Engine
     call    sv_cb_run_engine
     cmp     dword [sv_gpu_fault], 0
     jne     .gpu_fault_hold
@@ -5746,7 +5780,7 @@ muse_serve_loop:
 
 %ifdef ERGO_SERVE_MUSE_LEGACY
 .run_c1_fast:
-    ; c = 1 fast path -> zero-overhead 128/128 bit-exact CLI parity!
+    ; c = 1 path -> 128/128 bit-exact CLI parity
     mov     edi, r13d
     call    sv_execute_request
     cmp     dword [sv_gpu_fault], 0
@@ -5813,10 +5847,10 @@ muse_serve_loop:
     call    sv_slog_top
     call    sv_slog_flush
     call    sv_close_all_clients
-    push    rax
+    mov     [rsp], rax              ; closed client count
     lea     rdi, [m_fr_closed]
     call    muse_print_str
-    pop     rdi
+    mov     rdi, [rsp]
     call    muse_print_dec
     lea     rdi, [m_fr_nl]
     call    muse_print_str
@@ -5835,6 +5869,7 @@ muse_serve_loop:
     mov     eax, 2                  ; SV_RET_GPU_FAULT = 2 (hold idle, skip kfd_mgpu_fini)
 
 .ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
