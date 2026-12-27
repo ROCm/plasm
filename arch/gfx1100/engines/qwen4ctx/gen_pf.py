@@ -185,7 +185,7 @@ def q8_1_block(k, val, lane, xaddr, vt, sbase):
 # ------------------------------------------------------------------------------------------------
 GDN_TB = 16  # tokens per LDS block
 GDN_QN, GDN_KN, GDN_VL, GDN_GB = 0x0000, 0x2000, 0x4000, 0x5000
-GDN_LDS = 0x5100  # 20,736 B (<= 32 KiB -> no R9700 1 WG/CU LDS cliff; 64 WGs fill all 64 CUs!)
+GDN_LDS = 0x5100  # 20,736 B (<= 32 KiB -> no R9700 1 WG/CU LDS cliff; 64 WGs fill all 64 CUs)
 S0 = 128  # S[i] (row i of this lane's column j) lives in v[128 + i]
 
 
@@ -727,8 +727,8 @@ pf_misc_attn_dense - causal GQA over the dense f32 KV cache for n chunk rows + s
 (Plasm k_gqa_gate_fast math: online softmax in exp2 form, f32 throughout). Positions <= the dense
 cache size only; the QSA chunk attention replaces this kernel for long context.
 
-One wave per (row t, kv head kvh): the 8 q heads h = kvh*8 + r share every K/V row load (8x fewer
-loads than one wave per head). Lane L holds dims 4L..4L+3 and 128+4L..128+4L+3. Row t attends
+One wave per (row t, kv head kvh): the 8 q heads h = kvh*8 + r share every K/V row load (one load
+per kv head, not per q head). Lane L holds dims 4L..4L+3 and 128+4L..128+4L+3. Row t attends
 positions 0 .. pos0 + t. Q_r in v[64+8r..], O_r in v[128+8r..], K v[192..199], V v[200..207],
 m v[208..215], l v[216..223].
 
