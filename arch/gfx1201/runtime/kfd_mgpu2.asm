@@ -206,6 +206,7 @@ global kfd_get_num_devices
 global kfd_get_node_info
 global kfd_alloc
 global kfd_alloc_shared
+global kfd_free_buf
 global kfd_dispatch
 global kfd_enqueue
 global kfd_enqueue_pgm
@@ -1797,6 +1798,144 @@ kfd_alloc_shared:
     ret
 
 ; ----------------------------------------------------------------------------
+; Internal: kfd_free_bufrec(rbx = BufRec*) -> void
+; Single-owner BO teardown shared by kfd_free_buf and kfd_fini: unmaps from
+; GPU(s) and honors FREE-before-munmap for USERPTR vs munmap-before-FREE.
+; Preserves rbx, rbp, r12..r15.
+; ----------------------------------------------------------------------------
+kfd_free_bufrec:
+    cmp dword [fd_kfd],0
+    jl .fb_unmap_cpu_only
+
+    cmp dword [rbx + BufRec.n_devs],0
+    je .fb_after_unmap
+    mov dword [rbx + BufRec.n_success],0
+.fb_unmap_retry:
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU
+    mov rdx,rbx
+    mov eax,SYS_ioctl
+    syscall
+    cmp rax,-EINTR
+    je .fb_unmap_retry
+
+.fb_after_unmap:
+    test dword [rbx + BufRec.flags],KFD_MEM_USERPTR
+    jnz .fb_free_userptr
+
+    mov rdi,[rbx + BufRec.cpu_va]
+    test rdi,rdi
+    jz .fb_kfd_free
+    mov rsi,[rbx + BufRec.size]
+    mov eax,SYS_munmap
+    syscall
+.fb_kfd_free:
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov rdx,rbx
+    mov eax,SYS_ioctl
+    syscall
+    ret
+
+.fb_free_userptr:
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov rdx,rbx
+    mov eax,SYS_ioctl
+    syscall
+.fb_unmap_cpu_only:
+    mov rdi,[rbx + BufRec.cpu_va]
+    test rdi,rdi
+    jz .fb_ret
+    mov rsi,[rbx + BufRec.size]
+    mov eax,SYS_munmap
+    syscall
+.fb_ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_free_buf(rdi = va, rsi = size, rdx = handle, ecx = flags) -> void
+; Unmaps and frees one KFD allocation and pops it from bufs[] so kfd_fini()
+; never double-frees rolled-back allocations.
+; ----------------------------------------------------------------------------
+kfd_free_buf:
+    test rdx,rdx
+    jz .kfb_early
+    push rbx
+    push r12
+    push r13
+    sub rsp,BufRec_size         ; 48B fallback BufRec (3 pushes + 8 ret + 48 = 80B, 16B aligned)
+
+    mov r12d,[buf_count]
+.kfb_scan:
+    test r12d,r12d
+    jz .kfb_untracked
+    dec r12d
+    imul eax,r12d,BufRec_size
+    lea rbx,[bufs]
+    add rbx,rax
+    cmp [rbx + BufRec.handle],rdx
+    jne .kfb_scan
+
+    call kfd_free_bufrec
+
+    ; Remove entry r12d from bufs[] (O(1) swap-with-last for LIFO rollback)
+    mov eax,[buf_count]
+    dec eax
+    mov [buf_count],eax
+    cmp r12d,eax
+    je .kfb_done
+    imul eax,eax,BufRec_size
+    lea rsi,[bufs]
+    add rsi,rax
+    mov rdi,rbx
+    mov ecx,BufRec_size / 8
+    cld
+    rep movsq
+    jmp .kfb_done
+
+.kfb_untracked:
+    ; Fallback when bufs[] hit KFD_MAX_BUFS before this allocation
+    mov rbx,rsp
+    mov [rbx + BufRec.handle],rdx
+    mov [rbx + BufRec.size],rsi
+    mov [rbx + BufRec.flags],ecx
+    mov dword [rbx + BufRec.n_success],0
+    xor eax,eax
+    test ecx,(KFD_MEM_PUBLIC | KFD_MEM_USERPTR)
+    cmovnz rax,rdi
+    mov [rbx + BufRec.cpu_va],rax
+    mov rax,KFD_SHARED_BASE
+    cmp rdi,rax
+    jae .kfb_shared
+    mov r8,[cur_dev_ptr]
+    test r8,r8
+    jz .kfb_no_devs
+    lea rax,[r8 + KfdDev.gpu_id]
+    mov [rbx + BufRec.ids_ptr],rax
+    mov dword [rbx + BufRec.n_devs],1
+    jmp .kfb_do_fb
+.kfb_shared:
+    lea rax,[gpu_ids]
+    mov [rbx + BufRec.ids_ptr],rax
+    mov eax,[n_devs]
+    mov [rbx + BufRec.n_devs],eax
+    jmp .kfb_do_fb
+.kfb_no_devs:
+    mov qword [rbx + BufRec.ids_ptr],0
+    mov dword [rbx + BufRec.n_devs],0
+.kfb_do_fb:
+    call kfd_free_bufrec
+
+.kfb_done:
+    add rsp,BufRec_size
+    pop r13
+    pop r12
+    pop rbx
+.kfb_early:
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
 ;              edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 err)
 ; ----------------------------------------------------------------------------
@@ -2467,55 +2606,7 @@ kfd_fini:
     imul eax,r12d,BufRec_size
     lea rbx,[bufs]
     add rbx,rax
-
-    cmp dword [fd_kfd],0
-    jl .buf_unmap_cpu_only
-
-    ; UNMAP_MEMORY_FROM_GPU (BufRec starts with handle, ids_ptr, n_devs, n_success)
-    cmp dword [rbx + BufRec.n_devs],0
-    je .buf_after_unmap
-    mov dword [rbx + BufRec.n_success],0
-.unmap_retry:
-    mov edi,[fd_kfd]
-    mov esi,AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU
-    mov rdx,rbx
-    mov eax,SYS_ioctl
-    syscall
-    cmp rax,-EINTR
-    je .unmap_retry
-
-.buf_after_unmap:
-    ; For USERPTR: FREE_MEMORY_OF_GPU before munmap; for normal BO: munmap then FREE
-    test dword [rbx + BufRec.flags],KFD_MEM_USERPTR
-    jnz .buf_free_userptr
-
-    mov rdi,[rbx + BufRec.cpu_va]
-    test rdi,rdi
-    jz .buf_kfd_free
-    mov rsi,[rbx + BufRec.size]
-    mov eax,SYS_munmap
-    syscall
-.buf_kfd_free:
-    mov edi,[fd_kfd]
-    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
-    mov rdx,rbx                 ; [rbx+0] = handle
-    mov eax,SYS_ioctl
-    syscall
-    jmp .buf_lp
-
-.buf_free_userptr:
-    mov edi,[fd_kfd]
-    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
-    mov rdx,rbx
-    mov eax,SYS_ioctl
-    syscall
-.buf_unmap_cpu_only:
-    mov rdi,[rbx + BufRec.cpu_va]
-    test rdi,rdi
-    jz .buf_lp
-    mov rsi,[rbx + BufRec.size]
-    mov eax,SYS_munmap
-    syscall
+    call kfd_free_bufrec
     jmp .buf_lp
 
 .close_drms:

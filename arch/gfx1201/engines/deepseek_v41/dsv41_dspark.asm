@@ -88,11 +88,7 @@ global dsv41_step_verify
 global dsv41_dspark_finish_verify
 global dsv41_dspark_choose_width
 
-; ============================================================================
-; Internal: ds_agg_ssd_reads(ctx [rdi]) -> rax
-; ============================================================================
-; Returns aggregate (ssd_reads + h2d_copies) in rax and aggregate Pool A
-; loading_cnt in edx across all buckets (P1-1 GL2_INV barrier tracking).
+; ds_agg_ssd_reads(ctx [rdi]) -> rax, edx; see dsv41_forward.asm:eng_agg_ssd_reads
 ds_agg_ssd_reads:
     xor eax, eax
     xor edx, edx
@@ -1577,7 +1573,7 @@ dsv41_step_verify:
     mov r8,  [rbx + Dsv41Ctx.ds_engram_raw_s_va]
     call engram_table_submit_async
     test eax, eax
-    js .vfy_eng_sub1
+    js .vfy_err_dispatch
     or dword [rbx + Dsv41Ctx.engram_async_mask], 1
 
 .vfy_eng_sub1:
@@ -1617,7 +1613,7 @@ dsv41_step_verify:
     mov r8,  [rbx + Dsv41Ctx.ds_engram_raw_s1_va]
     call engram_table_submit_async
     test eax, eax
-    js .vfy_embed
+    js .vfy_err_dispatch
     or dword [rbx + Dsv41Ctx.engram_async_mask], 2
 
     ; 2. Batched embed (pf_glue mode=0, B) -> ds_vfy_x_hc, ds_vfy_cpre_a
@@ -1879,7 +1875,7 @@ dsv41_step_verify:
     mov rdi, [rsp + 0x2B8]
     call engram_table_reap_async
     test eax, eax
-    js .vfy_target_cap
+    js .vfy_err_dispatch
     sfence
 
     ; Batched MXFP8 dequant (pf_glue mode=4, sub=0; uncached GTT -> barrier=1)
@@ -2982,6 +2978,8 @@ dsv41_step_verify:
     call dsv41_weights_prefetch_batch
     test eax, eax
     js .vfy_err_dispatch
+    mov eax, [rsp + 0x028]
+    mov [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], eax
 
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [rsp + 0x068]
@@ -2991,8 +2989,6 @@ dsv41_step_verify:
     call dsv41_weights_resolve_batch
     test eax, eax
     js .vfy_err_dispatch
-    mov eax, [rsp + 0x028]
-    mov [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], eax
 
     ; P1-1: emit barrier=3 (GL2_INV) whenever ssd_reads + h2d_copies advanced OR
     ; any Pool A H2D copy is still in flight; only advance last_io_seq once in_flight == 0.

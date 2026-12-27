@@ -1581,7 +1581,7 @@ engram_table_open:
     mov rax, [rsp + DSV41_STAT_SIZE_OFF]
     mov [rbx + EngramTable.file_size], rax
 
-    ; Allocate 4 KiB-aligned bounce buffer (ENGRAM_BOUNCE_BYTES = 1 MiB)
+    ; Allocate 4 KiB-aligned bounce buffer (ENGRAM_BOUNCE_BYTES = 2 MiB)
     mov eax, DSV41_SYS_mmap
     xor edi, edi
     mov rsi, ENGRAM_BOUNCE_BYTES
@@ -1925,15 +1925,26 @@ engram_read_wave:
 
 .erw_enter_err:
     ; Roll back unsubmitted SQEs from sq_tail so ring stays synced
+    mov dword [rbp - 0x4C], 1
+    test r15d, r15d
+    jz .erw_enter_abort             ; failure during pure GETEVENTS reap: drain visible CQEs once & abort
     mov r12, [rbx + EngramTable.uring_sq_tail]
     mov eax, [r12]
     sub eax, r15d
     mov [r12], eax
     sub r13d, r15d                  ; only reap SQEs that were actually submitted
     xor r15d, r15d
-    mov dword [rbp - 0x4C], 1
     cmp r13d, 0
     jle .erw_err_read
+    jmp .erw_ur_reap
+.erw_enter_abort:
+    mov r8, [rbx + EngramTable.uring_cq_head]
+    mov r9, [rbx + EngramTable.uring_cq_tail]
+    mov edx, [r9]
+    lfence
+    sfence
+    mov [r8], edx                   ; consume any already-visible CQEs once
+    jmp .erw_err_read
 
 .erw_ur_reap:
     mov r8, [rbx + EngramTable.uring_cq_head]
@@ -2311,7 +2322,7 @@ engram_table_read_rows:
 ;                               u32 n_rows [edx], void *dst_w [rcx], void *dst_s [r8])
 ; Non-blocking Engram prefetch:
 ;   - Probes 8-way RowCache (copies hits immediately via rep movsq)
-;   - Deduplicates wave 0 misses (up to 64 unique rows)
+;   - Deduplicates wave 0 misses (up to 128 unique rows)
 ;   - When io_uring is active, queues IORING_OP_READ SQEs and submits with
 ;     io_uring_enter(to_submit, min_complete=0, flags=0) (non-blocking)
 ;   - Returns >= 0 pending count (0 if 100% cache hit), or < 0 error code.
@@ -2396,7 +2407,7 @@ engram_table_submit_async:
     jmp .esa_am_lp
 
 .esa_dedup_w0:
-    ; Collect up to 64 distinct row IDs for wave 0
+    ; Collect up to 128 distinct row IDs for wave 0
     xor r13d, r13d                  ; n_uniq = 0
     xor r14d, r14d                  ; wave_end = 0
     mov r15d, [rbx + ET_ASYNC_NMISS]
@@ -2662,15 +2673,26 @@ engram_table_reap_async:
     jmp .era_ur_reap
 
 .era_enter_err:
+    mov dword [rbp - 0x3C], 1
+    test r15d, r15d
+    jz .era_enter_abort             ; failure during pure GETEVENTS reap: drain visible CQEs once & abort
     mov r8, [rbx + EngramTable.uring_sq_tail]
     mov eax, [r8]
     sub eax, r15d
     mov [r8], eax
     sub r13d, r15d
     xor r15d, r15d
-    mov dword [rbp - 0x3C], 1
     cmp r13d, 0
     jle .era_err_read
+    jmp .era_ur_reap
+.era_enter_abort:
+    mov r8, [rbx + EngramTable.uring_cq_head]
+    mov r9, [rbx + EngramTable.uring_cq_tail]
+    mov edx, [r9]
+    lfence
+    sfence
+    mov [r8], edx                   ; consume any already-visible CQEs once
+    jmp .era_err_read
 
 .era_ur_reap:
     mov r8, [rbx + EngramTable.uring_cq_head]

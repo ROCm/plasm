@@ -193,11 +193,8 @@ ws_update_live_va:
 .uva_done:
     ret
 
-; ============================================================================
-; Internal: ws_pool_alloc_slot(WsEngine *ws [rdi], WsPool *pool [rsi], u32 is_vram [edx]) -> i32
-; Allocates an EMPTY slot or evicts the oldest READY slot with pin_cnt == 0.
-; Returns slot index >= 0, or -1 if all slots are pinned/loading.
-; ============================================================================
+; ws_pool_alloc_slot(ws [rdi], pool [rsi], is_vram [edx]) -> slot | -1
+; Reuses bump / hole slots before evicting oldest unpinned LRU victim.
 ws_pool_alloc_slot:
     push rbx
     push r12
@@ -1277,13 +1274,8 @@ ws_ssd_queue_seg:
     pop rbx
     ret
 
-; ============================================================================
-; Internal: ws_host_slot_complete(WsEngine *ws [rdi], u32 host_slot [esi],
-;                                 u32 io_err [edx])
-; Decrements io_pending on a LOADING Pool B slot; when 0, either aborts the
-; slot to WS_SLOT_EMPTY (if any segment erred) or transitions LOADING -> READY,
-; drops the SSD I/O pin, links MRU, and updates live_va.
-; ============================================================================
+; ws_host_slot_complete(ws [rdi], host_slot [esi], io_err [edx])
+; Finalizes Pool B slot I/O: aborts on error, else publishes LRU + live_va.
 ws_host_slot_complete:
     push rbx
     push r12
@@ -1414,13 +1406,8 @@ ws_host_slot_complete:
     pop rbx
     ret
 
-; ============================================================================
-; Internal: ws_release_host_slot(WsEngine *ws [rdi], u32 rec_id [esi])
-; Exclusive Pool A / Pool B hierarchy (Mode 2 SSD->RAM->VRAM only):
-; Once rec_id is READY in Pool A VRAM and its Pool B slot has pin_cnt == 0
-; (and is not permanent), immediately free the Pool B slot back to EMPTY so
-; Pool B never wastes RAM holding duplicates of VRAM-resident experts.
-; ============================================================================
+; ws_release_host_slot(ws [rdi], rec_id [esi])
+; Mode 2 exclusive hierarchy: drops unpinned Pool B copy once Pool A holds rec_id.
 ws_release_host_slot:
     cmp dword [rdi + WsEngine.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
     jne .rhs_done
@@ -1813,14 +1800,9 @@ ws_pool_alloc_empty_only:
     mov eax, -1
     ret
 
-; ============================================================================
-; Internal: ws_try_promote_vram(WsEngine *ws [rdi], u32 rec_id [esi]) -> i32
-; Promotes a Pool B READY record into Pool A VRAM via copy_submit.
-; In Mode 2 exclusive hierarchy, if Pool A must evict an unpinned victim V with
-; host_slot == WS_NONE and Pool B has an EMPTY slot, demotes V via D2H copy +
-; copy_flush BEFORE overwriting va_V with H2D to keep V resident in Pool B.
-; Returns 1 if promotion submitted, 0 if skipped/backpressure/already in Pool A.
-; ============================================================================
+; ws_try_promote_vram(ws [rdi], rec_id [esi]) -> 1 submitted | 0 skipped
+; Promotes Pool B -> Pool A; in Mode 2 D2H-demotes an evicted Pool A victim
+; into an unused Pool B slot and flushes Queue #2 before overwriting VRAM.
 ws_try_promote_vram:
     push rbx
     push r12
@@ -1860,6 +1842,11 @@ ws_try_promote_vram:
     je .pr_alloc_vram
     mov eax, [rbx + WsEngine.pool_vram + WsPool.free_next]
     cmp eax, [rbx + WsEngine.pool_vram + WsPool.num_slots]
+    jb .pr_alloc_vram
+    ; Match ws_pool_alloc_slot:.chk_reuse_empty: skip D2H demotion if a hole exists below free_next
+    mov ecx, [rbx + WsEngine.pool_vram + WsPool.ready_cnt]
+    add ecx, [rbx + WsEngine.pool_vram + WsPool.loading_cnt]
+    cmp ecx, eax
     jb .pr_alloc_vram
     ; Peek Pool A LRU tail for first unpinned victim
     mov ecx, [rbx + WsEngine.pool_vram + WsPool.lru_tail]
@@ -2147,13 +2134,8 @@ ws_prefetch_h2d_only:
     pop rbx
     ret
 
-; ============================================================================
-; i32 ws_prefetch_batch(WsEngine *ws [rdi], const u32 *rec_ids [rsi],
-;                       u32 count [edx], u32 flags [ecx])
-; Pins every record in rec_ids, queues SSD reads (Pool B misses) and/or H2D
-; promotions (Pool A misses), then flushes io_uring + copy queue once.
-; Returns 0 on success, -1 if a pool is completely full of pinned slots.
-; ============================================================================
+; ws_prefetch_batch(ws [rdi], rec_ids [rsi], n [edx], flags [ecx]) -> 0 | -1
+; Pins recs, queues SSD/H2D transfers, and flushes once; rolls back on error.
 ws_prefetch_batch:
     push rbx
     push r12
@@ -2588,12 +2570,8 @@ ws_prefetch_batch:
     pop rbx
     ret
 
-; ============================================================================
-; i32 ws_wait_batch(WsEngine *ws [rdi], const u32 *rec_ids [rsi],
-;                   u32 count [edx], u32 flags [ecx], u64 *out_vas [r8])
-; Waits until every record in rec_ids is READY (performing Pool B -> Pool A
-; promotion for newly-landed SSD records when requested) and writes live VAs.
-; ============================================================================
+; ws_wait_batch(ws [rdi], rec_ids [rsi], n [edx], flags [ecx], out_vas [r8]) -> 0 | -1
+; Waits for SSD/D2H/H2D readiness, promotes newly-landed recs if requested, writes VAs.
 ws_wait_batch:
     push rbx
     push r12
@@ -2867,10 +2845,8 @@ ws_wait_batch:
     pop rbx
     ret
 
-; ============================================================================
-; void ws_unpin_batch(WsEngine *ws [rdi], const u32 *rec_ids [rsi], u32 count [edx])
-; Drops active compute pins held by a batch after GPU layer execution finishes.
-; ============================================================================
+; ws_unpin_batch(ws [rdi], rec_ids [rsi], n [edx])
+; Drops compute pins after GPU layer execution finishes.
 ws_unpin_batch:
     mov r8, [rdi + WsEngine.recs]
     xor ecx, ecx

@@ -75,9 +75,6 @@ $(BUILD)/k_dsv41_qk_rope_kv_store.bin: kernels_attn/k_dsv41_qk_rope_kv_store.asm
 $(BUILD)/k_dsv41_index_score_topk.bin: kernels_attn/k_dsv41_index_score_topk.asm | $(BUILD)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -Ikernels_attn/ $< -o $@
 
-$(BUILD)/k_dsv41_csa_attn.bin: kernels_attn/k_dsv41_csa_attn.asm | $(BUILD)
-	$(NASM) $(KBINFLAGS) $(ISA_INC) -Ikernels_attn/ $< -o $@
-
 $(BUILD)/k_dsv41_csa_split_merge.bin: kernels_attn/k_dsv41_csa_split_merge.asm | $(BUILD)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -Ikernels_attn/ $< -o $@
 

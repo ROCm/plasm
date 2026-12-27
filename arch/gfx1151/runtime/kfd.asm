@@ -198,6 +198,7 @@ global kfd_eprint_hex64
 global kfd_queue_start
 global kfd_queue_create
 global kfd_alloc
+global kfd_free_buf
 global kfd_dispatch
 global kfd_enqueue
 global kfd_kick
@@ -1149,6 +1150,79 @@ kfd_alloc:
     call kfd_eprint_str
     xor eax,eax
     xor edx,edx
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_free_buf(rdi = va, rsi = size, rdx = handle, ecx = flags) -> void
+; Unmaps from GPU and frees one allocation (FREE before munmap for USERPTR).
+; ----------------------------------------------------------------------------
+kfd_free_buf:
+    test rdx,rdx
+    jz .early
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp,24
+    mov rbx,rdi                 ; va
+    mov r12,rsi                 ; size
+    mov r13,rdx                 ; handle
+    mov r14d,ecx                ; flags
+
+    mov [rsp+0],r13
+    lea rax,[gpu_id]
+    mov [rsp+8],rax
+    mov dword [rsp+16],1
+    mov dword [rsp+20],0
+.unmap_retry:
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU
+    mov rdx,rsp
+    mov eax,SYS_ioctl
+    syscall
+    cmp rax,-4                  ; -EINTR
+    je .unmap_retry
+
+    test r14d,0x00000004        ; KFD_MEM_USERPTR
+    jnz .free_userptr
+
+    test r14d,KFD_MEM_PUBLIC
+    jz .kfd_free
+    test rbx,rbx
+    jz .kfd_free
+    mov rdi,rbx
+    mov rsi,r12
+    mov eax,SYS_munmap
+    syscall
+.kfd_free:
+    mov [rsp+0],r13
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov rdx,rsp
+    mov eax,SYS_ioctl
+    syscall
+    jmp .done
+
+.free_userptr:
+    mov [rsp+0],r13
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov rdx,rsp
+    mov eax,SYS_ioctl
+    syscall
+    test rbx,rbx
+    jz .done
+    mov rdi,rbx
+    mov rsi,r12
+    mov eax,SYS_munmap
+    syscall
+.done:
+    add rsp,24
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.early:
     ret
 
 ; ----------------------------------------------------------------------------

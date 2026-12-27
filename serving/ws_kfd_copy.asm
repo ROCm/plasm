@@ -28,6 +28,7 @@ default rel
 %define WS_COPY_CWSR_ALLOC_SZ   0x1d57000       ; matches gfx1201 kfd.asm
 %define WS_COPY_CWSR_SIZE       0x1d47000
 %define WS_COPY_CTL_STACK_SZ    0x7000
+%define WS_COPY_TIMEOUT_NS      15000000000     ; 15 s monotonic wait deadline
 
 struc WsKfdCopy
     .fd_kfd:            resd 1      ; +0x00
@@ -55,7 +56,31 @@ endstruc                            ; 128 bytes
 extern kfd_alloc
 extern kfd_get_device_info
 
+section .rodata
+
+m_ws_copy_timeout:  db '[ws_kfd_copy] timeout waiting for copy queue', 10
+m_ws_copy_timeout_len equ $ - m_ws_copy_timeout
+
 section .text
+
+ws_copy_mono_ns:
+    sub rsp, 24
+    mov edi, CLOCK_MONOTONIC
+    mov rsi, rsp
+    mov eax, SYS_clock_gettime
+    syscall
+    imul rax, [rsp], 1000000000
+    add rax, [rsp + 8]
+    add rsp, 24
+    ret
+
+ws_copy_log_timeout:
+    mov edi, 2
+    lea rsi, [m_ws_copy_timeout]
+    mov edx, m_ws_copy_timeout_len
+    mov eax, SYS_write
+    syscall
+    ret
 
 global ws_kfd_copy_init
 global ws_kfd_copy_submit
@@ -302,10 +327,12 @@ ws_kfd_copy_init:
 ; ============================================================================
 ws_kfd_copy_submit:
     push rbx
+    push rbp
     push r12
     push r13
     push r14
-    sub rsp, 8                      ; 16-byte stack alignment for call ws_kfd_copy_flush
+    push r15
+    sub rsp, 8                      ; 16-byte stack alignment for calls
     mov rbx, rdi
     mov r12, rsi                    ; src_va
     mov r13, rdx                    ; dst_va
@@ -320,15 +347,32 @@ ws_kfd_copy_submit:
     mov rdi, rbx
     call ws_kfd_copy_flush
 .sub_drain_wrap:
-    ; P0-6: drain in-flight GPU jobs before wrapping va_jobs cursor back to 0
+    ; Drain in-flight GPU jobs before wrapping va_jobs cursor back to 0
     mov r8, [rbx + WsKfdCopy.va_sig]
     mov r9, [rbx + WsKfdCopy.next_ticket]
+    lfence
+    cmp [r8], r9
+    jae .sub_wrap
+    call ws_copy_mono_ns
+    mov r15, WS_COPY_TIMEOUT_NS
+    add r15, rax
+    xor ebp, ebp
 .sub_wrap_wait:
+    mov r8, [rbx + WsKfdCopy.va_sig]
+    mov r9, [rbx + WsKfdCopy.next_ticket]
     lfence
     cmp [r8], r9
     jae .sub_wrap
     pause
-    jmp .sub_wrap_wait
+    inc ebp
+    test ebp, 4095
+    jnz .sub_wrap_wait
+    call ws_copy_mono_ns
+    cmp rax, r15
+    jb .sub_wrap_wait
+    call ws_copy_log_timeout
+    xor eax, eax
+    jmp .sub_ret
 .sub_wrap:
     mov dword [rbx + WsKfdCopy.job_cursor], 0
     mov dword [rbx + WsKfdCopy.open_start], 0
@@ -360,10 +404,13 @@ ws_kfd_copy_submit:
     mov [rbx + WsKfdCopy.next_ticket], rax
     mov [rbx + WsKfdCopy.open_last_ticket], rax
 
+.sub_ret:
     add rsp, 8
+    pop r15
     pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret
 
@@ -376,27 +423,49 @@ ws_kfd_copy_submit:
 ws_kfd_copy_flush:
     push rbx
     push r12
+    push r13
+    push r14
+    push r15
     mov rbx, rdi
     mov r12d, [rbx + WsKfdCopy.open_count]
     test r12d, r12d
     jz .fl_done
 
-    ; P0-6: bound already-flushed in-flight Queue #2 tickets (< 128) so va_kargs (256) and
-    ; PM4 ring (512 flushes) can never wrap onto live GPU packets. Subtract open_count so an
-    ; unsubmitted batch of >= 128 jobs can never deadlock waiting on itself.
+    ; Bound already-flushed in-flight Queue #2 tickets (< 128) so va_kargs (256) and
+    ; PM4 ring (512 flushes) never wrap onto live GPU packets. Subtract open_count so an
+    ; unsubmitted batch of >= 128 jobs never deadlocks waiting on itself.
     mov r8, [rbx + WsKfdCopy.va_sig]
-    mov r9, [rbx + WsKfdCopy.open_last_ticket]
+    mov r13, [rbx + WsKfdCopy.open_last_ticket]
     mov eax, r12d
-    sub r9, rax                     ; highest already-flushed ticket
-.fl_bp_wait:
+    sub r13, rax                    ; highest already-flushed ticket
     lfence
-    mov rax, r9
+    mov rax, r13
+    sub rax, [r8]
+    jbe .fl_bp_ok
+    cmp rax, 128
+    jb .fl_bp_ok
+    call ws_copy_mono_ns
+    mov r15, WS_COPY_TIMEOUT_NS
+    add r15, rax
+    xor r14d, r14d
+.fl_bp_wait:
+    mov r8, [rbx + WsKfdCopy.va_sig]
+    lfence
+    mov rax, r13
     sub rax, [r8]
     jbe .fl_bp_ok
     cmp rax, 128
     jb .fl_bp_ok
     pause
-    jmp .fl_bp_wait
+    inc r14d
+    test r14d, 4095
+    jnz .fl_bp_wait
+    call ws_copy_mono_ns
+    cmp rax, r15
+    jb .fl_bp_wait
+    call ws_copy_log_timeout
+    mov dword [rbx + WsKfdCopy.open_count], 0
+    jmp .fl_done
 .fl_bp_ok:
 
     ; Populate kernarg slot: { jobs_ptr, n_jobs, wgs_shift }
@@ -498,6 +567,9 @@ ws_kfd_copy_flush:
     sfence
 
 .fl_done:
+    pop r15
+    pop r14
+    pop r13
     pop r12
     pop rbx
     ret
@@ -517,6 +589,8 @@ ws_kfd_copy_done:
 ; ============================================================================
 ws_kfd_copy_fini:
     push rbx
+    push r12
+    push r13
     sub rsp, 16
     mov rbx, rdi
     test rbx, rbx
@@ -534,12 +608,27 @@ ws_kfd_copy_fini:
     test r8, r8
     jz .fi_destroy
     mov r9, [rbx + WsKfdCopy.next_ticket]
+    lfence
+    cmp [r8], r9
+    jae .fi_destroy
+    call ws_copy_mono_ns
+    mov r12, WS_COPY_TIMEOUT_NS
+    add r12, rax
+    xor r13d, r13d
 .fi_wait:
+    mov r8, [rbx + WsKfdCopy.va_sig]
+    mov r9, [rbx + WsKfdCopy.next_ticket]
     lfence
     cmp [r8], r9
     jae .fi_destroy
     pause
-    jmp .fi_wait
+    inc r13d
+    test r13d, 4095
+    jnz .fi_wait
+    call ws_copy_mono_ns
+    cmp rax, r12
+    jb .fi_wait
+    call ws_copy_log_timeout
 
 .fi_destroy:
     mov eax, [rbx + WsKfdCopy.queue_id]
@@ -563,6 +652,8 @@ ws_kfd_copy_fini:
 
 .fi_done:
     add rsp, 16
+    pop r13
+    pop r12
     pop rbx
     ret
 

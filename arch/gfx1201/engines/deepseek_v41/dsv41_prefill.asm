@@ -3073,19 +3073,9 @@ dsv41_prefill_chunk:
     ret
 
 ; ============================================================================
-; LM PREFILL ENGINE (dsv41_prefill_layer_major)
-;
-; Processes L=0..39 across all N tokens before advancing to L+1 so each
-; routed MoE expert is read at most once per run.
-; Resident Pool A/B hits run directly from their live VAs with WS_FLAG_NO_PROMOTE;
-; cold SSD misses stream through a constant-size double-buffered 2x8 Transient
-; Prefill Slab (io_uring O_DIRECT zero-copy on unified APU, io_uring O_DIRECT
-; anonymous bounce + rep movsq on discrete VM_PFNMAP) without evicting Pool A/B
-; ============================================================================
-
-; ============================================================================
 ; lm_uring_init() -> eax (0 ok, -1 uses pread64; see serving/weight_stream.asm)
-; Creates a 128-entry ring for the slab.
+; Creates a 128-entry ring for the Layer-Major prefill slab (each routed expert
+; read at most once per macro-chunk; resident Pool A/B hits stay untouched).
 ; ============================================================================
 lm_uring_init:
     push rbx
@@ -4350,6 +4340,22 @@ lm_slab_submit:
     xor eax, eax
     jmp .ret
 .err:
+    ; Roll back any unsubmitted SQEs from sq_tail, pending_sq, and half inflight count
+    mov ecx, [g_lm_ur_pending_sq]
+    test ecx, ecx
+    jz .err_done
+    mov r8, [g_lm_ur_sq_tail]
+    sub [r8], ecx
+    sfence
+    mov dword [g_lm_ur_pending_sq], 0
+    mov eax, [rsp + 0]              ; half (0 or 1)
+    mov edx, [g_lm_slab_half_inflight + rax*4]
+    sub edx, ecx
+    jge .err_inf_ok
+    xor edx, edx
+.err_inf_ok:
+    mov [g_lm_slab_half_inflight + rax*4], edx
+.err_done:
     mov eax, -1
 .ret:
     add rsp, 56
@@ -7502,19 +7508,27 @@ dsv41_prefill_layer_major_pos:
     mov esi, 20
     call pf_ensure_karg_room
 
+    mov eax, [rsp + 0x1368]         ; pos0
+    shl rax, 10                     ; pos0 * 1024
     mov ecx, [rsp + 0x0000]         ; N
     shl rcx, 10                     ; N * 1024
     mov rdi, rbx
     mov rsi, [rbx + Dsv41Ctx.comp_kv_va + 3*8]
+    add rsi, rax
     mov rdx, [rbx + Dsv41Ctx.hop_comp_kv3_va]
+    add rdx, rax
     mov r8d, 1
     call eng_pp2_copy
 
+    mov eax, [rsp + 0x1368]         ; pos0
+    shl rax, 8                      ; pos0 * 256
     mov ecx, [rsp + 0x0000]
     shl rcx, 8                      ; N * 256
     mov rdi, rbx
     mov rsi, [rbx + Dsv41Ctx.idx_k_va + 3*8]
+    add rsi, rax
     mov rdx, [rbx + Dsv41Ctx.hop_idx_k3_va]
+    add rdx, rax
     xor r8d, r8d
     call eng_pp2_copy
 
@@ -7569,19 +7583,27 @@ dsv41_prefill_layer_major_pos:
     mov edx, [rsp + 0x0058]         ; tok_start
     call lm_pp2_swap
 
+    mov eax, [rsp + 0x1368]         ; pos0
+    shl rax, 10                     ; pos0 * 1024
     mov ecx, [rsp + 0x0000]
     shl rcx, 10
     mov rdi, rbx
     mov rsi, [rbx + Dsv41Ctx.hop_comp_kv3_va]
+    add rsi, rax
     mov rdx, [rbx + Dsv41Ctx.comp_kv_va + 3*8]
+    add rdx, rax
     mov r8d, 3                      ; GL2_ONLY INV so Card 1 reads fresh hop data
     call eng_pp2_copy
 
+    mov eax, [rsp + 0x1368]         ; pos0
+    shl rax, 8                      ; pos0 * 256
     mov ecx, [rsp + 0x0000]
     shl rcx, 8
     mov rdi, rbx
     mov rsi, [rbx + Dsv41Ctx.hop_idx_k3_va]
+    add rsi, rax
     mov rdx, [rbx + Dsv41Ctx.idx_k_va + 3*8]
+    add rdx, rax
     xor r8d, r8d
     call eng_pp2_copy
 
@@ -8499,9 +8521,22 @@ dsv41_prefill_layer_major_pos:
     mov dword [rax + 0x58], (DSV41_WIN_RING_CAP << 16) | DSV41_SLIDING_WIN
     mov dword [rax + 0x5C], 6
     mov dword [rax + 0x60], 0
-    mov edx, [rsp + 0x0058]         ; floor_pos = 0 (L0..19) or chunk_pos0 + tok_start (CED tail)
+    mov edx, [rsp + 0x0058]         ; floor_pos = 0 (L0..19) or pos0 + tok_start (L20..39 under CED)
     test edx, edx
-    jz .a_csa_flr_ok
+    jnz .a_csa_flr_add
+    cmp r14d, DSV41_CED_SPLIT_LAYER
+    jb .a_csa_flr_ok
+    cmp dword [rsp + 0x1368], 0
+    je .a_csa_flr_ok
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Ctx.pp2], 0
+    jne .a_csa_flr_add
+%endif
+    cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_N_LAYERS
+    jne .a_csa_flr_ok
+    cmp dword [rbx + Dsv41Ctx.no_ced], 0
+    jne .a_csa_flr_ok
+.a_csa_flr_add:
     add edx, [rsp + 0x1368]
 .a_csa_flr_ok:
     shl edx, 1
@@ -8909,10 +8944,7 @@ dsv41_prefill_layer_major_pos:
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     PF_PROF_T0
 
-    ; ------------------------------------------------------------------------
-    ; 3e. SINGLE-PASS LAYER-MAJOR MoE ACROSS ALL N TOKENS
-    ;     Every expert read AT MOST ONCE; Pool A/B hot caches 100% preserved
-    ; ------------------------------------------------------------------------
+    ; 3e. Single-pass MoE: each routed expert loaded once; Pool A/B preserved
     ; Global CSR over all 6 * N router assignments
     lea rdi, [rsp + 0x0060]
     xor eax, eax

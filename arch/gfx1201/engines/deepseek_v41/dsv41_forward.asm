@@ -1204,12 +1204,8 @@ eng_widen_dense_f32:
 .done:
     ret
 
-; ============================================================================
-; Internal: eng_agg_ssd_reads(ctx [rdi]) -> rax
-; Returns total aggregate Pool B SSD reads across all 3 size buckets.
-; ============================================================================
-; Returns aggregate (ssd_reads + h2d_copies) in rax and aggregate Pool A
-; loading_cnt in edx across all buckets (P1-1 GL2_INV barrier tracking).
+; eng_agg_ssd_reads(ctx [rdi]) -> rax = sum(ssd_reads + h2d_copies), edx = loading_cnt
+; Tracks GL2_INV barrier freshness across all size buckets.
 eng_agg_ssd_reads:
     xor eax, eax
     xor edx, edx
@@ -2010,12 +2006,14 @@ dsv41_ctx_init:
 .pfc_ok:
     mov [rbx + Dsv41Ctx.pf_chunk], eax
 
-    ; Resolve max_seq (default 4096, round up to multiple of 64, min 128)
+    ; Resolve max_seq (default 4096, round up to multiple of 64, min 128, max 1048576)
     mov eax, [r12 + Dsv41InitCfg.max_seq]
     test eax, eax
     jnz .ms_chk
     mov eax, DSV41_DEFAULT_MAX_SEQ
 .ms_chk:
+    cmp eax, 1048576
+    ja .err_param
     cmp eax, 128
     jae .ms_al
     mov eax, 128
@@ -3254,7 +3252,7 @@ dsv41_step_token:
     mov r8,  [rbx + Dsv41Ctx.engram_raw_s_va]
     call engram_table_submit_async
     test eax, eax
-    js .eng_sub_m1
+    js .err_dispatch
     or dword [rbx + Dsv41Ctx.engram_async_mask], 1
 
 .eng_sub_m1:
@@ -3270,7 +3268,7 @@ dsv41_step_token:
     mov r8,  [rbx + Dsv41Ctx.engram_raw_s1_va]
     call engram_table_submit_async
     test eax, eax
-    js .embed_stage
+    js .err_dispatch
     or dword [rbx + Dsv41Ctx.engram_async_mask], 2
 
     ; 2. Embed token -> x_hc[4, 5120] + cpre_a = {1, 0, 0, 0}
@@ -3511,7 +3509,7 @@ dsv41_step_token:
     mov rdi, [rsp + 0x90]
     call engram_table_reap_async
     test eax, eax
-    js .attn_hc_pre                 ; fail-open on read error
+    js .err_dispatch
     sfence
     DEC_PROF_ACC_NOSYNC PROF_DEC_ENGRAM_IO
 
@@ -4421,6 +4419,7 @@ dsv41_step_token:
     call dsv41_weights_prefetch_batch
     test eax, eax
     js .err_dispatch
+    mov dword [rbx + Dsv41Ctx.has_prev_pins], 1
 
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [rsp + 0x50]
@@ -4430,7 +4429,6 @@ dsv41_step_token:
     call dsv41_weights_resolve_batch
     test eax, eax
     js .err_dispatch
-    mov dword [rbx + Dsv41Ctx.has_prev_pins], 1
 
     ; P1-1: emit barrier=3 (GL2_INV) whenever ssd_reads + h2d_copies advanced OR
     ; any Pool A H2D copy is still in flight; only advance last_io_seq once in_flight == 0.

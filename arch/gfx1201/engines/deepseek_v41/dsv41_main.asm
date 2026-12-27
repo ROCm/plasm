@@ -1477,8 +1477,7 @@ _start:
     cmp dword [rsp + 0xB4], 0
     je .pf_chunk_start
 %ifdef GFX1151
-    ; Cap Layer-Major macro-chunk to 2048 tokens on unified APU so g_lm_gpu_va stays
-    ; <= 245 MiB across 4K/8K/16K+ prompts (keeps 100% Pool B + MTP cleanly inside GTT cap)
+    ; Cap APU macro-chunk to 2048 so g_lm_gpu_va <= 245 MiB inside GTT cap
     xor r15d, r15d                  ; pos0 = 0
 .pf_lm_lp:
     mov r14, [rsp + 0x28]           ; n_prompt
@@ -2077,7 +2076,7 @@ _start:
     lea rdi, [s_mem_end]
     call m_eprint
 
-    ; Streaming Pool A / Pool B / SSD stats (aggregated across active buckets)
+    ; Streaming Pool A / Pool B / SSD counters
     lea rdi, [g_ctx + Dsv41Ctx.weights]
     lea rsi, [g_ws_stats]
     call dsv41_weights_get_stats

@@ -76,8 +76,10 @@ default rel
 
 ; --- External Plasm zero-libc dependencies ---
 extern kfd_alloc
+extern ws_alloc_contig
 %ifndef GFX1151
 extern kfd_alloc_shared
+extern kfd_free_buf
 extern kfd_set_device
 extern kfd_hdp_flush
 %endif
@@ -339,89 +341,50 @@ wl_join_1digit_path:
     pop rbx
     ret
 
-; ============================================================================
-; wl_alloc_contig(rdi, esi) -> rax (0 fail); see serving/ws_bridge.asm:ws_alloc_contig
-; ============================================================================
+; wl_alloc_contig(rdi, esi) -> rax (0 fail); delegates to serving/ws_bridge.asm:ws_alloc_contig
 wl_alloc_contig:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    mov r12, rdi
-    add r12, 0xFFFF
-    and r12, -0x10000
-    test r12, r12
-    jz .fail
-    mov r13d, esi                   ; kfd_flags
-    xor r14d, r14d                  ; base_va
-    xor r15d, r15d                  ; expected next_va
-.lp:
-    mov rdi, WL_GIB_CHUNK
-    cmp r12, rdi
-    cmovb rdi, r12
-    mov rbx, rdi                    ; chunk size
-    mov esi, r13d
-    call kfd_alloc
-    test rax, rax
-    jz .fail
-    test r14, r14
-    jnz .chk
-    mov r14, rax
-    mov r15, rax
-    jmp .nx
-.chk:
-    cmp rax, r15
-    jne .fail
-.nx:
-    add r15, rbx
-    sub r12, rbx
-    jnz .lp
-    mov rax, r14
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.fail:
-    xor eax, eax
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
+    jmp ws_alloc_contig
 
-; ============================================================================
-; wl_alloc_contig_shared(rdi, esi) -> rax; shared-GPU variant of wl_alloc_contig
-; ============================================================================
+; wl_alloc_contig_shared(rdi, esi) -> rax; shared-GPU variant with kfd_free_buf rollback
+%define WL_AC_MAX_CHUNKS        256
 wl_alloc_contig_shared:
 %ifdef GFX1151
     jmp wl_alloc_contig
 %else
     push rbx
+    push rbp
     push r12
     push r13
     push r14
     push r15
+    ; Stack: [0]=n_chunks, [8..8+256*24-1]=chunks[i]{va, size, handle} (6 pushes+8+6152=6208, 16B aligned)
+    sub rsp, 8 + WL_AC_MAX_CHUNKS * 24
     mov r12, rdi
     add r12, 0xFFFF
     and r12, -0x10000
     test r12, r12
-    jz .sfail
+    jz .sfail_early
     mov r13d, esi                   ; kfd_flags
     xor r14d, r14d                  ; base_va
     xor r15d, r15d                  ; expected next_va
+    mov qword [rsp + 0], 0          ; n_chunks = 0
 .slp:
+    mov rbp, [rsp + 0]
+    cmp rbp, WL_AC_MAX_CHUNKS
+    jae .srollback
     mov rdi, WL_GIB_CHUNK
     cmp r12, rdi
     cmovb rdi, r12
     mov rbx, rdi                    ; chunk size
     mov esi, r13d
-    call kfd_alloc_shared
+    call kfd_alloc_shared           ; rax = va, rdx = handle
     test rax, rax
-    jz .sfail
+    jz .srollback
+    imul rcx, rbp, 24
+    mov [rsp + 8 + rcx + 0], rax
+    mov [rsp + 8 + rcx + 8], rbx
+    mov [rsp + 8 + rcx + 16], rdx
+    inc qword [rsp + 0]
     test r14, r14
     jnz .schk
     mov r14, rax
@@ -429,24 +392,36 @@ wl_alloc_contig_shared:
     jmp .snx
 .schk:
     cmp rax, r15
-    jne .sfail
+    jne .srollback
 .snx:
     add r15, rbx
     sub r12, rbx
     jnz .slp
     mov rax, r14
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-.sfail:
+    jmp .sret
+.srollback:
+    mov rbp, [rsp + 0]
+    test rbp, rbp
+    jz .sfail_early
+.srb_lp:
+    dec rbp
+    imul rax, rbp, 24
+    mov rdi, [rsp + 8 + rax + 0]
+    mov rsi, [rsp + 8 + rax + 8]
+    mov rdx, [rsp + 8 + rax + 16]
+    mov ecx, r13d
+    call kfd_free_buf
+    test rbp, rbp
+    jnz .srb_lp
+.sfail_early:
     xor eax, eax
+.sret:
+    add rsp, 8 + WL_AC_MAX_CHUNKS * 24
     pop r15
     pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret
 %endif
@@ -995,10 +970,7 @@ wl_env_no_warm:
     pop rbx
     ret
 
-; ============================================================================
-; Internal: wl_sync_agg_stats(Dsv41Weights *w [rdi])
-; Aggregates WsStats across active ws_buckets[0..2] into w->ws.stats.
-; ============================================================================
+; wl_sync_agg_stats(w [rdi]): forward to dsv41_weights_get_stats
 wl_sync_agg_stats:
     lea rsi, [rdi + Dsv41Weights.ws + WsEngine.stats]
     jmp dsv41_weights_get_stats

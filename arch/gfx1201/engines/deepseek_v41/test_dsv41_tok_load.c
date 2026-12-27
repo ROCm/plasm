@@ -418,6 +418,25 @@ uint64_t kfd_alloc(uint64_t size, uint32_t flags) {
     g_stub_cur += aligned;
     return va;
 }
+
+uint64_t kfd_alloc_shared(uint64_t size, uint32_t flags) {
+    return kfd_alloc(size, flags);
+}
+
+void kfd_free_buf(uint64_t va, uint64_t size, uint64_t handle, uint32_t flags) {
+    (void)va; (void)size; (void)handle; (void)flags;
+}
+
+int32_t kfd_set_device(uint32_t dev) {
+    (void)dev;
+    return 0;
+}
+
+void kfd_hdp_flush(void) {}
+
+uint64_t ws_alloc_contig(uint64_t size, uint32_t flags) {
+    return kfd_alloc(size, flags);
+}
 #endif
 
 #define CHECK(cond, ...) do {                                              \

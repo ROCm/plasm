@@ -21,7 +21,7 @@ default rel
 %include "ws_bridge.inc"
 
 extern kfd_alloc
-extern kfd_get_device_info
+extern kfd_free_buf
 extern kfd_print_str
 extern kfd_print_hex64
 
@@ -609,45 +609,14 @@ ws_alloc_contig:
     mov rbp, [rsp + 40]
     test rbp, rbp
     jz .ac_fail_early
-    lea rdi, [rsp + 32]             ; &fd_kfd
-    lea rsi, [rsp + 36]             ; &gpu_id
-    call kfd_get_device_info
-    mov r14d, [rsp + 32]            ; fd_kfd
-    test r14d, r14d
-    js .ac_fail_early
 .ac_rb_lp:
     dec rbp
-    imul rcx, rbp, 24
-    mov rbx, [rsp + 48 + rcx + 16]  ; handle
-    test rbx, rbx
-    jz .ac_rb_nx
-    ; Unmap from GPU
-    mov [rsp + 0], rbx
-    lea rax, [rsp + 36]
-    mov [rsp + 8], rax              ; &gpu_id
-    mov dword [rsp + 16], 1
-    mov dword [rsp + 20], 0
-    mov edi, r14d
-    mov esi, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU
-    mov rdx, rsp
-    mov eax, SYS_ioctl
-    syscall
-    ; Unmap CPU mapping if KFD_MEM_PUBLIC
-    test r13d, KFD_MEM_PUBLIC
-    jz .ac_rb_free
-    imul rcx, rbp, 24
-    mov rdi, [rsp + 48 + rcx + 0]
-    mov rsi, [rsp + 48 + rcx + 8]
-    mov eax, SYS_munmap
-    syscall
-.ac_rb_free:
-    mov [rsp + 0], rbx
-    mov edi, r14d
-    mov esi, AMDKFD_IOC_FREE_MEMORY_OF_GPU
-    mov rdx, rsp
-    mov eax, SYS_ioctl
-    syscall
-.ac_rb_nx:
+    imul rax, rbp, 24
+    mov rdi, [rsp + 48 + rax + 0]   ; va
+    mov rsi, [rsp + 48 + rax + 8]   ; size
+    mov rdx, [rsp + 48 + rax + 16]  ; handle
+    mov ecx, r13d                   ; flags
+    call kfd_free_buf
     test rbp, rbp
     jnz .ac_rb_lp
 
