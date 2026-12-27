@@ -25,8 +25,10 @@ tokenizer for this vocabulary; parse_special as llama-server does). Output ids a
 accepted and ignored (temperature 0 is what the engine does).
 
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (stream or not), POST /v1/completions (prompt
-string, no template; stream or not). 400 when the prompt plus max_tokens does not fit the context. Tool declarations, tool_choice and
-assistant tool_calls are ignored and tool results fold into the prompt text (the engine has no function calling).
+string, no template; stream or not). 400 when the prompt plus max_tokens does not fit the context. Tool
+declarations are accepted and ignored (the engine has no function calling); tool_choice outside "auto"/"none"
+is a 400: a required or named tool call could never be satisfied by this engine and other values are invalid.
+Assistant tool_calls and tool results fold into the prompt text.
 """
 
 import argparse
@@ -60,6 +62,34 @@ class ContextLengthExceeded(BadRequest):
             msg += "s"
         msg += f" and {param} was set to {value}." if param else ", leaving no room for a completion."
         super().__init__(msg)
+
+
+def check_tool_choice(body):
+    """400 unless tool_choice is absent or can be satisfied with a plain completion.
+
+    Same policy and messages as the upstream serving stack (serving/openai_proxy.py,
+    serving/tool_call.h): "required" and a named tool_choice need constrained decoding,
+    which this engine does not do, so the request must be rejected instead of answered
+    with a normal completion; "auto"/"none" can legitimately yield plain text.
+    """
+    tc = body.get("tool_choice")
+    if tc is None:
+        return
+    if isinstance(tc, str):
+        if tc == "required":
+            raise BadRequest(
+                'tool_choice "required" needs constrained decoding, which this server does not support yet; '
+                'use "auto" or "none"'
+            )
+        if tc not in ("auto", "none"):
+            raise BadRequest('tool_choice must be "auto" or "none"')
+    elif isinstance(tc, dict):
+        raise BadRequest(
+            "a named tool_choice needs constrained decoding, which this server does not support yet; "
+            'use "auto" or "none"'
+        )
+    else:
+        raise BadRequest('tool_choice must be "auto" or "none"')
 
 
 def content_text(c):
@@ -244,6 +274,7 @@ class App:
         self.eng = Engine(a.engine)
 
     def prepare(self, body, chat):
+        check_tool_choice(body)
         if chat:
             text = render_chat(body.get("messages"))
         else:
@@ -252,8 +283,9 @@ class App:
                 text = text[0]
             if not isinstance(text, str):
                 raise BadRequest("prompt must be a string")
-        # tools/tool_choice/parallel_tool_calls are accepted and ignored (the engine has no
-        # function calling), like lemonade ignores what it cannot convert
+        # tool declarations and parallel_tool_calls are accepted and ignored (the engine has no function
+        # calling), like lemonade ignores what it cannot convert; a tool_choice that demands a tool call is
+        # rejected in check_tool_choice above, so a normal completion is never returned for a required call
         ids = self.vocab.encode(text)
         if not ids:
             raise BadRequest("the prompt has no tokens")
