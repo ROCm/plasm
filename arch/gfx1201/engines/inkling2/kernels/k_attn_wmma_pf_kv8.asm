@@ -2,14 +2,15 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; arch/gfx1201/engines/inkling2/kernels/k_attn_wmma_pf_kv8.asm
-; Cooperative FP16-WMMA Flash-GQA prefill attention on HINT8 H_128 KV8
+; Cooperative FP16-WMMA Flash-GQA prefill attention on FAST8 H_128 KV8
 ; cache (8.125 bpe, symmetric signed int8 [-127, 127], 1 f16 scale/head).
 ;
 ; Identical FP16 WMMA QK/PV math, 12,288 B LDS, and 128 VGPRs as
-; k_attn_wmma_pf.asm, reading HINT8 H_128 KV8 (1040 B/pos: q_i8[kv_cap,8,128]
+; k_attn_wmma_pf.asm, reading FAST8 H_128 KV8 (1040 B/pos: q_i8[kv_cap,8,128]
 ; + sc_f16[kv_cap,8]) and dequantizing scale*i8 -> RNE FP16 on load (64-bit
-; safe to 1M+ ctx), then applying inverse H_128 / sqrt(128) in-register in the
-; epilogue before * sigmoid(Gate) + Q8_1 quantization.
+; safe to 1M+ ctx), then applying inverse sm64_fwht128 (H_128 / sqrt(128)
+; followed by SplitMix64 per-dim signs) in the epilogue before * sigmoid(Gate)
+; + Q8_1 quantization.
 ;
 ; Kernarg (64B):
 ;   +0x00: u64 out_q8     (Q8_1[B, 96], stride 3840 B)
@@ -966,8 +967,8 @@ times (256 - 64) db 0
     R4_S_BRANCH          .near_loop
 
     ; =========================================================================
-    ; Epilogue: normalize O' / l, inverse H_128 / sqrt(128) in-register,
-    ; apply sigmoid(Gate), quantize to Q8_1
+    ; Epilogue: normalize O' / l, inverse FAST8 sm64_fwht128 (H_128 / sqrt(128)
+    ; in-register + SplitMix64 sign flip per chunk), * sigmoid(Gate), Q8_1
     ; =========================================================================
 .epilogue:
     R4_S_BARRIER
@@ -1066,8 +1067,9 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     29, 128
     R4_S_MOV_B32_LIT     30, 34304
     R4_S_MOV_B32_LIT     31, 3840
+    R4_V_MOV_B32_LIT     117, 0x80000000
 
-%macro EPILOGUE_CHUNK_IK 1
+%macro EPILOGUE_CHUNK_IK 2
     %assign _ob0 (8 + (%1) * 16)
     %assign _ob1 (_ob0 + 8)
     R4_DS_STORE_B128     118, (_ob0 + 0), 0
@@ -1091,11 +1093,17 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     6, R_IMM(31), 0
     R4_V_ADD_NC_U32_E32  6, 19, 6
 
+    ; FAST8 inverse SplitMix64 sign-flip mask for dims [ch*32 .. ch*32+31]
+    R4_S_MOV_B32_LIT     19, (%2)
+    R4_S_MOV_B32         S_VCC_LO, 19
+    R4_V_CNDMASK_B32_E32 116, R_IMM(0), 117
+
 %%ch_lp:
     R4_DS_LOAD_B32       114, 7, 0
     R4_GLOBAL_LOAD_B32   115, 2, 32, ((%1) * 128)
     R4_S_WAIT_LOADCNT    0
     R4_S_WAIT_DSCNT      0
+    R4_V_XOR_B32_E32     114, R_VSRC(116), 114
 
     R4_V_MUL_F32_LIT     115, 0xBFB8AA3B, 115
     R4_V_EXP_F32_E32     115, R_VSRC(115)
@@ -1115,10 +1123,10 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    %%ch_lp
 %endmacro
 
-    EPILOGUE_CHUNK_IK    0
-    EPILOGUE_CHUNK_IK    1
-    EPILOGUE_CHUNK_IK    2
-    EPILOGUE_CHUNK_IK    3
+    EPILOGUE_CHUNK_IK    0, 0xC331F555
+    EPILOGUE_CHUNK_IK    1, 0xD9B5E8FE
+    EPILOGUE_CHUNK_IK    2, 0x7D386C8A
+    EPILOGUE_CHUNK_IK    3, 0xA4A9A903
 
 .exit:
     R4_S_ENDPGM

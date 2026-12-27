@@ -3,12 +3,14 @@
 ; ============================================================================
 ; arch/gfx1201/engines/inkling2/kernels/k_qkvr_prep_kv8.asm
 ; Fused Q/R clip + tau scaling + H_128 Q rotation, K norm-clip + H_128 +
-; HINT8 H_128 KV8 write, and V RMSNorm_0 + H_128 + HINT8 H_128 KV8 write.
+; FAST8/HINT8 H_128 KV8 write, and V RMSNorm_0 + H_128 + KV8 write.
 ;
-; HINT8 H_128 KV layout per sequence slot (8.125 bpe, symmetric signed int8):
+; FAST8/HINT8 H_128 KV layout per sequence slot (8.125 bpe, symmetric signed int8):
 ;   kv_seq_stride = n_pos * 1040  (n_pos = 2048 for SWA, IK_MAX_SEQ for Full)
 ;   q_i8   at [0 .. n_pos*1024 - 1]     : [n_pos, 8, 128] int8  (1024 B/pos, 128 B/head)
 ;   sc_f16 at [n_pos*1024 .. stride - 1]: [n_pos, 8]      f16   (16 B/pos, 2 B/head)
+;   flags bit 2 = 1: FAST8 H_128 (SplitMix64 signs before H_128; FP16/BF16 WMMA)
+;   flags bit 2 = 0: HINT8 H_128 (plain normalized H_128; INT8 WMMA)
 ;
 ; Workgroups per token = 40:
 ;   w = 0..23  : Q head h=w (128 lanes -> Q' = H_128(Q)/sqrt(128)) and R (lanes 0..15, unrotated)
@@ -27,7 +29,7 @@
 ;   +0x40 u64 pos_ptr       (U32[B])
 ;   +0x48 u64 slot_ids      (U32[B] or U32[1])
 ;   +0x50 u32 B
-;   +0x54 u32 flags         (bit0=is_swa, bit1=cb_per_row)
+;   +0x54 u32 flags         (bit0=is_swa, bit1=cb_per_row, bit2=fast8_signs)
 ; Launch: block_x = 128, grid_x = B * 40 * 128, lds_bytes = 512
 ; ============================================================================
 bits 64
@@ -45,6 +47,10 @@ bits 64
 %define F32_QK_CLIP         0x41B504F3
 %define F32_REL_CLIP        0x41000000
 %define F32_LOG_ALPHA       0x3DCCCCCD
+%define FAST8_MASK_0        0xC331F555
+%define FAST8_MASK_1        0xD9B5E8FE
+%define FAST8_MASK_2        0x7D386C8A
+%define FAST8_MASK_3        0xA4A9A903
 
 ; VOP1: v_cvt_f16_f32_e32 vdst, src0 (op=0x0A)
 %macro R4_V_CVT_F16_F32_E32 2
@@ -88,6 +94,37 @@ bits 64
     R4_V_ADD_F32_E32     %1, R_VSRC(%1), %4
     R4_V_ADD_F32_E32     10, R_VSRC(10), 11
     R4_V_ADD_F32_E32     %1, R_VSRC(%1), 10
+%endmacro
+
+; Apply deterministic SplitMix64 per-dim +/-1 signs when (s_flags & 4) != 0.
+; Wave-uniform branchless selection over waves 0..3; clobbers v_tmp and s_tmp[0..1].
+%macro FAST8_APPLY_SIGNS 5      ; v_x, v_wave, s_flags, v_tmp, s_tmp_base(2)
+    %assign _x  (%1)
+    %assign _w  (%2)
+    %assign _fl (%3)
+    %assign _vt (%4)
+    %assign _st (%5)
+
+    R4_S_AND_B32         (_st+0), _fl, R_IMM(4)
+    R4_S_CMP_EQ_U32      (_st+0), R_IMM(0)
+    R4_S_CBRANCH_SCC1    %%done
+    R4_V_READFIRSTLANE_B32 (_st+0), _w
+    R4_S_MOV_B32_LIT     (_st+1), FAST8_MASK_0
+    R4_S_CMP_EQ_U32      (_st+0), R_IMM(0)
+    R4_S_CBRANCH_SCC1    %%have_mask
+    R4_S_MOV_B32_LIT     (_st+1), FAST8_MASK_1
+    R4_S_CMP_EQ_U32      (_st+0), R_IMM(1)
+    R4_S_CBRANCH_SCC1    %%have_mask
+    R4_S_MOV_B32_LIT     (_st+1), FAST8_MASK_2
+    R4_S_CMP_EQ_U32      (_st+0), R_IMM(2)
+    R4_S_CBRANCH_SCC1    %%have_mask
+    R4_S_MOV_B32_LIT     (_st+1), FAST8_MASK_3
+%%have_mask:
+    R4_S_MOV_B32_LIT     (_st+0), 0x80000000
+    R4_V_XOR_B32_E32     _vt, (_st+0), _x
+    R4_S_MOV_B32         S_VCC_LO, (_st+1)
+    R4_V_CNDMASK_B32_E32 _x, R_VSRC(_x), _vt
+%%done:
 %endmacro
 
 ; Normalized Walsh-Hadamard transform H_128 / sqrt(128) in-place on v_x across 128 lanes.
@@ -256,7 +293,8 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 8, R_F1, 8                 ; scale = min(1, clip/norm)
     R4_V_MUL_F32_E32     8, R_VSRC(8), 4            ; * tau
     R4_V_MUL_F32_E32     5, R_VSRC(5), 8
-    H128_NORM            5, 2, 3, 6, 36             ; Q' = H_128(Q) / sqrt(128)
+    FAST8_APPLY_SIGNS    5, 2, 25, 6, 36            ; D(Q) if FAST8 mode
+    H128_NORM            5, 2, 3, 6, 36             ; Q' = H_128(D*Q) / sqrt(128)
     R4_GLOBAL_STORE_B32  1, 5, 32, 0
 
     ; R head h (lanes d < 16 in wave 0; unrotated)
@@ -346,12 +384,13 @@ times (256 - 64) db 0
 
 .quant_store_kv8:
     ; ------------------------------------------------------------------------
-    ; HINT8 H_128 quantization on v5[0..127]:
-    ;   1. x' = H_128(x) / sqrt(128) in-place in v5
+    ; FAST8/HINT8 H_128 quantization on v5[0..127]:
+    ;   1. x' = H_128(D*x) / sqrt(128) in-place in v5 (D = sm64 signs if flags & 4)
     ;   2. amax = max_{d=0..127} |x'[d]| across 128 lanes -> v6
     ;   3. scale_f16 = f16(amax / 127.0f) -> v16; scale_q = f32(scale_f16) -> v7
     ;   4. q_i8 = clamp(rndne(x' / scale_q), -127, 127) (0 if scale_q == 0)
     ; ------------------------------------------------------------------------
+    FAST8_APPLY_SIGNS    5, 2, 25, 6, 36
     H128_NORM            5, 2, 3, 6, 36
 
     ; Reduce amax across wave32 then across 4 waves via LDS[0..12]

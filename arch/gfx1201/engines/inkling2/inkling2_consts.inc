@@ -119,7 +119,7 @@
 %define IK_SWA_SLOT_BYTES   (IK_SWA_RING * IK_KV_POS_BYTES)     ; 4 MiB per K or V
 %define IK_FULL_SLOT_BYTES  (IK_MAX_SEQ * IK_KV_POS_BYTES)      ; 256 MiB at 128K per K or V
 
-; HINT8 H_128 KV cache (8.125 bpe, normalized H_128 + symmetric signed int8 [-127, 127], --kv8):
+; FAST8/HINT8 H_128 KV cache (8.125 bpe, H_128 + symmetric signed int8 [-127, 127], --kv8):
 ;   q_i8[n_pos, 8, 128] (1024 B/pos) followed by sc_f16[n_pos, 8] (16 B/pos) = 1040 B/pos.
 %define IK_KV8_Q_POS_BYTES      1024        ; 8 KV heads * 128 * 1 B (int8)
 %define IK_KV8_SC_POS_BYTES     16          ; 8 KV heads * 1 * 2 B (f16 scale)

@@ -3,13 +3,14 @@
 // ============================================================================
 // arch/gfx1151/engines/inkling2/k_attn_wmma_pf_kv8.s
 // RDNA3.5 (gfx1151) Cooperative FP16-WMMA Flash-GQA prefill attention on
-// HINT8 H_128 KV8 cache (8.125 bpe, symmetric signed int8 [-127, 127]).
+// FAST8 H_128 KV8 cache (8.125 bpe, symmetric signed int8 [-127, 127]).
 //
 // Identical FP16 WMMA QK/PV math, 12,288 B LDS, and 176 VGPRs as
-// k_attn_wmma_pf.s, reading HINT8 H_128 KV8 (1040 B/pos: q_i8[kv_cap,8,128]
+// k_attn_wmma_pf.s, reading FAST8 H_128 KV8 (1040 B/pos: q_i8[kv_cap,8,128]
 // + sc_f16[kv_cap,8]) and dequantizing scale*i8 -> RNE FP16 on load (64-bit
-// safe to 1M+ ctx), then applying inverse H_128 / sqrt(128) in-register in the
-// epilogue before * sigmoid(Gate) + Q8_1 quantization.
+// safe to 1M+ ctx), then applying inverse sm64_fwht128 (H_128 / sqrt(128)
+// followed by SplitMix64 per-dim signs) in the epilogue before * sigmoid(Gate)
+// + Q8_1 quantization.
 //
 // Kernarg (64B):
 //   +0x00: u64 out_q8     (Q8_1[B, 96], stride 3840 B)
@@ -948,8 +949,8 @@ k_attn_wmma_pf_kv8:
     s_branch .Lnear_loop
 
     // =========================================================================
-    // Epilogue: normalize O' / l, inverse H_128 / sqrt(128) in-register,
-    // apply sigmoid(Gate), quantize to Q8_1
+    // Epilogue: normalize O' / l, inverse FAST8 sm64_fwht128 (H_128 / sqrt(128)
+    // in-register + SplitMix64 sign flip per chunk), * sigmoid(Gate), Q8_1
     // =========================================================================
 .Lepilogue:
     s_barrier
@@ -1035,8 +1036,9 @@ k_attn_wmma_pf_kv8:
     s_mov_b32 s29, 128
     s_mov_b32 s30, 34304
     s_mov_b32 s31, 3840
+    v_mov_b32_e32 v155, 0x80000000
 
-    .macro EPILOGUE_CHUNK_IK ch, ob0, ob1
+    .macro EPILOGUE_CHUNK_IK ch, ob0, ob1, f8mask
         ds_store_b32 v158, v[\ob0 + 0] offset:0
         ds_store_b32 v158, v[\ob0 + 1] offset:8
         ds_store_b32 v158, v[\ob0 + 2] offset:16
@@ -1069,10 +1071,15 @@ k_attn_wmma_pf_kv8:
         v_and_b32_e32    v6, 31, v0
         v_add_nc_u32_e32 v6, s19, v6
 
+        // FAST8 inverse SplitMix64 sign-flip mask for dims [ch*32 .. ch*32+31]
+        s_mov_b32 vcc_lo, \f8mask
+        v_cndmask_b32_e32 v154, 0, v155, vcc_lo
+
     .Lch_lp_\ch:
         ds_load_b32     v152, v7 offset:0
         global_load_b32 v153, v2, s[32:33] offset:(\ch * 128)
         s_waitcnt vmcnt(0) lgkmcnt(0)
+        v_xor_b32_e32   v152, v154, v152
 
         GATE_QUANT_IK v152, v153
 
@@ -1086,10 +1093,10 @@ k_attn_wmma_pf_kv8:
         s_cbranch_scc1 .Lch_lp_\ch
     .endm
 
-    EPILOGUE_CHUNK_IK 0, 8,  16
-    EPILOGUE_CHUNK_IK 1, 24, 32
-    EPILOGUE_CHUNK_IK 2, 40, 48
-    EPILOGUE_CHUNK_IK 3, 56, 64
+    EPILOGUE_CHUNK_IK 0, 8,  16, 0xC331F555
+    EPILOGUE_CHUNK_IK 1, 24, 32, 0xD9B5E8FE
+    EPILOGUE_CHUNK_IK 2, 40, 48, 0x7D386C8A
+    EPILOGUE_CHUNK_IK 3, 56, 64, 0xA4A9A903
 
 .Lexit:
     s_endpgm

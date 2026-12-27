@@ -2,8 +2,8 @@
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; arch/gfx1201/engines/inkling2/kernels/k_attn_dec_s1_kv8.asm
-; RDNA4 (gfx1201) Split-KV HINT8 H_128 Decode Attention Stage 1.
-; 24 Q heads, 8 KV heads (kv_h = q_h / 3), D = 128, HINT8 H_128 KV8 (1040 B/pos).
+; RDNA4 (gfx1201) Split-KV FAST8/HINT8 H_128 Decode Attention Stage 1.
+; 24 Q heads, 8 KV heads (kv_h = q_h / 3), D = 128, H_128 KV8 (1040 B/pos).
 ; Reads rotated Q' from qrgkv_f32, signed int8 K'/V' + 1 f16 scale/head (zero
 ; bias, zero q_sum), outputs rotated partial O_part' for k_attn_dec_s2_kv8.
 ;

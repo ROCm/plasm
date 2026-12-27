@@ -397,7 +397,7 @@ g_pend_conv_n:  resd 1          ; >0: chain dispatch_sconv4_commit inside spec_i
 global g_wmma_i8
 global g_kv8
 g_wmma_i8:      resd 1          ; 1 = opt-in INT8 WMMA path (--wmma-i8 / PLASM_WMMA_I8=1)
-g_kv8:          resd 1          ; 1 = opt-in HINT8 H_128 KV8 cache (--kv8 / PLASM_KV8=1)
+g_kv8:          resd 1          ; 1 = opt-in FAST8/HINT8 H_128 KV8 cache (--kv8 / PLASM_KV8=1)
 g_want_logits:  resd 1          ; 1 = force full LM head + write ACT_LM_LOGITS (--tf / KLD)
 cli_tf_steps:   resd 1          ; >0: teacher-forcing steps for exact KLD / PPL measurement
 g_kld_dump_fd:  resd 1          ; fd for PLASM_KLD_DUMP binary f32[N, IK_VOCAB], -1 if closed
@@ -1337,13 +1337,19 @@ run_layer:
     je .qkvr_fl_ok
     or edx,2
 .qkvr_fl_ok:
-    mov [r9+0x54],edx
-    imul eax,eax,40 * 128
     cmp dword [g_kv8],0
     jne .qkvr_kv8
+    mov [r9+0x54],edx
+    imul eax,eax,40 * 128
     ENQ_REG KSLOT_QKVR_PREP, eax, 128, 512, 1
     jmp .qkvr_done
 .qkvr_kv8:
+    cmp dword [g_wmma_i8],1
+    je .qkvr_kv8_fl
+    or edx,4                    ; bit 2: FAST8 H_128 SplitMix64 signs (FP16/BF16 WMMA)
+.qkvr_kv8_fl:
+    mov [r9+0x54],edx
+    imul eax,eax,40 * 128
     ENQ_REG KSLOT_QKVR_PREP_KV8, eax, 128, 512, 1
 .qkvr_done:
 
@@ -1487,6 +1493,12 @@ run_layer:
     ENQ_REG KSLOT_ATTN_DEC_S2, eax, 128, 512, 1
     jmp .attn_oproj
 .dec_s2_kv8:
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    je .dec_s2_kv8_fl
+    mov edx,1                   ; bit 0: FAST8 H_128 SplitMix64 signs (FP16/BF16 WMMA)
+.dec_s2_kv8_fl:
+    mov [r9+0x30],edx
     ENQ_REG KSLOT_ATTN_DEC_S2_KV8, eax, 128, 512, 1
     jmp .attn_oproj
 
