@@ -25,6 +25,17 @@
 ; executes one publication barrier per block. The next block writes
 ; the other slot, so no wave overwrites a slot still being read.
 
+; Bit-exact PV-merge + alpha==1 rescale-skip (default ON; -DW20_BASELINE for legacy):
+;   W20_ALPHA1_SKIP  skip the 16 O rescales of a fragment when alpha == 1.0f in all lanes.
+;   W20_PV_MERGE     when both fragments of a wave are active, run QK+softmax for both
+;                    and then one PV pass that shares the four V panel reads from LDS
+;                    (8 instead of 16 DS_LOAD_B128 per block). Packed P and p_scale of
+;                    fragment 0 are parked in v196:204, which are free during consume.
+%ifndef W20_BASELINE
+%define W20_ALPHA1_SKIP
+%define W20_PV_MERGE
+%endif
+
 bits 64
 %include "gfx1250_strict.inc"
 
@@ -335,6 +346,13 @@ bits 64
         %assign _j _j+2
     %endrep
 
+%ifdef W20_ALPHA1_SKIP
+    ; W20: when the running max of every row in this wave is unchanged, alpha is
+    ; exactly 1.0f in all 32 lanes and O * alpha == O bit for bit (IEEE, denormals
+    ; preserved by the descriptor float mode). Skip the 16 O rescales in that case.
+    R4_V_CMP_NE_U32_E32  255, 10
+    dd 0x3F800000                                   ; 1.0f
+    R4_S_CBRANCH_VCCZ    %%alpha_one
     %assign _q 0
     %rep 8
         R4_V_EXP_F32_E32 (64+_q), R_VSRC(64+_q)
@@ -343,6 +361,25 @@ bits 64
         PA_MUL_SCALAR (%6+16+2*_q),(%6+16+2*_q),10
         %assign _q _q+1
     %endrep
+    R4_S_BRANCH          %%alpha_done
+%%alpha_one:
+    %assign _q 0
+    %rep 8
+        R4_V_EXP_F32_E32 (64+_q), R_VSRC(64+_q)
+        R4_V_EXP_F32_E32 (88+_q), R_VSRC(88+_q)
+        %assign _q _q+1
+    %endrep
+%%alpha_done:
+%else
+    %assign _q 0
+    %rep 8
+        R4_V_EXP_F32_E32 (64+_q), R_VSRC(64+_q)
+        PA_MUL_SCALAR (%6+2*_q),(%6+2*_q),10
+        R4_V_EXP_F32_E32 (88+_q), R_VSRC(88+_q)
+        PA_MUL_SCALAR (%6+16+2*_q),(%6+16+2*_q),10
+        %assign _q _q+1
+    %endrep
+%endif
     ; Sum P (unscaled) -> update l = l * alpha + l_tile
     R4_V_ADD_F32_E32     14, R_VSRC(64), 65
     R4_V_ADD_F32_E32     15, R_VSRC(66), 67
@@ -449,6 +486,218 @@ bits 64
     %endrep
 %%done:
 %endmacro
+
+%ifdef W20_PV_MERGE
+; W20: QK + online softmax + P quantization of one 16-row fragment, without the
+; activity test and without PV. Same instruction sequence as FRAGMENT up to the
+; packed-P zero mask. %7 = first of 8 VGPRs receiving packed P, %8 = issue the
+; first V panel load (only the last fragment before PV_BOTH may do so, because
+; the scale stage of a later fragment reuses v80/v82).
+%macro QKSM 8  ; query offset, Q, Q scale, running max, sum, O, packed P, load V0
+    R4_S_ADD_CO_U32      31, 47, R_IMM(%1)
+
+    R4_S_WAIT_DSCNT      0
+    PA_QDOT 64, 144, %2
+    PA_QDOT 88, 152, %2
+    %assign _r 0
+    %rep 4
+        PA_MUL_SCALAR 80,(160+_r),%3
+        PA_MUL_SCALAR 82,(168+_r),%3
+        PA_MUL (64+_r),(64+_r),80
+        PA_MUL (88+_r),(88+_r),82
+        %assign _r _r+2
+    %endrep
+
+    ; Only a diagonal block needs the causal test. Each lane owns
+    ; keys 0..7 and 16..23, or 8..15 and 24..31 in the high half.
+    R4_S_ADD_CO_U32      30, 24, R_IMM(32)
+    R4_S_CMP_LT_U32      31, 30
+    R4_S_CBRANCH_SCC0    %%unmasked
+    R4_V_ADD_NC_U32_E32  10, 31, 12
+    R4_V_LSHLREV_B32_E32 14, R_IMM(3), 13
+    R4_V_ADD_NC_U32_E32  14, 24, 14
+    R4_V_MOV_B32_E32     15, 29
+    %assign _k 0
+    %rep 2
+        %assign _j 0
+        %rep 8
+            %assign _reg (64 + 24*_k + _j)
+            R4_V_CMP_LT_U32_E32  R_VSRC(10), 14
+            R4_V_CNDMASK_B32_E32 _reg, R_VSRC(_reg), 15
+            R4_V_ADD_NC_U32_E32  14, R_IMM(1), 14
+            %assign _j _j + 1
+        %endrep
+        R4_V_ADD_NC_U32_E32  14, R_IMM(8), 14
+        %assign _k _k + 1
+    %endrep
+%%unmasked:
+    ; Online Softmax across all 32 keys (S0 in v[64..71], S1 in v[88..95])
+    PA_ROW_MAX
+    PA_PEER 14, 11
+    PA_MAX3 11, %4, 11, 14
+    R4_V_SUB_F32_E32     10, R_VSRC(%4), 11
+    R4_V_EXP_F32_E32     10, R_VSRC(10)             ; v10 = alpha
+    R4_V_MOV_B32_E32     %4, R_VSRC(11)             ; m = m_new
+
+    %assign _j 0
+    %rep 4
+        PA_SUB_M (64+_j)
+        PA_SUB_M (88+_j)
+        %assign _j _j+2
+    %endrep
+
+%ifdef W20_ALPHA1_SKIP
+    ; W20: when the running max of every row in this wave is unchanged, alpha is
+    ; exactly 1.0f in all 32 lanes and O * alpha == O bit for bit (IEEE, denormals
+    ; preserved by the descriptor float mode). Skip the 16 O rescales in that case.
+    R4_V_CMP_NE_U32_E32  255, 10
+    dd 0x3F800000                                   ; 1.0f
+    R4_S_CBRANCH_VCCZ    %%alpha_one
+    %assign _q 0
+    %rep 8
+        R4_V_EXP_F32_E32 (64+_q), R_VSRC(64+_q)
+        PA_MUL_SCALAR (%6+2*_q),(%6+2*_q),10
+        R4_V_EXP_F32_E32 (88+_q), R_VSRC(88+_q)
+        PA_MUL_SCALAR (%6+16+2*_q),(%6+16+2*_q),10
+        %assign _q _q+1
+    %endrep
+    R4_S_BRANCH          %%alpha_done
+%%alpha_one:
+    %assign _q 0
+    %rep 8
+        R4_V_EXP_F32_E32 (64+_q), R_VSRC(64+_q)
+        R4_V_EXP_F32_E32 (88+_q), R_VSRC(88+_q)
+        %assign _q _q+1
+    %endrep
+%%alpha_done:
+%else
+    %assign _q 0
+    %rep 8
+        R4_V_EXP_F32_E32 (64+_q), R_VSRC(64+_q)
+        PA_MUL_SCALAR (%6+2*_q),(%6+2*_q),10
+        R4_V_EXP_F32_E32 (88+_q), R_VSRC(88+_q)
+        PA_MUL_SCALAR (%6+16+2*_q),(%6+16+2*_q),10
+        %assign _q _q+1
+    %endrep
+%endif
+    ; Sum P (unscaled) -> update l = l * alpha + l_tile
+    R4_V_ADD_F32_E32     14, R_VSRC(64), 65
+    R4_V_ADD_F32_E32     15, R_VSRC(66), 67
+    R4_V_ADD_F32_E32     11, R_VSRC(68), 69
+    R4_V_ADD_F32_E32     14, R_VSRC(14), 15
+    R4_V_ADD_F32_E32     15, R_VSRC(70), 71
+    R4_V_ADD_F32_E32     11, R_VSRC(11), 15
+    R4_V_ADD_F32_E32     14, R_VSRC(14), 11
+
+    R4_V_ADD_F32_E32     15, R_VSRC(88), 89
+    R4_V_ADD_F32_E32     11, R_VSRC(90), 91
+    R4_V_ADD_F32_E32     15, R_VSRC(15), 11
+    R4_V_ADD_F32_E32     11, R_VSRC(92), 93
+    R4_V_ADD_F32_E32     15, R_VSRC(15), 11
+    R4_V_ADD_F32_E32     11, R_VSRC(94), 95
+    R4_V_ADD_F32_E32     15, R_VSRC(15), 11
+    R4_V_ADD_F32_E32     11, R_VSRC(14), 15
+
+    PA_PEER 15, 11
+    R4_V_ADD_F32_E32     11, R_VSRC(11), 15
+    R4_V_FMA_F32         %5, R_VSRC(%5), R_VSRC(10), R_VSRC(11)
+
+    ; Fold the per-key V scales into the unnormalized probabilities.
+    %assign _r 0
+    %rep 4
+        PA_MUL (64+_r),(64+_r),(176+_r)
+        PA_MUL (88+_r),(88+_r),(184+_r)
+        %assign _r _r+2
+    %endrep
+    %if %8
+    R4_DS_LOAD_B128      80, 29, 2304
+    R4_DS_LOAD_B128      84, 29, 2320
+    %endif
+    ; Normalize the packed probabilities with one scale per query.
+    PA_ROW_MAX
+    PA_PEER 14, 11
+    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14         ; v11 = pv_max
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 11
+    R4_V_MUL_F32_E32     10, 27, 11
+    R4_V_MOV_B32_E32     15, R_F1
+    R4_V_CNDMASK_B32_E32 10, R_VSRC(10), 15         ; v10 = p_scale
+    R4_V_RCP_F32_E32     14, R_VSRC(11)
+    R4_V_MUL_F32_E32     14, 26, 14
+    R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15         ; v14 = inv_p_scale
+    ; A positive, tiny pv_max can make 440 * rcp(pv_max) overflow.
+    ; Only for +inf, choose reciprocal normal powers of two. The largest
+    ; scaled input is then about 110. Keep the existing zero case intact.
+    R4_V_CMP_NE_U32_E32  255, 14
+    dd 0x7F800000                                   ; +inf
+    R4_V_CNDMASK_B32_E32 14, 255, 14
+    dd 0x7E800000                                   ; 2^126
+    R4_V_CNDMASK_B32_E32 10, 255, 10
+    dd 0x00800000                                   ; 2^-126
+
+    %assign _r 0
+    %rep 4
+        PA_MUL_SCALAR (64+_r),(64+_r),14
+        PA_MUL_SCALAR (88+_r),(88+_r),14
+        %assign _r _r+2
+    %endrep
+
+    G1250_V_CVT_PK_FP8_F32_LO (%7+0), 64, 65
+    G1250_V_CVT_PK_FP8_F32_HI (%7+0), 66, 67
+    G1250_V_CVT_PK_FP8_F32_LO (%7+1), 68, 69
+    G1250_V_CVT_PK_FP8_F32_HI (%7+1), 70, 71
+
+    G1250_V_CVT_PK_FP8_F32_LO (%7+4), 88, 89
+    G1250_V_CVT_PK_FP8_F32_HI (%7+4), 90, 91
+    G1250_V_CVT_PK_FP8_F32_LO (%7+5), 92, 93
+    G1250_V_CVT_PK_FP8_F32_HI (%7+5), 94, 95
+
+    PA_PEER (%7+2), (%7+0)
+    PA_PEER (%7+3), (%7+1)
+    PA_PEER (%7+6), (%7+4)
+    PA_PEER (%7+7), (%7+5)
+
+    ; Zero v[64:71] in lane_half=1 (K=32..63 of 16x16x64 FP8 WMMA = 0)
+    R4_V_CMP_LT_U32_E32  R_IMM(15), 0               ; vcc = (lane >= 16)
+    R4_V_MOV_B32_E32     15, R_IMM(0)
+    %assign _r %7
+    %rep 8
+    R4_V_CNDMASK_B32_E32 _r, R_VSRC(_r), 15
+    %assign _r _r + 1
+    %endrep
+%endmacro
+
+; W20: PV for both fragments of the wave from one set of V panel loads.
+; Per fragment the arithmetic (QDOT operands, FMA order per O register) is
+; identical to FRAGMENT; only the LDS reads of V are shared.
+%macro PV_BOTH 6  ; O_a, O_b, P_a, p_scale_a, P_b, p_scale_b
+    %assign _d 0
+    %rep 4
+        %assign _v (80 + 16*(_d & 1))
+        %assign _next (96 - 16*(_d & 1))
+        R4_S_WAIT_DSCNT  0
+        PA_QDOT 72, _v, %3
+        %if _d < 3
+            R4_DS_LOAD_B128 _next, 29, (2304 + 576*(_d+1))
+            R4_DS_LOAD_B128 (_next+4), 29, (2320 + 576*(_d+1))
+        %endif
+        PA_QDOT 88, _v, %5
+        dd 0x7e000000
+        %assign _q 0
+        %rep 4
+            PA_FMA (%1+_d*8+_q),(72+_q),%4
+            %assign _q _q+2
+        %endrep
+        %assign _q 0
+        %rep 4
+            PA_FMA (%2+_d*8+_q),(88+_q),%6
+            %assign _q _q+2
+        %endrep
+        %assign _d _d + 1
+    %endrep
+%endmacro
+%endif
+
 
 %macro STORE_FRAGMENT 4 ; row offset, max, sum, O
     R4_S_MUL_I32         34, 62, 60
@@ -647,8 +896,23 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .consume
     PREFETCH
 .consume:
+%ifdef W20_PV_MERGE
+    ; Fragment 0 active implies fragment 1 active (its rows are later).
+    R4_S_ADD_CO_U32      30, 47, R_IMM(16)
+    R4_S_CMP_LT_U32      24, 30
+    R4_S_CBRANCH_SCC0    .w20_b_only
+    QKSM                 0, 16, 24, 8, 9, 32, 196, 0
+    R4_V_MOV_B32_E32     204, R_VSRC(10)            ; p_scale of fragment 0
+    QKSM                 16, 104, 4, 2, 3, 112, 64, 1
+    PV_BOTH              32, 112, 196, 204, 64, 10
+    R4_S_BRANCH          .w20_consumed
+.w20_b_only:
+    FRAGMENT             16, 104, 4, 2, 3, 112
+.w20_consumed:
+%else
     FRAGMENT             0, 16, 24, 8, 9, 32
     FRAGMENT             16, 104, 4, 2, 3, 112
+%endif
     R4_S_WAIT_DSCNT      0
     R4_S_MOV_B32         24, 46
     R4_S_XOR_B32         49, 49, 51

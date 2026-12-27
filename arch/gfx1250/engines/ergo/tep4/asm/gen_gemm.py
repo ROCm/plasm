@@ -590,7 +590,8 @@ src = "\n".join(out) + "\n"
 OUT = Path(__file__).resolve().parent
 (OUT / f"{NAME}.asm").write_text(LICENSE_HEADER + src)
 (OUT / f"{NAME}.inc").write_text(
-    f"%define {NAME.upper()}_BLOCK_X 128\n%define {NAME.upper()}_LDS {LDS}\n%define {NAME.upper()}_KARG_SIZE {56 if COOP else 40}\n"
+    LICENSE_HEADER
+    + f"%define {NAME.upper()}_BLOCK_X 128\n%define {NAME.upper()}_LDS {LDS}\n%define {NAME.upper()}_KARG_SIZE {56 if COOP else 40}\n"
     f"%define {NAME.upper()}_VGPRS 1024\n%define {NAME.upper()}_KA_C 0\n%define {NAME.upper()}_KA_X 8\n"
     f"%define {NAME.upper()}_KA_W 16\n%define {NAME.upper()}_KA_M 24\n%define {NAME.upper()}_KA_N 28\n"
     f"%define {NAME.upper()}_KA_K 32\n%define {NAME.upper()}_KA_SPLIT 36\n"
