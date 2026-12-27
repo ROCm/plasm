@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/kernels/k_df_causal_gqa.asm - RDNA4 (gfx1201) Causal Sliding-Window GQA
 ;
@@ -5,7 +8,7 @@
 ; For each block token tok in 0..B-1 and Q head h in 0..15 (kvh = h >> 3):
 ;   Attends to:
 ;     - Context ring slots: first .. ring_end - 1 (where first = max(ring_begin, ring_end + tok - 2047))
-;     - Block KV rows:      0 .. tok (CAUSAL within block, matching config.is_causal = true!)
+;     - Block KV rows:      0 .. tok (CAUSAL within block, matching config.is_causal = true)
 ;   Writes att[tok, h, d] to out_f32 (if non-zero) and/or fused Q8_1 to out_q8 (if non-zero).
 ;
 ; Kernarg (64B):

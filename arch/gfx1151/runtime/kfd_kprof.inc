@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1151/runtime/kfd_kprof.inc - opt-in per-kernel GPU time for the gfx1151 PM4 runtime.
 ;
@@ -52,7 +55,9 @@ kp_alloc:
     jne .ok
     mov rdi,KPROF_SLOTS * 8
     mov rsi,KFD_ALLOC_GTT_COHERENT
+    sub rsp,8
     call kfd_alloc
+    add rsp,8
     mov [kp_ts_va],rax
 .ok:
     ret
@@ -202,6 +207,7 @@ kp_puthex:
 kp_report:
     push rbx
     push r12
+    sub rsp,8
     xor ebx,ebx
 .lp:
     cmp ebx,[kp_ntab]
@@ -232,6 +238,7 @@ kp_report:
     call kp_puthex
     lea rdi,[kp_m_nl]
     call kp_puts
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -271,7 +278,9 @@ kp_report:
     call kp_collect
 %endmacro
 %macro KPROF_REPORT 0
+    sub rsp,8
     call kp_report
+    add rsp,8
 %endmacro
 
 %endif

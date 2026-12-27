@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/tests/smoke/kfd_smoke.asm - Zero-libc, Zero-ROCm /dev/kfd Smoke Test
 ;
@@ -358,7 +361,7 @@ extern kfd_print_str
 extern kfd_print_hex64
 
 section .rodata
-m_start:        db 'KFD-GFX1201: initializing /dev/kfd + AQL queue...',10,0
+m_start:        db 'KFD-GFX1201: initializing /dev/kfd + PM4 queue...',10,0
 m_pass:         db '*** KFD-GFX1201 SMOKE PASS: 256/256 RDNA4 THREADS VERIFIED (ZERO LIBC / ZERO ROCM) ***',10,0
 m_fail_stage:   db 'KFD-GFX1201 FAIL stage=',0
 m_fail_ret:     db ' ret=0x',0
@@ -383,11 +386,11 @@ fail:
     push rdi
     lea rdi,[m_fail_stage]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_fail_ret]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
@@ -457,11 +460,11 @@ _start:
     push rcx
     lea rdi,[m_fail_mis]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_fail_ret]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str

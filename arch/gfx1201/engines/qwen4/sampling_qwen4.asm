@@ -31,7 +31,7 @@
 ;     x_i == d_i achieves the exact maximal acceptance rate P(accept) = p_i(d_i)
 ;     and exact target distribution P(emit x) = p_i(x) while guaranteeing
 ;     bit-for-bit identical sequences across N=1 DFlash2, N=1 MTP=3, N=2 RR-MTP,
-;     N=4 CB, and N=8 CB for the same seed!
+;     N=4 CB, and N=8 CB for the same seed
 ; ============================================================================
 
 section .rodata
@@ -95,7 +95,9 @@ samp_uniform_f64:
     mov rax,0x9E3779B97F4A7C15
     add [rbp+CBSlot.rng_state],rax
     mov rdi,[rbp+CBSlot.rng_state]
+    sub rsp,8
     call samp_splitmix64_mix
+    lea rsp,[rsp+8]
     shr rax,11
     cvtsi2sd xmm0,rax
     mulsd xmm0,[samp_c_inv2p53]
@@ -290,7 +292,7 @@ samp_sample_row:
     cvtss2sd xmm0,[r14+r13*4]
     subsd xmm0,xmm3                 ; val[i] - max_v <= 0
     mulsd xmm0,xmm5                 ; * inv_T
-    call samp_exp_f64               ; clobbers rax, xmm1, xmm2 (preserves xmm3..xmm6!)
+    call samp_exp_f64               ; clobbers rax, xmm1, xmm2 (preserves xmm3..xmm6)
     movsd [rbx+r13*8],xmm0
     addsd xmm6,xmm0
     inc r13d

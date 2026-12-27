@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_moe_iq4xs.asm - CDNA4 (gfx950) DP4A Batched 8-Expert IQ4_XS
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_moe_iq4xs.asm (wave32) to native wave64.
@@ -17,7 +20,7 @@ bits 64
 CDNA4_KERNEL_DESC 256, 56, 0, 34, 58, 0x80
 times (256 - 64) db 0
 
-; Process 4 sub-blocks (half 0 = sub 0..3, half 1 = sub 4..7) in 1 pass!
+; Process 4 sub-blocks (half 0 = sub 0..3, half 1 = sub 4..7) in 1 pass
 ;   v15 = byte LUT (kvalues_iq4nl[lane] & 0xFF) in lanes 0..15
 ;   v21 = h*136 + sb*16 + (l&3)*4   (qs4 offset within half's 64 bytes)
 ;   v22 = (l >> 2) * 4              (nibble shift)

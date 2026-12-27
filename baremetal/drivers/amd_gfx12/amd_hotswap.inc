@@ -14,9 +14,9 @@
 ;   HSBM_STAGE_OFF   staging arena   GPU: read + execute   one cell per staged image
 ;   HSBM_DATA_OFF    kernarg + out   GPU: read + write     never executable
 ;
-; The CPU writes code through the BAR0 mapping. No page is both writable and
-; executable for the GPU (amd_hs_protect), so a kernel, golden or candidate, cannot
-; change any kernel, and rolling back to the golden table is one pointer store.
+; The CPU writes code through BAR0. The compute tree maps code without
+; GPU write permission. This relies on effective invalidation and no
+; writable aliases through other apertures. Rollback selects the golden table.
 ;
 ; Backend operations:
 ;   flush writes   sfence + HDP flush (amd_hdp_flush)
@@ -44,18 +44,17 @@
 %endif
 
 %define HS_FLAT
+%ifdef HS_MANAGED_BOOT
+%define HS_GOLDEN_ONLY
+%endif
 %include "hotswap_core.asm"
+%ifdef HS_MANAGED_BOOT
+%include "managed.asm"
+%ifnidn __?OUTPUT_FORMAT?__,bin
+section .text
+%endif
+%endif
 
-%define HSBM_GOLD_OFF       0x02000000              ; 256 KiB
-%define HSBM_GOLD_BYTES     0x00040000
-%define HSBM_STAGE_OFF      0x02100000              ; 61 cells of 16 KiB
-%define HSBM_CELL_BYTES     0x00004000
-%define HSBM_CELLS          61
-%define HSBM_STAGE_BYTES    (HSBM_CELLS * HSBM_CELL_BYTES)
-%define HSBM_DATA_OFF       0x02200000              ; kernarg page + output buffer
-%define HSBM_DATA_BYTES     0x00010000
-%define HSBM_WINDOW_LO      0x02000000              ; VRAM offsets mapped with 4 KiB PTEs (PTB pool)
-%define HSBM_WINDOW_HI      0x62000000
 %define HSBM_LOOPS          200                     ; swap-loop iterations
 %define HSBM_SPIN           20000                   ; fence polls before falling back to one-millisecond sleeps
 %define HSBM_TIMEOUT_MS     3000
@@ -63,8 +62,6 @@
 
 %define HSBM_TLB_REQ        0x00F80001              ; GCVM_INVALIDATE_ENG0_REQ: VMID 0, legacy flush, L2 PTEs,
                                                     ; L2 PDE0..PDE2 and L1 PTEs
-%define HSBM_TLB_SPIN       2000                    ; polls of the acknowledge bit before sleeping
-%define HSBM_TLB_TIMEOUT_MS 100                     ; then one-millisecond sleeps (the bound: see docs/HOTSWAP.md, protect)
 
 ; ACQUIRE_MEM dword 7, GCR_CNTL: one bit per cache operation (Linux nvd.h, PACKET3_ACQUIRE_MEM_GCR_CNTL_*)
 %define HSBM_GCR_GLI_INV_ALL (1 << 0)               ; [1:0] = 1: the whole instruction cache
@@ -99,9 +96,14 @@
 %macro HSBM_BSS 0
 alignb 64
     HT_BSS
+%ifdef HS_MANAGED_BOOT
+ht_manager:         resb HsManager_size
+ht_request:         resb HsRequest_size
+ht_control:         resb HsControl_size
+%endif
 hsbm_last_bundle:   resq 1                          ; bundle the queue was last programmed with (0 = none)
 hsbm_tsc_per_ms:    resq 1
-hsbm_queued:        resd 1                          ; packets queued since the last fence
+hsbm_queued:        resd 1                          ; 1 if queued work needs a fence
 hsbm_last_block:    resd 1
 hsbm_last_lds:      resd 1
 hsbm_ready:         resd 1
@@ -180,9 +182,11 @@ amd_hs_sync:
     push rbx
     push r12
     push r13
-    mov r12,[amd_m2_fence_seq]
-    inc r12
-    mov [amd_m2_fence_seq],r12
+    mov ecx,10
+    call amd_m2_next_fence
+    test rax,rax
+    jz .timeout
+    mov r12,rax
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4],0xC0004600
     mov dword [rdi+1*4],0x80000407                  ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE
@@ -210,14 +214,14 @@ amd_hs_sync:
     mov ecx,HSBM_SPIN
 .spin:
     cmp [rbx],r12
-    jae .done
+    je .done
     pause
     dec ecx
     jnz .spin
     mov r13d,HSBM_TIMEOUT_MS
 .sleep:
     cmp [rbx],r12
-    jae .done
+    je .done
     mov edi,1
     call amd_delay_ms
     dec r13d
@@ -258,6 +262,7 @@ amd_hs_enqueue:
     push r13
     push r14
     push r15
+    sub rsp,8
     mov r12,rsi
     mov r13,rdx
     mov r14d,ecx
@@ -355,7 +360,7 @@ amd_hs_enqueue:
     call amd_m2_ring_append
     test eax,eax
     jnz .full
-    inc dword [hsbm_queued]
+    mov dword [hsbm_queued],1
     xor eax,eax
     jmp .out
 .full:
@@ -365,6 +370,7 @@ amd_hs_enqueue:
     call amd_hs_invalidate
     mov rax,-1
 .out:
+    lea rsp,[rsp+8]
     pop r15
     pop r14
     pop r13
@@ -380,6 +386,7 @@ amd_hs_enqueue:
 amd_hs_sh_init:
     push rbx
     push rbp
+    sub rsp,8
     lea rbx,[amd_m2_pkt_buf]
     xor ebp,ebp
     HSBM_DW 0xC0017602
@@ -409,16 +416,17 @@ amd_hs_sh_init:
     movsxd rbp,eax
     test eax,eax
     jnz .out
-    inc dword [hsbm_queued]
+    mov dword [hsbm_queued],1
 .out:
     call amd_hs_invalidate
     mov rax,rbp
+    lea rsp,[rsp+8]
     pop rbp
     pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_tlb_flush() -> rax (0 acknowledged, -1 no acknowledge within HSBM_TLB_TIMEOUT_MS)
+; amd_hs_tlb_flush() -> rax (0 acknowledged, -1 no acknowledge within M2_TLB_WAIT_MS)
 ; Invalidates the VMID 0 TLB: same sequence as the GPUVM setup, with the request the
 ; Linux driver uses (every cached PTE and PDE level, not only the VMID), and it waits
 ; for the invalidate engine to acknowledge. Without the acknowledge the GPU may still
@@ -442,33 +450,14 @@ amd_hs_tlb_flush:
     mov edi,REG_GCVM_INV_ENG0_REQ
     mov esi,HSBM_TLB_REQ
     call amd_gc0_w
-    xor r12d,r12d                                   ; status: acknowledged
-    mov ebx,HSBM_TLB_SPIN
-.spin:
-    mov edi,REG_GCVM_INV_ENG0_ACK
-    call amd_gc0_r
-    test eax,1
-    jnz .release
-    dec ebx
-    jnz .spin
-    mov ebx,HSBM_TLB_TIMEOUT_MS
-.sleep:
-    mov edi,1
-    call amd_delay_ms
-    mov edi,REG_GCVM_INV_ENG0_ACK
-    call amd_gc0_r
-    test eax,1
-    jnz .release
-    dec ebx
-    jnz .sleep
-    mov r12,-1                                      ; the invalidate engine never acknowledged
+    call amd_m2_wait_tlb
+    xor r12d,r12d
+    test eax,eax
+    jnz .done
+    mov r12,-1
     lea rdi,[k_hsbm_tlb_timeout]
     call ht_puts
-.release:
-    mov edi,REG_GCVM_INV_ENG0_SEM
-    xor esi,esi
-    call amd_gc0_w
-    call amd_hdp_flush
+.done:
     mov rax,r12
     add rsp,8
     pop r12
@@ -533,6 +522,7 @@ amd_hs_protect:
 ht_puts:                                            ; LF -> CR LF for the serial console
     push rax
     push rdi
+    sub rsp,8
 .char:
     mov al,[rdi]
     test al,al
@@ -547,6 +537,7 @@ ht_puts:                                            ; LF -> CR LF for the serial
     inc rdi
     jmp .char
 .done:
+    lea rsp,[rsp+8]
     pop rdi
     pop rax
     ret
@@ -573,9 +564,10 @@ hsbm_calibrate:
     rdtsc
     shl rdx,32
     or rax,rdx
-    mov r8,rax
+    push rax
     mov edi,20
     call amd_delay_ms
+    pop r8
     rdtsc
     shl rdx,32
     or rax,rdx
@@ -657,6 +649,9 @@ ht_open:
     ret
 
 %include "hs_e2e.inc"
+%ifdef HS_MANAGED_BOOT
+%include "managed_boot.inc"
+%endif
 
 ; ----------------------------------------------------------------------------
 ; amd_hotswap_run(): called by amd_m2_init once the queue and the GPUVM are up
@@ -698,7 +693,11 @@ amd_hotswap_run:
 
 k_hsbm_banner:  db 'HOTSWAP-GFX1201: bare-metal live kernel hot-swap (pure x86-64 NASM host, AMDGPU assembly kernels, direct MEC queue)',10
                 db 'HOTSWAP-GFX1201: [vram] code regions: GPU read + execute; kernarg and output: GPU read + write, no execute',10,0
+%ifdef HS_MANAGED_BOOT
+k_hsbm_pass:    db '*** HOTSWAP-GFX1201 managed boot PASS, promotion denied and golden output verified ***',10,0
+%else
 k_hsbm_pass:    db '*** HOTSWAP-GFX1201 BARE-METAL PASS: live hot-swap gen0 -> gen1 -> gen2 -> gen3 -> golden verified ***',10,0
+%endif
 k_hsbm_fail:    db '*** HOTSWAP-GFX1201 BARE-METAL FAIL: failed checks: ',0
 k_hsbm_stars:   db ' ***',10,0
 k_hsbm_tlb_timeout: db 'HOTSWAP-GFX1201: the GPU TLB invalidate was not acknowledged; the new page access rights are NOT in effect',10,0

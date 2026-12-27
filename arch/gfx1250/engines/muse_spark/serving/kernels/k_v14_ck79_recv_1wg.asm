@@ -1,21 +1,24 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
-; ck79_recv_1wg.asm — A2 Arm 2 Consumer: 1-WG/Token CK79 Receiver (ZERO L2 Barriers)
+; ck79_recv_1wg.asm — A2 Arm 2 Consumer: 1-WG/Token CK79 Receiver (zero L2 Barriers)
 ;
 ; Receives 3 remote peers' 128B-aligned 2048-col AG shards pushed directly by
 ; d3_post_push_n64.asm into own_ag_inbox[slot][p] + reads local rank's 2048-col
 ; shard from local_in, then executes:
 ;   - Single-loop parallel 3-peer AG poll (3x B128_SYS for p != my_rank) with
-;     -0.0 (0x8000) sentinel + MSG_RTN_GET_REALTIME timeout (<= 5 ms = 500,000
+;     -0.0 (0x8000) sentinel + MSG_RTN_GET_REALTIME timeout (<= 500,000
 ;     ticks @ 100 MHz) + finite poll cap + peer-visible SCOPE_SYS sticky
 ;     health/abort word + uniform 8-wave exit around every s_barrier.
 ;   - Immediate same-round B128_SYS self-clear of active rows 0..M-1 (3 remote
 ;     peers only) back to 0x80008000.
 ;   - post_ffn_norm (ZC_INSCALED: z = ag * (1 + post_ffn_w), exact paired-quarter
-;     (q0+q1)+(q2+q3) tree in 128B LDS, ZERO L2 barriers!).
+;     (q0+q1)+(q2+q3) tree in 128B LDS, zero L2 barriers).
 ;   - ffn_res_gate (in-place x_hidden update).
-;   - Optional next_inorm (ZC, exact (q0+q1)+(q2+q3) tree in 128B LDS, ZERO
-;     L2 barriers!) -> RNE BF16 pack -> out_bf16 (skipped when
-;     next_inorm_w == 0 for L61!).
+;   - Optional next_inorm (ZC, exact (q0+q1)+(q2+q3) tree in 128B LDS, zero
+;     L2 barriers) -> RNE BF16 pack -> out_bf16 (skipped when
+;     next_inorm_w == 0 for L61).
 ;
 ; Target: gfx1250-strict, Wave32, block_x=256 (8 waves/WG), grid_x=M*256
 ;         LDS=288 B (0..127 post_ffn, 128..255 next_inorm, 256..287 wg abort), 96 VGPRs
@@ -35,7 +38,7 @@
 ;   +0x4C: f32 inv_temp       (1.0 / 0.3 = 3.3333333f)
 ;   +0x50: u32 my_rank        (0..3)
 ;   +0x54: u32 ag_slot_off    (ag_slot << 26)
-;   +0x58: u32 timeout_ticks  (<= 500000 = 5 ms @ 100 MHz; 0 -> 500000)
+;   +0x58: u32 timeout_ticks  (<= 500000 @ 100 MHz; 0 -> 500000)
 ;   +0x5C: u32 max_polls      (finite poll cap; 0 -> 0x00100000)
 ; ============================================================================
 bits 64
@@ -188,7 +191,7 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 .in_bounds:
 
-    ; Enforce bounded realtime timeout (<= 5 ms = 500,000 ticks) and finite poll cap
+    ; Enforce bounded realtime timeout (<= 500,000 ticks) and finite poll cap
     R4_S_MOV_B32_LIT     28, MAX_TIMEOUT_TICK
     R4_S_CMP_EQ_U32      26, R_IMM(0)
     R4_S_CBRANCH_SCC1    .set_def_to
@@ -229,7 +232,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     34, 0x3A83126F             ; 0.001f
     R4_S_MOV_B32_LIT     35, 0x80000000
     R4_S_MOV_B32_LIT     36, 0x7FFFFFFF
-    R4_S_OR_B32          55, 16, 17                 ; s55 = has_next_inorm (0 on L61!)
+    R4_S_OR_B32          55, 16, 17                 ; s55 = has_next_inorm (0 on L61)
 
     ; Precompute 4 peer AG inbox offsets in v[5..8]: ag_slot_off + (p << 24) + m*4096 + tid*16
     R4_S_ADD_CO_U32      58, 25, 28                 ; ag_slot_off + m * 4096
@@ -241,7 +244,7 @@ times (256 - 64) db 0
         %assign _p _p + 1
     %endrep
 
-    ; --- Phase 1: Load local rank ONCE + prefetch post_ffn_w & x_hidden behind first peer poll! ---
+    ; --- Phase 1: Load local rank ONCE + prefetch post_ffn_w & x_hidden behind first peer poll ---
     %assign _p 0
     %rep 4
         R4_S_CMP_EQ_U32  24, R_IMM(_p)
@@ -325,7 +328,7 @@ times (256 - 64) db 0
     R4_S_NOP             15
     R4_S_BRANCH          .spin_all
 
-    ; --- Bounded timeout / peer-abort path (uniform 8-wave exit around .bar_post!) ---
+    ; --- Bounded timeout / peer-abort path (uniform 8-wave exit around .bar_post) ---
 .abort_rt:
     R4_S_MOV_B32         66, R_IMM(1)
     R4_S_BRANCH          .abort_record
@@ -382,7 +385,7 @@ times (256 - 64) db 0
     ZC_INSCALED_Q        24, 20, 36, 6
     ZC_INSCALED_Q        36, 16, 32, 5
 
-    ; Prefetch res_gate_w into free 4-aligned slots behind post_ffn_norm reduction!
+    ; Prefetch res_gate_w into free 4-aligned slots behind post_ffn_norm reduction
     R4_GLOBAL_LOAD_B128  16, 3, 14, (0 * 4096)
     R4_GLOBAL_LOAD_B128  20, 3, 14, (1 * 4096)
     R4_GLOBAL_LOAD_B128  32, 3, 14, (2 * 4096)
@@ -477,11 +480,11 @@ times (256 - 64) db 0
         %assign _q _q + 1
     %endrep
 
-    ; L61 skip: if next_inorm_w == NULL (uniform SGPR s55 == 0), exit cleanly!
+    ; L61 skip: if next_inorm_w == NULL (uniform SGPR s55 == 0), exit cleanly
     R4_S_CMP_EQ_U32      55, R_IMM(0)
     R4_S_CBRANCH_SCC1    .abort_exit
 
-    ; --- Phase 5 (L0..L60): ZC next_inorm (exact 4-quarter LDS[128..255], ZERO L2 barriers!) ---
+    ; --- Phase 5 (L0..L60): ZC next_inorm (exact 4-quarter LDS[128..255], zero L2 barriers) ---
     %assign _q 0
     %rep 4
         R4_GLOBAL_LOAD_B128 (16 + _q*4), 3, 16, (_q * 4096)

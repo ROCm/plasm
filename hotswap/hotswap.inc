@@ -1,11 +1,10 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
-; hotswap/hotswap.inc - live kernel hot-swap: slot table, epochs, backend contract
-; Pure x86-64 NASM, no libc, no C. The same core (hotswap/hotswap_core.asm) runs
-; in the zero-libc Linux /dev/kfd engines and in the bare-metal UEFI image; a
-; runtime plugs in through a backend descriptor (HSB_*): six operations plus two
-; optional ones.
+; hotswap/hotswap.inc - raw registry, slot table, epochs and backend contract
+; The Linux and UEFI gfx1201 fixtures share hotswap_core.asm. The managed
+; supervisors restrict commits to golden images. The ordinary inference
+; engines submit directly. See docs/VERIFICATION.md for scope and follow-up PRs.
 ;
 ; Data plane (what a dispatch reads; immutable once published)
 ;   bundle        one immutable code object (hotswap/kbundle.inc) in a cell of its own
@@ -16,21 +15,20 @@
 ;   registry      per slot: golden image, contract, counters
 ;   cells         staging arena bookkeeping + the prepared launch record of each image
 ;
-; A swap publishes a complete new epoch table with one atomic 64-bit store, at a
-; drained batch boundary. A dispatch takes everything (code address, RSRC1/2/3,
-; LDS, launch shape) from the table HSX_ACTIVE points to, so it can never pair new
-; code with old resources. No queued PM4 or AQL packet is ever edited.
+; With one control owner and immutable code, a dispatch reads the address,
+; RSRC1/2/3, LDS and launch shape from the same table under the admission gate.
+; A normal change publishes one pointer after the backend reports a drain.
+; Emergency rollback selects golden before the drain. Neither edits queued PM4.
 ;
 ; Life cycle
 ;   hs_init          set up the tables and the two code regions
 ;   hs_golden        install the reviewed baseline image of a slot      (before hs_seal)
 ;   hs_seal          make the goldens immutable and publish epoch 1
 ;   hs_stage         validate + copy a candidate into a fresh cell      (nothing published)
-;   hs_commit        prove the queue idle, order the cache invalidate, publish   (the swap)
+;   hs_commit        require backend drain and invalidation ordering before a change
 ;   hs_rollback      publish the golden image of one slot again
-;   hs_rollback_all  publish the golden table itself with one store, before anything
-;                    else; then prove the queue idle and order the cache invalidate
-;   hs_quiesce       the same proof and invalidate, after a rollback whose proof failed
+;   hs_rollback_all  select golden first, then request drain and invalidation
+;   hs_quiesce       retry drain and invalidation after a failed rollback
 ;   hs_release       give a staged or retired cell back
 ;   hs_enqueue       dispatch a slot through the published epoch
 ;   hs_sync          kick and wait for everything queued
@@ -52,13 +50,13 @@
 %define HS_CELL_CAP         256             ; staging cells (resident candidate images)
 %endif
 %if HS_SLOT_CAP < 128
-%error "hotswap.inc: HS_SLOT_CAP must be at least 128 (the engines use up to 86 slots today)"
+%error "hotswap.inc: HS_SLOT_CAP must be at least 128"
 %endif
 %if HS_CELL_CAP < 4
 %error "hotswap.inc: HS_CELL_CAP must be at least 4"
 %endif
 
-; --- status codes: 0 = ok, negative = refused (nothing was published) ------------
+; A negative status reports failure. hs_rollback_all can fail after selecting golden.
 %define HS_OK               0
 %define HS_E_ARG            -1              ; bad argument or configuration
 %define HS_E_STATE          -2              ; wrong life-cycle state for this call
