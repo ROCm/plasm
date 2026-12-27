@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; [T pf a+c] attn tail, _pf + a+c build. Generated from k_cb_lamp_ag_attn_tail_bf16_pf.asm by tailvar_pf/gen_pf.py (Agent T) and built with -DGATE_TAB -DFAST_POLL.
 ;   a = per-layer gate tables (g60/g61 f32[8192], built once per layer by k_cb_lamp_gate_tables_bf16) replace the per-element res-gate sigmoid/rsq chain;
 ;       the tables are loaded in 4-element groups (2 groups prefetched before the poll into v96..111, the rest two groups ahead into v96..111 / v8..15), pointers at
@@ -267,7 +270,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      38, R_IMM(0)
     R4_S_CBRANCH_SCC0    .delay
 
-    ; Clear own AG inbox slot back to 0x80008000 immediately (overlaps with unpack & norm!)
+    ; Clear own AG inbox slot back to 0x80008000 immediately (overlaps with unpack & norm)
     R4_V_MOV_B32_LIT     56, 0x80008000
     R4_V_MOV_B32_LIT     57, 0x80008000
     R4_V_MOV_B32_LIT     58, 0x80008000
@@ -401,7 +404,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     5, 18, 5
     R4_V_RSQ_F32_E32     5, R_VSRC(5)
 
-    ; --- Phase 3: pre_ffn_norm (ZC) -> RNE BF16 -> out_bf16 (2x batched B128 loads!) ---
+    ; --- Phase 3: pre_ffn_norm (ZC) -> RNE BF16 -> out_bf16 (2x batched B128 loads) ---
     %assign _b 0
     %rep 2
 

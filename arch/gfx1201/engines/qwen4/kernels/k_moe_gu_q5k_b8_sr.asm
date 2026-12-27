@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/q4_kernels/k_moe_gu_q5k_b8_sr_q8.asm - RDNA4 (gfx1201)
 ; TRUE Single-Read B=8 MoE Gate+Up+SwiGLU + Inline Q8_1 Quant (Q5_K)
 ; 48 VGPRs, 1024 B LDS, block_x = 256 (8 Wave32s x 4 rows = 32 contiguous rows)
 ;
-; Eliminates FP32 ACT_EXP_GATE global writes + 40 k_quant_q8_1 dispatches + 40 barriers!
+; Eliminates FP32 ACT_EXP_GATE global writes + 40 k_quant_q8_1 dispatches + 40 barriers
 ; Same 64-byte kernarg ABI as k_moe_gu_q5k_b8_sr.asm (arg0 = out_q8_1 instead of out_f32).
 ; Launch: block_x = 256, grid_x = 64 * 16 * 256, lds_bytes = 1024
 ; ============================================================================

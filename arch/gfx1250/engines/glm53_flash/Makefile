@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -11,6 +14,7 @@ ifeq ($(ARCH),gfx1250-strict)
 STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
 endif
 
+.DELETE_ON_ERROR:
 GLM_KERNELS := \
 	k_glm_rmsnorm_bf16w \
 	k_glm_hc_sinkhorn \
@@ -61,8 +65,8 @@ $(BUILD)/glm53_main.o: glm53_main.asm glm53_consts.inc $(ROOT)/arch/gfx1250/runt
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/glm53_flash_kfd: $(BUILD)/glm53_main.o $(BUILD)/safetensors_glm53.o $(BUILD)/kfd_mgpu.o
-	ld -static -nostdlib -o $@ $^
-	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
+	ld -static -nostdlib -z noexecstack -o $@ $^
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
 verify-isa: $(ALL_BINS)
 	@OBJDUMP_BIN="$(OBJDUMP)"; \

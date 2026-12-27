@@ -1,11 +1,14 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_gemv_q8.asm - RDNA4 (gfx1201) DP4A B64 2-Row Q8_0 x Q8_1
 ; Kernarg (32B): { u64 y, u64 W_q8_0, u64 x_q8_1, u32 M, u32 K } (M%2==0, K%256==0)
 ; Launch: block_x = 32, grid_x = (M / 2) * 32 = M * 16
 ;
 ; Each Wave32 maps 4 lanes per 32-elem block -> 32 lanes = 8 blocks (256 elems)
-; in ONE coalesced GLOBAL_LOAD_B64 per row! Two V_DOT4_I32_I8 accumulate 8 int8
-; MACs into 1 i32 before a single FP32 scale multiply!
+; in ONE coalesced GLOBAL_LOAD_B64 per row. Two V_DOT4_I32_I8 accumulate 8 int8
+; MACs into 1 i32 before a single FP32 scale multiply
 ; ============================================================================
 bits 64
 %include "rdna2_gfx1030.inc"
@@ -62,7 +65,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  13, R_VSRC(12), 13
 
 .blk_loop:
-    ; Only 6 loads for 256 elems x 2 rows!
+    ; Only 6 loads for 256 elems x 2 rows
     R4_GLOBAL_LOAD_B32   14, 10, 8, 0               ; v14 = dx (f32)
     R4_GLOBAL_LOAD_B64   16, 11, 8, 0               ; v[16:17] = qx (8 x i8)
     R4_GLOBAL_LOAD_U16   15, 12, 6, 0               ; v15 = dw0

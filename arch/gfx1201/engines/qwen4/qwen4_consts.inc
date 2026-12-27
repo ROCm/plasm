@@ -124,7 +124,7 @@ endstruc
 %define MTP_K                   3           ; 3 draft tokens -> B=4 parallel verify (sweet spot for 1-layer blk.40 MTP)
 %endif
 %define B_VERIFY                (MTP_K + 1) ; 4, 5, or 6
-%define ST_N_SLOTS              7           ; 7-slot checkpoint ring (0ms rollback on k=0..5!)
+%define ST_N_SLOTS              7           ; 7-slot checkpoint ring (O(1) rollback on k=0..5)
 
 ; --- Continuous Batching (SERVE_CB) Slot Configuration ---
 %ifndef Q4_MAX_SLOTS
@@ -158,19 +158,22 @@ struc CBSlot
     .df_valid:      resd 1      ; +0x60 1 if DFlash2 KV ring is in sync with this solo slot
     .df_steps:      resd 1      ; +0x64 DFlash2 verify steps completed for this request
     .df_accepts:    resd 1      ; +0x68 accepted draft tokens across DFlash2 verify steps
-    .pf_started:    resd 1      ; +0x6C first tick has restored or zeroed home_state_va
+    .df_drafted:    resd 1      ; +0x6C drafted tokens across DFlash2 verify steps
     .temp:          resd 1      ; +0x70 f32 sampling temperature (0.0 = greedy fast path)
     .top_p:         resd 1      ; +0x74 f32 nucleus probability cutoff (0 < top_p <= 1.0)
     .top_k:         resd 1      ; +0x78 u32 top-k cutoff (0 = full top-512)
     .min_p:         resd 1      ; +0x7C f32 min-p relative cutoff (0.0 <= min_p < 1.0)
     .rng_state:     resq 1      ; +0x80 u64 per-request splitmix64 RNG state
-    .cached:        resd 1      ; processed rows in the saved recurrent state
-    .save_pos:      resd 1      ; prefill boundary to checkpoint for this request
-    .last_used:     resq 1
+    .df_k_ring_va:  resq 1      ; +0x88 GPU VA of this slot's 20 MiB DFlash2 K|V ring
+    .cached:        resd 1      ; +0x90 processed rows in the saved recurrent state
+    .save_pos:      resd 1      ; +0x94 prefill boundary to checkpoint for this request
+    .last_used:     resq 1      ; +0x98 LRU clock when slot last finished
+    .pf_started:    resd 1      ; +0xA0 first tick has restored or zeroed cur_state_va
+    .cb_pad:        resd 1      ; +0xA4 pad to 8-byte alignment (0xA8 = 168 B)
 endstruc
 
 ; --- GPU Runtime State & Activation Buffer Offsets (inside 640 MiB state BO) ---
-; 7 x 64 MiB state slots (0..6) = 448 MiB for 0.000ms zero-copy MTP rollback on ANY k in 0..5!
+; 7 x 64 MiB state slots (0..6) = 448 MiB for zero-copy MTP rollback on ANY k in 0..5
 %define ST_SLOT_STRIDE      0x04000000  ; 64 MiB per state slot (GDN + Conv + PLE)
 %define ST_GDN_STATE        0x00000000  ; +0x0000000: 30 * 32 * 128 * 128 * 4 = 60 MiB
 %define ST_GDN_CONV         0x03C00000  ; +0x3C00000: 30 * 3 * 8192 * 4       = 2.88 MiB
@@ -185,7 +188,7 @@ endstruc
 %endif
 ; -DQSA_CTX: K/V live in the context store g_ctx (qwen4_ctx.inc); 0x1C000000..0x22000000 holds the QSA scratch.
 
-; Activation scratch buffers (starting at +0x22000000, sized for up to B=8 batch!)
+; Activation scratch buffers (starting at +0x22000000, sized for up to B=8 batch)
 %define ACT_RES_HC          0x22000000  ; float[8 * 8192]   (256 KiB)
 %define ACT_XN              0x22040000  ; float[8 * 8192]   (256 KiB)
 %define ACT_CUR             0x22080000  ; float[8 * 2048]   (64 KiB)
@@ -220,7 +223,7 @@ endstruc
 %define ACT_SHEXP_GATE      0x223C0000  ; float[8 * 4]
 %define ACT_SHEXP_G         0x223C4000  ; float[8 * 512]     (16 KiB)
 %define ACT_SHEXP_U         0x223C8000  ; float[8 * 512]     (16 KiB)
-; Q8_1 quantized activation scratch buffers (40 bytes / 32 elements, sized for B=8!)
+; Q8_1 quantized activation scratch buffers (40 bytes / 32 elements, sized for B=8)
 %define ACT_XN_Q8           0x223D0000  ; Q8_1[8 * 8192]     (80 KiB)
 %define ACT_LO_Q8           0x223E8000  ; Q8_1[8 * 256]      (2.56 KiB)
 %define ACT_CUR_Q8          0x223EC000  ; Q8_1[8 * 2048]     (20 KiB)
@@ -233,9 +236,9 @@ endstruc
 %define ACT_MTP_E_Q8        0x22458000  ; Q8_1[2048]         (2560 B)
 %define ACT_MTP_H_Q8        0x22459000  ; Q8_1[8192]         (10240 B)
 %define ACT_MTP_EH_Q8       0x2245C000  ; Q8_1[4 * 4096]     (20480 B)
-; Logits & Argmax (sized for B=8 tokens = 8 * 1 MiB = 8 MiB!)
+; Logits & Argmax (sized for B=8 tokens = 8 * 1 MiB = 8 MiB)
 %define ACT_LOGITS          0x22500000  ; float[8 * 248320]  (~8 MiB)
-%define ACT_ARGMAX_VAL      0x22D00000  ; float[8 * 2048]    (64 KiB: holds 8x1940 R=128 LM head partials!)
+%define ACT_ARGMAX_VAL      0x22D00000  ; float[8 * 2048]    (64 KiB: holds 8x1940 R=128 LM head partials)
 %define ACT_ARGMAX_IDX      0x22D10000  ; u32[8 * 2048]      (64 KiB)
 %define ACT_ARGMAX_OUT      0x22D20000  ; u32[8]
 ; 2-bit Lloyd-Max head_screen candidate & verify buffers (inside g_state, up to H=256)
@@ -294,9 +297,9 @@ endstruc
 %define KSLOT_MOE_GU_Q5K    0x26000     ; 4 KiB
 %define KSLOT_MOE_GU_IQ4XS  0x27000     ; 4 KiB
 %define KSLOT_GEMV_Q4_0_B4  0x1F000     ; 4 KiB
-%define KSLOT_MOE_DEDUP_B4  0x16800     ; 2 KiB (shares 0x16000..0x17000 with 60B k_zero_f32!)
-%define KSLOT_MOE_DN_Q5K    0x17400     ; 3 KiB (shares 0x17000..0x18000 with 128B k_init_hc!)
-%define KSLOT_MOE_DN_Q6K    0x18400     ; 3 KiB (shares 0x18000..0x19000 with 528B k_quant_q8_1!)
+%define KSLOT_MOE_DEDUP_B4  0x16800     ; 2 KiB (shares 0x16000..0x17000 with 60B k_zero_f32)
+%define KSLOT_MOE_DN_Q5K    0x17400     ; 3 KiB (shares 0x17000..0x18000 with 128B k_init_hc)
+%define KSLOT_MOE_DN_Q6K    0x18400     ; 3 KiB (shares 0x18000..0x19000 with 528B k_quant_q8_1)
 %define KSLOT_GEMV_Q4_0_B6  0x28000     ; 4 KiB (40 VGPRs, B=4/5/6)
 %define KSLOT_GEMV_Q8_B6    0x29000     ; 4 KiB (40 VGPRs, B=4/5/6)
 %define KSLOT_CONV4_SILU_B6 0x2A000     ; 4 KiB
@@ -307,8 +310,8 @@ endstruc
 %define KSLOT_HOST_ARGMAX   0x20000     ; u32[8] read by CPU in g_arena
 %define KSLOT_HC_UP_MIX_B4      0x49000     ; 4 KiB
 %define KSLOT_RTR_DEDUP_B4      0x4A000     ; 4 KiB
-%define KSLOT_MOE_GU_Q4K_B128   0x4C000     ; 4 KiB (B1: R=1 b128 Q4_K GU, 1.75x faster!)
-%define KSLOT_DELTA128_B4_FAST  0x4D000     ; 4 KiB (B2: 256-WG b128 VOPD GDN, 518 GB/s!)
+%define KSLOT_MOE_GU_Q4K_B128   0x4C000     ; 4 KiB (B1: R=1 b128 Q4_K GU)
+%define KSLOT_DELTA128_B4_FAST  0x4D000     ; 4 KiB (B2: 256-WG b128 VOPD GDN)
 %define KSLOT_GDN_NORM_GATE_Q8  0x4E000     ; 4 KiB (B2: 128-WG GDN norm+gate+Q8_1 epilogue)
 %define KSLOT_LMHEAD_B4_R128    0x4F000     ; 4 KiB (B3: 1940-WG R=128 248K LM head + local argmax)
 %define KSLOT_LMHEAD_B1_R128    0x50000     ; 4 KiB (B3: 512-WG R=128 64K draft LM head + local argmax)
@@ -339,9 +342,9 @@ endstruc
 %define KSLOT_HC_UP_MIX_B8      0x70000     ; 8 KiB
 %define KSLOT_GEMV_BF16_B8      0x72000     ; 4 KiB
 %define KSLOT_GEMV_F32_B8       0x73000     ; 4 KiB
-%define KSLOT_MOE_GU_Q4K_B8_SR  0x74000     ; 16 KiB (inline Q8_1 quant!)
-%define KSLOT_MOE_GU_Q5K_B8_SR  0x78000     ; 16 KiB (inline Q8_1 quant!)
-%define KSLOT_MOE_GU_IQ4XS_B8_SR 0x7C000    ; 16 KiB (inline Q8_1 quant!)
+%define KSLOT_MOE_GU_Q4K_B8_SR  0x74000     ; 16 KiB (inline Q8_1 quant)
+%define KSLOT_MOE_GU_Q5K_B8_SR  0x78000     ; 16 KiB (inline Q8_1 quant)
+%define KSLOT_MOE_GU_IQ4XS_B8_SR 0x7C000    ; 16 KiB (inline Q8_1 quant)
 %define KSLOT_MOE_DN_Q5K_B8_PIPE 0x80000    ; 8 KiB
 %define KSLOT_MOE_DN_Q6K_B8_PIPE 0x82000    ; 8 KiB
 %define KSLOT_LMHEAD_B8_R128    0x84000     ; 8 KiB
@@ -385,12 +388,23 @@ endstruc
 %define KSLOT_LMH_SCREEN_B1     0xBC000     ; 8 KiB
 %define KSLOT_LMH_PICK          0xBE000     ; 4 KiB
 %endif
-%define KSLOT_CODE_SIZE         0xC0000     ; 768 KiB code arena
+; Opt-in INT8 WMMA kernels (--wmma-i8 / PLASM_WMMA_I8=1)
+%define KSLOT_DF_Q8_WMMA_I8     0xC0000     ; 4 KiB (Q8_0 x Q8_1 B=1..16 INT8 WMMA)
+%define KSLOT_Q4_0_WMMA_B16_I8  0xC1000     ; 4 KiB (Q4_0 x Q8_1 B=1..16 INT8 WMMA)
+%define KSLOT_QSA_ATTN_PF_I8    0xC2000     ; 16 KiB (QSA prefill attention INT8 WMMA on FP16 KV)
+%define KSLOT_HEAD_SCREEN_2BIT_I8 0xC6000   ; 8 KiB (2-bit LM head screen INT8 WMMA)
+%define KSLOT_QSA_QK_ROPE_KV8   0xC8000     ; 8 KiB (QSA QK RoPE + 8.5-bit affine KV8 writer)
+%define KSLOT_QSA_ATTN_KV8      0xCA000     ; 8 KiB (QSA split-K decode attention on KV8)
+%define KSLOT_QSA_ATTN_PF_KV8   0xCC000     ; 8 KiB (QSA prefill + short-decode F32 attention on KV8)
+%define KSLOT_QSA_ATTN_PF_I8_KV8 0xCE000    ; 16 KiB (QSA prefill attention direct INT8 WMMA on KV8)
+%define KSLOT_CODE_SIZE         0xD2000     ; 840 KiB code arena
 ; DFlash2 host exchange & state BO layout (optional, allocated only when --dflash2 enabled)
 %define HOST_DF_TOPK_VAL        0x20100     ; float[15 * 16] (960 B <= 1 KiB: 0x20100..0x204FF)
 %define HOST_DF_TOPK_IDX        0x20900     ; u32[15 * 16]   (960 B <= 1 KiB: 0x20900..0x20CFF, clear of 0x20800 & 0x21000)
 %define DF_ST_K_RING            0x0000000   ; 5 * 2 MiB = 10 MiB
 %define DF_ST_V_RING            0x0A00000   ; 5 * 2 MiB = 10 MiB
+%define DF_RING_HALF_BYTES      0x0A00000   ; 10 MiB (5 layers * 2048 * 2 * 128 * 4)
+%define DF_RING_SLOT_BYTES      0x1400000   ; 20 MiB per slot (K_ring + V_ring)
 %define DF_ST_TAPS_CTX          0x1400000   ; 8 * 10240 * 4 = 320 KiB
 %define DF_ST_TAPS_Q8           0x1480000   ; 8 * 320 * 40  = 100 KiB
 %define DF_ST_H                 0x14A0000   ; 16 * 8192 = 128 KiB
