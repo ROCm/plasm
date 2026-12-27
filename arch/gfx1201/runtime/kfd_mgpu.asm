@@ -1396,11 +1396,9 @@ reserve_ring:
     cmp r10,[rbp+GpuCtx.limit]
     jbe .ready
     call refresh_limit
-    test eax,eax
-    jz .ready
+    jnc .ready
     call wait_space
-    test eax,eax
-    jnz .fail
+    jc .fail
 .ready:
     mov eax,r10d
     and eax,RING_MASK
@@ -1416,10 +1414,10 @@ reserve_ring:
     xor eax,eax
 .position:
     lea rbx,[rbx+rax*4]
-    xor eax,eax
+    clc
     ret
 .fail:
-    mov eax,1
+    stc
     ret
 
 refresh_limit:
@@ -1432,10 +1430,7 @@ refresh_limit:
     jc .full
     add r11,r10
     mov [rbp+GpuCtx.limit],r11
-    xor eax,eax
-    ret
 .full:
-    mov eax,1
     ret
 
 wait_space:
@@ -1452,8 +1447,7 @@ wait_space:
     xor r8d,r8d
 .wait:
     call refresh_limit
-    test eax,eax
-    jz .done
+    jnc .done
     pause
     inc r8d
     test r8d,4095
@@ -1463,8 +1457,8 @@ wait_space:
     jb .wait
     lea rsi,[m_ring_timeout]
     call latch_timeout
-    mov eax,1
     xor r10d,r10d
+    stc
 .done:
     pop r9
     pop r8
@@ -1523,8 +1517,7 @@ enqueue:
     jnz .bad_dispatch
     mov ecx,eax
     call reserve_ring
-    test eax,eax
-    jnz .fail
+    jc .fail
 
     mov eax,PM4_GCR_SYS_GFX12
     cmp dword [rbp+GpuCtx.queued],0
@@ -1705,8 +1698,7 @@ sync_range:
     mov rbp,r12
 .emit:
     call reserve_ring
-    test eax,eax
-    jnz .fail
+    jc .fail
     CS_FLUSH
     mov dword [rbx],PM4_RELEASE_MEM_HDR
     mov dword [rbx+4],PM4_RELEASE_MEM_DW1
@@ -1835,8 +1827,7 @@ transfer:
     rep movsb
 .dma:
     call reserve_ring
-    test eax,eax
-    jnz .fail
+    jc .fail
     ACQUIRE PM4_GCR_SYS_GFX12
     mov rax,[rbp+GpuCtx.ring]
     add rax,STAGE_OFFSET
