@@ -10,6 +10,7 @@
 bits 64
 default rel
 %include "kfd_consts.inc"
+extern kfd_batch_abort
 extern kfd_init, kfd_alloc, kfd_enqueue, kfd_sync, kfd_fini, kfd_print_str, kfd_print_hex64
 global _start
 
@@ -60,6 +61,7 @@ section .text
 
 ; rdi = header, esi = grid, edx = kernel, ecx = count
 run_n:
+    sub rsp,8
     push rbx
     push r12
     push r13
@@ -87,10 +89,13 @@ run_n:
     dec ebx
     jnz .lp
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     pop r14
     pop r13
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 _start:
@@ -219,10 +224,12 @@ _start:
     mov eax,SYS_exit
     syscall
 .mismatch:
+    sub rsp,8
     push rax
     lea rdi,[m_mis]
     call kfd_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     jmp .fail

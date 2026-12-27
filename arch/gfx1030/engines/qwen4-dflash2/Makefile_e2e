@@ -81,13 +81,16 @@ $(BUILD)/qwen4_dflash2_kfd_cpu: $(BUILD)/dflash2_main_crt.o $(BUILD)/gguf_qwen4.
 	$(MAKE) -C cpu_drafter
 	gcc -no-pie -pthread -z noexecstack -o $@ $^ cpu_drafter/df_crt_entry.o cpu_drafter/libdflash2_cpu.a -lm
 
-verify: $(ALL_BINS) $(BUILD)/qwen4_dflash2_kfd
+FRAME_OBJECTS := $(BUILD)/dflash2_main.o \
+	$(BUILD)/dflash2_main_cpu.o
+
+verify: $(ALL_BINS) $(BUILD)/qwen4_dflash2_kfd $(FRAME_OBJECTS)
 	@for k in $(Q4_KERNELS) $(DF_KERNELS); do \
 		report=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1030 --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
-	! readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep -q INTERP
-	readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/qwen4_dflash2_kfd
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(FRAME_OBJECTS)
 
 clean:
 	rm -rf $(BUILD)

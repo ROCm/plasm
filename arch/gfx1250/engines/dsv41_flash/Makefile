@@ -170,7 +170,7 @@ nasm-check: dsv41_consts.inc tests/check_consts.asm $(MOE_BINS) | $(BUILD)
 
 # Verify zero GPU/KFD/DRI/HIP/AMDGPU undefined symbols across all CPU library/test artifacts
 sym-check: $(BUILD)/dsv41_weights.o $(BUILD)/libdsv41_weights.so $(BUILD)/test_dsv41_loader $(BUILD)/dsv41_moe_dispatch.o $(BUILD)/libdsv41_moe.so $(BUILD)/test_dsv41_moe_dispatch
-	@! nm -u $^ | grep -iE 'kfd|dri|hip_|amdgpu'
+	python3 -I ../../../../toolchain/verify/host_elf.py --deny 'kfd|dri|hip_|amdgpu' $^
 	@echo "[OK] nm -u clean: zero kfd|dri|hip_|amdgpu symbols in CPU artifacts"
 
 isa-check: $(MOE_BINS) tests/verify_moe_isa.py

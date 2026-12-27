@@ -190,7 +190,7 @@ last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
 kfd_large_bar:  resd 1          ; 1 = heap_type FB_PUBLIC: all VRAM is CPU-visible
 ring_stalled:   resd 1          ; 1 = the last fence timed out: a full ring fails at once, without waiting again
-batch_err:      resd 1          ; 1 = a group was refused by a full ring: the batch lost it (kfd_batch_reset)
+batch_err:      resd 1          ; 1 = refused group (shape, LDS or ring), cleared by kfd_batch_reset
 flush_next:     resd 1          ; 1 = a system-scope acquire is owed to the next dispatch (kfd_cache_flush_next)
                 resd 1          ; (the block stays a multiple of 16 bytes)
 kprof_ts:       resq 1          ; GTT VA of u64 timestamps [KPROF_MAX + 1] (0 = profiler off)
@@ -214,6 +214,7 @@ render_path_buf:resb 128
 props_buf:      resb 4096
 env_buf:        resb 8192
 kfd_hdp_ptr:    resq 1          ; HDP_MEM_FLUSH_CNTL mapping (0 = none)
+last_fixed_lds: resd 1          ; validated static bytes for last_desc_va
 
 section .text
 global kfd_init
@@ -432,7 +433,9 @@ kfd_parse_prop_u32:
     jmp .cmp
 .matched:
     mov rdi,r9
+    sub rsp,8
     call parse_u32
+    add rsp,8
     mov eax,eax
     ret
 .next_line:
@@ -669,7 +672,7 @@ kfd_init:
     push r13
     push r14
     push r15
-    sub rsp,48
+    sub rsp,56
     ; Stack locals:
     ;   [rsp+0]  qword env_len
     ;   [rsp+8]  dword node_end
@@ -1062,9 +1065,7 @@ kfd_init:
     mov [kprof_fd],eax
     mov rdi,(KPROF_MAX + 1) * 8
     mov rsi,KFD_ALLOC_GTT_COHERENT
-    sub rsp,8                   ; kfd_alloc is an entry point: 16-byte aligned stack at the call
     call kfd_alloc
-    add rsp,8
     mov [kprof_ts],rax
     test rax,rax
     jnz .kprof_off
@@ -1100,7 +1101,7 @@ kfd_init:
       jmp .ret
 .e12: mov rax,-12
 .ret:
-    add rsp,48
+    add rsp,56
     pop r15
     pop r14
     pop r13
@@ -1203,7 +1204,10 @@ kfd_ring_take:
 .sized:
     mov edx,edx
     lea rdx,[rdx + r11 + KFD_RING_CHUNK]
+    cmp r10,[ring_floor]
+    jb .full
     add rdx,r10
+    jc .full
     sub rdx,[ring_floor]                ; dwords in use once the group is written, plus the reserve
     cmp rdx,KFD_RING_DWORDS - 1
     ja .full
@@ -1229,7 +1233,7 @@ kfd_ring_take:
 ; ----------------------------------------------------------------------------
 ; kfd_ring_reclaim() -> rax (0 the ring has room again, -1 the GPU does not consume it)
 ; Bounded backpressure for a full ring: a fence behind everything queued, and a wait
-; for it (kfd_sync: 15 s at most). After a timeout the ring counts as stalled: later
+; for it (kfd_sync samples a 15 s interval). After a timeout the ring counts as stalled: later
 ; calls only look whether that fence has arrived meanwhile and otherwise fail at once.
 ; -1 means the group of the caller is refused: the batch has lost it, and batch_err is
 ; set for kfd_enqueue, kfd_cache_flush and kfd_sync to see until kfd_batch_reset.
@@ -1280,8 +1284,8 @@ kfd_ring_reclaim:
 ;     2 = SYS   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_SYS_GFX12: L2, metadata, L1, vector,
 ;                scalar and instruction caches; the first dispatch of a batch gets the same acquire)
 ;   Whatever the flag, a dispatch gets the SYS class when kfd_cache_flush_next asked for it.
-; -1: the ring is full and a fence behind everything queued did not come back within
-; kfd_sync's timeout. Nothing was written, and the batch stays failed until kfd_batch_reset
+; -1 on invalid shape, excessive LDS or failed ring reclamation.
+; No dispatch was written and the batch stays failed until kfd_batch_reset
 ; (see docs/HOTSWAP.md, "Lost dispatches").
 ; Preserves rbx, rbp, r12..r15.
 ;
@@ -1290,10 +1294,10 @@ kfd_ring_reclaim:
 ; place of the kernel descriptor, which is not read. The record is the caller's and is
 ; only read during the call. What it is for: see docs/HOTSWAP.md, "Linux /dev/kfd".
 ; ----------------------------------------------------------------------------
-; KFD_EMIT_PGM base, lds, rsrc1, rsrc2, rsrc3: COMPUTE_PGM_LO/HI from rax (code address >> 8), then
+; KFD_EMIT_PGM base, rsrc1, rsrc2, rsrc3: COMPUTE_PGM_LO/HI from rax (code address >> 8), then
 ; RSRC1, RSRC2 with the LDS size of this launch (max(r8d, static), 512-byte units) and RSRC3, from
 ; the dwords at `base` + the given offsets. rbx/rbp = ring cursor. Clobbers rax, r11.
-%macro KFD_EMIT_PGM 5
+%macro KFD_EMIT_PGM 4
     mov dword [rbx + rbp*4 +  0], 0xC0027602
     mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_LO
     mov dword [rbx + rbp*4 +  8], eax
@@ -1301,17 +1305,17 @@ kfd_ring_reclaim:
     mov dword [rbx + rbp*4 + 12], eax
     add ebp,4
 
-    mov eax,[%1 + %2]           ; static LDS bytes
+    mov eax,[rsp]               ; validated static LDS before any ring reclaim
     cmp r8d,eax
     cmova eax,r8d
     add eax,511
     shr eax,9
     and eax,0x1FF
     shl eax,15
-    mov r11d,[%1 + %4]          ; compute_pgm_rsrc2
+    mov r11d,[%1 + %3]          ; compute_pgm_rsrc2
     and r11d,~(0x1FF << 15)
     or r11d,eax
-    mov eax,[%1 + %3]           ; compute_pgm_rsrc1
+    mov eax,[%1 + %2]           ; compute_pgm_rsrc1
     mov dword [rbx + rbp*4 +  0], 0xC0027602
     mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC1
     mov dword [rbx + rbp*4 +  8], eax
@@ -1320,7 +1324,7 @@ kfd_ring_reclaim:
 
     ; COMPUTE_PGM_RSRC3 belongs to the kernel as much as RSRC1/2 (0x10 in every blob built with
     ; RDNA4_KERNEL_DESC)
-    mov eax,[%1 + %5]           ; compute_pgm_rsrc3
+    mov eax,[%1 + %4]           ; compute_pgm_rsrc3
     mov dword [rbx + rbp*4 +  0], 0xC0017602
     mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC3
     mov dword [rbx + rbp*4 +  8], eax
@@ -1352,7 +1356,44 @@ kfd_enqueue:
     sub rsp,8
     xor r13d,r13d               ; no record: the program state is read from the descriptor at rdi
 .keyed:
-    mov r12d,edx                ; save grid_x
+    test r13,r13
+    jz .descriptor
+    mov eax,[r13 + KFD_PGM_LDS]
+    jmp .check_fixed
+.descriptor:
+    test dil,1                  ; odd keys are reserved for program records
+    jnz .invalid
+    ; A descriptor is immutable while its program key is cached. Reuse
+    ; the validated static LDS size without reading the descriptor on a hit.
+    test rdi,rdi
+    jz .invalid
+    mov eax,[last_fixed_lds]
+    cmp rdi,[last_desc_va]
+    je .fixed_ready
+    mov eax,[rdi]
+.check_fixed:
+    cmp eax,65536
+    ja .invalid
+.fixed_ready:
+    mov [rsp],eax
+.validate:
+    ; Direct PM4 accepts only complete Wave32 groups. Validate before
+    ; padding, profiler writes or changes to the register cache.
+    lea eax,[rcx-1]
+    cmp eax,1023
+    ja .invalid
+    test ecx,31
+    jnz .invalid
+    test edx,edx
+    jz .invalid
+    cmp r8d,65536
+    ja .invalid
+    mov eax,edx
+    xor edx,edx
+    div ecx
+    test edx,edx
+    jnz .invalid
+    mov r12d,eax                ; exact number of groups
 
     ; Room for one packet group (at most 33 dwords here, 49 with the profiler's two timestamp
     ; packets), wrap padding included
@@ -1421,6 +1462,8 @@ kfd_enqueue:
     cmp r8d,[last_lds_bytes]
     je .same_pgm
 .emit_pgm:
+    mov eax,[rsp]
+    mov [last_fixed_lds],eax
     mov [last_desc_va],rdi
     mov [last_lds_bytes],r8d
     test r13,r13
@@ -1431,13 +1474,13 @@ kfd_enqueue:
     mov rax,[rdi + 0x10]
     add rax,rdi
     shr rax,8
-    KFD_EMIT_PGM rdi, 0x00, 0x30, 0x34, 0x2C
+    KFD_EMIT_PGM rdi, 0x30, 0x34, 0x2C
     jmp .same_pgm
 .pgm_record:
     ; the same values from the caller's record in host memory
     mov rax,[r13 + KFD_PGM_CODE_VA]
     shr rax,8
-    KFD_EMIT_PGM r13, KFD_PGM_LDS, KFD_PGM_RSRC1, KFD_PGM_RSRC2, KFD_PGM_RSRC3
+    KFD_EMIT_PGM r13, KFD_PGM_RSRC1, KFD_PGM_RSRC2, KFD_PGM_RSRC3
 
 .same_pgm:
     ; COMPUTE_USER_DATA_0/1 = kernarg_va (rsi)
@@ -1461,8 +1504,6 @@ kfd_enqueue:
 .same_bx:
     ; DISPATCH_DIRECT(num_wg = grid_x / block_x, 1, 1, Wave32)
     mov eax,r12d
-    xor edx,edx
-    div ecx                     ; eax = num_wg
     mov dword [rbx + rbp*4 +  0], PM4_DISPATCH_DIRECT_SC
     mov dword [rbx + rbp*4 +  4], eax
     mov dword [rbx + rbp*4 +  8], 1
@@ -1482,6 +1523,7 @@ kfd_enqueue:
     imul eax,eax,KPROF_REC
     lea rdx,[kprof_rec]
     mov [rdx + rax],rdi
+    imul r12d,ecx               ; profiler records threads, not groups
     mov [rdx + rax + 8],r12d
     mov [rdx + rax + 12],ecx
     call kfd_emit_ts
@@ -1509,6 +1551,10 @@ kfd_enqueue:
     KFD_SIM_EVENT KFD_SIM_EV_DOORBELL
 .no_kick:
     xor eax,eax
+    jmp .out
+.invalid:
+    mov dword [batch_err],1
+    mov rax,-1
 .out:
     add rsp,8
     pop r13
@@ -1675,25 +1721,47 @@ kfd_sync:
     mov rbx,[va_sig]
     mov r13,r10                 ; preserve wptr_val across syscalls
     mov edi,CLOCK_MONOTONIC
-    lea rsi,[rsp]               ; &ts_start
+    mov rsi,rsp
     mov eax,SYS_clock_gettime
     KSYS
-    xor r14d,r14d               ; spin counter
+    test rax,rax
+    jnz .timeout
+    cmp qword [rsp],0
+    jl .timeout
+    cmp qword [rsp+8],1000000000
+    jae .timeout
+    xor r14d,r14d
 .wait:
     cmp qword [rbx],r12
-    jae .done
+    jae .arrived
     inc r14d
+    jz .timeout                 ; finite fallback if the clock stops
     test r14d,0xFFFF
     jnz .spin_pause
-    ; Every 65,536 iterations: check 15s wall-clock timeout
+    jmp .sample
+.arrived:
+    xor r14d,r14d               ; distinguish a final from a periodic sample
+.sample:
     mov edi,CLOCK_MONOTONIC
-    lea rsi,[rsp+16]            ; &ts_now
+    lea rsi,[rsp+16]
     mov eax,SYS_clock_gettime
     KSYS
-    mov rax,[rsp+16]            ; ts_now.tv_sec
-    sub rax,[rsp]               ; - ts_start.tv_sec
+    test rax,rax
+    jnz .timeout
+    mov rax,[rsp+16]
+    test rax,rax
+    js .timeout
+    mov r11,[rsp+24]
+    cmp r11,1000000000
+    jae .timeout
+    sub rax,[rsp]
+    jc .timeout
+    cmp r11,[rsp+8]
+    sbb rax,0                   ; a same-second regression underflows
     cmp rax,15
-    jge .timeout
+    jae .timeout
+    test r14d,r14d
+    jz .done
     ; Every 1,048,576 iterations: re-knock BAR2 doorbell
     test r14d,0xFFFFF
     jnz .spin_pause
@@ -1977,3 +2045,23 @@ kfd_fini:
     mov eax,SYS_close
     KSYS
     ret
+
+; Standalone engines have void enqueue helpers, including tail calls.
+; On refusal attempt one drain, then terminate before any result can be used.
+; Supervisors use kfd_enqueue directly and handle its status themselves.
+section .text
+global kfd_enqueue_checked, kfd_batch_abort
+kfd_enqueue_checked:
+    sub rsp,8
+    call kfd_enqueue
+    test rax,rax
+    js .lost
+    add rsp,8
+    ret
+.lost:
+    call kfd_sync
+kfd_batch_abort:
+    mov edi,5
+    mov eax,231                 ; exit_group
+    KSYS
+    ud2

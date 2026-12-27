@@ -122,6 +122,7 @@ endstruc
 
 extern kfd_init
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -487,16 +488,19 @@ read_exact:
 
 ; fail_exit(rdi = code)
 fail_exit:
-    push rdi
+    and rsp,-16
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 
 %macro ALLOC_KA 1
     mov %1,[g_ka_ptr]
@@ -541,6 +545,7 @@ dispatch_q4k_mm_bar:
     push rbx
     mov ebx,1
 dispatch_q4k_mm_common:
+    sub rsp,8
     push r12
     mov r12d,ecx
     ALLOC_KA r9
@@ -584,6 +589,7 @@ dispatch_q4k_mm_common:
     mov r9d,ebx
     call kfd_enqueue
     pop r12
+    lea rsp,[rsp+8]
     pop rbx
     ret
 
@@ -614,6 +620,7 @@ dispatch_q4k_mm_common:
     mov r9d,ebx
     call kfd_enqueue
     pop r12
+    lea rsp,[rsp+8]
     pop rbx
     ret
 
@@ -782,6 +789,7 @@ dispatch_dec_attn:
     ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
     jmp .g11_ret
 %else
+    sub rsp,8
     push rbx
     push r13
     push r12
@@ -909,6 +917,7 @@ dispatch_dec_attn:
     pop r12
     pop r13
     pop rbx
+    lea rsp,[rsp+8]
     ret
 %endif
 
@@ -924,6 +933,7 @@ dispatch_dec_attn:
 ;   - n_lm_rows >= 2 : multi-row B=16 LM head on all B rows -> ARENA_OUT_IDS[0..B-1]
 ; ============================================================================
 muse_forward_cb:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -1104,6 +1114,7 @@ muse_forward_cb:
 
 .gqa_do_splitkv:
     ; ecx = log2_splits (1..5), r12d = B; scratch O_part = ACT_FFN_GU, ml_part = ACT_FFN_GU + 64 MiB
+    sub rsp,8
     push rcx                    ; save log2_splits across Stage 1 enqueue
     ALLOC_KA r9
     lea rax,[r15 + ACT_FFN_GU]
@@ -1161,6 +1172,7 @@ muse_forward_cb:
 
 .gqa_do_splitkv_s2:
     pop rcx
+    lea rsp,[rsp+8]
     mov edx,1
     shl edx,cl                  ; edx = n_splits
     ALLOC_KA r9
@@ -1778,6 +1790,7 @@ muse_forward_cb:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 fatal_sync:
@@ -1922,6 +1935,7 @@ dflash_inject_taps_ex:
 ; dflash_draft_block(edi = anchor_tok, esi = base_pos, edx = slot_id)
 ; Produces 15 draft tokens in df_draft_ids[0..14].
 dflash_draft_block:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -2321,6 +2335,7 @@ dflash_draft_block:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 %ifdef SERVE_CB
@@ -2842,6 +2857,7 @@ splitmix64_mix:
     ret
 
 splitmix64_u01:
+    sub rsp,8
     mov rax,[rdi]
     mov rcx,0x9E3779B97F4A7C15
     add rax,rcx
@@ -2851,6 +2867,7 @@ splitmix64_u01:
     shr rax,11
     cvtsi2sd xmm0,rax
     mulsd xmm0,[samp_inv_2p53]
+    lea rsp,[rsp+8]
     ret
 
 exp_f64_le0:
@@ -2890,6 +2907,7 @@ exp_f64_le0:
     ret
 
 cb_sample_row:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -3074,6 +3092,7 @@ cb_sample_row:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -3081,6 +3100,7 @@ cb_sample_row:
 ; ============================================================================
 ; emit_tok(edi = req_id, esi = tok_id) -> "T:<hex8>:<hex8>\n"
 cb_emit_tok:
+    sub rsp,8
     push r12
     push r13
     mov r12d,edi
@@ -3097,6 +3117,7 @@ cb_emit_tok:
     call kfd_print_str
     pop r13
     pop r12
+    lea rsp,[rsp+8]
     ret
 
 %ifdef MG_DEBUG_MARGIN
@@ -3166,6 +3187,7 @@ cb_emit_spec:
 
 ; emit_done(edi = req_id, esi = emitted_count) -> "D:<hex8>:<hex8>\n"
 cb_emit_done:
+    sub rsp,8
     push r12
     push r13
     mov r12d,edi
@@ -3182,6 +3204,7 @@ cb_emit_done:
     call kfd_print_str
     pop r13
     pop r12
+    lea rsp,[rsp+8]
     ret
 
 ; cb_poll_stdin(edi = blocking_flag: 1 => timeout=-1, 0 => timeout=0)
@@ -3301,9 +3324,11 @@ cb_poll_stdin:
     xor edi,edi
     mov edx,r14d
     shl rdx,2
+    sub rsp,8
     push rdx
     call read_exact
     pop rdx
+    lea rsp,[rsp+8]
     cmp rax,rdx
     jne .proto_err
 
@@ -3350,9 +3375,11 @@ cb_poll_stdin:
 .drain_sz:
     xor edi,edi
     lea rsi,[cb_drain_buf]
+    sub rsp,8
     push rdx
     call read_exact
     pop rdx
+    lea rsp,[rsp+8]
     cmp rax,rdx
     jne .proto_err
     sub rbx,rdx
@@ -3911,6 +3938,7 @@ run_cb_server:
     ; Inject taps for the accepted positions 0..n_accept into DFlash-2 KV cache
     ; (ARENA_ROW_META[0..n_accept] still holds exact {pos+k, slot}!)
     lea edi,[r12d + 1]
+    sub rsp,8
     push rcx
     push rbp
     push r12
@@ -3918,6 +3946,7 @@ run_cb_server:
     pop r12
     pop rbp
     pop rcx
+    lea rsp,[rsp+8]
 
     ; Emit out_ids[0 .. n_accept] sequentially (stopping on EOS/EOT/max_new)
     xor r13d,r13d               ; k = 0..n_accept
@@ -3934,6 +3963,7 @@ run_cb_server:
 
     mov edi,[rbp+CBSlot.req_id]
     mov esi,r10d
+    sub rsp,8
     push rbp
     push r12
     push r13
@@ -3941,6 +3971,7 @@ run_cb_server:
     pop r13
     pop r12
     pop rbp
+    lea rsp,[rsp+8]
 
     inc dword [rbp+CBSlot.emitted]
     mov [rbp+CBSlot.last_tok],r10d
@@ -4303,16 +4334,20 @@ run_cb_server:
 
 .finish_slot:
     mov rdi,rbp
+    sub rsp,8
     push rbx
     call cb_emit_spec
     pop rbx
+    lea rsp,[rsp+8]
     mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
     dec dword [cb_active]
+    sub rsp,8
     push rbx
     call cb_emit_done
     pop rbx
+    lea rsp,[rsp+8]
 
 .commit_next:
     inc ebx
@@ -4329,6 +4364,7 @@ run_cb_server:
 ; CLI mode: single request on slot 0 (B=16 chunked prefill + B=1 decode)
 ; ============================================================================
 run_cli_request:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -4387,16 +4423,20 @@ run_cli_request:
     mov edi,ecx
     xor esi,esi
     xor edx,edx
+    sub rsp,8
     push rcx
     call muse_forward_cb
     pop rcx
+    lea rsp,[rsp+8]
     mov dword [g_is_prefill],0
     cmp dword [g_save_taps],0
     je .pf_next_chk
+    sub rsp,8
     push rcx
     mov edi,ecx
     call dflash_inject_taps
     pop rcx
+    lea rsp,[rsp+8]
 .pf_next_chk:
     mov dword [g_save_taps],0
     add ebx,ecx
@@ -4541,6 +4581,7 @@ run_cli_request:
     add qword [df_tot_dft],DF_N_DRAFT
 
     ; 4. Inject taps for the (n_accept + 1) accepted positions
+    sub rsp,8
     push rcx
     lea edi,[ecx + 1]
     call dflash_inject_taps
@@ -4553,6 +4594,7 @@ run_cli_request:
     call diff_time_us
     add [df_inject_us],rax
     pop rcx
+    lea rsp,[rsp+8]
 
     ; 5. Emit accepted draft tokens out_ids[0 .. n_accept-1]; set r14d = out_ids[n_accept]
     ;    (r14d will be emitted at the top of the next .dec_lp iteration)
@@ -4929,6 +4971,7 @@ run_cli_request:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 %endif
 

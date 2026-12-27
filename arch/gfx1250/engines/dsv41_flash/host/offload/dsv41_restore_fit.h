@@ -4,7 +4,7 @@
 #define DSV41_RESTORE_FIT_H
 #include "dsv41_kv_xfer.h"
 
-/* Before kv_offload_restore_begin, pass plan.host_pages and the number
+/* Before kv_offload_restore_begin64, pass plan.host_pages and the number
  * of nonnegative req.swa_src[i], 0 <= i < plan.swa_n. One host producer
  * owns the ring from this call through begin. The device may complete
  * batches concurrently. The bound assumes zero device progress during begin. The ASM

@@ -46,7 +46,7 @@ verify: $(KERNEL_BINS) $(BUILD)/minimax_m31_gfx90a
 		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
-	! readelf -lW $(BUILD)/minimax_m31_gfx90a | grep -q INTERP
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/minimax_m31_gfx90a
 	@echo "STATIC_ELF_OK: $(BUILD)/minimax_m31_gfx90a"
 
 clean:
