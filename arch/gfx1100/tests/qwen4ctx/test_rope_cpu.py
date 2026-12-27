@@ -239,7 +239,11 @@ def run_check(path, plant=False):
 
 
 def test_checker():
-    tmp = tempfile.mkdtemp(prefix="qsa_rope_")
+    with tempfile.TemporaryDirectory(prefix="qsa_rope_") as tmp:
+        check_cases(tmp)
+
+
+def check_cases(tmp):
     cases = [(0, 1), (1, 4), (2, 6), (3, 8), (2045, 8), (16381, 4), (131069, 6), (1048570, 8)]
     for p0, nrows in cases:
         path = os.path.join(tmp, f"c{p0}_{nrows}.bin")

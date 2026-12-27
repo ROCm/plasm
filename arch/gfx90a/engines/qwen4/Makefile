@@ -168,8 +168,8 @@ verify: $(KERNEL_BINS) $(ENGINE)
 		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx90a --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
-	! readelf -lW $(ENGINE) | grep -q INTERP
-	readelf -lW $(ENGINE) | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(ENGINE)
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/main$(SMPX).o
 
 clean:
 	rm -rf $(BUILD)

@@ -7,6 +7,7 @@ BUILD := build
 ARCH ?= gfx942
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 
+.DELETE_ON_ERROR:
 GLM_KERNELS := \
 	k_glm_rmsnorm_bf16 \
 	k_glm_gemv_fp8 \
@@ -43,14 +44,15 @@ $(BUILD)/glm53_main.o: glm53_main.asm $(ROOT)/arch/gfx942/runtime/kfd_consts.inc
 
 $(BUILD)/glm53_744b_gfx942: $(BUILD)/glm53_main.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
-	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
 verify: $(ALL_BINS) $(BUILD)/glm53_744b_gfx942
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/glm53_main.o
 	@for b in $(ALL_BINS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 "$$b" > /dev/null || exit 1; \
 		echo "ISA_PASS: $$b"; \
 	done
-	@! readelf -lW $(BUILD)/glm53_744b_gfx942 | grep -q INTERP && echo "STATIC_ELF_OK: $(BUILD)/glm53_744b_gfx942"
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/glm53_744b_gfx942
 
 clean:
 	rm -rf $(BUILD)

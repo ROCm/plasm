@@ -68,6 +68,7 @@ section .text
 
 ; cb_emit_tok(rdi = slot, esi = tok): "T:<rid>:<tok>"
 cb_emit_tok:
+    sub rsp,8
     push rbx
     push r12
     mov rbx,rdi
@@ -84,6 +85,7 @@ cb_emit_tok:
     call kfd_print_str
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; cb_finish(rdi = slot): R: line (if DFlash ran), D: line, free the slot

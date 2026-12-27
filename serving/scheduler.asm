@@ -30,7 +30,7 @@ default rel
 %include "scheduler_consts.inc"
 
 extern kv_pool_alloc
-extern kv_pool_retain
+extern kv_pool_try_retain
 extern kv_pool_release
 extern kv_pool_free_count
 extern kv_hybrid_evict_swa_window
@@ -59,7 +59,7 @@ sched_swa_ckpt: dd 0                  ; != 0: strict SWA trim. Of a cached promp
 global sched_evict_batch
 sched_evict_batch: dd 0               ; extra pages an eviction frees. Every eviction resets all append cursors, so under
                                       ; pressure many small ones make each append walk its path from the root
-extern radix_pin_path
+extern radix_try_pin_path
 extern radix_unpin_path
 extern radix_evict_lru
 extern radix_swa_trim
@@ -189,7 +189,7 @@ sched_release_slot_pages:
 
     xor     ecx, ecx                        ; p = 0
 .rel_loop:
-    push    rcx
+    mov     [rsp], rcx                      ; save p in the aligned frame
     mov     esi, [r14 + rcx*4]
     cmp     esi, RADIX_NULL
     je      .rel_swa
@@ -211,7 +211,7 @@ sched_release_slot_pages:
     call    kv_pool_release
 
 .rel_next:
-    pop     rcx
+    mov     rcx, [rsp]
     inc     ecx
     cmp     ecx, ebx
     jb      .rel_loop
@@ -1181,14 +1181,18 @@ sched_build_batch_rr:
     cmp     esi, RADIX_NULL
     je      .ret_hit_swa
     mov     rdi, [r12 + Scheduler.full_pool]
-    call    kv_pool_retain
+    call    kv_pool_try_retain
+    test    eax, eax
+    jz      .undo_hit
 .ret_hit_swa:
     mov     rcx, [rsp + 0x18]
     mov     esi, [rcx + r15*4]
     cmp     esi, RADIX_NULL
     je      .ret_hit_next
     mov     rdi, [r12 + Scheduler.swa_pool]
-    call    kv_pool_retain
+    call    kv_pool_try_retain
+    test    eax, eax
+    jz      .undo_full
 .ret_hit_next:
     inc     r15d
     cmp     r15d, r14d
@@ -1199,8 +1203,40 @@ sched_build_batch_rr:
     cmp     esi, RADIX_NULL
     je      .admit_done_match
     mov     rdi, [r12 + Scheduler.radix]
-    call    radix_pin_path
+    call    radix_try_pin_path
+    test    eax, eax
+    jnz     .admit_done_match
 
+    ; A matched page cannot take another owner. Drop only the references
+    ; acquired by this admission and fall back to cold prefill.
+.undo_hit:
+    test    r15d, r15d
+    jz      .cold
+    dec     r15d
+    mov     rcx, [rsp + 0x18]
+    mov     esi, [rcx + r15*4]
+    cmp     esi, RADIX_NULL
+    je      .undo_full
+    mov     rdi, [r12 + Scheduler.swa_pool]
+    call    kv_pool_release
+.undo_full:
+    mov     rcx, [rsp + 0x10]
+    mov     esi, [rcx + r15*4]
+    cmp     esi, RADIX_NULL
+    je      .undo_hit
+    mov     rdi, [r12 + Scheduler.full_pool]
+    call    kv_pool_release
+    jmp     .undo_hit
+.cold:
+    mov     eax, RADIX_NULL
+    mov     [rsp + 0x08], eax
+    mov     rdi, [rsp + 0x10]
+    mov     ecx, r14d
+    rep stosd
+    mov     rdi, [rsp + 0x18]
+    mov     ecx, r14d
+    rep stosd
+    xor     r14d, r14d
 .admit_done_match:
     mov     [rbp + SchedReq.radix_hit_pages], r14d
     mov     eax, [rsp + 0x08]
@@ -1695,6 +1731,7 @@ sched_step_complete:
     ; Stack locals:
     ; [rsp + 0x00] = bt_full_row (u64)
     ; [rsp + 0x08] = bt_swa_row (u64)
+    ; [rsp + 0x10] = rollback page index
 
     mov     r12, rdi                        ; s
     mov     r13d, esi                       ; slot
@@ -1813,8 +1850,17 @@ sched_step_complete:
     mov     dword [rbp + SchedReq.state], REQ_STATE_DECODING
     jmp     .ret_state
 
+.bad_span:
+    mov     eax, -1
+    jmp     .out
+
 .complete_decode:
     mov     ebx, [rbp + SchedReq.pending_toks]
+    mov     eax, [rbp + SchedReq.seq_len]
+    add     eax, ebx
+    jc      .bad_span
+    cmp     eax, 0xfffffff0                 ; ceil(length / 16) needs length + 15
+    ja      .bad_span
     mov     dword [rbp + SchedReq.pending_toks], 0
     ; Clamp accepted_len to [0 .. pending_toks]
     cmp     r14d, ebx
@@ -1844,9 +1890,9 @@ sched_step_complete:
     je      .rb_swa
     mov     dword [rax + rcx*4], RADIX_NULL
     mov     rdi, [r12 + Scheduler.full_pool]
-    push    rcx
+    mov     [rsp + 0x10], rcx
     call    kv_pool_release
-    pop     rcx
+    mov     rcx, [rsp + 0x10]
 
 .rb_swa:
     mov     rax, [rsp + 0x08]
@@ -1906,6 +1952,7 @@ sched_step_complete:
 
 .ret_state:
     mov     eax, [rbp + SchedReq.state]
+.out:
     add     rsp, 24
     pop     r15
     pop     r14
@@ -1958,9 +2005,11 @@ sched_cancel_req:
     ret
 
 ; Internal helper. Same ABI as radix_insert, plus rbp = current request.
-; The cursor starts empty even for cached admissions: a first full walk
-; handles any SWA refill. Tokens already inserted never change, and
-; earlier BT entries can only go from live to absent until slot release.
+; Even cached admissions start with a full walk. Committed
+; tokens never change, but a shared prefix can lose pages between appends.
+; Validate the cursor on reuse and restart if a refill is needed. Strict
+; trim visits the full eligible span on the first successful append, then
+; only newly expired spans. Older refills can survive until later eviction.
 sched_radix_append:
     push    rbx
     push    r12
@@ -1968,9 +2017,11 @@ sched_radix_append:
     mov     rbx, rdi                        ; save tree
     mov     eax, [rbp + RX_TAIL]
     mov     [rsp], eax                      ; 0: first append of this request
-    cmp     dword [sched_fast_radix], 1
-    jne     .slow_ins
+    ; The reference walk still records successful appends. Strict
+    ; checkpoint trimming uses the previous tail to detect a first turn.
     xor     r9d, r9d
+    cmp     dword [sched_fast_radix], 1
+    jne     .insert
     mov     eax, [rbp + RX_TAIL]
     test    eax, eax
     jz      .insert
@@ -1989,10 +2040,6 @@ sched_radix_append:
     mov     [rbp + RX_TAIL], ecx
     mov     ecx, [rbx + RadixTree.stat_evictions]
     mov     [rbp + RX_EPOCH], ecx
-    jmp     .after_ins
-.slow_ins:
-    call    radix_insert
-.after_ins:
     mov     r12d, eax                       ; preserve leaf_node_id (or -1)
     test    r12d, r12d
     js      .append_ret

@@ -20,7 +20,7 @@
 __attribute__((weak)) extern void     qwen4_embed_token(int tok_id, float *dst_f32_2048);
 __attribute__((weak)) extern uint64_t g_output_w;
 __attribute__((weak)) extern uint64_t kfd_alloc(uint64_t size, uint64_t flags);
-__attribute__((weak)) extern void     kfd_enqueue(uint64_t kernel_desc_va, uint64_t kernarg_va,
+__attribute__((weak)) extern int64_t  kfd_enqueue(uint64_t kernel_desc_va, uint64_t kernarg_va,
                                                   uint32_t grid_x, uint32_t block_x,
                                                   uint32_t lds_bytes, uint32_t barrier_flag);
 __attribute__((weak)) extern int64_t  kfd_sync(void);
@@ -195,11 +195,11 @@ static int run_gpu_lmhead_topk16(const float *h_out_7x2048,
     __builtin_ia32_sfence();
 
     /* barrier=2 (acq=SYSTEM) invalidates GL2 once so all 1940 WGs read the fresh x_q8 */
-    kfd_enqueue(g_gpu_code_va + 0x0000, g_gpu_io_va + 0x800,
-                DF_LMHEAD_N_CHUNKS * 64, 64, 8448, 2);
-    kfd_enqueue(g_gpu_code_va + 0x2000, g_gpu_io_va + 0x900,
-                DF_CPU_DRAFT_TOKS * 256, 256, 64, 1);
-    if (kfd_sync() < 0) return -12;
+    int lost = kfd_enqueue(g_gpu_code_va + 0x0000, g_gpu_io_va + 0x800,
+                           DF_LMHEAD_N_CHUNKS * 64, 64, 8448, 2) < 0;
+    if (!lost) lost = kfd_enqueue(g_gpu_code_va + 0x2000, g_gpu_io_va + 0x900,
+                                  DF_CPU_DRAFT_TOKS * 256, 256, 64, 1) < 0;
+    if (kfd_sync() < 0 || lost) return -12;
 
     memcpy(top16_logits_7x16, (const void *)(g_gpu_io_va + 0x000),
            DF_CPU_DRAFT_TOKS * DF_CPU_SEL_TOPK * sizeof(float));
