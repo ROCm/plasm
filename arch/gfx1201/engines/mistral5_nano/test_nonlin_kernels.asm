@@ -16,7 +16,7 @@ bits 64
 default rel
 %include "kfd_consts.inc"
 
-extern kfd_mgpu_init, kfd_mgpu_fini
+extern kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_fini
 extern kfd_mgpu_alloc_vram, kfd_mgpu_alloc_shared
 extern kfd_mgpu_upload, kfd_mgpu_download, kfd_mgpu_load_code
 extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_sys, kfd_mgpu_sync, kfd_mgpu_sync_all
@@ -35,12 +35,12 @@ extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_sys, kfd_mgpu_sync, kfd_mgpu_sync_all
 %define O_TRUNC             512
 %endif
 %define CLOCK_MONOTONIC     1
-%define IN_SIZE             0x310000
-%define OUT_SIZE            0x270000
-%define VRAM_SIZE           0x1000000           ; 16 MiB per GPU
-%define VRAM_IN_OFF         0x000000
-%define VRAM_OUT_OFF        0x400000
-%define VRAM_SCR_OFF        0x800000            ; scratch (KV cache, conv copy, etc.)
+%define IN_SIZE             0x13A0000
+%define OUT_SIZE            0x540000
+%define VRAM_SIZE           0x3000000           ; 48 MiB per GPU
+%define VRAM_IN_OFF         0x0000000
+%define VRAM_OUT_OFF        0x1400000
+%define VRAM_SCR_OFF        0x1A00000           ; scratch (KV cache, conv copy, DSA arena, etc.)
 
 %define GTT_KA0_OFF         0x000000            ; kernargs GPU 0 (64 KiB)
 %define GTT_KA1_OFF         0x010000            ; kernargs GPU 1 (64 KiB)
@@ -94,6 +94,17 @@ extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_sys, kfd_mgpu_sync, kfd_mgpu_sync_all
 %define IN_MQA_V_S          0x2F0000
 %define IN_RT_LOGITS        0x300000
 %define IN_RT_BIASES        0x304000
+%define IN_DSA_MID_QIDX     0x310000
+%define IN_DSA_MID_WIDX     0x312000
+%define IN_DSA_BIG_QIDX     0x313000
+%define IN_DSA_BIG_WIDX     0x315000
+%define IN_DSA_BIG_KIDX_C   0x316000
+%define IN_DSA_BIG_KIDX_S   0x1318000
+
+%define DSA_MID_S           9013
+%define DSA_MID_STRIDE      0x8D00              ; align256(9013 * 4)
+%define DSA_BIG_S           131109
+%define DSA_BIG_STRIDE      0x80100             ; align256(131109 * 4)
 
 ; Output offsets (relative to VRAM_OUT_OFF)
 %define OUT_WR_F32          0x000000
@@ -137,6 +148,15 @@ extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_sys, kfd_mgpu_sync, kfd_mgpu_sync_all
 %define OUT_RT_UMK_R1       0x252200
 %define OUT_RT_USL_R1       0x252400
 %define OUT_TIMINGS_NS      0x260000
+%define OUT_META_NGPU       0x260100
+%define OUT_IDX_MID_B1_SC   0x270000
+%define OUT_IDX_MID_B1_TK   0x279000
+%define OUT_IDX_MID_B4_SC   0x27B000
+%define OUT_IDX_MID_B4_TK   0x29F000
+%define OUT_IDX_BIG_B1_SC   0x2A7000
+%define OUT_IDX_BIG_B1_TK   0x328000
+%define OUT_IDX_BIG_B4_SC   0x32A000
+%define OUT_IDX_BIG_B4_TK   0x52B000
 
 ; Scratch offsets (relative to VRAM_SCR_OFF)
 %define SCR_KV_KC           0x000000            ; u8[16, 256] = 4096B
@@ -148,6 +168,8 @@ extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_sys, kfd_mgpu_sync, kfd_mgpu_sync_all
 %define SCR_BENCH_S         0x010000            ; scratch for timing runs
 %define SCR_BENCH_GDP_S     0x020000            ; 1 MiB for GDP timing
 %define SCR_BENCH_OUT       0x120000
+%define SCR_DSA_HIST        0x200000            ; 0x202000 B wg_hist + meta arena
+%define SCR_DSA_BENCH_SC    0x500000            ; >= 4 * 0x80100 B for WMMA timing
 
 %define BENCH_WARMUP        10
 %define BENCH_ITERS         100
@@ -187,6 +209,7 @@ g_vram0:    resq 1
 g_vram1:    resq 1
 g_gtt:      resq 1
 g_ar_call:  resd 1
+g_ngpu:     resd 1
 
 section .text
 global _start
@@ -408,6 +431,105 @@ bench_2gpu_ar:
     pop rbx
     ret
 
+; Helper: run full 5-dispatch >8192 Lightning Indexer pipeline (modes 0, 1, 2, 3, 4)
+; Expects rbx = g_vram0 and kernarg already filled at r13 (+0x00..+0x4C, B at +0x38).
+; Poisons wg_hist/meta arena with 0xA5A5A5A5 before mode 0 to verify no stale-zero dependency.
+run_dsa_wmma_5pass:
+    push r12
+    push r14
+    mov r14d, [r13 + 0x38]                      ; r14d = B (1..4)
+
+    ; Poison wg_hist + meta arena (0x202000 bytes) via h_out staging slice
+    lea rdi, [h_out + OUT_IDX_MID_B1_SC]
+    mov eax, 0xA5A5A5A5
+    mov ecx, 0x202000 / 4
+    rep stosd
+    xor edi, edi
+    lea rsi, [rbx + VRAM_SCR_OFF + SCR_DSA_HIST]
+    lea rdx, [h_out + OUT_IDX_MID_B1_SC]
+    mov rcx, 0x202000
+    call kfd_mgpu_upload
+    test eax, eax
+    js fail_exit
+
+    ; Mode 0: BF16-WMMA 16x16x16 scoring + per-WG coarse histogram (64*256, 256, 16384B LDS)
+    mov dword [r13 + 0x3C], 0
+    xor edi, edi
+    lea rsi, [k_dsa_score]
+    mov rdx, r13
+    mov ecx, 64 * 256
+    mov r8d, 256
+    mov r9d, 16384
+    call kfd_mgpu_enqueue
+    xor edi, edi
+    call kfd_mgpu_sync
+    test eax, eax
+    js fail_exit
+
+    ; Mode 1: B-WG coarse hist reduce (B*256, 256, 4672B LDS)
+    mov dword [r13 + 0x3C], 1
+    xor edi, edi
+    lea rsi, [k_dsa_score]
+    mov rdx, r13
+    mov ecx, r14d
+    shl ecx, 8
+    mov r8d, 256
+    mov r9d, 4672
+    call kfd_mgpu_enqueue
+    xor edi, edi
+    call kfd_mgpu_sync
+    test eax, eax
+    js fail_exit
+
+    ; Mode 2: (64*B)-WG direct emit (hi10>c1) + fine hist (hi10==c1) (B*64*256, 256, 4224B LDS)
+    mov dword [r13 + 0x3C], 2
+    xor edi, edi
+    lea rsi, [k_dsa_score]
+    mov rdx, r13
+    mov ecx, r14d
+    shl ecx, 14
+    mov r8d, 256
+    mov r9d, 4224
+    call kfd_mgpu_enqueue
+    xor edi, edi
+    call kfd_mgpu_sync
+    test eax, eax
+    js fail_exit
+
+    ; Mode 3: B-WG fine hist reduce (B*256, 256, 4672B LDS)
+    mov dword [r13 + 0x3C], 3
+    xor edi, edi
+    lea rsi, [k_dsa_score]
+    mov rdx, r13
+    mov ecx, r14d
+    shl ecx, 8
+    mov r8d, 256
+    mov r9d, 4672
+    call kfd_mgpu_enqueue
+    xor edi, edi
+    call kfd_mgpu_sync
+    test eax, eax
+    js fail_exit
+
+    ; Mode 4: (64*B)-WG fine emit (hi10==c1 && mid10>=c2) (B*64*256, 256, 128B LDS)
+    mov dword [r13 + 0x3C], 4
+    xor edi, edi
+    lea rsi, [k_dsa_score]
+    mov rdx, r13
+    mov ecx, r14d
+    shl ecx, 14
+    mov r8d, 256
+    mov r9d, 128
+    call kfd_mgpu_enqueue
+    xor edi, edi
+    call kfd_mgpu_sync
+    test eax, eax
+    js fail_exit
+
+    pop r14
+    pop r12
+    ret
+
 _start:
     ; 1. Read build_nonlin/nonlin_in.bin
     mov edi, AT_FDCWD
@@ -436,20 +558,24 @@ _start:
     mov eax, SYS_close
     syscall
 
-    ; 2. Init 2 GPUs (PLASM_KFD_NODES=1,2)
-    mov edi, 2
+    ; 2. Init all visible GPUs (2 on 2x R9700 with PLASM_KFD_NODES=1,2; 1 on gfx1151 TP=1)
+    mov edi, KFD_MGPU_ALL_VISIBLE
     call kfd_mgpu_init
     test eax, eax
     js fail_exit
+    call kfd_mgpu_count
+    cmp eax, 1
+    jb fail_exit
+    mov [g_ngpu], eax
 
-    ; Replicate all 8 kernels into executable VRAM on both GPUs
+    ; Replicate all 8 kernels into executable VRAM on all active GPUs
     lea rdi, [k_code_start]
     mov rsi, K_CODE_SZ
     call kfd_mgpu_load_code
     test eax, eax
     js fail_exit
 
-    ; Alloc 16 MiB VRAM on GPU 0 and GPU 1, plus 1 MiB coherent GTT
+    ; Alloc 48 MiB VRAM on GPU 0 (and GPU 1 when ngpu >= 2), plus 1 MiB coherent GTT
     xor edi, edi
     mov rsi, VRAM_SIZE
     call kfd_mgpu_alloc_vram
@@ -457,12 +583,15 @@ _start:
     jz fail_exit
     mov [g_vram0], rax
 
+    cmp dword [g_ngpu], 2
+    jb .skip_gpu1_alloc
     mov edi, 1
     mov rsi, VRAM_SIZE
     call kfd_mgpu_alloc_vram
     test rax, rax
     jz fail_exit
     mov [g_vram1], rax
+.skip_gpu1_alloc:
 
     mov rdi, 0x100000
     call kfd_mgpu_alloc_shared
@@ -479,7 +608,9 @@ _start:
     test eax, eax
     js fail_exit
 
-    ; Upload rank-1 inputs to GPU 1 VRAM (part1 at IN_AR_PART0, plus wideWrite logits & streams)
+    ; Upload rank-1 inputs to GPU 1 VRAM when ngpu >= 2
+    cmp dword [g_ngpu], 2
+    jb .skip_gpu1_upload
     mov edi, 1
     mov rsi, [g_vram1]
     lea rdx, [h_in]
@@ -491,6 +622,7 @@ _start:
     lea rdx, [h_in + IN_AR_PART1]
     mov rcx, 3840 * 4
     call kfd_mgpu_upload
+.skip_gpu1_upload:
 
     ; Keep rbx = vram0, r12 = vram1, r13 = gtt_ka0, r14 = gtt_ka1
     mov rbx, [g_vram0]
@@ -586,7 +718,9 @@ _start:
     xor edi, edi
     call kfd_mgpu_sync
 
-    ; 2B. TP=2 Pair AR H=3840 overwrite (call=0)
+    ; 2B. TP=2 Pair AR H=3840 overwrite (call=0) [only when ngpu >= 2]
+    cmp dword [g_ngpu], 2
+    jb .skip_ar_2gpu
     lea rax, [rbx + VRAM_OUT_OFF + OUT_AR_TP2_G0]
     mov [r13 + 0x00], rax
     lea rax, [rbx + IN_AR_PART0]
@@ -772,6 +906,7 @@ _start:
     lea rsi, [r13 + GTT_STATUS_OFF]
     mov ecx, 8
     rep movsd
+.skip_ar_2gpu:
 
 ; ============================================================================
 ; TEST 4: k_m5_gdp3_step (H=12, B=4 with per-step MTP3 snapshots)
@@ -973,6 +1108,77 @@ _start:
     call kfd_mgpu_sync
 
 ; ============================================================================
+; TEST 6B..6E: k_m5_dsa_score_topk (> 8192 tokens: BF16-WMMA Mode 0 + Modes 1..4)
+;   Pre-poison output scores & topk region with +1e30f (0x7149F2CA) so any
+;   unwritten score, unwritten topk slot, or causal OOB read fails immediately.
+; ============================================================================
+    lea rdi, [h_out + OUT_IDX_MID_B1_SC]
+    mov eax, 0x7149F2CA                         ; +1e30f (and OOB i32 = 1900671690)
+    mov ecx, (OUT_SIZE - OUT_IDX_MID_B1_SC) / 4
+    rep stosd
+    xor edi, edi
+    lea rsi, [rbx + VRAM_OUT_OFF + OUT_IDX_MID_B1_SC]
+    lea rdx, [h_out + OUT_IDX_MID_B1_SC]
+    mov rcx, OUT_SIZE - OUT_IDX_MID_B1_SC
+    call kfd_mgpu_upload
+    test eax, eax
+    js fail_exit
+
+    ; 6B. S = 9013, B = 1 (start_pos = 9012, slice = 144, partial tail WG 62, empty WG 63)
+    lea rax, [rbx + IN_DSA_MID_QIDX]
+    mov [r13 + 0x00], rax
+    lea rax, [rbx + IN_DSA_MID_WIDX]
+    mov [r13 + 0x08], rax
+    lea rax, [rbx + IN_DSA_BIG_KIDX_C]
+    mov [r13 + 0x10], rax
+    lea rax, [rbx + IN_DSA_BIG_KIDX_S]
+    mov [r13 + 0x18], rax
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_MID_B1_SC]
+    mov [r13 + 0x20], rax
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_MID_B1_TK]
+    mov [r13 + 0x28], rax
+    mov dword [r13 + 0x30], DSA_MID_S - 1       ; start_pos = 9012 -> seq_len = 9013
+    mov dword [r13 + 0x34], 2048
+    mov dword [r13 + 0x38], 1                   ; B = 1
+    lea rax, [rbx + VRAM_SCR_OFF + SCR_DSA_HIST]
+    mov [r13 + 0x40], rax
+    mov dword [r13 + 0x48], DSA_MID_STRIDE
+    mov dword [r13 + 0x4C], 0
+    call run_dsa_wmma_5pass
+
+    ; 6C. S = 9013, B = 4 (start_pos = 9009 -> seq_len_b = 9010, 9011, 9012, 9013)
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_MID_B4_SC]
+    mov [r13 + 0x20], rax
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_MID_B4_TK]
+    mov [r13 + 0x28], rax
+    mov dword [r13 + 0x30], DSA_MID_S - 4       ; start_pos = 9009
+    mov dword [r13 + 0x38], 4                   ; B = 4
+    call run_dsa_wmma_5pass
+
+    ; 6D. S = 131109, B = 1 (start_pos = 131108, slice = 2064 = 2*1024 + 16: ping-pong B128 + tail)
+    lea rax, [rbx + IN_DSA_BIG_QIDX]
+    mov [r13 + 0x00], rax
+    lea rax, [rbx + IN_DSA_BIG_WIDX]
+    mov [r13 + 0x08], rax
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_BIG_B1_SC]
+    mov [r13 + 0x20], rax
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_BIG_B1_TK]
+    mov [r13 + 0x28], rax
+    mov dword [r13 + 0x30], DSA_BIG_S - 1       ; start_pos = 131108 -> seq_len = 131109
+    mov dword [r13 + 0x38], 1                   ; B = 1
+    mov dword [r13 + 0x48], DSA_BIG_STRIDE
+    call run_dsa_wmma_5pass
+
+    ; 6E. S = 131109, B = 4 (start_pos = 131105 -> seq_len_b = 131106..131109)
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_BIG_B4_SC]
+    mov [r13 + 0x20], rax
+    lea rax, [rbx + VRAM_OUT_OFF + OUT_IDX_BIG_B4_TK]
+    mov [r13 + 0x28], rax
+    mov dword [r13 + 0x30], DSA_BIG_S - 4       ; start_pos = 131105
+    mov dword [r13 + 0x38], 4                   ; B = 4
+    call run_dsa_wmma_5pass
+
+; ============================================================================
 ; TEST 7: k_m5_dsa_mqa (8 heads: sparse 3000->2048 AND dense seq_len=128)
 ; ============================================================================
     ; 7A. Sparse (seq_len=3000, topk=2048, using OUT_IDX_TOPK)
@@ -1123,6 +1329,15 @@ _start:
     mov rcx, OUT_TIMINGS_NS - OUT_KV_QLN
     call kfd_mgpu_download
 
+    xor edi, edi
+    lea rsi, [h_out + OUT_IDX_MID_B1_SC]
+    lea rdx, [rbx + VRAM_OUT_OFF + OUT_IDX_MID_B1_SC]
+    mov rcx, OUT_SIZE - OUT_IDX_MID_B1_SC
+    call kfd_mgpu_download
+
+    mov eax, [g_ngpu]
+    mov [h_out + OUT_META_NGPU], eax
+
 ; ============================================================================
 ; LIVE R9700 TIMINGS (100 warm iterations each, on VRAM)
 ; ============================================================================
@@ -1165,7 +1380,9 @@ _start:
     mov r9d, 1
     call bench_1gpu
 
-    ; Slot 2: k_m5_ar_pair TP=2 H=3072
+    ; Slot 2: k_m5_ar_pair TP=2 H=3072 (only when ngpu >= 2)
+    cmp dword [g_ngpu], 2
+    jb .skip_bench_2gpu
     call reset_lamport
     lea rax, [rbx + VRAM_SCR_OFF + SCR_BENCH_OUT]
     mov [r13 + 0x00], rax
@@ -1244,6 +1461,7 @@ _start:
     mov r8d, 32
     mov r9d, 4
     call bench_2gpu_ar
+.skip_bench_2gpu:
 
     ; Slot 5 & 6: k_m5_gdp3_step H=12 B=1 and B=4+snap
     lea rax, [rbx + IN_GDP_Q]
@@ -1435,6 +1653,50 @@ _start:
     mov ecx, 256
     mov r8d, 320
     mov r9d, 11
+    call bench_1gpu
+
+    ; Slot 12 & 13: k_m5_dsa_score_topk >8192 BF16-WMMA Mode 0 (S=9013 B=1 and S=131109 B=4)
+    lea rax, [rbx + IN_DSA_MID_QIDX]
+    mov [r13 + 0x00], rax
+    lea rax, [rbx + IN_DSA_MID_WIDX]
+    mov [r13 + 0x08], rax
+    lea rax, [rbx + IN_DSA_BIG_KIDX_C]
+    mov [r13 + 0x10], rax
+    lea rax, [rbx + IN_DSA_BIG_KIDX_S]
+    mov [r13 + 0x18], rax
+    lea rax, [rbx + VRAM_SCR_OFF + SCR_DSA_BENCH_SC]
+    mov [r13 + 0x20], rax
+    lea rax, [rbx + VRAM_SCR_OFF + SCR_BENCH_OUT]
+    mov [r13 + 0x28], rax
+    mov dword [r13 + 0x30], DSA_MID_S - 1
+    mov dword [r13 + 0x34], 2048
+    mov dword [r13 + 0x38], 1
+    mov dword [r13 + 0x3C], 0
+    lea rax, [rbx + VRAM_SCR_OFF + SCR_DSA_HIST]
+    mov [r13 + 0x40], rax
+    mov dword [r13 + 0x48], DSA_MID_STRIDE
+    mov dword [r13 + 0x4C], 0
+    lea rdi, [k_dsa_score]
+    mov rsi, r13
+    mov edx, 64 * 256
+    mov ecx, 256
+    mov r8d, 16384
+    mov r9d, 12
+    call bench_1gpu
+
+    lea rax, [rbx + IN_DSA_BIG_QIDX]
+    mov [r13 + 0x00], rax
+    lea rax, [rbx + IN_DSA_BIG_WIDX]
+    mov [r13 + 0x08], rax
+    mov dword [r13 + 0x30], DSA_BIG_S - 4
+    mov dword [r13 + 0x38], 4
+    mov dword [r13 + 0x48], DSA_BIG_STRIDE
+    lea rdi, [k_dsa_score]
+    mov rsi, r13
+    mov edx, 64 * 256
+    mov ecx, 256
+    mov r8d, 16384
+    mov r9d, 13
     call bench_1gpu
 
     ; Write build_nonlin/nonlin_out.bin

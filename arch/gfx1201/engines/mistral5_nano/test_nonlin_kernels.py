@@ -21,8 +21,13 @@ from pathlib import Path
 
 import numpy as np
 
-IN_SIZE = 0x310000
-OUT_SIZE = 0x270000
+IN_SIZE = 0x13A0000
+OUT_SIZE = 0x540000
+
+DSA_MID_S = 9013
+DSA_MID_STRIDE_ELEMS = 0x8D00 // 4
+DSA_BIG_S = 131109
+DSA_BIG_STRIDE_ELEMS = 0x80100 // 4
 
 # Input offsets (must match test_nonlin_kernels.asm)
 IN_WR_STREAMS = 0x000000
@@ -75,6 +80,12 @@ IN_MQA_V_S = 0x2F0000
 
 IN_RT_LOGITS = 0x300000
 IN_RT_BIASES = 0x304000
+IN_DSA_MID_QIDX = 0x310000
+IN_DSA_MID_WIDX = 0x312000
+IN_DSA_BIG_QIDX = 0x313000
+IN_DSA_BIG_WIDX = 0x315000
+IN_DSA_BIG_KIDX_C = 0x316000
+IN_DSA_BIG_KIDX_S = 0x1318000
 
 # Output offsets (must match test_nonlin_kernels.asm)
 OUT_WR_F32 = 0x000000
@@ -123,6 +134,15 @@ OUT_RT_UMK_R1 = 0x252200
 OUT_RT_USL_R1 = 0x252400
 
 OUT_TIMINGS_NS = 0x260000
+OUT_META_NGPU = 0x260100
+OUT_IDX_MID_B1_SC = 0x270000
+OUT_IDX_MID_B1_TK = 0x279000
+OUT_IDX_MID_B4_SC = 0x27B000
+OUT_IDX_MID_B4_TK = 0x29F000
+OUT_IDX_BIG_B1_SC = 0x2A7000
+OUT_IDX_BIG_B1_TK = 0x328000
+OUT_IDX_BIG_B4_SC = 0x32A000
+OUT_IDX_BIG_B4_TK = 0x52B000
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -180,6 +200,26 @@ def fp8_e4m3_to_f32(c: np.ndarray) -> np.ndarray:
     mag_bits = np.where(mag < np.uint32(8), sub_bits, norm_bits)
     bits = np.where(mag == np.uint32(0x7F), np.uint32(0x7FC00000), s | mag_bits)
     return bits.view(np.float32)
+
+
+def float_sort_key(x: np.ndarray) -> np.ndarray:
+    """Order-preserving IEEE-754 f32 -> u32 sort key matching FLOAT_SORT_KEY."""
+    u = np.asarray(x, dtype=np.float32).view(np.uint32)
+    mask = np.where((u & np.uint32(0x80000000)) != 0, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
+    return u ^ mask
+
+
+def dsa_indexer_scores_ref(
+    q_idx: np.ndarray, w_idx: np.ndarray, kidx_c: np.ndarray, kidx_s: np.ndarray, use_bf16_q: bool
+) -> np.ndarray:
+    """Reference Lightning Indexer scores for single token (q_idx[4,128], w_idx[4])."""
+    q_use = bf16r(q_idx) if use_bf16_q else q_idx
+    k_f = fp8_e4m3_to_f32(kidx_c)
+    dots = k_f.astype(np.float64) @ q_use.astype(np.float64).T
+    w_scale = np.float32(1.0 / (4.0 * math.sqrt(128.0)))
+    ws = (w_idx.astype(np.float32) * w_scale).astype(np.float64)
+    raw = np.sum(np.maximum(dots, 0.0) * ws[None, :], axis=1)
+    return (raw * kidx_s.astype(np.float64)).astype(np.float32)
 
 
 def make_inputs():
@@ -282,6 +322,83 @@ def make_inputs():
         biases[e] = 0.25
     d["rt_logits"] = logits
     d["rt_biases"] = biases
+
+    # 6B..6E. >8192 Lightning Indexer (BF16-WMMA Mode 0 + Modes 1..4) for B=1 and B=4
+    # Mix positive & negative weights to stress both IEEE-754 sign halves of FLOAT_SORT_KEY.
+    q_mid = rng.normal(0.0, 0.6, size=(4, 4, 128)).astype(np.float32)
+    w_mid = np.array(
+        [
+            [1.2, 0.8, 1.5, 0.6],
+            [0.9, 1.4, 0.7, 1.1],
+            [1.3, -0.5, 0.9, 1.2],
+            [0.7, 1.0, 1.6, 0.5],
+        ],
+        dtype=np.float32,
+    )
+    q_big = rng.normal(0.0, 0.6, size=(4, 4, 128)).astype(np.float32)
+    w_big = np.array(
+        [
+            [1.1, 0.9, 1.3, 0.7],
+            [1.5, -0.4, 0.8, 1.0],
+            [0.8, 1.2, 1.4, 0.6],
+            [1.0, 0.7, 1.1, 1.5],
+        ],
+        dtype=np.float32,
+    )
+
+    # Generate FP8 K_idx directly in quantized code space for fast deterministic generation.
+    # Avoid 0x7F/0xFF (FP8 NaN) while covering subnormals, zeros, and full normal dynamic range.
+    raw_codes = rng.integers(0, 127, size=(DSA_BIG_S, 128), dtype=np.uint8)
+    raw_signs = rng.integers(0, 2, size=(DSA_BIG_S, 128), dtype=np.uint8) << np.uint8(7)
+    big_kidx_c = (raw_codes | raw_signs).astype(np.uint8)
+    # Clamp exponent distribution to realistic magnitudes (bias around normal range)
+    exp_mask = (big_kidx_c & np.uint8(0x78)) >> np.uint8(3)
+    big_kidx_c = np.where(exp_mask > 11, (big_kidx_c & np.uint8(0x87)) | np.uint8(9 << 3), big_kidx_c).astype(np.uint8)
+    # Explicitly inject all FP8 subnormals (0x00..0x07, 0x80..0x87) & max normals (0x7E, 0xFE) in row 0
+    edge_codes = np.array(list(range(0x08)) + list(range(0x80, 0x88)) + [0x7E, 0xFE, 0x38, 0xB8], dtype=np.uint8)
+    big_kidx_c[0, : len(edge_codes)] = edge_codes
+    big_kidx_s = rng.uniform(0.002, 0.025, size=(DSA_BIG_S,)).astype(np.float32)
+
+    # Inject boundary tie cluster 1 across WGs 0..62 within 0..9009 (right at S=9013 top-2048 cutoff)
+    sc_mid0 = dsa_indexer_scores_ref(q_mid[0], w_mid[0], big_kidx_c[: DSA_MID_S - 3], big_kidx_s[: DSA_MID_S - 3], True)
+    p_tie_mid = int(np.argsort(sc_mid0)[::-1][2047])
+    tie_mid_pos = np.arange(50, DSA_MID_S - 60, 41)
+    big_kidx_c[tie_mid_pos] = big_kidx_c[p_tie_mid]
+    big_kidx_s[tie_mid_pos] = big_kidx_s[p_tie_mid]
+
+    # Inject boundary tie cluster 2 across WGs 4..63 within 9100..130900 (right at S=131109 top-2048 cutoff)
+    sc_big0 = dsa_indexer_scores_ref(q_big[0], w_big[0], big_kidx_c[: DSA_BIG_S - 3], big_kidx_s[: DSA_BIG_S - 3], True)
+    p_tie_big = int(np.argsort(sc_big0)[::-1][2047])
+    tie_big_pos = np.arange(9100, DSA_BIG_S - 200, 409)
+    big_kidx_c[tie_big_pos] = big_kidx_c[p_tie_big]
+    big_kidx_s[tie_big_pos] = big_kidx_s[p_tie_big]
+
+    # Inject high-score causal boundary spikes at positions [S-3, S-2, S-1] for both S=9013 and S=131109.
+    # For B=4 (start_pos = S-4), token b sees 0..S-4+b, so any causal leak immediately selects a spike.
+    def make_spike_row(q_batch: np.ndarray, w_batch: np.ndarray):
+        v = np.zeros(128, dtype=np.float64)
+        for b in range(4):
+            for h in range(4):
+                if w_batch[b, h] > 0:
+                    v += q_batch[b, h].astype(np.float64)
+        v = v / (np.max(np.abs(v)) + 1e-6) * 400.0
+        return f32_to_fp8_e4m3(v.astype(np.float32)), np.float32(1.0)
+
+    mid_sp_c, mid_sp_s = make_spike_row(q_mid, w_mid)
+    for p in (DSA_MID_S - 3, DSA_MID_S - 2, DSA_MID_S - 1):
+        big_kidx_c[p] = mid_sp_c
+        big_kidx_s[p] = mid_sp_s
+    big_sp_c, big_sp_s = make_spike_row(q_big, w_big)
+    for p in (DSA_BIG_S - 3, DSA_BIG_S - 2, DSA_BIG_S - 1):
+        big_kidx_c[p] = big_sp_c
+        big_kidx_s[p] = big_sp_s
+
+    d["dsa_mid_qidx"] = q_mid
+    d["dsa_mid_widx"] = w_mid
+    d["dsa_big_qidx"] = q_big
+    d["dsa_big_widx"] = w_big
+    d["dsa_big_kidx_c"] = big_kidx_c
+    d["dsa_big_kidx_s"] = big_kidx_s
     return d
 
 
@@ -343,6 +460,12 @@ def gen(out_dir: Path):
 
     put(buf, IN_RT_LOGITS, d["rt_logits"])
     put(buf, IN_RT_BIASES, d["rt_biases"])
+    put(buf, IN_DSA_MID_QIDX, d["dsa_mid_qidx"])
+    put(buf, IN_DSA_MID_WIDX, d["dsa_mid_widx"])
+    put(buf, IN_DSA_BIG_QIDX, d["dsa_big_qidx"])
+    put(buf, IN_DSA_BIG_WIDX, d["dsa_big_widx"])
+    put(buf, IN_DSA_BIG_KIDX_C, d["dsa_big_kidx_c"])
+    put(buf, IN_DSA_BIG_KIDX_S, d["dsa_big_kidx_s"])
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "nonlin_in.bin").write_bytes(buf)
@@ -368,6 +491,8 @@ def check(out_dir: Path):
     d = make_inputs()
     raw = (out_dir / "nonlin_out.bin").read_bytes()
     assert len(raw) == OUT_SIZE, f"Expected {OUT_SIZE}, got {len(raw)}"
+    ngpu = int(get(raw, OUT_META_NGPU, (1,), np.uint32)[0])
+    print(f"Detected ngpu={ngpu} in nonlin_out.bin")
     all_ok = True
 
     print("\n=== 1. k_m5_wide_rw (wideReadNorm + wideWrite, rows=2) ===")
@@ -399,37 +524,40 @@ def check(out_dir: Path):
 
     print("\n=== 2. k_m5_ar_pair (TP=1 & TP=2, H=3840 Pair AR & H=3072 Acc) ===")
     got_ar_tp1 = get(raw, OUT_AR_TP1, (3840,), np.float32)
-    got_ar_g0 = get(raw, OUT_AR_TP2_G0, (3840,), np.float32)
-    got_ar_g1 = get(raw, OUT_AR_TP2_G1, (3840,), np.float32)
-    got_ar_acc = get(raw, OUT_AR_ACC, (3072,), np.float32)
-    got_status = get(raw, OUT_AR_STATUS, (8,), np.uint32)
-    ref_sum = (d["ar_part0"] + d["ar_part1"]).astype(np.float32)
-    ref_acc = (d["ar_acc"] + d["ar_part0"][:3072] + d["ar_part1"][:3072]).astype(np.float32)
     all_ok &= check_err("AR TP=1 H=3840 pass-through", got_ar_tp1, d["ar_part0"], 0.0)
-    all_ok &= check_err("AR TP=2 H=3840 GPU0", got_ar_g0, ref_sum, 1e-6)
-    bit_eq_ar = bool(np.array_equal(got_ar_g0.view(np.uint32), got_ar_g1.view(np.uint32)))
-    print(f"  [{'PASS' if bit_eq_ar else 'FAIL'}] {'AR TP=2 GPU0==GPU1 bit-exact':34s} equal={bit_eq_ar}")
-    all_ok &= bit_eq_ar
-    all_ok &= check_err("AR TP=2 H=3072 accumulate", got_ar_acc, ref_acc, 1e-6)
-    st_ok = bool(np.all(got_status == 0))
-    print(f"  [{'PASS' if st_ok else 'FAIL'}] {'Lamport status==0 (0 timeouts)':34s} status={got_status.tolist()}")
-    all_ok &= st_ok
+    if ngpu >= 2:
+        got_ar_g0 = get(raw, OUT_AR_TP2_G0, (3840,), np.float32)
+        got_ar_g1 = get(raw, OUT_AR_TP2_G1, (3840,), np.float32)
+        got_ar_acc = get(raw, OUT_AR_ACC, (3072,), np.float32)
+        got_status = get(raw, OUT_AR_STATUS, (8,), np.uint32)
+        ref_sum = (d["ar_part0"] + d["ar_part1"]).astype(np.float32)
+        ref_acc = (d["ar_acc"] + d["ar_part0"][:3072] + d["ar_part1"][:3072]).astype(np.float32)
+        all_ok &= check_err("AR TP=2 H=3840 GPU0", got_ar_g0, ref_sum, 1e-6)
+        bit_eq_ar = bool(np.array_equal(got_ar_g0.view(np.uint32), got_ar_g1.view(np.uint32)))
+        print(f"  [{'PASS' if bit_eq_ar else 'FAIL'}] {'AR TP=2 GPU0==GPU1 bit-exact':34s} equal={bit_eq_ar}")
+        all_ok &= bit_eq_ar
+        all_ok &= check_err("AR TP=2 H=3072 accumulate", got_ar_acc, ref_acc, 1e-6)
+        st_ok = bool(np.all(got_status == 0))
+        print(f"  [{'PASS' if st_ok else 'FAIL'}] {'Lamport status==0 (0 timeouts)':34s} status={got_status.tolist()}")
+        all_ok &= st_ok
 
-    print("\n=== 3. k_m5_ar_wide_write (Bonus Fused TP=2 Pair AR + wideWrite + tail 768) ===")
-    ref_arww_S = d["arww_streams"] * ret_wr[:, None] + ref_sum[:3072][None, :] * w_wr[:, None]
-    ref_arww_ex = ref_sum[3072:]
-    got_s0 = get(raw, OUT_ARWW_S0, (3, 3072), np.float32)
-    got_s1 = get(raw, OUT_ARWW_S1, (3, 3072), np.float32)
-    got_ex0 = get(raw, OUT_ARWW_EX0, (768,), np.float32)
-    got_ex1 = get(raw, OUT_ARWW_EX1, (768,), np.float32)
-    all_ok &= check_err("AR+wideWrite S[3,3072] GPU0", got_s0, ref_arww_S, 1e-5)
-    all_ok &= check_err("AR+wideWrite tail[768] GPU0", got_ex0, ref_arww_ex, 1e-6)
-    bit_eq_ww = bool(
-        np.array_equal(got_s0.view(np.uint32), got_s1.view(np.uint32))
-        and np.array_equal(got_ex0.view(np.uint32), got_ex1.view(np.uint32))
-    )
-    print(f"  [{'PASS' if bit_eq_ww else 'FAIL'}] {'AR+wideWrite GPU0==GPU1 bit-exact':34s} equal={bit_eq_ww}")
-    all_ok &= bit_eq_ww
+        print("\n=== 3. k_m5_ar_wide_write (Bonus Fused TP=2 Pair AR + wideWrite + tail 768) ===")
+        ref_arww_S = d["arww_streams"] * ret_wr[:, None] + ref_sum[:3072][None, :] * w_wr[:, None]
+        ref_arww_ex = ref_sum[3072:]
+        got_s0 = get(raw, OUT_ARWW_S0, (3, 3072), np.float32)
+        got_s1 = get(raw, OUT_ARWW_S1, (3, 3072), np.float32)
+        got_ex0 = get(raw, OUT_ARWW_EX0, (768,), np.float32)
+        got_ex1 = get(raw, OUT_ARWW_EX1, (768,), np.float32)
+        all_ok &= check_err("AR+wideWrite S[3,3072] GPU0", got_s0, ref_arww_S, 1e-5)
+        all_ok &= check_err("AR+wideWrite tail[768] GPU0", got_ex0, ref_arww_ex, 1e-6)
+        bit_eq_ww = bool(
+            np.array_equal(got_s0.view(np.uint32), got_s1.view(np.uint32))
+            and np.array_equal(got_ex0.view(np.uint32), got_ex1.view(np.uint32))
+        )
+        print(f"  [{'PASS' if bit_eq_ww else 'FAIL'}] {'AR+wideWrite GPU0==GPU1 bit-exact':34s} equal={bit_eq_ww}")
+        all_ok &= bit_eq_ww
+    else:
+        print("  [SKIP] TP=2 Lamport AR & AR+wideWrite (ngpu=1)")
 
     print("\n=== 4. k_m5_gdp3_step (H=12, B=4 MTP3 + per-step snapshots) ===")
     S = d["gdp_smat"].astype(np.float64).copy()
@@ -569,6 +697,136 @@ def check(out_dir: Path):
     )
     all_ok &= topk_ok
 
+    print("\n=== 6B..6E. k_m5_dsa_score_topk (>8192 BF16-WMMA Mode 0 + 64-CU Modes 1..4, B=1 & B=4) ===")
+
+    def verify_dsa_wmma(label, sc_off, tk_off, q_batch, w_batch, seq_len_max, B, stride_elems):
+        nonlocal all_ok
+        start_pos = seq_len_max - B
+        got_sc_all = get(raw, sc_off, (B, stride_elems), np.float32)
+        got_tk_all = get(raw, tk_off, (B, 2048), np.int32)
+        k_c = d["dsa_big_kidx_c"][:seq_len_max]
+        k_s = d["dsa_big_kidx_s"][:seq_len_max]
+        poison_u32 = np.uint32(0x7149F2CA)
+        print(f"  --- {label} (start_pos={start_pos}, max_seq={seq_len_max}, B={B}) ---")
+        for b in range(B):
+            seq_b = start_pos + b + 1
+            got_sc = got_sc_all[b, :seq_b]
+            got_tk = got_tk_all[b]
+            ref_bf16 = dsa_indexer_scores_ref(q_batch[b], w_batch[b], k_c[:seq_b], k_s[:seq_b], use_bf16_q=True)
+            ref_fp32 = dsa_indexer_scores_ref(q_batch[b], w_batch[b], k_c[:seq_b], k_s[:seq_b], use_bf16_q=False)
+
+            diff_bf16 = np.abs(got_sc.astype(np.float64) - ref_bf16.astype(np.float64))
+            max_abs_bf16 = float(np.max(diff_bf16))
+            max_rel_bf16 = float(np.max(diff_bf16 / np.maximum(np.abs(ref_bf16.astype(np.float64)), 1.0)))
+            diff_fp32 = np.abs(got_sc.astype(np.float64) - ref_fp32.astype(np.float64))
+            max_abs_fp32 = float(np.max(diff_fp32))
+            max_rel_fp32 = float(np.max(diff_fp32 / np.maximum(np.abs(ref_fp32.astype(np.float64)), 1.0)))
+            sc_ok = bool(np.all(np.isfinite(got_sc)) and max_rel_bf16 <= 2e-5 and max_rel_fp32 <= 1e-2)
+
+            # Verify future causal slots [seq_b..seq_len_max-1] were never written by Mode 0
+            causal_pad_ok = True
+            if seq_b < seq_len_max:
+                pad_u32 = got_sc_all[b, seq_b:seq_len_max].view(np.uint32)
+                causal_pad_ok = bool(np.all(pad_u32 == poison_u32))
+
+            print(
+                f"  [{'PASS' if (sc_ok and causal_pad_ok) else 'FAIL'}] b={b} scores[0:{seq_b}]  "
+                f"vs_bf16(abs={max_abs_bf16:.3e}, rel={max_rel_bf16:.3e})  "
+                f"vs_fp32(abs={max_abs_fp32:.3e}, rel={max_rel_fp32:.3e})  causal_pad={causal_pad_ok}"
+            )
+            all_ok &= sc_ok and causal_pad_ok
+
+            # Verify all 2048 selected indices: uniqueness, causal bounds, exact 20-bit radix spec, & reference match
+            uniq = len({int(x) for x in got_tk})
+            in_causal = bool(np.all((got_tk >= 0) & (got_tk < seq_b)))
+            sel_set = set(got_tk.tolist())
+
+            if uniq == 2048 and in_causal:
+                # Exact 20-bit radix invariant on GPU-computed scores
+                hi20 = float_sort_key(got_sc) >> np.uint32(12)
+                kth_hi20 = np.sort(hi20)[::-1][2047]
+                strict_above = set(np.flatnonzero(hi20 > kth_hi20).tolist())
+                strict_ok = strict_above.issubset(sel_set)
+                ge_ok = bool(np.all(hi20[got_tk] >= kth_hi20))
+                tie_pool = int(np.sum(hi20 == kth_hi20))
+
+                # Compare against exact BF16-WMMA reference and FP32 reference top-2048
+                sorted_bf16 = np.sort(ref_bf16)[::-1]
+                kth_bf16 = float(sorted_bf16[2047])
+                min_sel_bf16 = float(np.min(ref_bf16[got_tk]))
+                thresh_ok = min_sel_bf16 >= kth_bf16 - 1e-3 * max(1.0, abs(kth_bf16))
+
+                # Strictly-above reference count & set match (accounting for boundary ties)
+                ref_gt_bf16 = set(np.flatnonzero(ref_bf16 > kth_bf16 + 1e-3 * max(1.0, abs(kth_bf16))).tolist())
+                ref_gt_ok = ref_gt_bf16.issubset(sel_set)
+                # Raw top-2048 overlap (for exact ties, count elements >= kth_bf16 - tol)
+                raw_bf16_top = set(np.argsort(ref_bf16)[::-1][:2048].tolist())
+                raw_fp32_top = set(np.argsort(ref_fp32)[::-1][:2048].tolist())
+                ov_bf16 = len(sel_set & raw_bf16_top)
+                ov_fp32 = len(sel_set & raw_fp32_top)
+
+                # Causal spike check: for b > 0, position start_pos + b must be selected
+                spike_ok = True
+                if B == 4 and b > 0:
+                    spike_ok = (start_pos + b) in sel_set
+                tk_ok = strict_ok and ge_ok and thresh_ok and ref_gt_ok and spike_ok
+            else:
+                strict_ok = ge_ok = thresh_ok = ref_gt_ok = spike_ok = False
+                tie_pool = ov_bf16 = ov_fp32 = 0
+                min_sel_bf16 = kth_bf16 = float("nan")
+                strict_above = set()
+                tk_ok = False
+
+            print(
+                f"  [{'PASS' if tk_ok else 'FAIL'}] b={b} top-2048  "
+                f"uniq={uniq}/2048 causal={in_causal} radix20_exact={strict_ok and ge_ok} "
+                f"(gt={len(strict_above)}, tie_pool={tie_pool}) "
+                f"min_sel={min_sel_bf16:.6f} kth={kth_bf16:.6f} "
+                f"ov_bf16={ov_bf16}/2048 ov_fp32={ov_fp32}/2048 spike={spike_ok}"
+            )
+            all_ok &= tk_ok
+
+    verify_dsa_wmma(
+        "6B: S=9013 B=1",
+        OUT_IDX_MID_B1_SC,
+        OUT_IDX_MID_B1_TK,
+        d["dsa_mid_qidx"],
+        d["dsa_mid_widx"],
+        DSA_MID_S,
+        1,
+        DSA_MID_STRIDE_ELEMS,
+    )
+    verify_dsa_wmma(
+        "6C: S=9013 B=4",
+        OUT_IDX_MID_B4_SC,
+        OUT_IDX_MID_B4_TK,
+        d["dsa_mid_qidx"],
+        d["dsa_mid_widx"],
+        DSA_MID_S,
+        4,
+        DSA_MID_STRIDE_ELEMS,
+    )
+    verify_dsa_wmma(
+        "6D: S=131109 B=1",
+        OUT_IDX_BIG_B1_SC,
+        OUT_IDX_BIG_B1_TK,
+        d["dsa_big_qidx"],
+        d["dsa_big_widx"],
+        DSA_BIG_S,
+        1,
+        DSA_BIG_STRIDE_ELEMS,
+    )
+    verify_dsa_wmma(
+        "6E: S=131109 B=4",
+        OUT_IDX_BIG_B4_SC,
+        OUT_IDX_BIG_B4_TK,
+        d["dsa_big_qidx"],
+        d["dsa_big_widx"],
+        DSA_BIG_S,
+        4,
+        DSA_BIG_STRIDE_ELEMS,
+    )
+
     print("\n=== 7. k_m5_dsa_mqa (8 Q heads, 1 KV head, dim=256, scale=0.0625) ===")
     k_full = fp8_e4m3_to_f32(d["mqa_k_c"]) * d["mqa_k_s"][:, None]  # [3000, 256]
     v_full = fp8_e4m3_to_f32(d["mqa_v_c"]) * d["mqa_v_s"][:, None]  # [3000, 256]
@@ -644,7 +902,7 @@ def check(out_dir: Path):
         print(f"  [{'PASS' if ok_d else 'FAIL'}] {label:34s} uniq={cnt} exact={ok_d}")
         all_ok &= ok_d
 
-    print("\n=== Live R9700 GPU Timings (100 warm pipelined dispatches, VRAM) ===")
+    print("\n=== Live GPU Timings (100 warm pipelined dispatches, VRAM) ===")
     t_ns = get(raw, OUT_TIMINGS_NS, (16,), np.uint64)
     labels = [
         "k_m5_wide_rw (wideReadNorm B=1)",
@@ -659,8 +917,13 @@ def check(out_dir: Path):
         "k_m5_dsa_mqa (8H sparse 2048)",
         "k_m5_router_top10 (B=1 TP=2)",
         "k_m5_router_top10 (B=8 TP=2)",
+        "k_m5_dsa_score_topk (9013 B=1 m0)",
+        "k_m5_dsa_score_topk (131K B=4 m0)",
     ]
     for i, lbl in enumerate(labels):
+        if ngpu < 2 and i in (2, 3, 4):
+            print(f"  {lbl:36s}:    SKIP (ngpu=1)")
+            continue
         us = float(t_ns[i]) / 1000.0
         print(f"  {lbl:36s}: {us:7.2f} us/dispatch")
 
