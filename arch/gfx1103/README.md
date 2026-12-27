@@ -66,11 +66,14 @@ bash arch/gfx1103/tests/qwen4ctx/run_halo_tests.sh      # QSA kernel GPU tests
 bash arch/gfx1103/tests/ctx/gates.sh all                # full gates (long; llama.cpp reference needed)
 ```
 
-Serve build + OpenAI front (`127.0.0.1:18563`):
+Serve build + OpenAI front (`127.0.0.1:18563`). The serve engine goes to its own `b-pf` tree (what
+`tools/serve/serve_up.sh` and the docker unit expect); `KBIN` points at the kernels from `make gfx1103`:
 
 ```bash
-SERVE=1 PF=1 PF_C=512 MAX_SEQ=32768 bash arch/gfx1103/tools/build_qwen4.sh
-python3 -I arch/gfx1103/tools/serve/plasm_openai.py --engine $E \
+WORK=arch/gfx1103/build/b-pf B=arch/gfx1103/build/b-pf KBIN=$PWD/arch/gfx1103/build/isa/bin \
+    SERVE=1 PF=1 PF_C=512 MAX_SEQ=32768 bash arch/gfx1103/tools/build_qwen4.sh
+python3 -I arch/gfx1103/tools/serve/plasm_openai.py \
+    --engine arch/gfx1103/build/b-pf/qwen4/build/qwen4_kfd \
     --gguf $PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
     --udata /path/to/llama.cpp/src/unicode-data.cpp
 ```
@@ -88,8 +91,11 @@ route to it as a registered `backend:cloud` provider (one-time registration:
 
 ## Notes
 
-Verified on a Radeon 780M (gfx1103, 12 CU, Linux 7.3.4, AMD LLVM 22.0.0git, nasm 3.00),
-2026-12-20: P1 with the ROCr reference; `test_unit` 6/6; QSA GPU tests; prefill harness and
+Verified on a Radeon 780M (gfx1103, 12 CU, Linux 7.3.4, AMD LLVM 22.0.0git), 2026-12-20 with nasm 3.00 and
+re-run 2026-12-27 on the rebased tree with nasm 3.02 (3.00 rejects forward `.bss` references in the shared
+engine; see `tools/docker/Dockerfile`): `make gfx1103`, `make verify-gfx1103`, `make test-cpu` green; serve
+rebuilt (`b-pf`) answers OpenAI requests live, `tool_choice=required`/named → 400. Live 2026-12-20 suite:
+P1 with the ROCr reference; `test_unit` 6/6; QSA GPU tests; prefill harness and
 `pf_gpu` 58/58 with planted failures; end-to-end CLI and serve. Decode is MTP-acceptance
 bound, so the sustained rate depends on content: ~29 tok/s on free-form prose, ~41 tok/s on
 code-like continuations, ~52 tok/s on short factual answers (256 new tokens, 4K and 16K
