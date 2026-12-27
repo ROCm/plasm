@@ -9,12 +9,12 @@
 ; Exact 88B kernarg ABI, launch grid, and O_part/ML_part output format of
 ; k_attn_dec_s1.asm (zero changes to k_attn_dec_s2.asm). 64-bit safe at 1M ctx.
 ;
-; Three paths sharing block_x = 96 (3 Wave32s, 8192 B static LDS, 96 VGPRs):
+; Three paths sharing block_x = 96 (3 Wave32s, 8192 B static LDS, 112 VGPRs):
 ;   Path 1 (n_tok == 1):  32 lanes = 4 dims/lane, 4-pos ping-pong,
 ;     global_load_b32 for q_K/q_V (128 B/pos) + scalar s_load_b64 for sb_K/sb_V.
 ;   Path 2/3 (n_tok 2..8): 4 sub-waves x 8 lanes (16 contiguous dims/lane, 1 group/lane),
 ;     cooperative 96-thread 12-pos ping-pong LDS (1.0x global KV reads, full b128 loads),
-;     exact v_fma_mix QK dot + FP32 affine V accumulation.
+;     exact FP32 QK dot + FP32 affine V accumulation (parity with Path 1).
 ;
 ; Kernarg (88B):
 ;   +0x00 u64 O_part        (F32[B, 24, n_chunks, 128])
@@ -36,15 +36,11 @@
 bits 64
 %include "rdna4_gfx12.inc"
 
-RDNA4_KERNEL_DESC 256, 88, 8192, 96, 0, 0x80
+RDNA4_KERNEL_DESC 256, 88, 8192, 112, 0, 0x80
 times (256 - 64) db 0
 
 %macro R4_S_MUL_HI_U32 3
     dd (0x96800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
-%endmacro
-
-%macro R4_V_CVT_F16_F32_E32 2
-    dd (0x7E001400 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
 %endmacro
 
 %macro R4_V_CVT_F32_UBYTE0_E32 2
@@ -61,16 +57,6 @@ times (256 - 64) db 0
 
 %macro R4_V_CVT_F32_UBYTE3_E32 2
     dd (0x7E002800 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
-%endmacro
-
-%macro R4_V_FMA_MIX_LO_F32 3        ; vdst, vw_vreg, vpk_vreg
-    dd (0xCC200000 | ((%1) & 0xFF))
-    dd (0x10000000 | ((R_VSRC(%1) & 0x1FF) << 18) | ((R_VSRC(%3) & 0x1FF) << 9) | (R_VSRC(%2) & 0x1FF))
-%endmacro
-
-%macro R4_V_FMA_MIX_HI_F32 3        ; vdst, vw_vreg, vpk_vreg
-    dd (0xCC201000 | ((%1) & 0xFF))
-    dd (0x10000000 | ((R_VSRC(%1) & 0x1FF) << 18) | ((R_VSRC(%3) & 0x1FF) << 9) | (R_VSRC(%2) & 0x1FF))
 %endmacro
 
 %macro R4_V_DUAL_MUL_F32 6
@@ -147,14 +133,6 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_V_DUAL_ADD_F32    %1, R_VSRC(%1), %5, %2, R_VSRC(%2), %6
     R4_V_DUAL_ADD_F32    %3, R_VSRC(%3), %7, %4, R_VSRC(%4), %8
-%endmacro
-
-%macro PACK_F16_PAIR 6
-    R4_V_CVT_F16_F32_E32 %5, R_VSRC(%2)
-    R4_V_CVT_F16_F32_E32 %6, R_VSRC(%3)
-    R4_V_AND_B32_E32     %5, %4, %5
-    R4_V_LSHLREV_B32_E32 %6, R_IMM(16), %6
-    R4_V_OR_B32_E32      %1, R_VSRC(%5), %6
 %endmacro
 
 ; ============================================================================
@@ -466,24 +444,25 @@ times (256 - 64) db 0
     R4_DS_LOAD_B32       65, 90, 3200
 %endmacro
 
-; Compute 16-dim lane Q_A.K_hat -> v94 and Q_B.K_hat -> v95 (v52..v55=K_u8, v64=sb_K)
-%macro DOT16_AB_KV8 0               ; clobbers v90..v93
+; Compute 16-dim lane exact FP32 Q_A.K_hat -> v94 and Q_B.K_hat -> v95
+; (v36..v51=Q_A_f32, v96..v111=Q_B_f32, v52..v55=K_u8, v64=sb_K)
+%macro DOT16_AB_KV8 0               ; clobbers v90..v91
     R4_V_MOV_B32_E32     94, R_IMM(0)
     R4_V_MOV_B32_E32     95, R_IMM(0)
 %assign _dw 0
 %rep 4
     R4_V_CVT_F32_UBYTE0_E32 90, R_VSRC(52 + _dw)
     R4_V_CVT_F32_UBYTE1_E32 91, R_VSRC(52 + _dw)
-    R4_V_FMA_MIX_LO_F32  94, 90, (36 + _dw*2)
-    R4_V_FMA_MIX_HI_F32  94, 91, (36 + _dw*2)
-    R4_V_FMA_MIX_LO_F32  95, 90, (44 + _dw*2)
-    R4_V_FMA_MIX_HI_F32  95, 91, (44 + _dw*2)
+    R4_V_FMAC_F32_E32    94, R_VSRC(90), (36 + _dw*4 + 0)
+    R4_V_FMAC_F32_E32    94, R_VSRC(91), (36 + _dw*4 + 1)
+    R4_V_FMAC_F32_E32    95, R_VSRC(90), (96 + _dw*4 + 0)
+    R4_V_FMAC_F32_E32    95, R_VSRC(91), (96 + _dw*4 + 1)
     R4_V_CVT_F32_UBYTE2_E32 90, R_VSRC(52 + _dw)
     R4_V_CVT_F32_UBYTE3_E32 91, R_VSRC(52 + _dw)
-    R4_V_FMA_MIX_LO_F32  94, 90, (36 + _dw*2 + 1)
-    R4_V_FMA_MIX_HI_F32  94, 91, (36 + _dw*2 + 1)
-    R4_V_FMA_MIX_LO_F32  95, 90, (44 + _dw*2 + 1)
-    R4_V_FMA_MIX_HI_F32  95, 91, (44 + _dw*2 + 1)
+    R4_V_FMAC_F32_E32    94, R_VSRC(90), (36 + _dw*4 + 2)
+    R4_V_FMAC_F32_E32    94, R_VSRC(91), (36 + _dw*4 + 3)
+    R4_V_FMAC_F32_E32    95, R_VSRC(90), (96 + _dw*4 + 2)
+    R4_V_FMAC_F32_E32    95, R_VSRC(91), (96 + _dw*4 + 3)
 %assign _dw (_dw + 1)
 %endrep
     R4_V_CVT_F32_F16_E32 90, R_VSRC(64)             ; scale_k
@@ -1033,7 +1012,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         37, 33
 .cem_ok:
 
-    ; Load contiguous Q_A -> v4..v19, R_A -> v76..v77; Q_B -> v20..v35, R_B -> v78..v79
+    ; Load contiguous FP32 Q_A -> v36..v51, R_A -> v76..v77; Q_B -> v96..v111, R_B -> v78..v79
     ; Offset per lane = dl * 64 = v0 << 2 (contiguous 16 floats per lane)
     R4_V_LSHLREV_B32_E32 90, R_IMM(2), 0            ; dl * 64
     R4_S_LSHL_B32        44, 31, R_IMM(9)
@@ -1049,8 +1028,13 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     77, R_IMM(0)
     R4_V_MOV_B32_E32     78, R_IMM(0)
     R4_V_MOV_B32_E32     79, R_IMM(0)
-%assign _r 4
-%rep 32
+%assign _r 36
+%rep 16
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+%assign _r (_r + 1)
+%endrep
+%assign _r 96
+%rep 16
     R4_V_MOV_B32_E32     _r, R_IMM(0)
 %assign _r (_r + 1)
 %endrep
@@ -1061,10 +1045,10 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      R_IMM(_u), 23
     R4_S_CBRANCH_SCC0    .qa_done
     R4_S_MOV_B32_LIT     S_EXEC_LO, (0xFF << (_u * 8))
-    R4_GLOBAL_LOAD_B128  4,  91, 8, 0
-    R4_GLOBAL_LOAD_B128  8,  91, 8, 16
-    R4_GLOBAL_LOAD_B128  12, 91, 8, 32
-    R4_GLOBAL_LOAD_B128  16, 91, 8, 48
+    R4_GLOBAL_LOAD_B128  36, 91, 8, 0
+    R4_GLOBAL_LOAD_B128  40, 91, 8, 16
+    R4_GLOBAL_LOAD_B128  44, 91, 8, 32
+    R4_GLOBAL_LOAD_B128  48, 91, 8, 48
     R4_S_ADD_CO_U32      40, 8,  45
     R4_S_ADD_CO_CI_U32   41, 9,  R_IMM(0)
     R4_GLOBAL_LOAD_B64   76, 1,  40, 0
@@ -1082,10 +1066,10 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      R_IMM(_u + 4), 23
     R4_S_CBRANCH_SCC0    .qb_done
     R4_S_MOV_B32_LIT     S_EXEC_LO, (0xFF << (_u * 8))
-    R4_GLOBAL_LOAD_B128  20, 91, 8, 0
-    R4_GLOBAL_LOAD_B128  24, 91, 8, 16
-    R4_GLOBAL_LOAD_B128  28, 91, 8, 32
-    R4_GLOBAL_LOAD_B128  32, 91, 8, 48
+    R4_GLOBAL_LOAD_B128  96,  91, 8, 0
+    R4_GLOBAL_LOAD_B128  100, 91, 8, 16
+    R4_GLOBAL_LOAD_B128  104, 91, 8, 32
+    R4_GLOBAL_LOAD_B128  108, 91, 8, 48
     R4_S_ADD_CO_U32      40, 8,  45
     R4_S_ADD_CO_CI_U32   41, 9,  R_IMM(0)
     R4_GLOBAL_LOAD_B64   78, 1,  40, 0
@@ -1097,9 +1081,9 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
     R4_S_WAIT_LOADCNT    0
 
-    ; Scale & pack Q_A -> v36..v43, exact q_sum_A -> v56, R_A -> v76..v77
+    ; Scale FP32 Q_A (v36..v51), exact q_sum_A -> v56, R_A -> v76..v77; zero O_A (v4..v19)
     R4_V_MOV_B32_E32     56, R_IMM(0)
-%assign _r 4
+%assign _r 36
 %rep 16
     R4_V_MUL_F32_LIT     _r, 0x3E0295B5, _r
     R4_V_ADD_F32_E32     56, R_VSRC(56), _r
@@ -1107,11 +1091,6 @@ times (256 - 64) db 0
 %endrep
     R4_V_MUL_F32_LIT     76, 0x3FB8AA3B, 76
     R4_V_MUL_F32_LIT     77, 0x3FB8AA3B, 77
-%assign _k 0
-%rep 8
-    PACK_F16_PAIR        (36 + _k), (4 + _k * 2), (5 + _k * 2), 46, 90, 91
-%assign _k (_k + 1)
-%endrep
 %assign _r 4
 %rep 16
     R4_V_MOV_B32_E32     _r, R_IMM(0)
@@ -1120,9 +1099,9 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     80, R_VSRC(87)
     R4_V_MOV_B32_E32     81, R_IMM(0)
 
-    ; Scale & pack Q_B -> v44..v51, exact q_sum_B -> v57, R_B -> v78..v79
+    ; Scale FP32 Q_B (v96..v111), exact q_sum_B -> v57, R_B -> v78..v79; zero O_B (v20..v35)
     R4_V_MOV_B32_E32     57, R_IMM(0)
-%assign _r 20
+%assign _r 96
 %rep 16
     R4_V_MUL_F32_LIT     _r, 0x3E0295B5, _r
     R4_V_ADD_F32_E32     57, R_VSRC(57), _r
@@ -1130,11 +1109,6 @@ times (256 - 64) db 0
 %endrep
     R4_V_MUL_F32_LIT     78, 0x3FB8AA3B, 78
     R4_V_MUL_F32_LIT     79, 0x3FB8AA3B, 79
-%assign _k 0
-%rep 8
-    PACK_F16_PAIR        (44 + _k), (20 + _k * 2), (21 + _k * 2), 46, 90, 91
-%assign _k (_k + 1)
-%endrep
 %assign _r 20
 %rep 16
     R4_V_MOV_B32_E32     _r, R_IMM(0)
