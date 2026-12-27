@@ -19,7 +19,7 @@
 extern uint32_t kv_pool_free_count(void *pool);
 extern uint32_t kv_offload_demote(OflEngine *e, uint32_t need_full, uint32_t need_swa);
 extern uint32_t kv_offload_poll(OflEngine *e);
-extern uint32_t kv_offload_restore_state(OflEngine *e, uint32_t id);
+extern uint32_t kv_offload_restore_state64(OflEngine *e, uint64_t id);
 extern int32_t kv_pool_alloc(void *pool);
 extern int32_t kv_pool_release(void *pool, uint32_t pid);
 
@@ -141,9 +141,9 @@ int main(int argc, char **argv) {
     refuse_at = fq.submitted + 3;
     const int r7b = dsv41_serve_submit(&sv, 1007, prompt[7], plen[7], gen[7]);
     CHECK(r7b == SV_DEFERRED, "request 7 (2nd) not deferred (%d)", r7b);
-    int rid = -1;
+    int64_t rid = -1;
     for (U i = 0; i < OFL_MAX_DEFER; ++i) if (ofl.def[i].used) rid = ofl.def[i].rid;
-    const uint32_t st7 = rid >= 0 ? kv_offload_restore_state(&ofl.eng, (uint32_t)rid) : 9;
+    const uint32_t st7 = rid >= 0 ? kv_offload_restore_state64(&ofl.eng, (uint64_t)rid) : 9;
     dsv41_offload_tick(&sv);
     CHECK(st7 == 3 && ofl.n_def == 1, "cancelled restore: state %u, %u deferred (the request must wait for the queued copies)", st7, ofl.n_def);
     fq_flush(&fq);
@@ -207,7 +207,8 @@ int main(int argc, char **argv) {
           kv_pool_free_count(sv.full_pool), kv_pool_free_count(sv.swa_pool));
     printf("offload: %u tokens, %llu steps, host tier %u full / %u SWA pages, refused %llu\n", total, (unsigned long long)sv.steps,
            ofl.hf.entries, ofl.hs.entries, (unsigned long long)fq.refused);
-    dsv41_serve_offload_fini(&ofl);
+    CHECK(dsv41_serve_offload_fini(&ofl) == 0, "offload shutdown");
+    sv.ofl = NULL;
     printf(fails ? "OFFLOAD_FAIL (%d)\n" : "OFFLOAD_OK\n", fails);
     return fails != 0;
 }

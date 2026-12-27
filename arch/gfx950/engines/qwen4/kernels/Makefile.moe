@@ -27,7 +27,8 @@ $(MOE_BINS): $(BUILD)/%.bin: %.asm $(INC)
 	$(NASM) $(NASM_INC) -f bin -Wall -Werror -o $@ $<
 
 moe-verify: $(MOE_BINS)
+	@test -n "$(strip $(MOE_KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(MOE_KERNELS); do \
 		printf "%-24s %6d B  " $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done

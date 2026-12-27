@@ -19,8 +19,8 @@
   <rect width="1120" height="660" rx="14" fill="url(#bg)"/>
   <rect x="20" y="18" width="1080" height="58" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
   <rect x="20" y="18" width="8" height="58" rx="3" fill="url(#hdr)"/>
-  <text x="44" y="45" fill="#f8fafc" font-size="22" font-weight="700">Plasm (pl.asm) — Pure Assembly AMD RDNA4 (gfx1201) Inference Engine</text>
-  <text x="44" y="65" fill="#94a3b8" font-size="12">Phase-Locked ASM · Self-Evolving x86-64 &amp; Native AMD RDNA4 (gfx1201) Wave32 Engine</text>
+  <text x="44" y="45" fill="#f8fafc" font-size="22" font-weight="700">Plasm (pl.asm) — AMD RDNA4 (gfx1201) Inference Engine</text>
+  <text x="44" y="65" fill="#94a3b8" font-size="12">Phase-Locked ASM · gfx1201 Wave32 and x86-64 · Historical inference rates</text>
 
   <!-- Toolchain Layer -->
   <rect x="20" y="94" width="1080" height="82" rx="10" fill="#0f172a" stroke="#475569" stroke-width="1.5"/>
@@ -31,22 +31,22 @@
 
   <rect x="386" y="126" width="330" height="38" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
   <text x="400" y="143" fill="#e2e8f0" font-size="12" font-weight="700">amdgpu.py</text>
-  <text x="400" y="157" fill="#94a3b8" font-size="10">Standalone gfx1201 disassembler &amp; ISA verifier</text>
+  <text x="400" y="157" fill="#94a3b8" font-size="10">LLVM disassembly and static encoding checks</text>
 
   <rect x="736" y="126" width="348" height="38" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
-  <text x="750" y="143" fill="#e2e8f0" font-size="12" font-weight="700">55+ Native Wave32 Compute Kernels</text>
+  <text x="750" y="143" fill="#e2e8f0" font-size="12" font-weight="700">Native Wave32 Compute Kernels</text>
   <text x="750" y="157" fill="#94a3b8" font-size="10">Q4_K / Q5_K / Q6_K / IQ4_XS / Q8_0 / EXL3 / GDN / GQA</text>
 
   <!-- Two Runtime Columns -->
   <!-- Left: Bare-Metal UEFI -->
   <rect x="20" y="196" width="526" height="330" rx="10" fill="#0f172a" stroke="#fb7185" stroke-width="1.5"/>
   <text x="36" y="218" fill="#fb7185" font-size="14" font-weight="700">BARE-METAL UEFI ENGINE (baremetal/)</text>
-  <text x="36" y="234" fill="#94a3b8" font-size="11">BOOTX64_QWEN4.EFI — 100% PIC (0x180000000-safe), No OS</text>
+  <text x="36" y="234" fill="#94a3b8" font-size="11">BOOTX64_QWEN4.EFI · Physical qualification deferred</text>
 
   <rect x="36" y="248" width="494" height="54" rx="6" fill="#1e293b" stroke="#475569"/>
   <text x="50" y="267" fill="#f8fafc" font-size="12" font-weight="700">Clean-Room AMD UEFI Scaffold (efi/)</text>
   <text x="50" y="283" fill="#cbd5e1" font-size="10">pe32plus.inc · entry.asm · pci_acpi.inc · runtime.inc · console.inc</text>
-  <text x="50" y="296" fill="#94a3b8" font-size="10">GetBarAttributes · ACPI FADT/MCFG · ExitBootServices · PAT WC on 32G BAR0</text>
+  <text x="50" y="296" fill="#94a3b8" font-size="10">GetBarAttributes · ACPI FADT/MCFG · ExitBootServices · PAT WC on BAR0</text>
 
   <rect x="36" y="314" width="494" height="62" rx="6" fill="#1e293b" stroke="#475569"/>
   <text x="50" y="333" fill="#f8fafc" font-size="12" font-weight="700">M0 / M1 / M2 Cold-Boot GPU Driver (drivers/amd_gfx12/)</text>
@@ -55,28 +55,28 @@
 
   <rect x="36" y="388" width="494" height="54" rx="6" fill="#1e293b" stroke="#475569"/>
   <text x="50" y="407" fill="#f8fafc" font-size="12" font-weight="700">Direct MEC HQD &amp; 4-Level GFX12 GPUVM (amd_m2.inc / amd_gpuvm.asm)</text>
-  <text x="50" y="423" fill="#cbd5e1" font-size="10">256 KiB PM4 compute ring · PDB2-&gt;PDB1-&gt;PDB0 2 MiB huge pages</text>
-  <text x="50" y="436" fill="#94a3b8" font-size="10">Single-kick batched PM4 dispatches (1,137 dispatches / B=4 step)</text>
+  <text x="50" y="423" fill="#cbd5e1" font-size="10">256 KiB PM4 compute ring · 2 MiB and 4 KiB GPUVM leaves</text>
+  <text x="50" y="436" fill="#94a3b8" font-size="10">Direct PM4 · 1,162 dispatches for four-token verification</text>
 
   <rect x="36" y="454" width="494" height="58" rx="6" fill="#311022" stroke="#fb7185"/>
   <text x="50" y="473" fill="#fda4af" font-size="12" font-weight="700">Bare-Metal Qwen4-35B-A3B Engine (amd_qwen4.inc)</text>
   <text x="50" y="489" fill="#f8fafc" font-size="11">MTP=3 (B=4) Speculative Decode · 214.19 tok/s on R9700</text>
-  <text x="50" y="503" fill="#cbd5e1" font-size="10">Direct BlockIO GGUF streaming · Zero Linux · ACPI S5 shutdown</text>
+  <text x="50" y="503" fill="#cbd5e1" font-size="10">Pre-boot GGUF loading · ACPI S5 shutdown request</text>
 
   <!-- Right: Linux /dev/kfd Engine -->
   <rect x="574" y="196" width="526" height="330" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/>
   <text x="590" y="218" fill="#34d399" font-size="14" font-weight="700">LINUX /dev/kfd ENGINE (arch/gfx1201/)</text>
-  <text x="590" y="234" fill="#94a3b8" font-size="11">Static Zero-libc x86-64 ELFs · Direct AQL Ring &amp; Doorbell</text>
+  <text x="590" y="234" fill="#94a3b8" font-size="11">Static Zero-libc x86-64 ELFs · Direct PM4 Ring &amp; Doorbell</text>
 
   <rect x="590" y="248" width="494" height="54" rx="6" fill="#1e293b" stroke="#475569"/>
   <text x="604" y="267" fill="#f8fafc" font-size="12" font-weight="700">Raw KFD Syscall Driver (kfd.asm / kfd_consts.inc)</text>
-  <text x="604" y="283" fill="#cbd5e1" font-size="10">Direct ioctl(/dev/kfd) · VRAM/GTT alloc · 64-byte AQL packets</text>
-  <text x="604" y="296" fill="#94a3b8" font-size="10">Direct /dev/kfd ioctls · Raw AQL hardware queues</text>
+  <text x="604" y="283" fill="#cbd5e1" font-size="10">Direct ioctl(/dev/kfd) · VRAM/GTT alloc · PM4 packets</text>
+  <text x="604" y="296" fill="#94a3b8" font-size="10">Direct queue · No managed inference replacement</text>
 
   <rect x="590" y="314" width="494" height="62" rx="6" fill="#1e293b" stroke="#475569"/>
   <text x="604" y="333" fill="#f8fafc" font-size="12" font-weight="700">Qwen4-35B-A3B Base Engine (qwen4/)</text>
   <text x="604" y="349" fill="#cbd5e1" font-size="10">40 layers (30 Gated DeltaNet + 10 Full GQA) · 256 Experts (Top-8)</text>
-  <text x="604" y="363" fill="#94a3b8" font-size="10">MTP=3 speculative decode · 195+ tok/s · Exact token parity</text>
+  <text x="604" y="363" fill="#94a3b8" font-size="10">MTP=3 speculative decode · 195+ tok/s</text>
 
   <rect x="590" y="388" width="494" height="54" rx="6" fill="#0d2b24" stroke="#34d399"/>
   <text x="604" y="407" fill="#6ee7b7" font-size="12" font-weight="700">DFlash2 Speculative Decoding (qwen4-dflash2/)</text>
@@ -91,7 +91,7 @@
   <!-- Hardware Bottom Bar -->
   <rect x="20" y="546" width="1080" height="94" rx="10" fill="#1e1b2e" stroke="#a855f7" stroke-width="1.5"/>
   <text x="40" y="572" fill="#d8b4fe" font-size="14" font-weight="700">AMD RDNA4 SILICON — Radeon AI PRO R9700 / RX 9070 XT (Navi 48 · gfx1201)</text>
-  <text x="40" y="594" fill="#e2e8f0" font-size="12">64 Compute Units (Wave32) · 32 GiB GDDR6 (640 GB/s) · 64 MiB Infinity Cache · PCIe 5.0 x16 · 300W</text>
+  <text x="40" y="594" fill="#e2e8f0" font-size="12">R9700 · 64 Compute Units (Wave32) · 32 GiB GDDR6 (640 GB/s) · 64 MiB Infinity Cache · PCIe 5.0 x16 · 300W</text>
   <text x="40" y="616" fill="#94a3b8" font-size="11">Direct BAR0 WC VRAM · Direct BAR2 Doorbells · Direct BAR5 MMIO · Direct GFXHUB 4-Level GPUVM</text>
 
   <!-- Arrows -->

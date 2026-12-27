@@ -49,8 +49,7 @@ verify: $(KERNEL_BINS) $(BUILD)/kimi_k3_gfx90a
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	python3 $(ROOT)/toolchain/verify/cdna4_verify.py --mcpu gfx90a --inc $(ROOT)/toolchain/isa/cdna2_gfx90a.inc
-	! readelf -lW $(BUILD)/kimi_k3_gfx90a | grep -q INTERP
-	readelf -lW $(BUILD)/kimi_k3_gfx90a | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kimi_k3_gfx90a
 
 clean:
 	rm -rf $(BUILD)

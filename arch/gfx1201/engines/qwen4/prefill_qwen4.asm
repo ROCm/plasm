@@ -59,6 +59,7 @@ default rel
 %endif
 
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -151,11 +152,15 @@ PF_INCBIN_PG pfb_g_mtp_hc_dn, "pf_gemm_mtp_hc_dn"
 PF_INCBIN_PG pfb_g_mtp_hc_up, "pf_gemm_mtp_hc_up"
 PF_INCBIN_PG pfb_g_mtp_qsa_in,"pf_gemm_mtp_qsa_in"
 PF_INCBIN_PG pfb_g_gdn_ba,    "pf_gemm_gdn_ba"
+%ifndef GFX1100
 PF_INCBIN_PG pfb_g_router_i8, "pf_gemm_i8_router"
 PF_INCBIN_PG pfb_g_ple_i8,    "pf_gemm_i8_ple"
 PF_INCBIN_PG pfb_g_indexer_i8,"pf_gemm_i8_indexer"
 %endif
+%endif
+%ifndef GFX1100
 PF_INCBIN pfb_qsa_f16_kv8,    "k_qsa_attn_pf_f16_kv8.bin"
+%endif
 ; blob table in PFK_* order: {start, end}; a fallback build has no pf_gemm entries (end = start = 0)
 align 8
 pf_blob_tab:
@@ -171,11 +176,19 @@ pf_blob_tab:
     dq pfb_g_dn_q5k, pfb_g_dn_q5k_end, pfb_g_dn_q6k, pfb_g_dn_q6k_end, pfb_g_combine, pfb_g_combine_end
     dq pfb_g_mtp_eh, pfb_g_mtp_eh_end, pfb_g_mtp_hc_dn, pfb_g_mtp_hc_dn_end, pfb_g_mtp_hc_up, pfb_g_mtp_hc_up_end
     dq pfb_g_mtp_qsa_in, pfb_g_mtp_qsa_in_end, pfb_g_gdn_ba, pfb_g_gdn_ba_end
+%ifdef GFX1100
+    times 3 dq 0,0              ; no INT8 GEMMs
+%else
     dq pfb_g_router_i8, pfb_g_router_i8_end, pfb_g_ple_i8, pfb_g_ple_i8_end, pfb_g_indexer_i8, pfb_g_indexer_i8_end
+%endif
 %else
     times (2 * (PF_NKERN - 9)) dq 0
 %endif
+%ifdef GFX1100
+    dq 0,0                      ; no KV8 prefill
+%else
     dq pfb_qsa_f16_kv8, pfb_qsa_f16_kv8_end
+%endif
 %if ($ - pf_blob_tab) != PF_NKERN * 16
 %error "pf_blob_tab does not match PF_NKERN"
 %endif
@@ -221,16 +234,19 @@ section .text
 %define PF_WT_BF16  30
 
 pf_fatal:
-    push rdi
+    and rsp,-16
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[pf_m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[pf_m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 
 ; Kernarg slot from the shared ring (main.asm ALLOC_KA)
 %macro PF_KA 1
@@ -304,6 +320,7 @@ pf_enq:
 
 ; pf_sync: wait for the queue, reset the kernarg ring
 pf_sync:
+    sub rsp,8
     call kfd_sync
     test rax,rax
     js .err
@@ -311,6 +328,7 @@ pf_sync:
     add rax,KSLOT_KERNARG_BASE
     mov [g_ka_ptr],rax
     mov dword [pf_ndisp],0
+    lea rsp,[rsp+8]
     ret
 .err:
     mov rdi,0xE040
@@ -704,6 +722,7 @@ pf_attn:
     add eax,r12d
     cmp eax,Q4_MAX_SEQ
     ja .too_long
+    push rbx
     mov rbx,[pf_bo]
     mov eax,[r15+Q4Layer.state_idx]
     call pf_kv_base
@@ -720,6 +739,7 @@ pf_attn:
     mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
     GRID_ROWS 64
     ENQP PFK_ATTN_DENSE, 32, 0, 1
+    pop rbx
     ret
 .too_long:
     mov rdi,0xE044
@@ -742,7 +762,7 @@ pf_qsa_groups:
     push r13
     push r14
     push r15
-    sub rsp,16
+    sub rsp,24
     mov [rsp],ecx                           ; with attention
     lea eax,[r13d+r12d]
     cmp eax,Q4_MAX_SEQ
@@ -1010,7 +1030,7 @@ pf_qsa_groups:
     ENQM KSLOT_QSA_ATTN_PF_I8_KV8, 128, 14352, 1
 %endif
 .done:
-    add rsp,16
+    add rsp,24
     pop r15
     pop r14
     pop r13
@@ -1026,6 +1046,7 @@ pf_qsa_groups:
 ; parallel with the Q/K/V GEMVs (r15 = layer, r12d rows)
 pf_qsa_index_gemv:
 %ifndef PF_GEMV_FALLBACK
+    sub rsp,8
     ; pf_gemm bf16 indexer writes directly into [rows][640] PFA_IQK (ldy = 2560 B; q at +0, k at +2048)
     ; Keep exact BF16_INDEXER under g_wmma_i8=1 to avoid sparse top-512 block flips (see PR #172)
     mov rcx,[r15+Q4Layer.idx_qk]
@@ -1035,8 +1056,9 @@ pf_qsa_index_gemv:
     lea r11,[rbx+PFA_IQK+2048]
     PGSET r8, [r15+Q4Layer.idx_qk], r10, rcx, r11
     PGGO PFK_G_INDEXER, BF16_INDEXER, 0     ; parallel with the q/k/v GEMM
+    lea rsp,[rsp+8]
     ret
-%endif
+%else
     lea rax,[rbx+PFA_IQK]
     mov [pfg_y],rax
     mov rax,[r15+Q4Layer.idx_qk]
@@ -1051,6 +1073,7 @@ pf_qsa_index_gemv:
     mov dword [pfg_wt],PF_WT_BF16
     mov dword [pfg_bar],0
     jmp pf_dense
+%endif
 %endif
 
 %ifndef PF_GEMV_FALLBACK
@@ -1147,6 +1170,7 @@ pf_hc_mix:
     push rdi
     call pf_maybe_sync
     pop rdi
+    sub rsp,8
     PF_KA r9
     lea rdx,[rbx+PFA_XN]
     mov [r9+0x00],rdx
@@ -1171,6 +1195,7 @@ pf_hc_mix_after_norm:
     mov r13,rsi
     mov r14,rdx
     mov r15d,ecx
+    sub rsp,8
     call pf_maybe_sync
 pf_hc_mix_body:
     ; down + inject (260 x 8192)
@@ -1247,6 +1272,7 @@ pf_hc_mix_body:
     mov [r9+0x18],rdx
     GRID_ROWS Q4_N_EMBD
     ENQM KSLOT_HC_PRE_MIX, 256, 0, 1
+    lea rsp,[rsp+8]
     pop r15
     pop r14
     pop r13
@@ -1452,6 +1478,7 @@ qwen4_prefill_chunk:
     shl rax,13                              ; col * 8192
     mov rdi,[g_pf_df_taps]
     add rdi,rax
+    sub rsp,8
     push rdi
     lea rsi,[rbx+PFA_CUR]
     mov edx,40960
@@ -1460,6 +1487,7 @@ qwen4_prefill_chunk:
     mov r10d,1
     call pf_rowcopy
     pop rdi
+    lea rsp,[rsp+8]
     add rdi,4096
     lea rsi,[rbx+PFA_CUR+4096]
     mov edx,40960
@@ -1539,11 +1567,13 @@ qwen4_prefill_chunk:
     mov rdx,[r15+Q4Layer.ssm_norm]
     mov [r9+0x38],rdx
     mov [r9+0x40],r12d
+    sub rsp,8
     push r9
     mov edx,(64*64)
     ENQP PFK_GDN_SCAN, 64, PF_GDN_LDS, 0    ; 64 WGs fill all 64 CUs, LDS 20,736 B; parallel with conv-state copy
     ; Epilogue: RMSNorm + ssm_norm * sigmoid(z) -> Q8_1 (reuses exact same kernarg)
     pop rsi
+    lea rsp,[rsp+8]
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GDN_NORM_GATE_Q8
     GRID_ROWS (32*32)
@@ -1684,6 +1714,7 @@ qwen4_prefill_chunk:
 ; (k_qk_norm_rope is row-generic: tgid = row*32 + wg, pos = pos0 + row). r15 = layer.
 ; ----------------------------------------------------------------------------
 pf_qk_rope:
+    sub rsp,8
     mov eax,[r15+Q4Layer.state_idx]
     call pf_kv_base
     PF_KA r9
@@ -1711,11 +1742,10 @@ pf_qk_rope:
     cmp dword [g_kv8],0
     jne .pf_qr_kv8
     ENQM KSLOT_QSA_QK_ROPE, 32, 0, 1
-    ret
+    jmp .done
 .pf_qr_kv8:
     ENQM KSLOT_QSA_QK_ROPE_KV8, 32, 0, 1
-    ret
-%endif
+%else
     mov [r9+0x28],rax
     mov [r9+0x30],rdx
     lea rdx,[rbx+PFA_ATTN_Q]
@@ -1736,12 +1766,16 @@ pf_qk_rope:
     mov dword [r9+0x4C],Q4_ROPE_LOG2_THETA
     GRID_ROWS (32*256)
     ENQM KSLOT_QK_NORM_ROPE, 256, 1024, 1
+%endif
+.done:
+    lea rsp,[rsp+8]
     ret
 
 ; ----------------------------------------------------------------------------
 ; pf_ple_block: layer-1 PLE / Engram over the rows (main.asm qwen4_forward_token, il == 1)
 ; ----------------------------------------------------------------------------
 pf_ple_block:
+    sub rsp,8
     ; Stage host PLE rows from uncached GTT (pf_host) into VRAM (PFA_QKVZ, dead at layer 1 entry)
     ; once so the 2,560-WG BF16 PLE GEMM reads L2-cached VRAM instead of 160x uncached PCIe GTT
     PF_KA r9
@@ -1846,12 +1880,14 @@ pf_ple_block:
     ENQP PFK_PLE_CONV, 256, 0, 1
 %assign _md (_md + 1)
 %endrep
+    lea rsp,[rsp+8]
     ret
 
 ; ----------------------------------------------------------------------------
 ; pf_ffn_block: router + shared expert + routed experts + combine over the rows (r15 = layer)
 ; ----------------------------------------------------------------------------
 pf_ffn_block:
+    sub rsp,8
 %ifdef PF_GEMV_FALLBACK
     call pf_maybe_sync
     lea rax,[rbx+PFA_ROUTER]
@@ -2028,9 +2064,11 @@ pf_ffn_block:
     cmp r14d,(Q4_N_LAYER - 1)
     je .ffn_plain_comb
     HC_COMB_NORM PFA_MOE_OUT, 1, [r15 + Q4Layer_size + Q4Layer.hc_attn_norm]
+    lea rsp,[rsp+8]
     ret
 .ffn_plain_comb:
     HC_COMBINE PFA_MOE_OUT, 1
+    lea rsp,[rsp+8]
     ret
 %ifndef PF_GEMV_FALLBACK
 .e_types:
@@ -2039,10 +2077,12 @@ pf_ffn_block:
 
 ; pf_pg_out: attn_out / ssm_out (Q4_0 2048 x 4096) on the MIX_Q8 rows -> BLOCK_OUT
 pf_pg_out:
+    sub rsp,8
     lea r8,[rbx+PFA_MIX_Q8]
     lea r10,[rbx+PFA_BLOCK_OUT]
     PGSET r8, [r15+Q4Layer.attn_out], r10
     PGGO PFK_G_OUT, OUT, 1
+    lea rsp,[rsp+8]
     ret
 
 ; pf_pg_qkv(edi = PFK entry, esi = grid): q (8192), k (512), v (512) on the CUR_Q8 rows in one launch
@@ -2068,6 +2108,7 @@ pf_pg_qkv:
 pf_mtp_block:
     push r12
     push r15
+    sub rsp,8
     mov r12d,[pf_m]
     lea r15,[g_layers + 40 * Q4Layer_size]
     call pf_maybe_sync
@@ -2129,6 +2170,7 @@ pf_mtp_block:
     ; eh_proj (Q5_K 2048 x 4096) on the 4m rows (t, c), in launches of <= PF_C rows -> res_hc rows
     push r13
     push r12
+    sub rsp,8
     lea r13d,[r12d*4]                       ; rows left
     xor r12d,r12d
 .eh_lp:
@@ -2154,6 +2196,7 @@ pf_mtp_block:
     pop r12
     jmp .eh_lp
 .eh_done:
+    lea rsp,[rsp+8]
     pop r12
     pop r13
 %endif
@@ -2179,11 +2222,13 @@ pf_mtp_block:
     xor ecx,ecx
     call pf_qsa_groups                      ; IK/IP of the MTP positions, no attention
 %endif
+    lea rsp,[rsp+8]
     pop r15
     pop r12
     ret
 
 pf_copy_last_hidden:
+    sub rsp,8
     mov rdi,[g_state]
 %assign _d 0
 %rep 2
@@ -2204,11 +2249,13 @@ pf_copy_last_hidden:
     pop rdi
 %assign _d (_d + 1)
 %endrep
+    lea rsp,[rsp+8]
     ret
 
 %ifdef CB_PREFIX_CACHE
 global qwen4_prefill_head
 qwen4_prefill_head:
+    sub rsp,8
     mov rax,[g_arena]
     add rax,KSLOT_KERNARG_BASE
     mov [g_ka_ptr],rax
@@ -2218,6 +2265,7 @@ qwen4_prefill_head:
     call pf_sync
     mov rax,[g_arena]
     mov eax,[rax+KSLOT_HOST_ARGMAX]
+    lea rsp,[rsp+8]
     ret
 %endif
 

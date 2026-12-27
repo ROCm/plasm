@@ -194,7 +194,7 @@ times (256 - 64) db 0
     C4_S_SUB_U32         21, 12, R_IMM(1)
     C4_V_MOV_B32         V_NM1, 21
     C4_V_MOV_B32_LIT     V_NINF, 0xFF800000
-    C4_V_MOV_B32_LIT     V_NIDX, 0xFFFFFFFF
+    C4_V_MOV_B32         V_NIDX, R_NEG(1)
 
     ; V_P0 = slice * 4096 + tid ; row offset (elements) s36 = row * in_stride
     C4_S_LSHL_B32        36, 17, R_IMM(12)

@@ -4,15 +4,7 @@
 """CPU-executable rocjitsu unit tests for Kimi K3 + RadixArk DSpark kernels
 on BOTH gfx950 (CDNA4 / mi350x) and gfx1250 (gfx1250) vs FP64 NumPy!
 
-Run via:
-  source <rocjitsu-venv>/bin/activate
-  PYTHONPATH=. \
-    mirage run --in-process --profile mi350x --wait-checking on --cpu-thread-budget 2 -- \
-    pytest -v -s tests/kimi_k3/test_kimi_k3_rocjitsu.py --arch gfx950
-
-  PYTHONPATH=. \
-    mirage run --in-process --profile mi450x --wait-checking all --cpu-thread-budget 2 -- \
-    pytest -v -s tests/kimi_k3/test_kimi_k3_rocjitsu.py --arch gfx1250
+Run both targets with the matching kernel builds using make check-rocjitsu.
 """
 
 import os
@@ -27,7 +19,7 @@ from tests.rocjitsu.harness import RocjitsuKFD
 REPO = Path(__file__).resolve().parents[2]
 ARCH = os.environ.get("K3_TEST_ARCH", "gfx950")
 WAVE = 64 if ARCH == "gfx950" else 32
-BIN_DIR = REPO / "arch" / ARCH / "kimi_k3" / "build"
+BIN_DIR = Path(os.environ.get("K3_TEST_BIN_DIR", REPO / "arch" / ARCH / "engines" / "kimi_k3" / "build"))
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:

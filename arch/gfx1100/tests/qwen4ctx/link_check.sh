@@ -26,6 +26,7 @@ for cfg in "PF=0 SERVE=0" "PF=1 SERVE=0" "PF=1 SERVE=1" "PF=1 PF_C=256" "PF=1 PF
   echo "== $cfg"
   env $cfg B="$W/b" NASM="$NASM" KBIN="$W/placeholder-kbin" PF_KBIN="$W/pf-build" \
     bash "$PORT/arch/gfx1100/tools/build_qwen4.sh" | tail -2
+  python3 -I "$PORT/toolchain/verify/x86_stack.py" "$W/b/qwen4/build/main.o" "$W/b/qwen4/build/test_unit.o"
   size "$W/b/qwen4/build/qwen4_kfd"
 done
 echo "LINK CHECK OK"

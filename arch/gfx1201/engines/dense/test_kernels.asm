@@ -103,10 +103,12 @@ section .text
 global _start
 
 fail:
-    push rdi
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
+    add rsp,16
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str

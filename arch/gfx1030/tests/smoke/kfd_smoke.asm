@@ -46,11 +46,11 @@ fail:
     push rdi
     lea rdi,[m_fail_stage]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_fail_ret]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
@@ -120,11 +120,11 @@ _start:
     push rcx
     lea rdi,[m_fail_mis]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_fail_ret]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str

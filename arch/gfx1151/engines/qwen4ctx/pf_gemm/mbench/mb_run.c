@@ -9,7 +9,7 @@
 #include <time.h>
 extern int64_t kfd_init(void);
 extern uint64_t kfd_alloc(uint64_t size, uint64_t flags);
-extern void kfd_enqueue(uint64_t desc, uint64_t kernarg, uint32_t grid_x, uint32_t block_x, uint32_t lds, uint32_t bar);
+extern void kfd_enqueue_checked(uint64_t desc, uint64_t kernarg, uint32_t grid_x, uint32_t block_x, uint32_t lds, uint32_t bar);
 extern int64_t kfd_sync(void);
 #define VRAM_PUB (0x1ULL | 0x80000000ULL | 0x20000000ULL | 0x10000000ULL)
 #define GTT_COH (0x2ULL | 0x80000000ULL | 0x20000000ULL | 0x04000000ULL | 0x02000000ULL)
@@ -21,10 +21,10 @@ int main(int argc, char **argv) {
         char p[512]; snprintf(p, sizeof p, "%s/%s.bin", argv[1], argv[i]);
         FILE *f = fopen(p, "rb"); if (!f) { perror(p); return 2; }
         size_t n = fread((void *)(uintptr_t)code, 1, 1 << 20, f); fclose(f); (void)n;
-        kfd_enqueue(code, ka, wgs * blk, blk, 0, 2); if (kfd_sync() < 0) return 3;
+        kfd_enqueue_checked(code, ka, wgs * blk, blk, 0, 2); if (kfd_sync() < 0) return 3;
         struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
         int R = 5;
-        for (int r = 0; r < R; r++) kfd_enqueue(code, ka, wgs * blk, blk, 0, 1);
+        for (int r = 0; r < R; r++) kfd_enqueue_checked(code, ka, wgs * blk, blk, 0, 1);
         if (kfd_sync() < 0) return 3;
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double us = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / R / 1e3;

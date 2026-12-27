@@ -16,7 +16,7 @@ mkdir -p "$OUT"
 for c in "$HERE"/gpu_test_*.c; do
   [ -e "$c" ] || continue
   t=$(basename "$c" .c)
-  gcc -O2 -Wall -Wextra -Werror -std=c11 -static -no-pie -I "$HERE" "$c" "$OUT/kfd_c.o" "$OUT/kfd.o" -lm -o "$OUT/$t"
+  gcc -O2 -Wall -Wextra -Werror -std=c11 -static -Wl,-z,noexecstack -no-pie -I "$HERE" "$c" "$OUT/kfd_c.o" "$OUT/kfd.o" -lm -o "$OUT/$t"
   echo "built $OUT/$t"
 done
 echo GPU TESTS BUILD OK "$OUT"

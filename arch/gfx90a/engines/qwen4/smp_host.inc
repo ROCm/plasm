@@ -158,11 +158,13 @@ smp_check:
     lea rdi,[m_smp_on]
     jmp kfd_print_str
 .bad:
+    sub rsp,8
     lea rdi,[m_smp_bad]
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit
     syscall
+    ud2
 .ret:
     ret
 
