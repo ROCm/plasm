@@ -21,6 +21,9 @@ default rel
 
 %include "kfd_consts.inc"
 
+%ifndef SYS_exit_group
+%define SYS_exit_group          231
+%endif
 %ifndef KFD_ALLOC_GTT_CACHED
 %define KFD_ALLOC_GTT_CACHED    (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT)
 %endif
@@ -85,7 +88,7 @@ extern kfd_get_device_info
 
 section .rodata
 
-m_ws_copy_timeout:  db '[ws_kfd_copy] timeout waiting for copy queue', 10
+m_ws_copy_timeout:  db '[ws_kfd_copy] TIMEOUT waiting for copy queue', 10
 m_ws_copy_timeout_len equ $ - m_ws_copy_timeout
 
 section .text
@@ -101,13 +104,16 @@ ws_copy_mono_ns:
     add rsp, 24
     ret
 
-ws_copy_log_timeout:
+; Fail-fast on Queue #2 GPU hang so committed copy tickets are never dropped silently.
+ws_copy_fatal_timeout:
     mov edi, 2
     lea rsi, [m_ws_copy_timeout]
     mov edx, m_ws_copy_timeout_len
     mov eax, SYS_write
     syscall
-    ret
+    mov edi, 124
+    mov eax, SYS_exit_group
+    syscall
 
 global ws_kfd_copy_init
 global ws_kfd_copy_submit
@@ -486,9 +492,7 @@ ws_kfd_copy_submit:
     call ws_copy_mono_ns
     cmp rax, r15
     jb .sub_wrap_wait
-    call ws_copy_log_timeout
-    xor eax, eax
-    jmp .sub_ret
+    jmp ws_copy_fatal_timeout
 .sub_wrap:
     mov dword [rbx + WsKfdCopy.job_cursor], 0
     mov dword [rbx + WsKfdCopy.open_start], 0
@@ -579,9 +583,7 @@ ws_kfd_copy_flush:
     call ws_copy_mono_ns
     cmp rax, r15
     jb .fl_bp_wait
-    call ws_copy_log_timeout
-    mov dword [rbx + WsKfdCopy.open_count], 0
-    jmp .fl_done
+    jmp ws_copy_fatal_timeout
 .fl_bp_ok:
 
     ; Populate kernarg slot: { jobs_ptr, n_jobs, wgs_shift }
@@ -744,7 +746,7 @@ ws_kfd_copy_fini:
     call ws_copy_mono_ns
     cmp rax, r12
     jb .fi_wait
-    call ws_copy_log_timeout
+    jmp ws_copy_fatal_timeout
 
 .fi_destroy:
     mov eax, [rbx + WsKfdCopy.queue_id]

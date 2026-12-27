@@ -234,10 +234,48 @@ class TestPlasmOpenAIModePrecedence(unittest.TestCase):
                 ):
                     with self.assertRaises(po.BadRequest):
                         app.prepare({"messages": [{"role": "user", "content": [bad_part]}]}, chat=True)
+
+                with self.assertRaises(po.BadRequest):
+                    app.prepare({"messages": [{"role": "user", "content": "hi"}], "min_p": 0.99999999}, chat=True)
+                with self.assertRaises(po.BadRequest):
+                    app.prepare({"messages": [{"role": "user", "content": "hi"}], "temperature": 1e39}, chat=True)
             finally:
                 app.eng.stop()
                 if app.eng.p and app.eng.p.stdout:
                     app.eng.p.stdout.close()
+
+    def test_submit_cb_pack_error_does_not_leak_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_cb = Path(td) / "fake_cb_engine.py"
+            fake_cb.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "print('C:0000000000001000', flush=True)\n"
+                "print('S:0000000000000001', flush=True)\n"
+                "print('READY', flush=True)\n"
+                "sys.stdin.buffer.read()\n"
+            )
+            fake_cb.chmod(fake_cb.stat().st_mode | stat.S_IXUSR)
+            with contextlib.redirect_stderr(io.StringIO()):
+                eng = po.Engine(str(fake_cb))
+            try:
+                self.assertTrue(eng.is_cb)
+                bad_sampling = {
+                    "temperature": 1e39,
+                    "top_p": 1.0,
+                    "top_k": 0,
+                    "min_p": 0.0,
+                    "seed": 0,
+                }
+                with self.assertRaises(OverflowError):
+                    eng.submit_cb([1, 2], 4, sampling=bad_sampling)
+                self.assertEqual(eng.queues, {})
+                self.assertTrue(eng.slot_sem.acquire(blocking=False))
+                eng.slot_sem.release()
+            finally:
+                eng.stop()
+                if eng.p and eng.p.stdout:
+                    eng.p.stdout.close()
 
 
 if __name__ == "__main__":

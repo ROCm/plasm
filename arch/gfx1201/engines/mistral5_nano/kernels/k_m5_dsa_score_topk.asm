@@ -232,7 +232,7 @@ times (256 - 64) db 0
     PF_V_CVT_PK_F32_FP8_LO 8,  R_VSRC(4)            ; v8, v9
     PF_V_CVT_PK_F32_FP8_HI 10, R_VSRC(4)            ; v10, v11
 
-    ; Prefetch NEXT key (next_p = p + 512) into v4 & s26 while scoring current key p!
+    ; Prefetch next key (next_p = p + 512) into v4 and s26 while scoring key p
     R4_S_ADD_CO_U32      30, 24, 47                 ; s30 = next_p = p + 512
     R4_S_CMP_LT_U32      30, 23
     R4_S_CBRANCH_SCC0    .m0_no_pf
@@ -430,7 +430,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        27, 25, R_IMM(2)
     R4_V_ADD_NC_U32_E32  10, 27, 13
     R4_GLOBAL_LOAD_B128  16, 10, 12, 0              ; prefetch next 1024 floats -> v[16:19]
-    R4_S_WAIT_LOADCNT    1                          ; wait only for current v[4:7]!
+    R4_S_WAIT_LOADCNT    1                          ; wait for current v[4:7]
     R4_S_BRANCH          .m1_p2_proc
 .m1_p2_last:
     R4_S_WAIT_LOADCNT    0
@@ -460,7 +460,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        27, 25, R_IMM(2)
     R4_V_ADD_NC_U32_E32  10, 27, 13
     R4_GLOBAL_LOAD_B128  4,  10, 12, 0              ; prefetch next -> v[4:7]
-    R4_S_WAIT_LOADCNT    1                          ; wait only for v[16:19]!
+    R4_S_WAIT_LOADCNT    1                          ; wait for current v[16:19]
     R4_S_BRANCH          .m1_p2_proc2
 .m1_p2_last2:
     R4_S_WAIT_LOADCNT    0
@@ -571,7 +571,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         29, R_IMM(0)               ; s29 = LDS double-buffer offset (0 <-> 32)
 
 ; Macro: 1-barrier double-buffered DPP 8-wave prefix-sum over s44 (wave_cnt) -> s44 (wave_base)
-; Updates s28 (cur_out_cnt) in SGPR across all 8 waves with 0 Thread-0 serialization & 1 barrier!
+; Updates s28 (cur_out_cnt) across all 8 waves with a single barrier
 %macro M1_WAVE_SCAN_8 1
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 23               ; lane == 0
     R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
@@ -613,7 +613,7 @@ times (256 - 64) db 0
     R4_S_XOR_B32         29, 29, R_IMM(32)          ; flip LDS double-buffer 0 <-> 32
 %endmacro
 
-; Macro: deterministic B128 emit in strict ascending p order (cmp_eq=0: hi20>cutoff20; cmp_eq=1: hi20==cutoff20)
+; Emit 1024-elem B128 chunk in ascending key order (cmp_eq=0: hi20>cutoff20; cmp_eq=1: ties)
 %macro M1_EMIT_B128_DET 2                           ; cmp_eq (0|1), lbl
     R4_S_LSHL_B32        25, 24, R_IMM(2)
     R4_V_ADD_NC_U32_E32  10, 25, 13
@@ -669,7 +669,7 @@ times (256 - 64) db 0
 %endrep
 %endmacro
 
-; Macro: deterministic 256-elem tail emit in strict ascending p order
+; 256-elem tail variant of M1_EMIT_B128_DET
 %macro M1_EMIT_TAIL_DET 2                           ; cmp_eq (0|1), lbl
     R4_V_ADD_NC_U32_E32  1, 24, 0
     R4_S_MOV_B32         40, R_IMM(0)               ; default match mask = 0
@@ -705,7 +705,7 @@ times (256 - 64) db 0
 .%[%2]_st_done:
 %endmacro
 
-    ; 5. Pass 3A: Emit hi20 > cutoff20 in strict ascending p order (early exit when s28 >= gt20)
+    ; 5. Pass 3A: emit hi20 > cutoff20 until s28 >= gt20
     R4_S_CMP_EQ_U32      39, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m1_p3a_done
     R4_S_MOV_B32         24, R_IMM(0)
@@ -729,7 +729,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .m1_p3a_tail
 
 .m1_p3a_done:
-    ; 6. Pass 3B: Emit ties hi20 == cutoff20 in strict ascending p order until s28 >= topk
+    ; 6. Pass 3B: emit hi20 == cutoff20 ties until s28 >= topk
     R4_S_MOV_B32         24, R_IMM(0)
     R4_S_CMP_LT_U32      24, 36
     R4_S_CBRANCH_SCC0    .m1_p3b_tail

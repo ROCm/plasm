@@ -180,7 +180,7 @@ def emit_d11_to_d12_inplace(out, d_lo, vS, vT, v_xor16, s_hi16, s_exec_save):
         out.append(f"  v_cndmask_b32_e64 v{vS + r}, v{d_lo + 4 + r}, v{d_lo + r}, s{s_hi16}")
     for r in range(4):
         out.append(f"  ds_bpermute_b32 v{vS + r}, v{v_xor16}, v{vS + r}")
-    # Hide 3 cycles of ds_bpermute latency by saving d[1..3] before waiting
+    # Save d[1..3] into vT[0..2] before waiting on ds_bpermute
     out.append(f"  v_mov_b32_e32 v{vT + 0}, v{d_lo + 2}")
     out.append(f"  v_mov_b32_e32 v{vT + 1}, v{d_lo + 3}")
     out.append(f"  v_mov_b32_e32 v{vT + 2}, v{d_lo + 1}")
@@ -466,7 +466,7 @@ def analyze_wmma_defer(lines):
             exec_full_at_line[idx] = ef
             ef, fs = step_exec_state(lines[idx].strip(), ef, fs)
 
-    # Per-group monotonic CFG dataflow (BOT < ZERO < D11 < D12)
+    # Per-group monotonic CFG dataflow over accumulator lattice states
     force_flush_term = set()
 
     def run_group(g):
@@ -601,7 +601,7 @@ def lower_gfx11_src(src11: str, rep: dict):
             else:
                 raise RuntimeError(f"Unsupported HAND-REWRITE instruction: {body}")
 
-    # Run CFG deferred D11->D12 analysis before VGPR allocation (saves 5 VGPRs if all WMMAs defer)
+    # Run CFG deferred D11->D12 analysis before VGPR allocation to size vT (3 vs 8 VGPRs)
     if has_wmma:
         _, bbs, flush_before_line, flush_at_bb_end, defer_wmma, need_vT8 = analyze_wmma_defer(lines)
     else:
@@ -770,7 +770,7 @@ def lower_gfx11_src(src11: str, rep: dict):
                 can_defer = defer_wmma[idx]
 
                 if can_defer:
-                    # Native gfx1151 D11 accumulation (1 instruction, 0 bpermute, 0 waitcnt!)
+                    # Native gfx1151 D11 accumulation (deferred conversion)
                     c_op = "0" if c_rng is None else f"v[{d_lo}:{d_hi}]"
                     out.append(
                         f"  {mnem} v[{d_lo}:{d_hi}], v[{vA}:{vA + 2 * na - 1}], v[{vB}:{vB + 2 * nb - 1}], {c_op}{mod_str}"

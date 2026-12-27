@@ -52,8 +52,9 @@ KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS)) $(BUILD)/k_m5_exl3_k12_cr
 
 TARGET := $(BUILD)/mistral5_nano_kfd
 TARGET_SERVE := $(BUILD)/mistral5_nano_kfd_serve
+HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o
 
-.PHONY: all serve kernels verify clean
+.PHONY: all serve kernels verify verify-host clean
 
 all: $(TARGET) $(TARGET_SERVE)
 
@@ -103,9 +104,13 @@ $(TARGET): $(BUILD)/main.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD
 $(TARGET_SERVE): $(BUILD)/main_serve.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-verify: $(KERNEL_BINS) $(TARGET) $(TARGET_SERVE)
+verify-host: $(HOST_OBJS)
+	python3 $(ROOT)/toolchain/verify/x86_call_clobber.py $(HOST_OBJS)
+
+verify: $(KERNEL_BINS) $(TARGET) $(TARGET_SERVE) verify-host
 	@for b in $(KERNEL_BINS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $$b | tail -n 1 || exit 1; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $$b) || exit 1; \
+		echo "$$out" | tail -n 1; \
 	done
 	! readelf -lW $(TARGET) | grep -q INTERP
 	! readelf -lW $(TARGET_SERVE) | grep -q INTERP

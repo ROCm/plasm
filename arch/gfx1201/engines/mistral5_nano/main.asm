@@ -180,6 +180,7 @@ opt_no_stream:  db '--no-stream',0
 opt_ws_vram_gb: db '--stream-vram-gb',0
 opt_ws_promote: db '--stream-promote',0
 env_model_pfx:  db 'PLASM_MODEL_DIR=',0
+env_maxseq_pfx: db 'PLASM_MAX_SEQ=',0
 m_ctx:          db 'C:',0
 m_ready:        db 'READY',10,0
 c_hex_digits:   db '0123456789abcdef'
@@ -5802,7 +5803,7 @@ enq_pf_dsa_mixer_rank:
     call enq_pf_bf16_gemm
 
     ; Tiled Mode 3 (BF16 WMMA Indexer Score) + Mode 1 (B128 Radix Top-2048) in 64-tok strips:
-    ; caps PF_IDX_SCORES at 64 * seq_len * 4B (<= 260 MiB at 1M) and gives 32x K-reuse + WMMA!
+    ; caps PF_IDX_SCORES at 64 * seq_len * 4B (<= 260 MiB at 1M)
     push r13
     xor r13d, r13d              ; t0 = 0
 .pf_dsa_m1_lp:
@@ -7035,12 +7036,16 @@ m5_ws_init:
     mov edx, r15d
     mov ecx, WS_FLAG_FORCE_VRAM
     call ws_prefetch_batch
+    test eax, eax
+    js .wsi_warm_err
     lea rdi, [g_ws]
     lea rsi, [g_ws_batch_ids]
     mov edx, r15d
     mov ecx, WS_FLAG_FORCE_VRAM
     xor r8d, r8d
     call ws_wait_batch
+    test eax, eax
+    js .wsi_warm_err
     lea rdi, [g_ws]
     lea rsi, [g_ws_batch_ids]
     mov edx, r15d
@@ -7061,16 +7066,24 @@ m5_ws_init:
     mov edx, r15d
     mov ecx, WS_FLAG_FORCE_VRAM
     call ws_prefetch_batch
+    test eax, eax
+    js .wsi_warm_err
     lea rdi, [g_ws]
     lea rsi, [g_ws_batch_ids]
     mov edx, r15d
     mov ecx, WS_FLAG_FORCE_VRAM
     xor r8d, r8d
     call ws_wait_batch
+    test eax, eax
+    js .wsi_warm_err
     lea rdi, [g_ws]
     lea rsi, [g_ws_batch_ids]
     mov edx, r15d
     call ws_unpin_batch
+    jmp .wsi_warm_done
+.wsi_warm_err:
+    mov edi, 0xE0000043
+    jmp fatal
 .wsi_warm_done:
     ; Reset stats & hits after initial pre-warm so telemetry reflects inference only
     lea rdi, [g_ws + WsEngine.stats]
@@ -7522,7 +7535,7 @@ _start:
     ; Parse argc/argv from initial stack: [rsp]=argc, [rsp+8]=argv[0], ...
     mov r12, [rsp]              ; argc
     lea r13, [rsp + 8]          ; argv
-    ; Scan envp ([rsp + (argc+2)*8]) for PLASM_MODEL_DIR= as default model path override
+    ; Scan envp ([rsp + (argc+2)*8]) for PLASM_MODEL_DIR= and PLASM_MAX_SEQ= overrides
     lea r15, [r13 + r12 * 8 + 8]
 .env_lp:
     mov rbx, [r15]
@@ -7533,15 +7546,51 @@ _start:
 .env_cmp:
     mov al, [rsi]
     test al, al
-    jz .env_hit
+    jz .env_hit_model
+    cmp al, [rdi]
+    jne .env_chk_maxseq
+    inc rsi
+    inc rdi
+    jmp .env_cmp
+.env_hit_model:
+    cmp byte [rdi], 0
+    je .env_next
+    mov [g_model_dir], rdi
+    jmp .env_next
+.env_chk_maxseq:
+    lea rsi, [env_maxseq_pfx]
+    mov rdi, rbx
+.env_ms_cmp:
+    mov al, [rsi]
+    test al, al
+    jz .env_hit_maxseq
     cmp al, [rdi]
     jne .env_next
     inc rsi
     inc rdi
-    jmp .env_cmp
-.env_hit:
-    mov [g_model_dir], rdi
-    jmp .env_done
+    jmp .env_ms_cmp
+.env_hit_maxseq:
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .env_next
+    call parse_i64
+    cmp rax, 4096
+    jge .env_ms_lo_ok
+    mov rax, 4096
+.env_ms_lo_ok:
+    cmp rax, M5_MAX_SEQ_LIMIT
+    jle .env_ms_hi_ok
+    mov rax, M5_MAX_SEQ_LIMIT
+.env_ms_hi_ok:
+    add eax, 255
+    and eax, ~255
+    cmp eax, M5_MAX_SEQ_LIMIT
+    jbe .env_ms_store
+    mov eax, M5_MAX_SEQ_LIMIT
+.env_ms_store:
+    mov [g_max_seq], eax
+    mov dword [g_max_seq_explicit], 1
 .env_next:
     add r15, 8
     jmp .env_lp

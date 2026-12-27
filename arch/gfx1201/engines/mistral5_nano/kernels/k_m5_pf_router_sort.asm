@@ -3,46 +3,28 @@
 
 ; ============================================================================
 ; mistral5_nano/kernels/k_m5_pf_router_sort.asm - RDNA4 (gfx1201) Prefill
-;   MoE Router (Top-10 of 512, router_bias_space="score", exact smaller-e
-;   tie-breaking, routed_scale=3.16) + EP1/EP2 Local CSR Bucketing +
-;   BM=32 Active Expert Tile Builder + Optional Zeroing of moe_out[M, 768]
+;   MoE Router (Top-10 of 512, score-space bias, smaller-e tie-break, scale=3.16)
+;   + EP1/EP2 CSR Bucketing + BM=32 Tile Builder + Optional moe_out zeroing
 ;
-; Single self-contained kernel launch (1 WG of 256 threads = 8 Wave32s) for
-; ANY chunk size M (1..4096):
-;   - Phase 0: Zero LDS exp_counts[512] + optional global moe_out_zero[M, 768]
-;   - Phase 1: Load router_biases[512] ONCE into VGPRs; stride 8 tokens/iter
-;              over M tokens -> exact top-10 + weights -> topk_ids/topk_w +
-;              LDS atomic histogram exp_counts[le] for local experts (e%tp==rank)
-;   - Phase 2: Exclusive prefix sum of exp_counts[0..n_loc-1] -> exp_offsets &
-;              BM=32 tile descriptors (tile_exp, tile_off, tile_cnt, meta[0..1])
-;   - Phase 3: Parallel scatter of (tok, w) into CSR arrays sorted_tok, sorted_w
+; Modes (tp_rank bits[25:24]):
+;   0: 1-WG all-in-one (grid=256, lds=6656); 1: multi-WG Top-10 (grid=((M+7)/8)*256)
+;   2: 1-WG histogram + scan + BM=32 tiles + deterministic CSR scatter
+;   3: deterministic slot 0..9 reduce moe_partial[M,10,768]->moe_out (grid=M*256, lds=0)
 ;
 ; Kernarg (112B):
-;   +0x00: u64 topk_ids       (u32[M, 10], global expert IDs 0..511)
-;   +0x08: u64 topk_w         (f32[M, 10])
-;   +0x10: u64 logits         (f32[M, 512])
-;   +0x18: u64 router_biases  (f32[512] or 0)
-;   +0x20: u64 sorted_tok     (u32[M * 10])
-;   +0x28: u64 sorted_w       (f32[M * 10])
-;   +0x30: u64 tile_exp       (u32[max_tiles])
-;   +0x38: u64 tile_off       (u32[max_tiles])
-;   +0x40: u64 tile_cnt       (u32[max_tiles])
-;   +0x48: u64 meta           (u32[4]: [0]=n_tiles, [1]=total_local_pairs)
-;   +0x50: u64 moe_out        (mode 0/1: f32[M, 768] to zero or 0; mode 3: f32[M, 768] output)
-;   +0x58: u32 M              (tokens >= 1)
-;   +0x5C: u32 tp_rank        (bits[1:0]=tp in {1,2}, bits[17:16]=rank, bits[25:24]=mode:
-;                              0=all-in-one 1 WG; 1=parallel multi-WG Top-10 (grid=((M+7)/8)*256);
-;                              2=1-WG histogram+scan+tiles+deterministic scatter;
-;                              3=deterministic slot 0..9 reduce moe_partial[M,10,768]->moe_out[M,768],
-;                                grid=M*256, lds=0)
-;   +0x60: u64 sorted_slot_or_partial (mode 0/2: u32[M*10] sorted_slot or 0; mode 3: f32[M,10,768] partial)
+;   +0x00: u64 topk_ids      (u32[M, 10])    +0x08: u64 topk_w   (f32[M, 10])
+;   +0x10: u64 logits        (f32[M, 512])   +0x18: u64 biases   (f32[512] or 0)
+;   +0x20: u64 sorted_tok    (u32[M * 10])   +0x28: u64 sorted_w (f32[M * 10])
+;   +0x30: u64 tile_exp      (u32[max_t])    +0x38: u64 tile_off (u32[max_t])
+;   +0x40: u64 tile_cnt      (u32[max_t])    +0x48: u64 meta     (u32[4]: n_tiles, n_pairs)
+;   +0x50: u64 moe_out       (mode 0/1: zero target or 0; mode 3: f32[M, 768] output)
+;   +0x58: u32 M             (tokens >= 1)
+;   +0x5C: u32 tp_rank       (bits[1:0]=tp, bits[17:16]=rank, bits[25:24]=mode)
+;   +0x60: u64 sorted_slot_or_partial (mode 0/2: sorted_slot; mode 3: f32[M,10,768])
 ;   +0x68: u64 reserved
 ;
-; Launch: block_x = 256, grid_x = 256 (or ((M+7)/8)*256 mode 1, M*256 mode 3), lds_bytes = 6656 (0 mode 3)
-;   LDS+0x0000..0x07FF: exp_counts[512]   (2048B)
-;   LDS+0x0800..0x0FFF: exp_cursors[512]  (2048B)
-;   LDS+0x1000..0x17FF: tile_offsets[512] (2048B)
-;   LDS+0x1800..0x19FF: wave raw top10 s  (512B, 64B/wave)
+; LDS (6656B): +0x0000 exp_counts[512], +0x0800 exp_cursors[512],
+;              +0x1000 tile_offsets[512], +0x1800 wave top10 scratch (512B)
 ; VGPRs: 64 (v0..v63)
 ; ============================================================================
 bits 64

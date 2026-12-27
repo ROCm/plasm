@@ -486,7 +486,7 @@ times (256 - 64) db 0
     R4_DS_STORE_B32      2, 3, 0x1000
     R4_DS_STORE_B32      2, 3, 0x1400
 
-    ; If bit3 (skip_pass1_score) set: Mode 3 already populated scores[]; build coarse hist via B128!
+    ; If bit3 (skip_pass1_score) is set, Mode 3 already populated scores[]
     R4_S_AND_B32         19, 41, R_IMM(8)
     R4_S_CMP_EQ_U32      19, R_IMM(0)
     R4_S_CBRANCH_SCC0    .m1_p1_from_scores
@@ -848,7 +848,7 @@ times (256 - 64) db 0
     R4_V_READFIRSTLANE_B32 37, 11
 %endmacro
 
-; Deterministic B128 emit (1024 floats/iter, strict ascending p order)
+; Prefill B128 emitter matching M1_EMIT_B128_DET in k_m5_dsa_score_topk.asm
 %macro PF_M1_EMIT_B128_DET 2                        ; cmp_eq (0|1), lbl
     R4_S_LSHL_B32        25, 24, R_IMM(2)
     R4_V_ADD_NC_U32_E32  10, 25, 14
@@ -939,7 +939,7 @@ times (256 - 64) db 0
 .%[%2]_st_done:
 %endmacro
 
-    ; Pass 3A: Emit hi20 > cutoff20 in strict ascending p order (early exit when out_cnt >= gt20)
+    ; Pass 3A: emit above-cutoff keys (see k_m5_dsa_score_topk.asm)
     R4_S_CMP_EQ_U32      39, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m1_p3a_done
     R4_S_MOV_B32         24, R_IMM(0)
@@ -972,7 +972,7 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; Pass 3B: Emit ties hi20 == cutoff20 in strict ascending p order until out_cnt >= topk
+    ; Pass 3B: emit cutoff ties until out_cnt >= topk
     R4_S_MOV_B32         24, R_IMM(0)
     R4_S_CMP_LT_U32      24, 49
     R4_S_CBRANCH_SCC0    .m1_p3b_tail

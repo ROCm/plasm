@@ -45,7 +45,7 @@ CONTRACTS = {"kfd_enqueue": (EXTERN_KILLS | {"rdx"}, frozenset(("rax",)))}
 
 PREFIXES = ("rep", "repz", "repe", "repnz", "repne", "lock", "data16", "cs", "ds", "es", "fs", "gs", "ss")
 NO_OPERAND_EFFECT = {"ret", "nop", "pause", "lfence", "sfence", "mfence", "cld", "std", "endbr64", "ud2"}
-WRITES_DST = {"mov", "movzx", "movsx", "movsxd", "movabs", "lea", "pop"}
+WRITES_DST = {"mov", "movzx", "movsx", "movsxd", "movabs", "lea", "pop", "bsf", "bsr"}
 READS_AND_WRITES_DST = {"add", "sub", "and", "or", "xor", "adc", "sbb", "shl", "shr", "sar", "rol", "ror", "inc", "dec"}
 READS_AND_WRITES_DST |= {"neg", "not", "xchg", "bts", "btr", "shld", "shrd"}
 READS_ALL = {"cmp", "test", "push", "bt"}

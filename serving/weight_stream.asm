@@ -1840,6 +1840,11 @@ ws_try_promote_vram:
     mov eax, [rbx + WsEngine.pool_vram + WsPool.free_next]
     cmp eax, [rbx + WsEngine.pool_vram + WsPool.num_slots]
     jb .pr_alloc_vram
+    ; Reusable WS_SLOT_EMPTY holes below free_next satisfy allocation without eviction
+    mov ecx, [rbx + WsEngine.pool_vram + WsPool.ready_cnt]
+    add ecx, [rbx + WsEngine.pool_vram + WsPool.loading_cnt]
+    cmp ecx, eax
+    jb .pr_alloc_vram
     ; Peek Pool A LRU tail for first unpinned victim
     mov ecx, [rbx + WsEngine.pool_vram + WsPool.lru_tail]
     mov r8, [rbx + WsEngine.pool_vram + WsPool.slots]

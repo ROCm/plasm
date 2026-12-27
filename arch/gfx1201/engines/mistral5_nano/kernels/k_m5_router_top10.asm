@@ -104,7 +104,7 @@ times (256 - 64) db 0
 ;   %2 = m_asc (32-bit lane mask where ascending bank wants min)
 ;   %3 = flip_mask (4-bit mask: bit b = 1 means bank b is descending, i.e. uses ~m_asc)
 ;   %4 = NB (1, 2, or 4 active banks)
-; Uses 1-cycle DPP (0 LDS, 0 waitcnt) for j=1,2,4,8 and ds_bpermute only for j=16!
+; Uses DPP for j=1,2,4,8 and ds_bpermute for j=16
 %macro BITONIC_INTRA_NB 4
 %if (%1) == 16
     R4_V_XOR_B32_E32     14, R_IMM(16), 0           ; partner = lane ^ 16
@@ -419,9 +419,8 @@ times (256 - 64) db 0
 
 ; ============================================================================
 ; Phase 3: Adaptive Deterministic Bitonic Sort (1-Bank / 2-Bank / 4-Bank)
-;   Dispatches on u_cnt (s13): <=32 sorts 1 bank (B=1, 1 bpermute wait!),
-;   <=64 sorts 2 banks (B=4, 2 waits!), >64 sorts all 4 banks (3 waits!).
-;   Unused banks stay 0xFFFFFFFF sentinels at [u_cnt..127] — bit-identical!
+;   Dispatches on u_cnt (s13): <=32 sorts 1 bank, <=64 sorts 2 banks, >64 sorts 4 banks.
+;   Unused banks stay 0xFFFFFFFF sentinels at [u_cnt..127].
 ; ============================================================================
     R4_S_CMP_GE_U32      R_IMM(32), 13
     R4_S_CBRANCH_SCC1    .sort_1b

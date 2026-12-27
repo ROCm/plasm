@@ -25,7 +25,7 @@ Usage:
                   --model-dir ~/plasm-work/models [--host 127.0.0.1] [--port 18565]
 
   # Mistral-5-Nano (auto-detected from params.json + tekken.json in --model-dir / PLASM_MODEL_DIR):
-  plasm_openai.py --engine B/mistral5_nano/build/mistral5_nano_kfd --model-dir /path/to/model \\
+  plasm_openai.py --engine B/mistral5_nano/build/mistral5_nano_kfd_serve --model-dir /path/to/model \\
                   [--host 127.0.0.1] [--port 18566] [--model-id mistral5-nano-plasm]
 
 Endpoints (OpenAI-compatible, no custom routes):
@@ -366,31 +366,36 @@ class Engine:
             rid = self.next_id
             self.next_id = (self.next_id + 1) & 0xFFFFFFFF or 1
             self.queues[rid] = q
-        if sampling and sampling["temperature"] > 0.0:
-            hdr = struct.pack(
-                "<IIIIffIfQ",
-                3,
-                rid,
-                len(ids),
-                max_new,
-                sampling["temperature"],
-                sampling["top_p"],
-                sampling["top_k"],
-                sampling["min_p"],
-                sampling["seed"],
-            )
-        else:
-            hdr = struct.pack("<IIII", 1, rid, len(ids), max_new)
-        frame = hdr + array.array("I", ids).tobytes()
         try:
+            if sampling and sampling["temperature"] > 0.0:
+                hdr = struct.pack(
+                    "<IIIIffIfQ",
+                    3,
+                    rid,
+                    len(ids),
+                    max_new,
+                    sampling["temperature"],
+                    sampling["top_p"],
+                    sampling["top_k"],
+                    sampling["min_p"],
+                    sampling["seed"],
+                )
+            else:
+                hdr = struct.pack("<IIII", 1, rid, len(ids), max_new)
+            frame = hdr + array.array("I", ids).tobytes()
             with self.stdin_lock:
                 self.p.stdin.write(frame)
                 self.p.stdin.flush()
-        except OSError:
+        except OSError as exc:
             with self.map_lock:
                 self.queues.pop(rid, None)
             self.slot_sem.release()
-            raise RuntimeError("engine stdin write failed")
+            raise RuntimeError("engine stdin write failed") from exc
+        except Exception:
+            with self.map_lock:
+                self.queues.pop(rid, None)
+            self.slot_sem.release()
+            raise
         return rid, q
 
     def cancel_cb(self, rid):
@@ -714,29 +719,29 @@ class App:
         temp_raw = body.get("temperature", 0.0)
         if temp_raw is None:
             temp_raw = 0.0
-        if (
-            isinstance(temp_raw, bool)
-            or not isinstance(temp_raw, (int, float))
-            or math.isnan(temp_raw)
-            or math.isinf(temp_raw)
-            or temp_raw < 0.0
-        ):
-            raise BadRequest("temperature must be a finite number >= 0")
-        temp = float(temp_raw)
+        if isinstance(temp_raw, bool) or not isinstance(temp_raw, (int, float)):
+            raise BadRequest("temperature must be a finite float32 >= 0")
+        try:
+            temp = struct.unpack("<f", struct.pack("<f", float(temp_raw)))[0]
+        except OverflowError as exc:
+            raise BadRequest("temperature must be a finite float32 >= 0") from exc
+        if math.isnan(temp) or math.isinf(temp) or temp < 0.0:
+            raise BadRequest("temperature must be a finite float32 >= 0")
 
         top_p_raw = body.get("top_p", 1.0)
         if top_p_raw is None:
             top_p_raw = 1.0
-        if (
-            isinstance(top_p_raw, bool)
-            or not isinstance(top_p_raw, (int, float))
-            or math.isnan(top_p_raw)
-            or math.isinf(top_p_raw)
-            or top_p_raw <= 0.0
-            or top_p_raw > 1.0
-        ):
-            raise BadRequest("top_p must be a finite number in (0, 1]")
-        top_p = float(top_p_raw)
+        if isinstance(top_p_raw, bool) or not isinstance(top_p_raw, (int, float)):
+            raise BadRequest("top_p must be a finite float32 in (0, 1]")
+        try:
+            top_p = float(top_p_raw)
+        except OverflowError as exc:
+            raise BadRequest("top_p must be a finite float32 in (0, 1]") from exc
+        if math.isnan(top_p) or math.isinf(top_p) or top_p <= 0.0 or top_p > 1.0:
+            raise BadRequest("top_p must be a finite float32 in (0, 1]")
+        top_p = struct.unpack("<f", struct.pack("<f", top_p))[0]
+        if top_p <= 0.0 or top_p > 1.0:
+            raise BadRequest("top_p must be a finite float32 in (0, 1]")
 
         top_k_raw = body.get("top_k", 0)
         if top_k_raw is None:
@@ -748,16 +753,17 @@ class App:
         min_p_raw = body.get("min_p", 0.0)
         if min_p_raw is None:
             min_p_raw = 0.0
-        if (
-            isinstance(min_p_raw, bool)
-            or not isinstance(min_p_raw, (int, float))
-            or math.isnan(min_p_raw)
-            or math.isinf(min_p_raw)
-            or min_p_raw < 0.0
-            or min_p_raw >= 1.0
-        ):
-            raise BadRequest("min_p must be a finite number in [0, 1)")
-        min_p = float(min_p_raw)
+        if isinstance(min_p_raw, bool) or not isinstance(min_p_raw, (int, float)):
+            raise BadRequest("min_p must be a finite float32 in [0, 1)")
+        try:
+            min_p = float(min_p_raw)
+        except OverflowError as exc:
+            raise BadRequest("min_p must be a finite float32 in [0, 1)") from exc
+        if math.isnan(min_p) or math.isinf(min_p) or min_p < 0.0 or min_p >= 1.0:
+            raise BadRequest("min_p must be a finite float32 in [0, 1)")
+        min_p = struct.unpack("<f", struct.pack("<f", min_p))[0]
+        if min_p < 0.0 or min_p >= 1.0:
+            raise BadRequest("min_p must be a finite float32 in [0, 1)")
 
         seed_raw = body.get("seed")
         if seed_raw is None:

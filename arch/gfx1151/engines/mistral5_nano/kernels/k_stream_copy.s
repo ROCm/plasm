@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // ============================================================================
-// arch/gfx1151/engines/qwen4/k_stream_copy.s
+// arch/gfx1151/engines/mistral5_nano/kernels/k_stream_copy.s
 // RDNA3.5 (gfx1151) Multi-Job Pipelined B128 Copy Kernel.
 //
 // Kernarg (16 B):
