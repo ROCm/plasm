@@ -181,6 +181,7 @@ ifeq ($(SPX_TP4),1)
 CB_BINS += \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_tr.bin \
+	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_tr16.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_core.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_zero.bin \
 	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst.bin \
