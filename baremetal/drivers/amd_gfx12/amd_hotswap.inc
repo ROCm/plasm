@@ -103,7 +103,7 @@ ht_control:         resb HsControl_size
 %endif
 hsbm_last_bundle:   resq 1                          ; bundle the queue was last programmed with (0 = none)
 hsbm_tsc_per_ms:    resq 1
-hsbm_queued:        resd 1                          ; packets queued since the last fence
+hsbm_queued:        resd 1                          ; 1 if queued work needs a fence
 hsbm_last_block:    resd 1
 hsbm_last_lds:      resd 1
 hsbm_ready:         resd 1
@@ -360,7 +360,7 @@ amd_hs_enqueue:
     call amd_m2_ring_append
     test eax,eax
     jnz .full
-    inc dword [hsbm_queued]
+    mov dword [hsbm_queued],1
     xor eax,eax
     jmp .out
 .full:
@@ -416,7 +416,7 @@ amd_hs_sh_init:
     movsxd rbp,eax
     test eax,eax
     jnz .out
-    inc dword [hsbm_queued]
+    mov dword [hsbm_queued],1
 .out:
     call amd_hs_invalidate
     mov rax,rbp

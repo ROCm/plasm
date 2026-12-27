@@ -1266,7 +1266,8 @@ class HotSwap(unittest.TestCase):
             # Expose individual fence and reclaim routines in the hosted fixture.
             (folder / "hotswap_host.asm").write_text(
                 "global q4_plan_rows, q4_plan_count, q4_step_open, q4_step_left\n"
-                'global amd_m2_ring_reclaim, amd_hs_sync, hsbm_queued, amd_m2_wait_fence\n%include "tests/hotswap_host.asm"\n'
+                "global amd_m2_ring_reclaim, amd_m2_wait_fence, amd_hs_sync, amd_hs_sh_init, hsbm_queued\n"
+                '%include "tests/hotswap_host.asm"\n'
             )
             with patch.object(bm, "HERE", folder):
                 return bm.BareMetalSim(bm.build(args, source), OBJDUMP, quiet=True)
@@ -1345,6 +1346,33 @@ class HotSwap(unittest.TestCase):
                     ct.c_void_p.in_dll(lib, "bm_hook").value = None
                     sim.hook = None
         compare(PLASM, cases)
+
+    def test_m2_hotswap_queued_wrap(self):
+        for path in ("enqueue", "sh_init"):
+            with self.subTest(path=path):
+                sim = self.firmware(expose_reclaim=True, suffix=path)
+                lib = sim.lib
+                self.assertEqual(lib.bm_test_main(), 0, sim.errors)
+                queued = ct.c_uint32.in_dll(lib, "hsbm_queued")
+                w = ct.c_uint64.in_dll(lib, "amd_m2_wptr")
+                seq = ct.c_uint64.in_dll(lib, "amd_m2_fence_seq")
+                start, fence = w.value, seq.value
+                count = len(sim.model.dispatches)
+                queued.value = 2**32 - 1
+                if path == "enqueue":
+                    self.assertEqual(lib.bm_hs_flood(1), 1)
+                else:
+                    lib.amd_hs_sh_init.restype = ct.c_int64
+                    self.assertEqual(lib.amd_hs_sh_init(), 0)
+                self.assertGreater(w.value, start)
+                self.assertEqual((seq.value, sim.published, sim.executed), (fence, start, start))
+                pending = queued.value
+                self.assertEqual(lib.bm_hs_sync(), 0)
+                self.assertEqual((seq.value, sim.published, sim.executed), (fence + 1, w.value, w.value))
+                self.assertEqual(struct.unpack_from("<Q", sim.vram, bm.FENCE_OFF)[0], fence + 1)
+                self.assertEqual((pending, queued.value), (1, 0))
+                self.assertEqual(len(sim.model.dispatches), count + (path == "enqueue"))
+                self.assertEqual(sim.errors, [])
 
     def test_m2_wrong_signal(self):
         sim = self.firmware(expose_reclaim=True)
