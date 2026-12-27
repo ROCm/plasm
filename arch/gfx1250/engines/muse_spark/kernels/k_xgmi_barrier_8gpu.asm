@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_xgmi_barrier_8gpu.asm - Device-Side 8-GPU XGMI Barrier
 ;
@@ -7,9 +10,9 @@
 ; lanes 0..n_gpus-1 spin reading `flags_va[tid]` with `th:TH_LOAD_BYPASS
 ; scope:SCOPE_SYS` until every active GPU's entry is `>= step_id`.
 ;
-; Caller MUST enqueue this kernel via `kfd_mgpu_enqueue_sys` (which emits
+; Caller must enqueue this kernel via `kfd_mgpu_enqueue_sys` (which emits
 ; CS_PARTIAL_FLUSH + ACQUIRE_MEM(SYS: GL2_WB|GL2_INV)) so all prior HBM4 writes
-; are flushed globally before signaling, and MUST enqueue subsequent peer-reading
+; are flushed globally before signaling, and must enqueue subsequent peer-reading
 ; kernels via `kfd_mgpu_enqueue_sys` to invalidate L2 before peer HBM4 loads.
 ;
 ; Kernarg (24B):
