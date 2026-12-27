@@ -24,7 +24,8 @@ the CPU, and the part is 12 CUs wide instead of 96.
 - Linux with the amdgpu KFD on an RDNA3 APU (tested: Linux 7.3.4, KFD exposes `cwsr_size`).
   GTT must hold the weights (~21.7 GiB) plus the context store (~48.6 KB per context position)
   on top of what the system uses; `MAX_SEQ` is the sizing knob.
-- NASM 2.16, GNU binutils, gcc, python3 + numpy.
+- NASM >= 3.01 (CI and `tools/docker` use 3.02; apt's 2.16 lacks the `-w-reloc-*` warning names and 3.00
+  rejects forward `.bss` references in the shared engine), GNU binutils, gcc, python3 + numpy.
 - ROCm LLVM >= 20 (`llvm-mc`, `llvm-objdump`, `ld.lld`; tested with AMD LLVM 22.0.0git) in
   `$(LLVM)` (default `/opt/rocm/llvm/bin`).
 - Model: `<models>/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf`

@@ -24,8 +24,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxml2 libvulkan1 mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/*
 
-# Plasm's kernels use nasm >= 3.0 warning names (-w-reloc-rel, -w-reloc-abs).
-ARG NASM_VER=3.00
+# Plasm's kernels use nasm >= 3.0 warning names (-w-reloc-rel, -w-reloc-abs). 3.00 is too strict: it rejects
+# forward .bss references in the shared qwen4 engine ("absolute address can not be RIP-relative"), matching
+# the CI action's note ("3.00 rejects the RIP-relative operands"); CI builds 3.02 from source.
+ARG NASM_VER=3.02
 RUN curl -fL "https://www.nasm.us/pub/nasm/releasebuilds/${NASM_VER}/nasm-${NASM_VER}.tar.gz" \
       | tar xz -C /tmp \
     && cd "/tmp/nasm-${NASM_VER}" \
