@@ -655,6 +655,7 @@ class App:
                     self.vocab,
                     body.get("messages"),
                     tools=body.get("tools"),
+                    max_tokens=self.eng.max_total,
                     bad_req_cls=BadRequest,
                 )
             elif self.arch == "muse-glimmer":

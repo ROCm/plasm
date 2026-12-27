@@ -231,6 +231,8 @@ class TestPlasmOpenAIModePrecedence(unittest.TestCase):
                     {"type": "image_grid", "merged_rows": 2},
                     {"type": "image_grid", "merged_rows": 0, "merged_cols": 2},
                     {"type": "image_grid", "merged_rows": True, "merged_cols": 2},
+                    {"type": "image_grid", "merged_rows": 1.5, "merged_cols": 2},
+                    {"type": "image_grid", "merged_rows": 1, "merged_cols": 10**30},
                 ):
                     with self.assertRaises(po.BadRequest):
                         app.prepare({"messages": [{"role": "user", "content": [bad_part]}]}, chat=True)

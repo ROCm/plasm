@@ -145,6 +145,11 @@ def split_tekken(text: str) -> list[bytes]:
         if end is None or end <= i:
             break
         out.append(text[i:end].encode("utf-8"))
+        if _is_digit(text[i]):
+            # The first group was right-aligned against the end of this digit run.
+            while end < n and _is_digit(text[end]):
+                out.append(text[end : end + 3].encode("utf-8"))
+                end += 3
         i = end
     return out
 
@@ -411,7 +416,7 @@ def _extract_tool_call(tc: dict) -> tuple[str, str]:
     return name, args
 
 
-def _append_content_ids(tok: TekkenTokenizer, out: list[int], content, bad_req_cls=ValueError) -> None:
+def _append_content_ids(tok: TekkenTokenizer, out: list[int], content, bad_req_cls=ValueError, max_tokens=None) -> None:
     if content is None:
         return
     if isinstance(content, str):
@@ -432,12 +437,13 @@ def _append_content_ids(tok: TekkenTokenizer, out: list[int], content, bad_req_c
                 elif ptype == "image_grid":
                     raw_rows = part.get("merged_rows")
                     raw_cols = part.get("merged_cols")
-                    if raw_rows is None or raw_cols is None or isinstance(raw_rows, bool) or isinstance(raw_cols, bool):
+                    if type(raw_rows) is not int or type(raw_cols) is not int:
                         raise bad_req_cls("image_grid requires integer merged_rows and merged_cols")
-                    try:
-                        append_pixtral_image_tokens(out, int(raw_rows), int(raw_cols))
-                    except (TypeError, ValueError) as exc:
-                        raise bad_req_cls(f"invalid image_grid dimensions: {exc}") from exc
+                    if raw_rows <= 0 or raw_cols <= 0:
+                        raise bad_req_cls("image_grid dimensions must be positive")
+                    if max_tokens is not None and len(out) + raw_rows * (raw_cols + 1) > max_tokens:
+                        raise bad_req_cls(f"image_grid exceeds the {max_tokens}-token context limit")
+                    append_pixtral_image_tokens(out, raw_rows, raw_cols)
                 else:
                     raise bad_req_cls(f"unsupported content part type {ptype!r}")
         return
@@ -449,6 +455,7 @@ def render_mistral5_chat_ids(
     messages: list[dict],
     tools: list[dict] | None = None,
     bad_req_cls=ValueError,
+    max_tokens: int | None = None,
 ) -> list[int]:
     """Encodes OpenAI chat messages and optional `tools` into Tekken v15 token IDs."""
     if not isinstance(messages, list) or not messages:
@@ -477,13 +484,13 @@ def render_mistral5_chat_ids(
         role = m.get("role")
         if role in ("system", "developer"):
             ids.append(Special.SYSTEM_PROMPT)
-            _append_content_ids(tok, ids, m.get("content"), bad_req_cls=bad_req_cls)
+            _append_content_ids(tok, ids, m.get("content"), bad_req_cls, max_tokens)
             ids.append(Special.SYSTEM_PROMPT_END)
         elif role == "user":
             if tools_json and not tools_emitted and first_user_idx == idx:
                 emit_tools()
             ids.append(Special.INST)
-            _append_content_ids(tok, ids, m.get("content"), bad_req_cls=bad_req_cls)
+            _append_content_ids(tok, ids, m.get("content"), bad_req_cls, max_tokens)
             ids.append(Special.INST_END)
         elif role == "assistant":
             reasoning = m.get("reasoning_content")
@@ -493,7 +500,7 @@ def render_mistral5_chat_ids(
                 ids.append(Special.THINK)
                 ids.extend(tok.encode(reasoning, parse_special=False))
                 ids.append(Special.THINK_END)
-            _append_content_ids(tok, ids, m.get("content"), bad_req_cls=bad_req_cls)
+            _append_content_ids(tok, ids, m.get("content"), bad_req_cls, max_tokens)
             for tc in m.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue
@@ -506,13 +513,13 @@ def render_mistral5_chat_ids(
             ids.append(Special.EOS)
         elif role == "tool":
             ids.append(Special.TOOL_RESULTS)
-            _append_content_ids(tok, ids, m.get("content"), bad_req_cls=bad_req_cls)
+            _append_content_ids(tok, ids, m.get("content"), bad_req_cls, max_tokens)
             ids.append(Special.TOOL_RESULTS_END)
         else:
             if tools_json and not tools_emitted and first_user_idx is None:
                 emit_tools()
             ids.append(Special.INST)
-            _append_content_ids(tok, ids, m.get("content"), bad_req_cls=bad_req_cls)
+            _append_content_ids(tok, ids, m.get("content"), bad_req_cls, max_tokens)
             ids.append(Special.INST_END)
 
     if tools_json and not tools_emitted:
