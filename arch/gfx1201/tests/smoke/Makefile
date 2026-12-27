@@ -35,10 +35,9 @@ $(BUILD)/kfd_mgpu_smoke: $(BUILD)/kfd_mgpu_smoke.o $(BUILD)/kfd_mgpu.o $(BUILD)/
 
 verify: $(BUILD)/k_smoke.bin $(BUILD)/kfd_smoke $(BUILD)/kfd_mgpu_smoke
 	python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/k_smoke.bin
-	! readelf -lW $(BUILD)/kfd_smoke | grep -q INTERP
-	readelf -lW $(BUILD)/kfd_smoke | grep GNU_STACK
-	! readelf -lW $(BUILD)/kfd_mgpu_smoke | grep -q INTERP
-	readelf -lW $(BUILD)/kfd_mgpu_smoke | grep 'GNU_STACK .* RW '
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kfd_smoke
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kfd_mgpu_smoke
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/kfd_smoke.o $(BUILD)/kfd_mgpu_smoke.o
 
 run: $(BUILD)/kfd_smoke
 	./$(BUILD)/kfd_smoke

@@ -29,7 +29,7 @@
 
 extern int64_t kfd_init(void);
 extern uint64_t kfd_alloc(uint64_t size, uint64_t flags);
-extern void kfd_enqueue(uint64_t desc, uint64_t kernarg, uint32_t grid_x, uint32_t block_x, uint32_t lds, uint32_t bar);
+extern void kfd_enqueue_checked(uint64_t desc, uint64_t kernarg, uint32_t grid_x, uint32_t block_x, uint32_t lds, uint32_t bar);
 extern int64_t kfd_sync(void);
 
 #define KFD_MEM_VRAM 0x00000001ULL
@@ -280,7 +280,7 @@ static void run_once(uint64_t code, const case_t *c, int neu, uint64_t y, uint64
     (neu ? neu_launch : ref_launch)(c, &g, &b, &l);
     uint64_t ka = new_ka();
     set_ka(ka, c, y, w, x);
-    kfd_enqueue(code, ka, g, b, l, 2);
+    kfd_enqueue_checked(code, ka, g, b, l, 2);
     sync_or_die(c->name);
 }
 
@@ -290,7 +290,7 @@ static void run_once(uint64_t code, const case_t *c, int neu, uint64_t y, uint64
 static double t_loop(uint64_t code, const uint64_t *kas, int ncopy, uint32_t g, uint32_t b, uint32_t l, int n, const char *nm) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int i = 0; i < n; i++) kfd_enqueue(code, kas[i % ncopy], g, b, l, 1);
+    for (int i = 0; i < n; i++) kfd_enqueue_checked(code, kas[i % ncopy], g, b, l, 1);
     sync_or_die(nm);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     return ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / n / 1e3;
@@ -453,13 +453,13 @@ static int test_mix(const char *refdir, const char *neudir) {
     size_t ncur = B * 8192, ncq = B * 2560;
     uint8_t *rc = malloc(ncur), *rq = malloc(ncq);
     memset(P(CUR), 0x5A, ncur); memset(P(CQ), 0x5A, ncq);
-    kfd_enqueue(sc, ks, B * 256, 256, 0, 2);
-    kfd_enqueue(gc, kg[0], M * 8, 32, 0, 1);
-    kfd_enqueue(pc, kp, B * 2048, 256, 0, 1);
+    kfd_enqueue_checked(sc, ks, B * 256, 256, 0, 2);
+    kfd_enqueue_checked(gc, kg[0], M * 8, 32, 0, 1);
+    kfd_enqueue_checked(pc, kp, B * 2048, 256, 0, 1);
     sync_or_die("mix ref");
     memcpy(rc, P(CUR), ncur); memcpy(rq, P(CQ), ncq);
     memset(P(CUR), 0x5A, ncur); memset(P(CQ), 0x5A, ncq);
-    kfd_enqueue(nc, kn[0], M / 128 * 256, 256, 0, 2);
+    kfd_enqueue_checked(nc, kn[0], M / 128 * 256, 256, 0, 2);
     sync_or_die("mix");
     int dc = memcmp(rc, P(CUR), ncur) != 0, dq = memcmp(rq, P(CQ), ncq) != 0;
     // float64: cur[t][i] = 0.25 * sum_c xn * sigmoid(gate), gate from the float64 GEMV on the reference Q8_1 x
@@ -484,7 +484,7 @@ static int test_mix(const char *refdir, const char *neudir) {
         memcpy(P(WP), P(W), wsz);
         P(WP)[(size_t)(2048 + 77) * rb + 34 * 3 + 9] ^= 0x5A;
         memcpy(P(kn[ncopy % 64]) + 8, &WP, 8);
-        kfd_enqueue(nc, kn[ncopy % 64], M / 128 * 256, 256, 0, 2);
+        kfd_enqueue_checked(nc, kn[ncopy % 64], M / 128 * 256, 256, 0, 2);
         sync_or_die("mix plant");
         int caught = memcmp(rc, P(CUR), ncur) != 0;
         printf("  planted weight change row %u: %s\n", 2048 + 77, caught ? "caught" : "MISSED");
@@ -496,16 +496,16 @@ static int test_mix(const char *refdir, const char *neudir) {
             struct timespec t0, t1;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             for (int i = 0; i < g_time; i++) {
-                kfd_enqueue(sc, ks, B * 256, 256, 0, 1);
-                kfd_enqueue(gc, kg[i % ncopy], M * 8, 32, 0, 1);
-                kfd_enqueue(pc, kp, B * 2048, 256, 0, 1);
+                kfd_enqueue_checked(sc, ks, B * 256, 256, 0, 1);
+                kfd_enqueue_checked(gc, kg[i % ncopy], M * 8, 32, 0, 1);
+                kfd_enqueue_checked(pc, kp, B * 2048, 256, 0, 1);
             }
             sync_or_die("mix time");
             clock_gettime(CLOCK_MONOTONIC, &t1);
             double u = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / g_time / 1e3;
             if (rep && u < tr) tr = u;
             clock_gettime(CLOCK_MONOTONIC, &t0);
-            for (int i = 0; i < g_time; i++) kfd_enqueue(nc, kn[i % ncopy], M / 128 * 256, 256, 0, 1);
+            for (int i = 0; i < g_time; i++) kfd_enqueue_checked(nc, kn[i % ncopy], M / 128 * 256, 256, 0, 1);
             sync_or_die("mix time");
             clock_gettime(CLOCK_MONOTONIC, &t1);
             u = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / g_time / 1e3;

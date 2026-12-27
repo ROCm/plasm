@@ -126,7 +126,7 @@ extern "C" GROUP void k_dsv41_select(const Dsv41SelectTask DSV41_GLOBAL *tasks,U
     #pragma unroll
     for(U i=0;i<32;i+=4){
         U at=base+least(row+i,last);
-        __builtin_memcpy(&keys[i],__builtin_assume_aligned(a.scores+at,16),16);
+        __builtin_memcpy(&keys[i],__builtin_assume_aligned((const void *)(a.scores+at),16),16);
     }
     U pinned=(a.flags & DSV41_SELECT_BLOCKS) ? n-1 : ~0u;
     #pragma unroll

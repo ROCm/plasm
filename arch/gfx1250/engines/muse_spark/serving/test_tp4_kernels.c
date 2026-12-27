@@ -15,9 +15,9 @@ extern int64_t kfd_mgpu_init(int n_gpus);
 extern void   *kfd_mgpu_alloc_vram(int gpu, uint64_t size, uint32_t flags);
 extern void   *kfd_mgpu_alloc_vram_p2p(int gpu, uint64_t size);
 extern void   *kfd_mgpu_alloc_shared(uint64_t size);
-extern int64_t kfd_mgpu_enqueue(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
-extern int64_t kfd_mgpu_enqueue_norel(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
-extern int64_t kfd_mgpu_enqueue_sys(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue_norel(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue_sys(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
 extern int64_t kfd_mgpu_sync_all(void);
 extern void    kfd_mgpu_fini(void);
 
@@ -1057,7 +1057,7 @@ static int test_fp8_gqa_fused(void) {
     *(uint64_t *)(ka2 + 0x20) = (uint64_t)gate;
     *(uint32_t *)(ka2 + 0x44) = 0; // fused
     kfd_mgpu_enqueue(0, k_gqa[0], ka2, n_tiles * kv_h * 256, 256, 17408);
-    kfd_mgpu_sync_all();
+    if (kfd_mgpu_sync_all() < 0) return 1;
 
     int errs = 0;
     float max_e = 0.0f;
@@ -1139,7 +1139,7 @@ static int test_moe_dn_m32_m16spec(void) {
     *(uint64_t *)(ka2 + 0x00) = (uint64_t)C_ref;
     *(uint64_t *)(ka2 + 0x28) = (uint64_t)eloc_full;
     kfd_mgpu_enqueue(0, k_dn[0], ka2, 1024 * 128, 128, 73728);
-    kfd_mgpu_sync_all();
+    if (kfd_mgpu_sync_all() < 0) return 1;
 
     int errs = 0;
     float max_e = 0.0f;

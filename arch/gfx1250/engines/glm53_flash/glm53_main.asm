@@ -21,6 +21,7 @@ default rel
 %include "kfd_consts.inc"
 %include "glm53_consts.inc"
 
+extern kfd_mgpu_batch_abort
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
@@ -312,6 +313,7 @@ get_gpu_state:
 
 ; alloc_karg(edi=gpu, esi=bytes) -> rax (64B-aligned kernarg ptr from ring)
 alloc_karg:
+    sub     rsp, 8
     call    get_gpu_state
     mov     rcx, [rax + Glm53GpuState.karg_cur]
     add     esi, 63
@@ -320,6 +322,7 @@ alloc_karg:
     add     rdx, rcx
     mov     [rax + Glm53GpuState.karg_cur], rdx
     mov     rax, rcx
+    lea     rsp, [rsp + 8]
     ret
 
 ; Load all 18 kernel binaries into executable shared GTT (+4 KiB guard pad via kfd_mgpu_alloc_shared)
@@ -334,9 +337,11 @@ load_kernels:
     shl     rax, 4
     mov     r13, [r12 + rax]                        ; src
     mov     rdi, [r12 + rax + 8]                    ; len
+    sub     rsp, 8
     push    rdi
     call    kfd_mgpu_alloc_shared
     pop     rcx
+    lea     rsp, [rsp + 8]
     test    rax, rax
     jz      .fail
     lea     rdx, [g_kdesc]
@@ -456,6 +461,7 @@ alloc_scratch_all:
 
 ; Helper: enqueue_fill(edi=gpu, rsi=dst, edx=count_u32, ecx=val_u32)
 enqueue_fill:
+    sub     rsp, 8
     push    rbx
     push    r12
     push    r13
@@ -484,6 +490,7 @@ enqueue_fill:
     pop     r13
     pop     r12
     pop     rbx
+    lea     rsp, [rsp + 8]
     ret
 
 ; Reset all KDA states, conv states, and Lamport inboxes between runs
@@ -563,6 +570,7 @@ enq_rmsnorm_ex:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
     push    r9
     mov     r12d, edi
     mov     r13, rsi
@@ -577,6 +585,7 @@ enq_rmsnorm_ex:
     mov     [rax + 24], ebx
     mov     dword [rax + 28], GLM_RMS_EPS_F32
     pop     r10
+    lea     rsp, [rsp + 8]
     mov     edi, r12d
     lea     rcx, [g_kdesc]
     mov     rsi, [rcx + KID_RMSNORM*8]
@@ -728,6 +737,7 @@ enq_hc_pre_norm:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8
     push    r8                                      ; [rsp] = norm_w
     mov     r12d, edi
     mov     r13, rsi                                ; fn
@@ -784,6 +794,7 @@ enq_hc_pre_norm:
     mov     esi, 48
     call    alloc_karg
     pop     r8                                      ; norm_w
+    lea     rsp, [rsp + 8]
     mov     rcx, [rbx + Glm53GpuState.x_norm]
     mov     [rax],      rcx
     mov     rcx, [rbx + Glm53GpuState.streams]
@@ -813,6 +824,7 @@ enq_hc_pre_norm:
 ; Reduces moe_local[4096] across GPUs 0 & 1 (+ optional shared_in) AND
 ; applies fused mHC Post-Mix directly into streams[4, 4096] in-place
 enq_lamport_ar2:
+    sub     rsp, 8
     push    rbx
     push    r12
     push    r13
@@ -826,11 +838,13 @@ enq_lamport_ar2:
     xor     edi, 1
     call    get_gpu_state
     mov     r10, [rax + Glm53GpuState.inbox_p2p]    ; peer_inbox
+    sub     rsp, 8
     push    r10
     mov     edi, r12d
     mov     esi, 64
     call    alloc_karg
     pop     r10
+    lea     rsp, [rsp + 8]
     mov     rcx, [rbx + Glm53GpuState.streams]      ; out_ptr = streams (fused mHC)
     mov     [rax],      rcx
     mov     rcx, [rbx + Glm53GpuState.moe_local]
@@ -863,6 +877,7 @@ enq_lamport_ar2:
     pop     r13
     pop     r12
     pop     rbx
+    lea     rsp, [rsp + 8]
     ret
 
 ; enq_hc_post(edi=gpu) -> updates streams in-place from blk_out, hc_post, hc_comb
@@ -904,7 +919,7 @@ run_token_step:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24                                 ; [rsp]=tok_id, [rsp+4]=pos, [rsp+8]=il
+    sub     rsp, 32                                 ; [rsp]=tok_id, [rsp+4]=pos, [rsp+8]=il
     mov     [rsp], edi
     mov     [rsp + 4], esi
 
@@ -1153,7 +1168,8 @@ run_token_step:
 .do_mla:
     ; === MLA NoPE Full Attention ===
     ; Group 1 (concurrent): q_a_proj (FP8 [1536, 4096]) + kv_a_proj (FP8 [512, 4096])
-    push    qword GLM_HIDDEN
+    sub     rsp, 16
+    mov     qword [rsp], GLM_HIDDEN
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mla_qa]
     mov     rdx, [rbx + Glm53GpuState.x_norm]
@@ -1161,9 +1177,10 @@ run_token_step:
     mov     r8,  [r13 + Glm53Layer.mla_qa_s]
     mov     r9d, GLM_MLA_Q_RANK
     call    enq_gemv_fp8
-    add     rsp, 8
+    add     rsp, 16
 
-    push    qword GLM_HIDDEN
+    sub     rsp, 16
+    mov     qword [rsp], GLM_HIDDEN
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mla_ckv]
     mov     rdx, [rbx + Glm53GpuState.x_norm]
@@ -1171,7 +1188,7 @@ run_token_step:
     mov     r8,  [r13 + Glm53Layer.mla_kva_s]
     mov     r9d, GLM_MLA_KV_RANK
     call    enq_gemv_fp8_nobar
-    add     rsp, 8
+    add     rsp, 16
 
     ; Group 2 (concurrent): q_a_layernorm + kv_a_layernorm
     mov     edi, r12d
@@ -1189,7 +1206,8 @@ run_token_step:
     call    enq_rmsnorm_nobar
 
     ; q_b_proj (TP2 FP8 [8192, 1536])
-    push    qword GLM_MLA_Q_RANK
+    sub     rsp, 16
+    mov     qword [rsp], GLM_MLA_Q_RANK
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mla_q]
     mov     rdx, [rbx + Glm53GpuState.mla_qa]
@@ -1197,7 +1215,7 @@ run_token_step:
     mov     r8,  [r13 + Glm53Layer.mla_qb_s]
     mov     r9d, GLM_MLA_Q_DIM_LOCAL
     call    enq_gemv_fp8
-    add     rsp, 8
+    add     rsp, 16
 
     ; Q absorption (TP2: 32 local heads -> 256 WGs of 64)
     mov     edi, r12d
@@ -1262,7 +1280,8 @@ run_token_step:
     call    kfd_mgpu_enqueue
 
     ; TP2 partial o_proj (FP8 [4096, 8192]) -> moe_local, then 1-hop Lamport AR -> blk_out
-    push    qword GLM_MLA_Q_DIM_LOCAL
+    sub     rsp, 16
+    mov     qword [rsp], GLM_MLA_Q_DIM_LOCAL
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.moe_local]
     mov     rdx, [rbx + Glm53GpuState.mla_attnv]
@@ -1270,7 +1289,7 @@ run_token_step:
     mov     r8,  [r13 + Glm53Layer.mla_o_s]
     mov     r9d, GLM_HIDDEN
     call    enq_gemv_fp8
-    add     rsp, 8
+    add     rsp, 16
 
     mov     edi, r12d
     xor     esi, esi                                ; shared_in = 0
@@ -1292,7 +1311,8 @@ run_token_step:
     je      .do_moe
 
     ; === Dense FP8 MLP (L0..L2, TP2: 6144 inter/GPU) ===
-    push    qword GLM_HIDDEN
+    sub     rsp, 16
+    mov     qword [rsp], GLM_HIDDEN
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mlp_gate]
     mov     rdx, [rbx + Glm53GpuState.x_norm]
@@ -1300,9 +1320,10 @@ run_token_step:
     mov     r8,  [r13 + Glm53Layer.dense_g_s]
     mov     r9d, GLM_DENSE_INTER_LOCAL
     call    enq_gemv_fp8
-    add     rsp, 8
+    add     rsp, 16
 
-    push    qword GLM_HIDDEN
+    sub     rsp, 16
+    mov     qword [rsp], GLM_HIDDEN
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mlp_up]
     mov     rdx, [rbx + Glm53GpuState.x_norm]
@@ -1310,7 +1331,7 @@ run_token_step:
     mov     r8,  [r13 + Glm53Layer.dense_u_s]
     mov     r9d, GLM_DENSE_INTER_LOCAL
     call    enq_gemv_fp8_nobar
-    add     rsp, 8
+    add     rsp, 16
 
     mov     edi, r12d
     mov     esi, 32
@@ -1331,7 +1352,8 @@ run_token_step:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    push    qword GLM_DENSE_INTER_LOCAL
+    sub     rsp, 16
+    mov     qword [rsp], GLM_DENSE_INTER_LOCAL
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.moe_local]
     mov     rdx, [rbx + Glm53GpuState.mlp_gate]
@@ -1339,7 +1361,7 @@ run_token_step:
     mov     r8,  [r13 + Glm53Layer.dense_d_s]
     mov     r9d, GLM_HIDDEN
     call    enq_gemv_fp8
-    add     rsp, 8
+    add     rsp, 16
 
     ; 1-hop Lamport AR for TP2 Dense MLP (slot = (g_lamp_slot + 1) % 3)
     mov     edx, [g_lamp_slot]
@@ -1595,7 +1617,7 @@ run_token_step:
 
     mov     rcx, [rbx + Glm53GpuState.argmax_out]
     mov     eax, [rcx]
-    add     rsp, 24
+    add     rsp, 32
     pop     r15
     pop     r14
     pop     r13
@@ -1607,7 +1629,7 @@ run_token_step:
     lea     rdi, [msg_sync_err]
     call    print_str
     mov     eax, -1
-    add     rsp, 24
+    add     rsp, 32
     pop     r15
     pop     r14
     pop     r13
@@ -1760,6 +1782,8 @@ _start:
     xor     r12d, r12d                              ; run = 0..g_repeat-1
 .rep_lp:
     call    reset_states
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
 
     lea     rdi, [msg_run_hdr]
     call    print_str
@@ -1857,27 +1881,27 @@ _start:
     jl      .rep_lp
 
     call    kfd_mgpu_fini
-    mov     eax, SYS_exit
     xor     edi, edi
+    mov     eax, SYS_exit
     syscall
 
 .err_init:
     lea     rdi, [msg_init_err]
     call    print_str
-    mov     eax, SYS_exit
     mov     edi, 1
+    mov     eax, SYS_exit
     syscall
 
 .err_load:
     lea     rdi, [msg_load_err]
     call    print_str
     call    kfd_mgpu_fini
-    mov     eax, SYS_exit
     mov     edi, 2
+    mov     eax, SYS_exit
     syscall
 
 .err_sync:
     call    kfd_mgpu_fini
-    mov     eax, SYS_exit
     mov     edi, 3
+    mov     eax, SYS_exit
     syscall

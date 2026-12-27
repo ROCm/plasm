@@ -125,6 +125,7 @@ b_print_stderr:
 
 ; b_print_dec(rdi = u64)
 b_print_dec:
+    sub rsp,8
     lea rsi,[g_num_buf + 31]
     mov byte [rsi],0
     mov rax,rdi
@@ -145,6 +146,7 @@ b_print_dec:
 .wr:
     mov rdi,rsi
     call b_print_str
+    lea rsp,[rsp+8]
     ret
 
 ; b_print_dec3(edi = 0..999, zero-padded to 3 digits)
@@ -168,6 +170,7 @@ b_print_dec3:
 
 ; b_print_hex64(rdi = u64)
 b_print_hex64:
+    sub rsp,8
     lea rsi,[g_num_buf + 16]
     mov byte [rsi],0
     lea r8,[s_hex]
@@ -183,6 +186,7 @@ b_print_hex64:
     jnz .lp
     mov rdi,rsi
     call b_print_str
+    lea rsp,[rsp+8]
     ret
 
 ; b_streq(rdi = a, rsi = b) -> eax (1 eq, 0 ne)
@@ -358,10 +362,12 @@ _start:
     test rax,rax
     jns .kfd_ok
 
+    sub rsp,8
     push rax
     lea rdi,[s_kfd_err]
     call b_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call b_print_hex64
     lea rdi,[s_nl]
     call b_print_str
@@ -389,10 +395,12 @@ _start:
     cmp rax,KFD_ERR_WAIT_TIMEOUT
     je .wait_hold
 
+    sub rsp,8
     push rax
     lea rdi,[s_init_err]
     call b_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call b_print_hex64
     lea rdi,[s_nl]
     call b_print_str
@@ -639,10 +647,12 @@ _start:
 .draft_fail:
     cmp rax,KFD_ERR_WAIT_TIMEOUT
     je .wait_hold
+    sub rsp,8
     push rax
     lea rdi,[s_draft_err]
     call b_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call b_print_hex64
     lea rdi,[s_nl]
     call b_print_str

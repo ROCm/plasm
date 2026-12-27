@@ -96,11 +96,13 @@ _start:
     shl     rax, 4
     mov     r13, [r12 + rax]
     mov     rdi, [r12 + rax + 8]
+    sub     rsp, 8
     push    rdi
     add     rdi, 4096                       ; +4096B executable guard padding
     mov     esi, KFD_ALLOC_GTT_EXEC
     call    kfd_alloc
     pop     rcx
+    add     rsp, 8
     lea     rdx, [g_kdesc]
     mov     [rdx + rbx*8], rax
     mov     rdi, rax
@@ -113,13 +115,13 @@ _start:
     lea     rdi, [msg_init_ok]
     call    puts
     call    kfd_fini
-    mov     eax, SYS_exit
     xor     edi, edi
+    mov     eax, SYS_exit
     syscall
 
 .no_kfd:
     lea     rdi, [msg_no_kfd]
     call    puts
-    mov     eax, SYS_exit
     xor     edi, edi
+    mov     eax, SYS_exit
     syscall

@@ -190,6 +190,7 @@ df_concat_path:
 ; df_check_env: reads "PLASM_DFLASH2=1" (opt in), "PLASM_DFLASH2=0" (off) and "PLASM_DF_B=<N>" from envp
 ; (g_df_envp, saved by _start), wherever they sit in an environment of any size
 df_check_env:
+    sub rsp,8
     mov dword [g_df_b],6
     mov dword [g_df_b_m1],5
     mov r8,[g_df_envp]
@@ -251,6 +252,7 @@ df_check_env:
     mov dword [g_df_requested],1
     jmp .env_lp
 .env_done:
+    lea rsp,[rsp+8]
     ret
 
 df_str_eq:
@@ -278,6 +280,7 @@ df_try_init:
     push r12
     push r13
     push r14
+    sub rsp,8
     mov dword [g_df_enabled],0
     call df_check_env
     cmp dword [g_df_disabled],0
@@ -448,6 +451,7 @@ df_try_init:
     lea rdi,[m_df_unavail]
     call kfd_print_str
 .skip:
+    lea rsp,[rsp+8]
     pop r14
     pop r13
     pop r12
@@ -652,6 +656,7 @@ df_absorb_from:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -674,6 +679,7 @@ df_absorb_from:
     call enq_df_gemv_b8
 
     pop rax
+    lea rsp,[rsp+8]
     ALLOC_KA r9
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -1139,7 +1145,9 @@ df_draft_b8:
     mov ecx,256
     xor r8d,r8d
     mov r9d,1
+    sub rsp,8
     call kfd_enqueue
+    lea rsp,[rsp+8]
 
     inc r15d
     cmp r15d,5
@@ -2103,6 +2111,7 @@ qwen4_verify_b8:
     shr eax,2                       ; col = 0..4
     shl rax,13                      ; col * 8192
     add rax,[g_df_taps]
+    sub rsp,8
     push rax
 %assign _t 0
 %rep 8
@@ -2121,6 +2130,7 @@ qwen4_verify_b8:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    lea rsp,[rsp+8]
 .b8_no_tap:
 
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -2196,9 +2206,11 @@ qwen4_verify_b8:
     mov [r9 + 0x40 + _t*8],rdx
 %assign _t (_t + 1)
 %endrep
+    sub rsp,8
     push r9
     ENQ KSLOT_DELTA128_B8_FAST, (256*32), 32, 0, 1
     pop rsi
+    lea rsp,[rsp+8]
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GDN_NORM_GATE_Q8
     mov edx,(8 * 32 * 32)

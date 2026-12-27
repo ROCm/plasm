@@ -35,8 +35,8 @@ verify: $(KERNEL_BINS) $(BUILD)/bench_dflash2
 		report=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1030 --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$report" | tail -n 1; \
 	done
-	! readelf -lW $(BUILD)/bench_dflash2 | grep -q INTERP
-	readelf -lW $(BUILD)/bench_dflash2 | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/bench_dflash2
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/bench_dflash2.o
 
 clean:
 	rm -rf $(BUILD)
