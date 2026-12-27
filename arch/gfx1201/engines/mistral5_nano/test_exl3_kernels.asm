@@ -41,6 +41,8 @@ extern kfd_print_str, kfd_print_hex64
 %define KERN_STRIDE     0x4000          ; 16 KiB slot per kernel in GTT_EXEC
 %define KERNARG_OFF     0x40000         ; kernarg buffer in GTT_EXEC
 %define CMD_SZ          128
+%define MAX_CMDS        64
+%define MAX_DUMPS       64
 
 section .rodata
 p_plan:     db 'build_ktest/ktest_plan.bin',0
@@ -48,6 +50,7 @@ p_out:      db 'build_ktest/ktest_out.bin',0
 m_err_init: db 'kfd_init failed: 0x',0
 m_err_vram: db 'kfd_alloc VRAM failed',10,0
 m_err_gtt:  db 'kfd_alloc GTT failed',10,0
+m_err_plan: db 'invalid kernel test plan',10,0
 m_err_open: db 'open plan failed',10,0
 m_err_disp: db 'kfd_dispatch failed/timeout',10,0
 m_nl:       db 10,0
@@ -75,9 +78,9 @@ g_out_fd:   resd 1
 g_vram_in:  resq 1
 g_n_cmds:   resd 1
 g_n_dumps:  resd 1
-g_cmds:     resb 64 * CMD_SZ
-g_dumps:    resb 64 * 16
-g_timings:  resq 64
+g_cmds:     resb MAX_CMDS * CMD_SZ
+g_dumps:    resb MAX_DUMPS * 16
+g_timings:  resq MAX_CMDS
 ts0:        resq 2
 ts1:        resq 2
 g_io_buf:   resb 1048576        ; 1 MiB streaming IO buffer
@@ -227,6 +230,12 @@ _start:
     lea rsi,[g_vram_in]
     mov edx,16
     call read_exact
+    cmp dword [g_n_cmds],MAX_CMDS
+    ja .bad_plan
+    cmp dword [g_n_dumps],MAX_DUMPS
+    ja .bad_plan
+    cmp qword [g_vram_in],VRAM_ARENA_SZ
+    ja .bad_plan
 
     ; Read Cmd[n_cmds]
     mov edi,[g_plan_fd]
@@ -241,6 +250,21 @@ _start:
     mov edx,[g_n_dumps]
     shl rdx,4                   ; * 16
     call read_exact
+
+    lea rsi,[g_dumps]
+    mov ecx,[g_n_dumps]
+.check_dump:
+    test ecx,ecx
+    jz .checked_dumps
+    mov eax,VRAM_ARENA_SZ
+    sub rax,[rsi]
+    jb .bad_plan
+    cmp [rsi+8],rax
+    ja .bad_plan
+    add rsi,16
+    dec ecx
+    jmp .check_dump
+.checked_dumps:
 
     ; Stream payload into VRAM in 1 MiB chunks
     mov r12,[g_vram]            ; dst in VRAM
@@ -296,6 +320,8 @@ _start:
     xor eax,eax
     jmp .reloc_store
 .reloc_add:
+    cmp rax,VRAM_ARENA_SZ
+    jae .bad_plan
     add rax,r15
 .reloc_store:
     mov [r14 + rcx*8],rax
@@ -305,6 +331,8 @@ _start:
 
     ; Compute kernel_desc_va in rbp
     mov eax,[r13 + 0x00]        ; kernel_id
+    cmp eax,7
+    jae .bad_plan
     shl eax,14                  ; * KERN_STRIDE (0x4000)
     mov rbp,[g_gtt]
     add rbp,rax
@@ -443,5 +471,12 @@ _start:
 
     call kfd_fini
     xor edi,edi
+    mov eax,SYS_exit
+    syscall
+
+.bad_plan:
+    lea rdi,[m_err_plan]
+    call kfd_print_str
+    mov edi,2
     mov eax,SYS_exit
     syscall

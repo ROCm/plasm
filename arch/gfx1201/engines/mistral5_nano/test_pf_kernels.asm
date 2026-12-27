@@ -48,6 +48,7 @@ p_out:      db 'build_pf/pf_out.bin',0
 m_err_init: db 'kfd_init failed: 0x',0
 m_err_vram: db 'kfd_alloc VRAM failed',10,0
 m_err_gtt:  db 'kfd_alloc GTT failed',10,0
+m_err_plan: db 'invalid kernel test plan',10,0
 m_err_open: db 'open pf_plan.bin failed',10,0
 m_err_disp: db 'kfd_dispatch failed/timeout',10,0
 m_nl:       db 10,0
@@ -224,6 +225,12 @@ _start:
     lea rsi,[g_vram_in]
     mov edx,16
     call read_exact
+    cmp dword [g_n_cmds],MAX_CMDS
+    ja .bad_plan
+    cmp dword [g_n_dumps],MAX_DUMPS
+    ja .bad_plan
+    cmp qword [g_vram_in],VRAM_ARENA_SZ
+    ja .bad_plan
 
     mov edi,[g_plan_fd]
     lea rsi,[g_cmds]
@@ -236,6 +243,21 @@ _start:
     mov edx,[g_n_dumps]
     shl rdx,4                   ; * 16
     call read_exact
+
+    lea rsi,[g_dumps]
+    mov ecx,[g_n_dumps]
+.check_dump:
+    test ecx,ecx
+    jz .checked_dumps
+    mov eax,VRAM_ARENA_SZ
+    sub rax,[rsi]
+    jb .bad_plan
+    cmp [rsi+8],rax
+    ja .bad_plan
+    add rsi,16
+    dec ecx
+    jmp .check_dump
+.checked_dumps:
 
     mov r12,[g_vram]
     mov r13,[g_vram_in]
@@ -289,6 +311,8 @@ _start:
     xor eax,eax
     jmp .reloc_store
 .reloc_add:
+    cmp rax,VRAM_ARENA_SZ
+    jae .bad_plan
     add rax,r15
 .reloc_store:
     mov [r14 + rcx*8],rax
@@ -297,6 +321,8 @@ _start:
     jb .reloc_lp
 
     mov eax,[r13 + 0x00]        ; kernel_id
+    cmp eax,8
+    jae .bad_plan
     shl eax,15                  ; * KERN_STRIDE (0x8000)
     mov rbp,[g_gtt]
     add rbp,rax
@@ -447,5 +473,12 @@ _start:
 
     call kfd_fini
     xor edi,edi
+    mov eax,SYS_exit
+    syscall
+
+.bad_plan:
+    lea rdi,[m_err_plan]
+    call kfd_print_str
+    mov edi,2
     mov eax,SYS_exit
     syscall
