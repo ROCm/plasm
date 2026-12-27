@@ -93,7 +93,6 @@ extern ws_kfd_copy_done, ws_kfd_copy_fini
 %define MAX_PROMPT_TOKS     M5_MAX_SEQ_LIMIT
 %define MAX_GEN_TOKS        32768
 %define M5_EOS_ID           2
-%define M5_MAX_CAND         8192
 
 ; ============================================================================
 ; Embedded RDNA4 (gfx1201) kernel binaries (single 256B-aligned code arena)
@@ -190,7 +189,8 @@ m_srv_ms:       db 'Decode time (ms): ',0
 
 align 8
 c_f32_neg18:    dd 0xC1900000               ; -18.0f
-c_f32_half:     dd 0x3F000000               ; 0.5f
+c_f32_neg104:   dd -104.0                   ; expf rounds to zero below this point
+c_f32_2m24:     dd 0x33800000               ; 2^-24
 c_f32_one:      dd 0x3F800000               ; 1.0f
 c_f32_log2e:    dd 0x3FB8AA3B               ; 1.44269504f
 c_f32_ln2_hi:   dd 0x3F318000               ; 0.693359375f
@@ -200,7 +200,7 @@ c_f32_c3:       dd 0x3E2AAAAB               ; 1/6
 c_f32_c4:       dd 0x3D2AAAAB               ; 1/24
 c_f32_c5:       dd 0x3C088889               ; 1/120
 c_f64_scale53:  dq 0x3CA0000000000000       ; 2^-53
-c_shell_gaps:   dd 701, 301, 132, 57, 23, 10, 4, 1, 0
+c_shell_gaps:   dd 204525, 90900, 40400, 17956, 7980, 3548, 1577, 701, 301, 132, 57, 23, 10, 4, 1, 0
 
 align 4
 def_prompt_ids: dd 1, 2098, 1549, 1032, 2362, 1354
@@ -377,9 +377,9 @@ g_gen_ids:          resd MAX_GEN_TOKS
 g_dump_buf:         resb 3 * M5_DIM * 4
 alignb 64
 g_logits_buf:       resd M5_VOCAB
-g_cand_val:         resd M5_MAX_CAND
-g_cand_idx:         resd M5_MAX_CAND
-g_cand_prob:        resd M5_MAX_CAND
+g_cand_val:         resd M5_VOCAB
+g_cand_idx:         resd M5_VOCAB
+g_cand_prob:        resd M5_VOCAB
 
 ; Dynamic Pool A VRAM + Pool B RAM weight streaming state
 alignb 64
@@ -681,7 +681,7 @@ emit_serve_tok:
 fast_expf_sse2:
     movss xmm1, xmm0
     mulss xmm1, [c_f32_log2e]
-    cvtss2si eax, xmm1          ; k = round(x * log2(e)) in [-26, 0]
+    cvtss2si eax, xmm1          ; k = round(x * log2(e))
     cvtsi2ss xmm2, eax          ; kf = (float)k
     movss xmm3, xmm2
     mulss xmm3, [c_f32_ln2_hi]
@@ -702,14 +702,19 @@ fast_expf_sse2:
     addss xmm1, [c_f32_one]
     add eax, 127
     test eax, eax
-    jle .underflow
+    jle .subnormal
     shl eax, 23
     movd xmm2, eax
     mulss xmm1, xmm2
     movss xmm0, xmm1
     ret
-.underflow:
-    xorps xmm0, xmm0
+.subnormal:
+    add eax, 24                 ; form 2^(k+24) as a normal float
+    shl eax, 23
+    movd xmm2, eax
+    mulss xmm1, xmm2
+    mulss xmm1, [c_f32_2m24]
+    movss xmm0, xmm1
     ret
 
 ; rng_next_f64() -> xmm0 in [0.0, 1.0) (SplitMix64, deterministic per seed)
@@ -791,118 +796,43 @@ sample_or_argmax_tok:
 .max_ok:
     movss xmm7, [c_f32_one]
     divss xmm7, [g_samp_temp]   ; xmm7 = inv_temp
-    movss xmm5, [c_f32_neg18]   ; xmm5 = -18.0f threshold
-
-    ; 3. Pass 1: Filter candidates with (logit - max_logit) * inv_temp >= -18.0f
-    ;    Track total_pass (ebp) so if > M5_MAX_CAND we tighten cutoff adaptively
-    ;    and never drop high-ID top tokens (including argmax).
+    ; Unrestricted sampling needs every representable weight and no ranking.
+    xor ebp, ebp
+    movss xmm5, [c_f32_neg104]
+    cmp dword [g_samp_top_k], 0
+    jne .ranked
+    movss xmm0, [g_samp_min_p]
+    xorps xmm1, xmm1
+    ucomiss xmm0, xmm1
+    ja .ranked
+    movss xmm0, [g_samp_top_p]
+    ucomiss xmm0, xmm1
+    jbe .collect
+    ucomiss xmm0, [c_f32_one]
+    jae .collect
+.ranked:
+    mov ebp, 1
+    movss xmm5, [c_f32_neg18]   ; existing log-weight cutoff for ranked sampling
+.collect:
     lea r12, [g_logits_buf]
     lea r13, [g_cand_val]
     lea r14, [g_cand_idx]
     xor ebx, ebx                ; i = 0..M5_VOCAB-1
     xor r15d, r15d              ; n_cand = 0
-    xor ebp, ebp                ; total_pass = 0
 .filt_lp:
     cmp ebx, M5_VOCAB
-    jae .filt_chk_ovf
+    jae .filt_done
     movss xmm0, [r12 + rbx * 4]
     subss xmm0, xmm6
     mulss xmm0, xmm7
     ucomiss xmm0, xmm5
     jb .filt_next
-    jp .filt_next               ; skip NaN
-    inc ebp
-    cmp r15d, M5_MAX_CAND
-    jae .filt_next
     movss [r13 + r15 * 4], xmm0
     mov [r14 + r15 * 4], ebx
     inc r15d
 .filt_next:
     inc ebx
     jmp .filt_lp
-
-.filt_chk_ovf:
-    cmp ebp, M5_MAX_CAND
-    jbe .filt_done
-
-    ; Overflow (> M5_MAX_CAND within 18*T of max): binary search tightest cutoff hi in [-18, 0]
-    ; such that count(scaled >= hi) <= M5_MAX_CAND.
-    movss xmm3, [c_f32_neg18]   ; lo = -18.0f
-    xorps xmm4, xmm4            ; hi = 0.0f
-    mov ecx, 24
-.bs_lp:
-    movss xmm2, xmm3
-    addss xmm2, xmm4
-    mulss xmm2, [c_f32_half]    ; mid = 0.5f * (lo + hi)
-    xor ebx, ebx
-    xor ebp, ebp
-.bs_cnt:
-    cmp ebx, M5_VOCAB
-    jae .bs_upd
-    movss xmm0, [r12 + rbx * 4]
-    subss xmm0, xmm6
-    mulss xmm0, xmm7
-    ucomiss xmm0, xmm2
-    jb .bs_cnext
-    jp .bs_cnext
-    inc ebp
-.bs_cnext:
-    inc ebx
-    jmp .bs_cnt
-.bs_upd:
-    cmp ebp, M5_MAX_CAND
-    ja .bs_raise
-    movss xmm4, xmm2            ; fits -> hi = mid
-    jmp .bs_next
-.bs_raise:
-    movss xmm3, xmm2            ; too many -> lo = mid
-.bs_next:
-    dec ecx
-    jnz .bs_lp
-
-    ; Pass 2A: Collect strictly greater (scaled > hi), guaranteed <= M5_MAX_CAND
-    xor ebx, ebx
-    xor r15d, r15d
-.col_gt:
-    cmp ebx, M5_VOCAB
-    jae .col_eq_init
-    movss xmm0, [r12 + rbx * 4]
-    subss xmm0, xmm6
-    mulss xmm0, xmm7
-    ucomiss xmm0, xmm4
-    jbe .col_gt_next
-    jp .col_gt_next
-    cmp r15d, M5_MAX_CAND
-    jae .col_gt_next
-    movss [r13 + r15 * 4], xmm0
-    mov [r14 + r15 * 4], ebx
-    inc r15d
-.col_gt_next:
-    inc ebx
-    jmp .col_gt
-
-.col_eq_init:
-    ; Pass 2B: Fill remaining capacity with ties (scaled == hi, e.g. argmax at 0.0f)
-    cmp r15d, M5_MAX_CAND
-    jae .filt_done
-    xor ebx, ebx
-.col_eq:
-    cmp ebx, M5_VOCAB
-    jae .filt_done
-    movss xmm0, [r12 + rbx * 4]
-    subss xmm0, xmm6
-    mulss xmm0, xmm7
-    ucomiss xmm0, xmm4
-    jne .col_eq_next
-    jp .col_eq_next
-    movss [r13 + r15 * 4], xmm0
-    mov [r14 + r15 * 4], ebx
-    inc r15d
-    cmp r15d, M5_MAX_CAND
-    jae .filt_done
-.col_eq_next:
-    inc ebx
-    jmp .col_eq
 
 .filt_done:
     test r15d, r15d
@@ -913,6 +843,8 @@ sample_or_argmax_tok:
     jmp .s_ret
 
 .have_cand:
+    test ebp, ebp
+    jz .topk_ok
     ; 4. Shell sort descending by g_cand_val (Ciura gaps)
     lea rbp, [c_shell_gaps]
 .gap_lp:
@@ -1028,7 +960,7 @@ sample_or_argmax_tok:
     cvtss2sd xmm1, [r12 + rbx * 4]
     addsd xmm9, xmm1
     ucomisd xmm9, xmm0
-    jae .pick_hit
+    ja .pick_hit
     inc ebx
     jmp .pick_lp
 .pick_last:

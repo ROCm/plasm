@@ -54,7 +54,7 @@ TARGET := $(BUILD)/mistral5_nano_kfd
 TARGET_SERVE := $(BUILD)/mistral5_nano_kfd_serve
 HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_serve.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o
 
-.PHONY: all serve kernels verify verify-host clean
+.PHONY: all serve kernels verify verify-host test-sampling clean
 
 all: $(TARGET) $(TARGET_SERVE)
 
@@ -107,7 +107,16 @@ $(TARGET_SERVE): $(BUILD)/main_serve.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mg
 verify-host: $(HOST_OBJS)
 	python3 $(ROOT)/toolchain/verify/x86_call_clobber.py $(HOST_OBJS)
 
-verify: $(KERNEL_BINS) $(TARGET) $(TARGET_SERVE) verify-host
+$(BUILD)/test_sampling.o: test_sampling.asm $(BUILD)/main.o
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/test_sampling: $(BUILD)/test_sampling.o $(filter-out $(BUILD)/main.o $(BUILD)/main_serve.o,$(HOST_OBJS))
+	ld -static -nostdlib -z noexecstack -e test_sampling --wrap=kfd_mgpu_download -o $@ $^
+
+test-sampling: $(BUILD)/test_sampling
+	./$<
+
+verify: test-sampling $(KERNEL_BINS) $(TARGET) $(TARGET_SERVE) verify-host
 	@for b in $(KERNEL_BINS); do \
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $$b) || exit 1; \
 		echo "$$out" | tail -n 1; \
