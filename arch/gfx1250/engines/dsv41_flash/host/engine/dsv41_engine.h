@@ -92,7 +92,7 @@ typedef struct {
     void      *rb_args[EN_RANKS];            /* per rank Dsv41SegCopyArgs (kernarg, PUBLIC VRAM) */
     uint32_t   rb_nseg;
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
-    int        par_enqueue;                  /* fake KFD only, real step rejects nonzero before preparation */
+    int        par_enqueue;                  /* fill the 4 queues from 4 threads when all have room for the range */
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier */
     uint64_t   kdiff_lines[64];              /* changed kernarg lines per kernel id, steps with the same template (stats) */
     uint64_t   tmpl_builds, tmpl_builds_seen, kdiff_steps_same, kdiff_steps_rebuilt;
@@ -106,6 +106,7 @@ typedef struct {
     Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
     Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only) */
     Dsv41EngineKernel kern_tg16[K_COUNT];  /* seam 16-token-group prefill variants (dsv41_launch_tg16, push only) */
+    uint64_t          par_steps;               /* ranges filled by the four threads */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
     int               ix_publish_pending;      /* staged index: each rank publishes at the start of its kargs job */     /* "<stem>_big.bin" of dsv41_kernel_needs_big kernels: launches with M > PL_MAX_M */

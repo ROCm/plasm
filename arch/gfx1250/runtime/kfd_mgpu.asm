@@ -36,6 +36,7 @@
 ; (x in workgroups = grid_x / block_x, y, z) must be a whole number of clusters on every axis. Kernels see
 ; their place in the cluster in ttmp6 and can use the cluster barrier (s_barrier_signal/wait -3) and
 ; multicast TDM loads (descriptor group1 dword0[15:0] = mask of workgroups in the cluster).
+; kfd_mgpu_room(edi = n) -> eax = 1 if every GPU's selected ring has room for n more packets, else 0 (no wait, no kick)
 ; kfd_mgpu_kick_all -> void
 ; kfd_mgpu_sync_all -> rax (0 ok, -1 timeout)
 ; kfd_mgpu_ib_alloc(edi = gpu, rsi = bytes) -> rax = va (GTT coherent AQL packet buffer)
@@ -285,6 +286,7 @@ global kfd_mgpu_set_csbar_mode
 global kfd_mgpu_set_grid_yz
 global kfd_mgpu_set_cluster
 global kfd_mgpu_set_gpu_base
+global kfd_mgpu_room
 global kfd_mgpu_kick_all
 global kfd_mgpu_select_queue, kfd_mgpu_select_queue_all, kfd_mgpu_signal, kfd_mgpu_wait_sig
 global kfd_mgpu_signal_nobar
@@ -2965,6 +2967,49 @@ mgpu_now_ns:
     jae %3
 %endmacro
 
+; kfd_mgpu_room(edi = n) -> eax = 1 or 0. After a 1, up to n enqueues a GPU take the fast path of
+; mgpu_ring_reserve, so they neither wait nor kick: one host thread a GPU may then fill the queues
+; at the same time. The grant ends at the next kick, sync or queue selection, and all threads must
+; finish before that. 0 also when an enqueue would touch state that the GPUs share (profiler,
+; stamps) or go to a recording.
+; ----------------------------------------------------------------------------
+kfd_mgpu_room:
+    mov eax,[g_mgpu_fatal]
+    or eax,[g_prof_on]
+    or eax,[g_stamp_armed]
+    jnz .no
+    mov edi,edi
+    lea rsi,[g_gpus]
+    xor ecx,ecx
+.gpu:
+    cmp ecx,[g_n_gpus]
+    jae .yes
+    cmp dword [rsi + GpuCtx.ib_rec_mode],0
+    jne .no
+    mov rdx,[rsi + GpuCtx.va_ptrs]
+    mov rdx,[rdx + AMD_Q_READ_DISP_ID]
+    mov rax,[rsi + GpuCtx.wptr_val]
+    cmp rdx,rax
+    ja .no
+    add rax,rdi                         ; index behind the last of the n packets
+    jc .no
+    cmp rax,-MGPU_RING_HEADROOM
+    ja .no
+    sub rax,rdx
+    cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
+    ja .no
+    mov [rsi + GpuCtx.rd_cache],rdx     ; the reservations compare with this value
+    add rsi,GpuCtx_size
+    inc ecx
+    jmp .gpu
+.yes:
+    mov eax,1
+    ret
+.no:
+    xor eax,eax
+    ret
+
+; ----------------------------------------------------------------------------
 ; mgpu_ring_reserve(rbp = &g_gpus[gpu], r10 = index of the packet about to be
 ; written) -> waits until the CP has read far enough that slot r10 & MASK holds
 ; no unread packet. The enqueue paths never checked: a step that queued more than

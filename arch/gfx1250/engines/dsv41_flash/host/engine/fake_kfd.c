@@ -51,6 +51,9 @@ void kfd_mgpu_enqueue_sys(int gpu, void *desc, void *karg, uint32_t grid_x, uint
     log_enq((FakeEnq){gpu, desc, karg, grid_x, block_x, lds, 1});
 }
 int64_t kfd_mgpu_sync_all(void) { return 0; }
+int      fake_full;     /* 1: a ring has no room for the range */
+uint32_t fake_room_n;   /* packets a GPU of the last room question */
+int kfd_mgpu_room(uint32_t n) { fake_room_n = n; return !fake_full; }
 uint32_t fake_kicks, fake_kick_n[64];   /* fake_n (packets so far) at each kick, ring of 64 */
 void kfd_mgpu_kick_all(void) { fake_kick_n[fake_kicks % 64] = fake_n; fake_kicks++; }
 void kfd_mgpu_fini(void) {}
