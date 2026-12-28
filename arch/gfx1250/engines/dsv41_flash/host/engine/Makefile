@@ -28,10 +28,10 @@ SPLIT_SRC = dsv41_engine_text.c dsv41_engine.c fake_kfd.c text_objs.o ../offload
 SPLIT_LIB = $(OBJS) -lm -lpthread -lstdc++
 TSAN = -g -fsanitize=thread -Wno-tsan
 test_split: test_split.c test_engine_text.c $(SPLIT_SRC) $(ENGINE)
-	$(CC) $(CFLAGS) -I$(E24B) -o $@ test_split.c $(SPLIT_SRC) $(SPLIT_LIB)
-	$(CC) $(CFLAGS) -I$(E24B) $(TSAN) -o $@_tsan test_split.c $(SPLIT_SRC) $(SPLIT_LIB)
-	for m in 1 2 3 5; do $(CC) $(CFLAGS) -I$(E24B) -DEN_SPLIT_MUT=$$m -o $@_m$$m test_split.c $(SPLIT_SRC) $(SPLIT_LIB) || exit 1; done
-	for m in 1 2; do $(CC) $(CFLAGS) -I$(E24B) -DEN_PAR_MUT=$$m -o $@_p$$m test_split.c $(SPLIT_SRC) $(SPLIT_LIB) || exit 1; done
+	$(CC) $(CFLAGS) -I$(E24B) -DFAKE_KFD -o $@ test_split.c $(SPLIT_SRC) $(SPLIT_LIB)
+	$(CC) $(CFLAGS) -I$(E24B) -DFAKE_KFD $(TSAN) -o $@_tsan test_split.c $(SPLIT_SRC) $(SPLIT_LIB)
+	for m in 1 2 3 5; do $(CC) $(CFLAGS) -I$(E24B) -DFAKE_KFD -DEN_SPLIT_MUT=$$m -o $@_m$$m test_split.c $(SPLIT_SRC) $(SPLIT_LIB) || exit 1; done
+	for m in 1 2; do $(CC) $(CFLAGS) -I$(E24B) -DFAKE_KFD -DEN_PAR_MUT=$$m -o $@_p$$m test_split.c $(SPLIT_SRC) $(SPLIT_LIB) || exit 1; done
 STEP_ENVS = A=1 DSV41_SPLIT_LAYER=1 DSV41_SPLIT_LAYER=2 DSV41_EARLY_KICK=40
 # DSV41_PAR: bit 4 is refused with the split at layer 1, so that combination uses 3
 PAR_ENVS = "DSV41_SPLIT_LAYER=1 DSV41_PAR=3" "DSV41_SPLIT_LAYER=2 DSV41_PAR=7" "DSV41_EARLY_KICK=40 DSV41_PAR=7" "DSV41_PAR=1" "DSV41_PAR=2" "DSV41_PAR=4"
@@ -161,10 +161,10 @@ $(PLAN)/plan_all.o:
 	$(MAKE) -C ../smoke kfd_mgpu.o
 
 test_code_copies: test_code_copies.c fake_kfd.c fake_kfd.h $(ENGINE)
-	$(CC) $(CFLAGS) -o $@ test_code_copies.c fake_kfd.c $(OBJS) -lm -lpthread
+	$(CC) $(CFLAGS) -DFAKE_KFD -o $@ test_code_copies.c fake_kfd.c $(OBJS) -lm -lpthread
 
 test_lamport: test_lamport.c fake_kfd.c fake_kfd.h $(ENGINE)
-	$(CC) $(CFLAGS) -o $@ test_lamport.c fake_kfd.c $(OBJS) -lm -lpthread
+	$(CC) $(CFLAGS) -DFAKE_KFD -o $@ test_lamport.c fake_kfd.c $(OBJS) -lm -lpthread
 
 test_engine: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
 	$(CC) $(CFLAGS) -o $@ test_engine.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
