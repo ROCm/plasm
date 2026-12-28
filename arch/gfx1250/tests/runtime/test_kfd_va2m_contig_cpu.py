@@ -100,8 +100,11 @@ test_p2p_contig_flags:
     mov r12, rdi
     add r12, 4095
     and r12, -4096
+    sub rsp, 16
+    mov dword [rsp+12], KFD_ALLOC_VRAM_PUBLIC   ; the caller's allocation flags
 @P2P_CONTIG@
     mov eax, ecx
+    add rsp, 16
     pop r12
     ret
 
@@ -343,7 +346,7 @@ def test_kfd_consts_and_fallback_structure() -> None:
     retry = _block("m_alloc_one", "test r14d,KFD_MEM_CONTIGUOUS", ".alloc_ok")
     assert retry.index("and r14d,~KFD_MEM_CONTIGUOUS") < retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU")
     retry = _block("kfd_mgpu_alloc_vram_p2p", "test dword [rdx+36],KFD_MEM_CONTIGUOUS", ".p2p_alloc_ok")
-    assert retry.index("mov dword [rdx+36],KFD_ALLOC_VRAM_PUBLIC") < retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU")
+    assert retry.index("mov eax,[rsp+12]\n    mov dword [rdx+36],eax") < retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU")
 
 
 def test_kfd_va2m_and_contig_live_helpers(tmp_path: Path) -> None:
@@ -352,7 +355,7 @@ def test_kfd_va2m_and_contig_live_helpers(tmp_path: Path) -> None:
     contig = "cmp dword [g_vram_contig],0"
     shim_asm.write_text(
         SHIM_ASM.replace("@ALLOC_VRAM_CONTIG@", _block("kfd_mgpu_alloc_vram", contig, ".no_contig"))
-        .replace("@P2P_CONTIG@", _block("kfd_mgpu_alloc_vram_p2p", "mov ecx,KFD_ALLOC_VRAM_PUBLIC", ".p2p_no_contig"))
+        .replace("@P2P_CONTIG@", _block("kfd_mgpu_alloc_vram_p2p", "mov ecx,[rsp+12]", ".p2p_no_contig"))
         .replace("@INIT_OPTS@", _block("kfd_mgpu_init", "mov dword [g_va_2m],1", ".vram_contig_done"))
     )
     shim_o = tmp_path / "shim.o"
