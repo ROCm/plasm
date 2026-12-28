@@ -35,7 +35,8 @@ from pathlib import Path
 
 LLVM = Path(os.environ.get("LLVM_BIN", "/opt/rocm/llvm/bin"))
 VNOP = bytes.fromhex("0000007e")
-PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}\x7c.{4}", re.DOTALL)
+# The unused third operand is 0x00 or 0x7C, depending on the assembler.
+PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}[\x00\x7c].{4}", re.DOTALL)
 MC = ["-triple=amdgcn-amd-amdhsa", "-mcpu=gfx1250"]
 TENS_RE = re.compile(r"(?i)\btensor_(load_to_lds|store_from_lds)|\bG1250_TENSOR_(LOAD|STORE)\w*|\b0x?d071[04]001\b")
 NOPS_RE = re.compile(r"(?i)^\s*(v_nop\b|G1250_V_NOP\b|dd\s+0x7e000000\s*$|\.long\s+0x7e000000\s*$)")
@@ -124,8 +125,11 @@ def assemble(path, tmp, defs=(), pre_includes=()):
     err = []
     if not nasmish or suf == ".s":
         o = tmp / "a.o"
+        # Older assemblers do not know instprefsize(). The line sets a descriptor field only, the code stays the same.
+        src = re.sub(r"^\s*\.amdhsa_inst_pref_size\s.*$", "", txt, flags=re.MULTILINE)
         p = run(
-            [LLVM / "llvm-mc", *MC, "-filetype=obj", *[f"--defsym={d}" for d in defs], "-I", path.parent, path, "-o", o]
+            [LLVM / "llvm-mc", *MC, "-filetype=obj", *[f"--defsym={d}" for d in defs], "-I", path.parent, "-", "-o", o],
+            input=src.encode(),
         )
         if p.returncode == 0:
             return o.read_bytes(), "llvm-mc"

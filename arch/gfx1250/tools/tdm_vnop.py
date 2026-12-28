@@ -28,7 +28,8 @@ from pathlib import Path
 V_NOP = 0x7E000000
 V_NOP_BYTES = struct.pack("<I", V_NOP)
 TENSOR_MASK, TENSOR_BITS = 0xFFFFBFFF, 0xD0710001  # tensor_load_to_lds / tensor_store_from_lds, 3 words
-TENSOR_PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}\x7c.{4}", re.DOTALL)
+# The unused third operand is 0x00 or 0x7C, depending on the assembler.
+TENSOR_PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}[\x00\x7c].{4}", re.DOTALL)
 POSITION = ("s_getpc", "s_prefetch_inst", "s_call", "s_swappc", "s_setpc", "s_jump", "s_rfe")
 RSRC3_OFF = 44
 PREF_UNIT = 128
@@ -41,7 +42,7 @@ class Unsupported(ValueError):
 
 
 def is_tensor(words):
-    return len(words) == 3 and (words[0] & TENSOR_MASK) == TENSOR_BITS and (words[1] >> 24) == 0x7C
+    return len(words) == 3 and (words[0] & TENSOR_MASK) == TENSOR_BITS and (words[1] >> 24) in (0, 0x7C)
 
 
 def is_branch(words, text):

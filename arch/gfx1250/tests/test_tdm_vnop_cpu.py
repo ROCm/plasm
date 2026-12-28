@@ -292,7 +292,7 @@ def scan_tree(root, paths=()):
         for rel, defs, method, nbad, ntot, note, sample in ex.map(_run_one, jobs):
             total_tens += ntot
             total_bad += nbad
-            if method == "text" or nbad > 0:
+            if method == "text" or nbad > 0 or ntot == 0:  # a build without any means that the scan missed them
                 failures.append((rel, defs, method, nbad, ntot, note, sample))
     return len(jobs), total_bad, total_tens, failures
 
