@@ -531,6 +531,8 @@ kfd_mgpu_init:
     mov dword [g_va_log],1
     cmp byte [rax],'0'
     jne .va2m_done
+    cmp byte [rax+1],0
+    jne .va2m_done
     mov dword [g_va_2m],0
 .va2m_done:
     mov dword [g_vram_contig],1

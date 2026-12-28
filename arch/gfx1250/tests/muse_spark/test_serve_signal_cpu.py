@@ -23,7 +23,7 @@ def harness():
     # Retain the real connection table, signal setup, queue selection and drain.
     data = serve[: serve.index("section .text")]
     data = re.sub(r"^extern .*$", "", data, flags=re.MULTILINE)
-    data = data.replace('%include "plasm_prof.inc"', "%macro PROF_HOST 2\n%endmacro")
+    data = data.replace('%include "plasm_prof.inc"', "%macro PROF_HOST 2-3\n%endmacro")
     start = "sv_sig_handler:" if "sv_sig_handler:" in serve else "muse_serve_loop:"
     loop = serve[serve.index(start) : serve.index("section .note.GNU-stack")]
 
