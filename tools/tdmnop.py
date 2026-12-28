@@ -22,6 +22,7 @@ Exit codes:
   1  at least one tensor instruction lacks an immediate v_nop
   2  usage or I/O error
 """
+
 import json
 import os
 import re
@@ -34,7 +35,7 @@ from pathlib import Path
 
 LLVM = Path(os.environ.get("LLVM_BIN", "/opt/rocm/llvm/bin"))
 VNOP = bytes.fromhex("0000007e")
-PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}\x7c.{4}", re.S)
+PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}\x7c.{4}", re.DOTALL)
 MC = ["-triple=amdgcn-amd-amdhsa", "-mcpu=gfx1250"]
 TENS_RE = re.compile(r"(?i)\btensor_(load_to_lds|store_from_lds)|\bG1250_TENSOR_(LOAD|STORE)\w*|\b0x?d071[04]001\b")
 NOPS_RE = re.compile(r"(?i)^\s*(v_nop\b|G1250_V_NOP\b|dd\s+0x7e000000\s*$|\.long\s+0x7e000000\s*$)")
@@ -45,7 +46,7 @@ def find_nasm():
 
 
 def run(cmd, **kw):
-    return subprocess.run([str(c) for c in cmd], capture_output=True, **kw)
+    return subprocess.run([str(c) for c in cmd], capture_output=True, check=False, **kw)
 
 
 def decode_insn(b):
@@ -54,7 +55,11 @@ def decode_insn(b):
     txt = " ".join(f"0x{x:02x}" for x in b[:12])
     for n in (len(b[:12]), 8, 4):
         p = run([LLVM / "llvm-mc", "--disassemble", *MC], input=(" ".join(txt.split()[:n]) + "\n").encode())
-        ins = [l.strip() for l in p.stdout.decode(errors="replace").splitlines() if l.strip() and not l.strip().startswith(".")]
+        ins = [
+            l.strip()
+            for l in p.stdout.decode(errors="replace").splitlines()
+            if l.strip() and not l.strip().startswith(".")
+        ]
         if ins:
             return re.sub(r"\s+", " ", ins[0])
     return f"0x{struct.unpack('<I', b[:4])[0]:08x}"
@@ -81,7 +86,9 @@ def objdump_count(path):
     p = run([LLVM / "llvm-objdump", "-d", "--mcpu=gfx1250", "--no-show-raw-insn", path])
     if p.returncode:
         return None
-    ins = [l.split()[0] for l in p.stdout.decode(errors="replace").splitlines() if l.startswith(("\t", "  ")) and l.split()]
+    ins = [
+        l.split()[0] for l in p.stdout.decode(errors="replace").splitlines() if l.startswith(("\t", "  ")) and l.split()
+    ]
     idx = [i for i, x in enumerate(ins) if x.startswith(("tensor_load_to_lds", "tensor_store_from_lds"))]
     return len(idx), sum(1 for i in idx if i + 1 >= len(ins) or ins[i + 1] != "v_nop")
 
@@ -112,12 +119,14 @@ def assemble(path, tmp, defs=(), pre_includes=()):
     suf = path.suffix.lower()
     txt = path.read_text(errors="replace")
     nasmish = suf in (".asm", ".inc", ".mac", ".nasm") or re.search(
-        r"^\s*(%include|%macro|bits\s+64|dd\s+0x|db\s+0x)", txt, re.M
+        r"^\s*(%include|%macro|bits\s+64|dd\s+0x|db\s+0x)", txt, re.MULTILINE
     )
     err = []
     if not nasmish or suf == ".s":
         o = tmp / "a.o"
-        p = run([LLVM / "llvm-mc", *MC, "-filetype=obj", *[f"--defsym={d}" for d in defs], "-I", path.parent, path, "-o", o])
+        p = run(
+            [LLVM / "llvm-mc", *MC, "-filetype=obj", *[f"--defsym={d}" for d in defs], "-I", path.parent, path, "-o", o]
+        )
         if p.returncode == 0:
             return o.read_bytes(), "llvm-mc"
         err = p.stderr.decode(errors="replace").strip().splitlines()[0:1]
@@ -168,7 +177,7 @@ def check_file(path, defs=(), pre_includes=(), decode_details=True):
         with tempfile.TemporaryDirectory() as t:
             img, method = assemble(p, Path(t), defs=defs, pre_includes=pre_includes)
         if img is None:
-            return dict(file=shown, method="text", note=method, unit="line", hits=text_scan(p))
+            return dict(file=shown, method="text", note=method, unit="line", hits=text_scan(p))  # noqa: C408
         hits = scan_bytes(img, decode_details=decode_details)
     else:
         img, method = d, "object" if d[:4] == b"\x7fELF" else "raw"
@@ -177,7 +186,7 @@ def check_file(path, defs=(), pre_includes=(), decode_details=True):
             c = objdump_count(p)
             if c is not None and c != (len(hits), sum(not h[1] for h in hits)):
                 note = f"objdump disagrees: bad {c[1]} / total {c[0]}"
-    return dict(file=shown, method=method, note=note, unit="offset", hits=hits)
+    return dict(file=shown, method=method, note=note, unit="offset", hits=hits)  # noqa: C408
 
 
 def main(argv):

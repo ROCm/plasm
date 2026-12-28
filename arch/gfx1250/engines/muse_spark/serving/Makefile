@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 NASM      ?= nasm
@@ -146,6 +149,7 @@ CB_BINS   := \
 	$(BUILD)/k_cb_moe_dn_mxfp4_m32_persist.bin \
 	$(BUILD)/k_cb_df_dyn_conv_res_rmsnorm_fp8.bin \
 	$(BUILD)/k_cb_df_gqa_128_wmma_splitkv.bin \
+	$(BUILD)/k_cb_df_gqa_128_wmma_splitkv_v3_d.bin \
 	$(BUILD)/k_cb_df_gqa_splitkv_merge_fp8.bin \
 	$(BUILD)/k_cb_split_rtr_preexp_push_ag_bf16.bin \
 	$(BUILD)/k_cb_moe_norm_scatter_push_rs_bf16.bin \
@@ -177,6 +181,7 @@ ifeq ($(SPX_TP4),1)
 CB_BINS += \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_tr.bin \
+	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_tr16.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_core.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_zero.bin \
 	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst.bin \
@@ -687,4 +692,8 @@ $(BUILD)/k_cb_lamp_ag_attn_tail_bf16_pf_ac.bin: kernels/k_cb_lamp_ag_attn_tail_b
 
 $(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.bin: kernels/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.asm kernels/lamp_dbg.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_df_gqa_128_wmma_splitkv_v3_d.bin: kernels/k_cb_df_gqa_128_wmma_splitkv.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DDF_RNE_PACK $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@

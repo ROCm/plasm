@@ -28,14 +28,12 @@ from pathlib import Path
 V_NOP = 0x7E000000
 V_NOP_BYTES = struct.pack("<I", V_NOP)
 TENSOR_MASK, TENSOR_BITS = 0xFFFFBFFF, 0xD0710001  # tensor_load_to_lds / tensor_store_from_lds, 3 words
-TENSOR_PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}\x7c.{4}", re.S)
+TENSOR_PAT = re.compile(rb"\x01[\x00\x40]\x71\xd0.{3}\x7c.{4}", re.DOTALL)
 POSITION = ("s_getpc", "s_prefetch_inst", "s_call", "s_swappc", "s_setpc", "s_jump", "s_rfe")
 RSRC3_OFF = 44
 PREF_UNIT = 128
 EF_AMDGPU_MACH_GFX1250 = 0x49
-INSN_LINE_RE = re.compile(
-    r"^\s*(\S.*?)\s*//\s*([0-9A-Fa-f]{6,}):((?:\s+[0-9A-Fa-f]{8})+)(?:\s*<[^>]*>)?\s*$"
-)
+INSN_LINE_RE = re.compile(r"^\s*(\S.*?)\s*//\s*([0-9A-Fa-f]{6,}):((?:\s+[0-9A-Fa-f]{8})+)(?:\s*<[^>]*>)?\s*$")
 
 
 class Unsupported(ValueError):
@@ -162,15 +160,29 @@ def _wrap_amdgpu_elf(code):
     ehdr = struct.pack(
         "<16sHHIQQQIHHHHHH",
         b"\x7fELF\x02\x01\x01\x40\x02" + b"\x00" * 7,
-        1, 224, 1, 0, 0, sh_off, EF_AMDGPU_MACH_GFX1250, ehdr_sz, 0, 0, 64, 5, 2,
+        1,
+        224,
+        1,
+        0,
+        0,
+        sh_off,
+        EF_AMDGPU_MACH_GFX1250,
+        ehdr_sz,
+        0,
+        0,
+        64,
+        5,
+        2,
     )
-    shdrs = b"".join([
-        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-        struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, text_off, len(code), 0, 0, 4, 0),
-        struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0),
-        struct.pack("<IIQQQQIIQQ", 17, 2, 0, 0, sym_off, len(symtab), 4, 1, 8, 24),
-        struct.pack("<IIQQQQIIQQ", 25, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),
-    ])
+    shdrs = b"".join(
+        [
+            struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, text_off, len(code), 0, 0, 4, 0),
+            struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0),
+            struct.pack("<IIQQQQIIQQ", 17, 2, 0, 0, sym_off, len(symtab), 4, 1, 8, 24),
+            struct.pack("<IIQQQQIIQQ", 25, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),
+        ]
+    )
     return ehdr + code + shstrtab + strtab + pad + symtab + shdrs
 
 

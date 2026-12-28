@@ -26,7 +26,14 @@ verify assembles both files, decodes both images with llvm-objdump and walks the
   5. no tensor instruction is left without a v_nop; no v_nop was put inside an s_clause;
   6. the size named in the header comment is the new code size.
 Exit 0 only if everything holds. Environment: LLVM_BIN (/opt/rocm/llvm/bin), NASM."""
-import os, re, shutil, struct, subprocess, sys, tempfile
+
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 LLVM = Path(os.environ.get("LLVM_BIN", "/opt/rocm/llvm/bin"))
@@ -41,7 +48,7 @@ class Refuse(Exception):
 
 
 def run(cmd, **kw):
-    return subprocess.run([str(c) for c in cmd], capture_output=True, **kw)
+    return subprocess.run([str(c) for c in cmd], capture_output=True, check=False, **kw)
 
 
 def roots(path):
@@ -67,7 +74,19 @@ def assemble(path, defs=()):
         t = Path(t)
         if path.suffix in (".s", ".S"):
             o = t / "a.o"
-            p = run([LLVM / "llvm-mc", *MC, "-filetype=obj", *[f"--defsym={d}" for d in defs], "-I", path.parent, path, "-o", o])
+            p = run(
+                [
+                    LLVM / "llvm-mc",
+                    *MC,
+                    "-filetype=obj",
+                    *[f"--defsym={d}" for d in defs],
+                    "-I",
+                    path.parent,
+                    path,
+                    "-o",
+                    o,
+                ]
+            )
             if p.returncode:
                 raise Refuse("llvm-mc: " + p.stderr.decode(errors="replace").strip().splitlines()[0][-160:])
             b = t / "a.bin"
@@ -76,7 +95,10 @@ def assemble(path, defs=()):
                 raise Refuse("objcopy failed")
             return b.read_bytes()
         o = t / "n.bin"
-        p = run([NASM, "-f", "bin", *[f"-D{d}" for d in defs], *[f"-I{d}/" for d in roots(path)], "-o", o, path], cwd=path.parent)
+        p = run(
+            [NASM, "-f", "bin", *[f"-D{d}" for d in defs], *[f"-I{d}/" for d in roots(path)], "-o", o, path],
+            cwd=path.parent,
+        )
         if p.returncode or not o.exists():
             raise Refuse("nasm: " + p.stderr.decode(errors="replace").strip().splitlines()[0][-160:])
         return o.read_bytes()
@@ -86,7 +108,7 @@ def decode(img, base=0):
     """[(offset, [words], mnemonic, operands)] of img[base:], linear."""
     code = img[base:]
     if len(code) % 4:
-        code = code[:len(code) // 4 * 4]
+        code = code[: len(code) // 4 * 4]
     with tempfile.TemporaryDirectory() as t:
         t = Path(t)
         (t / "c.bin").write_bytes(code)
@@ -150,7 +172,9 @@ def verify(old, new, defs=(), quiet=False):
         raise Refuse("the bytes before the code differ")
     a, b = decode(A, ea), decode(B, eb)
     pref = ""
-    if ea and A[44:48] != B[44:48]:   # compute_pgm_rsrc3: only INST_PREF_SIZE (bits 4..11, units of 128 B of code) may follow the code size
+    if (
+        ea and A[44:48] != B[44:48]
+    ):  # compute_pgm_rsrc3: only INST_PREF_SIZE (bits 4..11, units of 128 B of code) may follow the code size
         ra, rb = struct.unpack_from("<I", A, 44)[0], struct.unpack_from("<I", B, 44)[0]
         pa, pb = (ra >> 4) & 0xFF, (rb >> 4) & 0xFF
         if (ra & ~0xFF0) != (rb & ~0xFF0) or not 0 < pb - pa <= (len(B) - len(A) + 127) // 128:
@@ -216,18 +240,39 @@ def verify(old, new, defs=(), quiet=False):
     m = re.search(r"(?im)^;.*\bcode (\d+) B", "\n".join(Path(new).read_text(errors="replace").splitlines()[:12]))
     if m:
         if int(m.group(1)) != len(B) - eb:
-            mo = re.search(r"(?im)^;.*\bcode (\d+) B", "\n".join(Path(old).read_text(errors="replace").splitlines()[:12]))
+            mo = re.search(
+                r"(?im)^;.*\bcode (\d+) B", "\n".join(Path(old).read_text(errors="replace").splitlines()[:12])
+            )
             if mo and int(mo.group(1)) == len(A) - ea:
                 raise Refuse("header says code %s B, the code is %d B" % (m.group(1), len(B) - eb))
             hdr = " header-size-was-already-off"
         else:
             hdr = " header-size-ok"
-    res = dict(tensor=tens, inserted=ins, branches=len(branches), moved=sum(1 for x, y in branches if x[1] != y[1]),
-               clause_tensor=cl_t, old=len(A) - ea, new=len(B) - eb, pref=pref)
+    res = dict(  # noqa: C408
+        tensor=tens,
+        inserted=ins,
+        branches=len(branches),
+        moved=sum(1 for x, y in branches if x[1] != y[1]),
+        clause_tensor=cl_t,
+        old=len(A) - ea,
+        new=len(B) - eb,
+        pref=pref,
+    )
     if not quiet:
-        print("PASS %s: %d tensor, %d v_nop inserted, %d branches same target (%d displacements changed), code %d -> %d B%s%s" % (
-            new, tens, ins, len(branches), res["moved"], res["old"], res["new"], hdr + pref,
-            (", %d tensor inside s_clause" % cl_t) if cl_t else ""))
+        print(
+            "PASS %s: %d tensor, %d v_nop inserted, %d branches same target (%d displacements changed), code %d -> %d B%s%s"
+            % (
+                new,
+                tens,
+                ins,
+                len(branches),
+                res["moved"],
+                res["old"],
+                res["new"],
+                hdr + pref,
+                (", %d tensor inside s_clause" % cl_t) if cl_t else "",
+            )
+        )
     return res
 
 
@@ -238,13 +283,20 @@ def fix_macro(inc):
     if "tdm-context-save-hazard" in t:
         print("already fixed:", inc)
         return
-    note = ("    dd 0x7E000000    ; v_nop: LLVM/gfx1250 compiler hazard rule (tdm-context-save-hazard)\n"
-            "                     ; immediately after tensor_load_to_lds / tensor_store_from_lds\n")
+    note = (
+        "    dd 0x7E000000    ; v_nop: LLVM/gfx1250 compiler hazard rule (tdm-context-save-hazard)\n"
+        "                     ; immediately after tensor_load_to_lds / tensor_store_from_lds\n"
+    )
     n = 0
-    for name in ("G1250_TENSOR_LOAD_TO_LDS", "G1250_TENSOR_LOAD_TO_LDS_D4", "G1250_TENSOR_STORE_FROM_LDS", "G1250_TENSOR_STORE_FROM_LDS_D4"):
+    for name in (
+        "G1250_TENSOR_LOAD_TO_LDS",
+        "G1250_TENSOR_LOAD_TO_LDS_D4",
+        "G1250_TENSOR_STORE_FROM_LDS",
+        "G1250_TENSOR_STORE_FROM_LDS_D4",
+    ):
         m = re.search(r"(?m)^%macro " + name + r" [^\n]*\n(?:(?!%endmacro)[^\n]*\n)*?(?=%endmacro)", t)
         if m:
-            t = t[:m.end()] + note + t[m.end():]
+            t = t[: m.end()] + note + t[m.end() :]
             n += 1
     if not n:
         raise Refuse("no tensor macro in " + str(inc))
@@ -368,7 +420,9 @@ def fix_dd(path, defs=()):
             for o, v in dpatch.items():
                 if p0 <= o < p0 + size:
                     toks[o - p0] = "0x%02x" % v
-            out.append(re.match(r"\s*", head).group(0) + "db " + ", ".join(toks) + head[len(head.rstrip()):] + sep + com)
+            out.append(
+                re.match(r"\s*", head).group(0) + "db " + ", ".join(toks) + head[len(head.rstrip()) :] + sep + com
+            )
             continue
         if words is None or p0 < e0:
             out.append(line)
@@ -388,20 +442,24 @@ def fix_dd(path, defs=()):
                     new.append("0x7e000000")
         ind = re.match(r"\s*", head).group(0)
         lab = re.match(r"\s*([.\w$@]+:\s*)?", head).group(0)
-        body = lab + ("" if lab.strip() == "" else "") + "dd " + ", ".join(new)
+        body = lab + "dd " + ", ".join(new)
         if new == toks:
             body = head.rstrip()
         m = re.match(r"(\s*)([0-9a-f]{4,8}):(\s*)(.*)$", com)
         listing = bool(sep and m)
         if listing:
             com = "%s%0*x:%s%s" % (m.group(1), len(m.group(2)), nmap[p0] - e0, m.group(3), m.group(4))
-        pad = head[len(head.rstrip()):] if new == toks else "    "
+        pad = head[len(head.rstrip()) :] if new == toks else "    "
         out.append(body + (pad + ";" + com if sep else ""))
         if p0 in patch and listing and len(toks) == 1:
             out[-1] = ("@BR", len(out) - 1, p0, out[-1])
         if extra:
             o = p0 + size
-            out.append(ind + "dd 0x7e000000" + (("    ; %0*x: v_nop" % (len(m.group(2)), nmap[o] - e0 - 4)) if listing else "    ; v_nop"))
+            out.append(
+                ind
+                + "dd 0x7e000000"
+                + (("    ; %0*x: v_nop" % (len(m.group(2)), nmap[o] - e0 - 4)) if listing else "    ; v_nop")
+            )
     # branch comments from the new disassembly
     final = [x[3] if isinstance(x, tuple) else x for x in out]
     hdr = re.compile(r"(?i)^(;.*\bcode )(\d+)( B)")
@@ -436,9 +494,13 @@ def fix_pref(path, defs=()):
     ins = decode(img, 256)
     grown = 4 * sum(1 for k, i in enumerate(ins) if is_tensor(i) and k + 1 < len(ins) and ins[k + 1][1] == [VNOP])
     r3 = struct.unpack_from("<I", img, 44)[0]
-    cur, want, before = (r3 >> 4) & 0xFF, min(255, (len(img) - 256 + 127) // 128), min(255, (len(img) - 256 - grown + 127) // 128)
+    cur, want, before = (
+        (r3 >> 4) & 0xFF,
+        min(255, (len(img) - 256 + 127) // 128),
+        min(255, (len(img) - 256 - grown + 127) // 128),
+    )
     if cur == want or cur != before:
-        return None   # right already, or never followed the code size (padding after the code, a generator's own number)
+        return None  # right already, or never followed the code size (padding after the code, a generator's own number)
     new = (r3 & ~0xFF0) | (want << 4)
     lines = path.read_text().split("\n")
     hits = []
@@ -446,11 +508,11 @@ def fix_pref(path, defs=()):
         code = l.split(";")[0]
         m = re.match(r"(\s*G1250_KERNEL_DESC_FULL\s+(?:[^,]+,){5}\s*)(0x[0-9a-fA-F]+|\d+)(\s*,.*)$", code)
         if m and int(m.group(2), 0) == r3:
-            hits.append((n, m.group(1) + "0x%08x" % new + m.group(3) + l[len(code):]))
+            hits.append((n, m.group(1) + "0x%08x" % new + m.group(3) + l[len(code) :]))
             continue
         m = re.match(r"(\s*dd\s+)(0x[0-9a-fA-F]+|\d+)(\s*)$", code)
         if m and int(m.group(2), 0) == r3 and "rsrc3" in l:
-            hits.append((n, m.group(1) + "0x%08x" % new + m.group(3) + l[len(code):]))
+            hits.append((n, m.group(1) + "0x%08x" % new + m.group(3) + l[len(code) :]))
     if len(hits) != 1:
         raise Refuse("descriptor word compute_pgm_rsrc3 = 0x%x found %d times in the source" % (r3, len(hits)))
     lines[hits[0][0]] = hits[0][1]
@@ -482,7 +544,7 @@ def main(a):
     while "-D" in a:
         k = a.index("-D")
         defs.append(a[k + 1])
-        del a[k:k + 2]
+        del a[k : k + 2]
     explicit = "--explicit" in a
     a = [x for x in a if not x.startswith("--")]
     rc = 0
@@ -508,10 +570,18 @@ def main(a):
                     elif k == "dd":
                         n = fix_dd(f, defs)
                     elif k == "macro" and explicit:
-                        n = fix_lines(f, r"G1250_TENSOR_(LOAD_TO|STORE_FROM)_LDS", r"G1250_V_NOP\b|dd\s+0x7[eE]000000\s*$", "G1250_V_NOP")
+                        n = fix_lines(
+                            f,
+                            r"G1250_TENSOR_(LOAD_TO|STORE_FROM)_LDS",
+                            r"G1250_V_NOP\b|dd\s+0x7[eE]000000\s*$",
+                            "G1250_V_NOP",
+                        )
                     elif k == "macro":
                         w = fix_pref(f, defs)
-                        print("macro source (v_nop from the shared macro)%s: %s" % ("" if w is None else ", instruction prefetch size -> %d" % w, f))
+                        print(
+                            "macro source (v_nop from the shared macro)%s: %s"
+                            % ("" if w is None else ", instruction prefetch size -> %d" % w, f)
+                        )
                         continue
                     else:
                         print("no tensor instruction:", f)

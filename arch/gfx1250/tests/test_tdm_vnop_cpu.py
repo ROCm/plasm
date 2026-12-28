@@ -13,6 +13,7 @@ Enforces the gfx1250 tdm-context-save-hazard rule across:
 Run directly (`python3 -I arch/gfx1250/tests/test_tdm_vnop_cpu.py [--root DIR] [PATHS...]`)
 or under pytest. Exits non-zero if any tensor instruction lacks an immediate v_nop.
 """
+
 import argparse
 import concurrent.futures
 import os
@@ -25,12 +26,10 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "arch" / "gfx1250" / "tools"))
 
-import tdmnop  # noqa: E402
-import tdm_vnop  # noqa: E402
+import tdm_vnop
+import tdmnop
 
-TENSOR_SRC_RE = re.compile(
-    r"tensor_load_to_lds|tensor_store_from_lds|G1250_TENSOR_|0x[dD]071[04]001"
-)
+TENSOR_SRC_RE = re.compile(r"tensor_load_to_lds|tensor_store_from_lds|G1250_TENSOR_|0x[dD]071[04]001")
 
 # Extra define / pre-include sets built by repo Makefiles for TDM-containing sources.
 EXTRA_VARIANTS = {
@@ -79,10 +78,66 @@ EXTRA_VARIANTS = {
         (("MS_SPX_TP4", "STAGES=2", "TILE_K=512", "SCALE_MODE=3", "FE_OPT=1", "CUT1_EPI=1", "CUT2_HOIST=1"), ()),
     ],
     "arch/gfx1250/engines/muse_spark/serving/kernels/k_cb_moe_dn_mxfp4_persist_v10.asm": [
-        (("MS_SPX_TP4", "STAGES=2", "TILE_K=512", "SCALE_MODE=2", "WS_PAD=1", "PERSIST_WGS=1024", "FE_OPT=1", "EP_FAST=1", "HOIST_TDM=1", "USE_ADD64=1"), ()),
-        (("MS_SPX_TP4", "STAGES=2", "TILE_K=512", "SCALE_MODE=3", "WS_PAD=0", "PERSIST_WGS=1024", "FE_OPT=1", "EP_FAST=1", "HOIST_TDM=1", "USE_ADD64=1"), ()),
-        (("MS_SPX_TP4", "STAGES=2", "TILE_K=512", "SCALE_MODE=2", "WS_PAD=0", "PERSIST_WGS=1280", "FE_OPT=1", "EP_FAST=0", "HOIST_TDM=0", "USE_ADD64=0"), ()),
-        (("MS_SPX_TP4", "STAGES=2", "TILE_K=512", "SCALE_MODE=3", "WS_PAD=0", "PERSIST_WGS=1280", "FE_OPT=1", "EP_FAST=1", "HOIST_TDM=1", "USE_ADD64=1"), ()),
+        (
+            (
+                "MS_SPX_TP4",
+                "STAGES=2",
+                "TILE_K=512",
+                "SCALE_MODE=2",
+                "WS_PAD=1",
+                "PERSIST_WGS=1024",
+                "FE_OPT=1",
+                "EP_FAST=1",
+                "HOIST_TDM=1",
+                "USE_ADD64=1",
+            ),
+            (),
+        ),
+        (
+            (
+                "MS_SPX_TP4",
+                "STAGES=2",
+                "TILE_K=512",
+                "SCALE_MODE=3",
+                "WS_PAD=0",
+                "PERSIST_WGS=1024",
+                "FE_OPT=1",
+                "EP_FAST=1",
+                "HOIST_TDM=1",
+                "USE_ADD64=1",
+            ),
+            (),
+        ),
+        (
+            (
+                "MS_SPX_TP4",
+                "STAGES=2",
+                "TILE_K=512",
+                "SCALE_MODE=2",
+                "WS_PAD=0",
+                "PERSIST_WGS=1280",
+                "FE_OPT=1",
+                "EP_FAST=0",
+                "HOIST_TDM=0",
+                "USE_ADD64=0",
+            ),
+            (),
+        ),
+        (
+            (
+                "MS_SPX_TP4",
+                "STAGES=2",
+                "TILE_K=512",
+                "SCALE_MODE=3",
+                "WS_PAD=0",
+                "PERSIST_WGS=1280",
+                "FE_OPT=1",
+                "EP_FAST=1",
+                "HOIST_TDM=1",
+                "USE_ADD64=1",
+            ),
+            (),
+        ),
     ],
     "arch/gfx1250/engines/muse_spark/serving/kernels/k_cb_moe_gu_e1.asm": [
         (("MS_SPX_TP4", "DEDUP_SC=1", "TDM3=0", "DSWAIT=0", "HOIST_PROLOGUE=0"), ()),
@@ -144,7 +199,7 @@ def test_tdm_vnop_rewriter():
     total, bad = tdm_vnop.check_bytes(orig)
     assert total == 1 and bad == [4], (total, bad)
 
-    fixed, rows, added = tdm_vnop.add_vnop(orig, insts)
+    fixed, _rows, added = tdm_vnop.add_vnop(orig, insts)
     assert added == 1 and len(fixed) == len(orig) + 4
     total2, bad2 = tdm_vnop.check_bytes(fixed)
     assert total2 == 1 and bad2 == [], (total2, bad2)
