@@ -83,6 +83,16 @@ static void flush(Dsv41Http *h, Dsv41HttpConn *c) {
     }
 }
 
+#ifdef DSV41_WITH_STEP1
+#include "step1_early.h"
+/* In the middle of a step. Also ends the response after the last token; the poll's own flush then has nothing left. */
+void dsv41_http_flush_req(void *ctx, uint64_t req_id) {
+    Dsv41Http *h = ctx;
+    Dsv41HttpConn *c = by_req(h, req_id);
+    if (c) flush(h, c);
+}
+#endif
+
 /* minimal JSON: an int array and scalars by key (the proxy's fixed request shape) */
 static const char *key(const char *b, const char *k) {
     char pat[64];

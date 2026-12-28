@@ -7,6 +7,7 @@
 #include "c1_pack.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <immintrin.h>
 #include <omp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -17,13 +18,13 @@
 #include <unistd.h>
 extern const char *const step1_pack_l_names[C1_L_COUNT];
 enum { NL = 40, ACT = 768, HID = 5120, STAGE = HID*2048, CHUNK = 16 << 20, HEAD_T = 101, ROPE_R = 65536 };
-enum { RAW, HOST, COLS, F32, HILO, GATEF, SHARED, EXPERT, HEAD, EGATE, ZERO, ROPE };
+enum { RAW, HOST, COLS, F32, HILO, GATEF, SHARED, EXPERT, HEAD, EGATE, ZERO, ROPE, TILE };
 typedef struct { char *name; const uint8_t *p; size_t n; } Ten;
 typedef struct { void *m; size_t n; } Map;
 typedef struct { int kind, rank; uint64_t d[4]; const uint8_t *s[6]; size_t n, a, b; } Job;
 typedef struct {
     const Step1PackOpt *o; int dry, bad, nl; unsigned ranks; char *err; size_t cap;
-    Ten *ten; size_t nten, cten; Map *map; size_t nmap; Job *job; size_t njob, cjob; uint64_t dev[4];
+    Ten *ten; size_t nten, cten; Map *map; size_t nmap; Job *job; size_t njob, cjob; uint64_t dev[4]; size_t tiled, ntiled;
 } P;
 static void fail(P *p, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void fail(P *p, const char *fmt, ...) {                                               /* the first error is kept; safe in threads */
@@ -91,6 +92,10 @@ static uint64_t key(At *a, const char *k, size_t bytes) { char n[40]; int i = st
 static void copy(At *a, const char *k, const uint8_t *s, size_t n) { raw(a->p, RAW, a->r, key(a, k, n), s, n); }
 static void two(At *a, const char *k, const uint8_t *x, size_t nx, const uint8_t *y, size_t ny) { uint64_t d = key(a, k, nx + ny); raw(a->p, RAW, a->r, d, x, nx); raw(a->p, RAW, a->r, d + nx, y, ny); }
 static void cols(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t from, size_t n) { Job *j; uint64_t d = key(a, k, rows*n); if (a->p->bad) return; j = job(a->p, COLS, a->r); j->d[0] = d; j->s[0] = s + from; j->n = rows; j->a = row; j->b = n; }
+/* one weight [N][K], the rows from x (stride row) and, for wqkv, y: preshuffled or as before. Whole 16-row bands, so two parts are two jobs. */
+static int shuf(const At *a) { return a->p->o->tile16 && a->l < NL; }
+static void tile(At *a, uint64_t d, const uint8_t *s, size_t rows, size_t row, size_t n) { if (a->p->bad) return; Job *j = job(a->p, TILE, a->r); j->d[0] = d; j->s[0] = s; j->n = rows; j->a = row; j->b = n; }
+static void weight(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t n) { uint64_t d = key(a, k, rows*n); a->p->ntiled++; tile(a, d, s, rows, row, n); }
 static void f32(At *a, const char *k, const uint8_t *s, size_t n, size_t pad) { uint64_t d = key(a, k, pad*4); if (a->p->bad) return; Job *j = job(a->p, F32, a->r); j->d[0] = d; j->s[0] = s; j->a = n; j->n = pad; }
 static void hyper(At *a, const char *pre, const char *kind) {                                /* residual mix: f32 = hi + lo, both bf16 */
     P *p = a->p; char h[8], l[8], s[8], b[8]; snprintf(h, 8, "%sfnh", pre); snprintf(l, 8, "%sfnl", pre); snprintf(s, 8, "%shsc", pre); snprintf(b, 8, "%shbs", pre);
@@ -105,12 +110,17 @@ static int chooser(int l) { return l < 24 ? owner(l) : l < 28 ? 24 : l < 32 ? 28
 static void layer(At *a) {
     P *p = a->p; const size_t r = (size_t)a->r, E = a->l < NL ? 384 : 128;
     /* attention: q_lora rows then kv rows, whole; heads 16 r .. + 15; output groups 2 r, 2 r + 1; their columns of the last projection */
-    two(a, "wqkv", G(1280*HID, "attn.wq_a.weight"), 1280*HID, G(512*HID, "attn.wkv.weight"), 512*HID);
+    const uint8_t *qa = G(1280*HID, "attn.wq_a.weight"), *kv = G(512*HID, "attn.wkv.weight");
+    if (!shuf(a)) two(a, "wqkv", qa, 1280*HID, kv, 512*HID);
+    else { uint64_t dk = key(a, "wqkv", 1792*HID); p->ntiled++; tile(a, dk, qa, 1280, HID, HID); tile(a, dk + 1280*HID, kv, 512, HID, HID); }
     two(a, "wqkv_s", G(40*160, "attn.wq_a.scale"), 40*160, G(16*160, "attn.wkv.scale"), 16*160);
     const uint8_t *q = G(32768*1280, "attn.wq_b.weight"), *qs = G(1024*40, "attn.wq_b.scale"), *g = G(8192*4096, "attn.wo_a.weight"), *gs = G(256*128, "attn.wo_a.scale"), *k = G(256, "attn.attn_sink");
     if (p->bad) return;
-    copy(a, "wqb", q + r*8192*1280, 8192*1280); copy(a, "wqb_s", qs + r*256*40, 256*40); copy(a, "woa", g + r*2048*4096, 2048*4096); copy(a, "woa_s", gs + r*64*128, 64*128); copy(a, "sink", k + r*64, 64);
-    cols(a, "wob", G(HID*8192, "attn.wo_b.weight"), HID, 8192, r*2048, 2048); cols(a, "wob_s", G(160*256, "attn.wo_b.scale"), 160, 256, r*64, 64);
+    if (shuf(a)) weight(a, "wqb", q + r*8192*1280, 8192, 1280, 1280); else copy(a, "wqb", q + r*8192*1280, 8192*1280);
+    copy(a, "wqb_s", qs + r*256*40, 256*40); if (shuf(a)) weight(a, "woa", g + r*2048*4096, 2048, 4096, 4096); else copy(a, "woa", g + r*2048*4096, 2048*4096);
+    copy(a, "woa_s", gs + r*64*128, 64*128); copy(a, "sink", k + r*64, 64);
+    const uint8_t *ob = G(HID*8192, "attn.wo_b.weight"); if (shuf(a) && !p->bad) weight(a, "wob", ob + r*2048, HID, 8192, 2048); else cols(a, "wob", ob, HID, 8192, r*2048, 2048);
+    cols(a, "wob_s", G(160*256, "attn.wo_b.scale"), 160, 256, r*64, 64);
     f32(a, "qnw", G(2560, "attn.q_norm.weight"), 1280, 1792); f32(a, "kvnw", G(1024, "attn.kv_norm.weight"), 512, 512);
     /* FFN front and router; gatef = router rows with the FFN norm folded in */
     hyper(a, "", "ffn"); const uint8_t *nw = G(2*HID, "ffn_norm.weight"), *gt = G(E*2*HID, "ffn.gate.weight");
@@ -122,7 +132,8 @@ static void layer(At *a) {
     if (!p->bad) { Job *j = job(p, SHARED, a->r); j->d[0] = d; memcpy(j->s, s, sizeof s); j->a = r*576; }
     key(a, "mw13", E*1280*2560); key(a, "ms13", E*40*5120); key(a, "mw2", E*5120*320); key(a, "ms2", E*160*640);
     if (a->l >= 2 && a->l < NL && chooser(a->l) == a->l) {
-        copy(a, "iqw", G(4096*1280, "attn.indexer.wq_b.weight"), 4096*1280); copy(a, "iqws", G(128*40, "attn.indexer.wq_b.scale"), 128*40); copy(a, "iww", G(32*2*HID, "attn.indexer.weights_proj.weight"), 32*2*HID);
+        const uint8_t *iq = G(4096*1280, "attn.indexer.wq_b.weight"); if (shuf(a)) weight(a, "iqw", iq, 4096, 1280, 1280); else copy(a, "iqw", iq, 4096*1280);
+        copy(a, "iqws", G(128*40, "attn.indexer.wq_b.scale"), 128*40); copy(a, "iww", G(32*2*HID, "attn.indexer.weights_proj.weight"), 32*2*HID);
         if (owner(a->l) == a->l) {
             const uint8_t *c = G(512*2*HID, "attn.compressor.wkv.weight");
             if (ratio(a->l) == 2) two(a, "cwkv", c, 512*2*HID, G(512*2*HID, "attn.compressor.wgate.weight"), 512*2*HID); else copy(a, "cwkv", c, 512*2*HID);
@@ -206,6 +217,8 @@ static int pack(const Job *j, uint8_t *t, Out o[4]) {                           
     switch (j->kind) {
     case RAW: case HOST: o[0] = (Out){j->d[0], j->s[0], j->n}; return 1;
     case ZERO: memset(t, 0, j->n); o[0] = (Out){j->d[0], t, j->n}; return 1;
+    case TILE: for (size_t i = 0; i < j->n/16; i++) for (size_t k = 0; k < j->b/16; k++) for (size_t y_ = 0; y_ < 16; y_++) memcpy(t + ((i*(j->b/16) + k)*16 + y_)*16, j->s[0] + (i*16 + y_)*j->a + k*16, 16);
+        o[0] = (Out){j->d[0], t, j->n*j->b}; return 1;
     case COLS: for (size_t i = 0; i < j->n; i++) memcpy(t + i*j->b, j->s[0] + i*j->a, j->b); o[0] = (Out){j->d[0], t, j->n*j->b}; return 1;
     case F32: for (size_t i = 0; i < j->n; i++) { float f = 0; if (i < j->a) { memcpy(&x, j->s[0] + 2*i, 2); f = c1_bf(x); } memcpy(t + 4*i, &f, 4); } o[0] = (Out){j->d[0], t, 4*j->n}; return 1;
     case HILO: { uint16_t *h = (uint16_t *)(void *)t, *l = h + 128*HID; memset(t, 0, 4*128*HID);
@@ -224,20 +237,33 @@ static int pack(const Job *j, uint8_t *t, Out o[4]) {                           
     }
     return -1;
 }
-static void put(P *p, const Job *j, const Out *o, int n) {
+/* a TILE job's bytes as the device holds them against the file, by the address rule of the kernels (attention.py ld_ps_base / ld_ps_at: row band n0, K step ks of 128 bytes,
+ * lane, 32-byte part c). t: host room for them; the memory may be write combined, so it is read in whole lines. */
+__attribute__((target("avx512f"))) static size_t tile_bad(const Job *j, uint8_t *t) {
+    const size_t n = j->n*j->b; const uint8_t *d = (const uint8_t *)(uintptr_t)j->d[0]; size_t bad = 0; if (((uintptr_t)d | (uintptr_t)t | n) & 63) return n;
+    _mm_mfence(); for (size_t i = 0; i < n; i += 64) _mm512_store_si512((void *)(t + i), _mm512_stream_load_si512((void *)(uintptr_t)(d + i)));
+    for (size_t n0 = 0; n0 < j->n; n0 += 16) for (size_t ks = 0; ks < j->b/128; ks++) for (size_t lane = 0; lane < 32; lane++) for (size_t c = 0; c < 4; c++)
+        bad += memcmp(t + ((n0/16)*(j->b/128) + ks)*2048 + (lane/16)*256 + (lane%16)*16 + 512*c, j->s[0] + (n0 + lane%16)*j->a + ks*128 + (lane/16)*16 + c*32, 16) != 0;
+    return bad;
+}
+static void put(P *p, const Job *j, const Out *o, int n, uint8_t *t) {
     if (n < 0) { fail(p, "host memory"); return; }
     for (int i = 0; i < n && !__atomic_load_n(&p->bad, __ATOMIC_RELAXED); i++) {      /* another writer may have failed */
         if (j->kind == HOST) { memcpy((void *)(uintptr_t)o[i].d, o[i].s, o[i].n); continue; }
         if (p->o->mem.write(p->o->mem.ctx, j->rank, (void *)(uintptr_t)o[i].d, o[i].s, o[i].n)) fail(p, "rank %d: write of %zu bytes to %p failed", j->rank, o[i].n, (void *)(uintptr_t)o[i].d);
     }
+    if (j->kind == TILE && !__atomic_load_n(&p->bad, __ATOMIC_RELAXED)) {
+        const size_t b = tile_bad(j, t); if (b) fail(p, "rank %d: preshuffled weight at %p: %zu parts read back differ from the checkpoint", j->rank, (void *)(uintptr_t)j->d[0], b);
+        __atomic_fetch_add(&p->tiled, j->n*j->b, __ATOMIC_RELAXED);
+    }
 }
 static void work(P *p) {
     const int nt = p->o->threads > 0 ? p->o->threads : omp_get_max_threads(); size_t done = 0, sum = 0, all = 0; struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    uint8_t *t = NULL; if (posix_memalign((void **)&t, 4096, (size_t)nt*STAGE)) { fail(p, "host memory"); return; }
+    const size_t room_ = p->o->tile16 ? 2*(size_t)STAGE : STAGE; uint8_t *t = NULL; if (posix_memalign((void **)&t, 4096, (size_t)nt*room_)) { fail(p, "host memory"); return; }
     if (p->o->mem.write_threads) {
         #pragma omp parallel for num_threads(nt) schedule(dynamic, 1) reduction(+: sum)
         for (size_t i = 0; i < p->njob; i++) {
-            Out o[4]; if (__atomic_load_n(&p->bad, __ATOMIC_RELAXED)) continue; int n = pack(&p->job[i], t + (size_t)omp_get_thread_num()*STAGE, o); put(p, &p->job[i], o, n); for (int k = 0; k < n; k++) sum += o[k].n;
+            Out o[4]; if (__atomic_load_n(&p->bad, __ATOMIC_RELAXED)) continue; uint8_t *mine = t + (size_t)omp_get_thread_num()*room_; int n = pack(&p->job[i], mine, o); put(p, &p->job[i], o, n, mine + STAGE); for (int k = 0; k < n; k++) sum += o[k].n;
         }
         all = sum;
     } else {
@@ -245,12 +271,13 @@ static void work(P *p) {
         for (done = 0; done < p->njob && !p->bad; done += (size_t)nt) {
             int m = p->njob - done < (size_t)nt ? (int)(p->njob - done) : nt;
             #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
-            for (int i = 0; i < m; i++) n[i] = pack(&p->job[done + (size_t)i], t + (size_t)i*STAGE, o[i]);
-            for (int i = 0; i < m; i++) { put(p, &p->job[done + (size_t)i], o[i], n[i]); for (int k = 0; k < n[i]; k++) all += o[i][k].n; }
+            for (int i = 0; i < m; i++) n[i] = pack(&p->job[done + (size_t)i], t + (size_t)i*room_, o[i]);
+            for (int i = 0; i < m; i++) { put(p, &p->job[done + (size_t)i], o[i], n[i], t + (size_t)i*room_ + STAGE); for (int k = 0; k < n[i]; k++) all += o[i][k].n; }
         }
         free(o); free(n);
     }
     free(t); clock_gettime(CLOCK_MONOTONIC, &b); double s = (double)(b.tv_sec - a.tv_sec) + 1e-9*(double)(b.tv_nsec - a.tv_nsec); if (!p->bad) say(p, "weights written: %.2f GB in %.1f s, %d threads", (double)all/1e9, s, nt);
+    if (!p->bad && p->o->tile16) say(p, "preshuffled (16, 16): %zu weights of the target layers, %.2f GB, read back and equal to the checkpoint", p->ntiled, (double)p->tiled/1e9);
 }
 static int run(const Step1PackOpt *o, Step1PackRank *out, int dry, uint64_t dev[4], char *err, size_t cap) {
     P p = {.o = o, .dry = dry, .err = err, .cap = cap}; if (err && cap) *err = 0;

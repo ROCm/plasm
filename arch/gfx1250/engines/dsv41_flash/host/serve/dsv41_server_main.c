@@ -35,6 +35,7 @@
 #include "fake_kfd.h"
 #endif
 #ifdef DSV41_WITH_STEP1
+#include "step1_early.h"
 #include "step1_main.h"
 #include "step1_mem.h"
 #endif
@@ -483,7 +484,7 @@ int main(int argc, char **argv) {
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
         "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID", "DSV41_WQB_IN",
 #ifdef DSV41_WITH_STEP1
-        "DSV41_STEP1",
+        "DSV41_STEP1", "DSV41_STEP1_WIDEN_ACTIVE",
 #endif
     };
     for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
@@ -1031,8 +1032,14 @@ int main(int argc, char **argv) {
 #ifdef DSV41_WITH_STEP1
     const char *s1_env = getenv("DSV41_STEP1");   /* a lone request decodes in one launch per rank (step1/step1_main.h) */
     const int s1_on = s1_env && !strcmp(s1_env, "1");
+    const char *s1_wa_env = getenv("DSV41_STEP1_WIDEN_ACTIVE");   /* waiting requests do not count as a second one */
+    const uint32_t s1_widen_active = s1_wa_env && !strcmp(s1_wa_env, "1");
+    if (s1_widen_active && (!s1_on || sched_max_run != 1u)) {
+        fprintf(stderr, "server: DSV41_STEP1_WIDEN_ACTIVE=1 requires DSV41_STEP1=1 and --max-running 1\n");
+        return 2;
+    }
     char s1_err[512] = "";
-    Step1MainArgs s1 = {.pages = pages, .plain = plain, .synth = synth, .conf_sched = conf_sched, .host_pages = host_pages, .kv4 = (uint32_t)dsv41_kv4(), .fast_host = step_fast_host};
+    Step1MainArgs s1 = {.pages = pages, .plain = plain, .synth = synth, .conf_sched = conf_sched, .host_pages = host_pages, .kv4 = (uint32_t)dsv41_kv4(), .fast_host = step_fast_host, .widen_active = s1_widen_active};
     snprintf(s1.rot_spec, sizeof s1.rot_spec, "%s", step_rot ? step_rot : "0,0,0,0");
     if (step_rot && strlen(step_rot) == 7) for (int r = 0; r < 4; r++) s1.fixed_rot[r] = step_rot[2*r] - '0';
     if (s1_on && step1_main_check(&s1, s1_err, sizeof s1_err)) { fprintf(stderr, "server: DSV41_STEP1=1: %s\n", s1_err); return 2; }
@@ -1239,6 +1246,9 @@ int main(int argc, char **argv) {
     }
 #endif
     if (dsv41_http_init(&hs, &sv, (uint16_t)port, &why)) { fprintf(stderr, "server: http: %s\n", why); return 1; }
+#ifdef DSV41_WITH_STEP1
+    dsv41_serve_early_flush(dsv41_http_flush_req, &hs);
+#endif
     const char *rbud = getenv("DSV41_HTTP_READ_BUDGET");   /* opt-in: extra request-body bytes read per poll */
     if (rbud && *rbud) {
         hs.read_budget = strtoull(rbud, NULL, 0);

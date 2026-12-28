@@ -920,6 +920,20 @@ static int gpu4_enqueue_wt_copy(void *vctx, int rank, uint64_t wt_desc_va) {
     return 0;
 }
 
+static int gpu4_enqueue_hi_copy(void *vctx, int rank, uint64_t hi_desc_va) {
+    Step1Gpu4Ctx *ctx = (Step1Gpu4Ctx *)vctx;
+    if (!ctx || !ctx->initialized || !ctx->hi_kfd.initialized) return -1;
+    if (!ctx->allow_peer_gpu_writes) return -1;
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+    if (rank < 0 || rank >= (int)STEP1_GPU4_RANKS) return -1;
+    if (hi_desc_va != (uint64_t)(uintptr_t)ctx->hi_kfd.rk[rank].hi_desc_va) return -1;
+    if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
+    if (step1_hi_kfd_enqueue(&ctx->hi_kfd, rank, hi_desc_va) != 0) return -1;
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+    ctx->dispatches_hi++;
+    return 0;
+}
+
 static int gpu4_kick_and_sync(void *vctx) {
     Step1Gpu4Ctx *ctx = (Step1Gpu4Ctx *)vctx;
     if (!ctx || !ctx->initialized || !ctx->allow_peer_gpu_writes) return -1;
@@ -927,6 +941,7 @@ static int gpu4_kick_and_sync(void *vctx) {
     /* Check g_mgpu_fatal before kick_all() so a dropped packet never kicks peer ranks */
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
     ctx->kfd.kick_all(ctx->kfd_ctx);
+    if (ctx->after_kick) ctx->after_kick(ctx->after_kick_ctx);
     if (ctx->kfd.sync_all(ctx->kfd_ctx) != 0) return -1;
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
     if (ctx->check_guards_on_sync) {
@@ -948,6 +963,10 @@ static void populate_bridge_rank(Step1Gpu4Ctx *ctx, int r) {
     br->cyc_va      = buf_va(rk, "cyc");
     br->fp_va       = buf_va(rk, "fptab");
     br->tp_va       = buf_va(rk, "tptab");
+    br->mid8_va     = buf_va(rk, "mid8");
+    br->qr8_va      = buf_va(rk, "qr8");
+    br->ypart_va    = buf_va(rk, "ypart");
+    br->y8_va       = buf_va(rk, "y8");
     br->tpep_va     = buf_va(rk, "tpep");
     br->tids_va     = buf_va(rk, "tids");
     br->dids_va     = buf_va(rk, "dids");
@@ -1197,6 +1216,32 @@ int step1_gpu4_init(Step1Gpu4Ctx *ctx,
         memcpy(g_bound_set_digests, cur_digests, sizeof(cur_digests));
         g_bound_set_valid = 1;
     }
+    return 0;
+}
+
+int step1_gpu4_init_hi_copy(Step1Gpu4Ctx *ctx,
+                            const char *hi_obj_path, const char *hi_expected_sha256_hex,
+                            char *err, size_t err_cap) {
+    if (!ctx || !ctx->initialized || !hi_obj_path || !*hi_obj_path) {
+        set_err(err, err_cap, "null/uninitialized argument to step1_gpu4_init_hi_copy");
+        return -1;
+    }
+    Step1WtKfdOps hi_ops;
+    hi_ops.alloc_vram_coarse = ctx->kfd.alloc_vram_coarse;
+    hi_ops.alloc_vram_exec   = ctx->kfd.alloc_vram_exec;
+    hi_ops.enqueue_sys       = ctx->kfd.enqueue_sys;
+    if (step1_hi_kfd_init(&ctx->hi_kfd, &hi_ops, ctx->kfd_ctx, ctx->gpu_map,
+                          hi_obj_path, hi_expected_sha256_hex, err, err_cap) != 0)
+        return -1;
+    for (int r = 0; r < (int)STEP1_GPU4_RANKS; ++r) {
+        const uint64_t hi_exec = ((ctx->hi_kfd.rk[r].image_bytes + 4095ull) & ~4095ull) + STEP1_HI_KFD_EXEC_GUARD;
+        const uint64_t hi_desc_sz = (sizeof(Step1HiDesc) + 4095u) & ~(size_t)4095u;
+        ctx->rk[r].bytes_by_class[STEP1_GPU4_MEM_EXEC_VRAM]   += hi_exec;
+        ctx->rk[r].bytes_by_class[STEP1_GPU4_MEM_COARSE_VRAM] += hi_desc_sz + 4096u;
+        ctx->bridge_ranks[r].hi_desc_va = (uint64_t)(uintptr_t)ctx->hi_kfd.rk[r].hi_desc_va;
+    }
+    ctx->bridge_ops.enqueue_hi_copy = gpu4_enqueue_hi_copy;
+    ctx->bridge_ops.hi_ctx          = ctx;
     return 0;
 }
 

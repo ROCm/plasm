@@ -42,7 +42,7 @@ def loaded(b):
 
 def check(path):
     b, bad = open(path, "rb").read(), []  # noqa: SIM115
-    copy = "wt_copy" in os.path.basename(path)
+    copy = "_copy" in os.path.basename(path)
     s = sections(b)
     text = b[s[".text"][4] : s[".text"][4] + s[".text"][5]]
     note = b[s[".note"][4] : s[".note"][4] + s[".note"][5]]

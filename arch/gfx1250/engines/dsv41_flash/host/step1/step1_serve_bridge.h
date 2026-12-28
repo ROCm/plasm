@@ -13,6 +13,7 @@
 
 #include "step1_handoff.h"
 #include "step1_wt_kernel.h"
+#include "step1_hi_kernel.h"
 #include "step1_c1.h"
 
 #include <stddef.h>
@@ -63,6 +64,8 @@ typedef struct {
     void       *handoff_ctx;
     int  (*enqueue_wt_copy)(void *ctx, int rank, uint64_t wt_desc_va); /* optional 1-launch GPU write-through */
     void       *wt_ctx;       /* context passed to enqueue_wt_copy (if NULL, ops_ctx is passed) */
+    int  (*enqueue_hi_copy)(void *ctx, int rank, uint64_t hi_desc_va); /* optional 1-launch GPU handoff-in */
+    void       *hi_ctx;       /* context passed to enqueue_hi_copy (if NULL, ops_ctx is passed) */
 } Step1BridgeOps;
 
 /* Per-rank device buffer pointers owned by the single-launch step (FP4 main KV).
@@ -83,6 +86,7 @@ typedef struct {
     uint64_t   cyc_va;        /* cycle/code-end scratch (131,072 B, zeroed on init / object change) */
     uint64_t   fp_va;         /* C1Fp device table VA */
     uint64_t   tp_va;         /* C1Tp device table VA */
+    uint64_t   mid8_va, qr8_va, ypart_va, y8_va; /* local TP4 scratch bases */
     uint64_t   tpep_va;       /* step epoch int32[4] VA (strictly monotonic) */
     uint64_t   tids_va;       /* [6] uint32 input tokens VA */
     uint64_t   dids_va;       /* [5] uint32 draft tokens VA */
@@ -106,6 +110,7 @@ typedef struct {
     uint64_t   ctx_rsin_va;   /* [6][32] f32 draft context RoPE sin VA (required when run_draft) */
     uint64_t   mids_va;       /* [5] int32 next draft tokens VA (required when run_draft) */
     uint64_t   wt_desc_va;    /* Step1WtDesc device VRAM buffer (required if enqueue_wt_copy != NULL) */
+    uint64_t   hi_desc_va;    /* Step1HiDesc device VRAM buffer (required if enqueue_hi_copy != NULL) */
     uint64_t   outsl_va;      /* device VRAM C1Outputs VA (required & != outh if enqueue_wt_copy != NULL) */
     C1Outputs *outh;          /* pinned coherent host outputs (2-slot pair, zero D2H) */
     Step1RingSwa  ring_swa;   /* 43 MXFP8 flat rings [slots * 133] */
@@ -173,6 +178,7 @@ typedef struct {
     uint64_t        handoffs_out;
     uint64_t        write_through_rows;
     uint64_t        wt_kernel_launches; /* count of single-launch GPU write-through invocations */
+    uint64_t        hi_kernel_launches; /* count of single-launch GPU handoff-in invocations */
 
     /* Per-rank cluster rotation (off / fixed / vote / probe), independent of fast_host. */
     int             rot_mode;           /* 0=off, 1=fixed, 2=vote, 3=probe */
@@ -186,7 +192,7 @@ typedef struct {
     uint64_t        rot_changes;
 
     /* Fast host prep (delta btab, one-time constants, compact plan writes), independent of rot. */
-    int             fast_host;          /* 0=legacy full upload, 1=delta btab + one-time constants */
+    int             fast_host;          /* 0=full upload, 1=delta btab + one-time constants */
     int             const_inputs_valid;
     uint32_t        const_step_slot;
     uint32_t        const_num_slots;
@@ -200,7 +206,20 @@ typedef struct {
     uint64_t        btab_delta_writes;
     uint64_t        btab_delta_bytes;
     uint64_t        btab_full_writes;
+    /* early tokens (step1_early.h), off while early_tokens is NULL */
+    int           (*early_tokens)(void *ctx, const int32_t *tok, uint32_t n);
+    void           *early_ctx;
+    uint32_t        early_armed, early_forced, early_vocab;   /* of the step in flight */
+    uint32_t        early_n;                                  /* its tokens handed out, 0: none */
+    int32_t         early_tok[6];
+    uint64_t        early_steps, early_missed;
 } Step1ServeBridge;
+
+/* One look at the host copies of the step in flight. n (1..6) tokens in tok when all four ranks show the same complete
+ * result, 0 when not (yet), -1 when a rank's STOP word is set or a finished result is not usable. */
+int step1_bridge_early_look(Step1ServeBridge *b, int32_t tok[6]);
+/* Between the doorbells and the wait: looks until the result is there, at most limit_ns, and hands it out once. */
+void step1_bridge_early_wait(Step1ServeBridge *b, uint64_t limit_ns);
 
 enum {
     STEP1_ROT_OFF   = 0,

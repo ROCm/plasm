@@ -6,6 +6,7 @@
 #include "dsv41_serve.h"
 #ifdef DSV41_WITH_STEP1
 #include "step1_synth.h"
+#include "step1_early.h"
 #endif
 #include "dsv41_rows.h"   /* DSV41_DRAFT_MAX, DSV41_DRAFT_VERIFY_M */
 #if DSV41_DRAFT_MAX > 64
@@ -248,6 +249,26 @@ static int put_token(Dsv41Serve *s, uint32_t slot, uint32_t t) {
     return stop;
 }
 
+#ifdef DSV41_WITH_STEP1
+/* Early tokens: the bridge calls this inside step1_bridge_run, for the request of that step. */
+static struct {
+    void (*flush)(void *ctx, uint64_t req_id);
+    void *flush_ctx;
+    uint32_t armed, slot, n;   /* n: tokens of this step that went out already */
+    int stop;
+} g_early;
+void dsv41_serve_early_flush(void (*flush)(void *ctx, uint64_t req_id), void *ctx) { g_early.flush = flush; g_early.flush_ctx = ctx; }
+int dsv41_serve_early_tokens(void *ctx, const int32_t *tok, uint32_t n) {
+    Dsv41Serve *s = ctx;
+    if (!g_early.armed) return -1;
+    g_early.armed = 0;
+    const uint64_t id = s->reqs[g_early.slot].req_id;
+    for (uint32_t q = 0; q < n && !g_early.stop; ++q, ++g_early.n) g_early.stop = put_token(s, g_early.slot, (uint32_t)tok[q]);
+    if (g_early.flush) g_early.flush(g_early.flush_ctx, id);
+    return 0;
+}
+#endif
+
 /* Synthetic acceptance length al / 100 tokens per verify, the anchor counted as one. Minimum variance:
  * floor(al / 100) tokens, and one more with the probability that is left (3.51: 3 or 4 tokens, .49 / .51).
  * A deterministic SplitMix64 draw per request and position keeps the
@@ -295,7 +316,11 @@ static int run_group(Dsv41Serve *s, const Item *it, uint32_t n, uint32_t verifie
             Step1BridgeResult sres;
             const uint32_t forced = s->synthetic_al
                 ? dsv41_synthetic_len(s->synthetic_al, s->synthetic_seed, st->id, start0, rows0) : 0;
-            if (step1_bridge_run(s->step1, &req, &sres, why, s->synthetic_al, forced) != 0) return -1;
+            const uint32_t before = s->emitted[slot0];
+            g_early.armed = 1; g_early.slot = slot0; g_early.n = 0; g_early.stop = 0;
+            const int brc = step1_bridge_run(s->step1, &req, &sres, why, s->synthetic_al, forced);
+            g_early.armed = 0;
+            if (brc != 0) return -1;
             if (forced) {
                 s->synthetic_full_runs++;
                 s->synthetic_full_accepted += sres.accepted;
@@ -314,9 +339,8 @@ static int run_group(Dsv41Serve *s, const Item *it, uint32_t n, uint32_t verifie
             st->prior    = sres.prior_slot_next;
             memcpy(st->history.history, sres.engram_hist_next, sizeof(st->history.history));
             st->anchor   = sres.next_draft[0];
-            const uint32_t before = s->emitted[slot0];
-            int stop = 0;
-            for (uint32_t q = 0; q < sres.accepted && !stop; ++q)
+            int stop = g_early.stop;                       /* the bridge compared the early tokens with sres.emitted */
+            for (uint32_t q = g_early.n; q < sres.accepted && !stop; ++q)
                 stop = put_token(s, slot0, sres.emitted[q]);
             for (uint32_t q = 0; q < SV_DRAFT_B; ++q) s->draft[slot0][q] = sres.next_draft[q];
             s->n_draft[slot0] = sres.n_draft_next;

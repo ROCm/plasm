@@ -20,6 +20,7 @@
 #include "step1_c1.h"
 #include "step1_serve_bridge.h"
 #include "step1_wt_kfd.h"
+#include "step1_hi_kfd.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -179,10 +180,14 @@ typedef struct {
     void            *kfd_ctx;
     Step1Gpu4Rank    rk[STEP1_GPU4_RANKS];
     Step1WtKfdCtx    wt_kfd;                /* loaded step1_wt_copy_kernel on all 4 ranks */
+    Step1HiKfdCtx    hi_kfd;                /* optional loaded step1_hi_copy_kernel on all 4 ranks */
     Step1BridgeRank  bridge_ranks[STEP1_GPU4_RANKS];
     Step1BridgeOps   bridge_ops;
+    void           (*after_kick)(void *ctx);  /* optional: runs between the doorbells and the wait (early tokens) */
+    void            *after_kick_ctx;
     uint64_t         dispatches_target;
     uint64_t         dispatches_wt;
+    uint64_t         dispatches_hi;
     uint64_t         dispatches_draft;
     uint64_t         guard_checks_passed;
 } Step1Gpu4Ctx;
@@ -260,6 +265,11 @@ int step1_gpu4_init(Step1Gpu4Ctx *ctx,
                     int allow_peer_gpu_writes,
                     char *err, size_t err_cap);
 
+/* Optional 1-launch GPU handoff-in copy kernel loader (call after step1_gpu4_init, before bind_bridge). */
+int step1_gpu4_init_hi_copy(Step1Gpu4Ctx *ctx,
+                            const char *hi_obj_path, const char *hi_expected_sha256_hex,
+                            char *err, size_t err_cap);
+
 /* Preferred entry point: loads the required 9-object manifest file and calls step1_gpu4_init(). */
 int step1_gpu4_init_manifest(Step1Gpu4Ctx *ctx,
                              const Step1Gpu4KfdOps *kfd, void *kfd_ctx,
@@ -276,6 +286,7 @@ int step1_gpu4_check_guards(Step1Gpu4Ctx *ctx, char *err, size_t err_cap);
 
 /* Clear format-sensitive tagged buffers (ypart, qr8, cyc, recv) across all 4 ranks on
  * code-object format switch and mark bridge cyc_dirty. Returns 0 on success. */
+
 int step1_gpu4_clear_format_bufs(Step1Gpu4Ctx *ctx, Step1ServeBridge *bridge);
 
 /* Walk every non-value pointer in all 4 ranks' C1Fp/C1Tp/C1Ctx tables + wt_copy/outsl wiring.

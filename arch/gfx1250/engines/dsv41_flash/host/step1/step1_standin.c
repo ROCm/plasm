@@ -9,6 +9,7 @@
  * table or a pointer table gets wrong stops the server in the next step of either path.
  *
  *   DSV41_DRY_STEP1_FAULT=KIND:N   from one-launch step N on: timeout, stop, diverge, guard, dropcopy (copy kernel does nothing), tail (wrong compressor input), lasttail (only in the step before the length limit), nostamp (a group without exit stamp)
+ *   DSV41_DRY_STEP1_DRAFT_US=N     the wait lasts N us longer than the target (early tokens: N < 1,000,000)
  *   DSV41_DRY_STEP1_MISS=R:L:KEY   the weight KEY of layer L is missing on rank R
  */
 #ifdef SV_DRY
@@ -34,6 +35,7 @@ static struct {
     void *wait_ctx;
     Pkt q[4][8];
     U nq[4], kicks;
+    int ran, ran_rc;      /* early tokens: the ranks ran at the doorbell */
     char fault[16];
     unsigned long fault_at;
     unsigned long long steps, rows_engine, checked_swa, checked_comp, checked_tail, hist[7], odd_in, wrap, both_sides;
@@ -81,7 +83,8 @@ static int enq(int sys, int gpu, void *desc, void *karg, uint32_t grid, uint32_t
 }
 static int enq_cl(void *c, int gpu, void *d, void *k, uint32_t g, uint32_t b, uint32_t l) { (void)c; return enq(0, gpu, d, k, g, b, l); }
 static int enq_sy(void *c, int gpu, void *d, void *k, uint32_t g, uint32_t b, uint32_t l) { (void)c; return enq(1, gpu, d, k, g, b, l); }
-static void kick(void *c) { (void)c; D.kicks++; }
+static int run_all(void);
+static void kick(void *c) { (void)c; D.kicks++; if (D.g && D.g->after_kick) { D.ran = 1; D.ran_rc = run_all(); } }
 static int yes(void *c) { (void)c; return 1; }
 static int no(void *c) { (void)c; return 0; }
 
@@ -170,18 +173,30 @@ static int run_rank(int r, int fault) {
     const Step1BridgeRank *k = &D.b->rank[r];
     const Step1Gpu4Rank *g = &D.g->rk[r];
     const Pkt *p = D.q[r];
-    if (D.nq[r] != 3) return bad("rank %d: %u packets, want target, copy, draft", r, D.nq[r]);
+    int pi = 0;
+    if (D.nq[r] == 4) {
+        if (!D.g->hi_kfd.initialized || !p[0].sys || p[0].desc != D.g->hi_kfd.rk[r].desc_va ||
+            p[0].grid != STEP1_HI_WGS * STEP1_HI_THREADS || p[0].block != STEP1_HI_THREADS || p[0].lds ||
+            p[0].wt != k->hi_desc_va)
+            return bad("rank %d: handoff-in copy packet", r);
+        Step1HiDesc hd = *DEV(Step1HiDesc, p[0].wt);
+        if (step1_hi_copy_cpu_exec(&hd)) return bad("rank %d: handoff-in copy kernel", r);
+        pi = 1;
+    } else if (D.nq[r] != 3) {
+        return bad("rank %d: %u packets, want [hi_copy,] target, copy, draft", r, D.nq[r]);
+    }
+    const Pkt *tp = p + pi;
     const int32_t want_rot = (D.b->rot_mode == STEP1_ROT_PROBE && !D.b->rot_locked[r])
                              ? (int32_t)(D.b->rot_probe_step & 3)
                              : D.b->rot[r];
     for (int i = 0; i < 3; i += 2) {
-        const C1Args *a = &p[i].args;
-        if (p[i].sys || p[i].desc != g->obj[i / 2].desc_va || p[i].grid != C1_GROUPS * C1_THREADS || p[i].block != (C1_THREADS | C1_CLUSTER << 16) || p[i].lds != C1_LDS)
+        const C1Args *a = &tp[i].args;
+        if (tp[i].sys || tp[i].desc != g->obj[i / 2].desc_va || tp[i].grid != C1_GROUPS * C1_THREADS || tp[i].block != (C1_THREADS | C1_CLUSTER << 16) || tp[i].lds != C1_LDS)
             return bad("rank %d packet %d: wrong object or shape", r, i);
         for (int q = 0; q < 4; ++q) if (a->recv[q] != D.b->rank[q].recv_va) return bad("rank %d: receive buffer %d", r, q);
         if (a->lo || a->hi != 40 || a->rot != want_rot || a->fp != k->fp_va || a->tp != k->tp_va || a->cnt != k->cnt_va || !(a->scale > .0441f && a->scale < .0442f)) return bad("rank %d: arguments (rot=%d want=%d)", r, a->rot, want_rot);
     }
-    if (!p[1].sys || p[1].desc != D.g->wt_kfd.rk[r].desc_va || p[1].grid != 46 * 64 || p[1].block != 64 || p[1].lds || p[1].wt != k->wt_desc_va) return bad("rank %d: copy packet", r);
+    if (!tp[1].sys || tp[1].desc != D.g->wt_kfd.rk[r].desc_va || tp[1].grid != 46 * 64 || tp[1].block != 64 || tp[1].lds || tp[1].wt != k->wt_desc_va) return bad("rank %d: copy packet", r);
 
     /* everything below comes from device memory; the server's own token list is only the truth to compare with */
     const Step1RingOwner *ow = &D.b->owner[0];
@@ -249,7 +264,7 @@ static int run_rank(int r, int fault) {
     *k->outh = *dev;
     /* copy kernel */
     if (fault != 5) {
-        Step1WtDesc d = *DEV(Step1WtDesc, p[1].wt);
+        Step1WtDesc d = *DEV(Step1WtDesc, tp[1].wt);
         if (step1_wt_copy_cpu_exec(&d)) return bad("rank %d: copy kernel", r);
         if ((fault == 6 || (fault == 7 && pos0 + acc + 12 > D.b->max_pos)) && ((pos0 + acc + 1) & 1)) for (int o = 0; o < 3; ++o) {   /* page and ring: a hand-off repairs the page from the ring */
             memset(D.a.km->prev_v[r][o] + d.dst_prior_slot * 2048ull, 0, 4);
@@ -260,7 +275,7 @@ static int run_rank(int r, int fault) {
     for (U i = 0; i < 5; ++i) { const U pos = pos0 + acc + 2 + i; DEV(int32_t, k->mids_va)[i] = (int32_t)((TOK(pos) + (mix(pos, tok[0], 1, 0) % 4 == 0)) % SV_VOCAB); }
 #undef TOK
     DEV(int32_t, k->tpep_va)[0] += 2;
-    const int32_t run_rot = p[0].args.rot;
+    const int32_t run_rot = tp[0].args.rot;
     const uint32_t span_ticks = D.has_dry_best
                                 ? (run_rot == D.dry_best[r] ? 150000u : 200000u + 5000u * (uint32_t)(run_rot & 3))
                                 : 199000u;
@@ -283,9 +298,8 @@ static int run_rank(int r, int fault) {
     if (fault == 11 && r == 0) *DEV(uint8_t, k->mids_va + 4096 + 4096 + 60000) = 0;        /* behind the guard of a step buffer */
     return 0;
 }
-static int sync_all(void *c) {
+static int run_all(void) {
     static const char *const kind[] = {"", "timeout", "stop", "diverge", "guard", "dropcopy", "tail", "lasttail", "nostamp", "weighttail", "pooltail", "bufside"};
-    (void)c;
     int f = 0;
     D.steps++;
     if (D.fault_at && D.steps >= D.fault_at) for (int i = 1; i < 12; ++i) if (!strcmp(D.fault, kind[i])) f = i;
@@ -293,6 +307,14 @@ static int sync_all(void *c) {
     int rc = 0;
     for (int r = 0; r < 4 && !rc; ++r) rc = run_rank(r, f);
     memset(D.nq, 0, sizeof D.nq);
+    return rc;
+}
+static int sync_all(void *c) {
+    (void)c;
+    const char *us = getenv("DSV41_DRY_STEP1_DRAFT_US");   /* the time the copy and the draft take behind the target */
+    const int rc = D.ran ? D.ran_rc : run_all();
+    D.ran = 0;
+    if (us && *us) { const struct timespec w = {0, atol(us) * 1000l}; nanosleep(&w, NULL); }
     return rc;
 }
 
