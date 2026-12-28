@@ -132,7 +132,7 @@ dsv41_server: $(SRV_DEPS) ../smoke/kfd_mgpu.o
 # The server with the one-launch decode step (DSV41_STEP1=1, off by default; ../step1). Every allocation of the runtime goes
 # through step1_mem.c, which keeps a filled tail behind each buffer. The weight packer needs AVX-512.
 S1 = ../step1
-S1_SRC = $(addprefix $(S1)/,step1_main.c step1_serve_bridge.c step1_gpu4.c step1_gpu4_elf.c step1_handoff.c step1_mem.c step1_wt_kernel.c step1_wt_kfd.c)
+S1_SRC = $(addprefix $(S1)/,step1_main.c step1_serve_bridge.c step1_gpu4.c step1_gpu4_elf.c step1_handoff.c step1_mem.c step1_wt_kernel.c step1_wt_kfd.c step1_hi_kernel.c step1_hi_kfd.c)
 S1_FLAGS = $(SRV_FLAGS) -std=gnu11 -DDSV41_WITH_STEP1 -I$(S1) -fopenmp
 S1_LINK = -lstdc++ -lm -lpthread -Wl,--wrap=kfd_mgpu_alloc_vram -Wl,--wrap=kfd_mgpu_alloc_vram_p2p -Wl,--wrap=kfd_mgpu_alloc_shared
 $(S1)/build/pack_%.o: $(S1)/step1_%.c $(wildcard $(S1)/*.h)

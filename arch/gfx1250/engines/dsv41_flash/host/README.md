@@ -150,11 +150,18 @@ contain this code.
   through receive buffers in peer memory (`kfd_mgpu_alloc_vram_p2p_fine`).
 - The engine keeps prefill, every step with two or more requests, and positions above `DSV41_STEP1_MAX_POS`. A request
   changes sides at any step. KV and index pools are shared, only the window rings and the compressor state are copied.
-- The kernels read their own weight layout: the server loads a second copy of the weights.
+- The kernels read their own weight layout: the server loads a second copy of the weights. The target reads the attention and
+  index weights of the 40 layers in tiles of 16 rows by 16 bytes; the loader reads them back and compares them with the checkpoint.
+- The kernels mark their blocks in LDS and local memory with 24-bit step tags. The server clears the tagged memory every 4096 steps, long
+  before a tag repeats. A host program without this reset must not run them.
 - An error, a lost packet or a time-out ends the server. Nothing is tried again. A changed guard page ends it within the
   first `DSV41_STEP1_GUARD_STEPS` steps (64 if unset); later changes are reported at shutdown with exit code 1.
 - `--step1-rot` sets which cluster of groups does which share of the work, by rank: four digits with commas (`0,0,0,0`), `vote` or `probe`.
   `--step1-fast-host 1` uploads only the changed part of the page table and of the step's constants.
+- `DSV41_STEP1_EARLY_TOKENS=1` sends the tokens as soon as the target has written the same result on all four ranks, and not after the
+  draft. `DSV41_STEP1_GPU_HANDOFF_IN=1` lets a small kernel (`k_dsv41_step1_hi_copy.s`, 175 groups of 64 threads, no LDS) copy the window
+  rows and compressor state when a request comes to the step; it needs `DSV41_STEP1_HI_SHA`. `DSV41_STEP1_WIDEN_ACTIVE=1` with
+  `--max-running 1` keeps a running request in the one-launch step while others wait. All three are off by default.
   The other variables are listed in `step1/step1_main.h`.
 
 `k_dsv41_step1_target.s` and `k_dsv41_step1_draft.s` hold all four ranks (`.if RANK`). `make -C step1 check` tests the objects: no

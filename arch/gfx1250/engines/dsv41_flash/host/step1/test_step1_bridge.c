@@ -36,6 +36,8 @@ typedef struct {
     C1Outputs outsl;
     C1Outputs outh;
     Step1WtDesc wt_desc;
+    Step1HiDesc hndesc;
+    uint8_t  mid8[36 * 6 * 18 * 72], qr8[24576 + 40 * 6 * 64], ypart[6 * 16 * 8 * 256], y8[32768 + 4 * 6 * 16 * 64];
 } MockRankMem;
 
 typedef struct {
@@ -145,6 +147,10 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
         ranks[r].tcom_va     = (uint64_t)(uintptr_t)k->tcom;
         ranks[r].mbest_va    = (uint64_t)(uintptr_t)k->mbest;
         ranks[r].cyc_va      = (uint64_t)(uintptr_t)k->cyc;
+        ranks[r].mid8_va     = (uint64_t)(uintptr_t)k->mid8;
+        ranks[r].qr8_va      = (uint64_t)(uintptr_t)k->qr8;
+        ranks[r].ypart_va    = (uint64_t)(uintptr_t)k->ypart;
+        ranks[r].y8_va       = (uint64_t)(uintptr_t)k->y8;
         ranks[r].fp_va       = (uint64_t)(uintptr_t)k->fp;
         ranks[r].tp_va       = (uint64_t)(uintptr_t)k->tp;
         ranks[r].tpep_va     = (uint64_t)(uintptr_t)k->tpep;
@@ -411,6 +417,127 @@ static void test_fast_host_and_rollback(void) {
     printf("PASS test_fast_host_and_rollback (exact equivalence, p=12->15 rollback, remap, synth transitions, 1M delta)\n");
 }
 
+/* The tagged scratch is cleared before step 0 and every 4096 steps, never in between, and not below the tagged part. */
+static void test_short_tags(void) {
+    static Step1ServeBridge b;
+    static MockCtx m;
+    setup_bridge(&b, &m, 1);
+    b.ops.handoff_copy = dummy_copy;
+    static const uint32_t at[] = {0, 1, 4095, 4096, 4097};
+    for (uint32_t n = 0; n < sizeof at / sizeof at[0]; ++n) {
+        const uint32_t step = at[n];
+        b.steps_run = step;
+        for (int r = 0; r < 4; ++r) {
+            MockRankMem *k = &m.rk[r];
+            memset(k->mid8, 0xA5, sizeof k->mid8);
+            memset(k->qr8, 0xA5, sizeof k->qr8);
+            memset(k->ypart, 0xA5, sizeof k->ypart);
+            memset(k->y8, 0xA5, sizeof k->y8);
+        }
+        Step1BridgeReq rq;
+        Step1BridgeResult res;
+        const char *why = NULL;
+        const uint32_t draft[6] = {44, 100, 101, 102, 103, 104};
+        fill_req(&rq, 0, 7, 100 + 3 * n, g_bt_swa, 8, draft);
+        assert(step1_serve_bridge_step(&b, &rq, &res, &why) == 0);
+        const uint8_t want = step % 4096 ? 0xA5 : 0;
+        for (int r = 0; r < 4; ++r) {
+            const MockRankMem *k = &m.rk[r];
+            for (size_t i = 0; i < sizeof k->mid8; ++i) assert(k->mid8[i] == want);
+            for (size_t i = 0; i < sizeof k->qr8; ++i) assert(k->qr8[i] == (i < 24576 ? 0xA5 : want));
+            for (size_t i = 0; i < sizeof k->ypart; ++i) assert(k->ypart[i] == want);
+            for (size_t i = 0; i < sizeof k->y8; ++i) assert(k->y8[i] == (i < 32768 ? 0xA5 : want));
+        }
+    }
+}
+
+static int32_t g_stop[4];
+static int get_stop(void *c, int r, void *dst, uint64_t va, size_t n) { (void)c; (void)va; memcpy(dst, &g_stop[r], n); return 0; }
+
+/* The 9 host words of each rank arrive in any order: no tokens before the last needed word, exactly the step's tokens after
+ * it, and none at all with STOP set, one rank different or a wrong forced count. */
+static void test_early_look(void) {
+    static Step1ServeBridge b;
+    static C1Outputs o[4];
+    typedef struct { int32_t *at, v; int need; } Word;
+    srand(7);
+    b.ops.get_dev = get_stop;
+    b.early_vocab = 129280;
+    for (int r = 0; r < 4; ++r) b.rank[r].outh = &o[r];
+    for (int it = 0; it < 50000; ++it) {
+        const uint32_t os = (uint32_t)it & 1u;
+        const int f = rand() % 6, kind = it % 8;   /* 5: stop, 6: a rank differs, 7: wrong forced count, else good */
+        int32_t t[6], got[6];
+        Word w[36];
+        int n = 0, open = 0;
+        for (int i = 0; i < 6; ++i) t[i] = i <= f ? rand() % 129280 : -1;
+        b.out_slot = os;
+        b.early_forced = kind == 7 ? (uint32_t)(f + 1) % 6 + 1 : it & 2 ? (uint32_t)f + 1 : 0;
+        memset(o, 0xFF, sizeof o);
+        for (int r = 0; r < 4; ++r) {
+            g_stop[r] = kind == 5 && r == it % 4;
+            for (int i = 0; i < 6; ++i) w[n++] = (Word){&o[r].out[os][0][i], t[i], i <= f};
+            w[n++] = (Word){&o[r].verdict[os][0][0], f, 1};
+            w[n++] = (Word){&o[r].verdict[os][1][0], 5 - f, 1};
+            w[n++] = (Word){&o[r].verdict[os][2][0], f, 1};
+        }
+        if (kind == 6) w[9 * (1 + rand() % 3)].v ^= 1;
+        for (int i = 0; i < n; ++i) open += w[i].need;
+        for (int left = n; left; --left) {
+            const int k = rand() % left;
+            *w[k].at = w[k].v;
+            open -= w[k].need;
+            w[k] = w[left - 1];
+            const int g = step1_bridge_early_look(&b, got);
+            if (kind < 5) assert(g == (open ? 0 : f + 1) && (!g || !memcmp(got, t, (size_t)g * 4)));
+            else assert(g <= 0 && (open || g == -1));
+        }
+    }
+}
+
+/* The descriptor of the GPU copy at the hand-over, run on the CPU, gives the bytes of the host copy. */
+static void test_hand_over_copy(void) {
+    enum { PAGES = 12, ROWS = PAGES * STEP1_HO_PAGE_TOKENS, SLOTS = 2 };
+    const size_t kv = (size_t)ROWS * STEP1_HO_SWA_DATA_ROW, sc = (size_t)ROWS * STEP1_HO_SWA_SCALE_ROW;
+    const size_t rd = (size_t)SLOTS * STEP1_HO_RING_SLOTS * STEP1_HO_SWA_DATA_ROW, rs = (size_t)SLOTS * STEP1_HO_RING_SLOTS * STEP1_HO_SWA_SCALE_ROW;
+    const size_t cs = STEP1_HO_COMP_RING * STEP1_HO_COMP_ROW_B, pv = 3 * STEP1_HO_COMP_ROW_B, L = STEP1_HO_SWA_LAYERS, O = STEP1_HO_COMP_OWNERS;
+    const size_t ring = L * (rd + rs) + 2 * O * SLOTS * cs;
+    uint8_t *src = malloc(L * (kv + sc) + 2 * O * pv), *out[2] = {malloc(ring), malloc(ring)};
+    static uint32_t bt[65536];
+    assert(src && out[0] && out[1]);
+    for (size_t i = 0; i < L * (kv + sc) + 2 * O * pv; ++i) src[i] = (uint8_t)((i * 2654435761u) >> 13);
+    const uint32_t len[] = {1, 2, 15, 16, 17, 127, 128, 129, 133, 134, 700, 701, 4097};
+    for (size_t n = 0; n < sizeof len / sizeof len[0]; ++n) {
+        for (uint32_t i = 0; i < 65536; ++i) bt[i] = (i * 5 + 3) % PAGES;
+        Step1PagedSwa ps = {.bt_swa = bt, .n_bt_swa = 65536, .swa_pages = PAGES};
+        Step1PagedComp pc = {.prior_slot = len[n] & 1u ? 2 : STEP1_HO_NO_TAIL, .n_prev_slots = 3};
+        Step1RingSwa sw[2] = {{.ring_num_slots = SLOTS, .step_slot = 1}, {.ring_num_slots = SLOTS, .step_slot = 1}};
+        Step1RingComp co[2] = {{.cstate_bytes = cs, .num_slots = SLOTS, .step_slot = 1}, {.cstate_bytes = cs, .num_slots = SLOTS, .step_slot = 1}};
+        for (size_t l = 0; l < L; ++l) {
+            ps.swa_kv[l] = src + l * (kv + sc);
+            ps.swa_sc[l] = src + l * (kv + sc) + kv;
+            for (int k = 0; k < 2; ++k) { sw[k].kwd[l] = out[k] + l * (rd + rs); sw[k].kws[l] = out[k] + l * (rd + rs) + rd; }
+        }
+        for (size_t c = 0; c < O; ++c) {
+            pc.prev_v[c] = (float *)(void *)(src + L * (kv + sc) + 2 * c * pv);
+            pc.prev_g[c] = (float *)(void *)(src + L * (kv + sc) + (2 * c + 1) * pv);
+            for (int k = 0; k < 2; ++k) { co[k].ckv[c] = out[k] + L * (rd + rs) + 2 * c * SLOTS * cs; co[k].cscore[c] = co[k].ckv[c] + SLOTS * cs; }
+        }
+        memset(out[0], 0x5A, ring);
+        memset(out[1], 0x5A, ring);
+        assert(step1_handoff_swa_to_step(&ps, &sw[0], len[n], NULL, NULL) == 0);
+        assert(step1_handoff_comp_to_step(&pc, &co[0], len[n], NULL, NULL) == 0);
+        Step1HiDesc d;
+        assert(step1_hi_desc_build(&d, &sw[1], &ps, &co[1], &pc, len[n]) == 0 && step1_hi_copy_cpu_exec(&d) == 0);
+        assert(memcmp(out[0], out[1], ring) == 0);
+        bt[(len[n] - 1) / STEP1_HO_PAGE_TOKENS] = PAGES;   /* a page that does not exist */
+        assert(step1_hi_desc_build(&d, &sw[1], &ps, &co[1], &pc, len[n]) != 0);
+    }
+    free(src);
+    free(out[0]);
+    free(out[1]);
+}
+
 int main(void) {
     for (int i = 0; i < 4096; ++i) g_lut[i] = (uint32_t)i;
     g_rope = (float *)calloc((size_t)(1048576 + 16) * 32u, sizeof(float));
@@ -419,6 +546,9 @@ int main(void) {
     test_classifier();
     test_rot_vote_and_probe();
     test_fast_host_and_rollback();
+    test_short_tags();
+    test_early_look();
+    test_hand_over_copy();
     free(g_rope);
     printf("test_step1_bridge: PASS\n");
     return 0;

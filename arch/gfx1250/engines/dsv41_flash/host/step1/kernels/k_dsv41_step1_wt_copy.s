@@ -221,7 +221,7 @@ step1_wt_copy_kernel:
 .L_end:
     .size step1_wt_copy_kernel, .L_end-step1_wt_copy_kernel
     .cfi_endproc
-// padding behind the code, so that the instruction fetch never leaves the image
+// padding for the instruction fetch
     .fill 115, 4, 0xbf9f0000    // s_code_end
 
     .rodata

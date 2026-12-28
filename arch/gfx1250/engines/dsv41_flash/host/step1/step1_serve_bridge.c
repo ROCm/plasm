@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 static int rot_dbl_cmp(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -227,6 +231,7 @@ int step1_serve_bridge_init(Step1ServeBridge *b, int enabled, int kv4_active,
         /* All core, timestamp, and draft buffers are required (no silent degradation). */
         if (!ranks[r].recv_va || !ranks[r].cnt_va || !ranks[r].ss_va ||
             !ranks[r].tcom_va || !ranks[r].mbest_va || !ranks[r].cyc_va ||
+            !ranks[r].mid8_va || !ranks[r].qr8_va || !ranks[r].ypart_va || !ranks[r].y8_va ||
             !ranks[r].fp_va || !ranks[r].tp_va || !ranks[r].tpep_va ||
             !ranks[r].tids_va || !ranks[r].dids_va || !ranks[r].sparam_va ||
             !ranks[r].snap_va || !ranks[r].kmeta_va || !ranks[r].kvw_va ||
@@ -243,6 +248,10 @@ int step1_serve_bridge_init(Step1ServeBridge *b, int enabled, int kv4_active,
         if (ops->enqueue_wt_copy) {
             if (!ranks[r].wt_desc_va || !ranks[r].outsl_va ||
                 ranks[r].outsl_va == (uint64_t)(uintptr_t)ranks[r].outh)
+                return -1;
+        }
+        if (ops->enqueue_hi_copy) {
+            if (!ranks[r].hi_desc_va)
                 return -1;
         }
         if (ranks[r].ring_swa.step_slot >= num_step_slots ||
@@ -362,9 +371,76 @@ static int cold_clear_all_ranks(Step1ServeBridge *b, const char **why) {
     return 0;
 }
 
+/* The bridge sets out and verdict of the step's slot to -1 before the launch, and the target writes every word once, with
+ * its final value (>= 0 up to the accepted count). So the words prove themselves: no order between them is assumed. */
+int step1_bridge_early_look(Step1ServeBridge *b, int32_t tok[6]) {
+    const uint32_t os = b->out_slot & 1u;
+    int32_t acc = -1;
+    for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
+        const volatile C1Outputs *o = b->rank[r].outh;
+        const int32_t f = o->verdict[os][0][0], left = o->verdict[os][1][0], row = o->verdict[os][2][0];
+        if (f == -1 || left == -1 || row == -1) return 0;
+        if (f < 0 || f > 5 || left != 5 - f || row != f || (r && f != acc)) return -1;
+        acc = f;
+        for (int32_t i = 0; i <= f; ++i) {
+            const int32_t t = o->out[os][0][i];
+            if (t == -1) return 0;
+            if (t < 0 || (uint32_t)t >= b->early_vocab || (r && t != tok[i])) return -1;
+            tok[i] = t;
+        }
+    }
+    if (b->early_forced && (uint32_t)acc + 1u != b->early_forced) return -1;
+    for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {   /* a poll that ran out of time inside the target: not a result */
+        int32_t stop = -1;
+        if (b->ops.get_dev(b->ops_ctx, (int)r, &stop, b->rank[r].recv_va + C1_STOP_OFF, sizeof stop) != 0 || stop != 0) return -1;
+    }
+    return acc + 1;
+}
+
+static uint64_t early_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+void step1_bridge_early_wait(Step1ServeBridge *b, uint64_t limit_ns) {
+    if (!b || !b->early_tokens || !b->early_armed) return;
+    b->early_armed = 0;
+    const uint64_t t0 = early_ns();
+    int32_t tok[6];
+    int n;
+    while (!(n = step1_bridge_early_look(b, tok)) && early_ns() - t0 < limit_ns) {
+#if defined(__x86_64__)
+        for (int i = 0; i < 16; ++i) _mm_pause();
+#endif
+    }
+    if (n <= 0) { b->early_missed++; return; }   /* the normal path reports what is wrong */
+    memcpy(b->early_tok, tok, (size_t)n * sizeof tok[0]);
+    b->early_n = (uint32_t)n;
+    b->early_steps++;
+    b->early_tokens(b->early_ctx, b->early_tok, (uint32_t)n);
+}
+
 int step1_serve_bridge_step(Step1ServeBridge *b, Step1BridgeReq *req,
                             Step1BridgeResult *res, const char **why) {
     return step1_bridge_run(b, req, res, why, 0, 0);
+}
+
+/* The kernels tag their blocks in local scratch with 24 bits of epoch * 1024 + layer * 16 + site. These repeat after 16384
+ * launches, so an old block could pass as a new one. 4096 bridge calls use at most 8192 epochs; no site is 0, so a cleared
+ * tag never matches. Only between the sync of one step and the first enqueue of the next. */
+static int clear_short_tags(Step1ServeBridge *b) {
+    /* experts: 36 of 6 rows, 18 blocks of up to 72 B; query: 40 blocks a row; attention: 16 segments of 8 head pairs;
+     * y8: behind the draft rows, 4 quarters of 16 blocks */
+    for (int r = 0; r < (int)STEP1_BR_RANKS; ++r) {
+        const Step1BridgeRank *rk = &b->rank[r];
+        if (b->ops.zero_dev(b->ops_ctx, r, rk->mid8_va, 36u * 6 * 18 * 72) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->qr8_va + 24576u, 40u * 6 * 64) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->ypart_va, 6u * 16 * 8 * 256) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->y8_va + 32768u, 4u * 6 * 16 * 64))
+            return -1;
+    }
+    return 0;
 }
 
 int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult *res,
@@ -396,24 +472,28 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
     Step1RingOwner *ow = &b->owner[step_slot];
     const int same_owner = (ow->valid && ow->sched_slot == req->slot &&
                             ow->req_id == req->req_id && ow->seq_len == req->seq_len) ? 1 : 0;
+    const int use_hi_kernel = (b->ops.enqueue_hi_copy != NULL) ? 1 : 0;
+    const int need_hi_copy  = (!same_owner && use_hi_kernel) ? 1 : 0;
     if (!same_owner) {
         memset(ow, 0, sizeof(*ow));
-        for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
-            if (step1_handoff_swa_to_step(&req->paged_swa[r], &b->rank[r].ring_swa, req->seq_len,
-                                          b->ops.handoff_copy, b->ops.handoff_ctx) != 0) {
-                *why = "step1 SWA handoff failed"; return -1;
+        b->btab_valid = 0;
+        if (!use_hi_kernel) {
+            for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
+                if (step1_handoff_swa_to_step(&req->paged_swa[r], &b->rank[r].ring_swa, req->seq_len,
+                                              b->ops.handoff_copy, b->ops.handoff_ctx) != 0) {
+                    *why = "step1 SWA handoff failed"; return -1;
+                }
+                if (step1_handoff_comp_to_step(&req->paged_comp[r], &b->rank[r].ring_comp, req->seq_len,
+                                               b->ops.handoff_copy, b->ops.handoff_ctx) != 0) {
+                    *why = "step1 compressor tail handoff failed"; return -1;
+                }
             }
-            if (step1_handoff_comp_to_step(&req->paged_comp[r], &b->rank[r].ring_comp, req->seq_len,
-                                           b->ops.handoff_copy, b->ops.handoff_ctx) != 0) {
-                *why = "step1 compressor tail handoff failed"; return -1;
-            }
+            ow->valid      = 1;
+            ow->sched_slot = req->slot;
+            ow->req_id     = req->req_id;
+            ow->seq_len    = req->seq_len;
+            b->handoffs_in++;
         }
-        ow->valid      = 1;
-        ow->sched_slot = req->slot;
-        ow->req_id     = req->req_id;
-        ow->seq_len    = req->seq_len;
-        b->btab_valid  = 0;
-        b->handoffs_in++;
     }
 
     /* 2. Build per-step host payloads matching the compiled single-launch tables */
@@ -473,6 +553,10 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
 
     /* 3a. PHASE 1 (ALL 4 RANKS): buffer hygiene, 6-row SWA page validation & metadata upload
      * before any GPU enqueue. Any failure here returns cleanly with zero dispatches in flight. */
+    if (((b->steps_run % 4096u) == 0 || b->cyc_dirty) && clear_short_tags(b)) {
+        *why = "step1 short tag clear failed";
+        return -1;
+    }
     const uint32_t cur_epoch = b->step_epoch;
     const uint32_t os = b->out_slot & 1u;
     const int use_wt_kernel = (b->ops.enqueue_wt_copy != NULL) ? 1 : 0;
@@ -578,6 +662,20 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                 *why = "step1 draft RoPE upload failed"; return -1;
             }
         }
+        if (need_hi_copy) {
+            Step1HiDesc hid;
+            if (step1_hi_desc_build(&hid, &rk->ring_swa, &req->paged_swa[r],
+                                    &rk->ring_comp, &req->paged_comp[r], req->seq_len) != 0) {
+                *why = "step1 invalid handoff-in SWA page or prior_slot";
+                return -1;
+            }
+            if (req->seq_len > 0u) {
+                if (b->ops.put_dev(b->ops_ctx, (int)r, rk->hi_desc_va, &hid, sizeof(hid)) != 0) {
+                    *why = "step1 handoff-in descriptor upload failed";
+                    return -1;
+                }
+            }
+        }
         if (use_wt_kernel) {
             const uint64_t v_off = (uint64_t)offsetof(C1Outputs, verdict) +
                                    (uint64_t)os * sizeof(rk->outh->verdict[0]);
@@ -620,9 +718,17 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
         }
     }
 
-    /* 3b. PHASE 2 (ALL 4 RANKS): enqueue target -> optional 1-launch wt_copy -> optional draft.
-     * Any failure latches terminal fault. Because wt_copy reads verdict from device VRAM outsl_va
-     * and copies the accepted rows [seq_len, seq_len+accepted) alone, it is race-free with draft. */
+    /* 3b. PHASE 2 (ALL 4 RANKS): optional 1-launch hi_copy -> target -> optional wt_copy -> optional draft.
+     * Any failure latches terminal fault. Because hi_copy and target both run on the same queue with
+     * barrier=1 and SYSTEM acquire/release fences, target sees every handoff-in ring row before start. */
+    if (need_hi_copy) {
+        ow->valid      = 1;
+        ow->sched_slot = req->slot;
+        ow->req_id     = req->req_id;
+        ow->seq_len    = req->seq_len;
+        b->handoffs_in++;
+    }
+    void *hi_ctx = b->ops.hi_ctx ? b->ops.hi_ctx : b->ops_ctx;
     void *wt_ctx = b->ops.wt_ctx ? b->ops.wt_ctx : b->ops_ctx;
     int32_t step_rot[STEP1_BR_RANKS];
     for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
@@ -643,6 +749,14 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
             step_rot[r] = b->rot[r];
         args.rot   = step_rot[r];
 
+        if (need_hi_copy && req->seq_len > 0u) {
+            if (b->ops.enqueue_hi_copy(hi_ctx, (int)r, rk->hi_desc_va) != 0) {
+                memset(ow, 0, sizeof(*ow));
+                b->faulted = 1;
+                *why = "step1 enqueue handoff-in copy failed (terminal)";
+                return -1;
+            }
+        }
         if (b->ops.enqueue_step(b->ops_ctx, (int)r, &args, 0) != 0) {
             b->faulted = 1;
             *why = "step1 enqueue target failed (terminal)";
@@ -664,7 +778,12 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
         }
     }
 
-    /* 4. Kick & sync all 4 GPUs (completes target, wt_copy if enabled, and draft) */
+    /* 4. Kick & sync all 4 GPUs (completes hi_copy if enabled, target, wt_copy if enabled, and draft) */
+    if (need_hi_copy && req->seq_len > 0u) b->hi_kernel_launches++;
+    b->early_n      = 0;
+    b->early_forced = forced;
+    b->early_vocab  = req->vocab_size;
+    b->early_armed  = b->early_tokens != NULL;
     if (b->ops.kick_and_sync(b->ops_ctx) != 0) {
         b->faulted = 1;
         *why = "step1 kick_and_sync failed (terminal)";
@@ -796,6 +915,11 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
     if (forced && res->accepted != forced) {
         b->faulted = 1;
         *why = "synthetic verdict differs from engine decision (terminal)";
+        return -1;
+    }
+    if (b->early_n && (b->early_n != res->accepted || memcmp(b->early_tok, res->emitted, b->early_n * sizeof b->early_tok[0]) != 0)) {
+        b->faulted = 1;
+        *why = "tokens sent early differ from the step's result (terminal)";
         return -1;
     }
     if (step1_handoff_engram_to_prefill(snap, res->accepted, req->n_draft, res->engram_hist_next) != 0) {
