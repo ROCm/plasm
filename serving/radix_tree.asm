@@ -33,10 +33,17 @@ extern kv_pool_release
 
 section .data
 align 8
+global radix_swa_min_page
 global radix_swa_trunc_matches
 global radix_swa_lost_pages
+global radix_insert_fails
+; First page whose sliding-window KV is complete in the current insert (early-end prefill). Window pages below
+; it are not published: the node gets RADIX_NULL. The scheduler sets it around one insert; 0 = all are complete.
+radix_swa_min_page:      dd 0
+                         dd 0
 radix_swa_trunc_matches: dq 0               ; matches truncated due to SWA tombstones (best_len < walked)
 radix_swa_lost_pages:    dq 0               ; cumulative walked - best_len pages lost to SWA tombstones
+radix_insert_fails:      dq 0               ; cumulative radix_insert / radix_insert_resume OOM failures
 
 section .text
 
@@ -642,6 +649,7 @@ radix_init:
     mov     dword [rdi + RadixTree.lru_swa_tail], RADIX_NULL
     mov     qword [radix_swa_trunc_matches], 0
     mov     qword [radix_swa_lost_pages], 0
+    mov     qword [radix_insert_fails], 0
 
     ; Zero hash_tbl (hash_cap * 16 bytes)
     xor     r8d, r8d
@@ -665,6 +673,7 @@ radix_init:
     mov     rax, r8
     shl     rax, 6
     mov     dword [r11 + rax + RadixNode.flags], 0
+    mov     dword [r11 + rax + RadixNode._pad], 0   ; generation, initialized once per tree
     mov     dword [r11 + rax + RadixNode.parent_idx], RADIX_NULL
     mov     dword [r11 + rax + RadixNode.pid_full], RADIX_NULL
     mov     dword [r11 + rax + RadixNode.pid_swa], RADIX_NULL
@@ -732,7 +741,10 @@ radix_match_walk:
     je      .wdone                          ; no full KV page: stop
     mov     r14d, eax
     mov     rcx, [rsp + 0x00]
+    test    rcx, rcx
+    jz      .walk_next
     mov     [rcx + rbx*4], eax
+.walk_next:
     inc     ebx
     jmp     .walk
 .wdone:
@@ -998,7 +1010,7 @@ radix_clear_node:
 radix_insert:
     xor     r9d, r9d
 ; Internal scheduler entry. The immutable prefix has already been inserted
-; and there has been no eviction since. r9 = (page_count << 32) | (id + 1).
+; and its node has not been evicted since. r9 = (page_count << 32) | (id + 1).
 ; A zero cursor uses exactly the root walk. No new pin or allocation.
 global radix_insert_resume
 radix_insert_resume:
@@ -1202,6 +1214,8 @@ radix_insert_resume:
     jz      .existing_touch
     cmp     dword [rbp + RadixNode.pid_swa], RADIX_NULL
     jne     .existing_touch
+    cmp     ebx, [radix_swa_min_page]
+    jb      .existing_touch                 ; incomplete window KV: keep the tombstone
     mov     esi, [rdx + rbx*4]
     cmp     esi, RADIX_NULL
     je      .existing_touch
@@ -1256,7 +1270,7 @@ radix_insert_resume:
     ; Pop a free RadixNode index
     mov     eax, [r12 + RadixTree.node_free_top]
     test    eax, eax
-    jz      .fail                           ; out of nodes
+    jz      .fail_oom                       ; out of nodes.
     dec     eax
     mov     [r12 + RadixTree.node_free_top], eax
     mov     rcx, [r12 + RadixTree.node_free_stack]
@@ -1286,6 +1300,8 @@ radix_insert_resume:
     mov     eax, RADIX_NULL
     test    rcx, rcx
     jz      .set_swa
+    cmp     ebx, [radix_swa_min_page]
+    jb      .set_swa                        ; incomplete window KV: publish no page
     mov     eax, [rcx + rbx*4]
 .set_swa:
     mov     [rbp + RadixNode.pid_swa], eax
@@ -1306,7 +1322,7 @@ radix_insert_resume:
     or      ecx, RADIX_NODE_SWA_LIVE
 .set_flags:
     mov     [rbp + RadixNode.flags], ecx
-    mov     dword [rbp + RadixNode._pad], 0
+    ; Retain generation across slot reuse.
 
     ; Copy 16 tokens (64 bytes) into tok_arena[new_node_idx]
     mov     rdi, rdx
@@ -1480,6 +1496,8 @@ radix_insert_resume:
     pop     rbx
     ret
 
+.fail_oom:
+    inc     qword [radix_insert_fails]
 .fail:
     mov     eax, -1
     add     rsp, 56
@@ -1813,6 +1831,12 @@ radix_evict_lru_ex:
     ; Preserve the subtree maximum before returning the cleared node to the free stack.
     mov     ecx, [rbp + RadixNode.parent_idx]
     mov     r8, [rbp + RadixNode.last_access_step]
+    ; Retire this generation before putting the id back. A counter at its limit never wraps: that slot
+    ; always searches from the root.
+    cmp     dword [rbp + RadixNode._pad], -1
+    je      .gen_done
+    inc     dword [rbp + RadixNode._pad]
+.gen_done:
     call    radix_clear_node
 
     mov     eax, [r12 + RadixTree.node_free_top]
