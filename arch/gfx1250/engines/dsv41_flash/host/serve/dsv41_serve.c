@@ -127,7 +127,7 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
                       uint32_t *bt_full, uint32_t *bt_swa, uint32_t eos, const char **why) {
     memset(s, 0, sizeof *s);
     if (!max_reqs || max_reqs > SV_MAX_REQS || !max_pages_req || !pool_pages || !bt_full || !bt_swa || !cfg ||
-        swa_pages < 16 || swa_pages > pool_pages) {   /* SWA pressure is handled by preemption */
+        pool_pages > 1u << 30 || swa_pages < 16 || swa_pages > pool_pages) {   /* SWA pressure is handled by preemption */
         *why = "serve config"; return -1;
     }
     if (sched_req_layout[0] != sizeof(SvSchedReq) || sched_req_layout[1] != offsetof(SvSchedReq, swa_frontier) ||
@@ -173,18 +173,11 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
     s->bt_full = bt_full; s->bt_swa = bt_swa;
     s->full_arena = calloc(1, (size_t)(pool_pages + 64) * 6u);
     s->swa_arena = calloc(1, (size_t)(swa_pages + 64) * 6u);
-    /* Give every full page a radix slot (power of two >= pool_pages, hash 2x). */
+    /* One node per full page: eviction runs only when pages are short, so with fewer nodes than pages
+     * every insert fails once the nodes are used up. The hash table stays at most half full. */
     uint32_t radix_nodes = 65536u;
-    while (radix_nodes < pool_pages) {
-        if (radix_nodes > (1u << 29)) {
-            free(s->full_arena); free(s->swa_arena);
-            s->full_arena = s->swa_arena = NULL;
-            *why = "radix node capacity overflow";
-            return -2;
-        }
-        radix_nodes *= 2u;
-    }
-    const uint32_t radix_hash = 2u * radix_nodes;
+    while (radix_nodes < pool_pages) radix_nodes *= 2;
+    const uint32_t radix_hash = 2 * radix_nodes;
     s->tree_arena = calloc(1, (size_t)radix_nodes * 132u + (size_t)radix_hash * 16u + 64u);
     if (!s->tree_arena) {
         free(s->full_arena); free(s->swa_arena);

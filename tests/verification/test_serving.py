@@ -568,6 +568,7 @@ class Restore(unittest.TestCase):
                 "arch/gfx1250/tests/muse_spark/serve_watchdog.c",
                 adapter + "test_offload.c",
                 adapter + "test_radix_frontier.c",
+                adapter + "test_serve.c",
             },
         )
 
