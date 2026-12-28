@@ -204,7 +204,7 @@ int step1_hi_kfd_init(Step1HiKfdCtx *ctx,
         return -1;
     }
 
-    /* 5. Materialize PT_LOAD image in host staging and validate 64-byte kernel descriptor */
+    /* 5. */
     const size_t img_aligned = (size_t)((max_vaddr + 4095ull) & ~4095ull);
     const size_t alloc_bytes = img_aligned + STEP1_HI_KFD_EXEC_GUARD;
     uint8_t *stage = (uint8_t *)calloc(1, alloc_bytes);
@@ -267,9 +267,6 @@ int step1_hi_kfd_enqueue(void *vctx, int rank, uint64_t hi_desc_va) {
 
     memcpy(rk->karg_va, &hi_desc_va, sizeof(hi_desc_va));
 
-    /* Plain AQL dispatch on the same queue ahead of target:
-     *   grid_x = 175 * 64 = 11200 work-items, block_x = 64 (cluster bits = 0), lds = 0 B.
-     *   enqueue_sys emits AQL header 0x1502: barrier=1, acq=SYSTEM, rel=SYSTEM. */
     if (ctx->kfd.enqueue_sys(ctx->kfd_ctx, rk->gpu, rk->desc_va, rk->karg_va,
                              STEP1_HI_WGS * STEP1_HI_THREADS, STEP1_HI_THREADS,
                              STEP1_HI_LDS_BYTES) != 0)
