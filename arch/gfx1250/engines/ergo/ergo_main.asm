@@ -1,11 +1,14 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/ergo_main.asm
 ; Zero-libc 4x gfx1250 SPX TP4/EP4 Zero-Host-Sync Runner for Amazon Ergo (1.1T MXFP4)
 ;
-; Phase 3b Zero-Host-Sync Architecture (1 single kfd_mgpu_sync_all per token!):
+; Phase 3b Zero-Host-Sync Architecture (1 single kfd_mgpu_sync_all per token):
 ;   - 1-launch B=1 BF16 2-Row GEMV with fused relu2+BF16 epilogue (k_ergo_gemv_bf16)
 ;   - 4-in-1 fused post_norm + spherical residual blend + next_norm + BF16 (k_ergo_blend_norm)
-;   - GPU-Indirect parallel hardware OCP MXFP4 WMMA MoE (ZERO host sync after router!)
+;   - GPU-Indirect parallel hardware OCP MXFP4 WMMA MoE (zero host sync after router)
 ;   - 1-Hop Zero-Host-Sync 4-GPU FP32 Lamport AllReduce (k_ergo_lamport_ar_4gpu)
 ;   - 4-thread parallel SSE2 64B PCIe H2D shard loader
 ; ============================================================================
@@ -15,6 +18,7 @@ default rel
 %include "kfd_consts.inc"
 %include "ergo_consts.inc"
 
+extern kfd_mgpu_batch_abort
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
@@ -208,6 +212,7 @@ gpu_state:
     ret
 
 alloc_ka:
+    sub     rsp, 8
     mov     r8d, edi
     call    gpu_state
     mov     rcx, [rax + ErgoGpuState.kernarg_va]
@@ -217,6 +222,7 @@ alloc_ka:
     add     r9, 128
     and     r9, 0x7FFFF                     ; 512 KiB ring (4096 slots)
     mov     [rdx + r8*8], r9
+    lea     rsp, [rsp + 8]
     ret
 
 reset_ka_all:
@@ -238,10 +244,12 @@ load_all_kernels:
     shl     rax, 4
     mov     r13, [r12 + rax]
     mov     rdi, [r12 + rax + 8]
+    sub     rsp, 8
     push    rdi
     add     rdi, 4096                       ; +4096 B executable guard padding
     call    kfd_mgpu_alloc_shared
     pop     rcx
+    lea     rsp, [rsp + 8]
     lea     rdx, [g_kdesc]
     mov     [rdx + rbx*8], rax
     mov     rdi, rax
@@ -335,7 +343,9 @@ alloc_workspaces:
     mov     edi, ebx
     mov     rsi, (ERGO_MAX_SEQ * ERGO_KV_PER_GPU * ERGO_HEAD_DIM * 4)
     mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    sub     rsp, 8
     call    kfd_mgpu_alloc_vram
+    lea     rsp, [rsp + 8]
     push    rax
     mov     edi, ebx
     mov     esi, r13d
@@ -403,6 +413,8 @@ init_gpu_tables:
     cmp     ebx, ERGO_TP_SIZE
     jl      .ib_lp
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
     mov     dword [g_lamp_slot_8k], 0
     mov     dword [g_lamp_slot_16k], 0
 
@@ -456,6 +468,8 @@ init_gpu_tables:
     cmp     ebx, ERGO_TP_SIZE
     jl      .gpu_lp
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
     inc     r12d
     cmp     r12d, ERGO_N_LAYER
     jl      .lay_lp
@@ -468,6 +482,7 @@ init_gpu_tables:
 ; --- Dispatch Helpers ---
 
 disp_rmsnorm:
+    sub     rsp, 8
     push    rbx
     push    r12
     push    r13
@@ -496,9 +511,11 @@ disp_rmsnorm:
     pop     r13
     pop     r12
     pop     rbx
+    lea     rsp, [rsp + 8]
     ret
 
 disp_f32_to_bf16:
+    sub     rsp, 8
     push    rbx
     push    r12
     push    r13
@@ -526,6 +543,7 @@ disp_f32_to_bf16:
     pop     r13
     pop     r12
     pop     rbx
+    lea     rsp, [rsp + 8]
     ret
 
 ; disp_gemv_bf16(edi=gpu, rsi=out_ptr, rdx=x_bf16, rcx=W_bf16, r8d=N, r9d=K, r10d=flags)
@@ -570,7 +588,7 @@ disp_gemv_bf16:
     pop     rbx
     ret
 
-; disp_gemv_bf16_nobar: identical to disp_gemv_bf16 but bar=0 (overlaps with prior kernel!)
+; disp_gemv_bf16_nobar: identical to disp_gemv_bf16 but bar=0 (overlaps with prior kernel)
 disp_gemv_bf16_nobar:
     push    rbx
     push    r12
@@ -612,8 +630,9 @@ disp_gemv_bf16_nobar:
     ret
 
 ; disp_blend_norm(edi=gpu, rsi=br_in, rdx=post_w, rcx=bc, r8=rc, r9=next_w)
-; Updates gpu.res_f32 in-place and writes gpu.norm_f32 & gpu.x_bf16!
+; Updates gpu.res_f32 in-place and writes gpu.norm_f32 & gpu.x_bf16
 disp_blend_norm:
+    sub     rsp, 8
     push    rbp
     push    rbx
     push    r12
@@ -625,6 +644,7 @@ disp_blend_norm:
     mov     r13, rdx                        ; post_w
     mov     r14, rcx                        ; bc
     mov     r15, r8                         ; rc
+    sub     rsp, 8
     push    r9                              ; next_w
     mov     edi, ebx
     call    gpu_state
@@ -633,6 +653,7 @@ disp_blend_norm:
     mov     esi, 64
     call    alloc_ka
     pop     r9
+    lea     rsp, [rsp + 8]
     mov     rcx, [rbp + ErgoGpuState.res_f32]
     mov     [rax + 0x00], rcx
     mov     [rax + 0x08], r12
@@ -657,9 +678,11 @@ disp_blend_norm:
     pop     r12
     pop     rbx
     pop     rbp
+    lea     rsp, [rsp + 8]
     ret
 
 disp_lamport_ar_4gpu_all:
+    sub     rsp, 8
     push    rbp
     push    rbx
     push    r12
@@ -714,11 +737,13 @@ disp_lamport_ar_4gpu_all:
 .d_lp:
     mov     edi, ebx
     call    gpu_state
+    sub     rsp, 8
     push    rax
     mov     edi, ebx
     mov     esi, 64
     call    alloc_ka
     pop     rcx
+    lea     rsp, [rsp + 8]
     mov     rdx, [rcx + ErgoGpuState.ar_out_f32]
     mov     [rax + 0x00], rdx
     mov     rdx, [rcx + r13]
@@ -757,10 +782,12 @@ disp_lamport_ar_4gpu_all:
     pop     r12
     pop     rbx
     pop     rbp
+    lea     rsp, [rsp + 8]
     ret
 
-; --- ZERO-HOST-SYNC 64-Layer Forward Pass: ergo_step(edi=token_id, esi=pos) -> eax ---
+; --- zero-host-sync 64-Layer Forward Pass: ergo_step(edi=token_id, esi=pos) -> eax ---
 ergo_step:
+    sub     rsp, 8
     push    rbp
     push    rbx
     push    r12
@@ -818,11 +845,11 @@ ergo_step:
     cmp     ebx, ERGO_TP_SIZE
     jl      .init_norm_lp
 
-    ; 2. 64 Transformer Layers — ZERO HOST SYNCS!
+    ; 2. 64 Transformer Layers — zero host syncs
     xor     r14d, r14d                      ; il = 0..63
 .layer_lp:
 
-    ; --- Attention Sub-layer (x_bf16 already holds pre-attn normalized input!) ---
+    ; --- Attention Sub-layer (x_bf16 already holds pre-attn normalized input) ---
     xor     ebx, ebx
 .attn_gpu:
     mov     edi, ebx
@@ -833,7 +860,7 @@ ergo_step:
     call    ergo_get_layer
     mov     r15, rax
 
-    ; 1. Fused QKV (1 launch!)
+    ; 1. Fused QKV (1 launch)
     mov     edi, ebx
     mov     rsi, [rbp + ErgoGpuState.qkv_f32]
     mov     rdx, [rbp + ErgoGpuState.x_bf16]
@@ -874,7 +901,7 @@ ergo_step:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    ; 3. GQA Decode (outputs attn_out_bf16 directly — eliminates f32_to_bf16 launch!)
+    ; 3. GQA Decode (outputs attn_out_bf16 directly — eliminates f32_to_bf16 launch)
     mov     edi, ebx
     mov     esi, 56
     call    alloc_ka
@@ -901,7 +928,7 @@ ergo_step:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    ; 4. O-Proj (1 launch!)
+    ; 4. O-Proj (1 launch)
     mov     edi, ebx
     mov     rsi, [rbp + ErgoGpuState.wo_partial_f32]
     mov     rdx, [rbp + ErgoGpuState.attn_out_bf16]
@@ -915,7 +942,7 @@ ergo_step:
     cmp     ebx, ERGO_TP_SIZE
     jl      .attn_gpu
 
-    ; 5. 1-Hop 4-GPU Lamport AllReduce (ZERO host sync!)
+    ; 5. 1-Hop 4-GPU Lamport AllReduce (zero host sync)
     mov     edi, ERGO_HIDDEN
     mov     esi, ErgoGpuState.wo_partial_f32
     call    disp_lamport_ar_4gpu_all
@@ -947,7 +974,7 @@ ergo_step:
     test    r14d, r14d
     jnz     .moe_ffn
 
-    ; === Layer 0 Dense FFN (2 launches + 1 Lamport AR!) ===
+    ; === Layer 0 Dense FFN (2 launches + 1 Lamport AR) ===
     xor     ebx, ebx
 .l0_gpu:
     mov     edi, ebx
@@ -998,7 +1025,7 @@ ergo_step:
     call    ergo_get_layer
     mov     r15, rax
 
-    ; Stage A: shared_up, router_gemv, quant_mxfp4 (all acq=AGENT for 100% L1 coherency!)
+    ; Stage A: shared_up, router_gemv, quant_mxfp4 (all acq=AGENT for 100% L1 coherency)
     mov     edi, ebx
     mov     rsi, [rbp + ErgoGpuState.ffn_mid_bf16]
     mov     rdx, [rbp + ErgoGpuState.x_bf16]
@@ -1069,7 +1096,7 @@ ergo_step:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    ; GPU-Indirect up_proj + fused relu2 (all local hits in parallel, ZERO host sync!)
+    ; GPU-Indirect up_proj + fused relu2 (all local hits in parallel, zero host sync)
     mov     edi, ebx
     mov     esi, 64
     call    alloc_ka
@@ -1117,7 +1144,7 @@ ergo_step:
     mov     r9d, 16
     call    kfd_mgpu_enqueue
 
-    ; GPU-Indirect down_proj (all local hits in parallel!)
+    ; GPU-Indirect down_proj (all local hits in parallel)
     mov     edi, ebx
     mov     esi, 64
     call    alloc_ka
@@ -1172,7 +1199,7 @@ ergo_step:
     cmp     ebx, ERGO_TP_SIZE
     jl      .moe_gpu
 
-    ; 1-Hop Packed 4-GPU Lamport AllReduce (N=16384, ZERO host sync!)
+    ; 1-Hop Packed 4-GPU Lamport AllReduce (N=16384, zero host sync)
     mov     edi, (ERGO_HIDDEN * 2)
     mov     esi, ErgoGpuState.ffn_packed_partial_f32
     call    disp_lamport_ar_4gpu_all
@@ -1251,7 +1278,7 @@ ergo_step:
     cmp     r14d, ERGO_N_LAYER
     jl      .layer_lp
 
-    ; 3. TP4 LM Head (x_bf16 ALREADY holds final_norm(res)!) + Local Argmax
+    ; 3. TP4 LM Head (x_bf16 ALREADY holds final_norm(res)) + Local Argmax
     xor     ebx, ebx
 .lm_gpu:
     mov     edi, ebx
@@ -1292,8 +1319,10 @@ ergo_step:
     cmp     ebx, ERGO_TP_SIZE
     jl      .lm_gpu
 
-    ; THE ONLY HOST SYNC IN THE ENTIRE 64-LAYER FORWARD PASS!
+    ; the only host sync in the entire 64-LAYER FORWARD PASS
     call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      kfd_mgpu_batch_abort
 
     ; Host 4-GPU global argmax
     mov     edi, 0
@@ -1326,6 +1355,7 @@ ergo_step:
     pop     r12
     pop     rbx
     pop     rbp
+    lea     rsp, [rsp + 8]
     ret
 
 _start:
@@ -1357,10 +1387,12 @@ _start:
     jge     .p_done
     cmp     ebx, ERGO_MAX_PROMPT
     jge     .p_done
+    sub     rsp, 8
     push    rcx
     mov     rdi, [r13 + rcx*8]
     call    atoi_u32
     pop     rcx
+    lea     rsp, [rsp + 8]
     lea     rdx, [g_prompt_ids]
     mov     [rdx + rbx*4], eax
     inc     ebx

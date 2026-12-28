@@ -57,6 +57,7 @@ Every kernel must also contain an `s_endpgm` terminator.
 """
 
 import argparse
+import os
 import re
 import struct
 import subprocess
@@ -232,7 +233,7 @@ WAIVERS = {
         _two_sources("v_ldexp_f32", 0xD71C0000),
         _two_sources("v_mul_lo_u32", 0xD72C0000, _LITERAL_SRC0),
         _two_sources("v_mul_hi_u32", 0xD72D0000),
-        _two_sources("v_writelane_b32", 0xD7610000),
+        _two_sources("v_writelane_b32", 0xD7610000, _LITERAL_SRC0),
         _two_sources("v_maximum_f32", 0xD7660000),
         # ... and VOP3 opcodes 0x280 and 0x284, one source
         _one_source("v_s_exp_f32", 0xD6800000),
@@ -298,6 +299,10 @@ def disassemble(code: bytes, objdump: str, arch: str, sym_name: str = "kernel", 
     mattr: a disassembler attribute on top of the target's own (`--mattr`).
     """
     options = ["-d", "--disassemble-zeroes", f"--mcpu={OBJDUMP_MCPU.get(arch, arch)}"]
+    # The synthetic strict ELF machine flag is newer than some gfx1250
+    # decoders. Specify the triple as well as the CPU for that wrapper.
+    if arch in STRICT_ARCHES:
+        options.append("--triple=amdgcn-amd-amdhsa")
     options += [f"--mattr={mattr}"] if mattr else []
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as tf:
         tf.write(wrap_amdgpu_elf(code, sym_name, arch))
@@ -433,6 +438,22 @@ def show_isolated(listing: str, shown: dict[int, tuple[str, list[int]]]) -> str:
     return "\n".join(out) + "\n"
 
 
+def nonzero_fillers(code: bytes, arch: str, listing: str) -> dict[int, str]:
+    """Find unused fields that some decoders silently discard on the listed opcodes."""
+    # Only VOP3 source fillers. For TDM the two decoders accept opposite
+    # encodings (zero or S_NULL) and reject the other one as raw data.
+    entries = {w.mnemonic: w for w in WAIVERS.get(arch, ()) if w.name == "vop3-unused-src"}
+    found = {}
+    if entries:
+        for off, text, width, _ in scan_listing(listing)[0]:
+            entry = entries.get(text.split()[0])
+            if entry and width >= 2 and off + 8 <= len(code):
+                first, second = struct.unpack_from("<II", code, off)
+                if first & entry.dw0_mask == entry.dw0_value and second & entry.fill_mask:
+                    found[off] = f"nonzero unused operand field in {text}"
+    return found
+
+
 def decode_checked(
     code: bytes, objdump: str, arch: str, strict: bool, sym_name: str = "kernel", complete: bool | None = None
 ):
@@ -445,9 +466,9 @@ def decode_checked(
       bad            [(offset, text)] words that are not valid instructions; empty means the stream is verified
       waived         [(offset, rule name, instruction text)] non-canonical encodings that were accepted
 
-    A waiver (WAIVERS) applies to a word only when LLVM printed it as raw data, the dwords there are
-    exactly a listed encoding, and its canonical form decodes as the listed instruction of the listed
-    width, without a note. A word that is still bad afterwards, or a canonical form that decodes as
+    A waiver (WAIVERS) applies only to raw data or to a decoded instruction with a nonzero
+    unused field. The dwords must match a listed encoding and its canonical form must decode
+    as the listed instruction of the listed width, without a note. A word that is still bad afterwards, or a canonical form that decodes as
     anything else, fails the whole stream, reported against the bytes as shipped.
 
     The private copy is listed again as long as a listing shows a raw word that an entry covers. The
@@ -466,6 +487,8 @@ def decode_checked(
     complete = strict if complete is None else complete
     first = disassemble(code, objdump, arch, sym_name)
     shipped_bad = judge_listing(first, len(code), complete)
+    fillers = nonzero_fillers(code, arch, first)
+    shipped_bad += list(fillers.items())
     waivers = () if strict else WAIVERS.get(arch, ())
     if not shipped_bad or not waivers:
         return first, first, shipped_bad, []
@@ -477,8 +500,10 @@ def decode_checked(
     while more:
         more = False
         for off, text, _ndw, note in scan_listing(listing)[0]:
-            if off in inside or off % 4 or note or not is_raw_line(text):
-                continue  # decoded by LLVM (valid, or with an Invalid operand: never waived), or already covered
+            if off in inside or off % 4 or note:
+                continue
+            if not is_raw_line(text) and (off not in fillers or is_bad_line(text, note, True)):
+                continue
             words = list(struct.unpack_from(f"<{min(MAX_DWORDS, (len(code) - off) // 4)}I", code, off))
             waiver = next((w for w in waivers if w.matches(words)), None)
             if waiver is None:
@@ -491,11 +516,12 @@ def decode_checked(
             more = True
         if more:
             listing = disassemble(bytes(work), objdump, arch, sym_name)
+            fillers = nonzero_fillers(work, arch, listing)
     if not applied:
         return first, first, shipped_bad, []
 
     clean = {off: (text, ndw, note) for off, text, ndw, note in scan_listing(listing)[0]}
-    ok = not judge_listing(listing, len(code), complete)
+    ok = not fillers and not judge_listing(listing, len(code), complete)
     decoded: dict[int, str] = {}  # offset -> the instruction there
     isolated: dict[str, list[int]] = {}  # disassembler attribute -> offsets of the instructions that need it
     for off in sorted(applied):
@@ -631,7 +657,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_file", type=Path)
     ap.add_argument("--arch", default="gfx1201")
-    ap.add_argument("--objdump", default="/opt/rocm/llvm/bin/llvm-objdump")
+    ap.add_argument("--objdump", default=str(Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin")) / "llvm-objdump"))
     ap.add_argument("--skip-desc", type=int, default=64, help="bytes of HSA kernel descriptor to skip")
     ap.add_argument(
         "--strict",

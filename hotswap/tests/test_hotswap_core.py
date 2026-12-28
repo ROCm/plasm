@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
@@ -55,16 +54,22 @@ AUTO = object()
 HOOK = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_void_p)
 
 
-def build_lib(tag: str, defines: tuple = ()) -> ctypes.CDLL:
+def build_lib(tag: str, defines: tuple = (), *, managed=False) -> ctypes.CDLL:
     out = BUILD / tag
     out.mkdir(parents=True, exist_ok=True)
     inc = ["-I", str(ROOT / "hotswap") + "/"]
-    for src in ("hotswap_core.asm", "tests/hs_mock.asm"):
+    objs = []
+    sources = ["hotswap_core.asm", "tests/hs_mock.asm"]
+    if managed:
+        sources.append("managed.asm")
+    for src in sources:
         obj = out / (Path(src).stem + ".o")
         cmd = [NASM, *inc, *defines, "-Wall", "-Werror", "-w-reloc-rel", "-w-reloc-abs", "-f", "elf64"]
+        if src == "managed.asm":
+            cmd.append("-w-unknown-warning")  # NASM 3.01 emits warning push/pop in endstruc
         subprocess.check_call([*cmd, str(ROOT / "hotswap" / src), "-o", str(obj)])
+        objs.append(str(obj))
     so = out / "libhs_test.so"
-    objs = [str(out / "hotswap_core.o"), str(out / "hs_mock.o")]
     subprocess.check_call(["ld", "-shared", "-Bsymbolic", "-z", "noexecstack", "-o", str(so), *objs])
     lib = ctypes.CDLL(str(so))
     i64, u64, u32, vp = ctypes.c_int64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p
@@ -135,6 +140,18 @@ k_tiny:
 def reseal(bundle: bytearray) -> bytes:
     struct.pack_into("<I", bundle, kbundle.KB_CRC_OFF, kbundle.image_crc(bytes(bundle)))
     return bytes(bundle)
+
+
+def rejected_pm4_image(aql: bytes) -> bytes:
+    """Construct a forbidden gfx1250 PM4 image solely to test the independent loader check."""
+    t = kbundle.TARGETS["gfx1250"]
+    h = dict(zip(kbundle.HDR_FIELDS, kbundle.HDR_STRUCT.unpack_from(aql, kbundle.KB_HDR_OFF)))
+    assert h["target"] == t.ident and h["queue"] == kbundle.AQL and (h["lds_bytes"] or h["lds_dyn_max"])
+    h["queue"] = kbundle.PM4
+    h["rsrc2"] = kbundle.fold_lds(t, kbundle.PM4, h["rsrc2"], h["lds_bytes"])
+    image = bytearray(aql)
+    kbundle.HDR_STRUCT.pack_into(image, kbundle.KB_HDR_OFF, *(h[field] for field in kbundle.HDR_FIELDS))
+    return reseal(image)
 
 
 def receipt_for(data: bytes, ruleset: int = kbundle.KB_RULESET_HASH, magic: int = kbundle.KR_MAGIC,
@@ -1306,25 +1323,38 @@ def main() -> None:
 
     # --- 15. queue kind is the backend's: gfx1250 through its direct-PM4 and through its AQL runtime ---------------
     g1250 = kbundle.TARGETS["gfx1250"]
-    desc, code = assemble(g1250, tiny_kernel(g1250, lds=1024), "k_tiny", BUILD / "k_tiny_gfx1250_lds.o")
+    desc, code = assemble(g1250, tiny_kernel(g1250, lds=3072), "k_tiny", BUILD / "k_tiny_gfx1250_lds.o")
     common = {"slot": 3, "contract": 7, "wg_size": 128, "name": "k_tiny_gfx1250"}
+    zero_desc, zero_code = assemble(g1250, tiny_kernel(g1250), "k_tiny", BUILD / "k_tiny_gfx1250_zero.o")
     by_queue = {}
     for queue, backend in ((kbundle.KB_Q_PM4, "hs_mock_backend_2"), (kbundle.KB_Q_AQL, "hs_mock_backend_gfx1250_aql")):
-        gold = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=True, generation=0, queue=queue, **common)
-        cand = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=False, generation=1, queue=queue, **common)
-        by_queue[queue] = (gold, cand, backend)
+        gold = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=True, generation=0, queue=kbundle.AQL, **common)
+        cand = kbundle.pack_bundle(g1250, desc, code, OBJDUMP, golden=False, generation=1, queue=kbundle.AQL, **common)
         fq = Fixture(lib, backend=backend)
         assert fq.init() == 0 and fq.d(L["HSX_QUEUE"]) == queue
+        if queue == kbundle.KB_Q_PM4:
+            # Supply a matching test receipt for a pair the verifier refuses.
+            gold, cand = rejected_pm4_image(gold), rejected_pm4_image(cand)
+            assert kbundle.parse_header(cand)["rsrc2"] == kbundle.parse_descriptor(cand)["rsrc2"] | (2 << 15)
+            assert fq.golden_add(3, gold) == E["LDS"]
+            gold = kbundle.pack_bundle(
+                g1250, zero_desc, zero_code, OBJDUMP, golden=True, generation=0, queue=queue, **common
+            )
+            empty = kbundle.pack_bundle(
+                g1250, zero_desc, zero_code, OBJDUMP, golden=False, generation=1, queue=queue, **common
+            )
+        by_queue[queue] = (gold, cand, backend)
         assert fq.golden_add(3, gold) > 0 and fq.seal() == 0
+        if queue == kbundle.KB_Q_PM4:
+            assert fq.validate(cand, slot=3) == E["LDS"]
+            assert fq.stage_add(3, cand) == E["LDS"]
+            cand = empty
         image = fq.stage_add(3, cand)
         assert image > 0 and fq.commit(3, image) == 0 and fq.entry(3)["generation"] == 1, (queue, image)
-        # a PM4 host programs RSRC2 with the LDS size folded in (1024 bytes are one unit on gfx1250); on AQL
-        # the descriptor value stands
-        d_rsrc2 = kbundle.parse_descriptor(cand)["rsrc2"]
-        assert fq.entry(3)["rsrc2"] == d_rsrc2 | ((1 << 15) if queue == kbundle.KB_Q_PM4 else 0), hex(
-            fq.entry(3)["rsrc2"]
-        )
-        assert fq.enqueue(3, 100) == 0 and fq.last()[3] == 1024
+        assert fq.entry(3)["rsrc2"] == kbundle.parse_descriptor(cand)["rsrc2"]
+        assert fq.enqueue(3, 100) == 0 and fq.last()[3] == (0 if queue == kbundle.KB_Q_PM4 else 3072)
+        if queue == kbundle.KB_Q_PM4:
+            assert fq.enqueue(3, 100, lds=1) == E["LDS"]
     for queue, other in ((kbundle.KB_Q_PM4, kbundle.KB_Q_AQL), (kbundle.KB_Q_AQL, kbundle.KB_Q_PM4)):
         gold, cand, backend = by_queue[queue]
         fq = Fixture(lib, backend=by_queue[other][2])

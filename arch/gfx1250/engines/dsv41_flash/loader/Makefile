@@ -72,10 +72,7 @@ test_loader_real_math: test_loader_real_math.c libdsv41_model_loader.a $(PLAN_OB
 
 nm_check: dsv41_model_loader.o
 	@echo "=== nm -u dsv41_model_loader.o (verifying ZERO GPU/KFD/HIP/DRM symbols) ==="
-	@nm -u dsv41_model_loader.o
-	@if nm -u dsv41_model_loader.o | grep -iE 'kfd|hip|hsa|rocm|drm|amdgpu|ioctl'; then \
-	    echo "ERROR: forbidden GPU/KFD symbol found in dsv41_model_loader.o"; exit 1; \
-	fi
+	python3 -I ../../../../../toolchain/verify/host_elf.py --deny 'kfd|hip|hsa|rocm|drm|amdgpu|ioctl' dsv41_model_loader.o
 	@echo "NM_CLEAN_OK (zero GPU/KFD/HIP/DRM symbols)"
 
 test: nm_check test_dsv41_model_loader test_ws_n32k4
@@ -83,9 +80,7 @@ test: nm_check test_dsv41_model_loader test_ws_n32k4
 	./test_ws_n32k4
 
 test-real-math: nm_check test_loader_real_math
-	@if nm -u test_loader_real_math | grep -iE 'kfd|hip|hsa|rocm|drm|amdgpu|ioctl'; then \
-	    echo "ERROR: forbidden GPU/KFD symbol found in test_loader_real_math"; exit 1; \
-	fi
+	python3 -I ../../../../../toolchain/verify/host_elf.py --deny 'kfd|hip|hsa|rocm|drm|amdgpu|ioctl' test_loader_real_math
 	$(BWRAP_CPU_ONLY) ./test_loader_real_math
 
 # whole routed experts (ep_experts): real checkpoint layers 3 and 41 against the raw tensors, and the TP4 path unchanged

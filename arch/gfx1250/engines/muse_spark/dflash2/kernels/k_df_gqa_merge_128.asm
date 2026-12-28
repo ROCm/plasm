@@ -1,10 +1,13 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/dflash2/kernels/k_df_gqa_merge_128.asm
 ; GFX1250 Small-Grid (4 WGs at B=8 TP8, 8 WGs at B=16 TP8) Split-KV GQA Merge (d=128)
 ;
 ; Shrinks grid from total_heads WGs (64 WGs at B=8 TP8) -> ceil(total_heads/16) WGs
 ; (4 WGs at B=8 TP8, 8 WGs at B=16 TP8) using 16 Wave32s/WG (block_x = 512).
-; ZERO LDS, ZERO S_BARRIER, 100% bit-exact.
+; zero LDS, zero S_BARRIER, 100% bit-exact.
 ;
 ; Kernarg (32B, unchanged):
 ; +0x00: u64 out (float[total_heads, 128] or bf16[total_heads, 128] if out_bf16 != 0)

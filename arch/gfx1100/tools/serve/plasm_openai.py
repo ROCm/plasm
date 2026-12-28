@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# See LICENSE.
+
+# SPDX-License-Identifier: MIT
+
 """plasm_openai.py: OpenAI-compatible HTTP front for Plasm's persistent serve engine (qwen4_kfd built with
 build_qwen4.sh SERVE=1). Python stdlib only.
 
@@ -45,6 +50,17 @@ SYSTEM_OFF = "Reasoning effort is set to off."
 
 class BadRequest(Exception):
     pass
+
+
+class ContextLengthExceeded(BadRequest):
+    def __init__(self, limit, n, chat, param=None, value=None):
+        prompt = "messages" if chat else "prompt"
+        self.param = param or prompt
+        msg = f"This model's maximum context length is {limit} tokens. Your {prompt} resulted in {n} token"
+        if n != 1:
+            msg += "s"
+        msg += f" and {param} was set to {value}." if param else ", leaving no room for a completion."
+        super().__init__(msg)
 
 
 def content_text(c):
@@ -143,8 +159,10 @@ class Utf8Stream:
 
 
 class Engine:
-    def __init__(self, path):
+    def __init__(self, path, wmma_i8=0, kv8=False):
         self.path = path
+        self.wmma_i8 = int(wmma_i8)
+        self.kv8 = bool(kv8)
         self.lock = threading.Lock()
         self.p = None
         self.max_total = 0
@@ -153,7 +171,13 @@ class Engine:
 
     def start(self):
         self.ready = False
-        self.p = subprocess.Popen([self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        env = os.environ.copy()
+        env.pop("PLASM_WMMA_I8_DECODE", None)
+        env["PLASM_WMMA_I8"] = str(self.wmma_i8)
+        env["PLASM_KV8"] = "1" if self.kv8 else "0"
+        self.p = subprocess.Popen(
+            [self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
+        )
         t0 = time.monotonic()
         for raw in self.p.stdout:
             line = raw.decode(errors="replace").rstrip("\n")
@@ -209,11 +233,65 @@ class Engine:
         self.start()
 
 
+def resolve_wmma_i8_mode(cli_mode, env=None):
+    if cli_mode is not None:
+        return int(cli_mode)
+    env = os.environ if env is None else env
+    env_i8 = env.get("PLASM_WMMA_I8", "")
+    if env_i8 in ("0", "1", "2"):
+        return int(env_i8)
+    if env.get("PLASM_WMMA_I8_DECODE", "0") == "1":
+        return 2
+    return 0
+
+
+def resolve_kv8_mode(cli_kv8, env=None):
+    if cli_kv8 is not None:
+        return bool(cli_kv8)
+    env = os.environ if env is None else env
+    return env.get("PLASM_KV8", "0") == "1"
+
+
+def build_arg_parser():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--engine", required=True)
+    ap.add_argument("--gguf", required=True, help="shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)")
+    ap.add_argument("--udata", required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18563)
+    ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
+    wmma_grp = ap.add_mutually_exclusive_group()
+    wmma_grp.add_argument(
+        "--wmma-i8",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=1,
+        default=None,
+        help="enable full opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
+    wmma_grp.add_argument(
+        "--wmma-i8-decode",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=2,
+        help="enable INT8 WMMA for decode only (sets PLASM_WMMA_I8=2)",
+    )
+    ap.add_argument(
+        "--kv8",
+        action="store_true",
+        default=None,
+        help="enable opt-in 8.5-bit affine KV8 cache in the child engine (sets PLASM_KV8=1)",
+    )
+    return ap
+
+
 class App:
     def __init__(self, a):
         self.a = a
         self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine)
+        wmma_i8_mode = resolve_wmma_i8_mode(getattr(a, "wmma_i8_mode", None))
+        kv8_mode = resolve_kv8_mode(getattr(a, "kv8", None))
+        self.eng = Engine(a.engine, wmma_i8=wmma_i8_mode, kv8=kv8_mode)
 
     def prepare(self, body, chat):
         if chat:
@@ -230,16 +308,16 @@ class App:
         if not ids:
             raise BadRequest("the prompt has no tokens")
         room = self.eng.max_total - len(ids)
+        if room <= 0:
+            raise ContextLengthExceeded(self.eng.max_total, len(ids), chat)
         mt = body.get("max_completion_tokens", body.get("max_tokens"))
         if mt is None:
             mt = room
         if not isinstance(mt, int) or mt < 1:
             raise BadRequest("max_tokens must be a positive integer")
         if len(ids) + mt > self.eng.max_total:
-            raise BadRequest(
-                "the prompt is %d tokens and max_tokens is %d; this engine holds %d tokens per request "
-                "(prompt + output)" % (len(ids), mt, self.eng.max_total)
-            )
+            param = "max_completion_tokens" if body.get("max_completion_tokens") is not None else "max_tokens"
+            raise ContextLengthExceeded(self.eng.max_total, len(ids), chat, param, mt)
         stop = body.get("stop") or []
         if isinstance(stop, str):
             stop = [stop]
@@ -321,7 +399,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def err(self, code, msg, typ="invalid_request_error"):
-        self.send_json(code, {"error": {"message": msg, "type": typ, "code": code}})
+        error = {"message": str(msg), "type": typ, "code": code}
+        if isinstance(msg, ContextLengthExceeded):
+            error.update(param=msg.param, code="context_length_exceeded")
+        self.send_json(code, {"error": error})
 
     def do_GET(self):
         if self.path == "/health":
@@ -357,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest("body must be a JSON object")
             ids, mt, stop = self.app.prepare(body, chat)
         except (BadRequest, ValueError) as e:
-            return self.err(400, str(e))
+            return self.err(400, e)
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         model = self.app.a.model_id
@@ -460,14 +541,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--engine", required=True)
-    ap.add_argument("--gguf", required=True, help="shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)")
-    ap.add_argument("--udata", required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=18563)
-    ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
-    a = ap.parse_args()
+    a = build_arg_parser().parse_args()
     Handler.app = App(a)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True

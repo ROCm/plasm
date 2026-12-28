@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_sample_bv_v2.py - Verify k_sample_bv_v2 against a CPU oracle and benchmark on MI300X."""
 
 import sys
@@ -49,17 +52,26 @@ def ref_bv(image, lg_off, st_off, hi_off, k_top, top_p, scale, n_draft, seed, po
     drafts = Job.view(image, hi_off + (pos + 1) * 4, np.uint32, n_draft)
     logits = Job.view(image, lg_off, F, M * (n_draft + 1)).reshape(-1, M)
     if not n_draft or not qb_off:
-        return np.array([
-            ref_sample(row, k_top, top_p, scale, seed, pos + idx if n_draft else pos0, req,
-                       drafts[idx] if idx < n_draft else None)[0]
-            for idx, row in enumerate(logits)
-        ], dtype=np.uint32)
+        return np.array(
+            [
+                ref_sample(
+                    row,
+                    k_top,
+                    top_p,
+                    scale,
+                    seed,
+                    pos + idx if n_draft else pos0,
+                    req,
+                    drafts[idx] if idx < n_draft else None,
+                )[0]
+                for idx, row in enumerate(logits)
+            ],
+            dtype=np.uint32,
+        )
 
     key = (seed & 0xFFFFFFFF, seed >> 32)
     uniforms = [
-        (word >> 8) * 2.0**-24
-        for lane in range(3)
-        for word in philox([pos, req, steps, 0x42560000 | lane], key)
+        (word >> 8) * 2.0**-24 for lane in range(3) for word in philox([pos, req, steps, 0x42560000 | lane], key)
     ]
     target = [probs(row, k_top, top_p, scale) for row in logits]
     qbuf = Job.view(image, qb_off, np.uint32, n_draft * 32).reshape(-1, 32)
@@ -145,7 +157,7 @@ def build_acc():
     j = Job()
     k_v2 = j.blob((BUILD / "k_sample_bv.bin").read_bytes(), align=4096)
 
-    # Single shared 4 KiB scratch per kernel across ALL consecutive launches (verifies self-reset!)
+    # Single shared 4 KiB scratch per kernel across ALL consecutive launches (verifies self-reset)
     scr_v2 = j.buf(np.zeros(1024, dtype=np.uint32))
 
     cases = []
@@ -166,7 +178,7 @@ def build_acc():
         st[5] = i
         b_st = j.buf(st)
         hist = np.zeros(P + 16, dtype=np.uint32)
-        # Mix matching & non-matching drafts to exercise L=0..7, forward & backward passes!
+        # Mix matching & non-matching drafts to exercise L=0..7, forward & backward passes
         hist[P + 1 : P + 8] = top_ids[:7] if (i % 3 != 0) else top_ids[2:9]
         if i == 4:
             hist[P + 3] = 77777  # mid-block reject
@@ -180,7 +192,9 @@ def build_acc():
         scale = LOG2E / [1.0, 0.7, 1.2, 0.85][i % 4]
         seed = 0x100000 + i * 31
         o_v2 = j.buf(np.full(8, 0xDEADBEEF, dtype=np.uint32))
-        expected = launch_bv(j, k_v2, 256, 33792, o_v2, b_lg, b_cm, b_st, b_hi, K, top_p, scale, 7, seed, 0, i, b_qb, scr_v2)
+        expected = launch_bv(
+            j, k_v2, 256, 33792, o_v2, b_lg, b_cm, b_st, b_hi, K, top_p, scale, 7, seed, 0, i, b_qb, scr_v2
+        )
         cases.append((f"bv_real_{i}_K{K}", 8, expected, o_v2))
 
     # 2. n_draft = 0 (prefill first token) x 4 seeds
@@ -192,7 +206,9 @@ def build_acc():
     b_h0 = j.buf(np.zeros(16, dtype=np.uint32))
     for s in range(4):
         o_v2 = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
-        expected = launch_bv(j, k_v2, 256, 33792, o_v2, b_lg0, b_cm0, b_st0, b_h0, 20, 0.95, LOG2E, 0, 1000 + s, 7, 0, 0, scr_v2)
+        expected = launch_bv(
+            j, k_v2, 256, 33792, o_v2, b_lg0, b_cm0, b_st0, b_h0, 20, 0.95, LOG2E, 0, 1000 + s, 7, 0, 0, scr_v2
+        )
         cases.append((f"ndraft0_{s}", 1, expected, o_v2))
 
     # 3. q_buf = 0 (fallback sampling with n_draft = 7)
@@ -204,7 +220,9 @@ def build_acc():
     h_fb[1:8] = [10, 50000, 123456, 77777, 10, 50000, 240000]
     b_hfb = j.buf(h_fb)
     o_v2 = j.buf(np.full(8, 0xDEADBEEF, dtype=np.uint32))
-    expected = launch_bv(j, k_v2, 256, 33792, o_v2, b_lg8, b_cm8, b_st0, b_hfb, 20, 0.95, LOG2E, 7, 5555, 0, 0, 0, scr_v2)
+    expected = launch_bv(
+        j, k_v2, 256, 33792, o_v2, b_lg8, b_cm8, b_st0, b_hfb, 20, 0.95, LOG2E, 7, 5555, 0, 0, 0, scr_v2
+    )
     cases.append(("qbuf0_fallback", 8, expected, o_v2))
 
     # 4. Block-Verify Rescue (r1=0.25 -> r2=1.0 -> L=2)
@@ -220,17 +238,19 @@ def build_acc():
     b_qg = j.buf(make_qbuf([(t2, [0.8, 0.2]), (t2, [0.2, 0.8])]))
     for s in range(4):
         o_v2 = j.buf(np.full(3, 0xDEADBEEF, dtype=np.uint32))
-        expected = launch_bv(j, k_v2, 256, 33792, o_v2, b_lgg, b_cmg, b_st0, b_hg, 20, 1.0, LOG2E, 2, 7000 + s, 0, 0, b_qg, scr_v2)
+        expected = launch_bv(
+            j, k_v2, 256, 33792, o_v2, b_lgg, b_cmg, b_st0, b_hg, 20, 1.0, LOG2E, 2, 7000 + s, 0, 0, b_qg, scr_v2
+        )
         cases.append((f"bv_rescue_{s}", 3, expected, o_v2))
 
-    # 5. All-equal ties (triggers .th1_multi AND .th2_multi + PACK_4W_CONTIG!)
+    # 5. All-equal ties (triggers .th1_multi AND .th2_multi + PACK_4W_CONTIG)
     b_lgt = j.buf(np.full(M, -1.0, dtype=F))
     b_cmt = j.buf(np.full(1984, -1.0, dtype=F))
     o_v2 = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
     expected = launch_bv(j, k_v2, 256, 33792, o_v2, b_lgt, b_cmt, b_st0, b_h0, 32, 1.0, LOG2E, 0, 8000, 0, 0, 0, scr_v2)
     cases.append(("all_equal_ties_K32", 1, expected, o_v2))
 
-    # 6. 32 distinct chunks (K=32, 8 chunks/wave!)
+    # 6. 32 distinct chunks (K=32, 8 chunks/wave)
     t32 = np.array([128 * (i * 50 + 3) + (i % 128) for i in range(32)], dtype=np.uint32)
     lg32 = np.full(M, -30.0, dtype=F)
     for idx, tid in enumerate(t32):
@@ -241,7 +261,9 @@ def build_acc():
     b_cm32 = j.buf(cm32)
     for s in range(4):
         o_v2 = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
-        expected = launch_bv(j, k_v2, 256, 33792, o_v2, b_lg32, b_cm32, b_st0, b_h0, 32, 1.0, LOG2E, 0, 9000 + s, 5, 0, 0, scr_v2)
+        expected = launch_bv(
+            j, k_v2, 256, 33792, o_v2, b_lg32, b_cm32, b_st0, b_h0, 32, 1.0, LOG2E, 0, 9000 + s, 5, 0, 0, scr_v2
+        )
         cases.append((f"k32_32chunks_{s}", 1, expected, o_v2))
 
     # 7. Edge: q_t(d_t) = 0 (NaN-free) + deterministic T->0
@@ -250,7 +272,9 @@ def build_acc():
     h_e[1:8] = [10, 50000, 123456, 240000, 10, 50000, 123456]
     b_he = j.buf(h_e)
     o_v2 = j.buf(np.full(8, 0xDEADBEEF, dtype=np.uint32))
-    expected = launch_bv(j, k_v2, 256, 33792, o_v2, b_lg8, b_cm8, b_st0, b_he, 20, 1.0, LOG2E, 7, 5001, 0, 0, b_qe, scr_v2)
+    expected = launch_bv(
+        j, k_v2, 256, 33792, o_v2, b_lg8, b_cm8, b_st0, b_he, 20, 1.0, LOG2E, 7, 5001, 0, 0, b_qe, scr_v2
+    )
     cases.append(("q0_nanfree", 8, expected, o_v2))
 
     d = HERE / "jobs" / "bv_v2_acc"
@@ -288,7 +312,7 @@ def build_bench(n_iters=40):
     cms = lgs.reshape(8, NC, 128).max(axis=2).astype(F)
     cm_pad = np.concatenate([cms.ravel(), np.full(2048, -30.0, dtype=F)])
     hist = np.zeros(16, dtype=np.uint32)
-    # Realistic decode: draft matches pos 0..3, mismatches pos 4..6 -> exercises backward pass + qsub + sample_y!
+    # Realistic decode: draft matches pos 0..3, mismatches pos 4..6 -> exercises backward pass + qsub + sample_y
     hist[1:8] = [top_ids[0], top_ids[1], top_ids[2], top_ids[3], top_ids[10], top_ids[11], top_ids[12]]
     q_prs = np.exp(-0.35 * np.arange(16))
     q_prs /= q_prs.sum()

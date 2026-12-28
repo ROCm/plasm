@@ -30,7 +30,7 @@ extern void    kfd_mgpu_kick_all(void);
 extern int64_t kfd_mgpu_sync_all(void);
 extern void   *kfd_mgpu_alloc_shared(uint64_t);
 extern void    kfd_mgpu_fini(void);
-#define EN_RING_PKTS 4096u   /* MGPU_AQL_RING_PKTS: enqueue does not check for space */
+#define EN_RING_PKTS 4096u   /* MGPU_AQL_RING_PKTS, before runtime headroom */
 
 #define D 5120u
 
@@ -934,9 +934,10 @@ static inline size_t code_offset(const Dsv41Engine *e, const Dsv41EngineKernel *
     return k->code_stride * (l->layer < PL_LAYERS + 4 ? e->code_slot[l->layer] : l->layer % e->code_copies);
 }
 
+#if defined(SV_DRY) || defined(FAKE_KFD)
 /* rank r's packets in plan order on its own GPU's queue (TP4: one rank per GPU), with the per-launch
- * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). kfd_mgpu keeps all enqueue state
- * per GPU (GpuCtx, descriptor cache slice gpu << 10), so the 4 GPUs can be filled in parallel. */
+ * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). Only the fake
+ * queues support this worker mode. A real reservation can publish all queues. */
 static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, EnRankJob *j) {
     const Dsv41Plan *P0 = &e->plan[0];
     const int gpu = dsv41_engine_gpu(e, r);
@@ -964,6 +965,8 @@ static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, E
 extern uint32_t g_prof_on __attribute__((weak));
 static int prof_attached(void) { return &g_prof_on != NULL && g_prof_on; }
 
+#endif
+
 static void rank_stats(Dsv41Engine *e, const EnRankJob *j) {
     e->karg_bytes_built += j->built; e->karg_bytes_copied += j->copied; e->ns_kdiff += j->ns_diff;
     for (int k = 0; k < K_COUNT; ++k) e->kdiff_lines[k] += j->kdiff[k];
@@ -982,8 +985,11 @@ static void *en_worker(void *arg) {
             else { const struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }   /* idle server */
         }
         seen = g;
+#if defined(SV_DRY) || defined(FAKE_KFD)
         if (p->job) enqueue_rank(p->e, w->rank, p->first, p->last, &p->rk[w->rank]);
-        else kargs_rank(p->e, w->rank, p->same_tmpl, &p->rk[w->rank]);
+        else
+#endif
+            kargs_rank(p->e, w->rank, p->same_tmpl, &p->rk[w->rank]);
         __builtin_ia32_sfence();   /* drain this core's write-combining buffers (BAR kernargs, AQL ring) first */
         atomic_fetch_add_explicit(&p->done, 1, memory_order_release);
     }
@@ -1049,6 +1055,14 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
     static const char *sink;
     if (!why) why = &sink;
     if (e && e->overlap && dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -2; }
+#if !defined(SV_DRY) && !defined(FAKE_KFD)
+    /* Reserve may kick every GPU while another worker is filling a packet.
+     * Keep the host workers for argument preparation only. */
+    if (e && e->par_enqueue) {
+        *why = "parallel enqueue requires fake KFD";
+        return -14;
+    }
+#endif
     const int rc = dsv41_engine_prepare(e, M, why);
     if (rc) return rc;
     const Dsv41Plan *P0 = &e->plan[0];
@@ -1123,11 +1137,12 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
     if (e->pre_step) e->pre_step(e->pre_step_ctx);
     const int overlap = e->overlap && e->n_gpu == EN_RANKS;   /* virtual ranks share a queue: always barrier */
     uint8_t hz_rd[B_COUNT] = {0}, hz_wr[B_COUNT] = {0};
-    EnPool *ep = e->pool;
     static int ktime_on = -1; if (ktime_on < 0) { const char *c = getenv("DSV41_KTIME"); ktime_on = c && atoi(c) > 0; }
     const unsigned lp_mask = e->lamport_mask && !overlap && e->n_gpu == EN_RANKS &&
         !e->allow_missing && !ktime_on && !prof_attached() &&
         !(P0->flags & (PL_SEED_HEAD | PL_MID_PREFILL)) && M <= PL_MAX_M ? e->lamport_mask : 0;
+#if defined(SV_DRY) || defined(FAKE_KFD)
+    EnPool *ep = e->pool;
     if (ep && e->par_enqueue && e->n_gpu == EN_RANKS && !prof_attached() && !ktime_on) {
         /* decide barriers once (same schedule on every rank, checked above), then fill the 4 queues */
         int any = 0;
@@ -1148,6 +1163,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         for (int r = 0; r < e->n_rank; ++r) { enq += ep->rk[r].enq; skip += ep->rk[r].skip; }
         first = last;   /* done: skip the serial loop */
     }
+#endif
     /* DSV41_EARLY_KICK=N (off by default, GPU A/B first): ring the doorbells once after the first N launches
      * of the range, so the GPUs start while this thread writes the remaining packets. Safe: every kernarg of
      * the step is in device memory before the first packet, headers are release-stored last, and

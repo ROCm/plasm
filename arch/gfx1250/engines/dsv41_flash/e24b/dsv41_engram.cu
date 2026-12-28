@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // ============================================================================
 // arch/gfx1250/engines/dsv41_flash/e24b/dsv41_engram.cu
@@ -23,7 +24,7 @@
 //     so s_wait_dscnt 0 precedes every s_barrier_signal.
 //   - Zero scratch memory (private_segment_fixed_size == 0).
 //   - Zero function calls (no s_call / s_swappc).
-//   - 64-bit byte addressing for ~92 GiB Engram table (> 4 GiB!).
+//   - 64-bit byte addressing for ~92 GiB Engram table (> 4 GiB).
 //   - Zero 0xFF UE8M0 scales.
 // ============================================================================
 

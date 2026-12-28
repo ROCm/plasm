@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/dflash2/kernels/k_df_quant_act_bf16_to_fp8.asm
 ; GFX1250 Fast 8-Wave/WG Per-Row Dynamic BF16 -> OCP FP8 E4M3 Activation Quantizer
@@ -9,7 +12,7 @@
 ; A_fp8[m, k] = fp8_e4m3(A_bf16[m, k] * inv_scale)
 ;
 ; Kernarg (32B):
-; +0x00: u64 out_fp8 (u8[M, K], must NOT alias in_bf16!)
+; +0x00: u64 out_fp8 (u8[M, K], must NOT alias in_bf16)
 ; +0x08: u64 out_scale (f32[M])
 ; +0x10: u64 in_bf16 (bf16[M, K])
 ; +0x18: u32 M (8 or 16)
