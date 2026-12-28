@@ -268,7 +268,7 @@ def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     repo = os.environ["GITHUB_REPOSITORY"]
     pr = event["pull_request"]
-    if pr.get("draft") or not should_run(event):
+    if not should_run(event):
         print("Nothing to do for this event.")
         return
     number = pr["number"]
