@@ -75,9 +75,12 @@ $(BUILD)/$(S)_pack.o: $(BUILD)/$(S)_pack.s
 $(BUILD)/$(S)_pack.co: $(BUILD)/$(S)_pack.o
 	$(LLVM_BIN)/ld.lld -shared $< -o $@
 
+include pinned.mk
+ifeq ($(PINNED),0)
 $(BUILD)/$(S)_pack.bin: $(BUILD)/$(S)_pack.co $(CO2PLASM) $(TESTS)/check_select_barriers.py
 	python3 -B $(TESTS)/check_select_barriers.py $< --count 9 --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S) $(BUILD)/$(S)_pack.asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+endif
 
 $(BUILD)/test_index_pack: $(TESTS)/test_index_plan.cpp $(TESTS)/select_cpu.cpp kernels/$(S).cpp dsv41_index_plan.h dsv41_index.h dsv41_select.h $(BUILD)/dsv41_index_plan.o $(BUILD)/dsv41_index.o
 	$(CXX) $(HOST_TEST_FLAGS) -DDSV41_SELECT_PACK $< $(TESTS)/select_cpu.cpp $(BUILD)/dsv41_index_plan.o $(BUILD)/dsv41_index.o -o $@
