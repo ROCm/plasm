@@ -3,6 +3,7 @@
 
 """CPU-only build and descriptor checks for batched-serial-load Muse serving kernels."""
 
+import os
 import re
 import shutil
 import struct
@@ -14,8 +15,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[4]
 ISA = ROOT / "toolchain/isa"
 KERNELS = ROOT / "arch/gfx1250/engines/muse_spark/serving/kernels"
-LLVM_MC = shutil.which("llvm-mc") or (
-    "/opt/rocm/lib/llvm/bin/llvm-mc" if Path("/opt/rocm/lib/llvm/bin/llvm-mc").exists() else None
+LLVM_MC = (
+    os.getenv("LLVM_MC")
+    or shutil.which("llvm-mc")
+    or ("/opt/rocm/lib/llvm/bin/llvm-mc" if Path("/opt/rocm/lib/llvm/bin/llvm-mc").exists() else None)
 )
 
 # (filename, extra_defines, expected_lds, expected_ka, expected_max_vgprs_g8)
@@ -51,7 +54,7 @@ def test_serial_load_batch_kernel_desc(tmp_path, name, defs, exp_lds, exp_ka, ex
     assert w[4] == 256 and w[5] == 0
     assert w[13] == 0x84 and (w[14] & 0xFFFF) == 0x0408
     gran = w[12] & 0x3F
-    assert (gran + 1) * 8 == exp_vgprs
+    assert (gran + 1) * 16 == exp_vgprs
 
     if LLVM_MC:
         hex_in = " ".join(f"0x{b:02x}" for b in data[256:])

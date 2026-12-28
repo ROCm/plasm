@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: comment-slop-${{ github.ref }}
+  group: comment-slop-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
