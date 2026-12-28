@@ -5,14 +5,17 @@ name: Formal verification
 
 on:
   pull_request:
+  merge_group:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: formal-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: formal-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   proofs-and-replay:
