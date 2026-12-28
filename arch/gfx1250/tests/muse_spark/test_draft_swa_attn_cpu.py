@@ -50,7 +50,7 @@ def check_kdesc(data: bytes, exp_lds: int, exp_ka: int, exp_vgprs: int):
     assert w[4] == 256 and w[5] == 0, f"entry offset mismatch: {w[4]}, {w[5]}"
     assert w[13] == 0x84 and (w[14] & 0xFFFF) == 0x0408
     gran = w[12] & 0x3F
-    assert (gran + 1) * 8 == exp_vgprs, f"VGPR gran mismatch: {(gran + 1) * 8} != {exp_vgprs}"
+    assert (gran + 1) * 16 == exp_vgprs, f"VGPR gran mismatch: {(gran + 1) * 16} != {exp_vgprs}"
 
 
 # (filename, expected_lds, expected_ka, expected_vgprs, required_patterns)

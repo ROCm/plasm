@@ -53,7 +53,7 @@ G1250_ARCH := $(if $(ARCH),$(ARCH),gfx1250)
 endif
 
 .PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-gfx1100 \
-        verify-serving verify-baremetal test-cpu gfx1151 gfx1151-kernels gfx1100 clean
+        verify-serving verify-baremetal test-cpu test-cpu-pytest gfx1151 gfx1151-kernels gfx1100 clean
 
 all: verify
 
@@ -254,6 +254,12 @@ test-cpu:
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	cd $(G1100)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	bash $(G1100)/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh quick
+
+# CPU tests that need pytest. Set LLVM_MC to an llvm-mc that knows gfx1250, or the tests that use it are skipped.
+test-cpu-pytest:
+	python3 -B -m pytest -q -rs -p no:cacheprovider $(wildcard $(G1250)/tests/muse_spark/test_*_cpu.py) \
+		$(G1250)/tests/dsv41_flash/test_golden_cpu.py $(wildcard $(G1250)/tests/runtime/test_*_cpu.py) \
+		$(wildcard $(G1250)/tests/test_*_cpu.py) serving/test_http_epoll_cpu.py
 
 gfx1151: gfx1151-kernels
 	bash $(G1151)/translate/build_kernels.sh -o $(CURDIR)/$(G1151)/build/isa $(G1151_LISTS)
