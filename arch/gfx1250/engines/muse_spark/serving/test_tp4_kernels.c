@@ -1997,7 +1997,8 @@ static int test_wave7_kernels(int only) {
         uint16_t *B = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)N * K * 2, KFD_ALLOC_VRAM_PUBLIC);
         float    *C_f32 = (float *)kfd_mgpu_alloc_vram(0, (size_t)maxM * N * 4, KFD_ALLOC_VRAM_PUBLIC);
         uint16_t *C_bf  = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)maxM * N * 2, KFD_ALLOC_VRAM_PUBLIC);
-        float    *part  = (float *)kfd_mgpu_alloc_vram(0, (size_t)8 * maxM * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        /* 4 KiB per slice of a whole 16 x 64 tile, also where M ends inside the tile */
+        float    *part  = (float *)kfd_mgpu_alloc_vram(0, (size_t)8 * ((maxM + 15) / 16) * (N / 64) * 4096, KFD_ALLOC_VRAM_PUBLIC);
         uint32_t *tdone = (uint32_t *)kfd_mgpu_alloc_vram(0, 4096, KFD_ALLOC_VRAM_PUBLIC);
         memset(tdone, 0, 4096);
         for (size_t i = 0; i < (size_t)maxM * K; i++) A[i] = f32_to_bf16_rne(0.05f * sinf((float)i * 0.013f));
@@ -2068,7 +2069,7 @@ static int test_wave7_kernels(int only) {
         float    *C1  = (float *)kfd_mgpu_alloc_vram(0, (size_t)M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
         float    *C2  = (float *)kfd_mgpu_alloc_vram(0, (size_t)M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
         uint16_t *Cbf = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)M * N * 2, KFD_ALLOC_VRAM_PUBLIC);
-        float    *part  = (float *)kfd_mgpu_alloc_vram(0, (size_t)8 * M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *part  = (float *)kfd_mgpu_alloc_vram(0, (size_t)8 * mt * nt * 4096, KFD_ALLOC_VRAM_PUBLIC);
         uint32_t *tdone = (uint32_t *)kfd_mgpu_alloc_vram(0, 4096, KFD_ALLOC_VRAM_PUBLIC);
         memset(tdone, 0, 4096);
         /* Valid OCP E4M3 codes (0x38 = 1.0, 0x30 = 0.5, 0xB8 = -1.0, 0xB0 = -0.5) */
