@@ -2265,7 +2265,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
      * kfd_mgpu_kick_all only publishes packets written since the last kick. */
     static int early_kick = -1;
     if (early_kick < 0) { const char *c = getenv("DSV41_EARLY_KICK"); early_kick = c ? atoi(c) : 0; if (early_kick < 0) early_kick = 0; }
-    const uint32_t kick_at = kick_prefix ? cut :
+    const uint32_t kick_at = cut < last ? cut :
         (early_kick && !ktime_on) ? first + (uint32_t)early_kick : UINT32_MAX;
     /* DSV41_KTIME_M / DSV41_KTIME_NTH: profile the NTH step (default 5) whose first launch has M rows
      * (default 96); every range of that step is timed, as before */
@@ -2290,7 +2290,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         if (q == kick_at) {
             __builtin_ia32_sfence();
             kfd_mgpu_kick_all(); e->early_kicks++;
-            if (kick_prefix) prefix_ns += en_ns() - prefix_start;
+            if (cut < last) prefix_ns += en_ns() - prefix_start;
         }
         const Dsv41Launch *l = &P0->l[i];
         const Dsv41EngineKernel *k = ekern(e, l);

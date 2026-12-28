@@ -18,7 +18,7 @@ serve() {  # log, blob dirs, server arguments
 }
 for cfg in "serial" "pipeline --host-threads 1" "parallel --par-enqueue 1 --host-threads 1"; do
     set -- $cfg; name=$1; shift; LOG=p2/server_dry_c64_$name.log
-    if [ $name != serial ]; then export DSV41_PIPE_LAYERS=1 DSV41_KICK_PREFIX=1; fi
+    if [ $name = serial ]; then export DSV41_PIPE_LAYERS=0 DSV41_KICK_PREFIX=0; else export DSV41_PIPE_LAYERS=1 DSV41_KICK_PREFIX=1; fi
     serve $LOG "$B" "$@" || { echo "$name: server did not start"; tail -n 5 $LOG; fail=1; continue; }
     PLEN=700 GEN=80 timeout 900 python3 dry_client.py $PORT 64 || fail=1
     kill -INT $PID; wait $PID || fail=1
