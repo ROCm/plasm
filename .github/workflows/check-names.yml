@@ -4,6 +4,7 @@ name: check-names
 
 on:
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -12,8 +13,10 @@ jobs:
   names:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Files this PR adds follow the names and places in AGENTS.md
-        run: python3 ci/check_names.py --from-ref "origin/${{ github.base_ref }}"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: python3 ci/check_names.py --from-ref "$BASE_SHA"

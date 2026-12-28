@@ -9,6 +9,7 @@ Where files go in Plasm. `ci/check_names.py` checks the names and places of new 
 | `arch/<gfx>/tests/<engine>/` | The target's tests of one engine; `smoke/` for the runtime, `ktest/` for the kernel runner. |
 | `arch/<gfx>/{bench,tools,translate}/` | The target's benchmarks, build and run scripts, and builds from another target's sources. |
 | `toolchain/{isa,verify}/` | NASM encoding macros and the `make verify` checkers, each with its `tests/`. |
+| `formal/` | The Lean 4 contracts and their proofs, which `make check-formal` checks. |
 | `serving/`, `hotswap/`, `baremetal/` | The shared serving core, kernel hot-swap core and UEFI boot path. |
 | `tests/` | Harnesses that run the kernels of more than one target. |
 | `tools/`, `ci/` | Developer tools for the whole repository; scripts only CI or a git hook runs. |
