@@ -1,0 +1,4 @@
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+SPDX-License-Identifier: MIT
+DSv4.1 TP4 sparse MLA attention (16 heads per rank, D=512) with FP4 KV in the compressed layers
+(DSV41_KV4). Source, build script and the license of the source: ../opus_src/.

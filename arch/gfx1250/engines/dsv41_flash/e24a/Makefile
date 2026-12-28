@@ -48,7 +48,12 @@ BINS := $(addprefix $(BUILD)/,$(addsuffix .bin,$(SYMS)))
 
 all: kernels lib $(BUILD)/test_e24a_gpu sym-check
 
-kernels: $(BINS)
+# FP4 KV build of the compressor (DSV41_KV4), from the committed asm
+KV4_BIN := $(BUILD)/k_dsv41_csa2_compress_kv4.bin
+$(KV4_BIN): k_dsv41_csa2_compress_kv4.asm | $(BUILD)
+	$(NASM_216) -f bin $< -o $@
+
+kernels: $(BINS) $(KV4_BIN)
 
 lib: $(BUILD)/libdsv41_e24a.a $(BUILD)/libdsv41_e24a.so
 
