@@ -106,7 +106,7 @@ static INLINE U all_threads(LDS Local &sm){
     return uniform(s);
 }
 static INLINE void quad(U *k,const unsigned DSV41_GLOBAL *p){
-    __builtin_memcpy(k,__builtin_assume_aligned(p,16),16);
+    __builtin_memcpy(k,__builtin_assume_aligned((const void *)p,16),16);
 }
 static INLINE U row_id(const Dsv41Select1Task &a,U i){
     return a.flags&DSV41_SELECT_LIFT ? 8*a.ids[i/8]+(i&7) : i;

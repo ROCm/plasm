@@ -111,3 +111,4 @@ $(BUILD)/k_dsv41_top_head_wide.s $(BUILD)/k_dsv41_base_head_wide.s: kernels/k_ds
 seed-head: $(BUILD)/k_dsv41_seed_head.bin
 $(BUILD)/k_dsv41_seed_head.s: kernels/k_dsv41_head.cpp dsv41_head.h dsv41_seed_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
 	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_GREEDY -DDS_SEED -S $< -o $@
+include pinned.mk
