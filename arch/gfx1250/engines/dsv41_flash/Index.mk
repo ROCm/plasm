@@ -90,9 +90,11 @@ $(BUILD)/$(S1).o: $(BUILD)/$(S1).s
 $(BUILD)/$(S1).co: $(BUILD)/$(S1).o
 	$(LLVM_BIN)/ld.lld -shared $< -o $@
 
+ifeq ($(PINNED),0)
 $(BUILD)/$(S1).bin: $(BUILD)/$(S1).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
 	python3 -B $(TESTS)/check_select_barriers.py $< --count 29 --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S1) $(BUILD)/$(S1).asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+endif
 
 select-pack-check: select-pack $(BUILD)/test_index_pack
 	$(BUILD)/test_index_pack
@@ -241,9 +243,11 @@ $(BUILD)/$(S96).co: $(BUILD)/$(S96).s
 	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $(BUILD)/$(S96).o
 	$(LLVM_BIN)/ld.lld -shared $(BUILD)/$(S96).o -o $@
 
+ifeq ($(PINNED),0)
 $(BUILD)/$(S96).bin: $(BUILD)/$(S96).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
 	python3 -B $(TESTS)/check_select_barriers.py $< --count 29 --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S96) $(BUILD)/$(S96).asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+endif
 
 select96-check: $(TESTS)/test_select96_cpu.cpp $(TESTS)/select96_emu.h kernels/$(S1).cpp dsv41_select96.h | $(BUILD)
 	$(CXX) -std=c++17 -O2 -Wall -Wno-unknown-pragmas -Wno-class-memaccess -Wno-misleading-indentation $< -o $(BUILD)/test_select96_cpu
