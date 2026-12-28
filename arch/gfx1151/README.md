@@ -203,13 +203,13 @@ Plasm decode costs 22.0-24.1 ms per MTP=3 step. Time to first token at 16K / 32K
 ## Muse Glimmer 1.5 30B
 
 `arch/gfx1151/tools/build_muse_glimmer.sh` builds the gfx1201 Muse Glimmer engine (`arch/gfx1201/engines/muse_glimmer`,
-`-DGFX1151`) into `arch/gfx1151/build/engine_mg/muse_glimmer/build`: 17 translated kernels
-(`translate/lists/muse_glimmer.txt`) and the native kernels in `engines/muse_glimmer/*.s`, among them:
+`-DGFX1151`) into `arch/gfx1151/build/engine_mg/muse_glimmer/build`. It uses 20 translated kernels
+(`translate/lists/muse_glimmer.txt`) and the native kernels in `engines/muse_glimmer/*.s`, including the two below.
 
 | Kernel | Used for |
 |---|---|
 | `k_q4k_dot` | Q4_K x Q8_1 GEMM for B <= `MG_DOT_MAX_B` rows (default 4, at most 32) and the B = 1 greedy LM head: one lane per row, `v_dot4_i32_iu8` on scalar-loaded x, the float32 order of `k_q4k_wmma_b16` / `pf`, so tokens do not change. |
-| `k_gqa_dsk_s1` | Split-KV decode attention on the F16 KV cache (without `--kv8` / `--wmma-i8`) for decode rows and DFlash-2 verify rows below `MG_VERIFY_COOP_MIN_POS`: fixed `1 << MG_DSK_LOG2_CHUNK`-position chunks of the absolute position grid, merged by `k_gqa_splitkv_s2`, so a row's result does not depend on the batch. |
+| `k_gqa_dsk_s1` | F16 decode and DFlash-2 verification at every position with KV8 and both WMMA-I8 modes disabled. `k_gqa_splitkv_s2` merges fixed 256-position chunks in order, so a row's result is independent of the batch. |
 
 GEMM residency: the decode and verify GEMMs request more LDS than they use (`MG_DOT_LDS`, `MG_B16_CAP_LDS*`,
 `MG_PF_CAP_LDS` in `main.asm`) to cap the workgroups resident per CU. The 8060S streams a GEMM's weights at about

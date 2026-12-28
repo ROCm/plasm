@@ -68,7 +68,7 @@ default rel
 %define KSLOT_GQA_DEC_S1_I8_KV8   0x98000
 %define KSLOT_CODE_SIZE           0x9C000       ; 624 KiB (39 slots x 16 KiB)
 ; -DGFX1151 (arch/gfx1151/tools/build_muse_glimmer.sh): gfx1151 has no k_q4k_wmma_sk,
-; k_gqa_dec_sk_s1/_s2 or k_gather_rows. Two of those slots hold its generated kernels
+; k_gqa_dec_sk_s1/_s2 or k_gather_rows. Two of those slots hold its native kernels
 ; (arch/gfx1151/engines/muse_glimmer): k_q4k_dot, the GEMM for B <= MG_DOT_MAX_B and the B = 1 LM
 ; head, and k_gqa_dsk_s1, decode attention on the F16 KV cache merged by k_gqa_splitkv_s2 (--kv8 and
 ; --wmma-i8 keep k_gqa_gate_q8 below MG_VERIFY_COOP_MIN_POS and Split-KV from there). Above
@@ -97,8 +97,8 @@ default rel
 %define MG_PF_CAP_LDS           43008           ; pf / pf_gu at B <= 64, M >= MG_CAP_WIDE_M (they use 21504)
 %endif
 %define MG_CAP_WIDE_M           32768           ; GU and LM head GEMMs
-%if MG_PF_CAP_LDS < 21504 || MG_DOT_LDS > 65536 || MG_PF_CAP_LDS > 65536
-%fatal "MG_PF_CAP_LDS must be in [21504, 65536], MG_DOT_LDS <= 65536"
+%if MG_PF_CAP_LDS < 21504 || MG_PF_CAP_LDS > 65536 || MG_DOT_LDS < 0 || MG_DOT_LDS > 65536
+%fatal "MG_PF_CAP_LDS must be in [21504, 65536], MG_DOT_LDS in [0, 65536]"
 %endif
 %ifndef MG_VERIFY_COOP_MIN_POS
 %define MG_VERIFY_COOP_MIN_POS  512
@@ -1218,13 +1218,8 @@ muse_forward_cb:
 .qkr_done:
 
     ; 3c. Multi-Slot GQA SDPA (F16 KV) + Sigmoid Gate + inline Q8_1
-    ;   - Single-slot B=16 DFlash-2 verify (g_is_df_verify != 0): Split-KV BQ=8 Flash-GQA
-    ;     (8x KV DRAM reuse + up to 128 WGs across CUs -> ~2x 16K-128K decode)
-    ;   - Prefill (g_is_prefill != 0): Split-KV (n_splits=4) on global layers >= 4096,
-    ;     else single-pass BQ=8 cooperative k_gqa_wmma_pf
-    ;   - Multi-slot / B=1 decode (both 0) and verify at pos0 < 512: per-row Split-KV
-    ;     GQA decode (k_gqa_dec_sk_s1/_s2; gfx1151: k_gqa_dsk_s1 + k_gqa_splitkv_s2), chunk partition
-    ;     fixed by position
+    ; Prefill uses four splits on global layers from position 4096, otherwise k_gqa_wmma_pf.
+    ; On gfx1151, F16 decode and DFlash-2 verification use per-row Split-KV at every position.
     cmp dword [g_is_df_verify],0
     jne .gqa_df_verify
     cmp dword [g_is_prefill],0

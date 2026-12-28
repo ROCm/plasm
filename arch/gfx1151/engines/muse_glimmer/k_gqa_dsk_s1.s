@@ -4,8 +4,8 @@
 // arch/gfx1151/engines/muse_glimmer/k_gqa_dsk_s1.s
 // Native RDNA3.5 (gfx1151) Split-KV GQA decode attention, stage 1 (F16 KV, 32 Q / 2 KV heads)
 //
-// Decode rows (any slots) and DFlash-2 verify rows below MG_VERIFY_COOP_MIN_POS (main.asm
-// dispatch_dec_attn). A row's visible range [t_start, pos] is cut into fixed 2^log2_chunk
+// dispatch_dec_attn uses this kernel for F16 decode and DFlash-2 verification at every position.
+// A row's visible range [t_start, pos] is cut into fixed 2^log2_chunk
 // position chunks of the absolute position grid, numbered from the chunk holding t_start, so its
 // partition and result depend only on its own position. k_gqa_splitkv_s2 merges the chunks in
 // order, applies the gate and quantizes; numerically close to k_gqa_gate_q8, not bit-identical.
