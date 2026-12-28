@@ -36,6 +36,7 @@
     s_mov_b64 s[\d+10:\d+11], 0
     s_wait_tensorcnt 10
     tensor_load_to_lds s[\d:\d+3], s[\d+4:\d+11]
+    v_nop
 .endm
 
 .macro advance d, pitch, step, remaining
@@ -44,6 +45,7 @@
     s_mov_b32 s[\d+5], (\remaining << 16)
     s_wait_tensorcnt 10
     tensor_load_to_lds s[\d:\d+3], s[\d+4:\d+11]
+    v_nop
 .endm
 
 // One arrival per CTA. Both waves wait at both barriers. The wait count

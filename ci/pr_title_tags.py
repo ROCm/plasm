@@ -5,9 +5,10 @@
 
 Title: "[arch][area] subject" (AGENTS.md, PR-1). The arch tag is the one arch the PR touches, or
 "all". The area tag is the area with the most changed lines of code, ties going to the one earlier
-in AREA_ORDER; for an engine it is the folder name of the engine with the most changed lines. An
-area tag a person put in the title stays when the PR touches that area; one the bot wrote is worked
-out again on every run. A PR that changes only md files gets "docs".
+in AREA_ORDER; for an engine it is the folder name of the engine with the most changed lines. It is
+"repo" when the PR touches REPO_WIDE_ENGINES or more engines and none has half of the changed lines.
+An area tag a person put in the title stays when the PR touches that area; one the bot wrote is
+worked out again on every run. A PR that changes only md files gets "docs".
 Labels: one per arch touched, plus the shared areas in SHARED_AREAS. Only these labels are added
 or removed; other labels belong to people.
 Assignees: the PR author and every commit author with a GitHub login. Existing assignees stay.
@@ -36,7 +37,9 @@ AREA_ORDER = [
     "tests",
     "ci",
     "docs",
+    "repo",
 ]
+REPO_WIDE_ENGINES = 7
 SHARED_AREAS = ["serving", "toolchain", "baremetal", "tests", "ci", "docs"]
 ARCH_LABEL_COLOR = "1d76db"
 AREA_LABEL_COLORS = {
@@ -134,6 +137,8 @@ def compute(files):
         area_tag = min(area_lines, key=lambda a: (-area_lines[a], AREA_ORDER.index(a)))
         if area_tag == "engine":
             area_tag = min(engine_lines, key=lambda e: (-engine_lines[e], e))
+            if len(engine_lines) >= REPO_WIDE_ENGINES and 2 * engine_lines[area_tag] < sum(area_lines.values()):
+                area_tag = "repo"
 
     labels = set(arches) | {a for a in SHARED_AREAS if a in code_areas(files)}
     if not area_lines:
