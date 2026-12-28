@@ -8,7 +8,10 @@
 #   make dry-test the dry server with a stand-in GPU (needs the blobs of ../ and the checkpoint headers)
 CC       ?= cc
 LLVM_BIN ?= /opt/rocm/llvm/bin
-ASM = $(LLVM_BIN)/clang -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -fno-rtlib-add-rpath -x assembler
+# ROCm 7.2's assembler does not know all 16-bit instructions of the target: H32_MC names a newer llvm-mc, as in ../../Index.mk.
+H32_MC   ?= $(LLVM_BIN)/llvm-mc
+ASM = $(H32_MC) -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 --amdhsa-code-object-version=6 -filetype=obj
+LINK = $(LLVM_BIN)/clang -target amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -fno-rtlib-add-rpath
 RANKS = 0 1 2 3
 OBJS = $(foreach r,$(RANKS),build/r$(r)_target.co build/r$(r)_draft.co) build/wt_copy.co
 FLASH = ../..
@@ -19,11 +22,14 @@ all: build/step1.sha256
 build:
 	mkdir -p $@
 build/r%_target.co: kernels/k_dsv41_step1_target.s | build
-	$(ASM) -Wa,-defsym,RANK=$* $< -o $@
+	$(ASM) --defsym RANK=$* $< -o $(@:.co=.o)
+	$(LINK) $(@:.co=.o) -o $@
 build/r%_draft.co: kernels/k_dsv41_step1_draft.s | build
-	$(ASM) -Wa,-defsym,RANK=$* $< -o $@
+	$(ASM) --defsym RANK=$* $< -o $(@:.co=.o)
+	$(LINK) $(@:.co=.o) -o $@
 build/wt_copy.co: kernels/k_dsv41_step1_wt_copy.s | build
-	$(ASM) $< -o $@
+	$(ASM) $< -o $(@:.co=.o)
+	$(LINK) $(@:.co=.o) -o $@
 # role, SHA-256, path beside this file
 build/step1.sha256: $(OBJS)
 	for f in $(notdir $(OBJS:.co=)); do echo "$$f $$(sha256sum build/$$f.co | cut -d' ' -f1) $$f.co"; done > $@
