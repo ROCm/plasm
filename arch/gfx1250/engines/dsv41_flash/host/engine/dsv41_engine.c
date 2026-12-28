@@ -616,12 +616,11 @@ static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, E
         j->enq++;
     }
 }
+#endif
 
 /* the profiler's dispatch hook shares state across GPUs: enqueue serially while it is attached */
 extern uint32_t g_prof_on __attribute__((weak));
 static int prof_attached(void) { return &g_prof_on != NULL && g_prof_on; }
-
-#endif
 
 static void rank_stats(Dsv41Engine *e, const EnRankJob *j) {
     e->karg_bytes_built += j->built; e->karg_bytes_copied += j->copied; e->ns_kdiff += j->ns_diff;
