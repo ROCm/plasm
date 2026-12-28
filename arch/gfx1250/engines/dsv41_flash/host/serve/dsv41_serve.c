@@ -331,15 +331,15 @@ static struct {
     void *flush_ctx;
     uint32_t armed, slot, n;   /* n: tokens of this step that went out already */
     int stop;
-} g_early;
-void dsv41_serve_early_flush(void (*flush)(void *ctx, uint64_t req_id), void *ctx) { g_early.flush = flush; g_early.flush_ctx = ctx; }
+} g_early_tok;
+void dsv41_serve_early_flush(void (*flush)(void *ctx, uint64_t req_id), void *ctx) { g_early_tok.flush = flush; g_early_tok.flush_ctx = ctx; }
 int dsv41_serve_early_tokens(void *ctx, const int32_t *tok, uint32_t n) {
     Dsv41Serve *s = ctx;
-    if (!g_early.armed) return -1;
-    g_early.armed = 0;
-    const uint64_t id = s->reqs[g_early.slot].req_id;
-    for (uint32_t q = 0; q < n && !g_early.stop; ++q, ++g_early.n) g_early.stop = put_token(s, g_early.slot, (uint32_t)tok[q]);
-    if (g_early.flush) g_early.flush(g_early.flush_ctx, id);
+    if (!g_early_tok.armed) return -1;
+    g_early_tok.armed = 0;
+    const uint64_t id = s->reqs[g_early_tok.slot].req_id;
+    for (uint32_t q = 0; q < n && !g_early_tok.stop; ++q, ++g_early_tok.n) g_early_tok.stop = put_token(s, g_early_tok.slot, (uint32_t)tok[q]);
+    if (g_early_tok.flush) g_early_tok.flush(g_early_tok.flush_ctx, id);
     return 0;
 }
 #endif
@@ -392,9 +392,9 @@ static int run_group(Dsv41Serve *s, const Item *it_in, uint32_t n, uint32_t veri
             const uint32_t forced = s->synthetic_al
                 ? dsv41_synthetic_len(s->synthetic_al, s->synthetic_seed, st->id, start0, rows0) : 0;
             const uint32_t before = s->emitted[slot0];
-            g_early.armed = 1; g_early.slot = slot0; g_early.n = 0; g_early.stop = 0;
+            g_early_tok.armed = 1; g_early_tok.slot = slot0; g_early_tok.n = 0; g_early_tok.stop = 0;
             const int brc = step1_bridge_run(s->step1, &req, &sres, why, s->synthetic_al, forced);
-            g_early.armed = 0;
+            g_early_tok.armed = 0;
             if (brc != 0) return -1;
             if (forced) {
                 s->synthetic_full_runs++;
@@ -414,8 +414,8 @@ static int run_group(Dsv41Serve *s, const Item *it_in, uint32_t n, uint32_t veri
             st->prior    = sres.prior_slot_next;
             memcpy(st->history.history, sres.engram_hist_next, sizeof(st->history.history));
             st->anchor   = sres.next_draft[0];
-            int stop = g_early.stop;                       /* the bridge compared the early tokens with sres.emitted */
-            for (uint32_t q = g_early.n; q < sres.accepted && !stop; ++q)
+            int stop = g_early_tok.stop;                       /* the bridge compared the early tokens with sres.emitted */
+            for (uint32_t q = g_early_tok.n; q < sres.accepted && !stop; ++q)
                 stop = put_token(s, slot0, sres.emitted[q]);
             for (uint32_t q = 0; q < SV_DRAFT_B; ++q) s->draft[slot0][q] = sres.next_draft[q];
             s->n_draft[slot0] = sres.n_draft_next;
