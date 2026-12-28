@@ -33,7 +33,7 @@ uint64_t dsv41_kargs_bytes(const Dsv41Plan *p) {
     if (!p || p->n > PL_MAX_LAUNCH) return 0;
     for (uint32_t i = 0; i < p->n; ++i)
         if (p->l[i].kernel>=K_COUNT) return 0;
-    for (uint32_t i = 0; i < p->n; ++i) n += al(dsv41_kernels[p->l[i].kernel].karg_size ? dsv41_kernels[p->l[i].kernel].karg_size : 1);
+    for (uint32_t i = 0; i < p->n; ++i) { const uint32_t ks = dsv41_launch_karg_size(&p->l[i]); n += al(ks ? ks : 1); }
     return n;
 }
 
@@ -106,7 +106,11 @@ static int build_gemm(const B *c, uint8_t *out) {
         k.ws = P(c->b->ws_n32k4[l->wl][ws_n32k4_slot(l->wt)]);
         k.ws_g = (long long)ws_n32k4_group_stride(N, Kp);
     }
-    if (l->epi) {
+    if (l->kernel == K_GEMM_V3_SH_GU) {
+        k.y = 0;
+        k.epi.q = P(va(c, B_SH_ACT)); k.epi.qs = P(sc(c, B_SH_ACT, 640u));
+        k.epi.q_ld = 640; k.epi.qs_ld = 20;
+    } else if (l->epi) {
         k.epi.mode = l->epi;
         k.epi.zero_after = 1;
         k.epi.cnt = P(va(c, B_COUNTERS) + (l->M > PL_MAX_M ? KC_GEMM_BIG : KC_GEMM));   /* [blocks][slabs] */
@@ -144,6 +148,13 @@ static int build_gemm_c8(const B *c, uint8_t *out) {
     return 0;
 }
 
+/* fn of a seam launch: BF16 for the launches that run the BF16 build, F32 for all others. The same test picks the blob. */
+static uint64_t seam_fn(const B *c) {
+    const Dsv41Launch *l = c->l;
+    if (!dsv41_launch_seam_v7(l) && !dsv41_launch_seam16_bf16(l)) return wref(c)->a;
+    return c->b->hc_fn_bf16 && (l->wt == W_HC_ATTN || l->wt == W_HC_FFN) ? c->b->hc_fn_bf16[l->wl][l->wt == W_HC_FFN] : 0;
+}
+
 static int build_seam(const B *c, uint8_t *out) {
     const Dsv41Launch *l = c->l;
     const int first = l->n_rd == 2, final_ = l->wt == W_FINAL;   /* first: RD(inbox, counters) */
@@ -155,7 +166,9 @@ static int build_seam(const B *c, uint8_t *out) {
     k.S = P(va(c, l->wr[0]));
     k.coef_in = P(first ? c->b->first_coef : va(c, l->rd[2]));
     k.coef_out = final_ ? 0 : P(va(c, l->wr[1]));
-    k.fn = final_ ? 0 : P(w->a);
+    const uint64_t fn = final_ ? 0 : seam_fn(c);
+    if (!final_ && (dsv41_launch_seam_v7(l) || dsv41_launch_seam16_bf16(l)) && !fn) return -1;
+    k.fn = P(fn);
     k.base = final_ ? 0 : P(w->b);
     k.scale = final_ ? 0 : P(w->c);
     k.norm_w = P(w->d);
@@ -189,7 +202,9 @@ static int build_hc_mix(const B *c, uint8_t *out) {
     Dsv41HcSeamArgs k;
     zfill((uint8_t *)&k, sizeof k);
     k.R = P(va(c, l->rd[0])); k.S = 0; k.coef_in = P(va(c, l->rd[1])); k.coef_out = P(va(c, l->wr[0]));
-    k.fn = P(w->a); k.base = P(w->b); k.scale = P(w->c); k.norm_w = P(w->d);
+    const uint64_t fn = seam_fn(c);
+    if (dsv41_launch_seam_v7(l) && !fn) return -1;
+    k.fn = P(fn); k.base = P(w->b); k.scale = P(w->c); k.norm_w = P(w->d);
     k.xb = P(va(c, B_XB)); k.part = P(va(c, B_HC_PART)); k.counters = P(va(c, B_COUNTERS) + seam_kc(c));
     k.xq = P(va(c, B_XQ)); k.xs = P(sc(c, B_XQ, DIM)); k.xn = P(va(c, B_XN));
     k.src_ld = DIM; k.n_src = 0; k.M = (int)l->M;
@@ -368,12 +383,25 @@ static int build_moe_gu_sh(const B *c, uint8_t *out) {
     return 0;
 }
 static int build_moe_dn_sh(const B *c, uint8_t *out) {
+    const Dsv41WRef *s = &c->b->w[c->l->wl][c->l->wt2];
+    if (dsv41_launch_moe_dn_sh_m384(c->l)) {
+        Dsv41MoeDnSharedBArgs k;
+        zfill((uint8_t *)&k, sizeof k);
+        build_moe_dn(c, (uint8_t *)&k.base);
+        k.base.push_add2_ptr = 0;            /* shared expert accumulates directly into B_MOE_OUT */
+        k.sh_w2_ptr = s->a; k.sh_w2s_ptr = s->b;
+        k.sh_M = c->l->M;
+        k.sh_flags = 0;
+        k.sh_mid_fp8 = va(c, B_SH_ACT);
+        k.sh_mid_scale = sc(c, B_SH_ACT, MOE_KP);
+        put(out, &k, sizeof k);
+        return 0;
+    }
     Dsv41MoeDnSharedArgs k;
     zfill((uint8_t *)&k, sizeof k);
     build_moe_dn(c, (uint8_t *)&k.base);
     k.base.mid_scale = mid_scales_sh(c);
     k.base.push_add2_ptr = 0;            /* the shared expert is inside moe_out: no second addend */
-    const Dsv41WRef *s = &c->b->w[c->l->wl][c->l->wt2];
     k.sh_w2_ptr = s->a; k.sh_w2s_ptr = s->b;
     k.sh_M = c->l->M;
     put(out, &k, sizeof k);
@@ -489,7 +517,7 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     if (dsv41_kernel_is_tdm(kernel)) return dsv41_kernels[kernel].blob != 0;
     switch (kernel) {
     case K_ENGRAM_GATE: case K_ENGRAM_GATHER: return b && b->engram;
-    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT:
+    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1:
         return b && b->index;                 /* bound by dsv41_index_step for this step */
     case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
     case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE:
@@ -498,7 +526,12 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
     case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_C8: case K_GEMM_TDM5:
     case K_GEMM_C512_0: case K_GEMM_C512_1: case K_GEMM_C512_2: case K_GEMM_C512_3:
+    case K_GEMM_M1024_64: case K_GEMM_M1024_128:
     case K_GEMM_ENG_128: case K_GEMM_ENG_256: case K_GEMM_WOB_128X160:
+    case K_GEMM_DPROJ_WK: case K_GEMM_ENG_N224:
+    case K_GEMM_V3_K1_C1X1: case K_GEMM_V3_K1_WOA: case K_GEMM_V3_K1_WOB: case K_GEMM_V3_K1_WQB:
+    case K_GEMM_V3_SH_DN: case K_GEMM_V3_DPROJ: case K_GEMM_V3_ENG: case K_GEMM_V3_SH_GU:
+    case K_GEMM_V5_M64N64: case K_GEMM_V5_M64N128: case K_GEMM_V5_M32N64:
     case K_HC_SEAM: case K_HC_POST: case K_HC_MIX: case K_AR_PUSH: case K_ROUTER: case K_ROUTER_M16:
     case K_DUAL_QKV: case K_Q_ROPE: case K_WQB_IN: case K_INV_ROPE: case K_TO_MXFP8: case K_ATTN: case K_ATTN_INV: case K_SWIGLU: case K_CSA2:
         return 1;
@@ -511,12 +544,16 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     }
 }
 
-int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
-                      uint32_t *off, uint32_t *grid, uint32_t *unbuilt, const char **why) {
-    uint64_t o = 0;
+int dsv41_kargs_slice(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
+                      uint32_t *off, uint32_t *grid, uint32_t *unbuilt, const char **why,
+                      uint32_t first, uint32_t end, uint64_t *cursor) {
+    uint64_t o = cursor ? *cursor : 0;
     uint32_t nb = 0;
     if (!why || !p || !a || !b || !out || !off) return -1;
     if (!p->n || p->n > PL_MAX_LAUNCH || !a->max_m || a->max_m > PL_MAX_M_BIG) { *why="bad plan size"; return -1; }
+    if (!cursor || first >= end || end > p->n || o > cap || o > 0xffffffffu || (o % KARGS_ALIGN)) {
+        *why = "invalid kernarg slice"; return -1;
+    }
     if (b->rank < 0 || b->rank > 3 || !a->max_m) { *why = "bad bind or arena"; return -1; }
     if (b->ep_experts) { *why = "expert-parallel weights with the TP4 MoE kernels"; return -1; }
     Dsv41DraftDispatch args, *draft = 0;
@@ -526,11 +563,11 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         if (draft_args(p,a,b,&args,!decode)) { *why="bad draft inputs"; return -1; }
         draft=&args;
     } else if (decode || last==K_DKV) { *why="missing draft inputs"; return -1; }
-    for (uint32_t i = 0; i < p->n; ++i) {
+    for (uint32_t i = first; i < end; ++i) {
         const Dsv41Launch *l = &p->l[i];
         if (l->kernel >= K_COUNT) { *why = "bad kernel id"; return -1; }
         if (l->M > a->max_m) { *why = "launch M above the arena capacity"; return -1; }
-        const uint32_t ks = dsv41_kernels[l->kernel].karg_size, n = al(ks ? ks : 1);
+        const uint32_t ks = dsv41_launch_karg_size(l), n = al(ks ? ks : 1);
         if (o + n > cap || o + n > 0xFFFFFFFFull) { *why = "kernarg buffer too small"; return -1; }
         uint8_t *dst = out + o;
         zfill(dst, n);
@@ -565,7 +602,7 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             if (!b->engram) { ++nb; g=0; break; }
             if (build_engram(&c,dst,ks)) { *why="bad Engram inputs"; return -1; }
             break;
-        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT:
+        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1:
             if (!b->index) { ++nb; g = 0; break; }
             if (build_index(&c,dst,ks)) { *why="bad index launch"; return -1; }
             break;
@@ -578,7 +615,12 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
         case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_TDM5:
         case K_GEMM_C512_0: case K_GEMM_C512_1: case K_GEMM_C512_2: case K_GEMM_C512_3:
+    case K_GEMM_M1024_64: case K_GEMM_M1024_128:
         case K_GEMM_ENG_128: case K_GEMM_ENG_256: case K_GEMM_WOB_128X160:
+        case K_GEMM_DPROJ_WK: case K_GEMM_ENG_N224:
+        case K_GEMM_V3_K1_C1X1: case K_GEMM_V3_K1_WOA: case K_GEMM_V3_K1_WOB: case K_GEMM_V3_K1_WQB:
+        case K_GEMM_V3_SH_DN: case K_GEMM_V3_DPROJ: case K_GEMM_V3_ENG: case K_GEMM_V3_SH_GU:
+        case K_GEMM_V5_M64N64: case K_GEMM_V5_M64N128: case K_GEMM_V5_M32N64:
             if (!l->g_g || !l->g_n || !l->g_kp || !l->g_ks || l->wt == W_NONE) { *why = "GEMM launch without shape or weights"; return -1; }
             if (l->kernel == K_GEMM_TDM5 && (l->g_ks != 1 || (l->g_n % 32u) || (l->g_kp % 512u) || l->g_kp < 2048u ||
                                              l->M < PL_GEMM_TDM5_MIN_M || l->M > PL_GEMM_TDM5_MAX_M ||
@@ -592,13 +634,26 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
                 const uint32_t cl = s == 2 ? 4u : 8u;
                 const uint32_t min_m = (s == 0 && l->wt == W_SH_GU) ? PL_GEMM_C512_SH_MID_MIN_M
                                      : (s == 0 && l->wt == W_WO_B)  ? PL_GEMM_C512_WOB_MID_MIN_M
+                                     : (l->wt == W_COMP || l->wt == W_DKV) ? PL_GEMM_M1024_MIN_M
                                      : PL_GEMM_C512_MIN_M;
                 const uint32_t max_m = (l->wt == W_WQ_B) ? PL_GEMM_C512_WQB_MAX_M : PL_GEMM_C512_MAX_M;
-                if (l->g_ks != 1 || l->g_flags || l->cluster != cl ||
+                const uint8_t want_gf = (l->wt == W_COMP) ? (uint8_t)(PL_G_PLANAR | PL_G_SHARED_X) : 0u;
+                if (l->g_ks != 1 || l->g_flags != want_gf || l->cluster != cl ||
                     l->M < min_m || l->M > max_m ||
                     (l->g_kp % 256u) || l->g_kp < 1024u || l->g_kp > 5120u ||
                     (l->g_n % (nt * cn)) != 0u) {
                     *why = "gemm_c512 unsupported launch geometry"; return -1;
+                }
+            }
+            if (dsv41_kernel_is_gemm_m1024(l->kernel)) {
+                const uint32_t want_n  = l->wt == W_WQ_B ? 8192u : 5120u;
+                const uint32_t want_kp = l->wt == W_WQ_B ? 1280u : 640u;
+                const uint8_t  want_ep = l->wt == W_WQ_B ? 3u    : 0u;
+                if ((l->wt != W_WQ_B && l->wt != W_SH_DN) || l->g_g != 1u || l->g_n != want_n || l->g_kp != want_kp ||
+                    l->g_ks != 1 || l->g_flags || l->epi != want_ep || l->lamport_slot != 0xFFFF ||
+                    l->M < PL_GEMM_M1024_MIN_M || l->M > PL_GEMM_M1024_MAX_M ||
+                    l->cluster != PL_GEMM_M1024_CLUSTER) {
+                    *why = "gemm_m1024 unsupported launch geometry"; return -1;
                 }
             }
             if (dsv41_kernel_is_engram_bigm(l->kernel)) {
@@ -619,21 +674,93 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
                     *why = "wob_128x160 unsupported launch geometry"; return -1;
                 }
             }
+            if (l->kernel == K_GEMM_DPROJ_WK) {
+                const uint32_t want_wgs = ((l->M + 255u) / 256u) * PL_WIDEK_DPROJ_N_CLUST * PL_WIDEK_DPROJ_CLUSTER;
+                if (l->wt != W_DPROJ || l->g_g != 1u || l->g_n != PL_WIDEK_DPROJ_N || l->g_kp != PL_WIDEK_DPROJ_KP ||
+                    l->g_ks != 1 || l->g_flags || l->epi != 0u || l->lamport_slot != 0xFFFF ||
+                    l->M < PL_WIDEK_DPROJ_MIN_M || l->M > PL_WIDEK_DPROJ_MAX_M ||
+                    l->cluster != PL_WIDEK_DPROJ_CLUSTER || l->grid_wgs != want_wgs) {
+                    *why = "dproj_wk unsupported launch geometry"; return -1;
+                }
+            }
+            if (l->kernel == K_GEMM_ENG_N224) {
+                const uint32_t cl = 2u * ((l->M + 127u) / 128u);
+                if (l->wt != W_ENG_WKV || l->g_g != 1u || l->g_n != PL_ENG_BIGM_N || l->g_kp != PL_ENG_BIGM_KP ||
+                    l->g_ks != 1 || l->g_flags || l->epi != 0u || l->lamport_slot != 0xFFFF ||
+                    l->M < PL_WIDEK_ENG_MIN_M || l->M > PL_WIDEK_ENG_MAX_M ||
+                    l->cluster != cl || l->grid_wgs != PL_WIDEK_ENG_N_CLUST * cl) {
+                    *why = "engram_n224 unsupported launch geometry"; return -1;
+                }
+            }
+            if (dsv41_kernel_is_v3_gemm(l->kernel)) {
+                const int v5_c3x2_lift = dsv41_c64_v5_enabled() && l->kernel == K_GEMM_V3_K1_WOB && (l->wt == W_WO_A || l->wt == W_COMP);
+                const uint32_t want_cl = dsv41_kernel_is_v3_cl6(l->kernel) ? 6u : 0u;
+                const uint32_t min_m = v5_c3x2_lift ? (PL_V3_GEMM_MAX_M + 1u)
+                                     : l->kernel == K_GEMM_V3_K1_WQB ? PL_V3_WQB_MIN_M : PL_V3_MIN_M;
+                const uint32_t max_m = v5_c3x2_lift ? PL_V5_GEMM_MAX_M
+                                     : l->kernel == K_GEMM_V3_K1_WQB ? PL_V3_WQB_MAX_M
+                                     : (l->kernel == K_GEMM_V3_SH_DN || l->kernel == K_GEMM_V3_SH_GU) ? PL_V3_SH_MAX_M
+                                     : (l->kernel == K_GEMM_V3_DPROJ || l->kernel == K_GEMM_V3_ENG)   ? PL_V3_K16_MAX_M
+                                     : PL_V3_GEMM_MAX_M;
+                uint32_t want_wgs = 0u;
+                switch (l->kernel) {
+                case K_GEMM_V3_K1_C1X1: want_wgs = l->g_g * ((l->M + 31u) / 32u) * (l->g_n / 64u); break;
+                case K_GEMM_V3_K1_WOA:
+                case K_GEMM_V3_K1_WOB:  want_wgs = l->g_g * ((l->M + 95u) / 96u) * (l->g_n / 128u) * 6u; break;
+                case K_GEMM_V3_K1_WQB:  want_wgs = l->g_g * ((l->M + 191u) / 192u) * (l->g_n / 256u) * 6u; break;
+                case K_GEMM_V3_SH_DN:   want_wgs = l->g_g * ((l->M + 63u) / 64u) * (l->g_n / 64u); break;
+                case K_GEMM_V3_DPROJ:   want_wgs = l->g_g * ((l->M + 31u) / 32u) * (l->g_n / 128u); break;
+                case K_GEMM_V3_ENG:     want_wgs = l->g_g * ((l->M + 63u) / 64u) * (l->g_n / 128u); break;
+                case K_GEMM_V3_SH_GU:   want_wgs = l->g_g * ((l->M + 31u) / 32u) * (l->g_n / 64u); break;
+                default: break;
+                }
+                if (l->g_ks != 1 || l->M < min_m || l->M > max_m || l->cluster != want_cl ||
+                    l->grid_wgs != want_wgs ||
+                    (l->kernel == K_GEMM_V3_K1_WQB && dsv41_c64_v5_enabled()) ||
+                    (l->kernel == K_GEMM_V3_ENG) ||
+                    (l->kernel == K_GEMM_V3_K1_WOB && !v5_c3x2_lift && (l->epi != 1u || l->lamport_slot >= PL_LAMPORT_SLOTS)) ||
+                    (v5_c3x2_lift && l->wt == W_WO_A && l->epi != 2u) ||
+                    (v5_c3x2_lift && l->wt == W_COMP && l->epi != 0u) ||
+                    (l->kernel == K_GEMM_V3_K1_WOA && l->epi != 2u) ||
+                    (l->kernel == K_GEMM_V3_K1_WQB && l->epi != 3u) ||
+                    (l->kernel == K_GEMM_V3_SH_GU  && (l->wt != W_SH_GU || l->g_n != 1152u || l->g_kp != 5120u))) {
+                    *why = "gemm_v3 unsupported launch geometry"; return -1;
+                }
+            }
+            if (dsv41_kernel_is_v5_gemm(l->kernel)) {
+                uint32_t want_wgs = 0u;
+                switch (l->kernel) {
+                case K_GEMM_V5_M64N64:  want_wgs = l->g_g * ((l->M + 63u) / 64u) * (l->g_n / 64u); break;
+                case K_GEMM_V5_M64N128: want_wgs = l->g_g * ((l->M + 63u) / 64u) * (l->g_n / 128u); break;
+                case K_GEMM_V5_M32N64:  want_wgs = l->g_g * ((l->M + 31u) / 32u) * (l->g_n / 64u); break;
+                default: break;
+                }
+                const int ok =
+                    (l->kernel == K_GEMM_V5_M64N64  && ((l->wt == W_WQ_B && l->M >= PL_V3_MIN_M && l->M <= PL_V3_GEMM_MAX_M && l->epi == 3u) ||
+                                                        (l->wt == W_WO_B && l->M > PL_V3_GEMM_MAX_M && l->M <= PL_V5_GEMM_MAX_M && l->epi == 1u && l->lamport_slot < PL_LAMPORT_SLOTS))) ||
+                    (l->kernel == K_GEMM_V5_M64N128 && l->wt == W_WQ_B && l->M > PL_V3_GEMM_MAX_M && l->M <= PL_V5_GEMM_MAX_M && l->epi == 3u) ||
+                    (l->kernel == K_GEMM_V5_M32N64  && (l->wt == W_WQKV_A || l->wt == W_DKV) && l->M > PL_V3_GEMM_MAX_M && l->M <= PL_V5_GEMM_MAX_M && l->epi == 0u);
+                if (!ok || l->g_g != 1u || l->g_ks != 1 || l->cluster != 0u || l->grid_wgs != want_wgs) {
+                    *why = "gemm_v5 unsupported launch geometry"; return -1;
+                }
+            }
             if (l->epi == EPI_PUSH && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push epilogue without a slot"; return -1; }
-            build_gemm(&c, dst);
+            if (build_gemm(&c, dst)) { *why = "draft wo_a BF16 launch without its BF16 weight"; return -1; }
             break;
         case K_GEMM_C8:
             if (l->wt == W_NONE || build_gemm_c8(&c, dst)) { *why = "gemm_c8 launch the cluster kernel does not support"; return -1; }
             break;
         case K_HC_SEAM:
             if (l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "seam without a slot"; return -1; }
-            build_seam(&c, dst);
+            if (build_seam(&c, dst)) { *why = "BF16 seam launch without its BF16 fn"; return -1; }
             break;
         case K_HC_POST:
             if (l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "hc_post without a slot"; return -1; }
             build_hc_post(&c, dst);
             break;
-        case K_HC_MIX: build_hc_mix(&c, dst); break;
+        case K_HC_MIX:
+            if (build_hc_mix(&c, dst)) { *why = "BF16 seam launch without its BF16 fn"; return -1; }
+            break;
         case K_AR_PUSH:
             if (l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push without a slot"; return -1; }
             build_push(&c, dst);
@@ -647,7 +774,9 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         case K_Q_ROPE: build_q_rope(&c, dst); break;
         case K_INV_ROPE: build_inv_rope(&c, dst); break;
         case K_TO_MXFP8: build_to_mxfp8(&c, dst); break;
-        case K_ATTN: case K_ATTN_INV: build_attn(&c, dst); break;
+        case K_ATTN: case K_ATTN_INV:
+            if (build_attn(&c, dst)) { *why = "bad attn launch"; return -1; }
+            break;
         case K_SWIGLU: build_swiglu(&c, dst); break;
         case K_CSA2:
             {
@@ -672,9 +801,15 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             build_moe_gu_sh(&c, dst);
             break;
         case K_MOE_DN_SH:
-            if (ks != sizeof(Dsv41MoeDnSharedArgs)) { ++nb; g = 0; break; }
-            if (l->epi == 3 && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "shared MoE DN without its push slot"; return -1; }
-            if (l->wt2 != W_SH8_DN) { *why = "shared MoE DN without its FP8 weights"; return -1; }
+            if (dsv41_launch_moe_dn_sh_m384(l)) {
+                if (ks != sizeof(Dsv41MoeDnSharedBArgs)) { ++nb; g = 0; break; }
+                if (l->epi != 0) { *why = "moe_dn_sh_m384 unexpected epilogue"; return -1; }
+                if (l->wt2 != W_SH8_DN) { *why = "moe_dn_sh_m384 without its FP8 weights"; return -1; }
+            } else {
+                if (ks != sizeof(Dsv41MoeDnSharedArgs)) { ++nb; g = 0; break; }
+                if (l->epi == 3 && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "shared MoE DN without its push slot"; return -1; }
+                if (l->wt2 != W_SH8_DN) { *why = "shared MoE DN without its FP8 weights"; return -1; }
+            }
             build_moe_dn_sh(&c, dst);
             break;
         case K_MOE_MONO:
@@ -687,6 +822,13 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         }
         if (grid) grid[i] = g;
     }
+    *cursor = o;
     if (unbuilt) *unbuilt = nb;
     return 0;
+}
+
+int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
+                      uint32_t *off, uint32_t *grid, uint32_t *unbuilt, const char **why) {
+    uint64_t cursor = 0;
+    return dsv41_kargs_slice(p, a, b, out, cap, off, grid, unbuilt, why, 0, p ? p->n : 0, &cursor);
 }

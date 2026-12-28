@@ -35,7 +35,7 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
         p->n=keep;
         p->n_allreduce-=pushes;
     }
-    Ctx c={p,M,0,40,0};
+    Ctx c={p,M,0,40,0,0};
     if (p->flags & PL_FUSE_ZERO)
         p->zero_at_init[B_DPROJ]=p->zero_at_init[B_DKV]=1;
     if (!seed_only) {
@@ -46,9 +46,24 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     }
     // Context uses M target rows, including provisional rows. dsv41_draft_kv
     // suppresses rejected writes, including when zero_after is set.
-    gemm(&c,W_DPROJ,1,DIM,3*DIM,B_TAP_X,B_DPROJ);
+    if (v3_dproj_runs(M)) {
+        gemm_v3(&c, K_GEMM_V3_DPROJ, W_DPROJ, 1u, PL_WIDEK_DPROJ_N, PL_WIDEK_DPROJ_KP, B_TAP_X, B_DPROJ);
+    } else if (dproj_wk_runs(M)) {
+        Dsv41Launch *dl = emit(&c, K_GEMM_DPROJ_WK, dproj_wk_grid(M), RD(B_TAP_X), WR(B_DPROJ));
+        if (dl) {
+            dl->cluster = PL_WIDEK_DPROJ_CLUSTER;
+            dl->wt = W_DPROJ;
+            dl->g_g = 1u; dl->g_n = PL_WIDEK_DPROJ_N; dl->g_kp = PL_WIDEK_DPROJ_KP; dl->g_ks = 1u;
+        }
+    } else {
+        gemm(&c,W_DPROJ,1,DIM,3*DIM,B_TAP_X,B_DPROJ);
+    }
     consume_zero(&c,emit(&c,K_DNORM,M,RD(B_DPROJ),WR(B_DX)));
-    gemm(&c,W_DKV,1,3*HDIM,DIM,B_DX,B_DKV);
+    const int c512_dkv = c512_pick(W_DKV, M, p->flags, c.layer);
+    if (v5_k1_m32n64_runs(M)) gemm_v5(&c, K_GEMM_V5_M32N64, W_DKV, 1, 3*HDIM, DIM, B_DX, B_DKV);
+    else if (v3_k1_c1x1_runs(M)) gemm_v3(&c, K_GEMM_V3_K1_C1X1, W_DKV, 1, 3*HDIM, DIM, B_DX, B_DKV);
+    else if (c512_dkv >= 0) gemm_c512(&c, c512_dkv, W_DKV, 1, 3*HDIM, DIM, B_DX, B_DKV);
+    else gemm(&c,W_DKV,1,3*HDIM,DIM,B_DX,B_DKV);
     consume_zero(&c,emit(&c,K_DKV,3*M,RD(B_DKV,B_DROPE,B_DDEST),WR(B_DMAIN)));
     if (seed_only || c.err) return c.err;
 
@@ -61,15 +76,17 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
         c.layer=(uint16_t)L; c.sub=0;
         seam(&c,&st,slot,L==40,0);
         attention(&c,L);
-        slot=p->flags & PL_FUSE_EPI ? push_epi(&c) : push(&c,B_PARTIAL,0);
+        slot=p->flags & PL_FUSE_EPI ? push_wob(&c) : push(&c,B_PARTIAL,0);
         c.sub=1; seam(&c,&st,slot,0,0);
         const int ms=moe(&c);
         slot=ms>=0?ms:push(&c,B_MOE_OUT,B_SH_OUT);
     }
     c.layer=43;
     seam(&c,&st,slot,0,1);
-    emit(&c,c.M<=16?K_BASE16:K_BASE,2020*cdiv(c.M,c.M<=16?16:48),
+    const int base_v3 = g_c64_v3 && c.M >= PL_V3_MIN_M && c.M <= (g_c64_v5 ? PL_V5_BASE_MAX_M : PL_V3_BASE_MAX_M);
+    Dsv41Launch *bl = emit(&c,c.M<=16?K_BASE16:K_BASE,base_v3?505u*cdiv(c.M,160u):2020*cdiv(c.M,c.M<=16?16:48),
          RD(B_XN),WR(B_DLOGITS));
+    if (bl && base_v3) { bl->block = PL_V3_BASE_BLOCK; bl->lds = PL_V3_BASE_LDS; }
 
     // Round j consumes prior IDs and mutates only column j of the base
     // logits. Exchange writes column j+1 of next. No second local max

@@ -82,6 +82,7 @@ typedef struct Dsv41LoadConfig {
     int         plane_gemm;             /* 1 selects contiguous 16-byte lane loads for dense GEMM */
     int         ws_n32k4;               /* mask (bit = ws_n32k4_slot): also load the n32k4 weight scales of these
                                          * weights (needs plane_gemm); the compact scales stay (default 0) */
+    int         hc_fn_bf16;             /* 1 => also keep the mHC mix weights fn as BF16 (the F32 copy stays) */
     int         tile_moe_dn;            /* 1 => repack routed W2 into 16xK128 tiles (DSV41_MOE_DN_TILE=1) */
     int         ep_experts;             /* 1 => expert parallel: rank e / (E / 4) holds routed expert e whole, as
                                          * local expert e % (E / 4) (96 of 384 target, 32 of 128 draft). Tiled GU
@@ -109,6 +110,8 @@ typedef struct Dsv41Model {
 
     /* n32k4 weight scales [rank][layer][ws_n32k4_slot], 0 = not loaded: pass ws_n32k4[r] to Dsv41Bind.ws_n32k4 */
     uint64_t           ws_n32k4[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][4];
+    /* mHC fn as BF16 [rank][layer][0 attention, 1 FFN], 0 = not loaded: pass hc_fn_bf16[r] to Dsv41Bind.hc_fn_bf16 */
+    uint64_t           hc_fn_bf16[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][2];
     uint64_t           ws_n32k4_vram_per_rank;   /* bytes, included in weight_vram_per_rank */
 
     /* Per-rank DSpark / step-level weights: pass directly into Dsv41DraftInputs.weights */

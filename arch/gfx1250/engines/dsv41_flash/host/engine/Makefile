@@ -7,7 +7,7 @@ PLAN = ../plan
 E24A_INC = ../../e24a
 MOE_INC = ../../kernels
 FLASH_DIR = ../..
-BLOBS = ../../hc/hc_build ../gemm_build ../opus_build \
+BLOBS = ../../hc/hc_build ../gemm_build ../opus_build ../c64_build \
         ../../build \
         ../../e24a/build \
         ../../e24b/build \
@@ -23,8 +23,21 @@ CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(MOE_INC)
 ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
-test: test_code_copies test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
+test: test_code_copies test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_c64_winners test_widek_draft test_widek_draft_oldrt test_c64_v3 test_c64_v3_oldrt test_c64_v4 test_c64_v4_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
 	$(MAKE) test_engine_tg4c test_engine_wide test_tg4c_oldrt test_router_tdm test_router_private
+	./test_c64_winners $(BLOBS)
+	rm -rf widek_blobs && mkdir widek_blobs
+	./test_widek_draft widek_blobs $(BLOBS)
+	rm -rf widek_oldrt_blobs && mkdir widek_oldrt_blobs
+	./test_widek_draft_oldrt widek_oldrt_blobs $(BLOBS)
+	rm -rf v3_blobs && mkdir v3_blobs
+	./test_c64_v3 v3_blobs $(BLOBS)
+	rm -rf v3_oldrt_blobs && mkdir v3_oldrt_blobs
+	./test_c64_v3_oldrt v3_oldrt_blobs $(BLOBS)
+	rm -rf v4_blobs && mkdir v4_blobs
+	./test_c64_v4 v4_blobs $(BLOBS)
+	rm -rf v4_oldrt_blobs && mkdir v4_oldrt_blobs
+	./test_c64_v4_oldrt v4_oldrt_blobs $(BLOBS)
 	./test_router_private ok $(BLOBS)
 	./test_router_private nofast $(BLOBS)
 	set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; cp ../../hc/hc_build/*.bin "$$tmp/"; \
@@ -165,7 +178,9 @@ C512_BINS = ../gemm_build/k_dsv41_gemm_mxfp8_c512_m32n64_k256_c4x2.bin \
             ../gemm_build/k_dsv41_gemm_mxfp8_c512_m64n128_k256_c4x1.bin \
             ../gemm_build/k_dsv41_gemm_mxfp8_c512_m128n128_k256_c4x2.bin \
             ../gemm_build/k_dsv41_gemm_mxfp8_bigm_m128n416f.bin \
-            ../gemm_build/k_dsv41_gemm_mxfp8_bigm_m256n416f.bin
+            ../gemm_build/k_dsv41_gemm_mxfp8_bigm_m256n416f.bin \
+            ../gemm_build/k_dsv41_gemm_mxfp8_wk_m64n128_c4x2.bin \
+            ../gemm_build/k_dsv41_gemm_mxfp8_bigm_m128n224_b6.bin
 
 $(C512_BINS): ../gemm_build/%.bin: ../gemm_build/%.asm
 	$(MAKE) -C .. gemm_build/$*.bin
@@ -175,6 +190,36 @@ test_engine_c512: test_engine_c512.c fake_kfd.c fake_kfd.h $(ENGINE) $(C512_BINS
 
 test_engine_c512_oldrt: test_engine_c512.c fake_kfd.c fake_kfd.h $(ENGINE) $(C512_BINS)
 	$(CC) $(CFLAGS) -DFAKE_NO_CLUSTER -o $@ test_engine_c512.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
+
+test_c64_winners: test_c64_winners.c fake_kfd.c fake_kfd.h $(ENGINE) $(C512_BINS)
+	$(CC) $(CFLAGS) -o $@ test_c64_winners.c fake_kfd.c $(OBJS) -lm -lpthread
+
+WIDEK_P2 = -DDSV41_DRAFT_MAX=170 -DDSV41_DRAFT_VERIFY_M=1024
+WIDEK_P2_SRC = $(PLAN)/dsv41_step_plan.c $(PLAN)/dsv41_kargs.c $(FLASH_DIR)/dsv41_draft_bind.c \
+               $(FLASH_DIR)/dsv41_index.c $(FLASH_DIR)/dsv41_index_plan.c $(FLASH_DIR)/dsv41_compression.c
+
+widek_p2.o: $(WIDEK_P2_SRC) $(wildcard $(PLAN)/*.inc $(PLAN)/*.h $(FLASH_DIR)/*.h)
+	mkdir -p widek_p2_obj
+	for f in $(WIDEK_P2_SRC); do $(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin $(WIDEK_P2) -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -c $$f -o widek_p2_obj/$$(basename $$f .c).o || exit 1; done
+	ld -r $(addprefix widek_p2_obj/,$(notdir $(WIDEK_P2_SRC:.c=.o))) -o $@
+
+test_widek_draft: test_widek_draft.c fake_kfd.c fake_kfd.h dsv41_engine.c dsv41_engine.h widek_p2.o $(C512_BINS)
+	$(CC) $(CFLAGS) $(WIDEK_P2) -o $@ test_widek_draft.c fake_kfd.c widek_p2.o -lm -lpthread
+
+test_widek_draft_oldrt: test_widek_draft.c fake_kfd.c fake_kfd.h dsv41_engine.c dsv41_engine.h widek_p2.o $(C512_BINS)
+	$(CC) $(CFLAGS) $(WIDEK_P2) -DFAKE_NO_CLUSTER -o $@ test_widek_draft.c fake_kfd.c widek_p2.o -lm -lpthread
+
+test_c64_v3: test_c64_v3.c fake_kfd.c fake_kfd.h dsv41_engine.c dsv41_engine.h widek_p2.o $(C512_BINS)
+	$(CC) $(CFLAGS) $(WIDEK_P2) -o $@ test_c64_v3.c fake_kfd.c widek_p2.o -lm -lpthread
+
+test_c64_v3_oldrt: test_c64_v3.c fake_kfd.c fake_kfd.h dsv41_engine.c dsv41_engine.h widek_p2.o $(C512_BINS)
+	$(CC) $(CFLAGS) $(WIDEK_P2) -DFAKE_NO_CLUSTER -o $@ test_c64_v3.c fake_kfd.c widek_p2.o -lm -lpthread
+
+test_c64_v4: test_c64_v4.c fake_kfd.c fake_kfd.h dsv41_engine.c dsv41_engine.h widek_p2.o $(C512_BINS)
+	$(CC) $(CFLAGS) $(WIDEK_P2) -o $@ test_c64_v4.c fake_kfd.c widek_p2.o -lm -lpthread
+
+test_c64_v4_oldrt: test_c64_v4.c fake_kfd.c fake_kfd.h dsv41_engine.c dsv41_engine.h widek_p2.o $(C512_BINS)
+	$(CC) $(CFLAGS) $(WIDEK_P2) -DFAKE_NO_CLUSTER -o $@ test_c64_v4.c fake_kfd.c widek_p2.o -lm -lpthread
 
 # the same test on a fake runtime from before the cluster packets
 test_engine_oldrt: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
@@ -211,7 +256,7 @@ test_select_pack: test_select_pack.c fake_kfd.c fake_kfd.h $(ENGINE)
 
 .PHONY: test-select-pack
 test-select-pack: test_select_pack
-	$(MAKE) -C ../.. -f Index.mk select select-pack
+	$(MAKE) -C ../.. -f Index.mk select select-pack select1
 	./test_select_pack
 
 $(FIX):

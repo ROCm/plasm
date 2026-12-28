@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 
 #include "dsv41_http.h"
 #include "dsv41_kvmem.h"
@@ -153,13 +154,52 @@ static int wait_device(void *ctx, Dsv41Engine *en, Dsv41EngineText *xt) {
     /* no device: a deterministic model (token at position P = 7 P + 3 + 1009 f mod vocab, f = the request's
      * first prompt token), drafts always right after the anchor; every rank the same, no exchange errors */
     const Dsv41TextBatch *t = &xt->t;
+    if (((getenv("DSV41_KICK_PREFIX") && !strcmp(getenv("DSV41_KICK_PREFIX"),"1")) ||
+         (getenv("DSV41_PIPE_LAYERS") && !strcmp(getenv("DSV41_PIPE_LAYERS"),"1"))) && !en->pre_step) {
+        static uint32_t old_kicks;
+        static uint64_t early;
+        uint32_t np = 0;
+        const int pipeline = fake_kicks - old_kicks == 4;
+        if (pipeline) {
+            if (!getenv("DSV41_PIPE_LAYERS") || strcmp(getenv("DSV41_PIPE_LAYERS"), "1")) return -1;
+        } else if (en->early_kicks != early) {
+            if (fake_kicks - old_kicks != 2 || en->early_kicks != early + 1) return -1;
+            np = fake_kick_n[old_kicks % 64];
+            if (!np || np >= fake_n || np % 4) return -1;
+        } else if (fake_kicks - old_kicks != 1) return -1;
+        if (fake_kick_n[(fake_kicks-1)%64] != fake_n) return -1;
+        uint32_t count[4] = {0}, part = 0;
+        if (pipeline && !fake_kick_n[old_kicks % 64]) return -1;
+        for (uint32_t i = 0; i < fake_n; i++) {
+            if (pipeline && i == fake_kick_n[(old_kicks + part) % 64]) {
+                for (int j = 0; j < 4; j++) if (!count[j] || count[j] != count[0]) return -1;
+                memset(count, 0, sizeof count);
+                if (++part >= 4) return -1;
+            }
+            if (np && i == np) for (int j = 0; j < 4; j++) if (count[j] != np/4) return -1;
+            const FakeEnq *p = &fake_log[i];
+            if ((unsigned)p->gpu >= 4 || !p->desc || !p->karg || !p->grid_x ||
+                ((p->sys == 1) != (count[p->gpu] == 0))) return -1;
+            count[p->gpu]++;
+        }
+        for (int j = 0; j < 4; j++) if (count[j] != count[0]) return -1;
+        if (pipeline && part != 3) return -1;
+        old_kicks = fake_kicks;
+        early = en->early_kicks;
+    }
     dry_copies();
     fake_n = 0; ran = 0;   /* the fake queue log is per step here (it aborts when full) */
     if (en->last_skipped > dry_skipped_max) dry_skipped_max = en->last_skipped;
     if (en->last_unbuilt > dry_unbuilt_max) dry_unbuilt_max = en->last_unbuilt;
     for (int r = 0; r < en->n_rank; ++r) {
         uint32_t *top = dsv41_engine_buf(en, r, B_TOP_IDS), *dk = dsv41_engine_buf(en, r, B_DKEEP), *dn = dsv41_engine_buf(en, r, B_DNEXT);
-        for (uint32_t j = 0; j < t->batch; ++j) {
+        const uint32_t keep_runs = t->keep_runs ? t->keep_runs : t->batch;
+        if (t->keep_rows && !t->no_logits) {
+            const uint32_t p0_i = xt->seed_head ? keep_runs : t->keep_rows;
+            const uint32_t p1_i = xt->seed_head ? t->batch : t->rows;
+            for (uint32_t k = p0_i; k < p1_i; ++k) top[k] = 0xDEADBEEFu;   /* cut runs produce no logits */
+        }
+        for (uint32_t j = 0; j < keep_runs; ++j) {
             const Dsv41DraftRun *run = &t->wire.runs[j];
             const uint32_t p0 = t->before[j].position, sl = (uint32_t)(t->live[j] - sv.st);
             const uint64_t fo = 1009ull * (sl < SV_MAX_REQS && sv.tok[sl] ? sv.tok[sl][0] : 0) + 3;
@@ -202,7 +242,7 @@ static uint32_t pages_for(uint64_t tokens) { return (uint32_t)((tokens + SV_PAGE
 
 /* Keep all submitted requests in the scheduler, with a separate FIFO
  * limit on active prefill and decode sequences. Zero leaves it uncapped. */
-extern uint32_t sched_max_run, sched_batch_prefill;
+extern uint32_t sched_max_run, sched_batch_prefill, sched_pd_interval, sched_pd_burst, sched_short_first, sched_short_age;
 
 static void stop_offload(Dsv41Serve *sv) {
     if (sv->ofl && dsv41_serve_offload_fini(sv->ofl) < 0) {
@@ -219,8 +259,8 @@ int main(int argc, char **argv) {
     char blob_arg[8192] = "";
     uint32_t port = 8000, max_reqs = 16, ctx = 65536, pages = 0, swa_pages = 0, flags = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_SEED_HEAD;
     uint64_t seed = 0, max_steps = 0;
-    uint32_t host_pages = 0, host_swa_pages = 0, host_threads = 1, par_enqueue = 0, readback = 0, big = 0, big_mixed = 0, plain = 0;
-    uint32_t conf_sched = 0, conf_has_t = 0;
+    uint32_t host_pages = 0, host_swa_pages = 0, host_threads = 1, par_enqueue = 0, readback = 0, big = 0, big_mixed = 0, plain = 0, early_end = 0;
+    uint32_t conf_sched = 0, conf_has_t = 0, pd_burst_set = 0, evict_batch = 0, evict_batch_swa = 0, early_cf = 0, early_mixed = 0, early_mixed_set = 0;
     float conf_t[5] = {1, 1, 1, 1, 1};
     const char *conf_log_path = NULL;
     double conf_fixed = 380.0, conf_expert = 10.83;   /* c16 weight-read model */
@@ -249,6 +289,25 @@ int main(int argc, char **argv) {
             }
             sched_batch_prefill = policy;
         }
+        else if (ARG("--pd-interval")) {
+            char *end;
+            unsigned long count = strtoul(v, &end, 10);
+            if (*v < '0' || *v > '9' || *end || count > 1024) {
+                fprintf(stderr, "server: --pd-interval needs 0..1024\n");
+                return 2;
+            }
+            sched_pd_interval = (uint32_t)count;
+        }
+        else if (ARG("--pd-burst")) {
+            char *end;
+            unsigned long count = strtoul(v, &end, 10);
+            if (*v < '0' || *v > '9' || *end || count < 1 || count > 64) {
+                fprintf(stderr, "server: --pd-burst needs 1..64\n");
+                return 2;
+            }
+            sched_pd_burst = (uint32_t)count;
+            pd_burst_set = 1;
+        }
         else if (ARG("--ctx")) ctx = (uint32_t)strtoul(v, NULL, 0);
         else if (ARG("--pages")) pages = (uint32_t)strtoul(v, NULL, 0);
         else if (ARG("--swa-pages")) swa_pages = (uint32_t)strtoul(v, NULL, 0);
@@ -258,6 +317,17 @@ int main(int argc, char **argv) {
         else if (ARG("--readback")) readback = (uint32_t)strtoul(v, NULL, 0);
         else if (ARG("--big-prefill")) big = (uint32_t)strtoul(v, NULL, 0);   /* rows of a big mid-prefill step, 0 = off */
         else if (ARG("--big-prefill-mixed")) big_mixed = (uint32_t)strtoul(v, NULL, 0);   /* iteration rows while decoding */
+        else if (ARG("--early-end")) early_end = (uint32_t)strtoul(v, NULL, 0);   /* tokens kept resumable at a prompt end; 0 = off */
+        else if (ARG("--early-end-mixed")) {   /* Stage B: cut qualifying prompt chunks in mixed steps (0 = off, 1 = on) */
+            if (strcmp(v, "0") && strcmp(v, "1")) { fprintf(stderr, "server: --early-end-mixed must be 0 or 1\n"); return 2; }
+            early_mixed = v[0] == '1'; early_mixed_set = 1;
+        }
+        else if (ARG("--early-commit-first")) {   /* with --early-end: offer all complete window pages, not only chunk ends */
+            if (strcmp(v, "0") && strcmp(v, "1")) { fprintf(stderr, "server: --early-commit-first must be 0 or 1\n"); return 2; }
+            early_cf = v[0] == '1';
+        }
+        else if (ARG("--evict-batch")) evict_batch = (uint32_t)strtoul(v, NULL, 0);           /* free pages to reach once the full pool must evict, 0 = off */
+        else if (ARG("--evict-batch-swa")) evict_batch_swa = (uint32_t)strtoul(v, NULL, 0);   /* the same for the window pool */
         else if (ARG("--plain-decode")) plain = (uint32_t)strtoul(v, NULL, 0);   /* 1: no DSpark, one logits step per iteration */
         else if (ARG("--conf-sched")) conf_sched = (uint32_t)strtoul(v, NULL, 0);   /* 1: DSpark confidence-scheduled widths */
         else if (ARG("--conf-lone")) dsv41_serve_conf_lone((uint32_t)strtoul(v, NULL, 0));   /* 0: schedule lone requests too (the plain schedule) */
@@ -286,7 +356,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        else { fprintf(stderr, "usage: %s --model DIR [--port N] [--max-reqs N] [--ctx N] [--pages N] [--swa-pages N] [--host-pages N] [--host-swa-pages N] [--host-threads 0|1] [--par-enqueue 0|1] [--readback 0|1] [--big-prefill ROWS] [--big-prefill-mixed ROWS] [--plain-decode 0|1] [--conf-sched 0|1] [--conf-lone 0|1] [--conf-model FIXED_US,EXPERT_US] [--conf-temps T1,..,T5] [--conf-log FILE] [--seg-blob F] [--flags N] "
+        else { fprintf(stderr, "usage: %s --model DIR [--port N] [--max-reqs N] [--max-running N] [--batch-prefill|--burst-prefill] [--pd-interval N] [--pd-burst K] [--ctx N] [--pages N] [--swa-pages N] [--early-commit-first 0|1] [--evict-batch N] [--evict-batch-swa N] [--host-pages N] [--host-swa-pages N] [--host-threads 0|1] [--par-enqueue 0|1] [--readback 0|1] [--big-prefill ROWS] [--big-prefill-mixed ROWS] [--early-end KEEP] [--plain-decode 0|1] [--conf-sched 0|1] [--conf-lone 0|1] [--conf-model FIXED_US,EXPERT_US] [--conf-temps T1,..,T5] [--conf-log FILE] [--seg-blob F] [--flags N] "
                                "[--blobs D:D] [--lut FILE] [--synthetic-al N.NN] [--seed N] [--steps N]\n", argv[0]); return 2; }
 #undef ARG
     }
@@ -341,9 +411,15 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (sched_batch_prefill == 2)
-        fprintf(stderr, "server: burst prefill, share short tails, refill after decode\n");
+        fprintf(stderr, "server: burst prefill, share short tails, %s\n",
+                sched_pd_interval ? "admit on prefill interval" : "refill after decode");
     else if (sched_batch_prefill)
-        fprintf(stderr, "server: shared prefill budget, refill after decode\n");
+        fprintf(stderr, "server: shared prefill budget, %s\n",
+                sched_pd_interval ? "admit on prefill interval" : "refill after decode");
+    if (sched_pd_interval)
+        fprintf(stderr, "server: prefill-decode interval %u, burst %u\n", sched_pd_interval, sched_pd_burst);
+    else if (pd_burst_set)
+        fprintf(stderr, "server: --pd-burst has no effect without --pd-interval > 0\n");
     if (sched_max_run)
         fprintf(stderr, "server: FIFO allows %u active sequences across %u request slots\n", sched_max_run, max_reqs);
     /* pages per request: submit refuses len + max_new + 16 above 16 * pages and above rot_rows = ctx + 64, so
@@ -388,18 +464,29 @@ int main(int argc, char **argv) {
     }
     /* on / off switches: unset, empty or 0 is off, 1 is on; anything else would be off without a word */
     static const char *const sw01[] = {
+        "DSV41_PIPE_LAYERS", "DSV41_TILE_REUSE", "DSV41_LOCAL_CURSOR", "DSV41_KICK_PREFIX",
         "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
         "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
-        "DSV41_ROUTER_BF16_TDM", "DSV41_ROUTER_FAST_PRIVATE",
+        "DSV41_ROUTER_BF16_TDM", "DSV41_ROUTER_16X16", "DSV41_ROUTER_FAST_PRIVATE",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
-        "DSV41_SEAM_TG4C", "DSV41_SEAM_WIDE",
+        "DSV41_SEAM_TG4C", "DSV41_SEAM_WIDE", "DSV41_SEAM16", "DSV41_SEAM16_BF16", "DSV41_GEMM_M1024", "DSV41_SCORER_MQA", "DSV41_MOE_GU_R32",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
-        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID", "DSV41_WQB_IN",
+        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID", "DSV41_MOE_GU_SH2", "DSV41_WQB_IN",
     };
     for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
         const char *v = getenv(sw01[i]);
         if (v && *v && strcmp(v, "0") && strcmp(v, "1")) { fprintf(stderr, "server: %s=%s: want 0 or 1\n", sw01[i], v); return 2; }
     }
+    extern uint32_t sched_local_cursor;
+    const char *local_cursor = getenv("DSV41_LOCAL_CURSOR");
+    sched_local_cursor = local_cursor && !strcmp(local_cursor, "1");
+    const char *layers = getenv("DSV41_PIPE_LAYERS");
+    const int pipe_layers = layers && !strcmp(layers, "1");
+    fprintf(stderr, "server: PIPE_LAYERS=%d\n", pipe_layers);
+    const char *prefix_switch = getenv("DSV41_KICK_PREFIX");
+    fprintf(stderr, "server: LOCAL_CURSOR=%u KICK_PREFIX=%d\n", sched_local_cursor,
+            prefix_switch && !strcmp(prefix_switch,"1"));
+    if (sched_local_cursor) fprintf(stderr, "server: per-node radix generations on\n");
     const char *rr_env = getenv("DSV41_DECODE_RR");
     if (rr_env && *rr_env && strcmp(rr_env, "0") && strcmp(rr_env, "1") && strcmp(rr_env, "2")) { fprintf(stderr, "server: DSV41_DECODE_RR=%s: want 0, 1 or 2\n", rr_env); return 2; }
     const char *sw = getenv("DSV41_SEAM_WIDE");
@@ -423,6 +510,13 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gu_big(1);
         fprintf(stderr, "server: routed GU M > %u runs k_dsv41_moe_gu_w4a8_big_tile.bin (block %u)\n",
                 (unsigned)PL_MAX_M, PL_GU_BIG_BLOCK);
+    }
+    const char *gu_run = getenv("DSV41_MOE_GU_RUN");   /* opt-in: long weight runs; 1 = one task (d10_nt), 2 = task pairs */
+    if (gu_run && *gu_run && strcmp(gu_run, "0")) {
+        if (strlen(gu_run) != 1 || dsv41_kernels_use_gu_run(gu_run[0] - '0')) { fprintf(stderr, "server: DSV41_MOE_GU_RUN=%s: want 0, 1 or 2\n", gu_run); return 2; }
+        if (!gu_big || strcmp(gu_big, "1")) { fprintf(stderr, "server: DSV41_MOE_GU_RUN needs DSV41_MOE_GU_BIG=1\n"); return 2; }
+        fprintf(stderr, "server: routed GU M > %u runs k_dsv41_moe_gu_w4a8_run%s_tile.bin instead (6 WGs/task, LDS %u)\n",
+                (unsigned)PL_MAX_M, gu_run, dsv41_gu_big_lds());
     }
     const char *gu_tile_env = getenv("DSV41_MOE_GU_TILE");
     const int gu_tile_on = gu_tile_env && !strcmp(gu_tile_env, "1");
@@ -467,7 +561,7 @@ int main(int argc, char **argv) {
         if (k4_mask_env && *k4_mask_env) {
             char *end;
             unsigned long v = strtoul(k4_mask_env, &end, 0);
-            if (*end || v == 0 || v > 31) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..31)\n"); return 2; }
+            if (*end || v == 0 || v > 63) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..63)\n"); return 2; }
             mask = (int)v;
         }
         dsv41_kernels_use_gemm_k4_mask(mask);
@@ -550,6 +644,12 @@ int main(int argc, char **argv) {
                         t->wt, t->min_m, t->max_m, t->blob, t->m_tile, t->n_tile, t->block, t->cluster > 1 ? t->cluster : 1u, t->lds);
         }
     }
+    const char *wp_env = getenv("DSV41_WOB_PUSH");    /* how WO_B of 17..64 rows (DSV41_GEMM_TDM bit 8) sends its result */
+    if (wp_env && *wp_env && strcmp(wp_env, "0")) {
+        if (strlen(wp_env) != 1 || dsv41_kernels_use_wob_push(wp_env[0] - '0')) { fprintf(stderr, "server: DSV41_WOB_PUSH=%s: want 0 to %u\n", wp_env, PL_WOB_PUSH_MAX); return 2; }
+        if (!(dsv41_gemm_tdm_mask() & 8)) { fprintf(stderr, "server: DSV41_WOB_PUSH=%s needs WO_B in DSV41_GEMM_TDM (8 or 10)\n", wp_env); return 2; }
+        fprintf(stderr, "server: DSV41_WOB_PUSH=%s: WO_B, 17 to 64 rows, %s\n", wp_env, wp_env[0] == '1' ? "sends with ar_push" : "sends whole lines (k_dsv41_gemm_tdm_wo_b_line.bin)");
+    }
     const char *tdm5_env = getenv("DSV41_GEMM_TDM5"); /* mask: 1 WO_A, 2 WQKV_A, 3 both; M 17..96, native compact ws */
     if (tdm5_env && *tdm5_env && strcmp(tdm5_env, "0")) {
         char *end = NULL;
@@ -626,6 +726,22 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "server: GEMM c512 mask %lu runs k_dsv41_gemm_mxfp8_c512_*.bin (cluster TDM, ks=1, native compact ws)\n", v);
     }
+    const char *gm1024_env = getenv("DSV41_GEMM_M1024");
+    if (gm1024_env && !strcmp(gm1024_env, "1")) {
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_M1024 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if (!(flags & PL_FUSE_EPI)) {
+            fprintf(stderr, "server: DSV41_GEMM_M1024 requires PL_FUSE_EPI (%u) in --flags\n", (unsigned)PL_FUSE_EPI);
+            return 2;
+        }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_GEMM_M1024 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_gemm_m1024(1);
+        fprintf(stderr, "server: DSV41_GEMM_M1024=1: M %u..%u WQ_B/SH_DN run c512_m{64,128}n128_k128_nb4 (cl=8, LDS %u/%u), COMP/DKV run c512_{0,1}\n",
+                PL_GEMM_M1024_MIN_M, (unsigned)PL_GEMM_M1024_MAX_M, PL_GEMM_M1024_LDS_64, PL_GEMM_M1024_LDS_128);
+    }
     const char *eng_bm_env = getenv("DSV41_ENGRAM_BIGM");
     if (eng_bm_env && *eng_bm_env && strcmp(eng_bm_env, "0")) {
         if (strcmp(eng_bm_env, "1")) {
@@ -658,6 +774,198 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_wob_128x160(1);
         fprintf(stderr, "server: W_WO_B M %u..%u runs k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (256 WGs, cl=8, PUSH)\n",
                 (unsigned)PL_WOB_128X160_MIN_M, (unsigned)PL_WOB_128X160_MAX_M);
+    }
+    const char *widek_env = getenv("DSV41_WIDEK_DRAFT");
+    if (widek_env && strcmp(widek_env, "0")) {
+        if (strcmp(widek_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_WIDEK_DRAFT (want 0 or 1)\n");
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_WIDEK_DRAFT requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_WIDEK_DRAFT conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_widek_draft(1);
+        fprintf(stderr, "server: DSV41_WIDEK_DRAFT=1: W_DPROJ M %u..%u -> wk_m64n128_c4x2 (cl=8, LDS %u), "
+                        "W_ENG_WKV M %u..%u -> bigm_m128n224_b6 (58*cl, LDS %u), draft layers -> c512/k4\n",
+                (unsigned)PL_WIDEK_DPROJ_MIN_M, (unsigned)PL_WIDEK_DPROJ_MAX_M, PL_WIDEK_DPROJ_LDS,
+                (unsigned)PL_WIDEK_ENG_MIN_M, (unsigned)PL_WIDEK_ENG_MAX_M, PL_WIDEK_ENG_LDS);
+    }
+    const char *c64_v3_env = getenv("DSV41_C64_V3");
+    const char *c64_v4_env = getenv("DSV41_C64_V4");
+    const char *c64_v5_env = getenv("DSV41_C64_V5");
+    const char *rt_v6_env  = getenv("DSV41_ROUTER_V6_R2");
+    const char *sm_v6_env  = getenv("DSV41_SEAM_V6_PACK");
+    const char *gu_v6c_env = getenv("DSV41_MOE_GU_V6C_REAL");
+    const char *dn_v6c_env = getenv("DSV41_MOE_DN_V6C_LOWM");
+    const int c64_v4_req = c64_v4_env && strcmp(c64_v4_env, "0");
+    const int c64_v5_req = c64_v5_env && strcmp(c64_v5_env, "0");
+    const int rt_v6_set  = rt_v6_env && *rt_v6_env;
+    const int sm_v6_set  = sm_v6_env && *sm_v6_env;
+    const int gu_v6c_set = gu_v6c_env && *gu_v6c_env;
+    const int dn_v6c_set = dn_v6c_env && *dn_v6c_env;
+    const int v6_any_req = (rt_v6_set && strcmp(rt_v6_env, "0")) || (sm_v6_set && strcmp(sm_v6_env, "0"))
+                         || (gu_v6c_set && strcmp(gu_v6c_env, "0"))
+                         || (dn_v6c_set && strcmp(dn_v6c_env, "0"));
+    if (c64_v3_env && strcmp(c64_v3_env, "0")) {
+        if (strcmp(c64_v3_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_C64_V3 (want 0 or 1)\n");
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_C64_V3 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (!c64_v4_req && !c64_v5_req && !v6_any_req && pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_C64_V3 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_c64_v3(1);
+        fprintf(stderr, "server: DSV41_C64_V3=1: 20 verified 0-ULP zero-split-K c64 v3 winners active "
+                        "(8 dense/fused GEMMs, c38/c15 routers, seam4c TDM_FN, tx4 heads, MoE GU W6 + DN W4, "
+                        "dqkv_v5_dpp, iqw_ms3, h32_w3_wg128, csa2_dpp, idx_key_v2)\n");
+    }
+    if (c64_v4_req) {
+        if (strcmp(c64_v4_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_C64_V4 (want 0 or 1)\n");
+            return 2;
+        }
+        if (!dsv41_c64_v3_enabled()) { fprintf(stderr, "server: DSV41_C64_V4 requires DSV41_C64_V3=1\n"); return 2; }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_C64_V4 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (!c64_v5_req && !v6_any_req && pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_C64_V4 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_c64_v4(1);
+        fprintf(stderr, "server: DSV41_C64_V4=1: 4 verified 0-ULP c64 v4 winners active "
+                        "(lock-free 2-launch select2 s2_c32_q12_bw, MoE GU N=32 b128 M>256 T*3, "
+                        "MoE DN b128 STH=4 M>96 T*10, Index H32 p2 w3_c4_vopd)\n");
+    }
+    if (c64_v5_req) {
+        if (strcmp(c64_v5_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_C64_V5 (want 0 or 1)\n");
+            return 2;
+        }
+        if (!dsv41_c64_v4_enabled()) { fprintf(stderr, "server: DSV41_C64_V5 requires DSV41_C64_V4=1\n"); return 2; }
+        if (!dsv41_c64_v3_enabled()) { fprintf(stderr, "server: DSV41_C64_V5 requires DSV41_C64_V3=1\n"); return 2; }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_C64_V5 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (!v6_any_req && pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_C64_V5 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_c64_v5(1);
+        fprintf(stderr, "server: DSV41_C64_V5=1: the v5 kernels active "
+                        "(cl=1 dense GEMMs replacing v3 WQB + M 257..384, c47/c51 routers, "
+                        "lifted tx4 heads & tg4c seam M<=384, MoE GU N=32 nb3/nb2, attn_inv_v5_nt)\n");
+    }
+    if (rt_v6_set && strcmp(rt_v6_env, "0") && strcmp(rt_v6_env, "1")) {
+        fprintf(stderr, "server: invalid DSV41_ROUTER_V6_R2 (want 0 or 1)\n");
+        return 2;
+    }
+    if (sm_v6_set && strcmp(sm_v6_env, "0") && strcmp(sm_v6_env, "1")) {
+        fprintf(stderr, "server: invalid DSV41_SEAM_V6_PACK (want 0 or 1)\n");
+        return 2;
+    }
+    if (gu_v6c_set && strcmp(gu_v6c_env, "0") && strcmp(gu_v6c_env, "1")) {
+        fprintf(stderr, "server: invalid DSV41_MOE_GU_V6C_REAL (want 0 or 1)\n");
+        return 2;
+    }
+    if (dn_v6c_set && strcmp(dn_v6c_env, "0") && strcmp(dn_v6c_env, "1")) {
+        fprintf(stderr, "server: invalid DSV41_MOE_DN_V6C_LOWM (want 0 or 1)\n");
+        return 2;
+    }
+    {
+        const int rt_on    = rt_v6_set  ? !strcmp(rt_v6_env, "1")  : 0;
+        const int sm_on    = sm_v6_set  ? !strcmp(sm_v6_env, "1")  : 0;
+        const int guc_on   = gu_v6c_set ? !strcmp(gu_v6c_env, "1") : 0;
+        const int dnc_on   = dn_v6c_set ? !strcmp(dn_v6c_env, "1") : 0;
+        if (rt_on || sm_on || guc_on || dnc_on) {
+            if (!dsv41_c64_v5_enabled()) { fprintf(stderr, "server: the optional c64 kernels require DSV41_C64_V5=1\n"); return 2; }
+            if (!dsv41_c64_v4_enabled()) { fprintf(stderr, "server: the optional c64 kernels require DSV41_C64_V4=1\n"); return 2; }
+            if (!dsv41_c64_v3_enabled()) { fprintf(stderr, "server: the optional c64 kernels require DSV41_C64_V3=1\n"); return 2; }
+            if (!plane_on) { fprintf(stderr, "server: the optional c64 kernels require DSV41_GEMM_PLANE=1\n"); return 2; }
+            const char *pair = getenv("DSV41_PAIR_OVERLAP");
+            if (pair && *pair && strcmp(pair, "0")) {
+                fprintf(stderr, "server: the optional c64 kernels conflict with DSV41_PAIR_OVERLAP\n");
+                return 2;
+            }
+            if (rt_on) {
+                dsv41_kernels_use_router_v6_r2(1);
+                fprintf(stderr, "server: DSV41_ROUTER_V6_R2=1: router r6_16x48 102d16635e25 M 97..384 LDS 308240\n");
+            }
+            if (sm_on) {
+                dsv41_kernels_use_seam_v6_pack(1);
+                fprintf(stderr, "server: DSV41_SEAM_V6_PACK=1: seam tg4c_v6_pack2 592d435cd8d4 M 65..384 LDS 81312\n");
+            }
+            if (guc_on) {
+                dsv41_kernels_use_moe_gu_v6c_real(1);
+                fprintf(stderr, "server: DSV41_MOE_GU_V6C_REAL=1: moe_gu real-routing schedule (4..63 v5_s2nb3, 64..160 w15_s2nb2 d6256e81b1a2, 161..320 w15_s1nb3 75887cf084d6, 321..384 w15_s2nb3_ntrt a7d7f1494527)\n");
+            }
+            if (dnc_on) {
+                dsv41_kernels_use_moe_dn_v6c_lowm(1);
+                fprintf(stderr, "server: DSV41_MOE_DN_V6C_LOWM=1: moe_dn v4_b128 extended to M 17..96 (M<=16 keeps Mode 3 / k640_w32)\n");
+            }
+        }
+    }
+    for (int i = 0; i < 5; ++i) {
+        static const char *const name[5] = {"DSV41_PUSH_NT", "DSV41_SEAM_V7_BF16", "DSV41_ROUTER_V6F_R7", "DSV41_PUSH_ST16", "DSV41_ROUTER_R6M17"};
+        const char *v = getenv(name[i]);
+        if (!v || !*v || !strcmp(v, "0")) continue;
+        if (strcmp(v, "1")) { fprintf(stderr, "server: invalid %s (want 0 or 1)\n", name[i]); return 2; }
+        if (!dsv41_c64_v5_enabled()) { fprintf(stderr, "server: %s requires DSV41_C64_V5=1\n", name[i]); return 2; }
+        if (i == 0) {
+            dsv41_kernels_use_push_nt(1);
+            fprintf(stderr, "server: DSV41_PUSH_NT=1: non-temporal push stores (ar_push and WO_B) M 97..1024\n");
+        } else if (i == 1) {
+            dsv41_kernels_use_seam_v7_bf16(1);
+            fprintf(stderr, "server: DSV41_SEAM_V7_BF16=1: seam tg4c_v7_bf16 d14b13aeed14 M 65..384 LDS 81312, mix weights as BF16\n");
+        } else if (i == 3) {
+            dsv41_kernels_use_push_st16(1);
+            fprintf(stderr, "server: DSV41_PUSH_ST16=1: ar_push_st16 9af7f24d6c54, 16 bytes a lane, M 97..1024\n");
+        } else if (i == 4) {
+            dsv41_kernels_use_router_r6m17(1);
+            fprintf(stderr, "server: DSV41_ROUTER_R6M17=1: router r6m17 e357ad4543b4 target layers M %u..%u grid 8*ceil(M/16) LDS %u\n",
+                    PL_R6M17_MIN_M, PL_R6M17_MAX_M, PL_R6M17_LDS);
+        } else {
+            dsv41_kernels_use_router_v6f_r7(1);
+            fprintf(stderr, "server: DSV41_ROUTER_V6F_R7=1: router r7_mc4 02af2ba56e19 M 257..384 cluster 4 grid 32*ceil(M/64) LDS 308240\n");
+        }
+    }
+    {
+        const char *sw3 = getenv("DSV41_SELECT_W3");
+        if (sw3 && *sw3 && strcmp(sw3, "0")) {
+            if (strcmp(sw3, "1")) { fprintf(stderr, "server: invalid DSV41_SELECT_W3 (want 0 or 1)\n"); return 2; }
+            if (!dsv41_c64_v4_enabled()) { fprintf(stderr, "server: DSV41_SELECT_W3 requires DSV41_C64_V4=1\n"); return 2; }
+            dsv41_kernels_use_select_w3(1);
+            fprintf(stderr, "server: DSV41_SELECT_W3=1: select2 w3_top3_q12 (d0019a03d716, LDS 20592) + w3_root (78e5bb114f48, LDS 20864)\n");
+        }
+        const char *fm = getenv("DSV41_FUSE_MIXED");
+        if (fm && *fm && strcmp(fm, "0")) {
+            if (strcmp(fm, "1")) { fprintf(stderr, "server: invalid DSV41_FUSE_MIXED (want 0 or 1)\n"); return 2; }
+            dsv41_serve_fuse_mixed(1);
+            fprintf(stderr, "server: DSV41_FUSE_MIXED=1: fuse mixed verify+prefill steps up to vrows/vruns (pure-seed 16-run cap preserved)\n");
+        }
+        const char *sf = getenv("DSV41_SCHED_SHORT_FIRST");
+        if (sf && *sf && strcmp(sf, "0")) {
+            char *end = NULL;
+            unsigned long thr = strtoul(sf, &end, 10);
+            if (*sf < '0' || *sf > '9' || *end || thr == 0 || thr > 65536) {
+                fprintf(stderr, "server: invalid DSV41_SCHED_SHORT_FIRST (want 0 or 1..65536; 1 selects 1000)\n"); return 2;
+            }
+            sched_short_first = (thr == 1) ? 1000u : (uint32_t)thr;
+            const char *sa = getenv("DSV41_SCHED_SHORT_AGE");
+            if (sa && *sa) {
+                unsigned long age = strtoul(sa, &end, 10);
+                if (*sa < '0' || *sa > '9' || *end || age < 1 || age > 1024) {
+                    fprintf(stderr, "server: invalid DSV41_SCHED_SHORT_AGE (want 1..1024)\n"); return 2;
+                }
+                sched_short_age = (uint32_t)age;
+            }
+            fprintf(stderr, "server: DSV41_SCHED_SHORT_FIRST=%u (age=%u): aged short-prompt priority preserving pure burst and equal shares\n",
+                    sched_short_first, sched_short_age);
+        }
     }
     const char *wqb_env = getenv("DSV41_WQB_IN");
     if (wqb_env && !strcmp(wqb_env, "1")) {
@@ -695,6 +1003,16 @@ int main(int argc, char **argv) {
         dsv41_engine_use_gu_mid(1);
         fprintf(stderr, "server: MoE GU SH M %u..%u runs k_dsv41_moe_gu_w4a8_mid_tile.bin (block %u, LDS %u)\n",
                 PL_GU_MID_MIN_M, (unsigned)PL_MAX_M, PL_GU_MID_BLOCK, PL_GU_MID_LDS);
+    }
+    const char *gu_sh2_env = getenv("DSV41_MOE_GU_SH2");
+    if (gu_sh2_env && !strcmp(gu_sh2_env, "1")) {
+        if (!gu_tile_on || !gu_k4_on) { fprintf(stderr, "server: DSV41_MOE_GU_SH2=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1\n"); return 2; }
+        if (!(flags & PL_FUSE_SHARED)) { fprintf(stderr, "server: DSV41_MOE_GU_SH2=1 needs PL_FUSE_SHARED (%u) in --flags\n", (unsigned)PL_FUSE_SHARED); return 2; }
+        dsv41_kernels_use_gu_sh2(1);
+        dsv41_engine_use_gu_sh2(1);
+        fprintf(stderr, "server: DSV41_MOE_GU_SH2=1: MoE GU SH M %u..%u runs sh2_v5_n32_s2nb3 (LDS %u), M %u..%u runs sh2_w15_s10_s2nb2_nt (LDS %u), block %u\n",
+                PL_GU_SH2_MIN_M, PL_GU_SH2_SPLIT_M, PL_GU_SH2_V5_LDS,
+                PL_GU_SH2_SPLIT_M + 1u, (unsigned)PL_GU_SH2_MAX_M, PL_GU_SH2_W15_LDS, PL_GU_SH2_BLOCK);
     }
     const char *dn_deep_env = getenv("DSV41_MOE_DN_DEEP");
     if (dn_deep_env && *dn_deep_env && strcmp(dn_deep_env, "0")) {
@@ -740,9 +1058,134 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: routed DN M > %u runs k_dsv41_moe_dn_w4a8_k640_big_tile.bin (block %u, LDS %u)\n",
                 (unsigned)PL_MAX_M, PL_DN_BIG_BLOCK, PL_DN_BIG_LDS);
     }
+    {
+        const char *dnr1 = getenv("DSV41_MOE_DN_V4R1");
+        if (dnr1 && *dnr1 && strcmp(dnr1, "0")) {
+            if (strcmp(dnr1, "1")) { fprintf(stderr, "server: invalid DSV41_MOE_DN_V4R1 (want 0 or 1)\n"); return 2; }
+            if (!dsv41_c64_v4_enabled() || !dn_big_on) {
+                fprintf(stderr, "server: DSV41_MOE_DN_V4R1 requires DSV41_C64_V4=1 and DSV41_MOE_DN_BIG=1\n"); return 2;
+            }
+            dsv41_kernels_use_moe_dn_v4r1(1);
+            fprintf(stderr, "server: DSV41_MOE_DN_V4R1=1: moe_dn v4r1_s2nb3 fa72bb78cb9f (4-WG/CU, LDS 71680) on big_dn steps\n");
+        }
+    }
+    const char *dn_run = getenv("DSV41_MOE_DN_RUN");   /* opt-in: 1 = d8_ntrt_opt, 2 = d6_nt_opt */
+    if (dn_run && *dn_run && strcmp(dn_run, "0")) {
+        if (strlen(dn_run) != 1 || dsv41_kernels_use_dn_run(dn_run[0] - '0')) { fprintf(stderr, "server: DSV41_MOE_DN_RUN=%s: want 0, 1 or 2\n", dn_run); return 2; }
+        if (!dn_big_on) { fprintf(stderr, "server: DSV41_MOE_DN_RUN requires DSV41_MOE_DN_BIG=1\n"); return 2; }
+        fprintf(stderr, "server: routed DN M > %u runs %s instead\n", (unsigned)PL_MAX_M,
+                dsv41_dn_run_mode() == 2 ? "k_dsv41_moe_dn_w4a8_run_d6_tile.bin (d6_nt_opt)"
+                                         : "k_dsv41_moe_dn_w4a8_run_tile.bin (d8_ntrt_opt)");
+    }
     if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) {
         fprintf(stderr, "server: DSV41_CODE_COPIES needs 1..%u\n", (unsigned)PL_LAYERS); return 2;
     }
+    const char *sel1 = getenv("DSV41_SELECT1");
+    if (sel1 && strcmp(sel1, "0")) {
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (strcmp(sel1, "1")) { fprintf(stderr, "server: DSV41_SELECT1=%s: want 0 or 1\n", sel1); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_SELECT1=1 conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        dsv41_kernels_use_select1(1);
+    }
+    const char *sel1_max = getenv("DSV41_SELECT1_MAX");
+    if (sel1_max && *sel1_max) {
+        if (!dsv41_select1_enabled()) { fprintf(stderr, "server: DSV41_SELECT1_MAX requires DSV41_SELECT1=1\n"); return 2; }
+        char *end;
+        const unsigned long v = strtoul(sel1_max, &end, 10);
+        if (strspn(sel1_max, "0123456789") != strlen(sel1_max) || *end || v < 7u || v > PL_SEL1_CAP_MAX_M) {
+            fprintf(stderr, "server: invalid DSV41_SELECT1_MAX, need 7..%u\n", (unsigned)PL_SEL1_CAP_MAX_M);
+            return 2;
+        }
+        dsv41_kernels_set_select1_max((uint32_t)v);
+    }
+    for (int i = 0; i < 2; ++i) {
+        const char *const name = i ? "DSV41_ROUTER_M1024" : "DSV41_SELECT_W3_1024", *v = getenv(name);
+        if (!v || !*v || !strcmp(v, "0")) continue;
+        if (strcmp(v, "1")) { fprintf(stderr, "server: invalid %s (want 0 or 1)\n", name); return 2; }
+        if (i) {
+            if (!dsv41_c64_v5_enabled()) { fprintf(stderr, "server: DSV41_ROUTER_M1024 requires DSV41_C64_V5=1\n"); return 2; }
+            dsv41_kernels_use_router_m1024(1);
+            fprintf(stderr, "server: DSV41_ROUTER_M1024=1: target routers r4 31eebf520248 M %u..%u, p_d3 fa4f3b6e9b9f M %u..%u in clusters of 4\n",
+                    PL_RT_M1024_MIN_M, PL_RT_M1024_R4_MAX_M, PL_RT_M1024_R4_MAX_M + 1u, (unsigned)PL_MAX_M_BIG);
+        } else {
+            if (!dsv41_select1_enabled() || !dsv41_select_w3_enabled()) { fprintf(stderr, "server: DSV41_SELECT_W3_1024 requires DSV41_SELECT_W3=1 and DSV41_SELECT1=1\n"); return 2; }
+            dsv41_kernels_use_select_w3_1024(1);
+            fprintf(stderr, "server: DSV41_SELECT_W3_1024=1: the W3 select also runs in steps of 385..%u rows\n", PL_SEL1_W3_MAX_M);
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        const char *const name = i ? "DSV41_MOE_GU_M1024" : "DSV41_SELECT_MIXED", *v = getenv(name);
+        if (!v || !*v || !strcmp(v, "0")) continue;
+        if (strcmp(v, "1")) { fprintf(stderr, "server: invalid %s (want 0 or 1)\n", name); return 2; }
+        if (i) {
+            if (!dsv41_moe_gu_v6c_real_enabled()) { fprintf(stderr, "server: DSV41_MOE_GU_M1024 requires DSV41_MOE_GU_V6C_REAL=1\n"); return 2; }
+            dsv41_kernels_use_moe_gu_m1024(1);
+            fprintf(stderr, "server: DSV41_MOE_GU_M1024=1: gate/up w15_s10_s1nb3_nt M %u..%u, w15_s10_s2nb3_ntrt M %u..%u\n",
+                    PL_V6C_GU_S2NB3_MAX_M + 1u, PL_GU_M1024_S1NB3_MAX_M, PL_GU_M1024_S2NB3_MIN_M, (unsigned)PL_MAX_M_BIG);
+        } else {
+            if (!dsv41_select1_enabled() || !dsv41_select_w3_enabled()) { fprintf(stderr, "server: DSV41_SELECT_MIXED requires DSV41_SELECT_W3=1 and DSV41_SELECT1=1\n"); return 2; }
+            dsv41_kernels_use_select_mixed(1);
+            fprintf(stderr, "server: DSV41_SELECT_MIXED=1: the W3 select takes rows of different lengths, up to %u keys\n", (unsigned)DSV41_SELECT1_LIMIT_W3);
+        }
+    }
+    {
+        const char *swf = getenv("DSV41_SELECT_W3_FULL");
+        if (swf && *swf && strcmp(swf, "0")) {
+            if (strcmp(swf, "1")) { fprintf(stderr, "server: invalid DSV41_SELECT_W3_FULL (want 0 or 1)\n"); return 2; }
+            if (!dsv41_select_mixed() || !dsv41_select_w3_enabled() || !dsv41_select1_enabled()) {
+                fprintf(stderr, "server: DSV41_SELECT_W3_FULL requires DSV41_SELECT_MIXED=1, DSV41_SELECT_W3=1 and DSV41_SELECT1=1\n"); return 2;
+            }
+            dsv41_kernels_use_select_w3_full(1);
+            fprintf(stderr, "server: DSV41_SELECT_W3_FULL=1: select2 w3_full short(1..k)+long(<=%u) q12_s(6a7bf289d102)+q22_s(f157feb57fc7)+s_root(b956ac92f02c)\n",
+                    (unsigned)DSV41_SELECT1_LIMIT_W3_LONG);
+        }
+    }
+    {
+        const char *dfs = getenv("DSV41_DRAFT_FUSE_SH");
+        if (dfs && *dfs && strcmp(dfs, "0")) {
+            if (strcmp(dfs, "1")) { fprintf(stderr, "server: invalid DSV41_DRAFT_FUSE_SH (want 0 or 1)\n"); return 2; }
+            if (!(flags & PL_FUSE_SHARED)) {
+                fprintf(stderr, "server: DSV41_DRAFT_FUSE_SH=1 needs PL_FUSE_SHARED (%u) in --flags\n", (unsigned)PL_FUSE_SHARED); return 2;
+            }
+            dsv41_kernels_use_draft_fuse_sh(1);
+            fprintf(stderr, "server: DSV41_DRAFT_FUSE_SH=1: per-layer-group PL_FUSE_SHARED (target M<=%u, draft 5*batch<=%u)\n",
+                    (unsigned)PL_MAX_M, (unsigned)PL_MAX_M);
+        }
+    }
+    {
+        const char *dms = getenv("DSV41_MOE_DN_SH_M384");
+        if (dms && *dms && strcmp(dms, "0")) {
+            if (strcmp(dms, "1")) { fprintf(stderr, "server: invalid DSV41_MOE_DN_SH_M384 (want 0 or 1)\n"); return 2; }
+            if (!(flags & PL_FUSE_SHARED)) {
+                fprintf(stderr, "server: DSV41_MOE_DN_SH_M384=1 needs PL_FUSE_SHARED (%u) in --flags\n", (unsigned)PL_FUSE_SHARED); return 2;
+            }
+            if (!dsv41_c64_v4_enabled() || !dn_big_on || !dn_tile_on || !dsv41_moe_dn_v4r1_enabled()) {
+                fprintf(stderr, "server: DSV41_MOE_DN_SH_M384=1 requires DSV41_C64_V4=1, DSV41_MOE_DN_BIG=1, DSV41_MOE_DN_TILE=1 and DSV41_MOE_DN_V4R1=1\n"); return 2;
+            }
+            dsv41_kernels_use_moe_dn_sh_m384(1);
+            fprintf(stderr, "server: DSV41_MOE_DN_SH_M384=1: moe_dn_sh v4r1_s2nb3_sh1_dr_w2 a9381ad0efb3 target M %u..%u LDS %u karg %u (drops SH_DN, 1-buf AR_PUSH)\n",
+                    (unsigned)(PL_MAX_M + 1u), (unsigned)PL_MOE_DN_SH_M384_MAX_M, (unsigned)PL_MOE_DN_SH_M384_LDS, (unsigned)PL_MOE_DN_SH_M384_KARG);
+        }
+    }
+    {
+        const char *mge = getenv("DSV41_MOE_GU_EXIT");
+        if (mge && *mge && strcmp(mge, "0")) {
+            if (strcmp(mge, "1")) { fprintf(stderr, "server: invalid DSV41_MOE_GU_EXIT (want 0 or 1)\n"); return 2; }
+            if (!dsv41_moe_gu_v6c_real_enabled() || !dsv41_kernel_needs_big(K_MOE_GU)) {
+                fprintf(stderr, "server: DSV41_MOE_GU_EXIT=1 requires DSV41_MOE_GU_V6C_REAL=1 and DSV41_MOE_GU_BIG=1\n"); return 2;
+            }
+            dsv41_kernels_use_moe_gu_exit(1);
+            fprintf(stderr, "server: DSV41_MOE_GU_EXIT=1: moe_gu w15_s10_s1nb3_nt_exit1 b4e10b99daf5 (W15 s1nb3 rows, LDS %u karg 112)\n",
+                    (unsigned)PL_V6C_GU_S1NB3_LDS);
+        }
+    }
+    if (dsv41_select1_enabled())
+        fprintf(stderr, "server: index selection of steps up to %u rows runs %s\n",
+                dsv41_select1_max(),
+                dsv41_select_w3_full_enabled() ? "k_dsv41_select2_w3_{top3_q12_s_filter,top3_q22_s_filter,s_root}.bin (1 to 1M keys)"
+                : dsv41_select_w3_enabled() ? "k_dsv41_select2_w3_{top3_q12_filter,root}.bin (two launches)"
+                : dsv41_c64_v4_enabled() ? "k_dsv41_select2_v4_{filter,root}.bin (lock-free 2-launch s2_c32_q12_bw)"
+                                       : "k_dsv41_select1.bin (one launch per layer)");
     const char *select_pack = getenv("DSV41_SELECT_PACK");
     if (dsv41_engine_use_select_pack(select_pack)) {
         fprintf(stderr, "server: DSV41_SELECT_PACK must be 0 or 1\n"); return 2;
@@ -768,6 +1211,23 @@ int main(int argc, char **argv) {
         if (!rt_v3_on) { fprintf(stderr, "server: DSV41_ROUTER_BF16_TDM=1 needs DSV41_ROUTER_V3=1\n"); return 2; }
         dsv41_kernels_use_router_bf16_tdm(1);
         fprintf(stderr, "server: router target at M=384 uses KT128 and M=1024 uses KT64, other big steps use V3\n");
+    }
+    const char *rt_16 = getenv("DSV41_ROUTER_16X16");
+    if (rt_16 && !strcmp(rt_16, "1")) {
+        if (!rt_v3_on) { fprintf(stderr, "server: DSV41_ROUTER_16X16=1 needs DSV41_ROUTER_V3=1\n"); return 2; }
+        unsigned long rmax = PL_ROUTER_16X16_MAX_M;
+        const char *rt_16_max = getenv("DSV41_ROUTER_16X16_MAX");
+        if (rt_16_max && *rt_16_max) {
+            char *end;
+            rmax = strtoul(rt_16_max, &end, 10);
+            if (strspn(rt_16_max, "0123456789") != strlen(rt_16_max) || *end || rmax <= PL_MAX_M || rmax > PL_MAX_M_BIG) {
+                fprintf(stderr, "server: invalid DSV41_ROUTER_16X16_MAX, need %u < max <= %u\n", (unsigned)PL_MAX_M, (unsigned)PL_MAX_M_BIG);
+                return 2;
+            }
+        }
+        dsv41_kernels_use_router_16x16(1, (uint32_t)rmax);
+        fprintf(stderr, "server: router target %u < M <= %lu runs k_dsv41_router_16x16_tdm128_lf.bin (c7 lock-free, LDS %u)\n",
+                (unsigned)PL_MAX_M, rmax, PL_ROUTER_16X16_LDS);
     }
     if (rt_v3_on) {
         dsv41_kernels_use_router_v3(1);
@@ -866,8 +1326,101 @@ int main(int argc, char **argv) {
         if (dsv41_seam_tg1_max() > PL_SEAM_TG4C_MIN_M) {
             fprintf(stderr, "server: DSV41_SEAM_TG4C=1 needs DSV41_SEAM_TG1_MAX <= 64\n"); return 2;
         }
+        const char *tg4m = getenv("DSV41_SEAM_TG4C_MAX");
+        if (tg4m && *tg4m) {
+            char *end;
+            const unsigned long v = strtoul(tg4m, &end, 10);
+            if (strspn(tg4m, "0123456789") != strlen(tg4m) || *end || v < PL_SEAM_TG4C_MAX_M || v > PL_SEAM_TG4C_WIDE_MAX_M) {
+                fprintf(stderr, "server: invalid DSV41_SEAM_TG4C_MAX, need %u..%u\n", PL_SEAM_TG4C_MAX_M, PL_SEAM_TG4C_WIDE_MAX_M);
+                return 2;
+            }
+            dsv41_kernels_set_seam_tg4c_max((uint32_t)v);
+        }
         dsv41_kernels_use_seam_tg4c(1);
-        fprintf(stderr, "server: seam %u < M <= %u runs k_dsv41_hc_seam_tg4c_push.bin (4-token clusters, cluster-packet runtime)\n", PL_SEAM_TG4C_MIN_M, PL_SEAM_TG4C_MAX_M);
+        fprintf(stderr, "server: seam %u < M <= %u runs k_dsv41_hc_seam_tg4c_push.bin (4-token clusters, cluster-packet runtime)\n", PL_SEAM_TG4C_MIN_M, dsv41_seam_tg4c_max());
+    }
+    const char *small_nt = getenv("DSV41_SEAM_SMALL_NT");
+    if (small_nt && *small_nt && strcmp(small_nt, "0")) {
+        if (strcmp(small_nt, "1")) { fprintf(stderr, "server: invalid DSV41_SEAM_SMALL_NT (want 0 or 1)\n"); return 2; }
+        if (!dsv41_push_nt_enabled() || !dsv41_seam_v6_pack_enabled() || !dsv41_seam_tg4c_enabled()) { fprintf(stderr, "server: DSV41_SEAM_SMALL_NT requires DSV41_PUSH_NT=1, DSV41_SEAM_V6_PACK=1 and DSV41_SEAM_TG4C=1\n"); return 2; }
+        dsv41_kernels_use_seam_small_nt(1);
+        fprintf(stderr, "server: DSV41_SEAM_SMALL_NT=1: NT pushes M %u..%u, 4-row seam %s from M %u\n", PL_SEAM_SMALL_MIN_M, (unsigned)PL_MAX_M,
+                dsv41_seam_v7_bf16_enabled() ? "v7_bf16" : "pack2", dsv41_seam_v7_bf16_enabled() ? PL_SEAM_SMALL_MIN_M : PL_SEAM_SMALL_PACK2_MIN_M);
+    }
+    const char *seam16_env = getenv("DSV41_SEAM16");
+    if (seam16_env && !strcmp(seam16_env, "1")) {
+        if (!spush || strcmp(spush, "1")) {
+            fprintf(stderr, "server: DSV41_SEAM16=1 needs DSV41_SEAM_PUSH=1\n");
+            return 2;
+        }
+        dsv41_kernels_use_seam16(1);
+        fprintf(stderr, "server: DSV41_SEAM16=1: 77 ordinary seams M %u..%u run s16_n2 (block %u, cluster %u, LDS %u), M %u..%u run s16_n5 (block %u, cluster %u, LDS %u)\n",
+                PL_SEAM16_MIN_M, PL_SEAM16_N2_MAX_M, PL_SEAM16_N2_BLOCK, PL_SEAM16_N2_CLUSTER, PL_SEAM16_N2_LDS,
+                PL_SEAM16_N5_MIN_M, PL_SEAM16_MAX_M, PL_SEAM16_N5_BLOCK, PL_SEAM16_N5_CLUSTER, PL_SEAM16_N5_LDS);
+    }
+    const char *seam16_bf_env = getenv("DSV41_SEAM16_BF16");
+    if (seam16_bf_env && !strcmp(seam16_bf_env, "1")) {
+        if (!spush || strcmp(spush, "1")) {
+            fprintf(stderr, "server: DSV41_SEAM16_BF16=1 needs DSV41_SEAM_PUSH=1\n");
+            return 2;
+        }
+        dsv41_kernels_use_seam16_bf16(1);
+        fprintf(stderr, "server: DSV41_SEAM16_BF16=1: 77 ordinary seams M %u..%u run b1n2k64 (block %u, cluster %u, LDS %u), M %u..%u run b1n5 (block %u, cluster %u, LDS %u), BF16 fn\n",
+                PL_SEAM16_MIN_M, PL_SEAM16_N2_MAX_M, PL_SEAM16_N2_BLOCK, PL_SEAM16_N2_CLUSTER, PL_SEAM16_N2_LDS,
+                PL_SEAM16_N5_MIN_M, PL_SEAM16_MAX_M, PL_SEAM16_N5_BLOCK, PL_SEAM16_N5_CLUSTER, PL_SEAM16_N5_LDS);
+    }
+    const char *mqa_env = getenv("DSV41_SCORER_MQA");
+    if (mqa_env && !strcmp(mqa_env, "1")) {
+        if (pages > PL_SCORER_MQA_MAX_PAGES) {
+            fprintf(stderr, "server: DSV41_SCORER_MQA=1 requires full pages <= %u (got %u; 2^23 gid limit on owner20)\n",
+                    PL_SCORER_MQA_MAX_PAGES, pages);
+            return 2;
+        }
+        dsv41_kernels_use_scorer_mqa(1);
+        fprintf(stderr, "server: DSV41_SCORER_MQA=1: p0/p1 index scorer runs k_dsv41_mqa_indexer.bin (block %u, LDS %u, pages <= %u), p2 keeps ours\n",
+                PL_SCORER_MQA_BLOCK, PL_SCORER_MQA_LDS, PL_SCORER_MQA_MAX_PAGES);
+    }
+    const char *gu_r32_env = getenv("DSV41_MOE_GU_R32");
+    if (gu_r32_env && !strcmp(gu_r32_env, "1")) {
+        if (!gu_big || strcmp(gu_big, "1")) {
+            fprintf(stderr, "server: DSV41_MOE_GU_R32=1 needs DSV41_MOE_GU_BIG=1\n");
+            return 2;
+        }
+        if (!gu_tile_on) {
+            fprintf(stderr, "server: DSV41_MOE_GU_R32=1 needs DSV41_MOE_GU_TILE=1\n");
+            return 2;
+        }
+        dsv41_kernels_use_moe_gu_r32(1);
+        fprintf(stderr, "server: DSV41_MOE_GU_R32=1: routed MoE GU M %u..%u runs k_dsv41_moe_gu_w4a8_r32.bin (09c0a620cd3b, block %u, LDS %u, 3 WGs/task)\n",
+                PL_GU_R32_MIN_M, (unsigned)PL_GU_R32_MAX_M, PL_GU_BIG_BLOCK, PL_GU_R32_LDS);
+    }
+    const char *s4 = getenv("DSV41_SEAM_S4");
+    if (s4 && *s4 && strcmp(s4, "0")) {
+        if (strcmp(s4, "1") && strcmp(s4, "2")) { fprintf(stderr, "server: invalid DSV41_SEAM_S4 (want 0, 1 or 2)\n"); return 2; }
+        if (!dsv41_seam_small_nt_enabled()) { fprintf(stderr, "server: DSV41_SEAM_S4 requires DSV41_SEAM_SMALL_NT=1\n"); return 2; }
+        if (*s4 == '1' && dsv41_seam_v7_bf16_enabled()) { fprintf(stderr, "server: DSV41_SEAM_S4=1 has F32 mix weights: use 2 with DSV41_SEAM_V7_BF16=1\n"); return 2; }
+        if (*s4 == '2') dsv41_kernels_use_seam_v7_bf16(1);
+        dsv41_kernels_use_seam_s4(*s4 - '0');
+        fprintf(stderr, "server: DSV41_SEAM_S4=%s: seam %s M %u..%u, %s for the other seams\n", s4, *s4 == '2' ? "s4_bf16" : "s4", PL_SEAM_SMALL_MIN_M, PL_SEAM_S4_MAX_M, *s4 == '2' ? "v7_bf16" : "pack2");
+    }
+    const char *rt_s8 = getenv("DSV41_ROUTER_S8");
+    if (rt_s8 && *rt_s8 && strcmp(rt_s8, "0")) {
+        if (strcmp(rt_s8, "1")) { fprintf(stderr, "server: invalid DSV41_ROUTER_S8 (want 0 or 1)\n"); return 2; }
+        if (!dsv41_c64_v5_enabled()) { fprintf(stderr, "server: DSV41_ROUTER_S8 requires DSV41_C64_V5=1\n"); return 2; }
+        dsv41_kernels_use_router_s8(1);
+        fprintf(stderr, "server: DSV41_ROUTER_S8=1: router r9_s8v2 0bee33655985 target layers M %u..%u grid 96*ceil(M/64) cluster %u LDS %u\n",
+                PL_RT_S8_MIN_M, PL_RT_S8_MAX_M, PL_RT_S8_CLUSTER, PL_RT_S8_LDS);
+    }
+    const char *rt_sort4 = getenv("DSV41_ROUTER_SORT4");
+    if (rt_sort4 && *rt_sort4 && strcmp(rt_sort4, "0")) {
+        if (strcmp(rt_sort4, "1")) { fprintf(stderr, "server: invalid DSV41_ROUTER_SORT4 (want 0 or 1)\n"); return 2; }
+        if (!dsv41_router_m1024_enabled() || !dsv41_moe_gu_r32_enabled()) {
+            fprintf(stderr, "server: DSV41_ROUTER_SORT4 requires DSV41_ROUTER_M1024=1 and DSV41_MOE_GU_R32=1\n");
+            return 2;
+        }
+        dsv41_kernels_use_router_sort4(1);
+        fprintf(stderr, "server: DSV41_ROUTER_SORT4=1: target routers r4_sort4 26276ecae8c2 M %u..%u, p_d3_sort4 5bdaade17e97 M %u..%u in clusters of %u\n",
+                PL_RT_M1024_MIN_M, PL_RT_M1024_R4_MAX_M, PL_RT_M1024_R4_MAX_M + 1u, (unsigned)PL_MAX_M_BIG, PL_RT_P_CLUSTER);
     }
     const char *kv4 = getenv("DSV41_KV4");
     if (kv4 && !strcmp(kv4, "1")) {   /* before engine init (blob variants) and kvmem init (row sizes) */
@@ -895,6 +1448,23 @@ int main(int argc, char **argv) {
     if (host_threads && dsv41_engine_threads(&e, 1)) { fprintf(stderr, "server: host worker threads\n"); return 1; }
     /* Only the dry server accepts parallel submission. */
     e.par_enqueue = host_threads && par_enqueue;
+    {   /* off by default. Independent of DSV41_PAIR_OVERLAP: every other packet keeps its barrier, so select1 and the cluster kernels are not touched */
+        const char *pr = getenv("DSV41_PAIR_RT_SHGU");
+        if (pr && *pr && strcmp(pr, "0")) {
+            if (strcmp(pr, "1")) { fprintf(stderr, "server: DSV41_PAIR_RT_SHGU=%s: want 0 or 1\n", pr); return 2; }
+            if (!dsv41_c64_v3_enabled() || e.n_gpu != EN_RANKS) { fprintf(stderr, "server: DSV41_PAIR_RT_SHGU=1 needs DSV41_C64_V3=1 and 4 GPUs\n"); return 2; }
+            e.pair_rt_shgu = 1;
+            fprintf(stderr, "server: DSV41_PAIR_RT_SHGU=1: shared gate/up (97..384 rows) runs next to the router\n");
+        }
+        const char *ig = getenv("DSV41_INDEX_GROUP");
+        if (ig && *ig && strcmp(ig, "0")) {
+            if (strcmp(ig, "1") && strcmp(ig, "2")) { fprintf(stderr, "server: DSV41_INDEX_GROUP=%s: want 0, 1 or 2\n", ig); return 2; }
+            if (!dsv41_c64_v5_enabled() || e.n_gpu != EN_RANKS) { fprintf(stderr, "server: DSV41_INDEX_GROUP=%s needs DSV41_C64_V5=1 and 4 GPUs\n", ig); return 2; }
+            e.index_group = ig[0] - '0';
+            if (e.index_group == 2) fprintf(stderr, "server: DSV41_INDEX_GROUP=2: index layers (97..384 rows) run WQKV_A + COMP / dual_qkv + CSA2 / idx_iqw + idx_key / score / filter / root + WQ_B\n");
+            else fprintf(stderr, "server: DSV41_INDEX_GROUP=1: index layers (97..384 rows) run WQKV_A + COMP / dual_qkv + CSA2 / idx_key + WQ_B + idx_iqw\n");
+        }
+    }
     if (readback) {   /* stage step results into coherent host memory with one seg-copy launch per rank */
         FILE *bf = fopen(seg_blob, "rb");
         static uint8_t rblob[1 << 16];
@@ -916,6 +1486,7 @@ int main(int argc, char **argv) {
     lc.tile_moe_dn = dn_tile_on;
     lc.plane_gemm = plane_on;
     lc.ws_n32k4 = dsv41_gemm_tdm_mask();
+    lc.hc_fn_bf16 = dsv41_seam_v7_bf16_enabled() || dsv41_seam16_bf16_enabled();
 #ifdef SV_DRY
     lc.dry_plan_only = 1;
 #endif
@@ -967,6 +1538,7 @@ int main(int argc, char **argv) {
         Dsv41Bind *b = &e.bind[r];
         b->w = (const Dsv41WRef (*)[W_COUNT])model.w[r];
         b->ep_experts = model.ep_experts;
+        b->hc_fn_bf16 = (dsv41_seam_v7_bf16_enabled() || dsv41_seam16_bf16_enabled()) ? (const uint64_t (*)[2])model.hc_fn_bf16[r] : NULL;
         b->ws_n32k4 = dsv41_gemm_tdm_mask() ? (const uint64_t (*)[4])model.ws_n32k4[r] : NULL;
         b->ext[B_IDX_SCORE] = model.idx_score_va[r];
         x.d[r].weights = model.draft_weights[r];
@@ -998,7 +1570,21 @@ int main(int argc, char **argv) {
     if (bt_swa) memset(bt_swa, 0, (size_t)max_reqs * max_pages_req * 4);
     if (!bt_full || !bt_swa) { fprintf(stderr, "server: block tables\n"); return 1; }
     dsv41_serve_big(big);
+    if (!early_mixed_set) {
+        const char *em = getenv("DSV41_EARLY_END_MIXED");
+        if (em && em[0]) {
+            if (strcmp(em, "0") && strcmp(em, "1")) { fprintf(stderr, "server: DSV41_EARLY_END_MIXED must be 0 or 1\n"); return 2; }
+            early_mixed = em[0] == '1';
+        }
+    }
+    if (early_cf && !early_end) { fprintf(stderr, "server: --early-commit-first 1 needs --early-end\n"); return 2; }
+    if (early_mixed && (!early_end || plain || host_pages)) {
+        fprintf(stderr, "server: --early-end-mixed 1 needs --early-end > 0, DSpark (not --plain-decode) and no KV offload\n"); return 2;
+    }
+    dsv41_serve_early_end(early_end); dsv41_serve_early_commit_first(early_cf); dsv41_serve_early_end_mixed(early_mixed);
+    if (early_mixed) fprintf(stderr, "server: DSV41_EARLY_END_MIXED=1: Stage B mixed early end active (cut after L20 K_DUAL_QKV, keep=%u, commit_first=%u)\n", early_end, early_cf);
     dsv41_serve_big_mixed(big_mixed);
+    dsv41_serve_evict_batch(evict_batch, evict_batch_swa);
     dsv41_serve_plain(plain);
     if (conf_sched > 1 || (conf_sched && (plain || conf_fixed <= 0 || conf_expert < 0))) {
         fprintf(stderr, "--conf-sched 1 needs DSpark (not --plain-decode) and a positive --conf-model\n"); return 2;
@@ -1014,9 +1600,20 @@ int main(int argc, char **argv) {
     if (dsv41_serve_init2(&sv, &e, &x, &cfg, max_reqs, max_pages_req, pages, swa_pages, bt_full, bt_swa, 1 /* config.json eos_token_id */, &why)) {
         fprintf(stderr, "server: serve init: %s\n", why); return 1;
     }
+    {
+        uint32_t rn_max = 0, rn_free = 0, rn_live = 0;
+        uint64_t rn_fail = 0;
+        dsv41_serve_radix_stats(&sv, &rn_max, &rn_free, &rn_live, &rn_fail);
+        fprintf(stderr, "server: radix tree: %u nodes (%u hash slots, %.1f MB host)\n",
+                rn_max, 2u * rn_max, ((double)rn_max * 132.0 + (double)(2u * rn_max) * 16.0) / 1e6);
+    }
     sv.wait = wait_device;
     /* ---- index tile cache (opt-in, DSV41_TILE_CACHE=1, needs DSV41_INDEX_STAGE=1): per-slot dense tiles kept on
      * every rank, rebuilt from first_position on only (dsv41_engine.h Dsv41TileCache) */
+    const char *reuse = getenv("DSV41_TILE_REUSE");
+    const int tile_reuse = reuse && !strcmp(reuse, "1");
+    if (tile_reuse && !tc_on) { fprintf(stderr, "server: tile reuse needs the tile cache\n"); return 2; }
+    fprintf(stderr, "server: TILE_REUSE=%d\n", tile_reuse);
     static Dsv41TileCache tcache;
     if (tc_on) {   /* buffers sized above (stage and every rank: tiles + ct) */
         tcache.bt = bt_full; tcache.stride = max_pages_req; tcache.slots = max_reqs;
@@ -1072,14 +1669,34 @@ int main(int argc, char **argv) {
     fprintf(stderr, "server: listening on port %u (max %u requests, context %u, flags %u)\n", hs.port, max_reqs, ctx, flags);
     fflush(stderr);
     int rc = 0;
+    struct timespec ts_loop0, ts_loop1;
+    clock_gettime(CLOCK_MONOTONIC, &ts_loop0);
     while (!stop_flag && (!max_steps || sv.steps < max_steps)) {
         if (dsv41_http_poll(&hs, 50, &why) < 0) { fprintf(stderr, "server: step failed: %s\n", why); rc = 1; break; }
     }
+    clock_gettime(CLOCK_MONOTONIC, &ts_loop1);
+    const double run_s = (double)(ts_loop1.tv_sec - ts_loop0.tv_sec) + (double)(ts_loop1.tv_nsec - ts_loop0.tv_nsec) * 1e-9;
+    const double per_hr = run_s > 1e-6 ? 3600.0 / run_s : 0.0;
     fprintf(stderr, "server: %llu steps (%llu seed, %llu verify, %llu mixed), %llu rows, acceptance %.3f, %llu streams, %llu radix resumes\n",
             (unsigned long long)sv.steps, (unsigned long long)sv.seed_steps, (unsigned long long)sv.verify_steps,
             (unsigned long long)sv.mixed_steps, (unsigned long long)sv.rows,
             sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0, (unsigned long long)hs.served,
             (unsigned long long)sv.radix_resumes);
+    {
+        uint32_t rn_max = 0, rn_free = 0, rn_live = 0;
+        uint64_t rn_fail = 0;
+        dsv41_serve_radix_stats(&sv, &rn_max, &rn_free, &rn_live, &rn_fail);
+        fprintf(stderr, "server: radix cache: %llu failed inserts, %u free nodes (%u/%u live), %llu / %llu cached prompt tokens (%.3f)\n",
+                (unsigned long long)rn_fail, rn_free, rn_live, rn_max,
+                (unsigned long long)sv.cached_prompt_tokens, (unsigned long long)sv.prompt_tokens,
+                sv.prompt_tokens ? (double)sv.cached_prompt_tokens / (double)sv.prompt_tokens : 0.0);
+        uint32_t eb = 0, ebs = 0;
+        uint64_t en = 0, ea = 0;
+        dsv41_serve_evict_stats(&eb, &ebs, &en, &ea);
+        if (eb || ebs)
+            fprintf(stderr, "server: evict batch: %u full, %u window pages; %llu batches, %llu pages ahead of need\n", eb, ebs,
+                    (unsigned long long)en, (unsigned long long)ea);
+    }
     fprintf(stderr, "server: largest step %u rows, %u runs\n", sv.max_step_rows, sv.max_step_runs);
     if (wide > 16)
         fprintf(stderr, "server: largest verify %u rows, %u runs; steps with <= %u target rows and more draft rows: %llu\n",
@@ -1089,9 +1706,37 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: confidence schedule: %llu widths, mean %.2f verify rows (6 without), %llu lone at full width\n",
                 (unsigned long long)sv.conf_runs, sv.conf_runs ? (double)sv.conf_rows / (double)sv.conf_runs : 0.0,
                 (unsigned long long)sv.conf_lone);
+    if (sv.early_keep) {
+        const uint64_t tot_cut_steps = sv.early_steps + sv.early_b_steps;
+        const uint64_t tot_cut_rows  = sv.early_rows + sv.early_b_cut_rows;
+        const double b_mean_hi = sv.early_b_steps ? (double)sv.early_b_hi_rows / (double)sv.early_b_steps : 0.0;
+        const double b_mean_lo = sv.early_b_steps ? (double)sv.early_b_lo_rows / (double)sv.early_b_steps : 0.0;
+        const double a_mean_hi = sv.early_steps ? (double)sv.early_rows / (double)sv.early_steps : 0.0;
+        fprintf(stderr, "server: early end: keep %u, distance %u, commit first %u, mixed %u; "
+                "stageA %llu steps cut (%llu rows, mean %.1f->0.0), "
+                "stageB %llu steps cut (%llu with decode, %llu rows cut, mean M_hi %.1f -> M_lo %.1f), "
+                "per hour: %.1f steps/h with a cut (stageA %.1f, stageB %.1f), %.1f rows/h cut (stageA %.1f, stageB %.1f); "
+                "%llu full steps held a chunk that could be cut (%llu of their %llu rows; %llu of these steps with decode rows)\n",
+                sv.early_keep, sv.early_dist, early_cf, sv.early_mixed_on,
+                (unsigned long long)sv.early_steps, (unsigned long long)sv.early_rows, a_mean_hi,
+                (unsigned long long)sv.early_b_steps, (unsigned long long)sv.early_b_dec_steps, (unsigned long long)sv.early_b_cut_rows, b_mean_hi, b_mean_lo,
+                (double)tot_cut_steps * per_hr, (double)sv.early_steps * per_hr, (double)sv.early_b_steps * per_hr,
+                (double)tot_cut_rows * per_hr, (double)sv.early_rows * per_hr, (double)sv.early_b_cut_rows * per_hr,
+                (unsigned long long)sv.early_mixed, (unsigned long long)sv.early_far_rows, (unsigned long long)sv.early_mixed_rows,
+                (unsigned long long)sv.early_mixed_dec);
+    }
     if (sv.big_steps)
         fprintf(stderr, "server: big prefill steps %llu, %.1f rows each\n", (unsigned long long)sv.big_steps,
                 (double)sv.big_rows / (double)sv.big_steps);
+    if (pipe_layers) {
+        extern void dsv41_pipe_stats(void);
+        dsv41_pipe_stats();
+    }
+    if (getenv("DSV41_KICK_PREFIX") && !strcmp(getenv("DSV41_KICK_PREFIX"), "1")) {
+        extern uint64_t dsv41_engine_prefix_ns(void);
+        fprintf(stderr, "server: prefix kicks %llu, us per kick from order selection %.2f\n",
+                (unsigned long long)e.early_kicks, e.early_kicks ? dsv41_engine_prefix_ns() / 1e3 / e.early_kicks : 0.0);
+    }
     if (sv.steps)
         fprintf(stderr, "server: host us per step: batch %.1f, prepare %.1f, engine step %.1f, wait %.1f, finish %.1f\n",
                 sv.ns_batch / 1e3 / sv.steps, sv.ns_prepare / 1e3 / sv.steps, sv.ns_step / 1e3 / sv.steps,
@@ -1125,6 +1770,7 @@ int main(int argc, char **argv) {
                 (unsigned long long)ofl.cancel_waits, (unsigned long long)ofl.fit_waits,
                 (unsigned long long)ofl.kicks);
     stop_offload(&sv);
+    if (dsv41_select1_enabled()) fprintf(stderr, "server: index selection: %llu single launches\n", (unsigned long long)e.select1_launches);
 #ifdef SV_DRY
     fprintf(stderr, "server: dry: at most %llu launches skipped (no builder or blob), %llu unbuilt per step\n",
             (unsigned long long)dry_skipped_max, (unsigned long long)dry_unbuilt_max);

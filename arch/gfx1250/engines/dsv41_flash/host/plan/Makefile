@@ -4,7 +4,7 @@
 # DSv4.1 step planner (E3) and kernarg builders (E3-K): CPU checks only.
 # With index3 (combined.patch): DSpark draft bind, index plan and compression tables from tree.
 CC ?= cc
-BLOBS = ../../hc/hc_build ../gemm_build ../opus_build \
+BLOBS = ../../hc/hc_build ../gemm_build ../opus_build ../c64_build \
         ../../build \
         ../../e24a/build \
         ../../e24b/build \
@@ -60,6 +60,8 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_g
 	./test_gemm_c512
 	./test_gemm_c512_san
 	./index_test
+	DSV41_SELECT1=1 ./index_test
+	DSV41_SELECT1=1 DSV41_WQB_IN=1 ./index_test
 	./index_validate
 	DSV41_WQB_IN=1 ./index_test
 	DSV41_WQB_IN=1 ./index_validate

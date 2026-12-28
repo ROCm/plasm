@@ -7,7 +7,7 @@ NASM ?= nasm
 PLASM = ../../../../../..
 SERV = $(PLASM)/serving
 NASM_INC = -I$(PLASM)/toolchain/isa/ -I$(PLASM)/tools/prof/ -I$(SERV)/
-NASMFLAGS = -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 -DSCHED_MAX_REQS=512
+NASMFLAGS = -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 -DSCHED_MAX_REQS=512 -DSCHED_REQ_FRONTIER
 PLAN = ../plan
 ENG = ../engine
 E24A_INC = ../../e24a
@@ -16,7 +16,7 @@ MOE_INC = ../../kernels
 FLASH_DIR = ../..
 CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR)
 LUT = ../loader/engram_lut.u32
-BLOBS = ../../hc/hc_build ../gemm_build ../opus_build \
+BLOBS = ../../hc/hc_build ../gemm_build ../opus_build ../c64_build \
         ../../build \
         ../../e24a/build \
         ../../e24b/build \
@@ -50,6 +50,41 @@ $(PLAN)/plan_all.o:
 test_serve: test_serve.c dsv41_serve.c dsv41_offload.c dsv41_serve.h $(SCHED_OBJS) $(ENG)/text_objs.o $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(PLAN)/plan_all.o
 	$(CC) $(CFLAGS) -no-pie -o $@ test_serve.c dsv41_serve.c dsv41_offload.c $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(ENG)/fake_kfd.c \
 	    $(ENG)/text_objs.o $(PLAN)/plan_all.o $(SCHED_OBJS) -lm -lpthread
+
+test_early_end: test_early_end.c test_serve.c dsv41_serve.c dsv41_offload.c dsv41_serve.h $(SCHED_OBJS) $(ENG)/text_objs.o $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(PLAN)/plan_all.o
+	$(CC) $(CFLAGS) -no-pie -o $@ test_early_end.c dsv41_serve.c dsv41_offload.c $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(ENG)/fake_kfd.c \
+	    $(ENG)/text_objs.o $(PLAN)/plan_all.o $(SCHED_OBJS) -lm -lpthread
+
+early-end-test: test_early_end p2/test_early_end
+	./test_early_end $(LUT) $(EE_BLOBS)
+	./p2/test_early_end $(LUT) $(EE_BLOBS)
+	for m in warm0 warm16 dist; do ! EE_MUTATE=$$m ./test_early_end $(LUT) $(EE_BLOBS) > early_end_$$m.log 2>&1 && grep -q "FAIL" early_end_$$m.log || exit 1; echo "mutation $$m: caught PASS"; done
+EE_BLOBS = ../big_build $(BLOBS)
+# the same for the wide build (the c64 server)
+p2/test_early_end: test_early_end.c test_serve.c dsv41_serve.c dsv41_offload.c dsv41_serve.h $(SCHED_OBJS) $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c p2/host_objs.o
+	$(CC) $(CFLAGS) -DDSV41_DRAFT_MAX=170 -DDSV41_DRAFT_VERIFY_M=1024 -no-pie -o $@ test_early_end.c dsv41_serve.c dsv41_offload.c $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(ENG)/fake_kfd.c \
+	    p2/host_objs.o $(SCHED_OBJS) -lm -lpthread
+# scheduler test in both layouts of SchedReq (256 bytes with the frontier, 128 without), and the mixed fusion test
+scheduler_stock_w128.o: $(SERV)/scheduler.asm $(SERV)/serving_consts.inc $(SERV)/scheduler_consts.inc
+	$(NASM) $(NASM_INC) $(filter-out -DSCHED_REQ_FRONTIER,$(NASMFLAGS)) $< -o $@
+test_sched_steps: $(SERV)/test_sched_steps.c $(SCHED_OBJS)
+	$(CC) -O2 -std=c11 -Wall -Wextra -DSCHED_REQ_FRONTIER -no-pie -o $@ $< paged_kv_w128.o radix_tree_w128.o scheduler_w128.o
+test_sched_steps_stock: $(SERV)/test_sched_steps.c scheduler_stock_w128.o $(SCHED_OBJS)
+	$(CC) -O2 -std=c11 -Wall -Wextra -no-pie -o $@ $< paged_kv_w128.o radix_tree_w128.o scheduler_stock_w128.o
+p2/test_fuse_rows: test_fuse_rows.c dsv41_serve.c dsv41_offload.c dsv41_serve.h $(SCHED_OBJS) $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c p2/host_objs.o
+	$(CC) -O2 -std=c11 -Wall -Wextra -I. -I$(PLAN) -I$(ENG) -I$(ENG)/text -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -DDSV41_DRAFT_MAX=170 -DDSV41_DRAFT_VERIFY_M=1024 -no-pie -o $@ test_fuse_rows.c dsv41_serve.c dsv41_offload.c \
+	    $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(ENG)/fake_kfd.c p2/host_objs.o $(SCHED_OBJS) -lm -lpthread
+steps-test: test_sched_steps test_sched_steps_stock p2/test_fuse_rows
+	./test_sched_steps
+	./test_sched_steps_stock
+	./p2/test_fuse_rows $(LUT) $(EE_BLOBS)
+# prompt cache nodes for pools above 524,288 pages
+test_radix_frontier: test_radix_frontier.c dsv41_serve.c dsv41_offload.c dsv41_serve.h $(SCHED_OBJS) $(ENG)/text_objs.o $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(PLAN)/plan_all.o
+	$(CC) $(CFLAGS) -no-pie -o $@ $< dsv41_serve.c dsv41_offload.c $(ENG)/dsv41_kvmem.c $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(ENG)/fake_kfd.c \
+	    $(ENG)/text_objs.o $(PLAN)/plan_all.o $(SCHED_OBJS) -lm -lpthread
+radix-test: test_radix_frontier
+	./test_radix_frontier
+.PHONY: early-end-test steps-test radix-test
 
 http_epoll.o: $(SERV)/http_epoll.asm
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
@@ -95,7 +130,7 @@ dsv41_server: $(SRV_DEPS) ../smoke/kfd_mgpu.o
 	$(MAKE) -C ../smoke kfd_mgpu.o
 
 # CPU: the dry server on the real checkpoint headers (read only) + 4 concurrent streams (mock device)
-DRY_BLOBS = ../big_build:../../hc/hc_build:../gemm_build:../opus_build:../../build:../../e24a/build:../../e24b/build:../../build/index:../../build/head
+DRY_BLOBS = ../big_build:../../hc/hc_build:../gemm_build:../opus_build:../c64_build:../../build:../../e24a/build:../../e24b/build:../../build/index:../../build/head
 switch-test: dsv41_server_dry
 	./test_switches.sh $(LUT)
 server-dry-test: dsv41_server_dry
@@ -149,5 +184,7 @@ p2/test_wide_plan: $(PLAN)/test_wide_plan.c p2/host_objs.o
 server-dry-test-p2: dsv41_server_dry_p2 p2/test_wide_plan
 	./p2/test_wide_plan
 	bash ./server_dry_p2.sh $(DRY_BLOBS) $(LUT)
+server-dry-test-c64: dsv41_server_dry_p2
+	bash ./server_dry_c64.sh $(DRY_BLOBS) $(LUT)
 server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16 p2/dry_p2_cap96 p2/dry_p2_fuse
 	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)

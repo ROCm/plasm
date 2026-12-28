@@ -19,6 +19,7 @@
 #include "dsv41_weights.h"
 #include "dense_plane_pack.h"
 #include "dsv41_ws_n32k4.h"
+#include "dsv41_hc_fn_bf16.h"
 
 /* Prototype from e24b/dsv41_engram_host.c (avoid macro clash with dsv41_consts.h) */
 extern void dsv41_engram_premultiply_gw(const uint16_t *q_w,
@@ -363,6 +364,7 @@ typedef struct LoadCtx {
     /* Per-slot handles (ptr + va + bytes) for writing during shard streaming */
     BufHandle w_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][W_COUNT][4];
     BufHandle ws_e_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][WS_N32K4_WEIGHTS];   /* n32k4 weight scales */
+    BufHandle hc_fn16_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][2];   /* cfg.hc_fn_bf16 */
     BufHandle draft_buf[DSV41_MODEL_TP_RANKS][DRAFT_SLOT_COUNT];
     BufHandle engram_tw[DSV41_MODEL_ENGRAM_LAYERS];
     BufHandle engram_ts[DSV41_MODEL_ENGRAM_LAYERS];
@@ -591,6 +593,13 @@ static int allocate_all_buffers(LoadCtx *ctx) {
                     m->ws_n32k4[r][L][es] = ctx->ws_e_buf[r][L][es].va;
                     if (r == 0) m->ws_n32k4_vram_per_rank += sz[1] * 32U;
                 }
+                if (ctx->cfg->hc_fn_bf16 && (wt == W_HC_ATTN || wt == W_HC_FFN)) {
+                    const int f = wt == W_HC_FFN;
+                    if (sz[0] != 2U * DSV41_HC_FN_BF16_BYTES) { set_err(ctx->err_buf, ctx->err_cap, "hc_fn_bf16: layer %d fn has another size", L); return -EINVAL; }
+                    int rc = alloc_vram_buf(ctx, r, DSV41_HC_FN_BF16_BYTES, 0, &ctx->hc_fn16_buf[r][L][f]);
+                    if (rc != 0) return rc;
+                    m->hc_fn_bf16[r][L][f] = ctx->hc_fn16_buf[r][L][f].va;
+                }
                 m->wref_slots_populated++;
             }
 
@@ -785,6 +794,16 @@ static int upload_replicated_raw(LoadCtx *ctx, int fd, uint64_t data_off,
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+/* cfg.hc_fn_bf16: io_buf_a still holds the F32 fn that upload_replicated_raw has just read */
+static int upload_hc_fn_bf16(LoadCtx *ctx, const dsv41_tensor_plan_t *tp, int L, int ffn) {
+    if (!ctx->cfg->hc_fn_bf16) return 0;
+    int rc = (size_t)tp->hdr_bytes == 2U * DSV41_HC_FN_BF16_BYTES ? ensure_buf(&ctx->pack_e_buf, &ctx->pack_e_cap, DSV41_HC_FN_BF16_BYTES) : -EINVAL;
+    if (rc == 0 && dsv41_hc_fn_to_bf16(ctx->io_buf_a, (uint16_t *)ctx->pack_e_buf)) rc = -EINVAL;
+    if (rc != 0) { set_err(ctx->err_buf, ctx->err_cap, "%s: no BF16 copy (size, NaN or infinity): %d", tp->name, rc); return rc; }
+    for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS && rc == 0; ++r) rc = vram_write(ctx, r, &ctx->hc_fn16_buf[r][L][ffn], 0, ctx->pack_e_buf, DSV41_HC_FN_BF16_BYTES);
+    return rc;
 }
 
 /* Stream a large contiguous BF16/F32 tensor (replicated or TP4 col-sharded) in 16 MB chunks */
@@ -1018,6 +1037,7 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
         if (rc != 0) return rc;
         rc = write_ws_n32k4(ctx, r, layer, wt, &info, n_len, s_dst_off);
         if (rc != 0) return rc;
+
 
         /* Also populate raw row-major FP8 W_SH8_GU / W_SH8_DN for PL_FUSE_SHARED */
         if (also_write_sh8 && ctx->incl_sh8) {
@@ -1485,6 +1505,7 @@ static int process_tensor(LoadCtx *ctx,
             if (!dry) {
                 for (int r = 0; r < 4; ++r) dst4[r] = ctx->w_buf[r][L][W_HC_ATTN][fld];
                 rc = upload_replicated_raw(ctx, fd, data_off, tp, dst4, 0);
+                if (rc == 0 && fld == 0) rc = upload_hc_fn_bf16(ctx, tp, L, 0);
             }
             if (rc == 0) ctx->got_wref_parts[L][W_HC_ATTN]++;
             break;
@@ -1499,6 +1520,7 @@ static int process_tensor(LoadCtx *ctx,
             if (!dry) {
                 for (int r = 0; r < 4; ++r) dst4[r] = ctx->w_buf[r][L][W_HC_FFN][fld];
                 rc = upload_replicated_raw(ctx, fd, data_off, tp, dst4, 0);
+                if (rc == 0 && fld == 0) rc = upload_hc_fn_bf16(ctx, tp, L, 1);
             }
             if (rc == 0) ctx->got_wref_parts[L][W_HC_FFN]++;
             break;
