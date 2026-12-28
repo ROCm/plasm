@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/minimax_m31/safetensors_minimax.asm
 ; Zero-libc x86-64 NASM Multi-Shard HuggingFace Safetensors Loader
@@ -570,7 +573,7 @@ st_classify_name:
     mov [rbx + StEntry.layer_idx],eax
     mov r12,rdx                 ; r12 = suffix starting with '.'
 
-    ; Check expert prefix first (43,776 of 45,856 tensors!)
+    ; Check expert prefix first (43,776 of 45,856 tensors)
     mov rdi,r12
     lea rsi,[p_experts]
     call st_starts_with

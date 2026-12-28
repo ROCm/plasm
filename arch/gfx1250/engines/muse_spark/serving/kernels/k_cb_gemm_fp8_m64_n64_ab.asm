@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; P5 FP8 A[M,K] x B[N,K]^T. Same 64-byte ABI as k_cb_gemm_fp8_m64_n64_tdm.
 ; Wave32 owns M64 x N64. Three 18 KiB stages each hold A and B in LDS.
 ; Launch ceil(M/64)*ceil(N/64)*split_k workgroups. Positive M,N,K.
@@ -92,7 +95,7 @@ times (256 - 64) db 0
     R4_S_AND_B32         28, 2, 27                  ; s28 = k_slice
     R4_S_LSHR_B32        16, 2, 26                  ; s16 = mn_wg
 
-    ; wg_tiles_m = (M + 63) >> 6 (N-major WG order: all M-tiles for same N-tile hit L2!)
+    ; wg_tiles_m = (M + 63) >> 6 (N-major WG order: all M-tiles for same N-tile hit L2)
     R4_S_ADD_CO_U32      14, 10, R_IMM(63)
     R4_S_LSHR_B32        14, 14, R_IMM(6)
 

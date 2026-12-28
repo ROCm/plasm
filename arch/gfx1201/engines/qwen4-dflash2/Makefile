@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -26,13 +29,17 @@ $(BUILD)/bench_dflash2.o: bench_dflash2.asm $(ROOT)/arch/gfx1201/runtime/kfd_con
 $(BUILD)/bench_dflash2: $(BUILD)/bench_dflash2.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
+LLVM ?= /opt/rocm/llvm/bin
+OBJDUMP ?= $(LLVM)/llvm-objdump
+
 verify: $(KERNEL_BINS) $(BUILD)/bench_dflash2
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
 		echo -n "$$k: "; \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/bench_dflash2 | grep -q INTERP
-	readelf -lW $(BUILD)/bench_dflash2 | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/bench_dflash2
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/bench_dflash2.o
 
 clean:
 	rm -rf $(BUILD)

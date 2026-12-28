@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ci/migrate_layout.py - move a Plasm checkout from kernels/<arch>/ to the arch/<arch>/ layout.
 
 Run it from the repo root on a clean tree that still uses the old layout, for example a branch
@@ -647,7 +650,7 @@ def main():
     moves = {f: new_path(f) for f in files}
     moved = {o: n for o, n in moves.items() if o != n}
 
-    # 1. contents (read at the old path, written after the move)
+    # 1. contents (read at the source path, written after the move)
     contents = {}
     for old, new in moves.items():
         name = posixpath.basename(old)

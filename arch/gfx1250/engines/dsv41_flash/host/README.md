@@ -15,11 +15,29 @@ kernels it launches.
 | `big_build/` | `_big` variants (more than 96 rows) of the embed, draft, head and exchange kernels in `../kernels` |
 | `smoke/` | Layer-0 attention smoke fixture and test |
 
-The committed `.asm` files are the source of the served blobs. Each `*_src/build.sh` regenerates them from
-the C++. `gemm_src/check_wmma_scale_vgpr.py` enforces one ISA rule: on gfx1250, a scaled WMMA whose
+The ordinary GEMM and OPUS builds use the committed `.asm` files.
+Their `*_src/build.sh` scripts generate assembly from C++.
+`gemm_src/check_wmma_scale_vgpr.py` checks the scale operand. On gfx1250, a scaled WMMA whose
 scale comes from an SGPR returns wrong results without faulting.
 
 ## Build and test
+
+The root `make verify-dsv41-host` target runs this CPU suite in isolation.
+See the [tool and tokenizer requirements](../../../../../docs/VERIFICATION.md#extended-build-matrix).
+With ROCm 7.2, set `LLVM_NEXT` to the LLVM 23.1.8 or 24 bin directory
+for the root target. When invoking this directory's Makefile directly,
+set `H32_MC=$LLVM_NEXT/llvm-mc` and `MQA_LLVM_BIN=$LLVM_NEXT`. These
+select the assembler for both prefetch expressions and the decoder for
+the MQA scorer. Keep the top-k compiler and assembler together in `LLVM_BIN`.
+
+The ordinary offload build assembles the checked-in segment copy.
+With ROCm installed, `make -C offload regen` generates a trial in a
+new directory under `offload/build/`. It verifies the generated assembly
+against the compiled blob, then compares the blob with a fresh assembly
+of the tracked file. A mismatch fails the target and leaves both versions
+for inspection. ROCm 7.2 produces different bytes. No compiler version
+that reproduces the tracked kernel is established. See the
+[offload check](../../../../../docs/VERIFICATION.md#offload-regeneration).
 
 ```
 make blobs NASM=<nasm>          # every blob the server loads (this tree + ../, ../e24a, ../e24b, ../hc)
@@ -30,6 +48,17 @@ make server NASM=<nasm>         # serve/dsv41_server
 ```
 
 The server's blob search path is `BLOB_DIRS` in `Makefile`.
+
+The device server refuses nonzero `--par-enqueue`. Parallel enqueue is
+available only with fake KFD. Rebuild clients for the
+[64-bit restore handles](../../../../../serving/README.md#migration-for-restore-handles).
+Restoring a KV page does not restore a service after a queue fault.
+The [verification scope](../../../../../docs/VERIFICATION.md#scope-and-follow-up-prs)
+defers production live promotion and recovery beyond golden images (D1),
+end-to-end managed Qwen4 inference (D2), Gates 2–4 and protected evaluation
+and signing (D3), and checkpoint capture, restoration, service resumption
+and physical gfx1201 and gfx1250 bare-metal GPU qualification (D4) to
+follow-up PRs.
 
 Opt-in environment variables:
 - `DSV41_GEMM_TDM=8` selects WO_B with fused BF16 push for 17..64 rows.
@@ -159,7 +188,7 @@ Profiling, KTIME and broad overlap also disable matching. A short prompt
 using an ordinary plan can still qualify. Check the Lamport error flag and
 outputs when evaluating a new workload.
 
-## Kernel timings (gfx1250, one GPU, `gemm_test/test_gemm_gpu --bench 200`)
+## Historical kernel timings (gfx1250, one GPU, `gemm_test/test_gemm_gpu --bench 200`)
 
 | GEMM | Time | Bandwidth |
 |---|---|---|

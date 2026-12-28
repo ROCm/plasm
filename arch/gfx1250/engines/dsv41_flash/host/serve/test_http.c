@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -40,8 +41,7 @@ static int dial(uint16_t port) {
 }
 
 /* POST request q of the ground-truth set; returns the socket or -1 */
-static int send_req(uint16_t port, U q) {
-    const int f = dial(port);
+static int send_req(int f, U q) {
     if (f < 0) return -1;
     static char body[16384], req[20000];
     int n = snprintf(body, sizeof body, "{\"model\":\"m\",\"prompt_token_ids\":[");
@@ -90,9 +90,8 @@ static int expect_400(uint16_t port, const char *g) {
     return 0;
 }
 
-/* a long prompt (n ids, as AgentX's mean 219K): the body must be read and parsed whole (buffer growth),
- * then refused by the serve limits (400 "does not fit"), not by size; above HT_REQ_MAX it must be 413 */
-static int long_body(uint16_t port, U n, const char *want) {
+/* Even a multi-buffer prompt must be parsed before reporting the token counts. */
+static int long_body(uint16_t port, U n, const char *param) {
     const int f = dial(port);
     if (f < 0) return 1;
     const size_t cap = (size_t)n * 8 + 256;
@@ -108,59 +107,92 @@ static int long_body(uint16_t port, U n, const char *want) {
     size_t r = 0;   /* the reply may come in several writes (header, body): read to EOF */
     for (;;) { const ssize_t q = read(f, b + r, sizeof b - 1 - r); if (q <= 0) break; r += (size_t)q; }
     close(f);
-    if (!r || !strstr(b, want)) { printf("  client: %u-id body (%zu bytes): want %s, got %.200s\n", n, k, want, r ? b : "(no reply)"); bad = 1; }
+    char want[384];
+    snprintf(want, sizeof want,
+             "{\"error\":{\"message\":\"This model's maximum context length is 1008 tokens. "
+             "You requested %u input tokens and 8 output tokens.\",\"type\":\"invalid_request_error\","
+             "\"param\":\"%s\",\"code\":\"context_length_exceeded\"}}", n, param);
+    const char *json = strstr(b, "\r\n\r\n");
+    if (strncmp(b, "HTTP/1.1 400 ", 13) || !json || strcmp(json + 4, want)) {
+        printf("  client: %u-id body (%zu bytes): want %s, got %s\n", n, k, want, r ? b : "(no reply)"); bad = 1;
+    }
     free(body); free(req);
     return bad;
 }
 
-/* The fake model can finish an entire stream in a single client scheduling
- * interval. Synchronize the two timing-sensitive points after HTTP flush. */
-static int await_client(int fd, char want) {
+static int await_client(int fd, char expected) {
     struct pollfd p = {fd, POLLIN, 0};
-    char got;
-    return poll(&p, 1, 10000) == 1 && read(fd, &got, 1) == 1 && got == want;
+    char marker;
+    return poll(&p, 1, 10000) == 1 && read(fd, &marker, 1) == 1 && marker == expected;
+}
+
+enum { NB = 18 };
+
+/* The sender's write can complete before all connections are readable.
+ * Hold the fake engine until the HTTP front has handled the entire burst,
+ * so a fast completion cannot release a slot before request 18 arrives. */
+int __real_dsv41_serve_iteration(Dsv41Serve *, const char **);
+int __wrap_dsv41_serve_iteration(Dsv41Serve *s, const char **why) {
+    static int started;
+    if (!started) {
+        int submitted = 0;
+        for (int i = 0; i < HT_CONNS; ++i)
+            submitted += hs.c[i].fd >= 0 && (hs.c[i].state == 1 || hs.c[i].state == 4);
+        if (submitted < NB) return 0;
+        started = 1;
+    }
+    return __real_dsv41_serve_iteration(s, why);
 }
 
 static int client(uint16_t port, int ready) {
     enum { NC = 6 };
     int fd[NC], bad = 0;
-    for (U q = 0; q < NC; ++q) if ((fd[q] = send_req(port, q)) < 0) return 10;
+    /* a burst above the request slots (16): the extra requests wait in FIFO order, none is refused */
+    {
+        int b[NB];
+        for (U q = 0; q < NB; ++q) if ((b[q] = dial(port)) < 0) return 13;
+        for (U q = 0; q < NB; ++q) if (send_req(b[q], q % 6) < 0) return 13;
+        if (write(ready, "B", 1) != 1) return 14;
+        for (U q = 0; q < NB; ++q) bad |= check_stream(b[q], q % 6);
+    }
+    for (U q = 0; q < NC; ++q) if ((fd[q] = send_req(dial(port), q)) < 0) return 10;
     for (U q = 0; q < NC; ++q) bad |= check_stream(fd[q], q);
     /* bad requests: no prompt, negative Content-Length */
     bad |= expect_400(port, "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
     bad |= expect_400(port, "POST /v1/completions HTTP/1.1\r\nContent-Length: -5\r\n\r\n{}");
-    bad |= long_body(port, 300000, "does not fit");   /* ~2.1 MB: parsed (was 413 / reset at the old 1 MiB cap) */
+    bad |= long_body(port, 300000, "prompt_token_ids");   /* ~2.1 MB */
+    bad |= long_body(port, 1001, "max_tokens");            /* one token over the limit with output */
     /* above HT_REQ_MAX: refused from the header, before any body byte is buffered */
     bad |= expect_400(port, "POST /v1/completions HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n{}");
     /* hang up mid-stream (request 3, 60 tokens), then a new client must get an exact stream while
      * the dropped request is still in its slot */
     {
-        const int f = send_req(port, 3);
+        const int f = send_req(dial(port), 3);
         if (f < 0) return 11;
-        char b[4096] = {0};
+        char b[4096];
         size_t n = 0;
+        int received = 0;
         while (n < sizeof b - 1) {
             const ssize_t r = read(f, b + n, sizeof b - 1 - n);
             if (r <= 0) break;
             n += (size_t)r; b[n] = 0;
-            if (strstr(b, "data: {")) break;
+            if (strstr(b, "data: {")) { received = 1; break; }
         }
-        if (!strstr(b, "data: {")) return 14;
-        close(f);
-        const int g = send_req(port, 4);
+        if (close(f) || !received || write(ready, "D", 1) != 1) return 15;
+        close(ready);
+        const int g = send_req(dial(port), 4);
         if (g < 0) return 12;
-        if (write(ready, "D", 1) != 1) return 15;   /* dropped and replacement sent */
         bad |= check_stream(g, 4);
     }
-    /* a burst above the request slots (16): the extra requests wait in FIFO order, none is refused */
-    {
-        enum { NB = 18 };
-        int b[NB];
-        for (U q = 0; q < NB; ++q) if ((b[q] = send_req(port, q % 6)) < 0) return 13;
-        if (write(ready, "B", 1) != 1) return 16;   /* all 18 fit in the listen backlog */
-        for (U q = 0; q < NB; ++q) bad |= check_stream(b[q], q % 6);
-    }
     return bad;
+}
+
+static int poll_once(int timeout, const char **why) {
+    /* Each poll runs at most one synchronous iteration. The HTTP checks
+     * consume streams, so completed packet logs can be reused even if a
+     * slow client stretches the test over many more steps. */
+    fake_n = fake_kicks = 0;
+    return dsv41_http_poll(&hs, timeout, why);
 }
 
 int main(int argc, char **argv) {
@@ -188,45 +220,62 @@ int main(int argc, char **argv) {
     hs.read_budget = rb ? strtoull(rb, NULL, 0) : 0;
     http_emit = sv.emit; sv.emit = count_emit;
     fflush(stdout);
-    int ready[2], phase = 0;
-    if (pipe(ready)) { perror("pipe"); return 1; }
+    /* Match the server on disconnect. Queue the entire burst before
+     * starting the event loop so a fast host cannot drain it early. */
+    int ready[2];
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || pipe(ready)) return 1;
+    const pid_t parent = getpid();
     const pid_t pid = fork();
-    if (pid < 0) { perror("fork"); return 1; }
-    if (pid == 0) { close(ready[0]); const int rc = client(hs.port, ready[1]); fflush(stdout); _exit(rc); }
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        /* The inherited listener can keep the client blocked on a dead
+         * server. Check for parent death before the signal was armed. */
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(16);
+        close(ready[0]);
+        const int rc = client(hs.port, ready[1]);
+        fflush(stdout);
+        _exit(rc);
+    }
     close(ready[1]);
-    signal(SIGPIPE, SIG_IGN);   /* as in dsv41_server_main, a client can close during flush */
-    int status = -1, polls = 0;
+    if (!await_client(ready[0], 'B')) {
+        close(ready[0]);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return 1;
+    }
+    int status = -1, polls = 0, disconnected = 0;
     for (; polls < 200000; ++polls) {
-        if (dsv41_http_poll(&hs, 5, &why) < 0) {
+        if (poll_once(5, &why) < 0) {
             printf("  poll: %s\n", why); ++fails;
             kill(pid, SIGKILL); waitpid(pid, &status, 0);   /* never leave the client blocked */
             break;
         }
-        /* Stop after the first event of the second request 3 and again after
-         * the replacement stream closes. Do not advance the fake scheduler
-         * until the client has closed the socket or sent the entire burst. */
-        if ((!phase && toks_of[3] > gen[3]) || (phase == 1 && hs.served == 7)) {
-            if (!await_client(ready[0], phase ? 'B' : 'D')) {
-                printf("  client synchronization failed at phase %d\n", phase); ++fails;
-                kill(pid, SIGKILL); waitpid(pid, &status, 0);
+        /* Poll flushes the first token batch before returning. After four full
+         * streams for request 3, let the client close the fifth before the
+         * next generation step, even when the client is slow to get CPU time. */
+        if (!disconnected && toks_of[3] > 4 * gen[3]) {
+            if (!await_client(ready[0], 'D')) {
+                printf("  client did not close after the first stream data\n");
+                ++fails;
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
                 break;
             }
-            ++phase;
+            disconnected = 1;
         }
         if (waitpid(pid, &status, WNOHANG) == pid) {
-            for (int k = 0; k < 64; ++k) if (dsv41_http_poll(&hs, 1, &why) < 0) break;   /* drain the dropped request */
+            for (int k = 0; k < 64; ++k) if (poll_once(1, &why) < 0) break;   /* drain the dropped request */
             break;
         }
     }
-    if (polls == 200000) { kill(pid, SIGKILL); waitpid(pid, &status, 0); printf("  client timed out\n"); ++fails; }
     close(ready[0]);
-    CHECK(phase == 2, "client phases completed %d", phase);
+    CHECK(disconnected, "no mid-stream disconnect");
+    if (polls == 200000) { kill(pid, SIGKILL); waitpid(pid, &status, 0); printf("  client timed out\n"); ++fails; }
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "client status %d", status);
     printf("http: port %u, %d polls, %llu streams served, %llu steps, acceptance %.2f\n", hs.port, polls,
            (unsigned long long)hs.served, (unsigned long long)sv.steps, sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0);
     CHECK(hs.served == 25, "served %llu streams (6 + 1 after the hang-up + 18 burst)", (unsigned long long)hs.served);
-    /* one refusal: the 300K-id prompt does not fit this test server (it must be parsed, then refused) */
-    CHECK(hs.queued >= 2 && hs.rejected == 1, "burst: %llu queued, %llu refused", (unsigned long long)hs.queued, (unsigned long long)hs.rejected);
+    CHECK(hs.queued >= 2 && hs.rejected == 2, "burst: %llu queued, %llu refused", (unsigned long long)hs.queued, (unsigned long long)hs.rejected);
     CHECK(hs.hangups == 1, "hang-ups %llu", (unsigned long long)hs.hangups);
     /* the 2.1 MB body: several reads in one poll, not one 64 KiB..1 MiB buffer per engine step */
     /* each extra read takes at least 1 byte of the budget: a 1-byte budget reaches 2 reads, 2+ bytes reach 3 */

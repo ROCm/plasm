@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; gfx1201 multi-GPU direct PM4 driver. One host producer, one queue per GPU.
 ; SysV x86-64: rdi, rsi, rdx, rcx, r8, r9 -> rax; preserves rbx, rbp, r12-r15.
@@ -33,7 +36,7 @@
 ;   keep them stable through sync. All enqueue variants return 0 / -1.
 ; kfd_mgpu_kick(edi=gpu), kfd_mgpu_kick_all(): publish queued packets.
 ; kfd_mgpu_sync(edi=gpu), kfd_mgpu_sync_all() -> 0 / -1. Kick and wait on
-;   RELEASE_MEM fences. Ring and fence timeouts (15 s) latch until teardown.
+;   RELEASE_MEM fences. Sampled 15 s ring and fence timeouts latch until teardown.
 ; kfd_mgpu_fini(): destroy queues and release allocations. KFD binds the
 ;   process VM to a DRM file, not its minor: retain one close-on-exec render
 ;   fd per acquired GPU for re-init (kfd_chardev.c: kfd_ioctl_acquire_vm).
@@ -109,6 +112,7 @@ GpuCtx:
     .io_links:      resd 1
     .p2p_links:     resd 1
     .peer_from:     resd 1
+    .last_fixed_lds: resd 1              ; validated static bytes for last_desc
     .padding:       resb 256 - ($ - GpuCtx)
 GpuCtx_size equ $ - GpuCtx
 
@@ -261,15 +265,18 @@ append_decimal:
     ret
 
 format_gpu:
+    sub rsp,8
     lea rdi,[path]
     APPEND m_gpu
     mov eax,[rbp+GpuCtx.rank]
     call append_decimal
     APPEND m_node
     mov eax,[rbp+GpuCtx.node]
+    add rsp,8
     jmp append_decimal
 
 print_gpu:
+    sub rsp,8
     call format_gpu
     APPEND m_id
     mov eax,[rbp+GpuCtx.gpu_id]
@@ -286,24 +293,27 @@ print_gpu:
     cmovne rsi,rax
     call append_string
     lea rdi,[path]
+    add rsp,8
     jmp kfd_print_str
 
 print_error:
     push rax
-    push rsi
+    sub rsp,16
+    mov [rsp],rsi
     call format_gpu
     APPEND m_error
-    pop rsi
+    mov rsi,[rsp]
+    add rsp,16
     call append_string
-    pop rax
+    mov rax,[rsp]
     test rax,rax
     jns .newline
-    push rax
     APPEND m_errno
-    pop rax
+    mov rax,[rsp]
     neg rax
     call append_decimal
 .newline:
+    add rsp,8
     mov word [rdi],10
     lea rdi,[path]
     jmp kfd_print_str
@@ -356,7 +366,9 @@ node_path:
     jmp append_string
 
 read_node:
+    sub rsp,8
     call node_path
+    add rsp,8
 read_properties:
     lea rdi,[path]
     lea rsi,[properties]
@@ -373,7 +385,9 @@ property:
     lea rdi,[properties]
     lea rdx,[properties+4096]
     mov r8d,10
+    sub rsp,8
     call find_key
+    add rsp,8
     test rax,rax
     jz .absent
     mov rdi,rax
@@ -431,6 +445,7 @@ parse_decimal:
     ret
 
 probe_node:
+    sub rsp,8
     lea rsi,[p_id]
     call read_node
     test rax,rax
@@ -485,9 +500,11 @@ probe_node:
     cmp eax,1
     sete [rbp+GpuCtx.large_bar]
     mov eax,1
+    add rsp,8
     ret
 .skip:
     xor eax,eax
+    add rsp,8
     ret
 
 scan_links:
@@ -700,6 +717,9 @@ fence_render_vm:
     lea rax,[rbx+VM_SYNCOBJ]
     mov [rbx+VM_WAIT],rax
     call deadline
+    lea rsi,[m_drm_SYNCOBJ_WAIT]
+    test rax,rax
+    js .out
     mov [rbx+VM_WAIT+8],rax
     mov dword [rbx+VM_WAIT+16],1
 .update:
@@ -1185,7 +1205,9 @@ kfd_mgpu_alloc_shared:
     xor edi,edi
     mov edx,KFD_ALLOC_GTT_EXEC
     mov r8d,[gpu_count]
+    sub rsp,8
     call allocate
+    add rsp,8
     test rax,rax
     jz allocation_failed
     mov rdx,rax
@@ -1228,7 +1250,9 @@ allocate:
     and r12,-0x10000
     mov ecx,edx
     mov rdx,r13
+    sub rsp,8
     call alloc_at
+    add rsp,8
     test rax,rax
     jz .fail
     mov [rbx],r12
@@ -1249,16 +1273,51 @@ monotonic_ns:
     mov rsi,rsp
     mov eax,SYS_clock_gettime
     syscall
+    test rax,rax
+    jnz .bad
+    cmp qword [rsp],0
+    jl .bad
+    cmp qword [rsp+8],1000000000
+    jae .bad
     imul rax,[rsp],1000000000
+    jo .bad
     add rax,[rsp+8]
+    jo .bad
     add rsp,16
     ret
-
-deadline:
-    call monotonic_ns
-    mov r11,15000000000
-    add rax,r11
+.bad:
+    add rsp,16
+    mov rax,-1
     ret
+
+%define MGPU_WAIT_NS 15000000000
+deadline:
+    sub rsp,8
+    call monotonic_ns
+    add rsp,8
+    test rax,rax
+    js .bad
+    mov r11,MGPU_WAIT_NS
+    add rax,r11
+    jno .out
+.bad:
+    mov rax,-1
+.out:
+    ret
+
+; An observed interval is open iff 0 < deadline - now <= duration.
+; Reject clock errors and samples earlier than the starting sample.
+%macro MGPU_BEFORE 2
+    call monotonic_ns
+    test rax,rax
+    js %2
+    mov r11,%1
+    sub r11,rax
+    dec r11
+    mov rax,MGPU_WAIT_NS
+    cmp r11,rax
+    jae %2
+%endmacro
 
 latch_timeout:
     mov dword [rbp+GpuCtx.failed],1
@@ -1273,11 +1332,17 @@ reserve_ring:
     cmp dword [rbp+GpuCtx.failed],0
     jne .fail
     mov r10,[rbp+GpuCtx.wptr]
+    ; Even with a cached limit, keep room for 63 pad words and a full group.
+    cmp r10,-(2*RESERVE_DWORDS)
+    ja .exhausted
     cmp r10,[rbp+GpuCtx.limit]
     jbe .ready
+    sub rsp,8
     call refresh_limit
-    jnc .ready
+    jnc .restore
     call wait_space
+.restore:
+    lea rsp,[rsp+8]             ; preserve the reservation carry
     jc .fail
 .ready:
     mov eax,r10d
@@ -1296,6 +1361,8 @@ reserve_ring:
     lea rbx,[rbx+rax*4]
     clc
     ret
+.exhausted:
+    mov dword [rbp+GpuCtx.failed],1
 .fail:
     stc
     ret
@@ -1309,6 +1376,10 @@ refresh_limit:
     sub r11d,eax
     jc .full
     add r11,r10
+    jnc .cache
+    mov r11,-1                     ; the counter bound now dominates
+    clc
+.cache:
     mov [rbp+GpuCtx.limit],r11
 .full:
     ret
@@ -1320,25 +1391,34 @@ wait_space:
     push rcx
     push r8
     push r9
+    sub rsp,8
     call kfd_mgpu_kick_all
     call deadline
+    test rax,rax
+    js .timeout
     mov r9,rax
     mov r10,[rbp+GpuCtx.wptr]
     xor r8d,r8d
 .wait:
     call refresh_limit
-    jnc .done
+    jnc .ready
     pause
     inc r8d
+    jz .timeout
     test r8d,4095
     jnz .wait
-    call monotonic_ns
-    cmp rax,r9
-    jb .wait
+    MGPU_BEFORE r9,.timeout
+    jmp .wait
+.ready:
+    MGPU_BEFORE r9,.timeout
+    clc
+    jmp .done
+.timeout:
     lea rsi,[m_ring_timeout]
     call latch_timeout
     stc
 .done:
+    lea rsp,[rsp+8]             ; return carry from refresh or timeout
     pop r9
     pop r8
     pop rcx
@@ -1380,13 +1460,28 @@ enqueue:
     push rbp
     push rbx
     push r12
+    sub rsp,16
     GET_CTX rbp,edi
     mov edi,r11d
     mov r12,rdx
     test rsi,rsi
     jz .bad_dispatch
-    test r8d,r8d
-    jz .bad_dispatch
+    lea eax,[r8-1]
+    cmp eax,1023
+    ja .bad_dispatch
+    test r8d,31
+    jnz .bad_dispatch
+    cmp r9d,65536
+    ja .bad_dispatch
+    ; The per-device register cache requires an immutable host descriptor.
+    mov eax,[rbp+GpuCtx.last_fixed_lds]
+    cmp rsi,[rbp+GpuCtx.last_desc]
+    je .fixed_ok
+    mov eax,[rsi]
+    cmp eax,65536
+    ja .bad_dispatch
+.fixed_ok:
+    mov [rsp],eax
     test ecx,ecx
     jz .bad_dispatch
     mov eax,ecx
@@ -1415,6 +1510,8 @@ enqueue:
     cmp r9d,[rbp+GpuCtx.last_lds]
     je .args
 .update:
+    mov eax,[rsp]
+    mov [rbp+GpuCtx.last_fixed_lds],eax
     mov [rbp+GpuCtx.last_desc],rsi
     mov [rbp+GpuCtx.last_lds],r9d
     mov edi,[arena_count]
@@ -1438,12 +1535,11 @@ enqueue:
     mov dword [rbx],0xC0027602
     mov dword [rbx+4],SH_COMPUTE_PGM_LO
     mov [rbx+8],rax
-    mov eax,[rsi]
+    mov eax,[rsp]
     cmp r9d,eax
     cmova eax,r9d
     add eax,511
     shr eax,9
-    and eax,0x1ff
     shl eax,15
     mov edx,[rsi+0x34]
     and edx,~(0x1ff << 15)
@@ -1493,6 +1589,7 @@ enqueue:
 .fail:
     mov rax,-1
 .out:
+    add rsp,16
     pop r12
     pop rbx
     pop rbp
@@ -1605,6 +1702,9 @@ sync_range:
     call kfd_mgpu_kick_all
 .start:
     call deadline
+    mov r9,r12
+    test rax,rax
+    js .timeout
     mov r14,rax
     xor ebx,ebx
 .poll:
@@ -1622,11 +1722,12 @@ sync_range:
     jz .complete
     pause
     inc ebx
+    jz .timeout
     test ebx,4095
     jnz .poll
-    call monotonic_ns
-    cmp rax,r14
-    jb .poll
+    MGPU_BEFORE r14,.timeout
+    jmp .poll
+.timeout:
     mov rbp,r9
     lea rsi,[m_sync_timeout]
     call latch_timeout
@@ -1634,6 +1735,8 @@ sync_range:
     mov rax,-1
     jmp .out
 .complete:
+    mov r9,r12
+    MGPU_BEFORE r14,.timeout
     lfence
 .reset:
     mov dword [r12+GpuCtx.queued],0
