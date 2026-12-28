@@ -140,10 +140,10 @@ $(PLAN)/plan_all.o:
 	$(MAKE) -C ../smoke kfd_mgpu.o
 
 test_code_copies: test_code_copies.c fake_kfd.c fake_kfd.h $(ENGINE)
-	$(CC) $(CFLAGS) -o $@ test_code_copies.c fake_kfd.c $(OBJS) -lm -lpthread
+	$(CC) $(CFLAGS) -DFAKE_KFD -o $@ test_code_copies.c fake_kfd.c $(OBJS) -lm -lpthread
 
 test_lamport: test_lamport.c fake_kfd.c fake_kfd.h $(ENGINE)
-	$(CC) $(CFLAGS) -o $@ test_lamport.c fake_kfd.c $(OBJS) -lm -lpthread
+	$(CC) $(CFLAGS) -DFAKE_KFD -o $@ test_lamport.c fake_kfd.c $(OBJS) -lm -lpthread
 
 test_engine: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
 	$(CC) $(CFLAGS) -o $@ test_engine.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
