@@ -40,7 +40,7 @@ runs:
 
     - name: Cache NASM
       id: nasm-cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/nasm
         key: nasm-${{ inputs.nasm-version }}-${{ runner.os }}-${{ runner.arch }}
@@ -57,7 +57,7 @@ runs:
 
     - name: Cache ROCm tools
       id: rocm-cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/rocm
         key: rocm-therock-${{ inputs.rocm-version }}-${{ inputs.rocm-family }}-${{ runner.os }}-${{ runner.arch }}-v2
