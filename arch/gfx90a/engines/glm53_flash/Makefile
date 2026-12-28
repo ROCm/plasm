@@ -1,8 +1,12 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx90a/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
 ARCH ?= gfx90a
 
+.DELETE_ON_ERROR:
 GLM_KERNELS := \
 	k_glm_rmsnorm_bf16w \
 	k_glm_hc_sinkhorn \
@@ -47,10 +51,11 @@ $(BUILD)/glm53_main_90a.o: glm53_main_90a.asm glm53_consts.inc $(ROOT)/arch/gfx9
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx90a/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/glm53_flash_gfx90a_kfd: $(BUILD)/glm53_main_90a.o $(BUILD)/safetensors_glm53_90a.o $(BUILD)/kfd.o
-	ld -static -nostdlib -o $@ $^
-	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
+	ld -static -nostdlib -z noexecstack -o $@ $^
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
-verify-isa: $(ALL_BINS)
+verify-isa: $(ALL_BINS) $(BUILD)/glm53_main_90a.o $(BUILD)/kfd.o
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/glm53_main_90a.o
 	@OBJDUMP=$${LLVM_OBJDUMP:-$$(command -v llvm-objdump || echo /opt/rocm/llvm/bin/llvm-objdump)}; \
 	PASS=0; TOTAL=0; \
 	for b in $(ALL_BINS); do \

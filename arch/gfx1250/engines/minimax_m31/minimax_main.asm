@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/minimax_m31/minimax_main.asm
 ; Zero-libc Static ELF64 TP4/EP4 or TP8/EP8 Inference Engine for MiniMax M3.1 Flash
@@ -47,7 +50,7 @@ extern g_st_dry_run
 %define KSLOT_SIZE              0x1000          ; 4096 B per kernel slot
 %define N_KERNELS               17
 %define KCODE_TOTAL             (N_KERNELS * KSLOT_SIZE)
-%define KCODE_ALLOC             (KCODE_TOTAL + 4096) ; +4096 B executable guard pad!
+%define KCODE_ALLOC             (KCODE_TOTAL + 4096) ; +4096 B executable guard pad
 
 ; Kernel slot IDs
 %define KID_EMBED               0
@@ -324,6 +327,7 @@ parse_u32:
 
 ; Parse comma-separated prompt IDs from rdi
 parse_prompt_csv:
+    sub rsp,8
     xor r9d,r9d
     lea r8,[g_prompt_ids]
 .lp:
@@ -357,6 +361,7 @@ parse_prompt_csv:
     syscall
 .store:
     mov [g_n_prompt],r9d
+    lea rsp,[rsp+8]
     ret
 
 ; Reset per-GPU kernarg cursors
@@ -384,9 +389,12 @@ karg_alloc:
     mov r8,[r8 + rdi*8]
     add r8,SZ_KARG_RING
     cmp rdx,r8
-    ja replay_error
+    ja .overflow
     mov [rcx + rdi*8],rdx
     ret
+.overflow:
+    sub rsp,8
+    jmp replay_error
 
 ; kdesc_va(edi=kid) -> rax = g_kcode_va + kid * KSLOT_SIZE
 kdesc_va:
@@ -420,6 +428,7 @@ kdesc_va:
 ; Enqueues k_lamport_ar_8gpu_res: g_hidden[gpu] += sum_r in_local_r
 ; ============================================================================
 emit_lamport_ar_safe:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -479,6 +488,7 @@ emit_lamport_ar_safe:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -486,6 +496,7 @@ emit_lamport_ar_safe:
 ; Records the entire 60-layer + embed + lm_head + argmax AQL stream once per GPU.
 ; ============================================================================
 record_step_ib:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -503,7 +514,7 @@ record_step_ib:
     mov edx,SZ_IB_BUF
     call kfd_mgpu_ib_begin
 
-    ; 1. Embedding lookup (first packet -> auto-upgraded to SYS by kfd_mgpu_enqueue!)
+    ; 1. Embedding lookup (first packet -> auto-upgraded to SYS by kfd_mgpu_enqueue)
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -514,7 +525,7 @@ record_step_ib:
     lea rcx,[g_embed_tokens_vram]
     mov r8,[rcx + rbx*8]
     mov [rdx + 0x08],r8
-    mov dword [rdx + 0x10],0    ; patched per step!
+    mov dword [rdx + 0x10],0    ; patched per step
     mov dword [rdx + 0x14],MM_HIDDEN
     lea r8,[rdx + 0x10]
     lea rcx,[g_patch_tok]
@@ -603,7 +614,7 @@ record_step_ib:
     call kfd_mgpu_enqueue_norel
 
 %else
-    ; --- 2b. Q, K, V MXFP8 GEMVs (K & V run concurrently via NOBAR_NOREL!) ---
+    ; --- 2b. Q, K, V MXFP8 GEMVs (K & V run concurrently via NOBAR_NOREL) ---
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -705,7 +716,7 @@ record_step_ib:
     mov [rdx + 0x28],r8
     mov r8,[r13 + MiniMaxLayer.k_norm]
     mov [rdx + 0x30],r8
-    mov dword [rdx + 0x38],0    ; pos: patched per step!
+    mov dword [rdx + 0x38],0    ; pos: patched per step
     mov dword [rdx + 0x3C],MM_Q_PER_GPU
     mov dword [rdx + 0x40],MM_KV_PER_GPU
     lea r8,[rdx + 0x38]
@@ -737,7 +748,7 @@ record_step_ib:
     mov [rdx + 0x10],r8
     mov r8,[r13 + MiniMaxLayer.kv_cache_v]
     mov [rdx + 0x18],r8
-    mov dword [rdx + 0x20],0    ; pos: patched per step!
+    mov dword [rdx + 0x20],0    ; pos: patched per step
     mov dword [rdx + 0x24],MM_Q_PER_GPU
     mov dword [rdx + 0x28],MM_KV_PER_GPU
     ; SPX patches this count as the context changes. DPX keeps one split.
@@ -869,12 +880,12 @@ record_step_ib:
     mov rsi,rax
     mov edi,ebx
     mov ecx,r14d
-    shl ecx,7                   ; M * 128 (4 waves/WG!)
+    shl ecx,7                   ; M * 128 (4 waves/WG)
     mov r8d,128
     mov r9d,32
     call kfd_mgpu_enqueue_norel
 
-    ; If MoE layer: launch Router F32 GEMV concurrently (NOBAR_NOREL) with Shared Gate+Up!
+    ; If MoE layer: launch Router F32 GEMV concurrently (NOBAR_NOREL) with Shared Gate+Up
     cmp dword [r13 + MiniMaxLayer.is_moe],0
     je .mlp_down
 
@@ -903,7 +914,7 @@ record_step_ib:
 
 .mlp_down:
     ; Dense / Shared Down Proj [6144, r14d] -> local VRAM g_p_ffn[ebx]
-    ; (barrier waits for BOTH shared gate+up AND router GEMV!)
+    ; (barrier waits for BOTH shared gate+up AND router GEMV)
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -933,7 +944,7 @@ record_step_ib:
     cmp dword [r13 + MiniMaxLayer.is_moe],0
     je .ffn_ar
 
-    ; Router Top-4 runs concurrently (NOBAR_NOREL) with Shared Down Proj!
+    ; Router Top-4 runs concurrently (NOBAR_NOREL) with Shared Down Proj
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -1085,7 +1096,7 @@ record_step_ib:
     xor r9d,r9d
     call kfd_mgpu_enqueue_norel
 
-    ; Local argmax over the local logits -> SYS release so host sees result!
+    ; Local argmax over the local logits -> SYS release so host sees result
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -1165,6 +1176,7 @@ record_step_ib:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ============================================================================
@@ -1281,6 +1293,7 @@ forward_one_token:
 ; Replay [r12d, r13d) in dwords on all ranks. sync_all appends a system
 ; barrier and kicks the queues. The normal path calls this once per token.
 replay_range:
+    sub rsp,8
     xor ebx,ebx
 .rank:
     mov edi,ebx
@@ -1297,12 +1310,14 @@ replay_range:
     call kfd_mgpu_sync_all
     test rax,rax
     jnz sync_error
+    lea rsp,[rsp+8]
     ret
 
 ; Replay the same packets in smaller ranges for optional phase timings
 ; and layer dumps. Only split before a barrier packet, never inside a
 ; group of concurrent dispatches. r14d is the end of this token's stream.
 replay_diagnostic:
+    sub rsp,8
     TIME_MARK -1
     xor r13d,r13d
     xor r15d,r15d               ; two reductions per layer
@@ -1354,6 +1369,7 @@ replay_diagnostic:
     call replay_range
     TIME_MARK 4
 .done:
+    lea rsp,[rsp+8]
     ret
 
 replay_error:
@@ -1801,9 +1817,11 @@ _start:
     jnz .run_decode
     xor edi,edi
 .exit_fini:
+    sub rsp,8
     push rdi
     call kfd_mgpu_fini
     pop rdi
+    lea rsp,[rsp+8]
 .exit:
     mov eax,SYS_exit_group
     syscall

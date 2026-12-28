@@ -1,17 +1,29 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # DSv4.1 KV offload copy kernel + backend (E4 engine side). `test` and `blob` are CPU only.
 NASM ?= nasm
 CLANG ?= /opt/rocm/llvm/bin/clang++
-FLAGS = -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output -nogpulib -D__HIPCC_RTC__
+FLAGS = -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output
 
 test: test_kv_xfer k_dsv41_seg_copy.bin
 	./test_kv_xfer k_dsv41_seg_copy.bin
 
 blob: k_dsv41_seg_copy.bin
 
-k_dsv41_seg_copy.bin: dsv41_seg_copy.cpp dsv41_seg_copy.h header.txt
-	$(CLANG) $(FLAGS) -c dsv41_seg_copy.cpp -o seg_copy.co
-	cd .. && NASM=$(NASM) python3 -I ../../../tools/co2plasm.py offload/seg_copy.co k_dsv41_seg_copy \
-	    offload/k_dsv41_seg_copy.asm --blob offload/k_dsv41_seg_copy.bin --header offload/header.txt --verify
+k_dsv41_seg_copy.bin: k_dsv41_seg_copy.asm
+	$(NASM) -f bin $< -o $@
+
+# A compiler change can alter both descriptor and instructions. Compare
+# freshly assembled bytes without replacing either deployed input.
+regen: dsv41_seg_copy.cpp dsv41_seg_copy.h header.txt k_dsv41_seg_copy.asm
+	@set -eu; mkdir -p build; out=$$(mktemp -d build/regen.XXXXXXXX); \
+	echo "Segment copy trial in $$out"; \
+	$(CLANG) $(FLAGS) -c dsv41_seg_copy.cpp -o "$$out/seg_copy.co"; \
+	NASM=$(NASM) python3 -I ../../../../tools/co2plasm.py "$$out/seg_copy.co" k_dsv41_seg_copy \
+	    "$$out/k_dsv41_seg_copy.asm" --blob "$$out/k_dsv41_seg_copy.bin" --header header.txt --verify; \
+	$(NASM) -f bin k_dsv41_seg_copy.asm -o "$$out/committed.bin"; \
+	cmp "$$out/committed.bin" "$$out/k_dsv41_seg_copy.bin"
 
 seg_copy_cpu.o: dsv41_seg_copy.cpp dsv41_seg_copy.h
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -DSEG_CPU -c -o $@ dsv41_seg_copy.cpp
@@ -30,4 +42,4 @@ test_kv_xfer_gpu: test_kv_xfer.c dsv41_kv_xfer.c dsv41_kv_xfer.h dsv41_restore_f
 gpu: test_kv_xfer_gpu k_dsv41_seg_copy.bin
 	./test_kv_xfer_gpu k_dsv41_seg_copy.bin
 
-.PHONY: test blob gpu ../smoke/kfd_mgpu.o
+.PHONY: test blob regen gpu ../smoke/kfd_mgpu.o

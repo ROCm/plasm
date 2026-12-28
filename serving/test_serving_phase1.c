@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/test_serving_phase1.c
  * Exhaustive Unit & 100,000-Op Soak Test Suite for plasm-serve Phase 1:
@@ -92,7 +95,7 @@ _Static_assert(offsetof(RadixTree, stat_evictions) == 0x70, "RadixTree.stat_evic
 /* Extern NASM functions (paged_kv.asm) */
 extern void     kv_pool_init(KvPool *pool, uint32_t num_pages, void *mem_arena);
 extern int32_t  kv_pool_alloc(KvPool *pool);
-extern void     kv_pool_retain(KvPool *pool, uint32_t page_id);
+extern uint32_t __attribute__((warn_unused_result)) kv_pool_try_retain(KvPool *pool, uint32_t page_id);
 extern int32_t  kv_pool_release(KvPool *pool, uint32_t page_id);
 extern uint32_t kv_pool_free_count(const KvPool *pool);
 extern uint32_t kv_hybrid_evict_swa_window(KvPool *swa_pool, uint32_t *swa_block_table, uint32_t seq_len);
@@ -105,7 +108,7 @@ extern uint32_t radix_match_prefix(RadixTree *tree, const uint32_t *tokens, uint
                                    uint32_t *out_last_node);
 extern int32_t  radix_insert(RadixTree *tree, const uint32_t *tokens, uint32_t n_tokens,
                              const uint32_t *full_pages, const uint32_t *swa_pages);
-extern void     radix_pin_path(RadixTree *tree, uint32_t node_id);
+extern uint32_t __attribute__((warn_unused_result)) radix_try_pin_path(RadixTree *tree, uint32_t node_id);
 extern void     radix_unpin_path(RadixTree *tree, uint32_t node_id);
 extern uint32_t radix_evict_lru(RadixTree *tree, uint32_t need_full_pages, uint32_t need_swa_pages);
 
@@ -214,14 +217,28 @@ static void test1_paged_kv_and_swa_eviction(void) {
     assert(kv_pool_free_count(&full_pool) == 0);
     assert(kv_pool_alloc(&full_pool) == -1);
 
+    /* Saturation must preserve every existing reference and the free list. */
+    for (uint32_t n = 1; n < UINT16_MAX; n++)
+        assert(kv_pool_try_retain(&full_pool, 0) == 1);
+    assert(full_pool.ref_cnt[0] == UINT16_MAX);
+    assert(kv_pool_try_retain(&full_pool, 0) == 0);
+    assert(full_pool.ref_cnt[0] == UINT16_MAX);
+    assert(kv_pool_free_count(&full_pool) == 0);
+    for (uint32_t n = 1; n < UINT16_MAX; n++)
+        assert(kv_pool_release(&full_pool, 0) == 0);
+    assert(full_pool.ref_cnt[0] == 1);
+    assert(kv_pool_free_count(&full_pool) == 0);
+
     /* Retain / release refcounting + double-free & OOB guards */
-    kv_pool_retain(&full_pool, (uint32_t)pages[7]);
-    kv_pool_retain(&full_pool, (uint32_t)pages[7]);
+    assert(kv_pool_try_retain(&full_pool, (uint32_t)pages[7]) == 1);
+    assert(kv_pool_try_retain(&full_pool, (uint32_t)pages[7]) == 1);
     assert(full_pool.ref_cnt[7] == 3);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 1);
     assert(kv_pool_release(&full_pool, (uint32_t)pages[7]) == 0); /* double-free guard */
+    assert(kv_pool_try_retain(&full_pool, (uint32_t)pages[7]) == 0);
+    assert(kv_pool_try_retain(&full_pool, RADIX_NULL) == 0);
     assert(kv_pool_release(&full_pool, RADIX_NULL) == 0);         /* RADIX_NULL guard */
     assert(kv_pool_release(&full_pool, N_FULL + 10) == 0);        /* OOB guard */
     assert(kv_pool_free_count(&full_pool) == 1);
@@ -271,7 +288,7 @@ static void test1_paged_kv_and_swa_eviction(void) {
         }
     }
 
-    /* At seq_len = 8192: 512 Full pages alive, only 128 SWA pages alive (384 evicted = 75% savings!) */
+    /* At seq_len = 8192: 512 Full pages alive, only 128 SWA pages alive (384 evicted) */
     assert(full_pool.alloc_count == 512);
     assert(swa_pool.alloc_count == 128);
     assert(total_swa_evicted == 384);
@@ -341,7 +358,7 @@ static void test2_prefix_match_and_branching(void) {
     for (uint32_t i = 48; i < 128; i++) tokB[i] = 5000u + i;
     for (uint32_t p = 0; p < 3; p++) {
         fullB[p] = fullA[p];
-        /* Refill SWA on page 0..1! */
+        /* Refill SWA on page 0..1 */
         swaB[p]  = (p < 2) ? (uint32_t)kv_pool_alloc(&swa_pool) : swaA[p];
     }
     for (uint32_t p = 3; p < 8; p++) {
@@ -409,7 +426,7 @@ static void test3_cow_pin_protection(void) {
     kv_pool_init(&swa_pool, N_PAGES, swa_arena);
     assert(radix_init(&tree, MAX_NODES, HASH_CAP, radix_arena, &full_pool, &swa_pool) == 0);
 
-    /* Insert 4 disjoint branches of 8 pages each (fills all 32 pages!) */
+    /* Insert 4 disjoint branches of 8 pages each (fills all 32 pages) */
     uint32_t toks[4][128];
     int32_t  leaves[4];
     for (uint32_t b = 0; b < 4; b++) {
@@ -430,13 +447,13 @@ static void test3_cow_pin_protection(void) {
     assert(kv_pool_free_count(&swa_pool) == 0);
     verify_invariants(&tree);
 
-    /* Pin branch 0 (twice, simulating 2 concurrent CoW readers!) and branch 2 (once) */
-    radix_pin_path(&tree, (uint32_t)leaves[0]);
-    radix_pin_path(&tree, (uint32_t)leaves[0]);
-    radix_pin_path(&tree, (uint32_t)leaves[2]);
+    /* Pin branch 0 (twice, simulating 2 concurrent CoW readers) and branch 2 (once) */
+    assert(radix_try_pin_path(&tree, (uint32_t)leaves[0]) == 1);
+    assert(radix_try_pin_path(&tree, (uint32_t)leaves[0]) == 1);
+    assert(radix_try_pin_path(&tree, (uint32_t)leaves[2]) == 1);
     verify_invariants(&tree);
 
-    /* Extreme LRU eviction pressure: request all 32 pages! */
+    /* LRU eviction pressure: request all 32 pages */
     uint32_t ev = radix_evict_lru(&tree, N_PAGES, N_PAGES);
     assert(ev == 16); /* Only unpinned branches 1 and 3 evicted */
     assert(kv_pool_free_count(&full_pool) == 16);
@@ -449,12 +466,12 @@ static void test3_cow_pin_protection(void) {
     assert(radix_match_prefix(&tree, toks[1], 128, NULL, NULL, NULL) == 0);
     assert(radix_match_prefix(&tree, toks[3], 128, NULL, NULL, NULL) == 0);
 
-    /* Unpin branch 0 once -> still ref_cnt == 1 -> still protected! */
+    /* Unpin branch 0 once -> still ref_cnt == 1 -> still protected */
     radix_unpin_path(&tree, (uint32_t)leaves[0]);
     assert(radix_evict_lru(&tree, N_PAGES, N_PAGES) == 0);
     assert(radix_match_prefix(&tree, toks[0], 128, NULL, NULL, NULL) == 8);
 
-    /* Unpin branch 0 second time -> ref_cnt == 0 -> re-enters LRU -> evictable! */
+    /* Unpin branch 0 second time -> ref_cnt == 0 -> re-enters LRU -> evictable */
     radix_unpin_path(&tree, (uint32_t)leaves[0]);
     ev = radix_evict_lru(&tree, 24, 24);
     assert(ev == 8);
@@ -519,7 +536,7 @@ static void test4_agentic_workload_500(void) {
         uint32_t matched = radix_match_prefix(&tree, req_toks, n_pages * KV_PAGE_SIZE,
                                               req_fp, req_sp, &last_node);
         if (last_node != RADIX_NULL) {
-            radix_pin_path(&tree, last_node);
+            assert(radix_try_pin_path(&tree, last_node) == 1);
         }
 
         uint32_t miss_pages = n_pages - matched;
@@ -613,7 +630,7 @@ static void test5_soak_100k(void) {
             uint32_t slot = (uint32_t)((r >> 8) % MAX_REQS);
             if (!reqs[slot].active) {
                 /* Generate hierarchical prompt: 1..10 pages drawn from small alphabet per depth
-                 * so we exercise heavy prefix sharing, branching, and CoW forks! */
+                 * so we exercise heavy prefix sharing, branching, and CoW forks */
                 uint32_t n_pages = 1u + (uint32_t)((r >> 16) % 10u);
                 uint32_t toks[10 * KV_PAGE_SIZE];
                 for (uint32_t p = 0; p < n_pages; p++) {
@@ -630,7 +647,7 @@ static void test5_soak_100k(void) {
 
                 /* Pin matched prefix while allocating suffix so eviction never steals it */
                 if (last_node != RADIX_NULL) {
-                    radix_pin_path(&tree, last_node);
+                    assert(radix_try_pin_path(&tree, last_node) == 1);
                 }
 
                 uint32_t miss = n_pages - matched;
@@ -653,8 +670,8 @@ static void test5_soak_100k(void) {
                     tree.node_free_top >= miss) {
                     /* Retain matched prefix pages for this request */
                     for (uint32_t p = 0; p < matched; p++) {
-                        kv_pool_retain(&full_pool, fp[p]);
-                        if (sp[p] != RADIX_NULL) kv_pool_retain(&swa_pool, sp[p]);
+                        if (kv_pool_try_retain(&full_pool, fp[p]) != 1) abort();
+                        if (sp[p] != RADIX_NULL && kv_pool_try_retain(&swa_pool, sp[p]) != 1) abort();
                     }
                     /* Allocate new suffix pages */
                     for (uint32_t p = matched; p < n_pages; p++) {
@@ -667,7 +684,7 @@ static void test5_soak_100k(void) {
                     int32_t leaf = radix_insert(&tree, toks, n_pages * KV_PAGE_SIZE, fp, sp);
                     assert(leaf >= 0);
                     /* Pin full new path, then unpin old prefix pin */
-                    radix_pin_path(&tree, (uint32_t)leaf);
+                    assert(radix_try_pin_path(&tree, (uint32_t)leaf) == 1);
                     if (last_node != RADIX_NULL) {
                         radix_unpin_path(&tree, last_node);
                     }
@@ -739,7 +756,7 @@ static void test5_soak_100k(void) {
     }
     verify_invariants(&tree);
 
-    /* Evict every remaining node and verify 100% page & node reclamation (ZERO leaks!) */
+    /* Evict every remaining node and verify every page and node is reclaimed */
     radix_evict_lru(&tree, N_FULL, N_SWA);
     verify_invariants(&tree);
     assert(tree.live_nodes == 0);
