@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1030/engines/dense/test_kernels.asm - Pure NASM Static ELF GPU Test Suite
 ;
@@ -100,10 +103,12 @@ section .text
 global _start
 
 fail:
-    push rdi
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
+    add rsp,16
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str

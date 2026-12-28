@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Verify correctness and full-248K boot timing of k_repack_bf16_to_fp8.asm."""
 
 import pickle
@@ -52,7 +55,7 @@ def build_corr(out_dir: Path, kbin: Path):
     M, K = 1024, 2048
     rng = np.random.default_rng(1234)
     W = rng.normal(0, 0.03, (M, K)).astype(np.float32)
-    # Edge cases: zero row, huge outlier row, negative-only row, tiny row
+    # Edge cases: zero row, large outlier row, negative-only row, tiny row
     W[0, :] = 0.0
     W[1, 37] = 12.5
     W[2, :] = -np.abs(W[2, :])

@@ -7,7 +7,21 @@ pip install pre-commit && pre-commit install
 ```
 
 This installs a pre-commit hook (ruff, shellcheck) and a pre-push hook (comment slop, below). CI runs
-the comment-slop check on every pull request. To skip it for one push: `SKIP=comment-slop git push`.
+ruff on every Python file and the comment-slop check on every pull request. To skip it for one push: `SKIP=comment-slop git push`.
+
+## Formal verification
+
+For changes to launch arithmetic, queues, memory ownership, serving or kernel
+replacement, see [Verification](docs/VERIFICATION.md). Run `make check-formal`
+to audit the Lean proofs and compare the models to CPU-hosted assembly. The
+[review guide](docs/VERIFICATION.md#extend-and-review) covers new contracts,
+GPU targets and replay tests. Distinguish a theorem under hypotheses,
+a finite comparison, an enforced refusal and a device observation.
+Work [deferred to follow-up PRs](docs/VERIFICATION.md#scope-and-follow-up-prs) includes live
+promotion and recovery beyond the golden-only supervisor (D1), managed
+Qwen4 inference (D2), Gates 2–4 and protected evaluation and signing (D3),
+and checkpoint capture, restoration, service resumption and physical
+gfx1201 and gfx1250 bare-metal GPU qualification (D4).
 
 ## Comments
 

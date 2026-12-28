@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """SPX Lamport reduction regression cases. Never remove a peer on hardware."""
 
 import os
@@ -28,7 +31,7 @@ def test_poll_budget(rows):
     counts = [words[i + 1] for i, op in enumerate(words) if op == 0xBEA700FF]
     assert counts
     for count in counts:
-        # Design envelope at 150 to 400 ns/poll. The host wait is a spin
+        # Design envelope per poll: the 150 and 400 below (ns). The host wait is a spin
         # count too, so these are estimates, not a wall-clock guarantee.
         assert count * 150 >= 12_000_000
         assert 120 * count * 400 <= 5_600_000_000
@@ -116,7 +119,7 @@ def test_t4_disjoint_shape_rings_no_stale_data():
         error = kfd.alloc(64)
         error.zero()
 
-        # Allocate ONE disjoint-rings slab per peer, initialized ONCE to SENTINEL (never re-cleared!)
+        # Allocate ONE disjoint-rings slab per peer, initialized ONCE to SENTINEL (never re-cleared)
         peer0 = kfd.alloc(total_bytes)
         peer_sink = kfd.alloc(3 * 4 * max_m * H * 4)
         init_sent = np.full(total_bytes // 4, sentinel, dtype=np.uint32)
@@ -126,7 +129,7 @@ def test_t4_disjoint_shape_rings_no_stale_data():
         rng = np.random.default_rng(20261216)
 
         for step_i, m in enumerate(seq):
-            # Run 2 calls per step (2 % 3 == 2 -> forces phase wrap across all 3 slots on revisits!)
+            # Run 2 calls per step (2 % 3 == 2 -> forces phase wrap across all 3 slots on revisits)
             for _ in range(2):
                 c = call_idx[m]
                 call_idx[m] = c + 1
@@ -137,7 +140,7 @@ def test_t4_disjoint_shape_rings_no_stale_data():
                 clr_sb = ((c + 2) % 3) * slot_b
                 base_off = shape_off[m]
 
-                # 1. Assert cur_slot in peer0 is strictly SENTINEL before this call pushes (zero stale data!)
+                # 1. Assert cur_slot in peer0 is strictly SENTINEL before this call pushes (zero stale data)
                 cur_view = peer0.read_array(np.uint32, 4 * n, offset=base_off + cur_sb)
                 assert np.all(cur_view == sentinel), f"Stale data in cur_slot at step {step_i} M={m} c={c}"
 
@@ -159,13 +162,31 @@ def test_t4_disjoint_shape_rings_no_stale_data():
                     # Fused T4 AR (176 B kernarg, 1 WG/row, block_x=256, lds=32)
                     args = struct.pack(
                         "<11Q4I6Q4IQ",
-                        out.va, residual.va, local.va,
-                        p0_va, peer_sink.va, peer_sink.va, peer_sink.va,
-                        0, 0, 0, 0,
-                        H, 0, cur_sb, clr_sb,
+                        out.va,
+                        residual.va,
+                        local.va,
+                        p0_va,
+                        peer_sink.va,
+                        peer_sink.va,
+                        peer_sink.va,
+                        0,
+                        0,
+                        0,
+                        0,
+                        H,
+                        0,
+                        cur_sb,
+                        clr_sb,
                         error.va,
-                        0, 0, 0, 0, 0,
-                        0x358637BD, 0, 0, m,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0x358637BD,
+                        0,
+                        0,
+                        m,
                         0,
                     )
                     kfd.dispatch(k_fused, args, grid_x=m * 256, block_x=256, lds_bytes=32)
@@ -173,10 +194,21 @@ def test_t4_disjoint_shape_rings_no_stale_data():
                     # Unfused T4 AR (112 B kernarg, 24 WGs/row, block_x=64, lds=0)
                     args = struct.pack(
                         "<11Q4IQ",
-                        out.va, residual.va, local.va,
-                        p0_va, peer_sink.va, peer_sink.va, peer_sink.va,
-                        0, 0, 0, 0,
-                        n, 0, cur_sb, clr_sb,
+                        out.va,
+                        residual.va,
+                        local.va,
+                        p0_va,
+                        peer_sink.va,
+                        peer_sink.va,
+                        peer_sink.va,
+                        0,
+                        0,
+                        0,
+                        0,
+                        n,
+                        0,
+                        cur_sb,
+                        clr_sb,
                         error.va,
                     )
                     kfd.dispatch(k_unfused, args, grid_x=(n // 256) * 64, block_x=64, lds_bytes=0)

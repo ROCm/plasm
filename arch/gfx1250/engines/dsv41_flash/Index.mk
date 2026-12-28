@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 # CPU-only build for the Plasm H32 index wave. Run from this directory.
 LLVM_BIN ?= /opt/rocm/llvm/bin
+# H32 uses the instprefsize expression added after LLVM 22.
+H32_MC ?= $(LLVM_BIN)/llvm-mc
 NASM ?= nasm
 BUILD ?= build/index
 TESTS := ../../tests/dsv41_flash
@@ -17,7 +19,7 @@ $(BUILD)/dsv41_index.o: dsv41_index.c dsv41_index.h | $(BUILD)
 	$(CC) -std=c11 -O3 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/$(K).o: kernels/$(K).s | $(BUILD)
-	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+	$(H32_MC) -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
 
 $(BUILD)/$(K).text: $(BUILD)/$(K).o
 	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.text $< $@

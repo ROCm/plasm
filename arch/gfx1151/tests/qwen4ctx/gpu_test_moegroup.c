@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* arch/gfx1151/tests/qwen4ctx/gpu_test_moegroup.c - GPU test of pf_moe_group (engines/qwen4ctx/gen_pf_route.py)
  * against pf_gemm_moe_group_c<CMAX> (pf_gemm/gen/pfgen.py build_group) on a Halo: einfo, slot_tok, slot_w
  * and tok_slot must be identical bit for bit. Each token gets 8 distinct experts; the input mixes uniform random
@@ -71,7 +74,7 @@ int main(int argc, char **argv) {
     }
     uint8_t *ka = gpu_kernarg();
     int fails = 0;
-    const char *only = getenv("ONLY");  /* debug: ONLY=0 runs the reference only, ONLY=1 the new kernel only */
+    const char *only = getenv("ONLY");  /* debug: getenv value 0 runs the reference only, 1 the new kernel only */
     for (int ci = 0; ci < nn; ci++) {
         uint32_t C = (uint32_t)atoi(ns[ci]);
         if (C < 1 || C > CMAX) die("bad C");

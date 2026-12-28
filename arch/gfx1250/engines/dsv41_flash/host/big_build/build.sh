@@ -9,7 +9,7 @@ set -e
 # pipeline would hide the failure: sh takes the exit status of tail)
 quiet() { _o=$("$@" 2>&1) || { printf '%s\n' "$_o"; echo "FAILED: $*" >&2; exit 1; }; printf '%s\n' "$_o" | tail -1; }
 cd "$(dirname "$0")/.."
-L=/opt/rocm/llvm/bin
+L=${LLVM_BIN:-/opt/rocm/llvm/bin}
 NASM=${NASM:-nasm}
 F="--target=amdgcn-amd-amdhsa -mcpu=gfx1250 -nogpulib -O3 -ffreestanding -std=c++17 -ffp-contract=off -fno-exceptions -fno-rtti"
 one() {  # source symbol out defines

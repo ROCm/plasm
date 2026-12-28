@@ -98,7 +98,7 @@ typedef struct {
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
     const Dsv41EngineKernel *step_kern[PL_MAX_LAUNCH];   /* this step's code per launch: looked up once in the checks */
     const Dsv41Plan *step_plan;              /* plan of the launches being checked and enqueued (split part A: tmpl) */
-    int        par_enqueue;                  /* with pool and 4 GPUs: each worker fills its GPU's queue (profiler off) */
+    int        par_enqueue;                  /* fake KFD only, real step rejects nonzero before preparation */
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier, 3 Lamport */
     unsigned   lamport_mask;                 /* DSV41_LAMPORT_OVERLAP, zero disables pair matching */
     uint64_t   lp_launches, lp_cluster;      /* seams started before their producer ended; those behind a cluster WO_B */

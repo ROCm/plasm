@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/muse_glimmer_consts.inc
 ; Model constants, state layout & per-layer descriptors for Muse-Glimmer-1.5-30B
@@ -34,7 +38,7 @@
 
 ; Sliding-window & attention pattern: [Local, Local, Local, Global] x 13
 ; SWA ring is 4096 entries (> 2048 + 16) so B=16 prefill & DFlash-2 verify at pos >= 2048
-; NEVER overwrite earlier positions still inside row 0's 2048-token attention window!
+; never overwrite earlier positions still inside row 0's 2048-token attention window
 %define MG_SWA_WINDOW       2048
 %define MG_SWA_RING         4096
 %define MG_SWA_MASK         4095
@@ -50,19 +54,29 @@
 %endif
 ; Split-KV decode attention: positions per KV chunk (fixed -> batch-invariant partition)
 ; and the ml_part offset inside the ACT_FFN_GU scratch (O_part uses the space below it).
+; Auto-scales log2_chunk above 64K so 128K..1M context fits in ACT_FFN_GU without extra flags.
 %ifndef MG_DEC_LOG2_CHUNK
+%if MG_MAX_SEQ <= 65536
 %define MG_DEC_LOG2_CHUNK   9
+%elif MG_MAX_SEQ <= 131072
+%define MG_DEC_LOG2_CHUNK   10
+%elif MG_MAX_SEQ <= 262144
+%define MG_DEC_LOG2_CHUNK   11
+%elif MG_MAX_SEQ <= 524288
+%define MG_DEC_LOG2_CHUNK   12
+%else
+%define MG_DEC_LOG2_CHUNK   13
+%endif
 %endif
 %if MG_DEC_LOG2_CHUNK < 4
 %fatal "MG_DEC_LOG2_CHUNK must be >= 4 (k_gqa_dec_sk_s1 reads the KV range in 16-position tiles)"
 %endif
 %define MG_DEC_ML_OFF       0x4C00000
 ; Split-K (log2 parts) of the 6656-row target GEMMs (O-proj K=4096, FFN down K=19968), which
-; have too few waves to saturate memory; parts land in ACT_FFN_GU and are summed in part
+; run few waves; parts land in ACT_FFN_GU and are summed in part
 ; order by k_postnorm_res_prenorm_q8. Fixed per shape, so results are batch-invariant.
-; Prefill (B = 512) with 4 parts uses 54.5 MB of the 78 MB ACT_FFN_GU. Default off: with
-; k_q4k_wmma_sk's whole-superblock prefetch the unsplit GEMMs are faster at B = 16
-; (O 31 + down 128 us vs 2 x 84.5 us split), and unsplit stays bit-exact with b16/pf.
+; Prefill (B = 512) with 4 parts uses 54.5 MB of the 78 MB ACT_FFN_GU. Default off (unsplit
+; stays bit-exact with b16/pf).
 %ifndef MG_O_LOG2_KSPLIT
 %define MG_O_LOG2_KSPLIT    0
 %endif
@@ -76,13 +90,20 @@
 
 ; Context length per slot (compile-time overridable with -DMG_MAX_SEQ=...)
 ; F16 KV: 512 B/pos per layer for K, 512 B/pos for V (1 KiB K+V/pos/layer).
-; At MG_MAX_SEQ=32768 & MG_MAX_SLOTS=16: 39*32 MiB + 13*512 MiB = 7.75 GiB total KV!
+; At MG_MAX_SEQ=32768 & MG_MAX_SLOTS=16: 39*32 MiB + 13*512 MiB = 7.75 GiB total KV
 %ifndef MG_MAX_SEQ
 %define MG_MAX_SEQ          32768
 %endif
 %define MG_KV_POS_BYTES     512             ; 2 KV heads * 128 * 2 B (FP16)
 %define MG_SWA_SLOT_BYTES   (MG_SWA_RING * MG_KV_POS_BYTES)     ; 2 MiB (4096-entry ring)
 %define MG_FULL_SLOT_BYTES  (MG_MAX_SEQ * MG_KV_POS_BYTES)      ; 16 MiB at 32K
+
+; Sushi 8.5-bit affine KV (bits=8, group_size=64; --wmma-i8 / PLASM_WMMA_I8=1):
+;   Per pos (2 KV heads, HD=128): 256 B q_u8 + 16 B sb_f16 = 272 B/pos (17/32 of FP16)
+;   Split-array per slot: [0 .. n_pos*256 - 1] = q_u8, [n_pos*256 .. n_pos*272 - 1] = sb_f16
+%define MG_KV_POS_BYTES_KV8    272
+%define MG_SWA_SLOT_BYTES_KV8  (MG_SWA_RING * MG_KV_POS_BYTES_KV8)  ; 1,114,112 B (1.0625 MiB)
+%define MG_FULL_SLOT_BYTES_KV8 (MG_MAX_SEQ * MG_KV_POS_BYTES_KV8)   ; 8.5 MiB at 32K, 272 MiB at 1M
 
 ; Special tokens (Muse Glimmer 1.5 GGUF)
 %define MG_TOK_BOS          200000
@@ -178,15 +199,23 @@ endstruc
 ; O partials = n_splits * rows * 2 KV heads * 8 KiB at ACT_FFN_GU, ml partials = n_splits * rows
 ; * 256 B at ACT_FFN_GU + MG_DEC_ML_OFF. Worst case: n_splits = every chunk of [0, MG_MAX_SEQ)
 ; (a global layer at the last position); rows = one per decoding slot (CB, capped at DF_MAX_B),
-; DF_B (DFlash-2 verify) or MG_MAX_B (--tf blocks).
+; DF_B (solo DFlash-2 verify), MG_DF_BATCH_MAX_B (batched DFlash-2 verify) or MG_MAX_B (--tf blocks).
+%assign MG_DF_BATCH_MAX_B   DF_MAX_B
 %ifndef GFX1151
 %assign MG_DEC_MAX_SPLITS   (((MG_MAX_SEQ - 1) >> MG_DEC_LOG2_CHUNK) + 1)
+%assign MG_DEC_ROW_CAP      (MG_DEC_ML_OFF / (MG_DEC_MAX_SPLITS * 2 * 8192))
+%if MG_DEC_ROW_CAP < MG_DF_BATCH_MAX_B
+%assign MG_DF_BATCH_MAX_B   MG_DEC_ROW_CAP
+%endif
 %assign MG_DEC_MAX_ROWS     MG_MAX_B
 %if DF_B > MG_DEC_MAX_ROWS
 %assign MG_DEC_MAX_ROWS     DF_B
 %endif
 %if MG_MAX_SLOTS > MG_DEC_MAX_ROWS
 %assign MG_DEC_MAX_ROWS     MG_MAX_SLOTS
+%endif
+%if MG_DF_BATCH_MAX_B > MG_DEC_MAX_ROWS
+%assign MG_DEC_MAX_ROWS     MG_DF_BATCH_MAX_B
 %endif
 %if MG_DEC_MAX_ROWS > DF_MAX_B
 %assign MG_DEC_MAX_ROWS     DF_MAX_B
@@ -196,6 +225,13 @@ endstruc
 %endif
 %if MG_DEC_ML_OFF + MG_DEC_MAX_SPLITS * MG_DEC_MAX_ROWS * 256 > ACT_FFN_GU_BYTES
 %fatal "Split-KV decode ml partials do not fit in ACT_FFN_GU: raise MG_DEC_LOG2_CHUNK"
+%endif
+%else
+%if (32 * MG_DF_BATCH_MAX_B * 16384) > 0x4000000
+%fatal "GFX1151 Split-KV O partials exceed 64 MiB ml_part base"
+%endif
+%if (0x4000000 + 32 * MG_DF_BATCH_MAX_B * 256) > ACT_FFN_GU_BYTES
+%fatal "GFX1151 Split-KV ml partials exceed ACT_FFN_GU_BYTES"
 %endif
 %endif
 
