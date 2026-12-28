@@ -91,6 +91,16 @@ class ComputeTest(unittest.TestCase):
         )
         self.assertEqual(result[1], "muse_spark")
 
+    def test_repo_wide_change_is_not_named_after_its_largest_engine(self):
+        def spread(engines, largest):
+            others = [f"arch/gfx1250/engines/e{i}/a.asm" for i in range(engines - 1)]
+            return files("arch/gfx1201/engines/qwen4/a.asm", changes=largest) + files(*others)
+
+        n = tags.REPO_WIDE_ENGINES
+        self.assertEqual(tags.compute(spread(n, largest=20))[:2], ("all", "repo"))
+        self.assertEqual(tags.compute(spread(n - 1, largest=20))[1], "qwen4")
+        self.assertEqual(tags.compute(spread(n, largest=10 * (n - 1)))[1], "qwen4")
+
     def test_arch_subfolders(self):
         self.assertEqual(tags.compute(files("arch/gfx950/runtime/kfd.asm"))[:2], ("gfx950", "runtime"))
         self.assertEqual(
@@ -200,6 +210,11 @@ class RetitleTest(unittest.TestCase):
         self.assertEqual(
             tags.retitle("[gfx950][CI] Fix every ruff finding", "all", "ergo", ENGINES, {"ci", "ergo", "toolchain"}),
             "[all][ci] Fix every ruff finding",
+        )
+
+    def test_repo_tag_is_replaced_when_the_pr_narrows(self):
+        self.assertEqual(
+            tags.retitle("[all][repo] Fix X", "gfx950", "qwen4", ENGINES, {"qwen4"}), "[gfx950][qwen4] Fix X"
         )
 
     def test_replaces_an_author_area_the_pr_does_not_touch(self):
