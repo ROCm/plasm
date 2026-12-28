@@ -1,0 +1,5 @@
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+SPDX-License-Identifier: MIT
+
+DSv4.1 BF16 target router with wave-private TDM at M42 and M96.
+Regenerate with hc_src/build.sh router_fast_private.

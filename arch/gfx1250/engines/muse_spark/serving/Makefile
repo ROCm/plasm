@@ -253,7 +253,7 @@ CB_BINS += \
 endif
 
 PATCH_PREF  = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
-PATCH_KDESC = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
+PATCH_KDESC = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
 
 ifeq ($(SPX_TP4)$(CB_S3),11)
 CB_BINS += $(BUILD)/k_cb_gqa_prefill64_fp8.bin
@@ -395,103 +395,103 @@ $(BUILD)/k_cb_gqa_extend_t2_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swadirect.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_core.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swa9_core.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_tr.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swa9_tr.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_zero.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swa9_zero.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst.bin: kernels/k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst_min.bin: kernels/k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst_min.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_tp4_min.bin: kernels/k_cb_lamp_ag_postffn_tail_4wg_tp4_min.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_norm_scatter_ar1hop_4k_bf16_min.bin: kernels/k_cb_moe_norm_scatter_ar1hop_4k_bf16_min.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_split_ag_preexp_norm_q4_tp4_min.bin: kernels/k_cb_split_ag_preexp_norm_q4_tp4_min.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_gu_mxfp4_persist_tk512.bin: kernels/k_cb_moe_gu_mxfp4_persist_tk.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=3 -DFE_OPT=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_dn_mxfp4_persist_tk512.bin: kernels/k_cb_moe_dn_mxfp4_persist_tk.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=2 -DFE_OPT=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_df_gqa_128_wmma_splitkv_df9_keep.bin: kernels/k_cb_df_gqa_128_wmma_splitkv_df9_keep.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_df_dyn_conv_res_rmsnorm_fp8_dyn9_lean.bin: kernels/k_cb_df_dyn_conv_res_rmsnorm_fp8_dyn9_lean.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_gu_v11_cut1_epi.bin: kernels/k_cb_moe_gu_mxfp4_persist_tk_v10.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=3 -DFE_OPT=1 -DCUT1_EPI=1 -DCUT2_HOIST=0 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_gu_v11_cut2_hoist.bin: kernels/k_cb_moe_gu_mxfp4_persist_tk_v10.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=3 -DFE_OPT=1 -DCUT1_EPI=0 -DCUT2_HOIST=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_gu_v11_cut12_both.bin: kernels/k_cb_moe_gu_mxfp4_persist_tk_v10.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=3 -DFE_OPT=1 -DCUT1_EPI=1 -DCUT2_HOIST=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_dn_v11_cut3a_wspad.bin: kernels/k_cb_moe_dn_mxfp4_persist_v10.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=2 -DWS_PAD=1 -DPERSIST_WGS=1024 -DFE_OPT=1 -DEP_FAST=1 -DHOIST_TDM=1 -DUSE_ADD64=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_dn_v11_cut3b_vgpr_sc.bin: kernels/k_cb_moe_dn_mxfp4_persist_v10.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=3 -DWS_PAD=0 -DPERSIST_WGS=1024 -DFE_OPT=1 -DEP_FAST=1 -DHOIST_TDM=1 -DUSE_ADD64=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_dn_v11_cut4_only_1280.bin: kernels/k_cb_moe_dn_mxfp4_persist_v10.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=2 -DWS_PAD=0 -DPERSIST_WGS=1280 -DFE_OPT=1 -DEP_FAST=0 -DHOIST_TDM=0 -DUSE_ADD64=0 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_moe_dn_v11_cut34_both_1280.bin: kernels/k_cb_moe_dn_mxfp4_persist_v10.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DSTAGES=2 -DTILE_K=512 -DSCALE_MODE=3 -DWS_PAD=0 -DPERSIST_WGS=1280 -DFE_OPT=1 -DEP_FAST=1 -DHOIST_TDM=1 -DUSE_ADD64=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_pk.bin: kernels/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_pk.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_fastpk.bin: kernels/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_fastpk.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_mask.bin: kernels/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_mask.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_fast.bin: kernels/k_cb_gemm_fp8_m16_n64_ab_sk_gem9_fast.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_gemm_fp8_m16_n64_ab_sk_epi_fast.bin: kernels/k_cb_gemm_fp8_m16_n64_ab_sk_epi_fast.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 # TP8 loads the original filenames directly. TP4 selects separate variants at runtime.
 ifneq ($(SPX_TP4),1)
@@ -636,7 +636,7 @@ $(BUILD)/k_v16_d3_qkvg_wide_kvwrite_atom.bin: kernels/k_v16_d3_qkvg_wide_kvwrite
 
 $(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tap_tp4.bin: kernels/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tap_tp4.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DINT_PACK=1 $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_v18_qkvg_wide_kvwrite_qwrap.bin: kernels/k_v18_qkvg_wide_kvwrite_qwrap.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
@@ -650,7 +650,7 @@ $(BUILD)/k_v18_e1_dn_tdm3_ds_1152.bin: kernels/k_cb_moe_dn_e1.asm | $(BUILD)
 
 $(BUILD)/k_cb_router_bucket_ring1_m8_tp4.bin: kernels/k_cb_router_bucket_ring1_m8_tp4.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
-	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 test-preempt: top_objs
 	$(NASM) $(NASM_INC) $(NASMFLAGS) -DMUSE_SERVE_TEST_EXPORTS muse_serve_816b.asm -o muse_serve_816b_test.o

@@ -137,6 +137,11 @@ def slots(ins):
                 dst = phys(vregs(ops[0]), bank["dst"])
             if len(ops) > 1:
                 src |= phys(vregs(ops[1]), bank["src0"])
+        elif has_ret and "atomic" in op:
+            if ops:
+                dst = phys(vregs(ops[0]), bank["dst"])
+            for k, o in enumerate(ops[1:4]):
+                src |= phys(vregs(o), bank[("src0", "src1", "src2")[k]])
         else:
             names = ["src0", "src1", "src2"]
             for k, o in enumerate(ops[:3]):
@@ -240,9 +245,11 @@ def mem_srcs(x):
     return slots(x)[1]
 
 
-def memtype(op):
+def memtype(op, args=""):
     if op.startswith("ds_"):
         return "ds"
+    if "atomic" in op and ("RETURN" in args or "_rtn" in op):
+        return "load"
     if "store" in op or "atomic" in op:
         return "store"
     return "load"
@@ -317,6 +324,7 @@ def analyze(ins):
                 "s_wait_dscnt": {"ds"},
                 "s_wait_loadcnt_dscnt": {"load", "ds"},
                 "s_wait_storecnt_dscnt": {"store", "ds"},
+                "s_wait_xcnt": {"load"},
             }.get(op)
             if cov:
                 ws = {r: (v[0], v[1], v[2] - cov) for r, v in ws.items()}
@@ -331,7 +339,7 @@ def analyze(ins):
                 rs = {r: g for r, g in rs.items() if g < k}
             ws = {r: (v[0] + 1, v[1] + 1, v[2]) for r, v in ws.items()}
             ws = {r: v for r, v in ws.items() if v[1] <= WAR_WINDOW_MEM and v[0] <= WAR_WINDOW_INS}
-            t = memtype(op)
+            t = memtype(op, x.args)
             for r in src:
                 ws[r] = (0, 0, frozenset({t}))
             return rs, ws, fix_va, False

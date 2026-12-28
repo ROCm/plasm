@@ -1,0 +1,105 @@
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
+ * Exercise the engine loader on a private two-file directory with the fake runtime. */
+#include "dsv41_engine.c"
+#include <assert.h>
+
+static const char *dirs[2];
+
+static void put(const char *path, const uint8_t *p, size_t n) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite(p, 1, n, f) == n && !fclose(f));
+}
+
+static void check(const char *value, const uint8_t *expected, size_t n, const char *failure) {
+    static Dsv41Engine e;
+    memset(&e, 0, sizeof e);
+    e.code_copies = 1;   /* set by dsv41_engine_init, which this test skips */
+    e.n_rank = e.n_gpu = EN_RANKS;
+    assert(!dsv41_engine_use_select_pack(value));
+    const char *why = "";
+    int rc = load_kernels(&e, dirs, &why);
+    if (failure) assert(rc == -2 && !strcmp(why, failure));
+    else assert(!rc && e.kern[K_SELECT].lds == 8232 && e.kern[K_SELECT].karg == 16);
+    for (int r = 0; r < EN_RANKS; ++r) {
+        void *p = e.kern[K_SELECT].code[r];
+        if (failure) assert(!p);
+        else assert(p && !memcmp(p, expected, n));
+        free(p);
+    }
+}
+
+static void check1(int on, const uint8_t *expected, size_t n, const char *failure) {
+    static Dsv41Engine e;
+    memset(&e, 0, sizeof e);
+    e.n_rank = e.n_gpu = EN_RANKS;
+    e.code_copies = 1;
+    assert(!dsv41_engine_use_select_pack("0"));
+    dsv41_kernels_use_select1(on);
+    const char *why = "";
+    int rc = load_kernels(&e, dirs, &why);
+    if (failure) assert(rc == -2 && !strcmp(why, failure));
+    else assert(!rc && (!on || (e.kern[K_SELECT1].lds == PL_SEL1_LDS && e.kern[K_SELECT1].karg == sizeof(Dsv41Select1Args))));
+    for (int r = 0; r < EN_RANKS; ++r) {
+        void *p = e.kern[K_SELECT1].code[r];
+        assert(on && !failure ? p && !memcmp(p, expected, n) : !p);
+        free(p); free(e.kern[K_SELECT].code[r]);
+    }
+    dsv41_kernels_use_select1(0);
+}
+
+int main(void) {
+    size_t na, nb;
+    uint8_t *a = slurp("../../build/index/k_dsv41_select.bin", &na);
+    uint8_t *b = slurp("../../build/index/k_dsv41_select_pack.bin", &nb);
+    assert(a && b && nb > 256 && (na != nb || memcmp(a, b, na)));
+    assert(!kfd_mgpu_init(EN_RANKS));
+    char dir[] = "select-pack-XXXXXX", base[80], pack[80];
+    dirs[0] = mkdtemp(dir);
+    assert(dirs[0]);
+    snprintf(base, sizeof base, "%s/k_dsv41_select.bin", dir);
+    snprintf(pack, sizeof pack, "%s/k_dsv41_select_pack.bin", dir);
+    put(base, a, na);
+    check(NULL, a, na, NULL);
+    check("1", NULL, 0, "missing k_dsv41_select_pack.bin");
+    put(pack, a, na);
+    check("1", NULL, 0, "wrong select_pack image");
+    put(pack, b, nb - 4);
+    check("1", NULL, 0, "wrong select_pack image");
+    b[256] ^= 1;
+    put(pack, b, nb);
+    check("1", NULL, 0, "wrong select_pack image");
+    check("", a, na, NULL);
+    b[256] ^= 1;
+    put(pack, b, nb);
+    check("1", b, nb, NULL);
+    check("0", a, na, NULL);
+    assert(!unlink(base));
+    check("1", b, nb, NULL);
+    assert(dsv41_engine_use_select_pack("2") && dsv41_engine_use_select_pack("1x"));
+    /* the single-launch selector is loaded only with its switch, and only the reviewed image */
+    size_t n1;
+    uint8_t *c = slurp("../../build/index/k_dsv41_select1.bin", &n1);
+    char one[80];
+    snprintf(one, sizeof one, "%s/k_dsv41_select1.bin", dir);
+    assert(c && n1 > 256);
+    put(base, a, na);
+    put(one, c, n1);
+    check1(0, c, n1, NULL);
+    check1(1, c, n1, NULL);
+    c[n1 / 2] ^= 1;
+    put(one, c, n1);
+    check1(1, c, n1, "wrong select1 image");
+    c[n1 / 2] ^= 1;
+    put(one, c, n1 - 4);
+    check1(1, c, n1, "wrong select1 image");
+    assert(!unlink(one));
+    check1(1, c, n1, "missing k_dsv41_select1.bin");
+    check1(0, c, n1, NULL);
+    free(c);
+    assert(!unlink(base));
+    assert(!unlink(pack) && !rmdir(dir));
+    free(a); free(b);
+    kfd_mgpu_fini();
+    puts("SELECT_PACK_ENGINE_OK");
+}

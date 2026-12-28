@@ -96,7 +96,16 @@ struc SchedReq
     .draft_toks:        resd 8      ; +0x50..+0x6F current B=8 draft block
     .committed_pages:   resd 1      ; +0x70 full 16-token pages committed to RadixTree
     ._pad:              resd 3      ; +0x74..+0x7F exact 128 bytes
+%ifdef SCHED_REQ_FRONTIER            ; DSv4.1 build only: 256-byte requests. Other engines index with 128 bytes
+    .swa_frontier:      resd 1      ; +0x80 pages below this one have incomplete window KV (early-end prefill)
+    ._grow:             resd 31     ; +0x84..+0xFF exact 256 bytes
+%endif
 endstruc
+%ifdef SCHED_REQ_FRONTIER
+%define SCHED_REQ_SHIFT 8
+%else
+%define SCHED_REQ_SHIFT 7
+%endif
 
 ; ============================================================================
 ; SchedBatch (per-iteration mixed-batch descriptor filled by sched_build_batch)
