@@ -16,15 +16,16 @@ serve() {  # log, blob dirs, server arguments
     for _ in $(seq 1 480); do sleep 0.5; grep -q "listening" $log && return 0; kill -0 $PID 2>/dev/null || return 1; done
     return 1
 }
-for cfg in "serial" "parallel --par-enqueue 1 --host-threads 1"; do
+for cfg in "serial" "pipeline --host-threads 1" "parallel --par-enqueue 1 --host-threads 1"; do
     set -- $cfg; name=$1; shift; LOG=p2/server_dry_c64_$name.log
-    if [ $name = parallel ]; then export DSV41_PIPE_LAYERS=1 DSV41_KICK_PREFIX=1; fi
+    if [ $name != serial ]; then export DSV41_PIPE_LAYERS=1 DSV41_KICK_PREFIX=1; fi
     serve $LOG "$B" "$@" || { echo "$name: server did not start"; tail -n 5 $LOG; fail=1; continue; }
     PLEN=700 GEN=80 timeout 900 python3 dry_client.py $PORT 64 || fail=1
     kill -INT $PID; wait $PID || fail=1
     echo "$name:"; grep -E "steps \(|largest step|largest verify|step failed|index check" $LOG
     grep -q "at most 0 launches skipped" $LOG || { echo "launches skipped"; fail=1; }
     grep -qiE "step failed|index check.*(differ|fail)" $LOG && fail=1
+    if [ $name != serial ]; then grep -qE "pipeline steps [1-9]" $LOG || { echo "no pipeline step"; fail=1; }; fi
     awk '/largest verify/{ok = ($6 + 0 > 32)} END{exit !ok}' $LOG || { echo "no verify step above 32 runs"; fail=1; }
 done
 unset DSV41_PIPE_LAYERS DSV41_KICK_PREFIX

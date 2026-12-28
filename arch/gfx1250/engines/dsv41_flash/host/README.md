@@ -129,7 +129,8 @@ server refuses to start when one of them is missing or changed.
 - GEMMs, attention, index, router, MoE and seams have their own kernels for 65 to 256, 257 to 512 and up to 1024 rows. The router stays in BF16.
 - `--early-end 1024 --early-end-mixed` lets the last part of a prompt end inside a step of decode rows. Off unless set.
 - `--evict-batch N` frees N prompt cache pages at once when the pool is empty. 0 (default) frees only the pages needed.
-- `DSV41_PIPE_LAYERS` and `DSV41_KICK_PREFIX` need parallel enqueue, which the server refuses on real GPUs. They work in the dry server only.
+- `DSV41_PIPE_LAYERS=1` starts the GPUs with the first layers while the host prepares the rest, in four parts. The workers prepare arguments;
+  one thread writes the packets of all four queues. `DSV41_KICK_PREFIX=1` starts them once after the first `DSV41_EARLY_KICK` launches.
 - Tests: `make -C serve steps-test radix-test early-end-test server-dry-test-c64`.
 
 ### Lamport overlap (TP4, off by default)

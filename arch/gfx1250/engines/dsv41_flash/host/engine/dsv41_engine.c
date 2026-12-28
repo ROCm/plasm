@@ -1673,10 +1673,9 @@ static inline size_t code_offset(const Dsv41Engine *e, const Dsv41EngineKernel *
     return k->code_stride * (l->layer < PL_LAYERS + 4 ? e->code_slot[l->layer] : l->layer % e->code_copies);
 }
 
-#if defined(SV_DRY) || defined(FAKE_KFD)
 /* rank r's packets in plan order on its own GPU's queue (TP4: one rank per GPU), with the per-launch
  * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). Only the fake
- * queues support this worker mode. A real reservation can publish all queues. */
+ * queues take it from several threads. A real reservation can publish all queues. */
 static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, EnRankJob *j) {
     const Dsv41Plan *P0 = &e->plan[0];
     const int gpu = dsv41_engine_gpu(e, r);
@@ -1703,7 +1702,6 @@ static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, E
         j->enq++;
     }
 }
-#endif
 
 /* the profiler's dispatch hook shares state across GPUs: enqueue serially while it is attached */
 extern uint32_t g_prof_on __attribute__((weak));
@@ -1714,7 +1712,6 @@ static void rank_stats(Dsv41Engine *e, const EnRankJob *j) {
     for (int k = 0; k < K_COUNT; ++k) e->kdiff_lines[k] += j->kdiff[k];
 }
 
-#if defined(SV_DRY) || defined(FAKE_KFD)
 int dsv41_kargs_slice(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *b, uint8_t *out, uint64_t cap,
                       uint32_t *off, uint32_t *grid, uint32_t *unbuilt, const char **why,
                       uint32_t first, uint32_t end, uint64_t *cursor);
@@ -1753,7 +1750,6 @@ static void slice_rank(EnPool *p, int r) {
     j->ns_diff = en_ns() - td;
     j->rc = 0;
 }
-#endif
 
 /* Only the coordinator accumulates statistics, after acquiring all worker completions. */
 static uint64_t poll_count, poll_asleep, poll_max_sum, poll_late;
@@ -1785,12 +1781,9 @@ static void *en_worker(void *arg) {
             p->arrival[w->rank] = en_ns();
             p->slept[w->rank] = slept;
         }
-#if defined(SV_DRY) || defined(FAKE_KFD)
         if (p->job == 3) slice_rank(p, w->rank);
         else if (p->job) enqueue_rank(p->e, w->rank, p->first, p->last, &p->rk[w->rank]);
-        else
-#endif
-            kargs_rank(p->e, w->rank, p->same_tmpl, &p->rk[w->rank]);
+        else kargs_rank(p->e, w->rank, p->same_tmpl, &p->rk[w->rank]);
         __builtin_ia32_sfence();   /* drain this core's write-combining buffers (BAR kernargs, AQL ring) first */
         atomic_fetch_add_explicit(&p->done, 1, memory_order_release);
     }
@@ -1861,9 +1854,7 @@ int dsv41_engine_threads(Dsv41Engine *e, int on) {
 
 /* Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
  * SPDX-License-Identifier: MIT */
-#if defined(SV_DRY) || defined(FAKE_KFD)
 static int pipe_failed;
-#endif
 static uint64_t pipe_steps, pipe_first_ns, pipe_second_ns;
 void dsv41_pipe_stats(void) {
     if (poll_selected)
@@ -1875,9 +1866,6 @@ void dsv41_pipe_stats(void) {
             pipe_steps ? pipe_second_ns * .001 / pipe_steps : 0.);
 }
 
-/* The pipeline fills the queues from the host threads, so it exists only where dsv41_engine_step_range
- * accepts parallel submission. */
-#if defined(SV_DRY) || defined(FAKE_KFD)
 static int pipe_enabled(Dsv41Engine *e, uint32_t first, uint32_t last) {
     static int on = -1;
     if (on < 0) {
@@ -1886,7 +1874,7 @@ static int pipe_enabled(Dsv41Engine *e, uint32_t first, uint32_t last) {
     }
     if (!on || !e || first || last != PL_MAX_LAUNCH || e->n_gpu != EN_RANKS ||
         e->n_rank != EN_RANKS || e->pre_step || e->overlap || e->index_group ||
-        e->lamport_mask || !e->par_enqueue || !e->pool || prof_attached()) return 0;
+        e->lamport_mask || !e->pool || prof_attached()) return 0;
 #ifndef SV_DRY
     if (e->allow_missing) return 0;
 #endif
@@ -1919,6 +1907,13 @@ static void pipe_job(EnPool *p, int job) {
         poll_late += latest - submit > 25000;
     }
     p->job = 0;
+}
+
+/* The packets of a part. One thread writes all four queues unless parallel enqueue is on: a reservation on a
+ * full ring kicks every GPU, so no other thread may be writing a packet then. */
+static void pipe_fill(EnPool *p) {
+    if (p->e->par_enqueue) { pipe_job(p, 1); return; }
+    for (int r = 0; r < EN_RANKS; ++r) enqueue_rank(p->e, r, p->first, p->last, &p->rk[r]);
 }
 
 #ifdef SV_DRY
@@ -2010,7 +2005,7 @@ static int pipe_step(Dsv41Engine *e, int reuse, uint64_t start, const char **why
             pairs += pr; bars += !pr; ++live;
         }
         if (!live) { *why = "pipeline no live packets"; goto fail; }
-        pipe_job(p, 1);
+        pipe_fill(p);
         for (int r = 0; r < EN_RANKS; ++r) {
             enq += p->rk[r].enq; skip += p->rk[r].skip;
         }
@@ -2050,7 +2045,6 @@ fail:
     }
     return -14;
 }
-#endif
 
 static uint64_t prefix_ns;
 uint64_t dsv41_engine_prefix_ns(void) { return prefix_ns; }
@@ -2068,15 +2062,11 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         return -14;
     }
 #endif
-#if defined(SV_DRY) || defined(FAKE_KFD)
     if (pipe_failed) { *why = "previous partial step failed, restart required"; return -14; }
     const int pipe = pipe_enabled(e, first, last);
     const uint64_t start = pipe ? en_ns() : 0;
     const int rc = prepare_impl(e, M, why, pipe);
     if (rc > 0) return pipe_step(e, rc == 2, start, why);
-#else
-    const int rc = prepare_impl(e, M, why, 0);
-#endif
     if (rc) return rc;
     const Dsv41Plan *P0 = &e->plan[0];
     if (last > P0->n) last = P0->n;
