@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Plasm gfx1201 (RDNA4) -> gfx1151 (RDNA 3.5) kernel lift and translation.
 
 Python 3 standard library only. No LLVM or NASM calls here; build_kernels.sh runs
@@ -1188,7 +1191,7 @@ def main(argv):
                     raise Fail("round trip differs at code byte 0x%x (%d vs %d bytes)" % (first, len(a), len(b)))
                 # Allowed difference: the unused src2 field (VOP3 dword 1, bits 26:18) of a
                 # two-source VOP3 instruction. Plasm's macros leave it 0 (s0); llvm-mc writes 0x80
-                # (inline 0). The hardware does not read src2 for these opcodes, so both words
+                # (inline 0). These opcodes have no src2 operand, so both words
                 # are the same instruction. Every other difference fails.
                 by_addr = {}
                 for i in parse_dis(argv[4]):

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Makefile.gemv - gfx950 qwen4 gemv group (make -f Makefile.gemv [gemv-verify])
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx950/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
@@ -21,9 +24,10 @@ $(GEMV_BINS): $(BUILD)/%.bin: %.asm $(INC)
 	$(NASM) $(NASM_INC) -f bin -Wall -Werror -o $@ $<
 
 gemv-verify: $(GEMV_BINS)
+	@test -n "$(strip $(GEMV_KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(GEMV_KERNELS); do \
 		printf "%-24s %6d B  " $$k $$(stat -c %s $(BUILD)/$$k.bin); \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx950 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
 
 $(BUILD)/k_shexp_gu_swiglu_b4.bin $(BUILD)/k_gemv_q4_0_b4_dual.bin: gemv_q4_0_b4_k2048_body.inc q8_1_wave64_misc.inc

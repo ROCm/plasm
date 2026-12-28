@@ -2,6 +2,73 @@
 
 Zero-libc x86-64 NASM serving primitives and an optional C11 OpenAI HTTP/1.1 + SSE server library shared across all Plasm targets (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and future backends).
 
+These APIs manage page and request lifetimes. A restored KV page
+does not establish a recoverable inference checkpoint. Work
+[deferred to follow-up PRs](../docs/VERIFICATION.md#scope-and-follow-up-prs)
+includes production live promotion and recovery beyond the golden-only
+supervisor (D1), end-to-end managed Qwen4 inference (D2), Gates 2–4 and
+protected evaluation and signing (D3), and checkpoint capture, restoration,
+service resumption and physical gfx1201 and gfx1250 bare-metal GPU
+qualification (D4).
+
+## Migration for retain and pin callers
+
+Update declarations and rebuild the entire serving library and its clients together.
+The three acquisition routines now return an unsigned 32-bit result. The previous
+linker names have been removed so an object compiled for the old void ABI cannot
+silently continue after refusal.
+
+| Old entry point | Checked entry point |
+| --- | --- |
+| `kv_pool_retain` | [kv_pool_try_retain](paged_kv.asm) |
+| `host_tier_pin` | [host_tier_try_pin](kv_host_tier.asm) |
+| `radix_pin_path` | [radix_try_pin_path](radix_tree.asm) |
+
+* Check EAX after every call. A result of 1 grants a reference on the pool
+  page, a pin on the host page or one pin per node on the path. Release or
+  unpin exactly once after all users have finished.
+* A result of 0 grants nothing. Unwind only the acquisitions that succeeded.
+  Using or releasing a rejected reference can affect another reader.
+* Serialize acquisition and release with cache mutation. For a host
+  lookup that returns a shorter run, only the returned prefix is pinned.
+
+An older library, a caller-defined alias or a client that ignores the new
+return value can bypass the link boundary. Remove stale objects and libraries
+from the link. The [verification guide](../docs/VERIFICATION.md) describes the lifetime
+assumptions and refusal tests.
+
+## Migration for restore handles
+
+Rebuild all restore callers. The public handle includes a renewal epoch
+in its high word. Storing only the low 32 bits loses the epoch.
+
+| Former entry point | Replacement |
+| --- | --- |
+| `kv_offload_restore_begin` | `kv_offload_restore_begin64` returns a signed 64-bit handle or a negative error |
+| `kv_offload_restore_state` | `kv_offload_restore_state64` takes an unsigned 64-bit handle |
+| `kv_offload_restore_finish` | `kv_offload_restore_finish64` takes an unsigned 64-bit handle |
+| `kv_offload_restore_cancel` | `kv_offload_restore_cancel64` takes an unsigned 64-bit handle |
+
+Treat the handle as opaque. Check for errors before saving or passing
+it. Retain the plan, argument storage and data through completion.
+Serialize the owner and discard all handles before requesting
+`kv_offload_renew_ids`. A successful renewal invalidates the old epoch.
+Exhaustion leaves slots retired, so use the existing fallback. Never
+carry handles to a different engine or across a new `kv_offload_init`.
+Every successful initialization with a restore table and every renewal
+reserves a fresh epoch from one counter in the loaded offload object.
+The first value is zero. Each engine stores its current value at offset
+0x8C. Interleaved engines can skip values. After 2^31 allocations, renewal
+returns 0 and initializing a restore table fails. A demotion-only engine
+does not consume a value. The allocator does not span distinct loads,
+forks or processes. Never persist a handle or send one to another owner.
+Initialization cannot drain work or retire live resources. Before
+reinitializing, stop admission, finish or cancel every restore, wait for
+the last real copy and reader, release pins and discard all saved handles.
+Retire old clients before linking new code. A checked entry point cannot
+enforce correct release timing in an already running client.
+The internal copy queue stores a slot index and must drain before renewal.
+
 ## Components
 
 | File | Role | Dependencies |
@@ -58,7 +125,7 @@ make -C serving all
 The engine must speak the `SERVE_STDIN` or `SERVE_CB` protocol on stdin/stdout; the
 server detects which one from the engine's startup lines. Chat requests accept
 `tools`, `tool_choice` (`"auto"`/`"none"`), `parallel_tool_calls`, `reasoning_effort`
-(`off`/`low`/`high`/`xhigh`, default `off`; `none` means `off`; anything else is a 400),
+(`off`/`low`/`high`/`xhigh`, default `high`; `none` means `off`; anything else is a 400),
 `enable_thinking`, `preserve_thinking` and `chat_template_kwargs` (keys
 `enable_thinking`, `reasoning_effort` and `preserve_thinking` only). `openai_proxy.py` applies the same rules. Responses carry `reasoning_content`, `content` and
 `tool_calls`; a tool call cut off by `max_tokens` finishes with `"length"` and

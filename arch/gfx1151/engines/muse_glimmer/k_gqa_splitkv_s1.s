@@ -1,12 +1,16 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+// See LICENSE in the repository root.
+
 // ============================================================================
 // arch/gfx1151/engines/muse_glimmer/k_gqa_splitkv_s1.s
 // Native RDNA3.5 (gfx1151) 8-Wave Cooperative BQ=8 Split-KV Flash-GQA Stage 1
-// (32 Q / 2 KV = 16 Q heads per KV head, HD=128, F16 KV, 32B-XOR K LDS!)
+// (32 Q / 2 KV = 16 Q heads per KV head, HD=128, F16 KV, 32B-XOR K LDS)
 //
 // Accelerates BOTH:
 //   1. Single-slot B=16 DFlash-2 verify (n_splits=16/32 -> 64/128 WGs, 8x KV reuse
-//      instead of 16x unshared scalar reads -> ~2x 16K-128K decode on Strix Halo!)
-//   2. 16K-128K Global Prefill (n_splits=4 -> 512 WGs @ PF_C=512, 0 stragglers!)
+//      instead of 16x unshared scalar reads -> ~2x 16K-128K decode on Strix Halo)
+//   2. 16K-128K Global Prefill (n_splits=4 -> 512 WGs @ PF_C=512, 0 stragglers)
 //
 // Kernarg (64B):
 //   +0x00: u64 O_part       (float[n_splits, B, 32, 128], split_stride = B * 16384 B)
@@ -231,7 +235,7 @@ k_gqa_splitkv_s1:
     s_lshr_b32 s2,  s2, s57                // s2 = base_tgid
 
     s_lshr_b32 s39, s2, 1
-    s_lshl_b32 s39, s39, 3                 // s39 = r0 = (base_tgid >> 1) * 8 (BQ=8!)
+    s_lshl_b32 s39, s39, 3                 // s39 = r0 = (base_tgid >> 1) * 8 (BQ=8)
     s_and_b32  s18, s2, 1                  // s18 = kvh (0 or 1)
 
     v_lshrrev_b32_e32 v144, 5, v0
@@ -312,12 +316,9 @@ k_gqa_splitkv_s1:
     s_add_u32  s58, s58, s32
     s_addc_u32 s59, s59, 0
 
-    // Fallback splits with split_id > 0 exit immediately with empty (m=-inf, l=0)
+    // Non-coop (per-row) path splits each row's 16-pos tiles across all n_splits WGs
     s_cmp_eq_u32 s40, 0
-    s_cbranch_scc0 .Lchk_coop_split
-    s_cmp_eq_u32 s61, 0
     s_cbranch_scc1 .Lneed_compute
-    s_branch .Lstore_empty_ml
 
 .Lchk_coop_split:
     s_cmp_eq_u32 s14, 0
@@ -598,12 +599,36 @@ k_gqa_splitkv_s1:
     s_branch .Lsplit_epilogue
 
     // =========================================================================
-    // BARRIER-FREE FALLBACK PATH (split_id == 0 only, private 2 KiB LDS/wave)
+    // BARRIER-FREE FALLBACK PATH (per-row split-KV, private 2 KiB LDS/wave)
     // =========================================================================
 .Lfallback_path:
-    // Align t_blk to fixed 16-pos grid (same phase as coop path!)
+    // Align t_blk to fixed 16-pos grid (same phase as coop path)
     s_lshr_b32 s24, s26, 4
     s_lshl_b32 s24, s24, 4
+    // Partition this row's 16-pos tiles across n_splits WGs (s66 = split end pos)
+    s_sub_u32  s62, s20, s24
+    s_lshr_b32 s62, s62, 4
+    s_add_u32  s62, s62, 1                 // n_tiles
+    s_add_u32  s63, s62, s60
+    s_sub_u32  s63, s63, 1
+    s_lshr_b32 s63, s63, s57               // tps
+    s_mul_i32  s64, s61, s63               // tile_lo
+    s_cmp_lt_u32 s64, s62
+    s_cbranch_scc0 .Lstore_empty_ml
+    s_add_u32  s65, s64, s63               // tile_hi
+    s_cmp_lt_u32 s65, s62
+    s_cbranch_scc1 .Lfb_thi_ok
+    s_mov_b32  s65, s62
+.Lfb_thi_ok:
+    s_lshl_b32 s65, s65, 4
+    s_add_u32  s66, s24, s65
+    s_sub_u32  s66, s66, 1                 // t_al + tile_hi*16 - 1
+    s_cmp_lt_u32 s66, s20
+    s_cbranch_scc1 .Lfb_tend_ok
+    s_mov_b32  s66, s20
+.Lfb_tend_ok:
+    s_lshl_b32 s64, s64, 4
+    s_add_u32  s24, s24, s64               // t_blk = t_al + tile_lo*16
     s_lshl_b32 s32, s17, 11
     v_and_b32_e32     v144, 16, v0
     v_lshrrev_b32_e32 v7, 4, v144
@@ -710,11 +735,11 @@ k_gqa_splitkv_s1:
     WMMA_PV_PAIR_128 2, 3, 56, 63, 64, 71
 
     s_add_u32 s24, s24, 16
-    s_cmp_ge_u32 s20, s24
+    s_cmp_ge_u32 s66, s24
     s_cbranch_scc1 .Lfb_loop
 
     // =========================================================================
-    // SPLIT-KV EPILOGUE: store (m, l) to ml_part + unnormalized O to O_part!
+    // SPLIT-KV EPILOGUE: store (m, l) to ml_part + unnormalized O to O_part
     // =========================================================================
 .Lsplit_epilogue:
     v_and_b32_e32     v144, 31, v0

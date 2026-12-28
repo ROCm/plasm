@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
@@ -21,7 +20,7 @@ Scenarios:
                    end-to-end hot-swap sequence; then the GPU can no longer write to a code region or
                    execute the data region, and every ACQUIRE_MEM / RELEASE_MEM of the hot-swap
                    backend matches the Linux gfx12 definitions field by field
-  tlb/*            the TLB invalidate is acknowledged late (still passes), or never: with warm,
+  tlb/*            the TLB invalidate is acknowledged late (still passes), or never: with injected stale,
                    writable translations in the TLB the protection change is reported as failed and
                    nothing is published; also when the acknowledge is missing only at hs_seal
   ring/*           numbered packets through amd_m2_ring_append with the consumer held behind for
@@ -68,7 +67,7 @@ RING_OFF, RING_DWORDS, WPTR_OFF, FENCE_OFF = 0x01000000, 65536, 0x01042000, 0x01
 REG_PT_BASE_LO, REG_INV_ACK = 0x168F, 0x1659
 VA_BASE = 0x0000_2000_0000_0000
 GOLD_OFF, STAGE_OFF, DATA_OFF = 0x02000000, 0x02100000, 0x02200000
-EV_EMIT, EV_DELAY, EV_HDP, EV_TLB = 1, 2, 3, 4
+EV_EMIT, EV_DELAY, EV_HDP, EV_TLB, EV_ACK_READ = 1, 2, 3, 4, 5
 PTE_VALID, PTE_EXEC, PTE_READ, PTE_WRITE, PTE_IS_LEAF = 1 << 0, 1 << 4, 1 << 5, 1 << 6, 1 << 63
 TLB_REQ_LEVELS = 0x00F80000  # GCVM_INVALIDATE_ENG0_REQ: L2 PTEs, L2 PDE0..PDE2, L1 PTEs
 PA_MASK = 0x0000_FFFF_FFFF_F000
@@ -176,6 +175,12 @@ class BareMetalMemory:
 class BareMetalSim:
     def __init__(self, lib_path, objdump, *, honour_hdp=True, honour_gli_inv=True, honour_gl1_inv=True,
                  honour_gl2_inv=True, quiet=True, dead_after=None, ack_after=0, ack_from=None):  # fmt: skip
+        self.initial_ack_after = 0  # None withholds the first acknowledgment
+        self.initial_sleeps = 0
+        self.initial_reads = 0
+        self.initial_ack_read = None
+        self.initial_pending = False
+        self.semaphore = []
         self.quiet = quiet
         self.dead_after, self.dead_polls = dead_after, 0  # the queue stops answering after that many dispatches
         self.dead = False  # set by a test: the consumer does not read the ring at all
@@ -192,6 +197,10 @@ class BareMetalSim:
         self.mem = BareMetalMemory(self.vram, self.regs, honour_hdp=honour_hdp)
         self.model = gm.Gfx12Model(self.mem, objdump, amdgpu.wrap_amdgpu_elf, honour_gli_inv=honour_gli_inv,
                                    honour_gl1_inv=honour_gl1_inv, honour_gl2_inv=honour_gl2_inv)  # fmt: skip
+        # Only one RX page belongs to k_smoke. Keep the model's full
+        # lookahead for later kernels and always check RSRC3 prefetch.
+        self.normal_code_window = self.model.code_window
+        self.model.code_window = PAGE
         self.executed, self.published, self.queued = 0, 0, {}  # ring positions; published dwords not yet executed
         self.max_behind, self.delays = 0, 0
         self.console, self.errors, self.events = bytearray(), [], []
@@ -221,20 +230,39 @@ class BareMetalSim:
                     self.on_hotswap_start()
             elif kind == EV_HDP:
                 self.events.append("hdp")
+                if self.initial_pending:
+                    self.semaphore.append(self.regs[0x1635])
+                    self.initial_pending = False
                 self.mem.hdp_flush()
                 self.note_queued()
                 if self.eager and not self.dead:
                     self.run_gpu()
+            elif kind == EV_ACK_READ and self.initial_pending:
+                self.initial_reads += 1
+                if arg != 1:
+                    self.errors.append("initial invalidation lost the semaphore")
+                if self.initial_reads == self.initial_ack_read:
+                    self.regs[REG_INV_ACK] = 1
             elif kind == EV_TLB:
                 # pessimistic: only a request for VMID 0 that names every cached level drops translations,
                 # and only when the engine gets to process it (then it acknowledges)
                 self.mem.tlb_requests += 1
                 self.regs[REG_INV_ACK] = 0
                 if not (arg & 1 and arg & TLB_REQ_LEVELS == TLB_REQ_LEVELS):
-                    self.regs[REG_INV_ACK] = 1  # the VMID-only request of the GPUVM setup: not under test
+                    self.semaphore.append(self.regs[0x1635])
+                    self.initial_pending = True
+                    if arg == 1:
+                        self.regs[REG_INV_ACK] = int(self.initial_ack_after == 0)
+                        self.ack_wait = self.initial_ack_after or None
                     return 0
                 self.full_requests += 1
                 if self.ack_from is not None and self.full_requests >= self.ack_from:
+                    # Inject a stale writable translation from before the
+                    # mapping, even though the initial leaves are already RX.
+                    name = "staging arena" if self.full_requests == 1 else "golden region"
+                    va = self.warm[name]
+                    off, flags = self.mem.page(va)
+                    self.mem.tlb[va] = (off, flags | PTE_WRITE)
                     self.ack_wait = None  # the engine never answers this one
                 elif self.ack_after == 0:
                     self.tlb_done()
@@ -242,6 +270,10 @@ class BareMetalSim:
                     self.ack_wait = self.ack_after
             elif kind == EV_DELAY:
                 self.delays += 1
+                if self.initial_pending:
+                    self.initial_sleeps += 1
+                    if arg != 1 or self.initial_reads != 1999 + self.initial_sleeps:
+                        self.errors.append("unexpected initial ACK delay")
                 if self.revive_at is not None and self.delays >= self.revive_at:
                     self.dead, self.revive_at = False, None
                 if self.ack_wait is not None:
@@ -264,11 +296,14 @@ class BareMetalSim:
 
     def on_hotswap_start(self):
         """The M2 bring-up is done. Warm the TLB the way a GPU that has used these pages would have it."""
+        self.model.code_window = self.normal_code_window
         self.hotswap_from, self.delays_at_start = len(self.model.packets), self.delays
         for name, va in (("golden region", VA_BASE + GOLD_OFF), ("staging arena", VA_BASE + STAGE_OFF),
                          ("kernarg/output region", VA_BASE + DATA_OFF)):  # fmt: skip
-            self.mem.lookup(va, 4, "w")  # writable and executable so far
-            self.mem.lookup(va, 4, "x")
+            data = va == VA_BASE + DATA_OFF
+            self.mem.lookup(va, 4, "w" if data else "x")
+            if self.allowed(va, "x" if data else "w"):
+                self.errors.append(f"excess initial access to {name}")
             self.warm[name] = va
 
     def ring(self, start, end):
@@ -464,7 +499,7 @@ def scenario_tlb_withheld(args, name, *, ack_from):
     # the driver waited its bounded time, once: the 100 one-millisecond sleeps of the timeout (+ the clock calibration)
     waited = sim.delays - sim.delays_at_start
     need(100 <= waited <= 105, f"the driver slept {waited} times for the acknowledge")
-    # The GPU still holds the translations it had: had the driver gone on, the GPU could write to pages that
+    # The GPU retains the injected translation. Had the driver gone on, the GPU could write to pages that
     # are meant to be read + execute only. That is what the refused protection change says.
     stale = {what: sim.allowed(va, "w") for what, va in sim.warm.items()}
     target = "staging arena" if ack_from == 1 else "golden region"
@@ -694,7 +729,7 @@ def scenario_round_trips(args, name):
     return ok
 
 
-def scenario_ring_dead(args, name, *, through_core):
+def scenario_ring_dead(args, name, *, through_core, observe_loss=None):
     """A consumer that never reads: the writer refuses, before it reaches a published dword."""
     sim = BareMetalSim(build(args), args.objdump, quiet=not args.verbose)
     assert sim.lib.bm_test_main() == 0 and not sim.errors, sim.errors[:3]
@@ -734,8 +769,27 @@ def scenario_ring_dead(args, name, *, through_core):
     sim.run_gpu()
     if through_core:
         need(flood(1) == 0 and status.value == HS_E_NOROOM, "hs_enqueue was accepted into the lost batch")
-        need(sim.lib.bm_hs_sync() == HS_E_DRAIN, "hs_sync succeeded for a batch that lost dispatches")
-        need(sim.lib.bm_hs_sync() == 0, "hs_sync after the consumer came back")
+        # A control operation may observe a loss but never report it
+        # on behalf of the dispatcher, even after all packets ran.
+        ctx = ctypes.addressof(ctypes.c_char.in_dll(sim.lib, "ht_ctx"))
+        sim.lib.hs_quiesce.argtypes, sim.lib.hs_quiesce.restype = (ctypes.c_void_p,), ctypes.c_int64
+        at = sim.executed
+        need(at == sim.published, "pending work after the consumer returned")
+
+        def observe(rc):
+            if observe_loss:
+                latched = ctypes.c_uint32.in_dll(sim.lib, "amd_m2_batch_err").value
+                observe_loss(RING_DWORDS, at, sim.executed, rc, latched)
+            return rc
+
+        results = (
+            observe(sim.lib.hs_quiesce(ctx)),
+            observe(sim.lib.hs_quiesce(ctx)),
+            observe(sim.lib.bm_hs_sync()),
+            observe(sim.lib.bm_hs_sync()),
+        )
+        need(results == (HS_E_DRAIN, HS_E_DRAIN, HS_E_DRAIN, 0), f"loss reporting {results}")
+        need(at == sim.published == sim.executed, "loss reporting issued packets")
         need(len(sim.model.dispatches) - executed == first, "the queued dispatches did not all run")
         need(flood(300) == 300 and sim.lib.bm_hs_sync() == 0, "the ring is not usable again")
         need(len(sim.model.dispatches) - executed == first + 300, "dispatches after the recovery")
@@ -760,6 +814,14 @@ def engine_sim(args, q4_source="amd_qwen4.inc"):
     sim = BareMetalSim(build(args, q4_source), args.objdump, quiet=not args.verbose)
     sim.mem.windows += ((ENGINE_OFF, ENGINE_BYTES),)
     assert sim.lib.bm_test_main() == 0 and not sim.errors, sim.errors[:3]
+    # These separate queue tests supply a synthetic engine arena. The
+    # hot-swap firmware leaves the engine's pages unmapped.
+    for off in range(ENGINE_OFF, ENGINE_OFF + ENGINE_BYTES, PAGE):
+        idx = 0x01100000 + (off - GOLD_OFF) // PAGE * 8
+        assert struct.unpack_from("<Q", sim.vram, idx)[0] == 0
+        rights = PTE_EXEC if off < ENGINE_OFF + ENGINE_OUT else PTE_WRITE
+        struct.pack_into("<Q", sim.vram, idx, off | PTE_IS_LEAF | PTE_VALID | PTE_READ | rights)
+    sim.mem.hdp_flush()
     return sim
 
 
@@ -823,6 +885,11 @@ def scenario_q4_lost_dispatch(args, name, *, source):
         """Whether `status` is the engine's q4_fatal code for a packet the ring refused."""
         return status == (Q4_E_RING if source == "amd_qwen4.inc" else Q4_E_RING << 16 | queued.value)
 
+    def incomplete(status):
+        # Standard Qwen4 rejects the unfinished schedule before a
+        # second allocation or any attempt to fence the missing work.
+        return status == 0xE0FD if source == "amd_qwen4.inc" else lost(status)
+
     def report(n=0, waited=0):
         ok = not why
         print(f"  {'ok  ' if ok else 'FAIL'} {name}: {source}: q4_dispatch_b ended the batch in q4_fatal "
@@ -857,8 +924,8 @@ def scenario_q4_lost_dispatch(args, name, *, source):
         return report(n, waited)
     # 4. whatever the engine did next (it has halted): refused at once, nothing queued, no fence waited for
     at_refusal = wptr.value
-    need(lost(lib.bm_q4_batch(3, 40 + n)) and done.value == 0, "a dispatch behind the refused one")
-    need(lost(lib.bm_q4_flush()), "q4_flush_ring of a batch that lost a dispatch")
+    need(incomplete(lib.bm_q4_batch(3, 40 + n)) and done.value == 0, "a dispatch behind the refused one")
+    need(incomplete(lib.bm_q4_flush()), "q4_flush_ring of a batch that lost a dispatch")
     need(wptr.value == at_refusal and sim.delays == delays + waited and state() == (n, last & 1, 32 << (last & 1)),
          f"something was queued or waited for: {state()}")  # fmt: skip
     need(lib.bm_ring_reset() == -1, "the lost batch was ended while packets of it were unread")
@@ -868,7 +935,7 @@ def scenario_q4_lost_dispatch(args, name, *, source):
     sim.run_gpu()
     need(ran() == shape(40 + n) and out(0, 40 + n) == list(range(40 + n)), "the dispatches that were queued")
     need(set(out(40 + n, 400 - n)) == {0xEEEEEEEE}, "a refused dispatch ran")
-    need(lost(lib.bm_q4_flush()) and lost(lib.bm_q4_batch(1, 40 + n)), "the lost batch came back")
+    need(incomplete(lib.bm_q4_flush()) and incomplete(lib.bm_q4_batch(1, 40 + n)), "the lost batch came back")
     need(wptr.value == at_refusal and sim.delays == delays + waited, "something was queued or waited for")
     # 6. the owner of the queue ends the lost batch. The refused dispatch left the queue state alone, so the
     #    same dispatch, queued now, programs its kernel and its workgroup size and runs with them

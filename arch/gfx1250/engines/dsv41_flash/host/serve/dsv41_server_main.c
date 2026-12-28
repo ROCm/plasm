@@ -134,6 +134,14 @@ static uint32_t xf_kick(void *c) {
     return n;
 }
 
+/* First drain already enqueued copies (including a flush without a kick).
+ * A sticky device error forbids submitting another batch. */
+static int xf_drain(void *c) {
+    if (kfd_mgpu_sync_all() < 0) return -1;
+    xf_kick(c);
+    return kfd_mgpu_sync_all() < 0 ? -1 : 0;
+}
+
 /* one step in flight: drain every queue (bounded wait in kfd_mgpu_sync_all) */
 #ifdef SV_DRY
 static uint64_t dry_skipped_max, dry_unbuilt_max;
@@ -194,6 +202,16 @@ static uint32_t pages_for(uint64_t tokens) { return (uint32_t)((tokens + SV_PAGE
 /* Keep all submitted requests in the scheduler, with a separate FIFO
  * limit on active prefill and decode sequences. Zero leaves it uncapped. */
 extern uint32_t sched_max_run, sched_batch_prefill;
+
+static void stop_offload(Dsv41Serve *sv) {
+    if (sv->ofl && dsv41_serve_offload_fini(sv->ofl) < 0) {
+        /* No user-space teardown or reuse while the device may still hold a
+         * reference. The OS owns process and queue cleanup after this point. */
+        fprintf(stderr, "server: offload shutdown incomplete, terminating\n");
+        _Exit(5);
+    }
+    sv->ofl = NULL;
+}
 
 int main(int argc, char **argv) {
     const char *model_dir = NULL, *lut_path = NULL;
@@ -264,6 +282,12 @@ int main(int argc, char **argv) {
                                "[--blobs D:D] [--lut FILE] [--synthetic-405] [--seed N] [--steps N]\n", argv[0]); return 2; }
 #undef ARG
     }
+#ifndef SV_DRY
+    if (par_enqueue) {
+        fprintf(stderr, "server: --par-enqueue requires the dry server with fake KFD\n");
+        return 2;
+    }
+#endif
     /* ctx + 64 RoPE / index positions (verify width, noise) stay within the 2^20 index limit */
     if (!model_dir || !lut_path || !blob_arg[0] || !max_reqs || max_reqs > SV_MAX_REQS || ctx < 256 || ctx > (1u << 20) - 64 || port > 65535) {
         fprintf(stderr, "server: --model, --lut, --blobs required; 1 <= max-reqs <= %u; 256 <= ctx <= 2^20 - 64\n", SV_MAX_REQS);
@@ -517,8 +541,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (host_threads && dsv41_engine_threads(&e, 1)) { fprintf(stderr, "server: host worker threads\n"); return 1; }
-    /* each worker fills its GPU's queue (serial while the profiler is attached); off by default until the
-     * GPU A/B: a queue-writer race would corrupt AQL packets */
+    /* Only the dry server accepts parallel submission. */
     e.par_enqueue = host_threads && par_enqueue;
     if (readback) {   /* stage step results into coherent host memory with one seg-copy launch per rank */
         FILE *bf = fopen(seg_blob, "rb");
@@ -663,6 +686,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "server: offload: %s\n", af && as ? why : "host tier memory"); return 1;
         }
         e.pre_step = xf_flush; e.pre_step_ctx = &xf;
+        ofl.drain = xf_drain;
         ofl.fit = xf_fit; ofl.fit_ctx = &xf;
         fprintf(stderr, "server: KV offload on: host %u full + %u SWA pages = %.2f GB (shared GTT)\n", host_pages, host_swa_pages,
                 ((double)host_pages * xf.page_bytes[0] + (double)host_swa_pages * xf.page_bytes[1]) / 1e9);
@@ -731,7 +755,7 @@ int main(int argc, char **argv) {
                 (unsigned long long)ofl.restores_done, (unsigned long long)ofl.restore_pages, (unsigned long long)ofl.restore_fallbacks,
                 (unsigned long long)ofl.cancel_waits, (unsigned long long)ofl.fit_waits,
                 (unsigned long long)ofl.kicks);
-    if (sv.ofl) dsv41_serve_offload_fini(&ofl);
+    stop_offload(&sv);
 #ifdef SV_DRY
     fprintf(stderr, "server: dry: at most %llu launches skipped (no builder or blob), %llu unbuilt per step\n",
             (unsigned long long)dry_skipped_max, (unsigned long long)dry_unbuilt_max);

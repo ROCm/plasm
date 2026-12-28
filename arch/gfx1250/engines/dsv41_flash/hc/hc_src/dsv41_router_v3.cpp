@@ -1,15 +1,16 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 // DSv4.1 MoE unified 32-row-tile router kernel v3 (dsv41_router_v3, M = 1..2048):
 //   - Unified across M <= 96 (decode) and M > 96 (prefill, up to 2048):
 //     * RT_V3_TILE_M = 32 rows/tile -> nt = ceil(M/32) <= 64 tiles
 //     * counter[0..nt] uses <= 65 u32 <= 96 u32 (strictly inside KC_ROUTER)
 //     * B_ROUTER_PART scratch: scores at part+0 (M*E), cnt at part+M*E (nt*E),
-//       rank at cnt+nt*E (M*top_k) -> always fits inside 8*M*E u32s (even for M <= 96!)
-//   - 3x parallelism & 3x less tail work per tile vs 96-row tiles:
-//     * tile = mb, tile_wgs = E/32 (12 WGs for E=384) -> 3x less atomic contention
+//       rank at cnt+nt*E (M*top_k) -> always fits inside 8*M*E u32s (even for M <= 96)
+//   - 32-row tiles (instead of 96-row tiles):
+//     * tile = mb, tile_wgs = E/32 (12 WGs for E=384)
 //     * M=96: 3 parallel tile-finisher WGs; M=1024: 32 parallel tile-finisher WGs
-//     * RT_MASKW = 6 u32/expert (mask[384][6] = 9,216 B -> 3x faster clear & popc)
-//     * rt_phase5_fast: 32 rows / 8 waves = 4 rows/wave (RT_CHOOSE_U=2, 2 iters -> 3x faster)
+//     * RT_MASKW = 6 u32/expert (mask[384][6] = 9,216 B)
+//     * rt_phase5_fast: 32 rows / 8 waves = 4 rows/wave (RT_CHOOSE_U=2, 2 iters)
 //     * rt_tile_counts: np <= 192 < 256 -> single-pass rank without outer loop
 //   - Compact LDS: 51,460 B (6 WGs/CU on gfx1250 320 KB LDS), <= 96 VGPRs, 0 spills
 //   - Fast Phase 7: RT_P7_BATCH=8 overlapped loads, exact magic-multiply token = (p*mul_k)>>17,
@@ -261,7 +262,7 @@ DEV void rt_clear_masks(int tid, RtShared& sh) {
 }
 
 // Fast top-k selection for model pairs (E=384/top_k=6, E=128/top_k=3). Reads scores from a.part directly.
-// With RT_V3_TILE_M=32 and RT_CHOOSE_U=2: at most 2 loop iterations per wave (3x fewer than v2's 6 iters).
+// With RT_V3_TILE_M=32 and RT_CHOOSE_U=2: at most 2 loop iterations per wave.
 template<int N, int K>
 DEV void choose(const Dsv41RouterArgs& a, RtRows R, int tid, RtShared& sh) {
     static_assert(N % 4 == 0, "16-byte score loads");
@@ -463,7 +464,7 @@ DEV void rt_final_counts(const Dsv41RouterArgs& a, int tid, RtShared& sh) {
 
 // Batched task scatter: RT_P7_BATCH picks in flight per thread so all global loads overlap.
 // Exact magic-multiply division for all top_k in 1..6 and p in 0..2048*top_k-1 (zero hardware div);
-// tile = token >> 5 because RT_V3_TILE_M == 32 (zero 64-bit multiply!).
+// tile = token >> 5 because RT_V3_TILE_M == 32 (zero 64-bit multiply).
 // Aligned u32x4 padding stores for slot==0 tail when live < 16 (Dsv41RouterTask is 208 B = 13*16 B).
 DEV void rt_tiled_phase7(const Dsv41RouterArgs& a, int tid, RtShared& sh) {
     const uint32_t total = (uint32_t)sh.toff[a.E - 1] + (uint32_t)sh.ntask[a.E - 1];
@@ -608,7 +609,7 @@ extern "C" void dsv41_router_v3_cpu(const Dsv41RouterArgs* ap, int seed) {
 #define WG_SYNC() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); __builtin_amdgcn_s_barrier(); \
                        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); } while (0)
 
-// Grid = ceil(M/32) * (E/32) workgroups of 256 threads (ZERO dummy WGs).
+// Grid = ceil(M/32) * (E/32) workgroups of 256 threads (zero dummy WGs).
 // eb fastest, tile (=mb) slowest: all E/32 WGs of tile t share the same 32-row X slab in L2
 // and immediately launch tile t's Phase 5 + counts in parallel with later tiles' WMMA workgroups.
 extern "C" __global__ __launch_bounds__(RT_THREADS) void dsv41_router_v3(Dsv41RouterArgs a) {

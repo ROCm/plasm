@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx90a/bench/Makefile - dispatch-overhead benchmark (gfx90a)
 ROOT := ../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx90a/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
@@ -16,3 +19,7 @@ $(BUILD)/dispatch_bench.o: dispatch_bench.asm $(BUILD)/k_empty.bin $(BUILD)/k_st
 	$(NASMH) -f elf64 $< -o $@
 $(BUILD)/dispatch_bench: $(BUILD)/dispatch_bench.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
+
+.PHONY: clean
+clean:
+	rm -rf build

@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""CPU-executable rocjitsu KFD/AQL kernel test harness for plasm.
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 
-Executes real hand-assembled AMDGPU `.bin` kernels (64-byte HSA kernel
-descriptor + 256-byte-aligned machine code) on CPU via TheRock's `rocjitsu`
-emulator (`mirage run --in-process`), supporting both:
-  - `gfx950`  (CDNA4 / MI350X / MI355X, mirage profile `mi350x`)
-  - `gfx1250` (CDNA5 / gfx1250,          mirage profile `mi450x`)
+"""CPU-only KFD harness for RocJitsu under Mirage.
 
-Zero GPU hardware or GPU lease required.
+The standalone numerical tests use AQL on gfx950 and gfx1250. The optional
+assembly driver also uses PM4 and other architecture profiles.
 """
 
 from __future__ import annotations
@@ -31,12 +29,24 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLCHAIN_DIR = REPO_ROOT / "toolchain"
 
 ARCH_TO_PROFILE = {
+    "gfx1030": "gfx1030_rx6800xt",
+    "gfx1100": "gfx1100_w7900",
+    "gfx1151": "gfx1151_8060s",
+    "gfx1201": "gfx1201_r9700",
+    "gfx90a": "gfx90a_mi210_kmd",
+    "gfx942": "mi300x",
     "gfx950": "mi350x",
     "gfx1250": "mi450x",
 }
 ARCH_TO_PROFILE["gfx1250-strict"] = ARCH_TO_PROFILE["gfx1250"]
 
 ARCH_TO_GFX_VER = {
+    "gfx1030": 100300,
+    "gfx1100": 110000,
+    "gfx1151": 110501,
+    "gfx1201": 120001,
+    "gfx90a": 90010,
+    "gfx942": 90402,
     "gfx950": 90500,
     "gfx1250": 120500,
     "gfx1250-strict": 120500,
@@ -101,6 +111,7 @@ def run_under_mirage(
     exec_mode: str = "functional",
     env: dict | None = None,
     check: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a command inside an in-process `mirage` rocjitsu session."""
     if arch not in ARCH_TO_PROFILE:
@@ -125,7 +136,17 @@ def run_under_mirage(
     run_env = os.environ.copy()
     if env:
         run_env.update(env)
-    return subprocess.run(full_cmd, env=run_env, check=check)
+    # Functional mode can compute the expected output even on a read
+    # before a wait. Preserve the diagnostics and fail on that evidence.
+    result = subprocess.run(
+        full_cmd, env=run_env, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout
+    )
+    print(result.stdout.decode(errors="replace"), end="", flush=True)
+    if result.returncode == 0 and b"memory-wait:" in result.stdout:
+        result.returncode = 1
+    if check:
+        result.check_returncode()
+    return result
 
 
 def assemble_nasm(
@@ -231,6 +252,7 @@ class RocjitsuKFD:
     is LD_PRELOADed to interpose `/dev/kfd` and `/dev/dri/renderD*`).
     """
 
+    PM4 = False
     RING_SIZE = 65536
     RING_PKTS = RING_SIZE // 64
     RING_MASK = RING_PKTS - 1
@@ -346,38 +368,38 @@ class RocjitsuKFD:
         struct.pack_into("<II", avm, 0, self._fd_drm, self.gpu_id)
         self._kfd_ioctl(AMDKFD_IOC_ACQUIRE_VM, avm)
 
-        # Allocate internal AQL queue structures
+        # Allocate internal queue structures
         self._buf_ring = self.alloc(self.RING_SIZE, align=0x10000, zero=True)
         self._buf_ptrs = self.alloc(4096, align=0x10000, zero=True)
         self._buf_sig = self.alloc(4096, align=0x10000, zero=True)
         self._buf_kernarg = self.alloc(65536, align=0x10000, zero=True)
 
-        # Initialize all AQL ring packet headers to HSA_PACKET_TYPE_INVALID (1)
-        for i in range(self.RING_PKTS):
-            ctypes.c_uint16.from_address(self._buf_ring.va + i * 64).value = AQL_PACKET_TYPE_INVALID
-
-        # Initialize amd_queue_t
         ptrs = self._buf_ptrs.va
-        ctypes.c_uint32.from_address(ptrs + 0).value = 0  # HSA_QUEUE_TYPE_MULTIPLE
-        ctypes.c_uint32.from_address(ptrs + 4).value = 3  # KERNEL_DISPATCH | AGENT_DISPATCH
-        ctypes.c_uint64.from_address(ptrs + 8).value = self._buf_ring.va
-        ctypes.c_uint32.from_address(ptrs + 24).value = self.RING_PKTS
-        ctypes.c_uint32.from_address(ptrs + 136).value = 128  # read_dispatch_id offset
-        ctypes.c_uint32.from_address(ptrs + 180).value = 2  # AMD_QUEUE_PROPERTIES_IS_PTR64
+        if not self.PM4:
+            # Initialize all AQL ring packet headers to HSA_PACKET_TYPE_INVALID (1)
+            for i in range(self.RING_PKTS):
+                ctypes.c_uint16.from_address(self._buf_ring.va + i * 64).value = AQL_PACKET_TYPE_INVALID
 
-        # Create AQL compute queue
+            # Initialize amd_queue_t
+            ctypes.c_uint32.from_address(ptrs + 0).value = 0  # HSA_QUEUE_TYPE_MULTIPLE
+            ctypes.c_uint32.from_address(ptrs + 4).value = 3  # KERNEL_DISPATCH | AGENT_DISPATCH
+            ctypes.c_uint64.from_address(ptrs + 8).value = self._buf_ring.va
+            ctypes.c_uint32.from_address(ptrs + 24).value = self.RING_PKTS
+            ctypes.c_uint32.from_address(ptrs + 136).value = 128  # read_dispatch_id offset
+            ctypes.c_uint32.from_address(ptrs + 180).value = 2  # AMD_QUEUE_PROPERTIES_IS_PTR64
+
         qbuf = (ctypes.c_ubyte * 96)()
         struct.pack_into(
             "<QQQQIIIIIIQQQII",
             qbuf,
             0,
             self._buf_ring.va,
-            ptrs + 56,  # write_dispatch_id
-            ptrs + 128,  # read_dispatch_id
+            ptrs if self.PM4 else ptrs + 56,  # write position
+            ptrs + (64 if self.PM4 else 128),  # read position
             0,  # doorbell_offset (out)
             self.RING_SIZE,
             self.gpu_id,
-            2,  # KFD_QUEUE_TYPE_COMPUTE_AQL
+            0 if self.PM4 else 2,  # compute or compute AQL
             100,  # queue_percentage
             7,  # queue_priority
             0,  # queue_id (out)

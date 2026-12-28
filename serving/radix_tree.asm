@@ -10,7 +10,7 @@
 ; - 64B cache-line-aligned RadixNode pool (u32 indices, zero pointers)
 ; - Open-addressed RadixHashSlot table with chained FNV-1a64 + SplitMix64
 ; 16-token block hashing, exact 64B token verification, and Knuth
-; backward-shift deletion (zero tombstones!)
+; backward-shift deletion (zero tombstones)
 ; - Intrusive doubly-linked LRU list (lru_head/lru_tail) over unpinned leaves
 ; - Hybrid FullKvPool + SwaKvPool reference counting & recursive LRU eviction
 ;
@@ -18,7 +18,7 @@
 ; - radix_init(tree, max_nodes, hash_cap, arena_mem, full_pool, swa_pool) -> i32
 ; - radix_match_prefix(tree, tokens, n_tokens, out_full_pages, out_swa_pages, out_last_node) -> u32
 ; - radix_insert(tree, tokens, n_tokens, full_pages, swa_pages) -> i32 leaf_node_id
-; - radix_pin_path(tree, node_id)
+; - radix_try_pin_path(tree, node_id) -> 1 on success, 0 otherwise
 ; - radix_unpin_path(tree, node_id)
 ; - radix_evict_lru(tree, need_full_pages, need_swa_pages) -> u32 evicted_nodes
 ; ============================================================================
@@ -28,7 +28,7 @@ default rel
 
 %include "serving_consts.inc"
 
-extern kv_pool_retain
+extern kv_pool_try_retain
 extern kv_pool_release
 
 section .data
@@ -43,7 +43,7 @@ section .text
 global radix_init
 global radix_match_prefix
 global radix_insert
-global radix_pin_path
+global radix_try_pin_path
 global radix_unpin_path
 global radix_evict_lru
 global radix_evict_lru_ex
@@ -248,8 +248,10 @@ radix_lru_touch:
     mov     r8, [rdi + RadixTree.nodes]
     test    dword [r8 + rax + RadixNode.flags], RADIX_NODE_IN_LRU
     jz      .ret
+    sub     rsp, 8
     call    radix_lru_unlink
     call    radix_lru_push_head
+    add     rsp, 8
 .ret:
     ret
 
@@ -386,8 +388,10 @@ radix_swa_lru_touch:
     mov     r8, [rdi + RadixTree.nodes]
     test    dword [r8 + rax + RadixNode.flags], RADIX_NODE_IN_SWA_LRU
     jz      .ret
+    sub     rsp, 8
     call    radix_swa_lru_unlink
     call    radix_swa_lru_push_head
+    add     rsp, 8
 .ret:
     ret
 
@@ -432,12 +436,12 @@ radix_hash_find:
     shl     rdi, 6                          ; node_idx * 64
     add     rdi, [r12 + RadixTree.tok_arena]
     mov     rsi, r15
-    ; Save r8/r9/r10/r11 across call? radix_tok_eq64 only clobbers rax, rcx, rdx!
+    ; Save r8/r9/r10/r11 across call? radix_tok_eq64 only clobbers rax, rcx, rdx
     call    radix_tok_eq64
     test    eax, eax
     jz      .next_slot
 
-    mov     eax, r11d                       ; exact match!
+    mov     eax, r11d                       ; exact match
     pop     r15
     pop     r14
     pop     r13
@@ -493,7 +497,7 @@ radix_hash_insert:
 ; ----------------------------------------------------------------------------
 ; void radix_hash_delete(RadixTree *tree [rdi], u32 parent_idx [esi],
 ; u64 block_hash [rdx], u32 node_idx [ecx])
-; Deletes exact entry using Knuth backward-shift deletion (zero tombstones!).
+; Deletes exact entry using Knuth backward-shift deletion (zero tombstones).
 ; ----------------------------------------------------------------------------
 radix_hash_delete:
     mov     r8,  [rdi + RadixTree.hash_tbl]
@@ -756,7 +760,7 @@ radix_match_prefix:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 56                         ; 6 pushes (48B) + 56B = 104B -> 16B aligned!
+    sub     rsp, 56                         ; 6 pushes (48B) + 56B = 104B -> 16B aligned
     ; Stack locals:
     ; [rsp + 0x00] = out_full_pages
     ; [rsp + 0x08] = out_swa_pages
@@ -891,10 +895,10 @@ radix_match_prefix:
     mov     ebx, [rsp + 0x28]               ; ebx = best_len
     mov     r14d, [rsp + 0x2C]              ; r14d = best_node
 
-    ; Touch last_access_step, full leaf LRU, and SWA LRU ONLY on accepted path
+    ; Touch last_access_step, full leaf LRU, and SWA LRU only on accepted path
     ; [0 .. best_len-1] (walk best_node -> root with anchor-after-head so deepest
     ; matched node is MRU and shallowest ancestor stays closest to SWA LRU tail;
-    ; rejected suffix nodes beyond best_len are NEVER mutated!).
+    ; rejected suffix nodes beyond best_len are never mutated).
     test    ebx, ebx
     jz      .after_touch
     cmp     r14d, RADIX_NULL
@@ -972,11 +976,24 @@ radix_match_prefix:
     ret
 
 ; ----------------------------------------------------------------------------
+; rbp points at an unlinked node. No register is clobbered.
+radix_clear_node:
+    mov     qword [rbp + RadixNode.block_hash], 0
+    mov     qword [rbp + RadixNode.last_access_step], 0
+    mov     dword [rbp + RadixNode.flags], 0
+    mov     dword [rbp + RadixNode.parent_idx], RADIX_NULL
+    mov     dword [rbp + RadixNode.pid_full], RADIX_NULL
+    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
+    mov     dword [rbp + RadixNode.ref_cnt], 0
+    mov     dword [rbp + RadixNode.child_cnt], 0
+    ret
+
 ; i32 radix_insert(RadixTree *tree [rdi], const u32 *tokens [rsi], u32 n_tokens [edx],
 ; const u32 *full_pages [rcx], const u32 *swa_pages [r8])
 ; Inserts new 16-token suffix blocks into the RadixTree, retaining physical
 ; pages in FullKvPool & SwaKvPool, maintaining parent/child counts and LRU.
-; Returns eax = leaf_node_id (>= 0), or -1 if n_tokens < 16 or node pool full.
+; Returns the leaf index or -1 on an empty prefix, capacity or retain failure.
+; Each complete node owns its pages even if a later node cannot be inserted.
 ; ----------------------------------------------------------------------------
 radix_insert:
     xor     r9d, r9d
@@ -991,7 +1008,7 @@ radix_insert_resume:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 56                         ; 6 pushes + 56B = 104B -> 16B aligned!
+    sub     rsp, 56                         ; 6 pushes + 56B = 104B -> 16B aligned
     ; Stack locals:
     ; [rsp + 0x00] = full_pages
     ; [rsp + 0x08] = swa_pages
@@ -999,6 +1016,8 @@ radix_insert_resume:
     ; [rsp + 0x18] = n_pages (u32)
     ; [rsp + 0x1C] = new_node_idx (u32)
     ; [rsp + 0x20] = tok_ptr (u64)
+    ; [rsp + 0x28] = full page acquired for this refill, or RADIX_NULL
+    ; [rsp + 0x2C] = parent index during SWA reorder
 
     mov     [rsp + 0x00], rcx
     mov     [rsp + 0x08], r8
@@ -1023,6 +1042,98 @@ radix_insert_resume:
     lea     r14d, [r9 - 1]
     shr     r9, 32
     mov     ebx, r9d
+    ; A cursor must name this immutable prefix in the current eviction
+    ; epoch. Validate depth and refills before mutating either LRU. A
+    ; different request may have reordered the SWA list in the meantime.
+    test    ebx, ebx
+    jz      .restart
+    cmp     ebx, [rsp + 0x18]
+    ja      .restart
+    mov     ecx, ebx
+    mov     r9d, r14d
+    mov     edx, [r12 + RadixTree.lru_swa_head]
+    mov     r11d, RADIX_NULL
+.check_prefix:
+    cmp     r9d, [r12 + RadixTree.max_nodes]
+    jae     .restart
+    dec     ecx
+    mov     eax, r9d
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    test    dword [rax + RadixNode.flags], RADIX_NODE_VALID
+    jz      .restart
+    cmp     dword [rax + RadixNode.pid_full], RADIX_NULL
+    jne     .check_swa
+    mov     r10, [rsp + 0x00]
+    test    r10, r10
+    jz      .check_swa
+    cmp     dword [r10 + rcx*4], RADIX_NULL
+    jne     .restart
+.check_swa:
+    cmp     dword [rax + RadixNode.pid_swa], RADIX_NULL
+    jne     .check_order
+    test    r8, r8
+    jz      .check_order
+    cmp     dword [r8 + rcx*4], RADIX_NULL
+    jne     .restart
+.check_order:
+    test    dword [rax + RadixNode.flags], RADIX_NODE_IN_SWA_LRU
+    jz      .check_parent
+    ; After the first mismatch, remember the highest linked ancestor.
+    cmp     r11d, RADIX_NULL
+    jne     .displaced
+    cmp     edx, r9d
+    je      .ordered
+.displaced:
+    mov     r11d, r9d
+.ordered:
+    mov     edx, [rax + RadixNode.lru_swa_next]
+.check_parent:
+    mov     r9d, [rax + RadixNode.parent_idx]
+    test    ecx, ecx
+    jnz     .check_prefix
+    cmp     r9d, RADIX_NULL
+    jne     .restart
+    cmp     r11d, RADIX_NULL
+    je      .resume
+
+    ; The root walk would push ancestors first, ending with the child
+    ; at the head. Build that same segment from the child up. Other
+    ; entries keep their relative order. No token blocks are rehashed.
+    mov     r15d, r11d
+    mov     esi, r14d
+    mov     ebp, RADIX_NULL
+    mov     rdi, r12
+.reorder:
+    mov     eax, esi
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    mov     ecx, [rax + RadixNode.parent_idx]
+    mov     [rsp + 0x2c], ecx
+    test    dword [rax + RadixNode.flags], RADIX_NODE_IN_SWA_LRU
+    jz      .up
+    cmp     [rax + RadixNode.lru_swa_prev], ebp
+    je      .placed
+    call    radix_swa_lru_unlink
+    mov     edx, ebp
+    cmp     edx, RADIX_NULL
+    jne     .after_child
+    call    radix_swa_lru_push_head
+    jmp     .placed
+.after_child:
+    call    radix_swa_lru_insert_after
+.placed:
+    cmp     esi, r15d
+    je      .resume
+    mov     ebp, esi
+.up:
+    mov     esi, [rsp + 0x2c]
+    jmp     .reorder
+.restart:
+    mov     r14d, RADIX_NULL
+    xor     ebx, ebx
+    jmp     .ins_loop
+.resume:
     mov     rax, r14
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
@@ -1034,9 +1145,6 @@ radix_insert_resume:
     mov     rdi, r12
     mov     esi, r14d
     call    radix_lru_touch
-    mov     rdi, r12
-    mov     esi, r14d
-    call    radix_swa_lru_touch
 
 .ins_loop:
     cmp     ebx, [rsp + 0x18]
@@ -1068,8 +1176,7 @@ radix_insert_resume:
     mov     rbp, rax
     shl     rbp, 6
     add     rbp, [r12 + RadixTree.nodes]    ; rbp = &nodes[node_idx]
-    mov     rax, [rsp + 0x10]
-    mov     [rbp + RadixNode.last_access_step], rax
+    mov     dword [rsp + 0x28], RADIX_NULL
 
     ; Full refill: a node without a full page takes the caller's page
     cmp     dword [rbp + RadixNode.pid_full], RADIX_NULL
@@ -1080,11 +1187,14 @@ radix_insert_resume:
     mov     esi, [rdx + rbx*4]
     cmp     esi, RADIX_NULL
     je      .full_present
-    mov     [rbp + RadixNode.pid_full], esi
     mov     rdi, [r12 + RadixTree.full_pool]
     test    rdi, rdi
-    jz      .full_present
-    call    kv_pool_retain
+    jz      .store_full
+    call    kv_pool_try_retain
+    test    eax, eax
+    jz      .fail
+.store_full:
+    mov     [rsp + 0x28], esi
 .full_present:
     ; Hybrid SWA refill: if node has pid_swa == RADIX_NULL and caller provides a live swa page
     mov     rdx, [rsp + 0x08]
@@ -1095,13 +1205,15 @@ radix_insert_resume:
     mov     esi, [rdx + rbx*4]
     cmp     esi, RADIX_NULL
     je      .existing_touch
-    mov     [rbp + RadixNode.pid_swa], esi
-    or      dword [rbp + RadixNode.flags], RADIX_NODE_SWA_LIVE
     mov     rdi, [r12 + RadixTree.swa_pool]
     test    rdi, rdi
-    jz      .refill_swa_lru
-    call    kv_pool_retain
-.refill_swa_lru:
+    jz      .store_swa
+    call    kv_pool_try_retain
+    test    eax, eax
+    jz      .undo_refill
+.store_swa:
+    mov     [rbp + RadixNode.pid_swa], esi
+    or      dword [rbp + RadixNode.flags], RADIX_NODE_SWA_LIVE
     ; If node is unpinned (ref_cnt == 0 && !PINNED_SYS), add to SWA LRU MRU head
     cmp     dword [rbp + RadixNode.ref_cnt], 0
     jne     .existing_touch
@@ -1112,6 +1224,14 @@ radix_insert_resume:
     call    radix_swa_lru_push_head
 
 .existing_touch:
+    ; Publish the full page only after both acquisitions succeeded.
+    mov     eax, [rsp + 0x28]
+    cmp     eax, RADIX_NULL
+    je      .touch
+    mov     [rbp + RadixNode.pid_full], eax
+.touch:
+    mov     rax, [rsp + 0x10]
+    mov     [rbp + RadixNode.last_access_step], rax
     mov     rdi, r12
     mov     esi, r14d
     call    radix_lru_touch
@@ -1122,11 +1242,21 @@ radix_insert_resume:
     inc     ebx
     jmp     .ins_loop
 
+.undo_refill:
+    mov     esi, [rsp + 0x28]
+    cmp     esi, RADIX_NULL
+    je      .fail
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .fail
+    call    kv_pool_release
+    jmp     .fail
+
 .alloc_new:
     ; Pop a free RadixNode index
     mov     eax, [r12 + RadixTree.node_free_top]
     test    eax, eax
-    jz      .fail                           ; out of nodes!
+    jz      .fail                           ; out of nodes
     dec     eax
     mov     [r12 + RadixTree.node_free_top], eax
     mov     rcx, [r12 + RadixTree.node_free_stack]
@@ -1198,7 +1328,9 @@ radix_insert_resume:
     mov     rdi, [r12 + RadixTree.full_pool]
     test    rdi, rdi
     jz      .retain_swa
-    call    kv_pool_retain
+    call    kv_pool_try_retain
+    test    eax, eax
+    jz      .undo_node
 
 .retain_swa:
     mov     esi, [rbp + RadixNode.pid_swa]
@@ -1207,7 +1339,22 @@ radix_insert_resume:
     mov     rdi, [r12 + RadixTree.swa_pool]
     test    rdi, rdi
     jz      .update_parent
-    call    kv_pool_retain
+    call    kv_pool_try_retain
+    test    eax, eax
+    jnz     .update_parent
+    mov     esi, [rbp + RadixNode.pid_full]
+    cmp     esi, RADIX_NULL
+    je      .undo_node
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .undo_node
+    call    kv_pool_release
+.undo_node:
+    ; Still unpublished. The free stack entry has not been overwritten.
+    call    radix_clear_node
+    inc     dword [r12 + RadixTree.node_free_top]
+    dec     dword [r12 + RadixTree.live_nodes]
+    jmp     .fail
 
 .update_parent:
     cmp     r14d, RADIX_NULL
@@ -1216,7 +1363,7 @@ radix_insert_resume:
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
     inc     dword [rax + RadixNode.child_cnt]
-    ; Parent is no longer a leaf -> unlink from LRU if present
+    ; Parent now has a child -> unlink from LRU if present
     mov     rdi, r12
     mov     esi, r14d
     call    radix_lru_unlink
@@ -1234,7 +1381,7 @@ radix_insert_resume:
     call    radix_lru_push_head
 
     ; If new node has live pid_swa -> push onto MRU head of SWA LRU
-    ; (ascending depth order p=0,1,... places shallowest at lru_swa_tail -> tombstoned first!)
+    ; (ascending depth order p=0,1,... places shallowest at lru_swa_tail -> tombstoned first)
     cmp     dword [rbp + RadixNode.pid_swa], RADIX_NULL
     je      .next_ins
     mov     rdi, r12
@@ -1294,6 +1441,7 @@ radix_insert_resume:
     mov     rbp, r15
     shl     rbp, 6
     add     rbp, [r12 + RadixTree.nodes]
+    mov     r9d, r15d
     mov     r15d, [rbp + RadixNode.parent_idx]
     cmp     dword [r8 + rbx*4], RADIX_NULL
     jne     .strip_nx
@@ -1301,11 +1449,17 @@ radix_insert_resume:
     jz      .strip_nx
     mov     esi, [rbp + RadixNode.pid_swa]
     cmp     esi, RADIX_NULL
-    je      .done_ret                       ; already stripped -> stop early!
+    je      .done_ret                       ; already stripped -> stop early
     cmp     dword [rbp + RadixNode.ref_cnt], 0
     jne     .strip_nx
     cmp     dword [rbp + RadixNode.child_cnt], 1
     jne     .strip_nx
+    ; A stripped page must leave the eviction list, even when
+    ; eager trimming is off. The full-page link stays intact.
+    mov     rdi, r12
+    mov     esi, r9d
+    call    radix_swa_lru_unlink
+    mov     esi, [rbp + RadixNode.pid_swa]
     mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
     and     dword [rbp + RadixNode.flags], ~RADIX_NODE_SWA_LIVE
     mov     rdi, [r12 + RadixTree.swa_pool]
@@ -1338,16 +1492,33 @@ radix_insert_resume:
     ret
 
 ; ----------------------------------------------------------------------------
-; void radix_pin_path(RadixTree *tree [rdi], u32 node_id [esi])
-; Walks from node_id up to root, incrementing ref_cnt and unlinking from LRU.
+; u32 radix_try_pin_path(RadixTree *tree [rdi], u32 node_id [esi])
+; With the tree serialized, check every ancestor before changing any count,
+; access time or LRU link. Return 1 for the whole path, 0 for no acquisition.
 ; ----------------------------------------------------------------------------
-radix_pin_path:
-    cmp     esi, [rdi + RadixTree.max_nodes]
-    jae     .ret
+radix_try_pin_path:
+    mov     ecx, [rdi + RadixTree.max_nodes]
+    mov     r8, [rdi + RadixTree.nodes]
+    mov     edx, esi
+.check:
+    cmp     edx, [rdi + RadixTree.max_nodes]
+    jae     .refuse
+    test    ecx, ecx
+    jz      .refuse                         ; cycle
+    dec     ecx
+    shl     rdx, 6
+    test    dword [r8 + rdx + RadixNode.flags], RADIX_NODE_VALID
+    jz      .refuse
+    cmp     dword [r8 + rdx + RadixNode.ref_cnt], -1
+    je      .refuse
+    mov     edx, [r8 + rdx + RadixNode.parent_idx]
+    cmp     edx, RADIX_NULL
+    jne     .check
 
     push    rbx
     push    r12
     push    r13
+    sub     rsp, 8                          ; each LRU call also saves rax
 
     mov     r12, rdi                        ; tree
     mov     ebx, esi                        ; cur = node_id
@@ -1356,11 +1527,6 @@ radix_pin_path:
     mov     [r12 + RadixTree.access_step], r13
 
 .pin_loop:
-    cmp     ebx, RADIX_NULL
-    je      .done
-    cmp     ebx, [r12 + RadixTree.max_nodes]
-    jae     .done
-
     mov     rax, rbx
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
@@ -1387,19 +1553,23 @@ radix_pin_path:
 
 .next_parent:
     mov     ebx, [rax + RadixNode.parent_idx]
-    jmp     .pin_loop
+    cmp     ebx, RADIX_NULL
+    jne     .pin_loop
 
-.done:
+    add     rsp, 8
     pop     r13
     pop     r12
     pop     rbx
-.ret:
+    mov     eax, 1
+    ret
+.refuse:
+    xor     eax, eax
     ret
 
 ; ----------------------------------------------------------------------------
 ; void radix_unpin_path(RadixTree *tree [rdi], u32 node_id [esi])
 ; Walks from node_id up to root, decrementing ref_cnt; any unpinned leaf
-; reaching ref_cnt == 0 && child_cnt == 0 re-enters the LRU list!
+; reaching ref_cnt == 0 && child_cnt == 0 re-enters the LRU list
 ; ----------------------------------------------------------------------------
 radix_unpin_path:
     cmp     esi, [rdi + RadixTree.max_nodes]
@@ -1408,6 +1578,7 @@ radix_unpin_path:
     push    rbx
     push    r12
     push    r13
+    sub     rsp, 8                          ; each LRU call also saves rax
 
     mov     r12, rdi                        ; tree
     mov     ebx, esi                        ; cur = node_id
@@ -1470,6 +1641,7 @@ radix_unpin_path:
     jmp     .unpin_loop
 
 .done:
+    add     rsp, 8
     pop     r13
     pop     r12
     pop     rbx
@@ -1638,14 +1810,10 @@ radix_evict_lru_ex:
     call    kv_pool_release
 
 .free_node:
-    ; 5. Save parent_idx, reset node, return to node_free_stack
+    ; Preserve the subtree maximum before returning the cleared node to the free stack.
     mov     ecx, [rbp + RadixNode.parent_idx]
-    mov     dword [rbp + RadixNode.flags], 0
-    mov     dword [rbp + RadixNode.parent_idx], RADIX_NULL
-    mov     dword [rbp + RadixNode.pid_full], RADIX_NULL
-    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
-    mov     dword [rbp + RadixNode.ref_cnt], 0
-    mov     dword [rbp + RadixNode.child_cnt], 0
+    mov     r8, [rbp + RadixNode.last_access_step]
+    call    radix_clear_node
 
     mov     eax, [r12 + RadixTree.node_free_top]
     mov     rdx, [r12 + RadixTree.node_free_stack]
@@ -1666,18 +1834,17 @@ radix_evict_lru_ex:
     ; Internal-node timestamps are lazy. The logical value is the maximum
     ; across the subtree. Preserve that maximum before a child disappears.
     ; LRU order is always explicit and never computed from timestamps.
-    mov     rdx, [rbp + RadixNode.last_access_step]
-    cmp     [rax + RadixNode.last_access_step], rdx
+    cmp     [rax + RadixNode.last_access_step], r8
     jae     .stamp_ok
-    mov     [rax + RadixNode.last_access_step], rdx
+    mov     [rax + RadixNode.last_access_step], r8
 .stamp_ok:
     dec     dword [rax + RadixNode.child_cnt]
     jnz     .evict_loop                     ; parent still has other children
 
     cmp     dword [rax + RadixNode.ref_cnt], 0
-    jne     .evict_loop                     ; parent is pinned!
+    jne     .evict_loop                     ; parent is pinned
     test    dword [rax + RadixNode.flags], RADIX_NODE_PINNED_SYS
-    jnz     .evict_loop                     ; permanently pinned!
+    jnz     .evict_loop                     ; permanently pinned
 
     mov     rdi, r12
     mov     esi, ecx
@@ -1686,7 +1853,7 @@ radix_evict_lru_ex:
     call    radix_lru_push_tail
     jmp     .evict_loop
 
-    ; Phase 2: SWA-only pressure -> tombstone pid_swa from lru_swa_tail (keeps node & pid_full!)
+    ; Phase 2: SWA-only pressure -> tombstone pid_swa from lru_swa_tail (keeps node & pid_full)
 .swa_tombstone_loop:
     mov     rax, [r12 + RadixTree.swa_pool]
     test    rax, rax
