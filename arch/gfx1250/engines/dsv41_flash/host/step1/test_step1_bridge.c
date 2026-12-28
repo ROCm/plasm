@@ -451,6 +451,20 @@ static void test_short_tags(void) {
     }
 }
 
+static void test_handoff_vocab(void) {
+    const uint32_t vocab = 4096;
+    int32_t out[6] = {0, 4095, 1, -1, -1, -1}, mids[5] = {4095, 0, 1, 2, 3};
+    uint32_t emitted[6], accepted, next[6], n;
+    assert(step1_handoff_draft_to_prefill(out, 2, 3, 2, mids, vocab, emitted, &accepted, next, &n) == 0);
+    assert(accepted == 3 && emitted[1] == vocab - 1 && n == 6 && next[1] == vocab - 1);
+    out[1] = (int32_t)vocab;
+    assert(step1_handoff_draft_to_prefill(out, 2, 3, 2, NULL, vocab, emitted, &accepted, next, &n) != 0);
+    out[1] = 0;
+    mids[4] = (int32_t)vocab + 1;
+    assert(step1_handoff_draft_to_prefill(out, 2, 3, 2, mids, vocab, emitted, &accepted, next, &n) != 0);
+    printf("PASS test_handoff_vocab (emitted and next draft tokens)\n");
+}
+
 static int32_t g_stop[4];
 static int get_stop(void *c, int r, void *dst, uint64_t va, size_t n) { (void)c; (void)va; memcpy(dst, &g_stop[r], n); return 0; }
 
@@ -547,6 +561,7 @@ int main(void) {
     test_rot_vote_and_probe();
     test_fast_host_and_rollback();
     test_short_tags();
+    test_handoff_vocab();
     test_early_look();
     test_hand_over_copy();
     free(g_rope);

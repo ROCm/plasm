@@ -905,11 +905,11 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                                        out0->verdict[os][0][0],
                                        out0->verdict[os][1][0],
                                        out0->verdict[os][2][0],
-                                       b->run_draft ? mids5 : NULL,
+                                       b->run_draft ? mids5 : NULL, req->vocab_size,
                                        res->emitted, &res->accepted,
                                        res->next_draft, &res->n_draft_next) != 0) {
         b->faulted = 1;
-        *why = "step1 invalid C1Outputs verdict/out (terminal)";
+        *why = "step1 invalid C1Outputs verdict/out or draft token (terminal)";
         return -1;
     }
     if (forced && res->accepted != forced) {

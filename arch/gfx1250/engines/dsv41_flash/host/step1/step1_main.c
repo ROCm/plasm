@@ -42,6 +42,7 @@ static struct {
     /* tick */
     uint64_t steps, all_steps, ns_step, last_end;
     uint64_t log_steps, log_acc;
+    uint64_t early_guard_missed;
     Hist early;                                         /* tokens sent to the end of the step */
     Hist step, gap;                                     /* host time of one step; end of one step to the end of the next */
     uint64_t widened;
@@ -283,6 +284,7 @@ static int timed_sync(void *ctx) {
         fprintf(stderr, "server: one-launch step: GUARD OVERWRITTEN: %s\n", why); rc = -1;
     }
     S.t_end = now_ns();
+    if (nth <= S.guard_steps) S.early_guard_missed = S.br.early_missed;
     if (!rc && S.t_early && nth > S.guard_steps) hist_add(&S.early, S.t_end - S.t_early);
     if (rc) fprintf(stderr, "server: one-launch step: step %llu failed or timed out after %.1f ms: stopping, no further launch\n",
                     (unsigned long long)S.br.steps_run + 1, (S.t_end - S.t_kick) / 1e6);
@@ -493,9 +495,12 @@ int step1_main_report(void) {
     fprintf(stderr, "server: one-launch step: %llu hand-offs in (%.3f ms, %.2f MB each), %llu out, %llu verify steps by the engine, %llu steps filled to six rows\n",
             (unsigned long long)S.br.handoffs_in, S.br.handoffs_in ? S.ns_hand / 1e6 / S.br.handoffs_in : 0.0, S.br.handoffs_in ? S.hand_bytes / 1e6 / S.br.handoffs_in : 0.0,
             (unsigned long long)S.br.handoffs_out, (unsigned long long)(s->verify_steps - s->step1_steps), (unsigned long long)S.widened);
-    if (S.early_on)
+    if (S.early_on) {
         fprintf(stderr, "server: one-launch step: early tokens: %llu steps, %llu missed; sent before the step's end, us: median %u, p10 %u, p90 %u (%llu)\n", (unsigned long long)S.br.early_steps,
                 (unsigned long long)S.br.early_missed, hist_at(&S.early, .5), hist_at(&S.early, .1), hist_at(&S.early, .9), (unsigned long long)S.early.n);
+        fprintf(stderr, "server: one-launch step: early misses during guard steps: %llu, after guard steps: %llu\n",
+                (unsigned long long)S.early_guard_missed, (unsigned long long)(S.br.early_missed - S.early_guard_missed));
+    }
     if (S.gpu_handoff_in)
         fprintf(stderr, "server: one-launch step: GPU handoff-in launches: %llu\n", (unsigned long long)S.br.hi_kernel_launches);
     fprintf(stderr, "server: one-launch step: host us per step, median (mean):");

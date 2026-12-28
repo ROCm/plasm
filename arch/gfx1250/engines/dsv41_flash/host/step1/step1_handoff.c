@@ -241,7 +241,7 @@ int step1_handoff_draft_to_step(const uint32_t draft_in[STEP1_HO_MAX_ROWS], uint
 
 int step1_handoff_draft_to_prefill(const int32_t out_row[STEP1_HO_MAX_ROWS],
                                    int32_t acc_drafts, int32_t rej_drafts, int32_t anchor_row,
-                                   const int32_t *mids5,
+                                   const int32_t *mids5, uint32_t vocab_size,
                                    uint32_t emitted_out[STEP1_HO_MAX_ROWS],
                                    uint32_t *accepted_out,
                                    uint32_t next_draft_out[STEP1_HO_MAX_ROWS],
@@ -252,7 +252,7 @@ int step1_handoff_draft_to_prefill(const int32_t out_row[STEP1_HO_MAX_ROWS],
 
     const uint32_t acc_total = (uint32_t)(acc_drafts + 1);
     for (uint32_t i = 0; i < acc_total; ++i) {
-        if (out_row[i] < 0) return -1;
+        if (out_row[i] < 0 || (uint32_t)out_row[i] >= vocab_size) return -1;
         emitted_out[i] = (uint32_t)out_row[i];
     }
     for (uint32_t i = acc_total; i < STEP1_HO_MAX_ROWS; ++i) {
@@ -264,7 +264,7 @@ int step1_handoff_draft_to_prefill(const int32_t out_row[STEP1_HO_MAX_ROWS],
     next_draft_out[0] = emitted_out[acc_total - 1u];
     if (mids5) {
         for (uint32_t i = 0; i < 5u; ++i) {
-            if (mids5[i] < 0) return -1;
+            if (mids5[i] < 0 || (uint32_t)mids5[i] >= vocab_size) return -1;
             next_draft_out[i + 1u] = (uint32_t)mids5[i];
         }
         *n_draft_out = 6u;

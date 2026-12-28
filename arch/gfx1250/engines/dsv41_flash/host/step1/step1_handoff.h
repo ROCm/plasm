@@ -128,7 +128,7 @@ int step1_handoff_draft_to_step(const uint32_t draft_in[STEP1_HO_MAX_ROWS], uint
 
 int step1_handoff_draft_to_prefill(const int32_t out_row[STEP1_HO_MAX_ROWS],
                                    int32_t acc_drafts, int32_t rej_drafts, int32_t anchor_row,
-                                   const int32_t *mids5,
+                                   const int32_t *mids5, uint32_t vocab_size,
                                    uint32_t emitted_out[STEP1_HO_MAX_ROWS],
                                    uint32_t *accepted_out,
                                    uint32_t next_draft_out[STEP1_HO_MAX_ROWS],
