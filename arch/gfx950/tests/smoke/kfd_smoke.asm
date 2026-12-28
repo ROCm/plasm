@@ -87,18 +87,20 @@ check_out:
     xor eax,eax
     ret
 .bad:
+    sub rsp,8
     push rax
     push rcx
     lea rdi,[m_fail_mis]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_fail_ret]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp+8]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
+    add rsp,24
     mov rax,-1
     ret
 

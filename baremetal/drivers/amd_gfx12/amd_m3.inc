@@ -689,7 +689,7 @@ amd_m3_init:
     push r13
     push r14
     push r15
-    sub rsp,64
+    sub rsp,72
     ; [rsp+0]  = layer_idx
     ; [rsp+8]  = slot_idx
     ; [rsp+16] = k_cache_l
@@ -1520,7 +1520,7 @@ amd_m3_init:
     say k_m3a_nomodel
     xor eax,eax
 .out:
-    add rsp,64
+    add rsp,72
     pop r15
     pop r14
     pop r13
@@ -1538,7 +1538,7 @@ amd_m3_run_prompt:
     push r13
     push r14
     push r15
-    sub rsp,24
+    sub rsp,32
 
     mov r12,rdi
     xor r13d,r13d
@@ -1676,11 +1676,13 @@ amd_m3_run_prompt:
     xor edx,edx
     mov rcx,10
     div rcx
+    sub rsp,8
     push rdx
     call amd_print_dec
     mov al,'.'
     call emit
     pop rax
+    lea rsp,[rsp+8]
     call amd_print_dec
     say k_ui_stat2
 .no_tps:
@@ -1693,7 +1695,7 @@ amd_m3_run_prompt:
 .gpu_err:
     say k_m3_gpu_err
 .out:
-    add rsp,24
+    add rsp,32
     pop r15
     pop r14
     pop r13
@@ -1705,6 +1707,7 @@ amd_m3_run_prompt:
 ; amd_m3_run() - Initializes Qwen3-0.6B on Navi 48 & runs 2 benchmark prompts
 ; ============================================================================
 amd_m3_run:
+    sub rsp,8
     call amd_m3_init
     test eax,eax
     jz .done
@@ -1714,6 +1717,7 @@ amd_m3_run:
     call amd_m3_run_prompt
     say k_m3a_pass
 .done:
+    lea rsp,[rsp+8]
     ret
 
 k_m3a_bench_prompt: db 'Write a short paragraph explaining how modern GPUs accelerate large language models.',0

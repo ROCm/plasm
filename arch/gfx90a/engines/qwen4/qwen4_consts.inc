@@ -253,7 +253,7 @@ endstruc
 %define KSLOT_HOST_ARGMAX   0x48000     ; u32[6] read by CPU
 %define KSLOT_HOST_DRAFTS   0x48040     ; u32[6] verify tokens [t0, d1..] copied by k_tok_embed, read by CPU
 %define KSLOT_STEP_MIRROR   0x48080     ; u32 acc, stop, count, steps written by k_step_accept, read by CPU
-%define KSLOT_STEP_RING     0x48400     ; u32[256] decoded tokens written by k_step_accept, read by CPU
+%define KSLOT_STEP_RING     0x48400     ; u32[Q4_MAX_SEQ] decoded tokens written by k_step_accept, read by CPU
 %define KSLOT_HC_UP_MIX_B4      0x5D000     ; scale-SiLU + up + mix
 %define KSLOT_RTR_DEDUP_B4      0x4A000     ; 4 KiB
 %define KSLOT_MOE_GU_Q4K_B128   0x4C000     ; 4 KiB (R=1 b128 Q4_K GU)
@@ -316,9 +316,14 @@ endstruc
 %define KSLOT_SAMPLE            0xAC000     ; 16 KiB (0xAC000-0xAFFFF): k_sample
 %endif
 %define KSLOT_KERNARG           0x4B000
-%define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
+; Keep all 5,632 argument slots when the token output needs an extra page.
+%define KSLOT_KERNARG_BASE  ((KSLOT_STEP_RING + 4 * Q4_MAX_SEQ + 0xFFF) & ~0xFFF)
+%if KSLOT_KERNARG_BASE < 0x50000
+%undef KSLOT_KERNARG_BASE
+%define KSLOT_KERNARG_BASE  0x50000
+%endif
 %define KSLOT_KERNARG_STRIDE 128
-%define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
+%define KSLOT_ARENA_SIZE    (KSLOT_KERNARG_BASE + 0xB0000)
 
 %ifdef N_SEQ        ; multi-sequence decode prototype (ns_host.inc)
 %define NS_SEQ_STRIDE       ST_GROUP1   ; state block per sequence (slots, KV, activations; no group 1)

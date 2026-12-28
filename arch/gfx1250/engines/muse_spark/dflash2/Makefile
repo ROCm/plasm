@@ -60,7 +60,7 @@ $(BUILD):
 ../build/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 	$(MAKE) -C .. build/kfd_mgpu.o
 
-PATCH_KDESC = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
+PATCH_KDESC = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
 
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@.raw
@@ -79,11 +79,12 @@ $(BUILD)/test_dflash2_bench: $(BUILD)/test_dflash2_bench.o $(BUILD)/dflash2_runn
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: all
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/test_dflash2_bench | grep -q INTERP
-	readelf -lW $(BUILD)/test_dflash2_bench | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/test_dflash2_bench.o
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/test_dflash2_bench
 
 clean:
 	rm -rf $(BUILD)

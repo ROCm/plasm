@@ -42,11 +42,11 @@ $(BUILD)/minimax_m31_gfx950: $(BUILD)/minimax_host_gfx950.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(BUILD)/minimax_m31_gfx950
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/rdna.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin > /tmp/mm950_v.txt || { cat /tmp/mm950_v.txt; exit 1; }; \
-		tail -n 1 /tmp/mm950_v.txt; \
+		python3 $(ROOT)/toolchain/verify/rdna.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/minimax_m31_gfx950 | grep -q INTERP
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/minimax_m31_gfx950
 	@echo "STATIC_ELF_OK: $(BUILD)/minimax_m31_gfx950"
 
 clean:

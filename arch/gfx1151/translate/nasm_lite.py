@@ -6,7 +6,7 @@
 
 It supports only what Plasm's GPU kernel files use: %include, %define (object- and
 function-like), %assign, %macro/%endmacro with %1..%N, %%local labels and %+, %rep/%endrep,
-%if/%else/%endif, labels, $, bits, times, db/dw/dd/dq. It records every call of a "leaf"
+%if, %ifdef, %ifndef, %elif, %else and %endif, labels, $, bits, times, db/dw/dd/dq. It records every call of a "leaf"
 macro (a macro whose body has only data directives) with its evaluated arguments and the
 words it emits. That trace gives instruction forms and counts without NASM or LLVM.
 
@@ -235,6 +235,17 @@ class Asm:
                 return p
         raise NasmError("include %s not found" % name)
 
+    def condition(self, line):
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            directive, expr = parts[0].lower(), parts[1]
+            if directive in ("%if", "%elif"):
+                return bool(self.eval(expr))
+            if directive in ("%ifdef", "%ifndef") and re.fullmatch(r"[a-zA-Z_]\w*", expr):
+                defined = expr in self.defs or expr in self.assigns
+                return defined if directive == "%ifdef" else not defined
+        raise NasmError("unsupported condition: " + line)
+
     def run_lines(self, lines, where):
         i = 0
         n = len(lines)
@@ -288,26 +299,34 @@ class Asm:
                     self.run_lines(body, where)
                 continue
             if low.startswith("%if"):
-                cond = self.eval(s[3:])
-                tb, fb, depth, cur = [], [], 1, None
-                cur = tb
-                while True:
+                selected = self.condition(s)
+                taken = selected
+                saw_else = False
+                body = []
+                depth = 1
+                while i < n:
                     l2 = lines[i]
                     i += 1
-                    t2 = l2.strip().lower()
-                    if t2.startswith("%if"):
+                    directive = l2.strip().lower().split()
+                    head = directive[0] if directive else ""
+                    if head.startswith("%if"):
                         depth += 1
-                    elif t2.startswith("%endif"):
+                    elif head == "%endif":
                         depth -= 1
-                        if depth == 0:
+                        if not depth:
                             break
-                    elif t2.startswith("%else") and depth == 1:
-                        cur = fb
+                    elif depth == 1 and head.startswith(("%else", "%elif")):
+                        if saw_else or head not in ("%else", "%elif"):
+                            raise NasmError("unexpected conditional directive: " + l2)
+                        saw_else = head == "%else"
+                        selected = not taken and (saw_else or self.condition(l2.strip()))
+                        taken |= selected
                         continue
-                    elif t2.startswith("%elif"):
-                        raise NasmError("%elif not supported")
-                    cur.append(l2)
-                self.run_lines(tb if cond else fb, where)
+                    if selected:
+                        body.append(l2)
+                if depth:
+                    raise NasmError("missing %endif")
+                self.run_lines(body, where)
                 continue
             if low.startswith("%include"):
                 name = re.search(r'"([^"]+)"', s).group(1)

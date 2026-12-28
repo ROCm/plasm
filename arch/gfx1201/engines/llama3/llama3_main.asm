@@ -262,6 +262,7 @@ success:
     syscall
 
 resolve_model:
+    sub rsp,8
     lea rdi,[dir_path]
     lea rsi,[empty]
     call mp_resolve_path
@@ -336,6 +337,7 @@ resolve_model:
     test ebx,ebx
     jz .ambiguous
     lea rdi,[dir_path]
+    lea rsp,[rsp+8]
     ret
 .ambiguous:
     fail err_ambiguous
@@ -360,6 +362,7 @@ resolve_model:
 %endmacro
 
 show_info:
+    sub rsp,8
     field msg_model, shards
     field msg_tensors, tensors
     field msg_q8, q8_count
@@ -408,6 +411,7 @@ show_info:
     cmp ebx,L3_MAX_TP
     jbe .plan
 .done:
+    lea rsp,[rsp+8]
     ret
 .invalid:
     cmp dword [tp],0
@@ -474,6 +478,7 @@ read_input:
     ret
 
 read_ids:
+    sub rsp,8
     call read_input
     lea r8,[rdi+rsi]
     lea r9,[ids]
@@ -513,6 +518,7 @@ read_ids:
     test ecx,ecx
     jz bad_ids
     mov eax,ecx
+    lea rsp,[rsp+8]
     ret
 
 prepare_prompt:
@@ -718,12 +724,14 @@ generate:
     fail err_dump
 
 print_number:
+    sub rsp,8
     mulsd xmm0,[million]
     cvtsd2si rax,xmm0
     lea rdi,[number_buf]
     call l3_fixed
     mov byte [rdi],0
     lea rdi,[number_buf]
+    lea rsp,[rsp+8]
     jmp kfd_print_str
 
 print_rate:

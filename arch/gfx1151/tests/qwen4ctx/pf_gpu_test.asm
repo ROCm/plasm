@@ -16,7 +16,7 @@ bits 64
 default rel
 %include "kfd_consts.inc"
 
-extern kfd_init, kfd_alloc, kfd_enqueue, kfd_sync, kfd_print_str, kfd_print_hex64
+extern kfd_init, kfd_alloc, kfd_enqueue_checked, kfd_sync, kfd_print_str, kfd_print_hex64
 
 %define MAX_DISP    4096
 %define ENT_SZ      152
@@ -249,7 +249,7 @@ _start:
     mov ecx,[r14+8]
     mov r8d,[r14+12]
     mov r9d,1
-    call kfd_enqueue
+    call kfd_enqueue_checked
     inc r13d
     add r14,ENT_SZ
     test r13d,511

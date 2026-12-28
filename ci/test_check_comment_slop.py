@@ -177,6 +177,26 @@ class Shape(unittest.TestCase):
         diff = "".join(diff_of(f"a/k{i}.asm", [text], start=10 * i + 1) for i in range(3))
         self.assertEqual(len(slop.find_duplicates(slop.collect(diff)[0])), 1)
 
+    def test_required_notice_on_existing_files(self):
+        header = ["; Copyright (C) 2026 Advanced Micro Devices, Inc.", "; SPDX-License-Identifier: MIT"]
+
+        def groups(lines):
+            diff = "".join(diff_of(f"a/k{i}.asm", lines, start=1) for i in range(3))
+            return slop.find_duplicates(slop.collect(diff)[0])
+
+        self.assertEqual(groups(header), [])
+        self.assertEqual(len(groups(header + ["; prefetch superblock headers into scalar registers group"])), 1)
+
+    def test_required_notice_after_shebang(self):
+        header = ["# Copyright (C) 2026 Advanced Micro Devices, Inc.", "# SPDX-License-Identifier: MIT"]
+
+        def groups(lines, start):
+            diff = "".join(diff_of(f"a/tool{i}.sh", lines, start=start) for i in range(3))
+            return slop.find_duplicates(slop.collect(diff)[0])
+
+        self.assertEqual(groups(header, 2), [])
+        self.assertEqual(len(groups(header + ["# prefetch superblock headers into scalar registers group"], 2)), 1)
+
     def test_license_header_is_not_a_repeated_explanation(self):
         header = [
             "# Copyright (C) 2026 Advanced Micro Devices, Inc.",
@@ -315,6 +335,15 @@ class EndToEnd(unittest.TestCase):
         rc, out = self.run_main("--all-files")
         self.assertEqual(rc, 1)
         self.assertIn("k.asm:1: performance claim", out)
+
+    def test_push_to_the_upstream_branch_checks_the_pushed_range(self):
+        # on main, origin/main and HEAD are the same; the pushed range must still be read
+        before = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.commit("k.asm", "; hides the latency\n")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        rc, out = self.run_main("--from-ref", before)
+        self.assertEqual(rc, 1)
+        self.assertIn("mechanism claim", out)
 
     def test_bad_ref_is_an_error_not_a_pass(self):
         self.assertEqual(self.run_main("--from-ref", "no-such-ref")[0], 2)

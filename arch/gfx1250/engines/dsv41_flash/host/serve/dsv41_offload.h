@@ -72,7 +72,7 @@ typedef struct {
     OflOp     *ops;
     OflDemoteRec *recs;
     OflRestore *restores;
-    uint32_t   ops_cap, rec_cap, rs_cap, ops_head, ops_count, _pad;
+    uint32_t   ops_cap, rec_cap, rs_cap, ops_head, ops_count, rid_epoch;
     uint64_t   inflight_bytes, max_inflight;
     uint64_t   stat_demoted, stat_demote_drop, stat_restored, stat_restores;
 } OflEngine;
@@ -86,7 +86,7 @@ typedef struct {
     uint64_t  req_id;
     uint32_t *tok;              /* prompt (owned; handed to the request at submit) */
     uint32_t  len, max_new, ignore_eos, used;
-    int32_t   rid;              /* restore id, -1 = none (submit as soon as a slot is free) */
+    int64_t   rid;              /* restore id, -1 = none (submit as soon as a slot is free) */
     OflPlanReq req;
     OflPlan    plan;
     uint32_t  *nodes, *pids, *fullp, *swap;
@@ -105,6 +105,7 @@ typedef struct Dsv41ServeOffload {
     uint32_t    low_full, low_swa;              /* demote when free pages drop below these */
     uint32_t  (*kick)(void *ctx);               /* flush pending copies and ring the doorbells */
     void       *kick_ctx;
+    int       (*drain)(void *ctx);              /* optional bounded flush and sync at shutdown, using kick_ctx */
     /* optional admission check before restore_begin (dsv41_restore_fit): 1 room now, 0 retry after
      * prior copies drain, -1 never fits (recompute) */
     int       (*fit)(void *ctx, uint32_t full_pages, uint32_t swa_pages);
@@ -123,5 +124,7 @@ int dsv41_serve_offload_init(struct Dsv41Serve *s, Dsv41ServeOffload *o, uint32_
                              uint32_t host_swa_pages, void *arena_full, void *arena_swa, uint64_t full_page_bytes,
                              uint64_t swa_page_bytes, void *copy_ctx, OflCopySubmit submit, OflCopyDone done,
                              uint32_t (*kick)(void *), void *kick_ctx, uint64_t max_inflight, const char **why);
-void dsv41_serve_offload_fini(Dsv41ServeOffload *o);
+/* Stop admissions and ticks first. On -1 retain owner, queues and arenas and retry
+ * only shutdown. A successful return releases the owner and invalidates s->ofl. */
+int dsv41_serve_offload_fini(Dsv41ServeOffload *o);
 #endif

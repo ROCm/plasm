@@ -41,8 +41,11 @@ MOE_BINS := \
 	$(BUILD)/k_dsv41_moe_gu_w4a8_tile.bin \
 	$(BUILD)/k_dsv41_moe_gu_w4a8_sh_k4_tile.bin \
 	$(BUILD)/k_dsv41_moe_gu_w4a8_big_tile.bin \
+	$(BUILD)/k_dsv41_moe_gu_w4a8_mid_tile.bin \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_tile.bin \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_tile.bin \
+	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin \
+	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_big_tile.bin
 
 MOE_CASES_DIR := $(BUILD)/moe_cases
@@ -137,11 +140,20 @@ $(BUILD)/k_dsv41_moe_gu_w4a8_sh_k4_tile.bin: kernels/k_dsv41_moe_gu_w4a8.asm ker
 $(BUILD)/k_dsv41_moe_gu_w4a8_big_tile.bin: kernels/k_dsv41_moe_gu_w4a8_big_tile.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
 	$(NASM_301) $(KFLAGS) -DDSV41_MOE_CACHED=1 $< -o $@
 
+$(BUILD)/k_dsv41_moe_gu_w4a8_mid_tile.bin: kernels/k_dsv41_moe_gu_w4a8_mid.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_MOE_CACHED=1 -DDSV41_MOE_SHARED_FP8=1 $< -o $@
+
 $(BUILD)/k_dsv41_moe_dn_w4a8_k640_tile.bin: kernels/k_dsv41_moe_dn_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
 	$(NASM_301) $(KFLAGS) -DDSV41_DN_K640=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_W2_TILE=1 $< -o $@
 
 $(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_tile.bin: kernels/k_dsv41_moe_dn_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
 	$(NASM_301) $(KFLAGS) -DDSV41_DN_K640=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_DN_FAST=1 -DDSV41_MOE_SHARED_FP8=1 -DDSV41_MOE_SH_FIRST=1 -DDSV41_MOE_W2_TILE=1 -DDSV41_MOE_DN_NOWB=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin: kernels/k_dsv41_moe_dn_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_DN_K640=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_DN_FAST=1 -DDSV41_MOE_SHARED_FP8=1 -DDSV41_MOE_SH_FIRST=1 -DDSV41_MOE_W2_TILE=1 -DDSV41_MOE_DN_NOWB=1 -DDSV41_DN_DEEP=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin: kernels/k_dsv41_moe_dn_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_DN_K640=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_DN_FAST=1 -DDSV41_MOE_SHARED_FP8=1 -DDSV41_MOE_SH_FIRST=1 -DDSV41_MOE_W2_TILE=1 -DDSV41_MOE_DN_NOWB=1 -DDSV41_DN_DEEP=1 -DDSV41_DN_NOINV=1 $< -o $@
 
 $(BUILD)/k_dsv41_moe_dn_w4a8_k640_big_tile.bin: kernels/k_dsv41_moe_dn_w4a8_k640_big_tile.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
 	$(NASM_301) $(KFLAGS) -DDSV41_MOE_CACHED=1 $< -o $@
@@ -170,7 +182,7 @@ nasm-check: dsv41_consts.inc tests/check_consts.asm $(MOE_BINS) | $(BUILD)
 
 # Verify zero GPU/KFD/DRI/HIP/AMDGPU undefined symbols across all CPU library/test artifacts
 sym-check: $(BUILD)/dsv41_weights.o $(BUILD)/libdsv41_weights.so $(BUILD)/test_dsv41_loader $(BUILD)/dsv41_moe_dispatch.o $(BUILD)/libdsv41_moe.so $(BUILD)/test_dsv41_moe_dispatch
-	@! nm -u $^ | grep -iE 'kfd|dri|hip_|amdgpu'
+	python3 -I ../../../../toolchain/verify/host_elf.py --deny 'kfd|dri|hip_|amdgpu' $^
 	@echo "[OK] nm -u clean: zero kfd|dri|hip_|amdgpu symbols in CPU artifacts"
 
 isa-check: $(MOE_BINS) tests/verify_moe_isa.py

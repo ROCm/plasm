@@ -95,7 +95,9 @@ samp_uniform_f64:
     mov rax,0x9E3779B97F4A7C15
     add [rbp+CBSlot.rng_state],rax
     mov rdi,[rbp+CBSlot.rng_state]
+    sub rsp,8
     call samp_splitmix64_mix
+    lea rsp,[rsp+8]
     shr rax,11
     cvtsi2sd xmm0,rax
     mulsd xmm0,[samp_c_inv2p53]

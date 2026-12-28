@@ -142,6 +142,7 @@ df_init:
     push r12
     push r13
     push r14
+    sub rsp,8
     lea rdi,[df_path]
     lea rsi,[df_rel_blob]
     call mp_resolve_path
@@ -227,7 +228,10 @@ df_init:
     mov qword [r9+0x20],0
     ENQ KSLOT_TOK_EMBED, Q4_N_EMBD, 256, 0, 1
     call kfd_sync
+    test rax,rax
+    js .lost
 .out:
+    lea rsp,[rsp+8]
     pop r14
     pop r13
     pop r12
@@ -239,6 +243,9 @@ df_init:
 .rd_err:
     mov rax,-5
     jmp .out
+.lost:
+    call kfd_batch_abort
+    ud2
 
 ; --- kernarg field helpers (r9 = kernarg slot) ---
 %macro DF_P 2                   ; field offset, [lea expr] or 0
@@ -320,6 +327,7 @@ df_enq_absorb:
     mov rbx,[g_df_st]
     mov r12d,edi
     mov r13d,esi
+    sub rsp,8
     push rdx
     ALLOC_KA r9
     DF_P 0x00, rbx+DF_ST_TAPSQ
@@ -336,7 +344,9 @@ df_enq_absorb:
     DF_W 0x18, 5
     mov [r9+0x20],r12d
     mov [r9+0x24],r13d
-    pop qword [r9+0x28]
+    pop rdx
+    lea rsp,[rsp+8]
+    mov [r9+0x28],rdx
     ENQ DF_KS_KVRING, (8 * 16 * 64), 64, 0, 1
     pop r13
     pop r12
@@ -350,6 +360,7 @@ df_enq_draft:
     push r12
     push r13
     push r14
+    sub rsp,8
     mov rbx,[g_df_st]
     mov r12d,edi                ; ring_end
     mov r14,rsi                 ; anchor ptr
@@ -452,6 +463,7 @@ df_enq_draft:
     DF_W 0x30, 7
     mov dword [r9+0x38],DF_V
     ENQ DF_KS_SELECT, 64, 64, 9920, 1
+    lea rsp,[rsp+8]
     pop r14
     pop r13
     pop r12
@@ -489,6 +501,8 @@ df_enq_tap:
     mov ecx,256
     xor r8d,r8d
     mov r9d,1
+    sub rsp,8
     call kfd_enqueue
+    lea rsp,[rsp+8]
 .no:
     ret

@@ -26,12 +26,16 @@ $(BUILD)/test_kernels.o: test_kernels.asm $(ROOT)/arch/gfx1201/runtime/kfd_const
 $(BUILD)/test_kernels: $(BUILD)/test_kernels.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
+LLVM ?= /opt/rocm/llvm/bin
+OBJDUMP ?= $(LLVM)/llvm-objdump
+
 verify: $(KERNEL_BINS) $(BUILD)/test_kernels
+	@test -n "$(strip $(KERNELS))" || { echo "empty kernel list for $@" >&2; exit 1; }
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin || exit 1; \
 	done
-	! readelf -lW $(BUILD)/test_kernels | grep -q INTERP
-	readelf -lW $(BUILD)/test_kernels | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/test_kernels
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/test_kernels.o
 
 test: all
 	python3 verify_kernels.py --gen
