@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; baremetal/efi/state.inc - Clean-Room AMD-Only Read-Only Constants & BSS
 ;
@@ -59,6 +63,15 @@ m3_f_one:       dd 1.0
 
 ; Pad .text to 4096-byte boundary so .bss (vfollows=.text align=4096) is contiguous
 align 4096, db 0
+%ifdef HAVE_CPU_DRAFTER
+; Keep the linker's RIP-relative displacement to g_st. The flat code and
+; constants end at the boundary where the loader supplies a zeroed pointer.
+df_cpu_bm_blob:
+    incbin "build/dflash2_cpu_bm.bin"
+%if ($ - df_cpu_bm_blob) == 0 || (($ - df_cpu_bm_blob) % 4096) != 0
+%error "invalid CPU drafter image size"
+%endif
+%endif
 _file_end:
 
 ; ============================================================================
@@ -67,9 +80,21 @@ _file_end:
 ; ============================================================================
 absolute _file_end
 _bss_start:
+%ifdef HAVE_CPU_DRAFTER
+df_cpu_bm_state:    resq 1
+%if (df_cpu_bm_state - _file_end) != 0 || ($ - df_cpu_bm_state) != 8
+%error "CPU drafter g_st must occupy the first eight bytes of BSS"
+%endif
+alignb 64
+%endif
 
 ; UEFI handles & boot services state
 image_handle:       resq 1
+%ifdef HAVE_CPU_DRAFTER
+%if image_handle - df_cpu_bm_state < 8
+%error "UEFI handles must follow the CPU drafter state"
+%endif
+%endif
 system_table:       resq 1
 boot_services:      resq 1
 loaded_image:       resq 1
@@ -160,6 +185,14 @@ alignb 64
 amd_m2_wptr:        resq 1
 amd_m2_fence_seq:   resq 1
 amd_m2_pkt_buf:     resd 64
+; ring space accounting of amd_m2_ring_append (amd_m2.inc)
+amd_m2_rfloor:      resq 1          ; ring position the command processor is known to have passed
+amd_m2_mark_seq:    resq 1          ; a fence number, and the ring position its packet lies at or behind
+amd_m2_mark_wptr:   resq 1
+amd_m2_force_seq:   resq 1          ; the fence the ring writer queued itself (0 = none out)
+amd_m2_force_wptr:  resq 1          ; ring position right behind it
+amd_m2_ring_dead:   resd 1          ; 1 = that fence timed out: a full ring fails at once
+amd_m2_batch_err:   resd 1          ; 1 = an append was refused: the batch lost a packet (amd_m2_batch_reset)
 
 %ifdef QWEN4_EXL3_INT8_B16
 ; 64-core Zen 5 SMP BSS (baremetal/efi/smp.inc)
@@ -566,18 +599,24 @@ q4_state_va:        resq 1
 q4_weights_va:      resq 1
 q4_cur_ka_va:       resq 1
 q4_ka_idx:          resq 1
+q4_plan_rows:       resq 1
+q4_plan_layers:     resq 1
+q4_plan_count:      resd 1
+q4_step_open:       resd 1
+q4_step_left:       resq 1
+q4_step_fence:      resq 1
 q4_cur_slot:        resd 1
 q4_queued_disps:    resd 1
 q4_last_kid:        resd 1
 q4_last_block_x:    resd 1
-q4_conv_cur:        resd 1
-q4_gdn_cur:         resd 1
-q4_ple_cur:         resd 1
-q4_ple_nc:          resd 1
-q4_ple_nk:          resd 1
-q4_ple_nq:          resd 1
-q4_ple_voc:         resd 1
-q4_ple_off:         resq 1
+q4_conv_cur:        resq 1
+q4_gdn_cur:         resq 1
+q4_ple_cur:         resq 1
+q4_ple_nc:          resq 1
+q4_ple_nk:          resq 1
+q4_ple_nq:          resq 1
+q4_ple_voc:         resq 16
+q4_ple_off:         resq 16
 q4_ple_table_host:  resq 1
 q4_tok_embd_host:   resq 1
 q4_h_mtp_ptr:       resq 1
@@ -592,18 +631,19 @@ q4_mtp_eh_proj:     resq 1
 q4_mtp_hc_norm:     resq 1
 q4_mtp_hc_up:       resq 1
 q4_mtp_hc_down:     resq 1
-q4_mtp_steps:       resd 1
+q4_mtp_steps:       resq 1
 q4_tok_im_start:    resd 1
 q4_tok_im_end:      resd 1
 q4_tok_think:       resd 1
 q4_tok_think_end:   resd 1
-q4_rev_bytes:       resb 256
+q4_rev_bytes:       resb 512
 q4_ple_mult:        resq 4
 q4_ple_conv:        resq 64
 q4_ple_key:         resq 64
 q4_ple_val:         resq 64
 q4_b4_bases:        resq 16
 q4_b4_slots:        resd 16
+q4_b4_votes:        resd 4
 q4_batch_toks:      resd 16
 q4_byte_ids:        resd 256
 q4_piece_ids:       resd 4096
@@ -618,9 +658,12 @@ q4_tensors:         resb 1024 * Q4GGTensor_size
 q4_layers:          resb 48 * Q4Layer_size
 q4_meta_tbl:        resb 128 * 64
 alignb 4096
-q4_vtable:          resq 262144 * 2
-q4_vstrings:        resb 4 * 1024 * 1024
-q4_mtable:          resq 262144 * 2
+q4_vtable:          resd 524288
+q4_vstrings:        resq 262144
+q4_mtable:          resq 524288 * 2
+%elifdef HOTSWAP_TEST
+; Live kernel hot-swap test state (drivers/amd_gfx12/amd_hotswap.inc)
+    HSBM_BSS
 %else
 ; M3-AMD Qwen3-0.6B Engine State (amd_m3.inc)
 alignb 64

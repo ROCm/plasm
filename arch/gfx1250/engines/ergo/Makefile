@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -12,6 +15,7 @@ STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
 endif
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 
+.DELETE_ON_ERROR:
 ERGO_KERNELS := \
 	k_ergo_rmsnorm \
 	k_ergo_blend_norm \
@@ -59,8 +63,8 @@ $(BUILD)/ergo_main.o: ergo_main.asm ergo_consts.inc $(ROOT)/arch/gfx1250/runtime
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/ergo_kfd: $(BUILD)/ergo_main.o $(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o
-	ld -static -nostdlib -o $@ $^
-	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
+	ld -static -nostdlib -z noexecstack -o $@ $^
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $@
 
 clean:
 	rm -rf $(BUILD)

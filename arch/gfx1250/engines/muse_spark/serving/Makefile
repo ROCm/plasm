@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 NASM      ?= nasm
@@ -96,8 +99,11 @@ CB_BINS   := \
 	$(BUILD)/k_cb_ag_postffn_tail_bf16.bin \
 	$(BUILD)/k_cb_ag_preexp_norm_q4.bin \
 	$(BUILD)/k_cb_gemm_bf16_m32_n128_tdm.bin \
+	$(BUILD)/k_cb_gemm_bf16_n128_sa_tdm.bin \
 	$(BUILD)/k_cb_reduce_splitk.bin \
 	$(BUILD)/k_cb_moe_bucket_fast.bin \
+	$(BUILD)/k_cb_moe_bucket_fast_gf.bin \
+	$(BUILD)/k_cb_lamp_ag_preexp_norm_q4_gf.bin \
 	$(BUILD)/k_cb_lamp_push_rs_bf16.bin \
 	$(BUILD)/k_cb_lamp_rs_push_ag_bf16.bin \
 	$(BUILD)/k_cb_lamp_push_ag_bf16.bin \
@@ -105,6 +111,11 @@ CB_BINS   := \
 	$(BUILD)/k_cb_lamp_ag_attn_tail_bf16.bin \
 	$(BUILD)/k_cb_lamp_ag_preexp_norm_q4.bin \
 	$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16.bin \
+	$(BUILD)/k_cb_lamp_gate_tables_bf16.bin \
+	$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_ac.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_ac.bin \
+	$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_pf_ac.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.bin \
 	$(BUILD)/k_cb_moe_gu_mxfp4_persist.bin \
 	$(BUILD)/k_cb_moe_dn_mxfp4_persist.bin \
 	$(BUILD)/k_cb_moe_gather_persist.bin \
@@ -138,6 +149,7 @@ CB_BINS   := \
 	$(BUILD)/k_cb_moe_dn_mxfp4_m32_persist.bin \
 	$(BUILD)/k_cb_df_dyn_conv_res_rmsnorm_fp8.bin \
 	$(BUILD)/k_cb_df_gqa_128_wmma_splitkv.bin \
+	$(BUILD)/k_cb_df_gqa_128_wmma_splitkv_v3_d.bin \
 	$(BUILD)/k_cb_df_gqa_splitkv_merge_fp8.bin \
 	$(BUILD)/k_cb_split_rtr_preexp_push_ag_bf16.bin \
 	$(BUILD)/k_cb_moe_norm_scatter_push_rs_bf16.bin \
@@ -169,6 +181,7 @@ ifeq ($(SPX_TP4),1)
 CB_BINS += \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_tr.bin \
+	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_tr16.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_core.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swa9_zero.bin \
 	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst.bin \
@@ -234,7 +247,9 @@ CB_BINS += \
 	$(BUILD)/k_cb_gemm_bf16_big_ab_rs.bin \
 	$(BUILD)/k_cb_gqa_decode_shkv_fp8.bin \
 	$(BUILD)/k_cb_gqa_splitkv_merge_par_bf16.bin \
-	$(BUILD)/k_cb_gqa_extend_fp8.bin
+	$(BUILD)/k_cb_gqa_extend_fp8.bin \
+	$(BUILD)/k_cb_gqa_extend_pk4_fp8.bin \
+	$(BUILD)/k_cb_gqa_extend_t2_fp8.bin
 endif
 
 PATCH_PREF  = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
@@ -368,6 +383,14 @@ $(BUILD)/k_cb_gemm_fp8_m32_tdm.bin: kernels/k_cb_gemm_fp8_m64_n64_tdm.asm | $(BU
 
 $(BUILD)/k_cb_gemm_fp8_m64_sa_tdm.bin: kernels/k_cb_gemm_fp8_m64_n64_tdm.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DFP8_SA=1 $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_gqa_extend_pk4_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_LPT -DP7X_DAP $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_gqa_extend_t2_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_T=2 -DP7X_LPT -DP7X_DAP $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swadirect.asm | $(BUILD)
@@ -642,3 +665,35 @@ test-desc-vram-bt: test_desc_vram_bt.c test_desc_vram_bt_asm.asm cb_desc_vram_fw
 clean:
 	rm -f $(MUSE_OBJS) muse_serve_816b_test.o test_muse_serve_preempt test_desc_vram_bt_asm.o test_desc_vram_bt
 	rm -rf $(BUILD)
+
+$(BUILD)/k_cb_moe_bucket_fast_gf.bin: kernels/k_cb_moe_bucket_fast.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGFOLD $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_preexp_norm_q4_gf.bin: kernels/k_cb_lamp_ag_preexp_norm_q4.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGFOLD $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_gate_tables_bf16.bin: kernels/k_cb_lamp_gate_tables_bf16.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_ac.bin: kernels/k_cb_lamp_ag_attn_tail_bf16_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_ac.bin: kernels/k_cb_lamp_ag_postffn_tail_bf16_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_attn_tail_bf16_pf_ac.bin: kernels/k_cb_lamp_ag_attn_tail_bf16_pf_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.bin: kernels/k_cb_lamp_ag_postffn_tail_bf16_pf_ac.asm kernels/lamp_dbg.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DGATE_TAB -DFAST_POLL $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_df_gqa_128_wmma_splitkv_v3_d.bin: kernels/k_cb_df_gqa_128_wmma_splitkv.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DDF_RNE_PACK $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@

@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_qwen4_exl3_int8.inc - Zero-Linux Bare-Metal
 ; Qwen4-35B-A3B-EXL3-INT8-4bpw (16.65 GiB VRAM) + DFlash2 (B=8) Engine
@@ -36,7 +40,7 @@
 %define Q4_RMS_EPS_F32          0x358637BD  ; 1e-6f
 %define Q4_ROPE_LOG2_THETA      0x41BA0727  ; log2(10000000.0) = 23.2534967f
 %define Q4_ATTN_SCALE_F32       0x3D800000  ; 1/sqrt(256) = 0.0625f
-%define Q4_ST_N_SLOTS           9           ; 9-slot checkpoint ring (0ms rollback k=0..7)
+%define Q4_ST_N_SLOTS           9           ; 9-slot checkpoint ring (rollback k=0..7)
 
 %define EXL3_MAGIC              0x334C5845  ; "EXL3"
 %define EXL3_LAYER_TABLE_OFF    0x0400
@@ -50,10 +54,10 @@
 %define Q4_HT_SIZE              524288
 %define Q4_HT_MASK              524287
 %define Q4_FIB_MULT_64          0x9E3779B97F4A7C15
-%define Q4_MAX_BATCH_DISPS      2048        ; full EXL3 B=8 verify (~1220 disps) fits in 1 kick!
+%define Q4_MAX_BATCH_DISPS      2048        ; full EXL3 B=8 verify (~1220 disps) fits in 1 kick
 %define Q4_USE_PREBAKED_IB      1           ; 1 = Pre-baked PACKET3_INDIRECT_BUFFER replay
 
-; --- VRAM Layout inside 26 GiB Flat Huge-Page Window (VA = M2_VA_BASE + off) ---
+; --- VRAM Layout inside 26 GiB Flat 2 MiB-Page Window (VA = M2_VA_BASE + off) ---
 %define Q4_VRAM_ARENA_OFF       0x02000000  ; 4 MiB: 55 kernels + host exchange + 2 MiB kernarg ring
 %define Q4_VRAM_IB_OFF          0x02400000  ; 4.5 MiB: 9x pre-baked Verify B=8 IBs (256K PM4 + 256K KA / slot)
 %define Q4_IB_SLOT_STRIDE       0x00080000  ; 512 KiB per slot (9 slots = 4.5 MiB -> 0x02880000)
@@ -66,7 +70,7 @@
 %define Q4_VRAM_STATE_OFF       0x04000000  ; 768 MiB: 9x 64 MiB checkpoint slots + 88 MiB KV + B=8 acts
 %define DF_VRAM_STATE_OFF       0x34000000  ; 32 MiB: 20 MiB DFlash2 KV ring + taps + scratch + topk partials
 %define DF_VRAM_WEIGHTS_OFF     0x36000000  ; 288 MiB: dflash2_q8_0.bin (272 MiB)
-%define Q4_VRAM_WEIGHTS_OFF     0x48000000  ; 16.65 GiB qwen4_exl3_int8.bin VRAM payload (ends ~17.77 GiB < 26 GiB!)
+%define Q4_VRAM_WEIGHTS_OFF     0x48000000  ; 16.65 GiB qwen4_exl3_int8.bin VRAM payload (ends ~17.77 GiB < 26 GiB)
 
 ; --- Offsets inside Q4_VRAM_ARENA_OFF (4 MiB) ---
 ; 55 kernels x 8 KiB = 440 KiB (0x00000..0x6E000 < 768 KiB)
@@ -229,7 +233,7 @@
 %define DF_ST_GQA_PACC          0x1900000   ; 2 MiB
 %define DF_ST_GQA_PML           0x1B00000   ; 64 KiB
 
-; --- Per-layer EXL3 weight record (384 bytes = 0x180, matches pack_exl3_int8.py!) ---
+; --- Per-layer EXL3 weight record (384 bytes = 0x180, matches pack_exl3_int8.py) ---
 struc Exl3Layer
     .hc_attn_norm:          resq 1      ; +0x000 (F32, 8192)
     .hc_attn_down_inject:   resq 1      ; +0x008 (Q8_0, 260 x 8192)
@@ -330,15 +334,19 @@ q4_print_fixed2:
     call emit
     pop rax
 .no0:
+    sub rsp,8
     call q4_print_dec
+    lea rsp,[rsp+8]
     pop rcx
     pop rdx
     ret
 
 q4_fatal:
-    push rdi
+    and rsp,-16                         ; terminal jump from arbitrary depth
+    sub rsp,16
+    mov [rsp],rdi
     say k_q4_fatal
-    pop rax
+    mov rax,[rsp]
     call hex
     call nl
     jmp halt
@@ -351,7 +359,7 @@ q4_fatal:
 ;      - Drive 2: Shard 2 Engram GGUF (11.5 GiB, 'GGUF' v3)
 ;      - Drive 3: DFlash2 Q8_0 weights (272 MiB, 'DFLASH2\0')
 ;      - Drive 4: DFlash2 BF16 codebooks (243 MiB, exact 254,279,680 B)
-;      - Plus 384 MiB df_cpu_arena_pa for 64-core Zen 5 CPU Drafter!
+;      - Plus 384 MiB df_cpu_arena_pa for 64-core Zen 5 CPU Drafter
 ; ============================================================================
 q4_load_tok_esp:
     push rbx
@@ -696,7 +704,7 @@ amd_qwen4_load_shards_uefi:
 
 ; ============================================================================
 ; 2. EXL3-INT8 Flat Binary VRAM Uploader + TOK.BIN GGUF Metadata + Embed/PLE
-;    ZERO load-time GGUF tensor parsing, ZERO Q4_0 repack, ZERO W_2bit build!
+;    zero load-time GGUF tensor parsing, zero Q4_0 repack, zero W_2bit build
 ; ============================================================================
 q4_gg_skip_str:
     lodsq
@@ -961,8 +969,8 @@ q4_init_models:
     EXL3_ADD_GLOBAL 0x50, q4_ple_nq
     EXL3_ADD_GLOBAL 0x58, q4_ple_nc
     EXL3_ADD_GLOBAL 0x60, q4_ple_conv
-    EXL3_ADD_GLOBAL 0x80, q4_w2bit_va   ; Pre-packed 135.1 MB 2-bit head_screen!
-    EXL3_ADD_GLOBAL 0x88, q4_output_w   ; Pre-packed 286.1 MB Q4_0 output.weight!
+    EXL3_ADD_GLOBAL 0x80, q4_w2bit_va   ; Pre-packed 135.1 MB 2-bit head_screen
+    EXL3_ADD_GLOBAL 0x88, q4_output_w   ; Pre-packed 286.1 MB Q4_0 output.weight
 
     ; 5. Copy & relocate 40 Exl3Layer records (43 qword offsets + 5 qwords scalars/pad)
     lea rsi,[rbx+EXL3_LAYER_TABLE_OFF]
@@ -1012,7 +1020,7 @@ q4_init_models:
     call q4_parse_gguf_data_start
     mov [q4_ple_table_host],rax
 
-    ; 8. Cache target embedding of <|MASK|> token (248077) once!
+    ; 8. Cache target embedding of <|MASK|> token (248077) once
     mov edi,DF_MASK_TOK_ID
     lea rsi,[df_mask_emb]
     call q4_embed_token
@@ -1128,7 +1136,7 @@ q4_ple_lookup:
     vpmovsxbd zmm2,xmm2                 ; 16 i32
     vcvtdq2ps zmm2,zmm2                 ; 16 f32
     vmulps zmm2,zmm2,zmm0
-    vmovups [r12],zmm2                  ; 64B full WC line!
+    vmovups [r12],zmm2                  ; 64B full WC line
 
     vpsrlw xmm3,xmm1,4
     vpand xmm3,xmm3,xmm5                ; 16 high nibbles
@@ -1136,7 +1144,7 @@ q4_ple_lookup:
     vpmovsxbd zmm3,xmm3
     vcvtdq2ps zmm3,zmm3
     vmulps zmm3,zmm3,zmm0
-    vmovups [r12+64],zmm3               ; 64B full WC line!
+    vmovups [r12+64],zmm3               ; 64B full WC line
 
     add rdx,18
     add r12,128
@@ -1194,7 +1202,9 @@ q4_vslot:
     ret
 
 q4_vid:
+    sub rsp,8
     call q4_vslot
+    lea rsp,[rsp+8]
     test edx,edx
     jz .bad
     lea eax,[rdx-1]
@@ -1220,6 +1230,10 @@ q4_tok_init:
     test rax,rax
     jz .bad
     mov r12,[rax+8]
+    test r12,r12
+    jz .bad
+    cmp r12,262144               ; number of q4_vstrings pointers
+    ja .bad
     lea r13,[rax+16]
     mov [q4_vsize],r12
 
@@ -1251,29 +1265,45 @@ q4_tok_init:
     test rax,rax
     jz .bad
     mov r12,[rax+8]
+    test r12,r12
+    jz .bad
+    cmp r12,Q4_HT_SIZE           ; leave an empty slot for lookup termination
+    jae .bad
     lea r13,[rax+16]
     xor ebx,ebx
 .m_lp:
     mov r15,[r13]
+    cmp r15,3
+    jb .bad
+    cmp r15,513                  ; remove the separator before copying 512 bytes
+    ja .bad
     lea rsi,[r13+8]
     mov rdi,rsi
     mov rcx,r15
     mov al,' '
     repne scasb
     jne .bad
+    lea rdx,[rsi+1]
+    cmp rdi,rdx
+    je .bad
+    test rcx,rcx
+    jz .bad
     mov r14,rdi
     mov rdx,rdi
     sub rdx,rsi
     dec rdx
     call q4_vid
     shl rax,32
+    sub rsp,8
     push rax
     mov rsi,r14
     lea rdx,[r13+8+r15]
     sub rdx,rsi
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
     or r10,rax
+    sub rsp,8
     push r10
 
     lea rsi,[r13+8]
@@ -1291,6 +1321,7 @@ q4_tok_init:
     lea rsi,[q4_merge_buf]
     call q4_vid
     pop r10
+    lea rsp,[rsp+8]
 
     mov rdx,Q4_FIB_MULT_64
     imul rdx,r10
@@ -1491,6 +1522,7 @@ q4_encode_piece:
     ret
 
 q4_encode_text_zstr:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rsi
@@ -1523,6 +1555,7 @@ q4_encode_text_zstr:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 .is_alnum:
     cmp dl,'A'
@@ -1547,6 +1580,7 @@ q4_encode_text_zstr:
     ret
 
 q4_tok_encode_chat_prompt:
+    sub rsp,8
     push rbx
     push r12
     mov r12,rdi
@@ -1586,9 +1620,11 @@ q4_tok_encode_chat_prompt:
     shr rax,2
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 q4_tok_print:
+    sub rsp,8
     push rbx
     push r12
     cmp edi,Q4_N_VOCAB
@@ -1634,6 +1670,7 @@ q4_tok_print:
 .done:
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 
@@ -1641,10 +1678,33 @@ q4_tok_print:
 ; 4. Direct MEC HQD Batched PM4 Dispatch + EXL3-INT8 / GEMV / HC Helpers
 ; ============================================================================
 
+; q4_ring_put(rsi = PM4 dwords, ecx = count) and q4_ring_submit (the same, and kick): amd_m2_ring_append
+; and amd_m2_submit for this engine; a refused packet ends the run (see q4_ring_put in amd_qwen4.inc).
+; They preserve what amd_m2_ring_append preserves (everything but rax, rdx and rsi).
+q4_ring_put:
+    sub rsp,8
+    call amd_m2_ring_append
+    lea rsp,[rsp+8]
+    test eax,eax
+    jnz q4_ring_lost
+    ret
+q4_ring_submit:
+    sub rsp,8
+    call amd_m2_submit
+    lea rsp,[rsp+8]
+    test eax,eax
+    jnz q4_ring_lost
+    ret
+q4_ring_lost:
+    mov edi,[q4_queued_disps]
+    or edi,0xE0FE0000
+    jmp q4_fatal
+
 q4_flush_ring:
     cmp dword [q4_queued_disps],0
     je .ret
     push rbx
+    sub rsp,8
     push r12
     push rdi
     push rsi
@@ -1655,9 +1715,11 @@ q4_flush_ring:
     push r10
     push r11
 
-    mov r12,[amd_m2_fence_seq]
-    inc r12
-    mov [amd_m2_fence_seq],r12
+    mov ecx,10
+    call amd_m2_next_fence
+    test rax,rax
+    jz q4_ring_lost
+    mov r12,rax
 
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4], 0xC0004600
@@ -1678,7 +1740,7 @@ q4_flush_ring:
 
     mov rsi,rdi
     mov ecx,10
-    call amd_m2_submit
+    call q4_ring_submit                 ; (a fence that is not queued is not polled for)
 
     mov rbx,[gpu_bar0]
     add rbx,M2_VRAM_FENCE_OFF
@@ -1688,7 +1750,7 @@ q4_flush_ring:
 .spin_inner:
     mov rax,[rbx]
     cmp rax,r12
-    jae .fence_ok
+    je .fence_ok
     pause
     dec edx
     jnz .spin_inner
@@ -1709,9 +1771,11 @@ q4_flush_ring:
     call amd_grbm_select
     mov edi,REG_CP_HQD_PQ_RPTR
     call amd_gc0_r
+    sub rsp,8
     push rax
     call amd_grbm_deselect
     pop rax
+    lea rsp,[rsp+8]
     mov eax,eax
     call hex
     say k_df_to_wptr
@@ -1735,6 +1799,7 @@ q4_flush_ring:
     pop rsi
     pop rdi
     pop r12
+    lea rsp,[rsp+8]
     pop rbx
 .ret:
     ret
@@ -1744,7 +1809,9 @@ q4_ka_alloc:
     jne .ib_ka
     cmp dword [q4_queued_disps],Q4_MAX_BATCH_DISPS
     jb .ok
+    sub rsp,8
     call q4_flush_ring
+    lea rsp,[rsp+8]
 .ok:
     push rax
     mov eax,[q4_ka_idx]
@@ -1777,6 +1844,7 @@ q4_ka_alloc:
 %endmacro
 
 q4_init_sh_state:
+    sub rsp,8
     push rbx
     push rbp
     mov dword [q4_last_kid], -1
@@ -1825,9 +1893,10 @@ q4_init_sh_state:
 
     mov rsi,rbx
     mov ecx,ebp
-    call amd_m2_ring_append
+    call q4_ring_put
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
@@ -1864,7 +1933,6 @@ q4_dispatch_b:
 .no_bar:
     cmp edi,[q4_last_kid]
     je .same_kid
-    mov [q4_last_kid],edi
     mov eax,edi
     shl rax,4
     lea r10,[q4_k_meta]
@@ -1902,7 +1970,6 @@ q4_dispatch_b:
 
     cmp ecx,[q4_last_block_x]
     je .same_bx
-    mov [q4_last_block_x],ecx
     Q4_DW 0xC0017602
     Q4_DW SH_COMPUTE_NUM_THREAD_X
     mov [rbx + rbp*4], ecx
@@ -1917,17 +1984,28 @@ q4_dispatch_b:
 
     cmp dword [q4_ib_rec_mode],0
     jne .ib_append
+    ; q4_last_kid, q4_last_block_x and q4_queued_disps change only once the packet is in the ring
+    ; (see q4_dispatch_b in amd_qwen4.inc).
     mov rsi,rbx
+    push rcx                            ; block_x
     mov ecx,ebp
-    call amd_m2_ring_append
+    call q4_ring_put
+    pop rax
+    mov [q4_last_block_x],eax
+    mov [q4_last_kid],edi
     inc dword [q4_queued_disps]
     mov eax,[q4_queued_disps]
     and eax,31
     cmp eax,16
     jne .disp_ret
+    sub rsp,8
     call amd_m2_ring_kick
+    lea rsp,[rsp+8]
     jmp .disp_ret
 .ib_append:
+    ; not queued (see .ib_append in amd_qwen4_dflash2.inc)
+    mov [q4_last_kid],edi
+    mov [q4_last_block_x],ecx
     push rdi
     push rsi
     push rcx
@@ -2225,6 +2303,7 @@ q4_run_exl3_dense_k6:
 q4_run_exl3_dense_k4:
     mov dword [q4_exl3_dslot],Q4_KID_EXL3_I8_K4_B8
 q4_run_exl3_dense_common:
+    sub rsp,8
     push rbx
     push r12
     push r13
@@ -2342,6 +2421,7 @@ q4_run_exl3_dense_common:
     pop r13
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; q4_enq_exl3_fwht_q8 (B=8 batched 1/2/3-suh FWHT128 -> Q4_ACT_EXL3_PREQ):
@@ -2350,7 +2430,7 @@ q4_enq_exl3_fwht_q8:
     push rbx
     push r12
     push r13
-    mov r12d,r9d                        ; n_suh (save before q4_ka_alloc clobbers r9!)
+    mov r12d,r9d                        ; n_suh (save before q4_ka_alloc clobbers r9)
     mov r13d,r10d                       ; barrier
     call q4_ka_alloc
     mov rbx,r9
@@ -2405,7 +2485,7 @@ q4_enq_exl3_split_common:
     push r12
     push r13
     mov r12d,r11d                       ; barrier
-    mov r13d,r9d                        ; N (save before q4_ka_alloc clobbers r9!)
+    mov r13d,r9d                        ; N (save before q4_ka_alloc clobbers r9)
     call q4_ka_alloc
     mov rbx,r9
     mov [rbx+0x00],rdi                  ; partials
@@ -2418,7 +2498,7 @@ q4_enq_exl3_split_common:
     shl ecx,2                           ; default y_stride = N * 4
     cmp r10d,64
     jbe .sk_norm
-    mov ecx,r10d                        ; r10d > 64 -> custom y_stride with split_k = 1 direct!
+    mov ecx,r10d                        ; r10d > 64 -> custom y_stride with split_k = 1 direct
     mov r10d,1
 .sk_norm:
     mov [rbx+0x28],ecx                  ; y_stride
@@ -2482,6 +2562,7 @@ q4_enq_exl3_red_split:
 ;   Stage 3: k_head_verify_rows_q4_0_b8 (exact Q4_0 verify -> Q4_SLOT_HOST_ARGMAX)
 ; ----------------------------------------------------------------------------
 q4_run_lm_head_exl3:
+    sub rsp,8
     push rbx
     push r12
     mov r12d,edi                        ; n_tok
@@ -2553,12 +2634,15 @@ q4_run_lm_head_exl3:
 
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; --- Non-EXL3 Trunk GEMV / Quant Helpers (B=1 & B=8) ---
 q4_run_quant_q8_1:
     mov r8d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],edx
@@ -2569,7 +2653,9 @@ q4_run_quant_q8_1:
 
 q4_run_gemv_q8:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2584,7 +2670,9 @@ q4_run_gemv_q8:
 
 q4_run_gemv_f32:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2599,7 +2687,9 @@ q4_run_gemv_f32:
 
 q4_run_gemv_bf16:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2614,7 +2704,9 @@ q4_run_gemv_bf16:
 
 q4_run_gemv_f32_b8:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2630,7 +2722,9 @@ q4_run_gemv_f32_b8:
 
 q4_run_gemv_bf16_b8:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2655,7 +2749,9 @@ q4_run_gemv_bf16_b8:
 
 q4_run_gemv_q8_b8:
     mov r11d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -2828,7 +2924,7 @@ q4_hc_b8_body:
 
 ; ============================================================================
 ; 5. q4_forward_token(edi = tok_id, esi = pos) -> eax = next_tok_id (B=1 prefill)
-;    Captures DFlash2 target taps at layers 20, 24, 28, 32, 36 into DF_ST_TAPS_CTX!
+;    Captures DFlash2 target taps at layers 20, 24, 28, 32, 36 into DF_ST_TAPS_CTX
 ; ============================================================================
 q4_forward_token:
     push rbx
@@ -3031,7 +3127,7 @@ q4_forward_token:
     mov r8,[q4_gdn_cur]
     add r8,rax
     call q4_ka_alloc
-    lea rdx,[rbx+Q4_ACT_GDN_OUT]        ; F32 output!
+    lea rdx,[rbx+Q4_ACT_GDN_OUT]        ; F32 output
     mov [r9+0x00],rdx
     lea rdx,[rbx+Q4_ACT_QKV_CONV]
     mov [r9+0x08],rdx
@@ -3284,7 +3380,7 @@ q4_forward_token:
     mov dword [r9+0x5C],Q4_N_EMBD
     Q4_ENQ Q4_KID_EXL3_I8_MOE_GU_K4_B8, (64 * 4), 256, 1
 
-    ; EXL3-INT8 MoE Down-Reduce (K=4, n_tok=1, Split-U S=8 -> 128 WGs!)
+    ; EXL3-INT8 MoE Down-Reduce (K=4, n_tok=1, Split-U S=8 -> 128 WGs)
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_MOE_PARTIALS]
     mov [r9+0x00],rdx
@@ -3451,7 +3547,7 @@ q4_verify_b8:
     mov [q4_prof_t0],eax
 %endif
 
-    ; Allocate 8 candidate checkpoint slots in the 9-slot ring (100% PIC!)
+    ; Allocate 8 candidate checkpoint slots in the 9-slot ring (100% PIC)
     mov ecx,[q4_cur_slot]
     xor r8d,r8d
     lea r9,[q4_b8_slots]
@@ -3472,7 +3568,7 @@ q4_verify_b8:
     jb .init_slots_b8
 
 %if Q4_USE_PREBAKED_IB
-    ; Patch 20 pos/seq_len dwords in pre-baked KA[cur_slot] + emit ONE PACKET3_INDIRECT_BUFFER!
+    ; Patch 20 pos/seq_len dwords in pre-baked KA[cur_slot] + emit ONE PACKET3_INDIRECT_BUFFER
     mov eax,[q4_cur_slot]
     shl rax,7                           ; slot * 16 * 8 = slot * 128 bytes
     lea r8,[q4_ib_pos_ptrs]
@@ -3510,7 +3606,7 @@ q4_verify_b8:
     mov [rdi+3*4], ecx                  ; ib_dw_cnt | (1 << 23)
     mov rsi,rdi
     mov ecx,4
-    call amd_m2_ring_append
+    call q4_ring_put
 
     mov dword [q4_queued_disps],1
     mov dword [q4_last_kid],-1
@@ -3545,6 +3641,7 @@ q4_verify_b8:
 ; Emits all ~1,220 EXL3-INT8 B=8 verify dispatches (used by q4_bake_verify_ibs)
 ; ----------------------------------------------------------------------------
 q4_verify_b8_body:
+    sub rsp,8
     push r14
     push r15
 
@@ -3712,6 +3809,7 @@ q4_verify_b8_body:
     shl rax,13
     add rax,[df_state_va]
     add rax,DF_ST_TAPS_CTX
+    sub rsp,8
     push rax
 %assign _t 0
 %rep 8
@@ -3730,23 +3828,24 @@ q4_verify_b8_body:
 %assign _t (_t + 1)
 %endrep
     pop rax
-    xor r11d,r11d                       ; COPY_F32 t=0 already issued barrier=1 -> overlap mixer with taps!
+    lea rsp,[rsp+8]
+    xor r11d,r11d                       ; COPY_F32 t=0 already issued barrier=1 -> overlap mixer with taps
 .b8_no_tap:
 
     cmp dword [r15+Exl3Layer.is_full_attn],0
     jne .b8_full_attn
 
-    ; === Gated DeltaNet (B=8, Pre-Quantized EXL3-INT8 K=4, batched FWHT128 + overlapped qkv + z + ba!) ===
+    ; === Gated DeltaNet (B=8, Pre-Quantized EXL3-INT8 K=4, batched FWHT128 + overlapped qkv + z + ba) ===
     lea rdi,[rbx+Q4_ACT_CUR]
     mov rsi,[r15+Exl3Layer.mix_q_suh]
     mov rdx,[r15+Exl3Layer.mix_k_suh]
     xor ecx,ecx
     mov r8d,Q4_N_EMBD
     mov r9d,2
-    mov r10d,r11d                       ; barrier=1 (normal) or 0 (overlapped with tap capture!)
+    mov r10d,r11d                       ; barrier=1 (normal) or 0 (overlapped with tap capture)
     call q4_enq_exl3_fwht_q8
 
-    ; ssm_beta_alpha -> overlaps with batched FWHT128!
+    ; ssm_beta_alpha -> overlaps with batched FWHT128
     mov eax,[r15+Exl3Layer.state_idx]
     shl rax,11                          ; state_idx * 2048 B
     lea rdi,[rbx+Q4_ACT_GDN_BA_SAVE]
@@ -3755,12 +3854,12 @@ q4_verify_b8_body:
     lea rdx,[rbx+Q4_ACT_CUR_Q8]
     mov ecx,64
     mov r8d,Q4_N_EMBD
-    xor r9d,r9d                         ; barrier=0 (overlaps with fwht_q8!)
+    xor r9d,r9d                         ; barrier=0 (overlaps with fwht_q8)
     mov eax,256
     mov r10d,2560
     call q4_run_gemv_q8_b8
 
-    ; High-occupancy Split-K (256 WGs total: qkv split_k=2 + z split_k=4) with Pre-Quantized K=4!
+    ; High-occupancy Split-K (256 WGs total: qkv split_k=2 + z split_k=4) with Pre-Quantized K=4
     lea rdi,[rbx+Q4_ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.mix_q_trellis]
     lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000]
@@ -3780,7 +3879,7 @@ q4_verify_b8_body:
     mov r9d,4096
     mov eax,Q4_N_EMBD
     mov r10d,4
-    xor r11d,r11d                       ; barrier=0 (overlaps with qkv!)
+    xor r11d,r11d                       ; barrier=0 (overlaps with qkv)
     call q4_enq_exl3_k4_preq_split
 
     lea rdi,[rbx+Q4_ACT_QKVZ]
@@ -3796,14 +3895,14 @@ q4_verify_b8_body:
     mov edx,4096
     mov ecx,49152
     mov r8d,4
-    xor r9d,r9d                         ; barrier=0 (overlaps with qkv reduce!)
+    xor r9d,r9d                         ; barrier=0 (overlaps with qkv reduce)
     call q4_enq_exl3_red_split
 
 %ifdef PROFILE_VERIFY
     Q4_PROF_LTS 3
 %endif
 
-    ; conv4_silu_b8 -> writes directly to per-layer Q4_ACT_GDN_QKV_SAVE!
+    ; conv4_silu_b8 -> writes directly to per-layer Q4_ACT_GDN_QKV_SAVE
     mov eax,[r15+Exl3Layer.state_idx]
     mov rcx,rax
     shl rcx,18                          ; state_idx * 256 KiB
@@ -3830,12 +3929,12 @@ q4_verify_b8_body:
 %endrep
     Q4_ENQ Q4_KID_CONV4_SILU_B8, (Q4_SSM_CONV_DIM / 256), 256, 1
 
-    ; Sparse 2-checkpoint GDN (S_out[3] & S_out[7] only) + F32 Norm-Gate Epilogue!
+    ; Sparse 2-checkpoint GDN (S_out[3] & S_out[7] only) + F32 Norm-Gate Epilogue
     mov eax,[r15+Exl3Layer.state_idx]
     mov rcx,rax
     shl rax,21                          ; state_idx * 2 MiB
     call q4_ka_alloc
-    lea rdx,[rbx+Q4_ACT_GDN_OUT]        ; F32 [8, 4096] output for k_gdn_norm_gate_f32!
+    lea rdx,[rbx+Q4_ACT_GDN_OUT]        ; F32 [8, 4096] output for k_gdn_norm_gate_f32
     mov [r9+0x00],rdx
     lea rdx,[rbx+Q4_ACT_QKV_CONV]       ; scratch qkv_out_base (+16384 written)
     mov [r9+0x08],rdx
@@ -3859,7 +3958,7 @@ q4_verify_b8_body:
     shl rdx,18                          ; state_idx * 256 KiB
     add rdx,rbx
     add rdx,Q4_ACT_GDN_QKV_SAVE
-    mov [r9+0x40],rdx                   ; qkv_in_base (read-only per-layer saved!)
+    mov [r9+0x40],rdx                   ; qkv_in_base (read-only per-layer saved)
     mov dword [r9+0x48],8               ; n_tok = 8
     mov dword [r9+0x4C],0
     lea r10,[q4_b8_bases]
@@ -3899,7 +3998,7 @@ q4_verify_b8_body:
     jmp .b8_after_mixer
 
 .b8_full_attn:
-    ; QSA: batched 3-suh FWHT128 -> Pre-Quantized q_proj K=4, k_proj & v_proj K=6 (ALL 3 overlapped!)
+    ; QSA: batched 3-suh FWHT128 -> Pre-Quantized q_proj K=4, k_proj & v_proj K=6 (ALL 3 overlapped)
     lea rdi,[rbx+Q4_ACT_CUR]
     mov rsi,[r15+Exl3Layer.mix_q_suh]
     mov rdx,[r15+Exl3Layer.mix_k_suh]
@@ -3909,7 +4008,7 @@ q4_verify_b8_body:
     mov r10d,r11d
     call q4_enq_exl3_fwht_q8
 
-    ; q_proj: split_k=2 (128 WGs), k/v: split_k=16 (64 WGs each) -> 256 WGs overlapped!
+    ; q_proj: split_k=2 (128 WGs), k/v: split_k=16 (64 WGs each) -> 256 WGs overlapped
     lea rdi,[rbx+Q4_ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.mix_q_trellis]
     lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000]
@@ -4096,7 +4195,7 @@ q4_verify_b8_body:
     Q4_PROF_LTS 6
 %endif
 
-    ; Wave 1: Router (BF16) + Shared Expert Gate (F32) + Shared Expert G/U (EXL3-INT8 K=4) ALL overlapped!
+    ; Wave 1: Router (BF16) + Shared Expert Gate (F32) + Shared Expert G/U (EXL3-INT8 K=4) ALL overlapped
     lea rdi,[rbx+Q4_ACT_ROUTER_LOGITS]
     mov rsi,[r15+Exl3Layer.ffn_gate_inp]
     lea rdx,[rbx+Q4_ACT_CUR]
@@ -4125,7 +4224,7 @@ q4_verify_b8_body:
     mov r9d,Q4_N_FF_SHEXP
     mov eax,Q4_N_EMBD
     mov r10d,16
-    xor r11d,r11d                       ; overlaps with router + shexp_gate!
+    xor r11d,r11d                       ; overlaps with router + shexp_gate
     call q4_enq_exl3_k4_split
 
     lea rdi,[rbx+Q4_ACT_MOE_PARTIALS+0x40000]
@@ -4136,10 +4235,10 @@ q4_verify_b8_body:
     mov r9d,Q4_N_FF_SHEXP
     mov eax,Q4_N_EMBD
     mov r10d,16
-    xor r11d,r11d                       ; overlaps with router + shexp_gate + shexp_g!
+    xor r11d,r11d                       ; overlaps with router + shexp_gate + shexp_g
     call q4_enq_exl3_k4_split
 
-    ; Wave 2: Fused 1-WG MoE Router + Dedup B=8 overlapped with shexp_g & shexp_u Split-K reductions!
+    ; Wave 2: Fused 1-WG MoE Router + Dedup B=8 overlapped with shexp_g & shexp_u Split-K reductions
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -4160,7 +4259,7 @@ q4_verify_b8_body:
     mov edx,Q4_N_FF_SHEXP
     mov ecx,2048
     mov r8d,16
-    xor r9d,r9d                         ; overlaps with router_dedup!
+    xor r9d,r9d                         ; overlaps with router_dedup
     call q4_enq_exl3_red_split
 
     lea rdi,[rbx+Q4_ACT_SHEXP_U]
@@ -4168,10 +4267,10 @@ q4_verify_b8_body:
     mov edx,Q4_N_FF_SHEXP
     mov ecx,2048
     mov r8d,16
-    xor r9d,r9d                         ; overlaps with router_dedup + shexp_g reduce!
+    xor r9d,r9d                         ; overlaps with router_dedup + shexp_g reduce
     call q4_enq_exl3_red_split
 
-    ; Wave 2.5: 512-WG double-buffered MoE GU pre-FWHT128 overlapped with shexp SwiGLU!
+    ; Wave 2.5: 512-WG double-buffered MoE GU pre-FWHT128 overlapped with shexp SwiGLU
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_CUR]
     mov [r9+0x00],rdx
@@ -4202,7 +4301,7 @@ q4_verify_b8_body:
     Q4_PROF_LTS 7
 %endif
 
-    ; Wave 3: Pre-Quantized EXL3-INT8 MoE Gate+Up+SwiGLU!
+    ; Wave 3: Pre-Quantized EXL3-INT8 MoE Gate+Up+SwiGLU
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -4233,7 +4332,7 @@ q4_verify_b8_body:
     Q4_PROF_LTS 8
 %endif
 
-    ; Wave 4: shexp_down (split_k=1 direct -> ACT_SHEXP_OUT, 16 WGs) overlapped with EXL3 MoE Down-Reduce!
+    ; Wave 4: shexp_down (split_k=1 direct -> ACT_SHEXP_OUT, 16 WGs) overlapped with EXL3 MoE Down-Reduce
     lea rdi,[rbx+Q4_ACT_SHEXP_OUT]
     mov rsi,[r15+Exl3Layer.shexp_d_trellis]
     mov rdx,[r15+Exl3Layer.shexp_d_suh]
@@ -4241,11 +4340,11 @@ q4_verify_b8_body:
     lea r8,[rbx+Q4_ACT_SHEXP_G]
     mov r9d,Q4_N_EMBD
     mov eax,Q4_N_FF_SHEXP
-    mov r10d,1                          ; split_k = 1: direct write, zero reduce dispatch!
+    mov r10d,1                          ; split_k = 1: direct write, zero reduce dispatch
     mov r11d,1
     call q4_enq_exl3_k4_split
 
-    ; EXL3-INT8 MoE Down-Reduce (K=4, n_tok=8, Split-U S=16 -> 256 WGs, overlaps with shexp_down!)
+    ; EXL3-INT8 MoE Down-Reduce (K=4, n_tok=8, Split-U S=16 -> 256 WGs, overlaps with shexp_down)
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_MOE_PARTIALS]
     mov [r9+0x00],rdx
@@ -4275,7 +4374,7 @@ q4_verify_b8_body:
     Q4_PROF_LTS 9
 %endif
 
-    ; Layer 0 uses HC_COMBINE (needs REDUCE_SPLIT_U); Layers 1..39 fuse 16-split reduction directly into HC_COMB_NORM_RED16!
+    ; Layer 0 uses HC_COMBINE (needs REDUCE_SPLIT_U); Layers 1..39 fuse 16-split reduction directly into HC_COMB_NORM_RED16
     test r14d,r14d
     jnz .b8_post_ffn_fused
 
@@ -4351,18 +4450,19 @@ q4_verify_b8_body:
     Q4_PROF_TS 482
 %endif
 
-    ; 2-bit head_screen + top-128 Q4_0 candidate verify for all 8 tokens!
+    ; 2-bit head_screen + top-128 Q4_0 candidate verify for all 8 tokens
     mov edi,8
     call q4_run_lm_head_exl3
 
     pop r15
     pop r14
+    lea rsp,[rsp+8]
     ret
 
 ; ----------------------------------------------------------------------------
 ; q4_bake_verify_ibs() - Pre-bake all 9 static Verify B=8 Indirect Buffers +
 ; 9 static Kernarg tables in VRAM (Q4_VRAM_IB_OFF, 512 KiB/slot) and record
-; the 20 pos/seq_len patch pointers per slot!
+; the 20 pos/seq_len patch pointers per slot
 ; ----------------------------------------------------------------------------
 q4_bake_verify_ibs:
     push rbx
@@ -4459,10 +4559,12 @@ q4_bake_verify_ibs:
 
     say k_q4_ib_baked
     mov eax,[q4_ib_dw_cnt]
+    sub rsp,8
     push rax
     call q4_print_dec
     say k_q4_ib_dw_u
     pop rax
+    lea rsp,[rsp+8]
     shl rax,2
     add rax,1023
     shr rax,10
@@ -4479,7 +4581,7 @@ q4_bake_verify_ibs:
 ; ----------------------------------------------------------------------------
 ; q4_gdn_sparse_replay(edi = m in {0,1,2,4,5,6})
 ; Replays 1..3 tokens of k_delta128_b8_sparse across all 30 independent GDN
-; layers (barrier=0 between layers, ~0.28 ms total, async with 64C CPU draft!)
+; layers (barrier=0 between layers, async with 64C CPU draft)
 ; ----------------------------------------------------------------------------
 q4_gdn_sparse_replay:
     push rbx
@@ -4488,7 +4590,7 @@ q4_gdn_sparse_replay:
     push r13
     push r14
     push r15
-    sub rsp,32                          ; [rsp+0]=S_in_base, [rsp+8]=S_out_base, [rsp+16]=qkv_tok_off, [rsp+24]=ba_tok_off
+    sub rsp,40                          ; [rsp+0]=S_in_base, [rsp+8]=S_out_base, [rsp+16]=qkv_tok_off, [rsp+24]=ba_tok_off
 
     mov eax,edi                         ; m
     lea r10,[q4_b8_bases]
@@ -4555,7 +4657,7 @@ q4_gdn_sparse_replay:
     mov r8d,1
     test r13d,r13d
     jz .rep_b_ok
-    xor r8d,r8d                         ; barrier=0 across independent GDN layers!
+    xor r8d,r8d                         ; barrier=0 across independent GDN layers
 .rep_b_ok:
     mov r13d,1
     mov edi,Q4_KID_DELTA128_B8_SPARSE
@@ -4569,7 +4671,7 @@ q4_gdn_sparse_replay:
     cmp r14d,Q4_N_LAYER
     jb .rep_lyr
 
-    ; Async GPU kick when 64-core CPU drafter is active (~0.28 ms 100% hidden!)
+    ; Async GPU kick when 64-core CPU drafter is active
     cmp dword [df_cpu_enabled],0
     je .rep_sync_wait
     lea rdi,[amd_m2_pkt_buf]
@@ -4585,12 +4687,12 @@ q4_gdn_sparse_replay:
     mov dword [rdi+9*4], 0x000101C0     ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
     mov rsi,rdi
     mov ecx,10
-    call amd_m2_submit
+    call q4_ring_submit
     jmp .rep_done
 .rep_sync_wait:
     call q4_flush_ring
 .rep_done:
-    add rsp,32
+    add rsp,40
     pop r15
     pop r14
     pop r13
@@ -4606,7 +4708,9 @@ q4_gdn_sparse_replay:
 ; df_enq_gemv_b8(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r9d=barrier)
 df_enq_gemv_b8:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -4628,7 +4732,9 @@ df_enq_gemv_b8:
 ; df_enq_wmma_fp4_b8(rdi=y_f32, rsi=W_fp4, rdx=x_f32, ecx=N, r8d=K, r9d=barrier)
 df_enq_wmma_fp4_b8:
     mov r10d,r9d
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov [r9+0x10],rdx
@@ -4672,7 +4778,7 @@ df_absorb_n:
     mov r14,[df_w_pa]                   ; host WB RAM ptr for header/layer table
     mov rbp,[df_weights_va]             ; GPU VA base of dflash2 weights
 
-    ; 0. Quantize n_toks * 10240 floats -> DF_ST_TAPS_Q8 (only for Q8_0 weights; FP4 reads FP32 directly!)
+    ; 0. Quantize n_toks * 10240 floats -> DF_ST_TAPS_Q8 (only for Q8_0 weights; FP4 reads FP32 directly)
     cmp dword [df_quant_type],4
     je .abs_skip_q8
     call q4_ka_alloc
@@ -4726,6 +4832,7 @@ df_absorb_n:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14                         ; host RAM ptr to LayerTable[r15]
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -4750,6 +4857,7 @@ df_absorb_n:
     call df_enq_lin_b8
 
     pop rax
+    lea rsp,[rsp+8]
     call q4_ka_alloc
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -4786,7 +4894,9 @@ df_absorb_n:
     pop rdx
     test edx,edx
     jz .no_sync
+    sub rsp,8
     call q4_flush_ring
+    lea rsp,[rsp+8]
 .no_sync:
 
     pop r15
@@ -4798,7 +4908,7 @@ df_absorb_n:
     ret
 
 ; df_stage_h(edi = anchor_tok)
-; Stages [anchor_tok, MASK x 7] embeddings into BAR0 WC DF_ST_H before absorb+draft!
+; Stages [anchor_tok, MASK x 7] embeddings into BAR0 WC DF_ST_H before absorb+draft
 df_stage_h:
     push rbx
     mov [df_blk_toks+0],edi
@@ -4828,10 +4938,10 @@ df_stage_h:
     ret
 
 ; df_draft_b8(edi = anchor_tok, esi = ring_end)
-; Assumes df_stage_h(anchor_tok) was already called (before optional fused df_absorb_n)!
+; Assumes df_stage_h(anchor_tok) was already called (before optional fused df_absorb_n)
 ; Replays pre-baked PACKET3_INDIRECT_BUFFER (5 modes: L<=64, 128, 256, 1024, >1024)
 ; with 15 dword patches (5x pos, 5x ring_begin, 5x ring_end), then runs CPU CandidateSelector.
-; Writes df_blk_toks[0..7] = [anchor_tok, d0, d1, d2, d3, d4, d5, d6]!
+; Writes df_blk_toks[0..7] = [anchor_tok, d0, d1, d2, d3, d4, d5, d6]
 df_draft_b8:
     push rbx
     push rbp
@@ -4898,7 +5008,7 @@ df_draft_b8:
     sfence
     call amd_hdp_flush
 
-    ; If df_absorb_n(do_sync=0) queued dispatches ahead of us, emit CS_PARTIAL_FLUSH + ACQUIRE_MEM!
+    ; If df_absorb_n(do_sync=0) queued dispatches ahead of us, emit CS_PARTIAL_FLUSH + ACQUIRE_MEM
     cmp dword [q4_queued_disps],0
     je .df_ib_no_prebar
     lea rdi,[amd_m2_pkt_buf]
@@ -4914,9 +5024,10 @@ df_draft_b8:
     mov dword [rdi+9*4], 0x000101C0     ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
     mov rsi,rdi
     mov ecx,10
-    call amd_m2_ring_append
+    call q4_ring_put
 .df_ib_no_prebar:
     pop rax                             ; mode (0..4)
+    sub rsp,8
     lea r8,[df_ib_dw_cnt]
     mov ecx,[r8+rax*4]                  ; ib_dw_cnt
     or ecx,0x00800000                   ; | INDIRECT_BUFFER_VALID (1 << 23)
@@ -4933,18 +5044,20 @@ df_draft_b8:
     mov [rdi+3*4], ecx                  ; ib_dw_cnt | (1 << 23)
     mov rsi,rdi
     mov ecx,4
-    call amd_m2_ring_append
+    call q4_ring_put
 
     mov dword [q4_queued_disps],1
     mov dword [q4_last_kid],-1
     mov dword [q4_last_block_x],0
     call q4_flush_ring
 %else
+    sub rsp,8
     mov edi,r15d                        ; ring_begin
     mov esi,r13d                        ; ring_end
     call df_draft_b8_body
     call q4_flush_ring
 %endif
+    lea rsp,[rsp+8]
     jmp df_draft_b8_cpu_sel
 
 ; ----------------------------------------------------------------------------
@@ -4952,6 +5065,7 @@ df_draft_b8:
 ; Emits all ~100 DFlash2 draft dispatches (used by q4_bake_df_ibs and fallback)
 ; ----------------------------------------------------------------------------
 df_draft_b8_body:
+    sub rsp,8
     push rbx
     push rbp
     push r12
@@ -5163,7 +5277,9 @@ df_draft_b8_body:
     mov ecx,5
 .df_sp_ok:
     push rcx                            ; [rsp]=split_shift, [rsp+8]=LayerTable, [rsp+16]=ring_begin
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     lea rdx,[rbx+DF_ST_GQA_PACC]
     mov [r9+0x00],rdx
     lea rdx,[rbx+DF_ST_GQA_PML]
@@ -5207,7 +5323,9 @@ df_draft_b8_body:
     mov edi,DF_KID_GQA_SPLITKV
     mov ecx,64
     mov r8d,1
+    sub rsp,8
     call q4_dispatch_b
+    lea rsp,[rsp+8]
 
     pop rcx                             ; split_shift
     call q4_ka_alloc
@@ -5380,7 +5498,9 @@ df_draft_b8_body:
 
     ; 2.15 h = h2 + dyn_conv(down, dyn_m, mlp_conv_base, side=1)
     pop rax
+    sub rsp,8
     call q4_ka_alloc
+    lea rsp,[rsp+8]
     lea rdx,[rbx+DF_ST_H]
     mov [r9+0x00],rdx
     lea rdx,[rbx+DF_ST_DOWN]
@@ -5395,7 +5515,9 @@ df_draft_b8_body:
     mov qword [r9+0x28],0
     mov dword [r9+0x30],1
     mov dword [r9+0x34],8
+    sub rsp,8
     Q4_ENQ DF_KID_DYN_CONV, 64, 256, 1
+    lea rsp,[rsp+8]
 
     inc r15d
     cmp r15d,5
@@ -5418,7 +5540,7 @@ df_draft_b8_body:
     mov dword [r9+0x24],Q4_RMS_EPS_F32
     Q4_ENQ DF_KID_RMSNORM, 8, 256, 1
 
-    ; 4. sel_hproj ([8, 256]) AND 2-Bit Lloyd-Max head_screen (135.1 MB) IN PARALLEL!
+    ; 4. sel_hproj ([8, 256]) AND 2-Bit Lloyd-Max head_screen (135.1 MB) IN PARALLEL
     lea rdi,[rbx+DF_ST_HP]
     mov rsi,[r14+0x58]
     add rsi,rbp
@@ -5429,7 +5551,7 @@ df_draft_b8_body:
     mov r9d,1
     call df_enq_lin_b8
 
-    ; Stage 1: k_head_screen_2bit_b8 (1940 WGs x 128 threads, 135.1 MB vs 286 MB Q4_0!)
+    ; Stage 1: k_head_screen_2bit_b8 (1940 WGs x 128 threads, 135.1 MB vs 286 MB Q4_0)
     call q4_ka_alloc
     lea rdx,[rbx+DF_ST_TOPK_PVAL]
     mov [r9+0x00],rdx
@@ -5460,7 +5582,7 @@ df_draft_b8_body:
     mov dword [r9+0x24],DF_LMHEAD_H
     Q4_ENQ Q4_KID_HEAD_PICK_TOPH, 7, 64, 1
 
-    ; Stage 3: k_head_verify_topk16_chunk_q4_0_b7 (7*H WGs x 64 threads -> exact Q4_0 logits!)
+    ; Stage 3: k_head_verify_topk16_chunk_q4_0_b7 (7*H WGs x 64 threads -> exact Q4_0 logits)
     call q4_ka_alloc
     lea rdx,[rbx+DF_ST_TOPK_PVAL]
     mov [r9+0x00],rdx
@@ -5479,7 +5601,7 @@ df_draft_b8_body:
     mov dword [r9+0x34],0
     Q4_ENQ DF_KID_HEAD_VERIFY_CHUNK, (7 * DF_LMHEAD_H * 4), 64, 1
 
-    ; Stage 4: k_df_topk16_s2_r128 (7 WGs x 256 threads, N=H*128 -> exact descending Top-16!)
+    ; Stage 4: k_df_topk16_s2_r128 (7 WGs x 256 threads, N=H*128 -> exact descending Top-16)
     call q4_ka_alloc
     mov rdx,[q4_arena_va]
     add rdx,DF_SLOT_HOST_TOPK_VAL
@@ -5501,11 +5623,12 @@ df_draft_b8_body:
     pop r12
     pop rbp
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; ----------------------------------------------------------------------------
 ; df_gpu_lmhead_body() - Emit the 4-dispatch GPU Top-H 2-bit LM Head Screen
-; (baked once at init into DF_VRAM_IB_OFF + 5*DF_IB_SLOT_STRIDE!)
+; (baked once at init into DF_VRAM_IB_OFF + 5*DF_IB_SLOT_STRIDE)
 ; ----------------------------------------------------------------------------
 df_gpu_lmhead_body:
     push rbx
@@ -5581,8 +5704,8 @@ df_gpu_lmhead_body:
     ret
 
 ; ----------------------------------------------------------------------------
-; df_gpu_lmhead_only() - Submit pre-baked 4-dispatch GPU LM Head IB + fence!
-; Zero per-step KA/PM4 writes! Drains any async q4_gdn_sparse_replay ahead of it.
+; df_gpu_lmhead_only() - Submit pre-baked 4-dispatch GPU LM Head IB + fence
+; Zero per-step KA/PM4 writes. Drains any async q4_gdn_sparse_replay ahead of it.
 ; ----------------------------------------------------------------------------
 df_gpu_lmhead_only:
     mov ecx,[df_ib_dw_cnt + 5*4]
@@ -5596,7 +5719,9 @@ df_gpu_lmhead_only:
     mov [rdi+3*4], ecx
     mov rsi,rdi
     mov ecx,4
-    call amd_m2_ring_append
+    sub rsp,8
+    call q4_ring_put
+    lea rsp,[rsp+8]
     mov dword [q4_queued_disps],1
     mov dword [q4_last_kid],-1
     mov dword [q4_last_block_x],0
@@ -5665,7 +5790,7 @@ df_cpu_init_engine:
 
 ; ----------------------------------------------------------------------------
 ; q4_bake_df_ibs() - Pre-bake all 5 DFlash2 Draft B=8 Indirect Buffers
-; (modes 0..4: L<=64, 128, 256, 1024, >1024) + record 15 patch ptrs per mode!
+; (modes 0..4: L<=64, 128, 256, 1024, >1024) + record 15 patch ptrs per mode
 ; ----------------------------------------------------------------------------
 q4_bake_df_ibs:
     push rbx
@@ -5721,7 +5846,7 @@ q4_bake_df_ibs:
     cmp r12d,5
     jb .df_bk_lp
 
-    ; Slot 5: Pre-bake 4-dispatch GPU Draft LM Head IB (zero per-step KA/PM4 writes!)
+    ; Slot 5: Pre-bake 4-dispatch GPU Draft LM Head IB (zero per-step KA/PM4 writes)
     mov dword [q4_ib_rec_slot],5
     mov dword [q4_ib_rec_mode],2
     mov dword [q4_ib_patch_idx],0
@@ -5765,10 +5890,12 @@ q4_bake_df_ibs:
 
     say k_df_ib_baked
     mov eax,[df_ib_dw_cnt]
+    sub rsp,8
     push rax
     call q4_print_dec
     say k_q4_ib_dw_u
     pop rax
+    lea rsp,[rsp+8]
     shl rax,2
     add rax,1023
     shr rax,10
@@ -5781,7 +5908,7 @@ q4_bake_df_ibs:
     ret
 
 df_draft_b8_cpu_sel:
-    ; 6. CPU CandidateSelector Greedy Bigram Walk (SSE2 on WB RAM codebooks!)
+    ; 6. CPU CandidateSelector Greedy Bigram Walk (SSE2 on WB RAM codebooks)
     mov r8,[df_cb_pa]                   ; pred_cb base (WB RAM)
     mov r9,r8
     add r9,DF_CB_STRIDE_BYTES           ; succ_cb base (WB RAM)
@@ -5968,7 +6095,7 @@ q4_run_prompt:
 
     say k_q4_prefill
 
-    ; Prefill prompt tokens & absorb taps into DFlash2 KV ring in chunks of 8!
+    ; Prefill prompt tokens & absorb taps into DFlash2 KV ring in chunks of 8
     xor r14d,r14d
 .pf_lp:
     lea rax,[q4_tok_hist]
@@ -6086,13 +6213,13 @@ q4_run_prompt:
     mov [df_blk_toks+0],r15d
     mov edi,r15d
     lea rsi,[df_cpu_emb_b8]
-    call q4_embed_token                 ; Row 0 = anchor_tok (rows 1..7 pre-filled with mask!)
+    call q4_embed_token                 ; Row 0 = anchor_tok (rows 1..7 pre-filled with mask)
 
     mov esi,[rsp+32]                    ; arg2: abs_pos0
     mov edx,[rsp+36]                    ; arg3: n_acc
     mov dword [rsp+36],0
     mov rdi,[df_state_cpu]
-    add rdi,DF_ST_TAPS_CTX              ; arg1: BAR0 WC taps_f32 (4 MiB aligned -> 96C parallel vmovntdqa!)
+    add rdi,DF_ST_TAPS_CTX              ; arg1: BAR0 WC taps_f32 (4 MiB aligned -> 96C parallel vmovntdqa)
     lea rcx,[df_cpu_emb_b8]             ; arg4: emb_b8_f32
     mov r8d,r14d                        ; arg5: fwd_pos0 = ring_end
     lea r9,[df_cpu_xq8_wb]              ; arg6: x_q8_7x2560
@@ -6102,7 +6229,7 @@ q4_run_prompt:
     call df_cpu_bm_blob + 0x30          ; df_bm_absorb_and_forward_b8_q8
     add rsp,16
 
-    ; Upload 17,920 B Q8_1 hidden states -> BAR0 WC DF_ST_X_Q8 + 2560 via AVX-512 vmovntdq!
+    ; Upload 17,920 B Q8_1 hidden states -> BAR0 WC DF_ST_X_Q8 + 2560 via AVX-512 vmovntdq
     mov rdi,[df_state_cpu]
     add rdi,(DF_ST_X_Q8 + 2560)
     lea rsi,[df_cpu_xq8_wb]
@@ -6124,10 +6251,10 @@ q4_run_prompt:
     sfence
     call amd_hdp_flush
 
-    ; 4-dispatch GPU H=16 2-bit LM Head Screen (~0.18 ms) + fence wait
+    ; 4-dispatch GPU H=16 2-bit LM Head Screen + fence wait
     call df_gpu_lmhead_only
 
-    ; Exact CandidateSelector on CPU (< 15 us)
+    ; Exact CandidateSelector on CPU
     lea rdi,[df_cpu_hp_wb]
     mov rsi,[q4_arena_cpu]
     add rsi,DF_SLOT_HOST_TOPK_IDX
@@ -6192,7 +6319,7 @@ q4_run_prompt:
     mov esi,r14d
     call q4_verify_b8
 
-    ; Count accepted drafts m in 0..7 (single 32B vmovntdqa burst from BAR0 WC!)
+    ; Count accepted drafts m in 0..7 (single 32B vmovntdqa burst from BAR0 WC)
     mov r8,[q4_arena_cpu]
     add r8,Q4_SLOT_HOST_ARGMAX
     sub rsp,64
@@ -6211,9 +6338,9 @@ q4_run_prompt:
     inc ebx
     jmp .m_chk
 .m_done:
-    mov r15d,[r8+rbx*4]                 ; bonus next anchor token (before freeing stack!)
+    mov r15d,[r8+rbx*4]                 ; bonus next anchor token (before freeing stack)
     add rsp,64
-    ; Sparse GDN checkpoint commit: S_out[3] & S_out[7] are 0.000ms; async replay otherwise!
+    ; Sparse GDN checkpoint commit: S_out[3] & S_out[7] need no replay; async replay otherwise
     mov eax,ebx
     and eax,3
     cmp eax,3
@@ -6432,11 +6559,7 @@ amd_qwen4_run:
 
 %assign _q4_koff 0
 %macro Q4_LOAD_K 2                      ; kid, blob_label (8 KiB slot)
-    mov edi,%1
-    mov esi,_q4_koff
-    lea rdx,[%2]
-    mov ecx,%2_SZ
-    call q4_load_one_kernel
+    M2_Q4_UPLOAD %1,_q4_koff,0x2000,%2
     %assign _q4_koff (_q4_koff + 0x2000)
 %endmacro
 
@@ -6502,6 +6625,7 @@ amd_qwen4_run:
     Q4_LOAD_K Q4_KID_EXL3_MOE_FWHT_Q8_B8,  q4_bk_exl3_moe_fwht_q8_b8
     Q4_LOAD_K Q4_KID_EXL3_I8_MOE_GU_PREQ,  q4_bk_exl3_i8_moe_gu_preq
 
+    M2_Q4_COVERED
     sfence
     call amd_hdp_flush
     call q4_init_sh_state
@@ -6534,12 +6658,12 @@ amd_qwen4_run:
     mov esi,128
     call q4_run_prompt
 
-    ; Benchmark 5: OrderedDict LRU Cache (160 tok, headline apples-to-apples benchmark!)
+    ; Benchmark 5: OrderedDict LRU Cache (160 tok, headline apples-to-apples benchmark)
     lea rdi,[k_df_p5_prompt]
     mov esi,160
     call q4_run_prompt
 
-    ; Sample under-load live SCLK/MCLK/FCLK + die temp right after P5 decode loop!
+    ; Sample under-load live SCLK/MCLK/FCLK + die temp right after P5 decode loop
     call amd_smu_print_live_clocks
 
     say k_q4_pass
@@ -6708,7 +6832,4 @@ Q4_INCBIN_K q4_bk_exl3_i8_k6_b8_preq,"build/qwen4_exl3_k/k_exl3_i8_k6_b8_preq.bi
 Q4_INCBIN_K q4_bk_exl3_moe_fwht_q8_b8,"build/qwen4_exl3_k/k_exl3_moe_fwht_q8_b8.bin"
 Q4_INCBIN_K q4_bk_exl3_i8_moe_gu_preq,"build/qwen4_exl3_k/k_exl3_i8_moe_gu_k4_b8_preq.bin"
 
-; Freestanding 64-core Zen 5 AVX-512 VNNI DFlash2 CPU Drafter flat PIC binary
-align 64, db 0
-df_cpu_bm_blob:
-    incbin "build/dflash2_cpu_bm.bin"
+%define HAVE_CPU_DRAFTER 1

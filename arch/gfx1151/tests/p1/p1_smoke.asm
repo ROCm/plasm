@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1151/tests/p1/p1_smoke.asm - P1 test of the gfx1151 host runtime (zero libc, raw /dev/kfd).
 ;
@@ -18,6 +21,7 @@ default rel
 %include "kfd_consts.inc"
 
 extern kfd_init
+extern kfd_lazy_start
 extern kfd_queue_create
 extern kfd_alloc
 extern kfd_dispatch
@@ -97,6 +101,7 @@ global _start
 
 ; fail(edi = exit code, rsi = value, rdx = index)
 fail:
+    sub rsp,8                   ; entered by jump from _start, then three pushes
     push rdx
     push rsi
     push rdi
@@ -115,7 +120,7 @@ fail:
     lea rdi,[m_nl]
     call kfd_print_str
     pop rdi
-    add rsp,16
+    ; The exit syscall does not return. Leave the other slots in place.
     mov eax,SYS_exit
     syscall
 
@@ -136,10 +141,11 @@ _start:
 .nomode:
     lea rdi,[m_start]
     call kfd_print_str
+    mov dword [rel kfd_lazy_start],1  ; kfd_init must not start the queue: P1 studies the first kick itself
     call kfd_init
     test rax,rax
     js .e_init
-    ; P1 studies the first kick itself: create the queue now, without the shim's verified lazy start
+    ; Create the queue now (with the runtime's start helper), without the verified start
     call kfd_queue_create
     test rax,rax
     js .e_init
@@ -199,6 +205,8 @@ _start:
     lea rdi,[mkpkt]
     mov esi,5
     call kfd_emit_raw
+    test rax,rax
+    js .e_syncQ
     call kfd_kick
     mov rbx,[rel va_sig]
     mov ecx,200000000
@@ -289,9 +297,8 @@ _start:
     mov rbx,[arena]
     mov rax,[bufB]
     mov [rbx+OFF_KARG_B],rax
-    ; kfd_enqueue does not check the read pointer, so one batch must fit in the 512 KiB ring
-    ; (Plasm's engines queue about 912 dispatches per verify step). 20 batches of 1,000
-    ; dispatches x 19 dwords = 380,000 dwords: about 2.9 ring wraps, each across a fence.
+    ; Use explicit syncs every 1,000 dispatches, well before the ring needs reclaim.
+    ; At 19 dwords each, 20,000 dispatches span about 2.9 rings.
     xor r12d,r12d
 .loopB:
     lea rdi,[rbx+OFF_CODE_A]
@@ -301,6 +308,8 @@ _start:
     xor r8d,r8d
     mov r9d,1                       ; BAR: CS_PARTIAL_FLUSH + ACQUIRE_MEM(GL1/GLV/GLK)
     call kfd_enqueue
+    test rax,rax
+    js .e_syncB
     inc r12d
     mov eax,r12d
     xor edx,edx

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_gemm_bf16_m16_n64_ab_sk.asm
 ; Single-Pass Self-Reducing Atomic Split-K Small-M BF16 GEMM (gfx1250)
@@ -42,12 +45,14 @@ bits 64
 %endmacro
 
 %macro G1250_GLOBAL_STORE_B128_DEV 4 ; vaddr, vdata, saddr, offset
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE074000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 %macro G1250_GLOBAL_LOAD_B128_DEV 4 ; vdst, vaddr, saddr, offset
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE05C000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
@@ -109,6 +114,7 @@ bits 64
     %rep 2
         %assign row 0
         %rep 5
+            G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
             R4_DS_LOAD_B128 (16 + 8 * row), 0, (row * 2304 + half * 64)
             R4_DS_LOAD_B128 (20 + 8 * row), 0, (row * 2304 + half * 64 + 16)
             %assign row row+1
@@ -163,7 +169,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        16, 2, 26                  ; s16 = mn_wg
     R4_S_MOV_B32         55, 16                     ; s55 = mn_wg (preserved)
 
-    ; wg_tiles_m = (M + 15) >> 4 (guard M==0 || N==0 || split_k==0 against infinite loop!)
+    ; wg_tiles_m = (M + 15) >> 4 (guard M==0 || N==0 || split_k==0 against infinite loop)
     R4_S_CMP_EQ_U32      10, R_IMM(0)
     R4_S_CBRANCH_SCC1    .bad_dims
     R4_S_CMP_EQ_U32      11, R_IMM(0)
@@ -196,7 +202,7 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     1, R_IMM(15), 0            ; lane row (0..15)
     R4_V_LSHRREV_B32_E32 2, R_IMM(4), 0             ; lane half (0..1)
 
-    ; Save slice_bytes = M * N * 4 in s53 (C_out in s[4:5] stays unshifted!)
+    ; Save slice_bytes = M * N * 4 in s53 (C_out in s[4:5] stays unshifted)
     R4_S_MUL_I32         53, 10, 11
     R4_S_LSHL_B32        53, 53, R_IMM(2)
 
@@ -314,7 +320,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     ; 1. Store this K-slice's F32 partials with SCOPE_DEV into private lane-contiguous
-    ;    [mn_wg][slice][quad 0..7][lane 0..31][4 F32] layout (4096B/slice, 8x coalesced b128 stores!).
+    ;    [mn_wg][slice][quad 0..7][lane 0..31][4 F32] layout (4096B/slice, 8x coalesced b128 stores).
     ;    Reconstruct lane_id * 16 = (v2 << 8) + (v1 << 4) in v21.
     R4_V_LSHLREV_B32_E32 20, R_IMM(8), 2            ; v20 = lane_half * 256
     R4_V_LSHLREV_B32_E32 21, R_IMM(4), 1            ; v21 = lane_row * 16
@@ -341,21 +347,24 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     7, R_IMM(1)                ; v7 = 1
     R4_S_MOV_B32         38, S_EXEC_LO
     R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)        ; Lane 0 only
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_ATOMIC_ADD_U32_RTN_DEV 8, 6, 7, 74, 0
     R4_S_WAIT_LOADCNT    0
     R4_S_MOV_B32         S_EXEC_LO, 38
     R4_V_READFIRSTLANE_B32 76, 8                    ; s76 = old count
 
-    ; Only the last arriving slice (old == split_k - 1) reduces & writes C_out!
+    ; Only the last arriving slice (old == split_k - 1) reduces & writes C_out
     R4_S_CMP_EQ_U32      76, 27
     R4_S_CBRANCH_SCC1    .last_slice
     R4_S_ENDPGM
 
 .last_slice:
-    ; 3. Self-reset tile_done[mn_wg] = 0 (race-free: all split_k slices done!)
+    ; 3. Self-reset tile_done[mn_wg] = 0 (race-free: all split_k slices done)
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     7, R_IMM(0)
     R4_S_MOV_B32         38, S_EXEC_LO
     R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B32_DEV 6, 7, 74, 0
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32         S_EXEC_LO, 38
@@ -365,7 +374,7 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0
 
     ; 4. Batched deterministic 0..(split_k-1) reduction (P1 b128: 4 slices = 32 loads << 63 LOADCNT,
-    ;    1 wait per 4 slices, EXACT fixed 0, 1, 2, ... F32 add order -> 100% bit-exact!)
+    ;    1 wait per 4 slices, EXACT fixed 0, 1, 2, ... F32 add order -> 100% bit-exact)
     ;    Staging VGPRs: slice0/s+0 -> ACC (v56..v87) or v24..v55; s+1 -> v88..v119;
     ;                   s+2 -> v120..v151; s+3 -> v152..v183.
     R4_S_MOV_B32         77, R_IMM(0)               ; s77 = slice index s (0..split_k-1)
@@ -381,7 +390,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      77, R_IMM(0)
     R4_S_CBRANCH_SCC0    .red_sl4_add
 
-    ; First 4 slices (0..3): issue all 32 SCOPE_DEV b128 loads (<< 63 LOADCNT), 1 wait, add 1, 2, 3!
+    ; First 4 slices (0..3): issue all 32 SCOPE_DEV b128 loads (<< 63 LOADCNT), 1 wait, add 1, 2, 3
     LOAD_SLICE_B128      ACC, 0
     LOAD_SLICE_B128      88,  4096
     LOAD_SLICE_B128      120, 8192
@@ -394,7 +403,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .red_sl_lp4
 
 .red_sl4_add:
-    ; Subsequent 4-slice groups (4..7, 8..11, 12..15): 32 b128 loads, 1 wait, add s+0..s+3 in order!
+    ; Subsequent 4-slice groups (4..7, 8..11, 12..15): 32 b128 loads, 1 wait, add s+0..s+3 in order
     LOAD_SLICE_B128      24,  0
     LOAD_SLICE_B128      88,  4096
     LOAD_SLICE_B128      120, 8192
@@ -416,7 +425,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      13, R_IMM(2)
     R4_S_CBRANCH_SCC0    .red_sl_tail
 
-    ; split_k == 2: load slices 0 and 1 in flight (16 b128 loads), 1 wait, add slice 1!
+    ; split_k == 2: load slices 0 and 1 in flight (16 b128 loads), 1 wait, add slice 1
     R4_S_MOV_B32         78, 72
     R4_S_MOV_B32         79, 73
     LOAD_SLICE_B128      ACC, 0
@@ -457,12 +466,14 @@ times (256 - 64) db 0
         R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
         %assign col 0
         %rep 4
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             R4_GLOBAL_STORE_B32 13, (ACC + 8 * col + i), 4, (64 * col)
             %assign col col+1
         %endrep
         R4_S_MOV_B32          S_EXEC_LO, 38
         %if i < 7
             R4_V_ADD_NC_U32_E32 10, R_IMM(1), 10
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32 13, 36, 13
         %endif
         %assign i i+1
@@ -483,15 +494,18 @@ times (256 - 64) db 0
             %assign dst (ACC + 8 * col + i)
             R4_V_LSHRREV_B32_E32 14, R_IMM(16), dst
             R4_V_AND_B32_E32     14, R_IMM(1), 14
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32  15, 39, dst
             R4_V_ADD_NC_U32_E32  15, R_VSRC(14), 15
             R4_V_LSHRREV_B32_E32 15, R_IMM(16), 15
+            G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
             G1250_GLOBAL_STORE_B16 13, 15, 4, (32 * col)
             %assign col col+1
         %endrep
         R4_S_MOV_B32          S_EXEC_LO, 38
         %if i < 7
             R4_V_ADD_NC_U32_E32 10, R_IMM(1), 10
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32 13, 36, 13
         %endif
         %assign i i+1

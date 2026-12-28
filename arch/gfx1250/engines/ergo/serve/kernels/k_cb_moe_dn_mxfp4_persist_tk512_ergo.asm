@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_moe_dn_mxfp4_persist_tk512_ergo.asm
 ; Ergo expert down projection (EP4, 64 experts/GPU): K = 4096 (expert intermediate),
@@ -53,7 +56,7 @@ bits 64
 %define K_STAGE_W_BYTES 256
 %define K_STAGE_SHIFT   9
 %define W_LDS_ROW_STRIDE 272
-; TDM D1[0]: data_size=0 (u8), pad_en=1, interval=256B (enc=5), pad=16B (enc=3) -> 272B row stride (0 bank conflicts!)
+; TDM D1[0]: data_size=0 (u8), pad_en=1, interval=256B (enc=5), pad=16B (enc=3) -> 272B row stride (0 bank conflicts)
 %define TDM_W_D1_DW0    0x07500000
 
 %define SUBTILES        2               ; 32 cols/wave (2x 16x16 N-subtiles)
@@ -78,7 +81,7 @@ bits 64
 
 %define LDS_TOTAL_BYTES     (WAVES_PER_WG * WAVE_LDS_BYTES)
 
-; Async w_table & persistent compaction SGPRs (all < 96, untouched by K-loop!)
+; Async w_table & persistent compaction SGPRs (all < 96, untouched by K-loop)
 ; s[64:71] = async w_table[slot, 0..7]
 ; s[72:79] = async w_table[slot, 8..15]
 %define S_ACT_LO            80
@@ -146,6 +149,7 @@ bits 64
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  23
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 36, 10, 18, 36, 9, 34
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     R4_DS_LOAD_B128      18, 7, 64
     R4_DS_LOAD_B128      22, 7, 80
@@ -154,6 +158,7 @@ bits 64
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 23
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 44, 10, 26, 44, 9, 35
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     ; --- kh = 1 (bytes 64..127, scale +4) using Bank 1 (v[52..59], v60) ---
     R4_DS_LOAD_B128      26, 7, (W_SUBTILE_BYTES + 64)
@@ -167,6 +172,7 @@ bits 64
     R4_V_PERM_B32        60, R_VSRC(60), R_VSRC(60), 23
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 36, 52, 18, 36, 60, 34
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     R4_DS_LOAD_B128      18, 7, 128
     R4_DS_LOAD_B128      22, 7, 144
@@ -175,6 +181,7 @@ bits 64
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 23
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 44, 52, 26, 44, 60, 35
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     ; --- kh = 2 (bytes 128..191, scale +8) using Bank 0 (v[10..17], v9) ---
     R4_DS_LOAD_B128      26, 7, (W_SUBTILE_BYTES + 128)
@@ -188,6 +195,7 @@ bits 64
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  23
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 36, 10, 18, 36, 9, 34
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     R4_DS_LOAD_B128      18, 7, 192
     R4_DS_LOAD_B128      22, 7, 208
@@ -196,6 +204,7 @@ bits 64
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 23
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 44, 10, 26, 44, 9, 35
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     ; --- kh = 3 (bytes 192..255, scale +12) using Bank 1 (v[52..59], v60) ---
     R4_DS_LOAD_B128      26, 7, (W_SUBTILE_BYTES + 192)
@@ -224,7 +233,7 @@ GFX1250_KERNEL_DESC 256, 96, LDS_TOTAL_BYTES, VGPR_COUNT, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = task_id = tgid
-    ; Load meta_ptr (+0x50) -> S_N_ACT = meta[0] ONCE at entry!
+    ; Load meta_ptr (+0x50) -> S_N_ACT = meta[0] ONCE at entry
     ; Private TP4 M16 only. Every launch must supply a valid, padded
     ; tile_local_e array for all initial slots, including n_act=0.
     R4_S_LOAD_B64        32, 0, 80
@@ -276,7 +285,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .local_ok
     R4_S_ENDPGM
 .local_ok:
-    ; Unpack optional valid_rows (bits 8..15) and local_e (bits 0..7); default valid=M_TILE (16) if 0!
+    ; Unpack optional valid_rows (bits 8..15) and local_e (bits 0..7); default valid=M_TILE (16) if 0
     R4_S_LSHR_B32        S_VALID_M, 28, R_IMM(8)
     R4_S_CMP_EQ_U32      S_VALID_M, R_IMM(0)
     R4_S_CBRANCH_SCC0    .valid_m_ok
@@ -284,7 +293,7 @@ times (256 - 64) db 0
 .valid_m_ok:
     R4_S_MOV_B32_LIT     29, 0xFF
     R4_S_AND_B32         28, 28, 29
-    ; Extract bf16_out (s3) and fire ASYNC w_table load into s[64:71] (+ s[72:79]) with ZERO wait!
+    ; Extract bf16_out (s3) and fire ASYNC w_table load into s[64:71] (+ s[72:79]) with zero wait
     R4_S_LSHR_B32        3, 23, R_IMM(31)
     R4_S_MOV_B32_LIT     40, 0x7FFFFFFF
     R4_S_AND_B32         S_WTAB_OFF, 23, 40
@@ -411,7 +420,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     23, 0x03010200
 
     ; ========================================================================
-    ; 2-, 3-, or 4-Stage TDM Async DMA K-Loop (issue TDM BEFORE zeroing accs!)
+    ; 2-, 3-, or 4-Stage TDM Async DMA K-Loop (issue TDM BEFORE zeroing accs)
     ; ========================================================================
     ; Serving dispatch fixes K=4096 (16 stages at TILE_K=256, 8 stages at TILE_K=512).
     R4_S_LSHR_B32        24, 18, R_IMM(K_STAGE_SHIFT)
@@ -451,7 +460,7 @@ times (256 - 64) db 0
 
 
 .k_done:
-    ; Build active-token bitmask in s14 from already-arrived s[64:71] (+ s[72:79])!
+    ; Build active-token bitmask in s14 from already-arrived s[64:71] (+ s[72:79])
     R4_S_CMP_EQ_U32      S_WTAB_OFF, R_IMM(0)
     R4_S_CBRANCH_SCC0    .build_act_mask
     R4_S_MOV_B32_LIT     14, 0xFFFFFFFF

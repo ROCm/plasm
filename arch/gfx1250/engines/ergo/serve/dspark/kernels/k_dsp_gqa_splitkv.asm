@@ -1,8 +1,11 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_df_gqa_128_wmma_splitkv.asm
 ; Split-KV WMMA 16x16x32 BF16 FlashAttention for Batched DFlash2 GQA (d=128)
-; Widens 64 WGs -> 192..256 WGs (3-4x CU occupancy across all 96 CUs!)
-; Pairs with k_cb_df_gqa_splitkv_merge_fp8.asm!
+; Widens 64 WGs -> 192..256 WGs (3-4x CU occupancy across all 96 CUs)
+; Pairs with k_cb_df_gqa_splitkv_merge_fp8.asm
 ; Target: gfx1250, Wave32, 8 Wave32s/WG = 1 (req_idx, split_id)
 ;
 ; Kernarg (96B):
@@ -79,7 +82,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         66, 23                     ; s66 = n_splits (2, 3, or 4)
     R4_S_MOV_B32         79, 26                     ; s79 = n_blk (kernarg +0x58)
 
-    ; Decompose tgid (s3) -> req_idx (s2), split_id (s67) (supports n_splits = 2, 3, 4, 8, 16, 32!)
+    ; Decompose tgid (s3) -> req_idx (s2), split_id (s67) (supports n_splits = 2, 3, 4, 8, 16, 32)
     R4_S_CMP_EQ_U32      66, R_IMM(32)
     R4_S_CBRANCH_SCC1    .dec_32
     R4_S_CMP_EQ_U32      66, R_IMM(16)
@@ -312,7 +315,7 @@ times (256 - 64) db 0
     %assign _m _m + 1
     %endrep
 
-    ; Early exit for empty split (k_start >= k_end): just write l=0 to ml_part!
+    ; Early exit for empty split (k_start >= k_end): just write l=0 to ml_part
     R4_S_CMP_LT_U32      35, 34
     R4_S_CBRANCH_SCC1    .split_active
     R4_S_BRANCH          .store_ml_only
@@ -591,10 +594,11 @@ times (256 - 64) db 0
         %else
     G1250_V_WMMA_F32_16X16X32_BF16 48, (16 + _kc * 8), 56, 48
         %endif
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     %assign _kc _kc + 1
     %endrep
 
-    ; Step 3: Online Softmax (wait for WMMA write to v[48:55] before VALU mask!)
+    ; Step 3: Online Softmax (wait for WMMA write to v[48:55] before VALU mask)
     R4_V_ADD_NC_U32_E32  9, 35, 1
     R4_V_CMP_LE_U32_E32  34, 9
     R4_V_MOV_B32_LIT     10, 0xF1800000
@@ -830,7 +834,9 @@ times (256 - 64) db 0
     PACK_2F32_BF16       50, 60, 61
     PACK_2F32_BF16       51, 62, 63
 
+    G1250_S_WAIT_ALU 0xbf9f   ; gfx1250 hazard: va_vdst(11)
     R4_DS_LOAD_B128      56, 11, 32
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_DS_LOAD_B128      60, 11, 48
     R4_S_WAIT_DSCNT      0
     PACK_2F32_BF16       52, 56, 57
@@ -852,8 +858,10 @@ times (256 - 64) db 0
         R4_V_CMP_EQ_U32_E32  R_IMM(0), 2
         R4_S_AND_SAVEEXEC_B32 45, S_VCC_LO
         ; EXEC low 16 only, the other half stays zero.
+        G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
         dd 0xdbf00000 | (_dt*32)
         dd (56<<24) | 8
+        G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
         dd 0xdbf00000 | (_dt*32+8*KV_ROW_STRIDE)
         dd (60<<24) | 8
         R4_S_WAIT_DSCNT 0

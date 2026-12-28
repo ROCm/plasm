@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_reduce_splitk.asm
 ; High-BW Split-K Reduction (F32 partials[split_k, total_elems] -> F32 or BF16)
@@ -35,7 +38,7 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out, s[6:7]=partials, s8=total_elems, s9=split_k, s10=out_bf16
     R4_S_WAIT_KMCNT      0
 
-    ; base_elem = tgid * 256; per-lane bounds guard (supports any total_elems % 4 == 0!)
+    ; base_elem = tgid * 256; per-lane bounds guard (supports any total_elems % 4 == 0)
     R4_S_LSHL_B32        12, 2, R_IMM(8)
     R4_S_CMP_LT_U32      12, 8
     R4_S_CBRANCH_SCC1    .ok
@@ -66,6 +69,7 @@ times (256 - 64) db 0
 .sk_lp:
     R4_S_CMP_LT_U32      15, 9
     R4_S_CBRANCH_SCC0    .sk_done
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  8, 1, 6, 0
     R4_S_ADD_CO_U32      6, 6, 14
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)

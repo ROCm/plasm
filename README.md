@@ -1,14 +1,36 @@
 # Plasm (`pl.asm`) — Phase-Locked ASM
 
-**Self-Evolving Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (RDNA4 `gfx1201` + Zen 5)**
+**Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (RDNA4 `gfx1201` + Zen 5)**
 
-Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and Zen 5 CPUs using native x86-64 and `gfx1201` assembly — both over Linux `/dev/kfd` Direct PM4 queues (`KFD_QUEUE_TYPE_COMPUTE = 0`) and directly from bare-metal UEFI. Its **`PLL` (Phase-Locked Loop)** continual compiler closes the hardware feedback loop, profiling live traffic to synthesize, fuse, verify, and hot-swap faster CPU and GPU kernels in `< 1 ms`.
+Plasm uses native x86-64 and AMD GPU assembly. On RDNA4 (`gfx1201`),
+Linux engines submit direct PM4 queues through `/dev/kfd`
+(`KFD_QUEUE_TYPE_COMPUTE = 0`). The UEFI images include a separate
+bare-metal driver for Navi 48. See the [target table](docs/VERIFICATION.md#targets-and-proof-boundaries)
+for queue types and coverage on all eight architectures.
 
-![Plasm R9700 Performance](docs/plasm_r9700_perf.svg)
+[Formal verification](docs/VERIFICATION.md) covers Lean contracts, selected
+assembly checks, finite CPU replay and fail-closed runtime changes. In the
+[gfx1201 registry](docs/HOTSWAP.md), raw Linux tests switched known kernels
+on a running queue. Managed supervisors select only golden images. The
+default controller denies `HM_PROMOTE` and `HM_RECOVER`. Only a separate
+test build exercises those decisions with synthetic permits.
+
+[Deferred to follow-up PRs](docs/VERIFICATION.md#scope-and-follow-up-prs)
+are production live promotion and recovery with a non-golden supervisor
+(D1), end-to-end Qwen4 inference through the managed controller (D2),
+Gates 2–4 and protected evaluation and signing (D3), and checkpoint
+capture, restoration, service resumption and physical gfx1201 and gfx1250
+bare-metal GPU qualification (D4).
+
+The chart and tables below record historical inference measurements.
+They do not qualify a fresh build, measure managed replacement or establish
+a switching deadline.
+
+![Historical Plasm R9700 performance](docs/plasm_r9700_perf.svg)
 
 ---
 
-## Live Benchmarks — AMD Radeon AI PRO R9700 (Navi 48 · `gfx1201` · 32 GiB GDDR6)
+## Historical benchmarks — AMD Radeon AI PRO R9700 (Navi 48 · `gfx1201` · 32 GiB GDDR6)
 
 | Engine | Mode | Quantization | Speculation | Measured Decode |
 | :--- | :--- | :--- | :--- | ---: |
@@ -41,7 +63,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 
 ![Plasm Architecture](docs/plasm_architecture.svg)
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdown of the RDNA4 toolchain, clean-room UEFI scaffold, PSP/SMU/MEC bare-metal driver, and `/dev/kfd` AQL engines, and [docs/OPTIMIZATION_PLAYBOOK.md](docs/OPTIMIZATION_PLAYBOOK.md) for the cross-architecture optimization catalog and negative-results reference (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and `host`).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdown of the RDNA4 toolchain, clean-room UEFI scaffold, PSP/SMU/MEC bare-metal driver, and `/dev/kfd` PM4 engines, and [docs/OPTIMIZATION_PLAYBOOK.md](docs/OPTIMIZATION_PLAYBOOK.md) for the cross-architecture optimization catalog and negative-results reference (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and `host`).
 
 ---
 
@@ -50,25 +72,31 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 ```text
 plasm/
 ├── Makefile                    # make verify | test-cpu | gfx1151 | clean (no GPU needed)
+├── formal/                     # Lean 4 contracts for eight GPU targets (coverage in docs/VERIFICATION.md)
 ├── toolchain/
 │   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna4_gfx950.inc)
-│   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py)
-├── arch/                       # One folder per GPU: runtime/, engines/, tests/, bench/, tools/
+│   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py), kernel bundle tool (kbundle.py)
+├── arch/                       # GPU runtimes, engines and tests by target
+│   ├── gfx90a/                 # CDNA2, Wave64 AQL
+│   ├── gfx942/                 # CDNA3, Wave64 AQL
 │   ├── gfx950/                 # CDNA4 (MI355X)
 │   │   ├── runtime/            # AQL /dev/kfd driver (kfd.asm)
 │   │   ├── engines/            # qwen4, dense, glm53_744b, glm53_flash, kimi_k3, minimax_m31
 │   │   ├── tests/              # smoke/, ktest/ (GPU kernel test runner), qwen4/ (kernel tests)
 │   │   └── bench/              # synthetic benchmarks
+│   ├── gfx1030/                # RDNA2, direct PM4
+│   ├── gfx1100/                # RDNA3, direct PM4 and Qwen4 translation
 │   ├── gfx1201/                # RDNA4 (Radeon AI PRO R9700)
-│   │   ├── runtime/            # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver (kfd.asm)
+│   │   ├── runtime/            # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver (kfd.asm, multi-GPU kfd_mgpu.asm)
 │   │   ├── engines/
-│   │   │   ├── qwen4/          # Qwen4-35B-A3B engine + 55 native Wave32 kernels
+│   │   │   ├── qwen4/          # Qwen4-35B-A3B and Wave32 kernels
 │   │   │   ├── qwen4-dflash2/  # DFlash2 GPU & AVX-512 CPU speculative drafter engines
 │   │   │   ├── qwen4-exl3/     # EXL3 QTIP 4-bit trellis engine (8 native RDNA4 kernels)
+│   │   │   ├── llama3/         # Llama-3 Q8_0 GGUF engine with tensor parallelism over PCIe
 │   │   │   └── dense/          # Dense Qwen3-0.6B /dev/kfd engine
-│   │   ├── tests/              # smoke/ (/dev/kfd smoke test), tok/ (tokenizer parity)
+│   │   ├── tests/              # smoke/ (/dev/kfd single- and multi-GPU smoke tests), hotswap/ (raw and golden fixtures), tok/ (tokenizer parity)
 │   │   └── bench/dflash-fp4/   # FP4 cosine evaluation tools
-│   ├── gfx1250/                # MI455X: runtime/ (+ multi-GPU), engines/ (muse_spark, ergo, glm53_*, kimi_k3, minimax_m31), tests/smoke/, tools/
+│   ├── gfx1250/                # Direct PM4 (zero LDS only), AQL, Ergo, DSV4.1 Flash and other engines
 │   └── gfx1151/                # Strix Halo (RDNA 3.5)
 │       ├── runtime/            # Raw /dev/kfd + PM4 compute queue driver (kfd.asm)
 │       ├── engines/qwen4ctx/   # QSA long-context, chunked-prefill & WMMA GEMM kernels
@@ -76,6 +104,7 @@ plasm/
 │       ├── tests/              # qwen4ctx/, p1/, p3/, ctx/ CPU and GPU verification
 │       └── tools/              # mkblob.py, build_qwen4.sh, serve/ (OpenAI HTTP front)
 ├── serving/                    # Arch- & model-agnostic zero-libc serving core (http_epoll, paged_kv, radix_tree, scheduler, OpenAI HTTP/SSE)
+├── hotswap/                    # NASM registry, managed controller and fixture supervisors
 ├── baremetal/
 │   ├── efi/                    # Clean-room AMD-only PIC PE32+ UEFI scaffold (entry, pci_acpi, runtime, console, state)
 │   ├── drivers/amd_gfx12/      # Cold-boot Navi 48 driver (M0 probe, M1 PSP/SMU, M2 MEC/GPUVM, M3 Qwen3, Qwen4)
@@ -90,32 +119,61 @@ plasm/
 
 ## Build & Verify
 
-### Everything (no GPU needed)
+### Selected builds and CPU tests (no GPU needed)
+
+The eight-architecture build uses NASM 3.01, GNU binutils, GCC 14 or
+newer, Python 3 with NumPy and Jinja2, the HSA runtime development files
+and ROCm LLVM. The EFI drafter uses `-march=znver5`. The default AMD LLVM
+22 decoder cannot decode all gfx1250 instructions. This tested combination
+keeps ROCm LLVM at `/opt/rocm/llvm/bin` and uses LLVM 24 for disassembly.
+The Linux DFlash2 CPU drafter needs AVX-512 with VNNI and BF16. On hosts
+without these features, set `PLASM_CPU_MARCH=znver4` for `make verify` and
+`make verify-matrix`. These targets build the drafter without running it.
+Run the resulting programs only on compatible CPUs.
+
 ```bash
-make -j verify   # assemble & statically verify every kernel, link & check every engine, all arches
-make test-cpu    # CPU tests: serving, GPUVM unit test, gfx1151 QSA reference checks
+make -j6 verify CC=gcc-14 PLASM_CPU_MARCH=znver4 OBJDUMP=/usr/lib/llvm-24/bin/llvm-objdump
+make test-cpu
 ```
-Needs NASM >= 3.0, GNU binutils, gcc >= 14 and python3 with numpy, plus ROCm LLVM
-for gfx950, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default).
+
+Run the strict gfx1250 build in a separate clean checkout so existing
+objects cannot mask a toolchain or target change.
+
+```bash
+make -j6 verify-gfx1250-strict CC=gcc-14 LLVM=/usr/lib/llvm-24/bin OBJDUMP=/usr/lib/llvm-24/bin/llvm-objdump
+```
+
+See [toolchain details](docs/VERIFICATION.md) for CI versions, optional
+Python comparisons and the configurations outside these checks.
+
+### Formal verification
+
+Run `make check-formal` for Lean 4 proofs, CPU comparisons with assembled code
+and tests of the proof checks themselves. For a proof-only iteration use
+`make prove`. See [Verification](docs/VERIFICATION.md) for setup, coverage by
+target, device checks and the assumptions behind the proofs.
 
 ### Bare-Metal UEFI (`BOOTX64_QWEN4_DFLASH2.EFI` & `BOOTX64_QWEN4.EFI`)
 ```bash
 cd baremetal
-make -j qwen4-dflash2-efi  # Assembles & amdgpu.py-verifies all 66 Wave32 kernels + builds build/BOOTX64_QWEN4_DFLASH2.EFI
-make -j qwen4-efi          # Assembles & amdgpu.py-verifies all 55 Wave32 kernels + builds build/BOOTX64_QWEN4.EFI
+make -j qwen4-dflash2-efi  # Checks 70 kernel inputs and builds BOOTX64_QWEN4_DFLASH2.EFI
+make -j qwen4-efi          # Checks 55 kernel inputs and builds BOOTX64_QWEN4.EFI
 make test-gpuvm            # Offline 4-level GFX12 GPUVM unit test
 ```
 
 ### Linux `/dev/kfd` Engines
 ```bash
 # Base Qwen4-35B-A3B (static zero-libc ELF)
-cd arch/gfx1201/engines/qwen4 && make -j verify
+make -C arch/gfx1201/engines/qwen4 -j verify
 
 # DFlash2 Speculative Decode (GPU + AVX-512 CPU drafter)
-cd arch/gfx1201/engines/qwen4-dflash2 && make -f Makefile_e2e -j all cpu verify
+make -C arch/gfx1201/engines/qwen4-dflash2 -f Makefile_e2e -j all cpu verify
 
 # EXL3 QTIP 4-bit Trellis Engine
-cd arch/gfx1201/engines/qwen4-exl3 && make -f Makefile_exl3 -j all cpu verify
+make -C arch/gfx1201/engines/qwen4-exl3 -f Makefile_exl3 -j all cpu verify
+
+# Llama-3 Q8_0 GGUF engine, tensor parallel over 1, 2, 4 or 8 GPUs on PCIe
+make -C arch/gfx1201/engines/llama3 -j all verify
 ```
 
 ### AMD Strix Halo (`gfx1151`, RDNA 3.5)
@@ -124,9 +182,20 @@ prefill and an OpenAI-style serve mode. It is a separate, opt-in build; see [arc
 
 ---
 
-## `PLL` — Phase-Locked Loop Continual Compiler
+## Proposed `PLL` continual compiler
 
-Plasm hosts **`PLL` (Phase-Locked Loop)**, its own continual online compiler — a closed hardware feedback loop that captures live traffic distributions (MoE routing skew, context length, KV fill), coordinates parallel local (`Qwen4-35B-A3B`) and optional external frontier LLM synthesis over a shared message board, emits native x86-64 (`uasm_x86`) and RDNA4 (`uasm_gfx12`) kernels and multi-op fusions directly into staging memory, and hot-swaps winners in **< 1 ms** (vs. ~9 s persistent CUDA-graph reload in datacenter continual compilers like Together Compiler / `TKCC`) through a 4-stage verification and two-tier persistent benchmark gate. See [docs/SELF_EVOLUTION_RFC.md](docs/SELF_EVOLUTION_RFC.md) (including a full comparison against `TKCC`).
+The [PLL proposal](docs/SELF_EVOLUTION_RFC.md) would use traffic profiles
+to select kernels for optimization. The diagram shows the proposed
+synthesis, verification and benchmarking loop. Sub-millisecond replacement
+is a design target.
+
+The assembly registry publishes immutable GPU kernel bundles. Its format
+covers eight targets. The replacement backends are specific to `gfx1201`.
+[Linux device trials](docs/VERIFICATION_EVIDENCE.md) cover raw fixture
+replacement and managed execution of the resident golden copy. The managed
+images deny candidate promotion. The firmware tests use a device model
+and separate CPU-only UEFI guests. The ordinary inference engines do
+not run this promotion loop.
 
 ```mermaid
 flowchart TD
@@ -150,7 +219,7 @@ flowchart TD
     LLM -->|"x86-64 asm"| U_CPU
     LLM -->|"gfx1201 asm"| U_GPU
 
-    subgraph Gate["Serialized Persistent Eval Queue: 4-Stage Verification & Two-Tier Bench"]
+    subgraph Gate["Proposed evaluation and authorization"]
         G1["Gate 1: Static Verifier\n(Legal ops, VGPR/SGPR/LDS bounds,\ns_wait_* hazards, no privileged ops)"]
         G2["Gate 2: Fault-Contained Dry Run\n(CPU: guard pages + IDT/sigsetjmp\nGPU: scratch VRAM + fence timeout)"]
         G3["Gate 3: Real-Trace Numerical Parity\n(Replay captured MoE/KV traces vs\ngolden_ptr / composite window)"]
@@ -167,12 +236,13 @@ flowchart TD
     G4 -. "No speedup" .-> BOARD
 
     subgraph Registry["Regime-Specialized Kernel Registry (RegimeKey -> KSlot[] + OpStep[])"]
-        SLOT["O(1) Atomic Swap (<1 ms, no restart)\n(CPU: indirect call table\nGPU: rebake PM4 COMPUTE_PGM_LO/HI)"]
+        SLOT["Proposed swap target under 1 ms\nCPU indirect call table\nGPU epoch table and fresh PM4"]
         PERSIST["Persist Winning .asm + Evolution Corpus\n(Disk on Linux / NVMe-FAT32 on UEFI)"]
     end
 
-    COST --> SLOT
-    G4 -->|"PASS"| SLOT
+    COST --> BOARD
+    G4 -->|"Reports"| AUTH["Protected supervisor at a safe boundary"]
+    AUTH -->|"Authorized"| SLOT
     SLOT --> PERSIST
     SLOT -->|"Updated tok/s & trace telemetry"| PROF
 ```

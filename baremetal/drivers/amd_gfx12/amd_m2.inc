@@ -1,9 +1,13 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_m2.inc - M2-AMD Direct MEC HQD + 2 GiB GPUVM + k_smoke
 ;
 ; Upgraded for M3-AMD multi-dispatch LLM inference:
 ;   - 64 KiB PM4 compute ring (16,384 dwords) with TYPE-3 NOP wrap-pad guard
-;   - 2 GiB contiguous flat VRAM GPUVM (PDB2->PDB1->2xPDB0 2 MiB huge pages)
+;   - 2 GiB contiguous flat VRAM GPUVM (PDB2->PDB1->2xPDB0 2 MiB pages)
 ;     at VA 0x2000_0200_0000 .. 0x2000_7FFF_FFFF (CPU = BAR0 + (VA - 0x2000_0000_0000))
 ;   - Batched PM4 dispatch helpers (amd_m2_emit_acquire, amd_m2_queue_dispatch,
 ;     amd_m2_fence_kick_wait) for single-kick full-token LLM execution
@@ -98,19 +102,45 @@
 %define M2_VRAM_CODE_OFF            0x01060000  ; 4 KiB k_smoke shader code
 %define M2_VRAM_KERNARG_OFF         0x01061000  ; 4 KiB k_smoke kernarg
 %define M2_VRAM_OUT_OFF             0x01062000  ; 4 KiB k_smoke output
-%define M2_VRAM_PTB_POOL_OFF        0x01100000  ; 768 x 4 KiB PTBs (3 MiB -> maps 1.5 GiB VRAM!)
+%define M2_VRAM_PTB_POOL_OFF        0x01100000  ; 768 x 4 KiB PTBs (3 MiB -> maps 1.5 GiB VRAM)
 
 %define M2_RING_SIZE                262144      ; 256 KiB = 65,536 dwords (QUEUE_SIZE = 15)
 %define M2_RING_DWORDS              (M2_RING_SIZE / 4)
 %define M2_RING_QUEUE_SIZE_LOG2     15          ; log2(65536) - 1 = 15
+%define M2_RING_RESERVE             32          ; dwords every append leaves free for the fence that reclaims the
+                                                ; ring (its padding to the ring end, at most 9, and its 10 dwords)
+%define M2_TLB_SPIN                 2000
+%define M2_TLB_WAIT_MS              100
+%define M2_RING_SPIN                20000       ; polls of that fence before sleeping
+%define M2_RING_WAIT_MS             15000       ; then one-millisecond sleeps: how long a full ring waits for its fence
 %define M2_DOORBELL_IDX             0x006       ; DOORBELL_MEC_RING_START
 
 ; GPUVM virtual address space base (flat 2 GiB VRAM window at +0x0200_0000)
+%ifdef HOTSWAP_TEST
+; Only these spans are mapped in the hot-swap pool, from the first walk.
+%define HSBM_GOLD_OFF       0x02000000              ; 256 KiB
+%define HSBM_GOLD_BYTES     0x00040000
+%define HSBM_STAGE_OFF      0x02100000              ; 61 cells of 16 KiB
+%define HSBM_CELL_BYTES     0x00004000
+%define HSBM_CELLS          61
+%define HSBM_STAGE_BYTES    (HSBM_CELLS * HSBM_CELL_BYTES)
+%define HSBM_DATA_OFF       0x02200000              ; kernarg page + output buffer
+%define HSBM_DATA_BYTES     0x00010000
+%define HSBM_WINDOW_LO      0x02000000              ; VRAM offsets mapped with 4 KiB PTEs (PTB pool)
+%define HSBM_WINDOW_HI      0x62000000
+%if (HSBM_GOLD_OFF | HSBM_GOLD_BYTES | HSBM_STAGE_OFF | HSBM_STAGE_BYTES | HSBM_DATA_OFF | HSBM_DATA_BYTES) & 4095
+%error "hot-swap regions must consist of whole pages"
+%endif
+%if HSBM_GOLD_OFF < HSBM_WINDOW_LO || HSBM_GOLD_OFF + HSBM_GOLD_BYTES > HSBM_STAGE_OFF || HSBM_STAGE_OFF + HSBM_STAGE_BYTES > HSBM_DATA_OFF || HSBM_DATA_OFF + HSBM_DATA_BYTES > HSBM_WINDOW_HI
+%error "hot-swap regions overlap or exceed the PTB pool"
+%endif
+%endif
+
 %define M2_VA_BASE                  0x0000200000000000
 %define M2_VA_CODE                  0x0000200000000000
 %define M2_VA_KERNARG               0x0000200000001000
 %define M2_VA_OUT                   0x0000200000002000
-%define M3_AMD_VRAM_VA_START        0x0000200002000000  ; 2 GiB flat huge-page VRAM arena!
+%define M3_AMD_VRAM_VA_START        0x0000200002000000  ; 2 GiB flat 2 MiB-page VRAM arena
 
 ; PM4 SH_REG offsets relative to PACKET3_SET_SH_REG_START (0x2C00, GC base0 = 0x1260)
 %define SH_COMPUTE_START_X          0x0204
@@ -177,30 +207,125 @@ amd_gc1_r:
     jmp amd_rreg32_ip
 
 ; ----------------------------------------------------------------------------
-; amd_m2_ring_append(rsi = pm4_dwords_ptr, ecx = num_dwords)
-; Appends PM4 dwords into 64 KiB VRAM ring with TYPE-3 NOP wrap-pad guard so
-; a packet never straddles the end of the ring. Does NOT kick doorbell yet.
+; amd_m2_next_fence(ecx = packet length) -> rax (nonzero sequence, or 0)
+; A full ring may need a fence of its own. Finish that reclamation
+; before numbering the engine fence. The serialized producer must
+; immediately submit the promised packet, with no intervening writes.
+amd_m2_next_fence:
+    cmp dword [amd_m2_batch_err],0
+    jne .refused
+    mov edx,M2_RING_RESERVE | 0x80000000
+    sub rsp,8
+    call amd_m2_ring_put
+    lea rsp,[rsp+8]
+    test eax,eax
+    jnz .refused
+    mov rax,[amd_m2_fence_seq]
+    inc rax
+    jz .exhausted
+    mov [amd_m2_fence_seq],rax
+    ret
+.exhausted:
+    mov dword [amd_m2_batch_err],1
+.refused:
+    xor eax,eax
+    ret
+
+; amd_m2_ring_append(rsi = pm4_dwords_ptr, ecx = num_dwords) -> eax (0 appended, -1 ring full)
+; Appends PM4 dwords to the ring with a TYPE-3 NOP wrap-pad guard, so that a packet
+; never straddles the end of the ring. Does NOT kick the doorbell.
+; An append is placed only if
+;     (wptr - rfloor) + padding + dwords + M2_RING_RESERVE <= ring - 1
+; where amd_m2_rfloor is a position a completed fence proved read (amd_m2_mark_*, or a
+; fence of the writer's own: amd_m2_ring_reclaim, M2_RING_WAIT_MS at most). A refused
+; append writes nothing and latches amd_m2_batch_err: every later append fails, the
+; fence of the batch included, until amd_m2_batch_reset. The whole rule: see
+; docs/HOTSWAP.md, "Bare-metal UEFI" (Ring space, Lost packets).
+; Preserves every register except rax, rdx and rsi (advanced past the dwords).
 ; ----------------------------------------------------------------------------
+amd_m2_ring_refused:
+    mov eax,-1
+    ret
 amd_m2_ring_append:
+    cmp dword [amd_m2_batch_err],0
+    jne amd_m2_ring_refused     ; the batch lost a packet: nothing more goes in
+    mov edx,M2_RING_RESERVE
+; amd_m2_ring_put(rsi, ecx, edx = dwords to keep free behind the packet) -> eax
+; Bit 31 requests a space check only. Reclaim if needed but do not
+; consume the space yet. Use the same padding and reserve in both calls.
+; edx = 0 is for the reclaiming fence itself: it may use the reserve, and it does not reclaim.
+amd_m2_ring_put:
     push rbx
     push r12
     push r13
     push r14
+    push r15
+    push rbp
+    sub rsp,8
+    mov ebp,edx                 ; reserve and probe flag
+    test ecx,ecx
+    jz .full
 
     mov r12,[gpu_bar0]
     lea r13,[r12+M2_VRAM_RING_OFF]
+.again:
     mov r14,[amd_m2_wptr]
 
-    ; Check space remaining before ring wrap (M2_RING_DWORDS - (wptr & mask))
+    ; a fence number issued since the last append: its packet goes in here or later
+    mov rax,[amd_m2_fence_seq]
+    cmp rax,[amd_m2_mark_seq]
+    je .marked
+    mov [amd_m2_mark_seq],rax
+    mov [amd_m2_mark_wptr],r14
+.marked:
+
+    ; padding: the dwords up to the ring end, if the packet does not fit in front of it
     mov eax,r14d
     and eax,(M2_RING_DWORDS - 1)
     mov edx,M2_RING_DWORDS
     sub edx,eax                 ; edx = dwords remaining until wrap
     cmp ecx,edx
-    jbe .copy_dw
+    ja .sized
+    xor edx,edx                 ; it fits: no padding
+.sized:
+    ; room, counted against the position the command processor is known to have passed
+    mov rbx,r14
+    sub rbx,[amd_m2_rfloor]
+    jc .full
+    cmp rbx,M2_RING_DWORDS - 1
+    ja .full
+    mov eax,ebp
+    and eax,0x7FFFFFFF
+    mov r15d,ecx
+    add rax,rdx
+    add rax,r15
+    add rbx,rax
+    add rax,r14                 ; written + padding + size + reserve
+    jc .full
+    cmp rbx,M2_RING_DWORDS - 1
+    jbe .room
+    test ebp,ebp
+    jz .full                    ; the reclaiming fence itself: never recurse
+    cmp r14,[amd_m2_rfloor]
+    je .full                    ; nothing is unread and it still does not fit: larger than the ring
+    call amd_m2_ring_reclaim
+    test eax,eax
+    jz .again
+.full:
+    test ebp,ebp
+    jz .refused                 ; the reclaiming fence: the append it was to make room for reports
+    mov dword [amd_m2_batch_err],1      ; a packet of the batch is not in the ring
+.refused:
+    mov eax,-1
+    jmp .out
 
+.room:
+    test ebp,ebp
+    js .accepted
     ; Pad tail of ring with TYPE-3 NOPs (max 16384 dwords per NOP packet) so next packet starts at 0
 .pad_chunk:
+    mov eax,r14d
+    and eax,(M2_RING_DWORDS - 1)
     test edx,edx
     jz .copy_dw
     cmp edx,1
@@ -244,12 +369,169 @@ amd_m2_ring_append:
     rep movsd
     pop rcx
     pop rdi
-.copy_done:
     mov [amd_m2_wptr],r14
+.accepted:
+    xor eax,eax
+.out:
+    lea rsp,[rsp+8]
+    pop rbp
+    pop r15
     pop r14
     pop r13
     pop r12
     pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; amd_m2_ring_reclaim() -> eax (0 the floor moved up, -1 the GPU does not consume the ring)
+; Bounded backpressure for a full ring (see amd_m2_ring_append). Preserves everything but rax.
+; Frame: [rsp+0] a fence packet (10 dwords), [rsp+40] milliseconds left.
+; ----------------------------------------------------------------------------
+amd_m2_ring_reclaim:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    sub rsp,56
+    mov rbx,[gpu_bar0]
+    add rbx,M2_VRAM_FENCE_OFF
+
+    ; 1. a fence of the engine that has arrived: everything below its mark was read
+    mov rax,[amd_m2_mark_seq]
+    test rax,rax
+    jz .own
+    cmp [rbx],rax
+    jb .own
+    mov rax,[amd_m2_mark_wptr]
+    cmp rax,[amd_m2_rfloor]
+    jbe .own
+    mov [amd_m2_rfloor],rax
+    xor eax,eax
+    jmp .out
+
+.own:
+    ; 2. a fence of our own behind everything queued (one at a time), and a bounded wait for it
+    mov r12,[amd_m2_force_seq]
+    test r12,r12
+    jnz .wait
+    mov r12,[amd_m2_fence_seq]
+    inc r12
+    jz .dead
+    mov [amd_m2_fence_seq],r12
+    mov dword [rsp+0*4],0xC0004600
+    mov dword [rsp+1*4],0x80000407          ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE
+    mov dword [rsp+2*4],0xC0064900          ; RELEASE_MEM: end-of-pipe timestamp event, L2 write-back,
+    mov dword [rsp+3*4],0x06600514          ; 64-bit value to memory (the fence of the Linux gfx12 driver)
+    mov dword [rsp+4*4],0x40000000
+    mov rax,[amd_fb_start]
+    add rax,M2_VRAM_FENCE_OFF
+    mov [rsp+5*4],eax
+    shr rax,32
+    mov [rsp+6*4],eax
+    mov [rsp+7*4],r12d
+    mov rax,r12
+    shr rax,32
+    mov [rsp+8*4],eax
+    mov dword [rsp+9*4],0
+    mov rsi,rsp
+    mov ecx,10
+    xor edx,edx
+    call amd_m2_ring_put
+    test eax,eax
+    jnz .dead                               ; (every append leaves room for this fence)
+    mov [amd_m2_force_seq],r12
+    mov rax,[amd_m2_wptr]
+    mov [amd_m2_force_wptr],rax
+    call amd_m2_ring_kick
+.wait:
+    cmp dword [amd_m2_ring_dead],0
+    jne .look                               ; it timed out before: look, do not wait again
+    mov ecx,M2_RING_SPIN
+.spin:
+    cmp [rbx],r12
+    je .arrived
+    pause
+    dec ecx
+    jnz .spin
+    mov dword [rsp+40],M2_RING_WAIT_MS
+.sleep:
+    cmp [rbx],r12
+    je .arrived
+    mov edi,1
+    call amd_delay_ms
+    dec dword [rsp+40]
+    jnz .sleep
+.look:
+    cmp [rbx],r12
+    je .arrived
+.dead:
+    mov dword [amd_m2_ring_dead],1
+    mov eax,-1
+    jmp .out
+.arrived:
+    mov rax,[amd_m2_force_wptr]             ; the fence behind everything queued arrived
+    cmp rax,[amd_m2_rfloor]
+    jbe .kept                               ; (a later fence of the engine already proved more)
+    mov [amd_m2_rfloor],rax
+.kept:
+    mov qword [amd_m2_force_seq],0
+    mov dword [amd_m2_ring_dead],0
+    xor eax,eax
+.out:
+    add rsp,56
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; amd_m2_batch_reset() -> eax (0 the ring takes packets again, -1 not yet)
+; Ends a batch that lost a packet to a full ring (amd_m2_batch_err, see
+; amd_m2_ring_append). For the owner of the queue, once it has taken note of the
+; failure. It only succeeds when nothing queued is unread: the fence the ring writer
+; put behind everything it had queued has arrived (it was the last packet to go in),
+; so the next batch starts on an empty ring. It looks and does not wait. Otherwise
+; -1, and the latch stays. Clobbers rax, rdx.
+; ----------------------------------------------------------------------------
+amd_m2_batch_reset:
+    cmp dword [amd_m2_batch_err],0
+    je .clear
+    mov rax,[amd_m2_force_seq]
+    test rax,rax
+    jz .floor
+    mov rdx,[gpu_bar0]
+    cmp [rdx+M2_VRAM_FENCE_OFF],rax
+    jne .unread
+    mov rax,[amd_m2_force_wptr]         ; as in amd_m2_ring_reclaim: everything below that fence was read
+    cmp rax,[amd_m2_rfloor]
+    jbe .kept
+    mov [amd_m2_rfloor],rax
+.kept:
+    mov qword [amd_m2_force_seq],0
+    mov dword [amd_m2_ring_dead],0
+.floor:
+    mov rax,[amd_m2_wptr]
+    cmp rax,[amd_m2_rfloor]
+    jne .unread
+    mov dword [amd_m2_batch_err],0
+.clear:
+    xor eax,eax
+    ret
+.unread:
+    mov eax,-1
     ret
 
 ; ----------------------------------------------------------------------------
@@ -258,6 +540,7 @@ amd_m2_ring_append:
 amd_m2_ring_kick:
     push r12
     push r14
+    sub rsp,8
     mov r12,[gpu_bar0]
     mov r14,[amd_m2_wptr]
     mov [r12+M2_VRAM_WPTR_OFF],r14
@@ -285,14 +568,23 @@ amd_m2_ring_kick:
     mov [rax + M2_DOORBELL_IDX*4],r14
     sfence
 .done:
+    lea rsp,[rsp+8]
     pop r14
     pop r12
     ret
 
-; amd_m2_submit(rsi = pm4_dwords_ptr, ecx = num_dwords)
+; amd_m2_submit(rsi = pm4_dwords_ptr, ecx = num_dwords) -> eax (0 appended and kicked, -1 not appended:
+; the ring is full, or the batch lost a packet before)
 amd_m2_submit:
+    sub rsp,8
     call amd_m2_ring_append
-    jmp amd_m2_ring_kick
+    test eax,eax
+    jnz .full
+    call amd_m2_ring_kick
+    xor eax,eax
+.full:
+    lea rsp,[rsp+8]
+    ret
 
 ; ----------------------------------------------------------------------------
 ; amd_m2_wait_fence(rdi = expected_seq, esi = timeout_ms) -> eax (1=ok, 0=to)
@@ -306,7 +598,7 @@ amd_m2_wait_fence:
 .poll:
     mov rax,[r12]
     cmp rax,rdi
-    jae .ok
+    je .ok
     test ebx,ebx
     jz .to
     push rdi
@@ -350,6 +642,7 @@ amd_m2_emit_acquire:
 amd_m2_queue_dispatch:
     push rbx
     push rbp
+    sub rsp,8
     lea rbx,[amd_m2_pkt_buf]
     xor ebp,ebp
 
@@ -437,19 +730,24 @@ amd_m2_queue_dispatch:
     mov rsi,rbx
     mov ecx,ebp
     call amd_m2_ring_append
+    lea rsp,[rsp+8]
     pop rbp
     pop rbx
     ret
 
-; amd_m2_fence_kick_wait(edi = timeout_ms) -> eax (1=ok, 0=timeout)
-; Increments amd_m2_fence_seq, appends RELEASE_MEM, kicks ring, polls fence!
+; amd_m2_fence_kick_wait(edi = timeout_ms) -> eax (1=ok, 0=timeout, or the fence was not queued:
+; amd_m2_ring_append refused it. Then there is no fence to wait for, and the batch has failed)
+; Increments amd_m2_fence_seq, appends RELEASE_MEM, kicks ring, polls fence
 amd_m2_fence_kick_wait:
     push rbx
     push r12
+    sub rsp,8
     mov ebx,edi                 ; timeout_ms
-    mov r12,[amd_m2_fence_seq]
-    inc r12
-    mov [amd_m2_fence_seq],r12
+    mov ecx,8
+    call amd_m2_next_fence
+    test rax,rax
+    jz .not_queued
+    mov r12,rax
 
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4], 0xC0064900
@@ -469,13 +767,20 @@ amd_m2_fence_kick_wait:
     mov rsi,rdi
     mov ecx,8
     call amd_m2_submit
+    test eax,eax
+    jnz .not_queued
 
     mov rdi,r12
     mov esi,ebx
     call amd_m2_wait_fence
+.out:
+    lea rsp,[rsp+8]
     pop r12
     pop rbx
     ret
+.not_queued:
+    xor eax,eax
+    jmp .out
 
 ; ----------------------------------------------------------------------------
 ; amd_m2_enable_mec() - Mirrors ring_init.py::init_gfx_for_compute()
@@ -651,7 +956,7 @@ amd_m2_enable_mec:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_m2_activate_hqd() - Direct MMIO MEC pipe 0 queue 0 HQD (64 KiB ring)
+; amd_m2_activate_hqd() - Direct MMIO MEC pipe 0 queue 0 HQD (256 KiB ring)
 ; ----------------------------------------------------------------------------
 amd_m2_activate_hqd:
     push rbx
@@ -661,13 +966,20 @@ amd_m2_activate_hqd:
     mov r12,[gpu_bar0]
     mov r13,[amd_fb_start]
 
-    ; Zero 64 KiB RING + 6 x 4 KiB control pages (88 KiB total)
+    ; Zero 256 KiB ring and six 4 KiB control pages
     lea rdi,[r12+M2_VRAM_RING_OFF]
     xor eax,eax
     mov ecx,(M2_RING_SIZE + 6 * 4096) / 8
     rep stosq
     mov qword [amd_m2_wptr],0
     mov qword [amd_m2_fence_seq],0
+    mov qword [amd_m2_rfloor],0
+    mov qword [amd_m2_mark_seq],0
+    mov qword [amd_m2_mark_wptr],0
+    mov qword [amd_m2_force_seq],0
+    mov qword [amd_m2_force_wptr],0
+    mov dword [amd_m2_ring_dead],0
+    mov dword [amd_m2_batch_err],0
 
     ; Populate v12_compute_mqd in VRAM
     lea rbx,[r12+M2_VRAM_MQD_OFF]
@@ -847,10 +1159,115 @@ amd_m2_activate_hqd:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_m2_setup_compute_gpuvm() - 4-Level GFXHUB GPUVM with 2 GiB VRAM Huge Pages
+; The Qwen4 code shares the first 2 MiB with host exchange and
+; arguments. Split that leaf. Keep the other 2 MiB leaves RW, NX.
+%ifdef HAVE_QWEN4
+%define M2_Q4_PTB (M2_VRAM_PTB_POOL_OFF + 26*4096)
+%define M2_Q4_START 0x02000000
+%ifdef QWEN4_EXL3_INT8_B16
+%define M2_Q4_END 0x70000
+%elifdef QWEN4_EXL3_INT8
+%define M2_Q4_END 0x7A000
+%elifdef QWEN4_DFLASH2
+%define M2_Q4_END 0x8F000
+%elifdef QWEN4_ENGINE
+%define M2_Q4_END 0x2C000
+%define M2_Q4_EXTRA 0x140000
+%define M2_Q4_LIMIT 0x14F000
+%else
+%error "Missing Qwen4 arena layout"
+%endif
+
+; Check the slot used by each kernel upload. The blob size includes
+; the 256-byte descriptor. NASM resolves the forward size in the final
+; pass, so a failed size assertion makes the division undefined.
+%assign M2_Q4_ASSIGNED 0
+%macro M2_Q4_SLOT 3
+%if Q4_VRAM_ARENA_OFF != M2_Q4_START || M2_Q4_END > Q4_SLOT_HOST_EMB
+%error "Qwen4 code and host exchange overlap"
+%endif
+%if ((%1) | (%2)) & 4095 || (%1) < 0 || (%2) <= 0
+%error "Invalid Qwen4 kernel slot"
+%endif
+%ifdef M2_Q4_EXTRA
+%if M2_Q4_EXTRA < (Q4_SLOT_KERNARG + 8192*128) || M2_Q4_LIMIT > 0x200000
+%error "Qwen4 upper code range overlaps data"
+%endif
+%if (%1)+(%2) > M2_Q4_END && ((%1) < M2_Q4_EXTRA || (%1)+(%2) > M2_Q4_LIMIT)
+%error "Qwen4 code outside RX pages"
+%endif
+%elif (%1)+(%2) > M2_Q4_END
+%error "Qwen4 code outside RX pages"
+%endif
+%assign %%page (%1) >> 12
+%rep (%2) >> 12
+%ifdef M2_Q4_USED_%[%%page]
+%error "Overlapping Qwen4 kernel slots"
+%endif
+%define M2_Q4_USED_%[%%page] 1
+%assign M2_Q4_ASSIGNED M2_Q4_ASSIGNED + 4096
+%assign %%page %%page + 1
+%endrep
+%%fits equ 1 / (((%3) > 256) && ((%3) - 256 <= (%2)))
+%endmacro
+
+; Use the same offset and length for the layout check and the copy.
+%macro M2_Q4_UPLOAD 4
+    M2_Q4_SLOT %2,%3,%4_SZ
+    mov edi,%1
+    mov esi,%2
+    lea rdx,[%4]
+    mov ecx,%4_SZ
+    call q4_load_one_kernel
+%endmacro
+
+; Disjoint slots in the RX ranges must fill those ranges exactly.
+%macro M2_Q4_COVERED 0
+%ifdef M2_Q4_EXTRA
+%if M2_Q4_ASSIGNED != M2_Q4_END + M2_Q4_LIMIT - M2_Q4_EXTRA
+%error "Unassigned Qwen4 code pages"
+%endif
+%elif M2_Q4_ASSIGNED != M2_Q4_END
+%error "Unassigned Qwen4 code pages"
+%endif
+%endmacro
+%endif
+
+; Both initial setup and permission changes hold the semaphore until the
+; acknowledge arrives or the final delayed poll fails. Return zero on timeout.
+amd_m2_wait_tlb:
+    push rbx
+    mov ebx,M2_TLB_SPIN
+.spin:
+    mov edi,REG_GCVM_INV_ENG0_ACK
+    call amd_gc0_r
+    test eax,1
+    jnz .release
+    dec ebx
+    jnz .spin
+    mov ebx,M2_TLB_WAIT_MS
+.sleep:
+    mov edi,1
+    call amd_delay_ms
+    mov edi,REG_GCVM_INV_ENG0_ACK
+    call amd_gc0_r
+    test eax,1
+    jnz .release
+    dec ebx
+    jnz .sleep
+.release:
+    mov edi,REG_GCVM_INV_ENG0_SEM
+    xor esi,esi
+    call amd_gc0_w
+    call amd_hdp_flush
+    mov eax,ebx
+    pop rbx
+    ret
+
+; amd_m2_setup_compute_gpuvm() - 4-Level GFXHUB GPUVM with 2 GiB VRAM in 2 MiB Pages
 ;   - VA 0x2000_0000_0000..+0x2FFF: 4 KiB leaves for k_smoke (PTB[0..2])
-;   - VA 0x2000_0200_0000..0x2000_7FFF_FFFF: 1,008 x 2 MiB VRAM huge pages
-;     mapping 0-based VRAM offsets 0x0200_0000 .. 0x7FFF_FFFF directly!
+;   - VA 0x2000_0200_0000..0x2000_7FFF_FFFF: 1,008 x 2 MiB VRAM pages
+;     mapping 0-based VRAM offsets 0x0200_0000 .. 0x7FFF_FFFF directly
 ; ----------------------------------------------------------------------------
 amd_m2_setup_compute_gpuvm:
     push rbx
@@ -895,28 +1312,32 @@ amd_m2_setup_compute_gpuvm:
     mov rax,(M2_VRAM_PDB1_OFF | AMD_PTE_VALID)
     mov [r12 + M2_VRAM_PDB2_OFF + 64*8],rax
 
-    ; Leaf flags for 4 KiB PTB entries: VALID | EXEC | READ | WRITE | IS_PTE
+    ; Base mask for the engine. Narrow the three smoke leaves before the first flush.
     mov rbx,(AMD_PTE_VALID | AMD_PTE_EXECUTABLE | AMD_PTE_READABLE | AMD_PTE_WRITEABLE)
     mov rax,AMD_PDE_PTE_GFX12
     or rbx,rax
 
     mov rax,M2_VRAM_CODE_OFF
     or rax,rbx
+    and rax,~(AMD_PTE_WRITEABLE)
     mov [r12 + M2_VRAM_PTB_OFF + 0*8],rax
     mov rax,M2_VRAM_KERNARG_OFF
     or rax,rbx
+    and rax,~(AMD_PTE_WRITEABLE | AMD_PTE_EXECUTABLE)
     mov [r12 + M2_VRAM_PTB_OFF + 1*8],rax
     mov rax,M2_VRAM_OUT_OFF
     or rax,rbx
+    and rax,~(AMD_PTE_EXECUTABLE)
     mov [r12 + M2_VRAM_PTB_OFF + 2*8],rax
 
 %ifdef HAVE_QWEN4
     ; Map 26 GiB of contiguous flat VRAM (0x0200_0000 .. 0x6_7FFF_FFFF) via
-    ; 26 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB huge-page leaves
-    ; (AMDGPU_PDE_PTE_GFX12 | FRAG(9) | MTYPE_NC(0) | VALID|EXEC|READ|WRITE).
+    ; 26 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB leaves
+    ; except for the first mixed code and data region.
     ;   - PDB0[0][0]       -> M2_VRAM_PTB_OFF (4 KiB leaves for k_smoke)
-    ;   - PDB0[0][16..511] -> 496 x 2 MiB huge pages (0x0200_0000 .. 0x3FFF_FFFF)
-    ;   - PDB0[1..25][0..511] -> 25 * 512 x 2 MiB huge pages (0x4000_0000 .. 0x6_7FFF_FFFF)
+    ;   - PDB0[0][16]      -> 4 KiB PTB for the kernel and exchange arena
+    ;   - PDB0[0][17..511] -> 495 x 2 MiB pages (0x0220_0000 .. 0x3FFF_FFFF)
+    ;   - PDB0[1..25][0..511] -> 25 * 512 x 2 MiB pages (0x4000_0000 .. 0x6_7FFF_FFFF)
     push rdx
     push rsi
     push rdi
@@ -927,7 +1348,8 @@ amd_m2_setup_compute_gpuvm:
     mov ecx,(26 * 4096) / 8
     rep stosq
 
-    ; r8 = 2 MiB huge-page leaf flags (rbx | FRAG(9))
+    ; rbx = RW data, r8 = RW 2 MiB leaf with FRAG(9)
+    and rbx,~AMD_PTE_EXECUTABLE
     mov r8,rbx
     or r8,(9 << AMD_PTE_FRAG_SHIFT)
 
@@ -949,7 +1371,33 @@ amd_m2_setup_compute_gpuvm:
     ; PDB0[0][0] -> 4 KiB PTB for k_smoke
     mov rax,(M2_VRAM_PTB_OFF | AMD_PTE_VALID)
     mov [rdi],rax
-    mov ecx,16                          ; start huge pages at 32 MiB (0x0200_0000)
+    mov qword [rdi+16*8],M2_Q4_PTB | AMD_PTE_VALID
+    xor ecx,ecx
+.q4_page:
+    mov eax,ecx
+    shl eax,12
+    cmp eax,M2_Q4_END
+    jb .q4_code
+%ifdef M2_Q4_EXTRA
+    cmp eax,M2_Q4_EXTRA
+    jb .q4_data
+    cmp eax,M2_Q4_LIMIT
+    jb .q4_code
+%endif
+.q4_data:
+    or rax,rbx
+    jmp .q4_store
+.q4_code:
+    or rax,rbx
+    and rax,~AMD_PTE_WRITEABLE
+    or rax,AMD_PTE_EXECUTABLE
+.q4_store:
+    or rax,M2_Q4_START
+    mov [r12 + M2_Q4_PTB + rcx*8],rax
+    inc ecx
+    cmp ecx,512
+    jb .q4_page
+    mov ecx,17
 .q4_ent_lp:
     cmp ecx,512
     jae .q4_gib_next
@@ -957,7 +1405,7 @@ amd_m2_setup_compute_gpuvm:
     shl rax,9
     add rax,rcx
     shl rax,21                          ; 0-based VRAM PA (2 MiB aligned)
-    or rax,r8                           ; | VALID|EXEC|READ|WRITE|FRAG(9)|IS_PTE
+    or rax,r8                           ; | VALID|READ|WRITE|FRAG(9)|IS_PTE
     mov [rdi + rcx*8],rax
     inc ecx
     jmp .q4_ent_lp
@@ -981,7 +1429,7 @@ amd_m2_setup_compute_gpuvm:
     mov [r12 + M2_VRAM_PDB0_0_OFF + 0*8],rax
 
     ; Map 1.5 GiB of flat VRAM (0x0200_0000 .. 0x61FF_FFFF = 768 x 2 MiB) via
-    ; 768 x 4 KiB PTB pages at M2_VRAM_PTB_POOL_OFF (100%-proven 4 KiB GFX12 PTEs!)
+    ; 768 x 4 KiB PTB pages at M2_VRAM_PTB_POOL_OFF (100%-proven 4 KiB GFX12 PTEs)
     ;   - 496 PTBs under PDB0_0[16..511] (992 MiB: 0x0200_0000 .. 0x3FFF_FFFF)
     ;   - 272 PTBs under PDB0_1[0..271]  (544 MiB: 0x4000_0000 .. 0x61FF_FFFF)
     push rdx
@@ -1011,6 +1459,12 @@ amd_m2_setup_compute_gpuvm:
 .fill_ptb:
     ; Fill 512 x 4 KiB leaf PTEs for VRAM range [(16 + ptb_idx)*2M .. +2M]
     lea rdi,[r12 + rsi]                 ; CPU ptr to this PTB
+%ifdef HOTSWAP_TEST
+    ; Deny unused pool pages, including gaps between the arenas.
+    xor eax,eax
+    mov ecx,512
+    rep stosq
+%else
     lea rax,[rdx + 16]
     shl rax,21                          ; base 0-based VRAM offset (2 MiB aligned)
     or rax,rbx                          ; | VALID | EXEC | READ | WRITE | IS_PTE
@@ -1021,10 +1475,27 @@ amd_m2_setup_compute_gpuvm:
     add rax,4096
     dec ecx
     jnz .pte_lp
+%endif
 
     inc edx
     jmp .ptb_lp
 .ptb_done:
+%ifdef HOTSWAP_TEST
+    ; CPU writes through BAR0. The GPU sees RX code and RW data only.
+%macro M2_HS_MAP 3
+    lea rdi,[r12 + M2_VRAM_PTB_POOL_OFF + ((%1 - HSBM_WINDOW_LO) >> 12)*8]
+    mov rax,(%1 | AMD_PDE_PTE_GFX12 | AMD_PTE_VALID | AMD_PTE_READABLE | %3)
+    mov ecx,(%2 >> 12)
+%%page:
+    stosq
+    add rax,4096
+    dec ecx
+    jnz %%page
+%endmacro
+    M2_HS_MAP HSBM_GOLD_OFF,  HSBM_GOLD_BYTES,  AMD_PTE_EXECUTABLE
+    M2_HS_MAP HSBM_STAGE_OFF, HSBM_STAGE_BYTES, AMD_PTE_EXECUTABLE
+    M2_HS_MAP HSBM_DATA_OFF,  HSBM_DATA_BYTES,  AMD_PTE_WRITEABLE
+%endif
     pop rdi
     pop rsi
     pop rdx
@@ -1068,19 +1539,7 @@ amd_m2_setup_compute_gpuvm:
     mov edi,REG_GCVM_INV_ENG0_REQ
     mov esi,1
     call amd_gc0_w
-    mov ebx,100
-.tlb_ack:
-    mov edi,REG_GCVM_INV_ENG0_ACK
-    call amd_gc0_r
-    test eax,1
-    jnz .tlb_done
-    dec ebx
-    jnz .tlb_ack
-.tlb_done:
-    mov edi,REG_GCVM_INV_ENG0_SEM
-    xor esi,esi
-    call amd_gc0_w
-    call amd_hdp_flush
+    call amd_m2_wait_tlb
 
     pop r12
     pop rcx
@@ -1159,6 +1618,8 @@ amd_m2_init:
 
     ; --- Test 3: Enable 2 GiB 4-level GFXHUB GPUVM & dispatch Wave32 k_smoke ---
     call amd_m2_setup_compute_gpuvm
+    test eax,eax
+    jz .tlb_fail
 
     lea rdi,[r12+M2_VRAM_CODE_OFF]
     lea rsi,[amd_m2_k_smoke]
@@ -1210,11 +1671,14 @@ amd_m2_init:
     call amd_field_reg
     call nl
 
-%ifdef HAVE_QWEN4
-    ; Proceed directly into Bare-Metal Qwen4-35B-A3B Inference if GGUF shards loaded!
+%ifdef HOTSWAP_TEST
+    ; Queue and GPUVM are up: run the live kernel hot-swap test (amd_hotswap.inc)
+    call amd_hotswap_run
+%elifdef HAVE_QWEN4
+    ; Proceed directly into Bare-Metal Qwen4-35B-A3B Inference if GGUF shards loaded
     call amd_qwen4_run
 %else
-    ; Proceed directly into M3-AMD Bare-Metal Qwen3-0.6B Inference if MODEL.DAT loaded!
+    ; Proceed directly into M3-AMD Bare-Metal Qwen3-0.6B Inference if MODEL.DAT loaded
     call amd_m3_run
 %endif
     jmp .done
@@ -1225,10 +1689,11 @@ amd_m2_init:
     movzx rsi,ecx
     lea rdi,[k_m2a_mis]
     call amd_field_reg
-    pop rsi
+    mov rsi,[rsp]
     lea rdi,[k_m2a_exp]
     call amd_field_reg
-    pop rsi
+    mov rsi,[rsp+8]
+    add rsp,16
     lea rdi,[k_m2a_got]
     call amd_field_reg
     call nl
@@ -1239,6 +1704,9 @@ amd_m2_init:
     jmp .done
 .wd_fail:
     say k_m2a_wd_fail
+    jmp .done
+.tlb_fail:
+    say k_m2a_tlb_fail
     jmp .done
 .disp_fail:
     say k_m2a_disp_fail
@@ -1271,6 +1739,7 @@ k_m2a_nop_ok:    db '  PASS: PM4 NOP + RELEASE_MEM fence signaled',13,10,0
 k_m2a_nop_fail:  db '  FAIL: PM4 NOP + RELEASE_MEM fence timeout',13,10,0
 k_m2a_wd_ok:     db '  PASS: PM4 WRITE_DATA 16/16 dwords verified',13,10,0
 k_m2a_wd_fail:   db '  FAIL: PM4 WRITE_DATA timeout or mismatch',13,10,0
+k_m2a_tlb_fail:  db '  FAIL: initial GPUVM invalidation timeout',13,10,0
 k_m2a_disp_fail: db '  FAIL: Wave32 k_smoke DISPATCH_DIRECT fence timeout',13,10,0
 k_m2a_mis:       db '  FAIL: k_smoke mismatch tid=',0
 k_m2a_exp:       db ' exp=',0

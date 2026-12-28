@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_rs_bf16_8gpu.asm
 ; Row-Strided 8-GPU XGMI P2P BF16 Reduce-Scatter (64 threads/WG = 512 BF16s)
@@ -5,7 +8,7 @@
 ; Each GPU `rank` sums columns [rank*col_slice .. (rank+1)*col_slice - 1]
 ; of every row m = 0..M-1 across all 8 peers' p2p_in[0..7] (bf16[M, 8*col_slice])
 ; in deterministic order 0..7 in F32, RNE-packs to BF16, and writes contiguous
-; p2p_out[m, 0..col_slice-1] (bf16[M, col_slice]) via B128 store!
+; p2p_out[m, 0..col_slice-1] (bf16[M, col_slice]) via B128 store
 ;
 ; Kernarg (96B):
 ; +0x00..+0x3F: u64 p2p_in[0..7] (bf16[M, 8*col_slice])

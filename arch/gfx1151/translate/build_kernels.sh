@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Build Plasm kernels for gfx1151 from the unchanged gfx1201 sources.
 #
 # usage: build_kernels.sh [-k] [-o OUT] LIST...
@@ -44,6 +47,7 @@ for t in "$NASM" "$MC" "$OBJDUMP"; do
   command -v "$t" >/dev/null || { echo "FAIL tool: $t not found" >&2; exit 1; }
 done
 mkdir -p "$OUT/bin" "$OUT/work"
+OUT="$(cd "$OUT" && pwd)"    # build_one runs nasm from the engine dir, so OUT must be absolute
 KROOT="$PORT/arch/gfx1201/engines"
 MCFLAGS12=(-triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -mattr=+wavefrontsize32)
 MCFLAGS11=(-triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32)

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; k_cb_moe_gu_e1.asm
 ; Priority 1 (E1) Ablation Arms for Active v12 MoE GU Kernel
@@ -9,16 +12,16 @@
 ;                    1 (16 x packed global_load_b128, lanes 0..15=sub0 / 16..31=sub1,
 ;                       broadcast via v_perm_b32 + v_mov_b32 + v_permlane16_swap_b32; 96 VGPRs)
 ;   TDM3           : 0 (baseline max 4 queued TDMs)
-;                    1 (staggered Wg/Wu TDM schedule: STRICTLY <= 3 queued TDMs everywhere!)
+;                    1 (staggered Wg/Wu TDM schedule: STRICTLY <= 3 queued TDMs everywhere)
 ;   DSWAIT         : 0 (baseline 2 B-bufs, 128 x s_wait_dscnt across K=4096)
-;                    1 (4 B-bufs v[18:25,26:33,96:103,104:111], 64 x s_wait_dscnt [-50%], 112 VGPRs)
+;                    1 (4 B-bufs v[18:25,26:33,96:103,104:111], 64 x s_wait_dscnt, 112 VGPRs)
 ;   HOIST_PROLOGUE : 0 (baseline prologue & paired carry-adds)
 ;                    1 (hoist first 3 TDMs + SC[0] before tile_tok_ids wait + s_add_nc_u64;
 ;                       requires DEDUP_SC=1 and TDM3=1)
 ;
 ; Identity invariant:
 ;   DEDUP_SC=0, TDM3=0, DSWAIT=0, HOIST_PROLOGUE=0 assembles BYTE-FOR-BYTE
-;   identically to active v12 k_cb_moe_gu_v11_cut1_epi.bin!
+;   identically to active v12 k_cb_moe_gu_v11_cut1_epi.bin
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
@@ -70,7 +73,7 @@ bits 64
 %define W_STAGE_BYTES       (ROWS_PER_WAVE * W_LDS_ROW_STRIDE) ; 8704 B
 %define W_U_OFF             W_STAGE_BYTES               ; 8704 B
 %define STAGE_BYTES         (2 * W_STAGE_BYTES)         ; 17408 B
-%define WAVE_LDS_BYTES      (2 * STAGE_BYTES)           ; 34816 B (34 KiB -> 9 WGs/CU = 18 slots!)
+%define WAVE_LDS_BYTES      (2 * STAGE_BYTES)           ; 34816 B (34 KiB -> 9 WGs/CU = 18 slots)
 %define LDS_TOTAL_BYTES     (WAVES_PER_WG * WAVE_LDS_BYTES)
 %define OPS_PER_STAGE       2
 %define OPS_HALF_STAGE      1
@@ -199,8 +202,8 @@ bits 64
 ; Packed deduplicated B-scale load: v6 = (tid & 31) * 128
 ;   Lanes  0..15 load subtile 0 (n_base + 0..15,  kh=0..3 = 16 B)
 ;   Lanes 16..31 load subtile 1 (n_base + 16..31, kh=0..3 = 16 B)
-;   ONLY 2 x global_load_b128 per K=512 stage (= 16 loads total vs 64 dup b64!)
-;   Uses 8 VGPRs per bank -> double-buffered in v[80:87] and v[88:95] (0 extra VGPRs!)
+;   only 2 x global_load_b128 per K=512 stage (= 16 loads total vs 64 dup b64)
+;   Uses 8 VGPRs per bank -> double-buffered in v[80:87] and v[88:95] (0 extra VGPRs)
 %macro PREFETCH_SC_PACKED 1 ; base_vreg (80 or 88)
     R4_GLOBAL_LOAD_B128  ((%1) + 0), 6, 14, 0       ; Wgs[0..31, kh=0..3]
     R4_GLOBAL_LOAD_B128  ((%1) + 4), 6, 18, 0       ; Wus[0..31, kh=0..3]
@@ -233,7 +236,7 @@ bits 64
 ; ============================================================================
 
 %if DEDUP_SC == 0 && DSWAIT == 0
-; --- Case A: Baseline 2-buf DS + dup b64 scales (also supports TDM3=1!) ---
+; --- Case A: Baseline 2-buf DS + dup b64 scales (also supports TDM3=1) ---
 %macro CONSUME_TDM_STAGE 4 ; stage_idx, wu_wait_cnt, reissue_flag, prefetch_next_sc
     R4_V_ADD_NC_U32_E32  7, (68 + (%1)), 5
 
@@ -510,7 +513,7 @@ bits 64
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + 208)
 
 %if (%6) != 0
-    R4_S_WAIT_LOADCNT    2                          ; A_kh3(3) done; SC[nxt](2) stays in flight!
+    R4_S_WAIT_LOADCNT    2                          ; A_kh3(3) done; SC[nxt](2) stays in flight
 %else
     R4_S_WAIT_LOADCNT    0
 %endif
@@ -547,14 +550,14 @@ bits 64
 %endmacro
 
 %elif DEDUP_SC == 0 && DSWAIT != 0
-; --- Case C: 4-buffer batched DS (64 x s_wait_dscnt, -50%) + baseline dup b64 scales ---
+; --- Case C: 4-buffer batched DS (64 x s_wait_dscnt) + baseline dup b64 scales ---
 ;   B0=v[18:25] (Wg_sub0), B2=v[96:103] (Wg_sub1)
 ;   B1=v[26:33] (Wu_sub0), B3=v[104:111] (Wu_sub1)
 %macro CONSUME_TDM_STAGE_DS4 4 ; stage_idx, wu_wait_cnt, reissue_flag, prefetch_next_sc
     R4_V_ADD_NC_U32_E32  7, (68 + (%1)), 5
 
     ; --- kh = 0: A bank0 v[10..17]/v9, Scale bank0 (v80=Wg0,v82=Wu0,v84=Wg1,v86=Wu1) ---
-    ; Issue ALL 4 Wg ds_loads BEFORE waiting for Wu TDM!
+    ; Issue ALL 4 Wg ds_loads BEFORE waiting for Wu TDM
     R4_DS_LOAD_B128      18,  7, 0
     R4_DS_LOAD_B128      22,  7, 16
     R4_DS_LOAD_B128      96,  7, W_SUBTILE_BYTES
@@ -658,9 +661,9 @@ bits 64
 %else
     R4_S_WAIT_LOADCNT    0
 %endif
-    R4_S_WAIT_DSCNT      4                          ; ALL Wg LDS reads for stage DONE!
+    R4_S_WAIT_DSCNT      4                          ; ALL Wg LDS reads for stage DONE
 %if (%3) != 0
-    ISSUE_TDM_WG         %1                         ; Reissue Wg 2 WMMAs earlier!
+    ISSUE_TDM_WG         %1                         ; Reissue Wg 2 WMMAs earlier
 %endif
     R4_V_PERM_B32        44, R_VSRC(44), R_VSRC(44), 28
     R4_V_PERM_B32        89, R_VSRC(89), R_VSRC(89), 28
@@ -668,7 +671,7 @@ bits 64
     R4_V_PERM_B32        93, R_VSRC(93), R_VSRC(93), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 36, 96, 64, 44, 93
 
-    R4_S_WAIT_DSCNT      0                          ; ALL Wu LDS reads for stage DONE!
+    R4_S_WAIT_DSCNT      0                          ; ALL Wu LDS reads for stage DONE
 %if TDM3 == 0 && (%3) != 0
     ISSUE_TDM_WU         %1
 %endif
@@ -720,7 +723,7 @@ bits 64
     R4_V_PERM_B32        ((%4) + 1), R_VSRC((%4) + 1), R_VSRC((%4) + 1), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 10, 104, 72, 9, 35
 
-    ; --- kh = 1: A bank1 v[36..43]/v44, Scale v[sc_cur+1] (already permuted!) & v[sc_cur+5] ---
+    ; --- kh = 1: A bank1 v[36..43]/v44, Scale v[sc_cur+1] (already permuted) & v[sc_cur+5] ---
     R4_DS_LOAD_B128      26,  7, (W_U_OFF + 64)
     R4_DS_LOAD_B128      30,  7, (W_U_OFF + 80)
     R4_DS_LOAD_B128      104, 7, (W_U_OFF + W_SUBTILE_BYTES + 64)
@@ -749,7 +752,7 @@ bits 64
     R4_V_PERM_B32        ((%4) + 2), R_VSRC((%4) + 2), R_VSRC((%4) + 2), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 36, 104, 72, 44, 35
 
-    ; --- kh = 2: A bank0 v[10..17]/v9, Scale v[sc_cur+2] (already permuted!) & v[sc_cur+6] ---
+    ; --- kh = 2: A bank0 v[10..17]/v9, Scale v[sc_cur+2] (already permuted) & v[sc_cur+6] ---
     R4_DS_LOAD_B128      26,  7, (W_U_OFF + 128)
     R4_DS_LOAD_B128      30,  7, (W_U_OFF + 144)
     R4_DS_LOAD_B128      104, 7, (W_U_OFF + W_SUBTILE_BYTES + 128)
@@ -782,7 +785,7 @@ bits 64
     R4_V_PERM_B32        ((%4) + 3), R_VSRC((%4) + 3), R_VSRC((%4) + 3), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 10, 104, 72, 9, 35
 
-    ; --- kh = 3: A bank1 v[36..43]/v44, Scale v[sc_cur+3] (already permuted!) & v[sc_cur+7] ---
+    ; --- kh = 3: A bank1 v[36..43]/v44, Scale v[sc_cur+3] (already permuted) & v[sc_cur+7] ---
     R4_DS_LOAD_B128      26,  7, (W_U_OFF + 192)
     R4_DS_LOAD_B128      30,  7, (W_U_OFF + 208)
     R4_DS_LOAD_B128      104, 7, (W_U_OFF + W_SUBTILE_BYTES + 192)
@@ -1066,28 +1069,28 @@ times (256 - 64) db 0
     R4_S_MOV_B32         47, R_IMM(0)
 
 %if HOIST_PROLOGUE != 0
-    ; Hoist first 3 TDMs (Wg0, Wu0, Wg1 -> exact cap=3!) + SC[0] (2 b128) BEFORE tile_tok_ids wait!
+    ; Hoist first 3 TDMs (Wg0, Wu0, Wg1 -> exact cap=3) + SC[0] (2 b128) BEFORE tile_tok_ids wait
     R4_S_MOV_B32_LIT     64, W_U_OFF
     R4_S_MOV_B32_LIT     66, K_STAGE_W_BYTES
     R4_S_MOV_B32         67, R_IMM(0)               ; s[66:67] = 256 (u64)
     ISSUE_TDM_WG         0                          ; depth 1
     ISSUE_TDM_WU         0                          ; depth 2
-    ISSUE_TDM_WG         1                          ; depth 3 (MAX 3!)
+    ISSUE_TDM_WG         1                          ; depth 3 (MAX 3)
     R4_V_AND_B32_E32     6, R_IMM(31), 0            ; v6 = tid & 31 (0..31)
     R4_V_LSHLREV_B32_E32 6, R_IMM(7), 6             ; v6 = (tid & 31) * 128
     PREFETCH_SC_PACKED   80                         ; loadcnt += 2 (SC[0])
 
     R4_S_CMP_EQ_U32      S_HAS_TOK, R_IMM(0)
     R4_S_CBRANCH_SCC0    .load_tok_id
-    R4_S_SUB_CO_U32      65, 22, R_IMM(1)           ; preserve s66=256, s67=0!
+    R4_S_SUB_CO_U32      65, 22, R_IMM(1)           ; preserve s66=256, s67=0
     R4_V_MOV_B32_E32     9, 65
     R4_V_CMP_LT_U32_E32  65, 1
     R4_V_CNDMASK_B32_E32 9, R_VSRC(1), 9
     R4_S_BRANCH          .tok_id_ok
 .load_tok_id:
     R4_V_MOV_B32_E32     10, R_IMM(0)
-    R4_S_MOV_B32_LIT     65, 0x7FFFFFFF             ; preserve s66=256, s67=0!
-    R4_S_WAIT_LOADCNT    2                          ; wait ONLY for tile_tok_ids; SC[0](2) stays in flight!
+    R4_S_MOV_B32_LIT     65, 0x7FFFFFFF             ; preserve s66=256, s67=0
+    R4_S_WAIT_LOADCNT    2                          ; wait only for tile_tok_ids; SC[0](2) stays in flight
     R4_V_CMP_LT_U32_E32  65, 9
     R4_V_CNDMASK_B32_E32 9, R_VSRC(9), 10
 .tok_id_ok:
@@ -1097,7 +1100,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  3, R_VSRC(3), 10
     R4_V_MUL_LO_U32      4, R_VSRC(9), 29
 
-    R4_S_MOV_B32_LIT     65, W_LDS_ROW_STRIDE       ; preserve s66=256, s67=0!
+    R4_S_MOV_B32_LIT     65, W_LDS_ROW_STRIDE       ; preserve s66=256, s67=0
     R4_V_MUL_LO_U32      5, R_VSRC(1), 65
     R4_V_ADD_NC_U32_E32  5, R_VSRC(5), 10
 
@@ -1148,7 +1151,7 @@ times (256 - 64) db 0
 %if TDM3 != 0
     ISSUE_TDM_WG         0                          ; depth 1
     ISSUE_TDM_WU         0                          ; depth 2
-    ISSUE_TDM_WG         1                          ; depth 3 (MAX 3!)
+    ISSUE_TDM_WG         1                          ; depth 3 (MAX 3)
 %else
     ISSUE_TDM_STAGE      0                          ; depth 2
     ISSUE_TDM_STAGE      1                          ; depth 4 (baseline)
@@ -1177,7 +1180,7 @@ times (256 - 64) db 0
     PREFETCH_A_KH0
 %if TDM3 != 0
     G1250_S_WAIT_TENSORCNT 2                        ; Wg0 done -> Q=[Wu0, Wg1] (depth 2)
-    ISSUE_TDM_WU         1                          ; Wu1      -> Q=[Wu0, Wg1, Wu1] (depth 3!)
+    ISSUE_TDM_WU         1                          ; Wu1      -> Q=[Wu0, Wg1, Wu1] (depth 3)
     %assign _WU_WAIT     2
 %else
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
@@ -1197,7 +1200,7 @@ times (256 - 64) db 0
     PREFETCH_A_KH0
 %if TDM3 != 0
     G1250_S_WAIT_TENSORCNT 2                        ; Wg1 done -> Q=[Wu1, Wg0_nxt] (depth 2)
-    ISSUE_TDM_WU         0                          ; Wu0_nxt  -> Q=[Wu1, Wg0_nxt, Wu0_nxt] (depth 3!)
+    ISSUE_TDM_WU         0                          ; Wu0_nxt  -> Q=[Wu1, Wg0_nxt, Wu0_nxt] (depth 3)
     %assign _WU_WAIT     2
 %else
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
@@ -1222,7 +1225,7 @@ times (256 - 64) db 0
     PREFETCH_A_KH0
 %if TDM3 != 0
     G1250_S_WAIT_TENSORCNT 2                        ; Wg0_t6 done -> Q=[Wu0_t6, Wg1_t7] (depth 2)
-    ISSUE_TDM_WU         1                          ; Wu1_t7      -> Q=[Wu0_t6, Wg1_t7, Wu1_t7] (depth 3!)
+    ISSUE_TDM_WU         1                          ; Wu1_t7      -> Q=[Wu0_t6, Wg1_t7, Wu1_t7] (depth 3)
     %assign _WU_WAIT     2
 %else
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)

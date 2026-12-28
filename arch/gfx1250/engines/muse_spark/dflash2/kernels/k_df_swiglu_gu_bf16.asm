@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/dflash2/kernels/k_df_swiglu_gu_bf16.asm
 ; GFX1250 Small-Grid (B WGs) Fused Split-K Reduce (Interleaved Gate+Up) + SwiGLU + RNE BF16 Pack
@@ -9,7 +12,7 @@
 ; up [sk, tok, 0..inter_pg-1] = gu_partials[sk, tok, inter_pg..2*inter_pg-1]
 ;
 ; Launch: block_x = 512 (16 Wave32s/WG), grid_x = B * 512 (1 WG/token = 8 WGs at B=8), lds_bytes = 0
-; ZERO division, ZERO LDS, 100% BIT-EXACT with k_df_swiglu_bf16!
+; zero division, zero LDS, 100% BIT-EXACT with k_df_swiglu_bf16
 ;
 ; Kernarg (56B):
 ; +0x00: u64 out_bf16 (bf16[B, inter_pg])
@@ -37,6 +40,7 @@ bits 64
 
 %macro G1250_GLOBAL_LOAD_B64_DEV 4
     G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE054000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
@@ -152,7 +156,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         19, R_IMM(0)
     R4_V_MOV_B32_E32     3, R_VSRC(0)
 
-    ; Fast unrolled 4-iter per-row dynamic FP8 quantization when s32 != 0 (inter_pg <= 4096, e.g. 3584 in TP8!)
+    ; Fast unrolled 4-iter per-row dynamic FP8 quantization when s32 != 0 (inter_pg <= 4096, e.g. 3584 in TP8)
     R4_S_CMP_EQ_U32      32, R_IMM(0)
     R4_S_CBRANCH_SCC1    .pair_lp
 
@@ -259,9 +263,12 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 12, R_VSRC(12), 14
     R4_V_MAX_NUM_F32_E32 24, R_VSRC(24), 12
 
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B32       9,  8, 32
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B32       10, 8, 36
     R4_DS_LOAD_B32       11, 8, 40
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       12, 8, 44
     R4_DS_LOAD_B32       13, 8, 48
     R4_DS_LOAD_B32       14, 8, 52
@@ -307,7 +314,7 @@ times (256 - 64) db 0
 .sw_skip_sc:
     R4_S_MOV_B32         S_EXEC_LO, 24
 
-    ; Scale & pack 4 pairs -> FP8!
+    ; Scale & pack 4 pairs -> FP8
     R4_V_MOV_B32_E32     3, R_VSRC(0)               ; pair = tid
     %assign _it 0
     %rep 4

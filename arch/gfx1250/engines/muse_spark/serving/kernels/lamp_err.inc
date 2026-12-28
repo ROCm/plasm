@@ -1,12 +1,15 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/lamp_err.inc - sticky Lamport collective timeout word (gfx1250)
 ;
-; A Lamport poll that hits its 0x04000000-iteration limit used to s_endpgm without
-; writing its output, its AG publication or any report: the peers then timed out in
+; Without it, a Lamport poll that hits its 0x04000000-iteration limit does s_endpgm without
+; writing its output, its AG publication or any report: the peers then time out in
 ; turn on the next collective (cascading across every layer), and a drained queue
-; looked successful with stale output.
+; looks successful with stale output.
 ;
-; The polling kernels take one more kernarg, `u64 lamp_err` (NULL = old behaviour):
+; The polling kernels take one more kernarg, `u64 lamp_err` (NULL = no report):
 ; the VA of one u32 in coherent GTT, mapped to the host and every GPU, zeroed at init
 ; and never cleared by the GPU. On a poll timeout every lane of the wave stores
 ;     code = 0x80000000 | kernel_id << 24 | (rank & 0xFF) << 16 | (tgid & 0xFFFF)
@@ -19,7 +22,11 @@
 ; failure (no slot reuse).
 ;
 ; kernel_id: 1 k_cb_lamp_rs_push_ag_bf16, 2 k_cb_lamp_ag_8k_f32,
-;            3 k_cb_lamp_ar1hop_8k_f32,   4 k_cb_lamp_ar1hop_8k_f32_fused_tp4
+;            3 k_cb_lamp_ar1hop_8k_f32,   4 k_cb_lamp_ar1hop_8k_f32_fused_tp4,
+;            5 k_cb_lamp_ar2_fused_tp4_ergo (ergo/serve/kernels)
+;            6 / 7 k_cb_ar_tail_tp4_ergo with one / two hops, 8 / 9 its norm-only build (AR_NORM)
+;            10 / 11 k_cb_ar1w_tail_tp4_ergo / its AR_NORM build, 12 / 13 / 14 k_cb_ar1p_tail_tp4_ergo / its SCAT / AR_NORM build,
+;            15 k_cb_ar2p_tail_tp4_ergo
 ; SGPRs used: s[64:65] = lamp_err (loaded with the other kernargs), s68/s69 scratch
 ; (slow path only). The fast (arrived) path costs one extra kernarg load.
 ; ============================================================================

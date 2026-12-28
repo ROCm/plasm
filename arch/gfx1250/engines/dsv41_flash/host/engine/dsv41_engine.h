@@ -92,7 +92,7 @@ typedef struct {
     void      *rb_args[EN_RANKS];            /* per rank Dsv41SegCopyArgs (kernarg, PUBLIC VRAM) */
     uint32_t   rb_nseg;
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
-    int        par_enqueue;                  /* with pool and 4 GPUs: each worker fills its GPU's queue (profiler off) */
+    int        par_enqueue;                  /* fake KFD only, real step rejects nonzero before preparation */
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier, 3 Lamport */
     unsigned   lamport_mask;                 /* DSV41_LAMPORT_OVERLAP, zero disables pair matching */
     uint64_t   kdiff_lines[64];              /* changed kernarg lines per kernel id, steps with the same template (stats) */

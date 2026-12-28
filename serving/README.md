@@ -2,6 +2,73 @@
 
 Zero-libc x86-64 NASM serving primitives and an optional C11 OpenAI HTTP/1.1 + SSE server library shared across all Plasm targets (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and future backends).
 
+These APIs manage page and request lifetimes. A restored KV page
+does not establish a recoverable inference checkpoint. Work
+[deferred to follow-up PRs](../docs/VERIFICATION.md#scope-and-follow-up-prs)
+includes production live promotion and recovery beyond the golden-only
+supervisor (D1), end-to-end managed Qwen4 inference (D2), Gates 2–4 and
+protected evaluation and signing (D3), and checkpoint capture, restoration,
+service resumption and physical gfx1201 and gfx1250 bare-metal GPU
+qualification (D4).
+
+## Migration for retain and pin callers
+
+Update declarations and rebuild the entire serving library and its clients together.
+The three acquisition routines now return an unsigned 32-bit result. The previous
+linker names have been removed so an object compiled for the old void ABI cannot
+silently continue after refusal.
+
+| Old entry point | Checked entry point |
+| --- | --- |
+| `kv_pool_retain` | [kv_pool_try_retain](paged_kv.asm) |
+| `host_tier_pin` | [host_tier_try_pin](kv_host_tier.asm) |
+| `radix_pin_path` | [radix_try_pin_path](radix_tree.asm) |
+
+* Check EAX after every call. A result of 1 grants a reference on the pool
+  page, a pin on the host page or one pin per node on the path. Release or
+  unpin exactly once after all users have finished.
+* A result of 0 grants nothing. Unwind only the acquisitions that succeeded.
+  Using or releasing a rejected reference can affect another reader.
+* Serialize acquisition and release with cache mutation. For a host
+  lookup that returns a shorter run, only the returned prefix is pinned.
+
+An older library, a caller-defined alias or a client that ignores the new
+return value can bypass the link boundary. Remove stale objects and libraries
+from the link. The [verification guide](../docs/VERIFICATION.md) describes the lifetime
+assumptions and refusal tests.
+
+## Migration for restore handles
+
+Rebuild all restore callers. The public handle includes a renewal epoch
+in its high word. Storing only the low 32 bits loses the epoch.
+
+| Former entry point | Replacement |
+| --- | --- |
+| `kv_offload_restore_begin` | `kv_offload_restore_begin64` returns a signed 64-bit handle or a negative error |
+| `kv_offload_restore_state` | `kv_offload_restore_state64` takes an unsigned 64-bit handle |
+| `kv_offload_restore_finish` | `kv_offload_restore_finish64` takes an unsigned 64-bit handle |
+| `kv_offload_restore_cancel` | `kv_offload_restore_cancel64` takes an unsigned 64-bit handle |
+
+Treat the handle as opaque. Check for errors before saving or passing
+it. Retain the plan, argument storage and data through completion.
+Serialize the owner and discard all handles before requesting
+`kv_offload_renew_ids`. A successful renewal invalidates the old epoch.
+Exhaustion leaves slots retired, so use the existing fallback. Never
+carry handles to a different engine or across a new `kv_offload_init`.
+Every successful initialization with a restore table and every renewal
+reserves a fresh epoch from one counter in the loaded offload object.
+The first value is zero. Each engine stores its current value at offset
+0x8C. Interleaved engines can skip values. After 2^31 allocations, renewal
+returns 0 and initializing a restore table fails. A demotion-only engine
+does not consume a value. The allocator does not span distinct loads,
+forks or processes. Never persist a handle or send one to another owner.
+Initialization cannot drain work or retire live resources. Before
+reinitializing, stop admission, finish or cancel every restore, wait for
+the last real copy and reader, release pins and discard all saved handles.
+Retire old clients before linking new code. A checked entry point cannot
+enforce correct release timing in an already running client.
+The internal copy queue stores a slot index and must drain before renewal.
+
 ## Components
 
 | File | Role | Dependencies |
@@ -14,6 +81,10 @@ Zero-libc x86-64 NASM serving primitives and an optional C11 OpenAI HTTP/1.1 + S
 | `scheduler_consts.inc` | Shared NASM scheduler ABI structs (`AttnTileDesc`, `SchedConfig`, `SchedReq`, `SchedBatch`, `Scheduler`) | `serving_consts.inc` |
 | `plasm_serve.h` / `plasm_serve.c` | OpenAI-compatible HTTP/1.1 + SSE server library (`/health`, `/v1/completions`, `/v1/chat/completions`, JSON FSM constrained decoding) wired to `http_epoll.o`, `paged_kv.o`, `radix_tree.o`, `scheduler.o` | C11 libc + pluggable `PlasmServeBackend` |
 | `test_serving_phase1.c` | CPU-only unit & 100k-op soak test suite for `paged_kv.o` and `radix_tree.o` | C11 libc |
+| `tool_call.h` / `tool_call.c` | Qwen4 chat-template renderer (reasoning effort, tools block, tool-response reordering, control tokens emitted as IDs), request validation (400 for `tool_choice` `"required"`/named and `strict` schemas, which need constrained decoding), JSON DOM, and incremental reasoning/content/`<tool_call>` parser with OpenAI-style `tool_calls` output. Also built as `libplasm_tool_call.so` for `openai_proxy.py` (ctypes; pure-Python fallback, `PLASM_TOOL_CALL_PURE=1` forces it) | C11 libc subset (`verify-zero-libc` allowlist) |
+| `qwen4_tokenizer.h` / `qwen4_tokenizer.c` | GGUF vocab loader + byte-level BPE matching llama.cpp's `qwen35` pre-tokenizer and special-token partitioning; `qwen4_ucls.h` is generated from the engine's `tokenizer_qwen4.asm` by `gen_qwen4_ucls.py` (`--check` verifies it is in sync) | C11 libc subset |
+| `plasm_openai_serve.c` | Native single-threaded `epoll` OpenAI-compatible server (`/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, SSE) that drives a `SERVE_STDIN` or `SERVE_CB` engine process; sockets and epoll go through `http_epoll.o` only | `tool_call.o`, `qwen4_tokenizer.o`, `http_epoll.o` |
+| `test_tool_call.c` / `test_tool_call_cpu.py` | CPU-only tests: renderer/parser/validation unit checks, tokenizer vs. a Python reference, native server against a mock engine in both protocols, proxy integration (C library and pure Python) | — |
 
 ## Backend Hook Interface
 
@@ -39,4 +110,34 @@ Model and GPU-architecture backends plug into `serving/` at either layer:
 make -C serving -j8 all
 make -C serving verify-zero-libc
 ./serving/test_serving_phase1
+make -C serving test        # also runs test_tool_call and test_tool_call_cpu.py, then test-sanitize
+make -C serving test-sanitize  # the C front under ASan + UBSan (unit tests + server end-to-end tests)
 ```
+
+## Native OpenAI-Compatible Server With Tool Calling
+
+```bash
+make -C serving all
+./serving/plasm_openai_serve --engine <path-to-engine-elf> --gguf <model.gguf or dir> \
+    [--model-dir <dir>] [--host 127.0.0.1] [--port 18563] [--model qwen4-35b-a3b-plasm]
+```
+
+The engine must speak the `SERVE_STDIN` or `SERVE_CB` protocol on stdin/stdout; the
+server detects which one from the engine's startup lines. Chat requests accept
+`tools`, `tool_choice` (`"auto"`/`"none"`), `parallel_tool_calls`, `reasoning_effort`
+(`off`/`low`/`high`/`xhigh`, default `high`; `none` means `off`; anything else is a 400),
+`enable_thinking`, `preserve_thinking` and `chat_template_kwargs` (keys
+`enable_thinking`, `reasoning_effort` and `preserve_thinking` only). `openai_proxy.py` applies the same rules. Responses carry `reasoning_content`, `content` and
+`tool_calls`; a tool call cut off by `max_tokens` finishes with `"length"` and
+`"truncated_tool_call": true`. Streams carry the usage on the finish chunk, or, with
+`stream_options.include_usage: true`, in a separate chunk with `choices: []` after it
+(`false`: no usage). `stop` takes at most 16 strings of at most 256 bytes. `--tokenize
+[--special]` and `--render` read stdin and print token IDs for offline checks.
+
+`openai_proxy.py` compiles the chat template with provenance tracking: only control
+tokens written by the template itself (its text and string constants, through `+`, `~`,
+macros and `trim`) become control IDs; request text, and any filter or method result,
+is always plain text. Request objects reach the template unmodified. With
+`--hf-tokenizer` the proxy renders the checkpoint's template itself, with the
+environment settings `apply_chat_template` uses, then encodes with the checkpoint's
+tokenizer.

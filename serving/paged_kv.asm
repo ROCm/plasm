@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/paged_kv.asm
 ; Zero-Libc Hybrid Paged KV Allocator (FullKvPool + SwaKvPool, page_size = 16)
@@ -6,7 +9,7 @@
 ; Exports:
 ; - kv_pool_init(KvPool *pool, u32 num_pages, void *mem_arena)
 ; - kv_pool_alloc(KvPool *pool) -> i32 page_id (-1 if empty, ref_cnt = 1)
-; - kv_pool_retain(KvPool *pool, u32 page_id)
+; - kv_pool_try_retain(KvPool *pool, u32 page_id) -> u32 acquired (1 on success)
 ; - kv_pool_release(KvPool *pool, u32 page_id) -> i32 freed (1 if freed, 0 else)
 ; - kv_pool_free_count(const KvPool *pool) -> u32
 ; - kv_hybrid_evict_swa_window(KvPool *swa_pool, u32 *swa_block_table, u32 seq_len) -> u32 evicted
@@ -22,7 +25,7 @@ section .text
 
 global kv_pool_init
 global kv_pool_alloc
-global kv_pool_retain
+global kv_pool_try_retain
 global kv_pool_release
 global kv_pool_free_count
 global kv_hybrid_evict_swa_window
@@ -88,19 +91,24 @@ kv_pool_alloc:
     ret
 
 ; ----------------------------------------------------------------------------
-; void kv_pool_retain(KvPool *pool, u32 page_id)
+; u32 kv_pool_try_retain(KvPool *pool, u32 page_id)
 ; rdi = pool
 ; esi = page_id
 ; ----------------------------------------------------------------------------
-kv_pool_retain:
+kv_pool_try_retain:
+    xor     eax, eax
     cmp     esi, [rdi + KvPool.num_pages]
     jae     .ret                            ; unsigned bounds check (rejects RADIX_NULL / OOB)
-    mov     rax, [rdi + KvPool.ref_cnt]
-    movzx   ecx, word [rax + rsi*2]
+    mov     esi, esi
+    mov     r8, [rdi + KvPool.ref_cnt]
+    movzx   ecx, word [r8 + rsi*2]
     test    ecx, ecx
-    jz      .ret                            ; do not retain unallocated page
+    jz      .ret
+    cmp     ecx, 65535
+    je      .ret
     inc     ecx
-    mov     [rax + rsi*2], cx
+    mov     [r8 + rsi*2], cx
+    mov     eax, 1                          ; exactly one reference acquired
 .ret:
     ret
 
@@ -113,6 +121,7 @@ kv_pool_retain:
 kv_pool_release:
     cmp     esi, [rdi + KvPool.num_pages]
     jae     .not_freed
+    mov     esi, esi                        ; only the low 32 bits are an argument
     mov     rax, [rdi + KvPool.ref_cnt]
     movzx   ecx, word [rax + rsi*2]
     test    ecx, ecx

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; kernels/k_cb_ergo_moe_norm_scatter_y16_ergo.asm
 ; Ergo serve, A8W4 (tep4) MoE path: per-route expert_output_norm RMSNorm * topk
@@ -24,15 +27,15 @@
 ;   +0x34: f32 eps           (1e-12f)
 ;   +0x38: u32 tile_shift    (log2 BM: 4 or 5)
 ;   +0x3C: u32 _pad
-; Launch: block_x = 256, grid_x = M * 256, lds_bytes = 64, vgprs = 112
+; Launch: block_x = 256, grid_x = M * 256, lds_bytes = 256, vgprs = 112
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"
 
 %define WAIT_VA_VDST    G1250_S_WAIT_ALU 0x0f9f
 
-; Proper gfx1250 16-VGPR granularity: 112 VGPRs -> (7-1)=6 -> rsrc1=0xc00f0006 (4 WGs/CU!)
-G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x0000
+; Proper gfx1250 16-VGPR granularity: 112 VGPRs -> (7-1)=6 -> rsrc1=0xc00f0006 (4 WGs/CU)
+G1250_KERNEL_DESC_FULL 256, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x0000
 
     R4_S_MOV_B32         2, S_TTMP9
     R4_S_LOAD_B256       4, 0, 0
@@ -66,7 +69,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
 
     R4_S_MOV_B32_LIT     46, 0x39000000             ; 1.0f / 8192.0f
 
-    ; Pre-issue ALL valid tile_local_e[slot >> 4] loads into s[48:55] before the k=0..7 loop!
+    ; Pre-issue ALL valid tile_local_e[slot >> 4] loads into s[48:55] before the k=0..7 loop
     %assign _p 0
     %rep 8
     R4_S_LSHR_B32        36, (20 + _p), R_IMM(31)
@@ -87,11 +90,11 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     %assign _a _a + 1
     %endrep
     WAIT_VA_VDST                                    ; gfx1250 hazard fix: v1/v2/v12/v13 -> VMEM/DS
-    R4_S_WAIT_KMCNT      0                          ; all tile_local_e[] arrived!
+    R4_S_WAIT_KMCNT      0                          ; all tile_local_e[] arrived
 
     %assign _k 0
     %rep 8
-    %assign _lds_off ((_k & 1) * 32)
+    %assign _lds_off (_k * 32)      ; a slot a route: a wave may store its next sum while another still reads this one
     R4_S_LSHR_B32        36, (20 + _k), R_IMM(31)
     R4_S_CMP_EQ_U32      36, R_IMM(0)
     R4_S_CBRANCH_SCC0    .skip_%+_k
@@ -106,6 +109,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     R4_S_ADD_CO_CI_U32   41, 13, R_IMM(0)
 
     ; 4 bf16 (columns tid*4 + 1024 i .. +3) into the low half of v[16+4i : 19+4i]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): VALU of the route before still reads these VGPRs
     %assign _i 0
     %rep 8
     R4_GLOBAL_LOAD_B64   (16 + 4*_i), 2, 38, (2048 * _i)
@@ -116,7 +120,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     R4_GLOBAL_LOAD_B128  (48 + 4*_i), 1, 40, (4096 * _i)
     %assign _i _i + 1
     %endrep
-    ; Wait for x (8 exp_norm loads stay in flight during sum_sq reduction!)
+    ; Wait for x (8 exp_norm loads stay in flight during sum_sq reduction)
     R4_S_WAIT_LOADCNT    8
 
     ; bf16 -> f32 in place: v[16+4i] = (c0, c1), v[17+4i] = (c2, c3) -> v[16+4i .. 19+4i]
@@ -146,6 +150,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
 .sk_st_%+_k:
     R4_S_MOV_B32         S_EXEC_LO, 43
     R4_S_BARRIER
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1): the sum in v4
     R4_DS_LOAD_B32       4,  13, (_lds_off + 0)
     R4_DS_LOAD_B32       5,  13, (_lds_off + 4)
     R4_DS_LOAD_B32       6,  13, (_lds_off + 8)
@@ -181,7 +186,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     %assign _k _k + 1
     %endrep
 
-    ; Hardware RNE BF16 pack (16 instructions instead of 176!)
+    ; Hardware RNE BF16 pack (16 instructions instead of 176)
     %assign _j 0
     %rep 16
     G1250_V_CVT_PK_BF16_F32 (16 + _j), R_VSRC(80 + 2*_j), R_VSRC(81 + 2*_j)
@@ -189,7 +194,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     %endrep
     WAIT_VA_VDST                                    ; gfx1250 hazard fix: VALU v[16:31] -> VMEM store
 
-    ; 8x B64 coalesced stores (instead of 16x B32!)
+    ; 8x B64 coalesced stores (instead of 16x B32)
     %assign _i 0
     %rep 8
     G1250_GLOBAL_STORE_B64 2, (16 + 2*_i), 4, (2048 * _i)

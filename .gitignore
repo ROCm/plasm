@@ -40,3 +40,19 @@ Thumbs.db
 
 # ktest job files (generated)
 **/jobs/
+
+# Lean build products
+/formal/.lake
+
+# DFlash and EXL3 executables, generated bridge inputs and QSA inspection output
+/arch/gfx1030/engines/qwen4-dflash2/build_e2e/
+/arch/gfx1201/engines/qwen4-dflash2/build_e2e/
+/arch/gfx1030/engines/qwen4-exl3/build_exl3/
+/arch/gfx1201/engines/qwen4-exl3/build_exl3/
+/arch/gfx1030/engines/qwen4-dflash2/cpu_drafter/bench_dflash2_cpu
+/arch/gfx1030/engines/qwen4-dflash2/cpu_drafter/df_lmhead_kbin.h
+/arch/gfx1201/engines/qwen4-dflash2/cpu_drafter/df_lmhead_kbin.h
+/arch/gfx1030/engines/qwen4-dflash2/cpu_drafter/test_df_cpu_bridge
+/arch/gfx1201/engines/qwen4-dflash2/cpu_drafter/test_df_cpu_bridge
+/arch/gfx1100/engines/qwen4ctx/build-f16/
+/arch/gfx1151/engines/qwen4ctx/build-f16/

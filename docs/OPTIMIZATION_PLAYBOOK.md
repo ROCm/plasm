@@ -1,8 +1,15 @@
 # Plasm Optimization Playbook
 
-A structured engineering reference documenting every verified optimization technique—and every instructive negative result—built across Plasm's bare-metal and `/dev/kfd` inference stack on `gfx1201` (RDNA4), `gfx1151` (RDNA3.5), `gfx950` (CDNA4), `gfx1250` (`DPX (3 XCC)` and `SPX (8 XCC)`), and `host` (x86-64 zero-libc runtime).
+This catalog records techniques and historical results from Plasm's bare-metal and `/dev/kfd` inference stack on `gfx1201` (RDNA4), `gfx1151` (RDNA3.5), `gfx950` (CDNA4), `gfx1250` (`DPX (3 XCC)` and `SPX (8 XCC)`), and `host` (x86-64 zero-libc runtime).
 
-Every technique is cataloged with a stable **Technique ID**, **Target Archs**, **Mechanism & Exact Repo File Paths**, **Why It Works (Hardware Physics)**, and **Pitfalls / Regime Boundaries**.
+Measurements apply to their original configurations. See the
+[verification guide](VERIFICATION.md) for the properties checked by
+Lean, static analysis and finite replay. Managed supervisors are
+golden-only. Work [deferred to follow-up PRs](VERIFICATION.md#scope-and-follow-up-prs)
+includes production live promotion and recovery beyond golden images (D1),
+managed Qwen4 inference (D2), Gates 2–4 and protected evaluation and signing
+(D3), and checkpoint capture, restoration, service resumption and physical
+gfx1201 and gfx1250 bare-metal GPU qualification (D4).
 
 ---
 
@@ -61,10 +68,11 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
   - Activation quantization (`k_quant_mxfp4.asm`, `k_quant_mxfp4_active.asm`) must clamp and round consistently with the checkpoint's OCP MXFP4 scale convention.
 
 ### `OPT-GEMM-04`: Two-Stage Screened LM Head with Exact Top-K Rescore
-- **Target Archs:** `gfx1201`, `gfx1250`
+- **Target Archs:** `gfx1201`, `gfx1250`, `gfx1151`
 - **Mechanism & Repo Files:**
   - Replaces a full-precision scan over 200K–262K vocabulary rows with a cheap low-precision screen (`2-bit` Lloyd-Max on `gfx1201`, `FP8` on `gfx1250`) to select the top-K candidate vocabulary indices per token, followed by an exact full-precision rescore (`Q4_0` / `EXL3 K=8` on `gfx1201`, `BF16` on `gfx1250`) over only those candidates before final argmax.
   - Implementations: `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_screen_2bit_b8_wmma.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_screen_2bit_b16_wmma.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_pick_top4x64.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_verify_exl3_k8_b8.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_verify_q4_0_b8.asm`, `arch/gfx1250/engines/muse_spark/kernels/k_lmhead_screen_rescore_argmax.asm`, `arch/gfx1250/engines/muse_spark/serving/kernels/k_cb_lmhead_screen_rescore_argmax.asm`.
+  - `gfx1151` (`-DLMH_SCREEN`, `arch/gfx1151/engines/qwen4ctx/gen_lmh.py`, load-time build `arch/gfx1201/engines/qwen4/lmh_screen.inc`): the MTP **draft** head only (first 64K rows). The screen is derived from the engine's own `Q4_0` rows (each nibble to its nearest of 4 levels, `3.5 * d` as an `E5M2` byte; 576 B per row instead of 1,152), the candidates are the rows reaching the 64th largest per-128-row screen maximum, and `k_lmh_pick` rescores them with the exact `Q4_0` arithmetic and tie order. Draft heads `3 x 0.44 -> 3 x 0.19 ms` per step. The verify head stays the full `Q4_0` head: sound bounds on the 2-bit screen error (per-row Cauchy-Schwarz, per-block C-S, L1) run ~68x the actual error and certified 0 of 1,541 decode-time head evaluations, so a screened verify head cannot be proven exact; drafts only propose tokens, so screening them cannot change greedy output.
 - **Why It Works (Hardware Physics):**
   - Decode LM-head projections are strictly memory-bandwidth-bound across massive vocabulary tables. Screening cuts weight bytes transferred by `2x–8x` while rescoring a tiny candidate set (`K_cand <= 32..256`) preserves **100% exact top-1 greedy parity** across the entire vocabulary.
   - On `SPX (8 XCC)` TP4 deployments (where each rank holds twice as many vocabulary rows as TP8), the absolute memory-traffic savings double.
@@ -542,8 +550,8 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 ### `OPT-TOOL-04`: Explicit CDNA4 Hardware Hazard Macros & `ktest` / `PLL` Verification Discipline
 - **Target Archs:** `gfx950`, `gfx1201`
 - **Mechanism & Repo Files:**
-  - Encodes every non-interlocked `gfx950` pipeline hazard (transcendental -> VALU, VALU -> SGPR/VCC -> VMEM, VALU -> DPP/permlane, VMEM store > 8B -> data VGPR overwrite, `v_dot*` -> VALU) as explicit named macros (`C4_HAZ_*` in `toolchain/isa/cdna4_gfx950.inc`), validated via `arch/gfx950/tests/ktest/selftest/` and `arch/gfx950/tests/ktest/ktest.py`.
-  - Documented continual-compilation verification gates (`Gate 1` static ISA -> `Gate 2` fault-contained dry run -> `Gate 3` real-trace numerical parity -> `Gate 4` persistent A/B benchmark) in `docs/SELF_EVOLUTION_RFC.md`.
+  - Encodes selected non-interlocked `gfx950` pipeline hazard (transcendental -> VALU, VALU -> SGPR/VCC -> VMEM, VALU -> DPP/permlane, VMEM store > 8B -> data VGPR overwrite, `v_dot*` -> VALU) as explicit named macros (`C4_HAZ_*` in `toolchain/isa/cdna4_gfx950.inc`), validated via `arch/gfx950/tests/ktest/selftest/` and `arch/gfx950/tests/ktest/ktest.py`.
+  - The [proposal](SELF_EVOLUTION_RFC.md) describes continual-compilation gates (`Gate 1` static ISA -> `Gate 2` fault-contained dry run -> `Gate 3` real-trace numerical parity -> `Gate 4` persistent A/B benchmark). Only the GPU bundle static check runs during receipt generation.
 - **Why It Works (Hardware Physics):**
   - CDNA4 omits hardware scoreboard interlocks on several rare cross-unit paths to save area/power; explicit hazard macros make timing contracts auditable and prevent Heisenbugs that depend on wave scheduling.
 - **Pitfalls / Regime Boundaries:**
@@ -553,7 +561,7 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 
 ## 9. Negative Results & Dead Ends
 
-Every entry below was built, verified, and **empirically rejected or reverted** based on hardware physics. Documenting these dead ends prevents future re-invention.
+These entries record earlier experiments and reasons for rejecting or reverting changes. Recheck the assumptions for a new target or build.
 
 ### `DEAD-01`: Q8_0 Activation Exchange over XGMI at Small/Medium Batch (`M <= 512`)
 - **Target Archs:** `gfx1250`

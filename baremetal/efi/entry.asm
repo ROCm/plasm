@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; baremetal/efi/entry.asm - Plasm (pl.asm) Clean-Room AMD-Only UEFI Entry Point
 ;
@@ -98,7 +102,7 @@ efi_main:
     call amd_qwen4_load_shards_uefi
 %endif
 
-    ; 4. ExitBootServices (retry once if MapKey changed)
+    ; 4. ExitBootServices (up to four attempts with fresh map keys)
     mov r12d,4
 .ebs_retry:
     mov qword [efi_mmap_sz],32768
@@ -124,14 +128,15 @@ efi_main:
     call runtime_init_cpu_and_paging
     lea rsp,[rt_stack_top]
     and rsp,~15
-    sub rsp,8                       ; align for SysV ABI call
 
 %ifdef HAVE_SMP
     ; 5b. Wake all Zen 5 APs (up to 64 cores with AVX-512 XCR0=0xE7) for L3 CPU DFlash2 drafting
     call smp_init
-    push rax
+    sub rsp,16
+    mov [rsp],rax
     say k_plasm_smp
-    pop rax
+    mov rax,[rsp]
+    add rsp,16
     call putdec64
     say k_plasm_smp_end
 %endif
@@ -145,7 +150,9 @@ efi_main:
     jmp acpi_shutdown
 
 k_plasm_banner:
-%ifdef QWEN4_EXL3_INT8_B16
+%ifdef HOTSWAP_TEST
+    db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Live Kernel Hot-Swap Test ===',13,10,0
+%elifdef QWEN4_EXL3_INT8_B16
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B EXL3-INT8 + DFlash2 (B=16 Full-WMMA) ===',13,10,0
 %elifdef QWEN4_EXL3_INT8
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B EXL3-INT8 + DFlash2 (B=8) ===',13,10,0
@@ -157,12 +164,12 @@ k_plasm_banner:
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen3-0.6B ===',13,10,0
 %endif
 k_plasm_done:
-    db 'Plasm: inference complete, shutting down via ACPI S5.',13,10,0
+    db 'Plasm: GPU probe returned, shutting down via ACPI S5.',13,10,0
 %ifdef HAVE_SMP
 k_plasm_smp:
     db 'Plasm SMP: ',0
 k_plasm_smp_end:
-    db ' Zen 5 cores online (AVX-512 XCR0=0xE7)',13,10,0
+    db ' logical CPUs online',13,10,0
 %endif
 
 ; Core clean-room UEFI & CPU runtime modules
@@ -179,7 +186,9 @@ k_plasm_smp_end:
 %include "drivers/amd_gfx12/amd_probe.inc"
 %include "drivers/amd_gfx12/amd_m1.inc"
 %include "drivers/amd_gfx12/amd_m2.inc"
-%ifdef QWEN4_EXL3_INT8_B16
+%ifdef HOTSWAP_TEST
+%include "drivers/amd_gfx12/amd_hotswap.inc"
+%elifdef QWEN4_EXL3_INT8_B16
 %include "drivers/amd_gfx12/amd_qwen4_exl3_int8_b16.inc"
 %elifdef QWEN4_EXL3_INT8
 %include "drivers/amd_gfx12/amd_qwen4_exl3_int8.inc"
