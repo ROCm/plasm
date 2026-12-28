@@ -1045,13 +1045,17 @@ can fill the four queues from four threads (`--par-enqueue 1`). A slow
 reservation publishes every queue, including one another worker is
 filling, so the engine first asks `kfd_mgpu_room` whether every queue has
 room for the whole range. The answer refreshes each cached read index.
-As for the grouped API, `Ring.aql_grant` then covers every packet: all
-reservations take the fast path and none of them kicks. Without room, or
-with the profiler, stamps or a recording active, one thread fills the
-queues as before. The [parallel producer
-fixture](../tests/verification/aql_room.c) checks the answer at every
-limit and runs four threads on four queues in host memory. It has not
-run on a gfx1250. Other callers must still not enqueue or kick meanwhile.
+`Ring.aql_grants` proves for one producer per queue that, after a grant on
+every queue, the next reservation of each unfinished producer succeeds at
+its cached read index, whatever the progress of the others. So none of
+them waits or kicks. The theorem assumes one producer per queue, atomic
+index reads and no other enqueue or kick meanwhile. It does not model the
+memory order between the threads. Without room, or with the profiler,
+stamps or a recording active, one thread fills the queues as before.
+The [parallel producer fixture](../tests/verification/aql_room.c) compares
+4,800 answers of the assembled `kfd_mgpu_room` with `Ring.aqlGrant` in
+Lean. This is a finite comparison. It also runs four threads on four
+queues in host memory.
 
 This requires a serialized producer, truthful monotone read indices and
 live immutable input arrays and recordings of the stated lengths, with

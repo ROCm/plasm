@@ -58,6 +58,22 @@ static int ask(int g, uint64_t written, uint64_t read, uint32_t n) {
     return rc;
 }
 
+// every verdict as "written read slots verdict" for the comparison with the Lean rule
+static void table(void) {
+    const uint32_t room = cap - head, sizes[] = {1, 2, 16, 650, room - 1, room, room + 1, cap, 1u << 28, UINT32_MAX};
+    const uint64_t at[] = {0, 1, room, cap, 3 * (uint64_t)cap + 17, (1ull << 32) - 5, 1ull << 63,
+                           -(uint64_t)cap, -(uint64_t)room, -(uint64_t)head - 1, -(uint64_t)head, -(uint64_t)1};
+    const uint64_t behind[] = {0, 1, 15, 16, room - 650, room - 1, room, room + 1, cap, -(uint64_t)1};
+    for (int g = 0; g < N; ++g)
+        for (unsigned a = 0; a < sizeof at / sizeof *at; ++a)
+            for (unsigned s = 0; s < sizeof sizes / sizeof *sizes; ++s)
+                for (unsigned b = 0; b < sizeof behind / sizeof *behind; ++b) {
+                    const uint64_t read = at[a] - behind[b];
+                    printf("%llu %llu %u %d\n", (unsigned long long)at[a], (unsigned long long)read, sizes[s],
+                           ask(g, at[a], read, sizes[s]));
+                }
+}
+
 static void answers(void) {
     const uint32_t room = cap - head, sizes[] = {0, 1, 2, 650, room - 1, room};
     const uint64_t at[] = {cap, 3 * (uint64_t)cap + 17, (1ull << 32) - 5, 1ull << 63};
@@ -166,6 +182,7 @@ int main(void) {
     *flag(COUNT) = N;
     kfd_mgpu_set_grid_yz(1, 1);
     kfd_mgpu_set_cluster(1, 1, 1);
+    table();
     answers();
     parallel();
     refused();
