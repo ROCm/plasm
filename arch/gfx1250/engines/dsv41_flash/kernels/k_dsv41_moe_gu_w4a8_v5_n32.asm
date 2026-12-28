@@ -199,7 +199,6 @@ bits 64
     R4_S_MOV_B32_LIT     68, 0x80000000
     R4_S_OR_B32          79, 79, 68
     G1250_TENSOR_LOAD_TO_LDS 76, 80, GR_WTH
-    R4_V_NOP
     ; ---- tile1 -> s88 + _slot * GR_SLOT_B + GR_SEG_B ----
     R4_S_MOV_B32_LIT     68, (_slot * GR_SLOT_B + GR_SEG_B)
     R4_S_ADD_CO_U32      77, 88, 68
@@ -209,7 +208,6 @@ bits 64
     R4_S_MOV_B32_LIT     68, 0x80000000
     R4_S_OR_B32          79, 79, 68
     G1250_TENSOR_LOAD_TO_LDS 76, 80, GR_WTH
-    R4_V_NOP
     %if _ts_k != GR_S
         R4_S_MOV_B32_LIT 81, (GR_SEG_DW << 16)
         R4_S_MOV_B32_LIT 83, (GR_SEG_DW << 16)
