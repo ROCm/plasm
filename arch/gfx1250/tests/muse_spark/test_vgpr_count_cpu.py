@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 ENGINE = Path(__file__).resolve().parents[2] / "engines/muse_spark"
-DESC = re.compile(r"^GFX1250_KERNEL_DESC 256, *\w+, *\w+, *(\d+),", re.M)
+DESC = re.compile(r"^GFX1250_KERNEL_DESC 256, *\w+, *\w+, *(\d+),", re.MULTILINE)
 
 
 @pytest.mark.parametrize("folder", [".", "serving", "dflash2"])
