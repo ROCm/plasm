@@ -3,7 +3,7 @@
 
 """Keep a pull request's title tags, labels and assignees in sync with its changed files.
 
-Title: "[arch][area] subject" (AGENTS.md, PR-1). The arch tag is the one arch the PR touches, or
+Title: "[arch][area] subject". The arch tag is the one arch the PR touches, or
 "all". The area tag is the area with the most changed lines of code, ties going to the one earlier
 in AREA_ORDER; for an engine it is the folder name of the engine with the most changed lines. It is
 "repo" when the PR touches REPO_WIDE_ENGINES or more engines and none has half of the changed lines.

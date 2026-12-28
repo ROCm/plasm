@@ -69,6 +69,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 
 ## Repository Layout
 
+[AGENTS.md](AGENTS.md) says which folder holds what.
+
 ```text
 plasm/
 ├── Makefile                    # make verify | test-cpu | gfx1151 | clean (no GPU needed)
