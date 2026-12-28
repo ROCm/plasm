@@ -628,6 +628,7 @@ dispatch_q4k_mm_common:
     mov r9d,ebx
     call kfd_enqueue
     pop r12
+    lea rsp,[rsp+8]
     pop rbx
     ret
 .not_dot:
@@ -720,13 +721,14 @@ dispatch_dec_attn:
     ; does not depend on the batch; partials in ACT_FFN_GU as for the verify Split-KV path.
     push rbx
     push r12
+    push r13
     mov ebx,[g_dec_row0]
     sub r12d,ebx                ; rows row0..B-1
-    ; ecx = n_splits = max over rows of (pos >> LC) - (t_start >> LC) + 1
+    ; r13d = n_splits = max over rows of (pos >> LC) - (t_start >> LC) + 1
     mov r10,[g_arena]
     lea r10,[r10 + ARENA_ROW_META + rbx*8]
     mov r11d,[rbp + MGLayer.is_swa]
-    xor ecx,ecx
+    xor r13d,r13d
     xor edx,edx
 .dsk_ns:
     cmp edx,r12d
@@ -742,12 +744,11 @@ dispatch_dec_attn:
     sub r8d,eax
 .dsk_ns_g:
     inc r8d
-    cmp r8d,ecx
-    cmova ecx,r8d
+    cmp r8d,r13d
+    cmova r13d,r8d
     inc edx
     jmp .dsk_ns
 .dsk_ns_done:
-    push rcx
     ALLOC_KA r9
     lea rax,[r15 + ACT_FFN_GU]
     mov [r9+0x00],rax           ; O_part
@@ -771,10 +772,9 @@ dispatch_dec_attn:
     lea rax,[r15 + ACT_FFN_GU + MG_DSK_ML_OFF]
     mov [r9+0x38],rax           ; ml_part
     mov eax,r12d
-    imul eax,ecx
+    imul eax,r13d
     shl eax,8                   ; n_splits * rows * 2 kv heads * 128 threads
     ENQ_REG KSLOT_GQA_DSK_S1, eax, 128, 0, 1
-    pop rcx
     ALLOC_KA r9
     imul rdx,rbx,MG_Q_Q8_BYTES
     lea rax,[r15 + ACT_ATTN_Q8 + rdx]
@@ -787,10 +787,11 @@ dispatch_dec_attn:
     lea rax,[r15 + ACT_FFN_GU + MG_DSK_ML_OFF]
     mov [r9+0x18],rax
     mov [r9+0x20],r12d
-    mov [r9+0x24],ecx
+    mov [r9+0x24],r13d
     mov eax,r12d
     shl eax,12                  ; rows * 32 * 128
     ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+    pop r13
     pop r12
     pop rbx
     ret
