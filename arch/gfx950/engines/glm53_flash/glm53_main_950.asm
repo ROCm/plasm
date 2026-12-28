@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx950/engines/glm53_flash/glm53_main_950.asm
 ; Zero-libc Static ELF64 1x gfx950 (CDNA4) Runner for GLM-5.3-Flash
@@ -8,6 +11,7 @@ default rel
 %include "kfd_consts.inc"
 %include "glm53_consts.inc"
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
 extern kfd_enqueue
@@ -282,12 +286,14 @@ load_kernels:
     shl     rax, 4
     mov     r13, [r12 + rax]
     mov     rdi, [r12 + rax + 8]
+    sub     rsp, 8
     push    rdi
     add     rdi, 8191                               ; +4096 B guard pad + align
     and     rdi, -4096
     mov     esi, KFD_ALLOC_GTT_EXEC
     call    kfd_alloc
     pop     rcx
+    lea     rsp, [rsp + 8]
     test    rax, rax
     jz      .fail
     lea     rdx, [g_kdesc]
@@ -410,6 +416,7 @@ enq_fill:
     ret
 
 reset_states:
+    sub     rsp, 8
     push    rbx
     push    r13
     mov     rax, [g_st + Glm53GpuState.karg_base]
@@ -445,6 +452,7 @@ reset_states:
     call    kfd_sync
     pop     r13
     pop     rbx
+    lea     rsp, [rsp + 8]
     ret
 
 ; enq_rmsnorm(rdi=y, rsi=x, rdx=w_or_0, ecx=dim)
@@ -453,6 +461,7 @@ enq_rmsnorm:
     push    r12
     push    r13
     push    r14
+    sub     rsp, 8
     mov     r12, rdi
     mov     r13, rsi
     mov     r14, rdx
@@ -472,6 +481,7 @@ enq_rmsnorm:
     mov     r8d, 16
     mov     r9d, 1
     call    kfd_enqueue
+    lea     rsp, [rsp + 8]
     pop     r14
     pop     r13
     pop     r12
@@ -492,6 +502,7 @@ enq_gemv_bf16:
     mov     edi, 32
     call    alloc_karg
     pop     r8
+    sub     rsp, 8
     mov     [rax],      r12
     mov     [rax + 8],  r13
     mov     [rax + 16], r14
@@ -506,6 +517,7 @@ enq_gemv_bf16:
     xor     r8d, r8d
     mov     r9d, 1
     call    kfd_enqueue
+    lea     rsp, [rsp + 8]
     pop     r14
     pop     r13
     pop     r12
@@ -529,6 +541,7 @@ enq_gemv_fp8:
     pop     rcx
     pop     r8
     pop     r9
+    sub     rsp, 8
     mov     [rax],      r12
     mov     [rax + 8],  r13
     mov     [rax + 16], r14
@@ -546,6 +559,7 @@ enq_gemv_fp8:
     mov     r8d, 1024
     mov     r9d, 1
     call    kfd_enqueue
+    lea     rsp, [rsp + 8]
     pop     r14
     pop     r13
     pop     r12
@@ -558,6 +572,7 @@ enq_hc_pre:
     push    r12
     push    r13
     push    r14
+    sub     rsp, 8
     mov     r12, rdi
     mov     r13, rsi
     mov     r14, rdx
@@ -615,6 +630,7 @@ enq_hc_pre:
     xor     r8d, r8d
     mov     r9d, 1
     call    kfd_enqueue
+    lea     rsp, [rsp + 8]
     pop     r14
     pop     r13
     pop     r12
@@ -652,7 +668,7 @@ run_token_step:
     push    r12
     push    r13
     push    r15
-    sub     rsp, 16
+    sub     rsp, 24
     mov     [rsp], edi                              ; tok_id
     mov     [rsp + 4], esi                          ; pos
     lea     rbx, [g_st]
@@ -1198,7 +1214,7 @@ run_token_step:
     js      .sf
     mov     rcx, [rbx + Glm53GpuState.argmax_out]
     mov     eax, [rcx]
-    add     rsp, 16
+    add     rsp, 24
     pop     r15
     pop     r13
     pop     r12
@@ -1208,7 +1224,7 @@ run_token_step:
     lea     rdi, [msg_sync_err]
     call    print_str
     mov     eax, -1
-    add     rsp, 16
+    add     rsp, 24
     pop     r15
     pop     r13
     pop     r12
@@ -1317,6 +1333,8 @@ _start:
     xor     r12d, r12d
 .rl:
     call    reset_states
+    test    rax, rax
+    js      kfd_batch_abort
     lea     rdi, [msg_run_hdr]
     call    print_str
     mov     edi, r12d
@@ -1403,21 +1421,21 @@ _start:
     jl      .rl
 
     call    kfd_fini
-    mov     eax, SYS_exit
     xor     edi, edi
+    mov     eax, SYS_exit
     syscall
 .ei: lea    rdi, [msg_init_err]
     call    print_str
-    mov     eax, SYS_exit
     mov     edi, 1
+    mov     eax, SYS_exit
     syscall
 .el: lea    rdi, [msg_load_err]
     call    print_str
     call    kfd_fini
-    mov     eax, SYS_exit
     mov     edi, 2
+    mov     eax, SYS_exit
     syscall
 .es: call   kfd_fini
-    mov     eax, SYS_exit
     mov     edi, 3
+    mov     eax, SYS_exit
     syscall

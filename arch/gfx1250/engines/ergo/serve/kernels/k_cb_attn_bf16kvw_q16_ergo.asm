@@ -1084,6 +1084,7 @@ bits 64
     R4_S_WAIT_DSCNT 0
     dd 0xcc620038, 0x1ce25158
     dd 0xcc620078, 0x1de29158
+    R4_V_NOP
     G1250_S_SET_VGPR_MSB 0x5055
     dd 0xd62a0090, 0x04c66190
     dd 0xd62a0091, 0x04ce6591
@@ -3531,6 +3532,7 @@ bits 64
     R4_S_WAIT_DSCNT 0
     dd 0xcc620038, 0x1ce25158
     dd 0xcc620078, 0x1de29158
+    R4_V_NOP
     G1250_S_SET_VGPR_MSB 0x5055
     dd 0xd62a0090, 0x04c66190
     dd 0xd62a0091, 0x04ce6591
@@ -5978,6 +5980,7 @@ bits 64
     R4_S_WAIT_DSCNT 0
     dd 0xcc620038, 0x1ce25158
     dd 0xcc620078, 0x1de29158
+    R4_V_NOP
     G1250_S_SET_VGPR_MSB 0x5055
     dd 0xd62a0090, 0x04c66190
     dd 0xd62a0091, 0x04ce6591

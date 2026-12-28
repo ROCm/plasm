@@ -1,7 +1,11 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 bits 64
 default rel
 %include "kfd_consts.inc"
 
+extern kfd_batch_abort
 extern kfd_init, kfd_alloc, kfd_dispatch, kfd_fini
 
 section .rodata
@@ -92,6 +96,8 @@ _start:
     mov ecx,32
     xor r8d,r8d
     call kfd_dispatch
+    test rax,rax
+    js kfd_batch_abort
 
     ; 2. k_moe_q6k (stride=6720)
     lea rax,[r14+0x1000]
@@ -105,6 +111,8 @@ _start:
     mov ecx,32
     xor r8d,r8d
     call kfd_dispatch
+    test rax,rax
+    js kfd_batch_abort
 
     ; 3. k_moe_iq4xs (stride=4352)
     lea rax,[r14+0x2000]
@@ -118,6 +126,8 @@ _start:
     mov ecx,32
     xor r8d,r8d
     call kfd_dispatch
+    test rax,rax
+    js kfd_batch_abort
 
     ; 4. k_moe_router
     lea rax,[r14+0x3000]
@@ -132,6 +142,8 @@ _start:
     mov ecx,256
     mov r8d,3072
     call kfd_dispatch
+    test rax,rax
+    js kfd_batch_abort
 
     ; 5. k_delta128
     lea rax,[r14+0x4000]
@@ -156,6 +168,8 @@ _start:
     mov ecx,128
     mov r8d,2048
     call kfd_dispatch
+    test rax,rax
+    js kfd_batch_abort
 
     ; Write build/unit_out.bin (0x20000 bytes)
     mov edi,AT_FDCWD

@@ -1,10 +1,13 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/serving/kernels/k_lmhead_reduce_softcap_argmax_fsm.asm
 ; Serving RFC Phase 4: Fused Split-K Reduce + In-Kernel FSM Bitmasking +
 ; Softcap (20.0) + Local Argmax (8 Wave32s/WG, Zero Extra Launches)
 ;
 ; Extends k_lmhead_reduce_softcap_argmax.asm with optional structured-output
-; FSM bitmasking at kernarg +0x28 (ZERO kernarg size increase, 48B total):
+; FSM bitmasking at kernarg +0x28 (zero kernarg size increase, 48B total):
 ; - When fsm_bitmask_ptr == 0: executes the exact unconstrained fast path.
 ; - When fsm_bitmask_ptr != 0: masks any vocab token v where
 ; (mask[tok * V_WORDS + (v >> 5)] >> (v & 31)) & 1 == 0

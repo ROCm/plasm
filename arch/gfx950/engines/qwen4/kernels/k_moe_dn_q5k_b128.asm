@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_moe_dn_q5k_b128.asm - CDNA4 (gfx950) MoE Down Q5_K, B=4 verify
 ; batch, deduplicated experts. Same 64-byte kernarg ABI as k_moe_dn_q5k.asm:
@@ -6,8 +9,8 @@
 ;
 ; gfx950 perf version (2026-12-11): one workgroup = 4 output rows x all
 ; experts. 8 waves split the unique experts (wave w takes u = w, w+8, w+16,
-; w+24) and issue the weight loads of all their experts at once (latency
-; bound before: one expert per round trip). The 4 tokens x 8 slots of Q8_1
+; w+24) and issue the weight loads of all their experts at once (not one
+; expert per load -> wait round). The 4 tokens x 8 slots of Q8_1
 ; x (20 KiB) and topk_w go to LDS once per workgroup. Partial sums of the 8
 ; waves are added in LDS; wave 0 stores the 4 x 4 outputs.
 ; Lane map in a wave: r4 = (lane>>4)&3 row, j = lane&15, sb = j>>3,

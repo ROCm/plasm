@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx942/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
@@ -28,8 +31,8 @@ verify: $(BUILD)/k_smoke.bin $(BUILD)/kfd_smoke
 	python3 $(ROOT)/toolchain/verify/cdna4_verify.py --mcpu gfx942 --inc $(INC)
 	python3 $(ROOT)/toolchain/verify/cdna4_verify.py --mcpu gfx942 --inc $(INC) --tests $(ROOT)/toolchain/isa/tests/cdna3_gfx942_tests.asm
 	python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx942 --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/k_smoke.bin
-	! readelf -lW $(BUILD)/kfd_smoke | grep -q INTERP
-	readelf -lW $(BUILD)/kfd_smoke | grep GNU_STACK
+	python3 -I $(ROOT)/toolchain/verify/host_elf.py --static $(BUILD)/kfd_smoke
+	python3 -I $(ROOT)/toolchain/verify/x86_stack.py $(BUILD)/kfd_smoke.o
 
 run: $(BUILD)/kfd_smoke
 	./$(BUILD)/kfd_smoke

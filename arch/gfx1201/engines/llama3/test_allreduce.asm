@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; test_allreduce TP H [check|bench|dummy|timeout [linear|tree [two|fused [B]]]]
 ;
@@ -221,7 +224,7 @@ print_u64:
     jmp kfd_print_str
 
 now_ns:
-    sub rsp,16
+    sub rsp,24
     mov eax,SYS_clock_gettime
     mov edi,CLOCK_MONOTONIC
     mov rsi,rsp
@@ -230,10 +233,11 @@ now_ns:
     jnz bad_clock
     imul rax,[rsp],1000000000
     add rax,[rsp+8]
-    add rsp,16
+    add rsp,24
     ret
 
 parse_u32:
+    sub rsp,8
     xor eax,eax
 .digit:
     movzx edx,byte [rdi]
@@ -249,6 +253,7 @@ parse_u32:
     inc rdi
     jmp .digit
 .done:
+    lea rsp,[rsp+8]
     ret
 
 bad_args:

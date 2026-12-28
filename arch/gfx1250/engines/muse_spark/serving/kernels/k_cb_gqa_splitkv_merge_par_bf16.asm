@@ -1,6 +1,9 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; P7M: parallel split-KV LSE merge + RMSNorm + sigmoid gate -> BF16. Standalone copy of
 ; serving/p7r/k_p7m.asm (p7r_isa.inc inlined). Same ABI and bits as k_cb_gqa_splitkv_merge_bf16 (t0a: EXACT 9/9);
-; faster when n_splits is large (c4 64K s48: 22.3 -> 3.9 us), slower at n_splits <= 6 -> used only for P7S.
+; Used only for P7S (large n_splits); other paths use k_cb_gqa_splitkv_merge_bf16.
 ; ============================================================================
 ; serving/p7r/k_p7m.asm — P7M: latency-hidden split-KV merge
 ;   Bit-exact drop-in for kernels/k_cb_gqa_splitkv_merge_bf16.asm (same ABI/launch, any n_splits).
@@ -13,8 +16,8 @@
 ; ============================================================================
 ; serving/kernels/k_cb_gqa_splitkv_merge_bf16.asm
 ;   FlashDecoding Log-Sum-Exp Merge + Per-Head RMSNorm + Sigmoid Gate + RNE BF16
-;   Pairs with k_cb_gqa_mixed_splitkv_bf16.asm (1 Wave32 = 1 (tok, qh), 64 dims!)
-;   Zero LDS, zero barriers, 24 VGPRs!
+;   Pairs with k_cb_gqa_mixed_splitkv_bf16.asm (1 Wave32 = 1 (tok, qh), 64 dims)
+;   Zero LDS, zero barriers, 24 VGPRs
 ;
 ; Kernarg (48B):
 ;   +0x00: u64 out_bf16      (bf16[M, q_heads_pg, 64])
@@ -117,7 +120,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      8, 8, 16
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
 
-    ; Preload attn_gate[h, 2*lane..2*lane+1] -> v[8:9] early!
+    ; Preload attn_gate[h, 2*lane..2*lane+1] -> v[8:9] early
     R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0             ; v1 = lane * 8 (F32 B64 off)
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 0             ; v2 = lane * 4 (BF16 B32 off)
     R4_GLOBAL_LOAD_B64   8, 1, 10, 0
@@ -224,7 +227,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     4, R_VSRC(4), 12
     R4_V_MUL_F32_E32     5, R_VSRC(5), 12
 
-    ; Sigmoid(attn_gate) multiplication (v[8:9] already preloaded!)
+    ; Sigmoid(attn_gate) multiplication (v[8:9] already preloaded)
     R4_S_MOV_B32_LIT     25, 0xBFB8AA3B             ; -log2(e)
     R4_S_WAIT_LOADCNT    0
     R4_V_MUL_F32_E32     8, 25, 8

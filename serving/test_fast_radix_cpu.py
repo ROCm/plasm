@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only equivalence tests for cursor-resumed RadixAttention commits and SWA advance.
 
 Builds the live x86-64 serving assembly (scheduler.asm, radix_tree.asm, paged_kv.asm)
@@ -16,11 +19,10 @@ Verifies:
      resuming safely via epoch invalidation.
 """
 
-import shutil
 import subprocess
+import tempfile
+import unittest
 from pathlib import Path
-
-import pytest
 
 SERVING_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SERVING_DIR.parent
@@ -47,11 +49,13 @@ ABI_HEADER_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define KV_PAGE_SIZE              16u
 #define KV_SWA_WINDOW_DEFAULT     2048u
 #define RADIX_NULL                0xFFFFFFFFu
 #define RADIX_NODE_VALID          1u
+#define RADIX_NODE_IN_SWA_LRU    16u
 
 typedef struct {
     uint32_t *free_stack;
@@ -183,7 +187,7 @@ _Static_assert(sizeof(Scheduler) == 128, "Scheduler size");
     extern int32_t  p##radix_init(RadixTree *, uint32_t, uint32_t, void *, KvPool *, KvPool *); \
     extern uint32_t p##radix_match_prefix(RadixTree *, const uint32_t *, uint32_t, uint32_t *, uint32_t *, uint32_t *); \
     extern int32_t  p##radix_insert(RadixTree *, const uint32_t *, uint32_t, const uint32_t *, const uint32_t *); \
-    extern void     p##radix_pin_path(RadixTree *, uint32_t); \
+    extern uint32_t p##radix_try_pin_path(RadixTree *, uint32_t); \
     extern void     p##radix_unpin_path(RadixTree *, uint32_t); \
     extern uint32_t p##radix_evict_lru(RadixTree *, uint32_t, uint32_t); \
     extern int32_t  p##sched_init(Scheduler *, const Scheduler *); \
@@ -208,7 +212,11 @@ extern int32_t radix_insert_resume(
 DIFF_HARNESS_C = (
     ABI_HEADER_C
     + r"""
-enum { N = 5, P = 264, A = 1800, H = 4096 };
+#ifdef SPLIT_LONG
+enum { N = 5, P = 800, A = 9000, S = 2600, H = 32768, B = 9000, LEN = 11800 };
+#else
+enum { N = 5, P = 264, A = 1800, S = 1800, H = 4096, B = 2048, LEN = 3290 };
+#endif
 
 typedef struct {
     Scheduler  h;
@@ -219,11 +227,11 @@ typedef struct {
     KvPool     sp;
     RadixTree  t;
     uint64_t   fa[A];
-    uint64_t   sa[A];
+    uint64_t   sa[S];
     uint64_t   ra[(132 * A + H * 16) / 8];
     SchedBatch b;
-    uint64_t   meta[4096];
-    uint32_t   tiles[4096];
+    uint64_t   meta[2 * B];
+    uint32_t   tiles[2 * B];
     uint32_t   q[N + 4];
     uint32_t   seq[N + 4];
 } Run;
@@ -249,7 +257,7 @@ init_run(Run *w, uint32_t cap, uint32_t budget, int use_old)
     memset(w, 0, sizeof *w);
     if (use_old) {
         old_kv_pool_init(&w->fp, A, w->fa);
-        old_kv_pool_init(&w->sp, A, w->sa);
+        old_kv_pool_init(&w->sp, S, w->sa);
         assert(old_radix_init(&w->t, cap, H, w->ra, &w->fp, &w->sp) == 0);
         Scheduler cfg = {
             .reqs = w->r,
@@ -266,7 +274,7 @@ init_run(Run *w, uint32_t cap, uint32_t budget, int use_old)
         assert(old_sched_init(&w->h, &cfg) == 0);
     } else {
         kv_pool_init(&w->fp, A, w->fa);
-        kv_pool_init(&w->sp, A, w->sa);
+        kv_pool_init(&w->sp, S, w->sa);
         assert(radix_init(&w->t, cap, H, w->ra, &w->fp, &w->sp) == 0);
         Scheduler cfg = {
             .reqs = w->r,
@@ -385,11 +393,11 @@ run_fuzz_case(uint32_t cap, uint32_t budget, uint32_t nr, int wrap_epoch)
     for (uint32_t it = 0; finished < nr; it++) {
         assert(it < 100000);
         while (id < nr && ref_run.h.n_active + ref_run.h.n_waiting < N) {
-            uint32_t len = 1 + next_rnd() % 3290;
+            uint32_t len = 1 + next_rnd() % LEN;
             uint32_t gen = 16 + next_rnd() % 432;
             uint32_t dr = 1 + next_rnd() % 8;
             if (id % 8 == 0) {
-                len = 3076;
+                len = LEN - 214;
             }
             uint32_t *z = toks[id];
             uint32_t fork = id ? ((id % 8 == 1) ? 3000 : next_rnd() % 2450) : 0;
@@ -491,13 +499,18 @@ direct_prep(Run *w, uint32_t i, uint32_t n, int use_old)
     }
 }
 
+static int protect_prefix;
+
 static void
 direct_complete(uint32_t i, uint32_t n, uint32_t accepted, uint32_t eos)
 {
     direct_prep(&ref_run, i, n, 1);
     direct_prep(&opt_run, i, n, 0);
     int32_t x = old_sched_step_complete(&ref_run.h, i, accepted, eos);
+    void *prefix = (void *)opt_run.r[i].tok_buf_ptr;
+    if (protect_prefix) assert(!mprotect(prefix, 4096, PROT_NONE));
     assert(x == sched_step_complete(&opt_run.h, i, accepted, eos));
+    if (protect_prefix) assert(!mprotect(prefix, 4096, PROT_READ | PROT_WRITE));
     assert_same();
 }
 
@@ -623,14 +636,16 @@ run_direct_radix_resume_equivalence(void)
     }
 
     /* No-suffix re-commit on already-committed tail touches LRU identically */
+    assert(opt_run.t.lru_head == (uint32_t)b_opt);
     uint64_t same_cursor = ((uint64_t)committed << 32) | (uint32_t)(tail_opt + 1);
     assert(old_radix_insert(&ref_run.t, seq_a, 64u * 16u, fa_a, sa_a) == tail_ref);
     assert(radix_insert_resume(&opt_run.t, seq_a, 64u * 16u, fa_b, sa_b, same_cursor) == tail_opt);
+    assert(opt_run.t.lru_head == (uint32_t)tail_opt);
     assert_tree_equivalent(&ref_run.t, &opt_run.t, 1);
 
     /* Pin B, evict A completely, unpin B, evict remainder */
-    old_radix_pin_path(&ref_run.t, (uint32_t)b_ref);
-    radix_pin_path(&opt_run.t, (uint32_t)b_opt);
+    assert(old_radix_try_pin_path(&ref_run.t, (uint32_t)b_ref) == 1);
+    assert(radix_try_pin_path(&opt_run.t, (uint32_t)b_opt) == 1);
     evict_both(100);
     assert_lookup_same(seq_a, 64u * 16u);
     assert_lookup_same(seq_b, 48u * 16u);
@@ -640,10 +655,78 @@ run_direct_radix_resume_equivalence(void)
     assert(ref_run.t.live_nodes == 0 && opt_run.t.live_nodes == 0);
 }
 
+/* Two requests move each other's SWA pages off the head. Guard the
+ * already committed token blocks so a prefix rehash faults in this child. */
+static void
+interleaved(void)
+{
+    static _Alignas(4096) uint32_t seq[2][2048];
+    init_run(&ref_run, A, 2048, 1);
+    init_run(&opt_run, A, 2048, 0);
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned j = 0; j < 2048; j++)
+            seq[i][j] = toks[i][j] = next_rnd();
+        direct_begin(i, 1024);
+        assert(opt_run.r[i].radix_cursor_tail);
+        ref_run.r[i].tok_buf_ptr = opt_run.r[i].tok_buf_ptr = seq[i];
+    }
+    protect_prefix = 1;
+    for (unsigned j = 0; j < 8; j++)
+        for (unsigned i = 0; i < 2; i++)
+            direct_page(i);
+    assert(g_lazy);
+    printf("PASS interleaved checks=%u lazy=%u\n", g_checks, g_lazy);
+}
+
+#ifdef SPLIT_LONG
+/* Commit the first chunk while it is resident, then advance far enough
+ * to strip its pages via the split-pool path with eager trimming off. */
+static void
+stripped_prefix(void)
+{
+    extern uint32_t sched_swa_trim_keep, old_sched_swa_trim_keep;
+    sched_swa_trim_keep = old_sched_swa_trim_keep = 0;
+    init_run(&ref_run, A, B, 1);
+    init_run(&opt_run, A, B, 0);
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned j = 0; j < P * 16; j++) toks[i][j] = next_rnd();
+        direct_start(&ref_run, i, 8192);
+        direct_start(&opt_run, i, 8192);
+        direct_complete(i, 1024, 1024, 0);
+        direct_complete(i, 7168, 7168, 0);
+        assert(opt_run.r[i].committed_pages == 512);
+    }
+    RadixNode *first = &opt_run.t.nodes[0];
+    assert(first->parent_idx == RADIX_NULL && first->pid_swa != RADIX_NULL);
+    assert(first->flags & RADIX_NODE_IN_SWA_LRU);
+    for (unsigned j = 0; j < 4; j++)
+        for (unsigned i = 0; i < 2; i++) direct_page(i);
+    assert(opt_run.r[0].committed_pages == 516);
+    assert(first->pid_swa == RADIX_NULL && first->pid_full != RADIX_NULL);
+    assert(!(first->flags & RADIX_NODE_IN_SWA_LRU));
+    assert(first->lru_swa_prev == RADIX_NULL && first->lru_swa_next == RADIX_NULL);
+    evict_both(8);
+    printf("PASS stripped checks=%u lazy=%u\n", g_checks, g_lazy);
+}
+#endif
+
 int
 main(int argc, char **argv)
 {
+    extern uint32_t sched_fast_radix, old_sched_fast_radix;
+    old_sched_fast_radix = 0;
+    sched_fast_radix = 1;
     const char *mode = (argc > 1) ? argv[1] : "fuzz";
+#ifdef SPLIT_LONG
+    if (strcmp(mode, "stripped") == 0) {
+        stripped_prefix();
+        return 0;
+    }
+#endif
+    if (strcmp(mode, "interleaved") == 0) {
+        interleaved();
+        return 0;
+    }
     if (strcmp(mode, "direct") == 0) {
         run_direct_radix_resume_equivalence();
         printf("PASS direct_radix_resume checks=%u lookups=%u lazy=%u ev=%u\n",
@@ -661,24 +744,41 @@ main(int argc, char **argv)
     if (argc > 2) {
         rng_state = (uint32_t)strtoul(argv[2], NULL, 10);
     }
+    if (strcmp(mode, "dsv") == 0) {
+        extern uint32_t sched_swa_trim_keep, old_sched_swa_trim_keep;
+        extern uint32_t sched_swa_pressure, old_sched_swa_pressure;
+        sched_swa_trim_keep = old_sched_swa_trim_keep = 256;
+        sched_swa_pressure = old_sched_swa_pressure = 1;
+    }
+    if (strcmp(mode, "checkpoint") == 0) {
+        extern uint32_t sched_swa_ckpt, old_sched_swa_ckpt;
+        extern uint32_t sched_swa_radix_commit_first, old_sched_swa_radix_commit_first;
+        extern uint32_t sched_evict_batch, old_sched_evict_batch;
+        sched_swa_ckpt = old_sched_swa_ckpt = 256;
+        sched_swa_radix_commit_first = old_sched_swa_radix_commit_first = 1;
+        sched_evict_batch = old_sched_evict_batch = 1024;
+    }
+#ifdef SPLIT_LONG
+    run_fuzz_case(8400, 700, 16, 0);
+    run_fuzz_case(5900, 6000, 16, 0);
+    run_fuzz_case(1700, 9000, 16, 1);
+#else
     run_fuzz_case(1700, 512, 60, 0);
     run_fuzz_case(650, 117, 45, 0);
     run_fuzz_case(37, 72, 16, 0);
     run_fuzz_case(520, 191, 30, 1);
-    printf("PASS fuzz ops=%u checks=%u steps=%u submits=%u done=%u preempt=%u ev=%u pressure=%u lazy=%u wraps=%u lookups=%u\n",
-           g_ops, g_checks, g_steps, g_submits, g_done, g_preempt, g_ev, g_pressure, g_lazy, g_wraps, g_lookups);
-    assert(g_lazy > 0 && g_ev > 0 && g_preempt > 0 && g_pressure > 0 &&
+#endif
+    printf("PASS %s ops=%u checks=%u steps=%u submits=%u done=%u preempt=%u ev=%u pressure=%u lazy=%u wraps=%u lookups=%u\n",
+           mode, g_ops, g_checks, g_steps, g_submits, g_done, g_preempt, g_ev, g_pressure, g_lazy, g_wraps, g_lookups);
+#ifndef SPLIT_LONG
+    assert(g_pressure > 0);
+#endif
+    assert(g_lazy > 0 && g_ev > 0 && g_preempt > 0 &&
            g_wraps > 0 && g_lookups > 0 && g_submits == g_done);
     return 0;
 }
 """
 )
-
-
-def _require_tools():
-    for tool in ("nasm", "gcc", "objcopy", "nm"):
-        if shutil.which(tool) is None:
-            pytest.skip(f"requires {tool}")
 
 
 def _assemble(src: Path, dst: Path, extra_flags: list[str]) -> None:
@@ -688,17 +788,9 @@ def _assemble(src: Path, dst: Path, extra_flags: list[str]) -> None:
     )
 
 
-def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str]) -> Path:
-    _require_tools()
-    # Baseline scheduler source: replace cursor helpers with original direct calls.
-    sched_src = (SERVING_DIR / "scheduler.asm").read_text()
-    baseline_sched_src = sched_src.replace("call    sched_radix_append", "call    radix_insert").replace(
-        "call    sched_swa_advance", "call    kv_hybrid_evict_swa_window"
-    )
-    assert baseline_sched_src != sched_src, "expected sched_radix_append / sched_swa_advance calls"
-    baseline_sched = tmp_path / "scheduler_baseline.asm"
-    baseline_sched.write_text(baseline_sched_src)
-
+def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str], split=False) -> Path:
+    # Both paths must run the same trim policy. Select the cursor via
+    # the production switch in one of two independent object sets.
     opt_objs = []
     ref_objs = []
     for name in ("paged_kv", "radix_tree", "scheduler"):
@@ -706,12 +798,9 @@ def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str]) -> Path:
         _assemble(SERVING_DIR / f"{name}.asm", opt_o, extra_nasm_flags)
         opt_objs.append(opt_o)
 
-        ref_raw = tmp_path / f"{name}.ref_raw.o"
-        ref_src = baseline_sched if name == "scheduler" else (SERVING_DIR / f"{name}.asm")
-        _assemble(ref_src, ref_raw, extra_nasm_flags)
         ref_o = tmp_path / f"{name}.ref.o"
         subprocess.run(
-            ["objcopy", "--prefix-symbols=old_", str(ref_raw), str(ref_o)],
+            ["objcopy", "--prefix-symbols=old_", str(opt_o), str(ref_o)],
             check=True,
         )
         ref_objs.append(ref_o)
@@ -727,6 +816,7 @@ def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str]) -> Path:
             "-Wextra",
             "-Werror",
             "-std=c11",
+            *(["-DSPLIT_LONG"] if split else []),
             "-no-pie",
             str(harness_c),
             *[str(p) for p in opt_objs],
@@ -739,9 +829,7 @@ def _build_diff_binary(tmp_path: Path, extra_nasm_flags: list[str]) -> Path:
     return exe
 
 
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-def test_serving_zero_libc_and_phase1(tmp_path: Path, extra_flags: list[str]) -> None:
-    _require_tools()
+def _check_phase1(tmp_path: Path, extra_flags: list[str]) -> None:
     objs = {}
     for name in ("http_epoll", "paged_kv", "radix_tree", "scheduler"):
         obj = tmp_path / f"{name}.o"
@@ -775,25 +863,28 @@ def test_serving_zero_libc_and_phase1(tmp_path: Path, extra_flags: list[str]) ->
     assert res.returncode == 0
 
 
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-def test_radix_insert_resume_direct_equivalence(tmp_path: Path, extra_flags: list[str]) -> None:
-    exe = _build_diff_binary(tmp_path, extra_flags)
-    res = subprocess.run([str(exe), "direct"], capture_output=True, text=True, check=True)
-    assert "PASS direct_radix_resume" in res.stdout
+class FastRadix(unittest.TestCase):
+    def exercise(self, flags):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            _check_phase1(folder, flags)
+            for split in (False, True):
+                exe = _build_diff_binary(folder, flags, split)
+                cases = [["stripped"]] if split else [["direct"], ["targeted"], ["interleaved"]]
+                seeds = (1, 8) if split else (1, 8, 83, 345, 773, 8496)
+                cases += [[mode, str(seed)] for mode in ("fuzz", "checkpoint", "dsv") for seed in seeds]
+                for mode in cases:
+                    with self.subTest(mode=mode, split=split):
+                        result = subprocess.run([exe, *mode], text=True, stdout=subprocess.PIPE, check=True)
+                        self.assertIn("PASS " + mode[0], result.stdout)
+                        print(result.stdout.strip())
+
+    def test_default(self):
+        self.exercise([])
+
+    def test_tp4(self):
+        self.exercise(["-DMS_SPX_TP4"])
 
 
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-def test_scheduler_cursor_fork_evict_recycle(tmp_path: Path, extra_flags: list[str]) -> None:
-    exe = _build_diff_binary(tmp_path, extra_flags)
-    res = subprocess.run([str(exe), "targeted"], capture_output=True, text=True, check=True)
-    assert "PASS targeted" in res.stdout
-
-
-@pytest.mark.parametrize("extra_flags", [[], ["-DMS_SPX_TP4"]], ids=["default", "spx_tp4"])
-@pytest.mark.parametrize("seed", [1, 345, 773, 8496])
-def test_scheduler_differential_equivalence(
-    tmp_path: Path, extra_flags: list[str], seed: int
-) -> None:
-    exe = _build_diff_binary(tmp_path, extra_flags)
-    res = subprocess.run([str(exe), "fuzz", str(seed)], capture_output=True, text=True, check=True)
-    assert "PASS fuzz" in res.stdout
+if __name__ == "__main__":
+    unittest.main()

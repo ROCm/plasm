@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/kimi_k3/kimi_k3_main.asm
 ; Zero-libc, Zero-ROCm Static ELF64 Host Engine for Kimi K3 + RadixArk DSpark
@@ -203,6 +206,7 @@ fnv64:
 ; --- Mix rax into g_combined and print [PASS] <name> fnv64=0x<hex> ---
 ; rdi = name_ptr, rsi = buf_ptr, rdx = nbytes
 report_kernel:
+    sub rsp,8
     push rbx
     push r12
     mov r12, rdi
@@ -228,6 +232,7 @@ report_kernel:
     call kfd_print_str
     pop r12
     pop rbx
+    lea rsp,[rsp+8]
     ret
 
 ; Clean wrapper: rdi=kid, rsi=grid_x, rdx=block_x, rcx=lds_bytes, r8=gpu
@@ -254,10 +259,12 @@ launch_and_sync:
     jmp fatal
 
 fatal:
+    sub rsp,8
     push rdi
     lea rdi, [m_fail_str]
     call kfd_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call kfd_print_hex64
     lea rdi, [m_nl]
     call kfd_print_str
@@ -668,7 +675,7 @@ _start:
     cmp ecx, 8
     jb .ar_ptrs
     mov dword [r14 + 0x48], 128
-    ; Launch on all 8 GPUs simultaneously to test 8-GPU DPX dispatch!
+    ; Launch on all 8 GPUs simultaneously to test 8-GPU DPX dispatch
     xor r12d, r12d
 .ar_gpu_lp:
     cmp r12d, K3_TP_SIZE
@@ -729,11 +736,13 @@ _start:
     cqo
     idiv rcx
     add rax, rdx
+    sub rsp,8
     push rax
 
     lea rdi, [m_time_pfx]
     call kfd_print_str
     pop rdi
+    lea rsp,[rsp+8]
     call kfd_print_hex64
     lea rdi, [m_nl]
     call kfd_print_str
@@ -749,9 +758,11 @@ _start:
     call kfd_print_str
 
     ; Save/restore rbx around kfd_mgpu_fini (known rbx clobber in HANDOFF.md §5)
+    sub rsp,8
     push rbx
     call kfd_mgpu_fini
     pop rbx
+    lea rsp,[rsp+8]
 
     xor edi, edi
     mov eax, SYS_exit

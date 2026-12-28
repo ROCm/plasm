@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # ============================================================================
 # arch/gfx1250/engines/dsv41_flash/e24b/Makefile
 # DeepSeek-V4.1-Flash E2-4b Engram (Layers 1 & 14 Host Hasher, Speculative
@@ -69,7 +72,7 @@ $(BUILD)/libdsv41_engram.so: $(BUILD)/dsv41_engram_host.o | $(BUILD)
 	$(CC) $(HOST_CFLAGS) -shared $< -lm -o $@
 
 sym-check: $(BUILD)/dsv41_engram_host.o $(BUILD)/libdsv41_engram.so
-	@! nm -u $^ | grep -iE 'kfd|dri|hip_|amdgpu'
+	python3 -I ../../../../../toolchain/verify/host_elf.py --deny 'kfd|dri|hip_|amdgpu' $^
 	@echo "[OK] nm -u clean: zero kfd|dri|hip_|amdgpu symbols in E2-4b host artifacts"
 
 # ---- 4. 1-GPU KFD test harness (--dry safe default) ----

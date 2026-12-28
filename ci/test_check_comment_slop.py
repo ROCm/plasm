@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Unit tests for ci/check_comment_slop.py: python3 -m unittest discover -s ci -p 'test_*.py'"""
 
 import io
@@ -107,7 +110,12 @@ class Claims(unittest.TestCase):
                 self.assertIn("hype", categories("a/k.asm", text))
 
     def test_change_narration(self):
-        for text in ("# previously this used two passes", "# no longer needed", "# the old kernel read W twice"):
+        for text in (
+            "# previously this used two passes",
+            "# no longer needed",
+            "# the old kernel read W twice",
+            "# fixes v3's latent softmax bug",
+        ):
             with self.subTest(text=text):
                 self.assertIn("change narration", categories("a/x.py", text))
 
@@ -121,9 +129,26 @@ class Claims(unittest.TestCase):
             "; one WG per token, 256 threads",
             "; 2048, used as the ring size",
             "; x != 0",
+            "; 2 MiB huge page leaf",
+            "/* 17 significant digits */",
         ):
             with self.subTest(text=text):
                 self.assertEqual(claims("a/k.asm", text), [])
+
+    def test_license_text_and_vendored_files_exempt(self):
+        self.assertEqual(claims("a/k.asm", "; included in all copies or substantial portions of the Software."), [])
+        self.assertEqual(claims("x/opus_src/inc/opus/opus.hpp", "// previously we used __umulhi()"), [])
+
+    def test_license_text_does_not_exempt_adjacent_claim(self):
+        for notice in (
+            ["# Keep the copyright notice when copying this file."],
+            ["# included in all copies or substantial", "# portions of the Software."],
+        ):
+            with self.subTest(notice=notice):
+                diff = diff_of("a/x.py", [*notice, "# This implementation is 100x faster."])
+                blocks, _ = slop.collect(diff)
+                found = [(c, line, text) for b in blocks for c, _, line, text in slop.find_claims(b)]
+                self.assertEqual(found, [("performance claim", 10 + len(notice), "100x faster")])
 
     def test_citation_exempts_claim(self):
         for text in (
@@ -134,6 +159,10 @@ class Claims(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(claims("a/k.asm", text), [])
+
+    def test_bare_hash_number_is_not_a_citation(self):
+        self.assertIn("performance claim", categories("a/k.asm", "; Pair #1: 2x fewer loads"))
+        self.assertEqual(claims("a/k.asm", "; 2x fewer loads (#125)"), [])
 
     def test_claim_across_lines(self):
         blocks, _ = slop.collect(diff_of("a/k.asm", ["; issue all loads first to", "; hide the", "; latency"]))
@@ -148,6 +177,42 @@ class Shape(unittest.TestCase):
         diff = "".join(diff_of(f"a/k{i}.asm", [text], start=10 * i + 1) for i in range(3))
         self.assertEqual(len(slop.find_duplicates(slop.collect(diff)[0])), 1)
 
+    def test_required_notice_on_existing_files(self):
+        header = ["; Copyright (C) 2026 Advanced Micro Devices, Inc.", "; SPDX-License-Identifier: MIT"]
+
+        def groups(lines):
+            diff = "".join(diff_of(f"a/k{i}.asm", lines, start=1) for i in range(3))
+            return slop.find_duplicates(slop.collect(diff)[0])
+
+        self.assertEqual(groups(header), [])
+        self.assertEqual(len(groups(header + ["; prefetch superblock headers into scalar registers group"])), 1)
+
+    def test_required_notice_after_shebang(self):
+        header = ["# Copyright (C) 2026 Advanced Micro Devices, Inc.", "# SPDX-License-Identifier: MIT"]
+
+        def groups(lines, start):
+            diff = "".join(diff_of(f"a/tool{i}.sh", lines, start=start) for i in range(3))
+            return slop.find_duplicates(slop.collect(diff)[0])
+
+        self.assertEqual(groups(header, 2), [])
+        self.assertEqual(len(groups(header + ["# prefetch superblock headers into scalar registers group"], 2)), 1)
+
+    def test_license_header_is_not_a_repeated_explanation(self):
+        header = [
+            "# Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "# SPDX-License-Identifier: MIT",
+            "# prefetch superblock headers into scalar registers group",
+        ]
+        diff = "".join(diff_of(f"tools/g{i}.py", header, start=1) for i in range(5))
+        blocks, _ = slop.collect(diff)
+        self.assertEqual(len(blocks), 5)  # only the third line of each file is a comment block
+        self.assertEqual(len(slop.find_duplicates(blocks)), 1)  # which still repeats
+
+    def test_asm_copyright_without_spdx_or_c_mark(self):
+        header = ["; Copyright 2026 Advanced Micro Devices, Inc."]
+        diff = "".join(diff_of(f"a/k{i}.asm", header, start=10 * i + 1) for i in range(5))
+        self.assertEqual(slop.collect(diff)[0], [])
+
     def test_arch_ports_are_one_site(self):
         text = "; prefetch superblock headers into scalar registers group"
         diff = "".join(diff_of(f"arch/gfx{g}/k.asm", [text]) for g in (1100, 1151, 1201))
@@ -158,6 +223,55 @@ class Shape(unittest.TestCase):
         out = io.StringIO()
         self.assertEqual(slop.check(diff_of("a/k.asm", body), out), 1)
         self.assertEqual(slop.check(diff_of("a/new.asm", body, start=1, new_file=True), io.StringIO()), 0)
+
+    def test_header_after_shebang_and_license(self):
+        top = [
+            "#!/usr/bin/env bash",
+            "# Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "# SPDX-License-Identifier: MIT",
+            "",
+        ]
+        body = ["# line %d" % i for i in range(20)]
+        self.assertEqual(slop.check(diff_of("tools/new.sh", top + body, start=1, new_file=True), io.StringIO()), 0)
+
+    def test_c_header_after_license_block_markers(self):
+        license_lines = [
+            "/*",
+            " * Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            " * SPDX-License-Identifier: MIT",
+        ]
+        prose = [f" * line {i}" for i in range(20)]
+        for separator in ([" *"], [" */", "", "/*"]):
+            with self.subTest(separator=separator):
+                lines = [*license_lines, *separator, *prose, " */"]
+                diff = diff_of("a/new.c", lines, start=1, new_file=True)
+                self.assertEqual(slop.check(diff, io.StringIO()), 0)
+
+    def test_comment_after_code_is_not_a_header(self):
+        body = ["# line %d" % i for i in range(20)]
+        self.assertEqual(
+            slop.check(diff_of("tools/new.py", ["x = 1", *body], start=1, new_file=True), io.StringIO()), 1
+        )
+
+    def test_rewording_an_existing_block_is_not_a_shape_change(self):
+        old = ["; line %d of a long design note" % i for i in range(20)]
+        new = ["; line %d of a long design note." % i for i in range(20)]
+        hunk = "diff --git a/k.asm b/k.asm\n--- a/k.asm\n+++ b/k.asm\n@@ -1,20 +1,20 @@\n"
+        diff = hunk + "".join("-%s\n" % x for x in old) + "".join("+%s\n" % x for x in new)
+        self.assertEqual(slop.check(diff, io.StringIO()), 0)
+        grown = diff.replace("@@ -1,20 +1,20 @@", "@@ -1,20 +1,21 @@") + "+; and one more line\n"
+        self.assertEqual(slop.check(grown, io.StringIO()), 1)
+
+    def test_commented_out_code_is_a_new_block(self):
+        calls = [f"    queue.publish({i})" for i in range(13)]
+        diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -2,13 +2,14 @@\n"
+        diff += "".join(f"-{call}\n" for call in calls)
+        diff += "".join(f"+    # {call.strip()}\n" for call in calls)
+        diff += "+    queue.publish_batch(range(13))\n"
+        out = io.StringIO()
+        self.assertEqual(slop.check(diff, out), 1)
+        self.assertIn("x.py:2: 13-line comment block (limit 12)", out.getvalue())
+        self.assertIn("13 added comment lines to 1 of code", out.getvalue())
 
     def test_plus_prefixed_code_is_not_a_header(self):
         # an added `++i;` arrives as `+++i;`; the hunk count, not the prefix, says it is body
@@ -216,6 +330,11 @@ class EndToEnd(unittest.TestCase):
         rc, out = self.run_main("--from-ref", "main")
         self.assertEqual(rc, 1)
         self.assertIn("k.asm:2: mechanism claim", out)
+
+    def test_all_files_checks_claims_in_existing_code(self):
+        rc, out = self.run_main("--all-files")
+        self.assertEqual(rc, 1)
+        self.assertIn("k.asm:1: performance claim", out)
 
     def test_bad_ref_is_an_error_not_a_pass(self):
         self.assertEqual(self.run_main("--from-ref", "no-such-ref")[0], 2)

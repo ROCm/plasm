@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * Host-memory stand-in for kfd_mgpu (CPU tests of the engine only): allocations come from the heap,
  * enqueues are recorded. Nothing runs.
  */
@@ -33,8 +34,7 @@ void *kfd_mgpu_alloc_shared(uint64_t n) { return take(0, n); }
 static void overflow(void) { fprintf(stderr, "fake kfd: enqueue log full (%d)\n", FAKE_MAX_ENQ); abort(); }
 /* thread-safe: the engine's parallel enqueue fills the 4 GPUs from 4 threads (each GPU's entries stay in order) */
 int fake_mt;   /* set when several threads enqueue (parallel enqueue tests): atomic slot index.
-                * Timing note: the shared counter and the interleaved log make --par-enqueue 1 look 2x
-                * slower in dry runs (enqueue 49 -> 92 us at c16); with per-GPU logs it is 38 -> 19 us. The real
+                * Timing note: the shared counter and the interleaved log are shared by all threads; the real
                 * kfd rings are per GPU, so judge --par-enqueue on the GPU, not in dry runs. */
 static void log_enq(FakeEnq q) {
     const uint32_t i = fake_mt ? __atomic_fetch_add(&fake_n, 1, __ATOMIC_RELAXED) : fake_n++;
