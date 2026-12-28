@@ -432,6 +432,7 @@ void TDM_KERNEL_NAME(dsv41_gemm_kargs a) {
     const int swz = (lr & 7) << 2;
     *reinterpret_cast<f32x4*>(&sm.ep[lr][(lc0 + 0) ^ swz]) = f32x4{acc[0], acc[1], acc[2], acc[3]};
     *reinterpret_cast<f32x4*>(&sm.ep[lr][(lc0 + 4) ^ swz]) = f32x4{acc[4], acc[5], acc[6], acc[7]};
+    __asm__ volatile("s_wait_dscnt 0" ::: "memory");
     wg_barrier();
 
     const int r_base = wave << 3;

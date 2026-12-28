@@ -28,6 +28,7 @@ typedef struct {
     char     out[HT_OUT_MAX];
     uint32_t n_out, n_tok;         /* pending SSE text, tokens in it */
     int      last;
+    uint32_t hits;                 /* cached prompt tokens, taken at the first token */
 } Dsv41HttpConn;
 
 typedef struct {

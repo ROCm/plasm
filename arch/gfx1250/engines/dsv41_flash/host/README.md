@@ -120,6 +120,19 @@ Opt-in environment variables:
   launch behind WQKV_A (either the 16x16 GEMM or, with `DSV41_GEMM_C8` mask value 2, the cluster GEMM).
   WQB_IN requires PL_FUSE_EPI. Keep DSV41_PAIR_OVERLAP off when using GEMM_C8.
 
+### Steps with many requests (TP4, off by default)
+
+`serve/c64_env.sh` holds the switch set for 64 requests with up to 170 decode runs a step. Source it before
+`dsv41_server_p2`, the build for wide steps. The kernels are assembly in `c64_build/` and `kernels/`; `make blobs` builds them, and the
+server refuses to start when one of them is missing or changed.
+
+- GEMMs, attention, index, router, MoE and seams have their own kernels for 65 to 256, 257 to 512 and up to 1024 rows. The router stays in BF16.
+- `--early-end 1024 --early-end-mixed` lets the last part of a prompt end inside a step of decode rows. Off unless set.
+- `--evict-batch N` frees N prompt cache pages at once when the pool is empty. 0 (default) frees only the pages needed.
+- `DSV41_PIPE_LAYERS=1` starts the GPUs with the first layers while the host prepares the rest, in four parts. The workers prepare arguments;
+  one thread writes the packets of all four queues. `DSV41_KICK_PREFIX=1` starts them once after the first `DSV41_EARLY_KICK` launches.
+- Tests: `make -C serve steps-test radix-test early-end-test server-dry-test-c64`.
+
 ### Lamport overlap (TP4, off by default)
 
 With `DSV41_SEAM_PUSH=1`, set `DSV41_LAMPORT_OVERLAP=11` to overlap a WO_B

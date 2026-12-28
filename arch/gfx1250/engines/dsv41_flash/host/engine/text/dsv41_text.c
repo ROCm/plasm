@@ -120,7 +120,7 @@ int dsv41_text_prepare_mixed(const Dsv41TextConfig *cfg,const Dsv41TextRun *runs
     if(v && dsv41_advance_validate(w->runs,v,n,w->extend_ptr,w->extend_ids,
         (U)w->extend_ptr[n],16*cfg->swa_pages,cfg->rot_rows))return -1;
     for(U r=0;r<m;r++)t->phys[r]=(U)w->extend_ids[w->extend_ptr[r+1]-1];
-    t->no_logits=0;t->plain=0;t->verifies=v;t->verify_rows=n;
+    t->early_end=0;t->keep_runs=0;t->keep_rows=0;t->no_logits=0;t->plain=0;t->verifies=v;t->verify_rows=n;
     t->batch=count;t->seed=!v;t->parity=parity;t->swa_rows=16*cfg->swa_pages;
     t->slots=cfg->slots;t->rows=m;
     return 0;
@@ -133,7 +133,7 @@ int dsv41_text_bind(const Dsv41TextBatch *t,uint64_t va,Dsv41Bind *b,
     g->row_ids[0]=W(groups[0]);g->row_ids[1]=W(groups[1]);g->mask=0;
     b->engram=g;
     /* plain: a seed-only dispatch (embed, head, exchange builders); batch 1 is unused without DSpark kernels */
-    d->batch=t->plain?1:t->seed?t->batch:t->verifies;d->parity=t->parity;d->capacity=t->swa_rows;
+    d->batch=t->plain?1:t->seed?(t->keep_runs?t->keep_runs:t->batch):t->verifies;d->parity=t->parity;d->capacity=t->swa_rows;
     b->draft=d;
     b->ext[B_DROPE]=W(rot);b->ext[B_DRUN]=W(runs);b->ext[B_DDIRECT]=W(direct);
     for(U j=0;j<3;j++){
@@ -141,7 +141,7 @@ int dsv41_text_bind(const Dsv41TextBatch *t,uint64_t va,Dsv41Bind *b,
         b->csr[j].total_tokens=(int)t->swa_rows;
     }
     b->csr[0].indptr_prefix=W(empty);b->csr[0].indices_prefix=W(extend_ids);b->csr[0].total_pages=0;
-    i->states=t->tails;i->slots=t->slots;i->runs=t->runs;i->count=t->batch;
+    i->states=t->tails;i->slots=t->slots;i->runs=t->runs;i->count=t->batch;i->keep_count=t->keep_runs;
     b->index=0;
 #undef W
     return 0;
@@ -162,6 +162,11 @@ int dsv41_text_finish(const Dsv41TextBatch *t,const Dsv41CompressionPlan *tails,
        t->verifies>t->batch || t->seed!=!t->verifies || t->verify_rows>t->rows ||
        t->no_logits>t->seed || (t->plain && (!t->seed || t->no_logits)) ||
        tails->ratio!=2 || tails->n_runs!=t->batch)return -1;
+    const U k_runs=t->keep_runs?t->keep_runs:t->batch;
+    const U n_top=t->keep_rows?t->keep_rows:t->rows;
+    if((!!t->keep_runs != !!t->keep_rows) ||
+       (t->keep_runs && (t->early_end || t->plain || t->keep_runs>=t->batch || t->keep_runs<t->verifies ||
+                         t->keep_rows>=t->rows || t->keep_rows<t->verify_rows)))return -1;
     Dsv41TextState states[DSV41_MAX_RUNS];
     Dsv41TextResult temp[DSV41_MAX_RUNS];
     for(U q=0;q<4;q++){
@@ -169,23 +174,26 @@ int dsv41_text_finish(const Dsv41TextBatch *t,const Dsv41CompressionPlan *tails,
         if(r->lamport_error || r->exchange_error)return -1;
         if(t->no_logits)continue;
         if(!r->top_ids || (!t->seed&&(!r->keep||!r->next)))return -1;
-        for(U k=0;k<t->rows;k++)if(r->top_ids[k]>=DSV41_HEAD_VOCAB || r->top_ids[k]!=result[0].top_ids[k])return -1;
+        for(U k=0;k<n_top;k++)if(r->top_ids[k]>=DSV41_HEAD_VOCAB || r->top_ids[k]!=result[0].top_ids[k])return -1;
     }
     const U *top=result[0].top_ids;
     for(U j=0;j<t->batch;j++){
         const Dsv41DraftRun run=t->wire.runs[j];
         const U seed=j>=t->verifies;
+        const U cut_run=j>=k_runs;
+        if(cut_run && !seed)return -1;
         if(!unchanged(t->live[j],t->before+j) || tails->prior[j]!=t->before[j].prior ||
            tails->verify[j]!=!seed || tails->start[j]!=run.first ||
            tails->start[j+1]!=run.first+run.width || !run.width || run.first>=t->rows ||
            run.width>t->rows-run.first)return -1;
+        if(!cut_run && run.first+run.width>n_top)return -1;
         U keep=seed?run.width:run.forced;
         if(!keep){
             keep=1;
             while(keep<run.width && t->tokens[run.first+keep]==top[run.first+keep-1])keep++;
         }
         if(keep>run.width)return -1;
-        temp[j]=(Dsv41TextResult){keep,{t->no_logits?UINT32_MAX:top[run.first+keep-1]},{0}};
+        temp[j]=(Dsv41TextResult){keep,{(t->no_logits || cut_run)?UINT32_MAX:top[run.first+keep-1]},{0}};
         if(!seed){
             for(U q=0;q<4;q++){
                 const U *next=result[q].next+j*6;

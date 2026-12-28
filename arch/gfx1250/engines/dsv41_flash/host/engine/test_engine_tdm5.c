@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
         snprintf(p, sizeof p, "%s/%s", argv[i], blob_name);
         real = slurp(p, &rsz);
     }
-    CHECK(real && rsz == 9976u, "real tdm5 blob not found or wrong size (%zu)", rsz);
+    CHECK(real && rsz == 10040u, "real tdm5 blob not found or wrong size (%zu)", rsz);
     if (!real) return 1;
 
     /* Copy plane family blobs or stand-ins into WORK_DIR, keeping only WORK_DIR for negative tests */

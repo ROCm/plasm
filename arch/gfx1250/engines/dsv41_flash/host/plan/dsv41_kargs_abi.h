@@ -14,6 +14,7 @@
 #include "../../hc/hc_src/dsv41_router.h"
 #include "dsv41_e24a_abi.h"            /* E2-4a (include path from the Makefile) */
 #include "dsv41_moe_abi.h"             /* E2-1 */
+#include "dsv41_moe_dn_shb_abi.h"      /* Item B-DN: 224 B Dsv41MoeDnSharedBArgs */
 
 #define DIM    5120u
 #define QLORA  1280u

@@ -62,6 +62,7 @@ typedef enum {
     K_MOE_GU_SH,      /* routed GU + implicit shared chunks (tasks n_tasks..n_tasks+ceil(M/16)-1, FP8 weights) */
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_MOE_MONO,       /* k_dsv41_moe_mono_m16_e384: router + routed GU / DN + shared expert + push in one launch (target layers) */
+    K_SELECT1,        /* k_dsv41_select1: all K_SELECT rounds of an index layer in one launch (index planner) */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -82,7 +83,24 @@ typedef enum {
     K_GEMM_ENG_256,   /* Engram LDS cluster TDM MXFP8 GEMM: m256n416f (M 513..1024) */
     K_GEMM_ENG_END = K_GEMM_ENG_128 + 2,
     K_GEMM_WOB_128X160 = K_GEMM_ENG_END, /* WO_B 128x160 K=256 cluster TDM c4x2 PUSH-only (M 513..1024) */
-    K_COUNT
+    K_GEMM_DPROJ_WK,  /* W_DPROJ (5120 x 15360, f32, EPI_NONE) cluster TDM c4x2 wide-K (DSV41_WIDEK_DRAFT) */
+    K_GEMM_ENG_N224,  /* W_ENG_WKV (25600 x 6144, bf16, EPI_NONE) 6-buf cluster TDM m128n224 (DSV41_WIDEK_DRAFT) */
+    K_GEMM_V3_K1_C1X1,/* c64 v3 K1 m32n64_k512_c1x1_nb5_coex: W_WQKV_A / W_COMP / W_DKV (M 97..256) */
+    K_GEMM_V3_K1_WOA, /* c64 v3 K1 m32n64_k512_c3x2_nb5 (cl=6): W_WO_A EPI_MXFP8 (M 97..256) */
+    K_GEMM_V3_K1_WOB, /* c64 v3 K1 m32n64_k512_c3x2_nb3 (cl=6): W_WO_B EPI_PUSH (M 97..256) */
+    K_GEMM_V3_K1_WQB, /* c64 v3 K1 m64n128_k256_c3x2_nb4_coex (cl=6): W_WQ_B EPI_QROPE (M 129..192, zero empty WGs) */
+    K_GEMM_V3_SH_DN,  /* c64 v3 m64n64_k128_c1x1_nb5_ntrt: W_SH_DN K=640 (M 97..384) */
+    K_GEMM_V3_DPROJ,  /* c64 v3 K16 m32n128_k512_c1x1_nb3_b: W_DPROJ K=15360 f32 (M 97..512) */
+    K_GEMM_V3_ENG,    /* c64 v3 K16 m64n128_k512_c1x1_nb2_c: W_ENG_WKV K=6144 bf16 (M 97..512) */
+    K_GEMM_V3_SH_GU,  /* c64 v3 fused W_SH_GU + clamped SwiGLU + pad -> B_SH_ACT (M 97..384, skips K_SWIGLU) */
+    K_GEMM_V3_END = K_GEMM_V3_SH_GU + 1,
+    K_GEMM_V5_M64N64 = K_GEMM_V3_END, /* c64 v5 cl=1 m64n64_k256_c1x1_nb3_nt: W_WQ_B (M 97..256), W_WO_B (M 257..384) */
+    K_GEMM_V5_M64N128, /* c64 v5 cl=1 m64n128_k256_c1x1_nb3_nt: W_WQ_B (M 257..384) */
+    K_GEMM_V5_M32N64,  /* c64 v5 cl=1 m32n64_k512_c1x1_nb3_nt: W_WQKV_A / W_DKV (M 257..384) */
+    K_GEMM_V5_END = K_GEMM_V5_M32N64 + 1,
+    K_GEMM_M1024_64 = K_GEMM_V5_END, /* opt-in DSV41_GEMM_M1024=1: m64n128_k128_nb4 (cl=8, LDS 105120, WQ_B 385..512, SH_DN 385..768) */
+    K_GEMM_M1024_128, /* opt-in DSV41_GEMM_M1024=1: m128n128_k128_nb4 (cl=8, LDS 144544, WQ_B 513..1024, SH_DN 769..1024) */
+    K_COUNT = K_GEMM_M1024_128 + 1
 } Dsv41Kernel;
 
 typedef enum {
@@ -111,6 +129,8 @@ typedef enum {
     B_GEMM_PART,      /* K_GEMM_C8 partial sums; size 0 (not in the arena) while the opt-in is off */
     B_QKV_F,          /* WQKV_A output [16][1792] f32 for K_WQB_IN: overwritten, never accumulated, never zeroed */
     B_MOE_SYNC,       /* K_MOE_MONO counters + error word: zero between launches; size 0 while the opt-in is off */
+    B_SEL_SYNC,       /* K_SELECT1 handshake: zero at init, self-resetting; size 0 while the opt-in is off */
+    B_SEL_PAIRS,      /* K_SELECT1 candidate pair scratch; size 0 while the opt-in is off */
     B_COUNT
 } Dsv41Buf;
 
@@ -182,6 +202,10 @@ typedef struct {
 /* On a seed append with no needed output, keep through the last KV write
  * in layer 39, then compute all main-context DSpark keys. No exchange. */
 #define PL_MID_PREFILL 32u
+#define PL_EARLY_END 64u  /* with PL_MID_PREFILL: the step ends after the window KV of the last layer that writes
+                           * long-context KV (dsv41_early_end_layer). No draft launches. Set per step by the engine */
+#define PL_EARLY_END_MIXED 128u /* Stage B mixed early end: layers 0..20 (through K_DUAL_QKV / K_WQB_IN) run M_hi rows,
+                                 * then trailing cuttable prompt rows drop and the rest of L20..L39 + head + draft run M_lo rows */
 #define PL_SEED_HEAD 16u  /* pure seed (prefill) step, M > 16: K_SEED_HEAD on the T run ends; the top
                               exchange compacts T rows; the engine sets it per step */
 #define PL_FUSE_ZERO 1u   /* no zero launches: accumulators are zeroed once at engine init and every
@@ -223,6 +247,22 @@ int  dsv41_launch_gu_bn96(const Dsv41Launch *l);
 void dsv41_kernels_use_gu_mid(int on);
 int  dsv41_gu_mid_enabled(void);
 int  dsv41_launch_gu_mid(const Dsv41Launch *l);
+/* opt-in (DSV41_MOE_GU_SH2=1, needs DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1):
+ * K_MOE_GU_SH launches with 17 <= l->M <= 96 run TDM-ring routed (3 WGs/task, N=32/wave) + 6-wave Split-K
+ * shared (18 WGs/shared-chunk, block 192, grid = sh * 18 + T * 3 WGs, same 160B Dsv41MoeGuSharedArgs):
+ *   - M 17..48: k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3.bin     (LDS 116224, sha 6dbbf1019b84)
+ *   - M 49..96: k_dsv41_moe_gu_w4a8_sh2_w15_s10_s2nb2_nt.bin (LDS  57344, sha d45c98eae1bc)
+ * Wins over DSV41_MOE_GU_MID at M 17..96. M <= 16 keeps BN96 or K4. H 5120 and I_local 576 only. */
+#define PL_GU_SH2_MIN_M   17u
+#define PL_GU_SH2_SPLIT_M 48u
+#define PL_GU_SH2_MAX_M   PL_MAX_M
+#define PL_GU_SH2_BLOCK   192u
+#define PL_GU_SH2_V5_LDS  116224u
+#define PL_GU_SH2_W15_LDS 57344u
+void dsv41_kernels_use_gu_sh2(int on);
+int  dsv41_gu_sh2_enabled(void);
+int  dsv41_launch_gu_sh2_v5(const Dsv41Launch *l);
+int  dsv41_launch_gu_sh2_w15(const Dsv41Launch *l);
 /* opt-in (DSV41_MONO_MOE=1): with PL_FUSE_MOE and PL_FUSE_SHARED, target layers (E 384, top 6) of a step with M in
  * PL_MOE_MONO_ROWS run k_dsv41_moe_mono_m16_e384.bin instead of router + K_MOE_GU_SH + K_MOE_DN_SH: one launch of 256
  * workgroups x 256 threads that also pushes the rows. PL_MOE_MONO_ROWS (bit M) holds the row counts the blob was checked
@@ -240,15 +280,51 @@ int  dsv41_launch_gu_mid(const Dsv41Launch *l);
 void dsv41_kernels_use_moe_mono(int on);
 int  dsv41_moe_mono_enabled(void);
 int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags);
+/* opt-in (DSV41_SELECT1=1, optional DSV41_SELECT1_MAX=7..384 default 256): the index planner replaces
+ * the K_SELECT rounds of each index layer by one K_SELECT1 launch (select1_min for wide c64 M=8..max,
+ * filling up to 252 WGs for M<=7). Steps above max_m or exceeding select1 score limits fall back cleanly
+ * to K_SELECT. Workgroups synchronize per task, so queue barriers must stay on (no overlap mode).
+ * Set before dsv41_arena_init. */
+#define PL_SEL1_BLOCK     256u
+#define PL_SEL1_LDS       87360u
+#define PL_SEL1_DEF_MAX_M 256u
+#define PL_SEL1_CAP_MAX_M 384u
+#define PL_SEL1_W3_MAX_M  1024u               /* the limit with DSV41_SELECT_W3_1024=1 */
+#define PL_SEL1_SYNC_TASK (72u * 8u)          /* 576 B/task */
+#define PL_SEL1_PAIR_TASK (256u * 24u * 8u)   /* 49,152 B/task */
+void     dsv41_kernels_use_select1(int on);
+void     dsv41_kernels_set_select1_max(uint32_t max_m);
+int      dsv41_select1_enabled(void);
+uint32_t dsv41_select1_max(void);
+uint64_t dsv41_select1_sync_bytes(uint32_t arena_max_m);
+uint64_t dsv41_select1_pairs_bytes(uint32_t arena_max_m);
+uint32_t dsv41_select1_max_wgs(uint32_t arena_max_m);
 /* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
 #define PL_GU_BIG_BLOCK 192u
 #define PL_GU_BIG_LDS   12288u
 void dsv41_kernels_use_gu_big(int on);
+/* opt-in (DSV41_MOE_GU_RUN=1 or 2, requires DSV41_MOE_GU_BIG=1): the M > PL_MAX_M routed GU runs
+ * k_dsv41_moe_gu_w4a8_run{1,2}_tile.bin: one 16-column tile per wave, 6 WGs/task (I_local/96).
+ * Same 112B arguments, 16xK128 tiled weights, and output bytes as the big_tile blob. */
+#define PL_GU_RUN1_LDS  43008u
+#define PL_GU_RUN2_LDS  85504u
+int  dsv41_kernels_use_gu_run(int mode);   /* 0 off, 1 or 2; -1: other value */
+int  dsv41_gu_run_mode(void);
+uint32_t dsv41_gu_big_lds(void);           /* LDS and workgroups per task of the blob that runs M > PL_MAX_M */
+uint32_t dsv41_gu_big_wgs(void);
 /* opt-in (DSV41_MOE_DN_BIG=1, requires DSV41_MOE_DN_TILE=1): routed K_MOE_DN M > PL_MAX_M (Mode 2)
  * runs k_dsv41_moe_dn_w4a8_k640_big_tile.bin (block 256, LDS 12288, 10 WGs/task). */
 #define PL_DN_BIG_BLOCK 256u
 #define PL_DN_BIG_LDS   12288u
 void dsv41_kernels_use_dn_big(int on);
+/* opt-in (DSV41_MOE_DN_RUN=1 or 2, requires DSV41_MOE_DN_BIG=1):
+ * 1 = k_dsv41_moe_dn_w4a8_run_tile.bin (d8 NT_RT opt, 160 VGPR),
+ * 2 = k_dsv41_moe_dn_w4a8_run_d6_tile.bin (d6 NT opt, 128 VGPR).
+ * Same 176B arguments, 16xK128 tiled weights, grid (10 WGs/task), block (256), and LDS (12288). */
+int  dsv41_kernels_use_dn_run(int mode);   /* 0 off, 1 (d8_ntrt_opt) or 2 (d6_nt_opt); -1: other value */
+int  dsv41_dn_run_mode(void);
+int  dsv41_dn_run_enabled(void);
+uint32_t dsv41_dn_big_lds(void);
 /* opt-in (DSV41_GEMM_BIG2D=1, requires DSV41_GEMM_PLANE=1): K_GEMM_M6 M > PL_MAX_M runs
  * k_dsv41_gemm_mxfp8_big2d.bin (64x128 tile, 8 waves = 256 threads, LDS 18960, N % 128 == 0). */
 #define PL_GEMM_BIG2D_BLOCK 256u
@@ -265,7 +341,8 @@ int dsv41_gemm_m32_enabled(void);
 /* opt-in (DSV41_GEMM_K4=1, requires DSV41_GEMM_PLANE=1): M in 65..96 (see PL_GEMM_MID_MIN_M) selected GEMMs run
  * k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32 tile, 8 waves = 256 thr, LDS 16384, ks=1).
  * Optional mask: bit0=W_WO_A, bit1=W_WQKV_A, bit2=W_COMP, bit3=W_WO_B (default 15 = these four), bit4=W_WQ_B
- * (off by default; replaces the M32X64 build for it; with DSV41_GEMM_K4_WIDE up to PL_GEMM_K4_WIDE_WQ_B rows). */
+ * (off by default; replaces the M32X64 build for it; with DSV41_GEMM_K4_WIDE up to PL_GEMM_K4_WIDE_WQ_B rows),
+ * bit5=W_SH_DN (32, off by default; with DSV41_GEMM_K4_WIDE up to PL_GEMM_K4_WIDE_LIMIT rows). */
 #define PL_GEMM_K4_BLOCK    256u
 #define PL_GEMM_K4_LDS      16384u
 void dsv41_kernels_use_gemm_k4(int on);
@@ -344,7 +421,22 @@ int dsv41_gemm_tdm5_mask(void);
 int dsv41_kernels_use_gemm_c512_mask(int mask);
 int dsv41_gemm_c512_mask(void);
 static inline int dsv41_kernel_is_c512(int k) { return k >= K_GEMM_C512_0 && k < K_GEMM_C512_END; }
-/* opt-in (DSV41_ENGRAM_BIGM=1, needs DSV41_GEMM_PLANE=1 and cluster packets): Engram W_ENG_WKV
+/* opt-in (DSV41_GEMM_M1024=1, needs DSV41_GEMM_PLANE=1, PL_FUSE_EPI and cluster packets):
+ * replaces the 83 remaining M=385..1024 big2d GEMMs (WQ_B 39x, SH_DN 39x, COMP 4x, DKV 1x) with cluster-TDM c512:
+ *   - WQ_B (EPI_QROPE): M 385..512 -> K_GEMM_M1024_64, M 513..1024 -> K_GEMM_M1024_128
+ *   - SH_DN (f32):      M 385..768 -> K_GEMM_M1024_64, M 769..1024 -> K_GEMM_M1024_128
+ *   - COMP (G=1/2):     M 385..1024 -> K_GEMM_C512_0 (m32n64_k256_c4x2, PL_G_PLANAR|PL_G_SHARED_X)
+ *   - DKV  (f32):       M 385..512 -> K_GEMM_C512_0, M 513..1024 -> K_GEMM_C512_1 */
+#define PL_GEMM_M1024_MIN_M       385u
+#define PL_GEMM_M1024_MAX_M       PL_MAX_M_BIG
+#define PL_GEMM_M1024_BLOCK       128u
+#define PL_GEMM_M1024_CLUSTER     8u
+#define PL_GEMM_M1024_LDS_64      105120u
+#define PL_GEMM_M1024_LDS_128     144544u
+void dsv41_kernels_use_gemm_m1024(int on);
+int  dsv41_gemm_m1024_enabled(void);
+static inline int dsv41_kernel_is_gemm_m1024(int k) { return k == K_GEMM_M1024_64 || k == K_GEMM_M1024_128; }
+/* opt-in (DSV41_ENGRAM_BIGM=1, on top of DSV41_GEMM_PLANE): Engram W_ENG_WKV
  * (25600 x 6144, BF16 output, ws not expanded) on the cluster TDM GEMMs
  * M 384..512 -> k_dsv41_gemm_mxfp8_bigm_m128n416f.bin; M 513..1024 -> k_dsv41_gemm_mxfp8_bigm_m256n416f.bin. */
 #define PL_ENG_BIGM_BLOCK     128u
@@ -369,6 +461,326 @@ static inline int dsv41_kernel_is_engram_bigm(int k) { return k >= K_GEMM_ENG_12
 #define PL_WOB_128X160_LDS     311616u
 void dsv41_kernels_use_wob_128x160(int on);
 int  dsv41_wob_128x160_enabled(void);
+/* opt-in (DSV41_WIDEK_DRAFT=1, on top of DSV41_GEMM_PLANE):
+ *   1. W_DPROJ (N=5120, K=15360, f32, EPI_NONE) for M in 97..1024 runs k_dsv41_gemm_mxfp8_wk_m64n128_c4x2.bin
+ *      (64x128 c4x2, block 128, cluster 8, LDS 233344, grid ceil(M/256) * 160 WGs; M <= 96 falls back).
+ *   2. W_ENG_WKV (N=25600, K=6144, bf16, EPI_NONE, 2 launches) for M in 97..512 runs
+ *      k_dsv41_gemm_mxfp8_bigm_m128n224_b6.bin (128x224 6-buf, block 128, cluster 2*ceil(M/128), LDS 308544,
+ *      grid 58 * cluster WGs; M <= 96 and M > 512 fall back cleanly).
+ *   3. Dense draft GEMMs (layers 40..42, 3 x 6 = 18 launches) run verified c512 / k4 winners where eligible
+ *      (W_WQ_B & W_WO_B -> c512_m64n128_ntrt @ M 129..256 / c512_m32n64 @ 128 / c512_m128n128 @ 257..512;
+ *       W_WO_A, W_WQKV_A, W_SH_GU -> c512_m32n64_base @ M 128..512; W_SH_DN -> m32x32_k4 @ M 97..384),
+ *      independent of DSV41_GEMM_C512 / DSV41_GEMM_K4_WIDE. Zero new weight layouts or arena buffers. */
+#define PL_WIDEK_DPROJ_MIN_M   (PL_MAX_M + 1u)
+#define PL_WIDEK_DPROJ_MAX_M   PL_MAX_M_BIG
+#define PL_WIDEK_DPROJ_BLOCK   128u
+#define PL_WIDEK_DPROJ_CLUSTER 8u
+#define PL_WIDEK_DPROJ_LDS     233344u
+#define PL_WIDEK_DPROJ_N       5120u
+#define PL_WIDEK_DPROJ_KP      15360u
+#define PL_WIDEK_DPROJ_N_CLUST 20u    /* 5120 / (128 * 2) = 20; 20 * 8 = 160 WGs per 256 rows */
+#define PL_WIDEK_ENG_MIN_M     (PL_MAX_M + 1u)
+#define PL_WIDEK_ENG_MAX_M     PL_ENG_BIGM_SPLIT_M   /* 512: kernel enforces S = ceil(M/128) <= 4 */
+#define PL_WIDEK_ENG_BLOCK     128u
+#define PL_WIDEK_ENG_LDS       308544u
+#define PL_WIDEK_ENG_N_CLUST   58u    /* ceil(25600 / (2 * 224)) = 58 */
+void dsv41_kernels_use_widek_draft(int on);
+int  dsv41_widek_draft_enabled(void);
+/* opt-in (DSV41_C64_V3=1, on top of DSV41_GEMM_PLANE):
+ * Wires all verified 0-ULP zero-split-K c64 v3 winners (8 dense/fused GEMMs, c38/c15 routers,
+ * seam4c TDM_FN, top/base tx4 LM heads, MoE GU W6 + DN W4 TDM-ring, dqkv_v5_dpp, iqw_ms3_b256,
+ * index_h32_w3_wg128, csa2_dpp_coex, idx_key_v2_coex). Zero new weight layouts or arena buffers. */
+#define PL_V3_MIN_M           (PL_MAX_M + 1u)
+#define PL_V3_GEMM_MAX_M      256u
+#define PL_V3_WQB_MIN_M       129u
+#define PL_V3_WQB_MAX_M       192u
+#define PL_V3_SH_MAX_M        384u
+#define PL_V3_K16_MAX_M       512u
+#define PL_V3_ROUTER_MAX_M    256u
+#define PL_V3_HEAD_MAX_M      256u
+#define PL_V3_BASE_MAX_M      160u
+#define PL_V3_GEMM_BLOCK      128u
+#define PL_V3_K1_C1X1_LDS     253760u
+#define PL_V3_K1_WOA_LDS      253760u
+#define PL_V3_K1_WOB_LDS      154432u
+#define PL_V3_K1_WQB_LDS      211584u
+#define PL_V3_SH_DN_LDS       97600u
+#define PL_V3_DPROJ_LDS       265728u
+#define PL_V3_ENG_LDS         233472u
+#define PL_V3_SH_GU_LDS       253760u
+#define PL_V3_RT_C38_LDS      314896u
+#define PL_V3_RT_C15_LDS      140816u
+#define PL_V3_SEAM_TG4C_LDS   81312u
+#define PL_V3_HEAD_BLOCK      1024u
+#define PL_V3_HEAD_LDS        270336u
+#define PL_V3_BASE_BLOCK      512u
+#define PL_V3_BASE_LDS        270336u
+#define PL_V3_GU_LDS          79872u
+#define PL_V3_DN_LDS          94208u
+#define PL_V3_DQKV_LDS        16u
+#define PL_V3_IQW_BLOCK       256u
+#define PL_V3_IQW_LDS         40960u
+#define PL_V3_H32_BLOCK       128u
+#define PL_V3_CSA2_LDS        16u
+#define PL_V3_IKEY_LDS        4224u
+void dsv41_kernels_use_c64_v3(int on);
+int  dsv41_c64_v3_enabled(void);
+static inline int dsv41_kernel_is_v3_gemm(int k) { return k >= K_GEMM_V3_K1_C1X1 && k < K_GEMM_V3_END; }
+static inline int dsv41_kernel_is_v3_cl6(int k)  { return k == K_GEMM_V3_K1_WOA || k == K_GEMM_V3_K1_WOB || k == K_GEMM_V3_K1_WQB; }
+int  dsv41_launch_router_v3_c38(const Dsv41Launch *l);
+int  dsv41_launch_router_v3_c15(const Dsv41Launch *l);
+int  dsv41_launch_seam_v3(const Dsv41Launch *l);
+int  dsv41_launch_head_v3(const Dsv41Launch *l);
+int  dsv41_launch_base_v3(const Dsv41Launch *l);
+int  dsv41_launch_moe_gu_v3(const Dsv41Launch *l);
+int  dsv41_launch_moe_dn_v3(const Dsv41Launch *l);
+int  dsv41_launch_dqkv_v3(const Dsv41Launch *l);
+int  dsv41_launch_iqw_v3(const Dsv41Launch *l);
+int  dsv41_launch_h32_v3(const Dsv41Launch *l);
+int  dsv41_launch_csa2_v3(const Dsv41Launch *l);
+int  dsv41_launch_ikey_v3(const Dsv41Launch *l);
+/* opt-in (DSV41_C64_V4=1, needs DSV41_C64_V3=1, DSV41_GEMM_PLANE=1 and cluster packets):
+ * Wires all 4 verified 0-ULP c64 v4 winners on top of v3:
+ *   1. Lock-free 2-launch select2 s2_c32_q12_bw (M <= select1_max, cap 384; Pass 1 filter LDS 12336 + Pass 2 root LDS 12616)
+ *   2. MoE GU N=32 b128 TDM-ring (M > 256, T*3 WGs, blk 192, LDS 99328; keeps v3 GU W6 at M <= 256)
+ *   3. MoE DN b128 STH=4 TDM-ring (M > 96, T*10 WGs drop-in, blk 256, LDS 104448)
+ *   4. Index Score H32 p2 hybrid w3_c4_vopd (phase 2 layers 24,28,32,36, blk 32, LDS 0, grid >> 2, tile_shift - 2;
+ *      keeps v3 w3_wg128_xrow on p0/p1)
+ * Zero new weight layouts or arena buffers (memcmp(arena_off, arena_on) == 0). */
+#define PL_V4_SEL2_FILTER_LDS 12336u
+#define PL_V4_SEL2_ROOT_LDS   12616u
+#define PL_V4_GU_V3_MAX_M     256u
+#define PL_V4_GU_LDS          99328u
+#define PL_V4_GU_WGS          3u
+#define PL_V4_DN_LDS          104448u
+#define PL_V4R1_DN_LDS        71680u
+#define PL_V4_H32_P2_BLOCK    32u
+void dsv41_kernels_use_c64_v4(int on);
+int  dsv41_c64_v4_enabled(void);
+int  dsv41_launch_sel2_filter_v4(const Dsv41Launch *l);
+int  dsv41_launch_sel2_root_v4(const Dsv41Launch *l);
+int  dsv41_launch_moe_gu_v4(const Dsv41Launch *l);
+int  dsv41_launch_moe_dn_v4(const Dsv41Launch *l);
+int  dsv41_launch_h32_v4(const Dsv41Launch *l);
+/* opt-in (DSV41_C64_V5=1, needs DSV41_C64_V4=1, DSV41_C64_V3=1, DSV41_GEMM_PLANE=1 and cluster packets):
+ * Wires the v5 kernels on top of v4:
+ *   - Dense GEMMs (cl=1, zero K_GEMM_V3_K1_WQB dispatches): m64n64_nb3_nt (WQ_B 97..256, WO_B 257..384),
+ *     m64n128_nb3_nt (WQ_B 257..384), m32n64_k512_nb3_nt (WQKV_A & W_DKV 257..384), lifted c3x2_nb3 (WO_A & W_COMP 257..384)
+ *   - Routers: c47_16x48_nt (main E=384 M 97..384), c51_16x16_nt (draft E=128 M 80..320)
+ *   - Head Wide W2 lifted: top_head_v3_192 M<=384, base_head_v3_160 M<=320
+ *   - HC Seam tg4c_v3 lifted: M<=384
+ *   - MoE GU N=32 T*3: gu_w12_n32_s2nb3 (M 97..256, LDS 116224) + gu_w10_n32_s2nb2 (M 257..384, LDS 91648)
+ *   - Attention: attn_inv_v5_nt (0-ULP bit-exact drop-in for all K_ATTN_INV) */
+#define PL_V5_GEMM_MAX_M          384u
+#define PL_V5_GEMM_M64N64_LDS     111936u
+#define PL_V5_GEMM_M64N128_LDS    154880u
+#define PL_V5_GEMM_M32N64_LDS     154432u
+#define PL_V5_RT_C47_LDS          278544u
+#define PL_V5_RT_C51_LDS          139280u
+#define PL_V5_RT_MAIN_MAX_M       384u
+#define PL_V5_RT_DRAFT_MIN_M      80u
+#define PL_V5_RT_DRAFT_MAX_M      320u
+#define PL_V5_HEAD_MAX_M          384u
+#define PL_V5_BASE_MAX_M          320u
+#define PL_V5_SEAM_MAX_M          384u
+#define PL_V5_GU_NB3_LDS          116224u
+#define PL_V5_GU_NB2_LDS          91648u
+#define PL_V5_GU_NB3_MAX_M        256u
+#define PL_V5_GU_NB2_MAX_M        384u
+#define PL_V5_ATTN_INV_LDS        152576u
+void dsv41_kernels_use_c64_v5(int on);
+int  dsv41_c64_v5_enabled(void);
+static inline int dsv41_kernel_is_v5_gemm(int k) { return k >= K_GEMM_V5_M64N64 && k < K_GEMM_V5_END; }
+int  dsv41_launch_router_v5_c47(const Dsv41Launch *l);
+int  dsv41_launch_router_v5_c51(const Dsv41Launch *l);
+int  dsv41_launch_moe_gu_v5_nb3(const Dsv41Launch *l);
+int  dsv41_launch_moe_gu_v5_nb2(const Dsv41Launch *l);
+int  dsv41_launch_attn_inv_v5(const Dsv41Launch *l);
+/* opt-in independent switches (DEFAULT OFF = 0, each requires DSV41_C64_V5=1):
+ *   - DSV41_ROUTER_V6_R2=1:     Router r6_16x48 (102d16635e25, LDS 308240, main E=384 M 97..384)
+ *   - DSV41_SEAM_V6_PACK=1:     HC Seam tg4c_v6_pack2 (592d435cd8d4, LDS 81312, all tg4c launches M 65..384)
+ *   - DSV41_MOE_GU_V6C_REAL=1:  Real-routing MoE GU schedule M 1..384 + 1024 (1-3 tile_w32, 4-63 v5_s2nb3,
+ *                               64-160 w15_s10_s2nb2_nt, 161-320 and 1024 w15_s10_s1nb3_nt, 321-384 w15_s10_s2nb3_ntrt,
+ *                               385-1023 v4)
+ *   - DSV41_MOE_DN_V6C_LOWM=1:  MoE DN v4_b128 extended down to M 17..96 (M<=16 keeps Mode 3 / k640_w32) */
+#define PL_V6_RT_R2_LDS           308240u
+#define PL_V6_SEAM_PACK_LDS       81312u
+#define PL_V6C_GU_MIN_M           4u
+#define PL_V6C_GU_NB3_MAX_M       63u
+#define PL_V6C_GU_S2NB2_MAX_M     160u
+#define PL_V6C_GU_S1NB3_MAX_M     320u
+#define PL_V6C_GU_S2NB3_MAX_M     384u
+#define PL_V6C_GU_S2NB2_LDS       57344u
+#define PL_V6C_GU_S1NB3_LDS       45056u
+#define PL_V6C_GU_S2NB3_LDS       81920u
+#define PL_V6C_DN_MIN_M           17u
+/* opt-in select2 (needs DSV41_C64_V4=1):
+ *   - DSV41_SELECT_W3=1: w3_top3_c32_q12 filter (d0019a03d716, LDS 20592) + w3_root (78e5bb114f48, LDS 20864). */
+#define PL_W3_SEL2_FILTER_LDS     20592u
+#define PL_W3_SEL2_ROOT_LDS       20864u
+void dsv41_kernels_use_select_w3(int on);
+int  dsv41_select_w3_enabled(void);
+/* DSV41_SELECT_W3_1024=1 (needs DSV41_SELECT_W3=1 and DSV41_SELECT1=1): the two W3 kernels also select in steps of 385 to
+ * 1,024 rows, in place of the K_SELECT rounds. The kernels have no row limit. The row limit is then PL_SEL1_W3_MAX_M whatever
+ * DSV41_SELECT1_MAX says; that setting still ends at 384. The arena of each GPU grows by 64 MB (640 rows, 49,728 B, twice). Set before dsv41_arena_init. */
+void dsv41_kernels_use_select_w3_1024(int on);
+int  dsv41_select_w3_1024_enabled(void);
+/* DSV41_SELECT_MIXED=1 (needs DSV41_SELECT_W3=1 and DSV41_SELECT1=1): which layers of a step use the W3 pair in place of the K_SELECT rounds.
+ * Without it one row the pair cannot take sends all rows of the layer back to the rounds: more than 262,144 keys, or no block task in layers 20..36.
+ *   - a task may have up to 589,824 keys (12 loads a thread, 48 groups; the kernels keep no bit a key);
+ *   - layer 20: rows of at most 16,384 tokens go without a block task;
+ *   - all rows at or below 16,384 tokens: W3 in layers 20..36, and the rounds (one launch) in layers 2, 8, 14.
+ * A row above 589,824 keys, or one with no more keys than winners, still keeps the rounds. */
+void dsv41_kernels_use_select_mixed(int on);
+int  dsv41_select_mixed(void);
+/* DSV41_SELECT_W3_FULL=1 (needs DSV41_SELECT_MIXED=1, DSV41_SELECT_W3=1, DSV41_SELECT1=1):
+ * Eliminates W3 select2 fallbacks for BOTH short rows (1 <= n <= k, NULL scores, exact identity emit)
+ * and long rows (589,824 < n <= 1,048,576 via second filter blob q22_s_filter routed on round=2).
+ * Blobs: q12_s_filter (6a7bf289d102, LDS 20592), q22_s_filter (f157feb57fc7, LDS 20592), s_root (b956ac92f02c, LDS 20864). */
+void dsv41_kernels_use_select_w3_full(int on);
+int  dsv41_select_w3_full_enabled(void);
+int  dsv41_launch_sel2_filter_w3(const Dsv41Launch *l);
+int  dsv41_launch_sel2_filter_w3_q22(const Dsv41Launch *l);
+int  dsv41_launch_sel2_root_w3(const Dsv41Launch *l);
+/* DSV41_MOE_DN_V4R1=1 (needs DSV41_C64_V4=1, DSV41_MOE_DN_BIG=1, DSV41_MOE_DN_TILE=1):
+ * Drop-in 4-WG/CU (32 waves/CU, LDS 71680) MoE DN v4r1_s2nb3 (fa72bb78cb9f, 5832 B) replacing v4_b128 on all big_dn steps. */
+void dsv41_kernels_use_moe_dn_v4r1(int on);
+int  dsv41_moe_dn_v4r1_enabled(void);
+/* DSV41_DRAFT_FUSE_SH=1 (needs PL_FUSE_SHARED): decide PL_FUSE_SHARED per layer group
+ * (target M <= PL_MAX_M vs draft 5*batch <= PL_MAX_M) instead of step-wide, so draft L40..42 keep the
+ * fused shared expert (K_MOE_GU_SH + K_MOE_DN_SH) whenever draft rows <= 96 even when target M > 96,
+ * and target L0..39 keep it whenever target M <= 96 even when draft rows > 96. */
+void dsv41_kernels_use_draft_fuse_sh(int on);
+int  dsv41_draft_fuse_sh_enabled(void);
+/* DSV41_MOE_DN_SH_M384=1 (needs PL_FUSE_SHARED, DSV41_C64_V4=1, DSV41_MOE_DN_BIG=1,
+ * DSV41_MOE_DN_TILE=1, DSV41_MOE_DN_V4R1=1): target layers L0..39 with 97 <= M <= 384 keep SH_GU
+ * writing B_SH_ACT (preserving PAIR_RT_SHGU), drop standalone SH_DN, run fused K_MOE_DN_SH
+ * (k_dsv41_moe_dn_w4a8_v4r1_s2nb3_sh1.bin, ca3962a1feb2, 10308 B, block 256, LDS 71680, karg 224 B
+ * Dsv41MoeDnSharedBArgs reading B_SH_ACT), and switch AR_PUSH from 2-buf to 1-buf (B_MOE_OUT only).
+ * Orthogonal to DSV41_DRAFT_FUSE_SH (draft L40..42 untouched unless DSV41_DRAFT_FUSE_SH=1). */
+#define PL_MOE_DN_SH_M384_MAX_M 384u
+#define PL_MOE_DN_SH_M384_BLOCK 256u
+#define PL_MOE_DN_SH_M384_LDS   71680u
+#define PL_MOE_DN_SH_M384_KARG  224u
+void dsv41_kernels_use_moe_dn_sh_m384(int on);
+int  dsv41_moe_dn_sh_m384_enabled(void);
+int  dsv41_launch_moe_dn_sh_m384(const Dsv41Launch *l);
+void dsv41_kernels_use_moe_gu_exit(int on);
+int  dsv41_moe_gu_exit_enabled(void);
+void dsv41_kernels_use_router_v6_r2(int on);
+int  dsv41_router_v6_r2_enabled(void);
+void dsv41_kernels_use_seam_v6_pack(int on);
+int  dsv41_seam_v6_pack_enabled(void);
+void dsv41_kernels_use_moe_gu_v6c_real(int on);
+int  dsv41_moe_gu_v6c_real_enabled(void);
+void dsv41_kernels_use_moe_dn_v6c_lowm(int on);
+int  dsv41_moe_dn_v6c_lowm_enabled(void);
+int  dsv41_c64_v6_enabled(void);
+int  dsv41_launch_router_v6_r2(const Dsv41Launch *l);
+int  dsv41_launch_seam_v6(const Dsv41Launch *l);
+/* opt-in, DEFAULT OFF, each requires DSV41_C64_V5=1:
+ *   - DSV41_PUSH_NT=1:       M > 96: the kernels that push into the inboxes use th:TH_STORE_NT stores (same scope, same values).
+ *   - DSV41_SEAM_V7_BF16=1:  every tg4c launch (M 65..384) uses the seam build that reads the mix weights fn as BF16. Wins over
+ *                            DSV41_SEAM_V6_PACK. Blob and fn pointer both follow dsv41_launch_seam_v7. */
+#define PL_V7_SEAM_BF16_LDS       81312u
+#define PL_PUSH_NT_KERNELS        5
+void dsv41_kernels_use_push_nt(int on);
+int  dsv41_push_nt_enabled(void);
+int  dsv41_launch_push_nt(const Dsv41Launch *l);     /* 0: no; else 1 + index of the build */
+/* DSV41_SEAM_SMALL_NT=1 (needs DSV41_PUSH_NT=1, DSV41_SEAM_V6_PACK=1 and DSV41_SEAM_TG4C=1), steps and draft steps of 17..96 rows:
+ *   - every push runs a build with NT stores: ar_push that of DSV41_PUSH_NT, WO_B one of three (whole lines, K_GEMM_K4, K_GEMM_C512_0), each equal to
+ *     its kernel but for the hint of the far stores;
+ *   - the seams of 49..64 rows run tg4c pack2 in place of tg1_v2; with DSV41_SEAM_V7_BF16=1 those of 17..64 rows run tg4c_v7_bf16.
+ * The two belong together: pack2 only pays behind a push with the hint. */
+#define PL_SEAM_SMALL_MIN_M       17u
+#define PL_SEAM_SMALL_PACK2_MIN_M 49u
+void dsv41_kernels_use_seam_small_nt(int on);
+int  dsv41_seam_small_nt_enabled(void);
+/* DSV41_SEAM_S4 (DEFAULT 0, requires DSV41_SEAM_SMALL_NT=1): 1 = the seams of 17..PL_SEAM_S4_MAX_M rows with four pushes and mix weights run
+ * hc_seam_s4 (ten groups of 288 threads per four rows, one group a CU), same bits as pack2; the Engram halves, the final seam and more rows run pack2.
+ * 2 = the same with BF16 mix weights: hc_seam_s4_bf16, else tg4c_v7_bf16; it turns DSV41_SEAM_V7_BF16 on. */
+#define PL_SEAM_S4_MAX_M          72u
+#define PL_SEAM_S4_BLOCK          288u
+#define PL_SEAM_S4_LDS            241024u
+#define PL_SEAM_S4_BF16_LDS       195968u
+void dsv41_kernels_use_seam_s4(int mode);
+int  dsv41_seam_s4_mode(void);
+int  dsv41_launch_seam_s4(const Dsv41Launch *l);         /* 0: no; 1 F32, 2 BF16 */
+#define PL_WOB_SMALL_NT_KERNELS   3
+int  dsv41_launch_wob_small_nt(const Dsv41Launch *l);    /* 0: no; else 1 + index of the build */
+/* DSV41_PUSH_ST16=1, on top of DSV41_C64_V5: every ar_push of 97 rows or more (target, embedding, draft) runs
+ * k_dsv41_ar_push_st16: 16 bytes a lane in place of 4, a quarter of the workgroups. Its stores have the NT hint, with and without DSV41_PUSH_NT.
+ * Code and grid must change together: the 4-byte kernel on the small grid would leave 3 of 4 rows out. dsv41_plan_check compares them. */
+void dsv41_kernels_use_push_st16(int on);
+int  dsv41_push_st16_enabled(void);
+int  dsv41_launch_push_st16(const Dsv41Launch *l);
+uint32_t dsv41_ar_push_wgs(const Dsv41Launch *l);
+void dsv41_kernels_use_seam_v7_bf16(int on);
+int  dsv41_seam_v7_bf16_enabled(void);
+int  dsv41_launch_seam_v7(const Dsv41Launch *l);
+/* opt-in router r7_mc4 (on top of DSV41_C64_V5):
+ *   - DSV41_ROUTER_V6F_R7=1: Router r7_mc4 (02af2ba56e19, M 257..384, cluster=4,
+ *     block=256|(4<<16), grid_wgs=32*ceil(M/64), LDS 308240; r6 below). */
+#define PL_V6F_RT_R7_MIN_M        257u
+#define PL_V6F_RT_R7_MAX_M        384u
+#define PL_V6F_RT_R7_LDS          308240u
+#define PL_V6F_RT_R7_CLUSTER      4u
+void dsv41_kernels_use_router_v6f_r7(int on);
+int  dsv41_router_v6f_r7_enabled(void);
+int  dsv41_launch_router_v6f_r7(const Dsv41Launch *l);
+/* DSV41_ROUTER_M1024=1 (on top of DSV41_C64_V5): target layers (0..39) in steps above PL_V5_RT_MAIN_MAX_M = 384 rows, in place of
+ * router_v3 (385..1023) and router_v3_kt64 (1024):
+ *   385..512   r4 (31eebf520248), 16 rows x 48 experts a group, LDS 308240. Its fast path needs at most 256 groups = 512 rows.
+ *   513..1024  p_d3 (fa4f3b6e9b9f), 32 rows x 48 experts, 8 groups a tile, tiles rounded up to 4, clusters of 4, LDS 327184. 256 groups at 1,024 rows:
+ *              one on every CU, so nothing may run beside it. Scratch behind the scores in B_ROUTER_PART: 3072 + 6144 x tiles of the 7 x 384 x M words.
+ * Counters 1 + ceil(M/16) at most, 33 of the 96 u32 at KC_ROUTER. The engine gives the launch and the one behind it (which reads the task list and
+ * n_tasks) a normal barrier in every mode. Returns 0, 4 or 32 (rows a tile of p_d3). */
+#define PL_RT_M1024_MIN_M         385u
+#define PL_RT_M1024_R4_MAX_M      512u
+#define PL_RT_R4_LDS              308240u
+#define PL_RT_P_LDS               327184u
+#define PL_RT_P_CLUSTER           4u
+void dsv41_kernels_use_router_m1024(int on);
+int  dsv41_router_m1024_enabled(void);
+int  dsv41_launch_router_m1024(const Dsv41Launch *l);
+/* opt-in (on top of DSV41_C64_V5):
+ *   - DSV41_ROUTER_R6M17=1: target layers (0..39), M 17..96: router r6 with its fast path from 17 rows on (e357ad4543b4),
+ *     block 256, grid_wgs = 8*ceil(M/16), LDS 308240, counters as router_fast (1 + ceil(M/16) u32). Wins over DSV41_ROUTER_FAST and
+ *     DSV41_ROUTER_FAST_PRIVATE there. Draft layers and M <= 16 stay with DSV41_ROUTER_FAST or the default. */
+#define PL_R6M17_MIN_M            17u
+#define PL_R6M17_MAX_M            96u
+#define PL_R6M17_LDS              308240u
+void dsv41_kernels_use_router_r6m17(int on);
+int  dsv41_router_r6m17_enabled(void);
+int  dsv41_launch_router_r6m17(const Dsv41Launch *l);
+/* opt-in (on top of DSV41_C64_V5):
+ *   - DSV41_ROUTER_S8=1: target layers (0..39), M 17..96: split-K8 cluster-8 router r9_s8v2_64x32
+ *     (0bee33655985), block 256, grid_wgs = 96*ceil(M/64), cluster 8, LDS 130560, counters [0..1]
+ *     in KC_ROUTER (zeroed at init, self-reset to 0). Normal barriers on both sides (nothing runs
+ *     beside it because cluster 0 polls counter[0]). Wins over ROUTER_R6M17 / ROUTER_FAST at M 17..96. */
+#define PL_RT_S8_MIN_M            17u
+#define PL_RT_S8_MAX_M            96u
+#define PL_RT_S8_LDS              130560u
+#define PL_RT_S8_CLUSTER          8u
+void dsv41_kernels_use_router_s8(int on);
+int  dsv41_router_s8_enabled(void);
+int  dsv41_launch_router_s8(const Dsv41Launch *l);
+/* opt-in (needs DSV41_ROUTER_M1024=1 and DSV41_MOE_GU_R32=1):
+ *   - DSV41_ROUTER_SORT4=1: zero-LDS 4-bucket descending DPP task sort (8+/4..7/2..3/1) for target
+ *     layers M 385..512 (r4_sort4 26276ecae8c2, LDS 308240) and M 513..1024 (p_d3_sort4 5bdaade17e97,
+ *     LDS 327184, cluster 4). Same packet shape and barriers as ROUTER_M1024; returns 0, 4 or 32. */
+void dsv41_kernels_use_router_sort4(int on);
+int  dsv41_router_sort4_enabled(void);
+int  dsv41_launch_router_sort4(const Dsv41Launch *l);
+int  dsv41_launch_moe_gu_v6c_s2nb2(const Dsv41Launch *l);
+/* DSV41_MOE_GU_M1024=1 (needs DSV41_MOE_GU_V6C_REAL=1): s1nb3 at 385..480 rows, s2nb3 (_ntrt) at 960..1024 rows; v4 stays between.
+ * Without it: v4 at 385..1023, s1nb3 at 1024. The ranges are the timed ones; the rows from 481 to 511 were not timed. */
+#define PL_GU_M1024_S1NB3_MAX_M   480u
+#define PL_GU_M1024_S2NB3_MIN_M   960u
+void dsv41_kernels_use_moe_gu_m1024(int on);
+int  dsv41_moe_gu_m1024_enabled(void);
+int  dsv41_launch_moe_gu_v6c_s1nb3(const Dsv41Launch *l);
+int  dsv41_launch_moe_gu_v6c_s2nb3(const Dsv41Launch *l);
 /* opt-in (DSV41_GEMM_TDM=mask, needs DSV41_GEMM_PLANE=1): GEMMs of the masked weights that read the n32k4
  * weight scales (dsv41_ws_n32k4.h). bit0 W_WQKV_A, bit1 W_WQ_B, bit2 W_WO_A, bit3 W_WO_B.
  * One table row = one blob with its packet shape and M range. To plug a kernel in, edit only its row (or
@@ -400,6 +812,12 @@ int dsv41_kernels_use_gemm_tdm_mask(int mask);
 /* the same with an explicit table, for tests of bad tables only (plans always use dsv41_gemm_tdm) */
 int dsv41_gemm_tdm_apply(const Dsv41GemmTdm *t, int mask);
 int dsv41_gemm_tdm_mask(void);
+/* DSV41_WOB_PUSH, DEFAULT 0. Only where K_GEMM_TDM runs WO_B (17..64 rows). The kernel cuts every 128 B line of the inbox in four far stores of 32 B. 1: the kernel writes f32 into B_PARTIAL and K_AR_PUSH sends it.
+ * 2: another build of the kernel puts its rows together in LDS and sends whole lines (dsv41_launch_wob_line). */
+#define PL_WOB_PUSH_MAX 2u
+int  dsv41_kernels_use_wob_push(int mode);           /* 0, or -1: not a mode of this build */
+int  dsv41_wob_push_mode(void);
+int  dsv41_launch_wob_line(const Dsv41Launch *l);
 static inline int dsv41_kernel_is_tdm(int k) { return k >= K_GEMM_TDM0 && k < K_GEMM_TDM_END; }
 int dsv41_gemm_m16_inreg_enabled(void);
 /* opt-in (DSV41_ROUTER_BIG_V2=1): K_ROUTER M > PL_MAX_M runs k_dsv41_router_big_v2.bin
@@ -418,6 +836,17 @@ void dsv41_kernels_use_router_bf16_tdm(int on);
 int dsv41_router_bf16_tdm_enabled(void);
 int dsv41_router_v3_enabled(void);
 unsigned dsv41_launch_router_kt(const Dsv41Launch *l);
+/* opt-in (DSV41_ROUTER_16X16=1, requires DSV41_ROUTER_V3=1): target K_ROUTER for PL_MAX_M < M <= max_m
+ * (default PL_ROUTER_16X16_MAX_M = 256, override DSV41_ROUTER_16X16_MAX in 97..1024) runs
+ * k_dsv41_router_16x16_tdm128_lf.bin (c7 16x16 BF16 TDM128, 100% lock-free, grid ceil(M/16)*(E/16),
+ * block 256, LDS 140816, exact 96B Dsv41RouterArgs, counters [0..ceil(M/16)] inside KC_ROUTER's 96 u32).
+ * Draft layers (E=128) keep V3; M > max_m keeps kt128/kt64/V3. */
+#define PL_ROUTER_16X16_LDS   140816u
+#define PL_ROUTER_16X16_MAX_M 256u
+void dsv41_kernels_use_router_16x16(int on, uint32_t max_m);
+int  dsv41_router_16x16_enabled(void);
+uint32_t dsv41_router_16x16_max(void);
+int  dsv41_launch_router_16x16(const Dsv41Launch *l);
 /* opt-in (DSV41_ROUTER_FAST=1): K_ROUTER (17 <= M <= 96) runs k_dsv41_router_fast.bin
  * (ceil(M/16) * (E/16) WGs, block 256, LDS 49592, 7 u32 counters) and K_ROUTER_M16 (M <= 16)
  * runs k_dsv41_router_fast_m16.bin ((E/16) WGs, block 256, LDS 11912, 1 u32 counter). */
@@ -504,10 +933,13 @@ int dsv41_seam_tg8_enabled(void);
  * bit-identical to the tg8 build). The range wins over tg8. */
 #define PL_SEAM_TG4C_MIN_M 64u
 #define PL_SEAM_TG4C_MAX_M 96u
+#define PL_SEAM_TG4C_WIDE_MAX_M 256u
 #define PL_SEAM_TG4C_LDS   29076u
 /* Server WIDE preset. The normal TG8 ceiling remains independent. */
 #define PL_SEAM_WIDE_TG8_MAX_M 224u
 void dsv41_kernels_use_seam_tg4c(int on);
+void dsv41_kernels_set_seam_tg4c_max(uint32_t max_m);
+uint32_t dsv41_seam_tg4c_max(void);
 int dsv41_launch_tg4c(const Dsv41Launch *l);
 int dsv41_seam_tg4c_enabled(void);
 /* opt-in (DSV41_SEAM_WIDE=1, needs DSV41_SEAM_PUSH=1): the ordinary seam launches (four Lamport sources, stream, mixes and
@@ -517,6 +949,57 @@ int dsv41_seam_tg4c_enabled(void);
 void dsv41_kernels_use_seam_wide(int on);
 int dsv41_launch_seam_wide(const Dsv41Launch *l);
 int dsv41_seam_wide_enabled(void);
+
+/* opt-in (DSV41_SEAM16=1, needs DSV41_SEAM_PUSH=1 and cluster-packet runtime):
+ * the 77 ordinary K_HC_SEAM launches (!first, !final, excludes Engram POST/MIX) at M 385..1024 run:
+ *   - M 385..768:  k_dsv41_hc_seam_s16_n2_push.bin (block 256, cluster 10, LDS 122368, grid ceil(M/16)*10)
+ *   - M 769..1024: k_dsv41_hc_seam_s16_n5_push.bin (block 640, cluster  4, LDS 305152, grid ceil(M/16)*4)
+ * Barrier behind the preceding push stays (en_lp_pair rejects M > PL_MAX_M and seam16). */
+#define PL_SEAM16_MIN_M       385u
+#define PL_SEAM16_N2_MAX_M    768u
+#define PL_SEAM16_N5_MIN_M    769u
+#define PL_SEAM16_MAX_M       1024u
+#define PL_SEAM16_N2_BLOCK    256u
+#define PL_SEAM16_N2_CLUSTER  10u
+#define PL_SEAM16_N2_LDS      122368u
+#define PL_SEAM16_N5_BLOCK    640u
+#define PL_SEAM16_N5_CLUSTER  4u
+#define PL_SEAM16_N5_LDS      305152u
+void dsv41_kernels_use_seam16(int on);
+int  dsv41_seam16_enabled(void);
+int  dsv41_launch_seam16(const Dsv41Launch *l);   /* 0=no, 2=n2 (385..768), 5=n5 (769..1024) */
+/* opt-in (DSV41_SEAM16_BF16=1, needs DSV41_SEAM_PUSH=1, cluster-packet runtime, and BF16 fn):
+ * the 77 ordinary K_HC_SEAM launches at M 385..1024 run BF16 b1d2 WMMA mix builds (same block/cluster/LDS as seam16):
+ *   - M 385..768:  k_dsv41_hc_seam16_bf16_n2k64.bin (block 256, cluster 10, LDS 122368, grid ceil(M/16)*10)
+ *   - M 769..1024: k_dsv41_hc_seam16_bf16_n5.bin    (block 640, cluster  4, LDS 305152, grid ceil(M/16)*4)
+ * Wins over DSV41_SEAM16 when both are set; requires accuracy gate before default-on. */
+void dsv41_kernels_use_seam16_bf16(int on);
+int  dsv41_seam16_bf16_enabled(void);
+int  dsv41_launch_seam16_bf16(const Dsv41Launch *l); /* 0=no, 2=b1n2k64 (385..768), 5=b1n5 (769..1024) */
+
+/* opt-in (DSV41_SCORER_MQA=1, default off): p0/p1 index scorer (layers 2, 8, 14, 20) runs
+ * k_dsv41_mqa_indexer.bin (block 128, LDS 13824, 24-B Dsv41MqaIndexerArgs, 0-ULP bit-exact),
+ * while p2 (layers 24, 28, 32, 36) keeps our scorer (w3_c4 / w3_wg128 / index_h32).
+ * Enforces full_pages <= PL_SCORER_MQA_MAX_PAGES (2^22, so owner20 gid < 2^23). */
+#define PL_SCORER_MQA_BLOCK     128u
+#define PL_SCORER_MQA_LDS       13824u
+#define PL_SCORER_MQA_KARG      24u
+#define PL_SCORER_MQA_MAX_PAGES (1u << 22)
+void dsv41_kernels_use_scorer_mqa(int on);
+int  dsv41_scorer_mqa_enabled(void);
+int  dsv41_launch_scorer_mqa(const Dsv41Launch *l);
+uint32_t dsv41_launch_karg_size(const Dsv41Launch *l);
+
+/* opt-in (DSV41_MOE_GU_R32=1, needs DSV41_MOE_GU_BIG=1 and DSV41_MOE_GU_TILE=1):
+ * K_MOE_GU launches at M 512..1024 run k_dsv41_moe_gu_w4a8_r32.bin (09c0a620cd3b, block 192,
+ * LDS 87040, grid 3*max_tasks, 112-B Dsv41MoeGuArgs, 0-ULP bit-exact; 1 weight tile per up to 32
+ * rows of an expert). Wins over v4 and v6c w15_s1nb3 at M 512..1024; M <= 511 keeps v4 / w15 as today. */
+#define PL_GU_R32_MIN_M  512u
+#define PL_GU_R32_MAX_M  PL_MAX_M_BIG
+#define PL_GU_R32_LDS    87040u
+void dsv41_kernels_use_moe_gu_r32(int on);
+int  dsv41_moe_gu_r32_enabled(void);
+int  dsv41_launch_moe_gu_r32(const Dsv41Launch *l);
 /* opt-in (DSV41_KV4=1): the compressed pools of owners 2, 8, 14, 20 hold packed FP4
  * rows (PL_KV4_ROW B E2M1 + PL_KV4_SC B E4M3, one per 16 channels) instead of MXFP8 (512 + 16). Attention of the
  * compressed ratio layers (2..39) and CSA2 (the writer) run "<stem>_kv4.bin" with the same kernargs, strides from
@@ -561,8 +1044,23 @@ int  dsv41_arena_init(Dsv41Arena *a, uint32_t max_m, uint32_t max_tasks);
  * else a negative code */
 /* batch = number of leading verify runs, or all prompts for pure seed. */
 int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t verify_rows);
+/* Early end of a prefill step, from the layer list and the window.
+ * dsv41_early_end_layer: the last layer that writes KV outside the window (20). Later layers and the draft
+ *   write only window KV.
+ * dsv41_early_end_warm: if the last cut chunk ends at token C (exclusive) and every row from C on runs in full,
+ *   the window KV of all layers and of the draft is right from token C + warm on, not before.
+ * dsv41_early_end_dist: a chunk may be cut if its end C <= E - dist, E = prompt + replayed tokens. Then the rows
+ *   from E - 1 on, the draft, and a later request that resumes at any page boundary >= E - keep are right. */
+uint32_t dsv41_early_end_layer(void);
+uint32_t dsv41_early_end_warm(void);
+uint32_t dsv41_early_end_dist(uint32_t keep);
+/* end a PL_MID_PREFILL plan after that layer's K_DUAL_QKV / K_WQB_IN; 0 on success */
+int dsv41_plan_end_early(Dsv41Plan *p);
 int dsv41_append_draft(Dsv41Plan *p,uint32_t M,uint32_t batch,int seed_only);
 int  dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags);
+/* Stage B split step: M_hi rows through dsv41_early_end_layer() K_DUAL_QKV / K_WQB_IN, then M_lo rows (0 < M_lo <= M_hi).
+ * When M_lo == M_hi, identical to dsv41_plan_step(p, M_hi, flags). */
+int  dsv41_plan_step_split(Dsv41Plan *p, uint32_t M_hi, uint32_t M_lo, uint32_t flags);
 /* replay checks; 0 on success, else the index of the first bad launch + 1 (and *why) */
 int  dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why);
 

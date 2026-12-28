@@ -7,8 +7,9 @@ int dsv41_compression_plan(const Dsv41IndexRun *runs,U count,const Dsv41IndexPla
                            const Dsv41TailState *states,U slots,Dsv41CompressionPlan *p){
     if(!runs || !count || count>DSV41_BATCH_ROWS || !p || !idx ||
        idx->phase>DSV41_INDEX_SOURCE || idx->size.rows>DSV41_BATCH_ROWS ||
-       idx->size.appends>idx->size.rows || slots>INT32_MAX)return -1;
+       idx->size.appends>(idx->phase==DSV41_INDEX_SOURCE?DSV41_BATCH_ROWS:idx->size.rows) || slots>INT32_MAX)return -1;
     U ratio=idx->phase==DSV41_INDEX_RATIO2?2:1;
+    const U n_rows=ratio==1?idx->size.appends:idx->size.rows;
     if(ratio==2 && !states)return -1;
     p->ratio=ratio;
     p->n_runs=count;
@@ -16,7 +17,7 @@ int dsv41_compression_plan(const Dsv41IndexRun *runs,U count,const Dsv41IndexPla
     U row=0,e=0,t=0;
     for(U i=0;i<count;i++){
         const Dsv41IndexRun *r=runs+i;
-        if(!r->pids || !r->rows || r->rows>idx->size.rows-row ||
+        if(!r->pids || !r->rows || r->rows>n_rows-row ||
            r->first_position>1048576u-r->rows)return -1;
         U prior=DSV41_NO_TAIL,verify=0,next=0,limit=0;
         if(ratio==2){
@@ -38,7 +39,7 @@ int dsv41_compression_plan(const Dsv41IndexRun *runs,U count,const Dsv41IndexPla
         p->verify[i]=verify;
         for(U j=0;j<r->rows;j++,row++){
             U pos=r->first_position+j;
-            if(idx->ends[row]!=(pos+1)/ratio)return -1;
+            if(row<idx->size.rows && idx->ends[row]!=(pos+1)/ratio)return -1;
             p->after[row]=DSV41_NO_TAIL;
             if(ratio==2 && !(pos&1)){
                 // Every first member of a pair can be the last committed
@@ -62,7 +63,7 @@ int dsv41_compression_plan(const Dsv41IndexRun *runs,U count,const Dsv41IndexPla
         }
         p->start[i+1]=row;
     }
-    if(row!=idx->size.rows || e!=idx->size.appends)return -1;
+    if(row!=n_rows || e!=idx->size.appends)return -1;
     p->n_emit=e;
     p->n_tails=t;
     return 0;
