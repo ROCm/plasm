@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_df_topk16_merge.asm - CDNA4 (gfx950) DFlash2 top-16 stage 2:
 ; merge up to 64 sorted lists of 16 (val, idx) pairs (the k_df_topk16 stage-1
@@ -7,7 +10,7 @@
 ; stores, the owner lane shifts its list up. No LDS, no barrier.
 ; Lanes >= nlists hold (-inf, 0xFFFFFFFF).
 ;
-; Kernarg (32B):
+; Kernarg (48B):
 ;   +0x00: u64 out_val    (f32[rows][out_stride], top-16 at row start)
 ;   +0x08: u64 out_idx    (u32, same layout)
 ;   +0x10: u64 in_val     (f32, row r list s at in_val + (r*in_stride + s*16)*4)
@@ -85,7 +88,7 @@ times (256 - 64) db 0
     C4_S_LOAD_DWORDX4    12, 0, 32                  ; nlists, in_stride, out_stride
     C4_S_WAITCNT_LGKMCNT 0
     C4_V_MOV_B32_LIT     V_NINF, 0xFF800000
-    C4_V_MOV_B32_LIT     V_NIDX, 0xFFFFFFFF
+    C4_V_MOV_B32         V_NIDX, R_NEG(1)
 
     ; lane s < nlists: addr = (row * in_stride + s * 16) * 4
     C4_S_MUL_I32         36, 2, 13

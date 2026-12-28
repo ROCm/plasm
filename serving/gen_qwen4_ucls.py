@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Mirror the codepoint class table of arch/gfx1201/engines/qwen4/tokenizer_qwen4.asm into serving/qwen4_ucls.h.
 
 usage: python3 -I serving/gen_qwen4_ucls.py [--check]
@@ -10,6 +13,8 @@ same table, so both encoders split text the same way. --check exits 1 if qwen4_u
 import re
 import sys
 from pathlib import Path
+
+LICENSE_HEADER = "// Copyright (C) 2026 Advanced Micro Devices, Inc.\n// SPDX-License-Identifier: MIT\n\n"
 
 ROOT = Path(__file__).resolve().parent.parent
 ASM = ROOT / "arch/gfx1201/engines/qwen4/tokenizer_qwen4.asm"
@@ -60,7 +65,7 @@ def render():
         out.append("    " + ",".join(str(x) for x in cls[i : i + 48]) + ",")
     out.append("};")
     out.append("#endif")
-    return "\n".join(out) + "\n"
+    return LICENSE_HEADER + "\n".join(out) + "\n"
 
 
 def main():

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; glm53_744b/kernels/k_glm_mla_decode.asm - gfx1250-strict Causal MLA Decode
 ;
@@ -85,7 +88,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 19
     R4_S_BARRIER
 
-    ; Every thread sums 8 wave partials from LDS[0..28] (broadcasts exact dot!)
+    ; Every thread sums 8 wave partials from LDS[0..28] (broadcasts exact dot)
     R4_V_MOV_B32_E32     11, R_IMM(0)
     R4_DS_LOAD_B32       12, 11, 0
     R4_DS_LOAD_B32       13, 11, 4

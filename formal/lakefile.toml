@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+name = "plasm"
+version = "0.1.0"
+defaultTargets = ["Plasm", "HotSwap", "plasm-replay", "hs-replay"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Plasm"
+
+[[lean_lib]]
+name = "HotSwap"
+srcDir = "hotswap"
+
+[[lean_exe]]
+name = "plasm-replay"
+root = "Main"
+
+[[lean_exe]]
+name = "hs-replay"
+srcDir = "hotswap"
+root = "HsMain"

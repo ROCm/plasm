@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; baremetal/efi/console.inc - COM1 115200 8N1 Serial Console & Formatters
 ;
@@ -67,6 +70,7 @@ nl:
 puts:
     push rax
     push rdi
+    sub rsp,8
 .lp:
     mov al,[rdi]
     test al,al
@@ -75,6 +79,7 @@ puts:
     inc rdi
     jmp .lp
 .done:
+    lea rsp,[rsp+8]
     pop rdi
     pop rax
     ret
@@ -87,6 +92,7 @@ puthex64:
     push rbx
     push rcx
     push rdx
+    sub rsp,8
     mov rbx,rax
     mov al,'0'
     call emit
@@ -118,6 +124,7 @@ puthex64:
     call emit
     sub ecx,4
     jns .emit_lp
+    lea rsp,[rsp+8]
     pop rdx
     pop rcx
     pop rbx

@@ -229,8 +229,10 @@ $(BUILD)/dflash2_cpu_bm.bin: drivers/amd_gfx12/dflash2_cpu_bm.c drivers/amd_gfx1
 		-fno-plt -fPIE -fvisibility=hidden -mno-red-zone -fno-jump-tables \
 		-fno-asynchronous-unwind-tables -fno-ident -fno-tree-loop-distribute-patterns \
 		-Wall -Wextra -Werror -c drivers/amd_gfx12/dflash2_cpu_bm.c -o $(BUILD)/dflash2_cpu_bm.o
-	$(LD) -T drivers/amd_gfx12/dflash2_cpu_bm.ld -nostdlib --gc-sections -o $(BUILD)/dflash2_cpu_bm.elf $(BUILD)/dflash2_cpu_bm.o
-	$(OBJCOPY) -O binary $(BUILD)/dflash2_cpu_bm.elf $@
+	$(LD) -z noexecstack --fatal-warnings --warn-rwx-segments -T drivers/amd_gfx12/dflash2_cpu_bm.ld -nostdlib --gc-sections -o $(BUILD)/dflash2_cpu_bm.elf $(BUILD)/dflash2_cpu_bm.o
+	$(OBJCOPY) -O binary --only-section=.data $(BUILD)/dflash2_cpu_bm.elf $@.init
+	$(PYTHON) -c 'from pathlib import Path; import sys; sys.exit(Path(sys.argv[1]).read_bytes() != bytes(8))' $@.init
+	$(OBJCOPY) -O binary --remove-section=.data $(BUILD)/dflash2_cpu_bm.elf $@
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/amd_qwen4_dflash2.inc drivers/amd_gfx12/prompt_lookup.inc $(BUILD)/dflash2_cpu_bm.bin $(DF_ALL_BINS) | $(BUILD)
@@ -249,6 +251,13 @@ $(BUILD)/BOOTX64_HOTSWAP.EFI: $(EFI_SRCS) $(HS_SRCS) $(HS_BUNDLES) $(HS_RECEIPTS
 	$(NASM) $(NASM_INC) $(HS_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DHOTSWAP_TEST -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
+$(BUILD)/BOOTX64_MANAGED.EFI: $(EFI_SRCS) $(HS_SRCS) $(HS_BUNDLES) $(HS_RECEIPTS) \
+        $(HS_DIR)/managed.asm $(HS_DIR)/managed.inc $(HS_DIR)/tests/managed_boot.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(HS_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DHOTSWAP_TEST -DHS_MANAGED_BOOT -f bin -o $@ efi/entry.asm
+
+.PHONY: managed-efi
+managed-efi: verify-hotswap-kernels $(BUILD)/BOOTX64_MANAGED.EFI
+
 verify-hotswap-kernels: $(HS_BUNDLES) $(HS_RECEIPTS)
 	@for g in $(HS_GENS); do \
 		$(KBUNDLE) check --target gfx1201 $(HS_BACKEND) --receipt $(HS_KOUT)/k_hs_gen$$g.rcpt \
@@ -261,14 +270,22 @@ verify-hotswap-kernels: $(HS_BUNDLES) $(HS_RECEIPTS)
 hotswap-efi: verify-hotswap-kernels $(BUILD)/BOOTX64_HOTSWAP.EFI
 
 efi: $(BUILD)/BOOTX64.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 0 $(NASM) $(NASM_INC)
 
 qwen4-efi: verify-q4-kernels $(BUILD)/BOOTX64_QWEN4.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 0 $(NASM) $(NASM_INC) -DQWEN4_ENGINE
 
 qwen4-dflash2-efi: verify-df-kernels $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 9 $(NASM) $(NASM_INC) -DQWEN4_DFLASH2
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 qwen4-exl3-int8-efi: verify-exl3-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 6 $(NASM) $(NASM_INC) -DQWEN4_EXL3_INT8
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 qwen4-exl3-int8-b16-efi: verify-exl3-b16-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8_B16.EFI
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_stack.py $(filter %.EFI,$^) 9 $(NASM) $(NASM_INC) -DQWEN4_EXL3_INT8_B16
+	$(PYTHON) -I $(ROOT)/toolchain/verify/efi_drafter.py $(BUILD)/dflash2_cpu_bm.elf $(filter %.EFI,$^)
 
 test-gpuvm:
 	$(PYTHON) tests/test_amd_gpuvm.py

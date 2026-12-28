@@ -1160,7 +1160,9 @@ ergo_cb_get_logits:
     xor     eax, eax
     cmp     dword [cb_inited], 0
     je      .r
+    sub     rsp, 8
     call    cb_get_ws
+    lea     rsp, [rsp + 8]
     mov     rax, [rax + CbGpuWs.logits]
 .r:
     ret
@@ -1170,7 +1172,9 @@ ergo_cb_get_hidden:
     xor     eax, eax
     cmp     dword [cb_inited], 0
     je      .r
+    sub     rsp, 8
     call    cb_get_ws
+    lea     rsp, [rsp + 8]
     mov     rax, [rax + CbGpuWs.x_hidden]
 .r:
     ret
@@ -1192,6 +1196,7 @@ cb_strcat:
 
 ; cb_open_kern(r12 = name) -> rax = fd or < 0. Tries g_kern_dir/<name>, then build/<name>.
 cb_open_kern:
+    sub     rsp, 8
     mov     rsi, [g_kern_dir]
     test    rsi, rsi
     jz      .fallback
@@ -1229,6 +1234,7 @@ cb_open_kern:
     mov     eax, SYS_open
     syscall
 .ret:
+    lea     rsp, [rsp + 8]
     ret
 
 ; cb_load_kern_one(edi = kid) -> eax = 0 or -1
@@ -1373,8 +1379,8 @@ cb_load_kern_one:
 ; ergo_kstamp_period = N > 0 and ergo_kstamp_path set before ergo_cb_init: every N-th
 ; ergo_cb_forward arms stamps after validation; after its final successful sync the
 ; per-dispatch durations of every GPU are appended to the file. Stamping serializes
-; each GPU queue (every stamp has the AQL barrier bit), so a stamped step runs slower
-; than an unstamped one; durations include the kernel's launch and the stamp's launch.
+; each GPU queue (every stamp has the AQL barrier bit), so a stamped step
+; runs its dispatches one at a time; durations include the kernel's launch and the stamp's launch.
 ;
 ; File (little-endian):
 ;   header (64 B): 'KSTAMP01', u32 version 1, u32 n_gpus, u64 ticks_per_s, u32 n_kernels,
@@ -1439,6 +1445,7 @@ cb_ks_write:
 
 ; cb_ks_calib_stamp -> rax = GPU 0 realtime ticks of a fresh arm stamp, or 0 on failure
 cb_ks_calib_stamp:
+    sub     rsp, 8
     call    kfd_mgpu_stamp_arm
     test    eax, eax
     js      .fail
@@ -1448,14 +1455,16 @@ cb_ks_calib_stamp:
     js      .fail
     mov     rax, [g_stamp_vals]
     mov     rax, [rax]              ; GPU 0, slot 0
+    lea     rsp, [rsp + 8]
     ret
 .fail:
     call    kfd_mgpu_stamp_disarm
     xor     eax, eax
+    lea     rsp, [rsp + 8]
     ret
 
 ; cb_kstamp_init: called at the end of ergo_cb_init. Opens the file, allocates the stamp
-; arrays, points the runtime at k_cb_ergo_tstamp, calibrates ticks/s over 200 ms and
+; arrays, points the runtime at k_cb_ergo_tstamp, calibrates ticks/s and
 ; writes the header. On any failure stamping stays off (ergo_kstamp_period = 0).
 cb_kstamp_init:
     cmp     dword [ergo_kstamp_period], 0
@@ -1653,6 +1662,7 @@ cb_kstamp_begin_any:
 ; cb_kstamp_end(eax = forward result): disarm; on eax >= 0 (the final sync succeeded)
 ; append the step's stamps to the file. Preserves every register.
 cb_kstamp_end:
+    sub     rsp, 8
     cmp     dword [cb_ks_on], 0
     je      .ret0
     mov     dword [cb_ks_on], 0
@@ -1689,10 +1699,12 @@ cb_kstamp_end:
     pop     rbx
     pop     rax
 .ret0:
+    lea     rsp, [rsp + 8]
     ret
 
 ; cb_ks_harvest: step record + one record per stamped dispatch of every GPU -> file
 cb_ks_harvest:
+    sub     rsp, 8
     lea     r15, [cb_ks_buf + CB_KS_STEP_REC]   ; write cursor
     xor     r13d, r13d                          ; n_disp
     xor     r14d, r14d                          ; drops
@@ -1798,6 +1810,7 @@ cb_ks_harvest:
     mov     rsi, r15
     sub     rsi, rdi
     call    cb_ks_write
+    lea     rsp, [rsp + 8]
     ret
 
 ergo_cb_init:
@@ -1813,6 +1826,7 @@ muse_cb_init:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 8                  ; call alignment and temporary save slot
 
     mov     dword [cb_4wg_enabled], 1
     mov     dword [cb_ssq_slot], 0
@@ -1861,7 +1875,7 @@ muse_cb_init:
     mov     [cb_shared_meta], rax
 
     ; Per-GPU VRAM (CPU-visible): step metadata + block-table mirrors, zeroed to match the zero shadow
-    push    rbx
+    mov     [rsp], rbx
     xor     ebx, ebx
 .dm_g:
     cmp     ebx, [g_n_gpus]
@@ -1923,10 +1937,10 @@ muse_cb_init:
     inc     ebx
     jmp     .dm_g
 .dm_oom:
-    pop     rbx
+    mov     rbx, [rsp]
     jmp     .fail_oom
 .dm_done:
-    pop     rbx
+    mov     rbx, [rsp]
     sfence
 
     ; Sticky Lamport poll-timeout word (lamp_err.inc): one u32 in coherent GTT, all GPUs
@@ -2220,18 +2234,18 @@ muse_cb_init:
 .fail_oom:
     mov     eax, -12
 .fail:
-    push    rax
+    mov     [rsp], rax
     lea     rdi, [m_cb_init_err]
     call    muse_print_str
-    pop     rax
-    push    rax
+    mov     rax, [rsp]
     mov     rdi, rax
     neg     rdi
     call    muse_print_dec
     lea     rdi, [m_cb_nl]
     call    muse_print_str
-    pop     rax
+    mov     rax, [rsp]
 .ret:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
@@ -2252,14 +2266,14 @@ cb_disp_gemm_bf16:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24
+    sub     rsp, 32
     mov     ebx, edi                ; g
     mov     r12, rsi                ; C_out
     mov     r13, rdx                ; A_bf16
     mov     r14, rcx                ; B_bf16
     mov     [rsp + 0], r8d          ; M
     mov     [rsp + 4], r9d          ; N
-    mov     eax, [rsp + 24 + 40 + 8] ; K (5 pushes=40, sub=24, ret=8)
+    mov     eax, [rsp + 32 + 40 + 8] ; K (5 pushes=40, sub=32, ret=8)
     mov     [rsp + 8], eax
 
     mov     edi, ebx
@@ -2296,7 +2310,7 @@ cb_disp_gemm_bf16:
     mov     r9d, 55296
     call    kfd_mgpu_enqueue
 
-    add     rsp, 24
+    add     rsp, 32
     pop     r15
     pop     r14
     pop     r13
@@ -2316,7 +2330,7 @@ cb_disp_gemm_bf16_opt:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 32
+    sub     rsp, 40
     ; [rsp+0]=M, [rsp+4]=N, [rsp+8]=K, [rsp+12]=out_bf16, [rsp+16]=sk, [rsp+20]=base_wgs
     mov     ebx, edi                ; g
     mov     r12, rsi                ; C_out
@@ -2324,10 +2338,10 @@ cb_disp_gemm_bf16_opt:
     mov     r14, rcx                ; B_bf16
     mov     [rsp + 0], r8d          ; M
     mov     [rsp + 4], r9d          ; N
-    ; 6 pushes = 48, sub 32 = 80, ret = 8 -> arg7 at [rsp+88], arg8 at [rsp+96]
-    mov     eax, [rsp + 88]
-    mov     [rsp + 8], eax          ; K
+    ; 6 pushes = 48, sub 40 = 88, ret = 8 -> arg7 at [rsp+96], arg8 at [rsp+104]
     mov     eax, [rsp + 96]
+    mov     [rsp + 8], eax          ; K
+    mov     eax, [rsp + 104]
     mov     [rsp + 12], eax         ; out_bf16 (0=F32, 1=BF16)
 
     ; the shape identifies an LM head: no other GEMM has N = MS_VOCAB_PER_GPU. Up to 16 rows keep the
@@ -2405,16 +2419,16 @@ cb_disp_gemm_bf16_opt:
     jmp     .opt_done
 .not_lm:
 
-    ; Select M_TILE=64, N_TILE=64 (CK_GEMM_BF16_M64_N64, 27 KiB LDS -> 2 WGs/CU!) for ALL M >= 48!
-    ; At M=512: qkvg (N=2304) gets 288 WGs at sk=1 (ZERO k_cb_reduce_splitk!),
-    ; B_rtr (N=768) gets 192 WGs at sk=2 (2x less Split-K traffic!).
+    ; Select M_TILE=64, N_TILE=64 (CK_GEMM_BF16_M64_N64, 27 KiB LDS -> 2 WGs/CU) for ALL M >= 48
+    ; At M=512: qkvg (N=2304) gets 288 WGs at sk=1 (zero k_cb_reduce_splitk),
+    ; B_rtr (N=768) gets 192 WGs at sk=2.
     ; M_TILE=32, N_TILE=128 (CK_GEMM_BF16_M32) when M >= 24, else M_TILE=16.
     ; [rsp+24] = tile_mode (0=M16_N128, 1=M32, 2=M64_N128, 3=M64_N64, 4=M64_N64_AB, 5=M16_N64_AB)
     mov     ecx, [rsp + 0]
 %ifdef MS_SPX_TP4
-    ; Empirically optimal 256-CU gfx1250 SPX BF16 tile selection (cold HBM4 rotating B pool):
-    ; - M <= 16 (or rtr_pexp N<=1280 & M<=64) with N%64==0: M16_N64_AB (96 VGPRs, 34.5 KiB LDS, f=0/1!)
-    ; - M >= 17 with N%64==0 & K>=128 & (out_bf16==0 || (M<=192 && N==8192)): M64_N64_AB (sk>=2 when out_bf16=1!)
+    ; 256-CU gfx1250 SPX BF16 tile selection (tuned with a cold HBM4 rotating B pool):
+    ; - M <= 16 (or rtr_pexp N<=1280 & M<=64) with N%64==0: M16_N64_AB (96 VGPRs, 34.5 KiB LDS, f=0/1)
+    ; - M >= 17 with N%64==0 & K>=128 & (out_bf16==0 || (M<=192 && N==8192)): M64_N64_AB (sk>=2 when out_bf16=1)
     ; - Fallback (e.g. N%64!=0 LM head): M16_N128 / M64_N128 / M64_N64
     test    dword [rsp + 4], 63
     jnz     .tp4_non_ab
@@ -2512,9 +2526,9 @@ cb_disp_gemm_bf16_opt:
     jnz     .sk_chosen
     mov     ebp, eax                ; ebp = total_elems = M * N
 %ifdef MS_SPX_TP4
-    ; Cold HBM4 optimal target on 256-CU gfx1250 SPX: target >= 512 WGs (capped at sk <= 8)
-    ; Saturates all 256 CUs at M=8..256 (4.1x faster cold qkvg, 2.5x o_proj/rtr_pexp!)
-    ; while large-M (M>=512) naturally stays sk=1 with zero reduce overhead!
+    ; 256-CU gfx1250 SPX: target >= 512 WGs (capped at sk <= 8)
+    ; so M=8..256 gets split-K,
+    ; while large-M (M>=512) stays sk=1 with no reduce pass
     mov     r10d, 512
 %else
     mov     r10d, 96
@@ -2656,7 +2670,7 @@ cb_disp_gemm_bf16_opt:
     mov     esi, 48
     call    cb_alloc_ka
     ; Determine C_out and flags:
-    ; If sk == 1 && use_m32 == 1: write directly to C_out with flags = out_bf16 (ZERO k_f32_to_bf16!)
+    ; If sk == 1 && use_m32 == 1: write directly to C_out with flags = out_bf16 (zero k_f32_to_bf16)
     ; Else if sk == 1 && out_bf16 == 0: write directly to C_out with flags = 0
     ; Else: write F32 partials to ws.sk_partials with flags = 0
     cmp     dword [rsp + 16], 1
@@ -2727,7 +2741,7 @@ cb_disp_gemm_bf16_opt:
     ; If sk > 1: dispatch k_cb_reduce_splitk (ws.sk_partials -> C_out, out_bf16)
     cmp     dword [rsp + 16], 1
     jg      .do_reduce_sk
-    ; If use_m32 == 1: BF16 output already written directly by k_cb_gemm_bf16_m32_n128_tdm!
+    ; If use_m32 == 1: BF16 output already written directly by k_cb_gemm_bf16_m32_n128_tdm
     cmp     dword [rsp + 24], 0
     jne     .opt_done
     ; If sk == 1 && out_bf16 == 1 && use_m32 == 0: dispatch k_f32_to_bf16
@@ -2792,7 +2806,7 @@ cb_disp_gemm_bf16_opt:
     call    kfd_mgpu_enqueue
 
 .opt_done:
-    add     rsp, 32
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13
@@ -2804,10 +2818,10 @@ cb_disp_gemm_bf16_opt:
 
 
 ; ============================================================================
-; Zero-Barrier Lamport BF16 Packed XGMI Collectives + Fused Epilogues!
-; Eliminates ALL 372 cb_xgmi_barrier calls/step (0 barriers/layer!)
+; Zero-Barrier Lamport BF16 Packed XGMI Collectives + Fused Epilogues
+; Eliminates ALL 372 cb_xgmi_barrier calls/step (0 barriers/layer)
 ; 3-slot rotating P2P inbox ring with immediate self-clear -> 100% safe for
-; variable M (1..1024) and 100% deadlock-free!
+; variable M (1..1024) and 100% deadlock-free
 ; ============================================================================
 
 ; cb_next_rs_slot -> eax = slot << 26 (TP4: 64 MiB/slot) | slot << 25 (TP8: 32 MiB/slot)
@@ -2997,6 +3011,7 @@ cb_lamp_bcast8k:
     push    r12
     push    r13
     push    r14
+    sub     rsp, 8
     mov     r12d, edi               ; M
     mov     r13d, edx               ; rs_slot_off
     xor     ebx, ebx
@@ -3037,6 +3052,7 @@ cb_lamp_bcast8k:
     inc     ebx
     jmp     .lp
 .done:
+    lea     rsp, [rsp + 8]
     pop     r14
     pop     r13
     pop     r12
@@ -3044,7 +3060,7 @@ cb_lamp_bcast8k:
     ret
 
 ; cb_ar_8k_bf16_to_f32(edi = M, esi = dst_ws_off)
-; ZERO-BARRIER Lamport 8K BF16 RS + AG -> ws[g] + dst_ws_off (f32[M, 8192])
+; zero-barrier Lamport 8K BF16 RS + AG -> ws[g] + dst_ws_off (f32[M, 8192])
 cb_ar_8k_bf16_to_f32:
     push    rbx
     push    rbp
@@ -3344,6 +3360,7 @@ cb_reduce_argmax_host:
 
 ; cb_ar_begin: inbox slots of the next collective -> cb_at.rs / .ag; counts it for the fault injection (test only)
 cb_ar_begin:
+    sub     rsp, 8
     call    cb_next_rs_slot
     mov     [cb_at + CbAt.rs], eax
     call    cb_next_ag_slot
@@ -3364,6 +3381,7 @@ cb_ar_begin:
     jne     .ret
     mov     dword [cb_fault_skip_now], 1
 .ret:
+    lea     rsp, [rsp + 8]
     ret
 
 ; cb_disp_ar_tail(edi = g, esi = CK_AR2_TAIL | CK_AR2_NORM, edx = M); the rest in cb_at. Up to ergo_ar1w_max rows go
@@ -3614,10 +3632,12 @@ cb_disp_scat_opush:
     mov     r13d, edx
     mov     r14d, ecx
     mov     r15, r8
-    push    r9
+    sub     rsp, 16
+    mov     [rsp], r9
     mov     esi, 128
     call    cb_alloc_ka
-    pop     r9
+    mov     r9, [rsp]
+    add     rsp, 16
     xor     ecx, ecx
 .cp:
     mov     rdx, [cb_lamp_rs + rcx*8]
@@ -4062,7 +4082,9 @@ cb_ka_align128:
     test    qword [cb_ws + rax + CbGpuWs.ka_cursor], 64
     jz      .ret
     mov     esi, 64
+    sub     rsp, 8
     call    cb_alloc_ka
+    lea     rsp, [rsp + 8]
 .ret:
     ret
 
@@ -4229,7 +4251,9 @@ cb_sh8_init:
 .conv:                                          ; BF16 matrix r15 -> codes r12, scales r13 on GPU ebx, behind the last one
     mov     edi, ebx
     mov     esi, 24
+    sub     rsp, 8
     call    cb_alloc_ka
+    add     rsp, 8
     mov     [rax + 0x00], r12
     mov     [rax + 0x08], r13
     mov     [rax + 0x10], r15
@@ -5394,7 +5418,9 @@ cb_gw_attn:
     test    qword [cb_ws + rax + CbGpuWs.ka_cursor], 64
     jz      .own_ok
     mov     esi, 64
+    sub     rsp, 8
     call    cb_alloc_ka
+    add     rsp, 8
 .own_ok:
     ret
 
@@ -6854,7 +6880,7 @@ cb_forward_inner:
     jmp     .sp_tgt_ok
 .sp_mixed:
     mov     edx, [cb_n_dec_tiles]   ; k_cb_gqa_pf step with decode tiles: size the splits for them
-    test    edx, edx                ; (decodev is 1 wave a WG; 4 splits left it at 1 ms a layer, 12-20),
+    test    edx, edx                ; (decodev is 1 wave a WG),
     jz      .sp_tgt_ok              ; the prefill kernel takes the same n_splits
     lea     r8d, [edx * 2]
     mov     r9d, 4096

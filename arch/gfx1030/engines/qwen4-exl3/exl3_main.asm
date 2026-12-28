@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-exl3/exl3_main.asm - End-to-End Pure-NASM Zero-Libc /dev/kfd
 ; Qwen4-35B-A3B-EXL3-4.36bpw-v3 + DFlash2 (B=8 GPU & CPU Drafting) Engine
@@ -13,8 +16,10 @@ default rel
 %include "kfd_consts.inc"
 %include "exl3_consts.inc"
 
+extern kfd_batch_abort
 extern kfd_init
 extern kfd_alloc
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_sync
 extern kfd_fini
@@ -291,16 +296,19 @@ section .text
 global _start
 
 fatal:
-    push rdi
+    and rsp,-16                 ; fatal jumps arrive at different stack depths
+    sub rsp,16
+    mov [rsp],rdi
     lea rdi,[m_fail]
     call kfd_print_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str
     mov edi,1
     mov eax,231
     syscall
+    ud2
 
 print_u64:
     lea rsi,[dec_buf+31]
@@ -444,6 +452,7 @@ run_exl3_dense_common:
     mov r13,rsi                 ; trellis
     mov r14,rcx                 ; svh_fp16
     mov r15d,r9d                ; N
+    sub rsp,8
     push r8                     ; [rsp+32] = x_f32
     push rdx                    ; [rsp+24] = suh_fp16
     push rax                    ; [rsp+16] = K
@@ -451,7 +460,7 @@ run_exl3_dense_common:
     push r11                    ; [rsp+0]  = n_tok
     mov rbx,[g_state]
 
-    ; Fused EXL3 K=8 matvec with on-the-fly H_128(x * suh) + adaptive Split-K (targets 64 WGs!)
+    ; Fused EXL3 K=8 matvec with on-the-fly H_128(x * suh) + adaptive Split-K (targets 64 WGs)
     ;   n_blocks = N >> 7, k_blocks = K >> 7
     ;   split_k = min(k_blocks, max(1, 64 / n_blocks))
     mov ecx,r15d
@@ -563,7 +572,7 @@ run_exl3_dense_common:
     call kfd_enqueue
 .sk_done:
 
-    add rsp,40
+    add rsp,48
     pop r15
     pop r14
     pop r13
@@ -584,6 +593,7 @@ enq_exl3_k8_split:
 enq_exl3_split_common:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,r11d               ; barrier
     ALLOC_KA rbx
     mov [rbx+0x00],rdi          ; partials
@@ -628,6 +638,7 @@ enq_exl3_split_common:
 %endif
     mov r9d,r12d                ; barrier
     call kfd_enqueue
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -637,6 +648,7 @@ enq_exl3_split_common:
 enq_exl3_red_split:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,r9d                ; barrier
     ALLOC_KA rbx
     mov [rbx+0x00],rdi
@@ -661,6 +673,7 @@ enq_exl3_red_split:
     xor r8d,r8d
     mov r9d,r12d                ; barrier
     call kfd_enqueue
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -937,7 +950,7 @@ hc_b8_body:
     lea rdx,[rbx+ACT_XN_Q8 + 8*10240]
     mov ecx,r15d
     mov r8d,Q4_HC_DIM
-    xor r9d,r9d                 ; barrier=0 (overlaps with tok 0..7!)
+    xor r9d,r9d                 ; barrier=0 (overlaps with tok 0..7)
     mov eax,2048
     mov r10d,10240
     call run_gemv_q8_b8
@@ -978,12 +991,13 @@ hc_b8_body:
 
 ; ============================================================================
 ; run_lm_head_exl3(edi = n_tok in 1..8)
-;   2-bit head_screen (135.1 MB) -> top-256 picker -> exact EXL3 K=8 verify!
-;   Writes argmax[0..n_tok-1] to g_arena + KSLOT_HOST_ARGMAX!
+;   2-bit head_screen (135.1 MB) -> top-256 picker -> exact EXL3 K=8 verify
+;   Writes argmax[0..n_tok-1] to g_arena + KSLOT_HOST_ARGMAX
 ; ============================================================================
 run_lm_head_exl3:
     push rbx
     push r12
+    sub rsp,8
     mov r12d,edi                ; n_tok
     mov rbx,[g_state]
 
@@ -1071,11 +1085,12 @@ run_lm_head_exl3:
     mov r9d,1
     call kfd_enqueue
 
+    add rsp,8
     pop r12
     pop rbx
     ret
 %else
-    ; Stage 2a: Pre-rotate ACT_CUR with lm_head.suh -> ACT_EXL3_XH (overlaps with Stage 1!)
+    ; Stage 2a: Pre-rotate ACT_CUR with lm_head.suh -> ACT_EXL3_XH (overlaps with Stage 1)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXL3_XH]
     mov [r9+0x00],rdx
@@ -1092,7 +1107,7 @@ run_lm_head_exl3:
     mov rsi,r9
     mov ecx,128
     xor r8d,r8d
-    xor r9d,r9d                 ; barrier=0 (overlaps with Stage 1!)
+    xor r9d,r9d                 ; barrier=0 (overlaps with Stage 1)
     call kfd_enqueue
 
     ; Stage 2b: Pick global top-32 chunks per token -> ACT_HEAD_CANDS
@@ -1171,6 +1186,7 @@ run_lm_head_exl3:
     call kfd_enqueue
 %endif
 
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -1382,7 +1398,7 @@ qwen4_forward_token:
     mov r8,[g_gdn_cur]
     add r8,rax
     ALLOC_KA r9
-    lea rdx,[rbx+ACT_GDN_OUT]   ; F32 output!
+    lea rdx,[rbx+ACT_GDN_OUT]   ; F32 output
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_QKV_CONV]
     mov [r9+0x08],rdx
@@ -1578,7 +1594,7 @@ qwen4_forward_token:
     mov r11d,1
     call run_exl3_dense_k8
 
-    ; SwiGLU(shexp_g, shexp_u) -> F32 ACT_SHEXP_G (out_q8 = 0!)
+    ; SwiGLU(shexp_g, shexp_u) -> F32 ACT_SHEXP_G (out_q8 = 0)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
     mov [r9+0x00],rdx
@@ -1664,7 +1680,7 @@ qwen4_forward_token:
     mov r9d,1
     call kfd_enqueue
 
-    ; EXL3 MoE Down-Reduce (K=4 or K=5, n_tok=1, Split-U S=8 -> 128 WGs!)
+    ; EXL3 MoE Down-Reduce (K=4 or K=5, n_tok=1, Split-U S=8 -> 128 WGs)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_MOE_PARTIALS]
     mov [r9+0x00],rdx
@@ -1759,7 +1775,7 @@ qwen4_forward_token:
 
 ; ============================================================================
 ; qwen4_verify_b8(rdi = &toks[8], esi = base_pos)
-; True single-read B=8 EXL3 verify pass (1x kfd_sync per 8-token verify!)
+; True single-read B=8 EXL3 verify pass (1x kfd_sync per 8-token verify)
 ; ============================================================================
 qwen4_verify_b8:
     push rbx
@@ -2040,6 +2056,7 @@ qwen4_verify_b8:
     shr eax,2
     shl rax,13
     add rax,[g_df_taps]
+    sub rsp,8
     push rax
 %assign _t 0
 %ifdef EXL3_INT8_B16
@@ -2063,12 +2080,13 @@ qwen4_verify_b8:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    add rsp,8
 .b8_no_tap:
 
     cmp dword [r15+Exl3Layer.is_full_attn],0
     jne .b8_full_attn
 
-    ; === Gated DeltaNet (B = 8, EXL3 K=8, overlapped qkv + z + beta_alpha!) ===
+    ; === Gated DeltaNet (B = 8, EXL3 K=8, overlapped qkv + z + beta_alpha) ===
     lea rdi,[rbx+ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.mix_q_trellis]
     mov rdx,[r15+Exl3Layer.mix_q_suh]
@@ -2092,7 +2110,7 @@ qwen4_verify_b8:
     mov r9d,4096
     mov eax,Q4_N_EMBD
     mov r10d,4
-    xor r11d,r11d               ; barrier=0 (overlaps with qkv!)
+    xor r11d,r11d               ; barrier=0 (overlaps with qkv)
     call enq_exl3_k8_split
 
     lea rdi,[rbx+ACT_BA]
@@ -2100,7 +2118,7 @@ qwen4_verify_b8:
     lea rdx,[rbx+ACT_CUR_Q8]
     mov ecx,64
     mov r8d,Q4_N_EMBD
-    xor r9d,r9d                 ; barrier=0 (overlaps with qkv+z!)
+    xor r9d,r9d                 ; barrier=0 (overlaps with qkv+z)
     mov eax,256
     mov r10d,2560
     call run_gemv_q8_b8
@@ -2134,7 +2152,7 @@ qwen4_verify_b8:
     mov edx,4096
     mov ecx,49152
     mov r8d,4
-    xor r9d,r9d                 ; barrier=0 (overlaps with qkv reduce!)
+    xor r9d,r9d                 ; barrier=0 (overlaps with qkv reduce)
     call enq_exl3_red_split
 
     mov eax,[r15+Exl3Layer.state_idx]
@@ -2157,9 +2175,11 @@ qwen4_verify_b8:
     mov [r9 + 0x20 + _t*8],rdx
 %assign _t (_t + 1)
 %endrep
+    sub rsp,8
     push rax
     ENQ KSLOT_CONV4_SILU_B8, Q4_SSM_CONV_DIM, 256, 0, 1
     pop rax
+    add rsp,8
 
 %ifdef EXL3_INT8_B16
     ALLOC_KA r9
@@ -2187,7 +2207,7 @@ qwen4_verify_b8:
     mov eax,[r15+Exl3Layer.state_idx]
     shl rax,21
     ALLOC_KA r9
-    lea rdx,[rbx+ACT_GDN_OUT]   ; F32 output!
+    lea rdx,[rbx+ACT_GDN_OUT]   ; F32 output
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_QKV_CONV]
     mov [r9+0x08],rdx
@@ -2269,7 +2289,7 @@ qwen4_verify_b8:
     jmp .b8_after_mixer
 
 .b8_full_attn:
-    ; q_proj, k_proj, v_proj (EXL3 K=8, ALL 3 overlapped!)
+    ; q_proj, k_proj, v_proj (EXL3 K=8, ALL 3 overlapped)
     lea rdi,[rbx+ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.mix_q_trellis]
     mov rdx,[r15+Exl3Layer.mix_q_suh]
@@ -2522,7 +2542,7 @@ qwen4_verify_b8:
     ENQ KSLOT_ROUTER_DEDUP_B8, 256, 256, 256, 1
 %endif
 
-    ; Shared Expert gate & up (EXL3 K=8, overlapped with router_dedup + each other!)
+    ; Shared Expert gate & up (EXL3 K=8, overlapped with router_dedup + each other)
     lea rdi,[rbx+ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.shexp_g_trellis]
     mov rdx,[r15+Exl3Layer.shexp_g_suh]
@@ -2531,7 +2551,7 @@ qwen4_verify_b8:
     mov r9d,Q4_N_FF_SHEXP
     mov eax,Q4_N_EMBD
     mov r10d,16
-    xor r11d,r11d               ; overlaps with router_dedup!
+    xor r11d,r11d               ; overlaps with router_dedup
     call enq_exl3_k8_split
 
 %ifdef EXL3_INT8_B16
@@ -2546,7 +2566,7 @@ qwen4_verify_b8:
     mov r9d,Q4_N_FF_SHEXP
     mov eax,Q4_N_EMBD
     mov r10d,16
-    xor r11d,r11d               ; overlaps with router_dedup + shexp_g!
+    xor r11d,r11d               ; overlaps with router_dedup + shexp_g
     call enq_exl3_k8_split
 
     lea rdi,[rbx+ACT_SHEXP_G]
@@ -2566,7 +2586,7 @@ qwen4_verify_b8:
     mov edx,Q4_N_FF_SHEXP
     mov ecx,2048
     mov r8d,16
-    xor r9d,r9d                 ; overlaps with shexp_g reduce!
+    xor r9d,r9d                 ; overlaps with shexp_g reduce
     call enq_exl3_red_split
 
     ALLOC_KA r9
@@ -2585,7 +2605,7 @@ qwen4_verify_b8:
     ENQ KSLOT_SWIGLU, (8 * Q4_N_FF_SHEXP), 256, 0, 1
 %endif
 
-    ; shexp_down (overlapped with moe_gu!)
+    ; shexp_down (overlapped with moe_gu)
     lea rdi,[rbx+ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.shexp_d_trellis]
     mov rdx,[r15+Exl3Layer.shexp_d_suh]
@@ -2597,7 +2617,7 @@ qwen4_verify_b8:
     mov r11d,1
     call enq_exl3_k8_split
 
-    ; EXL3 MoE Gate+Up+SwiGLU (K=4 or K=5, B=8 single-read, overlaps with shexp_down!)
+    ; EXL3 MoE Gate+Up+SwiGLU (K=4 or K=5, B=8 single-read, overlaps with shexp_down)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -2642,10 +2662,10 @@ qwen4_verify_b8:
     mov ecx,256
     mov r8d,4096
 %endif
-    xor r9d,r9d                 ; overlaps with shexp_down!
+    xor r9d,r9d                 ; overlaps with shexp_down
     call kfd_enqueue
 
-    ; Reduce shexp_down partials -> ACT_SHEXP_OUT (barrier=1 waits for shexp_d + moe_gu!)
+    ; Reduce shexp_down partials -> ACT_SHEXP_OUT (barrier=1 waits for shexp_d + moe_gu)
     lea rdi,[rbx+ACT_SHEXP_OUT]
     lea rsi,[rbx+ACT_MOE_PARTIALS]
     mov edx,Q4_N_EMBD
@@ -2654,7 +2674,7 @@ qwen4_verify_b8:
     mov r9d,1
     call enq_exl3_red_split
 
-    ; EXL3 MoE Down-Reduce (K=4 or K=5, Split-U S=16 -> 256 WGs!)
+    ; EXL3 MoE Down-Reduce (K=4 or K=5, Split-U S=16 -> 256 WGs)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_MOE_PARTIALS]
     mov [r9+0x00],rdx
@@ -2776,7 +2796,7 @@ qwen4_verify_b8:
     mov ecx,256
     call run_hc_mix_b8_after_norm
 
-    ; 2-bit head_screen + exact candidate verify for all tokens!
+    ; 2-bit head_screen + exact candidate verify for all tokens
 %ifdef EXL3_INT8_B16
     mov edi,15
 %else
@@ -2799,7 +2819,7 @@ qwen4_verify_b8:
     jmp fatal
 
 ; ============================================================================
-; DFlash2 Engine Functions (identical to qwen4-dflash2/dflash2_main.asm!)
+; DFlash2 Engine Functions (identical to qwen4-dflash2/dflash2_main.asm)
 ; ============================================================================
 enq_df_gemv_b8:
     ALLOC_KA r11
@@ -2884,6 +2904,7 @@ df_absorb_n:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -2906,6 +2927,7 @@ df_absorb_n:
     call enq_df_gemv_b8
 
     pop rax
+    add rsp,8
     ALLOC_KA r9
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -3243,7 +3265,7 @@ df_draft_b8:
     mov r9d,1
     call enq_df_gemv_b8
 
-    pop rax
+    mov rax,[rsp]
     ALLOC_KA r9
     lea rdx,[rbx+DF_ST_H]
     mov [r9+0x00],rdx
@@ -3260,6 +3282,7 @@ df_draft_b8:
     mov dword [r9+0x30],1
     mov dword [r9+0x34],8
     ENQ DF_KSLOT_DYN_CONV, (8*2048), 256, 0, 1
+    pop rax
 
     inc r15d
     cmp r15d,5
@@ -3782,6 +3805,8 @@ _start:
     call qwen4_embed_token
 
     call kfd_sync
+    test rax,rax
+    js kfd_batch_abort
     call tok_init
 
     lea rdi,[m_prompt_hdr]
@@ -3913,7 +3938,7 @@ _start:
     test eax,eax
     js .e_cpu_df
 .cpu_b16_cascade2:
-    ;   2. Cascaded 2nd DFlash2 B=8 rollout using df_blk_toks[7] as anchor at pos = r14d + 7!
+    ;   2. Cascaded 2nd DFlash2 B=8 rollout using df_blk_toks[7] as anchor at pos = r14d + 7
     mov rdi,[g_df_taps]
     xor esi,esi
     lea edx,[r14d + 7]
@@ -3948,7 +3973,7 @@ _start:
     inc ecx
     cmp ecx,8
     jb .cp_sv8
-    ; 2nd rollout using df_blk_save[7] as anchor at pos = r14d + 7!
+    ; 2nd rollout using df_blk_save[7] as anchor at pos = r14d + 7
     mov edi,[df_blk_save + 7*4]
     lea esi,[r14d + 7]
     call df_draft_b8
@@ -4031,6 +4056,7 @@ _start:
 
     mov r15d,[r8+rbx*4]
 
+    sub rsp,8
     push rbx
     lea rdi,[ts_t1]
     call get_time
@@ -4039,6 +4065,7 @@ _start:
     call elapsed_us_pair
     add [g_verify_us],rax
     pop rbx
+    add rsp,8
 
     xor ecx,ecx
 .emit_lp:
@@ -4071,6 +4098,7 @@ _start:
     mov [g_pending_pos0],r14d
     jmp .abs_step_done
 .abs_gpu_step:
+    sub rsp,8
     push rbx
     lea rdi,[ts_t0]
     call get_time
@@ -4105,6 +4133,7 @@ _start:
     call elapsed_us_pair
     add [g_absorb_us],rax
     pop rbx
+    add rsp,8
 .abs_step_done:
 
     lea r14d,[r14d+ebx+1]

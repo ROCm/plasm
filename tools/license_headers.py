@@ -7,7 +7,7 @@ Every source file carries, in its first lines:
     # Copyright (C) 2026 Advanced Micro Devices, Inc.
     # SPDX-License-Identifier: MIT
 
-with the comment leader of the file's language (`#`, `//`, `;` or a `/* */` block).
+with the comment leader of the file's language (`#`, `//`, `--`, `;` or a `/* */` block).
 
     tools/license_headers.py [--fix] [--from-ref REF] [files...]
 
@@ -35,6 +35,7 @@ STYLES = {
     ".yaml": "#",
     ".yml": "#",
     ".toml": "#",
+    ".lean": "--",
     ".c": "//",
     ".h": "//",
     ".cpp": "//",
@@ -53,7 +54,7 @@ BASENAME_STYLES = (("Makefile", "#"),)  # Makefile, Makefile.gdn, Makefile_e2e .
 EXCLUDE = re.compile(r"(^|/)(opus_src|nasm-dl)/")
 
 HAS_SPDX = re.compile(r"SPDX-License-Identifier:\s*MIT\b")
-HAS_COPYRIGHT = re.compile(r"Copyright.*(Advanced Micro Devices|@amd\.com)", re.I)
+HAS_COPYRIGHT = re.compile(r"Copyright.*(Advanced Micro Devices|@amd\.com)", re.IGNORECASE)
 HEAD_LINES = 15
 
 
@@ -99,13 +100,13 @@ def fix_text(path, text):
         for i, line in enumerate(lines[:HEAD_LINES]):
             if not HAS_SPDX.search(line):
                 continue
-            m = re.match(r"^(\s*(?:/\*+|//+|;+|#+|\*)?\s*)SPDX", line)
+            m = re.match(r"^(\s*(?:/\*+|//+|--+|;+|#+|\*)?\s*)SPDX", line)
             lead = m.group(1) if m else ""
             if lead.lstrip().startswith("/*") and not line.rstrip().endswith("*/"):
                 # "/* SPDX-..." opens a multi-line block: keep the block open
                 lines[i : i + 1] = [lead + COPYRIGHT, " * " + line[len(lead) :]]
             elif lead.lstrip().startswith("/*"):
-                body = line[len(lead) :].rstrip()[: -2].rstrip()
+                body = line[len(lead) :].rstrip()[:-2].rstrip()
                 lines[i : i + 1] = header_lines("//", [COPYRIGHT, body])
             else:
                 lines[i : i + 1] = [lead + COPYRIGHT, line]
@@ -129,7 +130,10 @@ def tracked_files():
 def changed_files(ref):
     base = subprocess.run(["git", "merge-base", ref, "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     out = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=AM", "-z", base, "HEAD"], check=True, capture_output=True, text=True
+        ["git", "diff", "--name-only", "--diff-filter=AM", "-z", base, "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout
     return [f for f in out.split("\0") if f]
 

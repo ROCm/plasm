@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """On-device tests of the Ergo TEP4 plasm kernels (one gfx1250 GPU, /dev/kfd), numpy references.
 
     make hwtest                                  (builds build/*.bin and build/krun first)
@@ -1530,7 +1533,7 @@ def main():
     if "dense" in want or "perf_dense" in want:
         for kname in DENSE:
             if kname == "ergo_dense_router" or (kname == "ergo_dense_lmhead" and "perf_dense" not in want):
-                continue  # 0.5 TFLOP float64 reference: timing only
+                continue  # float64 reference too large: timing only
             print(f"[{kname}]")
             results[kname] = test_dense(a, kname, rng, check_out="dense" in want and kname != "ergo_dense_lmhead")
     if "perf_moe" in want:
