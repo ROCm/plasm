@@ -103,17 +103,19 @@ default rel
 %ifndef MG_VERIFY_COOP_MIN_POS
 %define MG_VERIFY_COOP_MIN_POS  512
 %endif
-; k_gqa_dsk_s1 partials in ACT_FFN_GU: O (16 KiB per split, row) below 64 MiB, {m, l} (256 B) above.
-; Decode rows (<= MG_MAX_SLOTS) span the whole context; verify rows (DF_B) only below MG_VERIFY_COOP_MIN_POS.
-%assign MG_DSK_DEC_RS   MG_MAX_SLOTS * (((MG_MAX_SEQ - 1) >> MG_DSK_LOG2_CHUNK) + 1)
-%assign MG_DSK_VER_RS   DF_B * (((MG_VERIFY_COOP_MIN_POS + DF_B - 2) >> MG_DSK_LOG2_CHUNK) + 1)
-%assign MG_DSK_RS       MG_DSK_DEC_RS
-%if MG_DSK_VER_RS > MG_DSK_RS
-%assign MG_DSK_RS       MG_DSK_VER_RS
+; Each (row, split) needs 16 KiB below ml_part and 256 B of {m, l} above it.
+; dispatch_dec_attn batches whole rows, so even the longest row must fit by itself.
+%define MG_DSK_ML_OFF           0x4000000
+%assign MG_DSK_MAX_PARTS        MG_DSK_ML_OFF / (MG_Q_DIM * 4)
+%if MG_MAX_SEQ > (MG_DSK_MAX_PARTS << MG_DSK_LOG2_CHUNK)
+%fatal "k_gqa_dsk_s1 partials for one row exceed MG_DSK_ML_OFF"
 %endif
-%define MG_DSK_ML_OFF           0x4000000       ; ml_part offset in ACT_FFN_GU (as the verify Split-KV path)
-%if MG_DSK_RS * 16384 > MG_DSK_ML_OFF || MG_DSK_ML_OFF + MG_DSK_RS * 256 > ACT_FFN_GU_BYTES
-%fatal "k_gqa_dsk_s1 partials do not fit in ACT_FFN_GU: raise MG_DSK_LOG2_CHUNK"
+%if MG_DSK_ML_OFF + MG_DSK_MAX_PARTS * MG_N_HEAD * 8 > ACT_FFN_GU_BYTES
+%fatal "k_gqa_dsk_s1 statistics exceed ACT_FFN_GU_BYTES"
+%endif
+; k_qk_norm_rope_kv computes the byte offset across all slots in a 32-bit register.
+%if MG_MAX_SLOTS * MG_FULL_SLOT_BYTES > (1 << 32) || MG_MAX_SLOTS * MG_SWA_SLOT_BYTES > (1 << 32)
+%fatal "gfx1151 F16 KV offsets exceed 32 bits: reduce MG_MAX_SLOTS or MG_MAX_SEQ"
 %endif
 %ifndef MG_CB_NO_MIXED
 %define MG_CB_NO_MIXED
@@ -716,24 +718,21 @@ dispatch_dec_attn:
     mov eax,[g_kv8]
     or eax,[g_wmma_i8]
     jnz .g11_upstream
-    ; k_gqa_dsk_s1 (arch/gfx1151/engines/muse_glimmer/k_gqa_dsk_s1.s) + k_gqa_splitkv_s2: each row's visible
-    ; range in fixed (1 << MG_DSK_LOG2_CHUNK)-position chunks of the absolute position grid, so a row's result
-    ; does not depend on the batch; partials in ACT_FFN_GU as for the verify Split-KV path.
     push rbx
-    push r12
     push r13
+    push r14
     mov ebx,[g_dec_row0]
-    sub r12d,ebx                ; rows row0..B-1
-    ; r13d = n_splits = max over rows of (pos >> LC) - (t_start >> LC) + 1
+.dsk_rows:
+    mov ecx,r12d
+    sub ecx,ebx                 ; rows remaining from row0
+    jbe .dsk_done
     mov r10,[g_arena]
     lea r10,[r10 + ARENA_ROW_META + rbx*8]
     mov r11d,[rbp + MGLayer.is_swa]
-    xor r13d,r13d
-    xor edx,edx
+    xor r13d,r13d               ; maximum splits in this launch
+    xor r14d,r14d               ; rows in this launch
 .dsk_ns:
-    cmp edx,r12d
-    jae .dsk_ns_done
-    mov eax,[r10 + rdx*8]       ; pos
+    mov eax,[r10 + r14*8]       ; pos
     mov r8d,eax
     shr r8d,MG_DSK_LOG2_CHUNK
     test r11d,r11d
@@ -744,10 +743,17 @@ dispatch_dec_attn:
     sub r8d,eax
 .dsk_ns_g:
     inc r8d
+    ; A longer row can increase the split count for every row in the launch.
     cmp r8d,r13d
-    cmova r13d,r8d
-    inc edx
-    jmp .dsk_ns
+    cmovb r8d,r13d
+    lea eax,[r14 + 1]
+    imul eax,r8d
+    cmp eax,MG_DSK_MAX_PARTS
+    ja .dsk_ns_done
+    mov r13d,r8d
+    inc r14d
+    cmp r14d,ecx
+    jb .dsk_ns
 .dsk_ns_done:
     ALLOC_KA r9
     lea rax,[r15 + ACT_FFN_GU]
@@ -767,11 +773,11 @@ dispatch_dec_attn:
     mov edx,MG_SWA_SLOT_BYTES
 .dsk_sb:
     mov [r9+0x2C],edx
-    mov [r9+0x30],r12d
+    mov [r9+0x30],r14d
     mov dword [r9+0x34],MG_DSK_LOG2_CHUNK
     lea rax,[r15 + ACT_FFN_GU + MG_DSK_ML_OFF]
     mov [r9+0x38],rax           ; ml_part
-    mov eax,r12d
+    mov eax,r14d
     imul eax,r13d
     shl eax,8                   ; n_splits * rows * 2 kv heads * 128 threads
     ENQ_REG KSLOT_GQA_DSK_S1, eax, 128, 0, 1
@@ -786,13 +792,17 @@ dispatch_dec_attn:
     mov [r9+0x10],rax
     lea rax,[r15 + ACT_FFN_GU + MG_DSK_ML_OFF]
     mov [r9+0x18],rax
-    mov [r9+0x20],r12d
+    mov [r9+0x20],r14d
     mov [r9+0x24],r13d
-    mov eax,r12d
+    mov eax,r14d
     shl eax,12                  ; rows * 32 * 128
     ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+    ; The next stage 1 waits for this merge before reusing ACT_FFN_GU.
+    add ebx,r14d
+    jmp .dsk_rows
+.dsk_done:
+    pop r14
     pop r13
-    pop r12
     pop rbx
     ret
 
