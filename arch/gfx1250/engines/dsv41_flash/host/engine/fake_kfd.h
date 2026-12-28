@@ -3,7 +3,7 @@
 #ifndef FAKE_KFD_H
 #define FAKE_KFD_H
 #include <stdint.h>
-typedef struct { int gpu; void *desc, *karg; uint32_t grid_x, block_x, lds; int sys; } FakeEnq;   /* sys: 0 barrier, 1 SYSTEM acquire + barrier, 2 no barrier */
+typedef struct { int gpu; void *desc, *karg; uint32_t grid_x, block_x, lds; int sys; } FakeEnq;   /* sys: 0 barrier, 1 SYSTEM acquire + barrier, 2 no barrier, 3 Lamport */
 #ifndef FAKE_MAX_ENQ
 #define FAKE_MAX_ENQ (1 << 18)
 #endif

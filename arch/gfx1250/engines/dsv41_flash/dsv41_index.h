@@ -70,6 +70,7 @@ typedef struct {
 #define DSV41_MQA_INDEXER_WAVES 8192u   /* the split aims at no more waves than this */
 #define DSV41_MQA_INDEXER_LDS 13824u
 #define DSV41_MQA_INDEXER_MAX_GID (1u << 23)
+#define DSV41_MQA_INDEXER_MAX_PAGES (DSV41_MQA_INDEXER_MAX_GID / 2u)
 /* Fill the args from a score plan (score args and record count). Returns the grid in WGs, 0 if the
  * records are too short for a 4-wave WG (tile_shift < 2) or there are none. */
 static inline uint32_t dsv41_mqa_indexer_args(const Dsv41ScoreArgs *s, uint32_t score_count,

@@ -217,3 +217,6 @@ clean:
 		$(OFFLOAD_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o \
 		$(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST) $(CONN_TEST)
 	rm -rf $(SAN_DIR)
+	rm -rf fr_build
+
+-include frontier.mk

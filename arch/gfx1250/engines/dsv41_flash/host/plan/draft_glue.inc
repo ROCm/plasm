@@ -4,7 +4,18 @@ static int draft_args(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
                       Dsv41DraftDispatch *d, int seed) {
     const Dsv41DraftInputs *i = b->draft;
     if (!i || p->l[0].kernel != K_EMBED) return -1;
-    Dsv41DraftShape s = {p->l[0].M, i->batch, (unsigned)b->rank, i->parity,
+    unsigned m_lo = p->l[0].M;
+    if (p->flags & PL_EARLY_END_MIXED) {
+        m_lo = 0;
+        for (unsigned n = 0; n < p->n; n++) {
+            const Dsv41Launch *l = p->l + n;
+            if (l->kernel == K_TAP || l->kernel == K_DKV || (l->kernel == K_TOP_EXCHANGE && !l->round)) {
+                m_lo = l->M; break;
+            }
+        }
+        if (!m_lo || m_lo >= p->l[0].M) return -1;
+    }
+    Dsv41DraftShape s = {m_lo, i->batch, (unsigned)b->rank, i->parity,
         i->capacity,(unsigned)seed,!!(p->flags & PL_FUSE_ZERO),a->max_m};
     if (!seed && (p->l[p->n-1].M != s.batch || !b->ext[B_DDIRECT])) return -1;
     unsigned v=0;
@@ -20,6 +31,10 @@ static int draft_args(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         if (l->layer<37 || l->layer>39 || l->n_rd!=1 || l->M!=s.rows) return -1;
         t.entry[l->layer-37]=P(dsv41_buf_va(a,b,b->rank,l->rd[0]));
     }
+    if (p->flags & PL_EARLY_END) {   /* no taps in the plan: the unused tap records only need a valid address */
+        for (int j=0;j<3;j++) if (t.entry[j]) return -1;
+        for (int j=0;j<3;j++) t.entry[j]=P(dsv41_buf_va(a,b,b->rank,B_S0));
+    }
     for (int j=0;j<4;j++) t.peers[j]=P(dsv41_buf_va(a,b,j,B_DTBOX));
     for (int j=0;j<3;j++) { t.ring[j]=P(i->kv[j]); t.scales[j]=P(i->ks[j]); }
 #define DP(x) P(dsv41_buf_va(a,b,b->rank,x))
@@ -33,26 +48,28 @@ static int draft_args(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         t.logits=DP(B_DLOGITS); t.scores=DP(B_DCONF);
     }
 #undef DP
-    return dsv41_draft_bind_rows(&s,&i->weights,&t,d,v);
+    const int rc = dsv41_draft_bind_rows(&s,&i->weights,&t,d,v);
+    if (!rc) d->target_embed.rows = p->l[0].M;   /* L0 embed always runs M_hi rows */
+    return rc;
 }
 
 static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
     const Dsv41DraftDispatch *d=c->d;
     const Dsv41Launch *l=c->l;
-    const unsigned m=d->target_embed.rows,b=decode?d->advance.batch:0,r=l->round;
+    const unsigned m=d->norm.rows,b=decode?d->advance.batch:0,r=l->round;
 #define PACK(v,rows,groups) do { if ((rows)==0 || l->M!=(rows) || l->grid_wgs!=(groups) || bytes!=sizeof(v)) return -1; \
     put(out,&(v),sizeof(v)); return 0; } while (0)
     switch (l->kernel) {
     case K_EMBED:
         if (l->rd[0]==B_DNEXT) PACK(d->draft_embed,5*b,5*b);
         if (l->rd[0]!=B_TOKENS) return -1;
-        PACK(d->target_embed,m,m);
+        PACK(d->target_embed,d->target_embed.rows,d->target_embed.rows);
     case K_TAP:
         if (l->layer<37 || l->layer>39) return -1;
         PACK(d->tap[l->layer-37],m,10*m);
     case K_HEAD16: case K_HEAD:
         if ((l->kernel==K_HEAD16)!=(m<=16)) return -1;
-        PACK(d->target_head,m,d->top_groups);
+        PACK(d->target_head,m,dsv41_launch_head_v3(l) ? 505u*((m+191u)/192u) : d->top_groups);
     case K_SEED_HEAD: {   /* Dsv41SeedHead: the target head on the T = batch run ends */
         const Dsv41DraftInputs *in=c->b->draft;
         const unsigned t=in->batch;
@@ -84,7 +101,7 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
     case K_DKV: PACK(d->kv,m,3*m);
     case K_BASE16: case K_BASE:
         if ((l->kernel==K_BASE16)!=(5*b<=16)) return -1;
-        PACK(d->base,5*b,d->base_groups);
+        PACK(d->base,5*b,dsv41_launch_base_v3(l) ? 505u*((5*b+159u)/160u) : d->base_groups);
     case K_MARKOV:
         if (r>=5) return -1;
         PACK(d->markov[r],b,253*((b+15)/16));   /* 253 per 16-request block (phase 2; 253 at B <= 16) */

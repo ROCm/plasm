@@ -53,6 +53,9 @@ static void emit(void *ctx, uint64_t req_id, uint32_t token, int last) {
     Dsv41Http *h = ctx;
     Dsv41HttpConn *c = by_req(h, req_id);
     if (!c) return;
+    if (c->state == 1 && !c->n_tok)   /* first token: the slot is still valid here, after the step it may be free */
+        for (uint32_t sl = 0; sl < h->sv->max_reqs; ++sl)   /* by request id: a deferred request gets its slot after the restore */
+            if (h->sv->tok[sl] && h->sv->reqs[sl].req_id == req_id) { c->hits = h->sv->reqs[sl].radix_hit_pages * SV_PAGE; break; }
     if (c->n_out + 16 < HT_OUT_MAX) c->n_out += (uint32_t)snprintf(c->out + c->n_out, HT_OUT_MAX - c->n_out, " %u", token);
     c->n_tok++;
     if (last) c->last = 1;
@@ -61,12 +64,9 @@ static void emit(void *ctx, uint64_t req_id, uint32_t token, int last) {
 /* SSE: headers on the first chunk (radix hits are known after admission), one data event per poll */
 static void flush(Dsv41Http *h, Dsv41HttpConn *c) {
     if (c->state == 1 && (c->n_tok || c->last)) {
-        uint32_t hits = 0;   /* by request id: a deferred request gets its slot after the restore */
-        for (uint32_t sl = 0; sl < h->sv->max_reqs; ++sl)
-            if (h->sv->tok[sl] && h->sv->reqs[sl].req_id == c->req_id) { hits = h->sv->reqs[sl].radix_hit_pages * SV_PAGE; break; }
         char hdr[256];
         const int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                               "X-Plasm-Radix-Hit-Tokens: %u\r\nConnection: close\r\n\r\n", hits);
+                               "X-Plasm-Radix-Hit-Tokens: %u\r\nConnection: close\r\n\r\n", c->hits);
         wr(c->fd, hdr, (size_t)n);
         c->state = 2;
     }
@@ -187,10 +187,29 @@ static void hang_up(Dsv41Http *h, Dsv41HttpConn *c) {
             if (h->sv->ofl->def[i].used && h->sv->ofl->def[i].req_id == c->req_id) h->sv->ofl->def[i].max_new = 1;
 }
 
+/* One HTTP loop per server process. Only the loop thread updates these.
+ * The queue counter is cumulative. Times cover retries, excluding initial parse. */
+#include <time.h>
+static int fifo_skip;
+static uint64_t fifo_avoided, fifo_calls, fifo_bytes, fifo_ns;
+static uint64_t fifo_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+static int fifo_config(const char *v) {
+    if (v && strcmp(v, "0") && strcmp(v, "1")) return -1;
+    fifo_skip = v && !strcmp(v, "1");
+    fifo_avoided = fifo_calls = fifo_bytes = fifo_ns = 0;
+    if (v) fprintf(stderr, "server: FIFO_SKIP=%d\n", fifo_skip);
+    return 0;
+}
+
 int dsv41_http_init(Dsv41Http *h, Dsv41Serve *sv, uint16_t port, const char **why) {
     memset(h, 0, sizeof *h);
     h->lfd = h->epfd = -1;   /* fini closes only what init opened */
     for (int i = 0; i < HT_CONNS; ++i) { h->c[i].fd = -1; h->c[i].slot = -1; }
+    if (fifo_config(getenv("DSV41_FIFO_SKIP"))) { *why = "invalid FIFO_SKIP"; return -1; }
     h->sv = sv;
     h->ids = malloc(HT_REQ_MAX * 2);
     const int64_t lfd = plasm_http_listen_tcp(port, &h->port);
@@ -201,6 +220,17 @@ int dsv41_http_init(Dsv41Http *h, Dsv41Serve *sv, uint16_t port, const char **wh
     if (h->epfd < 0 || plasm_sys_epoll_ctl(h->epfd, EP_ADD, h->lfd, &ev) < 0) { *why = "epoll"; return -1; }
     sv->emit = emit; sv->emit_ctx = h;
     return 0;
+}
+
+/* sched_submit_req can take either a free or a finished slot. In the
+ * single-owner HTTP loop neither set changes until an iteration runs.
+ * Keep the ordinary retry path when offload can defer without a slot. */
+static int fifo_waiting_for_slot(const Dsv41Serve *s) {
+    for (uint32_t i = 0; i < s->max_reqs; ++i) {
+        const uint32_t state = s->reqs[i].state;
+        if (state == SV_FREE || state == SV_FINISHED) return 0;
+    }
+    return 1;
 }
 
 int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
@@ -268,7 +298,17 @@ int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
         for (int i = 0; i < HT_CONNS; ++i)
             if (h->c[i].fd >= 0 && h->c[i].state == 4 && (!q || h->c[i].qseq < q->qseq)) q = &h->c[i];
         if (!q) break;
+        /* Already validated on first arrival. Avoid parsing the entire
+         * head prompt on every poll while admission must fail. */
+        if (fifo_skip && !h->sv->ofl && (sc[16] || sc[17]) && fifo_waiting_for_slot(h->sv)) {
+            ++fifo_avoided;
+            break;
+        }
+        ++fifo_calls;
+        fifo_bytes += q->n_in;
+        const uint64_t begin = fifo_now();
         request(h, q);
+        fifo_ns += fifo_now() - begin;
         if (q->fd >= 0 && q->state == 4) break;
     }
     const int rc = dsv41_serve_iteration(h->sv, why);
@@ -277,6 +317,9 @@ int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
 }
 
 void dsv41_http_fini(Dsv41Http *h) {
+    fprintf(stderr, "server: FIFO arrivals %llu, skipped %llu, retries %llu, bytes %llu, retry ms %.3f\n",
+            (unsigned long long)h->queued, (unsigned long long)fifo_avoided,
+            (unsigned long long)fifo_calls, (unsigned long long)fifo_bytes, fifo_ns * 1e-6);
     for (int i = 0; i < HT_CONNS; ++i) if (h->c[i].fd != -1) conn_free(h, &h->c[i]);
     if (h->epfd >= 0) plasm_sys_close(h->epfd);
     if (h->lfd >= 0) plasm_sys_close(h->lfd);

@@ -38,6 +38,8 @@ def wrapped(*args, **kw):
     for k in kn:
         if k in ("reductions", "groups"):
             continue  # tail count = token groups: differs by HC_TG by design
+        if T.PUSH and k == "part":
+            continue  # push builds leave the slots re-armed (checked by compare)
         a, b = ko[k], kn[k]
         same = np.array_equal(a, b, equal_nan=a.dtype.kind == "f") if isinstance(a, np.ndarray) else a == b
         if not same:

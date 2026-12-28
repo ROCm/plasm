@@ -14,7 +14,7 @@ static int ix_common(const Dsv41Engine *e) {
     for (int r = 0; r < e->n_rank; r++) {
         const Dsv41IndexSetup *t = e->index_in[r];
         if (a->runs != t->runs || a->states != t->states || a->rot != t->rot ||
-            a->count != t->count || a->pages != t->pages || a->slots != t->slots ||
+            a->count != t->count || a->keep_count != t->keep_count || a->pages != t->pages || a->slots != t->slots ||
             a->rot_rows != t->rot_rows) return 0;
     }
     return 1;
@@ -50,7 +50,7 @@ static void ix_copy_compression(Dsv41CompressionPlan *o, const Dsv41CompressionP
 static int ix_local_pids = -1;  /* main thread sets before worker publish */
 static const uint32_t *ix_local_table(const Dsv41IndexSetup *in, const uint32_t *pids, int f) {
     _Static_assert(sizeof(Dsv41IndexTile) == 8 * sizeof(uint32_t) && !offsetof(Dsv41IndexTile, gid), "page layout");
-    if (in->count > 16) return pids;  /* bound the pointer scan to the current DSpark batch */
+    if (in->count > 64) return pids;  /* the pointer scan is count * count */
     const Dsv41IndexRun *one = NULL;
     for (unsigned j = 0; j < in->count; ++j) {
         const Dsv41IndexRun *run = &in->runs[j];
@@ -82,6 +82,7 @@ static int ix_publish(Dsv41Engine *e, int r) {
     const uint64_t dc = (uintptr_t)in->candidates - (uintptr_t)e->index_in[0]->candidates;
     const uint64_t dt = (uintptr_t)in->tiles - (uintptr_t)e->index_stage->tiles;
     const uint64_t db = (uintptr_t)w - (uintptr_t)s;
+    const uint64_t dy = s->one_groups[0] | s->one_groups[1] | s->one_groups[2] ? IV(B_SEL_SYNC) - I0(B_SEL_SYNC) : 0;   /* B_SEL_PAIRS: same arena */
     unsigned nt = 0;
     for (int f = 0; f < 3; f++) {
         const Dsv41IndexSize *z = &s->plans[f].size;
@@ -102,8 +103,8 @@ static int ix_publish(Dsv41Engine *e, int r) {
         for (uint32_t k = 0; k < c->nd; k++)
             memcpy(in->tiles + c->d_off[k], e->index_stage->tiles + c->d_off[k], c->d_n[k] * sizeof *in->tiles);
     }
-    h->rank = r; h->rows = s->rows; h->max_m = s->max_m; h->arena_base = b->arena_va[r];
-    w->rank = r; w->rows = s->rows; w->max_m = s->max_m; w->arena_base = b->arena_va[r];
+    h->rank = r; h->rows = s->rows; h->rows_lo = s->rows_lo; h->max_m = s->max_m; h->arena_base = b->arena_va[r];
+    w->rank = r; w->rows = s->rows; w->rows_lo = s->rows_lo; w->max_m = s->max_m; w->arena_base = b->arena_va[r];
     memcpy(w->q_rot, s->q_rot, s->rows * sizeof s->q_rot[0]);
     for (int f = 0; f < 3; f++) {
         const Dsv41IndexPlan *a = s->plans + f;
@@ -148,6 +149,25 @@ static int ix_publish(Dsv41Engine *e, int r) {
             }
             u->tasks[l][i] = t;
         }
+        /* K_SELECT1: the same tasks, one list. dsv41_buf_va is one base per rank for arena buffers. */
+        h->one_groups[f] = w->one_groups[f] = s->one_groups[f];
+        h->one_q22[f] = w->one_q22[f] = s->one_q22[f];
+        h->one_arg[f] = s->one_arg[f];
+        if (s->one_groups[f]) h->one_arg[f].tasks = w->one[f];
+        w->one_arg[f] = h->one_arg[f];
+        prior = local = NULL;
+        for (unsigned i = 0; s->one_groups[f] && i < a->select_count[2]; i++) {
+            Dsv41Select1Task t = s->one[f][i];
+#define REBASE(field, delta) if (t.field) t.field = (void *)((uintptr_t)t.field + (delta))
+            REBASE(scores, ds); REBASE(ids, dc); REBASE(ids_out, dc);
+            REBASE(mapped_out, t.k == 2048 ? dc : dp); REBASE(sync, dy); REBASE(pairs, dy);
+#undef REBASE
+            if (ix_local_pids > 0 && e->tcache && t.pids) {
+                if (t.pids != prior) { prior = t.pids; local = ix_local_table(in, prior, f); }
+                t.pids = local;
+            }
+            w->one[f][i] = t;
+        }
         if (f < 2) {
             memcpy(w->key_rot[f], s->key_rot[f], a->size.appends * sizeof s->key_rot[0][0]);
             const Dsv41CompressionPlan *p = &s->compression[f];
@@ -178,12 +198,25 @@ static int ix_publish(Dsv41Engine *e, int r) {
             (void *)wr[W_INDEX_K].a, (void *)wr[W_INDEX_K].b, f < 2 ? w->key_rot[f][0] : NULL};
         Dsv41IndexProjections *v = h->proj + j, *u = w->proj + j;
         if (dsv41_index_bind(&args, &buf, s->plans + f, v)) return -1;
+        if (dsv41_c64_v3_enabled() && s->plans[f].size.rows > PL_MAX_M && v->query_groups >= 160u) {
+            const uint32_t qn = v->query_groups / 160u;
+            const uint32_t act = (qn - 1u) * 16u + v->queries[qn - 1u].query.rows;
+            if (act > PL_MAX_M) {
+                v->queries[0].query.rows = act;
+                v->query_groups = 384u + 2u * ((act + 15u) / 16u);
+            }
+        }
         v->query_arg = (uintptr_t)u->queries;
         v->key_arg = (uintptr_t)u->keys;
         for (unsigned i = 0; i < v->key_groups; i++) v->keys[i].dest = w->plans[f].dest + i * 8;
-        memcpy(u, v, offsetof(Dsv41IndexProjections, queries) + (v->query_groups / 160u) * sizeof v->queries[0]);
+        const unsigned qn_cp = (v->query_groups && v->queries[0].query.rows > 16u) ? 1u : (v->query_groups / 160u);
+        memcpy(u, v, offsetof(Dsv41IndexProjections, queries) + qn_cp * sizeof v->queries[0]);
         memcpy(u->keys, v->keys, v->key_groups * sizeof v->keys[0]);
         h->score[j] = h->plans[f].score;
+        if (f == 2 && dsv41_c64_v4_enabled() && h->plans[f].score.tile_shift >= 2u && (h->plans[f].score_groups & 3u) == 0u) {
+            h->score[j].tile_shift = h->plans[f].score.tile_shift - 2u;
+            h->score[j].tile_mask  = (1u << h->score[j].tile_shift) - 1u;
+        }
         if (j == 1 || j == 2) h->score[j].records = (uintptr_t)w->other[j-1];
     }
     memcpy(w->score, h->score, sizeof w->score);
@@ -215,6 +248,10 @@ static void ix_digest(const Dsv41IndexBound *w, uint64_t d[8]) {
         d[0] = ix_fnv(d[0], p->select, sizeof p->select);
         d[1] = ix_fnv(d[1], p->scores, p->score_count * sizeof p->scores[0]);
         for (int l = 0; l < 3; l++) d[2] = ix_fnv(d[2], p->tasks[l], p->select_count[l] * sizeof p->tasks[l][0]);
+        d[2] = ix_fnv(d[2], &w->one_groups[f], sizeof w->one_groups[f]);
+        d[2] = ix_fnv(d[2], &w->one_q22[f], sizeof w->one_q22[f]);
+        d[2] = ix_fnv(d[2], &w->one_arg[f], sizeof w->one_arg[f]);
+        if (w->one_groups[f]) d[2] = ix_fnv(d[2], w->one[f], p->select_count[2] * sizeof w->one[f][0]);
         if (f < 2) {
             const Dsv41CompressionPlan *c = w->compression + f;
             d[3] = ix_fnv(d[3], c, 16);
@@ -230,13 +267,14 @@ static void ix_digest(const Dsv41IndexBound *w, uint64_t d[8]) {
     d[4] = ix_fnv(d[4], w->q_rot, w->rows * sizeof w->q_rot[0]);
     for (int j = 0; j < 8; j++) {
         const Dsv41IndexProjections *v = w->proj + j;
+        const unsigned qn_dg = (v->query_groups && v->queries[0].query.rows > 16u) ? 1u : (v->query_groups / 160u);
         d[6] = ix_fnv(d[6], v, offsetof(Dsv41IndexProjections, queries));
-        d[6] = ix_fnv(d[6], v->queries, (v->query_groups / 160u) * sizeof v->queries[0]);
+        d[6] = ix_fnv(d[6], v->queries, qn_dg * sizeof v->queries[0]);
         d[6] = ix_fnv(d[6], v->keys, v->key_groups * sizeof v->keys[0]);
     }
     d[7] = ix_fnv(d[7], w->score, sizeof w->score);
     for (int j = 0; j < 2; j++) d[7] = ix_fnv(d[7], w->other[j], w->plans[0].score_count * sizeof w->other[j][0]);
-    d[7] = ix_fnv(d[7], &w->rows, 3 * sizeof w->rows);
+    d[7] = ix_fnv(d[7], &w->rows, 4 * sizeof w->rows);
 }
 static int ix_check_rank(Dsv41Engine *e, int r, const char **why) {   /* thread-safe per rank */
     static Dsv41Plan tmps[EN_RANKS];
@@ -255,6 +293,8 @@ static int ix_check_rank(Dsv41Engine *e, int r, const char **why) {   /* thread-
             for (unsigned i = 0; i < z->select_count[2]; ++i) {
                 Dsv41SelectTask *t = &z->tasks[2][i];
                 if (t->pids) t->pids = ix_local_table(e->index_in[r], t->pids, f);
+                Dsv41Select1Task *o = &e->index_out[r]->one[f][i];
+                if (e->index_out[r]->one_groups[f] && o->pids) o->pids = ix_local_table(e->index_in[r], o->pids, f);
             }
         }
         ix_digest(e->index_out[r], b);
