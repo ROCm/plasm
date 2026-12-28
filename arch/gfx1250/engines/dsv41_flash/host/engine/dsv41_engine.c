@@ -1300,6 +1300,7 @@ static uint32_t enqueue_readback(Dsv41Engine *e) {
     return (uint32_t)e->n_rank;
 }
 
+#if defined(SV_DRY) || defined(FAKE_KFD)
 /* DSV41_PAR: launches that may start while earlier ones still run. All of these finish on their own (no workgroup
  * waits for another launch, another workgroup or another GPU), so they cannot starve the launch they join, whose
  * workgroups are all placed before them. */
@@ -1355,6 +1356,7 @@ static uint32_t step_bars(Dsv41Engine *e, uint32_t first, uint32_t last, int ove
     }
     return bars;
 }
+#endif
 
 static int step_check(Dsv41Engine *e, uint32_t first, uint32_t last, uint32_t per_gpu[EN_RANKS], const char **why) {
     const Dsv41Plan *P0 = e->step_plan;
@@ -1558,9 +1560,11 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
  *   later step is refused; the server stops on any step error already. */
 static int step_split(Dsv41Engine *e, uint32_t M, const char **why) {
     static int ktime_on = -1; if (ktime_on < 0) { const char *c = getenv("DSV41_KTIME"); ktime_on = c && atoi(c) > 0; }
-    const uint64_t t_in = en_ns();
     if (step_guard(e, why)) return -2;
     if (par_refused(e, why)) return -14;
+#if defined(SV_DRY) || defined(FAKE_KFD)
+    const uint64_t t_in = en_ns();
+#endif
     int rc = prepare_template(e, M, why);
     if (rc) return rc;
     uint32_t s = 0;
