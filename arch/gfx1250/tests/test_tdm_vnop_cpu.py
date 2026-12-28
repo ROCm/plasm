@@ -179,6 +179,9 @@ EXTRA_VARIANTS = {
 
 # Files that require explicit defines (cannot assemble with no -D).
 SKIP_DEFAULT = {
+    # These two need a newer assembler than ROCm 7.2. `make -C host/step1 test` checks their four ranks.
+    "arch/gfx1250/engines/dsv41_flash/host/step1/kernels/k_dsv41_step1_target.s",
+    "arch/gfx1250/engines/dsv41_flash/host/step1/kernels/k_dsv41_step1_draft.s",
     "arch/gfx1250/engines/muse_spark/serving/kernels/d3.asm",
     "arch/gfx1250/engines/muse_spark/serving/kernels/d3_opt.asm",
     "arch/gfx1250/engines/muse_spark/serving/kernels/k_cb_moe_gu_mxfp4_persist_tk.asm",
