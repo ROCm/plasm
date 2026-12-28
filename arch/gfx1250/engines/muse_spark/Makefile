@@ -192,7 +192,7 @@ all: $(KERNEL_BINS) $(BUILD)/kfd_mgpu.o $(BUILD)/safetensors_muse.o $(BUILD)/mus
 $(BUILD):
 	mkdir -p $@
 
-PATCH_KDESC = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
+PATCH_KDESC = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
 
 $(BUILD)/k_lxe_moe_gu_v3_pipe.bin: kernels/k_lxe_moe_gu_v3_pipe.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc Makefile | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -DTILE_ORDER=1 -DTDM_SCALE_FLAGS=TDM_FLAG_DEFAULT -f bin $< -o $@.raw
