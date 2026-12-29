@@ -9,6 +9,10 @@
 // Labels are the code offsets of the first build. The offsets of s_prefetch_inst_pc_rel are plain distances: after a change of
 // the code size, check that the farthest prefetch still ends inside the loaded image.
 //
+// Each of 160 groups writes one FP32 sum of squares per row beside the existing partials in plog.
+// The six rows start at byte 245760 for the feed-forward network and 704512 for attention.
+// Each row has 160 adjacent sums. The reduction reads them in the same group order as before.
+//
 // Arguments:
 //   +0   recv0  receive buffer of rank 0
 //   +8   recv1
@@ -59,9 +63,9 @@ body_0:
     s_cmp_lt_i32 s2, 8
     s_wait_dscnt 0x0
     s_barrier_signal -1
-    s_cselect_b32 s8, -1, 0
+    s_cselect_b32 s94, -1, 0
     s_getreg_b32 s4, hwreg(HW_REG_IB_STS2, 6, 4)
-    s_and_b32 s2, s8, exec_lo
+    s_and_b32 s2, s94, exec_lo
     s_cselect_b32 m0, 2, 1
     s_bfe_u32 s2, ttmp6, 0x4000c
     s_and_b32 s3, ttmp6, 15
@@ -207,43 +211,30 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s4
     s_load_b32 s2, s[0:1], 0x40 nv
     s_bitcmp1_b32 s104, 0
-    v_writelane_b32 v254, s8, 2
-    s_cselect_b32 s48, 0xc00000, 0
     s_add_nc_u64 s[40:41], s[44:45], 0x4c0
+    s_cselect_b32 s48, 0xc00000, 0
     s_wait_kmcnt 0x0
     s_cmp_eq_u32 s2, 0
     s_cselect_b32 s2, -1, 0
-    s_and_b32 s2, s2, s8
+    s_and_b32 s2, s2, s94
     s_and_b32 vcc_lo, exec_lo, s2
     s_add_nc_u64 s[2:3], s[44:45], 0x138
-.if RANK == 0
-    v_writelane_b32 v254, s2, 3
-    v_writelane_b32 v254, s3, 4
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
+    v_writelane_b32 v254, s2, 2
+    v_writelane_b32 v254, s3, 3
+    s_add_nc_u64 s[2:3], s[44:45], 0x278
     v_writelane_b32 v254, s2, 4
     v_writelane_b32 v254, s3, 5
-.endif
-    s_add_nc_u64 s[2:3], s[44:45], 0x278
-.if RANK == 0
-    v_writelane_b32 v254, s2, 5
-    v_writelane_b32 v254, s3, 6
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s2, 6
-    v_writelane_b32 v254, s3, 7
-.endif
-    s_cbranch_vccnz .L_00420
+    s_cbranch_vccnz .L_00418
     s_add_nc_u64 s[88:89], s[44:45], 0x4c0
     s_mov_b32 s2, 0
-    s_branch .L_00424
-.L_00420:
+    s_branch .L_0041c
+.L_00418:
     s_mov_b32 s2, -1
-.L_00424:
+.L_0041c:
     s_and_b32 s2, s2, exec_lo
     s_cselect_b32 s2, 1, 0
     s_cmp_lg_u32 s2, 1
-    s_cbranch_scc1 .L_03eec
+    s_cbranch_scc1 .L_03ee4
     v_mov_b32_e32 v8, v0
     s_mov_b32 s24, s99
     s_load_b64 s[4:5], s[44:45], 0x138 nv
@@ -279,72 +270,72 @@ body_0:
     v_cndmask_b32_e32 v3, 0, v3, vcc_lo
     v_cndmask_b32_e32 v2, 0, v2, vcc_lo
     v_cmpx_gt_i64_e32 v[2:3], v[8:9]
-    s_cbranch_execz .L_004fc
+    s_cbranch_execz .L_004f4
     v_lshlrev_b64_e32 v[4:5], 7, v[8:9]
     v_add_nc_u64_e32 v[4:5], s[2:3], v[4:5]
     global_prefetch_b8 v[4:5], off
-.L_004fc:
+.L_004f4:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u64_e32 v[4:5], 0x100, v[8:9]
     s_mov_b32 s4, exec_lo
     v_cmpx_lt_i64_e32 v[4:5], v[2:3]
-    s_cbranch_execz .L_00528
+    s_cbranch_execz .L_00520
     v_lshlrev_b64_e32 v[4:5], 7, v[4:5]
     v_add_nc_u64_e32 v[4:5], s[2:3], v[4:5]
     global_prefetch_b8 v[4:5], off
-.L_00528:
+.L_00520:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u64_e32 v[4:5], 0x200, v[8:9]
     s_mov_b32 s4, exec_lo
     v_cmpx_lt_i64_e32 v[4:5], v[2:3]
-    s_cbranch_execz .L_00554
+    s_cbranch_execz .L_0054c
     v_lshlrev_b64_e32 v[4:5], 7, v[4:5]
     v_add_nc_u64_e32 v[4:5], s[2:3], v[4:5]
     global_prefetch_b8 v[4:5], off
-.L_00554:
+.L_0054c:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u64_e32 v[4:5], 0x300, v[8:9]
     s_mov_b32 s4, exec_lo
     v_cmpx_lt_i64_e32 v[4:5], v[2:3]
-    s_cbranch_execz .L_00580
+    s_cbranch_execz .L_00578
     v_lshlrev_b64_e32 v[4:5], 7, v[4:5]
     v_add_nc_u64_e32 v[4:5], s[2:3], v[4:5]
     global_prefetch_b8 v[4:5], off
-.L_00580:
+.L_00578:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u64_e32 v[4:5], 0x400, v[8:9]
     s_mov_b32 s4, exec_lo
     v_cmpx_lt_i64_e32 v[4:5], v[2:3]
-    s_cbranch_execz .L_005ac
+    s_cbranch_execz .L_005a4
     v_lshlrev_b64_e32 v[2:3], 7, v[4:5]
     v_add_nc_u64_e32 v[2:3], s[2:3], v[2:3]
     global_prefetch_b8 v[2:3], off
-.L_005ac:
+.L_005a4:
     s_or_b32 exec_lo, exec_lo, s4
     s_load_b64 s[2:3], s[44:45], 0x278 nv
     v_lshl_add_u32 v1, s24, 8, v8
     s_mov_b32 s4, exec_lo
     v_cmpx_gt_i32_e32 0x17318, v1
-    s_cbranch_execz .L_005f0
+    s_cbranch_execz .L_005e8
     v_mov_b32_e32 v2, 0
     v_mov_b32_e32 v3, v2
     v_mov_b32_e32 v4, v2
     v_mov_b32_e32 v5, v2
     s_wait_kmcnt 0x0
     global_store_b128 v1, v[2:5], s[2:3] scale_offset
-.L_005f0:
+.L_005e8:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u32_e32 v2, 0x10000, v1
     s_mov_b32 s4, exec_lo
     v_cmpx_gt_i32_e32 0x17318, v2
-    s_cbranch_execz .L_0062c
+    s_cbranch_execz .L_00624
     v_mov_b32_e32 v4, 0
     v_mov_b32_e32 v5, v4
     v_mov_b32_e32 v6, v4
     v_mov_b32_e32 v7, v4
     s_wait_kmcnt 0x0
     global_store_b128 v2, v[4:7], s[2:3] scale_offset
-.L_0062c:
+.L_00624:
     s_or_b32 exec_lo, exec_lo, s4
     s_clause 0x1
     s_load_b128 s[4:7], s[44:45], 0x200 nv
@@ -352,7 +343,7 @@ body_0:
     s_wait_kmcnt 0x0
     s_mov_b32 s3, exec_lo
     v_cmpx_gt_i32_e32 0xf00, v1
-    s_cbranch_execz .L_00858
+    s_cbranch_execz .L_00850
     v_mul_hi_i32 v2, 0x66666667, v1
     s_load_b64 s[8:9], s[44:45], 0x248 nv
     v_cmp_gt_i32_e32 vcc_lo, 0, v1
@@ -397,7 +388,7 @@ body_0:
     global_store_b128 v[16:17], v[10:13], off offset:30720
     global_store_b128 v[14:15], v[4:7], off
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_00858
+    s_cbranch_execz .L_00850
     v_ashrrev_i32_e32 v3, 31, v2
     v_mov_b32_e32 v5, v4
     v_lshlrev_b64_e32 v[6:7], 4, v[2:3]
@@ -426,7 +417,7 @@ body_0:
     global_store_b32 v[12:13], v4, off offset:12
     global_store_b32 v[14:15], v4, off offset:12
     global_store_b128 v[10:11], v[4:7], off offset:48
-.L_00858:
+.L_00850:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
@@ -434,29 +425,29 @@ body_0:
     v_cmp_eq_u32_e64 s2, 0, v8
     s_barrier_wait 1
     s_and_saveexec_b32 s3, s2
-    s_cbranch_execz .L_00938
+    s_cbranch_execz .L_00930
     s_mov_b32 s9, exec_lo
     s_mov_b32 s8, exec_lo
     v_mbcnt_lo_u32_b32 v1, s9, 0
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_008ac
+    s_cbranch_execz .L_008a4
     s_bcnt1_i32_b32 s9, s9
     v_mov_b32_e32 v1, 0
     v_mov_b32_e32 v2, s9
     global_atomic_add_u32 v1, v2, s[84:85] offset:22448 scope:SCOPE_DEV
-.L_008ac:
+.L_008a4:
     s_or_b32 exec_lo, exec_lo, s8
     s_cmp_gt_i32 s24, 0x5f
-    s_cbranch_scc1 .L_00938
+    s_cbranch_scc1 .L_00930
     v_mov_b32_e32 v1, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v1, s[84:85] offset:22448 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_00928
+    s_cbranch_vccnz .L_00920
     s_mov_b64 s[8:9], 0
-.L_008f0:
+.L_008e8:
     s_sleep 1
     global_load_b32 v2, v1, s[84:85] offset:22448 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s10, 0x8f0d17f, s[8:9]
@@ -465,17 +456,17 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v2
     s_and_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
-    s_cbranch_vccnz .L_008f0
-.L_00928:
+    s_cbranch_vccnz .L_008e8
+.L_00920:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_00938:
+.L_00930:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_cmp_gt_i32 s24, 0x5f
     s_barrier_wait 1
-    s_cbranch_scc1 .L_03dc8
+    s_cbranch_scc1 .L_03dc0
     v_mov_b32_e32 v1, v0
     v_ashrrev_i32_e32 v2, 31, v1
     s_ashr_i32 s3, s24, 31
@@ -1208,7 +1199,7 @@ body_0:
     ds_store_b128 v153, v[22:25] offset:6064
     ds_store_b128 v32, v[26:29] offset:56576
     s_and_saveexec_b32 s4, s3
-    s_cbranch_execz .L_01f34
+    s_cbranch_execz .L_01f2c
     v_add_nc_u32_e32 v24, v81, v62
     v_add_nc_u64_e32 v[22:23], s[8:9], v[48:49]
     v_mov_b16_e32 v21.h, v82.l
@@ -1259,7 +1250,7 @@ body_0:
     global_store_b64 v[10:11], v[8:9], off offset:8 scope:SCOPE_DEV
     ds_store_b128 v25, v[6:9] offset:6064
     ds_store_b128 v12, v[2:5] offset:56576
-.L_01f34:
+.L_01f2c:
     s_or_b32 exec_lo, exec_lo, s4
     v_fma_f32 v6, v140, v140, 0
     v_fma_f32 v7, v136, v136, 0
@@ -1364,7 +1355,7 @@ body_0:
     v_mov_b32_dpp v4, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v5, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cmpx_eq_u32_e32 0, v58
-    s_cbranch_execz .L_02188
+    s_cbranch_execz .L_02180
     s_lshl_b32 s4, s25, 7
     v_add_f32_e32 v3, v3, v5
     s_lshl3_add_u32 s4, s26, s4
@@ -1373,98 +1364,98 @@ body_0:
     s_clause 0x1
     global_store_b32 v5, v3, s[50:51] offset:96 scale_offset
     global_store_b32 v5, v2, s[50:51] offset:100 scale_offset
-.L_02188:
+.L_02180:
     s_or_b32 exec_lo, exec_lo, s5
     v_lshl_add_u32 v2, v1, 4, 0
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x520, v1
-    s_cbranch_execz .L_021bc
+    s_cbranch_execz .L_021b4
     v_mov_b32_e32 v4, 0
     v_mov_b32_e32 v5, v4
     v_mov_b32_e32 v6, v4
     v_mov_b32_e32 v7, v4
     ds_store_b128 v2, v[4:7] offset:25088
-.L_021bc:
+.L_021b4:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v4, 0x100, v1
     s_mov_b32 s5, exec_lo
     v_lshl_add_u32 v3, v4, 4, 0
     v_cmpx_gt_i32_e32 0x520, v4
-    s_cbranch_execz .L_021f8
+    s_cbranch_execz .L_021f0
     v_mov_b32_e32 v6, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v3, v[6:9] offset:25088
-.L_021f8:
+.L_021f0:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v5, 0x200, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x520, v5
-    s_cbranch_execz .L_02234
+    s_cbranch_execz .L_0222c
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v5, v5, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v5, v[6:9] offset:25088
-.L_02234:
+.L_0222c:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v5, 0x300, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x520, v5
-    s_cbranch_execz .L_02270
+    s_cbranch_execz .L_02268
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v5, v5, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v5, v[6:9] offset:25088
-.L_02270:
+.L_02268:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v5, 0x400, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x520, v5
-    s_cbranch_execz .L_022ac
+    s_cbranch_execz .L_022a4
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v5, v5, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v5, v[6:9] offset:25088
-.L_022ac:
+.L_022a4:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v5, 0x500, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x520, v5
-    s_cbranch_execz .L_022e8
+    s_cbranch_execz .L_022e0
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v5, v5, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v5, v[6:9] offset:25088
-.L_022e8:
+.L_022e0:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x148, v1
-    s_cbranch_execz .L_02314
+    s_cbranch_execz .L_0230c
     v_mov_b32_e32 v6, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v2, v[6:9] offset:51328
-.L_02314:
+.L_0230c:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x148, v4
-    s_cbranch_execz .L_02340
+    s_cbranch_execz .L_02338
     v_mov_b32_e32 v4, 0
     v_mov_b32_e32 v5, v4
     v_mov_b32_e32 v6, v4
     v_mov_b32_e32 v7, v4
     ds_store_b128 v3, v[4:7] offset:51328
-.L_02340:
+.L_02338:
     s_or_b32 exec_lo, exec_lo, s5
     v_bfe_i32 v2, v58, 0, 8
     v_lshrrev_b32_e32 v3, 31, v61
@@ -1745,7 +1736,7 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 0xc0, v1
-    s_cbranch_execz .L_02ca0
+    s_cbranch_execz .L_02c98
     v_nop
     v_nop
     v_nop
@@ -1812,21 +1803,21 @@ body_0:
     v_add_f32_e32 v2, v2, v3
     v_lshl_add_u32 v3, v4, 5, v5
     global_store_b32 v3, v2, s[50:51] scale_offset
-.L_02ca0:
+.L_02c98:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_storecnt 0x0
     s_barrier_signal 2
     v_readfirstlane_b32 s4, v236
     s_cmp_lg_u32 s4, 0
     s_barrier_wait 1
-    s_cbranch_scc1 .L_02cc0
+    s_cbranch_scc1 .L_02cb8
     s_barrier_signal -3
-.L_02cc0:
+.L_02cb8:
     s_mov_b32 s5, exec_lo
     s_barrier_wait 0xfffd
     global_inv scope:SCOPE_SE
     v_cmpx_gt_i32_e32 8, v1
-    s_cbranch_execz .L_02ee0
+    s_cbranch_execz .L_02ed8
     s_lshl_b32 s4, s25, 12
     v_nop
     v_lshl_add_u32 v2, v1, 5, s4
@@ -1902,7 +1893,7 @@ body_0:
     v_add_f32_e32 v2, 0x1e3ce508, v2
     v_rsq_f32_e32 v2, v2
     ds_store_b32 v3, v2
-.L_02ee0:
+.L_02ed8:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_loadcnt_dscnt 0x0
     s_barrier_signal 2
@@ -1949,7 +1940,7 @@ body_0:
     v_cvt_pk_bf16_f32 v7, v12, v13
     ds_store_b128 v32, v[4:7] offset:46080
     s_and_saveexec_b32 s4, s3
-    s_cbranch_execz .L_03118
+    s_cbranch_execz .L_03110
     v_add_nc_u32_e32 v4, s28, v62
     v_mad_u32 v3, 0x148, v61, v62
     v_ashrrev_i32_e32 v5, 31, v4
@@ -1989,14 +1980,14 @@ body_0:
     v_cvt_pk_bf16_f32 v4, v4, v5
     v_cvt_pk_bf16_f32 v5, v8, v9
     ds_store_b128 v19, v[2:5] offset:46080
-.L_03118:
+.L_03110:
     s_or_b32 exec_lo, exec_lo, s4
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s4, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 0x50, v1
-    s_cbranch_execz .L_037dc
+    s_cbranch_execz .L_037d4
     v_mul_hi_i32 v2, 0x66666667, v1
     v_lshrrev_b32_e32 v3, 31, v2
     v_ashrrev_i32_e32 v2, 2, v2
@@ -2210,15 +2201,15 @@ body_0:
     global_store_b64 v[30:31], v[8:9], off offset:40 scope:SCOPE_DEV
     global_store_b64 v[30:31], v[2:3], off offset:48 scope:SCOPE_DEV
     global_store_b64 v[30:31], v[4:5], off offset:56 scope:SCOPE_DEV
-.L_037dc:
+.L_037d4:
     s_or_b32 exec_lo, exec_lo, s4
     s_cmp_lg_u32 s26, 1
-    s_cbranch_scc1 .L_03dbc
+    s_cbranch_scc1 .L_03db4
     v_lshlrev_b32_e32 v2, 7, v61
     s_mov_b32 s3, exec_lo
     v_add3_u32 v1, 0xf180, 0, v2
     v_cmpx_gt_i32_e32 25, v58
-    s_cbranch_execz .L_03a2c
+    s_cbranch_execz .L_03a24
     v_bfe_i32 v3, v58, 0, 8
     v_lshlrev_b32_e32 v4, 5, v61
     v_lshl_add_u32 v5, s25, 7, v61
@@ -2297,7 +2288,7 @@ body_0:
     v_add_f32_e32 v3, v4, v3
     v_lshl_add_u32 v4, v58, 2, v1
     ds_store_b32 v4, v3
-.L_03a2c:
+.L_03a24:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
@@ -2316,7 +2307,7 @@ body_0:
     v_add_f32_e32 v5, 0x1e3ce508, v5
     v_rsq_f32_e32 v5, v5
     v_cmpx_gt_i32_e32 4, v58
-    s_cbranch_execz .L_03bbc
+    s_cbranch_execz .L_03bb4
     v_bfe_i32 v7, v58, 0, 8
     v_lshrrev_b16 v7.l, 13, v7.l
     v_and_b16 v7.l, v7.l, 3
@@ -2364,7 +2355,7 @@ body_0:
     s_clause 0x1
     global_store_b32 v7, v6, s[12:13] scale_offset scope:SCOPE_DEV
     global_store_b32 v7, v1, s[14:15] scale_offset scope:SCOPE_DEV
-.L_03bbc:
+.L_03bb4:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_dscnt 0x0
     v_mul_f32_e32 v1, v2, v5
@@ -2391,8 +2382,8 @@ body_0:
     v_rcp_f32_e32 v2, v2
     v_nop
     v_mul_f32_e32 v2, v1, v2
-    s_branch .L_03cb4
-.L_03c54:
+    s_branch .L_03cac
+.L_03c4c:
     v_add_f32_dpp v2, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_add_co_i32 s3, s3, -4
     s_mov_b32 s4, 0
@@ -2407,12 +2398,12 @@ body_0:
     v_rcp_f32_e32 v3, v3
     v_nop
     v_mul_f32_e32 v2, v2, v3
-.L_03ca4:
+.L_03c9c:
     s_and_b32 s4, s4, exec_lo
     s_cselect_b32 s4, 1, 0
     s_cmp_lg_u32 s4, 1
-    s_cbranch_scc0 .L_03d9c
-.L_03cb4:
+    s_cbranch_scc0 .L_03d94
+.L_03cac:
     v_add_f32_dpp v1, v2, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_cmp_eq_u32 s3, 0
     v_add_f32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
@@ -2450,22 +2441,22 @@ body_0:
     v_rcp_f32_e32 v2, v2
     v_nop
     v_mul_f32_e32 v1, v1, v2
-    s_cbranch_scc0 .L_03c54
+    s_cbranch_scc0 .L_03c4c
     s_mov_b32 s4, -1
-    s_branch .L_03ca4
-.L_03d9c:
+    s_branch .L_03c9c
+.L_03d94:
     s_mov_b32 s3, exec_lo
     v_cmpx_gt_i32_e32 16, v58
-    s_cbranch_execz .L_03db8
+    s_cbranch_execz .L_03db0
     v_add_nc_u32_e32 v2, v59, v18
     global_store_b32 v2, v1, s[42:43] scale_offset scope:SCOPE_DEV
-.L_03db8:
+.L_03db0:
     s_or_b32 exec_lo, exec_lo, s3
-.L_03dbc:
+.L_03db4:
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_03dc8:
+.L_03dc0:
     s_load_b32 s3, s[44:45], 0x4c0
     s_wait_kmcnt 0x0
     s_bitcmp0_b32 s3, 9
@@ -2474,32 +2465,32 @@ body_0:
     s_cselect_b32 s4, -1, 0
     s_or_b32 s3, s4, s3
     s_and_b32 vcc_lo, exec_lo, s3
-    s_cbranch_vccnz .L_03e0c
+    s_cbranch_vccnz .L_03e04
     s_get_pc_i64 s[102:103]
-.L_03df8:
-    s_add_co_u32 s102, s102, (.L_408d4-.L_03df8)&0xffffffff
-    s_add_co_ci_u32 s103, s103, (.L_408d4-.L_03df8)>>32
+.L_03df0:
+    s_add_co_u32 s102, s102, (.L_409d0-.L_03df0)&0xffffffff
+    s_add_co_ci_u32 s103, s103, (.L_409d0-.L_03df0)>>32
     s_set_pc_i64 s[102:103]
 
 // ==== seam: input norm, mixing weights and Sinkhorn ====
-.L_03e0c:
+.L_03e04:
     s_wait_storecnt 0x0
     s_wait_loadcnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s4, s2
-    s_cbranch_execz .L_03ed8
+    s_cbranch_execz .L_03ed0
     s_mov_b32 s3, exec_lo
     s_mov_b32 s2, exec_lo
     v_mbcnt_lo_u32_b32 v1, s3, 0
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_03e58
+    s_cbranch_execz .L_03e50
     s_bcnt1_i32_b32 s3, s3
     v_mov_b32_e32 v1, 0
     v_mov_b32_e32 v2, s3
     global_atomic_add_u32 v1, v2, s[84:85] offset:22464 scope:SCOPE_DEV
-.L_03e58:
+.L_03e50:
     s_or_b32 exec_lo, exec_lo, s2
     v_mov_b32_e32 v1, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -2507,9 +2498,9 @@ body_0:
     global_load_b32 v2, v1, s[84:85] offset:22464 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_03ec8
+    s_cbranch_vccnz .L_03ec0
     s_mov_b64 s[2:3], 0
-.L_03e90:
+.L_03e88:
     s_sleep 1
     global_load_b32 v2, v1, s[84:85] offset:22464 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s5, 0x8f0d17f, s[2:3]
@@ -2518,128 +2509,81 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v2
     s_and_b32 s5, s5, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s5
-    s_cbranch_vccnz .L_03e90
-.L_03ec8:
+    s_cbranch_vccnz .L_03e88
+.L_03ec0:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_03ed8:
+.L_03ed0:
     s_or_b32 exec_lo, exec_lo, s4
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_mov_b64 s[88:89], s[40:41]
     s_barrier_wait 1
-.L_03eec:
-.if RANK == 0
-    v_writelane_b32 v254, s56, 7
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s56, 8
-.endif
+.L_03ee4:
+    v_writelane_b32 v254, s56, 6
     s_load_b32 s90, s[0:1], 0x28 nv
     v_s_rsq_f32 s0, 0x1e3ce508
     v_mov_b32_e32 v195, 0
     v_mov_b32_e32 v237, -1
-.if RANK == 0
-    v_writelane_b32 v254, s57, 8
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s57, 9
-.endif
+    v_writelane_b32 v254, s57, 7
     v_mov_b32_e32 v240, 0x451e0
     v_mov_b32_e32 v241, 0x4d204
     v_mov_b32_e32 v245, 0x4d200
     v_mov_b32_e32 v242, 0x121a0
-.if RANK == 0
-    v_writelane_b32 v254, s58, 9
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s58, 10
-.endif
+    v_writelane_b32 v254, s58, 8
     s_mov_b32 s1, s0
     v_mov_b32_e32 v243, 0x329d8
     v_mov_b32_e32 v248, 0x317f0
     v_mov_b32_e32 v249, 0x317f4
-.if RANK == 0
-    v_writelane_b32 v254, s59, 10
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s59, 11
-.endif
+    v_writelane_b32 v254, s59, 9
     s_mov_b32 s53, 0
     s_add_nc_u64 s[92:93], s[44:45], 0x4b8
     s_mov_b32 s95, 0xc3e00000
     s_mov_b32 s24, 0x76543210
-.if RANK == 0
-    v_writelane_b32 v254, s60, 11
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s60, 12
-.endif
+    v_writelane_b32 v254, s60, 10
     s_mov_b32 s98, 0xbfb8aa3b
     s_wait_kmcnt 0x0
     s_mov_b32 s91, s90
     s_mov_b32 s26, 0xc1200000
     s_mov_b32 s100, s53
-.if RANK == 0
-    v_writelane_b32 v254, s61, 12
-    v_writelane_b32 v254, s62, 13
-    v_writelane_b32 v254, s63, 14
-    v_writelane_b32 v254, s33, 15
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s61, 13
-    v_writelane_b32 v254, s62, 14
-    v_writelane_b32 v254, s63, 15
-    v_writelane_b32 v254, s33, 16
-.endif
+    v_writelane_b32 v254, s61, 11
+    v_writelane_b32 v254, s62, 12
+    v_writelane_b32 v254, s63, 13
+    v_writelane_b32 v254, s33, 14
     s_lshl_b32 s33, s104, 10
-.if RANK == 0
-    v_writelane_b32 v254, s0, 16
-    v_writelane_b32 v254, s1, 17
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
+    v_writelane_b32 v254, s0, 15
+    v_writelane_b32 v254, s1, 16
+    s_mov_b32 s1, 0x1bdb0
     v_writelane_b32 v254, s0, 17
     v_writelane_b32 v254, s1, 18
-.endif
-    s_mov_b32 s1, 0x1bdb0
-.if RANK == 0
-    v_writelane_b32 v254, s0, 18
-    v_writelane_b32 v254, s1, 19
-    v_writelane_b32 v254, s2, 20
-    v_writelane_b32 v254, s3, 21
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s0, 19
-    v_writelane_b32 v254, s1, 20
-    v_writelane_b32 v254, s2, 21
-    v_writelane_b32 v254, s3, 22
-.endif
-    s_branch .L_0404c
-.L_04004:
+    v_writelane_b32 v254, s2, 19
+    v_writelane_b32 v254, s3, 20
+    s_branch .L_04044
+.L_03ffc:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_04014:
+.L_0400c:
     s_or_b32 exec_lo, exec_lo, s2
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_mov_b32 s50, 40
     s_barrier_wait 1
-.L_04028:
+.L_04020:
     s_cmp_lg_u32 s50, 40
     s_mov_b32 s100, s50
-    s_cbranch_scc1 .L_0404c
+    s_cbranch_scc1 .L_04044
     s_get_pc_i64 s[102:103]
-.L_04038:
-    s_add_co_u32 s102, s102, (.L_3440c-.L_04038)&0xffffffff
-    s_add_co_ci_u32 s103, s103, (.L_3440c-.L_04038)>>32
+.L_04030:
+    s_add_co_u32 s102, s102, (.L_34510-.L_04030)&0xffffffff
+    s_add_co_ci_u32 s103, s103, (.L_34510-.L_04030)>>32
     s_set_pc_i64 s[102:103]
-.L_0404c:
+.L_04044:
     v_readfirstlane_b32 s30, v236
     s_mov_b32 s0, -1
     s_cmp_gt_i32 s30, 7
     s_cselect_b32 s29, -1, 0
     s_and_b32 vcc_lo, exec_lo, s29
-    s_cbranch_vccz .L_049a4
+    s_cbranch_vccz .L_0499c
     s_cmp_lg_u32 s30, 8
     s_mov_b32 s0, s99
     s_cselect_b32 s1, -1, 0
@@ -2647,8 +2591,8 @@ body_0:
     s_cselect_b32 s0, -1, 0
     s_or_b32 s0, s1, s0
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccz .L_1b0e4
-.L_04088:
+    s_cbranch_vccz .L_1b1d4
+.L_04080:
     s_mov_b32 s0, s99
     s_cmp_lt_i32 s0, 0xe0
     s_cselect_b32 s1, -1, 0
@@ -2657,7 +2601,7 @@ body_0:
     s_cselect_b32 s0, -1, 0
     s_or_b32 s0, s1, s0
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccnz .L_04920
+    s_cbranch_vccnz .L_04918
     s_mov_b32 s101, s53
     v_mov_b32_e32 v1, v0
     s_mul_u64 s[4:5], s[100:101], 0x268
@@ -2700,7 +2644,7 @@ body_0:
     s_cselect_b32 s0, 1, 0
     v_add_nc_u32_e32 v19, s13, v2
     s_cmp_lg_u32 s0, 1
-    s_cbranch_scc1 .L_042c0
+    s_cbranch_scc1 .L_042b8
     s_load_b128 s[16:19], s[44:45], 0x170 nv
     v_min_i32_e32 v4, 5, v19
     v_ashrrev_i32_e32 v5, 1, v10
@@ -2734,12 +2678,12 @@ body_0:
     global_load_b64 v[16:17], v194, s[0:1] offset:933888 scale_offset scope:SCOPE_SYS
     s_wait_loadcnt 0x0
     v_cmpx_ne_u32_e32 s8, v17
-    s_cbranch_execz .L_042b8
+    s_cbranch_execz .L_042b0
     v_lshl_add_u64 v[16:17], v[194:195], 3, s[0:1]
     s_mov_b32 s1, 0
     s_mov_b32 s0, 0
     v_add_nc_u64_e32 v[16:17], 0xe4000, v[16:17]
-.L_04278:
+.L_04270:
     s_sleep 1
     global_load_b64 v[24:25], v[16:17], off scope:SCOPE_SYS
     s_add_co_i32 s13, s1, 1
@@ -2752,11 +2696,11 @@ body_0:
     s_or_b32 s0, s1, s0
     s_mov_b32 s1, s13
     s_and_not1_b32 exec_lo, exec_lo, s0
-    s_cbranch_execnz .L_04278
-.L_042b8:
+    s_cbranch_execnz .L_04270
+.L_042b0:
     s_or_b32 exec_lo, exec_lo, s9
-    s_branch .L_042f4
-.L_042c0:
+    s_branch .L_042ec
+.L_042b8:
     v_mov_b32_e32 v14, 0
     v_mov_b32_e32 v6, 0
     v_mov_b32_e32 v20, -1
@@ -2770,17 +2714,17 @@ body_0:
     v_mov_b32_e32 v3, v6
     v_mov_b32_e32 v4, v6
     v_mov_b32_e32 v5, v6
-.L_042f4:
+.L_042ec:
     s_and_b32 s0, s12, exec_lo
     s_cselect_b32 s0, 1, 0
     s_wait_storecnt_dscnt 0x0
     s_cmp_lg_u32 s0, 1
-    s_cbranch_scc1 .L_04920
+    s_cbranch_scc1 .L_04918
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v21
     v_cmp_gt_i32_e64 s0, 6, v19
     s_and_b32 s0, vcc_lo, s0
     s_and_saveexec_b32 s8, s0
-    s_cbranch_execz .L_0484c
+    s_cbranch_execz .L_04844
     v_lshrrev_b32_e32 v11, 28, v22
     s_clause 0x1
     s_load_b128 s[12:15], s[44:45], 0x318 nv
@@ -2938,7 +2882,7 @@ body_0:
     global_store_b64 v[24:25], v[22:23], off offset:8 scope:SCOPE_DEV
     v_med3_u32 v14, v11, 1, 0xfe
     s_and_saveexec_b32 s0, vcc_lo
-    s_cbranch_execz .L_04804
+    s_cbranch_execz .L_047fc
     s_load_b64 s[12:13], s[4:5], 0x140 nv
     v_lshlrev_b32_e32 v11, 23, v14
     v_mov_b16_e32 v16.h, 0
@@ -2968,13 +2912,13 @@ body_0:
     v_cvt_pk_fp8_f32 v17.h, v15, v13 op_sel:[0,0,1]
     v_cvt_pk_fp8_f32 v16.h, v20, v7 op_sel:[0,0,1]
     global_store_b64 v[4:5], v[16:17], off scope:SCOPE_DEV
-.L_04804:
+.L_047fc:
     s_or_b32 exec_lo, exec_lo, s0
     v_and_b32_e32 v4, 3, v18
     v_cmp_eq_u32_e64 s0, 0, v4
     s_and_b32 s0, s0, vcc_lo
     s_and_b32 exec_lo, exec_lo, s0
-    s_cbranch_execz .L_0484c
+    s_cbranch_execz .L_04844
     s_load_b64 s[0:1], s[4:5], 0x148 nv
     v_ashrrev_i32_e32 v4, 2, v18
     v_ashrrev_i32_e32 v5, 31, v4
@@ -2982,13 +2926,13 @@ body_0:
     v_add_nc_u64_e32 v[4:5], s[0:1], v[4:5]
     v_lshl_add_u64 v[2:3], v[2:3], 4, v[4:5]
     global_store_b8 v[2:3], v14, off scope:SCOPE_DEV
-.L_0484c:
+.L_04844:
     s_or_b32 exec_lo, exec_lo, s8
     v_cmp_eq_u32_e32 vcc_lo, 0, v1
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_and_saveexec_b32 s1, vcc_lo
-    s_cbranch_execz .L_04890
+    s_cbranch_execz .L_04888
     s_mov_b32 s4, exec_lo
     v_mbcnt_lo_u32_b32 v1, s4, 0
     v_cmp_eq_u32_e64 s0, 0, v1
@@ -2997,20 +2941,20 @@ body_0:
     s_bcnt1_i32_b32 s0, s4
     v_mov_b32_e32 v1, s0
     ds_add_u32 v241, v1
-.L_04890:
+.L_04888:
     s_or_b32 exec_lo, exec_lo, s1
     s_cmp_eq_u32 s11, 8
     s_cselect_b32 s0, -1, 0
     s_and_b32 s1, s0, vcc_lo
     s_and_saveexec_b32 s0, s1
-    s_cbranch_execz .L_0491c
+    s_cbranch_execz .L_04914
     ds_load_b32 v1, v241
     s_lshl3_add_u32 s1, s100, 8
     s_wait_dscnt 0x0
     v_cmp_le_i32_e32 vcc_lo, s1, v1
-    s_cbranch_vccnz .L_048f8
+    s_cbranch_vccnz .L_048f0
     s_mov_b32 s4, 0
-.L_048c4:
+.L_048bc:
     s_sleep 1
     ds_load_b32 v1, v241
     s_add_co_i32 s5, s4, 1
@@ -3021,23 +2965,23 @@ body_0:
     s_and_b32 s4, s4, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s4
     s_mov_b32 s4, s5
-    s_cbranch_vccnz .L_048c4
-.L_048f8:
+    s_cbranch_vccnz .L_048bc
+.L_048f0:
     s_or_b32 s1, s7, 0x80000008
     v_mov_b32_e32 v2, v195
     v_mov_b32_e32 v3, s1
     v_mov_b32_e32 v1, s10
     s_add_nc_u64 s[2:3], s[2:3], s[52:53]
     global_store_b64 v1, v[2:3], s[2:3] offset:950272 scale_offset scope:SCOPE_SYS
-.L_0491c:
+.L_04914:
     s_or_b32 exec_lo, exec_lo, s0
-.L_04920:
+.L_04918:
     ds_load_b32 v1, v245
     s_wait_dscnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, s100, v1
-    s_cbranch_vccnz .L_0496c
+    s_cbranch_vccnz .L_04964
     s_mov_b32 s0, 0
-.L_04938:
+.L_04930:
     s_sleep 4
     ds_load_b32 v1, v245
     s_add_co_i32 s1, s0, 1
@@ -3048,8 +2992,8 @@ body_0:
     s_and_b32 s0, s0, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s0
     s_mov_b32 s0, s1
-    s_cbranch_vccnz .L_04938
-.L_0496c:
+    s_cbranch_vccnz .L_04930
+.L_04964:
     s_and_b32 s52, s100, 1
     s_lshl4_add_u32 s28, s100, s33
     s_mov_b32 s101, s53
@@ -3061,9 +3005,9 @@ body_0:
     s_mov_b32 s80, s52
     s_mov_b64 s[40:41], s[52:53]
     s_wait_storecnt 0x0
-.L_049a4:
+.L_0499c:
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccz .L_177e4
+    s_cbranch_vccz .L_178b0
     s_mov_b32 s101, s53
     v_mov_b32_e32 v204, v0
     s_mul_u64 s[76:77], s[100:101], 0x268
@@ -3098,14 +3042,14 @@ body_0:
     s_and_b32 s0, s0, exec_lo
     s_cselect_b32 s0, 1, 0
     s_cmp_lg_u32 s0, 1
-    s_cbranch_scc0 .L_1b3e4
-.L_04a64:
+    s_cbranch_scc0 .L_1b4d4
+.L_04a5c:
     v_cmp_eq_u32_e64 s0, 0, v204
     s_add_nc_u64 s[74:75], s[92:93], s[76:77]
     s_mov_b64 s[2:3], 0xffffffffffffff40
     s_add_nc_u64 s[2:3], s[74:75], s[2:3]
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_04ae4
+    s_cbranch_execz .L_04adc
     s_ashr_i32 s4, s78, 31
     s_lshr_b32 s4, s4, 30
     s_add_co_i32 s6, s78, s4
@@ -3125,13 +3069,13 @@ body_0:
     s_wait_kmcnt 0x0
     s_add_nc_u64 s[4:5], s[4:5], s[6:7]
     global_prefetch_b8 v195, s[4:5]
-.L_04ae4:
+.L_04adc:
     s_or_b32 exec_lo, exec_lo, s1
     s_cmp_lt_i32 s78, 0xe0
     v_cmp_gt_u32_e32 vcc_lo, 5, v1
     s_cselect_b32 s1, -1, 0
     s_cmp_gt_i32 s78, 0xdf
-    s_cbranch_scc1 .L_0529c
+    s_cbranch_scc1 .L_05294
     s_lshr_b32 s4, s78, 31
     s_add_co_i32 s4, s78, s4
     s_and_b32 s5, s4, -2
@@ -3146,7 +3090,7 @@ body_0:
     s_sub_co_i32 s9, s78, s5
     s_lshl_b32 s8, s4, 4
     s_and_saveexec_b32 s12, vcc_lo
-    s_cbranch_execz .L_050a4
+    s_cbranch_execz .L_0509c
     v_and_b32_e32 v68, 15, v204
     s_ashr_i32 s5, s8, 31
     s_mov_b64 s[6:7], 0xffffffffffffff00
@@ -3204,7 +3148,7 @@ body_0:
     s_and_b32 s6, s31, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_04ddc
+    s_cbranch_scc1 .L_04dd4
     v_lshlrev_b32_e32 v66, 4, v1
     v_min_i32_e32 v67, 15, v239
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -3221,15 +3165,15 @@ body_0:
     global_load_b64 v[72:73], v[66:67], off scope:SCOPE_SYS
     s_wait_loadcnt 0x0
     v_cmpx_ne_u32_e32 s83, v73
-    s_cbranch_execz .L_04dc8
+    s_cbranch_execz .L_04dc0
     s_mov_b64 s[6:7], 0
     s_mov_b32 s15, 0
-.L_04d60:
+.L_04d58:
     v_cmp_gt_u64_e64 s16, 0x1388, s[6:7]
     s_sleep 1
     s_and_b32 vcc_lo, exec_lo, s16
-    s_cbranch_vccz .L_04db4
-.L_04d78:
+    s_cbranch_vccz .L_04dac
+.L_04d70:
     global_load_b64 v[72:73], v[66:67], off scope:SCOPE_SYS
     v_cmp_lt_u64_e64 s16, 0x16e35e, s[6:7]
     s_add_nc_u64 s[6:7], s[6:7], 1
@@ -3239,19 +3183,19 @@ body_0:
     s_and_b32 s16, exec_lo, s16
     s_or_b32 s15, s16, s15
     s_and_not1_b32 exec_lo, exec_lo, s15
-    s_cbranch_execnz .L_04d60
-    s_branch .L_04dc8
-.L_04db4:
+    s_cbranch_execnz .L_04d58
+    s_branch .L_04dc0
+.L_04dac:
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
-    s_branch .L_04d78
-.L_04dc8:
+    s_branch .L_04d70
+.L_04dc0:
     s_or_b32 exec_lo, exec_lo, s13
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_04ddc:
+.L_04dd4:
     s_load_b64 s[6:7], s[44:45], 0x290 nv
     v_min_u32_e32 v66, 5, v68
     v_and_b32_e32 v76, 16, v204
@@ -3347,14 +3291,14 @@ body_0:
     v_wmma_scale_f32_16x16x128_f8f6f4 v[134:141], v[114:129], v[50:65], v[134:141], v145, v133
     ds_store_b128 v2, v[138:141] offset:16
     ds_store_b128 v2, v[134:137]
-.L_050a4:
+.L_0509c:
     s_or_b32 exec_lo, exec_lo, s12
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s4, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_05298
+    s_cbranch_execz .L_05290
     v_lshlrev_b32_e32 v10, 5, v239
     v_lshrrev_b32_e32 v26, 1, v204
     s_wait_loadcnt 0xd
@@ -3418,17 +3362,17 @@ body_0:
     global_store_b32 v10, v7, s[6:7] scale_offset
     global_store_b32 v11, v8, s[6:7] scale_offset
     global_store_b32 v12, v9, s[6:7] scale_offset
-.L_05298:
+.L_05290:
     s_or_b32 exec_lo, exec_lo, s4
-.L_0529c:
+.L_05294:
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     v_readfirstlane_b32 s4, v236
     s_cmp_lg_u32 s4, 0
     s_barrier_wait 1
-    s_cbranch_scc1 .L_052b8
+    s_cbranch_scc1 .L_052b0
     s_barrier_signal -3
-.L_052b8:
+.L_052b0:
     s_or_b32 s34, s28, 0x80000006
     s_and_b32 s4, s78, 3
     s_cselect_b32 s4, -1, 0
@@ -3441,7 +3385,7 @@ body_0:
     v_lshlrev_b32_e32 v223, 2, v204
     s_barrier_wait 0xfffd
     global_inv scope:SCOPE_SE
-    s_cbranch_vccnz .L_058f4
+    s_cbranch_vccnz .L_058ec
     v_lshrrev_b32_e32 v2, 30, v205
     s_load_b64 s[4:5], s[44:45], 0x310 nv
     s_load_b64 s[2:3], s[2:3], 0x0 nv
@@ -3541,14 +3485,14 @@ body_0:
     v_maximum_f32_e64_dpp v18, v18, v18 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v19, v18 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_saveexec_b32 s2, s3
-    s_cbranch_execz .L_055bc
+    s_cbranch_execz .L_055b4
     s_load_b64 s[6:7], s[44:45], 0x318 nv
     s_wait_kmcnt 0x0
     v_lshl_add_u64 v[10:11], v[10:11], 1, s[6:7]
     s_clause 0x1
     global_store_b64 v[10:11], v[12:13], off scope:SCOPE_DEV
     global_store_b64 v[10:11], v[14:15], off offset:8 scope:SCOPE_DEV
-.L_055bc:
+.L_055b4:
     s_or_b32 exec_lo, exec_lo, s2
     s_wait_dscnt 0x2
     v_add_f32_e32 v10, v20, v21
@@ -3559,7 +3503,7 @@ body_0:
     s_wait_dscnt 0x0
     v_add_f32_e32 v10, v10, v23
     s_and_saveexec_b32 s6, s2
-    s_cbranch_execz .L_05860
+    s_cbranch_execz .L_05858
     v_maximum3_f32 v11, v18, v19, 0x2edbe6ff
     s_load_b64 s[2:3], s[44:45], 0x328 nv
     v_mov_b16_e64 v19.h, v195.h op_sel:[1,1]
@@ -3645,13 +3589,13 @@ body_0:
     v_or3_b32 v4, v8, v5, v14
     v_lshl_or_b32 v5, v11, 24, s7
     global_store_b128 v[6:7], v[2:5], off scope:SCOPE_SYS
-.L_05860:
+.L_05858:
     s_or_b32 exec_lo, exec_lo, s6
     v_cmp_eq_u32_e32 vcc_lo, 0, v17
     s_and_b32 s1, s1, vcc_lo
     s_and_b32 s2, s1, s4
     s_and_saveexec_b32 s1, s2
-    s_cbranch_execz .L_058ac
+    s_cbranch_execz .L_058a4
     s_load_b64 s[2:3], s[44:45], 0x320 nv
     v_lshlrev_b32_e32 v2, 4, v16
     s_mul_u64 s[6:7], s[100:101], 0x180
@@ -3659,25 +3603,25 @@ body_0:
     s_wait_kmcnt 0x0
     s_add_nc_u64 s[2:3], s[2:3], s[6:7]
     global_store_b32 v2, v10, s[2:3] scale_offset scope:SCOPE_DEV
-.L_058ac:
+.L_058a4:
     s_or_b32 exec_lo, exec_lo, s1
     s_and_b32 s1, s4, exec_lo
     s_cselect_b32 s1, 1, 0
     s_cmp_lg_u32 s1, 1
-    s_cbranch_scc1 .L_058f4
+    s_cbranch_scc1 .L_058ec
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_058f0
+    s_cbranch_execz .L_058e8
     v_mov_b32_e32 v3, s34
     v_mov_b32_e32 v2, v195
     v_mov_b32_e32 v4, s5
     global_store_b64 v4, v[2:3], s[58:59] offset:933888 scale_offset scope:SCOPE_SYS
-.L_058f0:
+.L_058e8:
     s_or_b32 exec_lo, exec_lo, s1
-.L_058f4:
+.L_058ec:
     v_min_i32_e32 v244, 0x9f, v204
     v_cmp_gt_i32_e64 s1, 0, v204
     s_mov_b64 s[2:3], 0xffffffffffffff10
@@ -3710,11 +3654,11 @@ body_0:
     v_add_nc_u64_e32 v[6:7], s[8:9], v[2:3]
     global_prefetch_b8 v[6:7], off
     global_prefetch_b8 v[4:5], off
-    s_cbranch_scc0 .L_1b64c
-.L_059c4:
+    s_cbranch_scc0 .L_1b73c
+.L_059bc:
     s_bitcmp0_b64 s[62:63], 7
-    s_cbranch_scc0 .L_1b738
-.L_059cc:
+    s_cbranch_scc0 .L_1b828
+.L_059c4:
     v_mov_b32_e32 v2, v0
     s_mov_b32 s5, s99
     s_ashr_i32 s2, s5, 31
@@ -3730,7 +3674,7 @@ body_0:
     s_sub_co_ci_u32 s4, s6, 0
     s_mov_b32 s2, s53
     s_cmp_gt_i32 s4, 5
-    s_cbranch_scc1 .L_05ba4
+    s_cbranch_scc1 .L_05b9c
     global_load_b32 v3, v195, s[74:75] offset:8
     v_and_b32_e32 v2, 0xff, v2
     v_cmp_gt_u32_e32 vcc_lo, 40, v2
@@ -3741,7 +3685,7 @@ body_0:
     s_cselect_b32 s3, -1, 0
     s_and_b32 s7, s3, vcc_lo
     s_and_saveexec_b32 s3, s7
-    s_cbranch_execz .L_05ba0
+    s_cbranch_execz .L_05b98
     s_add_nc_u64 s[12:13], s[74:75], -8
     s_lshl_b32 s7, s4, 2
     s_load_b64 s[12:13], s[12:13], 0x0 nv
@@ -3798,9 +3742,9 @@ body_0:
     s_add_co_i32 s2, s2, 0x121a0
     v_mov_b32_e32 v2, s2
     ds_store_b32 v2, v3
-.L_05ba0:
+.L_05b98:
     s_or_b32 exec_lo, exec_lo, s3
-.L_05ba4:
+.L_05b9c:
     v_mov_b32_e32 v2, v1
     v_ashrrev_i32_e32 v3, 31, v2
     v_lshrrev_b32_e32 v238, 4, v239
@@ -3929,10 +3873,10 @@ body_0:
     s_wait_loadcnt 0x0
     v_bitop3_b32 v50, s34, 0xffffff, v51 bitop3:0x48
     v_cmpx_ne_u32_e32 0, v50
-    s_cbranch_execz .L_05f44
+    s_cbranch_execz .L_05f3c
     s_mov_b32 s6, 0
     s_mov_b32 s5, 0
-.L_05ef8:
+.L_05ef0:
     s_sleep 1
     global_load_b64 v[50:51], v[66:67], off scope:SCOPE_SYS
     s_add_co_i32 s7, s6, 1
@@ -3946,8 +3890,8 @@ body_0:
     s_or_b32 s5, s6, s5
     s_mov_b32 s6, s7
     s_and_not1_b32 exec_lo, exec_lo, s5
-    s_cbranch_execnz .L_05ef8
-.L_05f44:
+    s_cbranch_execnz .L_05ef0
+.L_05f3c:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u32_e32 v52, 0x700, v204
     s_clause 0x6
@@ -3987,13 +3931,13 @@ body_0:
     v_xor_b32_e32 v69, s34, v53
     v_bitop3_b32 v68, v68, 0xffffff, v69 bitop3:0xc8
     v_cmpx_ne_u32_e32 0, v68
-    s_cbranch_execz .L_06144
+    s_cbranch_execz .L_0613c
     v_lshlrev_b32_e32 v50, 3, v71
     s_mov_b32 s5, 0
     v_ashrrev_i32_e32 v51, 31, v50
     v_add_nc_u64_e32 v[68:69], s[2:3], v[50:51]
     s_mov_b64 s[2:3], 0
-.L_0604c:
+.L_06044:
     s_sleep 1
     s_clause 0x6
     global_load_b64 v[64:65], v[66:67], off scope:SCOPE_SYS
@@ -4031,9 +3975,9 @@ body_0:
     s_and_b32 s6, exec_lo, s6
     s_or_b32 s5, s6, s5
     s_and_not1_b32 exec_lo, exec_lo, s5
-    s_cbranch_execnz .L_0604c
+    s_cbranch_execnz .L_06044
     s_or_b32 exec_lo, exec_lo, s5
-.L_06144:
+.L_0613c:
     s_or_b32 exec_lo, exec_lo, s4
     v_lshrrev_b32_e32 v66, 29, v205
     v_add_nc_u32_e32 v251, 0x100, v204
@@ -4180,7 +4124,7 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 4, v1
-    s_cbranch_execz .L_06728
+    s_cbranch_execz .L_06720
     v_min_i32_e32 v50, 7, v239
     v_mad_u32_u24 v51, v239, 24, 0x6200
     v_mad_u32_u24 v52, v239, 24, 0x6204
@@ -4271,7 +4215,7 @@ body_0:
     v_mov_b32_dpp v61, v59 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_06728
+    s_cbranch_execz .L_06720
     v_add_f32_e32 v53, v53, v58
     v_add_f32_e32 v50, v50, v55
     v_add_nc_u32_e64 v55, 0x4000, 0
@@ -4282,7 +4226,7 @@ body_0:
     ds_store_2addr_b32 v55, v50, v53 offset1:1
     ds_store_2addr_b32 v55, v51, v54 offset0:2 offset1:3
     ds_store_2addr_b32 v55, v52, v59 offset0:4 offset1:5
-.L_06728:
+.L_06720:
     s_or_b32 exec_lo, exec_lo, s5
     v_min_u32_e32 v225, 5, v247
     v_mad_u32_u24 v50, v252, 24, 0x5e40
@@ -4565,16 +4509,16 @@ body_0:
     s_cselect_b32 s8, 1, 0
     s_add_nc_u64 s[86:87], s[6:7], s[84:85]
     s_cmp_lg_u32 s8, 1
-    s_cbranch_scc0 .L_1c4b0
+    s_cbranch_scc0 .L_1c5a0
 .L_06eac:
     s_and_b64 s[6:7], s[62:63], 0x288
     s_cmp_lg_u64 s[6:7], 0x80
-    s_cbranch_scc0 .L_1ecb0
+    s_cbranch_scc0 .L_1eda0
 .L_06ec0:
     s_and_b32 s6, s27, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc0 .L_1ed8c
+    s_cbranch_scc0 .L_1ee7c
 .L_06ed0:
     s_lshr_b32 s5, s79, 28
     s_or_b32 s20, s28, 0x80000004
@@ -4665,7 +4609,7 @@ body_0:
     s_barrier_wait 1
     global_load_b32 v39, v[4:5], off
     global_load_b32 v40, v[2:3], off
-    s_cbranch_vccz .L_21810
+    s_cbranch_vccz .L_21900
 .L_070d0:
     v_lshlrev_b32_e32 v46, 2, v38
     s_load_b256 s[8:15], s[74:75], 0x140 nv
@@ -6965,7 +6909,7 @@ body_0:
     s_and_b32 s5, s5, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc0 .L_1ee24
+    s_cbranch_scc0 .L_1ef14
 .L_0a9bc:
     s_cmp_eq_u32 s100, 0
     s_get_pc_i64 s[6:7]
@@ -6977,7 +6921,7 @@ body_0:
     s_and_b32 s5, s5, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc0 .L_1fcd0
+    s_cbranch_scc0 .L_1fdc0
 .L_0a9e8:
     v_mul_u32_u24_e32 v205, 48, v228
     s_add_co_i32 s5, s78, 0xffffff40
@@ -7820,7 +7764,7 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_ne_u32_e32 0, v32
-    s_cbranch_execnz .L_21a18
+    s_cbranch_execnz .L_21b08
 .L_0bff0:
     s_or_b32 exec_lo, exec_lo, s5
     s_movk_i32 s5, 0xe00
@@ -8199,8 +8143,8 @@ body_0:
     s_add_nc_u64 s[68:69], s[58:59], 0xea000
     s_or_b32 s67, s28, 0x80000009
     s_and_b32 vcc_lo, exec_lo, s20
-    s_add_nc_u64 s[54:55], s[96:97], 0x50000
-    s_add_nc_u64 s[50:51], s[96:97], 0x10000
+    s_add_nc_u64 s[50:51], s[96:97], 0x50000
+    s_add_nc_u64 s[64:65], s[96:97], 0x3c000
     s_cbranch_vccz .L_0cca4
     v_add_nc_u32_e32 v2, 0x200, v34
     s_lshl_b32 s7, s78, 2
@@ -8387,7 +8331,7 @@ body_0:
 .L_0cca4:
     s_mov_b32 s6, -1
     s_mov_b32 s25, 0
-    s_branch .L_0d6f0
+    s_branch .L_0d6e4
 .L_0ccb0:
     s_or_b32 exec_lo, exec_lo, s9
     v_ashrrev_i32_e32 v63, 31, v62
@@ -8402,13 +8346,13 @@ body_0:
     v_add_nc_u32_e32 v18, 0x1400, v64
     v_add_nc_u32_e32 v40, 0x4400, v62
     v_add_nc_u32_e32 v76, 0x6400, v62
-    v_lshl_add_u64 v[4:5], v[62:63], 1, s[54:55]
+    v_lshl_add_u64 v[4:5], v[62:63], 1, s[50:51]
     v_add_nc_u32_e32 v20, 0x2800, v62
     v_add_nc_u32_e32 v22, 0x3000, v62
     v_add_nc_u32_e32 v42, 0x3c00, v64
     v_add_nc_u32_e32 v44, 0x5000, v62
     v_add_nc_u32_e32 v62, 0x6c00, v62
-    v_lshl_add_u64 v[10:11], v[64:65], 1, s[54:55]
+    v_lshl_add_u64 v[10:11], v[64:65], 1, s[50:51]
     v_add_nc_u32_e32 v64, 0x6400, v64
     v_ashrrev_i32_e32 v15, 31, v14
     v_ashrrev_i32_e32 v37, 31, v36
@@ -8426,24 +8370,24 @@ body_0:
     v_ashrrev_i32_e32 v23, 31, v22
     v_ashrrev_i32_e32 v45, 31, v44
     v_ashrrev_i32_e32 v65, 31, v64
-    v_lshl_add_u64 v[14:15], v[14:15], 1, s[54:55]
-    v_lshl_add_u64 v[36:37], v[36:37], 1, s[54:55]
-    v_lshl_add_u64 v[72:73], v[72:73], 1, s[54:55]
-    v_lshl_add_u64 v[24:25], v[16:17], 1, s[54:55]
-    v_lshl_add_u64 v[46:47], v[38:39], 1, s[54:55]
-    v_lshl_add_u64 v[78:79], v[74:75], 1, s[54:55]
-    v_lshl_add_u64 v[12:13], v[2:3], 1, s[54:55]
-    v_lshl_add_u64 v[26:27], v[18:19], 1, s[54:55]
-    v_lshl_add_u64 v[48:49], v[40:41], 1, s[54:55]
-    v_lshl_add_u64 v[80:81], v[76:77], 1, s[54:55]
-    v_lshl_add_u64 v[28:29], v[20:21], 1, s[54:55]
-    v_lshl_add_u64 v[50:51], v[42:43], 1, s[54:55]
-    v_lshl_add_u64 v[62:63], v[62:63], 1, s[54:55]
+    v_lshl_add_u64 v[14:15], v[14:15], 1, s[50:51]
+    v_lshl_add_u64 v[36:37], v[36:37], 1, s[50:51]
+    v_lshl_add_u64 v[72:73], v[72:73], 1, s[50:51]
+    v_lshl_add_u64 v[24:25], v[16:17], 1, s[50:51]
+    v_lshl_add_u64 v[46:47], v[38:39], 1, s[50:51]
+    v_lshl_add_u64 v[78:79], v[74:75], 1, s[50:51]
+    v_lshl_add_u64 v[12:13], v[2:3], 1, s[50:51]
+    v_lshl_add_u64 v[26:27], v[18:19], 1, s[50:51]
+    v_lshl_add_u64 v[48:49], v[40:41], 1, s[50:51]
+    v_lshl_add_u64 v[80:81], v[76:77], 1, s[50:51]
+    v_lshl_add_u64 v[28:29], v[20:21], 1, s[50:51]
+    v_lshl_add_u64 v[50:51], v[42:43], 1, s[50:51]
+    v_lshl_add_u64 v[62:63], v[62:63], 1, s[50:51]
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-    v_lshl_add_u64 v[30:31], v[22:23], 1, s[54:55]
-    v_lshl_add_u64 v[52:53], v[44:45], 1, s[54:55]
-    v_lshl_add_u64 v[64:65], v[64:65], 1, s[54:55]
+    v_lshl_add_u64 v[30:31], v[22:23], 1, s[50:51]
+    v_lshl_add_u64 v[52:53], v[44:45], 1, s[50:51]
+    v_lshl_add_u64 v[64:65], v[64:65], 1, s[50:51]
     global_load_b128 v[6:9], v[4:5], off
     global_load_b128 v[2:5], v[10:11], off
     global_load_b128 v[10:13], v[12:13], off
@@ -8469,20 +8413,20 @@ body_0:
     v_add_nc_u32_e32 v92, 0xf850, v71
     v_add_nc_u32_e32 v61, v34, v61
     v_add_nc_u32_e32 v93, 0x12060, v70
-    v_add_nc_u32_e32 v94, 0x12060, v71
-    v_add_nc_u32_e32 v95, 0x14870, v70
-    v_add_nc_u32_e32 v96, 0x14870, v71
+    v_add_nc_u32_e32 v95, 0x12060, v71
+    v_add_nc_u32_e32 v96, 0x14870, v70
+    v_add_nc_u32_e32 v97, 0x14870, v71
     v_and_b32_e32 v62, 0xffffffe0, v61
-    v_ashrrev_i32_e32 v98, 5, v61
-    v_add_nc_u32_e32 v97, 0x17080, v70
-    v_add_nc_u32_e32 v99, 0x17080, v71
+    v_ashrrev_i32_e32 v61, 5, v61
+    v_add_nc_u32_e32 v98, 0x17080, v70
     v_add_nc_u32_e32 v70, 0x19890, v70
     v_cmp_ne_u32_e32 vcc_lo, v34, v62
-    v_sub_nc_u32_e32 v61, v34, v62
-    v_add_nc_u32_e32 v71, 0x19890, v71
+    v_sub_nc_u32_e32 v62, v34, v62
     s_and_b32 s6, s6, vcc_lo
-    v_lshlrev_b32_e32 v100, 8, v61
-    v_cndmask_b32_e64 v62, 0, 1, s6
+    v_cndmask_b32_e64 v94, 0, 1, s6
+    v_sub_nc_u32_e32 v61, v61, v94
+    v_add_nc_u32_e32 v94, 0x17080, v71
+    v_add_nc_u32_e32 v71, 0x19890, v71
     s_wait_loadcnt 0x11
     ds_store_b128 v63, v[6:9]
     s_wait_loadcnt 0xf
@@ -8499,47 +8443,45 @@ body_0:
     s_wait_loadcnt 0xa
     ds_store_b128 v93, v[30:33] offset:4096
     s_wait_loadcnt 0x9
-    ds_store_b128 v94, v[36:39]
+    ds_store_b128 v95, v[36:39]
     s_wait_loadcnt 0x8
-    ds_store_b128 v95, v[40:43]
+    ds_store_b128 v96, v[40:43]
     s_wait_loadcnt 0x7
-    ds_store_b128 v95, v[44:47] offset:4096
+    ds_store_b128 v96, v[44:47] offset:4096
     s_wait_loadcnt 0x6
-    ds_store_b128 v96, v[48:51]
+    ds_store_b128 v97, v[48:51]
     s_wait_loadcnt 0x5
-    ds_store_b128 v97, v[52:55]
+    ds_store_b128 v98, v[52:55]
     s_wait_loadcnt 0x4
-    ds_store_b128 v97, v[72:75] offset:4096
+    ds_store_b128 v98, v[72:75] offset:4096
     s_wait_loadcnt 0x3
-    ds_store_b128 v99, v[76:79]
+    ds_store_b128 v94, v[76:79]
     s_wait_loadcnt 0x2
     ds_store_b128 v70, v[80:83]
     s_wait_loadcnt 0x1
     ds_store_b128 v70, v[84:87] offset:4096
     s_wait_loadcnt 0x0
     ds_store_b128 v71, v[88:91]
-    v_sub_nc_u32_e32 v62, v98, v62
+    v_min_i32_e32 v99, 5, v61
     s_wait_dscnt 0x0
     s_barrier_signal 2
-    v_min_i32_e32 v2, 5, v62
-    v_lshl_add_u32 v2, v2, 5, v100
-    v_or_b32_e32 v3, 25, v2
-    v_add_nc_u32_e32 v4, 0x2019, v2
-    v_add_nc_u32_e32 v5, 0x4019, v2
-    v_add_nc_u32_e32 v6, 0x6019, v2
-    v_add_nc_u32_e32 v2, 0x8019, v2
+    v_mad_u32 v2, 0xa0, v99, v62
+    v_add_nc_u32_e32 v3, 32, v2
+    v_add_nc_u32_e32 v4, 64, v2
+    v_add_nc_u32_e32 v5, 0x60, v2
+    v_add_nc_u32_e32 v6, 0x80, v2
     s_barrier_wait 1
-    global_load_b32 v36, v3, s[50:51] scale_offset
-    global_load_b32 v37, v4, s[50:51] scale_offset
-    global_load_b32 v38, v5, s[50:51] scale_offset
-    global_load_b32 v39, v6, s[50:51] scale_offset
-    global_load_b32 v40, v2, s[50:51] scale_offset
-    v_ashrrev_i32_e32 v4, 31, v61
+    global_load_b32 v36, v2, s[64:65] scale_offset
+    global_load_b32 v37, v3, s[64:65] scale_offset
+    global_load_b32 v38, v4, s[64:65] scale_offset
+    global_load_b32 v39, v5, s[64:65] scale_offset
+    global_load_b32 v40, v6, s[64:65] scale_offset
+    v_ashrrev_i32_e32 v4, 31, v62
     v_lshrrev_b32_e32 v2, 28, v4
-    v_add_nc_u32_e32 v5, v61, v2
+    v_add_nc_u32_e32 v5, v62, v2
     v_and_b32_e32 v6, -16, v5
     v_ashrrev_i32_e32 v5, 4, v5
-    v_sub_nc_u32_e32 v7, v61, v6
+    v_sub_nc_u32_e32 v7, v62, v6
     v_bfe_i32 v2, v7, 0, 8
     v_cmp_gt_i32_e64 s6, 0, v7
     v_lshrrev_b16 v2.l, 7, v2.l
@@ -8554,9 +8496,9 @@ body_0:
     v_lshlrev_b32_e32 v3, 2, v3
     v_cmp_ne_u32_e32 vcc_lo, v7, v3
     s_and_b32 s7, s6, vcc_lo
-    v_cmp_ne_u32_e32 vcc_lo, v61, v6
+    v_cmp_ne_u32_e32 vcc_lo, v62, v6
     v_cndmask_b32_e64 v3, 0, 1, s7
-    v_cmp_gt_i32_e64 s7, 0, v61
+    v_cmp_gt_i32_e64 s7, 0, v62
     v_sub_nc_u16 v2.l, v8.l, v3.l
     v_bfe_i32 v3, v9, 0, 8
     v_lshrrev_b32_e32 v8, 29, v4
@@ -8564,24 +8506,24 @@ body_0:
     s_and_b32 vcc_lo, s7, vcc_lo
     v_lshrrev_b16 v2.h, 15, v2.l op_sel:[0,0,1]
     v_ashrrev_i16 v3.l, 3, v3.l
-    v_add_nc_u32_e32 v6, v61, v8
+    v_add_nc_u32_e32 v6, v62, v8
 
 // ==== attention: output product B ====
     v_subrev_co_ci_u32_e64 v5, null, 0, v5, vcc_lo
     v_add_nc_u16 v2.h, v2.l, v2.h op_sel:[0,1,1]
     v_bfe_i32 v3, v3, 0, 16
     v_and_b32_e32 v6, -8, v6
-    v_add_nc_u32_e32 v4, v61, v4
+    v_add_nc_u32_e32 v4, v62, v4
     v_lshlrev_b32_e32 v5, 4, v5
     v_and_b16 v2.h, 0xfe, v2.h op_sel:[0,1,1]
     v_lshlrev_b32_e32 v8, 3, v3
-    v_sub_nc_u32_e32 v6, v61, v6
+    v_sub_nc_u32_e32 v6, v62, v6
     v_and_b32_e32 v4, 0xfffffc, v4
-    v_mad_u32 v5, 0x280, v62, v5
+    v_mad_u32 v5, 0x280, v61, v5
     v_sub_nc_u16 v2.l, v2.l, v2.h op_sel:[0,1,0]
     v_cmp_ne_u32_e32 vcc_lo, v7, v8
     v_min_i32_e32 v6, 5, v6
-    v_sub_nc_u32_e32 v4, v61, v4
+    v_sub_nc_u32_e32 v4, v62, v4
     s_movk_i32 s7, 0x2810
     v_bfe_i32 v2, v2, 0, 8
     s_and_b32 vcc_lo, s6, vcc_lo
@@ -8670,13 +8612,13 @@ body_0:
     v_mov_b32_dpp v7, v7 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v8, v8 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v9, v9 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
-    v_cmpx_gt_i32_e32 6, v61
-    s_cbranch_execz .L_0d4f8
+    v_cmpx_gt_i32_e32 6, v62
+    s_cbranch_execz .L_0d4ec
     v_pk_add_f32 v[2:3], v[2:3], v[10:11]
     v_pk_add_f32 v[4:5], v[4:5], v[12:13]
-    v_lshlrev_b32_e32 v10, 7, v62
-    v_lshlrev_b32_e32 v11, 2, v61
-    v_lshl_add_u32 v12, v62, 5, v61
+    v_lshlrev_b32_e32 v10, 7, v61
+    v_lshlrev_b32_e32 v11, 2, v62
+    v_lshl_add_u32 v12, v61, 5, v62
     v_pk_add_f32 v[2:3], v[18:19], v[2:3]
     v_pk_add_f32 v[4:5], v[20:21], v[4:5]
     v_add3_u32 v10, 0x1000, v11, v10
@@ -8688,14 +8630,14 @@ body_0:
     ds_store_b32 v10, v2
     ds_store_2addr_b32 v11, v3, v4 offset0:8 offset1:16
     ds_store_b32 v11, v5 offset:96
-.L_0d4f8:
+.L_0d4ec:
     s_or_b32 exec_lo, exec_lo, s6
     s_mov_b32 s6, exec_lo
-    v_cmpx_gt_i32_e32 6, v62
-    s_cbranch_execz .L_0d594
+    v_cmpx_gt_i32_e32 6, v61
+    s_cbranch_execz .L_0d588
     s_wait_loadcnt 0x4
     v_add_f32_e32 v2, 0, v36
-    v_cmp_eq_u32_e32 vcc_lo, 0, v61
+    v_cmp_eq_u32_e32 vcc_lo, 0, v62
     s_wait_loadcnt 0x3
     v_add_f32_e32 v2, v2, v37
     s_wait_loadcnt 0x2
@@ -8711,14 +8653,14 @@ body_0:
     v_add_f32_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v3, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_0d594
+    s_cbranch_execz .L_0d588
     v_add_f32_e32 v2, v2, v3
-    v_lshl_add_u32 v3, v62, 2, 0
+    v_lshl_add_u32 v3, v61, 2, 0
     v_mul_f32_e32 v2, 0x394ccccd, v2
     v_add_f32_e32 v2, 0x1e3ce508, v2
     v_rsq_f32_e32 v2, v2
     ds_store_b32 v3, v2 offset:6144
-.L_0d594:
+.L_0d588:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -8727,7 +8669,7 @@ body_0:
     s_mov_b32 s7, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 24, v34
-    s_cbranch_execz .L_0d6ec
+    s_cbranch_execz .L_0d6e0
     v_lshlrev_b32_e32 v2, 2, v69
     s_mov_b32 s8, 0
     s_mov_b32 s9, exec_lo
@@ -8735,7 +8677,7 @@ body_0:
     v_add_nc_u32_e32 v6, s12, v7
     v_cmpx_gt_i32_e32 0x180, v6
     s_xor_b32 s9, exec_lo, s9
-    s_cbranch_execz .L_0d6e4
+    s_cbranch_execz .L_0d6d8
     v_lshlrev_b32_e32 v2, 5, v7
     v_lshlrev_b32_e32 v10, 2, v60
     v_lshl_add_u32 v3, v7, 3, v60
@@ -8782,33 +8724,33 @@ body_0:
     v_mov_b32_e32 v3, s10
     v_sqrt_f32_e32 v2, v2
     v_lshl_add_u64 v[4:5], v[4:5], 3, s[96:97]
-.L_0d6e4:
+.L_0d6d8:
     s_or_b32 exec_lo, exec_lo, s9
     s_and_b32 s25, s8, exec_lo
-.L_0d6ec:
+.L_0d6e0:
     s_or_b32 exec_lo, exec_lo, s7
-.L_0d6f0:
+.L_0d6e4:
     s_and_b32 vcc_lo, exec_lo, s6
     s_mov_b64 s[6:7], 0xffffffffffffffe8
     s_mov_b64 s[8:9], 0xffffffffffffff78
     s_add_nc_u64 s[12:13], s[74:75], s[6:7]
     s_add_nc_u64 s[14:15], s[74:75], s[8:9]
-    s_cbranch_vccz .L_0e4ec
+    s_cbranch_vccz .L_0e500
     s_and_b32 s6, s31, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_0d7b4
+    s_cbranch_scc1 .L_0d7a8
     s_mov_b32 s8, exec_lo
     v_cmpx_eq_u32_e32 64, v34
-    s_cbranch_execz .L_0d7a4
+    s_cbranch_execz .L_0d798
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:452 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0, v2
-    s_cbranch_vccnz .L_0d794
+    s_cbranch_vccnz .L_0d788
     s_mov_b64 s[6:7], 0
-.L_0d760:
+.L_0d754:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:452 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s9, 0x8f0d17f, s[6:7]
@@ -8817,16 +8759,16 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 1, v2
     s_and_b32 s9, s9, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s9
-    s_cbranch_vccnz .L_0d760
-.L_0d794:
+    s_cbranch_vccnz .L_0d754
+.L_0d788:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_0d7a4:
+.L_0d798:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_0d7b4:
+.L_0d7a8:
     v_lshrrev_b32_e32 v2, 27, v68
     v_cmp_gt_i32_e32 vcc_lo, 0, v34
     s_clause 0x1
@@ -8885,7 +8827,7 @@ body_0:
     global_load_b32 v62, v2, s[6:7] offset:56 scale_offset
     global_load_b32 v55, v2, s[6:7] offset:60 scale_offset
     s_and_saveexec_b32 s31, s16
-    s_cbranch_execz .L_0e220
+    s_cbranch_execz .L_0e214
 .if RANK == 0
     s_load_b64 s[16:17], s[44:45], 0x398 nv
 .endif
@@ -8947,7 +8889,7 @@ body_0:
     s_and_saveexec_b32 s35, s34
 
 // ==== sum over the ranks behind the attention (1/2) ====
-    s_cbranch_execz .L_0df88
+    s_cbranch_execz .L_0df7c
     v_min_i32_e32 v3, 0x131, v34
     s_load_b64 s[18:19], s[12:13], 0x0 nv
     s_mul_i32 s6, s78, 18
@@ -9145,37 +9087,37 @@ body_0:
     v_mad_nc_i64_i32 v[68:69], 0x880, v5, v[68:69]
     global_prefetch_b8 v[68:69], off
     s_and_b32 exec_lo, exec_lo, s6
-    s_cbranch_execz .L_0df88
+    s_cbranch_execz .L_0df7c
     s_load_b64 s[6:7], s[14:15], 0x0 nv
     s_lshl_b64 s[8:9], s[78:79], 7
     s_wait_kmcnt 0x0
     s_add_nc_u64 s[6:7], s[6:7], s[8:9]
     global_prefetch_b8 v195, s[6:7]
-.L_0df88:
+.L_0df7c:
     s_or_b32 exec_lo, exec_lo, s35
     v_mov_b32_e32 v3, v10
     s_mov_b32 s6, 0
     s_and_saveexec_b32 s35, s34
-    s_cbranch_execz .L_0e0d8
+    s_cbranch_execz .L_0e0cc
     s_add_nc_u64 s[8:9], s[16:17], 0x1800000
     s_mov_b64 s[18:19], 0
     s_mov_b64 s[10:11], 1
     s_mov_b32 s34, 0
     s_mov_b64 s[20:21], 0
-.L_0dfb4:
+.L_0dfa8:
     s_and_b64 s[6:7], s[10:11], 0xff
     s_sleep 0
     s_wait_kmcnt 0x0
     s_or_b64 s[38:39], s[6:7], s[20:21]
-    s_cbranch_scc0 .L_0e08c
+    s_cbranch_scc0 .L_0e080
     s_cmp_lg_u64 s[6:7], 0
-    s_cbranch_scc0 .L_0e098
-.L_0dfd4:
+    s_cbranch_scc0 .L_0e08c
+.L_0dfc8:
     v_cmp_gt_i64_e64 s6, 0x3e9, s[10:11]
     s_mov_b32 s7, -1
     s_and_b32 vcc_lo, exec_lo, s6
-    s_cbranch_vccz .L_0e0a8
-.L_0dfec:
+    s_cbranch_vccz .L_0e09c
+.L_0dfe0:
     global_load_b128 v[6:9], v[22:23], off scope:SCOPE_SYS
     global_load_b128 v[10:13], v[24:25], off scope:SCOPE_SYS
     global_load_b128 v[2:5], v[26:27], off scope:SCOPE_SYS
@@ -9205,38 +9147,38 @@ body_0:
     s_and_not1_b32 s7, s37, exec_lo
     s_or_b32 s37, s7, s6
     s_and_not1_b32 exec_lo, exec_lo, s34
-    s_cbranch_execnz .L_0dfb4
-    s_branch .L_0e0c8
-.L_0e08c:
+    s_cbranch_execnz .L_0dfa8
+    s_branch .L_0e0bc
+.L_0e080:
     s_sendmsg_rtn_b64 s[20:21], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[6:7], 0
-    s_cbranch_scc1 .L_0dfd4
-.L_0e098:
+    s_cbranch_scc1 .L_0dfc8
+.L_0e08c:
     s_sendmsg_rtn_b64 s[6:7], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
     s_sub_nc_u64 s[18:19], s[6:7], s[20:21]
-    s_branch .L_0dfd4
-.L_0e0a8:
+    s_branch .L_0dfc8
+.L_0e09c:
     global_load_b32 v2, v195, s[8:9] scope:SCOPE_SYS
     s_wait_loadcnt 0x0
     v_readfirstlane_b32 s6, v2
     s_cmp_eq_u32 s6, 0
     s_cselect_b32 s7, -1, 0
-    s_branch .L_0dfec
-.L_0e0c8:
+    s_branch .L_0dfe0
+.L_0e0bc:
     s_or_b32 exec_lo, exec_lo, s34
     v_mov_b32_e32 v3, v10
     s_and_b32 s6, s36, s37
     s_and_b32 s6, s6, exec_lo
-.L_0e0d8:
+.L_0e0cc:
     s_or_b32 exec_lo, exec_lo, s35
     s_and_saveexec_b32 s7, s6
-    s_cbranch_execnz .L_29b78
-.L_0e0e4:
+    s_cbranch_execnz .L_29c34
+.L_0e0d8:
     s_or_b32 exec_lo, exec_lo, s7
     s_mov_b32 s6, exec_lo
     v_cmpx_gt_i32_e32 0x60, v35
-    s_cbranch_execz .L_0e188
+    s_cbranch_execz .L_0e17c
     v_ashrrev_i32_e32 v5, 31, v35
     v_lshlrev_b32_e32 v58, 16, v58
     v_lshlrev_b32_e32 v10, 16, v6
@@ -9262,11 +9204,11 @@ body_0:
     v_lshlrev_b32_e32 v5, 6, v5
     v_add3_u32 v3, 0x2c00, v6, v5
     ds_store_b32 v3, v2
-.L_0e188:
+.L_0e17c:
     s_or_b32 exec_lo, exec_lo, s6
     v_cmp_gt_i32_e32 vcc_lo, 0x60, v66
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_0e220
+    s_cbranch_execz .L_0e214
     v_ashrrev_i32_e32 v2, 31, v66
     v_lshlrev_b32_e32 v56, 16, v56
     v_and_b32_e32 v3, 0xffff0000, v8
@@ -9288,7 +9230,7 @@ body_0:
     v_cvt_pk_bf16_f32 v2, v2, v3
     v_add3_u32 v3, 0x2c00, v5, v4
     ds_store_b32 v3, v2
-.L_0e220:
+.L_0e214:
     s_or_b32 exec_lo, exec_lo, s31
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -9342,7 +9284,7 @@ body_0:
     v_fma_mix_f32_bf16 v10, v32, v15, v16 op_sel_hi:[0,1,0]
     v_fma_mixlo_bf16 v10, v31, v13, v10 op_sel_hi:[0,1,0]
     v_cmpx_gt_i32_e32 0xc0, v34
-    s_cbranch_execz .L_0e3cc
+    s_cbranch_execz .L_0e3c0
     s_load_b64 s[6:7], s[44:45], 0x60 nv
     v_mad_u32 v14, 0xffffc400, v30, v14
     s_wait_kmcnt 0x0
@@ -9354,8 +9296,8 @@ body_0:
     global_store_b16 v[4:5], v11, off scope:SCOPE_DEV
     global_store_b16 v[6:7], v15, off scope:SCOPE_DEV
     global_store_b16 v[8:9], v13, off scope:SCOPE_DEV
-    global_store_b16 v14, v10, s[54:55] scale_offset scope:SCOPE_DEV
-.L_0e3cc:
+    global_store_b16 v14, v10, s[50:51] scale_offset scope:SCOPE_DEV
+.L_0e3c0:
     s_or_b32 exec_lo, exec_lo, s5
     v_mov_b16_e32 v2.l, v12.l
     v_mov_b16_e32 v3.l, v11.l
@@ -9382,20 +9324,23 @@ body_0:
     v_add_f32_dpp v2, v2, v2 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_add_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_add_f32_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
-    v_add_f32_dpp v3, v3, v3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
-    v_mov_b32_dpp v4, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
-    v_mov_b32_dpp v5, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_add_f32_dpp v4, v3, v3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_mov_b32_dpp v3, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_mov_b32_dpp v5, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_saveexec_b32 s5, s6
-    s_cbranch_execz .L_0e4b4
+    s_cbranch_execz .L_0e4c8
     s_lshl_b32 s6, s78, 8
-    v_add_f32_e32 v3, v3, v5
+    v_mad_u32 v8, 0xa0, v28, s78
     v_lshl_add_u32 v6, v28, 5, s6
-    v_add_f32_e32 v2, v2, v4
+    s_add_nc_u64 s[6:7], s[96:97], 0x10000
+    v_add_f32_e32 v5, v4, v5
+    v_add_f32_e32 v4, v2, v3
     v_or_b32_e32 v6, 24, v6
     v_ashrrev_i32_e32 v7, 31, v6
-    v_lshl_add_u64 v[4:5], v[6:7], 2, s[50:51]
-    global_store_b64 v[4:5], v[2:3], off scope:SCOPE_DEV
-.L_0e4b4:
+    v_lshl_add_u64 v[2:3], v[6:7], 2, s[6:7]
+    global_store_b64 v[2:3], v[4:5], off scope:SCOPE_DEV
+    global_store_b32 v8, v5, s[64:65] scale_offset scope:SCOPE_DEV
+.L_0e4c8:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
@@ -9410,11 +9355,11 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s5
     v_mov_b64_e32 v[2:3], s[66:67]
     v_mov_b64_e32 v[4:5], s[6:7]
-.L_0e4ec:
-    s_and_saveexec_b32 s5, s25
-    s_cbranch_execz .L_0e500
-    global_store_b64 v[4:5], v[2:3], off scope:SCOPE_SYS
 .L_0e500:
+    s_and_saveexec_b32 s5, s25
+    s_cbranch_execz .L_0e514
+    global_store_b64 v[4:5], v[2:3], off scope:SCOPE_SYS
+.L_0e514:
     s_or_b32 exec_lo, exec_lo, s5
     s_add_co_i32 s5, s78, 0xffffff60
     s_cmp_lt_i32 s78, 0x90
@@ -9444,21 +9389,21 @@ body_0:
     s_and_b32 s6, s6, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_0f2e8
+    s_cbranch_scc1 .L_0f304
     s_mov_b32 s6, exec_lo
     v_mov_b32_e32 v2, v0
     v_cmpx_gt_i32_e32 32, v2
-    s_cbranch_execz .L_0e5cc
+    s_cbranch_execz .L_0e5e0
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_0e5cc:
+.L_0e5e0:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s9, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 0x60, v2
-    s_cbranch_execz .L_0f284
+    s_cbranch_execz .L_0f2a0
     v_ashrrev_i32_e32 v3, 31, v2
     s_cmp_lt_i32 s5, 20
     s_movk_i32 s6, 0xffec
@@ -9903,54 +9848,55 @@ body_0:
     v_mov_b32_dpp v15, v9 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v14, v8 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_0f284
+    s_cbranch_execz .L_0f2a0
     v_pk_add_f32 v[6:7], v[6:7], v[12:13]
     v_lshl_add_u32 v3, s10, 8, v194
+    s_add_nc_u64 s[6:7], s[96:97], 0x10000
     v_pk_add_f32 v[4:5], v[4:5], v[10:11]
     v_pk_add_f32 v[8:9], v[8:9], v[14:15]
-    global_store_b32 v3, v7, s[50:51] scale_offset scope:SCOPE_DEV
+    global_store_b32 v3, v7, s[6:7] scale_offset scope:SCOPE_DEV
     v_add_nc_u32_e32 v7, 32, v3
     v_add_nc_u32_e32 v10, 64, v3
     v_add_nc_u32_e32 v11, 0x60, v3
     v_add_nc_u32_e32 v12, 0x80, v3
     v_add_nc_u32_e32 v3, 0xa0, v3
-    global_store_b32 v7, v6, s[50:51] scale_offset scope:SCOPE_DEV
-    global_store_b32 v10, v5, s[50:51] scale_offset scope:SCOPE_DEV
-    global_store_b32 v11, v4, s[50:51] scale_offset scope:SCOPE_DEV
-    global_store_b32 v12, v9, s[50:51] scale_offset scope:SCOPE_DEV
-    global_store_b32 v3, v8, s[50:51] scale_offset scope:SCOPE_DEV
-.L_0f284:
+    global_store_b32 v7, v6, s[6:7] scale_offset scope:SCOPE_DEV
+    global_store_b32 v10, v5, s[6:7] scale_offset scope:SCOPE_DEV
+    global_store_b32 v11, v4, s[6:7] scale_offset scope:SCOPE_DEV
+    global_store_b32 v12, v9, s[6:7] scale_offset scope:SCOPE_DEV
+    global_store_b32 v3, v8, s[6:7] scale_offset scope:SCOPE_DEV
+.L_0f2a0:
     s_or_b32 exec_lo, exec_lo, s9
     s_and_b32 s5, s23, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc1 .L_0f2e8
+    s_cbranch_scc1 .L_0f304
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s5, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_0f2e4
+    s_cbranch_execz .L_0f300
     s_mov_b32 s6, exec_lo
     v_mbcnt_lo_u32_b32 v2, s6, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s7, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s7
-    s_cbranch_execz .L_0f2e4
+    s_cbranch_execz .L_0f300
     s_bcnt1_i32_b32 s6, s6
     v_mov_b32_e32 v2, s6
     global_atomic_add_u32 v195, v2, s[86:87] offset:424 scope:SCOPE_DEV
-.L_0f2e4:
+.L_0f300:
     s_or_b32 exec_lo, exec_lo, s5
-.L_0f2e8:
+.L_0f304:
     s_and_b32 s5, s22, exec_lo
     s_cselect_b32 s5, 1, 0
     .p2align 8
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc0 .L_1fe00
-.L_0f308:
-    s_load_b64 s[64:65], s[12:13], 0x0 nv
+    s_cbranch_scc0 .L_1fef0
+.L_0f408:
+    s_load_b64 s[54:55], s[12:13], 0x0 nv
     s_load_b64 s[70:71], s[14:15], 0x0 nv
     s_and_b32 s5, s78, -16
     s_or_b32 s31, s28, 0x8000000e
@@ -9960,7 +9906,7 @@ body_0:
     s_prefetch_inst_pc_rel 0x1000, null, 31
     s_prefetch_inst_pc_rel 0x2000, null, 31
     s_prefetch_inst_pc_rel 0x3000, null, 31
-    s_cbranch_scc0 .L_132b4
+    s_cbranch_scc0 .L_13388
     s_mov_b64 s[6:7], 0xffffffffffffffb8
     s_or_b32 s14, s28, 0x8000000a
     s_add_nc_u64 s[6:7], s[74:75], s[6:7]
@@ -9988,7 +9934,7 @@ body_0:
     s_cmp_lt_i32 s22, 6
     s_cselect_b32 s15, -1, 0
     s_cmp_gt_i32 s22, 5
-    s_cbranch_scc1 .L_10310
+    s_cbranch_scc1 .L_103e4
     s_cmp_eq_u32 s21, 0
     s_cselect_b32 s7, -1, 0
     s_cmp_eq_u32 s21, 1
@@ -10001,7 +9947,7 @@ body_0:
     s_and_b32 s5, s5, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc1 .L_1024c
+    s_cbranch_scc1 .L_10320
     v_lshlrev_b32_e32 v2, 5, v244
     v_cmp_eq_u32_e64 s5, 0, v1
     v_ashrrev_i32_e32 v3, 31, v2
@@ -10018,7 +9964,7 @@ body_0:
     s_prefetch_inst_pc_rel 0x3000, null, 31
     s_prefetch_inst_pc_rel 0x4000, null, 31
     s_and_saveexec_b32 s12, s5
-    s_cbranch_execz .L_0f618
+    s_cbranch_execz .L_0f718
     s_clause 0x4
     global_load_b64 v[2:3], v239, s[68:69] scale_offset scope:SCOPE_SYS
     global_load_b64 v[8:9], v239, s[68:69] offset:256 scale_offset scope:SCOPE_SYS
@@ -10040,17 +9986,17 @@ body_0:
     v_cmp_ne_u32_e32 vcc_lo, s67, v23
     s_or_b32 s6, s6, vcc_lo
     s_and_saveexec_b32 s13, s6
-    s_cbranch_execz .L_0f604
+    s_cbranch_execz .L_0f704
     v_lshlrev_b32_e32 v194, 3, v239
     s_mov_b64 s[8:9], 0
     s_mov_b32 s23, 0
     v_add_nc_u64_e32 v[2:3], s[68:69], v[194:195]
-.L_0f534:
+.L_0f634:
     v_cmp_gt_u64_e64 s6, 0x1388, s[8:9]
     s_sleep 1
     s_and_b32 vcc_lo, exec_lo, s6
-    s_cbranch_vccz .L_0f5f0
-.L_0f54c:
+    s_cbranch_vccz .L_0f6f0
+.L_0f64c:
     s_clause 0x4
     global_load_b64 v[8:9], v[2:3], off scope:SCOPE_SYS
     global_load_b64 v[14:15], v[2:3], off offset:256 scope:SCOPE_SYS
@@ -10077,54 +10023,48 @@ body_0:
     s_and_b32 s6, exec_lo, s6
     s_or_b32 s23, s6, s23
     s_and_not1_b32 exec_lo, exec_lo, s23
-    s_cbranch_execnz .L_0f534
-    s_branch .L_0f604
-.L_0f5f0:
+    s_cbranch_execnz .L_0f634
+    s_branch .L_0f704
+.L_0f6f0:
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
-    s_branch .L_0f54c
-.L_0f604:
+    s_branch .L_0f64c
+.L_0f704:
     s_or_b32 exec_lo, exec_lo, s13
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_0f618:
+.L_0f718:
     s_or_b32 exec_lo, exec_lo, s12
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_add_co_i32 s6, s22, 4
     s_and_b32 s7, s7, exec_lo
     s_cselect_b32 s6, s22, s6
+    s_mul_i32 s7, s6, 0xa0
     s_barrier_wait 1
-    s_and_saveexec_b32 s7, s5
-    s_cbranch_execz .L_0f744
-    v_lshlrev_b32_e32 v2, 8, v239
-    v_lshlrev_b32_e32 v3, 3, v239
-    s_add_co_i32 s5, s6, 0x100
+    s_and_saveexec_b32 s8, s5
+    s_cbranch_execz .L_0f820
+    v_or_b32_e32 v2, s7, v239
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
-    v_lshl_add_u32 v2, s6, 5, v2
-    v_add_lshl_u32 v3, s5, v3, 5
-    v_or_b32_e32 v2, 25, v2
-    v_or_b32_e32 v8, 25, v3
-    v_add_nc_u32_e32 v9, 0x2019, v3
-    v_add_nc_u32_e32 v14, 0x4019, v3
-    v_add_nc_u32_e32 v3, 0x6019, v3
-    global_load_b32 v2, v2, s[50:51] scale_offset
-    global_load_b32 v8, v8, s[50:51] scale_offset
-    global_load_b32 v9, v9, s[50:51] scale_offset
-    global_load_b32 v14, v14, s[50:51] scale_offset
-    global_load_b32 v3, v3, s[50:51] scale_offset
+    global_load_b32 v3, v2, s[64:65] scale_offset
+    v_add_nc_u32_e32 v8, 32, v2
+    v_add_nc_u32_e32 v9, 64, v2
+    v_add_nc_u32_e32 v14, 0x60, v2
+    v_add_nc_u32_e32 v2, 0x80, v2
+    global_load_b32 v14, v14, s[64:65] scale_offset
+    global_load_b32 v2, v2, s[64:65] scale_offset
+    global_load_b32 v8, v8, s[64:65] scale_offset
+    global_load_b32 v9, v9, s[64:65] scale_offset
     s_wait_loadcnt 0x4
-    v_add_f32_e32 v2, 0, v2
-    s_wait_loadcnt 0x3
-    v_add_f32_e32 v2, v2, v8
-    s_wait_loadcnt 0x2
-    v_add_f32_e32 v2, v2, v9
+    v_add_f32_e32 v3, 0, v3
     s_wait_loadcnt 0x1
-    v_add_f32_e32 v2, v2, v14
+    v_add_f32_e32 v3, v3, v8
     s_wait_loadcnt 0x0
-    v_add_f32_e32 v2, v2, v3
+    v_add_f32_e32 v3, v3, v9
+    v_add_f32_e32 v3, v3, v14
+    v_add_f32_e32 v2, v3, v2
     v_permlanex16_b32 v3, v2, s24, 0xfedcba98
     v_add_f32_e32 v2, v2, v3
     v_add_f32_dpp v2, v2, v2 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
@@ -10132,15 +10072,15 @@ body_0:
     v_add_f32_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v3, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_0f744
+    s_cbranch_execz .L_0f820
     v_add_f32_e32 v2, v2, v3
     v_mov_b32_e32 v3, 0x3e760
     v_mul_f32_e32 v2, 0x394ccccd, v2
     v_add_f32_e32 v2, 0x1e3ce508, v2
     v_rsq_f32_e32 v2, v2
     ds_store_b32 v3, v2
-.L_0f744:
-    s_or_b32 exec_lo, exec_lo, s7
+.L_0f820:
+    s_or_b32 exec_lo, exec_lo, s8
     s_wait_dscnt 0x0
     s_barrier_signal 2
     v_nop
@@ -10151,15 +10091,15 @@ body_0:
     v_add_nc_u32_e32 v48, 0, v2
     v_add3_u32 v47, 0, v46, 0x38b60
     s_barrier_wait 1
-    s_and_saveexec_b32 s7, s5
-    s_cbranch_execz .L_100c4
+    s_and_saveexec_b32 s8, s5
+    s_cbranch_execz .L_101a0
     v_ashrrev_i32_e32 v43, 31, v42
     v_mov_b32_e32 v2, 0x3e760
     s_wait_loadcnt 0x3
     v_and_b32_e32 v15, 0xffff0000, v4
     v_lshlrev_b32_e32 v14, 16, v4
     v_and_b32_e32 v29, 0xffff0000, v5
-    v_lshl_add_u64 v[8:9], v[42:43], 1, s[54:55]
+    v_lshl_add_u64 v[8:9], v[42:43], 1, s[50:51]
     ds_load_b32 v2, v2
     v_lshlrev_b32_e32 v28, 16, v5
     v_and_b32_e32 v45, 0xffff0000, v6
@@ -10489,13 +10429,13 @@ body_0:
     v_cvt_scalef32_pk8_fp4_f32 v53, v[8:15], v44
     ds_store_b128 v47, v[50:53]
     ds_store_b8 v2, v43
-.L_100c4:
-    s_or_b32 exec_lo, exec_lo, s7
+.L_101a0:
+    s_or_b32 exec_lo, exec_lo, s8
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-    s_and_saveexec_b32 s7, s5
-    s_cbranch_execz .L_10140
+    s_and_saveexec_b32 s8, s5
+    s_cbranch_execz .L_1021c
     v_add_nc_u32_e32 v2, 0x36b60, v48
     s_wait_loadcnt 0x3
     v_add_nc_u32_e32 v6, 0x36b70, v48
@@ -10509,20 +10449,20 @@ body_0:
     s_clause 0x1
     global_store_b64 v42, v[6:7], s[36:37] offset:16 scope:SCOPE_DEV
     global_store_b64 v42, v[8:9], s[36:37] offset:24 scope:SCOPE_DEV
-.L_10140:
-    s_or_b32 exec_lo, exec_lo, s7
+.L_1021c:
+    s_or_b32 exec_lo, exec_lo, s8
     v_cmp_gt_i32_e32 vcc_lo, 40, v204
-    s_and_saveexec_b32 s7, vcc_lo
-    s_cbranch_execz .L_10180
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz .L_1025c
     v_add3_u32 v2, 0, v223, 0x3e360
     v_mad_u32 v3, 0xa0, s6, v223
     ds_load_b32 v2, v2
     s_wait_dscnt 0x0
     global_store_b32 v3, v2, s[38:39] scope:SCOPE_DEV
-.L_10180:
-    s_or_b32 exec_lo, exec_lo, s7
-    s_and_saveexec_b32 s7, s5
-    s_cbranch_execz .L_101cc
+.L_1025c:
+    s_or_b32 exec_lo, exec_lo, s8
+    s_and_saveexec_b32 s8, s5
+    s_cbranch_execz .L_102a8
     s_wait_loadcnt 0x3
     ds_load_b128 v[2:5], v47
     s_mul_i32 s5, s6, 0xa00
@@ -10531,101 +10471,64 @@ body_0:
     s_clause 0x1
     global_store_b64 v6, v[2:3], s[36:37] scope:SCOPE_DEV
     global_store_b64 v6, v[4:5], s[36:37] offset:8 scope:SCOPE_DEV
-.L_101cc:
-    s_or_b32 exec_lo, exec_lo, s7
+.L_102a8:
+    s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s5, vcc_lo
-    s_cbranch_execz .L_10210
+    s_cbranch_execz .L_102e4
     v_add3_u32 v2, 0, v223, 0x3eb60
-    s_mul_i32 s7, s6, 0xa0
     v_add3_u32 v3, 0x3c0, s7, v223
     ds_load_b32 v2, v2
     s_wait_dscnt 0x0
     global_store_b32 v3, v2, s[38:39] scope:SCOPE_DEV
-.L_10210:
+.L_102e4:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s5, s0
-    s_cbranch_execz .L_10248
+    s_cbranch_execz .L_1031c
     v_mov_b32_e32 v3, s14
     v_mov_b32_e32 v2, v195
     s_wait_loadcnt 0x3
     v_mov_b32_e32 v4, s6
     global_store_b64 v4, v[2:3], s[10:11] scale_offset scope:SCOPE_SYS
-.L_10248:
+.L_1031c:
     s_or_b32 exec_lo, exec_lo, s5
-.L_1024c:
+.L_10320:
     s_and_b32 s5, s27, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc1 .L_10310
+    s_cbranch_scc1 .L_103e4
     v_readfirstlane_b32 s5, v236
     s_cmp_lg_u32 s5, 0
-    s_cbranch_scc1 .L_10310
-.if RANK == 0
-    v_readlane_b32 s40, v254, 18
-    v_readlane_b32 s41, v254, 19
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s40, v254, 19
-    v_readlane_b32 s41, v254, 20
-.endif
+    s_cbranch_scc1 .L_103e4
+    v_readlane_b32 s40, v254, 17
+    v_readlane_b32 s41, v254, 18
     s_mul_i32 s5, s21, 0x15400
-.if RANK == 0
-    v_readlane_b32 s42, v254, 20
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s42, v254, 21
-.endif
+    v_readlane_b32 s42, v254, 19
     s_add_co_i32 s52, s5, 0x5fa000
-.if RANK == 0
-    v_readlane_b32 s43, v254, 21
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s43, v254, 22
-.endif
+    v_readlane_b32 s43, v254, 20
     s_mov_b32 s5, s41
-.if RANK == 0
-    v_writelane_b32 v254, s4, 18
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s4, 19
-.endif
+    v_writelane_b32 v254, s4, 17
     s_wait_kmcnt 0x0
-    s_add_nc_u64 s[42:43], s[64:65], s[52:53]
+    s_add_nc_u64 s[42:43], s[54:55], s[52:53]
     s_mov_b32 s56, 0x20000
     s_mov_b32 s57, 0x2200000
     s_mov_b32 s58, 0x280000
-.if RANK == 0
-    v_writelane_b32 v254, s5, 19
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s5, 20
-.endif
+    v_writelane_b32 v254, s5, 18
     s_mov_b32 s59, 0x2200000
     s_mov_b32 s60, 40
     s_movk_i32 s61, 0x220
     s_mov_b32 s62, 0x280000
-.if RANK == 0
-    v_writelane_b32 v254, s6, 20
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s6, 21
-.endif
+    v_writelane_b32 v254, s6, 19
     s_mov_b32 s63, s53
     s_mov_b32 s40, 1
-.if RANK == 0
-    v_writelane_b32 v254, s7, 21
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s7, 22
-.endif
+    v_writelane_b32 v254, s7, 20
     s_bitset1_b32 s43, 31
     tensor_load_to_lds s[40:43], s[56:63] th:TH_LOAD_NT
     v_nop
-.L_10310:
+.L_103e4:
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s5, exec_lo
@@ -10641,12 +10544,12 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 8, v204
-    s_cbranch_execz .L_10388
+    s_cbranch_execz .L_1045c
     v_add3_u32 v2, 0x12040, 0, v223
     v_add_nc_u32_e32 v3, 0x20980, v2
     ds_store_b32 v3, v195
     ds_store_b32 v2, v195
-.L_10388:
+.L_1045c:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -10657,10 +10560,10 @@ body_0:
     s_add_nc_u64 s[12:13], s[52:53], s[96:97]
     s_cmp_gt_u32 s27, 5
     s_barrier_wait 1
-    s_cbranch_scc1 .L_11930
+    s_cbranch_scc1 .L_11a04
     s_mov_b32 s25, exec_lo
     v_cmpx_gt_u32_e32 6, v1
-    s_cbranch_execz .L_10ecc
+    s_cbranch_execz .L_10fa0
     s_mov_b64 s[6:7], 0xffffffffffffff88
     v_lshlrev_b32_e32 v2, 6, v1
     s_add_nc_u64 s[6:7], s[74:75], s[6:7]
@@ -10686,12 +10589,12 @@ body_0:
     v_cmp_ne_u32_e64 s5, s23, v5
     s_or_b32 s5, vcc_lo, s5
     s_and_saveexec_b32 s8, s5
-    s_cbranch_execz .L_104f8
+    s_cbranch_execz .L_105cc
     v_lshlrev_b32_e32 v194, 3, v6
     s_mov_b64 s[6:7], 0
     s_mov_b32 s9, 0
     v_add_nc_u64_e32 v[6:7], s[96:97], v[194:195]
-.L_10498:
+.L_1056c:
     s_sleep 1
     s_clause 0x1
     global_load_b64 v[2:3], v[6:7], off scope:SCOPE_SYS
@@ -10707,11 +10610,11 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s9, s5, s9
     s_and_not1_b32 exec_lo, exec_lo, s9
-    s_cbranch_execnz .L_10498
+    s_cbranch_execnz .L_1056c
     s_or_b32 exec_lo, exec_lo, s9
 
 // ==== experts: chosen experts and input rows to MXFP8 ====
-.L_104f8:
+.L_105cc:
     s_or_b32 exec_lo, exec_lo, s8
     v_add_f32_e32 v3, v9, v2
     v_add_f32_e32 v5, v10, v4
@@ -11037,7 +10940,7 @@ body_0:
     v_permlanex16_b32 v14, v12, s24, 0xfedcba98
     v_permlanex16_b32 v27, v26, s24, 0xfedcba98
     s_and_b32 exec_lo, exec_lo, s9
-    s_cbranch_execz .L_10ecc
+    s_cbranch_execz .L_10fa0
     v_cndmask_b32_e32 v16, v16, v17, vcc_lo
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
     v_cndmask_b32_e64 v17, v18, v19, s5
@@ -11075,14 +10978,14 @@ body_0:
     v_cndmask_b32_e64 v192, v3, v8, s6
     v_add3_u32 v2, 0, v5, 0x3bc00
     ds_store_b128 v2, v[192:195]
-.L_10ecc:
+.L_10fa0:
     s_or_b32 exec_lo, exec_lo, s25
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s6, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_11868
+    s_cbranch_execz .L_1193c
     v_lshl_or_b32 v2, v239, 4, 0x3bc00
     v_cmp_gt_u32_e32 vcc_lo, 4, v239
     s_wait_loadcnt 0x3
@@ -11493,7 +11396,7 @@ body_0:
     ds_bpermute_b32 v2, v5, v2
     ds_bpermute_b32 v4, v5, v4
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_11868
+    s_cbranch_execz .L_1193c
     s_mul_i32 s27, s27, 6
     v_lshrrev_b32_e32 v5, 3, v239
     v_add_lshl_u32 v3, s27, v3, 4
@@ -11508,81 +11411,45 @@ body_0:
     s_clause 0x1
     global_store_b64 v7, v[2:3], s[12:13] scope:SCOPE_DEV
     global_store_b64 v7, v[4:5], s[12:13] offset:8 scope:SCOPE_DEV
-.L_11868:
+.L_1193c:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s5, s15, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc1 .L_11930
+    s_cbranch_scc1 .L_11a04
     v_readfirstlane_b32 s5, v236
     s_cmp_lg_u32 s5, 0
-    s_cbranch_scc1 .L_11930
-.if RANK == 0
-    v_readlane_b32 s40, v254, 18
-    v_readlane_b32 s41, v254, 19
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s40, v254, 19
-    v_readlane_b32 s41, v254, 20
-.endif
+    s_cbranch_scc1 .L_11a04
+    v_readlane_b32 s40, v254, 17
+    v_readlane_b32 s41, v254, 18
     s_mul_i32 s5, s21, 0x15400
-.if RANK == 0
-    v_readlane_b32 s42, v254, 20
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s42, v254, 21
-.endif
+    v_readlane_b32 s42, v254, 19
     s_add_co_i32 s52, s5, 0x5fa000
-.if RANK == 0
-    v_readlane_b32 s43, v254, 21
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s43, v254, 22
-.endif
+    v_readlane_b32 s43, v254, 20
     s_mov_b32 s5, s41
-.if RANK == 0
-    v_writelane_b32 v254, s4, 18
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s4, 19
-.endif
+    v_writelane_b32 v254, s4, 17
     s_wait_kmcnt 0x0
-    s_add_nc_u64 s[42:43], s[64:65], s[52:53]
+    s_add_nc_u64 s[42:43], s[54:55], s[52:53]
     s_mov_b32 s56, 0x20000
     s_mov_b32 s57, 0x2200000
     s_mov_b32 s58, 0x280000
-.if RANK == 0
-    v_writelane_b32 v254, s5, 19
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s5, 20
-.endif
+    v_writelane_b32 v254, s5, 18
     s_mov_b32 s59, 0x2200000
     s_mov_b32 s60, 40
     s_movk_i32 s61, 0x220
     s_mov_b32 s62, 0x280000
-.if RANK == 0
-    v_writelane_b32 v254, s6, 20
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s6, 21
-.endif
+    v_writelane_b32 v254, s6, 19
     s_mov_b32 s63, s53
     s_mov_b32 s40, 1
-.if RANK == 0
-    v_writelane_b32 v254, s7, 21
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s7, 22
-.endif
+    v_writelane_b32 v254, s7, 20
     s_bitset1_b32 s43, 31
     tensor_load_to_lds s[40:43], s[56:63] th:TH_LOAD_NT
     v_nop
-.L_11930:
+.L_11a04:
     v_min_i32_e32 v8, 5, v239
     s_mov_b32 s8, exec_lo
     v_cmpx_gt_u32_e32 6, v1
-    s_cbranch_execz .L_11a84
+    s_cbranch_execz .L_11b58
     s_lshr_b32 s5, s79, 29
     v_mul_u32_u24_e32 v9, 6, v1
     s_add_co_i32 s5, s78, s5
@@ -11606,13 +11473,13 @@ body_0:
     v_cmp_ne_u32_e64 s5, s23, v5
     s_or_b32 s5, vcc_lo, s5
     s_and_saveexec_b32 s9, s5
-    s_cbranch_execz .L_11a3c
+    s_cbranch_execz .L_11b10
     v_add_nc_u64_e32 v[6:7], s[6:7], v[194:195]
     s_mov_b64 s[6:7], 0
     s_mov_b32 s12, 0
 
 // ==== expert choice (top-k of the router scores) ====
-.L_119dc:
+.L_11ab0:
     s_sleep 1
     s_clause 0x1
     global_load_b64 v[2:3], v[6:7], off scope:SCOPE_SYS
@@ -11628,13 +11495,13 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s12, s5, s12
     s_and_not1_b32 exec_lo, exec_lo, s12
-    s_cbranch_execnz .L_119dc
+    s_cbranch_execnz .L_11ab0
     s_or_b32 exec_lo, exec_lo, s12
-.L_11a3c:
+.L_11b10:
     s_or_b32 exec_lo, exec_lo, s9
     v_cmp_gt_u32_e32 vcc_lo, 6, v239
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_11a84
+    s_cbranch_execz .L_11b58
     v_add_nc_u32_e32 v3, v9, v239
     v_lshl_add_u32 v6, v2, 2, 0
     v_lshl_add_u32 v3, v3, 2, 0
@@ -11643,7 +11510,7 @@ body_0:
     ds_store_b32 v5, v4
     v_mov_b32_e32 v2, 1
     ds_store_b32 v6, v2 offset:4096
-.L_11a84:
+.L_11b58:
     s_or_b32 exec_lo, exec_lo, s8
     s_mov_b32 s5, exec_lo
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -11652,18 +11519,18 @@ body_0:
     s_prefetch_inst_pc_rel 0x3000, null, 31
     s_prefetch_inst_pc_rel 0x4000, null, 31
     v_cmpx_eq_u32_e32 7, v1
-    s_cbranch_execz .L_11b2c
+    s_cbranch_execz .L_11c00
     s_wait_dscnt 0x1
     global_load_b64 v[2:3], v8, s[10:11] scale_offset scope:SCOPE_SYS
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e32 vcc_lo, s14, v3
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_11b2c
+    s_cbranch_execz .L_11c00
     v_lshlrev_b32_e32 v194, 3, v8
     s_mov_b64 s[6:7], 0
     s_mov_b32 s8, 0
     v_add_nc_u64_e32 v[2:3], s[10:11], v[194:195]
-.L_11aec:
+.L_11bc0:
     s_sleep 1
     s_wait_dscnt 0x0
     global_load_b64 v[4:5], v[2:3], off scope:SCOPE_SYS
@@ -11675,42 +11542,42 @@ body_0:
     s_and_b32 s9, exec_lo, s9
     s_or_b32 s8, s9, s8
     s_and_not1_b32 exec_lo, exec_lo, s8
-    s_cbranch_execnz .L_11aec
-.L_11b2c:
+    s_cbranch_execnz .L_11bc0
+.L_11c00:
     s_or_b32 exec_lo, exec_lo, s5
     s_and_b32 s5, s20, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc1 .L_11b44
+    s_cbranch_scc1 .L_11c18
     s_wait_storecnt 0x0
-.L_11b44:
+.L_11c18:
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_and_b32 s6, s0, s20
     s_barrier_wait 1
     s_and_saveexec_b32 s5, s6
-    s_cbranch_execz .L_11b90
+    s_cbranch_execz .L_11c64
     s_mov_b32 s6, exec_lo
     s_wait_dscnt 0x1
     v_mbcnt_lo_u32_b32 v2, s6, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s7, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s7
-    s_cbranch_execz .L_11b90
+    s_cbranch_execz .L_11c64
     s_bcnt1_i32_b32 s6, s6
     v_mov_b32_e32 v2, s6
     global_atomic_add_u32 v195, v2, s[86:87] offset:424 scope:SCOPE_DEV
-.L_11b90:
+.L_11c64:
     s_or_b32 exec_lo, exec_lo, s5
     v_readfirstlane_b32 s5, v236
     s_cmp_lg_u32 s5, 0
-    s_cbranch_scc1 .L_11bb8
+    s_cbranch_scc1 .L_11c8c
     s_add_co_i32 s5, s100, 1
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
     v_mov_b32_e32 v2, s5
     ds_store_b32 v245, v2
-.L_11bb8:
+.L_11c8c:
     s_wait_dscnt 0x1
     v_or_b32_e32 v2, 32, v239
     v_or_b32_e32 v3, 0x1000, v224
@@ -11907,7 +11774,7 @@ body_0:
     v_mul_lo_u32 v12, v186, 18
     v_sub_nc_u32_e32 v187, v11, v12
     s_and_saveexec_b32 s34, s5
-    s_cbranch_execz .L_12dfc
+    s_cbranch_execz .L_12ed0
     v_cmp_gt_u32_e32 vcc_lo, s27, v247
     v_lshlrev_b32_e32 v2, 2, v247
     s_mul_u64 s[6:7], s[52:53], 0x320000
@@ -12083,15 +11950,15 @@ body_0:
     v_mov_b32_e32 v7, v2
     v_mov_b32_e32 v8, v2
     v_mov_b32_e32 v9, v2
-    s_branch .L_12520
-.L_12508:
+    s_branch .L_125f4
+.L_125dc:
     s_and_b32 s7, exec_lo, s7
     s_cselect_b32 s7, 1, 0
     s_mov_b32 s25, 1
     s_cmp_lg_u32 s7, 1
     s_mov_b32 s36, 0
-    s_cbranch_scc0 .L_12cc0
-.L_12520:
+    s_cbranch_scc0 .L_12d94
+.L_125f4:
     s_lshl_b32 s35, s25, 14
     s_xor_b32 s7, s36, -1
     s_lshl_b32 s38, s25, 2
@@ -12341,7 +12208,7 @@ body_0:
     s_and_b32 vcc_lo, exec_lo, s7
     s_mov_b32 s25, -1
     s_mov_b32 s60, 1
-    s_cbranch_vccz .L_12c84
+    s_cbranch_vccz .L_12d58
     v_readfirstlane_b32 s25, v157
     v_readfirstlane_b32 s62, v156
     s_or_b32 s63, s25, 0x80000000
@@ -12349,11 +12216,11 @@ body_0:
     s_wait_tensorcnt 0xa
     tensor_load_to_lds s[60:63], s[16:23] th:TH_LOAD_NT
     v_nop
-.L_12c84:
+.L_12d58:
     s_and_b32 s25, s25, exec_lo
     s_cselect_b32 s25, 1, 0
     s_cmp_lg_u32 s25, 1
-    s_cbranch_scc1 .L_12508
+    s_cbranch_scc1 .L_125dc
     v_readfirstlane_b32 s39, v155
     v_readfirstlane_b32 s38, v154
     s_add_nc_u64 s[62:63], s[38:39], 0x6000
@@ -12361,8 +12228,8 @@ body_0:
     s_wait_tensorcnt 0xa
     tensor_load_to_lds s[60:63], s[8:15] th:TH_LOAD_NT
     v_nop
-    s_branch .L_12508
-.L_12cc0:
+    s_branch .L_125dc
+.L_12d94:
     s_wait_loadcnt 0x18
     v_add_nc_u32_e32 v78, s37, v188
     s_wait_loadcnt 0x14
@@ -12403,7 +12270,7 @@ body_0:
     v_wmma_scale_f32_16x16x128_f8f6f4 v[2:9], v[34:41], v[18:25], v[2:9], v139, v162 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
     s_wait_dscnt 0x0
     v_wmma_scale_f32_16x16x128_f8f6f4 v[2:9], v[26:33], v[10:17], v[2:9], v138, v163 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
-.L_12dfc:
+.L_12ed0:
     s_or_b32 exec_lo, exec_lo, s34
     v_nop
     v_minimum_f32 v11, 0x41200000, v4
@@ -12491,9 +12358,9 @@ body_0:
     v_maximum3_f32 v10, v10, |v6|, |v8|
     v_maximum3_f32 v10, v10, |v7|, |v9|
     ds_store_b32 v11, v10
-    s_cbranch_scc1 .L_1308c
+    s_cbranch_scc1 .L_13160
     s_wait_tensorcnt 0x0
-.L_1308c:
+.L_13160:
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_min_u32 s6, s27, 16
@@ -12501,7 +12368,7 @@ body_0:
     s_and_b32 s6, s5, vcc_lo
     s_barrier_wait 1
     s_and_saveexec_b32 s5, s6
-    s_cbranch_execz .L_132ac
+    s_cbranch_execz .L_13380
     v_lshlrev_b32_e32 v10, 7, v226
     s_load_b64 s[6:7], s[44:45], 0xd0 nv
     v_lshlrev_b32_e32 v194, 6, v187
@@ -12571,12 +12438,12 @@ body_0:
     v_cvt_pk_fp8_f32 v12.l, v6, v8
     v_cvt_pk_fp8_f32 v12.h, v7, v9 op_sel:[0,0,1]
     global_store_b128 v[14:15], v[10:13], off scope:SCOPE_SYS
-.L_132ac:
+.L_13380:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, 0
-.L_132b4:
+.L_13388:
     s_and_b32 vcc_lo, exec_lo, s5
-    s_cbranch_vccz .L_17794
+    s_cbranch_vccz .L_17860
     s_mov_b32 s10, exec_lo
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
@@ -12584,7 +12451,7 @@ body_0:
     s_prefetch_inst_pc_rel 0x3000, null, 31
     s_prefetch_inst_pc_rel 0x4000, null, 31
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_13464
+    s_cbranch_execz .L_13538
     s_clause 0x4
     global_load_b64 v[2:3], v239, s[68:69] scale_offset scope:SCOPE_SYS
     global_load_b64 v[4:5], v239, s[68:69] offset:256 scale_offset scope:SCOPE_SYS
@@ -12606,17 +12473,17 @@ body_0:
     s_or_b32 s5, s5, s7
     s_or_b32 s5, s5, vcc_lo
     s_and_b32 exec_lo, exec_lo, s5
-    s_cbranch_execz .L_13464
+    s_cbranch_execz .L_13538
     v_lshlrev_b32_e32 v194, 3, v239
     s_mov_b64 s[8:9], 0
     s_mov_b32 s11, 0
     v_add_nc_u64_e32 v[2:3], s[68:69], v[194:195]
-.L_1338c:
+.L_13460:
     v_cmp_gt_u64_e64 s5, 0x1388, s[8:9]
     s_sleep 1
     s_and_b32 vcc_lo, exec_lo, s5
-    s_cbranch_vccz .L_13450
-.L_133a4:
+    s_cbranch_vccz .L_13524
+.L_13478:
     s_clause 0x4
     global_load_b64 v[4:5], v[2:3], off scope:SCOPE_SYS
     global_load_b64 v[6:7], v[2:3], off offset:256 scope:SCOPE_SYS
@@ -12643,46 +12510,44 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s11, s5, s11
     s_and_not1_b32 exec_lo, exec_lo, s11
-    s_cbranch_execnz .L_1338c
-    s_branch .L_13464
-.L_13450:
+    s_cbranch_execnz .L_13460
+    s_branch .L_13538
+.L_13524:
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
-    s_branch .L_133a4
-.L_13464:
+    s_branch .L_13478
+
+// ==== experts: list of the chosen experts (1/2) ====
+.L_13538:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_dscnt 0x0
     s_barrier_signal 2
+    v_mul_u32_u24_e32 v2, 0xa0, v1
     s_mov_b32 s5, exec_lo
+    v_or_b32_e32 v140, v2, v239
     s_barrier_wait 1
     v_cmpx_gt_u32_e32 6, v1
-    s_cbranch_execz .L_13584
-    v_lshlrev_b32_e32 v2, 10, v239
+    s_cbranch_execz .L_1364c
+    v_lshlrev_b32_e32 v2, 2, v140
+    global_load_b32 v3, v140, s[64:65] scale_offset
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
-    v_lshl_or_b32 v2, v1, 7, v2
-    v_or_b32_e32 v3, 0x64, v2
-    v_or_b32_e32 v4, 0x8064, v2
-    v_or_b32_e32 v5, 0x10064, v2
-    v_or_b32_e32 v6, 0x18064, v2
-
-// ==== experts: list of the chosen experts (1/2) ====
-    v_or_b32_e32 v2, 0x20064, v2
-    global_load_b32 v3, v3, s[50:51]
-    global_load_b32 v4, v4, s[50:51]
-    global_load_b32 v5, v5, s[50:51]
-    global_load_b32 v6, v6, s[50:51]
-    global_load_b32 v2, v2, s[50:51]
+    v_add_nc_u32_e32 v4, 0x80, v2
+    v_add_nc_u32_e32 v5, 0x100, v2
+    v_add_nc_u32_e32 v6, 0x180, v2
+    v_add_nc_u32_e32 v2, 0x200, v2
+    global_load_b32 v6, v6, s[64:65]
+    global_load_b32 v2, v2, s[64:65]
+    global_load_b32 v4, v4, s[64:65]
+    global_load_b32 v5, v5, s[64:65]
     s_wait_loadcnt 0x4
     v_add_f32_e32 v3, 0, v3
-    s_wait_loadcnt 0x3
-    v_add_f32_e32 v3, v4, v3
-    s_wait_loadcnt 0x2
-    v_add_f32_e32 v3, v5, v3
     s_wait_loadcnt 0x1
-    v_add_f32_e32 v3, v6, v3
+    v_add_f32_e32 v3, v4, v3
     s_wait_loadcnt 0x0
+    v_add_f32_e32 v3, v5, v3
+    v_add_f32_e32 v3, v6, v3
     v_add_f32_e32 v2, v2, v3
     v_permlanex16_b32 v3, v2, s24, 0xfedcba98
     v_add_f32_e32 v2, v2, v3
@@ -12691,7 +12556,7 @@ body_0:
     v_add_f32_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v3, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_13584
+    s_cbranch_execz .L_1364c
     v_add_f32_e32 v2, v2, v3
     v_lshlrev_b32_e32 v3, 2, v1
     v_mul_f32_e32 v2, 0x394ccccd, v2
@@ -12699,14 +12564,14 @@ body_0:
     v_add_f32_e32 v2, 0x1e3ce508, v2
     v_rsq_f32_e32 v2, v2
     ds_store_b32 v3, v2
-.L_13584:
+.L_1364c:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s5, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 0x3c0, v204
-    s_cbranch_execz .L_13ebc
+    s_cbranch_execz .L_13f84
     v_mul_hi_i32 v2, 0x66666667, v204
     v_lshrrev_b32_e32 v3, 31, v2
     v_ashrrev_i32_e32 v2, 6, v2
@@ -12730,7 +12595,7 @@ body_0:
     global_load_b128 v[26:29], v[8:9], off offset:32
     v_mad_u32 v34, 0x1400, v66, v6
     v_ashrrev_i32_e32 v35, 31, v34
-    v_lshl_add_u64 v[10:11], v[34:35], 1, s[54:55]
+    v_lshl_add_u64 v[10:11], v[34:35], 1, s[50:51]
     v_lshlrev_b32_e32 v35, 2, v66
     s_clause 0x3
     global_load_b128 v[18:21], v[10:11], off
@@ -13028,11 +12893,11 @@ body_0:
     ds_store_b128 v34, v[42:45]
     ds_store_b128 v34, v[38:41] offset:16
     ds_store_b8 v36, v33
-.L_13ebc:
+.L_13f84:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x3c0, v251
-    s_cbranch_execz .L_147e8
+    s_cbranch_execz .L_148b0
     v_mul_hi_i32 v2, 0x66666667, v251
     v_lshrrev_b32_e32 v3, 31, v2
     v_ashrrev_i32_e32 v2, 6, v2
@@ -13056,7 +12921,7 @@ body_0:
     global_load_b128 v[26:29], v[8:9], off offset:32
     v_mad_u32 v34, 0x1400, v66, v6
     v_ashrrev_i32_e32 v35, 31, v34
-    v_lshl_add_u64 v[10:11], v[34:35], 1, s[54:55]
+    v_lshl_add_u64 v[10:11], v[34:35], 1, s[50:51]
     v_lshlrev_b32_e32 v35, 2, v66
     s_clause 0x3
     global_load_b128 v[18:21], v[10:11], off
@@ -13352,11 +13217,11 @@ body_0:
     ds_store_b128 v34, v[42:45]
     ds_store_b128 v34, v[38:41] offset:16
     ds_store_b8 v36, v33
-.L_147e8:
+.L_148b0:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s4, exec_lo
     v_cmpx_gt_i32_e32 0x3c0, v250
-    s_cbranch_execz .L_15114
+    s_cbranch_execz .L_151dc
     v_mul_hi_i32 v2, 0x66666667, v250
     v_lshrrev_b32_e32 v3, 31, v2
     v_ashrrev_i32_e32 v2, 6, v2
@@ -13380,7 +13245,7 @@ body_0:
     global_load_b128 v[26:29], v[8:9], off offset:32
     v_mad_u32 v34, 0x1400, v66, v6
     v_ashrrev_i32_e32 v35, 31, v34
-    v_lshl_add_u64 v[10:11], v[34:35], 1, s[54:55]
+    v_lshl_add_u64 v[10:11], v[34:35], 1, s[50:51]
     v_lshlrev_b32_e32 v35, 2, v66
     s_clause 0x3
     global_load_b128 v[18:21], v[10:11], off
@@ -13678,11 +13543,11 @@ body_0:
     ds_store_b128 v34, v[42:45]
     ds_store_b128 v34, v[38:41] offset:16
     ds_store_b8 v36, v33
-.L_15114:
+.L_151dc:
     s_or_b32 exec_lo, exec_lo, s4
     s_mov_b32 s3, exec_lo
     v_cmpx_gt_i32_e32 0x3c0, v253
-    s_cbranch_execz .L_15a40
+    s_cbranch_execz .L_15b08
     v_mul_hi_i32 v2, 0x66666667, v253
     v_lshrrev_b32_e32 v3, 31, v2
     v_ashrrev_i32_e32 v2, 6, v2
@@ -13706,7 +13571,7 @@ body_0:
     global_load_b128 v[26:29], v[8:9], off offset:32
     v_mad_u32 v34, 0x1400, v66, v6
     v_ashrrev_i32_e32 v35, 31, v34
-    v_lshl_add_u64 v[10:11], v[34:35], 1, s[54:55]
+    v_lshl_add_u64 v[10:11], v[34:35], 1, s[50:51]
     v_lshlrev_b32_e32 v35, 2, v66
     s_clause 0x3
     global_load_b128 v[18:21], v[10:11], off
@@ -14002,7 +13867,7 @@ body_0:
     ds_store_b128 v34, v[42:45]
     ds_store_b128 v34, v[38:41] offset:16
     ds_store_b8 v36, v33
-.L_15a40:
+.L_15b08:
     s_or_b32 exec_lo, exec_lo, s3
     s_mul_i32 s2, s78, 0x48
     v_mul_u32_u24_e32 v6, 20, v1
@@ -14019,185 +13884,186 @@ body_0:
     s_min_i32 s12, s27, s2
     s_min_i32 s18, s3, s2
     s_add_co_i32 s3, s27, 3
-    s_and_b32 s79, s12, 3
+    s_barrier_signal 2
     s_min_i32 s17, s3, s2
     s_add_co_i32 s3, s27, 4
-    v_or_b32_e32 v4, s79, v6
+    s_movk_i32 s4, 0x2000
     s_min_i32 s16, s3, s2
     s_lshr_b32 s2, s12, 2
-    s_and_b32 s83, s19, 3
-    s_mul_i32 s52, s2, 0xa0
-    s_barrier_signal 2
-    s_mul_u64 s[2:3], s[52:53], 0x880
-    s_movk_i32 s4, 0x2000
-    s_add_nc_u64 s[34:35], s[64:65], s[2:3]
-    s_lshr_b32 s2, s19, 2
-    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, s[34:35]
-    s_mul_i32 s52, s2, 0xa0
     v_mad_u32_u24 v2, 0x4800, v1, s4
-    s_mul_u64 s[2:3], s[52:53], 0x880
-    s_and_b32 s94, s18, 3
-    s_add_nc_u64 vcc, s[64:65], s[2:3]
-    s_lshr_b32 s2, s18, 2
-    s_mov_b32 s4, 0x20000
-    v_readfirstlane_b32 s14, v4
-    v_or_b32_e32 v4, s83, v6
-    v_readfirstlane_b32 s15, v5
     s_mul_i32 s52, s2, 0xa0
-    s_mov_b32 s5, 0x2200000
+    s_and_b32 s79, s18, 3
     s_mul_u64 s[2:3], s[52:53], 0x880
-    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, vcc
+    s_mov_b32 s4, 0x20000
+    s_add_nc_u64 s[34:35], s[54:55], s[2:3]
+    s_lshr_b32 s2, s19, 2
+    s_mov_b32 s5, 0x2200000
+    s_mul_i32 s52, s2, 0xa0
     s_mov_b32 s6, 0x10000
+    s_mul_u64 s[2:3], s[52:53], 0x880
     s_mov_b32 s7, 0x2200000
+    s_add_nc_u64 vcc, s[54:55], s[2:3]
+    s_lshr_b32 s2, s18, 2
     s_mov_b32 s8, 1
+    s_mul_i32 s52, s2, 0xa0
     s_movk_i32 s9, 0x220
+    s_mul_u64 s[2:3], s[52:53], 0x880
     s_mov_b32 s10, 0x10000
+    s_add_nc_u64 s[58:59], s[54:55], s[2:3]
+    s_lshr_b32 s2, s17, 2
     s_mov_b32 s11, s53
-    s_mov_b32 s12, 1
-    v_readfirstlane_b32 s70, v4
-    v_or_b32_e32 v4, s94, v6
+    s_mul_i32 s52, s2, 0xa0
     s_barrier_wait 1
-    s_add_nc_u64 s[58:59], s[64:65], s[2:3]
+    s_mul_u64 s[2:3], s[52:53], 0x880
+    s_add_nc_u64 s[50:51], s[54:55], s[2:3]
+    s_lshr_b32 s2, s16, 2
+    s_mul_i32 s52, s2, 0xa0
+    s_mul_u64 s[2:3], s[52:53], 0x880
+    s_add_nc_u64 s[2:3], s[54:55], s[2:3]
+    s_and_b32 s54, s12, 3
+    s_and_b32 s55, s19, 3
+    v_or_b32_e32 v4, s54, v6
+    s_mov_b32 s12, 1
+    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, s[34:35]
     v_readfirstlane_b32 s13, v2
+    s_and_b32 s25, s17, 3
+    v_mul_u32_u24_e32 v3, 5, v1
+    s_and_b32 s52, s16, 3
+    v_readfirstlane_b32 s14, v4
+    v_or_b32_e32 v4, s55, v6
+    v_readfirstlane_b32 s15, v5
+    v_lshlrev_b32_e32 v145, 2, v3
+    s_wait_loadcnt 0x8
+    v_lshlrev_b32_e32 v151, 6, v239
+    s_mov_b32 s68, 1
+    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, vcc
     s_bitset1_b32 s15, 31
     tensor_load_to_lds s[12:15], s[4:11] th:TH_LOAD_NT
     v_nop
     s_movk_i32 s12, 0x2900
-    s_lshr_b32 s2, s17, 2
+    v_add_nc_u32_e32 v82, 4, v145
     v_mad_u32_u24 v18, 0x4800, v1, s12
+    v_add_nc_u32_e32 v141, v2, v151
+    v_add_nc_u32_e32 v154, 8, v145
+    v_readfirstlane_b32 s70, v4
+    v_or_b32_e32 v4, s79, v6
     v_readfirstlane_b32 s12, v5
+    v_or_b32_e32 v3, s54, v82
+    v_or_b32_e32 v83, s25, v82
+    v_add_nc_u32_e32 v143, v18, v224
     v_mad_co_u64_u32 v[4:5], null, 0x880, v4, s[58:59]
-    s_and_b32 s25, s17, 3
-    s_mul_i32 s52, s2, 0xa0
-    v_mul_u32_u24_e32 v3, 5, v1
-    s_mul_u64 s[2:3], s[52:53], 0x880
     s_or_b32 s71, s12, 0x80000000
-    s_add_nc_u64 s[54:55], s[64:65], s[2:3]
-    s_lshr_b32 s2, s16, 2
+    v_add_nc_u32_e32 v7, 0x900, v18
+    v_mad_co_u64_u32 v[84:85], null, 0x880, v83, s[50:51]
+    v_add_nc_u32_e32 v142, 0xffffff00, v143
+    v_add_nc_u32_e32 v144, v18, v151
+    s_mov_b32 s36, 1
+    s_mov_b32 s40, 1
     v_readfirstlane_b32 s38, v4
     v_or_b32_e32 v4, s25, v6
     v_readfirstlane_b32 s12, v5
-    s_mul_i32 s52, s2, 0xa0
-    v_lshlrev_b32_e32 v144, 2, v3
-    s_mul_u64 s[2:3], s[52:53], 0x880
-    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, s[54:55]
-    s_and_b32 s52, s16, 3
-    s_add_nc_u64 s[2:3], s[64:65], s[2:3]
+    s_mov_b32 s20, 1
+    s_mov_b32 s64, 1
+    s_mov_b32 s60, 1
+    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, s[50:51]
     s_or_b32 s39, s12, 0x80000000
     s_movk_i32 s12, 0x3b00
-    v_add_nc_u32_e32 v82, 4, v144
-    v_mad_u32_u24 v50, 0x4800, v1, s12
-    s_wait_loadcnt 0x7
-    v_lshlrev_b32_e32 v150, 6, v239
-    v_readfirstlane_b32 s42, v4
-    v_or_b32_e32 v4, s52, v6
-    v_readfirstlane_b32 s12, v5
-    v_or_b32_e32 v3, s79, v82
-    v_or_b32_e32 v83, s25, v82
-    v_add_nc_u32_e32 v142, v18, v224
-    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, s[2:3]
-    s_or_b32 s43, s12, 0x80000000
-    v_add_nc_u32_e32 v7, 0x900, v18
-    v_mad_co_u64_u32 v[84:85], null, 0x880, v83, s[54:55]
-    v_add_nc_u32_e32 v6, 0x1b00, v18
-    v_add_nc_u32_e32 v140, v2, v150
-    v_add_nc_u32_e32 v141, 0xffffff00, v142
-    s_wait_loadcnt 0x1
-    v_add_nc_u32_e32 v153, 8, v144
-    v_readfirstlane_b32 s22, v4
-    v_readfirstlane_b32 s12, v5
-    v_mad_co_u64_u32 v[4:5], null, 0x880, v3, s[34:35]
-    v_or_b32_e32 v3, s83, v82
-    v_add_nc_u32_e32 v143, v18, v150
-    s_mov_b32 s68, 1
-    s_or_b32 s23, s12, 0x80000000
-    s_movk_i32 s12, 0x4d00
-    s_mov_b32 s36, 1
-    v_mad_u32_u24 v139, 0x4800, v1, s12
-    v_readfirstlane_b32 s66, v4
-    v_readfirstlane_b32 s12, v5
-    v_mad_co_u64_u32 v[4:5], null, 0x880, v3, vcc
-    v_or_b32_e32 v3, s94, v82
-    v_or_b32_e32 v82, s52, v82
-    s_mov_b32 s40, 1
-    s_or_b32 s67, s12, 0x80000000
-    s_movk_i32 s12, 0x5600
-    s_mov_b32 s20, 1
-    v_mad_u32_u24 v149, 0x4800, v1, s12
-    v_readfirstlane_b32 s62, v4
-    v_readfirstlane_b32 s12, v5
-    v_mad_co_u64_u32 v[4:5], null, 0x880, v3, s[58:59]
-    v_mad_co_u64_u32 v[82:83], null, 0x880, v82, s[2:3]
-    v_add_nc_u32_e32 v3, 0x3600, v18
-    s_mov_b32 s64, 1
-    s_or_b32 s63, s12, 0x80000000
-    s_mov_b32 s60, 1
     s_mov_b32 s16, 1
-    v_add_nc_u32_e32 v146, v50, v150
-    v_readfirstlane_b32 s12, v5
+    v_mad_u32_u24 v50, 0x4800, v1, s12
     v_readfirstlane_b32 s69, v18
     tensor_load_to_lds s[68:71], s[4:11] th:TH_LOAD_NT
     v_nop
-    s_or_b32 s19, s12, 0x80000000
-    s_movk_i32 s12, 0x3100
+    v_readfirstlane_b32 s42, v4
+    v_or_b32_e32 v4, s52, v6
+    v_readfirstlane_b32 s12, v5
+    v_add_nc_u32_e32 v6, 0x1b00, v18
+    v_add_nc_u32_e32 v147, v50, v151
+    v_mad_co_u64_u32 v[4:5], null, 0x880, v4, s[2:3]
+    s_or_b32 s43, s12, 0x80000000
     v_readfirstlane_b32 s37, v7
-    v_mad_u32_u24 v34, 0x4800, v1, s12
     tensor_load_to_lds s[36:39], s[4:11] th:TH_LOAD_NT
     v_nop
     v_readfirstlane_b32 s41, v50
     tensor_load_to_lds s[40:43], s[4:11] th:TH_LOAD_NT
     v_nop
-    v_or_b32_e32 v145, v34, v224
+    v_readfirstlane_b32 s22, v4
+    v_readfirstlane_b32 s12, v5
+    v_mad_co_u64_u32 v[4:5], null, 0x880, v3, s[34:35]
+    v_or_b32_e32 v3, s55, v82
     v_readfirstlane_b32 s21, v6
+    v_readfirstlane_b32 s15, v85
+    s_or_b32 s23, s12, 0x80000000
+    s_movk_i32 s12, 0x4d00
     tensor_load_to_lds s[20:23], s[4:11] th:TH_LOAD_NT
     v_nop
+    v_mad_u32_u24 v139, 0x4800, v1, s12
+    v_readfirstlane_b32 s66, v4
+    v_readfirstlane_b32 s12, v5
+    v_mad_co_u64_u32 v[4:5], null, 0x880, v3, vcc
+    v_or_b32_e32 v3, s79, v82
+    v_or_b32_e32 v82, s52, v82
+    s_or_b32 s67, s12, 0x80000000
+    s_movk_i32 s12, 0x5600
     v_readfirstlane_b32 s65, v139
+    s_wait_loadcnt 0x7
+    v_mad_u32_u24 v150, 0x4800, v1, s12
+    v_readfirstlane_b32 s62, v4
+    v_readfirstlane_b32 s12, v5
+    v_mad_co_u64_u32 v[4:5], null, 0x880, v3, s[58:59]
+    v_mad_co_u64_u32 v[82:83], null, 0x880, v82, s[2:3]
+    v_add_nc_u32_e32 v3, 0x3600, v18
     tensor_load_to_lds s[64:67], s[4:11] th:TH_LOAD_NT
     v_nop
-    v_readfirstlane_b32 s61, v149
+    s_or_b32 s63, s12, 0x80000000
+    v_readfirstlane_b32 s61, v150
     tensor_load_to_lds s[60:63], s[4:11] th:TH_LOAD_NT
     v_nop
+    v_readfirstlane_b32 s12, v5
     v_readfirstlane_b32 s17, v3
     v_readfirstlane_b32 s18, v4
+    v_readfirstlane_b32 s70, v82
+    s_or_b32 s19, s12, 0x80000000
+    s_movk_i32 s12, 0x3100
     tensor_load_to_lds s[16:19], s[4:11] th:TH_LOAD_NT
     v_nop
+    v_mad_u32_u24 v34, 0x4800, v1, s12
     s_wait_tensorcnt 0x7
-    ds_load_b128 v[2:5], v140
-    ds_load_b128 v[6:9], v140 offset:16
-    ds_load_b128 v[10:13], v140 offset:32
-    ds_load_b128 v[14:17], v140 offset:48
-    ds_load_b32 v106, v141
+    ds_load_b128 v[2:5], v141
+    ds_load_b128 v[6:9], v141 offset:16
+    ds_load_b128 v[10:13], v141 offset:32
+    ds_load_b128 v[14:17], v141 offset:48
+    ds_load_b32 v106, v142
     s_wait_tensorcnt 0x6
-    v_readfirstlane_b32 s15, v85
-    v_readfirstlane_b32 s70, v82
-    v_or_b32_e32 v82, s79, v153
-    ds_load_b128 v[18:21], v143
-    ds_load_b128 v[22:25], v143 offset:16
-    ds_load_b128 v[26:29], v143 offset:32
-    ds_load_b128 v[30:33], v143 offset:48
-    ds_load_b32 v114, v145
-    s_wait_tensorcnt 0x5
-    ds_load_b128 v[34:37], v143 offset:2304
-    s_wait_loadcnt 0x0
-    ds_load_b128 v[38:41], v143 offset:2320
-    ds_load_b128 v[42:45], v143 offset:2336
-    ds_load_b128 v[46:49], v143 offset:2352
-    ds_load_b32 v122, v142 offset:4352
-    s_wait_tensorcnt 0x4
-    ds_load_b128 v[50:53], v146
-    ds_load_b128 v[54:57], v146 offset:16
-    ds_load_b128 v[58:61], v146 offset:32
-    ds_load_b128 v[62:65], v146 offset:48
-    ds_load_b32 v123, v142 offset:6656
-    s_wait_tensorcnt 0x3
+    v_or_b32_e32 v146, v34, v224
+    v_or_b32_e32 v82, s54, v154
+    ds_load_b128 v[18:21], v144
+    ds_load_b128 v[22:25], v144 offset:16
+    ds_load_b128 v[26:29], v144 offset:32
+    ds_load_b128 v[30:33], v144 offset:48
     s_mov_b32 s12, 1
-    ds_load_b128 v[66:69], v143 offset:6912
-    ds_load_b128 v[70:73], v143 offset:6928
-    ds_load_b128 v[74:77], v143 offset:6944
-    ds_load_b128 v[78:81], v143 offset:6960
-    ds_load_b32 v138, v142 offset:8960
-    s_wait_dscnt 0x0
     v_readfirstlane_b32 s14, v84
+    ds_load_b32 v114, v146
+    s_wait_tensorcnt 0x5
+    s_wait_loadcnt 0x3
+    ds_load_b128 v[34:37], v144 offset:2304
+    s_wait_loadcnt 0x0
+    ds_load_b128 v[38:41], v144 offset:2320
+    ds_load_b128 v[42:45], v144 offset:2336
+    ds_load_b128 v[46:49], v144 offset:2352
+    ds_load_b32 v122, v143 offset:4352
+    s_wait_tensorcnt 0x4
+    ds_load_b128 v[50:53], v147
+    ds_load_b128 v[54:57], v147 offset:16
+    ds_load_b128 v[58:61], v147 offset:32
+    ds_load_b128 v[62:65], v147 offset:48
+    ds_load_b32 v123, v143 offset:6656
+    s_wait_tensorcnt 0x3
+    ds_load_b128 v[66:69], v144 offset:6912
+    ds_load_b128 v[70:73], v144 offset:6928
+    ds_load_b128 v[74:77], v144 offset:6944
+    ds_load_b128 v[78:81], v144 offset:6960
+    ds_load_b32 v138, v143 offset:8960
+    s_wait_dscnt 0x0
     s_bitset1_b32 s15, 31
     tensor_load_to_lds s[12:15], s[4:11] th:TH_LOAD_NT
     v_nop
@@ -14211,10 +14077,10 @@ body_0:
     tensor_load_to_lds s[68:71], s[4:11] th:TH_LOAD_NT
     v_nop
     v_readfirstlane_b32 s38, v82
-    v_or_b32_e32 v82, s83, v153
+    v_or_b32_e32 v82, s55, v154
     v_readfirstlane_b32 s12, v83
-    v_add_nc_u32_e32 v157, 12, v144
-    v_add_nc_u32_e32 v149, v149, v150
+    v_add_nc_u32_e32 v158, 12, v145
+    v_add_nc_u32_e32 v150, v150, v151
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, vcc
     s_or_b32 s39, s12, 0x80000000
     tensor_load_to_lds s[36:39], s[4:11] th:TH_LOAD_NT
@@ -14224,7 +14090,7 @@ body_0:
     s_mov_b32 s16, 1
     s_mov_b32 s68, 1
     v_readfirstlane_b32 s42, v82
-    v_or_b32_e32 v82, s94, v153
+    v_or_b32_e32 v82, s79, v154
     v_readfirstlane_b32 s12, v83
     s_mov_b32 s36, 1
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[58:59]
@@ -14243,72 +14109,72 @@ body_0:
     s_mov_b32 s20, 1
     v_mad_u32_u24 v98, 0xa0, v225, s12
     s_movk_i32 s12, 0x5e00
-    v_mad_u32_u24 v152, 0x280, v1, v82
-    v_mad_u32_u24 v147, v1, 20, v98
-    v_or_b32_e32 v94, v152, v206
+    v_mad_u32_u24 v153, 0x280, v1, v82
+    v_mad_u32_u24 v148, v1, 20, v98
+    v_or_b32_e32 v94, v153, v206
     ds_load_b128 v[82:85], v94
     ds_load_b128 v[86:89], v94 offset:32
     ds_load_b128 v[90:93], v94 offset:64
     ds_load_b128 v[94:97], v94 offset:96
-    ds_load_b32 v148, v147
+    ds_load_b32 v149, v148
     s_wait_dscnt 0x0
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[2:17], v[82:97], 0, v106, v148
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[2:17], v[82:97], 0, v106, v149
     s_wait_tensorcnt 0x7
-    v_add_nc_u32_e32 v152, 0x80, v152
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[18:33], v[82:97], 0, v114, v148
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], 0, v122, v148
+    v_add_nc_u32_e32 v153, 0x80, v153
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[18:33], v[82:97], 0, v114, v149
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], 0, v122, v149
     v_nop
     v_nop
     v_nop
     v_nop
     v_mad_u32_u24 v34, 0x4800, v1, s12
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[50:65], v[82:97], 0, v123, v148
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[50:65], v[82:97], 0, v123, v149
     s_movk_i32 s12, 0x6700
     v_nop
     v_nop
     v_nop
     v_nop
     v_mad_u32_u24 v50, 0x4800, v1, s12
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[66:81], v[82:97], 0, v138, v148
-    v_add_nc_u32_e32 v148, v139, v150
-    ds_load_b128 v[18:21], v148
-    ds_load_b128 v[22:25], v148 offset:16
-    ds_load_b128 v[26:29], v148 offset:32
-    ds_load_b128 v[30:33], v148 offset:48
-    ds_load_b32 v138, v142 offset:11264
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[66:81], v[82:97], 0, v138, v149
+    v_add_nc_u32_e32 v149, v139, v151
+    ds_load_b128 v[18:21], v149
+    ds_load_b128 v[22:25], v149 offset:16
+    ds_load_b128 v[26:29], v149 offset:32
+    ds_load_b128 v[30:33], v149 offset:48
+    ds_load_b32 v138, v143 offset:11264
     s_wait_tensorcnt 0x6
-    v_or_b32_e32 v150, v34, v224
-    v_or_b32_e32 v151, v50, v224
-    ds_load_b128 v[2:5], v149
-    ds_load_b128 v[6:9], v149 offset:16
-    ds_load_b128 v[10:13], v149 offset:32
-    ds_load_b128 v[14:17], v149 offset:48
-    ds_load_b32 v139, v150
+    v_or_b32_e32 v151, v34, v224
+    v_or_b32_e32 v152, v50, v224
+    ds_load_b128 v[2:5], v150
+    ds_load_b128 v[6:9], v150 offset:16
+    ds_load_b128 v[10:13], v150 offset:32
+    ds_load_b128 v[14:17], v150 offset:48
+    ds_load_b32 v139, v151
     s_wait_tensorcnt 0x5
-    ds_load_b128 v[34:37], v143 offset:13824
-    ds_load_b128 v[38:41], v143 offset:13840
-    ds_load_b128 v[42:45], v143 offset:13856
-    ds_load_b128 v[46:49], v143 offset:13872
-    ds_load_b32 v154, v151
+    ds_load_b128 v[34:37], v144 offset:13824
+    ds_load_b128 v[38:41], v144 offset:13840
+    ds_load_b128 v[42:45], v144 offset:13856
+    ds_load_b128 v[46:49], v144 offset:13872
+    ds_load_b32 v155, v152
     s_wait_tensorcnt 0x4
-    ds_load_b128 v[66:69], v140
-    ds_load_b128 v[70:73], v140 offset:16
-    ds_load_b128 v[74:77], v140 offset:32
-    ds_load_b128 v[78:81], v140 offset:48
-    ds_load_b32 v155, v141
+    ds_load_b128 v[66:69], v141
+    ds_load_b128 v[70:73], v141 offset:16
+    ds_load_b128 v[74:77], v141 offset:32
+    ds_load_b128 v[78:81], v141 offset:48
+    ds_load_b32 v156, v142
     s_wait_tensorcnt 0x3
-    ds_load_b128 v[50:53], v143
-    ds_load_b128 v[54:57], v143 offset:16
-    ds_load_b128 v[58:61], v143 offset:32
-    ds_load_b128 v[62:65], v143 offset:48
-    ds_load_b32 v156, v145
+    ds_load_b128 v[50:53], v144
+    ds_load_b128 v[54:57], v144 offset:16
+    ds_load_b128 v[58:61], v144 offset:32
+    ds_load_b128 v[62:65], v144 offset:48
+    ds_load_b32 v157, v146
     s_wait_dscnt 0x0
     v_nop
-    v_or_b32_e32 v82, s25, v153
-    v_or_b32_e32 v94, v152, v206
-    v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[54:55]
+    v_or_b32_e32 v82, s25, v154
+    v_or_b32_e32 v94, v153, v206
+    v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[50:51]
     v_readfirstlane_b32 s66, v82
-    v_or_b32_e32 v82, s52, v153
+    v_or_b32_e32 v82, s52, v154
     v_readfirstlane_b32 s12, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[2:3]
     s_or_b32 s67, s12, 0x80000000
@@ -14316,7 +14182,7 @@ body_0:
     v_nop
     s_mov_b32 s64, 1
     v_readfirstlane_b32 s62, v82
-    v_or_b32_e32 v82, s79, v157
+    v_or_b32_e32 v82, s54, v158
     v_readfirstlane_b32 s12, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[34:35]
     s_or_b32 s63, s12, 0x80000000
@@ -14324,7 +14190,7 @@ body_0:
     v_nop
     s_mov_b32 s60, 1
     v_readfirstlane_b32 s18, v82
-    v_or_b32_e32 v82, s83, v157
+    v_or_b32_e32 v82, s55, v158
     v_readfirstlane_b32 s12, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, vcc
     s_or_b32 s19, s12, 0x80000000
@@ -14333,7 +14199,7 @@ body_0:
     v_nop
     s_mov_b32 s16, 1
     v_readfirstlane_b32 s14, v82
-    v_or_b32_e32 v82, s94, v157
+    v_or_b32_e32 v82, s79, v158
     v_readfirstlane_b32 s15, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[58:59]
     s_bitset1_b32 s15, 31
@@ -14348,67 +14214,67 @@ body_0:
     ds_load_b128 v[86:89], v94 offset:32
     ds_load_b128 v[90:93], v94 offset:64
     ds_load_b128 v[94:97], v94 offset:96
-    ds_load_b32 v153, v147 offset:4
+    ds_load_b32 v154, v148 offset:4
     s_wait_dscnt 0x0
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[18:33], v[82:97], v[98:105], v138, v153
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[18:33], v[82:97], v[98:105], v138, v154
     s_wait_tensorcnt 0x7
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[2:17], v[82:97], v[106:113], v139, v153
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], v[114:121], v154, v153
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[66:81], v[82:97], v[130:137], v155, v153
-    ds_load_b128 v[66:69], v143 offset:2304
-    ds_load_b128 v[70:73], v143 offset:2320
-    ds_load_b128 v[74:77], v143 offset:2336
-    ds_load_b128 v[78:81], v143 offset:2352
-    ds_load_b32 v138, v142 offset:4352
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[2:17], v[82:97], v[106:113], v139, v154
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], v[114:121], v155, v154
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[66:81], v[82:97], v[130:137], v156, v154
+    ds_load_b128 v[66:69], v144 offset:2304
+    ds_load_b128 v[70:73], v144 offset:2320
+    ds_load_b128 v[74:77], v144 offset:2336
+    ds_load_b128 v[78:81], v144 offset:2352
+    ds_load_b32 v138, v143 offset:4352
     s_wait_tensorcnt 0x6
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[50:65], v[82:97], v[122:129], v156, v153
-    ds_load_b128 v[50:53], v146
-    ds_load_b128 v[54:57], v146 offset:16
-    ds_load_b128 v[58:61], v146 offset:32
-    ds_load_b128 v[62:65], v146 offset:48
-    ds_load_b32 v139, v142 offset:6656
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[50:65], v[82:97], v[122:129], v157, v154
+    ds_load_b128 v[50:53], v147
+    ds_load_b128 v[54:57], v147 offset:16
+    ds_load_b128 v[58:61], v147 offset:32
+    ds_load_b128 v[62:65], v147 offset:48
+    ds_load_b32 v139, v143 offset:6656
     s_wait_tensorcnt 0x5
-    v_add_nc_u32_e32 v156, 16, v144
-    ds_load_b128 v[34:37], v143 offset:6912
-    ds_load_b128 v[38:41], v143 offset:6928
-    ds_load_b128 v[42:45], v143 offset:6944
-    ds_load_b128 v[46:49], v143 offset:6960
-    ds_load_b32 v153, v142 offset:8960
+    v_add_nc_u32_e32 v157, 16, v145
+    ds_load_b128 v[34:37], v144 offset:6912
+    ds_load_b128 v[38:41], v144 offset:6928
+    ds_load_b128 v[42:45], v144 offset:6944
+    ds_load_b128 v[46:49], v144 offset:6960
+    ds_load_b32 v154, v143 offset:8960
     s_wait_tensorcnt 0x4
-    ds_load_b128 v[18:21], v148
-    ds_load_b128 v[22:25], v148 offset:16
-    ds_load_b128 v[26:29], v148 offset:32
-    ds_load_b128 v[30:33], v148 offset:48
-    ds_load_b32 v154, v142 offset:11264
+    ds_load_b128 v[18:21], v149
+    ds_load_b128 v[22:25], v149 offset:16
+    ds_load_b128 v[26:29], v149 offset:32
+    ds_load_b128 v[30:33], v149 offset:48
+    ds_load_b32 v155, v143 offset:11264
     s_wait_tensorcnt 0x3
-    ds_load_b128 v[2:5], v149
-    ds_load_b128 v[6:9], v149 offset:16
-    ds_load_b128 v[10:13], v149 offset:32
-    ds_load_b128 v[14:17], v149 offset:48
-    ds_load_b32 v155, v150
+    ds_load_b128 v[2:5], v150
+    ds_load_b128 v[6:9], v150 offset:16
+    ds_load_b128 v[10:13], v150 offset:32
+    ds_load_b128 v[14:17], v150 offset:48
+    ds_load_b32 v156, v151
     s_wait_dscnt 0x0
     v_nop
     v_nop
     v_nop
-    v_or_b32_e32 v82, s25, v157
-    v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[54:55]
+    v_or_b32_e32 v82, s25, v158
+    v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[50:51]
     v_readfirstlane_b32 s38, v82
-    v_or_b32_e32 v82, s52, v157
+    v_or_b32_e32 v82, s52, v158
     v_readfirstlane_b32 s12, v83
-    v_add_nc_u32_e32 v157, v152, v206
+    v_add_nc_u32_e32 v158, v153, v206
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[2:3]
     s_or_b32 s39, s12, 0x80000000
     tensor_load_to_lds s[36:39], s[4:11] th:TH_LOAD_NT
     v_nop
     v_readfirstlane_b32 s42, v82
-    v_or_b32_e32 v82, s79, v156
+    v_or_b32_e32 v82, s54, v157
     v_readfirstlane_b32 s12, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[34:35]
     s_or_b32 s43, s12, 0x80000000
     tensor_load_to_lds s[40:43], s[4:11] th:TH_LOAD_NT
     v_nop
     v_readfirstlane_b32 s22, v82
-    v_or_b32_e32 v82, s83, v156
+    v_or_b32_e32 v82, s55, v157
     v_readfirstlane_b32 s12, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, vcc
     s_or_b32 s23, s12, 0x80000000
@@ -14416,7 +14282,7 @@ body_0:
     v_nop
     v_cmp_gt_u32_e32 vcc_lo, 5, v1
     v_readfirstlane_b32 s66, v82
-    v_or_b32_e32 v82, s94, v156
+    v_or_b32_e32 v82, s79, v157
     v_readfirstlane_b32 s12, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[58:59]
     s_or_b32 s67, s12, 0x80000000
@@ -14427,56 +14293,56 @@ body_0:
     s_or_b32 s63, s12, 0x80000000
     tensor_load_to_lds s[60:63], s[4:11] th:TH_LOAD_NT
     v_nop
-    ds_load_b128 v[82:85], v157 offset:128
-    ds_load_b128 v[86:89], v157 offset:160
-    ds_load_b128 v[90:93], v157 offset:192
-    ds_load_b128 v[94:97], v157 offset:224
-    ds_load_b32 v144, v147 offset:8
+    ds_load_b128 v[82:85], v158 offset:128
+    ds_load_b128 v[86:89], v158 offset:160
+    ds_load_b128 v[90:93], v158 offset:192
+    ds_load_b128 v[94:97], v158 offset:224
+    ds_load_b32 v145, v148 offset:8
     s_wait_dscnt 0x0
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[66:81], v[82:97], v[98:105], v138, v144
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[66:81], v[82:97], v[98:105], v138, v145
     s_wait_tensorcnt 0x7
-    ds_load_b128 v[66:69], v143 offset:13824
-    ds_load_b128 v[70:73], v143 offset:13840
-    ds_load_b128 v[74:77], v143 offset:13856
-    ds_load_b128 v[78:81], v143 offset:13872
-    ds_load_b32 v138, v151
+    ds_load_b128 v[66:69], v144 offset:13824
+    ds_load_b128 v[70:73], v144 offset:13840
+    ds_load_b128 v[74:77], v144 offset:13856
+    ds_load_b128 v[78:81], v144 offset:13872
+    ds_load_b32 v138, v152
     s_wait_tensorcnt 0x6
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[50:65], v[82:97], v[106:113], v139, v144
-    ds_load_b128 v[50:53], v140
-    ds_load_b128 v[54:57], v140 offset:16
-    ds_load_b128 v[58:61], v140 offset:32
-    ds_load_b128 v[62:65], v140 offset:48
-    ds_load_b32 v139, v141
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[50:65], v[82:97], v[106:113], v139, v145
+    ds_load_b128 v[50:53], v141
+    ds_load_b128 v[54:57], v141 offset:16
+    ds_load_b128 v[58:61], v141 offset:32
+    ds_load_b128 v[62:65], v141 offset:48
+    ds_load_b32 v139, v142
     s_wait_tensorcnt 0x5
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], v[114:121], v153, v144
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[82:97], v[130:137], v154, v144
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[2:17], v[82:97], v[122:129], v155, v144
-    ds_load_b128 v[34:37], v143
-    ds_load_b128 v[38:41], v143 offset:16
-    ds_load_b128 v[42:45], v143 offset:32
-    ds_load_b128 v[46:49], v143 offset:48
-    ds_load_b32 v144, v145
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], v[114:121], v154, v145
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[82:97], v[130:137], v155, v145
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[2:17], v[82:97], v[122:129], v156, v145
+    ds_load_b128 v[34:37], v144
+    ds_load_b128 v[38:41], v144 offset:16
+    ds_load_b128 v[42:45], v144 offset:32
+    ds_load_b128 v[46:49], v144 offset:48
+    ds_load_b32 v145, v146
     s_wait_tensorcnt 0x4
-    ds_load_b128 v[18:21], v143 offset:2304
-    ds_load_b128 v[22:25], v143 offset:2320
-    ds_load_b128 v[26:29], v143 offset:2336
-    ds_load_b128 v[30:33], v143 offset:2352
-    ds_load_b32 v145, v142 offset:4352
+    ds_load_b128 v[18:21], v144 offset:2304
+    ds_load_b128 v[22:25], v144 offset:2320
+    ds_load_b128 v[26:29], v144 offset:2336
+    ds_load_b128 v[30:33], v144 offset:2352
+    ds_load_b32 v146, v143 offset:4352
     s_wait_tensorcnt 0x3
-    ds_load_b128 v[2:5], v146
-    ds_load_b128 v[6:9], v146 offset:16
-    ds_load_b128 v[10:13], v146 offset:32
-    ds_load_b128 v[14:17], v146 offset:48
-    ds_load_b32 v146, v142 offset:6656
+    ds_load_b128 v[2:5], v147
+    ds_load_b128 v[6:9], v147 offset:16
+    ds_load_b128 v[10:13], v147 offset:32
+    ds_load_b128 v[14:17], v147 offset:48
+    ds_load_b32 v147, v143 offset:6656
     s_wait_dscnt 0x0
     v_nop
     v_nop
     v_nop
     v_nop
-    v_or_b32_e32 v82, s25, v156
-    v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[54:55]
+    v_or_b32_e32 v82, s25, v157
+    v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[50:51]
     v_readfirstlane_b32 s18, v82
-    v_or_b32_e32 v82, s52, v156
+    v_or_b32_e32 v82, s52, v157
     v_readfirstlane_b32 s12, v83
     v_mad_nc_u64_u32 v[82:83], 0x880, v82, s[2:3]
     s_or_b32 s19, s12, 0x80000000
@@ -14488,74 +14354,73 @@ body_0:
     s_or_b32 s15, s2, 0x80000000
     tensor_load_to_lds s[12:15], s[4:11] th:TH_LOAD_NT
     v_nop
-    ds_load_b128 v[82:85], v157 offset:256
-    ds_load_b128 v[86:89], v157 offset:288
-    ds_load_b128 v[90:93], v157 offset:320
-    ds_load_b128 v[94:97], v157 offset:352
-    ds_load_b32 v152, v147 offset:12
+    ds_load_b128 v[82:85], v158 offset:256
+    ds_load_b128 v[86:89], v158 offset:288
+    ds_load_b128 v[90:93], v158 offset:320
+    ds_load_b128 v[94:97], v158 offset:352
+    ds_load_b32 v153, v148 offset:12
     s_wait_tensorcnt 0x4
     s_wait_dscnt 0x0
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[66:81], v[82:97], v[98:105], v138, v152
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[50:65], v[82:97], v[106:113], v139, v152
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], v[114:121], v144, v152
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[82:97], v[130:137], v145, v152
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[2:17], v[82:97], v[122:129], v146, v152
-    ds_load_b128 v[82:85], v143 offset:6912
-    ds_load_b128 v[86:89], v143 offset:6928
-    ds_load_b128 v[90:93], v143 offset:6944
-    ds_load_b128 v[94:97], v143 offset:6960
-    ds_load_b32 v138, v142 offset:8960
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[66:81], v[82:97], v[98:105], v138, v153
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[50:65], v[82:97], v[106:113], v139, v153
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[34:49], v[82:97], v[114:121], v145, v153
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[82:97], v[130:137], v146, v153
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[2:17], v[82:97], v[122:129], v147, v153
+    ds_load_b128 v[82:85], v144 offset:6912
+    ds_load_b128 v[86:89], v144 offset:6928
+    ds_load_b128 v[90:93], v144 offset:6944
+    ds_load_b128 v[94:97], v144 offset:6960
+    ds_load_b32 v138, v143 offset:8960
     s_wait_tensorcnt 0x3
-    ds_load_b128 v[50:53], v148
-    ds_load_b128 v[54:57], v148 offset:16
-    ds_load_b128 v[58:61], v148 offset:32
-    ds_load_b128 v[62:65], v148 offset:48
-    ds_load_b32 v139, v142 offset:11264
+    ds_load_b128 v[50:53], v149
+    ds_load_b128 v[54:57], v149 offset:16
+    ds_load_b128 v[58:61], v149 offset:32
+    ds_load_b128 v[62:65], v149 offset:48
+    ds_load_b32 v139, v143 offset:11264
     s_wait_tensorcnt 0x2
-    ds_load_b128 v[2:5], v149
-    ds_load_b128 v[6:9], v149 offset:16
-    ds_load_b128 v[10:13], v149 offset:32
-    ds_load_b128 v[14:17], v149 offset:48
-    ds_load_b32 v142, v150
-    s_wait_tensorcnt 0x1
-    ds_load_b128 v[18:21], v143 offset:13824
-    ds_load_b128 v[22:25], v143 offset:13840
-    ds_load_b128 v[26:29], v143 offset:13856
-    ds_load_b128 v[30:33], v143 offset:13872
+    ds_load_b128 v[2:5], v150
+    ds_load_b128 v[6:9], v150 offset:16
+    ds_load_b128 v[10:13], v150 offset:32
+    ds_load_b128 v[14:17], v150 offset:48
     ds_load_b32 v143, v151
+    s_wait_tensorcnt 0x1
+    ds_load_b128 v[18:21], v144 offset:13824
+    ds_load_b128 v[22:25], v144 offset:13840
+    ds_load_b128 v[26:29], v144 offset:13856
+    ds_load_b128 v[30:33], v144 offset:13872
+    ds_load_b32 v144, v152
     s_wait_tensorcnt 0x0
-    ds_load_b128 v[34:37], v140
-    ds_load_b128 v[38:41], v140 offset:16
-    ds_load_b128 v[42:45], v140 offset:32
-    ds_load_b128 v[46:49], v140 offset:48
-    ds_load_b32 v140, v141
+    ds_load_b128 v[34:37], v141
+    ds_load_b128 v[38:41], v141 offset:16
+    ds_load_b128 v[42:45], v141 offset:32
+    ds_load_b128 v[46:49], v141 offset:48
+    ds_load_b32 v141, v142
     s_wait_dscnt 0x0
-    ds_load_b128 v[66:69], v157 offset:384
-    ds_load_b128 v[70:73], v157 offset:416
-    ds_load_b128 v[74:77], v157 offset:448
-    ds_load_b128 v[78:81], v157 offset:480
-    ds_load_b32 v141, v147 offset:16
-    s_wait_dscnt 0x0
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[2:17], v[66:81], v[114:121], v142, v141
+    ds_load_b128 v[66:69], v158 offset:384
+    ds_load_b128 v[70:73], v158 offset:416
+    ds_load_b128 v[74:77], v158 offset:448
+    ds_load_b128 v[78:81], v158 offset:480
+    ds_load_b32 v142, v148 offset:16
     s_wait_dscnt 0x0
     s_barrier_signal 2
+    s_wait_dscnt 0x0
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[2:17], v[66:81], v[114:121], v143, v142
     s_barrier_wait 1
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[82:97], v[66:81], v[98:105], v138, v141
     v_nop
     v_nop
     v_nop
-    v_mul_u32_u24_e32 v2, 0xa0, v1
+    v_nop
+    v_lshl_add_u32 v2, v140, 5, 0
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[98:105], v[82:97], v[66:81], v[98:105], v138, v142
     v_add_nc_u32_e32 v10, s27, v1
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[50:65], v[66:81], v[106:113], v139, v141
-    v_or_b32_e32 v2, v2, v239
-    v_cmp_gt_u32_e64 s2, s56, v10
-    v_lshl_add_u32 v2, v2, 5, 0
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[66:81], v[130:137], v143, v141
-    s_and_b32 s3, vcc_lo, s2
     v_add_nc_u32_e32 v3, 0x11800, v2
-    ds_store_b128 v3, v[98:101]
     v_add_nc_u32_e32 v2, 0x11810, v2
-    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[34:49], v[66:81], v[122:129], v140, v141
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[106:113], v[50:65], v[66:81], v[106:113], v139, v142
+    ds_store_b128 v3, v[98:101]
+    v_cmp_gt_u32_e64 s2, s56, v10
+    s_and_b32 s3, vcc_lo, s2
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[18:33], v[66:81], v[130:137], v144, v142
+    v_wmma_scale_f32_16x16x128_f8f6f4 v[122:129], v[34:49], v[66:81], v[122:129], v141, v142
     ds_store_b128 v2, v[102:105]
     ds_store_b128 v3, v[106:109] offset:1024
     ds_store_b128 v2, v[110:113] offset:1024
@@ -14569,7 +14434,7 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s2, s3
-    s_cbranch_execz .L_16de0
+    s_cbranch_execz .L_16ea4
     v_lshlrev_b32_e32 v2, 5, v239
     v_cmp_gt_u32_e32 vcc_lo, 6, v239
     v_lshl_or_b32 v2, v1, 10, v2
@@ -14647,7 +14512,7 @@ body_0:
     v_permlanex16_b32 v17, v2, s24, 0xfedcba98
     v_permlanex16_b32 v18, v3, s24, 0xfedcba98
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_16de0
+    s_cbranch_execz .L_16ea4
     v_minimum_f32 v3, 0x41200000, v3
     v_minimum_f32 v2, 0x41200000, v2
     v_minimum_f32 v5, 0x41200000, v5
@@ -14725,21 +14590,21 @@ body_0:
     v_mov_b32_e32 v3, s31
     v_mov_b32_e32 v5, s31
     global_store_b128 v[12:13], v[2:5], off scope:SCOPE_SYS
-.L_16de0:
+.L_16ea4:
     s_or_b32 exec_lo, exec_lo, s2
     s_add_co_i32 s4, s78, 0xffffff6a
     s_cmp_gt_u32 s4, 5
-    s_cbranch_scc1 .L_17794
+    s_cbranch_scc1 .L_17860
     s_and_saveexec_b32 s5, s0
-    s_cbranch_execz .L_16e74
+    s_cbranch_execz .L_16f38
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:424 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x9f, v2
-    s_cbranch_vccnz .L_16e64
+    s_cbranch_vccnz .L_16f28
     s_mov_b64 s[2:3], 0
-.L_16e2c:
+.L_16ef0:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:424 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s6, 0x8f0d17f, s[2:3]
@@ -14748,11 +14613,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0xa0, v2
     s_and_b32 s6, s6, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s6
-    s_cbranch_vccnz .L_16e2c
-.L_16e64:
+    s_cbranch_vccnz .L_16ef0
+.L_16f28:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_16e74:
+.L_16f38:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -14760,8 +14625,9 @@ body_0:
     s_mov_b32 s2, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 0xc8, v204
-    s_cbranch_execz .L_171f4
+    s_cbranch_execz .L_172c0
     v_mul_hi_i32 v2, 0x51eb851f, v204
+    s_add_nc_u64 s[6:7], s[96:97], 0x10000
     v_lshrrev_b32_e32 v3, 31, v2
     v_ashrrev_i32_e32 v2, 3, v2
     v_add_nc_u32_e32 v2, v2, v3
@@ -14776,65 +14642,65 @@ body_0:
     v_add_nc_u32_e32 v3, s1, v2
     v_add3_u32 v4, 0x100, s1, v2
     s_mul_i32 s1, s4, 27
-    global_load_b32 v5, v3, s[50:51] scale_offset
-    global_load_b32 v6, v4, s[50:51] scale_offset
+    global_load_b32 v5, v3, s[6:7] scale_offset
+    global_load_b32 v6, v4, s[6:7] scale_offset
     v_add_nc_u32_e32 v7, 0x100, v4
     v_add_nc_u32_e32 v8, 0x200, v4
     v_add_nc_u32_e32 v9, 0x300, v4
     v_add_nc_u32_e32 v10, 0x400, v4
     v_add_nc_u32_e32 v11, 0x500, v4
-    global_load_b32 v7, v7, s[50:51] scale_offset
-    global_load_b32 v8, v8, s[50:51] scale_offset
-    global_load_b32 v9, v9, s[50:51] scale_offset
-    global_load_b32 v10, v10, s[50:51] scale_offset
+    global_load_b32 v7, v7, s[6:7] scale_offset
+    global_load_b32 v8, v8, s[6:7] scale_offset
+    global_load_b32 v9, v9, s[6:7] scale_offset
+    global_load_b32 v10, v10, s[6:7] scale_offset
     v_add_nc_u32_e32 v12, 0x600, v4
-    global_load_b32 v11, v11, s[50:51] scale_offset
+    global_load_b32 v11, v11, s[6:7] scale_offset
     v_add_nc_u32_e32 v13, 0x700, v4
     v_add_nc_u32_e32 v14, 0x800, v4
     v_add_nc_u32_e32 v15, 0x900, v4
-    global_load_b32 v12, v12, s[50:51] scale_offset
+    global_load_b32 v12, v12, s[6:7] scale_offset
     v_add_nc_u32_e32 v16, 0xa00, v4
-    global_load_b32 v13, v13, s[50:51] scale_offset
-    global_load_b32 v14, v14, s[50:51] scale_offset
-    global_load_b32 v15, v15, s[50:51] scale_offset
+    global_load_b32 v13, v13, s[6:7] scale_offset
+    global_load_b32 v14, v14, s[6:7] scale_offset
+    global_load_b32 v15, v15, s[6:7] scale_offset
     v_add_nc_u32_e32 v17, 0xb00, v4
-    global_load_b32 v16, v16, s[50:51] scale_offset
+    global_load_b32 v16, v16, s[6:7] scale_offset
     v_add_nc_u32_e32 v18, 0xc00, v4
     v_add_nc_u32_e32 v19, 0xd00, v4
     v_add_nc_u32_e32 v20, 0xe00, v4
-    global_load_b32 v17, v17, s[50:51] scale_offset
+    global_load_b32 v17, v17, s[6:7] scale_offset
     v_add_nc_u32_e32 v21, 0xf00, v4
-    global_load_b32 v18, v18, s[50:51] scale_offset
-    global_load_b32 v19, v19, s[50:51] scale_offset
-    global_load_b32 v20, v20, s[50:51] scale_offset
+    global_load_b32 v18, v18, s[6:7] scale_offset
+    global_load_b32 v19, v19, s[6:7] scale_offset
+    global_load_b32 v20, v20, s[6:7] scale_offset
     v_add_nc_u32_e32 v22, 0x1000, v4
-    global_load_b32 v21, v21, s[50:51] scale_offset
+    global_load_b32 v21, v21, s[6:7] scale_offset
     v_add_nc_u32_e32 v23, 0x1100, v4
     v_add_nc_u32_e32 v24, 0x1200, v4
     v_add_nc_u32_e32 v25, 0x1300, v4
-    global_load_b32 v22, v22, s[50:51] scale_offset
+    global_load_b32 v22, v22, s[6:7] scale_offset
     v_add_nc_u32_e32 v26, 0x1400, v4
-    global_load_b32 v23, v23, s[50:51] scale_offset
-    global_load_b32 v24, v24, s[50:51] scale_offset
-    global_load_b32 v25, v25, s[50:51] scale_offset
+    global_load_b32 v23, v23, s[6:7] scale_offset
+    global_load_b32 v24, v24, s[6:7] scale_offset
+    global_load_b32 v25, v25, s[6:7] scale_offset
     v_add_nc_u32_e32 v27, 0x1500, v4
-    global_load_b32 v26, v26, s[50:51] scale_offset
+    global_load_b32 v26, v26, s[6:7] scale_offset
     v_add_nc_u32_e32 v28, 0x1600, v4
     s_min_u32 s3, s1, 0x86
     v_add_nc_u32_e32 v4, 0x1700, v4
-    global_load_b32 v27, v27, s[50:51] scale_offset
+    global_load_b32 v27, v27, s[6:7] scale_offset
     s_lshl_b32 s3, s3, 8
-    global_load_b32 v28, v28, s[50:51] scale_offset
+    global_load_b32 v28, v28, s[6:7] scale_offset
     v_add3_u32 v29, v2, s3, 0x1900
     s_min_u32 s1, s1, 0x85
-    global_load_b32 v29, v29, s[50:51] scale_offset
-    global_load_b32 v4, v4, s[50:51] scale_offset
+    global_load_b32 v29, v29, s[6:7] scale_offset
+    global_load_b32 v4, v4, s[6:7] scale_offset
     s_lshl_b32 s1, s1, 8
     s_cmp_eq_u32 s4, 5
     v_add3_u32 v2, v2, s1, 0x1a00
     s_cselect_b32 s1, -1, 0
     v_mad_u32 v3, 0xffffe600, s4, v3
-    global_load_b32 v2, v2, s[50:51] scale_offset
+    global_load_b32 v2, v2, s[6:7] scale_offset
     s_wait_loadcnt 0x1a
     v_add_f32_e32 v5, 0, v5
     s_wait_loadcnt 0x19
@@ -14878,27 +14744,27 @@ body_0:
     v_add_f32_e32 v4, v4, v6
     v_add_f32_e32 v2, v4, v2
     global_store_b32 v3, v2, s[8:9] scale_offset scope:SCOPE_DEV
-.L_171f4:
+.L_172c0:
     s_or_b32 exec_lo, exec_lo, s2
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_17240
+    s_cbranch_execz .L_1730c
     s_mov_b32 s2, exec_lo
     v_mbcnt_lo_u32_b32 v2, s2, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s3, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s3
-    s_cbranch_execz .L_17240
+    s_cbranch_execz .L_1730c
     s_bcnt1_i32_b32 s2, s2
     v_mov_b32_e32 v2, s2
     global_atomic_add_u32 v195, v2, s[86:87] offset:432 scope:SCOPE_DEV
-.L_17240:
+.L_1730c:
     s_or_b32 exec_lo, exec_lo, s1
     s_cmp_lg_u32 s78, 0x9b
-    s_cbranch_scc1 .L_17794
+    s_cbranch_scc1 .L_17860
     s_mov_b64 s[2:3], 0xffffffffffffff68
     s_mov_b64 s[4:5], 0xffffffffffffff70
     s_add_nc_u64 s[2:3], s[74:75], s[2:3]
@@ -14909,15 +14775,15 @@ body_0:
     s_load_b128 s[4:7], s[44:45], 0xa0 nv
     s_load_b64 s[2:3], s[44:45], 0xb0 nv
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_1730c
+    s_cbranch_execz .L_173d8
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:432 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 5, v2
-    s_cbranch_vccnz .L_172fc
+    s_cbranch_vccnz .L_173c8
     s_mov_b64 s[14:15], 0
-.L_172c8:
+.L_17394:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:432 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s16, 0x8f0d17f, s[14:15]
@@ -14926,11 +14792,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 6, v2
     s_and_b32 s16, s16, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s16
-    s_cbranch_vccnz .L_172c8
-.L_172fc:
+    s_cbranch_vccnz .L_17394
+.L_173c8:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_1730c:
+.L_173d8:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -14939,7 +14805,7 @@ body_0:
     v_add3_u32 v3, 0x36280, 0, v6
     s_barrier_wait 1
     v_cmpx_gt_u32_e32 25, v239
-    s_cbranch_execz .L_173f0
+    s_cbranch_execz .L_174bc
     v_or_b32_e32 v2, v6, v224
     v_lshl_or_b32 v4, v1, 7, v224
     global_load_b32 v5, v2, s[8:9]
@@ -14967,7 +14833,7 @@ body_0:
     v_add_f32_e32 v2, v2, v4
     v_or_b32_e32 v4, v3, v224
     ds_store_b32 v4, v2
-.L_173f0:
+.L_174bc:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -14987,7 +14853,7 @@ body_0:
     v_add_f32_e32 v7, 0x1e3ce508, v7
     v_rsq_f32_e32 v7, v7
     v_cmpx_gt_u32_e32 4, v239
-    s_cbranch_execz .L_17544
+    s_cbranch_execz .L_17610
     v_and_b32_e32 v10, 12, v223
     global_load_b64 v[8:9], v195, s[12:13]
     v_or_b32_e32 v11, 16, v10
@@ -15027,7 +14893,7 @@ body_0:
     s_clause 0x1
     global_store_b32 v9, v8, s[4:5] scope:SCOPE_DEV
     global_store_b32 v9, v3, s[6:7] scope:SCOPE_DEV
-.L_17544:
+.L_17610:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_dscnt 0x0
     v_mul_f32_e32 v3, v6, v7
@@ -15054,8 +14920,8 @@ body_0:
     v_rcp_f32_e32 v4, v4
     v_nop
     v_mul_f32_e32 v4, v3, v4
-    s_branch .L_1763c
-.L_175dc:
+    s_branch .L_17708
+.L_176a8:
     v_add_f32_dpp v4, v3, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_add_co_i32 s1, s1, -4
     s_mov_b32 s4, 0
@@ -15070,12 +14936,12 @@ body_0:
     v_rcp_f32_e32 v5, v5
     v_nop
     v_mul_f32_e32 v4, v4, v5
-.L_1762c:
+.L_176f8:
     s_and_b32 s4, s4, exec_lo
     s_cselect_b32 s4, 1, 0
     s_cmp_lg_u32 s4, 1
-    s_cbranch_scc0 .L_17724
-.L_1763c:
+    s_cbranch_scc0 .L_177f0
+.L_17708:
     v_add_f32_dpp v3, v4, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_cmp_eq_u32 s1, 0
     v_add_f32_dpp v3, v3, v3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
@@ -15113,35 +14979,35 @@ body_0:
     v_rcp_f32_e32 v4, v4
     v_nop
     v_mul_f32_e32 v3, v3, v4
-    s_cbranch_scc0 .L_175dc
+    s_cbranch_scc0 .L_176a8
     s_mov_b32 s4, -1
-    s_branch .L_1762c
-.L_17724:
+    s_branch .L_176f8
+.L_177f0:
     s_mov_b32 s1, exec_lo
     v_cmpx_gt_u32_e32 16, v239
-    s_cbranch_execz .L_17744
+    s_cbranch_execz .L_17810
     v_lshl_or_b32 v1, v1, 6, v2
     global_store_b32 v1, v3, s[2:3] scope:SCOPE_DEV
-.L_17744:
+.L_17810:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_17790
+    s_cbranch_execz .L_1785c
     s_mov_b32 s0, exec_lo
     v_mbcnt_lo_u32_b32 v1, s0, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v1
     s_and_b32 s2, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s2
-    s_cbranch_execz .L_17790
+    s_cbranch_execz .L_1785c
     s_bcnt1_i32_b32 s0, s0
     v_mov_b32_e32 v1, s0
     global_atomic_add_u32 v195, v1, s[86:87] offset:428 scope:SCOPE_DEV
-.L_17790:
+.L_1785c:
     s_or_b32 exec_lo, exec_lo, s1
-.L_17794:
+.L_17860:
     s_mov_b32 s0, s99
     s_cmp_lg_u32 s30, 0
     s_cselect_b32 s1, -1, 0
@@ -15151,17 +15017,17 @@ body_0:
     s_cselect_b32 s0, -1, 0
     s_or_b32 s0, s1, s0
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccnz .L_177e0
+    s_cbranch_vccnz .L_178ac
     s_add_co_i32 s0, s100, 1
     s_mov_b64 s[40:41], s[80:81]
     v_mov_b32_e32 v1, s0
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
     ds_store_b32 v245, v1
-    s_branch .L_177e4
-.L_177e0:
+    s_branch .L_178b0
+.L_178ac:
     s_mov_b64 s[40:41], s[80:81]
-.L_177e4:
+.L_178b0:
     v_mov_b32_e32 v1, v0
     s_mov_b32 s0, s99
     s_add_co_i32 s1, s0, -16
@@ -15177,6 +15043,7 @@ body_0:
     s_lshr_b32 s3, s2, 31
     s_ashr_i32 s2, s2, 4
     s_wait_loadcnt 0x3
+    v_nop
     v_bfe_u32 v134, v1, 5, 4
     s_add_co_i32 s2, s2, s3
     v_and_b32_e32 v222, 31, v1
@@ -15198,7 +15065,7 @@ body_0:
     s_cselect_b32 s1, -1, 0
     s_or_b32 s0, s0, s1
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccnz .L_17ac8
+    s_cbranch_vccnz .L_17b98
     v_lshlrev_b32_e32 v136, 2, v222
     v_or_b32_e32 v6, 32, v222
     v_sub_co_u32 v135, s12, v134, 8
@@ -15300,16 +15167,16 @@ body_0:
     v_subrev_co_ci_u32_e64 v2, null, 0, v2, s11
     v_cmp_gt_i32_e64 s11, s25, v2
     s_and_saveexec_b32 s25, s11
-    s_cbranch_execnz .L_1ff50
-.L_17ac4:
+    s_cbranch_execnz .L_20040
+.L_17b94:
     s_or_b32 exec_lo, exec_lo, s25
-.L_17ac8:
+.L_17b98:
     s_cmp_gt_i32 s30, 5
     s_cselect_b32 s0, -1, 0
     s_xor_b32 s1, s34, -1
     s_or_b32 s0, s1, s0
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccnz .L_19b7c
+    s_cbranch_vccnz .L_19c4c
     v_lshrrev_b32_e32 v234, 3, v134
     v_bfe_u32 v233, v1, 5, 3
     v_and_b32_e32 v232, 15, v1
@@ -15318,7 +15185,7 @@ body_0:
     v_lshlrev_b32_e32 v223, 2, v234
     s_mov_b32 s8, exec_lo
     v_cmpx_gt_u32_e32 6, v233
-    s_cbranch_execz .L_18c30
+    s_cbranch_execz .L_18d00
     v_mad_u32 v2, s6, 6, v233
     v_lshl_or_b32 v205, s27, 3, v223
     v_lshlrev_b32_e32 v7, 4, v1
@@ -15548,17 +15415,17 @@ body_0:
     s_add_co_i32 s0, s4, s0
     s_cmp_gt_i32 s7, 7
     s_mov_b32 s2, -1
-    s_cbranch_scc0 .L_18194
+    s_cbranch_scc0 .L_18264
     v_lshlrev_b32_e32 v2, 2, v233
     s_mov_b32 s2, exec_lo
     v_add3_u32 v2, 0, v2, 0x329c0
     ds_load_b32 v3, v2
     s_wait_dscnt 0x0
     v_cmpx_ne_u32_e32 s31, v3
-    s_cbranch_execz .L_18184
+    s_cbranch_execz .L_18254
     s_mov_b32 s4, 0
     s_mov_b32 s3, 0
-.L_18148:
+.L_18218:
     s_sleep 1
     ds_load_b32 v3, v2
     s_add_co_i32 s5, s4, 1
@@ -15571,21 +15438,21 @@ body_0:
     s_or_b32 s3, s4, s3
     s_mov_b32 s4, s5
     s_and_not1_b32 exec_lo, exec_lo, s3
-    s_cbranch_execnz .L_18148
-.L_18184:
+    s_cbranch_execnz .L_18218
+.L_18254:
     s_or_b32 exec_lo, exec_lo, s2
     s_mov_b32 s2, 0
     s_wait_loadcnt 0x0
     s_wait_storecnt 0x0
-.L_18194:
+.L_18264:
     s_mov_b32 s3, 0x31a00
     v_mul_u32_u24_e32 v24, 0x2a0, v233
     v_mad_u32_u24 v25, 0x2a0, v233, s3
     s_and_b32 vcc_lo, exec_lo, s2
-    s_cbranch_vccz .L_184f0
+    s_cbranch_vccz .L_185c0
     s_mov_b32 s2, exec_lo
     v_cmpx_gt_u32_e32 18, v222
-    s_cbranch_execz .L_18464
+    s_cbranch_execz .L_18534
     s_mul_i32 s4, s1, 6
     s_ashr_i32 s1, s0, 31
     s_ashr_i32 s5, s4, 31
@@ -15601,10 +15468,10 @@ body_0:
     s_wait_loadcnt 0x0
     v_bitop3_b32 v4, s31, 0xffffff, v15 bitop3:0x48
     v_cmpx_ne_u32_e32 0, v4
-    s_cbranch_execz .L_1826c
+    s_cbranch_execz .L_1833c
     s_mov_b64 s[0:1], 0
     s_mov_b32 s4, 0
-.L_18220:
+.L_182f0:
     s_sleep 1
     global_load_b64 v[14:15], v[2:3], off scope:SCOPE_SYS
     v_cmp_lt_u64_e64 s5, 0x8f0d17e, s[0:1]
@@ -15616,9 +15483,9 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s4, s5, s4
     s_and_not1_b32 exec_lo, exec_lo, s4
-    s_cbranch_execnz .L_18220
+    s_cbranch_execnz .L_182f0
     s_or_b32 exec_lo, exec_lo, s4
-.L_1826c:
+.L_1833c:
     s_or_b32 exec_lo, exec_lo, s3
     s_clause 0x6
     global_load_b64 v[16:17], v[2:3], off offset:8 scope:SCOPE_SYS
@@ -15645,10 +15512,10 @@ body_0:
     v_or3_b32 v5, v5, v19, v9
     v_bitop3_b32 v5, v5, 0xffffff, v7 bitop3:0xc8
     v_cmpx_ne_u32_e32 0, v5
-    s_cbranch_execz .L_18408
+    s_cbranch_execz .L_184d8
     s_mov_b64 s[0:1], 0
     s_mov_b32 s4, 0
-.L_1832c:
+.L_183fc:
     s_sleep 1
     s_clause 0x6
     global_load_b64 v[16:17], v[2:3], off offset:8 scope:SCOPE_SYS
@@ -15680,15 +15547,15 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s4, s5, s4
     s_and_not1_b32 exec_lo, exec_lo, s4
-    s_cbranch_execnz .L_1832c
+    s_cbranch_execnz .L_183fc
     s_or_b32 exec_lo, exec_lo, s4
     v_or_b32_e32 v26, v5, v26
-.L_18408:
+.L_184d8:
     s_or_b32 exec_lo, exec_lo, s3
     s_mov_b32 s0, exec_lo
     v_cmpx_ne_u32_e32 0, v26
-    s_cbranch_execnz .L_2aea8
-.L_18418:
+    s_cbranch_execnz .L_2af64
+.L_184e8:
     s_or_b32 exec_lo, exec_lo, s0
     v_mov_b32_e32 v2, v14
     v_add3_u32 v14, 0x31c80, 0, v24
@@ -15702,12 +15569,12 @@ body_0:
     ds_store_b128 v17, v[2:5]
     ds_store_b128 v17, v[6:9] offset:16
     ds_store_b8 v14, v15
-.L_18464:
+.L_18534:
     s_or_b32 exec_lo, exec_lo, s2
     v_and_b32_e32 v2, 30, v1
     s_mov_b32 s0, exec_lo
     v_cmpx_eq_u32_e32 18, v2
-    s_cbranch_execz .L_184c0
+    s_cbranch_execz .L_18590
     v_add3_u32 v6, 0x31c80, 0, v24
     s_mov_b32 s52, s53
     s_mov_b32 s54, s53
@@ -15720,7 +15587,7 @@ body_0:
     ds_store_b128 v7, v[2:5]
     ds_store_b128 v7, v[2:5] offset:16
     ds_store_b8 v8, v6
-.L_184c0:
+.L_18590:
     s_or_b32 exec_lo, exec_lo, s0
     s_mov_b32 s0, exec_lo
     s_wait_storecnt 0x0
@@ -15732,7 +15599,7 @@ body_0:
     v_mov_b32_e32 v3, s31
     ds_store_b32 v2, v3
     s_or_b32 exec_lo, exec_lo, s0
-.L_184f0:
+.L_185c0:
     s_clause 0x3
     global_load_b128 v[182:185], v[10:11], off offset:2048 th:TH_LOAD_NT
     global_load_b128 v[186:189], v[10:11], off offset:2560 th:TH_LOAD_NT
@@ -15841,7 +15708,7 @@ body_0:
     v_lshlrev_b32_e32 v224, 9, v233
     v_lshlrev_b32_e32 v225, 5, v231
     s_and_saveexec_b32 s0, vcc_lo
-    s_cbranch_execz .L_188e0
+    s_cbranch_execz .L_189b0
     v_fma_mixlo_bf16 v194, v235, v196, neg(0)
     v_fma_mixlo_bf16 v196, v235, v197, neg(0)
     v_fma_mixlo_bf16 v197, v235, v198, neg(0)
@@ -15867,7 +15734,7 @@ body_0:
     v_lshlrev_b32_e32 v203, 16, v205
     ds_store_b128 v226, v[200:203] offset:16
     ds_store_b128 v226, v[196:199]
-.L_188e0:
+.L_189b0:
     s_or_b32 exec_lo, exec_lo, s0
     s_wait_loadcnt 0x27
     v_wmma_scale_f32_16x16x128_f8f6f4 v[198:205], v[90:97], v[66:81], 0, v212, v217 matrix_a_fmt:MATRIX_FMT_FP4
@@ -15880,7 +15747,7 @@ body_0:
     v_wmma_scale_f32_16x16x128_f8f6f4 v[198:205], v[114:121], v[18:33], v[198:205], v209, v214 matrix_a_fmt:MATRIX_FMT_FP4
     v_wmma_scale_f32_16x16x128_f8f6f4 v[198:205], v[190:197], v[2:17], v[198:205], v208, v213 matrix_a_fmt:MATRIX_FMT_FP4
     s_and_saveexec_b32 s0, vcc_lo
-    s_cbranch_execz .L_189f0
+    s_cbranch_execz .L_18ac0
     v_nop
     v_add3_u32 v85, 0x3f070, v225, v224
     v_nop
@@ -15908,7 +15775,7 @@ body_0:
     v_lshlrev_b32_e32 v85, 16, v94
     ds_store_b128 v90, v[86:89] offset:16
     ds_store_b128 v90, v[82:85]
-.L_189f0:
+.L_18ac0:
     s_or_b32 exec_lo, exec_lo, s0
     v_wmma_scale_f32_16x16x128_f8f6f4 v[82:89], v[98:105], v[66:81], 0, v207, v217 matrix_a_fmt:MATRIX_FMT_FP4
     v_wmma_scale_f32_16x16x128_f8f6f4 v[82:89], v[106:113], v[50:65], v[82:89], v206, v216 matrix_a_fmt:MATRIX_FMT_FP4
@@ -15927,7 +15794,7 @@ body_0:
     s_wait_loadcnt 0xe
     v_wmma_scale_f32_16x16x128_f8f6f4 v[82:89], v[170:177], v[2:17], v[82:89], v218, v213 matrix_a_fmt:MATRIX_FMT_FP4
     s_and_saveexec_b32 s0, vcc_lo
-    s_cbranch_execz .L_18b08
+    s_cbranch_execz .L_18bd8
     v_add3_u32 v90, 0x3f0b0, v225, v224
     v_nop
     v_nop
@@ -15951,7 +15818,7 @@ body_0:
     v_lshlrev_b32_e32 v85, 16, v85
     ds_store_b128 v90, v[86:89] offset:16
     ds_store_b128 v90, v[82:85]
-.L_18b08:
+.L_18bd8:
     s_or_b32 exec_lo, exec_lo, s0
     s_wait_loadcnt 0xb
     v_wmma_scale_f32_16x16x128_f8f6f4 v[82:89], v[154:161], v[66:81], 0, v168, v217 matrix_a_fmt:MATRIX_FMT_FP4
@@ -15968,7 +15835,7 @@ body_0:
     s_wait_loadcnt 0x0
     v_wmma_scale_f32_16x16x128_f8f6f4 v[82:89], v[162:169], v[2:17], v[82:89], v221, v213 matrix_a_fmt:MATRIX_FMT_FP4
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_18c30
+    s_cbranch_execz .L_18d00
     v_nop
     v_nop
     v_nop
@@ -15998,20 +15865,20 @@ body_0:
     v_lshlrev_b32_e32 v5, 16, v14
     ds_store_b128 v10, v[6:9] offset:16
     ds_store_b128 v10, v[2:5]
-.L_18c30:
+.L_18d00:
     s_or_b32 exec_lo, exec_lo, s8
     s_mov_b32 s3, exec_lo
     v_cmpx_eq_u32_e32 6, v233
-    s_cbranch_execz .L_19b6c
+    s_cbranch_execz .L_19c3c
     s_cmp_lt_i32 s7, 8
     s_mov_b32 s0, -1
-    s_cbranch_scc1 .L_18ca4
+    s_cbranch_scc1 .L_18d74
     ds_load_b32 v2, v243
     s_wait_dscnt 0x0
     v_cmp_eq_u32_e32 vcc_lo, s31, v2
-    s_cbranch_vccnz .L_18c98
+    s_cbranch_vccnz .L_18d68
     s_mov_b32 s0, 0
-.L_18c64:
+.L_18d34:
     s_sleep 1
     ds_load_b32 v2, v243
     s_add_co_i32 s1, s0, 1
@@ -16022,17 +15889,17 @@ body_0:
     s_and_b32 s0, s0, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s0
     s_mov_b32 s0, s1
-    s_cbranch_vccnz .L_18c64
-.L_18c98:
+    s_cbranch_vccnz .L_18d34
+.L_18d68:
     s_mov_b32 s0, 0
     s_wait_loadcnt 0x0
     s_wait_storecnt 0x0
-.L_18ca4:
+.L_18d74:
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccz .L_1963c
+    s_cbranch_vccz .L_1970c
     s_mov_b32 s7, exec_lo
     v_cmpx_gt_u32_e32 18, v222
-    s_cbranch_execz .L_195a8
+    s_cbranch_execz .L_19678
     v_nop
     v_nop
     v_lshlrev_b32_e32 v2, 4, v222
@@ -16108,13 +15975,13 @@ body_0:
 // ==== experts: gate/up (3/4) ====
     s_or_b32 s0, s0, s1
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_19088
+    s_cbranch_execz .L_19158
     v_ashrrev_i32_e32 v35, 31, v34
     s_mov_b32 s8, 0
     v_lshl_add_u64 v[2:3], v[34:35], 3, s[4:5]
     s_mov_b64 s[4:5], 0
     v_add_nc_u64_e32 v[34:35], 0xf8000, v[2:3]
-.L_18eb0:
+.L_18f80:
     s_sleep 1
     s_clause 0xf
     global_load_b64 v[32:33], v[34:35], off scope:SCOPE_SYS
@@ -16186,9 +16053,9 @@ body_0:
     s_and_b32 s0, exec_lo, s0
     s_or_b32 s8, s0, s8
     s_and_not1_b32 exec_lo, exec_lo, s8
-    s_cbranch_execnz .L_18eb0
+    s_cbranch_execnz .L_18f80
     s_or_b32 exec_lo, exec_lo, s8
-.L_19088:
+.L_19158:
     s_or_b32 exec_lo, exec_lo, s6
     v_and_b32_e32 v3, 0xffff0000, v26
     v_lshlrev_b32_e32 v5, 16, v24
@@ -16363,14 +16230,14 @@ body_0:
     ds_store_b128 v11, v[6:9]
     ds_store_b128 v10, v[2:5]
     ds_store_b8 v12, v13
-.L_195a8:
+.L_19678:
     s_or_b32 exec_lo, exec_lo, s7
     v_nop
     v_nop
     v_and_b32_e32 v2, 30, v1
     s_mov_b32 s0, exec_lo
     v_cmpx_eq_u32_e32 18, v2
-    s_cbranch_execz .L_19618
+    s_cbranch_execz .L_196e8
     v_lshl_add_u32 v6, v222, 5, 0
     s_mov_b32 s52, s53
     s_mov_b32 s54, s53
@@ -16384,7 +16251,7 @@ body_0:
     ds_store_b128 v8, v[2:5]
     ds_store_b128 v9, v[2:5]
     ds_store_b8 v7, v6
-.L_19618:
+.L_196e8:
     s_or_b32 exec_lo, exec_lo, s0
     s_mov_b32 s0, exec_lo
     s_wait_storecnt 0x0
@@ -16393,7 +16260,7 @@ body_0:
     v_mov_b32_e32 v2, s31
     ds_store_b32 v243, v2
     s_or_b32 exec_lo, exec_lo, s0
-.L_1963c:
+.L_1970c:
     v_and_b32_e32 v1, 16, v1
     v_nop
     v_nop
@@ -16459,13 +16326,13 @@ body_0:
     v_or_b32_e32 v153, 1, v223
     s_mov_b32 s0, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v232
-    s_branch .L_1985c
-.L_1984c:
+    s_branch .L_1992c
+.L_1991c:
     s_or_b32 exec_lo, exec_lo, s1
     s_add_co_i32 s0, s0, 2
     s_cmp_lg_u32 s0, 4
-    s_cbranch_scc0 .L_19b6c
-.L_1985c:
+    s_cbranch_scc0 .L_19c3c
+.L_1992c:
     v_or_b32_e32 v163, s0, v223
     v_mul_lo_u32 v165, 0x2a80, v163
     v_add_nc_u32_e32 v159, v165, v142
@@ -16514,7 +16381,7 @@ body_0:
     s_wait_dscnt 0x0
     v_wmma_scale_f32_16x16x128_f8f6f4 v[130:137], v[82:97], v[66:81], v[130:137], v98, v141
     s_and_saveexec_b32 s1, vcc_lo
-    s_cbranch_execz .L_199fc
+    s_cbranch_execz .L_19acc
     v_nop
     v_nop
     v_nop
@@ -16523,7 +16390,7 @@ body_0:
     v_add3_u32 v82, 0, v82, 0x3f030
     ds_store_b128 v82, v[134:137] offset:16
     ds_store_b128 v82, v[130:133]
-.L_199fc:
+.L_19acc:
     s_or_b32 exec_lo, exec_lo, s1
     ds_load_b128 v[98:101], v159 offset:10880
     ds_load_b128 v[102:105], v159 offset:10896
@@ -16561,7 +16428,7 @@ body_0:
     s_wait_dscnt 0x0
     v_wmma_scale_f32_16x16x128_f8f6f4 v[114:121], v[98:113], v[66:81], v[114:121], v82, v141
     s_and_saveexec_b32 s1, vcc_lo
-    s_cbranch_execz .L_1984c
+    s_cbranch_execz .L_1991c
     v_nop
     v_nop
     v_nop
@@ -16570,25 +16437,25 @@ body_0:
     v_add3_u32 v82, 0, v82, 0x3f030
     ds_store_b128 v82, v[118:121] offset:16
     ds_store_b128 v82, v[114:117]
-    s_branch .L_1984c
-.L_19b6c:
+    s_branch .L_1991c
+.L_19c3c:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_dscnt 0x0
     s_barrier_signal -1
     s_barrier_wait 0xffff
-.L_19b7c:
+.L_19c4c:
     s_and_b32 s0, exec_lo, s29
     s_cselect_b32 s0, 1, 0
     s_cmp_lg_u32 s0, 1
     s_mov_b32 s0, -1
-    s_cbranch_scc1 .L_19b98
+    s_cbranch_scc1 .L_19c68
     s_add_co_i32 s50, s100, 1
     s_mov_b32 s0, 0
-.L_19b98:
+.L_19c68:
     s_and_b32 s0, s0, exec_lo
     s_cselect_b32 s0, 1, 0
     s_cmp_lg_u32 s0, 1
-    s_cbranch_scc1 .L_04028
+    s_cbranch_scc1 .L_04020
     v_mov_b32_e32 v1, v0
     s_mov_b32 s20, s99
     s_add_co_i32 s0, s20, -16
@@ -16629,7 +16496,7 @@ body_0:
     s_and_b32 s0, s0, s4
     s_and_b32 s4, s0, vcc_lo
     s_and_saveexec_b32 s0, s4
-    s_cbranch_execz .L_19dd4
+    s_cbranch_execz .L_19ea4
     v_lshl_add_u32 v22, v1, 4, 0
     s_sub_co_i32 s2, s2, s3
     s_mul_i32 s1, s1, 40
@@ -16748,7 +16615,7 @@ body_0:
     global_store_b128 v[12:13], v[2:5], off scope:SCOPE_SYS
     v_add_nc_u64_e32 v[6:7], s[6:7], v[6:7]
     global_store_b128 v[6:7], v[2:5], off scope:SCOPE_SYS
-.L_19dd4:
+.L_19ea4:
     s_or_b32 exec_lo, exec_lo, s0
     s_lshl_b64 s[0:1], s[100:101], 9
     s_cmp_lt_i32 s20, 0xa0
@@ -16758,17 +16625,17 @@ body_0:
     v_nop
     v_mov_b32_e32 v2, v0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
-    s_cbranch_scc1 .L_19e8c
+    s_cbranch_scc1 .L_19f5c
     s_and_saveexec_b32 s2, vcc_lo
-    s_cbranch_execz .L_19e7c
+    s_cbranch_execz .L_19f4c
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v3, v195, s[22:23] offset:428 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0, v3
-    s_cbranch_vccnz .L_19e6c
+    s_cbranch_vccnz .L_19f3c
     s_mov_b64 s[0:1], 0
-.L_19e38:
+.L_19f08:
     s_sleep 1
     global_load_b32 v3, v195, s[22:23] offset:428 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s3, 0x8f0d17f, s[0:1]
@@ -16777,16 +16644,16 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 1, v3
     s_and_b32 s3, s3, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s3
-    s_cbranch_vccnz .L_19e38
-.L_19e6c:
+    s_cbranch_vccnz .L_19f08
+.L_19f3c:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_19e7c:
+.L_19f4c:
     s_or_b32 exec_lo, exec_lo, s2
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_19e8c:
+.L_19f5c:
     v_ashrrev_i32_e32 v3, 31, v2
     v_cmp_gt_i32_e64 s0, 0, v2
     s_cmp_eq_u32 s100, 39
@@ -16856,11 +16723,11 @@ body_0:
     global_load_b32 v34, v75, s[2:3] offset:52 scale_offset
     global_load_b32 v35, v75, s[2:3] offset:56 scale_offset
     global_load_b32 v30, v75, s[2:3] offset:60 scale_offset
-    s_cbranch_scc1 .L_1a704
+    s_cbranch_scc1 .L_1a7d4
     s_and_b32 s1, s16, exec_lo
     s_cselect_b32 s1, 1, 0
     s_cmp_lg_u32 s1, 1
-    s_cbranch_scc1 .L_1a140
+    s_cbranch_scc1 .L_1a210
     s_lshr_b32 s1, s20, 31
     s_mov_b32 s51, s53
     s_add_co_i32 s1, s20, s1
@@ -16884,12 +16751,12 @@ body_0:
     v_add_nc_u64_e32 v[4:5], s[58:59], v[4:5]
     global_prefetch_b8 v[6:7], off
     global_prefetch_b8 v[4:5], off
-.L_1a140:
+.L_1a210:
     v_mov_b32_e32 v3, 0
     s_mov_b32 s29, -1
     s_mov_b32 s30, exec_lo
     v_cmpx_gt_i32_e32 0xc0, v1
-    s_cbranch_execz .L_1a818
+    s_cbranch_execz .L_1a8e8
     v_ashrrev_i32_e32 v3, 31, v1
     v_cmp_gt_i32_e64 s2, 0, v1
     s_ashr_i32 s21, s20, 31
@@ -16951,7 +16818,7 @@ body_0:
     v_add_nc_u64_e32 v[24:25], 0x140000, v[20:21]
     v_add_nc_u64_e32 v[26:27], 0x1e0000, v[20:21]
     s_and_saveexec_b32 s17, s1
-    s_cbranch_execz .L_1a350
+    s_cbranch_execz .L_1a420
     global_load_b128 v[4:7], v[20:21], off scope:SCOPE_SYS
     global_load_b128 v[8:11], v[22:23], off scope:SCOPE_SYS
     global_load_b128 v[12:15], v[24:25], off scope:SCOPE_SYS
@@ -16973,7 +16840,7 @@ body_0:
     s_or_b32 s4, s4, s5
     s_or_b32 s3, s3, s4
     v_cndmask_b32_e64 v5, 0, 1, s3
-.L_1a350:
+.L_1a420:
     s_or_b32 exec_lo, exec_lo, s17
     v_lshlrev_b32_e32 v52, 4, v52
     ds_bpermute_b32 v5, v52, v5
@@ -16981,11 +16848,11 @@ body_0:
     v_cmp_ne_u32_e32 vcc_lo, 0, v5
     s_cmp_eq_u32 vcc_lo, 0
     s_cselect_b32 s5, -1, 0
-    s_cbranch_vccz .L_1a56c
+    s_cbranch_vccz .L_1a63c
     s_and_b32 s3, s16, exec_lo
     s_cselect_b32 s3, 1, 0
     s_cmp_lg_u32 s3, 1
-    s_cbranch_scc1 .L_1a52c
+    s_cbranch_scc1 .L_1a5fc
     v_min_i32_e32 v7, 0x9f, v1
     v_min_i32_e32 v9, 0x7f, v1
     v_mul_hi_i32 v13, 0x66666667, v1
@@ -17048,25 +16915,25 @@ body_0:
     global_prefetch_b8 v[58:59], off
     global_prefetch_b8 v[62:63], off
     global_prefetch_b8 v[54:55], off
-.L_1a52c:
+.L_1a5fc:
     v_cmp_eq_u32_e32 vcc_lo, 0, v1
     s_cmp_lt_i32 s20, 0x50
     s_cselect_b32 s2, -1, 0
     s_and_b32 s3, vcc_lo, s2
     s_and_saveexec_b32 s2, s3
-    s_cbranch_execz .L_1a568
+    s_cbranch_execz .L_1a638
     s_load_b64 s[16:17], s[36:37], 0x468 nv
     s_lshl_b64 s[18:19], s[20:21], 7
     s_wait_kmcnt 0x0
     s_add_nc_u64 s[16:17], s[16:17], s[18:19]
     global_prefetch_b8 v195, s[16:17]
-.L_1a568:
+.L_1a638:
     s_or_b32 exec_lo, exec_lo, s2
-.L_1a56c:
+.L_1a63c:
     s_mov_b32 s2, 0
     s_mov_b32 s21, exec_lo
     v_cmpx_ne_u32_e32 0, v5
-    s_cbranch_execz .L_1a71c
+    s_cbranch_execz .L_1a7ec
 .if RANK == 0
     s_add_nc_u64 s[16:17], s[8:9], 0x1800000
 .endif
@@ -17083,8 +16950,8 @@ body_0:
     s_mov_b64 s[18:19], 1
     s_mov_b32 s31, 0
     s_mov_b64 s[54:55], 0
-    s_branch .L_1a5f0
-.L_1a598:
+    s_branch .L_1a6c0
+.L_1a668:
     s_or_b32 exec_lo, exec_lo, s58
     ds_bpermute_b32 v5, v52, v5
     v_cmp_gt_i64_e64 s2, 0x77359400, s[34:35]
@@ -17103,24 +16970,24 @@ body_0:
     s_or_b32 s52, s2, s3
     s_or_b32 s51, s4, s51
     s_and_not1_b32 exec_lo, exec_lo, s31
-    s_cbranch_execz .L_1a710
-.L_1a5f0:
+    s_cbranch_execz .L_1a7e0
+.L_1a6c0:
     s_and_b64 s[2:3], s[18:19], 0xff
     s_sleep 0
     s_wait_kmcnt 0x0
     s_or_b64 s[56:57], s[2:3], s[54:55]
-    s_cbranch_scc0 .L_1a6c8
+    s_cbranch_scc0 .L_1a798
     s_cmp_lg_u64 s[2:3], 0
-    s_cbranch_scc0 .L_1a6d4
-.L_1a610:
+    s_cbranch_scc0 .L_1a7a4
+.L_1a6e0:
     v_cmp_gt_i64_e64 s2, 0x3e9, s[18:19]
     s_mov_b32 s56, -1
     s_and_b32 vcc_lo, exec_lo, s2
-    s_cbranch_vccz .L_1a6e4
-.L_1a628:
+    s_cbranch_vccz .L_1a7b4
+.L_1a6f8:
     v_mov_b32_e32 v5, 0
     s_and_saveexec_b32 s58, s1
-    s_cbranch_execz .L_1a598
+    s_cbranch_execz .L_1a668
     global_load_b128 v[4:7], v[20:21], off scope:SCOPE_SYS
     global_load_b128 v[8:11], v[22:23], off scope:SCOPE_SYS
     global_load_b128 v[12:15], v[24:25], off scope:SCOPE_SYS
@@ -17142,37 +17009,37 @@ body_0:
     s_or_b32 s3, s3, s4
     s_or_b32 s2, s2, s3
     v_cndmask_b32_e64 v5, 0, 1, s2
-    s_branch .L_1a598
-.L_1a6c8:
+    s_branch .L_1a668
+.L_1a798:
     s_sendmsg_rtn_b64 s[54:55], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[2:3], 0
-    s_cbranch_scc1 .L_1a610
-.L_1a6d4:
+    s_cbranch_scc1 .L_1a6e0
+.L_1a7a4:
     s_sendmsg_rtn_b64 s[2:3], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
     s_sub_nc_u64 s[34:35], s[2:3], s[54:55]
-    s_branch .L_1a610
-.L_1a6e4:
+    s_branch .L_1a6e0
+.L_1a7b4:
     global_load_b32 v5, v195, s[16:17] scope:SCOPE_SYS
     s_wait_loadcnt 0x0
     v_readfirstlane_b32 s2, v5
     s_cmp_eq_u32 s2, 0
     s_cselect_b32 s56, -1, 0
-    s_branch .L_1a628
-.L_1a704:
+    s_branch .L_1a6f8
+.L_1a7d4:
     v_mov_b32_e32 v3, 0
     s_mov_b32 s29, -1
-    s_branch .L_1a81c
-.L_1a710:
+    s_branch .L_1a8ec
+.L_1a7e0:
     s_or_b32 exec_lo, exec_lo, s31
     s_and_b32 s1, s51, s52
     s_and_b32 s2, s1, exec_lo
-.L_1a71c:
+.L_1a7ec:
     s_or_b32 exec_lo, exec_lo, s21
     v_bfe_i32 v3, v3, 0, 8
     s_and_saveexec_b32 s1, s2
-    s_cbranch_execnz .L_29bdc
-.L_1a730:
+    s_cbranch_execnz .L_29c98
+.L_1a800:
     s_or_b32 exec_lo, exec_lo, s1
     ds_bpermute_b32 v4, v52, v4
     ds_bpermute_b32 v6, v52, v6
@@ -17212,21 +17079,21 @@ body_0:
     v_add_f32_e32 v3, v3, v5
     v_cvt_pk_bf16_f32 v3, v3, s0
     v_lshlrev_b32_e32 v3, 16, v3
-.L_1a818:
+.L_1a8e8:
     s_or_b32 exec_lo, exec_lo, s30
-.L_1a81c:
+.L_1a8ec:
     s_cmp_gt_i32 s20, 0x9f
     s_cselect_b32 s21, -1, 0
     s_cmp_lt_i32 s20, 0xa0
-    s_cbranch_scc1 .L_1a840
+    s_cbranch_scc1 .L_1a910
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_1a840:
+.L_1a910:
     s_and_b32 s1, s25, exec_lo
     s_cselect_b32 s1, 1, 0
     s_cmp_lg_u32 s1, 1
-    s_cbranch_scc1 .L_1ae98
+    s_cbranch_scc1 .L_1af88
     s_load_b64 s[2:3], s[36:37], 0x4c0 nv
     s_wait_kmcnt 0x0
     s_load_b64 s[54:55], s[36:37], 0x468 nv
@@ -17278,11 +17145,11 @@ body_0:
     v_lshlrev_b32_e32 v78, 16, v6
     s_cmp_lg_u64 s[4:5], 0
     s_mov_b32 s3, -1
-    s_cbranch_scc1 .L_21a70
+    s_cbranch_scc1 .L_21b60
     s_and_b32 vcc_lo, exec_lo, s3
-    s_cbranch_vccz .L_1a998
+    s_cbranch_vccz .L_1aa68
     v_lshl_add_u32 v4, v2, 1, 0x2880
-.L_1a998:
+.L_1aa68:
     v_add_nc_u32_e32 v5, 0, v75
     s_add_nc_u64 s[6:7], s[38:39], 0xc0000
     s_mov_b32 s3, exec_lo
@@ -17332,7 +17199,7 @@ body_0:
     v_maximum_f32_e64_dpp v4, v4, v4 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v5, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cmpx_gt_i32_e32 0xc0, v2
-    s_cbranch_execz .L_1ad4c
+    s_cbranch_execz .L_1ae1c
     v_maximum3_f32 v18, v4, v5, 0x2edbe6ff
     v_ashrrev_i32_e32 v4, 31, v60
     v_lshl_add_u32 v5, v69, 7, v60
@@ -17398,7 +17265,7 @@ body_0:
     global_store_b16 v4, v10, s[6:7] scale_offset scope:SCOPE_DEV
     v_med3_u32 v3, v5, 1, 0xfe
     v_cmpx_eq_u32_e32 0, v15
-    s_cbranch_execz .L_1ad24
+    s_cbranch_execz .L_1adf4
     v_lshlrev_b32_e32 v5, 23, v3
     v_mov_b16_e32 v16.h, 0
     v_sub_nc_u32_e32 v15, 0x7f000000, v5
@@ -17416,20 +17283,20 @@ body_0:
     v_cvt_pk_fp8_f32 v16.l, v11, v12
     v_cvt_pk_fp8_f32 v16.h, v13, v14 op_sel:[0,0,1]
     global_store_b32 v[4:5], v16, off scope:SCOPE_DEV
-.L_1ad24:
+.L_1adf4:
     s_or_b32 exec_lo, exec_lo, s1
     v_cmp_eq_u32_e32 vcc_lo, 0, v60
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_1ad4c
+    s_cbranch_execz .L_1ae1c
     v_mad_u32 v4, 0xa0, v69, s20
     global_store_b32 v4, v3, s[18:19] scale_offset scope:SCOPE_DEV
-.L_1ad4c:
+.L_1ae1c:
     s_or_b32 exec_lo, exec_lo, s3
     v_fma_f32 v3, v6, v6, 0
     v_fma_mix_f32_bf16 v4, v10, v10, neg(0) op_sel_hi:[1,1,0]
     v_cmp_gt_i32_e64 s2, 6, v68
     v_cmp_eq_u32_e64 s1, 0, v60
-    s_add_nc_u64 s[8:9], s[38:39], 0x80000
+    s_add_nc_u64 s[8:9], s[38:39], 0xac000
     v_fmac_f32_e32 v3, v7, v7
     v_permlanex16_b32 v6, v4, s24, 0xfedcba98
     s_and_b32 s4, s1, s2
@@ -17440,23 +17307,26 @@ body_0:
     v_permlanex16_b32 v5, v3, s24, 0xfedcba98
     v_add_f32_dpp v4, v4, v4 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_add_f32_e32 v3, v3, v5
-    v_add_f32_dpp v4, v4, v4 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_add_f32_dpp v5, v4, v4 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_add_f32_dpp v3, v3, v3 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
-    v_mov_b32_dpp v6, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_mov_b32_dpp v6, v5 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_add_f32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_add_f32_dpp v3, v3, v3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
-    v_mov_b32_dpp v5, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+    v_mov_b32_dpp v4, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_saveexec_b32 s3, s4
-    s_cbranch_execz .L_1ae20
+    s_cbranch_execz .L_1af10
     s_lshl_b32 s4, s20, 8
+    v_mad_u32 v10, 0xa0, v68, s20
     v_lshl_add_u32 v7, v68, 5, s4
+    s_add_nc_u64 s[4:5], s[38:39], 0x80000
+    v_add_f32_e32 v5, v5, v6
+    v_add_f32_e32 v4, v3, v4
     v_or_b32_e32 v8, 24, v7
-    v_add_f32_e32 v7, v4, v6
-    v_add_f32_e32 v6, v3, v5
     v_ashrrev_i32_e32 v9, 31, v8
-    v_lshl_add_u64 v[4:5], v[8:9], 2, s[8:9]
-    global_store_b64 v[4:5], v[6:7], off scope:SCOPE_DEV
-.L_1ae20:
+    v_lshl_add_u64 v[6:7], v[8:9], 2, s[4:5]
+    global_store_b64 v[6:7], v[4:5], off scope:SCOPE_DEV
+    global_store_b32 v10, v5, s[8:9] scale_offset scope:SCOPE_DEV
+.L_1af10:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
@@ -17470,20 +17340,20 @@ body_0:
     s_add_nc_u64 s[10:11], s[38:39], s[52:53]
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_1ae7c
+    s_cbranch_execz .L_1af6c
     v_mov_b32_e32 v5, s12
     v_mov_b32_e32 v4, v195
     v_mov_b32_e32 v3, s20
     global_store_b64 v3, v[4:5], s[10:11] scale_offset scope:SCOPE_SYS
-.L_1ae7c:
+.L_1af6c:
     s_or_b32 exec_lo, exec_lo, s3
     s_cmp_gt_i32 s20, 15
     s_cselect_b32 s3, -1, 0
     s_xor_b32 s4, s27, -1
     s_or_b32 s3, s4, s3
     s_and_b32 vcc_lo, exec_lo, s3
-    s_cbranch_vccz .L_21e94
-.L_1ae98:
+    s_cbranch_vccz .L_21f84
+.L_1af88:
     s_or_b32 s0, s21, s29
     s_cmp_lt_i32 s20, 0xe0
     s_cselect_b32 s1, -1, 0
@@ -17492,7 +17362,7 @@ body_0:
     s_cselect_b32 s1, -1, 0
     s_and_b32 s0, s1, s0
     s_and_saveexec_b32 s3, s0
-    s_cbranch_execz .L_1afc8
+    s_cbranch_execz .L_1b0b8
     v_add_nc_u32_e32 v6, 0x100, v1
     v_min_i32_e32 v7, 0x13f, v1
     s_mov_b32 s51, s53
@@ -17534,13 +17404,13 @@ body_0:
     v_mad_nc_i64_i32 v[4:5], 0xa000, v7, v[4:5]
     global_prefetch_b8 v[2:3], off
     global_prefetch_b8 v[4:5], off
-.L_1afc8:
+.L_1b0b8:
     s_or_b32 exec_lo, exec_lo, s3
     s_cmp_lt_i32 s20, 0x50
     s_cselect_b32 s0, -1, 0
     s_and_b32 s1, s0, s29
     s_and_saveexec_b32 s0, s1
-    s_cbranch_execz .L_1b014
+    s_cbranch_execz .L_1b104
     v_min_i32_e32 v2, 0, v1
     s_load_b64 s[2:3], s[36:37], 0x468 nv
     s_ashr_i32 s21, s20, 31
@@ -17550,12 +17420,12 @@ body_0:
     s_wait_kmcnt 0x0
     v_add_nc_u64_e32 v[2:3], s[2:3], v[2:3]
     global_prefetch_b8 v[2:3], off
-.L_1b014:
+.L_1b104:
     s_or_b32 exec_lo, exec_lo, s0
     s_and_b32 s0, s27, exec_lo
     s_cselect_b32 s0, 1, 0
     s_cmp_lg_u32 s0, 1
-    s_cbranch_scc1 .L_04028
+    s_cbranch_scc1 .L_04020
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
@@ -17563,25 +17433,25 @@ body_0:
     s_mov_b32 s2, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_04014
+    s_cbranch_execz .L_0400c
     s_mov_b32 s1, exec_lo
     s_mov_b32 s0, exec_lo
     v_mbcnt_lo_u32_b32 v1, s1, 0
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_1b074
+    s_cbranch_execz .L_1b164
     s_bcnt1_i32_b32 s1, s1
     v_mov_b32_e32 v1, s1
     global_atomic_add_u32 v195, v1, s[22:23] offset:28 scope:SCOPE_DEV
-.L_1b074:
+.L_1b164:
     s_or_b32 exec_lo, exec_lo, s0
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v1, v195, s[22:23] offset:28 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v1
-    s_cbranch_vccnz .L_04004
+    s_cbranch_vccnz .L_03ffc
     s_mov_b64 s[0:1], 0
-.L_1b0a8:
+.L_1b198:
     s_sleep 1
     global_load_b32 v1, v195, s[22:23] offset:28 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s3, 0x8f0d17f, s[0:1]
@@ -17590,9 +17460,9 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v1
     s_and_b32 s3, s3, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s3
-    s_cbranch_vccnz .L_1b0a8
-    s_branch .L_04004
-.L_1b0e4:
+    s_cbranch_vccnz .L_1b198
+    s_branch .L_03ffc
+.L_1b1d4:
     s_mul_i32 s0, s100, 0x268
     s_addk_co_i32 s0, 0x4c0
     v_mov_b32_e32 v1, s0
@@ -17600,7 +17470,7 @@ body_0:
     s_wait_loadcnt 0x0
     v_and_b32_e32 v1, 8, v1
     v_cmp_ne_u32_e32 vcc_lo, 0, v1
-    s_cbranch_vccnz .L_04088
+    s_cbranch_vccnz .L_04080
     v_mov_b32_e32 v1, v0
     v_ashrrev_i32_e32 v2, 31, v1
     s_load_b64 s[0:1], s[44:45], 0x88 nv
@@ -17653,7 +17523,7 @@ body_0:
     s_or_b32 s0, s0, s1
     s_or_b32 s0, s0, vcc_lo
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_1b3c0
+    s_cbranch_execz .L_1b4b0
     v_ashrrev_i32_e32 v3, 31, v2
     v_mov_b32_e32 v7, v195
     v_mov_b32_e32 v5, v195
@@ -17671,7 +17541,7 @@ body_0:
     v_lshl_add_u64 v[18:19], v[18:19], 3, s[4:5]
     s_mov_b32 s5, 0
     s_mov_b32 s4, 0
-.L_1b2c4:
+.L_1b3b4:
     s_sleep 1
     global_load_b64 v[20:21], v[16:17], off scope:SCOPE_SYS
     global_load_b64 v[22:23], v[12:13], off scope:SCOPE_SYS
@@ -17712,8 +17582,8 @@ body_0:
     s_and_b32 s0, exec_lo, s0
     s_or_b32 s4, s0, s4
     s_and_not1_b32 exec_lo, exec_lo, s4
-    s_cbranch_execnz .L_1b2c4
-.L_1b3c0:
+    s_cbranch_execnz .L_1b3b4
+.L_1b4b0:
     s_or_b32 exec_lo, exec_lo, s6
     s_mov_b32 s0, exec_lo
     s_wait_storecnt 0x0
@@ -17721,10 +17591,10 @@ body_0:
     v_mov_b32_e32 v1, s3
     ds_store_b32 v240, v1
     s_or_b32 exec_lo, exec_lo, s0
-    s_branch .L_04088
-.L_1b3e4:
+    s_branch .L_04080
+.L_1b4d4:
     s_cmp_lt_i32 s78, 0xe0
-    s_cbranch_scc1 .L_04a64
+    s_cbranch_scc1 .L_04a5c
     v_mul_hi_i32 v2, 0x66666667, v204
     s_mov_b32 s71, s53
     s_add_co_i32 s3, s78, 0xffffff20
@@ -17759,7 +17629,7 @@ body_0:
     v_cmpx_eq_u32_e32 0, v1
 
 // ==== sum over the ranks behind the experts ====
-    s_cbranch_execz .L_2207c
+    s_cbranch_execz .L_2216c
     s_clause 0x2
     global_load_b64 v[12:13], v239, s[68:69] scale_offset scope:SCOPE_SYS
     global_load_b64 v[20:21], v239, s[68:69] offset:256 scale_offset scope:SCOPE_SYS
@@ -17783,17 +17653,17 @@ body_0:
     s_or_b32 s0, s0, s2
     s_or_b32 s0, s0, vcc_lo
     s_and_b32 exec_lo, exec_lo, s0
-    s_cbranch_execz .L_2207c
+    s_cbranch_execz .L_2216c
     v_lshlrev_b32_e32 v194, 3, v239
     s_mov_b64 s[6:7], 0
     s_mov_b32 s9, 0
     v_add_nc_u64_e32 v[12:13], s[68:69], v[194:195]
-.L_1b574:
+.L_1b664:
     v_cmp_gt_u64_e64 s0, 0x1388, s[6:7]
     s_sleep 1
     s_and_b32 vcc_lo, exec_lo, s0
-    s_cbranch_vccz .L_1b638
-.L_1b58c:
+    s_cbranch_vccz .L_1b728
+.L_1b67c:
     s_clause 0x4
     global_load_b64 v[20:21], v[12:13], off scope:SCOPE_SYS
     global_load_b64 v[26:27], v[12:13], off offset:256 scope:SCOPE_SYS
@@ -17820,15 +17690,15 @@ body_0:
     s_and_b32 s0, exec_lo, s0
     s_or_b32 s9, s0, s9
     s_and_not1_b32 exec_lo, exec_lo, s9
-    s_cbranch_execnz .L_1b574
-    s_branch .L_2207c
-.L_1b638:
+    s_cbranch_execnz .L_1b664
+    s_branch .L_2216c
+.L_1b728:
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
-    s_branch .L_1b58c
-.L_1b64c:
+    s_branch .L_1b67c
+.L_1b73c:
     s_load_b128 s[4:7], s[74:75], 0x10 nv
     s_lshr_b32 s2, s78, 31
     v_min_i32_e32 v4, 1, v204
@@ -17850,7 +17720,7 @@ body_0:
     v_mad_nc_i64_i32 v[4:5], v4, 39, s[2:3]
     global_prefetch_b8 v[2:3], off
     global_prefetch_b8 v[4:5], off
-    s_cbranch_scc1 .L_059c4
+    s_cbranch_scc1 .L_059bc
     v_min_i32_e32 v4, 0x5f, v204
     s_load_b64 s[2:3], s[74:75], 0x20 nv
     s_mul_u64 s[4:5], s[78:79], 0x140
@@ -17870,13 +17740,13 @@ body_0:
     v_add_nc_u64_e32 v[2:3], s[2:3], v[2:3]
     v_mad_nc_i64_i32 v[2:3], 0x2800, v4, v[2:3]
     global_prefetch_b8 v[2:3], off
-    s_branch .L_059c4
-.L_1b738:
+    s_branch .L_059bc
+.L_1b828:
     s_bitcmp1_b64 s[62:63], 9
-    s_cbranch_scc1 .L_059cc
+    s_cbranch_scc1 .L_059c4
     s_lshl_b32 s2, s78, 3
     s_cmp_gt_i32 s2, 0x18f
-    s_cbranch_scc1 .L_059cc
+    s_cbranch_scc1 .L_059c4
     v_add_nc_u32_e32 v106, s2, v1
     v_and_b32_e32 v107, 15, v204
     s_clause 0x1
@@ -17955,7 +17825,7 @@ body_0:
     s_mov_b32 s2, -1
     v_ashrrev_i32_e32 v3, 31, v2
     v_add_nc_u64_e32 v[96:97], s[18:19], v[2:3]
-.L_1b898:
+.L_1b988:
     s_mul_i32 s52, s16, 0xc00
     s_mul_i32 s18, s16, 0x60
     v_nop
@@ -17987,17 +17857,17 @@ body_0:
     global_load_b128 v[54:57], v[62:63], off offset:416
     global_load_b128 v[58:61], v[62:63], off offset:448
     global_load_b128 v[62:65], v[62:63], off offset:480
-    s_branch .L_1b9c0
-.L_1b9a8:
+    s_branch .L_1bab0
+.L_1ba98:
     s_or_b32 exec_lo, exec_lo, s18
     v_add_nc_u32_e32 v111, 0x100, v111
     s_add_co_i32 s17, s17, -1
     s_cmp_lg_u32 s17, 0
-    s_cbranch_scc0 .L_1bfd8
-.L_1b9c0:
+    s_cbranch_scc0 .L_1c0c8
+.L_1bab0:
     s_mov_b32 s18, exec_lo
     v_cmpx_gt_i32_e32 0x600, v111
-    s_cbranch_execz .L_1b9a8
+    s_cbranch_execz .L_1ba98
     v_mul_hi_i32 v66, 0x2aaaaaab, v111
     v_cmp_gt_i32_e64 s2, 0, v111
     v_lshrrev_b32_e32 v67, 31, v66
@@ -18217,8 +18087,8 @@ body_0:
     v_add3_u32 v66, 0xc100, 0, v113
     v_mad_u32 v66, 0x60, v112, v66
     ds_store_b8 v66, v115
-    s_branch .L_1b9a8
-.L_1bfd8:
+    s_branch .L_1ba98
+.L_1c0c8:
     s_wait_asynccnt 0x0
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
@@ -18229,7 +18099,7 @@ body_0:
     s_or_b32 s17, s2, 6
     s_or_b32 s18, s2, 7
     s_barrier_wait 1
-.L_1c000:
+.L_1c0f0:
     v_lshl_add_u32 v102, s19, 7, v109
     v_lshl_add_u32 v100, s19, 2, v110
     s_add_co_i32 s20, s19, 4
@@ -18325,7 +18195,7 @@ body_0:
     s_cmp_lt_u32 s19, 20
     s_mov_b32 s19, s20
     global_load_b32 v93, v[66:67], off
-    s_cbranch_scc1 .L_1c000
+    s_cbranch_scc1 .L_1c0f0
     s_wait_loadcnt 0x0
     s_barrier_signal 2
     s_and_b32 s2, s15, exec_lo
@@ -18334,7 +18204,7 @@ body_0:
     s_mov_b32 s2, 0
     s_cmp_lg_u32 s15, 1
     s_barrier_wait 1
-    s_cbranch_scc1 .L_1b898
+    s_cbranch_scc1 .L_1b988
     v_lshrrev_b32_e32 v12, 4, v239
     v_cvt_pk_bf16_f32 v2, v82, s0
     v_cvt_pk_bf16_f32 v3, v83, s0
@@ -18392,7 +18262,7 @@ body_0:
     global_store_b16 v16, v11, s[4:5] scale_offset scope:SCOPE_DEV
     global_store_d16_hi_b16 v13, v11, s[4:5] scale_offset scope:SCOPE_DEV
     v_cmpx_eq_u32_e32 0, v12
-    s_cbranch_execz .L_1c4a8
+    s_cbranch_execz .L_1c598
     v_lshlrev_b32_e32 v10, 1, v107
 .if RANK == 0
     s_load_b128 s[4:7], s[44:45], 0x3a0 nv
@@ -18503,35 +18373,29 @@ body_0:
     v_add_nc_u64_e32 v[12:13], s[6:7], v[12:13]
 .endif
     global_store_b128 v[12:13], v[6:9], off scope:SCOPE_SYS
-.L_1c4a8:
+.L_1c598:
     s_or_b32 exec_lo, exec_lo, s2
-    s_branch .L_059cc
-.L_1c4b0:
+    s_branch .L_059c4
+.L_1c5a0:
     v_or_b32_e32 v2, s78, v204
     s_mov_b32 s8, exec_lo
     s_get_pc_i64 s[6:7]
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_1c4f4
-.if RANK == 0
-    v_readlane_b32 s12, v254, 3
-    v_readlane_b32 s13, v254, 4
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s12, v254, 4
-    v_readlane_b32 s13, v254, 5
-.endif
+    s_cbranch_execz .L_1c5e4
+    v_readlane_b32 s12, v254, 2
+    v_readlane_b32 s13, v254, 3
     s_wait_dscnt 0x0
     v_mov_b64_e32 v[2:3], s[6:7]
     s_load_b64 s[12:13], s[12:13], 0x0 nv
     s_wait_kmcnt 0x0
     global_store_b64 v195, v[2:3], s[12:13] offset:131048
-.L_1c4f4:
+.L_1c5e4:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_b64 s[6:7], s[62:63], 2
     s_bitcmp1_b32 s62, 1
     s_cselect_b32 s40, -1, 0
     s_cmp_eq_u64 s[6:7], 0
-    s_cbranch_scc1 .L_1c7a8
+    s_cbranch_scc1 .L_1c898
     s_and_b64 s[6:7], s[62:63], 4
     s_abs_i32 s8, s78
     s_cmp_eq_u64 s[6:7], 0
@@ -18579,7 +18443,7 @@ body_0:
     v_subrev_co_ci_u32_e64 v4, null, s79, v4, vcc_lo
     s_mov_b32 s13, exec_lo
     v_cmpx_gt_i32_e32 s12, v2
-    s_cbranch_execz .L_1c6c8
+    s_cbranch_execz .L_1c7b8
     s_abs_i32 s6, s7
     v_sub_nc_u32_e32 v5, 0, v2
     s_cvt_f32_u32 s15, s6
@@ -18622,12 +18486,12 @@ body_0:
     v_ashrrev_i32_e32 v9, 31, v8
     v_lshl_add_u64 v[6:7], v[8:9], 1, v[6:7]
     global_prefetch_b8 v[6:7], off
-.L_1c6c8:
+.L_1c7b8:
     s_or_b32 exec_lo, exec_lo, s13
     v_or_b32_e32 v5, 1, v2
     s_mov_b32 s6, exec_lo
     v_cmpx_gt_i32_e32 s12, v5
-    s_cbranch_execz .L_1c7a4
+    s_cbranch_execz .L_1c894
     s_abs_i32 s12, s7
     v_sub_nc_u32_e32 v6, 0, v5
     s_cvt_f32_u32 s13, s12
@@ -18667,23 +18531,23 @@ body_0:
     v_add_nc_u64_e32 v[2:3], s[8:9], v[2:3]
     v_lshl_add_u64 v[2:3], v[4:5], 1, v[2:3]
     global_prefetch_b8 v[2:3], off
-.L_1c7a4:
+.L_1c894:
     s_or_b32 exec_lo, exec_lo, s6
-.L_1c7a8:
+.L_1c898:
     s_wait_dscnt 0x0
     v_mov_b32_e32 v3, v0
     v_mov_b32_e32 v2, v0
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_1c7d0
+    s_cbranch_execz .L_1c8c0
     v_mov_b64_e32 v[4:5], 0
     ds_store_2addr_b64 v195, v[4:5], v[4:5] offset0:61 offset1:62
     ds_store_b64 v195, v[4:5] offset:504
-.L_1c7d0:
+.L_1c8c0:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s31, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_1c8d4
+    s_cbranch_scc1 .L_1c9c4
     v_ashrrev_i32_e32 v4, 31, v3
     v_cmp_gt_i32_e32 vcc_lo, 0, v3
     s_wait_kmcnt 0x0
@@ -18701,7 +18565,7 @@ body_0:
     s_and_b32 s6, vcc_lo, s6
     v_cndmask_b32_e64 v4, 0, 1, s6
     v_cmpx_eq_u32_e32 v3, v4
-    s_cbranch_execz .L_1c8d0
+    s_cbranch_execz .L_1c9c0
     v_ashrrev_i32_e32 v3, 31, v2
     v_lshrrev_b32_e32 v3, 27, v3
     v_add_nc_u32_e32 v3, v2, v3
@@ -18711,12 +18575,12 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e32 vcc_lo, s14, v5
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_1c8d0
+    s_cbranch_execz .L_1c9c0
     v_ashrrev_i32_e32 v3, 31, v2
     s_mov_b64 s[6:7], 0
     s_mov_b32 s9, 0
     v_lshl_add_u64 v[2:3], v[2:3], 3, s[10:11]
-.L_1c894:
+.L_1c984:
     s_sleep 1
     global_load_b64 v[4:5], v[2:3], off scope:SCOPE_SYS
     v_cmp_lt_u64_e64 s10, 0x8f0d17e, s[6:7]
@@ -18727,10 +18591,10 @@ body_0:
     s_and_b32 s10, exec_lo, s10
     s_or_b32 s9, s10, s9
     s_and_not1_b32 exec_lo, exec_lo, s9
-    s_cbranch_execnz .L_1c894
-.L_1c8d0:
+    s_cbranch_execnz .L_1c984
+.L_1c9c0:
     s_or_b32 exec_lo, exec_lo, s8
-.L_1c8d4:
+.L_1c9c4:
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     v_cmp_lt_u32_e32 vcc_lo, 5, v1
@@ -18743,7 +18607,7 @@ body_0:
     s_load_b128 s[12:15], s[44:45], 0x180 nv
     s_load_b64 s[20:21], s[44:45], 0x110 nv
     s_and_saveexec_b32 s41, s6
-    s_cbranch_execz .L_1d330
+    s_cbranch_execz .L_1d420
     s_wait_kmcnt 0x0
     s_clause 0x1
     s_load_b128 s[8:11], s[74:75], 0xc0 nv
@@ -18813,7 +18677,7 @@ body_0:
     s_and_b32 s6, s6, s7
     s_sub_co_ci_u32 s6, s8, 0
     s_cmp_lt_i32 s6, 1
-    s_cbranch_scc1 .L_1d330
+    s_cbranch_scc1 .L_1d420
     s_load_b64 s[36:37], s[74:75], 0xd8 nv
     v_lshlrev_b32_e32 v7, 5, v1
     s_wait_loadcnt 0x0
@@ -18839,7 +18703,7 @@ body_0:
     s_mul_i32 s8, s8, s6
     s_mul_hi_u32 s8, s6, s8
     s_add_co_i32 s39, s6, s8
-.L_1cb20:
+.L_1cc10:
     v_lshl_add_u32 v10, s25, 9, v6
     s_lshl_b32 s6, s25, 8
     s_mov_b32 s25, 1
@@ -19213,13 +19077,13 @@ body_0:
     v_mad_nc_i64_i32 v[10:11], s38, v16, v[10:11]
     ds_store_b64 v13, v[10:11]
     ds_store_b64 v12, v[10:11]
-    s_cbranch_vccnz .L_1cb20
-.L_1d330:
+    s_cbranch_vccnz .L_1cc10
+.L_1d420:
     s_or_b32 exec_lo, exec_lo, s41
     s_wait_kmcnt 0x0
     s_mov_b32 s8, exec_lo
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_1e550
+    s_cbranch_execz .L_1e640
     s_lshr_b32 s6, s35, 4
     v_or_b32_e32 v3, s35, v247
     s_mulk_i32 s6, 0x5000
@@ -19593,20 +19457,10 @@ body_0:
     v_wmma_scale_f32_16x16x128_f8f6f4 v[146:153], v[18:33], v[34:49], v[146:153], v154, v160
     v_cmp_gt_u32_e32 vcc_lo, 8, v239
     v_cmp_eq_u32_e64 s7, 0, v238
-.if RANK == 0
-    v_readlane_b32 s10, v254, 16
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s10, v254, 17
-.endif
+    v_readlane_b32 s10, v254, 15
     s_wait_loadcnt 0xa
     v_wmma_scale_f32_16x16x128_f8f6f4 v[146:153], v[2:17], v[50:65], v[146:153], v156, v161
-.if RANK == 0
-    v_readlane_b32 s11, v254, 17
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s11, v254, 18
-.endif
+    v_readlane_b32 s11, v254, 16
     s_wait_loadcnt 0x5
     v_wmma_scale_f32_16x16x128_f8f6f4 v[146:153], v[98:113], v[114:129], v[146:153], v130, v131
     s_wait_loadcnt 0x0
@@ -19847,7 +19701,7 @@ body_0:
     v_mov_b16_e32 v3.l, v4.l
     v_cndmask_b16 v2.l, v2.l, v3.l, s6
     global_store_b16 v5, v2, s[12:13] scale_offset scope:SCOPE_DEV
-.L_1e550:
+.L_1e640:
     s_or_b32 exec_lo, exec_lo, s8
     v_add_nc_u32_e32 v2, -1, v1
     s_cmp_lt_u32 s78, 32
@@ -19855,7 +19709,7 @@ body_0:
     v_cmp_gt_u32_e32 vcc_lo, 2, v2
     s_and_b32 s7, s6, vcc_lo
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_1e808
+    s_cbranch_execz .L_1e8f8
     v_lshl_add_u32 v66, v1, 4, -16
     s_load_b64 s[8:9], s[74:75], 0x20 nv
     s_mul_i32 s7, s78, 0xa0
@@ -19942,7 +19796,7 @@ body_0:
     global_store_b32 v6, v63, s[14:15] scale_offset scope:SCOPE_DEV
     global_store_b32 v7, v64, s[14:15] scale_offset scope:SCOPE_DEV
     global_store_b32 v8, v65, s[14:15] scale_offset scope:SCOPE_DEV
-.L_1e808:
+.L_1e8f8:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s40, exec_lo
     s_cselect_b32 s6, 1, 0
@@ -19950,7 +19804,7 @@ body_0:
     s_cbranch_scc1 .L_06eac
     s_mov_b32 s8, exec_lo
     v_cmpx_lt_u32_e32 3, v1
-    s_cbranch_execz .L_2b360
+    s_cbranch_execz .L_2b41c
     s_and_b64 s[12:13], s[62:63], 4
     s_abs_i32 s6, s78
     s_cmp_eq_u64 s[12:13], 0
@@ -20008,7 +19862,7 @@ body_0:
     v_lshl_add_u64 v[36:37], v[2:3], 1, s[20:21]
     s_wait_kmcnt 0x0
     v_lshl_add_u64 v[34:35], v[4:5], 1, s[14:15]
-    s_cbranch_scc1 .L_2af00
+    s_cbranch_scc1 .L_2afbc
     v_mov_b32_e32 v2, 0
     s_mulk_i32 s10, 0x667
     s_lshr_b32 s10, s10, 20
@@ -20020,7 +19874,7 @@ body_0:
     v_mov_b32_e32 v7, v2
     v_mov_b32_e32 v8, v2
     v_mov_b32_e32 v9, v2
-.L_1e980:
+.L_1ea70:
     s_mul_i32 s52, s9, 0x140
     v_add_nc_u64_e32 v[38:39], s[52:53], v[34:35]
     v_add_nc_u64_e32 v[40:41], s[52:53], v[36:37]
@@ -20116,37 +19970,37 @@ body_0:
     v_wmma_f32_16x16x32_bf16 v[2:9], v[78:85], v[106:113], v[2:9]
     s_wait_loadcnt 0x0
     v_wmma_f32_16x16x32_bf16 v[2:9], v[62:69], v[114:121], v[2:9]
-    s_cbranch_scc1 .L_1e980
+    s_cbranch_scc1 .L_1ea70
     s_bitcmp1_b32 s10, 0
     s_cselect_b32 s10, -1, 0
-    s_branch .L_2af24
-.L_1ecb0:
+    s_branch .L_2afe0
+.L_1eda0:
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s8, s0
-    s_cbranch_execz .L_1ed78
+    s_cbranch_execz .L_1ee68
     s_mov_b32 s7, exec_lo
     s_mov_b32 s6, exec_lo
     v_nop
     v_mbcnt_lo_u32_b32 v2, s7, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_1ecfc
+    s_cbranch_execz .L_1edec
     s_bcnt1_i32_b32 s7, s7
     v_mov_b32_e32 v2, s7
     global_atomic_add_u32 v195, v2, s[86:87] offset:8 scope:SCOPE_DEV
-.L_1ecfc:
+.L_1edec:
     s_or_b32 exec_lo, exec_lo, s6
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:8 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_1ed68
+    s_cbranch_vccnz .L_1ee58
     s_mov_b64 s[6:7], 0
-.L_1ed30:
+.L_1ee20:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:8 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s9, 0x8f0d17f, s[6:7]
@@ -20155,17 +20009,17 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v2
     s_and_b32 s9, s9, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s9
-    s_cbranch_vccnz .L_1ed30
-.L_1ed68:
+    s_cbranch_vccnz .L_1ee20
+.L_1ee58:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_1ed78:
+.L_1ee68:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_branch .L_06ec0
-.L_1ed8c:
+.L_1ee7c:
     v_nop
     v_sub_co_u32 v2, s25, v1, 1
     s_cmp_gt_i32 s78, 31
@@ -20176,32 +20030,32 @@ body_0:
     s_and_b32 s7, s7, vcc_lo
     s_or_b32 s8, s25, s7
     s_and_saveexec_b32 s7, s8
-    s_cbranch_execz .L_1edfc
+    s_cbranch_execz .L_1eeec
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
     s_wait_storecnt 0x0
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_1edfc
+    s_cbranch_execz .L_1eeec
     s_mov_b32 s8, exec_lo
     v_mbcnt_lo_u32_b32 v2, s8, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s9, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s9
-    s_cbranch_execz .L_1edfc
+    s_cbranch_execz .L_1eeec
     s_bcnt1_i32_b32 s8, s8
     v_mov_b32_e32 v2, s8
     global_atomic_add_u32 v195, v2, s[86:87] offset:8 scope:SCOPE_DEV
-.L_1edfc:
+.L_1eeec:
     s_or_b32 exec_lo, exec_lo, s7
     s_and_b32 s6, s6, exec_lo
     s_cselect_b32 s6, 1, 0
     s_mul_i32 s10, s78, 6
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_225e0
+    s_cbranch_scc1 .L_226c4
     s_mul_i32 s7, s78, 6
     s_mov_b32 s6, 0
     v_add_nc_u32_e32 v2, s7, v1
-    s_branch .L_225e4
-.L_1ee24:
+    s_branch .L_226c8
+.L_1ef14:
     v_nop
     v_mov_b32_e32 v2, v0
     s_wait_dscnt 0x0
@@ -20221,7 +20075,7 @@ body_0:
     s_and_b32 s5, vcc_lo, s5
     v_cndmask_b32_e64 v4, 0, 1, s5
     v_cmpx_eq_u32_e32 v3, v4
-    s_cbranch_execz .L_1f038
+    s_cbranch_execz .L_1f128
     v_lshlrev_b32_e32 v3, 5, v3
     v_sub_nc_u32_e32 v6, v2, v3
     v_add_nc_u32_e32 v194, 32, v6
@@ -20248,7 +20102,7 @@ body_0:
     s_or_b32 s5, s5, s7
     s_or_b32 s5, s5, vcc_lo
     s_and_saveexec_b32 s11, s5
-    s_cbranch_execz .L_1f024
+    s_cbranch_execz .L_1f114
     v_ashrrev_i32_e32 v7, 31, v6
     v_mov_b32_e32 v9, v195
     v_mov_b32_e32 v11, v195
@@ -20260,7 +20114,7 @@ body_0:
     v_lshl_add_u64 v[12:13], v[12:13], 3, s[68:69]
     s_mov_b64 s[8:9], 0
     s_mov_b32 s12, 0
-.L_1ef7c:
+.L_1f06c:
     s_sleep 1
     global_load_b64 v[14:15], v[6:7], off scope:SCOPE_SYS
     global_load_b64 v[16:17], v[4:5], off scope:SCOPE_SYS
@@ -20287,12 +20141,12 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s12, s5, s12
     s_and_not1_b32 exec_lo, exec_lo, s12
-    s_cbranch_execnz .L_1ef7c
-.L_1f024:
+    s_cbranch_execnz .L_1f06c
+.L_1f114:
     s_or_b32 exec_lo, exec_lo, s11
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_1f038:
+.L_1f128:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x0
     s_wait_storecnt 0x0
@@ -20302,7 +20156,7 @@ body_0:
     v_add3_u32 v2, 0xffff6000, s5, v2
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 0x3c0, v2
-    s_cbranch_execz .L_1fcc8
+    s_cbranch_execz .L_1fdb8
     v_mul_hi_i32 v3, 0x66666667, v2
     v_cmp_gt_i32_e32 vcc_lo, 0, v2
     s_clause 0x1
@@ -20737,18 +20591,12 @@ body_0:
     global_store_b128 v[44:45], v[40:43], off
     global_store_b128 v[44:45], v[2:5], off offset:16
     global_store_b8 v[38:39], v47, off
-.L_1fcc8:
+.L_1fdb8:
     s_or_b32 exec_lo, exec_lo, s6
     s_branch .L_0a9bc
-.L_1fcd0:
-.if RANK == 0
-    v_readlane_b32 s8, v254, 3
-    v_readlane_b32 s9, v254, 4
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s8, v254, 4
-    v_readlane_b32 s9, v254, 5
-.endif
+.L_1fdc0:
+    v_readlane_b32 s8, v254, 2
+    v_readlane_b32 s9, v254, 3
     v_mov_b32_e32 v2, v0
     s_mov_b64 s[12:13], 0xffffffffffffff80
     s_wait_dscnt 0x0
@@ -20782,40 +20630,34 @@ body_0:
     v_cndmask_b32_e32 v5, 0, v5, vcc_lo
     v_cndmask_b32_e32 v4, 0, v4, vcc_lo
     v_cmpx_gt_i64_e32 v[4:5], v[2:3]
-    s_cbranch_execz .L_1fda0
+    s_cbranch_execz .L_1fe90
     v_lshlrev_b64_e32 v[6:7], 7, v[2:3]
     v_add_nc_u64_e32 v[6:7], s[6:7], v[6:7]
     global_prefetch_b8 v[6:7], off
-.L_1fda0:
+.L_1fe90:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u64_e32 v[6:7], 0x100, v[2:3]
     s_mov_b32 s5, exec_lo
     v_cmpx_lt_i64_e32 v[6:7], v[4:5]
-    s_cbranch_execz .L_1fdcc
+    s_cbranch_execz .L_1febc
     v_lshlrev_b64_e32 v[6:7], 7, v[6:7]
     v_add_nc_u64_e32 v[6:7], s[6:7], v[6:7]
     global_prefetch_b8 v[6:7], off
-.L_1fdcc:
+.L_1febc:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u64_e32 v[2:3], 0x200, v[2:3]
     s_mov_b32 s5, exec_lo
     v_cmpx_lt_i64_e32 v[2:3], v[4:5]
-    s_cbranch_execz .L_1fdf8
+    s_cbranch_execz .L_1fee8
     v_lshlrev_b64_e32 v[2:3], 7, v[2:3]
     v_add_nc_u64_e32 v[2:3], s[6:7], v[2:3]
     global_prefetch_b8 v[2:3], off
-.L_1fdf8:
+.L_1fee8:
     s_or_b32 exec_lo, exec_lo, s5
     s_branch .L_0a9e8
-.L_1fe00:
-.if RANK == 0
-    v_readlane_b32 s6, v254, 3
-    v_readlane_b32 s7, v254, 4
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s6, v254, 4
-    v_readlane_b32 s7, v254, 5
-.endif
+.L_1fef0:
+    v_readlane_b32 s6, v254, 2
+    v_readlane_b32 s7, v254, 3
     v_mov_b32_e32 v4, v0
     s_mov_b64 s[16:17], 0xffffffffffffff80
     v_ashrrev_i32_e32 v5, 31, v4
@@ -20854,34 +20696,34 @@ body_0:
     v_cndmask_b32_e32 v7, 0, v7, vcc_lo
     v_cndmask_b32_e32 v6, 0, v6, vcc_lo
     v_cmpx_gt_i64_e32 v[6:7], v[4:5]
-    s_cbranch_execz .L_1fef0
+    s_cbranch_execz .L_1ffe0
     v_lshlrev_b64_e32 v[8:9], 7, v[4:5]
     v_add_nc_u64_e32 v[8:9], v[2:3], v[8:9]
     global_prefetch_b8 v[8:9], off
-.L_1fef0:
+.L_1ffe0:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u64_e32 v[8:9], 0x100, v[4:5]
     s_mov_b32 s5, exec_lo
     v_cmpx_lt_i64_e32 v[8:9], v[6:7]
 
 // ==== compressor: key rows and index rows (2/4) ====
-    s_cbranch_execz .L_1ff1c
+    s_cbranch_execz .L_2000c
     v_lshlrev_b64_e32 v[8:9], 7, v[8:9]
     v_add_nc_u64_e32 v[8:9], v[8:9], v[2:3]
     global_prefetch_b8 v[8:9], off
-.L_1ff1c:
+.L_2000c:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u64_e32 v[4:5], 0x200, v[4:5]
     s_mov_b32 s5, exec_lo
     v_cmpx_lt_i64_e32 v[4:5], v[6:7]
-    s_cbranch_execz .L_1ff48
+    s_cbranch_execz .L_20038
     v_lshlrev_b64_e32 v[4:5], 7, v[4:5]
     v_add_nc_u64_e32 v[2:3], v[4:5], v[2:3]
     global_prefetch_b8 v[2:3], off
-.L_1ff48:
+.L_20038:
     s_or_b32 exec_lo, exec_lo, s5
-    s_branch .L_0f308
-.L_1ff50:
+    s_branch .L_0f408
+.L_20040:
     v_mul_hi_i32 v3, 0x38e38e39, v2
     v_cmp_gt_i32_e64 s11, 0, v2
     v_min_u32_e32 v10, 35, v6
@@ -21484,10 +21326,10 @@ body_0:
     ds_load_b32 v15, v14
     s_wait_dscnt 0x0
     v_cmpx_ne_u32_e32 s31, v15
-    s_cbranch_execz .L_214d4
+    s_cbranch_execz .L_215c4
     s_mov_b32 s3, 0
     s_mov_b32 s2, 0
-.L_21498:
+.L_21588:
     s_sleep 1
     ds_load_b32 v15, v14
     s_add_co_i32 s4, s3, 1
@@ -21500,8 +21342,8 @@ body_0:
     s_or_b32 s2, s3, s2
     s_mov_b32 s3, s4
     s_and_not1_b32 exec_lo, exec_lo, s2
-    s_cbranch_execnz .L_21498
-.L_214d4:
+    s_cbranch_execnz .L_21588
+.L_215c4:
     s_or_b32 exec_lo, exec_lo, s0
     v_add_nc_u16 v14.l, v13.l, 2
     s_min_u32 s0, s1, 16
@@ -21518,10 +21360,10 @@ body_0:
     ds_load_b32 v14, v13
     s_wait_dscnt 0x0
     v_cmpx_ne_u32_e32 s31, v14
-    s_cbranch_execz .L_21590
+    s_cbranch_execz .L_21680
     s_mov_b32 s3, 0
     s_mov_b32 s2, 0
-.L_21554:
+.L_21644:
     s_sleep 1
     ds_load_b32 v14, v13
     s_add_co_i32 s4, s3, 1
@@ -21534,8 +21376,8 @@ body_0:
     s_or_b32 s2, s3, s2
     s_mov_b32 s3, s4
     s_and_not1_b32 exec_lo, exec_lo, s2
-    s_cbranch_execnz .L_21554
-.L_21590:
+    s_cbranch_execnz .L_21644
+.L_21680:
     s_or_b32 exec_lo, exec_lo, s1
     v_add_nc_u32_e32 v13, -1, v10
     s_mov_b32 s1, exec_lo
@@ -21545,10 +21387,10 @@ body_0:
     ds_load_b32 v14, v13
     s_wait_dscnt 0x0
     v_cmpx_ne_u32_e32 s31, v14
-    s_cbranch_execz .L_2160c
+    s_cbranch_execz .L_216fc
     s_mov_b32 s3, 0
     s_mov_b32 s2, 0
-.L_215d0:
+.L_216c0:
     s_sleep 1
     ds_load_b32 v14, v13
     s_add_co_i32 s4, s3, 1
@@ -21561,12 +21403,12 @@ body_0:
     s_or_b32 s2, s3, s2
     s_mov_b32 s3, s4
     s_and_not1_b32 exec_lo, exec_lo, s2
-    s_cbranch_execnz .L_215d0
-.L_2160c:
+    s_cbranch_execnz .L_216c0
+.L_216fc:
     s_or_b32 exec_lo, exec_lo, s1
     v_cmp_gt_u32_e32 vcc_lo, s0, v222
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_17ac4
+    s_cbranch_execz .L_17b94
     v_lshlrev_b32_e32 v12, 7, v12
     v_lshlrev_b32_e32 v10, 4, v10
     v_mov_b32_e32 v223, v195
@@ -21633,11 +21475,11 @@ body_0:
     v_cvt_pk_fp8_f32 v12.l, v4, v6
     v_cvt_pk_fp8_f32 v12.h, v5, v7 op_sel:[0,0,1]
     global_store_b128 v[14:15], v[10:13], off scope:SCOPE_SYS
-    s_branch .L_17ac4
-.L_21810:
+    s_branch .L_17b94
+.L_21900:
     s_mov_b32 s7, exec_lo
     v_cmpx_gt_u32_e32 40, v44
-    s_cbranch_execz .L_21a04
+    s_cbranch_execz .L_21af4
     s_add_nc_u64 s[8:9], s[74:75], -8
     s_ashr_i32 s17, s16, 31
     s_load_b64 s[8:9], s[8:9], 0x0 nv
@@ -21671,21 +21513,21 @@ body_0:
     v_lshl_add_u64 v[4:5], v[2:3], 4, s[8:9]
     s_and_saveexec_b32 s8, s5
     s_xor_b32 s5, exec_lo, s8
-    s_cbranch_execz .L_218fc
+    s_cbranch_execz .L_219ec
     global_load_b32 v2, v[4:5], off
-.L_218fc:
+.L_219ec:
     s_and_not1_saveexec_b32 s10, s5
-    s_cbranch_execz .L_2197c
+    s_cbranch_execz .L_21a6c
     s_wait_loadcnt 0x0
     global_load_b64 v[2:3], v[4:5], off scope:SCOPE_SYS
     s_or_b32 s12, s28, 0x80000003
     s_mov_b32 s11, exec_lo
     s_wait_loadcnt 0x0
     v_cmpx_ne_u32_e32 s12, v3
-    s_cbranch_execz .L_21978
+    s_cbranch_execz .L_21a68
     s_mov_b64 s[8:9], 0
     s_mov_b32 s13, 0
-.L_21934:
+.L_21a24:
     s_sleep 2
     global_load_b64 v[2:3], v[4:5], off scope:SCOPE_SYS
     v_cmp_lt_u64_e64 s14, 0x8f0d16, s[8:9]
@@ -21696,13 +21538,13 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s13, s5, s13
     s_and_not1_b32 exec_lo, exec_lo, s13
-    s_cbranch_execnz .L_21934
+    s_cbranch_execnz .L_21a24
     s_or_b32 exec_lo, exec_lo, s13
-.L_21978:
+.L_21a68:
     s_or_b32 exec_lo, exec_lo, s11
 
 // ==== experts: gate/up (4/4) ====
-.L_2197c:
+.L_21a6c:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x1
     v_sub_nc_u32_e32 v3, v8, v9
@@ -21727,13 +21569,13 @@ body_0:
     ds_store_b32 v3, v2
     s_and_b32 exec_lo, exec_lo, vcc_lo
     ds_store_b32 v242, v6
-.L_21a04:
+.L_21af4:
     s_or_b32 exec_lo, exec_lo, s7
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_branch .L_070d0
-.L_21a18:
+.L_21b08:
     v_mov_b32_e32 v26, s104
     s_load_b256 s[8:15], s[44:45], 0x398 nv
     v_or_b32_e32 v26, 0x80000000, v26
@@ -21745,7 +21587,7 @@ body_0:
     global_store_b32 v27, v26, s[12:13] scope:SCOPE_SYS
     global_store_b32 v27, v26, s[14:15] scope:SCOPE_SYS
     s_branch .L_0bff0
-.L_21a70:
+.L_21b60:
     s_load_b64 s[4:5], s[44:45], 0x260 nv
     s_bitcmp1_b32 s2, 9
     v_ashrrev_i32_e32 v4, 31, v69
@@ -21868,7 +21710,7 @@ body_0:
     s_and_b32 s6, s2, s3
     s_mov_b32 s3, 0
     s_and_saveexec_b32 s5, s6
-    s_cbranch_execz .L_29c34
+    s_cbranch_execz .L_29cf0
 .if RANK == 0
     s_add_nc_u64 s[6:7], s[8:9], 0x1800000
 .endif
@@ -21885,20 +21727,20 @@ body_0:
     s_mov_b64 s[60:61], 1
     s_mov_b32 s31, 0
     s_mov_b64 s[64:65], 0
-.L_21d38:
+.L_21e28:
     s_and_b64 s[66:67], s[60:61], 0xff
     s_sleep 0
     s_wait_kmcnt 0x0
     s_or_b64 s[56:57], s[66:67], s[64:65]
-    s_cbranch_scc0 .L_21e58
+    s_cbranch_scc0 .L_21f48
     s_cmp_lg_u64 s[66:67], 0
-    s_cbranch_scc0 .L_21e64
-.L_21d58:
+    s_cbranch_scc0 .L_21f54
+.L_21e48:
     v_cmp_gt_i64_e64 s3, 0x3e9, s[60:61]
     s_mov_b32 s56, -1
     s_and_b32 vcc_lo, exec_lo, s3
-    s_cbranch_vccz .L_21e74
-.L_21d70:
+    s_cbranch_vccz .L_21f64
+.L_21e60:
     global_load_b128 v[16:19], v[26:27], off scope:SCOPE_SYS
     global_load_b128 v[12:15], v[28:29], off scope:SCOPE_SYS
     global_load_b128 v[20:23], v[30:31], off scope:SCOPE_SYS
@@ -21938,25 +21780,25 @@ body_0:
     s_or_b32 s51, s51, s56
     s_or_b32 s52, s52, s3
     s_and_not1_b32 exec_lo, exec_lo, s31
-    s_cbranch_execnz .L_21d38
-    s_branch .L_29c28
-.L_21e58:
+    s_cbranch_execnz .L_21e28
+    s_branch .L_29ce4
+.L_21f48:
     s_sendmsg_rtn_b64 s[64:65], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[66:67], 0
-    s_cbranch_scc1 .L_21d58
-.L_21e64:
+    s_cbranch_scc1 .L_21e48
+.L_21f54:
     s_sendmsg_rtn_b64 s[56:57], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
     s_sub_nc_u64 s[62:63], s[56:57], s[64:65]
-    s_branch .L_21d58
-.L_21e74:
+    s_branch .L_21e48
+.L_21f64:
     global_load_b32 v4, v195, s[6:7] scope:SCOPE_SYS
     s_wait_loadcnt 0x0
     v_readfirstlane_b32 s3, v4
     s_cmp_eq_u32 s3, 0
     s_cselect_b32 s56, -1, 0
-    s_branch .L_21d70
-.L_21e94:
+    s_branch .L_21e60
+.L_21f84:
     s_mov_b32 s13, exec_lo
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
@@ -21964,7 +21806,7 @@ body_0:
     s_prefetch_inst_pc_rel 0x3000, null, 31
     s_prefetch_inst_pc_rel 0x4000, null, 31
     v_cmpx_eq_u32_e32 0, v68
-    s_cbranch_execz .L_296b4
+    s_cbranch_execz .L_29790
     v_add_nc_u32_e32 v194, 32, v60
     v_add_nc_u32_e32 v8, 64, v60
     v_add_nc_u32_e32 v10, 0x60, v60
@@ -21989,7 +21831,7 @@ body_0:
     s_or_b32 s3, s3, s5
     s_or_b32 s3, s3, vcc_lo
     s_and_b32 exec_lo, exec_lo, s3
-    s_cbranch_execz .L_296b4
+    s_cbranch_execz .L_29790
     v_ashrrev_i32_e32 v61, 31, v60
     v_mov_b32_e32 v9, v195
     v_mov_b32_e32 v11, v195
@@ -22001,12 +21843,12 @@ body_0:
     v_lshl_add_u64 v[12:13], v[12:13], 3, s[10:11]
     s_mov_b64 s[10:11], 0
     s_mov_b32 s14, 0
-.L_21fa8:
+.L_22098:
     v_cmp_gt_u64_e64 s3, 0x1388, s[10:11]
     s_sleep 1
     s_and_b32 vcc_lo, exec_lo, s3
-    s_cbranch_vccz .L_22068
-.L_21fc0:
+    s_cbranch_vccz .L_22158
+.L_220b0:
     global_load_b64 v[14:15], v[6:7], off scope:SCOPE_SYS
     global_load_b64 v[16:17], v[4:5], off scope:SCOPE_SYS
     global_load_b64 v[18:19], v[8:9], off scope:SCOPE_SYS
@@ -22032,15 +21874,15 @@ body_0:
     s_and_b32 s3, exec_lo, s3
     s_or_b32 s14, s3, s14
     s_and_not1_b32 exec_lo, exec_lo, s14
-    s_cbranch_execnz .L_21fa8
-    s_branch .L_296b4
-.L_22068:
+    s_cbranch_execnz .L_22098
+    s_branch .L_29790
+.L_22158:
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
     s_sleep 0x7f
-    s_branch .L_21fc0
-.L_2207c:
+    s_branch .L_220b0
+.L_2216c:
     s_or_b32 exec_lo, exec_lo, s8
     v_cmp_ne_u32_e32 vcc_lo, v204, v19
     v_cmp_gt_i32_e64 s0, 0, v204
@@ -22062,31 +21904,29 @@ body_0:
     global_load_b128 v[18:21], v[10:11], off offset:786464
     global_load_b128 v[10:13], v[10:11], off offset:786480
     v_cmpx_gt_u32_e32 6, v1
-    s_cbranch_execz .L_22208
-    v_lshlrev_b32_e32 v37, 10, v239
-    s_add_nc_u64 s[6:7], s[96:97], 0x80000
+    s_cbranch_execz .L_222ec
+    v_mul_u32_u24_e32 v37, 0xa0, v1
+    s_add_nc_u64 s[6:7], s[96:97], 0xac000
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
-    v_lshl_or_b32 v37, v1, 7, v37
-    v_or_b32_e32 v38, 0x64, v37
-    v_or_b32_e32 v39, 0x8064, v37
-    v_or_b32_e32 v40, 0x10064, v37
-    v_or_b32_e32 v41, 0x18064, v37
-    v_or_b32_e32 v37, 0x20064, v37
+    v_or_b32_e32 v37, v37, v239
+    v_lshlrev_b32_e32 v38, 2, v37
+    global_load_b32 v37, v37, s[6:7] scale_offset
+    v_add_nc_u32_e32 v39, 0x80, v38
+    v_add_nc_u32_e32 v40, 0x100, v38
+    v_add_nc_u32_e32 v41, 0x180, v38
+    v_add_nc_u32_e32 v38, 0x200, v38
+    global_load_b32 v41, v41, s[6:7]
     global_load_b32 v38, v38, s[6:7]
     global_load_b32 v39, v39, s[6:7]
     global_load_b32 v40, v40, s[6:7]
-    global_load_b32 v41, v41, s[6:7]
-    global_load_b32 v37, v37, s[6:7]
     s_wait_loadcnt 0x4
-    v_add_f32_e32 v38, 0, v38
-    s_wait_loadcnt 0x3
-    v_add_f32_e32 v38, v39, v38
-    s_wait_loadcnt 0x2
-    v_add_f32_e32 v38, v40, v38
+    v_add_f32_e32 v37, 0, v37
     s_wait_loadcnt 0x1
-    v_add_f32_e32 v38, v41, v38
+    v_add_f32_e32 v37, v39, v37
     s_wait_loadcnt 0x0
-    v_add_f32_e32 v37, v37, v38
+    v_add_f32_e32 v37, v40, v37
+    v_add_f32_e32 v37, v41, v37
+    v_add_f32_e32 v37, v38, v37
     v_permlanex16_b32 v38, v37, s24, 0xfedcba98
     v_add_f32_e32 v37, v37, v38
     v_add_f32_dpp v37, v37, v37 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
@@ -22094,21 +21934,21 @@ body_0:
     v_add_f32_dpp v37, v37, v37 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v38, v37 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_22208
+    s_cbranch_execz .L_222ec
     v_add_f32_e32 v37, v37, v38
     v_lshl_add_u32 v38, v1, 2, 0
     v_mul_f32_e32 v37, 0x394ccccd, v37
     v_add_f32_e32 v37, 0x1e3ce508, v37
     v_rsq_f32_e32 v37, v37
     ds_store_b32 v38, v37 offset:8192
-.L_22208:
+.L_222ec:
     s_or_b32 exec_lo, exec_lo, s0
     s_wait_loadcnt_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s0, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 30, v204
-    s_cbranch_execz .L_225a0
+    s_cbranch_execz .L_22684
     v_lshl_add_u32 v38, v36, 2, 0
     v_and_b32_e32 v37, 0xffff0000, v30
     v_lshlrev_b32_e32 v36, 16, v30
@@ -22234,7 +22074,7 @@ body_0:
     global_store_b64 v[18:19], v[6:7], off offset:40 scope:SCOPE_DEV
     global_store_b64 v[18:19], v[4:5], off offset:48 scope:SCOPE_DEV
     global_store_b64 v[18:19], v[2:3], off offset:56 scope:SCOPE_DEV
-.L_225a0:
+.L_22684:
     s_or_b32 exec_lo, exec_lo, s0
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
@@ -22242,35 +22082,35 @@ body_0:
     s_mov_b32 s0, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v204
-    s_cbranch_execz .L_225d8
+    s_cbranch_execz .L_226bc
     v_mov_b32_e32 v3, s14
     v_mov_b32_e32 v2, v195
     v_mov_b32_e32 v4, s3
     global_store_b64 v4, v[2:3], s[10:11] scale_offset scope:SCOPE_SYS
-.L_225d8:
+.L_226bc:
     s_or_b32 exec_lo, exec_lo, s0
-    s_branch .L_04a64
-.L_225e0:
+    s_branch .L_04a5c
+.L_226c4:
     s_mov_b32 s6, -1
-.L_225e4:
+.L_226c8:
     s_and_b32 s6, s6, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_22720
+    s_cbranch_scc1 .L_22804
     v_cmp_eq_u32_e32 vcc_lo, 3, v1
     v_cmp_eq_u32_e64 s6, 0, v239
     s_or_b32 s11, s28, 0x80000002
     s_and_b32 s8, s6, vcc_lo
     s_and_saveexec_b32 s7, s8
-    s_cbranch_execz .L_226a0
+    s_cbranch_execz .L_22784
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:8 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x13f, v2
-    s_cbranch_vccnz .L_2267c
+    s_cbranch_vccnz .L_22760
     s_mov_b64 s[8:9], 0
-.L_22644:
+.L_22728:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:8 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s13, 0x8f0d17f, s[8:9]
@@ -22279,14 +22119,14 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x140, v2
     s_and_b32 s13, s13, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s13
-    s_cbranch_vccnz .L_22644
-.L_2267c:
+    s_cbranch_vccnz .L_22728
+.L_22760:
     v_mov_b32_e32 v2, s11
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
     ds_store_b32 v195, v195 offset:504
     ds_store_b32 v195, v2 offset:508
-.L_226a0:
+.L_22784:
     s_or_b32 exec_lo, exec_lo, s7
     v_add_nc_u32_e32 v2, s10, v1
     v_cmp_gt_u32_e32 vcc_lo, 6, v1
@@ -22294,14 +22134,14 @@ body_0:
     s_and_b32 s7, vcc_lo, s7
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_22718
+    s_cbranch_execz .L_227fc
     s_wait_dscnt 0x0
     ds_load_b32 v3, v195 offset:508
     s_wait_dscnt 0x0
     v_cmp_eq_u32_e32 vcc_lo, s11, v3
-    s_cbranch_vccnz .L_22718
+    s_cbranch_vccnz .L_227fc
     s_mov_b32 s7, 0
-.L_226e4:
+.L_227c8:
     s_sleep 1
     ds_load_b32 v3, v195 offset:508
     s_add_co_i32 s8, s7, 1
@@ -22312,16 +22152,16 @@ body_0:
     s_and_b32 s7, s7, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s7
     s_mov_b32 s7, s8
-    s_cbranch_vccnz .L_226e4
-.L_22718:
+    s_cbranch_vccnz .L_227c8
+.L_227fc:
     s_or_b32 exec_lo, exec_lo, s6
     s_mov_b32 s7, s10
-.L_22720:
+.L_22804:
     v_cmp_gt_i32_e32 vcc_lo, 0xc0, v2
     v_cmp_gt_u32_e64 s6, 6, v1
     s_and_b32 s6, s6, vcc_lo
     s_and_saveexec_b32 s13, s6
-    s_cbranch_execz .L_22fb0
+    s_cbranch_execz .L_23094
     s_wait_dscnt 0x0
     v_ashrrev_i32_e32 v3, 31, v2
     v_cmp_gt_i32_e64 s6, 0, v2
@@ -22500,18 +22340,18 @@ body_0:
     v_or3_b32 v4, v4, v5, v37
     v_mov_b32_dpp v5, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_saveexec_b32 s11, s5
-    s_cbranch_execz .L_22d98
+    s_cbranch_execz .L_22e7c
     s_load_b128 s[16:19], s[44:45], 0x190 nv
     v_lshl_or_b32 v4, v5, 16, v4
     v_lshlrev_b32_e32 v5, 1, v239
     v_lshl_or_b32 v5, v2, 6, v5
     s_wait_kmcnt 0x0
     global_store_b32 v5, v4, s[16:17] scope:SCOPE_DEV
-.L_22d98:
+.L_22e7c:
     s_or_b32 exec_lo, exec_lo, s11
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
     s_and_saveexec_b32 s11, vcc_lo
-    s_cbranch_execz .L_22f18
+    s_cbranch_execz .L_22ffc
     s_wait_loadcnt 0x1e
     v_add_f32_e32 v3, 0, v3
     s_lshl_b32 s10, s10, 8
@@ -22597,21 +22437,21 @@ body_0:
     v_fma_mix_f32_bf16 v6, v6, s6, neg(0) op_sel_hi:[1,0,0]
     global_store_b32 v[2:3], v7, off scope:SCOPE_DEV
     global_store_b32 v[4:5], v6, off scope:SCOPE_DEV
-.L_22f18:
+.L_22ffc:
     s_or_b32 exec_lo, exec_lo, s11
     s_wait_storecnt 0x0
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_22fb0
+    s_cbranch_execz .L_23094
     s_mov_b32 s8, exec_lo
     s_mov_b32 s6, exec_lo
     v_mbcnt_lo_u32_b32 v2, s8, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_22f54
+    s_cbranch_execz .L_23038
     s_bcnt1_i32_b32 s8, s8
     s_wait_loadcnt 0x1e
     v_mov_b32_e32 v3, s8
     ds_add_rtn_u32 v3, v195, v3 offset:504
-.L_22f54:
+.L_23038:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_loadcnt_dscnt 0x1e00
     v_readfirstlane_b32 s6, v3
@@ -22621,17 +22461,17 @@ body_0:
     s_add_co_i32 s6, s6, -1
     v_cmp_eq_u32_e32 vcc_lo, s6, v2
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_22fb0
+    s_cbranch_execz .L_23094
     s_mov_b32 s6, exec_lo
     v_mbcnt_lo_u32_b32 v2, s6, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s7, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s7
-    s_cbranch_execz .L_22fb0
+    s_cbranch_execz .L_23094
     s_bcnt1_i32_b32 s6, s6
     v_mov_b32_e32 v2, s6
     global_atomic_add_u32 v195, v2, s[86:87] offset:32 scope:SCOPE_DEV
-.L_22fb0:
+.L_23094:
     s_or_b32 exec_lo, exec_lo, s13
     v_mov_b32_e32 v2, v0
     s_wait_loadcnt_dscnt 0x1e00
@@ -22659,22 +22499,12 @@ body_0:
     v_max_i32_dpp v2, v2, v2 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_max_i32_dpp v112, v2, v2 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_permlanex16_b32 v113, v112, s24, 0xfedcba98
-    s_cbranch_vccnz .L_25df8
+    s_cbranch_vccnz .L_25edc
     s_cmp_lt_i32 s78, 0xc0
-    s_cbranch_scc1 .L_25df8
-.if RANK == 0
-    v_writelane_b32 v254, s34, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s34, 23
-.endif
+    s_cbranch_scc1 .L_25edc
+    v_writelane_b32 v254, s34, 21
     s_add_co_i32 s19, s78, 0xffffff40
-.if RANK == 0
-    v_writelane_b32 v254, s35, 23
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s35, 24
-.endif
+    v_writelane_b32 v254, s35, 22
     s_clause 0x1
     s_load_b32 s6, s[74:75], 0x60 nv
     s_load_b64 s[34:35], s[74:75], 0x50 nv
@@ -22695,14 +22525,14 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0, v2
     s_or_b32 s6, s6, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s6
-    s_cbranch_vccnz .L_23114
+    s_cbranch_vccnz .L_231f8
     v_lshlrev_b32_e32 v2, 9, v204
     s_wait_kmcnt 0x0
     global_prefetch_b8 v2, s[8:9]
     global_prefetch_b8 v2, s[8:9] offset:128
     global_prefetch_b8 v2, s[8:9] offset:256
     global_prefetch_b8 v2, s[8:9] offset:384
-.L_23114:
+.L_231f8:
     v_mov_b32_e32 v2, s19
     s_clause 0x2
 
@@ -22832,23 +22662,17 @@ body_0:
     global_load_b128 v[10:13], v[10:11], off
     global_load_b128 v[14:17], v[14:15], off
     s_and_saveexec_b32 s15, s0
-.if RANK == 0
-    v_readlane_b32 s34, v254, 22
-    v_readlane_b32 s35, v254, 23
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s34, v254, 23
-    v_readlane_b32 s35, v254, 24
-.endif
-    s_cbranch_execz .L_234bc
+    v_readlane_b32 s34, v254, 21
+    v_readlane_b32 s35, v254, 22
+    s_cbranch_execz .L_235a0
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v18, v195, s[86:87] offset:36 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v18
-    s_cbranch_vccnz .L_234ac
+    s_cbranch_vccnz .L_23590
     s_mov_b64 s[8:9], 0
-.L_23474:
+.L_23558:
     s_sleep 1
     global_load_b32 v18, v195, s[86:87] offset:36 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s16, 0x8f0d17f, s[8:9]
@@ -22857,11 +22681,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v18
     s_and_b32 s16, s16, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s16
-    s_cbranch_vccnz .L_23474
-.L_234ac:
+    s_cbranch_vccnz .L_23558
+.L_23590:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_234bc:
+.L_235a0:
     s_or_b32 exec_lo, exec_lo, s15
     s_wait_loadcnt 0x0
     s_wait_storecnt 0x0
@@ -22871,7 +22695,7 @@ body_0:
     s_and_b32 s7, s7, vcc_lo
     s_barrier_wait 1
     s_and_saveexec_b32 s15, s7
-    s_cbranch_execz .L_251fc
+    s_cbranch_execz .L_252e0
     s_load_b64 s[10:11], s[44:45], 0x1b0 nv
     v_max_i32_e32 v35, 0, v34
     s_and_b32 s7, s6, exec_lo
@@ -23499,7 +23323,7 @@ body_0:
     v_or3_b32 v9, v9, v10, v11
     v_mov_b32_dpp v10, v9 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_saveexec_b32 s9, s16
-    s_cbranch_execz .L_24668
+    s_cbranch_execz .L_2474c
     s_load_b64 s[16:17], s[74:75], 0x150 nv
     v_mov_b32_e32 v51, v195
     v_lshl_or_b32 v9, v10, 16, v9
@@ -23508,13 +23332,13 @@ body_0:
     v_add_nc_u64_e32 v[12:13], s[16:17], v[50:51]
     v_add_nc_u64_e32 v[10:11], v[12:13], v[10:11]
     global_store_b32 v[10:11], v9, off scope:SCOPE_DEV
-.L_24668:
+.L_2474c:
     s_or_b32 exec_lo, exec_lo, s9
     v_and_b32_e32 v9, 3, v204
     v_cmp_eq_u32_e32 vcc_lo, 0, v9
     s_and_b32 s16, vcc_lo, s8
     s_and_saveexec_b32 s9, s16
-    s_cbranch_execz .L_246a8
+    s_cbranch_execz .L_2478c
     s_load_b64 s[16:17], s[74:75], 0x158 nv
     v_lshrrev_b32_e32 v194, 4, v56
     v_lshlrev_b64_e32 v[6:7], 5, v[6:7]
@@ -23522,15 +23346,15 @@ body_0:
     v_add_nc_u64_e32 v[10:11], s[16:17], v[194:195]
     v_add_nc_u64_e32 v[6:7], v[10:11], v[6:7]
     global_store_b8 v[6:7], v8, off scope:SCOPE_DEV
-.L_246a8:
+.L_2478c:
     s_or_b32 exec_lo, exec_lo, s9
     s_and_saveexec_b32 s9, s8
-    s_cbranch_execz .L_246d4
+    s_cbranch_execz .L_247b8
     v_lshl_or_b32 v6, v56, 1, 0
     v_cvt_pk_bf16_f32 v2, v2, v3
     v_cvt_pk_bf16_f32 v3, v4, v5
     ds_store_b64 v6, v[2:3]
-.L_246d4:
+.L_247b8:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
@@ -23759,7 +23583,7 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_b32 exec_lo, exec_lo, s25
-    s_cbranch_execz .L_251fc
+    s_cbranch_execz .L_252e0
     v_lshl_add_u32 v2, v239, 4, 0
     v_and_b32_e32 v7, 0xffff0000, v108
     v_cmp_lt_u32_e32 vcc_lo, 15, v239
@@ -23921,7 +23745,7 @@ body_0:
     v_readlane_b32 s9, v6, 24
     v_mov_b32_dpp v5, v4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_saveexec_b32 s17, s5
-    s_cbranch_execz .L_251b4
+    s_cbranch_execz .L_25298
     s_load_b256 s[36:43], s[74:75], 0x88 nv
     v_mov_b32_e32 v107, v195
     v_lshl_or_b32 v8, v5, 16, v4
@@ -23930,10 +23754,10 @@ body_0:
     v_add_nc_u64_e32 v[6:7], s[36:37], v[106:107]
     v_add_nc_u64_e32 v[4:5], v[6:7], v[4:5]
     global_store_b32 v[4:5], v8, off scope:SCOPE_DEV
-.L_251b4:
+.L_25298:
     s_or_b32 exec_lo, exec_lo, s17
     s_and_b32 exec_lo, exec_lo, s7
-    s_cbranch_execz .L_251fc
+    s_cbranch_execz .L_252e0
     s_lshl_b32 s5, s12, 8
     s_lshl_b32 s7, s16, 16
     s_or_b32 s5, s5, s8
@@ -23945,23 +23769,23 @@ body_0:
     s_wait_kmcnt 0x0
     v_lshl_add_u64 v[2:3], v[2:3], 2, s[8:9]
     global_store_b32 v[2:3], v4, off scope:SCOPE_DEV
-.L_251fc:
+.L_252e0:
     s_or_b32 exec_lo, exec_lo, s15
     s_cmp_gt_u32 s78, 0xef
-    s_cbranch_scc1 .L_25240
+    s_cbranch_scc1 .L_25324
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s5, s0
-    s_cbranch_execz .L_2523c
+    s_cbranch_execz .L_25320
     v_mov_b32_e32 v3, s71
     v_mov_b32_e32 v2, v195
     v_mov_b32_e32 v4, s19
     global_store_b64 v4, v[2:3], s[34:35] scale_offset scope:SCOPE_SYS
-.L_2523c:
+.L_25320:
     s_or_b32 exec_lo, exec_lo, s5
-.L_25240:
+.L_25324:
     s_load_b256 s[36:43], s[74:75], 0x68 nv
     s_lshl_b32 s5, s78, 3
     s_cmp_gt_u32 s78, 0xc7
@@ -23981,7 +23805,7 @@ body_0:
     v_cmp_lt_i32_e32 vcc_lo, -1, v68
     s_and_b32 s7, s5, vcc_lo
     s_and_saveexec_b32 s5, s7
-    s_cbranch_execz .L_25df4
+    s_cbranch_execz .L_25ed8
     v_ashrrev_i32_e32 v3, 31, v2
     v_lshlrev_b32_e32 v74, 4, v239
     s_load_b64 s[10:11], s[44:45], 0x1b0 nv
@@ -24353,39 +24177,39 @@ body_0:
     s_clause 0x1
     global_store_b64 v[16:17], v[2:3], off offset:48 scope:SCOPE_DEV
     global_store_b64 v[16:17], v[4:5], off offset:56 scope:SCOPE_DEV
-.L_25df4:
+.L_25ed8:
     s_or_b32 exec_lo, exec_lo, s5
-.L_25df8:
+.L_25edc:
     s_load_b128 s[8:11], s[74:75], 0xc0 nv
     s_wait_kmcnt 0x0
     s_cmp_lg_u64 s[8:9], 0
     s_cselect_b32 s5, -1, 0
     s_and_b32 vcc_lo, exec_lo, s5
-    s_cbranch_vccnz .L_25ee4
+    s_cbranch_vccnz .L_25fc8
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s8, s0
-    s_cbranch_execz .L_25ed4
+    s_cbranch_execz .L_25fb8
     s_mov_b32 s7, exec_lo
     s_mov_b32 s6, exec_lo
     v_mbcnt_lo_u32_b32 v2, s7, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_25e58
+    s_cbranch_execz .L_25f3c
     s_bcnt1_i32_b32 s7, s7
     v_mov_b32_e32 v2, s7
     global_atomic_add_u32 v195, v2, s[86:87] offset:4 scope:SCOPE_DEV
-.L_25e58:
+.L_25f3c:
     s_or_b32 exec_lo, exec_lo, s6
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_25ec4
+    s_cbranch_vccnz .L_25fa8
     s_mov_b64 s[6:7], 0
-.L_25e8c:
+.L_25f70:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s9, 0x8f0d17f, s[6:7]
@@ -24394,46 +24218,35 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v2
     s_and_b32 s9, s9, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s9
-    s_cbranch_vccnz .L_25e8c
-.L_25ec4:
+    s_cbranch_vccnz .L_25f70
+.L_25fa8:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_25ed4:
+.L_25fb8:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_25ee4:
+.L_25fc8:
     s_and_b32 s5, exec_lo, s5
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
     s_cbranch_scc1 .L_06ed0
     s_and_b64 s[8:9], s[62:63], 64
-    s_and_b32 s5, 64, s62
+    s_load_b64 s[20:21], s[74:75], 0x138 nv
     s_mov_b32 s6, s8
+    s_and_b32 s5, 64, s62
+    v_writelane_b32 v254, s6, 23
     s_cmp_eq_u64 s[8:9], 0
-.if RANK == 0
-    v_writelane_b32 v254, s6, 24
-    v_writelane_b32 v254, s7, 25
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s6, 25
-    v_writelane_b32 v254, s7, 26
-.endif
+    v_writelane_b32 v254, s7, 24
     s_cselect_b32 s6, -1, 0
     s_cmp_lg_u32 s5, 0
     s_cselect_b32 s5, -1, 0
     s_and_b32 vcc_lo, exec_lo, s6
-.if RANK == 0
-    v_writelane_b32 v254, s5, 26
-    v_writelane_b32 v254, s6, 27
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s5, 27
-    v_writelane_b32 v254, s6, 28
-.endif
+    v_writelane_b32 v254, s5, 25
+    v_writelane_b32 v254, s6, 26
     s_mov_b32 s6, 0
-    s_cbranch_vccnz .L_2657c
+    s_cbranch_vccnz .L_26670
     v_mov_b32_e32 v2, v0
     v_ashrrev_i32_e32 v3, 31, v2
     s_load_b128 s[8:11], s[74:75], 0xc0 nv
@@ -24501,7 +24314,7 @@ body_0:
     v_cndmask_b32_e64 v2, s5, v3, s6
     v_cndmask_b32_e64 v3, 48, 0xc0, s6
     v_cmpx_lt_i32_e32 v2, v3
-    s_cbranch_execz .L_2656c
+    s_cbranch_execz .L_26660
     v_cndmask_b32_e64 v4, 8, 32, s6
     v_sub_nc_u32_e32 v6, 0, v2
     s_load_b128 s[16:19], s[74:75], 0xc0 nv
@@ -24682,15 +24495,9 @@ body_0:
     global_load_b32 v10, v[10:11], off
     global_load_b32 v9, v[12:13], off
     s_and_saveexec_b32 s5, s0
-    s_cbranch_execz .L_264f0
-.if RANK == 0
-    v_readlane_b32 s10, v254, 5
-    v_readlane_b32 s11, v254, 6
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s10, v254, 6
-    v_readlane_b32 s11, v254, 7
-.endif
+    s_cbranch_execz .L_265dc
+    v_readlane_b32 s10, v254, 4
+    v_readlane_b32 s11, v254, 5
     v_ashrrev_i32_e32 v7, 31, v6
     s_and_b32 s7, vcc_hi, 0xc0
     v_mov_b32_e32 v194, v195
@@ -24704,10 +24511,11 @@ body_0:
     s_wait_loadcnt 0x0
     v_add_f32_e32 v193, -2.0, v3
     ds_store_b128 v195, v[192:195] offset:58800
-.L_264f0:
+.L_265dc:
     s_or_b32 exec_lo, exec_lo, s5
-    s_clause 0x2
+    s_clause 0x3
     s_load_b96 s[16:18], s[74:75], 0xf8 nv
+    s_load_b64 s[20:21], s[74:75], 0x138 nv
     s_load_b64 s[10:11], s[74:75], 0x80 nv
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     v_sub_nc_u32_e32 v6, v2, v8
@@ -24726,17 +24534,17 @@ body_0:
     ds_store_b128 v8, v[2:5] offset:58816
     v_add_nc_u32_e32 v2, 0, v162
     ds_store_b64 v2, v[6:7] offset:62960
-.L_2656c:
+.L_26660:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_2657c:
+.L_26670:
     v_max_i32_e32 v2, v112, v113
     s_load_b128 s[16:19], s[74:75], 0xc0 nv
     s_and_b64 s[10:11], s[62:63], 32
     s_bitcmp1_b32 s62, 5
-    s_mov_b32 s57, 0
+    s_mov_b32 s12, 0
     v_cmp_lt_i32_e32 vcc_lo, 0x2000, v2
     v_mov_b32_e32 v2, v0
     v_ashrrev_i32_e32 v3, 31, v2
@@ -24745,12 +24553,7 @@ body_0:
     s_cselect_b32 s5, -1, 0
     v_lshrrev_b32_e32 v3, 27, v3
     s_and_b64 s[8:9], s[62:63], 0x42
-.if RANK == 0
-    v_writelane_b32 v254, s5, 28
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s5, 29
-.endif
+    v_writelane_b32 v254, s5, 27
     s_cmp_eq_u64 s[8:9], 2
     s_mov_b32 s8, -1
     v_add_nc_u32_e32 v3, v2, v3
@@ -24765,20 +24568,10 @@ body_0:
     s_nor_b32 s7, s13, s5
     v_cmp_gt_i32_e32 vcc_lo, 6, v2
     v_min_i32_e32 v2, 5, v2
-.if RANK == 0
-    v_writelane_b32 v254, s7, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s7, 23
-.endif
+    v_writelane_b32 v254, s7, 21
     s_mov_b32 s7, 0
     global_load_b32 v2, v2, s[18:19] scale_offset
-.if RANK == 0
-    v_readlane_b32 s9, v254, 26
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v254, 27
-.endif
+    v_readlane_b32 s9, v254, 25
     s_and_b32 s9, s9, exec_lo
     s_cselect_b32 s9, 1, 0
     s_cmp_lg_u32 s9, 1
@@ -24789,20 +24582,15 @@ body_0:
     v_max_i32_dpp v2, v2, v2 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_max_i32_dpp v56, v2, v2 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_permlanex16_b32 v57, v56, s24, 0xfedcba98
-    s_cbranch_scc1 .L_27160
+    s_cbranch_scc1 .L_2724c
     s_mov_b32 s15, 0
     v_mov_b32_e32 v2, v0
     s_mov_b32 s8, exec_lo
-.if RANK == 0
-    v_readlane_b32 s9, v254, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v254, 23
-.endif
+    v_readlane_b32 s9, v254, 21
     s_and_b32 s9, s8, s9
     s_xor_b32 s14, s9, s8
     s_mov_b32 exec_lo, s9
-    s_cbranch_execz .L_2674c
+    s_cbranch_execz .L_26840
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
@@ -24810,111 +24598,111 @@ body_0:
     s_mov_b32 s15, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_26744
+    s_cbranch_execz .L_26838
     s_mov_b32 s9, exec_lo
     s_mov_b32 s8, exec_lo
     v_mbcnt_lo_u32_b32 v2, s9, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_266d4
+    s_cbranch_execz .L_267c8
     s_bcnt1_i32_b32 s9, s9
     v_mov_b32_e32 v2, s9
     global_atomic_add_u32 v195, v2, s[86:87] offset:4 scope:SCOPE_DEV
-.L_266d4:
+.L_267c8:
     s_or_b32 exec_lo, exec_lo, s8
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_26740
+    s_cbranch_vccnz .L_26834
     s_mov_b64 s[8:9], 0
-.L_26708:
+.L_267fc:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
-    v_cmp_lt_u64_e64 s16, 0x8f0d17e, s[8:9]
+    v_cmp_lt_u64_e64 s11, 0x8f0d17e, s[8:9]
     s_add_nc_u64 s[8:9], s[8:9], 1
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_or_b32 s16, s16, vcc_lo
-    s_and_b32 vcc_lo, exec_lo, s16
-    s_cbranch_vccz .L_26708
-.L_26740:
+    s_or_b32 s11, s11, vcc_lo
+    s_and_b32 vcc_lo, exec_lo, s11
+    s_cbranch_vccz .L_267fc
+.L_26834:
     s_mov_b32 s8, exec_lo
-.L_26744:
+.L_26838:
     s_or_b32 exec_lo, exec_lo, s15
     s_and_b32 s15, s8, exec_lo
-.L_2674c:
+.L_26840:
     s_and_not1_saveexec_b32 s14, s14
-    s_cbranch_execz .L_267d8
+    s_cbranch_execz .L_268cc
     s_mov_b32 s8, s15
     s_mov_b32 s16, exec_lo
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_267c8
+    s_cbranch_execz .L_268bc
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:32 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 31, v2
-    s_cbranch_vccnz .L_267c4
+    s_cbranch_vccnz .L_268b8
     s_mov_b64 s[8:9], 0
-.L_26790:
+.L_26884:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:32 scope:SCOPE_DEV
-    v_cmp_lt_u64_e64 s17, 0x8f0d17e, s[8:9]
+    v_cmp_lt_u64_e64 s11, 0x8f0d17e, s[8:9]
     s_add_nc_u64 s[8:9], s[8:9], 1
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 31, v2
-    s_or_b32 s17, s17, vcc_lo
-    s_and_b32 vcc_lo, exec_lo, s17
-    s_cbranch_vccz .L_26790
-.L_267c4:
+    s_or_b32 s11, s11, vcc_lo
+    s_and_b32 vcc_lo, exec_lo, s11
+    s_cbranch_vccz .L_26884
+.L_268b8:
     s_or_b32 s8, s15, exec_lo
-.L_267c8:
+.L_268bc:
     s_or_b32 exec_lo, exec_lo, s16
     s_and_not1_b32 s9, s15, exec_lo
     s_and_b32 s8, s8, exec_lo
     s_or_b32 s15, s9, s8
-.L_267d8:
+.L_268cc:
     s_or_b32 exec_lo, exec_lo, s14
     s_and_saveexec_b32 s8, s15
-    s_cbranch_execz .L_267f4
+    s_cbranch_execz .L_268e8
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_267f4:
+.L_268e8:
     s_or_b32 exec_lo, exec_lo, s8
     s_bfe_u32 s9, s78, 0x30004
-    s_ashr_i32 s15, s78, 3
+    s_ashr_i32 s14, s78, 3
     s_and_b32 s8, s78, 15
-    s_lshl_b32 s14, s9, 5
-    s_and_b32 s15, s15, -16
+    s_lshl_b32 s11, s9, 5
+    s_and_b32 s14, s14, -16
     s_cmp_gt_u32 s9, 1
     s_movk_i32 s9, 0xffc0
     s_wait_storecnt 0x0
     s_cselect_b32 s9, s9, 0xc0
-    s_or_b32 s8, s15, s8
+    s_or_b32 s8, s14, s8
     s_barrier_signal 2
     s_add_co_i32 s8, s8, s9
     s_add_co_i32 s9, s78, 0xc0
-    s_add_co_i32 s8, s8, s14
-    s_ashr_i32 s14, s9, 31
+    s_add_co_i32 s8, s8, s11
+    s_ashr_i32 s11, s9, 31
     v_mov_b32_e32 v2, s8
-    s_lshr_b32 s14, s14, 24
+    s_lshr_b32 s11, s11, 24
     s_mov_b32 s8, 0
-    s_add_co_i32 s14, s9, s14
-    s_mov_b32 s57, 0
-    s_and_b32 s14, s14, 0xffffff00
-    s_sub_co_i32 s9, s9, s14
+    s_add_co_i32 s11, s9, s11
+    s_mov_b32 s12, 0
+    s_and_b32 s11, s11, 0xffffff00
+    s_sub_co_i32 s9, s9, s11
     v_cndmask_b32_e64 v18, s9, v2, s6
     v_cndmask_b32_e64 v2, 48, 0xc0, s6
     s_mov_b32 s9, exec_lo
     s_barrier_wait 1
     v_cmpx_lt_i32_e32 v18, v2
-    s_cbranch_execz .L_2715c
+    s_cbranch_execz .L_27248
     ds_load_b32 v2, v195 offset:58800
-    s_mov_b32 s14, 0
+    s_mov_b32 s11, 0
     s_wait_dscnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x200, v2
-    s_cbranch_vccz .L_27158
+    s_cbranch_vccz .L_27244
     v_cndmask_b32_e64 v20, 8, 32, s6
     v_sub_nc_u32_e32 v5, 0, v18
     v_min_i32_e32 v12, 0x7f, v204
@@ -24990,6 +24778,7 @@ body_0:
     v_cndmask_b32_e64 v13, 0, 1, s6
     v_lshlrev_b32_e32 v12, 12, v12
     v_lshl_add_u32 v9, v9, 2, 0xa00
+    s_mov_b64 s[12:13], s[20:21]
     v_sub_nc_u32_e32 v3, v3, v13
     v_add3_u32 v8, 0x200, v8, v12
     v_lshl_add_u32 v12, v3, 12, v9
@@ -25008,9 +24797,7 @@ body_0:
     s_barrier_wait 1
     ds_load_2addr_b32 v[86:87], v4 offset0:124 offset1:125
     ds_load_2addr_b32 v[54:55], v3 offset0:124 offset1:125
-    s_clause 0x1
     s_load_b256 s[16:23], s[74:75], 0xd0 nv
-    s_load_b64 s[12:13], s[74:75], 0x138 nv
     v_lshl_add_u32 v3, v247, 6, 0x200
     s_wait_dscnt 0x1
     v_ashrrev_i32_e32 v5, 31, v86
@@ -25091,16 +24878,16 @@ body_0:
     v_pk_fma_f32 v[62:63], v[64:65], v[36:37], v[62:63]
     v_add_f32_e32 v61, v62, v63
     v_permlanex16_b32 v62, v61, s24, 0xfedcba98
-    s_and_saveexec_b32 s14, vcc_lo
-    s_cbranch_execz .L_26d48
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .L_26e34
     v_add_nc_u32_e32 v63, v59, v58
     v_add_f32_e32 v61, v61, v62
     v_lshl_add_u32 v62, v58, 2, 0
     v_cmp_lt_i32_e64 s6, v63, v54
     v_cndmask_b32_e64 v61, 0xff800000, v61, s6
     ds_store_b32 v62, v61 offset:65008
-.L_26d48:
-    s_or_b32 exec_lo, exec_lo, s14
+.L_26e34:
+    s_or_b32 exec_lo, exec_lo, s11
     v_add3_u32 v60, v60, v247, 0x80
     s_wait_loadcnt 0x3
     v_wmma_scale_f32_16x16x128_f8f6f4 v[62:69], v[10:17], v[26:33], 0, v52, v51 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
@@ -25144,16 +24931,16 @@ body_0:
     v_pk_fma_f32 v[62:63], v[64:65], v[36:37], v[62:63]
     v_add_f32_e32 v55, v62, v63
     v_permlanex16_b32 v61, v55, s24, 0xfedcba98
-    s_and_saveexec_b32 s14, vcc_lo
-    s_cbranch_execz .L_26ed4
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .L_26fc0
     v_add_nc_u32_e32 v62, v59, v60
     v_add_f32_e32 v55, v55, v61
     v_lshl_add_u32 v61, v60, 2, 0
     v_cmp_lt_i32_e64 s6, v62, v54
     v_cndmask_b32_e64 v55, 0xff800000, v55, s6
     ds_store_b32 v61, v55 offset:65008
-.L_26ed4:
-    s_or_b32 exec_lo, exec_lo, s14
+.L_26fc0:
+    s_or_b32 exec_lo, exec_lo, s11
     s_wait_loadcnt 0x3
     v_wmma_scale_f32_16x16x128_f8f6f4 v[62:69], v[10:17], v[18:25], 0, v52, v50 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
     v_nop
@@ -25185,8 +24972,8 @@ body_0:
     v_pk_fma_f32 v[18:19], v[22:23], v[36:37], v[18:19]
     v_add_f32_e32 v18, v18, v19
     v_permlanex16_b32 v19, v18, s24, 0xfedcba98
-    s_and_saveexec_b32 s14, vcc_lo
-    s_cbranch_execz .L_27010
+    s_and_saveexec_b32 s11, vcc_lo
+    s_cbranch_execz .L_270fc
     v_or_b32_e32 v20, 0x100, v58
     v_add_f32_e32 v18, v18, v19
     v_add_nc_u32_e32 v21, v59, v20
@@ -25194,8 +24981,8 @@ body_0:
     v_cmp_lt_i32_e64 s6, v21, v54
     v_cndmask_b32_e64 v18, 0xff800000, v18, s6
     ds_store_b32 v19, v18 offset:65008
-.L_27010:
-    s_or_b32 exec_lo, exec_lo, s14
+.L_270fc:
+    s_or_b32 exec_lo, exec_lo, s11
     s_wait_loadcnt 0x0
     v_wmma_scale_f32_16x16x128_f8f6f4 v[18:25], v[10:17], v[26:33], 0, v52, v51 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
     v_nop
@@ -25228,7 +25015,7 @@ body_0:
     v_add_f32_e32 v2, v2, v3
     v_permlanex16_b32 v3, v2, s24, 0xfedcba98
     s_and_saveexec_b32 s6, vcc_lo
-    s_cbranch_execz .L_27144
+    s_cbranch_execz .L_27230
     v_add_nc_u32_e32 v4, 0x100, v60
     v_add_f32_e32 v2, v2, v3
     v_add_nc_u32_e32 v5, v59, v4
@@ -25236,50 +25023,32 @@ body_0:
     v_cmp_lt_i32_e32 vcc_lo, v5, v54
     v_cndmask_b32_e32 v2, 0xff800000, v2, vcc_lo
     ds_store_b32 v3, v2 offset:65008
-.L_27144:
+.L_27230:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_dscnt 0x0
     s_barrier_signal 2
-    s_mov_b32 s14, -1
+    s_mov_b32 s11, -1
     s_barrier_wait 1
-.L_27158:
-    s_and_b32 s57, s14, exec_lo
-.L_2715c:
+.L_27244:
+    s_and_b32 s12, s11, exec_lo
+.L_27248:
     s_or_b32 exec_lo, exec_lo, s9
-.L_27160:
+.L_2724c:
     s_and_b32 vcc_lo, exec_lo, s8
     s_movk_i32 s6, 0xc0
-    s_cbranch_vccz .L_2b400
+    s_cbranch_vccz .L_2b4b4
     v_cmp_gt_i32_e64 s6, 6, v204
     v_max_i32_e32 v2, v56, v57
     s_mov_b32 s7, -1
-.if RANK == 0
-    v_writelane_b32 v254, s6, 29
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s6, 30
-.endif
-    v_cmp_lt_i32_e32 vcc_lo, 0x2000, v2
+    s_mov_b32 s13, exec_lo
+    v_writelane_b32 v254, s6, 28
+    v_cmpx_lt_i32_e32 0x2000, v2
+    s_cbranch_execz .L_2b4ac
     s_mov_b32 s6, exec_lo
-.if RANK == 0
-    v_writelane_b32 v254, s6, 30
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s6, 31
-.endif
-    s_and_b32 s6, s6, vcc_lo
-    s_mov_b32 exec_lo, s6
-    s_cbranch_execz .L_2b3f0
-    s_mov_b32 s6, exec_lo
-.if RANK == 0
-    v_readlane_b32 s7, v254, 29
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s7, v254, 30
-.endif
+    v_readlane_b32 s7, v254, 28
     s_and_b32 s7, s6, s7
     s_mov_b32 exec_lo, s7
-    s_cbranch_execz .L_271e8
+    s_cbranch_execz .L_272c4
     s_load_b128 s[20:23], s[74:75], 0xc0 nv
     v_add_nc_u32_e32 v4, 0, v223
     s_wait_kmcnt 0x0
@@ -25287,7 +25056,7 @@ body_0:
     s_wait_loadcnt 0x0
     v_max_i32_e32 v3, 0, v2
     ds_store_2addr_stride64_b32 v4, v3, v2 offset0:135 offset1:136
-.L_271e8:
+.L_272c4:
     s_or_b32 exec_lo, exec_lo, s6
     s_load_b128 s[20:23], s[74:75], 0xc0 nv
     v_lshlrev_b32_e32 v149, 4, v1
@@ -25302,7 +25071,7 @@ body_0:
     v_mov_b32_e32 v2, v204
     v_ashrrev_i32_e32 v3, 31, v2
     s_clause 0x1
-    s_load_b128 s[12:15], s[74:75], 0xa8 nv
+    s_load_b128 s[36:39], s[74:75], 0xa8 nv
     s_load_b256 s[16:23], s[74:75], 0xd0 nv
     v_lshrrev_b32_e32 v3, 27, v3
     v_add_nc_u32_e32 v3, v2, v3
@@ -25383,7 +25152,7 @@ body_0:
     s_wait_kmcnt 0x0
     s_abs_i32 s63, s18
     s_and_b32 s8, s6, s5
-    s_ashr_i32 s11, s18, 31
+    s_ashr_i32 s57, s18, 31
     v_sub_nc_u32_e32 v147, v7, v4
     v_add_nc_u32_e32 v4, -1, v146
     v_sub_nc_u32_e32 v7, v6, v147
@@ -25414,7 +25183,7 @@ body_0:
     v_cmp_ne_u32_e64 s6, v7, v10
     s_and_b32 s6, s6, s7
     v_sub_co_ci_u32_e64 v7, null, v9, v8, s6
-    s_bfe_i64 s[6:7], s[14:15], 0x200000
+    s_bfe_i64 s[6:7], s[38:39], 0x200000
     v_mul_u64_e32 v[128:129], s[6:7], v[194:195]
     s_cvt_f32_u32 s6, s63
     v_max_i32_e32 v7, 0, v7
@@ -25432,7 +25201,7 @@ body_0:
     s_mul_i32 s6, s6, s20
     v_max_i32_e32 v8, v8, v5
     s_mul_hi_u32 s6, s20, s6
-    v_xor_b32_e32 v7, s11, v7
+    v_xor_b32_e32 v7, s57, v7
     s_add_co_i32 s20, s20, s6
     v_mul_hi_u32 v9, v8, s20
     v_mul_lo_u32 v10, v9, s63
@@ -25453,7 +25222,7 @@ body_0:
     v_sub_co_ci_u32_e64 v6, null, v8, v7, s6
     v_ashrrev_i32_e32 v7, 31, v6
     v_add_nc_u64_e32 v[6:7], v[128:129], v[6:7]
-    v_lshl_add_u64 v[6:7], v[6:7], 2, s[12:13]
+    v_lshl_add_u64 v[6:7], v[6:7], 2, s[36:37]
     global_load_b32 v8, v[6:7], off
     v_sub_nc_u32_e32 v6, v5, v9
     v_permlanex16_b32 v5, v2, s24, 0xfedcba98
@@ -25492,7 +25261,7 @@ body_0:
     v_sub_nc_u32_e32 v5, 0, v4
     v_ashrrev_i32_e32 v3, 31, v4
     v_max_i32_e32 v5, v5, v4
-    v_xor_b32_e32 v3, s11, v3
+    v_xor_b32_e32 v3, s57, v3
     s_wait_loadcnt 0x0
     v_mad_nc_i64_i32 v[14:15], s18, v8, v[6:7]
     v_mul_hi_u32 v6, v5, s20
@@ -25515,7 +25284,7 @@ body_0:
     v_cmp_lt_u32_e64 s6, 1, v148
     v_ashrrev_i32_e32 v3, 31, v2
     v_add_nc_u64_e32 v[2:3], v[128:129], v[2:3]
-    v_lshl_add_u64 v[2:3], v[2:3], 2, s[12:13]
+    v_lshl_add_u64 v[2:3], v[2:3], 2, s[36:37]
     global_load_b32 v5, v[2:3], off
     v_sub_nc_u32_e32 v2, v4, v6
     v_ashrrev_i32_e32 v3, 31, v2
@@ -25531,7 +25300,7 @@ body_0:
     v_sub_nc_u32_e32 v4, 0, v23
     v_ashrrev_i32_e32 v3, 31, v23
     v_max_i32_e32 v4, v4, v23
-    v_xor_b32_e32 v3, s11, v3
+    v_xor_b32_e32 v3, s57, v3
     v_mul_hi_u32 v5, v4, s20
     v_mul_lo_u32 v6, v5, s63
     v_sub_nc_u32_e32 v4, v4, v6
@@ -25553,7 +25322,7 @@ body_0:
     s_load_b64 s[6:7], s[74:75], 0x138 nv
     v_ashrrev_i32_e32 v3, 31, v2
     v_add_nc_u64_e32 v[2:3], v[128:129], v[2:3]
-    v_lshl_add_u64 v[2:3], v[2:3], 2, s[12:13]
+    v_lshl_add_u64 v[2:3], v[2:3], 2, s[36:37]
     global_load_b32 v25, v[2:3], off
     v_cndmask_b32_e32 v3, v15, v131, vcc_lo
     v_cndmask_b32_e32 v2, v14, v130, vcc_lo
@@ -25567,15 +25336,9 @@ body_0:
     global_load_b128 v[78:81], v[4:5], off offset:32
     global_load_b32 v153, v[2:3], off scope:SCOPE_DEV
     s_get_pc_i64 s[6:7]
-    s_cbranch_scc1 .L_2790c
-.if RANK == 0
-    v_readlane_b32 s8, v254, 3
-    v_readlane_b32 s9, v254, 4
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s8, v254, 4
-    v_readlane_b32 s9, v254, 5
-.endif
+    s_cbranch_scc1 .L_279e8
+    v_readlane_b32 s8, v254, 2
+    v_readlane_b32 s9, v254, 3
     s_mov_b64 s[22:23], 0xffffffffffffff80
     s_load_b64 s[8:9], s[8:9], 0x0 nv
     s_wait_kmcnt 0x0
@@ -25586,11 +25349,11 @@ body_0:
     v_cmp_lt_i64_e32 vcc_lo, s[6:7], v[2:3]
     s_sub_nc_u64 s[8:9], s[8:9], s[6:7]
     s_ashr_i32 s14, s9, 31
-    v_cmp_gt_i64_e64 s21, 0x80000, s[8:9]
+    v_cmp_gt_i64_e64 s11, 0x80000, s[8:9]
     s_lshr_b32 s52, s14, 25
     s_add_nc_u64 s[14:15], s[8:9], s[52:53]
     s_and_b64 s[22:23], s[14:15], s[22:23]
-    s_and_b32 vcc_lo, vcc_lo, s21
+    s_and_b32 vcc_lo, vcc_lo, s11
     s_ashr_i64 s[14:15], s[14:15], 7
     s_cmp_lg_u64 s[8:9], s[22:23]
     s_cselect_b32 s8, -1, 0
@@ -25605,29 +25368,24 @@ body_0:
     v_cndmask_b32_e32 v3, 0, v3, vcc_lo
     v_cndmask_b32_e32 v2, 0, v2, vcc_lo
     v_cmpx_gt_i64_e32 v[2:3], v[204:205]
-    s_cbranch_execz .L_27908
+    s_cbranch_execz .L_279e4
     v_lshlrev_b64_e32 v[2:3], 7, v[204:205]
     v_add_nc_u64_e32 v[2:3], s[6:7], v[2:3]
     global_prefetch_b8 v[2:3], off
-.L_27908:
+.L_279e4:
     s_or_b32 exec_lo, exec_lo, s8
-.L_2790c:
+.L_279e8:
     v_cmp_ne_u32_e64 s6, 0, v148
     s_and_saveexec_b32 s7, s6
-    s_cbranch_execz .L_27db4
+    s_cbranch_execz .L_27e90
     s_mov_b32 s15, 0
     v_mov_b32_e32 v2, v0
     s_mov_b32 s8, exec_lo
-.if RANK == 0
-    v_readlane_b32 s9, v254, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v254, 23
-.endif
+    v_readlane_b32 s9, v254, 21
     s_and_b32 s9, s8, s9
     s_xor_b32 s14, s9, s8
     s_mov_b32 exec_lo, s9
-    s_cbranch_execz .L_27a04
+    s_cbranch_execz .L_27ae0
     s_wait_storecnt 0x0
     s_wait_loadcnt 0x0
     s_barrier_signal 2
@@ -25635,77 +25393,77 @@ body_0:
     s_mov_b32 s15, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_279fc
+    s_cbranch_execz .L_27ad8
     s_mov_b32 s9, exec_lo
     s_mov_b32 s8, exec_lo
     v_mbcnt_lo_u32_b32 v2, s9, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_2798c
+    s_cbranch_execz .L_27a68
     s_bcnt1_i32_b32 s9, s9
     v_mov_b32_e32 v2, s9
     global_atomic_add_u32 v195, v2, s[86:87] offset:4 scope:SCOPE_DEV
-.L_2798c:
+.L_27a68:
     s_or_b32 exec_lo, exec_lo, s8
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_279f8
+    s_cbranch_vccnz .L_27ad4
     s_mov_b64 s[8:9], 0
-.L_279c0:
+.L_27a9c:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
-    v_cmp_lt_u64_e64 s21, 0x8f0d17e, s[8:9]
+    v_cmp_lt_u64_e64 s11, 0x8f0d17e, s[8:9]
     s_add_nc_u64 s[8:9], s[8:9], 1
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_or_b32 s21, s21, vcc_lo
-    s_and_b32 vcc_lo, exec_lo, s21
-    s_cbranch_vccz .L_279c0
-.L_279f8:
+    s_or_b32 s11, s11, vcc_lo
+    s_and_b32 vcc_lo, exec_lo, s11
+    s_cbranch_vccz .L_27a9c
+.L_27ad4:
     s_mov_b32 s8, exec_lo
-.L_279fc:
+.L_27ad8:
     s_or_b32 exec_lo, exec_lo, s15
     s_and_b32 s15, s8, exec_lo
-.L_27a04:
+.L_27ae0:
     s_and_not1_saveexec_b32 s14, s14
-    s_cbranch_execz .L_27a90
+    s_cbranch_execz .L_27b6c
     s_mov_b32 s8, s15
     s_mov_b32 s21, exec_lo
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_27a80
+    s_cbranch_execz .L_27b5c
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:32 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 31, v2
-    s_cbranch_vccnz .L_27a7c
+    s_cbranch_vccnz .L_27b58
     s_mov_b64 s[8:9], 0
-.L_27a48:
+.L_27b24:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:32 scope:SCOPE_DEV
-    v_cmp_lt_u64_e64 s22, 0x8f0d17e, s[8:9]
+    v_cmp_lt_u64_e64 s11, 0x8f0d17e, s[8:9]
     s_add_nc_u64 s[8:9], s[8:9], 1
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 31, v2
-    s_or_b32 s22, s22, vcc_lo
-    s_and_b32 vcc_lo, exec_lo, s22
-    s_cbranch_vccz .L_27a48
-.L_27a7c:
+    s_or_b32 s11, s11, vcc_lo
+    s_and_b32 vcc_lo, exec_lo, s11
+    s_cbranch_vccz .L_27b24
+.L_27b58:
     s_or_b32 s8, s15, exec_lo
-.L_27a80:
+.L_27b5c:
     s_or_b32 exec_lo, exec_lo, s21
     s_and_not1_b32 s9, s15, exec_lo
     s_and_b32 s8, s8, exec_lo
     s_or_b32 s15, s9, s8
-.L_27a90:
+.L_27b6c:
     s_or_b32 exec_lo, exec_lo, s14
     s_and_saveexec_b32 s8, s15
-    s_cbranch_execz .L_27aac
+    s_cbranch_execz .L_27b88
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_27aac:
+.L_27b88:
     s_or_b32 exec_lo, exec_lo, s8
     v_min_i32_e32 v2, 0x2ff, v204
     v_min_i32_e32 v6, 0x2ff, v251
@@ -25836,7 +25594,7 @@ body_0:
     s_wait_loadcnt 0x0
     ds_store_b32 v3, v27
     ds_store_b32 v2, v29 offset:30720
-.L_27db4:
+.L_27e90:
     s_or_b32 exec_lo, exec_lo, s7
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     v_lshl_or_b32 v2, v247, 6, v206
@@ -25852,15 +25610,10 @@ body_0:
     s_bfe_i64 s[14:15], s[38:39], 0x200000
     s_barrier_wait 1
     s_mov_b32 s7, exec_lo
-.if RANK == 0
-    v_writelane_b32 v255, s7, 11
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s7, 12
-.endif
+    v_writelane_b32 v255, s7, 10
     s_and_b32 s6, s7, s6
     s_mov_b32 exec_lo, s6
-    s_cbranch_execz .L_2b3d0
+    s_cbranch_execz .L_2b48c
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     v_or_b32_e32 v3, 32, v239
     v_sub_nc_u32_e32 v4, v23, v24
@@ -25894,33 +25647,18 @@ body_0:
     s_sub_co_ci_u32 s21, s9, 0
     s_lshl_b32 s8, s42, 1
     s_lshl_b32 s15, s42, 2
-.if RANK == 0
-    v_writelane_b32 v254, s8, 31
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s8, 0
-.endif
+    v_writelane_b32 v254, s8, 30
     s_lshl_b32 s8, s21, 1
     s_and_b32 s22, vcc_lo, s7
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s8, 10
-    s_mul_i32 s8, s42, 3
     v_writelane_b32 v255, s8, 8
+    s_mul_i32 s8, s42, 3
+    v_writelane_b32 v255, s8, 6
     s_lshl_b32 s8, s21, 2
-    v_writelane_b32 v255, s8, 11
-    s_mul_i32 s8, s42, 5
-.endif
     v_writelane_b32 v255, s8, 9
-.if RANK == 0
-    s_mul_i32 s8, s42, 3
-    v_writelane_b32 v255, s8, 7
-    s_lshl_b32 s8, s21, 2
-    v_writelane_b32 v255, s8, 10
     s_mul_i32 s8, s42, 5
-    v_writelane_b32 v255, s8, 8
-.endif
-    s_branch .L_27f2c
-.L_27efc:
+    v_writelane_b32 v255, s8, 7
+    s_branch .L_28008
+.L_27fd8:
     s_or_b32 exec_lo, exec_lo, s8
     v_sub_nc_u32_e32 v2, v156, v157
     v_cmp_eq_u32_e64 s8, s62, v148
@@ -25930,9 +25668,9 @@ body_0:
     s_or_b32 s35, s8, s35
     v_mad_nc_i64_i32 v[4:5], s14, v158, v[2:3]
     s_and_not1_b32 exec_lo, exec_lo, s35
-    s_cbranch_execz .L_2b3d0
-.L_27f2c:
-    s_load_b64 s[12:13], s[74:75], 0x138 nv
+    s_cbranch_execz .L_2b48c
+.L_28008:
+    s_load_b64 s[10:11], s[74:75], 0x138 nv
     s_add_co_i32 s62, s25, 1
     v_mov_b64_e32 v[138:139], v[4:5]
     v_cmp_lt_u32_e64 s9, s62, v152
@@ -25948,7 +25686,7 @@ body_0:
     v_lshlrev_b64_e32 v[4:5], 6, v[2:3]
     v_add_nc_u64_e32 v[4:5], v[4:5], v[136:137]
     s_wait_kmcnt 0x0
-    v_lshl_add_u64 v[2:3], v[2:3], 2, s[12:13]
+    v_lshl_add_u64 v[2:3], v[2:3], 2, s[10:11]
     s_clause 0x1
     global_load_b128 v[74:77], v[4:5], off
     global_load_b128 v[78:81], v[4:5], off offset:32
@@ -25967,7 +25705,7 @@ body_0:
     v_sub_nc_u32_e32 v4, 0, v156
     v_ashrrev_i32_e32 v3, 31, v156
     v_max_i32_e32 v4, v4, v156
-    v_xor_b32_e32 v3, s11, v3
+    v_xor_b32_e32 v3, s57, v3
     v_mul_hi_u32 v5, v4, s20
     v_mul_lo_u32 v6, v5, s63
     v_sub_nc_u32_e32 v4, v4, v6
@@ -25990,17 +25728,17 @@ body_0:
     v_lshl_add_u64 v[2:3], v[2:3], 2, s[16:17]
     global_load_b32 v158, v[2:3], off
     s_and_saveexec_b32 s34, s8
-    s_cbranch_execz .L_281a8
+    s_cbranch_execz .L_28284
     v_min_i32_e32 v2, s25, v155
     v_mad_u32 v2, v2, v146, v147
     v_lshl_add_u32 v2, v2, 7, 0x80
     v_cmp_gt_i32_e64 s9, v2, v154
     s_and_b32 s9, s5, s9
-    s_and_saveexec_b32 s94, s9
-    s_cbranch_execz .L_28160
+    s_and_saveexec_b32 s23, s9
+    s_cbranch_execz .L_2823c
+    s_mov_b32 s11, 0
     s_mov_b32 s52, 0
-    s_mov_b32 s23, 0
-.L_280c4:
+.L_281a0:
     global_load_b64 v[2:3], v[132:133], off scope:SCOPE_SYS
     global_load_b64 v[4:5], v[134:135], off scope:SCOPE_SYS
 
@@ -26010,10 +25748,10 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e64 s10, s71, v5
     s_or_b32 s9, s9, s10
-    s_add_co_i32 s10, s52, 1
+    s_add_co_i32 s10, s11, 1
     v_cndmask_b32_e64 v2, 0, 1, s9
-    s_cmp_gt_u32 s52, 0x3fffffe
-    s_cselect_b32 s52, -1, 0
+    s_cmp_gt_u32 s11, 0x3fffffe
+    s_cselect_b32 s11, -1, 0
     v_max_i32_dpp v2, v2, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_max_i32_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_max_i32_dpp v2, v2, v2 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
@@ -26021,24 +25759,24 @@ body_0:
     v_permlanex16_b32 v3, v2, s24, 0xfedcba98
     v_max_i32_e32 v2, v2, v3
     v_cmp_eq_u32_e64 s9, 0, v2
-    s_or_b32 s9, s52, s9
-    s_mov_b32 s52, s10
+    s_or_b32 s9, s11, s9
+    s_mov_b32 s11, s10
     s_and_b32 s9, exec_lo, s9
-    s_or_b32 s23, s9, s23
-    s_and_not1_b32 exec_lo, exec_lo, s23
-    s_cbranch_execnz .L_280c4
-.L_28160:
-    s_or_b32 exec_lo, exec_lo, s94
-    s_load_b64 s[12:13], s[74:75], 0x138 nv
+    s_or_b32 s52, s9, s52
+    s_and_not1_b32 exec_lo, exec_lo, s52
+    s_cbranch_execnz .L_281a0
+.L_2823c:
+    s_or_b32 exec_lo, exec_lo, s23
+    s_load_b64 s[10:11], s[74:75], 0x138 nv
     v_lshlrev_b64_e32 v[2:3], 6, v[14:15]
     v_add_nc_u64_e32 v[2:3], v[2:3], v[136:137]
     s_wait_kmcnt 0x0
-    v_lshl_add_u64 v[4:5], v[14:15], 2, s[12:13]
+    v_lshl_add_u64 v[4:5], v[14:15], 2, s[10:11]
     s_clause 0x1
     global_load_b128 v[66:69], v[2:3], off
     global_load_b128 v[70:73], v[2:3], off offset:32
     global_load_b32 v86, v[4:5], off scope:SCOPE_DEV
-.L_281a8:
+.L_28284:
     s_or_b32 exec_lo, exec_lo, s34
     v_mad_u32 v159, s25, v146, v147
     v_lshrrev_b32_e32 v2, 25, v159
@@ -26370,42 +26108,42 @@ body_0:
     v_lshl_add_u32 v4, v159, 7, v85
     s_and_saveexec_b32 s10, s8
     s_xor_b32 s10, exec_lo, s10
-    s_cbranch_execz .L_29420
+    s_cbranch_execz .L_294fc
     ds_load_2addr_stride64_b32 v[8:9], v195 offset0:135 offset1:136
     s_wait_dscnt 0x0
     v_readfirstlane_b32 s8, v8
-    v_readfirstlane_b32 s94, v9
+    v_readfirstlane_b32 s23, v9
     s_cmp_gt_i32 s8, 0x200
     s_cselect_b32 s9, -1, 0
     s_addk_co_i32 s8, 0x7f
     s_and_b32 s25, vcc_lo, s9
-    s_ashr_i32 s23, s8, 31
-    s_lshr_b32 s23, s23, 25
-    s_add_co_i32 s23, s8, s23
-    s_and_b32 s9, s23, 0xffffff80
-    s_ashr_i32 s23, s23, 7
+    s_ashr_i32 s11, s8, 31
+    s_lshr_b32 s11, s11, 25
+    s_add_co_i32 s11, s8, s11
+    s_and_b32 s9, s11, 0xffffff80
+    s_ashr_i32 s11, s11, 7
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s8, s23, 0
+    s_sub_co_ci_u32 s8, s11, 0
     v_cmp_lt_i32_e64 s9, v4, v8
     s_lshl_b32 s8, s8, 7
     v_cmp_gt_i32_e64 s8, s8, v4
     v_cndmask_b32_e64 v8, 0xff800000, v3, s9
     s_and_b32 s9, s25, s8
     s_and_saveexec_b32 s8, s9
-    s_cbranch_execz .L_28b28
+    s_cbranch_execz .L_28c04
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     s_wait_kmcnt 0x0
     global_store_b32 v4, v8, s[40:41] scale_offset scope:SCOPE_DEV
-.L_28b28:
+.L_28c04:
     s_or_b32 exec_lo, exec_lo, s8
     v_ashrrev_i32_e32 v3, 31, v4
     v_lshrrev_b32_e32 v3, 29, v3
     s_and_saveexec_b32 s34, s6
-    s_cbranch_execz .L_28c14
+    s_cbranch_execz .L_28cf0
     v_add_nc_u32_e32 v5, v4, v3
     v_cmp_gt_i32_e64 s9, 0, v4
     v_max_num_f32_e32 v8, v8, v8
@@ -26417,24 +26155,24 @@ body_0:
     s_and_b32 s8, s9, s8
     v_maximum_f32_e64_dpp v8, v8, v8 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_subrev_co_ci_u32_e64 v5, null, 0, v9, s8
-    s_add_co_i32 s8, s94, 7
+    s_add_co_i32 s8, s23, 7
     s_ashr_i32 s9, s8, 31
     v_mov_b32_dpp v9, v8 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_lshr_b32 s9, s9, 29
     s_add_co_i32 s9, s8, s9
-    s_ashr_i32 s23, s9, 3
+    s_ashr_i32 s11, s9, 3
     s_and_b32 s9, s9, -8
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s9, s23, 0
+    s_sub_co_ci_u32 s9, s11, 0
     v_cmp_gt_i32_e64 s8, s9, v5
     s_and_b32 s8, s7, s8
     s_and_b32 s8, s25, s8
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_28c14
+    s_cbranch_execz .L_28cf0
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     s_add_co_i32 s9, s9, -1
     v_maximumminimum_f32 v8, v8, v9, 0x7f7fffff
@@ -26442,43 +26180,43 @@ body_0:
     v_cndmask_b32_e64 v8, 0x7f800000, v8, s8
     s_wait_kmcnt 0x0
     global_store_b32 v5, v8, s[16:17] scale_offset scope:SCOPE_DEV
-.L_28c14:
+.L_28cf0:
     s_or_b32 exec_lo, exec_lo, s34
     v_add_nc_u32_e64 v5, 4, 0
     ds_load_2addr_stride64_b32 v[8:9], v5 offset0:135 offset1:136
     s_wait_dscnt 0x0
     v_readfirstlane_b32 s8, v8
-    v_readfirstlane_b32 s94, v9
+    v_readfirstlane_b32 s23, v9
     s_cmp_gt_i32 s8, 0x200
     s_cselect_b32 s9, -1, 0
     s_addk_co_i32 s8, 0x7f
     s_and_b32 s25, vcc_lo, s9
-    s_ashr_i32 s23, s8, 31
-    s_lshr_b32 s23, s23, 25
-    s_add_co_i32 s23, s8, s23
-    s_and_b32 s9, s23, 0xffffff80
-    s_ashr_i32 s23, s23, 7
+    s_ashr_i32 s11, s8, 31
+    s_lshr_b32 s11, s11, 25
+    s_add_co_i32 s11, s8, s11
+    s_and_b32 s9, s11, 0xffffff80
+    s_ashr_i32 s11, s11, 7
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s8, s23, 0
+    s_sub_co_ci_u32 s8, s11, 0
     v_cmp_lt_i32_e64 s9, v4, v8
     s_lshl_b32 s8, s8, 7
     v_cmp_gt_i32_e64 s8, s8, v4
     v_cndmask_b32_e64 v8, 0xff800000, v141, s9
     s_and_b32 s9, s25, s8
     s_and_saveexec_b32 s8, s9
-    s_cbranch_execz .L_28cc0
+    s_cbranch_execz .L_28d9c
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     s_wait_kmcnt 0x0
     v_add_nc_u32_e32 v5, s42, v4
     global_store_b32 v5, v8, s[40:41] scale_offset scope:SCOPE_DEV
-.L_28cc0:
+.L_28d9c:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s34, s6
-    s_cbranch_execz .L_28da8
+    s_cbranch_execz .L_28e84
     v_add_nc_u32_e32 v5, v4, v3
     v_cmp_gt_i32_e64 s9, 0, v4
     v_max_num_f32_e32 v8, v8, v8
@@ -26490,24 +26228,24 @@ body_0:
     s_and_b32 s8, s9, s8
     v_maximum_f32_e64_dpp v8, v8, v8 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_subrev_co_ci_u32_e64 v5, null, 0, v9, s8
-    s_add_co_i32 s8, s94, 7
+    s_add_co_i32 s8, s23, 7
     s_ashr_i32 s9, s8, 31
     v_mov_b32_dpp v9, v8 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_lshr_b32 s9, s9, 29
     s_add_co_i32 s9, s8, s9
-    s_ashr_i32 s23, s9, 3
+    s_ashr_i32 s11, s9, 3
     s_and_b32 s9, s9, -8
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s9, s23, 0
+    s_sub_co_ci_u32 s9, s11, 0
     v_cmp_gt_i32_e64 s8, s9, v5
     s_and_b32 s8, s7, s8
     s_and_b32 s8, s25, s8
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_28da8
+    s_cbranch_execz .L_28e84
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     s_add_co_i32 s9, s9, -1
     v_maximumminimum_f32 v8, v8, v9, 0x7f7fffff
@@ -26516,49 +26254,44 @@ body_0:
     v_cndmask_b32_e64 v8, 0x7f800000, v8, s8
     s_wait_kmcnt 0x0
     global_store_b32 v5, v8, s[16:17] scale_offset scope:SCOPE_DEV
-.L_28da8:
+.L_28e84:
     s_or_b32 exec_lo, exec_lo, s34
     v_add_nc_u32_e64 v5, 8, 0
     ds_load_2addr_stride64_b32 v[8:9], v5 offset0:135 offset1:136
     s_wait_dscnt 0x0
     v_readfirstlane_b32 s8, v8
-    v_readfirstlane_b32 s94, v9
+    v_readfirstlane_b32 s23, v9
     s_cmp_gt_i32 s8, 0x200
     s_cselect_b32 s9, -1, 0
     s_addk_co_i32 s8, 0x7f
     s_and_b32 s25, vcc_lo, s9
-    s_ashr_i32 s23, s8, 31
-    s_lshr_b32 s23, s23, 25
-    s_add_co_i32 s23, s8, s23
-    s_and_b32 s9, s23, 0xffffff80
-    s_ashr_i32 s23, s23, 7
+    s_ashr_i32 s11, s8, 31
+    s_lshr_b32 s11, s11, 25
+    s_add_co_i32 s11, s8, s11
+    s_and_b32 s9, s11, 0xffffff80
+    s_ashr_i32 s11, s11, 7
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s8, s23, 0
+    s_sub_co_ci_u32 s8, s11, 0
     v_cmp_lt_i32_e64 s9, v4, v8
     s_lshl_b32 s8, s8, 7
     v_cmp_gt_i32_e64 s8, s8, v4
     v_cndmask_b32_e64 v8, 0xff800000, v140, s9
     s_and_b32 s9, s25, s8
     s_and_saveexec_b32 s8, s9
-    s_cbranch_execz .L_28e5c
+    s_cbranch_execz .L_28f38
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
-.if RANK == 0
-    v_readlane_b32 s9, v254, 31
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v255, 0
-.endif
+    v_readlane_b32 s9, v254, 30
     v_add_nc_u32_e32 v5, s9, v4
     s_wait_kmcnt 0x0
     global_store_b32 v5, v8, s[40:41] scale_offset scope:SCOPE_DEV
-.L_28e5c:
+.L_28f38:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s34, s6
-    s_cbranch_execz .L_28f4c
+    s_cbranch_execz .L_29028
     v_add_nc_u32_e32 v5, v4, v3
     v_cmp_gt_i32_e64 s9, 0, v4
     v_max_num_f32_e32 v8, v8, v8
@@ -26570,81 +26303,71 @@ body_0:
     s_and_b32 s8, s9, s8
     v_maximum_f32_e64_dpp v8, v8, v8 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_subrev_co_ci_u32_e64 v5, null, 0, v9, s8
-    s_add_co_i32 s8, s94, 7
+    s_add_co_i32 s8, s23, 7
     s_ashr_i32 s9, s8, 31
     v_mov_b32_dpp v9, v8 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_lshr_b32 s9, s9, 29
     s_add_co_i32 s9, s8, s9
-    s_ashr_i32 s23, s9, 3
+    s_ashr_i32 s11, s9, 3
     s_and_b32 s9, s9, -8
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s9, s23, 0
+    s_sub_co_ci_u32 s9, s11, 0
     v_cmp_gt_i32_e64 s8, s9, v5
     s_and_b32 s8, s7, s8
     s_and_b32 s8, s25, s8
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_28f4c
+    s_cbranch_execz .L_29028
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     s_add_co_i32 s9, s9, -1
     v_maximumminimum_f32 v8, v8, v9, 0x7f7fffff
     v_cmp_ne_u32_e64 s8, s9, v5
     v_cndmask_b32_e64 v8, 0x7f800000, v8, s8
-.if RANK == 0
-    v_readlane_b32 s8, v255, 9
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s8, v255, 10
-.endif
+    v_readlane_b32 s8, v255, 8
     v_add_nc_u32_e32 v5, s8, v5
     s_wait_kmcnt 0x0
     global_store_b32 v5, v8, s[16:17] scale_offset scope:SCOPE_DEV
-.L_28f4c:
+.L_29028:
     s_or_b32 exec_lo, exec_lo, s34
     v_add_nc_u32_e64 v5, 12, 0
     ds_load_2addr_stride64_b32 v[8:9], v5 offset0:135 offset1:136
     s_wait_dscnt 0x0
     v_readfirstlane_b32 s8, v8
-    v_readfirstlane_b32 s94, v9
+    v_readfirstlane_b32 s23, v9
     s_cmp_gt_i32 s8, 0x200
     s_cselect_b32 s9, -1, 0
     s_addk_co_i32 s8, 0x7f
     s_and_b32 s25, vcc_lo, s9
-    s_ashr_i32 s23, s8, 31
-    s_lshr_b32 s23, s23, 25
-    s_add_co_i32 s23, s8, s23
-    s_and_b32 s9, s23, 0xffffff80
-    s_ashr_i32 s23, s23, 7
+    s_ashr_i32 s11, s8, 31
+    s_lshr_b32 s11, s11, 25
+    s_add_co_i32 s11, s8, s11
+    s_and_b32 s9, s11, 0xffffff80
+    s_ashr_i32 s11, s11, 7
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s8, s23, 0
+    s_sub_co_ci_u32 s8, s11, 0
     v_cmp_lt_i32_e64 s9, v4, v8
     s_lshl_b32 s8, s8, 7
     v_cmp_gt_i32_e64 s8, s8, v4
     v_cndmask_b32_e64 v7, 0xff800000, v7, s9
     s_and_b32 s9, s25, s8
     s_and_saveexec_b32 s8, s9
-    s_cbranch_execz .L_29000
+    s_cbranch_execz .L_290dc
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
-.if RANK == 0
-    v_readlane_b32 s9, v255, 7
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v255, 8
-.endif
+    v_readlane_b32 s9, v255, 6
     v_add_nc_u32_e32 v5, s9, v4
     s_wait_kmcnt 0x0
     global_store_b32 v5, v7, s[40:41] scale_offset scope:SCOPE_DEV
-.L_29000:
+.L_290dc:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s34, s6
-    s_cbranch_execz .L_290ec
+    s_cbranch_execz .L_291c8
     v_add_nc_u32_e32 v5, v4, v3
     v_cmp_gt_i32_e64 s9, 0, v4
     v_max_num_f32_e32 v7, v7, v7
@@ -26656,24 +26379,24 @@ body_0:
     s_and_b32 s8, s9, s8
     v_maximum_f32_e64_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_subrev_co_ci_u32_e64 v5, null, 0, v8, s8
-    s_add_co_i32 s8, s94, 7
+    s_add_co_i32 s8, s23, 7
     s_ashr_i32 s9, s8, 31
     v_mov_b32_dpp v8, v7 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_lshr_b32 s9, s9, 29
     s_add_co_i32 s9, s8, s9
-    s_ashr_i32 s23, s9, 3
+    s_ashr_i32 s11, s9, 3
     s_and_b32 s9, s9, -8
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s9, s23, 0
+    s_sub_co_ci_u32 s9, s11, 0
     v_cmp_gt_i32_e64 s8, s9, v5
     s_and_b32 s8, s7, s8
     s_and_b32 s8, s25, s8
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_290ec
+    s_cbranch_execz .L_291c8
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     s_add_co_i32 s9, s9, -1
     v_maximumminimum_f32 v7, v7, v8, 0x7f7fffff
@@ -26683,43 +26406,43 @@ body_0:
     v_add_nc_u32_e32 v5, s8, v5
     s_wait_kmcnt 0x0
     global_store_b32 v5, v7, s[16:17] scale_offset scope:SCOPE_DEV
-.L_290ec:
+.L_291c8:
     s_or_b32 exec_lo, exec_lo, s34
     v_add_nc_u32_e64 v5, 16, 0
     ds_load_2addr_stride64_b32 v[8:9], v5 offset0:135 offset1:136
     s_wait_dscnt 0x0
     v_readfirstlane_b32 s8, v8
-    v_readfirstlane_b32 s94, v9
+    v_readfirstlane_b32 s23, v9
     s_cmp_gt_i32 s8, 0x200
     s_cselect_b32 s9, -1, 0
     s_addk_co_i32 s8, 0x7f
     s_and_b32 s25, vcc_lo, s9
-    s_ashr_i32 s23, s8, 31
-    s_lshr_b32 s23, s23, 25
-    s_add_co_i32 s23, s8, s23
-    s_and_b32 s9, s23, 0xffffff80
-    s_ashr_i32 s23, s23, 7
+    s_ashr_i32 s11, s8, 31
+    s_lshr_b32 s11, s11, 25
+    s_add_co_i32 s11, s8, s11
+    s_and_b32 s9, s11, 0xffffff80
+    s_ashr_i32 s11, s11, 7
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s8, s23, 0
+    s_sub_co_ci_u32 s8, s11, 0
     v_cmp_lt_i32_e64 s9, v4, v8
     s_lshl_b32 s8, s8, 7
     v_cmp_gt_i32_e64 s8, s8, v4
     v_cndmask_b32_e64 v6, 0xff800000, v6, s9
     s_and_b32 s9, s25, s8
     s_and_saveexec_b32 s8, s9
-    s_cbranch_execz .L_29198
+    s_cbranch_execz .L_29274
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     v_add_nc_u32_e32 v5, s15, v4
     s_wait_kmcnt 0x0
     global_store_b32 v5, v6, s[40:41] scale_offset scope:SCOPE_DEV
-.L_29198:
+.L_29274:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s34, s6
-    s_cbranch_execz .L_29288
+    s_cbranch_execz .L_29364
     v_add_nc_u32_e32 v5, v4, v3
     v_cmp_gt_i32_e64 s9, 0, v4
     v_max_num_f32_e32 v6, v6, v6
@@ -26731,82 +26454,72 @@ body_0:
     s_and_b32 s8, s9, s8
     v_maximum_f32_e64_dpp v6, v6, v6 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_subrev_co_ci_u32_e64 v5, null, 0, v7, s8
-    s_add_co_i32 s8, s94, 7
+    s_add_co_i32 s8, s23, 7
     s_ashr_i32 s9, s8, 31
     v_mov_b32_dpp v7, v6 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_lshr_b32 s9, s9, 29
     s_add_co_i32 s9, s8, s9
-    s_ashr_i32 s23, s9, 3
+    s_ashr_i32 s11, s9, 3
     s_and_b32 s9, s9, -8
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s9, s23, 0
+    s_sub_co_ci_u32 s9, s11, 0
     v_cmp_gt_i32_e64 s8, s9, v5
     s_and_b32 s8, s7, s8
     s_and_b32 s8, s25, s8
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_29288
+    s_cbranch_execz .L_29364
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     s_add_co_i32 s9, s9, -1
     v_maximumminimum_f32 v6, v6, v7, 0x7f7fffff
     v_cmp_ne_u32_e64 s8, s9, v5
     v_cndmask_b32_e64 v6, 0x7f800000, v6, s8
-.if RANK == 0
-    v_readlane_b32 s8, v255, 10
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s8, v255, 11
-.endif
+    v_readlane_b32 s8, v255, 9
     v_add_nc_u32_e32 v5, s8, v5
     s_wait_kmcnt 0x0
     global_store_b32 v5, v6, s[16:17] scale_offset scope:SCOPE_DEV
-.L_29288:
+.L_29364:
     s_or_b32 exec_lo, exec_lo, s34
     v_add_nc_u32_e64 v5, 20, 0
     ds_load_2addr_stride64_b32 v[6:7], v5 offset0:135 offset1:136
     s_wait_dscnt 0x0
     v_readfirstlane_b32 s8, v6
-    v_readfirstlane_b32 s94, v7
+    v_readfirstlane_b32 s23, v7
     s_cmp_gt_i32 s8, 0x200
     s_cselect_b32 s9, -1, 0
     s_addk_co_i32 s8, 0x7f
     s_and_b32 s34, vcc_lo, s9
-    s_ashr_i32 s23, s8, 31
-    s_lshr_b32 s23, s23, 25
-    s_add_co_i32 s23, s8, s23
-    s_and_b32 s9, s23, 0xffffff80
-    s_ashr_i32 s23, s23, 7
+    s_ashr_i32 s11, s8, 31
+    s_lshr_b32 s11, s11, 25
+    s_add_co_i32 s11, s8, s11
+    s_and_b32 s9, s11, 0xffffff80
+    s_ashr_i32 s11, s11, 7
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s8, s23, 0
+    s_sub_co_ci_u32 s8, s11, 0
     v_cmp_lt_i32_e64 s9, v4, v6
     s_lshl_b32 s8, s8, 7
     v_cmp_gt_i32_e64 s8, s8, v4
     v_cndmask_b32_e64 v2, 0xff800000, v2, s9
     s_and_b32 s9, s34, s8
     s_and_saveexec_b32 s8, s9
-    s_cbranch_execz .L_2933c
+    s_cbranch_execz .L_29418
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
-.if RANK == 0
-    v_readlane_b32 s9, v255, 8
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v255, 9
-.endif
+    v_readlane_b32 s9, v255, 7
     v_add_nc_u32_e32 v5, s9, v4
     s_wait_kmcnt 0x0
     global_store_b32 v5, v2, s[40:41] scale_offset scope:SCOPE_DEV
-.L_2933c:
+.L_29418:
     s_or_b32 exec_lo, exec_lo, s8
     s_mov_b32 s8, 0
     s_and_saveexec_b32 s25, s6
-    s_cbranch_execz .L_29418
+    s_cbranch_execz .L_294f4
     v_add_nc_u32_e32 v3, v4, v3
     v_cmp_gt_i32_e64 s9, 0, v4
     v_max_num_f32_e32 v2, v2, v2
@@ -26818,39 +26531,39 @@ body_0:
     s_and_b32 s8, s9, s8
     v_maximum_f32_e64_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_subrev_co_ci_u32_e64 v5, null, 0, v5, s8
-    s_add_co_i32 s8, s94, 7
+    s_add_co_i32 s8, s23, 7
     s_ashr_i32 s9, s8, 31
     v_mov_b32_dpp v3, v2 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_lshr_b32 s9, s9, 29
     s_add_co_i32 s9, s8, s9
-    s_ashr_i32 s23, s9, 3
+    s_ashr_i32 s11, s9, 3
     s_and_b32 s9, s9, -8
     s_cmp_lg_u32 s8, s9
     s_cselect_b32 s9, -1, 0
     s_cmp_lt_i32 s8, 0
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, s8, s9
-    s_sub_co_ci_u32 s9, s23, 0
+    s_sub_co_ci_u32 s9, s11, 0
     v_cmp_gt_i32_e64 s8, s9, v5
     s_and_b32 s8, s7, s8
-    s_and_b32 s23, s34, s8
+    s_and_b32 s11, s34, s8
     s_mov_b32 s8, 0
-    s_and_saveexec_b32 s34, s23
+    s_and_saveexec_b32 s23, s11
     s_add_co_i32 s9, s9, -1
     v_maximumminimum_f32 v2, v2, v3, 0x7f7fffff
     v_cmp_ne_u32_e64 s8, s9, v5
     v_cndmask_b32_e64 v8, 0x7f800000, v2, s8
     s_mov_b32 s8, exec_lo
-    s_or_b32 exec_lo, exec_lo, s34
+    s_or_b32 exec_lo, exec_lo, s23
     s_and_b32 s8, s8, exec_lo
-.L_29418:
+.L_294f4:
     s_or_b32 exec_lo, exec_lo, s25
     s_and_b32 s9, s8, exec_lo
-.L_29420:
+.L_294fc:
     s_and_not1_saveexec_b32 s8, s10
-    s_cbranch_execz .L_29684
+    s_cbranch_execz .L_29760
     s_and_saveexec_b32 s10, vcc_lo
-    s_cbranch_execz .L_29498
+    s_cbranch_execz .L_29574
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     s_wait_kmcnt 0x0
     v_add_nc_u32_e32 v5, s42, v4
@@ -26864,11 +26577,11 @@ body_0:
     global_store_b32 v5, v6, s[40:41] scale_offset scope:SCOPE_DEV
     v_add_nc_u32_e32 v5, s42, v5
     global_store_b32 v5, v2, s[40:41] scale_offset scope:SCOPE_DEV
-.L_29498:
+.L_29574:
     s_or_b32 exec_lo, exec_lo, s10
-    s_mov_b32 s23, s9
+    s_mov_b32 s11, s9
     s_and_saveexec_b32 s10, s6
-    s_cbranch_execz .L_29674
+    s_cbranch_execz .L_29750
     v_max_num_f32_e32 v5, v141, v141
     v_max_num_f32_e32 v2, v2, v2
     v_max_num_f32_e32 v3, v3, v3
@@ -26899,9 +26612,9 @@ body_0:
     v_mov_b32_dpp v16, v11 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v13, v7 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v15, v10 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
-    s_mov_b32 s23, s9
+    s_mov_b32 s11, s9
     s_and_saveexec_b32 s25, s22
-    s_cbranch_execz .L_29664
+    s_cbranch_execz .L_29740
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_maximumminimum_f32 v2, v2, v3, 0x7f7fffff
     v_maximumminimum_f32 v3, v7, v13, 0x7f7fffff
@@ -26910,7 +26623,7 @@ body_0:
     v_maximumminimum_f32 v9, v9, v14, 0x7f7fffff
     v_maximumminimum_f32 v11, v11, v16, 0x7f7fffff
     v_maximumminimum_f32 v8, v10, v15, 0x7f7fffff
-    s_or_b32 s23, s9, exec_lo
+    s_or_b32 s11, s9, exec_lo
     s_wait_kmcnt 0x0
     global_store_b32 v5, v3, s[16:17] scale_offset scope:SCOPE_DEV
     v_add_nc_u32_e32 v3, s21, v5
@@ -26921,57 +26634,51 @@ body_0:
     global_store_b32 v2, v9, s[16:17] scale_offset scope:SCOPE_DEV
     v_add_nc_u32_e32 v2, s21, v2
     global_store_b32 v2, v11, s[16:17] scale_offset scope:SCOPE_DEV
-.L_29664:
+.L_29740:
     s_or_b32 exec_lo, exec_lo, s25
-    s_and_not1_b32 s25, s9, exec_lo
-    s_and_b32 s23, s23, exec_lo
-    s_or_b32 s23, s25, s23
-.L_29674:
+    s_and_not1_b32 s23, s9, exec_lo
+    s_and_b32 s11, s11, exec_lo
+    s_or_b32 s11, s23, s11
+.L_29750:
     s_or_b32 exec_lo, exec_lo, s10
     s_and_not1_b32 s9, s9, exec_lo
-    s_and_b32 s10, s23, exec_lo
+    s_and_b32 s10, s11, exec_lo
     s_or_b32 s9, s9, s10
-.L_29684:
+.L_29760:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s8, s9
-    s_cbranch_execz .L_27efc
+    s_cbranch_execz .L_27fd8
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     s_mul_i32 s9, s21, 5
     v_add_nc_u32_e32 v2, s9, v5
     s_wait_kmcnt 0x0
     global_store_b32 v2, v8, s[16:17] scale_offset scope:SCOPE_DEV
-    s_branch .L_27efc
-.L_296b4:
+    s_branch .L_27fd8
+.L_29790:
     s_or_b32 exec_lo, exec_lo, s13
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s3, s2
-    s_cbranch_execz .L_297cc
-    v_lshlrev_b32_e32 v3, 8, v60
-    v_lshlrev_b32_e32 v4, 3, v60
-    v_lshl_add_u32 v3, v69, 5, v3
-    v_add_lshl_u32 v4, v4, v69, 5
-    v_or_b32_e32 v3, 25, v3
-    v_add_nc_u32_e32 v5, 0x2019, v4
-    v_add_nc_u32_e32 v6, 0x4019, v4
-    v_add_nc_u32_e32 v7, 0x6019, v4
-    v_add_nc_u32_e32 v4, 0x8019, v4
-    global_load_b32 v3, v3, s[8:9] scale_offset
-    global_load_b32 v5, v5, s[8:9] scale_offset
-    global_load_b32 v6, v6, s[8:9] scale_offset
-    global_load_b32 v7, v7, s[8:9] scale_offset
+    s_cbranch_execz .L_29888
+    v_mad_u32 v3, 0xa0, v69, v60
+    v_add_nc_u32_e32 v4, 32, v3
+    global_load_b32 v5, v3, s[8:9] scale_offset
+    v_add_nc_u32_e32 v6, 64, v3
+    v_add_nc_u32_e32 v7, 0x60, v3
+    v_add_nc_u32_e32 v3, 0x80, v3
     global_load_b32 v4, v4, s[8:9] scale_offset
+    global_load_b32 v7, v7, s[8:9] scale_offset
+    global_load_b32 v3, v3, s[8:9] scale_offset
+    global_load_b32 v6, v6, s[8:9] scale_offset
     s_wait_loadcnt 0x4
-    v_add_f32_e32 v3, 0, v3
+    v_add_f32_e32 v5, 0, v5
     s_wait_loadcnt 0x3
-    v_add_f32_e32 v3, v5, v3
-    s_wait_loadcnt 0x2
-    v_add_f32_e32 v3, v6, v3
-    s_wait_loadcnt 0x1
-    v_add_f32_e32 v3, v7, v3
+    v_add_f32_e32 v4, v4, v5
     s_wait_loadcnt 0x0
-    v_add_f32_e32 v3, v4, v3
+    v_add_f32_e32 v4, v6, v4
+    v_add_f32_e32 v4, v7, v4
+    v_add_f32_e32 v3, v3, v4
     v_permlanex16_b32 v4, v3, s24, 0xfedcba98
     v_add_f32_e32 v3, v3, v4
     v_add_f32_dpp v3, v3, v3 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
@@ -26979,14 +26686,14 @@ body_0:
     v_add_f32_dpp v3, v3, v3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v4, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 exec_lo, exec_lo, s1
-    s_cbranch_execz .L_297cc
+    s_cbranch_execz .L_29888
     v_add_f32_e32 v3, v3, v4
     v_lshl_add_u32 v4, v68, 2, 0
     v_mul_f32_e32 v3, 0x394ccccd, v3
     v_add_f32_e32 v3, 0x1e3ce508, v3
     v_rsq_f32_e32 v3, v3
     ds_store_b32 v4, v3 offset:10240
-.L_297cc:
+.L_29888:
     s_or_b32 exec_lo, exec_lo, s3
     v_min_i32_e32 v18, 0xef, v2
     s_wait_dscnt 0x0
@@ -27061,7 +26768,7 @@ body_0:
     v_maximum_f32_e64_dpp v22, v22, v22 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v23, v22 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cmpx_gt_i32_e32 0xf0, v2
-    s_cbranch_execz .L_29b6c
+    s_cbranch_execz .L_29c28
     v_maximum3_f32 v2, v22, v23, 0x2edbe6ff
     v_and_b32_e32 v18, 3, v18
     v_add_nc_u64_e32 v[8:9], s[42:43], v[8:9]
@@ -27114,16 +26821,16 @@ body_0:
     global_store_b64 v[8:9], v[12:13], off offset:8 scope:SCOPE_DEV
     global_store_b64 v[6:7], v[22:23], off scope:SCOPE_DEV
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_29b6c
+    s_cbranch_execz .L_29c28
     v_ashrrev_i32_e32 v4, 5, v4
     s_add_nc_u64 s[2:3], s[42:43], 0x3c000
     v_mad_u32 v3, 0xa0, v3, v4
     global_store_b8 v3, v2, s[2:3] scope:SCOPE_DEV
-.L_29b6c:
+.L_29c28:
     s_or_b32 exec_lo, exec_lo, s0
     s_wait_storecnt 0x0
-    s_branch .L_1ae98
-.L_29b78:
+    s_branch .L_1af88
+.L_29c34:
     v_mov_b32_e32 v5, s104
 .if RANK == 1
     s_clause 0x1
@@ -27173,8 +26880,8 @@ body_0:
     global_store_b32 v7, v5, s[18:19] scope:SCOPE_SYS
     global_store_b32 v7, v5, s[16:17] scope:SCOPE_SYS
 .endif
-    s_branch .L_0e0e4
-.L_29bdc:
+    s_branch .L_0e0d8
+.L_29c98:
     v_mov_b32_e32 v5, s104
     v_or_b32_e32 v5, 0x80000000, v5
     v_mov_b32_e32 v7, 0x1800000
@@ -27183,16 +26890,16 @@ body_0:
     global_store_b32 v7, v5, s[10:11] scope:SCOPE_SYS
     global_store_b32 v7, v5, s[12:13] scope:SCOPE_SYS
     global_store_b32 v7, v5, s[14:15] scope:SCOPE_SYS
-    s_branch .L_1a730
-.L_29c28:
+    s_branch .L_1a800
+.L_29ce4:
     s_or_b32 exec_lo, exec_lo, s31
     s_and_b32 s3, s51, s52
     s_and_b32 s3, s3, exec_lo
-.L_29c34:
+.L_29cf0:
     s_or_b32 exec_lo, exec_lo, s5
     s_and_saveexec_b32 s5, s3
-    s_cbranch_execnz .L_343c0
-.L_29c40:
+    s_cbranch_execnz .L_344c4
+.L_29cfc:
     s_or_b32 exec_lo, exec_lo, s5
     v_lshl_add_u64 v[26:27], v[24:25], 2, s[34:35]
     v_add_nc_u32_e32 v5, 0x1400, v24
@@ -27350,7 +27057,7 @@ body_0:
     v_mov_b32_dpp v14, v10 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v27, v25 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_saveexec_b32 s2, s4
-    s_cbranch_execz .L_2a118
+    s_cbranch_execz .L_2a1d4
     s_lshl_b32 s4, s20, 7
     v_add_f32_e32 v31, v6, v19
     v_lshl_add_u32 v28, v68, 4, s4
@@ -27374,7 +27081,7 @@ body_0:
     global_store_b64 v[28:29], v[20:21], off offset:24 scope:SCOPE_DEV
     global_store_b64 v[28:29], v[16:17], off offset:32 scope:SCOPE_DEV
     global_store_b64 v[28:29], v[26:27], off offset:40 scope:SCOPE_DEV
-.L_2a118:
+.L_2a1d4:
     s_or_b32 exec_lo, exec_lo, s2
     s_wait_storecnt 0x0
     s_wait_storecnt_dscnt 0x0
@@ -27386,12 +27093,12 @@ body_0:
     s_mov_b32 s4, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_2a168
+    s_cbranch_execz .L_2a224
     v_mov_b32_e32 v5, s7
     v_mov_b32_e32 v4, v195
     v_mov_b32_e32 v6, s20
     global_store_b64 v6, v[4:5], s[10:11] scale_offset scope:SCOPE_SYS
-.L_2a168:
+.L_2a224:
     s_or_b32 exec_lo, exec_lo, s4
     s_mov_b32 s12, exec_lo
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -27400,7 +27107,7 @@ body_0:
     s_prefetch_inst_pc_rel 0x3000, null, 31
     s_prefetch_inst_pc_rel 0x4000, null, 31
     v_cmpx_eq_u32_e32 0, v68
-    s_cbranch_execz .L_2a338
+    s_cbranch_execz .L_2a3f4
     v_add_nc_u32_e32 v194, 32, v60
     v_add_nc_u32_e32 v8, 64, v60
     v_add_nc_u32_e32 v10, 0x60, v60
@@ -27425,7 +27132,7 @@ body_0:
     s_or_b32 s4, s4, s6
     s_or_b32 s2, s4, s2
     s_and_b32 exec_lo, exec_lo, s2
-    s_cbranch_execz .L_2a338
+    s_cbranch_execz .L_2a3f4
     v_ashrrev_i32_e32 v61, 31, v60
     v_mov_b32_e32 v9, v195
     v_mov_b32_e32 v11, v195
@@ -27437,7 +27144,7 @@ body_0:
     v_lshl_add_u64 v[12:13], v[12:13], 3, s[10:11]
     s_mov_b64 s[10:11], 0
     s_mov_b32 s13, 0
-.L_2a288:
+.L_2a344:
     s_sleep 1
     global_load_b64 v[14:15], v[6:7], off scope:SCOPE_SYS
     global_load_b64 v[16:17], v[4:5], off scope:SCOPE_SYS
@@ -27464,14 +27171,14 @@ body_0:
     s_and_b32 s2, exec_lo, s2
     s_or_b32 s13, s2, s13
     s_and_not1_b32 exec_lo, exec_lo, s13
-    s_cbranch_execnz .L_2a288
-.L_2a338:
+    s_cbranch_execnz .L_2a344
+.L_2a3f4:
     s_or_b32 exec_lo, exec_lo, s12
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s7, s3
-    s_cbranch_execz .L_2ae8c
+    s_cbranch_execz .L_2af48
     v_lshlrev_b32_e32 v61, 4, v68
     v_lshlrev_b32_e32 v5, 3, v60
     v_cmp_gt_i32_e64 s2, 4, v60
@@ -27680,7 +27387,7 @@ body_0:
     v_mov_b32_dpp v17, v13 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v10, v6 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 exec_lo, exec_lo, s2
-    s_cbranch_execz .L_2ae8c
+    s_cbranch_execz .L_2af48
     v_pk_add_f32 v[20:21], v[20:21], v[24:25]
     v_pk_add_f32 v[22:23], v[22:23], v[26:27]
     v_pk_add_f32 v[14:15], v[14:15], v[18:19]
@@ -27862,14 +27569,14 @@ body_0:
     v_cndmask_b32_e32 v4, v5, v4, vcc_lo
     v_add3_u32 v5, 0x2800, v6, v61
     ds_store_b32 v5, v4
-.L_2ae8c:
+.L_2af48:
     s_or_b32 exec_lo, exec_lo, s7
     s_wait_dscnt 0x0
     s_barrier_signal 2
     v_add_nc_u32_e32 v4, 0x2880, v81
     s_barrier_wait 1
-    s_branch .L_1a998
-.L_2aea8:
+    s_branch .L_1aa68
+.L_2af64:
     v_mov_b32_e32 v2, s104
     s_load_b256 s[12:19], s[44:45], 0x398 nv
     v_or_b32_e32 v2, 0x80000000, v2
@@ -27880,8 +27587,8 @@ body_0:
     global_store_b32 v3, v2, s[14:15] scope:SCOPE_SYS
     global_store_b32 v3, v2, s[16:17] scope:SCOPE_SYS
     global_store_b32 v3, v2, s[18:19] scope:SCOPE_SYS
-    s_branch .L_18418
-.L_2af00:
+    s_branch .L_184e8
+.L_2afbc:
     v_mov_b32_e32 v9, 0
     s_mov_b32 s10, -1
     v_mov_b32_e32 v8, v9
@@ -27891,9 +27598,9 @@ body_0:
     v_mov_b32_e32 v4, v9
     v_mov_b32_e32 v3, v9
     v_mov_b32_e32 v2, v9
-.L_2af24:
+.L_2afe0:
     s_and_b32 vcc_lo, exec_lo, s10
-    s_cbranch_vccz .L_2b0bc
+    s_cbranch_vccz .L_2b178
     s_mul_i32 s52, s9, 0x140
     v_add_nc_u64_e32 v[46:47], s[52:53], v[36:37]
     v_add_nc_u64_e32 v[86:87], s[52:53], v[34:35]
@@ -27942,17 +27649,17 @@ body_0:
     v_wmma_f32_16x16x32_bf16 v[2:9], v[34:41], v[78:85], v[2:9]
     s_wait_loadcnt 0x0
     v_wmma_f32_16x16x32_bf16 v[2:9], v[46:53], v[86:93], v[2:9]
-.L_2b0bc:
+.L_2b178:
     s_mov_b32 s9, exec_lo
     v_cmpx_lt_u32_e32 6, v1
     s_xor_b32 s9, exec_lo, s9
-    s_cbranch_execz .L_2b310
+    s_cbranch_execz .L_2b3cc
     ds_load_b32 v10, v195 offset:488
     s_wait_dscnt 0x0
     v_cmp_eq_u32_e32 vcc_lo, s34, v10
-    s_cbranch_vccnz .L_2b118
+    s_cbranch_vccnz .L_2b1d4
     s_mov_b32 s10, 0
-.L_2b0e4:
+.L_2b1a0:
     s_sleep 1
     ds_load_b32 v10, v195 offset:488
     s_add_co_i32 s11, s10, 1
@@ -27963,14 +27670,14 @@ body_0:
     s_or_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
     s_mov_b32 s10, s11
-    s_cbranch_vccz .L_2b0e4
-.L_2b118:
+    s_cbranch_vccz .L_2b1a0
+.L_2b1d4:
     ds_load_b32 v10, v195 offset:492
     s_wait_dscnt 0x0
     v_cmp_eq_u32_e32 vcc_lo, s34, v10
-    s_cbranch_vccnz .L_2b164
+    s_cbranch_vccnz .L_2b220
     s_mov_b32 s10, 0
-.L_2b130:
+.L_2b1ec:
     s_sleep 1
     ds_load_b32 v10, v195 offset:492
     s_add_co_i32 s11, s10, 1
@@ -27981,14 +27688,14 @@ body_0:
     s_or_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
     s_mov_b32 s10, s11
-    s_cbranch_vccz .L_2b130
-.L_2b164:
+    s_cbranch_vccz .L_2b1ec
+.L_2b220:
     ds_load_b32 v10, v195 offset:496
     s_wait_dscnt 0x0
     v_cmp_eq_u32_e32 vcc_lo, s34, v10
-    s_cbranch_vccnz .L_2b1b0
+    s_cbranch_vccnz .L_2b26c
     s_mov_b32 s10, 0
-.L_2b17c:
+.L_2b238:
     s_sleep 1
     ds_load_b32 v10, v195 offset:496
     s_add_co_i32 s11, s10, 1
@@ -27999,8 +27706,8 @@ body_0:
     s_and_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
     s_mov_b32 s10, s11
-    s_cbranch_vccnz .L_2b17c
-.L_2b1b0:
+    s_cbranch_vccnz .L_2b238
+.L_2b26c:
     v_lshl_add_u32 v30, v239, 5, 0
     v_mul_lo_u32 v18, v43, 48
     s_wait_storecnt 0x0
@@ -28045,9 +27752,9 @@ body_0:
     global_store_b32 v40, v7, s[6:7] scale_offset scope:SCOPE_DEV
     global_store_b32 v18, v8, s[6:7] scale_offset scope:SCOPE_DEV
     global_store_b32 v10, v9, s[6:7] scale_offset scope:SCOPE_DEV
-.L_2b310:
+.L_2b3cc:
     s_and_not1_saveexec_b32 s6, s9
-    s_cbranch_execz .L_2b360
+    s_cbranch_execz .L_2b41c
     v_lshl_add_u32 v10, v44, 10, 0x400
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
     v_lshl_or_b32 v10, v239, 5, v10
@@ -28058,86 +27765,65 @@ body_0:
     v_lshl_add_u32 v2, v44, 2, 0x1e8
     v_mov_b32_e32 v3, s34
     ds_store_b32 v2, v3
-.L_2b360:
+.L_2b41c:
     s_or_b32 exec_lo, exec_lo, s8
     s_mov_b32 s6, exec_lo
     v_cmpx_eq_u32_e32 7, v1
-    s_cbranch_execz .L_2b3b4
+    s_cbranch_execz .L_2b470
     v_cmp_eq_u32_e32 vcc_lo, 0, v239
     s_wait_storecnt 0x0
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_2b3b4
+    s_cbranch_execz .L_2b470
     s_mov_b32 s7, exec_lo
     v_nop
     v_mbcnt_lo_u32_b32 v2, s7, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s8, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s8
-    s_cbranch_execz .L_2b3b4
+    s_cbranch_execz .L_2b470
     s_bcnt1_i32_b32 s7, s7
     v_mov_b32_e32 v2, s7
     global_atomic_add_u32 v195, v2, s[86:87] offset:36 scope:SCOPE_DEV
-.L_2b3b4:
+.L_2b470:
     s_or_b32 exec_lo, exec_lo, s6
     s_get_pc_i64 s[102:103]
-.L_2b3bc:
-    s_add_co_u32 s102, s102, (.L_06eac-.L_2b3bc)&0xffffffff
-    s_add_co_ci_u32 s103, s103, (.L_06eac-.L_2b3bc)>>32
+.L_2b478:
+    s_add_co_u32 s102, s102, (.L_06eac-.L_2b478)&0xffffffff
+    s_add_co_ci_u32 s103, s103, (.L_06eac-.L_2b478)>>32
     s_set_pc_i64 s[102:103]
-.L_2b3d0:
-.if RANK == 0
-    v_readlane_b32 s5, v255, 11
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v255, 12
-.endif
+.L_2b48c:
+    v_readlane_b32 s5, v255, 10
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_xor_b32 s7, exec_lo, -1
-    s_or_b32 s57, s57, exec_lo
+    s_or_b32 s12, s12, exec_lo
     s_barrier_wait 1
-.L_2b3f0:
-.if RANK == 0
-    v_readlane_b32 s5, v254, 30
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v254, 31
-.endif
-    s_or_b32 exec_lo, exec_lo, s5
+.L_2b4ac:
+    s_or_b32 exec_lo, exec_lo, s13
     s_movk_i32 s6, 0xfc
-.L_2b400:
+.L_2b4b4:
     v_mov_b32_e32 v2, s6
-    s_and_saveexec_b32 s5, s57
-.if RANK == 0
-    v_readlane_b32 s71, v254, 27
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s71, v254, 28
-.endif
+    s_and_saveexec_b32 s5, s12
+    v_readlane_b32 s71, v254, 26
     s_xor_b32 s5, exec_lo, s5
-    s_cbranch_execz .L_2b420
+    s_cbranch_execz .L_2b4d4
     v_mov_b32_e32 v2, s6
     s_wait_storecnt 0x0
-.L_2b420:
+.L_2b4d4:
     s_or_b32 exec_lo, exec_lo, s5
-    s_and_saveexec_b32 s11, s7
-    s_cbranch_execz .L_2ce58
+    s_and_saveexec_b32 s12, s7
+    s_cbranch_execz .L_2cf24
     s_mov_b32 s6, exec_lo
-.if RANK == 0
-    v_readlane_b32 s5, v254, 29
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v254, 30
-.endif
+    v_readlane_b32 s5, v254, 28
     s_and_b32 s5, s6, s5
     s_mov_b32 exec_lo, s5
-    s_cbranch_execz .L_2b4d0
-    s_load_b128 s[16:19], s[74:75], 0xc0 nv
+    s_cbranch_execz .L_2b584
+    s_load_b128 s[8:11], s[74:75], 0xc0 nv
     s_wait_kmcnt 0x0
     s_clause 0x1
-    global_load_b32 v2, v204, s[18:19] scale_offset
-    global_load_b32 v3, v204, s[16:17] scale_offset
+    global_load_b32 v2, v204, s[10:11] scale_offset
+    global_load_b32 v3, v204, s[8:9] scale_offset
     s_wait_loadcnt 0x1
     v_max_i32_e32 v4, 0, v2
     v_add_nc_u32_e32 v5, 0x7f, v4
@@ -28156,7 +27842,7 @@ body_0:
     ds_store_2addr_stride64_b32 v6, v5, v4 offset0:134 offset1:135
     s_wait_loadcnt 0x0
     ds_store_2addr_stride64_b32 v6, v2, v3 offset0:136 offset1:137
-.L_2b4d0:
+.L_2b584:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
@@ -28211,7 +27897,7 @@ body_0:
     s_and_b32 s5, s5, s6
     s_sub_co_ci_u32 s8, s7, 0
     s_cmp_lt_i32 s8, 1
-    s_cbranch_scc1 .L_2bcb4
+    s_cbranch_scc1 .L_2bd68
     s_add_co_i32 s6, s25, -1
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     s_min_i32 s7, s78, s6
@@ -28531,20 +28217,15 @@ body_0:
     s_wait_loadcnt 0x0
     v_mad_nc_i64_i32 v[4:5], s38, v10, v[4:5]
     ds_store_2addr_stride64_b64 v15, v[2:3], v[4:5] offset0:77 offset1:81
-.L_2bcb4:
+.L_2bd68:
     s_mov_b32 s9, 0
     v_mov_b32_e32 v2, v0
     s_mov_b32 s5, exec_lo
-.if RANK == 0
-    v_readlane_b32 s6, v254, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s6, v254, 23
-.endif
+    v_readlane_b32 s6, v254, 21
     s_and_b32 s6, s5, s6
     s_xor_b32 s5, s6, s5
     s_mov_b32 exec_lo, s6
-    s_cbranch_execz .L_2bd9c
+    s_cbranch_execz .L_2be50
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -28552,25 +28233,25 @@ body_0:
     s_mov_b32 s9, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_2bd94
+    s_cbranch_execz .L_2be48
     s_mov_b32 s7, exec_lo
     s_mov_b32 s6, exec_lo
     v_mbcnt_lo_u32_b32 v2, s7, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_2bd24
+    s_cbranch_execz .L_2bdd8
     s_bcnt1_i32_b32 s7, s7
     v_mov_b32_e32 v2, s7
     global_atomic_add_u32 v195, v2, s[86:87] offset:4 scope:SCOPE_DEV
-.L_2bd24:
+.L_2bdd8:
     s_or_b32 exec_lo, exec_lo, s6
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_2bd90
+    s_cbranch_vccnz .L_2be44
     s_mov_b64 s[6:7], 0
-.L_2bd58:
+.L_2be0c:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:4 scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s10, 0x8f0d17e, s[6:7]
@@ -28579,33 +28260,28 @@ body_0:
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
     s_or_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
-    s_cbranch_vccz .L_2bd58
-.L_2bd90:
+    s_cbranch_vccz .L_2be0c
+.L_2be44:
     s_mov_b32 s6, exec_lo
-.L_2bd94:
+.L_2be48:
     s_or_b32 exec_lo, exec_lo, s9
     s_and_b32 s9, s6, exec_lo
-.L_2bd9c:
-.if RANK == 0
-    v_writelane_b32 v255, s11, 15
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s11, 16
-.endif
+.L_2be50:
+    v_writelane_b32 v255, s12, 15
     s_and_not1_saveexec_b32 s5, s5
-    s_cbranch_execz .L_2be30
+    s_cbranch_execz .L_2bee4
     s_mov_b32 s6, s9
     s_mov_b32 s10, exec_lo
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_2be20
+    s_cbranch_execz .L_2bed4
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:32 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 31, v2
-    s_cbranch_vccnz .L_2be1c
+    s_cbranch_vccnz .L_2bed0
     s_mov_b64 s[6:7], 0
-.L_2bde8:
+.L_2be9c:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:32 scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s11, 0x8f0d17e, s[6:7]
@@ -28614,41 +28290,32 @@ body_0:
     v_cmp_lt_i32_e32 vcc_lo, 31, v2
     s_or_b32 s11, s11, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s11
-    s_cbranch_vccz .L_2bde8
-.L_2be1c:
+    s_cbranch_vccz .L_2be9c
+.L_2bed0:
     s_or_b32 s6, s9, exec_lo
-.L_2be20:
+.L_2bed4:
     s_or_b32 exec_lo, exec_lo, s10
     s_and_not1_b32 s7, s9, exec_lo
     s_and_b32 s6, s6, exec_lo
     s_or_b32 s9, s7, s6
-.L_2be30:
+.L_2bee4:
+    v_writelane_b32 v254, s94, 29
     s_or_b32 exec_lo, exec_lo, s5
     s_and_saveexec_b32 s5, s9
-    s_cbranch_execz .L_2be4c
+    s_cbranch_execz .L_2bf08
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_2be4c:
+.L_2bf08:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     s_max_i32 s5, s8, 0
-.if RANK == 0
-    v_writelane_b32 v254, s5, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s5, 23
-.endif
+    v_writelane_b32 v254, s5, 21
     s_add_co_i32 s5, s5, 3
     s_lshr_b32 s5, s5, 2
-.if RANK == 0
-    v_writelane_b32 v254, s5, 31
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s5, 0
-.endif
+    v_writelane_b32 v254, s5, 30
     s_barrier_wait 1
-    s_cbranch_scc0 .L_2ce44
+    s_cbranch_scc0 .L_2cf08
     v_min_i32_e32 v2, 0x1ff, v204
     v_min_i32_e32 v3, 0x1ff, v251
     v_min_i32_e32 v6, 0x7f, v204
@@ -28698,90 +28365,45 @@ body_0:
     v_lshl_add_u32 v2, v2, 4, 0x200
     v_lshl_add_u32 v7, v24, 2, 0xa00
     v_lshl_add_u64 v[14:15], v[4:5], 4, s[8:9]
-.if RANK == 0
-    v_writelane_b32 v255, s5, 7
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s5, 8
-.endif
+    v_writelane_b32 v255, s5, 6
     v_cmp_eq_u32_e64 s5, 2, v8
     s_load_b128 s[8:11], s[74:75], 0xa8 nv
     v_cmp_eq_u32_e64 s6, 2, v9
     v_lshlrev_b32_e32 v5, 12, v8
     v_lshl_add_u32 v4, v4, 4, 0x200
-.if RANK == 0
-    v_writelane_b32 v255, s5, 8
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s5, 9
-.endif
+    v_writelane_b32 v255, s5, 7
     v_cmp_eq_u32_e64 s5, 3, v8
     v_lshlrev_b32_e32 v6, 12, v9
     v_lshlrev_b32_e32 v8, 7, v9
     v_and_b32_e32 v10, 7, v204
     v_add_nc_u64_e32 v[16:17], s[16:17], v[194:195]
-.if RANK == 0
-    v_writelane_b32 v254, s5, 30
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v254, s5, 31
-.endif
+    v_writelane_b32 v255, s5, 8
     v_cmp_eq_u32_e64 s5, 1, v3
     v_add_nc_u64_e32 v[18:19], s[16:17], v[206:207]
     v_or_b32_e32 v28, 64, v26
     v_or_b32_e32 v29, 64, v27
     v_cmp_gt_u32_e64 s14, 16, v239
-.if RANK == 0
     v_writelane_b32 v255, s5, 9
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s5, 10
-.endif
     v_cmp_eq_u32_e64 s5, 2, v3
     v_cmp_eq_u32_e64 s15, 0, v10
     v_add_nc_u32_e32 v31, v5, v2
     s_wait_kmcnt 0x0
     s_bfe_i64 s[62:63], s[10:11], 0x200000
     v_add_nc_u32_e32 v33, v7, v6
-.if RANK == 0
     v_writelane_b32 v255, s5, 10
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s5, 11
-.endif
     v_cmp_eq_u32_e64 s5, 3, v3
     v_lshlrev_b32_e32 v3, 12, v3
     v_add_nc_u32_e32 v34, v7, v8
-.if RANK == 0
-    v_readlane_b32 s34, v254, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s34, v254, 23
-.endif
+    v_readlane_b32 s34, v254, 21
     s_mov_b32 s71, 0
-.if RANK == 0
     v_writelane_b32 v255, s5, 11
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s5, 12
-.endif
     v_cmp_eq_u32_e64 s5, 1, v9
     v_add_nc_u32_e32 v32, v3, v4
-.if RANK == 0
     v_writelane_b32 v255, s5, 12
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s5, 13
-.endif
     s_ashr_i32 s5, s22, 31
     s_lshr_b32 s5, s5, 29
     s_add_co_i32 s5, s22, s5
-.if RANK == 0
     v_writelane_b32 v255, s6, 13
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s6, 14
-.endif
     s_bfe_i64 s[6:7], s[18:19], 0x200000
     s_and_b32 s7, s5, -8
     s_ashr_i32 s5, s5, 3
@@ -28791,14 +28413,9 @@ body_0:
     s_cmp_lt_i32 s22, 0
     v_lshl_or_b32 v9, v247, 6, v206
     s_cselect_b32 s9, -1, 0
-.if RANK == 0
     v_writelane_b32 v255, s7, 14
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_writelane_b32 v255, s7, 15
-.endif
     s_and_b32 s8, s9, s8
-    s_sub_co_ci_u32 s7, s5, 0
+    s_sub_co_ci_u32 s94, s5, 0
     s_abs_i32 s63, s18
     v_add_nc_u32_e32 v30, 0x200, v9
     s_cvt_f32_u32 s5, s63
@@ -28810,122 +28427,78 @@ body_0:
     s_mul_i32 s8, s8, s5
     s_mul_hi_u32 s8, s5, s8
     s_add_co_i32 s13, s5, s8
-    s_branch .L_2c130
-.L_2c108:
+    s_branch .L_2c1ec
+.L_2c1c4:
     s_wait_loadcnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
-.if RANK == 0
-    v_readlane_b32 s5, v254, 31
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v255, 0
-.endif
+    v_readlane_b32 s5, v254, 30
     s_add_co_i32 s71, s71, 1
     s_add_co_i32 s34, s34, -4
     s_cmp_eq_u32 s71, s5
     s_barrier_wait 1
-    s_cbranch_scc1 .L_2ce44
-.L_2c130:
+    s_cbranch_scc1 .L_2cf08
+.L_2c1ec:
     s_lshl_b32 s5, s71, 10
-    s_load_b128 s[40:43], s[44:45], 0x190 nv
+    v_readlane_b32 s7, v255, 6
     s_add_co_i32 s5, s5, s78
-    s_add_co_i32 s9, s5, 0x100
-    s_min_i32 s8, s5, s35
-    s_min_i32 s9, s9, s35
+    s_clause 0x1
+    s_load_b128 s[40:43], s[44:45], 0x190 nv
+    s_load_b64 s[36:37], s[44:45], 0x1a0 nv
+    s_add_co_i32 s8, s5, 0x100
+    s_min_i32 s9, s5, s35
+    s_min_i32 s10, s8, s35
+    s_wait_kmcnt 0x0
+    v_cmp_ge_i32_e64 s21, s9, v11
+    v_cmp_ge_i32_e64 s22, s9, v22
+    v_cmp_ge_i32_e64 s20, s10, v11
+    v_cmp_ge_i32_e64 s19, s10, v22
     s_add_co_i32 s16, s5, 0x200
-    v_cmp_ge_i32_e64 s20, s9, v11
-    v_cmp_ge_i32_e64 s19, s9, v22
-    v_cmp_ge_i32_e64 s21, s8, v11
-    v_cmp_ge_i32_e64 s22, s8, v22
-    s_min_i32 s94, s16, s35
+    s_bcnt1_i32_b32 s8, s21
+    s_min_i32 s52, s16, s35
+    s_bcnt1_i32_b32 s16, s22
     s_bcnt1_i32_b32 s18, s20
     s_bcnt1_i32_b32 s57, s19
-    v_cmp_ge_i32_e64 s17, s94, v11
+    s_add_co_i32 s16, s16, s8
     s_add_co_i32 s57, s57, s18
-    v_cmp_ge_i32_e64 s18, s94, v22
-    s_bcnt1_i32_b32 s16, s21
-    s_bcnt1_i32_b32 s52, s22
-    s_bcnt1_i32_b32 s10, s17
-    s_add_co_i32 s52, s52, s16
-    s_min_u32 s16, s57, 5
-    s_add_co_i32 s57, s5, 0x300
-    s_bcnt1_i32_b32 s11, s18
-    s_min_i32 s57, s57, s35
-    v_mov_b32_e32 v2, s16
-    v_cmp_ge_i32_e32 vcc_lo, s57, v11
-    v_cmp_ge_i32_e64 s16, s57, v22
-    s_add_co_i32 s11, s11, s10
-.if RANK == 0
-    v_readlane_b32 s10, v255, 7
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s10, v255, 8
-.endif
-    s_min_u32 s52, s52, 5
-    s_min_u32 s11, s11, 5
-    s_bcnt1_i32_b32 s23, s16
-    v_cndmask_b32_e64 v3, s52, v2, s10
-    s_bcnt1_i32_b32 s10, vcc_lo
-    s_add_co_i32 s23, s23, s10
-.if RANK == 0
-    v_readlane_b32 s10, v255, 8
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s10, v255, 9
-.endif
-    v_cndmask_b32_e64 v3, v3, s11, s10
-.if RANK == 0
-    v_readlane_b32 s10, v255, 9
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s10, v255, 10
-.endif
-    v_cndmask_b32_e64 v4, s52, v2, s10
-    s_min_u32 s10, s23, 5
-.if RANK == 0
-    v_readlane_b32 s23, v254, 30
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s23, v254, 31
-.endif
+    s_add_co_i32 s8, s5, 0x300
+    v_cmp_ge_i32_e64 s17, s52, v11
+    v_cmp_ge_i32_e64 s18, s52, v22
+    s_min_u32 s57, s57, 5
+    s_min_i32 s8, s8, s35
+    v_mov_b32_e32 v2, s57
+    v_cmp_ge_i32_e32 vcc_lo, s8, v11
+    v_cmp_ge_i32_e64 s57, s8, v22
+    s_bcnt1_i32_b32 s11, s17
+    s_bcnt1_i32_b32 s23, s18
+    s_min_u32 s16, s16, 5
+    s_add_co_i32 s23, s23, s11
+    v_cndmask_b32_e64 v3, s16, v2, s7
+    s_bcnt1_i32_b32 s11, vcc_lo
+    s_bcnt1_i32_b32 s7, s57
+    s_min_u32 s23, s23, 5
+    s_add_co_i32 s7, s7, s11
+    v_readlane_b32 s11, v255, 7
+    s_min_u32 s7, s7, 5
     s_cmp_eq_u32 s71, 0
-    v_cndmask_b32_e64 v3, v3, s10, s23
-.if RANK == 0
-    v_readlane_b32 s23, v255, 10
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s23, v255, 11
-.endif
+    v_cndmask_b32_e64 v3, v3, s23, s11
+    v_readlane_b32 s11, v255, 9
+    v_cndmask_b32_e64 v4, s16, v2, s11
+    v_readlane_b32 s11, v255, 8
+    v_cndmask_b32_e64 v3, v3, s7, s11
+    v_readlane_b32 s11, v255, 10
     v_lshlrev_b32_e32 v194, 11, v3
-    v_cndmask_b32_e64 v4, v4, s11, s23
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s23, v255, 13
-    v_cndmask_b32_e64 v2, s52, v2, s23
-.endif
-    v_readlane_b32 s23, v255, 12
-.if RANK == 0
-    v_cndmask_b32_e64 v2, s52, v2, s23
-    v_readlane_b32 s23, v255, 11
-.endif
-    v_cndmask_b32_e64 v4, v4, s10, s23
-.if RANK == 0
-    v_readlane_b32 s23, v255, 13
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s23, v255, 14
-.endif
-    v_cndmask_b32_e64 v5, v2, s11, s23
-.if RANK == 0
+    v_cndmask_b32_e64 v4, v4, s23, s11
+    v_readlane_b32 s11, v255, 12
+    v_cndmask_b32_e64 v2, s16, v2, s11
+    v_readlane_b32 s11, v255, 11
+    v_cndmask_b32_e64 v4, v4, s7, s11
+    v_readlane_b32 s11, v255, 13
+    v_cndmask_b32_e64 v5, v2, s23, s11
     v_readlane_b32 s11, v255, 14
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s11, v255, 15
-.endif
     v_add_nc_u64_e32 v[2:3], v[12:13], v[194:195]
     v_lshlrev_b32_e32 v194, 11, v4
-    v_cndmask_b32_e64 v4, v5, s10, s11
-    s_load_b64 s[10:11], s[44:45], 0x1a0 nv
+    v_cndmask_b32_e64 v4, v5, s7, s11
     v_add_nc_u64_e32 v[6:7], v[14:15], v[194:195]
     v_lshl_add_u32 v10, v4, 5, v24
     global_load_b128 v[2:5], v[2:3], off
@@ -28933,7 +28506,7 @@ body_0:
     s_wait_kmcnt 0x0
     s_clause 0x1
     global_load_b32 v20, v10, s[42:43] scale_offset
-    global_load_b32 v10, v10, s[10:11] scale_offset
+    global_load_b32 v10, v10, s[36:37] scale_offset
     s_wait_loadcnt 0x3
     ds_store_b128 v31, v[2:5]
     s_wait_loadcnt 0x2
@@ -28942,7 +28515,7 @@ body_0:
     ds_store_b32 v33, v20
     s_wait_loadcnt 0x0
     ds_store_b32 v34, v10 offset:30720
-    s_cbranch_scc1 .L_2c9d8
+    s_cbranch_scc1 .L_2ca9c
     v_cndmask_b32_e64 v4, 0, 1, s21
     v_cndmask_b32_e64 v5, 0, 1, s22
     v_cndmask_b32_e64 v2, 0, v11, s21
@@ -28953,21 +28526,21 @@ body_0:
     v_cndmask_b32_e64 v5, 0, 1, s19
     v_max_i32_e32 v2, v2, v3
     v_cndmask_b32_e64 v3, 0, v22, s19
-    s_bcnt1_i32_b32 s10, s21
+    s_bcnt1_i32_b32 s7, s21
     s_bcnt1_i32_b32 s11, s22
     v_cndmask_b32_e64 v4, 0, 1, s20
-    s_add_co_i32 s11, s11, s10
+    s_add_co_i32 s11, s11, s7
     v_max_i32_dpp v2, v2, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
-    s_min_u32 s10, s11, 5
+    s_min_u32 s7, s11, 5
     v_max_i32_e32 v3, v6, v3
-    s_lshl_b32 s10, s10, 2
+    s_lshl_b32 s7, s7, 2
     v_cndmask_b32_e64 v6, 0, v11, s17
-    s_or_b32 s11, s10, 0x8900
+    s_or_b32 s11, s7, 0x8900
     v_max_i32_dpp v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_e32 v7, s11
     v_max_i32_dpp v3, v3, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cmp_ne_u32_e64 s20, 0, v5
-    s_or_b32 s10, s10, 0x8800
+    s_or_b32 s7, s7, 0x8800
     v_max_i32_dpp v2, v2, v2 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     ds_load_b32 v5, v7
     v_cndmask_b32_e64 v7, 0, v22, s18
@@ -28976,7 +28549,7 @@ body_0:
     v_max_i32_dpp v2, v2, v2 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cndmask_b32_e64 v10, 0, 1, s17
     v_max_i32_e32 v6, v6, v7
-    v_mov_b32_e32 v7, s10
+    v_mov_b32_e32 v7, s7
     v_max_i32_dpp v3, v3, v3 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_permlanex16_b32 v4, v2, s24, 0xfedcba98
     v_cndmask_b32_e64 v20, 0, 1, s18
@@ -28988,50 +28561,50 @@ body_0:
     v_max_i32_dpp v6, v6, v6 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cmp_ne_u32_e64 s18, 0, v20
     v_cndmask_b32_e32 v10, 0, v11, vcc_lo
-    v_cndmask_b32_e64 v20, 0, v22, s16
+    v_cndmask_b32_e64 v20, 0, v22, s57
     s_bcnt1_i32_b32 s11, s19
-    s_bcnt1_i32_b32 s19, s20
+    s_bcnt1_i32_b32 s16, s20
     v_permlanex16_b32 v4, v3, s24, 0xfedcba98
-    v_sub_nc_u32_e32 v2, s8, v2
+    v_sub_nc_u32_e32 v2, s9, v2
     v_max_i32_dpp v21, v6, v6 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
-    s_add_co_i32 s19, s19, s11
+    s_add_co_i32 s16, s16, s11
     v_max_i32_e32 v10, v10, v20
-    s_min_u32 s8, s19, 5
+    s_min_u32 s9, s16, 5
     v_max_i32_e32 v3, v3, v4
-    s_lshl_b32 s8, s8, 2
+    s_lshl_b32 s7, s9, 2
     v_lshl_add_u32 v4, v2, 7, v23
     v_max_i32_dpp v20, v21, v21 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_max_i32_dpp v10, v10, v10 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
-    s_or_b32 s10, s8, 0x8800
-    s_or_b32 s8, s8, 0x8900
-    v_mov_b32_e32 v8, s10
+    s_or_b32 s9, s7, 0x8800
+    s_or_b32 s7, s7, 0x8900
+    v_mov_b32_e32 v8, s9
     v_or_b32_e32 v2, v4, v247
-    v_mov_b32_e32 v9, s8
+    v_mov_b32_e32 v9, s7
     v_permlanex16_b32 v21, v20, s24, 0xfedcba98
     s_wait_dscnt 0x0
     v_add_nc_u32_e32 v7, -1, v7
     v_cndmask_b32_e64 v35, 0, 1, vcc_lo
-    v_cndmask_b32_e64 v36, 0, 1, s16
+    v_cndmask_b32_e64 v36, 0, 1, s57
     v_max_i32_dpp v10, v10, v10 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     ds_load_b32 v8, v8
     ds_load_b32 v9, v9
     v_max_i32_e32 v21, v20, v21
     v_maxmin_i32 v20, v7, 0, v2
-    v_sub_nc_u32_e32 v3, s9, v3
-    s_bcnt1_i32_b32 s8, s17
+    s_bcnt1_i32_b32 s7, s17
     s_bcnt1_i32_b32 s9, s18
     v_cmp_ne_u32_e32 vcc_lo, 0, v35
     v_cmp_ne_u32_e64 s16, 0, v36
     v_max_i32_dpp v7, v10, v10 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
-    s_add_co_i32 s9, s9, s8
+    s_add_co_i32 s9, s9, s7
     v_sub_nc_u32_e32 v10, 0, v20
-    s_min_u32 s8, s9, 5
+    s_min_u32 s7, s9, 5
+    v_sub_nc_u32_e32 v3, s10, v3
     s_bcnt1_i32_b32 s9, vcc_lo
     s_bcnt1_i32_b32 s10, s16
     v_max_i32_dpp v7, v7, v7 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
-    s_lshl_b32 s8, s8, 2
+    s_lshl_b32 s7, s7, 2
     s_add_co_i32 s10, s10, s9
-    s_or_b32 s9, s8, 0x8800
+    s_or_b32 s9, s7, 0x8800
     s_min_u32 s10, s10, 5
     v_max_i32_e32 v36, v10, v20
     v_permlanex16_b32 v10, v7, s24, 0xfedcba98
@@ -29046,10 +28619,10 @@ body_0:
     v_or_b32_e32 v3, v6, v247
     s_wait_dscnt 0x2
     v_add_nc_u32_e32 v8, -1, v8
-    v_sub_nc_u32_e32 v39, s94, v21
+    v_sub_nc_u32_e32 v39, s52, v21
     ds_load_b32 v40, v10
     v_mul_lo_u32 v41, v37, s63
-    v_sub_nc_u32_e32 v7, s57, v7
+    v_sub_nc_u32_e32 v7, s8, v7
     v_maxmin_i32 v35, v8, 0, v3
     v_lshl_add_u32 v10, v39, 7, v23
     s_wait_dscnt 0x2
@@ -29059,14 +28632,14 @@ body_0:
     v_sub_nc_u32_e32 v39, 0, v35
     v_sub_nc_u32_e32 v36, v36, v41
     v_or_b32_e32 v9, v10, v247
-    s_or_b32 s8, s8, 0x8900
+    s_or_b32 s7, s7, 0x8900
     v_or_b32_e32 v8, v7, v247
     v_max_i32_e32 v39, v39, v35
     v_subrev_nc_u32_e32 v44, s63, v36
     v_cmp_le_u32_e32 vcc_lo, s63, v36
     s_wait_dscnt 0x1
     v_add_nc_u32_e32 v38, -1, v38
-    v_mov_b32_e32 v42, s8
+    v_mov_b32_e32 v42, s7
     v_mul_hi_u32 v45, v39, s13
     v_ashrrev_i32_e32 v41, 31, v20
     v_cndmask_b32_e32 v37, v37, v43, vcc_lo
@@ -29074,7 +28647,7 @@ body_0:
     s_wait_dscnt 0x0
     v_add_nc_u32_e32 v40, -1, v40
     v_cndmask_b32_e32 v36, v36, v44, vcc_lo
-    s_or_b32 s8, s16, 0x8900
+    s_or_b32 s7, s16, 0x8900
     v_add_nc_u32_e32 v43, 1, v37
     v_mul_lo_u32 v44, v45, s63
     v_sub_nc_u32_e32 v46, 0, v38
@@ -29101,7 +28674,7 @@ body_0:
     v_cndmask_b32_e32 v45, v45, v47, vcc_lo
     v_mul_lo_u32 v47, v44, s63
     v_cndmask_b32_e32 v39, v39, v49, vcc_lo
-    v_mov_b32_e32 v46, s8
+    v_mov_b32_e32 v46, s7
     s_wait_kmcnt 0x0
     v_mul_lo_u32 v48, v48, s18
     v_add_nc_u32_e32 v49, 1, v45
@@ -29254,57 +28827,52 @@ body_0:
     v_mad_nc_i64_i32 v[8:9], s6, v36, v[8:9]
     ds_store_2addr_stride64_b64 v25, v[2:3], v[4:5] offset1:4
     ds_store_2addr_stride64_b64 v25, v[6:7], v[8:9] offset0:8 offset1:12
-.L_2c9d8:
+.L_2ca9c:
     s_wait_dscnt 0x0
     s_barrier_signal 2
-.if RANK == 0
-    v_readlane_b32 s9, v254, 22
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v254, 23
-.endif
-    s_lshl_b32 s8, s71, 2
-    s_sub_co_i32 s8, s9, s8
+    v_readlane_b32 s8, v254, 21
+    s_lshl_b32 s7, s71, 2
+    s_sub_co_i32 s8, s8, s7
     s_cmp_lt_i32 s8, 1
     s_barrier_wait 1
-    s_cbranch_scc1 .L_2c108
+    s_cbranch_scc1 .L_2c1c4
     ds_load_b64 v[2:3], v25
-    s_load_b64 s[10:11], s[74:75], 0x138 nv
+    s_load_b64 s[20:21], s[74:75], 0x138 nv
     v_med3_i32 v35, s34, 1, 4
-    s_min_u32 s17, s8, 4
-    s_mov_b32 s18, 0
-    s_add_co_i32 s17, s17, -1
+    s_min_u32 s8, s8, 4
+    s_mov_b32 s17, 0
+    s_add_co_i32 s8, s8, -1
     s_wait_dscnt 0x0
     v_lshlrev_b64_e32 v[4:5], 6, v[2:3]
     s_wait_kmcnt 0x0
-    v_lshl_add_u64 v[2:3], v[2:3], 2, s[10:11]
+    v_lshl_add_u64 v[2:3], v[2:3], 2, s[20:21]
     v_add_nc_u64_e32 v[4:5], v[4:5], v[16:17]
     global_load_b32 v10, v[2:3], off
     s_clause 0x1
     global_load_b128 v[6:9], v[4:5], off
     global_load_b128 v[2:5], v[4:5], off offset:-32
-    s_branch .L_2ca70
-.L_2ca64:
-    s_or_b32 exec_lo, exec_lo, s8
-.L_2ca68:
-    v_cmp_ne_u32_e32 vcc_lo, s18, v35
-    s_cbranch_vccz .L_2c108
-.L_2ca70:
-    s_lshl_b32 s8, s18, 8
-    s_add_co_i32 s9, s8, s5
-    s_cmp_lt_i32 s9, s25
-    s_cselect_b32 s8, -1, 0
-    s_min_i32 s9, s9, s35
-    v_cmp_ge_i32_e32 vcc_lo, s9, v11
-    v_cmp_ge_i32_e64 s16, s9, v22
+    s_branch .L_2cb34
+.L_2cb28:
+    s_or_b32 exec_lo, exec_lo, s9
+.L_2cb2c:
+    v_cmp_ne_u32_e32 vcc_lo, s17, v35
+    s_cbranch_vccz .L_2c1c4
+.L_2cb34:
+    s_lshl_b32 s7, s17, 8
+    s_add_co_i32 s7, s7, s5
+    s_cmp_lt_i32 s7, s25
+    s_cselect_b32 s9, -1, 0
+    s_min_i32 s7, s7, s35
+    v_cmp_ge_i32_e32 vcc_lo, s7, v11
+    v_cmp_ge_i32_e64 s16, s7, v22
     v_cndmask_b32_e32 v20, 0, v11, vcc_lo
     v_cndmask_b32_e64 v21, 0, v22, s16
     s_bcnt1_i32_b32 s10, vcc_lo
     s_bcnt1_i32_b32 s11, s16
     s_add_co_i32 s11, s11, s10
     v_max_i32_e32 v20, v20, v21
-    s_min_u32 s19, s11, 5
-    s_lshl_b32 s10, s18, 7
+    s_min_u32 s18, s11, 5
+    s_lshl_b32 s10, s17, 7
     s_add_co_i32 s10, s10, 0x8200
     v_max_i32_dpp v20, v20, v20 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_or_b32_e32 v46, s10, v27
@@ -29315,40 +28883,39 @@ body_0:
     v_max_i32_dpp v20, v20, v20 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_permlanex16_b32 v21, v20, s24, 0xfedcba98
     v_max_i32_e32 v20, v20, v21
-    v_sub_nc_u32_e32 v36, s9, v20
-    s_lshl2_add_u32 s9, s19, 0
-    v_mov_b32_e32 v20, s9
-    s_lshl_b32 s9, s18, 12
-    v_add_nc_u32_e32 v54, s9, v30
-    s_addk_co_i32 s9, 0xa00
+    v_sub_nc_u32_e32 v36, s7, v20
+    s_lshl2_add_u32 s7, s18, 0
+    v_mov_b32_e32 v20, s7
+    s_lshl_b32 s7, s17, 12
+    v_add_nc_u32_e32 v54, s7, v30
+    s_addk_co_i32 s7, 0xa00
     ds_load_b128 v[38:41], v54
     ds_load_b128 v[42:45], v54 offset:32
-    v_or_b32_e32 v37, s9, v26
+    v_or_b32_e32 v37, s7, v26
     ds_load_2addr_stride64_b32 v[20:21], v20 offset0:135 offset1:136
     ds_load_b32 v37, v37
     s_wait_loadcnt_dscnt 0x0
     v_wmma_scale_f32_16x16x128_f8f6f4 v[46:53], v[38:45], v[2:9], 0, v37, v10 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
     ds_load_b128 v[38:41], v54 offset:1024
     ds_load_b128 v[42:45], v54 offset:1056
-    v_or_b32_e32 v37, s9, v28
+    v_or_b32_e32 v37, s7, v28
     ds_load_b32 v37, v37
     v_or_b32_e32 v54, s10, v29
     ds_load_b128 v[70:73], v54
     ds_load_b128 v[74:77], v54 offset:16
-    v_readfirstlane_b32 s20, v21
+    v_readfirstlane_b32 s19, v21
     v_lshl_add_u32 v21, v36, 7, v23
     s_wait_dscnt 0x2
     v_wmma_scale_f32_16x16x128_f8f6f4 v[54:61], v[38:45], v[2:9], 0, v37, v10 matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
     v_or_b32_e32 v36, v21, v247
-    s_add_co_i32 s18, s18, 1
-    s_load_b64 s[10:11], s[74:75], 0x138 nv
-    s_min_i32 s9, s18, s17
-    v_lshl_add_u32 v2, s9, 11, v25
+    s_add_co_i32 s17, s17, 1
+    s_min_i32 s7, s17, s8
+    v_lshl_add_u32 v2, s7, 11, v25
     ds_load_b64 v[2:3], v2
     s_wait_dscnt 0x0
     v_lshlrev_b64_e32 v[4:5], 6, v[2:3]
     s_wait_kmcnt 0x0
-    v_lshl_add_u64 v[38:39], v[2:3], 2, s[10:11]
+    v_lshl_add_u64 v[38:39], v[2:3], 2, s[20:21]
     v_add_nc_u64_e32 v[6:7], v[4:5], v[18:19]
     s_clause 0x1
     global_load_b128 v[2:5], v[6:7], off
@@ -29358,38 +28925,38 @@ body_0:
     v_maximum_f32 v38, v46, 0
     v_maximum_f32 v41, v49, 0
     v_maximum_f32 v40, v48, 0
-    v_readfirstlane_b32 s9, v20
-    s_and_b32 s8, s14, s8
+    v_readfirstlane_b32 s7, v20
+    s_and_b32 s9, s14, s9
     v_pk_fma_f32 v[38:39], v[38:39], v[62:63], 0 op_sel_hi:[1,1,0]
     v_cmp_lt_i32_e32 vcc_lo, v36, v20
-    s_addk_co_i32 s9, 0x7f
+    s_addk_co_i32 s7, 0x7f
     v_pk_fma_f32 v[38:39], v[40:41], v[64:65], v[38:39]
     v_maximum_f32 v41, v51, 0
     v_maximum_f32 v40, v50, 0
-    s_ashr_i32 s10, s9, 31
+    s_ashr_i32 s10, s7, 31
     s_lshr_b32 s10, s10, 25
     v_pk_fma_f32 v[38:39], v[40:41], v[66:67], v[38:39]
     v_maximum_f32 v41, v53, 0
     v_maximum_f32 v40, v52, 0
-    s_add_co_i32 s10, s9, s10
+    s_add_co_i32 s10, s7, s10
     s_ashr_i32 s11, s10, 7
     s_and_b32 s10, s10, 0xffffff80
     v_pk_fma_f32 v[38:39], v[40:41], v[68:69], v[38:39]
     v_maximum_f32 v41, v55, 0
     v_maximum_f32 v40, v54, 0
-    s_cmp_lg_u32 s9, s10
+    s_cmp_lg_u32 s7, s10
     s_cselect_b32 s10, -1, 0
-    s_cmp_lt_i32 s9, 0
+    s_cmp_lt_i32 s7, 0
     v_pk_fma_f32 v[38:39], v[40:41], v[70:71], v[38:39]
     v_maximum_f32 v41, v57, 0
     v_maximum_f32 v40, v56, 0
-    s_cselect_b32 s9, -1, 0
-    s_and_b32 s9, s9, s10
-    s_sub_co_ci_u32 s9, s11, 0
+    s_cselect_b32 s7, -1, 0
+    s_and_b32 s7, s7, s10
+    s_sub_co_ci_u32 s7, s11, 0
     v_pk_fma_f32 v[38:39], v[40:41], v[72:73], v[38:39]
     v_maximum_f32 v41, v59, 0
     v_maximum_f32 v40, v58, 0
-    s_lshl_b32 s9, s9, 7
+    s_lshl_b32 s7, s7, 7
     v_pk_fma_f32 v[38:39], v[40:41], v[74:75], v[38:39]
     v_maximum_f32 v41, v61, 0
     v_maximum_f32 v40, v60, 0
@@ -29398,29 +28965,29 @@ body_0:
     v_permlanex16_b32 v38, v37, s24, 0xfedcba98
     v_add_f32_e32 v37, v37, v38
     v_cndmask_b32_e32 v37, 0xff800000, v37, vcc_lo
-    v_cmp_gt_i32_e32 vcc_lo, s9, v36
-    s_and_b32 s10, s8, vcc_lo
-    s_and_saveexec_b32 s9, s10
-    s_cbranch_execz .L_2cd54
+    v_cmp_gt_i32_e32 vcc_lo, s7, v36
+    s_and_b32 s7, s9, vcc_lo
+    s_and_saveexec_b32 s10, s7
+    s_cbranch_execz .L_2ce10
     s_load_b256 s[36:43], s[74:75], 0xd0 nv
     s_wait_kmcnt 0x0
-    v_mad_u32 v20, s19, s42, v36
+    v_mad_u32 v20, s18, s42, v36
     global_store_b32 v20, v37, s[40:41] scale_offset scope:SCOPE_DEV
-.L_2cd54:
-    s_or_b32 exec_lo, exec_lo, s9
-    s_and_b32 s9, s27, exec_lo
-    s_cselect_b32 s9, 1, 0
-    s_cmp_lg_u32 s9, 1
-    s_cbranch_scc1 .L_2ca68
+.L_2ce10:
+    s_or_b32 exec_lo, exec_lo, s10
+    s_and_b32 s7, s27, exec_lo
+    s_cselect_b32 s7, 1, 0
+    s_cmp_lg_u32 s7, 1
+    s_cbranch_scc1 .L_2cb2c
     v_ashrrev_i32_e32 v38, 31, v36
     v_cmp_o_f32_e32 vcc_lo, v37, v37
-    s_add_co_i32 s9, s20, 7
+    s_add_co_i32 s7, s19, 7
     v_cmp_gt_i32_e64 s16, 0, v21
-    s_ashr_i32 s10, s9, 31
+    s_ashr_i32 s10, s7, 31
     v_lshrrev_b32_e32 v38, 29, v38
     v_cndmask_b32_e32 v20, 0xff800000, v37, vcc_lo
     s_lshr_b32 s10, s10, 29
-    s_add_co_i32 s10, s9, s10
+    s_add_co_i32 s10, s7, s10
     v_add_nc_u32_e32 v38, v36, v38
     s_ashr_i32 s11, s10, 3
     s_and_b32 s10, s10, -8
@@ -29431,39 +28998,35 @@ body_0:
     v_cmp_ne_u32_e32 vcc_lo, v36, v38
     v_mov_b32_dpp v37, v20 row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
     s_and_b32 vcc_lo, s16, vcc_lo
-    s_cmp_lg_u32 s9, s10
+    s_cmp_lg_u32 s7, s10
     v_subrev_co_ci_u32_e64 v21, null, 0, v39, vcc_lo
     s_cselect_b32 s10, -1, 0
-    s_cmp_lt_i32 s9, 0
-    s_cselect_b32 s9, -1, 0
-    s_and_b32 s9, s9, s10
-    s_sub_co_ci_u32 s9, s11, 0
-    v_cmp_gt_i32_e32 vcc_lo, s9, v21
-    s_and_b32 s10, s15, vcc_lo
-    s_and_b32 s10, s8, s10
-    s_and_saveexec_b32 s8, s10
-    s_cbranch_execz .L_2ca64
+    s_cmp_lt_i32 s7, 0
+    s_cselect_b32 s7, -1, 0
+    s_and_b32 s7, s7, s10
+    s_sub_co_ci_u32 s10, s11, 0
+    v_cmp_gt_i32_e32 vcc_lo, s10, v21
+    s_and_b32 s7, s15, vcc_lo
+    s_and_b32 s7, s9, s7
+    s_and_saveexec_b32 s9, s7
+    s_cbranch_execz .L_2cb28
     s_load_b128 s[20:23], s[74:75], 0x108 nv
-    s_add_co_i32 s9, s9, -1
+    s_add_co_i32 s10, s10, -1
     v_maximumminimum_f32 v20, v20, v37, 0x7f7fffff
-    v_cmp_ne_u32_e32 vcc_lo, s9, v21
-    v_mad_u32 v36, s19, s7, v21
+    v_cmp_ne_u32_e32 vcc_lo, s10, v21
+    v_mad_u32 v36, s18, s94, v21
     v_cndmask_b32_e32 v20, 0x7f800000, v20, vcc_lo
     s_wait_kmcnt 0x0
     global_store_b32 v36, v20, s[20:21] scale_offset scope:SCOPE_DEV
-    s_branch .L_2ca64
-.L_2ce44:
+    s_load_b64 s[20:21], s[74:75], 0x138 nv
+    s_branch .L_2cb28
+.L_2cf08:
     v_bfrev_b32_e32 v2, 0.5
-.if RANK == 0
-    v_readlane_b32 s71, v254, 27
-    v_readlane_b32 s11, v255, 15
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s71, v254, 28
-    v_readlane_b32 s11, v255, 16
-.endif
-.L_2ce58:
-    s_or_b32 exec_lo, exec_lo, s11
+    v_readlane_b32 s71, v254, 26
+    v_readlane_b32 s94, v254, 29
+    v_readlane_b32 s12, v255, 15
+.L_2cf24:
+    s_or_b32 exec_lo, exec_lo, s12
     s_bfe_u32 s6, s78, 0x30004
     s_ashr_i32 s7, s78, 3
     s_and_b32 s5, s78, 15
@@ -29480,7 +29043,7 @@ body_0:
     v_cmp_lt_i32_e32 vcc_lo, s5, v2
     s_or_b32 s6, s27, vcc_lo
     s_and_saveexec_b32 s5, s6
-    s_cbranch_execz .L_2cef8
+    s_cbranch_execz .L_2cfc4
     s_and_b32 s6, exec_lo, s71
     s_cselect_b32 s6, 1, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -29490,39 +29053,39 @@ body_0:
     s_prefetch_inst_pc_rel 0x3000, null, 31
     s_prefetch_inst_pc_rel 0x4000, null, 31
     s_prefetch_inst_pc_rel 0x5000, null, 31
-    s_cbranch_scc1 .L_2cef8
+    s_cbranch_scc1 .L_2cfc4
     s_prefetch_inst_pc_rel 0x6000, null, 31
     s_prefetch_inst_pc_rel 0x7000, null, 31
-.L_2cef8:
+.L_2cfc4:
     s_or_b32 exec_lo, exec_lo, s5
     s_and_b32 s5, exec_lo, s71
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc1 .L_2cfdc
+    s_cbranch_scc1 .L_2d0a8
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s5, s0
-    s_cbranch_execz .L_2cfcc
+    s_cbranch_execz .L_2d098
     s_mov_b32 s7, exec_lo
     s_mov_b32 s6, exec_lo
     v_mbcnt_lo_u32_b32 v2, s7, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_2cf50
+    s_cbranch_execz .L_2d01c
     s_bcnt1_i32_b32 s7, s7
     v_mov_b32_e32 v2, s7
     global_atomic_add_u32 v195, v2, s[86:87] offset:48 scope:SCOPE_DEV
-.L_2cf50:
+.L_2d01c:
     s_or_b32 exec_lo, exec_lo, s6
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v2, v195, s[86:87] offset:48 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_2cfbc
+    s_cbranch_vccnz .L_2d088
     s_mov_b64 s[6:7], 0
-.L_2cf84:
+.L_2d050:
     s_sleep 1
     global_load_b32 v2, v195, s[86:87] offset:48 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s8, 0x8f0d17f, s[6:7]
@@ -29531,25 +29094,20 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v2
     s_and_b32 s8, s8, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s8
-    s_cbranch_vccnz .L_2cf84
-.L_2cfbc:
+    s_cbranch_vccnz .L_2d050
+.L_2d088:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_2cfcc:
+.L_2d098:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_2cfdc:
+.L_2d0a8:
     v_mov_b32_e32 v2, v0
     v_ashrrev_i32_e32 v3, 31, v2
     s_load_b128 s[8:11], s[74:75], 0xc0 nv
-.if RANK == 0
-    v_readlane_b32 s5, v254, 26
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v254, 27
-.endif
+    v_readlane_b32 s5, v254, 25
     v_lshrrev_b32_e32 v3, 27, v3
     s_and_b32 s5, s5, exec_lo
     s_cselect_b32 s5, 1, 0
@@ -29562,7 +29120,7 @@ body_0:
     global_load_b32 v3, v4, s[10:11] scale_offset
     s_wait_loadcnt 0x0
     v_max_i32_e32 v5, 0, v3
-    s_cbranch_scc1 .L_2d0b8
+    s_cbranch_scc1 .L_2d184
     v_add_nc_u32_e32 v5, 7, v5
     s_load_b128 s[8:11], s[74:75], 0x108 nv
     v_ashrrev_i32_e32 v6, 31, v5
@@ -29587,7 +29145,7 @@ body_0:
     v_med3_i32 v3, v3, 0, 8
     v_lshl_add_u32 v3, v6, 3, v3
     v_cndmask_b32_e32 v5, 0, v3, vcc_lo
-.L_2d0b8:
+.L_2d184:
     v_cmp_gt_i32_e32 vcc_lo, 6, v2
     s_xor_b32 s6, s27, -1
     v_mov_b32_e32 v26, 0
@@ -29612,13 +29170,13 @@ body_0:
     s_and_b32 s6, s6, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_2eb5c
+    s_cbranch_scc1 .L_2ec28
     v_cndmask_b32_e64 v18, v38, 32, s27
     v_mov_b32_e32 v26, 0
     s_mov_b32 s57, exec_lo
     v_mul_u32_u24_e32 v2, 6, v18
     v_cmpx_lt_i32_e32 s78, v2
-    s_cbranch_execz .L_2eb58
+    s_cbranch_execz .L_2ec24
     v_sub_nc_u32_e32 v2, 0, v18
     s_abs_i32 s6, s78
     s_cmp_lt_i32 s78, 0
@@ -29651,21 +29209,15 @@ body_0:
     v_mul_lo_u32 v2, v2, v18
     v_cmp_ne_u32_e32 vcc_lo, s78, v2
     s_and_b32 vcc_lo, s6, vcc_lo
-.if RANK == 0
-    v_readlane_b32 s6, v254, 5
-    v_readlane_b32 s7, v254, 6
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s6, v254, 6
-    v_readlane_b32 s7, v254, 7
-.endif
+    v_readlane_b32 s6, v254, 4
+    v_readlane_b32 s7, v254, 5
     v_sub_co_ci_u32_e64 v3, null, v3, v5, vcc_lo
     s_load_b64 s[12:13], s[6:7], 0x0 nv
     v_min_i32_e32 v10, 5, v3
     v_ashrrev_i32_e32 v11, 31, v10
     v_lshlrev_b64_e32 v[12:13], 2, v[10:11]
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_2d27c
+    s_cbranch_execz .L_2d348
     s_load_b128 s[8:11], s[74:75], 0xc0 nv
     v_mov_b32_e32 v194, v195
     v_mov_b32_e32 v196, 0x200
@@ -29677,7 +29229,7 @@ body_0:
     s_wait_loadcnt 0x0
     v_max_i32_e32 v197, 0, v3
     ds_store_b128 v195, v[194:197] offset:53664
-.L_2d27c:
+.L_2d348:
     s_or_b32 exec_lo, exec_lo, s6
     v_add_nc_u32_e32 v16, 0, v223
     s_mov_b32 s6, 0
@@ -29688,7 +29240,7 @@ body_0:
     ds_load_b32 v5, v195 offset:53676
     s_wait_dscnt 0x0
     v_cmp_gt_i32_e32 vcc_lo, 0x201, v5
-    s_cbranch_vccnz .L_2eb48
+    s_cbranch_vccnz .L_2ec14
     v_cvt_f32_ubyte0_e32 v6, v18
     v_sub_nc_u32_e32 v7, 0, v18
     v_sub_nc_u32_e32 v19, s78, v2
@@ -29749,20 +29301,20 @@ body_0:
     v_and_b32_e32 v2, 0xffffffe0, v2
     v_sub_nc_u32_e32 v4, v204, v2
     v_cmpx_lt_i32_e32 v22, v21
-    s_cbranch_execz .L_2db80
+    s_cbranch_execz .L_2dc4c
     v_add_nc_u32_e32 v14, -1, v21
     v_mov_b32_e32 v2, v22
     s_mov_b32 s17, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v4
-    s_branch .L_2d42c
-.L_2d40c:
+    s_branch .L_2d4f8
+.L_2d4d8:
     s_or_b32 exec_lo, exec_lo, s6
     v_add_nc_u32_e32 v2, 0x800, v2
     v_cmp_ge_i32_e64 s6, v2, v21
     s_or_b32 s17, s6, s17
     s_and_not1_b32 exec_lo, exec_lo, s17
-    s_cbranch_execz .L_2db80
-.L_2d42c:
+    s_cbranch_execz .L_2dc4c
+.L_2d4f8:
     v_ashrrev_i32_e32 v3, 31, v2
     v_add_nc_u32_e32 v33, 0x100, v2
     v_add_nc_u32_e32 v30, 0x200, v2
@@ -29813,7 +29365,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2d5bc
+    s_cbranch_execz .L_2d688
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v35, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v35
@@ -29824,15 +29376,15 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v35, s7
     ds_add_u32 v195, v35 offset:53680
-.L_2d5bc:
+.L_2d688:
     s_or_b32 exec_lo, exec_lo, s18
     s_and_saveexec_b32 s7, s6
-    s_cbranch_execz .L_2d5e8
+    s_cbranch_execz .L_2d6b4
     v_med3_i32 v34, v34, 0, 0xff
     v_mov_b32_e32 v35, 1
     v_lshl_add_u32 v34, v34, 2, 0
     ds_add_u32 v34, v35 offset:53680
-.L_2d5e8:
+.L_2d6b4:
     s_or_b32 exec_lo, exec_lo, s7
     s_wait_loadcnt 0x6
     v_sub_f32_e32 v32, v32, v11
@@ -29849,7 +29401,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2d67c
+    s_cbranch_execz .L_2d748
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v33, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v33
@@ -29860,17 +29412,17 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v33, s7
     ds_add_u32 v195, v33 offset:53680
-.L_2d67c:
+.L_2d748:
     s_or_b32 exec_lo, exec_lo, s18
     v_cmp_lt_i32_e64 s7, 0, v32
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_2d6b4
+    s_cbranch_execz .L_2d780
     v_med3_i32 v32, v32, 0, 0xff
     v_mov_b32_e32 v33, 1
     v_lshl_add_u32 v32, v32, 2, 0
     ds_add_u32 v32, v33 offset:53680
-.L_2d6b4:
+.L_2d780:
     s_or_b32 exec_lo, exec_lo, s6
     v_cmp_lt_i32_e64 s6, v30, v21
     s_wait_loadcnt 0x5
@@ -29887,7 +29439,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2d748
+    s_cbranch_execz .L_2d814
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v31, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v31
@@ -29898,17 +29450,17 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v31, s7
     ds_add_u32 v195, v31 offset:53680
-.L_2d748:
+.L_2d814:
     s_or_b32 exec_lo, exec_lo, s18
     v_cmp_lt_i32_e64 s7, 0, v30
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_2d780
+    s_cbranch_execz .L_2d84c
     v_med3_i32 v30, v30, 0, 0xff
     v_mov_b32_e32 v31, 1
     v_lshl_add_u32 v30, v30, 2, 0
     ds_add_u32 v30, v31 offset:53680
-.L_2d780:
+.L_2d84c:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_loadcnt 0x4
     v_sub_f32_e32 v28, v28, v11
@@ -29925,7 +29477,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2d814
+    s_cbranch_execz .L_2d8e0
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v29, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v29
@@ -29936,17 +29488,17 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v29, s7
     ds_add_u32 v195, v29 offset:53680
-.L_2d814:
+.L_2d8e0:
     s_or_b32 exec_lo, exec_lo, s18
     v_cmp_lt_i32_e64 s7, 0, v28
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_2d84c
+    s_cbranch_execz .L_2d918
     v_med3_i32 v28, v28, 0, 0xff
     v_mov_b32_e32 v29, 1
     v_lshl_add_u32 v28, v28, 2, 0
     ds_add_u32 v28, v29 offset:53680
-.L_2d84c:
+.L_2d918:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_loadcnt 0x3
     v_sub_f32_e32 v26, v26, v11
@@ -29963,7 +29515,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2d8e0
+    s_cbranch_execz .L_2d9ac
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v27, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v27
@@ -29974,17 +29526,17 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v27, s7
     ds_add_u32 v195, v27 offset:53680
-.L_2d8e0:
+.L_2d9ac:
     s_or_b32 exec_lo, exec_lo, s18
     v_cmp_lt_i32_e64 s7, 0, v26
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_2d918
+    s_cbranch_execz .L_2d9e4
     v_med3_i32 v26, v26, 0, 0xff
     v_mov_b32_e32 v27, 1
     v_lshl_add_u32 v26, v26, 2, 0
     ds_add_u32 v26, v27 offset:53680
-.L_2d918:
+.L_2d9e4:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_loadcnt 0x2
     v_sub_f32_e32 v23, v23, v11
@@ -30001,7 +29553,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2d9ac
+    s_cbranch_execz .L_2da78
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v25, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v25
@@ -30012,17 +29564,17 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v25, s7
     ds_add_u32 v195, v25 offset:53680
-.L_2d9ac:
+.L_2da78:
     s_or_b32 exec_lo, exec_lo, s18
     v_cmp_lt_i32_e64 s7, 0, v23
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_2d9e4
+    s_cbranch_execz .L_2dab0
     v_med3_i32 v23, v23, 0, 0xff
     v_mov_b32_e32 v25, 1
     v_lshl_add_u32 v23, v23, 2, 0
     ds_add_u32 v23, v25 offset:53680
-.L_2d9e4:
+.L_2dab0:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_loadcnt 0x1
     v_sub_f32_e32 v15, v15, v11
@@ -30039,7 +29591,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2da78
+    s_cbranch_execz .L_2db44
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v17, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v17
@@ -30050,17 +29602,17 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v17, s7
     ds_add_u32 v195, v17 offset:53680
-.L_2da78:
+.L_2db44:
     s_or_b32 exec_lo, exec_lo, s18
     v_cmp_lt_i32_e64 s7, 0, v15
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_2dab0
+    s_cbranch_execz .L_2db7c
     v_med3_i32 v15, v15, 0, 0xff
     v_mov_b32_e32 v17, 1
     v_lshl_add_u32 v15, v15, 2, 0
     ds_add_u32 v15, v17 offset:53680
-.L_2dab0:
+.L_2db7c:
     s_or_b32 exec_lo, exec_lo, s6
     v_cmp_lt_i32_e64 s6, v3, v21
     s_wait_loadcnt 0x0
@@ -30077,7 +29629,7 @@ body_0:
     s_cselect_b32 s8, -1, 0
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s18, s8
-    s_cbranch_execz .L_2db44
+    s_cbranch_execz .L_2dc10
     s_mov_b32 s19, exec_lo
     v_mbcnt_lo_u32_b32 v15, s19, 0
     v_cmp_eq_u32_e64 s8, 0, v15
@@ -30088,18 +29640,18 @@ body_0:
     s_mul_i32 s7, s7, s8
     v_mov_b32_e32 v15, s7
     ds_add_u32 v195, v15 offset:53680
-.L_2db44:
+.L_2dc10:
     s_or_b32 exec_lo, exec_lo, s18
     v_cmp_lt_i32_e64 s7, 0, v3
     s_and_b32 s7, s6, s7
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_2d40c
+    s_cbranch_execz .L_2d4d8
     v_med3_i32 v3, v3, 0, 0xff
     v_mov_b32_e32 v15, 1
     v_lshl_add_u32 v3, v3, 2, 0
     ds_add_u32 v3, v15 offset:53680
-    s_branch .L_2d40c
-.L_2db80:
+    s_branch .L_2d4d8
+.L_2dc4c:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -30115,12 +29667,12 @@ body_0:
     ds_store_b32 v16, v195 offset:53680
     s_wait_dscnt 0x1
     v_cmpx_ne_u32_e32 0, v17
-    s_cbranch_execz .L_2dbf0
+    s_cbranch_execz .L_2dcbc
     v_lshl_add_u64 v[24:25], v[204:205], 2, v[2:3]
     global_atomic_add_u32 v17, v[24:25], v17, off th:TH_ATOMIC_RETURN scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     ds_store_b32 v16, v17 offset:55728
-.L_2dbf0:
+.L_2dcbc:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_storecnt 0x0
     s_wait_dscnt 0x0
@@ -30130,7 +29682,7 @@ body_0:
     s_add_nc_u64 s[34:35], s[6:7], 0x8000
     s_barrier_wait 1
     s_and_saveexec_b32 s12, s0
-    s_cbranch_execz .L_2dcb0
+    s_cbranch_execz .L_2dd7c
     v_lshl_or_b32 v16, v10, 5, 24
     v_mov_b32_e32 v17, 1
     global_atomic_add_u32 v16, v17, s[34:35] scope:SCOPE_DEV
@@ -30140,12 +29692,12 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, v17, v18
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_2dcb0
+    s_cbranch_execz .L_2dd7c
     v_ashrrev_i32_e32 v17, 31, v16
     s_mov_b64 s[6:7], 0
     s_mov_b32 s13, 0
     v_add_nc_u64_e32 v[16:17], s[34:35], v[16:17]
-.L_2dc74:
+.L_2dd40:
     s_sleep 1
     global_load_b32 v23, v[16:17], off scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s17, 0x8f0d17e, s[6:7]
@@ -30156,15 +29708,15 @@ body_0:
     s_and_b32 s17, exec_lo, s17
     s_or_b32 s13, s17, s13
     s_and_not1_b32 exec_lo, exec_lo, s13
-    s_cbranch_execnz .L_2dc74
-.L_2dcb0:
+    s_cbranch_execnz .L_2dd40
+.L_2dd7c:
     s_or_b32 exec_lo, exec_lo, s12
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_mov_b32 s7, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 32, v204
-    s_cbranch_execz .L_2e030
+    s_cbranch_execz .L_2e0fc
     v_lshlrev_b32_e32 v16, 3, v4
     v_cmp_lt_i32_e32 vcc_lo, 15, v4
     v_sub_nc_u32_e32 v194, 0xff, v16
@@ -30283,13 +29835,13 @@ body_0:
     v_permlanex16_b32 v17, v16, s24, 0xfedcba98
     v_permlanex16_b32 v3, v2, s24, 0xfedcba98
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_2e030
+    s_cbranch_execz .L_2e0fc
     v_max_i32_e32 v4, v2, v3
     v_max_i32_e32 v3, v16, v17
     v_ashrrev_i32_e32 v2, 16, v4
     v_and_b32_e32 v4, 0xffff, v4
     ds_store_b128 v195, v[2:5] offset:53664
-.L_2e030:
+.L_2e0fc:
     s_or_b32 exec_lo, exec_lo, s7
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -30306,7 +29858,7 @@ body_0:
     s_or_b32 s6, s7, s6
     s_and_b32 vcc_lo, exec_lo, s6
     s_mov_b32 s6, 0
-    s_cbranch_vccnz .L_2eb48
+    s_cbranch_vccnz .L_2ec14
     s_load_b128 s[20:23], s[74:75], 0xc0 nv
     s_add_nc_u64 s[6:7], s[10:11], 64
     s_mov_b32 s25, exec_lo
@@ -30317,7 +29869,7 @@ body_0:
     s_wait_loadcnt 0x0
     v_max_i32_e32 v194, 0, v5
     v_cmpx_lt_i32_e32 v20, v21
-    s_cbranch_execz .L_2e354
+    s_cbranch_execz .L_2e420
     v_add_nc_u32_e32 v5, -1, v21
     s_clause 0x1
     s_load_b128 s[8:11], s[74:75], 0xa8 nv
@@ -30345,8 +29897,8 @@ body_0:
     s_mul_i32 s7, s7, s6
     s_mul_hi_u32 s7, s6, s7
     s_add_co_i32 s43, s6, s7
-    s_branch .L_2e174
-.L_2e150:
+    s_branch .L_2e240
+.L_2e21c:
     s_or_b32 exec_lo, exec_lo, s7
     v_add_nc_u32_e32 v20, 0x100, v20
     s_wait_loadcnt 0x0
@@ -30354,8 +29906,8 @@ body_0:
     v_cmp_ge_i32_e32 vcc_lo, v20, v21
     s_or_b32 s18, vcc_lo, s18
     s_and_not1_b32 exec_lo, exec_lo, s18
-    s_cbranch_execz .L_2e354
-.L_2e174:
+    s_cbranch_execz .L_2e420
+.L_2e240:
     v_add_nc_u32_e32 v15, v20, v204
     v_add_nc_u32_e32 v16, 0x100, v15
     v_cmp_lt_i32_e32 vcc_lo, v15, v21
@@ -30378,16 +29930,16 @@ body_0:
     s_and_b32 s6, vcc_lo, s7
     s_or_b32 s23, s22, s6
     s_and_saveexec_b32 s7, s23
-    s_cbranch_execz .L_2e21c
+    s_cbranch_execz .L_2e2e8
     v_mov_b32_e32 v24, 1
     ds_load_b32 v16, v17 offset:55728
     ds_add_rtn_u32 v24, v17, v24 offset:53680
     s_wait_dscnt 0x0
     v_add_nc_u32_e32 v16, v24, v16
-.L_2e21c:
+.L_2e2e8:
     s_or_b32 exec_lo, exec_lo, s7
     s_and_saveexec_b32 s7, s22
-    s_cbranch_execz .L_2e32c
+    s_cbranch_execz .L_2e3f8
     ds_load_b32 v17, v17 offset:56752
     s_load_b96 s[8:10], s[74:75], 0xf8 nv
     v_max_i32_e32 v26, -1, v15
@@ -30436,31 +29988,31 @@ body_0:
     v_mad_u32 v17, v26, s8, v17
     v_cndmask_b32_e32 v26, 0, v17, vcc_lo
     global_store_b64 v[24:25], v[26:27], off offset:8 scope:SCOPE_DEV
-.L_2e32c:
+.L_2e3f8:
     s_or_b32 exec_lo, exec_lo, s7
     s_and_saveexec_b32 s7, s6
-    s_cbranch_execz .L_2e150
+    s_cbranch_execz .L_2e21c
     v_ashrrev_i32_e32 v17, 31, v16
     v_lshl_add_u64 v[16:17], v[16:17], 3, v[2:3]
     global_store_b64 v[16:17], v[14:15], off
-    s_branch .L_2e150
-.L_2e354:
+    s_branch .L_2e21c
+.L_2e420:
     s_or_b32 exec_lo, exec_lo, s25
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_2e388
+    s_cbranch_execz .L_2e454
     v_lshl_or_b32 v5, v10, 5, 28
     v_mov_b32_e32 v6, 1
     global_atomic_add_u32 v5, v6, s[34:35] scope:SCOPE_DEV
-.L_2e388:
+.L_2e454:
     s_or_b32 exec_lo, exec_lo, s6
     v_or_b32_e32 v5, v19, v204
     s_mov_b32 s6, exec_lo
     v_cmpx_eq_u32_e32 0, v5
-    s_cbranch_execz .L_2e414
+    s_cbranch_execz .L_2e4e0
     s_cvt_f32_u32 s7, s40
     s_mov_b32 s10, 0x427e0000
     s_add_f32 s7, s7, -0.5
@@ -30479,13 +30031,13 @@ body_0:
     v_div_fixup_f32 v5, v5, 0x427e0000, s7
     v_add_f32_e32 v5, v11, v5
     global_store_b32 v[8:9], v5, off
-.L_2e414:
+.L_2e4e0:
     s_or_b32 exec_lo, exec_lo, s6
     s_mov_b32 s13, exec_lo
     v_cmpx_eq_u32_e32 0, v19
-    s_cbranch_execz .L_2eb40
+    s_cbranch_execz .L_2ec0c
     s_and_saveexec_b32 s11, s0
-    s_cbranch_execz .L_2e4ac
+    s_cbranch_execz .L_2e578
     v_lshl_or_b32 v6, v10, 5, 28
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
@@ -30493,12 +30045,12 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, v5, v18
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_2e4ac
+    s_cbranch_execz .L_2e578
     v_ashrrev_i32_e32 v7, 31, v6
     s_mov_b64 s[6:7], 0
     s_mov_b32 s8, 0
     v_add_nc_u64_e32 v[6:7], s[34:35], v[6:7]
-.L_2e470:
+.L_2e53c:
     s_sleep 1
     global_load_b32 v5, v[6:7], off scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s9, 0x8f0d17e, s[6:7]
@@ -30509,8 +30061,8 @@ body_0:
     s_and_b32 s9, exec_lo, s9
     s_or_b32 s8, s9, s8
     s_and_not1_b32 exec_lo, exec_lo, s8
-    s_cbranch_execnz .L_2e470
-.L_2e4ac:
+    s_cbranch_execnz .L_2e53c
+.L_2e578:
     s_or_b32 exec_lo, exec_lo, s11
     s_add_co_i32 s6, s38, -1
     s_wait_storecnt 0x0
@@ -30552,18 +30104,18 @@ body_0:
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-    s_cbranch_scc1 .L_2e8cc
+    s_cbranch_scc1 .L_2e998
     s_add_co_i32 s7, s7, -1
     s_and_b32 s11, s7, 0x1fffffff
     s_add_co_i32 s9, s11, 1
     s_and_b32 s7, s9, 3
     s_cmp_lt_u32 s11, 3
-    s_cbranch_scc1 .L_2e8d4
+    s_cbranch_scc1 .L_2e9a0
     v_mov_b32_e32 v6, 0
     s_and_b32 s8, s9, 0x3ffffffc
     s_mov_b32 s11, 0xe6b0
     s_mov_b32 s9, s8
-.L_2e5b8:
+.L_2e684:
     s_add_co_i32 s12, s11, 0xffffff10
     s_add_co_i32 s9, s9, -4
     v_mov_b32_e32 v7, s12
@@ -30694,25 +30246,25 @@ body_0:
     v_cndmask_b32_e64 v6, 0, 1, vcc_lo
     v_cmp_gt_i64_e32 vcc_lo, v[8:9], v[2:3]
     v_add_co_ci_u32_e64 v6, null, v11, v6, vcc_lo
-    s_cbranch_scc1 .L_2e5b8
+    s_cbranch_scc1 .L_2e684
     s_lshl3_add_u32 s8, s8, 0xffffffe0
     s_and_not1_b32 s8, s8, 31
     s_add_co_i32 s8, s8, 32
     s_cmp_lg_u32 s7, 0
     s_cselect_b32 s9, -1, 0
-    s_branch .L_2e8dc
-.L_2e8cc:
+    s_branch .L_2e9a8
+.L_2e998:
     v_mov_b32_e32 v6, 0
-    s_branch .L_2e9e8
-.L_2e8d4:
+    s_branch .L_2eab4
+.L_2e9a0:
     v_mov_b32_e32 v6, 0
     s_mov_b32 s9, -1
-.L_2e8dc:
+.L_2e9a8:
     s_and_b32 vcc_lo, exec_lo, s9
-    s_cbranch_vccz .L_2e9ac
+    s_cbranch_vccz .L_2ea78
     s_lshl3_add_u32 s8, s8, 0
     s_add_co_i32 s8, s8, 0xe5f0
-.L_2e8f0:
+.L_2e9bc:
     s_sub_co_i32 s9, s8, 48
     s_add_co_i32 s7, s7, -1
     v_mov_b32_e32 v7, s9
@@ -30747,14 +30299,9 @@ body_0:
     v_cndmask_b32_e64 v6, 0, 1, vcc_lo
     v_cmp_gt_i64_e32 vcc_lo, v[8:9], v[2:3]
     v_add_co_ci_u32_e64 v6, null, v11, v6, vcc_lo
-    s_cbranch_scc1 .L_2e8f0
-.L_2e9ac:
-.if RANK == 0
-    v_readlane_b32 s71, v254, 27
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s71, v254, 28
-.endif
+    s_cbranch_scc1 .L_2e9bc
+.L_2ea78:
+    v_readlane_b32 s71, v254, 26
     v_mov_b32_e32 v237, -1
     v_mov_b32_e32 v240, 0x451e0
     v_mov_b32_e32 v241, 0x4d204
@@ -30762,11 +30309,11 @@ body_0:
     v_mov_b32_e32 v243, 0x329d8
     v_mov_b32_e32 v248, 0x317f0
     v_mov_b32_e32 v249, 0x317f4
-.L_2e9e8:
+.L_2eab4:
     v_cmp_lt_i32_e32 vcc_lo, v6, v4
     s_and_b32 s6, s6, vcc_lo
     s_and_b32 exec_lo, exec_lo, s6
-    s_cbranch_execz .L_2eb40
+    s_cbranch_execz .L_2ec0c
     s_load_b256 s[16:23], s[74:75], 0xd0 nv
     v_max_i32_e32 v8, 0, v5
     s_wait_kmcnt 0x0
@@ -30826,23 +30373,23 @@ body_0:
     v_mov_b32_e32 v3, s6
     v_cndmask_b32_e32 v2, 0, v2, vcc_lo
     global_store_b64 v[6:7], v[2:3], off offset:8 scope:SCOPE_DEV
-.L_2eb40:
+.L_2ec0c:
     s_or_b32 exec_lo, exec_lo, s13
     s_mov_b32 s6, 1
-.L_2eb48:
+.L_2ec14:
     s_wait_storecnt 0x0
     s_barrier_signal 2
     v_mov_b32_e32 v26, s6
     s_barrier_wait 1
-.L_2eb58:
+.L_2ec24:
     s_or_b32 exec_lo, exec_lo, s57
-.L_2eb5c:
+.L_2ec28:
     s_and_b32 s6, s27, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_31744
+    s_cbranch_scc1 .L_31848
     s_cmp_gt_i32 s78, 0xfb
-    s_cbranch_scc1 .L_31744
+    s_cbranch_scc1 .L_31848
     s_add_co_i32 s6, s78, 0xffffff40
     s_and_b32 s7, s41, exec_lo
     s_cselect_b32 s7, 32, 10
@@ -30879,14 +30426,8 @@ body_0:
     v_sub_nc_u32_e32 v27, s8, v3
     s_and_b32 vcc_lo, s7, vcc_lo
     v_subrev_co_ci_u32_e64 v2, null, s6, v2, vcc_lo
-.if RANK == 0
-    v_readlane_b32 s6, v254, 5
-    v_readlane_b32 s7, v254, 6
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s6, v254, 6
-    v_readlane_b32 s7, v254, 7
-.endif
+    v_readlane_b32 s6, v254, 4
+    v_readlane_b32 s7, v254, 5
     s_and_b32 vcc_lo, exec_lo, s42
     v_min_i32_e32 v8, 5, v2
     s_load_b64 s[40:41], s[6:7], 0x0 nv
@@ -30896,9 +30437,11 @@ body_0:
     v_ashrrev_i32_e32 v9, 31, v8
     s_wait_loadcnt 0x0
     v_readfirstlane_b32 s38, v2
-    s_max_i32 s94, s38, 0
-    s_cbranch_vccz .L_30a78
-    s_add_co_i32 s6, s94, 7
+    s_max_i32 s7, s38, 0
+    v_writelane_b32 v254, s7, 21
+    s_cbranch_vccz .L_30b54
+    v_readlane_b32 s6, v254, 21
+    s_add_co_i32 s6, s6, 7
     s_ashr_i32 s7, s6, 31
     s_lshr_b32 s7, s7, 29
     s_add_co_i32 s7, s6, s7
@@ -30911,12 +30454,12 @@ body_0:
     s_and_b32 s6, s6, s8
     s_sub_co_ci_u32 s14, s7, 0
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_2ecc4
+    s_cbranch_execz .L_2eda0
     v_mov_b32_e32 v197, s14
     v_mov_b32_e32 v194, v195
     v_mov_b32_e32 v196, 0x800
     ds_store_b128 v195, v[194:197] offset:53664
-.L_2ecc4:
+.L_2eda0:
     s_or_b32 exec_lo, exec_lo, s6
     s_load_b256 s[16:23], s[74:75], 0xd0 nv
     v_lshrrev_b32_e32 v2, 27, v205
@@ -30965,7 +30508,7 @@ body_0:
     v_lshlrev_b64_e32 v[4:5], 2, v[4:5]
     s_wait_kmcnt 0x0
     v_add_nc_u64_e32 v[10:11], s[8:9], v[4:5]
-    s_cbranch_scc1 .L_2f5bc
+    s_cbranch_scc1 .L_2f698
     v_bfe_i32 v4, v2, 0, 8
     v_add_nc_u32_e32 v14, v3, v204
     v_lshlrev_b32_e32 v6, 3, v8
@@ -30998,21 +30541,21 @@ body_0:
     s_or_b32 s23, s14, 0x80000000
     v_bfe_i32 v5, v5, 0, 8
     v_lshl_add_u32 v35, v5, 10, 0x8da0
-    s_branch .L_2eeb0
-.L_2ee8c:
+    s_branch .L_2ef8c
+.L_2ef68:
     s_or_b32 exec_lo, exec_lo, s11
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     ds_load_b32 v4, v195 offset:53676
-.L_2eea4:
+.L_2ef80:
     s_add_co_i32 s15, s15, 1
     s_cmp_lg_u32 s15, 4
-    s_cbranch_scc0 .L_2f5bc
-.L_2eeb0:
+    s_cbranch_scc0 .L_2f698
+.L_2ef8c:
     s_wait_dscnt 0x0
     v_cmp_gt_i32_e32 vcc_lo, 0, v4
-    s_cbranch_vccnz .L_2eea4
+    s_cbranch_vccnz .L_2ef80
     ds_load_b128 v[4:7], v195 offset:53664
     s_wait_dscnt 0x0
     v_add_nc_u32_e32 v7, 0, v223
@@ -31027,20 +30570,20 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s11, s9
-    s_cbranch_execz .L_2f114
+    s_cbranch_execz .L_2f1f0
     v_mov_b64_e32 v[18:19], v[16:17]
     v_mov_b32_e32 v15, v14
     s_mov_b32 s34, 0
-    s_branch .L_2ef44
-.L_2ef20:
+    s_branch .L_2f020
+.L_2effc:
     s_or_b32 exec_lo, exec_lo, s10
     v_add_nc_u32_e32 v15, 0x400, v15
     v_add_nc_u64_e32 v[18:19], 0x1000, v[18:19]
     v_cmp_ge_i32_e32 vcc_lo, v15, v22
     s_or_b32 s34, vcc_lo, s34
     s_and_not1_b32 exec_lo, exec_lo, s34
-    s_cbranch_execz .L_2f114
-.L_2ef44:
+    s_cbranch_execz .L_2f1f0
+.L_2f020:
     global_load_b32 v36, v[18:19], off
     v_add_nc_u32_e32 v40, 0x100, v15
     v_readfirstlane_b32 s62, v10
@@ -31062,14 +30605,14 @@ body_0:
     v_min_i32_e32 v44, v36, v20
     global_load_b32 v44, v44, s[62:63] scale_offset
     v_cmpx_eq_u32_e32 v45, v4
-    s_cbranch_execz .L_2eff0
+    s_cbranch_execz .L_2f0cc
     v_ashrrev_i32_e32 v37, s27, v37
     v_mov_b32_e32 v45, 1
     v_lshlrev_b32_e32 v37, 2, v37
     v_and_b32_e32 v37, 0x3fc, v37
     v_add_nc_u32_e32 v37, v37, v35
     ds_add_u32 v37, v45
-.L_2eff0:
+.L_2f0cc:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x2
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v43
@@ -31082,14 +30625,14 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v43, v4
     s_and_b32 s35, s10, vcc_lo
     s_and_saveexec_b32 s10, s35
-    s_cbranch_execz .L_2f050
+    s_cbranch_execz .L_2f12c
     v_ashrrev_i32_e32 v37, s27, v37
     v_mov_b32_e32 v40, 1
     v_lshlrev_b32_e32 v37, 2, v37
     v_and_b32_e32 v37, 0x3fc, v37
     v_add_nc_u32_e32 v37, v37, v35
     ds_add_u32 v37, v40
-.L_2f050:
+.L_2f12c:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x1
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v42
@@ -31102,14 +30645,14 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v40, v4
     s_and_b32 s35, s10, vcc_lo
     s_and_saveexec_b32 s10, s35
-    s_cbranch_execz .L_2f0b0
+    s_cbranch_execz .L_2f18c
     v_ashrrev_i32_e32 v37, s27, v37
     v_mov_b32_e32 v40, 1
     v_lshlrev_b32_e32 v37, 2, v37
     v_and_b32_e32 v37, 0x3fc, v37
     v_add_nc_u32_e32 v37, v37, v35
     ds_add_u32 v37, v40
-.L_2f0b0:
+.L_2f18c:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v44
@@ -31122,15 +30665,15 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v40, v4
     s_and_b32 s35, s10, vcc_lo
     s_and_saveexec_b32 s10, s35
-    s_cbranch_execz .L_2ef20
+    s_cbranch_execz .L_2effc
     v_ashrrev_i32_e32 v36, s27, v37
     v_mov_b32_e32 v37, 1
     v_lshlrev_b32_e32 v36, 2, v36
     v_and_b32_e32 v36, 0x3fc, v36
     v_add_nc_u32_e32 v36, v36, v35
     ds_add_u32 v36, v37
-    s_branch .L_2ef20
-.L_2f114:
+    s_branch .L_2effc
+.L_2f1f0:
     s_or_b32 exec_lo, exec_lo, s11
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -31150,17 +30693,17 @@ body_0:
     s_wait_dscnt 0x0
     v_add3_u32 v15, v15, v18, v19
     v_cmpx_ne_u32_e32 0, v15
-    s_cbranch_execz .L_2f194
+    s_cbranch_execz .L_2f270
     v_lshl_add_u32 v18, v7, 10, v223
     global_atomic_add_u32 v18, v15, s[16:17] scope:SCOPE_DEV
-.L_2f194:
+.L_2f270:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s34, s0
-    s_cbranch_execz .L_2f250
+    s_cbranch_execz .L_2f32c
     v_add_nc_u32_e32 v15, s15, v24
     s_mov_b32 s10, exec_lo
     s_mov_b32 s11, exec_lo
@@ -31169,20 +30712,20 @@ body_0:
     v_ashrrev_i32_e32 v19, 31, v18
     v_add_nc_u64_e32 v[18:19], s[18:19], v[18:19]
     v_cmpx_eq_u32_e32 0, v15
-    s_cbranch_execz .L_2f1ec
+    s_cbranch_execz .L_2f2c8
     s_bcnt1_i32_b32 s10, s10
     v_mov_b32_e32 v15, s10
     global_atomic_add_u32 v[18:19], v15, off scope:SCOPE_DEV
-.L_2f1ec:
+.L_2f2c8:
     s_or_b32 exec_lo, exec_lo, s11
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v15, v[18:19], off scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 9, v15
-    s_cbranch_vccnz .L_2f250
+    s_cbranch_vccnz .L_2f32c
     s_mov_b64 s[10:11], 0
-.L_2f21c:
+.L_2f2f8:
     s_sleep 1
     global_load_b32 v15, v[18:19], off scope:SCOPE_DEV
 
@@ -31193,14 +30736,14 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 10, v15
     s_and_b32 s35, s35, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s35
-    s_cbranch_vccnz .L_2f21c
-.L_2f250:
+    s_cbranch_vccnz .L_2f2f8
+.L_2f32c:
     s_or_b32 exec_lo, exec_lo, s34
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s11, s7
-    s_cbranch_execz .L_2ee8c
+    s_cbranch_execz .L_2ef68
     v_lshlrev_b32_e32 v7, 10, v7
     v_sub_nc_u32_e32 v7, v7, v23
     v_add_nc_u32_e32 v15, 0x3fc, v7
@@ -31326,7 +30869,7 @@ body_0:
     v_max_i32_dpp v15, v15, v15 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_permlanex16_b32 v18, v15, s24, 0xfedcba98
     s_and_b32 exec_lo, exec_lo, s6
-    s_cbranch_execz .L_2ee8c
+    s_cbranch_execz .L_2ef68
     v_max_i32_e32 v6, v6, v7
     v_max_i32_e32 v15, v15, v18
     s_lshr_b32 s10, 0xff000000, s25
@@ -31338,8 +30881,8 @@ body_0:
     v_mov_b32_e32 v7, s14
     v_cndmask_b32_e32 v7, s23, v7, vcc_lo
     ds_store_b128 v195, v[4:7] offset:53664
-    s_branch .L_2ee8c
-.L_2f5bc:
+    s_branch .L_2ef68
+.L_2f698:
     s_wait_dscnt 0x0
     v_sub_nc_u32_e32 v4, v22, v3
     v_add_nc_u32_e32 v5, 0xff, v4
@@ -31361,7 +30904,7 @@ body_0:
     v_cmp_lt_i32_e64 s6, v20, v16
     v_add_nc_u32_e32 v18, -1, v16
     s_and_saveexec_b32 s10, s6
-    s_cbranch_execz .L_30098
+    s_cbranch_execz .L_30174
     v_xad_u32 v3, v14, -1, v16
     v_mov_b32_e32 v22, v14
     s_mov_b32 s7, -1
@@ -31370,7 +30913,7 @@ body_0:
     v_lshrrev_b32_e32 v7, 3, v3
     v_mov_b32_e32 v3, 0
     v_cmpx_ne_u32_e32 0, v7
-    s_cbranch_execz .L_2fd30
+    s_cbranch_execz .L_2fe0c
     v_add_nc_u32_e32 v17, 1, v7
     v_add_nc_u32_e32 v15, 8, v14
     v_mov_b32_e32 v3, v18
@@ -31381,7 +30924,7 @@ body_0:
     v_mov_b32_e32 v25, 0
     s_mov_b32 s15, 0
     v_mov_b32_e32 v24, v19
-.L_2f688:
+.L_2f764:
     v_readfirstlane_b32 s8, v10
     v_readfirstlane_b32 s9, v11
     v_add_nc_u32_e32 v30, 1, v22
@@ -31644,20 +31187,20 @@ body_0:
     v_add_co_ci_u32_e64 v25, null, v25, v31, s7
     s_or_b32 s15, vcc_lo, s15
     s_and_not1_b32 exec_lo, exec_lo, s15
-    s_cbranch_execnz .L_2f688
+    s_cbranch_execnz .L_2f764
     s_or_b32 exec_lo, exec_lo, s15
     v_cmp_ne_u32_e32 vcc_lo, v17, v19
     v_lshl_add_u32 v22, v19, 3, v14
     v_add_nc_u32_e32 v3, v28, v25
     s_or_not1_b32 s7, vcc_lo, exec_lo
-.L_2fd30:
+.L_2fe0c:
     s_or_b32 exec_lo, exec_lo, s11
     s_and_saveexec_b32 s11, s7
-    s_cbranch_execz .L_30094
+    s_cbranch_execz .L_30170
     v_ashrrev_i32_e32 v23, 31, v22
     s_mov_b32 s15, 0
     v_lshl_add_u64 v[24:25], v[22:23], 2, v[10:11]
-.L_2fd4c:
+.L_2fe28:
     global_load_b32 v7, v[24:25], off
     v_add_nc_u32_e32 v15, 1, v22
     v_readfirstlane_b32 s8, v10
@@ -31796,11 +31339,11 @@ body_0:
     v_cmp_ge_i32_e32 vcc_lo, v22, v16
     s_or_b32 s15, vcc_lo, s15
     s_and_not1_b32 exec_lo, exec_lo, s15
-    s_cbranch_execnz .L_2fd4c
+    s_cbranch_execnz .L_2fe28
     s_or_b32 exec_lo, exec_lo, s15
-.L_30094:
+.L_30170:
     s_or_b32 exec_lo, exec_lo, s11
-.L_30098:
+.L_30174:
     s_or_b32 exec_lo, exec_lo, s10
     v_cmp_ne_u32_e32 vcc_lo, v204, v21
     s_wait_dscnt 0x0
@@ -31863,7 +31406,7 @@ body_0:
     s_add_nc_u64 s[8:9], s[40:41], 0x153f60
     s_barrier_wait 1
     s_and_saveexec_b32 s7, s0
-    s_cbranch_execz .L_302ac
+    s_cbranch_execz .L_30388
     ds_load_b32 v13, v195 offset:53808
     v_lshlrev_b32_e32 v17, 9, v8
     s_mov_b32 s10, exec_lo
@@ -31879,20 +31422,20 @@ body_0:
     v_ashrrev_i32_e32 v23, 31, v22
     v_add_nc_u64_e32 v[22:23], s[8:9], v[22:23]
     v_cmpx_eq_u32_e32 0, v13
-    s_cbranch_execz .L_30248
+    s_cbranch_execz .L_30324
     s_bcnt1_i32_b32 s10, s10
     v_mov_b32_e32 v13, s10
     global_atomic_add_u32 v[22:23], v13, off scope:SCOPE_DEV
-.L_30248:
+.L_30324:
     s_or_b32 exec_lo, exec_lo, s11
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v13, v[22:23], off scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 9, v13
-    s_cbranch_vccnz .L_302ac
+    s_cbranch_vccnz .L_30388
     s_mov_b64 s[10:11], 0
-.L_30278:
+.L_30354:
     s_sleep 1
     global_load_b32 v13, v[22:23], off scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s15, 0x8f0d17f, s[10:11]
@@ -31901,15 +31444,15 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 10, v13
     s_and_b32 s15, s15, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s15
-    s_cbranch_vccnz .L_30278
-.L_302ac:
+    s_cbranch_vccnz .L_30354
+.L_30388:
     s_or_b32 exec_lo, exec_lo, s7
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_mov_b32 s10, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 32, v204
-    s_cbranch_execz .L_3039c
+    s_cbranch_execz .L_30478
     v_add_nc_u32_e32 v13, 32, v2
     v_lshlrev_b32_e32 v17, 6, v8
     v_min_i32_e32 v19, 9, v2
@@ -31943,13 +31486,13 @@ body_0:
     v_add_nc_u32_e32 v22, v19, v13
     v_add_nc_u32_e32 v23, v21, v17
     ds_store_b64 v195, v[22:23] offset:53816
-.L_3039c:
+.L_30478:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s7, s6
-    s_cbranch_execz .L_30a04
+    s_cbranch_execz .L_30ae0
     v_ashrrev_i32_e32 v13, 31, v12
     v_ashrrev_i32_e32 v21, 31, v20
     s_ashr_i32 s15, s14, 31
@@ -31966,16 +31509,16 @@ body_0:
     v_add_nc_u32_e32 v12, v12, v2
     v_lshlrev_b32_e32 v13, 11, v8
     v_lshl_add_u64 v[2:3], v[20:21], 2, v[10:11]
-    s_branch .L_30428
-.L_3040c:
+    s_branch .L_30504
+.L_304e8:
     s_or_b32 exec_lo, exec_lo, s6
     v_add_nc_u32_e32 v14, 8, v14
     v_add_nc_u64_e32 v[2:3], 32, v[2:3]
     v_cmp_ge_i32_e32 vcc_lo, v14, v16
     s_or_b32 s8, vcc_lo, s8
     s_and_not1_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_30a04
-.L_30428:
+    s_cbranch_execz .L_30ae0
+.L_30504:
     v_add_nc_u32_e32 v30, 1, v14
     v_add_nc_u32_e32 v28, 2, v14
     v_readfirstlane_b32 s10, v10
@@ -32003,7 +31546,7 @@ body_0:
     global_load_b32 v19, v34, s[10:11] scale_offset
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_30534
+    s_cbranch_scc1 .L_30610
     global_load_b32 v33, v[2:3], off
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v33
@@ -32021,24 +31564,24 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v35, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_30538
-.L_30534:
+    s_branch .L_30614
+.L_30610:
     v_mov_b32_e32 v33, v14
-.L_30538:
+.L_30614:
     s_mov_b32 s6, exec_lo
     v_cmpx_lt_i32_e32 -1, v33
-    s_cbranch_execz .L_30564
+    s_cbranch_execz .L_30640
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v34, -1, v14
     v_add_nc_u32_e32 v33, v33, v13
     s_wait_kmcnt 0x0
     global_store_b32 v33, v34, s[18:19] scale_offset scope:SCOPE_DEV
-.L_30564:
+.L_30640:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s22, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_305d0
+    s_cbranch_scc1 .L_306ac
     s_wait_loadcnt 0x6
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v32
     v_cndmask_b32_e32 v32, 0, v32, vcc_lo
@@ -32055,27 +31598,27 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v34, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_305d8
-.L_305d0:
+    s_branch .L_306b4
+.L_306ac:
     s_wait_loadcnt 0x6
     v_mov_b32_e32 v32, v30
-.L_305d8:
+.L_306b4:
     v_cmp_lt_i32_e32 vcc_lo, -1, v32
     v_cmp_lt_i32_e64 s6, v30, v16
     s_and_b32 s9, s6, vcc_lo
     s_and_saveexec_b32 s6, s9
-    s_cbranch_execz .L_30610
+    s_cbranch_execz .L_306ec
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v30, -1, v30
     v_add_nc_u32_e32 v32, v32, v13
     s_wait_kmcnt 0x0
     global_store_b32 v32, v30, s[18:19] scale_offset scope:SCOPE_DEV
-.L_30610:
+.L_306ec:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s22, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_3067c
+    s_cbranch_scc1 .L_30758
     s_wait_loadcnt 0x5
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v31
     v_cndmask_b32_e32 v30, 0, v31, vcc_lo
@@ -32092,26 +31635,26 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v32, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_30680
-.L_3067c:
+    s_branch .L_3075c
+.L_30758:
     v_mov_b32_e32 v30, v28
-.L_30680:
+.L_3075c:
     v_cmp_lt_i32_e32 vcc_lo, -1, v30
     v_cmp_lt_i32_e64 s6, v28, v16
     s_and_b32 s9, s6, vcc_lo
     s_and_saveexec_b32 s6, s9
-    s_cbranch_execz .L_306b8
+    s_cbranch_execz .L_30794
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v28, -1, v28
     v_add_nc_u32_e32 v30, v30, v13
     s_wait_kmcnt 0x0
     global_store_b32 v30, v28, s[18:19] scale_offset scope:SCOPE_DEV
-.L_306b8:
+.L_30794:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s22, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_30724
+    s_cbranch_scc1 .L_30800
     s_wait_loadcnt 0x4
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v29
     v_cndmask_b32_e32 v28, 0, v29, vcc_lo
@@ -32128,26 +31671,26 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v30, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_30728
-.L_30724:
+    s_branch .L_30804
+.L_30800:
     v_mov_b32_e32 v28, v24
-.L_30728:
+.L_30804:
     v_cmp_lt_i32_e32 vcc_lo, -1, v28
     v_cmp_lt_i32_e64 s6, v24, v16
     s_and_b32 s9, s6, vcc_lo
     s_and_saveexec_b32 s6, s9
-    s_cbranch_execz .L_30760
+    s_cbranch_execz .L_3083c
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v24, -1, v24
     v_add_nc_u32_e32 v28, v28, v13
     s_wait_kmcnt 0x0
     global_store_b32 v28, v24, s[18:19] scale_offset scope:SCOPE_DEV
-.L_30760:
+.L_3083c:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s22, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_307cc
+    s_cbranch_scc1 .L_308a8
     s_wait_loadcnt 0x3
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v25
     v_cndmask_b32_e32 v24, 0, v25, vcc_lo
@@ -32164,26 +31707,26 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v28, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_307d0
-.L_307cc:
+    s_branch .L_308ac
+.L_308a8:
     v_mov_b32_e32 v24, v22
-.L_307d0:
+.L_308ac:
     v_cmp_lt_i32_e32 vcc_lo, -1, v24
     v_cmp_lt_i32_e64 s6, v22, v16
     s_and_b32 s9, s6, vcc_lo
     s_and_saveexec_b32 s6, s9
-    s_cbranch_execz .L_30808
+    s_cbranch_execz .L_308e4
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v22, -1, v22
     v_add_nc_u32_e32 v24, v24, v13
     s_wait_kmcnt 0x0
     global_store_b32 v24, v22, s[18:19] scale_offset scope:SCOPE_DEV
-.L_30808:
+.L_308e4:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s22, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_30874
+    s_cbranch_scc1 .L_30950
     s_wait_loadcnt 0x2
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v23
     v_cndmask_b32_e32 v22, 0, v23, vcc_lo
@@ -32200,26 +31743,26 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v24, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_30878
-.L_30874:
+    s_branch .L_30954
+.L_30950:
     v_mov_b32_e32 v22, v20
-.L_30878:
+.L_30954:
     v_cmp_lt_i32_e32 vcc_lo, -1, v22
     v_cmp_lt_i32_e64 s6, v20, v16
     s_and_b32 s9, s6, vcc_lo
     s_and_saveexec_b32 s6, s9
-    s_cbranch_execz .L_308b0
+    s_cbranch_execz .L_3098c
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v20, -1, v20
     v_add_nc_u32_e32 v22, v22, v13
     s_wait_kmcnt 0x0
     global_store_b32 v22, v20, s[18:19] scale_offset scope:SCOPE_DEV
-.L_308b0:
+.L_3098c:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s22, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_3091c
+    s_cbranch_scc1 .L_309f8
     s_wait_loadcnt 0x1
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v21
     v_cndmask_b32_e32 v20, 0, v21, vcc_lo
@@ -32236,26 +31779,26 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v22, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_30920
-.L_3091c:
+    s_branch .L_309fc
+.L_309f8:
     v_mov_b32_e32 v20, v17
-.L_30920:
+.L_309fc:
     v_cmp_lt_i32_e32 vcc_lo, -1, v20
     v_cmp_lt_i32_e64 s6, v17, v16
     s_and_b32 s9, s6, vcc_lo
     s_and_saveexec_b32 s6, s9
-    s_cbranch_execz .L_30958
+    s_cbranch_execz .L_30a34
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v17, -1, v17
     v_add_nc_u32_e32 v20, v20, v13
     s_wait_kmcnt 0x0
     global_store_b32 v20, v17, s[18:19] scale_offset scope:SCOPE_DEV
-.L_30958:
+.L_30a34:
     s_or_b32 exec_lo, exec_lo, s6
     s_and_b32 s6, s22, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_309c4
+    s_cbranch_scc1 .L_30aa0
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v19
     v_cndmask_b32_e32 v17, 0, v19, vcc_lo
@@ -32272,34 +31815,34 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v20, v4
     v_add_co_ci_u32_e64 v12, null, 0, v12, s6
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_309c8
-.L_309c4:
+    s_branch .L_30aa4
+.L_30aa0:
     v_mov_b32_e32 v17, v15
-.L_309c8:
+.L_30aa4:
     v_cmp_lt_i32_e32 vcc_lo, -1, v17
     v_cmp_lt_i32_e64 s6, v15, v16
     s_and_b32 s9, s6, vcc_lo
     s_and_saveexec_b32 s6, s9
-    s_cbranch_execz .L_3040c
+    s_cbranch_execz .L_304e8
     s_load_b128 s[16:19], s[74:75], 0x108 nv
     v_max_i32_e32 v15, -1, v15
     v_add_nc_u32_e32 v17, v17, v13
     s_wait_kmcnt 0x0
     global_store_b32 v17, v15, s[18:19] scale_offset scope:SCOPE_DEV
-    s_branch .L_3040c
-.L_30a04:
+    s_branch .L_304e8
+.L_30ae0:
     s_or_b32 exec_lo, exec_lo, s7
     v_cmp_ne_u32_e32 vcc_lo, 0, v27
-    s_cbranch_vccnz .L_30a74
+    s_cbranch_vccnz .L_30b50
     s_min_i32 s6, s14, 0x800
     v_add_nc_u32_e32 v3, s6, v204
     s_mov_b32 s6, exec_lo
     v_cmpx_gt_i32_e32 0x800, v3
     s_load_b128 s[8:11], s[74:75], 0x108 nv
-    s_cbranch_execz .L_30a70
+    s_cbranch_execz .L_30b4c
     v_lshlrev_b32_e32 v2, 11, v8
     s_mov_b32 s7, 0
-.L_30a3c:
+.L_30b18:
     v_add_nc_u32_e32 v4, v3, v2
     v_cmp_lt_i32_e32 vcc_lo, 0x6ff, v3
     s_wait_kmcnt 0x0
@@ -32308,17 +31851,17 @@ body_0:
     s_or_b32 s7, vcc_lo, s7
     v_mov_b32_e32 v3, v4
     s_and_not1_b32 exec_lo, exec_lo, s7
-    s_cbranch_execnz .L_30a3c
-.L_30a70:
+    s_cbranch_execnz .L_30b18
+.L_30b4c:
     s_or_b32 exec_lo, exec_lo, s6
-.L_30a74:
+.L_30b50:
     s_mov_b32 s6, 0
-.L_30a78:
+.L_30b54:
     s_and_b32 vcc_lo, exec_lo, s6
-    s_cbranch_vccz .L_31744
+    s_cbranch_vccz .L_31848
     s_mov_b32 s62, exec_lo
     v_cmpx_eq_u32_e32 0, v26
-    s_cbranch_execz .L_31740
+    s_cbranch_execz .L_31844
     s_wait_kmcnt 0x0
     s_load_b128 s[8:11], s[74:75], 0xc0 nv
     v_lshlrev_b64_e32 v[10:11], 2, v[8:9]
@@ -32326,15 +31869,17 @@ body_0:
     v_add_nc_u64_e32 v[2:3], s[8:9], v[10:11]
     global_load_b32 v14, v[2:3], off
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_30ad0
-    v_mov_b32_e32 v197, s94
+    s_cbranch_execz .L_30bb4
+    v_readlane_b32 s7, v254, 21
     v_mov_b32_e32 v194, v195
     v_mov_b32_e32 v196, 0x200
+    v_mov_b32_e32 v197, s7
     ds_store_b128 v195, v[194:197] offset:53664
-.L_30ad0:
+.L_30bb4:
     s_or_b32 exec_lo, exec_lo, s6
     s_load_b256 s[12:19], s[74:75], 0xd0 nv
-    s_add_co_i32 s6, s94, 31
+    v_readlane_b32 s11, v254, 21
+    s_add_co_i32 s6, s11, 31
     s_ashr_i32 s7, s6, 31
     s_lshr_b32 s7, s7, 27
     s_add_co_i32 s7, s6, s7
@@ -32343,39 +31888,40 @@ body_0:
     s_cmp_lg_u32 s6, s8
     s_cselect_b32 s8, -1, 0
     s_cmp_lt_i32 s6, 0
-    s_mov_b32 s6, s53
-    s_cselect_b32 s10, -1, 0
-    s_and_b32 s8, s10, s8
-    s_sub_co_ci_u32 s8, s9, 0
     s_wait_kmcnt 0x0
     s_mov_b32 s22, s18
-    v_mul_lo_u32 v15, s8, v27
+    s_cselect_b32 s10, -1, 0
+    s_mov_b32 s6, s53
     s_mov_b32 s7, s22
+    s_and_b32 s8, s10, s8
+    s_sub_co_ci_u32 s8, s9, 0
+    s_ashr_i64 s[6:7], s[6:7], 30
+    v_mul_lo_u32 v15, s8, v27
+    v_mul_u64_e32 v[2:3], s[6:7], v[8:9]
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
-    s_ashr_i64 s[6:7], s[6:7], 30
     s_barrier_signal 2
-    v_mul_u64_e32 v[2:3], s[6:7], v[8:9]
     s_mov_b64 s[20:21], s[16:17]
     s_mul_u64 s[6:7], s[100:101], 0x8120
-    v_add_nc_u32_e32 v4, s8, v15
-    s_add_nc_u64 s[16:17], s[40:41], s[6:7]
     s_cmp_gt_i32 s38, 0x200
+    s_add_nc_u64 s[16:17], s[40:41], s[6:7]
+    v_add_nc_u32_e32 v4, s8, v15
     s_add_nc_u64 s[14:15], s[16:17], 0x8000
     s_cselect_b32 s63, -1, 0
-    v_min_i32_e32 v9, s94, v4
     s_cmp_lt_i32 s38, 0x201
+    v_min_i32_e32 v9, s11, v4
     s_barrier_wait 1
     v_add_nc_u64_e32 v[6:7], s[20:21], v[2:3]
-    s_cbranch_scc1 .L_3138c
+    s_cbranch_scc1 .L_31488
     v_lshrrev_b32_e32 v2, 27, v205
     v_add_nc_u32_e32 v17, v15, v204
+    v_readlane_b32 s10, v254, 21
     v_add_nc_u32_e32 v18, -1, v9
     v_cmp_gt_i32_e64 s7, 32, v204
-    s_mov_b32 s21, 0
     v_add_nc_u32_e32 v2, v204, v2
     v_cmp_lt_i32_e64 s6, v17, v9
-    s_or_b32 s22, s94, 0x80000000
+    s_mov_b32 s21, 0
+    s_or_b32 s22, s10, 0x80000000
     v_and_b32_e32 v2, 0xffffffe0, v2
     v_sub_nc_u32_e32 v3, v204, v2
     v_bfe_i32 v2, v3, 0, 8
@@ -32401,21 +31947,21 @@ body_0:
     v_sub_nc_u32_e32 v29, 0xf90000, v2
     v_sub_nc_u32_e32 v30, 0xf80000, v2
     ds_load_b32 v2, v195 offset:53676
-    s_branch .L_30c8c
-.L_30c68:
+    s_branch .L_30d80
+.L_30d5c:
     s_or_b32 exec_lo, exec_lo, s11
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     ds_load_b32 v2, v195 offset:53676
-.L_30c80:
+.L_30d74:
     s_add_co_i32 s21, s21, 1
     s_cmp_lg_u32 s21, 4
-    s_cbranch_scc0 .L_3138c
-.L_30c8c:
+    s_cbranch_scc0 .L_31488
+.L_30d80:
     s_wait_dscnt 0x0
     v_cmp_gt_i32_e32 vcc_lo, 0, v2
-    s_cbranch_vccnz .L_30c80
+    s_cbranch_vccnz .L_30d74
     ds_load_b128 v[2:5], v195 offset:53664
     s_wait_dscnt 0x0
     v_add_nc_u32_e32 v5, 0, v223
@@ -32430,18 +31976,18 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s11, s6
-    s_cbranch_execz .L_30ee4
+    s_cbranch_execz .L_30fd8
     v_mov_b32_e32 v12, v17
     s_mov_b32 s27, 0
-    s_branch .L_30d14
-.L_30cf8:
+    s_branch .L_30e08
+.L_30dec:
     s_or_b32 exec_lo, exec_lo, s10
     v_add_nc_u32_e32 v12, 0x400, v12
     v_cmp_ge_i32_e32 vcc_lo, v12, v9
     s_or_b32 s27, vcc_lo, s27
     s_and_not1_b32 exec_lo, exec_lo, s27
-    s_cbranch_execz .L_30ee4
-.L_30d14:
+    s_cbranch_execz .L_30fd8
+.L_30e08:
     v_readfirstlane_b32 s34, v6
     v_readfirstlane_b32 s35, v7
     v_add_nc_u32_e32 v34, 0x100, v12
@@ -32463,14 +32009,14 @@ body_0:
     v_cndmask_b32_e64 v36, -|v36|, v37, vcc_lo
     v_and_b32_e32 v37, v36, v3
     v_cmpx_eq_u32_e32 v37, v2
-    s_cbranch_execz .L_30dc0
+    s_cbranch_execz .L_30eb4
     v_ashrrev_i32_e32 v36, s25, v36
     v_mov_b32_e32 v37, 1
     v_lshlrev_b32_e32 v36, 2, v36
     v_and_b32_e32 v36, 0x3fc, v36
     v_add_nc_u32_e32 v36, v36, v16
     ds_add_u32 v36, v37
-.L_30dc0:
+.L_30eb4:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x2
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v35
@@ -32483,14 +32029,14 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v36, v2
     s_and_b32 s34, s10, vcc_lo
     s_and_saveexec_b32 s10, s34
-    s_cbranch_execz .L_30e20
+    s_cbranch_execz .L_30f14
     v_ashrrev_i32_e32 v34, s25, v35
     v_mov_b32_e32 v35, 1
     v_lshlrev_b32_e32 v34, 2, v34
     v_and_b32_e32 v34, 0x3fc, v34
     v_add_nc_u32_e32 v34, v34, v16
     ds_add_u32 v34, v35
-.L_30e20:
+.L_30f14:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x1
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v33
@@ -32503,14 +32049,14 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v34, v2
     s_and_b32 s34, s10, vcc_lo
     s_and_saveexec_b32 s10, s34
-    s_cbranch_execz .L_30e80
+    s_cbranch_execz .L_30f74
     v_ashrrev_i32_e32 v32, s25, v33
     v_mov_b32_e32 v33, 1
     v_lshlrev_b32_e32 v32, 2, v32
     v_and_b32_e32 v32, 0x3fc, v32
     v_add_nc_u32_e32 v32, v32, v16
     ds_add_u32 v32, v33
-.L_30e80:
+.L_30f74:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v31
@@ -32523,15 +32069,15 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v32, v2
     s_and_b32 s34, s10, vcc_lo
     s_and_saveexec_b32 s10, s34
-    s_cbranch_execz .L_30cf8
+    s_cbranch_execz .L_30dec
     v_ashrrev_i32_e32 v13, s25, v31
     v_mov_b32_e32 v31, 1
     v_lshlrev_b32_e32 v13, 2, v13
     v_and_b32_e32 v13, 0x3fc, v13
     v_add_nc_u32_e32 v13, v13, v16
     ds_add_u32 v13, v31
-    s_branch .L_30cf8
-.L_30ee4:
+    s_branch .L_30dec
+.L_30fd8:
     s_or_b32 exec_lo, exec_lo, s11
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -32551,17 +32097,17 @@ body_0:
     s_wait_dscnt 0x0
     v_add3_u32 v12, v31, v12, v13
     v_cmpx_ne_u32_e32 0, v12
-    s_cbranch_execz .L_30f64
+    s_cbranch_execz .L_31058
     v_lshl_add_u32 v13, v5, 10, v223
     global_atomic_add_u32 v13, v12, s[16:17] scope:SCOPE_DEV
-.L_30f64:
+.L_31058:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s27, s0
-    s_cbranch_execz .L_31020
+    s_cbranch_execz .L_31114
     v_add_nc_u32_e32 v12, s21, v19
     s_mov_b32 s10, exec_lo
     s_mov_b32 s11, exec_lo
@@ -32570,20 +32116,20 @@ body_0:
     v_ashrrev_i32_e32 v13, 31, v12
     v_add_nc_u64_e32 v[12:13], s[14:15], v[12:13]
     v_cmpx_eq_u32_e32 0, v31
-    s_cbranch_execz .L_30fbc
+    s_cbranch_execz .L_310b0
     s_bcnt1_i32_b32 s10, s10
     v_mov_b32_e32 v31, s10
     global_atomic_add_u32 v[12:13], v31, off scope:SCOPE_DEV
-.L_30fbc:
+.L_310b0:
     s_or_b32 exec_lo, exec_lo, s11
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v31, v[12:13], off scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 31, v31
-    s_cbranch_vccnz .L_31020
+    s_cbranch_vccnz .L_31114
     s_mov_b64 s[10:11], 0
-.L_30fec:
+.L_310e0:
     s_sleep 1
     global_load_b32 v31, v[12:13], off scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s34, 0x8f0d17f, s[10:11]
@@ -32592,14 +32138,14 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 32, v31
     s_and_b32 s34, s34, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s34
-    s_cbranch_vccnz .L_30fec
-.L_31020:
+    s_cbranch_vccnz .L_310e0
+.L_31114:
     s_or_b32 exec_lo, exec_lo, s27
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s11, s7
-    s_cbranch_execz .L_30c68
+    s_cbranch_execz .L_30d5c
     v_lshlrev_b32_e32 v5, 10, v5
     v_sub_nc_u32_e32 v5, v5, v20
     v_add_nc_u32_e32 v12, 0x3fc, v5
@@ -32725,20 +32271,21 @@ body_0:
     v_max_i32_dpp v12, v12, v12 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_permlanex16_b32 v13, v12, s24, 0xfedcba98
     s_and_b32 exec_lo, exec_lo, s9
-    s_cbranch_execz .L_30c68
+    s_cbranch_execz .L_30d5c
     v_max_i32_e32 v4, v4, v5
-    v_max_i32_e32 v12, v12, v13
     s_lshr_b32 s10, 0xff000000, s23
+    v_max_i32_e32 v12, v12, v13
     v_or_b32_e32 v3, s10, v3
+    v_readlane_b32 s10, v254, 21
     v_bfe_u32 v5, v4, 16, 8
-    v_cmp_eq_u32_e32 vcc_lo, 0, v12
     v_and_b32_e32 v4, 0xffff, v4
+    v_cmp_eq_u32_e32 vcc_lo, 0, v12
     v_lshl_or_b32 v2, v5, s25, v2
-    v_mov_b32_e32 v5, s94
+    v_mov_b32_e32 v5, s10
     v_cndmask_b32_e32 v5, s22, v5, vcc_lo
     ds_store_b128 v195, v[2:5] offset:53664
-    s_branch .L_30c68
-.L_3138c:
+    s_branch .L_30d5c
+.L_31488:
     s_wait_dscnt 0x0
     ds_load_b128 v[2:5], v195 offset:53664
     s_wait_dscnt 0x0
@@ -32747,7 +32294,7 @@ body_0:
     v_mov_b32_e32 v5, v204
     s_and_b32 s7, vcc_lo, s63
     s_and_saveexec_b32 s6, s7
-    s_cbranch_execz .L_313f8
+    s_cbranch_execz .L_314f4
     s_mul_hi_u32 s7, s100, 0xaaaaaaab
     v_and_b32_e32 v5, 0x7fffffff, v2
     s_lshr_b32 s7, s7, 2
@@ -32760,12 +32307,12 @@ body_0:
     v_add_nc_u64_e32 v[10:11], s[8:9], v[10:11]
     global_store_b32 v[10:11], v5, off
     v_mov_b32_e32 v5, 0
-.L_313f8:
+.L_314f4:
     s_or_b32 exec_lo, exec_lo, s6
     v_add_nc_u32_e32 v5, v5, v15
     s_mov_b32 s6, exec_lo
     v_cmpx_lt_i32_e32 v5, v9
-    s_cbranch_execz .L_316a8
+    s_cbranch_execz .L_317a4
     s_load_b128 s[8:11], s[74:75], 0xa8 nv
     v_lshlrev_b32_e32 v10, 5, v8
     v_max_i32_e32 v194, 0, v14
@@ -32793,20 +32340,20 @@ body_0:
     s_mul_i32 s13, s13, s12
     s_mul_hi_u32 s13, s12, s13
     s_add_co_i32 s12, s12, s13
-    s_branch .L_314b4
-.L_31498:
+    s_branch .L_315b0
+.L_31594:
     s_or_b32 exec_lo, exec_lo, s13
     v_add_nc_u32_e32 v5, 0x100, v5
     v_cmp_ge_i32_e32 vcc_lo, v5, v9
     s_or_b32 s7, vcc_lo, s7
     s_and_not1_b32 exec_lo, exec_lo, s7
-    s_cbranch_execz .L_316a8
-.L_314b4:
+    s_cbranch_execz .L_317a4
+.L_315b0:
     s_and_b32 s13, s63, exec_lo
     v_mov_b32_e32 v16, v5
     s_cselect_b32 s13, 1, 0
     s_cmp_lg_u32 s13, 1
-    s_cbranch_scc1 .L_315a8
+    s_cbranch_scc1 .L_316a4
     v_readfirstlane_b32 s14, v6
     v_readfirstlane_b32 s15, v7
     s_mov_b32 s13, exec_lo
@@ -32820,34 +32367,34 @@ body_0:
     v_and_b32_e32 v17, v16, v3
     v_mov_b32_e32 v16, -1
     v_cmpx_lt_u32_e32 v2, v17
-    s_cbranch_execz .L_3154c
+    s_cbranch_execz .L_31648
     s_mov_b32 s15, exec_lo
     s_mov_b32 s14, exec_lo
     v_mbcnt_lo_u32_b32 v16, s15, 0
     v_cmpx_eq_u32_e32 0, v16
-    s_cbranch_execz .L_3153c
+    s_cbranch_execz .L_31638
     s_bcnt1_i32_b32 s15, s15
     v_mov_b32_e32 v18, s15
     global_atomic_add_u32 v18, v[10:11], v18, off th:TH_ATOMIC_RETURN scope:SCOPE_DEV
-.L_3153c:
+.L_31638:
     s_or_b32 exec_lo, exec_lo, s14
     s_wait_loadcnt 0x0
     v_readfirstlane_b32 s14, v18
     v_add_nc_u32_e32 v16, s14, v16
-.L_3154c:
+.L_31648:
     s_or_b32 exec_lo, exec_lo, s13
     s_mov_b32 s13, exec_lo
     v_cmpx_eq_u32_e32 v17, v2
-    s_cbranch_execz .L_315a4
+    s_cbranch_execz .L_316a0
     s_mov_b32 s15, exec_lo
     s_mov_b32 s14, exec_lo
     v_mbcnt_lo_u32_b32 v16, s15, 0
     v_cmpx_eq_u32_e32 0, v16
-    s_cbranch_execz .L_31588
+    s_cbranch_execz .L_31684
     s_bcnt1_i32_b32 s15, s15
     v_mov_b32_e32 v17, s15
     global_atomic_add_u32 v17, v[10:11], v17, off offset:4 th:TH_ATOMIC_RETURN scope:SCOPE_DEV
-.L_31588:
+.L_31684:
     s_or_b32 exec_lo, exec_lo, s14
     s_wait_loadcnt 0x0
     v_readfirstlane_b32 s14, v17
@@ -32855,12 +32402,12 @@ body_0:
     v_add_nc_u32_e32 v17, v16, v15
     v_cmp_lt_i32_e32 vcc_lo, v16, v4
     v_cndmask_b32_e32 v16, -1, v17, vcc_lo
-.L_315a4:
+.L_316a0:
     s_or_b32 exec_lo, exec_lo, s13
-.L_315a8:
+.L_316a4:
     s_mov_b32 s13, exec_lo
     v_cmpx_lt_i32_e32 -1, v16
-    s_cbranch_execz .L_31498
+    s_cbranch_execz .L_31594
     s_load_b96 s[40:42], s[74:75], 0xf8 nv
     v_add_nc_u32_e32 v16, v16, v14
     v_max_i32_e32 v18, -1, v5
@@ -32904,21 +32451,22 @@ body_0:
     v_mov_b32_e32 v19, s9
     v_cndmask_b32_e32 v18, 0, v18, vcc_lo
     global_store_b64 v[16:17], v[18:19], off offset:8 scope:SCOPE_DEV
-    s_branch .L_31498
-.L_316a8:
+    s_branch .L_31594
+.L_317a4:
     s_or_b32 exec_lo, exec_lo, s6
     v_cmp_ne_u32_e32 vcc_lo, 0, v27
-    s_cbranch_vccnz .L_31740
-    s_min_i32 s6, s94, 0x200
+    s_cbranch_vccnz .L_31844
+    v_readlane_b32 s6, v254, 21
+    s_min_i32 s6, s6, 0x200
     v_add_nc_u32_e32 v3, s6, v204
     v_cmp_gt_i32_e32 vcc_lo, 0x200, v3
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_31740
+    s_cbranch_execz .L_31844
     v_lshlrev_b32_e32 v2, 9, v8
     s_mov_b32 s6, 0
     s_or_b32 s7, s28, 0x80000003
     s_mov_b32 s8, s6
-.L_316e4:
+.L_317e8:
     s_load_b96 s[12:14], s[74:75], 0xf8 nv
     v_add_nc_u32_e32 v4, v3, v2
     v_mov_b64_e32 v[6:7], s[6:7]
@@ -32933,45 +32481,29 @@ body_0:
     v_add_nc_u32_e32 v4, 0x100, v3
     v_mov_b32_e32 v3, v4
     s_and_not1_b32 exec_lo, exec_lo, s8
-    s_cbranch_execnz .L_316e4
-.L_31740:
+    s_cbranch_execnz .L_317e8
+.L_31844:
     s_or_b32 exec_lo, exec_lo, s62
-.L_31744:
-.if RANK == 0
-    v_readlane_b32 s6, v254, 28
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s6, v254, 29
-.endif
-    s_and_b32 s6, s6, exec_lo
-    s_cselect_b32 s6, 1, 0
-    s_cmp_lg_u32 s6, 1
-    s_cbranch_scc0 .L_31774
-    s_get_pc_i64 s[102:103]
-.L_31760:
-    s_add_co_u32 s102, s102, (.L_06ed0-.L_31760)&0xffffffff
-    s_add_co_ci_u32 s103, s103, (.L_06ed0-.L_31760)>>32
-    s_set_pc_i64 s[102:103]
-.L_31774:
-.if RANK == 0
-    v_readlane_b32 s6, v254, 5
-    v_readlane_b32 s7, v254, 6
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s6, v254, 6
-    v_readlane_b32 s7, v254, 7
-.endif
-    s_load_b64 s[40:41], s[6:7], 0x0 nv
-.if RANK == 0
-    v_readlane_b32 s6, v254, 26
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
+.L_31848:
     v_readlane_b32 s6, v254, 27
-.endif
     s_and_b32 s6, s6, exec_lo
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_32cf8
+    s_cbranch_scc0 .L_31878
+    s_get_pc_i64 s[102:103]
+.L_31864:
+    s_add_co_u32 s102, s102, (.L_06ed0-.L_31864)&0xffffffff
+    s_add_co_ci_u32 s103, s103, (.L_06ed0-.L_31864)>>32
+    s_set_pc_i64 s[102:103]
+.L_31878:
+    v_readlane_b32 s6, v254, 4
+    v_readlane_b32 s7, v254, 5
+    s_load_b64 s[40:41], s[6:7], 0x0 nv
+    v_readlane_b32 s6, v254, 25
+    s_and_b32 s6, s6, exec_lo
+    s_cselect_b32 s6, 1, 0
+    s_cmp_lg_u32 s6, 1
+    s_cbranch_scc1 .L_32dfc
     s_add_co_i32 s6, s78, 0xc0
     ds_load_b128 v[6:9], v195 offset:58800
     s_ashr_i32 s7, s6, 31
@@ -32990,7 +32522,7 @@ body_0:
     v_cmp_lt_u32_e64 s6, 0x200, v5
     s_and_b32 s6, vcc_lo, s6
     s_and_saveexec_b32 s23, s6
-    s_cbranch_execz .L_32cf4
+    s_cbranch_execz .L_32df8
     v_sub_nc_u32_e32 v9, 0, v39
     v_sub_nc_u32_e32 v8, 0, v3
     v_lshrrev_b32_e32 v2, 27, v205
@@ -33075,7 +32607,7 @@ body_0:
     s_cselect_b32 s12, -1, 0
     s_and_b32 s13, s8, s12
     s_and_saveexec_b32 s12, s13
-    s_cbranch_execz .L_31a14
+    s_cbranch_execz .L_31b18
     s_mov_b32 s13, exec_lo
     v_mbcnt_lo_u32_b32 v9, s13, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v9
@@ -33085,7 +32617,7 @@ body_0:
     s_mul_i32 s11, s11, s13
     v_mov_b32_e32 v9, s11
     ds_add_u32 v195, v9 offset:53680
-.L_31a14:
+.L_31b18:
     s_or_b32 exec_lo, exec_lo, s12
     v_med3_i32 v12, v6, 0, 0xff
     v_med3_i32 v6, v8, 0, 0xff
@@ -33116,10 +32648,10 @@ body_0:
     v_lshl_add_u64 v[2:3], v[36:37], 2, s[10:11]
     s_wait_dscnt 0x0
     v_cmpx_ne_u32_e32 0, v8
-    s_cbranch_execz .L_31ae0
+    s_cbranch_execz .L_31be4
     v_lshl_add_u64 v[14:15], v[204:205], 2, v[2:3]
     global_atomic_add_u32 v[14:15], v8, off scope:SCOPE_DEV
-.L_31ae0:
+.L_31be4:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
@@ -33129,7 +32661,7 @@ body_0:
     s_add_nc_u64 s[20:21], s[10:11], 0x8000
     s_barrier_wait 1
     s_and_saveexec_b32 s9, s0
-    s_cbranch_execz .L_31ba0
+    s_cbranch_execz .L_31ca4
     v_lshl_or_b32 v8, v34, 5, 24
     v_mov_b32_e32 v9, 1
     global_atomic_add_u32 v8, v9, s[20:21] scope:SCOPE_DEV
@@ -33139,12 +32671,12 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, v9, v39
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_31ba0
+    s_cbranch_execz .L_31ca4
     v_ashrrev_i32_e32 v9, 31, v8
     s_mov_b64 s[10:11], 0
     s_mov_b32 s12, 0
     v_add_nc_u64_e32 v[8:9], s[20:21], v[8:9]
-.L_31b64:
+.L_31c68:
     s_sleep 1
     global_load_b32 v13, v[8:9], off scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s14, 0x8f0d17e, s[10:11]
@@ -33155,15 +32687,15 @@ body_0:
     s_and_b32 s14, exec_lo, s14
     s_or_b32 s12, s14, s12
     s_and_not1_b32 exec_lo, exec_lo, s12
-    s_cbranch_execnz .L_31b64
-.L_31ba0:
+    s_cbranch_execnz .L_31c68
+.L_31ca4:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_mov_b32 s10, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 32, v204
-    s_cbranch_execz .L_31eec
+    s_cbranch_execz .L_31ff0
     v_lshlrev_b32_e32 v8, 3, v4
     v_cmp_lt_i32_e32 vcc_lo, 15, v4
     v_sub_nc_u32_e32 v194, 0xff, v8
@@ -33275,13 +32807,13 @@ body_0:
     v_permlanex16_b32 v3, v2, s24, 0xfedcba98
     v_permlanex16_b32 v8, v4, s24, 0xfedcba98
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_31eec
+    s_cbranch_execz .L_31ff0
     v_max_i32_e32 v9, v2, v3
     v_max_i32_e32 v3, v4, v8
     v_ashrrev_i32_e32 v2, 16, v9
     v_and_b32_e32 v4, 0xffff, v9
     ds_store_b128 v195, v[2:5] offset:53664
-.L_31eec:
+.L_31ff0:
     s_or_b32 exec_lo, exec_lo, s10
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -33299,7 +32831,7 @@ body_0:
     s_and_b32 s25, s10, s9
     s_xor_b32 s27, s25, -1
     s_and_b32 vcc_lo, exec_lo, s27
-    s_cbranch_vccnz .L_32b84
+    s_cbranch_vccnz .L_32c88
     v_cmp_ne_u32_e32 vcc_lo, v204, v10
     v_ashrrev_i32_e32 v2, 5, v11
     s_and_b32 s9, s1, vcc_lo
@@ -33324,7 +32856,7 @@ body_0:
     v_cndmask_b32_e64 v3, 0, 1, s35
     v_cmp_ne_u32_e64 s10, 0, v3
     s_and_saveexec_b32 s15, s8
-    s_cbranch_execz .L_32000
+    s_cbranch_execz .L_32104
     s_bcnt1_i32_b32 s8, s11
     s_bcnt1_i32_b32 s16, s12
     s_bcnt1_i32_b32 s17, s10
@@ -33335,7 +32867,7 @@ body_0:
     v_mov_b32_e32 v12, s16
     v_mov_b32_e32 v13, s17
     ds_store_b64 v3, v[12:13] offset:54704
-.L_32000:
+.L_32104:
     s_or_b32 exec_lo, exec_lo, s15
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -33346,7 +32878,7 @@ body_0:
     ds_load_2addr_b64 v[16:19], v3 offset0:186 offset1:187
     ds_load_2addr_b64 v[12:15], v3 offset0:188 offset1:189
     s_and_saveexec_b32 s8, s0
-    s_cbranch_execz .L_3214c
+    s_cbranch_execz .L_32250
     s_wait_dscnt 0x3
     v_add_nc_u32_e32 v3, v23, v21
     v_add_nc_u32_e32 v5, v22, v20
@@ -33373,7 +32905,7 @@ body_0:
     s_wait_loadcnt 0x0
     ds_store_b32 v195, v3 offset:54768
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_3214c
+    s_cbranch_execz .L_32250
     s_cvt_f32_u32 s14, s14
     s_mov_b32 s15, 0x427e0000
     s_lshl_b32 s13, s13, 6
@@ -33396,7 +32928,7 @@ body_0:
     v_lshl_add_u64 v[42:43], v[34:35], 2, s[14:15]
     v_add_f32_e32 v3, v7, v3
     global_store_b32 v[42:43], v3, off
-.L_3214c:
+.L_32250:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
@@ -33426,7 +32958,7 @@ body_0:
     v_and_b32_e32 v5, 0xffff, v3
     s_and_saveexec_b32 s52, s62
     s_mov_b64 s[62:63], s[20:21]
-    s_cbranch_execz .L_3226c
+    s_cbranch_execz .L_32370
     s_load_b96 s[20:22], s[74:75], 0xf8 nv
     v_mbcnt_lo_u32_b32 v6, s11, 0
     v_lshl_add_u32 v7, v34, 9, v5
@@ -33440,10 +32972,10 @@ body_0:
     v_mov_b32_e32 v8, v9
     v_mov_b32_e32 v9, s57
     global_store_b64 v[6:7], v[8:9], off offset:8 scope:SCOPE_DEV
-.L_3226c:
+.L_32370:
     s_or_b32 exec_lo, exec_lo, s52
     s_and_saveexec_b32 s52, s43
-    s_cbranch_execz .L_322e0
+    s_cbranch_execz .L_323e4
     v_lshlrev_b32_e32 v7, 9, v34
     s_load_b96 s[20:22], s[74:75], 0xf8 nv
     s_bcnt1_i32_b32 s11, s11
@@ -33460,7 +32992,7 @@ body_0:
     s_clause 0x1
     global_store_b32 v[6:7], v10, off scope:SCOPE_DEV
     global_store_b64 v[6:7], v[8:9], off offset:8 scope:SCOPE_DEV
-.L_322e0:
+.L_323e4:
     s_or_b32 exec_lo, exec_lo, s52
     v_cndmask_b32_e32 v2, 0, v21, vcc_lo
     v_cndmask_b32_e64 v5, 0, v23, s8
@@ -33478,17 +33010,17 @@ body_0:
     v_add3_u32 v5, v2, v7, v3
     v_lshl_add_u64 v[2:3], v[36:37], 3, s[12:13]
     s_and_saveexec_b32 s8, s39
-    s_cbranch_execz .L_32384
+    s_cbranch_execz .L_32488
     v_mbcnt_lo_u32_b32 v6, s9, 0
     v_mov_b32_e32 v30, v33
     v_add_nc_u32_e32 v6, v5, v6
     v_ashrrev_i32_e32 v7, 31, v6
     v_lshl_add_u64 v[6:7], v[6:7], 3, v[2:3]
     global_store_b64 v[6:7], v[30:31], off
-.L_32384:
+.L_32488:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s8, s35
-    s_cbranch_execz .L_323c0
+    s_cbranch_execz .L_324c4
     v_mbcnt_lo_u32_b32 v6, s10, 0
     s_bcnt1_i32_b32 s9, s9
     v_mov_b32_e32 v28, v32
@@ -33496,24 +33028,24 @@ body_0:
     v_ashrrev_i32_e32 v7, 31, v6
     v_lshl_add_u64 v[6:7], v[6:7], 3, v[2:3]
     global_store_b64 v[6:7], v[28:29], off
-.L_323c0:
+.L_324c4:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s8, s0
-    s_cbranch_execz .L_323f4
+    s_cbranch_execz .L_324f8
     v_lshl_or_b32 v5, v34, 5, 28
     v_mov_b32_e32 v6, 1
     global_atomic_add_u32 v5, v6, s[20:21] scope:SCOPE_DEV
-.L_323f4:
+.L_324f8:
     s_or_b32 exec_lo, exec_lo, s8
     s_mov_b32 s16, exec_lo
     v_cmpx_eq_u32_e32 0, v40
-    s_cbranch_execz .L_32b80
+    s_cbranch_execz .L_32c84
     s_and_saveexec_b32 s11, s0
-    s_cbranch_execz .L_3248c
+    s_cbranch_execz .L_32590
     v_lshl_or_b32 v6, v34, 5, 28
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
@@ -33521,12 +33053,12 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, v5, v39
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_3248c
+    s_cbranch_execz .L_32590
     v_ashrrev_i32_e32 v7, 31, v6
     s_mov_b64 s[8:9], 0
     s_mov_b32 s12, 0
     v_add_nc_u64_e32 v[6:7], s[20:21], v[6:7]
-.L_32450:
+.L_32554:
     s_sleep 1
     global_load_b32 v5, v[6:7], off scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s13, 0x8f0d17e, s[8:9]
@@ -33537,8 +33069,8 @@ body_0:
     s_and_b32 s13, exec_lo, s13
     s_or_b32 s12, s13, s12
     s_and_not1_b32 exec_lo, exec_lo, s12
-    s_cbranch_execnz .L_32450
-.L_3248c:
+    s_cbranch_execnz .L_32554
+.L_32590:
     s_or_b32 exec_lo, exec_lo, s11
     s_wait_storecnt 0x0
     s_load_b128 s[12:15], s[74:75], 0xc0 nv
@@ -33584,18 +33116,18 @@ body_0:
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-    s_cbranch_scc1 .L_328cc
+    s_cbranch_scc1 .L_329d0
     s_add_co_i32 s9, s9, -1
     v_mov_b32_e32 v6, 0
     s_and_b32 s13, s9, 0x1fffffff
     s_add_co_i32 s12, s13, 1
     s_and_b32 s9, s12, 3
     s_cmp_lt_u32 s13, 3
-    s_cbranch_scc1 .L_328d4
+    s_cbranch_scc1 .L_329d8
     s_and_b32 s11, s12, 0x3ffffffc
     s_mov_b32 s12, 0xe6b0
     s_mov_b32 s13, s11
-.L_325b8:
+.L_326bc:
     s_add_co_i32 s14, s12, 0xffffff10
     s_add_co_i32 s13, s13, -4
     v_mov_b32_e32 v7, s14
@@ -33726,24 +33258,24 @@ body_0:
     v_cndmask_b32_e64 v6, 0, 1, vcc_lo
     v_cmp_gt_i64_e32 vcc_lo, v[8:9], v[2:3]
     v_add_co_ci_u32_e64 v6, null, v11, v6, vcc_lo
-    s_cbranch_scc1 .L_325b8
+    s_cbranch_scc1 .L_326bc
     s_lshl3_add_u32 s11, s11, 0xffffffe0
     s_and_not1_b32 s11, s11, 31
     s_add_co_i32 s11, s11, 32
     s_cmp_lg_u32 s9, 0
     s_cselect_b32 s12, -1, 0
-    s_branch .L_328d8
-.L_328cc:
+    s_branch .L_329dc
+.L_329d0:
     v_mov_b32_e32 v6, 0
-    s_branch .L_329e8
-.L_328d4:
+    s_branch .L_32aec
+.L_329d8:
     s_mov_b32 s12, -1
-.L_328d8:
+.L_329dc:
     s_and_b32 vcc_lo, exec_lo, s12
-    s_cbranch_vccz .L_329a8
+    s_cbranch_vccz .L_32aac
     s_lshl3_add_u32 s11, s11, 0
     s_add_co_i32 s11, s11, 0xe5f0
-.L_328ec:
+.L_329f0:
     s_sub_co_i32 s12, s11, 48
     s_add_co_i32 s9, s9, -1
     v_mov_b32_e32 v7, s12
@@ -33778,14 +33310,9 @@ body_0:
     v_cndmask_b32_e64 v6, 0, 1, vcc_lo
     v_cmp_gt_i64_e32 vcc_lo, v[8:9], v[2:3]
     v_add_co_ci_u32_e64 v6, null, v11, v6, vcc_lo
-    s_cbranch_scc1 .L_328ec
-.L_329a8:
-.if RANK == 0
-    v_readlane_b32 s71, v254, 27
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s71, v254, 28
-.endif
+    s_cbranch_scc1 .L_329f0
+.L_32aac:
+    v_readlane_b32 s71, v254, 26
     v_mov_b32_e32 v237, -1
     v_mov_b32_e32 v240, 0x451e0
     v_mov_b32_e32 v241, 0x4d204
@@ -33794,11 +33321,11 @@ body_0:
     v_mov_b32_e32 v248, 0x317f0
     v_mov_b32_e32 v249, 0x317f4
     s_mov_b64 s[20:21], s[62:63]
-.L_329e8:
+.L_32aec:
     v_cmp_lt_i32_e32 vcc_lo, v6, v4
     s_and_b32 s8, s8, vcc_lo
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_32b80
+    s_cbranch_execz .L_32c84
     v_max_i32_e32 v2, 0, v10
     s_load_b128 s[12:15], s[74:75], 0x108 nv
     v_max_i32_e32 v5, 0, v5
@@ -33867,13 +33394,13 @@ body_0:
     s_clause 0x1
     global_store_b32 v[2:3], v7, off scope:SCOPE_DEV
     global_store_b64 v[2:3], v[4:5], off offset:8 scope:SCOPE_DEV
-.L_32b80:
+.L_32c84:
     s_or_b32 exec_lo, exec_lo, s16
-.L_32b84:
+.L_32c88:
     s_and_b32 s8, exec_lo, s27
     s_cselect_b32 s8, 1, 0
     s_cmp_lg_u32 s8, 1
-    s_cbranch_scc1 .L_32cdc
+    s_cbranch_scc1 .L_32de0
     s_load_b256 s[12:19], s[74:75], 0xd0 nv
     s_mov_b32 s8, s53
     s_wait_kmcnt 0x0
@@ -33885,27 +33412,27 @@ body_0:
     v_mad_u32 v3, s9, v34, v3
     v_mad_u32 v3, s8, v35, v3
     s_and_saveexec_b32 s8, s7
-    s_cbranch_execz .L_32bf0
+    s_cbranch_execz .L_32cf4
     v_ashrrev_i32_e32 v5, 31, v31
     v_mov_b32_e32 v4, v31
     v_lshl_add_u64 v[4:5], v[4:5], 2, v[2:3]
     global_store_b32 v[4:5], v33, off scope:SCOPE_DEV
-.L_32bf0:
+.L_32cf4:
     s_or_b32 exec_lo, exec_lo, s8
     s_and_saveexec_b32 s7, s6
-    s_cbranch_execz .L_32c18
+    s_cbranch_execz .L_32d1c
     v_ashrrev_i32_e32 v5, 31, v29
     v_mov_b32_e32 v4, v29
     v_lshl_add_u64 v[2:3], v[4:5], 2, v[2:3]
     global_store_b32 v[2:3], v32, off scope:SCOPE_DEV
-.L_32c18:
+.L_32d1c:
     s_or_b32 exec_lo, exec_lo, s7
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s8, s0
-    s_cbranch_execz .L_32cd8
+    s_cbranch_execz .L_32ddc
     v_lshl_or_b32 v2, v34, 5, 28
     v_mov_b32_e32 v3, 1
     s_mov_b32 s9, exec_lo
@@ -33915,12 +33442,12 @@ body_0:
     global_load_b32 v3, v2, s[20:21] scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmpx_lt_i32_e32 v3, v39
-    s_cbranch_execz .L_32cc4
+    s_cbranch_execz .L_32dc8
     v_ashrrev_i32_e32 v3, 31, v2
     s_mov_b64 s[6:7], 0
     s_mov_b32 s10, 0
     v_add_nc_u64_e32 v[2:3], s[20:21], v[2:3]
-.L_32c88:
+.L_32d8c:
     s_sleep 1
     global_load_b32 v4, v[2:3], off scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s11, 0x8f0d17e, s[6:7]
@@ -33931,34 +33458,29 @@ body_0:
     s_and_b32 s11, exec_lo, s11
     s_or_b32 s10, s11, s10
     s_and_not1_b32 exec_lo, exec_lo, s10
-    s_cbranch_execnz .L_32c88
-.L_32cc4:
+    s_cbranch_execnz .L_32d8c
+.L_32dc8:
     s_or_b32 exec_lo, exec_lo, s9
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_32cd8:
+.L_32ddc:
     s_or_b32 exec_lo, exec_lo, s8
-.L_32cdc:
+.L_32de0:
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_and_b32 s6, s25, exec_lo
     s_cselect_b32 s6, 1, 0
     v_mov_b32_e32 v26, s6
     s_barrier_wait 1
-.L_32cf4:
+.L_32df8:
     s_or_b32 exec_lo, exec_lo, s23
-.L_32cf8:
+.L_32dfc:
     s_mov_b32 s38, exec_lo
     v_cmpx_eq_u32_e32 0, v26
-    s_cbranch_execz .L_343a4
+    s_cbranch_execz .L_344a8
     s_add_co_i32 s6, s78, 0xc0
     s_wait_kmcnt 0x0
-.if RANK == 0
-    v_readlane_b32 s8, v254, 24
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s8, v254, 25
-.endif
+    v_readlane_b32 s8, v254, 23
     s_ashr_i32 s7, s6, 31
     s_or_b32 vcc_lo, s5, s37
     s_lshr_b32 s7, s7, 24
@@ -33966,12 +33488,7 @@ body_0:
     s_add_co_i32 s7, s6, s7
     s_sub_co_i32 s8, s64, s8
     s_and_b32 s7, s7, 0xffffff00
-.if RANK == 0
-    v_readlane_b32 s9, v254, 25
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s9, v254, 26
-.endif
+    v_readlane_b32 s9, v254, 24
     s_sub_co_i32 s6, s6, s7
     s_ashr_i32 s7, s8, 31
     v_mov_b32_e32 v2, s6
@@ -33983,7 +33500,7 @@ body_0:
     v_cndmask_b32_e64 v2, v2, s5, s71
     v_cmp_lt_i32_e32 vcc_lo, v2, v3
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_343a4
+    s_cbranch_execz .L_344a8
     v_sub_nc_u32_e32 v3, 0, v38
     v_sub_nc_u32_e32 v6, 0, v2
     v_max_i32_e32 v3, v3, v38
@@ -34020,14 +33537,9 @@ body_0:
     v_min_i32_e32 v10, 5, v4
     v_ashrrev_i32_e32 v11, 31, v10
     s_and_saveexec_b32 s6, s0
-    s_cbranch_execz .L_32f08
+    s_cbranch_execz .L_3300c
     s_load_b128 s[8:11], s[74:75], 0xc0 nv
-.if RANK == 0
-    v_readlane_b32 s5, v254, 26
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v254, 27
-.endif
+    v_readlane_b32 s5, v254, 25
     s_and_b32 s5, s5, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
@@ -34036,7 +33548,7 @@ body_0:
     global_load_b32 v4, v[4:5], off
     s_wait_loadcnt 0x0
     v_max_i32_e32 v197, 0, v4
-    s_cbranch_scc1 .L_32ef4
+    s_cbranch_scc1 .L_32ff8
     v_add_nc_u32_e32 v5, 7, v197
     s_load_b128 s[8:11], s[74:75], 0x108 nv
     v_ashrrev_i32_e32 v6, 31, v5
@@ -34062,11 +33574,11 @@ body_0:
     v_lshl_add_u32 v4, v6, 3, v4
     v_max_i32_e32 v4, 0, v4
     v_cndmask_b32_e32 v197, 0, v4, vcc_lo
-.L_32ef4:
+.L_32ff8:
     v_mov_b32_e32 v194, v195
     v_mov_b32_e32 v196, 0x200
     ds_store_b128 v195, v[194:197] offset:53664
-.L_32f08:
+.L_3300c:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
@@ -34114,10 +33626,10 @@ body_0:
     s_and_b32 vcc_lo, exec_lo, s52
     v_mul_lo_u32 v21, v2, v20
     v_add_nc_u32_e32 v3, v21, v204
-    s_cbranch_vccnz .L_32ffc
+    s_cbranch_vccnz .L_33100
     v_add_nc_u32_e32 v8, v21, v204
     s_mov_b32 s5, 0
-.L_32ffc:
+.L_33100:
     s_load_b256 s[8:15], s[74:75], 0xd0 nv
     s_mov_b32 s6, s53
     s_wait_kmcnt 0x0
@@ -34141,7 +33653,7 @@ body_0:
     v_mad_u32 v13, s6, v11, v5
     s_cselect_b32 s6, 1, 0
     s_cmp_lg_u32 s6, 1
-    s_cbranch_scc1 .L_3388c
+    s_cbranch_scc1 .L_33990
     v_bfe_i32 v4, v2, 0, 8
     v_lshlrev_b32_e32 v5, 19, v2
     v_cmp_lt_i32_e64 s6, v3, v22
@@ -34168,21 +33680,21 @@ body_0:
     v_bfe_i32 v4, v4, 0, 8
     v_lshl_add_u32 v30, v4, 10, 0x8da0
     v_mov_b32_e32 v4, s43
-    s_branch .L_3316c
-.L_33148:
+    s_branch .L_33270
+.L_3324c:
     s_or_b32 exec_lo, exec_lo, s14
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     ds_load_b32 v4, v195 offset:53676
-.L_33160:
+.L_33264:
     s_add_co_i32 s19, s19, 1
     s_cmp_lg_u32 s19, 4
-    s_cbranch_scc0 .L_33888
-.L_3316c:
+    s_cbranch_scc0 .L_3398c
+.L_33270:
     s_wait_dscnt 0x0
     v_cmp_gt_i32_e32 vcc_lo, 0, v4
-    s_cbranch_vccnz .L_33160
+    s_cbranch_vccnz .L_33264
     ds_load_b128 v[4:7], v195 offset:53664
     s_wait_dscnt 0x0
     v_add_nc_u32_e32 v7, 0, v223
@@ -34197,18 +33709,18 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s14, s6
-    s_cbranch_execz .L_333ec
+    s_cbranch_execz .L_334f0
     v_mov_b32_e32 v8, v3
     s_mov_b32 s15, 0
-    s_branch .L_331f4
-.L_331d8:
+    s_branch .L_332f8
+.L_332dc:
     s_or_b32 exec_lo, exec_lo, s9
     v_add_nc_u32_e32 v8, 0x400, v8
     v_cmp_ge_i32_e32 vcc_lo, v8, v22
     s_or_b32 s15, vcc_lo, s15
     s_and_not1_b32 exec_lo, exec_lo, s15
-    s_cbranch_execz .L_333ec
-.L_331f4:
+    s_cbranch_execz .L_334f0
+.L_332f8:
     v_ashrrev_i32_e32 v9, 31, v8
     s_mov_b32 s9, exec_lo
     v_lshl_add_u64 v[32:33], v[8:9], 2, v[12:13]
@@ -34236,14 +33748,14 @@ body_0:
     global_load_b32 v36, v[36:37], off
     v_and_b32_e32 v37, v9, v5
     v_cmpx_eq_u32_e32 v37, v4
-    s_cbranch_execz .L_332c8
+    s_cbranch_execz .L_333cc
     v_ashrrev_i32_e32 v9, s25, v9
     v_mov_b32_e32 v37, 1
     v_lshlrev_b32_e32 v9, 2, v9
     v_and_b32_e32 v9, 0x3fc, v9
     v_add_nc_u32_e32 v9, v9, v30
     ds_add_u32 v9, v37
-.L_332c8:
+.L_333cc:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_loadcnt 0x2
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v34
@@ -34256,14 +33768,14 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v34, v4
     s_and_b32 s27, s9, vcc_lo
     s_and_saveexec_b32 s9, s27
-    s_cbranch_execz .L_33328
+    s_cbranch_execz .L_3342c
     v_ashrrev_i32_e32 v9, s25, v9
     v_mov_b32_e32 v31, 1
     v_lshlrev_b32_e32 v9, 2, v9
     v_and_b32_e32 v9, 0x3fc, v9
     v_add_nc_u32_e32 v9, v9, v30
     ds_add_u32 v9, v31
-.L_33328:
+.L_3342c:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_loadcnt 0x1
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v35
@@ -34276,14 +33788,14 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v31, v4
     s_and_b32 s27, s9, vcc_lo
     s_and_saveexec_b32 s9, s27
-    s_cbranch_execz .L_33388
+    s_cbranch_execz .L_3348c
     v_ashrrev_i32_e32 v9, s25, v9
     v_mov_b32_e32 v31, 1
     v_lshlrev_b32_e32 v9, 2, v9
     v_and_b32_e32 v9, 0x3fc, v9
     v_add_nc_u32_e32 v9, v9, v30
     ds_add_u32 v9, v31
-.L_33388:
+.L_3348c:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_loadcnt 0x0
     v_cmp_ne_u32_e32 vcc_lo, 0x80000000, v36
@@ -34296,15 +33808,15 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, v31, v4
     s_and_b32 s27, s9, vcc_lo
     s_and_saveexec_b32 s9, s27
-    s_cbranch_execz .L_331d8
+    s_cbranch_execz .L_332dc
     v_ashrrev_i32_e32 v9, s25, v9
     v_mov_b32_e32 v31, 1
     v_lshlrev_b32_e32 v9, 2, v9
     v_and_b32_e32 v9, 0x3fc, v9
     v_add_nc_u32_e32 v9, v9, v30
     ds_add_u32 v9, v31
-    s_branch .L_331d8
-.L_333ec:
+    s_branch .L_332dc
+.L_334f0:
     s_or_b32 exec_lo, exec_lo, s14
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -34323,18 +33835,18 @@ body_0:
     s_wait_dscnt 0x0
     v_add3_u32 v7, v31, v8, v9
     v_cmpx_ne_u32_e32 0, v7
-    s_cbranch_execz .L_3346c
+    s_cbranch_execz .L_33570
     v_add_nc_u32_e32 v8, s23, v10
     v_lshl_add_u32 v8, v8, 10, v223
     global_atomic_add_u32 v8, v7, s[12:13] scope:SCOPE_DEV
-.L_3346c:
+.L_33570:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s9, s0
-    s_cbranch_execz .L_33518
+    s_cbranch_execz .L_3361c
     v_add_nc_u32_e32 v7, s19, v16
     v_mov_b32_e32 v8, 1
     global_atomic_add_u32 v7, v8, s[10:11] scale_offset scope:SCOPE_DEV
@@ -34344,13 +33856,13 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, v8, v38
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_33518
+    s_cbranch_execz .L_3361c
     v_lshlrev_b32_e32 v8, 2, v7
     s_mov_b64 s[14:15], 0
     s_mov_b32 s27, 0
     v_ashrrev_i32_e32 v9, 31, v8
     v_add_nc_u64_e32 v[8:9], s[10:11], v[8:9]
-.L_334dc:
+.L_335e0:
     s_sleep 1
     global_load_b32 v7, v[8:9], off scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s34, 0x8f0d17e, s[14:15]
@@ -34361,14 +33873,14 @@ body_0:
     s_and_b32 s34, exec_lo, s34
     s_or_b32 s27, s34, s27
     s_and_not1_b32 exec_lo, exec_lo, s27
-    s_cbranch_execnz .L_334dc
-.L_33518:
+    s_cbranch_execnz .L_335e0
+.L_3361c:
     s_or_b32 exec_lo, exec_lo, s9
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s14, s5
-    s_cbranch_execz .L_33148
+    s_cbranch_execz .L_3324c
     v_add_lshl_u32 v7, s23, v10, 10
     v_sub_nc_u32_e32 v7, v7, v17
     v_add_nc_u32_e32 v8, 0x3fc, v7
@@ -34494,7 +34006,7 @@ body_0:
     v_max_i32_dpp v8, v8, v8 row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_permlanex16_b32 v9, v8, s24, 0xfedcba98
     s_and_b32 exec_lo, exec_lo, s8
-    s_cbranch_execz .L_33148
+    s_cbranch_execz .L_3324c
     v_max_i32_e32 v6, v6, v7
     v_max_i32_e32 v8, v8, v9
     s_lshr_b32 s9, 0xff000000, s23
@@ -34506,10 +34018,10 @@ body_0:
     v_mov_b32_e32 v7, s43
     v_cndmask_b32_e32 v7, s22, v7, vcc_lo
     ds_store_b128 v195, v[4:7] offset:53664
-    s_branch .L_33148
-.L_33888:
+    s_branch .L_3324c
+.L_3398c:
     v_mov_b32_e32 v8, v3
-.L_3388c:
+.L_33990:
     s_load_b128 s[12:15], s[74:75], 0xc0 nv
     v_ashrrev_i32_e32 v3, 5, v14
     v_lshlrev_b64_e32 v[14:15], 2, v[10:11]
@@ -34524,7 +34036,7 @@ body_0:
     s_wait_loadcnt 0x0
     v_max_i32_e32 v194, 0, v9
     v_cmpx_lt_i32_e32 v8, v22
-    s_cbranch_execz .L_33b68
+    s_cbranch_execz .L_33c6c
     s_load_b128 s[12:15], s[74:75], 0xa8 nv
     s_cmp_gt_i32 s43, 0x200
     v_lshlrev_b32_e32 v16, 5, v10
@@ -34553,8 +34065,8 @@ body_0:
     s_mul_i32 s15, s15, s14
     s_mul_hi_u32 s15, s14, s15
     s_add_co_i32 s14, s14, s15
-    s_branch .L_33ab0
-.L_33968:
+    s_branch .L_33bb4
+.L_33a6c:
     v_max_i32_e32 v25, 0, v8
     s_load_b128 s[20:23], s[74:75], 0x108 nv
     v_cmp_lt_i32_e32 vcc_lo, -1, v8
@@ -34568,7 +34080,7 @@ body_0:
     v_max_i32_e32 v26, 0, v26
     v_lshl_or_b32 v25, v26, 3, v25
     v_cndmask_b32_e32 v25, -1, v25, vcc_lo
-.L_339b0:
+.L_33ab4:
     v_max_i32_e32 v30, 0, v25
     s_load_b256 s[16:23], s[74:75], 0xd0 nv
     s_wait_kmcnt 0x0
@@ -34610,18 +34122,18 @@ body_0:
     v_mad_u32 v9, v9, s20, v26
     v_cndmask_b32_e32 v26, 0, v9, vcc_lo
     global_store_b64 v[28:29], v[26:27], off offset:8 scope:SCOPE_DEV
-.L_33a94:
+.L_33b98:
     s_or_b32 exec_lo, exec_lo, s15
     v_add_nc_u32_e32 v8, 0x100, v8
     v_cmp_ge_i32_e32 vcc_lo, v8, v22
     s_or_b32 s7, vcc_lo, s7
     s_and_not1_b32 exec_lo, exec_lo, s7
-    s_cbranch_execz .L_33b64
-.L_33ab0:
+    s_cbranch_execz .L_33c68
+.L_33bb4:
     s_and_b32 s15, s6, exec_lo
     s_cselect_b32 s15, 1, 0
     s_cmp_lg_u32 s15, 1
-    s_cbranch_scc1 .L_33b30
+    s_cbranch_scc1 .L_33c34
     v_ashrrev_i32_e32 v9, 31, v8
     s_mov_b32 s15, exec_lo
     v_lshl_add_u64 v[26:27], v[8:9], 2, v[12:13]
@@ -34635,41 +34147,36 @@ body_0:
     v_and_b32_e32 v25, v9, v5
     v_mov_b32_e32 v9, -1
     v_cmpx_lt_u32_e32 v4, v25
-    s_cbranch_execz .L_33b1c
+    s_cbranch_execz .L_33c20
     v_mov_b32_e32 v9, 1
     global_atomic_add_u32 v9, v[16:17], v9, off th:TH_ATOMIC_RETURN scope:SCOPE_DEV
-.L_33b1c:
+.L_33c20:
     s_or_b32 exec_lo, exec_lo, s15
     v_cmp_eq_u32_e32 vcc_lo, v25, v4
     v_add_co_ci_u32_e64 v7, null, 0, v7, vcc_lo
-    s_branch .L_33b34
-.L_33b30:
+    s_branch .L_33c38
+.L_33c34:
     v_mov_b32_e32 v9, v8
-.L_33b34:
+.L_33c38:
     s_mov_b32 s15, exec_lo
     s_wait_loadcnt 0x0
     v_cmpx_lt_i32_e32 -1, v9
-    s_cbranch_execz .L_33a94
-.if RANK == 0
-    v_readlane_b32 s19, v254, 26
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s19, v254, 27
-.endif
+    s_cbranch_execz .L_33b98
+    v_readlane_b32 s19, v254, 25
     s_and_b32 s19, s19, exec_lo
     s_cselect_b32 s19, 1, 0
     s_cmp_lg_u32 s19, 1
-    s_cbranch_scc0 .L_33968
+    s_cbranch_scc0 .L_33a6c
     v_max_i32_e32 v25, -1, v8
-    s_branch .L_339b0
-.L_33b64:
+    s_branch .L_33ab4
+.L_33c68:
     s_or_b32 exec_lo, exec_lo, s7
-.L_33b68:
+.L_33c6c:
     s_or_b32 exec_lo, exec_lo, s5
     s_and_b32 s5, exec_lo, s52
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc1 .L_342a8
+    s_cbranch_scc1 .L_343ac
     v_lshlrev_b32_e32 v8, 5, v3
     v_mov_b32_e32 v9, v2
     v_add_nc_u32_dpp v11, v7, v7 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1
@@ -34698,7 +34205,7 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, 0xff, v204
     s_barrier_wait 1
     s_and_saveexec_b32 s6, vcc_lo
-    s_cbranch_execz .L_33cd4
+    s_cbranch_execz .L_33dd8
     ds_load_b128 v[16:19], v195 offset:53680
     ds_load_b128 v[24:27], v195 offset:53696
     v_cmp_lt_i32_e64 s5, 0, v8
@@ -34724,14 +34231,14 @@ body_0:
     v_cndmask_b32_e64 v8, 0, v27, s5
     v_add3_u32 v7, v7, v16, v8
     ds_store_b32 v195, v7 offset:53808
-.L_33cd4:
+.L_33dd8:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     s_add_nc_u64 s[6:7], s[62:63], 0x15b060
     s_barrier_wait 1
     s_and_saveexec_b32 s12, s0
-    s_cbranch_execz .L_33db4
+    s_cbranch_execz .L_33eb8
     ds_load_b32 v7, v195 offset:53808
     v_lshl_add_u32 v8, v10, 6, v20
     s_wait_dscnt 0x0
@@ -34746,12 +34253,12 @@ body_0:
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e64 s5, v7, v38
     s_and_b32 exec_lo, exec_lo, s5
-    s_cbranch_execz .L_33db4
+    s_cbranch_execz .L_33eb8
     v_ashrrev_i32_e32 v9, 31, v8
     s_mov_b64 s[8:9], 0
     v_add_nc_u64_e32 v[8:9], s[10:11], v[8:9]
     s_mov_b32 s10, 0
-.L_33d74:
+.L_33e78:
     s_sleep 1
     global_load_b32 v7, v[8:9], off scope:SCOPE_DEV
     v_cmp_lt_u64_e64 s11, 0x8f0d17e, s[8:9]
@@ -34762,15 +34269,15 @@ body_0:
     s_and_b32 s5, exec_lo, s5
     s_or_b32 s10, s5, s10
     s_and_not1_b32 exec_lo, exec_lo, s10
-    s_cbranch_execnz .L_33d74
-.L_33db4:
+    s_cbranch_execnz .L_33e78
+.L_33eb8:
     s_or_b32 exec_lo, exec_lo, s12
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_mov_b32 s8, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 32, v204
-    s_cbranch_execz .L_33e70
+    s_cbranch_execz .L_33f74
     v_add_nc_u32_e32 v7, 32, v2
     v_lshlrev_b32_e32 v8, 6, v10
     v_min_i32_e32 v9, v2, v23
@@ -34795,14 +34302,14 @@ body_0:
     s_and_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v7, v7, v8
     ds_store_b32 v195, v7 offset:53816
-.L_33e70:
+.L_33f74:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s7, exec_lo
     s_barrier_wait 1
     v_cmpx_lt_i32_e32 v21, v22
-    s_cbranch_execz .L_342a4
+    s_cbranch_execz .L_343a8
     s_load_b128 s[8:11], s[74:75], 0xa8 nv
     ds_load_b32 v9, v195 offset:53816
     v_lshlrev_b32_e32 v7, 9, v10
@@ -34830,8 +34337,8 @@ body_0:
     s_mul_i32 s6, s6, s5
     s_mul_hi_u32 s6, s5, s6
     s_add_co_i32 s13, s5, s6
-    s_branch .L_3409c
-.L_33f1c:
+    s_branch .L_341a0
+.L_34020:
     v_max_i32_e32 v8, 0, v23
     s_load_b128 s[20:23], s[74:75], 0x108 nv
     v_cmp_lt_i32_e64 s5, -1, v23
@@ -34845,7 +34352,7 @@ body_0:
     v_max_i32_e32 v23, 0, v23
     v_lshl_or_b32 v8, v23, 3, v8
     v_cndmask_b32_e64 v8, -1, v8, s5
-.L_33f6c:
+.L_34070:
     v_max_i32_e32 v23, 0, v8
     s_load_b256 s[16:23], s[74:75], 0xd0 nv
     s_wait_kmcnt 0x0
@@ -34886,7 +34393,7 @@ body_0:
     v_mad_u32 v7, v7, s14, v23
     v_cndmask_b32_e64 v24, 0, v7, s5
     global_store_b64 v[26:27], v[24:25], off offset:8 scope:SCOPE_DEV
-.L_3406c:
+.L_34170:
     s_or_b32 exec_lo, exec_lo, s6
     ds_load_b32 v7, v195 offset:53808
     v_add_nc_u32_e32 v21, 0x100, v21
@@ -34895,8 +34402,8 @@ body_0:
     s_wait_dscnt 0x0
     v_add_nc_u32_e32 v9, v7, v9
     s_and_not1_b32 exec_lo, exec_lo, s10
-    s_cbranch_execz .L_342a4
-.L_3409c:
+    s_cbranch_execz .L_343a8
+.L_341a0:
     v_add_nc_u32_e32 v23, v204, v21
     s_wait_dscnt 0x0
     v_cmp_lt_i32_e64 s5, v9, v6
@@ -34974,35 +34481,30 @@ body_0:
     s_barrier_wait 1
     s_and_b32 s5, s6, s5
     s_and_saveexec_b32 s6, s5
-    s_cbranch_execz .L_3406c
-.if RANK == 0
-    v_readlane_b32 s5, v254, 26
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v254, 27
-.endif
+    s_cbranch_execz .L_34170
+    v_readlane_b32 s5, v254, 25
     s_and_b32 s5, s5, exec_lo
     s_cselect_b32 s5, 1, 0
     s_cmp_lg_u32 s5, 1
-    s_cbranch_scc0 .L_33f1c
+    s_cbranch_scc0 .L_34020
     v_max_i32_e32 v8, -1, v23
-    s_branch .L_33f6c
-.L_342a4:
+    s_branch .L_34070
+.L_343a8:
     s_or_b32 exec_lo, exec_lo, s7
-.L_342a8:
+.L_343ac:
     s_mov_b32 s5, exec_lo
     v_cmpx_eq_u32_e32 0, v20
-    s_cbranch_execz .L_34334
+    s_cbranch_execz .L_34438
     s_min_i32 s6, s43, 0x200
     v_add_nc_u32_e32 v3, s6, v204
     v_cmp_gt_i32_e32 vcc_lo, 0x200, v3
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_34334
+    s_cbranch_execz .L_34438
     v_lshlrev_b32_e32 v2, 9, v10
     s_mov_b32 s6, 0
     s_or_b32 s7, s28, 0x80000003
     s_mov_b32 s8, s6
-.L_342e4:
+.L_343e8:
     v_add_nc_u32_e32 v6, v3, v2
     v_add_nc_u32_e32 v5, 0x100, v3
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v3
@@ -35015,14 +34517,14 @@ body_0:
     global_store_b32 v[6:7], v237, off scope:SCOPE_DEV
     global_store_b64 v[6:7], v[8:9], off offset:8 scope:SCOPE_DEV
     s_and_not1_b32 exec_lo, exec_lo, s8
-    s_cbranch_execnz .L_342e4
-.L_34334:
+    s_cbranch_execnz .L_343e8
+.L_34438:
     s_or_b32 exec_lo, exec_lo, s5
     v_or_b32_e32 v2, v20, v204
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s5, vcc_lo, s52
     s_and_b32 exec_lo, exec_lo, s5
-    s_cbranch_execz .L_343a4
+    s_cbranch_execz .L_344a8
     s_mul_hi_u32 s5, s100, 0xaaaaaaab
     s_and_b32 s6, vcc_hi, 0xc0
     s_lshr_b32 s5, s5, 2
@@ -35038,14 +34540,14 @@ body_0:
     v_add_nc_u64_e32 v[2:3], s[6:7], v[14:15]
     v_cndmask_b32_e32 v4, v6, v5, vcc_lo
     global_store_b32 v[2:3], v4, off
-.L_343a4:
+.L_344a8:
     s_or_b32 exec_lo, exec_lo, s38
     s_get_pc_i64 s[102:103]
-.L_343ac:
-    s_add_co_u32 s102, s102, (.L_06ed0-.L_343ac)&0xffffffff
-    s_add_co_ci_u32 s103, s103, (.L_06ed0-.L_343ac)>>32
+.L_344b0:
+    s_add_co_u32 s102, s102, (.L_06ed0-.L_344b0)&0xffffffff
+    s_add_co_ci_u32 s103, s103, (.L_06ed0-.L_344b0)>>32
     s_set_pc_i64 s[102:103]
-.L_343c0:
+.L_344c4:
     v_mov_b32_e32 v5, s104
     v_or_b32_e32 v5, 0x80000000, v5
     v_mov_b32_e32 v7, 0x1800000
@@ -35054,13 +34556,12 @@ body_0:
     global_store_b32 v7, v5, s[10:11] scope:SCOPE_SYS
     global_store_b32 v7, v5, s[12:13] scope:SCOPE_SYS
     global_store_b32 v7, v5, s[14:15] scope:SCOPE_SYS
-    s_branch .L_29c40
-.L_3440c:
-    v_readlane_b32 s0, v254, 2
-    s_and_b32 s0, s0, exec_lo
+    s_branch .L_29cfc
+.L_34510:
+    s_and_b32 s0, s94, exec_lo
     s_cselect_b32 s0, 1, 0
     s_cmp_lg_u32 s0, 1
-    s_cbranch_scc1 .L_40840
+    s_cbranch_scc1 .L_4093c
     v_mov_b32_e32 v1, 0
     v_mov_b32_e32 v220, v0
     s_mov_b32 s82, s99
@@ -35107,7 +34608,7 @@ body_0:
     v_readfirstlane_b32 s74, v22
     v_readfirstlane_b32 s71, v25
     v_readfirstlane_b32 s70, v24
-    s_cbranch_scc1 .L_34620
+    s_cbranch_scc1 .L_3471c
     s_load_b64 s[8:9], s[44:45], 0x138 nv
     s_mov_b64 s[10:11], 0xffffffffffffff80
     s_wait_kmcnt 0x0
@@ -35137,48 +34638,48 @@ body_0:
     v_cndmask_b32_e32 v3, 0, v3, vcc_lo
     v_cndmask_b32_e32 v2, 0, v2, vcc_lo
     v_cmpx_gt_i64_e32 v[2:3], v[220:221]
-    s_cbranch_execz .L_345c4
+    s_cbranch_execz .L_346c0
     v_lshlrev_b64_e32 v[4:5], 7, v[220:221]
     v_add_nc_u64_e32 v[4:5], s[0:1], v[4:5]
     global_prefetch_b8 v[4:5], off
-.L_345c4:
+.L_346c0:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u64_e32 v[4:5], 0x100, v[220:221]
     s_mov_b32 s4, exec_lo
     v_cmpx_lt_i64_e32 v[4:5], v[2:3]
-    s_cbranch_execz .L_345f0
+    s_cbranch_execz .L_346ec
     v_lshlrev_b64_e32 v[4:5], 7, v[4:5]
     v_add_nc_u64_e32 v[4:5], s[0:1], v[4:5]
     global_prefetch_b8 v[4:5], off
-.L_345f0:
+.L_346ec:
     s_or_b32 exec_lo, exec_lo, s4
     v_add_nc_u64_e32 v[4:5], 0x200, v[220:221]
     s_mov_b32 s4, exec_lo
     v_cmpx_lt_i64_e32 v[4:5], v[2:3]
-    s_cbranch_execz .L_3461c
+    s_cbranch_execz .L_34718
     v_lshlrev_b64_e32 v[2:3], 7, v[4:5]
     v_add_nc_u64_e32 v[2:3], s[0:1], v[2:3]
     global_prefetch_b8 v[2:3], off
-.L_3461c:
+.L_34718:
     s_or_b32 exec_lo, exec_lo, s4
-.L_34620:
+.L_3471c:
     s_wait_storecnt 0x0
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     v_cmp_eq_u32_e64 s0, 0, v220
     s_barrier_wait 1
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_346f0
+    s_cbranch_execz .L_347ec
     s_mov_b32 s5, exec_lo
     s_mov_b32 s4, exec_lo
     v_mbcnt_lo_u32_b32 v1, s5, 0
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_34670
+    s_cbranch_execz .L_3476c
     s_bcnt1_i32_b32 s5, s5
     v_mov_b32_e32 v1, 0
     v_mov_b32_e32 v2, s5
     global_atomic_add_u32 v1, v2, s[84:85] offset:22016 scope:SCOPE_DEV
-.L_34670:
+.L_3476c:
     s_or_b32 exec_lo, exec_lo, s4
     v_mov_b32_e32 v1, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -35186,9 +34687,9 @@ body_0:
     global_load_b32 v2, v1, s[84:85] offset:22016 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v2
-    s_cbranch_vccnz .L_346e0
+    s_cbranch_vccnz .L_347dc
     s_mov_b64 s[4:5], 0
-.L_346a8:
+.L_347a4:
     s_sleep 1
     global_load_b32 v2, v1, s[84:85] offset:22016 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s8, 0x8f0d17f, s[4:5]
@@ -35197,11 +34698,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v2
     s_and_b32 s8, s8, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s8
-    s_cbranch_vccnz .L_346a8
-.L_346e0:
+    s_cbranch_vccnz .L_347a4
+.L_347dc:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_346f0:
+.L_347ec:
     s_or_b32 exec_lo, exec_lo, s1
     v_lshrrev_b32_e32 v1, 27, v221
     s_wait_storecnt 0x0
@@ -35229,7 +34730,7 @@ body_0:
     s_movk_i32 s13, 0x210
     s_barrier_wait 1
     v_mov_b32_e32 v2, v202
-.L_34778:
+.L_34874:
     v_min_i32_e32 v4, 0x7bb, v3
     v_add_nc_u32_e32 v8, 0x100, v3
     v_cmp_gt_i32_e32 vcc_lo, 0, v3
@@ -35310,7 +34811,7 @@ body_0:
     v_add_nc_u32_e32 v9, 0, v9
     global_load_async_to_lds_b128 v8, v[4:5], off
     global_load_async_to_lds_b128 v9, v[6:7], off
-    s_cbranch_scc1 .L_34778
+    s_cbranch_scc1 .L_34874
     v_lshrrev_b32_e32 v3, 31, v2
     v_cmp_gt_i32_e32 vcc_lo, 0, v2
     v_mul_lo_u32 v8, 0x4400, v2
@@ -35494,7 +34995,7 @@ body_0:
     s_mov_b32 s3, 0
     s_mov_b32 s4, 0
     s_barrier_wait 1
-.L_34da0:
+.L_34e9c:
     v_add_nc_u32_e32 v2, s4, v84
     s_add_co_i32 s5, s4, 4
     s_mov_b32 s16, 1
@@ -35682,7 +35183,7 @@ body_0:
     v_nop
     s_cmp_lt_u32 s4, 16
     s_mov_b32 s4, s5
-    s_cbranch_scc1 .L_34da0
+    s_cbranch_scc1 .L_34e9c
     s_wait_tensorcnt 0x0
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -35703,7 +35204,7 @@ body_0:
     s_and_b32 s3, vcc_lo, s2
     s_barrier_wait 1
     s_and_saveexec_b32 s2, s3
-    s_cbranch_execz .L_35354
+    s_cbranch_execz .L_35450
     v_lshl_add_u32 v16, v73, 11, v2
     v_lshlrev_b32_e32 v20, 3, v75
     v_mul_lo_u32 v2, 0x7e40, v76
@@ -35725,24 +35226,24 @@ body_0:
     s_clause 0x1
     global_store_b128 v[2:3], v[4:7], off
     global_store_b128 v[2:3], v[8:11], off offset:16
-.L_35354:
+.L_35450:
     s_or_b32 exec_lo, exec_lo, s2
     s_wait_storecnt 0x0
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s4, s0
-    s_cbranch_execz .L_35420
+    s_cbranch_execz .L_3551c
     s_mov_b32 s3, exec_lo
     s_mov_b32 s2, exec_lo
     v_mbcnt_lo_u32_b32 v2, s3, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_353a0
+    s_cbranch_execz .L_3549c
     s_bcnt1_i32_b32 s3, s3
     v_mov_b32_e32 v2, 0
     v_mov_b32_e32 v3, s3
     global_atomic_add_u32 v2, v3, s[84:85] offset:22032 scope:SCOPE_DEV
-.L_353a0:
+.L_3549c:
     s_or_b32 exec_lo, exec_lo, s2
     v_mov_b32_e32 v2, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -35750,9 +35251,9 @@ body_0:
     global_load_b32 v3, v2, s[84:85] offset:22032 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0xff, v3
-    s_cbranch_vccnz .L_35410
+    s_cbranch_vccnz .L_3550c
     s_mov_b64 s[2:3], 0
-.L_353d8:
+.L_354d4:
     s_sleep 1
     global_load_b32 v3, v2, s[84:85] offset:22032 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s5, 0x8f0d17f, s[2:3]
@@ -35761,65 +35262,67 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x100, v3
     s_and_b32 s5, s5, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s5
-    s_cbranch_vccnz .L_353d8
-.L_35410:
+    s_cbranch_vccnz .L_354d4
+.L_3550c:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_35420:
+.L_3551c:
     s_or_b32 exec_lo, exec_lo, s4
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s4, v254, 8
-    v_readlane_b32 s5, v254, 9
-    v_readlane_b32 s6, v254, 10
-    v_readlane_b32 s7, v254, 11
-    v_readlane_b32 s8, v254, 12
-    v_readlane_b32 s9, v254, 13
-    s_add_nc_u64 s[2:3], s[48:49], s[4:5]
-    v_readlane_b32 s10, v254, 14
-    v_readlane_b32 s11, v254, 15
-    v_writelane_b32 v254, s2, 19
-.endif
+.if RANK == 0
     s_wait_storecnt 0x0
     s_barrier_signal 2
+.endif
+    v_readlane_b32 s4, v254, 6
+    v_readlane_b32 s5, v254, 7
+    v_readlane_b32 s6, v254, 8
+    v_readlane_b32 s7, v254, 9
+    v_readlane_b32 s8, v254, 10
+    v_readlane_b32 s9, v254, 11
+.if RANK == 1 || RANK == 2 || RANK == 3
+    s_add_nc_u64 s[2:3], s[48:49], s[4:5]
+.endif
+    v_readlane_b32 s10, v254, 12
+    v_readlane_b32 s11, v254, 13
 .if RANK == 0
-    v_readlane_b32 s4, v254, 7
-    v_readlane_b32 s5, v254, 8
-    v_readlane_b32 s6, v254, 9
-    v_readlane_b32 s7, v254, 10
-    v_readlane_b32 s8, v254, 11
-    v_readlane_b32 s9, v254, 12
-    v_readlane_b32 s10, v254, 13
-    v_readlane_b32 s11, v254, 14
     s_add_nc_u64 s[96:97], s[48:49], s[4:5]
     s_add_nc_u64 s[18:19], s[48:49], s[6:7]
     s_add_nc_u64 s[16:17], s[48:49], s[8:9]
 .endif
 .if RANK == 1
+    v_writelane_b32 v254, s2, 17
+    s_wait_storecnt 0x0
+    s_barrier_signal 2
     s_add_nc_u64 s[96:97], s[48:49], s[6:7]
     s_add_nc_u64 s[100:101], s[48:49], s[10:11]
-    v_writelane_b32 v254, s3, 20
+    v_writelane_b32 v254, s3, 18
     s_add_nc_u64 s[2:3], s[48:49], s[8:9]
     s_cmp_lt_i32 s82, 0x60
-    v_writelane_b32 v254, s2, 2
-    v_writelane_b32 v254, s3, 3
+    v_writelane_b32 v254, s2, 4
+    v_writelane_b32 v254, s3, 5
 .endif
 .if RANK == 2
+    v_writelane_b32 v254, s2, 17
+    s_wait_storecnt 0x0
+    s_barrier_signal 2
     s_add_nc_u64 s[96:97], s[48:49], s[8:9]
     s_add_nc_u64 s[100:101], s[48:49], s[10:11]
-    v_writelane_b32 v254, s3, 20
+    v_writelane_b32 v254, s3, 18
     s_add_nc_u64 s[2:3], s[48:49], s[6:7]
     s_cmp_lt_i32 s82, 0x60
-    v_writelane_b32 v254, s2, 2
-    v_writelane_b32 v254, s3, 3
+    v_writelane_b32 v254, s2, 4
+    v_writelane_b32 v254, s3, 5
 .endif
 .if RANK == 3
+    v_writelane_b32 v254, s2, 17
+    s_wait_storecnt 0x0
+    s_barrier_signal 2
     s_add_nc_u64 s[100:101], s[48:49], s[8:9]
     s_add_nc_u64 s[96:97], s[48:49], s[10:11]
-    v_writelane_b32 v254, s3, 20
+    v_writelane_b32 v254, s3, 18
     s_add_nc_u64 s[2:3], s[48:49], s[6:7]
     s_cmp_lt_i32 s82, 0x60
-    v_writelane_b32 v254, s2, 2
-    v_writelane_b32 v254, s3, 3
+    v_writelane_b32 v254, s2, 4
+    v_writelane_b32 v254, s3, 5
 .endif
     s_mov_b32 s2, -1
 .if RANK == 0
@@ -35827,7 +35330,7 @@ body_0:
     s_cmp_lt_i32 s82, 0x60
 .endif
     s_barrier_wait 1
-    s_cbranch_scc0 .L_3c05c
+    s_cbranch_scc0 .L_3c158
     v_mov_b32_e32 v21, 0
     v_mov_b32_e32 v20, v220
 .if RANK == 0
@@ -36162,7 +35665,7 @@ body_0:
     v_readfirstlane_b32 s5, v42
     s_wait_loadcnt 0x1
     v_readfirstlane_b32 s4, v43
-    s_cbranch_vccnz .L_358cc
+    s_cbranch_vccnz .L_359c8
     s_and_saveexec_b32 s39, s2
     v_mov_b64_e32 v[10:11], 0x8000000000000000
     v_mov_b32_e32 v3, 0
@@ -36183,7 +35686,7 @@ body_0:
     s_wait_loadcnt_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_358cc:
+.L_359c8:
 .if RANK == 0
     s_lshl_b32 s2, s7, 4
 .endif
@@ -36413,7 +35916,7 @@ body_0:
     ds_store_2addr_stride64_b32 v29, v13, v15 offset0:48 offset1:52
     ds_store_2addr_stride64_b32 v29, v17, v6 offset0:56 offset1:60
 .endif
-    s_cbranch_scc1 .L_35ce8
+    s_cbranch_scc1 .L_35de4
     v_ashrrev_i32_e32 v11, 31, v10
     v_ashrrev_i32_e32 v25, 31, v24
 .if RANK == 0
@@ -36492,7 +35995,7 @@ body_0:
     ds_store_2addr_stride64_b32 v29, v11, v12 offset0:80 offset1:84
     ds_store_2addr_stride64_b32 v29, v13, v2 offset0:88 offset1:92
 .endif
-.L_35ce8:
+.L_35de4:
 .if RANK == 1
     v_add_nc_u32_e32 v22, 0xffff81c0, v21
 .endif
@@ -36508,8 +36011,8 @@ body_0:
     v_mov_b32_e32 v13, 0xf149f2ca
     v_mov_b32_e32 v12, 0
     s_mov_b32 s4, 0
-    s_branch .L_35e3c
-.L_35d10:
+    s_branch .L_35f38
+.L_35e0c:
     s_wait_dscnt 0x1
     v_maximum_f32 v10, v13, v2
     s_add_co_i32 s4, s4, 2
@@ -36552,8 +36055,8 @@ body_0:
     v_ldexp_f32 v10, v10, v15
     v_mul_f32_e32 v2, v2, v10
     v_add_f32_e32 v12, v3, v2
-    s_cbranch_scc0 .L_35ff0
-.L_35e3c:
+    s_cbranch_scc0 .L_360ec
+.L_35f38:
     s_lshl_b32 s3, s4, 8
 .if RANK == 0
     s_and_b32 s2, s63, exec_lo
@@ -36567,7 +36070,7 @@ body_0:
     v_lshlrev_b32_e32 v2, 2, v3
     v_add_nc_u32_e32 v10, 0, v2
     ds_load_b32 v2, v10 offset:8192
-    s_cbranch_scc1 .L_35f10
+    s_cbranch_scc1 .L_3600c
     ds_load_b32 v10, v10 offset:16384
     s_wait_dscnt 0x0
     v_maximum_f32 v11, v14, v10
@@ -36604,7 +36107,7 @@ body_0:
     v_ldexp_f32 v15, v15, v17
     v_cndmask_b32_e32 v6, v6, v10, vcc_lo
     v_add_f32_e32 v9, v15, v9
-.L_35f10:
+.L_3600c:
     v_lshl_add_u32 v3, v3, 2, 0x400
 .if RANK == 0
     s_and_b32 s2, s63, exec_lo
@@ -36616,7 +36119,7 @@ body_0:
     s_cmp_lg_u32 s2, 1
     v_add_nc_u32_e32 v10, 0, v3
     ds_load_b32 v3, v10 offset:8192
-    s_cbranch_scc1 .L_35d10
+    s_cbranch_scc1 .L_35e0c
     ds_load_b32 v10, v10 offset:16384
     s_wait_dscnt 0x0
     v_maximum_f32 v11, v14, v10
@@ -36653,8 +36156,8 @@ body_0:
     v_ldexp_f32 v15, v15, v17
     v_cndmask_b32_e32 v6, v6, v10, vcc_lo
     v_add_f32_e32 v9, v15, v9
-    s_branch .L_35d10
-.L_35ff0:
+    s_branch .L_35e0c
+.L_360ec:
     s_and_b32 s2, s48, exec_lo
     s_cselect_b32 s2, 1, 0
 .if RANK == 0
@@ -36664,7 +36167,7 @@ body_0:
     s_mul_i32 s89, s36, 0x85ebca77
 .endif
     s_cmp_lg_u32 s2, 1
-    s_cbranch_scc1 .L_362d4
+    s_cbranch_scc1 .L_363d0
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mulk_i32 s42, 0x7e40
     v_mul_lo_u32 v15, 0x61c8864f, v4
@@ -36696,7 +36199,7 @@ body_0:
     v_subrev_nc_u32_e32 v18, s2, v18
 .endif
     s_mov_b32 s3, 0
-.L_36024:
+.L_36120:
 .if RANK == 0
     s_lshl_b32 s2, s3, 8
     s_add_co_i32 s3, s3, 2
@@ -36975,17 +36478,17 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, 0x17bc0, v19
     v_cndmask_b32_e32 v15, v15, v23, vcc_lo
 .endif
-    s_cbranch_scc1 .L_36024
+    s_cbranch_scc1 .L_36120
     v_mov_b64_e32 v[10:11], 0x8000000000000000
     s_mov_b32 s2, exec_lo
-.L_3624c:
+.L_36348:
     s_ctz_i32_b32 s3, s2
     v_readlane_b32 s5, v3, s3
     v_readlane_b32 s4, v2, s3
     s_lshl_b32 s3, 1, s3
     s_and_not1_b32 s2, s2, s3
     v_max_i64 v[10:11], v[10:11], s[4:5]
-    s_cbranch_scc1 .L_3624c
+    s_cbranch_scc1 .L_36348
     v_mbcnt_lo_u32_b32 v2, exec_lo, 0
     s_mov_b32 s2, exec_lo
     v_cmpx_eq_u32_e32 0, v2
@@ -37003,7 +36506,7 @@ body_0:
     v_sub_nc_u32_e32 v2, v20, v2
     v_lshl_add_u32 v2, v2, 2, 0
     ds_max_u32 v2, v3 offset:6152
-.L_362d4:
+.L_363d0:
     v_mul_lo_u32 v2, v20, 12
     v_lshlrev_b32_e32 v10, 3, v20
 .if RANK == 0
@@ -37028,7 +36531,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s3, s7
 .endif
-    s_cbranch_execz .L_364cc
+    s_cbranch_execz .L_365c8
     v_add_nc_u32_e32 v9, 0x400, v6
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v9 offset1:1
@@ -37087,14 +36590,14 @@ body_0:
     s_wait_dscnt 0x0
     v_maximum_f32 v9, v9, v10
     ds_store_b32 v3, v9 offset:2056
-.L_364cc:
+.L_365c8:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s3, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 64, v20
-    s_cbranch_execz .L_36680
+    s_cbranch_execz .L_3677c
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v6 offset0:128 offset1:129
     s_wait_dscnt 0x0
@@ -37153,14 +36656,14 @@ body_0:
     s_wait_dscnt 0x0
     v_maximum_f32 v9, v12, v9
     ds_store_b32 v3, v9 offset:2056
-.L_36680:
+.L_3677c:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s3, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 32, v20
-    s_cbranch_execz .L_36834
+    s_cbranch_execz .L_36930
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v6 offset0:64 offset1:65
     s_wait_dscnt 0x0
@@ -37219,7 +36722,7 @@ body_0:
     s_wait_dscnt 0x0
     v_maximum_f32 v9, v12, v9
     ds_store_b32 v3, v9 offset:2056
-.L_36834:
+.L_36930:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -37236,7 +36739,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s3, s8
 .endif
-    s_cbranch_execz .L_369ec
+    s_cbranch_execz .L_36ae8
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v6 offset0:32 offset1:33
     s_wait_dscnt 0x0
@@ -37297,14 +36800,14 @@ body_0:
     s_wait_dscnt 0x0
     v_maximum_f32 v9, v12, v9
     ds_store_b32 v3, v9 offset:2056
-.L_369ec:
+.L_36ae8:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_dscnt 0x0
     s_barrier_signal 2
     v_cmp_gt_i32_e64 s2, 8, v20
     s_barrier_wait 1
     s_and_saveexec_b32 s4, s2
-    s_cbranch_execz .L_36ba4
+    s_cbranch_execz .L_36ca0
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v6 offset0:16 offset1:17
     s_wait_dscnt 0x0
@@ -37363,14 +36866,14 @@ body_0:
     s_wait_dscnt 0x0
     v_maximum_f32 v9, v12, v9
     ds_store_b32 v3, v9 offset:2056
-.L_36ba4:
+.L_36ca0:
     s_or_b32 exec_lo, exec_lo, s4
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s4, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 4, v20
-    s_cbranch_execz .L_36d4c
+    s_cbranch_execz .L_36e48
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v6 offset0:8 offset1:9
     v_add_nc_u32_e32 v16, 0x800, v3
@@ -37427,14 +36930,14 @@ body_0:
     v_maximum_f32 v11, v12, v15
     ds_store_2addr_b32 v9, v17, v10 offset1:1
     ds_store_b32 v3, v11 offset:2056
-.L_36d4c:
+.L_36e48:
     s_or_b32 exec_lo, exec_lo, s4
     s_wait_dscnt 0x0
     s_barrier_signal 2
     v_cmp_gt_i32_e32 vcc_lo, 2, v20
     s_barrier_wait 1
     s_and_saveexec_b32 s5, vcc_lo
-    s_cbranch_execz .L_36efc
+    s_cbranch_execz .L_36ff8
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v6 offset0:4 offset1:5
     v_add_nc_u32_e32 v16, 0x800, v3
@@ -37491,14 +36994,14 @@ body_0:
     v_maximum_f32 v11, v12, v15
     ds_store_2addr_b32 v9, v17, v10 offset1:1
     ds_store_b32 v3, v11 offset:2056
-.L_36efc:
+.L_36ff8:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_mov_b32 s5, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 1, v20
-    s_cbranch_execz .L_370ac
+    s_cbranch_execz .L_371a8
     ds_load_b64 v[10:11], v2
     ds_load_2addr_b32 v[12:13], v6 offset0:2 offset1:3
     s_wait_dscnt 0x0
@@ -37555,7 +37058,7 @@ body_0:
     v_maximum_f32 v11, v12, v15
     ds_store_2addr_b32 v6, v9, v10 offset1:1
     ds_store_b32 v3, v11 offset:2056
-.L_370ac:
+.L_371a8:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -37567,7 +37070,7 @@ body_0:
 .endif
     s_barrier_wait 1
     s_and_saveexec_b32 s3, s4
-    s_cbranch_execz .L_370f0
+    s_cbranch_execz .L_371ec
 .if RANK == 0
     ds_load_b32 v3, v30
 .endif
@@ -37580,7 +37083,7 @@ body_0:
     s_add_nc_u64 s[4:5], s[80:81], s[4:5]
     s_wait_dscnt 0x0
     global_store_b32 v20, v3, s[4:5] scale_offset
-.L_370f0:
+.L_371ec:
     s_or_b32 exec_lo, exec_lo, s3
     v_cmp_gt_i32_e32 vcc_lo, 3, v20
 .if RANK == 0
@@ -37590,7 +37093,7 @@ body_0:
     s_and_b32 s4, vcc_lo, s63
 .endif
     s_and_saveexec_b32 s3, s4
-    s_cbranch_execz .L_3712c
+    s_cbranch_execz .L_37228
 .if RANK == 0
     ds_load_b32 v3, v30 offset:2048
 .endif
@@ -37603,7 +37106,7 @@ body_0:
     s_add_nc_u64 s[4:5], s[4:5], s[80:81]
     s_wait_dscnt 0x0
     global_store_b32 v20, v3, s[4:5] offset:768 scale_offset
-.L_3712c:
+.L_37228:
     s_or_b32 exec_lo, exec_lo, s3
     v_or_b32_e32 v3, s9, v20
     v_cmp_eq_u32_e32 vcc_lo, 0, v3
@@ -37614,7 +37117,7 @@ body_0:
     s_and_b32 s4, s63, vcc_lo
 .endif
     s_and_saveexec_b32 s3, s4
-    s_cbranch_execz .L_3748c
+    s_cbranch_execz .L_37588
     v_mov_b32_e32 v3, 0
     s_lshl4_add_u32 s4, s36, s39
     ds_load_b32 v6, v3 offset:6152
@@ -37740,7 +37243,7 @@ body_0:
     s_wait_dscnt 0x0
     global_store_b64 v12, v[10:11], s[78:79] scale_offset
     global_store_b32 v3, v6, s[4:5] offset:1156
-.L_3748c:
+.L_37588:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
@@ -37748,7 +37251,7 @@ body_0:
     v_cmp_eq_u32_e64 s3, 0, v20
     s_barrier_wait 1
     s_and_saveexec_b32 s4, s3
-    s_cbranch_execz .L_374e4
+    s_cbranch_execz .L_375e0
     s_mov_b32 s5, exec_lo
     v_mbcnt_lo_u32_b32 v3, s5, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v3
@@ -37760,12 +37263,12 @@ body_0:
     s_and_b32 s6, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s6
 .endif
-    s_cbranch_execz .L_374e4
+    s_cbranch_execz .L_375e0
     s_bcnt1_i32_b32 s5, s5
     v_mov_b32_e32 v3, 0
     v_mov_b32_e32 v6, s5
     global_atomic_add_u32 v3, v6, s[84:85] offset:22080 scope:SCOPE_DEV
-.L_374e4:
+.L_375e0:
     s_or_b32 exec_lo, exec_lo, s4
 .if RANK == 0
     v_mul_lo_u32 v3, 0x9e3779b1, v29
@@ -38253,16 +37756,16 @@ body_0:
     ds_store_2addr_stride64_b32 v29, v10, v11 offset0:120 offset1:124
     s_and_saveexec_b32 s6, s3
 .endif
-    s_cbranch_execz .L_37b48
+    s_cbranch_execz .L_37c44
     v_mov_b32_e32 v3, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v6, v3, s[84:85] offset:22080 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x5f, v6
-    s_cbranch_vccnz .L_37b38
+    s_cbranch_vccnz .L_37c34
     s_mov_b64 s[4:5], 0
-.L_37b00:
+.L_37bfc:
     s_sleep 1
     global_load_b32 v6, v3, s[84:85] offset:22080 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s9, 0x8f0d17f, s[4:5]
@@ -38271,11 +37774,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x60, v6
     s_and_b32 s9, s9, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s9
-    s_cbranch_vccnz .L_37b00
-.L_37b38:
+    s_cbranch_vccnz .L_37bfc
+.L_37c34:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_37b48:
+.L_37c44:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -38293,7 +37796,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s4, s8
 .endif
-    s_cbranch_execz .L_37bac
+    s_cbranch_execz .L_37ca8
     v_add_nc_u32_e32 v3, s42, v20
 .if RANK == 0
     s_lshl_b64 s[8:9], s[42:43], 4
@@ -38315,7 +37818,7 @@ body_0:
     ds_store_b64 v2, v[12:13] offset:2048
     s_wait_loadcnt 0x0
     ds_store_b128 v3, v[8:11] offset:2176
-.L_37bac:
+.L_37ca8:
     s_or_b32 exec_lo, exec_lo, s4
     v_ashrrev_i32_e32 v21, 31, v20
     s_wait_dscnt 0x0
@@ -38383,11 +37886,11 @@ body_0:
     v_add_f32_dpp v9, v3, v3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v14, v10 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v13, v9 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
-    s_cbranch_scc0 .L_37d8c
+    s_cbranch_scc0 .L_37e88
     v_mov_b64_e32 v[2:3], 0x8000000000000000
     v_mov_b32_e32 v18, 0xff61b1e6
-    s_branch .L_37e4c
-.L_37d8c:
+    s_branch .L_37f48
+.L_37e88:
 .if RANK == 0
     v_add_nc_u32_e32 v2, s42, v22
 .endif
@@ -38416,15 +37919,15 @@ body_0:
     v_mov_b32_dpp v16, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v17, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_max_i64 v[2:3], v[2:3], v[16:17]
-.L_37e4c:
+.L_37f48:
 .if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s4, v254, 19
+    v_readlane_b32 s4, v254, 17
 .endif
     v_or_b32_e32 v15, s39, v20
 .if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s5, v254, 20
-    v_readlane_b32 s10, v254, 2
-    v_readlane_b32 s11, v254, 3
+    v_readlane_b32 s5, v254, 18
+    v_readlane_b32 s10, v254, 4
+    v_readlane_b32 s11, v254, 5
 .endif
     v_add_f32_e32 v14, v10, v14
     v_maximum_f32 v16, v6, v11
@@ -38450,7 +37953,7 @@ body_0:
     s_or_b32 s61, s33, 0x800003e0
 .endif
     s_and_saveexec_b32 s5, s4
-    s_cbranch_execz .L_37fac
+    s_cbranch_execz .L_380a8
 .if RANK == 0
     s_lshl_b64 s[8:9], s[36:37], 11
     v_mov_b32_e32 v13, s80
@@ -38583,7 +38086,7 @@ body_0:
     v_mov_b64_e32 v[40:41], s[8:9]
     global_store_b128 v[40:41], v[24:27], off scope:SCOPE_SYS
 .endif
-.L_37fac:
+.L_380a8:
     s_or_b32 exec_lo, exec_lo, s5
 .if RANK == 0
     s_and_saveexec_b32 s5, s3
@@ -38600,7 +38103,7 @@ body_0:
     v_cmp_eq_u32_e64 s5, 3, v20
     s_and_saveexec_b32 s6, s5
 .endif
-    s_cbranch_execz .L_37ffc
+    s_cbranch_execz .L_380f8
     v_mov_b32_e32 v6, 0
 .if RANK == 0
     ds_store_b32 v6, v12 offset:4096
@@ -38642,7 +38145,7 @@ body_0:
     ds_store_b32 v6, v2 offset:4228
     ds_store_b32 v6, v3 offset:4232
 .endif
-.L_37ffc:
+.L_380f8:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s5
 .endif
@@ -38678,7 +38181,7 @@ body_0:
     s_and_b32 s8, s8, s6
     s_and_saveexec_b32 s80, s8
 .endif
-    s_cbranch_execz .L_38210
+    s_cbranch_execz .L_3830c
     v_mul_lo_u32 v8, v16, 6
     v_cmp_ne_u32_e32 vcc_lo, v20, v18
 .if RANK == 0
@@ -38718,7 +38221,7 @@ body_0:
     s_or_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s81, s8
 .endif
-    s_cbranch_execz .L_381cc
+    s_cbranch_execz .L_382c8
     v_mov_b32_e32 v3, 0x1800000
 .if RANK == 0
     s_mov_b64 s[8:9], 0
@@ -38735,7 +38238,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b64 s[58:59], 0
 .endif
-.L_380c4:
+.L_381c0:
 .if RANK == 0
     s_and_b64 s[58:59], s[10:11], 0xff
 .endif
@@ -38750,15 +38253,15 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_or_b64 s[94:95], s[8:9], s[58:59]
 .endif
-    s_cbranch_scc0 .L_38178
+    s_cbranch_scc0 .L_38274
 .if RANK == 0
     s_cmp_lg_u64 s[58:59], 0
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_cmp_lg_u64 s[8:9], 0
 .endif
-    s_cbranch_scc0 .L_38184
-.L_380e4:
+    s_cbranch_scc0 .L_38280
+.L_381e0:
 .if RANK == 0
     v_cmp_gt_i64_e64 s7, 0x3e9, s[10:11]
     s_mov_b32 s58, -1
@@ -38769,8 +38272,8 @@ body_0:
     s_mov_b32 s9, -1
     s_and_b32 vcc_lo, exec_lo, s8
 .endif
-    s_cbranch_vccz .L_38194
-.L_380fc:
+    s_cbranch_vccz .L_38290
+.L_381f8:
     s_clause 0x1
     global_load_b64 v[10:11], v[8:9], off scope:SCOPE_SYS
     global_load_b64 v[12:13], v[8:9], off offset:8 scope:SCOPE_SYS
@@ -38824,9 +38327,9 @@ body_0:
     s_or_b32 s91, s91, s8
 .endif
     s_and_not1_b32 exec_lo, exec_lo, s90
-    s_cbranch_execnz .L_380c4
-    s_branch .L_381c0
-.L_38178:
+    s_cbranch_execnz .L_381c0
+    s_branch .L_382bc
+.L_38274:
 .if RANK == 0
     s_sendmsg_rtn_b64 s[34:35], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[58:59], 0
@@ -38835,8 +38338,8 @@ body_0:
     s_sendmsg_rtn_b64 s[58:59], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[8:9], 0
 .endif
-    s_cbranch_scc1 .L_380e4
-.L_38184:
+    s_cbranch_scc1 .L_381e0
+.L_38280:
     s_sendmsg_rtn_b64 s[8:9], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
 .if RANK == 0
@@ -38845,8 +38348,8 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_sub_nc_u64 s[10:11], s[8:9], s[58:59]
 .endif
-    s_branch .L_380e4
-.L_38194:
+    s_branch .L_381e0
+.L_38290:
 .if RANK == 0
     s_load_b64 s[58:59], s[44:45], 0x398 nv
 .endif
@@ -38877,8 +38380,8 @@ body_0:
     s_cmp_eq_u32 s8, 0
     s_cselect_b32 s9, -1, 0
 .endif
-    s_branch .L_380fc
-.L_381c0:
+    s_branch .L_381f8
+.L_382bc:
     s_or_b32 exec_lo, exec_lo, s90
 .if RANK == 0
     s_and_b32 s7, s92, s91
@@ -38888,7 +38391,7 @@ body_0:
     s_and_b32 s8, s92, s91
     s_and_b32 s9, s8, exec_lo
 .endif
-.L_381cc:
+.L_382c8:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s89
     s_and_saveexec_b32 s7, s8
@@ -38897,8 +38400,8 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s81
     s_and_saveexec_b32 s8, s9
 .endif
-    s_cbranch_execnz .L_413a0
-.L_381d8:
+    s_cbranch_execnz .L_4149c
+.L_382d4:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -38911,7 +38414,7 @@ body_0:
     v_add3_u32 v2, 0x1004, v3, v2
     ds_store_b32 v6, v10
     ds_store_b32 v2, v12
-.L_38210:
+.L_3830c:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s81
 .endif
@@ -39235,7 +38738,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_cmp_lg_u32 s8, 1
 .endif
-    s_cbranch_scc1 .L_38800
+    s_cbranch_scc1 .L_388fc
     v_add_f32_e32 v6, 0xc1800000, v2
 .if RANK == 0
     v_add_nc_u32_e32 v8, 0x2000, v30
@@ -39245,8 +38748,8 @@ body_0:
     v_add_nc_u32_e32 v8, 0x2000, v29
     s_mov_b32 s8, 8
 .endif
-    s_branch .L_385f0
-.L_385d8:
+    s_branch .L_386ec
+.L_386d4:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -39262,8 +38765,8 @@ body_0:
     s_add_co_i32 s8, s8, -4
     s_cmp_lg_u32 s8, 0
 .endif
-    s_cbranch_scc0 .L_38830
-.L_385f0:
+    s_cbranch_scc0 .L_3892c
+.L_386ec:
     ds_load_b32 v9, v8
 .if RANK == 0
     s_mov_b32 s8, exec_lo
@@ -39273,7 +38776,7 @@ body_0:
 .endif
     s_wait_dscnt 0x0
     v_cmpx_ge_f32_e32 v9, v6
-    s_cbranch_execz .L_38670
+    s_cbranch_execz .L_3876c
     v_sub_f32_e32 v10, v9, v2
     v_sub_f32_e32 v9, v9, v6
     v_mul_f32_e32 v10, 0x3fb8aa3b, v10
@@ -39289,7 +38792,7 @@ body_0:
     v_nop
     v_ldexp_f32 v10, v10, v11
     ds_add_f32 v9, v10
-.L_38670:
+.L_3876c:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -39305,7 +38808,7 @@ body_0:
 .endif
     s_wait_dscnt 0x0
     v_cmpx_ge_f32_e32 v9, v6
-    s_cbranch_execz .L_386f4
+    s_cbranch_execz .L_387f0
     v_sub_f32_e32 v10, v9, v2
     v_sub_f32_e32 v9, v9, v6
     v_mul_f32_e32 v10, 0x3fb8aa3b, v10
@@ -39321,7 +38824,7 @@ body_0:
     v_nop
     v_ldexp_f32 v10, v10, v11
     ds_add_f32 v9, v10
-.L_386f4:
+.L_387f0:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -39337,7 +38840,7 @@ body_0:
 .endif
     s_wait_dscnt 0x0
     v_cmpx_ge_f32_e32 v9, v6
-    s_cbranch_execz .L_38778
+    s_cbranch_execz .L_38874
     v_sub_f32_e32 v10, v9, v2
     v_sub_f32_e32 v9, v9, v6
     v_mul_f32_e32 v10, 0x3fb8aa3b, v10
@@ -39353,7 +38856,7 @@ body_0:
     v_nop
     v_ldexp_f32 v10, v10, v11
     ds_add_f32 v9, v10
-.L_38778:
+.L_38874:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -39369,7 +38872,7 @@ body_0:
 .endif
     s_wait_dscnt 0x0
     v_cmpx_ge_f32_e32 v9, v6
-    s_cbranch_execz .L_385d8
+    s_cbranch_execz .L_386d4
     v_sub_f32_e32 v10, v9, v2
     v_sub_f32_e32 v9, v9, v6
     v_mul_f32_e32 v10, 0x3fb8aa3b, v10
@@ -39385,15 +38888,15 @@ body_0:
     v_nop
     v_ldexp_f32 v10, v10, v11
     ds_add_f32 v9, v10
-    s_branch .L_385d8
-.L_38800:
+    s_branch .L_386d4
+.L_388fc:
     v_max_i64 v[6:7], v[8:9], v[12:13]
     v_max_i64 v[6:7], v[6:7], v[14:15]
     v_max_i64 v[6:7], v[6:7], v[10:11]
     v_maximum3_f32 v7, v39, 0xff61b1e6, v41
     v_maximum3_f32 v7, v7, v42, v40
-    s_branch .L_3a08c
-.L_38830:
+    s_branch .L_3a188
+.L_3892c:
     s_wait_dscnt 0x0
     s_barrier_signal 2
 .if RANK == 0
@@ -39407,7 +38910,7 @@ body_0:
     s_cmp_lg_u32 s8, 1
 .endif
     s_barrier_wait 1
-    s_cbranch_scc1 .L_38874
+    s_cbranch_scc1 .L_38970
 .if RANK == 0
     ds_load_b32 v8, v30
 .endif
@@ -39420,7 +38923,7 @@ body_0:
     s_add_nc_u64 s[8:9], s[76:77], s[8:9]
     s_wait_dscnt 0x0
     global_store_b32 v20, v8, s[8:9] scale_offset
-.L_38874:
+.L_38970:
     s_wait_storecnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
@@ -39431,17 +38934,17 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s10, s3
 .endif
-    s_cbranch_execz .L_3893c
+    s_cbranch_execz .L_38a38
     s_mov_b32 s9, exec_lo
     s_mov_b32 s8, exec_lo
     v_mbcnt_lo_u32_b32 v8, s9, 0
     v_cmpx_eq_u32_e32 0, v8
-    s_cbranch_execz .L_388bc
+    s_cbranch_execz .L_389b8
     s_bcnt1_i32_b32 s9, s9
     v_mov_b32_e32 v8, 0
     v_mov_b32_e32 v9, s9
     global_atomic_add_u32 v8, v9, s[84:85] offset:22084 scope:SCOPE_DEV
-.L_388bc:
+.L_389b8:
     s_or_b32 exec_lo, exec_lo, s8
     v_mov_b32_e32 v8, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -39449,9 +38952,9 @@ body_0:
     global_load_b32 v9, v8, s[84:85] offset:22084 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x5f, v9
-    s_cbranch_vccnz .L_3892c
+    s_cbranch_vccnz .L_38a28
     s_mov_b64 s[8:9], 0
-.L_388f4:
+.L_389f0:
     s_sleep 1
     global_load_b32 v9, v8, s[84:85] offset:22084 scope:SCOPE_DEV
 .if RANK == 0
@@ -39471,11 +38974,11 @@ body_0:
     s_and_b32 s11, s11, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s11
 .endif
-    s_cbranch_vccnz .L_388f4
-.L_3892c:
+    s_cbranch_vccnz .L_389f0
+.L_38a28:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3893c:
+.L_38a38:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -39565,7 +39068,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s7, s8
 .endif
-    s_cbranch_execz .L_38b6c
+    s_cbranch_execz .L_38c68
     v_lshlrev_b32_e32 v10, 1, v20
     s_lshl_b64 s[8:9], s[36:37], 11
     v_mov_b32_e32 v11, s43
@@ -39602,7 +39105,7 @@ body_0:
     global_store_b128 v[14:15], v[8:11], off scope:SCOPE_SYS
     global_store_b128 v[38:39], v[8:11], off scope:SCOPE_SYS
     global_store_b128 v[12:13], v[8:11], off scope:SCOPE_SYS
-.L_38b6c:
+.L_38c68:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s6
 .endif
@@ -39671,7 +39174,7 @@ body_0:
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s60, s8
 .endif
-    s_cbranch_execz .L_38d88
+    s_cbranch_execz .L_38e84
 .if RANK == 0 || RANK == 2 || RANK == 3
     v_mad_u32 v10, v38, 6, 24
 .endif
@@ -39708,7 +39211,7 @@ body_0:
     s_mov_b32 s8, 0
     s_and_saveexec_b32 s61, s9
 .endif
-    s_cbranch_execz .L_38d58
+    s_cbranch_execz .L_38e54
     v_mov_b32_e32 v9, 0x1800000
 .if RANK == 0
     s_mov_b64 s[8:9], 0
@@ -39725,7 +39228,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b64 s[58:59], 0
 .endif
-.L_38c50:
+.L_38d4c:
 .if RANK == 0
     s_and_b64 s[58:59], s[10:11], 0xff
 .endif
@@ -39740,15 +39243,15 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_or_b64 s[94:95], s[8:9], s[58:59]
 .endif
-    s_cbranch_scc0 .L_38d04
+    s_cbranch_scc0 .L_38e00
 .if RANK == 0
     s_cmp_lg_u64 s[58:59], 0
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_cmp_lg_u64 s[8:9], 0
 .endif
-    s_cbranch_scc0 .L_38d10
-.L_38c70:
+    s_cbranch_scc0 .L_38e0c
+.L_38d6c:
 .if RANK == 0
     v_cmp_gt_i64_e64 s7, 0x3e9, s[10:11]
     s_mov_b32 s58, -1
@@ -39759,8 +39262,8 @@ body_0:
     s_mov_b32 s9, -1
     s_and_b32 vcc_lo, exec_lo, s8
 .endif
-    s_cbranch_vccz .L_38d20
-.L_38c88:
+    s_cbranch_vccz .L_38e1c
+.L_38d84:
     s_clause 0x1
     global_load_b64 v[12:13], v[10:11], off scope:SCOPE_SYS
     global_load_b64 v[14:15], v[10:11], off offset:8 scope:SCOPE_SYS
@@ -39813,9 +39316,9 @@ body_0:
     s_or_b32 s91, s91, s8
 .endif
     s_and_not1_b32 exec_lo, exec_lo, s90
-    s_cbranch_execnz .L_38c50
-    s_branch .L_38d4c
-.L_38d04:
+    s_cbranch_execnz .L_38d4c
+    s_branch .L_38e48
+.L_38e00:
 .if RANK == 0
     s_sendmsg_rtn_b64 s[34:35], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[58:59], 0
@@ -39824,8 +39327,8 @@ body_0:
     s_sendmsg_rtn_b64 s[58:59], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[8:9], 0
 .endif
-    s_cbranch_scc1 .L_38c70
-.L_38d10:
+    s_cbranch_scc1 .L_38d6c
+.L_38e0c:
     s_sendmsg_rtn_b64 s[8:9], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
 .if RANK == 0
@@ -39834,8 +39337,8 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_sub_nc_u64 s[10:11], s[8:9], s[58:59]
 .endif
-    s_branch .L_38c70
-.L_38d20:
+    s_branch .L_38d6c
+.L_38e1c:
 .if RANK == 0
     s_load_b64 s[58:59], s[44:45], 0x398 nv
 .endif
@@ -39866,8 +39369,8 @@ body_0:
     s_cmp_eq_u32 s8, 0
     s_cselect_b32 s9, -1, 0
 .endif
-    s_branch .L_38c88
-.L_38d4c:
+    s_branch .L_38d84
+.L_38e48:
     s_or_b32 exec_lo, exec_lo, s90
 .if RANK == 0
     s_and_b32 s7, s92, s91
@@ -39877,7 +39380,7 @@ body_0:
     s_and_b32 s8, s92, s91
     s_and_b32 s8, s8, exec_lo
 .endif
-.L_38d58:
+.L_38e54:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s89
     s_and_saveexec_b32 s8, s7
@@ -39886,8 +39389,8 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s61
     s_and_saveexec_b32 s9, s8
 .endif
-    s_cbranch_execnz .L_4331c
-.L_38d64:
+    s_cbranch_execnz .L_43418
+.L_38e60:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -39904,7 +39407,7 @@ body_0:
     v_add3_u32 v8, v9, v8, 0
     v_add_nc_u32_e32 v8, 0x1000, v8
     ds_store_2addr_b32 v8, v12, v14 offset1:1
-.L_38d88:
+.L_38e84:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s88
     v_add_nc_u32_e32 v38, 0x100, v20
@@ -39976,7 +39479,7 @@ body_0:
     s_and_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s60, s8
 .endif
-    s_cbranch_execz .L_38fa0
+    s_cbranch_execz .L_3909c
 .if RANK == 0
     v_mad_u32 v10, v39, 6, 24
     v_lshlrev_b32_e32 v8, 7, v8
@@ -40018,7 +39521,7 @@ body_0:
     s_or_b32 s8, vcc_lo, s8
     s_and_saveexec_b32 s61, s8
 .endif
-    s_cbranch_execz .L_38f70
+    s_cbranch_execz .L_3906c
     v_mov_b32_e32 v9, 0x1800000
 .if RANK == 0
     s_mov_b64 s[8:9], 0
@@ -40036,7 +39539,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b64 s[58:59], 0
 .endif
-.L_38e68:
+.L_38f64:
 .if RANK == 0
     s_and_b64 s[58:59], s[10:11], 0xff
 .endif
@@ -40051,15 +39554,15 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_or_b64 s[94:95], s[8:9], s[58:59]
 .endif
-    s_cbranch_scc0 .L_38f1c
+    s_cbranch_scc0 .L_39018
 .if RANK == 0
     s_cmp_lg_u64 s[58:59], 0
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_cmp_lg_u64 s[8:9], 0
 .endif
-    s_cbranch_scc0 .L_38f28
-.L_38e88:
+    s_cbranch_scc0 .L_39024
+.L_38f84:
 .if RANK == 0
     v_cmp_gt_i64_e64 s7, 0x3e9, s[10:11]
     s_mov_b32 s58, -1
@@ -40070,8 +39573,8 @@ body_0:
     s_mov_b32 s9, -1
     s_and_b32 vcc_lo, exec_lo, s8
 .endif
-    s_cbranch_vccz .L_38f38
-.L_38ea0:
+    s_cbranch_vccz .L_39034
+.L_38f9c:
     s_clause 0x1
     global_load_b64 v[12:13], v[10:11], off scope:SCOPE_SYS
     global_load_b64 v[14:15], v[10:11], off offset:8 scope:SCOPE_SYS
@@ -40124,9 +39627,9 @@ body_0:
     s_or_b32 s91, s91, s8
 .endif
     s_and_not1_b32 exec_lo, exec_lo, s90
-    s_cbranch_execnz .L_38e68
-    s_branch .L_38f64
-.L_38f1c:
+    s_cbranch_execnz .L_38f64
+    s_branch .L_39060
+.L_39018:
 .if RANK == 0
     s_sendmsg_rtn_b64 s[34:35], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[58:59], 0
@@ -40135,8 +39638,8 @@ body_0:
     s_sendmsg_rtn_b64 s[58:59], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[8:9], 0
 .endif
-    s_cbranch_scc1 .L_38e88
-.L_38f28:
+    s_cbranch_scc1 .L_38f84
+.L_39024:
     s_sendmsg_rtn_b64 s[8:9], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
 .if RANK == 0
@@ -40145,8 +39648,8 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_sub_nc_u64 s[10:11], s[8:9], s[58:59]
 .endif
-    s_branch .L_38e88
-.L_38f38:
+    s_branch .L_38f84
+.L_39034:
 .if RANK == 0
     s_load_b64 s[58:59], s[44:45], 0x398 nv
 .endif
@@ -40177,8 +39680,8 @@ body_0:
     s_cmp_eq_u32 s8, 0
     s_cselect_b32 s9, -1, 0
 .endif
-    s_branch .L_38ea0
-.L_38f64:
+    s_branch .L_38f9c
+.L_39060:
     s_or_b32 exec_lo, exec_lo, s90
 .if RANK == 0
     s_and_b32 s7, s92, s91
@@ -40188,7 +39691,7 @@ body_0:
     s_and_b32 s8, s92, s91
     s_and_b32 s9, s8, exec_lo
 .endif
-.L_38f70:
+.L_3906c:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s89
     s_and_saveexec_b32 s7, s8
@@ -40197,8 +39700,8 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s61
     s_and_saveexec_b32 s8, s9
 .endif
-    s_cbranch_execnz .L_433a4
-.L_38f7c:
+    s_cbranch_execnz .L_434a0
+.L_39078:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -40218,7 +39721,7 @@ body_0:
     v_add3_u32 v8, v9, v8, 0
     v_add_nc_u32_e32 v8, 0x1000, v8
     ds_store_2addr_b32 v8, v12, v14 offset1:1
-.L_38fa0:
+.L_3909c:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s88
 .endif
@@ -40603,12 +40106,12 @@ body_0:
     s_and_b32 s9, vcc_lo, s8
     s_and_saveexec_b32 s8, s9
 .endif
-    s_cbranch_execz .L_3931c
+    s_cbranch_execz .L_39418
     v_mov_b32_e32 v8, 0
     v_sub_f32_e32 v7, v7, v9
     ds_store_b32 v8, v20 offset:1024
     ds_store_b32 v8, v7 offset:1028
-.L_3931c:
+.L_39418:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -40681,7 +40184,7 @@ body_0:
     v_cndmask_b32_e64 v38, v8, 0xff61b1e6, s8
 .endif
     s_barrier_wait 1
-.L_393cc:
+.L_394c8:
 .if RANK == 0
     s_lshl_b32 s7, s9, 8
     s_add_co_i32 s9, s9, 2
@@ -40811,7 +40314,7 @@ body_0:
 .endif
     v_cndmask_b32_e32 v6, v6, v8, vcc_lo
     v_add_f32_e32 v10, v10, v9
-    s_cbranch_scc1 .L_393cc
+    s_cbranch_scc1 .L_394c8
     v_mov_b64_e32 v[8:9], 0x8000000000000000
 .if RANK == 0
     s_mov_b32 s7, exec_lo
@@ -40819,7 +40322,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b32 s8, exec_lo
 .endif
-.L_3953c:
+.L_39638:
 .if RANK == 0
     s_ctz_i32_b32 s10, s7
     v_readlane_b32 s9, v7, s10
@@ -40836,7 +40339,7 @@ body_0:
     s_and_not1_b32 s8, s8, s9
     v_max_i64 v[8:9], v[8:9], s[10:11]
 .endif
-    s_cbranch_scc1 .L_3953c
+    s_cbranch_scc1 .L_39638
     v_mbcnt_lo_u32_b32 v6, exec_lo, 0
 .if RANK == 0
     s_mov_b32 s7, exec_lo
@@ -40884,7 +40387,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s8, s9
 .endif
-    s_cbranch_execz .L_39ae0
+    s_cbranch_execz .L_39bdc
     v_mov_b32_e32 v10, 0
 .if RANK == 0
     s_add_co_i32 s8, s42, s39
@@ -41112,7 +40615,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     global_store_b64 v10, v[8:9], s[10:11] offset:1152
 .endif
-.L_39ae0:
+.L_39bdc:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -41129,17 +40632,17 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s10, s3
 .endif
-    s_cbranch_execz .L_39bac
+    s_cbranch_execz .L_39ca8
     s_mov_b32 s9, exec_lo
     s_mov_b32 s8, exec_lo
     v_mbcnt_lo_u32_b32 v6, s9, 0
     v_cmpx_eq_u32_e32 0, v6
-    s_cbranch_execz .L_39b2c
+    s_cbranch_execz .L_39c28
     s_bcnt1_i32_b32 s9, s9
     v_mov_b32_e32 v6, 0
     v_mov_b32_e32 v7, s9
     global_atomic_add_u32 v6, v7, s[84:85] offset:22092 scope:SCOPE_DEV
-.L_39b2c:
+.L_39c28:
     s_or_b32 exec_lo, exec_lo, s8
     v_mov_b32_e32 v6, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -41147,9 +40650,9 @@ body_0:
     global_load_b32 v7, v6, s[84:85] offset:22092 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x5f, v7
-    s_cbranch_vccnz .L_39b9c
+    s_cbranch_vccnz .L_39c98
     s_mov_b64 s[8:9], 0
-.L_39b64:
+.L_39c60:
     s_sleep 1
     global_load_b32 v7, v6, s[84:85] offset:22092 scope:SCOPE_DEV
 .if RANK == 0
@@ -41169,11 +40672,11 @@ body_0:
     s_and_b32 s11, s11, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s11
 .endif
-    s_cbranch_vccnz .L_39b64
-.L_39b9c:
+    s_cbranch_vccnz .L_39c60
+.L_39c98:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_39bac:
+.L_39ca8:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -41222,7 +40725,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s34, s4
 .endif
-    s_cbranch_execz .L_39d9c
+    s_cbranch_execz .L_39e98
     s_lshl_b64 s[10:11], s[36:37], 11
     v_mov_b32_e32 v12, v10
 .if RANK == 0
@@ -41322,7 +40825,7 @@ body_0:
     v_mov_b64_e32 v[48:49], s[58:59]
 .endif
     global_store_b128 v[48:49], v[12:15], off scope:SCOPE_SYS
-.L_39d9c:
+.L_39e98:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
     s_and_saveexec_b32 s7, s3
@@ -41331,7 +40834,7 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s34
     s_and_saveexec_b32 s8, s5
 .endif
-    s_cbranch_execz .L_39dd8
+    s_cbranch_execz .L_39ed4
     v_mov_b32_e32 v7, 0
     v_mov_b64_e32 v[12:13], 0
 .if RANK == 0
@@ -41362,7 +40865,7 @@ body_0:
     ds_store_b32 v7, v8 offset:4180
     ds_store_b64 v7, v[12:13] offset:4184
 .endif
-.L_39dd8:
+.L_39ed4:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -41378,7 +40881,7 @@ body_0:
     s_and_b32 s10, vcc_lo, s6
     s_and_saveexec_b32 s8, s10
 .endif
-    s_cbranch_execz .L_39fc8
+    s_cbranch_execz .L_3a0c4
     v_cmp_ne_u32_e32 vcc_lo, v20, v18
     v_add_nc_u32_e32 v7, 12, v16
 .if RANK == 0
@@ -41421,7 +40924,7 @@ body_0:
     s_mov_b32 s7, 0
     s_and_saveexec_b32 s43, s10
 .endif
-    s_cbranch_execz .L_39f84
+    s_cbranch_execz .L_3a080
     v_mov_b32_e32 v7, 0x1800000
     s_mov_b64 s[10:11], 0
 .if RANK == 0
@@ -41433,7 +40936,7 @@ body_0:
     s_wait_kmcnt 0x0
 .endif
     s_mov_b64 s[58:59], 0
-.L_39e7c:
+.L_39f78:
 .if RANK == 0
     s_and_b64 s[6:7], s[34:35], 0xff
 .endif
@@ -41448,15 +40951,15 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_or_b64 s[92:93], s[60:61], s[58:59]
 .endif
-    s_cbranch_scc0 .L_39f30
+    s_cbranch_scc0 .L_3a02c
 .if RANK == 0
     s_cmp_lg_u64 s[6:7], 0
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_cmp_lg_u64 s[60:61], 0
 .endif
-    s_cbranch_scc0 .L_39f3c
-.L_39e9c:
+    s_cbranch_scc0 .L_3a038
+.L_39f98:
 .if RANK == 0
     v_cmp_gt_i64_e64 s6, 0x3e9, s[34:35]
     s_mov_b32 s7, -1
@@ -41467,8 +40970,8 @@ body_0:
     s_mov_b32 s60, -1
     s_and_b32 vcc_lo, exec_lo, s7
 .endif
-    s_cbranch_vccz .L_39f4c
-.L_39eb4:
+    s_cbranch_vccz .L_3a048
+.L_39fb0:
     s_clause 0x1
     global_load_b64 v[10:11], v[8:9], off scope:SCOPE_SYS
     global_load_b64 v[12:13], v[8:9], off offset:8 scope:SCOPE_SYS
@@ -41520,9 +41023,9 @@ body_0:
     s_or_b32 s79, s79, s7
 .endif
     s_and_not1_b32 exec_lo, exec_lo, s78
-    s_cbranch_execnz .L_39e7c
-    s_branch .L_39f78
-.L_39f30:
+    s_cbranch_execnz .L_39f78
+    s_branch .L_3a074
+.L_3a02c:
     s_sendmsg_rtn_b64 s[58:59], sendmsg(MSG_RTN_GET_REALTIME)
 .if RANK == 0
     s_cmp_lg_u64 s[6:7], 0
@@ -41530,8 +41033,8 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_cmp_lg_u64 s[60:61], 0
 .endif
-    s_cbranch_scc1 .L_39e9c
-.L_39f3c:
+    s_cbranch_scc1 .L_39f98
+.L_3a038:
 .if RANK == 0
     s_sendmsg_rtn_b64 s[6:7], sendmsg(MSG_RTN_GET_REALTIME)
 .endif
@@ -41545,8 +41048,8 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_sub_nc_u64 s[10:11], s[10:11], s[58:59]
 .endif
-    s_branch .L_39e9c
-.L_39f4c:
+    s_branch .L_39f98
+.L_3a048:
 .if RANK == 0
     s_load_b64 s[6:7], s[44:45], 0x398 nv
 .endif
@@ -41577,8 +41080,8 @@ body_0:
     s_cmp_eq_u32 s7, 0
     s_cselect_b32 s60, -1, 0
 .endif
-    s_branch .L_39eb4
-.L_39f78:
+    s_branch .L_39fb0
+.L_3a074:
     s_or_b32 exec_lo, exec_lo, s78
 .if RANK == 0
     s_and_b32 s6, s88, s79
@@ -41588,7 +41091,7 @@ body_0:
     s_and_b32 s7, s90, s79
     s_and_b32 s7, s7, exec_lo
 .endif
-.L_39f84:
+.L_3a080:
     s_or_b32 exec_lo, exec_lo, s43
 .if RANK == 0
     s_and_saveexec_b32 s7, s6
@@ -41596,8 +41099,8 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s9, s7
 .endif
-    s_cbranch_execnz .L_4341c
-.L_39f90:
+    s_cbranch_execnz .L_43518
+.L_3a08c:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s7
 .endif
@@ -41610,7 +41113,7 @@ body_0:
     v_add3_u32 v6, 0x1004, v7, v6
     ds_store_b32 v8, v10
     ds_store_b32 v6, v12
-.L_39fc8:
+.L_3a0c4:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -41642,7 +41145,7 @@ body_0:
     v_add_f32_e32 v7, v7, v13
     v_add_f32_e32 v37, v7, v15
     v_maximum3_f32 v7, v8, v14, v18
-.L_3a08c:
+.L_3a188:
 .if RANK == 0
     v_mul_f32_e32 v11, v32, v26
     v_mul_f32_e32 v10, v31, v27
@@ -41684,7 +41187,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s9, s34
 .endif
-    s_cbranch_execz .L_3a1f4
+    s_cbranch_execz .L_3a2f0
     v_sub_f32_e32 v8, v7, v2
     v_not_b32_e32 v6, v6
 .if RANK == 0
@@ -41785,7 +41288,7 @@ body_0:
     global_store_b32 v12, v6, s[10:11] scale_offset
     global_store_b64 v12, v[8:9], s[58:59]
 .endif
-.L_3a1f4:
+.L_3a2f0:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -41802,7 +41305,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s7, s3
 .endif
-    s_cbranch_execz .L_3a2c0
+    s_cbranch_execz .L_3a3bc
 .if RANK == 0
     s_mov_b32 s7, exec_lo
     s_mov_b32 s6, exec_lo
@@ -41814,7 +41317,7 @@ body_0:
     v_mbcnt_lo_u32_b32 v6, s9, 0
 .endif
     v_cmpx_eq_u32_e32 0, v6
-    s_cbranch_execz .L_3a240
+    s_cbranch_execz .L_3a33c
 .if RANK == 0
     s_bcnt1_i32_b32 s7, s7
 .endif
@@ -41829,7 +41332,7 @@ body_0:
     v_mov_b32_e32 v7, s9
 .endif
     global_atomic_add_u32 v6, v7, s[84:85] offset:22096 scope:SCOPE_DEV
-.L_3a240:
+.L_3a33c:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s6
 .endif
@@ -41842,14 +41345,14 @@ body_0:
     global_load_b32 v7, v6, s[84:85] offset:22096 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x5f, v7
-    s_cbranch_vccnz .L_3a2b0
+    s_cbranch_vccnz .L_3a3ac
 .if RANK == 0
     s_mov_b64 s[6:7], 0
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b64 s[8:9], 0
 .endif
-.L_3a278:
+.L_3a374:
     s_sleep 1
     global_load_b32 v7, v6, s[84:85] offset:22096 scope:SCOPE_DEV
 .if RANK == 0
@@ -41870,11 +41373,11 @@ body_0:
     s_and_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
 .endif
-    s_cbranch_vccnz .L_3a278
-.L_3a2b0:
+    s_cbranch_vccnz .L_3a374
+.L_3a3ac:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3a2c0:
+.L_3a3bc:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -41959,7 +41462,7 @@ body_0:
     s_and_b32 s7, s7, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s7
 .endif
-    s_cbranch_vccnz .L_3b664
+    s_cbranch_vccnz .L_3b760
     s_ashr_i32 s41, s40, 31
 .if RANK == 0
     s_add_co_i32 s8, s38, -3
@@ -42054,12 +41557,12 @@ body_0:
     v_readfirstlane_b32 s8, v7
     s_and_saveexec_b32 s9, s3
 .endif
-    s_cbranch_execz .L_3a484
+    s_cbranch_execz .L_3a580
     v_mov_b64_e32 v[6:7], 0x8000000000000000
     v_mov_b32_e32 v8, 0
     ds_store_b64 v8, v[6:7] offset:2048
     ds_store_b64 v8, v[6:7] offset:2056
-.L_3a484:
+.L_3a580:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
 .endif
@@ -42090,7 +41593,7 @@ body_0:
     s_cmp_lg_u32 s59, 1
 .endif
     s_barrier_wait 1
-    s_cbranch_scc1 .L_3aae0
+    s_cbranch_scc1 .L_3abdc
 .if RANK == 0
     s_cmp_lt_f32 s41, 0x800000
     v_xor_b32_e32 v5, s87, v5
@@ -42349,8 +41852,8 @@ body_0:
     v_s_exp_f32 s7, s7
     s_mul_f32 s10, s7, s8
 .endif
-    s_branch .L_3aa04
-.L_3a7a8:
+    s_branch .L_3ab00
+.L_3a8a4:
     ds_load_b32 v15, v15 offset:16384
     s_wait_dscnt 0x0
     v_sub_f32_e32 v15, v15, v3
@@ -42398,7 +41901,7 @@ body_0:
 .endif
     v_sub_f32_e32 v15, v18, v15
     v_maximum_f32 v15, v15, 0
-.L_3a850:
+.L_3a94c:
 .if RANK == 0
     v_mul_lo_u32 v18, 0x9e3779b1, v13
     v_cmp_gt_f32_e64 s6, 0x800000, v14
@@ -42572,8 +42075,8 @@ body_0:
 .endif
     v_cndmask_b32_e32 v7, v7, v19, vcc_lo
     v_cndmask_b32_e32 v6, v6, v18, vcc_lo
-    s_cbranch_scc0 .L_3aae0
-.L_3aa04:
+    s_cbranch_scc0 .L_3abdc
+.L_3ab00:
 .if RANK == 0
     s_lshl_b32 s6, s8, 8
 .endif
@@ -42645,10 +42148,10 @@ body_0:
     s_cselect_b32 s7, 1, 0
     s_cmp_lg_u32 s7, 1
 .endif
-    s_cbranch_scc0 .L_3a7a8
+    s_cbranch_scc0 .L_3a8a4
     v_cndmask_b32_e32 v15, 0, v14, vcc_lo
-    s_branch .L_3a850
-.L_3aae0:
+    s_branch .L_3a94c
+.L_3abdc:
 .if RANK == 0
     s_mov_b32 s6, 0x76543210
 .endif
@@ -42700,7 +42203,7 @@ body_0:
     v_mov_b32_dpp v4, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_mov_b32_dpp v5, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
     v_cmpx_eq_u32_e32 0, v10
-    s_cbranch_execz .L_3accc
+    s_cbranch_execz .L_3adc8
     v_max_i64 v[8:9], v[6:7], v[8:9]
     v_mov_b64_e32 v[6:7], 0x8000000000000000
 .if RANK == 0
@@ -42709,7 +42212,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b32 s8, exec_lo
 .endif
-.L_3ac20:
+.L_3ad1c:
 .if RANK == 0
     s_ctz_i32_b32 s10, s7
     v_readlane_b32 s9, v9, s10
@@ -42726,7 +42229,7 @@ body_0:
     s_and_not1_b32 s8, s8, s9
     v_max_i64 v[6:7], v[6:7], s[10:11]
 .endif
-    s_cbranch_scc1 .L_3ac20
+    s_cbranch_scc1 .L_3ad1c
     v_mbcnt_lo_u32_b32 v8, exec_lo, 0
 .if RANK == 0
     s_mov_b32 s7, exec_lo
@@ -42757,7 +42260,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b32 s8, exec_lo
 .endif
-.L_3ac84:
+.L_3ad80:
 .if RANK == 0
     s_ctz_i32_b32 s10, s7
     v_readlane_b32 s9, v5, s10
@@ -42774,7 +42277,7 @@ body_0:
     s_and_not1_b32 s8, s8, s9
     v_max_i64 v[2:3], v[2:3], s[10:11]
 .endif
-    s_cbranch_scc1 .L_3ac84
+    s_cbranch_scc1 .L_3ad80
     v_mbcnt_lo_u32_b32 v4, exec_lo, 0
 .if RANK == 0
     s_mov_b32 s7, exec_lo
@@ -42791,7 +42294,7 @@ body_0:
 .endif
     v_mov_b32_e32 v4, 0
     ds_max_i64 v4, v[2:3] offset:2056
-.L_3accc:
+.L_3adc8:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s6
 .endif
@@ -42813,7 +42316,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s7, s8
 .endif
-    s_cbranch_execz .L_3af1c
+    s_cbranch_execz .L_3b018
     v_mov_b32_e32 v6, 0
     s_add_co_i32 s8, s42, s39
     ds_load_b32 v7, v6 offset:4096
@@ -42918,7 +42421,7 @@ body_0:
     s_clause 0x1
     global_store_b32 v6, v7, s[8:9]
     global_store_b128 v6, v[2:5], s[8:9] offset:8
-.L_3af1c:
+.L_3b018:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s6
 .endif
@@ -42935,7 +42438,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s7, s3
 .endif
-    s_cbranch_execz .L_3afe8
+    s_cbranch_execz .L_3b0e4
 .if RANK == 0
     s_mov_b32 s7, exec_lo
     s_mov_b32 s6, exec_lo
@@ -42947,7 +42450,7 @@ body_0:
     v_mbcnt_lo_u32_b32 v2, s9, 0
 .endif
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_3af68
+    s_cbranch_execz .L_3b064
 .if RANK == 0
     s_bcnt1_i32_b32 s7, s7
 .endif
@@ -42962,7 +42465,7 @@ body_0:
     v_mov_b32_e32 v3, s9
 .endif
     global_atomic_add_u32 v2, v3, s[84:85] offset:22100 scope:SCOPE_DEV
-.L_3af68:
+.L_3b064:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s6
 .endif
@@ -42975,14 +42478,14 @@ body_0:
     global_load_b32 v3, v2, s[84:85] offset:22100 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x5f, v3
-    s_cbranch_vccnz .L_3afd8
+    s_cbranch_vccnz .L_3b0d4
 .if RANK == 0
     s_mov_b64 s[6:7], 0
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_mov_b64 s[8:9], 0
 .endif
-.L_3afa0:
+.L_3b09c:
     s_sleep 1
     global_load_b32 v3, v2, s[84:85] offset:22100 scope:SCOPE_DEV
 .if RANK == 0
@@ -43003,11 +42506,11 @@ body_0:
     s_and_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
 .endif
-    s_cbranch_vccnz .L_3afa0
-.L_3afd8:
+    s_cbranch_vccnz .L_3b09c
+.L_3b0d4:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3afe8:
+.L_3b0e4:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s8
     v_add_nc_u32_e32 v2, s42, v22
@@ -43062,7 +42565,7 @@ body_0:
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_and_saveexec_b32 s7, s4
 .endif
-    s_cbranch_execz .L_3b208
+    s_cbranch_execz .L_3b304
     s_lshl_b64 s[8:9], s[36:37], 11
     v_mov_b32_e32 v3, s35
 .if RANK == 0
@@ -43114,7 +42617,7 @@ body_0:
     global_store_b128 v[26:27], v[22:25], off scope:SCOPE_SYS
     v_mov_b64_e32 v[30:31], s[8:9]
     global_store_b128 v[30:31], v[22:25], off scope:SCOPE_SYS
-.L_3b208:
+.L_3b304:
 .if RANK == 0
     s_or_b32 exec_lo, exec_lo, s6
     s_and_saveexec_b32 s4, s3
@@ -43123,7 +42626,7 @@ body_0:
     s_or_b32 exec_lo, exec_lo, s7
     s_and_saveexec_b32 s4, s5
 .endif
-    s_cbranch_execz .L_3b248
+    s_cbranch_execz .L_3b344
     v_mov_b32_e32 v3, 0
 .if RANK == 0
     ds_store_b32 v3, v2 offset:4096
@@ -43157,7 +42660,7 @@ body_0:
     ds_store_b32 v3, v9 offset:4184
     ds_store_b32 v3, v3 offset:4188
 .endif
-.L_3b248:
+.L_3b344:
     s_or_b32 exec_lo, exec_lo, s4
     v_cmp_gt_i32_e32 vcc_lo, 12, v20
 .if RANK == 0
@@ -43167,7 +42670,7 @@ body_0:
     s_and_b32 s4, vcc_lo, s6
 .endif
     s_and_saveexec_b32 s38, s4
-    s_cbranch_execz .L_3b43c
+    s_cbranch_execz .L_3b538
     v_lshlrev_b32_e32 v2, 2, v17
     v_cmp_gt_i32_e32 vcc_lo, 0, v20
     v_add_nc_u32_e32 v3, 4, v16
@@ -43189,26 +42692,26 @@ body_0:
     v_cmp_ne_u32_e32 vcc_lo, s35, v9
     s_or_b32 s4, vcc_lo, s4
     s_and_saveexec_b32 s36, s4
-    s_cbranch_execz .L_3b3f8
+    s_cbranch_execz .L_3b4f4
     v_mov_b32_e32 v3, 0x1800000
     s_mov_b64 s[6:7], 0
     s_mov_b64 s[8:9], 1
     s_mov_b32 s37, 0
     s_mov_b64 s[10:11], 0
-.L_3b2f0:
+.L_3b3ec:
     s_and_b64 s[4:5], s[8:9], 0xff
     s_sleep 0
     s_wait_kmcnt 0x0
     s_or_b64 s[42:43], s[4:5], s[10:11]
-    s_cbranch_scc0 .L_3b3a4
+    s_cbranch_scc0 .L_3b4a0
     s_cmp_lg_u64 s[4:5], 0
-    s_cbranch_scc0 .L_3b3b0
-.L_3b310:
+    s_cbranch_scc0 .L_3b4ac
+.L_3b40c:
     v_cmp_gt_i64_e64 s4, 0x3e9, s[8:9]
     s_mov_b32 s5, -1
     s_and_b32 vcc_lo, exec_lo, s4
-    s_cbranch_vccz .L_3b3c0
-.L_3b328:
+    s_cbranch_vccz .L_3b4bc
+.L_3b424:
     s_clause 0x1
     global_load_b64 v[6:7], v[4:5], off scope:SCOPE_SYS
     global_load_b64 v[8:9], v[4:5], off offset:8 scope:SCOPE_SYS
@@ -43231,18 +42734,18 @@ body_0:
     s_or_b32 s40, s40, s5
     s_or_b32 s39, s39, s4
     s_and_not1_b32 exec_lo, exec_lo, s37
-    s_cbranch_execnz .L_3b2f0
-    s_branch .L_3b3ec
-.L_3b3a4:
+    s_cbranch_execnz .L_3b3ec
+    s_branch .L_3b4e8
+.L_3b4a0:
     s_sendmsg_rtn_b64 s[10:11], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[4:5], 0
-    s_cbranch_scc1 .L_3b310
-.L_3b3b0:
+    s_cbranch_scc1 .L_3b40c
+.L_3b4ac:
     s_sendmsg_rtn_b64 s[4:5], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
     s_sub_nc_u64 s[6:7], s[4:5], s[10:11]
-    s_branch .L_3b310
-.L_3b3c0:
+    s_branch .L_3b40c
+.L_3b4bc:
 .if RANK == 0
     s_load_b64 s[4:5], s[44:45], 0x398 nv
 .endif
@@ -43261,16 +42764,16 @@ body_0:
     v_readfirstlane_b32 s4, v6
     s_cmp_eq_u32 s4, 0
     s_cselect_b32 s5, -1, 0
-    s_branch .L_3b328
-.L_3b3ec:
+    s_branch .L_3b424
+.L_3b4e8:
     s_or_b32 exec_lo, exec_lo, s37
     s_and_b32 s4, s40, s39
     s_and_b32 s5, s4, exec_lo
-.L_3b3f8:
+.L_3b4f4:
     s_or_b32 exec_lo, exec_lo, s36
     s_and_saveexec_b32 s4, s5
-    s_cbranch_execnz .L_43474
-.L_3b404:
+    s_cbranch_execnz .L_43570
+.L_3b500:
     s_or_b32 exec_lo, exec_lo, s4
     v_mul_lo_u32 v3, v16, 24
     v_lshlrev_b32_e32 v2, 3, v2
@@ -43278,13 +42781,13 @@ body_0:
     v_add3_u32 v2, 0x1004, v3, v2
     ds_store_b32 v4, v6
     ds_store_b32 v2, v8
-.L_3b43c:
+.L_3b538:
     s_or_b32 exec_lo, exec_lo, s38
     s_wait_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s4, s34
-    s_cbranch_execz .L_3b588
+    s_cbranch_execz .L_3b684
     v_mov_b32_e32 v2, 0x100c
     v_mov_b32_e32 v4, 0x1024
     v_mov_b32_e32 v6, 0x1004
@@ -43332,24 +42835,24 @@ body_0:
     v_add_f32_e32 v2, v3, v9
     v_not_b32_e32 v3, v4
     global_store_b64 v6, v[2:3], s[6:7] offset:8
-.L_3b588:
+.L_3b684:
     s_or_b32 exec_lo, exec_lo, s4
     s_wait_storecnt 0x0
     s_wait_storecnt_dscnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s6, s3
-    s_cbranch_execz .L_3b654
+    s_cbranch_execz .L_3b750
     s_mov_b32 s5, exec_lo
     s_mov_b32 s4, exec_lo
     v_mbcnt_lo_u32_b32 v2, s5, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_3b5d4
+    s_cbranch_execz .L_3b6d0
     s_bcnt1_i32_b32 s5, s5
     v_mov_b32_e32 v2, 0
     v_mov_b32_e32 v3, s5
     global_atomic_add_u32 v2, v3, s[84:85] offset:22104 scope:SCOPE_DEV
-.L_3b5d4:
+.L_3b6d0:
     s_or_b32 exec_lo, exec_lo, s4
     v_mov_b32_e32 v2, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -43357,9 +42860,9 @@ body_0:
     global_load_b32 v3, v2, s[84:85] offset:22104 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x5f, v3
-    s_cbranch_vccnz .L_3b644
+    s_cbranch_vccnz .L_3b740
     s_mov_b64 s[4:5], 0
-.L_3b60c:
+.L_3b708:
     s_sleep 1
     global_load_b32 v3, v2, s[84:85] offset:22104 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s7, 0x8f0d17f, s[4:5]
@@ -43368,16 +42871,16 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x60, v3
     s_and_b32 s7, s7, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s7
-    s_cbranch_vccnz .L_3b60c
-.L_3b644:
+    s_cbranch_vccnz .L_3b708
+.L_3b740:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3b654:
+.L_3b750:
     s_or_b32 exec_lo, exec_lo, s6
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_3b664:
+.L_3b760:
 .if RANK == 0
     s_cmp_eq_u32 s60, 0
 .endif
@@ -43387,18 +42890,18 @@ body_0:
     s_cselect_b32 s4, -1, 0
     s_and_b32 s2, s2, s4
     s_and_saveexec_b32 s7, s2
-    s_cbranch_execz .L_3c054
+    s_cbranch_execz .L_3c150
     s_and_saveexec_b32 s4, s3
-    s_cbranch_execz .L_3b6f4
+    s_cbranch_execz .L_3b7f0
     v_mov_b32_e32 v2, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v3, v2, s[84:85] offset:22108 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0, v3
-    s_cbranch_vccnz .L_3b6e4
+    s_cbranch_vccnz .L_3b7e0
     s_mov_b64 s[2:3], 0
-.L_3b6b0:
+.L_3b7ac:
     s_sleep 1
     global_load_b32 v3, v2, s[84:85] offset:22108 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s5, 0x8f0d17f, s[2:3]
@@ -43407,11 +42910,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 1, v3
     s_and_b32 s5, s5, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s5
-    s_cbranch_vccnz .L_3b6b0
-.L_3b6e4:
+    s_cbranch_vccnz .L_3b7ac
+.L_3b7e0:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3b6f4:
+.L_3b7f0:
     s_or_b32 exec_lo, exec_lo, s4
     v_mul_lo_u32 v2, v20, 6
     v_add_nc_u32_e32 v18, 0xe0, v28
@@ -43676,7 +43179,7 @@ body_0:
     v_lshl_add_u64 v[6:7], v[20:21], 3, s[20:21]
     s_wait_loadcnt 0x0
     v_cmpx_gt_i64_e32 v[4:5], v[20:21]
-    s_cbranch_execz .L_3be80
+    s_cbranch_execz .L_3bf7c
     global_load_b64 v[4:5], v3, s[20:21] offset:56
     global_load_b32 v2, v[6:7], off offset:128
     v_lshlrev_b64_e32 v[10:11], 2, v[20:21]
@@ -43684,13 +43187,13 @@ body_0:
     v_add_nc_u64_e32 v[4:5], v[4:5], v[10:11]
     s_wait_loadcnt 0x0
     global_store_b32 v[4:5], v2, off
-.L_3be80:
+.L_3bf7c:
     s_or_b32 exec_lo, exec_lo, s2
     global_load_b64 v[2:3], v3, s[20:21]
     s_wait_loadcnt 0x0
     v_cmp_gt_i64_e32 vcc_lo, v[2:3], v[20:21]
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_3c054
+    s_cbranch_execz .L_3c150
     v_mov_b32_e32 v9, 0
     s_clause 0x1
     global_load_b128 v[10:13], v9, s[20:21] offset:24
@@ -43713,58 +43216,58 @@ body_0:
     v_mad_u32 v13, v2, v8, v3
     v_mad_u32 v7, v9, v19, v7
     v_lshl_add_u64 v[2:3], v[12:13], 3, v[16:17]
-    s_cbranch_vccnz .L_3bf58
+    s_cbranch_vccnz .L_3c054
     global_load_b64 v[8:9], v[2:3], off
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[8:9], off
-.L_3bf58:
+.L_3c054:
     v_cmp_gt_i64_e32 vcc_lo, 2, v[4:5]
-    s_cbranch_vccnz .L_3bf7c
+    s_cbranch_vccnz .L_3c078
     global_load_b64 v[8:9], v[2:3], off offset:8
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[8:9], off offset:8
-.L_3bf7c:
+.L_3c078:
     v_cmp_gt_i64_e32 vcc_lo, 3, v[4:5]
-    s_cbranch_vccnz .L_3bfa0
+    s_cbranch_vccnz .L_3c09c
     global_load_b64 v[8:9], v[2:3], off offset:16
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[8:9], off offset:16
-.L_3bfa0:
+.L_3c09c:
     v_cmp_gt_i64_e32 vcc_lo, 4, v[4:5]
-    s_cbranch_vccnz .L_3bfc4
+    s_cbranch_vccnz .L_3c0c0
     global_load_b64 v[8:9], v[2:3], off offset:24
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[8:9], off offset:24
-.L_3bfc4:
+.L_3c0c0:
     v_cmp_gt_i64_e32 vcc_lo, 5, v[4:5]
-    s_cbranch_vccnz .L_3bfe8
+    s_cbranch_vccnz .L_3c0e4
     global_load_b64 v[8:9], v[2:3], off offset:32
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[8:9], off offset:32
-.L_3bfe8:
+.L_3c0e4:
     v_cmp_gt_i64_e32 vcc_lo, 6, v[4:5]
-    s_cbranch_vccnz .L_3c00c
+    s_cbranch_vccnz .L_3c108
     global_load_b64 v[8:9], v[2:3], off offset:40
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[8:9], off offset:40
-.L_3c00c:
+.L_3c108:
     v_cmp_gt_i64_e32 vcc_lo, 7, v[4:5]
-    s_cbranch_vccnz .L_3c030
+    s_cbranch_vccnz .L_3c12c
     global_load_b64 v[8:9], v[2:3], off offset:48
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[8:9], off offset:48
-.L_3c030:
+.L_3c12c:
     v_cmp_gt_i64_e32 vcc_lo, 8, v[4:5]
-    s_cbranch_vccnz .L_3c054
+    s_cbranch_vccnz .L_3c150
     global_load_b64 v[2:3], v[2:3], off offset:56
     s_wait_loadcnt 0x0
     global_store_b64 v[6:7], v[2:3], off offset:56
-.L_3c054:
+.L_3c150:
     s_or_b32 exec_lo, exec_lo, s7
     s_mov_b32 s2, 0
-.L_3c05c:
+.L_3c158:
     s_and_b32 vcc_lo, exec_lo, s2
-    s_cbranch_vccz .L_407e4
+    s_cbranch_vccz .L_408e0
     v_mov_b32_e32 v56, 0
     s_or_b32 s21, s33, 0x800003f0
     v_lshlrev_b32_e32 v215, 5, v1
@@ -43864,7 +43367,7 @@ body_0:
     v_readfirstlane_b32 s41, v49
     v_readfirstlane_b32 s42, v48
     v_cmp_gt_i32_e64 s2, 0, v1
-    s_cbranch_scc1 .L_3d49c
+    s_cbranch_scc1 .L_3d598
     v_bfe_i32 v2, v1, 0, 8
 .if RANK == 1 || RANK == 2 || RANK == 3
     s_lshl_b32 s3, s82, 4
@@ -44482,7 +43985,7 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s2, vcc_lo
-    s_cbranch_execz .L_3d3a8
+    s_cbranch_execz .L_3d4a4
     v_mul_lo_u32 v3, 0x1c00, v202
     v_lshlrev_b32_e32 v66, 4, v202
     v_lshlrev_b32_e32 v67, 1, v219
@@ -44507,7 +44010,7 @@ body_0:
     ds_load_b128 v[2:5], v2 offset:7184
     v_lshlrev_b32_e32 v66, 5, v68
     v_cmpx_gt_i32_e32 6, v68
-    s_cbranch_execz .L_3d0b0
+    s_cbranch_execz .L_3d1ac
     s_wait_dscnt 0xf
     v_add_f32_e32 v62, 0, v62
     s_wait_dscnt 0xd
@@ -44527,7 +44030,7 @@ body_0:
     v_add3_u32 v38, 0x2000, v67, v66
     v_cvt_pk_bf16_f32 v34, v34, s0
     ds_store_b16 v38, v34
-.L_3d0b0:
+.L_3d1ac:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_dscnt 0xf
     v_mov_b32_e32 v70, v63
@@ -44569,7 +44072,7 @@ body_0:
     v_mov_b32_e32 v45, v42
     v_pk_add_f32 v[34:35], v[44:45], v[34:35]
     v_cmpx_gt_i32_e32 6, v17
-    s_cbranch_execz .L_3d1c4
+    s_cbranch_execz .L_3d2c0
     s_wait_dscnt 0x1
     v_add_f32_e32 v21, v34, v39
     v_lshlrev_b32_e32 v17, 5, v17
@@ -44577,12 +44080,12 @@ body_0:
     v_add3_u32 v25, 0x2000, v67, v17
     v_mov_b16_e32 v17.l, v21.l
     ds_store_b16 v25, v17
-.L_3d1c4:
+.L_3d2c0:
     s_or_b32 exec_lo, exec_lo, s3
     v_or_b32_e32 v17, 2, v68
     s_mov_b32 s3, exec_lo
     v_cmpx_gt_i32_e32 6, v17
-    s_cbranch_execz .L_3d204
+    s_cbranch_execz .L_3d300
     s_wait_dscnt 0x1
     v_add_f32_e32 v21, v35, v40
     v_lshlrev_b32_e32 v17, 5, v17
@@ -44590,12 +44093,12 @@ body_0:
     v_add3_u32 v25, 0x2000, v67, v17
     v_mov_b16_e32 v17.l, v21.l
     ds_store_b16 v25, v17
-.L_3d204:
+.L_3d300:
     s_or_b32 exec_lo, exec_lo, s3
     v_or_b32_e32 v17, 3, v68
     s_mov_b32 s3, exec_lo
     v_cmpx_gt_i32_e32 6, v17
-    s_cbranch_execz .L_3d248
+    s_cbranch_execz .L_3d344
     v_add_f32_e32 v21, v43, v37
     v_lshlrev_b32_e32 v17, 5, v17
     s_wait_dscnt 0x1
@@ -44604,7 +44107,7 @@ body_0:
     v_cvt_pk_bf16_f32 v21, v21, s0
     v_mov_b16_e32 v17.l, v21.l
     ds_store_b16 v25, v17
-.L_3d248:
+.L_3d344:
     s_or_b32 exec_lo, exec_lo, s3
     v_mov_b64_e32 v[34:35], 0x8000000000000000
     v_mov_b32_e32 v27, v62
@@ -44633,23 +44136,23 @@ body_0:
     s_wait_dscnt 0x0
     v_pk_add_f32 v[2:3], v[10:11], v[2:3]
     v_cmpx_gt_i32_e32 6, v6
-    s_cbranch_execz .L_3d304
+    s_cbranch_execz .L_3d400
     v_lshlrev_b32_e32 v6, 5, v6
     v_cvt_pk_bf16_f32 v2, v2, s0
     v_add3_u32 v6, 0x2000, v67, v6
     ds_store_b16 v6, v2
-.L_3d304:
+.L_3d400:
     s_or_b32 exec_lo, exec_lo, s3
     v_or_b32_e32 v2, 5, v68
     s_mov_b32 s3, exec_lo
     v_cmpx_gt_i32_e32 6, v2
-    s_cbranch_execz .L_3d33c
+    s_cbranch_execz .L_3d438
     v_lshlrev_b32_e32 v2, 5, v2
     v_cvt_pk_bf16_f32 v3, v3, s0
     v_add3_u32 v6, 0x2000, v67, v2
     v_mov_b16_e32 v2.l, v3.l
     ds_store_b16 v6, v2
-.L_3d33c:
+.L_3d438:
     s_or_b32 exec_lo, exec_lo, s3
     v_mov_b32_e32 v2, v15
     v_mov_b32_e32 v3, v28
@@ -44658,18 +44161,18 @@ body_0:
     v_pk_add_f32 v[2:3], v[2:3], v[8:9]
     v_pk_add_f32 v[2:3], v[2:3], v[4:5]
     s_and_saveexec_b32 s3, vcc_lo
-    s_cbranch_execz .L_3d384
+    s_cbranch_execz .L_3d480
     v_cvt_pk_bf16_f32 v2, v2, s0
     v_add3_u32 v4, v67, v66, 0
     ds_store_b16 v4, v2 offset:8384
-.L_3d384:
+.L_3d480:
     s_or_b32 exec_lo, exec_lo, s3
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_3d3a8
+    s_cbranch_execz .L_3d4a4
     v_cvt_pk_bf16_f32 v2, v3, s0
     v_add3_u32 v3, v67, v66, 0
     ds_store_b16 v3, v2 offset:8416
-.L_3d3a8:
+.L_3d4a4:
     s_or_b32 exec_lo, exec_lo, s2
     s_wait_dscnt 0x0
     s_barrier_signal 2
@@ -44678,7 +44181,7 @@ body_0:
 
 // ==== draft context: projection, norm and KV rows (2/2) ====
     v_cmpx_gt_i32_e32 24, v220
-    s_cbranch_execz .L_3d498
+    s_cbranch_execz .L_3d594
     v_lshrrev_b32_e32 v2, 30, v221
 .if RANK == 0
     s_add_nc_u64 s[28:29], s[96:97], 0xa80000
@@ -44687,37 +44190,37 @@ body_0:
     s_add_nc_u64 s[14:15], s[100:101], 0xa80000
 .endif
 .if RANK == 1
-    v_readlane_b32 s12, v254, 19
-    v_readlane_b32 s13, v254, 20
+    v_readlane_b32 s12, v254, 17
+    v_readlane_b32 s13, v254, 18
     s_add_nc_u64 s[28:29], s[96:97], 0xa8a000
     s_add_nc_u64 s[14:15], s[100:101], 0xa8a000
 .endif
 .if RANK == 2
-    v_readlane_b32 s12, v254, 19
-    v_readlane_b32 s13, v254, 20
+    v_readlane_b32 s12, v254, 17
+    v_readlane_b32 s13, v254, 18
     s_add_nc_u64 s[28:29], s[96:97], 0xa94000
     s_add_nc_u64 s[14:15], s[100:101], 0xa94000
 .endif
 .if RANK == 3
-    v_readlane_b32 s12, v254, 19
-    v_readlane_b32 s13, v254, 20
+    v_readlane_b32 s12, v254, 17
+    v_readlane_b32 s13, v254, 18
     s_add_nc_u64 s[14:15], s[100:101], 0xa9e000
 .endif
     v_add_nc_u32_e32 v2, v220, v2
 .if RANK == 1
     s_add_nc_u64 s[18:19], s[12:13], 0xa8a000
-    v_readlane_b32 s12, v254, 2
-    v_readlane_b32 s13, v254, 3
+    v_readlane_b32 s12, v254, 4
+    v_readlane_b32 s13, v254, 5
 .endif
 .if RANK == 2
     s_add_nc_u64 s[18:19], s[12:13], 0xa94000
-    v_readlane_b32 s12, v254, 2
-    v_readlane_b32 s13, v254, 3
+    v_readlane_b32 s12, v254, 4
+    v_readlane_b32 s13, v254, 5
 .endif
 .if RANK == 3
     s_add_nc_u64 s[18:19], s[12:13], 0xa9e000
-    v_readlane_b32 s12, v254, 2
-    v_readlane_b32 s13, v254, 3
+    v_readlane_b32 s12, v254, 4
+    v_readlane_b32 s13, v254, 5
 .endif
     v_and_b32_e32 v3, -4, v2
     v_ashrrev_i32_e32 v2, 2, v2
@@ -44785,11 +44288,11 @@ body_0:
     v_add_nc_u64_e32 v[8:9], s[16:17], v[8:9]
 .endif
     global_store_b128 v[8:9], v[2:5], off scope:SCOPE_SYS
-.L_3d498:
+.L_3d594:
     s_or_b32 exec_lo, exec_lo, s2
-.L_3d49c:
+.L_3d598:
     s_cmp_gt_u32 s82, 0x65
-    s_cbranch_scc1 .L_3e504
+    s_cbranch_scc1 .L_3e600
     v_min_i32_e32 v2, 0x9f, v220
     s_add_nc_u64 s[2:3], s[96:97], 0xa80000
     v_lshlrev_b32_e32 v18, 5, v2
@@ -44891,26 +44394,26 @@ body_0:
     s_mov_b32 s1, 0
     s_or_b32 s2, s3, s2
     s_and_saveexec_b32 s18, s2
-    s_cbranch_execz .L_3d9d0
+    s_cbranch_execz .L_3dacc
     v_mov_b32_e32 v56, 0x1800000
     s_mov_b64 s[12:13], 0
     s_mov_b64 s[14:15], 1
     s_mov_b32 s19, 0
     s_mov_b64 s[16:17], 0
-.L_3d74c:
+.L_3d848:
     s_and_b64 s[2:3], s[14:15], 0xff
     s_sleep 0
     s_wait_kmcnt 0x0
     s_or_b64 s[28:29], s[2:3], s[16:17]
-    s_cbranch_scc0 .L_3d97c
+    s_cbranch_scc0 .L_3da78
     s_cmp_lg_u64 s[2:3], 0
-    s_cbranch_scc0 .L_3d988
-.L_3d76c:
+    s_cbranch_scc0 .L_3da84
+.L_3d868:
     v_cmp_gt_i64_e64 s1, 0x3e9, s[14:15]
     s_mov_b32 s28, -1
     s_and_b32 vcc_lo, exec_lo, s1
-    s_cbranch_vccz .L_3d998
-.L_3d784:
+    s_cbranch_vccz .L_3da94
+.L_3d880:
     s_clause 0x7
     global_load_b64 v[20:21], v[28:29], off scope:SCOPE_SYS
     global_load_b64 v[22:23], v[28:29], off offset:8 scope:SCOPE_SYS
@@ -44990,18 +44493,18 @@ body_0:
     s_or_b32 s27, s2, s3
     s_or_b32 s26, s26, s1
     s_and_not1_b32 exec_lo, exec_lo, s19
-    s_cbranch_execnz .L_3d74c
-    s_branch .L_3d9c4
-.L_3d97c:
+    s_cbranch_execnz .L_3d848
+    s_branch .L_3dac0
+.L_3da78:
     s_sendmsg_rtn_b64 s[16:17], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[2:3], 0
-    s_cbranch_scc1 .L_3d76c
-.L_3d988:
+    s_cbranch_scc1 .L_3d868
+.L_3da84:
     s_sendmsg_rtn_b64 s[2:3], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
     s_sub_nc_u64 s[12:13], s[2:3], s[16:17]
-    s_branch .L_3d76c
-.L_3d998:
+    s_branch .L_3d868
+.L_3da94:
 .if RANK == 0
     s_load_b64 s[2:3], s[44:45], 0x398 nv
 .endif
@@ -45020,16 +44523,16 @@ body_0:
     v_readfirstlane_b32 s1, v20
     s_cmp_eq_u32 s1, 0
     s_cselect_b32 s28, -1, 0
-    s_branch .L_3d784
-.L_3d9c4:
+    s_branch .L_3d880
+.L_3dac0:
     s_or_b32 exec_lo, exec_lo, s19
     s_and_b32 s1, s27, s26
     s_and_b32 s1, s1, exec_lo
-.L_3d9d0:
+.L_3dacc:
     s_or_b32 exec_lo, exec_lo, s18
     s_and_saveexec_b32 s2, s1
-    s_cbranch_execnz .L_41418
-.L_3d9dc:
+    s_cbranch_execnz .L_41514
+.L_3dad8:
     s_or_b32 exec_lo, exec_lo, s2
     v_fma_mix_f32_bf16 v21, v20, v20, neg(0) op_sel_hi:[1,1,0]
     v_fma_mix_f32_bf16 v23, v20, v20, neg(0) op_sel:[1,1,0] op_sel_hi:[1,1,0]
@@ -45140,7 +44643,7 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s1, vcc_lo
-    s_cbranch_execz .L_3e4f4
+    s_cbranch_execz .L_3e5f0
     v_mov_b32_e32 v21, 0
     v_lshlrev_b32_e32 v66, 16, v20
     v_and_b32_e32 v67, 0xffff0000, v20
@@ -45446,29 +44949,29 @@ body_0:
     global_store_b128 v[10:11], v[6:9], off
     global_store_b128 v[10:11], v[2:5], off offset:16
     global_store_b8 v12, v13, s[2:3]
-.L_3e4f4:
+.L_3e5f0:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_3e504:
+.L_3e600:
     s_wait_storecnt 0x0
     s_wait_loadcnt 0x0
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_3e5d0
+    s_cbranch_execz .L_3e6cc
     s_mov_b32 s3, exec_lo
     s_mov_b32 s2, exec_lo
     v_mbcnt_lo_u32_b32 v2, s3, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_3e550
+    s_cbranch_execz .L_3e64c
     s_bcnt1_i32_b32 s3, s3
     v_mov_b32_e32 v2, 0
     v_mov_b32_e32 v3, s3
     global_atomic_add_u32 v2, v3, s[84:85] offset:22488 scope:SCOPE_DEV
-.L_3e550:
+.L_3e64c:
     s_or_b32 exec_lo, exec_lo, s2
     v_mov_b32_e32 v2, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -45476,9 +44979,9 @@ body_0:
     global_load_b32 v3, v2, s[84:85] offset:22488 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x9f, v3
-    s_cbranch_vccnz .L_3e5c0
+    s_cbranch_vccnz .L_3e6bc
     s_mov_b64 s[2:3], 0
-.L_3e588:
+.L_3e684:
     s_sleep 1
     global_load_b32 v3, v2, s[84:85] offset:22488 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s12, 0x8f0d17f, s[2:3]
@@ -45487,17 +44990,17 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0xa0, v3
     s_and_b32 s12, s12, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s12
-    s_cbranch_vccnz .L_3e588
-.L_3e5c0:
+    s_cbranch_vccnz .L_3e684
+.L_3e6bc:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3e5d0:
+.L_3e6cc:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_cmp_gt_i32 s82, 0xbf
     s_barrier_wait 1
-    s_cbranch_scc1 .L_3ef38
+    s_cbranch_scc1 .L_3f034
     v_ashrrev_i32_e32 v2, 31, v1
     s_lshr_b32 s12, s20, 5
     v_cmp_gt_i32_e32 vcc_lo, 0, v1
@@ -45652,7 +45155,7 @@ body_0:
     s_barrier_signal 2
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 1, v202
-    s_cbranch_execz .L_3ef28
+    s_cbranch_execz .L_3f024
     v_mul_lo_u32 v3, 0x1c00, v202
     v_lshlrev_b32_e32 v66, 4, v202
     s_mul_i32 s2, s12, 6
@@ -45676,7 +45179,7 @@ body_0:
     ds_load_b128 v[38:41], v2 offset:7168
     ds_load_b128 v[2:5], v2 offset:7184
     v_cmpx_gt_i32_e32 6, v66
-    s_cbranch_execz .L_3ebc4
+    s_cbranch_execz .L_3ecc0
     s_wait_dscnt 0xf
     v_add_f32_e32 v62, 0, v62
     v_ashrrev_i32_e32 v67, 31, v66
@@ -45701,7 +45204,7 @@ body_0:
     v_add_f32_e32 v34, v34, v38
     v_cvt_pk_bf16_f32 v34, v34, s0
     global_store_b16 v[68:69], v34, off
-.L_3ebc4:
+.L_3ecc0:
     s_or_b32 exec_lo, exec_lo, s12
     s_wait_dscnt 0xf
     v_mov_b32_e32 v68, v63
@@ -45743,7 +45246,7 @@ body_0:
     v_mov_b32_e32 v47, v42
     v_pk_add_f32 v[34:35], v[46:47], v[34:35]
     v_cmpx_gt_i32_e32 6, v44
-    s_cbranch_execz .L_3ece4
+    s_cbranch_execz .L_3ede0
     v_ashrrev_i32_e32 v45, 31, v44
     s_mov_b32 s3, 0
     s_wait_dscnt 0x1
@@ -45754,13 +45257,13 @@ body_0:
     v_lshl_add_u64 v[38:39], v[162:163], 1, v[44:45]
     v_add_nc_u64_e32 v[38:39], s[10:11], v[38:39]
     global_store_b16 v[38:39], v17, off
-.L_3ece4:
+.L_3ede0:
     s_or_b32 exec_lo, exec_lo, s12
     s_wait_dscnt 0x1
     v_or_b32_e32 v38, 2, v66
     s_mov_b32 s12, exec_lo
     v_cmpx_gt_i32_e32 6, v38
-    s_cbranch_execz .L_3ed30
+    s_cbranch_execz .L_3ee2c
     v_ashrrev_i32_e32 v39, 31, v38
     s_mov_b32 s3, 0
     v_add_f32_e32 v17, v35, v40
@@ -45770,12 +45273,12 @@ body_0:
     v_lshl_add_u64 v[34:35], v[162:163], 1, v[38:39]
     v_add_nc_u64_e32 v[34:35], s[10:11], v[34:35]
     global_store_b16 v[34:35], v17, off
-.L_3ed30:
+.L_3ee2c:
     s_or_b32 exec_lo, exec_lo, s12
     v_or_b32_e32 v34, 3, v66
     s_mov_b32 s12, exec_lo
     v_cmpx_gt_i32_e32 6, v34
-    s_cbranch_execz .L_3ed7c
+    s_cbranch_execz .L_3ee78
     v_ashrrev_i32_e32 v35, 31, v34
     s_mov_b32 s3, 0
     v_add_f32_e32 v17, v43, v37
@@ -45786,7 +45289,7 @@ body_0:
     v_lshl_add_u64 v[34:35], v[162:163], 1, v[34:35]
     v_add_nc_u64_e32 v[34:35], s[10:11], v[34:35]
     global_store_b16 v[34:35], v17, off
-.L_3ed7c:
+.L_3ee78:
     s_or_b32 exec_lo, exec_lo, s12
     v_mov_b64_e32 v[34:35], 0x8000000000000000
     v_mov_b32_e32 v27, v62
@@ -45814,7 +45317,7 @@ body_0:
     s_wait_dscnt 0x0
     v_pk_add_f32 v[2:3], v[10:11], v[2:3]
     v_cmpx_gt_i32_e32 6, v6
-    s_cbranch_execz .L_3ee44
+    s_cbranch_execz .L_3ef40
     v_ashrrev_i32_e32 v7, 31, v6
     s_mov_b32 s3, 0
     v_cvt_pk_bf16_f32 v2, v2, s0
@@ -45823,12 +45326,12 @@ body_0:
     v_lshl_add_u64 v[6:7], v[162:163], 1, v[6:7]
     v_add_nc_u64_e32 v[6:7], s[10:11], v[6:7]
     global_store_b16 v[6:7], v2, off
-.L_3ee44:
+.L_3ef40:
     s_or_b32 exec_lo, exec_lo, s12
     v_or_b32_e32 v6, 5, v66
     s_mov_b32 s12, exec_lo
     v_cmpx_gt_i32_e32 6, v6
-    s_cbranch_execz .L_3ee88
+    s_cbranch_execz .L_3ef84
     v_ashrrev_i32_e32 v7, 31, v6
     s_mov_b32 s3, 0
     v_cvt_pk_bf16_f32 v2, v3, s0
@@ -45837,7 +45340,7 @@ body_0:
     v_lshl_add_u64 v[6:7], v[162:163], 1, v[6:7]
     v_add_nc_u64_e32 v[6:7], s[10:11], v[6:7]
     global_store_b16 v[6:7], v2, off
-.L_3ee88:
+.L_3ef84:
     s_or_b32 exec_lo, exec_lo, s12
     v_mov_b32_e32 v2, v15
     v_mov_b32_e32 v3, v28
@@ -45847,7 +45350,7 @@ body_0:
     v_pk_add_f32 v[2:3], v[2:3], v[8:9]
     v_pk_add_f32 v[2:3], v[2:3], v[4:5]
     s_and_saveexec_b32 s12, vcc_lo
-    s_cbranch_execz .L_3eeec
+    s_cbranch_execz .L_3efe8
     v_or_b32_e32 v4, 6, v66
     v_cvt_pk_bf16_f32 v2, v2, s0
     v_ashrrev_i32_e32 v5, 31, v4
@@ -45856,10 +45359,10 @@ body_0:
     v_lshl_add_u64 v[4:5], v[162:163], 1, v[4:5]
     v_add_nc_u64_e32 v[4:5], s[10:11], v[4:5]
     global_store_b16 v[4:5], v2, off
-.L_3eeec:
+.L_3efe8:
     s_or_b32 exec_lo, exec_lo, s12
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_3ef28
+    s_cbranch_execz .L_3f024
     v_or_b32_e32 v4, 7, v66
     v_cvt_pk_bf16_f32 v2, v3, s0
     v_ashrrev_i32_e32 v5, 31, v4
@@ -45868,27 +45371,27 @@ body_0:
     v_lshl_add_u64 v[4:5], v[162:163], 1, v[4:5]
     v_add_nc_u64_e32 v[4:5], s[10:11], v[4:5]
     global_store_b16 v[4:5], v2, off
-.L_3ef28:
+.L_3f024:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
-.L_3ef38:
+.L_3f034:
     s_wait_storecnt 0x0
     s_barrier_signal 2
     s_barrier_wait 1
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_3effc
+    s_cbranch_execz .L_3f0f8
     s_mov_b32 s3, exec_lo
     s_mov_b32 s2, exec_lo
     v_mbcnt_lo_u32_b32 v2, s3, 0
     v_cmpx_eq_u32_e32 0, v2
-    s_cbranch_execz .L_3ef7c
+    s_cbranch_execz .L_3f078
     s_bcnt1_i32_b32 s3, s3
     v_mov_b32_e32 v2, 0
     v_mov_b32_e32 v3, s3
     global_atomic_add_u32 v2, v3, s[84:85] offset:22492 scope:SCOPE_DEV
-.L_3ef7c:
+.L_3f078:
     s_or_b32 exec_lo, exec_lo, s2
     v_mov_b32_e32 v2, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
@@ -45896,9 +45399,9 @@ body_0:
     global_load_b32 v3, v2, s[84:85] offset:22492 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x9f, v3
-    s_cbranch_vccnz .L_3efec
+    s_cbranch_vccnz .L_3f0e8
     s_mov_b64 s[2:3], 0
-.L_3efb4:
+.L_3f0b0:
     s_sleep 1
     global_load_b32 v3, v2, s[84:85] offset:22492 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s12, 0x8f0d17f, s[2:3]
@@ -45907,11 +45410,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0xa0, v3
     s_and_b32 s12, s12, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s12
-    s_cbranch_vccnz .L_3efb4
-.L_3efec:
+    s_cbranch_vccnz .L_3f0b0
+.L_3f0e8:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3effc:
+.L_3f0f8:
     s_or_b32 exec_lo, exec_lo, s1
     s_wait_storecnt 0x0
     s_barrier_signal 2
@@ -45919,7 +45422,7 @@ body_0:
     s_mov_b32 s12, exec_lo
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 18, v2
-    s_cbranch_execz .L_3fa34
+    s_cbranch_execz .L_3fb30
     v_mul_hi_i32 v3, 0x2aaaaaab, v2
     v_cmp_gt_i32_e32 vcc_lo, 0, v2
     v_lshlrev_b32_e32 v18, 4, v1
@@ -46233,7 +45736,7 @@ body_0:
     v_cmp_lt_i32_e32 vcc_lo, -1, v43
     v_med3_u32 v22, v22, 1, 0xfe
     s_and_saveexec_b32 s3, vcc_lo
-    s_cbranch_execz .L_3f9d0
+    s_cbranch_execz .L_3facc
     v_lshlrev_b32_e32 v23, 23, v22
     v_mov_b16_e32 v24.h, 0
     s_mov_b32 s4, 0xc3e00000
@@ -46287,13 +45790,13 @@ body_0:
     v_cvt_pk_fp8_f32 v25.h, v12, v14 op_sel:[0,0,1]
     v_cvt_pk_fp8_f32 v24.h, v16, v4 op_sel:[0,0,1]
     global_store_b128 v[2:3], v[24:27], off
-.L_3f9d0:
+.L_3facc:
     s_or_b32 exec_lo, exec_lo, s3
     v_and_b32_e32 v2, 1, v1
     v_cmp_eq_u32_e64 s3, 0, v2
     s_and_b32 s3, s3, vcc_lo
     s_and_b32 exec_lo, exec_lo, s3
-    s_cbranch_execz .L_3fa34
+    s_cbranch_execz .L_3fb30
     v_mov_b32_e32 v2, s39
     v_mov_b32_e32 v3, s40
     v_cndmask_b32_e64 v4, s41, v2, s2
@@ -46305,10 +45808,10 @@ body_0:
     v_add_nc_u64_e32 v[2:3], v[4:5], v[2:3]
     v_lshl_add_u64 v[2:3], v[6:7], 4, v[2:3]
     global_store_b8 v[2:3], v22, off
-.L_3fa34:
+.L_3fb30:
     s_or_b32 exec_lo, exec_lo, s12
     s_cmp_lg_u32 s82, 0x60
-    s_cbranch_scc1 .L_407e4
+    s_cbranch_scc1 .L_408e0
     v_mov_b32_e32 v1, 0
     s_clause 0x1
     global_load_b64 v[6:7], v1, s[46:47] offset:152
@@ -46322,16 +45825,16 @@ body_0:
     v_readfirstlane_b32 s5, v3
     v_readfirstlane_b32 s4, v2
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_3fb08
+    s_cbranch_execz .L_3fc04
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v1, v1, s[84:85] offset:22096 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 0x5f, v1
-    s_cbranch_vccnz .L_3faf8
+    s_cbranch_vccnz .L_3fbf4
     v_mov_b32_e32 v1, 0
     s_mov_b64 s[8:9], 0
-.L_3fac0:
+.L_3fbbc:
     s_sleep 1
     global_load_b32 v2, v1, s[84:85] offset:22096 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s10, 0x8f0d17f, s[8:9]
@@ -46340,15 +45843,15 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x60, v2
     s_and_b32 s10, s10, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s10
-    s_cbranch_vccnz .L_3fac0
-.L_3faf8:
+    s_cbranch_vccnz .L_3fbbc
+.L_3fbf4:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_3fb08:
+.L_3fc04:
     s_or_b32 exec_lo, exec_lo, s1
     s_mov_b32 s8, exec_lo
     v_cmpx_gt_i32_e32 8, v220
-    s_cbranch_execz .L_4079c
+    s_cbranch_execz .L_40898
     v_mul_lo_u32 v14, v220, 6
     v_lshl_add_u32 v5, v220, 2, v220
     v_lshlrev_b32_e32 v1, 2, v220
@@ -46808,26 +46311,26 @@ body_0:
     v_nop
     v_ldexp_f32 v2, v2, v3
     global_store_b32 v1, v2, s[50:51]
-.L_4079c:
+.L_40898:
     s_or_b32 exec_lo, exec_lo, s8
     s_wait_storecnt 0x0
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_407e0
+    s_cbranch_execz .L_408dc
     s_mov_b32 s2, exec_lo
     v_mbcnt_lo_u32_b32 v1, s2, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v1
     s_and_b32 s3, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s3
-    s_cbranch_execz .L_407e0
+    s_cbranch_execz .L_408dc
     s_bcnt1_i32_b32 s2, s2
     v_mov_b32_e32 v1, 0
     v_mov_b32_e32 v2, s2
     global_atomic_add_u32 v1, v2, s[84:85] offset:22108 scope:SCOPE_DEV
-.L_407e0:
+.L_408dc:
     s_or_b32 exec_lo, exec_lo, s1
-.L_407e4:
+.L_408e0:
     s_and_saveexec_b32 s1, s0
-    s_cbranch_execz .L_4083c
+    s_cbranch_execz .L_40938
     v_mov_b32_e32 v1, 0
     s_mov_b32 s2, 0
     s_lshl3_add_u32 s6, s82, 0x100
@@ -46843,50 +46346,39 @@ body_0:
     s_add_nc_u64 s[4:5], s[4:5], s[6:7]
     s_add_nc_u64 s[2:3], s[4:5], s[2:3]
     global_store_b64 v1, v[2:3], s[2:3]
-.L_4083c:
+.L_40938:
     s_or_b32 exec_lo, exec_lo, s1
-.L_40840:
+.L_4093c:
     v_mov_b32_e32 v1, v0
     s_mov_b32 s0, s99
     v_or_b32_e32 v1, s0, v1
     s_mov_b32 s0, exec_lo
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_40884
-.if RANK == 0
-    v_readlane_b32 s1, v254, 15
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s1, v254, 16
-.endif
+    s_cbranch_execz .L_40980
+    v_readlane_b32 s1, v254, 14
     v_readlane_b32 s2, v254, 0
     v_mov_b32_e32 v1, 0
     v_readlane_b32 s3, v254, 1
     v_mov_b32_e32 v2, s1
     global_store_b32 v1, v2, s[2:3]
-.L_40884:
+.L_40980:
     s_or_b32 exec_lo, exec_lo, s0
     v_or_b32_e32 v0, s99, v0
     s_mov_b32 s0, exec_lo
     v_cmpx_eq_u32_e32 0, v0
-    s_cbranch_execz .L_408cc
-.if RANK == 0
-    v_readlane_b32 s0, v254, 3
-    v_readlane_b32 s1, v254, 4
-.endif
-.if RANK == 1 || RANK == 2 || RANK == 3
-    v_readlane_b32 s0, v254, 4
-    v_readlane_b32 s1, v254, 5
-.endif
+    s_cbranch_execz .L_409c8
+    v_readlane_b32 s0, v254, 2
+    v_readlane_b32 s1, v254, 3
     v_mov_b32_e32 v2, 0
     s_load_b64 s[0:1], s[0:1], 0x0 nv
     s_get_pc_i64 s[2:3]
     v_mov_b64_e32 v[0:1], s[2:3]
     s_wait_kmcnt 0x0
     global_store_b64 v2, v[0:1], s[0:1] offset:131024
-.L_408cc:
+.L_409c8:
     s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
     s_endpgm
-.L_408d4:
+.L_409d0:
     v_mov_b32_e32 v1, v0
     v_ashrrev_i32_e32 v2, 31, v1
     v_cmp_gt_i32_e64 s3, 0, v1
@@ -46908,7 +46400,7 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 0x48, v2
     s_and_b32 s4, s4, vcc_lo
     s_and_saveexec_b32 s23, s4
-    s_cbranch_execz .L_40f58
+    s_cbranch_execz .L_41054
     v_mul_hi_i32 v3, 0x38e38e39, v2
 .if RANK == 1 || RANK == 2
     v_cmp_gt_i32_e32 vcc_lo, 0, v2
@@ -47655,44 +47147,44 @@ body_0:
     v_cmp_eq_u32_e32 vcc_lo, 0, v32
     global_store_b128 v[14:15], v[6:9], off scope:SCOPE_SYS
     s_and_saveexec_b32 s8, vcc_lo
-    s_cbranch_execz .L_40eb0
+    s_cbranch_execz .L_40fac
     v_ashrrev_i32_e32 v13, 31, v12
     v_lshl_add_u64 v[14:15], v[12:13], 4, s[6:7]
     global_store_b128 v[14:15], v[2:5], off scope:SCOPE_SYS
-.L_40eb0:
+.L_40fac:
     s_or_b32 exec_lo, exec_lo, s8
     s_add_nc_u64 s[6:7], s[4:5], s[10:11]
     v_add_nc_u64_e32 v[14:15], s[6:7], v[10:11]
     global_store_b128 v[14:15], v[6:9], off scope:SCOPE_SYS
     s_and_saveexec_b32 s8, vcc_lo
-    s_cbranch_execz .L_40ee8
+    s_cbranch_execz .L_40fe4
     v_ashrrev_i32_e32 v13, 31, v12
     v_lshl_add_u64 v[14:15], v[12:13], 4, s[6:7]
     global_store_b128 v[14:15], v[2:5], off scope:SCOPE_SYS
-.L_40ee8:
+.L_40fe4:
     s_or_b32 exec_lo, exec_lo, s8
     s_add_nc_u64 s[6:7], s[4:5], s[12:13]
     v_add_nc_u64_e32 v[14:15], s[6:7], v[10:11]
     global_store_b128 v[14:15], v[6:9], off scope:SCOPE_SYS
     s_and_saveexec_b32 s8, vcc_lo
-    s_cbranch_execz .L_40f20
+    s_cbranch_execz .L_4101c
     v_ashrrev_i32_e32 v13, 31, v12
     v_lshl_add_u64 v[14:15], v[12:13], 4, s[6:7]
     global_store_b128 v[14:15], v[2:5], off scope:SCOPE_SYS
-.L_40f20:
+.L_4101c:
     s_or_b32 exec_lo, exec_lo, s8
     s_add_nc_u64 s[4:5], s[4:5], s[14:15]
     v_add_nc_u64_e32 v[10:11], s[4:5], v[10:11]
     global_store_b128 v[10:11], v[6:9], off scope:SCOPE_SYS
     s_and_b32 exec_lo, exec_lo, vcc_lo
-    s_cbranch_execz .L_40f58
+    s_cbranch_execz .L_41054
     v_ashrrev_i32_e32 v13, 31, v12
     v_lshl_add_u64 v[6:7], v[12:13], 4, s[4:5]
     global_store_b128 v[6:7], v[2:5], off scope:SCOPE_SYS
-.L_40f58:
+.L_41054:
     s_or_b32 exec_lo, exec_lo, s23
     s_cmp_gt_u32 s22, 23
-    s_cbranch_scc1 .L_41c2c
+    s_cbranch_scc1 .L_41d28
     v_lshl_add_u32 v4, s22, 8, v1
 .if RANK == 0
     s_load_b64 s[14:15], s[44:45], 0x398 nv
@@ -47808,27 +47300,27 @@ body_0:
     s_or_b32 s5, s5, s6
     s_and_b32 s5, s4, s5
     s_and_saveexec_b32 s25, s5
-    s_cbranch_execz .L_41480
+    s_cbranch_execz .L_4157c
     v_mov_b32_e32 v39, 0
     s_add_nc_u64 s[8:9], s[14:15], 0x1800000
     s_mov_b64 s[10:11], 0
     s_mov_b64 s[12:13], 1
     s_mov_b32 s26, 0
     s_mov_b64 s[22:23], 0
-.L_4123c:
+.L_41338:
     s_and_b64 s[6:7], s[12:13], 0xff
     s_sleep 0
     s_wait_kmcnt 0x0
     s_or_b64 s[30:31], s[6:7], s[22:23]
-    s_cbranch_scc0 .L_41364
+    s_cbranch_scc0 .L_41460
     s_cmp_lg_u64 s[6:7], 0
-    s_cbranch_scc0 .L_41370
-.L_4125c:
+    s_cbranch_scc0 .L_4146c
+.L_41358:
     v_cmp_gt_i64_e64 s5, 0x3e9, s[12:13]
     s_mov_b32 s29, -1
     s_and_b32 vcc_lo, exec_lo, s5
-    s_cbranch_vccz .L_41380
-.L_41274:
+    s_cbranch_vccz .L_4147c
+.L_41370:
     global_load_b128 v[2:5], v[22:23], off scope:SCOPE_SYS
     global_load_b128 v[6:9], v[24:25], off scope:SCOPE_SYS
     global_load_b128 v[10:13], v[26:27], off scope:SCOPE_SYS
@@ -47868,25 +47360,25 @@ body_0:
     s_or_b32 s28, s6, s7
     s_or_b32 s27, s27, s5
     s_and_not1_b32 exec_lo, exec_lo, s26
-    s_cbranch_execnz .L_4123c
-    s_branch .L_41474
-.L_41364:
+    s_cbranch_execnz .L_41338
+    s_branch .L_41570
+.L_41460:
     s_sendmsg_rtn_b64 s[22:23], sendmsg(MSG_RTN_GET_REALTIME)
     s_cmp_lg_u64 s[6:7], 0
-    s_cbranch_scc1 .L_4125c
-.L_41370:
+    s_cbranch_scc1 .L_41358
+.L_4146c:
     s_sendmsg_rtn_b64 s[6:7], sendmsg(MSG_RTN_GET_REALTIME)
     s_wait_kmcnt 0x0
     s_sub_nc_u64 s[10:11], s[6:7], s[22:23]
-    s_branch .L_4125c
-.L_41380:
+    s_branch .L_41358
+.L_4147c:
     global_load_b32 v2, v39, s[8:9] scope:SCOPE_SYS
     s_wait_loadcnt 0x0
     v_readfirstlane_b32 s5, v2
     s_cmp_eq_u32 s5, 0
     s_cselect_b32 s29, -1, 0
-    s_branch .L_41274
-.L_413a0:
+    s_branch .L_41370
+.L_4149c:
     v_mov_b32_e32 v3, s104
 .if RANK == 0
     s_load_b256 s[8:15], s[44:45], 0x398 nv
@@ -47922,8 +47414,8 @@ body_0:
     s_wait_kmcnt 0x0
     global_store_b32 v6, v3, s[18:19] scope:SCOPE_SYS
 .endif
-    s_branch .L_381d8
-.L_41418:
+    s_branch .L_382d4
+.L_41514:
     v_mov_b32_e32 v21, s104
     s_wait_kmcnt 0x0
     s_load_b256 s[12:19], s[44:45], 0x398 nv
@@ -47935,16 +47427,16 @@ body_0:
     global_store_b32 v23, v21, s[14:15] scope:SCOPE_SYS
     global_store_b32 v23, v21, s[16:17] scope:SCOPE_SYS
     global_store_b32 v23, v21, s[18:19] scope:SCOPE_SYS
-    s_branch .L_3d9dc
-.L_41474:
+    s_branch .L_3dad8
+.L_41570:
     s_or_b32 exec_lo, exec_lo, s26
     s_and_b32 s5, s28, s27
     s_and_b32 s13, s5, exec_lo
-.L_41480:
+.L_4157c:
     s_or_b32 exec_lo, exec_lo, s25
     s_and_saveexec_b32 s5, s13
-    s_cbranch_execnz .L_434cc
-.L_4148c:
+    s_cbranch_execnz .L_435c8
+.L_41588:
     s_or_b32 exec_lo, exec_lo, s5
     v_lshrrev_b32_e32 v3, 30, v37
     v_cmp_gt_i16_e32 vcc_lo, 4, v37.l
@@ -48214,22 +47706,22 @@ body_0:
     s_mov_b32 s4, exec_lo
     s_barrier_wait 1
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_41c28
+    s_cbranch_execz .L_41d24
     s_mov_b32 s5, exec_lo
     v_mbcnt_lo_u32_b32 v2, s5, 0
     v_cmp_eq_u32_e32 vcc_lo, 0, v2
     s_and_b32 s6, exec_lo, vcc_lo
     s_mov_b32 exec_lo, s6
-    s_cbranch_execz .L_41c28
+    s_cbranch_execz .L_41d24
     s_bcnt1_i32_b32 s5, s5
     v_mov_b32_e32 v2, 0
     v_mov_b32_e32 v3, s5
     global_atomic_add_u32 v2, v3, s[84:85] offset:22480 scope:SCOPE_DEV
-.L_41c28:
+.L_41d24:
     s_or_b32 exec_lo, exec_lo, s4
-.L_41c2c:
+.L_41d28:
     s_cmp_gt_i32 s24, 0xc3
-    s_cbranch_scc1 .L_43300
+    s_cbranch_scc1 .L_433fc
     v_ashrrev_i32_e32 v2, 31, v32
     v_cmp_gt_i32_e64 s4, 0, v32
     s_add_co_i32 s5, s24, 0xffffffa0
@@ -48593,199 +48085,199 @@ body_0:
     v_add_nc_u64_e32 v[56:57], 0xc000, v[50:51]
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v1
-    s_cbranch_execz .L_42188
+    s_cbranch_execz .L_42284
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v3, v1, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v3, v[6:9] offset:36960
-.L_42188:
+.L_42284:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v13, 0x100, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v13
-    s_cbranch_execz .L_421c4
+    s_cbranch_execz .L_422c0
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v3, v13, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v3, v[6:9] offset:36960
-.L_421c4:
+.L_422c0:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v12, 0x200, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v12
-    s_cbranch_execz .L_42200
+    s_cbranch_execz .L_422fc
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v3, v12, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v3, v[6:9] offset:36960
-.L_42200:
+.L_422fc:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v11, 0x300, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v11
-    s_cbranch_execz .L_4223c
+    s_cbranch_execz .L_42338
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v3, v11, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v3, v[6:9] offset:36960
-.L_4223c:
+.L_42338:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v10, 0x400, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v10
-    s_cbranch_execz .L_42278
+    s_cbranch_execz .L_42374
     v_mov_b32_e32 v6, 0
     v_lshl_add_u32 v3, v10, 4, 0
     v_mov_b32_e32 v7, v6
     v_mov_b32_e32 v8, v6
     v_mov_b32_e32 v9, v6
     ds_store_b128 v3, v[6:9] offset:36960
-.L_42278:
+.L_42374:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v9, 0x500, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v9
-    s_cbranch_execz .L_422b4
+    s_cbranch_execz .L_423b0
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v9, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_422b4:
+.L_423b0:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v8, 0x600, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v8
-    s_cbranch_execz .L_422f0
+    s_cbranch_execz .L_423ec
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v8, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_422f0:
+.L_423ec:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v7, 0x700, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v7
-    s_cbranch_execz .L_4232c
+    s_cbranch_execz .L_42428
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v7, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_4232c:
+.L_42428:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v6, 0x800, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v6
-    s_cbranch_execz .L_42368
+    s_cbranch_execz .L_42464
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v6, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_42368:
+.L_42464:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v3, 0x900, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v3
-    s_cbranch_execz .L_423a4
+    s_cbranch_execz .L_424a0
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v3, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_423a4:
+.L_424a0:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v3, 0xa00, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v3
-    s_cbranch_execz .L_423e0
+    s_cbranch_execz .L_424dc
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v3, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_423e0:
+.L_424dc:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v3, 0xb00, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v3
-    s_cbranch_execz .L_4241c
+    s_cbranch_execz .L_42518
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v3, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_4241c:
+.L_42518:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v3, 0xc00, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v3
-    s_cbranch_execz .L_42458
+    s_cbranch_execz .L_42554
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v3, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_42458:
+.L_42554:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v3, 0xd00, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v3
-    s_cbranch_execz .L_42494
+    s_cbranch_execz .L_42590
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v3, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_42494:
+.L_42590:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v3, 0xe00, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v3
-    s_cbranch_execz .L_424d0
+    s_cbranch_execz .L_425cc
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v3, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_424d0:
+.L_425cc:
     s_or_b32 exec_lo, exec_lo, s5
     v_add_nc_u32_e32 v3, 0xf00, v1
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0xf0a, v3
-    s_cbranch_execz .L_4250c
+    s_cbranch_execz .L_42608
     v_mov_b32_e32 v14, 0
     v_lshl_add_u32 v3, v3, 4, 0
     v_mov_b32_e32 v15, v14
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v3, v[14:17] offset:36960
-.L_4250c:
+.L_42608:
     s_or_b32 exec_lo, exec_lo, s5
     v_ashrrev_i32_e32 v3, 31, v2
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x78, v1
-    s_cbranch_execz .L_4254c
+    s_cbranch_execz .L_42648
     v_lshlrev_b32_e32 v15, 4, v1
     v_mov_b32_e32 v14, 0
     v_add3_u32 v18, 0, v15, 0x18580
@@ -48793,20 +48285,20 @@ body_0:
     v_mov_b32_e32 v16, v14
     v_mov_b32_e32 v17, v14
     ds_store_b128 v18, v[14:17]
-.L_4254c:
+.L_42648:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_eq_u32_e32 0, v1
-    s_cbranch_execz .L_425d0
+    s_cbranch_execz .L_426cc
     v_mov_b32_e32 v14, 0
     s_prefetch_inst_pc_rel 0x0, null, 31
     s_prefetch_inst_pc_rel 0x1000, null, 31
     global_load_b32 v15, v14, s[84:85] offset:22480 scope:SCOPE_DEV
     s_wait_loadcnt 0x0
     v_cmp_lt_i32_e32 vcc_lo, 23, v15
-    s_cbranch_vccnz .L_425c0
+    s_cbranch_vccnz .L_426bc
     s_mov_b64 s[22:23], 0
-.L_4258c:
+.L_42688:
     s_sleep 1
     global_load_b32 v15, v14, s[84:85] offset:22480 scope:SCOPE_DEV
     v_cmp_gt_u64_e64 s7, 0x8f0d17f, s[22:23]
@@ -48815,11 +48307,11 @@ body_0:
     v_cmp_gt_i32_e32 vcc_lo, 24, v15
     s_and_b32 s7, s7, vcc_lo
     s_and_b32 vcc_lo, exec_lo, s7
-    s_cbranch_vccnz .L_4258c
-.L_425c0:
+    s_cbranch_vccnz .L_42688
+.L_426bc:
     global_inv scope:SCOPE_SE
     s_wait_loadcnt 0x0
-.L_425d0:
+.L_426cc:
     s_or_b32 exec_lo, exec_lo, s5
     s_wait_storecnt 0x0
     s_wait_loadcnt_dscnt 0x0
@@ -48832,7 +48324,7 @@ body_0:
     s_add_nc_u64 s[14:15], s[16:17], s[14:15]
     s_barrier_wait 1
     v_cmpx_gt_i32_e32 0x900, v1
-    s_cbranch_execz .L_42664
+    s_cbranch_execz .L_42760
     v_mul_hi_i32 v3, 0x2aaaaaab, v1
     v_lshrrev_b32_e32 v5, 31, v3
     v_ashrrev_i32_e32 v3, 6, v3
@@ -48848,11 +48340,11 @@ body_0:
 
 // ==== Engram: received rows to MXFP8 ====
     global_load_async_to_lds_b128 v3, v1, s[14:15] scale_offset
-.L_42664:
+.L_42760:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v13
-    s_cbranch_execz .L_426d4
+    s_cbranch_execz .L_427d0
     v_mul_hi_i32 v3, 0x2aaaaaab, v13
     v_cmp_gt_i32_e32 vcc_lo, 0, v13
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48866,11 +48358,11 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v13, s[14:15] scale_offset
-.L_426d4:
+.L_427d0:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v12
-    s_cbranch_execz .L_42744
+    s_cbranch_execz .L_42840
     v_mul_hi_i32 v3, 0x2aaaaaab, v12
     v_cmp_gt_i32_e32 vcc_lo, 0, v12
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48884,11 +48376,11 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v12, s[14:15] scale_offset
-.L_42744:
+.L_42840:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v11
-    s_cbranch_execz .L_427b4
+    s_cbranch_execz .L_428b0
     v_mul_hi_i32 v3, 0x2aaaaaab, v11
     v_cmp_gt_i32_e32 vcc_lo, 0, v11
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48902,11 +48394,11 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v11, s[14:15] scale_offset
-.L_427b4:
+.L_428b0:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v10
-    s_cbranch_execz .L_42824
+    s_cbranch_execz .L_42920
     v_mul_hi_i32 v3, 0x2aaaaaab, v10
     v_cmp_gt_i32_e32 vcc_lo, 0, v10
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48920,11 +48412,11 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v10, s[14:15] scale_offset
-.L_42824:
+.L_42920:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v9
-    s_cbranch_execz .L_42894
+    s_cbranch_execz .L_42990
     v_mul_hi_i32 v3, 0x2aaaaaab, v9
     v_cmp_gt_i32_e32 vcc_lo, 0, v9
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48938,11 +48430,11 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v9, s[14:15] scale_offset
-.L_42894:
+.L_42990:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v8
-    s_cbranch_execz .L_42904
+    s_cbranch_execz .L_42a00
     v_mul_hi_i32 v3, 0x2aaaaaab, v8
     v_cmp_gt_i32_e32 vcc_lo, 0, v8
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48956,11 +48448,11 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v8, s[14:15] scale_offset
-.L_42904:
+.L_42a00:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v7
-    s_cbranch_execz .L_42974
+    s_cbranch_execz .L_42a70
     v_mul_hi_i32 v3, 0x2aaaaaab, v7
     v_cmp_gt_i32_e32 vcc_lo, 0, v7
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48974,11 +48466,11 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v7, s[14:15] scale_offset
-.L_42974:
+.L_42a70:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s5, exec_lo
     v_cmpx_gt_i32_e32 0x900, v6
-    s_cbranch_execz .L_429e4
+    s_cbranch_execz .L_42ae0
     v_mul_hi_i32 v3, 0x2aaaaaab, v6
     v_cmp_gt_i32_e32 vcc_lo, 0, v6
     v_lshrrev_b32_e32 v5, 31, v3
@@ -48992,17 +48484,17 @@ body_0:
     v_subrev_co_ci_u32_e64 v3, null, 0, v3, vcc_lo
     v_mad_u32 v3, 0x1810, v3, v5
     global_load_async_to_lds_b128 v3, v6, s[14:15] scale_offset
-.L_429e4:
+.L_42ae0:
     s_or_b32 exec_lo, exec_lo, s5
     s_mov_b32 s3, exec_lo
     v_cmpx_gt_i32_e32 0x48, v1
-    s_cbranch_execz .L_42a20
+    s_cbranch_execz .L_42b1c
     v_lshl_add_u32 v3, v1, 4, 0x18100
     s_mul_i32 s14, s24, 0xc00
     s_mov_b32 s15, 0
     s_add_nc_u64 s[14:15], s[18:19], s[14:15]
     global_load_async_to_lds_b128 v3, v1, s[14:15] scale_offset
-.L_42a20:
+.L_42b1c:
     s_or_b32 exec_lo, exec_lo, s3
     v_lshlrev_b32_e32 v1, 4, v2
     s_wait_asynccnt 0x0
@@ -49029,7 +48521,7 @@ body_0:
     s_barrier_wait 1
     v_add3_u32 v96, v2, 0, v4
     v_add_nc_u32_e32 v97, v4, v3
-.L_42aa8:
+.L_42ba4:
     v_lshl_add_u32 v98, s3, 7, v96
     s_wait_asynccnt 0x1c
     v_lshl_add_u32 v99, s3, 2, v95
@@ -49250,7 +48742,7 @@ body_0:
     s_cmp_lt_u32 s3, 40
     s_mov_b32 s3, s7
     global_load_b32 v49, v[108:109], off
-    s_cbranch_scc1 .L_42aa8
+    s_cbranch_scc1 .L_42ba4
     v_mad_u32 v12, 0x32000, v1, v77
 .if RANK == 0
     v_cvt_pk_bf16_f32 v3, v34, s0
@@ -49347,7 +48839,7 @@ body_0:
     global_store_b16 v15, v11, s[14:15] scale_offset scope:SCOPE_DEV
     global_store_d16_hi_b16 v12, v11, s[14:15] scale_offset scope:SCOPE_DEV
     v_cmpx_gt_i32_e32 1, v1
-    s_cbranch_execz .L_432fc
+    s_cbranch_execz .L_433f8
     v_mad_u32 v1, 0x190, v1, v60
 .if RANK == 0
     v_mov_b16_e32 v10.l, v3.l
@@ -49509,18 +49001,18 @@ body_0:
     v_add_nc_u64_e32 v[12:13], s[4:5], v[12:13]
     global_store_b128 v[12:13], v[6:9], off scope:SCOPE_SYS
 .endif
-.L_432fc:
+.L_433f8:
     s_or_b32 exec_lo, exec_lo, s3
-.L_43300:
+.L_433fc:
     s_wait_storecnt 0x0
     s_get_pc_i64 s[102:103]
 
 // ==== tail: Engram: key/value product of the entry ====
-.L_43308:
-    s_add_co_u32 s102, s102, (.L_03e0c-.L_43308)&0xffffffff
-    s_add_co_ci_u32 s103, s103, (.L_03e0c-.L_43308)>>32
+.L_43404:
+    s_add_co_u32 s102, s102, (.L_03e04-.L_43404)&0xffffffff
+    s_add_co_ci_u32 s103, s103, (.L_03e04-.L_43404)>>32
     s_set_pc_i64 s[102:103]
-.L_4331c:
+.L_43418:
     v_mov_b32_e32 v9, s104
 .if RANK == 0
     s_mov_b64 s[58:59], s[18:19]
@@ -49546,8 +49038,8 @@ body_0:
 .if RANK == 0
     s_mov_b64 s[18:19], s[58:59]
 .endif
-    s_branch .L_38d64
-.L_433a4:
+    s_branch .L_38e60
+.L_434a0:
     v_mov_b32_e32 v9, s104
 .if RANK == 0
     s_load_b256 s[8:15], s[44:45], 0x398 nv
@@ -49583,8 +49075,8 @@ body_0:
     s_wait_kmcnt 0x0
     global_store_b32 v10, v9, s[18:19] scope:SCOPE_SYS
 .endif
-    s_branch .L_38f7c
-.L_4341c:
+    s_branch .L_39078
+.L_43518:
     v_mov_b32_e32 v7, s104
 .if RANK == 0
     s_load_b256 s[88:95], s[44:45], 0x398 nv
@@ -49608,8 +49100,8 @@ body_0:
     global_store_b32 v8, v7, s[16:17] scope:SCOPE_SYS
     global_store_b32 v8, v7, s[18:19] scope:SCOPE_SYS
 .endif
-    s_branch .L_39f90
-.L_43474:
+    s_branch .L_3a08c
+.L_43570:
     v_mov_b32_e32 v3, s104
     s_load_b256 s[52:59], s[44:45], 0x398 nv
     v_mov_b32_e32 v4, 0x1800000
@@ -49620,8 +49112,8 @@ body_0:
     global_store_b32 v4, v3, s[54:55] scope:SCOPE_SYS
     global_store_b32 v4, v3, s[56:57] scope:SCOPE_SYS
     global_store_b32 v4, v3, s[58:59] scope:SCOPE_SYS
-    s_branch .L_3b404
-.L_434cc:
+    s_branch .L_3b500
+.L_435c8:
     v_mov_b32_e32 v3, s104
 .if RANK == 1
     s_clause 0x1
@@ -49671,21 +49163,21 @@ body_0:
     global_store_b32 v5, v3, s[6:7] scope:SCOPE_SYS
     global_store_b32 v5, v3, s[14:15] scope:SCOPE_SYS
 .endif
-    s_branch .L_4148c
+    s_branch .L_41588
 .L_end:
     .size body_0, .L_end-body_0
 // padding behind the code, so that the instruction fetch never leaves the image
 .if RANK == 0
-    .fill 116, 4, 0xbf9f0000
+    .fill 117, 4, 0xbf9f0000
 .endif
 .if RANK == 1
-    .fill 122, 4, 0xbf9f0000
+    .fill 123, 4, 0xbf9f0000
 .endif
 .if RANK == 2
-    .fill 126, 4, 0xbf9f0000
+    .fill 127, 4, 0xbf9f0000
 .endif
 .if RANK == 3
-    .fill 102, 4, 0xbf9f0000
+    .fill 103, 4, 0xbf9f0000
 .endif
 
     .rodata
