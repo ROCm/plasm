@@ -46,20 +46,16 @@ extern eng_pp2_copy
 %macro VFY_PROF_ACC_SYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_vfy_sync
-    pop rdi
 %%skip:
 %endmacro
 
 %macro VFY_PROF_ACC_NOSYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_vfy_nosync
-    pop rdi
 %%skip:
 %endmacro
 
@@ -344,7 +340,11 @@ ds_spec1_wo_a_batch:
 
     movzx eax, word [r12 + Dsv41StqLin.rate_n]
     mov [rsp + 0], eax
-
+    cmp eax, 64
+    je .fast_wo_a
+    cmp eax, 96
+    jne .fallback_8disp
+.fast_wo_a:
     ; sk = 2 on discrete (gfx1201), 1 on unified (gfx1151)
     mov ebp, 2
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
@@ -436,6 +436,77 @@ ds_spec1_wo_a_batch:
     xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
+    jmp .done
+
+.fallback_8disp:
+    ; Generic SPEC1 rate (e.g. n=80): 8 parallel k_spec1 dispatches (sk=1)
+    ; Input is group-major [8, B, 4096], output is token-major [B, 8192]
+    mov eax, [rsp + 0]
+    mov rdx, rax
+    shl rdx, 15                                 ; group trellis stride = n * 32768
+    mov [rsp + 8], rdx
+    sub eax, 16
+    shr eax, 1
+    lea r11, [ds_tbl_spec1_w15]
+    mov edx, [r11 + rax*8 + 0]
+    mov [rsp + 16], edx                         ; mult
+    mov edx, [r11 + rax*8 + 4]
+    mov [rsp + 20], edx                         ; mask
+
+    xor ebp, ebp                                ; g = 0..7
+.fb_grp_lp:
+    cmp ebp, DSV41_O_GROUPS
+    jae .done
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, rbp
+    shl rdx, 12                                 ; g * 4096 (y_group_stride)
+    add rdx, r14
+    mov [rax + 0x00], rdx
+    mov rdx, rbp
+    imul rdx, [rsp + 8]
+    add rdx, [r12 + Dsv41StqLin.trellis_va]
+    mov [rax + 0x08], rdx
+    mov edx, r15d                               ; B
+    shl rdx, 14                                 ; B * 4096 * 4
+    imul rdx, rbp                               ; g * B * 16384
+    add rdx, r13
+    mov [rax + 0x10], rdx
+    mov rdx, rbp
+    shl rdx, 13                                 ; g * 4096 * 2
+    add rdx, [r12 + Dsv41StqLin.suh_va]
+    mov [rax + 0x18], rdx
+    mov rdx, rbp
+    shl rdx, 11                                 ; g * 1024 * 2
+    add rdx, [r12 + Dsv41StqLin.svh_va]
+    mov [rax + 0x20], rdx
+    mov dword [rax + 0x28], DSV41_O_LORA        ; N = 1024
+    mov dword [rax + 0x2C], 4096                ; K = 4096
+    mov dword [rax + 0x30], 32768               ; y_stride_bytes = 8192 * 4
+    mov [rax + 0x34], r15d                      ; n_tok = B
+    mov edx, [rsp + 0]
+    mov [rax + 0x38], edx
+    mov edx, [rsp + 16]
+    mov [rax + 0x3C], edx
+    mov edx, [rsp + 20]
+    mov [rax + 0x40], edx
+    mov dword [rax + 0x44], STQ_WIN_W15_MASK
+    mov dword [rax + 0x48], STQ_TILE_ORDER_PACK
+    mov dword [rax + 0x4C], 1
+    mov dword [rax + 0x50], 0
+    mov rdi, [rbx + Dsv41Ctx.k_spec1]
+    mov rsi, rax
+    mov edx, 2048                               ; (1024 / 128) * 256
+    mov ecx, 256
+    mov r8d, 4096
+    xor r9d, r9d
+    test ebp, ebp
+    jnz .fb_bar_ok
+    mov r9d, 1
+.fb_bar_ok:
+    call kfd_enqueue
+    inc ebp
+    jmp .fb_grp_lp
 
 .done:
     add rsp, 24
@@ -574,7 +645,7 @@ dsv41_dspark_draft:
     push r15
     sub rsp, 88
     ; [rsp+0x00]=t1, [rsp+0x04]=pos0, [rsp+0x08]=out_picks, [rsp+0x10]=out_conf
-    ; [rsp+0x18]=pack_idx, [rsp+0x20]=n_uniq
+    ; [rsp+0x18]=pack_idx, [rsp+0x20]=n_uniq, [rsp+0x28]=exp_stride, [rsp+0x30]=blk_sz
     mov rbx, rdi
     mov [rsp + 0x00], esi
     mov [rsp + 0x04], edx
@@ -582,19 +653,29 @@ dsv41_dspark_draft:
     mov [rsp + 0x10], r8
     mov rbp, [rbx + Dsv41Ctx.weights + Dsv41Weights.idx]
     mov [rsp + 0x18], rbp
+    mov eax, [rbx + Dsv41Ctx.ds_block_size]
+    test eax, eax
+    jnz .dr_bsz_ok
+    mov eax, DSV41_DSPARK_BLOCK
+.dr_bsz_ok:
+    mov [rsp + 0x30], eax
 
-    ; 1. Populate ds_tok_ids[0..4] = {t1, noise_id x 4} and ds_prev_tok[0] = t1
-    mov rax, [rbx + Dsv41Ctx.ds_tok_ids_va]
-    mov [rax + 0],  esi
-    mov dword [rax + 4],  DSV41_DSPARK_NOISE_ID
-    mov dword [rax + 8],  DSV41_DSPARK_NOISE_ID
-    mov dword [rax + 12], DSV41_DSPARK_NOISE_ID
-    mov dword [rax + 16], DSV41_DSPARK_NOISE_ID
-    mov rax, [rbx + Dsv41Ctx.ds_prev_tok_va]
-    mov [rax], esi
+    ; 1. Populate ds_tok_ids[0..B-1] = {t1, noise_id x (B-1)} and ds_prev_tok[0] = t1
+    mov rdx, [rbx + Dsv41Ctx.ds_tok_ids_va]
+    mov [rdx + 0], esi
+    mov ecx, 1
+.dr_noise_lp:
+    cmp ecx, eax
+    jae .dr_noise_done
+    mov dword [rdx + rcx*4], DSV41_DSPARK_NOISE_ID
+    inc ecx
+    jmp .dr_noise_lp
+.dr_noise_done:
+    mov rdx, [rbx + Dsv41Ctx.ds_prev_tok_va]
+    mov [rdx], esi
     sfence
 
-    ; 2. Embed 5 tokens -> ds_vfy_x_hc[5, 4, 5120] + ds_vfy_cpre_a[5, 4] = {1,0,0,0}
+    ; 2. Embed B tokens -> ds_vfy_x_hc[B, 4, 5120] + ds_vfy_cpre_a[B, 4] = {1,0,0,0}
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_x_hc_va]
@@ -609,12 +690,17 @@ dsv41_dspark_draft:
     mov [rax + 0x20], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_tok_ids_va]
     mov [rax + 0x28], rdx
-    mov dword [rax + 0x50], DSV41_DSPARK_BLOCK  ; B = 5
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x50], edx                       ; B = ds_block_size
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 0                   ; mode = 0 (embed)
+    xor ecx, ecx
+    cmp dword [rbp + Dsv41PackIndex.globals + Dsv41Globals.embed_bits], 8
+    sete cl
+    mov [rax + 0x64], ecx
+    shl edx, 8                                  ; B * 256
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
     mov ecx, 256
     mov r8d, 256
     mov r9d, 1                                  ; agent BAR (uncached GTT tok_ids)
@@ -654,7 +740,8 @@ dsv41_dspark_draft:
     mov [rax + 0x40], rdx
     mov rdx, [r15 + Dsv41Layer.attn_norm + Dsv41DenseRef.gpu_va]
     mov [rax + 0x48], rdx
-    mov dword [rax + 0x50], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x50], edx
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 1                   ; mode = 1
     xor edx, edx
@@ -667,7 +754,8 @@ dsv41_dspark_draft:
     mov dword [rax + 0x6C], DSV41_HC_EPS_F32
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
+    mov edx, [rsp + 0x30]
+    shl edx, 8
     mov ecx, 256
     mov r8d, 256
     mov r9d, 1
@@ -678,7 +766,8 @@ dsv41_dspark_draft:
     lea rsi, [r15 + Dsv41Layer.wq_a]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_qr_buf_va]
-    mov r8d, (1 << 16) | DSV41_DSPARK_BLOCK
+    mov r8d, [rsp + 0x30]
+    or  r8d, (1 << 16)
     mov r9d, (0x00 << 16) | 4
     call ds_spec1_batch_s1
 
@@ -686,25 +775,26 @@ dsv41_dspark_draft:
     lea rsi, [r15 + Dsv41Layer.wkv]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_kv_in_va]
-    mov r8d, DSV41_DSPARK_BLOCK     ; barrier=0 (concurrent with wq_a)
+    mov r8d, [rsp + 0x30]           ; barrier=0 (concurrent with wq_a)
     mov r9d, (0x40 << 16) | 4       ; off=256 KiB
     call ds_spec1_batch_s1
 
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wq_a]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_qr_buf_va]
-    mov ecx, (1 << 16) | DSV41_DSPARK_BLOCK
+    mov ecx, [rsp + 0x30]
+    or  ecx, (1 << 16)
     mov r8d, (0x00 << 16) | 4
     call ds_spec1_batch_s2
 
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wkv]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_kv_in_va]
-    mov ecx, DSV41_DSPARK_BLOCK     ; barrier=0
+    mov ecx, [rsp + 0x30]           ; barrier=0
     mov r8d, (0x40 << 16) | 4
     call ds_spec1_batch_s2
 
-    ; 3c. q_lora RMSNorm (k_qk_rope Mode 2, B=5)
+    ; 3c. q_lora RMSNorm (k_qk_rope Mode 2, B)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_qr_buf_va]
@@ -716,27 +806,28 @@ dsv41_dspark_draft:
     mov [rax + 0x18], rcx
     mov edx, [rsp + 0x04]
     mov [rax + 0x68], edx
-    mov dword [rax + 0x6C], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x6C], edx
     mov dword [rax + 0x78], 2
     mov dword [rax + 0x7C], DSV41_RMS_EPS_F32
     mov rdi, [rbx + Dsv41Ctx.k_qk_rope]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
+    shl edx, 8
     mov ecx, 256
     mov r8d, 64
     mov r9d, 1
     call kfd_enqueue
 
-    ; 3d. wq_b (1280->32768, SPEC1 n=64, B=5, sk=1)
+    ; 3d. wq_b (1280->32768, SPEC1, B, sk=1)
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wq_b]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_qr_buf_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_q_buf_va]
-    mov r8d, DSV41_DSPARK_BLOCK
+    mov r8d, [rsp + 0x30]
     mov r9d, 1
     call ds_spec1_batch
 
-    ; 3e. Q tail-64 RoPE only (k_qk_rope Mode 0, grid = 64 * 5 * 256, freqs_plain)
+    ; 3e. Q tail-64 RoPE only (k_qk_rope Mode 0, grid = 64 * B * 256, freqs_plain)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_q_buf_va]
@@ -746,20 +837,21 @@ dsv41_dspark_draft:
     mov [rax + 0x28], rdx
     mov edx, [rsp + 0x04]
     mov [rax + 0x68], edx
-    mov dword [rax + 0x6C], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x6C], edx
     mov dword [rax + 0x70], DSV41_WIN_RING_CAP
     mov dword [rax + 0x74], 0
     mov dword [rax + 0x78], 0
     mov dword [rax + 0x7C], DSV41_RMS_EPS_F32
     mov rdi, [rbx + Dsv41Ctx.k_qk_rope]
     mov rsi, rax
-    mov edx, 64 * DSV41_DSPARK_BLOCK * 256
+    shl edx, 14                     ; 64 * B * 256
     mov ecx, 256
     mov r8d, 64
     mov r9d, 1
     call kfd_enqueue
 
-    ; 3f. Block KV norm + plain RoPE -> flat ds_blk_kv[5, 512] (dspark_glue Mode 2, ring_cap=0)
+    ; 3f. Block KV norm + plain RoPE -> flat ds_blk_kv[B, 512] (dspark_glue Mode 2, ring_cap=0)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_blk_kv_va]
@@ -772,22 +864,23 @@ dsv41_dspark_draft:
     mov [rax + 0x10], rdx
     mov rdx, [rbx + Dsv41Ctx.freqs_plain_va]
     mov [rax + 0x18], rdx
-    mov dword [rax + 0x40], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x40], edx
     mov dword [rax + 0x44], DSV41_HEAD_DIM
-    mov edx, [rsp + 0x04]
-    mov [rax + 0x48], edx           ; pos0
-    mov dword [rax + 0x4C], 0       ; ring_cap = 0 (flat [5, 512])
+    mov ecx, [rsp + 0x04]
+    mov [rax + 0x48], ecx           ; pos0
+    mov dword [rax + 0x4C], 0       ; ring_cap = 0 (flat [B, 512])
     mov dword [rax + 0x50], 2       ; mode = 2
     mov dword [rax + 0x58], DSV41_RMS_EPS_F32
     mov rdi, [rbx + Dsv41Ctx.k_dspark_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
+    shl edx, 8
     mov ecx, 256
     mov r8d, 256
     xor r9d, r9d                    ; parallel with Q tail-RoPE
     call kfd_enqueue
 
-    ; 3g. Bidirectional DSpark stage attention -> grouped ds_vfy_attn_out[8, 5, 4096]
+    ; 3g. Bidirectional DSpark stage attention -> grouped ds_vfy_attn_out[8, B, 4096]
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_attn_out_va]
@@ -804,16 +897,17 @@ dsv41_dspark_draft:
     mov [rax + 0x28], rdx
     mov edx, [rsp + 0x04]
     mov [rax + 0x30], edx           ; pos0
-    mov dword [rax + 0x34], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x34], edx
     mov dword [rax + 0x38], DSV41_SLIDING_WIN
     mov dword [rax + 0x3C], DSV41_WIN_RING_CAP
-    mov edx, [rbx + Dsv41Ctx.ds_win_start]
-    mov [rax + 0x40], edx           ; floor_pos
+    mov ecx, [rbx + Dsv41Ctx.ds_win_start]
+    mov [rax + 0x40], ecx           ; floor_pos
     mov dword [rax + 0x44], 1       ; out_grouped = 1
     mov dword [rax + 0x48], DSV41_ATTN_SCALE_F32
     mov rdi, [rbx + Dsv41Ctx.k_dspark_attn]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 64 * 128
+    shl edx, 13                     ; B * 64 * 128
     mov ecx, 128
     mov r8d, 8256
     mov r9d, 1
@@ -824,14 +918,14 @@ dsv41_dspark_draft:
     lea rsi, [r15 + Dsv41Layer.wo_a]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_attn_out_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_wo_mid_va]
-    mov r8d, DSV41_DSPARK_BLOCK
+    mov r8d, [rsp + 0x30]
     call ds_spec1_wo_a_batch
 
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wo_b]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_wo_mid_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_sublayer_out_va]
-    mov r8d, DSV41_DSPARK_BLOCK
+    mov r8d, [rsp + 0x30]
     mov r9d, 4
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .dr_wob
@@ -850,12 +944,13 @@ dsv41_dspark_draft:
     mov [rax + 0x18], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_hc_comb_va]
     mov [rax + 0x20], rdx
-    mov dword [rax + 0x50], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x50], edx
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 2       ; mode = 2 (hc_post)
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
+    shl edx, 8
     mov ecx, 256
     mov r8d, 256
     mov r9d, 1
@@ -884,7 +979,8 @@ dsv41_dspark_draft:
     mov [rax + 0x40], rdx
     mov rdx, [r15 + Dsv41Layer.ffn_norm + Dsv41DenseRef.gpu_va]
     mov [rax + 0x48], rdx
-    mov dword [rax + 0x50], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x50], edx
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 1
     xor edx, edx
@@ -897,13 +993,14 @@ dsv41_dspark_draft:
     mov dword [rax + 0x6C], DSV41_HC_EPS_F32
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
+    mov edx, [rsp + 0x30]
+    shl edx, 8
     mov ecx, 256
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
 
-    ; Gate logits (pf_glue mode=3, sub=0, E=128, B=5)
+    ; Gate logits (pf_glue mode=3, sub=0, E=128, B)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_router_logits_va]
@@ -912,7 +1009,8 @@ dsv41_dspark_draft:
     mov [rax + 0x08], rdx
     mov rdx, [r15 + Dsv41Layer.gate_weight + Dsv41DenseRef.gpu_va]
     mov [rax + 0x10], rdx
-    mov dword [rax + 0x50], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x50], edx
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x58], DSV41_DSPARK_EXPERTS ; 128
     mov dword [rax + 0x5C], 3
@@ -925,13 +1023,14 @@ dsv41_dspark_draft:
     mov [rax + 0x64], edx
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * (DSV41_DSPARK_EXPERTS / 8) * 256 ; 5 * 16 * 256
+    mov edx, [rsp + 0x30]
+    shl edx, 12                     ; B * (128 / 8) * 256
     mov ecx, 256
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
 
-    ; Router top-3 (dspark_glue mode=3, E=128, topk=3, B=5)
+    ; Router top-3 (dspark_glue mode=3, E=128, topk=3, B)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_topk_ids_va]
@@ -942,7 +1041,8 @@ dsv41_dspark_draft:
     mov [rax + 0x10], rdx
     mov rdx, [r15 + Dsv41Layer.gate_bias + Dsv41DenseRef.gpu_va]
     mov [rax + 0x18], rdx
-    mov dword [rax + 0x40], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x40], edx
     mov dword [rax + 0x44], DSV41_DSPARK_EXPERTS
     mov dword [rax + 0x50], 3       ; mode = 3 (router_top3)
     mov dword [rax + 0x58], DSV41_ROUTED_SCALE_F32
@@ -959,7 +1059,8 @@ dsv41_dspark_draft:
     lea rsi, [r15 + Dsv41Layer.shexp_w1]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_shexp_gate_va]
-    mov r8d, (1 << 16) | DSV41_DSPARK_BLOCK
+    mov r8d, [rsp + 0x30]
+    or  r8d, (1 << 16)
     mov r9d, (0x00 << 16) | 4
     call ds_spec1_batch_s1
 
@@ -967,21 +1068,22 @@ dsv41_dspark_draft:
     lea rsi, [r15 + Dsv41Layer.shexp_w3]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_shexp_up_va]
-    mov r8d, DSV41_DSPARK_BLOCK     ; barrier=0
+    mov r8d, [rsp + 0x30]           ; barrier=0
     mov r9d, (0x80 << 16) | 4       ; off=512 KiB
     call ds_spec1_batch_s1
 
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.shexp_w1]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_shexp_gate_va]
-    mov ecx, (1 << 16) | DSV41_DSPARK_BLOCK
+    mov ecx, [rsp + 0x30]
+    or  ecx, (1 << 16)
     mov r8d, (0x00 << 16) | 4
     call ds_spec1_batch_s2
 
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.shexp_w3]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_shexp_up_va]
-    mov ecx, DSV41_DSPARK_BLOCK     ; barrier=0
+    mov ecx, [rsp + 0x30]           ; barrier=0
     mov r8d, (0x80 << 16) | 4
     call ds_spec1_batch_s2
 
@@ -992,12 +1094,13 @@ dsv41_dspark_draft:
     mov [rax + 0x08], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_shexp_up_va]
     mov [rax + 0x10], rdx
-    mov dword [rax + 0x50], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x50], edx
     mov dword [rax + 0x54], DSV41_MOE_INTER
     mov dword [rax + 0x5C], 5
     mov dword [rax + 0x60], 0       ; swiglu_clamp
     mov dword [rax + 0x68], DSV41_SWIGLU_LIMIT_F32
-    mov edx, DSV41_DSPARK_BLOCK * (DSV41_MOE_INTER / 4)
+    imul edx, edx, DSV41_MOE_INTER / 4
     add edx, 255
     and edx, ~255
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
@@ -1011,26 +1114,26 @@ dsv41_dspark_draft:
     lea rsi, [r15 + Dsv41Layer.shexp_w2]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_shexp_gate_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_shexp_out_va]
-    mov r8d, DSV41_DSPARK_BLOCK
+    mov r8d, [rsp + 0x30]
     mov r9d, 3
     call ds_spec1_batch
 
-    ; Sync GPU to read 15 topk_ids on host and deduplicate resident MTP experts
+    ; Sync GPU to read B*3 topk_ids on host and deduplicate resident MTP experts
     call kfd_kick
     call kfd_sync
     test rax, rax
     js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
-    ; Deduplicate ds_topk_ids[5, 3] -> uniq_ids, uniq_mask, uniq_slots (n_uniq <= 15)
+    ; Deduplicate ds_topk_ids[B, 3] -> uniq_ids, uniq_mask, uniq_slots (n_uniq <= 24)
     mov r8, [rbx + Dsv41Ctx.uniq_ids_va]
     mov r9, [rbx + Dsv41Ctx.uniq_mask_va]
     mov r10, [rbx + Dsv41Ctx.uniq_slots_va]
     mov r11, [rbx + Dsv41Ctx.ds_topk_ids_va]
     xor r12d, r12d                  ; n_uniq = 0
-    xor ecx, ecx                    ; tok = 0..4
+    xor ecx, ecx                    ; tok = 0..B-1
 .dr_dd_t:
-    cmp ecx, DSV41_DSPARK_BLOCK
+    cmp ecx, [rsp + 0x30]
     jae .dr_dd_done
     xor edx, edx                    ; slot = 0..2
 .dr_dd_s:
@@ -1226,7 +1329,8 @@ dsv41_dspark_draft:
     mov [rax + 0x48], rdx
     mov dword [rax + 0x50], DSV41_MOE_INTER
     mov dword [rax + 0x54], DSV41_HIDDEN
-    mov dword [rax + 0x58], DSV41_DSPARK_BLOCK  ; n_tok = 5
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x58], edx                       ; n_tok = B
     mov dword [rax + 0x5C], DSV41_DSPARK_TOP_K  ; topk = 3
     mov dword [rax + 0x60], 4                   ; split_u = 4
     mov dword [rax + 0x64], STQ_TILE_ORDER_PM
@@ -1247,11 +1351,12 @@ dsv41_dspark_draft:
     mov [rax + 0x00], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_split_buf_va]
     mov [rax + 0x08], rdx
-    mov dword [rax + 0x10], DSV41_DSPARK_BLOCK * DSV41_HIDDEN
+    imul edx, [rsp + 0x30], DSV41_HIDDEN
+    mov [rax + 0x10], edx
     mov dword [rax + 0x14], 4
-    mov dword [rax + 0x18], DSV41_DSPARK_BLOCK * DSV41_HIDDEN * 4
+    lea ecx, [edx * 4]
+    mov [rax + 0x18], ecx
     mov dword [rax + 0x1C], 1                   ; accumulate
-    mov edx, DSV41_DSPARK_BLOCK * DSV41_HIDDEN
     add edx, 1023
     shr edx, 10
     shl edx, 8
@@ -1262,7 +1367,7 @@ dsv41_dspark_draft:
     mov r9d, 1
     call kfd_enqueue
 
-    ; mHC Post-FFN (pf_glue mode=2, B=5)
+    ; mHC Post-FFN (pf_glue mode=2, B)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_x_hc_va]
@@ -1274,12 +1379,13 @@ dsv41_dspark_draft:
     mov [rax + 0x18], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_hc_comb_va]
     mov [rax + 0x20], rdx
-    mov dword [rax + 0x50], DSV41_DSPARK_BLOCK
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x50], edx
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 2
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
+    shl edx, 8
     mov ecx, 256
     mov r8d, 256
     mov r9d, 1
@@ -1289,10 +1395,10 @@ dsv41_dspark_draft:
     jmp .dr_stage_lp
 
     ; ========================================================================
-    ; 4. Final collapse + ds.norm + trunk lm_head (B=5) + 5 Markov steps
+    ; 4. Final collapse + ds.norm + trunk lm_head (B) + B Markov steps
     ; ========================================================================
 .dr_head:
-    ; 4a. Collapse -> ds_hout[5, 5120] AND ds.norm -> ds_vfy_h_norm[5, 5120]
+    ; 4a. Collapse -> ds_hout[B, 5120] AND ds.norm -> ds_vfy_h_norm[B, 5120]
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
@@ -1300,38 +1406,39 @@ dsv41_dspark_draft:
     mov rdx, [rbx + Dsv41Ctx.ds_hout_va]
     mov [rax + 0x08], rdx           ; out_hout (un-normed for confidence head)
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_x_hc_va]
-    mov [rax + 0x10], rdx           ; in_x [5, 4, 5120]
+    mov [rax + 0x10], rdx           ; in_x [B, 4, 5120]
     mov rdx, [rbx + Dsv41Ctx.ds_final_norm_f32_va]
     mov [rax + 0x18], rdx           ; norm_w (f32)
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_cpre_a_va]
-    mov [rax + 0x20], rdx           ; cpre [5, 4]
-    mov dword [rax + 0x40], DSV41_DSPARK_BLOCK
+    mov [rax + 0x20], rdx           ; cpre [B, 4]
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x40], edx
     mov dword [rax + 0x44], DSV41_HIDDEN
     mov dword [rax + 0x50], 1       ; mode = 1
     mov dword [rax + 0x54], 1       ; f32 norm_w
     mov dword [rax + 0x58], DSV41_RMS_EPS_F32
     mov rdi, [rbx + Dsv41Ctx.k_dspark_glue]
     mov rsi, rax
-    mov edx, DSV41_DSPARK_BLOCK * 256
+    shl edx, 8
     mov ecx, 256
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
 
-    ; 4b. Trunk lm_head (SPEC1 n=96, 5120 -> 129280, B=5, sk=1) -> ds_logits[5, 129280]
+    ; 4b. Trunk lm_head (SPEC1, 5120 -> 129280, B, sk=1) -> ds_logits[B, 129280]
     mov rbp, [rsp + 0x18]
     mov rdi, rbx
     lea rsi, [rbp + Dsv41PackIndex.globals + Dsv41Globals.lm_head]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
     mov rcx, [rbx + Dsv41Ctx.ds_logits_va]
-    mov r8d, DSV41_DSPARK_BLOCK
+    mov r8d, [rsp + 0x30]
     mov r9d, 1
     call ds_spec1_batch
 
-    ; 4c. 5 GPU-chained Markov + confidence + argmax steps (zero host sync between steps)
-    xor r14d, r14d                  ; k = 0..4
+    ; 4c. B GPU-chained Markov + confidence + argmax steps (zero host sync between steps)
+    xor r14d, r14d                  ; k = 0..B-1
 .dr_mk_lp:
-    cmp r14d, DSV41_DSPARK_BLOCK
+    cmp r14d, [rsp + 0x30]
     jae .dr_sync
 
     ; Mode 0: score + block argmax + WG0 confidence
@@ -1401,12 +1508,13 @@ dsv41_dspark_draft:
     js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
-    ; Copy 5 picks and 5 confidence logits back to caller
+    ; Copy B picks and B confidence logits back to caller
     mov rdi, [rsp + 0x08]           ; out_picks
     mov rsi, [rbx + Dsv41Ctx.ds_picks_va]
+    mov edx, [rsp + 0x30]
     xor ecx, ecx
 .cp_pk:
-    cmp ecx, DSV41_DSPARK_BLOCK
+    cmp ecx, edx
     jae .cp_cf
     mov eax, [rsi + rcx*4]
     mov [rdi + rcx*4], eax
@@ -1419,7 +1527,7 @@ dsv41_dspark_draft:
     mov rsi, [rbx + Dsv41Ctx.ds_conf_out_va]
     xor ecx, ecx
 .cp_cf_lp:
-    cmp ecx, DSV41_DSPARK_BLOCK
+    cmp ecx, edx
     jae .dr_ok
     mov eax, [rsi + rcx*4]
     mov [rdi + rcx*4], eax
@@ -1479,14 +1587,6 @@ dsv41_step_verify:
     mov qword [rbx + Dsv41Ctx.ds_vfy_cand_active], 0
     mov dword [rbx + Dsv41Ctx.engram_async_mask], 0
 
-    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
-    je .vfy_prof_start_done
-    inc qword [g_dsv41_prof + Dsv41Prof.vfy_rounds]
-    mov eax, edx
-    add [g_dsv41_prof + Dsv41Prof.vfy_rows], rax
-    call dsv41_prof_begin_fn
-.vfy_prof_start_done:
-
     ; Copy tok_ids[0..B-1] into coherent GTT ds_tok_ids_va
     mov rdi, [rbx + Dsv41Ctx.ds_tok_ids_va]
     xor eax, eax
@@ -1499,6 +1599,14 @@ dsv41_step_verify:
     jmp .vfy_cp_tok
 .vfy_cp_done:
     sfence
+
+    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
+    je .vfy_prof_start_done
+    inc qword [g_dsv41_prof + Dsv41Prof.vfy_rounds]
+    mov eax, [rsp + 0x000]
+    add [g_dsv41_prof + Dsv41Prof.vfy_rows], rax
+    call dsv41_prof_begin_fn
+.vfy_prof_start_done:
 
     ; 1. Engram 4-gram hashes for B tokens + prefetch (see dsv41_forward.asm)
     cmp dword [rbx + Dsv41Ctx.engram_active_mask], 0
@@ -1643,6 +1751,10 @@ dsv41_step_verify:
     mov [rax + 0x50], ecx
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 0
+    xor edx, edx
+    cmp dword [rbp + Dsv41PackIndex.globals + Dsv41Globals.embed_bits], 8
+    sete dl
+    mov [rax + 0x64], edx
     mov edx, ecx
     shl edx, 8
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
@@ -2823,10 +2935,12 @@ dsv41_step_verify:
     VFY_PROF_ACC_NOSYNC PROF_VFY_ROUTER_SHEXP
 
     ; 1. Enqueue & kick shared expert FIRST (w1 @ 0 KiB + w3 @ 512 KiB concurrent)
+    ; On unified Halo (40 CUs), concurrent w1+w3 already spans 36 WGs at sk=1
+    ; (eliminating 80 split_reduce launches + split-buf DRAM traffic per round).
     mov r12d, 4
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .vfy_sh_sk
-    mov r12d, 2
+    mov r12d, 1
 .vfy_sh_sk:
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.shexp_w1]
@@ -3168,7 +3282,8 @@ dsv41_step_verify:
     mov dword [rax + 0x68], DSV41_HIDDEN
     mov dword [rax + 0x6C], DSV41_MOE_INTER
     mov dword [rax + 0x70], DSV41_TOP_K
-    mov dword [rax + 0x74], STQ_TILE_ORDER_PM
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x74], edx
     mov dword [rax + 0x78], DSV41_SWIGLU_LIMIT_F32
     mov edx, [rsp + 0x028]
     imul edx, edx, 18 * 256
@@ -3209,7 +3324,8 @@ dsv41_step_verify:
     mov [rax + 0x58], ecx           ; n_tok = B
     mov dword [rax + 0x5C], DSV41_TOP_K
     mov dword [rax + 0x60], 6       ; split_u = 6
-    mov dword [rax + 0x64], STQ_TILE_ORDER_PM
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x64], edx
     mov edx, [rsp + 0x028]
     mov [rax + 0x68], edx           ; num_uniq
     mov rdi, [rbx + Dsv41Ctx.k_moe_dn]
@@ -3503,28 +3619,28 @@ dsv41_step_verify:
     jmp .vfy_sync_unpin
 
 .vfy_full_head:
-    ; Fallback when --no-head-screen: per-row full lm_head + argmax
+    ; Batched full lm_head (1 weight pass for all B rows -> ds_logits_va) + per-row argmax
+    mov rdi, rbx
+    lea rsi, [rbp + Dsv41PackIndex.globals + Dsv41Globals.lm_head]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov rcx, [rbx + Dsv41Ctx.ds_logits_va]
+    mov r8d, [rsp + 0x000]          ; B (1..8)
+    mov r9d, 1
+    call ds_spec1_batch
+
     xor r14d, r14d
 .vfy_fh_lp:
     cmp r14d, [rsp + 0x000]
     jae .vfy_sync_unpin
-    mov rdi, rbx
-    lea rsi, [rbp + Dsv41PackIndex.globals + Dsv41Globals.lm_head]
-    mov rdx, r14
-    imul rdx, rdx, DSV41_HIDDEN * 4
-    add rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
-    mov rcx, [rbx + Dsv41Ctx.logits_buf_va]
-    mov r8d, 1
-    mov r9d, 1
-    call ds_spec1_batch
-
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.argmax_pval_va]
     mov [rax + 0x00], rdx
     mov rdx, [rbx + Dsv41Ctx.argmax_pidx_va]
     mov [rax + 0x08], rdx
-    mov rdx, [rbx + Dsv41Ctx.logits_buf_va]
+    mov rdx, r14
+    imul rdx, rdx, DSV41_VOCAB * 4
+    add rdx, [rbx + Dsv41Ctx.ds_logits_va]
     mov [rax + 0x10], rdx
     mov dword [rax + 0x28], DSV41_VOCAB
     mov dword [rax + 0x2C], 1

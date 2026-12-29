@@ -72,7 +72,8 @@ ws_meta_size:
 
 ; ============================================================================
 ; Internal: ws_lru_remove(WsPool *pool [rdi], u32 slot_idx [esi])
-; Unlinks a READY slot from pool's intrusive doubly-linked LRU list.
+; Unlinks a READY slot from its SLRU segment (probationary if io_pending==0,
+; protected if io_pending==1).
 ; ============================================================================
 ws_lru_remove:
     mov r8, [rdi + WsPool.slots]
@@ -81,25 +82,56 @@ ws_lru_remove:
     lea r9, [r8 + rax]              ; r9 = &slots[slot_idx]
     mov ecx, [r9 + WsSlot.lru_prev]
     mov edx, [r9 + WsSlot.lru_next]
+    cmp dword [r9 + WsSlot.io_pending], 1
+    je .rm_prot
+
+    ; Probationary segment (lru_head .. lru_tail)
     cmp ecx, WS_NONE
-    je .rm_is_head
+    je .rm_p_is_head
     mov eax, ecx
     shl rax, 5
     mov [r8 + rax + WsSlot.lru_next], edx
-    jmp .rm_check_tail
-.rm_is_head:
+    jmp .rm_p_check_tail
+.rm_p_is_head:
     cmp [rdi + WsPool.lru_head], esi
     jne .rm_done
     mov [rdi + WsPool.lru_head], edx
-.rm_check_tail:
+.rm_p_check_tail:
     cmp edx, WS_NONE
-    je .rm_is_tail
+    je .rm_p_is_tail
     mov eax, edx
     shl rax, 5
     mov [r8 + rax + WsSlot.lru_prev], ecx
     jmp .rm_clear
-.rm_is_tail:
+.rm_p_is_tail:
     mov [rdi + WsPool.lru_tail], ecx
+    jmp .rm_clear
+
+.rm_prot:
+    ; Protected segment (prot_head .. prot_tail)
+    cmp ecx, WS_NONE
+    je .rm_pr_is_head
+    mov eax, ecx
+    shl rax, 5
+    mov [r8 + rax + WsSlot.lru_next], edx
+    jmp .rm_pr_check_tail
+.rm_pr_is_head:
+    cmp [rdi + WsPool.prot_head], esi
+    jne .rm_done
+    mov [rdi + WsPool.prot_head], edx
+.rm_pr_check_tail:
+    cmp edx, WS_NONE
+    je .rm_pr_is_tail
+    mov eax, edx
+    shl rax, 5
+    mov [r8 + rax + WsSlot.lru_prev], ecx
+    jmp .rm_pr_dec
+.rm_pr_is_tail:
+    mov [rdi + WsPool.prot_tail], ecx
+.rm_pr_dec:
+    dec dword [rdi + WsPool.prot_cnt]
+    mov dword [r9 + WsSlot.io_pending], 0
+
 .rm_clear:
     mov dword [r9 + WsSlot.lru_prev], WS_NONE
     mov dword [r9 + WsSlot.lru_next], WS_NONE
@@ -108,13 +140,14 @@ ws_lru_remove:
 
 ; ============================================================================
 ; Internal: ws_lru_push_head(WsPool *pool [rdi], u32 slot_idx [esi])
-; Inserts slot_idx at MRU head of pool's LRU list.
+; Inserts a newly READY slot at the MRU head of the probationary segment.
 ; ============================================================================
 ws_lru_push_head:
     mov r8, [rdi + WsPool.slots]
     mov eax, esi
     shl rax, 5
     lea r9, [r8 + rax]
+    mov dword [r9 + WsSlot.io_pending], 0 ; probationary segment
     mov ecx, [rdi + WsPool.lru_head]
     mov dword [r9 + WsSlot.lru_prev], WS_NONE
     mov [r9 + WsSlot.lru_next], ecx
@@ -131,14 +164,72 @@ ws_lru_push_head:
     ret
 
 ; ============================================================================
+; Internal: ws_prot_push_head(WsPool *pool [rdi], u32 slot_idx [esi])
+; Inserts slot_idx at the MRU head of the SLRU protected segment.
+; ============================================================================
+ws_prot_push_head:
+    mov r8, [rdi + WsPool.slots]
+    mov eax, esi
+    shl rax, 5
+    lea r9, [r8 + rax]
+    mov dword [r9 + WsSlot.io_pending], 1 ; protected segment
+    inc dword [rdi + WsPool.prot_cnt]
+    mov ecx, [rdi + WsPool.prot_head]
+    mov dword [r9 + WsSlot.lru_prev], WS_NONE
+    mov [r9 + WsSlot.lru_next], ecx
+    cmp ecx, WS_NONE
+    je .pph_empty
+    mov eax, ecx
+    shl rax, 5
+    mov [r8 + rax + WsSlot.lru_prev], esi
+    mov [rdi + WsPool.prot_head], esi
+    ret
+.pph_empty:
+    mov [rdi + WsPool.prot_head], esi
+    mov [rdi + WsPool.prot_tail], esi
+    ret
+
+; ============================================================================
 ; Internal: ws_lru_touch(WsPool *pool [rdi], u32 slot_idx [esi])
-; Moves an already-linked READY slot to MRU head.
+; 2-segment SLRU hit update:
+;   - Protected hit: move to protected MRU head.
+;   - Probationary hit: promote to protected MRU head; if prot_cnt > prot_cap,
+;     demote protected tail to probationary MRU head.
 ; ============================================================================
 ws_lru_touch:
+    mov r8, [rdi + WsPool.slots]
+    mov eax, esi
+    shl rax, 5
+    cmp dword [r8 + rax + WsSlot.io_pending], 1
+    je .touch_prot
+
+    ; Probationary hit: promote to protected when prot_cap > 0
+    cmp dword [rdi + WsPool.prot_cap], 0
+    je .touch_prob_only
+    call ws_lru_remove
+    call ws_prot_push_head
+    mov eax, [rdi + WsPool.prot_cnt]
+    cmp eax, [rdi + WsPool.prot_cap]
+    jbe .touch_done
+    mov esi, [rdi + WsPool.prot_tail]
+    cmp esi, WS_NONE
+    je .touch_done
+    call ws_lru_remove
+    call ws_lru_push_head
+    ret
+
+.touch_prob_only:
     cmp [rdi + WsPool.lru_head], esi
     je .touch_done
     call ws_lru_remove
     call ws_lru_push_head
+    ret
+
+.touch_prot:
+    cmp [rdi + WsPool.prot_head], esi
+    je .touch_done
+    call ws_lru_remove
+    call ws_prot_push_head
 .touch_done:
     ret
 
@@ -232,12 +323,19 @@ ws_pool_alloc_slot:
     jmp .reuse_lp
 
 .try_evict:
-    ; Walk from LRU tail towards head for first unpinned READY slot
+    ; 2-segment SLRU eviction: scan probationary tail first, then protected tail
     mov r8, [r12 + WsPool.slots]
+    xor r14d, r14d                  ; pass = 0 (probationary), 1 (protected)
     mov ecx, [r12 + WsPool.lru_tail]
 .ev_loop:
     cmp ecx, WS_NONE
-    je .ev_scan_empty
+    jne .ev_chk
+    test r14d, r14d
+    jnz .ev_scan_empty
+    mov r14d, 1
+    mov ecx, [r12 + WsPool.prot_tail]
+    jmp .ev_loop
+.ev_chk:
     mov eax, ecx
     shl rax, 5
     lea r9, [r8 + rax]
@@ -586,12 +684,28 @@ ws_init:
     mov [rbx + WsEngine.pool_host + WsPool.num_slots], eax
     mov dword [rbx + WsEngine.pool_host + WsPool.lru_head], WS_NONE
     mov dword [rbx + WsEngine.pool_host + WsPool.lru_tail], WS_NONE
+    mov dword [rbx + WsEngine.pool_host + WsPool.prot_head], WS_NONE
+    mov dword [rbx + WsEngine.pool_host + WsPool.prot_tail], WS_NONE
+    mov dword [rbx + WsEngine.pool_host + WsPool.prot_cnt], 0
+    lea ecx, [eax + eax*2]
+    shr ecx, 2                      ; 75% protected cap
+    cmp eax, 2
+    jb .ph_cap_ok
+    test ecx, ecx
+    jnz .ph_cap_ok
+    mov ecx, 1
+.ph_cap_ok:
+    mov [rbx + WsEngine.pool_host + WsPool.prot_cap], ecx
     shl rax, 5
     add r13, rax
 
     ; Pool A (GPU VRAM, disabled when mode == SSD_TO_UNIFIED or n_vram_slots == 0)
     mov dword [rbx + WsEngine.pool_vram + WsPool.lru_head], WS_NONE
     mov dword [rbx + WsEngine.pool_vram + WsPool.lru_tail], WS_NONE
+    mov dword [rbx + WsEngine.pool_vram + WsPool.prot_head], WS_NONE
+    mov dword [rbx + WsEngine.pool_vram + WsPool.prot_tail], WS_NONE
+    mov dword [rbx + WsEngine.pool_vram + WsPool.prot_cnt], 0
+    mov dword [rbx + WsEngine.pool_vram + WsPool.prot_cap], 0
     cmp dword [r12 + WsConfig.mode], WS_MODE_SSD_TO_UNIFIED
     je .init_arrays
     mov eax, [r12 + WsConfig.n_vram_slots]
@@ -604,6 +718,15 @@ ws_init:
     mov [rbx + WsEngine.pool_vram + WsPool.slot_bytes], rax
     mov eax, [r12 + WsConfig.n_vram_slots]
     mov [rbx + WsEngine.pool_vram + WsPool.num_slots], eax
+    lea ecx, [eax + eax*2]
+    shr ecx, 2                      ; 75% protected cap
+    cmp eax, 2
+    jb .pv_cap_ok
+    test ecx, ecx
+    jnz .pv_cap_ok
+    mov ecx, 1
+.pv_cap_ok:
+    mov [rbx + WsEngine.pool_vram + WsPool.prot_cap], ecx
 
 .init_arrays:
     ; Initialize WsRecState[n_records]: host_slot = vram_slot = WS_NONE
@@ -1848,12 +1971,19 @@ ws_try_promote_vram:
     add ecx, [rbx + WsEngine.pool_vram + WsPool.loading_cnt]
     cmp ecx, eax
     jb .pr_alloc_vram
-    ; Peek Pool A LRU tail for first unpinned victim
+    ; Peek Pool A SLRU tail (probationary first, then protected) for first unpinned victim
     mov ecx, [rbx + WsEngine.pool_vram + WsPool.lru_tail]
     mov r8, [rbx + WsEngine.pool_vram + WsPool.slots]
+    xor edx, edx                    ; pass = 0 (probationary), 1 (protected)
 .pr_peek_v:
     cmp ecx, WS_NONE
-    je .pr_alloc_vram
+    jne .pr_peek_chk
+    test edx, edx
+    jnz .pr_alloc_vram
+    mov edx, 1
+    mov ecx, [rbx + WsEngine.pool_vram + WsPool.prot_tail]
+    jmp .pr_peek_v
+.pr_peek_chk:
     mov eax, ecx
     shl rax, 5
     lea r9, [r8 + rax]

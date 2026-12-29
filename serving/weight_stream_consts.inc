@@ -113,7 +113,9 @@ struc WsSlot
 endstruc
 
 ; ============================================================================
-; WsPool (64 bytes) - manages one slot pool (Pool A or Pool B)
+; WsPool (80 bytes) - manages one slot pool (Pool A or Pool B, 2-segment SLRU)
+;   - Probationary segment: lru_head .. lru_tail (slot.io_pending == 0 when READY)
+;   - Protected segment:    prot_head .. prot_tail (slot.io_pending == 1 when READY)
 ; ============================================================================
 struc WsPool
     .slots:             resq 1      ; +0x00 WsSlot* array [num_slots]
@@ -122,11 +124,15 @@ struc WsPool
     .slot_bytes:        resq 1      ; +0x18 stride per slot in bytes (4096-aligned)
     .num_slots:         resd 1      ; +0x20 total slots in this pool (0 = disabled)
     .free_next:         resd 1      ; +0x24 bump index for never-used slots (0..num_slots)
-    .lru_head:          resd 1      ; +0x28 MRU head or WS_NONE
-    .lru_tail:          resd 1      ; +0x2C LRU tail or WS_NONE
+    .lru_head:          resd 1      ; +0x28 probationary MRU head or WS_NONE
+    .lru_tail:          resd 1      ; +0x2C probationary LRU tail or WS_NONE
     .ready_cnt:         resd 1      ; +0x30 number of READY slots
     .loading_cnt:       resd 1      ; +0x34 number of LOADING slots
     .evictions:         resq 1      ; +0x38 total evictions from this pool
+    .prot_head:         resd 1      ; +0x40 protected MRU head or WS_NONE
+    .prot_tail:         resd 1      ; +0x44 protected LRU tail or WS_NONE
+    .prot_cnt:          resd 1      ; +0x48 current READY slots in protected segment
+    .prot_cap:          resd 1      ; +0x4C max protected slots (~75% of num_slots)
 endstruc
 
 ; ============================================================================

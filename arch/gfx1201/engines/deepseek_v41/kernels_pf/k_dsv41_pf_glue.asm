@@ -129,8 +129,12 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      4,  4, 22
     R4_S_ADD_CO_CI_U32   5,  5, 23
 
-    ; Advance emb_w += tok_id * (H >> 1); scales/biases += tok_id * (H >> 5)
+    ; Advance emb_w += tok_id * (H >> 1 [Q4] or H [Q8: flags & 1]); scales/biases += tok_id * (H >> 5)
     R4_S_LSHR_B32        21, 41, R_IMM(1)
+    R4_S_BITCMP1_B32     45, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .m0_rb_ok
+    R4_S_MOV_B32         21, 41
+.m0_rb_ok:
     R4_S_MUL_I32         22, 16, 21
     R4_S_MUL_HI_U32      23, 16, 21
     R4_S_ADD_CO_U32      8,  8,  22
@@ -155,12 +159,15 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 20, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .m0_done
 
-    R4_V_LSHLREV_B32_E32 2, R_IMM(2), 1
     R4_V_LSHRREV_B32_E32 3, R_IMM(3), 1
     R4_V_LSHLREV_B32_E32 3, R_IMM(1), 3
-    R4_GLOBAL_LOAD_B32   4, 2, 8,  0
     R4_GLOBAL_LOAD_U16   5, 3, 10, 0
     R4_GLOBAL_LOAD_U16   6, 3, 12, 0
+    R4_S_BITCMP1_B32     45, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m0_load_q8
+
+    R4_V_LSHLREV_B32_E32 2, R_IMM(2), 1
+    R4_GLOBAL_LOAD_B32   4, 2, 8,  0
     R4_S_WAIT_LOADCNT    0
 
     R4_V_LSHLREV_B32_E32 5, R_IMM(16), 5
@@ -174,6 +181,30 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     (8 + _k), R_VSRC(8 + _k), 6
 %assign _k (_k + 1)
 %endrep
+    R4_S_BRANCH          .m0_store_hc
+
+.m0_load_q8:
+    R4_V_LSHLREV_B32_E32 2, R_IMM(3), 1
+    R4_GLOBAL_LOAD_B64   16, 2, 8,  0
+    R4_S_WAIT_LOADCNT    0
+
+    R4_V_LSHLREV_B32_E32 5, R_IMM(16), 5
+    R4_V_LSHLREV_B32_E32 6, R_IMM(16), 6
+
+%assign _k 0
+%rep 4
+    R4_V_BFE_U32         (8 + _k), R_VSRC(16), R_IMM(_k * 8), R_IMM(8)
+    R4_V_CVT_F32_U32_E32 (8 + _k), R_VSRC(8 + _k)
+    R4_V_MUL_F32_E32     (8 + _k), R_VSRC(8 + _k), 5
+    R4_V_ADD_F32_E32     (8 + _k), R_VSRC(8 + _k), 6
+    R4_V_BFE_U32         (12 + _k), R_VSRC(17), R_IMM(_k * 8), R_IMM(8)
+    R4_V_CVT_F32_U32_E32 (12 + _k), R_VSRC(12 + _k)
+    R4_V_MUL_F32_E32     (12 + _k), R_VSRC(12 + _k), 5
+    R4_V_ADD_F32_E32     (12 + _k), R_VSRC(12 + _k), 6
+%assign _k (_k + 1)
+%endrep
+
+.m0_store_hc:
 
     R4_V_LSHLREV_B32_E32 2, R_IMM(5), 1
     R4_S_MOV_B32         26, 4

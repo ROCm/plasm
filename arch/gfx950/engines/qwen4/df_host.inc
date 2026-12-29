@@ -262,6 +262,13 @@ df_init:
     lea rdi,[rbx+DF_ST_ATTN_WS]
     mov ecx,(4096 / 8)
     rep stosq
+    ; k_df_attn_v3 loads ring slots past ring_end too and gives them weight 0: they have to be finite.
+%if DF_ST_VR != DF_ST_KR + 5 * DF_RING
+%error "the K and V rings are not contiguous"
+%endif
+    lea rdi,[rbx+DF_ST_KR]
+    mov ecx,(10 * DF_RING / 8)
+    rep stosq
     mov dword [rbx+DF_ST_TOK],DF_MASK_TOK
     mov rax,[g_ka_base]
     mov [g_ka_ptr],rax

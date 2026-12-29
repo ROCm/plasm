@@ -14,18 +14,20 @@ KBIN="${KBIN:-$WORK/isa_mg/bin}"
 MAX_SEQ="${MAX_SEQ:-32768}"
 MAX_SLOTS="${MAX_SLOTS:-16}"
 DF_B="${DF_B:-24}"
+KPROF="${KPROF:-0}"                  # 1: per-kernel GPU time to stderr at exit (runtime/kfd_kprof.inc)
+case "$KPROF" in 0|1) ;; *) echo "KPROF must be 0 or 1" >&2; exit 2 ;; esac
 
 rm -rf "$B/muse_glimmer"
 mkdir -p "$B/muse_glimmer/build"
 cp "$PORT/arch/gfx1151/runtime/kfd_consts.inc" "$B/kfd_consts.inc"
-cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$B/kfd.asm"
+cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$PORT/arch/gfx1151/runtime/kfd_kprof.inc" "$B/"
 cp "$PORT/arch/gfx1201/runtime/model_paths.inc" "$B/model_paths.inc"
 cp "$PORT"/arch/gfx1201/engines/muse_glimmer/*.asm "$PORT"/arch/gfx1201/engines/muse_glimmer/*.inc "$B/muse_glimmer/"
 
 cd "$B/muse_glimmer"
 # Assemble native gfx1151 WMMA kernels directly with llvm-mc + mkblob.py
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
-for wk in k_q4k_wmma_b16 k_q4k_wmma_pf k_q4k_wmma_pf_gu k_gqa_wmma_pf k_gqa_wmma_pf_i8 k_gqa_wmma_pf_kv8 k_gqa_wmma_pf_i8_kv8 k_df_bf16_mm_i8 k_gqa_splitkv_s1 k_gqa_splitkv_s1_i8 k_gqa_splitkv_s1_kv8 k_gqa_splitkv_s1_i8_kv8; do
+for wk in k_q4k_dot k_gqa_dsk_s1 k_q4k_wmma_b16 k_q4k_wmma_pf k_q4k_wmma_pf_gu k_gqa_wmma_pf k_gqa_wmma_pf_i8 k_gqa_wmma_pf_kv8 k_gqa_wmma_pf_i8_kv8 k_df_bf16_mm_i8 k_gqa_splitkv_s1 k_gqa_splitkv_s1_i8 k_gqa_splitkv_s1_kv8 k_gqa_splitkv_s1_i8_kv8; do
   "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32 -filetype=obj \
     "$PORT/arch/gfx1151/engines/muse_glimmer/$wk.s" -o "build/$wk.o"
   "$LLVM/ld.lld" -shared "build/$wk.o" -o "build/$wk.so"
@@ -42,7 +44,9 @@ done
 
 W_CB=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 "-DMG_MAX_SEQ=$MAX_SEQ" "-DMG_MAX_SLOTS=$MAX_SLOTS" "-DDF_B=$DF_B")
 W_CLI=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 "-DMG_MAX_SEQ=$MAX_SEQ" -DMG_MAX_SLOTS=1 "-DDF_B=$DF_B")
-"$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
+RDEFS=()
+[ "$KPROF" = 1 ] && RDEFS+=(-DKFD_KPROF)
+"$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs "${RDEFS[@]}" -I.. -f elf64 ../kfd.asm -o build/kfd.o
 "$NASM" "${W_CB[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
 "$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse_cli.o
 "$NASM" "${W_CB[@]}" -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2.o

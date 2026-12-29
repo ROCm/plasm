@@ -395,6 +395,9 @@ struc Dsv41Ctx
     .pred_uniq_ids_va:      resq 1                  ; u32[64] = 256 B in gtt_hs_va
     .pred_uniq_mask_va:     resq 1                  ; u32[64] = 256 B in gtt_hs_va
     .pred_uniq_slots_va:    resq 1                  ; u32[64] = 256 B in gtt_hs_va
+    ; Dynamic 2.7bpw / B=8 DSpark / PAIR1 table & window state
+    .ds_block_size:         resd 1                  ; 5 or 8 (from DSpark metadata, default 5)
+    .pair1_flags:           resd 1                  ; STQ_TILE_ORDER_PM | (win_mode << 1)
 endstruc
 
 ; ============================================================================

@@ -224,6 +224,8 @@ global kfd_drain
 global kfd_batch_reset
 global kfd_hdp_ptr
 global kfd_large_bar
+global kfd_enqueue_checked
+global kfd_batch_abort
 
 ; ----------------------------------------------------------------------------
 ; Minimal zero-libc print & string helpers
@@ -2655,5 +2657,21 @@ kfd_fini:
     pop r12
     pop rbx
     ret
+
+; Standalone engines use checked enqueue helpers; drain once and terminate on refusal.
+kfd_enqueue_checked:
+    sub rsp, 8
+    call kfd_enqueue
+    test rax, rax
+    js .lost
+    add rsp, 8
+    ret
+.lost:
+    call kfd_sync
+kfd_batch_abort:
+    mov edi, 5
+    mov eax, 231                ; exit_group
+    syscall
+    ud2
 
 section .note.GNU-stack noalloc noexec nowrite progbits
