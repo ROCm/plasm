@@ -45,6 +45,7 @@ int dsv41_serve_offload_init(Dsv41Serve *s, Dsv41ServeOffload *o, uint32_t host_
         !submit || !done || !kick || host_full_pages > (1u << 26) || host_swa_pages > (1u << 26)) {
         *why = "offload config"; return -1;
     }
+    if (s->early_keep) { *why = "KV offload with the early end of prefill steps is not tested"; return -1; }
     const uint32_t cf = pow2_above(2 * host_full_pages), cs = pow2_above(2 * host_swa_pages);
     o->mem[0] = calloc(1, (size_t)cf * 16 + (size_t)host_full_pages * 96);
     o->mem[1] = calloc(1, (size_t)cs * 16 + (size_t)host_swa_pages * 96);

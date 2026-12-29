@@ -7,12 +7,13 @@
 #   make blobs  every served blob this tree and its dependencies (MoE, E2-4a/b, index, heads, hc) provide
 #   make test   CPU suites (planner, builders, executor, offload, serving core) and dry checks
 #   make server dsv41_server (needs blobs at run time: see BLOB_DIRS)
+#   make server-step1 the server with the one-launch decode step, and its nine code objects (step1/)
 NASM  ?= nasm
 export NASM
 FLASH := ..
-BLOB_DIRS := ../hc/hc_build:big_build:gemm_build:opus_build:$(FLASH)/build:$(FLASH)/e24a/build:$(FLASH)/e24b/build:$(FLASH)/build/index:$(FLASH)/build/head
+BLOB_DIRS := ../hc/hc_build:big_build:gemm_build:opus_build:c64_build:$(FLASH)/build:$(FLASH)/e24a/build:$(FLASH)/e24b/build:$(FLASH)/build/index:$(FLASH)/build/head
 
-.PHONY: blobs deps own test server lut
+.PHONY: blobs deps own test server server-step1 lut
 blobs: deps own
 
 # kernels from the other dsv41_flash directories (MoE + loader, persistent MoE, E2-4a/b, index, MQA indexer +
@@ -21,14 +22,14 @@ deps:
 	$(MAKE) -C $(FLASH) kernels NASM_216=$(NASM) NASM_301=$(NASM)
 	$(MAKE) -C $(FLASH)/e24a kernels NASM_216=$(NASM)
 	$(MAKE) -C $(FLASH)/e24b kernels NASM_216=$(NASM)
-	cd $(FLASH) && $(MAKE) -f Index.mk index select query query-weights index-key NASM=$(NASM)
+	cd $(FLASH) && $(MAKE) -f Index.mk index select select-pack select1 query query-weights index-key NASM=$(NASM)
 	cd $(FLASH) && $(MAKE) -f Ksp.mk ksp NASM=$(NASM)
 	cd $(FLASH) && $(MAKE) -f MqaIndexer.mk mqa-indexer indexer-topk NASM=$(NASM)
 	cd $(FLASH) && $(MAKE) -f Head.mk head seed-head NASM=$(NASM)
 	$(MAKE) -C ../hc/hc_test blobs NASM=$(NASM)
 
-# this tree: GEMM and attention from the committed asm, the offload copy kernel, the _big variants
-GEMM_ASM := $(wildcard gemm_build/k_*.asm) $(wildcard opus_build/k_*.asm)
+# this tree: GEMM, attention and the kernels of the c64 switches from the committed asm, the offload copy kernel, the _big variants
+GEMM_ASM := $(wildcard gemm_build/k_*.asm) $(wildcard opus_build/k_*.asm) $(wildcard c64_build/k_*.asm)
 own: $(GEMM_ASM:.asm=.bin)
 	$(MAKE) -C offload blob NASM=$(NASM)
 	NASM=$(NASM) sh big_build/build.sh
@@ -43,13 +44,17 @@ loader/engram_lut.u32: loader/make_engram_lut.py
 
 test:
 	$(MAKE) -C plan test
-	cd $(FLASH) && $(MAKE) -f Index.mk plan-check compression-check select-wide-check NASM=$(NASM)
+	cd $(FLASH) && $(MAKE) -f Index.mk plan-check compression-check select-pack-check select-wide-check NASM=$(NASM)
 	$(MAKE) -C offload test NASM=$(NASM)
-	$(MAKE) -C engine test
+	$(MAKE) -C engine test test-select-pack
 	$(MAKE) -C serve test
+	$(MAKE) -C step1 test
 	$(MAKE) -C ../hc/hc_test libhcseam_cpu.so libarpush_cpu.so
 	$(MAKE) -C gemm_test cpu isa-check
 	$(MAKE) -C big_build test NASM=$(NASM)
 
 server:
 	$(MAKE) -C serve dsv41_server NASM=$(NASM)
+server-step1:
+	$(MAKE) -C step1
+	$(MAKE) -C serve dsv41_server_step1 NASM=$(NASM)

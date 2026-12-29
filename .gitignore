@@ -56,3 +56,5 @@ Thumbs.db
 /arch/gfx1201/engines/qwen4-dflash2/cpu_drafter/test_df_cpu_bridge
 /arch/gfx1100/engines/qwen4ctx/build-f16/
 /arch/gfx1151/engines/qwen4ctx/build-f16/
+arch/gfx1250/engines/dsv41_flash/host/big_build/*.s
+arch/gfx1250/engines/dsv41_flash/host/big_build/*.asm

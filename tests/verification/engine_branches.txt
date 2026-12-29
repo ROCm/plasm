@@ -55,6 +55,7 @@ arch/gfx1201/engines/muse_glimmer/main.asm kfd_sync js fatal_sync
 arch/gfx1201/engines/muse_glimmer/main.asm kfd_sync js fatal_sync
 arch/gfx1201/engines/muse_glimmer/main.asm kfd_sync js fatal_sync
 arch/gfx1201/engines/muse_glimmer/main.asm kfd_sync js fatal_sync
+arch/gfx1201/engines/muse_glimmer/main.asm kfd_sync js fatal_sync
 arch/gfx1201/engines/muse_glimmer/main_tp.asm kfd_mgpu_sync_all js .fail
 arch/gfx1201/engines/muse_glimmer/main_tp.asm kfd_mgpu_sync_all js .sync_fail
 arch/gfx1201/engines/qwen4/dflash2_qwen4.asm kfd_sync js .abs_err

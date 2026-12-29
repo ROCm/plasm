@@ -36,9 +36,17 @@ int dsv41_engine_text_step(Dsv41Engine *e, Dsv41EngineText *x, const char **why)
     const Dsv41TextBatch *t = &x->t;
     if (x->stepped) { *why = "previous text step not finished"; return -1; }
     if (!t->rows || t->rows > e->max_m || !t->batch || t->batch > (t->plain ? DSV41_MAX_RUNS : (uint32_t)DSV41_DRAFT_MAX) ||
-        (t->plain && (!t->seed || t->no_logits)) ||
+        (t->plain && (!t->seed || t->no_logits)) || (t->early_end && !t->no_logits) ||
+        (!!t->keep_runs != !!t->keep_rows) ||
+        (t->keep_runs && (t->early_end || t->plain || t->keep_runs >= t->batch || t->keep_runs < t->verifies ||
+                          t->keep_rows >= t->rows || t->keep_rows < t->verify_rows)) ||
         t->verifies > t->batch || t->seed != !t->verifies || t->verify_rows > t->rows ||
         (!!t->verify_rows != !!t->verifies) || ((t->verify_rows == t->rows) != (t->verifies == t->batch))) { *why = "text batch shape"; return -1; }
+    if (t->keep_runs) {
+        uint32_t sum = 0;
+        for (uint32_t j = 0; j < t->keep_runs; ++j) sum += t->wire.runs[j].width;
+        if (sum != t->keep_rows) { *why = "text keep_rows mismatch"; return -1; }
+    }
     /* Noise rows follow the last accepted input. That prefix is unknown
      * until advance runs. Bound it with the entire candidate run. */
     for (uint32_t j=0; j<t->batch; ++j) {
@@ -60,8 +68,9 @@ int dsv41_engine_text_step(Dsv41Engine *e, Dsv41EngineText *x, const char **why)
         }
         /* DSpark / seed head only. The seed head serves <= 16 run ends (draft_glue refuses more), so a bigger
          * batch (phase 2 verify steps) must not write past seed_end[16] into the next rank's binds */
-        if (!t->plain && t->batch <= sizeof x->d[r].seed_end / sizeof x->d[r].seed_end[0])
-            for (uint32_t j = 0; j < t->batch; ++j) x->d[r].seed_end[j] = t->wire.runs[j].first + t->wire.runs[j].width - 1;
+        const uint32_t sb = t->keep_runs ? t->keep_runs : t->batch;
+        if (!t->plain && sb <= sizeof x->d[r].seed_end / sizeof x->d[r].seed_end[0])
+            for (uint32_t j = 0; j < sb; ++j) x->d[r].seed_end[j] = t->wire.runs[j].first + t->wire.runs[j].width - 1;
         e->index_in[r] = &x->in[r];
         e->index_out[r] = x->out[r];
         memcpy(dsv41_engine_buf(e, r, B_TOKENS), t->tokens, 4ull * t->rows);
@@ -70,15 +79,19 @@ int dsv41_engine_text_step(Dsv41Engine *e, Dsv41EngineText *x, const char **why)
         const uint32_t n = t->verify_rows;
         if (n < t->rows) memcpy((uint32_t *)dsv41_engine_buf(e, r, B_DDEST) + n, t->phys + n, 4ull * (t->rows - n));
     }
+    const uint32_t eff_rows = t->keep_rows ? t->keep_rows : t->rows;
+    const uint32_t eff_seed_batch = t->keep_runs ? t->keep_runs : t->batch;
     e->no_logits = t->no_logits;
+    e->early_end = t->early_end;
+    e->early_end_m = t->keep_rows;
     /* plain: no DSpark; the engine then plans neither the draft append nor the seed head */
-    e->draft_batch = t->plain ? 0 : t->seed ? t->batch : t->verifies;
-    e->draft_rows = !t->plain && t->verifies < t->batch ? t->verify_rows : 0;
+    e->draft_batch = t->plain ? 0 : t->seed ? eff_seed_batch : t->verifies;
+    e->draft_rows = !t->plain && !t->seed && t->verify_rows < eff_rows ? t->verify_rows : 0;
     e->draft_seed_only = (int)t->seed;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const int rc = par ? dsv41_engine_step_copy(e, t->rows, why, wire_copy, x) : dsv41_engine_step(e, t->rows, why);
     if (rc) return rc;
-    x->seed_head = !t->plain && !t->no_logits && t->seed && t->rows > 16 && (e->flags & PL_SEED_HEAD);
+    x->seed_head = !t->plain && !t->no_logits && t->seed && eff_rows > 16 && (e->flags & PL_SEED_HEAD);
     x->stepped = 1;
     return 0;
 }
@@ -94,8 +107,9 @@ int dsv41_engine_text_finish(Dsv41Engine *e, Dsv41EngineText *x, Dsv41TextResult
         rb[r].top_ids = x->t.no_logits ? NULL : dsv41_engine_result(e, rr, B_TOP_IDS);
         if (x->seed_head) {   /* T compact tops -> their run-end rows; other rows are never read for a seed */
             const uint32_t *c = rb[r].top_ids;
+            const uint32_t kr = x->t.keep_runs ? x->t.keep_runs : x->t.batch;
             memset(x->top[r], 0, sizeof x->top[r]);
-            for (uint32_t j = 0; j < x->t.batch; ++j) x->top[r][x->t.wire.runs[j].first + x->t.wire.runs[j].width - 1] = c[j];
+            for (uint32_t j = 0; j < kr; ++j) x->top[r][x->t.wire.runs[j].first + x->t.wire.runs[j].width - 1] = c[j];
             rb[r].top_ids = x->top[r];
         }
         rb[r].keep = x->t.seed ? NULL : dsv41_engine_result(e, rr, B_DKEEP);
