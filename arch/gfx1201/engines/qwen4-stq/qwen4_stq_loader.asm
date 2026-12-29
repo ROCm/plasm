@@ -3729,7 +3729,7 @@ cb_trunk_stq:
     mov r12, rdx
     mov r13, rcx
 
-    ; Check linear_attn.* (GDN -> needs V-head permute!)
+    ; Check linear_attn.* (GDN -> needs V-head permute.)
     mov rdi, r12
     mov rsi, r13
     lea rdx, [s_pfx_lin_attn]
