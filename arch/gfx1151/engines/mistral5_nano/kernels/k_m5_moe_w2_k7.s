@@ -234,7 +234,7 @@ k_m5_moe_w2_k7:
     s_mul_i32           s21, s16, 112
     s_add_u32           s30, s30, s21
 
-    // Zero final output accumulators v36..v39 (for wave = token t)
+    ; Zero v36..v39 (same layout as gfx1201 k_m5_moe_w2_k7.asm).
     v_mov_b32_e32       v36, 0
     v_mov_b32_e32       v37, 0
     v_mov_b32_e32       v38, 0

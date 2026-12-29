@@ -9,8 +9,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import numpy as np
 import fast_dense_oracle as oracle
+import numpy as np
 
 
 def rel_err(a: np.ndarray, b: np.ndarray) -> float:
@@ -34,7 +34,7 @@ def main():
         # Test 1 & 2: N=24, K=384 (G=3, KW=74)
         N1, K1 = 24, 384
         KW1 = oracle.words_for_k(K1)
-        w1 = rng.integers(-2**31, 2**31 - 1, size=(N1, KW1), dtype=np.int32)
+        w1 = rng.integers(-(2**31), 2**31 - 1, size=(N1, KW1), dtype=np.int32)
         sc1 = rng.uniform(0.002, 0.05, size=(1, N1)).astype(np.float32)
         ids1 = np.array([23, 0, 11, 7], dtype=np.uint32)
         w1.tofile(d / "t1_w.bin")
@@ -47,7 +47,7 @@ def main():
         # Test 3: WMMA prefill (M=37, N=152, K=512, k_off_g=4)
         M3, N3, K3 = 37, 152, 512
         KW3 = oracle.words_for_k(K3)
-        w3 = rng.integers(-2**31, 2**31 - 1, size=(N3, KW3), dtype=np.int32)
+        w3 = rng.integers(-(2**31), 2**31 - 1, size=(N3, KW3), dtype=np.int32)
         sc3 = rng.uniform(0.002, 0.04, size=(1, N3)).astype(np.float32)
         x3 = rng.standard_normal((M3, K3)).astype(np.float32)
         w3.tofile(d / "t3_w.bin")
@@ -57,7 +57,7 @@ def main():
         # Test 4: Head screen + verify (N=2048, K=512, B=2)
         N4, K4, B4 = 2048, 512, 2
         KW4 = oracle.words_for_k(K4)
-        w4 = rng.integers(-2**31, 2**31 - 1, size=(N4, KW4), dtype=np.int32)
+        w4 = rng.integers(-(2**31), 2**31 - 1, size=(N4, KW4), dtype=np.int32)
         sc4 = rng.uniform(0.005, 0.03, size=(1, N4)).astype(np.float32)
         # Plant a strong winning direction for each token so 2-bit shortlist hits exact argmax
         x4 = rng.standard_normal((B4, K4)).astype(np.float32) * 0.25

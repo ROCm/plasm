@@ -59,7 +59,7 @@ def main():
     H_max = 512
     topk = 4
     tile_order = 1  # pair_major
-    win_mode = 0    # w16
+    win_mode = 0  # w16
     flags = tile_order | (win_mode << 1)
 
     weights_blob = bytearray()
@@ -100,9 +100,18 @@ def main():
 
         exp_offs += struct.pack(
             "<12I",
-            w1_suh_off, w1_svh_off, w2_suh_off, w2_svh_off,
-            pad_H, n1, n2, w2_slot_off,
-            slot_base_off, w1_direct_off, w2_direct_off, 0,
+            w1_suh_off,
+            w1_svh_off,
+            w2_suh_off,
+            w2_svh_off,
+            pad_H,
+            n1,
+            n2,
+            w2_slot_off,
+            slot_base_off,
+            w1_direct_off,
+            w2_direct_off,
+            0,
         )
 
         # Reference effective dense matrices via stq_oracle.reconstruct_inner
@@ -130,12 +139,15 @@ def main():
     # Decode B=4 test data
     B_dec = 4
     x_dec = (rng.standard_normal((B_dec, L)) * 0.5).astype(np.float32)
-    topk_ids_dec = np.array([
-        [0, 1, 2, 3],
-        [1, 3, 4, 5],
-        [0, 2, 4, 5],
-        [0, 1, 3, 5],
-    ], dtype=np.uint32)
+    topk_ids_dec = np.array(
+        [
+            [0, 1, 2, 3],
+            [1, 3, 4, 5],
+            [0, 2, 4, 5],
+            [0, 1, 3, 5],
+        ],
+        dtype=np.uint32,
+    )
     topk_w_dec = rng.uniform(0.1, 0.5, size=(B_dec, topk)).astype(np.float32)
 
     # Deduplicate (u -> e, mask, slots)
@@ -145,8 +157,8 @@ def main():
         for b in range(B_dec):
             for s in range(topk):
                 if topk_ids_dec[b, s] == e:
-                    m |= (1 << b)
-                    sl |= (s << (4 * b))
+                    m |= 1 << b
+                    sl |= s << (4 * b)
         if m:
             u_ids.append(e)
             u_mask.append(m)
@@ -193,9 +205,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="stq_m5_p1_") as td:
         d = Path(td)
-        (d / "meta.bin").write_bytes(struct.pack(
-            "<10I", n_exp, L, H_max, topk, B_dec, U_dec, M_pf, P_pf, n_tiles, flags
-        ))
+        (d / "meta.bin").write_bytes(
+            struct.pack("<10I", n_exp, L, H_max, topk, B_dec, U_dec, M_pf, P_pf, n_tiles, flags)
+        )
         (d / "pair1_table.bin").write_bytes(pack_pair1_table())
         (d / "weights_blob.bin").write_bytes(weights_blob)
         (d / "exp_offs.bin").write_bytes(exp_offs)
@@ -233,9 +245,12 @@ def main():
                 want_w2[b] += topk_w_dec[b, s] * eval_expert_w2(e, m_vec)
         # Mask compare on active [:pad_H] only
         e_dec_w1 = max(
-            rel_err(got_mid[b, s, :exp_specs[int(topk_ids_dec[b, s])][0]],
-                    want_mid[b, s, :exp_specs[int(topk_ids_dec[b, s])][0]])
-            for b in range(B_dec) for s in range(topk)
+            rel_err(
+                got_mid[b, s, : exp_specs[int(topk_ids_dec[b, s])][0]],
+                want_mid[b, s, : exp_specs[int(topk_ids_dec[b, s])][0]],
+            )
+            for b in range(B_dec)
+            for s in range(topk)
         )
         e_dec_w2 = rel_err(got_w2_sp2, want_w2)
         e_dec_b1 = rel_err(got_b1, want_w2[0])

@@ -371,7 +371,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     36, STQ_WIN_W18_MASK
 .win_done:
 
-    ; Compute W = n >> 1, shifts sh1/sh3/sh5, and per-lane bpermute geometry
+    ; See k_stq_pair1_moe_dn.asm for per-lane shift/bpermute setup.
     R4_S_LSHR_B32        41, 40, R_IMM(1)
     R4_S_SUB_CO_U32      42, 41, R_IMM(1)
     R4_S_LSHR_B32        37, 40, R_IMM(3)
@@ -457,7 +457,7 @@ times (256 - 64) db 0
     R4_S_AND_B32         67, 32, 66
     R4_S_LSHR_B32        68, 32, R_IMM(16)
 
-    ; Single-active-token fast paths
+    ; See k_stq_pair1_moe_dn.asm for single-token fast-path dispatch.
     R4_S_SUB_CO_U32      66, 13, R_IMM(1)
     R4_S_AND_B32         66, 13, 66
     R4_S_CMP_EQ_U32      66, R_IMM(0)

@@ -910,7 +910,9 @@ def lower_gfx11_src(src11: str, rep: dict, lut_off: int | None = None):
     return "\n".join(out) + "\n", rep
 
 
-def translate_one(asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list, nasm: str, llvm_dir: Path, inc_dirs=()):
+def translate_one(
+    asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list, nasm: str, llvm_dir: Path, inc_dirs=()
+):
     k = out_name or asm_path.stem
     edir = asm_path.parent.parent
     sub = asm_path.parent.name
@@ -1121,7 +1123,9 @@ def main():
         ap.error("out_dir and asm_path are required unless --self-test is given")
     nasm = os.environ.get("NASM", "nasm")
     llvm_dir = Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin"))
-    translate_one(Path(a.asm_path).resolve(), Path(a.out_dir).resolve(), a.out_name, a.nasm_def, nasm, llvm_dir, a.inc_dir)
+    translate_one(
+        Path(a.asm_path).resolve(), Path(a.out_dir).resolve(), a.out_name, a.nasm_def, nasm, llvm_dir, a.inc_dir
+    )
 
 
 if __name__ == "__main__":

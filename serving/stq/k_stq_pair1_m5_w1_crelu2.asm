@@ -468,7 +468,7 @@ times (256 - 64) db 0
     R4_S_AND_B32         67, 32, 66
     R4_S_LSHR_B32        68, 32, R_IMM(16)
 
-    ; Dispatch single-active-token fast paths
+    ; See k_stq_pair1_moe_gu.asm for single-token fast-path dispatch.
     R4_S_SUB_CO_U32      66, 13, R_IMM(1)
     R4_S_AND_B32         66, 13, 66
     R4_S_CMP_EQ_U32      66, R_IMM(0)
