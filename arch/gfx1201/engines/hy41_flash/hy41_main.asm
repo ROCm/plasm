@@ -47,8 +47,12 @@ s_default_prompt:   db 'The capital of France is',0
 s_proc_status:      db '/proc/self/status',0
 s_vmhwm_key:        db 'VmHWM:',0
 
-; Hy4.1 chat wrapper strings (fullwidth U+FF5C = EF BD 9C; no_think default for --chat)
+; Hy4.1 chat wrapper strings (fullwidth U+FF5C = EF BD 9C; exact chat_template.jinja no_think)
 s_chat_pre:
+    db '<',0xEF,0xBD,0x9C,'hy_start:opensource',0xEF,0xBD,0x9C,'>system'
+    db '<',0xEF,0xBD,0x9C,'hy_middle:opensource',0xEF,0xBD,0x9C,'>'
+    db '<',0xEF,0xBD,0x9C,'reasoning_mode:opensource',0xEF,0xBD,0x9C,'>reasoning_effort:no_think'
+    db '<',0xEF,0xBD,0x9C,'hy_end:opensource',0xEF,0xBD,0x9C,'>'
     db '<',0xEF,0xBD,0x9C,'hy_start:opensource',0xEF,0xBD,0x9C,'>user'
     db '<',0xEF,0xBD,0x9C,'hy_middle:opensource',0xEF,0xBD,0x9C,'>',0
 s_chat_post:
