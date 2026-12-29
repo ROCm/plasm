@@ -910,7 +910,7 @@ def lower_gfx11_src(src11: str, rep: dict, lut_off: int | None = None):
     return "\n".join(out) + "\n", rep
 
 
-def translate_one(asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list, nasm: str, llvm_dir: Path):
+def translate_one(asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list, nasm: str, llvm_dir: Path, inc_dirs=()):
     k = out_name or asm_path.stem
     edir = asm_path.parent.parent
     sub = asm_path.parent.name
@@ -927,6 +927,9 @@ def translate_one(asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list,
     # 1. Assemble gfx12 blob with NASM
     gfx12_bin = w / "k.gfx12.bin"
     def_flags = [f"-D{d}" for d in nasm_defs]
+    inc_flags = []
+    for inc in inc_dirs:
+        inc_flags.extend(["-I", str(Path(inc).resolve())])
     run(
         [
             nasm,
@@ -935,6 +938,7 @@ def translate_one(asm_path: Path, out_dir: Path, out_name: str, nasm_defs: list,
             *def_flags,
             "-I",
             sub,
+            *inc_flags,
             "-I",
             str(PORT / "toolchain/isa/"),
             "-f",
@@ -1108,6 +1112,7 @@ def main():
     ap.add_argument("asm_path", nargs="?")
     ap.add_argument("--out-name", default="")
     ap.add_argument("--nasm-def", action="append", default=[])
+    ap.add_argument("--inc-dir", action="append", default=[])
     a = ap.parse_args()
     if a.self_test:
         run_self_tests()
@@ -1116,7 +1121,7 @@ def main():
         ap.error("out_dir and asm_path are required unless --self-test is given")
     nasm = os.environ.get("NASM", "nasm")
     llvm_dir = Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin"))
-    translate_one(Path(a.asm_path).resolve(), Path(a.out_dir), a.out_name, a.nasm_def, nasm, llvm_dir)
+    translate_one(Path(a.asm_path).resolve(), Path(a.out_dir).resolve(), a.out_name, a.nasm_def, nasm, llvm_dir, a.inc_dir)
 
 
 if __name__ == "__main__":
