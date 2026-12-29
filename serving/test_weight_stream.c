@@ -40,6 +40,7 @@
 #define WS_FLAG_NO_PROMOTE          4u
 
 #define WS_CFG_ODIRECT              1u
+#define WS_CFG_SLRU                 4u
 
 #define WS_REC_HOST_PERMANENT       1u
 #define WS_REC_ODIRECT_ALIGNED      2u
@@ -1583,6 +1584,123 @@ static void test_prefetch_batch_rollback(void) {
     printf("PASS: test_prefetch_batch_rollback (OOB rec_id + full-pinned pool)\n");
 }
 
+static void test_slru_75_25(void) {
+    /* 2-segment SLRU (75% protected / 25% probationary) scan resistance +
+     * variable-size 2-segment records across strict 2-hop SSD -> Pool B -> Pool A. */
+    const uint32_t N_REC = 28, N_HOST = 12, N_VRAM = 8; /* prot_cap: 9 host, 6 vram */
+    const uint64_t SLOT_B = 8192;
+    char tmpl[] = "/tmp/ws_slru_XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+
+    uint8_t *file_buf = calloc(N_REC, SLOT_B);
+    assert(file_buf);
+    for (uint32_t r = 0; r < N_REC; r++) fill_pattern(file_buf + r * SLOT_B, 1100u + r, (uint32_t)SLOT_B);
+    assert(write(fd, file_buf, N_REC * SLOT_B) == (ssize_t)(N_REC * SLOT_B));
+    free(file_buf);
+
+    uint8_t *host_arena = NULL, *vram_arena = NULL;
+    assert(posix_memalign((void **)&host_arena, 4096, N_HOST * SLOT_B) == 0);
+    assert(posix_memalign((void **)&vram_arena, 4096, N_VRAM * SLOT_B) == 0);
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    uint64_t ptr_tbl[28] = {0};
+    MockCopyQ cq = {0};
+
+    WsConfig cfg = {
+        .mode = WS_MODE_SSD_TO_RAM_TO_VRAM,
+        .n_records = N_REC,
+        .promote_thresh = 1,
+        .ssd_fd = fd,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .ptr_table_gpu = ptr_tbl,
+        .copy_ctx = &cq,
+        .copy_submit = mock_copy_submit,
+        .copy_done = mock_copy_done,
+        .copy_flush = mock_copy_flush,
+        .use_uring = 1,
+        .cfg_flags = WS_CFG_SLRU,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        uint32_t s0 = (r & 1u) ? 3072u : 2048u;
+        uint32_t s1 = (r & 1u) ? 4096u : 2048u;
+        WsRecDesc d = {
+            .seg_off = { r * SLOT_B, r * SLOT_B + 4096u },
+            .seg_len = { s0, s1 },
+            .seg_dst_off = { 0u, s0 },
+        };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+    }
+
+    /* Warm 6 hot records (0..5) twice so all 6 enter the 75% Protected segment of Pool A */
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t r = 0; r < 6; r++) {
+            uint64_t va = 0;
+            assert(ws_prefetch_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM) == 0);
+            assert(ws_wait_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM, &va) == 0);
+            ws_unpin_batch(&ws, &r, 1);
+        }
+    }
+    for (uint32_t r = 0; r < 6; r++) assert(ws.recs[r].vram_slot != WS_NONE);
+
+    /* Cold one-shot scan of 20 records (8..27): all 6 protected records must survive */
+    for (uint32_t r = 8; r < 28; r++) {
+        uint64_t va = 0;
+        assert(ws_prefetch_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM) == 0);
+        assert(ws_wait_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM, &va) == 0);
+        uint32_t s0 = (r & 1u) ? 3072u : 2048u;
+        verify_pattern((const uint8_t *)(uintptr_t)va, 1100u + r, s0);
+        ws_unpin_batch(&ws, &r, 1);
+    }
+    WsStats st_before = {0}, st_after = {0};
+    ws_get_stats(&ws, &st_before);
+    for (uint32_t r = 0; r < 6; r++) {
+        assert(ws.recs[r].vram_slot != WS_NONE);
+        uint64_t va = 0;
+        assert(ws_prefetch_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM) == 0);
+        assert(ws_wait_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM, &va) == 0);
+        ws_unpin_batch(&ws, &r, 1);
+    }
+    ws_get_stats(&ws, &st_after);
+    assert(st_after.vram_hits - st_before.vram_hits == 6);
+    assert(st_after.vram_misses == st_before.vram_misses);
+
+    /* Promote a 7th record (27, currently in probationary) -> demotes oldest protected (0) */
+    uint32_t r27 = 27;
+    uint64_t va27 = 0;
+    assert(ws_prefetch_batch(&ws, &r27, 1, WS_FLAG_FORCE_VRAM) == 0);
+    assert(ws_wait_batch(&ws, &r27, 1, WS_FLAG_FORCE_VRAM, &va27) == 0);
+    ws_unpin_batch(&ws, &r27, 1);
+    /* Two cold scans evict probationary slots (including demoted rec 0), keeping 1..5 & 27 */
+    for (uint32_t r = 6; r <= 7; r++) {
+        uint64_t va = 0;
+        assert(ws_prefetch_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM) == 0);
+        assert(ws_wait_batch(&ws, &r, 1, WS_FLAG_FORCE_VRAM, &va) == 0);
+        ws_unpin_batch(&ws, &r, 1);
+    }
+    assert(ws.recs[0].vram_slot == WS_NONE);
+    for (uint32_t r = 1; r < 6; r++) assert(ws.recs[r].vram_slot != WS_NONE);
+    assert(ws.recs[27].vram_slot != WS_NONE);
+
+    ws_destroy(&ws);
+    close(fd);
+    unlink(tmpl);
+    free(meta);
+    free(host_arena);
+    free(vram_arena);
+    printf("PASS: test_slru_75_25 (75%% protected survived 20-rec cold scan + O(1) demotion)\n");
+}
+
 int main(void) {
     test_mode1_ram_to_vram();
     run_mode2(1, 1); /* 1-seg packed O_DIRECT bank */
@@ -1600,6 +1718,7 @@ int main(void) {
     test_prefetch_h2d_only();
     test_poll_short_read_recovery();
     test_prefetch_batch_rollback();
+    test_slru_75_25();
     printf("ALL WEIGHT STREAM TESTS PASSED!\n");
     return 0;
 }

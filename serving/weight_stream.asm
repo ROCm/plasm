@@ -35,6 +35,14 @@ default rel
 ; (used when WS_FLAG_ALLOW_DIRECT_GTT serves Pool B GTT VA while Pool A H2D is in flight).
 %define WS_REC_PIN_HOST_BIT         0x00000004
 
+; 2-segment SLRU metadata stored in the trailing 32B entry at pool.slots[num_slots].
+; READY slots mark protected membership in WsSlot.io_pending (0=probationary, 1=protected).
+%define WS_SLRU_PROT_TAIL           0
+%define WS_SLRU_PROT_CNT            4
+%define WS_SLRU_PROT_CAP            8
+%define WS_SLRU_ENABLED             12
+%define WS_SLRU_PROTECTED           1
+
 section .text
 
 global ws_meta_size
@@ -56,23 +64,26 @@ global ws_get_stats
 ; Layout inside meta_mem:
 ;   WsRecDesc[n_records]    (n_records * 64)
 ;   WsRecState[n_records]   (n_records * 32)
-;   WsSlot[n_host_slots]    (n_host_slots * 32)
-;   WsSlot[n_vram_slots]    (n_vram_slots * 32)
+;   WsSlot[n_host_slots+1]  ((n_host_slots + 1) * 32; trailing slot holds SLRU header)
+;   WsSlot[n_vram_slots+1]  ((n_vram_slots + 1) * 32; trailing slot holds SLRU header)
 ; ============================================================================
 ws_meta_size:
     mov eax, edi
     mov ecx, esi
     mov r8d, edx
     imul rax, rax, 96               ; n_records * (64 + 32)
-    shl rcx, 5                      ; n_host_slots * 32
-    shl r8, 5                       ; n_vram_slots * 32
+    inc rcx                         ; +1 trailing SLRU header slot for Pool B
+    inc r8                          ; +1 trailing SLRU header slot for Pool A
+    shl rcx, 5                      ; (n_host_slots + 1) * 32
+    shl r8, 5                       ; (n_vram_slots + 1) * 32
     add rax, rcx
     add rax, r8
     ret
 
 ; ============================================================================
 ; Internal: ws_lru_remove(WsPool *pool [rdi], u32 slot_idx [esi])
-; Unlinks a READY slot from pool's intrusive doubly-linked LRU list.
+; Unlinks a READY slot from pool's intrusive doubly-linked list and updates
+; 2-segment SLRU protected boundary if enabled.
 ; ============================================================================
 ws_lru_remove:
     mov r8, [rdi + WsPool.slots]
@@ -81,6 +92,20 @@ ws_lru_remove:
     lea r9, [r8 + rax]              ; r9 = &slots[slot_idx]
     mov ecx, [r9 + WsSlot.lru_prev]
     mov edx, [r9 + WsSlot.lru_next]
+    ; Update SLRU protected tracking if enabled and slot was protected
+    mov eax, [rdi + WsPool.num_slots]
+    shl rax, 5
+    lea r10, [r8 + rax]             ; r10 = &slru_meta
+    cmp dword [r10 + WS_SLRU_ENABLED], 0
+    je .rm_unlink
+    cmp dword [r9 + WsSlot.io_pending], WS_SLRU_PROTECTED
+    jne .rm_unlink
+    mov dword [r9 + WsSlot.io_pending], 0
+    dec dword [r10 + WS_SLRU_PROT_CNT]
+    cmp [r10 + WS_SLRU_PROT_TAIL], esi
+    jne .rm_unlink
+    mov [r10 + WS_SLRU_PROT_TAIL], ecx
+.rm_unlink:
     cmp ecx, WS_NONE
     je .rm_is_head
     mov eax, ecx
@@ -107,10 +132,10 @@ ws_lru_remove:
     ret
 
 ; ============================================================================
-; Internal: ws_lru_push_head(WsPool *pool [rdi], u32 slot_idx [esi])
-; Inserts slot_idx at MRU head of pool's LRU list.
+; Internal: ws_lru_push_mru(WsPool *pool [rdi], u32 slot_idx [esi])
+; Inserts slot_idx unconditionally at lru_head.
 ; ============================================================================
-ws_lru_push_head:
+ws_lru_push_mru:
     mov r8, [rdi + WsPool.slots]
     mov eax, esi
     shl rax, 5
@@ -119,26 +144,107 @@ ws_lru_push_head:
     mov dword [r9 + WsSlot.lru_prev], WS_NONE
     mov [r9 + WsSlot.lru_next], ecx
     cmp ecx, WS_NONE
-    je .ph_empty
+    je .pm_empty
     mov eax, ecx
     shl rax, 5
     mov [r8 + rax + WsSlot.lru_prev], esi
     mov [rdi + WsPool.lru_head], esi
     ret
-.ph_empty:
+.pm_empty:
     mov [rdi + WsPool.lru_head], esi
     mov [rdi + WsPool.lru_tail], esi
     ret
 
 ; ============================================================================
+; Internal: ws_lru_push_head(WsPool *pool [rdi], u32 slot_idx [esi])
+; Pure LRU: inserts at lru_head.
+; 2-segment SLRU: inserts at probationary head (immediately after prot_tail).
+; ============================================================================
+ws_lru_push_head:
+    mov r8, [rdi + WsPool.slots]
+    mov eax, [rdi + WsPool.num_slots]
+    shl rax, 5
+    lea r10, [r8 + rax]             ; r10 = &slru_meta
+    cmp dword [r10 + WS_SLRU_ENABLED], 0
+    je ws_lru_push_mru
+    mov eax, esi
+    shl rax, 5
+    lea r9, [r8 + rax]
+    mov dword [r9 + WsSlot.io_pending], 0 ; probationary
+    mov ecx, [r10 + WS_SLRU_PROT_TAIL]
+    cmp ecx, WS_NONE
+    je ws_lru_push_mru              ; no protected entries yet -> list head IS probationary head
+    ; Insert slot_idx right after prot_tail (ecx)
+    mov eax, ecx
+    shl rax, 5
+    mov edx, [r8 + rax + WsSlot.lru_next] ; old probationary head (or WS_NONE)
+    mov [r9 + WsSlot.lru_prev], ecx
+    mov [r9 + WsSlot.lru_next], edx
+    mov [r8 + rax + WsSlot.lru_next], esi
+    cmp edx, WS_NONE
+    je .ph_new_tail
+    mov eax, edx
+    shl rax, 5
+    mov [r8 + rax + WsSlot.lru_prev], esi
+    ret
+.ph_new_tail:
+    mov [rdi + WsPool.lru_tail], esi
+    ret
+
+; ============================================================================
 ; Internal: ws_lru_touch(WsPool *pool [rdi], u32 slot_idx [esi])
-; Moves an already-linked READY slot to MRU head.
+; Pure LRU: moves slot_idx to lru_head.
+; 2-segment SLRU: promotes probationary -> protected MRU head (demoting
+; prot_tail to probationary head if prot_cnt > 75% capacity), or refreshes
+; an already-protected slot to protected MRU head.
 ; ============================================================================
 ws_lru_touch:
+    mov r8, [rdi + WsPool.slots]
+    mov eax, [rdi + WsPool.num_slots]
+    shl rax, 5
+    lea r10, [r8 + rax]
+    cmp dword [r10 + WS_SLRU_ENABLED], 0
+    jne .touch_slru
     cmp [rdi + WsPool.lru_head], esi
     je .touch_done
     call ws_lru_remove
-    call ws_lru_push_head
+    call ws_lru_push_mru
+    ret
+.touch_slru:
+    ; Fast-path: already protected MRU head
+    cmp [rdi + WsPool.lru_head], esi
+    jne .slru_move
+    mov eax, esi
+    shl rax, 5
+    cmp dword [r8 + rax + WsSlot.io_pending], WS_SLRU_PROTECTED
+    je .touch_done
+.slru_move:
+    call ws_lru_remove
+    call ws_lru_push_mru
+    mov r8, [rdi + WsPool.slots]
+    mov eax, esi
+    shl rax, 5
+    mov dword [r8 + rax + WsSlot.io_pending], WS_SLRU_PROTECTED
+    mov eax, [rdi + WsPool.num_slots]
+    shl rax, 5
+    lea r10, [r8 + rax]
+    inc dword [r10 + WS_SLRU_PROT_CNT]
+    cmp dword [r10 + WS_SLRU_PROT_TAIL], WS_NONE
+    jne .slru_chk_cap
+    mov [r10 + WS_SLRU_PROT_TAIL], esi
+    ret
+.slru_chk_cap:
+    mov eax, [r10 + WS_SLRU_PROT_CNT]
+    cmp eax, [r10 + WS_SLRU_PROT_CAP]
+    jbe .touch_done
+    ; Demote prot_tail to probationary head in O(1) without unlinking
+    mov ecx, [r10 + WS_SLRU_PROT_TAIL]
+    mov eax, ecx
+    shl rax, 5
+    mov dword [r8 + rax + WsSlot.io_pending], 0
+    mov edx, [r8 + rax + WsSlot.lru_prev]
+    mov [r10 + WS_SLRU_PROT_TAIL], edx
+    dec dword [r10 + WS_SLRU_PROT_CNT]
 .touch_done:
     ret
 
@@ -589,6 +695,7 @@ ws_init:
     mov [rbx + WsEngine.pool_host + WsPool.num_slots], eax
     mov dword [rbx + WsEngine.pool_host + WsPool.lru_head], WS_NONE
     mov dword [rbx + WsEngine.pool_host + WsPool.lru_tail], WS_NONE
+    inc rax                         ; +1 trailing SLRU metadata slot
     shl rax, 5
     add r13, rax
 
@@ -638,6 +745,21 @@ ws_init:
     add r8, WsSlot_size
     dec ecx
     jnz .hs_init
+    ; Pool B SLRU header (see WS_SLRU_* above)
+    mov dword [r8 + WS_SLRU_PROT_TAIL], WS_NONE
+    mov dword [r8 + WS_SLRU_PROT_CNT], 0
+    mov eax, [rbx + WsEngine.pool_host + WsPool.num_slots]
+    lea eax, [eax + eax*2]
+    shr eax, 2                      ; prot_cap = (num_slots * 3) / 4
+    mov [r8 + WS_SLRU_PROT_CAP], eax
+    xor edx, edx
+    test dword [rbx + WsEngine.cfg_flags], WS_CFG_SLRU
+    jz .hs_slru_st
+    test eax, eax
+    jz .hs_slru_st
+    mov edx, 1
+.hs_slru_st:
+    mov [r8 + WS_SLRU_ENABLED], edx
 
     ; Initialize Pool A slots if enabled
     mov ecx, [rbx + WsEngine.pool_vram + WsPool.num_slots]
@@ -655,6 +777,21 @@ ws_init:
     add r8, WsSlot_size
     dec ecx
     jnz .vs_init
+    ; Pool A SLRU header (see WS_SLRU_* above)
+    mov dword [r8 + WS_SLRU_PROT_TAIL], WS_NONE
+    mov dword [r8 + WS_SLRU_PROT_CNT], 0
+    mov eax, [rbx + WsEngine.pool_vram + WsPool.num_slots]
+    lea eax, [eax + eax*2]
+    shr eax, 2
+    mov [r8 + WS_SLRU_PROT_CAP], eax
+    xor edx, edx
+    test dword [rbx + WsEngine.cfg_flags], WS_CFG_SLRU
+    jz .vs_slru_st
+    test eax, eax
+    jz .vs_slru_st
+    mov edx, 1
+.vs_slru_st:
+    mov [r8 + WS_SLRU_ENABLED], edx
 
 .try_uring:
     ; Enable O_DIRECT alignment handling if WS_CFG_ODIRECT set or any fd has O_DIRECT
