@@ -46,6 +46,11 @@
 %define STQ_PAIR1_ROWS          21
 %define STQ_PAIR1_GPU_BYTES     (STQ_PAIR1_ROWS * 16)
 
+%define STQ_PAIR1_W18_V3_N_LO      32
+%define STQ_PAIR1_W18_V3_N_HI      80
+%define STQ_PAIR1_W18_V3_ROWS      25
+%define STQ_PAIR1_W18_V3_GPU_BYTES (STQ_PAIR1_W18_V3_ROWS * 16)
+
 %define STQ_SPEC1_N_LO          16
 %define STQ_SPEC1_N_HI          128
 %define STQ_SPEC1_ROWS          57
@@ -104,6 +109,64 @@
     dd 0xE2C7FC0D, 13, 0x8F408FA0, 0x8F118FC9   ; n=60 (rot=19)
     dd 0xE2C7FC0D, 13, 0x8F408FA0, 0x8F118FC9   ; n=62 (rot=19)
     dd 0xE2C7FC0D, 13, 0x8F408FA0, 0x8F118FC9   ; n=64 (rot=19)
+%endmacro
+
+; Canonical PAIR1 W18 v3 rows: {mult, rot, mask0, mask1} for n = 32..80 (digest 9ed5fd49)
+%macro STQ_EMIT_PAIR1_W18_V3_TABLE 0
+    dd 0x46E6161F, 19, 0x8F9A8E6E, 0x8E258FFE   ; n=32
+    dd 0x46E6161F, 19, 0x8F9A8E6E, 0x8E258FFE   ; n=34
+    dd 0x88204307, 19, 0x8FB58E56, 0x8E0A8FFE   ; n=36
+    dd 0x88204307, 19, 0x8FB48E56, 0x8E0B8FFE   ; n=38
+    dd 0x8A794117, 19, 0x8FB48E4E, 0x8E1B8FFE   ; n=40
+    dd 0xCA214107, 19, 0x8F908EC6, 0x8E228FFE   ; n=42
+    dd 0xCA214107, 19, 0x8F928E8E, 0x8E2D8FFE   ; n=44
+    dd 0xCA214107, 19, 0x8F928E8E, 0x8E2D8FFE   ; n=46
+    dd 0xCA214107, 19, 0x8FD48ECA, 0x8E6F8FFA   ; n=48
+    dd 0xA28A40F1, 19, 0x8F408FA0, 0x8F118FC9   ; n=50
+    dd 0xA28A40F1, 19, 0x8F408FA0, 0x8F118FC9   ; n=52
+    dd 0xA28A40F1, 19, 0x8F408FA0, 0x8F118FC9   ; n=54
+    dd 0xE6CE3F17, 19, 0x8F6E8F58, 0x8EAF8FBC   ; n=56
+    dd 0x866395E5, 19, 0x8F538FA0, 0x8F068FC9   ; n=58
+    dd 0xEA457C6D, 19, 0x8F408FA0, 0x8F118FC9   ; n=60
+    dd 0x9BDE15B9, 19, 0x8F408FA8, 0x8F118FC1   ; n=62
+    dd 0x9BDE15B9, 19, 0x8F408FA8, 0x8F118FC1   ; n=64
+    dd 0x9BDE15B9, 19, 0x8F508FAA, 0x8F018FC3   ; n=66
+    dd 0x9BDE15B9, 19, 0x8F408FA8, 0x8F118FC1   ; n=68
+    dd 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89   ; n=70
+    dd 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89   ; n=72
+    dd 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89   ; n=74
+    dd 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89   ; n=76
+    dd 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89   ; n=78
+    dd 0xE2C7CE0D, 19, 0x8F428FB0, 0x8F118FE1   ; n=80
+%endmacro
+
+; GPU-ready PAIR1 W18 v3 rows: {mult, (32 - rot) & 31, mask0, mask1} for n = 32..80
+%macro STQ_EMIT_PAIR1_W18_V3_GPU_TABLE 0
+    dd 0x46E6161F, 13, 0x8F9A8E6E, 0x8E258FFE   ; n=32 (rot=19)
+    dd 0x46E6161F, 13, 0x8F9A8E6E, 0x8E258FFE   ; n=34 (rot=19)
+    dd 0x88204307, 13, 0x8FB58E56, 0x8E0A8FFE   ; n=36 (rot=19)
+    dd 0x88204307, 13, 0x8FB48E56, 0x8E0B8FFE   ; n=38 (rot=19)
+    dd 0x8A794117, 13, 0x8FB48E4E, 0x8E1B8FFE   ; n=40 (rot=19)
+    dd 0xCA214107, 13, 0x8F908EC6, 0x8E228FFE   ; n=42 (rot=19)
+    dd 0xCA214107, 13, 0x8F928E8E, 0x8E2D8FFE   ; n=44 (rot=19)
+    dd 0xCA214107, 13, 0x8F928E8E, 0x8E2D8FFE   ; n=46 (rot=19)
+    dd 0xCA214107, 13, 0x8FD48ECA, 0x8E6F8FFA   ; n=48 (rot=19)
+    dd 0xA28A40F1, 13, 0x8F408FA0, 0x8F118FC9   ; n=50 (rot=19)
+    dd 0xA28A40F1, 13, 0x8F408FA0, 0x8F118FC9   ; n=52 (rot=19)
+    dd 0xA28A40F1, 13, 0x8F408FA0, 0x8F118FC9   ; n=54 (rot=19)
+    dd 0xE6CE3F17, 13, 0x8F6E8F58, 0x8EAF8FBC   ; n=56 (rot=19)
+    dd 0x866395E5, 13, 0x8F538FA0, 0x8F068FC9   ; n=58 (rot=19)
+    dd 0xEA457C6D, 13, 0x8F408FA0, 0x8F118FC9   ; n=60 (rot=19)
+    dd 0x9BDE15B9, 13, 0x8F408FA8, 0x8F118FC1   ; n=62 (rot=19)
+    dd 0x9BDE15B9, 13, 0x8F408FA8, 0x8F118FC1   ; n=64 (rot=19)
+    dd 0x9BDE15B9, 13, 0x8F508FAA, 0x8F018FC3   ; n=66 (rot=19)
+    dd 0x9BDE15B9, 13, 0x8F408FA8, 0x8F118FC1   ; n=68 (rot=19)
+    dd 0xE4C7CE0D, 13, 0x8F408FB2, 0x8F918F89   ; n=70 (rot=19)
+    dd 0xE4C7CE0D, 13, 0x8F408FB2, 0x8F918F89   ; n=72 (rot=19)
+    dd 0xE4C7CE0D, 13, 0x8F408FB2, 0x8F918F89   ; n=74 (rot=19)
+    dd 0xE4C7CE0D, 13, 0x8F408FB2, 0x8F918F89   ; n=76 (rot=19)
+    dd 0xE4C7CE0D, 13, 0x8F408FB2, 0x8F918F89   ; n=78 (rot=19)
+    dd 0xE2C7CE0D, 13, 0x8F428FB0, 0x8F118FE1   ; n=80 (rot=19)
 %endmacro
 
 ; spec1-w15 rows: {mult, mask} for n = 16, 18, ..., 128 (digest 37f72431)
