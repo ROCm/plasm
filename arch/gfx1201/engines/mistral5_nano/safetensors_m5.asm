@@ -34,6 +34,8 @@ extern kfd_mgpu_sync_all
 extern k_vram_copy
 extern kfd_print_str
 extern kfd_print_hex64
+extern m5_probe_config
+extern m5_stq_load_model
 
 %ifndef SYS_pread64
 %define SYS_pread64     17
@@ -150,9 +152,9 @@ ckpt_to_layer:
     db 29, -1, 30, -1, 31, -1, 32, -1, 33, 34, -1, 35
     db -1, 36, -1, 37, 38, -1, 39, -1, 40, 41, 42, 43
 
-; Grouped layer (0..44) -> flags (M5_HAS_*)
-global g_m5_layer_flags
-g_m5_layer_flags:
+; Grouped layer (0..44) -> flags (M5_HAS_*, Nano static default)
+global ro_m5_layer_flags
+ro_m5_layer_flags:
     db M5_HAS_GDP, M5_HAS_DENSE, M5_HAS_GDP, M5_HAS_DENSE, M5_HAS_GDP
     db (M5_HAS_DSA | M5_HAS_MOE), (M5_HAS_GDP | M5_HAS_MOE), (M5_HAS_GDP | M5_HAS_MOE), M5_HAS_GDP
     db (M5_HAS_DSA | M5_HAS_MOE), (M5_HAS_GDP | M5_HAS_MOE), (M5_HAS_GDP | M5_HAS_MOE), (M5_HAS_GDP | M5_HAS_MOE), M5_HAS_GDP
@@ -354,10 +356,13 @@ align 16
 global g_m5_layers
 global g_m5_globals
 global g_m5_tp
+global g_m5_cfg
+global g_m5_layer_flags
 global g_m5_tok_i8_host
 global g_m5_tok_sc_host
 global g_ws_no_stream
 global g_ws_vram_gb_opt
+global g_ws_ram_gb_opt
 global g_ws_active
 global g_ws_pool_a_slots
 global g_ws_pool_a_va
@@ -367,13 +372,15 @@ global g_ws_ptr_table
 g_m5_tp:            resd 1
 g_ws_no_stream:     resd 1
 g_ws_vram_gb_opt:   resd 1
+g_ws_ram_gb_opt:    resd 1
 g_ws_active:        resd 1
 g_ws_pool_a_slots:  resd 1
-                    resd 1
 g_ws_pool_a_va:     resq 1
 g_ws_pool_b_va:     resq 1
 g_ws_ptr_table:     resq 1
-g_m5_layers:        resb M5_MAX_TP * M5_N_TOTAL_LAYERS * M5LayerGPU_size
+g_m5_cfg:           resb M5Config_size
+g_m5_layer_flags:   resb M5_MAX_TOTAL_LAYERS
+g_m5_layers:        resb M5_MAX_TP * M5_MAX_TOTAL_LAYERS * M5LayerGPU_size
 g_m5_globals:       resb M5_MAX_TP * M5GlobalGPU_size
 g_m5_tok_i8_host:   resq 1
 g_m5_tok_sc_host:   resq 1
@@ -2024,7 +2031,7 @@ upload_moe_slot_parallel:
 
     ; dst_vram = g_m5_layers[rk][layer_idx].(layer_field_off) + dst_off
     mov eax,ebx
-    imul rax,rax,M5_N_TOTAL_LAYERS
+    imul rax,rax,M5_MAX_TOTAL_LAYERS
     add rax,[rsp+32]            ; + layer_idx (+8)
     imul rax,rax,M5LayerGPU_size
     lea rdx,[g_m5_layers]
@@ -2517,6 +2524,20 @@ upload_all_moe_parallel:
 ;   weight_vram_budget: max VRAM bytes per rank for trunk+MoE (0 = unlimited)
 ; ----------------------------------------------------------------------------
 m5_load_model:
+    cmp dword [g_m5_cfg + M5Config.dim],0
+    jne .cfg_probed
+    push rdi
+    push rsi
+    push rdx
+    call m5_probe_config
+    pop rdx
+    pop rsi
+    pop rdi
+.cfg_probed:
+    cmp dword [g_m5_cfg + M5Config.is_stq],0
+    je .legacy_exl3
+    jmp m5_stq_load_model
+.legacy_exl3:
     push rbx
     push rbp
     push r12
@@ -2837,7 +2858,7 @@ m5_load_model:
     lea rax,[h_layers]
     add r15,rax             ; r15 = &h_layers[L]
 
-    imul rax,rbx,M5_N_TOTAL_LAYERS
+    imul rax,rbx,M5_MAX_TOTAL_LAYERS
     add rax,r14
     imul r13,rax,M5LayerGPU_size
     lea rax,[g_m5_layers]

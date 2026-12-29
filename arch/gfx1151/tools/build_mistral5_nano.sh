@@ -85,6 +85,19 @@ NASM="$NASM" LLVM="$LLVM" python3 -I "$M5_GFX11/translate_pf_wmma.py" "$WORK/pf_
 NASM="$NASM" LLVM="$LLVM" python3 -I "$M5_GFX11/translate_pf_wmma.py" "$WORK/pf_wmma" "$M5_GFX12/kernels/k_m5_pf_dsa_flash.asm"
 cp "$WORK/pf_wmma/bin/"*.bin "$KBIN/"
 
+echo "=== [4a/5] Building & translating 12 FAST6-G1 + STQ PAIR1 kernels -> gfx1151 ==="
+make -C "$PORT/serving/fast_dense" NASM="$NASM" LLVM="$LLVM" verify-gfx1151
+make -C "$PORT/serving/stq" NASM="$NASM" LLVM="$LLVM" verify-gfx1151
+for k in k_fast6_g1_dequant_rows k_fast6_g1_gemv k_fast6_g1_quant_x \
+         k_fast6_g1_pf_wmma k_fast6_g1_build_head_2bit k_fast6_g1_head_verify; do
+  cp "$PORT/serving/fast_dense/build/gfx1151/$k.bin" "$KBIN/$k.bin"
+done
+for k in k_stq_head_screen_2bit k_stq_head_pick_toph \
+         k_stq_pair1_m5_w1_crelu2 k_stq_pair1_m5_w2 \
+         k_stq_pair1_m5_pf_w1_crelu2 k_stq_pair1_m5_pf_w2; do
+  cp "$PORT/serving/stq/build/gfx1151/$k.bin" "$KBIN/$k.bin"
+done
+
 echo "=== [4b/5] Verifying ALL gfx1151 blobs via llvm-objdump --mcpu=gfx1151 ==="
 for b in "$KBIN"/*.bin; do
   python3 -I - "$b" "$MC" "$OBJDUMP" << 'PY'
@@ -122,7 +135,7 @@ printf '\n%%define KFD_MGPU_ALL_VISIBLE (1 << 31)\n' >> "$B/kfd_consts.inc"
 cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$B/kfd.asm"
 cp "$M5_GFX11/kfd_mgpu_tp1_gfx1151.asm" "$B/kfd_mgpu.asm"
 
-cp "$M5_GFX12/m5_consts.inc" "$M5_GFX12/main.asm" "$M5_GFX12/safetensors_m5.asm" \
+cp "$M5_GFX12/m5_consts.inc" "$M5_GFX12/main.asm" "$M5_GFX12/safetensors_m5.asm" "$M5_GFX12/safetensors_m5_stq.asm" \
    "$M5_GFX12/test_exl3_kernels.asm" "$M5_GFX12/test_exl3_kernels.py" \
    "$M5_GFX12/test_nonlin_kernels.asm" "$M5_GFX12/test_nonlin_kernels.py" \
    "$M5_GFX12/test_pf_kernels.asm" "$M5_GFX12/test_pf_kernels.py" \
@@ -145,13 +158,14 @@ W=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs "-DM5_MAX_SEQ=$MAX
 "$NASM" -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I"$PORT/serving" -f elf64 "$PORT/serving/weight_stream.asm" -o build/weight_stream.o
 "$NASM" -DWS_KFD_MGPU -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I"$PORT/serving" -f elf64 "$PORT/serving/ws_kfd_copy.asm" -o build/ws_kfd_copy.o
 "$NASM" "${W[@]}" -I.. -I"$PORT/serving" -I. -f elf64 safetensors_m5.asm -o build/safetensors_m5.o
+"$NASM" "${W[@]}" -I.. -I"$PORT/serving" -I"$PORT/serving/fast_dense" -I"$PORT/serving/stq" -I. -f elf64 safetensors_m5_stq.asm -o build/safetensors_m5_stq.o
 "$NASM" "${W[@]}" -I.. -I"$PORT/serving" -I. -f elf64 main.asm -o build/main.o
 "$NASM" "${W[@]}" -DSERVE_STDIN -I.. -I"$PORT/serving" -I. -f elf64 main.asm -o build/main_serve.o
 
 ld -static -nostdlib -z noexecstack -o build/mistral5_nano_gfx1151 \
-  build/main.o build/safetensors_m5.o build/kfd_mgpu.o build/kfd.o build/weight_stream.o build/ws_kfd_copy.o
+  build/main.o build/safetensors_m5.o build/safetensors_m5_stq.o build/kfd_mgpu.o build/kfd.o build/weight_stream.o build/ws_kfd_copy.o
 ld -static -nostdlib -z noexecstack -o build/mistral5_nano_gfx1151_serve \
-  build/main_serve.o build/safetensors_m5.o build/kfd_mgpu.o build/kfd.o build/weight_stream.o build/ws_kfd_copy.o
+  build/main_serve.o build/safetensors_m5.o build/safetensors_m5_stq.o build/kfd_mgpu.o build/kfd.o build/weight_stream.o build/ws_kfd_copy.o
 
 "$NASM" "${W[@]}" -I.. -I. -f elf64 test_exl3_kernels.asm -o build_ktest/test_exl3_kernels.o
 ld -static -nostdlib -z noexecstack -o build_ktest/test_exl3_kernels_gfx1151 \

@@ -83,6 +83,7 @@ arch/gfx1201/engines/mistral5_nano/main.asm kfd_mgpu_sync_all js .sync_err
 arch/gfx1201/engines/mistral5_nano/main.asm kfd_mgpu_sync_all js .sync_err
 arch/gfx1201/engines/mistral5_nano/main.asm kfd_mgpu_sync_all js .sync_err
 arch/gfx1201/engines/mistral5_nano/main.asm kfd_mgpu_sync_all js .sync_err
+arch/gfx1201/engines/mistral5_nano/main.asm kfd_mgpu_sync_all js .wse_sync_err
 arch/gfx1201/engines/mistral5_nano/safetensors_m5.asm kfd_mgpu_sync_all js .uerr
 arch/gfx1201/engines/mistral5_nano/safetensors_m5.asm kfd_mgpu_sync_all js .berr
 arch/gfx1201/engines/mistral5_nano/safetensors_m5.asm kfd_mgpu_sync_all js .sb_err

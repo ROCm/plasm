@@ -16,8 +16,8 @@
 ;   +0x18: u32 split_stride  (bytes between splits)
 ;   +0x1C: u32 flags         (bit 0: bf16r, bit 1: clamped_relu2, bit 2: add_half)
 ;   +0x20: u64 add_ptr       (optional f32[B, 1536] or f32[B, 3072] to add)
-;   +0x28: u32 add_mode      (1=rank0 lo1536 of 3072, 2=rank1 hi1536 of 3072, 3=full 3072)
-;   +0x2C: u32 reserved
+;   +0x28: u32 add_mode      (1=rank0 lo half, 2=rank1 hi half, 3=full row)
+;   +0x2C: u32 row_D         (0 -> 3072; Flash uses 5632)
 ; Launch: block_x = 64, grid_x = ((total_f32 + 255) / 256) * 64, lds_bytes = 0
 ; VGPRs: 16 (v0..v15)
 ; ============================================================================
@@ -66,11 +66,11 @@ times (256 - 64) db 0
     R4_S_AND_B32         12, 11, R_IMM(4)
     R4_S_CMP_EQ_U32      12, R_IMM(0)
     R4_S_CBRANCH_SCC1    .chk_crelu
-    R4_S_LOAD_B128       16, 0, 32                  ; s[16:17]=add_ptr, s18=add_mode
+    R4_S_LOAD_B128       16, 0, 32                  ; s[16:17]=add_ptr, s18=add_mode, s19=row_D
     R4_S_WAIT_KMCNT      0
     R4_S_CMP_EQ_U32      18, R_IMM(3)
     R4_S_CBRANCH_SCC0    .add_tp2
-    ; TP=1 full 3072 add at byte_off = v1
+    ; TP=1 full row add at byte_off = v1
     R4_GLOBAL_LOAD_B128  8, 1, 16, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_ADD_F32_E32     4, R_VSRC(4), 8
@@ -79,27 +79,35 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     7, R_VSRC(7), 11
     R4_S_BRANCH          .chk_crelu
 .add_tp2:
-    ; Each row of 3072 floats = 12 WGs (0..5 = lo1536, 6..11 = hi1536).
-    ; row = wg_id / 12 = ((wg_id >> 2) * 0x55555556) >> 32 (exact for wg_id < 96)
-    R4_S_LSHR_B32        19, 2, R_IMM(2)
-    R4_COLL_S_MUL_HI_U32_LIT 19, 19, 0x55555556     ; s19 = row
-    R4_S_MUL_I32         20, 19, R_IMM(12)
-    R4_S_SUB_CO_U32      20, 2, 20                  ; s20 = col_wg (0..11)
+    ; Compute row_wgs = (row_D ? row_D : 3072) / 256, half_wgs = row_wgs / 2
+    R4_S_CMP_EQ_U32      19, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .add_d_ok
+    R4_S_MOV_B32_LIT     19, 3072
+.add_d_ok:
+    R4_S_LSHR_B32        22, 19, R_IMM(8)           ; s22 = row_wgs (12 Nano / 22 Flash)
+    R4_S_LSHR_B32        23, 22, R_IMM(1)           ; s23 = half_wgs (6 Nano / 11 Flash)
+    R4_S_MOV_B32         20, 2                      ; s20 = wg_id (rem)
+    R4_S_MOV_B32         21, R_IMM(0)               ; s21 = row
+.add_div_lp:
+    R4_S_CMP_GE_U32      20, 22
+    R4_S_CBRANCH_SCC0    .add_div_dn
+    R4_S_SUB_CO_U32      20, 20, 22
+    R4_S_ADD_CO_U32      21, 21, R_IMM(1)
+    R4_S_BRANCH          .add_div_lp
+.add_div_dn:
     R4_S_CMP_EQ_U32      18, R_IMM(1)
     R4_S_CBRANCH_SCC0    .add_hi
-    ; mode 1 (rank 0): active iff col_wg < 6
-    R4_S_CMP_LT_U32      20, R_IMM(6)
+    R4_S_CMP_LT_U32      20, 23
     R4_S_CBRANCH_SCC0    .chk_crelu
     R4_S_BRANCH          .add_do
 .add_hi:
-    ; mode 2 (rank 1): active iff col_wg >= 6
-    R4_S_CMP_GE_U32      20, R_IMM(6)
+    R4_S_CMP_GE_U32      20, 23
     R4_S_CBRANCH_SCC0    .chk_crelu
-    R4_S_SUB_CO_U32      20, 20, R_IMM(6)           ; local col_wg (0..5)
+    R4_S_SUB_CO_U32      20, 20, 23
 .add_do:
-    ; add_byte_off = row * 6144 + (col_wg * 64 + tid) * 16
-    R4_S_MOV_B32_LIT     21, 6144
-    R4_S_MUL_I32         19, 19, 21                 ; row * 6144
+    ; add_byte_off = row * (row_D * 2) + (col_wg * 64 + tid) * 16
+    R4_S_LSHL_B32        19, 19, R_IMM(1)           ; row_D * 2 = half_row_bytes
+    R4_S_MUL_I32         19, 21, 19
     R4_S_LSHL_B32        20, 20, R_IMM(10)          ; col_wg * 1024
     R4_S_ADD_CO_U32      19, 19, 20
     R4_V_LSHLREV_B32_E32 2, R_IMM(4), 0             ; tid * 16

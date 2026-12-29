@@ -607,7 +607,8 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      54, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m1_wld_wait
     R4_S_MOV_B32_LIT     55, 0x3C3504F3             ; 1 / (8 * sqrt(128))
-    R4_S_LOAD_B128       50, 6, 16                  ; w_idx[tok, 4..7]
+    R4_S_LOAD_B64        50, 6, 16                  ; w_idx[tok, 4..5]
+    R4_S_LOAD_B64        52, 6, 24                  ; w_idx[tok, 6..7]
     R4_GLOBAL_LOAD_B32   6, 2, 4, 2048
     R4_GLOBAL_LOAD_B32   7, 2, 4, 3072
 .m1_wld_wait:
