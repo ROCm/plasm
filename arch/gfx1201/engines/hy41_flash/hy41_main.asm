@@ -47,10 +47,18 @@ s_default_prompt:   db 'The capital of France is',0
 s_proc_status:      db '/proc/self/status',0
 s_vmhwm_key:        db 'VmHWM:',0
 
-; Hy4.1 chat wrapper strings (reasoning_effort=no_think by default for --chat)
-s_chat_pre:         db '<|hy_start|>user<|hy_middle|>',0
-s_chat_post:        db '<|hy_end|><|hy_start|>assistant<|hy_middle|><|think_begin|><|think_end|>',0
-s_hy_end_str:       db '<|hy_end|>',0
+; Hy4.1 chat wrapper strings (fullwidth U+FF5C = EF BD 9C; no_think default for --chat)
+s_chat_pre:
+    db '<',0xEF,0xBD,0x9C,'hy_start:opensource',0xEF,0xBD,0x9C,'>user'
+    db '<',0xEF,0xBD,0x9C,'hy_middle:opensource',0xEF,0xBD,0x9C,'>',0
+s_chat_post:
+    db '<',0xEF,0xBD,0x9C,'hy_end:opensource',0xEF,0xBD,0x9C,'>'
+    db '<',0xEF,0xBD,0x9C,'hy_start:opensource',0xEF,0xBD,0x9C,'>assistant'
+    db '<',0xEF,0xBD,0x9C,'hy_middle:opensource',0xEF,0xBD,0x9C,'>'
+    db '<think:opensource></think:opensource>',0
+s_hy_end_str:
+    db '<',0xEF,0xBD,0x9C,'hy_end:opensource',0xEF,0xBD,0x9C,'>',0
+%define HY_END_STR_LEN          25
 
 s_opt_model:        db '--model',0
 s_opt_prompt:       db '--prompt',0
@@ -595,7 +603,7 @@ _start:
 .init_ctx:
     ; Look up <|hy_end|> token id for --chat stop detection
     lea rdi, [s_hy_end_str]
-    mov esi, 10
+    mov esi, HY_END_STR_LEN
     lea rdx, [g_prompt_ids]
     mov ecx, 4
     call dsv41_tok_encode
@@ -666,7 +674,9 @@ _start:
     inc rsi
     jmp .plen
 .plen_ok:
-    ; Prepend BOS = 120000
+    ; In --chat mode the template already starts with hy_start_token (BOS=120000).
+    cmp dword [rsp + 28], 0
+    jne .enc_no_bos
     mov dword [g_prompt_ids], HY41_BOS_ID
     mov rdi, r14
     lea rdx, [g_prompt_ids + 4]
@@ -676,6 +686,16 @@ _start:
     js .fail_enc
     inc eax                         ; include BOS
     mov [rsp + 64], eax             ; prompt_len
+    jmp .enc_done
+.enc_no_bos:
+    mov rdi, r14
+    lea rdx, [g_prompt_ids]
+    mov ecx, MAIN_MAX_PROMPT_TOKS
+    call dsv41_tok_encode
+    test rax, rax
+    js .fail_enc
+    mov [rsp + 64], eax
+.enc_done:
 
     ; Print header banner
     lea rdi, [s_hdr_info]
