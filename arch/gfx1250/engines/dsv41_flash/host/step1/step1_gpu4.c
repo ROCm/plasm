@@ -998,13 +998,16 @@ static int gpu4_kick_and_sync(void *vctx) {
 #if STEP1_TP == 8
     if (ctx->kfd.ring(ctx->kfd_ctx) != 0) {   /* the STOP words are set by now: the wait ends soon, nothing is launched again */
         ctx->stop_latched = 1;
-        ctx->kfd.sync_all(ctx->kfd_ctx);
+        if (ctx->kfd.sync_all(ctx->kfd_ctx) != 0) ctx->wait_failed = 1;
         memset(ctx->enqueue_state, 0, sizeof(ctx->enqueue_state));
         return -1;
     }
 #endif
     if (ctx->after_kick) ctx->after_kick(ctx->after_kick_ctx);
     const int s_rc = ctx->kfd.sync_all(ctx->kfd_ctx);
+#if STEP1_TP == 8
+    if (s_rc != 0) ctx->wait_failed = 1;
+#endif
     memset(ctx->enqueue_state, 0, sizeof(ctx->enqueue_state));
     if (s_rc != 0) { ctx->stop_latched = 1; return -1; }
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }

@@ -487,7 +487,11 @@ int step1_tp8_get(int r, void *dst, uint64_t va, size_t n) {
 }
 int step1_tp8_synced(int rc) {
     watch(LOOP_S, "the main loop");
-    if (rc) { T.sync_bad = 1; step1_tp8_fault("a decode step failed, or its wait timed out"); return -1; }
+    if (rc) {   /* a launch that was refused has not reached the device: only a failed wait leaves the queues in doubt */
+        if (T.g->wait_failed) T.sync_bad = 1;
+        step1_tp8_fault(T.g->wait_failed ? "the wait for a decode step failed or timed out" : "a decode step was refused or failed a check");
+        return -1;
+    }
     if (copies_done(T.ticket)) { step1_tp8_fault("the status copy left no ticket"); return -1; }
     T.seg_ok = 1;
     char w[200] = "";
@@ -743,7 +747,7 @@ int step1_tp8_finish(int rc) {
     if (dropped && peer_gone && freed) fprintf(stderr, "server: tray %d: shared memory taken apart in order\n", T.tray);
     else {
         fprintf(stderr, "server: tray %d: NOT TAKEN APART IN ORDER (link %s at the end; imports left here: %d, own shared buffers left here: %d; the other tray's imports: %s). "
-                "Do not start again. Reboot both trays together\n", T.tray, link ? "up" : "lost", step1_fabric_imports(), step1_fabric_owned(), peer_gone ? "gone" : "UNKNOWN, released by hand");
+                "Do not start again. Reboot both trays together\n", T.tray, link ? "up" : "lost", step1_fabric_imports(), step1_fabric_owned(), !T.told || T.gone == 1 ? "gone" : "UNKNOWN, released by hand");
         rc = STEP1_TP8_UNCLEAN;
     }
     return rc;

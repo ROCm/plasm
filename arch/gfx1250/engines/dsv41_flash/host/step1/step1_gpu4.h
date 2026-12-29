@@ -186,6 +186,7 @@ typedef struct {
     int              gpu_map[STEP1_GPU4_RANKS];
 #if STEP1_TP == 8
     uint64_t         peer_recv[4][4];       /* [local GPU of rank r][rank p of the other process] */
+    int              wait_failed;           /* a wait behind the doorbells failed: a launch may still run */
 #endif
     Step1Gpu4KfdOps  kfd;
     void            *kfd_ctx;
