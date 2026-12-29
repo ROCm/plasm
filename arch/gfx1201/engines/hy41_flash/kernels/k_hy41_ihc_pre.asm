@@ -9,7 +9,7 @@
 ;   rsq  = rsqrt(mean(flat^2) + 1e-5)
 ;   m[r] = dot(flat, hc_fn[r]) * rsq
 ;   pre[0..3]  = sigmoid(m[0..3] * scale[0] + base[0..3]) + 1e-6
-;   post[0..3] = 2.0 * sigmoid(m[4..7] * scale[1] + base[4..7]) + 1e-6 (if !is_head)
+;   post[0..3] = 2.0 * sigmoid(m[4..7] * scale[1] + base[4..7]) + 1e-6 (if .is_head)
 ;   x[d]       = sum_{c=0..3} pre[c] * h[t, c, d]
 ;   x_norm[d]  = x[d] * rsqrt(mean(x^2) + 1e-5) * bf16_to_f32(norm_w[d])
 ;
@@ -75,7 +75,7 @@ times (256 - 64) db 0
 
     ; Row stride in hc_fn = 49152 bytes. Precompute 8 row base ptrs?
     ; Better: keep base s[10:11], use s[28:29] running ptr inside 12-iter loop (48 floats/thread).
-    ; 12288 / (256 * 4) = 12 iterations of b128 per thread!
+    ; 12288 / (256 * 4) = 12 iterations of b128 per thread.
     R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0             ; v3 = tid * 16 (byte off within 4096B chunk)
     R4_S_MOV_B32         25, R_IMM(0)               ; iter = 0..11
     R4_S_MOV_B32_LIT     26, 4096                   ; chunk stride = 256 * 16 B
@@ -177,7 +177,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_LIT     4, HY41_RMS_EPS_F32, 4
     HY41_RSQ_NR_F32      5, 4, 26, 27               ; v5 = rsq
 
-    ; Load hc_scale[0] -> v6, hc_scale[1] -> v7 (if !is_head)
+    ; Load hc_scale[0] -> v6, hc_scale[1] -> v7 (if .is_head)
     R4_GLOBAL_LOAD_B32   6, 25, 14, 0
     R4_S_CMP_EQ_U32      19, R_IMM(0)
     R4_S_CBRANCH_SCC0    .ld_s0_only
@@ -213,7 +213,7 @@ times (256 - 64) db 0
 %assign _r (_r + 1)
 %endrep
 
-    ; If !is_head, compute post[0..3] and write to global post_out[t, 0..3]
+    ; If .is_head, compute post[0..3] and write to global post_out[t, 0..3]
     R4_S_CMP_EQ_U32      19, R_IMM(0)
     R4_S_CBRANCH_SCC0    .post_done
 %assign _r 0

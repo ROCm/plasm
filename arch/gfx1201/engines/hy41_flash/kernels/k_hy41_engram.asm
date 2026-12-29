@@ -10,7 +10,7 @@
 ;     u[t, h*96 + i] = RMSNorm(x, head_norms[h], engram_eps=1.1920929e-7).
 ;     grid_x = B * 16 * 32, block_x = 32 (3 elements/lane -> 96 dims), lds_bytes = 0
 ;   mode 1 (gate_apply):
-;     Input: h[B, 4, 3072] f32 (updated in-place!), v[B, 3072] f32,
+;     Input: h[B, 4, 3072] f32 (updated in-place.), v[B, 3072] f32,
 ;            keys[4, B, 3072] f32 (stream c at keys + c*B*3072*4 + t*3072*4),
 ;            gamma[3072] bf16, norm_k[4, 3072] bf16, norm_q[4, 3072] bf16,
 ;            scales[4, 3072] bf16, live[B] f32.
@@ -145,7 +145,7 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 2, R_IMM(5),  0            ; wave
     R4_V_READFIRSTLANE_B32 22, 2                    ; s22 = wave
 
-    ; Load live[t] -> s23 (uniform f32). If live[t] == 0.0f -> early exit!
+    ; Load live[t] -> s23 (uniform f32). If live[t] == 0.0f -> early exit.
     R4_S_LSHL_B32        24, 2, R_IMM(2)
     R4_S_ADD_CO_U32      18, 18, 24
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
@@ -218,7 +218,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_LIT     5, HY41_INV_3072_EXACT, 5
     R4_V_ADD_F32_LIT     5, HY41_ENGRAM_EPS_F32, 5
     HY41_RSQ_NR_F32      6, 5, 24, 25               ; inv_v
-    R4_V_MUL_F32_E32     6, 23, 6                   ; pre-multiply live[t] * inv_v!
+    R4_V_MUL_F32_E32     6, 23, 6                   ; pre-multiply live[t] * inv_v.
 
 %assign _it 0
 %rep 3
@@ -236,15 +236,15 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     (32 + _it * 4 + 3), R_VSRC(32 + _it * 4 + 3), 21
 %assign _it (_it + 1)
 %endrep
-    ; Now v[32:43] holds live[t] * y[d] !
+    ; Now v[32:43] holds live[t] * y[d] .
 
     ; Step 2: Loop over 4 iHC streams c = 0..3
     R4_S_MOV_B32         31, R_IMM(0)               ; s31 = c = 0..3
     R4_S_MOV_B32_LIT     32, 6144                   ; 3072 * 2 B (bf16 norm/scale stride)
 
 .stream_lp:
-    ; Accumulate sq_k (v5), sq_q (v6), raw_dot = sum(k * q * nk * nq) (v7) in ONE pass!
-    ; Notice: dot(RMS(k)*nk, RMS(q)*nq) = inv_k * inv_q * sum(k * q * nk * nq)!
+    ; Accumulate sq_k (v5), sq_q (v6), raw_dot = sum(k * q * nk * nq) (v7) in ONE pass.
+    ; Notice: dot(RMS(k)*nk, RMS(q)*nq) = inv_k * inv_q * sum(k * q * nk * nq).
     R4_V_MOV_B32_E32     5, R_IMM(0)                ; sq_k
     R4_V_MOV_B32_E32     6, R_IMM(0)                ; sq_q
     R4_V_MOV_B32_E32     7, R_IMM(0)                ; sum(k * q * nk * nq)
@@ -277,9 +277,9 @@ times (256 - 64) db 0
     R4_WAVE32_SUM_F32    6, 48
     R4_WAVE32_SUM_F32    7, 48
     R4_S_BARRIER
-    ; Wait: LDS has 64 bytes — reuse 3 consecutive reductions or bump LDS to 128 B!
-    ; Bump LDS to 128 B? Let's reduce sequentially (only 3 scalars, 32 B each -> 0..31, 32..63? Wait 64B holds 2!)
-    ; Even cleaner: reduce v5 & v6 at LDS[0..31] and LDS[32..63], read them, barrier, then v7 at LDS[0..31]!
+    ; Wait: LDS has 64 bytes — reuse 3 consecutive reductions or bump LDS to 128 B.
+    ; Bump LDS to 128 B? Let's reduce sequentially (only 3 scalars, 32 B each -> 0..31, 32..63? Wait 64B holds 2.)
+    ; Even cleaner: reduce v5 & v6 at LDS[0..31] and LDS[32..63], read them, barrier, then v7 at LDS[0..31].
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 30, S_VCC_LO
     R4_S_LSHL_B32        28, 22, R_IMM(2)
@@ -356,10 +356,10 @@ times (256 - 64) db 0
     ; inv_k, inv_q, d = raw_dot * inv_k * inv_q / sqrt(3072)
     R4_V_MUL_F32_LIT     5, HY41_INV_3072_EXACT, 5
     R4_V_ADD_F32_LIT     5, HY41_ENGRAM_EPS_F32, 5
-    HY41_RSQ_NR_F32      50, 5, 48, 49              ; inv_k (dst != src)
+    HY41_RSQ_NR_F32      50, 5, 48, 49              ; inv_k (dst .= src)
     R4_V_MUL_F32_LIT     6, HY41_INV_3072_EXACT, 6
     R4_V_ADD_F32_LIT     6, HY41_ENGRAM_EPS_F32, 6
-    HY41_RSQ_NR_F32      51, 6, 48, 49              ; inv_q (dst != src)
+    HY41_RSQ_NR_F32      51, 6, 48, 49              ; inv_q (dst .= src)
     R4_V_MUL_F32_E32     7, R_VSRC(7), 50
     R4_V_MUL_F32_E32     7, R_VSRC(7), 51
     R4_V_MUL_F32_LIT     7, HY41_INV_SQRT_3072, 7   ; v7 = d_c
@@ -369,7 +369,7 @@ times (256 - 64) db 0
     R4_V_AND_B32_LIT     49, 0x80000000, 7          ; sign bit of d_c
     R4_V_MAX_NUM_F32_LIT 48, HY41_HC_EPS_F32, 48    ; max(|d_c|, 1e-6)
     R4_V_SQRT_F32_E32    48, R_VSRC(48)             ; sqrt(...)
-    ; If d_c == 0.0f -> sign(0) = 0.0f! Check d_c == 0:
+    ; If d_c == 0.0f -> sign(0) = 0.0f. Check d_c == 0:
     R4_V_OR_B32_E32      48, R_VSRC(48), 49         ; apply sign bit
     R4_V_MOV_B32_E32     50, R_IMM(0)
     R4_V_CMP_EQ_F32_E32  R_IMM(0), 7                ; d_c == 0.0f

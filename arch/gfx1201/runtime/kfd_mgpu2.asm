@@ -2656,4 +2656,20 @@ kfd_fini:
     pop rbx
     ret
 
+global kfd_enqueue_checked, kfd_batch_abort
+kfd_enqueue_checked:
+    sub rsp, 8
+    call kfd_enqueue
+    test rax, rax
+    js .lost
+    add rsp, 8
+    ret
+.lost:
+    call kfd_sync
+kfd_batch_abort:
+    mov edi, 5
+    mov eax, 231
+    syscall
+    ud2
+
 section .note.GNU-stack noalloc noexec nowrite progbits

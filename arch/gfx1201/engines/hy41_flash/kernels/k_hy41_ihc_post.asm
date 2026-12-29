@@ -3,8 +3,8 @@
 ; ============================================================================
 ; k_hy41_ihc_post.asm - 4-stream iHC writeback with optional sum & RMSNorm.
 ; Computes:
-;   y = y1 [+ y2 if y2_ptr != 0]
-;   if norm_w != 0: y = RMSNorm(y, norm_w, 1e-5)
+;   y = y1 [+ y2 if y2_ptr .= 0]
+;   if norm_w .= 0: y = RMSNorm(y, norm_w, 1e-5)
 ;   h[t, c, d] += post[t, c] * y[d]   for c = 0..3, d = 0..3071
 ;
 ; Kernarg (64 B):
@@ -89,7 +89,7 @@ times (256 - 64) db 0
 %endrep
 .skip_y2:
 
-    ; Optional RMSNorm if norm_w != 0
+    ; Optional RMSNorm if norm_w .= 0
     R4_S_OR_B32          22, 10, 11
     R4_S_CMP_EQ_U32      22, R_IMM(0)
     R4_S_CBRANCH_SCC1    .skip_norm

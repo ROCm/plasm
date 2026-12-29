@@ -6,12 +6,12 @@
 ;     q_lat[t, h, l] = sum_{k=0..191} q[t, h, k] * bf16(kv_b[h*448 + k, l])
 ;     q is [B, H, 256] f32 (first 192 = q_nope), kv_b is [H*448, 512] bf16.
 ;     grid_x = B * H * 8 * 64, block_x = 64 (wg_id = (t*H + h)*8 + blk; blk=0..7 -> 64 l's)
-;     lds_bytes = 768 (stages q_nope[0..191] in LDS; 100% coalesced BF16 reads!)
+;     lds_bytes = 768 (stages q_nope[0..191] in LDS; 100% coalesced BF16 reads.)
 ;   mode 1 (v_absorb_gate):
 ;     out[t, h, v] = (sum_{l=0..511} u_lat[t, h, l] * bf16(kv_b[h*448 + 192 + v, l]))
 ;                    * sigmoid(gate[t, h, v])
 ;     u_lat is [B, H, 512] f32, gate is [B, H*256] f32, out is [B, H*256] f32.
-;     grid_x = B * H * 256 * 32, block_x = 32 (wg_id = (t*H + h)*256 + v; 1 Wave32/v, 0 LDS!)
+;     grid_x = B * H * 256 * 32, block_x = 32 (wg_id = (t*H + h)*256 + v; 1 Wave32/v, 0 LDS.)
 ;
 ; Kernarg (64 B):
 ;   +0x00: u64 out_f32    (m0: q_lat[B,H,512], m1: gated_out[B,H*256])

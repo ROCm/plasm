@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#./usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Golden-oracle verifier for all 11 Hy4.1-Flash custom GPU kernels."""
@@ -232,7 +232,7 @@ def main():
 
         subprocess.run([args.bin, args.kdir, str(d)], check=True)
 
-        # Verify every output!
+        # Verify every output.
         check_close("bf16_gemm", np.fromfile(d / "gemm_y.bin", np.float32).reshape(3, 64), ref_gemm, 1e-5)
         check_close("ihc_pre.xnorm", np.fromfile(d / "ihc_xnorm.bin", np.float32).reshape(2, 3072), ref_xnorm, 1e-5)
         check_close("ihc_pre.post", np.fromfile(d / "ihc_post_out.bin", np.float32).reshape(2, 4), ref_post, 1e-5)

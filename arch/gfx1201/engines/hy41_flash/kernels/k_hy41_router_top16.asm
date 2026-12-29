@@ -18,7 +18,7 @@
 ;   +0x28: u64 reserved
 ;
 ; Launch: block_x = 32 (1 Wave32), grid_x = B * 32, lds_bytes = 0
-;   Each of 32 lanes owns 16 experts (e = lane + 32*j, j=0..15) in VGPRs!
+;   Each of 32 lanes owns 16 experts (e = lane + 32*j, j=0..15) in VGPRs.
 ;   Zero LDS, zero barriers, deterministic tie-breaking via lane-0 canonical
 ;   broadcast (R4_ROUTER_BROADCAST_MASK_WINNER).
 ; ============================================================================
@@ -86,7 +86,7 @@ times (256 - 64) db 0
 %assign _j (_j + 1)
 %endrep
 
-    ; Wave32 XOR reduction (xor 16, 8, 4, 2, 1) with deterministic tie-break (smaller ID wins!)
+    ; Wave32 XOR reduction (xor 16, 8, 4, 2, 1) with deterministic tie-break (smaller ID wins.)
 %assign _xo 16
 %rep 5
     R4_V_XOR_B32_E32     5, R_IMM(_xo), 0
@@ -112,7 +112,7 @@ times (256 - 64) db 0
     ; Broadcast lane-0 canonical winner (s18=win_id, s19=win_s) and mask that slot to -inf
     R4_ROUTER_BROADCAST_MASK_WINNER 3, 4, 18, 19, 0, 5, 32, 16, 14
 
-    ; Lane k stores its own picked id & s in v12 (id) and v13 (s) for final normalize!
+    ; Lane k stores its own picked id & s in v12 (id) and v13 (s) for final normalize.
     R4_V_CMP_EQ_U32_E32  16, 0                      ; lane == k
     R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 3
     R4_V_CNDMASK_B32_E32 13, R_VSRC(13), 4

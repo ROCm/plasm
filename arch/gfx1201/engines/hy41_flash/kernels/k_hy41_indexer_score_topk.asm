@@ -11,9 +11,9 @@
 ;           Rotate q_idx[t, h, 64..127] at pos (interleaved pairs, inv_freqs 10M)
 ;           dot_h = dot(q_rot[h], k_rot)
 ;         scores[t, g] = sum_{h=0..15} (hw[t, h] * 0.022097087f) * max(0, dot_h)
-;     grid_x = B * n_groups * 128, block_x = 128 (16 heads * 8 lanes/head -> 16 dims/lane!)
+;     grid_x = B * n_groups * 128, block_x = 128 (16 heads * 8 lanes/head -> 16 dims/lane.)
 ;     Wait: 128 threads = 1 WG per (t, g). First stage k_rot[0..127] in LDS[0..511] (1 thread/dim),
-;     then 16 heads * 8 threads/head compute dot_h over 128 dims (16 dims/thread, 2 pairs in rope tail!).
+;     then 16 heads * 8 threads/head compute dot_h over 128 dims (16 dims/thread, 2 pairs in rope tail.).
 ;   mode 1 (topk511):
 ;     Exact 2-pass radix top-511 selection over scores[t, 0..n_groups-1] using
 ;     HY41_FLOAT_SORT_KEY (NaN high; -inf lowest), appending own group (pos / 4)
@@ -68,7 +68,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      19, 15
     R4_S_CBRANCH_SCC0    .exit
 
-    ; pos = p0 + t; own_g = pos >> 2. If g >= own_g -> write -inf and exit!
+    ; pos = p0 + t; own_g = pos >> 2. If g >= own_g -> write -inf and exit.
     R4_S_ADD_CO_U32      22, 16, 18                 ; s22 = pos
     R4_S_LSHR_B32        23, 22, R_IMM(2)           ; s23 = own_g
     ; Out offset = (t * n_groups + g) * 4 = wg_id * 4
@@ -106,7 +106,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 26
 
     ; Threads 0..31 rotate pooled[g, 64..127] at pos_k = g*4 -> LDS[256..511]
-    ; AND precompute cos_q/sin_q at pos -> LDS[512..767]!
+    ; AND precompute cos_q/sin_q at pos -> LDS[512..767].
     R4_V_CMP_GT_U32_E32  R_IMM(32), 0
     R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
     R4_V_LSHLREV_B32_E32 3, R_IMM(3), 0             ; i * 8
@@ -136,9 +136,9 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; Now 128 threads = 16 heads * 8 lanes/head!
+    ; Now 128 threads = 16 heads * 8 lanes/head.
     ; h = tid >> 3 (0..15), sub = tid & 7 (0..7)
-    ; Each lane handles 8 nope dims (sub*8 .. sub*8+7) + 4 rope pairs (sub*4 .. sub*4+3 -> 8 rope dims)!
+    ; Each lane handles 8 nope dims (sub*8 .. sub*8+7) + 4 rope pairs (sub*4 .. sub*4+3 -> 8 rope dims).
     R4_V_LSHRREV_B32_E32 1, R_IMM(3), 0             ; v1 = h (0..15)
     R4_V_AND_B32_E32     2, R_IMM(7), 0             ; v2 = sub (0..7)
 
@@ -195,7 +195,7 @@ times (256 - 64) db 0
 %assign _p (_p + 1)
 %endrep
 
-    ; Reduce dot across the 8 lanes of each head (DPP xor 1, 2, 4!)
+    ; Reduce dot across the 8 lanes of each head (DPP xor 1, 2, 4.)
     R4_V_ADD_F32_DPP     20, 20, 20, 0x00B1         ; xor 1
     R4_V_ADD_F32_DPP     20, 20, 20, 0x004E         ; xor 2
     R4_V_ADD_F32_DPP     20, 20, 20, 0x0164         ; xor 4
@@ -231,9 +231,9 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 ; ============================================================================
-; Mode 1: Exact 2-pass 8-bit+8-bit... 4-pass 8-bit radix top-511 select!
+; Mode 1: Exact 2-pass 8-bit+8-bit... 4-pass 8-bit radix top-511 select.
 ;   Wait: 4 passes of 8-bit histogram (256 buckets = 1024B LDS) over 32-bit
-;   HY41_FLOAT_SORT_KEY! Exact for ANY n_groups up to 1M!
+;   HY41_FLOAT_SORT_KEY. Exact for ANY n_groups up to 1M.
 ;   sel_groups[t, 0..510] = top-511 group indices; sel_groups[t, 511] = pos/4.
 ;   s[4:5]=sel_groups, s[6:7]=scores, s14=B, s15=n_groups, s16=p0
 ;   wg_id = t, block_x = 256, lds_bytes = 2048
@@ -272,7 +272,7 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  3, 8, 4, 0
     R4_S_MOV_B32         S_EXEC_LO, 26
 
-    ; If avail <= 511: fill 0..avail-1 with g, and avail..510 with -1, exit!
+    ; If avail <= 511: fill 0..avail-1 with g, and avail..510 with -1, exit.
     R4_S_MOV_B32_LIT     25, 511
     R4_S_CMP_LE_U32      24, 25
     R4_S_CBRANCH_SCC0    .m1_radix
@@ -294,7 +294,7 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 .m1_radix:
-    ; 4 passes of 8-bit MSB->LSB radix selection to find exact 511th largest sort key!
+    ; 4 passes of 8-bit MSB->LSB radix selection to find exact 511th largest sort key.
     ; s27 = prefix (matched upper bits), s28 = mask (upper bits checked), s29 = rem_k (511)
     ; s30 = shift (24, 16, 8, 0)
     R4_S_MOV_B32         27, R_IMM(0)               ; prefix = 0
@@ -421,13 +421,13 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 13
     R4_S_MOV_B32         S_EXEC_LO, 32
 
-    ; Store match (0/1) to LDS[tid*4], thread 0 does prefix sum & writes matched g's!
+    ; Store match (0/1) to LDS[tid*4], thread 0 does prefix sum & writes matched g's.
     R4_DS_STORE_B32      1, 12, 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; Prefix sum over 256 entries by thread 0 (or 8 waves): 8-wave prefix sum is super fast!
-    ; Even simpler: wave ballot! Wait: we want exact out_cnt uniform -> LDS[1024 + wave*4] = wave popcnt!
+    ; Prefix sum over 256 entries by thread 0 (or 8 waves): 8-wave prefix sum is super fast.
+    ; Even simpler: wave ballot. Wait: we want exact out_cnt uniform -> LDS[1024 + wave*4] = wave popcnt.
     R4_V_CMP_EQ_U32_E32  R_IMM(1), 12               ; vcc = match
     R4_S_MOV_B32         34, S_VCC_LO
     R4_S_BCNT1_I32_B32   35, 34                     ; wave_cnt

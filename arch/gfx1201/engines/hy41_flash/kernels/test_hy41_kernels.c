@@ -171,7 +171,7 @@ int main(int argc, char **argv) {
         run_disp(k_mlaprp, 4 * 256, 256, 64, ka, "mla_qnorm");
         write_file(wdir, "mla_qres.bin", qres, 4 * 1024 * 4);
 
-        /* m1: kv_norm_rope_store (B=4, p0=510, win=512 -> tests wraparound!) */
+        /* m1: kv_norm_rope_store (B=4, p0=510, win=512 -> tests wraparound.) */
         p[0] = ckv; p[1] = kpe; p[2] = kva; p[3] = kvan; p[4] = frq;
         u[10] = 4; u[11] = 510; u[12] = 512; u[13] = 1;
         run_disp(k_mlaprp, 4 * 256, 256, 64, ka, "mla_kvstore");
@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
 
     /* 4. indexer_pool (m0 tok_key_norm, m1 pool_groups) + indexer_score_topk (m0 score, m1 topk511) */
     {
-        uint64_t raw  = read_file_gtt(wdir, "idx_raw.bin", NULL);   /* [2400, 128] f32 -> 600 groups! */
+        uint64_t raw  = read_file_gtt(wdir, "idx_raw.bin", NULL);   /* [2400, 128] f32 -> 600 groups. */
         uint64_t tkn  = read_file_gtt(wdir, "idx_tkn.bin", NULL);   /* [128] bf16 */
         uint64_t kv   = read_file_gtt(wdir, "idx_kv.bin", NULL);    /* [128, 128] f32 */
         uint64_t kg   = read_file_gtt(wdir, "idx_kg.bin", NULL);    /* [128, 128] f32 */
@@ -263,7 +263,7 @@ int main(int argc, char **argv) {
         write_file(wdir, "rt_w.bin", ws, 3 * 16 * 4);
     }
 
-    /* 6. engram (m0 dequant_head_norm, m1 gate_apply with B=2 where t=1 is dead!) */
+    /* 6. engram (m0 dequant_head_norm, m1 gate_apply with B=2 where t=1 is dead.) */
     {
         uint64_t raw = read_file_gtt(wdir, "eng_raw.bin", NULL);
         uint64_t hns = read_file_gtt(wdir, "eng_hns.bin", NULL);

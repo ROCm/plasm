@@ -7,10 +7,13 @@
 ;   mode 1: Exact argmax over f32[N] -> out_id[0] (u32), out_val[0] (f32)
 ;           grid_x = 256, block_x = 256, lds_bytes = 64
 ;   mode 2: Transpose f32[R, N] -> bf16[N, K_tot] at column offset k0 (R <= 128, even)
-;           Used to convert 1-shot STQ kv_b_proj decode to BF16 [N, 512].
+;           Converts convert 1-shot STQ kv_b_proj decode to BF16 [N, 512].
 ;           grid_x = N * 64, block_x = 64 (each lane handles 2 rows -> 1 bf16x2 store)
 ;   mode 3: Fill identity slice out_f32[R, K] where row r has 1.0f at col k0 + r
 ;           grid_x = ((R*K + 255) / 256) * 256, block_x = 256
+;   mode 4: Reduce topk_sum: out[t, d] = sum_{k=0..topk-1} in[(t*topk + k)*N + d]
+;           ptr0 = out[B, N] f32, ptr1 = in[B, topk, N] f32, p0 = B, p1 = N, p2 = topk
+;           grid_x = B * 256, block_x = 256 (N multiple of 256; e.g. 1536 = 6/thread)
 ;
 ; Kernarg (64 B):
 ;   +0x00: u64 ptr0   (m0: out, m1: out_id, m2: out_bf16, m3: out_f32)
@@ -43,6 +46,8 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .m2_trans_bf16
     R4_S_CMP_EQ_U32      14, R_IMM(3)
     R4_S_CBRANCH_SCC1    .m3_eye
+    R4_S_CMP_EQ_U32      14, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .m4_topk_sum
     R4_S_ENDPGM
 
 ; --- Mode 0: Unclamped SwiGLU ---
@@ -192,7 +197,7 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .exit
     ; K is 512 (power of 2) for kv_b_proj; handle general K via exact check:
-    ; For K=512: r = idx >> 9, c = idx & 511. Use general shift if K==512, or pass K=512!
+    ; For K=512: r = idx >> 9, c = idx & 511. Use general shift if K==512, or pass K=512.
     ; Actually compute r, c cleanly: K is always 512 (s11 == 512), so r = idx >> 9, c = idx & 511
     R4_V_LSHRREV_B32_E32 2, R_IMM(9), 1             ; r = idx >> 9
     R4_V_AND_B32_LIT     3, 511, 1                  ; c = idx & 511
@@ -203,6 +208,48 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 4, R_VSRC(4), 5
     R4_V_LSHLREV_B32_E32 6, R_IMM(2), 1
     R4_GLOBAL_STORE_B32  6, 4, 4, 0
+    R4_S_ENDPGM
+
+; --- Mode 4: Reduce topk_sum out[t, d] = sum_{k=0..topk-1} in[(t*topk+k)*N + d] ---
+; s2 = t (0..B-1), s10 = B, s11 = N (multiple of 256), s12 = topk
+.m4_topk_sum:
+    R4_S_CMP_LT_U32      2, 10
+    R4_S_CBRANCH_SCC0    .exit
+    ; out += t * N * 4; in += t * topk * N * 4
+    R4_S_LSHL_B32        16, 11, R_IMM(2)           ; s16 = N * 4
+    R4_S_MUL_I32         18, 2, 16
+    R4_S_MUL_HI_U32      19, 2, 16
+    R4_S_ADD_CO_U32      4, 4, 18
+    R4_S_ADD_CO_CI_U32   5, 5, 19
+    R4_S_MUL_I32         17, 12, 16                 ; topk * N * 4
+    R4_S_MUL_I32         18, 2, 17
+    R4_S_MUL_HI_U32      19, 2, 17
+    R4_S_ADD_CO_U32      6, 6, 18
+    R4_S_ADD_CO_CI_U32   7, 7, 19
+
+    R4_S_MOV_B32         20, R_IMM(0)               ; d_off_bytes = 0..N*4 step 1024
+    R4_S_MOV_B32_LIT     21, 1024                   ; 256 * 4
+.m4_d_lp:
+    R4_S_CMP_LT_U32      20, 16
+    R4_S_CBRANCH_SCC0    .exit
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; tid * 4
+    R4_V_ADD_NC_U32_E32  1, 20, 1                   ; byte off inside row
+    R4_V_MOV_B32_E32     4, R_IMM(0)                ; acc = 0
+    R4_S_MOV_B32         22, 6                      ; cur_in lo
+    R4_S_MOV_B32         23, 7                      ; cur_in hi
+    R4_S_MOV_B32         24, R_IMM(0)               ; k = 0..topk-1
+.m4_k_lp:
+    R4_GLOBAL_LOAD_B32   5, 1, 22, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_F32_E32     4, R_VSRC(4), 5
+    R4_S_ADD_CO_U32      22, 22, 16
+    R4_S_ADD_CO_CI_U32   23, 23, R_IMM(0)
+    R4_S_ADD_CO_U32      24, 24, R_IMM(1)
+    R4_S_CMP_LT_U32      24, 12
+    R4_S_CBRANCH_SCC1    .m4_k_lp
+    R4_GLOBAL_STORE_B32  1, 4, 4, 0
+    R4_S_ADD_CO_U32      20, 20, 21
+    R4_S_BRANCH          .m4_d_lp
 
 .exit:
     R4_S_ENDPGM

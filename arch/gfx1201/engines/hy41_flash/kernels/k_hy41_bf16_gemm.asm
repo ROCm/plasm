@@ -124,7 +124,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     10, R_VSRC(10), 11
     R4_V_ADD_F32_E32     8, R_VSRC(8), 10
 
-    ; Check bias_ptr != 0
+    ; Check bias_ptr .= 0
     R4_S_OR_B32          22, 10, 11
     R4_S_CMP_EQ_U32      22, R_IMM(0)
     R4_S_CBRANCH_SCC1    .no_bias
