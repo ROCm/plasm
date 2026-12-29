@@ -43,7 +43,8 @@ default rel
 %define WL_ALIGN_256            256
 %define WL_STAGE_BYTES          (1024 * 1024)
 %define WL_DEFAULT_POOL_A       (22 * 1024 * 1024 * 1024)
-%define WL_DEFAULT_POOL_B       (42 * 1024 * 1024 * 1024)
+%define WL_PP2_POOL_A           (24 * 1024 * 1024 * 1024)
+%define WL_DEFAULT_POOL_B       (46 * 1024 * 1024 * 1024)
 %define WL_PP2_POOL_B           (2 * 1024 * 1024 * 1024)
 
 extern kfd_alloc
@@ -1363,6 +1364,9 @@ hy41_weights_load:
     test rax, rax
     jnz .have_pa0
     mov rax, WL_DEFAULT_POOL_A
+    cmp dword [rbx + Hy41Ctx.pp2], 0
+    je .have_pa0
+    mov rax, WL_PP2_POOL_A
 .have_pa0:
     mov ecx, [r12 + Hy41PackIndex.max_rec_bytes]
     mov rdx, rcx
@@ -1512,7 +1516,7 @@ hy41_weights_load:
     mov rax, [rax + Hy41InitCfg.pool_a1_bytes]
     test rax, rax
     jnz .have_pa1
-    mov rax, WL_DEFAULT_POOL_A
+    mov rax, WL_PP2_POOL_A
 .have_pa1:
     mov rdx, rcx
     imul rdx, r14

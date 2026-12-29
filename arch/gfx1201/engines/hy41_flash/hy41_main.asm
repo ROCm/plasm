@@ -552,6 +552,7 @@ _start:
 %ifndef GFX1151
     cmp dword [g_cfg + Hy41InitCfg.pp2], 0
     je .kfd_single
+    mov edi, 2
     call kfd_mgpu2_init
     cmp eax, 2
     je .init_tok
