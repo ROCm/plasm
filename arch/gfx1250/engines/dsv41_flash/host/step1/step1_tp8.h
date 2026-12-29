@@ -10,7 +10,8 @@
  *                runs and no socket has anything to say, tray 0 allows the next one ahead of time: then no step waits
  *                for a message.
  *   results      what the engine's own steps return (prefill) is taken from tray 0, so that both continue with the same
- *                token even if the devices had rounded differently. Differences are counted.
+ *                token even if the devices had rounded differently. Differences are counted. With CHECK_FIRST,
+ *                tray 0 waits for and compares prompt-end IDs before HTTP delivery. Its own IDs always win.
  *   start gate   tray 0 opens it after its doorbells. In the first DSV41_TP8_ACK_STEPS steps only when tray 1 has rung too.
  *   read-back    the CPU never reads receive memory after the start. A small copy launch behind the draft writes the STOP
  *                word, the step number, the drafts and, when asked for, all stamps to host memory. The wait is bounded.
@@ -28,6 +29,7 @@
  *   --tp8-link IP:PORT        address of tray 0 for the link (tray 0 listens there, tray 1 connects)
  *   --check-only 1            check settings, objects and weights' names, print the memory plan, open no device and no port
  *   --tp8-stage serve|load    load: start, share and map everything, test the links with a copy, take it apart again
+ *   DSV41_TP8_CHECK_FIRST=0   disable first-token comparison (default 1). Wait counts toward TTFT.
  *   DSV41_TP8_ACK_STEPS=N     default 64
  *   DSV41_TP8_EPOCH0=N        first step number, even, default 2 (tests of the clearing at multiples of 2^20)
  *   DSV41_TP8_STEP_S=N        a step that takes longer is a fault, default 5

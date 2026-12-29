@@ -73,11 +73,12 @@ static struct {
     Dsv41Serve *s;
     Dsv41ServeWait wait; void *wait_ctx;
     uint64_t engine_steps, engine_diff, windows, waited, wait_ns;
+    uint64_t check_first, first_checks, first_diff, first_wait_ns;
     /* hashes */
     uint64_t h_in, h_step, h_prep, prep_hits;
     Sum mine[RING], theirs[RING];
     uint64_t compared;
-} T = {.tray = -1, .m = PTHREAD_MUTEX_INITIALIZER, .peer_s = 1800, .step_s = 5, .ack_steps = 64, .epoch0 = 2};
+} T = {.tray = -1, .check_first = 1, .m = PTHREAD_MUTEX_INITIALIZER, .peer_s = 1800, .step_s = 5, .ack_steps = 64, .epoch0 = 2};
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 __attribute__((format(printf, 3, 4))) static int fail(char *err, size_t cap, const char *f, ...) {
@@ -203,6 +204,8 @@ int step1_tp8_args_ok(char *err, size_t cap) {
     uint64_t p = 1800, st = 5;
     if (env_num("DSV41_TP8_ACK_STEPS", &T.ack_steps, err, cap) || env_num("DSV41_TP8_EPOCH0", &T.epoch0, err, cap) ||
         env_num("DSV41_TP8_PEER_S", &p, err, cap) || env_num("DSV41_TP8_STEP_S", &st, err, cap)) return -1;
+    if (env_num("DSV41_TP8_CHECK_FIRST", &T.check_first, err, cap) || T.check_first > 1)
+        return fail(err, cap, "DSV41_TP8_CHECK_FIRST must be 0 or 1");
     if (T.epoch0 < 2 || T.epoch0 & 1 || T.epoch0 > 1ull << 30) return fail(err, cap, "DSV41_TP8_EPOCH0 must be even, 2 .. 2^30");
     if (!st || st > 60) return fail(err, cap, "DSV41_TP8_STEP_S must be 1 .. 60");
     T.peer_s = (double)p; T.step_s = (double)st;
@@ -673,6 +676,29 @@ static int shared_wait(void *c, Dsv41Engine *e, Dsv41EngineText *x) {
     const uint32_t v = t->seed ? 0 : t->verifies;
     size_t n[4] = {t->no_logits ? 0 : 4ull * t->rows, 4ull * v, 24ull * v, 20ull * v}, all = 0;
     for (int i = 0; i < 4; ++i) { if (n[i] > e->arena.size[buf[i]]) n[i] = e->arena.size[buf[i]]; all += n[i]; }
+#ifdef SV_DRY
+    if (T.tray && getenv("DSV41_DRY_TP8_SKEW") && n[0]) for (int r = 0; r < 4; ++r) ((uint32_t *)(uintptr_t)dsv41_engine_result(e, r, B_TOP_IDS))[x->seed_head ? 0 : t->rows - 1] ^= 1;
+#endif
+    /* LK_RESULT normally travels only 0 -> 1. On a prompt end also send
+     * the run-end IDs 1 -> 0, before either side waits. The same engine
+     * key covers compact seed heads and mixed batches (verifies first).
+     * Mid-prefill chunks without logits never need a reverse message. */
+    const uint32_t kr = t->keep_runs ? t->keep_runs : t->batch;
+    const uint32_t count = T.check_first && !t->no_logits && kr > v ? kr - v : 0;
+    uint32_t mine[DSV41_MAX_RUNS], peer[DSV41_MAX_RUNS];
+    const size_t bytes = sizeof mine[0] * count;
+    if (count) {
+        const uint32_t *ids = dsv41_engine_result(e, 0, B_TOP_IDS);
+        if (kr > DSV41_MAX_RUNS || !ids) { step1_tp8_fault("bad first token batch"); return -1; }
+        for (uint32_t j = v; j < kr; ++j) {
+            const uint32_t w = x->seed_head ? j : t->wire.runs[j].first + t->wire.runs[j].width - 1;
+            if (w >= n[0] / sizeof *ids) { step1_tp8_fault("bad first token row"); return -1; }
+            mine[j - v] = ids[w];
+        }
+        if (T.tray && step1_link_send(LK_RESULT, key, mine, bytes)) {
+            step1_tp8_fault("cannot send first tokens to tray 0"); return -1;
+        }
+    }
     uint8_t *b = malloc(all + 1), *q = b;
     if (!b) return -1;
     if (!T.tray) {
@@ -680,18 +706,25 @@ static int shared_wait(void *c, Dsv41Engine *e, Dsv41EngineText *x) {
         const int bad = step1_link_send(LK_RESULT, key, b, all);
         free(b);
         if (bad) step1_tp8_fault("cannot send to the other tray");
+        if (!bad && count) {
+            const uint64_t start = now_ns();
+            if (step1_link_take(LK_RESULT, key, peer, bytes, LOOP_S) != (long)bytes) {
+                step1_tp8_fault("no first tokens from tray 1"); return -1;
+            }
+            T.first_wait_ns += now_ns() - start;
+            /* The two prefill reductions can round differently. Tray 0
+             * remains authoritative and tray 1 installs its result below. */
+            for (uint32_t j = 0; j < count; ++j) T.first_diff += mine[j] != peer[j];
+            T.first_checks += count;
+        }
         return bad;
     }
     if (step1_link_take(LK_RESULT, key, b, all, LOOP_S) != (long)all) { free(b); step1_tp8_fault("no result of an engine step from tray 0"); return -1; }
-#ifdef SV_DRY
-    if (getenv("DSV41_DRY_TP8_SKEW") && n[0]) for (int r = 0; r < 4; ++r) ((uint32_t *)(uintptr_t)dsv41_engine_result(e, r, B_TOP_IDS))[x->seed_head ? 0 : t->rows - 1] ^= 1;
-#endif
     int diff = 0;
     for (int i = 0; i < 4; q += n[i++]) {
         if (!n[i]) continue;
         const uint32_t *own = dsv41_engine_result(e, 0, buf[i]), *his = (const uint32_t *)(void *)q;
         if (i == 0 && t->seed) {                 /* a seed step uses one row of each run; the others may hold anything */
-            const uint32_t kr = t->keep_runs ? t->keep_runs : t->batch;
             for (uint32_t j = 0; j < kr; ++j) { const uint32_t w = x->seed_head ? j : t->wire.runs[j].first + t->wire.runs[j].width - 1; diff |= own[w] != his[w]; }
         } else if (i < 3) diff |= memcmp(own, his, n[i]) != 0;
         for (int r = 0; r < 4; ++r) memcpy((void *)(uintptr_t)dsv41_engine_result(e, r, buf[i]), q, n[i]);
@@ -872,6 +905,9 @@ int step1_tp8_finish(int rc) {
     if (T.it) {
         uint64_t mo, bo, mi, bi;
         step1_link_stats(&mo, &bo, &mi, &bi);
+        if (T.check_first && !T.tray)
+            fprintf(stderr, "server: %llu first tokens compared, %llu first tokens different, %.3f ms total wait before TTFT\n",
+                    ULL(T.first_checks), ULL(T.first_diff), (double)T.first_wait_ns / 1e6);
         fprintf(stderr, "server: tray %d: %llu iterations, %llu with a look at the sockets; %llu launches waited for tray 1; %llu step hashes compared, %s; %llu engine steps, %llu gave another token than on tray 0\n",
                 T.tray, ULL(T.it), ULL(T.windows), ULL(T.acked), ULL(checked), T.fault ? "see the fault" : "all equal", ULL(T.engine_steps), ULL(T.engine_diff));
         fprintf(stderr, "server: tray %d: link: %llu messages out (%.1f KB), %llu in (%.1f KB)", T.tray, ULL(mo), (double)bo / 1e3, ULL(mi), (double)bi / 1e3);
