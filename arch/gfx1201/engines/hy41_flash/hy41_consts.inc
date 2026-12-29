@@ -25,15 +25,27 @@
 %define HY41_SYS_pread64            17
 %define HY41_SYS_clock_gettime      228
 %define HY41_SYS_exit_group         231
+%define HY41_SYS_io_uring_setup     425
+%define HY41_SYS_io_uring_enter     426
 
 %define HY41_CLOCK_MONOTONIC        1
 %define HY41_O_RDONLY               0
 %define HY41_O_DIRECT               0x4000
 %define HY41_PROT_READ              1
 %define HY41_PROT_WRITE             2
+%define HY41_MAP_SHARED             1
 %define HY41_MAP_PRIVATE            2
 %define HY41_MAP_ANONYMOUS          0x20
+%define HY41_MAP_POPULATE           0x8000
 %define HY41_EINTR                  4
+%define HY41_IORING_OP_READ         22
+%define HY41_IOSQE_ASYNC            0x10
+%define HY41_IORING_ENTER_GETEVENTS 1
+%define HY41_IORING_OFF_SQ_RING     0
+%define HY41_IORING_OFF_CQ_RING     0x8000000
+%define HY41_IORING_OFF_SQES        0x10000000
+%define HY41_ENGRAM_URING_ENTRIES   128
+%define HY41_ENGRAM_URING_BATCH     64
 %define HY41_PAGE_SIZE              4096
 %define HY41_PAGE_MASK              4095
 %define HY41_STAT_SIZE_OFF          48
@@ -362,10 +374,30 @@ struc Hy41EngramTable
     .cache_tags:        resq 1                      ; u32[sets * 8]
     .cache_ages:        resq 1                      ; u32[sets * 8]
     .cache_data:        resq 1                      ; u8[sets * 8 * 98]
-    .bounce_buf:        resq 1                      ; 8192 B aligned O_DIRECT bounce
+    .bounce_buf:        resq 1                      ; 64 * 8192 B aligned bounce pool
+    .miss_meta:         resq 1                      ; 64 * 16 B wave miss scratch
     .hits:              resq 1
     .misses:            resq 1
     .ssd_reads:         resq 1
+    ; io_uring state for batched parallel SSD reads
+    .uring_fd:          resd 1
+    .uring_active:      resd 1
+    .uring_sq_entries:  resd 1
+    .uring_cq_entries:  resd 1
+    .uring_sq_mask:     resd 1
+    .uring_cq_mask:     resd 1
+    .uring_sq_ring:     resq 1
+    .uring_sq_ring_sz:  resq 1
+    .uring_cq_ring:     resq 1
+    .uring_cq_ring_sz:  resq 1
+    .uring_sqes:        resq 1
+    .uring_sqes_sz:     resq 1
+    .uring_sq_head:     resq 1
+    .uring_sq_tail:     resq 1
+    .uring_sq_array:    resq 1
+    .uring_cq_head:     resq 1
+    .uring_cq_tail:     resq 1
+    .uring_cqes:        resq 1
 endstruc
 
 %endif

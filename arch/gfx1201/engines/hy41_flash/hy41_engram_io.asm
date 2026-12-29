@@ -614,6 +614,7 @@ hy41_engram_table_open:
     mov ecx, Hy41EngramTable_size
     rep stosb
     mov dword [rbx + Hy41EngramTable.fd], -1
+    mov dword [rbx + Hy41EngramTable.uring_fd], -1
     mov [rbx + Hy41EngramTable.data_off], r12
     mov [rbx + Hy41EngramTable.n_rows], r13
 
@@ -665,8 +666,8 @@ hy41_engram_table_open:
     dec eax
     mov [rbx + Hy41EngramTable.cache_mask], eax
 
-    ; Allocate RowCache + 8192 B aligned bounce buffer in one mmap:
-    ;   tags: sets*8*4, ages: sets*8*4, data: sets*8*98, bounce: 8192
+    ; Allocate RowCache + 64*8192 B aligned bounce pool + 64*16 B miss_meta in one mmap:
+    ;   bounce: 524288 B, miss_meta: 4096 B, tags: sets*8*4, ages: sets*8*4, data: sets*8*98
     mov eax, [rbx + Hy41EngramTable.cache_sets]
     shl rax, 3                      ; total_slots = sets * 8
     mov r12, rax
@@ -675,7 +676,7 @@ hy41_engram_table_open:
     imul r14, r12, HY41_ENGRAM_ROW_BYTES ; data_sz
     lea rsi, [r13 + r13]
     add rsi, r14
-    add rsi, 8192 + 4095
+    add rsi, (HY41_ENGRAM_URING_BATCH * 8192 + 4096 + 4095)
     and rsi, ~4095                  ; page aligned
     mov [rbx + Hy41EngramTable.cache_mem_sz], rsi
 
@@ -690,8 +691,10 @@ hy41_engram_table_open:
     js .err_mmap
 
     mov [rbx + Hy41EngramTable.cache_mem], rax
-    mov [rbx + Hy41EngramTable.bounce_buf], rax ; page-aligned.
-    add rax, 8192
+    mov [rbx + Hy41EngramTable.bounce_buf], rax ; page-aligned 512 KiB pool
+    add rax, (HY41_ENGRAM_URING_BATCH * 8192)
+    mov [rbx + Hy41EngramTable.miss_meta], rax
+    add rax, 4096
     mov [rbx + Hy41EngramTable.cache_tags], rax
     add rax, r13
     mov [rbx + Hy41EngramTable.cache_ages], rax
@@ -703,6 +706,10 @@ hy41_engram_table_open:
     mov rcx, r12
     mov eax, HY41_ENGRAM_CACHE_EMPTY
     rep stosd
+
+    ; Optional io_uring setup (fallback silently to pread64 if unavailable)
+    mov rdi, rbx
+    call hy41_engram_uring_init
 
     xor eax, eax
     pop r15
@@ -727,11 +734,203 @@ hy41_engram_table_open:
     ret
 
 ; ============================================================================
+; Internal: hy41_engram_uring_init(Hy41EngramTable *tab [rdi]) -> i32
+; ============================================================================
+hy41_engram_uring_init:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 128
+    mov rbx, rdi
+
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 16
+    rep stosq
+
+    mov eax, HY41_SYS_io_uring_setup
+    mov edi, HY41_ENGRAM_URING_ENTRIES
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .ui_fail
+    mov r12d, eax
+    mov [rbx + Hy41EngramTable.uring_fd], r12d
+
+    mov eax, [rsp + 0x00]
+    mov [rbx + Hy41EngramTable.uring_sq_entries], eax
+    mov ecx, [rsp + 0x04]
+    mov [rbx + Hy41EngramTable.uring_cq_entries], ecx
+
+    mov r13d, [rsp + 0x40]          ; sq_off.array
+    shl eax, 2
+    add r13, rax
+    mov eax, [rsp + 0x64]           ; cq_off.cqes
+    shl rcx, 4
+    add rax, rcx
+    test dword [rsp + 0x14], 1      ; IORING_FEAT_SINGLE_MMAP
+    jz .ui_dual
+    cmp rax, r13
+    cmova r13, rax
+.ui_dual:
+    mov [rbx + Hy41EngramTable.uring_sq_ring_sz], r13
+
+    mov eax, HY41_SYS_mmap
+    xor edi, edi
+    mov rsi, r13
+    mov edx, HY41_PROT_READ | HY41_PROT_WRITE
+    mov r10d, HY41_MAP_SHARED | HY41_MAP_POPULATE
+    mov r8d, r12d
+    mov r9, HY41_IORING_OFF_SQ_RING
+    syscall
+    cmp rax, -4095
+    jae .ui_cf
+    mov [rbx + Hy41EngramTable.uring_sq_ring], rax
+    mov rcx, rax
+
+    mov eax, [rsp + 0x28]
+    lea rdx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_sq_head], rdx
+    mov eax, [rsp + 0x2C]
+    lea rdx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_sq_tail], rdx
+    mov eax, [rsp + 0x30]
+    mov edx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_sq_mask], edx
+    mov eax, [rsp + 0x40]
+    lea rdx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_sq_array], rdx
+
+    test dword [rsp + 0x14], 1
+    jnz .ui_cq_sh
+    mov eax, [rsp + 0x64]
+    mov r8d, [rsp + 0x04]
+    shl r8, 4
+    add rax, r8
+    mov [rbx + Hy41EngramTable.uring_cq_ring_sz], rax
+    mov rsi, rax
+    mov eax, HY41_SYS_mmap
+    xor edi, edi
+    mov edx, HY41_PROT_READ | HY41_PROT_WRITE
+    mov r10d, HY41_MAP_SHARED | HY41_MAP_POPULATE
+    mov r8d, r12d
+    mov r9, HY41_IORING_OFF_CQ_RING
+    syscall
+    cmp rax, -4095
+    jae .ui_cf
+    mov [rbx + Hy41EngramTable.uring_cq_ring], rax
+    mov rcx, rax
+    jmp .ui_cq_p
+.ui_cq_sh:
+    mov qword [rbx + Hy41EngramTable.uring_cq_ring], 0
+    mov qword [rbx + Hy41EngramTable.uring_cq_ring_sz], 0
+    mov rcx, [rbx + Hy41EngramTable.uring_sq_ring]
+.ui_cq_p:
+    mov eax, [rsp + 0x50]
+    lea rdx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_cq_head], rdx
+    mov eax, [rsp + 0x54]
+    lea rdx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_cq_tail], rdx
+    mov eax, [rsp + 0x58]
+    mov edx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_cq_mask], edx
+    mov eax, [rsp + 0x64]
+    lea rdx, [rcx + rax]
+    mov [rbx + Hy41EngramTable.uring_cqes], rdx
+
+    mov esi, [rbx + Hy41EngramTable.uring_sq_entries]
+    shl rsi, 6
+    mov [rbx + Hy41EngramTable.uring_sqes_sz], rsi
+    mov eax, HY41_SYS_mmap
+    xor edi, edi
+    mov edx, HY41_PROT_READ | HY41_PROT_WRITE
+    mov r10d, HY41_MAP_SHARED | HY41_MAP_POPULATE
+    mov r8d, r12d
+    mov r9, HY41_IORING_OFF_SQES
+    syscall
+    cmp rax, -4095
+    jae .ui_cf
+    mov [rbx + Hy41EngramTable.uring_sqes], rax
+    mov dword [rbx + Hy41EngramTable.uring_active], 1
+    xor eax, eax
+    add rsp, 128
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.ui_cf:
+    mov rdi, [rbx + Hy41EngramTable.uring_sq_ring]
+    test rdi, rdi
+    jz .ui_cf2
+    mov rsi, [rbx + Hy41EngramTable.uring_sq_ring_sz]
+    mov eax, HY41_SYS_munmap
+    syscall
+    mov qword [rbx + Hy41EngramTable.uring_sq_ring], 0
+.ui_cf2:
+    mov rdi, [rbx + Hy41EngramTable.uring_cq_ring]
+    test rdi, rdi
+    jz .ui_cf3
+    mov rsi, [rbx + Hy41EngramTable.uring_cq_ring_sz]
+    mov eax, HY41_SYS_munmap
+    syscall
+    mov qword [rbx + Hy41EngramTable.uring_cq_ring], 0
+.ui_cf3:
+    mov edi, r12d
+    mov eax, HY41_SYS_close
+    syscall
+    mov dword [rbx + Hy41EngramTable.uring_fd], -1
+.ui_fail:
+    mov eax, -1
+    add rsp, 128
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; void hy41_engram_table_close(Hy41EngramTable *tab [rdi])
 ; ============================================================================
 hy41_engram_table_close:
     push rbx
     mov rbx, rdi
+    ; Close io_uring BEFORE unmapping bounce_buf
+    cmp dword [rbx + Hy41EngramTable.uring_active], 0
+    je .no_ur
+    mov rdi, [rbx + Hy41EngramTable.uring_sqes]
+    test rdi, rdi
+    jz .u_c1
+    mov rsi, [rbx + Hy41EngramTable.uring_sqes_sz]
+    mov eax, HY41_SYS_munmap
+    syscall
+    mov qword [rbx + Hy41EngramTable.uring_sqes], 0
+.u_c1:
+    mov rdi, [rbx + Hy41EngramTable.uring_cq_ring]
+    test rdi, rdi
+    jz .u_c2
+    mov rsi, [rbx + Hy41EngramTable.uring_cq_ring_sz]
+    mov eax, HY41_SYS_munmap
+    syscall
+    mov qword [rbx + Hy41EngramTable.uring_cq_ring], 0
+.u_c2:
+    mov rdi, [rbx + Hy41EngramTable.uring_sq_ring]
+    test rdi, rdi
+    jz .u_c3
+    mov rsi, [rbx + Hy41EngramTable.uring_sq_ring_sz]
+    mov eax, HY41_SYS_munmap
+    syscall
+    mov qword [rbx + Hy41EngramTable.uring_sq_ring], 0
+.u_c3:
+    mov edi, [rbx + Hy41EngramTable.uring_fd]
+    test edi, edi
+    js .u_c4
+    mov eax, HY41_SYS_close
+    syscall
+    mov dword [rbx + Hy41EngramTable.uring_fd], -1
+.u_c4:
+    mov dword [rbx + Hy41EngramTable.uring_active], 0
+.no_ur:
     mov edi, [rbx + Hy41EngramTable.fd]
     test edi, edi
     js .no_fd
@@ -758,12 +957,19 @@ hy41_engram_table_read_rows:
     push r13
     push r14
     push r15
-    sub rsp, 24
+    sub rsp, 40
     mov rbx, rdi                    ; tab
     mov r12, rsi                    ; row_ids
     mov r13d, edx                   ; count
     mov r14, rcx                    ; out_raw_98
 
+    ; Fast batched io_uring path when active & count > 1
+    cmp dword [rbx + Hy41EngramTable.uring_active], 0
+    je .serial_start
+    cmp r13d, 1
+    ja .uring_start
+
+.serial_start:
     xor r15d, r15d                  ; i = 0..count-1
 .row_lp:
     cmp r15d, r13d
@@ -907,7 +1113,7 @@ hy41_engram_table_read_rows:
 
 .ok:
     xor eax, eax
-    add rsp, 24
+    add rsp, 40
     pop r15
     pop r14
     pop r13
@@ -917,7 +1123,7 @@ hy41_engram_table_read_rows:
     ret
 .err_io:
     mov eax, HY41_ERR_READ
-    add rsp, 24
+    add rsp, 40
     pop r15
     pop r14
     pop r13
@@ -925,5 +1131,267 @@ hy41_engram_table_read_rows:
     pop rbp
     pop rbx
     ret
+
+; --- Batched io_uring wave reader (up to 64 parallel SSD reads per syscall) ---
+; [rsp+0]  = n_miss (u32, 0..64)
+; [rsp+8]  = sq_tail_local (u32)
+; miss_meta[m] (16 B): +0=i (u32), +4=row_id (u32), +8=base_slot (u32), +12=pad_in_page (u32)
+.uring_start:
+    xor r15d, r15d                  ; i = 0..count-1
+    mov dword [rsp + 0], 0          ; n_miss = 0
+    mov rax, [rbx + Hy41EngramTable.uring_sq_tail]
+    mov eax, [rax]
+    mov [rsp + 8], eax              ; sq_tail_local
+
+.u_lp:
+    cmp r15d, r13d
+    jae .u_flush_final
+    mov ebp, [r12 + r15*4]          ; row_id
+    mov eax, ebp
+    imul eax, eax, 0x9E3779B1
+    shr eax, 16
+    and eax, [rbx + Hy41EngramTable.cache_mask]
+    shl eax, 3                      ; base_slot = set * 8
+
+    mov r8, [rbx + Hy41EngramTable.cache_tags]
+    xor ecx, ecx
+.u_probe:
+    cmp ecx, 8
+    jae .u_miss
+    lea edx, [eax + ecx]
+    cmp [r8 + rdx*4], ebp
+    je .u_hit
+    inc ecx
+    jmp .u_probe
+
+.u_hit:
+    inc qword [rbx + Hy41EngramTable.hits]
+    mov r9d, [rbx + Hy41EngramTable.cache_tick]
+    inc r9d
+    and r9d, HY41_ENGRAM_AGE_TICK_MASK
+    mov [rbx + Hy41EngramTable.cache_tick], r9d
+    mov r10, [rbx + Hy41EngramTable.cache_ages]
+    mov [r10 + rdx*4], r9d
+    imul rsi, rdx, HY41_ENGRAM_ROW_BYTES
+    add rsi, [rbx + Hy41EngramTable.cache_data]
+    imul rdi, r15, HY41_ENGRAM_ROW_BYTES
+    add rdi, r14
+    mov ecx, 12
+    rep movsq
+    movsw
+    inc r15d
+    jmp .u_lp
+
+.u_miss:
+    inc qword [rbx + Hy41EngramTable.misses]
+    inc qword [rbx + Hy41EngramTable.ssd_reads]
+
+    ; Record miss_meta[m]
+    mov r8d, [rsp + 0]              ; m = n_miss
+    mov r9, [rbx + Hy41EngramTable.miss_meta]
+    mov r10, r8
+    shl r10, 4
+    mov [r9 + r10 + 0], r15d        ; i
+    mov [r9 + r10 + 4], ebp         ; row_id
+    mov [r9 + r10 + 8], eax         ; base_slot
+
+    ; Compute file offset, aligned offset, read length, pad
+    mov eax, ebp
+    imul rax, rax, HY41_ENGRAM_ROW_BYTES
+    add rax, [rbx + Hy41EngramTable.data_off]
+    xor ecx, ecx                    ; pad = 0
+    mov edx, HY41_ENGRAM_ROW_BYTES  ; len = 98
+    cmp dword [rbx + Hy41EngramTable.use_odirect], 0
+    je .u_off_ok
+    mov rcx, rax
+    and rcx, 4095
+    and rax, ~4095
+    mov edx, 4096
+    lea r11, [rcx + HY41_ENGRAM_ROW_BYTES]
+    cmp r11, 4096
+    jbe .u_off_ok
+    mov edx, 8192
+.u_off_ok:
+    mov [r9 + r10 + 12], ecx        ; pad_in_page
+
+    ; Fill SQE at sq_idx = sq_tail_local & sq_mask
+    mov r11d, [rsp + 8]
+    and r11d, [rbx + Hy41EngramTable.uring_sq_mask]
+    mov rdi, r11
+    shl rdi, 6                      ; * 64B SQE
+    add rdi, [rbx + Hy41EngramTable.uring_sqes]
+    ; Zero 64B SQE cleanly
+    mov qword [rdi + 0], 0
+    mov qword [rdi + 8], 0
+    mov qword [rdi + 16], 0
+    mov qword [rdi + 24], 0
+    mov qword [rdi + 32], 0
+    mov qword [rdi + 40], 0
+    mov qword [rdi + 48], 0
+    mov qword [rdi + 56], 0
+    mov byte [rdi + 0], HY41_IORING_OP_READ
+    mov byte [rdi + 1], HY41_IOSQE_ASYNC
+    mov ecx, [rbx + Hy41EngramTable.fd]
+    mov [rdi + 4], ecx
+    mov [rdi + 8], rax              ; off
+    mov rcx, r8
+    shl rcx, 13                     ; m * 8192
+    add rcx, [rbx + Hy41EngramTable.bounce_buf]
+    mov [rdi + 16], rcx             ; addr
+    mov [rdi + 24], edx             ; len
+    mov [rdi + 32], r8              ; user_data = m
+
+    ; sq_array[sq_idx] = sq_idx; sq_tail_local++; n_miss++
+    mov rcx, [rbx + Hy41EngramTable.uring_sq_array]
+    mov [rcx + r11*4], r11d
+    inc dword [rsp + 8]
+    inc r8d
+    mov [rsp + 0], r8d
+    inc r15d
+    cmp r8d, HY41_ENGRAM_URING_BATCH
+    jb .u_lp
+    jmp .u_flush_wave
+
+.u_flush_final:
+    cmp dword [rsp + 0], 0
+    je .ok
+
+.u_flush_wave:
+    ; Publish sq_tail & submit+wait all n_miss CQEs in one io_uring_enter
+    sfence
+    mov rax, [rbx + Hy41EngramTable.uring_sq_tail]
+    mov ecx, [rsp + 8]
+    mov [rax], ecx
+    mov r10d, [rsp + 0]             ; n_miss to submit & complete
+    mov [rsp + 16], r10d            ; rem_submit
+    mov [rsp + 20], r10d            ; rem_cqe
+.u_enter_lp:
+    mov edi, [rbx + Hy41EngramTable.uring_fd]
+    mov esi, [rsp + 16]             ; to_submit
+    mov edx, [rsp + 20]             ; min_complete
+    mov r10d, HY41_IORING_ENTER_GETEVENTS
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, HY41_SYS_io_uring_enter
+    syscall
+    cmp rax, -HY41_EINTR
+    je .u_enter_lp
+    test rax, rax
+    js .err_io
+    ; All submitted SQEs accepted on first call; verify cq_tail - cq_head >= rem_cqe
+    mov dword [rsp + 16], 0
+    lfence
+    mov rcx, [rbx + Hy41EngramTable.uring_cq_tail]
+    mov eax, [rcx]
+    mov rdx, [rbx + Hy41EngramTable.uring_cq_head]
+    sub eax, [rdx]
+    cmp eax, [rsp + 20]
+    jb .u_enter_lp
+
+    ; Reap n_miss CQEs and validate res >= 98
+    mov r8d, [rsp + 0]              ; n_miss
+    mov rdx, [rbx + Hy41EngramTable.uring_cq_head]
+    mov ecx, [rdx]                  ; head
+    mov r9d, [rbx + Hy41EngramTable.uring_cq_mask]
+    mov r10, [rbx + Hy41EngramTable.uring_cqes]
+    xor eax, eax
+.u_reap:
+    cmp eax, r8d
+    jae .u_reap_done
+    mov r11d, ecx
+    and r11d, r9d
+    shl r11, 4                      ; * 16B CQE
+    cmp dword [r10 + r11 + 8], HY41_ENGRAM_ROW_BYTES
+    jl .err_io
+    inc ecx
+    inc eax
+    jmp .u_reap
+.u_reap_done:
+    sfence
+    mov [rdx], ecx                  ; advance cq_head
+
+    ; Copy all n_miss rows to out_raw_98 and insert into 8-way RowCache (dedup tags!)
+    xor r10d, r10d                  ; m = 0..n_miss-1
+.u_ins_lp:
+    cmp r10d, [rsp + 0]
+    jae .u_wave_done
+    mov r9, [rbx + Hy41EngramTable.miss_meta]
+    mov r11, r10
+    shl r11, 4
+    mov eax, [r9 + r11 + 0]         ; orig i
+    mov ebp, [r9 + r11 + 4]         ; row_id
+    mov r8d, [r9 + r11 + 8]         ; base_slot
+    mov ecx, [r9 + r11 + 12]        ; pad_in_page
+
+    ; src = bounce_buf + m * 8192 + pad
+    mov rsi, r10
+    shl rsi, 13
+    add rsi, [rbx + Hy41EngramTable.bounce_buf]
+    add rsi, rcx
+    mov [rsp + 24], rsi             ; save src
+
+    ; Copy 98B -> out_raw_98[orig_i * 98]
+    imul rdi, rax, HY41_ENGRAM_ROW_BYTES
+    add rdi, r14
+    mov ecx, 12
+    rep movsq
+    movsw
+
+    ; Check if row_id already inserted in this set by an earlier entry in same wave
+    mov r9, [rbx + Hy41EngramTable.cache_tags]
+    xor ecx, ecx
+.u_dup_chk:
+    cmp ecx, 8
+    jae .u_pick_vic
+    lea edx, [r8d + ecx]
+    cmp [r9 + rdx*4], ebp
+    je .u_ins_nx
+    inc ecx
+    jmp .u_dup_chk
+
+.u_pick_vic:
+    mov r11, [rbx + Hy41EngramTable.cache_ages]
+    mov edx, r8d                    ; victim = base_slot
+    mov edi, 0xFFFFFFFF             ; min_age
+    xor ecx, ecx
+.u_vic_lp:
+    cmp ecx, 8
+    jae .u_vic_ok
+    lea eax, [r8d + ecx]
+    cmp dword [r9 + rax*4], HY41_ENGRAM_CACHE_EMPTY
+    je .u_vic_empty
+    mov eax, [r11 + rax*4]
+    cmp eax, edi
+    jae .u_vic_nx
+    mov edi, eax
+    lea edx, [r8d + ecx]
+.u_vic_nx:
+    inc ecx
+    jmp .u_vic_lp
+.u_vic_empty:
+    lea edx, [r8d + ecx]
+.u_vic_ok:
+    mov [r9 + rdx*4], ebp
+    mov eax, [rbx + Hy41EngramTable.cache_tick]
+    inc eax
+    and eax, HY41_ENGRAM_AGE_TICK_MASK
+    mov [rbx + Hy41EngramTable.cache_tick], eax
+    mov [r11 + rdx*4], eax
+    mov rsi, [rsp + 24]
+    imul rdi, rdx, HY41_ENGRAM_ROW_BYTES
+    add rdi, [rbx + Hy41EngramTable.cache_data]
+    mov ecx, 12
+    rep movsq
+    movsw
+
+.u_ins_nx:
+    inc r10d
+    jmp .u_ins_lp
+
+.u_wave_done:
+    mov dword [rsp + 0], 0
+    cmp r15d, r13d
+    jb .u_lp
+    jmp .ok
 
 section .note.GNU-stack noalloc noexec nowrite progbits

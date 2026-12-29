@@ -312,10 +312,10 @@ bind_act_ptrs:
     SLICE_ACT Hy41Ctx.idx_q_va,       (HY41_MAX_PF_CHUNK * 2048 * 4)
     SLICE_ACT Hy41Ctx.idx_raw_k_va,   (HY41_MAX_PF_CHUNK * 128 * 4)
     SLICE_ACT Hy41Ctx.idx_hw_va,      (HY41_MAX_PF_CHUNK * 16 * 4)
-    ; idx_scores: HY41_MAX_PF_CHUNK * (max_seq / 4) * 4 = 256 * max_seq bytes
+    ; idx_scores: HY41_MAX_PF_CHUNK * (max_seq / 4) * 4 = HY41_MAX_PF_CHUNK * max_seq bytes
     mov [rbx + Hy41Ctx.idx_scores_va], rax
     mov ecx, [rbx + Hy41Ctx.max_seq]
-    shl rcx, 8                      ; 256 * max_seq
+    imul rcx, rcx, HY41_MAX_PF_CHUNK
     add rcx, 4095
     and rcx, ~4095
     add rax, rcx
@@ -1006,6 +1006,9 @@ hy41_ctx_init:
     test eax, eax
     jnz .pf_ok
     mov eax, HY41_DEFAULT_PF_CHUNK
+    cmp dword [rbx + Hy41Ctx.is_unified], 0
+    jne .pf_ok
+    mov eax, 256
 .pf_ok:
     cmp eax, HY41_MAX_PF_CHUNK
     jbe .pf_cap
@@ -1110,8 +1113,8 @@ hy41_ctx_init:
     test eax, eax
     js .ret
 
-    ; 4. Allocate coherent GTT handshake + karg ring (4 MiB, shared under --pp2)
-    mov rdi, (4 * 1024 * 1024)
+    ; 4. Allocate coherent GTT handshake + karg ring (8 MiB, shared under --pp2)
+    mov rdi, (8 * 1024 * 1024)
     mov esi, ENG_KFD_GTT_COH
 %ifndef GFX1151
     cmp dword [rbx + Hy41Ctx.pp2], 0
@@ -1125,7 +1128,7 @@ hy41_ctx_init:
     test rax, rax
     jz .err_kfd
     mov [rbx + Hy41Ctx.gtt_hs_va], rax
-    add qword [rbx + Hy41Ctx.total_gpu_bytes], (4 * 1024 * 1024)
+    add qword [rbx + Hy41Ctx.total_gpu_bytes], (8 * 1024 * 1024)
 
     ; Slice coherent GTT handshake
     %macro SLICE_HS 2
@@ -1310,14 +1313,14 @@ hy41_ctx_init:
     cmp dword [rbx + Hy41Ctx.pp2], 0
     je .alloc_hist
 %ifndef GFX1151
-    ; Shared hop buffer for x_hc (12 MiB for B <= 256)
-    mov rdi, (12 * 1024 * 1024)
+    ; Shared hop buffer for x_hc (24 MiB for B <= 512)
+    mov rdi, (HY41_MAX_PF_CHUNK * 4 * 3072 * 4)
     mov esi, ENG_KFD_GTT_COH
     call kfd_alloc_shared
     test rax, rax
     jz .err_kfd
     mov [rbx + Hy41Ctx.hop_x_hc_va], rax
-    add qword [rbx + Hy41Ctx.total_gpu_bytes], (12 * 1024 * 1024)
+    add qword [rbx + Hy41Ctx.total_gpu_bytes], (HY41_MAX_PF_CHUNK * 4 * 3072 * 4)
 
     mov edi, 1
     call kfd_set_device
@@ -1641,8 +1644,7 @@ hy41_step_batch:
     test [rbx + Hy41Ctx.engram_active_mask], eax
     jz .eng_pre_nx
     ; live_va = eng_live_va + slot * (HY41_MAX_PF_CHUNK * 4)
-    mov r14, rbp
-    shl r14, 10                     ; slot * 1024
+    imul r14, rbp, (HY41_MAX_PF_CHUNK * 4)
     add r14, [rbx + Hy41Ctx.eng_live_va]
     sub rsp, 32
     mov [rsp + 0], ebp              ; mod_idx
@@ -1843,8 +1845,7 @@ hy41_step_batch:
     mov [rax + 0x28], rcx
     mov rcx, [r15 + Hy41EngramLayerW.scales_va]
     mov [rax + 0x30], rcx
-    mov rcx, r14
-    shl rcx, 10                     ; slot * 1024
+    imul rcx, r14, (HY41_MAX_PF_CHUNK * 4)
     add rcx, [rbx + Hy41Ctx.eng_live_va]
     mov [rax + 0x38], rcx
     mov ecx, [rsp + 0]

@@ -11,10 +11,10 @@
 %include "hy41_consts.inc"
 
 %define HY41_DEFAULT_MAX_SEQ        4096
-%define HY41_DEFAULT_PF_CHUNK       256
-%define HY41_MAX_PF_CHUNK           256
-%define HY41_MAX_MOE_VIRT           640         ; 512 experts + extra slices when cnt > 64
-%define HY41_KARG_SLOTS             2048
+%define HY41_DEFAULT_PF_CHUNK       512
+%define HY41_MAX_PF_CHUNK           512
+%define HY41_MAX_MOE_VIRT           1024        ; 512 experts + extra slices when cnt > 64
+%define HY41_KARG_SLOTS             4096
 %define HY41_KARG_STRIDE            256
 %define HY41_HEAD_SCREEN_H          64
 %define HY41_HEAD_W2BIT_BYTES       (((HY41_HEAD_CHUNKS * (HY41_HIDDEN / 128) * 4352) + 4095) & ~4095)
