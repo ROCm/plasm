@@ -1,6 +1,6 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-/* Weights of the one-launch step for ranks 0 .. 3 of TP4, from the checkpoint into the layouts that the kernels read.
+/* Weights of the one-launch step for the four ranks of this process, from the checkpoint into the layouts that the kernels read.
  * Build: cc -std=gnu11 -O2 -march=native -fopenmp step1_pack.c step1_pack_tables.c ... -lm. Needs AVX-512 as c1_pack.h does; the files are read through
  * the page cache.
  * Every address comes with its size. Anything missing or of the wrong size is an error: no stand-in page, no exit(). */
@@ -52,6 +52,9 @@ typedef struct {
     int tile16;                              /* 1: wqkv, wqb, woa, wob and iqw of layers 0 .. 39 are written preshuffled, [N/16][K/16][16 rows][16 bytes], for target objects that read
                                               * them so; the same sizes and addresses, other target weights unchanged. The written bytes are read back and compared. */
     int draft_tile16;                       /* Apply the same layout to draft wqkv, wqb, woa and wob independently. */
+#if STEP1_TP == 8
+    int rank0;                               /* 0 or 4: the step rank of the first of the four */
+#endif
 } Step1PackOpt;
 /* 0, or -1 with the reason in err. After an error the memory that was handed out belongs to the caller as before (no free here). */
 int step1_pack_load(const Step1PackOpt *opt, Step1PackRank out[STEP1_PACK_RANKS], char *err, size_t err_cap);
@@ -62,12 +65,12 @@ uint64_t step1_pack_device_bytes(const Step1PackOpt *opt, char *err, size_t err_
  * find(ctx, name, bytes): address of the step buffer with that name, which must hold at least that many bytes; 0 = not there: error.
  * Names are those of the tables; kwd0 .. kwd42 [slots*133][512] and kws0 .. [slots*133][16] are the window rings; the owners' state is
  * ckv2 cscore2 .. ; the table's name decides where two share one: ctx_rcos ctx_rsin ctx_kvw ctx_roff belong to the draft context.
- * recv[r]: receive buffer of rank r as this rank sees it. outh: host address of the step's results. */
+ * recv[r]: receive buffer of step rank r as this rank sees it. outh: host address of the step's results. */
 typedef struct {
     uint64_t kmd[4], kms[4], iplane[4], iscale[4];             /* owners 2, 8, 14, 20: [pages*rpp][256], [..][32], [..][64], [..][4] */
     uint64_t kmd_bytes[4], kms_bytes[4], iplane_bytes[4], iscale_bytes[4];
     uint32_t pages, slots;                                     /* pages of 16 tokens; request slots of rings and state */
-    uint64_t recv[STEP1_PACK_RANKS], outh;
+    uint64_t recv[STEP1_TP], outh;
 } Step1PackKv;
 typedef uint64_t (*Step1PackFind)(void *ctx, const char *name, size_t bytes);
 int step1_pack_tables(const Step1PackRank *w, const Step1PackKv *kv, Step1PackFind find, void *ctx, C1Fp *fp, C1Tp *tp, C1Ctx *cx, char *err, size_t err_cap);

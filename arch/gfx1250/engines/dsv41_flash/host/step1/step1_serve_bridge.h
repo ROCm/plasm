@@ -113,6 +113,9 @@ typedef struct {
     uint64_t   hi_desc_va;    /* Step1HiDesc device VRAM buffer (required if enqueue_hi_copy != NULL) */
     uint64_t   outsl_va;      /* device VRAM C1Outputs VA (required & != outh if enqueue_wt_copy != NULL) */
     C1Outputs *outh;          /* pinned coherent host outputs (2-slot pair, zero D2H) */
+#if STEP1_TP == 8
+    uint64_t   recv_low[4];   /* receive buffers of step ranks 0..3 in the address space of this rank's GPU */
+#endif
     Step1RingSwa  ring_swa;   /* 43 MXFP8 flat rings [slots * 133] */
     Step1RingComp ring_comp;  /* 3 ratio-2 compressor tail rings [slots][7][512] f32 */
 } Step1BridgeRank;

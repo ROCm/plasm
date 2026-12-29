@@ -13,7 +13,11 @@ static const char *const fp_names[] = {"R","y","pre","post","comb","fnh","fnl","
     "noise","x8","xs","ctxtab","dgeom","tids","eng8","engs","engkv","engpart","mroute","mchist","englook"};
 static const char *const at_names[] = {"x8","xs","wqkv","wqkv_s","qnw","kvnw","wqb","wqb_s","kv","sel","sink","rcos","rsin","woa","woa_s",
     "wob","wob_s","qkv_part","qkv","ss","qr8","qrs","kvn","q","apart","aml","o8","os_","y8","ys","ypart","out","opart","tpout",
-    "recv0","recv1","recv2","recv3"};
+    "recv0","recv1","recv2","recv3",
+#if STEP1_TP == 8
+    "recv4","recv5","recv6","recv7",
+#endif
+    };
 extern const char *const step1_pack_l_names[C1_L_COUNT];
 const char *const step1_pack_l_names[C1_L_COUNT] = {"wqkv","wqkv_s","wqb","wqb_s","woa","woa_s","wob","wob_s","qnw","kvnw","sink","fnh","fnl","hsc","hbs",
     "nw","gate","gbias","afnh","afnl","ahsc","ahbs","anw","mw13","ms13","mw2","ms2","rcos","rsin","shplane","ksel","knsel","kring",
@@ -36,18 +40,18 @@ static const struct { const char *n; size_t b; } need[] = {
     {"ys", T*64}, {"ypart", 256*T*32*4}, {"out", T*H*4}, {"opart", 256*T*80*4}, {"tpout", 256*480*4}, {"x8", T*H}, {"xs", T*160*4},
     {"R", T*4*H*2}, {"y", T*H*2}, {"pre", T*16}, {"post", T*16}, {"comb", T*64}, {"Rout", T*4*H*2}, {"xn", T*H*2}, {"fx8", T*H*3/2},
     {"fxs", T*160*2}, {"part", 768*32*4}, {"plog", 768*384*4}, {"cand", 768*6*8}, {"cands", 768*6*4}, {"npre", T*16}, {"npost", T*16},
-    {"ncomb", T*64}, {"ids", T*6*4}, {"wts", T*6*4}, {"mout", (48*6 + 48 + 1)*H*4}, {"mid8", 384*16*640}, {"midc", 384*16*32},
+    {"ncomb", T*64}, {"ids", T*6*4}, {"wts", T*6*4}, {"mout", (48*6 + 48 + 1)*H*4}, {"mid8", 384*16*C1_FFN_PAD}, {"midc", 384*16*32},
     {"aRout", T*4*H*2}, {"axn", T*H*2}, {"anpre", T*16}, {"anpost", T*16}, {"ancomb", T*64}, {"tp2out", 256*480*4}, {"cyc", 256*32*8*2},
     {"y1", T*H*2}, {"y2", T*H*2}, {"iq", T*4096*2}, {"iwp", 32*T*32*4}, {"iq_out", T*4096}, {"iqs_out", T*32*4}, {"iw_out", T*32*4},
     {"cpart", 8*T*1024*4}, {"ilvl", (size_t)2*3*(T + 1)*65536*8 + 64}, {"aux8", T*15360}, {"auxs", T*480}, {"dR", T*4*H*2},
     {"dy", T*H*2}, {"dpre", T*16}, {"dpost", T*16}, {"dcomb", T*64}, {"eng8", T*6144}, {"engs", T*192}, {"engkv", 2*T*25600*2},
-    {"engpart", 768*16*4}, {"mroute", T*6*4}, {"mchist", 1602432}, {"englook", 2*64*8}, {"xh", T*H*2}, {"logits", T*32320*4},
+    {"engpart", 768*16*4}, {"mroute", T*6*4}, {"mchist", 1602432}, {"englook", 2*64*8}, {"xh", T*H*2}, {"logits", T*C1_HEAD_ROWS*4},
     {"s0", T*5*24}, {"s1", T*5*256*4}, {"s2", T*5*256*4}, {"s3", T*5*20}, {"prow", T*8*4}, {"sids", T*4}, {"outtok", T*4},
-    {"verdict", 96}, {"anc", 32}, {"dh", T*H*2}, {"dlog", T*32320*4}, {"mids", 160}, {"mids64", 320}, {"tcom", (32 + 256)*8},
+    {"verdict", 96}, {"anc", 32}, {"dh", T*H*2}, {"dlog", T*C1_HEAD_ROWS*4}, {"mids", 160}, {"mids64", 320}, {"tcom", (32 + 256)*8},
     {"outsl", 576}, {"memb", 40*256*2}, {"mbest", 320}, {"hpre", T*H*2}, {"hpref", T*H*4}, {"h8", T*H}, {"hs", T*160},
     {"kvp", 3*T*512*2}, {"cnt", C1_CNT_BYTES},
     /* index scratch and the kept state of the sampler */
-    {"ilog", (size_t)(T + 1)*C1_ILW*4}, {"ibmax", (size_t)(T + 1)*(C1_ILW/8)*4}, {"icand", (T + 1)*2048*4}, {"qlog", 8*5*32320*4},
+    {"ilog", (size_t)(T + 1)*C1_ILW*4}, {"ibmax", (size_t)(T + 1)*(C1_ILW/8)*4}, {"icand", (T + 1)*2048*4}, {"qlog", 8*5*C1_HEAD_ROWS*4},
     {"qids", 160}, {"tpep", 16}, {"ctxtab", sizeof(C1Ctx)}, {"fptab", sizeof(C1Fp)}, {"tptab", sizeof(C1Tp)}, {"dummy", 2 << 20},
     /* step inputs that stay zero in the target launch, or are read only by the draft one */
     {"knsel", T*4}, {"ksel", T*512*16}, {"knsel_d", T*4}, {"ksel_d", 3*T*512*16}, {"kmeta_d", T*16}, {"kvw_d", T*4}, {"rpos_d", T*8},
@@ -140,7 +144,7 @@ int step1_pack_tables(const Step1PackRank *w, const Step1PackKv *kv, Step1PackFi
     for (int r = 0; r < C1_ROWS; r++) row(&s, fp->layer[r], r);
     for (int i = 0; i < C1_TP_COUNT; i++) {
         const char *n = tp_names[i];
-        tp->slot[i] = !strcmp(n, "outh") ? kv->outh : !strcmp(n, "hw") ? given(&s, v->hw, z->hw, (uint64_t)2020*40*2112, n) : !strcmp(n, "mw1") ? given(&s, v->mw1, z->mw1, 129280*512, n) : !strcmp(n, "mw2") ? given(&s, v->mw2, z->mw2, 32320*512, n) : buf(&s, n);
+        tp->slot[i] = !strcmp(n, "outh") ? kv->outh : !strcmp(n, "hw") ? given(&s, v->hw, z->hw, (uint64_t)C1_HEAD_TILES*40*2112, n) : !strcmp(n, "mw1") ? given(&s, v->mw1, z->mw1, 129280*512, n) : !strcmp(n, "mw2") ? given(&s, v->mw2, z->mw2, C1_HEAD_ROWS*512, n) : buf(&s, n);
     }
     for (int i = 0; i < C1_CTX_COUNT; i++) {
         const char *n = cx_names[i]; char t[24]; int j = n[strlen(n) - 1] - '0'; memcpy(t, "ctx_", 4); strncpy(t + 4, n, 19)[19] = 0;

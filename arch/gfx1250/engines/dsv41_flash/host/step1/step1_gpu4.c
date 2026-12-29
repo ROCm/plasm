@@ -50,6 +50,9 @@ static const char *const k_at_names[C1_AT_COUNT] = {
     "x8","xs","wqkv","wqkv_s","qnw","kvnw","wqb","wqb_s","kv","sel","sink","rcos","rsin","woa","woa_s",
     "wob","wob_s","qkv_part","qkv","ss","qr8","qrs","kvn","q","apart","aml","o8","os_","y8","ys","ypart","out","opart","tpout",
     "recv0","recv1","recv2","recv3"
+#if STEP1_TP == 8
+    ,"recv4","recv5","recv6","recv7"
+#endif
 };
 static const char *const k_l_names[C1_L_COUNT] = {
     "wqkv","wqkv_s","wqb","wqb_s","woa","woa_s","wob","wob_s","qnw","kvnw","sink","fnh","fnl","hsc","hbs",
@@ -81,7 +84,7 @@ static const struct { const char *name; size_t bytes; } k_scratch_defs[] = {
     {"Rout", T_SZ*4*H_SZ*2}, {"xn", T_SZ*H_SZ*2}, {"fx8", T_SZ*H_SZ*3/2}, {"fxs", T_SZ*160*2},
     {"part", 768*32*4}, {"plog", 768*384*4}, {"cand", 768*6*8}, {"cands", 768*6*4},
     {"npre", T_SZ*16}, {"npost", T_SZ*16}, {"ncomb", T_SZ*64}, {"ids", T_SZ*6*4}, {"wts", T_SZ*6*4},
-    {"mout", (48*6 + 48 + 1)*H_SZ*4}, {"mid8", 384*16*640}, {"midc", 384*16*32},
+    {"mout", (48*6 + 48 + 1)*H_SZ*4}, {"mid8", 384*16*C1_FFN_PAD}, {"midc", 384*16*32},
     {"aRout", T_SZ*4*H_SZ*2}, {"axn", T_SZ*H_SZ*2}, {"anpre", T_SZ*16}, {"anpost", T_SZ*16},
     {"ancomb", T_SZ*64}, {"tp2out", 256*480*4}, {"cyc", STEP1_BR_CYC_BYTES},
     {"y1", T_SZ*H_SZ*2}, {"y2", T_SZ*H_SZ*2}, {"iq", T_SZ*4096*2}, {"iwp", 32*T_SZ*32*4},
@@ -91,14 +94,14 @@ static const struct { const char *name; size_t bytes; } k_scratch_defs[] = {
     {"dpre", T_SZ*16}, {"dpost", T_SZ*16}, {"dcomb", T_SZ*64},
     {"eng8", T_SZ*6144}, {"engs", T_SZ*192}, {"engkv", 2*T_SZ*25600*2}, {"engpart", 768*16*4},
     {"mroute", T_SZ*6*4}, {"mchist", 1602432}, {"englook", 2*64*8}, {"xh", T_SZ*H_SZ*2},
-    {"logits", T_SZ*32320*4}, {"s0", T_SZ*5*24}, {"s1", T_SZ*5*256*4}, {"s2", T_SZ*5*256*4},
+    {"logits", T_SZ*C1_HEAD_ROWS*4}, {"s0", T_SZ*5*24}, {"s1", T_SZ*5*256*4}, {"s2", T_SZ*5*256*4},
     {"s3", T_SZ*5*20}, {"prow", T_SZ*8*4}, {"sids", T_SZ*4}, {"outtok", T_SZ*4},
-    {"verdict", 96}, {"anc", 32}, {"dh", T_SZ*H_SZ*2}, {"dlog", T_SZ*32320*4},
+    {"verdict", 96}, {"anc", 32}, {"dh", T_SZ*H_SZ*2}, {"dlog", T_SZ*C1_HEAD_ROWS*4},
     {"mids", 160}, {"mids64", 320}, {"tcom", (32 + 256)*8}, {"outsl", sizeof(C1Outputs)},
     {"memb", 40*256*2}, {"mbest", STEP1_BR_MBEST_N * 8}, {"hpre", T_SZ*H_SZ*2}, {"hpref", T_SZ*H_SZ*4},
     {"h8", T_SZ*H_SZ}, {"hs", T_SZ*160}, {"kvp", 3*T_SZ*512*2}, {"cnt", C1_CNT_BYTES},
     {"ilog", (T_SZ + 1)*ILW_N*4}, {"ibmax", (T_SZ + 1)*(ILW_N/8)*4}, {"icand", (T_SZ + 1)*2048*4},
-    {"qlog", 8*5*32320*4}, {"qids", 160}, {"tpep", 16},
+    {"qlog", 8*5*C1_HEAD_ROWS*4}, {"qids", 160}, {"tpep", 16},
     {"ctxtab", sizeof(C1Ctx)}, {"fptab", sizeof(C1Fp)}, {"tptab", sizeof(C1Tp)}, {"dummy", 2u << 20},
     {"knsel", T_SZ*4}, {"ksel", T_SZ*512*16}, {"knsel_d", T_SZ*4}, {"ksel_d", 3*T_SZ*512*16},
     {"kmeta_d", T_SZ*16}, {"kvw_d", T_SZ*4}, {"rpos_d", T_SZ*8}, {"ctx_roff", 12},
@@ -139,15 +142,15 @@ uint64_t step1_gpu4_min_layer_weight_bytes(int l, int key_idx) {
 
     if (strcmp(n, "wqkv") == 0)    return (1280ull + 512ull) * 5120ull;
     if (strcmp(n, "wqkv_s") == 0)  return (40ull + 16ull) * 160ull;
-    if (strcmp(n, "wqb") == 0)     return 8192ull * 1280ull;
-    if (strcmp(n, "wqb_s") == 0)   return 256ull * 40ull;
-    if (strcmp(n, "woa") == 0)     return 2048ull * 4096ull;
-    if (strcmp(n, "woa_s") == 0)   return 64ull * 128ull;
-    if (strcmp(n, "wob") == 0)     return 5120ull * 2048ull;
-    if (strcmp(n, "wob_s") == 0)   return 160ull * 64ull;
+    if (strcmp(n, "wqb") == 0)     return 8192ull / (STEP1_TP / 4) * 1280ull;
+    if (strcmp(n, "wqb_s") == 0)   return 256ull / (STEP1_TP / 4) * 40ull;
+    if (strcmp(n, "woa") == 0)     return 2048ull / (STEP1_TP / 4) * 4096ull;
+    if (strcmp(n, "woa_s") == 0)   return 64ull / (STEP1_TP / 4) * 128ull;
+    if (strcmp(n, "wob") == 0)     return 5120ull * (2048ull / (STEP1_TP / 4));
+    if (strcmp(n, "wob_s") == 0)   return 160ull * (64ull / (STEP1_TP / 4));
     if (strcmp(n, "qnw") == 0)     return 1792ull * 4ull;
     if (strcmp(n, "kvnw") == 0)    return 512ull * 4ull;
-    if (strcmp(n, "sink") == 0)    return 64ull;
+    if (strcmp(n, "sink") == 0)    return 64ull / (STEP1_TP / 4);
     if (strcmp(n, "fnh") == 0 || strcmp(n, "fnl") == 0) return 128ull * 5120ull * 2ull;
     if (strcmp(n, "hsc") == 0)     return 12ull;
     if (strcmp(n, "hbs") == 0)     return 96ull;
@@ -158,11 +161,11 @@ uint64_t step1_gpu4_min_layer_weight_bytes(int l, int key_idx) {
     if (strcmp(n, "ahsc") == 0)    return 12ull;
     if (strcmp(n, "ahbs") == 0)    return 96ull;
     if (strcmp(n, "anw") == 0)     return 10240ull;
-    if (strcmp(n, "mw13") == 0)    return n_exp * 1280ull * 2560ull;
-    if (strcmp(n, "ms13") == 0)    return n_exp * 40ull * 5120ull;
-    if (strcmp(n, "mw2") == 0)     return n_exp * 5120ull * 320ull;
-    if (strcmp(n, "ms2") == 0)     return n_exp * 160ull * 640ull;
-    if (strcmp(n, "shplane") == 0) return 4480ull * 2176ull;
+    if (strcmp(n, "mw13") == 0)    return n_exp * (2ull * C1_FFN_PAD) * 2560ull;
+    if (strcmp(n, "ms13") == 0)    return n_exp * (C1_FFN_PAD / 16ull) * 5120ull;
+    if (strcmp(n, "mw2") == 0)     return n_exp * 5120ull * (C1_FFN_PAD / 2ull);
+    if (strcmp(n, "ms2") == 0)     return n_exp * 160ull * C1_FFN_PAD;
+    if (strcmp(n, "shplane") == 0) return (C1_FFN_COLS * 5ull + 320ull * ((C1_FFN_COLS + 127ull) / 128ull)) * 2176ull;
 
     if (l >= 2 && l < (int)STEP1_BR_NL && layer_sel(l) == l) {
         if (strcmp(n, "iqw") == 0)  return 4096ull * 1280ull;
@@ -264,9 +267,9 @@ static int validate_ext_rank(int r, const Step1Gpu4ExtRank *ext, char *err, size
 
     if (req_ptr(ext->emb,   ext->emb_bytes,   129280ull * 10240ull, r, "emb",   err, err_cap) != 0 ||
         req_ptr(ext->noise, ext->noise_bytes, 10240ull,             r, "noise", err, err_cap) != 0 ||
-        req_ptr(ext->hw,    ext->hw_bytes,    2020ull * 40ull * 2112ull, r, "hw", err, err_cap) != 0 ||
+        req_ptr(ext->hw,    ext->hw_bytes,    (uint64_t)C1_HEAD_TILES * 40ull * 2112ull, r, "hw", err, err_cap) != 0 ||
         req_ptr(ext->mw1,   ext->mw1_bytes,   129280ull * 512ull,   r, "mw1",   err, err_cap) != 0 ||
-        req_ptr(ext->mw2,   ext->mw2_bytes,   32320ull * 512ull,    r, "mw2",   err, err_cap) != 0 ||
+        req_ptr(ext->mw2,   ext->mw2_bytes,   (uint64_t)C1_HEAD_ROWS * 512ull, r, "mw2",   err, err_cap) != 0 ||
         req_ptr(ext->norm,  ext->norm_bytes,  10240ull,             r, "norm",  err, err_cap) != 0 ||
         req_ptr(ext->dnorm, ext->dnorm_bytes, 10240ull,             r, "dnorm", err, err_cap) != 0 ||
         req_ptr(ext->mpw,   ext->mpw_bytes,   5120ull * 15360ull,   r, "mpw",   err, err_cap) != 0 ||
@@ -529,10 +532,17 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
         if (strcmp(n, "kv") == 0) v = dummy; /* unused legacy pool pointer */
         else if (strcmp(n, "rcos") == 0) v = ext->rope_window_cos;
         else if (strcmp(n, "rsin") == 0) v = ext->rope_window_sin;
+#if STEP1_TP == 8
+        else if (strncmp(n, "recv", 4) == 0) {   /* by step rank, in the address space of this rank's GPU */
+            const int p = n[4] - '0', own = p / 4 * 4 == ctx->kfd.rank0;
+            v = own ? buf_va(&ctx->rk[p % 4], "recv") : ctx->peer_recv[r][p % 4];
+        }
+#else
         else if (strcmp(n, "recv0") == 0) v = buf_va(&ctx->rk[0], "recv");
         else if (strcmp(n, "recv1") == 0) v = buf_va(&ctx->rk[1], "recv");
         else if (strcmp(n, "recv2") == 0) v = buf_va(&ctx->rk[2], "recv");
         else if (strcmp(n, "recv3") == 0) v = buf_va(&ctx->rk[3], "recv");
+#endif
         else if (buf_find(rk, n)) v = buf_va(rk, n);
         else {
             int li = find_l_idx(n);
@@ -725,6 +735,9 @@ static int ptr_is_known(const Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *
             uint64_t base = (uint64_t)(uintptr_t)rb->ptr;
             if (v >= base && v < base + rb->bytes) return 1;
         }
+#if STEP1_TP == 8
+        if (v == ctx->peer_recv[r][p]) return 1;
+#endif
     }
     if (!ext) return 0;
     for (int o = 0; o < (int)STEP1_GPU4_OWNERS; ++o)
@@ -839,6 +852,11 @@ static int gpu4_zero_dev(void *vctx, int rank, uint64_t dev_va, size_t bytes) {
     Step1Gpu4Ctx *ctx = (Step1Gpu4Ctx *)vctx;
     if (!ctx || rank < 0 || rank >= (int)STEP1_GPU4_RANKS || !dev_va) return -1;
     if (ctx->kfd.is_live_gpu && !ctx->allow_peer_gpu_writes && rank > 0) return -1;
+#if STEP1_TP == 8
+    /* the ranks of the other process write into recv: this process clears it once, before it is shared */
+    const uint64_t rv = ctx->bridge_ranks[rank].recv_va;
+    if (dev_va < rv + C1_RECV_BYTES && dev_va + bytes > rv) return -1;
+#endif
     if (ctx->fast_host && bytes >= 64u) { gpu4_stream_zero((void *)(uintptr_t)dev_va, bytes); ctx->stream_dirty = 1; }
     else memset((void *)(uintptr_t)dev_va, 0, bytes);
     return 0;
@@ -893,6 +911,10 @@ static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_dr
     if ((grid_x % (obj->block_x * obj->cluster_x)) != 0u) return -1;
     const uint32_t block_x_packed = obj->block_x | (obj->cluster_x << 16);
 
+#if STEP1_TP == 8
+    /* A draft without a target in front of it in the same queue would wait for ranks that never started. */
+    if (part ? ctx->queued[rank] != 1 : ctx->queued[rank] != 0) return -1;
+#endif
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     memcpy(rk->karg_va[part], args, sizeof(C1Args));
 
@@ -901,6 +923,9 @@ static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_dr
         return -1;
 
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+#if STEP1_TP == 8
+    ctx->queued[rank]++;
+#endif
     if (part) ctx->dispatches_draft++;
     else      ctx->dispatches_target++;
     return 0;
@@ -940,7 +965,15 @@ static int gpu4_kick_and_sync(void *vctx) {
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     /* Check g_mgpu_fatal before kick_all() so a dropped packet never kicks peer ranks */
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+#if STEP1_TP == 8
+    for (int r = 0; r < (int)STEP1_GPU4_RANKS; ++r) if (!ctx->queued[r] || ctx->queued[r] != ctx->queued[0]) return -1;
+    memset(ctx->queued, 0, sizeof(ctx->queued));
     ctx->kfd.kick_all(ctx->kfd_ctx);
+    const int rang = ctx->kfd.ring(ctx->kfd_ctx);   /* on an error the STOP words are set: the wait below ends soon */
+    if (rang) { ctx->kfd.sync_all(ctx->kfd_ctx); return -1; }
+#else
+    ctx->kfd.kick_all(ctx->kfd_ctx);
+#endif
     if (ctx->after_kick) ctx->after_kick(ctx->after_kick_ctx);
     if (ctx->kfd.sync_all(ctx->kfd_ctx) != 0) return -1;
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
@@ -956,6 +989,9 @@ static void populate_bridge_rank(Step1Gpu4Ctx *ctx, int r) {
     Step1BridgeRank *br = &ctx->bridge_ranks[r];
     memset(br, 0, sizeof(*br));
     br->recv_va     = buf_va(rk, "recv");
+#if STEP1_TP == 8
+    for (int p = 0; p < 4; ++p) br->recv_low[p] = ctx->kfd.rank0 == 0 ? buf_va(&ctx->rk[p], "recv") : ctx->peer_recv[r][p];
+#endif
     br->cnt_va      = buf_va(rk, "cnt");
     br->ss_va       = buf_va(rk, "ss");
     br->tcom_va     = buf_va(rk, "tcom");
@@ -1189,6 +1225,17 @@ int step1_gpu4_init(Step1Gpu4Ctx *ctx,
         if (alloc_rank_buffers(ctx, &ctx->rk[r], err, err_cap) != 0) return -1;
     }
 
+#if STEP1_TP == 8
+    {
+        uint64_t recv[4];
+        for (int r = 0; r < 4; ++r) recv[r] = buf_va(&ctx->rk[r], "recv");
+        if (!kfd->share_recv || !kfd->ring || (kfd->rank0 != 0 && kfd->rank0 != 4)) {
+            set_err(err, err_cap, "no link to the other process");
+            return -1;
+        }
+        if (kfd->share_recv(kfd_ctx, gpu_map, recv, ctx->peer_recv, err, err_cap) != 0) return -1;
+    }
+#endif
     /* 5. Populate C1Fp/C1Tp/C1Ctx tables (no silent dummy fallbacks) */
     for (int r = 0; r < (int)STEP1_GPU4_RANKS; ++r) {
         if (fill_rank_tables(ctx, r, &ext[r], err, err_cap) != 0) return -1;
@@ -1262,7 +1309,11 @@ int step1_gpu4_init_manifest(Step1Gpu4Ctx *ctx,
 
 int step1_gpu4_clear_format_bufs(Step1Gpu4Ctx *ctx, Step1ServeBridge *bridge) {
     if (!ctx || !ctx->initialized) return -1;
+#if STEP1_TP == 8
+    static const char *const k_fmt_bufs[] = {"ypart", "qr8", "cyc"};   /* recv is shared by now, and was cleared before that */
+#else
     static const char *const k_fmt_bufs[] = {"ypart", "qr8", "cyc", "recv"};
+#endif
     for (int r = 0; r < (int)STEP1_GPU4_RANKS; ++r) {
         if (ctx->kfd.is_live_gpu && !ctx->allow_peer_gpu_writes && r > 0) return -1;
         for (size_t i = 0; i < sizeof(k_fmt_bufs) / sizeof(k_fmt_bufs[0]); ++i) {

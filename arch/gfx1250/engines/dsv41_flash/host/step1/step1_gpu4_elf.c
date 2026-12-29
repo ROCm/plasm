@@ -94,6 +94,14 @@ static void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
     }
 }
 
+#if STEP1_TP == 8
+void step1_gpu4_sha256(const void *p, size_t n, char hex[65]) {
+    uint8_t d[32];
+    sha256_bytes(p, n, d);
+    for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", d[i]);
+}
+#endif
+
 static int is_lower_hex(const char *s, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         char c = s[i];

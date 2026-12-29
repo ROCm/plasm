@@ -353,7 +353,10 @@ static int cold_clear_all_ranks(Step1ServeBridge *b, const char **why) {
     for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
         const Step1BridgeRank *rk = &b->rank[r];
         /* Clear BOTH halves of recv (including STOP and kt-lite), tcom, cnt, ss, cyc, outh */
-        if (b->ops.zero_dev(b->ops_ctx, (int)r, rk->recv_va, C1_RECV_BYTES) != 0 ||
+        if (
+#if STEP1_TP == 4   /* with 8 ranks recv is shared by now, and was cleared before that */
+            b->ops.zero_dev(b->ops_ctx, (int)r, rk->recv_va, C1_RECV_BYTES) != 0 ||
+#endif
             b->ops.zero_dev(b->ops_ctx, (int)r, rk->tcom_va, STEP1_BR_TCOM_BYTES) != 0 ||
             b->ops.zero_dev(b->ops_ctx, (int)r, rk->cnt_va, C1_CNT_BYTES) != 0 ||
             b->ops.zero_dev(b->ops_ctx, (int)r, rk->ss_va, STEP1_BR_SS_BYTES) != 0 ||
@@ -434,6 +437,13 @@ static int clear_short_tags(Step1ServeBridge *b) {
      * y8: behind the draft rows, 4 quarters of 16 blocks */
     for (int r = 0; r < (int)STEP1_BR_RANKS; ++r) {
         const Step1BridgeRank *rk = &b->rank[r];
+#if STEP1_TP == 8   /* whole buffers: the blocks of an 8-rank build lie elsewhere */
+        if (b->ops.zero_dev(b->ops_ctx, r, rk->mid8_va, (size_t)384 * 16 * C1_FFN_PAD) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->qr8_va, (size_t)C1_T * 1280) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->ypart_va, (size_t)256 * C1_T * 32 * 4) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->y8_va, (size_t)C1_T * 2048)) return -1;
+        continue;
+#endif
         if (b->ops.zero_dev(b->ops_ctx, r, rk->mid8_va, 36u * 6 * 18 * 72) ||
             b->ops.zero_dev(b->ops_ctx, r, rk->qr8_va + 24576u, 40u * 6 * 64) ||
             b->ops.zero_dev(b->ops_ctx, r, rk->ypart_va, 6u * 16 * 8 * 256) ||
@@ -735,7 +745,11 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
         const Step1BridgeRank *rk = &b->rank[r];
         C1Args args;
         memset(&args, 0, sizeof(args));
+#if STEP1_TP == 8
+        for (uint32_t p = 0; p < STEP1_BR_RANKS; ++p) args.recv[p] = rk->recv_low[p];
+#else
         for (uint32_t p = 0; p < STEP1_BR_RANKS; ++p) args.recv[p] = b->rank[p].recv_va;
+#endif
         args.cnt   = rk->cnt_va;
         args.scale = b->attn_scale;
         args.pad   = 0u;
