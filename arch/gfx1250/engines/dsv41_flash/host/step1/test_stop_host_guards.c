@@ -26,6 +26,7 @@ static int fake_enq_cluster(void *c, int gpu, void *desc, void *ka,
 }
 static void fake_kick(void *c) { (void)c; g_kick_calls++; }
 static int fake_sync(void *c) { (void)c; g_sync_calls++; return g_sync_rc; }
+static int fake_ring(void *c) { (void)c; return 0; }
 
 static void init_mock_ctx(Step1Gpu4Ctx *ctx, uint8_t outh_mem[4][4096], uint8_t ka_mem[4][2][128]) {
     memset(ctx, 0, sizeof(*ctx));
@@ -41,6 +42,7 @@ static void init_mock_ctx(Step1Gpu4Ctx *ctx, uint8_t outh_mem[4][4096], uint8_t 
     ctx->kfd.enqueue_cluster = fake_enq_cluster;
     ctx->kfd.kick_all = fake_kick;
     ctx->kfd.sync_all = fake_sync;
+    ctx->kfd.ring = fake_ring;
     for (int r = 0; r < (int)STEP1_GPU4_RANKS; ++r) {
         ctx->rk[r].gpu = r;
         ctx->rk[r].outh = (C1Outputs *)(void *)outh_mem[r];
@@ -105,11 +107,12 @@ int main(void) {
     assert(gpu4_enqueue_step(&ctx, 2, &args, 0) == -1);
     assert(ctx.stop_latched == 1 && gpu4_kick_and_sync(&ctx) == -1 && g_kick_calls == 0);
 
-    /* 7. Valid uniform target-only (state 1 across all 4) succeeds */
+    /* A target without its draft cannot join the other tray. */
     init_mock_ctx(&ctx, outh_mem, ka_mem);
     for (int r = 0; r < 4; ++r) assert(gpu4_enqueue_step(&ctx, r, &args, 0) == 0);
-    assert(gpu4_kick_and_sync(&ctx) == 0);
-    assert(g_enq_calls == 4 && g_kick_calls == 1 && g_sync_calls == 1);
+    assert(gpu4_kick_and_sync(&ctx) == -1 && ctx.stop_latched);
+    assert(!g_kick_calls && !g_sync_calls);
+    init_mock_ctx(&ctx, outh_mem, ka_mem);
 
     /* 8. Valid uniform target+draft (state 2 across all 4) succeeds and resets states */
     for (int r = 0; r < 4; ++r) {
@@ -117,20 +120,21 @@ int main(void) {
         assert(gpu4_enqueue_step(&ctx, r, &args, 1) == 0);
     }
     assert(gpu4_kick_and_sync(&ctx) == 0);
-    assert(g_enq_calls == 12 && g_kick_calls == 2 && g_sync_calls == 2);
+    assert(g_enq_calls == 8 && g_kick_calls == 1 && g_sync_calls == 1);
     /* Next batch without target again rejects standalone draft */
     assert(gpu4_enqueue_step(&ctx, 1, &args, 1) == -1 && ctx.stop_latched == 1);
 
     /* 9. Host STOP pre-enqueue & pre-kick both reject and latch stop */
     init_mock_ctx(&ctx, outh_mem, ka_mem);
-    *(uint32_t *)(outh_mem[2] + 2056u) = 0x80000001u;
+    *(uint32_t *)(outh_mem[2] + C1_OUTH_HOST_STOP_OFF) = 0x80000001u;
     assert(gpu4_enqueue_step(&ctx, 2, &args, 0) == -1 && ctx.stop_latched == 1);
 
     init_mock_ctx(&ctx, outh_mem, ka_mem);
     for (int r = 0; r < 4; ++r) assert(gpu4_enqueue_step(&ctx, r, &args, 0) == 0);
-    *(uint32_t *)(outh_mem[0] + 2056u) = 0x80000002u;
+    for (int r = 0; r < 4; ++r) assert(gpu4_enqueue_step(&ctx, r, &args, 1) == 0);
+    *(uint32_t *)(outh_mem[0] + C1_OUTH_HOST_STOP_OFF) = 0x80000002u;
     assert(gpu4_kick_and_sync(&ctx) == -1 && g_kick_calls == 0 && ctx.stop_latched == 1);
 
-    printf("PASS test_stop_host_guards v2 (standalone draft, dup target, dup draft, partial draft, partial target, enqueue fail no-kick, uniform target-only, uniform target+draft, host STOP pre-enqueue & pre-kick)\n");
+    printf("PASS test_stop_host_guards v2 (standalone draft, dup target, dup draft, partial draft, partial target, enqueue fail no-kick, reject target-only, uniform target+draft, host STOP pre-enqueue & pre-kick)\n");
     return 0;
 }

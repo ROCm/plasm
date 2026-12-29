@@ -37,7 +37,11 @@ typedef struct {
     C1Outputs outh;
     Step1WtDesc wt_desc;
     Step1HiDesc hndesc;
+#if STEP1_TP == 8
+    uint8_t  mid8[384 * 16 * C1_FFN_PAD], qr8[C1_T * 1280], ypart[256 * C1_T * 32 * 4], y8[C1_T * 2048];
+#else
     uint8_t  mid8[36 * 6 * 18 * 72], qr8[24576 + 40 * 6 * 64], ypart[6 * 16 * 8 * 256], y8[32768 + 4 * 6 * 16 * 64];
+#endif
     /* Bank 1 mirror for overlap prep unit tests */
     uint8_t  cnt_b1[C1_CNT_BYTES];
     uint8_t  ss_b1[STEP1_BR_SS_BYTES];
@@ -165,6 +169,7 @@ static int m_sync(void *vc) {
             ex[i] = (1ll << 32) + (int64_t)(uint32_t)(lt + span + i);
         }
     }
+#if STEP1_TP == 8
     if (m->simulate_early_prep && m->bridge_ref && !m->suppress_early) {
         Step1ServeBridge *b = m->bridge_ref;
         const uint32_t cb = b->cur_bank & 1u;
@@ -196,6 +201,7 @@ static int m_sync(void *vc) {
             for (int kk = 0; kk < 3; ++kk) assert(snap_v[kk] == m->rk[0].outh.verdict[os][kk][0]);
         }
     }
+#endif
     m->step_idx++;
     if (m->fail_sync_after_prep) {
         m->fail_sync_after_prep = 0;
@@ -217,6 +223,9 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
     for (int r = 0; r < 4; ++r) {
         MockRankMem *k = &m->rk[r];
         ranks[r].recv_va     = (uint64_t)(uintptr_t)k->recv;
+#if STEP1_TP == 8
+        for (int p = 0; p < 4; ++p) ranks[r].recv_low[p] = (uint64_t)(uintptr_t)m->rk[p].recv;
+#endif
         ranks[r].cnt_va      = (uint64_t)(uintptr_t)k->cnt;
         ranks[r].ss_va       = (uint64_t)(uintptr_t)k->ss;
         ranks[r].tcom_va     = (uint64_t)(uintptr_t)k->tcom;
@@ -253,6 +262,7 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
         ranks[r].wt_desc_va  = (uint64_t)(uintptr_t)&k->wt_desc;
         ranks[r].outsl_va    = (uint64_t)(uintptr_t)&k->outsl;
         ranks[r].outh        = &k->outh;
+#if STEP1_TP == 8
         ranks[r].bank[1].cnt_va      = (uint64_t)(uintptr_t)k->cnt_b1;
         ranks[r].bank[1].ss_va       = (uint64_t)(uintptr_t)k->ss_b1;
         ranks[r].bank[1].tcom_va     = (uint64_t)(uintptr_t)k->tcom_b1;
@@ -277,6 +287,7 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
         ranks[r].bank[1].ctx_rsin_va = (uint64_t)(uintptr_t)k->ctx_rsin_b1;
         ranks[r].bank[1].wt_desc_va  = (uint64_t)(uintptr_t)&k->wt_desc_b1;
         ranks[r].has_bank1           = 1;
+#endif
         ranks[r].ring_swa.ring_num_slots = 1;
         ranks[r].ring_swa.step_slot = 0;
         for (int L = 0; L < STEP1_HO_SWA_LAYERS; ++L) {
@@ -543,9 +554,9 @@ static void test_short_tags(void) {
         for (int r = 0; r < 4; ++r) {
             const MockRankMem *k = &m.rk[r];
             for (size_t i = 0; i < sizeof k->mid8; ++i) assert(k->mid8[i] == want);
-            for (size_t i = 0; i < sizeof k->qr8; ++i) assert(k->qr8[i] == (i < 24576 ? 0xA5 : want));
+            for (size_t i = 0; i < sizeof k->qr8; ++i) assert(k->qr8[i] == (STEP1_TP == 4 && i < 24576 ? 0xA5 : want));
             for (size_t i = 0; i < sizeof k->ypart; ++i) assert(k->ypart[i] == want);
-            for (size_t i = 0; i < sizeof k->y8; ++i) assert(k->y8[i] == (i < 32768 ? 0xA5 : want));
+            for (size_t i = 0; i < sizeof k->y8; ++i) assert(k->y8[i] == (STEP1_TP == 4 && i < 32768 ? 0xA5 : want));
         }
     }
 }
@@ -651,6 +662,7 @@ static void test_hand_over_copy(void) {
     free(out[1]);
 }
 
+#if STEP1_TP == 8
 /* Host Step A unit tests: (1) 20-step bit-exact equivalence + bank toggle + post-sync byte drop,
  * (2) disjoint-bank isolation during draft, (3) EOS / request-switch abort, (4) page-boundary crossing
  * with lazy page allocation, (5) drop/evict/mark_obj_changed/4096-step invalidation, (6) missed early tokens. */
@@ -858,6 +870,7 @@ static void test_overlap_prep(uint32_t al) {
            (unsigned long long)ov_zeros_after0, (unsigned long long)ref_zeros_after0);
 }
 
+#endif
 int main(void) {
     for (int i = 0; i < 4096; ++i) g_lut[i] = (uint32_t)i;
     g_rope = (float *)calloc((size_t)(1048576 + 16) * 32u, sizeof(float));
@@ -870,8 +883,10 @@ int main(void) {
     test_handoff_vocab();
     test_early_look();
     test_hand_over_copy();
+#if STEP1_TP == 8
     test_overlap_prep(351);
     test_overlap_prep(0);
+#endif
     free(g_rope);
     printf("test_step1_bridge: PASS\n");
     return 0;

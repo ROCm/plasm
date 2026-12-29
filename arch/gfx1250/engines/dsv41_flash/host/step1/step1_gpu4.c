@@ -110,7 +110,8 @@ static const struct { const char *name; size_t bytes; } k_scratch_defs[] = {
     {"cplan1", T_SZ*16}, {"cplan2", T_SZ*16}, {"wplan1", T_SZ*16}, {"wplan2", T_SZ*16},
     {"slots", 32}, {"dgeom", 256}, {"btab", 8u * C1_BCOLS * 4u}, {"sparam", T_SZ*32},
     {"ctx_rcos", T_SZ*128}, {"ctx_rsin", T_SZ*128}, {"snapshot", T_SZ*32},
-    /* Bank 1 double-buffered per-step inputs/tables (~88 KB/rank coarse VRAM, for Host Step A overlap prep) */
+#if STEP1_TP == 8
+    /* The second input bank is used only by the eight-rank server. */
     {"cnt_b1", C1_CNT_BYTES}, {"ss_b1", STEP1_BR_SS_BYTES}, {"tcom_b1", (32 + 256)*8},
     {"mbest_b1", STEP1_BR_MBEST_N * 8}, {"englook_b1", 2*64*8},
     {"ctxtab_b1", sizeof(C1Ctx)}, {"fptab_b1", sizeof(C1Fp)}, {"tptab_b1", sizeof(C1Tp)},
@@ -120,6 +121,7 @@ static const struct { const char *name; size_t bytes; } k_scratch_defs[] = {
     {"cplan1_b1", T_SZ*16}, {"cplan2_b1", T_SZ*16}, {"wplan1_b1", T_SZ*16}, {"wplan2_b1", T_SZ*16},
     {"sparam_b1", T_SZ*32}, {"ctx_rcos_b1", T_SZ*128}, {"ctx_rsin_b1", T_SZ*128},
     {"snapshot_b1", T_SZ*32}, {"wt_desc_b1", sizeof(Step1WtDesc)}
+#endif
 };
 
 static const int k_owners[STEP1_GPU4_OWNERS]       = {2, 8, 14, 20};
@@ -130,11 +132,13 @@ static inline int layer_owner(int l) { return l < 8 ? 2 : l < 14 ? 8 : l < 20 ? 
 static inline int owner_idx(int o)   { return o == 2 ? 0 : o == 8 ? 1 : o == 14 ? 2 : 3; }
 static inline int layer_sel(int l)   { return l < 24 ? layer_owner(l) : l < 28 ? 24 : l < 32 ? 28 : l < 36 ? 32 : 36; }
 
+#if STEP1_TP == 8
 static int find_fp_idx(const char *name) {
     for (int i = 0; i < C1_FP_COUNT; ++i)
         if (strcmp(k_fp_names[i], name) == 0) return i;
     return -1;
 }
+#endif
 
 static int find_l_idx(const char *name) {
     for (int i = 0; i < C1_L_COUNT; ++i)
@@ -512,9 +516,13 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
 
     /* Populate Engram lookup config (englook[2][64] int64) for bank 0 and bank 1 */
     Step1Gpu4Buf *el_buf = buf_find(rk, "englook");
+#if STEP1_TP == 8
     Step1Gpu4Buf *el_buf_b1 = buf_find(rk, "englook_b1");
+#endif
     const uint64_t snap_va = buf_va(rk, "snapshot");
+#if STEP1_TP == 8
     const uint64_t snap_va_b1 = buf_va(rk, "snapshot_b1");
+#endif
     for (int i = 0; i < 2; ++i) {
         int64_t words[STEP1_HO_ENGRAM_LW];
         if (step1_handoff_fill_englook(words, ext->eng_mult[i], ext->eng_primes[i],
@@ -524,6 +532,7 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
             return -1;
         }
         memcpy(el_buf->ptr + (size_t)i * sizeof(words), words, sizeof(words));
+#if STEP1_TP == 8
         if (step1_handoff_fill_englook(words, ext->eng_mult[i], ext->eng_primes[i],
                                        ext->eng_offsets[i], ext->eng_pad_id[i], ext->eng_row0[i],
                                        ext->eng_table_w[i], ext->eng_table_s[i], snap_va_b1) != 0) {
@@ -531,6 +540,7 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
             return -1;
         }
         memcpy(el_buf_b1->ptr + (size_t)i * sizeof(words), words, sizeof(words));
+#endif
     }
 
     /* Fill C1Fp.front (81 pointers), no pick_or_dummy on external pointers */
@@ -748,6 +758,7 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
     memcpy(buf_find(rk, "tptab")->ptr,  &rk->tp_host, sizeof(rk->tp_host));
     memcpy(buf_find(rk, "ctxtab")->ptr, &rk->cx_host, sizeof(rk->cx_host));
 
+#if STEP1_TP == 8
     /* Build bank 1 pointer tables (identical static/shared pointers, remapped banked per-step inputs) */
     rk->fp_host_b1 = rk->fp_host;
     rk->tp_host_b1 = rk->tp_host;
@@ -797,6 +808,7 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
     memcpy(buf_find(rk, "fptab_b1")->ptr,  &rk->fp_host_b1, sizeof(rk->fp_host_b1));
     memcpy(buf_find(rk, "tptab_b1")->ptr,  &rk->tp_host_b1, sizeof(rk->tp_host_b1));
     memcpy(buf_find(rk, "ctxtab_b1")->ptr, &rk->cx_host_b1, sizeof(rk->cx_host_b1));
+#endif
     return 0;
 }
 
@@ -853,6 +865,7 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
             if (!bad) set_err(err, err_cap, "rank %d invalid wt_desc_va wiring", r);
             bad++;
         }
+#if STEP1_TP == 8
         if (!br->has_bank1 || !br->bank[1].fp_va || !br->bank[1].tp_va ||
             br->bank[1].fp_va == br->bank[0].fp_va || br->bank[1].tp_va == br->bank[0].tp_va ||
             br->bank[1].cnt_va == br->bank[0].cnt_va || br->bank[1].ss_va == br->bank[0].ss_va ||
@@ -865,17 +878,20 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
             if (!bad) set_err(err, err_cap, "rank %d invalid bank1 wiring", r);
             bad++;
         }
+#endif
         for (int i = 0; i < C1_FP_COUNT; ++i) {
             uint64_t v = rk->fp_host.front[i];
             if (v == dummy || !ptr_is_known(ctx, r, ex, v)) {
                 if (!bad) set_err(err, err_cap, "rank %d bad fp.front[%s]=0x%llx", r, k_fp_names[i], (unsigned long long)v);
                 bad++;
             }
+#if STEP1_TP == 8
             uint64_t v1 = rk->fp_host_b1.front[i];
             if (v1 == dummy || !ptr_is_known(ctx, r, ex, v1)) {
                 if (!bad) set_err(err, err_cap, "rank %d bad fp_b1.front[%s]=0x%llx", r, k_fp_names[i], (unsigned long long)v1);
                 bad++;
             }
+#endif
         }
         for (int i = 0; i < C1_AT_COUNT; ++i) {
             uint64_t v = rk->fp_host.attn[i];
@@ -883,11 +899,13 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                 if (!bad) set_err(err, err_cap, "rank %d bad fp.attn[%s]=0x%llx", r, k_at_names[i], (unsigned long long)v);
                 bad++;
             }
+#if STEP1_TP == 8
             uint64_t v1 = rk->fp_host_b1.attn[i];
             if ((strcmp(k_at_names[i], "kv") != 0 && v1 == dummy) || !ptr_is_known(ctx, r, ex, v1)) {
                 if (!bad) set_err(err, err_cap, "rank %d bad fp_b1.attn[%s]=0x%llx", r, k_at_names[i], (unsigned long long)v1);
                 bad++;
             }
+#endif
         }
         for (int i = 0; i < C1_TP_COUNT; ++i) {
             uint64_t v = rk->tp_host.slot[i];
@@ -895,11 +913,13 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                 if (!bad) set_err(err, err_cap, "rank %d bad tp[%s]=0x%llx", r, k_tp_names[i], (unsigned long long)v);
                 bad++;
             }
+#if STEP1_TP == 8
             uint64_t v1 = rk->tp_host_b1.slot[i];
             if (v1 == dummy || !ptr_is_known(ctx, r, ex, v1)) {
                 if (!bad) set_err(err, err_cap, "rank %d bad tp_b1[%s]=0x%llx", r, k_tp_names[i], (unsigned long long)v1);
                 bad++;
             }
+#endif
         }
         for (int i = 0; i < C1_CTX_COUNT; ++i) {
             uint64_t v = rk->cx_host.slot[i];
@@ -907,11 +927,13 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                 if (!bad) set_err(err, err_cap, "rank %d bad cx[%s]=0x%llx", r, k_cx_names[i], (unsigned long long)v);
                 bad++;
             }
+#if STEP1_TP == 8
             uint64_t v1 = rk->cx_host_b1.slot[i];
             if ((strcmp(k_cx_names[i], "ring") != 0 && v1 == dummy) || !ptr_is_known(ctx, r, ex, v1)) {
                 if (!bad) set_err(err, err_cap, "rank %d bad cx_b1[%s]=0x%llx", r, k_cx_names[i], (unsigned long long)v1);
                 bad++;
             }
+#endif
         }
         for (int row = 0; row < C1_ROWS; ++row) {
             const int l = (row == 44) ? 0 : (row == 43 ? 40 : row);
@@ -951,6 +973,7 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                     if (!bad) set_err(err, err_cap, "rank %d bad layer[%d][%s]=0x%llx", r, row, n, (unsigned long long)v);
                     bad++;
                 }
+#if STEP1_TP == 8
                 uint64_t v1 = rk->fp_host_b1.layer[row][i];
                 if (v1 == 0 && word_in_list(n, k_optzero)) continue;
                 if (step1_gpu4_min_layer_weight_bytes(l, i) > 0ull && v1 == dummy &&
@@ -968,6 +991,7 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                         bad++;
                     }
                 }
+#endif
             }
         }
     }
@@ -1018,6 +1042,7 @@ static int gpu4_get_dev(void *vctx, int rank, void *dst, uint64_t dev_va, size_t
     return 0;
 }
 
+#if STEP1_TP == 8
 /* Offset of coherent host STOP word inside 4 KiB pinned outh page (OUTH_HOST_STOP_OFF). */
 #define STEP1_OUTH_HOST_STOP_OFF 2056u
 
@@ -1026,9 +1051,11 @@ static uint32_t gpu4_read_host_stop(const Step1Gpu4Rank *rk) {
     return *(const volatile uint32_t *)((const uint8_t *)rk->outh + STEP1_OUTH_HOST_STOP_OFF);
 }
 
+#endif
 static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_draft) {
     Step1Gpu4Ctx *ctx = (Step1Gpu4Ctx *)vctx;
     if (!ctx || !ctx->initialized || !args || rank < 0 || rank >= (int)STEP1_GPU4_RANKS) return -1;
+#if STEP1_TP == 8
     if (!ctx->allow_peer_gpu_writes || ctx->stop_latched) return -1;
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
     if (!ctx->kfd.has_cluster_packets || !ctx->kfd.has_cluster_packets(ctx->kfd_ctx)) { ctx->stop_latched = 1; return -1; }
@@ -1040,6 +1067,13 @@ static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_dr
      * Blocks standalone draft (0->draft), duplicate target (1/2->target), and duplicate draft (2->draft). */
     if (part == 0 && ctx->enqueue_state[rank] != 0u) { ctx->stop_latched = 1; return -1; }
     if (part == 1 && ctx->enqueue_state[rank] != 1u) { ctx->stop_latched = 1; return -1; }
+#else
+    if (!ctx->allow_peer_gpu_writes) return -1;
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+    if (!ctx->kfd.has_cluster_packets || !ctx->kfd.has_cluster_packets(ctx->kfd_ctx)) return -1;
+
+    const int part = is_draft ? 1 : 0;
+#endif
     const Step1Gpu4Rank *rk = &ctx->rk[rank];
     const Step1Gpu4Obj *obj = &rk->obj[part];
 
@@ -1057,10 +1091,13 @@ static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_dr
 
     if (ctx->kfd.enqueue_cluster(ctx->kfd_ctx, rk->gpu, obj->desc_va, rk->karg_va[part],
                                  grid_x, block_x_packed, obj->lds_bytes) != 0) {
+#if STEP1_TP == 8
         ctx->stop_latched = 1;
+#endif
         return -1;
     }
 
+#if STEP1_TP == 8
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
     if (part) {
         ctx->enqueue_state[rank] = 2u;
@@ -1069,6 +1106,11 @@ static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_dr
         ctx->enqueue_state[rank] = 1u;
         ctx->dispatches_target++;
     }
+#else
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+    if (part) ctx->dispatches_draft++;
+    else      ctx->dispatches_target++;
+#endif
     return 0;
 }
 
@@ -1078,8 +1120,12 @@ static int gpu4_enqueue_wt_copy(void *vctx, int rank, uint64_t wt_desc_va) {
     if (!ctx->allow_peer_gpu_writes) return -1;
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
     if (rank < 0 || rank >= (int)STEP1_GPU4_RANKS) return -1;
+#if STEP1_TP == 8
     if (wt_desc_va != (uint64_t)(uintptr_t)ctx->wt_kfd.rk[rank].wt_desc_va &&
         wt_desc_va != ctx->bridge_ranks[rank].bank[1].wt_desc_va) return -1;
+#else
+    if (wt_desc_va != (uint64_t)(uintptr_t)ctx->wt_kfd.rk[rank].wt_desc_va) return -1;
+#endif
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     if (step1_wt_kfd_enqueue(&ctx->wt_kfd, rank, wt_desc_va) != 0) return -1;
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
@@ -1103,6 +1149,7 @@ static int gpu4_enqueue_hi_copy(void *vctx, int rank, uint64_t hi_desc_va) {
 
 static int gpu4_kick_and_sync(void *vctx) {
     Step1Gpu4Ctx *ctx = (Step1Gpu4Ctx *)vctx;
+#if STEP1_TP == 8
     if (!ctx || !ctx->initialized || !ctx->allow_peer_gpu_writes || ctx->stop_latched) return -1;
     /* Require identical non-zero batch state across all ranks: either all target-only (1) or all target+draft (2). */
     const uint8_t want_state = ctx->enqueue_state[0];
@@ -1116,8 +1163,12 @@ static int gpu4_kick_and_sync(void *vctx) {
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     /* Check g_mgpu_fatal before kick_all() so a dropped packet never kicks peer ranks */
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
-#if STEP1_TP == 8
     if (want_state != 2u) { ctx->stop_latched = 1; return -1; }   /* both processes always launch target and draft */
+#else
+    if (!ctx || !ctx->initialized || !ctx->allow_peer_gpu_writes) return -1;
+    if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
+    /* Check g_mgpu_fatal before kick_all() so a dropped packet never kicks peer ranks */
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
 #endif
     ctx->kfd.kick_all(ctx->kfd_ctx);
 #if STEP1_TP == 8
@@ -1129,13 +1180,16 @@ static int gpu4_kick_and_sync(void *vctx) {
     }
 #endif
     if (ctx->after_kick) ctx->after_kick(ctx->after_kick_ctx);
-    const int s_rc = ctx->kfd.sync_all(ctx->kfd_ctx);
 #if STEP1_TP == 8
+    const int s_rc = ctx->kfd.sync_all(ctx->kfd_ctx);
     if (s_rc != 0) ctx->wait_failed = 1;
-#endif
     memset(ctx->enqueue_state, 0, sizeof(ctx->enqueue_state));
     if (s_rc != 0) { ctx->stop_latched = 1; return -1; }
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
+#else
+    if (ctx->kfd.sync_all(ctx->kfd_ctx) != 0) return -1;
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+#endif
     if (ctx->check_guards_on_sync) {
         char why[256] = "";
         if (step1_gpu4_check_guards(ctx, why, sizeof why) != 0) { fprintf(stderr, "server: one-launch step: GUARD OVERWRITTEN: %s\n", why); return -1; }
@@ -1188,6 +1242,7 @@ static void populate_bridge_rank(Step1Gpu4Ctx *ctx, int r) {
     br->outsl_va    = buf_va(rk, "outsl");
     br->outh        = rk->outh;
 
+#if STEP1_TP == 8
     /* Populate bank[0] (matching top-level VAs) and bank[1] (overlap prep double-buffer VAs) */
     br->bank[0].cnt_va      = br->cnt_va;
     br->bank[0].ss_va       = br->ss_va;
@@ -1237,6 +1292,7 @@ static void populate_bridge_rank(Step1Gpu4Ctx *ctx, int r) {
     br->bank[1].ctx_rsin_va = buf_va(rk, "ctx_rsin_b1");
     br->bank[1].wt_desc_va  = buf_va(rk, "wt_desc_b1");
     br->has_bank1           = 1;
+#endif
 
     br->ring_swa.ring_num_slots = ctx->num_slots;
     br->ring_swa.step_slot      = 0u;

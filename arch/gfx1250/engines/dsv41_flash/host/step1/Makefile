@@ -39,13 +39,16 @@ check: $(OBJS)
 
 build/test_step1_bridge: test_step1_bridge.c step1_serve_bridge.c step1_handoff.c step1_wt_kernel.c step1_hi_kernel.c $(wildcard *.h) | build
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lm
+build/test_step1_bridge_tp8: test_step1_bridge.c step1_serve_bridge.c step1_handoff.c step1_wt_kernel.c step1_hi_kernel.c $(wildcard *.h) | build
+	$(CC) $(CFLAGS) -DSTEP1_TP=8 -o $@ $(filter %.c,$^) -lm
 build/test_step1_synth: test_step1_synth.c ../serve/dsv41_serve.c step1_serve_bridge.c step1_hi_kernel.c $(wildcard *.h) ../serve/dsv41_serve.h | build
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^) -lm
 GPU4_SRC = step1_gpu4_elf.c step1_wt_kfd.c step1_wt_kernel.c step1_hi_kfd.c step1_hi_kernel.c step1_mem.c step1_serve_bridge.c step1_handoff.c
 build/test_stop_host_guards: test_stop_host_guards.c step1_gpu4.c $(GPU4_SRC) $(wildcard *.h) | build
-	$(CC) $(CFLAGS) -fopenmp -Wno-unused-function -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< $(GPU4_SRC) -lm -lpthread
-test: check build/test_step1_bridge build/test_step1_synth build/test_stop_host_guards
+	$(CC) $(CFLAGS) -DSTEP1_TP=8 -fopenmp -Wno-unused-function -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $< $(GPU4_SRC) -lm -lpthread
+test: check build/test_step1_bridge build/test_step1_bridge_tp8 build/test_step1_synth build/test_stop_host_guards
 	./build/test_step1_bridge
+	./build/test_step1_bridge_tp8
 	./build/test_step1_synth
 	./build/test_stop_host_guards
 

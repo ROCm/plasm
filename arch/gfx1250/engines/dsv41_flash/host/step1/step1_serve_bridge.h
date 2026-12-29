@@ -77,6 +77,7 @@ typedef struct {
  *  - outsl_va (C1Tp.outsl, 576 B in local VRAM): REQUIRED and must be distinct from host
  *    outh whenever ops.enqueue_wt_copy != NULL so the 46 write-through WGs read verdict
  *    from local device VRAM rather than polling host memory over PCIe. */
+#if STEP1_TP == 8
 /* Banked per-step device input/table VAs (bank 0 and bank 1, ~88 KB/rank coarse VRAM).
  * Bank 0 matches the top-level fields of Step1BridgeRank for full backward compatibility. */
 typedef struct {
@@ -105,6 +106,7 @@ typedef struct {
     uint64_t wt_desc_va;
 } Step1BankVAs;
 
+#endif
 typedef struct {
     uint64_t   recv_va;       /* fine-grained P2P receive buffer (C1_RECV_BYTES) */
     uint64_t   cnt_va;        /* handoff counters (C1_CNT_BYTES, zeroed every launch) */
@@ -146,8 +148,10 @@ typedef struct {
 #endif
     Step1RingSwa  ring_swa;   /* 43 MXFP8 flat rings [slots * 133] */
     Step1RingComp ring_comp;  /* 3 ratio-2 compressor tail rings [slots][7][512] f32 */
+#if STEP1_TP == 8
     Step1BankVAs  bank[2];    /* double-buffered per-step input banks (bank[0] aliases top-level fields) */
     int           has_bank1;  /* 1 when bank[1] VAs are allocated and distinct from bank[0] */
+#endif
 } Step1BridgeRank;
 
 /* Explicit ring-slot ownership record (prevents multi-owner aliasing & stale preemption reuse). */
@@ -174,7 +178,9 @@ typedef struct {
     Step1PagedComp  paged_comp[STEP1_BR_RANKS];
     const uint32_t *compressed_lut;
     uint32_t        vocab_size;
+#if STEP1_TP == 8
     uint32_t        next_forced; /* synthetic width at seq_len + forced for overlap, 0 if unknown */
+#endif
     const float    *draft_rope_cos; /* [max_pos][32] f32 (required when run_draft == 1) */
     const float    *draft_rope_sin; /* [max_pos][32] f32 (required when run_draft == 1) */
 } Step1BridgeReq;
@@ -247,6 +253,7 @@ typedef struct {
     uint32_t        early_n;                                  /* its tokens handed out, 0: none */
     int32_t         early_tok[6];
     uint64_t        early_steps, early_missed;
+#if STEP1_TP == 8
 
     /* Host Step A: two-bank overlapped input preparation during draft (DSV41_STEP1_OVERLAP_PREP=1, default 0). */
     int             overlap_prep;
@@ -290,19 +297,24 @@ typedef struct {
     uint64_t        overlap_hits;
     uint64_t        overlap_aborts;
     uint64_t        overlap_wt_hits;
+#endif
 } Step1ServeBridge;
 
 /* One look at the host copies of the step in flight. n (1..6) tokens in tok when all four ranks show the same complete
  * result, 0 when not (yet), -1 when a rank's STOP word is set or a finished result is not usable. */
+#if STEP1_TP == 8
 /* Speculation only. This does not check STOP, so never publish from it alone. */
 int step1_bridge_preview(Step1ServeBridge *b, int32_t tok[6]);
+#endif
 int step1_bridge_early_look(Step1ServeBridge *b, int32_t tok[6]);
 /* Between the doorbells and the wait: looks until the result is there, at most limit_ns, and hands it out once. */
 void step1_bridge_early_wait(Step1ServeBridge *b, uint64_t limit_ns);
+#if STEP1_TP == 8
 /* Configure two-bank host input overlap during draft: 0=off (default), 1=on. */
 void step1_serve_bridge_set_overlap_prep(Step1ServeBridge *b, int on);
 /* Prepare next step's seq_len-dependent inputs into the inactive bank while draft executes on GPU. */
 void step1_bridge_prep_early(Step1ServeBridge *b);
+#endif
 
 enum {
     STEP1_ROT_OFF   = 0,
