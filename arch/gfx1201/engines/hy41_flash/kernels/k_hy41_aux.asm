@@ -21,6 +21,13 @@
 ;           ptr1 = res_exp_tbl_layer (512 x 128B: 9x u64 ptrs + 3x u32 rates)
 ;           ptr2 = topk_ids_va (u32[16])
 ;           grid_x = 32, block_x = 32 (lanes 0..15 copy 16 experts, lane 16 writes sentinels)
+;   mode 7: FlashDecode Split-KV LSE + Sink Combine:
+;           ptr0 = u_lat_out[B, H, 512] f32
+;           ptr1 = partial_o[B * split_kv, H, 512] f32
+;           ptr2 = partial_md[B * split_kv, H, 2] f32
+;           +0x30 (u64) = sink_f32[H] f32
+;           p0 = B, p1 = H, p2 = log2_H, p3 = split_kv
+;           grid_x = B * H * 256, block_x = 256 (2 dims/thread = 512)
 ;
 ; Kernarg (64 B):
 ;   +0x00: u64 ptr0   (m0: out, m1: out_id, m2: out_bf16, m3: out_f32)
@@ -59,6 +66,8 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .m5_moe_prep_res
     R4_S_CMP_EQ_U32      14, R_IMM(6)
     R4_S_CBRANCH_SCC1    .m6_pack_wkt
+    R4_S_CMP_EQ_U32      14, R_IMM(7)
+    R4_S_CBRANCH_SCC1    .m7_splitkv_combine
     R4_S_ENDPGM
 
 ; --- Mode 0: Unclamped SwiGLU ---
@@ -409,4 +418,101 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 0             ; tid * 4 (bf16x2)
     R4_GLOBAL_STORE_B32  2, 6, 4, 0
+    R4_S_ENDPGM
+
+; --- Mode 7: FlashDecode Split-KV LSE + Sink Combine (block_x=256, grid_x=B*H*256) ---
+; wg_id = t * H + h. s10=B, s11=H, s12=log2_H, s13=split_kv. sink_f32 at karg+0x30 -> s[16:17].
+.m7_splitkv_combine:
+    R4_S_LOAD_B64        16, 0, 48                  ; s[16:17] = sink_f32
+    R4_S_WAIT_KMCNT      0
+    R4_S_LSHR_B32        18, 2, 12                  ; s18 = t
+    R4_S_CMP_LT_U32      18, 10
+    R4_S_CBRANCH_SCC0    .exit
+    R4_S_SUB_CO_U32      19, 11, R_IMM(1)
+    R4_S_AND_B32         19, 2, 19                  ; s19 = h
+
+    ; Load sink[h] -> s20
+    R4_S_LSHL_B32        21, 19, R_IMM(2)
+    R4_S_ADD_CO_U32      16, 16, 21
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_S_LOAD_B32        20, 16, 0
+    R4_S_WAIT_KMCNT      0
+
+    ; Pass 1: find m_max = max(sink[h], max_{sp=0..split_kv-1} m[sp]) -> v4
+    R4_V_MOV_B32_E32     4, 20                      ; v4 = m_max = sink[h]
+    ; md_base = partial_md + ((t * split_kv) * H + h) * 8 -> s[22:23], stride = H * 8 -> s24
+    R4_S_MUL_I32         21, 18, 13                 ; t * split_kv
+    R4_S_LSHL_B32        21, 21, 12                 ; * H
+    R4_S_ADD_CO_U32      21, 21, 19                 ; + h
+    R4_S_LSHL_B32        22, 21, R_IMM(3)
+    R4_S_LSHR_B32        23, 21, R_IMM(29)
+    R4_S_ADD_CO_U32      22, 8, 22
+    R4_S_ADD_CO_CI_U32   23, 9, 23                  ; s[22:23] = md_base
+    R4_S_LSHL_B32        24, 11, R_IMM(3)           ; s24 = H * 8
+
+    R4_S_MOV_B32         26, 22                     ; cur_md lo (even pair s[26:27])
+    R4_S_MOV_B32         27, 23                     ; cur_md hi
+    R4_S_MOV_B32         28, R_IMM(0)               ; sp = 0
+.m7_max_lp:
+    R4_S_LOAD_B32        29, 26, 0                  ; m_sp
+    R4_S_WAIT_KMCNT      0
+    R4_V_MOV_B32_E32     5, 29
+    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 5
+    R4_S_ADD_CO_U32      26, 26, 24
+    R4_S_ADD_CO_CI_U32   27, 27, R_IMM(0)
+    R4_S_ADD_CO_U32      28, 28, R_IMM(1)
+    R4_S_CMP_LT_U32      28, 13
+    R4_S_CBRANCH_SCC1    .m7_max_lp
+
+    ; Init l_tot = exp2((sink[h] - m_max) * LOG2_E) -> v5; acc0=v6=0, acc1=v7=0
+    R4_V_MOV_B32_E32     5, 20                      ; sink[h]
+    R4_V_SUB_F32_E32     5, R_VSRC(5), 4
+    R4_V_MUL_F32_LIT     5, HY41_LOG2_E, 5
+    R4_V_EXP_F32_E32     5, R_VSRC(5)
+    R4_V_MOV_B32_E32     6, R_IMM(0)
+    R4_V_MOV_B32_E32     7, R_IMM(0)
+
+    ; o_base = partial_o + ((t * split_kv) * H + h) * 2048 -> s[6:7], stride = H * 2048 -> s29
+    R4_S_LSHL_B32        25, 21, R_IMM(11)
+    R4_S_LSHR_B32        26, 21, R_IMM(21)
+    R4_S_ADD_CO_U32      6, 6, 25
+    R4_S_ADD_CO_CI_U32   7, 7, 26
+    R4_S_LSHL_B32        29, 11, R_IMM(11)          ; H * 2048
+
+    R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0             ; tid * 8 (2 floats)
+    R4_S_MOV_B32_LIT     30, HY41_NEG_INF
+    R4_S_MOV_B32         27, R_IMM(0)               ; sp = 0
+.m7_acc_lp:
+    R4_S_LOAD_B64        32, 22, 0                  ; s32 = m_sp, s33 = l_sp
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      32, 30                     ; m_sp == -inf?
+    R4_S_CBRANCH_SCC1    .m7_nx
+    R4_GLOBAL_LOAD_B64   10, 1, 6, 0                ; partial_o[sp, 2*tid..+1]
+    R4_V_MOV_B32_E32     8, 32                      ; m_sp
+    R4_V_SUB_F32_E32     8, R_VSRC(8), 4            ; m_sp - m_max
+    R4_V_MUL_F32_LIT     8, HY41_LOG2_E, 8
+    R4_V_EXP_F32_E32     8, R_VSRC(8)               ; v8 = w_sp = exp(m_sp - m_max)
+    R4_V_MOV_B32_E32     9, 33                      ; l_sp
+    R4_V_FMAC_F32_E32    5, R_VSRC(8), 9            ; l_tot += w_sp * l_sp
+    R4_S_WAIT_LOADCNT    0
+    R4_V_FMAC_F32_E32    6, R_VSRC(8), 10           ; acc0 += w_sp * o0
+    R4_V_FMAC_F32_E32    7, R_VSRC(8), 11           ; acc1 += w_sp * o1
+.m7_nx:
+    R4_S_ADD_CO_U32      22, 22, 24
+    R4_S_ADD_CO_CI_U32   23, 23, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 29
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      27, 27, R_IMM(1)
+    R4_S_CMP_LT_U32      27, 13
+    R4_S_CBRANCH_SCC1    .m7_acc_lp
+
+    ; Finalize u_lat_out[(t*H + h)*2048 + tid*8] = acc / l_tot
+    HY41_RCP_NR_F32      8, 5, 9
+    R4_V_MUL_F32_E32     6, R_VSRC(6), 8
+    R4_V_MUL_F32_E32     7, R_VSRC(7), 8
+    R4_S_LSHL_B32        25, 2, R_IMM(11)
+    R4_S_LSHR_B32        26, 2, R_IMM(21)
+    R4_S_ADD_CO_U32      4, 4, 25
+    R4_S_ADD_CO_CI_U32   5, 5, 26
+    R4_GLOBAL_STORE_B64  1, 6, 4, 0
     R4_S_ENDPGM

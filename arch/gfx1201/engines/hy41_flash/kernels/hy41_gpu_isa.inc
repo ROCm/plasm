@@ -293,4 +293,29 @@
     dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
+%macro R4_DS_STORE_B64 3
+    dd (0xD9340000 | ((%3) & 0xFFFF))
+    dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro R4_DS_LOAD_B64 3
+    dd (0xD9D80000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_DS_STORE_B16 3
+    dd (0xD87C0000 | ((%3) & 0xFFFF))
+    dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro R4_DS_LOAD_U16 3
+    dd (0xD8F00000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_DS_LOAD_U16_D16_HI 3
+    dd (0xDA9C0000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro
+
 %endif

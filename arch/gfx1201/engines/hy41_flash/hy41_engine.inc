@@ -129,6 +129,7 @@ struc Hy41Ctx
     .k_mla_prep:            resq 1
     .k_mla_absorb:          resq 1
     .k_mla_attn:            resq 1
+    .k_mla_attn_wmma:       resq 1
     .k_idx_pool:            resq 1
     .k_idx_score_topk:      resq 1
     .k_router_top16:        resq 1

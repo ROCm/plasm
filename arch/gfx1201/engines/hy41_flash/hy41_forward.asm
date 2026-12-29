@@ -100,6 +100,7 @@ EMBED_KBIN ihc_post,         /k_hy41_ihc_post.bin
 EMBED_KBIN mla_prep,         /k_hy41_mla_prep.bin
 EMBED_KBIN mla_absorb,       /k_hy41_mla_absorb.bin
 EMBED_KBIN mla_attn,         /k_hy41_mla_attn.bin
+EMBED_KBIN mla_attn_wmma,    /k_hy41_mla_attn_wmma.bin
 EMBED_KBIN idx_pool,         /k_hy41_indexer_pool.bin
 EMBED_KBIN idx_score_topk,   /k_hy41_indexer_score_topk.bin
 EMBED_KBIN router_top16,     /k_hy41_router_top16.bin
@@ -1054,6 +1055,7 @@ hy41_ctx_init:
     UP_KBIN Hy41Ctx.k_mla_prep,       mla_prep
     UP_KBIN Hy41Ctx.k_mla_absorb,     mla_absorb
     UP_KBIN Hy41Ctx.k_mla_attn,       mla_attn
+    UP_KBIN Hy41Ctx.k_mla_attn_wmma,  mla_attn_wmma
     UP_KBIN Hy41Ctx.k_idx_pool,       idx_pool
     UP_KBIN Hy41Ctx.k_idx_score_topk, idx_score_topk
     UP_KBIN Hy41Ctx.k_router_top16,   router_top16
@@ -2300,11 +2302,32 @@ hy41_step_batch:
 
 .do_mla_attn:
     PROF_ACC HY41_P_INDEXER, 1
-    ; Absorbed MLA attention with learnable sink
+    ; Shape-Optimized 16-Head/WG BF16 WMMA FlashMLA with optional Split-KV FlashDecoding:
+    ;   B > 8 or pos0 < 64: split_shift = 0 (direct output to u_lat_va with sink merge)
+    ;   B == 1 && pos0 >= 64: split_shift = 3 (8-way FlashDecoding -> k_hy41_aux mode=7)
+    ;   2 <= B <= 8 && pos0 >= 64: split_shift = 2 (4-way FlashDecoding -> k_hy41_aux mode=7)
+    xor r11d, r11d                  ; split_shift = 0
+    cmp dword [rsp + 0], 8
+    ja .att_sp_ok
+    cmp dword [rsp + 4], 64
+    jb .att_sp_ok
+    mov r11d, 2                     ; split_kv = 4 for B = 2..8
+    cmp dword [rsp + 0], 1
+    jne .att_sp_ok
+    mov r11d, 3                     ; split_kv = 8 for B = 1
+.att_sp_ok:
+    push r11                        ; save split_shift
     mov rdi, rbx
     call alloc_karg
+    pop r11
     mov rcx, [rbx + Hy41Ctx.u_lat_va]
-    mov [rax + 0x00], rcx
+    xor r8d, r8d                    ; partial_md = 0
+    test r11d, r11d
+    jz .att_dst_ok
+    mov rcx, [rbx + Hy41Ctx.split_buf_va]
+    lea r8, [rcx + (8 * 1024 * 1024)] ; partial_md at +8 MiB inside 14 MiB split_buf_va
+.att_dst_ok:
+    mov [rax + 0x00], rcx           ; u_lat_out / partial_o
     mov rcx, [rbx + Hy41Ctx.q_lat_va]
     mov [rax + 0x08], rcx
     mov rcx, [rbx + Hy41Ctx.q_full_va]
@@ -2315,37 +2338,86 @@ hy41_step_batch:
     mov [rax + 0x20], rcx
     mov rcx, [r13 + Hy41Layer.sink_param + Hy41DenseRef.gpu_va]
     mov [rax + 0x28], rcx
-    xor r8d, r8d                    ; sel_groups = 0
-    xor r9d, r9d                    ; n_sel = 0
+    xor r9d, r9d                    ; sel_groups = 0
+    xor r10d, r10d                  ; n_sel = 0
     cmp dword [rsp + 36], 0
     je .att_sel_ok
-    mov r8, [rbx + Hy41Ctx.idx_sel_va]
-    mov r9d, HY41_IDX_GROUP_TOPK
+    mov r9, [rbx + Hy41Ctx.idx_sel_va]
+    mov r10d, HY41_IDX_GROUP_TOPK
 .att_sel_ok:
-    mov [rax + 0x30], r8
+    mov [rax + 0x30], r9            ; sel_groups
+    mov [rax + 0x38], r8            ; partial_md
     mov ecx, [rsp + 0]
-    mov [rax + 0x38], ecx           ; B
+    mov [rax + 0x40], ecx           ; B
     mov edx, [r13 + Hy41Layer.n_heads]
-    mov [rax + 0x3C], edx           ; H
-    mov r10d, [r13 + Hy41Layer.log2_heads]
-    mov [rax + 0x40], r10d
-    mov r10d, [rsp + 4]
-    mov [rax + 0x44], r10d          ; p0
-    mov r10d, HY41_SWA_WIN
+    mov [rax + 0x44], edx           ; H
+    mov r8d, [r13 + Hy41Layer.log2_heads]
+    mov [rax + 0x48], r8d           ; log2_H
+    mov r8d, [rsp + 4]
+    mov [rax + 0x4C], r8d           ; p0
+    mov r8d, HY41_SWA_WIN
     cmp dword [r13 + Hy41Layer.is_sparse], 0
     je .att_win_ok
-    xor r10d, r10d
+    xor r8d, r8d
 .att_win_ok:
-    mov [rax + 0x48], r10d          ; win
-    mov [rax + 0x4C], r9d           ; n_sel
-    imul edx, ecx
-    shl edx, 8                      ; B * H * 256
-    mov rdi, [rbx + Hy41Ctx.k_mla_attn]
+    mov [rax + 0x50], r8d           ; win
+    mov [rax + 0x54], r10d          ; n_sel
+    mov [rax + 0x58], r11d          ; split_shift
+    mov dword [rax + 0x5C], 0
+
+    ; grid_x = (B * (H / 16) * (1 << split_shift)) * 256
+    shr edx, 4                      ; H / 16 (2 or 4)
+    imul edx, ecx                   ; B * (H / 16)
+    mov ecx, r11d
+    shl edx, cl                     ; * split_kv
+    shl edx, 8                      ; * 256
+    push r11
+    mov rdi, [rbx + Hy41Ctx.k_mla_attn_wmma]
     mov rsi, rax
     mov ecx, 256
-    mov r8d, 64
+    mov r8d, 27648
     mov r9d, 1
     call kfd_enqueue
+    pop r11
+
+    test r11d, r11d
+    jz .att_done
+
+    ; FlashDecode Split-KV Combine via k_hy41_aux(mode=7)
+    push r11
+    mov rdi, rbx
+    call alloc_karg
+    pop r11
+    mov rcx, [rbx + Hy41Ctx.u_lat_va]
+    mov [rax + 0x00], rcx           ; ptr0 = u_lat_out
+    mov rcx, [rbx + Hy41Ctx.split_buf_va]
+    mov [rax + 0x08], rcx           ; ptr1 = partial_o
+    lea rcx, [rcx + (8 * 1024 * 1024)]
+    mov [rax + 0x10], rcx           ; ptr2 = partial_md
+    mov edx, [rsp + 0]
+    mov [rax + 0x18], edx           ; p0 = B
+    mov r8d, [r13 + Hy41Layer.n_heads]
+    mov [rax + 0x1C], r8d           ; p1 = H
+    mov r9d, [r13 + Hy41Layer.log2_heads]
+    mov [rax + 0x20], r9d           ; p2 = log2_H
+    mov r10d, 1
+    mov ecx, r11d
+    shl r10d, cl                    ; split_kv = 1 << split_shift
+    mov [rax + 0x24], r10d          ; p3 = split_kv
+    mov dword [rax + 0x28], 7       ; mode = 7
+    mov dword [rax + 0x2C], 0
+    mov rcx, [r13 + Hy41Layer.sink_param + Hy41DenseRef.gpu_va]
+    mov [rax + 0x30], rcx           ; +0x30 = sink_f32
+    mov qword [rax + 0x38], 0
+    imul edx, r8d                   ; B * H
+    shl edx, 8                      ; * 256
+    mov rdi, [rbx + Hy41Ctx.k_aux]
+    mov rsi, rax
+    mov ecx, 256
+    xor r8d, r8d
+    mov r9d, 1
+    call kfd_enqueue
+.att_done:
     PROF_ACC HY41_P_MLA_ATTN, 1
 
     ; linear_gate(h_norm) -> gate_buf_va [B, H*256]

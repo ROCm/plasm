@@ -149,7 +149,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  44, R_VSRC(44), 43         ; v44 = x_g_off (advances by +128 per BK=32)
 
     R4_V_MOV_B32_LIT     43, 80
-    R4_V_MUL_LO_U32      45, R_VSRC(40), 43         ; rx * 80
+    R4_V_MUL_LO_U32      45, R_VSRC(40), R_VSRC(43) ; rx * 80
     R4_V_LSHLREV_B32_E32 43, R_IMM(4), 41           ; cx * 16
     R4_V_ADD_NC_U32_E32  45, R_VSRC(45), 43         ; v45 = x_lds_st
 
@@ -163,7 +163,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  46, R_VSRC(46), 43         ; v46 = w_g_off (advances by +64 per BK=32)
 
     R4_V_MOV_B32_LIT     43, 80
-    R4_V_MUL_LO_U32      47, R_VSRC(40), 43         ; rw * 80
+    R4_V_MUL_LO_U32      47, R_VSRC(40), R_VSRC(43) ; rw * 80
     R4_V_LSHLREV_B32_E32 43, R_IMM(5), 41           ; cw * 32
     R4_V_ADD_NC_U32_E32  47, R_VSRC(47), 43
     R4_V_MOV_B32_LIT     43, 2560
@@ -176,14 +176,14 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        28, 36, R_IMM(4)           ; wm * 16
     R4_V_ADD_NC_U32_E32  40, 28, 1                  ; wm*16 + v1
     R4_V_MOV_B32_LIT     43, 80
-    R4_V_MUL_LO_U32      48, R_VSRC(40), 43
+    R4_V_MUL_LO_U32      48, R_VSRC(40), R_VSRC(43)
     R4_V_LSHLREV_B32_E32 43, R_IMM(4), 2            ; v2 * 16
     R4_V_ADD_NC_U32_E32  48, R_VSRC(48), 43         ; v48 = a_lds (k0 at +0, k1 at +32)
 
     R4_S_LSHL_B32        28, 37, R_IMM(5)           ; wn * 32
     R4_V_ADD_NC_U32_E32  40, 28, 1                  ; wn*32 + v1
     R4_V_MOV_B32_LIT     43, 80
-    R4_V_MUL_LO_U32      49, R_VSRC(40), 43
+    R4_V_MUL_LO_U32      49, R_VSRC(40), R_VSRC(43)
     R4_V_LSHLREV_B32_E32 43, R_IMM(4), 2            ; v2 * 16
     R4_V_ADD_NC_U32_E32  49, R_VSRC(49), 43
     R4_V_MOV_B32_LIT     43, 2560

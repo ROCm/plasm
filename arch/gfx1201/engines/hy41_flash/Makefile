@@ -49,7 +49,8 @@ HY41_K      := k_hy41_bf16_gemm k_hy41_ihc_pre k_hy41_ihc_post \
 STQ_TRANS_K := k_stq_embed_spec1 k_stq_spec1_n80_fast k_stq_spec1_n96_fast \
                k_stq_split_reduce k_stq_pair1_moe_gu k_stq_pair1_moe_dn
 
-WMMA_K      := k_hy41_bf16_wmma k_stq_spec1_n80_wmma_pf k_stq_spec1_n96_wmma_pf \
+WMMA_K      := k_hy41_bf16_wmma k_hy41_mla_attn_wmma \
+               k_stq_spec1_n80_wmma_pf k_stq_spec1_n96_wmma_pf \
                k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn \
                k_dsv41_had128_q8_batch k_stq_dequant_i8 k_dsv41_wmma_i8_gemm
 
@@ -165,6 +166,7 @@ $(K11_DIR)/$(1).bin: $(2)/$(1).s | $(K11_DIR) $(BUILD)/work
 endef
 
 $(eval $(call NATIVE_WMMA_RULE,k_hy41_bf16_wmma,$(K_DIR)/gfx1151))
+$(eval $(call NATIVE_WMMA_RULE,k_hy41_mla_attn_wmma,$(K_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_spec1_n80_wmma_pf,$(STQ_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_spec1_n96_wmma_pf,$(PF_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_pair1_wmma_moe_gu,$(PF_DIR)/gfx1151))
