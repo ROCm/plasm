@@ -1,13 +1,18 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 # CPU-only build for the Plasm H32 index wave. Run from this directory.
 LLVM_BIN ?= /opt/rocm/llvm/bin
+# H32 uses the instprefsize expression added after LLVM 22.
+H32_MC ?= $(LLVM_BIN)/llvm-mc
 NASM ?= nasm
 BUILD ?= build/index
 TESTS := ../../tests/dsv41_flash
 K := k_dsv41_index_h32
+K_V3 := k_dsv41_index_h32_w3_wg128
+K_V4 := k_dsv41_index_h32_w3_c4
 
 .PHONY: index index-check
-index: $(BUILD)/$(K).bin $(BUILD)/dsv41_index.o $(BUILD)/dsv41_attention_rows.o
+index: $(BUILD)/$(K).bin $(BUILD)/$(K_V3).bin $(BUILD)/$(K_V4).bin $(BUILD)/dsv41_index.o $(BUILD)/dsv41_attention_rows.o
 
 $(BUILD):
 	mkdir -p $@
@@ -16,7 +21,7 @@ $(BUILD)/dsv41_index.o: dsv41_index.c dsv41_index.h | $(BUILD)
 	$(CC) -std=c11 -O3 -ffreestanding -fno-stack-protector -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/$(K).o: kernels/$(K).s | $(BUILD)
-	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+	$(H32_MC) -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
 
 $(BUILD)/$(K).text: $(BUILD)/$(K).o
 	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.text $< $@
@@ -25,6 +30,30 @@ $(BUILD)/$(K).kd: $(BUILD)/$(K).o
 	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.rodata $< $@
 
 $(BUILD)/$(K).bin: kernels/$(K).asm $(BUILD)/$(K).text $(BUILD)/$(K).kd
+	$(NASM) -I$(BUILD)/ -f bin $< -o $@
+
+$(BUILD)/$(K_V3).o: kernels/$(K_V3).s | $(BUILD)
+	$(H32_MC) -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+
+$(BUILD)/$(K_V3).text: $(BUILD)/$(K_V3).o
+	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.text $< $@
+
+$(BUILD)/$(K_V3).kd: $(BUILD)/$(K_V3).o
+	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.rodata $< $@
+
+$(BUILD)/$(K_V3).bin: kernels/$(K_V3).asm $(BUILD)/$(K_V3).text $(BUILD)/$(K_V3).kd
+	$(NASM) -I$(BUILD)/ -f bin $< -o $@
+
+$(BUILD)/$(K_V4).o: kernels/$(K_V4).s | $(BUILD)
+	$(H32_MC) -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+
+$(BUILD)/$(K_V4).text: $(BUILD)/$(K_V4).o
+	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.text $< $@
+
+$(BUILD)/$(K_V4).kd: $(BUILD)/$(K_V4).o
+	$(LLVM_BIN)/llvm-objcopy -O binary --only-section=.rodata $< $@
+
+$(BUILD)/$(K_V4).bin: kernels/$(K_V4).asm $(BUILD)/$(K_V4).text $(BUILD)/$(K_V4).kd
 	$(NASM) -I$(BUILD)/ -f bin $< -o $@
 
 index-check: index
@@ -49,6 +78,86 @@ $(BUILD)/$(S).co: $(BUILD)/$(S).o
 $(BUILD)/$(S).bin: $(BUILD)/$(S).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
 	python3 -B $(TESTS)/check_select_barriers.py $< --count 8 --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S) $(BUILD)/$(S).asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+
+# Same entry point and task ABI. Keep both images so the engine can opt in at startup.
+.PHONY: select-pack select-pack-check
+select-pack: $(BUILD)/$(S)_pack.bin
+
+$(BUILD)/$(S)_pack.s: kernels/$(S).cpp dsv41_select.h | $(BUILD)
+	$(LLVM_BIN)/clang++ --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -nogpulib -O3 -ffreestanding -std=c++17 -fno-exceptions -fno-rtti -DDSV41_SELECT_PACK -S $< -o $@
+
+$(BUILD)/$(S)_pack.o: $(BUILD)/$(S)_pack.s
+	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+
+$(BUILD)/$(S)_pack.co: $(BUILD)/$(S)_pack.o
+	$(LLVM_BIN)/ld.lld -shared $< -o $@
+
+include pinned.mk
+ifeq ($(PINNED),0)
+$(BUILD)/$(S)_pack.bin: $(BUILD)/$(S)_pack.co $(CO2PLASM) $(TESTS)/check_select_barriers.py
+	python3 -B $(TESTS)/check_select_barriers.py $< --count 9 --objdump $(LLVM_BIN)/llvm-objdump
+	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S) $(BUILD)/$(S)_pack.asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+endif
+
+$(BUILD)/test_index_pack: $(TESTS)/test_index_plan.cpp $(TESTS)/select_cpu.cpp kernels/$(S).cpp dsv41_index_plan.h dsv41_index.h dsv41_select.h $(BUILD)/dsv41_index_plan.o $(BUILD)/dsv41_index.o
+	$(CXX) $(HOST_TEST_FLAGS) -DDSV41_SELECT_PACK $< $(TESTS)/select_cpu.cpp $(BUILD)/dsv41_index_plan.o $(BUILD)/dsv41_index.o -o $@
+
+# One launch for a whole selection tree (select1_min for wide c64 + small batch) plus v4 2-launch lock-free select2 (s2_c32_q12_bw).
+LLVM_BIN_V4 ?= /opt/rocm/llvm/bin
+S1 := k_dsv41_select1
+S2_V4_F := k_dsv41_select2_v4_filter
+S2_V4_R := k_dsv41_select2_v4_root
+.PHONY: select1
+select1: $(BUILD)/$(S1).bin $(BUILD)/$(S2_V4_F).bin $(BUILD)/$(S2_V4_R).bin
+
+$(BUILD)/$(S1).s: kernels/$(S1).cpp dsv41_select1.h dsv41_select.h | $(BUILD)
+	$(LLVM_BIN)/clang++ --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -nogpulib -O3 -ffreestanding -std=c++17 -fno-exceptions -fno-rtti -S $< -o $@
+
+$(BUILD)/$(S1).o: $(BUILD)/$(S1).s
+	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+
+$(BUILD)/$(S1).co: $(BUILD)/$(S1).o
+	$(LLVM_BIN)/ld.lld -shared $< -o $@
+
+ifeq ($(PINNED),0)
+$(BUILD)/$(S1).bin: $(BUILD)/$(S1).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
+	python3 -B $(TESTS)/check_select_barriers.py $< --count 29 --objdump $(LLVM_BIN)/llvm-objdump
+	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S1) $(BUILD)/$(S1).asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+endif
+
+$(BUILD)/$(S2_V4_F).s: kernels/k_dsv41_select1_w2.cpp dsv41_select1.h dsv41_select.h | $(BUILD)
+	$(LLVM_BIN_V4)/clang++ --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -nogpulib -O3 -ffreestanding -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unknown-pragmas -I. -DSEL1_W2_NAME=$(S1) -DSEL1_W2_CHUNK=32 -DSEL1_W2_QUADS=12 -DSEL1_W2_MODE=1 -S $< -o $@
+
+$(BUILD)/$(S2_V4_F).o: $(BUILD)/$(S2_V4_F).s
+	$(LLVM_BIN_V4)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+
+$(BUILD)/$(S2_V4_F).co: $(BUILD)/$(S2_V4_F).o
+	$(LLVM_BIN_V4)/ld.lld -shared $< -o $@
+
+ifeq ($(PINNED),0)
+$(BUILD)/$(S2_V4_F).bin: $(BUILD)/$(S2_V4_F).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
+	python3 -B $(TESTS)/check_select_barriers.py $< --count 9 --objdump $(LLVM_BIN_V4)/llvm-objdump
+	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S1) $(BUILD)/$(S2_V4_F).asm --objdump $(LLVM_BIN_V4)/llvm-objdump --blob $@ --verify
+endif
+
+$(BUILD)/$(S2_V4_R).s: kernels/k_dsv41_select1_w2.cpp dsv41_select1.h dsv41_select.h | $(BUILD)
+	$(LLVM_BIN_V4)/clang++ --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -nogpulib -O3 -ffreestanding -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unknown-pragmas -I. -DSEL1_W2_NAME=$(S1) -DSEL1_W2_CHUNK=128 -DSEL1_W2_QUADS=6 -DSEL1_W2_MODE=2 -S $< -o $@
+
+$(BUILD)/$(S2_V4_R).o: $(BUILD)/$(S2_V4_R).s
+	$(LLVM_BIN_V4)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $@
+
+$(BUILD)/$(S2_V4_R).co: $(BUILD)/$(S2_V4_R).o
+	$(LLVM_BIN_V4)/ld.lld -shared $< -o $@
+
+ifeq ($(PINNED),0)
+$(BUILD)/$(S2_V4_R).bin: $(BUILD)/$(S2_V4_R).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
+	python3 -B $(TESTS)/check_select_barriers.py $< --count 21 --objdump $(LLVM_BIN_V4)/llvm-objdump
+	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S1) $(BUILD)/$(S2_V4_R).asm --objdump $(LLVM_BIN_V4)/llvm-objdump --blob $@ --verify
+endif
+
+select-pack-check: select-pack $(BUILD)/test_index_pack
+	$(BUILD)/test_index_pack
+	DSV41_SELECT_PACK=1 DSV41_SELECT_WIDE=0 python3 -B $(TESTS)/test_select_cpu.py
 
 select-check: select
 	python3 -B $(TESTS)/test_select_cpu.py

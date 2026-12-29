@@ -3,14 +3,15 @@
 
 """CPU-only unit tests for gfx1250 2 MiB VA alignment and contiguous VRAM allocation.
 
-Tests the live assembly in arch/gfx1250/runtime/kfd_mgpu.asm and kfd_consts.inc
+Tests the live assembly in arch/gfx1250/runtime/kfd_mgpu.asm
 with zero GPU or /dev/kfd access:
   1. Standalone NASM assembly with -Wall -Werror and zero external libc symbols.
   2. Live execution of m_va_alloc_step across 64 KiB and 2 MiB boundaries,
      interleaved small/large allocations, monotonicity, and PLASM_VA_2M=0 fallback.
-  3. Live execution of m_vram_contig_flags across exact [2 MiB, 512 MiB] bounds,
-     VRAM vs GTT flags, flag preservation, and PLASM_VRAM_CONTIG=0 disable.
-  4. Live execution of m_init_vram_opts against synthetic /proc/self/environ blobs
+  3. Live execution of the contiguous-VRAM flag code in kfd_mgpu_alloc_vram and
+     kfd_mgpu_alloc_vram_p2p across exact [2 MiB, 512 MiB] bounds, VRAM vs GTT
+     flags, flag preservation, and PLASM_VRAM_CONTIG=0 disable.
+  4. Live execution of the option parsing in kfd_mgpu_init against synthetic /proc/self/environ blobs
      (unset, "0", "1", "01", combined env strings).
   5. Verification of KFD_MEM_CONTIGUOUS bit value (1 << 23) and non-contiguous
      ioctl retry fallback in both m_alloc_one and kfd_mgpu_alloc_vram_p2p.
@@ -26,7 +27,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[4]
 RUNTIME_DIR = REPO_ROOT / "arch/gfx1250/runtime"
 KFD_MGPU_ASM = RUNTIME_DIR / "kfd_mgpu.asm"
-KFD_CONSTS_INC = RUNTIME_DIR / "kfd_consts.inc"
 
 NASM_FLAGS = [
     "-f",
@@ -41,12 +41,22 @@ NASM_FLAGS = [
     f"-I{RUNTIME_DIR}/",
 ]
 
+
+def _block(func: str, first: str, end_label: str) -> str:
+    """The lines of `func` from `first` through `end_label`, copied from kfd_mgpu.asm."""
+    src = KFD_MGPU_ASM.read_text()
+    body = src[src.index(f"\n{func}:\n") :]
+    start = body.index(first)
+    return body[start : body.index(f"\n{end_label}:", start)] + f"\n{end_label}:\n"
+
+
 SHIM_ASM = r"""
 %include "kfd_mgpu.asm"
 
 section .text
 global test_va_step
 global test_contig_flags
+global test_p2p_contig_flags
 global test_init_vram_opts
 
 ; uint64_t test_va_step(uint64_t *cursor_inout [rdi], uint64_t size [rsi], uint32_t va_2m_en [edx])
@@ -77,8 +87,24 @@ test_contig_flags:
     mov r12, rsi
     add r12, 4095
     and r12, -4096
-    mov eax, edi
-    call m_vram_contig_flags
+    mov edx, edi
+@ALLOC_VRAM_CONTIG@
+    mov eax, edx
+    pop r12
+    ret
+
+; uint32_t test_p2p_contig_flags(uint64_t size [rdi], uint32_t contig_en [esi])
+test_p2p_contig_flags:
+    push r12
+    mov [g_vram_contig], esi
+    mov r12, rdi
+    add r12, 4095
+    and r12, -4096
+    sub rsp, 16
+    mov dword [rsp+12], KFD_ALLOC_VRAM_PUBLIC   ; the caller's allocation flags
+@P2P_CONTIG@
+    mov eax, ecx
+    add rsp, 16
     pop r12
     ret
 
@@ -104,7 +130,7 @@ test_init_vram_opts:
 .cp_done:
     mov byte [r8 + rax], 0
     mov byte [r8 + rax + 1], 0
-    call m_init_vram_opts
+@INIT_OPTS@
     mov eax, [g_va_2m]
     mov [r12], eax
     mov eax, [g_vram_contig]
@@ -142,6 +168,7 @@ DRIVER_C = r"""
 
 extern uint64_t test_va_step(uint64_t *cursor_inout, uint64_t size, uint32_t va_2m_en);
 extern uint32_t test_contig_flags(uint32_t flags, uint64_t size, uint32_t contig_en);
+extern uint32_t test_p2p_contig_flags(uint64_t size, uint32_t contig_en);
 extern void test_init_vram_opts(const char *env_blob, uint32_t len,
                                 uint32_t *out_va_2m, uint32_t *out_contig);
 
@@ -233,6 +260,12 @@ check_contig_flags(void)
     assert(test_contig_flags(KFD_ALLOC_VRAM, MIB(2), 0) == KFD_ALLOC_VRAM);
     assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, MIB(64), 0) == KFD_ALLOC_VRAM_PUBLIC);
     assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, MIB(512), 0) == KFD_ALLOC_VRAM_PUBLIC);
+
+    assert(test_p2p_contig_flags(MIB(2) - KIB(4), 1) == KFD_ALLOC_VRAM_PUBLIC);
+    assert(test_p2p_contig_flags(MIB(2), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_p2p_contig_flags(MIB(512), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_p2p_contig_flags(MIB(512) + KIB(4), 1) == KFD_ALLOC_VRAM_PUBLIC);
+    assert(test_p2p_contig_flags(MIB(2), 0) == KFD_ALLOC_VRAM_PUBLIC);
 }
 
 static void
@@ -304,20 +337,27 @@ def test_kfd_mgpu_assembles_clean_and_zero_libc(tmp_path: Path) -> None:
 
 
 def test_kfd_consts_and_fallback_structure() -> None:
-    consts = KFD_CONSTS_INC.read_text()
-    m = re.search(r"%define\s+KFD_MEM_CONTIGUOUS\s+(0x[0-9a-fA-F]+)", consts)
-    assert m is not None, "KFD_MEM_CONTIGUOUS missing from kfd_consts.inc"
+    src = KFD_MGPU_ASM.read_text()
+    m = re.search(r"%define\s+KFD_MEM_CONTIGUOUS\s+(0x[0-9a-fA-F]+)", src)
+    assert m is not None, "KFD_MEM_CONTIGUOUS missing from kfd_mgpu.asm"
     assert int(m.group(1), 16) == (1 << 23)
 
-    src = KFD_MGPU_ASM.read_text()
-    # Both m_alloc_one and kfd_mgpu_alloc_vram_p2p strip KFD_MEM_CONTIGUOUS and retry once on failure
-    assert src.count("~KFD_MEM_CONTIGUOUS") == 2
+    # Both m_alloc_one and kfd_mgpu_alloc_vram_p2p drop KFD_MEM_CONTIGUOUS and retry once on failure
+    retry = _block("m_alloc_one", "test r14d,KFD_MEM_CONTIGUOUS", ".alloc_ok")
+    assert retry.index("and r14d,~KFD_MEM_CONTIGUOUS") < retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU")
+    retry = _block("kfd_mgpu_alloc_vram_p2p", "test dword [rdx+36],KFD_MEM_CONTIGUOUS", ".p2p_alloc_ok")
+    assert retry.index("mov eax,[rsp+12]\n    mov dword [rdx+36],eax") < retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU")
 
 
 def test_kfd_va2m_and_contig_live_helpers(tmp_path: Path) -> None:
     _require_tools()
     shim_asm = tmp_path / "shim.asm"
-    shim_asm.write_text(SHIM_ASM)
+    contig = "cmp dword [g_vram_contig],0"
+    shim_asm.write_text(
+        SHIM_ASM.replace("@ALLOC_VRAM_CONTIG@", _block("kfd_mgpu_alloc_vram", contig, ".no_contig"))
+        .replace("@P2P_CONTIG@", _block("kfd_mgpu_alloc_vram_p2p", "mov ecx,[rsp+12]", ".p2p_no_contig"))
+        .replace("@INIT_OPTS@", _block("kfd_mgpu_init", "mov dword [g_va_2m],1", ".vram_contig_done"))
+    )
     shim_o = tmp_path / "shim.o"
     subprocess.run(
         ["nasm", *NASM_FLAGS, str(shim_asm), "-o", str(shim_o)],

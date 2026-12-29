@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # GPU check of the DSv4.1 small-M MXFP8 GEMM (needs the GPU window to run).
 PLASM ?= ../../../../../..
 NASM  ?= nasm
@@ -22,6 +25,17 @@ cpu: libgemmepi_cpu.so
 libgemmepi_cpu.so: gemm_epi_cpu.c ../gemm_src/dsv41_gemm_epi.h
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -Wno-unused-function -shared -fPIC -o $@ $< -lm
 
+# CPU model of the single-launch MoE kernel against the scalar references of the separate kernels: M E mode [fault] [slow]
+HIPCLANG ?= /opt/rocm/llvm/bin/clang++
+MOE = ../../kernels
+moe_mono_ref.o: $(MOE)/dsv41_moe_dispatch.c
+	$(CC) -std=c11 -O3 -march=native -c -I$(MOE) -o $@ $<
+moe_mono_cpu: moe_mono_cpu.cpp moe_mono_ref.o ../gemm_src/dsv41_moe_mono_m16.cpp ../gemm_src/dsv41_moe_mono_abi.h ../gemm_src/mm_cpu.h
+	$(HIPCLANG) -std=c++20 -O2 -march=native -ffp-contract=off -Wno-pragma-once-outside-header -I../gemm_src -I$(MOE) $< moe_mono_ref.o -lpthread -lm -o $@
+moe-mono-cpu: moe_mono_cpu
+	set -e; for c in "1 384 0" "2 384 0" "5 384 0" "7 384 0" "12 384 0" "16 384 0" "16 384 1" "6 384 2" "6 384 3" "6 384 4" "16 384 5" "6 384 4 1" "6 384 4 2" "6 384 4 3" "6 384 4 4" "6 384 4 5" "6 384 4 6" "12 384 0 0 1"; do \
+	    ./moe_mono_cpu $$c; done
+
 cases/qkv_a_m6.bin: gen_gemm_case.py
 	mkdir -p cases && python3 -I gen_gemm_case.py cases --emulate
 
@@ -45,5 +59,5 @@ isa-check:
 	python3 -I ../gemm_src/check_wmma_scale_vgpr.py $(GEMM_ASM)/k_dsv41_gemm_mxfp8_*.asm
 
 clean:
-	rm -f test_gemm_gpu kfd_mgpu.o
-.PHONY: all cpu dry gpu gpu-mgrid isa-check clean
+	rm -f test_gemm_gpu kfd_mgpu.o moe_mono_cpu moe_mono_ref.o
+.PHONY: all cpu moe-mono-cpu dry gpu gpu-mgrid isa-check clean

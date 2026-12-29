@@ -66,7 +66,14 @@ default rel
 %endmacro
 %endif
 
+%ifndef KFD_RING_SIZE
 %define KFD_RING_SIZE       0x80000             ; 512 KiB = 131,072 dwords
+%endif
+%if (KFD_RING_SIZE & (KFD_RING_SIZE - 1)) != 0 || KFD_RING_SIZE < 0x1000 || KFD_RING_SIZE > 0x100000
+%error "KFD_RING_SIZE must be a power of two from 4 KiB to 1 MiB"
+%endif
+%define KFD_RING_CHUNK      64
+%define KFD_RING_RESERVE    (2 * KFD_RING_CHUNK)
 %define KFD_RING_DWORDS     (KFD_RING_SIZE / 4) ; 131,072 dwords
 %define KFD_RING_MASK_DW    (KFD_RING_DWORDS - 1)
 %define KFD_CWSR_WINDOW     0x02000000          ; VA window reserved for the CWSR BO
@@ -90,7 +97,9 @@ default rel
     push r9
     push r10
     push r11
+    sub rsp,8
     call kfd_queue_start
+    add rsp,8
     pop r11
     pop r10
     pop r9
@@ -151,9 +160,12 @@ va_cwsr:        resq 1
 doorbell_ptr:   resq 1
 doorbell_raw:   resq 1
 rt_enable_ret:  resq 1          ; AMDKFD_IOC_RUNTIME_ENABLE result          ; CREATE_QUEUE doorbell_offset as returned
+ring_floor:     resq 1          ; position certified by the last completed fence
 wptr_val:       resq 1          ; monotonic 64-bit dword write pointer
 fence_seq:      resq 1          ; monotonic 64-bit RELEASE_MEM fence counter
 last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
+batch_err:      resd 1          ; lost submission, cleared only after reporting a drained failure
+ring_stalled:   resd 1          ; timed-out fence still outstanding
 last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
@@ -189,8 +201,18 @@ ev_wait:        resb 24         ; struct kfd_ioctl_wait_events_args
 last_fault_va:  resq 1          ; last GPU VM fault VA seen by kfd_fault_check (0 = none pending)
 helper_status:  resd 2          ; wait4 status of the start helper
 proc_path:      resb 64         ; /sys/class/kfd/kfd/proc/<helper pid>
+last_fixed_lds: resd 1          ; validated static bytes for last_desc_va
 
 section .text
+; Forget the host register cache after quiescence, before descriptor
+; address reuse. This does not wait for the GPU or flush device caches.
+global kfd_pgm_cache_reset
+kfd_pgm_cache_reset:
+    mov qword [last_desc_va],0
+    mov dword [last_lds_bytes],0xFFFFFFFF
+    mov dword [last_block_x],0
+    ret
+
 global kfd_init
 global kfd_lazy_start
 global kfd_eprint_str
@@ -582,7 +604,7 @@ kfd_init:
     mov [gpu_id],eax
     mov [node_idx],r13d
 
-    ; 1b. Read the node properties and derive the queue sizes KFD will check
+    ; 1b. Read the node properties and derive the queue sizes that KFD checks
     mov edi,r13d
     lea rsi,[s_props]
     call build_node_path
@@ -821,10 +843,12 @@ kfd_queue_start_rc:
     mov ebx,KFD_E_QSTART_FAULT
     mov rax,-2
 .fail:
-    push rax
+    sub rsp,16
+    mov [rsp],rax
     lea rdi,[m_qfail]
     call kfd_eprint_str
-    pop rdi
+    mov rdi,[rsp]
+    add rsp,16
     call kfd_eprint_hex64
     lea rdi,[m_qnl]
     call kfd_eprint_str
@@ -835,7 +859,9 @@ kfd_queue_start_rc:
 ; kfd_queue_start() -> rax = 0, or the process exits with status 3 (KFD_ENSURE_QUEUE's lazy start, which
 ; has no error channel). Preserves rbx, rbp, r12..r15.
 kfd_queue_start:
+    sub rsp,8
     call kfd_queue_start_rc
+    add rsp,8
     test rax,rax
     jnz .exit3
     ret
@@ -856,10 +882,11 @@ kfd_report_fault:
     call kfd_eprint_str
     lea rdi,[m_sp]
     call kfd_eprint_str
-    pop rdi
+    mov rdi,[rsp]
     call kfd_eprint_hex64
     lea rdi,[m_qnl]
     call kfd_eprint_str
+    add rsp,8
 .out:
     ret
 
@@ -955,6 +982,9 @@ kfd_queue_create:
     mov rdi,[va_sig]
     mov ecx,4096 / 8
     rep stosq
+    mov qword [ring_floor],0
+    mov dword [batch_err],0
+    mov dword [ring_stalled],0
     mov qword [wptr_val],0
     mov qword [fence_seq],0
     mov qword [last_desc_va],0
@@ -1147,7 +1177,9 @@ kfd_alloc:
     ret
 .before_queue:
     lea rdi,[m_allocq0]
+    sub rsp,8
     call kfd_eprint_str
+    add rsp,8
     xor eax,eax
     xor edx,edx
     ret
@@ -1231,9 +1263,81 @@ kfd_free_buf:
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
+    sub rsp,8
     mov r9d,2
     call kfd_enqueue
+    add rsp,8
     jmp kfd_sync
+
+; Charge wrap and one whole group before touching the ring, as in gfx1201.
+; edx = reserve, rbx = output pointer, r10 = monotone start, rax = 0 or -1.
+kfd_ring_take:
+    mov r10,[wptr_val]
+    mov eax,r10d
+    and eax,KFD_RING_MASK_DW            ; position in the ring
+    xor r11d,r11d                       ; dwords of padding to the ring end
+    cmp eax,(KFD_RING_DWORDS - KFD_RING_CHUNK)
+    jbe .sized
+    mov r11d,KFD_RING_DWORDS
+    sub r11d,eax
+.sized:
+    mov edx,edx
+    lea rdx,[rdx + r11 + KFD_RING_CHUNK]
+    cmp r10,[ring_floor]
+    jb .full
+    add rdx,r10
+    jc .full
+    sub rdx,[ring_floor]                ; dwords in use once the group is written, plus the reserve
+    cmp rdx,KFD_RING_DWORDS - 1
+    ja .full
+    mov rbx,[va_ring]
+    test r11d,r11d
+    jz .place
+    lea rdx,[rbx + rax*4]
+    add r10,r11
+.pad:
+    mov dword [rdx],PM4_NOP_1DW
+    add rdx,4
+    dec r11d
+    jnz .pad
+    xor eax,eax                         ; the group starts at the first dword of the ring
+.place:
+    lea rbx,[rbx + rax*4]
+    xor eax,eax
+    ret
+.full:
+    mov rax,-1
+    ret
+
+; One bounded reclaim attempt. Preserve the dispatch arguments across sync.
+kfd_ring_submit:
+    cmp dword [batch_err],0
+    jne .failed
+    mov edx,KFD_RING_RESERVE
+    sub rsp,8
+    call kfd_ring_take
+    add rsp,8
+    test rax,rax
+    jz .out
+    push rdi
+    push rsi
+    push rcx
+    push r8
+    push r9
+    call kfd_sync
+    pop r9
+    pop r8
+    pop rcx
+    pop rsi
+    pop rdi
+    test rax,rax
+    jnz .failed
+    mov edx,KFD_RING_RESERVE
+    jmp kfd_ring_take
+.failed:
+    mov rax,-1
+.out:
+    ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
@@ -1251,29 +1355,41 @@ kfd_enqueue:
     push rbx
     push rbp
     push r12
+    sub rsp,16
 
-    mov r12d,edx                ; save grid_x
+    ; Direct PM4 accepts only complete Wave32 groups. Validate before
+    ; padding, profiler writes or changes to the register cache.
+    lea eax,[rcx-1]
+    cmp eax,1023
+    ja .invalid
+    test ecx,31
+    jnz .invalid
+    test edx,edx
+    jz .invalid
+    ; A descriptor is immutable while its program key is cached. Reuse
+    ; the validated static LDS size without reading the descriptor on a hit.
+    test rdi,rdi
+    jz .invalid
+    mov eax,[last_fixed_lds]
+    cmp rdi,[last_desc_va]
+    je .fixed_ready
+    mov eax,[rdi]
+    cmp eax,65536
+    ja .invalid
+.fixed_ready:
+    mov [rsp],eax
+    cmp r8d,65536
+    ja .invalid
+    mov eax,edx
+    xor edx,edx
+    div ecx
+    test edx,edx
+    jnz .invalid
+    mov r12d,eax                ; exact number of groups
 
-    ; Ring wrap guard: ensure >= 64 contiguous dwords before ring end
-    mov r10,[wptr_val]
-    mov eax,r10d
-    and eax,KFD_RING_MASK_DW
-    cmp eax,(KFD_RING_DWORDS - 64)
-    jbe .ring_ok
-    mov r11d,KFD_RING_DWORDS
-    sub r11d,eax                ; remaining dwords to end of ring
-    add r10,r11
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
-.pad_lp:
-    mov dword [rbx],PM4_NOP_1DW
-    add rbx,4
-    dec r11d
-    jnz .pad_lp
-    xor eax,eax
-.ring_ok:
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]       ; rbx = current PM4 ring write ptr
+    call kfd_ring_submit
+    test rax,rax
+    jnz .invalid
     xor ebp,ebp                 ; ebp = dwords emitted
     KPROF_MARK_BATCH
 
@@ -1336,6 +1452,8 @@ kfd_enqueue:
     cmp r8d,[last_lds_bytes]
     je .same_pgm
 .emit_pgm:
+    mov eax,[rsp]
+    mov [last_fixed_lds],eax
     mov [last_desc_va],rdi
     mov [last_lds_bytes],r8d
 
@@ -1351,7 +1469,7 @@ kfd_enqueue:
     add ebp,4
 
     ; rsrc2_lds = ([rdi+0x34] & ~(0x1FF << 15)) | (((max(r8d, [rdi+0x00]) + 511) >> 9) << 15)
-    mov eax,[rdi + 0x00]        ; static group_segment_fixed_size
+    mov eax,[rsp]               ; validated static group_segment_fixed_size
     cmp r8d,eax
     cmova eax,r8d
     add eax,511
@@ -1390,8 +1508,6 @@ kfd_enqueue:
 .same_bx:
     ; DISPATCH_DIRECT(num_wg = grid_x / block_x, 1, 1, Wave32)
     mov eax,r12d
-    xor edx,edx
-    div ecx                     ; eax = num_wg
     mov dword [rbx + rbp*4 +  0], PM4_DISPATCH_DIRECT_SC
     mov dword [rbx + rbp*4 +  4], eax
     mov dword [rbx + rbp*4 +  8], 1
@@ -1405,8 +1521,8 @@ kfd_enqueue:
     mov eax,[queued_disps]
     inc eax
     mov [queued_disps],eax
-    ; Auto-kick GPU at dispatch #16 and every 64 dispatches thereafter so GPU
-    ; overlaps execution with CPU PM4 packet emission (~912 disps per verify).
+    ; Auto-kick GPU at dispatch #16 and every 64 dispatches thereafter, so the GPU starts on
+    ; the queued packets while the CPU is still writing the rest of the verify.
     test eax,63
     jz .auto_kick
     cmp eax,16
@@ -1420,38 +1536,31 @@ kfd_enqueue:
     mov [rax],r10
     sfence
 .no_kick:
-
+    xor eax,eax
+    jmp .out
+.invalid:
+    mov dword [batch_err],1
+    mov rax,-1
+.out:
+    add rsp,16
     pop r12
     pop rbp
     pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
-; kfd_emit_raw(rdi = src dwords, esi = count, 1..60) -> void
+; kfd_emit_raw(rdi = src dwords, esi = count, 1..60) -> 0 queued, -1 batch failed
 ; Diagnostic only (P1): appends raw PM4 dwords at wptr, with the same wrap padding as
 ; kfd_enqueue. No kick, no cache action. The engines never call it.
 ; ----------------------------------------------------------------------------
 kfd_emit_raw:
     push rbx
-    mov r10,[wptr_val]
-    mov eax,r10d
-    and eax,KFD_RING_MASK_DW
-    cmp eax,(KFD_RING_DWORDS - 64)
-    jbe .ring_ok
-    mov r11d,KFD_RING_DWORDS
-    sub r11d,eax
-    add r10,r11
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
-.pad_lp:
-    mov dword [rbx],PM4_NOP_1DW
-    add rbx,4
-    dec r11d
-    jnz .pad_lp
-    xor eax,eax
-.ring_ok:
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
+    lea eax,[rsi-1]
+    cmp eax,59
+    ja .invalid
+    call kfd_ring_submit
+    test rax,rax
+    jnz .invalid
     xor ecx,ecx
 .cp:
     cmp ecx,esi
@@ -1464,6 +1573,12 @@ kfd_emit_raw:
     mov eax,esi
     add r10,rax
     mov [wptr_val],r10
+    xor eax,eax
+    pop rbx
+    ret
+.invalid:
+    mov dword [batch_err],1
+    mov rax,-1
     pop rbx
     ret
 
@@ -1511,31 +1626,24 @@ kfd_sync:
     KFD_ENSURE_QUEUE
     push rbx
     push r12
+    sub rsp,8
 
+    ; Never issue a second fence over an unresolved timeout.
+    cmp dword [ring_stalled],0
+    je .reserve
+    mov rbx,[va_sig]
+    mov r12,[fence_seq]
+    cmp [rbx],r12
+    jae .done
+    jmp .failed
+.reserve:
+    xor edx,edx
+    call kfd_ring_take
+    test rax,rax
+    jnz .failed
     mov r12,[fence_seq]
     inc r12
     mov [fence_seq],r12
-
-    ; Ring wrap guard (need 10 dwords)
-    mov r10,[wptr_val]
-    mov eax,r10d
-    and eax,KFD_RING_MASK_DW
-    cmp eax,(KFD_RING_DWORDS - 64)
-    jbe .ring_ok
-    mov r11d,KFD_RING_DWORDS
-    sub r11d,eax
-    add r10,r11
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
-.pad_lp:
-    mov dword [rbx],PM4_NOP_1DW
-    add rbx,4
-    dec r11d
-    jnz .pad_lp
-    xor eax,eax
-.ring_ok:
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
 
     ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (2 dw)
     mov dword [rbx + 0*4], PM4_EVENT_WRITE_CS_FLUSH
@@ -1577,10 +1685,10 @@ kfd_sync:
     sfence
     cmp dword [q_starting],0    ; during the start fence only: a GPU VM fault ends the wait at once
     je .no_reknock
-    push rcx
+    mov [rsp],rcx
     xor edi,edi
     call kfd_fault_check
-    pop rcx
+    mov rcx,[rsp]
     test rax,rax
     jnz .timeout
 .no_reknock:
@@ -1615,14 +1723,23 @@ kfd_sync:
     call kfd_eprint_hex64
     lea rdi,[m_qnl]
     call kfd_eprint_str
+    mov dword [ring_stalled],1
+.failed:
+    mov dword [batch_err],1
     mov rax,-1
     jmp .ret
 .done:
     lfence
     KPROF_COLLECT
     mov dword [queued_disps],0
-    xor eax,eax
+    mov rax,[wptr_val]
+    mov [ring_floor],rax
+    mov dword [ring_stalled],0
+    mov eax,[batch_err]
+    mov dword [batch_err],0
+    neg rax
 .ret:
+    add rsp,8
     pop r12
     pop rbx
     ret
@@ -1709,11 +1826,11 @@ kfd_fault_check:
 ; cannot hold the engine's stdout/stderr pipes), opens /dev/kfd and the render node, does ACQUIRE_VM and
 ; stops itself (SIGSTOP). Once it is stopped, the parent checks that KFD lists its process
 ; (/sys/class/kfd/kfd/proc/<pid>), kills it, reaps it, and polls until that entry is gone (KFD has torn
-; the process down, ~10 ms). Every poll is non-blocking against one budget of ~2 s. When it runs out
+; the process down). Every poll is non-blocking against one budget of ~2 s. When it runs out
 ; before the child is reaped, the child is killed and reaped with a blocking wait4 (no zombie, and it has
 ; exited before the queue memory is allocated); when it runs out in the teardown poll, the child is
 ; already reaped and nothing is killed. The queue start goes on in both cases. If the entry is not
-; visible (a PID namespace: KFD uses the global pid) or a poll fails, a fixed 20 ms wait replaces the
+; visible (a PID namespace: KFD uses the global pid) or a poll fails, a fixed ts_20ms wait replaces the
 ; teardown poll. Any of these cases prints one "KFD start helper: ..." line on stderr. The helper's first
 ; syscall is prctl(PR_SET_PDEATHSIG, SIGKILL): if the parent dies first, a stopped helper is killed
 ; instead of being left behind. Preserves rbx, r12, r13.
@@ -1732,7 +1849,7 @@ kfd_helper_run:
     jmp .out
 .forked:
     mov ebx,eax                               ; helper pid (namespace-local)
-    mov r12d,2000                             ; poll budget, 1 ms steps
+    mov r12d,2000                             ; poll budget, ts_1ms steps
     lea rsi,[p_kfd_proc]                      ; proc_path = /sys/class/kfd/kfd/proc/<pid>
     lea rdi,[proc_path]
 .cp:
@@ -1976,3 +2093,23 @@ kfd_fini:
     mov eax,SYS_close
     syscall
     ret
+
+; Standalone engines have void enqueue helpers, including tail calls.
+; On refusal attempt one drain, then terminate before any result can be used.
+; Supervisors use kfd_enqueue directly and handle its status themselves.
+section .text
+global kfd_enqueue_checked, kfd_batch_abort
+kfd_enqueue_checked:
+    sub rsp,8
+    call kfd_enqueue
+    test rax,rax
+    js .lost
+    add rsp,8
+    ret
+.lost:
+    call kfd_sync
+kfd_batch_abort:
+    mov edi,5
+    mov eax,231                 ; exit_group
+    syscall
+    ud2

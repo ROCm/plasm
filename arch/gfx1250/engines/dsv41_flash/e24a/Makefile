@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # ============================================================================
 # arch/gfx1250/engines/dsv41_flash/e24a/Makefile
 # DeepSeek-V4.1-Flash E2-4a TP4 Attention Prep/Post + CSA2 Compressor +
@@ -45,7 +48,12 @@ BINS := $(addprefix $(BUILD)/,$(addsuffix .bin,$(SYMS)))
 
 all: kernels lib $(BUILD)/test_e24a_gpu sym-check
 
-kernels: $(BINS)
+# FP4 KV build of the compressor (DSV41_KV4), from the committed asm
+KV4_BIN := $(BUILD)/k_dsv41_csa2_compress_kv4.bin
+$(KV4_BIN): k_dsv41_csa2_compress_kv4.asm | $(BUILD)
+	$(NASM_216) -f bin $< -o $@
+
+kernels: $(BINS) $(KV4_BIN)
 
 lib: $(BUILD)/libdsv41_e24a.a $(BUILD)/libdsv41_e24a.so
 
@@ -72,7 +80,7 @@ $(BUILD)/libdsv41_e24a.so: $(BUILD)/dsv41_e24a_host.o | $(BUILD)
 	$(CC) $(CFLAGS) -shared $< -lm -o $@
 
 sym-check: $(BUILD)/dsv41_e24a_host.o $(BUILD)/libdsv41_e24a.so
-	@! nm -u $^ | grep -iE 'kfd|dri|hip_|amdgpu'
+	python3 -I ../../../../../toolchain/verify/host_elf.py --deny 'kfd|dri|hip_|amdgpu' $^
 	@echo "[OK] nm -u clean: zero kfd|dri|hip_|amdgpu symbols in E2-4a host artifacts"
 
 # ---- 4. 1-GPU KFD test harness (--dry safe default) ----

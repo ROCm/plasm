@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * ============================================================================
  * arch/gfx1250/engines/dsv41_flash/e24a/dsv41_e24a_host.c
  * Host RoPE Table Generator & Exact CPU Reference Implementations for E2-4a
@@ -73,7 +74,7 @@ static uint8_t f32_to_e4m3fn_rne(float x) {
     return (uint8_t)(sign | code);
 }
 
-/* 1x32 MXFP8 quantization matching unified 1e-4f floor contract (NEVER emits 0xFF;
+/* 1x32 MXFP8 quantization matching unified 1e-4f floor contract (never emits 0xFF;
  * active all-zero blocks emit code 105 + 0x00 bytes, matching act_quant & E1). */
 static void quant_block32(const float x[32], uint8_t q_out[32], uint8_t *sc_out) {
     float amax = 0.0f;

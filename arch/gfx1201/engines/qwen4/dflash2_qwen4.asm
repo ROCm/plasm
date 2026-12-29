@@ -190,6 +190,7 @@ df_concat_path:
 ; df_check_env: reads "PLASM_DFLASH2=1" (opt in), "PLASM_DFLASH2=0" (off) and "PLASM_DF_B=<N>" from envp
 ; (g_df_envp, saved by _start), wherever they sit in an environment of any size
 df_check_env:
+    sub rsp,8
     mov dword [g_df_b],6
     mov dword [g_df_b_m1],5
     mov r8,[g_df_envp]
@@ -251,6 +252,7 @@ df_check_env:
     mov dword [g_df_requested],1
     jmp .env_lp
 .env_done:
+    lea rsp,[rsp+8]
     ret
 
 df_str_eq:
@@ -271,13 +273,14 @@ df_str_eq:
     ret
 
 ; ============================================================================
-; df_try_init(): Optional GPU DFlash2 initialization (MUST run before kfd_sync!)
+; df_try_init(): Optional GPU DFlash2 initialization (must run before kfd_sync)
 ; ============================================================================
 df_try_init:
     push rbx
     push r12
     push r13
     push r14
+    sub rsp,8
     mov dword [g_df_enabled],0
     call df_check_env
     cmp dword [g_df_disabled],0
@@ -448,6 +451,7 @@ df_try_init:
     lea rdi,[m_df_unavail]
     call kfd_print_str
 .skip:
+    lea rsp,[rsp+8]
     pop r14
     pop r13
     pop r12
@@ -570,7 +574,7 @@ enq_df_bn_dp4a:
     pop rdx
     pop rsi
     pop rdi
-    ; Advance y += 8 * M * 4, x += 8 * (K/32) * 40, barrier = 0 (runs in parallel!)
+    ; Advance y += 8 * M * 4, x += 8 * (K/32) * 40, barrier = 0 (runs in parallel)
     mov eax,ecx
     shl eax,5                       ; 8 * M * 4
     add rdi,rax
@@ -652,6 +656,7 @@ df_absorb_from:
 .abs_lyr:
     mov rax,[r14+0x60+r15*8]
     add rax,r14
+    sub rsp,8
     push rax
 
     lea rdi,[rbx+DF_ST_K]
@@ -674,6 +679,7 @@ df_absorb_from:
     call enq_df_gemv_b8
 
     pop rax
+    lea rsp,[rsp+8]
     ALLOC_KA r9
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_K]
@@ -909,7 +915,7 @@ df_draft_b8:
     mov r9d,1
     call kfd_enqueue
 
-    ; Split-KV S=8 Causal GQA Pass 1 (B*16*8 Wave32s, 0 LDS, 0 barriers!)
+    ; Split-KV S=8 Causal GQA Pass 1 (B*16*8 Wave32s, 0 LDS, 0 barriers)
     ALLOC_KA r9
     lea rdx,[rbx+DF_ST_GQA_PACC]
     mov [r9+0x00],rdx
@@ -1139,7 +1145,9 @@ df_draft_b8:
     mov ecx,256
     xor r8d,r8d
     mov r9d,1
+    sub rsp,8
     call kfd_enqueue
+    lea rsp,[rsp+8]
 
     inc r15d
     cmp r15d,5
@@ -1171,7 +1179,7 @@ df_draft_b8:
     mov r9d,1
     call kfd_enqueue
 
-    ; 4. sel_hproj ([B, 256]) AND target LM head (2-bit screen or full Q4_0) IN PARALLEL!
+    ; 4. sel_hproj ([B, 256]) AND target LM head (2-bit screen or full Q4_0) IN PARALLEL
     lea rdi,[rbx+DF_ST_HP]
     mov rsi,[r14+0x58]
     add rsi,r14
@@ -1267,7 +1275,7 @@ df_draft_b8:
     mov r9d,1
     call kfd_enqueue
 
-    ; Pass B (ONLY when g_df_b > 8): rows 8..B-1 -> mask slots 8..B-1 (n_hi = B - 8)
+    ; Pass B (only when g_df_b > 8): rows 8..B-1 -> mask slots 8..B-1 (n_hi = B - 8)
     mov eax,[g_df_b]
     sub eax,8
     jle .dr_lm_done
@@ -1393,7 +1401,7 @@ df_draft_b8:
     test rax,rax
     js .dr_err
 
-    ; 5. CPU CandidateSelector Greedy Bigram Walk (SSE2, < 20 us!)
+    ; 5. CPU CandidateSelector Greedy Bigram Walk (SSE2)
     mov r8,[g_df_codebooks]
     mov r9,r8
     add r9,DF_CB_STRIDE_BYTES
@@ -1708,7 +1716,7 @@ df_hc_mix_b8_common:
     mov r10d,10240
     call df_gemv_q8_b8
 
-    ; Fused Scale-SiLU + HC Up + Pre-Mix + Q8_1 (reads ACT_HC_LO_INJ directly!)
+    ; Fused Scale-SiLU + HC Up + Pre-Mix + Q8_1 (reads ACT_HC_LO_INJ directly)
 %ifndef HC_UP_MIX
     cmp dword [g_wmma_i8],0
     jne .df_hc_b8_up_i8
@@ -1885,7 +1893,7 @@ df_verify_shexp_router:
 ; qwen4_verify_b8(rdi = &toks[8], esi = base_pos)
 ; Single-read B=8 sequential verify with QSA_CTX long-context attention,
 ; 9-slot checkpoint ring, 5 trunk taps (layers 20,24,28,32,36), and 2-bit
-; Lloyd-Max exact head_screen! Writes argmax[0..7] -> KSLOT_HOST_ARGMAX.
+; Lloyd-Max exact head_screen. Writes argmax[0..7] -> KSLOT_HOST_ARGMAX.
 ; ============================================================================
 qwen4_verify_b8:
     push rbx
@@ -2103,6 +2111,7 @@ qwen4_verify_b8:
     shr eax,2                       ; col = 0..4
     shl rax,13                      ; col * 8192
     add rax,[g_df_taps]
+    sub rsp,8
     push rax
 %assign _t 0
 %rep 8
@@ -2121,12 +2130,13 @@ qwen4_verify_b8:
 %assign _t (_t + 1)
 %endrep
     pop rax
+    lea rsp,[rsp+8]
 .b8_no_tap:
 
     cmp dword [r15+Q4Layer.is_full_attn],0
     jne .b8_full_attn
 
-    ; === Gated DeltaNet (B=8 sequential, 8 checkpoints!) ===
+    ; === Gated DeltaNet (B=8 sequential, 8 checkpoints) ===
     lea rdi,[rbx+ACT_QKVZ]
     mov rsi,[r15+Q4Layer.attn_q]
     lea rdx,[rbx+ACT_CUR_Q8]
@@ -2196,9 +2206,11 @@ qwen4_verify_b8:
     mov [r9 + 0x40 + _t*8],rdx
 %assign _t (_t + 1)
 %endrep
+    sub rsp,8
     push r9
     ENQ KSLOT_DELTA128_B8_FAST, (256*32), 32, 0, 1
     pop rsi
+    lea rsp,[rsp+8]
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GDN_NORM_GATE_Q8
     mov edx,(8 * 32 * 32)
@@ -2219,7 +2231,7 @@ qwen4_verify_b8:
     jmp .b8_after_mixer
 
 .b8_full_attn:
-    ; === Full Attention (B=8 sequential, QSA_CTX long-context OR dense KV!) ===
+    ; === Full Attention (B=8 sequential, QSA_CTX long-context OR dense KV) ===
     lea rdi,[rbx+ACT_ATTN_QFULL]
     mov rsi,[r15+Q4Layer.attn_q]
     lea rdx,[rbx+ACT_CUR_Q8]
@@ -2355,7 +2367,7 @@ qwen4_verify_b8:
 
     call df_verify_shexp_router
 
-    ; Single-read B=8 MoE Gate+Up+SwiGLU + Inline Q8_1 Quant (kills 40 k_quant_q8_1 dispatches!) + Shexp Down in parallel!
+    ; Single-read B=8 MoE Gate+Up+SwiGLU + Inline Q8_1 Quant (kills 40 k_quant_q8_1 dispatches) + Shexp Down in parallel
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_G_Q8]
     mov [r9+0x00],rdx
@@ -2492,7 +2504,7 @@ qwen4_verify_b8:
     mov ecx,256
     call df_hc_mix_b8_after_norm
 
-    ; Sampling path (temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector!
+    ; Sampling path (temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector
 %if SAMP_TOPK
     cmp dword [g_samp_active],0
     je .b8_lm_greedy

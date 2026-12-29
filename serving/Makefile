@@ -26,7 +26,7 @@ TOOL_LIB  := libplasm_tool_call.so
 SERVE_BIN := plasm_openai_serve
 TOOL_TEST := test_tool_call
 CONN_TEST := test_openai_serve_conn
-TARGET    := test_serving_phase1
+PHASE1    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
 SWA_MATCH_TEST := test_radix_swa_match
@@ -48,7 +48,7 @@ WEIGHT_STREAM_TEST := test_weight_stream
 
 .PHONY: all objs test test-sanitize verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+all: $(LIB_OBJS) $(PHASE1) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
      $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) $(WEIGHT_STREAM_TEST) \
      $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) $(TOOL_TEST) $(CONN_TEST)
 
@@ -106,7 +106,7 @@ $(TOOL_TEST): test_tool_call.c $(TOOL_OBJS)
 $(CONN_TEST): test_openai_serve_conn.c plasm_openai_serve.c $(TOOL_OBJS)
 	$(CC) $(CFLAGS) $< $(TOOL_OBJS) -o $@
 
-$(TARGET): test_serving_phase1.c $(TEST_OBJS)
+$(PHASE1): test_serving_phase1.c $(TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(TEST_OBJS) -o $@
 
 $(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
@@ -145,17 +145,17 @@ scheduler_pressure_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
 $(SWA_PRESSURE_TEST): test_scheduler_swa_pressure.c paged_kv_w128.o radix_tree_w128.o scheduler_pressure_w128.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+test: $(PHASE1) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
       $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) $(WEIGHT_STREAM_TEST) \
       $(TOOL_TEST) $(CONN_TEST) $(TOOL_LIB) $(SERVE_BIN)
-	./$(TARGET)
+	./$(PHASE1)
 	./$(HOST_TIER_TEST)
 	./$(OFFLOAD_TEST)
 	./$(WEIGHT_STREAM_TEST)
 	./$(EVICT_TEST)
-	./$(PREEMPT_TEST)
+	timeout -k 5s 60s ./$(PREEMPT_TEST)
 	./$(SWA_MATCH_TEST)
-	./$(STALL_TEST)
+	timeout -k 5s 60s ./$(STALL_TEST)
 	./$(BIG_TEST)
 	./$(RR_TEST)
 	./$(SWA_COMMIT_TEST)
@@ -163,6 +163,7 @@ test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(
 	./$(TOOL_TEST)
 	./$(CONN_TEST)
 	$(PYTHON) -I gen_qwen4_ucls.py --check
+	$(PYTHON) -I -B test_fast_radix_cpu.py
 	$(PYTHON) -I test_tool_call_cpu.py
 	$(MAKE) --no-print-directory test-sanitize
 
@@ -212,31 +213,18 @@ SERVE_LIBC := $(call NOSP,_exit|abort|calloc|free|malloc|realloc|clock_gettime|t
               strtol|__isoc23_strtol|__isoc99_strtol|$(FORTIFY))
 
 verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
-	@for f in $(CORE_OBJS); do \
-		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^(kv_|radix_|sched_|plasm_|host_tier_)' || true); \
-		if [ -n "$$ext" ]; then \
-			echo "ERROR: $$f has unexpected external symbols: $$ext"; \
-			exit 1; \
-		fi; \
-	done
+	$(PYTHON) -I ../toolchain/verify/host_elf.py --allow '(kv_|radix_|sched_|plasm_|host_tier_).*' $(CORE_OBJS)
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
-	@for f in $(TOOL_OBJS); do \
-		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^($(TOOL_LIBC)|plasm_[a-z0-9_]+)$$' || true); \
-		if [ -n "$$ext" ]; then \
-			echo "ERROR: $$f imports more than the audited libc subset: $$ext"; \
-			exit 1; \
-		fi; \
-	done
-	@ext=$$(nm -u plasm_openai_serve.o | awk '{print $$2}' | grep -Ev '^($(SERVE_LIBC)|plasm_[a-z0-9_]+)$$' || true); \
-	if [ -n "$$ext" ]; then \
-		echo "ERROR: plasm_openai_serve.o imports more than the audited libc subset: $$ext"; \
-		exit 1; \
-	fi
+	$(PYTHON) -I ../toolchain/verify/host_elf.py --allow '$(TOOL_LIBC)|plasm_[a-z0-9_]+' $(TOOL_OBJS)
+	$(PYTHON) -I ../toolchain/verify/host_elf.py --allow '$(SERVE_LIBC)|plasm_[a-z0-9_]+' plasm_openai_serve.o
 	@echo "LIBC_SUBSET_OK: $(TOOL_OBJS) plasm_openai_serve.o (network IO via http_epoll.o)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) \
+	rm -f $(LIB_OBJS) $(PHASE1) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) \
 		$(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(HOST_TIER_TEST_OBJS) \
-		$(OFFLOAD_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o \
+		$(OFFLOAD_TEST) $(WEIGHT_STREAM_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o \
 		$(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST) $(CONN_TEST)
 	rm -rf $(SAN_DIR)
+	rm -rf fr_build
+
+-include frontier.mk

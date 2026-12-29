@@ -1,8 +1,10 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 #include "dsv41_kargs.h"
 #include "dsv41_kargs_abi.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 static Dsv41Plan p;
 static Dsv41Arena a;
@@ -11,7 +13,7 @@ static Dsv41DraftInputs x;
 static Dsv41WRef w[44][W_COUNT];
 static _Alignas(64) unsigned char out[512*1024];
 static uint32_t off[PL_MAX_LAUNCH], nb;
-static unsigned tests;
+static unsigned tests,wq;
 static const char *why;
 #define V(id) ((uintptr_t)dsv41_buf_va(&a,&b,b.rank,(id)))
 #define A(x) ((uintptr_t)(x))
@@ -60,6 +62,13 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
     assert(A(k.rot)==b.rot[L>=2&&L<40]&&A(k.pos)==V(d?B_DPOS:B_POS));
     if(d)assert(A(k.swa_pids)==V(B_DDIRECT)&&A(k.swa_kv_ptr)==V(B_DNOISE)&&A(k.swa_kv_sc_ptr)==V(B_DNOISE)+512*max);
     break; }
+   case K_WQB_IN:{ D(WqbInKargs);
+    assert(l->M<=16&&k.M==l->M&&k.N==8192&&A(k.in)==V(B_QKV_F)&&A(k.status)==V(B_LAMPORT_ERR));
+    assert(A(k.q_norm)==w[L][W_QKV_NORMS].a&&A(k.kv_norm)==w[L][W_QKV_NORMS].b&&A(k.wp)==w[L][W_WQ_B].a&&A(k.ws)==w[L][W_WQ_B].b);
+    assert(A(k.rot)==b.rot[L>=2&&L<40]&&A(k.pos)==V(d?B_DPOS:B_POS)&&A(k.row)==V(d?B_DDIRECT:B_SWA_PIDS));
+    assert(A(k.q)==V(B_Q8)&&A(k.qs)==V(B_Q8)+8192*max&&A(k.qr_x)==(dsv41_layer_indexes(L)?V(B_QR_X):0)&&A(k.qr_xs)==(dsv41_layer_indexes(L)?V(B_QR_X)+1280*max:0));
+    if(d)assert(A(k.kv)==V(B_DNOISE)&&A(k.kvs)==V(B_DNOISE)+512*max);
+    wq++;break; }
    case K_Q_ROPE:{ D(Dsv41QRopePackArgs); assert(A(k.rot)==b.rot[L>=2&&L<40]&&A(k.pos)==V(d?B_DPOS:B_POS));break; }
    case K_INV_ROPE:{ D(Dsv41InvRopePackArgs); assert(A(k.rot)==b.rot[L>=2&&L<40]&&A(k.pos)==V(d?B_DPOS:B_POS));break; }
    case K_ATTN:if(d){ D(AttnKargs);
@@ -108,6 +117,7 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
  ++tests;
 }
 int main(void){
+ if(getenv("DSV41_WQB_IN")){dsv41_kernels_use_gemm_k8_mask(31);dsv41_kernels_use_wqb_in(1);}
  b.w=w;b.draft=&x;x.capacity=16384;
  b.rot[0]=0xa00000000;b.rot[1]=0xb00000000;
  for(int j=0;j<4;j++)b.arena_va[j]=0x100000000ull*(1+j);
@@ -135,6 +145,7 @@ int main(void){
  x.batch=2;assert(bind());x.batch=1;
  b.draft=0;assert(bind());b.draft=&x;
  p.n=PL_MAX_LAUNCH+1;assert(bind()&&!dsv41_kargs_bytes(&p));
- printf("DRAFT_KARGS_OK %u plans all TP ranks\n",tests);
+ assert(!wq==!dsv41_wqb_in_enabled());
+ printf("DRAFT_KARGS_OK %u plans all TP ranks, %u wqb_in launches\n",tests,wq);
  return 0;
 }

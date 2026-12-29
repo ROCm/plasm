@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
 #ifndef DSV41_TEXT_H
 #define DSV41_TEXT_H
 #include "dsv41_index_step.h"
@@ -42,6 +43,8 @@ typedef struct {
 
 typedef struct {
     uint32_t rows,batch,seed,parity,swa_rows,slots;
+    uint32_t early_end; /* 1: PL_EARLY_END, pure prefill only (needs no_logits). Set after prepare */
+    uint32_t keep_runs,keep_rows; /* Stage B (PL_EARLY_END_MIXED): 0 = off; else leading keep_runs (keep_rows) run L21..39 */
     uint32_t no_logits; /* pure prefill only. No top read or exchange. The caller
                          * must restore any known pending anchor after replay. */
     uint32_t verifies,verify_rows; /* leading runs and rows consumed by ADVANCE */

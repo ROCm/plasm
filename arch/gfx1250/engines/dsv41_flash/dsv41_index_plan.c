@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 #include "dsv41_index_plan.h"
 typedef uint32_t U;
@@ -205,7 +206,7 @@ int dsv41_index_plan(const Dsv41IndexRun *runs,U count,U phase,
 int dsv41_index_bind(const Dsv41IndexInputs *a,const Dsv41IndexBuffers *b,
                      const Dsv41IndexPlan *p,Dsv41IndexProjections *out){
     if(!a || !b || !p || !out || p->size.rows>DSV41_BATCH_ROWS ||
-       p->size.appends>p->size.rows || p->phase>DSV41_INDEX_REINDEX)return -1;
+       p->size.appends>(p->phase==DSV41_INDEX_SOURCE?DSV41_BATCH_ROWS:p->size.rows) || p->phase>DSV41_INDEX_REINDEX)return -1;
     if(p->size.scored && (!aligned(a->x,16) || !aligned(a->w,16) ||
        !aligned(a->xs,4) || !aligned(a->ws,4) || !aligned(a->rot,8) ||
        !aligned(a->hidden,32) || !aligned(a->weights_proj,32)))return -1;

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/dsv41_flash/kernels/k_dsv41_moe_dn_w4a8.asm
 ; DeepSeek-V4.1-Flash TP4 Routed MoE Stage-2 (W4A8 Small-M, M <= 96):
@@ -6,16 +9,16 @@
 ; Compile-time mode selector:
 ;   -DDSV41_DN_K640=0 (default): Unpadded K=576 (4 full K=128 tiles + 1 half K=64
 ;       tile with zeroed upper-half FP8/FP4 registers & neutral UE8M0=127 scales;
-;       reads exact 288 B/row of w2_fp4 and 18 B/row of w2_scale -> saves 10% W2 BW!)
+;       reads exact 288 B/row of w2_fp4 and 18 B/row of w2_scale)
 ;   -DDSV41_DN_K640=1          : Padded K=640 (5 full K=128 tiles; reads 320 B/row
-;       of w2_fp4 and 20 B/row of w2_scale; bit-identical 0.0 diff to K=576!)
+;       of w2_fp4 and 20 B/row of w2_scale; bit-identical 0.0 diff to K=576)
 ;
 ; Micro-architecture (gfx1250 Wave32):
 ;   - 1 Wave32 per WG owns one (task_id, n_blk) = 16 tokens x 64 output cols
 ;     (2 passes x 32 cols = 4 x 16x16 WMMA output tiles).
 ;   - VGPR-resident MID (A): ALL 5 K-steps of active tokens' MXFP8 MID
 ;     (80 VGPRs + 5 scale VGPRs = 85 VGPRs) are loaded ONCE into VGPRs per WG
-;     and reused across all 4 N-tiles with ZERO LDS or global reload!
+;     and reused across all 4 N-tiles with zero LDS or global reload
 ;   - Non-temporal (th:TH_LOAD_NT) W2_fp4 & W2_scale streaming loads,
 ;     double-buffered across K-steps, V_PERM_B32(..., 0x03010200) applied ONCE.
 ;   - Supports 4 output modes via kernarg `out_mode`:
@@ -70,7 +73,28 @@ bits 64
 %endif
 
 %define DN_LDS_BYTES    0
+%ifndef DSV41_DN_NOINV
+%define DSV41_DN_NOINV 0
+%endif
+%if DSV41_DN_NOINV != 0
+%define M3_LOAD_B64  G1250_GLOBAL_LOAD_B64_DEV
+%define M3_STORE_B64 G1250_GLOBAL_STORE_B64_DEV
+%else
+%define M3_LOAD_B64  R4_GLOBAL_LOAD_B64
+%define M3_STORE_B64 G1250_GLOBAL_STORE_B64
+%endif
+
+%ifndef DSV41_DN_DEEP
+%define DSV41_DN_DEEP   0                           ; 1 = routed W2 all-steps prefetch (5 banks)
+%endif
+%if DSV41_DN_DEEP != 0
+%if DSV41_MOE_W2_TILE == 0 || DSV41_MOE_PIPE == 0 || DSV41_DN_K640 == 0 || DSV41_MOE_DN_FAST == 0
+    %error "DSV41_DN_DEEP=1 is written for the deployed sh_tile flags (W2_TILE, PIPE, K640, DN_FAST)"
+%endif
+%define DN_VGPR_COUNT   224                         ; + W2 banks 2..4 in v160..v213
+%else
 %define DN_VGPR_COUNT   160                         ; v0..v159 (10 x 16-VGPR granules)
+%endif
 
 ; ============================================================================
 ; Helper Macros for VGPR-Resident MID & Streaming NT W2_fp4
@@ -92,7 +116,7 @@ bits 64
 ; Load half K=64 step (ks = 4, k = 512..575) of MID (unpadded K=576):
 ;   G0 (512..543) -> v[80..83], G2 -> 0 (v[84..87]),
 ;   G1 (544..575) -> v[88..91], G3 -> 0 (v[92..95]),
-;   scale u16 [s0, s1] -> v12 (OR'd with 0x7F7F0000 after wait!).
+;   scale u16 [s0, s1] -> v12 (OR'd with 0x7F7F0000 after wait).
 %macro DN_LOAD_MID_HALF4 0
     R4_GLOBAL_LOAD_B128  80, 3, 8,  512             ; G0: k=512..543
     R4_GLOBAL_LOAD_B128  88, 3, 8,  544             ; G1: k=544..575
@@ -137,6 +161,117 @@ bits 64
     G1250_GLOBAL_LOAD_B32_NT  _sb1,      6, 44, _so
 %endmacro
 
+;-----------------------------------------------------------------------------
+; DSV41_DN_DEEP: one W2 bank per K-step (routed, W2_TILE layout).
+;   bank k data sub0 / sub1 and scales: k=0 v96/v104 v128/v129, k=1 v112/v120 v130/v131,
+;   k=2..4 v(160+16(k-2)) / +8, v(208+2(k-2)) / +1.
+;   %1 = ks (0..4), %2 = SGPR base of the pointer set (38: s38..45 pass 0, 72: s72..79 pass 1)
+%macro DN_DEEP_BANK 1
+    %if (%1) == 0
+        %assign _d0 96
+        %assign _d1 104
+        %assign _q0 128
+        %assign _q1 129
+    %elif (%1) == 1
+        %assign _d0 112
+        %assign _d1 120
+        %assign _q0 130
+        %assign _q1 131
+    %else
+        %assign _d0 (160 + 16 * ((%1) - 2))
+        %assign _d1 (_d0 + 8)
+        %assign _q0 (208 + 2 * ((%1) - 2))
+        %assign _q1 (_q0 + 1)
+    %endif
+%endmacro
+%macro DN_DEEP_LOAD 2
+    DN_DEEP_BANK (%1)
+    G1250_GLOBAL_LOAD_B128_NT (_d0 + 0), 5, ((%2) + 0), (1024 * (%1))
+    G1250_GLOBAL_LOAD_B128_NT (_d0 + 4), 5, ((%2) + 0), (1024 * (%1) + 512)
+    G1250_GLOBAL_LOAD_B32_NT  _q0,       6, ((%2) + 2), (64 * (%1))
+    G1250_GLOBAL_LOAD_B128_NT (_d1 + 0), 5, ((%2) + 4), (1024 * (%1))
+    G1250_GLOBAL_LOAD_B128_NT (_d1 + 4), 5, ((%2) + 4), (1024 * (%1) + 512)
+    G1250_GLOBAL_LOAD_B32_NT  _q1,       6, ((%2) + 6), (64 * (%1))
+%endmacro
+; one K-step: wait, permute the bank's scales, 2 WMMAs (sub0 -> Acc0 v132, sub1 -> Acc1 v140)
+%macro DN_DEEP_STEP 2 ; ks, loadcnt to wait for
+    DN_DEEP_BANK (%1)
+    R4_S_WAIT_LOADCNT    (%2)
+    R4_V_PERM_B32        _q0, R_VSRC(_q0), R_VSRC(_q0), 46
+    R4_V_PERM_B32        _q1, R_VSRC(_q1), R_VSRC(_q1), 46
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, (16 + 16 * (%1)), _d0, 132, (8 + (%1)), _q0
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, (16 + 16 * (%1)), _d1, 140, (8 + (%1)), _q1
+%endmacro
+
+;-----------------------------------------------------------------------------
+; DSV41_DN_DEEP, shared FP8 path: ring of 3 slots over the 10 K-steps of both passes
+;   (j = 5 * pass + ks; slot j % 3: v96 / v160 / v192, sub0 = slot + 0..15, sub1 = slot + 16..31).
+;   Pointers: pass 0 sub0 s[38:39], sub1 s[42:43]; pass 1 sub0 s[84:85], sub1 s[86:87].
+%macro DN_SHD_LOAD 1 ; j (0..9)
+    %assign _sl ((%1) % 3)
+    %if _sl == 0
+        %assign _vb 96
+    %elif _sl == 1
+        %assign _vb 160
+    %else
+        %assign _vb 192
+    %endif
+    %assign _ko (128 * ((%1) % 5))
+    %if (%1) < 5
+        %assign _p0 38
+        %assign _p1 42
+    %else
+        %assign _p0 84
+        %assign _p1 86
+    %endif
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 0),  5, _p0, (_ko + 0)
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 4),  5, _p0, (_ko + 64)
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 8),  5, _p0, (_ko + 32)
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 12), 5, _p0, (_ko + 96)
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 16), 5, _p1, (_ko + 0)
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 20), 5, _p1, (_ko + 64)
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 24), 5, _p1, (_ko + 32)
+    G1250_GLOBAL_LOAD_B128_NT (_vb + 28), 5, _p1, (_ko + 96)
+%endmacro
+; step j: sub0 WMMA once its 4 loads are in, sub1 WMMA, then refill the slot with step j + 3
+%macro DN_SHD_STEP 2 ; j (0..9), v_sb (this K-step's permuted shared scale)
+    %assign _sl ((%1) % 3)
+    %if _sl == 0
+        %assign _vb 96
+    %elif _sl == 1
+        %assign _vb 160
+    %else
+        %assign _vb 192
+    %endif
+    %assign _after (9 - (%1))
+    %if _after > 2
+        %assign _after 2
+    %endif
+    %assign _va (16 + 16 * ((%1) % 5))
+    %assign _sa (8 + ((%1) % 5))
+    R4_S_WAIT_LOADCNT    (4 + 8 * _after)
+    G1250_WMMA_F8F8_16x16x128 132, _va, _vb, 132, _sa, (%2)
+    R4_S_WAIT_LOADCNT    (8 * _after)
+    G1250_WMMA_F8F8_16x16x128 140, _va, (_vb + 16), 140, _sa, (%2)
+    %if (%1) + 3 <= 9
+    G1250_WMMA_WAIT_VALU_MIXED
+    DN_SHD_LOAD          ((%1) + 3)
+    %endif
+%endmacro
+; move + permute 5 shared scales s[%1 .. %1+4] into v128..v131, v13 (as .sh_n_pass_lp)
+%macro DN_SHD_SCALES 1
+    R4_V_MOV_B32_E32     128, (%1)
+    R4_V_PERM_B32        128, R_VSRC(128), R_VSRC(128), 46
+    R4_V_MOV_B32_E32     129, ((%1) + 1)
+    R4_V_PERM_B32        129, R_VSRC(129), R_VSRC(129), 46
+    R4_V_MOV_B32_E32     130, ((%1) + 2)
+    R4_V_PERM_B32        130, R_VSRC(130), R_VSRC(130), 46
+    R4_V_MOV_B32_E32     131, ((%1) + 3)
+    R4_V_PERM_B32        131, R_VSRC(131), R_VSRC(131), 46
+    R4_V_MOV_B32_E32     13,  ((%1) + 4)
+    R4_V_PERM_B32        13,  R_VSRC(13),  R_VSRC(13),  46
+%endmacro
+
 ; Issue NT loads for unpadded half K=64 step (ks = 4, bytes 256..287, scales 16..17) into bank 0:
 ;   - Zeroes v[96..111] first (so lh=1 holds exact 0s for G2/G3 -> zero contribution)
 ;   - Loads u16 scales [s0, s1] into v128, v129 (100% in-bounds of w2_s_row_bytes=18)
@@ -163,8 +298,8 @@ bits 64
 ; ============================================================================
 ; E2-1 v4 (PL_FUSE_SHARED) FP8 x FP8 Shared-Expert DN Macros (K=640 padded)
 ;   - Raw row-major FP8 sh_w2 [5120, 640] in [G0, G2, G1, G3]
-;   - Raw 32x32 UE8M0 sh_w2s [160, 20]: 1 scale row per 32-col pass (sub0 & sub1 share!)
-;   - Reuses v[96..111] (sub0) and v[112..127] (sub1) -> 160 VGPRs UNCHANGED!
+;   - Raw 32x32 UE8M0 sh_w2s [160, 20]: 1 scale row per 32-col pass (sub0 & sub1 share)
+;   - Reuses v[96..111] (sub0) and v[112..127] (sub1) -> 160 VGPRs UNCHANGED
 ; ============================================================================
 %macro DN_SH_LOAD_W2_S0 1 ; ks (0..4)
     %assign _ko (128 * (%1))
@@ -280,7 +415,7 @@ _dn_code_start:
 
     ; Router overflow sentinel (0xFFFFFFFF) or zero tasks:
     ;   - Modes 0..2: clean early exit before touching memory
-    ;   - Mode 3: task_id==0 waves execute canonical-zero Lamport push + sticky error!
+    ;   - Mode 3: task_id==0 waves execute canonical-zero Lamport push + sticky error
     R4_S_CMP_EQ_U32      20, R_NEG(1)
     R4_S_CBRANCH_SCC1    .ntasks_zero_or_ovf
     R4_S_CMP_EQ_U32      20, R_IMM(0)
@@ -293,17 +428,17 @@ _dn_code_start:
     R4_S_ADD_CO_U32      5, 4, R_IMM(15)
     R4_S_LSHR_B32        5, 5, R_IMM(4)             ; s5 = n_sh = (sh_M + 15) >> 4
     R4_S_MOV_B32         6, 20                      ; s6 = n_tasks (routed count)
-    R4_S_ADD_CO_U32      20, 20, 5                  ; s20 = total_tasks = n_tasks + n_sh (Mode 3 arrival!)
+    R4_S_ADD_CO_U32      20, 20, 5                  ; s20 = total_tasks = n_tasks + n_sh (Mode 3 arrival)
     R4_S_CMP_LT_U32      30, 20                     ; task_id < total_tasks?
     R4_S_CBRANCH_SCC0    .early_exit
     R4_S_MOV_B32         3, R_IMM(0)                ; s3 = 0 (routed)
 %if DSV41_MOE_SH_FIRST != 0
     R4_S_CMP_LT_U32      30, 5                      ; task_id < n_sh?
-    R4_S_CBRANCH_SCC1    .dn_sh_task_init           ; 0..n_sh-1 -> implicit shared FIRST!
+    R4_S_CBRANCH_SCC1    .dn_sh_task_init           ; 0..n_sh-1 -> implicit shared FIRST
     R4_S_SUB_CO_U32      30, 30, 5                  ; routed task_id = task_id - n_sh (0..n_tasks-1)
 %else
     R4_S_CMP_LT_U32      30, 6                      ; task_id < n_tasks?
-    R4_S_CBRANCH_SCC0    .dn_sh_task_init           ; n_tasks <= task_id < total_tasks -> implicit shared!
+    R4_S_CBRANCH_SCC0    .dn_sh_task_init           ; n_tasks <= task_id < total_tasks -> implicit shared
 %endif
 %else
     ; Bounds check task_id < n_tasks
@@ -321,7 +456,7 @@ _dn_code_start:
     ; Load task header into s[64:67] (expert_id, n_toks, slot_id, flags)
     R4_S_LOAD_B128       64, 16, DSV41_TASK_EXPERT_ID
     ; Load 16 output row indices into s[48:63]:
-    ;   out_mode >= 2 (ATOMIC_F32 / ATOMIC_F32_PUSH) -> tok_indices; else -> pick_indices!
+    ;   out_mode >= 2 (ATOMIC_F32 / ATOMIC_F32_PUSH) -> tok_indices; else -> pick_indices
     R4_S_CMP_GE_U32      27, R_IMM(DSV41_MOE_DN_OUT_ATOMIC_F32)
     R4_S_CBRANCH_SCC1    .load_tok_ids
     G1250_S_LOAD_B512    48, 16, DSV41_TASK_PICK_INDICES
@@ -391,7 +526,7 @@ _dn_code_start:
     R4_S_CBRANCH_SCC0    .dn_sh_setup
 %endif
 
-    ; Compute W2 base pointers for (expert_id, n_base) while MID loads are in flight!
+    ; Compute W2 base pointers for (expert_id, n_base) while MID loads are in flight
     ; w2_fp4 += expert_id * exp_w_stride + n_base * w2_row_bytes
     R4_S_MUL_I32         64, 33, 25
     G1250_S_MUL_HI_U32   65, 33, 25
@@ -413,9 +548,38 @@ _dn_code_start:
 %if DSV41_MOE_W2_TILE != 0
     ; 16xK128 tiled routed W2 offsets: v5 = lane_id * 16, v6 = lane_row * 4
     ; (Each 16-row block occupies 5 * 1024 = 5120 B data == 16 * 320 B and
-    ;  5 * 64 = 320 B scale == 16 * 20 B, so base/sub1/pass1 pointers are unchanged!)
+    ;  5 * 64 = 320 B scale == 16 * 20 B, so base/sub1/pass1 pointers are unchanged)
     R4_V_LSHLREV_B32_E32 5, R_IMM(4), 0             ; lane_id * 16
     R4_V_LSHLREV_B32_E32 6, R_IMM(2), 1             ; lane_row * 4
+%if DSV41_DN_DEEP != 0
+    ; Pass-0 pointer set s[38:45] (as .n_pass_lp) and pass-1 set s[72:79] (= pass 0 + 32 rows, as .pass_next)
+    R4_S_LSHL_B32        70, 28, R_IMM(4)           ; s70 = 16 * w2_row_bytes
+    R4_S_LSHL_B32        71, 29, R_IMM(4)           ; s71 = 16 * w2_s_row_bytes
+    R4_S_MOV_B32         38, 12
+    R4_S_MOV_B32         39, 13
+    R4_S_MOV_B32         40, 14
+    R4_S_MOV_B32         41, 15
+    R4_S_ADD_CO_U32      42, 38, 70
+    R4_S_ADD_CO_CI_U32   43, 39, R_IMM(0)
+    R4_S_ADD_CO_U32      44, 40, 71
+    R4_S_ADD_CO_CI_U32   45, 41, R_IMM(0)
+    R4_S_ADD_CO_U32      72, 42, 70                 ; pass 1 sub0 = pass 0 + 32 rows
+    R4_S_ADD_CO_CI_U32   73, 43, R_IMM(0)
+    R4_S_ADD_CO_U32      74, 44, 71
+    R4_S_ADD_CO_CI_U32   75, 45, R_IMM(0)
+    R4_S_ADD_CO_U32      76, 72, 70                 ; pass 1 sub1
+    R4_S_ADD_CO_CI_U32   77, 73, R_IMM(0)
+    R4_S_ADD_CO_U32      78, 74, 71
+    R4_S_ADD_CO_CI_U32   79, 75, R_IMM(0)
+    ; All 5 K-steps of pass 0 in flight together with MID (30 W2 loads after the 25 MID loads)
+    DN_DEEP_LOAD         0, 38
+    DN_DEEP_LOAD         1, 38
+    DN_DEEP_LOAD         2, 38
+    DN_DEEP_LOAD         3, 38
+    DN_DEEP_LOAD         4, 38
+    R4_S_WAIT_LOADCNT    30                         ; MID ready, pass-0 W2 [30] in flight
+    R4_S_BRANCH          .dn_mid_ready
+%endif
 %else
     ; Per-lane W2 offsets: v5 (data = lane_row * w2_row_bytes + lane_half * 32), v6 (scale)
     R4_V_LSHLREV_B32_E32 148, R_IMM(5), 2           ; lane_half * 32
@@ -425,8 +589,9 @@ _dn_code_start:
 %endif
 
 .dn_mid_wait:
-    ; Wait for ALL MID loads & apply V_PERM_B32(..., 0x03010200) ONCE on sA[0..4]!
+    ; Wait for ALL MID loads & apply V_PERM_B32(..., 0x03010200) ONCE on sA[0..4]
     R4_S_WAIT_LOADCNT    0
+.dn_mid_ready:
 %if DSV41_DN_K640 == 0
     R4_V_OR_B32_E32      12, 47, 12                 ; [s0, s1, 127, 127]
 %endif
@@ -438,12 +603,42 @@ _dn_code_start:
 
     ; ========================================================================
     ; Stage B: 2-Pass N-Loop (Pass 0: cols n_base+0..31, Pass 1: cols n_base+32..63)
-    ; Reuses VGPR-resident MID v[16..95] + v[8..12] with ZERO reloads!
+    ; Reuses VGPR-resident MID v[16..95] + v[8..12] with zero reloads
     ; ========================================================================
     R4_S_MOV_B32         37, R_IMM(0)               ; s37 = pass_idx (0, 1)
 %if DSV41_MOE_SHARED_FP8 != 0
     R4_S_CMP_EQ_U32      3, R_IMM(0)
     R4_S_CBRANCH_SCC0    .dn_sh_pass_init
+%endif
+%if DSV41_DN_DEEP != 0
+    ; Pass 0: step k waits for its bank (24 = later pass-0 steps + pass-1 steps already issued), then
+    ; refills bank k with pass-1 step k once the WMMAs have read it (4 VALUs: WAR-free).
+    %assign _r 132
+    %rep 16
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+    %assign _k 0
+    %rep 5
+    DN_DEEP_STEP         _k, 24
+    G1250_WMMA_WAIT_VALU_MIXED
+    DN_DEEP_LOAD         _k, 72
+    %assign _k _k + 1
+    %endrep
+    R4_S_BRANCH          .dn_epilogue
+.dn_deep_pass1:
+    %assign _r 132
+    %rep 16
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+    DN_DEEP_STEP         0, 24
+    DN_DEEP_STEP         1, 18
+    DN_DEEP_STEP         2, 12
+    DN_DEEP_STEP         3, 6
+    DN_DEEP_STEP         4, 0
+    G1250_WMMA_WAIT_VALU_MIXED
+    R4_S_BRANCH          .dn_epilogue
 %endif
     R4_S_LSHL_B32        70, 28, R_IMM(4)           ; s70 = 16 * w2_row_bytes
     R4_S_LSHL_B32        71, 29, R_IMM(4)           ; s71 = 16 * w2_s_row_bytes
@@ -478,8 +673,8 @@ _dn_code_start:
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 16, 104, 140, 8, 129
 
 %if DSV41_MOE_PIPE != 0 && DSV41_DN_K640 != 0 && DSV41_MOE_DN_FAST != 0
-    ; 2-step-ahead overlapping W2 prefetch (keeps 12 loads in flight across ks=0..3!)
-    G1250_WMMA_WAIT_VALU_MIXED                      ; 4 VALUs since WMMA(0, sub1) -> bank 0 WAR-free!
+    ; 2-step-ahead overlapping W2 prefetch (keeps 12 loads in flight across ks=0..3)
+    G1250_WMMA_WAIT_VALU_MIXED                      ; 4 VALUs since WMMA(0, sub1) -> bank 0 WAR-free
     DN_LOAD_W2_FULL      2, 0                       ; ks=1[6] + ks=2[6] = 12 in flight
 
     ; --- K-step 1 (bank 1) ---
@@ -488,7 +683,7 @@ _dn_code_start:
     R4_V_PERM_B32        131, R_VSRC(131), R_VSRC(131), 46
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 32, 112, 132, 9, 130
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 32, 120, 140, 9, 131
-    G1250_WMMA_WAIT_VALU_MIXED                      ; bank 1 WAR-free!
+    G1250_WMMA_WAIT_VALU_MIXED                      ; bank 1 WAR-free
     DN_LOAD_W2_FULL      3, 1                       ; ks=2[6] + ks=3[6] = 12 in flight
 
     ; --- K-step 2 (bank 0) ---
@@ -497,7 +692,7 @@ _dn_code_start:
     R4_V_PERM_B32        129, R_VSRC(129), R_VSRC(129), 46
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 48, 96,  132, 10, 128
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 48, 104, 140, 10, 129
-    G1250_WMMA_WAIT_VALU_MIXED                      ; bank 0 WAR-free!
+    G1250_WMMA_WAIT_VALU_MIXED                      ; bank 0 WAR-free
     DN_LOAD_W2_FULL      4, 0                       ; ks=3[6] + ks=4[6] = 12 in flight
 
     ; --- K-step 3 (bank 1) ---
@@ -519,7 +714,7 @@ _dn_code_start:
     R4_V_PERM_B32        130, R_VSRC(130), R_VSRC(130), 46
     R4_V_PERM_B32        131, R_VSRC(131), R_VSRC(131), 46
     R4_V_NOP
-    R4_V_NOP                                        ; 4 VALUs since WMMA(0, sub1) -> bank 0 WAR-free!
+    R4_V_NOP                                        ; 4 VALUs since WMMA(0, sub1) -> bank 0 WAR-free
     DN_LOAD_W2_FULL      2, 0
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 32, 112, 132, 9, 130
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 32, 120, 140, 9, 131
@@ -529,7 +724,7 @@ _dn_code_start:
     R4_V_PERM_B32        128, R_VSRC(128), R_VSRC(128), 46
     R4_V_PERM_B32        129, R_VSRC(129), R_VSRC(129), 46
     R4_V_NOP
-    R4_V_NOP                                        ; 4 VALUs since WMMA(1, sub1) -> bank 1 WAR-free!
+    R4_V_NOP                                        ; 4 VALUs since WMMA(1, sub1) -> bank 1 WAR-free
     DN_LOAD_W2_FULL      3, 1
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 48, 96,  132, 10, 128
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 48, 104, 140, 10, 129
@@ -539,7 +734,7 @@ _dn_code_start:
     R4_V_PERM_B32        130, R_VSRC(130), R_VSRC(130), 46
     R4_V_PERM_B32        131, R_VSRC(131), R_VSRC(131), 46
     R4_V_NOP
-    R4_V_NOP                                        ; 4 VALUs since WMMA(2, sub1) -> bank 0 WAR-free!
+    R4_V_NOP                                        ; 4 VALUs since WMMA(2, sub1) -> bank 0 WAR-free
     DN_LOAD_W2_FULL      4, 0
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 64, 112, 132, 11, 130
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 64, 120, 140, 11, 131
@@ -558,7 +753,7 @@ _dn_code_start:
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 32, 112, 132, 9, 130
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 32, 120, 140, 9, 131
 
-    ; --- K-step 2 (bank 0; 4+ VALUs elapsed since ks=0 WMMAs!) ---
+    ; --- K-step 2 (bank 0; 4+ VALUs elapsed since ks=0 WMMAs) ---
     DN_LOAD_W2_FULL      2, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_PERM_B32        128, R_VSRC(128), R_VSRC(128), 46
@@ -566,7 +761,7 @@ _dn_code_start:
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 48, 96,  132, 10, 128
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 48, 104, 140, 10, 129
 
-    ; --- K-step 3 (bank 1; 4+ VALUs elapsed since ks=1 WMMAs!) ---
+    ; --- K-step 3 (bank 1; 4+ VALUs elapsed since ks=1 WMMAs) ---
     DN_LOAD_W2_FULL      3, 1
     R4_S_WAIT_LOADCNT    0
     R4_V_PERM_B32        130, R_VSRC(130), R_VSRC(130), 46
@@ -574,7 +769,7 @@ _dn_code_start:
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 132, 64, 112, 132, 11, 130
     G1250_V_WMMA_SCALE_F32_16X16X128_FP8_FP4 140, 64, 120, 140, 11, 131
 
-    ; --- K-step 4 (bank 0; 4+ VALUs elapsed since ks=2 WMMAs!) ---
+    ; --- K-step 4 (bank 0; 4+ VALUs elapsed since ks=2 WMMAs) ---
 %if DSV41_DN_K640 != 0
     DN_LOAD_W2_FULL      4, 0
     R4_S_WAIT_LOADCNT    0
@@ -627,7 +822,7 @@ _dn_code_start:
     R4_V_MUL_LO_U32      153, R_VSRC(152), 21       ; pick * H
     R4_V_ADD_NC_U32_E32  154, R_VSRC(153), 148      ; + col_sub0
     R4_V_LSHLREV_B32_E32 154, R_IMM(2), 154         ; * 4
-    R4_V_ADD_NC_U32_E32  155, R_VSRC(153), 149      ; + col_sub1 (disjoint vaddr!)
+    R4_V_ADD_NC_U32_E32  155, R_VSRC(153), 149      ; + col_sub1 (disjoint vaddr)
     R4_V_LSHLREV_B32_E32 155, R_IMM(2), 155         ; * 4
     R4_GLOBAL_STORE_B32  154, (132 + _i), 18, 0
     R4_GLOBAL_STORE_B32  155, (140 + _i), 18, 0
@@ -659,7 +854,7 @@ _dn_code_start:
     R4_V_LSHRREV_B32_E32 (132 + _i), R_IMM(16), (132 + _i)
     R4_V_ADD_NC_U32_E32  154, R_VSRC(153), 148
     R4_V_LSHLREV_B32_E32 154, R_IMM(1), 154         ; * 2
-    ; Subtile 1 BF16 RNE (disjoint vaddr v156!)
+    ; Subtile 1 BF16 RNE (disjoint vaddr v156)
     R4_V_LSHRREV_B32_E32 155, R_IMM(16), (140 + _i)
     R4_V_AND_B32_E32     155, R_IMM(1), 155
     R4_V_ADD_NC_U32_E32  (140 + _i), 69, (140 + _i)
@@ -682,7 +877,7 @@ _dn_code_start:
     %rep 8
 %if DSV41_MOE_DN_FAST != 0 && _i > 0
     R4_S_CMP_LT_U32      R_IMM(_i), 34              ; _i < n_toks?
-    R4_S_CBRANCH_SCC0    .pass_next                 ; n_toks <= _i -> all remaining rows inactive!
+    R4_S_CBRANCH_SCC0    .pass_next                 ; n_toks <= _i -> all remaining rows inactive
 %endif
     R4_V_ADD_NC_U32_E32  151, R_IMM(_i), 150
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 2
@@ -694,7 +889,7 @@ _dn_code_start:
     R4_V_MUL_LO_U32      153, R_VSRC(152), 21       ; tok_idx * H
     R4_V_ADD_NC_U32_E32  154, R_VSRC(153), 148
     R4_V_LSHLREV_B32_E32 154, R_IMM(2), 154
-    R4_V_ADD_NC_U32_E32  155, R_VSRC(153), 149      ; disjoint vaddr!
+    R4_V_ADD_NC_U32_E32  155, R_VSRC(153), 149      ; disjoint vaddr
     R4_V_LSHLREV_B32_E32 155, R_IMM(2), 155
     G1250_GLOBAL_ATOMIC_ADD_F32_DEV 154, (132 + _i), 18, 0
     G1250_GLOBAL_ATOMIC_ADD_F32_DEV 155, (140 + _i), 18, 0
@@ -712,14 +907,22 @@ _dn_code_start:
     R4_S_LSHL_B32        64, 70, R_IMM(1)           ; 32 * w2_row_bytes
     R4_S_ADD_CO_U32      12, 12, 64
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
-    R4_S_LSHL_B32        65, 71, R_IMM(1)           ; 32 * w2_s_row_bytes (or 20 B for shared!)
+    R4_S_LSHL_B32        65, 71, R_IMM(1)           ; 32 * w2_s_row_bytes (or 20 B for shared)
     R4_S_ADD_CO_U32      14, 14, 65
     R4_S_ADD_CO_CI_U32   15, 15, R_IMM(0)
 %if DSV41_MOE_SHARED_FP8 != 0
     R4_S_CMP_EQ_U32      3, R_IMM(0)
+%if DSV41_DN_DEEP != 0
+    R4_S_CBRANCH_SCC0    .dn_shd_pass1
+%else
     R4_S_CBRANCH_SCC0    .sh_n_pass_lp
 %endif
+%endif
+%if DSV41_DN_DEEP != 0
+    R4_S_BRANCH          .dn_deep_pass1
+%else
     R4_S_BRANCH          .n_pass_lp
+%endif
 
 .dn_done:
     R4_S_WAIT_STORECNT   0
@@ -730,7 +933,7 @@ _dn_code_start:
     R4_S_ENDPGM
 
 ; ============================================================================
-; Stage D (Mode 3 ONLY): Silicon-Safe gfx1250 Last-Arriver Fused Lamport AR Push
+; Stage D (Mode 3 only): Silicon-Safe gfx1250 Last-Arriver Fused Lamport AR Push
 ;   - 1 Wave32 owns 64 cols (n_base .. n_base+63); each lane owns 2 cols (c, c+1)
 ;   - Live inputs: s[0:1]=kernarg, s[18:19]=out_f32, s20=n_tasks, s21=H,
 ;                  s31=n_tile, s36=n_base, v0=lane (0..31)
@@ -774,9 +977,11 @@ _dn_code_start:
     G1250_S_WAIT_XCNT    0                              ; VMEM WAR: v10/v11/s[42:43]/EXEC consumed
     R4_S_MOV_B32         S_EXEC_LO, 68
 
-    ; Acquire: invalidate L1 before reading cross-WG out_f32 & add2_f32
+    ; Acquire: invalidate L1 before reading cross-WG out_f32 & add2_f32 (skipped when DSV41_DN_NOINV=1 uses SCOPE_DEV loads)
+%if DSV41_DN_NOINV == 0
     G1250_GLOBAL_INV_DEV
     R4_S_WAIT_LOADCNT    0
+%endif
 
     ; Early out if push_M == 0
     R4_S_CMP_EQ_U32      56, R_IMM(0)
@@ -853,20 +1058,20 @@ _dn_code_start:
     R4_S_LSHL_B32        68, 61, R_IMM(3)               ; s68 = 8 * dst_ld * 2
     R4_S_MOV_B32         66, 56                         ; s66 = rem = push_M (>= 1)
     R4_S_CMP_LT_U32      66, R_IMM(8)
-    R4_S_CBRANCH_SCC1    .m3_tail                       ; 1 <= rem <= 7 -> single batched tail!
+    R4_S_CBRANCH_SCC1    .m3_tail                       ; 1 <= rem <= 7 -> single batched tail
 
     ; --- Pipelined 8-row batch loop (1 loadcnt wait + 1 xcnt wait per 8 rows) ---
 .m3_batch8_lp:
     %assign _k 0
     %rep 8
-    R4_GLOBAL_LOAD_B64   (48 + 2 * _k), (30 + _k), 18, 0 ; out_f32[m+_k, c..c+1]
+    M3_LOAD_B64   (48 + 2 * _k), (30 + _k), 18, 0 ; out_f32[m+_k, c..c+1]
     %assign _k _k + 1
     %endrep
     R4_S_CMP_EQ_U32      64, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m3_b8_no_add2
     %assign _k 0
     %rep 8
-    R4_GLOBAL_LOAD_B64   (64 + 2 * _k), (30 + _k), 40, 0 ; add2_f32[m+_k, c..c+1]
+    M3_LOAD_B64   (64 + 2 * _k), (30 + _k), 40, 0 ; add2_f32[m+_k, c..c+1]
     %assign _k _k + 1
     %endrep
     R4_S_WAIT_LOADCNT    0
@@ -905,14 +1110,14 @@ _dn_code_start:
     R4_S_CBRANCH_SCC1    .m3_b8_zero_done
     %assign _k 0
     %rep 8
-    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 18, 0
+    M3_STORE_B64 (30 + _k), 24, 18, 0
     %assign _k _k + 1
     %endrep
     R4_S_CMP_EQ_U32      64, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m3_b8_zero_done
     %assign _k 0
     %rep 8
-    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 40, 0
+    M3_STORE_B64 (30 + _k), 24, 40, 0
     %assign _k _k + 1
     %endrep
 .m3_b8_zero_done:
@@ -929,25 +1134,25 @@ _dn_code_start:
     R4_S_CMP_LT_U32      66, R_IMM(8)
     R4_S_CBRANCH_SCC0    .m3_batch8_lp                  ; rem >= 8 -> next 8-row batch
 
-    ; --- Single batched tail for 1 <= rem <= 7 (e.g. M=5, M=6 in ONE round-trip!) ---
+    ; --- Single batched tail for 1 <= rem <= 7 (e.g. M=5, M=6 in ONE round-trip) ---
 .m3_tail:
-    R4_GLOBAL_LOAD_B64   48, 30, 18, 0                  ; row 0 (rem >= 1)
+    M3_LOAD_B64   48, 30, 18, 0                  ; row 0 (rem >= 1)
     %assign _k 1
     %rep 6
     R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
     R4_S_CBRANCH_SCC1    .m3_t_ld_out_done
-    R4_GLOBAL_LOAD_B64   (48 + 2 * _k), (30 + _k), 18, 0
+    M3_LOAD_B64   (48 + 2 * _k), (30 + _k), 18, 0
     %assign _k _k + 1
     %endrep
 .m3_t_ld_out_done:
     R4_S_CMP_EQ_U32      64, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m3_t_no_add2
-    R4_GLOBAL_LOAD_B64   64, 30, 40, 0                  ; row 0 add2
+    M3_LOAD_B64   64, 30, 40, 0                  ; row 0 add2
     %assign _k 1
     %rep 6
     R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
     R4_S_CBRANCH_SCC1    .m3_t_ld_add2_done
-    R4_GLOBAL_LOAD_B64   (64 + 2 * _k), (30 + _k), 40, 0
+    M3_LOAD_B64   (64 + 2 * _k), (30 + _k), 40, 0
     %assign _k _k + 1
     %endrep
 .m3_t_ld_add2_done:
@@ -993,23 +1198,23 @@ _dn_code_start:
 .m3_t_dst_done:
     R4_S_CMP_EQ_U32      65, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m3_finish
-    G1250_GLOBAL_STORE_B64 30, 24, 18, 0
+    M3_STORE_B64 30, 24, 18, 0
     %assign _k 1
     %rep 6
     R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
     R4_S_CBRANCH_SCC1    .m3_t_zout_done
-    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 18, 0
+    M3_STORE_B64 (30 + _k), 24, 18, 0
     %assign _k _k + 1
     %endrep
 .m3_t_zout_done:
     R4_S_CMP_EQ_U32      64, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m3_finish
-    G1250_GLOBAL_STORE_B64 30, 24, 40, 0
+    M3_STORE_B64 30, 24, 40, 0
     %assign _k 1
     %rep 6
     R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
     R4_S_CBRANCH_SCC1    .m3_finish
-    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 40, 0
+    M3_STORE_B64 (30 + _k), 24, 40, 0
     %assign _k _k + 1
     %endrep
 
@@ -1096,10 +1301,10 @@ _dn_code_start:
 .m3_ovf_dst_done:
     R4_S_CMP_EQ_U32      65, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m3_ovf_zero_done
-    G1250_GLOBAL_STORE_B64 14, 24, 18, 0                ; zero out_f32
+    M3_STORE_B64 14, 24, 18, 0                ; zero out_f32
     R4_S_CMP_EQ_U32      64, R_IMM(0)
     R4_S_CBRANCH_SCC1    .m3_ovf_zero_done
-    G1250_GLOBAL_STORE_B64 14, 24, 40, 0                ; zero add2_f32
+    M3_STORE_B64 14, 24, 40, 0                ; zero add2_f32
 .m3_ovf_zero_done:
     G1250_S_WAIT_XCNT    0                              ; VMEM WAR: v14/v15/v[24:25] consumed
     R4_V_ADD_NC_U32_E32  14, 60, 14
@@ -1112,7 +1317,7 @@ _dn_code_start:
 %if DSV41_MOE_SHARED_FP8 != 0
 ; ============================================================================
 ; E2-1 v4 (PL_FUSE_SHARED) FP8 x FP8 Shared-Expert DN Path (K=640 padded)
-;   ZERO read of tasks[]! Reuses Stage A MID, Stage C epilogue & Stage D Mode 3!
+;   zero read of tasks[]. Reuses Stage A MID, Stage C epilogue & Stage D Mode 3
 ; ============================================================================
 .dn_sh_task_init:
     R4_S_MOV_B32         3, R_IMM(1)                ; s3 = 1 (implicit shared FP8)
@@ -1122,7 +1327,7 @@ _dn_code_start:
     R4_S_SUB_CO_U32      34, 4, 65                  ; rem = sh_M - tok_base
     R4_S_CMP_LT_U32      34, R_IMM(16)
     G1250_S_CSELECT_B32  34, 34, R_IMM(16)          ; s34 = n_toks = min(16, rem)
-    R4_S_ADD_CO_U32      35, 6, 30                  ; s35 = slot_id = n_tasks + c (matches GU_SH!)
+    R4_S_ADD_CO_U32      35, 6, 30                  ; s35 = slot_id = n_tasks + c (matches GU_SH)
 %else
     R4_S_SUB_CO_U32      64, 30, 6                  ; c = task_id - n_tasks
     R4_S_LSHL_B32        65, 64, R_IMM(4)           ; s65 = tok_base = c * 16
@@ -1164,11 +1369,71 @@ _dn_code_start:
     R4_V_LSHLREV_B32_E32 148, R_IMM(4), 2
     R4_V_MUL_LO_U32      5, R_VSRC(1), 64
     R4_V_ADD_NC_U32_E32  5, R_VSRC(5), 148
+%if DSV41_DN_DEEP != 0
+    R4_S_MOV_B32_LIT     70, 10240                  ; 16 * 640 (as .dn_sh_pass_init)
+    R4_S_MOV_B32         71, R_IMM(10)
+    R4_S_MOV_B32         38, 12                     ; pass 0 sub0 / sub1 (as .sh_n_pass_lp)
+    R4_S_MOV_B32         39, 13
+    R4_S_ADD_CO_U32      42, 38, 70
+    R4_S_ADD_CO_CI_U32   43, 39, R_IMM(0)
+    R4_S_LSHL_B32        64, 70, R_IMM(1)           ; 32 * 640 (as .pass_next)
+    R4_S_ADD_CO_U32      84, 38, 64                 ; pass 1 sub0 / sub1
+    R4_S_ADD_CO_CI_U32   85, 39, R_IMM(0)
+    R4_S_ADD_CO_U32      86, 42, 64
+    R4_S_ADD_CO_CI_U32   87, 43, R_IMM(0)
+    ; both passes' 5 scale dwords (pass 1 row = +20 B, as .pass_next)
+    R4_S_LOAD_B32        72, 14, 0
+    R4_S_LOAD_B32        73, 14, 4
+    R4_S_LOAD_B32        74, 14, 8
+    R4_S_LOAD_B32        75, 14, 12
+    R4_S_LOAD_B32        76, 14, 16
+    R4_S_LOAD_B32        88, 14, 20
+    R4_S_LOAD_B32        89, 14, 24
+    R4_S_LOAD_B32        90, 14, 28
+    R4_S_LOAD_B32        91, 14, 32
+    R4_S_LOAD_B32        92, 14, 36
+    DN_SHD_LOAD          0
+    DN_SHD_LOAD          1
+    DN_SHD_LOAD          2
+    R4_S_WAIT_LOADCNT    24                         ; MID ready, ring steps 0..2 [24] in flight
+    R4_S_BRANCH          .dn_mid_ready
+%else
     R4_S_BRANCH          .dn_mid_wait
+%endif
 
 .dn_sh_pass_init:
     R4_S_MOV_B32_LIT     70, 10240                  ; 16 * 640 (.pass_next << 1 -> 32 * 640)
     R4_S_MOV_B32         71, R_IMM(10)              ; .pass_next << 1 -> 20 B (1 scale row)
+%if DSV41_DN_DEEP != 0
+    %assign _r 132
+    %rep 16
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+    R4_S_WAIT_KMCNT      0
+    DN_SHD_SCALES        72
+    DN_SHD_STEP          0, 128
+    DN_SHD_STEP          1, 129
+    DN_SHD_STEP          2, 130
+    DN_SHD_STEP          3, 131
+    DN_SHD_STEP          4, 13
+    G1250_WMMA_WAIT_VALU_MIXED
+    R4_S_BRANCH          .dn_epilogue
+.dn_shd_pass1:
+    %assign _r 132
+    %rep 16
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+    DN_SHD_SCALES        88
+    DN_SHD_STEP          5, 128
+    DN_SHD_STEP          6, 129
+    DN_SHD_STEP          7, 130
+    DN_SHD_STEP          8, 131
+    DN_SHD_STEP          9, 13
+    G1250_WMMA_WAIT_VALU_MIXED
+    R4_S_BRANCH          .dn_epilogue
+%endif
 
 .sh_n_pass_lp:
     ; Set sub0 = s[12:13], sub1 = s[12:13] + 16 * 640
@@ -1207,7 +1472,7 @@ _dn_code_start:
     R4_V_MOV_B32_E32     13,  76
     R4_V_PERM_B32        13,  R_VSRC(13),  R_VSRC(13),  46
 
-    ; Unrolled 5 K-steps (K=640): sub0 & sub1 share exact same 32x32 scale row!
+    ; Unrolled 5 K-steps (K=640): sub0 & sub1 share exact same 32x32 scale row
 %if DSV41_MOE_DN_FAST != 0
     DN_SH_EXEC_K_FAST    0, 128, 1
     DN_SH_EXEC_K_FAST    1, 129, 1

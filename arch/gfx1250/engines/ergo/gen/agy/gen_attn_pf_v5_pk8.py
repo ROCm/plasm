@@ -22,6 +22,8 @@ Usage: gen_attn_pf_v5.py <out_dir> <name> [--prio]
 import sys
 from pathlib import Path
 
+LICENSE_HEADER = "; Copyright (C) 2026 Advanced Micro Devices, Inc.\n; SPDX-License-Identifier: MIT\n"
+
 OUT_DIR = Path(sys.argv[1])
 NAME = sys.argv[2]
 PRIO = "--prio" in sys.argv
@@ -939,7 +941,7 @@ e("    R4_S_ENDPGM")
 e("    times 4096 dd 0xBF800000")
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-(OUT_DIR / f"{NAME}.asm").write_text("\n".join(out) + "\n")
+(OUT_DIR / f"{NAME}.asm").write_text(LICENSE_HEADER + "\n".join(out) + "\n")
 (OUT_DIR / f"{NAME}.inc").write_text(
     f"%define {NAME.upper()}_BLOCK_X {NW * 32}\n"
     f"%define {NAME.upper()}_LDS {LDS}\n"

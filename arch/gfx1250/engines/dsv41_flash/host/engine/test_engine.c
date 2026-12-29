@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * CPU test of the E3-X step executor on the fake kfd runtime (nothing runs on a GPU).
  * Checks: blob headers vs table, arena init (inboxes armed, counters zero), RoPE tables vs a float64
  * reference of the model's precompute_freqs_cis, and for every step size: one enqueue per launch and
@@ -14,6 +15,7 @@
 
 #include "dsv41_engine.h"
 #include "fake_kfd.h"
+#include "../gemm_src/dsv41_moe_mono_abi.h"
 extern void kfd_mgpu_enqueue_sys(int, void *, void *, uint32_t, uint32_t, uint32_t);
 
 static int fails;
@@ -89,6 +91,9 @@ static void fill_bind(Dsv41Engine *e, uint8_t *dummy) {
  * groups by M, else big or base */
 static void *want_code(const Dsv41Engine *e, const Dsv41Launch *l, int gpu) {
     const int k = l->kernel;
+    if (dsv41_launch_gu_bn96(l)) return e->kern_gu_bn96.code[gpu];
+    if (k == K_MOE_GU_SH && dsv41_gu_mid_enabled() && l->M >= 17 && l->M <= 96) return e->kern_gu_mid.code[gpu];
+    if (k == K_MOE_DN_SH && l->M <= e->dn_deep_max) return e->kern_dn_deep.code[gpu];
     if (dsv41_kernel_has_tg1(k)) {
         const uint32_t t = dsv41_launch_seam_tg(l);
         if (t != 4) return (t == 1 ? e->kern_tg1 : t == 2 ? e->kern_tg2 : e->kern_tg16)[k].code[gpu];
@@ -96,6 +101,18 @@ static void *want_code(const Dsv41Engine *e, const Dsv41Launch *l, int gpu) {
     if (dsv41_kv4() && (k == K_ATTN || k == K_CSA2) && l->layer >= 2 && l->layer < 40 && dsv41_layer_ratio(l->layer))
         return e->kern_kv4[k].code[gpu];
     return dsv41_launch_big(l) ? e->kern_big[k].code[gpu] : e->kern[k].code[gpu];
+}
+
+/* does this loaded code equal the blob file in one of the dirs? (tg1 and tg1 v2 have the same LDS and kernargs, so the
+ * descriptor check cannot tell them apart) */
+static int code_is_file(const void *code, const char *const *dirs, const char *name) {
+    for (int d = 0; dirs[d]; ++d) {
+        char p[4096]; snprintf(p, sizeof p, "%s/%s", dirs[d], name);
+        FILE *f = fopen(p, "rb"); if (!f) continue;
+        static uint8_t b[1 << 18]; const size_t n = fread(b, 1, sizeof b, f); fclose(f);
+        return code && n > 260 && n < sizeof b && !memcmp(code, b, n);
+    }
+    return 0;
 }
 
 static int step_and_check(Dsv41Engine *e, uint32_t M, uint32_t n_emit2, uint32_t n_tail2, uint32_t n_emit1,
@@ -137,8 +154,9 @@ static int step_and_check(Dsv41Engine *e, uint32_t M, uint32_t n_emit2, uint32_t
             seen_gpu[gpu] = 1;
             CHECK(q->desc == want_code(e, l, gpu), "M=%u launch %u rank %d: wrong code copy", M, i, r);
             CHECK(q->karg == e->kargs[r] + e->off[r][i], "M=%u launch %u rank %d: wrong kernarg block", M, i, r);
-            CHECK(q->grid_x == g * l->block && q->block_x == l->block, "M=%u launch %u rank %d: grid %u block %u", M, i, r, q->grid_x, q->block_x);
-            CHECK(q->lds == dsv41_kernels[l->kernel].lds, "M=%u launch %u rank %d: LDS %u", M, i, r, q->lds);
+            CHECK(q->grid_x == g * l->block && q->block_x == (l->block | (l->cluster > 1 ? (uint32_t)l->cluster << 16 : 0u)), "M=%u launch %u rank %d: grid %u block %u", M, i, r, q->grid_x, q->block_x);
+            const uint32_t lds = dsv41_kernel_has_tg1(l->kernel) && dsv41_launch_seam_tg(l) == 1 ? PL_SEAM_TG1_LDS : l->lds;
+            CHECK(q->lds == lds, "M=%u launch %u rank %d: LDS %u (want %u)", M, i, r, q->lds, lds);
         }
     }
     CHECK(fake_n - before == expect, "M=%u enqueued %u, want %u", M, fake_n - before, expect);
@@ -167,8 +185,22 @@ int main(int argc, char **argv) {
     const char *s16 = getenv("DSV41_SEAM_TG16");
     const int seam_tg16 = s16 && !strcmp(s16, "1");
     if (seam_tg16) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 (prefill) on\n"); }
+    const char *sv2 = getenv("DSV41_SEAM_TG1_V2");   /* 1: tg1 clusters up to M 96 on the v2 blob; 0: up to 64 on the first one */
+    const int tg1_v2 = sv2 && !strcmp(sv2, "1");
+    if (sv2) {
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1); dsv41_kernels_use_seam_tg1_v2(tg1_v2);
+        dsv41_kernels_set_seam_tg1_max(tg1_v2 ? 96 : 64); printf("seam tg1 clusters, v2 %d, up to M %u\n", tg1_v2, dsv41_seam_tg1_max());
+    }
     const char *s4 = getenv("DSV41_KV4");
     const int kv4 = s4 && !strcmp(s4, "1");
+    const char *c8 = getenv("DSV41_GEMM_C8");
+    if (c8) {   /* cluster GEMMs at M <= 16, with the plane-layout builds they need */
+        dsv41_kernels_use_gemm_c8_mask(atoi(c8)); dsv41_kernels_use_gemm_k8_mask(31);
+        dsv41_kernels_use_gemm_m16_inreg(1); dsv41_engine_use_gemm_m16_inreg(1); dsv41_kernels_use_gemm_big2d(1); dsv41_engine_use_gemm_big2d(1);
+        const char *wh = "";
+        if (dsv41_engine_init(&e, EN_RANKS, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, 4096, (const char *const *)argv + 1, 1, &wh) == 0) { printf("c8 without the plane layout accepted\nENGINE_FAIL\n"); return 1; }
+        dsv41_engine_use_gemm_plane(1); printf("gemm c8 mask %d on\n", dsv41_gemm_c8_mask());
+    }
     if (kv4) { dsv41_kernels_use_kv4(1); printf("kv4 (FP4 compressed pools) on\n"); }
     if (dsv41_engine_init(&e, EN_RANKS, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, max_pos,
                           (const char *const *)argv + 1, 1, &why)) {
@@ -181,6 +213,15 @@ int main(int argc, char **argv) {
         CHECK(e.kern[K_HC_SEAM].code[0] && e.kern[K_HC_POST].code[0] && e.kern[K_HC_MIX].code[0], "seam push blobs not loaded");
         printf("seam push blobs loaded: tg1 %d tg2 %d tg16 %d\n", e.kern_tg1[K_HC_SEAM].code[0] != NULL, e.kern_tg2[K_HC_SEAM].code[0] != NULL,
                e.kern_tg16[K_HC_SEAM].code[0] != NULL);
+    }
+    if (sv2) {   /* the right file behind all three seam ids, and one packet per launch: M clusters of 10 workgroups */
+        const char *want = tg1_v2 ? "k_dsv41_hc_seam_tg1_v2_push.bin" : "k_dsv41_hc_seam_tg1_push.bin";
+        const char *other = tg1_v2 ? "k_dsv41_hc_seam_tg1_push.bin" : "k_dsv41_hc_seam_tg1_v2_push.bin";
+        const int ids[3] = {K_HC_SEAM, K_HC_POST, K_HC_MIX};
+        for (int i = 0; i < 3; ++i)
+            CHECK(code_is_file(e.kern_tg1[ids[i]].code[0], (const char *const *)argv + 1, want) &&
+                  !code_is_file(e.kern_tg1[ids[i]].code[0], (const char *const *)argv + 1, other) && e.kern_tg1[ids[i]].lds == PL_SEAM_TG1_LDS,
+                  "seam tg1 code is not %s", want);
     }
     if (seam_tg16) {   /* the prefill seam (all three seam ids) from *_tg16_push.bin; never without push */
         CHECK(e.kern_tg16[K_HC_SEAM].code[0] && e.kern_tg16[K_HC_POST].code[0] && e.kern_tg16[K_HC_MIX].code[0] && e.kern_tg16[K_HC_SEAM].lds == PL_SEAM_TG16_LDS,
@@ -204,6 +245,7 @@ int main(int argc, char **argv) {
         CHECK(sel == want && want == 38 && !dsv41_launch_kv4(&g) && dsv41_launch_kv4(&c), "kv4 selection (%d of %d layers)", sel, want);
         printf("kv4 blobs loaded: attn + csa2, %d attention layers on FP4\n", sel);
     } else CHECK(!e.kern_kv4[K_ATTN].code[0] && !e.kern_kv4[K_CSA2].code[0], "kv4 blob loaded with kv4 off");
+    CHECK((e.kern[K_GEMM_C8].code[0] != NULL) == (c8 != NULL) && (e.arena.size[B_GEMM_PART] != 0) == (c8 != NULL), "gemm c8 blob or buffer does not follow the switch");
     printf("kernels loaded %d of %d, arena %.2f MB/rank, device bytes/rank %.1f MB\n", loaded, K_COUNT,
            e.arena.total / 1e6, fake_bytes[0] / 1e6);
     /* arena init */
@@ -231,6 +273,24 @@ int main(int argc, char **argv) {
     step_and_check(&e, 96, 48, 0, 96, A, Z);
     step_and_check(&e, 7, 3, 1, 7, A, Z);
     step_and_check(&e, 4, 2, 0, 4, 3, 11);       /* layer-0 attention only (the GPU engine smoke range) */
+    if (sv2) {   /* step_and_check compares every packet; here: cluster packets exist exactly up to the limit */
+        const uint32_t ms[8] = {1, 6, 16, 17, 42, 64, 65, 96};
+        const int f0 = fails;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t n0 = fake_n;
+            uint32_t ncl = 0, bad = 0, top = 0;
+            step_and_check(&e, ms[i], 0, 0, 0, A, Z);
+            for (uint32_t q = n0; q < fake_n; ++q) if (fake_log[q].block_x >> 16) {
+                const uint32_t c = fake_log[q].grid_x / 2560;   /* clusters: one per token */
+                ++ncl; top = c > top ? c : top;
+                bad += fake_log[q].block_x != (256u | 10u << 16) || fake_log[q].lds != PL_SEAM_TG1_LDS || fake_log[q].grid_x % 2560 || !c || c > ms[i];
+            }
+            const int on = ms[i] <= dsv41_seam_tg1_max();
+            CHECK(!bad && (on ? ncl >= 4 * 80 && top == ms[i] : !ncl), "M=%u: %u cluster packets, largest %u, %u bad", ms[i], ncl, top, bad);
+            printf("seam clusters at M=%u: %u packets on 4 GPUs, up to %u clusters\n", ms[i], ncl, top);
+        }
+        if (fails == f0) printf("SEAM_CLUSTERS_OK\n");
+    }
     /* guards: M above capacity, CSA2 table longer than the step */
     CHECK(dsv41_engine_step(&e, 97, &why) != 0, "M=97 accepted");
     for (int r = 0; r < EN_RANKS; ++r) e.bind[r].csa2[0].n_emit = 50, e.bind[r].csa2[0].n_tails = 50;
@@ -253,7 +313,7 @@ int main(int argc, char **argv) {
         e.allow_missing = 1;   /* whole step: unbuilt launches are skipped in fake mode */
         const uint32_t n1 = fake_n;
         CHECK(dsv41_engine_step(&e, 16, &why) == 0, "overlap step failed: %s", why);
-        uint32_t nobar = 0, hazards = 0, pkt = n1;
+        uint32_t nobar = 0, hazards = 0, pkt = n1, c8pkt = 0;
         uint8_t rdset[B_COUNT] = {0}, wrset[B_COUNT] = {0};
         const Dsv41Plan *p = &e.plan[0];
         for (uint32_t i = 0; i < p->n; ++i) {
@@ -261,6 +321,7 @@ int main(int argc, char **argv) {
             while (pkt < fake_n && fake_log[pkt].gpu != 0) ++pkt;
             const int nb = fake_log[pkt++].sys == 2;
             const Dsv41Launch *l = &p->l[i];
+            if (l->kernel == K_GEMM_C8) { ++c8pkt; CHECK(fake_log[pkt - 1].block_x == (64u | 8u << 16) && fake_log[pkt - 1].lds == PL_GEMM_C8_LDS, "c8 packet %u", i); }
             uint8_t W[B_COUNT] = {0}, R[B_COUNT] = {0};
             for (int j = 0; j < l->n_wr; ++j) W[l->wr[j]] = 1;
             for (int j = 0; j < l->n_rd; ++j) {
@@ -273,6 +334,26 @@ int main(int argc, char **argv) {
                 for (int b = 0; b < B_COUNT; ++b) hazards += (R[b] && wrset[b]) || (W[b] && (wrset[b] || rdset[b]));
             } else memset(rdset, 0, sizeof rdset), memset(wrset, 0, sizeof wrset);
             for (int b = 0; b < B_COUNT; ++b) { rdset[b] |= R[b]; wrset[b] |= W[b]; }
+        }
+        CHECK((c8pkt > 0) == (c8 != NULL), "overlap: %u c8 packets", c8pkt);
+        /* overlap rules: two c8 launches never run together (they share the partial buffer); the buffer adds no other barrier */
+        if (c8) {
+            uint32_t pairs = 0, extra = 0;
+            for (uint32_t m = 2; m <= 16; ++m) {
+                static Dsv41Plan q; uint8_t r1[B_COUNT] = {0}, w1[B_COUNT] = {0}, r2[B_COUNT] = {0}, w2[B_COUNT] = {0};
+                int open = 0;
+                CHECK(!dsv41_plan_step(&q, m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE), "c8 overlap plan M %u", m);
+                for (uint32_t i = 0; i < q.n; ++i) {
+                    Dsv41Launch t = q.l[i];
+                    const int c = t.kernel == K_GEMM_C8, b1 = dsv41_engine_needs_barrier(&t, r1, w1);
+                    if (c) --t.n_wr;   /* the same launch without its partial buffer */
+                    const int b2 = dsv41_engine_needs_barrier(&t, r2, w2);
+                    if (b1) open = 0;
+                    CHECK(!(c && open), "M %u launch %u: two c8 launches without a barrier", m, i);
+                    open |= c; pairs += c; extra += b1 && !b2;
+                }
+            }
+            printf("gemm c8 overlap: %u launches at M 2..16 never overlap, %u barriers only for the partial buffer\n", pairs, extra);
         }
         CHECK(hazards == 0, "overlap: %u hazards on barrier-free packets", hazards);
         CHECK(nobar > 0 && nobar + e.last_barriers == e.last_enqueued / EN_RANKS, "overlap: barrier count %u + %u vs %u", nobar, e.last_barriers, e.last_enqueued / EN_RANKS);
@@ -341,6 +422,258 @@ int main(int argc, char **argv) {
         const uint32_t n1 = fake_n;
         CHECK(dsv41_engine_step(&e1, 16, &why) != 0 && fake_n == n1, "one GPU accepted a whole 4-rank step");
         dsv41_engine_fini(&e1);
+    }
+    /* router_fast opt-in: mismatch rejected; enabled loads fast blobs (LDS 11912/49592) and steps M=6, M=96 */
+    {
+        static Dsv41Engine ef;
+        dsv41_kernels_use_router_fast(1);
+        dsv41_engine_use_router_fast(0);
+        int rc = dsv41_engine_init(&ef, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, 4096,
+                                   (const char *const *)argv + 1, 1, &why);
+        CHECK(rc == -2, "router_fast mismatch not rejected (rc=%d)", rc);
+        dsv41_engine_use_router_fast(1);
+        rc = dsv41_engine_init(&ef, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, 4096,
+                               (const char *const *)argv + 1, 1, &why);
+        CHECK(rc == 0, "router_fast engine_init failed: %s", why);
+        if (rc == 0) {
+            CHECK(ef.kern[K_ROUTER_M16].lds == PL_ROUTER_FAST_M16_LDS && ef.kern[K_ROUTER_M16].code[0] != NULL,
+                  "router_fast m16 blob/LDS mismatch (%u)", ef.kern[K_ROUTER_M16].lds);
+            CHECK(ef.kern[K_ROUTER].lds == PL_ROUTER_FAST_LDS && ef.kern[K_ROUTER].code[0] != NULL,
+                  "router_fast m96 blob/LDS mismatch (%u)", ef.kern[K_ROUTER].lds);
+            fill_bind(&ef, dummy);
+            step_and_check(&ef, 6, 0, 0, 0, 0, 9999);
+            step_and_check(&ef, 96, 0, 0, 0, 0, 9999);
+            dsv41_engine_fini(&ef);
+        }
+        dsv41_kernels_use_router_fast(0);
+        dsv41_engine_use_router_fast(0);
+        printf("router_fast engine load + step M=6/96: %s\n", fails ? "FAIL" : "PASS");
+    }
+    /* gu_bn96 + dn_deep (1 & 2) + router_fast composition & negative guards */
+    {
+        static Dsv41Engine em;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        dsv41_kernels_use_gu_sh_k4();
+        /* Negative 1: planner/engine gu_bn96 mismatch */
+        dsv41_kernels_use_gu_bn96(1); dsv41_engine_use_gu_bn96(0); dsv41_engine_use_gu_tile(1);
+        int rc = dsv41_engine_init(&em, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED, 4096,
+                                   (const char *const *)argv + 1, 1, &why);
+        CHECK(rc == -2, "gu_bn96 mismatch not rejected (rc=%d)", rc);
+        /* Negative 2: gu_bn96 without gu_tile */
+        dsv41_engine_use_gu_bn96(1); dsv41_engine_use_gu_tile(0);
+        rc = dsv41_engine_init(&em, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED, 4096,
+                               (const char *const *)argv + 1, 1, &why);
+        CHECK(rc == -2, "gu_bn96 without gu_tile not rejected (rc=%d)", rc);
+        /* Negative 2b: gu_bn96 + gu_tile without gu_sh_k4 (no M > 16 tiled fallback) */
+        dsv41_engine_use_gu_tile(1);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        rc = dsv41_engine_init(&em, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED, 4096,
+                               (const char *const *)argv + 1, 1, &why);
+        CHECK(rc == -2, "gu_bn96 without gu_sh_k4 not rejected (rc=%d)", rc);
+        dsv41_kernels_use_gu_sh_k4();
+        /* Negative 2c: gu_bn96 with missing K4 fallback blob dir fails early */
+        {
+            const char *empty_dirs[] = {"/nonexistent_dir_for_bn96_fallback_test", NULL};
+            rc = dsv41_engine_init(&em, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED, 4096,
+                                   empty_dirs, 1, &why);
+            CHECK(rc == -2, "gu_bn96 missing K4 fallback blob not rejected (rc=%d)", rc);
+        }
+        /* Negative 3: dn_deep without dn_tile */
+        dsv41_engine_use_gu_tile(1); dsv41_engine_use_dn_tile(0); dsv41_engine_use_dn_deep(2);
+        rc = dsv41_engine_init(&em, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED, 4096,
+                               (const char *const *)argv + 1, 1, &why);
+        CHECK(rc == -2, "dn_deep without dn_tile not rejected (rc=%d)", rc);
+        /* Positive: all three enabled together (router_fast + gu_bn96 + dn_deep=1 and =2), M=6 (BN96), M=96 (K4), mixed M=96+draft B=1 */
+        dsv41_kernels_use_router_fast(1); dsv41_engine_use_router_fast(1);
+        dsv41_engine_use_dn_tile(1);
+        for (int dm = 1; dm <= 2; ++dm) {
+            dsv41_engine_use_dn_deep(dm);
+            rc = dsv41_engine_init(&em, 4, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED, 4096,
+                                   (const char *const *)argv + 1, 1, &why);
+            CHECK(rc == 0, "combo dm=%d engine_init failed: %s", dm, why);
+            if (rc == 0) {
+                CHECK(em.kern_gu_bn96.lds == PL_GU_BN96_LDS && em.kern_gu_bn96.code[0] != NULL,
+                      "gu_bn96 blob/LDS mismatch (%u)", em.kern_gu_bn96.lds);
+                CHECK(em.kern[K_MOE_GU_SH].lds == 12288u && em.kern[K_MOE_GU_SH].code[0] != NULL,
+                      "gu_sh k4 fallback blob/LDS mismatch (%u)", em.kern[K_MOE_GU_SH].lds);
+                CHECK(em.kern[K_MOE_DN_SH].lds == 0u && em.kern[K_MOE_DN_SH].code[0] != NULL,
+                      "dn_deep=%d blob missing", dm);
+                fill_bind(&em, dummy);
+                /* M=6: K_MOE_GU_SH must dispatch kern_gu_bn96 with block=256, lds=98304 */
+                const uint32_t n0 = fake_n;
+                step_and_check(&em, 6, 0, 0, 0, 0, 9999);
+                uint32_t saw_bn96 = 0, saw_k4 = 0;
+                for (uint32_t i = n0; i < fake_n; ++i) {
+                    if (fake_log[i].desc == em.kern_gu_bn96.code[fake_log[i].gpu]) {
+                        ++saw_bn96;
+                        CHECK(fake_log[i].block_x == PL_GU_BN96_BLOCK && fake_log[i].lds == PL_GU_BN96_LDS,
+                              "M=6 bn96 dispatch mismatch blk=%u lds=%u", fake_log[i].block_x, fake_log[i].lds);
+                    }
+                    if (fake_log[i].desc == em.kern[K_MOE_GU_SH].code[fake_log[i].gpu]) ++saw_k4;
+                }
+                CHECK(saw_bn96 == 40u * 4u && saw_k4 == 0u, "M=6 expected 160 bn96 + 0 k4, got %u/%u", saw_bn96, saw_k4);
+                /* M=96: K_MOE_GU_SH must fall back to K4 (block=128, lds=12288), 0 bn96 dispatches */
+                const uint32_t n1 = fake_n;
+                step_and_check(&em, 96, 0, 0, 0, 0, 9999);
+                saw_bn96 = 0; saw_k4 = 0;
+                for (uint32_t i = n1; i < fake_n; ++i) {
+                    if (fake_log[i].desc == em.kern_gu_bn96.code[fake_log[i].gpu]) ++saw_bn96;
+                    if (fake_log[i].desc == em.kern[K_MOE_GU_SH].code[fake_log[i].gpu]) {
+                        ++saw_k4;
+                        CHECK(fake_log[i].block_x == 128u && fake_log[i].lds == 12288u,
+                              "M=96 k4 fallback mismatch blk=%u lds=%u", fake_log[i].block_x, fake_log[i].lds);
+                    }
+                }
+                CHECK(saw_k4 == 40u * 4u && saw_bn96 == 0u, "M=96 expected 160 k4 + 0 bn96, got %u/%u", saw_k4, saw_bn96);
+                /* the deep DN up to its limit (default 16, then 42), the normal tiled build above: counted by code */
+                CHECK(em.dn_deep_max == 16u && em.kern_dn_deep.code[0] && em.kern_dn_deep.code[0] != em.kern[K_MOE_DN_SH].code[0], "deep DN limit %u or code", em.dn_deep_max);
+                for (int lim = 0; lim < 2; ++lim) {
+                    static const uint32_t ms[6] = {1, 16, 17, 42, 43, 96};
+                    if (lim) em.dn_deep_max = 42;
+                    for (int i = 0; i < 6; ++i) {
+                        const uint32_t n2 = fake_n, deep = ms[i] <= (lim ? 42u : 16u);
+                        uint32_t nd = 0, nt = 0;
+                        step_and_check(&em, ms[i], 0, 0, 0, 0, 9999);
+                        for (uint32_t q = n2; q < fake_n; ++q) {
+                            nd += fake_log[q].desc == em.kern_dn_deep.code[fake_log[q].gpu];
+                            nt += fake_log[q].desc == em.kern[K_MOE_DN_SH].code[fake_log[q].gpu];
+                        }
+                        CHECK(nd == (deep ? 160u : 0u) && nt == (deep ? 0u : 160u), "limit %u M=%u: %u deep + %u tiled DN", em.dn_deep_max, ms[i], nd, nt);
+                    }
+                }
+                dsv41_engine_fini(&em);
+            }
+        }
+        dsv41_kernels_use_router_fast(0); dsv41_engine_use_router_fast(0);
+        dsv41_kernels_use_gu_bn96(0);     dsv41_engine_use_gu_bn96(0);
+        dsv41_engine_use_gu_tile(0);      dsv41_engine_use_dn_tile(0);
+        dsv41_engine_use_dn_deep(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        printf("gu_bn96 + dn_deep(1/2) + router_fast combo + mixed draft: %s\n", fails ? "FAIL" : "PASS");
+    }
+    /* gu_mid: guards, then the build by M, alone and with BN96 */
+    {
+        static Dsv41Engine em;
+        const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        const char *const *dirs = (const char *const *)argv + 1;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        dsv41_kernels_use_gu_sh_k4();
+        dsv41_kernels_use_gu_mid(1); dsv41_engine_use_gu_mid(0); dsv41_engine_use_gu_tile(1);
+        CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why) == -2, "gu_mid mismatch not rejected");
+        dsv41_engine_use_gu_mid(1); dsv41_engine_use_gu_tile(0);
+        CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why) == -2, "gu_mid without gu_tile not rejected");
+        dsv41_engine_use_gu_tile(1); dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why) == -2, "gu_mid without gu_sh_k4 not rejected");
+        dsv41_kernels_use_gu_sh_k4();
+        {
+            /* Keep the required plane GEMMs visible so this checks the missing GU image. */
+            const char *none[] = {c8 ? "../gemm_build" : "/nonexistent_dir_for_gu_mid_test", NULL};
+            CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, none, 1, &why) == -2 && (dsv41_seam_tg1_v2() || strstr(why, "mid_tile")), "missing gu_mid blob: %s", why);   /* v2: its own missing blob comes first */
+        }
+        for (int bn = 0; bn < 2; ++bn) {
+            dsv41_kernels_use_gu_bn96(bn); dsv41_engine_use_gu_bn96(bn);
+            const int rc = dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why);
+            CHECK(rc == 0, "gu_mid engine_init: %s", why);
+            if (rc) continue;
+            CHECK(em.kern_gu_mid.lds == PL_GU_MID_LDS && em.kern_gu_mid.code[0], "gu_mid blob");
+            fill_bind(&em, dummy);
+            static const uint32_t ms[6] = {6, 16, 17, 42, 95, 96};
+            for (int i = 0; i < 6; ++i) {
+                const uint32_t n0 = fake_n, mid = ms[i] >= 17;
+                uint32_t nm = 0, nk = 0, nb = 0;
+                step_and_check(&em, ms[i], 0, 0, 0, 0, 9999);
+                for (uint32_t q = n0; q < fake_n; ++q) {
+                    const int g = fake_log[q].gpu;
+                    if (fake_log[q].desc == em.kern_gu_mid.code[g]) {
+                        ++nm;
+                        CHECK(fake_log[q].block_x == 256u && fake_log[q].lds == 49152u, "gu_mid packet: block %u LDS %u", fake_log[q].block_x, fake_log[q].lds);
+                    }
+                    nk += fake_log[q].desc == em.kern[K_MOE_GU_SH].code[g];
+                    nb += bn && fake_log[q].desc == em.kern_gu_bn96.code[g];
+                }
+                CHECK(nm == (mid ? 160u : 0u) && nb == (!mid && bn ? 160u : 0u) && nk == (!mid && !bn ? 160u : 0u), "M=%u bn96=%d: %u mid, %u bn96, %u k4", ms[i], bn, nm, nb, nk);
+            }
+            dsv41_engine_fini(&em);
+        }
+        dsv41_kernels_use_gu_mid(0); dsv41_engine_use_gu_mid(0);
+        dsv41_kernels_use_gu_bn96(0); dsv41_engine_use_gu_bn96(0); dsv41_engine_use_gu_tile(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        printf("gu_mid guards + build by M: %s\n", fails ? "FAIL" : "PASS");
+    }
+    /* moe_mono: guards, image pin, then the build by M with the separate launches' switches on */
+    {
+        static Dsv41Engine em;
+        const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        const char *const *dirs = (const char *const *)argv + 1;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        const char *sp = getenv("DSV41_SEAM_PUSH");
+        const int push = sp && !strcmp(sp, "1");
+        dsv41_kernels_use_gu_sh_k4(); dsv41_kernels_use_moe_mono(1);
+#define MONO_REFUSED(fl, want) do { why = ""; const int rc_ = dsv41_engine_init(&em, 4, max_m, fl, 4096, dirs, 1, &why); CHECK(rc_ == -2 && strstr(why, want), "moe_mono: rc %d, \"%s\", want \"%s\"", rc_, why, want); } while (0)
+        dsv41_engine_use_gu_tile(1); dsv41_engine_use_dn_tile(1);
+        dsv41_kernels_use_router_fast(1); dsv41_engine_use_router_fast(1); dsv41_engine_use_seam_push(1);
+        MONO_REFUSED(PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, "PL_FUSE_SHARED");
+        dsv41_engine_use_gu_tile(0); MONO_REFUSED(f, "tiled routed weights"); dsv41_engine_use_gu_tile(1);
+        dsv41_engine_use_dn_tile(0); MONO_REFUSED(f, "tiled routed weights"); dsv41_engine_use_dn_tile(1);
+        dsv41_kernels_use_router_fast(0); dsv41_engine_use_router_fast(0); MONO_REFUSED(f, "router_fast");
+        dsv41_kernels_use_router_fast(1); dsv41_engine_use_router_fast(1);
+        dsv41_engine_use_seam_push(0); MONO_REFUSED(f, "push seams"); dsv41_engine_use_seam_push(1);
+        dsv41_kernels_use_gu_mid(1); dsv41_engine_use_gu_mid(1); dsv41_kernels_use_gu_bn96(1); dsv41_engine_use_gu_bn96(1); dsv41_engine_use_dn_deep(1);
+        const int rc = dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why);
+        CHECK(rc == 0, "moe_mono engine_init: %s", why);
+        if (!rc) {
+            CHECK(em.kern[K_MOE_MONO].code[0] && em.kern[K_MOE_MONO].lds == 32768u && em.kern[K_MOE_MONO].karg == 272u, "moe_mono blob");
+            fill_bind(&em, dummy);
+            static const uint32_t ms[] = {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15, 16, 17, 42, 96};
+            for (unsigned i = 0; i < sizeof ms / sizeof *ms; ++i) {
+                const uint32_t n0 = fake_n, M = ms[i], on = M == 1 || M == 2 || M == 3 || M == 4 || M == 5 || M == 6 || M == 7 || M == 12 || M == 16;
+                uint32_t nm = 0, sep = 0;
+                step_and_check(&em, M, 0, 0, 0, 0, 9999);
+                for (uint32_t q = n0; q < fake_n; ++q) {
+                    const int g = fake_log[q].gpu;
+                    const void *c = fake_log[q].desc;
+                    if (c == em.kern[K_MOE_MONO].code[g]) {
+                        ++nm;
+                        CHECK(fake_log[q].block_x == 256u && fake_log[q].grid_x == 65536u && fake_log[q].lds == 32768u && fake_log[q].sys != 2, "moe_mono packet");
+                        const Dsv41MoeMonoArgs *a = fake_log[q].karg;
+                        CHECK((const uint8_t *)a->sync + 6400 == (const uint8_t *)dsv41_engine_buf(&em, g, B_LAMPORT_ERR) && a->M == M, "moe_mono error word or M");
+                    }
+                    sep += c == em.kern_gu_bn96.code[g] || c == em.kern_gu_mid.code[g] || c == em.kern[K_MOE_GU_SH].code[g] || c == em.kern_dn_deep.code[g] ||
+                           c == em.kern[K_MOE_DN_SH].code[g] || c == em.kern[K_ROUTER_M16].code[g] || c == em.kern[K_ROUTER].code[g];
+                }
+                CHECK(nm == (on ? 160u : 0u) && sep == (on ? 0u : 480u), "moe_mono M=%u: %u single, %u separate launches", M, nm, sep);
+            }
+            em.overlap = 1; why = "";
+            CHECK(dsv41_engine_step(&em, 6, &why) != 0 && strstr(why, "overlap"), "moe_mono with the overlap mode: %s", why);
+            dsv41_engine_fini(&em);
+        }
+        {   /* a missing or changed image is refused */
+            char dir[] = "mono_bad_XXXXXX", path[64];
+            CHECK(mkdtemp(dir) != NULL, "mkdtemp");
+            const char *alone[] = {dir, NULL}, *first[24] = {dir};
+            int nd = 1; for (int i = 0; dirs[i] && nd < 23; ++i) first[nd++] = dirs[i];
+            (void)alone;
+            snprintf(path, sizeof path, "%s/k_dsv41_moe_mono_m16_e384.bin", dir);
+            FILE *in = fopen("../gemm_build/k_dsv41_moe_mono_m16_e384.bin", "rb"), *o = fopen(path, "wb");
+            static uint8_t img[1 << 16];
+            const size_t n = in ? fread(img, 1, sizeof img, in) : 0;
+            CHECK(n == 30532, "moe_mono image %zu bytes", n);
+            img[n / 2] ^= 1;
+            if (o) { fwrite(img, 1, n, o); fclose(o); }
+            if (in) fclose(in);
+            why = ""; CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, first, 1, &why) == -2 && strstr(why, "wrong moe_mono image"), "changed moe_mono image: %s", why);
+            remove(path); remove(dir);
+            const char *none[24]; int nn = 0;
+            for (int i = 0; dirs[i] && nn < 23; ++i) if (!strstr(dirs[i], "gemm_build")) none[nn++] = dirs[i];
+            none[nn] = NULL;
+            dsv41_kernels_use_gu_bn96(0); dsv41_engine_use_gu_bn96(0);
+            if (!c8) { why = ""; CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, none, 1, &why) == -2 && strstr(why, "missing k_dsv41_moe_mono"), "missing moe_mono image: %s", why); }
+        }
+        dsv41_kernels_use_moe_mono(0); dsv41_engine_use_dn_deep(0); dsv41_engine_use_seam_push(push);
+        dsv41_kernels_use_gu_mid(0); dsv41_engine_use_gu_mid(0); dsv41_kernels_use_gu_bn96(0); dsv41_engine_use_gu_bn96(0);
+        dsv41_kernels_use_router_fast(0); dsv41_engine_use_router_fast(0); dsv41_engine_use_gu_tile(0); dsv41_engine_use_dn_tile(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        printf("moe_mono guards + build by M: %s\n", fails ? "FAIL" : "PASS");
     }
     free(dummy);
     if (getenv("DSV41_EARLY_KICK")) {

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1100/tests/qwen4ctx/link_check.sh - CPU-only build check (no GPU, any x86-64 Linux): assemble
 # the prefill kernels, then assemble and link the gfx11.0 qwen4 engine in six configurations (per-token and
 # chunked prefill, serve build, PF_C 128/256/512, GEMV fallback). Plasm's translated k_*.bin blobs are
@@ -23,6 +26,7 @@ for cfg in "PF=0 SERVE=0" "PF=1 SERVE=0" "PF=1 SERVE=1" "PF=1 PF_C=256" "PF=1 PF
   echo "== $cfg"
   env $cfg B="$W/b" NASM="$NASM" KBIN="$W/placeholder-kbin" PF_KBIN="$W/pf-build" \
     bash "$PORT/arch/gfx1100/tools/build_qwen4.sh" | tail -2
+  python3 -I "$PORT/toolchain/verify/x86_stack.py" "$W/b/qwen4/build/main.o" "$W/b/qwen4/build/test_unit.o"
   size "$W/b/qwen4/build/qwen4_kfd"
 done
 echo "LINK CHECK OK"

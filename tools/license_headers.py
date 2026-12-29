@@ -7,7 +7,7 @@ Every source file carries, in its first lines:
     # Copyright (C) 2026 Advanced Micro Devices, Inc.
     # SPDX-License-Identifier: MIT
 
-with the comment leader of the file's language (`#`, `//`, `;` or a `/* */` block).
+with the comment leader of the file's language (`#`, `//`, `--`, `;` or a `/* */` block).
 
     tools/license_headers.py [--fix] [--from-ref REF] [files...]
 
@@ -35,6 +35,7 @@ STYLES = {
     ".yaml": "#",
     ".yml": "#",
     ".toml": "#",
+    ".lean": "--",
     ".c": "//",
     ".h": "//",
     ".cpp": "//",
@@ -99,7 +100,7 @@ def fix_text(path, text):
         for i, line in enumerate(lines[:HEAD_LINES]):
             if not HAS_SPDX.search(line):
                 continue
-            m = re.match(r"^(\s*(?:/\*+|//+|;+|#+|\*)?\s*)SPDX", line)
+            m = re.match(r"^(\s*(?:/\*+|//+|--+|;+|#+|\*)?\s*)SPDX", line)
             lead = m.group(1) if m else ""
             if lead.lstrip().startswith("/*") and not line.rstrip().endswith("*/"):
                 # "/* SPDX-..." opens a multi-line block: keep the block open

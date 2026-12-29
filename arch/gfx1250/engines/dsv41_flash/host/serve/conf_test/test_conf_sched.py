@@ -41,8 +41,9 @@ def sps_model(n, fixed_us, expert_us):
 
 rng = np.random.default_rng(1219)
 cases, refs = [], []
+RMAX = int(sys.argv[2]) if len(sys.argv) > 2 else 64  # CS_MAX_R of the tool
 for t in range(6000):
-    R = int(rng.integers(1, 65))
+    R = int(rng.integers(1, RMAX + 1))
     kind = t % 4
     if kind == 0:
         conf = rng.uniform(0, 1, (R, 5))

@@ -96,6 +96,7 @@ APPROVED = (
     ("gfx1250", [0xD72D00C2, 0x02001B0A], (SRC2,), "vop3-unused-src:v_mul_hi_u32"),
     ("gfx1250", [0xD7610000, 0x02010215], (SRC2,), "vop3-unused-src:v_writelane_b32"),
     ("gfx1250", [0xD7610000, 0x02010014], (SRC2,), "vop3-unused-src:v_writelane_b32"),  # lane 0, as v_readlane_b32
+    ("gfx1250", [0xD7610030, 0x020100FF, 0x3F800000], (SRC2,), "vop3-unused-src:v_writelane_b32"),
     ("gfx1250", [0xD7660091, 0x020377BA], (SRC2,), "vop3-unused-src:v_maximum_f32"),
     ("gfx1250", [0xD680000A, 0x0201000A], (SRC1, SRC2), "vop3-unused-src:v_s_exp_f32"),
     ("gfx1250", [0xD684000B, 0x0201000B], (SRC1, SRC2), "vop3-unused-src:v_s_rcp_f32"),

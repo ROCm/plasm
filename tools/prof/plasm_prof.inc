@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; tools/prof/plasm_prof.inc - Plasm per-dispatch GPU profiler: shared ABI
 ;
@@ -134,12 +137,22 @@ extern prof_getenv
     inc     dword [g_prof_step]
 %endmacro
 ; Host ranges: one not-taken branch when profiling is off; all registers kept.
-%macro PROF_HOST 2              ; PROF_HOST prof_host_begin|prof_host_end|prof_host_mark, name_label
+; The optional aligned argument means RSP is already a multiple of 16.
+%macro PROF_HOST 2-3              ; PROF_HOST prof_host_begin|prof_host_end|prof_host_mark, name_label
     cmp     dword [g_prof_on], 0
     je      %%skip
     push    rdi
     lea     rdi, [%2]
+%if %0 = 3
+%ifnidni %3, aligned
+%error "expected aligned"
+%endif
+    sub     rsp, 8
+%endif
     call    %1
+%if %0 = 3
+    add     rsp, 8
+%endif
     pop     rdi
 %%skip:
 %endmacro

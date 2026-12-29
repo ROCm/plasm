@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/scheduler_consts.inc
 ; Shared Constants & NASM 2.16+ Structure Definitions for plasm-serve Phase 3:
@@ -30,7 +33,7 @@
 %define SCHED_MAX_REQS          128             ; supports c=1..64+ concurrent requests (DSv4.1: -DSCHED_MAX_REQS=512)
 %endif
 %ifdef MS_SPX_TP4
-%define SCHED_MAX_BATCH_TOKS    4096            ; max ragged tokens per iteration (4x prefill chunks!)
+%define SCHED_MAX_BATCH_TOKS    4096            ; max ragged tokens per iteration (4x prefill chunks)
 %define SCHED_MAX_ATTN_TILES    576             ; max 8-token attention tiles per iteration
 %else
 %define SCHED_MAX_BATCH_TOKS    2048            ; max ragged tokens per iteration
@@ -93,7 +96,16 @@ struc SchedReq
     .draft_toks:        resd 8      ; +0x50..+0x6F current B=8 draft block
     .committed_pages:   resd 1      ; +0x70 full 16-token pages committed to RadixTree
     ._pad:              resd 3      ; +0x74..+0x7F exact 128 bytes
+%ifdef SCHED_REQ_FRONTIER            ; DSv4.1 build only: 256-byte requests. Other engines index with 128 bytes
+    .swa_frontier:      resd 1      ; +0x80 pages below this one have incomplete window KV (early-end prefill)
+    ._grow:             resd 31     ; +0x84..+0xFF exact 256 bytes
+%endif
 endstruc
+%ifdef SCHED_REQ_FRONTIER
+%define SCHED_REQ_SHIFT 8
+%else
+%define SCHED_REQ_SHIFT 7
+%endif
 
 ; ============================================================================
 ; SchedBatch (per-iteration mixed-batch descriptor filled by sched_build_batch)
