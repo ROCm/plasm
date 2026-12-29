@@ -1228,7 +1228,7 @@ hy41_ctx_init:
     mov ecx, 128
     rep movsb
 
-    ; 5. Allocate activation scratch arena (Card 0, plus Card 1 + hop buffer if pp2)
+    ; 5. Allocate Hy4.1 scratch buffers (Card 0 + optional Card 1 hop buffer).
     mov rdi, rbx
     xor esi, esi
     call bind_act_ptrs              ; rax = exact size

@@ -397,7 +397,7 @@ _start:
     lea r13, [rsp + 8]              ; argv
     and rsp, ~15
     sub rsp, 128
-    ; Locals: [0]=model_dir [8]=prompt [16]=prompt_file [24]=max_tokens
+    ; CLI argument frame layout for hy41_main.
     ;   [28]=chat_mode [32]=dump_ids [36]=hy_end_tok [40]=t_req_start
     ;   [48]=t_first_tok [56]=t_last_tok [64]=prompt_len [68]=gen_cnt
     ;   [72]=cur_pos [76]=next_tok
