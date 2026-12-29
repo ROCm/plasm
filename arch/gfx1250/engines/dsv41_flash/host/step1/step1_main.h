@@ -14,6 +14,8 @@
  *   DSV41_STEP1_GUARD_STEPS=N    compare the guards of all step buffers after each of the first N steps (default 64)
  *   DSV41_STEP1_PRESHUFFLED=1    wqkv, wqb, woa, wob, iqw of the 40 target layers are stored in tiles (16, 16) (default 1). The start is refused
  *                                unless every target object reads the layout that is loaded. Memory: no byte more
+ *   DSV41_STEP1_DRAFT_PRESHUFFLED=1   The three draft layers use tiles (16, 16) by default.
+ *                                Set to 0 for older row-major draft objects. All four ranks must agree.
  *   DSV41_STEP1_LOG=N            a log line every N one-launch steps (default 1000, 0 = only at the end)
  *   DSV41_STEP1_STAMPS=0         do not read the 512 clock stamps of each rank after a step (default 1). Lost with 0: "a group has no exit stamp" and the
  *                                18 s span check. Kept: STOP word, step number, equal results on all ranks, time-out of the wait

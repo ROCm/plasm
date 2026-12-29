@@ -41,6 +41,7 @@ refused 'needs DSV41_KV4=1' DSV41_STEP1=1 DSV41_STEP1_SET=$SET
 refused 'needs DSV41_STEP1_SET' DSV41_KV4=1 DSV41_STEP1=1
 refused 'object set: .*wt_copy' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$(realpath $D/eight.sha256)
 refused 'reads preshuffled weights' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$SET DSV41_STEP1_PRESHUFFLED=0
+refused 'draft object reads preshuffled weights' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$SET DSV41_STEP1_DRAFT_PRESHUFFLED=0
 refused 'needs DSV41_STEP1_HI_SHA' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$SET DSV41_STEP1_GPU_HANDOFF_IN=1
 [ $ok = 1 ] && echo "PASS $T"
 T=fault; ok=1; if start fault $ON DSV41_DRY_STEP1_FAULT=timeout:20; then PLEN=100 GEN=400 timeout 60 python3 dry_client.py $P 1 > $L.client 2>&1 && bad "the stream was complete"

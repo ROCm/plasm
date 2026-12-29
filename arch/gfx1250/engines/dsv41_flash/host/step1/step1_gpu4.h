@@ -247,6 +247,10 @@ int step1_gpu4_load_object(const Step1Gpu4KfdOps *kfd, void *kfd_ctx, int gpu,
                           const Step1Gpu4ObjSpec *spec, Step1Gpu4Obj *out,
                           char *err, size_t err_cap);
 
+/* Verify a target or draft object and read its weight layout from the same bytes. */
+int step1_gpu4_verify_kernel(const char *path, const char *expected_sha256_hex, int draft,
+                             int *tile16, char *err, size_t err_cap);
+
 /* Verify raw ELF64 code object file SHA-256 (mandatory) and zero relocations (used for wt_copy code object).
  * If digest_out is non-NULL, writes the computed 32-byte SHA-256 digest. */
 int step1_gpu4_verify_object(const char *path, const char *expected_sha256_hex,

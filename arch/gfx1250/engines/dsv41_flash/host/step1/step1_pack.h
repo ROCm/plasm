@@ -50,7 +50,8 @@ typedef struct {
     Step1PackMem mem;
     void (*log)(const char *line);           /* may be NULL */
     int tile16;                              /* 1: wqkv, wqb, woa, wob and iqw of layers 0 .. 39 are written preshuffled, [N/16][K/16][16 rows][16 bytes], for target objects that read
-                                              * them so; the same sizes and addresses, every other weight and the draft layers as with 0. The written bytes are read back and compared. */
+                                              * them so; the same sizes and addresses, other target weights unchanged. The written bytes are read back and compared. */
+    int draft_tile16;                       /* Apply the same layout to draft wqkv, wqb, woa and wob independently. */
 } Step1PackOpt;
 /* 0, or -1 with the reason in err. After an error the memory that was handed out belongs to the caller as before (no free here). */
 int step1_pack_load(const Step1PackOpt *opt, Step1PackRank out[STEP1_PACK_RANKS], char *err, size_t err_cap);

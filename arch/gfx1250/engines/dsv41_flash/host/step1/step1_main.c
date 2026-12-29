@@ -35,7 +35,7 @@ static struct {
     Step1Gpu4ExtRank ext[4];
     float *cos, *sin;                                   /* [max_pos][32]: the draft context's rotation */
     int (*sync)(void *ctx);
-    uint64_t guard_steps, log_every, next_log, limit, gpu_handoff_in, early_on, preshuffled, t_early;
+    uint64_t guard_steps, log_every, next_log, limit, gpu_handoff_in, early_on, preshuffled, draft_preshuffled, t_early;
     char hi_obj_path[512], hi_sha_hex[65];
     uint64_t t_bind, t_kick, t_end;                     /* ns: bind of this step, doorbell, results there */
     uint64_t ns_pre, ns_dev, ns_hand, hand_bytes;       /* sums: bind to doorbell, doorbell to end, hand-off copies */
@@ -89,28 +89,6 @@ static int env_num(const char *name, uint64_t def, uint64_t *out, char *err, siz
 /* ---- before anything is loaded */
 static Step1Gpu4Manifest set;
 
-/* Which layout of wqkv, wqb, woa, wob and iqw a code object reads, from its code: stage F3 of the objects that read them preshuffled loads wo_b's tile with one
- * tensor_load_to_lds more. An instruction is d0710001, .., 7c......, followed by v_nop. Known: targets 8 (row-major) or 9 (preshuffled); drafts 6 or 8, always row-major. */
-static int tensor_loads(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    uint32_t w[4] = {0}, x;
-    int c = 0;
-    while (fread(&x, 4, 1, f) == 1) { w[0] = w[1]; w[1] = w[2]; w[2] = w[3]; w[3] = x; c += w[0] == 0xD0710001u && w[1] >> 24 == 0x7C && w[3] == 0x7E000000u; }
-    fclose(f);
-    return c;
-}
-static int check_layouts(char *err, size_t cap) {
-    for (int i = 0; i < 8; ++i) {
-        const int c = tensor_loads(set.obj_paths[i]), draft = i & 1;
-        if (draft ? c != 6 && c != 8 : c != 8 && c != 9)
-            return fail(err, cap, "weight layout of rank %d's %s object is not known: %d tensor loads, want %s", i / 2, draft ? "draft" : "target", c, draft ? "6 or 8" : "8 (row-major) or 9 (preshuffled)");
-        if (!draft && (c == 9) != (int)S.preshuffled)
-            return fail(err, cap, "rank %d's target object reads %s weights, DSV41_STEP1_PRESHUFFLED=%d loads %s ones", i / 2, c == 9 ? "preshuffled" : "row-major", (int)S.preshuffled, S.preshuffled ? "preshuffled" : "row-major");
-    }
-    return 0;
-}
-
 int step1_main_check(const Step1MainArgs *a, char *err, size_t cap) {
     if (!a->kv4) return fail(err, cap, "needs DSV41_KV4=1 (the step reads and writes FP4 KV)");
     if (a->plain) return fail(err, cap, "does nothing with --plain-decode 1");
@@ -121,7 +99,9 @@ int step1_main_check(const Step1MainArgs *a, char *err, size_t cap) {
     if (env_num("DSV41_STEP1_GUARD_STEPS", 64, &S.guard_steps, err, cap) || env_num("DSV41_STEP1_LOG", 1000, &S.log_every, err, cap) ||
         env_num("DSV41_STEP1_MAX_POS", UINT32_MAX, &S.limit, err, cap) || env_num("DSV41_STEP1_STAMPS", 1, &S.stamps, err, cap) ||
         env_num("DSV41_STEP1_GPU_HANDOFF_IN", 0, &S.gpu_handoff_in, err, cap) || env_num("DSV41_STEP1_EARLY_TOKENS", 0, &S.early_on, err, cap) ||
+        env_num("DSV41_STEP1_DRAFT_PRESHUFFLED", 1, &S.draft_preshuffled, err, cap) ||
         env_num("DSV41_STEP1_PRESHUFFLED", 1, &S.preshuffled, err, cap)) return -1;
+    if (S.draft_preshuffled > 1) return fail(err, cap, "DSV41_STEP1_DRAFT_PRESHUFFLED is 0 or 1");
     if (S.preshuffled > 1) return fail(err, cap, "DSV41_STEP1_PRESHUFFLED is 0 or 1");
     if (S.stamps > 1) return fail(err, cap, "DSV41_STEP1_STAMPS is 0 or 1");
     if (S.early_on > 1) return fail(err, cap, "DSV41_STEP1_EARLY_TOKENS is 0 or 1");
@@ -131,10 +111,20 @@ int step1_main_check(const Step1MainArgs *a, char *err, size_t cap) {
     char why[384] = "";
     if (!f || !*f) return fail(err, cap, "needs DSV41_STEP1_SET=FILE, the list of the nine code objects");
     if (step1_gpu4_load_manifest(f, NULL, NULL, &set, why, sizeof why)) return fail(err, cap, "object set: %s", why);
-    for (int i = 0; i < 9; ++i)
-        if (step1_gpu4_verify_object(i < 8 ? set.obj_paths[i] : set.wt_path, i < 8 ? set.obj_shas[i] : set.wt_sha, NULL, why, sizeof why))
-            return fail(err, cap, "code object: %s", why);
-    if (check_layouts(err, cap)) return -1;
+    for (int i = 0; i < 8; ++i) {
+        const int draft = i & 1;
+        const char *part = draft ? "draft" : "target";
+        const int packed = (int)(draft ? S.draft_preshuffled : S.preshuffled);
+        int tile16;
+        if (step1_gpu4_verify_kernel(set.obj_paths[i], set.obj_shas[i], draft, &tile16, why, sizeof why))
+            return fail(err, cap, "rank %d %s object: %s", i / 2, part, why);
+        if (tile16 != packed)
+            return fail(err, cap, "rank %d's %s object reads %s weights, DSV41_STEP1_%sPRESHUFFLED=%d loads %s ones",
+                        i / 2, part, tile16 ? "preshuffled" : "row-major", draft ? "DRAFT_" : "",
+                        packed, packed ? "preshuffled" : "row-major");
+    }
+    if (step1_gpu4_verify_object(set.wt_path, set.wt_sha, NULL, why, sizeof why))
+        return fail(err, cap, "wt_copy object: %s", why);
     S.hi_obj_path[0] = '\0';
     S.hi_sha_hex[0]  = '\0';
     if (S.gpu_handoff_in) {
@@ -189,6 +179,7 @@ static int load_weights(const Step1MainArgs *a, char *err, size_t cap) {
     o.mem = (Step1PackMem){(void *)(uintptr_t)a->mem, pk_alloc, pk_write, 1, NULL};
     o.log = pk_log;
     o.tile16 = (int)S.preshuffled;
+    o.draft_tile16 = (int)S.draft_preshuffled;
     const uint64_t need = step1_pack_device_bytes(&o, why, sizeof why);
     if (!need) return fail(err, cap, "weights: %s", why);
     fprintf(stderr, "server: one-launch step: loading %.2f GB of weights per rank\n", need / 1e9);
@@ -414,6 +405,7 @@ int step1_main_start(const Step1MainArgs *a, char *err, size_t cap) {
     else
         fprintf(stderr, "server: one-launch step: rotation mode %s (initial %d,%d,%d,%d)\n",
                 rspec, S.br.rot[0], S.br.rot[1], S.br.rot[2], S.br.rot[3]);
+    fprintf(stderr, "server: one-launch step: draft weights %s\n", S.draft_preshuffled ? "preshuffled" : "row-major");
     fprintf(stderr, "server: one-launch step: target weights %s\n", S.preshuffled ? "preshuffled" : "row-major");
     fprintf(stderr, "server: one-launch step: fast host prep %s\n", S.br.fast_host ? "on" : "off");
     fprintf(stderr, "server: one-launch step: widen mode %s\n", a->widen_active ? "active-only" : "all-slots");
