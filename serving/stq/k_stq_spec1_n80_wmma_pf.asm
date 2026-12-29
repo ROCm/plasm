@@ -1,11 +1,40 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
-;
+
 ; ============================================================================
 ; serving/stq/k_stq_spec1_n80_wmma_pf.asm - RDNA4 (gfx1201) FP16 WMMA STQ
-; SPEC1 n=80 w15 Batched Prefill GEMM (B = 1..64+, pack & pair_major, split_k)
+; SPEC1 n=80 w15 Batched Prefill GEMM (B = 1..64+, pack & pair_major,
+; split_k, grouped G)
 ;
-; Matches the 96B kernarg ABI of k_stq_spec1_n96_wmma_pf.asm.
+; Shape-optimized 8-wave WG (block_x=256, 8192 B LDS, 96 VGPRs):
+;   - 1 WG computes 128 output cols x up to 64 tokens (4 M-tiles x 16).
+;   - Wave w (0..7) decodes SPEC1 n=80 (W=40, 160B/tile, branchless 64-bit
+;     window) in registers, scales x4096 (0x6C006C00) BEFORE WMMA, transposes
+;     directly to WMMA fragment via DPP+bpermute.
+;   - Cooperative XOR-swizzled X_h[64, 64] (8 KiB LDS) shared across 8 waves.
+;   - Fused FWHT128 * HAD_SCALE * svh epilogue reusing the same 8 KiB LDS.
+;
+; Kernarg (96B; identical ABI to k_stq_spec1_n96_wmma_pf):
+;   +0x00: u64 y_f32                  (f32 output)
+;   +0x08: u64 trellis                (u16[G, IT, OT, 80] pack or pair_major)
+;   +0x10: u64 x_h_fp16               (fp16[G, B, K], pre-rotated H128(x*suh))
+;   +0x18: u64 svh_fp16               (fp16[G, N])
+;   +0x20: u32 N                      (output dim, multiple of 128)
+;   +0x24: u32 K                      (input dim, multiple of 128)
+;   +0x28: u32 B                      (batch tokens >= 1)
+;   +0x2C: u32 y_row_stride_bytes     (0 -> N*4)
+;   +0x30: u32 y_group_stride_bytes   (0 -> 0)
+;   +0x34: u32 G                      (0 or 1 -> 1)
+;   +0x38: u32 split_k                (0 or 1 -> 1; divides K/64)
+;   +0x3C: u32 split_out_stride_bytes (bytes between splits when split_k > 1)
+;   +0x40: u32 mult                   (0 -> 0x8000387B SPEC1 n=80 w15)
+;   +0x44: u32 mask                   (0 -> 0x8FE08FF7 SPEC1 n=80 w15)
+;   +0x48: u32 win_mask               (0 -> 0x7FFF w15)
+;   +0x4C: u32 tile_order             (0 = pack, 1 = pair_major)
+;   +0x50: u32 x_row_stride_bytes     (0 -> K*2)
+;   +0x54: u32 x_group_stride_bytes   (0 -> B*x_row_stride_bytes)
+;   +0x58: u64 reserved
+;
 ; Launch: block_x = 256, grid_x = (G * split_k * ceil(B/64) * (N/128)) * 256,
 ;         lds_bytes = 8192, VGPRs = 96
 ; ============================================================================
@@ -13,105 +42,10 @@ bits 64
 %include "rdna4_gfx12.inc"
 %include "stq_isa.inc"
 %include "stq_tables.inc"
+%include "stq_wmma_isa.inc"
 
 RDNA4_KERNEL_DESC 256, 96, 8192, 96, 0, 0x80
 times (256 - 64) db 0
-
-; VOP3P WMMA: v_wmma_f32_16x16x16_f16 vdst[8], src0[4], src1[4], src2[8]
-%macro N80_V_WMMA_F32_16X16X16_F16 4
-    dd (0xCC404000 | ((%1) & 0xFF))
-    dd (0x18000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
-%endmacro
-
-%macro N80_V_PK_MUL_F16 3
-    dd (0xCC104000 | ((%1) & 0xFF))
-    dd (0x18000000 | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
-%endmacro
-
-; General 128-point register FWHT on v[base..base+3], scratch v[tmp..tmp+6]
-%macro N80_FWHT_DPP_STAGE 5         ; base, tmp, v_lane, dpp_ctrl, bit_mask
-    R4_V_MOV_B32_DPP     ((%2) + 0), ((%1) + 0), %4
-    R4_V_MOV_B32_DPP     ((%2) + 1), ((%1) + 1), %4
-    R4_V_MOV_B32_DPP     ((%2) + 2), ((%1) + 2), %4
-    R4_V_MOV_B32_DPP     ((%2) + 3), ((%1) + 3), %4
-    R4_V_AND_B32_E32     ((%2) + 6), R_IMM(%5), %3
-    R4_V_CMP_NE_U32_E32  R_IMM(0), ((%2) + 6)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 0), ((%2) + 0)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 0), ((%1) + 0)
-    R4_V_CNDMASK_B32_E32 ((%1) + 0), R_VSRC((%2) + 4), ((%2) + 5)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 1), ((%2) + 1)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 1), ((%1) + 1)
-    R4_V_CNDMASK_B32_E32 ((%1) + 1), R_VSRC((%2) + 4), ((%2) + 5)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 2), ((%2) + 2)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 2), ((%1) + 2)
-    R4_V_CNDMASK_B32_E32 ((%1) + 2), R_VSRC((%2) + 4), ((%2) + 5)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 3), ((%2) + 3)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 3), ((%1) + 3)
-    R4_V_CNDMASK_B32_E32 ((%1) + 3), R_VSRC((%2) + 4), ((%2) + 5)
-%endmacro
-
-%macro N80_FWHT128 4                ; base(4), tmp(7), v_lane, v_x16
-    R4_V_ADD_F32_E32     ((%2) + 0), R_VSRC((%1) + 0), ((%1) + 1)
-    R4_V_SUB_F32_E32     ((%2) + 1), R_VSRC((%1) + 0), ((%1) + 1)
-    R4_V_ADD_F32_E32     ((%2) + 2), R_VSRC((%1) + 2), ((%1) + 3)
-    R4_V_SUB_F32_E32     ((%2) + 3), R_VSRC((%1) + 2), ((%1) + 3)
-    R4_V_ADD_F32_E32     ((%1) + 0), R_VSRC((%2) + 0), ((%2) + 2)
-    R4_V_ADD_F32_E32     ((%1) + 1), R_VSRC((%2) + 1), ((%2) + 3)
-    R4_V_SUB_F32_E32     ((%1) + 2), R_VSRC((%2) + 0), ((%2) + 2)
-    R4_V_SUB_F32_E32     ((%1) + 3), R_VSRC((%2) + 1), ((%2) + 3)
-    N80_FWHT_DPP_STAGE   %1, %2, %3, 0x00B1, 1
-    N80_FWHT_DPP_STAGE   %1, %2, %3, 0x004E, 2
-    N80_FWHT_DPP_STAGE   %1, %2, %3, 0x0164, 4
-    N80_FWHT_DPP_STAGE   %1, %2, %3, 0x0168, 8
-    R4_DS_BPERMUTE_B32   ((%2) + 0), %4, ((%1) + 0)
-    R4_DS_BPERMUTE_B32   ((%2) + 1), %4, ((%1) + 1)
-    R4_DS_BPERMUTE_B32   ((%2) + 2), %4, ((%1) + 2)
-    R4_DS_BPERMUTE_B32   ((%2) + 3), %4, ((%1) + 3)
-    R4_S_WAIT_DSCNT      0
-    R4_V_AND_B32_E32     ((%2) + 6), R_IMM(16), %3
-    R4_V_CMP_NE_U32_E32  R_IMM(0), ((%2) + 6)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 0), ((%2) + 0)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 0), ((%1) + 0)
-    R4_V_CNDMASK_B32_E32 ((%1) + 0), R_VSRC((%2) + 4), ((%2) + 5)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 1), ((%2) + 1)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 1), ((%1) + 1)
-    R4_V_CNDMASK_B32_E32 ((%1) + 1), R_VSRC((%2) + 4), ((%2) + 5)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 2), ((%2) + 2)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 2), ((%1) + 2)
-    R4_V_CNDMASK_B32_E32 ((%1) + 2), R_VSRC((%2) + 4), ((%2) + 5)
-    R4_V_ADD_F32_E32     ((%2) + 4), R_VSRC((%1) + 3), ((%2) + 3)
-    R4_V_SUB_F32_E32     ((%2) + 5), R_VSRC((%2) + 3), ((%1) + 3)
-    R4_V_CNDMASK_B32_E32 ((%1) + 3), R_VSRC((%2) + 4), ((%2) + 5)
-%endmacro
-
-; STQ TENSOR_CORE_PERM -> gfx1201 WMMA 16x16 fragment
-%macro N80_W_TRANSPOSE_G12 9        ; v_dst, v_p0, v_p1, v_p2, v_p3, v_tmp4, v_perm_w, s_q0, s_q1
-    R4_S_MOV_B32         S_VCC_LO, %8
-    R4_V_CNDMASK_B32_E32 ((%6) + 0), R_VSRC(%4), %2
-    R4_V_CNDMASK_B32_E32 ((%6) + 1), R_VSRC(%5), %3
-    R4_V_MOV_B32_DPP     ((%6) + 2), ((%6) + 0), 0x00B1
-    R4_V_MOV_B32_DPP     ((%6) + 3), ((%6) + 1), 0x00B1
-    R4_V_CNDMASK_B32_E32 %2, R_VSRC(%2), ((%6) + 2)
-    R4_V_CNDMASK_B32_E32 %4, R_VSRC((%6) + 2), %4
-    R4_V_CNDMASK_B32_E32 %3, R_VSRC(%3), ((%6) + 3)
-    R4_V_CNDMASK_B32_E32 %5, R_VSRC((%6) + 3), %5
-
-    R4_S_MOV_B32         S_VCC_LO, %9
-    R4_V_CNDMASK_B32_E32 ((%6) + 0), R_VSRC(%3), %2
-    R4_V_CNDMASK_B32_E32 ((%6) + 1), R_VSRC(%5), %4
-    R4_V_MOV_B32_DPP     ((%6) + 2), ((%6) + 0), 0x004E
-    R4_V_MOV_B32_DPP     ((%6) + 3), ((%6) + 1), 0x004E
-    R4_V_CNDMASK_B32_E32 %2, R_VSRC(%2), ((%6) + 2)
-    R4_V_CNDMASK_B32_E32 %4, R_VSRC(%4), ((%6) + 3)
-    R4_V_CNDMASK_B32_E32 %3, R_VSRC((%6) + 2), %3
-    R4_V_CNDMASK_B32_E32 %5, R_VSRC((%6) + 3), %5
-
-    R4_DS_BPERMUTE_B32   ((%1) + 0), %7, %2
-    R4_DS_BPERMUTE_B32   ((%1) + 1), %7, %4
-    R4_DS_BPERMUTE_B32   ((%1) + 2), %7, %3
-    R4_DS_BPERMUTE_B32   ((%1) + 3), %7, %5
-    R4_S_WAIT_DSCNT      0
-%endmacro
 
 %macro SPEC1_DEC_PAIR_SCALED 3      ; v_dst, v_cw0, v_cw1
     R4_V_AND_B32_E32     78, 35, %2
@@ -126,7 +60,7 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     81, 34, 79
     R4_V_ADD_F16_LO_E32  %1, 80
     R4_V_ADD_F16_HI_E32  %1, 81
-    N80_V_PK_MUL_F16     %1, R_VSRC(%1), R_VSRC(66)
+    STQ_V_PK_MUL_F16     %1, R_VSRC(%1), R_VSRC(66)
 %endmacro
 
 %macro SPEC1_N80_KTILE 3            ; kt_idx (0..3), v_wA, v_wB
@@ -159,10 +93,11 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
 %endif
 
+    ; 64-bit aligned window: d0(v73), d1(v74)
     R4_V_ALIGNBIT_B32    73, R_VSRC(71), R_VSRC(70), R_VSRC(7)
     R4_V_ALIGNBIT_B32    74, R_VSRC(72), R_VSRC(71), R_VSRC(7)
 
-    ; Unpack 8 SPEC1 n=80 codewords (shifts 35, 30, 25, 20, 15, 10, 5, 0)
+    ; Unpack 8 n=80 fields (shifts 35, 30, 25, 20, 15, 10, 5, 0) -> v70, v71, v72, v75
     R4_V_LSHRREV_B32_E32 76, R_IMM(3),  74
     R4_V_ALIGNBIT_B32    77, R_VSRC(74), R_VSRC(73), R_IMM(30)
     SPEC1_DEC_PAIR_SCALED 70, 76, 77
@@ -179,39 +114,39 @@ times (256 - 64) db 0
     SPEC1_DEC_PAIR_SCALED 75, 76, 73
 
     R4_DS_LOAD_B128      44, _xrd, 0
-    N80_W_TRANSPOSE_G12  40, 70, 71, 72, 75, 76, 54, 62, 63
+    STQ_W_TRANSPOSE_G12  40, 70, 71, 72, 75, 76, 54, 62, 63
 
     R4_S_CMP_LT_U32      R_IMM(1), 43
     R4_S_CBRANCH_SCC0    %%mt0_only
 
     R4_DS_LOAD_B128      48, _xrd, 2048
-    N80_V_WMMA_F32_16X16X16_F16 8,  R_VSRC(40), R_VSRC(44), R_VSRC(8)
+    R4_V_WMMA_F32_16X16X16_F16 8,  R_VSRC(40), R_VSRC(44), R_VSRC(8)
     R4_S_WAIT_DSCNT      0
 
     R4_S_CMP_LT_U32      R_IMM(2), 43
     R4_S_CBRANCH_SCC0    %%mt1_last
 
     R4_DS_LOAD_B128      44, _xrd, 4096
-    N80_V_WMMA_F32_16X16X16_F16 16, R_VSRC(40), R_VSRC(48), R_VSRC(16)
+    R4_V_WMMA_F32_16X16X16_F16 16, R_VSRC(40), R_VSRC(48), R_VSRC(16)
     R4_S_WAIT_DSCNT      0
 
     R4_S_CMP_LT_U32      R_IMM(3), 43
     R4_S_CBRANCH_SCC0    %%mt2_last
 
     R4_DS_LOAD_B128      48, _xrd, 6144
-    N80_V_WMMA_F32_16X16X16_F16 24, R_VSRC(40), R_VSRC(44), R_VSRC(24)
+    R4_V_WMMA_F32_16X16X16_F16 24, R_VSRC(40), R_VSRC(44), R_VSRC(24)
     R4_S_WAIT_DSCNT      0
-    N80_V_WMMA_F32_16X16X16_F16 32, R_VSRC(40), R_VSRC(48), R_VSRC(32)
+    R4_V_WMMA_F32_16X16X16_F16 32, R_VSRC(40), R_VSRC(48), R_VSRC(32)
     R4_S_BRANCH          %%kt_done
 
 %%mt0_only:
-    N80_V_WMMA_F32_16X16X16_F16 8,  R_VSRC(40), R_VSRC(44), R_VSRC(8)
+    R4_V_WMMA_F32_16X16X16_F16 8,  R_VSRC(40), R_VSRC(44), R_VSRC(8)
     R4_S_BRANCH          %%kt_done
 %%mt1_last:
-    N80_V_WMMA_F32_16X16X16_F16 16, R_VSRC(40), R_VSRC(48), R_VSRC(16)
+    R4_V_WMMA_F32_16X16X16_F16 16, R_VSRC(40), R_VSRC(48), R_VSRC(16)
     R4_S_BRANCH          %%kt_done
 %%mt2_last:
-    N80_V_WMMA_F32_16X16X16_F16 24, R_VSRC(40), R_VSRC(44), R_VSRC(24)
+    R4_V_WMMA_F32_16X16X16_F16 24, R_VSRC(40), R_VSRC(44), R_VSRC(24)
 %%kt_done:
 %endmacro
 
@@ -329,7 +264,7 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 70, R_IMM(5),  0
     R4_V_READFIRSTLANE_B32 16, 70
 
-    ; Advance trellis ptr (tile = 160 B)
+    ; Advance trellis by g * IT * OT * 160 + (kt_start, tn = nb*8 + wave)
     R4_S_LSHR_B32        50, 21, R_IMM(4)
     R4_S_LSHR_B32        51, 20, R_IMM(4)
     R4_S_MUL_I32         52, 50, 51
@@ -350,7 +285,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .add_t_off
 
 .pm_stride:
-    R4_S_LSHL_B32        22, 55, R_IMM(1)
+    R4_S_LSHL_B32        22, 55, R_IMM(1)           ; 320
     R4_S_LSHR_B32        46, 53, R_IMM(1)
     R4_S_MUL_I32         46, 46, 50
     R4_S_ADD_CO_U32      46, 46, 54
@@ -386,25 +321,25 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 46
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
-    ; Precompute static bit-window for n=80 (W=40)
+    ; See k_stq_spec1_n96_wmma_pf.asm for n=80 static window/LDS setup.
     R4_V_LSHLREV_B32_E32 2,  R_IMM(2), 1
     R4_V_ADD_NC_U32_E32  3,  R_IMM(32), 1
     R4_V_MIN_U32_E32     3,  R_IMM(39), 3
     R4_V_LSHLREV_B32_E32 3,  R_IMM(2), 3
 
     R4_V_ADD_NC_U32_E32  70, R_IMM(1), 1
-    R4_V_MUL_LO_U32      70, R_VSRC(70), R_IMM(40)  ; end = (lane + 1) * 40
+    R4_V_MUL_LO_U32      70, R_VSRC(70), R_IMM(40)
     R4_V_SUB_NC_U32_E32  7,  R_IMM(0), 70
-    R4_V_AND_B32_E32     7,  R_IMM(31), 7           ; s
+    R4_V_AND_B32_E32     7,  R_IMM(31), 7
     R4_V_ADD_NC_U32_E32  4,  R_NEG(1), 70
-    R4_V_LSHRREV_B32_E32 4,  R_IMM(5), 4            ; last
+    R4_V_LSHRREV_B32_E32 4,  R_IMM(5), 4
     R4_V_MOV_B32_E32     71, R_IMM(39)
     R4_V_ADD_NC_U32_E32  5,  R_NEG(1), 4
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 4
-    R4_V_CNDMASK_B32_E32 5,  R_VSRC(5), 71          ; prev1
+    R4_V_CNDMASK_B32_E32 5,  R_VSRC(5), 71
     R4_V_ADD_NC_U32_E32  6,  R_NEG(1), 5
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 5
-    R4_V_CNDMASK_B32_E32 6,  R_VSRC(6), 71          ; prev2
+    R4_V_CNDMASK_B32_E32 6,  R_VSRC(6), 71
 
     R4_V_CMP_LE_U32_E32  R_IMM(32), 4
     R4_S_MOV_B32         56, S_VCC_LO
@@ -419,7 +354,6 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 5,  R_IMM(2), 5
     R4_V_LSHLREV_B32_E32 6,  R_IMM(2), 6
 
-    ; v54 = (4*(lane&7) + 2*(lane>>4) + ((lane>>3)&1)) * 4
     R4_V_AND_B32_E32     54, R_IMM(7), 1
     R4_V_LSHLREV_B32_E32 54, R_IMM(2), 54
     R4_V_LSHRREV_B32_E32 70, R_IMM(4), 1
@@ -558,6 +492,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      24, 17
     R4_S_CBRANCH_SCC1    .kc_loop
 
+    ; Epilogue
     R4_V_LSHLREV_B32_E32 70, R_IMM(3), 1
     R4_GLOBAL_LOAD_B64   84, 70, 10, 0
     R4_S_WAIT_LOADCNT    0
@@ -611,7 +546,7 @@ times (256 - 64) db 0
 
     R4_DS_LOAD_B128      70, 79, 0
     R4_S_WAIT_DSCNT      0
-    N80_FWHT128          70, 88, 1, 67
+    STQ_PF_FWHT128       70, 88, 1, 67
     R4_V_MUL_F32_E32     70, R_VSRC(70), 84
     R4_V_MUL_F32_E32     71, R_VSRC(71), 85
     R4_V_MUL_F32_E32     72, R_VSRC(72), 86
@@ -630,7 +565,7 @@ times (256 - 64) db 0
 
     R4_DS_LOAD_B128      70, 79, 4096
     R4_S_WAIT_DSCNT      0
-    N80_FWHT128          70, 88, 1, 67
+    STQ_PF_FWHT128       70, 88, 1, 67
     R4_V_MUL_F32_E32     70, R_VSRC(70), 84
     R4_V_MUL_F32_E32     71, R_VSRC(71), 85
     R4_V_MUL_F32_E32     72, R_VSRC(72), 86
