@@ -24,7 +24,8 @@ V_NOP = struct.pack("<I", 0x7E000000)
 def sections(b):
     off, (size, n, names) = struct.unpack_from("<Q", b, 40)[0], struct.unpack_from("<HHH", b, 58)
     h = [struct.unpack_from("<IIQQQQIIQQ", b, off + i * size) for i in range(n)]
-    return {b[h[names][4] + s[0] :].split(b"\0", 1)[0].decode(): s for s in h}
+    by_name = {b[h[names][4] + s[0] :].split(b"\0", 1)[0].decode(): s for s in h}
+    return by_name, h
 
 
 def loaded(b):
@@ -40,10 +41,34 @@ def loaded(b):
     return h.hexdigest()
 
 
+def tiled_weights(b, sections):
+    """Find the hidden absolute layout marker in the static symbol table."""
+    tables = [s for s in sections if s[1] == 2]  # SHT_SYMTAB
+    if len(tables) != 1:
+        return False
+    table = tables[0]
+    if table[9] != 24 or table[5] % 24 or table[6] >= len(sections):
+        return False
+    names = sections[table[6]]  # sh_link
+    if names[1] != 3 or names[4] + names[5] > len(b) or table[4] + table[5] > len(b):
+        return False
+    strings = b[names[4] : names[4] + names[5]]
+    symbols = b[table[4] : table[4] + table[5]]
+    if not strings.endswith(b"\0"):
+        return False
+    found = []
+    for name, _, other, index, value, _ in struct.iter_unpack("<IBBHQQ", symbols):
+        if name >= len(strings):
+            return False
+        if strings.startswith(b"step1_weights_16x16\0", name):
+            found.append((other & 3, index, value))
+    return found == [(2, 0xFFF1, 1)]  # STV_HIDDEN, SHN_ABS, 1
+
+
 def check(path):
     b, bad = open(path, "rb").read(), []  # noqa: SIM115
     copy = "_copy" in os.path.basename(path)
-    s = sections(b)
+    s, headers = sections(b)
     text = b[s[".text"][4] : s[".text"][4] + s[".text"][5]]
     note = b[s[".note"][4] : s[".note"][4] + s[".note"][5]]
     lds, scratch, args = struct.unpack_from("<III", b, s[".rodata"][4])
@@ -64,6 +89,8 @@ def check(path):
     gaps = [o for o in t if text[o + 12 : o + 16] != V_NOP]
     if gaps:
         bad.append(f"no v_nop behind {len(gaps)} tensor instructions, first at {gaps[0]:#x}")
+    if not copy and not tiled_weights(b, headers):
+        bad.append("missing or invalid step1_weights_16x16 symbol")
     if not t and not copy:
         bad.append("no tensor instruction found")
     return loaded(b), bad, f"{len(text):,} B of code, scratch 0, {len(t)} tensor instructions with v_nop"

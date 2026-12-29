@@ -21,10 +21,10 @@ enum { NL = 40, ACT = 768, HID = 5120, STAGE = HID*2048, CHUNK = 16 << 20, HEAD_
 enum { RAW, HOST, COLS, F32, HILO, GATEF, SHARED, EXPERT, HEAD, EGATE, ZERO, ROPE, TILE };
 typedef struct { char *name; const uint8_t *p; size_t n; } Ten;
 typedef struct { void *m; size_t n; } Map;
-typedef struct { int kind, rank; uint64_t d[4]; const uint8_t *s[6]; size_t n, a, b; } Job;
+typedef struct { int kind, rank, draft; uint64_t d[4]; const uint8_t *s[6]; size_t n, a, b; } Job;
 typedef struct {
     const Step1PackOpt *o; int dry, bad, nl; unsigned ranks; char *err; size_t cap;
-    Ten *ten; size_t nten, cten; Map *map; size_t nmap; Job *job; size_t njob, cjob; uint64_t dev[4]; size_t tiled, ntiled;
+    Ten *ten; size_t nten, cten; Map *map; size_t nmap; Job *job; size_t njob, cjob; uint64_t dev[4]; size_t tiled[2], ntiled[2];
 } P;
 static void fail(P *p, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void fail(P *p, const char *fmt, ...) {                                               /* the first error is kept; safe in threads */
@@ -93,9 +93,9 @@ static void copy(At *a, const char *k, const uint8_t *s, size_t n) { raw(a->p, R
 static void two(At *a, const char *k, const uint8_t *x, size_t nx, const uint8_t *y, size_t ny) { uint64_t d = key(a, k, nx + ny); raw(a->p, RAW, a->r, d, x, nx); raw(a->p, RAW, a->r, d + nx, y, ny); }
 static void cols(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t from, size_t n) { Job *j; uint64_t d = key(a, k, rows*n); if (a->p->bad) return; j = job(a->p, COLS, a->r); j->d[0] = d; j->s[0] = s + from; j->n = rows; j->a = row; j->b = n; }
 /* one weight [N][K], the rows from x (stride row) and, for wqkv, y: preshuffled or as before. Whole 16-row bands, so two parts are two jobs. */
-static int shuf(const At *a) { return a->p->o->tile16 && a->l < NL; }
-static void tile(At *a, uint64_t d, const uint8_t *s, size_t rows, size_t row, size_t n) { if (a->p->bad) return; Job *j = job(a->p, TILE, a->r); j->d[0] = d; j->s[0] = s; j->n = rows; j->a = row; j->b = n; }
-static void weight(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t n) { uint64_t d = key(a, k, rows*n); a->p->ntiled++; tile(a, d, s, rows, row, n); }
+static int shuf(const At *a) { return a->l < NL ? a->p->o->tile16 : a->p->o->draft_tile16; }
+static void tile(At *a, uint64_t d, const uint8_t *s, size_t rows, size_t row, size_t n) { if (a->p->bad) return; Job *j = job(a->p, TILE, a->r); j->draft = a->l >= NL; j->d[0] = d; j->s[0] = s; j->n = rows; j->a = row; j->b = n; }
+static void weight(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t n) { uint64_t d = key(a, k, rows*n); a->p->ntiled[a->l >= NL]++; tile(a, d, s, rows, row, n); }
 static void f32(At *a, const char *k, const uint8_t *s, size_t n, size_t pad) { uint64_t d = key(a, k, pad*4); if (a->p->bad) return; Job *j = job(a->p, F32, a->r); j->d[0] = d; j->s[0] = s; j->a = n; j->n = pad; }
 static void hyper(At *a, const char *pre, const char *kind) {                                /* residual mix: f32 = hi + lo, both bf16 */
     P *p = a->p; char h[8], l[8], s[8], b[8]; snprintf(h, 8, "%sfnh", pre); snprintf(l, 8, "%sfnl", pre); snprintf(s, 8, "%shsc", pre); snprintf(b, 8, "%shbs", pre);
@@ -112,7 +112,7 @@ static void layer(At *a) {
     /* attention: q_lora rows then kv rows, whole; heads 16 r .. + 15; output groups 2 r, 2 r + 1; their columns of the last projection */
     const uint8_t *qa = G(1280*HID, "attn.wq_a.weight"), *kv = G(512*HID, "attn.wkv.weight");
     if (!shuf(a)) two(a, "wqkv", qa, 1280*HID, kv, 512*HID);
-    else { uint64_t dk = key(a, "wqkv", 1792*HID); p->ntiled++; tile(a, dk, qa, 1280, HID, HID); tile(a, dk + 1280*HID, kv, 512, HID, HID); }
+    else { uint64_t dk = key(a, "wqkv", 1792*HID); p->ntiled[a->l >= NL]++; tile(a, dk, qa, 1280, HID, HID); tile(a, dk + 1280*HID, kv, 512, HID, HID); }
     two(a, "wqkv_s", G(40*160, "attn.wq_a.scale"), 40*160, G(16*160, "attn.wkv.scale"), 16*160);
     const uint8_t *q = G(32768*1280, "attn.wq_b.weight"), *qs = G(1024*40, "attn.wq_b.scale"), *g = G(8192*4096, "attn.wo_a.weight"), *gs = G(256*128, "attn.wo_a.scale"), *k = G(256, "attn.attn_sink");
     if (p->bad) return;
@@ -254,12 +254,12 @@ static void put(P *p, const Job *j, const Out *o, int n, uint8_t *t) {
     }
     if (j->kind == TILE && !__atomic_load_n(&p->bad, __ATOMIC_RELAXED)) {
         const size_t b = tile_bad(j, t); if (b) fail(p, "rank %d: preshuffled weight at %p: %zu parts read back differ from the checkpoint", j->rank, (void *)(uintptr_t)j->d[0], b);
-        __atomic_fetch_add(&p->tiled, j->n*j->b, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&p->tiled[j->draft], j->n*j->b, __ATOMIC_RELAXED);
     }
 }
 static void work(P *p) {
     const int nt = p->o->threads > 0 ? p->o->threads : omp_get_max_threads(); size_t done = 0, sum = 0, all = 0; struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    const size_t room_ = p->o->tile16 ? 2*(size_t)STAGE : STAGE; uint8_t *t = NULL; if (posix_memalign((void **)&t, 4096, (size_t)nt*room_)) { fail(p, "host memory"); return; }
+    const size_t room_ = (p->o->tile16 || p->o->draft_tile16) ? 2*(size_t)STAGE : STAGE; uint8_t *t = NULL; if (posix_memalign((void **)&t, 4096, (size_t)nt*room_)) { fail(p, "host memory"); return; }
     if (p->o->mem.write_threads) {
         #pragma omp parallel for num_threads(nt) schedule(dynamic, 1) reduction(+: sum)
         for (size_t i = 0; i < p->njob; i++) {
@@ -277,11 +277,17 @@ static void work(P *p) {
         free(o); free(n);
     }
     free(t); clock_gettime(CLOCK_MONOTONIC, &b); double s = (double)(b.tv_sec - a.tv_sec) + 1e-9*(double)(b.tv_nsec - a.tv_nsec); if (!p->bad) say(p, "weights written: %.2f GB in %.1f s, %d threads", (double)all/1e9, s, nt);
-    if (!p->bad && p->o->tile16) say(p, "preshuffled (16, 16): %zu weights of the target layers, %.2f GB, read back and equal to the checkpoint", p->ntiled, (double)p->tiled/1e9);
+    for (int d = 0; !p->bad && d < 2; ++d)
+        if (p->ntiled[d]) say(p, "preshuffled (16, 16): %zu weights of the %s layers, %.2f GB, read back and equal to the checkpoint",
+                              p->ntiled[d], d ? "draft" : "target", (double)p->tiled[d]/1e9);
 }
 static int run(const Step1PackOpt *o, Step1PackRank *out, int dry, uint64_t dev[4], char *err, size_t cap) {
     P p = {.o = o, .dry = dry, .err = err, .cap = cap}; if (err && cap) *err = 0;
     if (!o) { if (err && cap) snprintf(err, cap, "no options"); return -1; }
+    if ((unsigned)o->tile16 > 1 || (unsigned)o->draft_tile16 > 1) {
+        fail(&p, "invalid target or draft weight layout");
+        return -1;
+    }
     p.ranks = o->ranks ? o->ranks : 15; p.nl = o->layers ? o->layers : NL;
     if (p.ranks > 15 || p.nl < 1 || p.nl > NL) fail(&p, "ranks %x, layers %d", p.ranks, p.nl);
     else if (o->rope_rows < 16 || o->rope_rows > 1 << 24) fail(&p, "%llu RoPE rows", (unsigned long long)o->rope_rows);
