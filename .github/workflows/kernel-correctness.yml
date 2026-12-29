@@ -8,7 +8,10 @@
 # Runner: an MI355X with access to /dev/kfd and /dev/dri, NASM >= 2.16.03, GNU binutils, make,
 # python3 with venv, and ROCm LLVM at /opt/rocm/llvm/bin (or the ROCM_LLVM repository variable).
 # With several GPUs per machine, register one runner per GPU and set PLASM_KFD_NODE in each
-# runner's environment.
+# runner's environment. A PR runs its own copy of this file and its own code on the runner, so
+# start each runner in its own container with `docker run --rm` and register it with
+# `config.sh --ephemeral`: it takes one job and exits, and Docker deletes the container. Also set
+# Settings > Actions > General to require approval for workflows from all external contributors.
 name: kernel correctness
 
 on:
@@ -40,7 +43,8 @@ concurrency:
 
 jobs:
   gfx950:
-    # Pull requests from forks never reach the self-hosted runners.
+    # Skips PRs from forks. A fork can remove this line in its own copy of the file, so the approval
+    # setting above is what keeps unreviewed fork code off the runner.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Self-hosted MI355X runners: add their labels here once the runners are registered.
     runs-on: self-hosted
