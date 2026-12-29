@@ -118,8 +118,9 @@
 
 ; Runtime limits
 %define Q38_DEFAULT_MAX_SEQ         8192
-%define Q38_DEFAULT_PF_CHUNK        64
-%define Q38_MAX_PF_CHUNK            64
+%define Q38_DEFAULT_PF_CHUNK        256
+%define Q38_MAX_PF_CHUNK            256
+%define Q38_MAX_MOE_WORK            1024
 %define Q38_KARG_SLOTS              2048
 %define Q38_KARG_STRIDE             256
 %define Q38_MAX_SHARDS              256
@@ -315,8 +316,24 @@ struc Q38PleTable
     .hits:              resq 1                  ; +0x160
     .misses:            resq 1                  ; +0x168
     .eos_id:            resd 1                  ; +0x170 248044
-    ._pad:              resd 1                  ; +0x174
-endstruc                                        ; 0x178 = 376 bytes
+    .uring_fd:          resd 1                  ; +0x174 io_uring fd (-1 if disabled)
+    .uring_sq_ring:     resq 1                  ; +0x178
+    .uring_sq_ring_sz:  resq 1                  ; +0x180
+    .uring_cq_ring:     resq 1                  ; +0x188
+    .uring_cq_ring_sz:  resq 1                  ; +0x190
+    .uring_sqes:        resq 1                  ; +0x198
+    .uring_sqes_sz:     resq 1                  ; +0x1A0
+    .uring_sq_head:     resq 1                  ; +0x1A8
+    .uring_sq_tail:     resq 1                  ; +0x1B0
+    .uring_sq_array:    resq 1                  ; +0x1B8
+    .uring_cq_head:     resq 1                  ; +0x1C0
+    .uring_cq_tail:     resq 1                  ; +0x1C8
+    .uring_cqes:        resq 1                  ; +0x1D0
+    .uring_sq_mask:     resd 1                  ; +0x1D8
+    .uring_cq_mask:     resd 1                  ; +0x1DC
+    .batch_buf:         resq 1                  ; +0x1E0 mmap scratch for batched io_uring reads
+    .batch_buf_sz:      resq 1                  ; +0x1E8
+endstruc                                        ; 0x1F0 = 496 bytes
 
 ; ============================================================================
 ; Q38InitCfg (128 bytes) - Engine configuration passed to q38_ctx_init
@@ -340,7 +357,8 @@ struc Q38InitCfg
     .split_layer:       resd 1                  ; +0x48 default 24
     .ple_cache_rows:    resd 1                  ; +0x4C power of 2 (default 65536)
     .force_stream:      resd 1                  ; +0x50 1=force WsEngine even if resident fits
-    ._pad:              resb 44
+    .mtp_depth:         resd 1                  ; +0x54 speculative MTP verify depth (0=off, 1..3)
+    ._pad:              resb 40
 endstruc                                        ; 128 bytes
 
 ; ============================================================================

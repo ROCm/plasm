@@ -23,14 +23,15 @@
 ;      p0=scores, p1=idx_q_out, p2=idx_k_pooled
 ;   3: qsa_topk512             (block=256, grid=B*256, lds=4096)
 ;      p0=sel_blocks, p1=scores
-;   4: gqa_qsa_attn_gate       (block=32, grid=B*24*32, lds=0)
+;   4: gqa_qsa_attn_gate       (block=256, grid=B*24*256, lds=8704)
+;      8-wave Split-KV per (b, qh) with exact LDS online-softmax merge
 ;      p0=attn_out, p1=q_out, p2=q_gate_in, p3=k_cache, p4=v_cache, p5=sel_blocks
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
 %include "stq_isa.inc"
 
-RDNA4_KERNEL_DESC 256, 96, 4096, 48, 0, 0x80
+RDNA4_KERNEL_DESC 256, 96, 8704, 48, 0, 0x80
 times (256 - 64) db 0
 
 ; Wave32 sum butterfly of VGPR %1 using scratch %2, %3, v1=lane
@@ -454,7 +455,8 @@ times (256 - 64) db 0
 ; ============================================================================
 .mode2_qsa_score:
     ; n_wgs_per_tok = (nv_max + 127) >> 7
-    R4_S_ADD_CO_U32      28, 25, R_IMM(127)
+    R4_S_MOV_B32_LIT     28, 127
+    R4_S_ADD_CO_U32      28, 25, 28
     R4_S_LSHR_B32        28, 28, R_IMM(7)
     R4_S_MOV_B32         29, R_IMM(0)               ; b
     R4_S_MOV_B32         30, 2                      ; blk_wg
@@ -502,16 +504,17 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     14, R_IMM(0)               ; h3
     R4_V_LSHLREV_B32_E32 3, R_IMM(8), 2             ; v3 = blk * 256 (byte off in pooled)
     R4_S_MOV_B32         36, R_IMM(0)               ; l = 0..31 (offset = l*4)
+    R4_S_MOV_B32_LIT     44, 128                    ; loop bound
 .m2_dim_lp:
     R4_GLOBAL_LOAD_B32   16, 3, 8, 0                ; k_pk0 = {l, l+32}
     R4_GLOBAL_LOAD_B32   17, 3, 8, 128              ; k_pk1 = {l+64, l+96}
-    ; Scalar load idx_q[b, h, l + k*32] for h=0..3 (uniform across WG)
-    R4_S_ADD_CO_U32      37, 6, 36
-    R4_S_ADD_CO_CI_U32   38, 7, R_IMM(0)
-    R4_S_LOAD_B32        40, 37, 0                  ; h0 l
-    R4_S_LOAD_B32        41, 37, 128                ; h0 l+32
-    R4_S_LOAD_B32        42, 37, 256                ; h0 l+64
-    R4_S_LOAD_B32        43, 37, 384                ; h0 l+96
+    ; Scalar load idx_q[b, h, l + k*32] for h=0..3 (uniform across WG, even pair s[38:39])
+    R4_S_ADD_CO_U32      38, 6, 36
+    R4_S_ADD_CO_CI_U32   39, 7, R_IMM(0)
+    R4_S_LOAD_B32        40, 38, 0                  ; h0 l
+    R4_S_LOAD_B32        41, 38, 128                ; h0 l+32
+    R4_S_LOAD_B32        42, 38, 256                ; h0 l+64
+    R4_S_LOAD_B32        43, 38, 384                ; h0 l+96
     R4_S_WAIT_LOADCNT    0
     R4_S_WAIT_KMCNT      0
     ; Unpack k0..k3 in v20..v23
@@ -524,30 +527,30 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    11, 42, 22
     R4_V_FMAC_F32_E32    11, 43, 23
 
-    R4_S_LOAD_B32        40, 37, 512                ; h1
-    R4_S_LOAD_B32        41, 37, 640
-    R4_S_LOAD_B32        42, 37, 768
-    R4_S_LOAD_B32        43, 37, 896
+    R4_S_LOAD_B32        40, 38, 512                ; h1
+    R4_S_LOAD_B32        41, 38, 640
+    R4_S_LOAD_B32        42, 38, 768
+    R4_S_LOAD_B32        43, 38, 896
     R4_S_WAIT_KMCNT      0
     R4_V_FMAC_F32_E32    12, 40, 20
     R4_V_FMAC_F32_E32    12, 41, 21
     R4_V_FMAC_F32_E32    12, 42, 22
     R4_V_FMAC_F32_E32    12, 43, 23
 
-    R4_S_LOAD_B32        40, 37, 1024               ; h2
-    R4_S_LOAD_B32        41, 37, 1152
-    R4_S_LOAD_B32        42, 37, 1280
-    R4_S_LOAD_B32        43, 37, 1408
+    R4_S_LOAD_B32        40, 38, 1024               ; h2
+    R4_S_LOAD_B32        41, 38, 1152
+    R4_S_LOAD_B32        42, 38, 1280
+    R4_S_LOAD_B32        43, 38, 1408
     R4_S_WAIT_KMCNT      0
     R4_V_FMAC_F32_E32    13, 40, 20
     R4_V_FMAC_F32_E32    13, 41, 21
     R4_V_FMAC_F32_E32    13, 42, 22
     R4_V_FMAC_F32_E32    13, 43, 23
 
-    R4_S_LOAD_B32        40, 37, 1536               ; h3
-    R4_S_LOAD_B32        41, 37, 1664
-    R4_S_LOAD_B32        42, 37, 1792
-    R4_S_LOAD_B32        43, 37, 1920
+    R4_S_LOAD_B32        40, 38, 1536               ; h3
+    R4_S_LOAD_B32        41, 38, 1664
+    R4_S_LOAD_B32        42, 38, 1792
+    R4_S_LOAD_B32        43, 38, 1920
     R4_S_WAIT_KMCNT      0
     R4_V_FMAC_F32_E32    14, 40, 20
     R4_V_FMAC_F32_E32    14, 41, 21
@@ -556,7 +559,7 @@ times (256 - 64) db 0
 
     R4_V_ADD_NC_U32_E32  3, R_IMM(4), 3
     R4_S_ADD_CO_U32      36, 36, R_IMM(4)
-    R4_S_CMP_LT_U32      36, R_IMM(128)
+    R4_S_CMP_LT_U32      36, 44
     R4_S_CBRANCH_SCC1    .m2_dim_lp
 
     ; ReLU + sum over 4 heads * (1/sqrt(128))
@@ -608,16 +611,12 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 0             ; v2 = tid * 4
     R4_S_MOV_B32_LIT     35, 0x80000000
     R4_S_MOV_B32_LIT     36, 0xFFFFFFFF
+    R4_S_MOV_B32_LIT     43, 255                    ; digit mask 0xFF
+    R4_S_MOV_B32_LIT     48, 1024                   ; 256 * 4 bytes
 
 .m3_pass:
-    ; Clear LDS hist[0..255]
-    R4_V_MOV_B32_E32     3, R_IMM(0)
-    R4_DS_STORE_B32      2, 3, 0
-    R4_S_WAIT_DSCNT      0
-    R4_S_BARRIER
-
-    ; Scan scores[0..nv_b-1] in 256-wide chunks: each thread stores digit (0..255) or 0xFFFFFFFF to LDS+0x400,
-    ; then lane 0 updates LDS hist[0..255] with zero LDS atomics (100% gfx1201 + gfx1151 clean).
+    ; Parallel 256-thread histogram: thread tid owns digit d=tid, accumulates count in v14
+    R4_V_MOV_B32_E32     14, R_IMM(0)               ; hist[tid] = 0
     R4_S_MOV_B32         42, R_IMM(0)               ; base = 0
     R4_S_MOV_B32_LIT     39, 256
 .m3_scan:
@@ -636,7 +635,7 @@ times (256 - 64) db 0
     ; Check (ordinal & prefix_mask) == prefix
     R4_V_AND_B32_E32     7, 32, 6
     R4_V_LSHRREV_B32_E32 9, 34, 6
-    R4_V_AND_B32_E32     9, R_IMM(255), 9
+    R4_V_AND_B32_E32     9, 43, 9
     R4_V_CMP_EQ_U32_E32  31, 7
     R4_V_CNDMASK_B32_E32 8, R_VSRC(8), 9            ; digit if match else 0xFFFFFFFF
 .m3_scan_st:
@@ -645,32 +644,35 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
-    R4_S_AND_SAVEEXEC_B32 37, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .m3_scan_nx
-    R4_V_MOV_B32_E32     10, R_IMM(0)               ; j = 0..255
+    ; All 256 threads count occurrences of their own digit (v0) across 256 LDS entries (4x unrolled broadcast)
+    R4_S_MOV_B32         44, R_IMM(0)               ; byte_off = 0..1008 step 16
 .m3_hist_lp:
-    R4_V_LSHLREV_B32_E32 11, R_IMM(2), 10
-    R4_DS_LOAD_B32       12, 11, 0x400              ; digit
+    R4_V_MOV_B32_E32     11, 44
+    R4_DS_LOAD_B32       20, 11, 0x400
+    R4_DS_LOAD_B32       21, 11, 0x404
+    R4_DS_LOAD_B32       22, 11, 0x408
+    R4_DS_LOAD_B32       23, 11, 0x40C
     R4_S_WAIT_DSCNT      0
-    R4_V_CMP_EQ_U32_E32  36, 12                     ; digit == 0xFFFFFFFF?
-    R4_S_CBRANCH_VCCNZ   .m3_hist_nx
-    R4_V_LSHLREV_B32_E32 13, R_IMM(2), 12
-    R4_DS_LOAD_B32       14, 13, 0
-    R4_S_WAIT_DSCNT      0
-    R4_V_ADD_NC_U32_E32  14, R_IMM(1), 14
-    R4_DS_STORE_B32      13, 14, 0
-    R4_S_WAIT_DSCNT      0
-.m3_hist_nx:
-    R4_V_ADD_NC_U32_E32  10, R_IMM(1), 10
-    R4_V_CMP_GT_U32_E32  39, 10
-    R4_S_CBRANCH_VCCNZ   .m3_hist_lp
-.m3_scan_nx:
-    R4_S_MOV_B32         S_EXEC_LO, 37
+%assign _r 20
+%rep 4
+    R4_V_ADD_NC_U32_E32  15, R_IMM(1), 14
+    R4_V_CMP_EQ_U32_E32  R_VSRC(0), _r
+    R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
+%assign _r (_r + 1)
+%endrep
+    R4_S_ADD_CO_U32      44, 44, R_IMM(16)
+    R4_S_CMP_LT_U32      44, 48
+    R4_S_CBRANCH_SCC1    .m3_hist_lp
+
     R4_S_BARRIER
     R4_S_ADD_CO_U32      42, 42, 39
     R4_S_CMP_LT_U32      42, 28
     R4_S_CBRANCH_SCC1    .m3_scan
+
+    ; Store completed hist[0..255] to LDS[0..1023]
+    R4_DS_STORE_B32      2, 14, 0
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
 
     ; Thread 0 walks hist[255..0] to find winning bin d (where cum + hist[d] >= need)
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
@@ -706,6 +708,7 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_V_READFIRSTLANE_B32 38, 10                   ; d
     R4_V_READFIRSTLANE_B32 33, 12                   ; need -= cum
+    R4_S_BARRIER                                    ; ensure all waves read LDS[0x400..0x404] before next pass writes LDS[0x400]
 
     R4_S_LSHL_B32        38, 38, 34
     R4_S_OR_B32          31, 31, 38                 ; prefix |= d << shift
@@ -748,16 +751,38 @@ times (256 - 64) db 0
 .m3_chk_st:
     R4_S_MOV_B32         S_EXEC_LO, 37
     R4_DS_STORE_B32      2, 8, 0
+    ; Record per-wave nonzero mask at LDS[0x408 + wave*4] so lane 0 skips empty 32-blk waves
+    R4_V_CMP_NE_U32_E32  R_IMM(0), 8
+    R4_S_MOV_B32         44, S_VCC_LO
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
+    R4_S_AND_SAVEEXEC_B32 37, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m3_wmask_sk
+    R4_V_LSHRREV_B32_E32 17, R_IMM(5), 0
+    R4_V_LSHLREV_B32_E32 17, R_IMM(2), 17           ; wave * 4
+    R4_V_MOV_B32_E32     18, 44
+    R4_DS_STORE_B32      17, 18, 0x408
+.m3_wmask_sk:
+    R4_S_MOV_B32         S_EXEC_LO, 37
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; Lane 0 emits matching blocks in ascending order (at most 256 LDS reads, fast)
+    ; Lane 0 emits matching blocks in ascending order, skipping empty 32-element waves
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
     R4_S_AND_SAVEEXEC_B32 37, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .m3_chk_next
-    R4_V_MOV_B32_E32     10, R_IMM(0)               ; j = 0..255
     R4_V_MOV_B32_E32     11, 40                     ; out_pos
     R4_V_MOV_B32_E32     12, 41                     ; eq_rem
+    R4_S_MOV_B32         44, R_IMM(0)               ; w = 0..7
+.m3_emit_wlp:
+    R4_V_MOV_B32_E32     17, 44
+    R4_V_LSHLREV_B32_E32 17, R_IMM(2), 17
+    R4_DS_LOAD_B32       18, 17, 0x408              ; wave_mask
+    R4_S_WAIT_DSCNT      0
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 18
+    R4_S_CBRANCH_VCCNZ   .m3_emit_wnx               ; empty wave -> skip 32 items!
+    R4_S_LSHL_B32        49, 44, R_IMM(5)           ; j0 = w * 32
+    R4_V_MOV_B32_E32     10, 49                     ; j = j0..j0+31
+    R4_S_ADD_CO_U32      49, 49, R_IMM(32)          ; j_end = j0 + 32
 .m3_emit_lp:
     R4_V_LSHLREV_B32_E32 13, R_IMM(2), 10
     R4_DS_LOAD_B32       14, 13, 0                  ; flag
@@ -776,8 +801,12 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  11, R_IMM(1), 11           ; out_pos++
 .m3_emit_nx:
     R4_V_ADD_NC_U32_E32  10, R_IMM(1), 10
-    R4_V_CMP_GT_U32_E32  39, 10
+    R4_V_CMP_GT_U32_E32  49, 10
     R4_S_CBRANCH_VCCNZ   .m3_emit_lp
+.m3_emit_wnx:
+    R4_S_ADD_CO_U32      44, 44, R_IMM(1)
+    R4_S_CMP_LT_U32      44, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .m3_emit_wlp
     R4_V_MOV_B32_E32     13, R_IMM(0)
     R4_DS_STORE_B32      13, 11, 0x400
     R4_DS_STORE_B32      13, 12, 0x404
@@ -797,10 +826,17 @@ times (256 - 64) db 0
     R4_S_BRANCH          .done
 
 ; ============================================================================
-; mode 4: gqa_qsa_attn_gate (block=32, grid=B*24*32, lds=0)
+; mode 4: gqa_qsa_attn_gate (block=256 = 8 Wave32s, grid=B*24*256, lds=8704)
 ;   24 Q / 2 KV, head_dim=256 (8 dims/lane), scale=0.0625f, output * sigmoid(gate)
+;   8-way Split-KV inside 1 WG: wave w=0..7 processes striped KV tokens/blocks,
+;   then merges exact (m, l, acc[0..7]) in LDS before multiplying by sigmoid(gate).
+;   LDS layout: +0x000: m[8], +0x020: l[8], +0x040: acc[8][8][32] (8192 B)
 ; ============================================================================
 .mode4_gqa_attn:
+    ; s48 = wave (0..7)
+    R4_V_LSHRREV_B32_E32 2, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 48, 2
+
     ; b = tgid / 24, qh = tgid % 24, kh = (qh >= 12) ? 1 : 0
     R4_S_MOV_B32         28, R_IMM(0)               ; b
     R4_S_MOV_B32         29, 2                      ; qh
@@ -869,23 +905,26 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      37, 36                     ; 512 < nv?
     R4_S_CBRANCH_SCC1    .m4_qsa_sparse
 
-    ; --- Dense causal loop: t = 0..pos ---
-    R4_S_MOV_B32         38, R_IMM(0)               ; t = 0
+    ; --- Dense striped loop: t = wave, wave+8, ... < pos + 1 ---
+    R4_S_MOV_B32         38, 48                     ; t = wave (0..7)
     R4_S_ADD_CO_U32      39, 31, R_IMM(1)           ; t_end = pos + 1
-    R4_S_MOV_B32         40, 10
-    R4_S_MOV_B32         41, 11                     ; k_ptr
-    R4_S_MOV_B32         42, 12
-    R4_S_MOV_B32         43, 13                     ; v_ptr
-    R4_S_MOV_B32_LIT     44, 512
+    R4_S_CMP_LT_U32      38, 39
+    R4_S_CBRANCH_SCC0    .m4_merge_lds
+    R4_S_LSHL_B32        33, 38, R_IMM(9)           ; wave * 512
+    R4_S_ADD_CO_U32      40, 10, 33
+    R4_S_ADD_CO_CI_U32   41, 11, R_IMM(0)           ; k_ptr
+    R4_S_ADD_CO_U32      42, 12, 33
+    R4_S_ADD_CO_CI_U32   43, 13, R_IMM(0)           ; v_ptr
+    R4_S_MOV_B32_LIT     44, 4096                   ; step = 8 * 512 B
+    R4_S_MOV_B32         49, R_IMM(8)               ; t_step = 8
 .m4_dense_lp:
 %assign _k 0
 %rep 4
-    R4_GLOBAL_LOAD_B32   (26 + _k), 3, 40, (_k * 128) ; K BF16x2
-    R4_GLOBAL_LOAD_B32   (30 + _k), 3, 42, (_k * 128) ; V BF16x2
+    R4_GLOBAL_LOAD_B32   (26 + _k), 3, 40, (_k * 128)
+    R4_GLOBAL_LOAD_B32   (30 + _k), 3, 42, (_k * 128)
 %assign _k (_k + 1)
 %endrep
     R4_S_WAIT_LOADCNT    0
-    ; Dot(Q, K)
     R4_V_MOV_B32_E32     34, R_IMM(0)
 %assign _k 0
 %rep 4
@@ -895,18 +934,17 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    34, R_VSRC(9 + _k*2), 36
 %assign _k (_k + 1)
 %endrep
-    W32_SUM              34, 35, 36                 ; v34 = score
-    ; Online softmax update
-    R4_V_MAX_NUM_F32_E32 35, R_VSRC(24), 34         ; m_new
-    R4_V_SUB_F32_E32     36, R_VSRC(24), 35         ; m - m_new
+    W32_SUM              34, 35, 36
+    R4_V_MAX_NUM_F32_E32 35, R_VSRC(24), 34
+    R4_V_SUB_F32_E32     36, R_VSRC(24), 35
     R4_V_MUL_F32_LIT     36, 0x3FB8AA3B, 36
-    R4_V_EXP_F32_E32     36, R_VSRC(36)             ; alpha
-    R4_V_SUB_F32_E32     37, R_VSRC(34), 35         ; score - m_new
+    R4_V_EXP_F32_E32     36, R_VSRC(36)
+    R4_V_SUB_F32_E32     37, R_VSRC(34), 35
     R4_V_MUL_F32_LIT     37, 0x3FB8AA3B, 37
-    R4_V_EXP_F32_E32     37, R_VSRC(37)             ; p
-    R4_V_MOV_B32_E32     24, R_VSRC(35)             ; m = m_new
+    R4_V_EXP_F32_E32     37, R_VSRC(37)
+    R4_V_MOV_B32_E32     24, R_VSRC(35)
     R4_V_MUL_F32_E32     25, R_VSRC(25), 36
-    R4_V_ADD_F32_E32     25, R_VSRC(25), 37         ; l_sum = l_sum*alpha + p
+    R4_V_ADD_F32_E32     25, R_VSRC(25), 37
 %assign _k 0
 %rep 4
     R4_V_LSHLREV_B32_E32 35, R_IMM(16), (30 + _k)
@@ -921,34 +959,33 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   41, 41, R_IMM(0)
     R4_S_ADD_CO_U32      42, 42, 44
     R4_S_ADD_CO_CI_U32   43, 43, R_IMM(0)
-    R4_S_ADD_CO_U32      38, 38, R_IMM(1)
+    R4_S_ADD_CO_U32      38, 38, 49
     R4_S_CMP_LT_U32      38, 39
     R4_S_CBRANCH_SCC1    .m4_dense_lp
-    R4_S_BRANCH          .m4_finalize
+    R4_S_BRANCH          .m4_merge_lds
 
-    ; --- QSA sparse loop: 512 selected blocks (x4 tokens) + tail (nv*4..pos) ---
+    ; --- QSA sparse loop: wave w processes bi = w, w+8, ... < 512; wave 0 handles tail ---
 .m4_qsa_sparse:
-    ; sel_blocks[b] = p5 + b * 2048
     R4_S_LSHL_B32        32, 28, R_IMM(11)
     R4_S_ADD_CO_U32      14, 14, 32
     R4_S_ADD_CO_CI_U32   15, 15, R_IMM(0)
-    R4_S_MOV_B32         38, R_IMM(0)               ; bi = 0..511
+    R4_S_MOV_B32         38, 48                     ; bi = wave
     R4_S_MOV_B32_LIT     44, 512
 .m4_qsa_blk_lp:
     R4_S_LSHL_B32        32, 38, R_IMM(2)
-    R4_S_ADD_CO_U32      33, 14, 32
-    R4_S_ADD_CO_CI_U32   34, 15, R_IMM(0)
-    R4_S_LOAD_B32        35, 33, 0                  ; blk = sel_blocks[b, bi]
+    R4_S_ADD_CO_U32      32, 14, 32
+    R4_S_ADD_CO_CI_U32   33, 15, R_IMM(0)
+    R4_S_LOAD_B32        35, 32, 0
     R4_S_WAIT_KMCNT      0
-    R4_S_LSHL_B32        35, 35, R_IMM(2)           ; t0 = blk * 4
-    R4_S_LSHL_B32        33, 35, R_IMM(9)           ; t0 * 512
+    R4_S_LSHL_B32        35, 35, R_IMM(2)
+    R4_S_LSHL_B32        33, 35, R_IMM(9)
     R4_S_LSHR_B32        34, 35, R_IMM(23)
     R4_S_ADD_CO_U32      40, 10, 33
     R4_S_ADD_CO_CI_U32   41, 11, 34
     R4_S_ADD_CO_U32      42, 12, 33
     R4_S_ADD_CO_CI_U32   43, 13, 34
 
-    R4_S_MOV_B32         39, R_IMM(4)               ; 4 tokens in block
+    R4_S_MOV_B32         39, R_IMM(4)
 .m4_qsa_t_lp:
 %assign _k 0
 %rep 4
@@ -995,22 +1032,104 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      39, R_IMM(0)
     R4_S_CBRANCH_SCC0    .m4_qsa_t_lp
 
-    R4_S_ADD_CO_U32      38, 38, R_IMM(1)
+    R4_S_ADD_CO_U32      38, 38, R_IMM(8)
     R4_S_CMP_LT_U32      38, 44
     R4_S_CBRANCH_SCC1    .m4_qsa_blk_lp
 
-    ; Tail loop: t = nv*4 .. pos (0..3 tokens)
-    R4_S_LSHL_B32        38, 36, R_IMM(2)           ; t_tail = nv * 4
-    R4_S_ADD_CO_U32      39, 31, R_IMM(1)           ; pos + 1
+    ; Tail loop (wave 0 only): t = nv*4 .. pos (0..3 tokens)
+    R4_S_CMP_EQ_U32      48, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .m4_merge_lds
+    R4_S_LSHL_B32        38, 36, R_IMM(2)
+    R4_S_ADD_CO_U32      39, 31, R_IMM(1)
     R4_S_CMP_LT_U32      38, 39
-    R4_S_CBRANCH_SCC0    .m4_finalize
+    R4_S_CBRANCH_SCC0    .m4_merge_lds
     R4_S_LSHL_B32        33, 38, R_IMM(9)
     R4_S_LSHR_B32        34, 38, R_IMM(23)
     R4_S_ADD_CO_U32      40, 10, 33
     R4_S_ADD_CO_CI_U32   41, 11, 34
     R4_S_ADD_CO_U32      42, 12, 33
     R4_S_ADD_CO_CI_U32   43, 13, 34
+    R4_S_MOV_B32         49, R_IMM(1)               ; t_step = 1, byte step = 512 (s44 already 512!)
     R4_S_BRANCH          .m4_dense_lp
+
+    ; --- Merge 8 waves in LDS -> Wave 0 computes exact global online softmax ---
+.m4_merge_lds:
+    ; Wave w lane 0 stores m_w @ LDS[w*4] and l_w @ LDS[32 + w*4]
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
+    R4_S_AND_SAVEEXEC_B32 37, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m4_sk_ml
+    R4_V_MOV_B32_E32     35, 48
+    R4_V_LSHLREV_B32_E32 35, R_IMM(2), 35           ; w * 4
+    R4_DS_STORE_B32      35, 24, 0
+    R4_DS_STORE_B32      35, 25, 32
+.m4_sk_ml:
+    R4_S_MOV_B32         S_EXEC_LO, 37
+
+    ; All 32 lanes of wave w store acc[0..7] @ LDS[64 + w*1024 + k*128 + lane*4]
+    R4_S_LSHL_B32        35, 48, R_IMM(10)          ; w * 1024
+    R4_V_ADD_NC_U32_E32  35, 35, 3                  ; w * 1024 + lane * 4
+%assign _k 0
+%rep 8
+    R4_DS_STORE_B32      35, (16 + _k), (64 + _k * 128)
+%assign _k (_k + 1)
+%endrep
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; Only wave 0 merges & writes final gated output
+    R4_S_CMP_EQ_U32      48, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .done
+
+    ; Compute m_global = max(m_0..m_7) in v24 (wave 0 already has m_0 in v24)
+    R4_V_MOV_B32_E32     39, R_IMM(0)               ; v39 = 0 for broadcast LDS loads
+%assign _w 1
+%rep 7
+    R4_DS_LOAD_B32       35, 39, (_w * 4)
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 24, R_VSRC(24), 35
+%assign _w (_w + 1)
+%endrep
+
+    ; Zero global l_sum (v25) and acc_global v[16:23], then accumulate w = 0..7
+    R4_V_MOV_B32_E32     25, R_IMM(0)
+%assign _k 0
+%rep 8
+    R4_V_MOV_B32_E32     (16 + _k), R_IMM(0)
+%assign _k (_k + 1)
+%endrep
+
+    R4_S_MOV_B32         38, R_IMM(0)               ; w = 0..7
+    R4_V_MOV_B32_E32     40, R_IMM(0)               ; 0.0f
+.m4_mrg_lp:
+    R4_V_MOV_B32_E32     35, 38
+    R4_V_LSHLREV_B32_E32 35, R_IMM(2), 35
+    R4_DS_LOAD_B32       36, 35, 0                  ; m_w
+    R4_DS_LOAD_B32       37, 35, 32                 ; l_w
+    R4_S_WAIT_DSCNT      0
+    ; scale_w = (l_w > 0) ? exp(m_w - m_global) : 0.0f
+    R4_V_SUB_F32_E32     36, R_VSRC(36), 24
+    R4_V_MUL_F32_LIT     36, 0x3FB8AA3B, 36
+    R4_V_EXP_F32_E32     36, R_VSRC(36)
+    R4_V_CMP_LT_F32_E32  R_VSRC(40), 37             ; 0.0f < l_w?
+    R4_V_CNDMASK_B32_E32 36, R_VSRC(40), 36         ; v36 = scale_w (0 if empty wave)
+    R4_V_FMAC_F32_E32    25, R_VSRC(37), 36         ; l_global += l_w * scale_w
+
+    R4_S_LSHL_B32        35, 38, R_IMM(10)          ; w * 1024
+    R4_V_ADD_NC_U32_E32  35, 35, 3                  ; w * 1024 + lane * 4
+%assign _k 0
+%rep 8
+    R4_DS_LOAD_B32       (26 + _k), 35, (64 + _k * 128)
+%assign _k (_k + 1)
+%endrep
+    R4_S_WAIT_DSCNT      0
+%assign _k 0
+%rep 8
+    R4_V_FMAC_F32_E32    (16 + _k), R_VSRC(26 + _k), 36
+%assign _k (_k + 1)
+%endrep
+    R4_S_ADD_CO_U32      38, 38, R_IMM(1)
+    R4_S_CMP_LT_U32      38, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .m4_mrg_lp
 
     ; --- Finalize: (acc / l_sum) * sigmoid(gate[b, qh, d]) -> attn_out[b, qh, d] ---
 .m4_finalize:

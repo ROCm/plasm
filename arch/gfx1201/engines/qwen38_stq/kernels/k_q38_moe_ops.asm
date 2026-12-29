@@ -20,7 +20,8 @@
 ;   +0x3C: u32 reserved
 ;
 ; Modes:
-;   mode 0: router_bf16_gemv   (block=128, grid=B*ceil((512+1)/4)*128 = B*129*128, lds=0)
+;   mode 0: router_bf16_gemv   (block=128, grid=ceil(B/8)*129*128, lds=0)
+;           8-token batched BF16 router GEMM (cuts router weight DRAM reads by 8x!)
 ;           p0=logits[B,512], p1=sh_gate_logit[B], p2=x[B,2560], p3=router_w_bf16[512,2560],
 ;           p4=sh_gate_w_bf16[2560]
 ;           Row 0..511 -> logits[b, row]; Row 512 -> sh_gate_logit[b]
@@ -89,14 +90,15 @@ times (256 - 64) db 0
     R4_S_BRANCH          .done
 
 ; ============================================================================
-; mode 0: router_bf16_gemv (block=128, 4 rows/WG, grid = B * 129 * 128)
+; mode 0: router_bf16_gemv (block=128, 4 rows/WG, 8 tokens/WG)
+;   grid = ceil(B/8) * 129 * 128
 ;   row 0..511 -> router_w[row, 2560], row 512 -> sh_gate_w[2560]
 ; ============================================================================
 .mode0_router_gemv:
     R4_V_LSHRREV_B32_E32 2, R_IMM(5), 0
     R4_V_READFIRSTLANE_B32 20, 2                    ; wave (0..3)
-    ; b = tgid / 129, rblk = tgid % 129
-    R4_S_MOV_B32         21, R_IMM(0)               ; b
+    ; b_blk = tgid / 129, rblk = tgid % 129
+    R4_S_MOV_B32         21, R_IMM(0)               ; b_blk
     R4_S_MOV_B32         22, 2                      ; rblk
     R4_S_MOV_B32_LIT     23, 129
 .m0_div:
@@ -113,12 +115,44 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      24, 25
     R4_S_CBRANCH_SCC0    .done
 
-    ; x[b] = p2 + b * 10240
-    R4_S_MOV_B32_LIT     25, 10240
-    R4_S_MUL_I32         26, 21, 25
-    R4_S_MUL_HI_U32      27, 21, 25
+    ; b0 = b_blk * 8; nb = min(8, B - b0)
+    R4_S_LSHL_B32        21, 21, R_IMM(3)           ; s21 = b0
+    R4_S_CMP_LT_U32      21, 14
+    R4_S_CBRANCH_SCC0    .done
+    R4_S_SUB_CO_U32      35, 14, 21                 ; rem = B - b0
+    R4_S_CMP_LT_U32      35, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .m0_nb_ok
+    R4_S_MOV_B32         35, R_IMM(8)               ; s35 = nb (1..8)
+.m0_nb_ok:
+
+    ; x[b0] = p2 + b0 * 10240
+    R4_S_MOV_B32_LIT     36, 10240
+    R4_S_MUL_I32         26, 21, 36
+    R4_S_MUL_HI_U32      27, 21, 36
     R4_S_ADD_CO_U32      8, 8, 26
-    R4_S_ADD_CO_CI_U32   9, 9, 27                   ; x[b]
+    R4_S_ADD_CO_CI_U32   9, 9, 27                   ; s[8:9] = x[b0]
+
+    ; Precompute x[b0 + t] pointers in s[38..51] for t = 1..7 (clamped to b0 + nb - 1)
+    R4_S_MOV_B32         38, 8
+    R4_S_MOV_B32         39, 9
+%assign _xt 1
+%rep 7
+    R4_S_CMP_LT_U32      R_IMM(_xt), 35
+    R4_S_CBRANCH_SCC0    .m0_xp_cl_%[_xt]
+%if _xt == 1
+    R4_S_ADD_CO_U32      38, 8, 36
+    R4_S_ADD_CO_CI_U32   39, 9, R_IMM(0)
+%else
+    R4_S_ADD_CO_U32      (36 + _xt * 2), (34 + _xt * 2), 36
+    R4_S_ADD_CO_CI_U32   (37 + _xt * 2), (35 + _xt * 2), R_IMM(0)
+%endif
+    R4_S_BRANCH          .m0_xp_ok_%[_xt]
+.m0_xp_cl_%[_xt]:
+    R4_S_MOV_B32         (36 + _xt * 2), 8
+    R4_S_MOV_B32         (37 + _xt * 2), 9
+.m0_xp_ok_%[_xt]:
+%assign _xt (_xt + 1)
+%endrep
 
     ; Weight row ptr in s[28:29]
     R4_S_MOV_B32_LIT     25, 512
@@ -135,29 +169,74 @@ times (256 - 64) db 0
     R4_S_MOV_B32         29, 13
 .m0_dot_start:
 
-    ; 2560 dims / (32 lanes * 2 dims) = 40 iters (each lane loads 1 bf16x2 = 2 dims + 2 f32s)
+    ; 2560 dims / (32 lanes * 2 dims) = 40 iters; 8 accumulators v[10..17]
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 1             ; w_off = lane * 4
     R4_V_LSHLREV_B32_E32 3, R_IMM(3), 1             ; x_off = lane * 8
-    R4_V_MOV_B32_E32     10, R_IMM(0)               ; acc
+%assign _a 10
+%rep 8
+    R4_V_MOV_B32_E32     _a, R_IMM(0)
+%assign _a (_a + 1)
+%endrep
     R4_S_MOV_B32_LIT     30, 40                     ; iters
     R4_S_MOV_B32_LIT     31, 128                    ; w_step
     R4_S_MOV_B32_LIT     32, 256                    ; x_step
     R4_S_MOV_B32_LIT     33, 0xFFFF0000
 .m0_k_lp:
-    R4_GLOBAL_LOAD_B32   4, 2, 28, 0                ; bf16x2
-    R4_GLOBAL_LOAD_B64   6, 3, 8,  0                ; f32x2
+    R4_GLOBAL_LOAD_B32   4,  2, 28, 0               ; bf16x2 weight (read ONCE for up to 8 toks!)
+    R4_GLOBAL_LOAD_B64   18, 3, 8,  0               ; tok 0 f32x2
+    R4_S_CMP_LT_U32      R_IMM(1), 35
+    R4_S_CBRANCH_SCC0    .m0_ld_wt
+    R4_GLOBAL_LOAD_B64   20, 3, 38, 0               ; tok 1
+    R4_S_CMP_LT_U32      R_IMM(2), 35
+    R4_S_CBRANCH_SCC0    .m0_ld_wt
+    R4_GLOBAL_LOAD_B64   22, 3, 40, 0               ; tok 2
+    R4_S_CMP_LT_U32      R_IMM(3), 35
+    R4_S_CBRANCH_SCC0    .m0_ld_wt
+    R4_GLOBAL_LOAD_B64   24, 3, 42, 0               ; tok 3
+    R4_S_CMP_LT_U32      R_IMM(4), 35
+    R4_S_CBRANCH_SCC0    .m0_ld_wt
+    R4_GLOBAL_LOAD_B64   26, 3, 44, 0               ; tok 4
+    R4_S_CMP_LT_U32      R_IMM(5), 35
+    R4_S_CBRANCH_SCC0    .m0_ld_wt
+    R4_GLOBAL_LOAD_B64   28, 3, 46, 0               ; tok 5
+    R4_S_CMP_LT_U32      R_IMM(6), 35
+    R4_S_CBRANCH_SCC0    .m0_ld_wt
+    R4_GLOBAL_LOAD_B64   30, 3, 48, 0               ; tok 6
+    R4_S_CMP_LT_U32      R_IMM(7), 35
+    R4_S_CBRANCH_SCC0    .m0_ld_wt
+    R4_GLOBAL_LOAD_B64   32, 3, 50, 0               ; tok 7
+.m0_ld_wt:
     R4_S_WAIT_LOADCNT    0
     R4_V_LSHLREV_B32_E32 5, R_IMM(16), 4            ; w0
     R4_V_AND_B32_E32     4, 33, 4                   ; w1
-    R4_V_FMAC_F32_E32    10, R_VSRC(5), 6
-    R4_V_FMAC_F32_E32    10, R_VSRC(4), 7
+
+    R4_V_FMAC_F32_E32    10, R_VSRC(5), 18
+    R4_V_FMAC_F32_E32    10, R_VSRC(4), 19
+%assign _xt 1
+%rep 7
+    R4_S_CMP_LT_U32      R_IMM(_xt), 35
+    R4_S_CBRANCH_SCC0    .m0_k_nx
+    R4_V_FMAC_F32_E32    (10 + _xt), R_VSRC(5), (18 + _xt * 2)
+    R4_V_FMAC_F32_E32    (10 + _xt), R_VSRC(4), (19 + _xt * 2)
+%assign _xt (_xt + 1)
+%endrep
+.m0_k_nx:
     R4_V_ADD_NC_U32_E32  2, 31, 2
     R4_V_ADD_NC_U32_E32  3, 32, 3
     R4_S_SUB_CO_U32      30, 30, R_IMM(1)
     R4_S_CMP_EQ_U32      30, R_IMM(0)
     R4_S_CBRANCH_SCC0    .m0_k_lp
 
-    W32_SUM              10, 11, 12
+    ; Reduce active accumulators
+    W32_SUM              10, 34, 35
+%assign _xt 1
+%rep 7
+    R4_S_CMP_LT_U32      R_IMM(_xt), 35
+    R4_S_CBRANCH_SCC0    .m0_red_done
+    W32_SUM              (10 + _xt), 34, 35
+%assign _xt (_xt + 1)
+%endrep
+.m0_red_done:
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 34, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .done
@@ -165,18 +244,37 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     25, 512
     R4_S_CMP_EQ_U32      24, 25
     R4_S_CBRANCH_SCC1    .m0_store_sh
-    ; Store logits[b, row] = p0 + b * 2048 + row * 4
+    ; Store logits[b0 + t, row] = p0 + (b0 + t) * 2048 + row * 4
     R4_S_LSHL_B32        26, 21, R_IMM(11)
     R4_S_ADD_CO_U32      4, 4, 26
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_V_MOV_B32_E32     2, 24
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 2
-    R4_GLOBAL_STORE_B32  2, 10, 4, 0
+    R4_S_MOV_B32_LIT     27, 2048
+%assign _xt 0
+%rep 8
+%if _xt > 0
+    R4_S_CMP_LT_U32      R_IMM(_xt), 35
+    R4_S_CBRANCH_SCC0    .done
+    R4_S_ADD_CO_U32      4, 4, 27
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+%endif
+    R4_GLOBAL_STORE_B32  2, (10 + _xt), 4, 0
+%assign _xt (_xt + 1)
+%endrep
     R4_S_BRANCH          .done
 .m0_store_sh:
     R4_V_MOV_B32_E32     2, 21
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 2
-    R4_GLOBAL_STORE_B32  2, 10, 6, 0
+%assign _xt 0
+%rep 8
+%if _xt > 0
+    R4_S_CMP_LT_U32      R_IMM(_xt), 35
+    R4_S_CBRANCH_SCC0    .done
+%endif
+    R4_GLOBAL_STORE_B32  2, (10 + _xt), 6, (_xt * 4)
+%assign _xt (_xt + 1)
+%endrep
     R4_S_BRANCH          .done
 
 ; ============================================================================
