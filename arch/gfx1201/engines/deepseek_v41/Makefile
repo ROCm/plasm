@@ -171,9 +171,12 @@ verify-static: $(ENGINE_BIN)
 	fi
 	@echo "STATIC_ZERO_LIBC_OK: $(ENGINE_BIN)"
 
+LLVM_OBJDUMP ?= $(shell for p in /opt/rocm/llvm/bin/llvm-objdump /usr/lib/llvm-21/bin/llvm-objdump /usr/bin/llvm-objdump-21 /usr/bin/llvm-objdump; do [ -x "$$p" ] && echo "$$p" && break; done)
+
 verify-kernels: $(KBINS)
 	@for k in $(KBINS); do \
-		$(PYTHON) $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1201 --skip-desc 256 "$$k" | tail -n 1 || exit 1; \
+		out=$$($(PYTHON) $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1201 --skip-desc 256 --objdump "$(LLVM_OBJDUMP)" "$$k") || exit 1; \
+		printf '%s\n' "$$out" | tail -n 1; \
 	done
 	@echo "AMDGPU_VERIFY_OK: 37 kernels"
 

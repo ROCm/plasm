@@ -114,40 +114,32 @@ extern dsv41_prof_acc_abs_nosync
 %macro PF_PROF_ACC_SYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_pf_sync
-    pop rdi
 %%skip:
 %endmacro
 
 %macro PF_PROF_ACC_NOSYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_pf_nosync
-    pop rdi
 %%skip:
 %endmacro
 
 %macro PF_PROF_ACC_ABS_SYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     lea rdi, [%1]
     call dsv41_prof_acc_abs_sync
-    pop rdi
 %%skip:
 %endmacro
 
 %macro PF_PROF_ACC_ABS_NOSYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     lea rdi, [%1]
     call dsv41_prof_acc_abs_nosync
-    pop rdi
 %%skip:
 %endmacro
 
@@ -4089,7 +4081,8 @@ lm_slab_submit:
 .slab_alloc_ok:
     PF_PROF_T0
 
-    mov eax, esi
+    mov eax, [rsp + 0]
+    mov ecx, [rsp + 4]
     mov [g_lm_slab_half_cnt + rax*4], ecx
     mov dword [g_lm_slab_half_inflight + rax*4], 0
     mov dword [g_lm_ur_half_err + rax*4], 0

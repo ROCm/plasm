@@ -347,20 +347,16 @@ global dsv41_prof_acc_abs_nosync
 %macro DEC_PROF_ACC_SYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_dec_sync
-    pop rdi
 %%skip:
 %endmacro
 
 %macro DEC_PROF_ACC_NOSYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_dec_nosync
-    pop rdi
 %%skip:
 %endmacro
 

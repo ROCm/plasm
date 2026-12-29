@@ -46,20 +46,16 @@ extern eng_pp2_copy
 %macro VFY_PROF_ACC_SYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_vfy_sync
-    pop rdi
 %%skip:
 %endmacro
 
 %macro VFY_PROF_ACC_NOSYNC 1
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
     je %%skip
-    push rdi
     mov edi, (%1)
     call dsv41_prof_acc_vfy_nosync
-    pop rdi
 %%skip:
 %endmacro
 
@@ -1479,14 +1475,6 @@ dsv41_step_verify:
     mov qword [rbx + Dsv41Ctx.ds_vfy_cand_active], 0
     mov dword [rbx + Dsv41Ctx.engram_async_mask], 0
 
-    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
-    je .vfy_prof_start_done
-    inc qword [g_dsv41_prof + Dsv41Prof.vfy_rounds]
-    mov eax, edx
-    add [g_dsv41_prof + Dsv41Prof.vfy_rows], rax
-    call dsv41_prof_begin_fn
-.vfy_prof_start_done:
-
     ; Copy tok_ids[0..B-1] into coherent GTT ds_tok_ids_va
     mov rdi, [rbx + Dsv41Ctx.ds_tok_ids_va]
     xor eax, eax
@@ -1499,6 +1487,14 @@ dsv41_step_verify:
     jmp .vfy_cp_tok
 .vfy_cp_done:
     sfence
+
+    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
+    je .vfy_prof_start_done
+    inc qword [g_dsv41_prof + Dsv41Prof.vfy_rounds]
+    mov eax, [rsp + 0x000]
+    add [g_dsv41_prof + Dsv41Prof.vfy_rows], rax
+    call dsv41_prof_begin_fn
+.vfy_prof_start_done:
 
     ; 1. Engram 4-gram hashes for B tokens + prefetch (see dsv41_forward.asm)
     cmp dword [rbx + Dsv41Ctx.engram_active_mask], 0
