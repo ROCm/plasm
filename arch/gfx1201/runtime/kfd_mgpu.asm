@@ -51,6 +51,8 @@ default rel
 %define MAX_BUFFERS          32768
 %define ENV_CAPACITY         (2 << 20)
 %define MAP_FIXED_NOREPLACE  0x100000
+%define MAP_PRIVATE_ANON     0x22
+%define KFD_MEM_USERPTR      0x00000004
 %define DOORBELL_BYTES       8192
 %define RING_BYTES           0x80000
 %define RING_DWORDS          (RING_BYTES / 4)
@@ -209,8 +211,8 @@ environment:     resb ENV_CAPACITY + 1
 
 section .text
 extern kfd_print_str
-global kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_p2p
-global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_shared
+global kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_p2p, kfd_mgpu_vram_bytes, kfd_mgpu_dev0_info
+global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_gtt, kfd_mgpu_alloc_shared, kfd_mgpu_alloc_shared_wb, kfd_mgpu_alloc_raw
 global kfd_mgpu_upload, kfd_mgpu_download, kfd_mgpu_load_code
 global kfd_mgpu_enqueue, kfd_mgpu_enqueue_nobar, kfd_mgpu_enqueue_sys
 global kfd_mgpu_kick, kfd_mgpu_kick_all, kfd_mgpu_sync, kfd_mgpu_sync_all
@@ -821,19 +823,22 @@ release_buffer:
     cmp rax,-4
     je .unmap
 .cpu:
+    cmp qword [rbx+Buffer.handle],0
+    je .munmap
+    mov rdx,rbx
+    KFD_IOCTL AMDKFD_IOC_FREE_MEMORY_OF_GPU
+.munmap:
     mov rdi,[rbx+Buffer.cpu_va]
     test rdi,rdi
-    jz .free
+    jz .done_rel
     mov rsi,[rbx+Buffer.bytes]
     mov eax,SYS_munmap
     syscall
-.free:
-    mov rdx,rbx
-    KFD_IOCTL AMDKFD_IOC_FREE_MEMORY_OF_GPU
+.done_rel:
     ret
 
 ; rbp=owner, rsi=VA, rdx=page-rounded bytes, ecx=flags, r8d=device count.
-; Only uncached GTT needs a CPU mapping. Never replace a caller mapping.
+; Uncached GTT mmaps render_fd; USERPTR maps WB-cached anonymous RAM at VA.
 alloc_at:
     push rbx
     push r12
@@ -847,13 +852,39 @@ alloc_at:
     lea rbx,[buffers]
     add rbx,rax
     mov [rbx+Buffer.bytes],rdx
+    mov qword [rbx+Buffer.handle],0
     mov qword [rbx+Buffer.cpu_va],0
     mov qword [rbx+Buffer.devices],0
+
+    ; For USERPTR, allocate genuine WB-cached anonymous RAM at exact VA (CPU VA == GPU VA)
+    xor r9d,r9d                     ; mmap_offset = 0 for VRAM/GTT
+    test ecx,KFD_MEM_USERPTR
+    jz .do_alloc
+    push rcx
+    push rdx
+    mov rdi,r12
+    mov rsi,rdx
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_PRIVATE_ANON | MAP_FIXED_NOREPLACE
+    mov r8,-1
+    xor r9d,r9d
+    mov eax,SYS_mmap
+    syscall
+    pop rdx
+    pop rcx
+    test rax,rax
+    js .mmap_error
+    mov [rbx+Buffer.cpu_va],rax
+    cmp rax,r12
+    jne .mmap_error
+    mov r9,r12                      ; mmap_offset = CPU VA for KFD USERPTR
+
+.do_alloc:
     lea rdi,[ioctl_args]
-    mov [rdi],rsi
+    mov [rdi],r12
     mov [rdi+8],rdx
     mov qword [rdi+16],0
-    mov qword [rdi+24],0
+    mov [rdi+24],r9
     mov eax,[rbp+GpuCtx.gpu_id]
     mov [rdi+32],eax
     mov [rdi+36],ecx
@@ -914,10 +945,12 @@ alloc_at:
     jmp .report
 .alloc_error:
     lea rsi,[m_alloc]
+    jmp .rollback
 .report:
     call print_error
 .fail:
     xor eax,eax
+    xor esi,esi
 .done:
     pop r13
     pop r12
@@ -1191,10 +1224,71 @@ kfd_mgpu_alloc_vram_p2p:
     mov edx,KFD_ALLOC_VRAM_PUBLIC
     jmp allocate
 
+kfd_mgpu_vram_bytes:
+    cmp edi,[gpu_count]
+    jae allocation_failed
+    GET_CTX rdx,edi
+    mov rax,[rdx+GpuCtx.vram_size]
+    ret
+
+; kfd_mgpu_dev0_info(rdi=&fd_kfd, rsi=&gpu_id, rdx=&cwsr_size, rcx=&ctl_size) -> 0/-1
+kfd_mgpu_dev0_info:
+    cmp dword [gpu_count],0
+    je .fail
+    mov eax,[kfd_fd]
+    mov [rdi],eax
+    lea r8,[contexts]
+    mov eax,[r8+GpuCtx.gpu_id]
+    mov [rsi],eax
+    test rdx,rdx
+    jz .no_cwsr
+    mov eax,[r8+GpuCtx.cwsr_size]
+    mov [rdx],eax
+.no_cwsr:
+    test rcx,rcx
+    jz .ok
+    mov eax,[r8+GpuCtx.ctl_size]
+    mov [rcx],eax
+.ok:
+    xor eax,eax
+    ret
+.fail:
+    mov eax,-1
+    ret
+
 kfd_mgpu_alloc_vram:
     mov edx,KFD_ALLOC_VRAM
     mov r8d,1
     jmp allocate
+
+; Exact-size single-GPU allocation with caller KFD flags (no guard page; for Queue #2 ring/wptr/CWSR).
+; kfd_mgpu_alloc_raw(edi=gpu, rsi=bytes, edx=kfd_flags) -> va or 0
+kfd_mgpu_alloc_raw:
+    mov r8d,1
+    jmp allocate
+
+; GPU-cached GTT allocation mapped to a single rank (falls back to exact-size WB USERPTR if TTM limit hit).
+kfd_mgpu_alloc_gtt:
+    cmp edi,[gpu_count]
+    jae allocation_failed
+    test rsi,rsi
+    jz allocation_failed
+    push rdi
+    push rsi
+    sub rsp,8
+    mov edx,(KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC)
+    mov r8d,1
+    call allocate
+    add rsp,8
+    pop rsi
+    pop rdi
+    test rax,rax
+    jnz .gtt_ok
+    mov edx,(KFD_MEM_USERPTR | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT)
+    mov r8d,1
+    jmp allocate
+.gtt_ok:
+    ret
 
 kfd_mgpu_alloc_shared:
     test rdi,rdi
@@ -1208,6 +1302,28 @@ kfd_mgpu_alloc_shared:
     sub rsp,8
     call allocate
     add rsp,8
+    test rax,rax
+    jz allocation_failed
+    mov rdx,rax
+    lea rdi,[rax+rsi-4096]
+    mov ecx,4096 / 8
+    xor eax,eax
+    rep stosq
+    mov rax,rdx
+    ret
+
+; WB-cached coherent USERPTR mapped into CPU & all GPUs (genuine WB DDR4/L3).
+; Leaves kfd_mgpu_alloc_shared (UC- GTT) untouched for Lamport AR rings.
+kfd_mgpu_alloc_shared_wb:
+    test rdi,rdi
+    jz allocation_failed
+    mov rsi,rdi
+    add rsi,4096
+    jc allocation_failed
+    xor edi,edi
+    mov edx,(KFD_MEM_USERPTR | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT)
+    mov r8d,[gpu_count]
+    call allocate
     test rax,rax
     jz allocation_failed
     mov rdx,rax
@@ -1236,7 +1352,7 @@ allocate:
     GET_CTX rbp,edi
     lea rbx,[rbp+GpuCtx.cursor]
     mov rax,[rbp+GpuCtx.end_va]
-    test edx,KFD_MEM_GTT
+    test edx,(KFD_MEM_GTT | KFD_MEM_USERPTR)
     jz .range
     lea rbx,[shared_cursor]
     mov rax,VRAM_BASE
@@ -1260,6 +1376,7 @@ allocate:
     jmp .out
 .fail:
     xor eax,eax
+    xor esi,esi
 .out:
     pop r13
     pop r12
@@ -1416,6 +1533,7 @@ wait_space:
 .timeout:
     lea rsi,[m_ring_timeout]
     call latch_timeout
+    xor r10d,r10d
     stc
 .done:
     lea rsp,[rsp+8]             ; return carry from refresh or timeout

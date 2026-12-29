@@ -129,6 +129,7 @@ verify-gfx1201:
 	$(MAKE) -C $(G1201)/engines/qwen4 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4 verify-pf-c
 	$(MAKE) -C $(G1201)/engines/qwen4 BUILD=build/pf0 PF=0 all cb serve verify-host
+	$(MAKE) -C $(G1201)/engines/mistral5_nano all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 all cpu int8 int8_cpu int8_b16 int8_b16_cpu verify
@@ -285,6 +286,7 @@ clean:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e clean
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2/cpu_drafter clean
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 clean
+	$(MAKE) -C $(G1201)/engines/mistral5_nano clean
 	$(MAKE) -C $(G1201)/tests/hotswap clean
 	rm -rf hotswap/build
 	$(MAKE) -C $(G1030)/tests/smoke clean

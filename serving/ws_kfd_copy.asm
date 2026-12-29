@@ -21,6 +21,31 @@ default rel
 
 %include "kfd_consts.inc"
 
+%ifndef SYS_exit_group
+%define SYS_exit_group          231
+%endif
+%ifndef KFD_ALLOC_GTT_CACHED
+%define KFD_ALLOC_GTT_CACHED    (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT)
+%endif
+%ifndef PM4_GCR_GL2_ONLY
+%define PM4_GCR_GL2_ONLY        0x0001C3F0
+%endif
+%ifndef PM4_RELEASE_MEM_HDR
+%define PM4_RELEASE_MEM_HDR     0xC0064900
+%endif
+%ifndef PM4_RELEASE_MEM_DW1
+%define PM4_RELEASE_MEM_DW1     0x06600514
+%endif
+%ifndef PM4_RELEASE_MEM_DW2
+%define PM4_RELEASE_MEM_DW2     0x40000000
+%endif
+%ifndef PM4_DISPATCH_DIRECT_SC
+%define PM4_DISPATCH_DIRECT_SC  0xC0031502
+%endif
+%ifndef PM4_DISPATCH_INIT_WAVE32
+%define PM4_DISPATCH_INIT_WAVE32 0x00008005
+%endif
+
 %define WS_COPY_RING_SIZE       65536           ; 16384 dwords
 %define WS_COPY_RING_DW         16384
 %define WS_COPY_MAX_JOBS        2048            ; 64 KiB job ring (32 B/job)
@@ -53,12 +78,17 @@ struc WsKfdCopy
     .doorbell_mmap:     resq 1      ; +0x78 page-aligned base for munmap
 endstruc                            ; 128 bytes
 
+%ifdef WS_KFD_MGPU
+extern kfd_mgpu_dev0_info
+extern kfd_mgpu_alloc_raw
+%else
 extern kfd_alloc
 extern kfd_get_device_info
+%endif
 
 section .rodata
 
-m_ws_copy_timeout:  db '[ws_kfd_copy] timeout waiting for copy queue', 10
+m_ws_copy_timeout:  db '[ws_kfd_copy] TIMEOUT waiting for copy queue', 10
 m_ws_copy_timeout_len equ $ - m_ws_copy_timeout
 
 section .text
@@ -74,13 +104,16 @@ ws_copy_mono_ns:
     add rsp, 24
     ret
 
-ws_copy_log_timeout:
+; Fail-fast on Queue #2 GPU hang so committed copy tickets are never dropped silently.
+ws_copy_fatal_timeout:
     mov edi, 2
     lea rsi, [m_ws_copy_timeout]
     mov edx, m_ws_copy_timeout_len
     mov eax, SYS_write
     syscall
-    ret
+    mov edi, 124
+    mov eax, SYS_exit_group
+    syscall
 
 global ws_kfd_copy_init
 global ws_kfd_copy_submit
@@ -109,6 +142,87 @@ ws_kfd_copy_init:
     mov ecx, WsKfdCopy_size / 8
     rep stosq
     mov [rbx + WsKfdCopy.wgs_shift], r13d
+
+%ifdef WS_KFD_MGPU
+    lea rdi, [rbx + WsKfdCopy.fd_kfd]
+    lea rsi, [rbx + WsKfdCopy.gpu_id]
+    lea rdx, [rsp + 104]            ; cwsr_size
+    lea rcx, [rsp + 108]            ; ctl_size
+    call kfd_mgpu_dev0_info
+    test eax, eax
+    js .fail
+    mov eax, [rsp + 104]
+    test eax, eax
+    jnz .cwsr_sz_ok
+    mov eax, WS_COPY_CWSR_SIZE
+    mov [rsp + 104], eax
+.cwsr_sz_ok:
+    mov eax, [rsp + 108]
+    test eax, eax
+    jnz .ctl_sz_ok
+    mov dword [rsp + 108], WS_COPY_CTL_STACK_SZ
+.ctl_sz_ok:
+
+    xor edi, edi
+    mov rsi, WS_COPY_RING_SIZE
+    mov edx, KFD_ALLOC_GTT_EXEC
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jz .fail
+    mov [rbx + WsKfdCopy.va_ring], rax
+
+    xor edi, edi
+    mov rsi, 4096
+    mov edx, KFD_ALLOC_GTT_COHERENT
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jz .fail
+    mov [rbx + WsKfdCopy.va_ptrs], rax
+
+    xor edi, edi
+    mov rsi, 4096
+    mov edx, (KFD_ALLOC_VRAM | KFD_MEM_EXECUTABLE)
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jz .fail
+    mov [rbx + WsKfdCopy.va_eop], rax
+
+    xor edi, edi
+    mov esi, [rsp + 104]
+    add rsi, 0x10FFF
+    and rsi, -4096
+    mov edx, KFD_ALLOC_GTT_CACHED
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jz .fail
+    mov [rbx + WsKfdCopy.va_cwsr], rax
+
+    xor edi, edi
+    mov rsi, 4096
+    mov edx, KFD_ALLOC_GTT_COHERENT
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jz .fail
+    mov [rbx + WsKfdCopy.va_sig], rax
+
+    xor edi, edi
+    mov rsi, WS_COPY_MAX_JOBS * 32
+    mov edx, KFD_ALLOC_GTT_COHERENT
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jz .fail
+    mov [rbx + WsKfdCopy.va_jobs], rax
+
+    xor edi, edi
+    mov rsi, WS_COPY_MAX_BATCHES * 16
+    mov edx, KFD_ALLOC_GTT_COHERENT
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jz .fail
+    mov [rbx + WsKfdCopy.va_kargs], rax
+%else
+    mov dword [rsp + 104], WS_COPY_CWSR_SIZE
+    mov dword [rsp + 108], WS_COPY_CTL_STACK_SZ
 
     lea rdi, [rbx + WsKfdCopy.fd_kfd]
     lea rsi, [rbx + WsKfdCopy.gpu_id]
@@ -163,6 +277,7 @@ ws_kfd_copy_init:
     test rax, rax
     jz .fail
     mov [rbx + WsKfdCopy.va_kargs], rax
+%endif
 
     ; Zero ring, ptrs, sig
     mov rdi, [rbx + WsKfdCopy.va_ring]
@@ -176,10 +291,10 @@ ws_kfd_copy_init:
     mov ecx, 4096 / 8
     rep stosq
 
-    ; Create Queue #2 (KFD_QUEUE_TYPE_COMPUTE = 0)
+    ; Zero ioctl buffer (96 B; preserve locals at [rsp+104..111])
     mov rdi, rsp
     xor eax, eax
-    mov ecx, 16
+    mov ecx, 12
     rep stosq
 
     mov rax, [rbx + WsKfdCopy.va_ring]
@@ -199,8 +314,10 @@ ws_kfd_copy_init:
     mov qword [rsp + 64], 4096
     mov rax, [rbx + WsKfdCopy.va_cwsr]
     mov [rsp + 72], rax
-    mov dword [rsp + 80], WS_COPY_CWSR_SIZE
-    mov dword [rsp + 84], WS_COPY_CTL_STACK_SZ
+    mov eax, [rsp + 104]
+    mov [rsp + 80], eax
+    mov eax, [rsp + 108]
+    mov [rsp + 84], eax
 
     mov edi, [rbx + WsKfdCopy.fd_kfd]
     mov esi, AMDKFD_IOC_CREATE_QUEUE
@@ -208,16 +325,16 @@ ws_kfd_copy_init:
     mov eax, SYS_ioctl
     syscall
     test rax, rax
-    js .fail
+    js .fail_raw
 
     mov eax, [rsp + 52]
     mov [rbx + WsKfdCopy.queue_id], eax
 
-    ; Map BAR2 doorbell page
+    ; Map BAR2 doorbell page (8 KiB aperture alignment; matches kfd_mgpu.asm)
     mov r8, [rsp + 24]              ; doorbell_offset
     mov r9, r8
-    and r9, -4096
-    and r8, 4095
+    and r9, -8192
+    and r8, 8191
     push r8
     xor edi, edi
     mov rsi, 8192
@@ -303,16 +420,21 @@ ws_kfd_copy_init:
     ret
 
 .fail_destroy_q:
+    push rax
     mov eax, [rbx + WsKfdCopy.queue_id]
-    mov [rsp + 0], eax
-    mov dword [rsp + 4], 0
+    mov [rsp + 8], eax
+    mov dword [rsp + 12], 0
     mov edi, [rbx + WsKfdCopy.fd_kfd]
     mov esi, AMDKFD_IOC_DESTROY_QUEUE
-    mov rdx, rsp
+    lea rdx, [rsp + 8]
     mov eax, SYS_ioctl
     syscall
+    pop rax
+    or rax, -0x10000                ; tag mmap failure
+    jmp .fail_raw
 .fail:
     mov eax, -1
+.fail_raw:
     add rsp, 128
     pop r13
     pop r12
@@ -370,9 +492,7 @@ ws_kfd_copy_submit:
     call ws_copy_mono_ns
     cmp rax, r15
     jb .sub_wrap_wait
-    call ws_copy_log_timeout
-    xor eax, eax
-    jmp .sub_ret
+    jmp ws_copy_fatal_timeout
 .sub_wrap:
     mov dword [rbx + WsKfdCopy.job_cursor], 0
     mov dword [rbx + WsKfdCopy.open_start], 0
@@ -463,9 +583,7 @@ ws_kfd_copy_flush:
     call ws_copy_mono_ns
     cmp rax, r15
     jb .fl_bp_wait
-    call ws_copy_log_timeout
-    mov dword [rbx + WsKfdCopy.open_count], 0
-    jmp .fl_done
+    jmp ws_copy_fatal_timeout
 .fl_bp_ok:
 
     ; Populate kernarg slot: { jobs_ptr, n_jobs, wgs_shift }
@@ -628,7 +746,7 @@ ws_kfd_copy_fini:
     call ws_copy_mono_ns
     cmp rax, r12
     jb .fi_wait
-    call ws_copy_log_timeout
+    jmp ws_copy_fatal_timeout
 
 .fi_destroy:
     mov eax, [rbx + WsKfdCopy.queue_id]
