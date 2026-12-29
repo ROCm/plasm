@@ -45,6 +45,7 @@ default rel
 %define WL_DEFAULT_POOL_A       (22 * 1024 * 1024 * 1024)
 %define WL_PP2_POOL_A           (24 * 1024 * 1024 * 1024)
 %define WL_DEFAULT_POOL_B       (46 * 1024 * 1024 * 1024)
+%define WL_DISCRETE_POOL_B      (28 * 1024 * 1024 * 1024)
 %define WL_PP2_POOL_B           (2 * 1024 * 1024 * 1024)
 
 extern kfd_alloc
@@ -76,6 +77,7 @@ s_wl_globals:       db '/model-globals.safetensors',0
 s_wl_trunk:         db '/model-trunk-',0
 s_wl_layer:         db '/model-layer-',0
 s_wl_engram:        db '/engram-layer-',0
+s_wl_dfly:          db '/model-dfly.safetensors',0
 s_wl_ext:           db '.safetensors',0
 align 16
 wl_eng_layers:      dd 1, 11, 21, 31
@@ -1089,6 +1091,36 @@ hy41_weights_load:
     call kfd_hdp_flush
 %endif
 
+    ; --- Optional DFly2.1 5-layer speculative drafter upload (single-GPU) ---
+    mov rax, [rsp + 672]
+    cmp dword [rax + Hy41InitCfg.use_dfly], 0
+    je .after_dfly_load
+    cmp dword [rbx + Hy41Ctx.pp2], 0
+    jne .after_dfly_load
+    cmp dword [r12 + Hy41PackIndex.dfly + Hy41DflyIndex.present], 0
+    je .after_dfly_load
+    mov rdi, rbx
+    mov rsi, [rsp + 664]            ; stage_buf
+    call wl_upload_dfly
+    test eax, eax
+    js .err_stage
+    mov dword [rbx + Hy41Ctx.dfly_active], 1
+    mov rax, [rsp + 672]
+    mov eax, [rax + Hy41InitCfg.dfly_max_draft]
+    test eax, eax
+    jnz .df_md_ok
+    mov eax, HY41_DFLY_DEFAULT_DRAFT
+.df_md_ok:
+    cmp eax, HY41_DFLY_DRAFT
+    jbe .df_md_set
+    mov eax, HY41_DFLY_DRAFT
+.df_md_set:
+    mov [rbx + Hy41Ctx.dfly_max_draft], eax
+%ifndef GFX1151
+    call kfd_hdp_flush
+%endif
+.after_dfly_load:
+
     ; --- Optional Card 1 upload when pp2 == 1 ---
     cmp dword [rbx + Hy41Ctx.pp2], 0
     je .setup_ws
@@ -1297,6 +1329,10 @@ hy41_weights_load:
     test r13, r13
     jnz .have_pb
     mov r13, WL_DEFAULT_POOL_B
+    cmp dword [rbx + Hy41Ctx.is_unified], 0
+    jne .chk_pp2_pb
+    mov r13, WL_DISCRETE_POOL_B
+.chk_pp2_pb:
     cmp dword [rbx + Hy41Ctx.pp2], 0
     je .have_pb
     mov r13, WL_PP2_POOL_B
@@ -1575,7 +1611,7 @@ hy41_weights_load:
 .pl0_res_tbl:
     ; All r15d routed experts are permanently resident in Pool B at
     ; ws_pool_b_va + rec_id * max_rec_bytes. Build GPU lookup table
-    ; res_exp_tbl_va[r15d x 128B] for zero-sync B=1 resident MoE prep!
+    ; res_exp_tbl_va[r15d x 128B] for zero-sync B=1 resident MoE prep.
     mov rdi, r15
     shl rdi, 7                      ; r15d * 128 B (~2.56 MiB)
     add rdi, 4095
@@ -2044,8 +2080,16 @@ hy41_weights_resolve_experts:
 .flags_go:
     mov dword [rsp + 8], WS_FLAG_ALLOW_DIRECT_GTT
     cmp dword [rbx + Hy41Ctx.pp2], 0
-    je .chunk_go
+    je .chk_nopromote
     mov dword [rsp + 8], WS_FLAG_FORCE_VRAM
+    jmp .chunk_go
+.chk_nopromote:
+    ; Wide discrete prefill sweeps (n_uniq > 128) read directly from GTT without promoting to Pool A
+    cmp dword [rbx + Hy41Ctx.is_unified], 0
+    jne .chunk_go
+    cmp r14d, 128
+    jbe .chunk_go
+    mov dword [rsp + 8], (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_NO_PROMOTE)
 
 .chunk_go:
     ; Process in chunks of 64 (WsEngine safe batch size)
@@ -2155,6 +2199,243 @@ hy41_weights_unpin_experts:
     jmp .ulp
 
 .done:
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: wl_upload_dfly(Hy41Ctx *ctx [rdi], void *stage [rsi]) -> i32
+; Allocates GPU VRAM/GTT arena for DFly2.1 weights + decoded kv_b + F32 sinks
+; and uploads all tensors from model-dfly.safetensors.
+; ============================================================================
+wl_upload_dfly:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 568                    ; [rsp+0..511]=path, [rsp+512]=cursor, [rsp+520]=stage, [rsp+528]=fd
+    mov rbx, rdi                    ; ctx
+    mov [rsp + 520], rsi            ; stage
+    mov r12, [rbx + Hy41Ctx.idx]
+    lea r13, [r12 + Hy41PackIndex.dfly]
+
+    ; 1. Compute exact GPU arena bytes for all DFly globals + 5 layers + 5*kv_b_bf16 + F32 sinks
+    xor r14d, r14d                  ; total bytes
+    %macro DF_ADD_D 2
+        lea rdi, [%1 + %2]
+        call wl_size_dense
+        add r14, rax
+    %endmacro
+    %macro DF_ADD_S 2
+        lea rdi, [%1 + %2]
+        call wl_size_stq
+        add r14, rax
+    %endmacro
+
+    DF_ADD_D r13, Hy41DflyIndex.enorm
+    DF_ADD_D r13, Hy41DflyIndex.hnorm
+    DF_ADD_S r13, Hy41DflyIndex.eh_proj
+    DF_ADD_D r13, Hy41DflyIndex.gate0
+    DF_ADD_D r13, Hy41DflyIndex.gate1
+    DF_ADD_D r13, Hy41DflyIndex.gate2
+    DF_ADD_D r13, Hy41DflyIndex.lc_embed_norm
+    DF_ADD_D r13, Hy41DflyIndex.lc_hidden_norm
+    DF_ADD_S r13, Hy41DflyIndex.lc_gate
+    DF_ADD_S r13, Hy41DflyIndex.lc_up
+    DF_ADD_S r13, Hy41DflyIndex.lc_down
+    DF_ADD_S r13, Hy41DflyIndex.lc_out
+    DF_ADD_D r13, Hy41DflyIndex.lc_slot_scale
+    add r14, 256                    ; lc_slot_scale_f32 [7]
+    DF_ADD_D r13, Hy41DflyIndex.conf_w
+    DF_ADD_D r13, Hy41DflyIndex.conf_b
+    DF_ADD_D r13, Hy41DflyIndex.final_norm
+
+    xor r15d, r15d                  ; li = 0..4
+.df_sz_lp:
+    cmp r15d, HY41_DFLY_LAYERS
+    jae .df_alloc
+    imul rax, r15, Hy41DflyLayer_size
+    lea rbp, [r13 + Hy41DflyIndex.layers + rax]
+    DF_ADD_D rbp, Hy41DflyLayer.input_norm
+    DF_ADD_D rbp, Hy41DflyLayer.post_attn_norm
+    DF_ADD_D rbp, Hy41DflyLayer.q_a_norm
+    DF_ADD_D rbp, Hy41DflyLayer.kv_a_norm
+    DF_ADD_D rbp, Hy41DflyLayer.post_proj_norm
+    DF_ADD_D rbp, Hy41DflyLayer.sink_param
+    add r14, 256                    ; sink_f32 [32]
+    DF_ADD_D rbp, Hy41DflyLayer.kv_a_proj
+    DF_ADD_S rbp, Hy41DflyLayer.q_a_proj
+    DF_ADD_S rbp, Hy41DflyLayer.q_b_proj
+    DF_ADD_S rbp, Hy41DflyLayer.kv_b_proj
+    DF_ADD_S rbp, Hy41DflyLayer.linear_gate
+    DF_ADD_S rbp, Hy41DflyLayer.o_proj
+    DF_ADD_S rbp, Hy41DflyLayer.mlp_gate
+    DF_ADD_S rbp, Hy41DflyLayer.mlp_up
+    DF_ADD_S rbp, Hy41DflyLayer.mlp_down
+    ; Decoded kv_b_bf16: 32 * 448 * 512 * 2 = 14,680,064 B
+    add r14, ((32 * 448 * 512 * 2) + 255) & ~255
+    inc r15d
+    jmp .df_sz_lp
+
+.df_alloc:
+    add r14, 65535
+    and r14, ~65535
+    mov [rbx + Hy41Ctx.dfly_weights_bytes], r14
+    mov rdi, r14
+    mov esi, WL_KFD_VRAM_PUBLIC
+    cmp dword [rbx + Hy41Ctx.is_unified], 0
+    je .df_do_alloc
+    mov esi, WL_KFD_GTT_CACHED
+.df_do_alloc:
+    call ws_alloc_contig
+    test rax, rax
+    jz .df_err_kfd
+    mov [rbx + Hy41Ctx.dfly_weights_va], rax
+    add [rbx + Hy41Ctx.total_gpu_bytes], r14
+    mov [rsp + 512], rax            ; cursor
+
+    ; Open model-dfly.safetensors
+    lea rdi, [rsp]
+    lea rsi, [r12 + Hy41PackIndex.pack_dir]
+    lea rdx, [s_wl_dfly]
+    mov ecx, -1
+    xor r8d, r8d
+    call wl_fmt_path
+    lea rdi, [rsp]
+    xor esi, esi
+    xor edx, edx
+    mov eax, HY41_SYS_open
+    syscall
+    test eax, eax
+    js .df_err_io
+    mov [rsp + 528], eax            ; fd
+
+    %macro DF_UP_D 2
+        mov edi, [rsp + 528]
+        lea rsi, [%1 + %2]
+        lea rdx, [rsp + 512]
+        mov rcx, [rsp + 520]
+        call wl_upload_dense
+        test eax, eax
+        js .df_err_close
+    %endmacro
+    %macro DF_UP_S 2
+        mov edi, [rsp + 528]
+        lea rsi, [%1 + %2]
+        lea rdx, [rsp + 512]
+        mov rcx, [rsp + 520]
+        call wl_upload_stq
+        test eax, eax
+        js .df_err_close
+    %endmacro
+
+    DF_UP_D r13, Hy41DflyIndex.enorm
+    DF_UP_D r13, Hy41DflyIndex.hnorm
+    DF_UP_S r13, Hy41DflyIndex.eh_proj
+    DF_UP_D r13, Hy41DflyIndex.gate0
+    DF_UP_D r13, Hy41DflyIndex.gate1
+    DF_UP_D r13, Hy41DflyIndex.gate2
+    DF_UP_D r13, Hy41DflyIndex.lc_embed_norm
+    DF_UP_D r13, Hy41DflyIndex.lc_hidden_norm
+    DF_UP_S r13, Hy41DflyIndex.lc_gate
+    DF_UP_S r13, Hy41DflyIndex.lc_up
+    DF_UP_S r13, Hy41DflyIndex.lc_down
+    DF_UP_S r13, Hy41DflyIndex.lc_out
+    DF_UP_D r13, Hy41DflyIndex.lc_slot_scale
+    ; Convert lc_slot_scale BF16[7] -> F32[7] at cursor
+    mov rax, [rsp + 512]
+    mov [r13 + Hy41DflyIndex.lc_slot_scale_f32], rax
+    add qword [rsp + 512], 256
+    mov rsi, [r13 + Hy41DflyIndex.lc_slot_scale + Hy41DenseRef.gpu_va]
+    mov rdi, rax
+    xor ecx, ecx
+.ss_cv:
+    cmp ecx, HY41_DFLY_DRAFT
+    jae .ss_done
+    movzx edx, word [rsi + rcx*2]
+    shl edx, 16
+    mov [rdi + rcx*4], edx
+    inc ecx
+    jmp .ss_cv
+.ss_done:
+    DF_UP_D r13, Hy41DflyIndex.conf_w
+    DF_UP_D r13, Hy41DflyIndex.conf_b
+    DF_UP_D r13, Hy41DflyIndex.final_norm
+
+    xor r15d, r15d
+.df_up_lp:
+    cmp r15d, HY41_DFLY_LAYERS
+    jae .df_close_ok
+    imul rax, r15, Hy41DflyLayer_size
+    lea rbp, [r13 + Hy41DflyIndex.layers + rax]
+    DF_UP_D rbp, Hy41DflyLayer.input_norm
+    DF_UP_D rbp, Hy41DflyLayer.post_attn_norm
+    DF_UP_D rbp, Hy41DflyLayer.q_a_norm
+    DF_UP_D rbp, Hy41DflyLayer.kv_a_norm
+    DF_UP_D rbp, Hy41DflyLayer.post_proj_norm
+    DF_UP_D rbp, Hy41DflyLayer.sink_param
+    ; Convert sink_param BF16[32] -> F32[32] at cursor
+    mov rax, [rsp + 512]
+    mov [rbp + Hy41DflyLayer.sink_f32_va], rax
+    add qword [rsp + 512], 256
+    mov rsi, [rbp + Hy41DflyLayer.sink_param + Hy41DenseRef.gpu_va]
+    mov rdi, rax
+    xor ecx, ecx
+.sk_cv:
+    cmp ecx, HY41_SPARSE_HEADS
+    jae .sk_done
+    movzx edx, word [rsi + rcx*2]
+    shl edx, 16
+    mov [rdi + rcx*4], edx
+    inc ecx
+    jmp .sk_cv
+.sk_done:
+    DF_UP_D rbp, Hy41DflyLayer.kv_a_proj
+    DF_UP_S rbp, Hy41DflyLayer.q_a_proj
+    DF_UP_S rbp, Hy41DflyLayer.q_b_proj
+    DF_UP_S rbp, Hy41DflyLayer.kv_b_proj
+    DF_UP_S rbp, Hy41DflyLayer.linear_gate
+    DF_UP_S rbp, Hy41DflyLayer.o_proj
+    DF_UP_S rbp, Hy41DflyLayer.mlp_gate
+    DF_UP_S rbp, Hy41DflyLayer.mlp_up
+    DF_UP_S rbp, Hy41DflyLayer.mlp_down
+    ; Reserve decoded kv_b_bf16 slot (32 * 448 * 512 * 2 = 14,680,064 B)
+    mov rax, [rsp + 512]
+    mov [rbp + Hy41DflyLayer.kv_b_bf16_va], rax
+    add qword [rsp + 512], ((32 * 448 * 512 * 2) + 255) & ~255
+    inc r15d
+    jmp .df_up_lp
+
+.df_close_ok:
+    mov edi, [rsp + 528]
+    mov eax, HY41_SYS_close
+    syscall
+    xor eax, eax
+    add rsp, 568
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.df_err_close:
+    mov edi, [rsp + 528]
+    mov eax, HY41_SYS_close
+    syscall
+.df_err_io:
+    mov eax, HY41_ERR_READ
+    jmp .df_ret
+.df_err_kfd:
+    mov eax, HY41_ERR_KFD
+.df_ret:
+    add rsp, 568
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rbp

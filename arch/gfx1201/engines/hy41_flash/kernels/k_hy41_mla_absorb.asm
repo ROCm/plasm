@@ -5,7 +5,7 @@
 ;   mode 0 (q_absorb):
 ;     q_lat[t, h, l] = sum_{k=0..191} q[t, h, k] * bf16(W_k^T[h, l, k])
 ;     q is [B, H, 256] f32 (first 192 = q_nope), kv_b is [H, 458752 B] where W_k^T[h] is [512, 192] bf16.
-;     grid_x = B * H * 512 * 32, block_x = 32 (1 Wave32 per (t, h, l), 0 LDS, coalesced!)
+;     grid_x = B * H * 512 * 32, block_x = 32 (1 Wave32 per (t, h, l), 0 LDS, coalesced.)
 ;   mode 1 (v_absorb_gate):
 ;     out[t, h, v] = (sum_{l=0..511} u_lat[t, h, l] * bf16(kv_b[h*448 + 192 + v, l]))
 ;                    * sigmoid(gate[t, h, v])
@@ -41,9 +41,9 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 ; ============================================================================
-; Mode 0: q_absorb — wg_id = (t*H + h)*512 + l (block_x=32, 1 Wave32/l, 0 LDS!)
+; Mode 0: q_absorb — wg_id = (t*H + h)*512 + l (block_x=32, 1 Wave32/l, 0 LDS.)
 ; Each lane reads 6 floats of q[t, h, 0..191] and 6 bf16 of W_k^T[h, l, 0..191]
-; (100% coalesced across 32 lanes: iter0=k[0..127] b128/b64, iter1=k[128..191] b64/b32!).
+; (100% coalesced across 32 lanes: iter0=k[0.127] b128/b64, iter1=k[128.191] b64/b32.).
 ; ============================================================================
 .m0_qabsorb:
     R4_S_MOV_B32_LIT     16, 511

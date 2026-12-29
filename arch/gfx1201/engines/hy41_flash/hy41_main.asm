@@ -39,6 +39,8 @@ extern dsv41_tok_decode
 extern hy41_ctx_init
 extern hy41_ctx_fini
 extern hy41_step_batch
+extern hy41_dfly_draft
+extern hy41_rollback_pos
 extern g_hy41_prof
 
 section .rodata
@@ -80,6 +82,8 @@ s_opt_pp2_split:    db '--pp2-split',0
 s_opt_vram1_gb:     db '--stream-vram1-gb',0
 s_opt_raw_ids:      db '--dump-ids',0
 s_opt_profile:      db '--profile',0
+s_opt_dfly:         db '--dfly',0
+s_opt_dfly_draft:   db '--dfly-draft',0
 s_opt_help:         db '--help',0
 s_opt_h:            db '-h',0
 
@@ -106,6 +110,7 @@ s_hdr_maxtok:       db ' max_tokens=',0
 s_hdr_pfc:          db ' pf_chunk=',0
 s_hdr_eng:          db ' engram_mask=',0
 s_hdr_pp2:          db ' pp2=',0
+s_hdr_dfly:         db ' dfly=',0
 s_hdr_out:          db '--- OUTPUT ---',10,0
 s_hdr_bench:        db 10,'--- BENCHMARK ---',10,0
 
@@ -113,7 +118,11 @@ s_m_prefill:        db 'Prefill tok/s:            ',0
 s_m_decode:         db 'Decode tok/s:             ',0
 s_m_ttft:           db 'TTFT (s):                 ',0
 s_m_wall:           db 'Wall time (s):            ',0
-s_m_spec:           db 'Spec-decode hit rate (%): -',10,0
+s_m_spec_pfx:       db 'Spec-decode hit rate (%): ',0
+s_m_spec_dash:      db '-',10,0
+s_m_spec_open:      db '% (',0
+s_m_spec_slash:     db '/',0
+s_m_spec_close:     db ')',10,0
 s_m_mem:            db 'Peak memory (GiB):        ',0
 s_m_mem_gpu:        db ' (GPU=',0
 s_m_mem_host:       db ' GiB, Host VmHWM=',0
@@ -168,6 +177,11 @@ g_pfile_buf:        resb (256 * 1024)
 g_chat_buf:         resb (260 * 1024)
 g_dec_buf:          resb 512
 g_proc_buf:         resb 8192
+g_dfly_block:       resd 16
+g_dfly_acc_slot:    resd 1
+g_spec_drafted:     resq 1
+g_spec_accepted:    resq 1
+g_spec_steps:       resq 1
 
 section .text
 global _start
@@ -479,6 +493,7 @@ _start:
     OPT_U32 s_opt_pf_chunk,     [g_cfg + Hy41InitCfg.pf_chunk]
     OPT_U32 s_opt_smoke_layers, [g_cfg + Hy41InitCfg.smoke_layers]
     OPT_U32 s_opt_pp2_split,    [g_cfg + Hy41InitCfg.split_layer]
+    OPT_U32 s_opt_dfly_draft,   [g_cfg + Hy41InitCfg.dfly_max_draft]
 
     mov rdi, r14
     lea rsi, [s_opt_vram1_gb]
@@ -513,6 +528,7 @@ _start:
     OPT_FLAG s_opt_pp2,         [g_cfg + Hy41InitCfg.pp2]
     OPT_FLAG s_opt_raw_ids,     [rsp + 32]
     OPT_FLAG s_opt_profile,     [g_hy41_prof + Hy41Prof.enabled]
+    OPT_FLAG s_opt_dfly,        [g_cfg + Hy41InitCfg.use_dfly]
 
     inc rbx
     jmp .arg_lp
@@ -525,6 +541,9 @@ _start:
     syscall
 
 .args_done:
+    ; Preserve whether user explicitly passed --stream-vram-gb so ws_resolve_opts
+    ; does not shrink discrete Pool A from 22 GiB down to 6-8 GiB.
+    mov ebx, [g_ws_opts + WsCliOpts.vram_gb]
     lea rdi, [g_ws_opts]
     call ws_resolve_opts
 
@@ -538,7 +557,7 @@ _start:
 %else
     mov dword [g_cfg + Hy41InitCfg.is_unified], 0
 %endif
-    mov eax, [g_ws_opts + WsCliOpts.vram_gb]
+    mov eax, ebx                    ; only override Pool A if explicitly passed
     test eax, eax
     jz .no_vg
     shl rax, 30
@@ -756,6 +775,10 @@ _start:
     call m_print
     mov edi, [g_ctx + Hy41Ctx.pp2]
     call m_print_u64
+    lea rdi, [s_hdr_dfly]
+    call m_print
+    mov edi, [g_ctx + Hy41Ctx.dfly_active]
+    call m_print_u64
     lea rdi, [s_nl]
     call m_print
 
@@ -810,6 +833,10 @@ _start:
     mov [rsp + 48], rax             ; t_first_tok
     mov [rsp + 56], rax             ; t_last_tok (updated each decode step)
     mov dword [rsp + 68], 0         ; gen_cnt = 0
+    mov dword [g_dfly_acc_slot], 0
+    mov qword [g_spec_drafted], 0
+    mov qword [g_spec_accepted], 0
+    mov qword [g_spec_steps], 0
 
     ; --- Decode loop ---
 .dec_lp:
@@ -849,6 +876,114 @@ _start:
     cmp eax, [rsp + 24]
     jae .gen_done
 
+    ; Use DFly2.1 speculative decode when active and >= 2 tokens remain
+    cmp dword [g_ctx + Hy41Ctx.dfly_active], 0
+    je .step_b1
+    mov edx, [rsp + 24]
+    sub edx, eax                    ; rem tokens needed (>= 1)
+    cmp edx, 2
+    jb .step_b1
+
+    ; n_draft = min(dfly_max_draft, rem - 1)
+    dec edx                         ; rem - 1 >= 1
+    mov ecx, [g_ctx + Hy41Ctx.dfly_max_draft]
+    cmp edx, ecx
+    jbe .df_nd_ok
+    mov edx, ecx
+.df_nd_ok:
+    mov r14d, edx                   ; r14d = n_draft (1..7)
+
+    ; 1. Draft n_draft tokens -> g_dfly_block[0]=cur_tok, g_dfly_block[1..n_draft]
+    lea rdi, [g_ctx]
+    mov esi, [rsp + 76]             ; t1 = cur_tok
+    mov edx, [rsp + 72]             ; cur_pos
+    mov ecx, [g_dfly_acc_slot]      ; acc_slot
+    mov r8d, r14d                   ; n_draft
+    lea r9, [g_dfly_block]
+    call hy41_dfly_draft
+    test eax, eax
+    js .fail_step
+
+    ; 2. Target batched verify: B = n_draft + 1, want_logits = 2
+    lea rdi, [g_ctx]
+    lea rsi, [g_dfly_block]
+    lea edx, [r14d + 1]             ; B = n_draft + 1
+    mov ecx, [rsp + 72]             ; cur_pos
+    mov r8d, 2                      ; want_logits = 2
+    call hy41_step_batch
+    test eax, eax
+    js .fail_step
+
+    ; 3. Exact greedy acceptance: count acc in 0..n_draft
+    mov r12, [g_ctx + Hy41Ctx.dfly_out_ids_va] ; verify_ids[0..n_draft]
+    lea r13, [g_dfly_block]
+    xor ebx, ebx                    ; acc = 0
+.df_acc_lp:
+    cmp ebx, r14d
+    jae .df_acc_done
+    mov eax, [r12 + rbx*4]          ; verify_ids[acc]
+    cmp eax, [r13 + rbx*4 + 4]      ; == draft[acc]?
+    jne .df_acc_done
+    inc ebx
+    jmp .df_acc_lp
+.df_acc_done:
+    add [g_spec_drafted], r14
+    add [g_spec_accepted], rbx
+    inc qword [g_spec_steps]
+
+    ; Advance cur_pos by acc + 1 and roll back indexer pooled counts
+    lea eax, [ebx + 1]
+    add [rsp + 72], eax
+    mov [g_dfly_acc_slot], ebx      ; handover slot for next draft.
+    lea rdi, [g_ctx]
+    mov esi, [rsp + 72]
+    call hy41_rollback_pos
+
+    call m_now_ns
+    mov [rsp + 56], rax             ; t_last_tok
+
+    ; Emit verify_ids[0..acc-1] (accepted drafts), then set cur_tok = verify_ids[acc] (bonus)
+    ; and let .dec_lp emit bonus token.
+    xor r15d, r15d
+.df_emit_lp:
+    cmp r15d, ebx
+    jae .df_bonus
+    mov eax, [rsp + 68]
+    cmp eax, [rsp + 24]
+    jae .gen_done
+    mov ecx, [r12 + r15*4]
+    cmp eax, 4096
+    jae .df_no_rec
+    lea rdx, [g_gen_ids]
+    mov [rdx + rax*4], ecx
+.df_no_rec:
+    inc dword [rsp + 68]
+    cmp ecx, HY41_EOS_ID
+    je .gen_done
+    cmp dword [rsp + 28], 0
+    je .df_pr
+    cmp ecx, [rsp + 36]
+    je .gen_done
+.df_pr:
+    mov edi, ecx
+    lea rsi, [g_dec_buf]
+    mov edx, 512
+    call dsv41_tok_decode
+    test rax, rax
+    jle .df_em_nx
+    lea rdi, [g_dec_buf]
+    mov rsi, rax
+    call m_write_all
+.df_em_nx:
+    inc r15d
+    jmp .df_emit_lp
+
+.df_bonus:
+    mov eax, [r12 + rbx*4]          ; bonus token = verify_ids[acc]
+    mov [rsp + 76], eax
+    jmp .dec_lp
+
+.step_b1:
     ; Step next token (B = 1, want_logits = 1)
     lea rdi, [g_ctx]
     lea rsi, [rsp + 76]             ; &cur_tok
@@ -860,6 +995,7 @@ _start:
     js .fail_step
     mov [rsp + 76], eax
     inc dword [rsp + 72]
+    mov dword [g_dfly_acc_slot], 0
     call m_now_ns
     mov [rsp + 56], rax             ; t_last_tok
     jmp .dec_lp
@@ -959,8 +1095,32 @@ _start:
     call m_print
 
     ; 5. Spec-decode hit rate (%)
-    lea rdi, [s_m_spec]
+    lea rdi, [s_m_spec_pfx]
     call m_print
+    mov rcx, [g_spec_drafted]
+    test rcx, rcx
+    jz .spec_none
+    mov rax, [g_spec_accepted]
+    imul rax, rax, 10000
+    xor edx, edx
+    div rcx
+    mov rdi, rax
+    call m_print_fixed2
+    lea rdi, [s_m_spec_open]
+    call m_print
+    mov rdi, [g_spec_accepted]
+    call m_print_u64
+    lea rdi, [s_m_spec_slash]
+    call m_print
+    mov rdi, [g_spec_drafted]
+    call m_print_u64
+    lea rdi, [s_m_spec_close]
+    call m_print
+    jmp .spec_done
+.spec_none:
+    lea rdi, [s_m_spec_dash]
+    call m_print
+.spec_done:
 
     ; 6. Peak memory (GiB)
     call m_read_vmhwm_kib           ; rax = host KiB

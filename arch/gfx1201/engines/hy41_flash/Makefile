@@ -44,13 +44,14 @@ BIN_GFX11   := $(BUILD)/plasm-hy41-gfx1151
 HY41_K      := k_hy41_bf16_gemm k_hy41_ihc_pre k_hy41_ihc_post \
                k_hy41_mla_prep k_hy41_mla_absorb k_hy41_mla_attn \
                k_hy41_indexer_pool k_hy41_indexer_score_topk \
-               k_hy41_router_top16 k_hy41_engram k_hy41_aux
+               k_hy41_router_top16 k_hy41_engram k_hy41_aux k_hy41_dfly
 
-STQ_TRANS_K := k_stq_embed_spec1 k_stq_spec1_n80_fast k_stq_spec1_n96_fast \
+STQ_TRANS_K := k_stq_embed_spec1 k_stq_spec1_n64_fast \
+               k_stq_spec1_n80_fast k_stq_spec1_n96_fast \
                k_stq_split_reduce k_stq_pair1_moe_gu k_stq_pair1_moe_dn
 
 WMMA_K      := k_hy41_bf16_wmma k_hy41_mla_attn_wmma \
-               k_stq_spec1_n80_wmma_pf k_stq_spec1_n96_wmma_pf \
+               k_stq_spec1_n64_wmma_pf k_stq_spec1_n80_wmma_pf k_stq_spec1_n96_wmma_pf \
                k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn \
                k_dsv41_had128_q8_batch k_stq_dequant_i8 k_dsv41_wmma_i8_gemm
 
@@ -91,6 +92,9 @@ $(K12_DIR)/k_hy41_%.bin: $(K_DIR)/k_hy41_%.asm $(K_DIR)/hy41_gpu_isa.inc | $(K12
 $(K12_DIR)/k_stq_embed_spec1.bin: $(STQ_DIR)/k_stq_embed_spec1.asm | $(K12_DIR)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
 
+$(K12_DIR)/k_stq_spec1_n64_fast.bin: $(STQ_DIR)/k_stq_spec1_n64_fast.asm | $(K12_DIR)
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
+
 $(K12_DIR)/k_stq_spec1_n80_fast.bin: $(STQ_DIR)/k_stq_spec1_n80_fast.asm | $(K12_DIR)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
 
@@ -108,6 +112,9 @@ $(K12_DIR)/k_stq_pair1_moe_gu.bin: $(STQ_DIR)/k_stq_pair1_moe_gu.asm | $(K12_DIR
 
 $(K12_DIR)/k_stq_pair1_moe_dn.bin: $(STQ_DIR)/k_stq_pair1_moe_dn.asm | $(K12_DIR)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
+
+$(K12_DIR)/k_stq_spec1_n64_wmma_pf.bin: $(PF_DIR)/k_stq_spec1_n64_wmma_pf.asm | $(K12_DIR)
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(PF_DIR)/ -I$(STQ_DIR)/ $< -o $@
 
 $(K12_DIR)/k_stq_spec1_n96_wmma_pf.bin: $(PF_DIR)/k_stq_spec1_n96_wmma_pf.asm | $(K12_DIR)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(PF_DIR)/ -I$(STQ_DIR)/ $< -o $@
@@ -167,6 +174,7 @@ endef
 
 $(eval $(call NATIVE_WMMA_RULE,k_hy41_bf16_wmma,$(K_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_hy41_mla_attn_wmma,$(K_DIR)/gfx1151))
+$(eval $(call NATIVE_WMMA_RULE,k_stq_spec1_n64_wmma_pf,$(PF_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_spec1_n80_wmma_pf,$(STQ_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_spec1_n96_wmma_pf,$(PF_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_pair1_wmma_moe_gu,$(PF_DIR)/gfx1151))
@@ -256,14 +264,14 @@ verify-kernels-12: $(K12_BINS)
 		out=$$($(PYTHON) $(AMDGPU) --arch gfx1201 --skip-desc 256 --objdump $(OBJDUMP) $(K12_DIR)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$out" | tail -n 1; \
 	done
-	@echo "AMDGPU_VERIFY_12_OK: 22 kernels (0 invalid)"
+	@echo "AMDGPU_VERIFY_12_OK: 31 kernels (0 invalid)"
 
 verify-kernels-11: $(K11_BINS)
 	@for k in $(ALL_K); do \
 		out=$$($(PYTHON) $(AMDGPU) --arch gfx1151 --skip-desc 256 --objdump $(OBJDUMP) $(K11_DIR)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$out" | tail -n 1; \
 	done
-	@echo "AMDGPU_VERIFY_11_OK: 22 kernels (0 invalid)"
+	@echo "AMDGPU_VERIFY_11_OK: 31 kernels (0 invalid)"
 
 clean:
 	rm -rf $(BUILD)

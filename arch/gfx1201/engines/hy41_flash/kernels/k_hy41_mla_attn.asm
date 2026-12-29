@@ -112,7 +112,8 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .dense_go
     R4_S_SUB_CO_U32      33, 32, 22                 ; lo = hi - win
 .dense_go:
-    R4_S_SUB_CO_U32      34, 22, R_IMM(1)           ; s34 = win - 1 (mask if win > 0)
+    R4_S_LSHL_B32        34, 22, R_IMM(1)           ; 2 * win (1024-slot SWA ring)
+    R4_S_SUB_CO_U32      34, 34, R_IMM(1)           ; s34 = 2*win - 1 (1023)
     R4_S_MOV_B32         35, 33                     ; s35 = iter p = lo..hi-1
     R4_S_BRANCH          .key_lp
 

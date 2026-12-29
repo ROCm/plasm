@@ -259,7 +259,7 @@ k_hy41_mla_attn_wmma:
     v_add_nc_u32_e32     v86, s50, v83
     v_add_nc_u32_e32     v87, 128, v86
 
-    // LDS_KV read addrs for QK^T (v88..v91): RDNA3.5 replicated (no v2*16!)
+    // LDS_KV read addrs for QK^T (v88.v91): RDNA3.5 replicated (no v2*16.)
     s_lshl_b32           s50, s28, 11
     v_lshlrev_b32_e32    v100, 7, v1
     v_add_nc_u32_e32     v100, s50, v100
@@ -282,12 +282,12 @@ k_hy41_mla_attn_wmma:
     v_lshlrev_b32_e32    v92, 7, v1
     v_add_nc_u32_e32     v92, s50, v92
 
-    // LDS_KV V^T base (v93): w*2048 + v1*2 (replicated across both halves on RDNA3.5!)
+    // LDS_KV V^T base (v93): w*2048 + v1*2 (replicated across both halves on RDNA3.5.)
     s_lshl_b32           s50, s28, 11
     v_lshlrev_b32_e32    v93, 1, v1
     v_add_nc_u32_e32     v93, s50, v93
 
-    // LDS_S store addr (v94): 18432 + w*1024 + v1*64 + v2*4 (even/odd interleave!)
+    // LDS_S store addr (v94): 18432 + w*1024 + v1*64 + v2*4 (even/odd interleave.)
     s_lshl_b32           s50, s28, 10
     s_add_u32            s50, s50, 18432
     v_lshlrev_b32_e32    v94, 6, v1
@@ -311,7 +311,7 @@ k_hy41_mla_attn_wmma:
     v_add_nc_u32_e32     v96, v96, v101
     v_add_nc_u32_e32     v96, s50, v96
 
-    // LDS_P PV read addr (v97): 26624 + v1*32 (full 16 bf16 = 2x b128!)
+    // LDS_P PV read addr (v97): 26624 + v1*32 (full 16 bf16 = 2x b128.)
     v_lshlrev_b32_e32    v97, 5, v1
     v_add_nc_u32_e32     v97, 26624, v97
 
@@ -327,7 +327,8 @@ k_hy41_mla_attn_wmma:
     s_sub_u32            s37, s36, s24
 .Lrng_d_ok:
     s_sub_u32            s38, s36, s37
-    s_sub_u32            s40, s24, 1
+    s_lshl_b32           s40, s24, 1
+    s_sub_u32            s40, s40, 1
     s_branch             .Lrng_split
 .Lrng_gath:
     s_lshl_b32           s38, s25, 2

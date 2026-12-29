@@ -30,6 +30,7 @@ s_globals_st:       db '/model-globals.safetensors',0
 s_trunk_pfx:        db '/model-trunk-',0
 s_layer_pfx:        db '/model-layer-',0
 s_engram_pfx:       db '/engram-layer-',0
+s_dfly_st:          db '/model-dfly.safetensors',0
 s_st_ext:           db '.safetensors',0
 
 ; Sparse layer lookup (0..41 -> 0..11 or -1)
@@ -70,6 +71,26 @@ k_hash_strs:        dq k_hash_str_0, k_hash_str_1, k_hash_str_2, k_hash_str_3
 p_pad:              db '__pad__.',0
 p_vit:              db 'vit.',0
 p_layers:           db 'model.layers.',0
+p_dfly:             db 'model.dfly_layers.',0
+n_dfly_enorm:       db 'mtp_fusion.enorm.weight',0
+n_dfly_hnorm:       db 'mtp_fusion.hnorm.weight',0
+n_dfly_eh:          db 'mtp_fusion.eh_proj.',0
+n_dfly_g0:          db 'mtp_fusion.gate',0
+n_dfly_g1:          db 'mtp_fusion.gate1',0
+n_dfly_g2:          db 'mtp_fusion.gate2',0
+n_dfly_lc_en:       db 'logit_correction.embed_norm.weight',0
+n_dfly_lc_hn:       db 'logit_correction.hidden_norm.weight',0
+n_dfly_lc_g:        db 'logit_correction.gate_proj.',0
+n_dfly_lc_u:        db 'logit_correction.up_proj.',0
+n_dfly_lc_d:        db 'logit_correction.down_proj.',0
+n_dfly_lc_o:        db 'logit_correction.out_proj.',0
+n_dfly_lc_ss:       db 'logit_correction.slot_scale',0
+n_dfly_cw:          db 'confidence_head.proj.weight',0
+n_dfly_cb:          db 'confidence_head.proj.bias',0
+n_dfly_fn:          db 'final_norm.weight',0
+align 16
+hy41_dfly_targets:
+    dd 25, 29, 33, 37, 41
 n_embed_tr:         db 'model.embed_tokens.trellis',0
 n_embed_suh:        db 'model.embed_tokens.suh',0
 n_embed_svh:        db 'model.embed_tokens.svh',0
@@ -770,6 +791,14 @@ record_tensor:
     test rax, rax
     jns .is_layer
 
+    ; Check "model.dfly_layers." prefix
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [p_dfly]
+    call st_pfx
+    test rax, rax
+    jns .is_dfly
+
     ; --- Global tensors ---
     %macro CHK_GLOB_DENSE 2
         mov rdi, r12
@@ -854,6 +883,99 @@ record_tensor:
     lea rsi, [s_svh]
     mov edx, 3
     jmp .set_stq
+
+.is_dfly:
+    add r12, rax
+    sub r13, rax
+    ; Check if starts with digit 0..4 (layer tensor) vs global dfly tensor
+    test r13, r13
+    jz .done
+    movzx eax, byte [r12]
+    cmp al, '0'
+    jb .dfly_glob
+    cmp al, '4'
+    ja .dfly_glob
+    cmp r13, 3
+    jb .done
+    cmp byte [r12 + 1], '.'
+    jne .done
+    sub eax, '0'                    ; li = 0..4
+    add r12, 2
+    sub r13, 2
+    imul rbp, rax, Hy41DflyLayer_size
+    lea rbp, [rbx + Hy41PackIndex.dfly + Hy41DflyIndex.layers + rbp]
+
+    %macro CHK_DF_DENSE 2
+        mov rdi, r12
+        mov rsi, r13
+        lea rdx, [%1]
+        call st_eq
+        test eax, eax
+        jz %%no
+        lea rdi, [rbp + %2]
+        jmp .set_dense
+    %%no:
+    %endmacro
+    %macro CHK_DF_STQ 2
+        mov rdi, r12
+        mov rsi, r13
+        lea rdx, [%1]
+        call st_pfx
+        test rax, rax
+        js %%no
+        lea rdi, [rbp + %2]
+        lea rsi, [r12 + rax]
+        mov rdx, r13
+        sub rdx, rax
+        jmp .set_stq
+    %%no:
+    %endmacro
+
+    CHK_DF_DENSE n_in_norm,  Hy41DflyLayer.input_norm
+    CHK_DF_DENSE n_pa_norm,  Hy41DflyLayer.post_attn_norm
+    CHK_DF_DENSE n_qa_norm,  Hy41DflyLayer.q_a_norm
+    CHK_DF_DENSE n_kva_norm, Hy41DflyLayer.kv_a_norm
+    CHK_DF_DENSE n_pp_norm,  Hy41DflyLayer.post_proj_norm
+    CHK_DF_DENSE n_sink,     Hy41DflyLayer.sink_param
+    CHK_DF_DENSE n_kva_w,    Hy41DflyLayer.kv_a_proj
+    CHK_DF_STQ   n_qa_pfx,   Hy41DflyLayer.q_a_proj
+    CHK_DF_STQ   n_qb_pfx,   Hy41DflyLayer.q_b_proj
+    CHK_DF_STQ   n_kvb_pfx,  Hy41DflyLayer.kv_b_proj
+    CHK_DF_STQ   n_lg_pfx,   Hy41DflyLayer.linear_gate
+    CHK_DF_STQ   n_op_pfx,   Hy41DflyLayer.o_proj
+    ; mlp.{gate_proj, up_proj, down_proj}.*
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [n_mlp_pfx]
+    call st_pfx
+    test rax, rax
+    js .done
+    add r12, rax
+    sub r13, rax
+    CHK_DF_STQ   n_mlp_gate, Hy41DflyLayer.mlp_gate
+    CHK_DF_STQ   n_mlp_up,   Hy41DflyLayer.mlp_up
+    CHK_DF_STQ   n_mlp_dn,   Hy41DflyLayer.mlp_down
+    jmp .done
+
+.dfly_glob:
+    lea rbp, [rbx + Hy41PackIndex.dfly]
+    CHK_DF_DENSE n_dfly_enorm, Hy41DflyIndex.enorm
+    CHK_DF_DENSE n_dfly_hnorm, Hy41DflyIndex.hnorm
+    CHK_DF_DENSE n_dfly_g0,    Hy41DflyIndex.gate0
+    CHK_DF_DENSE n_dfly_g1,    Hy41DflyIndex.gate1
+    CHK_DF_DENSE n_dfly_g2,    Hy41DflyIndex.gate2
+    CHK_DF_DENSE n_dfly_lc_en, Hy41DflyIndex.lc_embed_norm
+    CHK_DF_DENSE n_dfly_lc_hn, Hy41DflyIndex.lc_hidden_norm
+    CHK_DF_DENSE n_dfly_lc_ss, Hy41DflyIndex.lc_slot_scale
+    CHK_DF_DENSE n_dfly_cw,    Hy41DflyIndex.conf_w
+    CHK_DF_DENSE n_dfly_cb,    Hy41DflyIndex.conf_b
+    CHK_DF_DENSE n_dfly_fn,    Hy41DflyIndex.final_norm
+    CHK_DF_STQ   n_dfly_eh,    Hy41DflyIndex.eh_proj
+    CHK_DF_STQ   n_dfly_lc_g,  Hy41DflyIndex.lc_gate
+    CHK_DF_STQ   n_dfly_lc_u,  Hy41DflyIndex.lc_up
+    CHK_DF_STQ   n_dfly_lc_d,  Hy41DflyIndex.lc_down
+    CHK_DF_STQ   n_dfly_lc_o,  Hy41DflyIndex.lc_out
+    jmp .done
 
 .is_layer:
     ; Parse layer index L after "model.layers."
@@ -1791,7 +1913,7 @@ hy41_scan_pack_dir:
     xor r13d, r13d
 .eg_lp:
     cmp r13d, 4
-    jae .finalize_rg
+    jae .scan_dfly
     lea r9, [hy41_engram_layers]
     mov ecx, [r9 + r13*4]
     lea rdi, [rsp]
@@ -1809,6 +1931,33 @@ hy41_scan_pack_dir:
 .eg_nx:
     inc r13d
     jmp .eg_lp
+
+    ; 5. Optional model-dfly.safetensors (fidx = 300)
+.scan_dfly:
+    lea rdi, [rsp]
+    lea rsi, [rbx + Hy41PackIndex.pack_dir]
+    lea rdx, [s_dfly_st]
+    mov ecx, -1
+    xor r8d, r8d
+    call build_path
+    mov rdi, rbx
+    lea rsi, [rsp]
+    mov edx, 300
+    call scan_one_shard
+    test eax, eax
+    js .finalize_rg
+    mov dword [rbx + Hy41PackIndex.dfly + Hy41DflyIndex.present], 1
+    ; Populate target_layer = [25, 29, 33, 37, 41]
+    xor ecx, ecx
+    lea r9, [hy41_dfly_targets]
+.dft_lp:
+    cmp ecx, HY41_DFLY_LAYERS
+    jae .finalize_rg
+    mov eax, [r9 + rcx*4]
+    imul rdx, rcx, Hy41DflyLayer_size
+    mov [rbx + Hy41PackIndex.dfly + Hy41DflyIndex.layers + rdx + Hy41DflyLayer.target_layer], eax
+    inc ecx
+    jmp .dft_lp
 
 .finalize_rg:
     ; Detect trunk_n from L0 q_a_proj.rate_n (80 for 2.25bpw, 96 for 4bpw)

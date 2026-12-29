@@ -140,7 +140,7 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     41, R_IMM(3), 0            ; v41 = cx (0..3)
     R4_V_ADD_NC_U32_E32  42, 32, 40                 ; v42 = m0 + rx
     R4_V_CMP_GT_U32_E32  14, 42                     ; vcc = (M > m0 + rx)
-    R4_S_MOV_B32         38, S_VCC_LO               ; s38 = x_valid_mask (wave-level!)
+    R4_S_MOV_B32         38, S_VCC_LO               ; s38 = x_valid_mask (wave-level.)
     ; Clamp row for safe load when out of bounds
     R4_V_MOV_B32_E32     43, R_IMM(0)
     R4_V_CNDMASK_B32_E32 42, R_VSRC(43), 42         ; clamped row (0 if OOB)

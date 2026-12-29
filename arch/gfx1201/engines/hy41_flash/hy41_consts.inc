@@ -76,6 +76,7 @@
 %define HY41_SPARSE_HEADS           32
 %define HY41_SWA_HEADS              64
 %define HY41_SWA_WIN                512
+%define HY41_SWA_RING               1024        ; 2x window so spec rollback never overwrites live slots
 %define HY41_N_SPARSE_LAYERS        12          ; 0,1,5,9,13,17,21,25,29,33,37,41
 %define HY41_N_SWA_LAYERS           30
 %define HY41_SPARSE_MASK            0x0000022222222223
@@ -83,6 +84,19 @@
 %define HY41_IDX_DIM                128
 %define HY41_IDX_RATIO              4
 %define HY41_IDX_GROUP_TOPK         512         ; 511 + own group = 2048 tokens
+
+; --- DFly2.1 5-Layer Speculative Drafter ---
+%define HY41_DFLY_LAYERS            5
+%define HY41_DFLY_DRAFT             7           ; max drafted tokens (block_size = 8)
+%define HY41_DFLY_DEFAULT_DRAFT     3           ; default draft depth (sweet spot on 512-expert MoE)
+%define HY41_DFLY_BLOCK             8           ; 1 bonus + 7 drafted
+%define HY41_DFLY_MASK_ID           120009
+%define HY41_DFLY_INTER             9216
+%define HY41_DFLY_LC_INTER          3072
+%define HY41_DFLY_LC_RANK           128
+%define HY41_DFLY_PICKS_N           514         ; 512 target groups + up to 2 draft groups
+%define HY41_SPEC1_N64_MULT         0x3FED4CEF
+%define HY41_SPEC1_N64_MASK         0x8FF08FF0
 
 ; --- Engram (4 modules at 0-based layers 1, 11, 21, 31; 1-based hash_ids 2, 12, 22, 32) ---
 %define HY41_ENGRAM_N_MODULES       4
@@ -316,6 +330,57 @@ struc Hy41Layer
 endstruc
 
 ; ============================================================================
+; Hy41DflyLayer - One DFly2.1 draft layer (0..4, SPEC1 n=64, 32-head GatedMLA)
+; ============================================================================
+struc Hy41DflyLayer
+    .target_layer:      resd 1      ; target KV/indexer layer: 25, 29, 33, 37, 41
+    ._pad0:             resd 1
+    .input_norm:        resb Hy41DenseRef_size      ; BF16 [3072]
+    .post_attn_norm:    resb Hy41DenseRef_size      ; BF16 [3072]
+    .q_a_norm:          resb Hy41DenseRef_size      ; BF16 [1024]
+    .kv_a_norm:         resb Hy41DenseRef_size      ; BF16 [512]
+    .post_proj_norm:    resb Hy41DenseRef_size      ; BF16 [3072]
+    .sink_param:        resb Hy41DenseRef_size      ; BF16 [32] (converted to F32 on load)
+    .sink_f32_va:       resq 1                      ; F32 [32] GPU VA
+    .kv_a_proj:         resb Hy41DenseRef_size      ; BF16 [576, 3072]
+    .q_a_proj:          resb Hy41StqLin_size        ; SPEC1 n=64 3072 -> 1024
+    .q_b_proj:          resb Hy41StqLin_size        ; SPEC1 n=64 1024 -> 32*256
+    .kv_b_proj:         resb Hy41StqLin_size        ; SPEC1 n=64 512 -> 32*448
+    .linear_gate:       resb Hy41StqLin_size        ; SPEC1 n=64 3072 -> 32*256
+    .o_proj:            resb Hy41StqLin_size        ; SPEC1 n=64 32*256 -> 3072
+    .kv_b_bf16_va:      resq 1                      ; Decoded BF16 [32*448, 512] GPU VA
+    .mlp_gate:          resb Hy41StqLin_size        ; SPEC1 n=64 3072 -> 9216
+    .mlp_up:            resb Hy41StqLin_size        ; SPEC1 n=64 3072 -> 9216
+    .mlp_down:          resb Hy41StqLin_size        ; SPEC1 n=64 9216 -> 3072
+endstruc
+
+; ============================================================================
+; Hy41DflyIndex - Complete scanned DFly2.1 drafter descriptor
+; ============================================================================
+struc Hy41DflyIndex
+    .present:           resd 1
+    ._pad0:             resd 1
+    .enorm:             resb Hy41DenseRef_size      ; BF16 [3072]
+    .hnorm:             resb Hy41DenseRef_size      ; BF16 [3072]
+    .eh_proj:           resb Hy41StqLin_size        ; SPEC1 n=64 6144 -> 3072
+    .gate0:             resb Hy41DenseRef_size      ; BF16 [3072]
+    .gate1:             resb Hy41DenseRef_size      ; BF16 [3072]
+    .gate2:             resb Hy41DenseRef_size      ; BF16 [3072]
+    .lc_embed_norm:     resb Hy41DenseRef_size      ; BF16 [3072]
+    .lc_hidden_norm:    resb Hy41DenseRef_size      ; BF16 [3072]
+    .lc_gate:           resb Hy41StqLin_size        ; SPEC1 n=64 6144 -> 3072
+    .lc_up:             resb Hy41StqLin_size        ; SPEC1 n=64 6144 -> 3072
+    .lc_down:           resb Hy41StqLin_size        ; SPEC1 n=64 3072 -> 128
+    .lc_out:            resb Hy41StqLin_size        ; SPEC1 n=96 128 -> 120832
+    .lc_slot_scale:     resb Hy41DenseRef_size      ; BF16 [7]
+    .lc_slot_scale_f32: resq 1                      ; F32 [7] GPU VA
+    .conf_w:            resb Hy41DenseRef_size      ; BF16 [1, 3200]
+    .conf_b:            resb Hy41DenseRef_size      ; BF16 [1]
+    .final_norm:        resb Hy41DenseRef_size      ; BF16 [3072]
+    .layers:            resb (HY41_DFLY_LAYERS * Hy41DflyLayer_size)
+endstruc
+
+; ============================================================================
 ; Hy41PackIndex - Complete scanned pack descriptor (mmap'd once during load)
 ; ============================================================================
 struc Hy41PackIndex
@@ -340,6 +405,8 @@ struc Hy41PackIndex
     .engram:            resb (4 * Hy41EngramLayerW_size)
     ; 42 Layers
     .layers:            resb (HY41_N_LAYERS * Hy41Layer_size)
+    ; DFly2.1 5-layer speculative drafter (model-dfly.safetensors)
+    .dfly:              resb Hy41DflyIndex_size
 endstruc
 
 ; ============================================================================

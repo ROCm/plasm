@@ -16,7 +16,7 @@
 ;           grid_x = B * 256, block_x = 256 (N multiple of 256; e.g. 1536 = 6/thread)
 ;   mode 6: Pack kv_b W_k^T[H, 512, 192] BF16 from S[R=128, H*448] f32 at l0=k0
 ;           ptr0 = kv_b_bf16, ptr1 = S_f32, p0 = H (32 or 64), p1 = R (128), p2 = k0
-;           grid_x = (H * R) * 128, block_x = 128 (96 active lanes pack 192 f32 -> 96 bf16x2!)
+;           grid_x = (H * R) * 128, block_x = 128 (96 active lanes pack 192 f32 -> 96 bf16x2.)
 ;           ptr0 = gate_ptrs_va (fixed offsets +0x0000..+0xA900 for all 14 GTT arrays)
 ;           ptr1 = res_exp_tbl_layer (512 x 128B: 9x u64 ptrs + 3x u32 rates)
 ;           ptr2 = topk_ids_va (u32[16])
@@ -44,7 +44,7 @@ bits 64
 %include "rdna4_gfx12.inc"
 %include "hy41_gpu_isa.inc"
 
-RDNA4_KERNEL_DESC 256, 64, 64, 32, 0, 0x80
+RDNA4_KERNEL_DESC 256, 64, 2048, 32, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9
@@ -205,7 +205,7 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0
     HY41_PACK_BF16X2     6, 4, 5, 7, 8              ; packed bf16x2
 
-    ; out_bf16 + (n * K_tot + k0 + r) * 2 (note n = h*448 + 192 + v -> exact W_v slot!)
+    ; out_bf16 + (n * K_tot + k0 + r) * 2 (note n = h*448 + 192 + v -> exact W_v slot.)
     R4_S_LSHL_B32        19, 12, R_IMM(1)           ; K_tot * 2 = 1024
     R4_S_MUL_I32         20, 21, 19
     R4_S_MUL_HI_U32      22, 21, 19
@@ -285,16 +285,20 @@ times (256 - 64) db 0
 .exit:
     R4_S_ENDPGM
 
-; --- Mode 5: GPU-side resident B=1 MoE pointer prep (block_x=32, grid_x=32) ---
+; --- Mode 5: GPU-side resident MoE pointer prep (B = 1..8) ---
 ; ptr0 (s[4:5]) = gate_ptrs_va (base of 14 consecutive GTT pointer/rate/mask arrays):
 ;   +0x0000 gate_ptrs[1024]  +0x2000 up_ptrs     +0x4000 dn_ptrs
 ;   +0x6000 gate_suh_ptrs    +0x8000 gate_svh    +0xA000 up_suh
 ;   +0xC000 up_svh           +0xE000 dn_suh      +0x10000 dn_svh
 ;   +0x12000 gate_n[1024]    +0x13000 up_n       +0x14000 dn_n
-;   +0x15000 uniq_mask[64]   +0x15100 uniq_slots[64]
+;   +0x15000 uniq_mask[128]  +0x15200 uniq_slots[128]
 ; ptr1 (s[6:7]) = res_exp_tbl_layer (512 x 128B: 9x u64 at +0..+71, 3x u32 at +72..+83)
-; ptr2 (s[8:9]) = topk_ids_va (u32[16])
+; ptr2 (s[8:9]) = topk_ids_va (u32[B * 16])
+; p0 (s10) = B (0 or 1 -> fast 32-lane B=1 path; 2..8 -> 128-lane GPU dedup path)
 .m5_moe_prep_res:
+    R4_S_CMP_GT_U32      10, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .m5_multi
+
     R4_V_CMP_GT_U32_E32  R_IMM(16), 0               ; lane < 16?
     R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = lane * 4
@@ -356,10 +360,10 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      16, 16, 19
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
 
-    ; Now s[16:17] = gate_ptrs_va + 0x15000 (uniq_mask_va), +0x100 = uniq_slots_va
+    ; Now s[16:17] = gate_ptrs_va + 0x15000 (uniq_mask_va), +0x200 = uniq_slots_va
     R4_V_MOV_B32_E32     4, R_IMM(1)
     R4_GLOBAL_STORE_B32  1, 4, 16, 0                ; uniq_mask[u] = 1
-    R4_GLOBAL_STORE_B32  1, 0, 16, 256              ; uniq_slots[u] = u (0..15)
+    R4_GLOBAL_STORE_B32  1, 0, 16, 512              ; uniq_slots[u] = u (0..15)
     R4_S_MOV_B32         S_EXEC_LO, 18
 
     ; Lane 16 writes zero sentinels gate_ptrs[16] = 0 and dn_ptrs[16] = 0
@@ -373,6 +377,169 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      16, 4, 19
     R4_S_ADD_CO_CI_U32   17, 5, R_IMM(0)
     R4_GLOBAL_STORE_B64  2, 4, 16, 0                ; dn_ptrs[16] = 0
+    R4_S_MOV_B32         S_EXEC_LO, 18
+    R4_S_ENDPGM
+
+; Multi-token GPU dedup for B = 2..8 (block_x=128, grid_x=128, lds_bytes=2048)
+; LDS[0..511] = eid[128], LDS[512..1023] = is_first[128], LDS[1024] = total_u
+.m5_multi:
+    R4_S_LSHL_B32        20, 10, R_IMM(4)           ; s20 = M = B * 16 (<= 128)
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
+    R4_V_MOV_B32_E32     3, R_NEG(1)                ; default eid = 0xFFFFFFFF
+    R4_V_CMP_GT_U32_E32  20, 0                      ; tid < M?
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_GLOBAL_LOAD_B32   3, 1, 8, 0                 ; eid = topk_ids[tid]
+    R4_S_WAIT_LOADCNT    0
+    R4_S_MOV_B32         S_EXEC_LO, 18
+    R4_DS_STORE_B32      1, 3, 0                    ; LDS_EID[tid] = eid
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; Determine is_first (v26): 1 iff tid < M and no j < tid has LDS_EID[j] == eid
+    R4_V_MOV_B32_E32     26, R_IMM(0)
+    R4_V_CMP_GT_U32_E32  20, 0
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_V_MOV_B32_E32     26, R_IMM(1)
+    R4_S_MOV_B32         21, R_IMM(0)               ; j = 0..M-1 (scalar loop, uniform exit)
+.m5m_f_lp:
+    R4_S_CMP_LT_U32      21, 20
+    R4_S_CBRANCH_SCC0    .m5m_f_dn
+    R4_S_LSHL_B32        22, 21, R_IMM(2)
+    R4_V_MOV_B32_E32     29, 22
+    R4_DS_LOAD_B32       30, 29, 0                  ; LDS_EID[j]
+    R4_S_WAIT_DSCNT      0
+    R4_V_CMP_LT_U32_E32  21, 0                      ; j < tid? (s21 < v0)
+    R4_S_MOV_B32         23, S_VCC_LO
+    R4_V_CMP_EQ_U32_E32  R_VSRC(30), 3              ; LDS_EID[j] == eid?
+    R4_S_AND_B32         S_VCC_LO, 23, S_VCC_LO
+    R4_V_MOV_B32_E32     31, R_IMM(0)
+    R4_V_CNDMASK_B32_E32 26, R_VSRC(26), 31         ; if (j < tid && match) is_first = 0
+    R4_S_ADD_CO_U32      21, 21, R_IMM(1)
+    R4_S_BRANCH          .m5m_f_lp
+.m5m_f_dn:
+    R4_S_MOV_B32         S_EXEC_LO, 18
+    R4_DS_STORE_B32      1, 26, 512                 ; LDS_IS_FIRST[tid] = is_first
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; Prefix sum u = sum_{k<tid} is_first[k] (v25) and total_u (lane 0 -> LDS[1024])
+    R4_V_MOV_B32_E32     25, R_IMM(0)               ; u = 0
+    R4_V_MOV_B32_E32     27, R_IMM(0)               ; mask = 0
+    R4_V_MOV_B32_E32     28, R_IMM(0)               ; slots = 0
+    R4_S_MOV_B32         21, R_IMM(0)               ; j = 0..M-1
+    R4_S_MOV_B32         24, R_IMM(0)               ; s24 = total_u (uniform.)
+.m5m_ps_lp:
+    R4_S_CMP_LT_U32      21, 20
+    R4_S_CBRANCH_SCC0    .m5m_ps_dn
+    R4_S_LSHL_B32        22, 21, R_IMM(2)
+    R4_V_MOV_B32_E32     29, 22
+    R4_DS_LOAD_B32       30, 29, 0                  ; LDS_EID[j]
+    R4_DS_LOAD_B32       31, 29, 512                ; LDS_IS_FIRST[j]
+    R4_S_WAIT_DSCNT      0
+    ; total_u += LDS_IS_FIRST[j] (uniform via readfirstlane)
+    R4_V_READFIRSTLANE_B32 23, 31
+    R4_S_ADD_CO_U32      24, 24, 23
+    ; If j < tid: u += LDS_IS_FIRST[j]
+    R4_V_ADD_NC_U32_E32  29, R_VSRC(25), 31
+    R4_V_CMP_LT_U32_E32  21, 0                      ; j < tid? (s21 < v0)
+    R4_V_CNDMASK_B32_E32 25, R_VSRC(25), 29
+    ; If LDS_EID[j] == eid: mask |= (1 << (j>>4)); slots |= ((j&15) << ((j>>4)*4))
+    R4_S_LSHR_B32        22, 21, R_IMM(4)           ; tok = j >> 4
+    R4_S_MOV_B32         23, R_IMM(1)
+    R4_S_LSHL_B32        23, 23, 22                 ; 1 << tok
+    R4_V_OR_B32_E32      29, 23, 27
+    R4_S_AND_B32         23, 21, R_IMM(15)          ; slot = j & 15
+    R4_S_LSHL_B32        22, 22, R_IMM(2)           ; tok * 4
+    R4_S_LSHL_B32        23, 23, 22                 ; slot << (tok * 4)
+    R4_V_OR_B32_E32      31, 23, 28
+    R4_V_CMP_EQ_U32_E32  R_VSRC(30), 3              ; LDS_EID[j] == eid?
+    R4_V_CNDMASK_B32_E32 27, R_VSRC(27), 29
+    R4_V_CNDMASK_B32_E32 28, R_VSRC(28), 31
+    R4_S_ADD_CO_U32      21, 21, R_IMM(1)
+    R4_S_BRANCH          .m5m_ps_lp
+.m5m_ps_dn:
+
+    ; Active first-occurrence lanes write 9 ptrs + 3 rates + uniq_mask + uniq_slots at index u (v25)
+    R4_V_CMP_EQ_U32_E32  R_IMM(1), 26               ; is_first == 1?
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 25            ; v1 = u * 4
+    R4_V_LSHLREV_B32_E32 2, R_IMM(3), 25            ; v2 = u * 8
+    R4_V_LSHLREV_B32_E32 3, R_IMM(7), 3             ; v3 = eid * 128
+
+    R4_GLOBAL_LOAD_B128  4,  3, 6, 0
+    R4_GLOBAL_LOAD_B128  8,  3, 6, 16
+    R4_GLOBAL_LOAD_B128  12, 3, 6, 32
+    R4_GLOBAL_LOAD_B128  16, 3, 6, 48
+    R4_GLOBAL_LOAD_B64   20, 3, 6, 64
+    R4_GLOBAL_LOAD_B128  22, 3, 6, 72
+    R4_S_WAIT_LOADCNT    0
+
+    R4_S_MOV_B32         16, 4
+    R4_S_MOV_B32         17, 5
+    R4_S_MOV_B32_LIT     19, 8192
+    R4_GLOBAL_STORE_B64  2, 4,  16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 6,  16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 8,  16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 10, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 12, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 14, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 16, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 18, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 20, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+
+    R4_S_MOV_B32_LIT     19, 4096
+    R4_GLOBAL_STORE_B32  1, 22, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B32  1, 23, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B32  1, 24, 16, 0
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+
+    ; uniq_mask (+0x15000) & uniq_slots (+0x15200)
+    R4_GLOBAL_STORE_B32  1, 27, 16, 0
+    R4_GLOBAL_STORE_B32  1, 28, 16, 512
+    R4_S_MOV_B32         S_EXEC_LO, 18
+
+    ; Zero trailing sentinel slots [total_u .. M-1] in gate_ptrs, dn_ptrs, uniq_mask
+    R4_V_CMP_LE_U32_E32  24, 0                      ; tid >= total_u? (s24 <= v0)
+    R4_S_MOV_B32         23, S_VCC_LO
+    R4_V_CMP_GT_U32_E32  20, 0                      ; tid < M? (s20 > v0)
+    R4_S_AND_B32         23, 23, S_VCC_LO
+    R4_S_AND_SAVEEXEC_B32 18, 23
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; tid * 4
+    R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; tid * 8
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_MOV_B32_E32     5, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 4, 4, 0                 ; gate_ptrs[u] = 0
+    R4_S_MOV_B32_LIT     19, 16384                  ; +0x4000 = dn_ptrs
+    R4_S_ADD_CO_U32      16, 4, 19
+    R4_S_ADD_CO_CI_U32   17, 5, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 4, 16, 0                ; dn_ptrs[u] = 0
+    R4_S_MOV_B32_LIT     19, 0x15000                ; uniq_mask
+    R4_S_ADD_CO_U32      16, 4, 19
+    R4_S_ADD_CO_CI_U32   17, 5, R_IMM(0)
+    R4_GLOBAL_STORE_B32  1, 4, 16, 0                ; uniq_mask[u] = 0
     R4_S_MOV_B32         S_EXEC_LO, 18
     R4_S_ENDPGM
 

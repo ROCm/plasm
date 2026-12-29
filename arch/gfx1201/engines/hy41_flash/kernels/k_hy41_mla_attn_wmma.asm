@@ -360,7 +360,8 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      37, 36, 24                 ; lo = hi - win
 .rng_d_ok:
     R4_S_SUB_CO_U32      38, 36, 37                 ; s38 = total_keys
-    R4_S_SUB_CO_U32      40, 24, R_IMM(1)           ; s40 = win - 1
+    R4_S_LSHL_B32        40, 24, R_IMM(1)           ; 2 * win (1024-slot SWA ring)
+    R4_S_SUB_CO_U32      40, 40, R_IMM(1)           ; s40 = 2*win - 1 (1023)
     R4_S_BRANCH          .rng_split
 .rng_gath:
     ; Gathered sparse: sel_groups += t * n_sel * 4; total_keys = n_sel * 4
@@ -620,11 +621,11 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 54
 
 .ep_store_o:
-    ; Coalesced O_f32[16, 64] store via LDS[w*4096] (16 heads * 64 floats = 4096 B/wave? Wait: 8*4096=32K > 27K!)
-    ; Even cleaner: 2 waves at a time? NO! Direct coalesced store in 2 halves of 16 heads:
-    ; Use LDS[0..16383] (16 KiB = 8 waves * 2048 B -> 8 heads * 64 floats = 2048 B/wave, 2 passes: h=0..7 then h=8..15)!
+    ; Coalesced O_f32[16, 64] store via LDS[w*4096] (16 heads * 64 floats = 4096 B/wave? Wait: 8*4096=32K > 27K.)
+    ; Even cleaner: 2 waves at a time? NO. Direct coalesced store in 2 halves of 16 heads:
+    ; Use LDS[0.16383] (16 KiB = 8 waves * 2048 B -> 8 heads * 64 floats = 2048 B/wave, 2 passes: h=0.7 then h=8.15).
     ; Even simpler: in O_f32[db], v1 = h_loc (0..15) and r = 0..7 is d_loc = half*8 + r ->
-    ; 4 contiguous floats = 16 B (global_store_b128!) directly to u_lat_out[(flat_th0 + v1)*2048 + w*256 + db*64 + half*32 + {0, 16}]!
+    ; 4 contiguous floats = 16 B (global_store_b128.) directly to u_lat_out[(flat_th0 + v1)*2048 + w*256 + db*64 + half*32 + {0, 16}].
     R4_S_LSHL_B32        50, 46, R_IMM(11)          ; flat_th0 * 2048
     R4_S_LSHR_B32        51, 46, R_IMM(21)
     R4_S_ADD_CO_U32      4, 4, 50

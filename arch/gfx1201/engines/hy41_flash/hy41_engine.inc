@@ -41,8 +41,10 @@ struc Hy41InitCfg
     .smoke_layers:      resd 1      ; +0x40 0 = all 42, >0 = partial smoke N
     .pp2:               resd 1      ; +0x44 1 = 2x R9700 Layer-21 resident split
     .split_layer:       resd 1      ; +0x48 split layer (0 = default 21)
+    .use_dfly:          resd 1      ; +0x4C 1 = enable DFly2.1 speculative drafter
     .pool_a1_bytes:     resq 1      ; +0x50 Card 1 Pool A budget (0 = default)
-    ._pad:              resq 1      ; +0x58
+    .dfly_max_draft:    resd 1      ; +0x58 max draft tokens (0 = default 3, 1..7)
+    ._pad:              resd 1      ; +0x5C
 endstruc                            ; 96 bytes
 
 ; ============================================================================
@@ -97,8 +99,12 @@ struc Hy41Ctx
     .karg_cursor:           resd 1
     .last_err:              resd 1
     .all_experts_resident:  resd 1
-    ._res_pad:              resd 1
+    .dfly_active:           resd 1                  ; 1 when DFly2.1 loaded & active
+    .dfly_max_draft:        resd 1                  ; 1..7 (default 3)
+    .dfly_picks_valid:      resd 1                  ; 1 when sparse picks saved for current pos
     .res_exp_tbl_va:        resq 1                  ; [41, 512, 128B] GPU resident expert table
+    .dfly_weights_va:       resq 1                  ; DFly2.1 GPU weights + decoded kv_b
+    .dfly_weights_bytes:    resq 1
 
     ; Total GPU memory allocated (for Peak memory GiB reporting)
     .total_gpu_bytes:       resq 1
@@ -135,10 +141,13 @@ struc Hy41Ctx
     .k_router_top16:        resq 1
     .k_engram:              resq 1
     .k_aux:                 resq 1
-    ; 14 shared STQ & streaming kernels
+    .k_dfly:                resq 1
+    ; Shared STQ & streaming kernels
     .k_embed_spec1:         resq 1
+    .k_spec1_n64_fast:      resq 1
     .k_spec1_n80_fast:      resq 1
     .k_spec1_n96_fast:      resq 1
+    .k_spec1_n64_wmma:      resq 1
     .k_spec1_n80_wmma:      resq 1
     .k_spec1_n96_wmma:      resq 1
     .k_had128_suh:          resq 1
@@ -248,6 +257,20 @@ struc Hy41Ctx
     .slot_list_va:          resq 1                  ; u32[64*16]
     .argmax_id_va:          resq 1                  ; u32[1]
     .argmax_val_va:         resq 1                  ; f32[1]
+    ; DFly2.1 coherent GTT IDs & persistent GPU handover buffers
+    .dfly_tok_ids_va:       resq 1                  ; u32[8] (coherent GTT)
+    .dfly_out_ids_va:       resq 1                  ; u32[8] (coherent GTT: drafted or verify argmax IDs)
+    .dfly_h_verify_va:      resq 1                  ; f32[8, 3072] (GPU: target h_final handover)
+    .dfly_picks_verify_va:  resq 1                  ; i32[5, 8, 512] (GPU: target sparse picks at 25..41)
+    .dfly_x_va:             resq 1                  ; f32[7, 3072] (GPU: DFly residual stream)
+    .dfly_e_va:             resq 1                  ; f32[2, 3072] (GPU: embed([t1, mask]))
+    .dfly_f_va:             resq 1                  ; f32[3072]    (GPU: eh_proj output)
+    .dfly_pair_va:          resq 1                  ; f32[6144]    (GPU: concat RMSNorm pair)
+    .dfly_hf_va:            resq 1                  ; f32[7, 3072] (GPU: final_norm(dfly_x))
+    .dfly_logits_va:        resq 1                  ; f32[8, 120832] (GPU: batched verify/draft logits, 3.7 MiB)
+    .dfly_delta_va:         resq 1                  ; f32[120832]  (GPU: logit_correction delta)
+    .dfly_lc_low_va:        resq 1                  ; f32[128]     (GPU: lc_down output)
+    .dfly_picks_va:         resq 1                  ; i32[7, 514]  (GPU: prepared drafter sparse picks)
 
     ; Host scratch for MoE dedup & WsEngine pinning
     .moe_uniq_eids:         resd 512

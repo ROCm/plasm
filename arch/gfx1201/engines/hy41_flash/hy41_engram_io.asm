@@ -1310,7 +1310,7 @@ hy41_engram_table_read_rows:
     sfence
     mov [rdx], ecx                  ; advance cq_head
 
-    ; Copy all n_miss rows to out_raw_98 and insert into 8-way RowCache (dedup tags!)
+    ; Copy all n_miss rows to out_raw_98 and insert into 8-way RowCache (dedup tags.)
     xor r10d, r10d                  ; m = 0..n_miss-1
 .u_ins_lp:
     cmp r10d, [rsp + 0]

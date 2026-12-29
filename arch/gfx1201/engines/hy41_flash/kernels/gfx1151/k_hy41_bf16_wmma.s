@@ -172,7 +172,7 @@ k_hy41_bf16_wmma:
     v_add_nc_u32_e32     v47, v47, v43
     v_add_nc_u32_e32     v47, 2560, v47             // w_lds_st
 
-    // RDNA3.5 replicated A/B LDS read offsets (no v2*16; each lane loads full 16 bf16 = 32 B!)
+    // RDNA3.5 replicated A/B LDS read offsets (no v2*16; each lane loads full 16 bf16 = 32 B.)
     s_lshl_b32           s28, s36, 4
     v_add_nc_u32_e32     v40, s28, v1
     v_mov_b32_e32        v43, 80
