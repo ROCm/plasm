@@ -36,7 +36,7 @@
 ;   +0x68: u64 k_idx_cache   (u8[max_seq, 128])
 ;   +0x70: u64 k_idx_scale   (f32[max_seq])
 ;   +0x78: u32 pos           (token position 0..max_seq-1)
-;   +0x7C: u32 flags         (0)
+;   +0x7C: u32 q_dim         (0 -> 3072; Flash uses 5632)
 ; Launch: grid_x = 512, block_x = 256, lds_bytes = 64
 ; ============================================================================
 bits 64
@@ -362,15 +362,23 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        6, 0, 0x30                 ; s[6:7] = q_ln_w
     R4_S_LOAD_B64        8, 0, 0x38                 ; s[8:9] = q_ln_b
     R4_S_LOAD_B64        10, 0, 0x40                ; s[10:11] = q_ln_out
+    R4_S_LOAD_B32        13, 0, 0x7C                ; s13 = q_dim (0 -> 3072)
     R4_S_WAIT_KMCNT      0
 
     R4_S_OR_B32          12, 4, 5
     R4_S_CMP_EQ_U32      12, R_IMM(0)
     R4_S_CBRANCH_SCC1    .done
 
+    R4_S_MOV_B32_LIT     31, 0xFFFF0000
+    R4_S_CMP_EQ_U32      13, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .wg1_fast3072
+    R4_S_MOV_B32_LIT     12, 3072
+    R4_S_CMP_EQ_U32      13, 12
+    R4_S_CBRANCH_SCC0    .wg1_gen
+
+.wg1_fast3072:
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = tid * 16 (F32 B128)
     R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; v2 = tid * 8  (BF16 B64)
-    R4_S_MOV_B32_LIT     31, 0xFFFF0000
 
     ; Load 12 floats of q_in -> v16..v27
     R4_GLOBAL_LOAD_B128  16, 1, 4, 0
@@ -487,3 +495,97 @@ times (256 - 64) db 0
 .done:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+
+; --- WG 1 General q_dim LayerNorm (any multiple of 4, e.g. 5632 for Flash) ---
+.wg1_gen:
+    R4_S_LSHL_B32        14, 13, R_IMM(2)           ; s14 = q_dim * 4
+    R4_S_MOV_B32_LIT     15, 4096
+    R4_V_CVT_F32_U32_E32 27, 13
+    R4_V_RCP_F32_E32     27, R_VSRC(27)             ; v27 = 1.0f / float(q_dim)
+
+    ; Pass 1: mean
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_S_MOV_B32         16, R_IMM(0)
+.wg1g_p1:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 16, 1
+    R4_V_CMP_GT_U32_E32  14, 1
+    R4_S_AND_SAVEEXEC_B32 50, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .wg1g_p1_nx
+    R4_GLOBAL_LOAD_B128  16, 1, 4, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_F32_E32     16, R_VSRC(16), 17
+    R4_V_ADD_F32_E32     18, R_VSRC(18), 19
+    R4_V_ADD_F32_E32     16, R_VSRC(16), 18
+    R4_V_ADD_F32_E32     28, R_VSRC(28), 16
+.wg1g_p1_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 50
+    R4_S_ADD_CO_U32      16, 16, 15
+    R4_S_CMP_LT_U32      16, 14
+    R4_S_CBRANCH_SCC1    .wg1g_p1
+    SUM_256_F32          28, 26, 31, 32
+    R4_V_MUL_F32_E32     26, R_VSRC(26), 27         ; v26 = mean
+
+    ; Pass 2: variance
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_S_MOV_B32         16, R_IMM(0)
+.wg1g_p2:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 16, 1
+    R4_V_CMP_GT_U32_E32  14, 1
+    R4_S_AND_SAVEEXEC_B32 50, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .wg1g_p2_nx
+    R4_GLOBAL_LOAD_B128  16, 1, 4, 0
+    R4_S_WAIT_LOADCNT    0
+%assign _i 0
+%rep 4
+    R4_V_SUB_F32_E32     (16 + _i), R_VSRC(16 + _i), 26
+    R4_V_FMAC_F32_E32    28, R_VSRC(16 + _i), (16 + _i)
+%assign _i (_i + 1)
+%endrep
+.wg1g_p2_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 50
+    R4_S_ADD_CO_U32      16, 16, 15
+    R4_S_CMP_LT_U32      16, 14
+    R4_S_CBRANCH_SCC1    .wg1g_p2
+    SUM_256_F32          28, 30, 31, 32
+    R4_V_MUL_F32_E32     30, R_VSRC(30), 27
+    R4_V_ADD_F32_LIT     30, 0x358637BD, 30
+    R4_V_RSQ_F32_E32     30, R_VSRC(30)             ; v30 = inv_std
+
+    ; Pass 3: normalize * w + b -> q_ln_out
+    R4_S_MOV_B32         16, R_IMM(0)
+.wg1g_p3:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 16, 1
+    R4_V_CMP_GT_U32_E32  14, 1
+    R4_S_AND_SAVEEXEC_B32 50, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .wg1g_p3_nx
+    R4_V_LSHRREV_B32_E32 2, R_IMM(1), 1
+    R4_GLOBAL_LOAD_B128  16, 1, 4, 0
+    R4_GLOBAL_LOAD_B64   6,  2, 6, 0
+    R4_GLOBAL_LOAD_B64   8,  2, 8, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 12, R_IMM(16), 6
+    R4_V_AND_B32_E32     13, 31, 6
+    R4_V_LSHLREV_B32_E32 14, R_IMM(16), 7
+    R4_V_AND_B32_E32     15, 31, 7
+    R4_V_LSHLREV_B32_E32 20, R_IMM(16), 8
+    R4_V_AND_B32_E32     21, 31, 8
+    R4_V_LSHLREV_B32_E32 22, R_IMM(16), 9
+    R4_V_AND_B32_E32     23, 31, 9
+%assign _i 0
+%rep 4
+    R4_V_SUB_F32_E32     (16 + _i), R_VSRC(16 + _i), 26
+    R4_V_MUL_F32_E32     (16 + _i), R_VSRC(16 + _i), 30
+    R4_V_MUL_F32_E32     (16 + _i), R_VSRC(16 + _i), (12 + _i)
+    R4_V_ADD_F32_E32     (16 + _i), R_VSRC(16 + _i), (20 + _i)
+%assign _i (_i + 1)
+%endrep
+    R4_COLL_GLOBAL_STORE_B128 1, 16, 10, 0
+.wg1g_p3_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 50
+    R4_S_ADD_CO_U32      16, 16, 15
+    R4_S_CMP_LT_U32      16, 14
+    R4_S_CBRANCH_SCC1    .wg1g_p3
+    R4_S_BRANCH          .done

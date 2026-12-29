@@ -15,13 +15,13 @@
 ;   +0x30 q_conv_w, +0x38 k_conv_w, +0x40 v_conv_w, +0x48 q_conv_st, +0x50 k_conv_st, +0x58 v_conv_st
 ;   +0x60 S_mat, +0x68 A_log, +0x70 dt_bias, +0x78 o_norm, +0x80 out_f32
 ;   +0x88 snap_S, +0x90 snap_q_conv, +0x98 snap_k_conv, +0xA0 snap_v_conv (0 = skip)
-;   +0xA8 u32 rows (1..4), +0xAC u32 n_heads (12 or 24)
+;   +0xA8 u32 rows (1..4), +0xAC u32 n_heads (12|20|24|40), +0xB0 f32 decay_lb (0 => -1e30f)
 ; LDS: +0x000 q_hat(512B), +0x200 k_hat(1536B), +0x800 v_conv(768B), +0xB00 red(512B), +0xD00 wave_red(16B)
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
 
-RDNA4_KERNEL_DESC 256, 176, 3584, 96, 0, 0x80
+RDNA4_KERNEL_DESC 256, 192, 3584, 96, 0, 0x80
 times (256 - 64) db 0
 
 ; Local GFX12 DS_LOAD_B128 macro (verified via llvm-mc --mcpu=gfx1201)
@@ -394,9 +394,14 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     28, 0x41A00000             ; 20.0f
     R4_V_CMP_LT_F32_E32  28, 10                     ; vcc = (20.0 < xv)
     R4_V_CNDMASK_B32_E32 10, R_VSRC(11), 10
-    ; g = max(-exp(A_log) * sp, -1e30f)
+    ; g = max(-exp(A_log) * sp, decay_lb) where decay_lb = (ka[0xB0] != 0) ? ka[0xB0] : -1e30f
     R4_V_MUL_F32_E32     10, 12, 10
+    R4_S_LOAD_B32        28, 0, 0xB0
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      28, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .lb_ok
     R4_S_MOV_B32_LIT     28, 0xF149F2CA             ; -1e30f
+.lb_ok:
     R4_V_MAX_NUM_F32_E32 10, 28, 10
     ; decay = exp(g)
     R4_V_MUL_F32_LIT     10, 0x3FB8AA3B, 10

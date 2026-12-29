@@ -7,7 +7,7 @@
 ;   In-Place Residual Add (mtp_h = bf16r(mtp_h + res_in))
 ;
 ; Features:
-;   - Supports D=768 (192 active threads x 4 floats) or D=3072 (256 x 12 floats)
+;   - Supports D=768, D=3072 fast paths and general D (e.g. 1536, 5632 for Flash)
 ;   - Supports arbitrary in_stride and out_stride (e.g. out_stride=24576 to
 ;     scatter mtp_norm_e / mtp_norm_h straight into ACT_MTP_CONCAT[row, 6144])
 ;   - If res_in != 0: computes x = x_in + res_in (optionally bf16r if flags&4),
@@ -86,10 +86,13 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = tid * 16 (F32 B128)
     R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; v2 = tid * 8  (BF16 B64)
 
-    ; Dispatch D == 768 vs D == 3072
+    ; Dispatch D == 768, D == 3072, or general D (e.g. 1536, 5632)
     R4_S_MOV_B32_LIT     20, 768
     R4_S_CMP_EQ_U32      12, 20
     R4_S_CBRANCH_SCC1    .mode_768
+    R4_S_MOV_B32_LIT     20, 3072
+    R4_S_CMP_EQ_U32      12, 20
+    R4_S_CBRANCH_SCC0    .mode_gen
 
 ; ============================================================================
 ; D = 3072 (256 threads x 12 floats = 3 x B128)
@@ -334,5 +337,151 @@ times (256 - 64) db 0
 .d768_st:
     R4_COLL_GLOBAL_STORE_B128 1, 16, 4, 0
 .d768_done:
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM
+
+; ============================================================================
+; GENERAL D (any multiple of 4, e.g. D=1536 latent_norm, D=5632 Flash MTP)
+; ============================================================================
+.mode_gen:
+    R4_S_LSHL_B32        25, 12, R_IMM(2)           ; s25 = D * 4
+    R4_S_MOV_B32_LIT     26, 4096                   ; chunk stride (256 * 16B)
+
+    ; Pass 1: optional residual add (+ in-place x_in write) + sum_sq
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_S_MOV_B32         27, R_IMM(0)               ; base = 0
+.gen_p1_lp:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 27, 1
+    R4_V_CMP_GT_U32_E32  25, 1
+    R4_S_AND_SAVEEXEC_B32 24, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .gen_p1_nx
+    R4_GLOBAL_LOAD_B128  16, 1, 6, 0
+    R4_S_CMP_EQ_U32      21, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .gen_p1_nores
+    R4_GLOBAL_LOAD_B128  4, 1, 10, 0
+    R4_S_WAIT_LOADCNT    0
+%assign _i 0
+%rep 4
+    R4_V_ADD_F32_E32     (16 + _i), R_VSRC(16 + _i), (4 + _i)
+%assign _i (_i + 1)
+%endrep
+    R4_S_AND_B32         22, 15, R_IMM(4)
+    R4_S_CMP_EQ_U32      22, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .gen_p1_rst
+%assign _i 0
+%rep 4
+    BF16R_INPLACE        (16 + _i), 29
+%assign _i (_i + 1)
+%endrep
+.gen_p1_rst:
+    R4_COLL_GLOBAL_STORE_B128 1, 16, 6, 0
+    R4_S_BRANCH          .gen_p1_sq
+.gen_p1_nores:
+    R4_S_WAIT_LOADCNT    0
+    R4_S_AND_B32         22, 15, R_IMM(2)
+    R4_S_CMP_EQ_U32      22, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .gen_p1_sq
+%assign _i 0
+%rep 4
+    BF16R_INPLACE        (16 + _i), 29
+%assign _i (_i + 1)
+%endrep
+.gen_p1_sq:
+    R4_V_FMAC_F32_E32    28, R_VSRC(16), 16
+    R4_V_FMAC_F32_E32    28, R_VSRC(17), 17
+    R4_V_FMAC_F32_E32    28, R_VSRC(18), 18
+    R4_V_FMAC_F32_E32    28, R_VSRC(19), 19
+.gen_p1_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 24
+    R4_S_ADD_CO_U32      27, 27, 26
+    R4_S_CMP_LT_U32      27, 25
+    R4_S_CBRANCH_SCC1    .gen_p1_lp
+    R4_S_WAIT_STORECNT   0
+
+    ; 256-thread sum reduction
+    R4_WAVE32_SUM_F32    28, 29
+    R4_V_AND_B32_E32     29, R_IMM(31), 0
+    R4_V_LSHRREV_B32_E32 3, R_IMM(5), 0
+    R4_V_LSHLREV_B32_E32 3, R_IMM(2), 3
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 29
+    R4_S_AND_SAVEEXEC_B32 23, S_VCC_LO
+    R4_DS_STORE_B32      3, 28, 0
+    R4_S_MOV_B32         S_EXEC_LO, 23
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+    R4_V_MOV_B32_E32     3, R_IMM(0)
+    R4_DS_LOAD_B32       4,  3, 0
+    R4_DS_LOAD_B32       5,  3, 4
+    R4_DS_LOAD_B32       6,  3, 8
+    R4_DS_LOAD_B32       7,  3, 12
+    R4_DS_LOAD_B32       8,  3, 16
+    R4_DS_LOAD_B32       9,  3, 20
+    R4_DS_LOAD_B32       10, 3, 24
+    R4_DS_LOAD_B32       11, 3, 28
+    R4_S_WAIT_DSCNT      0
+    R4_V_ADD_F32_E32     4,  R_VSRC(4),  5
+    R4_V_ADD_F32_E32     6,  R_VSRC(6),  7
+    R4_V_ADD_F32_E32     8,  R_VSRC(8),  9
+    R4_V_ADD_F32_E32     10, R_VSRC(10), 11
+    R4_V_ADD_F32_E32     4,  R_VSRC(4),  6
+    R4_V_ADD_F32_E32     8,  R_VSRC(8),  10
+    R4_V_ADD_F32_E32     28, R_VSRC(4),  8
+
+    ; inv_rms = rsqrt(sum_sq / float(D) + eps) -> v28
+    R4_V_CVT_F32_U32_E32 4, 12
+    R4_V_RCP_F32_E32     4, R_VSRC(4)
+    R4_V_MUL_F32_E32     28, R_VSRC(28), 4
+    R4_V_ADD_F32_E32     28, 16, 28
+    R4_V_RSQ_F32_E32     28, R_VSRC(28)
+
+    ; Pass 2: reload x_in + norm_w, apply inv_rms * w, optional bf16r, store out_f32
+    R4_S_MOV_B32         27, R_IMM(0)
+.gen_p2_lp:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 27, 1
+    R4_V_CMP_GT_U32_E32  25, 1
+    R4_S_AND_SAVEEXEC_B32 24, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .gen_p2_nx
+    R4_V_LSHRREV_B32_E32 2, R_IMM(1), 1
+    R4_GLOBAL_LOAD_B128  16, 1, 6, 0
+    R4_GLOBAL_LOAD_B64   12, 2, 8, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_S_CMP_EQ_U32      21, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .gen_p2_nobf_in
+    R4_S_AND_B32         22, 15, R_IMM(2)
+    R4_S_CMP_EQ_U32      22, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .gen_p2_nobf_in
+%assign _i 0
+%rep 4
+    BF16R_INPLACE        (16 + _i), 29
+%assign _i (_i + 1)
+%endrep
+.gen_p2_nobf_in:
+    R4_V_LSHLREV_B32_E32 4, R_IMM(16), 12
+    R4_V_AND_B32_E32     5, 31, 12
+    R4_V_LSHLREV_B32_E32 6, R_IMM(16), 13
+    R4_V_AND_B32_E32     7, 31, 13
+%assign _i 0
+%rep 4
+    R4_V_MUL_F32_E32     (16 + _i), R_VSRC(16 + _i), 28
+    R4_V_MUL_F32_E32     (16 + _i), R_VSRC(16 + _i), (4 + _i)
+%assign _i (_i + 1)
+%endrep
+    R4_S_AND_B32         22, 15, R_IMM(1)
+    R4_S_CMP_EQ_U32      22, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .gen_p2_st
+%assign _i 0
+%rep 4
+    BF16R_INPLACE        (16 + _i), 29
+%assign _i (_i + 1)
+%endrep
+.gen_p2_st:
+    R4_COLL_GLOBAL_STORE_B128 1, 16, 4, 0
+.gen_p2_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 24
+    R4_S_ADD_CO_U32      27, 27, 26
+    R4_S_CMP_LT_U32      27, 25
+    R4_S_CBRANCH_SCC1    .gen_p2_lp
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

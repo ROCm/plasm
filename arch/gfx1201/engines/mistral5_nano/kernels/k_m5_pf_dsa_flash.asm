@@ -19,13 +19,11 @@
 ;   grid_x = n_p_chunks * n_mt * 256 (n_mt=1|2), block_x = 256, LDS = 9216B.
 ;
 ; Unified 128B Kernarg (+0x78=pos_start, +0x7C=mode_flags):
-;   M0: +0x00 k_in, +0x08 v_in, +0x10 k_idx_in, +0x18 k_idx_ln_w, +0x20 k_idx_ln_b,
-;       +0x28 q_in, +0x30 q_ln_w, +0x38 q_ln_b, +0x40 q_ln_out, +0x48 k_cache,
-;       +0x50 k_scale, +0x58 v_cache, +0x60 v_scale, +0x68 k_idx_cache, +0x70 k_idx_scale.
+;   M0: +0x00..+0x70 same, +0x7C (0 | (q_dim << 16); q_dim=0 -> 3072, Flash uses 5632).
 ;   M1: +0x00 q_idx, +0x08 w_idx, +0x10 k_idx_cache, +0x18 k_idx_scale, +0x20 scores_scratch,
-;       +0x28 topk_indices, +0x30 topk(2048), +0x34 scores_stride_bytes, +0x7C (1|bit2|bit3).
+;       +0x28 topk_indices, +0x30 topk(2048), +0x34 scores_stride_bytes, +0x7C (1|bit2|bit3|bit4=idx8).
 ;   M2: +0x00 q, +0x08 k_cache, +0x10 k_scale, +0x18 v_cache, +0x20 v_scale, +0x28 topk_idx,
-;       +0x30 out, +0x38 n_heads(8|16), +0x3C topk(2048), +0x74 M, +0x7C (2=1tok, 6=2tok TP2).
+;       +0x30 out, +0x38 n_heads(8|16|32), +0x3C topk(2048), +0x74 M, +0x7C (2=1tok, 6=2tok TP2, 10=split32).
 ;   M3: +0x00 q_idx, +0x08 w_idx, +0x10 k_idx_cache, +0x18 k_idx_scale, +0x20 scores_scratch,
 ;       +0x30 tile_m(1..64), +0x34 scores_stride_bytes, +0x38 n_mt(1|2), +0x3C p_chunk_size,
 ;       +0x78 pos_start, +0x7C (3).
@@ -321,7 +319,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 50
     R4_S_BRANCH          .done
 
-    ; --- Mode 0B: q_ln LayerNorm[3072] for token tok ---
+    ; --- Mode 0B: q_ln LayerNorm[q_dim] for token tok (q_dim = mode_flags>>16, 0 -> 3072) ---
 .m0_q_ln:
     R4_S_LOAD_B64        4,  0, 0x28                ; q_in
     R4_S_LOAD_B64        6,  0, 0x30                ; q_ln_w
@@ -333,6 +331,15 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      12, R_IMM(0)
     R4_S_CBRANCH_SCC1    .done
 
+    R4_S_MOV_B32_LIT     31, 0xFFFF0000
+    R4_S_LSHR_B32        13, 41, R_IMM(16)          ; s13 = q_dim (0 -> 3072)
+    R4_S_CMP_EQ_U32      13, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m0_qln_3072
+    R4_S_MOV_B32_LIT     12, 3072
+    R4_S_CMP_EQ_U32      13, 12
+    R4_S_CBRANCH_SCC0    .m0_qln_gen
+
+.m0_qln_3072:
     R4_S_MOV_B32_LIT     17, 12288                  ; 3072 * 4
     R4_S_MUL_I32         17, 3, 17
     PF_S_ADD64_U32       4,  17
@@ -340,7 +347,6 @@ times (256 - 64) db 0
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
     R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0
-    R4_S_MOV_B32_LIT     31, 0xFFFF0000
 
     R4_GLOBAL_LOAD_B128  16, 1, 4, 0
     R4_GLOBAL_LOAD_B128  20, 1, 4, 4096
@@ -413,6 +419,100 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B128 1, 24, 10, 8192
     R4_S_BRANCH          .done
 
+    ; --- Mode 0B General q_dim LayerNorm (e.g. 5632 for Flash) ---
+.m0_qln_gen:
+    R4_S_LSHL_B32        14, 13, R_IMM(2)           ; s14 = q_dim * 4
+    R4_S_MUL_I32         17, 3, 14                  ; tok * q_dim * 4
+    PF_S_ADD64_U32       4,  17
+    PF_S_ADD64_U32       10, 17
+    R4_S_MOV_B32_LIT     15, 4096
+    R4_V_CVT_F32_U32_E32 27, 13
+    R4_V_RCP_F32_E32     27, R_VSRC(27)             ; 1.0f / float(q_dim)
+
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_S_MOV_B32         16, R_IMM(0)
+.m0qg_p1:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 16, 1
+    R4_V_CMP_GT_U32_E32  14, 1
+    R4_S_AND_SAVEEXEC_B32 50, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m0qg_p1_nx
+    R4_GLOBAL_LOAD_B128  16, 1, 4, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_F32_E32     16, R_VSRC(16), 17
+    R4_V_ADD_F32_E32     18, R_VSRC(18), 19
+    R4_V_ADD_F32_E32     16, R_VSRC(16), 18
+    R4_V_ADD_F32_E32     28, R_VSRC(28), 16
+.m0qg_p1_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 50
+    R4_S_ADD_CO_U32      16, 16, 15
+    R4_S_CMP_LT_U32      16, 14
+    R4_S_CBRANCH_SCC1    .m0qg_p1
+    DSA_SUM_256          28, 26, 31, 32
+    R4_V_MUL_F32_E32     26, R_VSRC(26), 27
+
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_S_MOV_B32         16, R_IMM(0)
+.m0qg_p2:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 16, 1
+    R4_V_CMP_GT_U32_E32  14, 1
+    R4_S_AND_SAVEEXEC_B32 50, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m0qg_p2_nx
+    R4_GLOBAL_LOAD_B128  16, 1, 4, 0
+    R4_S_WAIT_LOADCNT    0
+%assign _i 0
+%rep 4
+    R4_V_SUB_F32_E32     (16 + _i), R_VSRC(16 + _i), 26
+    R4_V_FMAC_F32_E32    28, R_VSRC(16 + _i), (16 + _i)
+%assign _i (_i + 1)
+%endrep
+.m0qg_p2_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 50
+    R4_S_ADD_CO_U32      16, 16, 15
+    R4_S_CMP_LT_U32      16, 14
+    R4_S_CBRANCH_SCC1    .m0qg_p2
+    DSA_SUM_256          28, 30, 31, 32
+    R4_V_MUL_F32_E32     30, R_VSRC(30), 27
+    R4_V_ADD_F32_LIT     30, 0x358637BD, 30
+    R4_V_RSQ_F32_E32     30, R_VSRC(30)
+
+    R4_S_MOV_B32         16, R_IMM(0)
+.m0qg_p3:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
+    R4_V_ADD_NC_U32_E32  1, 16, 1
+    R4_V_CMP_GT_U32_E32  14, 1
+    R4_S_AND_SAVEEXEC_B32 50, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m0qg_p3_nx
+    R4_V_LSHRREV_B32_E32 2, R_IMM(1), 1
+    R4_GLOBAL_LOAD_B128  16, 1, 4, 0
+    R4_GLOBAL_LOAD_B64   6,  2, 6, 0
+    R4_GLOBAL_LOAD_B64   8,  2, 8, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 12, R_IMM(16), 6
+    R4_V_AND_B32_E32     13, 31, 6
+    R4_V_LSHLREV_B32_E32 14, R_IMM(16), 7
+    R4_V_AND_B32_E32     15, 31, 7
+    R4_V_LSHLREV_B32_E32 20, R_IMM(16), 8
+    R4_V_AND_B32_E32     21, 31, 8
+    R4_V_LSHLREV_B32_E32 22, R_IMM(16), 9
+    R4_V_AND_B32_E32     23, 31, 9
+%assign _i 0
+%rep 4
+    R4_V_SUB_F32_E32     (16 + _i), R_VSRC(16 + _i), 26
+    R4_V_MUL_F32_E32     (16 + _i), R_VSRC(16 + _i), 30
+    R4_V_MUL_F32_E32     (16 + _i), R_VSRC(16 + _i), (12 + _i)
+    R4_V_ADD_F32_E32     (16 + _i), R_VSRC(16 + _i), (20 + _i)
+%assign _i (_i + 1)
+%endrep
+    R4_GLOBAL_STORE_B128 1, 16, 10, 0
+.m0qg_p3_nx:
+    R4_S_MOV_B32         S_EXEC_LO, 50
+    R4_S_ADD_CO_U32      16, 16, 15
+    R4_S_CMP_LT_U32      16, 14
+    R4_S_CBRANCH_SCC1    .m0qg_p3
+    R4_S_BRANCH          .done
+
 ; ============================================================================
 ; MODE 1: Batched M-Token Lightning Indexer Scoring (HW FP8) + Radix Top-2048
 ;   tok = tgid_x, causal_len = pos_start + tok + 1
@@ -462,10 +562,19 @@ times (256 - 64) db 0
     R4_S_BRANCH          .done
 
 .m1_sparse:
-    ; Offset q_idx (+tok*2048), w_idx (+tok*16), scores (+tok*scores_stride_bytes)
+    ; Offset q_idx (+tok*2048 or 4096 if idx8), w_idx (+tok*16 or 32), scores (+tok*stride)
+    R4_S_AND_B32         54, 41, R_IMM(16)          ; s54 = 16 iff idx8 (8 indexer heads)
     R4_S_LSHL_B32        19, 2, R_IMM(11)
+    R4_S_CMP_EQ_U32      54, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m1_qoff_ok
+    R4_S_LSHL_B32        19, 2, R_IMM(12)           ; tok * 4096 (8 heads)
+.m1_qoff_ok:
     PF_S_ADD64_U32       4, 19
     R4_S_LSHL_B32        19, 2, R_IMM(4)
+    R4_S_CMP_EQ_U32      54, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m1_woff_ok
+    R4_S_LSHL_B32        19, 2, R_IMM(5)            ; tok * 32 (8 heads)
+.m1_woff_ok:
     PF_S_ADD64_U32       6, 19
     R4_S_MUL_I32         19, 2, 18
     PF_S_ADD64_U32       12, 19
@@ -494,17 +603,40 @@ times (256 - 64) db 0
     R4_S_LOAD_B128       20, 6, 0                   ; w_idx[tok, 0..3]
     R4_GLOBAL_LOAD_B32   4, 2, 4, 0
     R4_GLOBAL_LOAD_B32   5, 2, 4, 1024
+    R4_S_MOV_B32_LIT     55, 0x3CB504F3             ; 1 / (4 * sqrt(128))
+    R4_S_CMP_EQ_U32      54, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m1_wld_wait
+    R4_S_MOV_B32_LIT     55, 0x3C3504F3             ; 1 / (8 * sqrt(128))
+    R4_S_LOAD_B128       50, 6, 16                  ; w_idx[tok, 4..7]
+    R4_GLOBAL_LOAD_B32   6, 2, 4, 2048
+    R4_GLOBAL_LOAD_B32   7, 2, 4, 3072
+.m1_wld_wait:
     R4_S_WAIT_KMCNT      0
 %assign _h 0
 %rep 4
-    R4_V_MOV_B32_E32     6, (20 + _h)
-    R4_V_MUL_F32_LIT     6, 0x3CB504F3, 6           ; w_idx[h] / (4 * sqrt(128))
-    R4_V_READFIRSTLANE_B32 (20 + _h), 6
+    R4_V_MOV_B32_E32     8, (20 + _h)
+    R4_V_MUL_F32_E32     8, 55, 8
+    R4_V_READFIRSTLANE_B32 (20 + _h), 8
 %assign _h (_h + 1)
 %endrep
+    R4_S_CMP_EQ_U32      54, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m1_qst_wait
+%assign _h 0
+%rep 4
+    R4_V_MOV_B32_E32     8, (50 + _h)
+    R4_V_MUL_F32_E32     8, 55, 8
+    R4_V_READFIRSTLANE_B32 (50 + _h), 8
+%assign _h (_h + 1)
+%endrep
+.m1_qst_wait:
     R4_S_WAIT_LOADCNT    0
     R4_DS_STORE_B32      2, 4, 0x0000
     R4_DS_STORE_B32      2, 5, 0x0400
+    R4_S_CMP_EQ_U32      54, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m1_qst_bar
+    R4_DS_STORE_B32      2, 6, 0x1840
+    R4_DS_STORE_B32      2, 7, 0x1C40
+.m1_qst_bar:
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
@@ -574,6 +706,54 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    4, 21, 5
     R4_V_FMAC_F32_E32    4, 22, 6
     R4_V_FMAC_F32_E32    4, 23, 7
+    ; Optional heads 4..7 when idx8 (s54 != 0), reusing already-loaded K_fp8 in v32..v63
+    R4_S_CMP_EQ_U32      54, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m1_p1_h8_done
+    R4_V_MOV_B32_E32     5, R_IMM(0)
+    R4_V_MOV_B32_E32     6, R_IMM(0)
+    R4_V_MOV_B32_E32     7, R_IMM(0)
+    R4_V_MOV_B32_E32     15, R_IMM(0)
+%assign _c 0
+%rep 8
+%assign _w 0
+%rep 4
+    R4_V_MOV_B32_LIT     13, ((_c * 16 + _w * 4) * 4)
+    R4_DS_LOAD_B128      16, 13, 0x1840
+    R4_DS_LOAD_B128      20, 13, 0x1A40
+    R4_DS_LOAD_B128      24, 13, 0x1C40
+    R4_DS_LOAD_B128      28, 13, 0x1E40
+    PF_V_CVT_PK_F32_FP8_LO 8,  R_VSRC(32 + _c * 4 + _w)
+    PF_V_CVT_PK_F32_FP8_HI 12, R_VSRC(32 + _c * 4 + _w)
+    R4_S_WAIT_DSCNT      0
+    R4_V_FMAC_F32_E32    5,  R_VSRC(16), 8
+    R4_V_FMAC_F32_E32    6,  R_VSRC(20), 8
+    R4_V_FMAC_F32_E32    7,  R_VSRC(24), 8
+    R4_V_FMAC_F32_E32    15, R_VSRC(28), 8
+    R4_V_FMAC_F32_E32    5,  R_VSRC(17), 9
+    R4_V_FMAC_F32_E32    6,  R_VSRC(21), 9
+    R4_V_FMAC_F32_E32    7,  R_VSRC(25), 9
+    R4_V_FMAC_F32_E32    15, R_VSRC(29), 9
+    R4_V_FMAC_F32_E32    5,  R_VSRC(18), 12
+    R4_V_FMAC_F32_E32    6,  R_VSRC(22), 12
+    R4_V_FMAC_F32_E32    7,  R_VSRC(26), 12
+    R4_V_FMAC_F32_E32    15, R_VSRC(30), 12
+    R4_V_FMAC_F32_E32    5,  R_VSRC(19), 13
+    R4_V_FMAC_F32_E32    6,  R_VSRC(23), 13
+    R4_V_FMAC_F32_E32    7,  R_VSRC(27), 13
+    R4_V_FMAC_F32_E32    15, R_VSRC(31), 13
+%assign _w (_w + 1)
+%endrep
+%assign _c (_c + 1)
+%endrep
+    R4_V_MAX_NUM_F32_E32 5,  R_IMM(0), 5
+    R4_V_MAX_NUM_F32_E32 6,  R_IMM(0), 6
+    R4_V_MAX_NUM_F32_E32 7,  R_IMM(0), 7
+    R4_V_MAX_NUM_F32_E32 15, R_IMM(0), 15
+    R4_V_FMAC_F32_E32    4, 50, 5
+    R4_V_FMAC_F32_E32    4, 51, 6
+    R4_V_FMAC_F32_E32    4, 52, 7
+    R4_V_FMAC_F32_E32    4, 53, 15
+.m1_p1_h8_done:
     R4_V_MUL_F32_E32     4, R_VSRC(4), 3
     PF_V_CMP_NEQ_F32_E32 R_VSRC(4), 4
     R4_V_MOV_B32_E32     5, 46
@@ -1159,6 +1339,14 @@ times (256 - 64) db 0
     R4_S_BRANCH          .m2_ptrs_ok
 
 .m2_single_tok:
+    ; Optional split-32-heads mode (mode_flags & 8 != 0): 2 WGs/tok (16 heads each)
+    R4_S_MOV_B32         27, R_IMM(0)               ; s27 = h_grp (0 or 1)
+    R4_S_AND_B32         23, 41, R_IMM(8)
+    R4_S_CMP_EQ_U32      23, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m2_st_ok
+    R4_S_AND_B32         27, 2, R_IMM(1)            ; h_grp = tgid_x & 1
+    R4_S_LSHR_B32        2,  2, R_IMM(1)            ; tok = tgid_x >> 1
+.m2_st_ok:
     ; Causal length for token tok = pos_start + tok + 1 -> s20 (and s28 = max_causal_len = s20)
     R4_S_ADD_CO_U32      20, 40, 2
     R4_S_ADD_CO_U32      20, 20, R_IMM(1)           ; s20 = causal_len
@@ -1179,11 +1367,18 @@ times (256 - 64) db 0
     PF_S_ADD64_U32       14, 23                     ; topk_indices += tok * topk * 4
 .m2_mode_ok:
 
-    ; Advance q and out by tok * n_heads * 1024 (256 * 4B)
+    ; Advance q and out by tok * n_heads * 1024 + h_grp * 16 * 1024
     R4_S_LSHL_B32        23, 18, R_IMM(10)          ; n_heads * 1024
     R4_S_MUL_I32         23, 2,  23
+    R4_S_LSHL_B32        24, 27, R_IMM(14)          ; h_grp * 16384
+    R4_S_ADD_CO_U32      23, 23, 24
     PF_S_ADD64_U32       4,  23                     ; q_tok
     PF_S_ADD64_U32       16, 23                     ; out_tok
+    R4_S_CMP_EQ_U32      23, 23
+    R4_S_AND_B32         24, 41, R_IMM(8)
+    R4_S_CMP_EQ_U32      24, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m2_ptrs_ok
+    R4_S_MOV_B32         18, R_IMM(16)              ; 16 heads per WG in split32 mode
 
 .m2_ptrs_ok:
     R4_S_MOV_B32_LIT     29, 128                    ; s29 = 128 (for packed causal_len0/1 select in Step D)

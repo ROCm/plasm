@@ -23,7 +23,8 @@
 ;   +0x28: u64 streams_row    (optional ACT_S_STREAMS + row*36864, or 0)
 ;   +0x30: u32 tp             (1 or 2)
 ;   +0x34: u32 rank           (0 or 1)
-;   +0x38: u32 flags          (bit0: 1=read draft_toks_gtt, bit1: 1=write streams_row)
+;   +0x38: u32 flags          (bit0: 1=read draft_toks_gtt, bit1: 1=write streams_row,
+;                              bit2: 1=resolve argmax to draft_toks_gtt only, skip embed)
 ;   +0x3C: u32 reserved
 ;   +0x40: u64 status         (coherent GTT AR status u32*, or 0)
 ;   +0x48: u32 timeout        (realtime ticks, 0 => 200000000)
@@ -135,6 +136,10 @@ times (256 - 64) db 0
     R4_S_MOV_B32                S_EXEC_LO, R_NEG(1)
 
 .got_tok:
+    ; Skip Int8W32 embed when flags bit 2 is set (STQ uses k_fast6_g1_dequant_rows)
+    R4_COLL_S_BITCMP1_B32       29, R_IMM(2)
+    R4_S_CBRANCH_SCC1           .done
+
     ; Advance tok_i8 (s[6:7]) += tok_id * 3072 + g * 32
     R4_S_MOV_B32_LIT            20, 3072
     R4_S_MUL_I32                21, 19, 20

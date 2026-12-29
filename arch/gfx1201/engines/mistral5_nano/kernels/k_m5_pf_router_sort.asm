@@ -19,9 +19,9 @@
 ;   +0x40: u64 tile_cnt      (u32[max_t])    +0x48: u64 meta     (u32[4]: n_tiles, n_pairs)
 ;   +0x50: u64 moe_out       (mode 0/1: zero target or 0; mode 3: f32[M, 768] output)
 ;   +0x58: u32 M             (tokens >= 1)
-;   +0x5C: u32 tp_rank       (bits[1:0]=tp, bits[17:16]=rank, bits[25:24]=mode)
-;   +0x60: u64 sorted_slot_or_partial (mode 0/2: sorted_slot; mode 3: f32[M,10,768])
-;   +0x68: u64 reserved
+;   +0x5C: u32 tp_rank       (bits[1:0]=tp, bits[17:16]=rank, bits[25:24]=mode, bit 28=bias_on_logits)
+;   +0x60: u64 sorted_slot_or_partial (mode 0/2: sorted_slot; mode 3: f32[M,10,L])
+;   +0x68: u64 ws_hist_ptr_or_L (mode 2: ws_hist_ptr; mode 3: u32 L, 0 -> 768)
 ;
 ; LDS (6656B): +0x0000 exp_counts[512], +0x0800 exp_cursors[512],
 ;              +0x1000 tile_offsets[512], +0x1800 wave top10 scratch (512B)
@@ -47,6 +47,8 @@ times (256 - 64) db 0
     R4_S_AND_B32         37, 37, R_IMM(3)           ; s37 = rank (0 or 1)
     R4_S_LSHR_B32        39, 35, R_IMM(24)
     R4_S_AND_B32         39, 39, R_IMM(3)           ; s39 = mode (0=all, 1=par-top10, 2=sort)
+    R4_S_LSHR_B32        50, 35, R_IMM(28)
+    R4_S_AND_B32         50, 50, R_IMM(1)           ; s50 = bias_on_logits (0=score, 1=logit)
     R4_S_MOV_B32_LIT     38, 512
     R4_S_CMP_EQ_U32      36, R_IMM(1)
     R4_S_CBRANCH_SCC1    .nloc_ok
@@ -182,16 +184,24 @@ times (256 - 64) db 0
 %endrep
     R4_S_WAIT_LOADCNT    0
 
-    ; s[k] = sigmoid(logits[k]) in v32..v47, key[k] = s[k] + bias[k] in v16..v31
+    ; s[k] = sigmoid(logits[k]) in v32..v47; key[k] = (bias_on_logits ? logit : s) + bias in v16..v31
 %assign _k 0
 %rep 16
+    R4_V_ADD_F32_E32     (16 + _k), R_VSRC(32 + _k), (48 + _k)
     R4_V_MUL_F32_LIT     (32 + _k), 0xBFB8AA3B, (32 + _k)
     R4_V_EXP_F32_E32     (32 + _k), R_VSRC(32 + _k)
     R4_V_ADD_F32_E32     (32 + _k), R_F1, (32 + _k)
     R4_V_RCP_F32_E32     (32 + _k), R_VSRC(32 + _k)
+%assign _k (_k + 1)
+%endrep
+    R4_S_CMP_EQ_U32      50, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .key_bias_done
+%assign _k 0
+%rep 16
     R4_V_ADD_F32_E32     (16 + _k), R_VSRC(32 + _k), (48 + _k)
 %assign _k (_k + 1)
 %endrep
+.key_bias_done:
 
     R4_V_MOV_B32_E32     13, R_IMM(0)               ; v13 = s_sum = 0.0f
     R4_S_MOV_B32         14, R_IMM(0)               ; s14 = j = 0..9
@@ -554,17 +564,21 @@ times (256 - 64) db 0
 
 ; ============================================================================
 ; MODE 3: Deterministic Fixed-Order Slot Reduction (slot = 0..9)
-;   grid_x = M * 256, block_x = 256, lds = 0; waves 0..5 = 192 lanes x 4 f32 = 768 f32
+;   grid_x = M * 256, block_x = 256, lds = 0; supports any L (768, 1536, ...)
 ; ============================================================================
 .mode3_reduce:
     R4_S_MOV_B32         3, S_TTMP9                 ; s3 = tok (0..M-1)
     R4_S_CMP_LT_U32      3, 34
     R4_S_CBRANCH_SCC0    .done_exit
-    R4_S_CMP_LT_U32      2, R_IMM(6)                ; waves 0..5 cover 768 floats (192 * B128)
-    R4_S_CBRANCH_SCC0    .done_exit
 
-    R4_S_LOAD_B64        20, 0, 96                  ; s[20:21] = moe_partial (f32[M, 10, 768])
+    R4_S_LOAD_B64        52, 0, 96                  ; s[52:53] = moe_partial (f32[M, 10, L])
+    R4_S_LOAD_B32        24, 0, 104                 ; s24 = L (0 -> 768)
     R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      24, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .m3_l_ok
+    R4_S_MOV_B32_LIT     24, 768
+.m3_l_ok:
+    R4_S_LSHL_B32        22, 24, R_IMM(2)           ; s22 = slot_stride = L * 4
 
     ; Load topk_ids[tok, 0..9] into s40..s49 (scalar broadcast)
     R4_S_MUL_I32         12, 3, R_IMM(40)
@@ -572,19 +586,28 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       40, 4, 0                   ; s40..s47 = slots 0..7
     R4_S_LOAD_B64        48, 4, 32                  ; s48..s49 = slots 8..9
 
-    ; partial += tok * 30720 (10 * 3072), moe_out += tok * 3072
-    R4_S_MOV_B32_LIT     22, 3072
-    R4_S_MUL_I32         12, 3, 22                  ; tok * 3072
+    ; partial += tok * 10 * slot_stride, moe_out += tok * slot_stride
+    R4_S_MUL_I32         12, 3, 22
     PF_S_ADD64_U32       32, 12                     ; moe_out[tok, 0]
-    R4_S_MUL_I32         12, 12, R_IMM(10)          ; tok * 30720 (<= 31,457,280)
-    PF_S_ADD64_U32       20, 12                     ; partial[tok, 0, 0]
+    R4_S_MUL_I32         12, 12, R_IMM(10)
+    PF_S_ADD64_U32       52, 12                     ; partial[tok, 0, 0]
+    R4_S_WAIT_KMCNT      0
 
-    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = tid * 16 (0..3056)
+    R4_S_MOV_B32         54, R_IMM(0)               ; s54 = col_base (0, 4096, ...)
+    R4_S_MOV_B32_LIT     55, 4096
+.m3_col_lp:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; tid * 16
+    R4_V_ADD_NC_U32_E32  1, 54, 1                   ; v1 = col_base + tid * 16
+    R4_V_CMP_GT_U32_E32  22, 1                      ; v1 < slot_stride?
+    R4_S_AND_SAVEEXEC_B32 25, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m3_col_next
+
+    R4_S_MOV_B32         20, 52
+    R4_S_MOV_B32         21, 53
     R4_V_MOV_B32_E32     16, R_IMM(0)
     R4_V_MOV_B32_E32     17, R_IMM(0)
     R4_V_MOV_B32_E32     18, R_IMM(0)
     R4_V_MOV_B32_E32     19, R_IMM(0)
-    R4_S_WAIT_KMCNT      0
 
 %assign _s 0
 %rep 10
@@ -602,12 +625,17 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     19, R_VSRC(19), 23
 .m3_nxt_%[_s]:
 %if _s < 9
-    PF_S_ADD64_U32       20, 22                     ; partial += 3072 (next slot)
+    PF_S_ADD64_U32       20, 22
 %endif
 %assign _s (_s + 1)
 %endrep
 
     R4_GLOBAL_STORE_B128 1, 16, 32, 0
+.m3_col_next:
+    R4_S_MOV_B32         S_EXEC_LO, 25
+    R4_S_ADD_CO_U32      54, 54, 55
+    R4_S_CMP_LT_U32      54, 22
+    R4_S_CBRANCH_SCC1    .m3_col_lp
 
 .done_exit:
     R4_S_WAIT_STORECNT   0

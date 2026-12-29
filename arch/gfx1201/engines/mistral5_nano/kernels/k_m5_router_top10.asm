@@ -33,7 +33,7 @@
 ;   +0x38: u32 n_tok          (1..8)
 ;   +0x3C: u32 tp             (1 or 2)
 ;   +0x40: u32 rank           (0..tp-1)
-;   +0x44: u32 reserved       (0)
+;   +0x44: u32 bias_on_logits (0 = score space [Nano], 1 = logit space [Flash])
 ;   +0x48: u64 reserved2      (0)
 ; Launch: block_x = 256, grid_x = 256, lds_bytes = 320
 ; ============================================================================
@@ -179,7 +179,7 @@ times (256 - 64) db 0
 ; ============================================================================
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=topk_ids, s[6:7]=topk_w, s[8:9]=logits, s[10:11]=biases
     R4_S_LOAD_B256       24, 0, 32                  ; s[24:25]=u_ids, s[26:27]=u_mask, s[28:29]=u_slots, s30=n_tok, s31=tp
-    R4_S_LOAD_B32        44, 0, 64                  ; s44 = rank
+    R4_S_LOAD_B64        44, 0, 64                  ; s44 = rank, s45 = bias_on_logits
     R4_S_WAIT_KMCNT      0
 
     ; wave_id = tok (0..7) in s2, lane = tid & 31 in v15, lane*4 in v1
@@ -228,7 +228,21 @@ times (256 - 64) db 0
 .wait_loads:
     R4_S_WAIT_LOADCNT    0
 
-    ; Compute s[k] = sigmoid(logits[k]) in v32..v47, key[k] = s[k] + bias[k] in v16..v31
+    ; Compute s[k] = sigmoid(logits[k]) in v32..v47, key[k] in v16..v31
+    ; bias_on_logits == 0 (Nano): key = s + bias; == 1 (Flash): key = logit + bias
+    R4_S_CMP_EQ_U32      45, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .key_score_space
+%assign _k 0
+%rep 16
+    R4_V_ADD_F32_E32     (16 + _k), R_VSRC(32 + _k), (16 + _k)
+    R4_V_MUL_F32_LIT     (32 + _k), 0xBFB8AA3B, (32 + _k)
+    R4_V_EXP_F32_E32     (32 + _k), R_VSRC(32 + _k)
+    R4_V_ADD_F32_E32     (32 + _k), R_F1, (32 + _k)
+    R4_V_RCP_F32_E32     (32 + _k), R_VSRC(32 + _k)
+%assign _k (_k + 1)
+%endrep
+    R4_S_BRANCH          .key_done
+.key_score_space:
 %assign _k 0
 %rep 16
     R4_V_MUL_F32_LIT     (32 + _k), 0xBFB8AA3B, (32 + _k)
@@ -238,6 +252,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     (16 + _k), R_VSRC(32 + _k), (16 + _k)
 %assign _k (_k + 1)
 %endrep
+.key_done:
 
     ; Iteratively select top-10 (j = 0..9) with EXACT smaller-e tie-breaking
     R4_V_MOV_B32_E32     48, R_IMM(0)               ; v48 = s_sum = 0.0f

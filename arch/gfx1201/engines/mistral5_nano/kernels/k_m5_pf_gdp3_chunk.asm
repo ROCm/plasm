@@ -17,7 +17,7 @@
 ;   +0x28 beta_logit, +0x30 q_conv_w, +0x38 k_conv_w, +0x40 v_conv_w, +0x48 q_conv_st,
 ;   +0x50 k_conv_st, +0x58 v_conv_st, +0x60 S_mat, +0x68 A_log, +0x70 dt_bias,
 ;   +0x78 o_norm, +0x80 out_f32, +0x88 rows, +0x8C n_heads(12|24), +0x90 wy_ws,
-;   +0x98 mode(0|1|2), +0x9C reserved(0).
+;   +0x98 mode(0|1|2), +0x9C f32 decay_lb (0 -> -1e30f; Flash uses -20.0f).
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
@@ -586,7 +586,12 @@ times (256 - 64) db 0
     R4_V_CMP_LT_F32_E32  28, 10
     R4_V_CNDMASK_B32_E32 10, R_VSRC(11), 10
     R4_V_MUL_F32_E32     10, 12, 10
+    R4_S_LOAD_B32        28, 0, 0x9C
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      28, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .m0_lb_ok
     R4_S_MOV_B32_LIT     28, 0xF149F2CA
+.m0_lb_ok:
     R4_V_MAX_NUM_F32_E32 10, 28, 10
     R4_V_MUL_F32_LIT     10, 0x3FB8AA3B, 10
     R4_V_EXP_F32_E32     10, R_VSRC(10)
@@ -906,7 +911,12 @@ times (256 - 64) db 0
     R4_V_CMP_LT_F32_E32  16, 14
     R4_V_CNDMASK_B32_E32 14, R_VSRC(20), 14
     R4_V_MUL_F32_E32     14, 12, 14
+    R4_S_LOAD_B32        16, 0, 0x9C
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      16, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .m1_lb_ok
     R4_S_MOV_B32_LIT     16, 0xF149F2CA
+.m1_lb_ok:
     R4_V_MAX_NUM_F32_E32 14, 16, 14
 
     ; sigmoid(beta[0..2])
