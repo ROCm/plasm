@@ -2863,7 +2863,7 @@ m5_stq_load_model:
     ; Determine Pool B (RAM) slot count & strict 2-hop mode (RAM->VRAM vs SSD->RAM->VRAM)
     mov ecx, [g_m5_cfg + M5Config.ws_n_records]
     mov dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
-    mov dword [g_m5_cfg + M5Config.ws_cfg_flags], WS_CFG_SLRU
+    mov dword [g_m5_cfg + M5Config.ws_cfg_flags], 0 ; 2-segment SLRU is default in WsEngine
     mov eax, [g_ws_ram_gb_opt]
     test eax, eax
     jz .pb_try_full

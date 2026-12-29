@@ -2330,6 +2330,97 @@ kfd_fini:
                 gpu,
             )
 
+    def test_muse_splitkv_scratch(self):
+        engine = ROOT / "arch/gfx1201/engines/muse_glimmer"
+        main = (engine / "main.asm").read_text()
+        dispatch = main[main.index("%macro ALLOC_KA") : main.index("\nmuse_forward_cb:")]
+        # Run the engine dispatcher and record each launch in the unused tail of its 96-byte kernarg.
+        src = self.folder / "muse.asm"
+        src.write_text(f"""
+{main[: main.index("extern kfd_init")]}
+{main[main.index("section .bss") : main.index('%include "model_paths.inc"')]}
+section .text
+{dispatch}
+kfd_enqueue:
+    mov [rsi+64],edi
+    mov [rsi+68],edx
+    mov [rsi+72],ecx
+    mov [rsi+76],r9d
+    ret
+global capture
+capture:
+    push rbp
+    push r12
+    push r15
+    mov [g_arena],rdi
+    lea rax,[rdi+ARENA_KA_BASE]
+    mov [g_ka_ptr],rax
+    mov r12d,esi
+    mov [g_dec_row0],edx
+    mov rbp,rcx
+    mov r15,r8
+    call dispatch_dec_attn
+    mov rax,[g_ka_ptr]
+    pop r15
+    pop r12
+    pop rbp
+    ret
+""")
+        seq = 131072
+        lib = self.library(src, engine, "arch/gfx1151/runtime", defines=("GFX1151", f"MG_MAX_SEQ={seq}", "DF_B=24"))
+        lib.capture.argtypes, lib.capture.restype = [PTR, U32, U32, PTR, PTR], PTR
+        arena, layer = ct.create_string_buffer(2 << 20), ct.create_string_buffer(128)
+        act, key, value = 1 << 32, 2 << 32, 3 << 32
+        gu = act + 0x3190000
+        stats = gu + (64 << 20)
+        cases = [(4, 16, p) for p in (16383, 16384, 16399, 19967, 19968, 32703, 32767)]
+        cases += [(1, 24, 43519), (1, 24, 43520), (1, 24, seq - 1), (16, 1, seq - 1)]
+        for slots, width, last in cases:
+            first = 3 if width == 1 else 0
+            pos = list(range(last - width + 1, last + 1)) * slots
+            for i, p in enumerate(pos):
+                struct.pack_into("<II", arena, 0x1000 + (first + i) * 8, p, i // width)
+            for swa in (0, 1):
+                with self.subTest(slots=slots, width=width, last=last, swa=swa):
+                    struct.pack_into("<QQI", layer, 80, key, value, swa)
+                    end = lib.capture(arena, first + len(pos), first, layer, act) - ct.addressof(arena)
+                    self.assertEqual((end - 0x60000) % 192, 0)
+                    row = first
+                    for off in range(0x60000, end, 192):
+                        rows = struct.unpack_from("<I", arena, off + 48)[0]
+                        self.assertTrue(0 < rows <= first + len(pos) - row)
+                        batch = pos[row - first : row - first + rows]
+                        splits = max(p // 256 - (max(0, p - 2047) // 256 if swa else 0) + 1 for p in batch)
+                        q, out = act + 0x1E10000 + row * 34816, act + 0x2F10000 + row * 5120
+                        meta = ct.addressof(arena) + 0x1000 + row * 8
+                        stride = (4096 if swa else seq) * 512
+                        s1 = struct.unpack_from("<5Q4IQ4I", arena, off)
+                        s2 = struct.unpack_from("<4Q2I24x4I", arena, off + 96)
+                        self.assertEqual(
+                            s1,
+                            (
+                                gu,
+                                q,
+                                key,
+                                value,
+                                meta,
+                                swa,
+                                stride,
+                                rows,
+                                8,
+                                stats,
+                                0x58000,
+                                rows * splits * 256,
+                                128,
+                                1,
+                            ),
+                        )
+                        self.assertEqual(s2, (out, q, gu, stats, rows, splits, 0x48000, rows * 4096, 128, 1))
+                        self.assertLessEqual(gu + rows * splits * 16384, stats)
+                        self.assertLessEqual(stats + rows * splits * 256, act + 0x7F90000)
+                        row += rows
+                    self.assertEqual(row, first + len(pos))
+
     def test_engine_calls(self):
         # Guard the direct entry points, including otherwise dormant assembly
         # configurations. This local check does not follow indirect calls.

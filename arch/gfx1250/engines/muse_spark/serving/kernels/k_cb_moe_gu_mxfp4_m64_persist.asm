@@ -127,6 +127,12 @@ bits 64
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
+%macro G1250_GLOBAL_STORE_B128 4    ; vaddr, vdata (4 regs), saddr, offset
+    dd (0xEE074000 | ((%3) & 0x7F))
+    dd (((%2) & 0xFF) << 23)
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
 
 %define EP_RS               144
 
@@ -212,10 +218,15 @@ bits 64
     GU_PACK_FP4_8        109, 72
     GU_PACK_FP4_8        110, 80
     GU_PACK_FP4_8        111, 88
+%ifdef GU_EP_ST128
+    ; Coalesce four 4-byte FP4 code stores into one 16-byte store per row
+    G1250_GLOBAL_STORE_B128 20, 108, 4, 0
+%else
     R4_GLOBAL_STORE_B32  20, 108, 4, 0
     R4_GLOBAL_STORE_B32  20, 109, 4, 4
     R4_GLOBAL_STORE_B32  20, 110, 4, 8
     R4_GLOBAL_STORE_B32  20, 111, 4, 12
+%endif
     G1250_GLOBAL_STORE_B8 21, 10, 6, 0
 %%skip:
     R4_S_MOV_B32         S_EXEC_LO, 66

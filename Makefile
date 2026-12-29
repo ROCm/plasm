@@ -183,6 +183,7 @@ gfx1151-kernels:
 # per pass, and its self-test needs llama.cpp's ggml sources) and the GPU tests (arch/gfx1151/tests/ctx/gates.sh pr)
 verify-gfx1151: gfx1151-kernels
 	bash $(G1151)/tests/qwen4ctx/build_gpu_tests.sh
+	bash $(G1151)/tests/muse_glimmer/build_mg_tests.sh
 	bash $(G1151)/tests/p1/build.sh
 	python3 -I toolchain/verify/x86_stack.py $(G1151)/tests/p1/build/p1_smoke.o
 	bash $(G1151)/tests/qwen4ctx/link_check.sh
