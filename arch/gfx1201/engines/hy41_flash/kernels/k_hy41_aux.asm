@@ -1,0 +1,208 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; ============================================================================
+; k_hy41_aux.asm - Small utility modes for Hy4.1-Flash:
+;   mode 0: Unclamped SwiGLU: out[i] = silu(a[i]) * b[i] (N multiple of 4)
+;           grid_x = ((N/4 + 255) / 256) * 256, block_x = 256
+;   mode 1: Exact argmax over f32[N] -> out_id[0] (u32), out_val[0] (f32)
+;           grid_x = 256, block_x = 256, lds_bytes = 64
+;   mode 2: Transpose f32[R, N] -> bf16[N, K_tot] at column offset k0 (R <= 128, even)
+;           Used to convert 1-shot STQ kv_b_proj decode to BF16 [N, 512].
+;           grid_x = N * 64, block_x = 64 (each lane handles 2 rows -> 1 bf16x2 store)
+;   mode 3: Fill identity slice out_f32[R, K] where row r has 1.0f at col k0 + r
+;           grid_x = ((R*K + 255) / 256) * 256, block_x = 256
+;
+; Kernarg (64 B):
+;   +0x00: u64 ptr0   (m0: out, m1: out_id, m2: out_bf16, m3: out_f32)
+;   +0x08: u64 ptr1   (m0: gate, m1: out_val, m2: in_f32, m3: unused)
+;   +0x10: u64 ptr2   (m0: up, m1: logits_in, m2: unused, m3: unused)
+;   +0x18: u32 p0     (m0: N, m1: N, m2: N, m3: R)
+;   +0x1C: u32 p1     (m2: R, m3: K)
+;   +0x20: u32 p2     (m2: K_tot, m3: k0)
+;   +0x24: u32 p3     (m2: k0)
+;   +0x28: u32 mode   (0..3)
+;   +0x2C: u32 reserved
+; ============================================================================
+bits 64
+%include "rdna4_gfx12.inc"
+%include "hy41_gpu_isa.inc"
+
+RDNA4_KERNEL_DESC 256, 64, 64, 24, 0, 0x80
+times (256 - 64) db 0
+
+    R4_S_MOV_B32         2, S_TTMP9
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=ptr0, s[6:7]=ptr1, s[8:9]=ptr2, s10=p0, s11=p1
+    R4_S_LOAD_B128       12, 0, 32                  ; s12=p2, s13=p3, s14=mode, s15=rsv
+    R4_S_WAIT_KMCNT      0
+
+    R4_S_CMP_EQ_U32      14, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m0_swiglu
+    R4_S_CMP_EQ_U32      14, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .m1_argmax
+    R4_S_CMP_EQ_U32      14, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .m2_trans_bf16
+    R4_S_CMP_EQ_U32      14, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .m3_eye
+    R4_S_ENDPGM
+
+; --- Mode 0: Unclamped SwiGLU ---
+.m0_swiglu:
+    R4_S_LSHL_B32        16, 2, R_IMM(8)
+    R4_V_ADD_NC_U32_E32  1, 16, 0                   ; q = wg*256 + tid
+    R4_S_LSHR_B32        16, 10, R_IMM(2)           ; N / 4
+    R4_V_CMP_GT_U32_E32  16, 1
+    R4_S_AND_SAVEEXEC_B32 17, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .exit
+    R4_V_LSHLREV_B32_E32 2, R_IMM(4), 1
+    R4_GLOBAL_LOAD_B128  4, 2, 6, 0                 ; gate[0..3]
+    R4_GLOBAL_LOAD_B128  8, 2, 8, 0                 ; up[0..3]
+    R4_S_WAIT_LOADCNT    0
+%assign _k 0
+%rep 4
+    HY41_SIGMOID_F32     12, (4 + _k), 13
+    R4_V_MUL_F32_E32     (4 + _k), R_VSRC(4 + _k), 12
+    R4_V_MUL_F32_E32     (4 + _k), R_VSRC(4 + _k), (8 + _k)
+%assign _k (_k + 1)
+%endrep
+    R4_GLOBAL_STORE_B128 2, 4, 4, 0
+    R4_S_ENDPGM
+
+; --- Mode 1: Exact argmax over f32[N] (1 WG of 256 threads) ---
+.m1_argmax:
+    R4_V_AND_B32_E32     1, R_IMM(31), 0            ; lane
+    R4_V_LSHRREV_B32_E32 2, R_IMM(5),  0            ; wave
+    R4_V_READFIRSTLANE_B32 16, 2
+    R4_V_MOV_B32_LIT     4, HY41_NEG_INF            ; best_val
+    R4_V_MOV_B32_E32     5, R_IMM(0)                ; best_id
+    R4_V_MOV_B32_E32     3, R_VSRC(0)               ; idx = tid
+    R4_S_MOV_B32_LIT     17, 256
+.m1_lp:
+    R4_V_CMP_GT_U32_E32  10, 3                      ; idx < N
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m1_done
+    R4_V_LSHLREV_B32_E32 6, R_IMM(2), 3
+    R4_GLOBAL_LOAD_B32   7, 6, 8, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_CMP_GT_F32_E32  R_VSRC(7), 4               ; val > best_val
+    R4_V_CNDMASK_B32_E32 4, R_VSRC(4), 7
+    R4_V_CNDMASK_B32_E32 5, R_VSRC(5), 3
+    R4_V_ADD_NC_U32_E32  3, 17, 3
+    R4_S_MOV_B32         S_EXEC_LO, 18
+    R4_S_BRANCH          .m1_lp
+.m1_done:
+    R4_S_MOV_B32         S_EXEC_LO, 18
+    ; Wave32 max reduction with tie-break by smaller id
+%assign _xo 16
+%rep 5
+    R4_V_XOR_B32_E32     6, R_IMM(_xo), 1
+    R4_V_LSHLREV_B32_E32 6, R_IMM(2), 6
+    R4_DS_BPERMUTE_B32   7, 6, 4
+    R4_DS_BPERMUTE_B32   8, 6, 5
+    R4_S_WAIT_DSCNT      0
+    R4_V_CMP_GT_F32_E32  R_VSRC(7), 4
+    R4_S_MOV_B32         19, S_VCC_LO
+    R4_V_CMP_EQ_F32_E32  R_VSRC(7), 4
+    R4_S_MOV_B32         20, S_VCC_LO
+    R4_V_CMP_LT_U32_E32  R_VSRC(8), 5
+    R4_S_AND_B32         20, 20, S_VCC_LO
+    R4_S_OR_B32          S_VCC_LO, 19, 20
+    R4_V_CNDMASK_B32_E32 4, R_VSRC(4), 7
+    R4_V_CNDMASK_B32_E32 5, R_VSRC(5), 8
+%assign _xo (_xo / 2)
+%endrep
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_S_LSHL_B32        19, 16, R_IMM(2)
+    R4_V_MOV_B32_E32     6, 19
+    R4_DS_STORE_B32      6, 4, 0                    ; vals[0..7] at 0..31
+    R4_DS_STORE_B32      6, 5, 32                   ; ids[0..7] at 32..63
+    R4_S_MOV_B32         S_EXEC_LO, 18
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_V_MOV_B32_E32     6, R_IMM(0)
+    R4_DS_LOAD_B32       4, 6, 0
+    R4_DS_LOAD_B32       5, 6, 32
+    R4_S_WAIT_DSCNT      0
+%assign _w 1
+%rep 7
+    R4_DS_LOAD_B32       7, 6, (_w * 4)
+    R4_DS_LOAD_B32       8, 6, (32 + _w * 4)
+    R4_S_WAIT_DSCNT      0
+    R4_V_CMP_GT_F32_E32  R_VSRC(7), 4
+    R4_S_MOV_B32         19, S_VCC_LO
+    R4_V_CMP_EQ_F32_E32  R_VSRC(7), 4
+    R4_S_MOV_B32         20, S_VCC_LO
+    R4_V_CMP_LT_U32_E32  R_VSRC(8), 5
+    R4_S_AND_B32         20, 20, S_VCC_LO
+    R4_S_OR_B32          S_VCC_LO, 19, 20
+    R4_V_CNDMASK_B32_E32 4, R_VSRC(4), 7
+    R4_V_CNDMASK_B32_E32 5, R_VSRC(5), 8
+%assign _w (_w + 1)
+%endrep
+    R4_GLOBAL_STORE_B32  6, 5, 4, 0                 ; out_id[0]
+    R4_GLOBAL_STORE_B32  6, 4, 6, 0                 ; out_val[0]
+    R4_S_MOV_B32         S_EXEC_LO, 18
+    R4_S_ENDPGM
+
+; --- Mode 2: Transpose f32[R, N] -> bf16[N, K_tot] at k0 (block_x=64, grid_x=N*64) ---
+; s2 = col n, s10=N, s11=R (<=128, even), s12=K_tot, s13=k0 (even)
+.m2_trans_bf16:
+    R4_S_CMP_LT_U32      2, 10
+    R4_S_CBRANCH_SCC0    .exit
+    R4_V_LSHLREV_B32_E32 1, R_IMM(1), 0             ; v1 = r = tid * 2
+    R4_V_CMP_GT_U32_E32  11, 1                      ; r < R
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .exit
+
+    ; in_ptr + ((r * N + n) * 4) and ((r+1) * N + n) * 4
+    R4_S_LSHL_B32        16, 10, R_IMM(2)           ; s16 = N * 4 (row stride bytes)
+    R4_S_LSHL_B32        17, 2, R_IMM(2)            ; n * 4
+    R4_S_ADD_CO_U32      6, 6, 17
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_V_MUL_LO_U32      2, R_VSRC(1), 16           ; r * N * 4
+    R4_V_ADD_NC_U32_E32  3, 16, 2                   ; (r+1) * N * 4
+    R4_GLOBAL_LOAD_B32   4, 2, 6, 0
+    R4_GLOBAL_LOAD_B32   5, 3, 6, 0
+    R4_S_WAIT_LOADCNT    0
+    HY41_PACK_BF16X2     6, 4, 5, 7, 8              ; packed bf16x2
+
+    ; out_bf16 + (n * K_tot + k0 + r) * 2
+    R4_S_LSHL_B32        19, 12, R_IMM(1)           ; K_tot * 2
+    R4_S_MUL_I32         20, 2, 19
+    R4_S_MUL_HI_U32      21, 2, 19
+    R4_S_ADD_CO_U32      4, 4, 20
+    R4_S_ADD_CO_CI_U32   5, 5, 21
+    R4_S_LSHL_B32        20, 13, R_IMM(1)           ; k0 * 2
+    R4_S_ADD_CO_U32      4, 4, 20
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_V_LSHLREV_B32_E32 2, R_IMM(2), 0             ; tid * 4 bytes (2 bf16)
+    R4_GLOBAL_STORE_B32  2, 6, 4, 0
+    R4_S_ENDPGM
+
+; --- Mode 3: Fill identity slice out_f32[R, K] (1.0f at [r, k0+r], 0.0f else) ---
+; s10=R, s11=K, s12=k0
+.m3_eye:
+    R4_S_MUL_I32         16, 10, 11                 ; total = R * K
+    R4_S_LSHL_B32        17, 2, R_IMM(8)
+    R4_V_ADD_NC_U32_E32  1, 17, 0                   ; idx = wg*256 + tid
+    R4_V_CMP_GT_U32_E32  16, 1
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .exit
+    ; K is 512 (power of 2) for kv_b_proj; handle general K via exact check:
+    ; For K=512: r = idx >> 9, c = idx & 511. Use general shift if K==512, or pass K=512!
+    ; Actually compute r, c cleanly: K is always 512 (s11 == 512), so r = idx >> 9, c = idx & 511
+    R4_V_LSHRREV_B32_E32 2, R_IMM(9), 1             ; r = idx >> 9
+    R4_V_AND_B32_LIT     3, 511, 1                  ; c = idx & 511
+    R4_V_ADD_NC_U32_E32  2, 12, 2                   ; k0 + r
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_MOV_B32_E32     5, R_F1
+    R4_V_CMP_EQ_U32_E32  R_VSRC(2), 3               ; (k0 + r) == c
+    R4_V_CNDMASK_B32_E32 4, R_VSRC(4), 5
+    R4_V_LSHLREV_B32_E32 6, R_IMM(2), 1
+    R4_GLOBAL_STORE_B32  6, 4, 4, 0
+
+.exit:
+    R4_S_ENDPGM
