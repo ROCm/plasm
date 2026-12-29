@@ -59,7 +59,11 @@ default rel
 %define WL_ALIGN_TENSOR         256
 %define WL_DEFAULT_POOL_A       (20 * 1024 * 1024 * 1024)
 %define WL_DEFAULT_POOL_B       (8 * 1024 * 1024 * 1024)
+%ifdef GFX1151
+%define WL_DEFAULT_ENGRAM_ROWS  65536
+%else
 %define WL_DEFAULT_ENGRAM_ROWS  262144
+%endif
 %define WL_GIB_CHUNK            0x40000000
 %define WL_BATCH_CHUNK          64
 
@@ -2508,7 +2512,178 @@ dsv41_weights_load:
     jmp .open_ly
 
 .ws_setup:
-    ; Classify loaded experts into 3 size buckets and record exact 4 KiB-aligned bucket strides
+    ; Compute 7 dynamic bucket ceilings from actual loaded rec_bytes distribution
+    ; (works tightly for both 1.75bpw 6..12 MiB and 2.7bpw 11..18 MiB packs).
+    ; Stack scratch: 128 x (u32 sz, u32 cnt) = 1024 B + saved r12/r13 = 1040 B.
+    sub rsp, 1040
+    mov [rsp + 1024], r12
+    mov [rsp + 1032], r13
+    xor r12d, r12d                  ; n_dist = 0
+    xor r13d, r13d                  ; total_recs = 0
+    xor r15d, r15d                  ; L = 0..39
+.hist_l:
+    cmp r15d, DSV41_N_LAYERS
+    jae .hist_sort
+    mov rax, [rsp + 1040 + 848]
+    bt rax, r15
+    jnc .hist_lnx
+    xor ecx, ecx                    ; e = 0..383
+.hist_e:
+    cmp ecx, DSV41_N_EXPERTS
+    jae .hist_lnx
+    mov eax, r15d
+    imul eax, eax, DSV41_N_EXPERTS
+    add eax, ecx
+    mov r8, rax
+    shl r8, 6
+    add r8, [rsp + 1040 + 816]      ; WsRecDesc*
+    xor edx, edx
+    xor r9d, r9d
+.hist_seg:
+    cmp r9d, 4
+    jae .hist_add
+    mov r10d, [r8 + WsRecDesc.seg_len + r9*4]
+    test r10d, r10d
+    jz .hist_segnx
+    add r10d, [r8 + WsRecDesc.seg_dst_off + r9*4]
+    cmp r10d, edx
+    cmova edx, r10d
+.hist_segnx:
+    inc r9d
+    jmp .hist_seg
+.hist_add:
+    test edx, edx
+    jz .hist_enx
+    inc r13d
+    ; Search existing distinct size table [rsp + i*8 + 0]=sz, [+4]=cnt
+    xor r9d, r9d
+.hist_find:
+    cmp r9d, r12d
+    jae .hist_new
+    cmp [rsp + r9*8], edx
+    je .hist_hit
+    inc r9d
+    jmp .hist_find
+.hist_hit:
+    inc dword [rsp + r9*8 + 4]
+    jmp .hist_enx
+.hist_new:
+    cmp r12d, 128
+    jae .hist_enx
+    mov [rsp + r12*8], edx
+    mov dword [rsp + r12*8 + 4], 1
+    inc r12d
+.hist_enx:
+    inc ecx
+    jmp .hist_e
+.hist_lnx:
+    inc r15d
+    jmp .hist_l
+
+.hist_sort:
+    ; Insertion-sort [rsp + 0..n_dist-1] ascending by sz
+    mov ecx, 1
+.hs_i:
+    cmp ecx, r12d
+    jae .hist_ceil
+    mov eax, [rsp + rcx*8]          ; key sz
+    mov edx, [rsp + rcx*8 + 4]      ; key cnt
+    movsxd r9, ecx
+    dec r9
+.hs_j:
+    cmp r9, 0
+    jl .hs_ins
+    cmp [rsp + r9*8], eax
+    jbe .hs_ins
+    mov r10d, [rsp + r9*8]
+    mov r11d, [rsp + r9*8 + 4]
+    mov [rsp + r9*8 + 8], r10d
+    mov [rsp + r9*8 + 12], r11d
+    dec r9
+    jmp .hs_j
+.hs_ins:
+    mov [rsp + r9*8 + 8], eax
+    mov [rsp + r9*8 + 12], edx
+    inc ecx
+    jmp .hs_i
+
+.hist_ceil:
+    ; Initialize all 7 ceilings to 0xFFFFFFFF (unused buckets stay empty)
+    xor ecx, ecx
+.hc_init:
+    cmp ecx, 7
+    jae .hc_fill
+    mov dword [rbx + Dsv41Weights.bucket_ceil + rcx*4], 0xFFFFFFFF
+    inc ecx
+    jmp .hc_init
+
+.hc_fill:
+    test r12d, r12d
+    jz .hc_done
+    ; Greedy minimum-waste adjacent merge until n_dist <= 8:
+    ; merges the pair (i, i+1) minimizing u64(cnt[i]) * (sz[i+1] - sz[i]),
+    ; minimizing total wasted slot-stride padding across all 15,360 experts.
+.hc_merge_lp:
+    cmp r12d, 8
+    jbe .hc_emit
+    mov r8, -1                      ; best_waste = U64_MAX
+    xor r9d, r9d                    ; best_i = 0
+    xor ecx, ecx                    ; i = 0 .. n_dist - 2
+    lea r10d, [r12d - 1]
+.hc_mscan:
+    cmp ecx, r10d
+    jae .hc_mdo
+    mov eax, [rsp + rcx*8 + 8]      ; sz[i+1]
+    sub eax, [rsp + rcx*8]          ; delta = sz[i+1] - sz[i]
+    mov edx, [rsp + rcx*8 + 4]      ; cnt[i]
+    imul rax, rdx                   ; waste = cnt[i] * delta
+    cmp rax, r8
+    jae .hc_ms_nx
+    mov r8, rax
+    mov r9d, ecx
+.hc_ms_nx:
+    inc ecx
+    jmp .hc_mscan
+.hc_mdo:
+    ; Merge bucket best_i into best_i + 1 (keep sz[best_i+1], sum counts)
+    mov eax, [rsp + r9*8 + 4]
+    add [rsp + r9*8 + 12], eax
+    mov ecx, r9d
+    lea r10d, [r12d - 1]
+.hc_mshift:
+    cmp ecx, r10d
+    jae .hc_mdec
+    mov eax, [rsp + rcx*8 + 8]
+    mov edx, [rsp + rcx*8 + 12]
+    mov [rsp + rcx*8], eax
+    mov [rsp + rcx*8 + 4], edx
+    inc ecx
+    jmp .hc_mshift
+.hc_mdec:
+    dec r12d
+    jmp .hc_merge_lp
+
+.hc_emit:
+    ; Emit exact merged bucket ceilings for b = 0 .. n_dist - 2
+    lea r8d, [r12d - 1]
+    cmp r8d, 7
+    jbe .hc_emit_go
+    mov r8d, 7
+.hc_emit_go:
+    xor ecx, ecx
+.hc_emit_lp:
+    cmp ecx, r8d
+    jae .hc_done
+    mov eax, [rsp + rcx*8]
+    mov [rbx + Dsv41Weights.bucket_ceil + rcx*4], eax
+    inc ecx
+    jmp .hc_emit_lp
+.hc_done:
+    mov r12, [rsp + 1024]
+    mov r13, [rsp + 1032]
+    add rsp, 1040
+
+    ; Classify loaded experts into 8 size buckets and record exact 4 KiB-aligned bucket strides
     xor r14d, r14d                  ; max_slot_bytes across buckets
     xor r15d, r15d                  ; L = 0..39
 .cls_l:
@@ -2548,28 +2723,14 @@ dsv41_weights_load:
 .cls_assign:
     test edx, edx
     jz .cls_enx
-    xor r9d, r9d                    ; b = 0
-    cmp edx, DSV41_BUCKET_CEIL_0
+    xor r9d, r9d                    ; b = 0..7
+.cls_bchk:
+    cmp r9d, 7
+    jae .cls_bset
+    cmp edx, [rbx + Dsv41Weights.bucket_ceil + r9*4]
     jbe .cls_bset
-    mov r9d, 1                      ; b = 1
-    cmp edx, DSV41_BUCKET_CEIL_1
-    jbe .cls_bset
-    mov r9d, 2                      ; b = 2
-    cmp edx, DSV41_BUCKET_CEIL_2
-    jbe .cls_bset
-    mov r9d, 3                      ; b = 3
-    cmp edx, DSV41_BUCKET_CEIL_3
-    jbe .cls_bset
-    mov r9d, 4                      ; b = 4
-    cmp edx, DSV41_BUCKET_CEIL_4
-    jbe .cls_bset
-    mov r9d, 5                      ; b = 5
-    cmp edx, DSV41_BUCKET_CEIL_5
-    jbe .cls_bset
-    mov r9d, 6                      ; b = 6
-    cmp edx, DSV41_BUCKET_CEIL_6
-    jbe .cls_bset
-    mov r9d, 7                      ; b = 7
+    inc r9d
+    jmp .cls_bchk
 .cls_bset:
 %ifndef GFX1151
     cmp dword [rbx + Dsv41Weights.pp2], 0

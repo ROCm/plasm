@@ -166,6 +166,8 @@
 %define ST_MF_CB_PAIR1              4
 %define ST_MF_CB_SPEC1              8
 %define ST_MF_TILE_PAIR_MAJOR       16
+%define ST_MF_PAIR1_V3              32
+%define ST_MF_WIN_W16_18            64
 
 ; --- Dsv41RateGroup flags ---
 %define RG_F_GATE_TR                0x0001
@@ -229,7 +231,9 @@ struc StShardInfo
     .meta_k_x100:       resd 1      ; +0x28 __metadata__.k * 100
     .meta_window:       resd 1      ; +0x2C __metadata__.window
     .file_idx:          resw 1      ; +0x30 shard file index
-    ._pad:              resb 14     ; +0x32..0x3F
+    ._pad0:             resw 1      ; +0x32
+    .meta_block_size:   resd 1      ; +0x34 __metadata__.block_size (DSpark 5 or 8)
+    ._pad:              resb 8      ; +0x38..0x3F
 endstruc                            ; 64 bytes (0x40)
 
 ; ============================================================================
@@ -411,7 +415,8 @@ struc Dsv41DsparkIndex
     .mtp_expert_gate_tr_va:  resq DSV41_N_MTP        ; +0x130 (24 B)
     .mtp_expert_up_tr_va:    resq DSV41_N_MTP        ; +0x148 (24 B)
     .mtp_expert_dn_tr_va:    resq DSV41_N_MTP        ; +0x160 (24 B)
-    ._pad_ds:                resb 136                ; +0x178..+0x1FF
+    .block_size:             resd 1                  ; +0x178 DSpark block_size (0->5, or 8)
+    ._pad_ds:                resb 132                ; +0x17C..+0x1FF
     .stages:                 resb DSV41_N_MTP * Dsv41Layer_size ; +0x200
 endstruc                            ; 0x7A00 bytes
 
@@ -436,7 +441,9 @@ struc Dsv41PackIndex
     .n_pads_skipped:        resd 1                  ; +0x260
     .n_records_built:       resd 1                  ; +0x264
     .last_err:              resd 1                  ; +0x268
-    ._pad:                  resb 148                ; +0x26C..+0x2FF
+    .expert_win_mode:       resd 1                  ; +0x26C 0=w16, 1=w18, 2=w16_18
+    .expert_pair1_v3:       resd 1                  ; +0x270 0=pair1-w16-v1, 1=pair1-w18-v3
+    ._pad:                  resb 140                ; +0x274..+0x2FF
     .layers:                resb DSV41_N_LAYERS * Dsv41Layer_size ; +0x300
     .dspark:                resb Dsv41DsparkIndex_size            ; +0x64300
 endstruc                            ; 0x6BD00 bytes
@@ -678,6 +685,7 @@ struc Dsv41Weights
     .pool_a1_slots:             resd 1
     ._pad_pp2_w:                resd 1
     .pp2_l20:                   resb Dsv41Pp2L20_size
+    .bucket_ceil:               resd DSV41_N_SIZE_CLASSES
 endstruc
 
 %endif
