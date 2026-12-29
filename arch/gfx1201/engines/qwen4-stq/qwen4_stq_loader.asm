@@ -1,0 +1,4745 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; ============================================================================
+; arch/gfx1201/engines/qwen4-stq/qwen4_stq_loader.asm
+; Pure Zero-Libc Safetensors Loader for Qwen4-35B-A3B Sushi 2.0 STQ Packs
+;
+; Loads directly from a pack directory (no offline packer):
+;   1. config.json -> STQ codebook/window params (spec1-w15/w16, pair1-w16/w18)
+;   2. model-trunk.safetensors -> skips vision; keeps embed_tokens in host mmap;
+;      repacks MLX 8-bit affine dense tensors to Q8_0/BF16, converts norms
+;      (already folded, no +1.0) to F32, permutes GDN V-heads (GDN_PERM),
+;      computes ssm_a = -exp(A_log), converts ple.conv1d to F16, loads PLE hash
+;   3. trunk-stq.safetensors -> uploads STQ SPEC1 trunk + lm_head (any rate n),
+;      applying GDN_PERM to GDN in_proj_qkv/in_proj_z/out_proj
+;   4. layer-0..39.safetensors + mtp-0.safetensors -> uploads STQ PAIR1 routed
+;      experts (.g0..gN or ungrouped, any even n in [24..64]) and builds
+;      per-layer Q4ExpDesc[256] lookup tables in VRAM
+;   5. ngram-00000..00010.safetensors -> opens FDs and indexes 128 BF16 shards
+;      for pread64 PLE lookups (0 VRAM)
+;
+; Exports:
+;   qwen4_stq_load_model(rdi = model_dir) -> eax (0 ok)
+;   qwen4_stq_embed_token(edi = tok_id, rsi = dst_f32_2048)
+;   qwen4_stq_ple_lookup(rdi = tok_hist_u32, esi = pos, rdx = dst_f32_2048)
+;   qwen4_stq_spec1_params(edi = rate_n, esi = win_mask) -> rax = (mask<<32)|mult
+; ============================================================================
+
+bits 64
+default rel
+
+%include "kfd_consts.inc"
+%include "qwen4_stq_consts.inc"
+%include "stq_tables.inc"
+
+extern kfd_alloc
+extern kfd_print_str
+extern kfd_print_hex64
+
+%define VRAM_CHUNK_BYTES        0x20000000  ; 512 MiB bump chunks
+%define MAX_MT_ENTRIES          2048
+%define MAX_EXP_GROUPS          16
+%define MAX_PLE_FILES           32
+%define MAX_PLE_SHARDS          128
+
+; Safetensors dtype codes
+%define DTYPE_F32               0
+%define DTYPE_F16               1
+%define DTYPE_BF16              2
+%define DTYPE_U16               3
+%define DTYPE_U32               4
+%define DTYPE_I64               5
+%define DTYPE_U8                6
+
+; Parsed safetensors tensor descriptor passed to callbacks (96 bytes)
+struc StTensor
+    .name_ptr:      resq 1      ; +0x00
+    .name_len:      resq 1      ; +0x08
+    .data_ptr:      resq 1      ; +0x10 file_base + 8 + hdr_len + off_lo (or 0 if fd-only)
+    .file_off:      resq 1      ; +0x18 8 + hdr_len + off_lo
+    .byte_len:      resq 1      ; +0x20 off_hi - off_lo
+    .dtype:         resd 1      ; +0x28
+    .rank:          resd 1      ; +0x2C
+    .shape:         resq 5      ; +0x30..0x57
+    .pad:           resq 1      ; +0x58..0x5F
+endstruc
+
+; Model-trunk affine/dense triplet slot (48 bytes)
+struc MtSlot
+    .w_ptr:         resq 1      ; +0x00 weight data ptr
+    .s_ptr:         resq 1      ; +0x08 scales data ptr
+    .b_ptr:         resq 1      ; +0x10 biases data ptr
+    .w_bytes:       resq 1      ; +0x18
+    .rows:          resd 1      ; +0x20
+    .cols:          resd 1      ; +0x24
+    .w_dtype:       resd 1      ; +0x28
+    .s_dtype:       resd 1      ; +0x2C
+endstruc
+
+; Per-layer model-trunk staging record (for 41 layers: 0..39 + 40 MTP)
+; Indices into mt_slots:
+;   0=hc_attn_norm, 1=hc_attn_dn, 2=hc_attn_inj, 3=hc_attn_up
+;   4=hc_ffn_norm,  5=hc_ffn_dn,  6=hc_ffn_inj,  7=hc_ffn_up
+;   8=aux_a (in_proj_a / q_norm), 9=aux_b (in_proj_b / k_norm)
+;   10=aux_c (conv1d / idx_q_ln), 11=aux_d (dt_bias / idx_k_ln)
+;   12=aux_e (A_log), 13=aux_f (linear_attn.norm)
+;   14=router, 15=shexp_gate
+;   16..23 (MTP layer 40 only): q, k, v, o, idx_qk, shg, shu, shd
+%define MT_PER_LAYER            24
+; Global slots at base 41*24 = 984:
+;   0=embed, 1=out_hc_norm, 2=out_hc_dn, 3=out_hc_up
+;   4=ple_key, 5=ple_val, 6=ple_nk, 7=ple_nq, 8=ple_nc, 9=ple_conv
+;   10=ple_mult, 11=ple_off, 12=ple_voc
+;   13=mtp_enorm, 14=mtp_hnorm, 15=mtp_fc_emb, 16=mtp_fc_hid
+;   17=mtp_hc_norm, 18=mtp_hc_dn, 19=mtp_hc_up
+%define MT_GLOBAL_BASE          (Q4_TOTAL_LAYERS * MT_PER_LAYER)
+%define MT_TOTAL_SLOTS          (MT_GLOBAL_BASE + 24)
+
+; Expert group staging entry (80 bytes) for one layer shard
+struc ExpGrp
+    .g_tr:          resq 1      ; +0x00 GPU VA
+    .u_tr:          resq 1      ; +0x08
+    .d_tr:          resq 1      ; +0x10
+    .g_suh:         resq 1      ; +0x18
+    .g_svh:         resq 1      ; +0x20
+    .u_suh:         resq 1      ; +0x28
+    .u_svh:         resq 1      ; +0x30
+    .d_suh:         resq 1      ; +0x38
+    .d_svh:         resq 1      ; +0x40
+    .count:         resd 1      ; +0x48 experts in this group
+    .g_n:           resd 1      ; +0x4C
+    .u_n:           resd 1      ; +0x50
+    .d_n:           resd 1      ; +0x54
+endstruc
+
+section .rodata
+align 4
+gdn_perm:
+    dd  0,  2,  4,  6,  8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30
+    dd  1,  3,  5,  7,  9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31
+
+align 4
+spec1_w15_tbl:
+    STQ_EMIT_SPEC1_W15_TABLE
+spec1_w16_tbl:
+    STQ_EMIT_SPEC1_W16_TABLE
+
+align 4
+f_inv_127:      dd 0x3C010204   ; 1.0f / 127.0f
+f_127:          dd 0x42FE0000   ; 127.0f
+f_neg_127:      dd 0xC2FE0000   ; -127.0f
+f_log2e:        dd 0x3FB8AA3B   ; log2(e)
+f_ln2:          dd 0x3F317218   ; ln(2)
+f_half:         dd 0x3F000000   ; 0.5f
+
+; Strings
+s_slash:            db '/',0
+s_cfg_json:         db 'config.json',0
+s_model_trunk:      db 'model-trunk.safetensors',0
+s_trunk_stq:        db 'trunk-stq.safetensors',0
+s_mtp_0:            db 'mtp-0.safetensors',0
+s_layer_pfx:        db 'layer-',0
+s_ngram_pfx:        db 'ngram-',0
+s_st_ext:           db '.safetensors',0
+
+s_meta_key:         db '__metadata__',0
+s_k_dtype:          db 'dtype',0
+s_k_shape:          db 'shape',0
+s_k_offsets:        db 'data_offsets',0
+s_dt_f32:           db 'F32',0
+s_dt_f16:           db 'F16',0
+s_dt_bf16:          db 'BF16',0
+s_dt_u16:           db 'U16',0
+s_dt_u32:           db 'U32',0
+s_dt_i64:           db 'I64',0
+s_dt_u8:            db 'U8',0
+
+s_cfg_trunk_q:      db '"trunk_quant"',0
+s_cfg_exp_q:        db '"expert_quant"',0
+s_cfg_window:       db '"window"',0
+s_cfg_tile_ord:     db '"tile_order"',0
+s_cfg_pair_maj:     db 'pair_major',0
+
+s_pfx_lm_m:         db 'language_model.model.',0
+s_pfx_m_lm:         db 'model.language_model.',0
+s_pfx_lm_mtp:       db 'language_model.mtp.',0
+s_pfx_m_mtp:        db 'model.language_model.mtp.',0
+s_pfx_lm_head:      db 'language_model.lm_head.',0
+s_pfx_lm_head2:     db 'lm_head.',0
+s_pfx_layers:       db 'layers.',0
+s_pfx_embed:        db 'embed_tokens.',0
+s_pfx_hcmix:        db 'hyper_connection_mixer.',0
+s_pfx_ple:          db 'ple.',0
+s_pfx_attn_hc:      db 'attn_hyper_connection.',0
+s_pfx_mlp_hc:       db 'mlp_hyper_connection.',0
+s_pfx_lin_attn:     db 'linear_attn.',0
+s_pfx_self_attn:    db 'self_attn.',0
+s_pfx_mlp:          db 'mlp.',0
+s_pfx_switch:       db 'mlp.switch_mlp.',0
+s_pfx_shexp:        db 'shared_expert.',0
+s_pfx_idx:          db 'indexer.',0
+s_pfx_fc_emb:       db 'fc_embedding.',0
+s_pfx_fc_hid:       db 'fc_hidden.',0
+s_pfx_pre_emb:      db 'pre_fc_norm_embedding.',0
+s_pfx_pre_hid:      db 'pre_fc_norm_hidden.',0
+s_pfx_ngram_sh:     db 'ple.ple_embedding.ngram_embedding.shard_',0
+
+s_s_weight:         db 'weight',0
+s_s_scales:         db 'scales',0
+s_s_biases:         db 'biases',0
+s_s_trellis:        db 'trellis',0
+s_s_suh:            db 'suh',0
+s_s_svh:            db 'svh',0
+s_s_hc_norm:        db 'hc_norm.weight',0
+s_s_in_dn:          db 'input_mix_weight_down.',0
+s_s_blk_inj:        db 'block_inject_weight.weight',0
+s_s_in_up:          db 'input_mix_weight_up.',0
+s_s_in_qkv:         db 'in_proj_qkv.',0
+s_s_in_z:           db 'in_proj_z.',0
+s_s_in_a:           db 'in_proj_a.',0
+s_s_in_b:           db 'in_proj_b.',0
+s_s_out_proj:       db 'out_proj.',0
+s_s_conv1d:         db 'conv1d.weight',0
+s_s_dt_bias:        db 'dt_bias',0
+s_s_a_log:          db 'A_log',0
+s_s_norm_w:         db 'norm.weight',0
+s_s_q_proj:         db 'q_proj.',0
+s_s_k_proj:         db 'k_proj.',0
+s_s_v_proj:         db 'v_proj.',0
+s_s_o_proj:         db 'o_proj.',0
+s_s_q_norm:         db 'q_norm.weight',0
+s_s_k_norm:         db 'k_norm.weight',0
+s_s_idx_qk:         db 'index_qk_proj.',0
+s_s_idx_qn:         db 'q_layernorm.weight',0
+s_s_idx_kn:         db 'k_layernorm.weight',0
+s_s_gate_w:         db 'gate.weight',0
+s_s_sh_gate_w:      db 'shared_expert_gate.weight',0
+s_s_gate_proj:      db 'gate_proj.',0
+s_s_up_proj:        db 'up_proj.',0
+s_s_down_proj:      db 'down_proj.',0
+s_s_key_proj:       db 'key_proj.',0
+s_s_val_proj:       db 'value_proj.',0
+s_s_norm_key:       db 'norm_key.weight',0
+s_s_norm_qry:       db 'norm_query.weight',0
+s_s_norm_conv:      db 'norm_conv.weight',0
+s_s_ple_mult:       db 'ple_embedding.layer_multipliers',0
+s_s_ple_off:        db 'ple_embedding.ngram_heads_offsets',0
+s_s_ple_voc:        db 'ple_embedding.ngram_heads_vocab_sizes',0
+
+m_load_start:       db '[QWEN4-STQ] Loading pack: ',0
+m_load_vram:        db '[QWEN4-STQ] Resident GPU weights loaded: ',0
+m_load_mib:         db ' MiB (PLE 128 BF16 shards via pread)',10,0
+m_load_err:         db '[QWEN4-STQ] FATAL loader error code=0x',0
+m_nl:               db 10,0
+
+section .bss
+align 16
+global g_layers
+global g_vram_weights_bytes
+global g_out_hc_norm
+global g_out_hc_down
+global g_out_hc_up
+global g_ple_key
+global g_ple_val
+global g_ple_nk
+global g_ple_nq
+global g_ple_nc
+global g_ple_conv
+global g_lm_trellis
+global g_lm_suh
+global g_lm_svh
+global g_lm_n
+global g_lm_w2bit
+global g_mtp_enorm
+global g_mtp_hnorm
+global g_mtp_eh_proj
+global g_mtp_hc_norm
+global g_mtp_hc_down
+global g_mtp_hc_up
+global g_trunk_win_mask
+global g_exp_flags
+global g_has_mtp
+global g_has_ple
+
+g_layers:               resb Q4_TOTAL_LAYERS * Q4StqLayer_size
+g_vram_weights_bytes:   resq 1
+g_out_hc_norm:          resq 1
+g_out_hc_down:          resq 1
+g_out_hc_up:            resq 1
+g_ple_key:              resq 1
+g_ple_val:              resq 1
+g_ple_nk:               resq 1
+g_ple_nq:               resq 1
+g_ple_nc:               resq 1
+g_ple_conv:             resq 1
+g_lm_trellis:           resq 1
+g_lm_suh:               resq 1
+g_lm_svh:               resq 1
+g_lm_n:                 resd 1
+g_trunk_win_mask:       resd 1
+g_exp_flags:            resd 1
+g_has_mtp:              resd 1
+g_has_ple:              resd 1
+g_pad0:                 resd 1
+g_lm_w2bit:             resq 1
+g_mtp_enorm:            resq 1
+g_mtp_hnorm:            resq 1
+g_mtp_eh_proj:          resq 1
+g_mtp_hc_norm:          resq 1
+g_mtp_hc_down:          resq 1
+g_mtp_hc_up:            resq 1
+
+; VRAM bump allocator state
+vram_cur_va:            resq 1
+vram_cur_rem:           resq 1
+
+; Host embed_tokens MLX 8-bit affine pointers (inside mmap'd model-trunk)
+emb_w_ptr:              resq 1
+emb_s_ptr:              resq 1
+emb_b_ptr:              resq 1
+emb_s_dtype:            resd 1
+emb_pad:                resd 1
+
+; PLE hash params & sharded BF16 pread table
+ple_mult:               resq 4
+ple_off:                resq 16
+ple_voc:                resq 16
+ple_rows_per_shard:     resq 1
+ple_n_files:            resd 1
+ple_n_shards_found:     resd 1
+ple_fds:                resd MAX_PLE_FILES
+ple_shard_fd:           resd MAX_PLE_SHARDS
+ple_shard_off:          resq MAX_PLE_SHARDS
+
+; Temporary staging tables used during load
+mt_slots:               resb MT_TOTAL_SLOTS * MtSlot_size
+exp_grps:               resb MAX_EXP_GROUPS * ExpGrp_size
+cur_exp_layer:          resd 1
+cur_exp_max_g:          resd 1
+cur_ple_fd:             resd 1
+cur_pad:                resd 1
+
+; Scratch buffers
+path_buf:               resb 1024
+stat_buf:               resb 144
+cfg_buf:                resb 65536
+hdr_small_buf:          resb 65536
+ple_read_buf:           resb 256
+alignb 16
+q8_tmp_f32:             resd 64
+alignb 16
+exp_desc_tmp:           resb Q4_N_EXPERT * Q4ExpDesc_size
+
+section .text
+global qwen4_stq_load_model
+global qwen4_stq_embed_token
+global qwen4_stq_ple_lookup
+global qwen4_stq_spec1_params
+
+; ============================================================================
+; loader_fatal(rdi = code)
+; ============================================================================
+loader_fatal:
+    push rdi
+    lea rdi, [m_load_err]
+    call kfd_print_str
+    pop rdi
+    call kfd_print_hex64
+    lea rdi, [m_nl]
+    call kfd_print_str
+    mov edi, 1
+    mov eax, SYS_exit_group
+    syscall
+
+; print_u64_dec(rdi = val)
+print_u64_dec:
+    sub rsp, 32
+    lea rsi, [rsp + 31]
+    mov byte [rsi], 0
+    mov rax, rdi
+    mov r8d, 10
+.lp:
+    xor edx, edx
+    div r8
+    add dl, '0'
+    dec rsi
+    mov [rsi], dl
+    test rax, rax
+    jnz .lp
+    mov rdi, rsi
+    call kfd_print_str
+    add rsp, 32
+    ret
+
+; ============================================================================
+; qwen4_stq_spec1_params(edi = rate_n, esi = win_mask) -> rax = (mask<<32)|mult
+; Looks up {mult, mask} for even rate_n in [16..128] in spec1-w15 or spec1-w16.
+; ============================================================================
+qwen4_stq_spec1_params:
+    cmp edi, STQ_SPEC1_N_LO
+    jb .bad
+    cmp edi, STQ_SPEC1_N_HI
+    ja .bad
+    test edi, 1
+    jnz .bad
+    mov eax, edi
+    sub eax, STQ_SPEC1_N_LO
+    shr eax, 1                      ; index 0..56
+    lea rdx, [spec1_w15_tbl]
+    cmp esi, STQ_SPEC1_W16_MASK
+    jne .use_tbl
+    lea rdx, [spec1_w16_tbl]
+.use_tbl:
+    mov rax, [rdx + rax * 8]        ; lo32 = mult, hi32 = mask
+    ret
+.bad:
+    mov rdi, 0x5101
+    jmp loader_fatal
+
+; ============================================================================
+; vram_alloc(rdi = bytes) -> rax = 64B-aligned GPU VA
+; ============================================================================
+vram_alloc:
+    push rbx
+    push r12
+    mov rbx, rdi
+    add rbx, 63
+    and rbx, ~63                    ; align to 64B
+    test rbx, rbx
+    jnz .non_zero
+    mov rbx, 64
+.non_zero:
+    cmp rbx, [vram_cur_rem]
+    jbe .bump
+
+    ; Allocate a new chunk >= max(align64k(rbx), VRAM_CHUNK_BYTES)
+    mov r12, rbx
+    add r12, 0xFFFF
+    and r12, ~0xFFFF
+    mov rax, VRAM_CHUNK_BYTES
+    cmp r12, rax
+    cmovb r12, rax
+
+    mov rdi, r12
+    mov rsi, KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax, rax
+    jz .oom
+    mov [vram_cur_va], rax
+    mov [vram_cur_rem], r12
+
+.bump:
+    mov rax, [vram_cur_va]
+    add [vram_cur_va], rbx
+    sub [vram_cur_rem], rbx
+    add [g_vram_weights_bytes], rbx
+    pop r12
+    pop rbx
+    ret
+.oom:
+    mov rdi, 0x5102
+    jmp loader_fatal
+
+; ============================================================================
+; Helper: build_path(rdi = dir, rsi = filename) -> rax = path_buf
+; ============================================================================
+build_path:
+    lea rax, [path_buf]
+    mov rcx, rax
+.cp1:
+    mov dl, [rdi]
+    test dl, dl
+    jz .sep
+    mov [rcx], dl
+    inc rdi
+    inc rcx
+    jmp .cp1
+.sep:
+    cmp rcx, rax
+    je .cp2
+    cmp byte [rcx - 1], '/'
+    je .cp2
+    mov byte [rcx], '/'
+    inc rcx
+.cp2:
+    mov dl, [rsi]
+    mov [rcx], dl
+    test dl, dl
+    jz .done
+    inc rsi
+    inc rcx
+    jmp .cp2
+.done:
+    ret
+
+; Helper: build_indexed_path(rdi = dir, rsi = prefix, edx = num, ecx = pad_digits) -> rax = path_buf
+build_indexed_path:
+    push rbx
+    push r12
+    push r13
+    mov r12d, edx
+    mov r13d, ecx
+    call build_path                 ; path_buf = dir/prefix
+    mov rcx, rax
+.find_end:
+    cmp byte [rcx], 0
+    je .fmt_num
+    inc rcx
+    jmp .find_end
+.fmt_num:
+    ; Convert r12d to decimal with optional zero padding to r13d digits
+    sub rsp, 32
+    lea r8, [rsp + 31]
+    mov eax, r12d
+    xor ebx, ebx
+.dig_lp:
+    xor edx, edx
+    mov r9d, 10
+    div r9d
+    add dl, '0'
+    dec r8
+    mov [r8], dl
+    inc ebx
+    test eax, eax
+    jnz .dig_lp
+.pad_lp:
+    cmp ebx, r13d
+    jae .cp_num
+    dec r8
+    mov byte [r8], '0'
+    inc ebx
+    jmp .pad_lp
+.cp_num:
+    test ebx, ebx
+    jz .cp_ext
+    mov al, [r8]
+    mov [rcx], al
+    inc r8
+    inc rcx
+    dec ebx
+    jmp .cp_num
+.cp_ext:
+    add rsp, 32
+    lea rsi, [s_st_ext]
+.ext_lp:
+    mov al, [rsi]
+    mov [rcx], al
+    test al, al
+    jz .done
+    inc rsi
+    inc rcx
+    jmp .ext_lp
+.done:
+    lea rax, [path_buf]
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; String matching helpers (slice: ptr=rdi, len=rsi; cstr=rdx)
+; ============================================================================
+; slice_eq_cstr(rdi=s, rsi=len, rdx=cstr) -> eax (1/0)
+slice_eq_cstr:
+    xor ecx, ecx
+.lp:
+    cmp rcx, rsi
+    je .chk_end
+    mov al, [rdx + rcx]
+    test al, al
+    jz .no
+    cmp al, [rdi + rcx]
+    jne .no
+    inc rcx
+    jmp .lp
+.chk_end:
+    cmp byte [rdx + rcx], 0
+    jne .no
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; slice_strip_pfx(rdi=s, rsi=len, rdx=pfx_cstr) -> rax=new_s (0 if no match), rdx=new_len
+slice_strip_pfx:
+    xor ecx, ecx
+.lp:
+    mov al, [rdx + rcx]
+    test al, al
+    jz .matched
+    cmp rcx, rsi
+    jae .no
+    cmp al, [rdi + rcx]
+    jne .no
+    inc rcx
+    jmp .lp
+.matched:
+    lea rax, [rdi + rcx]
+    mov rdx, rsi
+    sub rdx, rcx
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; slice_parse_u32_dot(rdi=s, rsi=len) -> eax=val (-1 err), rdx=next_ptr, rcx=next_len (past '.')
+slice_parse_u32_dot:
+    test rsi, rsi
+    jz .err
+    xor eax, eax
+    xor r8d, r8d
+.lp:
+    cmp r8, rsi
+    jae .err
+    movzx r9d, byte [rdi + r8]
+    cmp r9b, '.'
+    je .dot
+    sub r9d, '0'
+    cmp r9d, 9
+    ja .err
+    imul eax, eax, 10
+    add eax, r9d
+    inc r8
+    jmp .lp
+.dot:
+    test r8, r8
+    jz .err
+    inc r8
+    lea rdx, [rdi + r8]
+    mov rcx, rsi
+    sub rcx, r8
+    ret
+.err:
+    mov eax, -1
+    ret
+
+; ============================================================================
+; JSON primitives for safetensors header parsing
+; ============================================================================
+js_skip_ws:
+    mov rax, rdi
+.lp:
+    cmp rax, rsi
+    jae .done
+    movzx ecx, byte [rax]
+    cmp cl, ' '
+    je .nx
+    cmp cl, 9
+    je .nx
+    cmp cl, 10
+    je .nx
+    cmp cl, 13
+    je .nx
+    ret
+.nx:
+    inc rax
+    jmp .lp
+.done:
+    ret
+
+; js_parse_str(rdi=p, rsi=end, rdx=out_ptr, rcx=out_len) -> rax=next_p (0 err)
+js_parse_str:
+    cmp rdi, rsi
+    jae .err
+    cmp byte [rdi], '"'
+    jne .err
+    inc rdi
+    mov [rdx], rdi
+    mov r8, rdi
+.lp:
+    cmp r8, rsi
+    jae .err
+    movzx eax, byte [r8]
+    cmp al, '"'
+    je .ok
+    cmp al, '\'
+    jne .adv
+    add r8, 2
+    cmp r8, rsi
+    ja .err
+    jmp .lp
+.adv:
+    inc r8
+    jmp .lp
+.ok:
+    mov rax, r8
+    sub rax, rdi
+    mov [rcx], rax
+    lea rax, [r8 + 1]
+    ret
+.err:
+    xor eax, eax
+    ret
+
+; js_parse_u64(rdi=p, rsi=end, rdx=out_val) -> rax=next_p (0 err)
+js_parse_u64:
+    cmp rdi, rsi
+    jae .err
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .err
+    xor r8d, r8d
+.lp:
+    cmp rdi, rsi
+    jae .done
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .done
+    imul r8, r8, 10
+    add r8, rax
+    inc rdi
+    jmp .lp
+.done:
+    mov [rdx], r8
+    mov rax, rdi
+    ret
+.err:
+    xor eax, eax
+    ret
+
+; js_skip_val(rdi=p, rsi=end) -> rax=next_p (0 err)
+js_skip_val:
+    cmp rdi, rsi
+    jae .err
+    movzx eax, byte [rdi]
+    cmp al, '"'
+    je .str
+    cmp al, '{'
+    je .nest
+    cmp al, '['
+    je .nest
+.prim:
+    cmp rdi, rsi
+    jae .ok
+    movzx eax, byte [rdi]
+    cmp al, ','
+    je .ok
+    cmp al, '}'
+    je .ok
+    cmp al, ']'
+    je .ok
+    cmp al, ' '
+    je .ok
+    cmp al, 9
+    je .ok
+    cmp al, 10
+    je .ok
+    cmp al, 13
+    je .ok
+    inc rdi
+    jmp .prim
+.str:
+    inc rdi
+.str_lp:
+    cmp rdi, rsi
+    jae .err
+    movzx eax, byte [rdi]
+    cmp al, '"'
+    je .str_end
+    cmp al, '\'
+    jne .str_nx
+    add rdi, 2
+    cmp rdi, rsi
+    ja .err
+    jmp .str_lp
+.str_nx:
+    inc rdi
+    jmp .str_lp
+.str_end:
+    inc rdi
+    mov rax, rdi
+    ret
+.nest:
+    xor ecx, ecx                    ; depth
+.nest_lp:
+    cmp rdi, rsi
+    jae .err
+    movzx eax, byte [rdi]
+    cmp al, '"'
+    jne .not_q
+    inc rdi
+.q_lp:
+    cmp rdi, rsi
+    jae .err
+    movzx eax, byte [rdi]
+    cmp al, '"'
+    je .q_end
+    cmp al, '\'
+    jne .q_nx
+    add rdi, 2
+    cmp rdi, rsi
+    ja .err
+    jmp .q_lp
+.q_nx:
+    inc rdi
+    jmp .q_lp
+.q_end:
+    inc rdi
+    jmp .nest_lp
+.not_q:
+    cmp al, '{'
+    je .inc_d
+    cmp al, '['
+    je .inc_d
+    cmp al, '}'
+    je .dec_d
+    cmp al, ']'
+    je .dec_d
+    inc rdi
+    jmp .nest_lp
+.inc_d:
+    inc ecx
+    inc rdi
+    jmp .nest_lp
+.dec_d:
+    dec ecx
+    inc rdi
+    test ecx, ecx
+    jnz .nest_lp
+.ok:
+    mov rax, rdi
+    ret
+.err:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; parse_st_header_buf(rdi=hdr_ptr, rsi=hdr_len, rdx=data_base_ptr, rcx=file_data_off,
+;                     r8=callback(StTensor*), r9=cb_ctx) -> eax (0 ok, <0 err)
+; ============================================================================
+parse_st_header_buf:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 152                    ; [rsp+0..95] StTensor, [rsp+96..143] locals
+
+    ; Save args in locals:
+    ;   [rsp+96]  = end ptr
+    ;   [rsp+104] = data_base_ptr
+    ;   [rsp+112] = file_data_off
+    ;   [rsp+120] = callback
+    ;   [rsp+128] = cb_ctx
+    ;   [rsp+136] = tmp_ptr
+    ;   [rsp+144] = tmp_len
+    lea rax, [rdi + rsi]
+    mov [rsp + 96], rax
+    mov [rsp + 104], rdx
+    mov [rsp + 112], rcx
+    mov [rsp + 120], r8
+    mov [rsp + 128], r9
+
+    mov rbx, rdi                    ; p
+    mov r12, rax                    ; end
+
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], '{'
+    jne .err
+    inc rbx
+
+.top_lp:
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], '}'
+    je .ok
+    cmp byte [rbx], ','
+    jne .parse_key
+    inc rbx
+    jmp .top_lp
+
+.parse_key:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + StTensor.name_ptr]
+    lea rcx, [rsp + StTensor.name_len]
+    call js_parse_str
+    test rax, rax
+    jz .err
+    mov rbx, rax
+
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], ':'
+    jne .err
+    inc rbx
+
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+
+    ; Check __metadata__
+    mov rdi, [rsp + StTensor.name_ptr]
+    mov rsi, [rsp + StTensor.name_len]
+    lea rdx, [s_meta_key]
+    call slice_eq_cstr
+    test eax, eax
+    jz .tensor_obj
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_val
+    test rax, rax
+    jz .err
+    mov rbx, rax
+    jmp .top_lp
+
+.tensor_obj:
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], '{'
+    jne .err
+    inc rbx
+
+    ; Init tensor fields
+    mov dword [rsp + StTensor.dtype], -1
+    mov dword [rsp + StTensor.rank], 0
+    mov qword [rsp + StTensor.file_off], 0
+    mov qword [rsp + StTensor.byte_len], 0
+    xor r14d, r14d                  ; off_lo
+    xor r15d, r15d                  ; off_hi
+
+.field_lp:
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], '}'
+    je .tensor_done
+    cmp byte [rbx], ','
+    jne .field_key
+    inc rbx
+    jmp .field_lp
+
+.field_key:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 136]
+    lea rcx, [rsp + 144]
+    call js_parse_str
+    test rax, rax
+    jz .err
+    mov rbx, rax
+
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], ':'
+    jne .err
+    inc rbx
+
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+
+    ; Match "dtype"
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_k_dtype]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .do_dtype
+
+    ; Match "shape"
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_k_shape]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .do_shape
+
+    ; Match "data_offsets"
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_k_offsets]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .do_offsets
+
+    ; Skip unknown field
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_val
+    test rax, rax
+    jz .err
+    mov rbx, rax
+    jmp .field_lp
+
+.do_dtype:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 136]
+    lea rcx, [rsp + 144]
+    call js_parse_str
+    test rax, rax
+    jz .err
+    mov rbx, rax
+    ; Classify dtype
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_dt_bf16]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .set_bf16
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_dt_f16]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .set_f16
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_dt_u16]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .set_u16
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_dt_u32]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .set_u32
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_dt_f32]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .set_f32
+    mov rdi, [rsp + 136]
+    mov rsi, [rsp + 144]
+    lea rdx, [s_dt_i64]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .set_i64
+    mov dword [rsp + StTensor.dtype], DTYPE_U8
+    jmp .field_lp
+.set_bf16:
+    mov dword [rsp + StTensor.dtype], DTYPE_BF16
+    jmp .field_lp
+.set_f16:
+    mov dword [rsp + StTensor.dtype], DTYPE_F16
+    jmp .field_lp
+.set_u16:
+    mov dword [rsp + StTensor.dtype], DTYPE_U16
+    jmp .field_lp
+.set_u32:
+    mov dword [rsp + StTensor.dtype], DTYPE_U32
+    jmp .field_lp
+.set_f32:
+    mov dword [rsp + StTensor.dtype], DTYPE_F32
+    jmp .field_lp
+.set_i64:
+    mov dword [rsp + StTensor.dtype], DTYPE_I64
+    jmp .field_lp
+
+.do_shape:
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], '['
+    jne .err
+    inc rbx
+    xor r13d, r13d                  ; rank
+.sh_lp:
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rbx, rax
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], ']'
+    je .sh_end
+    cmp byte [rbx], ','
+    jne .sh_num
+    inc rbx
+    jmp .sh_lp
+.sh_num:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rsp + 136]
+    call js_parse_u64
+    test rax, rax
+    jz .err
+    mov rbx, rax
+    cmp r13d, 5
+    jae .sh_lp
+    mov rdx, [rsp + 136]
+    mov [rsp + StTensor.shape + r13 * 8], rdx
+    inc r13d
+    jmp .sh_lp
+.sh_end:
+    inc rbx
+    mov [rsp + StTensor.rank], r13d
+    jmp .field_lp
+
+.do_offsets:
+    cmp rbx, r12
+    jae .err
+    cmp byte [rbx], '['
+    jne .err
+    inc rbx
+    mov rdi, rbx
+    mov rsi, r12
+    call js_skip_ws
+    mov rdi, rax
+    mov rsi, r12
+    lea rdx, [rsp + 136]
+    call js_parse_u64
+    test rax, rax
+    jz .err
+    mov r14, [rsp + 136]
+    mov rdi, rax
+    mov rsi, r12
+    call js_skip_ws
+    cmp rax, r12
+    jae .err
+    cmp byte [rax], ','
+    jne .err
+    inc rax
+    mov rdi, rax
+    mov rsi, r12
+    call js_skip_ws
+    mov rdi, rax
+    mov rsi, r12
+    lea rdx, [rsp + 136]
+    call js_parse_u64
+    test rax, rax
+    jz .err
+    mov r15, [rsp + 136]
+    mov rdi, rax
+    mov rsi, r12
+    call js_skip_ws
+    cmp rax, r12
+    jae .err
+    cmp byte [rax], ']'
+    jne .err
+    lea rbx, [rax + 1]
+    jmp .field_lp
+
+.tensor_done:
+    inc rbx                         ; skip '}'
+    mov rax, [rsp + 104]            ; data_base_ptr
+    test rax, rax
+    jz .no_mptr
+    add rax, r14
+.no_mptr:
+    mov [rsp + StTensor.data_ptr], rax
+    mov rax, [rsp + 112]            ; file_data_off
+    add rax, r14
+    mov [rsp + StTensor.file_off], rax
+    mov rax, r15
+    sub rax, r14
+    mov [rsp + StTensor.byte_len], rax
+
+    ; Invoke callback(rdi = &StTensor, rsi = cb_ctx)
+    lea rdi, [rsp]
+    mov rsi, [rsp + 128]
+    mov rax, [rsp + 120]
+    call rax
+    jmp .top_lp
+
+.ok:
+    xor eax, eax
+    add rsp, 152
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.err:
+    mov eax, -1
+    add rsp, 152
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; mmap_ro(rdi = path) -> rax = base (0 if open failed), rdx = size
+; ============================================================================
+mmap_ro:
+    push r12
+    push r13
+    mov rsi, rdi
+    mov edi, AT_FDCWD
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    js .fail
+    mov r12, rax
+
+    mov edi, r12d
+    lea rsi, [stat_buf]
+    mov eax, SYS_fstat
+    syscall
+    test rax, rax
+    js .fail_close
+    mov r13, [stat_buf + 48]
+
+    xor edi, edi
+    mov rsi, r13
+    mov edx, PROT_READ
+    mov r10d, MAP_PRIVATE
+    mov r8d, r12d
+    xor r9d, r9d
+    mov eax, SYS_mmap
+    syscall
+    test rax, rax
+    js .fail_close
+    push rax
+    mov edi, r12d
+    mov eax, SYS_close
+    syscall
+    pop rax
+    mov rdx, r13
+    pop r13
+    pop r12
+    ret
+.fail_close:
+    mov edi, r12d
+    mov eax, SYS_close
+    syscall
+.fail:
+    xor eax, eax
+    xor edx, edx
+    pop r13
+    pop r12
+    ret
+
+; ============================================================================
+; Numeric helpers: f32_to_f16, f16_to_f32, f32_to_bf16, expf_scalar
+; ============================================================================
+; cvt_f32_to_f16(xmm0 = f32) -> ax = u16 f16 (RNE)
+cvt_f32_to_f16:
+    vcvtps2ph xmm0, xmm0, 0
+    movd eax, xmm0
+    movzx eax, ax
+    ret
+
+; cvt_f16_to_f32(edi = u16) -> xmm0 = f32
+cvt_f16_to_f32:
+    vmovd xmm0, edi
+    vcvtph2ps xmm0, xmm0
+    ret
+
+; cvt_f32_to_bf16(xmm0 = f32) -> ax = u16 bf16 (RNE)
+cvt_f32_to_bf16:
+    movd eax, xmm0
+    mov edx, eax
+    shr edx, 16
+    and edx, 1
+    add eax, 0x7FFF
+    add eax, edx
+    shr eax, 16
+    ret
+
+; expf_x87(xmm0 = x) -> xmm0 = exp(x) via pure SSE2 range-reduced degree-6 polynomial
+expf_x87:
+    mov eax, 0x3FB8AA3B             ; log2(e)
+    movd xmm1, eax
+    mulss xmm1, xmm0                ; t = x * log2(e)
+    cvtss2si eax, xmm1              ; n = round(t)
+    cmp eax, 127
+    jle .n_hi_ok
+    mov eax, 127
+.n_hi_ok:
+    cmp eax, -126
+    jge .n_lo_ok
+    mov eax, -126
+.n_lo_ok:
+    cvtsi2ss xmm1, eax              ; float(n)
+    mov edx, 0x3F317218             ; ln(2)
+    movd xmm2, edx
+    mulss xmm1, xmm2                ; n * ln(2)
+    subss xmm0, xmm1                ; r = x - n * ln(2), |r| <= 0.3466
+
+    ; Horner: p = (((((c6*r + c5)*r + c4)*r + c3)*r + c2)*r + 1)*r + 1
+    mov edx, 0x3AB60B61             ; 1/720
+    movd xmm1, edx
+    mulss xmm1, xmm0
+    mov edx, 0x3C088889             ; 1/120
+    movd xmm2, edx
+    addss xmm1, xmm2
+    mulss xmm1, xmm0
+    mov edx, 0x3D2AAAAB             ; 1/24
+    movd xmm2, edx
+    addss xmm1, xmm2
+    mulss xmm1, xmm0
+    mov edx, 0x3E2AAAAB             ; 1/6
+    movd xmm2, edx
+    addss xmm1, xmm2
+    mulss xmm1, xmm0
+    mov edx, 0x3F000000             ; 1/2
+    movd xmm2, edx
+    addss xmm1, xmm2
+    mulss xmm1, xmm0
+    mov edx, 0x3F800000             ; 1.0
+    movd xmm2, edx
+    addss xmm1, xmm2
+    mulss xmm1, xmm0
+    addss xmm1, xmm2                ; xmm1 = exp(r)
+
+    add eax, 127
+    shl eax, 23                     ; 2^n as IEEE-754 float32
+    movd xmm0, eax
+    mulss xmm0, xmm1                ; exp(x) = 2^n * exp(r)
+    ret
+
+; ============================================================================
+; Repack helpers (CPU -> VRAM):
+;   1. upload_bf16_to_f32(rdi=src_bf16, rsi=n_elems) -> rax=vram_va
+;   2. upload_bf16_to_f16(rdi=src_bf16, rsi=n_elems) -> rax=vram_va
+;   3. upload_raw_copy(rdi=src, rsi=bytes) -> rax=vram_va
+;   4. quant_f32_block_q8_0(rdi=src_f32_32, rsi=dst_34B)
+;   5. upload_mlx8_to_q8_0(rdi=MtSlot*) -> rax=vram_va
+;   6. upload_mlx8_to_bf16(rdi=MtSlot*) -> rax=vram_va
+; ============================================================================
+upload_bf16_to_f32:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13, rsi
+    lea rdi, [rsi * 4]
+    call vram_alloc
+    mov rbx, rax
+    xor ecx, ecx
+.lp:
+    cmp rcx, r13
+    jae .done
+    movzx eax, word [r12 + rcx * 2]
+    shl eax, 16
+    mov [rbx + rcx * 4], eax
+    inc rcx
+    jmp .lp
+.done:
+    mov rax, rbx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+upload_bf16_to_f16:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13, rsi
+    lea rdi, [rsi * 2]
+    call vram_alloc
+    mov rbx, rax
+    xor ecx, ecx
+.lp:
+    cmp rcx, r13
+    jae .done
+    movzx eax, word [r12 + rcx * 2]
+    shl eax, 16
+    movd xmm0, eax
+    vcvtps2ph xmm0, xmm0, 0
+    movd eax, xmm0
+    mov [rbx + rcx * 2], ax
+    inc rcx
+    jmp .lp
+.done:
+    mov rax, rbx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+upload_raw_copy:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13, rsi
+    mov rdi, r13
+    call vram_alloc
+    mov rbx, rax
+    mov rdi, rbx
+    mov rsi, r12
+    mov rcx, r13
+    shr rcx, 3
+    rep movsq
+    mov rcx, r13
+    and rcx, 7
+    rep movsb
+    mov rax, rbx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; quant_f32_32_to_q8_0(rdi = src_f32[32], rsi = dst_34B)
+quant_f32_32_to_q8_0:
+    ; Find amax
+    xorps xmm0, xmm0                ; amax = 0
+    mov eax, 0x7FFFFFFF
+    movd xmm4, eax
+    xor ecx, ecx
+.amax_lp:
+    movss xmm1, [rdi + rcx * 4]
+    andps xmm1, xmm4
+    maxss xmm0, xmm1
+    inc ecx
+    cmp ecx, 32
+    jb .amax_lp
+
+    mulss xmm0, [f_inv_127]         ; d = amax / 127.0f
+    vcvtps2ph xmm1, xmm0, 0
+    movd eax, xmm1
+    mov [rsi], ax                   ; store f16 d
+    vcvtph2ps xmm1, xmm1            ; dq = f16->f32(d)
+    xorps xmm2, xmm2
+    ucomiss xmm1, xmm2
+    jbe .zero_id
+    mov eax, 0x3F800000
+    movd xmm2, eax
+    divss xmm2, xmm1                ; id = 1.0f / dq
+.zero_id:
+    movss xmm5, [f_127]
+    movss xmm6, [f_neg_127]
+    xor ecx, ecx
+.q_lp:
+    movss xmm1, [rdi + rcx * 4]
+    mulss xmm1, xmm2
+    minss xmm1, xmm5
+    maxss xmm1, xmm6
+    cvtss2si eax, xmm1              ; RNE int
+    mov [rsi + 2 + rcx], al
+    inc ecx
+    cmp ecx, 32
+    jb .q_lp
+    ret
+
+; dequant_mlx8_row_to_q8_0(rdi=w_row_u8, rsi=s_row_u16, rdx=b_row_u16, ecx=cols, r8=dst_q8_0, r9d=s_dtype)
+; cols must be multiple of 64.
+dequant_mlx8_row_to_q8_0:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                    ; w_u8
+    mov r13, rsi                    ; s_u16
+    mov r14, rdx                    ; b_u16
+    mov r15d, ecx                   ; cols
+    mov rbx, r8                     ; dst
+    mov r10d, r9d                   ; s_dtype (DTYPE_BF16 or DTYPE_F16)
+
+    shr r15d, 6                     ; n_groups = cols / 64
+    xor r11d, r11d                  ; g = 0
+.grp_lp:
+    cmp r11d, r15d
+    jae .done
+    ; Load scale -> xmm6, bias -> xmm7
+    movzx eax, word [r13 + r11 * 2]
+    movzx edx, word [r14 + r11 * 2]
+    cmp r10d, DTYPE_F16
+    je .sb_f16
+    shl eax, 16
+    shl edx, 16
+    movd xmm6, eax
+    movd xmm7, edx
+    jmp .sb_ok
+.sb_f16:
+    vmovd xmm6, eax
+    vcvtph2ps xmm6, xmm6
+    vmovd xmm7, edx
+    vcvtph2ps xmm7, xmm7
+.sb_ok:
+    ; Dequant 64 u8 -> q8_tmp_f32[0..63]
+    mov rax, r11
+    shl rax, 6                      ; g * 64
+    lea rcx, [r12 + rax]
+    lea rdx, [q8_tmp_f32]
+    xor eax, eax
+.dq_lp:
+    movzx r8d, byte [rcx + rax]
+    cvtsi2ss xmm0, r8d
+    mulss xmm0, xmm6
+    addss xmm0, xmm7
+    movss [rdx + rax * 4], xmm0
+    inc eax
+    cmp eax, 64
+    jb .dq_lp
+
+    ; Pack first 32 and second 32 to Q8_0
+    push r10
+    push r11
+    lea rdi, [q8_tmp_f32]
+    mov rsi, rbx
+    call quant_f32_32_to_q8_0
+    lea rdi, [q8_tmp_f32 + 128]
+    lea rsi, [rbx + 34]
+    call quant_f32_32_to_q8_0
+    pop r11
+    pop r10
+    add rbx, 68
+    inc r11d
+    jmp .grp_lp
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; dequant_bf16_row_to_q8_0(rdi=src_bf16, ecx=cols, r8=dst_q8_0) (cols % 32 == 0)
+dequant_bf16_row_to_q8_0:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13d, ecx
+    mov rbx, r8
+    shr r13d, 5                     ; n_blks = cols / 32
+    xor r11d, r11d
+.blk_lp:
+    cmp r11d, r13d
+    jae .done
+    mov rax, r11
+    shl rax, 6                      ; blk * 32 * 2
+    lea rcx, [r12 + rax]
+    lea rdx, [q8_tmp_f32]
+    xor eax, eax
+.cp_lp:
+    movzx r8d, word [rcx + rax * 2]
+    shl r8d, 16
+    mov [rdx + rax * 4], r8d
+    inc eax
+    cmp eax, 32
+    jb .cp_lp
+    push r11
+    lea rdi, [q8_tmp_f32]
+    mov rsi, rbx
+    call quant_f32_32_to_q8_0
+    pop r11
+    add rbx, 34
+    inc r11d
+    jmp .blk_lp
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_mlx8_to_q8_0(rdi = MtSlot*) -> rax = vram_va
+upload_mlx8_to_q8_0:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13d, [r12 + MtSlot.rows]
+    mov r14d, [r12 + MtSlot.cols]
+    mov eax, r14d
+    shr eax, 5
+    imul eax, eax, 34               ; row_q8_bytes
+    mov r15d, eax
+    mov edi, r13d
+    imul rdi, rax
+    call vram_alloc
+    mov rbx, rax
+
+    ; Loop rows 0..r13d-1 (supports MLX 8-bit affine or plain BF16 when s_ptr == 0)
+    push rbx                        ; save base VA
+    xor ecx, ecx                    ; r = 0
+.row_lp:
+    cmp ecx, r13d
+    jae .done
+    push rcx
+    cmp qword [r12 + MtSlot.s_ptr], 0
+    je .row_bf16
+    ; w_row = w_ptr + r * cols
+    mov eax, ecx
+    imul rax, r14
+    mov rdi, [r12 + MtSlot.w_ptr]
+    add rdi, rax
+    ; s_row, b_row = ptr + r * (cols/64) * 2 = ptr + r * (cols/32)
+    mov eax, r14d
+    shr eax, 5
+    imul rax, rcx
+    mov rsi, [r12 + MtSlot.s_ptr]
+    add rsi, rax
+    mov rdx, [r12 + MtSlot.b_ptr]
+    add rdx, rax
+    mov ecx, r14d
+    mov r8, rbx
+    mov r9d, [r12 + MtSlot.s_dtype]
+    call dequant_mlx8_row_to_q8_0
+    jmp .row_adv
+.row_bf16:
+    mov eax, ecx
+    imul rax, r14
+    shl rax, 1
+    mov rdi, [r12 + MtSlot.w_ptr]
+    add rdi, rax
+    mov ecx, r14d
+    mov r8, rbx
+    call dequant_bf16_row_to_q8_0
+.row_adv:
+    add rbx, r15
+    pop rcx
+    inc ecx
+    jmp .row_lp
+.done:
+    pop rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_hc_down_inject(rdi = MtSlot* dn_256x8192, rsi = MtSlot* inj_4x8192) -> rax = vram_va
+upload_hc_down_inject:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi                    ; dn (MLX 8-bit 256x8192)
+    mov r13, rsi                    ; inj (BF16 4x8192)
+    ; Total bytes = 260 * (8192/32) * 34 = 260 * 8704 = 2,263,040
+    mov rdi, 260 * 8704
+    call vram_alloc
+    mov rbx, rax
+    mov r14, rax                    ; running dst
+
+    ; 256 rows of MLX 8-bit
+    xor ecx, ecx
+.dn_lp:
+    cmp ecx, 256
+    jae .do_inj
+    push rcx
+    mov rax, rcx
+    shl rax, 13                     ; r * 8192
+    mov rdi, [r12 + MtSlot.w_ptr]
+    add rdi, rax
+    mov rax, rcx
+    shl rax, 8                      ; r * (8192/64) * 2 = r * 256
+    mov rsi, [r12 + MtSlot.s_ptr]
+    add rsi, rax
+    mov rdx, [r12 + MtSlot.b_ptr]
+    add rdx, rax
+    mov ecx, 8192
+    mov r8, r14
+    mov r9d, [r12 + MtSlot.s_dtype]
+    call dequant_mlx8_row_to_q8_0
+    add r14, 8704
+    pop rcx
+    inc ecx
+    jmp .dn_lp
+
+.do_inj:
+    ; 4 rows of BF16 block_inject_weight
+    xor ecx, ecx
+.inj_lp:
+    cmp ecx, 4
+    jae .done
+    push rcx
+    mov rax, rcx
+    shl rax, 14                     ; r * 8192 * 2
+    mov rdi, [r13 + MtSlot.w_ptr]
+    add rdi, rax
+    mov ecx, 8192
+    mov r8, r14
+    call dequant_bf16_row_to_q8_0
+    add r14, 8704
+    pop rcx
+    inc ecx
+    jmp .inj_lp
+.done:
+    mov rax, rbx
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_mlx8_to_bf16(rdi = MtSlot*) -> rax = vram_va
+upload_mlx8_to_bf16:
+    cmp qword [rdi + MtSlot.s_ptr], 0
+    jne .mlx8
+    mov rsi, [rdi + MtSlot.w_bytes]
+    mov rdi, [rdi + MtSlot.w_ptr]
+    jmp upload_raw_copy
+.mlx8:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13d, [r12 + MtSlot.rows]
+    mov r14d, [r12 + MtSlot.cols]
+    mov rdi, r13
+    imul rdi, r14
+    shl rdi, 1                      ; rows * cols * 2
+    call vram_alloc
+    mov rbx, rax
+    push rbx
+
+    mov r15d, r14d
+    shr r15d, 6                     ; n_groups = cols / 64
+    xor ecx, ecx                    ; r = 0
+.r_lp:
+    cmp ecx, r13d
+    jae .done
+    mov rax, rcx
+    imul rax, r14
+    mov r8, [r12 + MtSlot.w_ptr]
+    add r8, rax                     ; w_row
+    mov rax, rcx
+    imul rax, r15
+    shl rax, 1
+    mov r9, [r12 + MtSlot.s_ptr]
+    add r9, rax                     ; s_row
+    mov r10, [r12 + MtSlot.b_ptr]
+    add r10, rax                    ; b_row
+    xor r11d, r11d                  ; g = 0
+.g_lp:
+    cmp r11d, r15d
+    jae .r_nx
+    movzx eax, word [r9 + r11 * 2]
+    movzx edx, word [r10 + r11 * 2]
+    cmp dword [r12 + MtSlot.s_dtype], DTYPE_F16
+    je .g_f16
+    shl eax, 16
+    shl edx, 16
+    movd xmm6, eax
+    movd xmm7, edx
+    jmp .g_go
+.g_f16:
+    vmovd xmm6, eax
+    vcvtph2ps xmm6, xmm6
+    vmovd xmm7, edx
+    vcvtph2ps xmm7, xmm7
+.g_go:
+    mov rax, r11
+    shl rax, 6
+    lea rsi, [r8 + rax]
+    xor edx, edx
+.e_lp:
+    movzx eax, byte [rsi + rdx]
+    cvtsi2ss xmm0, eax
+    mulss xmm0, xmm6
+    addss xmm0, xmm7
+    movd eax, xmm0
+    mov edi, eax
+    shr edi, 16
+    and edi, 1
+    add eax, 0x7FFF
+    add eax, edi
+    shr eax, 16
+    mov [rbx], ax
+    add rbx, 2
+    inc edx
+    cmp edx, 64
+    jb .e_lp
+    inc r11d
+    jmp .g_lp
+.r_nx:
+    inc ecx
+    jmp .r_lp
+.done:
+    pop rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_gdn_ba_q8_0(rdi = MtSlot* b_32x2048, rsi = MtSlot* a_32x2048) -> rax = vram_va
+; Concatenates [b_perm[0..31]; a_perm[0..31]] -> Q8_0 [64, 2048]
+upload_gdn_ba_q8_0:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi                    ; b
+    mov r13, rsi                    ; a
+    ; 64 * (2048/32) * 34 = 64 * 2176 = 139,264
+    mov rdi, 64 * 2176
+    call vram_alloc
+    mov rbx, rax
+    mov r14, rax
+
+    ; First 32 rows: in_proj_b permuted by gdn_perm
+    xor ecx, ecx
+.b_lp:
+    cmp ecx, 32
+    jae .a_start
+    push rcx
+    lea rax, [gdn_perm]
+    mov eax, [rax + rcx * 4]        ; src_h
+    mov rdx, rax
+    shl rdx, 11                     ; src_h * 2048
+    mov rdi, [r12 + MtSlot.w_ptr]
+    add rdi, rdx
+    shl rax, 6                      ; src_h * (2048/64) * 2 = src_h * 64
+    mov rsi, [r12 + MtSlot.s_ptr]
+    add rsi, rax
+    mov rdx, [r12 + MtSlot.b_ptr]
+    add rdx, rax
+    mov ecx, 2048
+    mov r8, r14
+    mov r9d, [r12 + MtSlot.s_dtype]
+    call dequant_mlx8_row_to_q8_0
+    add r14, 2176
+    pop rcx
+    inc ecx
+    jmp .b_lp
+
+.a_start:
+    xor ecx, ecx
+.a_lp:
+    cmp ecx, 32
+    jae .done
+    push rcx
+    lea rax, [gdn_perm]
+    mov eax, [rax + rcx * 4]
+    mov rdx, rax
+    shl rdx, 11
+    mov rdi, [r13 + MtSlot.w_ptr]
+    add rdi, rdx
+    shl rax, 6
+    mov rsi, [r13 + MtSlot.s_ptr]
+    add rsi, rax
+    mov rdx, [r13 + MtSlot.b_ptr]
+    add rdx, rax
+    mov ecx, 2048
+    mov r8, r14
+    mov r9d, [r13 + MtSlot.s_dtype]
+    call dequant_mlx8_row_to_q8_0
+    add r14, 2176
+    pop rcx
+    inc ecx
+    jmp .a_lp
+.done:
+    mov rax, rbx
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_mtp_eh_proj(rdi = MtSlot* fc_emb, rsi = MtSlot* fc_hid) -> rax = vram_va
+; Row-concatenates [fc_emb[r, 0..2047] | fc_hid[r, 0..2047]] -> Q8_0 [2048, 4096]
+upload_mtp_eh_proj:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, rsi
+    ; 2048 * (4096/32) * 34 = 2048 * 4352 = 8,912,896
+    mov rdi, 2048 * 4352
+    call vram_alloc
+    mov rbx, rax
+    mov r14, rax
+
+    xor ecx, ecx
+.lp:
+    cmp ecx, 2048
+    jae .done
+    push rcx
+    ; Left half: fc_emb row r -> 2176 B
+    mov rax, rcx
+    shl rax, 11                     ; r * 2048
+    mov rdi, [r12 + MtSlot.w_ptr]
+    add rdi, rax
+    mov rax, rcx
+    shl rax, 6                      ; r * 64
+    mov rsi, [r12 + MtSlot.s_ptr]
+    add rsi, rax
+    mov rdx, [r12 + MtSlot.b_ptr]
+    add rdx, rax
+    mov ecx, 2048
+    mov r8, r14
+    mov r9d, [r12 + MtSlot.s_dtype]
+    call dequant_mlx8_row_to_q8_0
+    add r14, 2176
+
+    ; Right half: fc_hid row r -> 2176 B
+    mov rcx, [rsp]
+    mov rax, rcx
+    shl rax, 11
+    mov rdi, [r13 + MtSlot.w_ptr]
+    add rdi, rax
+    mov rax, rcx
+    shl rax, 6
+    mov rsi, [r13 + MtSlot.s_ptr]
+    add rsi, rax
+    mov rdx, [r13 + MtSlot.b_ptr]
+    add rdx, rax
+    mov ecx, 2048
+    mov r8, r14
+    mov r9d, [r13 + MtSlot.s_dtype]
+    call dequant_mlx8_row_to_q8_0
+    add r14, 2176
+
+    pop rcx
+    inc ecx
+    jmp .lp
+.done:
+    mov rax, rbx
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; GDN V-head permutation upload helpers (STQ trellis, F16 svh/suh, F32 conv/dt/A)
+; ============================================================================
+; upload_trellis_perm_n(rdi=src, rsi=n_ktiles, edx=n_ntiles, ecx=tile_bytes, r8d=v_tile_off) -> rax=vram_va
+upload_trellis_perm_n:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    ; [rsp+0]=src, [rsp+8]=n_ktiles, [rsp+16]=row_bytes, [rsp+24]=v_off_bytes, r14=blk_bytes (8*tile_bytes)
+    mov [rsp + 0], rdi
+    mov [rsp + 8], rsi
+    mov eax, edx
+    imul rax, rcx
+    mov [rsp + 16], rax             ; row_bytes
+    mov r14, rcx
+    shl r14, 3                      ; blk_bytes = 8 * tile_bytes
+    mov eax, r8d
+    imul rax, rcx
+    mov [rsp + 24], rax             ; v_off_bytes
+
+    mov rdi, [rsp + 16]
+    imul rdi, rsi
+    call vram_alloc
+    mov rbx, rax
+    mov r12, rax                    ; dst_row
+    mov r13, [rsp + 0]              ; src_row
+    xor r15d, r15d                  ; kt = 0
+.kt_lp:
+    cmp r15, [rsp + 8]
+    jae .done
+    ; Copy prefix [0..v_off_bytes) verbatim
+    mov rcx, [rsp + 24]
+    test rcx, rcx
+    jz .perm_v
+    mov rdi, r12
+    mov rsi, r13
+    shr rcx, 3
+    rep movsq
+.perm_v:
+    ; Permute 32 blocks of blk_bytes starting at v_off_bytes
+    xor eax, eax                    ; dst_h = 0..31
+.h_lp:
+    cmp eax, 32
+    jae .kt_nx
+    lea rdx, [gdn_perm]
+    mov edx, [rdx + rax * 4]        ; src_h
+    mov rdi, rax
+    imul rdi, r14
+    add rdi, [rsp + 24]
+    add rdi, r12
+    mov rsi, rdx
+    imul rsi, r14
+    add rsi, [rsp + 24]
+    add rsi, r13
+    mov rcx, r14
+    shr rcx, 3
+    rep movsq
+    inc eax
+    jmp .h_lp
+.kt_nx:
+    add r12, [rsp + 16]
+    add r13, [rsp + 16]
+    inc r15
+    jmp .kt_lp
+.done:
+    mov rax, rbx
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_trellis_perm_k(rdi=src, esi=n_ntiles, edx=tile_bytes) -> rax=vram_va (for out_proj: 256 K-tiles)
+upload_trellis_perm_k:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi                    ; src
+    mov eax, esi
+    imul rax, rdx
+    shl rax, 3                      ; blk_bytes = 8 * n_ntiles * tile_bytes
+    mov r13, rax
+    mov rdi, r13
+    shl rdi, 5                      ; 32 * blk_bytes
+    call vram_alloc
+    mov rbx, rax
+    xor r14d, r14d                  ; dst_h = 0..31
+.lp:
+    cmp r14d, 32
+    jae .done
+    lea rax, [gdn_perm]
+    mov eax, [rax + r14 * 4]        ; src_h
+    mov rdi, r14
+    imul rdi, r13
+    add rdi, rbx
+    imul rax, r13
+    lea rsi, [r12 + rax]
+    mov rcx, r13
+    shr rcx, 3
+    rep movsq
+    inc r14d
+    jmp .lp
+.done:
+    mov rax, rbx
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_f16_perm_vheads(rdi=src_f16, rsi=total_elems, rdx=v_off_elems) -> rax=vram_va
+upload_f16_perm_vheads:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    lea rdi, [r13 * 2]
+    call vram_alloc
+    mov rbx, rax
+    ; Copy prefix [0..v_off_elems*2)
+    mov rcx, r14
+    shl rcx, 1
+    test rcx, rcx
+    jz .perm
+    mov rdi, rbx
+    mov rsi, r12
+    shr rcx, 3
+    rep movsq
+.perm:
+    shl r14, 1                      ; v_off_bytes
+    xor eax, eax
+.lp:
+    cmp eax, 32
+    jae .done
+    lea rdx, [gdn_perm]
+    mov edx, [rdx + rax * 4]
+    mov rdi, rax
+    shl rdi, 8                      ; dst_h * 256 (128 f16s)
+    add rdi, r14
+    add rdi, rbx
+    mov rsi, rdx
+    shl rsi, 8
+    add rsi, r14
+    add rsi, r12
+    mov ecx, 32                     ; 256 / 8
+    rep movsq
+    inc eax
+    jmp .lp
+.done:
+    mov rax, rbx
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; upload_gdn_conv_f32(rdi=src_bf16_8192x4) -> rax=vram_va (V-part 4096..8191 permuted)
+upload_gdn_conv_f32:
+    push rbx
+    push r12
+    mov r12, rdi
+    mov rdi, 8192 * 4 * 4
+    call vram_alloc
+    mov rbx, rax
+    ; First 4096*4 elements verbatim (Q, K)
+    xor ecx, ecx
+.qk_lp:
+    cmp ecx, 4096 * 4
+    jae .v_part
+    movzx eax, word [r12 + rcx * 2]
+    shl eax, 16
+    mov [rbx + rcx * 4], eax
+    inc ecx
+    jmp .qk_lp
+.v_part:
+    xor r8d, r8d                    ; dst_h = 0..31
+.h_lp:
+    cmp r8d, 32
+    jae .done
+    lea rax, [gdn_perm]
+    mov r9d, [rax + r8 * 4]         ; src_h
+    ; 128 channels * 4 taps = 512 elems per head
+    mov r10, r8
+    shl r10, 9                      ; dst_h * 512
+    add r10, 4096 * 4
+    mov r11, r9
+    shl r11, 9                      ; src_h * 512
+    add r11, 4096 * 4
+    xor ecx, ecx
+.e_lp:
+    cmp ecx, 512
+    jae .h_nx
+    movzx eax, word [r12 + r11 * 2]
+    shl eax, 16
+    mov [rbx + r10 * 4], eax
+    inc r10
+    inc r11
+    inc ecx
+    jmp .e_lp
+.h_nx:
+    inc r8d
+    jmp .h_lp
+.done:
+    mov rax, rbx
+    pop r12
+    pop rbx
+    ret
+
+; upload_gdn_dt_f32(rdi=src_bf16_32) -> rax=vram_va
+upload_gdn_dt_f32:
+    push rbx
+    push r12
+    mov r12, rdi
+    mov rdi, 32 * 4
+    call vram_alloc
+    mov rbx, rax
+    xor ecx, ecx
+.lp:
+    cmp ecx, 32
+    jae .done
+    lea rax, [gdn_perm]
+    mov edx, [rax + rcx * 4]
+    movzx eax, word [r12 + rdx * 2]
+    shl eax, 16
+    mov [rbx + rcx * 4], eax
+    inc ecx
+    jmp .lp
+.done:
+    mov rax, rbx
+    pop r12
+    pop rbx
+    ret
+
+; upload_gdn_a_f32(rdi=src_bf16_32) -> rax=vram_va (ssm_a = -exp(A_log[GDN_PERM[h]]))
+upload_gdn_a_f32:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov rdi, 32 * 4
+    call vram_alloc
+    mov rbx, rax
+    xor r13d, r13d
+.lp:
+    cmp r13d, 32
+    jae .done
+    lea rax, [gdn_perm]
+    mov edx, [rax + r13 * 4]
+    movzx eax, word [r12 + rdx * 2]
+    shl eax, 16
+    movd xmm0, eax
+    call expf_x87
+    movd eax, xmm0
+    xor eax, 0x80000000             ; negate -> -exp(A_log)
+    mov [rbx + r13 * 4], eax
+    inc r13d
+    jmp .lp
+.done:
+    mov rax, rbx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Phase 0: parse_config_json(rdi = model_dir)
+; Sets g_trunk_win_mask (default W15) and g_exp_flags (default pack+w16).
+; ============================================================================
+parse_config_json:
+    push rbx
+    push r12
+    push r13
+    mov dword [g_trunk_win_mask], STQ_SPEC1_W15_MASK
+    mov dword [g_exp_flags], 0      ; tile_order=0 (pack), win_mode=0 (w16)
+
+    lea rsi, [s_cfg_json]
+    call build_path
+    mov rsi, rax
+    mov edi, AT_FDCWD
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    js .done
+    mov r12, rax
+
+    mov edi, r12d
+    lea rsi, [cfg_buf]
+    mov edx, 65535
+    mov eax, SYS_read
+    syscall
+    mov r13, rax
+    mov edi, r12d
+    mov eax, SYS_close
+    syscall
+    test r13, r13
+    jle .done
+    lea rbx, [cfg_buf]
+    mov byte [rbx + r13], 0
+
+    ; Search for "trunk_quant" then "window" inside its block
+    mov rdi, rbx
+    mov rsi, r13
+    lea rdx, [s_cfg_trunk_q]
+    call mem_find_cstr
+    test rax, rax
+    jz .chk_exp
+    mov rdi, rax
+    lea rcx, [rbx + r13]
+    sub rcx, rax
+    mov rsi, rcx
+    lea rdx, [s_cfg_window]
+    call mem_find_cstr
+    test rax, rax
+    jz .chk_exp
+    mov rdi, rax
+    call parse_first_u32
+    cmp eax, 16
+    jne .chk_exp
+    mov dword [g_trunk_win_mask], STQ_SPEC1_W16_MASK
+
+.chk_exp:
+    mov rdi, rbx
+    mov rsi, r13
+    lea rdx, [s_cfg_exp_q]
+    call mem_find_cstr
+    test rax, rax
+    jz .done
+    mov r12, rax
+    lea rcx, [rbx + r13]
+    sub rcx, r12
+    mov rdi, r12
+    mov rsi, rcx
+    lea rdx, [s_cfg_window]
+    call mem_find_cstr
+    test rax, rax
+    jz .chk_pm
+    mov rdi, rax
+    call parse_first_u32
+    cmp eax, 18
+    jne .chk_pm
+    or dword [g_exp_flags], 2       ; win_mode = w18
+.chk_pm:
+    lea rcx, [rbx + r13]
+    sub rcx, r12
+    mov rdi, r12
+    mov rsi, rcx
+    lea rdx, [s_cfg_pair_maj]
+    call mem_find_cstr
+    test rax, rax
+    jz .done
+    or dword [g_exp_flags], 1       ; tile_order = pair_major
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; mem_find_cstr(rdi=buf, rsi=len, rdx=needle) -> rax=ptr after needle (0 if not found)
+mem_find_cstr:
+    xor r8d, r8d
+.nlen:
+    cmp byte [rdx + r8], 0
+    je .scan
+    inc r8
+    jmp .nlen
+.scan:
+    cmp rsi, r8
+    jb .no
+    mov r9, rsi
+    sub r9, r8
+    xor ecx, ecx
+.outer:
+    cmp rcx, r9
+    ja .no
+    xor r10d, r10d
+.inner:
+    cmp r10, r8
+    jae .found
+    mov al, [rdi + rcx]
+    add rcx, r10
+    mov al, [rdi + rcx]
+    sub rcx, r10
+    cmp al, [rdx + r10]
+    jne .next
+    inc r10
+    jmp .inner
+.next:
+    inc rcx
+    jmp .outer
+.found:
+    lea rax, [rdi + rcx]
+    add rax, r8
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; parse_first_u32(rdi=p) -> eax (scans up to 32 bytes for digits)
+parse_first_u32:
+    xor ecx, ecx
+.skip:
+    cmp ecx, 32
+    jae .zero
+    movzx eax, byte [rdi + rcx]
+    sub eax, '0'
+    cmp eax, 9
+    jbe .num
+    inc ecx
+    jmp .skip
+.num:
+    xor edx, edx
+.dlp:
+    movzx eax, byte [rdi + rcx]
+    sub eax, '0'
+    cmp eax, 9
+    ja .ret
+    imul edx, edx, 10
+    add edx, eax
+    inc ecx
+    jmp .dlp
+.ret:
+    mov eax, edx
+    ret
+.zero:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Helper: store_mt_slot(rdi = slot_idx, rsi = StTensor*, edx = part 0=w,1=s,2=b)
+; ============================================================================
+store_mt_slot:
+    imul rax, rdi, MtSlot_size
+    lea r8, [mt_slots + rax]
+    cmp edx, 0
+    je .do_w
+    cmp edx, 1
+    je .do_s
+    mov rax, [rsi + StTensor.data_ptr]
+    mov [r8 + MtSlot.b_ptr], rax
+    ret
+.do_s:
+    mov rax, [rsi + StTensor.data_ptr]
+    mov [r8 + MtSlot.s_ptr], rax
+    mov eax, [rsi + StTensor.dtype]
+    mov [r8 + MtSlot.s_dtype], eax
+    ret
+.do_w:
+    mov rax, [rsi + StTensor.data_ptr]
+    mov [r8 + MtSlot.w_ptr], rax
+    mov rax, [rsi + StTensor.byte_len]
+    mov [r8 + MtSlot.w_bytes], rax
+    mov eax, [rsi + StTensor.dtype]
+    mov [r8 + MtSlot.w_dtype], eax
+    mov eax, [rsi + StTensor.shape + 0]
+    mov [r8 + MtSlot.rows], eax
+    mov eax, [rsi + StTensor.shape + 8]
+    ; For U32 MLX 8-bit affine, cols = shape[1] * 4
+    cmp dword [rsi + StTensor.dtype], DTYPE_U32
+    jne .cols_ok
+    shl eax, 2
+.cols_ok:
+    mov [r8 + MtSlot.cols], eax
+    ret
+
+; Helper: classify_wsb(rdi=suffix, rsi=len) -> eax (0=weight, 1=scales, 2=biases, -1=none)
+classify_wsb:
+    push rdi
+    push rsi
+    lea rdx, [s_s_weight]
+    call slice_eq_cstr
+    pop rsi
+    pop rdi
+    test eax, eax
+    jnz .r0
+    push rdi
+    push rsi
+    lea rdx, [s_s_scales]
+    call slice_eq_cstr
+    pop rsi
+    pop rdi
+    test eax, eax
+    jnz .r1
+    lea rdx, [s_s_biases]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .r2
+    mov eax, -1
+    ret
+.r0:
+    xor eax, eax
+    ret
+.r1:
+    mov eax, 1
+    ret
+.r2:
+    mov eax, 2
+    ret
+
+; ============================================================================
+; Phase 1 Callback: cb_model_trunk(rdi = StTensor*, rsi = ctx)
+; Records every text/MTP tensor pointer into mt_slots; ignores vision tensors.
+; ============================================================================
+cb_model_trunk:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi                    ; StTensor*
+    mov r12, [rbx + StTensor.name_ptr]
+    mov r13, [rbx + StTensor.name_len]
+
+    ; Check MTP prefix first: language_model.mtp. or model.language_model.mtp.
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_lm_mtp]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .is_mtp
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_m_mtp]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .is_mtp
+
+    ; Check language_model.model. or model.language_model.
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_lm_m]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .is_model
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_m_lm]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret                         ; skip vision_tower.* etc.
+
+.is_model:
+    mov r12, rax
+    mov r13, rdx
+
+    ; embed_tokens.{weight,scales,biases} -> global 0
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_embed]
+    call slice_strip_pfx
+    test rax, rax
+    jz .chk_out_hc
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    mov edi, MT_GLOBAL_BASE + 0
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+
+.chk_out_hc:
+    ; hyper_connection_mixer.* -> global 1,2,3
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_hcmix]
+    call slice_strip_pfx
+    test rax, rax
+    jz .chk_layers
+    mov r12, rax
+    mov r13, rdx
+    mov edi, MT_GLOBAL_BASE + 1
+    jmp .match_hc_mixer
+
+.chk_layers:
+    ; layers.<L>.*
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_layers]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call slice_parse_u32_dot
+    test eax, eax
+    js .ret
+    cmp eax, Q4_N_LAYER
+    jae .ret
+    mov r14d, eax                   ; layer index 0..39
+    mov r12, rdx
+    mov r13, rcx
+
+    ; Check layer 1 ple.*
+    cmp r14d, 1
+    jne .match_layer_body
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_ple]
+    call slice_strip_pfx
+    test rax, rax
+    jz .match_layer_body
+    mov r12, rax
+    mov r13, rdx
+    ; key_proj / value_proj / norm_key / norm_query / norm_conv / conv1d / ple_embedding.*
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_key_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ple_v
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    mov edi, MT_GLOBAL_BASE + 4
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.ple_v:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_val_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ple_nk
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    mov edi, MT_GLOBAL_BASE + 5
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.ple_nk:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_norm_key]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ple_nq
+    mov edi, MT_GLOBAL_BASE + 6
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.ple_nq:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_norm_qry]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ple_nc
+    mov edi, MT_GLOBAL_BASE + 7
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.ple_nc:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_norm_conv]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ple_cv
+    mov edi, MT_GLOBAL_BASE + 8
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.ple_cv:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_conv1d]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ple_mlt
+    mov edi, MT_GLOBAL_BASE + 9
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.ple_mlt:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_ple_mult]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ple_off
+    mov edi, MT_GLOBAL_BASE + 10
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.ple_off:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_ple_off]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ple_voc
+    mov edi, MT_GLOBAL_BASE + 11
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.ple_voc:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_ple_voc]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ret
+    mov edi, MT_GLOBAL_BASE + 12
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+
+.is_mtp:
+    mov r12, rax
+    mov r13, rdx
+    mov dword [g_has_mtp], 1
+
+    ; pre_fc_norm_embedding.weight -> global 13
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_pre_emb]
+    call slice_strip_pfx
+    test rax, rax
+    jz .mtp_ph
+    mov edi, MT_GLOBAL_BASE + 13
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.mtp_ph:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_pre_hid]
+    call slice_strip_pfx
+    test rax, rax
+    jz .mtp_fe
+    mov edi, MT_GLOBAL_BASE + 14
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.mtp_fe:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_fc_emb]
+    call slice_strip_pfx
+    test rax, rax
+    jz .mtp_fh
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    mov edi, MT_GLOBAL_BASE + 15
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.mtp_fh:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_fc_hid]
+    call slice_strip_pfx
+    test rax, rax
+    jz .mtp_hcm
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    mov edi, MT_GLOBAL_BASE + 16
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.mtp_hcm:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_hcmix]
+    call slice_strip_pfx
+    test rax, rax
+    jz .mtp_lyr
+    mov r12, rax
+    mov r13, rdx
+    mov edi, MT_GLOBAL_BASE + 17
+    jmp .match_hc_mixer
+.mtp_lyr:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_layers]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call slice_parse_u32_dot
+    test eax, eax
+    jnz .ret                        ; only layers.0
+    mov r14d, 40                    ; layer 40 = MTP
+    mov r12, rdx
+    mov r13, rcx
+    jmp .match_layer_body
+
+; Match hyper_connection_mixer.{hc_norm.weight, input_mix_weight_down.*, input_mix_weight_up.*}
+; edi = base slot (norm, dn, up)
+.match_hc_mixer:
+    push rdi
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_hc_norm]
+    call slice_eq_cstr
+    pop rdi
+    test eax, eax
+    jz .hcm_dn
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.hcm_dn:
+    push rdi
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_dn]
+    call slice_strip_pfx
+    pop rdi
+    test rax, rax
+    jz .hcm_up
+    push rdi
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    pop rdi
+    test eax, eax
+    js .ret
+    inc edi
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.hcm_up:
+    push rdi
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_up]
+    call slice_strip_pfx
+    pop rdi
+    test rax, rax
+    jz .ret
+    push rdi
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    pop rdi
+    test eax, eax
+    js .ret
+    add edi, 2
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+
+; Match per-layer suffix for layer r14d (0..40)
+.match_layer_body:
+    imul r14d, r14d, MT_PER_LAYER   ; r14d = base slot for layer
+
+    ; attn_hyper_connection.* (slots +0..+3)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_attn_hc]
+    call slice_strip_pfx
+    test rax, rax
+    jz .chk_mlp_hc
+    mov r12, rax
+    mov r13, rdx
+    mov edi, r14d
+    jmp .match_layer_hc
+
+.chk_mlp_hc:
+    ; mlp_hyper_connection.* (slots +4..+7)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_mlp_hc]
+    call slice_strip_pfx
+    test rax, rax
+    jz .chk_lin_attn
+    mov r12, rax
+    mov r13, rdx
+    lea edi, [r14d + 4]
+    jmp .match_layer_hc
+
+.match_layer_hc:
+    push rdi
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_hc_norm]
+    call slice_eq_cstr
+    pop rdi
+    test eax, eax
+    jz .lhc_dn
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.lhc_dn:
+    push rdi
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_dn]
+    call slice_strip_pfx
+    pop rdi
+    test rax, rax
+    jz .lhc_inj
+    push rdi
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    pop rdi
+    test eax, eax
+    js .ret
+    inc edi
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.lhc_inj:
+    push rdi
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_blk_inj]
+    call slice_eq_cstr
+    pop rdi
+    test eax, eax
+    jz .lhc_up
+    add edi, 2
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.lhc_up:
+    push rdi
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_up]
+    call slice_strip_pfx
+    pop rdi
+    test rax, rax
+    jz .ret
+    push rdi
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    pop rdi
+    test eax, eax
+    js .ret
+    add edi, 3
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+
+.chk_lin_attn:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_lin_attn]
+    call slice_strip_pfx
+    test rax, rax
+    jz .chk_self_attn
+    mov r12, rax
+    mov r13, rdx
+    ; in_proj_a (+8), in_proj_b (+9), conv1d (+10), dt_bias (+11), A_log (+12), norm.weight (+13)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_a]
+    call slice_strip_pfx
+    test rax, rax
+    jz .la_b
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 8]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.la_b:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_b]
+    call slice_strip_pfx
+    test rax, rax
+    jz .la_cv
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 9]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.la_cv:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_conv1d]
+    call slice_eq_cstr
+    test eax, eax
+    jz .la_dt
+    lea edi, [r14d + 10]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.la_dt:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_dt_bias]
+    call slice_eq_cstr
+    test eax, eax
+    jz .la_al
+    lea edi, [r14d + 11]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.la_al:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_a_log]
+    call slice_eq_cstr
+    test eax, eax
+    jz .la_nm
+    lea edi, [r14d + 12]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.la_nm:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_norm_w]
+    call slice_eq_cstr
+    test eax, eax
+    jz .ret
+    lea edi, [r14d + 13]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+
+.chk_self_attn:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_self_attn]
+    call slice_strip_pfx
+    test rax, rax
+    jz .chk_mlp
+    mov r12, rax
+    mov r13, rdx
+    ; q_norm (+8), k_norm (+9), indexer.{q_layernorm (+10), k_layernorm (+11), index_qk_proj (+20)}
+    ; MTP dense q/k/v/o (+16..+19)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_q_norm]
+    call slice_eq_cstr
+    test eax, eax
+    jz .sa_kn
+    lea edi, [r14d + 8]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.sa_kn:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_k_norm]
+    call slice_eq_cstr
+    test eax, eax
+    jz .sa_idx
+    lea edi, [r14d + 9]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.sa_idx:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_idx]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_q
+    mov r12, rax
+    mov r13, rdx
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_idx_qn]
+    call slice_eq_cstr
+    test eax, eax
+    jz .idx_kn
+    lea edi, [r14d + 10]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.idx_kn:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_idx_kn]
+    call slice_eq_cstr
+    test eax, eax
+    jz .idx_qk
+    lea edi, [r14d + 11]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.idx_qk:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_idx_qk]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 20]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.sa_q:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_q_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_k
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 16]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.sa_k:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_k_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_v
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 17]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.sa_v:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_v_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_o
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 18]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.sa_o:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_o_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 19]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+
+.chk_mlp:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_mlp]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov r12, rax
+    mov r13, rdx
+    ; gate.weight (+14), shared_expert_gate.weight (+15), shared_expert.{gate,up,down}_proj (+21..+23)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_gate_w]
+    call slice_eq_cstr
+    test eax, eax
+    jz .mlp_shg_w
+    lea edi, [r14d + 14]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.mlp_shg_w:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_sh_gate_w]
+    call slice_eq_cstr
+    test eax, eax
+    jz .mlp_shexp
+    lea edi, [r14d + 15]
+    mov rsi, rbx
+    xor edx, edx
+    call store_mt_slot
+    jmp .ret
+.mlp_shexp:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_shexp]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov r12, rax
+    mov r13, rdx
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_gate_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sh_u
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 21]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.sh_u:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_up_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sh_d
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 22]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+    jmp .ret
+.sh_d:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_down_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_wsb
+    test eax, eax
+    js .ret
+    lea edi, [r14d + 23]
+    mov rsi, rbx
+    mov edx, eax
+    call store_mt_slot
+
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Phase 1B: finalize_model_trunk() - Converts & uploads mt_slots -> VRAM
+; ============================================================================
+finalize_model_trunk:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    ; 1. Host embed_tokens pointers
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 0) * MtSlot_size]
+    mov rdx, [rax + MtSlot.w_ptr]
+    test rdx, rdx
+    jz .missing
+    mov [emb_w_ptr], rdx
+    mov rdx, [rax + MtSlot.s_ptr]
+    mov [emb_s_ptr], rdx
+    mov rdx, [rax + MtSlot.b_ptr]
+    mov [emb_b_ptr], rdx
+    mov edx, [rax + MtSlot.s_dtype]
+    mov [emb_s_dtype], edx
+
+    ; 2. Global out_hc_mixer
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 1) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [g_out_hc_norm], rax
+
+    lea rdi, [mt_slots + (MT_GLOBAL_BASE + 2) * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [g_out_hc_down], rax
+
+    lea rdi, [mt_slots + (MT_GLOBAL_BASE + 3) * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [g_out_hc_up], rax
+
+    ; 3. Layer 1 PLE (BF16 key/val, F32 norms, F16 conv1d, I64 hash params)
+    lea rdi, [mt_slots + (MT_GLOBAL_BASE + 4) * MtSlot_size]
+    cmp qword [rdi + MtSlot.w_ptr], 0
+    je .skip_ple_fin
+    mov dword [g_has_ple], 1
+    call upload_mlx8_to_bf16
+    mov [g_ple_key], rax
+
+    lea rdi, [mt_slots + (MT_GLOBAL_BASE + 5) * MtSlot_size]
+    call upload_mlx8_to_bf16
+    mov [g_ple_val], rax
+
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 6) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [g_ple_nk], rax
+
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 7) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [g_ple_nq], rax
+
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 8) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [g_ple_nc], rax
+
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 9) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM * 4
+    call upload_bf16_to_f16
+    mov [g_ple_conv], rax
+
+    ; Copy I64 PLE hash parameters
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 10) * MtSlot_size]
+    mov rsi, [rax + MtSlot.w_ptr]
+    lea rdi, [ple_mult]
+    mov ecx, 3
+    rep movsq
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 11) * MtSlot_size]
+    mov rsi, [rax + MtSlot.w_ptr]
+    lea rdi, [ple_off]
+    mov ecx, 16
+    rep movsq
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 12) * MtSlot_size]
+    mov rsi, [rax + MtSlot.w_ptr]
+    lea rdi, [ple_voc]
+    mov ecx, 16
+    rep movsq
+.skip_ple_fin:
+
+    ; 4. Trunk layers 0..39
+    xor r12d, r12d                  ; il = 0..39
+    xor r13d, r13d                  ; gdn_idx
+    xor r14d, r14d                  ; qsa_idx
+.lyr_lp:
+    cmp r12d, Q4_N_LAYER
+    jae .do_mtp_fin
+    imul rbx, r12, Q4StqLayer_size
+    lea rbx, [g_layers + rbx]
+    imul r15, r12, MT_PER_LAYER * MtSlot_size
+    lea r15, [mt_slots + r15]
+
+    ; Determine full_attn (il % 4 == 3)
+    mov eax, r12d
+    and eax, 3
+    cmp eax, 3
+    sete al
+    movzx eax, al
+    mov [rbx + Q4StqLayer.is_full_attn], eax
+    mov dword [rbx + Q4StqLayer.is_mtp], 0
+    test eax, eax
+    jnz .set_qsa_idx
+    mov [rbx + Q4StqLayer.state_idx], r13d
+    inc r13d
+    jmp .hc_upload
+.set_qsa_idx:
+    mov [rbx + Q4StqLayer.state_idx], r14d
+    inc r14d
+
+.hc_upload:
+    ; Attn HC
+    mov rdi, [r15 + 0 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.hc_attn_norm], rax
+
+    lea rdi, [r15 + 1 * MtSlot_size]
+    lea rsi, [r15 + 2 * MtSlot_size]
+    call upload_hc_down_inject
+    mov [rbx + Q4StqLayer.hc_attn_down_inject], rax
+
+    lea rdi, [r15 + 3 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.hc_attn_up], rax
+
+    ; FFN HC
+    mov rdi, [r15 + 4 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.hc_ffn_norm], rax
+
+    lea rdi, [r15 + 5 * MtSlot_size]
+    lea rsi, [r15 + 6 * MtSlot_size]
+    call upload_hc_down_inject
+    mov [rbx + Q4StqLayer.hc_ffn_down_inject], rax
+
+    lea rdi, [r15 + 7 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.hc_ffn_up], rax
+
+    ; Router (BF16 [256, 2048]) & shared_expert_gate (BF16 -> F32 [2048])
+    mov rdi, [r15 + 14 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 256 * 2048 * 2
+    call upload_raw_copy
+    mov [rbx + Q4StqLayer.router_bf16], rax
+
+    mov rdi, [r15 + 15 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, Q4_N_EMBD
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.shexp_gate_f32], rax
+
+    ; Token mixer aux
+    cmp dword [rbx + Q4StqLayer.is_full_attn], 0
+    jne .qsa_aux
+
+    ; GDN aux: ssm_ba(Q8_0), conv1d(F32), dt_bias(F32), ssm_a(F32), ssm_norm(F32)
+    lea rdi, [r15 + 9 * MtSlot_size] ; in_proj_b
+    lea rsi, [r15 + 8 * MtSlot_size] ; in_proj_a
+    call upload_gdn_ba_q8_0
+    mov [rbx + Q4StqLayer.aux0], rax
+
+    mov rdi, [r15 + 10 * MtSlot_size + MtSlot.w_ptr]
+    call upload_gdn_conv_f32
+    mov [rbx + Q4StqLayer.aux1], rax
+
+    mov rdi, [r15 + 11 * MtSlot_size + MtSlot.w_ptr]
+    call upload_gdn_dt_f32
+    mov [rbx + Q4StqLayer.aux2], rax
+
+    mov rdi, [r15 + 12 * MtSlot_size + MtSlot.w_ptr]
+    call upload_gdn_a_f32
+    mov [rbx + Q4StqLayer.aux3], rax
+
+    mov rdi, [r15 + 13 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 128
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux4], rax
+    jmp .lyr_nx
+
+.qsa_aux:
+    mov rdi, [r15 + 8 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 256
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux0], rax
+
+    mov rdi, [r15 + 9 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 256
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux1], rax
+
+    mov rdi, [r15 + 10 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 128
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux2], rax
+
+    mov rdi, [r15 + 11 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 128
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux3], rax
+
+.lyr_nx:
+    inc r12d
+    jmp .lyr_lp
+
+.do_mtp_fin:
+    cmp dword [g_has_mtp], 0
+    je .done
+
+    ; MTP global norms & fc_embedding|fc_hidden & final hc_mixer
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 13) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_N_EMBD
+    call upload_bf16_to_f32
+    mov [g_mtp_enorm], rax
+
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 14) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [g_mtp_hnorm], rax
+
+    lea rdi, [mt_slots + (MT_GLOBAL_BASE + 15) * MtSlot_size]
+    lea rsi, [mt_slots + (MT_GLOBAL_BASE + 16) * MtSlot_size]
+    call upload_mtp_eh_proj
+    mov [g_mtp_eh_proj], rax
+
+    lea rax, [mt_slots + (MT_GLOBAL_BASE + 17) * MtSlot_size]
+    mov rdi, [rax + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [g_mtp_hc_norm], rax
+
+    lea rdi, [mt_slots + (MT_GLOBAL_BASE + 18) * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [g_mtp_hc_down], rax
+
+    lea rdi, [mt_slots + (MT_GLOBAL_BASE + 19) * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [g_mtp_hc_up], rax
+
+    ; MTP layer 40 (full attention, state_idx = 10)
+    lea rbx, [g_layers + 40 * Q4StqLayer_size]
+    lea r15, [mt_slots + 40 * MT_PER_LAYER * MtSlot_size]
+    mov dword [rbx + Q4StqLayer.is_full_attn], 1
+    mov dword [rbx + Q4StqLayer.state_idx], 10
+    mov dword [rbx + Q4StqLayer.is_mtp], 1
+
+    mov rdi, [r15 + 0 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.hc_attn_norm], rax
+
+    lea rdi, [r15 + 1 * MtSlot_size]
+    lea rsi, [r15 + 2 * MtSlot_size]
+    call upload_hc_down_inject
+    mov [rbx + Q4StqLayer.hc_attn_down_inject], rax
+
+    lea rdi, [r15 + 3 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.hc_attn_up], rax
+
+    mov rdi, [r15 + 4 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, Q4_HC_DIM
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.hc_ffn_norm], rax
+
+    lea rdi, [r15 + 5 * MtSlot_size]
+    lea rsi, [r15 + 6 * MtSlot_size]
+    call upload_hc_down_inject
+    mov [rbx + Q4StqLayer.hc_ffn_down_inject], rax
+
+    lea rdi, [r15 + 7 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.hc_ffn_up], rax
+
+    ; MTP QSA norms
+    mov rdi, [r15 + 8 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 256
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux0], rax
+
+    mov rdi, [r15 + 9 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 256
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux1], rax
+
+    mov rdi, [r15 + 10 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 128
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux2], rax
+
+    mov rdi, [r15 + 11 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 128
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.aux3], rax
+
+    ; MTP router & shexp gate
+    mov rdi, [r15 + 14 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, 256 * 2048 * 2
+    call upload_raw_copy
+    mov [rbx + Q4StqLayer.router_bf16], rax
+
+    mov rdi, [r15 + 15 * MtSlot_size + MtSlot.w_ptr]
+    mov rsi, Q4_N_EMBD
+    call upload_bf16_to_f32
+    mov [rbx + Q4StqLayer.shexp_gate_f32], rax
+
+    ; MTP dense Q8_0 projections (q, k, v, o, shg, shu, shd) & BF16 indexer
+    lea rdi, [r15 + 16 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.mq_tr], rax
+
+    lea rdi, [r15 + 17 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.mk_tr], rax
+
+    lea rdi, [r15 + 18 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.mv_tr], rax
+
+    lea rdi, [r15 + 19 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.mo_tr], rax
+
+    lea rdi, [r15 + 20 * MtSlot_size]
+    call upload_mlx8_to_bf16
+    mov [rbx + Q4StqLayer.idx_tr], rax
+
+    lea rdi, [r15 + 21 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.shg_tr], rax
+
+    lea rdi, [r15 + 22 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.shu_tr], rax
+
+    lea rdi, [r15 + 23 * MtSlot_size]
+    call upload_mlx8_to_q8_0
+    mov [rbx + Q4StqLayer.shd_tr], rax
+
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.missing:
+    mov rdi, 0x5103
+    jmp loader_fatal
+
+; ============================================================================
+; Phase 2 Callback: cb_trunk_stq(rdi = StTensor*, rsi = ctx)
+; Uploads STQ SPEC1 trunk & lm_head directly to VRAM with GDN V-head permute.
+; ============================================================================
+; Helper: classify_tsu(rdi=s, rsi=len) -> eax (0=trellis, 1=suh, 2=svh, -1=none)
+classify_tsu:
+    push rdi
+    push rsi
+    lea rdx, [s_s_trellis]
+    call slice_eq_cstr
+    pop rsi
+    pop rdi
+    test eax, eax
+    jnz .r0
+    push rdi
+    push rsi
+    lea rdx, [s_s_suh]
+    call slice_eq_cstr
+    pop rsi
+    pop rdi
+    test eax, eax
+    jnz .r1
+    lea rdx, [s_s_svh]
+    call slice_eq_cstr
+    test eax, eax
+    jnz .r2
+    mov eax, -1
+    ret
+.r0:
+    xor eax, eax
+    ret
+.r1:
+    mov eax, 1
+    ret
+.r2:
+    mov eax, 2
+    ret
+
+cb_trunk_stq:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, [rbx + StTensor.name_ptr]
+    mov r13, [rbx + StTensor.name_len]
+
+    ; Check lm_head.*
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_lm_head]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .is_lm
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_lm_head2]
+    call slice_strip_pfx
+    test rax, rax
+    jz .chk_lm_m
+.is_lm:
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    test eax, eax
+    js .ret
+    mov r14d, eax
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, [rbx + StTensor.byte_len]
+    call upload_raw_copy
+    cmp r14d, 0
+    je .lm_tr
+    cmp r14d, 1
+    je .lm_su
+    mov [g_lm_svh], rax
+    jmp .ret
+.lm_su:
+    mov [g_lm_suh], rax
+    jmp .ret
+.lm_tr:
+    mov [g_lm_trellis], rax
+    mov eax, [rbx + StTensor.shape + 16]
+    mov [g_lm_n], eax
+    jmp .ret
+
+.chk_lm_m:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_lm_m]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .stq_model
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_m_lm]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+.stq_model:
+    mov rdi, rax
+    mov rsi, rdx
+    lea rdx, [s_pfx_layers]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call slice_parse_u32_dot
+    test eax, eax
+    js .ret
+    cmp eax, Q4_N_LAYER
+    jae .ret
+    imul r15, rax, Q4StqLayer_size
+    lea r15, [g_layers + r15]       ; Q4StqLayer*
+    mov r12, rdx
+    mov r13, rcx
+
+    ; Check linear_attn.* (GDN -> needs V-head permute!)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_lin_attn]
+    call slice_strip_pfx
+    test rax, rax
+    jz .stq_sa
+    mov r12, rax
+    mov r13, rdx
+
+    ; in_proj_qkv
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_qkv]
+    call slice_strip_pfx
+    test rax, rax
+    jz .gdn_z
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    test eax, eax
+    js .ret
+    cmp eax, 0
+    je .qkv_tr
+    cmp eax, 1
+    je .qkv_su
+    ; svh [8192]: permute V-part at offset 4096
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, 8192
+    mov rdx, 4096
+    call upload_f16_perm_vheads
+    mov [r15 + Q4StqLayer.mq_svh], rax
+    jmp .ret
+.qkv_su:
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, [rbx + StTensor.byte_len]
+    call upload_raw_copy
+    mov [r15 + Q4StqLayer.mq_suh], rax
+    jmp .ret
+.qkv_tr:
+    mov eax, [rbx + StTensor.shape + 16]
+    mov [r15 + Q4StqLayer.mq_n], eax
+    mov ecx, eax
+    shl ecx, 1                      ; tile_bytes = n * 2
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, 128                    ; n_ktiles
+    mov edx, 512                    ; n_ntiles
+    mov r8d, 256                    ; v_tile_off
+    call upload_trellis_perm_n
+    mov [r15 + Q4StqLayer.mq_tr], rax
+    jmp .ret
+
+.gdn_z:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_in_z]
+    call slice_strip_pfx
+    test rax, rax
+    jz .gdn_o
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    test eax, eax
+    js .ret
+    cmp eax, 0
+    je .z_tr
+    cmp eax, 1
+    je .z_su
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, 4096
+    xor edx, edx
+    call upload_f16_perm_vheads
+    mov [r15 + Q4StqLayer.mk_svh], rax
+    jmp .ret
+.z_su:
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, [rbx + StTensor.byte_len]
+    call upload_raw_copy
+    mov [r15 + Q4StqLayer.mk_suh], rax
+    jmp .ret
+.z_tr:
+    mov eax, [rbx + StTensor.shape + 16]
+    mov [r15 + Q4StqLayer.mk_n], eax
+    mov ecx, eax
+    shl ecx, 1
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, 128
+    mov edx, 256
+    xor r8d, r8d
+    call upload_trellis_perm_n
+    mov [r15 + Q4StqLayer.mk_tr], rax
+    jmp .ret
+
+.gdn_o:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_out_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    test eax, eax
+    js .ret
+    cmp eax, 0
+    je .go_tr
+    cmp eax, 1
+    je .go_su
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, [rbx + StTensor.byte_len]
+    call upload_raw_copy
+    mov [r15 + Q4StqLayer.mo_svh], rax
+    jmp .ret
+.go_su:
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, 4096
+    xor edx, edx
+    call upload_f16_perm_vheads
+    mov [r15 + Q4StqLayer.mo_suh], rax
+    jmp .ret
+.go_tr:
+    mov eax, [rbx + StTensor.shape + 16]
+    mov [r15 + Q4StqLayer.mo_n], eax
+    mov edx, eax
+    shl edx, 1                      ; tile_bytes
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov esi, 128                    ; n_ntiles
+    call upload_trellis_perm_k
+    mov [r15 + Q4StqLayer.mo_tr], rax
+    jmp .ret
+
+.stq_sa:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_self_attn]
+    call slice_strip_pfx
+    test rax, rax
+    jz .stq_mlp
+    mov r12, rax
+    mov r13, rdx
+
+    ; q_proj, k_proj, v_proj, o_proj, indexer.index_qk_proj -> plain upload
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_q_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_k2
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.mq_tr]
+    lea rcx, [r15 + Q4StqLayer.mq_n]
+    jmp .store_plain_stq
+.sa_k2:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_k_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_v2
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.mk_tr]
+    lea rcx, [r15 + Q4StqLayer.mk_n]
+    jmp .store_plain_stq
+.sa_v2:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_v_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_o2
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.mv_tr]
+    lea rcx, [r15 + Q4StqLayer.mv_n]
+    jmp .store_plain_stq
+.sa_o2:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_o_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sa_idx2
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.mo_tr]
+    lea rcx, [r15 + Q4StqLayer.mo_n]
+    jmp .store_plain_stq
+.sa_idx2:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_idx]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    lea rdx, [s_s_idx_qk]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.idx_tr]
+    lea rcx, [r15 + Q4StqLayer.idx_n]
+    jmp .store_plain_stq
+
+.stq_mlp:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_mlp]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    lea rdx, [s_pfx_shexp]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov r12, rax
+    mov r13, rdx
+
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_gate_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sh_u2
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.shg_tr]
+    lea rcx, [r15 + Q4StqLayer.shg_n]
+    jmp .store_plain_stq
+.sh_u2:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_up_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .sh_d2
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.shu_tr]
+    lea rcx, [r15 + Q4StqLayer.shu_n]
+    jmp .store_plain_stq
+.sh_d2:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_down_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+    mov rdi, rax
+    mov rsi, rdx
+    call classify_tsu
+    lea rdx, [r15 + Q4StqLayer.shd_tr]
+    lea rcx, [r15 + Q4StqLayer.shd_n]
+
+; eax = 0(tr)/1(suh)/2(svh), rdx = &tr_field (suh=+8, svh=+16), rcx = &n_field
+.store_plain_stq:
+    test eax, eax
+    js .ret
+    mov r14d, eax
+    push rdx
+    push rcx
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, [rbx + StTensor.byte_len]
+    call upload_raw_copy
+    pop rcx
+    pop rdx
+    mov [rdx + r14 * 8], rax
+    test r14d, r14d
+    jnz .ret
+    mov eax, [rbx + StTensor.shape + 16]
+    mov [rcx], eax
+.ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Phase 3 Callback: cb_expert_shard(rdi = StTensor*, rsi = ctx)
+; Handles both grouped (.g0..g15) and ungrouped (mtp-0) PAIR1 expert shards.
+; ============================================================================
+cb_expert_shard:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, [rbx + StTensor.name_ptr]
+    mov r13, [rbx + StTensor.name_len]
+
+    ; Locate "mlp.switch_mlp." substring inside key
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_switch]
+    call mem_find_cstr
+    test rax, rax
+    jz .ret
+    lea rdx, [r12 + r13]
+    sub rdx, rax
+    mov r12, rax
+    mov r13, rdx
+
+    ; Match gate_proj. (0), up_proj. (1), down_proj. (2)
+    xor r14d, r14d
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_gate_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .got_proj
+    mov r14d, 1
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_up_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .got_proj
+    mov r14d, 2
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_down_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+.got_proj:
+    mov r12, rax
+    mov r13, rdx
+
+    ; Check optional "g<N>." group prefix (otherwise group 0)
+    xor r15d, r15d                  ; group_idx = 0
+    cmp r13, 3
+    jb .got_grp
+    cmp byte [r12], 'g'
+    jne .got_grp
+    lea rdi, [r12 + 1]
+    lea rsi, [r13 - 1]
+    call slice_parse_u32_dot
+    test eax, eax
+    js .got_grp
+    cmp eax, MAX_EXP_GROUPS
+    jae .ret
+    mov r15d, eax
+    mov r12, rdx
+    mov r13, rcx
+.got_grp:
+    mov eax, r15d
+    cmp eax, [cur_exp_max_g]
+    jbe .no_max_upd
+    mov [cur_exp_max_g], eax
+.no_max_upd:
+    ; Classify suffix: trellis / suh / svh
+    mov rdi, r12
+    mov rsi, r13
+    call classify_tsu
+    test eax, eax
+    js .ret
+    mov r12d, eax                   ; part: 0=tr, 1=suh, 2=svh
+
+    ; Upload raw bytes directly to VRAM
+    mov rdi, [rbx + StTensor.data_ptr]
+    mov rsi, [rbx + StTensor.byte_len]
+    call upload_raw_copy
+
+    ; Record in exp_grps[r15d]
+    imul rdx, r15, ExpGrp_size
+    lea rdx, [exp_grps + rdx]
+    mov ecx, [rbx + StTensor.shape + 0]
+    mov [rdx + ExpGrp.count], ecx
+
+    ; Select field by (proj=r14d, part=r12d)
+    cmp r12d, 0
+    je .set_tr
+    cmp r12d, 1
+    je .set_suh
+    ; svh
+    cmp r14d, 0
+    je .g_svh
+    cmp r14d, 1
+    je .u_svh
+    mov [rdx + ExpGrp.d_svh], rax
+    jmp .ret
+.g_svh:
+    mov [rdx + ExpGrp.g_svh], rax
+    jmp .ret
+.u_svh:
+    mov [rdx + ExpGrp.u_svh], rax
+    jmp .ret
+.set_suh:
+    cmp r14d, 0
+    je .g_suh
+    cmp r14d, 1
+    je .u_suh
+    mov [rdx + ExpGrp.d_suh], rax
+    jmp .ret
+.g_suh:
+    mov [rdx + ExpGrp.g_suh], rax
+    jmp .ret
+.u_suh:
+    mov [rdx + ExpGrp.u_suh], rax
+    jmp .ret
+.set_tr:
+    ; Rate n is the last shape dim: shape[rank - 1]
+    mov ecx, [rbx + StTensor.rank]
+    dec ecx
+    mov ecx, [rbx + StTensor.shape + rcx * 8]
+    cmp r14d, 0
+    je .g_tr
+    cmp r14d, 1
+    je .u_tr
+    mov [rdx + ExpGrp.d_tr], rax
+    mov [rdx + ExpGrp.d_n], ecx
+    jmp .ret
+.g_tr:
+    mov [rdx + ExpGrp.g_tr], rax
+    mov [rdx + ExpGrp.g_n], ecx
+    jmp .ret
+.u_tr:
+    mov [rdx + ExpGrp.u_tr], rax
+    mov [rdx + ExpGrp.u_n], ecx
+.ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; load_expert_shard(rdi = path, esi = layer_idx 0..40)
+load_expert_shard:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12d, esi
+    mov [cur_exp_layer], esi
+    mov dword [cur_exp_max_g], 0
+
+    ; Zero exp_grps
+    lea rdi, [exp_grps]
+    xor eax, eax
+    mov ecx, (MAX_EXP_GROUPS * ExpGrp_size) / 8
+    rep stosq
+
+    ; mmap shard
+    lea rdi, [path_buf]
+    call mmap_ro
+    test rax, rax
+    jz .err_open
+    mov r13, rax                    ; file_base
+    mov r14, rdx                    ; file_size
+
+    mov rsi, [r13]                  ; hdr_len
+    lea rdi, [r13 + 8]
+    lea rdx, [r13 + 8 + rsi]        ; data_base
+    lea rcx, [rsi + 8]
+    lea r8, [cb_expert_shard]
+    xor r9d, r9d
+    call parse_st_header_buf
+    test eax, eax
+    jnz .err_parse
+
+    ; munmap shard immediately (weights are now in VRAM)
+    mov rdi, r13
+    mov rsi, r14
+    mov eax, SYS_munmap
+    syscall
+
+    ; Build Q4ExpDesc[256] in exp_desc_tmp from exp_grps[0..cur_exp_max_g]
+    lea rbx, [exp_desc_tmp]
+    xor r15d, r15d                  ; e_total = 0
+    xor ecx, ecx                    ; g = 0
+.grp_lp:
+    cmp ecx, [cur_exp_max_g]
+    ja .grp_done
+    imul rax, rcx, ExpGrp_size
+    lea r8, [exp_grps + rax]
+    mov r9d, [r8 + ExpGrp.count]
+    test r9d, r9d
+    jz .grp_nx
+
+    ; Per-expert byte strides:
+    ;   gate/up trellis: 128 * 32 * n * 2 = n * 8192
+    ;   down trellis:     32 * 128 * n * 2 = n * 8192
+    ;   gate/up suh: 2048 * 2 = 4096; svh: 512 * 2 = 1024
+    ;   down suh:    512 * 2 = 1024;  svh: 2048 * 2 = 4096
+    xor r10d, r10d                  ; local idx = 0..r9d-1
+.e_lp:
+    cmp r10d, r9d
+    jae .grp_nx
+    cmp r15d, Q4_N_EXPERT
+    jae .err_cnt
+
+    imul rdi, r15, Q4ExpDesc_size
+    add rdi, rbx
+
+    ; gate trellis VA = g_tr + local * g_n * 8192
+    mov eax, [r8 + ExpGrp.g_n]
+    mov [rdi + Q4ExpDesc.g_n], eax
+    imul rax, r10
+    shl rax, 13
+    add rax, [r8 + ExpGrp.g_tr]
+    mov [rdi + Q4ExpDesc.g_tr], rax
+
+    ; up trellis VA = u_tr + local * u_n * 8192
+    mov eax, [r8 + ExpGrp.u_n]
+    mov [rdi + Q4ExpDesc.u_n], eax
+    imul rax, r10
+    shl rax, 13
+    add rax, [r8 + ExpGrp.u_tr]
+    mov [rdi + Q4ExpDesc.u_tr], rax
+
+    ; down trellis VA = d_tr + local * d_n * 8192
+    mov eax, [r8 + ExpGrp.d_n]
+    mov [rdi + Q4ExpDesc.d_n], eax
+    imul rax, r10
+    shl rax, 13
+    add rax, [r8 + ExpGrp.d_tr]
+    mov [rdi + Q4ExpDesc.d_tr], rax
+
+    ; suh/svh VAs
+    mov rax, r10
+    shl rax, 12                     ; local * 4096
+    mov rdx, r10
+    shl rdx, 10                     ; local * 1024
+
+    mov r11, [r8 + ExpGrp.g_suh]
+    add r11, rax
+    mov [rdi + Q4ExpDesc.g_suh], r11
+    mov r11, [r8 + ExpGrp.g_svh]
+    add r11, rdx
+    mov [rdi + Q4ExpDesc.g_svh], r11
+
+    mov r11, [r8 + ExpGrp.u_suh]
+    add r11, rax
+    mov [rdi + Q4ExpDesc.u_suh], r11
+    mov r11, [r8 + ExpGrp.u_svh]
+    add r11, rdx
+    mov [rdi + Q4ExpDesc.u_svh], r11
+
+    mov r11, [r8 + ExpGrp.d_suh]
+    add r11, rdx
+    mov [rdi + Q4ExpDesc.d_suh], r11
+    mov r11, [r8 + ExpGrp.d_svh]
+    add r11, rax
+    mov [rdi + Q4ExpDesc.d_svh], r11
+
+    inc r15d
+    inc r10d
+    jmp .e_lp
+.grp_nx:
+    inc ecx
+    jmp .grp_lp
+
+.grp_done:
+    cmp r15d, Q4_N_EXPERT
+    jne .err_cnt
+
+    ; Upload Q4ExpDesc[256] to VRAM and store pointer in g_layers[layer_idx]
+    lea rdi, [exp_desc_tmp]
+    mov rsi, Q4_N_EXPERT * Q4ExpDesc_size
+    call upload_raw_copy
+    imul rdx, r12, Q4StqLayer_size
+    mov [g_layers + rdx + Q4StqLayer.exp_table_va], rax
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.err_open:
+    mov rdi, 0x5110
+    jmp loader_fatal
+.err_parse:
+    mov rdi, 0x5111
+    jmp loader_fatal
+.err_cnt:
+    mov rdi, 0x5112
+    jmp loader_fatal
+
+; ============================================================================
+; Phase 4 Callback: cb_ngram_shard(rdi = StTensor*, rsi = ctx)
+; Indexes shard_<id>.weight -> ple_shard_fd[id], ple_shard_off[id].
+; ============================================================================
+cb_ngram_shard:
+    push rbx
+    mov rbx, rdi
+    mov rdi, [rbx + StTensor.name_ptr]
+    mov rsi, [rbx + StTensor.name_len]
+    lea rdx, [s_pfx_ngram_sh]
+    call mem_find_cstr
+    test rax, rax
+    jz .ret
+    mov rdx, [rbx + StTensor.name_ptr]
+    add rdx, [rbx + StTensor.name_len]
+    sub rdx, rax
+    mov rdi, rax
+    mov rsi, rdx
+    call slice_parse_u32_dot
+    test eax, eax
+    js .ret
+    cmp eax, MAX_PLE_SHARDS
+    jae .ret
+    mov edx, [cur_ple_fd]
+    lea rcx, [ple_shard_fd]
+    mov [rcx + rax * 4], edx
+    mov rdx, [rbx + StTensor.file_off]
+    lea rcx, [ple_shard_off]
+    mov [rcx + rax * 8], rdx
+    mov rdx, [rbx + StTensor.shape + 0]
+    mov [ple_rows_per_shard], rdx
+    inc dword [ple_n_shards_found]
+.ret:
+    pop rbx
+    ret
+
+; load_ngram_shards(rdi = model_dir)
+load_ngram_shards:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov dword [ple_n_files], 0
+    mov dword [ple_n_shards_found], 0
+    xor r12d, r12d                  ; file idx 0..31
+.lp:
+    cmp r12d, MAX_PLE_FILES
+    jae .done
+    mov rdi, rbx
+    lea rsi, [s_ngram_pfx]
+    mov edx, r12d
+    mov ecx, 5                      ; ngram-00000.safetensors
+    call build_indexed_path
+    mov rsi, rax
+    mov edi, AT_FDCWD
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    js .done
+    mov r13, rax                    ; fd
+    mov [cur_ple_fd], r13d
+    mov eax, [ple_n_files]
+    lea rdx, [ple_fds]
+    mov [rdx + rax * 4], r13d
+    inc dword [ple_n_files]
+
+    ; Read 8-byte header len + header JSON via pread64
+    mov edi, r13d
+    lea rsi, [hdr_small_buf]
+    mov edx, 8
+    xor r10d, r10d
+    mov eax, SYS_pread64
+    syscall
+    cmp rax, 8
+    jne .err
+    mov rdx, [hdr_small_buf]        ; hdr_len
+    cmp rdx, 65536
+    ja .err
+    push rdx
+    mov edi, r13d
+    lea rsi, [hdr_small_buf]
+    mov r10d, 8
+    mov eax, SYS_pread64
+    syscall
+    pop rsi                         ; hdr_len
+    cmp rax, rsi
+    jne .err
+
+    lea rdi, [hdr_small_buf]
+    xor edx, edx                    ; data_base_ptr = 0 (fd-only)
+    lea rcx, [rsi + 8]              ; file_data_off = 8 + hdr_len
+    lea r8, [cb_ngram_shard]
+    xor r9d, r9d
+    call parse_st_header_buf
+    test eax, eax
+    jnz .err
+
+    inc r12d
+    jmp .lp
+.done:
+    cmp dword [ple_n_shards_found], MAX_PLE_SHARDS
+    jne .err
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.err:
+    mov rdi, 0x5120
+    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_load_model(rdi = model_dir) -> eax (0 ok)
+; ============================================================================
+qwen4_stq_load_model:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                    ; model_dir
+
+    lea rdi, [m_load_start]
+    call kfd_print_str
+    mov rdi, r12
+    call kfd_print_str
+    lea rdi, [m_nl]
+    call kfd_print_str
+
+    ; 0. Parse config.json
+    mov rdi, r12
+    call parse_config_json
+
+    ; 1. Load & convert model-trunk.safetensors (kept mapped for embed_tokens)
+    mov rdi, r12
+    lea rsi, [s_model_trunk]
+    call build_path
+    mov rdi, rax
+    call mmap_ro
+    test rax, rax
+    jz .err_trunk
+    mov r13, rax
+    mov rsi, [r13]
+    lea rdi, [r13 + 8]
+    lea rdx, [r13 + 8 + rsi]
+    lea rcx, [rsi + 8]
+    lea r8, [cb_model_trunk]
+    xor r9d, r9d
+    call parse_st_header_buf
+    test eax, eax
+    jnz .err_trunk
+    call finalize_model_trunk
+
+    ; 2. Load trunk-stq.safetensors (and munmap after VRAM upload)
+    mov rdi, r12
+    lea rsi, [s_trunk_stq]
+    call build_path
+    mov rdi, rax
+    call mmap_ro
+    test rax, rax
+    jz .err_stq
+    mov r13, rax
+    mov r14, rdx
+    mov rsi, [r13]
+    lea rdi, [r13 + 8]
+    lea rdx, [r13 + 8 + rsi]
+    lea rcx, [rsi + 8]
+    lea r8, [cb_trunk_stq]
+    xor r9d, r9d
+    call parse_st_header_buf
+    test eax, eax
+    jnz .err_stq
+    mov rdi, r13
+    mov rsi, r14
+    mov eax, SYS_munmap
+    syscall
+
+    ; 3. Load layer-0..39.safetensors
+    xor r15d, r15d
+.exp_lp:
+    cmp r15d, Q4_N_LAYER
+    jae .mtp_exp
+    mov rdi, r12
+    lea rsi, [s_layer_pfx]
+    mov edx, r15d
+    xor ecx, ecx                    ; no zero-pad: layer-0.safetensors
+    call build_indexed_path
+    mov rdi, rax
+    mov esi, r15d
+    call load_expert_shard
+    inc r15d
+    jmp .exp_lp
+
+.mtp_exp:
+    ; 4. Load mtp-0.safetensors if MTP present
+    cmp dword [g_has_mtp], 0
+    je .ple_sh
+    mov rdi, r12
+    lea rsi, [s_mtp_0]
+    call build_path
+    mov rdi, rax
+    mov esi, 40
+    call load_expert_shard
+
+.ple_sh:
+    ; 5. Open ngram-00000..00010.safetensors for pread PLE lookups
+    cmp dword [g_has_ple], 0
+    je .done_msg
+    mov rdi, r12
+    call load_ngram_shards
+
+.done_msg:
+    lea rdi, [m_load_vram]
+    call kfd_print_str
+    mov rdi, [g_vram_weights_bytes]
+    shr rdi, 20                     ; MiB
+    call print_u64_dec
+    lea rdi, [m_load_mib]
+    call kfd_print_str
+
+    xor eax, eax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.err_trunk:
+    mov rdi, 0x5104
+    jmp loader_fatal
+.err_stq:
+    mov rdi, 0x5105
+    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_embed_token(edi = tok_id, rsi = dst_f32_2048)
+; Dequantizes 1 row of host MLX 8-bit affine embed_tokens (group_size=64).
+; ============================================================================
+qwen4_stq_embed_token:
+    mov eax, edi
+    cmp eax, Q4_N_VOCAB
+    jb .in_range
+    xor eax, eax
+.in_range:
+    cmp qword [emb_s_ptr], 0
+    jne .mlx8
+    ; Plain BF16 embed_tokens fallback
+    shl rax, 12
+    add rax, [emb_w_ptr]
+    pxor xmm5, xmm5
+    xor ecx, ecx
+.bf_lp:
+    movq xmm0, [rax + rcx * 2]
+    movdqa xmm1, xmm5
+    punpcklwd xmm1, xmm0
+    movups [rsi + rcx * 4], xmm1
+    add ecx, 4
+    cmp ecx, Q4_N_EMBD
+    jb .bf_lp
+    ret
+.mlx8:
+    mov r8, rax
+    shl r8, 11                      ; tok_id * 2048 (u8 bytes)
+    add r8, [emb_w_ptr]
+    mov r9, rax
+    shl r9, 6                       ; tok_id * 32 * 2 = tok_id * 64 (scales/biases)
+    mov r10, [emb_s_ptr]
+    add r10, r9
+    mov r11, [emb_b_ptr]
+    add r11, r9
+
+    xor ecx, ecx                    ; g = 0..31
+    mov edx, [emb_s_dtype]
+.grp_lp:
+    cmp ecx, 32
+    jae .done
+    movzx eax, word [r10 + rcx * 2]
+    movzx edi, word [r11 + rcx * 2]
+    cmp edx, DTYPE_F16
+    je .sb_f16
+    shl eax, 16
+    shl edi, 16
+    movd xmm6, eax
+    movd xmm7, edi
+    jmp .sb_ok
+.sb_f16:
+    vmovd xmm6, eax
+    vcvtph2ps xmm6, xmm6
+    vmovd xmm7, edi
+    vcvtph2ps xmm7, xmm7
+.sb_ok:
+    mov rax, rcx
+    shl rax, 6                      ; g * 64
+    push rcx
+    xor ecx, ecx
+.e_lp:
+    movzx edi, byte [r8 + rax]
+    cvtsi2ss xmm0, edi
+    mulss xmm0, xmm6
+    addss xmm0, xmm7
+    movss [rsi + rax * 4], xmm0
+    inc rax
+    inc ecx
+    cmp ecx, 64
+    jb .e_lp
+    pop rcx
+    inc ecx
+    jmp .grp_lp
+.done:
+    ret
+
+; ============================================================================
+; qwen4_stq_ple_lookup(rdi = tok_hist_u32, esi = pos, rdx = dst_f32_2048)
+; Computes 16 n-gram hashed row IDs and pread64s BF16 rows from 128 shards.
+; ============================================================================
+qwen4_stq_ple_lookup:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdx                    ; dst_f32_2048
+    mov eax, [rdi + rsi * 4]        ; tok[pos]
+    mov r8d, eax
+    mov r9d, Q4_PLE_EOS_ID
+    mov r10d, Q4_PLE_EOS_ID
+
+    test esi, esi
+    jz .ctx_ready
+    mov eax, [rdi + rsi * 4 - 4]
+    cmp eax, Q4_PLE_EOS_ID
+    je .ctx_ready
+    mov r9d, eax
+    cmp esi, 1
+    jbe .ctx_ready
+    mov eax, [rdi + rsi * 4 - 8]
+    cmp eax, Q4_PLE_EOS_ID
+    je .ctx_ready
+    mov r10d, eax
+
+.ctx_ready:
+    mov eax, r8d
+    imul rax, [ple_mult + 0]
+    mov edx, r9d
+    imul rdx, [ple_mult + 8]
+    xor rax, rdx
+    mov r13, rax                    ; 2-gram hash (heads 0..7)
+
+    mov edx, r10d
+    imul rdx, [ple_mult + 16]
+    xor rax, rdx
+    mov r14, rax                    ; 3-gram hash (heads 8..15)
+
+    xor r15d, r15d                  ; h = 0..15
+.h_lp:
+    mov rax, r13
+    cmp r15d, 8
+    jb .use_m2
+    mov rax, r14
+.use_m2:
+    xor edx, edx
+    div qword [ple_voc + r15 * 8]
+    add rdx, [ple_off + r15 * 8]    ; rdx = global row_id
+
+    ; shard_idx = row_id / ple_rows_per_shard, local = row_id % ple_rows_per_shard
+    mov rax, rdx
+    xor edx, edx
+    div qword [ple_rows_per_shard]  ; rax = shard_idx, rdx = local_row
+    shl rdx, 8                      ; local_row * 256 bytes (128 BF16)
+
+    lea rcx, [ple_shard_fd]
+    mov edi, [rcx + rax * 4]
+    lea rcx, [ple_shard_off]
+    mov r10, [rcx + rax * 8]
+    add r10, rdx                    ; file offset
+
+    ; pread64 256 bytes -> ple_read_buf (retry on EINTR)
+.pread_retry:
+    lea rsi, [ple_read_buf]
+    mov edx, 256
+    mov eax, SYS_pread64
+    syscall
+    cmp rax, -EINTR
+    je .pread_retry
+    cmp rax, 256
+    jne .ple_err
+
+    ; Convert 128 BF16 -> 128 F32 at r12
+    lea rsi, [ple_read_buf]
+    pxor xmm5, xmm5
+    xor ecx, ecx
+.cvt_lp:
+    movq xmm0, [rsi + rcx * 2]
+    movdqa xmm1, xmm5
+    punpcklwd xmm1, xmm0
+    movups [r12 + rcx * 4], xmm1
+    add ecx, 4
+    cmp ecx, 128
+    jb .cvt_lp
+
+    add r12, 512                    ; 128 * 4 bytes
+    inc r15d
+    cmp r15d, 16
+    jb .h_lp
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.ple_err:
+    mov rdi, 0x5121
+    jmp loader_fatal

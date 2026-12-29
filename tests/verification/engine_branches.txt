@@ -126,6 +126,13 @@ arch/gfx1201/engines/qwen4-exl3/exl3_main.asm kfd_sync js .b8_err
 arch/gfx1201/engines/qwen4-exl3/exl3_main.asm kfd_sync js .abs_err
 arch/gfx1201/engines/qwen4-exl3/exl3_main.asm kfd_sync js .dr_err
 arch/gfx1201/engines/qwen4-exl3/exl3_main.asm kfd_sync js kfd_batch_abort
+arch/gfx1201/engines/qwen4-stq/qwen4_stq_forward.asm kfd_sync js kfd_batch_abort
+arch/gfx1201/engines/qwen4-stq/qwen4_stq_forward.asm kfd_sync js kfd_batch_abort
+arch/gfx1201/engines/qwen4-stq/qwen4_stq_forward.asm kfd_sync js kfd_batch_abort
+arch/gfx1201/engines/qwen4-stq/qwen4_stq_forward.asm kfd_sync js kfd_batch_abort
+arch/gfx1201/engines/qwen4-stq/qwen4_stq_forward.asm kfd_sync js kfd_batch_abort
+arch/gfx1201/engines/qwen4-stq/qwen4_stq_forward.asm kfd_sync js kfd_batch_abort
+arch/gfx1201/engines/qwen4-stq/qwen4_stq_prefill.asm kfd_sync js kfd_batch_abort
 arch/gfx1250/engines/ergo/ergo_main.asm kfd_mgpu_sync_all js kfd_mgpu_batch_abort
 arch/gfx1250/engines/ergo/ergo_main.asm kfd_mgpu_sync_all js kfd_mgpu_batch_abort
 arch/gfx1250/engines/ergo/ergo_main.asm kfd_mgpu_sync_all js kfd_mgpu_batch_abort
