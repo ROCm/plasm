@@ -6,8 +6,8 @@
 ; Native GFX1250 HW FP8 WMMA (v_wmma_f32_16x16x64_fp8_fp8) Split-KV
 ; Mixed-Batch Ragged Paged FlashAttention GQA (n_splits = 1..8)
 ;
-; Each K or V head holds 64 bytes of OCP FP8 E4M3.
-; QK^T uses one 16x16x64 FP8 WMMA per 16 keys.
+; FP8 KV (64B/head OCP FP8 E4M3; BF16 is 128B/head) +
+; 1x 16x16x64_fp8 QK^T WMMA per 16 keys (BF16: 2x 16x16x32_bf16)
 ; Per-(token, kv_head) F32 k_scale & v_scale from [N_pages, n_kv, 16] table:
 ; - Q quantized on-the-fly per-row to FP8 E4M3 with q_scale (v24)
 ; - S[q, t] = (K_fp8 @ Q_fp8^T) * (q_scale[q] * k_scale[t])
