@@ -112,14 +112,14 @@ def test_banner_capacity(tmp_path, tp):
     if tp == 4:
         args.append("-DMS_SPX_TP4")
     src = tmp_path / "config.asm"
-    src.write_text('%include "muse_batch_consts.inc"\ndd CB_KV_POOL_PAGES, CB_MAX_REQS\n')
+    src.write_text('%include "muse_batch_consts.inc"\ndd CB_KV_FULL_PAGES, CB_KV_SWA_PAGES, CB_MAX_REQS\n')
     cfg, obj = tmp_path / "constants.bin", tmp_path / "batch.o"
     subprocess.run([*args, "-f", "bin", src, "-o", cfg], cwd=SERVING, check=True)
     subprocess.run([*args, "-f", "elf64", "muse_batch_816b.asm", "-o", obj], cwd=SERVING, check=True)
-    pages, requests = struct.unpack("<II", cfg.read_bytes())
+    full, swa, requests = struct.unpack("<III", cfg.read_bytes())
     data = obj.read_bytes()
-    ready = re.search(rb"READY \(c=1\.\.(\d+), (\d+) KV pages", data)
-    fp8 = re.search(rb"Split-KV ENABLED \((\d+) pages", data)
+    ready = re.search(rb"READY \(c=1\.\.(\d+), (\d+) full / (\d+) swa KV pages", data)
+    fp8 = re.search(rb"Split-KV ENABLED \((\d+) full / (\d+) swa pages", data)
     assert ready and fp8
-    assert tuple(map(int, ready.groups())) == (requests, pages)
-    assert int(fp8[1]) == pages
+    assert tuple(map(int, ready.groups())) == (requests, full, swa)
+    assert tuple(map(int, fp8.groups())) == (full, swa)

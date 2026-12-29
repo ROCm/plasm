@@ -87,6 +87,7 @@ default rel
 %define AQL_HDR_INVALID         0x0001
 %define AQL_HDR_DISP_AGENT      0x0B02                  ; type=2 | bar=1 | acq=AGENT(1) | rel=AGENT(1)
 %define AQL_HDR_DISP_SYS        0x1502                  ; type=2 | bar=1 | acq=SYSTEM(2) | rel=SYSTEM(2)
+%define AQL_HDR_DISP_LAMPORT    0x0A02                  ; type=2 | bar=0 | acq=AGENT(1) | rel=AGENT(1)
 %define AQL_HDR_DISP_NOBAR      0x0802                  ; type=2 | bar=0 | acq=NONE(0) | rel=AGENT(1)
 %define AQL_HDR_DISP_AGENT_NOREL 0x0302                 ; type=2 | bar=1 | acq=AGENT(1) | rel=NONE(0)
 %define AQL_HDR_DISP_NOBAR_NOREL 0x0002                 ; type=2 | bar=0 | acq=NONE(0) | rel=NONE(0)
@@ -274,9 +275,12 @@ section .text
 global kfd_mgpu_init
 global kfd_mgpu_alloc_vram
 global kfd_mgpu_alloc_vram_p2p
+global kfd_mgpu_alloc_vram_p2p_fine
 global kfd_mgpu_alloc_shared
 global kfd_mgpu_enqueue
 global kfd_mgpu_enqueue_sys
+global kfd_mgpu_cluster_packets      ; marker: every enqueue call understands block_x bits 16..23
+global kfd_mgpu_enqueue_lamport
 global kfd_mgpu_enqueue_nobar
 global kfd_mgpu_enqueue_norel
 global kfd_mgpu_enqueue_nobar_norel
@@ -530,6 +534,8 @@ kfd_mgpu_init:
     jz .va2m_done
     mov dword [g_va_log],1
     cmp byte [rax],'0'
+    jne .va2m_done
+    cmp byte [rax+1],0
     jne .va2m_done
     mov dword [g_va_2m],0
 .va2m_done:
@@ -1172,7 +1178,13 @@ kfd_mgpu_alloc_vram:
 ; Allocates KFD_ALLOC_VRAM_PUBLIC on owner_gpu, mmaps to CPU via owner_gpu's
 ; fd_drm, and maps into ALL g_n_gpus simultaneously via XGMI P2P.
 ; ----------------------------------------------------------------------------
+kfd_mgpu_alloc_vram_p2p_fine:
+    mov edx,(KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_COHERENT)
+    jmp kfd_mgpu_alloc_vram_p2p.with_flags
+
 kfd_mgpu_alloc_vram_p2p:
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+.with_flags:
     push rbx
     push rbp
     push r12
@@ -1182,6 +1194,7 @@ kfd_mgpu_alloc_vram_p2p:
     jae .fail
 
     mov [rsp+8],edi
+    mov [rsp+12],edx
     mov eax,edi
     shl eax,8
     lea rbp,[g_gpus]
@@ -1202,7 +1215,7 @@ kfd_mgpu_alloc_vram_p2p:
     mov [rdx+8],r12
     mov eax,[rbp + GpuCtx.gpu_id]
     mov [rdx+32],eax
-    mov ecx,KFD_ALLOC_VRAM_PUBLIC
+    mov ecx,[rsp+12]
     cmp dword [g_vram_contig],0
     je .p2p_no_contig
     cmp r12,VRAM_CONTIG_MIN
@@ -1231,7 +1244,8 @@ kfd_mgpu_alloc_vram_p2p:
     mov [rdx+8],r12
     mov eax,[rbp + GpuCtx.gpu_id]
     mov [rdx+32],eax
-    mov dword [rdx+36],KFD_ALLOC_VRAM_PUBLIC
+    mov eax,[rsp+12]
+    mov dword [rdx+36],eax
     mov edi,[g_fd_kfd]
     mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
     mov eax,SYS_ioctl
@@ -1489,6 +1503,13 @@ kfd_mgpu_enqueue_sys:
     mov r11d,AQL_HDR_DISP_SYS
     jmp kfd_mgpu_enqueue.enq_common
 
+; Clear only bit 8. Keep AGENT acquire for unrelated stream and coefficient data.
+kfd_mgpu_enqueue_lamport:
+    push rbx
+    push rbp
+    mov r11d,AQL_HDR_DISP_LAMPORT
+    jmp kfd_mgpu_enqueue.enq_common
+
 kfd_mgpu_enqueue_nobar:
     push rbx
     push rbp
@@ -1513,6 +1534,8 @@ kfd_mgpu_enqueue_csbar:
     mov r11d,AQL_HDR_DISP_CSBAR
     jmp kfd_mgpu_enqueue.enq_common
 
+; Marker, never called: a caller tests this symbol to know that block_x bits 16..23 make a cluster packet.
+kfd_mgpu_cluster_packets:
 kfd_mgpu_enqueue:
     push rbx
     push rbp

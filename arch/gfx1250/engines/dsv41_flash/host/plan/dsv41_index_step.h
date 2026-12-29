@@ -4,6 +4,7 @@
 #define DSV41_INDEX_STEP_H
 #include "dsv41_kargs.h"
 #include "dsv41_compression.h"
+#include "dsv41_select1_plan.h"
 
 /* Inputs for a rank and a batch. Keep run page tables and tiles live
  * until attention completes. tiles and Dsv41IndexBound use CPU writable
@@ -24,6 +25,7 @@ typedef struct {
     const float *rot;                    /* CPU mirror of rot[1], cos/sin */
     uint32_t rot_rows;
     uint32_t cache_tiles;                /* persistent tile cache at tiles + tile_count (runs' cache_r2/r1) */
+    uint32_t keep_count;                 /* Stage B (PL_EARLY_END_MIXED): leading runs kept for L20 queries & L24..36 (0 or count = all) */
 } Dsv41IndexSetup;
 
 typedef struct Dsv41IndexBound {
@@ -34,7 +36,11 @@ typedef struct Dsv41IndexBound {
     Dsv41ScoreRecord other[2][PL_MAX_M_BIG]; /* separate key pointers for 8,14 */
     Dsv41ScoreArgs score[8];
     float q_rot[PL_MAX_M_BIG][64], key_rot[2][PL_MAX_M_BIG][64];
-    uint32_t rows, rank, max_m;
+    _Alignas(64) Dsv41Select1Task one[3][DSV41_SELECT1_TASKS];   /* K_SELECT1 tasks per phase (up to 1024 rows x 2) */
+    Dsv41Select1Args one_arg[3];
+    uint32_t one_groups[3];              /* 0: the phase keeps its K_SELECT rounds */
+    uint8_t  one_q22[3];                 /* 1: phase filter uses q22_s_filter (round 2) for n > 589,824 */
+    uint32_t rows, rows_lo, rank, max_m;
     uint64_t arena_base;
 } Dsv41IndexBound;
 

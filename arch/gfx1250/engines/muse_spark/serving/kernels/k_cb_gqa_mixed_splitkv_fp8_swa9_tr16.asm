@@ -2,7 +2,7 @@
 ; SPDX-License-Identifier: MIT
 
 ; ============================================================================
-; arch/gfx1250/engines/muse_spark/serving/kernels/k_cb_gqa_mixed_splitkv_fp8.asm
+; arch/gfx1250/engines/muse_spark/serving/kernels/k_cb_gqa_mixed_splitkv_fp8_swa9_tr16.asm
 ; Native GFX1250 HW FP8 WMMA (v_wmma_f32_16x16x64_fp8_fp8) Split-KV
 ; Mixed-Batch Ragged Paged FlashAttention GQA (n_splits = 1..8)
 ;
@@ -13,7 +13,7 @@
 ; - S[q, t] = (K_fp8 @ Q_fp8^T) * (q_scale[q] * k_scale[t])
 ; - Pv[q, t] = P[q, t] * v_scale[t], quantized per-row to FP8 with p_scale[q]
 ; - O[q, d] += (Pv_fp8 @ V_fp8) * p_scale[q]
-; Pairs directly with k_cb_gqa_splitkv_merge_bf16.asm. zero S_BARRIER
+; Pairs with k_cb_gqa_splitkv_merge_bf16.asm.
 ;
 ; Kernarg (112B, 16B aligned):
 ; +0x00: u64 O_part (f32[n_splits, M_total, q_heads_pg, 64])
@@ -58,7 +58,7 @@ bits 64
 
 %define V_ROW_STRIDE    68                          ; 64B FP8 + 4B bank-pad
 %define V_WAVE_STRIDE   (32 * V_ROW_STRIDE)         ; 2176 B/wave (>= 2112 B epilogue)
-%define LDS_BYTES       (8 * V_WAVE_STRIDE)         ; 17408 B total (zero barriers)
+%define LDS_BYTES       (8 * V_WAVE_STRIDE)         ; 17408 B total
 %macro WMMA_ZERO 3
     dd (0xCC6A0000 | (%1))
     dd (0x1A000000 | ((256+(%2))) | ((256+(%3))<<9))
@@ -231,7 +231,7 @@ bits 64
 .off_done_%1:
 %endmacro
 
-; 120 VGPRs (v112:119 = p_scale per lane half), 17408 B LDS (zero barriers)
+; 120 VGPRs (v112:119 = p_scale per lane half), 17408 B LDS
 GFX1250_KERNEL_DESC 256, 112, LDS_BYTES, 120, 0, 0x80
 times (256 - 64) db 0
 
@@ -261,7 +261,7 @@ times (256 - 64) db 0
 .ns_nonzero:
 
     ; Decompose tgid (s2) -> (split_idx = s62, kv_h = s21, tile_idx = s20)
-    ; Fast-path power-of-2 n_splits (1,2,4,8,16,32,64) & kv_heads_pg (2,4) — zero subtraction loops
+    ; For power-of-two n_splits, a shift gives the quotient and a mask gives split_idx.
     R4_S_SUB_CO_U32      30, 61, R_IMM(1)
     R4_S_AND_B32         31, 61, 30
     R4_S_CMP_EQ_U32      31, R_IMM(0)
@@ -390,7 +390,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        30, 30, R_IMM(5)           ; s30 = n_chunks
     R4_S_ADD_CO_U32      30, 30, 61
     R4_S_SUB_CO_U32      30, 30, R_IMM(1)
-    ; Fast-path power-of-2 n_splits (0 subtraction trips even at 1M context)
+    ; Each split gets up to ceil(n_chunks / n_splits) chunks.
     R4_S_SUB_CO_U32      34, 61, R_IMM(1)
     R4_S_AND_B32         35, 61, 34
     R4_S_CMP_EQ_U32      35, R_IMM(0)
@@ -465,7 +465,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         49, 31                     ; s49 = my_t_end
 .split_end_ok:
 
-    ; Initialize per-wave softmax & O accumulators (m = -1e30f for NaN-free empty-row safety)
+    ; Keep m finite so an empty row cannot subtract two negative infinities.
     R4_V_MOV_B32_LIT     8, 0xF149F2CA              ; m = -1e30f
     R4_V_MOV_B32_E32     9, R_IMM(0)                ; l = 0.0f
     %assign _r 32
@@ -571,7 +571,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     15, 26, 15
     R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 11         ; v15 = inv_q_scale
     R4_V_MOV_B32_E32 14,R_VSRC(15)
-    ; Quantize Q -> FP8 E4M3 in v[16:23] (8 VGPRs)
+    ; Quantize Q -> FP8 E4M3 in v[16:23]
     %assign _p 0
     %rep 8
     %assign _qreg 64 + 4*_p
@@ -593,7 +593,7 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    4
     WMMA_ZERO 64,72,16
 
-    ; Issue ALL 4 V loads (64 FP8 dims = 4 GLOBAL_LOAD_B128s)
+    ; Four 128-bit loads cover all 64 FP8 values in a V head.
     R4_GLOBAL_LOAD_B128  96,  4, 10, 0
     R4_GLOBAL_LOAD_B128  100, 4, 10, 16
     R4_GLOBAL_LOAD_B128  72,  4, 10, 32
@@ -739,7 +739,7 @@ times (256 - 64) db 0
     %assign _q _q + 1
     %endrep
 
-    ; Sum P (unscaled) -> update l = l * alpha + l_tile
+    ; Sum unscaled P before folding v_scale into the probabilities.
     R4_V_ADD_F32_E32     14, R_VSRC(64), 65
     R4_V_ADD_F32_E32     15, R_VSRC(66), 67
     R4_V_ADD_F32_E32     11, R_VSRC(68), 69
@@ -792,7 +792,7 @@ times (256 - 64) db 0
     PK_MUL 92,92,84
     PK_MUL 94,94,86
 
-    ; Compute per-row pv_max across all 32 keys (Pv >= 0 always) -> p_scale[0..7] in s[32:39]
+    ; The maximum across all 32 keys determines each row's p_scale in v10.
     MAX3 11,64,65,66
     MAX3 14,67,68,69
     MAX3 15,70,71,88
@@ -867,7 +867,7 @@ times (256 - 64) db 0
     %assign _r _r + 1
     %endrep
 
-    ; Store all 32 V tokens (2048 B) into wave's private LDS (2176 B, zero barriers)
+    ; Each wave transposes its own 32 V tokens in a private 2176 B LDS region.
     R4_S_WAIT_LOADCNT    0
     R4_DS_STORE_B128     5, 96,  0
     R4_DS_STORE_B128     5, 100, 16
@@ -903,7 +903,7 @@ times (256 - 64) db 0
     PV_ACC 48
     WMMA_ZERO 72,64,104
     dd 0x7e000000
-    ; Advance t_cur += 32; overlap LOOKUP_PAGED_TILE with dt=3 WMMA before PV_ACC 56
+    ; Look up the next tile between the last WMMA and PV_ACC 56.
     R4_S_ADD_CO_U32      24, 24, R_IMM(32)
     R4_S_CMP_LT_U32      24, 49
     R4_S_CBRANCH_SCC0    .last_od3
@@ -1099,7 +1099,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      37, 70
     R4_S_CBRANCH_SCC0    .ep_phase_done
 
-    R4_GLOBAL_LOAD_B64   8, 1, 12, 0                ; preload attn_gate[tok, qh] (overlaps LDS + RMSNorm)
+    R4_GLOBAL_LOAD_B64   8, 1, 12, 0                ; preload attn_gate[tok, qh] before LDS reads and RMSNorm
     R4_DS_LOAD_B64       4, 17, 0                   ; v[4:5] = O_acc
     R4_DS_LOAD_B32       7, 18, 2048                ; v7 = l_tot
     R4_S_WAIT_DSCNT      0
