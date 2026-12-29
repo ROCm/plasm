@@ -408,10 +408,7 @@ wl_size_layer:
     pop rbx
     ret
 
-; ============================================================================
-; Internal: wl_upload_dense(fd [edi], Hy41DenseRef *ref [rsi], u64 *cursor [rdx],
-;                           u8 *stage [rcx]) -> i32
-; ============================================================================
+; See dsv41_weights_load.asm for stage-upload cursor details.
 wl_upload_dense:
     cmp byte [rsi + Hy41DenseRef.present], 0
     je .ok
@@ -448,10 +445,7 @@ wl_upload_dense:
     xor eax, eax
     ret
 
-; ============================================================================
-; Internal: wl_upload_stq(fd [edi], Hy41StqLin *lin [rsi], u64 *cursor [rdx],
-;                         u8 *stage [rcx]) -> i32
-; ============================================================================
+; See dsv41_weights_load.asm for stage-upload cursor details.
 wl_upload_stq:
     cmp byte [rsi + Hy41StqLin.present], 0
     je .ok
@@ -522,12 +516,7 @@ wl_upload_stq:
     xor eax, eax
     ret
 
-; ============================================================================
-; Internal: wl_upload_layer(Hy41Ctx *ctx [rdi], u32 L [esi], u64 *cursor [rdx],
-;                           u8 *stage [rcx]) -> i32
-; Uploads layer L's trunk shard, reserves kv_b_bf16_va, uploads routed suh/svh
-; from model-layer-L.safetensors, and packs Engram gate tensors if present.
-; ============================================================================
+; See dsv41_weights_load.asm for stage-upload cursor details.
 wl_upload_layer:
     push rbx
     push rbp

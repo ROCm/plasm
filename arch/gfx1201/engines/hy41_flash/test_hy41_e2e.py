@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "serving/stq"))
@@ -37,8 +38,14 @@ def write_safetensors(path: Path, tensors: dict):
     chunks = []
     off = 0
     dt_map = {
-        "uint8": "U8", "int8": "I8", "uint16": "U16", "int32": "I32",
-        "uint32": "U32", "float16": "F16", "float32": "F32", "bf16": "BF16",
+        "uint8": "U8",
+        "int8": "I8",
+        "uint16": "U16",
+        "int32": "I32",
+        "uint32": "U32",
+        "float16": "F16",
+        "float32": "F32",
+        "bf16": "BF16",
     }
     for name, (arr, dt_key) in tensors.items():
         raw = np.ascontiguousarray(arr).tobytes()
@@ -60,8 +67,7 @@ def write_safetensors(path: Path, tensors: dict):
     with open(path, "wb") as f:
         f.write(struct.pack("<Q", len(hdr_bytes)))
         f.write(hdr_bytes)
-        for c in chunks:
-            f.write(c)
+        f.writelines(chunks)
 
 
 def make_spec1_lin(rng, K, N, n=80, scale=0.05):
@@ -81,7 +87,9 @@ def spec1_effective_w(tr, suh, svh, n=80):
     for ti in range(8):
         for to in range(8):
             t16 = stq.decode_tile_spec1(tr[ti, to, :], n, table="spec1-w15", width_bits=15)
-            blk_inner[ti * 16:(ti + 1) * 16, to * 16:(to + 1) * 16] = t16.view(np.float16).reshape(16, 16).astype(np.float32)
+            blk_inner[ti * 16 : (ti + 1) * 16, to * 16 : (to + 1) * 16] = (
+                t16.view(np.float16).reshape(16, 16).astype(np.float32)
+            )
     H = stq.HAD128_MAT.astype(np.float32)
     blk_eff = (H @ blk_inner @ H).T  # [128_out, 128_in]
     return blk_eff, suh.astype(np.float32), svh.astype(np.float32)
@@ -115,7 +123,9 @@ def pair1_block_eff(blk_pm_4x8x2, n):
             for p in range(2):
                 to = op * 2 + p
                 t16 = stq.decode_tile_pair1(blk_pm_4x8x2[op, ti, p, :], n, width_bits=16)
-                blk_inner[ti * 16:(ti + 1) * 16, to * 16:(to + 1) * 16] = t16.view(np.float16).reshape(16, 16).astype(np.float32)
+                blk_inner[ti * 16 : (ti + 1) * 16, to * 16 : (to + 1) * 16] = (
+                    t16.view(np.float16).reshape(16, 16).astype(np.float32)
+                )
     H = stq.HAD128_MAT.astype(np.float32)
     return (H @ blk_inner @ H).T
 
@@ -222,18 +232,21 @@ def main():
         hc_hd_sc = np.array([0.8], dtype=np.float32)
         f_norm = f32_to_bf16(rng.uniform(0.8, 1.2, (D,)))
 
-        write_safetensors(pdir / "model-globals.safetensors", {
-            "model.embed_tokens.trellis": (emb_tr, "uint16"),
-            "model.embed_tokens.suh": (emb_suh, "float16"),
-            "model.embed_tokens.svh": (emb_svh, "float16"),
-            "lm_head.trellis": (hd_tr, "uint16"),
-            "lm_head.suh": (hd_suh, "float16"),
-            "lm_head.svh": (hd_svh, "float16"),
-            "model.hc_head.hc_head_fn": (hc_hd_fn, "float32"),
-            "model.hc_head.hc_head_base": (hc_hd_bs, "float32"),
-            "model.hc_head.hc_head_scale": (hc_hd_sc, "float32"),
-            "model.norm.weight": (f_norm, "bf16"),
-        })
+        write_safetensors(
+            pdir / "model-globals.safetensors",
+            {
+                "model.embed_tokens.trellis": (emb_tr, "uint16"),
+                "model.embed_tokens.suh": (emb_suh, "float16"),
+                "model.embed_tokens.svh": (emb_svh, "float16"),
+                "lm_head.trellis": (hd_tr, "uint16"),
+                "lm_head.suh": (hd_suh, "float16"),
+                "lm_head.svh": (hd_svh, "float16"),
+                "model.hc_head.hc_head_fn": (hc_hd_fn, "float32"),
+                "model.hc_head.hc_head_base": (hc_hd_bs, "float32"),
+                "model.hc_head.hc_head_scale": (hc_hd_sc, "float32"),
+                "model.norm.weight": (f_norm, "bf16"),
+            },
+        )
 
         # Reference weight store for 3 layers (0=sparse dense, 1=sparse MoE+Engram, 2=SWA MoE)
         emb_eff = spec1_effective_w(emb_tr, emb_suh, emb_svh, n=n_trunk)
@@ -247,13 +260,16 @@ def main():
         eng0_raw = np.zeros((eng0_rows, 98), dtype=np.uint8)
         eng0_raw[:, :96] = eng0_i8.view(np.uint8)
         eng0_raw[:, 96:98] = eng0_sc.view(np.uint8).reshape(eng0_rows, 2)
-        write_safetensors(pdir / "engram-layer-01.safetensors", {
-            "model.layers.1.engram_layer.multi_head_embedding.embedding.weight": (eng0_raw, "uint8"),
-        })
+        write_safetensors(
+            pdir / "engram-layer-01.safetensors",
+            {
+                "model.layers.1.engram_layer.multi_head_embedding.embedding.weight": (eng0_raw, "uint8"),
+            },
+        )
 
         layers_ref = []
         for L in range(3):
-            is_sparse = (L in (0, 1))
+            is_sparse = L in (0, 1)
             H = 32 if is_sparse else 64
             tmap = {}
             lref = {"is_sparse": is_sparse, "H": H}
@@ -268,9 +284,13 @@ def main():
                 tmap[f"{pfx}{tag}.hc_pre.hc_scale"] = (sc, "float32")
                 lref[tag] = (fn, bs, sc)
 
-            for nm, dim in [("input_layernorm.weight", D), ("post_attention_layernorm.weight", D),
-                            ("self_attn.q_a_layernorm.weight", 1024), ("self_attn.kv_a_layernorm.weight", 512),
-                            ("self_attn.post_proj_norm.weight", D)]:
+            for nm, dim in [
+                ("input_layernorm.weight", D),
+                ("post_attention_layernorm.weight", D),
+                ("self_attn.q_a_layernorm.weight", 1024),
+                ("self_attn.kv_a_layernorm.weight", 512),
+                ("self_attn.post_proj_norm.weight", D),
+            ]:
                 w = f32_to_bf16(rng.uniform(0.8, 1.2, (dim,)))
                 tmap[pfx + nm] = (w, "bf16")
                 lref[nm] = bf16_to_f32(w)
@@ -283,11 +303,13 @@ def main():
             tmap[pfx + "self_attn.kv_a_proj_with_mqa.weight"] = (kva, "bf16")
             lref["kv_a"] = bf16_to_f32(kva)
 
-            for nm, K, N in [("self_attn.q_a_proj", D, 1024),
-                             ("self_attn.q_b_proj", 1024, H * 256),
-                             ("self_attn.kv_b_proj", 512, H * 448),
-                             ("self_attn.linear_gate", D, H * 256),
-                             ("self_attn.o_proj", H * 256, D)]:
+            for nm, K, N in [
+                ("self_attn.q_a_proj", D, 1024),
+                ("self_attn.q_b_proj", 1024, H * 256),
+                ("self_attn.kv_b_proj", 512, H * 448),
+                ("self_attn.linear_gate", D, H * 256),
+                ("self_attn.o_proj", H * 256, D),
+            ]:
                 tr, suh, svh = make_spec1_lin(rng, K, N, n=n_trunk, scale=0.05)
                 tmap[f"{pfx}{nm}.trellis"] = (tr, "uint16")
                 tmap[f"{pfx}{nm}.suh"] = (suh, "float16")
@@ -326,11 +348,13 @@ def main():
                 tmap[pfx + "mlp.gate.e_score_correction_bias"] = (rb, "float32")
                 lref["router_w"] = bf16_to_f32(rg)
                 lref["router_b"] = rb
-                for nm, K, N in [("mlp.routed_expert_down_proj", D, 1536),
-                                 ("mlp.routed_expert_up_proj", 1536, D),
-                                 ("mlp.shared_experts.gate_proj", D, 1536),
-                                 ("mlp.shared_experts.up_proj", D, 1536),
-                                 ("mlp.shared_experts.down_proj", 1536, D)]:
+                for nm, K, N in [
+                    ("mlp.routed_expert_down_proj", D, 1536),
+                    ("mlp.routed_expert_up_proj", 1536, D),
+                    ("mlp.shared_experts.gate_proj", D, 1536),
+                    ("mlp.shared_experts.up_proj", D, 1536),
+                    ("mlp.shared_experts.down_proj", 1536, D),
+                ]:
                     tr, suh, svh = make_spec1_lin(rng, K, N, n=n_trunk, scale=0.05)
                     tmap[f"{pfx}{nm}.trellis"] = (tr, "uint16")
                     tmap[f"{pfx}{nm}.suh"] = (suh, "float16")
@@ -348,17 +372,27 @@ def main():
                     u_tr, u_suh, u_svh = make_pair1_group(rng, cnt, rn, scale=0.05)
                     d_tr, d_suh, d_svh = make_pair1_group(rng, cnt, rn, scale=0.05)
                     sw = f"{pfx}mlp.switch_mlp."
-                    for pn, tr_, su_, sv_ in [("gate_proj", g_tr, g_suh, g_svh),
-                                              ("up_proj", u_tr, u_suh, u_svh),
-                                              ("down_proj", d_tr, d_suh, d_svh)]:
+                    for pn, tr_, su_, sv_ in [
+                        ("gate_proj", g_tr, g_suh, g_svh),
+                        ("up_proj", u_tr, u_suh, u_svh),
+                        ("down_proj", d_tr, d_suh, d_svh),
+                    ]:
                         moe_tmap[f"{sw}{pn}.g{gidx}.trellis_pm"] = (tr_, "uint16")
                         moe_tmap[f"{sw}{pn}.g{gidx}.suh"] = (su_, "float16")
                         moe_tmap[f"{sw}{pn}.g{gidx}.svh"] = (sv_, "float16")
-                    lref["routed"].append((
-                        pair1_block_eff(g_tr[0, :4, :8, :, :], rn), g_suh.astype(np.float32), g_svh.astype(np.float32),
-                        pair1_block_eff(u_tr[0, :4, :8, :, :], rn), u_suh.astype(np.float32), u_svh.astype(np.float32),
-                        pair1_block_eff(d_tr[0, :4, :8, :, :], rn), d_suh.astype(np.float32), d_svh.astype(np.float32),
-                    ))
+                    lref["routed"].append(
+                        (
+                            pair1_block_eff(g_tr[0, :4, :8, :, :], rn),
+                            g_suh.astype(np.float32),
+                            g_svh.astype(np.float32),
+                            pair1_block_eff(u_tr[0, :4, :8, :, :], rn),
+                            u_suh.astype(np.float32),
+                            u_svh.astype(np.float32),
+                            pair1_block_eff(d_tr[0, :4, :8, :, :], rn),
+                            d_suh.astype(np.float32),
+                            d_svh.astype(np.float32),
+                        )
+                    )
                 write_safetensors(pdir / f"model-layer-{L:02d}.safetensors", moe_tmap)
 
             if L == 1:
@@ -385,12 +419,21 @@ def main():
                     tmap[f"{ep}norm_key.{c}.weight"] = (nk, "bf16")
                     tmap[f"{ep}norm_query.{c}.weight"] = (nq, "bf16")
                     tmap[f"{ep}unified_per_hc_scales.{c}"] = (sc, "bf16")
-                    kws.append(bf16_to_f32(kw)); kbs.append(bf16_to_f32(kb))
-                    nks.append(bf16_to_f32(nk)); nqs.append(bf16_to_f32(nq)); scs.append(bf16_to_f32(sc))
+                    kws.append(bf16_to_f32(kw))
+                    kbs.append(bf16_to_f32(kb))
+                    nks.append(bf16_to_f32(nk))
+                    nqs.append(bf16_to_f32(nq))
+                    scs.append(bf16_to_f32(sc))
                 lref["engram"] = (
                     np.stack([bf16_to_f32(x) for x in hns]),
-                    bf16_to_f32(vw), bf16_to_f32(vb), bf16_to_f32(gm),
-                    kws, kbs, nks, nqs, scs,
+                    bf16_to_f32(vw),
+                    bf16_to_f32(vb),
+                    bf16_to_f32(gm),
+                    kws,
+                    kbs,
+                    nks,
+                    nqs,
+                    scs,
                 )
 
             write_safetensors(pdir / f"model-trunk-{L:02d}.safetensors", tmap)
@@ -444,10 +487,10 @@ def main():
                         r3 = r2 ^ ((c2 * eng_mult[2]) & 0xFFFFFFFFFFFFFFFF)
                         for hd in range(8):
                             rid = eng_offs[hd] + (r2 % eng_primes[hd])
-                            u[t, hd * 96:(hd + 1) * 96] = rmsnorm(eng0_deq[rid], hns[hd], eps_e)
+                            u[t, hd * 96 : (hd + 1) * 96] = rmsnorm(eng0_deq[rid], hns[hd], eps_e)
                         for hd in range(8):
                             rid = eng_offs[8 + hd] + (r3 % eng_primes[8 + hd])
-                            u[t, (8 + hd) * 96:(9 + hd) * 96] = rmsnorm(eng0_deq[rid], hns[8 + hd], eps_e)
+                            u[t, (8 + hd) * 96 : (9 + hd) * 96] = rmsnorm(eng0_deq[rid], hns[8 + hd], eps_e)
                     v = u @ vw.T + vb
                     yv = rmsnorm(v, gm, eps_e)
                     for c in range(4):
@@ -460,7 +503,7 @@ def main():
                 # Attn iHC pre
                 fn, bs, sc = lr["hc_attn_layer"]
                 flat = h.reshape(T, 12288)
-                rsq = 1.0 / np.sqrt(np.mean(flat ** 2, axis=-1, keepdims=True) + 1e-5)
+                rsq = 1.0 / np.sqrt(np.mean(flat**2, axis=-1, keepdims=True) + 1e-5)
                 m = (flat @ fn.T) * rsq
                 pre = sigmoid(m[:, :4] * sc[0] + bs[:4]) + 1e-6
                 post = 2.0 * sigmoid(m[:, 4:] * sc[1] + bs[4:]) + 1e-6
@@ -479,10 +522,10 @@ def main():
                 ulat = np.zeros((T, H, 512), dtype=np.float32)
                 for t in range(T):
                     for hd in range(H):
-                        s_sc = (qlat[t, hd] @ ckv[:t + 1].T + qf[t, hd, 192:] @ kpe[:t + 1].T) * 0.0625
+                        s_sc = (qlat[t, hd] @ ckv[: t + 1].T + qf[t, hd, 192:] @ kpe[: t + 1].T) * 0.0625
                         all_s = np.append(s_sc, lr["sink"][hd])
                         ex = np.exp(all_s - np.max(all_s))
-                        ulat[t, hd] = (ex[:-1] / np.sum(ex)) @ ckv[:t + 1]
+                        ulat[t, hd] = (ex[:-1] / np.sum(ex)) @ ckv[: t + 1]
                 gate = apply_spec1_ref(x, lr["self_attn.linear_gate"])
                 vg = np.einsum("thl,hvl->thv", ulat, kvb[:, 192:, :]).reshape(T, H * 256) * sigmoid(gate)
                 oo = rmsnorm(apply_spec1_ref(vg, lr["self_attn.o_proj"]), lr["self_attn.post_proj_norm.weight"], 1e-5)
@@ -491,7 +534,7 @@ def main():
                 # MLP iHC pre
                 fn, bs, sc = lr["hc_mlp_layer"]
                 flat = h.reshape(T, 12288)
-                rsq = 1.0 / np.sqrt(np.mean(flat ** 2, axis=-1, keepdims=True) + 1e-5)
+                rsq = 1.0 / np.sqrt(np.mean(flat**2, axis=-1, keepdims=True) + 1e-5)
                 m = (flat @ fn.T) * rsq
                 pre = sigmoid(m[:, :4] * sc[0] + bs[:4]) + 1e-6
                 post = 2.0 * sigmoid(m[:, 4:] * sc[1] + bs[4:]) + 1e-6
@@ -517,8 +560,8 @@ def main():
                             gidx = 0 if eid < 256 else 1
                             le = eid if gidx == 0 else eid - 256
                             gb, gsu, gsv, ub, usu, usv, db, dsu, dsv = lr["routed"][gidx]
-                            g_o = apply_spec1_ref(lat[t:t + 1], (gb, gsu[le], gsv[le]))
-                            u_o = apply_spec1_ref(lat[t:t + 1], (ub, usu[le], usv[le]))
+                            g_o = apply_spec1_ref(lat[t : t + 1], (gb, gsu[le], gsv[le]))
+                            u_o = apply_spec1_ref(lat[t : t + 1], (ub, usu[le], usv[le]))
                             g_c = np.minimum(g_o, 10.0)
                             u_c = np.clip(u_o, -10.0, 10.0)
                             act = (g_c * sigmoid(g_c)) * u_c
@@ -533,7 +576,7 @@ def main():
 
             # Final hc_head + model.norm + lm_head on last token
             flat = h[-1:].reshape(1, 12288)
-            rsq = 1.0 / np.sqrt(np.mean(flat ** 2, axis=-1, keepdims=True) + 1e-5)
+            rsq = 1.0 / np.sqrt(np.mean(flat**2, axis=-1, keepdims=True) + 1e-5)
             m = (flat @ hc_hd_fn.T) * rsq
             pre = sigmoid(m * hc_hd_sc[0] + hc_hd_bs) + 1e-6
             xf = rmsnorm(np.sum(pre[:, :, None] * h[-1:], axis=1), bf16_to_f32(f_norm), 1e-5)
@@ -551,11 +594,20 @@ def main():
         # Run compiled binary with --pf-chunk 1 (serial) and --pf-chunk 4 (WMMA prefill)
         for pfc in (1, 4):
             cmd = [
-                args.bin, "--model", str(pdir), "--prompt", "Hi!",
-                "--max-tokens", "6", "--smoke-layers", "3",
-                "--pf-chunk", str(pfc), "--dump-ids",
+                args.bin,
+                "--model",
+                str(pdir),
+                "--prompt",
+                "Hi!",
+                "--max-tokens",
+                "6",
+                "--smoke-layers",
+                "3",
+                "--pf-chunk",
+                str(pfc),
+                "--dump-ids",
             ] + args.extra_arg
-            proc = subprocess.run(cmd, text=True, capture_output=True)
+            proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n"

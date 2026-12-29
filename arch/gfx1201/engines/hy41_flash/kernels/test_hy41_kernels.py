@@ -1,4 +1,4 @@
-#./usr/bin/env python3
+# ./usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Golden-oracle verifier for all 11 Hy4.1-Flash custom GPU kernels."""
@@ -7,6 +7,7 @@ import argparse
 import subprocess
 import tempfile
 from pathlib import Path
+
 import numpy as np
 
 
@@ -88,7 +89,7 @@ def main():
         ih_nw2.tofile(d / "ihc_nw2.bin")
 
         flat = ih_h.reshape(2, 12288)
-        rsq = 1.0 / np.sqrt(np.mean(flat ** 2, axis=-1, keepdims=True) + 1e-5)
+        rsq = 1.0 / np.sqrt(np.mean(flat**2, axis=-1, keepdims=True) + 1e-5)
         m = (flat @ ih_fn.T) * rsq
         ref_pre = sigmoid(m[:, :4] * ih_sc[0] + ih_bs[:4]) + np.float32(1e-6)
         ref_post = np.float32(2.0) * sigmoid(m[:, 4:] * ih_sc[1] + ih_bs[4:]) + np.float32(1e-6)
@@ -108,10 +109,14 @@ def main():
         kvb = f32_to_bf16_u16(rng.normal(0, 0.1, (32 * 448, 512)))
         gate = rng.normal(0, 0.5, (4, 32 * 256)).astype(np.float32)
         sink = rng.normal(-1.0, 1.0, (32,)).astype(np.float32)
-        qa.tofile(d / "mla_qa.bin"); qan.tofile(d / "mla_qan.bin")
-        kva.tofile(d / "mla_kva.bin"); kvan.tofile(d / "mla_kvan.bin")
-        frq10k.tofile(d / "mla_freqs.bin"); q.tofile(d / "mla_q.bin")
-        kvb.tofile(d / "mla_kvb.bin"); gate.tofile(d / "mla_gate.bin")
+        qa.tofile(d / "mla_qa.bin")
+        qan.tofile(d / "mla_qan.bin")
+        kva.tofile(d / "mla_kva.bin")
+        kvan.tofile(d / "mla_kvan.bin")
+        frq10k.tofile(d / "mla_freqs.bin")
+        q.tofile(d / "mla_q.bin")
+        kvb.tofile(d / "mla_kvb.bin")
+        gate.tofile(d / "mla_gate.bin")
         sink.tofile(d / "mla_sink.bin")
 
         ref_qres = rmsnorm(qa, bf16_u16_to_f32(qan), 1e-5)
@@ -126,14 +131,13 @@ def main():
         ref_ulat = np.zeros((4, 32, 512), dtype=np.float32)
         for t in range(4):
             for h in range(32):
-                sc = (ref_qlat[t, h] @ ckv_bf[:t + 1].T + q_roped[t, h, 192:] @ kpe_rot_0[:t + 1].T) * 0.0625
+                sc = (ref_qlat[t, h] @ ckv_bf[: t + 1].T + q_roped[t, h, 192:] @ kpe_rot_0[: t + 1].T) * 0.0625
                 all_sc = np.append(sc, sink[h])
                 mx = np.max(all_sc)
                 ex = np.exp(all_sc - mx)
                 probs = ex[:-1] / np.sum(ex)
-                ref_ulat[t, h] = probs @ ckv_bf[:t + 1]
-        ref_vout = (np.einsum("thl,hvl->thv", ref_ulat, kvb_f[:, 192:, :]).reshape(4, 32 * 256)
-                    * sigmoid(gate))
+                ref_ulat[t, h] = probs @ ckv_bf[: t + 1]
+        ref_vout = np.einsum("thl,hvl->thv", ref_ulat, kvb_f[:, 192:, :]).reshape(4, 32 * 256) * sigmoid(gate)
 
         # 4. Indexer pool + score + topk511
         idx_raw = rng.normal(0, 0.4, (2400, 128)).astype(np.float32)
@@ -145,10 +149,14 @@ def main():
         idx_q = rng.normal(0, 0.3, (2, 2048)).astype(np.float32)
         idx_hw = rng.normal(0, 0.5, (2, 16)).astype(np.float32)
         frq10m = (1.0 / (10000000.0 ** (np.arange(0, 64, 2) / 64.0))).astype(np.float32)
-        idx_raw.tofile(d / "idx_raw.bin"); idx_tkn.tofile(d / "idx_tkn.bin")
-        idx_kv.tofile(d / "idx_kv.bin"); idx_kg.tofile(d / "idx_kg.bin")
-        idx_ape.tofile(d / "idx_ape.bin"); idx_kn.tofile(d / "idx_kn.bin")
-        idx_q.tofile(d / "idx_q.bin"); idx_hw.tofile(d / "idx_hw.bin")
+        idx_raw.tofile(d / "idx_raw.bin")
+        idx_tkn.tofile(d / "idx_tkn.bin")
+        idx_kv.tofile(d / "idx_kv.bin")
+        idx_kg.tofile(d / "idx_kg.bin")
+        idx_ape.tofile(d / "idx_ape.bin")
+        idx_kn.tofile(d / "idx_kn.bin")
+        idx_q.tofile(d / "idx_q.bin")
+        idx_hw.tofile(d / "idx_hw.bin")
         frq10m.tofile(d / "idx_freqs.bin")
 
         tks = rmsnorm(idx_raw, bf16_u16_to_f32(idx_tkn), 1e-5).reshape(600, 4, 128)
@@ -172,7 +180,8 @@ def main():
         # 5. router_top16
         rt_lg = rng.normal(0, 1.5, (3, 512)).astype(np.float32)
         rt_bs = rng.normal(0, 0.2, (512,)).astype(np.float32)
-        rt_lg.tofile(d / "rt_logits.bin"); rt_bs.tofile(d / "rt_bias.bin")
+        rt_lg.tofile(d / "rt_logits.bin")
+        rt_bs.tofile(d / "rt_bias.bin")
         rt_s = sigmoid(rt_lg)
         rt_ch = rt_s + rt_bs[None, :]
         ref_rt_ids = np.argsort(-rt_ch, axis=-1, kind="stable")[:, :16].astype(np.uint32)
@@ -194,10 +203,18 @@ def main():
         eng_nq = f32_to_bf16_u16(rng.uniform(0.5, 1.5, (4, 3072)))
         eng_sc = f32_to_bf16_u16(rng.normal(0, 0.1, (4, 3072)))
         eng_lv = np.array([1.0, 0.0], dtype=np.float32)
-        for fn_, arr_ in [("eng_raw.bin", eng_raw), ("eng_hns.bin", eng_hns),
-                          ("eng_h.bin", eng_h), ("eng_v.bin", eng_v), ("eng_ks.bin", eng_ks),
-                          ("eng_gm.bin", eng_gm), ("eng_nk.bin", eng_nk), ("eng_nq.bin", eng_nq),
-                          ("eng_sc.bin", eng_sc), ("eng_lv.bin", eng_lv)]:
+        for fn_, arr_ in [
+            ("eng_raw.bin", eng_raw),
+            ("eng_hns.bin", eng_hns),
+            ("eng_h.bin", eng_h),
+            ("eng_v.bin", eng_v),
+            ("eng_ks.bin", eng_ks),
+            ("eng_gm.bin", eng_gm),
+            ("eng_nk.bin", eng_nk),
+            ("eng_nq.bin", eng_nq),
+            ("eng_sc.bin", eng_sc),
+            ("eng_lv.bin", eng_lv),
+        ]:
             arr_.tofile(d / fn_)
         eps_eng = np.finfo(np.float32).eps
         deq = eng_i8.astype(np.float32) * eng_sc16.astype(np.float32)[:, :, None]
@@ -221,8 +238,10 @@ def main():
         alg = rng.normal(0, 3.0, (120832,)).astype(np.float32)
         alg[77777] = 25.5
         atr = rng.normal(0, 1.0, (128, 64)).astype(np.float32)
-        ag.tofile(d / "aux_g.bin"); au.tofile(d / "aux_u.bin")
-        alg.tofile(d / "aux_lg.bin"); atr.tofile(d / "aux_tr_in.bin")
+        ag.tofile(d / "aux_g.bin")
+        au.tofile(d / "aux_u.bin")
+        alg.tofile(d / "aux_lg.bin")
+        atr.tofile(d / "aux_tr_in.bin")
         ref_sw = (ag * sigmoid(ag)) * au
         ref_bo = np.zeros((64, 512), dtype=np.uint16)
         ref_bo[:, 128:256] = f32_to_bf16_u16(atr.T)
@@ -236,7 +255,9 @@ def main():
         check_close("bf16_gemm", np.fromfile(d / "gemm_y.bin", np.float32).reshape(3, 64), ref_gemm, 1e-5)
         check_close("ihc_pre.xnorm", np.fromfile(d / "ihc_xnorm.bin", np.float32).reshape(2, 3072), ref_xnorm, 1e-5)
         check_close("ihc_pre.post", np.fromfile(d / "ihc_post_out.bin", np.float32).reshape(2, 4), ref_post, 1e-5)
-        check_close("ihc_head.xnorm", np.fromfile(d / "ihc_head_xnorm.bin", np.float32).reshape(2, 3072), ref_head_xnorm, 1e-5)
+        check_close(
+            "ihc_head.xnorm", np.fromfile(d / "ihc_head_xnorm.bin", np.float32).reshape(2, 3072), ref_head_xnorm, 1e-5
+        )
         check_close("ihc_post.h", np.fromfile(d / "ihc_h_after.bin", np.float32).reshape(2, 4, 3072), ref_h_after, 1e-5)
         check_close("mla.q_a_norm", np.fromfile(d / "mla_qres.bin", np.float32).reshape(4, 1024), ref_qres, 1e-5)
         got_ckv = bf16_u16_to_f32(np.fromfile(d / "mla_ckv.bin", np.uint16).reshape(512, 512))

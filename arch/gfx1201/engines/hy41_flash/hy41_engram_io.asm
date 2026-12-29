@@ -750,13 +750,7 @@ hy41_engram_table_close:
     pop rbx
     ret
 
-; ============================================================================
-; i32 hy41_engram_table_read_rows(Hy41EngramTable *tab [rdi],
-;                                 const u32 *row_ids [rsi],
-;                                 u32 count [edx], u8 *out_raw_98 [rcx])
-; Reads `count` 98-byte rows (using 8-way RowCache; misses fetched via pread64
-; with 4K-aligned O_DIRECT bounce when use_odirect=1).
-; ============================================================================
+; See engram_io.asm for RowCache lookup.
 hy41_engram_table_read_rows:
     push rbx
     push rbp

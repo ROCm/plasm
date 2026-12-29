@@ -18,8 +18,7 @@ bits 64
 RDNA4_KERNEL_DESC 256, 112, 4096, 48, 0, 0x80
 times (256 - 64) db 0
 
-; Unpack 64-bit aligned codeword window (d0=v46, d1=v47) from loaded quad
-; (%1..%4) and scalar word 39 (%5). Uses s18 = 0x80000000, v3 = (lane&3)*4.
+; See k_stq_spec1_n96_fast.asm for codeword window unpacking.
 %macro SPEC1_N80_UNPACK_WIN 5       ; q0, q1, q2, q3, s_w39
     R4_S_MOV_B32         S_VCC_LO, R_NEG(2)
     R4_V_CNDMASK_B32_E32 %3, R_VSRC(%2), %3
@@ -155,7 +154,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .div_sp
 .div_sp_done:
 
-    ; Partition K_blocks = K/128 across split_k
+    ; See k_stq_spec1_n64_fast.asm for split_k partitioning.
     R4_S_LSHR_B32        48, 21, R_IMM(7)
     R4_S_MOV_B32         17, R_IMM(0)
 .div_kb:
@@ -177,7 +176,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      17, R_IMM(0)
     R4_S_CBRANCH_SCC1    .done
 
-    ; --- Resolve group g pointers/offsets ---
+    ; See k_stq_spec1_n64_fast.asm for group pointer setup.
     R4_S_CMP_EQ_U32      40, R_IMM(1)
     R4_S_CBRANCH_SCC1    .grp_single
 
