@@ -118,7 +118,9 @@ begin break_drop && { up "" "DSV41_DRY_TP8_BREAK=drop" || bad "did not start"; a
 
 begin refuse && { P=$((P + 2)); PID=()
     no() { local w=$1; tray 0 "$2" "$3"; code 0 ${4:-2} 20; want 0 "$w"; cp $L.0.log $L.$((++rn)).txt; }
-    ed() { sed "$1" $SET > $L.set; sed -i "s#^\(registry [0-9a-f]* \)\([^/]\)#\1$(dirname $(realpath $SET))/\2#" $L.set; echo DSV41_STEP1_SET=$(realpath $L.set); }
+    DIR=$(dirname $(realpath $SET)); ABS=$L.abs.set   # the same set with absolute paths
+    awk -v d=$DIR 'NF == 3 && $3 !~ /^\// {$3 = d "/" $3} {print}' $SET > $ABS; SET=$ABS
+    ed() { sed "$1" $SET > $L.set; echo DSV41_STEP1_SET=$(realpath $L.set); }
     no 'starts only with --run-tp8-tray' "" ""; no 'bad --run-tp8-tray' "" "--run-tp8-tray 2"; no 'unset it' "ROCR_VISIBLE_DEVICES=0" "--run-tp8-tray 0"
     no 'requires DSV41_STEP1=1' "DSV41_STEP1=0 DSV41_STEP1_WIDEN_ACTIVE=0" "--run-tp8-tray 0 --step1-rot 0,0,0,0" 2
     no 'EARLY_TOKENS is 0 or 1' "DSV41_STEP1_EARLY_TOKENS=2" "--run-tp8-tray 0"
@@ -126,7 +128,8 @@ begin refuse && { P=$((P + 2)); PID=()
     no 'have the same object' "$(ed 's#^r1_target .*#r1_target '"$(awk '$1=="r0_target"{print $2, $3}' $SET)"'#')" "--check-only 1"
     X=$(awk '$1=="r5_target"{print $2, $3}' $SET); Y=$(awk '$1=="r6_target"{print $2, $3}' $SET)
     no 'object .* is target rank [56] .*, wanted target rank [56]' "$(ed "s#^r5_target .*#r5_target $Y#;s#^r6_target .*#r6_target $X#")" "--check-only 1"   # ranks of the other tray too
-    BL=$(grep ' blocked ' $(dirname $SET)/tp8_objects.txt | head -1 | cut -d' ' -f1); no 'is blocked rank -' "$(ed "s#^r2_target [0-9a-f]*#r2_target $BL#")" "--check-only 1"
+    BL=$(printf 1%.0s $(seq 64)); cp $(awk '$1 == "registry" {print $3}' $SET) $L.registry; echo "$BL blocked - test" >> $L.registry
+    no 'is blocked rank -' "$(ed "s#^r2_target [0-9a-f]*#r2_target $BL#;s#^registry .*#registry $(sha256sum < $L.registry | cut -d' ' -f1) $(realpath $L.registry)#")" "--check-only 1"
     no 'is not in the registry' "$(ed "s#^r2_target [0-9a-f]*#r2_target $(printf 0%.0s $(seq 64))#")" "--check-only 1"
     no 'the object set says' "$(ed "s#^registry [0-9a-f]*#registry $(printf 0%.0s $(seq 64))#")" "--check-only 1"
     no 'r1_draft: ' "$(ed 's#^\(r1_draft [0-9a-f]*\) .*#\1 /nonexistent.hsaco#')" "--check-only 1"
