@@ -1908,7 +1908,7 @@ ws_try_promote_vram:
     test rax, rax
     jz .pr_alloc_vram               ; backpressure -> skip demote
 
-    ; Flush Queue #2 NOW so D2H finishes BEFORE H2D writes va_V!
+    ; Flush Queue #2 so D2H finishes before H2D writes va_V
     mov [rsp + 8], rax              ; save d2h_ticket
     mov rdi, [rbx + WsEngine.copy_ctx]
     mov rax, [rbx + WsEngine.copy_flush]
@@ -2069,7 +2069,7 @@ ws_try_promote_vram:
 ; i32 ws_prefetch_h2d_only(WsEngine *ws [rdi], const u32 *rec_ids [rsi],
 ;                          u32 count [edx])
 ; Speculative async Pool B -> Pool A H2D prefetcher (e.g. L+3 predictor).
-; NEVER touches SSD, NEVER adds batch_pins, NEVER evicts pinned VRAM slots.
+; Does not touch SSD, add batch_pins, or evict pinned VRAM slots.
 ; Promotes Pool B READY / Pool A miss records via ws_try_promote_vram and
 ; flushes Queue #2 once. Returns number of H2D copies submitted.
 ; ============================================================================

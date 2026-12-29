@@ -29,6 +29,8 @@ default rel
 %define ENG_ALIGN_4K            4096
 
 extern kfd_alloc
+extern kfd_batch_abort
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -546,6 +548,8 @@ dsv41_prof_acc_ptr:
     jz .no_sync
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
 .no_sync:
     call eng_now_ns
     mov rdx, rax
@@ -783,6 +787,8 @@ eng_debug_dump_xhc:
 
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     mov rsi, [rbx + Dsv41Ctx.x_hc_va]
@@ -2798,6 +2804,8 @@ dsv41_ctx_init:
     call kfd_enqueue
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     call eng_now_ns
@@ -3362,6 +3370,8 @@ dsv41_step_token:
 .pp2_tok_sync0:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     cmp dword [rbx + Dsv41Ctx.has_prev_pins], 0
@@ -4308,6 +4318,8 @@ dsv41_step_token:
     ; Sync GPU after router so host gets topk_ids and previous layer is done
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     DEC_PROF_ACC_NOSYNC PROF_DEC_FFN_HC_ROUTER_SYNC
 
@@ -4751,6 +4763,8 @@ dsv41_step_token:
 .pp2_ret_sync:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     cmp dword [rbx + Dsv41Ctx.has_prev_pins], 0
@@ -4807,6 +4821,8 @@ dsv41_step_token:
 .sync_and_unpin:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     ; Unpin L39's 6 experts
@@ -4846,6 +4862,8 @@ dsv41_step_token:
     ; P1-11: drain active GPU queue and release any held compute pins before returning error
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     cmp dword [rbx + Dsv41Ctx.has_prev_pins], 0
     je .err_pp2_reset

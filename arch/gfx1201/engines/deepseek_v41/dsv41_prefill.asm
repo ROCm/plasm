@@ -75,6 +75,8 @@ default rel
 %define STQ_DQ_MOE_FLAGS        0x09            ; pair_major(1) | w16(0<<1) | ptr_array(1<<3)
 
 extern kfd_alloc
+extern kfd_batch_abort
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -414,6 +416,8 @@ pf_ensure_karg_room:
     mov rbx, rdi
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     pop rbx
 .ok:
@@ -2441,6 +2445,8 @@ dsv41_prefill_chunk:
     ; Sync GPU so host reads exact topk_ids[0..B*6-1] & previous layer's wave is done
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     ; Unpin prior wave (see dsv41_forward.asm)
@@ -2811,6 +2817,8 @@ dsv41_prefill_chunk:
 
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [rsp + 0x1260 + r12*4]
@@ -2998,6 +3006,8 @@ dsv41_prefill_chunk:
 .sync_and_unpin:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     mov edx, [rbx + Dsv41Ctx.pf_prev_pin_cnt]
@@ -3036,6 +3046,8 @@ dsv41_prefill_chunk:
     ; P0-9: drain GPU and unpin any active hit/miss/prev records on error
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     mov edx, [rsp + 0x3188]
     test edx, edx
@@ -5077,6 +5089,8 @@ lm_run_interleaved_moe:
 
 .sync_wave:
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     ; Commit slab promotion / release after GPU finished reading old rdy_half
@@ -6578,6 +6592,8 @@ lm_run_interleaved_moe_i8:
 
 .i8_sync_wave:
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     cmp dword [rsp + 56], 0
@@ -7000,6 +7016,8 @@ dsv41_prefill_layer_major_pos:
     jz .eng_gather
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
 .eng_gather:
@@ -7185,6 +7203,8 @@ dsv41_prefill_layer_major_pos:
     call eng_pp2_copy
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     mov rdi, rbx
@@ -7576,6 +7596,8 @@ dsv41_prefill_layer_major_pos:
 
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     mov rdi, rbx
@@ -8941,6 +8963,8 @@ dsv41_prefill_layer_major_pos:
 .ffn_do_sync:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     PF_PROF_T0
 
@@ -9240,6 +9264,8 @@ dsv41_prefill_layer_major_pos:
 .lm_pp2_ret_sync:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     mov rdi, rbx
@@ -9360,6 +9386,8 @@ dsv41_prefill_layer_major_pos:
 .sync_done:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     PF_PROF_ACC_ABS_NOSYNC (g_dsv41_prof + Dsv41Prof.pf_final_head_ns)
     cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
@@ -9396,6 +9424,8 @@ dsv41_prefill_layer_major_pos:
     ; P0-9: drain GPU and unpin active g_hm_hit_rec before swapping back to Card 0
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     mov edx, [rsp + 0x136C]
     test edx, edx

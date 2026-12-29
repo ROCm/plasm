@@ -20,6 +20,8 @@ default rel
 %include "dsv41_engine.inc"
 %include "stq_tables.inc"
 
+extern kfd_batch_abort
+%define kfd_enqueue kfd_enqueue_checked
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
@@ -1016,6 +1018,8 @@ dsv41_dspark_draft:
     ; Sync GPU to read 15 topk_ids on host and deduplicate resident MTP experts
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     ; Deduplicate ds_topk_ids[5, 3] -> uniq_ids, uniq_mask, uniq_slots (n_uniq <= 15)
@@ -1393,6 +1397,8 @@ dsv41_dspark_draft:
 .dr_sync:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     ; Copy 5 picks and 5 confidence logits back to caller
@@ -1717,6 +1723,8 @@ dsv41_step_verify:
 .vfy_pp2_sync0:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
@@ -2809,6 +2817,8 @@ dsv41_step_verify:
     ; Sync GPU -> IMMEDIATELY kick overlapped shared expert -> host unpin/dedup/prefetch/resolve
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     VFY_PROF_ACC_NOSYNC PROF_VFY_ROUTER_SHEXP
 
@@ -3300,6 +3310,8 @@ dsv41_step_verify:
 .vfy_pp2_ret_sync:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
 
     mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
@@ -3550,6 +3562,8 @@ dsv41_step_verify:
 .vfy_sync_unpin:
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     VFY_PROF_ACC_NOSYNC PROF_VFY_HEAD
 
@@ -3592,6 +3606,8 @@ dsv41_step_verify:
     ; P1-11: drain active GPU queue and release any held compute pins before returning error
     call kfd_kick
     call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
     mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
     test edx, edx
