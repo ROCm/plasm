@@ -290,6 +290,7 @@ enqueue_stq_lin:
     shl edx, 8                      ; * 256
     mov ecx, 256
     mov r8d, 4096
+    mov r9d, 1
     call kfd_enqueue
     jmp .done
 
@@ -325,6 +326,7 @@ enqueue_stq_lin:
     mov rsi, r10
     mov ecx, 128
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     ; Now k_stq_spec1_{n80,n96}_wmma_pf (96B kernarg, block_x=256, lds=8192)
@@ -372,6 +374,7 @@ enqueue_stq_lin:
     mov rsi, r10
     mov ecx, 256
     mov r8d, 8192
+    mov r9d, 1
     call kfd_enqueue
 
 .done:
@@ -422,6 +425,7 @@ enqueue_bf16_gemm:
     mov rsi, rax
     mov ecx, 128
     mov r8d, 32
+    mov r9d, 1
     call kfd_enqueue
 
     pop r15
@@ -464,6 +468,7 @@ decode_layer_kvb:
     mov edx, (128 * 512)
     mov ecx, 256
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     ; 2. Run STQ WMMA linear: I_chunk[128, 512] @ kv_b^T -> split_buf_va[128, N] f32
@@ -492,6 +497,7 @@ decode_layer_kvb:
     shl edx, 6                      ; N * 64
     mov ecx, 64
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     add ebp, 128
@@ -1139,6 +1145,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 512
+    mov r9d, 1
     call kfd_enqueue
 
     ; --- 2. Layer Loop L = 0 .. n_layers - 1 ---
@@ -1173,6 +1180,7 @@ hy41_step_batch:
     mov edx, (64 * 256)
     mov ecx, 256
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
     call kfd_sync
     test rax, rax
@@ -1202,6 +1210,7 @@ hy41_step_batch:
     mov edx, (64 * 256)
     mov ecx, 256
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 .no_hop:
 %endif
@@ -1271,6 +1280,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 32
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     ; GPU: value_proj(eng_u) + value_b -> eng_v_va[B, 3072]
@@ -1341,6 +1351,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
 
 .after_engram:
@@ -1370,6 +1381,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 512
+    mov r9d, 1
     call kfd_enqueue
 
     ; --- 2c. Hybrid Gated MLA ---
@@ -1399,6 +1411,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
 
     ; q_full = q_b_proj(q_resid)
@@ -1455,6 +1468,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
 
     ; q_rope (in-place on q_full trailing 64 dims)
@@ -1482,6 +1496,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 32
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     ; q_absorb: q_nope @ W_k -> q_lat_va
@@ -1506,6 +1521,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 64
     mov r8d, 768
+    mov r9d, 1
     call kfd_enqueue
 
     ; --- Compressed Indexer (sparse layers only) ---
@@ -1547,6 +1563,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 32
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     ; 3. Pool any newly completed 4-token groups
@@ -1584,6 +1601,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 128
     mov r8d, 2080
+    mov r9d, 1
     call kfd_enqueue
 
 .chk_idx_sel:
@@ -1647,6 +1665,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 128
     mov r8d, 2048
+    mov r9d, 1
     call kfd_enqueue
 
     ; idx_score_topk(m1 = topk511)
@@ -1668,6 +1687,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 2048
+    mov r9d, 1
     call kfd_enqueue
 
 .do_mla_attn:
@@ -1715,6 +1735,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
 
     ; linear_gate(h_norm) -> gate_buf_va [B, H*256]
@@ -1749,6 +1770,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 32
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     ; o_proj(v_gated) -> sub_out_va [B, 3072]
@@ -1779,6 +1801,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
 
     ; --- 2d. MLP iHC Pre-Mix + Collapse + post_attention_layernorm ---
@@ -1807,6 +1830,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 512
+    mov r9d, 1
     call kfd_enqueue
 
     ; --- 2e. FFN: L0 Dense SwiGLU vs L1..41 Latent MoE ---
@@ -1846,6 +1870,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     mov rdi, rbx
@@ -1875,6 +1900,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
     jmp .next_layer
 
@@ -1913,6 +1939,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 32
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     ; 3. Latent down & Shared expert (overlapped before host router sync.)
@@ -1955,6 +1982,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
     mov rdi, rbx
@@ -2154,6 +2182,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 4096
+    mov r9d, 1
     call kfd_enqueue
 
     ; k_stq_pair1_moe_dn (128B kernarg, K=1536, N=1536, B=1, topk=16, split_u=1, flags=1)
@@ -2193,6 +2222,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 4096
+    mov r9d, 1
     call kfd_enqueue
     jmp .moe_finish
 
@@ -2284,6 +2314,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 16384
+    mov r9d, 1
     call kfd_enqueue
 
     ; k_stq_pair1_wmma_moe_dn (128B kernarg, lds=16384) -> moe_dn_slot_va[B, 16, 1536]
@@ -2325,6 +2356,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 16384
+    mov r9d, 1
     call kfd_enqueue
 
     ; Reduce moe_dn_slot[B, 16, 1536] -> moe_routed[B, 1536] via k_hy41_aux(mode=4)
@@ -2345,6 +2377,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     xor r8d, r8d
+    mov r9d, 1
     call kfd_enqueue
 
 .moe_finish:
@@ -2377,6 +2410,7 @@ hy41_step_batch:
     mov rsi, rax
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
 
     ; Sync GPU before unpinning WsEngine slots for this layer
@@ -2428,6 +2462,7 @@ hy41_step_batch:
     mov edx, 256
     mov ecx, 256
     mov r8d, 512
+    mov r9d, 1
     call kfd_enqueue
 
     ; lm_head(h_norm[0]) -> logits_va[120832] (B = 1 exact SPEC1)
@@ -2454,6 +2489,7 @@ hy41_step_batch:
     mov edx, 256
     mov ecx, 256
     mov r8d, 64
+    mov r9d, 1
     call kfd_enqueue
 
     call kfd_sync

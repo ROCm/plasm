@@ -66,6 +66,7 @@ extern ws_init
 extern ws_destroy
 extern ws_set_rec
 extern ws_set_rec_file
+extern ws_preload_host
 extern ws_prefetch_batch
 extern ws_wait_batch
 extern ws_unpin_batch
@@ -1484,7 +1485,7 @@ hy41_weights_load:
     xor r13d, r13d
 .reg0_lp:
     cmp r13d, r15d
-    jae .init_ws1
+    jae .chk_preload0
     lea rdi, [rbx + Hy41Ctx.ws]
     mov esi, r13d
     mov rdx, r13
@@ -1499,6 +1500,88 @@ hy41_weights_load:
     call ws_set_rec_file
     inc r13d
     jmp .reg0_lp
+
+.chk_preload0:
+    ; On unified APU when all routed records fit in Pool B (buffered I/O),
+    ; preload all records sequentially into Pool B so inference has 0 SSD misses.
+    cmp dword [rbx + Hy41Ctx.is_unified], 0
+    je .init_ws1
+    cmp ebp, r15d
+    jb .init_ws1
+    mov rax, [rsp + 672]
+    cmp dword [rax + Hy41InitCfg.use_odirect], 0
+    jne .init_ws1
+
+    xor r13d, r13d                  ; rec_id = 0 .. r15d - 1
+.pl0_lp:
+    cmp r13d, r15d
+    jae .init_ws1
+    mov r14, r13
+    shl r14, 6
+    add r14, [rbx + Hy41Ctx.ws_recs] ; desc = &ws_recs[rec_id]
+    mov eax, [r12 + Hy41PackIndex.max_rec_bytes]
+    imul rax, r13
+    add rax, [rbx + Hy41Ctx.ws_pool_b_va] ; slot_va
+    mov r8, rax                     ; r8 = slot_va (saved across inner loop via stack)
+    mov eax, r13d
+    shr eax, 9
+    inc eax                         ; file_idx = (rec_id >> 9) + 1
+    mov r9d, [rbx + Hy41Ctx.ws_fds + rax*4] ; fd
+    xor ecx, ecx                    ; seg = 0..2
+.pl0_seg:
+    cmp ecx, 3
+    jae .pl0_mark
+    mov edx, [r14 + WsRecDesc.seg_len + rcx*4]
+    test edx, edx
+    jz .pl0_seg_nx
+    mov esi, [r14 + WsRecDesc.seg_dst_off + rcx*4]
+    lea rdi, [r8 + rsi]             ; dst = slot_va + seg_dst_off
+    mov r10, [r14 + WsRecDesc.seg_off + rcx*8] ; file_off
+    push rcx
+    push r8
+    push r9
+.pl0_rd:
+    test rdx, rdx
+    jz .pl0_rd_ok
+    push rdi
+    push rdx
+    push r10
+    mov rsi, rdi                    ; buf
+    mov edi, r9d                    ; fd
+    mov eax, HY41_SYS_pread64
+    syscall
+    pop r10
+    pop rdx
+    pop rdi
+    cmp rax, -HY41_EINTR
+    je .pl0_rd
+    test rax, rax
+    jle .pl0_rd_err
+    add rdi, rax
+    add r10, rax
+    sub rdx, rax
+    jmp .pl0_rd
+.pl0_rd_err:
+    pop r9
+    pop r8
+    pop rcx
+    jmp .err_ws
+.pl0_rd_ok:
+    pop r9
+    pop r8
+    pop rcx
+.pl0_seg_nx:
+    inc ecx
+    jmp .pl0_seg
+.pl0_mark:
+    lea rdi, [rbx + Hy41Ctx.ws]
+    mov esi, r13d
+    mov edx, r13d
+    call ws_preload_host
+    test eax, eax
+    js .err_ws
+    inc r13d
+    jmp .pl0_lp
 
 .init_ws1:
     ; Optional Card 1 WsEngine when pp2 == 1
