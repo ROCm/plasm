@@ -24,7 +24,7 @@ BUILD       := build
 ENGINE_BIN  := $(BUILD)/plasm-qwen38-stq
 
 Q38_K       := k_q38_embed_q8 k_q38_q8_gemv k_q38_hc_ops \
-               k_q38_gdn_ops k_q38_attn_ops k_q38_moe_ops
+               k_q38_gdn_ops k_q38_attn_ops k_q38_moe_ops k_q38_moe_prep_res
 STQ_K       := k_stq_spec1_n64_fast k_stq_spec1_n80_fast k_stq_spec1_n96_fast \
                k_stq_spec1_n80_wmma_pf k_stq_split_reduce \
                k_stq_pair1_moe_gu k_stq_pair1_moe_dn \

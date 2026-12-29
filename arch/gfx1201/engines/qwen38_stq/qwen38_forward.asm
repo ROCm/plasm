@@ -29,9 +29,12 @@ default rel
 %include "qwen38_engine.inc"
 
 %define F_GTT_COHERENT      0xA6000002
+%define F_GTT_NC            0xA0000002
 %define F_GTT_EXEC          0xE6000002
 %ifdef GFX1151
-%define F_GPU_BUF           0xA6000002
+; Non-coherent GTT (MTYPE_NC): full L1/L2/MALL caching on Strix Halo APU
+; (CPU writes to ple_emb_va are followed by GL2_INV barrier=3 on k_embed_q8)
+%define F_GPU_BUF           0xA0000002
 %else
 %define F_GPU_BUF           0xB0000001
 %endif
@@ -84,6 +87,9 @@ blob_attn_ops_sz        equ $ - blob_attn_ops
 align 256
 blob_moe_ops:           incbin "build/k_q38_moe_ops.bin"
 blob_moe_ops_sz         equ $ - blob_moe_ops
+align 256
+blob_moe_prep_res:      incbin "build/k_q38_moe_prep_res.bin"
+blob_moe_prep_res_sz    equ $ - blob_moe_prep_res
 align 256
 blob_had128_suh:        incbin "build/k_dsv41_had128_suh_batch.bin"
 blob_had128_suh_sz      equ $ - blob_had128_suh
@@ -203,7 +209,72 @@ section .text
 global q38_ctx_init
 global q38_ctx_fini
 global q38_forward_batch
+global q38_forward_verify
+global q38_prefill_prompt
+global q38_ring_commit
 global q38_mtp_draft
+global q38_prof_reset
+
+; ============================================================================
+; Phase profiler (active only when ctx.debug_stats != 0)
+; Buckets: 0=ple_io, 1=ple_gpu, 2=hc, 3=gdn_lin, 4=gdn_core, 5=attn_lin,
+;          6=attn_core, 7=router_sh, 8=moe_sync_ws, 9=moe_gpu, 10=lm_head, 11=embed
+; ============================================================================
+q38_prof_reset:
+    mov qword [rdi + Q38Ctx.prof_t0], 0
+    xor eax, eax
+    lea rdi, [rdi + Q38Ctx.prof_ns]
+    mov ecx, 12
+    rep stosq
+    ret
+
+prof_now_ns:
+    sub rsp, 24
+    mov edi, Q38_CLOCK_MONOTONIC
+    lea rsi, [rsp]
+    mov eax, Q38_SYS_clock_gettime
+    syscall
+    mov rax, [rsp]
+    imul rax, rax, 1000000000
+    add rax, [rsp + 8]
+    add rsp, 24
+    ret
+
+; prof_mark(ctx [rdi]) - sets ctx.prof_t0 when debug_stats != 0
+prof_mark:
+    cmp dword [rdi + Q38Ctx.debug_stats], 0
+    je .done
+    push rdi
+    call prof_now_ns
+    pop rdi
+    mov [rdi + Q38Ctx.prof_t0], rax
+.done:
+    ret
+
+; prof_acc(ctx [rdi], bucket [esi], do_sync [edx])
+prof_acc:
+    cmp dword [rdi + Q38Ctx.debug_stats], 0
+    je .done
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12d, esi
+    test edx, edx
+    jz .no_sync
+    call kfd_kick
+    call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
+.no_sync:
+    call prof_now_ns
+    mov rcx, [rbx + Q38Ctx.prof_t0]
+    mov [rbx + Q38Ctx.prof_t0], rax
+    sub rax, rcx
+    add [rbx + Q38Ctx.prof_ns + r12*8], rax
+    pop r12
+    pop rbx
+.done:
+    ret
 
 ; ============================================================================
 ; Internal: next_karg(ctx [rdi]) -> rax (256-byte zeroed kernarg VA)
@@ -306,13 +377,13 @@ dispatch_q8_lin:
     mov [rax + 0x38], r8d           ; out_scale
     mov [rax + 0x3C], edx           ; act_mode
 
-    ; grid_x = ((N + 3) / 4) * ((B + 3) / 4) * 128
+    ; grid_x = ((N + 3) / 4) * ((B + 31) / 32) * 128
     mov edx, r15d
     add edx, 3
     shr edx, 2
     mov ecx, r11d
-    add ecx, 3
-    shr ecx, 2
+    add ecx, 31
+    shr ecx, 5
     imul edx, ecx
     shl edx, 7
 
@@ -321,6 +392,10 @@ dispatch_q8_lin:
     mov ecx, 128
     xor r8d, r8d
     mov r9d, 1
+    cmp r14, [rbx + Q38Ctx.ple_emb_va]
+    jne .q8_enq
+    mov r9d, 3                      ; GL2_INV for freshly CPU-written PLE embeddings
+.q8_enq:
     call kfd_enqueue
 
     pop r15
@@ -373,17 +448,38 @@ dispatch_stq_lin:
     cmp r10d, 4
     ja .use_wmma
 
-    ; --- Decode / narrow path: k_stq_spec1_n{80,96,64}_fast ---
+    ; --- Decode / narrow path (B <= 4): k_stq_spec1_n{80,96,64}_fast (+ dynamic split_k) ---
+    ; Pick split_k to saturate CUs on skinny decode projections:
+    ;   N <= 640 & K >= 2560 -> split_k = 4; N == 2560 & K >= 2560 -> split_k = 2; else 1
+    mov r11d, 1                     ; split_k = 1
+    cmp ebp, 2560
+    jb .sk_ok
+    cmp r15d, 640
+    ja .sk_chk2560
+    mov r11d, 4
+    jmp .sk_ok
+.sk_chk2560:
+    cmp r15d, 2560
+    jne .sk_ok
+    mov r11d, 2
+.sk_ok:
     push r8
     push r9
     push r10
+    push r11
     mov rdi, rbx
     call next_karg
+    pop r11                         ; split_k
     pop r10                         ; B
     pop r9                          ; mask
     pop r8                          ; mult
 
-    mov [rax + 0x00], r13           ; out_f32
+    mov rcx, r13                    ; out_f32 (direct if split_k == 1)
+    cmp r11d, 1
+    je .sk_dst_ok
+    mov rcx, [rbx + Q38Ctx.split_buf_va]
+.sk_dst_ok:
+    mov [rax + 0x00], rcx
     mov rcx, [r12 + Q38StqLin.trellis_va]
     mov [rax + 0x08], rcx
     mov [rax + 0x10], r14           ; x_f32
@@ -404,7 +500,10 @@ dispatch_stq_lin:
     mov dword [rax + 0x44], SPEC1_WIN_W15
     mov ecx, [r12 + Q38StqLin.tile_order]
     mov [rax + 0x48], ecx           ; flags
-    mov dword [rax + 0x4C], 1       ; split_k = 1
+    mov [rax + 0x4C], r11d          ; split_k
+    imul ecx, r15d, 4
+    imul ecx, r10d                  ; split_out_stride = B * N * 4
+    mov [rax + 0x50], ecx
     mov dword [rax + 0x54], 1       ; n_groups = 1
 
     ; Pick fast kernel by n_rate
@@ -419,13 +518,50 @@ dispatch_stq_lin:
     jne .enq_fast
     mov rdi, [rbx + Q38Ctx.k_spec1_n64_fast]
 .enq_fast:
-    ; grid_x = (N / 128) * 256
+    ; grid_x = split_k * (N / 128) * 256
     mov edx, r15d
     shr edx, 7
+    imul edx, r11d
     shl edx, 8
+    push r10
+    push r11
     mov rsi, rax
     mov ecx, 256
     mov r8d, 4096
+    mov r9d, 1
+    call kfd_enqueue
+    pop r11
+    pop r10
+
+    cmp r11d, 1
+    je .done
+
+    ; Reduce split_k partials from split_buf_va -> out_va (r13)
+    push r10
+    push r11
+    mov rdi, rbx
+    call next_karg
+    pop r11                         ; n_splits
+    pop r10                         ; B
+    mov [rax + 0x00], r13           ; out_f32
+    mov rcx, [rbx + Q38Ctx.split_buf_va]
+    mov [rax + 0x08], rcx           ; partial_f32
+    mov edx, r15d
+    imul edx, r10d                  ; total_elems = B * N
+    mov [rax + 0x10], edx
+    mov [rax + 0x14], r11d          ; n_splits
+    mov ecx, edx
+    shl ecx, 2                      ; split_stride_bytes = B * N * 4
+    mov [rax + 0x18], ecx
+    mov dword [rax + 0x1C], 0       ; flags = 0 (overwrite)
+    ; grid_x = ((total_elems + 1023) / 1024) * 256
+    add edx, 1023
+    shr edx, 10
+    shl edx, 8
+    mov rdi, [rbx + Q38Ctx.k_split_reduce]
+    mov rsi, rax
+    mov ecx, 256
+    xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
     jmp .done
@@ -582,6 +718,7 @@ dispatch_hc_read:
 .skip_inj:
 
     ; 3. hc_down: hc_down[B, 320] = silu(0.25 * (x_n4 @ hc.down))
+    ; Note: hc_inject and hc_down both read x_n4 independently; barrier=1 on hc_norm already flushed x_n4.
     mov rdi, rbx
     lea rsi, [r12 + Q38HcGpu.down]
     mov rdx, [rbx + Q38Ctx.hc_down_va]
@@ -755,6 +892,7 @@ q38_ctx_init:
     UP_K k_gdn_ops,         gdn_ops
     UP_K k_attn_ops,        attn_ops
     UP_K k_moe_ops,         moe_ops
+    UP_K k_moe_prep_res,    moe_prep_res
     UP_K k_had128_suh,      had128_suh
     UP_K k_spec1_n64_fast,  spec1_n64_fast
     UP_K k_spec1_n80_fast,  spec1_n80_fast
@@ -826,17 +964,48 @@ q38_ctx_init:
     mov eax, [rbx + Q38Ctx.weights + Q38Weights.mtp + Q38MtpGpu.present]
     mov [rbx + Q38Ctx.mtp_active], eax
 
-    ; 5. Allocate persistent State Arena (GDN conv/ssm + PLE conv + KV + QSA idx)
+    ; Configure speculative MTP depth & O(1) state ring slots (1 when off, else depth+1)
+    xor eax, eax
+    cmp dword [rbx + Q38Ctx.mtp_active], 0
+    je .mtp_d_ok
+    mov eax, [r12 + Q38InitCfg.mtp_depth]
+    cmp eax, 3
+    jbe .mtp_d_ok
+    mov eax, 3
+.mtp_d_ok:
+    mov [rbx + Q38Ctx.mtp_depth], eax
+    inc eax
+    mov [rbx + Q38Ctx.ring_n], eax
+    mov dword [rbx + Q38Ctx.ring_cur], 0
+
+    ; Upload resident expert VA & meta tables to GPU for zero-sync k_q38_moe_prep_res
+    cmp dword [rbx + Q38Ctx.weights + Q38Weights.resident_experts], 0
+    je .skip_res_tbl
+    mov rdi, ((Q38_TOTAL_EXPERT_RECS * 24 + 4095) & ~4095)
+    mov esi, F_GPU_BUF
+    call kfd_alloc
+    test rax, rax
+    jz .err_kfd
+    add qword [rbx + Q38Ctx.ctx_gpu_bytes], ((Q38_TOTAL_EXPERT_RECS * 24 + 4095) & ~4095)
+    mov [rbx + Q38Ctx.res_exp_va_gpu], rax
+    mov rdi, rax
+    mov rsi, [rbx + Q38Ctx.weights + Q38Weights.exp_res_va_ptr]
+    mov rcx, Q38_TOTAL_EXPERT_RECS
+    rep movsq
+    mov [rbx + Q38Ctx.res_exp_meta_gpu], rdi
+    mov rsi, [rbx + Q38Ctx.weights + Q38Weights.exp_meta_ptr]
+    mov rcx, (Q38_TOTAL_EXPERT_RECS * 2)
+    rep movsq
+.skip_res_tbl:
+
+    ; 5. Allocate persistent State Arena (ring_n slots of GDN conv/ssm + PLE conv + KV + QSA idx)
     mov r13d, [rbx + Q38Ctx.max_seq] ; max_seq
-    ; Sizes:
-    ;   gdn_conv  = 36 * 3 * 10240 * 4 = 4,423,680
-    ;   gdn_ssm   = 36 * 48 * 128 * 128 * 4 = 113,246,208
-    ;   ple_conv  = 9 * 10240 * 4 = 368,640
-    ;   kv_k      = 13 * 2 * max_seq * 512 = 13312 * max_seq
-    ;   kv_v      = 13 * 2 * max_seq * 512 = 13312 * max_seq
-    ;   idx_k_raw = 13 * max_seq * 512 = 6656 * max_seq
-    ;   idx_k_pool= 13 * (max_seq/4) * 256 = 832 * max_seq
-    mov r14, 120000000              ; ~118 MiB for GDN+PLE + slack
+    mov qword [rbx + Q38Ctx.gdn_conv_ring_stride], (36 * 3 * 10240 * 4)
+    mov qword [rbx + Q38Ctx.gdn_ssm_ring_stride],  (36 * 48 * 128 * 128 * 4)
+    mov qword [rbx + Q38Ctx.ple_conv_ring_stride], (9 * 10240 * 4)
+
+    mov eax, [rbx + Q38Ctx.ring_n]
+    imul r14, rax, 120000000        ; ring_n * ~118 MiB for GDN+PLE + slack
     mov rax, r13
     imul rax, rax, 34112            ; 13312+13312+6656+832 = 34112 B/pos
     add r14, rax
@@ -860,16 +1029,19 @@ q38_ctx_init:
 
     mov rax, [rbx + Q38Ctx.state_arena_va]
     mov [rsp + 0], rax
+    mov eax, [rbx + Q38Ctx.ring_n]
+    imul rsi, rax, (36 * 3 * 10240 * 4)
     lea rdi, [rbx + Q38Ctx.gdn_conv_va]
-    mov rsi, (36 * 3 * 10240 * 4)
     lea rdx, [rsp + 0]
     call bump_va
+    mov eax, [rbx + Q38Ctx.ring_n]
+    imul rsi, rax, (36 * 48 * 128 * 128 * 4)
     lea rdi, [rbx + Q38Ctx.gdn_ssm_va]
-    mov rsi, (36 * 48 * 128 * 128 * 4)
     lea rdx, [rsp + 0]
     call bump_va
+    mov eax, [rbx + Q38Ctx.ring_n]
+    imul rsi, rax, (9 * 10240 * 4)
     lea rdi, [rbx + Q38Ctx.ple_conv_va]
-    mov rsi, (9 * 10240 * 4)
     lea rdx, [rsp + 0]
     call bump_va
 
@@ -895,8 +1067,8 @@ q38_ctx_init:
     lea rdx, [rsp + 0]
     call bump_va
 
-    ; 6. Allocate Activation Scratch Arena (64 MiB + B * max_seq bytes for QSA scores)
-    mov r14, (64 * 1024 * 1024)
+    ; 6. Allocate Activation Scratch Arena (164 MiB + B * max_seq bytes for QSA scores)
+    mov r14, (164 * 1024 * 1024)
     mov rax, r13
     imul rax, rax, Q38_MAX_PF_CHUNK ; B * (max_seq / 4) * 4 = B * max_seq
     add r14, rax
@@ -951,13 +1123,13 @@ q38_ctx_init:
     BUMP_ACT sh_down_va,      (Q38_MAX_PF_CHUNK * 10240)
     BUMP_ACT moe_mid_va,      (Q38_MAX_PF_CHUNK * 10 * 2560)
     BUMP_ACT moe_dn_slot_va,  (Q38_MAX_PF_CHUNK * 10 * 10240)
-    BUMP_ACT split_buf_va,    (8 * 49152)
+    BUMP_ACT split_buf_va,    (8 * 4 * 49152)
     BUMP_ACT logits_va,       (Q38_VOCAB * 4)
-    BUMP_ACT head_scores_va,  (Q38_HEAD_CHUNKS * 4)
-    BUMP_ACT head_hot_va,     (Q38_HEAD_SCREEN_H * 4)
-    BUMP_ACT head_pval_va,    (Q38_HEAD_SCREEN_H * 4)
-    BUMP_ACT head_pidx_va,    (Q38_HEAD_SCREEN_H * 4)
-    BUMP_ACT mtp_xhc_save_va, 40960
+    BUMP_ACT head_scores_va,  (8 * Q38_HEAD_CHUNKS * 4)
+    BUMP_ACT head_hot_va,     (8 * Q38_HEAD_SCREEN_H * 4)
+    BUMP_ACT head_pval_va,    (8 * Q38_HEAD_SCREEN_H * 4)
+    BUMP_ACT head_pidx_va,    (8 * Q38_HEAD_SCREEN_H * 4)
+    BUMP_ACT mtp_xhc_save_va, (8 * 40960)
     BUMP_ACT mtp_en_va,       10240
     BUMP_ACT mtp_hn_va,       40960
 
@@ -1110,23 +1282,91 @@ run_moe_routed:
     push r13
     push r14
     push r15
-    sub rsp, 10800
+    sub rsp, 14896
     ; Stack locals (all cleanly aligned, zero heap alloc):
     ;   [rsp+0]     u32 rec_ids[512]     (2048 B)
     ;   [rsp+2048]  u64 base_vas[512]    (4096 B)
     ;   [rsp+6144]  u32 exp_to_u[512]    (2048 B, 0xFFFFFFFF = unseen)
     ;   [rsp+8192]  u32 u_exp[512]       (2048 B)
     ;   [rsp+10240] u32 n_uniq, [rsp+10244] u32 L, [rsp+10248] u32 B, [rsp+10256] Q38LayerGpu* lgpu
+    ;   [rsp+10264] u32 n_work
+    ;   [rsp+10304] u32 raw_cnt[512]     (2048 B, pre-split expert counts)
+    ;   [rsp+12352] u32 raw_off[512]     (2048 B, pre-split expert offsets)
     mov rbx, rdi                    ; ctx
     mov [rsp + 10256], rsi          ; lgpu
     mov [rsp + 10244], edx          ; L
     mov [rsp + 10248], ecx          ; B
+    mov r12, [rbx + Q38Ctx.gtt_hs_va]
 
+    ; --- ZERO-SYNC GPU FAST PATH: 100% resident AND B <= 4 ---
+    cmp dword [rbx + Q38Ctx.weights + Q38Weights.ws_active], 0
+    jne .host_sync_prep
+    cmp ecx, 4
+    ja .host_sync_prep
+
+    mov rdi, rbx
+    mov esi, 7
+    mov edx, 1
+    call prof_acc
+
+    mov rbp, [rsp + 10256]          ; Q38LayerGpu* lgpu
+    mov rdi, rbx
+    call next_karg
+    lea rcx, [r12 + Q38_HS_TOPK_IDS_OFF]
+    mov [rax + 0x00], rcx
+    mov edx, [rsp + 10244]          ; L
+    shl rdx, 12                     ; L * 512 * 8
+    add rdx, [rbx + Q38Ctx.res_exp_va_gpu]
+    mov [rax + 0x08], rdx           ; res_va_layer
+    mov edx, [rsp + 10244]          ; L
+    shl rdx, 13                     ; L * 512 * 16
+    add rdx, [rbx + Q38Ctx.res_exp_meta_gpu]
+    mov [rax + 0x10], rdx           ; meta_layer
+    mov rcx, [rbp + Q38LayerGpu.exp_g_suh_va]
+    mov [rax + 0x18], rcx
+    mov rcx, [rbp + Q38LayerGpu.exp_g_svh_va]
+    mov [rax + 0x20], rcx
+    mov rcx, [rbp + Q38LayerGpu.exp_u_suh_va]
+    mov [rax + 0x28], rcx
+    mov rcx, [rbp + Q38LayerGpu.exp_u_svh_va]
+    mov [rax + 0x30], rcx
+    mov rcx, [rbp + Q38LayerGpu.exp_d_suh_va]
+    mov [rax + 0x38], rcx
+    mov rcx, [rbp + Q38LayerGpu.exp_d_svh_va]
+    mov [rax + 0x40], rcx
+    lea rcx, [r12 + Q38_HS_MOE_GPTRS_OFF]
+    mov [rax + 0x48], rcx           ; hs_moe_base
+    mov ecx, [rsp + 10248]          ; B
+    mov [rax + 0x50], ecx
+    imul r15d, ecx, Q38_TOPK        ; max_u = B * 10
+    mov [rax + 0x54], r15d
+    mov rdi, [rbx + Q38Ctx.k_moe_prep_res]
+    mov rsi, rax
+    mov edx, 32
+    mov ecx, 32
+    mov r8d, 512
+    mov r9d, 1
+    call kfd_enqueue
+
+    mov rdi, rbx
+    mov esi, 8
+    mov edx, 1
+    call prof_acc
+
+    mov r14d, [rbp + Q38LayerGpu.exp_tile_order]
+    or r14d, [rbp + Q38LayerGpu.exp_win_flags]
+    jmp .b14_moe_dispatch
+
+.host_sync_prep:
     ; Sync so topk_ids[B, 10] & topk_w[B, 10] are visible in GTT handshake
     call kfd_kick
     call kfd_sync
     test rax, rax
     js kfd_batch_abort
+    mov rdi, rbx
+    mov esi, 7
+    xor edx, edx
+    call prof_acc
 
     ; Clear exp_to_u[0..511] = 0xFFFFFFFF
     lea rdi, [rsp + 6144]
@@ -1137,11 +1377,11 @@ run_moe_routed:
     ; Pass 1: count occurrences & build unique expert list u = 0..n_uniq-1
     mov r12, [rbx + Q38Ctx.gtt_hs_va]
     lea r13, [r12 + Q38_HS_TOPK_IDS_OFF] ; u32[B * 10]
-    lea r14, [r12 + Q38_HS_MOE_UCNT_OFF] ; u32[512] uniq_cnt
-    xor r15d, r15d                  ; n_uniq = 0
+    lea r14, [rsp + 10304]               ; u32[512] raw_cnt
+    xor r15d, r15d                       ; n_uniq = 0
     mov ebp, [rsp + 10248]
-    imul ebp, ebp, Q38_TOPK         ; total_pairs = B * 10
-    xor ecx, ecx                    ; p = 0..total_pairs-1
+    imul ebp, ebp, Q38_TOPK              ; total_pairs = B * 10
+    xor ecx, ecx                         ; p = 0..total_pairs-1
 .dedup_lp:
     cmp ecx, ebp
     jae .dedup_done
@@ -1158,7 +1398,7 @@ run_moe_routed:
     shl r8d, 9
     add r8d, eax
     mov [rsp + 0 + rdx*4], r8d      ; rec_ids[u]
-    mov dword [r14 + rdx*4], 0      ; uniq_cnt[u] = 0
+    mov dword [r14 + rdx*4], 0      ; raw_cnt[u] = 0
     inc r15d
 .seen_u:
     inc dword [r14 + rdx*4]
@@ -1167,8 +1407,8 @@ run_moe_routed:
 .dedup_done:
     mov [rsp + 10240], r15d         ; n_uniq
 
-    ; Compute uniq_off[u] prefix sum + fill tok_list & slot_list (for WMMA prefill)
-    lea r8, [r12 + Q38_HS_MOE_UOFF_OFF]
+    ; Compute raw_off[u] prefix sum + fill tok_list & slot_list (for WMMA prefill)
+    lea r8, [rsp + 12352]           ; raw_off[512]
     xor eax, eax                    ; running off
     xor ecx, ecx
 .off_lp:
@@ -1180,16 +1420,12 @@ run_moe_routed:
     jmp .off_lp
 .off_done:
 
-    ; Populate tok_list & slot_list (and reset/re-count via temporary cursor in ucnt? No, use stack/re-derive)
-    ; Even cleaner: copy uniq_off -> temp cursor, scatter (tok, slot)
-    ; For B=1, uniq_mask[u] = 1, uniq_slots[u] = slot For B>1, scatter tok_list & slot_list
-    cmp dword [rsp + 10248], 1
-    je .fill_b1_masks
+    cmp dword [rsp + 10248], 4
+    jbe .fill_b14_masks
 
-    ; Scatter (tok, slot) for B > 1
+    ; Scatter (tok, slot) for B > 4 (WMMA prefill)
     lea r9, [r12 + Q38_HS_MOE_TLIST_OFF]
     lea r10, [r12 + Q38_HS_MOE_SLIST_OFF]
-    ; Save uniq_cnt in place; zero temporarily while scattering? No, just use uoff[u] and restore
     xor ecx, ecx                    ; b = 0..B-1
 .sc_b:
     cmp ecx, [rsp + 10248]
@@ -1222,101 +1458,172 @@ run_moe_routed:
     inc ecx
     jmp .sc_r_lp
 
-.fill_b1_masks:
-    ; B == 1: ucnt holds uniq_mask (= 1), uoff holds uniq_slots (= slot 0..9)
+.fill_b14_masks:
+    ; B <= 4 (decode / MTP verify): ucnt holds 8-bit uniq_mask, uoff holds 4-bit nibbles uniq_slots
+    lea r14, [r12 + Q38_HS_MOE_UCNT_OFF]
+    lea r8,  [r12 + Q38_HS_MOE_UOFF_OFF]
+    xor ecx, ecx
+.b14_clr:
+    cmp ecx, r15d
+    jae .b14_clr_done
+    mov dword [r14 + rcx*4], 0
+    mov dword [r8 + rcx*4], 0
+    inc ecx
+    jmp .b14_clr
+.b14_clr_done:
+    xor ecx, ecx                    ; b = 0..B-1
+.b14_b_lp:
+    cmp ecx, [rsp + 10248]
+    jae .resolve_vas
     xor edx, edx                    ; slot = 0..9
-.b1_m_lp:
-    mov eax, [r13 + rdx*4]
+.b14_s_lp:
+    imul eax, ecx, Q38_TOPK
+    add eax, edx
+    mov eax, [r13 + rax*4]
     and eax, 511
     mov r11d, [rsp + 6144 + rax*4]  ; u
-    mov dword [r14 + r11*4], 1      ; mask = bit 0
-    mov [r8 + r11*4], edx           ; nibble 0 = slot
+    mov eax, 1
+    shl eax, cl                     ; 1 << b
+    or [r14 + r11*4], eax
+    mov eax, edx                    ; slot
+    push rcx
+    shl ecx, 2                      ; b * 4
+    shl eax, cl                     ; slot << (b * 4)
+    pop rcx
+    or [r8 + r11*4], eax
     inc edx
     cmp edx, Q38_TOPK
-    jb .b1_m_lp
+    jb .b14_s_lp
+    inc ecx
+    jmp .b14_b_lp
 
     ; --- Resolve all n_uniq expert base VAs (Resident OR strict 2-hop WsEngine) ---
 .resolve_vas:
+    ; For prefill (B > 4), request FORCE_VRAM | ALLOW_DIRECT_GTT so Layer L's
+    ; experts promote immediately to Pool A VRAM on chunk 0 and stay 100% hot
+    ; in VRAM across all remaining chunks in Layer-Major prefill!
+    mov ebp, WS_FLAG_ALLOW_DIRECT_GTT
+    cmp dword [rsp + 10248], 4
+    jbe .ws_fl_ok
+    mov ebp, (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_FORCE_VRAM)
+.ws_fl_ok:
     lea rdi, [rbx + Q38Ctx.weights]
     lea rsi, [rsp + 0]              ; rec_ids[n_uniq]
     mov edx, r15d
-    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    mov ecx, ebp
     call q38_weights_prefetch_batch
 
     lea rdi, [rbx + Q38Ctx.weights]
     lea rsi, [rsp + 0]
     mov edx, r15d
-    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    mov ecx, ebp
     lea r8, [rsp + 2048]            ; base_vas[n_uniq]
     call q38_weights_resolve_batch
     test eax, eax
     js .done
 
-    ; Fill GPU pointer & rate arrays in GTT handshake for u = 0..n_uniq-1
+    ; Fill GPU pointer, rate, and work-item arrays in GTT handshake.
+    ; For B > 1 PAIR1 WMMA, split any expert with raw_cnt[u] > 64 into <= 64-row work items!
     mov rbp, [rsp + 10256]          ; Q38LayerGpu* lgpu
     mov r8, [rbx + Q38Ctx.weights + Q38Weights.exp_meta_ptr]
     xor ecx, ecx                    ; u = 0..n_uniq-1
+    xor r14d, r14d                  ; w = work item index (0..n_work-1)
 .fill_u:
     cmp ecx, r15d
     jae .fill_u_done
+    ; Determine split count: 1 for B<=4 or SPEC1, else ceil(raw_cnt[u] / 64)
+    mov eax, 1                      ; rem (sentinel for non-split path)
+    xor esi, esi                    ; cur_off
+    cmp dword [rsp + 10248], 4
+    jbe .fill_w_lp
+    cmp dword [rbp + Q38LayerGpu.exp_fmt], Q38_FMT_SPEC1
+    je .fill_w_lp
+    mov eax, [rsp + 10304 + rcx*4]  ; rem = raw_cnt[u]
+    mov esi, [rsp + 12352 + rcx*4]  ; cur_off = raw_off[u]
+.fill_w_lp:
+    ; chunk = min(rem, 64)
+    mov edi, eax
+    cmp edi, 64
+    jbe .chk_ok
+    mov edi, 64
+.chk_ok:
     mov r9d, [rsp + 0 + rcx*4]      ; rec_id
     shl r9, 4
     add r9, r8                      ; Q38ExpMeta*
     mov r10, [rsp + 2048 + rcx*8]   ; base_va
 
     ; gate_va = base_va, up_va = base_va + up_dst_off, dn_va = base_va + dn_dst_off
-    mov [r12 + Q38_HS_MOE_GPTRS_OFF + rcx*8], r10
-    mov eax, [r9 + Q38ExpMeta.up_dst_off]
-    lea r11, [r10 + rax]
-    mov [r12 + Q38_HS_MOE_UPTRS_OFF + rcx*8], r11
-    mov eax, [r9 + Q38ExpMeta.dn_dst_off]
-    lea r11, [r10 + rax]
-    mov [r12 + Q38_HS_MOE_DPTRS_OFF + rcx*8], r11
+    mov [r12 + Q38_HS_MOE_GPTRS_OFF + r14*8], r10
+    mov edx, [r9 + Q38ExpMeta.up_dst_off]
+    lea r11, [r10 + rdx]
+    mov [r12 + Q38_HS_MOE_UPTRS_OFF + r14*8], r11
+    mov edx, [r9 + Q38ExpMeta.dn_dst_off]
+    lea r11, [r10 + rdx]
+    mov [r12 + Q38_HS_MOE_DPTRS_OFF + r14*8], r11
 
     ; Rates gate_n, up_n, dn_n
-    movzx eax, word [r9 + Q38ExpMeta.gate_n]
-    mov [r12 + Q38_HS_MOE_GN_OFF + rcx*4], eax
-    movzx eax, word [r9 + Q38ExpMeta.up_n]
-    mov [r12 + Q38_HS_MOE_UN_OFF + rcx*4], eax
-    movzx eax, word [r9 + Q38ExpMeta.dn_n]
-    mov [r12 + Q38_HS_MOE_DN_OFF + rcx*4], eax
+    movzx edx, word [r9 + Q38ExpMeta.gate_n]
+    mov [r12 + Q38_HS_MOE_GN_OFF + r14*4], edx
+    movzx edx, word [r9 + Q38ExpMeta.up_n]
+    mov [r12 + Q38_HS_MOE_UN_OFF + r14*4], edx
+    movzx edx, word [r9 + Q38ExpMeta.dn_n]
+    mov [r12 + Q38_HS_MOE_DN_OFF + r14*4], edx
 
     ; Scale pointers for expert e = u_exp[u] (fp16: 2560 -> 5120 B, 640 -> 1280 B)
-    mov eax, [rsp + 8192 + rcx*4]   ; e
-    imul r10, rax, 5120             ; e * 2560 * 2
-    imul r11, rax, 1280             ; e * 640 * 2
+    mov edx, [rsp + 8192 + rcx*4]   ; e
+    imul r10, rdx, 5120
+    imul r11, rdx, 1280
     mov rdx, [rbp + Q38LayerGpu.exp_g_suh_va]
     add rdx, r10
-    mov [r12 + Q38_HS_MOE_GSUH_OFF + rcx*8], rdx
+    mov [r12 + Q38_HS_MOE_GSUH_OFF + r14*8], rdx
     mov rdx, [rbp + Q38LayerGpu.exp_g_svh_va]
     add rdx, r11
-    mov [r12 + Q38_HS_MOE_GSVH_OFF + rcx*8], rdx
+    mov [r12 + Q38_HS_MOE_GSVH_OFF + r14*8], rdx
     mov rdx, [rbp + Q38LayerGpu.exp_u_suh_va]
     add rdx, r10
-    mov [r12 + Q38_HS_MOE_USUH_OFF + rcx*8], rdx
+    mov [r12 + Q38_HS_MOE_USUH_OFF + r14*8], rdx
     mov rdx, [rbp + Q38LayerGpu.exp_u_svh_va]
     add rdx, r11
-    mov [r12 + Q38_HS_MOE_USVH_OFF + rcx*8], rdx
+    mov [r12 + Q38_HS_MOE_USVH_OFF + r14*8], rdx
     mov rdx, [rbp + Q38LayerGpu.exp_d_suh_va]
     add rdx, r11
-    mov [r12 + Q38_HS_MOE_DSUH_OFF + rcx*8], rdx
+    mov [r12 + Q38_HS_MOE_DSUH_OFF + r14*8], rdx
     mov rdx, [rbp + Q38LayerGpu.exp_d_svh_va]
     add rdx, r10
-    mov [r12 + Q38_HS_MOE_DSVH_OFF + rcx*8], rdx
+    mov [r12 + Q38_HS_MOE_DSVH_OFF + r14*8], rdx
+
+    ; Write work-item UCNT/UOFF for B>4 PAIR1 WMMA (B<=4 already set masks/slots!)
+    cmp dword [rsp + 10248], 4
+    jbe .fill_w_nx
+    cmp dword [rbp + Q38LayerGpu.exp_fmt], Q38_FMT_SPEC1
+    je .fill_w_nx
+    mov [r12 + Q38_HS_MOE_UCNT_OFF + r14*4], edi
+    mov [r12 + Q38_HS_MOE_UOFF_OFF + r14*4], esi
+.fill_w_nx:
+    inc r14d
+    add esi, edi
+    sub eax, edi
+    jnz .fill_w_lp
 
     inc ecx
     jmp .fill_u
 .fill_u_done:
+    mov [rsp + 10264], r14d         ; n_work
+    mov rdi, rbx
+    mov esi, 8
+    xor edx, edx
+    call prof_acc
 
     ; Compute kernel flags: bit0 = tile_order, bits 2:1 = exp_win_flags
     mov r14d, [rbp + Q38LayerGpu.exp_tile_order]
     or r14d, [rbp + Q38LayerGpu.exp_win_flags]
 
-    ; --- Branch: B==1 decode vs B>1 prefill, PAIR1 vs SPEC1 ---
-    cmp dword [rsp + 10248], 1
+    ; --- Branch: B<=4 decode/verify vs B>4 prefill, PAIR1 vs SPEC1 ---
+    cmp dword [rsp + 10248], 4
     ja .moe_prefill
 
-    ; ===== B == 1 DECODE =====
+    ; ===== B = 1..4 DECODE / MTP VERIFY (single-read dedup + split_u=2) =====
+.b14_moe_dispatch:
     ; 1. GU kernel (k_pair1_moe_gu OR k_spec1_moe_gu — identical 128B kernarg ABI)
     mov rdi, rbx
     call next_karg
@@ -1357,19 +1664,23 @@ run_moe_routed:
     mov dword [rax + 0x70], Q38_TOPK
     mov [rax + 0x74], r14d          ; flags
     mov dword [rax + 0x78], 0       ; swiglu_limit = 0 (unclamped)
-    ; grid_x = n_uniq * (640/128) * 256 = n_uniq * 5 * 256
+    ; grid_x = r15d * (640/128) * 256
     imul edx, r15d, 5
     shl edx, 8
     mov rsi, rax
     mov ecx, 256
     mov r8d, 4096
-    mov r9d, 3                      ; barrier=3 (GL2_INV for fresh Pool B/A writes)
+    mov r9d, 1
+    cmp dword [rbx + Q38Ctx.weights + Q38Weights.ws_active], 0
+    je .b1_gu_bar_ok
+    mov r9d, 3                      ; GL2_INV only when WsEngine copied fresh Pool B/A bytes
+.b1_gu_bar_ok:
     call kfd_enqueue
 
-    ; 2. DN kernel (k_pair1_moe_dn OR k_spec1_moe_dn -> pre-reduced sub_out_va[2560])
+    ; 2. DN kernel with split_u=2 -> split_buf_va -> k_stq_split_reduce -> sub_out_va[B, 2560]
     mov rdi, rbx
     call next_karg
-    mov rcx, [rbx + Q38Ctx.sub_out_va]
+    mov rcx, [rbx + Q38Ctx.split_buf_va]
     mov [rax + 0x00], rcx
     mov rcx, [rbx + Q38Ctx.moe_mid_va]
     mov [rax + 0x08], rcx
@@ -1397,16 +1708,42 @@ run_moe_routed:
     mov [rax + 0x48], rcx
     mov dword [rax + 0x50], Q38_MOE_INTER
     mov dword [rax + 0x54], Q38_HIDDEN
-    mov dword [rax + 0x58], 1       ; n_tok = 1
+    mov ecx, [rsp + 10248]
+    mov [rax + 0x58], ecx           ; n_tok = B
     mov dword [rax + 0x5C], Q38_TOPK
-    mov dword [rax + 0x60], 1       ; split_u = 1
+    mov dword [rax + 0x60], 2       ; split_u = 2 (40 WGs saturates Halo/R9700!)
     mov [rax + 0x64], r14d
     mov [rax + 0x68], r15d          ; num_uniq
-    ; grid_x = (2560/128) * 256 = 20 * 256
-    mov edx, (20 * 256)
+    ; grid_x = split_u * (2560/128) * 256 = 40 * 256
+    mov edx, (40 * 256)
     mov rsi, rax
     mov ecx, 256
     mov r8d, 4096
+    mov r9d, 1
+    call kfd_enqueue
+
+    ; Reduce 2 splits -> sub_out_va[B, 2560]
+    mov rdi, rbx
+    call next_karg
+    mov rcx, [rbx + Q38Ctx.sub_out_va]
+    mov [rax + 0x00], rcx
+    mov rcx, [rbx + Q38Ctx.split_buf_va]
+    mov [rax + 0x08], rcx
+    mov edx, [rsp + 10248]
+    imul edx, edx, Q38_HIDDEN       ; total_elems = B * 2560
+    mov [rax + 0x10], edx
+    mov dword [rax + 0x14], 2       ; n_splits = 2
+    mov ecx, edx
+    shl ecx, 2                      ; stride = B * 10240
+    mov [rax + 0x18], ecx
+    mov dword [rax + 0x1C], 0
+    add edx, 1023
+    shr edx, 10
+    shl edx, 8
+    mov rdi, [rbx + Q38Ctx.k_split_reduce]
+    mov rsi, rax
+    mov ecx, 256
+    xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
 
@@ -1420,12 +1757,14 @@ run_moe_routed:
     mov [rax + 0x10], rcx
     mov rcx, [rbx + Q38Ctx.sh_gate_logit_va]
     mov [rax + 0x18], rcx
-    mov dword [rax + 0x28], 1
+    mov ecx, [rsp + 10248]
+    mov [rax + 0x28], ecx           ; B
     mov dword [rax + 0x30], 3       ; mode 3 = moe_shared_tail
     mov dword [rax + 0x34], 0       ; param0 = 0
+    imul edx, ecx, 10
+    shl edx, 8                      ; B * 10 * 256
     mov rdi, [rbx + Q38Ctx.k_moe_ops]
     mov rsi, rax
-    mov edx, (10 * 256)
     mov ecx, 256
     xor r8d, r8d
     mov r9d, 1
@@ -1475,7 +1814,8 @@ run_moe_routed:
     mov dword [rax + 0x80], Q38_TOPK
     mov [rax + 0x84], r14d
     mov dword [rax + 0x88], 0       ; swiglu_limit = 0
-    imul edx, r15d, 5
+    mov edx, [rsp + 10264]          ; n_work
+    imul edx, edx, 5
     shl edx, 8
     mov rdi, [rbx + Q38Ctx.k_pair1_wmma_gu]
     mov rsi, rax
@@ -1515,7 +1855,8 @@ run_moe_routed:
     mov dword [rax + 0x64], Q38_HIDDEN
     mov dword [rax + 0x68], Q38_TOPK
     mov [rax + 0x6C], r14d
-    imul edx, r15d, 20
+    mov edx, [rsp + 10264]          ; n_work
+    imul edx, edx, 20
     shl edx, 8
     mov rdi, [rbx + Q38Ctx.k_pair1_wmma_dn]
     mov rsi, rax
@@ -1703,15 +2044,29 @@ run_moe_routed:
     call kfd_sync
     test rax, rax
     js kfd_batch_abort
+    mov rdi, rbx
+    mov esi, 9
+    xor edx, edx
+    call prof_acc
     lea rdi, [rbx + Q38Ctx.weights]
     lea rsi, [rsp + 0]
     mov edx, r15d
     call q38_weights_unpin_batch
+    mov rdi, rbx
+    mov esi, 8
+    xor edx, edx
+    call prof_acc
+    jmp .done_prof_ok
 
 .done_ok:
+    mov rdi, rbx
+    mov esi, 9
+    mov edx, 1
+    call prof_acc
+.done_prof_ok:
     xor eax, eax
 .done:
-    add rsp, 10800
+    add rsp, 14896
     pop r15
     pop r14
     pop r13
@@ -1762,6 +2117,8 @@ q38_forward_batch:
 .cp_tok_done:
 
     ; Pre-gather PLE embeddings on host (if active) -> upload to ple_emb_va
+    mov rdi, rbx
+    call prof_mark
     cmp dword [rbx + Q38Ctx.ple_active], 0
     je .after_ple_io
     lea rdi, [rbx + Q38Ctx.weights + Q38Weights.ple_table]
@@ -1781,6 +2138,10 @@ q38_forward_batch:
 %ifndef GFX1151
     call kfd_hdp_flush
 %endif
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    call prof_acc
 .after_ple_io:
 
     ; Step 0: Embed lookup -> x_hc_va[B, 4, 2560]
@@ -1807,6 +2168,10 @@ q38_forward_batch:
     xor r8d, r8d
     mov r9d, 3                      ; GL2_INV for fresh host PLE/tok writes
     call kfd_enqueue
+    mov rdi, rbx
+    mov esi, 11
+    mov edx, 1
+    call prof_acc
 
     ; Step 1: 48 Transformer Layers
     mov dword [rsp + 12], 0         ; L = 0
@@ -1815,9 +2180,88 @@ q38_forward_batch:
     cmp r14d, [rbx + Q38Ctx.n_layers]
     jae .layers_finished
 
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, [rsp + 0]              ; B
+    mov ecx, [rsp + 4]              ; pos0
+    call run_one_layer
+    test eax, eax
+    js .ret
+
+    inc dword [rsp + 12]
+    jmp .layer_loop
+
+.layers_finished:
+    mov eax, [rsp + 4]
+    add eax, [rsp + 0]
+    mov [rbx + Q38Ctx.cur_pos], eax
+
+    cmp dword [rsp + 8], 0
+    je .finish_no_logits
+
+    ; --- Step 2: Final HC Mixer + LM Head ---
+    cmp dword [rbx + Q38Ctx.verify_mode], 0
+    jne .head_all_b
+    mov edx, 1
+    mov eax, [rsp + 0]
+    dec eax
+    imul rsi, rax, 40960
+    add rsi, [rbx + Q38Ctx.x_hc_va]     ; x_hc[B-1]
+    jmp .call_final_head
+.head_all_b:
+    mov edx, [rsp + 0]                  ; B (<= 4)
+    mov rsi, [rbx + Q38Ctx.x_hc_va]     ; x_hc[0..B-1]
+.call_final_head:
+    mov rdi, rbx
+    call run_final_head
+    jmp .ret
+
+.finish_no_logits:
+    call kfd_kick
+    call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
+    xor eax, eax
+    jmp .ret
+
+.err_param:
+    mov rax, Q38_ERR_PARAM
+    jmp .ret
+.err_seq:
+    mov rax, Q38_ERR_SEQ
+.ret:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: run_one_layer(ctx [rdi], L [esi], B [edx], pos0 [ecx]) -> i32
+; Runs 1 full transformer layer (optional L1 PLE, Attn/GDN, Router, Shared +
+; Routed MoE, HC Read/Write) on ctx.x_hc_va[0..B-1] at positions pos0..pos0+B-1.
+; ============================================================================
+run_one_layer:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    ; [rsp+0]=B, [rsp+4]=pos0 (exact same offsets as q38_forward_batch!)
+    mov rbx, rdi
+    mov r14d, esi                   ; L
+    mov r13d, edx                   ; B
+    mov [rsp + 0], edx
+    mov [rsp + 4], ecx
+    mov r12, [rbx + Q38Ctx.gtt_hs_va]
+
     imul rax, r14, Q38LayerGpu_size
     lea r15, [rbx + Q38Ctx.weights + Q38Weights.layers + rax] ; Q38LayerGpu* lgpu
-    mov r13d, [rsp + 0]             ; B
 
     ; --- Layer 1 PLE Injection (before L1 attention HC) ---
     cmp r14d, Q38_PLE_LAYER
@@ -1940,12 +2384,31 @@ q38_forward_batch:
     mov [rax + 0x08], rcx
     mov rcx, [rbx + Q38Ctx.ple_gvn_va]
     mov [rax + 0x10], rcx
-    mov rcx, [rbx + Q38Ctx.ple_conv_va]
-    mov [rax + 0x18], rcx
+    mov r8d, [rbx + Q38Ctx.ring_cur]
+    imul r8, [rbx + Q38Ctx.ple_conv_ring_stride]
+    add r8, [rbx + Q38Ctx.ple_conv_va]
+    mov [rax + 0x18], r8
     mov rcx, [rbx + Q38Ctx.weights + Q38Weights.ple + Q38PleGpu.conv_w_va]
     mov [rax + 0x20], rcx
     mov [rax + 0x28], r13d
     mov dword [rax + 0x30], 5       ; mode 5 = ple_conv_add
+    cmp dword [rbx + Q38Ctx.verify_mode], 0
+    je .ple_no_ring
+    mov rcx, [rbx + Q38Ctx.ple_conv_va]
+    mov [rax + 0x40], rcx           ; ring_base
+    mov rcx, [rbx + Q38Ctx.ple_conv_ring_stride]
+    mov [rax + 0x48], ecx           ; ring_stride
+    mov ecx, [rbx + Q38Ctx.ring_cur]
+    inc ecx
+    mov r8d, [rbx + Q38Ctx.ring_n]
+    cmp ecx, r8d
+    jb .ple_s0_ok
+    sub ecx, r8d
+.ple_s0_ok:
+    shl r8d, 16
+    or ecx, r8d
+    mov [rax + 0x4C], ecx           ; ring_packed = (ring_n << 16) | slot0
+.ple_no_ring:
     mov edx, (40 * 256)
     mov rdi, [rbx + Q38Ctx.k_hc_ops]
     mov rsi, rax
@@ -1953,6 +2416,10 @@ q38_forward_batch:
     xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
+    mov rdi, rbx
+    mov esi, 1
+    mov edx, 1
+    call prof_acc
 .skip_ple_layer:
 
     ; --- Attention Sublayer HC Read ---
@@ -1962,6 +2429,10 @@ q38_forward_batch:
     mov ecx, r13d
     mov r8d, 1
     call dispatch_hc_read
+    mov rdi, rbx
+    mov esi, 2
+    mov edx, 1
+    call prof_acc
 
     ; --- Token Mixer: GDN vs Full Attn + QSA ---
     cmp dword [r15 + Q38LayerGpu.is_full_attn], 0
@@ -2011,6 +2482,10 @@ q38_forward_batch:
     push r13
     call dispatch_q8_lin
     add rsp, 24
+    mov rdi, rbx
+    mov esi, 3
+    mov edx, 1
+    call prof_acc
 
     ; GDN conv4 + SiLU
     mov rdi, rbx
@@ -2021,12 +2496,31 @@ q38_forward_batch:
     mov [rax + 0x08], rcx
     mov ebp, [r15 + Q38LayerGpu.state_idx]
     imul rcx, rbp, (3 * 10240 * 4)
-    add rcx, [rbx + Q38Ctx.gdn_conv_va]
-    mov [rax + 0x10], rcx
-    mov rcx, [r15 + Q38LayerGpu.p0_va]
-    mov [rax + 0x18], rcx
+    add rcx, [rbx + Q38Ctx.gdn_conv_va] ; layer_base in slot 0
+    mov r8d, [rbx + Q38Ctx.ring_cur]
+    imul r8, [rbx + Q38Ctx.gdn_conv_ring_stride]
+    add r8, rcx
+    mov [rax + 0x10], r8                ; src conv_state[ring_cur]
+    mov rdx, [r15 + Q38LayerGpu.p0_va]
+    mov [rax + 0x18], rdx
     mov [rax + 0x48], r13d
-    mov dword [rax + 0x4C], 0       ; mode 0 = conv4_silu
+    mov dword [rax + 0x4C], 0           ; mode 0 = conv4_silu
+    cmp dword [rbx + Q38Ctx.verify_mode], 0
+    je .gdn_c_no_ring
+    mov [rax + 0x50], rcx               ; ring_base = layer_base
+    mov rdx, [rbx + Q38Ctx.gdn_conv_ring_stride]
+    mov [rax + 0x58], edx               ; ring_stride
+    mov edx, [rbx + Q38Ctx.ring_cur]
+    inc edx
+    mov r8d, [rbx + Q38Ctx.ring_n]
+    cmp edx, r8d
+    jb .gdn_cs0_ok
+    sub edx, r8d
+.gdn_cs0_ok:
+    shl r8d, 16
+    or edx, r8d
+    mov [rax + 0x5C], edx
+.gdn_c_no_ring:
     mov rdi, [rbx + Q38Ctx.k_gdn_ops]
     mov rsi, rax
     mov edx, (40 * 256)
@@ -2049,16 +2543,35 @@ q38_forward_batch:
     mov rcx, [rbx + Q38Ctx.gdn_b_va]
     mov [rax + 0x20], rcx
     imul rcx, rbp, (48 * 128 * 128 * 4)
-    add rcx, [rbx + Q38Ctx.gdn_ssm_va]
-    mov [rax + 0x28], rcx
-    mov rcx, [r15 + Q38LayerGpu.p1_va]
-    mov [rax + 0x30], rcx           ; neg_exp_a
-    mov rcx, [r15 + Q38LayerGpu.p2_va]
-    mov [rax + 0x38], rcx           ; dt_bias
-    mov rcx, [r15 + Q38LayerGpu.p3_va]
-    mov [rax + 0x40], rcx           ; norm_w
+    add rcx, [rbx + Q38Ctx.gdn_ssm_va]  ; layer_base in slot 0
+    mov r8d, [rbx + Q38Ctx.ring_cur]
+    imul r8, [rbx + Q38Ctx.gdn_ssm_ring_stride]
+    add r8, rcx
+    mov [rax + 0x28], r8                ; src ssm_state[ring_cur]
+    mov rdx, [r15 + Q38LayerGpu.p1_va]
+    mov [rax + 0x30], rdx               ; neg_exp_a
+    mov rdx, [r15 + Q38LayerGpu.p2_va]
+    mov [rax + 0x38], rdx               ; dt_bias
+    mov rdx, [r15 + Q38LayerGpu.p3_va]
+    mov [rax + 0x40], rdx               ; norm_w
     mov [rax + 0x48], r13d
-    mov dword [rax + 0x4C], 1       ; mode 1 = delta128_sigmoid
+    mov dword [rax + 0x4C], 1           ; mode 1 = delta128_sigmoid
+    cmp dword [rbx + Q38Ctx.verify_mode], 0
+    je .gdn_s_no_ring
+    mov [rax + 0x50], rcx               ; ring_base = layer_base
+    mov rdx, [rbx + Q38Ctx.gdn_ssm_ring_stride]
+    mov [rax + 0x58], edx               ; ring_stride
+    mov edx, [rbx + Q38Ctx.ring_cur]
+    inc edx
+    mov r8d, [rbx + Q38Ctx.ring_n]
+    cmp edx, r8d
+    jb .gdn_ss0_ok
+    sub edx, r8d
+.gdn_ss0_ok:
+    shl r8d, 16
+    or edx, r8d
+    mov [rax + 0x5C], edx
+.gdn_s_no_ring:
     mov rdi, [rbx + Q38Ctx.k_gdn_ops]
     mov rsi, rax
     mov edx, (48 * 128)
@@ -2066,6 +2579,10 @@ q38_forward_batch:
     mov r8d, 2048
     mov r9d, 1
     call kfd_enqueue
+    mov rdi, rbx
+    mov esi, 4
+    mov edx, 1
+    call prof_acc
 
     ; GDN out_proj: sub_out = qkv_buf[B, 6144] @ lin2
     mov rdi, rbx
@@ -2077,6 +2594,10 @@ q38_forward_batch:
     push r13
     call dispatch_stq_lin
     add rsp, 8
+    mov rdi, rbx
+    mov esi, 3
+    mov edx, 1
+    call prof_acc
     jmp .after_mixer
 
     ; ===== FULL ATTN + QSA LAYER (24Q/2KV, YaRN 4x, QSA ratio=4 budget=2048) =====
@@ -2120,6 +2641,10 @@ q38_forward_batch:
     push r13
     call dispatch_stq_lin
     add rsp, 8
+    mov rdi, rbx
+    mov esi, 5
+    mov edx, 1
+    call prof_acc
 
     ; Compute per-layer KV & QSA cache base pointers for state_idx (0..11)
     mov ebp, [r15 + Q38LayerGpu.state_idx]
@@ -2316,15 +2841,19 @@ q38_forward_batch:
     mov [rax + 0x44], ecx
     mov ecx, [rbx + Q38Ctx.max_seq]
     mov [rax + 0x48], ecx
-    mov dword [rax + 0x4C], 4           ; mode 4
+    mov dword [rax + 0x4C], 4           ; mode 4 (8-wave Split-KV)
     imul edx, r13d, 24
-    shl edx, 5                          ; B * 24 * 32
+    shl edx, 8                          ; B * 24 * 256
     mov rdi, [rbx + Q38Ctx.k_attn_ops]
     mov rsi, rax
-    mov ecx, 32
-    xor r8d, r8d
+    mov ecx, 256
+    mov r8d, 8704
     mov r9d, 1
     call kfd_enqueue
+    mov rdi, rbx
+    mov esi, 6
+    mov edx, 1
+    call prof_acc
 
     ; o_proj: sub_out = gdn_z[B, 6144] @ lin3
     mov rdi, rbx
@@ -2336,6 +2865,10 @@ q38_forward_batch:
     push r13
     call dispatch_stq_lin
     add rsp, 8
+    mov rdi, rbx
+    mov esi, 5
+    mov edx, 1
+    call prof_acc
 
 .after_mixer:
     ; --- Attention Sublayer HC Write ---
@@ -2352,6 +2885,10 @@ q38_forward_batch:
     mov ecx, r13d
     mov r8d, 1
     call dispatch_hc_read
+    mov rdi, rbx
+    mov esi, 2
+    mov edx, 1
+    call prof_acc
 
     ; --- MoE Router + Shared Expert ---
     ; 1. Router BF16 GEMV + sh_gate_logit
@@ -2368,9 +2905,12 @@ q38_forward_batch:
     mov rcx, [r15 + Q38LayerGpu.sh_gate_w_va]
     mov [rax + 0x20], rcx
     mov [rax + 0x28], r13d
-    mov dword [rax + 0x30], 0           ; mode 0 = router_bf16_gemv
-    imul edx, r13d, 129
-    shl edx, 7                          ; B * 129 * 128
+    mov dword [rax + 0x30], 0           ; mode 0 = router_bf16_gemv (8-tok batched)
+    mov edx, r13d
+    add edx, 7
+    shr edx, 3
+    imul edx, edx, 129
+    shl edx, 7                          ; ceil(B/8) * 129 * 128
     mov rdi, [rbx + Q38Ctx.k_moe_ops]
     mov rsi, rax
     mov ecx, 128
@@ -2456,7 +2996,7 @@ q38_forward_batch:
     mov ecx, r13d
     call run_moe_routed
     test eax, eax
-    js .ret
+    js .rol_ret
 
     ; --- MoE Sublayer HC Write ---
     mov rdi, rbx
@@ -2464,33 +3004,52 @@ q38_forward_batch:
     mov rdx, [rbx + Q38Ctx.sub_out_va]
     mov ecx, r13d
     call dispatch_hc_write
+    mov rdi, rbx
+    mov esi, 2
+    mov edx, 1
+    call prof_acc
 
-    inc dword [rsp + 12]
-    jmp .layer_loop
+    xor eax, eax
+.rol_ret:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
 
-.layers_finished:
-    mov eax, [rsp + 4]
-    add eax, [rsp + 0]
-    mov [rbx + Q38Ctx.cur_pos], eax
+; ============================================================================
+; Internal: run_final_head(ctx [rdi], src_xhc_va [rsi], n_head_toks [edx]) -> i64
+; Runs Final HC Mixer, saves MTP x_hc (if active), runs 2-bit screened or exact
+; LM head for n_head_toks (1..4), syncs, and returns argmax_id[0].
+; ============================================================================
+run_final_head:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r13, rsi                    ; src_xhc_va
+    mov r14d, edx                   ; n_head_toks
+    mov r12, [rbx + Q38Ctx.gtt_hs_va]
 
-    cmp dword [rsp + 8], 0
-    je .finish_no_logits
-
-    ; --- Step 2: Final HC Mixer + LM Head on last token (b = B - 1) ---
-    mov eax, [rsp + 0]
-    dec eax
-    imul r13, rax, 40960
-    add r13, [rbx + Q38Ctx.x_hc_va]     ; x_hc[B-1]
-
-    ; Run final_mixer HC read (no inject) -> x_mixed_va[0]
+.head_run_mix:
+    ; Run final_mixer HC read (no inject) -> x_mixed_va[0..n_head_toks-1]
     mov rdi, rbx
     lea rsi, [rbx + Q38Ctx.weights + Q38Weights.final_mixer]
     mov rdx, r13
-    mov ecx, 1
+    mov ecx, r14d
     xor r8d, r8d
     call dispatch_hc_read
+    mov rdi, rbx
+    mov esi, 2
+    mov edx, 1
+    call prof_acc
 
-    ; Save x_hc[B-1] -> mtp_xhc_save_va if MTP active (copy via k_stream_copy WsCopyJob)
+    ; Save x_hc[0..n_head_toks-1] -> mtp_xhc_save_va if MTP active
     cmp dword [rbx + Q38Ctx.mtp_active], 0
     je .do_lm_head
     mov rdi, rbx
@@ -2499,10 +3058,11 @@ q38_forward_batch:
     mov [rax + 0x00], rcx               ; jobs_ptr -> inline WsCopyJob at +0x20
     mov dword [rax + 0x08], 1           ; n_jobs = 1
     mov dword [rax + 0x0C], 2           ; wgs_shift = 2 (4 WGs)
-    mov [rax + 0x20], r13               ; job.src_va = x_hc[B-1]
+    mov [rax + 0x20], r13               ; job.src_va
     mov rcx, [rbx + Q38Ctx.mtp_xhc_save_va]
     mov [rax + 0x28], rcx               ; job.dst_va = mtp_xhc_save_va
-    mov dword [rax + 0x30], (40960 >> 4) ; job.n_vec4 = 2560
+    imul ecx, r14d, (40960 >> 4)        ; job.n_vec4 = n_head_toks * 2560
+    mov [rax + 0x30], ecx
     mov rdi, [rbx + Q38Ctx.k_stream_copy]
     mov rsi, rax
     mov edx, (4 * 256)
@@ -2515,13 +3075,12 @@ q38_forward_batch:
     cmp dword [rbx + Q38Ctx.head_screen_active], 0
     je .exact_lm_head
 
-    ; --- 2-Bit Screened LM Head (1940 chunks -> top-64 exact verify) ---
-    ; 1. Screen all 1940 chunks
+    ; --- 2-Bit Screened LM Head (batched B = n_head_toks in 1..4) ---
+    ; 1. Screen all 1940 chunks for all n_head_toks
     mov rdi, rbx
     call next_karg
     mov rcx, [rbx + Q38Ctx.head_scores_va]
     mov [rax + 0x00], rcx
-    mov rcx, [rbx + Q38Ctx.head_pidx_va] ; unused dummy idx buf? No: needs 1940 u32s -> reuse logits_va
     mov rcx, [rbx + Q38Ctx.logits_va]
     mov [rax + 0x08], rcx
     mov rcx, [rbx + Q38Ctx.head_w2bit_va]
@@ -2530,7 +3089,7 @@ q38_forward_batch:
     mov [rax + 0x18], rcx
     mov dword [rax + 0x20], Q38_VOCAB
     mov dword [rax + 0x24], Q38_HIDDEN
-    mov dword [rax + 0x28], 1
+    mov [rax + 0x28], r14d              ; n_tok = n_head_toks
     mov rdi, [rbx + Q38Ctx.k_head_screen]
     mov rsi, rax
     mov edx, (Q38_HEAD_CHUNKS * 128)
@@ -2539,7 +3098,7 @@ q38_forward_batch:
     mov r9d, 1
     call kfd_enqueue
 
-    ; 2. Pick exact top-64 chunks
+    ; 2. Pick exact top-64 chunks per token (grid_x = n_head_toks * 32)
     mov rdi, rbx
     call next_karg
     mov rcx, [rbx + Q38Ctx.head_hot_va]
@@ -2548,17 +3107,18 @@ q38_forward_batch:
     mov [rax + 0x10], rcx
     mov dword [rax + 0x20], Q38_HEAD_CHUNKS
     mov dword [rax + 0x24], Q38_HEAD_SCREEN_H
-    mov dword [rax + 0x28], 1
+    mov [rax + 0x28], r14d
     mov dword [rax + 0x2C], 0           ; mode 0 = top-H chunks
+    mov edx, r14d
+    shl edx, 5                          ; n_head_toks * 32
     mov rdi, [rbx + Q38Ctx.k_head_pick]
     mov rsi, rax
-    mov edx, 32
     mov ecx, 32
     mov r8d, 8192
     mov r9d, 1
     call kfd_enqueue
 
-    ; 3. Exact SPEC1 verify of the 64 candidate chunks
+    ; 3. Exact SPEC1 verify of the 64 candidate chunks per token
     mov rdi, rbx
     call next_karg
     mov rcx, [rbx + Q38Ctx.head_pval_va]
@@ -2578,7 +3138,7 @@ q38_forward_batch:
     mov dword [rax + 0x38], Q38_VOCAB
     mov dword [rax + 0x3C], Q38_HIDDEN
     mov dword [rax + 0x40], Q38_HEAD_SCREEN_H
-    mov dword [rax + 0x44], 1
+    mov [rax + 0x44], r14d
     mov ecx, [rbx + Q38Ctx.weights + Q38Weights.lm_head + Q38StqLin.n_rate]
     cmp ecx, 96
     je .hv_96
@@ -2595,13 +3155,13 @@ q38_forward_batch:
     mov ecx, [rbx + Q38Ctx.weights + Q38Weights.lm_head + Q38StqLin.tile_order]
     mov [rax + 0x54], ecx
     mov rsi, rax
-    mov edx, (Q38_HEAD_SCREEN_H * 256)
+    imul edx, r14d, (Q38_HEAD_SCREEN_H * 256)
     mov ecx, 256
     mov r8d, 4096
     mov r9d, 1
     call kfd_enqueue
 
-    ; 4. Final argmax across the 64 verified chunks -> GTT handshake argmax_id / argmax_val
+    ; 4. Final argmax across the 64 verified chunks per token -> argmax_id[0..n_head_toks-1]
     mov rdi, rbx
     call next_karg
     lea rcx, [r12 + Q38_HS_ARGMAX_ID_OFF]
@@ -2614,23 +3174,29 @@ q38_forward_batch:
     mov [rax + 0x18], rcx
     mov dword [rax + 0x20], Q38_HEAD_SCREEN_H
     mov dword [rax + 0x24], 1
-    mov dword [rax + 0x28], 1
+    mov [rax + 0x28], r14d
     mov dword [rax + 0x2C], 1           ; mode 1 = final argmax
+    mov edx, r14d
+    shl edx, 5                          ; n_head_toks * 32
     mov rdi, [rbx + Q38Ctx.k_head_pick]
     mov rsi, rax
-    mov edx, 32
     mov ecx, 32
     mov r8d, 8192
     mov r9d, 1
     call kfd_enqueue
     jmp .sync_ret_tok
 
-    ; --- Exact Full 248,320 LM Head (--no-head-screen) ---
+    ; --- Exact Full 248,320 LM Head (--no-head-screen, handles 1..4 tokens) ---
 .exact_lm_head:
+    xor ebp, ebp                        ; b = 0..n_head_toks-1
+.ex_head_lp:
+    cmp ebp, r14d
+    jae .sync_ret_tok
+    imul rcx, rbp, 10240
+    add rcx, [rbx + Q38Ctx.x_mixed_va]
     mov rdi, rbx
     lea rsi, [rbx + Q38Ctx.weights + Q38Weights.lm_head]
     mov rdx, [rbx + Q38Ctx.logits_va]
-    mov rcx, [rbx + Q38Ctx.x_mixed_va]
     mov r8d, Q38_VOCAB
     mov r9d, Q38_HIDDEN
     push 1
@@ -2639,9 +3205,9 @@ q38_forward_batch:
 
     mov rdi, rbx
     call next_karg
-    lea rcx, [r12 + Q38_HS_ARGMAX_ID_OFF]
+    lea rcx, [r12 + Q38_HS_ARGMAX_ID_OFF + rbp*4]
     mov [rax + 0x00], rcx
-    lea rcx, [r12 + Q38_HS_ARGMAX_VAL_OFF]
+    lea rcx, [r12 + Q38_HS_ARGMAX_VAL_OFF + rbp*4]
     mov [rax + 0x08], rcx
     mov rcx, [rbx + Q38Ctx.logits_va]
     mov [rax + 0x10], rcx
@@ -2654,29 +3220,270 @@ q38_forward_batch:
     mov r8d, 2048
     mov r9d, 1
     call kfd_enqueue
+    inc ebp
+    jmp .ex_head_lp
 
 .sync_ret_tok:
     call kfd_kick
     call kfd_sync
     test rax, rax
     js kfd_batch_abort
+    mov rdi, rbx
+    mov esi, 10
+    xor edx, edx
+    call prof_acc
     mov eax, [r12 + Q38_HS_ARGMAX_ID_OFF]
-    jmp .ret
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
 
-.finish_no_logits:
+; ============================================================================
+; q38_prefill_prompt(ctx [rdi], tok_ids_u32 [rsi], n_toks [edx]) -> i64
+; Layer-Major Prompt Prefill (strict 2-hop SSD -> Pool B -> Pool A on R9700,
+; 100% resident on Halo). For n_toks > pf_chunk && pf_chunk > 1, runs all
+; chunks of Layer L before advancing to Layer L+1 so each layer's 512 routed
+; experts (~610 MiB) stay 100% hot in Pool A VRAM across all chunks (1x SSD
+; read per prompt regardless of 1K / 4K / 16K context length!).
+; ============================================================================
+q38_prefill_prompt:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    ; [rsp+0]=tok_ids, [rsp+8]=n_toks, [rsp+16]=orig_x_hc_va, [rsp+24]=L, [rsp+28]=pos0
+    mov rbx, rdi                    ; ctx
+    mov [rsp + 0], rsi
+    mov [rsp + 8], edx
+
+    ; Bounds check
+    cmp edx, [rbx + Q38Ctx.max_seq]
+    ja .lm_err_seq
+    test edx, edx
+    jz .lm_err_param
+
+    ; Small prompt (<= pf_chunk) OR --pf-chunk 1 parity test -> standard chunk loop
+    mov eax, [rbx + Q38Ctx.pf_chunk]
+    cmp eax, 1
+    jbe .lm_chunk_fallback
+    cmp edx, eax
+    jbe .lm_chunk_fallback
+
+    ; Copy all n_toks -> ctx.hist_buf[0..n_toks-1]
+    mov rdi, [rbx + Q38Ctx.hist_buf]
+    mov ecx, edx
+    rep movsd
+
+    ; Ensure lazy lm_xhc_va >= n_toks * 40960 (non-coherent cached GTT: 0 VRAM on R9700!)
+    mov eax, [rsp + 8]
+    imul r14, rax, 40960
+    add r14, 0x1FFFFF
+    and r14, ~0x1FFFFF
+    cmp r14, [rbx + Q38Ctx.lm_xhc_bytes]
+    jbe .lm_buf_ok
+    mov rdi, r14
+    mov esi, F_GTT_NC
+    call kfd_alloc
+    test rax, rax
+    jz .lm_err_kfd
+    mov [rbx + Q38Ctx.lm_xhc_va], rax
+    mov [rbx + Q38Ctx.lm_xhc_bytes], r14
+.lm_buf_ok:
+
+    mov r12, [rbx + Q38Ctx.gtt_hs_va]
+    mov rax, [rbx + Q38Ctx.x_hc_va]
+    mov [rsp + 16], rax             ; save orig_x_hc_va
+
+    ; --- Step 0: Embed all chunks into lm_xhc_va[0..n_toks-1] ---
+    mov rdi, rbx
+    call prof_mark
+    xor r13d, r13d                  ; pos0 = 0
+.lm_emb_lp:
+    mov r14d, [rsp + 8]
+    sub r14d, r13d                  ; rem
+    jbe .lm_emb_done
+    mov eax, [rbx + Q38Ctx.pf_chunk]
+    cmp r14d, eax
+    cmova r14d, eax                 ; B = min(pf_chunk, rem)
+
+    ; Copy B token IDs -> gtt_hs_va + Q38_HS_TOKS_OFF
+    mov rsi, [rbx + Q38Ctx.hist_buf]
+    lea rsi, [rsi + r13*4]
+    lea rdi, [r12 + Q38_HS_TOKS_OFF]
+    mov ecx, r14d
+    rep movsd
+
+    mov rdi, rbx
+    call next_karg
+    imul rcx, r13, 40960
+    add rcx, [rbx + Q38Ctx.lm_xhc_va]
+    mov [rax + 0x00], rcx
+    mov rcx, [rbx + Q38Ctx.weights + Q38Weights.embed + Q38Q8Lin.w_va]
+    mov [rax + 0x08], rcx
+    mov rcx, [rbx + Q38Ctx.weights + Q38Weights.embed + Q38Q8Lin.sc_va]
+    mov [rax + 0x10], rcx
+    mov rcx, [rbx + Q38Ctx.weights + Q38Weights.embed + Q38Q8Lin.bi_va]
+    mov [rax + 0x18], rcx
+    lea rcx, [r12 + Q38_HS_TOKS_OFF]
+    mov [rax + 0x20], rcx
+    mov [rax + 0x28], r14d          ; B
+    mov dword [rax + 0x2C], 1       ; tile_hc = 1
+    imul edx, r14d, 10
+    shl edx, 8
+    mov rdi, [rbx + Q38Ctx.k_embed_q8]
+    mov rsi, rax
+    mov ecx, 256
+    xor r8d, r8d
+    mov r9d, 3
+    call kfd_enqueue
     call kfd_kick
     call kfd_sync
     test rax, rax
     js kfd_batch_abort
-    xor eax, eax
-    jmp .ret
 
-.err_param:
+    add r13d, r14d
+    jmp .lm_emb_lp
+.lm_emb_done:
+    mov rdi, rbx
+    mov esi, 11
+    xor edx, edx
+    call prof_acc
+
+    ; --- Step 1: Layer-Major Loop (L = 0 .. n_layers-1, all chunks per layer) ---
+    mov dword [rsp + 24], 0         ; L = 0
+.lm_layer_lp:
+    mov r15d, [rsp + 24]
+    cmp r15d, [rbx + Q38Ctx.n_layers]
+    jae .lm_layers_done
+
+    mov dword [rsp + 28], 0         ; pos0 = 0
+.lm_chunk_lp:
+    mov r13d, [rsp + 28]            ; pos0
+    mov r14d, [rsp + 8]
+    sub r14d, r13d                  ; rem
+    jbe .lm_next_layer
+    mov eax, [rbx + Q38Ctx.pf_chunk]
+    cmp r14d, eax
+    cmova r14d, eax                 ; B = min(pf_chunk, rem)
+
+    ; On Layer 1 with PLE active: gather PLE embeddings for this chunk right before Layer 1
+    cmp r15d, Q38_PLE_LAYER
+    jne .lm_no_ple
+    cmp dword [rbx + Q38Ctx.ple_active], 0
+    je .lm_no_ple
+    call kfd_kick
+    call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
+    mov rdi, rbx
+    call prof_mark
+    lea rdi, [rbx + Q38Ctx.weights + Q38Weights.ple_table]
+    mov rsi, [rbx + Q38Ctx.hist_buf]
+    mov edx, r13d                   ; pos0
+    mov ecx, r14d                   ; B
+    mov r8, [rbx + Q38Ctx.ple_host_buf]
+    call q38_ple_gather_f32
+    test eax, eax
+    js .lm_restore_ret
+    mov rdi, [rbx + Q38Ctx.ple_emb_va]
+    mov rsi, [rbx + Q38Ctx.ple_host_buf]
+    imul rcx, r14, 1280
+    rep movsq
+%ifndef GFX1151
+    call kfd_hdp_flush
+%endif
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    call prof_acc
+.lm_no_ple:
+
+    ; Point ctx.x_hc_va to lm_xhc_va[pos0] and run Layer L on chunk [pos0 .. pos0+B-1]
+    imul rax, r13, 40960
+    add rax, [rbx + Q38Ctx.lm_xhc_va]
+    mov [rbx + Q38Ctx.x_hc_va], rax
+
+    mov rdi, rbx
+    mov esi, r15d                   ; L
+    mov edx, r14d                   ; B
+    mov ecx, r13d                   ; pos0
+    call run_one_layer
+    test eax, eax
+    js .lm_restore_ret
+
+    add [rsp + 28], r14d
+    jmp .lm_chunk_lp
+
+.lm_next_layer:
+    inc dword [rsp + 24]
+    jmp .lm_layer_lp
+
+.lm_layers_done:
+    mov rax, [rsp + 16]
+    mov [rbx + Q38Ctx.x_hc_va], rax ; restore orig_x_hc_va
+    mov eax, [rsp + 8]
+    mov [rbx + Q38Ctx.cur_pos], eax
+
+    ; --- Step 2: Final HC Mixer + LM Head on last token (n_toks - 1) ---
+    dec eax
+    imul rsi, rax, 40960
+    add rsi, [rbx + Q38Ctx.lm_xhc_va]
+    mov rdi, rbx
+    mov edx, 1
+    call run_final_head
+    jmp .lm_ret
+
+.lm_restore_ret:
+    push rax
+    mov rax, [rsp + 24]             ; orig_x_hc_va (+8 for push)
+    mov [rbx + Q38Ctx.x_hc_va], rax
+    pop rax
+    jmp .lm_ret
+
+    ; Chunk-major fallback (for n_toks <= pf_chunk OR --pf-chunk 1 parity test)
+.lm_chunk_fallback:
+    xor r13d, r13d                  ; pos0 = 0
+.fb_lp:
+    mov r14d, [rsp + 8]
+    sub r14d, r13d
+    mov ecx, [rbx + Q38Ctx.pf_chunk]
+    cmp r14d, ecx
+    jbe .fb_last
+    mov rdi, rbx
+    mov rsi, [rsp + 0]
+    lea rsi, [rsi + r13*4]
+    mov edx, ecx
+    mov ecx, r13d
+    xor r8d, r8d
+    call q38_forward_batch
+    test rax, rax
+    js .lm_ret
+    add r13d, [rbx + Q38Ctx.pf_chunk]
+    jmp .fb_lp
+.fb_last:
+    mov rdi, rbx
+    mov rsi, [rsp + 0]
+    lea rsi, [rsi + r13*4]
+    mov edx, r14d
+    mov ecx, r13d
+    mov r8d, 1
+    call q38_forward_batch
+    jmp .lm_ret
+
+.lm_err_param:
     mov rax, Q38_ERR_PARAM
-    jmp .ret
-.err_seq:
+    jmp .lm_ret
+.lm_err_seq:
     mov rax, Q38_ERR_SEQ
-.ret:
+    jmp .lm_ret
+.lm_err_kfd:
+    mov rax, Q38_ERR_KFD
+.lm_ret:
     add rsp, 48
     pop r15
     pop r14
@@ -2687,11 +3494,62 @@ q38_forward_batch:
     ret
 
 ; ============================================================================
-; q38_mtp_draft(ctx [rdi], tok_u32 [esi], pos [edx]) -> i64 (draft_tok or <0)
-; Runs the 1-layer MTP-1 head on (mtp_xhc_save_va, tok_u32) at position pos:
-;   h = fc_hid(rms_10240(stream)) + fc_emb(rms_2560(embed(tok)))
-;   -> MTP full-attn + QSA (state slot 12) -> MTP MoE (SPEC1 n=64 resident)
-;   -> MTP mixer -> shared lm_head -> greedy draft token
+; q38_forward_verify(ctx [rdi], tok_ids_u32 [rsi], n_toks [edx], pos0 [ecx], out_preds_u32 [r8]) -> i32
+; Speculative multi-token verification (B = 1..4):
+;   - Writes per-token GDN/PLE post-states into state ring slots (cur+1+t) % ring_n
+;   - Saves all B post-L47 x_hc slots into mtp_xhc_save_va[0..B-1]
+;   - Evaluates batched LM head for all B tokens -> writes out_preds_u32[0..B-1]
+; ============================================================================
+q38_forward_verify:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12d, edx                       ; B
+    mov r13, r8                         ; out_preds_u32
+    mov dword [rbx + Q38Ctx.verify_mode], 1
+    mov r8d, 1                          ; do_logits = 1
+    call q38_forward_batch
+    mov dword [rbx + Q38Ctx.verify_mode], 0
+    test rax, rax
+    js .vf_ret
+    ; Copy B argmax IDs from gtt_hs_va -> out_preds_u32[0..B-1]
+    mov rcx, [rbx + Q38Ctx.gtt_hs_va]
+    xor edx, edx
+.vf_cp:
+    cmp edx, r12d
+    jae .vf_ok
+    mov eax, [rcx + Q38_HS_ARGMAX_ID_OFF + rdx*4]
+    mov [r13 + rdx*4], eax
+    inc edx
+    jmp .vf_cp
+.vf_ok:
+    xor eax, eax
+.vf_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; q38_ring_commit(ctx [rdi], n_accept_drafts [esi])
+; O(1) zero-copy state ring commit/rollback: ring_cur = (ring_cur + 1 + a) % ring_n
+; ============================================================================
+q38_ring_commit:
+    mov eax, [rdi + Q38Ctx.ring_cur]
+    add eax, esi
+    inc eax
+    mov ecx, [rdi + Q38Ctx.ring_n]
+    xor edx, edx
+    div ecx
+    mov [rdi + Q38Ctx.ring_cur], edx
+    ret
+
+; ============================================================================
+; q38_mtp_draft(ctx [rdi], tok_u32 [esi], pos [edx], xhc_slot_idx [ecx]) -> i64
+; Runs the 1-layer MTP-1 head on (mtp_xhc_save[xhc_slot_idx], tok_u32) at pos:
+;   - Zero mid-draft sync via k_q38_moe_prep_res + split_u=2
+;   - Saves post-layer-0 x_hc into mtp_xhc_save[7] for depth >= 2 chaining
 ; ============================================================================
 q38_mtp_draft:
     push rbx
@@ -2701,9 +3559,10 @@ q38_mtp_draft:
     push r14
     push r15
     sub rsp, 32
-    ; [rsp+0]=pos
+    ; [rsp+0]=pos, [rsp+4]=xhc_slot_idx
     mov rbx, rdi
     mov [rsp + 0], edx
+    mov [rsp + 4], ecx
     cmp dword [rbx + Q38Ctx.mtp_active], 0
     je .mtp_disabled
 
@@ -2758,7 +3617,9 @@ q38_mtp_draft:
     call next_karg
     mov rcx, [rbx + Q38Ctx.mtp_hn_va]
     mov [rax + 0x00], rcx
-    mov rcx, [rbx + Q38Ctx.mtp_xhc_save_va]
+    mov ecx, [rsp + 4]                  ; xhc_slot_idx (0..3 or 7)
+    imul rcx, rcx, 40960
+    add rcx, [rbx + Q38Ctx.mtp_xhc_save_va]
     mov [rax + 0x08], rcx
     mov rcx, [r15 + Q38MtpGpu.pre_norm_hid_va]
     mov [rax + 0x10], rcx
@@ -3052,9 +3913,9 @@ q38_mtp_draft:
     mov dword [rax + 0x4C], 4
     mov rdi, [rbx + Q38Ctx.k_attn_ops]
     mov rsi, rax
-    mov edx, (24 * 32)
-    mov ecx, 32
-    xor r8d, r8d
+    mov edx, (24 * 256)
+    mov ecx, 256
+    mov r8d, 8704
     mov r9d, 1
     call kfd_enqueue
 
@@ -3179,60 +4040,50 @@ q38_mtp_draft:
     call dispatch_q8_lin
     add rsp, 24
 
-    ; Sync to read MTP top-10 experts & fill SPEC1 n=64 pointers
-    call kfd_kick
-    call kfd_sync
-    test rax, rax
-    js kfd_batch_abort
+    ; Zero-sync GPU MTP expert prep (MTP uniform stride mode: res_va_layer = 0)
+    mov rdi, rbx
+    call next_karg
+    lea rcx, [r12 + Q38_HS_TOPK_IDS_OFF]
+    mov [rax + 0x00], rcx
+    mov qword [rax + 0x08], 0           ; res_va_layer = 0 -> MTP uniform stride mode
+    mov qword [rax + 0x10], 0
+    mov rcx, [r15 + Q38MtpGpu.exp_g_suh_va]
+    mov [rax + 0x18], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_g_svh_va]
+    mov [rax + 0x20], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_u_suh_va]
+    mov [rax + 0x28], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_u_svh_va]
+    mov [rax + 0x30], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_d_suh_va]
+    mov [rax + 0x38], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_d_svh_va]
+    mov [rax + 0x40], rcx
+    lea rcx, [r12 + Q38_HS_MOE_GPTRS_OFF]
+    mov [rax + 0x48], rcx
+    mov dword [rax + 0x50], 1           ; B = 1
+    mov dword [rax + 0x54], Q38_TOPK    ; max_u = 10
+    mov rcx, [r15 + Q38MtpGpu.exp_g_trellis_va]
+    mov [rax + 0x58], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_u_trellis_va]
+    mov [rax + 0x60], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_d_trellis_va]
+    mov [rax + 0x68], rcx
+    mov rcx, [r15 + Q38MtpGpu.exp_tile_bytes_g]
+    mov [rax + 0x70], ecx
+    mov rcx, [r15 + Q38MtpGpu.exp_tile_bytes_d]
+    mov [rax + 0x74], ecx
+    mov ecx, [r15 + Q38MtpGpu.exp_n_rate]
+    mov [rax + 0x78], ecx
+    mov rdi, [rbx + Q38Ctx.k_moe_prep_res]
+    mov rsi, rax
+    mov edx, 32
+    mov ecx, 32
+    mov r8d, 512
+    mov r9d, 1
+    call kfd_enqueue
 
-    xor ecx, ecx                    ; s = 0..9
-.mtp_e_lp:
-    mov eax, [r12 + Q38_HS_TOPK_IDS_OFF + rcx*4]
-    and eax, 511
-    mov r8, [r15 + Q38MtpGpu.exp_tile_bytes_g]
-    imul r8, rax
-    mov r9, r8
-    add r8, [r15 + Q38MtpGpu.exp_g_trellis_va]
-    mov [r12 + Q38_HS_MOE_GPTRS_OFF + rcx*8], r8
-    add r9, [r15 + Q38MtpGpu.exp_u_trellis_va]
-    mov [r12 + Q38_HS_MOE_UPTRS_OFF + rcx*8], r9
-    mov r8, [r15 + Q38MtpGpu.exp_tile_bytes_d]
-    imul r8, rax
-    add r8, [r15 + Q38MtpGpu.exp_d_trellis_va]
-    mov [r12 + Q38_HS_MOE_DPTRS_OFF + rcx*8], r8
-
-    imul r10, rax, 5120
-    imul r11, rax, 1280
-    mov rdx, [r15 + Q38MtpGpu.exp_g_suh_va]
-    add rdx, r10
-    mov [r12 + Q38_HS_MOE_GSUH_OFF + rcx*8], rdx
-    mov rdx, [r15 + Q38MtpGpu.exp_g_svh_va]
-    add rdx, r11
-    mov [r12 + Q38_HS_MOE_GSVH_OFF + rcx*8], rdx
-    mov rdx, [r15 + Q38MtpGpu.exp_u_suh_va]
-    add rdx, r10
-    mov [r12 + Q38_HS_MOE_USUH_OFF + rcx*8], rdx
-    mov rdx, [r15 + Q38MtpGpu.exp_u_svh_va]
-    add rdx, r11
-    mov [r12 + Q38_HS_MOE_USVH_OFF + rcx*8], rdx
-    mov rdx, [r15 + Q38MtpGpu.exp_d_suh_va]
-    add rdx, r11
-    mov [r12 + Q38_HS_MOE_DSUH_OFF + rcx*8], rdx
-    mov rdx, [r15 + Q38MtpGpu.exp_d_svh_va]
-    add rdx, r10
-    mov [r12 + Q38_HS_MOE_DSVH_OFF + rcx*8], rdx
-
-    mov edx, [r15 + Q38MtpGpu.exp_n_rate]
-    mov [r12 + Q38_HS_MOE_GN_OFF + rcx*4], edx
-    mov [r12 + Q38_HS_MOE_UN_OFF + rcx*4], edx
-    mov [r12 + Q38_HS_MOE_DN_OFF + rcx*4], edx
-    mov dword [r12 + Q38_HS_MOE_UCNT_OFF + rcx*4], 1
-    mov [r12 + Q38_HS_MOE_UOFF_OFF + rcx*4], ecx
-    inc ecx
-    cmp ecx, Q38_TOPK
-    jb .mtp_e_lp
-
-    ; Dispatch k_spec1_moe_gu + k_spec1_moe_dn + shared tail
+    ; Dispatch k_spec1_moe_gu + k_spec1_moe_dn (split_u=2) + split_reduce + shared tail
     mov rdi, rbx
     call next_karg
     mov rcx, [rbx + Q38Ctx.moe_mid_va]
@@ -3275,7 +4126,7 @@ q38_mtp_draft:
 
     mov rdi, rbx
     call next_karg
-    mov rcx, [rbx + Q38Ctx.sub_out_va]
+    mov rcx, [rbx + Q38Ctx.split_buf_va]
     mov [rax + 0x00], rcx
     mov rcx, [rbx + Q38Ctx.moe_mid_va]
     mov [rax + 0x08], rcx
@@ -3299,14 +4150,32 @@ q38_mtp_draft:
     mov dword [rax + 0x54], Q38_HIDDEN
     mov dword [rax + 0x58], 1
     mov dword [rax + 0x5C], Q38_TOPK
-    mov dword [rax + 0x60], 1
+    mov dword [rax + 0x60], 2           ; split_u = 2
     mov dword [rax + 0x64], 0
     mov dword [rax + 0x68], Q38_TOPK
     mov rdi, [rbx + Q38Ctx.k_spec1_moe_dn]
     mov rsi, rax
-    mov edx, (20 * 256)
+    mov edx, (40 * 256)
     mov ecx, 256
     mov r8d, 4096
+    mov r9d, 1
+    call kfd_enqueue
+
+    mov rdi, rbx
+    call next_karg
+    mov rcx, [rbx + Q38Ctx.sub_out_va]
+    mov [rax + 0x00], rcx
+    mov rcx, [rbx + Q38Ctx.split_buf_va]
+    mov [rax + 0x08], rcx
+    mov dword [rax + 0x10], Q38_HIDDEN
+    mov dword [rax + 0x14], 2
+    mov dword [rax + 0x18], 10240
+    mov dword [rax + 0x1C], 0
+    mov rdi, [rbx + Q38Ctx.k_split_reduce]
+    mov rsi, rax
+    mov edx, (3 * 256)
+    mov ecx, 256
+    xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
 
@@ -3335,6 +4204,27 @@ q38_mtp_draft:
     mov rdx, [rbx + Q38Ctx.sub_out_va]
     mov ecx, 1
     call dispatch_hc_write
+
+    ; Save MTP post-layer-0 x_hc -> mtp_xhc_save[7] for depth >= 2 chaining
+    mov rdi, rbx
+    call next_karg
+    lea rcx, [rax + 0x20]
+    mov [rax + 0x00], rcx
+    mov dword [rax + 0x08], 1
+    mov dword [rax + 0x0C], 2
+    mov rcx, [rbx + Q38Ctx.x_hc_va]
+    mov [rax + 0x20], rcx
+    mov rcx, [rbx + Q38Ctx.mtp_xhc_save_va]
+    add rcx, (7 * 40960)
+    mov [rax + 0x28], rcx
+    mov dword [rax + 0x30], (40960 >> 4)
+    mov rdi, [rbx + Q38Ctx.k_stream_copy]
+    mov rsi, rax
+    mov edx, (4 * 256)
+    mov ecx, 256
+    xor r8d, r8d
+    mov r9d, 1
+    call kfd_enqueue
 
     ; 6. MTP Mixer -> Shared 2-bit screened LM head -> greedy draft token
     mov rdi, rbx

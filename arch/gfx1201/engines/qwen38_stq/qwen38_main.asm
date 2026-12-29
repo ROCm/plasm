@@ -29,7 +29,11 @@ extern dsv41_tok_decode
 extern q38_ctx_init
 extern q38_ctx_fini
 extern q38_forward_batch
+extern q38_forward_verify
+extern q38_prefill_prompt
+extern q38_ring_commit
 extern q38_mtp_draft
+extern q38_prof_reset
 extern q38_weights_get_stats
 
 section .rodata
@@ -49,6 +53,7 @@ s_opt_pf_chunk:     db '--pf-chunk',0
 s_opt_no_ple:       db '--no-ple',0
 s_opt_no_mtp:       db '--no-mtp',0
 s_opt_mtp:          db '--mtp',0
+s_opt_mtp_depth:    db '--mtp-depth',0
 s_opt_no_hscr:      db '--no-head-screen',0
 s_opt_smoke:        db '--smoke-layers',0
 s_opt_chat:         db '--chat',0
@@ -102,6 +107,20 @@ s_stat_ple:         db '[QWEN38-STQ] ple hits=',0
 s_stat_plem:        db ' misses=',0
 s_stat_mtp:         db '[QWEN38-STQ] mtp drafts=',0
 s_stat_mtpa:        db ' accepts=',0
+s_prof_pf:          db '[QWEN38-STQ] prof_pf_ms:',0
+s_prof_dec:         db '[QWEN38-STQ] prof_dec_ms:',0
+s_pb0:              db ' ple_io=',0
+s_pb1:              db ' ple_gpu=',0
+s_pb2:              db ' hc=',0
+s_pb3:              db ' gdn_lin=',0
+s_pb4:              db ' gdn_core=',0
+s_pb5:              db ' attn_lin=',0
+s_pb6:              db ' attn_core=',0
+s_pb7:              db ' rtr_sh=',0
+s_pb8:              db ' moe_ws=',0
+s_pb9:              db ' moe_gpu=',0
+s_pb10:             db ' lm_head=',0
+s_pb11:             db ' embed=',0
 
 section .bss
 align 16
@@ -113,6 +132,8 @@ g_prompt_ids:       resd MAIN_MAX_PROMPT_TOKS
 g_prompt_buf:       resb (256 * 1024)
 g_chat_buf:         resb (256 * 1024 + 128)
 g_dec_buf:          resb 4096
+g_verify_ids:       resd 8
+g_pred_ids:         resd 8
 g_num_buf:          resb 64
 g_proc_buf:         resb 4096
 
@@ -538,8 +559,34 @@ _start:
     lea rsi, [s_opt_mtp]
     call m_streq
     test eax, eax
-    jz .c_nohscr
+    jz .c_mtp_d
     mov dword [rsp + 32], 1
+    cmp dword [g_cfg + Q38InitCfg.mtp_depth], 0
+    jne .mtp_d_set
+    mov dword [g_cfg + Q38InitCfg.mtp_depth], 1
+.mtp_d_set:
+    inc r14
+    jmp .arg_lp
+
+.c_mtp_d:
+    mov rdi, r15
+    lea rsi, [s_opt_mtp_depth]
+    call m_streq
+    test eax, eax
+    jz .c_nohscr
+    inc r14
+    cmp r14, r12
+    jae .args_done
+    mov rdi, [r13 + r14*8]
+    call m_parse_u64
+    mov [g_cfg + Q38InitCfg.mtp_depth], eax
+    test eax, eax
+    jz .mtp_d_off
+    mov dword [rsp + 32], 1
+    jmp .mtp_d_nx
+.mtp_d_off:
+    mov dword [rsp + 32], 0
+.mtp_d_nx:
     inc r14
     jmp .arg_lp
 
@@ -756,96 +803,188 @@ _start:
     call m_print_err
 
     ; ========================================================================
-    ; 6. Prefill (chunked by pf_chunk, exact logits on final chunk)
+    ; 6. Prefill (Layer-Major for n_prompt > pf_chunk, exact logits on final token)
     ; ========================================================================
+    lea rdi, [g_ctx]
+    call q38_prof_reset
     call m_now_ns
     mov [rsp + 40], rax             ; t_start_ns
 
-    mov dword [rsp + 72], 0         ; cur_pos = 0
-.pf_loop:
-    mov r14d, [rsp + 72]            ; pos0
-    mov r15d, [rsp + 64]            ; n_prompt
-    sub r15d, r14d                  ; rem
-    mov ecx, [g_ctx + Q38Ctx.pf_chunk]
-    cmp r15d, ecx
-    jbe .pf_last
-    ; Intermediate chunk (do_logits = 0)
     lea rdi, [g_ctx]
-    lea rsi, [g_prompt_ids + r14*4]
-    mov edx, ecx
-    mov ecx, r14d
-    xor r8d, r8d
-    call q38_forward_batch
-    test rax, rax
-    js .fail_fwd
-    mov eax, [g_ctx + Q38Ctx.pf_chunk]
-    add [rsp + 72], eax
-    jmp .pf_loop
-
-.pf_last:
-    ; Final prompt chunk (do_logits = 1) -> first generated token
-    lea rdi, [g_ctx]
-    lea rsi, [g_prompt_ids + r14*4]
-    mov edx, r15d
-    mov ecx, r14d
-    mov r8d, 1
-    call q38_forward_batch
+    lea rsi, [g_prompt_ids]
+    mov edx, [rsp + 64]             ; n_prompt
+    call q38_prefill_prompt
     test rax, rax
     js .fail_fwd
     mov [rsp + 76], eax             ; next_tok
-    add [rsp + 72], r15d            ; cur_pos = n_prompt
+    mov eax, [rsp + 64]
+    mov [rsp + 72], eax             ; cur_pos = n_prompt
 
     call m_now_ns
     mov [rsp + 48], rax             ; t_first_ns (TTFT)
     mov dword [rsp + 68], 0         ; n_gen = 0
+    cmp dword [g_ctx + Q38Ctx.debug_stats], 0
+    je .after_pf_prof
+    lea rdi, [s_prof_pf]
+    call m_print_prof
+    lea rdi, [g_ctx]
+    call q38_prof_reset
+.after_pf_prof:
 
     ; ========================================================================
-    ; 7. Decode loop (greedy, with optional --mtp draft accuracy measurement)
+    ; 7. Decode loop (greedy, with TRUE speculative MTP-1..3 verification!)
+    ;    [rsp+76] = pending/last token, r15d = xhc_slot_idx (0 initially)
     ; ========================================================================
-.dec_loop:
+    xor r15d, r15d                  ; xhc_slot = 0 after prefill
+    ; Emit first generated token from prefill (if max_tokens > 0)
     mov eax, [rsp + 68]
-    cmp eax, [rsp + 24]             ; n_gen >= max_tokens?
+    cmp eax, [rsp + 24]
     jae .dec_done
-
-    mov ebx, [rsp + 76]             ; cur emitted token
+    mov ebx, [rsp + 76]
     inc dword [rsp + 68]
-
-    ; Decode & print token to stdout
     mov edi, ebx
     lea rsi, [g_dec_buf]
     mov edx, 4096
     call dsv41_tok_decode
     test rax, rax
-    jle .chk_eos
+    jle .first_eos
     mov edi, 1
     lea rsi, [g_dec_buf]
     mov rdx, rax
     call m_write_fd
-
-.chk_eos:
+.first_eos:
     cmp ebx, Q38_EOS_ID
     je .dec_done
     cmp ebx, Q38_BOS_ID
     je .dec_done
+
+.dec_loop:
+    mov eax, [rsp + 68]
+    cmp eax, [rsp + 24]             ; n_gen >= max_tokens?
+    jae .dec_done
+
+    ; Check if TRUE speculative MTP verify should run:
+    ; requires --mtp ([rsp+32] != 0), ctx.mtp_active != 0, ctx.mtp_depth > 0,
+    ; and at least 2 tokens remaining before max_tokens & max_seq.
+    cmp dword [rsp + 32], 0
+    je .dec_b1
+    cmp dword [g_ctx + Q38Ctx.mtp_active], 0
+    je .dec_b1
+    mov r14d, [g_ctx + Q38Ctx.mtp_depth] ; K = mtp_depth (1..3)
+    test r14d, r14d
+    jz .dec_b1
+
+    ; Clamp K <= (max_tokens - n_gen - 1) and K <= (max_seq - cur_pos - 1)
+    mov eax, [rsp + 24]
+    sub eax, [rsp + 68]
+    dec eax                         ; max_drafts_by_gen = rem_gen - 1
+    jle .dec_b1
+    cmp r14d, eax
+    cmova r14d, eax
+    mov eax, [g_ctx + Q38Ctx.max_seq]
+    sub eax, [rsp + 72]
+    dec eax                         ; max_drafts_by_seq = rem_seq - 1
+    jle .dec_b1
+    cmp r14d, eax
+    cmova r14d, eax
+
+    ; Build verify_ids[0] = last_tok (ebx) and draft K tokens d_0..d_{K-1}
+    mov [g_verify_ids + 0], ebx
+    xor r12d, r12d                  ; j = 0..K-1
+    mov r13d, ebx                   ; prev_tok for draft
+    mov ecx, r15d                   ; xhc_slot for j==0
+.draft_lp:
+    cmp r12d, r14d
+    jae .draft_done
+    push rcx
+    lea rdi, [g_ctx]
+    mov esi, r13d
+    mov edx, [rsp + 72 + 8]         ; cur_pos (+8 for push)
+    add edx, r12d                   ; pos = cur_pos + j
+    ; ecx = xhc_slot (r15d for j==0, 7 for j>=1)
+    call q38_mtp_draft
+    pop rcx
+    test rax, rax
+    js .dec_b1
+    mov [g_verify_ids + 4 + r12*4], eax
+    mov r13d, eax
+    mov ecx, 7                      ; chain slot for subsequent drafts
+    inc r12d
+    jmp .draft_lp
+.draft_done:
+
+    ; Run batched speculative verification B = K + 1 tokens in ONE forward pass!
+    lea rdi, [g_ctx]
+    lea rsi, [g_verify_ids]
+    lea edx, [r14d + 1]             ; B = K + 1
+    mov ecx, [rsp + 72]             ; pos0 = cur_pos
+    lea r8, [g_pred_ids]
+    call q38_forward_verify
+    test eax, eax
+    js .fail_fwd
+
+    ; Count consecutive accepted drafts a in 0..K
+    xor r12d, r12d                  ; a = 0
+.cmp_lp:
+    cmp r12d, r14d
+    jae .cmp_done
+    mov eax, [g_pred_ids + r12*4]
+    cmp eax, [g_verify_ids + 4 + r12*4]
+    jne .cmp_done
+    inc r12d
+    jmp .cmp_lp
+.cmp_done:
+    ; Update MTP telemetry (drafts += K, accepts += a)
+    mov eax, r14d
+    add [g_ctx + Q38Ctx.mtp_drafts], rax
+    mov eax, r12d
+    add [g_ctx + Q38Ctx.mtp_accepts], rax
+
+    ; O(1) zero-copy state ring commit/rollback
+    lea rdi, [g_ctx]
+    mov esi, r12d                   ; a
+    call q38_ring_commit
+
+    ; Advance cur_pos += (a + 1), xhc_slot = a
+    lea eax, [r12d + 1]
+    add [rsp + 72], eax
+    mov r15d, r12d                  ; xhc_slot = a
+
+    ; Emit tokens pred_ids[0 .. a] (which are d_0..d_{a-1} + bonus pred_ids[a])!
+    xor r13d, r13d                  ; k = 0..a
+.emit_lp:
+    cmp r13d, r12d
+    ja .emit_done
     mov eax, [rsp + 68]
     cmp eax, [rsp + 24]
     jae .dec_done
+    mov ebx, [g_pred_ids + r13*4]
+    inc dword [rsp + 68]
 
-    ; Optional MTP-1 draft probe (measures exact top-1 draft hit rate)
-    mov r14d, -1                    ; draft_tok = -1
-    cmp dword [rsp + 32], 0
-    je .no_mtp_probe
-    cmp dword [g_ctx + Q38Ctx.mtp_active], 0
-    je .no_mtp_probe
-    lea rdi, [g_ctx]
-    mov esi, ebx
-    mov edx, [rsp + 72]             ; pos
-    call q38_mtp_draft
-    mov r14d, eax
-    inc qword [g_ctx + Q38Ctx.mtp_drafts]
-.no_mtp_probe:
+    mov edi, ebx
+    lea rsi, [g_dec_buf]
+    mov edx, 4096
+    call dsv41_tok_decode
+    test rax, rax
+    jle .emit_eos
+    mov edi, 1
+    lea rsi, [g_dec_buf]
+    mov rdx, rax
+    call m_write_fd
+.emit_eos:
+    cmp ebx, Q38_EOS_ID
+    je .dec_done
+    cmp ebx, Q38_BOS_ID
+    je .dec_done
+    inc r13d
+    jmp .emit_lp
+.emit_done:
+    ; ebx holds pred_ids[a] (the new last_tok!)
+    mov [rsp + 76], ebx
+    jmp .dec_loop
 
-    ; Step trunk forward on emitted token ebx at cur_pos
+    ; --- Standard B=1 decode step (--no-mtp or final single token) ---
+.dec_b1:
     mov [g_prompt_ids], ebx
     lea rdi, [g_ctx]
     lea rsi, [g_prompt_ids]
@@ -855,19 +994,37 @@ _start:
     call q38_forward_batch
     test rax, rax
     js .fail_fwd
-    mov [rsp + 76], eax
+    mov ebx, eax
+    mov [rsp + 76], ebx
     inc dword [rsp + 72]
+    xor r15d, r15d                  ; xhc_slot = 0
 
-    cmp r14d, -1
-    je .dec_loop
-    cmp r14d, eax
-    jne .dec_loop
-    inc qword [g_ctx + Q38Ctx.mtp_accepts]
+    inc dword [rsp + 68]
+    mov edi, ebx
+    lea rsi, [g_dec_buf]
+    mov edx, 4096
+    call dsv41_tok_decode
+    test rax, rax
+    jle .b1_eos
+    mov edi, 1
+    lea rsi, [g_dec_buf]
+    mov rdx, rax
+    call m_write_fd
+.b1_eos:
+    cmp ebx, Q38_EOS_ID
+    je .dec_done
+    cmp ebx, Q38_BOS_ID
+    je .dec_done
     jmp .dec_loop
 
 .dec_done:
     call m_now_ns
     mov [rsp + 56], rax             ; t_end_ns
+    cmp dword [g_ctx + Q38Ctx.debug_stats], 0
+    je .after_dec_prof
+    lea rdi, [s_prof_dec]
+    call m_print_prof
+.after_dec_prof:
 
     ; ========================================================================
     ; 8. Print 6-column benchmark summary to stderr
@@ -1088,3 +1245,37 @@ _start:
     mov eax, Q38_SYS_exit
     mov edi, 1
     syscall
+
+; m_print_prof(label [rdi]) - prints g_ctx.prof_ns[0..11] in tenths of ms
+m_print_prof:
+    push rbx
+    push r12
+    call m_print_err
+%macro PR_PB 2
+    lea rdi, [%1]
+    call m_print_err
+    mov rax, [g_ctx + Q38Ctx.prof_ns + (%2)*8]
+    xor edx, edx
+    mov rcx, 100000
+    div rcx
+    mov edi, 2
+    mov rsi, rax
+    call m_print_tenths_fd
+%endmacro
+    PR_PB s_pb0,  0
+    PR_PB s_pb1,  1
+    PR_PB s_pb2,  2
+    PR_PB s_pb3,  3
+    PR_PB s_pb4,  4
+    PR_PB s_pb5,  5
+    PR_PB s_pb6,  6
+    PR_PB s_pb7,  7
+    PR_PB s_pb8,  8
+    PR_PB s_pb9,  9
+    PR_PB s_pb10, 10
+    PR_PB s_pb11, 11
+    lea rdi, [s_nl]
+    call m_print_err
+    pop r12
+    pop rbx
+    ret

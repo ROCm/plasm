@@ -64,7 +64,7 @@ assemble_native_g11() {
 }
 
 # 1. Auto-translate all non-WMMA kernels
-for k in k_q38_embed_q8 k_q38_q8_gemv k_q38_hc_ops k_q38_gdn_ops k_q38_attn_ops k_q38_moe_ops; do
+for k in k_q38_embed_q8 k_q38_q8_gemv k_q38_hc_ops k_q38_gdn_ops k_q38_attn_ops k_q38_moe_ops k_q38_moe_prep_res; do
     translate_one "$k" "$SRC/kernels/$k.asm" ""
 done
 
