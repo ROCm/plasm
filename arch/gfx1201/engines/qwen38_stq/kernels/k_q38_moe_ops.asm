@@ -21,7 +21,7 @@
 ;
 ; Modes:
 ;   mode 0: router_bf16_gemv   (block=128, grid=ceil(B/8)*129*128, lds=0)
-;           8-token batched BF16 router GEMM (cuts router weight DRAM reads by 8x!)
+;           8-token batched BF16 router GEMM (cuts router weight DRAM reads by 8x.)
 ;           p0=logits[B,512], p1=sh_gate_logit[B], p2=x[B,2560], p3=router_w_bf16[512,2560],
 ;           p4=sh_gate_w_bf16[2560]
 ;           Row 0..511 -> logits[b, row]; Row 512 -> sh_gate_logit[b]
@@ -182,7 +182,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     32, 256                    ; x_step
     R4_S_MOV_B32_LIT     33, 0xFFFF0000
 .m0_k_lp:
-    R4_GLOBAL_LOAD_B32   4,  2, 28, 0               ; bf16x2 weight (read ONCE for up to 8 toks!)
+    R4_GLOBAL_LOAD_B32   4,  2, 28, 0               ; bf16x2 weight (read ONCE for up to 8 toks.)
     R4_GLOBAL_LOAD_B64   18, 3, 8,  0               ; tok 0 f32x2
     R4_S_CMP_LT_U32      R_IMM(1), 35
     R4_S_CBRANCH_SCC0    .m0_ld_wt

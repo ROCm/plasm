@@ -832,7 +832,7 @@ _start:
 .after_pf_prof:
 
     ; ========================================================================
-    ; 7. Decode loop (greedy, with TRUE speculative MTP-1..3 verification!)
+    ; 7. Decode loop (greedy, with TRUE speculative MTP-1..3 verification.)
     ;    [rsp+76] = pending/last token, r15d = xhc_slot_idx (0 initially)
     ; ========================================================================
     xor r15d, r15d                  ; xhc_slot = 0 after prefill
@@ -913,7 +913,7 @@ _start:
     jmp .draft_lp
 .draft_done:
 
-    ; Run batched speculative verification B = K + 1 tokens in ONE forward pass!
+    ; Run batched speculative verification B = K + 1 tokens in ONE forward pass.
     lea rdi, [g_ctx]
     lea rsi, [g_verify_ids]
     lea edx, [r14d + 1]             ; B = K + 1
@@ -950,7 +950,7 @@ _start:
     add [rsp + 72], eax
     mov r15d, r12d                  ; xhc_slot = a
 
-    ; Emit tokens pred_ids[0 .. a] (which are d_0..d_{a-1} + bonus pred_ids[a])!
+    ; Emit tokens pred_ids[0 .. a] (which are d_0..d_{a-1} + bonus pred_ids[a]).
     xor r13d, r13d                  ; k = 0..a
 .emit_lp:
     cmp r13d, r12d
@@ -979,7 +979,7 @@ _start:
     inc r13d
     jmp .emit_lp
 .emit_done:
-    ; ebx holds pred_ids[a] (the new last_tok!)
+    ; ebx holds pred_ids[a] (the new last_tok.)
     mov [rsp + 76], ebx
     jmp .dec_loop
 

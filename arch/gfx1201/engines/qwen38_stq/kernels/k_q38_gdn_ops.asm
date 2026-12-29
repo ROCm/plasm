@@ -7,8 +7,8 @@
 ;   - hk = hv / 3 (contiguous repeat_interleave=3, HuggingFace/Sushi layout)
 ;   - output_gate_type = "sigmoid": rms_norm(y, norm_w) * sigmoid(z) (NOT silu)
 ;   - VGPR-resident S[0..127, j] in v[64..191]: loads S ONCE before token loop
-;     and stores ONCE after (eliminates 4*B global passes -> ~25x faster prefill,
-;     2x faster decode).
+;     and stores ONCE after (eliminates 4*B global passes -> VGPR-resident state across chunk prefill,
+;     fewer global passes decode).
 ;   - Optional ring-slot mode (+0x50 ring_base != 0) writes each token's post
 ;     state into ring_base + ((slot0 + tok) % ring_n) * ring_stride for O(1)
 ;     zero-copy MTP speculative commit/rollback.
@@ -324,7 +324,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     6, R_F1, 6
     R4_V_RCP_F32_E32     6, R_VSRC(6)               ; v6 = beta
 
-    ; 3. Pass 1 (100% in VGPRs!): S[i,j] *= g; kv_mem = sum_i S[i,j] * k[i]
+    ; 3. Pass 1 (100% in VGPRs.): S[i,j] *= g; kv_mem = sum_i S[i,j] * k[i]
     R4_V_MOV_B32_E32     7, R_IMM(0)                ; kv_mem
 %assign _i 0
 %rep 32
@@ -348,7 +348,7 @@ times (256 - 64) db 0
     R4_V_SUB_F32_E32     7, R_VSRC(3), 7
     R4_V_MUL_F32_E32     7, R_VSRC(7), 6            ; v7 = delta
 
-    ; 4. Pass 2 (100% in VGPRs!): S[i,j] += k[i] * delta; out[j] = sum_i S[i,j] * q[i]
+    ; 4. Pass 2 (100% in VGPRs.): S[i,j] += k[i] * delta; out[j] = sum_i S[i,j] * q[i]
     R4_V_MOV_B32_E32     19, R_IMM(0)               ; out[j]
 %assign _i 0
 %rep 32

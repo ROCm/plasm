@@ -1201,7 +1201,7 @@ q38_ple_gather_f32:
     jae .wave_do_flush
     mov eax, [r12 + PLE_OFF_MISS_IDX + r15*4]
     mov rdx, [r12 + PLE_OFF_ROW_ID + rax*8] ; row_id
-    ; Re-check RowCache (may have been populated by an earlier wave!)
+    ; Re-check RowCache (may have been populated by an earlier wave.)
     mov r8, 0x9E3779B97F4A7C15
     imul r8, rdx
     shr r8, 32
