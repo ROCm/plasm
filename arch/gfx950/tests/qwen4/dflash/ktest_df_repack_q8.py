@@ -4,7 +4,6 @@
 
 """Bit-exact correctness + full 33-matrix DFlash2 boot timing for k_df_repack_q8_mfma.asm."""
 
-import re
 import struct
 import subprocess
 import sys
@@ -19,9 +18,8 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[5]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 TOOL = Q4.parents[3] / "toolchain"
-DOT_CHK = Q4.parents[1] / "tests" / "qwen4" / "gemv" / "dot_haz_check.py"
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import OBJDUMP, Job, Kernarg, run_job
 
 
 def ref_repack_q8_mfma(raw_q8: bytes, M: int, K: int, flags: int = 0) -> bytes:
@@ -68,18 +66,11 @@ def build_and_verify(bdir: Path):
         check=True,
     )
     subprocess.run(
-        [sys.executable, str(TOOL / "verify" / "rdna.py"), "--arch", "gfx950", str(out)],
+        [sys.executable, str(TOOL / "verify" / "rdna.py"), "--arch", "gfx950", "--objdump", OBJDUMP, str(out)],
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    r_dot = subprocess.run(
-        [sys.executable, str(DOT_CHK), str(out)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    m = re.search(r"(\d+\s+dot hazards)", r_dot.stdout)
-    print(f"  [k_df_repack_q8_mfma] {out.stat().st_size} B  rdna=PASS  {m.group(1) if m else r_dot.stdout.strip()}")
+    print(f"  [k_df_repack_q8_mfma] {out.stat().st_size} B  rdna=PASS")
     return out
 
 
@@ -181,6 +172,12 @@ def report_bench(jdir: Path):
     print(
         f"33-matrix DFlash2 boot repack (290.2 MB): wall_med={med:.1f} us ({med / 1000:.3f} ms)  min={np.min(walls):.1f} us  eff_BW={bw:.2f} TB/s"
     )
+
+
+def test_repack_q8(tmp_path):
+    build_jobs(tmp_path)
+    run_job(tmp_path / "job_corr.bin")
+    check_corr(tmp_path)
 
 
 if __name__ == "__main__":

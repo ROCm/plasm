@@ -34,6 +34,7 @@ MODEL.DAT
 
 # Python & OS
 __pycache__/
+.pytest_cache/
 *.pyc
 .DS_Store
 Thumbs.db
