@@ -336,7 +336,7 @@ int main(int argc, char **argv) {
     // ------------------------------------------------------------------------
     // 4. k_stq_spec1_moe_gu + k_stq_spec1_moe_dn:
     //    B=2, topk=2, U=2, K=256, N=128, mixed rates:
-    //    u=0: n=64 (W<=32 path, MTP-1 rate!), u=1: n=80 (W>32 path, 4bpw rate!)
+    //    u=0: n=64 (W<=32 path, MTP-1 rate), u=1: n=80 (W>32 path, 4bpw rate)
     //    pack tile order, spec1-w15, unclamped SwiGLU
     // ------------------------------------------------------------------------
     {

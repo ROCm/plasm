@@ -113,7 +113,7 @@ def main():
         rel_w = float(np.max(np.abs(got_w - want_w))) / max(float(np.max(np.abs(want_w))), 1e-6)
         assert rel_w < 5e-3, f"n80 WMMA prefill mismatch: rel={rel_w}"
 
-        # Check 4: SPEC1 MoE GU + DN (mixed W<=32 and W>32!)
+        # Check 4: SPEC1 MoE GU + DN (mixed W<=32 and W>32)
         got_gu = np.fromfile(d / "s1moe_gu_out.bin", dtype=np.float32).reshape(Bm, 2, Nm)
         want_gu = np.zeros_like(got_gu)
         for u in range(2):
