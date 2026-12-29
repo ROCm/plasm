@@ -744,7 +744,7 @@ static void test_overlap_prep(uint32_t al) {
     ov_zeros_after0  = m_ov.zero_calls;
     assert(b_ov.overlap_hits == 19u && b_ov.overlap_aborts == 0u);
     assert(b_ov.overlap_wt_hits > 0u && b_ov.overlap_wt_hits < 19u); /* page crossings skip pre-wt cleanly */
-    assert(ov_zeros_after0 == 0u && ref_zeros_after0 == 19u * 12u);  /* 0 post-sync zeroes vs 228! */
+    assert(ov_zeros_after0 == 0u && ref_zeros_after0 == 19u * 12u);  /* 0 post-sync zeroes instead of 228 */
     assert(ov_bytes_after0 * 4u < ref_bytes_after0);                 /* >4x drop in post-sync put bytes + 100% of 42KB/rank zeros hidden */
 
     if (al) {
@@ -791,7 +791,7 @@ static void test_overlap_prep(uint32_t al) {
         assert(memcmp(&rs_ref, &rs_ov, sizeof(rs_ref)) == 0);
     }
 
-    /* (7) Rank-3-only SWA page remap MUST miss overlap_wt_ok and re-upload rank 3 wt_desc */
+    /* (7) Rank-3-only SWA page remap has to miss overlap_wt_ok and re-upload rank 3 wt_desc */
     m_ov.suppress_early = 0;
     {
         uint32_t bt_swa_r3[64];

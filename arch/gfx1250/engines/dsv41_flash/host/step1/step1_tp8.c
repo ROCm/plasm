@@ -841,7 +841,7 @@ int step1_tp8_follow(Dsv41Serve *s, const char **why) {
         const uint64_t t0 = now_ns();
         const uint32_t *sc = (const uint32_t *)s->sched;
         const int busy = sc[16] || sc[17];
-        watch(LOOP_S, "waiting for tray 0's main loop");   /* tray 0 goes round at least every 50 ms, or its own watchdog speaks */
+        watch(LOOP_S, "waiting for tray 0's main loop");   /* tray 0 goes round again and again (its poll has a short limit), or its own watchdog speaks */
         while (__atomic_load_n(&T.granted, __ATOMIC_ACQUIRE) < T.it) {
             if (faulted(why)) return -1;
             if (now_ns() - t0 < (busy ? 5000000u : 50000u)) { for (int i = 0; i < 16; ++i) _mm_pause(); } else usleep(50);

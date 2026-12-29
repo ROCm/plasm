@@ -951,7 +951,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                 }
             }
         }
-        /* Draft-dependent tokens/snapshot (236 B/rank) are ALWAYS uploaded after draft sync. */
+        /* Draft-dependent tokens/snapshot (236 B/rank) are always uploaded after draft sync. */
         if (b->ops.put_dev(b->ops_ctx, (int)r, bk->tids_va, tids, sizeof(tids)) != 0 ||
             b->ops.put_dev(b->ops_ctx, (int)r, bk->dids_va, dids, sizeof(dids)) != 0 ||
             b->ops.put_dev(b->ops_ctx, (int)r, bk->snap_va, snap, sizeof(snap)) != 0) {

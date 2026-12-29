@@ -4,7 +4,7 @@
 #
 # dry_test_tp8.sh: two dry servers on this host play the two trays: the link over loopback, receive memory in shared memory,
 # a thread instead of the four GPUs of each (step1_standin.c). No device. Settings as in dry_test.sh, and
-#   SET=FILE       the object set (step1_tp8_set.h); SEG=FILE the seg-copy blob; LOGS=DIR; ONLY="name name" runs these alone
+#   SET=FILE       the object set (step1_tp8_set.h); SEG=FILE the seg-copy blob; LOGS=DIR; CASES="name name" runs these alone
 cd "$(dirname "$0")/../serve" || exit 1
 ulimit -c 0
 M=${MODEL:-/mnt/data/models/DeepSeek-V4.1-Flash}; LUT=${LUT:?}; B=${BLOBS:?}; SEG=${SEG:?}; SET=${SET:?}; LOGS=${LOGS:-../step1/build}; P=${PORT_BASE:-21300}; fail=0; n=0
@@ -28,7 +28,7 @@ code() {   # TRAY CODE SECONDS: it ends by itself with this code
 }
 clean() { code 0 $1 20; code 1 $1 20; for t in 0 1; do want $t 'taken apart in order$'; none $t 'NOT TAKEN'; done; }
 held() { sleep 6; kill -0 ${PID[$1]} 2>/dev/null || bad "tray $1 did not hold its memory"; want $1 'HOLDING'; kill -USR1 ${PID[$1]}; code $1 3 10; want $1 'NOT TAKEN APART'; }
-begin() { T=$1; ok=1; [ -z "$ONLY" ] || [[ " $ONLY " == *" $1 "* ]] || return 1; L=$LOGS/tp8_$1; : > $L.client; n=$((n + 1)); }
+begin() { T=$1; ok=1; [ -z "$CASES" ] || [[ " $CASES " == *" $1 "* ]] || return 1; L=$LOGS/tp8_$1; : > $L.client; n=$((n + 1)); }
 end() { for x in "${PID[@]}"; do ls /dev/shm/dsv41_dry_${x}_* > /dev/null 2>&1 && { [ "$1" = left ] || bad "shared memory of $x is left"; rm -f /dev/shm/dsv41_dry_${x}_[0-9]*; }; done; [ $ok = 1 ] && echo "PASS $T"; }
 int() { kill -INT ${PID[$1]}; }
 

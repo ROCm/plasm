@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Requests for the dry 8-rank server (dry_test_tp8.sh). The dry model's token at position P is 7 P + 3 + 1009 f, f = first token.
 tp8_client.py PORT one N GEN | turns K | eos | cancel N AFTER | queued | partial | broken"""
+
 import json
 import socket
 import sys
@@ -20,7 +21,9 @@ def prompt(n, h):
 
 
 def send(ids, gen, eos=False):
-    body = json.dumps({"prompt_token_ids": ids, "max_tokens": gen, "stream": True, "ignore_eos": not eos, "temperature": 0})
+    body = json.dumps(
+        {"prompt_token_ids": ids, "max_tokens": gen, "stream": True, "ignore_eos": not eos, "temperature": 0}
+    )
     s = socket.create_connection(("127.0.0.1", port), timeout=60)
     s.sendall(f"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
     return s
@@ -34,8 +37,12 @@ def read(s, limit=None):
         except ConnectionResetError:
             d = b""
         out += d
-        t = [int(x) for l in out.decode(errors="ignore").split("\n") if l.startswith("data: {") and l.endswith("}")
-             for x in json.loads(l[6:])["choices"][0]["text"].split()]
+        t = [
+            int(x)
+            for l in out.decode(errors="ignore").split("\n")
+            if l.startswith("data: {") and l.endswith("}")
+            for x in json.loads(l[6:])["choices"][0]["text"].split()
+        ]
         if not d or (limit and len(t) >= limit):
             return t, b"[DONE]" in out
 
@@ -44,8 +51,10 @@ def check(ids, gen, name, eos=False, want_n=None):
     got, done = read(send(ids, gen, eos))
     want = [tok(len(ids) + i, ids[0]) for i in range(gen if want_n is None else want_n)]
     if got != want or not done:
-        sys.exit(f"{name}: {len(got)} tokens of {len(want)}, done {done}, first difference at "
-                 f"{next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))}")
+        sys.exit(
+            f"{name}: {len(got)} tokens of {len(want)}, done {done}, first difference at "
+            f"{next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))}"
+        )
     print(name, "exact,", len(got), "tokens")
     return got
 

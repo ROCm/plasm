@@ -77,7 +77,7 @@ int main(void) {
     assert(gpu4_enqueue_step(&ctx, 0, &args, 0) == -1);
     assert(ctx.stop_latched == 1 && gpu4_kick_and_sync(&ctx) == -1 && g_kick_calls == 0);
 
-    /* 3. Duplicate draft on rank 0 (cdx probe_stop.c!) rejected and latches terminal stop */
+    /* 3. Duplicate draft on rank 0 rejected and latches terminal stop */
     init_mock_ctx(&ctx, outh_mem, ka_mem);
     for (int r = 0; r < 4; ++r) assert(gpu4_enqueue_step(&ctx, r, &args, 0) == 0);
     assert(gpu4_enqueue_step(&ctx, 0, &args, 1) == 0);
