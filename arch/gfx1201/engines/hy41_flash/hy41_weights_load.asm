@@ -1504,7 +1504,7 @@ hy41_weights_load:
     xor r13d, r13d                  ; rec_id = 0 .. r15d - 1
 .pl0_lp:
     cmp r13d, r15d
-    jae .init_ws1
+    jae .pl0_res_tbl
     mov r14, r13
     shl r14, 6
     add r14, [rbx + Hy41Ctx.ws_recs] ; desc = &ws_recs[rec_id]
@@ -1571,6 +1571,94 @@ hy41_weights_load:
     js .err_ws
     inc r13d
     jmp .pl0_lp
+
+.pl0_res_tbl:
+    ; All r15d routed experts are permanently resident in Pool B at
+    ; ws_pool_b_va + rec_id * max_rec_bytes. Build GPU lookup table
+    ; res_exp_tbl_va[r15d x 128B] for zero-sync B=1 resident MoE prep!
+    mov rdi, r15
+    shl rdi, 7                      ; r15d * 128 B (~2.56 MiB)
+    add rdi, 4095
+    and rdi, ~4095
+    push rdi
+    mov esi, WL_KFD_GTT_CACHED
+    call kfd_alloc
+    pop rcx
+    test rax, rax
+    jz .init_ws1                    ; non-fatal fallback if alloc fails
+    mov [rbx + Hy41Ctx.res_exp_tbl_va], rax
+    add [rbx + Hy41Ctx.total_gpu_bytes], rcx
+    mov r14, rax                    ; tbl_base
+
+    xor r13d, r13d                  ; rec_id = 0 .. r15d - 1
+.rt_lp:
+    cmp r13d, r15d
+    jae .rt_done
+    mov eax, r13d
+    shr eax, 9
+    inc eax                         ; L = (rec_id >> 9) + 1
+    mov ecx, r13d
+    and ecx, 511                    ; eid = rec_id & 511
+    ; r8 = &idx->layers[L]
+    imul r8, rax, Hy41Layer_size
+    lea r8, [r12 + Hy41PackIndex.layers + r8]
+    ; g = expert_grp_tbl[L * 512 + eid]
+    shl eax, 9
+    add eax, ecx
+    mov r9, [rbx + Hy41Ctx.expert_grp_tbl]
+    movzx edx, byte [r9 + rax]
+    imul rdx, rdx, Hy41RateGroup_size
+    lea r8, [r8 + Hy41Layer.rate_groups + rdx] ; &rg[g]
+    movzx r9d, word [r8 + Hy41RateGroup.expert_start]
+    sub ecx, r9d                    ; local_e = eid - expert_start
+    imul r10, rcx, HY41_SUH_MOE_BYTES ; scale byte off
+
+    ; slot_va = ws_pool_b_va + rec_id * max_rec_bytes
+    mov eax, [r12 + Hy41PackIndex.max_rec_bytes]
+    imul rax, r13
+    add rax, [rbx + Hy41Ctx.ws_pool_b_va] ; gate_va
+    mov rdi, r13
+    shl rdi, 7
+    add rdi, r14                    ; dst = &res_exp_tbl[rec_id]
+    mov [rdi + 0x00], rax           ; gate_va
+    mov edx, [r8 + Hy41RateGroup.up_dst_off]
+    lea rsi, [rax + rdx]
+    mov [rdi + 0x08], rsi           ; up_va
+    mov edx, [r8 + Hy41RateGroup.dn_dst_off]
+    lea rsi, [rax + rdx]
+    mov [rdi + 0x10], rsi           ; dn_va
+
+    mov rsi, [r8 + Hy41RateGroup.gate_suh_va]
+    add rsi, r10
+    mov [rdi + 0x18], rsi
+    mov rsi, [r8 + Hy41RateGroup.gate_svh_va]
+    add rsi, r10
+    mov [rdi + 0x20], rsi
+    mov rsi, [r8 + Hy41RateGroup.up_suh_va]
+    add rsi, r10
+    mov [rdi + 0x28], rsi
+    mov rsi, [r8 + Hy41RateGroup.up_svh_va]
+    add rsi, r10
+    mov [rdi + 0x30], rsi
+    mov rsi, [r8 + Hy41RateGroup.dn_suh_va]
+    add rsi, r10
+    mov [rdi + 0x38], rsi
+    mov rsi, [r8 + Hy41RateGroup.dn_svh_va]
+    add rsi, r10
+    mov [rdi + 0x40], rsi
+
+    movzx edx, word [r8 + Hy41RateGroup.n_gate]
+    mov [rdi + 0x48], edx
+    movzx edx, word [r8 + Hy41RateGroup.n_up]
+    mov [rdi + 0x4C], edx
+    movzx edx, word [r8 + Hy41RateGroup.n_dn]
+    mov [rdi + 0x50], edx
+    mov dword [rdi + 0x54], 0
+
+    inc r13d
+    jmp .rt_lp
+.rt_done:
+    mov dword [rbx + Hy41Ctx.all_experts_resident], 1
 
 .init_ws1:
     ; Optional Card 1 WsEngine when pp2 == 1

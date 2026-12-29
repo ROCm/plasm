@@ -95,6 +95,9 @@ struc Hy41Ctx
     .pp2_cur_dev:           resd 1
     .karg_cursor:           resd 1
     .last_err:              resd 1
+    .all_experts_resident:  resd 1
+    ._res_pad:              resd 1
+    .res_exp_tbl_va:        resq 1                  ; [41, 512, 128B] GPU resident expert table
 
     ; Total GPU memory allocated (for Peak memory GiB reporting)
     .total_gpu_bytes:       resq 1
@@ -243,6 +246,32 @@ struc Hy41Ctx
     .moe_rec_vas:           resq 512
     .moe_eid_to_u:          resw 512                ; 0xFFFF = unseen
     .eng_row_ids:           resd (64 * 16)          ; up to 64 tokens x 16 heads
+endstruc
+
+%define HY41_PROF_N_PHASES          14
+%define HY41_P_EMBED                0
+%define HY41_P_ENG_IO               1
+%define HY41_P_ENG_GPU              2
+%define HY41_P_IHC                  3
+%define HY41_P_MLA_STQ              4
+%define HY41_P_MLA_KVA              5
+%define HY41_P_MLA_ABSORB           6
+%define HY41_P_MLA_ATTN             7
+%define HY41_P_INDEXER              8
+%define HY41_P_DENSE_FFN            9
+%define HY41_P_ROUTER_SH            10
+%define HY41_P_MOE_WS_HOST          11
+%define HY41_P_MOE_ROUTED           12
+%define HY41_P_LM_HEAD              13
+
+struc Hy41Prof
+    .enabled:               resd 1
+    .pf_calls:              resd 1
+    .dec_calls:             resd 1
+    ._pad:                  resd 1
+    .t0_ns:                 resq 1
+    .pf_ns:                 resq HY41_PROF_N_PHASES
+    .dec_ns:                resq HY41_PROF_N_PHASES
 endstruc
 
 %endif

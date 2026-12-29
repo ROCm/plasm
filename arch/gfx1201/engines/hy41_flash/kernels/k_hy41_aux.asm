@@ -14,6 +14,11 @@
 ;   mode 4: Reduce topk_sum: out[t, d] = sum_{k=0..topk-1} in[(t*topk + k)*N + d]
 ;           ptr0 = out[B, N] f32, ptr1 = in[B, topk, N] f32, p0 = B, p1 = N, p2 = topk
 ;           grid_x = B * 256, block_x = 256 (N multiple of 256; e.g. 1536 = 6/thread)
+;   mode 5: GPU-side resident B=1 MoE pointer prep (zero host sync!):
+;           ptr0 = gate_ptrs_va (fixed offsets +0x0000..+0xA900 for all 14 GTT arrays)
+;           ptr1 = res_exp_tbl_layer (512 x 128B: 9x u64 ptrs + 3x u32 rates)
+;           ptr2 = topk_ids_va (u32[16])
+;           grid_x = 32, block_x = 32 (lanes 0..15 copy 16 experts, lane 16 writes sentinels)
 ;
 ; Kernarg (64 B):
 ;   +0x00: u64 ptr0   (m0: out, m1: out_id, m2: out_bf16, m3: out_f32)
@@ -30,7 +35,7 @@ bits 64
 %include "rdna4_gfx12.inc"
 %include "hy41_gpu_isa.inc"
 
-RDNA4_KERNEL_DESC 256, 64, 64, 24, 0, 0x80
+RDNA4_KERNEL_DESC 256, 64, 64, 32, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9
@@ -48,6 +53,8 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .m3_eye
     R4_S_CMP_EQ_U32      14, R_IMM(4)
     R4_S_CBRANCH_SCC1    .m4_topk_sum
+    R4_S_CMP_EQ_U32      14, R_IMM(5)
+    R4_S_CBRANCH_SCC1    .m5_moe_prep_res
     R4_S_ENDPGM
 
 ; --- Mode 0: Unclamped SwiGLU ---
@@ -252,4 +259,95 @@ times (256 - 64) db 0
     R4_S_BRANCH          .m4_d_lp
 
 .exit:
+    R4_S_ENDPGM
+
+; --- Mode 5: GPU-side resident B=1 MoE pointer prep (block_x=32, grid_x=32) ---
+; ptr0 (s[4:5]) = gate_ptrs_va (base of 14 consecutive GTT pointer/rate/mask arrays):
+;   +0x0000 gate_ptrs[512]   +0x1000 up_ptrs     +0x2000 dn_ptrs
+;   +0x3000 gate_suh_ptrs    +0x4000 gate_svh    +0x5000 up_suh
+;   +0x6000 up_svh           +0x7000 dn_suh      +0x8000 dn_svh
+;   +0x9000 gate_n[512]      +0x9800 up_n        +0xA000 dn_n
+;   +0xA800 uniq_mask[64]    +0xA900 uniq_slots[64]
+; ptr1 (s[6:7]) = res_exp_tbl_layer (512 x 128B: 9x u64 at +0..+71, 3x u32 at +72..+83)
+; ptr2 (s[8:9]) = topk_ids_va (u32[16])
+.m5_moe_prep_res:
+    R4_V_CMP_GT_U32_E32  R_IMM(16), 0               ; lane < 16?
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = lane * 4
+    R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; v2 = lane * 8
+    R4_GLOBAL_LOAD_B32   3, 1, 8, 0                 ; v3 = eid = topk_ids[lane]
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 3, R_IMM(7), 3             ; v3 = eid * 128 (entry byte off)
+
+    ; Load 9 x u64 pointers + 3 x u32 rates from res_exp_tbl_layer[eid]
+    R4_GLOBAL_LOAD_B128  4,  3, 6, 0                ; gate_va, up_va
+    R4_GLOBAL_LOAD_B128  8,  3, 6, 16               ; dn_va, gate_suh
+    R4_GLOBAL_LOAD_B128  12, 3, 6, 32               ; gate_svh, up_suh
+    R4_GLOBAL_LOAD_B128  16, 3, 6, 48               ; up_svh, dn_suh
+    R4_GLOBAL_LOAD_B64   20, 3, 6, 64               ; dn_svh
+    R4_GLOBAL_LOAD_B128  22, 3, 6, 72               ; n_gate, n_up, n_dn, pad
+    R4_S_WAIT_LOADCNT    0
+
+    ; Store 9 x u64 pointers using scalar base advances (s[16:17] = dst_base)
+    R4_S_MOV_B32         16, 4
+    R4_S_MOV_B32         17, 5
+    R4_S_MOV_B32_LIT     19, 4096
+    R4_GLOBAL_STORE_B64  2, 4,  16, 0               ; gate_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 6,  16, 0               ; up_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 8,  16, 0               ; dn_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 10, 16, 0               ; gate_suh_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 12, 16, 0               ; gate_svh_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 14, 16, 0               ; up_suh_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 16, 16, 0               ; up_svh_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 18, 16, 0               ; dn_suh_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 20, 16, 0               ; dn_svh_ptrs[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+
+    ; Now s[16:17] = gate_ptrs_va + 0x9000 (gate_n_va)
+    R4_S_MOV_B32_LIT     19, 2048
+    R4_GLOBAL_STORE_B32  1, 22, 16, 0               ; gate_n[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B32  1, 23, 16, 0               ; up_n[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_GLOBAL_STORE_B32  1, 24, 16, 0               ; dn_n[u]
+    R4_S_ADD_CO_U32      16, 16, 19
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+
+    ; Now s[16:17] = gate_ptrs_va + 0xA800 (uniq_mask_va), +0x100 = uniq_slots_va
+    R4_V_MOV_B32_E32     4, R_IMM(1)
+    R4_GLOBAL_STORE_B32  1, 4, 16, 0                ; uniq_mask[u] = 1
+    R4_GLOBAL_STORE_B32  1, 0, 16, 256              ; uniq_slots[u] = u (0..15)
+    R4_S_MOV_B32         S_EXEC_LO, 18
+
+    ; Lane 16 writes zero sentinels gate_ptrs[16] = 0 and dn_ptrs[16] = 0
+    R4_V_CMP_EQ_U32_E32  R_IMM(16), 0
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_MOV_B32_E32     5, R_IMM(0)
+    R4_V_MOV_B32_LIT     2, 128                     ; 16 * 8
+    R4_GLOBAL_STORE_B64  2, 4, 4, 0                 ; gate_ptrs[16] = 0
+    R4_S_MOV_B32_LIT     19, 8192                   ; +0x2000 = dn_ptrs
+    R4_S_ADD_CO_U32      16, 4, 19
+    R4_S_ADD_CO_CI_U32   17, 5, R_IMM(0)
+    R4_GLOBAL_STORE_B64  2, 4, 16, 0                ; dn_ptrs[16] = 0
+    R4_S_MOV_B32         S_EXEC_LO, 18
     R4_S_ENDPGM

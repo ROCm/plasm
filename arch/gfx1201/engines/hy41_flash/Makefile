@@ -47,7 +47,7 @@ HY41_K      := k_hy41_bf16_gemm k_hy41_ihc_pre k_hy41_ihc_post \
                k_hy41_router_top16 k_hy41_engram k_hy41_aux
 
 STQ_TRANS_K := k_stq_embed_spec1 k_stq_spec1_n80_fast k_stq_spec1_n96_fast \
-               k_stq_pair1_moe_gu k_stq_pair1_moe_dn
+               k_stq_split_reduce k_stq_pair1_moe_gu k_stq_pair1_moe_dn
 
 WMMA_K      := k_stq_spec1_n80_wmma_pf k_stq_spec1_n96_wmma_pf \
                k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn
@@ -93,6 +93,9 @@ $(K12_DIR)/k_stq_spec1_n80_fast.bin: $(STQ_DIR)/k_stq_spec1_n80_fast.asm | $(K12
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
 
 $(K12_DIR)/k_stq_spec1_n96_fast.bin: $(STQ_DIR)/k_stq_spec1_n96_fast.asm | $(K12_DIR)
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
+
+$(K12_DIR)/k_stq_split_reduce.bin: $(STQ_DIR)/k_stq_split_reduce.asm | $(K12_DIR)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
 
 $(K12_DIR)/k_stq_spec1_n80_wmma_pf.bin: $(STQ_DIR)/k_stq_spec1_n80_wmma_pf.asm | $(K12_DIR)

@@ -39,6 +39,7 @@ extern dsv41_tok_decode
 extern hy41_ctx_init
 extern hy41_ctx_fini
 extern hy41_step_batch
+extern g_hy41_prof
 
 section .rodata
 
@@ -78,6 +79,7 @@ s_opt_pp2:          db '--pp2',0
 s_opt_pp2_split:    db '--pp2-split',0
 s_opt_vram1_gb:     db '--stream-vram1-gb',0
 s_opt_raw_ids:      db '--dump-ids',0
+s_opt_profile:      db '--profile',0
 s_opt_help:         db '--help',0
 s_opt_h:            db '-h',0
 
@@ -126,6 +128,29 @@ s_st_evict:         db ' evictions=',0
 s_st_ssd:           db '[STREAM] SSD I/O:         reads=',0
 s_st_eng_pfx:       db '[ENGRAM] Total:           hits=',0
 s_st_eng_ssd:       db ' ssd_reads=',0
+s_prof_hdr:         db 10,'--- PROFILE (ms, sync-isolated) ---',10,0
+s_prof_pf_calls:    db 'PF chunks=',0
+s_prof_dec_calls:   db '  DEC steps=',0
+s_prof_col:         db 'Phase                PF_ms     DEC_ms   DEC_ms/tok',10,0
+s_prof_sep:         db '   ',0
+s_p0:               db 'embed         ',0
+s_p1:               db 'engram_io     ',0
+s_p2:               db 'engram_gpu    ',0
+s_p3:               db 'ihc           ',0
+s_p4:               db 'mla_stq       ',0
+s_p5:               db 'mla_kva       ',0
+s_p6:               db 'mla_absorb    ',0
+s_p7:               db 'mla_attn      ',0
+s_p8:               db 'indexer       ',0
+s_p9:               db 'dense_ffn     ',0
+s_p10:              db 'router_sh     ',0
+s_p11:              db 'moe_ws_host   ',0
+s_p12:              db 'moe_routed    ',0
+s_p13:              db 'lm_head       ',0
+align 8
+prof_names:
+    dq s_p0, s_p1, s_p2, s_p3, s_p4, s_p5, s_p6
+    dq s_p7, s_p8, s_p9, s_p10, s_p11, s_p12, s_p13
 s_dot:              db '.',0
 s_sp:               db ' ',0
 s_neg:              db '-',0
@@ -487,6 +512,7 @@ _start:
     OPT_FLAG s_opt_debug,       [g_cfg + Hy41InitCfg.debug_stats]
     OPT_FLAG s_opt_pp2,         [g_cfg + Hy41InitCfg.pp2]
     OPT_FLAG s_opt_raw_ids,     [rsp + 32]
+    OPT_FLAG s_opt_profile,     [g_hy41_prof + Hy41Prof.enabled]
 
     inc rbx
     jmp .arg_lp
@@ -1017,7 +1043,7 @@ _start:
 
 .pr_eng:
     cmp dword [g_ctx + Hy41Ctx.engram_active_mask], 0
-    je .cleanup_ok
+    je .pr_prof
     xor r12d, r12d
     xor r13d, r13d
     xor ecx, ecx
@@ -1040,6 +1066,70 @@ _start:
     call m_print_u64
     lea rdi, [s_nl]
     call m_print
+
+.pr_prof:
+    cmp dword [g_hy41_prof + Hy41Prof.enabled], 0
+    je .cleanup_ok
+    lea rdi, [s_prof_hdr]
+    call m_print
+    lea rdi, [s_prof_pf_calls]
+    call m_print
+    mov edi, [g_hy41_prof + Hy41Prof.pf_calls]
+    call m_print_u64
+    lea rdi, [s_prof_dec_calls]
+    call m_print
+    mov edi, [g_hy41_prof + Hy41Prof.dec_calls]
+    call m_print_u64
+    lea rdi, [s_nl]
+    call m_print
+    lea rdi, [s_prof_col]
+    call m_print
+
+    xor ebx, ebx
+.pr_p_lp:
+    cmp ebx, HY41_PROF_N_PHASES
+    jae .cleanup_ok
+    lea rax, [prof_names]
+    mov rdi, [rax + rbx*8]
+    call m_print
+    lea rdi, [s_prof_sep]
+    call m_print
+    mov rax, [g_hy41_prof + Hy41Prof.pf_ns + rbx*8]
+    xor edx, edx
+    mov rcx, 10000                  ; ns -> ms*100
+    div rcx
+    mov rdi, rax
+    call m_print_fixed2
+    lea rdi, [s_prof_sep]
+    call m_print
+    mov rax, [g_hy41_prof + Hy41Prof.dec_ns + rbx*8]
+    xor edx, edx
+    mov rcx, 10000
+    div rcx
+    mov rdi, rax
+    call m_print_fixed2
+    lea rdi, [s_prof_sep]
+    call m_print
+    mov r12d, [g_hy41_prof + Hy41Prof.dec_calls]
+    test r12d, r12d
+    jz .pr_p_z
+    mov rax, [g_hy41_prof + Hy41Prof.dec_ns + rbx*8]
+    xor edx, edx
+    div r12
+    xor edx, edx
+    mov rcx, 10000
+    div rcx
+    mov rdi, rax
+    call m_print_fixed2
+    jmp .pr_p_nl
+.pr_p_z:
+    xor edi, edi
+    call m_print_fixed2
+.pr_p_nl:
+    lea rdi, [s_nl]
+    call m_print
+    inc ebx
+    jmp .pr_p_lp
 
 .cleanup_ok:
     lea rdi, [g_ctx]
