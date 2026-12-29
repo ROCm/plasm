@@ -891,14 +891,28 @@ static int gpu4_get_dev(void *vctx, int rank, void *dst, uint64_t dev_va, size_t
     return 0;
 }
 
+/* Offset of coherent host STOP word inside 4 KiB pinned outh page (OUTH_HOST_STOP_OFF). */
+#define STEP1_OUTH_HOST_STOP_OFF 2056u
+
+static uint32_t gpu4_read_host_stop(const Step1Gpu4Rank *rk) {
+    if (!rk || !rk->outh) return 0u;
+    return *(const volatile uint32_t *)((const uint8_t *)rk->outh + STEP1_OUTH_HOST_STOP_OFF);
+}
+
 static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_draft) {
     Step1Gpu4Ctx *ctx = (Step1Gpu4Ctx *)vctx;
     if (!ctx || !ctx->initialized || !args || rank < 0 || rank >= (int)STEP1_GPU4_RANKS) return -1;
-    if (!ctx->allow_peer_gpu_writes) return -1;
-    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
-    if (!ctx->kfd.has_cluster_packets || !ctx->kfd.has_cluster_packets(ctx->kfd_ctx)) return -1;
+    if (!ctx->allow_peer_gpu_writes || ctx->stop_latched) return -1;
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
+    if (!ctx->kfd.has_cluster_packets || !ctx->kfd.has_cluster_packets(ctx->kfd_ctx)) { ctx->stop_latched = 1; return -1; }
+    if (gpu4_read_host_stop(&ctx->rk[rank]) != 0u) { ctx->stop_latched = 1; return -1; }
 
     const int part = is_draft ? 1 : 0;
+    /* STOP_DANGER Point 1 state machine:
+     *   0 (idle) -> target (1) -> draft (2).
+     * Blocks standalone draft (0->draft), duplicate target (1/2->target), and duplicate draft (2->draft). */
+    if (part == 0 && ctx->enqueue_state[rank] != 0u) { ctx->stop_latched = 1; return -1; }
+    if (part == 1 && ctx->enqueue_state[rank] != 1u) { ctx->stop_latched = 1; return -1; }
     const Step1Gpu4Rank *rk = &ctx->rk[rank];
     const Step1Gpu4Obj *obj = &rk->obj[part];
 
@@ -911,23 +925,23 @@ static int gpu4_enqueue_step(void *vctx, int rank, const C1Args *args, int is_dr
     if ((grid_x % (obj->block_x * obj->cluster_x)) != 0u) return -1;
     const uint32_t block_x_packed = obj->block_x | (obj->cluster_x << 16);
 
-#if STEP1_TP == 8
-    /* A draft without a target in front of it in the same queue would wait for ranks that never started. */
-    if (part ? ctx->queued[rank] != 1 : ctx->queued[rank] != 0) return -1;
-#endif
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     memcpy(rk->karg_va[part], args, sizeof(C1Args));
 
     if (ctx->kfd.enqueue_cluster(ctx->kfd_ctx, rk->gpu, obj->desc_va, rk->karg_va[part],
-                                 grid_x, block_x_packed, obj->lds_bytes) != 0)
+                                 grid_x, block_x_packed, obj->lds_bytes) != 0) {
+        ctx->stop_latched = 1;
         return -1;
+    }
 
-    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
-#if STEP1_TP == 8
-    ctx->queued[rank]++;
-#endif
-    if (part) ctx->dispatches_draft++;
-    else      ctx->dispatches_target++;
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
+    if (part) {
+        ctx->enqueue_state[rank] = 2u;
+        ctx->dispatches_draft++;
+    } else {
+        ctx->enqueue_state[rank] = 1u;
+        ctx->dispatches_target++;
+    }
     return 0;
 }
 
@@ -961,22 +975,25 @@ static int gpu4_enqueue_hi_copy(void *vctx, int rank, uint64_t hi_desc_va) {
 
 static int gpu4_kick_and_sync(void *vctx) {
     Step1Gpu4Ctx *ctx = (Step1Gpu4Ctx *)vctx;
-    if (!ctx || !ctx->initialized || !ctx->allow_peer_gpu_writes) return -1;
+    if (!ctx || !ctx->initialized || !ctx->allow_peer_gpu_writes || ctx->stop_latched) return -1;
+    /* Require identical non-zero batch state across all ranks: either all target-only (1) or all target+draft (2). */
+    const uint8_t want_state = ctx->enqueue_state[0];
+    if (want_state != 1u && want_state != 2u) { ctx->stop_latched = 1; return -1; }
+    for (int r = 0; r < (int)STEP1_GPU4_RANKS; ++r) {
+        if (ctx->enqueue_state[r] != want_state || gpu4_read_host_stop(&ctx->rk[r]) != 0u) {
+            ctx->stop_latched = 1;
+            return -1;
+        }
+    }
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     /* Check g_mgpu_fatal before kick_all() so a dropped packet never kicks peer ranks */
-    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
-#if STEP1_TP == 8
-    for (int r = 0; r < (int)STEP1_GPU4_RANKS; ++r) if (!ctx->queued[r] || ctx->queued[r] != ctx->queued[0]) return -1;
-    memset(ctx->queued, 0, sizeof(ctx->queued));
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
     ctx->kfd.kick_all(ctx->kfd_ctx);
-    const int rang = ctx->kfd.ring(ctx->kfd_ctx);   /* on an error the STOP words are set: the wait below ends soon */
-    if (rang) { ctx->kfd.sync_all(ctx->kfd_ctx); return -1; }
-#else
-    ctx->kfd.kick_all(ctx->kfd_ctx);
-#endif
     if (ctx->after_kick) ctx->after_kick(ctx->after_kick_ctx);
-    if (ctx->kfd.sync_all(ctx->kfd_ctx) != 0) return -1;
-    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
+    const int s_rc = ctx->kfd.sync_all(ctx->kfd_ctx);
+    memset(ctx->enqueue_state, 0, sizeof(ctx->enqueue_state));
+    if (s_rc != 0) { ctx->stop_latched = 1; return -1; }
+    if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
     if (ctx->check_guards_on_sync) {
         char why[256] = "";
         if (step1_gpu4_check_guards(ctx, why, sizeof why) != 0) { fprintf(stderr, "server: one-launch step: GUARD OVERWRITTEN: %s\n", why); return -1; }

@@ -184,6 +184,9 @@ typedef struct {
     uint32_t         rope_rows;             /* validated RoPE row count (>= max_pos) */
     float            attn_scale;
     int              gpu_map[STEP1_GPU4_RANKS];
+#if STEP1_TP == 8
+    uint64_t         peer_recv[4][4];       /* [local GPU of rank r][rank p of the other process] */
+#endif
     Step1Gpu4KfdOps  kfd;
     void            *kfd_ctx;
     Step1Gpu4Rank    rk[STEP1_GPU4_RANKS];
@@ -198,10 +201,8 @@ typedef struct {
     uint64_t         dispatches_hi;
     uint64_t         dispatches_draft;
     uint64_t         guard_checks_passed;
-#if STEP1_TP == 8
-    uint64_t         peer_recv[4][4];       /* [local GPU of rank r][rank p of the other process] */
-    int              queued[4];             /* what waits in a rank's queue: 0 nothing, 1 target, 2 target and draft */
-#endif
+    uint8_t          enqueue_state[STEP1_GPU4_RANKS];   /* 0=idle, 1=target queued, 2=target+draft queued */
+    int              stop_latched;                      /* STOP_DANGER guard: terminal no-kick on host STOP or enqueue/sync fault */
 } Step1Gpu4Ctx;
 
 /* Manifest entry for one of the 8 rank objects (expected_sha256_hex is MANDATORY). */
