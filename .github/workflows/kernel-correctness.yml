@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 # Kernel correctness CI on AMD self-hosted runners. gfx950 (MI355X): build and statically verify every
-# gfx950 kernel and engine, then run the kernel correctness tests on the GPU (pytest).
+# gfx950 kernel and engine, then run the kernel correctness tests on the GPU (pytest). It runs on PRs
+# and on pushes to main that change the paths below, unless they change only Markdown.
 #
 # Runner: an MI355X with access to /dev/kfd and /dev/dri, NASM >= 2.16.03, GNU binutils, make,
 # python3 with venv, and ROCm LLVM at /opt/rocm/llvm/bin (or the ROCM_LLVM repository variable).
@@ -19,18 +20,28 @@ on:
       - "pyproject.toml"
       - "Makefile"
       - ".github/workflows/kernel-correctness.yml"
+      - "!**/*.md"
+  push:
+    branches: [main]
+    paths:
+      - "arch/gfx950/**"
+      - "toolchain/**"
+      - "pyproject.toml"
+      - "Makefile"
+      - ".github/workflows/kernel-correctness.yml"
+      - "!**/*.md"
 
 permissions:
   contents: read
 
 concurrency:
-  group: kernel-correctness-${{ github.ref }}
-  cancel-in-progress: true
+  group: kernel-correctness-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gfx950:
     # Pull requests from forks never reach the self-hosted runners.
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Self-hosted MI355X runners: add their labels here once the runners are registered.
     runs-on: self-hosted
     timeout-minutes: 120
