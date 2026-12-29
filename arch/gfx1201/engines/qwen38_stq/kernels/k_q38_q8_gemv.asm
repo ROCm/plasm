@@ -7,7 +7,7 @@
 ;   out[b, row] = out_scale * sum_k x[b, k] * (scale[row, k/gs] * q[row, k] + bias[row, k/gs])
 ;
 ; Shape-optimized 4-wave WG (block_x=128, 4 rows per WG, 1 Wave32 per row):
-;   - Dedicated 2x-unrolled B==1 decode fast path (256 elems/iter, 2x fewer
+;   - Dedicated 2x-unrolled B==1 decode fast path (256 elems/iter, halved
 ;     WAIT_LOADCNT stalls on hc.down K=10240 & hc.up K=320).
 ;   - Streams weights in 32-token register blocks (v[8..39] = 32 accumulators)
 ;     for B > 1, cutting Q8 weight traffic by 32x vs B=1 during prefill.
@@ -208,7 +208,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        57, 40, R_IMM(1)           ; 2 * sb_step
     R4_V_ADD_NC_U32_E32  5, 40, 4                   ; v5 = sb_off + sb_step
 .b1_pair_lp:
-    ; Issue BOTH chunks (0 and +128) in flight together!
+    ; Issue BOTH chunks (0 and +128) in flight together.
     R4_GLOBAL_LOAD_B32   60, 2, 8,  0
     R4_GLOBAL_LOAD_U16   61, 4, 10, 0
     R4_GLOBAL_LOAD_U16   62, 4, 12, 0

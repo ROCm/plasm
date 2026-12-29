@@ -70,7 +70,7 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       28, 0, 96                  ; s[28:29]=mtp_u_va, s[30:31]=mtp_d_va, s32=mtp_g_str, s33=mtp_d_str, s34=mtp_n
     R4_S_WAIT_KMCNT      0
 
-    ; Only lane 0 executes (single wave32, <= 40 entries, < 1 us total)
+    ; Only lane 0 executes (single wave32, <= 40 entries, < single-WG GPU prep total)
     R4_V_AND_B32_E32     1, R_IMM(31), 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 36, S_VCC_LO
@@ -274,7 +274,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     41, 0x4000                 ; DPTRS offset
     R4_S_ADD_CO_U32      58, 22, 41
     R4_S_ADD_CO_CI_U32   59, 23, R_IMM(0)
-    R4_GLOBAL_STORE_B32  1, 2, 58, 0                ; DPTRS lo = 0 (early break!)
+    R4_GLOBAL_STORE_B32  1, 2, 58, 0                ; DPTRS lo = 0 (early break.)
     R4_GLOBAL_STORE_B32  1, 2, 58, 4                ; DPTRS hi = 0
     R4_S_MOV_B32_LIT     41, 0x15000                ; UCNT offset
     R4_S_ADD_CO_U32      58, 22, 41

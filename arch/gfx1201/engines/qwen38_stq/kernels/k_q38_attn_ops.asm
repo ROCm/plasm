@@ -779,7 +779,7 @@ times (256 - 64) db 0
     R4_DS_LOAD_B32       18, 17, 0x408              ; wave_mask
     R4_S_WAIT_DSCNT      0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 18
-    R4_S_CBRANCH_VCCNZ   .m3_emit_wnx               ; empty wave -> skip 32 items!
+    R4_S_CBRANCH_VCCNZ   .m3_emit_wnx               ; empty wave -> skip 32 items.
     R4_S_LSHL_B32        49, 44, R_IMM(5)           ; j0 = w * 32
     R4_V_MOV_B32_E32     10, 49                     ; j = j0..j0+31
     R4_S_ADD_CO_U32      49, 49, R_IMM(32)          ; j_end = j0 + 32
@@ -1049,7 +1049,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   41, 11, 34
     R4_S_ADD_CO_U32      42, 12, 33
     R4_S_ADD_CO_CI_U32   43, 13, 34
-    R4_S_MOV_B32         49, R_IMM(1)               ; t_step = 1, byte step = 512 (s44 already 512!)
+    R4_S_MOV_B32         49, R_IMM(1)               ; t_step = 1, byte step = 512 (s44 already 512.)
     R4_S_BRANCH          .m4_dense_lp
 
     ; --- Merge 8 waves in LDS -> Wave 0 computes exact global online softmax ---

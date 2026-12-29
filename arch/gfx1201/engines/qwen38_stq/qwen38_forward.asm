@@ -449,7 +449,7 @@ dispatch_stq_lin:
     ja .use_wmma
 
     ; --- Decode / narrow path (B <= 4): k_stq_spec1_n{80,96,64}_fast (+ dynamic split_k) ---
-    ; Pick split_k to saturate CUs on skinny decode projections:
+    ; Pick split_k to widen WG grid on skinny decode projections:
     ;   N <= 640 & K >= 2560 -> split_k = 4; N == 2560 & K >= 2560 -> split_k = 2; else 1
     mov r11d, 1                     ; split_k = 1
     cmp ebp, 2560
@@ -1298,7 +1298,7 @@ run_moe_routed:
     mov [rsp + 10248], ecx          ; B
     mov r12, [rbx + Q38Ctx.gtt_hs_va]
 
-    ; --- ZERO-SYNC GPU FAST PATH: 100% resident AND B <= 4 ---
+    ; --- no-SYNC GPU FAST PATH: 100% resident AND B <= 4 ---
     cmp dword [rbx + Q38Ctx.weights + Q38Weights.ws_active], 0
     jne .host_sync_prep
     cmp ecx, 4
@@ -1499,9 +1499,7 @@ run_moe_routed:
 
     ; --- Resolve all n_uniq expert base VAs (Resident OR strict 2-hop WsEngine) ---
 .resolve_vas:
-    ; For prefill (B > 4), request FORCE_VRAM | ALLOW_DIRECT_GTT so Layer L's
-    ; experts promote immediately to Pool A VRAM on chunk 0 and stay 100% hot
-    ; in VRAM across all remaining chunks in Layer-Major prefill!
+    ; Prefill (B > 4) uses Pool A staging; see serving/weight_stream.asm for flag semantics.
     mov ebp, WS_FLAG_ALLOW_DIRECT_GTT
     cmp dword [rsp + 10248], 4
     jbe .ws_fl_ok
@@ -1523,7 +1521,7 @@ run_moe_routed:
     js .done
 
     ; Fill GPU pointer, rate, and work-item arrays in GTT handshake.
-    ; For B > 1 PAIR1 WMMA, split any expert with raw_cnt[u] > 64 into <= 64-row work items!
+    ; For B > 1 PAIR1 WMMA, split any expert with raw_cnt[u] > 64 into <= 64-row work items.
     mov rbp, [rsp + 10256]          ; Q38LayerGpu* lgpu
     mov r8, [rbx + Q38Ctx.weights + Q38Weights.exp_meta_ptr]
     xor ecx, ecx                    ; u = 0..n_uniq-1
@@ -1592,7 +1590,7 @@ run_moe_routed:
     add rdx, r10
     mov [r12 + Q38_HS_MOE_DSVH_OFF + r14*8], rdx
 
-    ; Write work-item UCNT/UOFF for B>4 PAIR1 WMMA (B<=4 already set masks/slots!)
+    ; Write work-item UCNT/UOFF for B>4 PAIR1 WMMA (B<=4 already set masks/slots.)
     cmp dword [rsp + 10248], 4
     jbe .fill_w_nx
     cmp dword [rbp + Q38LayerGpu.exp_fmt], Q38_FMT_SPEC1
@@ -1711,7 +1709,7 @@ run_moe_routed:
     mov ecx, [rsp + 10248]
     mov [rax + 0x58], ecx           ; n_tok = B
     mov dword [rax + 0x5C], Q38_TOPK
-    mov dword [rax + 0x60], 2       ; split_u = 2 (40 WGs saturates Halo/R9700!)
+    mov dword [rax + 0x60], 2       ; split_u = 2 (40 WGs saturates Halo/R9700.)
     mov [rax + 0x64], r14d
     mov [rax + 0x68], r15d          ; num_uniq
     ; grid_x = split_u * (2560/128) * 256 = 40 * 256
@@ -2252,7 +2250,7 @@ run_one_layer:
     push r14
     push r15
     sub rsp, 32
-    ; [rsp+0]=B, [rsp+4]=pos0 (exact same offsets as q38_forward_batch!)
+    ; [rsp+0]=B, [rsp+4]=pos0 (exact same offsets as q38_forward_batch.)
     mov rbx, rdi
     mov r14d, esi                   ; L
     mov r13d, edx                   ; B
@@ -3246,7 +3244,7 @@ run_final_head:
 ; 100% resident on Halo). For n_toks > pf_chunk && pf_chunk > 1, runs all
 ; chunks of Layer L before advancing to Layer L+1 so each layer's 512 routed
 ; experts (~610 MiB) stay 100% hot in Pool A VRAM across all chunks (1x SSD
-; read per prompt regardless of 1K / 4K / 16K context length!).
+; read per prompt regardless of 1K / 4K / 16K context length.).
 ; ============================================================================
 q38_prefill_prompt:
     push rbx
@@ -3279,7 +3277,7 @@ q38_prefill_prompt:
     mov ecx, edx
     rep movsd
 
-    ; Ensure lazy lm_xhc_va >= n_toks * 40960 (non-coherent cached GTT: 0 VRAM on R9700!)
+    ; Ensure lazy lm_xhc_va >= n_toks * 40960 (non-coherent cached GTT: 0 VRAM on R9700.)
     mov eax, [rsp + 8]
     imul r14, rax, 40960
     add r14, 0x1FFFFF

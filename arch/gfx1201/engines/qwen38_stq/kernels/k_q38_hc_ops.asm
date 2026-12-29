@@ -115,7 +115,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      8, 8, 22
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
 
-    ; Single-pass VGPR-cached hc_norm: load all 10 elems into v[10..19] in 1 burst!
+    ; Single-pass VGPR-cached hc_norm: load all 10 elems into v[10..19] in 1 burst.
     ; Split into two 5-elem base pointers (base0 = +0, base1 = +5120) so all offsets <= 4096.
     R4_V_LSHLREV_B32_E32 3, R_IMM(2), 0             ; tid * 4
     R4_V_LSHLREV_B32_E32 6, R_IMM(1), 0             ; tid * 2
@@ -134,7 +134,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   (15 + _k), 3, 10, (_k * 1024)
 %assign _k (_k + 1)
 %endrep
-    ; Also prefetch first 5 bf16 weights into v[20..24] while x loads run!
+    ; Also prefetch first 5 bf16 weights into v[20..24] while x loads run.
 %assign _k 0
 %rep 5
     R4_GLOBAL_LOAD_U16   (20 + _k), 6, 8, (_k * 512)
