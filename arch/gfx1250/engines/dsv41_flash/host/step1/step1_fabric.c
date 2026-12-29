@@ -36,8 +36,9 @@ _Static_assert(sizeof(KfdAlloc) == 40 && sizeof(KfdMap) == 24 && sizeof(KfdDmabu
 #define DRM_FD2H    _IOWR('d', 0x2e, DrmPrime)
 #define DRM_UALINK  _IOWR('d', 0x40 + 0x1b, DrmUalink)
 #define DRM_VA      _IOW('d', 0x40 + 0x08, DrmVa)
-/* public device memory that the CPU can write, coherent and not cached: ranks of the other tray write into it */
-#define VRAM_FLAGS  (0xB0000001u | 0x04000000u | 0x02000000u)
+/* Public device memory that the CPU can write, coherent; ranks of the other tray write into it. Without the UNCACHED flag (1 << 25): the
+ * owner then caches it in L2, and its polls and reads are much faster. An import is never cached, whatever the flags here say. */
+#define VRAM_FLAGS  (0xB0000001u | 0x04000000u)
 #define VA_READ_WRITE 6u                      /* AMDGPU_VM_PAGE_READABLE | _WRITEABLE */
 #define BIG 0x200000ull
 

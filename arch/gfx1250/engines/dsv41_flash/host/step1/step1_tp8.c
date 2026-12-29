@@ -25,7 +25,7 @@ extern char **environ;
 #define LOOP_S 30.0                              /* an iteration of the main loop, an engine step: longer is a fault */
 #define TEST_OFF (C1_STOP_OFF + (2u << 20))      /* a part of a receive buffer that no step uses */
 enum { EV_SUBMIT = 1, EV_HANG_UP, EV_STOP };
-enum { B_OPEN = 1, B_SHARE, B_MAPPED, B_TEST, B_READY };
+enum { B_OPEN = 1, B_SHARE, B_MAPPED, B_TEST, B_READY, B_DRAIN_HASH, B_CHECK_HASH };
 /* the status copy: segments in this order; the first N_SHORT in every step, all in a full one */
 enum { G_STOP, G_EPOCH, G_MIDS, N_SHORT, G_LITE = N_SHORT, G_EX1, G_CNT, G_EXIT, N_FULL };
 static const uint32_t seg_at[N_FULL] = {64, 128, 192, 1024, 2048, 3072, 4096}, seg_n[N_FULL] = {16, 16, 32, 1024, 1024, 512, 2048};
@@ -539,7 +539,13 @@ void step1_tp8_hash_out(const void *p, size_t n) {
     s.out ^= lie && T.b->steps_run + 1 == strtoull(lie, NULL, 10);
 #endif
     T.h_in = 0;
-    step1_link_send(LK_HASH, e, &s, sizeof s);
+#ifdef SV_DRY
+    const char *drop = getenv("DSV41_DRY_TP8_DROP_HASH");
+    if (!drop || T.b->steps_run + 1 != strtoull(drop, NULL, 10))
+#endif
+    {
+        if (step1_link_send(LK_HASH, e, &s, sizeof s)) { fault("cannot send a step hash", 1); return; }
+    }
     pthread_mutex_lock(&T.m);
     T.mine[e / 2 % RING] = s;
     compare(e / 2 % RING);
@@ -717,11 +723,38 @@ int step1_tp8_follow(Dsv41Serve *s, const char **why) {
 }
 
 /* ---- the end */
+/* The link processes messages in order. The first barrier follows the peer's last hash.
+ * Keep faults live until both trays have confirmed their comparison counts. Never hold
+ * T.m while waiting for the link thread, which also takes it in compare(). */
+static void finish_hashes(void) {
+    const uint64_t steps = T.b->steps_run;
+    uint64_t peer = 0;
+    watch(LOOP_S, "the final step hash checks");
+    if (step1_link_barrier(B_DRAIN_HASH, &steps, &peer, sizeof steps, 5.0) || faulted(NULL)) {
+        fault("cannot drain the final step hashes", 1);
+        return;
+    }
+    pthread_mutex_lock(&T.m);
+    const uint64_t checked = T.compared;
+    pthread_mutex_unlock(&T.m);
+    if (peer != steps || checked != steps) {
+        char msg[192];
+        snprintf(msg, sizeof msg, "incomplete step hashes: compared %llu, local steps %llu, peer steps %llu",
+                 ULL(checked), ULL(steps), ULL(peer));
+        fault(msg, 1);
+        return;
+    }
+    if (step1_link_barrier(B_CHECK_HASH, &checked, &peer, sizeof checked, 5.0) || peer != steps)
+        fault("the other tray did not confirm all step hashes", 1);
+}
+
 int step1_tp8_finish(int rc) {
     if (!T.opened || T.finished) return rc;
     if (rc) fault("this tray ended with an error", 1);
+    if (!rc && !T.load_only && T.b && !faulted(NULL)) finish_hashes();
     T.finished = 1;
     pthread_mutex_lock(&T.m);
+    const uint64_t checked = T.compared;
     __atomic_store_n(&T.finishing, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&T.m);
     if (T.dog) pthread_join(T.dog, NULL);
@@ -731,7 +764,7 @@ int step1_tp8_finish(int rc) {
         uint64_t mo, bo, mi, bi;
         step1_link_stats(&mo, &bo, &mi, &bi);
         fprintf(stderr, "server: tray %d: %llu iterations, %llu with a look at the sockets; %llu launches waited for tray 1; %llu step hashes compared, %s; %llu engine steps, %llu gave another token than on tray 0\n",
-                T.tray, ULL(T.it), ULL(T.windows), ULL(T.acked), ULL(T.compared), T.fault ? "see the fault" : "all equal", ULL(T.engine_steps), ULL(T.engine_diff));
+                T.tray, ULL(T.it), ULL(T.windows), ULL(T.acked), ULL(checked), T.fault ? "see the fault" : "all equal", ULL(T.engine_steps), ULL(T.engine_diff));
         fprintf(stderr, "server: tray %d: link: %llu messages out (%.1f KB), %llu in (%.1f KB)", T.tray, ULL(mo), (double)bo / 1e3, ULL(mi), (double)bi / 1e3);
         if (T.tray) fprintf(stderr, "; %llu busy iterations waited for tray 0, %.1f us each", ULL(T.waited), T.waited ? (double)T.wait_ns / 1e3 / (double)T.waited : 0.0);
         fputc('\n', stderr);

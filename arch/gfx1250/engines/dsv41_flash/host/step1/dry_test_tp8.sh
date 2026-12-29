@@ -46,6 +46,8 @@ begin wrap && { up "DSV41_TP8_EPOCH0=1048560" "DSV41_TP8_EPOCH0=1048560" || bad 
 begin skew && { up "" "DSV41_DRY_TP8_SKEW=1" || bad "did not start"; ask one 100 90; ask turns 3; int 0; clean 0; want 1 ' [1-9][0-9]* gave another token'; end; }
 begin load && { up "" "" "--tp8-stage load" "--tp8-stage load"; clean 0; for t in 0 1; do want $t 'stage load'; want $t 'links test: a line from each'; done; end; }
 
+begin missing_hash && { up "" "DSV41_DRY_TP8_DROP_HASH=2" || bad "did not start"; ask one 100 90; int 0; clean 1
+    want 0 'incomplete step hashes'; for t in 0 1; do none $t 'step hashes compared, all equal'; done; end; }
 begin hash && { up "" "DSV41_DRY_TP8_LIE=20" || bad "did not start"; ask broken; clean 1; want 0 'step 40: the trays had different results|the other tray stopped: step 40'; end; }
 for f in stop diverge nostamp; do begin fault_$f && { up "" "DSV41_DRY_STEP1_FAULT=$f:20" || bad "did not start"; ask broken; clean 1; want 1 'FAULT'; want 0 'FAULT: (the other tray stopped|local rank . stopped inside)'; end; }; done
 begin fault_timeout && { up "" "DSV41_DRY_STEP1_FAULT=timeout:20" || bad "did not start"; ask broken; want 1 'IMPORTS STAY MAPPED'; sleep 1; kill -0 ${PID[0]} 2>/dev/null || bad "tray 0 freed memory that tray 1 still maps"; held 0; held 1; end left; }
