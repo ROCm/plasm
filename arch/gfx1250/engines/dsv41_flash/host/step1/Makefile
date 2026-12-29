@@ -3,6 +3,7 @@
 
 # One-launch decode step (DSV41_STEP1): kernels, object set, CPU checks. The server targets are in ../serve/Makefile.
 #   make          the ten code objects and build/step1.sha256, the file for DSV41_STEP1_SET
+#   make tp8      the eight-rank objects, check-tp8, build/tp8.registry and build/tp8.set
 #   make check    properties of the objects and the normalized hashes of their loaded bytes
 #   make test     check + unit tests of the bridge and the synthetic acceptance (CPU only)
 #   make dry-test the dry server with a stand-in GPU (needs the blobs of ../ and the checkpoint headers)
@@ -57,3 +58,32 @@ dry-test: build/step1.sha256
 	bash ./dry_test.sh
 
 .PHONY: all check test dry-test
+
+TP8_RANKS = 0 1 2 3 4 5 6 7
+TP8_OBJS = $(foreach r,$(TP8_RANKS),build/tp8_r$(r)_target.co build/tp8_r$(r)_draft.co) build/wt_copy.co build/hi_copy.co
+
+build/tp8_r%_target.co: kernels/k_dsv41_step1_tp8_target.s | build
+	$(ASM) --defsym RANK=$* $< -o $(@:.co=.o)
+	$(LINK) $(@:.co=.o) -o $@
+build/tp8_r%_draft.co: kernels/k_dsv41_step1_tp8_draft.s | build
+	$(ASM) --defsym RANK=$* $< -o $(@:.co=.o)
+	$(LINK) $(@:.co=.o) -o $@
+check-tp8: $(TP8_OBJS)
+	python3 -I check_step1.py loaded_tp8.sha256 $(TP8_OBJS)
+.PHONY: check-tp8
+
+# Check normalized loads before recording the file hashes for the server.
+# Both trays take the same set and registry. See step1_tp8_set.h.
+tp8: check-tp8
+	@set -eu; cd build; \
+	{ echo 'target_weights tile16'; echo 'draft_weights tile16'; \
+	  for r in $(TP8_RANKS); do for part in target draft; do \
+	    role=r$${r}_$$part; file=tp8_$$role.co; h=$$(sha256sum "$$file"); \
+	    echo "$$role $${h%% *} $$file"; \
+	  done; done; \
+	  for role in wt_copy hi_copy; do h=$$(sha256sum "$$role.co"); echo "$$role $${h%% *} $$role.co"; done; \
+	} > tp8.set.tmp; \
+	awk '/^r[0-7]_/ {split($$1,a,"_"); print $$2,a[2],substr(a[1],2),$$3}' tp8.set.tmp > tp8.registry.tmp; \
+	h=$$(sha256sum tp8.registry.tmp); echo "registry $${h%% *} tp8.registry" >> tp8.set.tmp; \
+	mv tp8.registry.tmp tp8.registry; mv tp8.set.tmp tp8.set
+.PHONY: tp8
