@@ -138,6 +138,134 @@
     G11_DQ_TRANSPOSE     (8 + \kt * 4), v52, v53, v54, v55
 .endm
 
+.macro G11_DQ_SPEC1_N80_KT kt, wA, wB
+    .if \kt < 7
+        s_waitcnt        vmcnt(2)
+    .else
+        s_waitcnt        vmcnt(0)
+    .endif
+    ds_bpermute_b32      v50, v4, \wA
+    ds_bpermute_b32      v53, v4, \wB
+    ds_bpermute_b32      v51, v5, \wA
+    ds_bpermute_b32      v54, v5, \wB
+    ds_bpermute_b32      v52, v6, \wA
+    ds_bpermute_b32      v55, v6, \wB
+    s_waitcnt            lgkmcnt(0)
+
+    s_mov_b32            vcc_lo, s56
+    v_cndmask_b32_e32    v50, v50, v53, vcc_lo
+    s_mov_b32            vcc_lo, s57
+    v_cndmask_b32_e32    v51, v51, v54, vcc_lo
+    s_mov_b32            vcc_lo, s58
+    v_cndmask_b32_e32    v52, v52, v55, vcc_lo
+
+    .if \kt < 6
+        global_load_b32  \wA, v2, s[6:7]
+        global_load_b32  \wB, v3, s[6:7]
+        s_add_u32        s6, s6, s22
+        s_addc_u32       s7, s7, 0
+    .endif
+
+    v_alignbit_b32       v58, v51, v50, v7
+    v_alignbit_b32       v59, v52, v51, v7
+
+    v_lshrrev_b32_e32    v56, 3,  v59
+    v_alignbit_b32       v57, v59, v58, 30
+    G11_DQ_SPEC1_PAIR    v52, v56, v57
+
+    v_alignbit_b32       v56, v59, v58, 25
+    v_alignbit_b32       v57, v59, v58, 20
+    G11_DQ_SPEC1_PAIR    v53, v56, v57
+
+    v_alignbit_b32       v56, v59, v58, 15
+    v_alignbit_b32       v57, v59, v58, 10
+    G11_DQ_SPEC1_PAIR    v54, v56, v57
+
+    v_alignbit_b32       v56, v59, v58, 5
+    G11_DQ_SPEC1_PAIR    v55, v56, v58
+
+    G11_DQ_TRANSPOSE     (8 + \kt * 4), v52, v53, v54, v55
+.endm
+
+.macro G11_DQ_PAIR1_W40_KT kt, wA, wB
+    .if \kt < 7
+        s_waitcnt        vmcnt(2)
+    .else
+        s_waitcnt        vmcnt(0)
+    .endif
+    ds_bpermute_b32      v50, v4, \wA
+    ds_bpermute_b32      v53, v4, \wB
+    ds_bpermute_b32      v51, v5, \wA
+    ds_bpermute_b32      v54, v5, \wB
+    ds_bpermute_b32      v52, v6, \wA
+    ds_bpermute_b32      v55, v6, \wB
+    s_waitcnt            lgkmcnt(0)
+
+    s_mov_b32            vcc_lo, s56
+    v_cndmask_b32_e32    v50, v50, v53, vcc_lo
+    s_mov_b32            vcc_lo, s57
+    v_cndmask_b32_e32    v51, v51, v54, vcc_lo
+    s_mov_b32            vcc_lo, s58
+    v_cndmask_b32_e32    v52, v52, v55, vcc_lo
+
+    .if \kt < 6
+        global_load_b32  \wA, v2, s[6:7]
+        global_load_b32  \wB, v3, s[6:7]
+        s_add_u32        s6, s6, s22
+        s_addc_u32       s7, s7, 0
+    .endif
+
+    v_alignbit_b32       v59, v51, v50, v7
+    v_alignbit_b32       v58, v52, v51, v7
+
+    v_alignbit_b32       v52, v58, v59, s37
+    v_alignbit_b32       v53, v58, v59, s38
+    v_lshrrev_b32_e32    v54, s39, v59
+    v_and_b32_e32        v52, s36, v52
+    v_and_b32_e32        v53, s36, v53
+    v_and_b32_e32        v54, s36, v54
+    v_and_b32_e32        v55, s36, v59
+
+    v_mul_u32_u24_e32    v60, s65, v52
+    v_mul_u32_u24_e32    v61, s65, v53
+    v_mul_u32_u24_e32    v62, s65, v54
+    v_mul_u32_u24_e32    v63, s65, v55
+    v_mul_u32_u24_e32    v52, s64, v52
+    v_mul_u32_u24_e32    v53, s64, v53
+    v_mul_u32_u24_e32    v54, s64, v54
+    v_mul_u32_u24_e32    v55, s64, v55
+    v_lshl_add_u32       v52, v60, 16, v52
+    v_lshl_add_u32       v53, v61, 16, v53
+    v_lshl_add_u32       v54, v62, 16, v54
+    v_lshl_add_u32       v55, v63, 16, v55
+    v_alignbit_b32       v60, v52, v52, s33
+    v_alignbit_b32       v61, v53, v53, s33
+    v_alignbit_b32       v62, v54, v54, s33
+    v_alignbit_b32       v63, v55, v55, s33
+    v_and_b32_e32        v52, s34, v52
+    v_and_b32_e32        v53, s34, v53
+    v_and_b32_e32        v54, s34, v54
+    v_and_b32_e32        v55, s34, v55
+    v_and_b32_e32        v60, s35, v60
+    v_and_b32_e32        v61, s35, v61
+    v_and_b32_e32        v62, s35, v62
+    v_and_b32_e32        v63, s35, v63
+    v_add_f16_e32        v52.l, v52.l, v52.h
+    v_add_f16_e32        v53.l, v53.l, v53.h
+    v_add_f16_e32        v54.l, v54.l, v54.h
+    v_add_f16_e32        v55.l, v55.l, v55.h
+    v_add_f16_e32        v52.h, v60.l, v60.h
+    v_add_f16_e32        v53.h, v61.l, v61.h
+    v_add_f16_e32        v54.h, v62.l, v62.h
+    v_add_f16_e32        v55.h, v63.l, v63.h
+    v_pk_mul_f16         v52, v52, v44
+    v_pk_mul_f16         v53, v53, v44
+    v_pk_mul_f16         v54, v54, v44
+    v_pk_mul_f16         v55, v55, v44
+
+    G11_DQ_TRANSPOSE     (8 + \kt * 4), v52, v53, v54, v55
+.endm
+
 .macro G11_DQ_PAIR1_KT kt, w_reg
     .if \kt < 6
         s_waitcnt        vmcnt(2)
@@ -352,10 +480,15 @@ k_stq_dequant_i8:
     s_cbranch_scc1       .Ltb_n64
     s_cmp_eq_u32         s18, 1
     s_cbranch_scc1       .Ltb_n96
+    s_cmp_eq_u32         s18, 3
+    s_cbranch_scc1       .Ltb_n80
     s_lshl_b32           s50, s20, 1
     s_branch             .Ltb_ready
 .Ltb_n64:
     s_mov_b32            s50, 128
+    s_branch             .Ltb_ready
+.Ltb_n80:
+    s_mov_b32            s50, 160
     s_branch             .Ltb_ready
 .Ltb_n96:
     s_mov_b32            s50, 192
@@ -395,6 +528,8 @@ k_stq_dequant_i8:
     s_cbranch_scc1       .Ldo_spec1_n64
     s_cmp_eq_u32         s18, 1
     s_cbranch_scc1       .Ldo_spec1_n96
+    s_cmp_eq_u32         s18, 3
+    s_cbranch_scc1       .Ldo_spec1_n80
     s_branch             .Ldo_pair1
 
 .Ldo_spec1_n64:
@@ -506,6 +641,75 @@ k_stq_dequant_i8:
     G11_DQ_SPEC1_N96_KT  7, v48, v49
     s_branch             .Lquant_store
 
+.Ldo_spec1_n80:
+    s_cmp_eq_u32         s21, 0
+    s_cbranch_scc0       .Ln80_have_m
+    s_mov_b32            s21, 0x8000387B
+.Ln80_have_m:
+    s_and_b32            s64, s21, 0xFFFF
+    s_lshr_b32           s65, s21, 16
+    s_mov_b32            s34, s23
+    s_cmp_eq_u32         s34, 0
+    s_cbranch_scc0       .Ln80_have_k
+    s_mov_b32            s34, 0x8FE08FF7
+.Ln80_have_k:
+    s_mov_b32            s35, s24
+    s_cmp_eq_u32         s35, 0
+    s_cbranch_scc0       .Ln80_have_w
+    s_mov_b32            s35, 0x7FFF
+.Ln80_have_w:
+
+    v_lshlrev_b32_e32    v2, 2, v1
+    v_add_nc_u32_e32     v3, 32, v1
+    v_min_u32_e32        v3, 39, v3
+    v_lshlrev_b32_e32    v3, 2, v3
+
+    v_add_nc_u32_e32     v50, 1, v1
+    v_mul_lo_u32         v50, v50, 40
+    v_sub_nc_u32_e32     v7,  0, v50
+    v_and_b32_e32        v7,  31, v7
+    v_add_nc_u32_e32     v4,  -1, v50
+    v_lshrrev_b32_e32    v4,  5, v4
+    v_mov_b32_e32        v51, 39
+    v_add_nc_u32_e32     v5,  -1, v4
+    v_cmp_eq_u32_e32     vcc_lo, 0, v4
+    v_cndmask_b32_e32    v5,  v5, v51, vcc_lo
+    v_add_nc_u32_e32     v6,  -1, v5
+    v_cmp_eq_u32_e32     vcc_lo, 0, v5
+    v_cndmask_b32_e32    v6,  v6, v51, vcc_lo
+
+    v_cmp_le_u32_e32     vcc_lo, 32, v4
+    s_mov_b32            s56, vcc_lo
+    v_cmp_le_u32_e32     vcc_lo, 32, v5
+    s_mov_b32            s57, vcc_lo
+    v_cmp_le_u32_e32     vcc_lo, 32, v6
+    s_mov_b32            s58, vcc_lo
+    v_and_b32_e32        v4,  31, v4
+    v_and_b32_e32        v5,  31, v5
+    v_and_b32_e32        v6,  31, v6
+    v_lshlrev_b32_e32    v4,  2, v4
+    v_lshlrev_b32_e32    v5,  2, v5
+    v_lshlrev_b32_e32    v6,  2, v6
+
+    global_load_b32      v46, v2, s[6:7]
+    global_load_b32      v47, v3, s[6:7]
+    s_add_u32            s6, s6, s22
+    s_addc_u32           s7, s7, 0
+    global_load_b32      v48, v2, s[6:7]
+    global_load_b32      v49, v3, s[6:7]
+    s_add_u32            s6, s6, s22
+    s_addc_u32           s7, s7, 0
+
+    G11_DQ_SPEC1_N80_KT  0, v46, v47
+    G11_DQ_SPEC1_N80_KT  1, v48, v49
+    G11_DQ_SPEC1_N80_KT  2, v46, v47
+    G11_DQ_SPEC1_N80_KT  3, v48, v49
+    G11_DQ_SPEC1_N80_KT  4, v46, v47
+    G11_DQ_SPEC1_N80_KT  5, v48, v49
+    G11_DQ_SPEC1_N80_KT  6, v46, v47
+    G11_DQ_SPEC1_N80_KT  7, v48, v49
+    s_branch             .Lquant_store
+
 .Ldo_pair1:
     s_sub_u32            s50, s20, 24
     s_lshl_b32           s50, s50, 3
@@ -538,6 +742,9 @@ k_stq_dequant_i8:
     s_mul_i32            s39, s20, 3
     s_lshr_b32           s39, s39, 3
     s_sub_u32            s39, s50, s39
+
+    s_cmp_gt_u32         s20, 64
+    s_cbranch_scc1       .Ldo_pair1_w40
 
     v_min_u32_e32        v2, s51, v1
     v_lshlrev_b32_e32    v2, 2, v2
@@ -577,6 +784,58 @@ k_stq_dequant_i8:
     G11_DQ_PAIR1_KT      5, v48
     G11_DQ_PAIR1_KT      6, v46
     G11_DQ_PAIR1_KT      7, v47
+    s_branch             .Lquant_store
+
+.Ldo_pair1_w40:
+    v_lshlrev_b32_e32    v2, 2, v1
+    v_add_nc_u32_e32     v3, 32, v1
+    v_min_u32_e32        v3, s51, v3
+    v_lshlrev_b32_e32    v3, 2, v3
+
+    v_mov_b32_e32        v52, s51
+    v_add_nc_u32_e32     v53, 1, v1
+    v_mul_lo_u32         v53, v53, s50
+    v_sub_nc_u32_e32     v7,  0, v53
+    v_and_b32_e32        v7,  31, v7
+    v_add_nc_u32_e32     v4,  -1, v53
+    v_lshrrev_b32_e32    v4,  5, v4
+    v_add_nc_u32_e32     v5,  -1, v4
+    v_cmp_eq_u32_e32     vcc_lo, 0, v4
+    v_cndmask_b32_e32    v5,  v5, v52, vcc_lo
+    v_add_nc_u32_e32     v6,  -1, v5
+    v_cmp_eq_u32_e32     vcc_lo, 0, v5
+    v_cndmask_b32_e32    v6,  v6, v52, vcc_lo
+
+    v_cmp_le_u32_e32     vcc_lo, 32, v4
+    s_mov_b32            s56, vcc_lo
+    v_cmp_le_u32_e32     vcc_lo, 32, v5
+    s_mov_b32            s57, vcc_lo
+    v_cmp_le_u32_e32     vcc_lo, 32, v6
+    s_mov_b32            s58, vcc_lo
+    v_and_b32_e32        v4,  31, v4
+    v_and_b32_e32        v5,  31, v5
+    v_and_b32_e32        v6,  31, v6
+    v_lshlrev_b32_e32    v4,  2, v4
+    v_lshlrev_b32_e32    v5,  2, v5
+    v_lshlrev_b32_e32    v6,  2, v6
+
+    global_load_b32      v46, v2, s[6:7]
+    global_load_b32      v47, v3, s[6:7]
+    s_add_u32            s6, s6, s22
+    s_addc_u32           s7, s7, 0
+    global_load_b32      v48, v2, s[6:7]
+    global_load_b32      v49, v3, s[6:7]
+    s_add_u32            s6, s6, s22
+    s_addc_u32           s7, s7, 0
+
+    G11_DQ_PAIR1_W40_KT  0, v46, v47
+    G11_DQ_PAIR1_W40_KT  1, v48, v49
+    G11_DQ_PAIR1_W40_KT  2, v46, v47
+    G11_DQ_PAIR1_W40_KT  3, v48, v49
+    G11_DQ_PAIR1_W40_KT  4, v46, v47
+    G11_DQ_PAIR1_W40_KT  5, v48, v49
+    G11_DQ_PAIR1_W40_KT  6, v46, v47
+    G11_DQ_PAIR1_W40_KT  7, v48, v49
 
 .Lquant_store:
     v_and_b32_e32        v40, v45, v8

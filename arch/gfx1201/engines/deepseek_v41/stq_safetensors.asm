@@ -578,6 +578,33 @@ st_parse_metadata:
     call st_streq
     test eax, eax
     jnz .md_window
+
+    ; Check "codebook_table"
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [str_codebook_table]
+    mov ecx, 14
+    call st_streq
+    test eax, eax
+    jnz .md_cb_table
+
+    ; Check "codebook_digest"
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [str_codebook_digest]
+    mov ecx, 15
+    call st_streq
+    test eax, eax
+    jnz .md_cb_digest
+
+    ; Check "block_size"
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [str_block_size]
+    mov ecx, 10
+    call st_streq
+    test eax, eax
+    jnz .md_block_size
     jmp .md_sep
 
 .md_tile_order:
@@ -641,6 +668,21 @@ st_parse_metadata:
     jmp .md_sep
 
 .md_window:
+    ; Check "w16_18" / "16_18" mixed window string before numeric parse
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    lea rdx, [str_w16_18]
+    mov ecx, 6
+    call st_streq
+    test eax, eax
+    jnz .md_win_mixed
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    lea rdx, [str_16_18]
+    mov ecx, 5
+    call st_streq
+    test eax, eax
+    jnz .md_win_mixed
     mov rdi, [rsp + 16]
     mov rsi, [rsp + 24]
     add rsi, rdi
@@ -650,6 +692,43 @@ st_parse_metadata:
     jz .md_sep
     mov eax, [rsp + 32]
     mov [r14 + StShardInfo.meta_window], eax
+    jmp .md_sep
+.md_win_mixed:
+    or dword [r14 + StShardInfo.meta_flags], ST_MF_WIN_W16_18
+    jmp .md_sep
+
+.md_cb_table:
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    lea rdx, [str_pair1_w18_v3]
+    mov ecx, 12
+    call st_streq
+    test eax, eax
+    jz .md_sep
+    or dword [r14 + StShardInfo.meta_flags], ST_MF_PAIR1_V3
+    jmp .md_sep
+
+.md_cb_digest:
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    lea rdx, [str_digest_v3]
+    mov ecx, 8
+    call st_streq
+    test eax, eax
+    jz .md_sep
+    or dword [r14 + StShardInfo.meta_flags], ST_MF_PAIR1_V3
+    jmp .md_sep
+
+.md_block_size:
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 24]
+    add rsi, rdi
+    lea rdx, [rsp + 32]
+    call json_parse_u64
+    test rax, rax
+    jz .md_sep
+    mov eax, [rsp + 32]
+    mov [r14 + StShardInfo.meta_block_size], eax
     jmp .md_sep
 
 .md_skip_val:
@@ -2333,6 +2412,39 @@ dsv41_index_shard:
     js .is_err
     mov ecx, [rsp + StShardInfo.n_pads]
     add [rbx + Dsv41PackIndex.n_pads_skipped], ecx
+
+    ; Propagate PAIR1 table/window metadata from expert shards
+    mov eax, [rsp + StShardInfo.meta_flags]
+    cmp dword [rsp + 72], DSV41_SHARD_EXPERT
+    je .is_prop_exp
+    test eax, ST_MF_CB_PAIR1
+    jz .is_prop_bs
+.is_prop_exp:
+    test eax, ST_MF_PAIR1_V3
+    jz .is_chk_wmode
+    mov dword [rbx + Dsv41PackIndex.expert_pair1_v3], 1
+    mov dword [rbx + Dsv41PackIndex.expert_win_mode], 1 ; w18
+    jmp .is_prop_bs
+.is_chk_wmode:
+    test eax, ST_MF_WIN_W16_18
+    jz .is_chk_w18
+    mov dword [rbx + Dsv41PackIndex.expert_win_mode], 2 ; w16_18
+    jmp .is_prop_bs
+.is_chk_w18:
+    cmp dword [rsp + StShardInfo.meta_window], 18
+    jne .is_prop_bs
+    mov dword [rbx + Dsv41PackIndex.expert_win_mode], 1 ; w18
+
+.is_prop_bs:
+    ; Propagate DSpark block_size from MTP metadata (1..8; 0 keeps default 5)
+    mov eax, [rsp + StShardInfo.meta_block_size]
+    test eax, eax
+    jz .is_ok
+    cmp eax, 8
+    ja .is_ok
+    mov [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.block_size], eax
+
+.is_ok:
     xor eax, eax
     jmp .is_ret
 .is_err:
@@ -3307,6 +3419,13 @@ str_pair1:          db "pair1"
 str_spec1:          db "spec1"
 str_k:              db "k"
 str_window:         db "window"
+str_codebook_table: db "codebook_table"
+str_codebook_digest:db "codebook_digest"
+str_block_size:     db "block_size"
+str_pair1_w18_v3:   db "pair1-w18-v3"
+str_digest_v3:      db "9ed5fd49"
+str_w16_18:         db "w16_18"
+str_16_18:          db "16_18"
 str_dtype:          db "dtype"
 str_shape:          db "shape"
 str_data_offsets:   db "data_offsets"

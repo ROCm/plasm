@@ -203,6 +203,12 @@ struc PfWorkGtt
     .uniq_off_va:           resq 1
 endstruc
 
+section .rodata
+
+align 64
+pf_tbl_spec1_w15:
+    STQ_EMIT_SPEC1_W15_TABLE
+
 section .bss
 
 alignb 64
@@ -806,6 +812,15 @@ pf_spec1_wmma:
     mov [rsp + 0x0C], edx           ; K
     mov [rsp + 0x10], ebp           ; N
 
+    ; Generic SPEC1 fallback (e.g. n=80) via k_spec1 in 8-token slices per group
+    movzx eax, word [r12 + Dsv41StqLin.rate_n]
+    cmp eax, 64
+    je .wmma_rate_ok
+    cmp eax, 96
+    jne .pf_spec1_generic
+.wmma_rate_ok:
+    mov eax, [rsp + 0x04]           ; reload G
+
     ; Dynamic split_k reduction: if halving sk still gives >= PF_TARGET_WGS WGs, halve it
     ; base_wgs = G * ceil(B/64) * (N/128)
     mov r10d, [rsp + 0x00]          ; B
@@ -964,6 +979,125 @@ pf_spec1_wmma:
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
+    jmp .done
+
+.pf_spec1_generic:
+    ; Loop g = 0..G-1, t = 0..B step 8 via k_spec1 (sk=1)
+    movzx eax, word [r12 + Dsv41StqLin.rate_n]
+    mov [rsp + 0x30], eax           ; rate_n
+    sub eax, 16
+    shr eax, 1
+    lea r11, [pf_tbl_spec1_w15]
+    mov edx, [r11 + rax*8 + 0]
+    mov [rsp + 0x28], edx           ; mult
+    mov edx, [r11 + rax*8 + 4]
+    mov [rsp + 0x2C], edx           ; mask
+    xor r14d, r14d                  ; g = 0..G-1
+.gen_g_lp:
+    cmp r14d, [rsp + 0x04]
+    jae .done
+    xor r15d, r15d                  ; t = 0..B-1
+.gen_t_lp:
+    cmp r15d, [rsp + 0x00]
+    jae .gen_g_nx
+    mov rdi, rbx
+    mov esi, 8
+    call pf_ensure_karg_room
+
+    mov r13d, [rsp + 0x00]
+    sub r13d, r15d
+    cmp r13d, 8
+    jbe .gen_bt_ok
+    mov r13d, 8
+.gen_bt_ok:
+    mov rdi, rbx
+    call eng_alloc_karg
+
+    ; y_va + t * y_row_stride + g * y_group_stride
+    mov ecx, [rsp + 0x10]
+    shl ecx, 2                      ; y_row_stride = N * 4 (G=1)
+    xor edx, edx                    ; y_group_stride = 0 (G=1)
+    cmp dword [rsp + 0x04], 1
+    jbe .gen_ystr_ok
+    mov ecx, 32768                  ; 8 * 1024 * 4
+    mov edx, 4096                   ; 1024 * 4
+.gen_ystr_ok:
+    mov [rax + 0x30], ecx           ; y_stride_bytes
+    imul rcx, r15                   ; t * y_row_stride
+    imul rdx, r14                   ; g * y_group_stride
+    add rcx, rdx
+    add rcx, [rsp + 0x18]           ; y_va
+    mov [rax + 0x00], rcx
+
+    ; trellis + g * ((K/16)*(N/16)*rate_n*2)
+    mov ecx, [rsp + 0x0C]
+    shr ecx, 4
+    mov edx, [rsp + 0x10]
+    shr edx, 4
+    imul rcx, rdx
+    mov edx, [rsp + 0x30]
+    imul rcx, rdx
+    shl rcx, 1
+    imul rcx, r14
+    add rcx, [r12 + Dsv41StqLin.trellis_va]
+    mov [rax + 0x08], rcx
+
+    ; x_va + (g * B + t) * K * 4
+    mov ecx, [rsp + 0x00]
+    imul rcx, r14
+    add rcx, r15
+    mov edx, [rsp + 0x0C]
+    imul rcx, rdx
+    shl rcx, 2
+    add rcx, [rsp + 0x20]
+    mov [rax + 0x10], rcx
+
+    ; suh + g * K * 2, svh + g * N * 2
+    mov ecx, [rsp + 0x0C]
+    shl rcx, 1
+    imul rcx, r14
+    add rcx, [r12 + Dsv41StqLin.suh_va]
+    mov [rax + 0x18], rcx
+    mov ecx, [rsp + 0x10]
+    shl rcx, 1
+    imul rcx, r14
+    add rcx, [r12 + Dsv41StqLin.svh_va]
+    mov [rax + 0x20], rcx
+
+    mov edx, [rsp + 0x10]
+    mov [rax + 0x28], edx           ; N
+    mov ecx, [rsp + 0x0C]
+    mov [rax + 0x2C], ecx           ; K
+    mov [rax + 0x34], r13d          ; n_tok = bt
+    mov ecx, [rsp + 0x30]
+    mov [rax + 0x38], ecx           ; rate_n
+    mov ecx, [rsp + 0x28]
+    mov [rax + 0x3C], ecx           ; mult
+    mov ecx, [rsp + 0x2C]
+    mov [rax + 0x40], ecx           ; mask
+    mov dword [rax + 0x44], STQ_WIN_W15_MASK
+    mov dword [rax + 0x48], STQ_TILE_ORDER_PACK
+    mov dword [rax + 0x4C], 1       ; split_k = 1
+    mov dword [rax + 0x50], 0
+
+    shr edx, 7
+    shl edx, 8                      ; (N/128) * 256
+    mov rdi, [rbx + Dsv41Ctx.k_spec1]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 4096
+    xor r9d, r9d
+    mov eax, r14d
+    or  eax, r15d
+    jnz .gen_bar_ok
+    mov r9d, [rsp + 0x14]           ; first slice honors had_bar
+.gen_bar_ok:
+    call kfd_enqueue
+    add r15d, r13d
+    jmp .gen_t_lp
+.gen_g_nx:
+    inc r14d
+    jmp .gen_g_lp
 
 .done:
     add rsp, 56
@@ -1209,7 +1343,8 @@ pf_dispatch_moe_subwave:
     mov dword [rax + 0x78], DSV41_HIDDEN
     mov dword [rax + 0x7C], DSV41_MOE_INTER
     mov dword [rax + 0x80], DSV41_TOP_K
-    mov dword [rax + 0x84], STQ_TILE_ORDER_PM
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x84], edx
     mov dword [rax + 0x88], DSV41_SWIGLU_LIMIT_F32
 
     mov edx, r13d
@@ -1257,7 +1392,8 @@ pf_dispatch_moe_subwave:
     mov dword [rax + 0x60], DSV41_MOE_INTER
     mov dword [rax + 0x64], DSV41_HIDDEN
     mov dword [rax + 0x68], DSV41_TOP_K
-    mov dword [rax + 0x6C], STQ_TILE_ORDER_PM
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x6C], edx
 
     mov edx, r13d
     imul edx, edx, (DSV41_HIDDEN / 128) * 256
@@ -1433,6 +1569,10 @@ dsv41_prefill_chunk:
     mov [rax + 0x50], edx           ; B
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 0       ; mode = 0
+    xor ecx, ecx
+    cmp dword [r12 + Dsv41PackIndex.globals + Dsv41Globals.embed_bits], 8
+    sete cl
+    mov [rax + 0x64], ecx
 
     shl edx, 8                      ; B * 256
     mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
@@ -4954,7 +5094,9 @@ lm_run_interleaved_moe:
     mov dword [rax + 0x78], DSV41_HIDDEN
     mov dword [rax + 0x7C], DSV41_MOE_INTER
     mov dword [rax + 0x80], DSV41_TOP_K
-    mov dword [rax + 0x84], STQ_TILE_ORDER_PM | STQ_MOE_FLAG_COMPACT
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    or  edx, STQ_MOE_FLAG_COMPACT
+    mov [rax + 0x84], edx
     mov dword [rax + 0x88], DSV41_SWIGLU_LIMIT_F32
 
     mov edx, [rsp + 88]
@@ -4994,7 +5136,9 @@ lm_run_interleaved_moe:
     mov dword [rax + 0x60], DSV41_MOE_INTER
     mov dword [rax + 0x64], DSV41_HIDDEN
     mov dword [rax + 0x68], DSV41_TOP_K
-    mov dword [rax + 0x6C], STQ_TILE_ORDER_PM | STQ_MOE_FLAG_COMPACT
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    or  edx, STQ_MOE_FLAG_COMPACT
+    mov [rax + 0x6C], edx
 
     mov edx, [rsp + 88]
     imul edx, edx, (DSV41_HIDDEN / 128) * 256
@@ -5209,9 +5353,15 @@ pf_dequant_i8_slot:
     mov [rax + 0x2C], r9d
     mov [rax + 0x30], r10d
     mov dword [rax + 0x34], 1       ; U = 1
-    xor ecx, ecx
-    cmp word [r12 + Dsv41StqLin.rate_n], 64
-    setne cl                        ; fmt: 0=SPEC1_n64, 1=SPEC1_n96
+    movzx edx, word [r12 + Dsv41StqLin.rate_n]
+    xor ecx, ecx                    ; fmt 0 = SPEC1_n64
+    cmp edx, 64
+    je .dq_fmt_ok
+    mov ecx, 3                      ; fmt 3 = SPEC1_n80
+    cmp edx, 80
+    je .dq_fmt_ok
+    mov ecx, 1                      ; fmt 1 = SPEC1_n96
+.dq_fmt_ok:
     mov [rax + 0x38], ecx
     mov dword [rax + 0x3C], 0       ; flags = 0 (pack, scalar ptr)
 
@@ -6103,7 +6253,9 @@ lm_run_interleaved_moe_i8:
     mov ecx, [rsp + 132]            ; u_cnt
     mov [rax + 0x34], ecx
     mov dword [rax + 0x38], 2       ; fmt = 2 (PAIR1)
-    mov dword [rax + 0x3C], STQ_DQ_MOE_FLAGS
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    or  edx, 8                      ; ptr_array(1<<3)
+    mov [rax + 0x3C], edx
 
     imul edx, ecx, (DSV41_HIDDEN / 128) * (DSV41_MOE_INTER / 16)
     add edx, 3
@@ -6214,7 +6366,9 @@ lm_run_interleaved_moe_i8:
     mov ecx, [rsp + 132]
     mov [rax + 0x34], ecx
     mov dword [rax + 0x38], 2
-    mov dword [rax + 0x3C], STQ_DQ_MOE_FLAGS
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    or  edx, 8                      ; ptr_array(1<<3)
+    mov [rax + 0x3C], edx
 
     imul edx, ecx, (DSV41_HIDDEN / 128) * (DSV41_MOE_INTER / 16)
     add edx, 3
@@ -6330,7 +6484,9 @@ lm_run_interleaved_moe_i8:
     mov ecx, [rsp + 132]
     mov [rax + 0x34], ecx
     mov dword [rax + 0x38], 2
-    mov dword [rax + 0x3C], STQ_DQ_MOE_FLAGS
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    or  edx, 8                      ; ptr_array(1<<3)
+    mov [rax + 0x3C], edx
 
     imul edx, ecx, (DSV41_MOE_INTER / 128) * (DSV41_HIDDEN / 16)
     add edx, 3
@@ -6442,7 +6598,9 @@ lm_run_interleaved_moe_i8:
     mov dword [rax + 0x78], DSV41_HIDDEN
     mov dword [rax + 0x7C], DSV41_MOE_INTER
     mov dword [rax + 0x80], DSV41_TOP_K
-    mov dword [rax + 0x84], STQ_TILE_ORDER_PM | STQ_MOE_FLAG_COMPACT
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    or  edx, STQ_MOE_FLAG_COMPACT
+    mov [rax + 0x84], edx
     mov dword [rax + 0x88], DSV41_SWIGLU_LIMIT_F32
 
     mov edx, [rsp + 132]            ; u_cnt
@@ -6492,7 +6650,9 @@ lm_run_interleaved_moe_i8:
     mov dword [rax + 0x60], DSV41_MOE_INTER
     mov dword [rax + 0x64], DSV41_HIDDEN
     mov dword [rax + 0x68], DSV41_TOP_K
-    mov dword [rax + 0x6C], STQ_TILE_ORDER_PM | STQ_MOE_FLAG_COMPACT
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    or  edx, STQ_MOE_FLAG_COMPACT
+    mov [rax + 0x6C], edx
 
     mov edx, [rsp + 132]            ; u_cnt
     imul edx, edx, (DSV41_HIDDEN / 128) * 256
@@ -6813,6 +6973,10 @@ dsv41_prefill_layer_major_pos:
     mov [rax + 0x50], r13d          ; B
     mov dword [rax + 0x54], DSV41_HIDDEN
     mov dword [rax + 0x5C], 0       ; mode = 0
+    xor edx, edx
+    cmp dword [r15 + Dsv41PackIndex.globals + Dsv41Globals.embed_bits], 8
+    sete dl
+    mov [rax + 0x64], edx
 
     mov edx, r13d
     shl edx, 8

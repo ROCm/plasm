@@ -2508,7 +2508,162 @@ dsv41_weights_load:
     jmp .open_ly
 
 .ws_setup:
-    ; Classify loaded experts into 3 size buckets and record exact 4 KiB-aligned bucket strides
+    ; Compute 7 dynamic bucket ceilings from actual loaded rec_bytes distribution
+    ; (works tightly for both 1.75bpw 6..12 MiB and 2.7bpw 11..18 MiB packs).
+    ; Stack scratch: 128 x (u32 sz, u32 cnt) = 1024 B + saved r12/r13 = 1040 B.
+    sub rsp, 1040
+    mov [rsp + 1024], r12
+    mov [rsp + 1032], r13
+    xor r12d, r12d                  ; n_dist = 0
+    xor r13d, r13d                  ; total_recs = 0
+    xor r15d, r15d                  ; L = 0..39
+.hist_l:
+    cmp r15d, DSV41_N_LAYERS
+    jae .hist_sort
+    mov rax, [rsp + 1040 + 848]
+    bt rax, r15
+    jnc .hist_lnx
+    xor ecx, ecx                    ; e = 0..383
+.hist_e:
+    cmp ecx, DSV41_N_EXPERTS
+    jae .hist_lnx
+    mov eax, r15d
+    imul eax, eax, DSV41_N_EXPERTS
+    add eax, ecx
+    mov r8, rax
+    shl r8, 6
+    add r8, [rsp + 1040 + 816]      ; WsRecDesc*
+    xor edx, edx
+    xor r9d, r9d
+.hist_seg:
+    cmp r9d, 4
+    jae .hist_add
+    mov r10d, [r8 + WsRecDesc.seg_len + r9*4]
+    test r10d, r10d
+    jz .hist_segnx
+    add r10d, [r8 + WsRecDesc.seg_dst_off + r9*4]
+    cmp r10d, edx
+    cmova edx, r10d
+.hist_segnx:
+    inc r9d
+    jmp .hist_seg
+.hist_add:
+    test edx, edx
+    jz .hist_enx
+    inc r13d
+    ; Search existing distinct size table [rsp + i*8 + 0]=sz, [+4]=cnt
+    xor r9d, r9d
+.hist_find:
+    cmp r9d, r12d
+    jae .hist_new
+    cmp [rsp + r9*8], edx
+    je .hist_hit
+    inc r9d
+    jmp .hist_find
+.hist_hit:
+    inc dword [rsp + r9*8 + 4]
+    jmp .hist_enx
+.hist_new:
+    cmp r12d, 128
+    jae .hist_enx
+    mov [rsp + r12*8], edx
+    mov dword [rsp + r12*8 + 4], 1
+    inc r12d
+.hist_enx:
+    inc ecx
+    jmp .hist_e
+.hist_lnx:
+    inc r15d
+    jmp .hist_l
+
+.hist_sort:
+    ; Insertion-sort [rsp + 0..n_dist-1] ascending by sz
+    mov ecx, 1
+.hs_i:
+    cmp ecx, r12d
+    jae .hist_ceil
+    mov eax, [rsp + rcx*8]          ; key sz
+    mov edx, [rsp + rcx*8 + 4]      ; key cnt
+    mov r9d, ecx
+    dec r9d
+.hs_j:
+    cmp r9d, 0
+    jl .hs_ins
+    cmp [rsp + r9*8], eax
+    jbe .hs_ins
+    mov r10d, [rsp + r9*8]
+    mov r11d, [rsp + r9*8 + 4]
+    mov [rsp + r9*8 + 8], r10d
+    mov [rsp + r9*8 + 12], r11d
+    dec r9d
+    jmp .hs_j
+.hs_ins:
+    mov [rsp + r9*8 + 8], eax
+    mov [rsp + r9*8 + 12], edx
+    inc ecx
+    jmp .hs_i
+
+.hist_ceil:
+    ; Initialize all 7 ceilings to 0xFFFFFFFF (unused buckets stay empty)
+    xor ecx, ecx
+.hc_init:
+    cmp ecx, 7
+    jae .hc_fill
+    mov dword [rbx + Dsv41Weights.bucket_ceil + rcx*4], 0xFFFFFFFF
+    inc ecx
+    jmp .hc_init
+
+.hc_fill:
+    test r12d, r12d
+    jz .hc_done
+    cmp r12d, 8
+    ja .hc_quant
+    ; <= 8 distinct sizes: assign exact 1-to-1 ceilings for b = 0..n_dist-2
+    lea r8d, [r12d - 1]
+    cmp r8d, 7
+    jbe .hc_1to1_go
+    mov r8d, 7
+.hc_1to1_go:
+    xor ecx, ecx
+.hc_1to1:
+    cmp ecx, r8d
+    jae .hc_done
+    mov eax, [rsp + rcx*8]
+    mov [rbx + Dsv41Weights.bucket_ceil + rcx*4], eax
+    inc ecx
+    jmp .hc_1to1
+
+.hc_quant:
+    ; > 8 distinct sizes: equal-count quantile ceilings across 8 buckets
+    xor r8d, r8d                    ; b = 0..6
+    xor r9d, r9d                    ; idx = 0..n_dist-1
+    xor r10d, r10d                  ; cum = 0
+.hc_qb:
+    cmp r8d, 7
+    jae .hc_done
+    ; target = (b + 1) * total_recs / 8
+    lea eax, [r8d + 1]
+    imul eax, r13d
+    shr eax, 3
+.hc_qadv:
+    cmp r9d, r12d
+    jae .hc_qclamp
+    add r10d, [rsp + r9*8 + 4]
+    mov edx, [rsp + r9*8]
+    inc r9d
+    cmp r10d, eax
+    jb .hc_qadv
+    mov [rbx + Dsv41Weights.bucket_ceil + r8*4], edx
+    inc r8d
+    jmp .hc_qb
+.hc_qclamp:
+    ; Ran past last distinct size -> leave remaining ceilings 0xFFFFFFFF
+.hc_done:
+    mov r12, [rsp + 1024]
+    mov r13, [rsp + 1032]
+    add rsp, 1040
+
+    ; Classify loaded experts into 8 size buckets and record exact 4 KiB-aligned bucket strides
     xor r14d, r14d                  ; max_slot_bytes across buckets
     xor r15d, r15d                  ; L = 0..39
 .cls_l:
@@ -2548,28 +2703,14 @@ dsv41_weights_load:
 .cls_assign:
     test edx, edx
     jz .cls_enx
-    xor r9d, r9d                    ; b = 0
-    cmp edx, DSV41_BUCKET_CEIL_0
+    xor r9d, r9d                    ; b = 0..7
+.cls_bchk:
+    cmp r9d, 7
+    jae .cls_bset
+    cmp edx, [rbx + Dsv41Weights.bucket_ceil + r9*4]
     jbe .cls_bset
-    mov r9d, 1                      ; b = 1
-    cmp edx, DSV41_BUCKET_CEIL_1
-    jbe .cls_bset
-    mov r9d, 2                      ; b = 2
-    cmp edx, DSV41_BUCKET_CEIL_2
-    jbe .cls_bset
-    mov r9d, 3                      ; b = 3
-    cmp edx, DSV41_BUCKET_CEIL_3
-    jbe .cls_bset
-    mov r9d, 4                      ; b = 4
-    cmp edx, DSV41_BUCKET_CEIL_4
-    jbe .cls_bset
-    mov r9d, 5                      ; b = 5
-    cmp edx, DSV41_BUCKET_CEIL_5
-    jbe .cls_bset
-    mov r9d, 6                      ; b = 6
-    cmp edx, DSV41_BUCKET_CEIL_6
-    jbe .cls_bset
-    mov r9d, 7                      ; b = 7
+    inc r9d
+    jmp .cls_bchk
 .cls_bset:
 %ifndef GFX1151
     cmp dword [rbx + Dsv41Weights.pp2], 0

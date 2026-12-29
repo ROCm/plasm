@@ -64,6 +64,10 @@ tbl_pair1_gpu:
     STQ_EMIT_PAIR1_GPU_TABLE
 
 align 64
+tbl_pair1_w18_v3_gpu:
+    STQ_EMIT_PAIR1_W18_V3_GPU_TABLE
+
+align 64
 tbl_spec1_w15:
     STQ_EMIT_SPEC1_W15_TABLE
 
@@ -2346,11 +2350,28 @@ dsv41_ctx_init:
     lea rcx, [rax + 0x48400]
     mov [rbx + Dsv41Ctx.idx_k_norm_f32_va], rcx
 
-    ; Copy PAIR1 GPU table + RoPE freq tables
+    ; Copy PAIR1 GPU table (v1 or w18-v3 placed at row 4 = n=32) + RoPE freq tables
+    mov r14, [rbx + Dsv41Ctx.weights + Dsv41Weights.idx]
+    movzx eax, byte [r14 + Dsv41PackIndex.expert_win_mode]
+    shl eax, 1
+    or  eax, STQ_TILE_ORDER_PM
+    mov [rbx + Dsv41Ctx.pair1_flags], eax
+    cmp byte [r14 + Dsv41PackIndex.expert_pair1_v3], 0
+    jne .copy_pair1_v3
     mov rdi, [rbx + Dsv41Ctx.pair1_table_va]
     lea rsi, [tbl_pair1_gpu]
     mov ecx, STQ_PAIR1_GPU_BYTES
     rep movsb
+    jmp .copy_pair1_done
+.copy_pair1_v3:
+    mov rdi, [rbx + Dsv41Ctx.pair1_table_va]
+    xor eax, eax
+    mov ecx, 64 / 4
+    rep stosd
+    lea rsi, [tbl_pair1_w18_v3_gpu]
+    mov ecx, STQ_PAIR1_W18_V3_GPU_BYTES
+    rep movsb
+.copy_pair1_done:
     mov rdi, [rbx + Dsv41Ctx.freqs_plain_va]
     lea rsi, [tbl_freqs_plain]
     mov ecx, 128
@@ -2839,14 +2860,31 @@ dsv41_ctx_init:
     cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_N_LAYERS
     jne .init_ret_ok
 
+    mov r14, [rbx + Dsv41Ctx.weights + Dsv41Weights.idx]
+    movzx edx, word [r14 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.block_size]
+    test edx, edx
+    jnz .ds_blk_chk
+    mov edx, DSV41_DSPARK_BLOCK
+.ds_blk_chk:
+    cmp edx, 8
+    jbe .ds_blk_ok
+    mov edx, 8
+.ds_blk_ok:
+    mov [rbx + Dsv41Ctx.ds_block_size], edx
+    ; Verify batch R = 1 + drafted <= 8, so max_draft <= min(ds_block_size, 7)
+    mov ecx, edx
+    cmp ecx, 7
+    jbe .ds_md_cap
+    mov ecx, 7
+.ds_md_cap:
     mov eax, [r12 + Dsv41InitCfg.mtp_max_draft]
     test eax, eax
     jnz .ds_md_chk
-    mov eax, DSV41_DSPARK_BLOCK
+    mov eax, ecx
 .ds_md_chk:
-    cmp eax, DSV41_DSPARK_BLOCK
+    cmp eax, ecx
     jbe .ds_md_ok
-    mov eax, DSV41_DSPARK_BLOCK
+    mov eax, ecx
 .ds_md_ok:
     mov [rbx + Dsv41Ctx.ds_max_draft], eax
     mov eax, [r12 + Dsv41InitCfg.mtp_fixed_r]
@@ -2904,7 +2942,7 @@ dsv41_ctx_init:
     SLICE_ACT ds_main_x_va,             8 * 5120 * 4
     SLICE_ACT ds_blk_kv_va,             8 * 1024
     SLICE_ACT ds_hout_va,               8 * 5120 * 4
-    SLICE_ACT ds_logits_va,             5 * DSV41_VOCAB * 4
+    SLICE_ACT ds_logits_va,             8 * DSV41_VOCAB * 4
     SLICE_ACT ds_mk_pval_va,            4096
     SLICE_ACT ds_mk_pidx_va,            4096
 
@@ -3296,6 +3334,10 @@ dsv41_step_token:
     mov edx, [rsp + 0x00]
     mov [rax + 0x30], edx
     mov dword [rax + 0x34], DSV41_HIDDEN
+    xor edx, edx
+    cmp dword [r12 + Dsv41PackIndex.globals + Dsv41Globals.embed_bits], 8
+    sete dl
+    mov [rax + 0x38], edx
 
     mov rdi, [rbx + Dsv41Ctx.k_embed]
     mov rsi, rax
@@ -4603,7 +4645,8 @@ dsv41_step_token:
     mov dword [rax + 0x68], DSV41_HIDDEN        ; K = 5120
     mov dword [rax + 0x6C], DSV41_MOE_INTER     ; N = 2304
     mov dword [rax + 0x70], DSV41_TOP_K         ; topk = 6
-    mov dword [rax + 0x74], STQ_TILE_ORDER_PM   ; flags = 1 (pair_major | w16)
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x74], edx                       ; flags = pair_major | (win_mode << 1)
     mov dword [rax + 0x78], DSV41_SWIGLU_LIMIT_F32
 
     mov rdi, [rbx + Dsv41Ctx.k_moe_gu]
@@ -4643,7 +4686,8 @@ dsv41_step_token:
     mov dword [rax + 0x58], 1                   ; n_tok = 1
     mov dword [rax + 0x5C], DSV41_TOP_K         ; topk = 6
     mov dword [rax + 0x60], 6                   ; split_u = 6
-    mov dword [rax + 0x64], STQ_TILE_ORDER_PM   ; flags = 1
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x64], edx                       ; flags = pair_major | (win_mode << 1)
     mov dword [rax + 0x68], DSV41_TOP_K         ; num_uniq = 6
 
     mov rdi, [rbx + Dsv41Ctx.k_moe_dn]
