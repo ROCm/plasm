@@ -417,7 +417,7 @@ k_stq_spec1_n80_wmma_pf:
     v_lshlrev_b32_e32    v74, 2, v74
     v_add_nc_u32_e32     v75, 8, v74
 
-    // Cooperative X_h load/store: 32B-chunk XOR swizzle for zero bank conflicts
+    ; See k_stq_spec1_n96_wmma_pf.s for 32B XOR swizzle.
     //   row_a (v78) = tid >> 3 (0..31), row_b (v79) = row_a + 32, chunk8 = tid & 7
     //   lds_xst (v67) = row_a*128 + (((chunk8>>1) ^ (row_a&3)) << 5) + ((chunk8&1) << 4)
     v_lshrrev_b32_e32    v78, 3, v0
@@ -545,12 +545,12 @@ k_stq_spec1_n80_wmma_pf:
     s_cmp_lt_u32         s24, s17
     s_cbranch_scc1       .Lkc_loop
 
-    // ========================================================================
+    ; See k_stq_spec1_n96_wmma_pf.s for epilogue scale preload.
     // Epilogue: Preload svh_f32 * HAD_SCALE -> v[40:43], epilogue addrs v[44:47]
     // ========================================================================
     v_lshlrev_b32_e32    v88, 3, v1
     global_load_b64      v[40:41], v88, s[10:11] offset:0
-    // Recompute epilogue LDS store addr (v44) & FWHT x16 addr (v47) while svh loads
+    ; See k_stq_spec1_n96_wmma_pf.s for epilogue LDS/FWHT recomputation.
     v_and_b32_e32        v44, 15, v1
     v_lshlrev_b32_e32    v44, 9, v44
     s_lshl_b32           s46, s16, 6

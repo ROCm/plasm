@@ -67,8 +67,7 @@ times (256 - 64) db 0
     R4_V_ALIGNBIT_B32    47, R_VSRC(30), R_VSRC(29), R_VSRC(48)
 %endmacro
 
-; Decode 8 SPEC1 n=80 weights from (d0=v46, d1=v47) -> unscaled fp16x2 in v24..v27
-; (shifts 35, 30, 25, 20, 15, 10, 5, 0) using full-rate u24 multiply (s62/s63).
+; See k_stq_spec1_n64_fast.asm for 8-weight SPEC1 decode.
 %macro SPEC1_N80_DECODE_8 0
     R4_V_LSHRREV_B32_E32 28, R_IMM(3),  47
     R4_V_ALIGNBIT_B32    29, R_VSRC(47), R_VSRC(46), R_IMM(30)
@@ -187,7 +186,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .div_sp
 .div_sp_done:
 
-    ; Partition K_blocks = K/128 across split_k (handles uneven division)
+    ; See k_stq_spec1_n64_fast.asm for split_k partitioning.
     R4_S_LSHR_B32        48, 21, R_IMM(7)
     R4_S_MOV_B32         17, R_IMM(0)
 .div_kb:
@@ -209,7 +208,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      17, R_IMM(0)
     R4_S_CBRANCH_SCC1    .done
 
-    ; --- Resolve group g pointers/offsets ---
+    ; See k_stq_spec1_n64_fast.asm for group pointer setup.
     R4_S_CMP_EQ_U32      40, R_IMM(1)
     R4_S_CBRANCH_SCC1    .grp_single
 
@@ -549,9 +548,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     16, R_VSRC(23)
     R4_S_BRANCH          .epilogue_start
 
-    ; ========================================================================
-    ; B=2..8 Outer K-block loop (zero-drain x_rot overlap + peeled final pair)
-    ; ========================================================================
+    ; See k_stq_spec1_n64_fast.asm for final outer-block overlap drain.
 .kb_loop:
     R4_S_CMP_LT_U32      16, 15                     ; wave < n_tok?
     R4_S_CBRANCH_SCC0    .bm_pf_w_only
@@ -697,7 +694,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      27, R_IMM(3)
     R4_S_CBRANCH_SCC1    .kt_loop_multi
 
-    ; --- Peeled pair 3 (Tiles 6 & 7, drains LOADCNT to 0) ---
+    ; See k_stq_spec1_n64_fast.asm for peeled pair 3 drain.
     R4_S_WAIT_LOADCNT    2
     SPEC1_N80_UNPACK_WIN 36, 37
     SPEC1_N80_DECODE_8

@@ -321,7 +321,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 46
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
-    ; Precompute static bit-window (n=80, W=40), transpose, and LDS addresses
+    ; See k_stq_spec1_n96_wmma_pf.asm for n=80 static window/LDS setup.
     R4_V_LSHLREV_B32_E32 2,  R_IMM(2), 1
     R4_V_ADD_NC_U32_E32  3,  R_IMM(32), 1
     R4_V_MIN_U32_E32     3,  R_IMM(39), 3

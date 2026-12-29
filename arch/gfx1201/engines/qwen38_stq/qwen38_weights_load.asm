@@ -199,12 +199,7 @@ wl_close_shard_cache:
 .done:
     ret
 
-; ============================================================================
-; Internal: wl_upload_ref(idx [rdi], ref [rsi], dst_va_ptr [rdx], cur_va_ptr [rcx]) -> i32
-; Copies ref->nbytes from shard into *cur_va_ptr (via wl_stage_buf -> VRAM/GTT),
-; stores start VA into *dst_va_ptr, advances *cur_va_ptr aligned to 256 bytes.
-; If ref->nbytes == 0: sets *dst_va_ptr = 0 and returns 0.
-; ============================================================================
+; See dsv41_weights_load.asm for host-to-GPU staging.
 wl_upload_ref:
     push rbx
     push rbp

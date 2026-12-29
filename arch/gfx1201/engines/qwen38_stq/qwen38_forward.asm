@@ -225,10 +225,7 @@ next_karg:
     pop rax
     ret
 
-; ============================================================================
-; Internal: upload_blob(dst_va_ptr [rdi], src [rsi], sz [rdx], cur_va_ptr [rcx])
-; Copies blob aligned to 256 bytes into code_va arena.
-; ============================================================================
+; See dsv41_weights_load.asm for host-to-GPU staging.
 upload_blob:
     mov rax, [rcx]
     mov [rdi], rax

@@ -34,7 +34,7 @@ translate_one() {
     local w="$B/work/$name"
     mkdir -p "$w"
     "$NASM" -f bin -Wall -Werror -w-unknown-warning \
-        -I"$PORT/toolchain/isa/" -I"$STQ/" $extra_inc \
+        -I"$PORT/toolchain/isa/" -I"$STQ/" ${extra_inc:+"$extra_inc"} \
         "$src_asm" -o "$w/k.g12.bin"
     python3 -I "$TRANSLATE" split "$w/k.g12.bin" "$w/k.code" "$w/k.desc.json"
     printf '.text\n.p2align 8\nplasm_kernel:\n.incbin "%s"\n' "$w/k.code" > "$w/k.wrap.s"

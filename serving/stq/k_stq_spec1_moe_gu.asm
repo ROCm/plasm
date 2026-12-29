@@ -52,8 +52,7 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 %1, R_VSRC(48), 49
 %endmacro
 
-; Extract codeword at uniform shift s_sh (0..56) from 96-bit window (v56=d2, v55=d1, v54=d0).
-; Clobbers s72.
+; See k_stq_spec1_gemv.asm for uniform-shift codeword extraction.
 %macro SPEC1_EXTRACT_CW96 2         ; v_dst, s_sh
     R4_S_CMP_LT_U32      %2, R_IMM(32)
     R4_S_CBRANCH_SCC0    %%hi

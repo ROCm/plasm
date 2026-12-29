@@ -118,8 +118,12 @@ def main():
         want_gu = np.zeros_like(got_gu)
         for u in range(2):
             gt, ut, dt, gs, gv, us, uv, ds, dv = moe_data[u]
-            go = oracle.project_stq(xm, gt, gs, gv, Km, Nm, g_ns[u], "spec1", table="spec1-w15", width_bits=15, tile_order="pack")
-            uo = oracle.project_stq(xm, ut, us, uv, Km, Nm, u_ns[u], "spec1", table="spec1-w15", width_bits=15, tile_order="pack")
+            go = oracle.project_stq(
+                xm, gt, gs, gv, Km, Nm, g_ns[u], "spec1", table="spec1-w15", width_bits=15, tile_order="pack"
+            )
+            uo = oracle.project_stq(
+                xm, ut, us, uv, Km, Nm, u_ns[u], "spec1", table="spec1-w15", width_bits=15, tile_order="pack"
+            )
             want_gu[:, u, :] = oracle.silu(go) * uo
         rel_gu = float(np.max(np.abs(got_gu - want_gu))) / max(float(np.max(np.abs(want_gu))), 1e-6)
         assert rel_gu < 5e-3, f"SPEC1 MoE GU mismatch: rel={rel_gu}"
@@ -128,7 +132,19 @@ def main():
         want_dn = np.zeros_like(got_dn)
         for u in range(2):
             gt, ut, dt, gs, gv, us, uv, ds, dv = moe_data[u]
-            do = oracle.project_stq(got_gu[:, u, :], dt, ds, dv, Nm, Km, d_ns[u], "spec1", table="spec1-w15", width_bits=15, tile_order="pack")
+            do = oracle.project_stq(
+                got_gu[:, u, :],
+                dt,
+                ds,
+                dv,
+                Nm,
+                Km,
+                d_ns[u],
+                "spec1",
+                table="spec1-w15",
+                width_bits=15,
+                tile_order="pack",
+            )
             want_dn += do * twm[:, u : u + 1]
         rel_dn = float(np.max(np.abs(got_dn - want_dn))) / max(float(np.max(np.abs(want_dn))), 1e-6)
         assert rel_dn < 5e-3, f"SPEC1 MoE DN mismatch: rel={rel_dn}"
