@@ -11,8 +11,9 @@
 %include "hy41_consts.inc"
 
 %define HY41_DEFAULT_MAX_SEQ        4096
-%define HY41_DEFAULT_PF_CHUNK       64
-%define HY41_MAX_PF_CHUNK           64
+%define HY41_DEFAULT_PF_CHUNK       256
+%define HY41_MAX_PF_CHUNK           256
+%define HY41_MAX_MOE_VIRT           640         ; 512 experts + extra slices when cnt > 64
 %define HY41_KARG_SLOTS             2048
 %define HY41_KARG_STRIDE            256
 %define HY41_HEAD_SCREEN_H          64
@@ -122,6 +123,7 @@ struc Hy41Ctx
     ; GPU Kernel Descriptor VAs (25 kernels)
     ; 11 custom Hy4.1 kernels
     .k_bf16_gemm:           resq 1
+    .k_bf16_wmma:           resq 1
     .k_ihc_pre:             resq 1
     .k_ihc_post:            resq 1
     .k_mla_prep:            resq 1
@@ -139,6 +141,9 @@ struc Hy41Ctx
     .k_spec1_n80_wmma:      resq 1
     .k_spec1_n96_wmma:      resq 1
     .k_had128_suh:          resq 1
+    .k_had128_q8:           resq 1
+    .k_dequant_i8:          resq 1
+    .k_wmma_i8:             resq 1
     .k_split_reduce:        resq 1
     .k_moe_gu:              resq 1
     .k_moe_dn:              resq 1
@@ -168,7 +173,10 @@ struc Hy41Ctx
     .x_hc_va:               resq 1                  ; f32[64, 4, 3072]   (3.0 MiB)
     .hc_post_va:            resq 1                  ; f32[64, 4]         (1 KiB)
     .h_norm_va:             resq 1                  ; f32[64, 3072]      (0.75 MiB)
-    .x_had_va:              resq 1                  ; fp16[64, 16384]    (2.0 MiB; max K=16384)
+    .x_had_va:              resq 1                  ; fp16[256, 16384] / i8_x (8.0 MiB)
+    .i8_xsc_va:             resq 1                  ; f32[256, 128] (128 KiB)
+    .i8_w_va:               resq 1                  ; i8[max trunk N*K = 48 MiB]
+    .i8_wsc_va:             resq 1                  ; f32[max trunk N*(K/128) = 2 MiB]
     .q_a_va:                resq 1                  ; f32[64, 1024]      (0.25 MiB)
     .q_resid_va:            resq 1                  ; f32[64, 1024]      (0.25 MiB)
     .q_full_va:             resq 1                  ; f32[64, 64, 256]   (4.0 MiB)
@@ -245,7 +253,9 @@ struc Hy41Ctx
     .moe_rec_ids:           resd 512
     .moe_rec_vas:           resq 512
     .moe_eid_to_u:          resw 512                ; 0xFFFF = unseen
-    .eng_row_ids:           resd (64 * 16)          ; up to 64 tokens x 16 heads
+    .moe_raw_cnt:           resd 512
+    .moe_raw_off:           resd 512
+    .eng_row_ids:           resd (HY41_MAX_PF_CHUNK * 16) ; up to 256 tokens x 16 heads
 endstruc
 
 %define HY41_PROF_N_PHASES          14

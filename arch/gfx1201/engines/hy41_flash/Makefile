@@ -49,8 +49,9 @@ HY41_K      := k_hy41_bf16_gemm k_hy41_ihc_pre k_hy41_ihc_post \
 STQ_TRANS_K := k_stq_embed_spec1 k_stq_spec1_n80_fast k_stq_spec1_n96_fast \
                k_stq_split_reduce k_stq_pair1_moe_gu k_stq_pair1_moe_dn
 
-WMMA_K      := k_stq_spec1_n80_wmma_pf k_stq_spec1_n96_wmma_pf \
-               k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn
+WMMA_K      := k_hy41_bf16_wmma k_stq_spec1_n80_wmma_pf k_stq_spec1_n96_wmma_pf \
+               k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn \
+               k_dsv41_had128_q8_batch k_stq_dequant_i8 k_dsv41_wmma_i8_gemm
 
 ALL_K       := $(HY41_K) $(STQ_TRANS_K) $(WMMA_K) k_dsv41_had128_suh_batch k_stream_copy
 
@@ -84,7 +85,7 @@ $(BUILD) $(K12_DIR) $(K11_DIR) $(O12_DIR) $(O11_DIR) $(BUILD)/work:
 
 # --- gfx1201 GPU Kernel Blobs ---
 $(K12_DIR)/k_hy41_%.bin: $(K_DIR)/k_hy41_%.asm $(K_DIR)/hy41_gpu_isa.inc | $(K12_DIR)
-	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(K_DIR)/ $< -o $@
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ -I$(K_DIR)/ $< -o $@
 
 $(K12_DIR)/k_stq_embed_spec1.bin: $(STQ_DIR)/k_stq_embed_spec1.asm | $(K12_DIR)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(STQ_DIR)/ $< -o $@
@@ -117,6 +118,15 @@ $(K12_DIR)/k_stq_pair1_wmma_moe_dn.bin: $(PF_DIR)/k_stq_pair1_wmma_moe_dn.asm | 
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(PF_DIR)/ -I$(STQ_DIR)/ $< -o $@
 
 $(K12_DIR)/k_dsv41_had128_suh_batch.bin: $(PF_DIR)/k_dsv41_had128_suh_batch.asm | $(K12_DIR)
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(PF_DIR)/ -I$(STQ_DIR)/ $< -o $@
+
+$(K12_DIR)/k_dsv41_had128_q8_batch.bin: $(PF_DIR)/k_dsv41_had128_q8_batch.asm | $(K12_DIR)
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(PF_DIR)/ -I$(STQ_DIR)/ $< -o $@
+
+$(K12_DIR)/k_stq_dequant_i8.bin: $(PF_DIR)/k_stq_dequant_i8.asm | $(K12_DIR)
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(PF_DIR)/ -I$(STQ_DIR)/ $< -o $@
+
+$(K12_DIR)/k_dsv41_wmma_i8_gemm.bin: $(PF_DIR)/k_dsv41_wmma_i8_gemm.asm | $(K12_DIR)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(PF_DIR)/ -I$(STQ_DIR)/ $< -o $@
 
 $(K12_DIR)/k_stream_copy.bin: $(ROOT)/serving/k_stream_copy.asm | $(K12_DIR)
@@ -154,10 +164,14 @@ $(K11_DIR)/$(1).bin: $(2)/$(1).s | $(K11_DIR) $(BUILD)/work
 	$(PYTHON) -I $(MKBLOB) $$$$w/k.so $(1) $$@
 endef
 
+$(eval $(call NATIVE_WMMA_RULE,k_hy41_bf16_wmma,$(K_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_spec1_n80_wmma_pf,$(STQ_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_spec1_n96_wmma_pf,$(PF_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_pair1_wmma_moe_gu,$(PF_DIR)/gfx1151))
 $(eval $(call NATIVE_WMMA_RULE,k_stq_pair1_wmma_moe_dn,$(PF_DIR)/gfx1151))
+$(eval $(call NATIVE_WMMA_RULE,k_dsv41_had128_q8_batch,$(PF_DIR)/gfx1151))
+$(eval $(call NATIVE_WMMA_RULE,k_stq_dequant_i8,$(PF_DIR)/gfx1151))
+$(eval $(call NATIVE_WMMA_RULE,k_dsv41_wmma_i8_gemm,$(PF_DIR)/gfx1151))
 
 # --- Host Zero-Libc Objects (gfx1201) ---
 $(O12_DIR)/hy41_main.o: hy41_main.asm $(INC_DEPS) | $(O12_DIR)

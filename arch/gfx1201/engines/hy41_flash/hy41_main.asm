@@ -85,7 +85,7 @@ s_opt_h:            db '-h',0
 
 s_usage:
     db 'Usage: plasm-hy41 [--model <dir>] [--prompt <text>|--prompt-file <path>]',10
-    db '                  [--max-tokens <N>] [--max-seq <N>] [--pf-chunk <1..64>]',10
+    db '                  [--max-tokens <N>] [--max-seq <N>] [--pf-chunk <1..256>]',10
     db '                  [--smoke-layers <N>] [--chat] [--no-engram] [--dump-ids]',10
     db '                  [--pp2] [--pp2-split <L>] [--stream-vram1-gb <G>]',10
     db '                  [--stream-mode <ram|ssd|unified>] [--stream-vram-gb <G>]',10

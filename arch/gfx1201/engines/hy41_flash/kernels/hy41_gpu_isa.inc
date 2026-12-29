@@ -283,4 +283,14 @@
     R4_V_CNDMASK_B32_E32 %1, R_VSRC(%1), %4
 %endmacro
 
+%macro R4_DS_LOAD_B128 3
+    dd (0xDBFC0000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_DS_STORE_B128 3
+    dd (0xDB7C0000 | ((%3) & 0xFFFF))
+    dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
 %endif

@@ -94,6 +94,7 @@ kb_%1_end:
 %endmacro
 
 EMBED_KBIN bf16_gemm,        /k_hy41_bf16_gemm.bin
+EMBED_KBIN bf16_wmma,        /k_hy41_bf16_wmma.bin
 EMBED_KBIN ihc_pre,          /k_hy41_ihc_pre.bin
 EMBED_KBIN ihc_post,         /k_hy41_ihc_post.bin
 EMBED_KBIN mla_prep,         /k_hy41_mla_prep.bin
@@ -110,6 +111,9 @@ EMBED_KBIN spec1_n96_fast,   /k_stq_spec1_n96_fast.bin
 EMBED_KBIN spec1_n80_wmma,   /k_stq_spec1_n80_wmma_pf.bin
 EMBED_KBIN spec1_n96_wmma,   /k_stq_spec1_n96_wmma_pf.bin
 EMBED_KBIN had128_suh,       /k_dsv41_had128_suh_batch.bin
+EMBED_KBIN had128_q8,        /k_dsv41_had128_q8_batch.bin
+EMBED_KBIN dequant_i8,       /k_stq_dequant_i8.bin
+EMBED_KBIN wmma_i8,          /k_dsv41_wmma_i8_gemm.bin
 EMBED_KBIN split_reduce,     /k_stq_split_reduce.bin
 EMBED_KBIN moe_gu,           /k_stq_pair1_moe_gu.bin
 EMBED_KBIN moe_dn,           /k_stq_pair1_moe_dn.bin
@@ -261,10 +265,12 @@ copy_blob:
 
 ; ============================================================================
 ; Internal: bind_act_ptrs(Hy41Ctx *ctx [rdi], u64 base_va [rsi]) -> u64 size
-; Slices activation scratch arena (sized for B <= 64) at `base_va`.
+; Slices phase-aliased activation + INT8 WMMA arena (B <= 256) at `base_va`.
 ; ============================================================================
 bind_act_ptrs:
     push rbx
+    push r12
+    push r13
     mov rbx, rdi
     mov rax, rsi
 
@@ -273,48 +279,81 @@ bind_act_ptrs:
         add rax, ((%2) + 4095) & ~4095
     %endmacro
 
-    SLICE_ACT Hy41Ctx.x_hc_va,        (64 * 4 * 3072 * 4)       ; 3.00 MiB
-    SLICE_ACT Hy41Ctx.hc_post_va,     (64 * 4 * 4)              ; 4 KiB
-    SLICE_ACT Hy41Ctx.h_norm_va,      (64 * 3072 * 4)           ; 0.75 MiB
-    SLICE_ACT Hy41Ctx.x_had_va,       (128 * 16384 * 2)         ; 4.00 MiB (also used for B=128 kv_b decode.)
-    SLICE_ACT Hy41Ctx.q_a_va,         (64 * 1024 * 4)
-    SLICE_ACT Hy41Ctx.q_resid_va,     (64 * 1024 * 4)
-    SLICE_ACT Hy41Ctx.q_full_va,      (64 * 64 * 256 * 4)       ; 4.00 MiB
-    SLICE_ACT Hy41Ctx.kv_a_va,        (64 * 576 * 4)
-    SLICE_ACT Hy41Ctx.q_lat_va,       (64 * 64 * 512 * 4)       ; 8.00 MiB
-    SLICE_ACT Hy41Ctx.u_lat_va,       (64 * 64 * 512 * 4)       ; 8.00 MiB
-    SLICE_ACT Hy41Ctx.gate_buf_va,    (64 * 16384 * 4)          ; 4.00 MiB
-    SLICE_ACT Hy41Ctx.v_gated_va,     (64 * 16384 * 4)          ; 4.00 MiB
-    SLICE_ACT Hy41Ctx.sub_out_va,     (64 * 3072 * 4)
-    SLICE_ACT Hy41Ctx.idx_q_va,       (64 * 2048 * 4)
-    SLICE_ACT Hy41Ctx.idx_raw_k_va,   (64 * 128 * 4)
-    SLICE_ACT Hy41Ctx.idx_hw_va,      (64 * 16 * 4)
-    ; idx_scores: 64 * (max_seq / 4) * 4 bytes
+    ; 1. Persistent across layer (32.5 MiB)
+    SLICE_ACT Hy41Ctx.x_hc_va,        (HY41_MAX_PF_CHUNK * 4 * 3072 * 4)  ; 12.0 MiB
+    SLICE_ACT Hy41Ctx.hc_post_va,     (HY41_MAX_PF_CHUNK * 4 * 4)         ; 4 KiB
+    SLICE_ACT Hy41Ctx.h_norm_va,      (HY41_MAX_PF_CHUNK * 3072 * 4)      ; 3.0 MiB
+    SLICE_ACT Hy41Ctx.sub_out_va,     (HY41_MAX_PF_CHUNK * 3072 * 4)      ; 3.0 MiB
+    SLICE_ACT Hy41Ctx.logits_va,      (HY41_VOCAB * 4)                    ; 472 KiB
+    SLICE_ACT Hy41Ctx.split_buf_va,   (128 * 28672 * 4)                   ; 14.0 MiB
+
+    ; 2. Transient STQ linear scratch (FP16 / INT8 WMMA: 58.1 MiB)
+    SLICE_ACT Hy41Ctx.x_had_va,       (HY41_MAX_PF_CHUNK * 16384 * 2)     ; 8.0 MiB (also i8_x 4 MiB)
+    SLICE_ACT Hy41Ctx.i8_xsc_va,      (HY41_MAX_PF_CHUNK * 128 * 4)       ; 128 KiB
+    SLICE_ACT Hy41Ctx.i8_w_va,        (16384 * 3072)                      ; 48.0 MiB
+    SLICE_ACT Hy41Ctx.i8_wsc_va,      (16384 * 24 * 4)                    ; 1.5 MiB
+
+    ; 3. Phase-aliased Union Slab (Attention vs FFN/MoE vs Engram)
+    mov r12, rax                    ; union_base
+    mov r13, rax                    ; union_max
+
+    ; 3a. Attention slice (q_full/q_lat dead after mla_attn -> gate_buf aliases q_lat, v_gated aliases q_full)
+    SLICE_ACT Hy41Ctx.q_a_va,         (HY41_MAX_PF_CHUNK * 1024 * 4)
+    SLICE_ACT Hy41Ctx.q_resid_va,     (HY41_MAX_PF_CHUNK * 1024 * 4)
+    SLICE_ACT Hy41Ctx.kv_a_va,        (HY41_MAX_PF_CHUNK * 576 * 4)
+    SLICE_ACT Hy41Ctx.q_full_va,      (HY41_MAX_PF_CHUNK * 64 * 256 * 4)  ; 16.0 MiB
+    mov rcx, [rbx + Hy41Ctx.q_full_va]
+    mov [rbx + Hy41Ctx.v_gated_va], rcx                                   ; aliases q_full (post-attn)
+    SLICE_ACT Hy41Ctx.q_lat_va,       (HY41_MAX_PF_CHUNK * 64 * 512 * 4)  ; 32.0 MiB
+    mov rcx, [rbx + Hy41Ctx.q_lat_va]
+    mov [rbx + Hy41Ctx.gate_buf_va], rcx                                  ; aliases q_lat (post-attn)
+    SLICE_ACT Hy41Ctx.u_lat_va,       (HY41_MAX_PF_CHUNK * 64 * 512 * 4)  ; 32.0 MiB
+    SLICE_ACT Hy41Ctx.idx_q_va,       (HY41_MAX_PF_CHUNK * 2048 * 4)
+    SLICE_ACT Hy41Ctx.idx_raw_k_va,   (HY41_MAX_PF_CHUNK * 128 * 4)
+    SLICE_ACT Hy41Ctx.idx_hw_va,      (HY41_MAX_PF_CHUNK * 16 * 4)
+    ; idx_scores: HY41_MAX_PF_CHUNK * (max_seq / 4) * 4 = 256 * max_seq bytes
     mov [rbx + Hy41Ctx.idx_scores_va], rax
     mov ecx, [rbx + Hy41Ctx.max_seq]
-    shl rcx, 6                      ; 64 * (max_seq/4) * 4 = 64 * max_seq
+    shl rcx, 8                      ; 256 * max_seq
     add rcx, 4095
     and rcx, ~4095
     add rax, rcx
-    SLICE_ACT Hy41Ctx.idx_sel_va,     (64 * 512 * 4)
-    SLICE_ACT Hy41Ctx.dense_g_va,     (64 * 13824 * 4)          ; 3.38 MiB
-    SLICE_ACT Hy41Ctx.dense_u_va,     (64 * 13824 * 4)          ; 3.38 MiB
-    SLICE_ACT Hy41Ctx.router_lg_va,   (64 * 512 * 4)
-    SLICE_ACT Hy41Ctx.lat_in_va,      (64 * 1536 * 4)
-    SLICE_ACT Hy41Ctx.moe_mid_va,     (64 * 16 * 1536 * 4)      ; 6.00 MiB
-    SLICE_ACT Hy41Ctx.moe_dn_slot_va, (64 * 16 * 1536 * 4)      ; 6.00 MiB
-    SLICE_ACT Hy41Ctx.moe_routed_va,  (64 * 1536 * 4)
-    SLICE_ACT Hy41Ctx.moe_up_va,      (64 * 3072 * 4)
-    SLICE_ACT Hy41Ctx.shared_g_va,    (64 * 1536 * 4)
-    SLICE_ACT Hy41Ctx.shared_u_va,    (64 * 1536 * 4)
-    SLICE_ACT Hy41Ctx.shared_out_va,  (64 * 3072 * 4)
-    SLICE_ACT Hy41Ctx.eng_u_va,       (64 * 1536 * 4)
-    SLICE_ACT Hy41Ctx.eng_v_va,       (64 * 3072 * 4)
-    SLICE_ACT Hy41Ctx.eng_keys_va,    (4 * 64 * 3072 * 4)       ; 3.00 MiB
-    SLICE_ACT Hy41Ctx.logits_va,      (HY41_VOCAB * 4)
-    SLICE_ACT Hy41Ctx.split_buf_va,   (128 * 28672 * 4)         ; 14.0 MiB (also kv_b decode temp.)
+    SLICE_ACT Hy41Ctx.idx_sel_va,     (HY41_MAX_PF_CHUNK * 512 * 4)
+    cmp rax, r13
+    cmova r13, rax
 
+    ; 3b. FFN / MoE slice (aliases union_base)
+    mov rax, r12
+    SLICE_ACT Hy41Ctx.dense_g_va,     (HY41_MAX_PF_CHUNK * 13824 * 4)     ; 13.5 MiB
+    SLICE_ACT Hy41Ctx.dense_u_va,     (HY41_MAX_PF_CHUNK * 13824 * 4)     ; 13.5 MiB
+    ; Reset to union_base for MoE (L0 dense and L1..41 MoE never coexist!)
+    cmp rax, r13
+    cmova r13, rax
+    mov rax, r12
+    SLICE_ACT Hy41Ctx.router_lg_va,   (HY41_MAX_PF_CHUNK * 512 * 4)
+    SLICE_ACT Hy41Ctx.lat_in_va,      (HY41_MAX_PF_CHUNK * 1536 * 4)
+    SLICE_ACT Hy41Ctx.moe_mid_va,     (HY41_MAX_PF_CHUNK * 16 * 1536 * 4) ; 24.0 MiB
+    SLICE_ACT Hy41Ctx.moe_dn_slot_va, (HY41_MAX_PF_CHUNK * 16 * 1536 * 4) ; 24.0 MiB
+    SLICE_ACT Hy41Ctx.moe_routed_va,  (HY41_MAX_PF_CHUNK * 1536 * 4)
+    SLICE_ACT Hy41Ctx.moe_up_va,      (HY41_MAX_PF_CHUNK * 3072 * 4)
+    SLICE_ACT Hy41Ctx.shared_g_va,    (HY41_MAX_PF_CHUNK * 1536 * 4)
+    SLICE_ACT Hy41Ctx.shared_u_va,    (HY41_MAX_PF_CHUNK * 1536 * 4)
+    SLICE_ACT Hy41Ctx.shared_out_va,  (HY41_MAX_PF_CHUNK * 3072 * 4)
+    cmp rax, r13
+    cmova r13, rax
+
+    ; 3c. Engram slice (aliases union_base)
+    mov rax, r12
+    SLICE_ACT Hy41Ctx.eng_u_va,       (HY41_MAX_PF_CHUNK * 1536 * 4)
+    SLICE_ACT Hy41Ctx.eng_v_va,       (HY41_MAX_PF_CHUNK * 3072 * 4)
+    SLICE_ACT Hy41Ctx.eng_keys_va,    (4 * HY41_MAX_PF_CHUNK * 3072 * 4)  ; 12.0 MiB
+    cmp rax, r13
+    cmova r13, rax
+
+    mov rax, r13
     sub rax, rsi
+    pop r13
+    pop r12
     pop rbx
     ret
 
@@ -481,7 +520,156 @@ enqueue_stq_lin:
     jmp .done
 
 .do_wmma:
-    ; --- B > 1 (or B=128 kv_b decode): H128(x*suh)->x_had_va, then WMMA PF ---
+    ; For wide trunk projections at B >= 128 (K >= 1024, N >= 1024, N*K <= 48 MiB):
+    ; use decode-once INT8 WMMA (k_dsv41_had128_q8_batch || k_stq_dequant_i8 -> k_dsv41_wmma_i8_gemm)!
+    ; Keeps decode_layer_kvb (K=512) and narrow/short batches on exact FP16 WMMA.
+    cmp r15d, 128
+    jb .do_wmma_fp16
+    cmp dword [r12 + Hy41StqLin.in_dim], 1024
+    jb .do_wmma_fp16
+    cmp dword [r12 + Hy41StqLin.out_dim], 1024
+    jb .do_wmma_fp16
+
+    ; 1. k_dsv41_had128_q8_batch(x_f32 -> x_had_va as i8_x, i8_xsc_va)
+    push r9
+    mov rdi, rbx
+    call alloc_karg
+    pop r9
+    mov r10, rax
+    mov rax, [rbx + Hy41Ctx.x_had_va]
+    mov [r10 + 0x00], rax           ; x_i8
+    mov rax, [rbx + Hy41Ctx.i8_xsc_va]
+    mov [r10 + 0x08], rax           ; x_scale
+    mov [r10 + 0x10], r13           ; x_f32
+    mov rax, [r12 + Hy41StqLin.suh_va]
+    mov [r10 + 0x18], rax           ; suh_fp16
+    mov qword [r10 + 0x20], 0       ; tok_list = 0
+    mov qword [r10 + 0x28], 0       ; slot_list = 0
+    mov qword [r10 + 0x30], 0       ; row_exp = 0
+    mov [r10 + 0x38], r15d          ; B
+    mov eax, [r12 + Hy41StqLin.in_dim]
+    mov [r10 + 0x3C], eax           ; K
+    mov dword [r10 + 0x40], 1       ; G = 1
+    mov dword [r10 + 0x44], 0       ; x_row_stride default
+    mov dword [r10 + 0x48], 0       ; x_group_stride default
+    mov dword [r10 + 0x4C], 0       ; topk = 0
+    mov dword [r10 + 0x50], 0       ; flags = 0
+    mov dword [r10 + 0x54], 0
+    mov qword [r10 + 0x58], 0
+
+    mov edx, eax
+    shr edx, 7                      ; K / 128
+    imul edx, r15d                  ; B * (K/128)
+    add edx, 3
+    shr edx, 2
+    shl edx, 7
+    push r9
+    mov rdi, [rbx + Hy41Ctx.k_had128_q8]
+    mov rsi, r10
+    mov ecx, 128
+    xor r8d, r8d
+    mov r9d, 1
+    call kfd_enqueue
+
+    ; 2. k_stq_dequant_i8(trellis -> i8_w_va, i8_wsc_va), bar=0 overlapped with had128_q8!
+    mov rdi, rbx
+    call alloc_karg
+    pop r9
+    mov r10, rax
+    mov rax, [rbx + Hy41Ctx.i8_w_va]
+    mov [r10 + 0x00], rax           ; w_i8
+    mov rax, [rbx + Hy41Ctx.i8_wsc_va]
+    mov [r10 + 0x08], rax           ; w_scale
+    mov rax, [r12 + Hy41StqLin.trellis_va]
+    mov [r10 + 0x10], rax           ; trellis
+    mov qword [r10 + 0x18], 0       ; pair1_table = 0
+    mov qword [r10 + 0x20], 0       ; n_arr = 0
+    mov eax, [r12 + Hy41StqLin.out_dim]
+    mov [r10 + 0x28], eax           ; N
+    mov ecx, [r12 + Hy41StqLin.in_dim]
+    mov [r10 + 0x2C], ecx           ; K
+    mov dword [r10 + 0x30], 1       ; G = 1
+    mov dword [r10 + 0x34], 1       ; U = 1
+    mov edx, 3                      ; fmt=3 (SPEC1_n80)
+    cmp word [r12 + Hy41StqLin.rate_n], 96
+    jne .i8_fmt_ok
+    mov edx, 1                      ; fmt=1 (SPEC1_n96)
+.i8_fmt_ok:
+    mov [r10 + 0x38], edx
+    movzx edx, word [r12 + Hy41StqLin.tile_order]
+    mov [r10 + 0x3C], edx           ; flags (bit0 = tile_order)
+    mov dword [r10 + 0x40], 0       ; n_val
+    mov [r10 + 0x44], ebp           ; mult
+    mov [r10 + 0x48], r9d           ; mask
+    mov dword [r10 + 0x4C], HY41_SPEC1_WIN_MASK
+    mov qword [r10 + 0x50], 0
+    mov qword [r10 + 0x58], 0
+
+    mov edx, ecx
+    shr edx, 7                      ; K / 128
+    mov ecx, eax
+    shr ecx, 4                      ; N / 16
+    imul edx, ecx
+    add edx, 3
+    shr edx, 2
+    shl edx, 7
+    mov rdi, [rbx + Hy41Ctx.k_dequant_i8]
+    mov rsi, r10
+    mov ecx, 128
+    xor r8d, r8d
+    xor r9d, r9d                    ; bar=0: parallel with had128_q8!
+    call kfd_enqueue
+
+    ; 3. k_dsv41_wmma_i8_gemm(i8_w, i8_x -> y_va)
+    mov rdi, rbx
+    call alloc_karg
+    mov r10, rax
+    mov [r10 + 0x00], r14           ; y_f32
+    mov rax, [rbx + Hy41Ctx.i8_w_va]
+    mov [r10 + 0x08], rax           ; w_i8
+    mov rax, [rbx + Hy41Ctx.i8_wsc_va]
+    mov [r10 + 0x10], rax           ; w_scale
+    mov rax, [rbx + Hy41Ctx.x_had_va]
+    mov [r10 + 0x18], rax           ; x_i8
+    mov rax, [rbx + Hy41Ctx.i8_xsc_va]
+    mov [r10 + 0x20], rax           ; x_scale
+    mov rax, [r12 + Hy41StqLin.svh_va]
+    mov [r10 + 0x28], rax           ; svh_fp16
+    mov qword [r10 + 0x30], 0       ; aux_f32
+    mov qword [r10 + 0x38], 0       ; uniq_cnt
+    mov qword [r10 + 0x40], 0       ; uniq_off
+    mov qword [r10 + 0x48], 0       ; tok_list
+    mov qword [r10 + 0x50], 0       ; slot_list
+    mov eax, [r12 + Hy41StqLin.out_dim]
+    mov [r10 + 0x58], eax           ; N
+    mov ecx, [r12 + Hy41StqLin.in_dim]
+    mov [r10 + 0x5C], ecx           ; K
+    mov [r10 + 0x60], r15d          ; M = B
+    mov dword [r10 + 0x64], 1       ; G = 1
+    mov dword [r10 + 0x68], 1       ; U = 1
+    lea edx, [r15d + 63]
+    shr edx, 6                      ; max_bm = ceil(B/64)
+    mov [r10 + 0x6C], edx
+    mov dword [r10 + 0x70], 0       ; y_row_stride default
+    mov dword [r10 + 0x74], 0       ; y_group_stride default
+    mov dword [r10 + 0x78], 0       ; topk = 0
+    mov dword [r10 + 0x7C], 0       ; flags = 0 (trunk plain)
+    mov dword [r10 + 0x80], 0       ; fparam0
+    mov qword [r10 + 0x88], 0
+
+    shr eax, 7                      ; N / 128
+    imul edx, eax                   ; max_bm * (N/128)
+    shl edx, 7                      ; * 128
+    mov rdi, [rbx + Hy41Ctx.k_wmma_i8]
+    mov rsi, r10
+    mov ecx, 128
+    mov r8d, 24576
+    mov r9d, 1
+    call kfd_enqueue
+    jmp .done
+
+.do_wmma_fp16:
+    ; --- B > 1 (or B=128 kv_b decode): H128(x*suh)->x_had_va, then FP16 WMMA PF ---
     push r9
     mov rdi, rbx
     call alloc_karg
@@ -589,6 +777,63 @@ enqueue_bf16_gemm:
     mov r14, rcx                    ; w
     mov r15, r8                     ; bias
     mov r11d, r9d                   ; B
+    ; Auto-dispatch BF16 WMMA when B >= 8, W/bias are BF16 (flags&3 == 0),
+    ; N is a multiple of 64, and K is a multiple of 32 (0% padding!).
+    cmp r11d, 8
+    jb .bg_simt
+    mov eax, [rsp + 64]             ; flags
+    test eax, 3
+    jnz .bg_simt
+    mov edx, [rsp + 48]             ; N
+    test edx, 63
+    jnz .bg_simt
+    mov ecx, [rsp + 56]             ; K
+    test ecx, 31
+    jnz .bg_simt
+
+    push r11
+    mov rdi, rbx
+    call alloc_karg
+    pop r11
+    mov [rax + 0x00], r12           ; y_ptr
+    mov [rax + 0x08], r13           ; x_ptr
+    mov [rax + 0x10], r14           ; w_ptr
+    mov [rax + 0x18], r15           ; bias_ptr
+    mov qword [rax + 0x20], 0       ; gate_ptr = 0
+    mov [rax + 0x28], r11d          ; M = B
+    mov edx, [rsp + 48]
+    mov [rax + 0x2C], edx           ; N
+    mov ecx, [rsp + 56]
+    mov [rax + 0x30], ecx           ; K
+    mov dword [rax + 0x34], 1       ; G = 1
+    mov dword [rax + 0x38], 0       ; x_rs default
+    mov dword [rax + 0x3C], 0       ; x_gs = 0
+    mov dword [rax + 0x40], 0       ; y_rs default
+    mov dword [rax + 0x44], 0       ; y_gs = 0
+    mov dword [rax + 0x48], 0       ; w_gs = 0
+    mov dword [rax + 0x4C], 0
+    mov qword [rax + 0x50], 0
+    mov qword [rax + 0x58], 0
+
+    mov r9d, 1
+    test dword [rsp + 64], 0x100
+    jz .bw_bar_ok
+    xor r9d, r9d
+.bw_bar_ok:
+    ; grid_x = ceil(B/32) * (N/64) * 128
+    lea ecx, [r11d + 31]
+    shr ecx, 5                      ; ceil(B/32)
+    shr edx, 6                      ; N / 64
+    imul edx, ecx
+    shl edx, 7                      ; * 128
+    mov rdi, [rbx + Hy41Ctx.k_bf16_wmma]
+    mov rsi, rax
+    mov ecx, 128
+    mov r8d, 7680
+    call kfd_enqueue
+    jmp .bg_ret
+
+.bg_simt:
     push r11
     mov rdi, rbx
     call alloc_karg
@@ -619,6 +864,7 @@ enqueue_bf16_gemm:
     mov r8d, 32
     call kfd_enqueue
 
+.bg_ret:
     pop r15
     pop r14
     pop r13
@@ -670,25 +916,46 @@ decode_layer_kvb:
     mov r8d, 128
     call enqueue_stq_lin
 
-    ; 3. Transpose f32[128, N] -> bf16[N, 512] at col k0
+    ; 3a. Transpose W_v slice f32[128, H*448] -> bf16 W_v[H, 256, 512] at col k0
     mov rdi, rbx
     call alloc_karg
     mov rcx, [r12 + Hy41Layer.kv_b_bf16_va]
     mov [rax + 0x00], rcx
     mov rcx, [rbx + Hy41Ctx.split_buf_va]
     mov [rax + 0x08], rcx
-    mov [rax + 0x18], r13d          ; N
+    mov edx, [r12 + Hy41Layer.n_heads]
+    mov [rax + 0x18], edx           ; H
     mov dword [rax + 0x1C], 128     ; R
     mov dword [rax + 0x20], 512     ; K_tot
     mov [rax + 0x24], ebp           ; k0
-    mov dword [rax + 0x28], 2       ; mode 2 = trans_bf16
+    mov dword [rax + 0x28], 2       ; mode 2 = trans_bf16 (W_v only)
+    shl edx, 14                     ; H * 256 * 64
     mov rdi, [rbx + Hy41Ctx.k_aux]
     mov rsi, rax
-    mov edx, r13d
-    shl edx, 6                      ; N * 64
     mov ecx, 64
     xor r8d, r8d
     mov r9d, 1
+    call kfd_enqueue
+
+    ; 3b. Pack W_k^T[H, 512, 192] bf16 at row l0 = k0 (mode 6, bar=0 parallel with W_v!)
+    mov rdi, rbx
+    call alloc_karg
+    mov rcx, [r12 + Hy41Layer.kv_b_bf16_va]
+    mov [rax + 0x00], rcx
+    mov rcx, [rbx + Hy41Ctx.split_buf_va]
+    mov [rax + 0x08], rcx
+    mov edx, [r12 + Hy41Layer.n_heads]
+    mov [rax + 0x18], edx           ; H
+    mov dword [rax + 0x1C], 128     ; R
+    mov [rax + 0x20], ebp           ; k0
+    mov dword [rax + 0x24], 0
+    mov dword [rax + 0x28], 6       ; mode 6 = pack_wkt
+    shl edx, 14                     ; H * 128 * 128
+    mov rdi, [rbx + Hy41Ctx.k_aux]
+    mov rsi, rax
+    mov ecx, 128
+    xor r8d, r8d
+    xor r9d, r9d
     call kfd_enqueue
 
     add ebp, 128
@@ -755,8 +1022,8 @@ hy41_ctx_init:
 .sp_ok:
     mov [rbx + Hy41Ctx.split_layer], eax
 
-    ; 1. Allocate executable GTT arena for all 22 kernel blobs (512 KiB, shared under --pp2)
-    mov rdi, (512 * 1024)
+    ; 1. Allocate executable GTT arena for all kernel blobs (1 MiB, shared under --pp2)
+    mov rdi, (1024 * 1024)
     mov esi, ENG_KFD_GTT_EXEC
 %ifndef GFX1151
     cmp dword [rbx + Hy41Ctx.pp2], 0
@@ -770,7 +1037,7 @@ hy41_ctx_init:
     test rax, rax
     jz .err_kfd
     mov [rbx + Hy41Ctx.code_va], rax
-    add qword [rbx + Hy41Ctx.total_gpu_bytes], (512 * 1024)
+    add qword [rbx + Hy41Ctx.total_gpu_bytes], (1024 * 1024)
 
     %macro UP_KBIN 2
         mov [rbx + %1], rax
@@ -781,6 +1048,7 @@ hy41_ctx_init:
     %endmacro
 
     UP_KBIN Hy41Ctx.k_bf16_gemm,      bf16_gemm
+    UP_KBIN Hy41Ctx.k_bf16_wmma,      bf16_wmma
     UP_KBIN Hy41Ctx.k_ihc_pre,        ihc_pre
     UP_KBIN Hy41Ctx.k_ihc_post,       ihc_post
     UP_KBIN Hy41Ctx.k_mla_prep,       mla_prep
@@ -797,6 +1065,9 @@ hy41_ctx_init:
     UP_KBIN Hy41Ctx.k_spec1_n80_wmma, spec1_n80_wmma
     UP_KBIN Hy41Ctx.k_spec1_n96_wmma, spec1_n96_wmma
     UP_KBIN Hy41Ctx.k_had128_suh,     had128_suh
+    UP_KBIN Hy41Ctx.k_had128_q8,      had128_q8
+    UP_KBIN Hy41Ctx.k_dequant_i8,     dequant_i8
+    UP_KBIN Hy41Ctx.k_wmma_i8,        wmma_i8
     UP_KBIN Hy41Ctx.k_split_reduce,   split_reduce
     UP_KBIN Hy41Ctx.k_moe_gu,         moe_gu
     UP_KBIN Hy41Ctx.k_moe_dn,         moe_dn
@@ -837,8 +1108,8 @@ hy41_ctx_init:
     test eax, eax
     js .ret
 
-    ; 4. Allocate coherent GTT handshake + karg ring (2 MiB, shared under --pp2)
-    mov rdi, (2 * 1024 * 1024)
+    ; 4. Allocate coherent GTT handshake + karg ring (4 MiB, shared under --pp2)
+    mov rdi, (4 * 1024 * 1024)
     mov esi, ENG_KFD_GTT_COH
 %ifndef GFX1151
     cmp dword [rbx + Hy41Ctx.pp2], 0
@@ -852,7 +1123,7 @@ hy41_ctx_init:
     test rax, rax
     jz .err_kfd
     mov [rbx + Hy41Ctx.gtt_hs_va], rax
-    add qword [rbx + Hy41Ctx.total_gpu_bytes], (2 * 1024 * 1024)
+    add qword [rbx + Hy41Ctx.total_gpu_bytes], (4 * 1024 * 1024)
 
     ; Slice coherent GTT handshake
     %macro SLICE_HS 2
@@ -864,29 +1135,30 @@ hy41_ctx_init:
     SLICE_HS Hy41Ctx.pair1_table_va,   512
     SLICE_HS Hy41Ctx.freqs_10k_va,     256
     SLICE_HS Hy41Ctx.freqs_10m_va,     256
-    SLICE_HS Hy41Ctx.tok_ids_va,       256
-    SLICE_HS Hy41Ctx.eng_raw_va,       (4 * 64 * 16 * 98)
-    SLICE_HS Hy41Ctx.eng_live_va,      (4 * 256)
-    SLICE_HS Hy41Ctx.topk_ids_va,      (64 * 16 * 4)
-    SLICE_HS Hy41Ctx.topk_w_va,        (64 * 16 * 4)
-    SLICE_HS Hy41Ctx.gate_ptrs_va,     (512 * 8)
-    SLICE_HS Hy41Ctx.up_ptrs_va,       (512 * 8)
-    SLICE_HS Hy41Ctx.dn_ptrs_va,       (512 * 8)
-    SLICE_HS Hy41Ctx.gate_suh_ptrs_va, (512 * 8)
-    SLICE_HS Hy41Ctx.gate_svh_ptrs_va, (512 * 8)
-    SLICE_HS Hy41Ctx.up_suh_ptrs_va,   (512 * 8)
-    SLICE_HS Hy41Ctx.up_svh_ptrs_va,   (512 * 8)
-    SLICE_HS Hy41Ctx.dn_suh_ptrs_va,   (512 * 8)
-    SLICE_HS Hy41Ctx.dn_svh_ptrs_va,   (512 * 8)
-    SLICE_HS Hy41Ctx.gate_n_va,        (512 * 4)
-    SLICE_HS Hy41Ctx.up_n_va,          (512 * 4)
-    SLICE_HS Hy41Ctx.dn_n_va,          (512 * 4)
+    SLICE_HS Hy41Ctx.tok_ids_va,       (HY41_MAX_PF_CHUNK * 4)
+    SLICE_HS Hy41Ctx.eng_raw_va,       (4 * HY41_MAX_PF_CHUNK * 16 * 98)
+    SLICE_HS Hy41Ctx.eng_live_va,      (4 * HY41_MAX_PF_CHUNK * 4)
+    SLICE_HS Hy41Ctx.topk_ids_va,      (HY41_MAX_PF_CHUNK * 16 * 4)
+    SLICE_HS Hy41Ctx.topk_w_va,        (HY41_MAX_PF_CHUNK * 16 * 4)
+    ; 1024-entry power-of-two strides matching k_hy41_aux mode=5 (+0x0000..+0x15100)
+    SLICE_HS Hy41Ctx.gate_ptrs_va,     (1024 * 8)
+    SLICE_HS Hy41Ctx.up_ptrs_va,       (1024 * 8)
+    SLICE_HS Hy41Ctx.dn_ptrs_va,       (1024 * 8)
+    SLICE_HS Hy41Ctx.gate_suh_ptrs_va, (1024 * 8)
+    SLICE_HS Hy41Ctx.gate_svh_ptrs_va, (1024 * 8)
+    SLICE_HS Hy41Ctx.up_suh_ptrs_va,   (1024 * 8)
+    SLICE_HS Hy41Ctx.up_svh_ptrs_va,   (1024 * 8)
+    SLICE_HS Hy41Ctx.dn_suh_ptrs_va,   (1024 * 8)
+    SLICE_HS Hy41Ctx.dn_svh_ptrs_va,   (1024 * 8)
+    SLICE_HS Hy41Ctx.gate_n_va,        (1024 * 4)
+    SLICE_HS Hy41Ctx.up_n_va,          (1024 * 4)
+    SLICE_HS Hy41Ctx.dn_n_va,          (1024 * 4)
     SLICE_HS Hy41Ctx.uniq_mask_va,     (64 * 4)
     SLICE_HS Hy41Ctx.uniq_slots_va,    (64 * 4)
-    SLICE_HS Hy41Ctx.uniq_cnt_va,      (512 * 4)
-    SLICE_HS Hy41Ctx.uniq_off_va,      (512 * 4)
-    SLICE_HS Hy41Ctx.tok_list_va,      (64 * 16 * 4)
-    SLICE_HS Hy41Ctx.slot_list_va,     (64 * 16 * 4)
+    SLICE_HS Hy41Ctx.uniq_cnt_va,      (1024 * 4)
+    SLICE_HS Hy41Ctx.uniq_off_va,      (1024 * 4)
+    SLICE_HS Hy41Ctx.tok_list_va,      (HY41_MAX_PF_CHUNK * 16 * 4)
+    SLICE_HS Hy41Ctx.slot_list_va,     (HY41_MAX_PF_CHUNK * 16 * 4)
     SLICE_HS Hy41Ctx.argmax_id_va,     64
     SLICE_HS Hy41Ctx.argmax_val_va,    64
 
@@ -1036,14 +1308,14 @@ hy41_ctx_init:
     cmp dword [rbx + Hy41Ctx.pp2], 0
     je .alloc_hist
 %ifndef GFX1151
-    ; Shared hop buffer for x_hc (3 MiB)
-    mov rdi, (4 * 1024 * 1024)
+    ; Shared hop buffer for x_hc (12 MiB for B <= 256)
+    mov rdi, (12 * 1024 * 1024)
     mov esi, ENG_KFD_GTT_COH
     call kfd_alloc_shared
     test rax, rax
     jz .err_kfd
     mov [rbx + Hy41Ctx.hop_x_hc_va], rax
-    add qword [rbx + Hy41Ctx.total_gpu_bytes], (4 * 1024 * 1024)
+    add qword [rbx + Hy41Ctx.total_gpu_bytes], (12 * 1024 * 1024)
 
     mov edi, 1
     call kfd_set_device
@@ -1366,9 +1638,9 @@ hy41_step_batch:
     shl eax, cl
     test [rbx + Hy41Ctx.engram_active_mask], eax
     jz .eng_pre_nx
-    ; live_va = eng_live_va + slot * 256
+    ; live_va = eng_live_va + slot * (HY41_MAX_PF_CHUNK * 4)
     mov r14, rbp
-    shl r14, 8
+    shl r14, 10                     ; slot * 1024
     add r14, [rbx + Hy41Ctx.eng_live_va]
     sub rsp, 32
     mov [rsp + 0], ebp              ; mod_idx
@@ -1384,8 +1656,8 @@ hy41_step_batch:
     call hy41_engram_hash_batch
     add rsp, 32
 
-    ; raw_va = eng_raw_va + slot * (64 * 16 * 98)
-    imul rcx, rbp, (64 * 16 * 98)
+    ; raw_va = eng_raw_va + slot * (HY41_MAX_PF_CHUNK * 16 * 98)
+    imul rcx, rbp, (HY41_MAX_PF_CHUNK * 16 * 98)
     add rcx, [rbx + Hy41Ctx.eng_raw_va]
     imul rax, rbp, Hy41EngramTable_size
     lea rdi, [rbx + Hy41Ctx.engram_tables + rax]
@@ -1495,7 +1767,7 @@ hy41_step_batch:
     call alloc_karg
     mov rcx, [rbx + Hy41Ctx.eng_u_va]
     mov [rax + 0x00], rcx
-    imul rcx, r14, (64 * 16 * 98)
+    imul rcx, r14, (HY41_MAX_PF_CHUNK * 16 * 98)
     add rcx, [rbx + Hy41Ctx.eng_raw_va]
     mov [rax + 0x08], rcx
     mov rcx, [r15 + Hy41EngramLayerW.head_norms_va]
@@ -1570,7 +1842,7 @@ hy41_step_batch:
     mov rcx, [r15 + Hy41EngramLayerW.scales_va]
     mov [rax + 0x30], rcx
     mov rcx, r14
-    shl rcx, 8
+    shl rcx, 10                     ; slot * 1024
     add rcx, [rbx + Hy41Ctx.eng_live_va]
     mov [rax + 0x38], rcx
     mov ecx, [rsp + 0]
@@ -1793,7 +2065,9 @@ hy41_step_batch:
     call kfd_enqueue
     PROF_ACC HY41_P_MLA_STQ, 1
 
-    ; q_absorb: q_nope @ W_k -> q_lat_va
+    ; q_absorb: q_nope @ W_k -> q_lat_va (BF16 WMMA when B >= 2, coalesced Wave32 GEMV when B == 1)
+    cmp dword [rsp + 0], 1
+    jne .qa_wmma
     mov rdi, rbx
     call alloc_karg
     mov rcx, [rbx + Hy41Ctx.q_lat_va]
@@ -1802,21 +2076,60 @@ hy41_step_batch:
     mov [rax + 0x08], rcx
     mov rcx, [r13 + Hy41Layer.kv_b_bf16_va]
     mov [rax + 0x10], rcx
-    mov ecx, [rsp + 0]
-    mov [rax + 0x20], ecx
+    mov dword [rax + 0x20], 1       ; B = 1
     mov edx, [r13 + Hy41Layer.n_heads]
     mov [rax + 0x24], edx
     mov r8d, [r13 + Hy41Layer.log2_heads]
     mov [rax + 0x28], r8d
-    mov dword [rax + 0x2C], 0       ; mode 0 = q_absorb
-    imul edx, ecx
-    shl edx, 9                      ; B * H * 8 * 64
+    mov dword [rax + 0x2C], 0       ; mode 0 = q_absorb (W_k^T coalesced)
+    shl edx, 14                     ; H * 512 * 32
     mov rdi, [rbx + Hy41Ctx.k_mla_absorb]
     mov rsi, rax
-    mov ecx, 64
-    mov r8d, 768
+    mov ecx, 32
+    xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
+    jmp .qa_done
+.qa_wmma:
+    mov rdi, rbx
+    call alloc_karg
+    mov rcx, [rbx + Hy41Ctx.q_lat_va]
+    mov [rax + 0x00], rcx           ; y_ptr
+    mov rcx, [rbx + Hy41Ctx.q_full_va]
+    mov [rax + 0x08], rcx           ; x_ptr
+    mov rcx, [r13 + Hy41Layer.kv_b_bf16_va]
+    mov [rax + 0x10], rcx           ; w_ptr = W_k^T[H, 512, 192]
+    mov qword [rax + 0x18], 0       ; bias = 0
+    mov qword [rax + 0x20], 0       ; gate = 0
+    mov ecx, [rsp + 0]
+    mov [rax + 0x28], ecx           ; M = B
+    mov dword [rax + 0x2C], 512     ; N = 512
+    mov dword [rax + 0x30], 192     ; K = 192
+    mov edx, [r13 + Hy41Layer.n_heads]
+    mov [rax + 0x34], edx           ; G = H
+    mov r8d, edx
+    shl r8d, 10                     ; H * 256 * 4 = x_row_stride
+    mov [rax + 0x38], r8d
+    mov dword [rax + 0x3C], 1024    ; 256 * 4 = x_grp_stride
+    shl r8d, 1                      ; H * 512 * 4 = y_row_stride
+    mov [rax + 0x40], r8d
+    mov dword [rax + 0x44], 2048    ; 512 * 4 = y_grp_stride
+    mov dword [rax + 0x48], 458752  ; 448 * 512 * 2 = w_grp_stride
+    mov dword [rax + 0x4C], 0
+    mov qword [rax + 0x50], 0
+    mov qword [rax + 0x58], 0
+    ; grid_x = H * ceil(B/32) * (512/64) * 128 = H * ceil(B/32) * 1024
+    add ecx, 31
+    shr ecx, 5
+    imul edx, ecx
+    shl edx, 10
+    mov rdi, [rbx + Hy41Ctx.k_bf16_wmma]
+    mov rsi, rax
+    mov ecx, 128
+    mov r8d, 7680
+    mov r9d, 1
+    call kfd_enqueue
+.qa_done:
     PROF_ACC HY41_P_MLA_ABSORB, 1
 
     ; --- Compressed Indexer (sparse layers only) ---
@@ -2044,7 +2357,9 @@ hy41_step_batch:
     call enqueue_stq_lin
     PROF_ACC HY41_P_MLA_STQ, 1
 
-    ; v_absorb_gate: u_lat @ W_v^T * sigmoid(gate_buf) -> v_gated_va
+    ; v_absorb_gate: u_lat @ W_v^T * sigmoid(gate_buf) -> v_gated_va (BF16 WMMA when B >= 2)
+    cmp dword [rsp + 0], 1
+    jne .va_wmma
     mov rdi, rbx
     call alloc_karg
     mov rcx, [rbx + Hy41Ctx.v_gated_va]
@@ -2055,21 +2370,62 @@ hy41_step_batch:
     mov [rax + 0x10], rcx
     mov rcx, [rbx + Hy41Ctx.gate_buf_va]
     mov [rax + 0x18], rcx
-    mov ecx, [rsp + 0]
-    mov [rax + 0x20], ecx
+    mov dword [rax + 0x20], 1       ; B = 1
     mov edx, [r13 + Hy41Layer.n_heads]
     mov [rax + 0x24], edx
     mov r8d, [r13 + Hy41Layer.log2_heads]
     mov [rax + 0x28], r8d
     mov dword [rax + 0x2C], 1       ; mode 1 = v_absorb_gate
-    imul edx, ecx
-    shl edx, 13                     ; B * H * 256 * 32
+    shl edx, 13                     ; H * 256 * 32
     mov rdi, [rbx + Hy41Ctx.k_mla_absorb]
     mov rsi, rax
     mov ecx, 32
     xor r8d, r8d
     mov r9d, 1
     call kfd_enqueue
+    jmp .va_done
+.va_wmma:
+    mov rdi, rbx
+    call alloc_karg
+    mov rcx, [rbx + Hy41Ctx.v_gated_va]
+    mov [rax + 0x00], rcx           ; y_ptr
+    mov rcx, [rbx + Hy41Ctx.u_lat_va]
+    mov [rax + 0x08], rcx           ; x_ptr
+    mov rcx, [r13 + Hy41Layer.kv_b_bf16_va]
+    add rcx, 196608                 ; W_v starts at +192*512*2
+    mov [rax + 0x10], rcx           ; w_ptr = W_v[H, 256, 512]
+    mov qword [rax + 0x18], 0       ; bias = 0
+    mov rcx, [rbx + Hy41Ctx.gate_buf_va]
+    mov [rax + 0x20], rcx           ; gate_ptr
+    mov ecx, [rsp + 0]
+    mov [rax + 0x28], ecx           ; M = B
+    mov dword [rax + 0x2C], 256     ; N = 256
+    mov dword [rax + 0x30], 512     ; K = 512
+    mov edx, [r13 + Hy41Layer.n_heads]
+    mov [rax + 0x34], edx           ; G = H
+    mov r8d, edx
+    shl r8d, 11                     ; H * 512 * 4 = x_row_stride
+    mov [rax + 0x38], r8d
+    mov dword [rax + 0x3C], 2048    ; 512 * 4 = x_grp_stride
+    shr r8d, 1                      ; H * 256 * 4 = y_row_stride
+    mov [rax + 0x40], r8d
+    mov dword [rax + 0x44], 1024    ; 256 * 4 = y_grp_stride
+    mov dword [rax + 0x48], 458752  ; 448 * 512 * 2 = w_grp_stride
+    mov dword [rax + 0x4C], 0
+    mov qword [rax + 0x50], 0
+    mov qword [rax + 0x58], 0
+    ; grid_x = H * ceil(B/32) * (256/64) * 128 = H * ceil(B/32) * 512
+    add ecx, 31
+    shr ecx, 5
+    imul edx, ecx
+    shl edx, 9
+    mov rdi, [rbx + Hy41Ctx.k_bf16_wmma]
+    mov rsi, rax
+    mov ecx, 128
+    mov r8d, 7680
+    mov r9d, 1
+    call kfd_enqueue
+.va_done:
     PROF_ACC HY41_P_MLA_ABSORB, 1
 
     ; o_proj(v_gated) -> sub_out_va [B, 3072]
@@ -2400,7 +2756,7 @@ hy41_step_batch:
 
     xor r15d, r15d                  ; n_uniq = 0
     mov r8, [rbx + Hy41Ctx.topk_ids_va]
-    mov r9, [rbx + Hy41Ctx.uniq_cnt_va]
+    lea r9, [rbx + Hy41Ctx.moe_raw_cnt]
     mov edx, [rsp + 0]              ; B
     shl edx, 4                      ; total = B * 16
     xor ecx, ecx                    ; idx = 0..B*16-1
@@ -2423,7 +2779,7 @@ hy41_step_batch:
     jmp .dd_lp
 
 .dd_done:
-    mov [rsp + 32], r15d            ; save n_uniq
+    mov [rsp + 32], r15d            ; save n_uniq (for WsEngine unpin)
 
     ; Resolve & pin n_uniq experts via WsEngine
     mov rdi, rbx
@@ -2435,7 +2791,152 @@ hy41_step_batch:
     test eax, eax
     js .ret
 
-    ; Populate per-unique-expert GPU pointer & rate arrays
+    ; For B > 1: build prefix-sum moe_raw_off, scatter tok_list/slot_list, then
+    ; emit virtual expert entries splitting any expert with cnt > 64 into <=64 chunks!
+    cmp dword [rsp + 0], 1
+    je .ptr_b1
+
+    lea r8, [rbx + Hy41Ctx.moe_raw_cnt]
+    lea r9, [rbx + Hy41Ctx.moe_raw_off]
+    mov r10, [rbx + Hy41Ctx.uniq_cnt_va] ; used temporarily as write cursor
+    xor eax, eax
+    xor ecx, ecx
+.pf_off:
+    cmp ecx, r15d
+    jae .pf_fill
+    mov [r9 + rcx*4], eax
+    add eax, [r8 + rcx*4]
+    mov dword [r10 + rcx*4], 0
+    inc ecx
+    jmp .pf_off
+
+.pf_fill:
+    mov r11, [rbx + Hy41Ctx.topk_ids_va]
+    mov rdi, [rbx + Hy41Ctx.tok_list_va]
+    mov rsi, [rbx + Hy41Ctx.slot_list_va]
+    mov ebp, [rsp + 0]
+    shl ebp, 4                      ; B * 16
+    xor ecx, ecx
+.pf_fl:
+    cmp ecx, ebp
+    jae .pf_emit_virt
+    mov eax, [r11 + rcx*4]          ; eid
+    movzx edx, word [rbx + Hy41Ctx.moe_eid_to_u + rax*2]
+    mov eax, [r9 + rdx*4]           ; raw_off[u]
+    add eax, [r10 + rdx*4]          ; + cur[u]
+    inc dword [r10 + rdx*4]
+    mov r8d, ecx
+    shr r8d, 4                      ; tok
+    mov [rdi + rax*4], r8d
+    mov r8d, ecx
+    and r8d, 15                     ; slot
+    mov [rsi + rax*4], r8d
+    inc ecx
+    jmp .pf_fl
+
+.pf_emit_virt:
+    ; Emit virtual entries v = 0..n_virt-1 (splitting any raw_cnt[u] > 64 into <=64)
+    mov r14d, [rsp + 12]
+    shl r14d, 9
+    add r14, [rbx + Hy41Ctx.expert_grp_tbl]
+    xor ebp, ebp                    ; v = 0 (n_virt)
+    xor ecx, ecx                    ; u = 0..n_uniq-1
+.virt_u:
+    cmp ecx, r15d
+    jae .virt_done
+    mov r8d, [rbx + Hy41Ctx.moe_raw_cnt + rcx*4] ; rem
+    mov r9d, [rbx + Hy41Ctx.moe_raw_off + rcx*4] ; off
+.virt_slice:
+    test r8d, r8d
+    jz .virt_u_nx
+    mov r10d, r8d
+    cmp r10d, 64
+    jbe .vs_ok
+    mov r10d, 64
+.vs_ok:
+    ; Populate GPU arrays at slot ebp (v) for expert u (ecx)
+    push rcx
+    push r8
+    push r9
+    push r10
+    mov eax, [rbx + Hy41Ctx.moe_uniq_eids + rcx*4]
+    mov r11, [rbx + Hy41Ctx.moe_rec_vas + rcx*8]
+    movzx edx, byte [r14 + rax]
+    imul rdx, rdx, Hy41RateGroup_size
+    lea r8, [r13 + Hy41Layer.rate_groups + rdx]
+    movzx r9d, word [r8 + Hy41RateGroup.expert_start]
+    sub eax, r9d
+    imul r10, rax, HY41_SUH_MOE_BYTES
+
+    mov rdi, [rbx + Hy41Ctx.gate_ptrs_va]
+    mov [rdi + rbp*8], r11
+    mov edx, [r8 + Hy41RateGroup.up_dst_off]
+    lea rsi, [r11 + rdx]
+    mov rdi, [rbx + Hy41Ctx.up_ptrs_va]
+    mov [rdi + rbp*8], rsi
+    mov edx, [r8 + Hy41RateGroup.dn_dst_off]
+    lea rsi, [r11 + rdx]
+    mov rdi, [rbx + Hy41Ctx.dn_ptrs_va]
+    mov [rdi + rbp*8], rsi
+
+    mov rsi, [r8 + Hy41RateGroup.gate_suh_va]
+    add rsi, r10
+    mov rdi, [rbx + Hy41Ctx.gate_suh_ptrs_va]
+    mov [rdi + rbp*8], rsi
+    mov rsi, [r8 + Hy41RateGroup.gate_svh_va]
+    add rsi, r10
+    mov rdi, [rbx + Hy41Ctx.gate_svh_ptrs_va]
+    mov [rdi + rbp*8], rsi
+    mov rsi, [r8 + Hy41RateGroup.up_suh_va]
+    add rsi, r10
+    mov rdi, [rbx + Hy41Ctx.up_suh_ptrs_va]
+    mov [rdi + rbp*8], rsi
+    mov rsi, [r8 + Hy41RateGroup.up_svh_va]
+    add rsi, r10
+    mov rdi, [rbx + Hy41Ctx.up_svh_ptrs_va]
+    mov [rdi + rbp*8], rsi
+    mov rsi, [r8 + Hy41RateGroup.dn_suh_va]
+    add rsi, r10
+    mov rdi, [rbx + Hy41Ctx.dn_suh_ptrs_va]
+    mov [rdi + rbp*8], rsi
+    mov rsi, [r8 + Hy41RateGroup.dn_svh_va]
+    add rsi, r10
+    mov rdi, [rbx + Hy41Ctx.dn_svh_ptrs_va]
+    mov [rdi + rbp*8], rsi
+
+    movzx edx, word [r8 + Hy41RateGroup.n_gate]
+    mov rdi, [rbx + Hy41Ctx.gate_n_va]
+    mov [rdi + rbp*4], edx
+    movzx edx, word [r8 + Hy41RateGroup.n_up]
+    mov rdi, [rbx + Hy41Ctx.up_n_va]
+    mov [rdi + rbp*4], edx
+    movzx edx, word [r8 + Hy41RateGroup.n_dn]
+    mov rdi, [rbx + Hy41Ctx.dn_n_va]
+    mov [rdi + rbp*4], edx
+
+    pop r10                         ; take (<=64)
+    pop r9                          ; off
+    pop r8                          ; rem
+    pop rcx                         ; u
+    mov rdi, [rbx + Hy41Ctx.uniq_cnt_va]
+    mov [rdi + rbp*4], r10d
+    mov rdi, [rbx + Hy41Ctx.uniq_off_va]
+    mov [rdi + rbp*4], r9d
+    inc ebp
+    add r9d, r10d
+    sub r8d, r10d
+    jmp .virt_slice
+.virt_u_nx:
+    inc ecx
+    jmp .virt_u
+
+.virt_done:
+    mov r15d, ebp                   ; r15d = n_virt (for WMMA launch; [rsp+32] still holds n_uniq!)
+    PROF_ACC HY41_P_MOE_WS_HOST, 0
+    jmp .wmma_gu
+
+.ptr_b1:
+    ; Populate per-unique-expert GPU pointer & rate arrays for B == 1 streamed path
     mov r14d, [rsp + 12]            ; L
     shl r14d, 9                     ; L * 512
     add r14, [rbx + Hy41Ctx.expert_grp_tbl]
@@ -2505,9 +3006,6 @@ hy41_step_batch:
 
 .ptr_done:
     PROF_ACC HY41_P_MOE_WS_HOST, 0
-    ; Branch B == 1 (fast decode PAIR1 MoE) vs B > 1 (WMMA batched PAIR1 MoE)
-    cmp dword [rsp + 0], 1
-    jne .moe_wmma
 
     ; --- B == 1: Build uniq_mask[u] = 1, uniq_slots[u] = slot (0..15) ---
     mov r8, [rbx + Hy41Ctx.topk_ids_va]
@@ -2640,46 +3138,6 @@ hy41_step_batch:
     mov r9d, 1
     call kfd_enqueue
     jmp .moe_finish
-
-.moe_wmma:
-    ; --- B > 1: Build prefix-sum uniq_off, tok_list, slot_list for WMMA PAIR1 MoE ---
-    mov r8, [rbx + Hy41Ctx.uniq_cnt_va]
-    mov r9, [rbx + Hy41Ctx.uniq_off_va]
-    xor eax, eax                    ; running offset
-    xor ecx, ecx
-.pf_off:
-    cmp ecx, r15d
-    jae .pf_fill
-    mov [r9 + rcx*4], eax
-    add eax, [r8 + rcx*4]
-    mov dword [r8 + rcx*4], 0       ; reset cnt as write cursor
-    inc ecx
-    jmp .pf_off
-
-.pf_fill:
-    mov r10, [rbx + Hy41Ctx.topk_ids_va]
-    mov r11, [rbx + Hy41Ctx.tok_list_va]
-    mov rdi, [rbx + Hy41Ctx.slot_list_va]
-    mov ebp, [rsp + 0]              ; B
-    shl ebp, 4                      ; B * 16
-    xor ecx, ecx
-.pf_fl:
-    cmp ecx, ebp
-    jae .wmma_gu
-    mov eax, [r10 + rcx*4]          ; eid
-    movzx edx, word [rbx + Hy41Ctx.moe_eid_to_u + rax*2]
-    mov eax, [r9 + rdx*4]           ; off[u]
-    mov esi, [r8 + rdx*4]           ; cur[u]
-    inc dword [r8 + rdx*4]
-    add eax, esi                    ; pos = off[u] + cur[u]
-    mov esi, ecx
-    shr esi, 4                      ; tok = idx >> 4
-    mov [r11 + rax*4], esi
-    mov esi, ecx
-    and esi, 15                     ; slot = idx & 15
-    mov [rdi + rax*4], esi
-    inc ecx
-    jmp .pf_fl
 
 .wmma_gu:
     ; k_stq_pair1_wmma_moe_gu (144B kernarg, lds=16384)

@@ -14,7 +14,9 @@
 ;   mode 4: Reduce topk_sum: out[t, d] = sum_{k=0..topk-1} in[(t*topk + k)*N + d]
 ;           ptr0 = out[B, N] f32, ptr1 = in[B, topk, N] f32, p0 = B, p1 = N, p2 = topk
 ;           grid_x = B * 256, block_x = 256 (N multiple of 256; e.g. 1536 = 6/thread)
-;   mode 5: GPU-side resident B=1 MoE pointer prep (zero host sync!):
+;   mode 6: Pack kv_b W_k^T[H, 512, 192] BF16 from S[R=128, H*448] f32 at l0=k0
+;           ptr0 = kv_b_bf16, ptr1 = S_f32, p0 = H (32 or 64), p1 = R (128), p2 = k0
+;           grid_x = (H * R) * 128, block_x = 128 (96 active lanes pack 192 f32 -> 96 bf16x2!)
 ;           ptr0 = gate_ptrs_va (fixed offsets +0x0000..+0xA900 for all 14 GTT arrays)
 ;           ptr1 = res_exp_tbl_layer (512 x 128B: 9x u64 ptrs + 3x u32 rates)
 ;           ptr2 = topk_ids_va (u32[16])
@@ -55,6 +57,8 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .m4_topk_sum
     R4_S_CMP_EQ_U32      14, R_IMM(5)
     R4_S_CBRANCH_SCC1    .m5_moe_prep_res
+    R4_S_CMP_EQ_U32      14, R_IMM(6)
+    R4_S_CBRANCH_SCC1    .m6_pack_wkt
     R4_S_ENDPGM
 
 ; --- Mode 0: Unclamped SwiGLU ---
@@ -159,19 +163,30 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 18
     R4_S_ENDPGM
 
-; --- Mode 2: Transpose f32[R, N] -> bf16[N, K_tot] at k0 (block_x=64, grid_x=N*64) ---
-; s2 = col n, s10=N, s11=R (<=128, even), s12=K_tot, s13=k0 (even)
+; --- Mode 2: Transpose W_v slice of S[R=128, H*448] -> kv_b_bf16 W_v[H, 256, 512] ---
+; wg_id = h * 256 + v (block_x=64, grid_x = H * 256 * 64)
+; s10=H, s11=R (128), s12=K_tot (512), s13=k0
 .m2_trans_bf16:
-    R4_S_CMP_LT_U32      2, 10
+    R4_S_LSHR_B32        16, 2, R_IMM(8)            ; s16 = h (0..H-1)
+    R4_S_CMP_LT_U32      16, 10
     R4_S_CBRANCH_SCC0    .exit
+    R4_S_MOV_B32_LIT     17, 255
+    R4_S_AND_B32         17, 2, 17                  ; s17 = v (0..255)
     R4_V_LSHLREV_B32_E32 1, R_IMM(1), 0             ; v1 = r = tid * 2
     R4_V_CMP_GT_U32_E32  11, 1                      ; r < R
     R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .exit
 
+    ; n = h * 448 + 192 + v; N = H * 448
+    R4_S_MOV_B32_LIT     19, 448
+    R4_S_MUL_I32         20, 10, 19                 ; s20 = N = H * 448
+    R4_S_MUL_I32         21, 16, 19                 ; h * 448
+    R4_S_ADD_CO_U32_LIT  21, 21, 192
+    R4_S_ADD_CO_U32      21, 21, 17                 ; s21 = n = h*448 + 192 + v
+
     ; in_ptr + ((r * N + n) * 4) and ((r+1) * N + n) * 4
-    R4_S_LSHL_B32        16, 10, R_IMM(2)           ; s16 = N * 4 (row stride bytes)
-    R4_S_LSHL_B32        17, 2, R_IMM(2)            ; n * 4
+    R4_S_LSHL_B32        16, 20, R_IMM(2)           ; s16 = N * 4 (row stride bytes)
+    R4_S_LSHL_B32        17, 21, R_IMM(2)           ; n * 4
     R4_S_ADD_CO_U32      6, 6, 17
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
     R4_V_MUL_LO_U32      2, R_VSRC(1), 16           ; r * N * 4
@@ -181,12 +196,12 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0
     HY41_PACK_BF16X2     6, 4, 5, 7, 8              ; packed bf16x2
 
-    ; out_bf16 + (n * K_tot + k0 + r) * 2
-    R4_S_LSHL_B32        19, 12, R_IMM(1)           ; K_tot * 2
-    R4_S_MUL_I32         20, 2, 19
-    R4_S_MUL_HI_U32      21, 2, 19
+    ; out_bf16 + (n * K_tot + k0 + r) * 2 (note n = h*448 + 192 + v -> exact W_v slot!)
+    R4_S_LSHL_B32        19, 12, R_IMM(1)           ; K_tot * 2 = 1024
+    R4_S_MUL_I32         20, 21, 19
+    R4_S_MUL_HI_U32      22, 21, 19
     R4_S_ADD_CO_U32      4, 4, 20
-    R4_S_ADD_CO_CI_U32   5, 5, 21
+    R4_S_ADD_CO_CI_U32   5, 5, 22
     R4_S_LSHL_B32        20, 13, R_IMM(1)           ; k0 * 2
     R4_S_ADD_CO_U32      4, 4, 20
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
@@ -263,11 +278,11 @@ times (256 - 64) db 0
 
 ; --- Mode 5: GPU-side resident B=1 MoE pointer prep (block_x=32, grid_x=32) ---
 ; ptr0 (s[4:5]) = gate_ptrs_va (base of 14 consecutive GTT pointer/rate/mask arrays):
-;   +0x0000 gate_ptrs[512]   +0x1000 up_ptrs     +0x2000 dn_ptrs
-;   +0x3000 gate_suh_ptrs    +0x4000 gate_svh    +0x5000 up_suh
-;   +0x6000 up_svh           +0x7000 dn_suh      +0x8000 dn_svh
-;   +0x9000 gate_n[512]      +0x9800 up_n        +0xA000 dn_n
-;   +0xA800 uniq_mask[64]    +0xA900 uniq_slots[64]
+;   +0x0000 gate_ptrs[1024]  +0x2000 up_ptrs     +0x4000 dn_ptrs
+;   +0x6000 gate_suh_ptrs    +0x8000 gate_svh    +0xA000 up_suh
+;   +0xC000 up_svh           +0xE000 dn_suh      +0x10000 dn_svh
+;   +0x12000 gate_n[1024]    +0x13000 up_n       +0x14000 dn_n
+;   +0x15000 uniq_mask[64]   +0x15100 uniq_slots[64]
 ; ptr1 (s[6:7]) = res_exp_tbl_layer (512 x 128B: 9x u64 at +0..+71, 3x u32 at +72..+83)
 ; ptr2 (s[8:9]) = topk_ids_va (u32[16])
 .m5_moe_prep_res:
@@ -291,7 +306,7 @@ times (256 - 64) db 0
     ; Store 9 x u64 pointers using scalar base advances (s[16:17] = dst_base)
     R4_S_MOV_B32         16, 4
     R4_S_MOV_B32         17, 5
-    R4_S_MOV_B32_LIT     19, 4096
+    R4_S_MOV_B32_LIT     19, 8192
     R4_GLOBAL_STORE_B64  2, 4,  16, 0               ; gate_ptrs[u]
     R4_S_ADD_CO_U32      16, 16, 19
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
@@ -320,8 +335,8 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      16, 16, 19
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
 
-    ; Now s[16:17] = gate_ptrs_va + 0x9000 (gate_n_va)
-    R4_S_MOV_B32_LIT     19, 2048
+    ; Now s[16:17] = gate_ptrs_va + 0x12000 (gate_n_va)
+    R4_S_MOV_B32_LIT     19, 4096
     R4_GLOBAL_STORE_B32  1, 22, 16, 0               ; gate_n[u]
     R4_S_ADD_CO_U32      16, 16, 19
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
@@ -332,7 +347,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      16, 16, 19
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
 
-    ; Now s[16:17] = gate_ptrs_va + 0xA800 (uniq_mask_va), +0x100 = uniq_slots_va
+    ; Now s[16:17] = gate_ptrs_va + 0x15000 (uniq_mask_va), +0x100 = uniq_slots_va
     R4_V_MOV_B32_E32     4, R_IMM(1)
     R4_GLOBAL_STORE_B32  1, 4, 16, 0                ; uniq_mask[u] = 1
     R4_GLOBAL_STORE_B32  1, 0, 16, 256              ; uniq_slots[u] = u (0..15)
@@ -345,9 +360,53 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     5, R_IMM(0)
     R4_V_MOV_B32_LIT     2, 128                     ; 16 * 8
     R4_GLOBAL_STORE_B64  2, 4, 4, 0                 ; gate_ptrs[16] = 0
-    R4_S_MOV_B32_LIT     19, 8192                   ; +0x2000 = dn_ptrs
+    R4_S_MOV_B32_LIT     19, 16384                  ; +0x4000 = dn_ptrs
     R4_S_ADD_CO_U32      16, 4, 19
     R4_S_ADD_CO_CI_U32   17, 5, R_IMM(0)
     R4_GLOBAL_STORE_B64  2, 4, 16, 0                ; dn_ptrs[16] = 0
     R4_S_MOV_B32         S_EXEC_LO, 18
+    R4_S_ENDPGM
+
+; --- Mode 6: Pack kv_b W_k^T[H, 512, 192] BF16 from S[R=128, H*448] f32 at l0=p2 ---
+; wg_id = h * 128 + r (r = 0..127), block_x = 128 (lanes 0..95 pack 2 floats -> bf16x2)
+; p0 (s10) = H, p1 (s11) = R (128), p2 (s12) = k0
+.m6_pack_wkt:
+    R4_S_LSHR_B32        16, 2, R_IMM(7)            ; s16 = h (0..H-1)
+    R4_S_MOV_B32_LIT     17, 127
+    R4_S_AND_B32         17, 2, 17                  ; s17 = r (0..127)
+    R4_S_CMP_LT_U32      16, 10
+    R4_S_CBRANCH_SCC0    .exit
+    R4_V_MOV_B32_LIT     3, 96
+    R4_V_CMP_GT_U32_E32  R_VSRC(3), 0               ; tid < 96 (96 * 2 = 192)
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .exit
+
+    ; src = ptr1 + (r * (H*448) + h*448) * 4 + tid * 8
+    R4_S_MOV_B32_LIT     19, 448
+    R4_S_MUL_I32         20, 10, 19                 ; N = H * 448
+    R4_S_MUL_I32         21, 17, 20                 ; r * N
+    R4_S_MUL_I32         22, 16, 19                 ; h * 448
+    R4_S_ADD_CO_U32      21, 21, 22                 ; elem_off
+    R4_S_LSHL_B32        22, 21, R_IMM(2)
+    R4_S_LSHR_B32        23, 21, R_IMM(30)
+    R4_S_ADD_CO_U32      6, 6, 22
+    R4_S_ADD_CO_CI_U32   7, 7, 23
+    R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0             ; tid * 8 (2 floats)
+    R4_GLOBAL_LOAD_B64   4, 1, 6, 0
+    R4_S_WAIT_LOADCNT    0
+    HY41_PACK_BF16X2     6, 4, 5, 7, 8
+
+    ; dst = ptr0 + h * 458752 + (k0 + r) * 384 + tid * 4
+    R4_S_MOV_B32_LIT     19, 458752                 ; 448 * 512 * 2
+    R4_S_MUL_I32         22, 16, 19
+    R4_S_MUL_HI_U32      23, 16, 19
+    R4_S_ADD_CO_U32      4, 4, 22
+    R4_S_ADD_CO_CI_U32   5, 5, 23
+    R4_S_ADD_CO_U32      21, 12, 17                 ; l = k0 + r
+    R4_S_MOV_B32_LIT     19, 384                    ; 192 * 2
+    R4_S_MUL_I32         22, 21, 19
+    R4_S_ADD_CO_U32      4, 4, 22
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_V_LSHLREV_B32_E32 2, R_IMM(2), 0             ; tid * 4 (bf16x2)
+    R4_GLOBAL_STORE_B32  2, 6, 4, 0
     R4_S_ENDPGM
