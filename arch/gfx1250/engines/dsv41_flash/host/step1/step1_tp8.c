@@ -906,7 +906,7 @@ int step1_tp8_finish(int rc) {
         uint64_t mo, bo, mi, bi;
         step1_link_stats(&mo, &bo, &mi, &bi);
         if (T.check_first && !T.tray)
-            fprintf(stderr, "server: %llu first tokens compared, %llu first tokens different, %.3f ms total wait before TTFT\n",
+            fprintf(stderr, "server: %llu first tokens compared, %llu first tokens different, %.3f ms total wait before the first token\n",
                     ULL(T.first_checks), ULL(T.first_diff), (double)T.first_wait_ns / 1e6);
         fprintf(stderr, "server: tray %d: %llu iterations, %llu with a look at the sockets; %llu launches waited for tray 1; %llu step hashes compared, %s; %llu engine steps, %llu gave another token than on tray 0\n",
                 T.tray, ULL(T.it), ULL(T.windows), ULL(T.acked), ULL(checked), T.fault ? "see the fault" : "all equal", ULL(T.engine_steps), ULL(T.engine_diff));

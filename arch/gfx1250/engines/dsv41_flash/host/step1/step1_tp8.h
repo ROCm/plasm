@@ -29,7 +29,7 @@
  *   --tp8-link IP:PORT        address of tray 0 for the link (tray 0 listens there, tray 1 connects)
  *   --check-only 1            check settings, objects and weights' names, print the memory plan, open no device and no port
  *   --tp8-stage serve|load    load: start, share and map everything, test the links with a copy, take it apart again
- *   DSV41_TP8_CHECK_FIRST=0   disable first-token comparison (default 1). Wait counts toward TTFT.
+ *   DSV41_TP8_CHECK_FIRST=0   disable first-token comparison (default 1). The wait comes before the first token.
  *   DSV41_TP8_ACK_STEPS=N     default 64
  *   DSV41_TP8_EPOCH0=N        first step number, even, default 2 (tests of the clearing at multiples of 2^20)
  *   DSV41_TP8_STEP_S=N        a step that takes longer is a fault, default 5

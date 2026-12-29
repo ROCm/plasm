@@ -89,7 +89,7 @@ begin stop1 && { up "" "" || bad "did not start"; ask one 50 40; int 1; clean 0;
 begin stoprun && { up "" "" || bad "did not start"; timeout 60 python3 $C $((P + 1)) broken > $L.client 2>&1 & CL=$!; sleep 1; int 0; clean 0; wait $CL || bad "client"; end; }
 begin wrap && { up "DSV41_TP8_EPOCH0=1048560" "DSV41_TP8_EPOCH0=1048560" || bad "did not start"; ask one 100 200; int 0; clean 0; end; }
 begin check_first && { up "$E" "$E" || bad "did not start"; ask one 1 1; ask one 100 90; ask turns 3; int 0; clean 0
-    want 0 ' [1-9][0-9]* first tokens compared, 0 first tokens different, .* ms total wait before TTFT'
+    want 0 ' [1-9][0-9]* first tokens compared, 0 first tokens different, .* ms total wait before the first token'
     for t in 0 1; do want $t 'step hashes compared, all equal'; done; end; }
 begin first_skew && { up "$E" "$E DSV41_DRY_TP8_SKEW=1" || bad "did not start"; ask one 100 90; ask turns 3; int 0; clean 0
     want 0 ' [1-9][0-9]* first tokens compared, [1-9][0-9]* first tokens different,'
