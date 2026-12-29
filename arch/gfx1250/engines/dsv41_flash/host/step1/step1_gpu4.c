@@ -406,6 +406,9 @@ int step1_gpu4_check_guards(Step1Gpu4Ctx *ctx, char *err, size_t err_cap) {
         for (uint32_t i = 0; i < rk->n_bufs; ++i) {
             const Step1Gpu4Buf *b = &rk->bufs[i];
             if (!b->has_guards) continue;
+#if STEP1_TP == 8
+            if (b->ptr == (uint8_t *)(uintptr_t)buf_va(rk, "recv")) continue;   /* the CPU does not read shared memory after the start */
+#endif
             size_t k = step1_mem_first_bad(b->raw_ptr, STEP1_GPU4_BUF_GUARD);
             if (k < STEP1_GPU4_BUF_GUARD) {
                 if (!bad) set_err(err, err_cap, "rank %d leading guard corrupt on %s at -%zu", r, b->name, (size_t)STEP1_GPU4_BUF_GUARD - k);
@@ -988,7 +991,18 @@ static int gpu4_kick_and_sync(void *vctx) {
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     /* Check g_mgpu_fatal before kick_all() so a dropped packet never kicks peer ranks */
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) { ctx->stop_latched = 1; return -1; }
+#if STEP1_TP == 8
+    if (want_state != 2u) { ctx->stop_latched = 1; return -1; }   /* both processes always launch target and draft */
+#endif
     ctx->kfd.kick_all(ctx->kfd_ctx);
+#if STEP1_TP == 8
+    if (ctx->kfd.ring(ctx->kfd_ctx) != 0) {   /* the STOP words are set by now: the wait ends soon, nothing is launched again */
+        ctx->stop_latched = 1;
+        ctx->kfd.sync_all(ctx->kfd_ctx);
+        memset(ctx->enqueue_state, 0, sizeof(ctx->enqueue_state));
+        return -1;
+    }
+#endif
     if (ctx->after_kick) ctx->after_kick(ctx->after_kick_ctx);
     const int s_rc = ctx->kfd.sync_all(ctx->kfd_ctx);
     memset(ctx->enqueue_state, 0, sizeof(ctx->enqueue_state));

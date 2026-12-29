@@ -85,6 +85,9 @@ static void flush(Dsv41Http *h, Dsv41HttpConn *c) {
 
 #ifdef DSV41_WITH_STEP1
 #include "step1_early.h"
+#if STEP1_TP == 8
+#include "step1_tp8.h"
+#endif
 /* In the middle of a step. Also ends the response after the last token; the poll's own flush then has nothing left. */
 void dsv41_http_flush_req(void *ctx, uint64_t req_id) {
     Dsv41Http *h = ctx;
@@ -149,7 +152,11 @@ static void request(Dsv41Http *h, Dsv41HttpConn *c) {
     if (n <= 0 || max_tokens <= 0 || max_tokens > 65536) { reply(c, "400 Bad Request", "{\"error\":\"bad request\"}"); conn_free(h, c); return; }
     const uint64_t id = h->next_id + 1;
     const uint32_t flags = num(body, "ignore_eos", 0) != 0 ? SV_SUBMIT_IGNORE_EOS : 0;
+#if STEP1_TP == 8
+    const int slot = step1_tp8_submit(h->sv, id, h->ids, (uint32_t)n, (uint32_t)max_tokens, flags);
+#else
     const int slot = dsv41_serve_submit_ex(h->sv, id, h->ids, (uint32_t)n, (uint32_t)max_tokens, flags);
+#endif
     if (slot == -3) {   /* the scheduler has no room now: wait in FIFO order while other requests run */
         const uint32_t *sc = (const uint32_t *)h->sv->sched;
         if (sc[16] || sc[17]) {
@@ -190,6 +197,10 @@ static void hang_up(Dsv41Http *h, Dsv41HttpConn *c) {
     plasm_sys_close(c->fd);
     c->fd = -2;
     h->hangups++;
+#if STEP1_TP == 8
+    step1_tp8_hang_up(c->req_id);   /* the other tray must see it in the same iteration */
+    return;
+#endif
     for (uint32_t sl = 0; sl < h->sv->max_reqs; ++sl)   /* by id (a deferred request has no slot yet) */
         if (h->sv->tok[sl] && h->sv->reqs[sl].req_id == c->req_id) { h->sv->max_new[sl] = h->sv->emitted[sl] + 1; break; }
     if (h->sv->ofl)
@@ -251,7 +262,17 @@ int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
     busy |= h->sv->ofl && (h->sv->ofl->n_def || h->sv->ofl->eng.ops_count);   /* restores / copies in flight */
     Ev evs[64];
     uint64_t extra = h->read_budget;   /* bytes left for reads after a connection's first in this poll */
+#if STEP1_TP == 8
+    /* between two looks at the sockets the other tray runs ahead: whatever is waiting is only counted then */
+    const int window = step1_tp8_window();
+    int64_t n = plasm_sys_epoll_wait(h->epfd, evs, 64, busy || !window ? 0 : timeout_ms);
+    int pending = 0;
+    for (int i = 0; i < HT_CONNS; ++i) pending |= h->c[i].fd >= 0 && h->c[i].state == 4;
+    if (pending && fifo_skip && !h->sv->ofl && (sc[16] || sc[17]) && fifo_waiting_for_slot(h->sv)) pending = 0;
+    if (!window) { pending |= n > 0; n = 0; }
+#else
     const int64_t n = plasm_sys_epoll_wait(h->epfd, evs, 64, busy ? 0 : timeout_ms);
+#endif
     for (int64_t k = 0; k < n; ++k) {
         if (evs[k].data == (uint64_t)-1) {
             for (;;) {
@@ -303,7 +324,11 @@ int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
         }
     }
     /* queued requests, oldest first, until one still does not fit */
+#if STEP1_TP == 8
+    while (window) {
+#else
     for (;;) {
+#endif
         Dsv41HttpConn *q = NULL;
         for (int i = 0; i < HT_CONNS; ++i)
             if (h->c[i].fd >= 0 && h->c[i].state == 4 && (!q || h->c[i].qseq < q->qseq)) q = &h->c[i];
@@ -321,6 +346,10 @@ int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
         fifo_ns += fifo_now() - begin;
         if (q->fd >= 0 && q->state == 4) break;
     }
+#if STEP1_TP == 8
+    const int go = step1_tp8_go(window, pending, why);
+    if (go) return go < 0 ? -1 : 1;
+#endif
     const int rc = dsv41_serve_iteration(h->sv, why);
     for (int i = 0; i < HT_CONNS; ++i) if (h->c[i].fd != -1) flush(h, &h->c[i]);
     return rc < 0 ? rc : 0;

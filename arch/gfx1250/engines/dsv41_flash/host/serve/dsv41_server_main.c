@@ -38,6 +38,9 @@
 #include "step1_early.h"
 #include "step1_main.h"
 #include "step1_mem.h"
+#if STEP1_TP == 8
+#include "step1_tp8.h"
+#endif
 #endif
 
 #define KFD_ALLOC_VRAM_PUBLIC 0xB0000001u
@@ -356,6 +359,12 @@ int main(int argc, char **argv) {
             snprintf(blob_arg, sizeof blob_arg, "%s", v);
         }
         else if (ARG("--lut")) lut_path = v;
+#if STEP1_TP == 8
+        else if (!strcmp(a, "--run-tp8-tray") || !strcmp(a, "--tp8-link") || !strcmp(a, "--tp8-stage") || !strcmp(a, "--check-only")) {
+            if (i + 1 >= argc || step1_tp8_arg(a, argv[i + 1])) { fprintf(stderr, "server: bad %s (step1/step1_tp8.h)\n", a); return 2; }
+            ++i;
+        }
+#endif
 #ifdef DSV41_WITH_STEP1
         else if (ARG("--step1-rot")) {
             const char *on = getenv("DSV41_STEP1");
@@ -1483,7 +1492,16 @@ int main(int argc, char **argv) {
     Step1MainArgs s1 = {.pages = pages, .plain = plain, .synth = synth, .conf_sched = conf_sched, .host_pages = host_pages, .kv4 = (uint32_t)dsv41_kv4(), .fast_host = step_fast_host, .widen_active = s1_widen_active};
     snprintf(s1.rot_spec, sizeof s1.rot_spec, "%s", step_rot ? step_rot : "0,0,0,0");
     if (step_rot && strlen(step_rot) == 7) for (int r = 0; r < 4; r++) s1.fixed_rot[r] = step_rot[2*r] - '0';
+#if STEP1_TP == 8
+    if (step1_tp8_args_ok(s1_err, sizeof s1_err)) { fprintf(stderr, "server: %s\n", s1_err); return 2; }
+#endif
     if (s1_on && step1_main_check(&s1, s1_err, sizeof s1_err)) { fprintf(stderr, "server: DSV41_STEP1=1: %s\n", s1_err); return 2; }
+#endif
+#if STEP1_TP == 8
+    if (step1_tp8_settings(argc, argv, model_dir, dirs, (const char *const[]){lut_path, seg_blob, NULL}, step1_main_set_sha(), s1_err, sizeof s1_err)) { fprintf(stderr, "server: %s\n", s1_err); return 2; }
+    if (step1_tp8_check_only()) return step1_main_plan(model_dir, pages, swa_pages, max_pos + 16) ? 2 : 0;
+    if (!readback) { fprintf(stderr, "server: 8 ranks need --readback 1\n"); return 2; }
+    if (step1_tp8_open(s1_err, sizeof s1_err)) { fprintf(stderr, "server: %s\n", s1_err); return 1; }
 #endif
     if (dsv41_engine_init(&e, EN_RANKS, big ? big : PL_MAX_M, flags, max_pos, dirs, allow_missing, &why)) {
         fprintf(stderr, "server: engine init: %s\n", why); return 1;
@@ -1726,6 +1744,15 @@ int main(int argc, char **argv) {
         if (step1_main_start(&s1, s1_err, sizeof s1_err)) { fprintf(stderr, "server: DSV41_STEP1=1: %s\n", s1_err); return 1; }
     }
 #endif
+#if STEP1_TP == 8
+    if (step1_tp8_load_only()) {
+        fprintf(stderr, "server: stage load: everything is loaded, shared and tested, no step was launched\n");
+        const int c = step1_tp8_finish(step1_main_report());
+        dsv41_engine_fini(&e);
+        return c;
+    }
+    if (step1_tp8_tray() == 0)   /* tray 1 has no port */
+#endif
     if (dsv41_http_init(&hs, &sv, (uint16_t)port, &why)) { fprintf(stderr, "server: http: %s\n", why); return 1; }
 #ifdef DSV41_WITH_STEP1
     dsv41_serve_early_flush(dsv41_http_flush_req, &hs);
@@ -1737,13 +1764,28 @@ int main(int argc, char **argv) {
                 (unsigned long long)hs.read_budget, HT_READS_PER_POLL);
     }
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal); signal(SIGPIPE, SIG_IGN);
+#if STEP1_TP == 8
+    if (step1_tp8_tray()) fprintf(stderr, "server: tray 1 follows tray 0\n"); else
+#endif
     fprintf(stderr, "server: listening on port %u (max %u requests, context %u, flags %u)\n", hs.port, max_reqs, ctx, flags);
     fflush(stderr);
     int rc = 0;
     struct timespec ts_loop0, ts_loop1;
     clock_gettime(CLOCK_MONOTONIC, &ts_loop0);
+#if STEP1_TP == 8
+    while (!max_steps || sv.steps < max_steps) {   /* a stop goes through the trays' common iterations */
+        if (stop_flag) step1_tp8_want_stop();
+#else
     while (!stop_flag && (!max_steps || sv.steps < max_steps)) {
-        if (dsv41_http_poll(&hs, 50, &why) < 0) { fprintf(stderr, "server: step failed: %s\n", why); rc = 1; break; }
+#endif
+#if STEP1_TP == 8
+        const int went = step1_tp8_tray() ? step1_tp8_follow(&sv, &why) : dsv41_http_poll(&hs, 50, &why);
+        if (went > 0) break;
+        if (went < 0) {
+#else
+        if (dsv41_http_poll(&hs, 50, &why) < 0) {
+#endif
+            fprintf(stderr, "server: step failed: %s\n", why); rc = 1; break; }
 #ifdef DSV41_WITH_STEP1
         if (s1_on) step1_main_tick();
 #endif
@@ -1860,6 +1902,10 @@ int main(int argc, char **argv) {
     if (synth && sv.synthetic_full_runs)
         fprintf(stderr, "server: synthetic full-width acceptance %.3f over %llu runs\n",
                 (double)sv.synthetic_full_accepted / sv.synthetic_full_runs, (unsigned long long)sv.synthetic_full_runs);
+#if STEP1_TP == 8
+    rc = step1_tp8_finish(rc);   /* before the queues and the files of the runtime are closed */
+    if (step1_tp8_tray() == 0)
+#endif
     dsv41_http_fini(&hs);
     dsv41_engine_fini(&e);
     return rc;
