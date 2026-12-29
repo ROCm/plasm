@@ -2935,10 +2935,12 @@ dsv41_step_verify:
     VFY_PROF_ACC_NOSYNC PROF_VFY_ROUTER_SHEXP
 
     ; 1. Enqueue & kick shared expert FIRST (w1 @ 0 KiB + w3 @ 512 KiB concurrent)
+    ; On unified Halo (40 CUs), concurrent w1+w3 already spans 36 WGs at sk=1
+    ; (eliminating 80 split_reduce launches + split-buf DRAM traffic per round).
     mov r12d, 4
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .vfy_sh_sk
-    mov r12d, 2
+    mov r12d, 1
 .vfy_sh_sk:
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.shexp_w1]
@@ -3617,28 +3619,28 @@ dsv41_step_verify:
     jmp .vfy_sync_unpin
 
 .vfy_full_head:
-    ; Fallback when --no-head-screen: per-row full lm_head + argmax
+    ; Batched full lm_head (1 weight pass for all B rows -> ds_logits_va) + per-row argmax
+    mov rdi, rbx
+    lea rsi, [rbp + Dsv41PackIndex.globals + Dsv41Globals.lm_head]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov rcx, [rbx + Dsv41Ctx.ds_logits_va]
+    mov r8d, [rsp + 0x000]          ; B (1..8)
+    mov r9d, 1
+    call ds_spec1_batch
+
     xor r14d, r14d
 .vfy_fh_lp:
     cmp r14d, [rsp + 0x000]
     jae .vfy_sync_unpin
-    mov rdi, rbx
-    lea rsi, [rbp + Dsv41PackIndex.globals + Dsv41Globals.lm_head]
-    mov rdx, r14
-    imul rdx, rdx, DSV41_HIDDEN * 4
-    add rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
-    mov rcx, [rbx + Dsv41Ctx.logits_buf_va]
-    mov r8d, 1
-    mov r9d, 1
-    call ds_spec1_batch
-
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.argmax_pval_va]
     mov [rax + 0x00], rdx
     mov rdx, [rbx + Dsv41Ctx.argmax_pidx_va]
     mov [rax + 0x08], rdx
-    mov rdx, [rbx + Dsv41Ctx.logits_buf_va]
+    mov rdx, r14
+    imul rdx, rdx, DSV41_VOCAB * 4
+    add rdx, [rbx + Dsv41Ctx.ds_logits_va]
     mov [rax + 0x10], rdx
     mov dword [rax + 0x28], DSV41_VOCAB
     mov dword [rax + 0x2C], 1

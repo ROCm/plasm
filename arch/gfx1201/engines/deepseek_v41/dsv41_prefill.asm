@@ -29,11 +29,13 @@ default rel
 %include "stq_tables.inc"
 
 %ifdef GFX1151
-%define PF_WIDE_MAX_B           192
-%define LM_SUB_B                192
+%define PF_WIDE_MAX_B           128
+%define LM_SUB_B                128
+%define LM_WAVE_MAX_ASSIGN      2048
 %else
 %define PF_WIDE_MAX_B           384
 %define LM_SUB_B                384
+%define LM_WAVE_MAX_ASSIGN      4096
 %endif
 %define PF_MAX_WORK_ITEMS       512
 %define PF_IDX_PAR              16
@@ -43,9 +45,8 @@ default rel
 %define PF_ALIGN_256            256
 %define PF_ALIGN_4K             4096
 
-%define LM_WAVE_MAX_ASSIGN      4096
 %define LM_SLAB_HALF_DISC       16
-%define LM_SLAB_HALF_UNI        16
+%define LM_SLAB_HALF_UNI        4
 %define LM_SLAB_TOTAL_MAX       32
 %define LM_URING_ENTRIES        128
 %define STQ_MOE_FLAG_COMPACT    8
@@ -59,18 +60,23 @@ default rel
 %ifdef GFX1151
 %define PF_TARGET_WGS           40
 %define LM_I8_MOE_UBATCH        2
+%define LM_I8_W_ARENA_BYTES     (164 * 1024 * 1024)
+%define LM_I8_X_ARENA_BYTES     (12 * 1024 * 1024)
+%define LM_I8_XSC_OFFSET        (11 * 1024 * 1024)
+%define LM_I8_MOE_WSC_OFF       (24 * 1024 * 1024)
+%define LM_I8_MOE_GATE_OFF      (28 * 1024 * 1024)
 %else
 %define PF_TARGET_WGS           64
 %define LM_I8_MOE_UBATCH        4
-%endif
-
-%define LM_I8_MIN_ACTIVE_N      192
-%define LM_I8_MOE_MIN_CNT       64              ; <=64 tokens -> fused FP16 (1 STQ decode, 0 W_i8 DRAM write); >64 -> Decode-Once INT8 WMMA
 %define LM_I8_W_ARENA_BYTES     (164 * 1024 * 1024)
 %define LM_I8_X_ARENA_BYTES     (24 * 1024 * 1024)
 %define LM_I8_XSC_OFFSET        (21 * 1024 * 1024)
 %define LM_I8_MOE_WSC_OFF       (48 * 1024 * 1024)
 %define LM_I8_MOE_GATE_OFF      (52 * 1024 * 1024)
+%endif
+
+%define LM_I8_MIN_ACTIVE_N      192
+%define LM_I8_MOE_MIN_CNT       64              ; <=64 tokens -> fused FP16 (1 STQ decode, 0 W_i8 DRAM write); >64 -> Decode-Once INT8 WMMA
 %define LM_I8_MAX_W_CNT         128
 %define STQ_DQ_MOE_FLAGS        0x09            ; pair_major(1) | w16(0<<1) | ptr_array(1<<3)
 
@@ -91,6 +97,9 @@ extern eng_alloc_shared
 extern kfd_set_device
 extern eng_pp2_set_dev
 extern eng_pp2_copy
+extern ws_kfd_copy_submit
+extern ws_kfd_copy_flush
+extern ws_kfd_copy_done
 %endif
 extern eng_run_final_head
 extern eng_debug_dump_logits
@@ -321,6 +330,10 @@ g_lm_slab_half_vas:         resq LM_SLAB_TOTAL_MAX
 g_lm_slab_half_bytes:       resd LM_SLAB_TOTAL_MAX
 g_lm_slab_half_cnt:         resd 2
 g_lm_slab_half_inflight:    resd 2
+g_lm_vram_stage_va:         resq 1              ; discrete 2-hop RAM->VRAM double-buffered stage
+g_lm_vram_stage_tkt:        resq 2              ; Queue #2 H2D completion ticket per half
+g_lm_vram_stage_tried:      resd 1
+g_lm_vram_stage_pad:        resd 1
 g_lm_ur_sq_entries:         resd 1
 g_lm_ur_cq_entries:         resd 1
 g_lm_ur_sq_mask:            resd 1
@@ -354,6 +367,24 @@ g_lm_eng_err:               resd 1
 g_lm_eng_active:            resd 1
 g_lm_eng_ctid:              resd 1
 g_lm_eng_pad:               resd 1
+%ifndef GFX1151
+; Dedicated L14 Engram prefetcher slot (launched at L0 alongside L1 on discrete GPUs)
+alignb 64
+g_lm_eng1_raw_w_va:         resq 1
+g_lm_eng1_raw_s_va:         resq 1
+g_lm_eng1_stack:            resq 1
+g_lm_eng1_qids:             resq 1
+g_lm_eng1_ctx:              resq 1
+g_lm_eng1_mod:              resd 1
+g_lm_eng1_n:                resd 1
+g_lm_eng1_ready:            resd 1
+g_lm_eng1_done:             resd 1
+g_lm_eng1_err:              resd 1
+g_lm_eng1_active:           resd 1
+g_lm_eng1_ctid:             resd 1
+g_lm_eng1_started:          resd 1
+g_lm_eng1_pad:              resd 1
+%endif
 
 ; Card 1 128-row prefill arenas & saved Card 0 globals for --pp2
 alignb 64
@@ -3489,6 +3520,24 @@ lm_setup_buffers:
     mov [g_lm_eng_stack], rax
     add rax, PF_ENG_STACK_SZ
     mov [g_lm_eng_qids], rax
+%ifndef GFX1151
+    ; Allocate 2nd Engram worker stack + row_id scratch for L14 parallel prefetch at L0
+    cmp qword [g_lm_eng1_stack], 0
+    jne .slab_mark_ready
+    xor edi, edi
+    mov rsi, PF_ENG_STACK_SZ + 65536
+    mov edx, PF_PROT_RW
+    mov r10d, PF_MAP_PRIV_ANON
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, DSV41_SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .slab_mark_ready
+    mov [g_lm_eng1_stack], rax
+    add rax, PF_ENG_STACK_SZ
+    mov [g_lm_eng1_qids], rax
+%endif
 .slab_mark_ready:
     mov dword [g_lm_slab_ready], 1
 
@@ -3584,6 +3633,24 @@ lm_setup_buffers:
     add [rbx + Dsv41Ctx.ctx_gpu_bytes], r13
     SLICE_LM g_lm_eng_raw_w_va, 6144
     SLICE_LM g_lm_eng_raw_s_va, 192
+%ifndef GFX1151
+    mov qword [g_lm_eng1_raw_w_va], 0
+    mov qword [g_lm_eng1_raw_s_va], 0
+    test dword [rbx + Dsv41Ctx.engram_active_mask], 2
+    jz .lm_host_alloc
+    mov r13, r14
+    imul r13, r13, 6400
+    add r13, PF_ALIGN_4K - 1
+    and r13, -PF_ALIGN_4K
+    mov rdi, r13
+    mov esi, KFD_ALLOC_GTT_CACHED
+    call kfd_alloc
+    test rax, rax
+    jz .lm_host_alloc
+    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r13
+    SLICE_LM g_lm_eng1_raw_w_va, 6144
+    SLICE_LM g_lm_eng1_raw_s_va, 192
+%endif
 
 .lm_host_alloc:
     ; Prompt-length host scratch mmap: engram_rows(192) + flat_tok(24) + flat_w(24)
@@ -4062,6 +4129,75 @@ lm_eng_worker_entry:
 .wk_ok:
     sfence
     mov dword [g_lm_eng_done], 1
+%ifndef GFX1151
+    ; Chain L14 (mod=1) immediately after L1 (mod=0) completes so L1 gets 100%
+    ; of NVMe IOPS during Embed+L0 while L14 starts right after L1 I/O finishes
+    ; (instead of waiting until Layer 2).
+    test ebp, ebp
+    jnz .wk_exit
+    cmp dword [g_lm_eng1_started], 0
+    je .wk_exit
+    cmp qword [g_lm_eng1_raw_w_va], 0
+    je .wk_exit
+    xor r12d, r12d
+.wk_ch_lp:
+    mov r13d, r15d
+    sub r13d, r12d
+    jbe .wk_ch_ok
+    cmp r13d, LM_SUB_B
+    jbe .wk_ch_b_ok
+    mov r13d, LM_SUB_B
+.wk_ch_b_ok:
+    mov rdi, [g_lm_eng1_qids]
+    mov rsi, r12
+    imul rsi, rsi, 192
+    add rsi, [g_lm_engram_rows]
+    add rsi, 24 * 4
+    xor ecx, ecx
+    mov rdx, rdi
+.wk_ch_b:
+    cmp ecx, r13d
+    jae .wk_ch_rd
+    mov r9, rcx
+    imul r9, r9, 192
+    lea r10, [rsi + r9]
+    xor r11d, r11d
+.wk_ch_c:
+    cmp r11d, DSV41_ENGRAM_COLS
+    jae .wk_ch_bnx
+    mov eax, [r10 + r11*4]
+    mov [rdx + r11*4], eax
+    inc r11d
+    jmp .wk_ch_c
+.wk_ch_bnx:
+    add rdx, DSV41_ENGRAM_COLS * 4
+    inc ecx
+    jmp .wk_ch_b
+.wk_ch_rd:
+    lea rdi, [rbx + Dsv41Ctx.weights + Dsv41Weights.engram_tab1]
+    mov rsi, [g_lm_eng1_qids]
+    mov edx, r13d
+    imul edx, edx, DSV41_ENGRAM_COLS
+    mov rcx, r12
+    imul rcx, rcx, 6144
+    add rcx, [g_lm_eng1_raw_w_va]
+    mov r8, r12
+    imul r8, r8, 192
+    add r8, [g_lm_eng1_raw_s_va]
+    call engram_table_read_rows
+    test eax, eax
+    js .wk_ch_err
+    add r12d, r13d
+    sfence
+    mov [g_lm_eng1_ready], r12d
+    jmp .wk_ch_lp
+.wk_ch_err:
+    mov [g_lm_eng1_err], eax
+.wk_ch_ok:
+    sfence
+    mov dword [g_lm_eng1_done], 1
+.wk_exit:
+%endif
     xor edi, edi
     mov eax, PF_SYS_exit
     syscall
@@ -4120,6 +4256,182 @@ lm_eng_join:
     mov dword [g_lm_eng_active], 0
 .ej_done:
     ret
+
+%ifndef GFX1151
+; Dedicated L14 Engram worker (slot 1): launched at L0 alongside L1 on discrete GPUs
+lm_eng1_worker_entry:
+    and rsp, -16
+    mov rbx, [g_lm_eng1_ctx]
+    mov ebp, [g_lm_eng1_mod]
+    mov r15d, [g_lm_eng1_n]
+    xor r12d, r12d
+.wk1_lp:
+    mov r13d, r15d
+    sub r13d, r12d
+    jbe .wk1_ok
+    cmp r13d, LM_SUB_B
+    jbe .wk1_b_ok
+    mov r13d, LM_SUB_B
+.wk1_b_ok:
+    mov rdi, [g_lm_eng1_qids]
+    mov rsi, r12
+    imul rsi, rsi, 192
+    add rsi, [g_lm_engram_rows]
+    add rsi, 24 * 4
+    xor ecx, ecx
+    mov rdx, rdi
+.wk1_b:
+    cmp ecx, r13d
+    jae .wk1_rd
+    mov r9, rcx
+    imul r9, r9, 192
+    lea r10, [rsi + r9]
+    xor r11d, r11d
+.wk1_c:
+    cmp r11d, DSV41_ENGRAM_COLS
+    jae .wk1_bnx
+    mov eax, [r10 + r11*4]
+    mov [rdx + r11*4], eax
+    inc r11d
+    jmp .wk1_c
+.wk1_bnx:
+    add rdx, DSV41_ENGRAM_COLS * 4
+    inc ecx
+    jmp .wk1_b
+.wk1_rd:
+    lea rdi, [rbx + Dsv41Ctx.weights + Dsv41Weights.engram_tab1]
+    mov rsi, [g_lm_eng1_qids]
+    mov edx, r13d
+    imul edx, edx, DSV41_ENGRAM_COLS
+    mov rcx, r12
+    imul rcx, rcx, 6144
+    add rcx, [g_lm_eng1_raw_w_va]
+    mov r8, r12
+    imul r8, r8, 192
+    add r8, [g_lm_eng1_raw_s_va]
+    call engram_table_read_rows
+    test eax, eax
+    js .wk1_err
+    add r12d, r13d
+    sfence
+    mov [g_lm_eng1_ready], r12d
+    jmp .wk1_lp
+.wk1_err:
+    mov [g_lm_eng1_err], eax
+.wk1_ok:
+    sfence
+    mov dword [g_lm_eng1_done], 1
+    xor edi, edi
+    mov eax, PF_SYS_exit
+    syscall
+
+lm_eng1_start:
+    cmp qword [g_lm_eng1_raw_w_va], 0
+    je .es1_no
+    cmp qword [g_lm_eng1_stack], 0
+    je .es1_no
+    mov [g_lm_eng1_ctx], rdi
+    mov [g_lm_eng1_mod], esi
+    mov [g_lm_eng1_n], edx
+    mov dword [g_lm_eng1_ready], 0
+    mov dword [g_lm_eng1_done], 0
+    mov dword [g_lm_eng1_err], 0
+    mov dword [g_lm_eng1_ctid], 1
+    sfence
+    mov rdi, PF_CLONE_ENG_FLAGS
+    mov rsi, [g_lm_eng1_stack]
+    add rsi, PF_ENG_STACK_SZ
+    xor edx, edx
+    lea r10, [g_lm_eng1_ctid]
+    xor r8d, r8d
+    mov eax, PF_SYS_clone
+    syscall
+    test rax, rax
+    jz lm_eng1_worker_entry
+    js .es1_fail
+    mov dword [g_lm_eng1_active], 1
+    mov dword [g_lm_eng1_started], 1
+    mov eax, 1
+    ret
+.es1_fail:
+    mov dword [g_lm_eng1_ctid], 0
+.es1_no:
+    mov dword [g_lm_eng1_active], 0
+    mov dword [g_lm_eng1_started], 0
+    xor eax, eax
+    ret
+
+lm_eng1_join:
+    cmp dword [g_lm_eng1_active], 0
+    je .ej1_done
+.ej1_lp:
+    lfence
+    cmp dword [g_lm_eng1_done], 0
+    je .ej1_yield
+    cmp dword [g_lm_eng1_ctid], 0
+    je .ej1_clear
+.ej1_yield:
+    mov eax, PF_SYS_sched_yield
+    syscall
+    jmp .ej1_lp
+.ej1_clear:
+    mov dword [g_lm_eng1_active], 0
+.ej1_done:
+    ret
+%endif
+
+lm_eng_join_all:
+    call lm_eng_join
+%ifndef GFX1151
+    call lm_eng1_join
+    mov dword [g_lm_eng1_started], 0
+%endif
+    ret
+
+%ifndef GFX1151
+; Lazily allocate discrete 2-hop RAM -> VRAM double-buffered staging slab on Card 0
+; (non-fatal fallback to direct GTT if VRAM is full).
+lm_ensure_vram_stage:
+    cmp qword [g_lm_vram_stage_va], 0
+    jne .vs_have
+    cmp dword [g_lm_vram_stage_tried], 0
+    jne .vs_none
+    mov dword [g_lm_vram_stage_tried], 1
+    cmp dword [rdi + Dsv41Ctx.is_unified], 0
+    jne .vs_none
+    cmp dword [rdi + Dsv41Ctx.kfd_copy_active], 0
+    je .vs_none
+    push rbx
+    push r14
+    sub rsp, 8
+    mov rbx, rdi
+    mov eax, [g_lm_slab_half]
+    shl eax, 1
+    mov r14, [g_lm_slab_stride]
+    imul r14, rax
+    mov rdi, r14
+    mov esi, KFD_ALLOC_VRAM
+    call kfd_alloc
+    test rax, rax
+    jz .vs_fail
+    mov [g_lm_vram_stage_va], rax
+    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r14
+    xor eax, eax
+    add rsp, 8
+    pop r14
+    pop rbx
+    ret
+.vs_fail:
+    add rsp, 8
+    pop r14
+    pop rbx
+.vs_none:
+    mov eax, -1
+    ret
+.vs_have:
+    xor eax, eax
+    ret
+%endif
 
 ; ============================================================================
 ; lm_ensure_slab(ctx [rdi]) -> eax (0 ok, <0 err)
@@ -4195,8 +4507,14 @@ lm_ensure_slab:
     ret
 
 ; ============================================================================
-; lm_slab_submit(ctx [rdi], half [esi], const u32 *rec_ids [rdx], u32 n_exp [ecx])
-; Queues reads for up to 8 cold experts into slab half 0 or 1 without evicting Pool A/B.
+; lm_slab_submit(ctx [rdi], half [esi], const u32 *rec_ids [rdx], u32 n_exp [ecx],
+;                const u64 *src_vas [r8])
+; Queues up to slab_half experts into slab half 0 or 1 without evicting Pool A/B.
+; Strict 2-hop invariant:
+;   - src_vas != NULL && src_vas[i] != 0 (Pool B RAM hit): submits Queue #2 H2D
+;     copy Pool B RAM -> VRAM staging slab directly (0 SSD reads).
+;   - src_vas == NULL || src_vas[i] == 0 (SSD miss): reads SSD -> System RAM
+;     (g_lm_slab_gpu_va) via io_uring; lm_slab_wait then H2D-stages RAM -> VRAM.
 ; ============================================================================
 lm_slab_submit:
     push rbx
@@ -4205,12 +4523,14 @@ lm_slab_submit:
     push r13
     push r14
     push r15
-    sub rsp, 56
-    ; [0]=half, [4]=n_exp, [8]=rec_ids, [16]=i, [24]=desc, [32]=io_dst_base, [40]=fd, [48]=seg_idx
+    sub rsp, 72
+    ; [0]=half, [4]=n_exp, [8]=rec_ids, [16]=i, [24]=desc, [32]=io_dst_base,
+    ; [40]=fd, [48]=seg_idx, [56]=src_vas
     mov rbx, rdi                    ; ctx
     mov [rsp + 0], esi              ; half (0 or 1)
-    mov [rsp + 4], ecx              ; n_exp (1..8)
+    mov [rsp + 4], ecx              ; n_exp
     mov [rsp + 8], rdx              ; rec_ids
+    mov [rsp + 56], r8              ; optional Pool B RAM src_vas (or NULL)
     cmp qword [g_lm_slab_gpu_va], 0
     jne .slab_alloc_ok
     call lm_ensure_slab
@@ -4226,6 +4546,7 @@ lm_slab_submit:
     mov [g_lm_slab_half_cnt + rax*4], ecx
     mov dword [g_lm_slab_half_inflight + rax*4], 0
     mov dword [g_lm_ur_half_err + rax*4], 0
+    mov qword [g_lm_vram_stage_tkt + rax*8], 0
     mov qword [rsp + 16], 0         ; i = 0
 
 .exp_lp:
@@ -4263,6 +4584,64 @@ lm_slab_submit:
     shl r9, 6
     lea r11, [r11 + r9]             ; WsRecDesc*
     mov [rsp + 24], r11
+
+%ifndef GFX1151
+    ; Fast 2-hop Pool B RAM -> VRAM staging when src_vas[i] != 0
+    mov rax, [rsp + 56]
+    test rax, rax
+    jz .ssd_path
+    mov rsi, [rax + r12*8]          ; src_va in Pool B RAM
+    test rsi, rsi
+    jz .ssd_path
+    mov dword [g_lm_slab_half_bytes + r13*4], 0 ; skip SSD bounce/re-copy in lm_slab_wait
+    cmp qword [g_lm_vram_stage_va], 0
+    je .ram_direct_fallback
+    cmp dword [g_c1_pf_swapped], 0
+    jne .ram_direct_fallback
+    ; Compute record byte span from WsRecDesc (max(seg_dst_off + seg_len))
+    xor ecx, ecx
+    xor edx, edx
+.ram_sz_lp:
+    cmp edx, 3
+    jae .ram_sz_ok
+    mov eax, [r11 + WsRecDesc.seg_len + rdx*4]
+    test eax, eax
+    jz .ram_sz_nx
+    add eax, [r11 + WsRecDesc.seg_dst_off + rdx*4]
+    cmp eax, ecx
+    cmova ecx, eax
+.ram_sz_nx:
+    inc edx
+    jmp .ram_sz_lp
+.ram_sz_ok:
+    add rcx, 15
+    and rcx, -16
+    mov rax, [g_lm_slab_stride]
+    cmp rcx, rax
+    cmova rcx, rax
+    test rcx, rcx
+    jz .ram_direct_fallback
+    mov rdx, rax
+    imul rdx, r13
+    add rdx, [g_lm_vram_stage_va]   ; dst = VRAM staging slot
+    mov [rsp + 32], rdx             ; save dst_va
+    mov [rsp + 40], rsi             ; save src_va
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_submit
+    test rax, rax
+    jz .ram_backpressure
+    mov ecx, [rsp + 0]
+    mov [g_lm_vram_stage_tkt + rcx*8], rax
+    mov rdx, [rsp + 32]
+    mov [g_lm_slab_half_vas + r13*8], rdx
+    jmp .exp_nx
+.ram_backpressure:
+    mov rsi, [rsp + 40]
+.ram_direct_fallback:
+    mov [g_lm_slab_half_vas + r13*8], rsi
+    jmp .exp_nx
+.ssd_path:
+%endif
 
     ; L = rec_id / 384 -> fd = layer_fds[L]
     mov eax, r14d
@@ -4481,6 +4860,15 @@ lm_slab_submit:
     jmp .flush_ur_lp
 
 .ok:
+%ifndef GFX1151
+    ; Flush Queue #2 so Pool B RAM -> VRAM copies run asynchronously during compute
+    mov eax, [rsp + 0]
+    cmp qword [g_lm_vram_stage_tkt + rax*8], 0
+    je .ok_prof
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_flush
+.ok_prof:
+%endif
     PF_PROF_ACC_NOSYNC PROF_PF_MOE_IO_WAIT
     xor eax, eax
     jmp .ret
@@ -4503,7 +4891,7 @@ lm_slab_submit:
 .err_done:
     mov eax, -1
 .ret:
-    add rsp, 56
+    add rsp, 72
     pop r15
     pop r14
     pop r13
@@ -4622,6 +5010,70 @@ lm_slab_wait:
 .done_ok:
     sfence
     PF_PROF_ACC_NOSYNC PROF_PF_MOE_BOUNCE
+%ifndef GFX1151
+    ; Stage SSD-loaded RAM slab slots -> VRAM stage via Queue #2 (2nd hop: RAM -> VRAM)
+    ; and wait for all Queue #2 H2D transfers in this half to land in VRAM.
+    cmp qword [g_lm_vram_stage_va], 0
+    je .vstage_done
+    cmp dword [rbx + Dsv41Ctx.kfd_copy_active], 0
+    je .vstage_done
+    cmp dword [g_c1_pf_swapped], 0
+    jne .vstage_done
+    mov r13d, [g_lm_slab_half_cnt + r12*4]
+    xor r14d, r14d                  ; i = 0..cnt-1
+    xor r15d, r15d                  ; submitted_new = 0
+.vs_lp:
+    cmp r14d, r13d
+    jae .vs_flush
+    mov eax, r12d
+    imul eax, [g_lm_slab_half]
+    add eax, r14d                   ; slot
+    mov ecx, [g_lm_slab_half_bytes + rax*4]
+    test ecx, ecx
+    jz .vs_nx                       ; already staged from Pool B in lm_slab_submit
+    add rcx, 15
+    and rcx, -16
+    mov rdx, [g_lm_slab_stride]
+    cmp rcx, rdx
+    cmova rcx, rdx
+    imul rdx, rax
+    mov rsi, [g_lm_slab_gpu_va]
+    add rsi, rdx                    ; src = System RAM slab (1st hop destination)
+    add rdx, [g_lm_vram_stage_va]   ; dst = VRAM stage (2nd hop destination)
+    push rax
+    push rdx
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_submit
+    pop rdx
+    pop rcx                         ; rcx = slot
+    test rax, rax
+    jz .vs_nx                       ; backpressure fallback: read System RAM slab directly
+    mov [g_lm_vram_stage_tkt + r12*8], rax
+    mov [g_lm_slab_half_vas + rcx*8], rdx
+    mov r15d, 1
+.vs_nx:
+    inc r14d
+    jmp .vs_lp
+.vs_flush:
+    test r15d, r15d
+    jz .vs_wait
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_flush
+.vs_wait:
+    mov r14, [g_lm_vram_stage_tkt + r12*8]
+    test r14, r14
+    jz .vstage_done
+.vs_wait_lp:
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_done
+    cmp rax, r14
+    jae .vs_wait_ok
+    pause
+    jmp .vs_wait_lp
+.vs_wait_ok:
+    mov qword [g_lm_vram_stage_tkt + r12*8], 0
+.vstage_done:
+%endif
     xor eax, eax
     jmp .ret
 .err:
@@ -4881,6 +5333,7 @@ lm_run_interleaved_moe:
     mov rdi, rbx
     xor esi, esi                    ; half = 0
     lea rdx, [g_hm_miss_rec]
+    xor r8d, r8d
     call lm_slab_submit
     test eax, eax
     js .err
@@ -5052,6 +5505,7 @@ lm_run_interleaved_moe:
     add [rsp + 24], ecx
     mov rdi, rbx
     lea rdx, [g_hm_miss_rec + r12*4]
+    xor r8d, r8d
     call lm_slab_submit
     test eax, eax
     js .err
@@ -5205,6 +5659,7 @@ lm_run_interleaved_moe:
     add [rsp + 24], ecx             ; miss_sub += c
     mov rdi, rbx
     lea rdx, [g_hm_miss_rec + r12*4]
+    xor r8d, r8d
     call lm_slab_submit
     test eax, eax
     js .err
@@ -5768,6 +6223,68 @@ lm_run_interleaved_moe_i8:
     add rax, [rbx + Dsv41Ctx.expert_grp_tbl]
     mov [rsp + 8], rax
 
+    ; Zero g_hm_miss_vas[0..n_miss-1] (0 = true SSD miss)
+    mov ecx, [rsp + 20]
+    test ecx, ecx
+    jz .i8_split_poolb
+    cld
+    lea rdi, [g_hm_miss_vas]
+    xor eax, eax
+    rep stosq
+
+.i8_split_poolb:
+%ifndef GFX1151
+    ; On discrete Card 0, move Pool B RAM hits (live_va outside Card 0 Pool A VRAM)
+    ; into the double-buffered VRAM staging stream (g_hm_miss_* with src_va != 0) so
+    ; Queue #2 H2D-copies Pool B RAM -> VRAM concurrently with Queue #0 compute.
+    ; g_hm_hit_rec is left untouched so post-layer unpin releases all Pool A/B pins.
+    cmp dword [rbx + Dsv41Ctx.is_unified], 0
+    jne .i8_part_hits
+    cmp dword [rbx + Dsv41Ctx.kfd_copy_active], 0
+    je .i8_part_hits
+    cmp dword [g_c1_pf_swapped], 0
+    jne .i8_part_hits
+    mov rdi, rbx
+    call lm_ensure_vram_stage
+    test eax, eax
+    js .i8_part_hits
+    mov r8, [rbx + Dsv41Ctx.weights + Dsv41Weights.pool_a_va]
+    mov r9, [rbx + Dsv41Ctx.weights + Dsv41Weights.pool_a_bytes]
+    sub r9, [rbx + Dsv41Ctx.weights + Dsv41Weights.pool_a1_bytes]
+    mov r12d, [rsp + 16]            ; orig n_hit
+    xor r13d, r13d                  ; kept Pool A VRAM hit count
+    mov r14d, [rsp + 20]            ; current n_miss (appending Pool B RAM hits)
+    xor ecx, ecx
+.i8_sp_lp:
+    cmp ecx, r12d
+    jae .i8_sp_done
+    mov rax, [g_hm_hit_vas + rcx*8]
+    mov rdx, rax
+    sub rdx, r8
+    cmp rdx, r9
+    jb .i8_sp_vram
+    ; Pool B RAM hit -> append to VRAM staging queue with src_va != 0
+    mov edx, [g_hm_hit_u + rcx*4]
+    mov [g_hm_miss_u + r14*4], edx
+    mov edx, [g_hm_hit_rec + rcx*4]
+    mov [g_hm_miss_rec + r14*4], edx
+    mov [g_hm_miss_vas + r14*8], rax
+    inc r14d
+    jmp .i8_sp_nx
+.i8_sp_vram:
+    mov edx, [g_hm_hit_u + rcx*4]
+    mov [g_hm_hit_u + r13*4], edx
+    mov [g_hm_hit_vas + r13*8], rax
+    inc r13d
+.i8_sp_nx:
+    inc ecx
+    jmp .i8_sp_lp
+.i8_sp_done:
+    mov [rsp + 16], r13d
+    mov [rsp + 20], r14d
+.i8_part_hits:
+%endif
+
     ; 2-way partition hits [heavy (cnt > 64) | light (cnt <= 64)] so light hits coalesce into 1 FP16 launch
     mov r12d, [rsp + 16]            ; n_hit
     cmp r12d, 1
@@ -5838,6 +6355,8 @@ lm_run_interleaved_moe_i8:
     mov [g_lm_part_u + r13*4], eax
     mov edx, [g_hm_miss_rec + rcx*4]
     mov [g_lm_part_rec + r13*4], edx
+    mov rdx, [g_hm_miss_vas + rcx*8]
+    mov [g_lm_part_va + r13*8], rdx
     inc r13d
 .i8_pmx_skip:
     inc ecx
@@ -5855,6 +6374,10 @@ lm_run_interleaved_moe_i8:
     lea rdi, [g_hm_miss_rec]
     mov ecx, r12d
     rep movsd
+    lea rsi, [g_lm_part_va]
+    lea rdi, [g_hm_miss_vas]
+    mov ecx, r12d
+    rep movsq
 
 .i8_part_done:
     mov dword [rsp + 72], 0
@@ -5884,6 +6407,7 @@ lm_run_interleaved_moe_i8:
     mov rdi, rbx
     xor esi, esi
     lea rdx, [g_hm_miss_rec]
+    lea r8, [g_hm_miss_vas]
     call lm_slab_submit
     test eax, eax
     js .i8_err
@@ -6152,6 +6676,7 @@ lm_run_interleaved_moe_i8:
     add [rsp + 24], ecx
     mov rdi, rbx
     lea rdx, [g_hm_miss_rec + r12*4]
+    lea r8, [g_hm_miss_vas + r12*8]
     call lm_slab_submit
     test eax, eax
     js .i8_err
@@ -6725,6 +7250,7 @@ lm_run_interleaved_moe_i8:
     add [rsp + 24], ecx
     mov rdi, rbx
     lea rdx, [g_hm_miss_rec + r12*4]
+    lea r8, [g_hm_miss_vas + r12*8]
     call lm_slab_submit
     test eax, eax
     js .i8_err
@@ -6923,15 +7449,48 @@ dsv41_prefill_layer_major_pos:
     mov r9, [g_lm_engram_rows]
     call engram_hash_rows
 
-    ; Launch background L1 Engram SSD prefetch NOW so it overlaps with Embed + Layer 0
+    ; Launch background L1 Engram SSD prefetch. On discrete GPUs, arm chained L14
+    ; prefetch in the same worker thread (starts right after L1 I/O completes,
+    ; avoiding NVMe IOPS contention with L1 during Embed+L0).
+%ifndef GFX1151
+    mov dword [g_lm_eng1_started], 0
+    mov dword [g_lm_eng1_ready], 0
+    mov dword [g_lm_eng1_done], 0
+    mov dword [g_lm_eng1_err], 0
+    test dword [rbx + Dsv41Ctx.engram_active_mask], 2
+    jz .chk_eng0_l0
+    cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_ENGRAM_LAYER_1
+    jbe .chk_eng0_l0
+    cmp qword [g_lm_eng1_raw_w_va], 0
+    je .chk_eng0_l0
+    cmp qword [g_lm_eng1_qids], 0
+    je .chk_eng0_l0
+    mov dword [g_lm_eng1_started], 1
+.chk_eng0_l0:
+%endif
     test dword [rbx + Dsv41Ctx.engram_active_mask], 1
-    jz .embed_stage
+    jz .chk_eng1_only
     cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_ENGRAM_LAYER_0
-    jbe .embed_stage
+    jbe .chk_eng1_only
     mov rdi, rbx
-    xor esi, esi                    ; mod = 0 (L1)
+    xor esi, esi                    ; mod = 0 (L1, chains to L14 when armed)
     mov edx, [rsp + 0x0000]
     call lm_eng_start
+    test eax, eax
+    jnz .embed_stage
+%ifndef GFX1151
+    mov dword [g_lm_eng1_started], 0
+%endif
+    jmp .embed_stage
+.chk_eng1_only:
+%ifndef GFX1151
+    cmp dword [g_lm_eng1_started], 0
+    je .embed_stage
+    mov rdi, rbx
+    mov esi, 1
+    mov edx, [rsp + 0x0000]
+    call lm_eng1_start
+%endif
 
     ; Step 0b: Batched Embed in LM_SUB_B sub-chunks -> g_lm_x_hc_va, g_lm_cpre_a_va
 .embed_stage:
@@ -7044,10 +7603,14 @@ dsv41_prefill_layer_major_pos:
 .si_done:
     mov dword [rsp + 0x005C], 0     ; ced_skip_comp = 0 by default
 
-    ; At Layer 2 (after L1's ffn_pre_sync guaranteed L1 engram_dequant finished reading
-    ; g_lm_eng_raw_w/s), launch background L14 Engram SSD prefetch over Layers 2..13
+    ; At Layer 2, launch background L14 Engram SSD prefetch over Layers 2..13
+    ; unless discrete L0 parallel prefetch (slot 1) already started it.
     cmp r14d, 2
     jne .chk_engram_layer
+%ifndef GFX1151
+    cmp dword [g_lm_eng1_started], 0
+    jne .chk_engram_layer
+%endif
     test dword [rbx + Dsv41Ctx.engram_active_mask], 2
     jz .chk_engram_layer
     cmp dword [rbx + Dsv41Ctx.n_layers], DSV41_ENGRAM_LAYER_1
@@ -7113,7 +7676,60 @@ dsv41_prefill_layer_major_pos:
 .eng_b_ok:
     mov [rsp + 0x0014], r13d        ; sub_B
 
-    ; Fast async path: background thread already prefetched g_lm_eng_raw_w/s
+    ; Fast async path: background thread already prefetched g_lm_eng_raw_w/s (or eng1 for L14)
+%ifndef GFX1151
+    cmp ebp, 1
+    jne .eng_chk_slot0
+    cmp dword [g_lm_eng1_started], 0
+    je .eng_chk_slot0
+    PF_PROF_T0
+    lea edx, [r12d + r13d]
+.eng1_aw_lp:
+    lfence
+    cmp [g_lm_eng1_ready], edx
+    jae .eng1_aw_ok
+    cmp dword [g_lm_eng1_done], 0
+    jne .eng1_aw_chk_err
+    mov eax, PF_SYS_sched_yield
+    syscall
+    jmp .eng1_aw_lp
+.eng1_aw_chk_err:
+    cmp dword [g_lm_eng1_err], 0
+    js .err_dispatch
+.eng1_aw_ok:
+    PF_PROF_ACC_NOSYNC PROF_PF_ENGRAM_IO
+    mov rdi, rbx
+    mov esi, 16
+    call pf_ensure_karg_room
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [g_pf_cur + PfBufs.engram_f32_va]
+    mov [rax + 0x00], rdx
+    mov rdx, r12
+    imul rdx, rdx, 6144
+    add rdx, [g_lm_eng1_raw_w_va]
+    mov [rax + 0x08], rdx
+    mov rdx, r12
+    imul rdx, rdx, 192
+    add rdx, [g_lm_eng1_raw_s_va]
+    mov [rax + 0x10], rdx
+    mov [rax + 0x50], r13d
+    mov dword [rax + 0x58], 6144
+    mov dword [rax + 0x5C], 4
+    mov dword [rax + 0x60], 0
+    mov edx, r13d
+    imul edx, edx, 1536
+    add edx, 255
+    and edx, ~255
+    mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 256
+    mov r9d, 3
+    call kfd_enqueue
+    jmp .eng_gpu_wkv
+.eng_chk_slot0:
+%endif
     cmp dword [g_lm_eng_active], 0
     je .eng_sync_fallback
 
@@ -7316,6 +7932,18 @@ dsv41_prefill_layer_major_pos:
     jmp .eng_sub_lp
 
 .eng_sub_done:
+%ifndef GFX1151
+    cmp ebp, 1
+    je .eng_join_l14
+    ; At L1 (ebp==0): if worker chained into L14, defer join until L14 finishes.
+    cmp dword [g_lm_eng1_started], 0
+    jne .chk_ced_l20
+    call lm_eng_join
+    jmp .chk_ced_l20
+.eng_join_l14:
+    call lm_eng_join_all
+    jmp .chk_ced_l20
+%endif
     call lm_eng_join
 
     ; ------------------------------------------------------------------------
@@ -9598,12 +10226,12 @@ dsv41_prefill_layer_major_pos:
     xor edx, edx
     call lm_pp2_swap
 %endif
-    call lm_eng_join
+    call lm_eng_join_all
     mov eax, DSV41_ENG_ERR_DISPATCH
 .ret:
-    ; P1-10: keep 16-byte stack alignment across call lm_eng_join (no push rax)
+    ; P1-10: keep 16-byte stack alignment across call lm_eng_join_all (no push rax)
     mov [rsp + 0x1370], rax
-    call lm_eng_join
+    call lm_eng_join_all
     mov rax, [rsp + 0x1370]
     add rsp, 0x1378
     pop r15

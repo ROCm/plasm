@@ -2767,9 +2767,18 @@ dsv41_ctx_init:
     ; 10. Batched prefill arenas are allocated lazily inside dsv41_prefill.asm (g_pf_wide)
 
     ; 11. Build 167.7 MiB 2-bit lm_head shadow once at init (unless --no-head-screen)
+    ; On unified Strix Halo (gfx1151) with DSpark MTP active, batched verify reads lm_head
+    ; once for all B=5..6 tokens (~same latency as 2-bit screen), so skip the 167.7 MiB shadow.
 .build_head_2bit:
     cmp dword [r12 + Dsv41InitCfg.no_head_screen], 0
     jne .init_ok
+%ifdef GFX1151
+    cmp dword [r12 + Dsv41InitCfg.no_mtp], 0
+    jne .hw2_chk_rate
+    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.mtp_loaded], 0
+    jne .init_ok
+.hw2_chk_rate:
+%endif
     mov r14, [rbx + Dsv41Ctx.weights + Dsv41Weights.idx]
     cmp word [r14 + Dsv41PackIndex.globals + Dsv41Globals.lm_head + Dsv41StqLin.rate_n], 96
     jne .init_ok

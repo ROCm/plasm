@@ -59,7 +59,11 @@ default rel
 %define WL_ALIGN_TENSOR         256
 %define WL_DEFAULT_POOL_A       (20 * 1024 * 1024 * 1024)
 %define WL_DEFAULT_POOL_B       (8 * 1024 * 1024 * 1024)
+%ifdef GFX1151
+%define WL_DEFAULT_ENGRAM_ROWS  65536
+%else
 %define WL_DEFAULT_ENGRAM_ROWS  262144
+%endif
 %define WL_GIB_CHUNK            0x40000000
 %define WL_BATCH_CHUNK          64
 
@@ -2584,10 +2588,10 @@ dsv41_weights_load:
     jae .hist_ceil
     mov eax, [rsp + rcx*8]          ; key sz
     mov edx, [rsp + rcx*8 + 4]      ; key cnt
-    mov r9d, ecx
-    dec r9d
+    movsxd r9, ecx
+    dec r9
 .hs_j:
-    cmp r9d, 0
+    cmp r9, 0
     jl .hs_ins
     cmp [rsp + r9*8], eax
     jbe .hs_ins
@@ -2595,7 +2599,7 @@ dsv41_weights_load:
     mov r11d, [rsp + r9*8 + 4]
     mov [rsp + r9*8 + 8], r10d
     mov [rsp + r9*8 + 12], r11d
-    dec r9d
+    dec r9
     jmp .hs_j
 .hs_ins:
     mov [rsp + r9*8 + 8], eax
@@ -2616,48 +2620,64 @@ dsv41_weights_load:
 .hc_fill:
     test r12d, r12d
     jz .hc_done
+    ; Greedy minimum-waste adjacent merge until n_dist <= 8:
+    ; merges the pair (i, i+1) minimizing u64(cnt[i]) * (sz[i+1] - sz[i]),
+    ; minimizing total wasted slot-stride padding across all 15,360 experts.
+.hc_merge_lp:
     cmp r12d, 8
-    ja .hc_quant
-    ; <= 8 distinct sizes: assign exact 1-to-1 ceilings for b = 0..n_dist-2
+    jbe .hc_emit
+    mov r8, -1                      ; best_waste = U64_MAX
+    xor r9d, r9d                    ; best_i = 0
+    xor ecx, ecx                    ; i = 0 .. n_dist - 2
+    lea r10d, [r12d - 1]
+.hc_mscan:
+    cmp ecx, r10d
+    jae .hc_mdo
+    mov eax, [rsp + rcx*8 + 8]      ; sz[i+1]
+    sub eax, [rsp + rcx*8]          ; delta = sz[i+1] - sz[i]
+    mov edx, [rsp + rcx*8 + 4]      ; cnt[i]
+    imul rax, rdx                   ; waste = cnt[i] * delta
+    cmp rax, r8
+    jae .hc_ms_nx
+    mov r8, rax
+    mov r9d, ecx
+.hc_ms_nx:
+    inc ecx
+    jmp .hc_mscan
+.hc_mdo:
+    ; Merge bucket best_i into best_i + 1 (keep sz[best_i+1], sum counts)
+    mov eax, [rsp + r9*8 + 4]
+    add [rsp + r9*8 + 12], eax
+    mov ecx, r9d
+    lea r10d, [r12d - 1]
+.hc_mshift:
+    cmp ecx, r10d
+    jae .hc_mdec
+    mov eax, [rsp + rcx*8 + 8]
+    mov edx, [rsp + rcx*8 + 12]
+    mov [rsp + rcx*8], eax
+    mov [rsp + rcx*8 + 4], edx
+    inc ecx
+    jmp .hc_mshift
+.hc_mdec:
+    dec r12d
+    jmp .hc_merge_lp
+
+.hc_emit:
+    ; Emit exact merged bucket ceilings for b = 0 .. n_dist - 2
     lea r8d, [r12d - 1]
     cmp r8d, 7
-    jbe .hc_1to1_go
+    jbe .hc_emit_go
     mov r8d, 7
-.hc_1to1_go:
+.hc_emit_go:
     xor ecx, ecx
-.hc_1to1:
+.hc_emit_lp:
     cmp ecx, r8d
     jae .hc_done
     mov eax, [rsp + rcx*8]
     mov [rbx + Dsv41Weights.bucket_ceil + rcx*4], eax
     inc ecx
-    jmp .hc_1to1
-
-.hc_quant:
-    ; > 8 distinct sizes: equal-count quantile ceilings across 8 buckets
-    xor r8d, r8d                    ; b = 0..6
-    xor r9d, r9d                    ; idx = 0..n_dist-1
-    xor r10d, r10d                  ; cum = 0
-.hc_qb:
-    cmp r8d, 7
-    jae .hc_done
-    ; target = (b + 1) * total_recs / 8
-    lea eax, [r8d + 1]
-    imul eax, r13d
-    shr eax, 3
-.hc_qadv:
-    cmp r9d, r12d
-    jae .hc_qclamp
-    add r10d, [rsp + r9*8 + 4]
-    mov edx, [rsp + r9*8]
-    inc r9d
-    cmp r10d, eax
-    jb .hc_qadv
-    mov [rbx + Dsv41Weights.bucket_ceil + r8*4], edx
-    inc r8d
-    jmp .hc_qb
-.hc_qclamp:
-    ; Ran past last distinct size -> leave remaining ceilings 0xFFFFFFFF
+    jmp .hc_emit_lp
 .hc_done:
     mov r12, [rsp + 1024]
     mov r13, [rsp + 1032]
