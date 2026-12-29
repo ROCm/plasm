@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 enum {   /* message types */
-    LK_HELLO = 1, LK_ALIVE, LK_FAULT, LK_BARRIER, LK_HANDLES, LK_ITER, LK_GRANT, LK_RESULT, LK_HASH, LK_LAUNCHED, LK_ASK_STOP, LK_GONE, LK_TYPES
+    LK_HELLO = 1, LK_ALIVE, LK_FAULT, LK_BARRIER, LK_HANDLES, LK_ITER, LK_GRANT, LK_RESULT, LK_HASH, LK_LAUNCHED, LK_ASK_STOP, LK_GONE, LK_EARLY, LK_TYPES
 };
 #define STEP1_LINK_MAX (64u << 20)            /* longest message; a request of 1M tokens is 4 MB */
 

@@ -36,7 +36,7 @@ enum {
     STEP1_GPU4_BUF_GUARD   = 4096u,     /* 4 KiB mapped guard before & after every device buffer */
     STEP1_GPU4_GUARD_BYTE  = 0xA5u,     /* guard fill byte */
     STEP1_GPU4_KARG_STRIDE = 128u,      /* 64 B aligned kernarg slot per part */
-    STEP1_GPU4_MAX_BUFS    = 256u,      /* per-rank buffer ledger capacity */
+    STEP1_GPU4_MAX_BUFS    = 320u,      /* per-rank buffer ledger capacity (incl. bank 1 overlap buffers) */
     STEP1_GPU4_OWNERS      = 4u,        /* compressed KV owners: layers 2, 8, 14, 20 */
     STEP1_GPU4_SELECTORS   = 8u         /* index selectors: layers 2, 8, 14, 20, 24, 28, 32, 36 */
 };
@@ -166,6 +166,9 @@ typedef struct {
     C1Fp           fp_host;
     C1Tp           tp_host;
     C1Ctx          cx_host;
+    C1Fp           fp_host_b1;
+    C1Tp           tp_host_b1;
+    C1Ctx          cx_host_b1;
     uint8_t       *karg_va[STEP1_GPU4_PARTS]; /* device kernarg slots (COARSE_VRAM) */
     C1Outputs     *outh;                      /* coherent host GTT (4096 B) */
     uint64_t       bytes_by_class[4];         /* accounting per Step1Gpu4MemClass */

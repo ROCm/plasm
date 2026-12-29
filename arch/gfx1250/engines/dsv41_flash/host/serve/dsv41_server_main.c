@@ -1755,6 +1755,9 @@ int main(int argc, char **argv) {
 #endif
     if (dsv41_http_init(&hs, &sv, (uint16_t)port, &why)) { fprintf(stderr, "server: http: %s\n", why); return 1; }
 #ifdef DSV41_WITH_STEP1
+#if STEP1_TP == 8
+    if (step1_tp8_tray() == 0)
+#endif
     dsv41_serve_early_flush(dsv41_http_flush_req, &hs);
 #endif
     const char *rbud = getenv("DSV41_HTTP_READ_BUDGET");   /* opt-in: extra request-body bytes read per poll */

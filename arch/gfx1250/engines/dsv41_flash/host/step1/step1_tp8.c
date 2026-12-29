@@ -29,7 +29,7 @@ enum { B_OPEN = 1, B_SHARE, B_MAPPED, B_TEST, B_READY, B_DRAIN_HASH, B_CHECK_HAS
 /* the status copy: segments in this order; the first N_SHORT in every step, all in a full one */
 enum { G_STOP, G_EPOCH, G_MIDS, N_SHORT, G_LITE = N_SHORT, G_EX1, G_CNT, G_EXIT, N_FULL };
 static const uint32_t seg_at[N_FULL] = {64, 128, 192, 1024, 2048, 3072, 4096}, seg_n[N_FULL] = {16, 16, 32, 1024, 1024, 512, 2048};
-enum { D_SEG = 256, D_COUNT = 1024, D_TEST = 2048, D_BYTES = 4096, HOST_BYTES = 8192 };   /* device block: 4 arguments of 64 bytes, segments, counters, test words */
+enum { D_SEG = 256, D_COUNT = 1024, D_TEST = 2048, D_BYTES = 4096, TARGET_AT = 6144, HOST_BYTES = 8192 };   /* device block: 4 arguments of 64 bytes, segments, counters, test words */
 typedef struct Iter { struct Iter *next; uint64_t k; size_t n; uint8_t p[]; } Iter;
 typedef struct { uint64_t epoch, in, out; } Sum;
 
@@ -74,7 +74,7 @@ static struct {
     Dsv41ServeWait wait; void *wait_ctx;
     uint64_t engine_steps, engine_diff, windows, waited, wait_ns;
     /* hashes */
-    uint64_t h_in;
+    uint64_t h_in, h_step, h_prep, prep_hits;
     Sum mine[RING], theirs[RING];
     uint64_t compared;
 } T = {.tray = -1, .m = PTHREAD_MUTEX_INITIALIZER, .peer_s = 1800, .step_s = 5, .ack_steps = 64, .epoch0 = 2};
@@ -390,7 +390,7 @@ int step1_tp8_share(void *c, const int map[4], const uint64_t recv[4], uint64_t 
 /* ---- the copy launch: segments on the device, one ticket in host memory */
 static int queue_copy(int r, int slot, uint32_t n, uint64_t ticket) {
     uint8_t *d = T.dev[r];
-    const Dsv41SegCopyArgs a = {(const Dsv41Seg *)(void *)(d + D_SEG + slot * 256), (uint32_t *)(void *)(d + D_COUNT + slot * 64), (uint64_t *)(void *)T.host[r], ticket, n, 0};
+    const Dsv41SegCopyArgs a = {(const Dsv41Seg *)(void *)(d + D_SEG + slot * 256), (uint32_t *)(void *)(d + D_COUNT + slot * 64), (uint64_t *)(void *)(T.host[r] + (slot == 2 ? TARGET_AT : 0)), ticket, n, 0};
     memcpy(d + slot * 64, &a, sizeof a);
     _mm_sfence();
     const int gpu = T.g->rk[r].gpu;
@@ -416,6 +416,11 @@ int step1_tp8_attach(Step1Gpu4Ctx *g, Step1ServeBridge *b, Dsv41Serve *s, char *
             T.seg[r][i] = (Dsv41Seg){src[i], (uint64_t)(uintptr_t)(T.host[r] + seg_at[i]), seg_n[i], 0};
         }
         memcpy(T.dev[r] + D_SEG, T.seg[r], sizeof T.seg[r]);
+        if (b->early_tokens) {
+            Dsv41Seg target[2] = {T.seg[r][G_STOP], T.seg[r][G_EPOCH]};
+            for (int i = 0; i < 2; i++) target[i].dst += TARGET_AT;
+            memcpy(T.dev[r] + D_SEG + 2 * 256, target, sizeof target);
+        }
         T.outh[r] = k->outh;
     }
     return 0;
@@ -453,10 +458,114 @@ static int links_test(char *err, size_t cap) {
     return 0;
 }
 
+/* Behind write-through and before the draft, capture the target's STOP and
+ * epoch with the same ordered system-scope copy used for final status.
+ * Slot 2 has separate args, counter, ticket and payload. No CPU reads of recv. */
+int step1_tp8_target_copy(int r) {
+    if (faulted(NULL)) return -1;
+    return queue_copy(r, 2, 2, (uint64_t)T.b->step_epoch + 1u);
+}
+
+typedef struct {
+    uint64_t inputs;
+    int32_t count, tok[6];
+    uint32_t bank;
+} Early;
+
+static int host_stopped(void) {
+    for (int r = 0; r < 4; r++)
+        if (__atomic_load_n((uint32_t *)(void *)((uint8_t *)T.outh[r] + C1_OUTH_HOST_STOP_OFF), __ATOMIC_ACQUIRE)) return 1;
+    return faulted(NULL);
+}
+
+static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6]) {
+    const uint64_t start = now_ns();
+    if (!T.b->early_tokens) {
+        /* No extra packet in prep-only mode. Speculate into inactive
+         * memory only. Normal end-of-step checks still gate every token. */
+        int n;
+        while (!(n = step1_bridge_preview(T.b, tok))) {
+            if (faulted(NULL)) return -1;
+            if (now_ns() - start >= limit_ns) return 0;
+            _mm_pause();
+        }
+        return n;
+    }
+    for (int r = 0; r < 4; ++r) {
+        uint8_t *p = T.host[r] + TARGET_AT;
+        while (__atomic_load_n((uint64_t *)(void *)p, __ATOMIC_ACQUIRE) != epoch + 1) {
+            if (faulted(NULL)) return -1;
+            if (now_ns() - start >= limit_ns) return 0;
+            _mm_pause();
+        }
+        if (*(uint32_t *)(void *)(p + 64) || *(uint32_t *)(void *)(p + 128) != (uint32_t)(epoch + 1)) return -1;
+    }
+    if (host_stopped()) return -1;
+    return step1_bridge_preview(T.b, tok);
+}
+
+/* Both trays must take the same fallback path on a late ticket. The
+ * exchange also checks the current inputs and all accepted tokens before
+ * tray 0 can flush to HTTP. Only the serving threads touch the bridge. */
+void step1_tp8_early_wait(uint64_t limit_ns) {
+    Step1ServeBridge *b = T.b;
+    const uint64_t e = b->step_epoch;
+    Early mine = {.inputs = T.h_step, .bank = b->cur_bank}, peer;
+    if ((!b->early_tokens && !b->overlap_prep) || !b->early_armed) { step1_tp8_fault("early tokens not armed"); return; }
+    b->early_armed = 0;
+    mine.count = target_result(e, limit_ns, mine.tok);
+    if (mine.count < 0) { step1_tp8_fault("invalid early target result or STOP"); return; }
+#ifdef SV_DRY
+    if (T.tray && getenv("DSV41_DRY_TP8_EARLY_SKEW")) mine.tok[0] ^= 1;
+    if (T.tray && getenv("DSV41_DRY_TP8_EARLY_MISS")) mine.count = 0;
+#endif
+    if (step1_link_send(LK_EARLY, e, &mine, sizeof mine) ||
+        step1_link_take(LK_EARLY, e, &peer, sizeof peer, T.step_s) != (long)sizeof peer) {
+        step1_tp8_fault("early target exchange failed"); return;
+    }
+    if (host_stopped() || peer.count < 0 || peer.count > 6 || mine.inputs != peer.inputs || mine.bank != peer.bank) {
+        step1_tp8_fault("early target input mismatch or STOP"); return;
+    }
+    if (!mine.count || !peer.count) { b->early_missed++; return; }
+    const size_t bytes = (size_t)mine.count * sizeof(int32_t);
+    if (mine.count != peer.count || memcmp(mine.tok, peer.tok, bytes)) {
+        step1_tp8_fault("early target tokens differ between trays"); return;
+    }
+    memcpy(b->early_tok, mine.tok, bytes);
+    b->early_n = (uint32_t)mine.count;
+    if (!b->early_tokens) return;
+    if (b->early_tokens(b->early_ctx, b->early_tok, b->early_n)) {
+        b->early_n = 0;
+        step1_tp8_fault("early token delivery failed"); return;
+    }
+    b->early_steps++;
+}
+
+static uint64_t mix(uint64_t h, const void *p, size_t n);
+
 /* ---- one step */
 int step1_tp8_before(int full) {
     if (faulted(NULL)) return -1;
+    /* Freeze the inputs before after_kick can upload another bank. A
+     * preparation belongs to the step consuming it, and only on a hit. */
+    T.h_step = T.h_in;
+    T.h_in = 0;
+    if (T.prep_hits != T.b->overlap_hits) {
+        T.prep_hits = T.b->overlap_hits;
+        T.h_step = mix(T.h_step, &T.h_prep, sizeof T.h_prep);
+    }
+    T.h_prep = 0;
     T.n_seg = full ? N_FULL : N_SHORT; T.seg_ok = 0;
+    /* The bridge can alternate banks. Refresh only the banked part of
+     * the full status descriptor, after the previous queue drain. */
+    if (full) for (int r = 0; r < 4; ++r) {
+        const Step1BankVAs *k = &T.b->rank[r].bank[T.b->cur_bank];
+        if (T.seg[r][G_EXIT].src != k->tcom_va + STEP1_BR_TCOM_EXIT_OFF) {
+            T.seg[r][G_CNT].src = k->cnt_va + 43 * 512;
+            T.seg[r][G_EXIT].src = k->tcom_va + STEP1_BR_TCOM_EXIT_OFF;
+            memcpy(T.dev[r] + D_SEG + G_CNT * sizeof(Dsv41Seg), &T.seg[r][G_CNT], 2 * sizeof(Dsv41Seg));
+        }
+    }
     ++T.ticket;
     for (int r = 0; r < 4; ++r) if (queue_copy(r, 0, (uint32_t)T.n_seg, T.ticket)) { step1_tp8_fault("packet of the status copy"); return -1; }
     watch(T.step_s, "a decode step");
@@ -533,13 +642,13 @@ static uint64_t mix(uint64_t h, const void *p, size_t n) {
 void step1_tp8_hash_in(const void *p, size_t n) { T.h_in = mix(T.h_in, p, n); }
 void step1_tp8_hash_out(const void *p, size_t n) {
     const uint32_t e = T.b->step_epoch;
-    Sum s = {e, mix(T.h_in, &e, 4), mix(0, p, n)};
+    Sum s = {e, mix(T.h_step, &e, 4), mix(0, p, n)};
+    T.h_prep = T.h_in;
+    T.h_in = 0;
 #ifdef SV_DRY
     const char *lie = getenv("DSV41_DRY_TP8_LIE");
     s.out ^= lie && T.b->steps_run + 1 == strtoull(lie, NULL, 10);
-#endif
-    T.h_in = 0;
-#ifdef SV_DRY
+    if (T.tray && getenv("DSV41_DRY_TP8_PREP_SKEW")) T.h_prep ^= 1;
     const char *drop = getenv("DSV41_DRY_TP8_DROP_HASH");
     if (!drop || T.b->steps_run + 1 != strtoull(drop, NULL, 10))
 #endif

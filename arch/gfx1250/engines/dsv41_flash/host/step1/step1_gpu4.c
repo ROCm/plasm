@@ -109,7 +109,17 @@ static const struct { const char *name; size_t bytes; } k_scratch_defs[] = {
     {"kmeta", T_SZ*16}, {"ibat", T_SZ*4}, {"ibound1", T_SZ*4}, {"ibound2", T_SZ*4},
     {"cplan1", T_SZ*16}, {"cplan2", T_SZ*16}, {"wplan1", T_SZ*16}, {"wplan2", T_SZ*16},
     {"slots", 32}, {"dgeom", 256}, {"btab", 8u * C1_BCOLS * 4u}, {"sparam", T_SZ*32},
-    {"ctx_rcos", T_SZ*128}, {"ctx_rsin", T_SZ*128}, {"snapshot", T_SZ*32}
+    {"ctx_rcos", T_SZ*128}, {"ctx_rsin", T_SZ*128}, {"snapshot", T_SZ*32},
+    /* Bank 1 double-buffered per-step inputs/tables (~88 KB/rank coarse VRAM, for Host Step A overlap prep) */
+    {"cnt_b1", C1_CNT_BYTES}, {"ss_b1", STEP1_BR_SS_BYTES}, {"tcom_b1", (32 + 256)*8},
+    {"mbest_b1", STEP1_BR_MBEST_N * 8}, {"englook_b1", 2*64*8},
+    {"ctxtab_b1", sizeof(C1Ctx)}, {"fptab_b1", sizeof(C1Fp)}, {"tptab_b1", sizeof(C1Tp)},
+    {"tids_b1", T_SZ*4}, {"dids_b1", 160}, {"rpos_b1", T_SZ*8},
+    {"kvw_b1", T_SZ*4}, {"ctx_kvw_b1", T_SZ*4}, {"kmeta_b1", T_SZ*16},
+    {"ibound1_b1", T_SZ*4}, {"ibound2_b1", T_SZ*4},
+    {"cplan1_b1", T_SZ*16}, {"cplan2_b1", T_SZ*16}, {"wplan1_b1", T_SZ*16}, {"wplan2_b1", T_SZ*16},
+    {"sparam_b1", T_SZ*32}, {"ctx_rcos_b1", T_SZ*128}, {"ctx_rsin_b1", T_SZ*128},
+    {"snapshot_b1", T_SZ*32}, {"wt_desc_b1", sizeof(Step1WtDesc)}
 };
 
 static const int k_owners[STEP1_GPU4_OWNERS]       = {2, 8, 14, 20};
@@ -119,6 +129,12 @@ static inline int layer_ratio(int l) { return (l < 2 || l >= (int)STEP1_BR_NL) ?
 static inline int layer_owner(int l) { return l < 8 ? 2 : l < 14 ? 8 : l < 20 ? 14 : 20; }
 static inline int owner_idx(int o)   { return o == 2 ? 0 : o == 8 ? 1 : o == 14 ? 2 : 3; }
 static inline int layer_sel(int l)   { return l < 24 ? layer_owner(l) : l < 28 ? 24 : l < 32 ? 28 : l < 36 ? 32 : 36; }
+
+static int find_fp_idx(const char *name) {
+    for (int i = 0; i < C1_FP_COUNT; ++i)
+        if (strcmp(k_fp_names[i], name) == 0) return i;
+    return -1;
+}
 
 static int find_l_idx(const char *name) {
     for (int i = 0; i < C1_L_COUNT; ++i)
@@ -494,9 +510,11 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
     const uint64_t dummy = buf_va(rk, "dummy");
     if (!dummy) { set_err(err, err_cap, "rank %d missing dummy buffer", r); return -1; }
 
-    /* Populate Engram lookup config (englook[2][64] int64) -- all external pointers already validated non-zero */
+    /* Populate Engram lookup config (englook[2][64] int64) for bank 0 and bank 1 */
     Step1Gpu4Buf *el_buf = buf_find(rk, "englook");
+    Step1Gpu4Buf *el_buf_b1 = buf_find(rk, "englook_b1");
     const uint64_t snap_va = buf_va(rk, "snapshot");
+    const uint64_t snap_va_b1 = buf_va(rk, "snapshot_b1");
     for (int i = 0; i < 2; ++i) {
         int64_t words[STEP1_HO_ENGRAM_LW];
         if (step1_handoff_fill_englook(words, ext->eng_mult[i], ext->eng_primes[i],
@@ -506,6 +524,13 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
             return -1;
         }
         memcpy(el_buf->ptr + (size_t)i * sizeof(words), words, sizeof(words));
+        if (step1_handoff_fill_englook(words, ext->eng_mult[i], ext->eng_primes[i],
+                                       ext->eng_offsets[i], ext->eng_pad_id[i], ext->eng_row0[i],
+                                       ext->eng_table_w[i], ext->eng_table_s[i], snap_va_b1) != 0) {
+            set_err(err, err_cap, "rank %d fill_englook_b1[%d] failed", r, i);
+            return -1;
+        }
+        memcpy(el_buf_b1->ptr + (size_t)i * sizeof(words), words, sizeof(words));
     }
 
     /* Fill C1Fp.front (81 pointers), no pick_or_dummy on external pointers */
@@ -722,6 +747,56 @@ static int fill_rank_tables(Step1Gpu4Ctx *ctx, int r, const Step1Gpu4ExtRank *ex
     memcpy(buf_find(rk, "fptab")->ptr,  &rk->fp_host, sizeof(rk->fp_host));
     memcpy(buf_find(rk, "tptab")->ptr,  &rk->tp_host, sizeof(rk->tp_host));
     memcpy(buf_find(rk, "ctxtab")->ptr, &rk->cx_host, sizeof(rk->cx_host));
+
+    /* Build bank 1 pointer tables (identical static/shared pointers, remapped banked per-step inputs) */
+    rk->fp_host_b1 = rk->fp_host;
+    rk->tp_host_b1 = rk->tp_host;
+    rk->cx_host_b1 = rk->cx_host;
+    for (int i = 0; i < C1_FP_COUNT; ++i) {
+        const char *n = k_fp_names[i];
+        if      (strcmp(n, "ctxtab")  == 0) rk->fp_host_b1.front[i] = buf_va(rk, "ctxtab_b1");
+        else if (strcmp(n, "tids")    == 0) rk->fp_host_b1.front[i] = buf_va(rk, "tids_b1");
+        else if (strcmp(n, "englook") == 0) rk->fp_host_b1.front[i] = buf_va(rk, "englook_b1");
+        else if (strcmp(n, "kmeta")   == 0) rk->fp_host_b1.front[i] = buf_va(rk, "kmeta_b1");
+        else if (strcmp(n, "kvw")     == 0) rk->fp_host_b1.front[i] = buf_va(rk, "kvw_b1");
+        else if (strcmp(n, "rpos")    == 0) rk->fp_host_b1.front[i] = buf_va(rk, "rpos_b1");
+    }
+    for (int i = 0; i < C1_AT_COUNT; ++i) {
+        if (strcmp(k_at_names[i], "ss") == 0) rk->fp_host_b1.attn[i] = buf_va(rk, "ss_b1");
+    }
+    for (int row = 0; row < (int)STEP1_BR_NL; ++row) {
+        const int q = layer_ratio(row);
+        if (q == 0) continue;
+        uint64_t *L = rk->fp_host_b1.layer[row];
+        char nm[24];
+        snprintf(nm, sizeof(nm), "ibound%d_b1", q);
+        L[find_l_idx("knsel")] = buf_va(rk, nm);
+        if (layer_sel(row) == row) {
+            L[find_l_idx("ibound")] = buf_va(rk, nm);
+            if (layer_owner(row) == row) {
+                snprintf(nm, sizeof(nm), "cplan%d_b1", q);
+                L[find_l_idx("cplan")] = buf_va(rk, nm);
+                snprintf(nm, sizeof(nm), "wplan%d_b1", q);
+                L[find_l_idx("wplan")] = buf_va(rk, nm);
+            }
+        }
+    }
+    for (int i = 0; i < C1_TP_COUNT; ++i) {
+        const char *n = k_tp_names[i];
+        if      (strcmp(n, "tcom")   == 0) rk->tp_host_b1.slot[i] = buf_va(rk, "tcom_b1");
+        else if (strcmp(n, "mbest")  == 0) rk->tp_host_b1.slot[i] = buf_va(rk, "mbest_b1");
+        else if (strcmp(n, "dids")   == 0) rk->tp_host_b1.slot[i] = buf_va(rk, "dids_b1");
+        else if (strcmp(n, "sparam") == 0) rk->tp_host_b1.slot[i] = buf_va(rk, "sparam_b1");
+    }
+    for (int i = 0; i < C1_CTX_COUNT; ++i) {
+        const char *n = k_cx_names[i];
+        if      (strcmp(n, "rcos") == 0) rk->cx_host_b1.slot[i] = buf_va(rk, "ctx_rcos_b1");
+        else if (strcmp(n, "rsin") == 0) rk->cx_host_b1.slot[i] = buf_va(rk, "ctx_rsin_b1");
+        else if (strcmp(n, "kvw")  == 0) rk->cx_host_b1.slot[i] = buf_va(rk, "ctx_kvw_b1");
+    }
+    memcpy(buf_find(rk, "fptab_b1")->ptr,  &rk->fp_host_b1, sizeof(rk->fp_host_b1));
+    memcpy(buf_find(rk, "tptab_b1")->ptr,  &rk->tp_host_b1, sizeof(rk->tp_host_b1));
+    memcpy(buf_find(rk, "ctxtab_b1")->ptr, &rk->cx_host_b1, sizeof(rk->cx_host_b1));
     return 0;
 }
 
@@ -778,10 +853,27 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
             if (!bad) set_err(err, err_cap, "rank %d invalid wt_desc_va wiring", r);
             bad++;
         }
+        if (!br->has_bank1 || !br->bank[1].fp_va || !br->bank[1].tp_va ||
+            br->bank[1].fp_va == br->bank[0].fp_va || br->bank[1].tp_va == br->bank[0].tp_va ||
+            br->bank[1].cnt_va == br->bank[0].cnt_va || br->bank[1].ss_va == br->bank[0].ss_va ||
+            br->bank[1].tcom_va == br->bank[0].tcom_va || br->bank[1].sparam_va == br->bank[0].sparam_va ||
+            br->bank[1].tids_va == br->bank[0].tids_va || br->bank[1].dids_va == br->bank[0].dids_va ||
+            br->bank[1].snap_va == br->bank[0].snap_va || br->bank[1].wt_desc_va != buf_va(rk, "wt_desc_b1") ||
+            br->bank[1].wt_desc_va == br->bank[0].wt_desc_va ||
+            rk->fp_host_b1.front[find_fp_idx("englook")] != buf_va(rk, "englook_b1") ||
+            rk->fp_host_b1.front[find_fp_idx("ctxtab")] != buf_va(rk, "ctxtab_b1")) {
+            if (!bad) set_err(err, err_cap, "rank %d invalid bank1 wiring", r);
+            bad++;
+        }
         for (int i = 0; i < C1_FP_COUNT; ++i) {
             uint64_t v = rk->fp_host.front[i];
             if (v == dummy || !ptr_is_known(ctx, r, ex, v)) {
                 if (!bad) set_err(err, err_cap, "rank %d bad fp.front[%s]=0x%llx", r, k_fp_names[i], (unsigned long long)v);
+                bad++;
+            }
+            uint64_t v1 = rk->fp_host_b1.front[i];
+            if (v1 == dummy || !ptr_is_known(ctx, r, ex, v1)) {
+                if (!bad) set_err(err, err_cap, "rank %d bad fp_b1.front[%s]=0x%llx", r, k_fp_names[i], (unsigned long long)v1);
                 bad++;
             }
         }
@@ -791,6 +883,11 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                 if (!bad) set_err(err, err_cap, "rank %d bad fp.attn[%s]=0x%llx", r, k_at_names[i], (unsigned long long)v);
                 bad++;
             }
+            uint64_t v1 = rk->fp_host_b1.attn[i];
+            if ((strcmp(k_at_names[i], "kv") != 0 && v1 == dummy) || !ptr_is_known(ctx, r, ex, v1)) {
+                if (!bad) set_err(err, err_cap, "rank %d bad fp_b1.attn[%s]=0x%llx", r, k_at_names[i], (unsigned long long)v1);
+                bad++;
+            }
         }
         for (int i = 0; i < C1_TP_COUNT; ++i) {
             uint64_t v = rk->tp_host.slot[i];
@@ -798,11 +895,21 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                 if (!bad) set_err(err, err_cap, "rank %d bad tp[%s]=0x%llx", r, k_tp_names[i], (unsigned long long)v);
                 bad++;
             }
+            uint64_t v1 = rk->tp_host_b1.slot[i];
+            if (v1 == dummy || !ptr_is_known(ctx, r, ex, v1)) {
+                if (!bad) set_err(err, err_cap, "rank %d bad tp_b1[%s]=0x%llx", r, k_tp_names[i], (unsigned long long)v1);
+                bad++;
+            }
         }
         for (int i = 0; i < C1_CTX_COUNT; ++i) {
             uint64_t v = rk->cx_host.slot[i];
             if ((strcmp(k_cx_names[i], "ring") != 0 && v == dummy) || !ptr_is_known(ctx, r, ex, v)) {
                 if (!bad) set_err(err, err_cap, "rank %d bad cx[%s]=0x%llx", r, k_cx_names[i], (unsigned long long)v);
+                bad++;
+            }
+            uint64_t v1 = rk->cx_host_b1.slot[i];
+            if ((strcmp(k_cx_names[i], "ring") != 0 && v1 == dummy) || !ptr_is_known(ctx, r, ex, v1)) {
+                if (!bad) set_err(err, err_cap, "rank %d bad cx_b1[%s]=0x%llx", r, k_cx_names[i], (unsigned long long)v1);
                 bad++;
             }
         }
@@ -843,6 +950,23 @@ int step1_gpu4_walk_tables(const Step1Gpu4Ctx *ctx, const Step1Gpu4ExtRank ext[S
                 } else if (!ptr_is_known(ctx, r, ex, v)) {
                     if (!bad) set_err(err, err_cap, "rank %d bad layer[%d][%s]=0x%llx", r, row, n, (unsigned long long)v);
                     bad++;
+                }
+                uint64_t v1 = rk->fp_host_b1.layer[row][i];
+                if (v1 == 0 && word_in_list(n, k_optzero)) continue;
+                if (step1_gpu4_min_layer_weight_bytes(l, i) > 0ull && v1 == dummy &&
+                    !word_in_list(n, "afnh afnl ahsc ahbs anw engw engws enggw")) {
+                    if (!bad) set_err(err, err_cap, "rank %d layer_b1[%d][%s] aliases dummy!", r, row, n);
+                    bad++;
+                } else if (!ptr_is_known(ctx, r, ex, v1)) {
+                    if (!bad) set_err(err, err_cap, "rank %d bad layer_b1[%d][%s]=0x%llx", r, row, n, (unsigned long long)v1);
+                    bad++;
+                }
+                if (word_in_list(n, "knsel ibound cplan wplan") && v != 0 && v != dummy && v1 == v) {
+                    /* Bank 1 must point to distinct per-step knsel/ibound/cplan/wplan whenever banked */
+                    if (strcmp(n, "knsel") != 0 || (l < (int)STEP1_BR_NL && layer_ratio(l) != 0)) {
+                        if (!bad) set_err(err, err_cap, "rank %d layer_b1[%d][%s] aliases bank0!", r, row, n);
+                        bad++;
+                    }
                 }
             }
         }
@@ -954,7 +1078,8 @@ static int gpu4_enqueue_wt_copy(void *vctx, int rank, uint64_t wt_desc_va) {
     if (!ctx->allow_peer_gpu_writes) return -1;
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
     if (rank < 0 || rank >= (int)STEP1_GPU4_RANKS) return -1;
-    if (wt_desc_va != (uint64_t)(uintptr_t)ctx->wt_kfd.rk[rank].wt_desc_va) return -1;
+    if (wt_desc_va != (uint64_t)(uintptr_t)ctx->wt_kfd.rk[rank].wt_desc_va &&
+        wt_desc_va != ctx->bridge_ranks[rank].bank[1].wt_desc_va) return -1;
     if (ctx->stream_dirty) { _mm_sfence(); ctx->stream_dirty = 0; }
     if (step1_wt_kfd_enqueue(&ctx->wt_kfd, rank, wt_desc_va) != 0) return -1;
     if (ctx->kfd.is_fatal && ctx->kfd.is_fatal(ctx->kfd_ctx) != 0) return -1;
@@ -1062,6 +1187,56 @@ static void populate_bridge_rank(Step1Gpu4Ctx *ctx, int r) {
     br->wt_desc_va  = (uint64_t)(uintptr_t)ctx->wt_kfd.rk[r].wt_desc_va;
     br->outsl_va    = buf_va(rk, "outsl");
     br->outh        = rk->outh;
+
+    /* Populate bank[0] (matching top-level VAs) and bank[1] (overlap prep double-buffer VAs) */
+    br->bank[0].cnt_va      = br->cnt_va;
+    br->bank[0].ss_va       = br->ss_va;
+    br->bank[0].tcom_va     = br->tcom_va;
+    br->bank[0].mbest_va    = br->mbest_va;
+    br->bank[0].fp_va       = br->fp_va;
+    br->bank[0].tp_va       = br->tp_va;
+    br->bank[0].tids_va     = br->tids_va;
+    br->bank[0].dids_va     = br->dids_va;
+    br->bank[0].sparam_va   = br->sparam_va;
+    br->bank[0].snap_va     = br->snap_va;
+    br->bank[0].kmeta_va    = br->kmeta_va;
+    br->bank[0].kvw_va      = br->kvw_va;
+    br->bank[0].ctx_kvw_va  = br->ctx_kvw_va;
+    br->bank[0].rpos_va     = br->rpos_va;
+    br->bank[0].ibound1_va  = br->ibound1_va;
+    br->bank[0].ibound2_va  = br->ibound2_va;
+    br->bank[0].cplan1_va   = br->cplan1_va;
+    br->bank[0].cplan2_va   = br->cplan2_va;
+    br->bank[0].wplan1_va   = br->wplan1_va;
+    br->bank[0].wplan2_va   = br->wplan2_va;
+    br->bank[0].ctx_rcos_va = br->ctx_rcos_va;
+    br->bank[0].ctx_rsin_va = br->ctx_rsin_va;
+    br->bank[0].wt_desc_va  = br->wt_desc_va;
+
+    br->bank[1].cnt_va      = buf_va(rk, "cnt_b1");
+    br->bank[1].ss_va       = buf_va(rk, "ss_b1");
+    br->bank[1].tcom_va     = buf_va(rk, "tcom_b1");
+    br->bank[1].mbest_va    = buf_va(rk, "mbest_b1");
+    br->bank[1].fp_va       = buf_va(rk, "fptab_b1");
+    br->bank[1].tp_va       = buf_va(rk, "tptab_b1");
+    br->bank[1].tids_va     = buf_va(rk, "tids_b1");
+    br->bank[1].dids_va     = buf_va(rk, "dids_b1");
+    br->bank[1].sparam_va   = buf_va(rk, "sparam_b1");
+    br->bank[1].snap_va     = buf_va(rk, "snapshot_b1");
+    br->bank[1].kmeta_va    = buf_va(rk, "kmeta_b1");
+    br->bank[1].kvw_va      = buf_va(rk, "kvw_b1");
+    br->bank[1].ctx_kvw_va  = buf_va(rk, "ctx_kvw_b1");
+    br->bank[1].rpos_va     = buf_va(rk, "rpos_b1");
+    br->bank[1].ibound1_va  = buf_va(rk, "ibound1_b1");
+    br->bank[1].ibound2_va  = buf_va(rk, "ibound2_b1");
+    br->bank[1].cplan1_va   = buf_va(rk, "cplan1_b1");
+    br->bank[1].cplan2_va   = buf_va(rk, "cplan2_b1");
+    br->bank[1].wplan1_va   = buf_va(rk, "wplan1_b1");
+    br->bank[1].wplan2_va   = buf_va(rk, "wplan2_b1");
+    br->bank[1].ctx_rcos_va = buf_va(rk, "ctx_rcos_b1");
+    br->bank[1].ctx_rsin_va = buf_va(rk, "ctx_rsin_b1");
+    br->bank[1].wt_desc_va  = buf_va(rk, "wt_desc_b1");
+    br->has_bank1           = 1;
 
     br->ring_swa.ring_num_slots = ctx->num_slots;
     br->ring_swa.step_slot      = 0u;

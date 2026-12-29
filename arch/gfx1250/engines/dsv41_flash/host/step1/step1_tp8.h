@@ -14,6 +14,9 @@
  *   start gate   tray 0 opens it after its doorbells. In the first DSV41_TP8_ACK_STEPS steps only when tray 1 has rung too.
  *   read-back    the CPU never reads receive memory after the start. A small copy launch behind the draft writes the STOP
  *                word, the step number, the drafts and, when asked for, all stamps to host memory. The wait is bounded.
+ *   overlap      during the draft both trays exchange the target tokens and input digest. Either may decline a late
+ *                preview for both. OVERLAP_PREP writes only inactive storage. EARLY_TOKENS also requires a target
+ *                STOP and epoch copy on every rank before delivery. Normal end-of-step validation still runs.
  *   hashes       after a step each tray sends a hash of its inputs and results. A difference stops both.
  *   watchdog     its own thread. When the main thread is stuck it sets the STOP words and tells the other tray.
  *   faults       the first error ends both servers. STOP words are written on all local ranks, nothing is tried again.
@@ -57,6 +60,8 @@ int  step1_tp8_attach(Step1Gpu4Ctx *g, Step1ServeBridge *b, Dsv41Serve *s, char 
 int  step1_tp8_ready(char *err, size_t cap);                       /* tests all links with a copy launch; both trays are loaded */
 
 /* one step */
+int  step1_tp8_target_copy(int rank);   /* after target + write-through, before draft */
+void step1_tp8_early_wait(uint64_t limit_ns);
 int  step1_tp8_before(int full);                                   /* behind the packets of a step: the status copy. full: also the stamps */
 int  step1_tp8_synced(int rc);                                     /* after the wait: STOP words and, if full, stamps and counters of all ranks */
 int  step1_tp8_get(int rank, void *dst, uint64_t va, size_t n);    /* from the last status copy; 1: not in it, -1: never by the CPU */

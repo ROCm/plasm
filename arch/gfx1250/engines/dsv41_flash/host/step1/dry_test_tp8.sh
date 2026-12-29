@@ -37,6 +37,34 @@ begin normal && { up "" "" || bad "did not start"; for k in 1 15 16 17 127 128 1
 begin lease && { up "DSV41_TP8_ACK_STEPS=4" "DSV41_TP8_ACK_STEPS=4" || bad "did not start"; ask one 300 1200; int 0; clean 0; want 0 '; 4 launches waited'
     python3 - $L.0.log <<< 'import re,sys; m = re.search(r"(\d+) iterations, (\d+) with a look", open(sys.argv[1]).read()); d = re.search(r"total: (\d+) steps", open(sys.argv[1]).read()); assert int(m[1]) - int(m[2]) > int(d[1]) * 0.8, m[0]' || bad "steps waited for messages"; end; }
 begin turns && { up "" "" || bad "did not start"; ask turns 6; int 0; clean 0; for t in 0 1; do want $t 'streams, [1-9][0-9]* radix resumes'; done; end; }
+# Early delivery uses a separate target status ticket. Prep-only has no extra packet.
+for a in early prep overlap; do
+    begin "$a" && {
+        E="DSV41_STEP1_EARLY_TOKENS=1 DSV41_DRY_STEP1_DRAFT_US=500"
+        case "$a" in
+            prep) E="DSV41_STEP1_OVERLAP_PREP=1";;
+            overlap) E="$E DSV41_STEP1_OVERLAP_PREP=1";;
+        esac
+        up "$E" "$E" || bad "did not start"
+        ask one 100 200; ask turns 3; ask eos 1; int 0; clean 0
+        for t in 0 1; do
+            want $t 'step hashes compared, all equal'
+            if [ "$a" != prep ]; then want $t 'early tokens: [1-9][0-9]* steps'; else none $t 'early tokens: '; fi
+            if [ "$a" != early ]; then want $t 'overlap_prep on .*hits [1-9]'; fi
+        done
+        end
+    }
+done
+E="DSV41_STEP1_EARLY_TOKENS=1 DSV41_STEP1_OVERLAP_PREP=1"
+begin early_miss && { up "$E" "$E DSV41_DRY_TP8_EARLY_MISS=1" || bad "did not start"; ask one 100 90; int 0; clean 0
+    for t in 0 1; do want $t 'early tokens: 0 steps, [1-9]'; want $t 'step hashes compared, all equal'; done; end; }
+begin early_skew && { up "$E" "$E DSV41_DRY_TP8_EARLY_SKEW=1" || bad "did not start"; ask broken; clean 1
+    want 0 'early target tokens differ'; end; }
+begin prep_skew && { up "$E" "$E DSV41_DRY_TP8_PREP_SKEW=1" || bad "did not start"; ask broken; clean 1
+    want 0 'early target input mismatch'; end; }
+begin early_stop && { up "$E" "$E DSV41_DRY_STEP1_FAULT=stop:20" || bad "did not start"; ask broken; clean 1
+    want 1 'invalid early target result or STOP'; end; }
+
 begin endtoken && { up "" "" || bad "did not start"; ask eos 1; ask one 90 40; int 0; clean 0; end; }
 begin cancel && { up "" "" || bad "did not start"; ask cancel 200 25; ask cancel 90 1; ask cancel 1200 60; int 0; clean 0; want 0 'step hashes compared, all equal'; end; }
 begin queue && { up "DSV41_FIFO_SKIP=1" "" || bad "did not start"; ask queued; ask partial; PLEN=100 GEN=60 timeout 90 python3 dry_client.py $((P + 1)) 4 >> $L.client 2>&1 || bad "four at once"; int 0; clean 0; want 0 'step hashes compared, all equal'; end; }
@@ -67,7 +95,7 @@ begin refuse && { P=$((P + 2)); PID=()
     ed() { sed "$1" $SET > $L.set; sed -i "s#^\(registry [0-9a-f]* \)\([^/]\)#\1$(dirname $(realpath $SET))/\2#" $L.set; echo DSV41_STEP1_SET=$(realpath $L.set); }
     no 'starts only with --run-tp8-tray' "" ""; no 'bad --run-tp8-tray' "" "--run-tp8-tray 2"; no 'unset it' "ROCR_VISIBLE_DEVICES=0" "--run-tp8-tray 0"
     no 'requires DSV41_STEP1=1' "DSV41_STEP1=0 DSV41_STEP1_WIDEN_ACTIVE=0" "--run-tp8-tray 0 --step1-rot 0,0,0,0" 2
-    no 'EARLY_TOKENS=1 is not supported' "DSV41_STEP1_EARLY_TOKENS=1" "--run-tp8-tray 0"
+    no 'EARLY_TOKENS is 0 or 1' "DSV41_STEP1_EARLY_TOKENS=2" "--run-tp8-tray 0"
     no 'no line r3_draft' "$(ed '/^r3_draft/d')" "--check-only 1"; no 'no line registry' "$(ed '/^registry/d')" "--check-only 1"
     no 'have the same object' "$(ed 's#^r1_target .*#r1_target '"$(awk '$1=="r0_target"{print $2, $3}' $SET)"'#')" "--check-only 1"
     X=$(awk '$1=="r5_target"{print $2, $3}' $SET); Y=$(awk '$1=="r6_target"{print $2, $3}' $SET)
