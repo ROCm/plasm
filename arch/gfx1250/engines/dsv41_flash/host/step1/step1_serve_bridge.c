@@ -1103,7 +1103,9 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
         b->in_flight.n_pages        = req->n_pages;
         b->in_flight.vocab_size     = req->vocab_size;
         b->in_flight.al             = al;
-        b->in_flight.forced         = forced;
+        /* early_forced checks this verdict. Only the next bank needs the next width.
+         * A hit still validates its position and width against the actual next call. */
+        b->in_flight.forced         = (al && req->next_forced) ? req->next_forced : forced;
         memcpy(b->in_flight.snap, snap, sizeof(snap));
         b->in_flight.draft_rope_cos = req->draft_rope_cos;
         b->in_flight.draft_rope_sin = req->draft_rope_sin;

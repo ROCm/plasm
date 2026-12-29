@@ -52,6 +52,13 @@ def check(ids, gen, name, eos=False, want_n=None):
 
 if mode == "one":
     check(prompt(arg[0], 1 + arg[0] % 13), arg[1], "one")
+elif mode == "synthetic":
+    # Forced accepts can include incorrect draft tokens. Compare to the
+    # identical synthetic request with preparation disabled instead.
+    got, done = read(send(prompt(arg[0], 1 + arg[0] % 13), arg[1]))
+    if not done or len(got) != arg[1] or any(t < 0 or t >= V for t in got):
+        sys.exit(f"synthetic: invalid stream, {len(got)} tokens, done {done}")
+    print(*got)
 elif mode == "turns":
     ids = prompt(150, 20)
     for k in range(arg[0]):

@@ -174,6 +174,7 @@ typedef struct {
     Step1PagedComp  paged_comp[STEP1_BR_RANKS];
     const uint32_t *compressed_lut;
     uint32_t        vocab_size;
+    uint32_t        next_forced; /* synthetic width at seq_len + forced for overlap, 0 if unknown */
     const float    *draft_rope_cos; /* [max_pos][32] f32 (required when run_draft == 1) */
     const float    *draft_rope_sin; /* [max_pos][32] f32 (required when run_draft == 1) */
 } Step1BridgeReq;

@@ -654,7 +654,7 @@ static void test_hand_over_copy(void) {
 /* Host Step A unit tests: (1) 20-step bit-exact equivalence + bank toggle + post-sync byte drop,
  * (2) disjoint-bank isolation during draft, (3) EOS / request-switch abort, (4) page-boundary crossing
  * with lazy page allocation, (5) drop/evict/mark_obj_changed/4096-step invalidation, (6) missed early tokens. */
-static void test_overlap_prep(void) {
+static void test_overlap_prep(uint32_t al) {
     static Step1ServeBridge b_ref, b_ov;
     static MockCtx m_ref, m_ov;
     static uint32_t bt_a[128], bt_b[128];
@@ -695,8 +695,14 @@ static void test_overlap_prep(void) {
             m_ref.put_bytes = m_ov.put_bytes = 0;
             m_ref.zero_calls = m_ov.zero_calls = 0;
         }
-        assert(step1_serve_bridge_step(&b_ref, &rq_ref, &rs_ref, &why) == 0);
-        assert(step1_serve_bridge_step(&b_ov,  &rq_ov,  &rs_ov,  &why) == 0);
+        /* Alternate pairs of synthetic widths so both changes and repeats occur. */
+        const uint32_t forced = al ? (st % 4 < 2 ? 3u : 4u) : 0u;
+        if (al) {
+            m_ref.force_acc = m_ov.force_acc = forced;
+            rq_ov.next_forced = (st + 1) % 4 < 2 ? 3u : 4u;
+        }
+        assert(step1_bridge_run(&b_ref, &rq_ref, &rs_ref, &why, al, forced) == 0);
+        assert(step1_bridge_run(&b_ov,  &rq_ov,  &rs_ov,  &why, al, forced) == 0);
         assert(memcmp(&rs_ref, &rs_ov, sizeof(rs_ref)) == 0);
         /* Active bank inputs must match reference byte-for-byte */
         const uint32_t bk = b_ov.cur_bank & 1u;
@@ -740,6 +746,11 @@ static void test_overlap_prep(void) {
     assert(b_ov.overlap_wt_hits > 0u && b_ov.overlap_wt_hits < 19u); /* page crossings skip pre-wt cleanly */
     assert(ov_zeros_after0 == 0u && ref_zeros_after0 == 19u * 12u);  /* 0 post-sync zeroes vs 228! */
     assert(ov_bytes_after0 * 4u < ref_bytes_after0);                 /* >4x drop in post-sync put bytes + 100% of 42KB/rank zeros hidden */
+
+    if (al) {
+        puts("PASS synthetic overlap (3/3/4/4, 19 hits, exact bank inputs)");
+        return;
+    }
 
     /* (3) EOS / request-switch abort: prepped for req 777, next step runs req 888 on slot 1 */
     assert(b_ov.prepped.valid == 1);
@@ -859,7 +870,8 @@ int main(void) {
     test_handoff_vocab();
     test_early_look();
     test_hand_over_copy();
-    test_overlap_prep();
+    test_overlap_prep(351);
+    test_overlap_prep(0);
     free(g_rope);
     printf("test_step1_bridge: PASS\n");
     return 0;

@@ -56,6 +56,23 @@ for a in early prep overlap; do
     }
 done
 E="DSV41_STEP1_EARLY_TOKENS=1 DSV41_STEP1_OVERLAP_PREP=1"
+begin synth_overlap && {
+    for a in ref prep; do
+        EV="DSV41_STEP1_EARLY_TOKENS=1 DSV41_DRY_STEP1_DRAFT_US=500"
+        [ "$a" = prep ] && EV="$EV DSV41_STEP1_OVERLAP_PREP=1"
+        up "$EV" "$EV" "--synthetic-al 3.51" "--synthetic-al 3.51" || bad "did not start"
+        ask synthetic 100 1500; int 0; clean 0
+        for t in 0 1; do
+            want $t 'step hashes compared, all equal'
+            if [ "$a" = prep ]; then
+                want $t 'overlap_prep on .*hits [34][0-9]{2}, aborts [0-9],'
+            fi
+            cp "$L.$t.log" "$L.$a.$t.log"
+        done
+    done
+    [ "$(sort -u "$L.client" | wc -l)" = 1 ] && [ "$(wc -l < "$L.client")" = 2 ] || bad "synthetic streams differ"
+    end
+}
 begin early_miss && { up "$E" "$E DSV41_DRY_TP8_EARLY_MISS=1" || bad "did not start"; ask one 100 90; int 0; clean 0
     for t in 0 1; do want $t 'early tokens: 0 steps, [1-9]'; want $t 'step hashes compared, all equal'; done; end; }
 begin early_skew && { up "$E" "$E DSV41_DRY_TP8_EARLY_SKEW=1" || bad "did not start"; ask broken; clean 1
