@@ -24,6 +24,8 @@ extern qwen4_stq_forward_b1
 extern qwen4_stq_mtp_step
 extern qwen4_stq_verify_b4
 extern qwen4_stq_commit_slot
+extern qwen4_stq_prof_mark
+extern qwen4_stq_prof_acc
 extern tok_encode_raw
 extern tok_encode_chat_prompt
 extern tok_print
@@ -36,6 +38,8 @@ extern g_vram_weights_bytes
 extern g_total_gpu_bytes
 extern g_ctx_max_seq
 extern g_tok_im_end
+extern g_profile
+extern g_prof_ns
 
 %define MAX_PROMPT_FILE_BYTES   (16 * 1024 * 1024)
 
@@ -54,6 +58,7 @@ s_opt_nopf:         db '--no-prefill',0
 s_opt_noscr:        db '--no-head-screen',0
 s_opt_printids:     db '--print-ids',0
 s_opt_igeos:        db '--ignore-eos',0
+s_opt_prof:         db '--profile',0
 s_opt_help:         db '--help',0
 s_opt_h:            db '-h',0
 
@@ -100,6 +105,33 @@ m_st_nl:            db 10,0
 m_br_l:             db '[',0
 m_br_r:             db ']',0
 
+m_pr_pf_hdr:        db '[QWEN4-STQ] PROF_PF_MS ',0
+m_pr_dec_hdr:       db '[QWEN4-STQ] PROF_DEC_MS ',0
+m_pr_0:             db 'embed=',0
+m_pr_1:             db ' ple_io=',0
+m_pr_2:             db ' ple_gpu=',0
+m_pr_3:             db ' hc=',0
+m_pr_4:             db ' gdn_proj=',0
+m_pr_5:             db ' gdn_core=',0
+m_pr_6:             db ' qsa_proj=',0
+m_pr_7:             db ' qsa_core=',0
+m_pr_8:             db ' rtr_prep=',0
+m_pr_9:             db ' moe_gu=',0
+m_pr_10:            db ' moe_dn=',0
+m_pr_11:            db ' shexp=',0
+m_pr_12:            db ' mtp=',0
+m_pr_13:            db ' lm_head=',0
+m_pr_22:            db ' rtr_sh=',0
+m_pr_26:            db ' mtp_step=',0
+m_pr_27:            db ' commit=',0
+
+align 8
+prof_names:
+    dq m_pr_0, m_pr_1, m_pr_2, m_pr_3, m_pr_4, m_pr_5, m_pr_6, m_pr_7
+    dq m_pr_8, m_pr_9, m_pr_10, m_pr_11, m_pr_12, m_pr_13
+    dq m_pr_0, m_pr_1, m_pr_2, m_pr_3, m_pr_4, m_pr_5, m_pr_6, m_pr_7
+    dq m_pr_22, m_pr_9, m_pr_10, m_pr_13, m_pr_26, m_pr_27
+
 section .bss
 align 16
 opt_model:          resq 1
@@ -109,6 +141,8 @@ opt_pids:           resq 1
 opt_chat:           resd 1
 opt_max_tok:        resd 1
 opt_max_seq:        resd 1
+global g_opt_mtp
+g_opt_mtp:
 opt_mtp:            resd 1
 opt_mtp_depth:      resd 1
 opt_no_pf:          resd 1
@@ -412,6 +446,7 @@ _start:
     mov dword [opt_head_screen], 1
     mov dword [opt_print_ids], 0
     mov dword [opt_ignore_eos], 0
+    mov dword [g_profile], 0
 
     ; Parse argv[1..argc-1]
     mov rbx, 1
@@ -591,8 +626,17 @@ _start:
     lea rsi, [s_opt_igeos]
     call str_eq
     test eax, eax
-    jz .arg_next
+    jz .chk_prof
     mov dword [opt_ignore_eos], 1
+    jmp .arg_next
+
+.chk_prof:
+    mov rdi, r14
+    lea rsi, [s_opt_prof]
+    call str_eq
+    test eax, eax
+    jz .arg_next
+    mov dword [g_profile], 1
 
 .arg_next:
     inc rbx
@@ -908,8 +952,26 @@ _start:
     mov rdx, [g_state]
     add rdx, ACT_H_MTP
 .drf_go:
+    cmp dword [g_profile], 0
+    je .drf_no_pm
+    push rdi
+    push rsi
+    push rdx
+    call qwen4_stq_prof_mark
+    pop rdx
+    pop rsi
+    pop rdi
+.drf_no_pm:
     mov ecx, 1
     call qwen4_stq_mtp_step
+    cmp dword [g_profile], 0
+    je .drf_no_pa
+    push rax
+    mov edi, PROF_DEC_MTP_STEP
+    xor esi, esi
+    call qwen4_stq_prof_acc
+    pop rax
+.drf_no_pa:
     mov [batch_toks + r13 * 4 + 4], eax
     mov rcx, [tok_hist]
     lea edx, [r14d + r13d + 1]
@@ -943,8 +1005,18 @@ _start:
     add [mtp_accepted], rax
 
     ; Commit recurrent state slot for k accepted drafts
+    cmp dword [g_profile], 0
+    je .cm_no_pm
+    call qwen4_stq_prof_mark
+.cm_no_pm:
     mov edi, ebx
     call qwen4_stq_commit_slot
+    cmp dword [g_profile], 0
+    je .cm_no_pa
+    mov edi, PROF_DEC_COMMIT
+    xor esi, esi
+    call qwen4_stq_prof_acc
+.cm_no_pa:
 
     ; Emit accepted draft tokens d_1 .. d_k
     xor r13d, r13d
@@ -990,8 +1062,23 @@ _start:
     add rax, [g_state]
     add rax, ACT_H_TRUNK
     mov rdx, rax
+    cmp dword [g_profile], 0
+    je .cu_no_pm
+    push rdi
+    push rsi
+    push rdx
+    call qwen4_stq_prof_mark
+    pop rdx
+    pop rsi
+    pop rdi
+.cu_no_pm:
     xor ecx, ecx
     call qwen4_stq_mtp_step
+    cmp dword [g_profile], 0
+    je .skip_kv_catchup
+    mov edi, PROF_DEC_MTP_STEP
+    xor esi, esi
+    call qwen4_stq_prof_acc
 .skip_kv_catchup:
     ; Next round's Draft 1 uses exact trunk hidden state ACT_H_TRUNK[k]
     mov rax, rbx
@@ -1161,6 +1248,51 @@ _start:
 
     lea rdi, [m_st_nl]
     call print_stderr
+
+    cmp dword [g_profile], 0
+    je .prof_done
+    lea rdi, [m_pr_pf_hdr]
+    call print_stderr
+    xor r12d, r12d
+.pr_pf_lp:
+    lea rax, [prof_names]
+    mov rdi, [rax + r12 * 8]
+    call print_stderr
+    lea rax, [g_prof_ns]
+    mov rax, [rax + r12 * 8]
+    xor edx, edx
+    mov rcx, 10000
+    div rcx                         ; ms * 100
+    mov edi, 2
+    mov rsi, rax
+    call print_fixed2_fd
+    inc r12d
+    cmp r12d, 14
+    jb .pr_pf_lp
+    lea rdi, [m_st_nl]
+    call print_stderr
+
+    lea rdi, [m_pr_dec_hdr]
+    call print_stderr
+    mov r12d, 14
+.pr_dec_lp:
+    lea rax, [prof_names]
+    mov rdi, [rax + r12 * 8]
+    call print_stderr
+    lea rax, [g_prof_ns]
+    mov rax, [rax + r12 * 8]
+    xor edx, edx
+    mov rcx, 10000
+    div rcx
+    mov edi, 2
+    mov rsi, rax
+    call print_fixed2_fd
+    inc r12d
+    cmp r12d, PROF_COUNT
+    jb .pr_dec_lp
+    lea rdi, [m_st_nl]
+    call print_stderr
+.prof_done:
 
     xor edi, edi
     mov eax, SYS_exit_group

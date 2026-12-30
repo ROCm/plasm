@@ -41,6 +41,19 @@ extern kfd_print_hex64
 %define MAX_EXP_GROUPS          16
 %define MAX_PLE_FILES           32
 %define MAX_PLE_SHARDS          128
+%define PLE_CACHE_ROWS          65536
+%define PLE_CACHE_MASK          65535
+%define PLE_URING_ENTRIES       256
+%define PLE_WAVE_MAX            256
+%define PLE_BATCH_BUF_SZ        0x40000     ; 256 KiB (supports up to 512 toks x 16 heads)
+%define PLE_OFF_ROW_ID          0x00000     ; u64[8192] (64 KiB)
+%define PLE_OFF_OUT_PTR         0x10000     ; u64[8192] (64 KiB)
+%define PLE_OFF_MISS_IDX        0x20000     ; u32[8192] (32 KiB)
+%define PLE_OFF_UNIQ_ROW        0x28000     ; u64[256]  (2 KiB)
+%define PLE_OFF_UNIQ_SLOT       0x28800     ; u64[256]  (2 KiB)
+%define PLE_OFF_UNIQ_FD         0x29000     ; u32[256]  (1 KiB)
+%define PLE_OFF_UNIQ_OFF        0x29400     ; u64[256]  (2 KiB)
+%define PLE_OFF_RAW_IO          0x2A000     ; 256 * 256B (64 KiB, ends 0x3A000)
 
 ; Safetensors dtype codes
 %define DTYPE_F32               0
@@ -311,6 +324,24 @@ ple_fds:                resd MAX_PLE_FILES
 ple_shard_fd:           resd MAX_PLE_SHARDS
 ple_shard_off:          resq MAX_PLE_SHARDS
 
+; PLE RowCache (65536 direct-mapped BF16 rows) + io_uring (QD=256) state
+ple_cache_keys:         resq 1
+ple_cache_vals:         resq 1
+ple_batch_buf:          resq 1
+ple_uring_fd:           resd 1
+ple_uring_sq_mask:      resd 1
+ple_uring_cq_mask:      resd 1
+ple_uring_pad:          resd 1
+ple_uring_sq_ring:      resq 1
+ple_uring_cq_ring:      resq 1
+ple_uring_sqes:         resq 1
+ple_uring_sq_head:      resq 1
+ple_uring_sq_tail:      resq 1
+ple_uring_sq_array:     resq 1
+ple_uring_cq_head:      resq 1
+ple_uring_cq_tail:      resq 1
+ple_uring_cqes:         resq 1
+
 ; Temporary staging tables used during load
 mt_slots:               resb MT_TOTAL_SLOTS * MtSlot_size
 exp_grps:               resb MAX_EXP_GROUPS * ExpGrp_size
@@ -334,6 +365,7 @@ section .text
 global qwen4_stq_load_model
 global qwen4_stq_embed_token
 global qwen4_stq_ple_lookup
+global qwen4_stq_ple_lookup_batch
 global qwen4_stq_spec1_params
 
 ; ============================================================================
@@ -3258,18 +3290,45 @@ finalize_model_trunk:
     push r14
     push r15
 
-    ; 1. Host embed_tokens pointers
+    ; 1. Host embed_tokens pointers (MADV_WILLNEED eliminates first-prompt page-fault stalls)
     lea rax, [mt_slots + (MT_GLOBAL_BASE + 0) * MtSlot_size]
     mov rdx, [rax + MtSlot.w_ptr]
     test rdx, rdx
     jz .missing
     mov [emb_w_ptr], rdx
-    mov rdx, [rax + MtSlot.s_ptr]
-    mov [emb_s_ptr], rdx
-    mov rdx, [rax + MtSlot.b_ptr]
-    mov [emb_b_ptr], rdx
-    mov edx, [rax + MtSlot.s_dtype]
-    mov [emb_s_dtype], edx
+    mov rcx, [rax + MtSlot.w_bytes]
+    mov r8, [rax + MtSlot.s_ptr]
+    mov [emb_s_ptr], r8
+    mov r8, [rax + MtSlot.b_ptr]
+    mov [emb_b_ptr], r8
+    mov r8d, [rax + MtSlot.s_dtype]
+    mov [emb_s_dtype], r8d
+    mov rdi, rdx
+    and rdi, ~4095
+    sub rdx, rdi
+    lea rsi, [rcx + rdx]
+    mov edx, MADV_WILLNEED
+    mov eax, SYS_madvise
+    syscall
+    mov rdx, [emb_s_ptr]
+    test rdx, rdx
+    jz .no_emb_sb_madv
+    mov rdi, rdx
+    and rdi, ~4095
+    mov rsi, (Q4_N_VOCAB * 64 + 4096)
+    mov edx, MADV_WILLNEED
+    mov eax, SYS_madvise
+    syscall
+    mov rdx, [emb_b_ptr]
+    test rdx, rdx
+    jz .no_emb_sb_madv
+    mov rdi, rdx
+    and rdi, ~4095
+    mov rsi, (Q4_N_VOCAB * 64 + 4096)
+    mov edx, MADV_WILLNEED
+    mov eax, SYS_madvise
+    syscall
+.no_emb_sb_madv:
 
     ; 2. Global out_hc_mixer
     lea rax, [mt_slots + (MT_GLOBAL_BASE + 1) * MtSlot_size]
@@ -4431,12 +4490,183 @@ load_ngram_shards:
 .done:
     cmp dword [ple_n_shards_found], MAX_PLE_SHARDS
     jne .err
+    call ple_cache_uring_init
     pop r13
     pop r12
     pop rbx
     ret
 .err:
     mov rdi, 0x5120
+    jmp loader_fatal
+
+; ============================================================================
+; Internal: ple_cache_uring_init()
+; Allocates 65K-row direct-mapped BF16 RowCache, 256 KiB batch scratch, and
+; sets up a 256-entry io_uring (with transparent pread64 fallback on failure).
+; ============================================================================
+ple_cache_uring_init:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 128                    ; struct io_uring_params (120 bytes)
+    mov dword [ple_uring_fd], -1
+
+    ; 1. Allocate RowCache: keys u64[65536] (512 KiB) + vals bf16[65536][128] (16 MiB)
+    xor edi, edi
+    mov rsi, (PLE_CACHE_ROWS * 8 + PLE_CACHE_ROWS * 256)
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .err_alloc
+    mov [ple_cache_keys], rax
+    lea rdx, [rax + PLE_CACHE_ROWS * 8]
+    mov [ple_cache_vals], rdx
+
+    ; Fill cache keys with empty sentinel (-1)
+    mov rdi, rax
+    mov rax, -1
+    mov ecx, PLE_CACHE_ROWS
+    rep stosq
+
+    ; 2. Allocate 256 KiB batch buffer
+    xor edi, edi
+    mov rsi, PLE_BATCH_BUF_SZ
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .err_alloc
+    mov [ple_batch_buf], rax
+
+    ; 3. Best-effort io_uring_setup(256)
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 16
+    rep stosq
+
+    mov eax, SYS_io_uring_setup
+    mov edi, PLE_URING_ENTRIES
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .no_uring
+    mov r12d, eax
+    mov [ple_uring_fd], r12d
+
+    ; sring_sz = sq_off.array + sq_entries * 4
+    mov eax, [rsp + 0x40]
+    mov ecx, [rsp + 0x00]
+    shl rcx, 2
+    add rax, rcx
+    mov r13, rax
+
+    ; cring_sz = cq_off.cqes + cq_entries * 16
+    mov eax, [rsp + 0x64]
+    mov ecx, [rsp + 0x04]
+    shl rcx, 4
+    add rax, rcx
+    test dword [rsp + 0x14], 1      ; IORING_FEAT_SINGLE_MMAP
+    jz .dual_sz
+    cmp rax, r13
+    cmova r13, rax
+.dual_sz:
+    mov eax, SYS_mmap
+    xor edi, edi
+    mov rsi, r13
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_SHARED | MAP_POPULATE
+    mov r8d, r12d
+    mov r9, IORING_OFF_SQ_RING
+    syscall
+    cmp rax, -4095
+    jae .fail_uring
+    mov [ple_uring_sq_ring], rax
+    mov rcx, rax
+
+    mov eax, [rsp + 0x28]
+    lea rdx, [rcx + rax]
+    mov [ple_uring_sq_head], rdx
+    mov eax, [rsp + 0x2C]
+    lea rdx, [rcx + rax]
+    mov [ple_uring_sq_tail], rdx
+    mov eax, [rsp + 0x30]
+    mov edx, [rcx + rax]
+    mov [ple_uring_sq_mask], edx
+    mov eax, [rsp + 0x40]
+    lea rdx, [rcx + rax]
+    mov [ple_uring_sq_array], rdx
+
+    test dword [rsp + 0x14], 1
+    jnz .cq_shared
+    mov eax, [rsp + 0x64]
+    mov r8d, [rsp + 0x04]
+    shl r8, 4
+    add rax, r8
+    mov rsi, rax
+    mov eax, SYS_mmap
+    xor edi, edi
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_SHARED | MAP_POPULATE
+    mov r8d, r12d
+    mov r9, IORING_OFF_CQ_RING
+    syscall
+    cmp rax, -4095
+    jae .fail_uring
+    mov [ple_uring_cq_ring], rax
+    mov rcx, rax
+    jmp .cq_ptrs
+.cq_shared:
+    mov qword [ple_uring_cq_ring], 0
+    mov rcx, [ple_uring_sq_ring]
+.cq_ptrs:
+    mov eax, [rsp + 0x50]
+    lea rdx, [rcx + rax]
+    mov [ple_uring_cq_head], rdx
+    mov eax, [rsp + 0x54]
+    lea rdx, [rcx + rax]
+    mov [ple_uring_cq_tail], rdx
+    mov eax, [rsp + 0x58]
+    mov edx, [rcx + rax]
+    mov [ple_uring_cq_mask], edx
+    mov eax, [rsp + 0x64]
+    lea rdx, [rcx + rax]
+    mov [ple_uring_cqes], rdx
+
+    mov esi, [rsp + 0x00]
+    shl rsi, 6
+    mov eax, SYS_mmap
+    xor edi, edi
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_SHARED | MAP_POPULATE
+    mov r8d, r12d
+    mov r9, IORING_OFF_SQES
+    syscall
+    cmp rax, -4095
+    jae .fail_uring
+    mov [ple_uring_sqes], rax
+    jmp .done_init
+
+.fail_uring:
+    mov edi, [ple_uring_fd]
+    mov eax, SYS_close
+    syscall
+    mov dword [ple_uring_fd], -1
+.no_uring:
+.done_init:
+    add rsp, 128
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.err_alloc:
+    mov rdi, 0x5122
     jmp loader_fatal
 
 ; ============================================================================
@@ -4619,18 +4849,23 @@ qwen4_stq_embed_token:
     vmovd xmm7, edi
     vcvtph2ps xmm7, xmm7
 .sb_ok:
+    shufps xmm6, xmm6, 0
+    shufps xmm7, xmm7, 0
+    pxor xmm5, xmm5
     mov rax, rcx
     shl rax, 6                      ; g * 64
     push rcx
     xor ecx, ecx
 .e_lp:
-    movzx edi, byte [r8 + rax]
-    cvtsi2ss xmm0, edi
-    mulss xmm0, xmm6
-    addss xmm0, xmm7
-    movss [rsi + rax * 4], xmm0
-    inc rax
-    inc ecx
+    movd xmm0, [r8 + rax]           ; 4 u8 bytes
+    punpcklbw xmm0, xmm5            ; 4 u16
+    punpcklwd xmm0, xmm5            ; 4 u32
+    cvtdq2ps xmm0, xmm0             ; 4 f32
+    mulps xmm0, xmm6
+    addps xmm0, xmm7
+    movups [rsi + rax * 4], xmm0    ; 16-byte coalesced store
+    add rax, 4
+    add ecx, 4
     cmp ecx, 64
     jb .e_lp
     pop rcx
@@ -4640,22 +4875,291 @@ qwen4_stq_embed_token:
     ret
 
 ; ============================================================================
-; qwen4_stq_ple_lookup(rdi = tok_hist_u32, esi = pos, rdx = dst_f32_2048)
-; Computes 16 n-gram hashed row IDs and pread64s BF16 rows from 128 shards.
+; Internal: ple_pread256_exact(edi = fd, rsi = buf, rdx = file_off)
 ; ============================================================================
-qwen4_stq_ple_lookup:
+ple_pread256_exact:
     push rbx
     push r12
     push r13
     push r14
-    push r15
+    mov ebx, edi
+    mov r12, rsi
+    mov r13d, 256
+    mov r14, rdx
+.lp:
+    test r13d, r13d
+    jz .ok
+    mov edi, ebx
+    mov rsi, r12
+    mov edx, r13d
+    mov r10, r14
+    mov eax, SYS_pread64
+    syscall
+    cmp rax, 0
+    jg .adv
+    cmp rax, -EINTR
+    je .lp
+    mov rdi, 0x5121
+    jmp loader_fatal
+.adv:
+    add r12, rax
+    add r14, rax
+    sub r13d, eax
+    jmp .lp
+.ok:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
 
-    mov r12, rdx                    ; dst_f32_2048
-    mov eax, [rdi + rsi * 4]        ; tok[pos]
-    mov r8d, eax
+; ============================================================================
+; Internal: ple_cvt_bf16_f32(rdi = dst_f32_512, rsi = src_bf16_256)
+; Converts 128 BF16 elements (256B) to 128 F32 elements (512B).
+; ============================================================================
+ple_cvt_bf16_f32:
+    pxor xmm5, xmm5
+    xor ecx, ecx
+.lp:
+    movq xmm0, [rsi + rcx * 2]
+    movdqa xmm1, xmm5
+    punpcklwd xmm1, xmm0
+    movups [rdi + rcx * 4], xmm1
+    add ecx, 4
+    cmp ecx, 128
+    jb .lp
+    ret
+
+; ============================================================================
+; Internal: ple_uring_push_read(edi = fd, rsi = buf, rdx = off, rcx = udata)
+; Enqueues one 256-byte IORING_OP_READ SQE.
+; ============================================================================
+ple_uring_push_read:
+    mov r9, [ple_uring_sq_tail]
+    mov eax, [r9]
+    mov r10d, eax
+    and r10d, [ple_uring_sq_mask]
+    mov r11, [ple_uring_sq_array]
+    mov [r11 + r10 * 4], r10d
+    mov r11, r10
+    shl r11, 6
+    add r11, [ple_uring_sqes]
+    mov qword [r11 + 0x00], 0
+    mov qword [r11 + 0x08], 0
+    mov qword [r11 + 0x10], 0
+    mov qword [r11 + 0x18], 0
+    mov qword [r11 + 0x20], 0
+    mov qword [r11 + 0x28], 0
+    mov qword [r11 + 0x30], 0
+    mov qword [r11 + 0x38], 0
+    mov byte [r11 + 0x00], IORING_OP_READ
+    mov [r11 + 0x04], edi           ; fd
+    mov [r11 + 0x08], rdx           ; off
+    mov [r11 + 0x10], rsi           ; addr
+    mov dword [r11 + 0x18], 256     ; len
+    mov [r11 + 0x20], rcx           ; user_data
+    sfence
+    inc eax
+    mov [r9], eax
+    ret
+
+; ============================================================================
+; Internal: ple_flush_wave(edi = n_wave, esi = wave_start, edx = wave_end)
+; Submits up to 256 unique 256B PLE reads in one io_uring_enter (or pread64),
+; populates RowCache, and converts into every matching miss in [wave_start..wave_end).
+; ============================================================================
+ple_flush_wave:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+    mov [rsp + 0], edi              ; n_wave
+    mov [rsp + 4], esi              ; wave_start
+    mov [rsp + 8], edx              ; wave_end
+    mov r12, [ple_batch_buf]
+
+    cmp dword [ple_uring_fd], 0
+    jl .fallback_pread
+
+    ; Enqueue n_wave SQEs
+    xor r13d, r13d
+.sq_lp:
+    cmp r13d, [rsp + 0]
+    jae .sq_submit
+    mov edi, [r12 + PLE_OFF_UNIQ_FD + r13 * 4]
+    mov rsi, r13
+    shl rsi, 8
+    lea rsi, [r12 + PLE_OFF_RAW_IO + rsi]
+    mov rdx, [r12 + PLE_OFF_UNIQ_OFF + r13 * 8]
+    mov rcx, r13
+    call ple_uring_push_read
+    inc r13d
+    jmp .sq_lp
+
+.sq_submit:
+    mov r13d, [rsp + 0]             ; total_sqes
+    mov r14d, r13d                  ; to_submit
+    xor r15d, r15d                  ; reaped
+.enter_lp:
+    mov edx, r13d
+    sub edx, r15d                   ; min_complete
+    jz .scatter_all
+    mov eax, SYS_io_uring_enter
+    mov edi, [ple_uring_fd]
+    mov esi, r14d
+    mov r10d, IORING_ENTER_GETEVENTS
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -EINTR
+    je .enter_lp
+    test rax, rax
+    js .fallback_pread
+    xor r14d, r14d
+
+    mov r8, [ple_uring_cq_head]
+    mov r9, [ple_uring_cq_tail]
+    mov ecx, [r8]
+    mov edx, [r9]
+    lfence
+.cqe_lp:
+    cmp ecx, edx
+    je .cqe_done
+    mov eax, ecx
+    and eax, [ple_uring_cq_mask]
+    shl rax, 4
+    add rax, [ple_uring_cqes]
+    mov r10, [rax + 0x00]           ; k
+    mov r11d, [rax + 0x08]          ; res
+    cmp r11d, 256
+    je .cqe_nx
+    ; Short read or error: complete via pread64
+    push rcx
+    push rdx
+    push r8
+    push r9
+    mov edi, [r12 + PLE_OFF_UNIQ_FD + r10 * 4]
+    mov rsi, r10
+    shl rsi, 8
+    lea rsi, [r12 + PLE_OFF_RAW_IO + rsi]
+    mov rdx, [r12 + PLE_OFF_UNIQ_OFF + r10 * 8]
+    call ple_pread256_exact
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+.cqe_nx:
+    inc ecx
+    inc r15d
+    jmp .cqe_lp
+.cqe_done:
+    sfence
+    mov [r8], ecx
+    jmp .enter_lp
+
+.fallback_pread:
+    xor r13d, r13d
+.fb_lp:
+    cmp r13d, [rsp + 0]
+    jae .scatter_all
+    mov edi, [r12 + PLE_OFF_UNIQ_FD + r13 * 4]
+    mov rsi, r13
+    shl rsi, 8
+    lea rsi, [r12 + PLE_OFF_RAW_IO + rsi]
+    mov rdx, [r12 + PLE_OFF_UNIQ_OFF + r13 * 8]
+    call ple_pread256_exact
+    inc r13d
+    jmp .fb_lp
+
+.scatter_all:
+    xor r13d, r13d                  ; k = 0..n_wave-1
+.sc_k:
+    cmp r13d, [rsp + 0]
+    jae .done
+    mov r14, [r12 + PLE_OFF_UNIQ_ROW + r13 * 8]  ; row_id
+    mov r15, [r12 + PLE_OFF_UNIQ_SLOT + r13 * 8] ; slot
+    mov rbp, r13
+    shl rbp, 8
+    lea rbp, [r12 + PLE_OFF_RAW_IO + rbp]        ; raw 256B BF16
+
+    ; Populate RowCache slot (256B copy + key commit)
+    mov rdi, r15
+    shl rdi, 8
+    add rdi, [ple_cache_vals]
+    mov rsi, rbp
+    mov ecx, 32
+    rep movsq
+    mov rax, [ple_cache_keys]
+    mov [rax + r15 * 8], r14
+
+    ; Convert raw BF16 -> every matching miss in [wave_start..wave_end)
+    mov r8d, [rsp + 4]
+    mov r9d, [rsp + 8]
+.sc_j:
+    cmp r8d, r9d
+    jae .sc_k_nx
+    mov eax, [r12 + PLE_OFF_MISS_IDX + r8 * 4]
+    cmp [r12 + PLE_OFF_ROW_ID + rax * 8], r14
+    jne .sc_j_nx
+    mov rdi, [r12 + PLE_OFF_OUT_PTR + rax * 8]
+    mov rsi, rbp
+    call ple_cvt_bf16_f32
+.sc_j_nx:
+    inc r8d
+    jmp .sc_j
+.sc_k_nx:
+    inc r13d
+    jmp .sc_k
+
+.done:
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
+; qwen4_stq_ple_lookup_batch(rdi = tok_hist_u32, esi = pos0, edx = n_toks,
+;                            rcx = dst_f32, r8d = row_stride_bytes)
+; Batched RowCache + QD=256 io_uring PLE lookup for 1..512 tokens.
+; ============================================================================
+qwen4_stq_ple_lookup_batch:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    ; [rsp+0]=tok_hist, [rsp+8]=dst_f32, [rsp+16]=pos0, [rsp+20]=n_toks,
+    ; [rsp+24]=row_stride, [rsp+28]=t_idx, [rsp+32]=n_req, [rsp+36]=n_miss
+    mov [rsp + 0], rdi
+    mov [rsp + 8], rcx
+    mov [rsp + 16], esi
+    mov [rsp + 20], edx
+    mov [rsp + 24], r8d
+    mov dword [rsp + 28], 0
+    mov dword [rsp + 32], 0
+    mov dword [rsp + 36], 0
+    mov rbx, [ple_batch_buf]
+
+.tok_lp:
+    mov eax, [rsp + 28]
+    cmp eax, [rsp + 20]
+    jae .drain_misses
+    mov esi, [rsp + 16]
+    add esi, eax                    ; pos = pos0 + t
+    mov rdi, [rsp + 0]              ; tok_hist
+
+    mov r8d, [rdi + rsi * 4]        ; tok[pos]
     mov r9d, Q4_PLE_EOS_ID
     mov r10d, Q4_PLE_EOS_ID
-
     test esi, esi
     jz .ctx_ready
     mov eax, [rdi + rsi * 4 - 4]
@@ -4668,7 +5172,6 @@ qwen4_stq_ple_lookup:
     cmp eax, Q4_PLE_EOS_ID
     je .ctx_ready
     mov r10d, eax
-
 .ctx_ready:
     mov eax, r8d
     imul rax, [ple_mult + 0]
@@ -4676,11 +5179,16 @@ qwen4_stq_ple_lookup:
     imul rdx, [ple_mult + 8]
     xor rax, rdx
     mov r13, rax                    ; 2-gram hash (heads 0..7)
-
     mov edx, r10d
     imul rdx, [ple_mult + 16]
     xor rax, rdx
     mov r14, rax                    ; 3-gram hash (heads 8..15)
+
+    ; Row base output pointer -> r12
+    mov eax, [rsp + 28]
+    imul eax, [rsp + 24]
+    mov r12, [rsp + 8]
+    add r12, rax
 
     xor r15d, r15d                  ; h = 0..15
 .h_lp:
@@ -4693,53 +5201,132 @@ qwen4_stq_ple_lookup:
     div qword [ple_voc + r15 * 8]
     add rdx, [ple_off + r15 * 8]    ; rdx = global row_id
 
-    ; shard_idx = row_id / ple_rows_per_shard, local = row_id % ple_rows_per_shard
-    mov rax, rdx
-    xor edx, edx
-    div qword [ple_rows_per_shard]  ; rax = shard_idx, rdx = local_row
-    shl rdx, 8                      ; local_row * 256 bytes (128 BF16)
+    ; Direct-mapped RowCache probe
+    mov rax, 0x9E3779B97F4A7C15
+    imul rax, rdx
+    shr rax, 32
+    and eax, PLE_CACHE_MASK
+    mov r10, [ple_cache_keys]
+    cmp [r10 + rax * 8], rdx
+    jne .h_miss
+    ; Cache hit: convert cached 256B BF16 -> 512B F32 directly into r12
+    shl rax, 8
+    add rax, [ple_cache_vals]
+    mov rdi, r12
+    mov rsi, rax
+    call ple_cvt_bf16_f32
+    jmp .h_nx
 
-    lea rcx, [ple_shard_fd]
-    mov edi, [rcx + rax * 4]
-    lea rcx, [ple_shard_off]
-    mov r10, [rcx + rax * 8]
-    add r10, rdx                    ; file offset
+.h_miss:
+    mov r11d, [rsp + 32]            ; req_i
+    mov [rbx + PLE_OFF_ROW_ID + r11 * 8], rdx
+    mov [rbx + PLE_OFF_OUT_PTR + r11 * 8], r12
+    mov eax, [rsp + 36]             ; miss_i
+    mov [rbx + PLE_OFF_MISS_IDX + rax * 4], r11d
+    inc dword [rsp + 32]
+    inc dword [rsp + 36]
 
-    ; pread64 256 bytes -> ple_read_buf (retry on EINTR)
-.pread_retry:
-    lea rsi, [ple_read_buf]
-    mov edx, 256
-    mov eax, SYS_pread64
-    syscall
-    cmp rax, -EINTR
-    je .pread_retry
-    cmp rax, 256
-    jne .ple_err
-
-    ; Convert 128 BF16 -> 128 F32 at r12
-    lea rsi, [ple_read_buf]
-    pxor xmm5, xmm5
-    xor ecx, ecx
-.cvt_lp:
-    movq xmm0, [rsi + rcx * 2]
-    movdqa xmm1, xmm5
-    punpcklwd xmm1, xmm0
-    movups [r12 + rcx * 4], xmm1
-    add ecx, 4
-    cmp ecx, 128
-    jb .cvt_lp
-
-    add r12, 512                    ; 128 * 4 bytes
+.h_nx:
+    add r12, 512
     inc r15d
     cmp r15d, 16
     jb .h_lp
 
+    inc dword [rsp + 28]
+    jmp .tok_lp
+
+    ; Pass 2: drain misses in deduplicated waves of up to 256 unique rows
+.drain_misses:
+    xor r13d, r13d                  ; wave_start = 0
+    mov r14d, [rsp + 36]            ; n_miss
+.wave_outer:
+    cmp r13d, r14d
+    jae .ret
+    mov r15d, r13d                  ; pos = wave_start
+    xor ebp, ebp                    ; n_wave = 0
+.wave_collect:
+    cmp r15d, r14d
+    jae .wave_flush
+    mov eax, [rbx + PLE_OFF_MISS_IDX + r15 * 4]
+    mov rdx, [rbx + PLE_OFF_ROW_ID + rax * 8]
+
+    ; Re-check RowCache (earlier wave may have filled it)
+    mov r8, 0x9E3779B97F4A7C15
+    imul r8, rdx
+    shr r8, 32
+    and r8d, PLE_CACHE_MASK
+    mov r9, [ple_cache_keys]
+    cmp [r9 + r8 * 8], rdx
+    jne .chk_dup
+    mov rdi, [rbx + PLE_OFF_OUT_PTR + rax * 8]
+    mov rsi, r8
+    shl rsi, 8
+    add rsi, [ple_cache_vals]
+    mov qword [rbx + PLE_OFF_ROW_ID + rax * 8], -1
+    call ple_cvt_bf16_f32
+    inc r15d
+    jmp .wave_collect
+
+.chk_dup:
+    xor ecx, ecx
+.dup_lp:
+    cmp ecx, ebp
+    jae .add_uniq
+    cmp [rbx + PLE_OFF_UNIQ_ROW + rcx * 8], rdx
+    je .dup_hit
+    inc ecx
+    jmp .dup_lp
+.dup_hit:
+    inc r15d
+    jmp .wave_collect
+
+.add_uniq:
+    cmp ebp, PLE_WAVE_MAX
+    jae .wave_flush
+    mov [rbx + PLE_OFF_UNIQ_ROW + rbp * 8], rdx
+    mov [rbx + PLE_OFF_UNIQ_SLOT + rbp * 8], r8
+    ; Compute shard_idx, fd, file_off
+    mov rax, rdx
+    xor edx, edx
+    div qword [ple_rows_per_shard]
+    shl rdx, 8
+    lea rcx, [ple_shard_fd]
+    mov r9d, [rcx + rax * 4]
+    mov [rbx + PLE_OFF_UNIQ_FD + rbp * 4], r9d
+    lea rcx, [ple_shard_off]
+    add rdx, [rcx + rax * 8]
+    mov [rbx + PLE_OFF_UNIQ_OFF + rbp * 8], rdx
+    inc ebp
+    inc r15d
+    jmp .wave_collect
+
+.wave_flush:
+    test ebp, ebp
+    jz .wave_adv
+    mov edi, ebp
+    mov esi, r13d
+    mov edx, r15d
+    call ple_flush_wave
+.wave_adv:
+    mov r13d, r15d
+    jmp .wave_outer
+
+.ret:
+    add rsp, 48
     pop r15
     pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret
-.ple_err:
-    mov rdi, 0x5121
-    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_ple_lookup(rdi = tok_hist_u32, esi = pos, rdx = dst_f32_2048)
+; Single-token wrapper around qwen4_stq_ple_lookup_batch.
+; ============================================================================
+qwen4_stq_ple_lookup:
+    mov rcx, rdx
+    mov edx, 1
+    mov r8d, 8192
+    jmp qwen4_stq_ple_lookup_batch

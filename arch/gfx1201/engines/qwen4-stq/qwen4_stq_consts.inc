@@ -17,20 +17,33 @@
 %define SYS_mmap                9
 %define SYS_munmap              11
 %define SYS_pread64             17
+%define SYS_madvise             28
 %define SYS_exit                60
 %define SYS_clock_gettime       228
 %define SYS_exit_group          231
 %define SYS_openat              257
+%define SYS_io_uring_setup      425
+%define SYS_io_uring_enter      426
 
 %define AT_FDCWD                -100
 %define O_RDONLY                0
 %define PROT_READ               1
 %define PROT_WRITE              2
+%define MAP_SHARED              0x01
 %define MAP_PRIVATE             0x02
 %define MAP_ANONYMOUS           0x20
 %define MAP_NORESERVE           0x4000
+%define MAP_POPULATE            0x8000
+%define MADV_WILLNEED           3
 %define CLOCK_MONOTONIC         1
 %define EINTR                   4
+
+; --- Linux io_uring constants ---
+%define IORING_OFF_SQ_RING      0x00000000
+%define IORING_OFF_CQ_RING      0x08000000
+%define IORING_OFF_SQES         0x10000000
+%define IORING_OP_READ          22
+%define IORING_ENTER_GETEVENTS  1
 
 ; --- Qwen4-35B-A3B Architecture Dimensions ---
 %define Q4_N_LAYER              40
@@ -95,7 +108,7 @@
 %ifndef PF_C
 %define PF_C                    256
 %endif
-%define PF_U_MAX                320         ; max expert buckets (256 + 256*8/64 + margin)
+%define PF_U_MAX                384         ; max expert buckets (256 + 512*8/64 + margin)
 
 ; --- Per-Expert STQ Descriptor (96 bytes in VRAM, 256 per layer = 24 KiB) ---
 struc Q4ExpDesc
@@ -425,5 +438,36 @@ endstruc
 %define KID_PFG_PLE             66
 %define KID_PFG_INDEXER         67
 %define KID_COUNT               68
+
+; --- Opt-In Phase Profiler Buckets (--profile) ---
+%define PROF_PF_EMBED           0
+%define PROF_PF_PLE_IO          1
+%define PROF_PF_PLE_GPU         2
+%define PROF_PF_HC              3
+%define PROF_PF_GDN_PROJ        4
+%define PROF_PF_GDN_CORE        5
+%define PROF_PF_QSA_PROJ        6
+%define PROF_PF_QSA_CORE        7
+%define PROF_PF_RTR_PREP        8
+%define PROF_PF_MOE_GU          9
+%define PROF_PF_MOE_DN          10
+%define PROF_PF_SHEXP           11
+%define PROF_PF_MTP             12
+%define PROF_PF_LM_HEAD         13
+%define PROF_DEC_EMBED          14
+%define PROF_DEC_PLE_IO         15
+%define PROF_DEC_PLE_GPU        16
+%define PROF_DEC_HC             17
+%define PROF_DEC_GDN_PROJ       18
+%define PROF_DEC_GDN_CORE       19
+%define PROF_DEC_QSA_PROJ       20
+%define PROF_DEC_QSA_CORE       21
+%define PROF_DEC_RTR_SH         22
+%define PROF_DEC_MOE_GU         23
+%define PROF_DEC_MOE_DN         24
+%define PROF_DEC_LM_HEAD        25
+%define PROF_DEC_MTP_STEP       26
+%define PROF_DEC_COMMIT         27
+%define PROF_COUNT              28
 
 %endif

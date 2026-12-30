@@ -18,10 +18,10 @@ default rel
 
 %define PGF(k,f) PFK_PF_GEMM_ %+ k %+ _C %+ PF_C %+ _ %+ f
 %define PGGRID(k) PFK_PF_GEMM_ %+ k %+ _C %+ PF_C %+ _GRID_WG
-%ifdef PFK_PF_GEMM_GDN_BA_C256_GRID_WG
-%define PFG_BA_GRID PGGRID(GDN_BA)
-%else
+%ifdef GFX1151
 %define PFG_BA_GRID PGGRID(BA)
+%else
+%define PFG_BA_GRID PGGRID(GDN_BA)
 %endif
 
 %define PF_SYNC_DISPS           1500
@@ -76,8 +76,9 @@ default rel
 %define PFA_LO_INJ              (PFA_CUR_Q8      + PF_ALIGN(PF_C * PFS_CUR_Q8))
 %define PFA_LO_Q8               (PFA_LO_INJ      + PF_ALIGN(PF_C * PFS_LO_INJ))
 %define PFA_HC_GATE             (PFA_LO_Q8       + PF_ALIGN(PF_C * PFS_LO_Q8))
+%define PFA_XH_FP16_STRIDE      PF_ALIGN(PF_C * PFS_XH_FP16)
 %define PFA_XH_FP16             (PFA_HC_GATE     + PF_ALIGN(PF_C * PFS_HC_GATE))
-%define PFA_QKVZ                (PFA_XH_FP16     + PF_ALIGN(PF_C * PFS_XH_FP16))
+%define PFA_QKVZ                (PFA_XH_FP16     + 4 * PFA_XH_FP16_STRIDE)
 %define PFA_QKV_CONV            (PFA_QKVZ        + PF_ALIGN(PF_C * PFS_QKVZ))
 %define PFA_BA                  (PFA_QKV_CONV    + PF_ALIGN(PF_C * PFS_QKV_CONV))
 %define PFA_GDN_OUT             (PFA_BA          + PF_ALIGN(PF_C * PFS_BA))
@@ -149,9 +150,14 @@ extern kfd_print_hex64
 
 extern qwen4_stq_embed_token
 extern qwen4_stq_ple_lookup
+extern qwen4_stq_ple_lookup_batch
 extern qwen4_stq_spec1_params
 extern qwen4_stq_run_lm_head_from_hc
 extern qwen4_stq_reset_ka
+extern qwen4_stq_prof_mark
+extern qwen4_stq_prof_acc
+extern g_profile
+extern g_opt_mtp
 
 extern g_layers
 extern g_ple_key
@@ -195,6 +201,9 @@ global g_pf_bo
 global g_pf_host
 g_pf_bo:        resq 1
 g_pf_host:      resq 1
+g_pf_host_base: resq 1
+pf_host_idx:    resd 1
+pf_gpu_inflight: resd 1
 pf_inited:      resd 1
 pf_ndisp:       resd 1
 pf_tok:         resq 1
@@ -274,6 +283,22 @@ pf_maybe_sync:
     jae pf_sync
     ret
 
+%macro PF_PROF_MARK 0
+    cmp dword [g_profile], 0
+    je %%skip
+    call qwen4_stq_prof_mark
+%%skip:
+%endmacro
+
+%macro PF_PROF_ACC 2
+    cmp dword [g_profile], 0
+    je %%skip
+    mov edi, %1
+    mov esi, %2
+    call qwen4_stq_prof_acc
+%%skip:
+%endmacro
+
 ; ============================================================================
 ; qwen4_stq_prefill_init() -> eax (0 ok)
 ; ============================================================================
@@ -290,13 +315,16 @@ qwen4_stq_prefill_init:
     mov [g_pf_bo], rax
     add qword [g_total_gpu_bytes], PF_BO_SIZE
 
-    mov rdi, PF_HOST_SIZE
+    mov rdi, (PF_HOST_SIZE * 2)
     mov rsi, KFD_ALLOC_GTT_COHERENT
     call kfd_alloc
     test rax, rax
     jz .err
+    mov [g_pf_host_base], rax
     mov [g_pf_host], rax
-    add qword [g_total_gpu_bytes], PF_HOST_SIZE
+    mov dword [pf_host_idx], 0
+    mov dword [pf_gpu_inflight], 0
+    add qword [g_total_gpu_bytes], (PF_HOST_SIZE * 2)
 
     ; Repeat g_mtp_enorm 4x into PFA_ENORM4 for k_hc_norm on 1-group MTP embed rows
     cmp dword [g_has_mtp], 0
@@ -325,6 +353,154 @@ qwen4_stq_prefill_init:
 .err:
     mov rdi, 0xF001
     jmp pf_fatal
+
+; ============================================================================
+; pf_had128_slot(rdi=x_f32, rsi=suh, edx=K, ecx=B, r8d=slot(0..3), r9d=bar)
+; Runs H128(x*suh) into PFA_XH_FP16 + slot * PFA_XH_FP16_STRIDE.
+; ============================================================================
+pf_had128_slot:
+    push r12
+    push r13
+    push r14
+    mov r12d, ecx                   ; B
+    mov r13d, edx                   ; K
+    mov r14d, r9d                   ; bar
+    mov eax, r8d
+    imul rax, rax, PFA_XH_FP16_STRIDE
+    lea r10, [rbx + PFA_XH_FP16 + rax]
+    PF_KA r9
+    mov [r9 + 0x00], r10
+    mov [r9 + 0x08], rdi
+    mov [r9 + 0x10], rsi
+    mov [r9 + 0x18], r12d
+    mov [r9 + 0x1C], r13d
+    mov dword [r9 + 0x20], 1
+    mov dword [r9 + 0x24], 0
+    mov dword [r9 + 0x28], 0
+    mov dword [r9 + 0x2C], 0
+    mov eax, r13d
+    shr eax, 7
+    imul eax, r12d
+    add eax, 3
+    shr eax, 2
+    shl eax, 7
+    PF_ENQ KID_PF_HAD128_SUH, eax, 128, 0, r14d
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; pf_spec1_wmma_from_slot: runs WMMA SPEC1 reading PFA_XH_FP16 + r8d * PFA_XH_FP16_STRIDE
+; Uses pfs_y, pfs_tr, pfs_svh, pfs_n, pfs_k, pfs_b, pfs_ys, pfs_rate, pfs_bar.
+; Falls back to pf_spec1_wmma if rate != 96 and rate != 64.
+pf_spec1_wmma_from_slot:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov eax, [pfs_rate]
+    cmp eax, 96
+    je .go_slot
+    cmp eax, 64
+    je .go_slot
+    call pf_spec1_wmma
+    jmp .ret
+.go_slot:
+    mov rbx, [g_pf_bo]
+    mov r12d, r8d                   ; slot
+    mov edi, eax
+    mov esi, [g_trunk_win_mask]
+    call qwen4_stq_spec1_params
+    mov rdx, rax
+    shr rdx, 32
+
+    PF_KA r9
+    mov rcx, [pfs_y]
+    mov [r9 + 0x00], rcx
+    mov rcx, [pfs_tr]
+    mov [r9 + 0x08], rcx
+    mov ecx, r12d
+    imul rcx, rcx, PFA_XH_FP16_STRIDE
+    lea rcx, [rbx + PFA_XH_FP16 + rcx]
+    mov [r9 + 0x10], rcx
+    mov rcx, [pfs_svh]
+    mov [r9 + 0x18], rcx
+    mov r14d, [pfs_n]
+    mov [r9 + 0x20], r14d
+    mov r13d, [pfs_k]
+    mov [r9 + 0x24], r13d
+    mov r12d, [pfs_b]
+    mov [r9 + 0x28], r12d
+    mov ecx, [pfs_ys]
+    mov [r9 + 0x2C], ecx
+    mov dword [r9 + 0x30], 0
+    mov dword [r9 + 0x34], 1
+    mov dword [r9 + 0x38], 1
+    mov dword [r9 + 0x3C], 0
+    mov [r9 + 0x40], eax
+    mov [r9 + 0x44], edx
+    mov eax, [g_trunk_win_mask]
+    mov [r9 + 0x48], eax
+    mov dword [r9 + 0x4C], 0
+    mov dword [r9 + 0x50], 0
+    mov dword [r9 + 0x54], 0
+    mov qword [r9 + 0x58], 0
+
+    lea eax, [r12d + 63]
+    shr eax, 6
+    mov ecx, r14d
+    shr ecx, 7
+    imul eax, ecx
+    shl eax, 8
+    mov edi, KID_PF_SPEC1_N96
+    cmp dword [pfs_rate], 96
+    je .enq_s
+    mov edi, KID_PF_SPEC1_N64
+.enq_s:
+    lea rcx, [g_kva]
+    mov rdi, [rcx + rdi * 8]
+    mov rsi, r9
+    mov edx, eax
+    mov ecx, 256
+    mov r8d, 8192
+    mov r9d, [pfs_bar]
+    call pf_enq
+.ret:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; PF_SPEC1_WMMA_SLOT y, tr, x, suh, svh, N, K, B, ys, rate, slot, bar
+%macro PF_SPEC1_WMMA_SLOT 12
+    mov rax, %1
+    mov [pfs_y], rax
+    mov rax, %2
+    mov [pfs_tr], rax
+    mov rax, %3
+    mov [pfs_x], rax
+    mov rax, %4
+    mov [pfs_suh], rax
+    mov rax, %5
+    mov [pfs_svh], rax
+    mov eax, %6
+    mov [pfs_n], eax
+    mov eax, %7
+    mov [pfs_k], eax
+    mov eax, %8
+    mov [pfs_b], eax
+    mov eax, %9
+    mov [pfs_ys], eax
+    mov eax, %10
+    mov [pfs_rate], eax
+    mov eax, %12
+    mov [pfs_bar], eax
+    mov r8d, %11
+    call pf_spec1_wmma_from_slot
+%endmacro
 
 ; ============================================================================
 ; pf_spec1_wmma: run H128(x*suh) + WMMA SPEC1 (n=96/64) or GEMV fallback.
@@ -978,7 +1154,7 @@ pf_ffn_block:
     mov rbp, [g_state]
     call pf_maybe_sync
 
-    ; 1. Router logits: pf_gemm_bf16_router_c256 (PFA_CUR -> PFA_ROUTER)
+    ; 1. Router logits: pf_gemm_bf16_router (PFA_CUR -> PFA_ROUTER)
     PF_KA r9
     lea rax, [rbx + PFA_CUR]
     mov [r9 + 0x00], rax
@@ -1056,6 +1232,7 @@ pf_ffn_block:
     mov dword [r9 + 0x94], PF_U_MAX
     mov qword [r9 + 0x98], 0
     PF_ENQ KID_PF_MOE_PREP, 256, 256, 4096, 1
+    PF_PROF_ACC PROF_PF_RTR_PREP, 1
 
     ; 5. k_stq_pair1_wmma_moe_gu (144B kernarg): PFA_CUR -> PFA_EXP_MID (SwiGLU, limit=0)
     PF_KA r9
@@ -1097,6 +1274,7 @@ pf_ffn_block:
     mov dword [r9 + 0x88], 0        ; swiglu_limit = 0.0f
     mov dword [r9 + 0x8C], 0
     PF_ENQ KID_PF_PAIR1_GU, (PF_U_MAX * (Q4_N_FF_EXP / 128) * 256), 256, 16384, 1
+    PF_PROF_ACC PROF_PF_MOE_GU, 1
 
     ; 6. k_stq_pair1_wmma_moe_dn (128B kernarg): PFA_EXP_MID * topk_w -> PFA_DN_SLOT
     PF_KA r9
@@ -1158,8 +1336,40 @@ pf_ffn_block:
     mov qword [r9 + 0x78], 0
     GRID_ROWS 256
     PF_ENQ KID_PF_GLUE, edx, 256, 256, 1
+    PF_PROF_ACC PROF_PF_MOE_DN, 1
 
-    ; 8. Shared Expert (STQ SPEC1 shg + shu -> k_swiglu F32 -> STQ SPEC1 shd)
+    ; 8. Shared Expert: parallel had128(shg,shu) beside PF_GLUE -> parallel wmma(shg,shu) -> swiglu -> shd
+    cmp dword [r15 + Q4StqLayer.shg_n], 96
+    jne .shexp_seq
+    cmp dword [r15 + Q4StqLayer.shu_n], 96
+    jne .shexp_seq
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.shg_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    xor r8d, r8d
+    xor r9d, r9d
+    call pf_had128_slot
+
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.shu_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    mov r8d, 1
+    xor r9d, r9d
+    call pf_had128_slot
+
+    lea rdi, [rbx + PFA_SHEXP_G]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.shg_tr], rsi, [r15 + Q4StqLayer.shg_suh], [r15 + Q4StqLayer.shg_svh], \
+                       Q4_N_FF_SHEXP, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.shg_n], 0, 1
+
+    lea rdi, [rbx + PFA_SHEXP_U]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.shu_tr], rsi, [r15 + Q4StqLayer.shu_suh], [r15 + Q4StqLayer.shu_svh], \
+                       Q4_N_FF_SHEXP, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.shu_n], 1, 0
+    jmp .shexp_swiglu
+.shexp_seq:
     lea rdi, [rbx + PFA_SHEXP_G]
     lea rsi, [rbx + PFA_CUR]
     PF_SPEC1 rdi, [r15 + Q4StqLayer.shg_tr], rsi, [r15 + Q4StqLayer.shg_suh], [r15 + Q4StqLayer.shg_svh], \
@@ -1169,6 +1379,7 @@ pf_ffn_block:
     lea rsi, [rbx + PFA_CUR]
     PF_SPEC1 rdi, [r15 + Q4StqLayer.shu_tr], rsi, [r15 + Q4StqLayer.shu_suh], [r15 + Q4StqLayer.shu_svh], \
              Q4_N_FF_SHEXP, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.shu_n], 1
+.shexp_swiglu:
 
     PF_KA r9
     lea rax, [rbx + PFA_SHEXP_MID]
@@ -1187,6 +1398,7 @@ pf_ffn_block:
     lea rsi, [rbx + PFA_SHEXP_MID]
     PF_SPEC1 rdi, [r15 + Q4StqLayer.shd_tr], rsi, [r15 + Q4StqLayer.shd_suh], [r15 + Q4StqLayer.shd_svh], \
              Q4_N_EMBD, Q4_N_FF_SHEXP, r12d, 0, [r15 + Q4StqLayer.shd_n], 1
+    PF_PROF_ACC PROF_PF_SHEXP, 1
 
     ; 9. k_hc_combine (adds PFA_MOE_OUT + sigmoid(PFA_SHEXP_GATE) * PFA_SHEXP_OUT into PFA_RES_HC)
     PF_KA r9
@@ -1202,6 +1414,7 @@ pf_ffn_block:
     mov [r9 + 0x20], rax
     GRID_ROWS Q4_HC_DIM
     PF_ENQ KID_HC_COMBINE, edx, 256, 0, 1
+    PF_PROF_ACC PROF_PF_HC, 1
 
     pop rbp
     ret
@@ -1484,8 +1697,6 @@ qwen4_stq_prefill_chunk:
     jne .inited
     call qwen4_stq_prefill_init
 .inited:
-    call qwen4_stq_reset_ka
-    mov dword [pf_ndisp], 0
     mov r12d, [pf_n]
     mov r13d, [pf_pos0]
     mov rbx, [g_pf_bo]
@@ -1499,7 +1710,19 @@ qwen4_stq_prefill_chunk:
     sub eax, ecx
     mov [pf_m], eax
 
-    ; 1. Fill host embeddings (n rows + next token for MTP) and PLE n-grams
+    ; Select double-buffered host staging slot so CPU embed + io_uring PLE overlap prior GPU chunk
+    mov eax, [pf_host_idx]
+    xor eax, 1
+    mov [pf_host_idx], eax
+    mov rdx, [g_pf_host_base]
+    test eax, eax
+    jz .hbuf_ok
+    add rdx, PF_HOST_SIZE
+.hbuf_ok:
+    mov [g_pf_host], rdx
+
+    ; 1. Fill host embeddings (n rows + next token for MTP) and batched io_uring PLE n-grams
+    PF_PROF_MARK
     xor r14d, r14d
 .host_lp:
     mov rax, [pf_tok]
@@ -1510,23 +1733,12 @@ qwen4_stq_prefill_chunk:
     add rsi, [g_pf_host]
     add rsi, PFH_EMB
     call qwen4_stq_embed_token
-
-    cmp dword [g_has_ple], 0
-    je .skip_ple_lk
-    mov rdi, [pf_tok]
-    lea esi, [r13d + r14d]
-    mov rdx, r14
-    shl rdx, 13
-    add rdx, [g_pf_host]
-    add rdx, PFH_PLE
-    call qwen4_stq_ple_lookup
-.skip_ple_lk:
     inc r14d
     cmp r14d, r12d
     jb .host_lp
 
     cmp dword [pf_final], 0
-    jne .host_done
+    jne .emb_done
     mov rax, [pf_tok]
     lea ecx, [r13d + r12d]
     mov edi, [rax + rcx * 4]
@@ -1535,7 +1747,32 @@ qwen4_stq_prefill_chunk:
     add rsi, [g_pf_host]
     add rsi, PFH_EMB
     call qwen4_stq_embed_token
+.emb_done:
+    PF_PROF_ACC PROF_PF_EMBED, 0
+
+    cmp dword [g_has_ple], 0
+    je .host_done
+    mov rdi, [pf_tok]
+    mov esi, r13d
+    mov edx, r12d
+    mov rcx, [g_pf_host]
+    add rcx, PFH_PLE
+    mov r8d, 8192
+    call qwen4_stq_ple_lookup_batch
+    PF_PROF_ACC PROF_PF_PLE_IO, 0
 .host_done:
+
+    ; Wait for previous overlapped GPU chunk (if any) before resetting kernarg ring & writing g_pf_bo
+    cmp dword [pf_gpu_inflight], 0
+    je .no_prev_sync
+    call pf_sync
+    mov dword [pf_gpu_inflight], 0
+    jmp .ka_ready
+.no_prev_sync:
+    call qwen4_stq_reset_ka
+    mov dword [pf_ndisp], 0
+.ka_ready:
+    PF_PROF_MARK
 
     ; 2. k_init_hc: PFH_EMB -> PFA_RES_HC[0..n-1][0..3]
     PF_KA r9
@@ -1555,28 +1792,40 @@ qwen4_stq_prefill_chunk:
     cmp r14d, 1
     jne .no_ple
     call pf_ple_block
+    PF_PROF_ACC PROF_PF_PLE_GPU, 1
 .no_ple:
     mov rdi, [r15 + Q4StqLayer.hc_attn_norm]
     mov rsi, [r15 + Q4StqLayer.hc_attn_down_inject]
     mov rdx, [r15 + Q4StqLayer.hc_attn_up]
     call pf_hc_mix
+    PF_PROF_ACC PROF_PF_HC, 1
 
     cmp dword [r15 + Q4StqLayer.is_full_attn], 0
     jne .full_attn
 
     ; === GDN layer ===
-    ; QKV (STQ 8192 x 2048 -> PFA_QKVZ, stride 49152) + Z (STQ 4096 x 2048 -> PFA_QKVZ+32768, stride 49152)
-    lea rdi, [rbx + PFA_QKVZ]
-    lea rsi, [rbx + PFA_CUR]
-    PF_SPEC1 rdi, [r15 + Q4StqLayer.mq_tr], rsi, [r15 + Q4StqLayer.mq_suh], [r15 + Q4StqLayer.mq_svh], \
-             8192, Q4_N_EMBD, r12d, PFS_QKVZ, [r15 + Q4StqLayer.mq_n], 1
+    ; Parallel had128(qkv, z) + BA -> parallel wmma(qkv, z) when both rates are 96
+    cmp dword [r15 + Q4StqLayer.mq_n], 96
+    jne .gdn_seq
+    cmp dword [r15 + Q4StqLayer.mk_n], 96
+    jne .gdn_seq
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.mq_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    xor r8d, r8d
+    mov r9d, 1
+    call pf_had128_slot
 
-    lea rdi, [rbx + PFA_QKVZ + 32768]
-    lea rsi, [rbx + PFA_CUR]
-    PF_SPEC1 rdi, [r15 + Q4StqLayer.mk_tr], rsi, [r15 + Q4StqLayer.mk_suh], [r15 + Q4StqLayer.mk_svh], \
-             4096, Q4_N_EMBD, r12d, PFS_QKVZ, [r15 + Q4StqLayer.mk_n], 1
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.mk_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    mov r8d, 1
+    xor r9d, r9d
+    call pf_had128_slot
 
-    ; BA (Q8_0 64 x 2048 -> PFA_BA)
+    ; BA (Q8_0 64 x 2048 -> PFA_BA) in parallel with had128s
     PF_KA r9
     lea rax, [rbx + PFA_CUR_Q8]
     mov [r9 + 0x00], rax
@@ -1587,6 +1836,41 @@ qwen4_stq_prefill_chunk:
     lea rax, [rbx + PFA_BA]
     mov [r9 + 0x18], rax
     PF_ENQ KID_PFG_GDN_BA, (PFG_BA_GRID * 128), 128, 0, 0
+
+    lea rdi, [rbx + PFA_QKVZ]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.mq_tr], rsi, [r15 + Q4StqLayer.mq_suh], [r15 + Q4StqLayer.mq_svh], \
+                       8192, Q4_N_EMBD, r12d, PFS_QKVZ, [r15 + Q4StqLayer.mq_n], 0, 1
+
+    lea rdi, [rbx + PFA_QKVZ + 32768]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.mk_tr], rsi, [r15 + Q4StqLayer.mk_suh], [r15 + Q4StqLayer.mk_svh], \
+                       4096, Q4_N_EMBD, r12d, PFS_QKVZ, [r15 + Q4StqLayer.mk_n], 1, 0
+    jmp .gdn_proj_done
+
+.gdn_seq:
+    lea rdi, [rbx + PFA_QKVZ]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1 rdi, [r15 + Q4StqLayer.mq_tr], rsi, [r15 + Q4StqLayer.mq_suh], [r15 + Q4StqLayer.mq_svh], \
+             8192, Q4_N_EMBD, r12d, PFS_QKVZ, [r15 + Q4StqLayer.mq_n], 1
+
+    lea rdi, [rbx + PFA_QKVZ + 32768]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1 rdi, [r15 + Q4StqLayer.mk_tr], rsi, [r15 + Q4StqLayer.mk_suh], [r15 + Q4StqLayer.mk_svh], \
+             4096, Q4_N_EMBD, r12d, PFS_QKVZ, [r15 + Q4StqLayer.mk_n], 1
+
+    PF_KA r9
+    lea rax, [rbx + PFA_CUR_Q8]
+    mov [r9 + 0x00], rax
+    mov [r9 + 0x08], r12d
+    mov dword [r9 + 0x0C], 0
+    mov rax, [r15 + Q4StqLayer.aux0]
+    mov [r9 + 0x10], rax
+    lea rax, [rbx + PFA_BA]
+    mov [r9 + 0x18], rax
+    PF_ENQ KID_PFG_GDN_BA, (PFG_BA_GRID * 128), 128, 0, 0
+.gdn_proj_done:
+    PF_PROF_ACC PROF_PF_GDN_PROJ, 1
 
     ; pf_conv_c mode 0 (conv4 + SiLU) then mode 1 (update conv state)
     mov eax, [r15 + Q4StqLayer.state_idx]
@@ -1648,16 +1932,80 @@ qwen4_stq_prefill_chunk:
     add rsp, 8
     GRID_ROWS (32 * 32)
     PF_ENQ KID_GDN_NORM_GATE_F32, edx, 32, 0, 1
+    PF_PROF_ACC PROF_PF_GDN_CORE, 1
 
     ; out_proj (STQ 2048 x 4096): PFA_GDN_OUT -> PFA_BLOCK_OUT
     lea rdi, [rbx + PFA_BLOCK_OUT]
     lea rsi, [rbx + PFA_GDN_OUT]
     PF_SPEC1 rdi, [r15 + Q4StqLayer.mo_tr], rsi, [r15 + Q4StqLayer.mo_suh], [r15 + Q4StqLayer.mo_svh], \
              Q4_N_EMBD, Q4_SSM_VAL_DIM, r12d, 0, [r15 + Q4StqLayer.mo_n], 1
+    PF_PROF_ACC PROF_PF_GDN_PROJ, 1
     jmp .after_mixer
 
 .full_attn:
-    ; === QSA layer ===
+    ; === QSA layer: parallel had128(q,k,v,idx) -> parallel wmma(q,k,v,idx) when all rates are 96 ===
+    cmp dword [r15 + Q4StqLayer.mq_n], 96
+    jne .qsa_seq
+    cmp dword [r15 + Q4StqLayer.mk_n], 96
+    jne .qsa_seq
+    cmp dword [r15 + Q4StqLayer.mv_n], 96
+    jne .qsa_seq
+    cmp dword [r15 + Q4StqLayer.idx_n], 96
+    jne .qsa_seq
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.mq_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    xor r8d, r8d
+    mov r9d, 1
+    call pf_had128_slot
+
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.mk_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    mov r8d, 1
+    xor r9d, r9d
+    call pf_had128_slot
+
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.mv_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    mov r8d, 2
+    xor r9d, r9d
+    call pf_had128_slot
+
+    lea rdi, [rbx + PFA_CUR]
+    mov rsi, [r15 + Q4StqLayer.idx_suh]
+    mov edx, Q4_N_EMBD
+    mov ecx, r12d
+    mov r8d, 3
+    xor r9d, r9d
+    call pf_had128_slot
+
+    lea rdi, [rbx + PFA_QFULL]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.mq_tr], rsi, [r15 + Q4StqLayer.mq_suh], [r15 + Q4StqLayer.mq_svh], \
+                       8192, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.mq_n], 0, 1
+
+    lea rdi, [rbx + PFA_ATTN_K]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.mk_tr], rsi, [r15 + Q4StqLayer.mk_suh], [r15 + Q4StqLayer.mk_svh], \
+                       512, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.mk_n], 1, 0
+
+    lea rdi, [rbx + PFA_ATTN_V]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.mv_tr], rsi, [r15 + Q4StqLayer.mv_suh], [r15 + Q4StqLayer.mv_svh], \
+                       512, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.mv_n], 2, 0
+
+    lea rdi, [rbx + PFA_IQK]
+    lea rsi, [rbx + PFA_CUR]
+    PF_SPEC1_WMMA_SLOT rdi, [r15 + Q4StqLayer.idx_tr], rsi, [r15 + Q4StqLayer.idx_suh], [r15 + Q4StqLayer.idx_svh], \
+                       QSA_IDX_ROWS, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.idx_n], 3, 0
+    jmp .qsa_proj_done
+
+.qsa_seq:
     lea rdi, [rbx + PFA_QFULL]
     lea rsi, [rbx + PFA_CUR]
     PF_SPEC1 rdi, [r15 + Q4StqLayer.mq_tr], rsi, [r15 + Q4StqLayer.mq_suh], [r15 + Q4StqLayer.mq_svh], \
@@ -1677,15 +2025,19 @@ qwen4_stq_prefill_chunk:
     lea rsi, [rbx + PFA_CUR]
     PF_SPEC1 rdi, [r15 + Q4StqLayer.idx_tr], rsi, [r15 + Q4StqLayer.idx_suh], [r15 + Q4StqLayer.idx_svh], \
              QSA_IDX_ROWS, Q4_N_EMBD, r12d, 0, [r15 + Q4StqLayer.idx_n], 1
+.qsa_proj_done:
+    PF_PROF_ACC PROF_PF_QSA_PROJ, 1
 
     mov ecx, 1
     call pf_qsa_block
+    PF_PROF_ACC PROF_PF_QSA_CORE, 1
 
     ; o_proj (STQ 2048 x 4096): PFA_ATTN_OUT -> PFA_BLOCK_OUT
     lea rdi, [rbx + PFA_BLOCK_OUT]
     lea rsi, [rbx + PFA_ATTN_OUT]
     PF_SPEC1 rdi, [r15 + Q4StqLayer.mo_tr], rsi, [r15 + Q4StqLayer.mo_suh], [r15 + Q4StqLayer.mo_svh], \
              Q4_N_EMBD, 4096, r12d, 0, [r15 + Q4StqLayer.mo_n], 1
+    PF_PROF_ACC PROF_PF_QSA_PROJ, 1
 
 .after_mixer:
     ; Post-mixer HC combine
@@ -1706,6 +2058,7 @@ qwen4_stq_prefill_chunk:
     mov rsi, [r15 + Q4StqLayer.hc_ffn_down_inject]
     mov rdx, [r15 + Q4StqLayer.hc_ffn_up]
     call pf_hc_mix
+    PF_PROF_ACC PROF_PF_HC, 1
     call pf_ffn_block
 
     add r15, Q4StqLayer_size
@@ -1733,20 +2086,39 @@ qwen4_stq_prefill_chunk:
     ; 5. Populate MTP blk.40 K/V + IK/IP caches for pos0 .. pos0+pf_m-1
     cmp dword [g_has_mtp], 0
     je .no_mtp
+    cmp dword [g_opt_mtp], 0
+    je .no_mtp
     cmp dword [pf_m], 0
     je .no_mtp
     call pf_mtp_block
+    PF_PROF_ACC PROF_PF_MTP, 1
 .no_mtp:
+    ; Non-final chunks return immediately after kfd_kick (when not profiling) so next chunk's host I/O overlaps
+    cmp dword [pf_final], 0
+    jne .do_final_sync
+    cmp dword [g_profile], 0
+    jne .do_final_sync
+    call kfd_kick
+    mov dword [pf_gpu_inflight], 1
+    xor eax, eax
+    jmp .done
+
+.do_final_sync:
     call pf_sync
+    mov dword [pf_gpu_inflight], 0
 
     ; 6. On final chunk, run output HC mix + LM head + argmax on ACT_H_MTP -> first token
     xor eax, eax
     cmp dword [pf_final], 0
     je .done
+    PF_PROF_MARK
     mov rdi, [g_state]
     add rdi, ACT_H_MTP
     mov esi, 1
     call qwen4_stq_run_lm_head_from_hc
+    push rax
+    PF_PROF_ACC PROF_PF_LM_HEAD, 0
+    pop rax
 
 .done:
     pop r15

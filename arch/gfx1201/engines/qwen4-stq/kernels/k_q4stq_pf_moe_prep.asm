@@ -113,23 +113,87 @@ times (256 - 64) db 0
     R4_S_WAIT_STORECNT   0
     R4_S_BARRIER
 
-    ; --- Phase 2: Count hits per expert e = tid (scalar broadcast load) ---
+    ; --- Phase 2: Count hits per expert e = tid (8-wide batched s_load_b256) ---
     R4_V_MOV_B32_E32     2, R_IMM(0)                ; v2 = cnt[e]
     R4_S_MOV_B32         30, R_IMM(0)               ; i = 0
     R4_S_MOV_B32         34, 4                      ; running ptr lo
     R4_S_MOV_B32         35, 5                      ; running ptr hi
-.cnt_lp:
+    R4_S_AND_B32         39, 22, R_NEG(8)           ; s39 = n_pairs & ~7 (8-aligned limit)
+    R4_S_CMP_LT_U32      30, 39
+    R4_S_CBRANCH_SCC0    .cnt_tail
+    R4_S_LOAD_B256       48, 34, 0                  ; prefetch first 8 topk_ids
+    R4_S_ADD_CO_U32      34, 34, R_IMM(32)
+    R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
+.cnt_lp8:
+    R4_S_ADD_CO_U32      37, 30, R_IMM(8)           ; next i
+    R4_S_CMP_LT_U32      37, 39
+    R4_S_CBRANCH_SCC0    .cnt_last8
+    ; Overlap next 8-dword load into s[56:63] while checking s[48:55]
+    R4_S_LOAD_B256       56, 34, 0
+    R4_S_ADD_CO_U32      34, 34, R_IMM(32)
+    R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
+    R4_S_WAIT_KMCNT      1
+%assign _k 0
+%rep 8
+    R4_V_CMP_EQ_U32_E32  (48 + _k), 0
+    R4_V_ADD_NC_U32_E32  3, R_IMM(1), 2
+    R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 3
+%assign _k (_k + 1)
+%endrep
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+    ; Check if another chunk after s[56:63]
+    R4_S_ADD_CO_U32      37, 30, R_IMM(8)
+    R4_S_CMP_LT_U32      37, 39
+    R4_S_CBRANCH_SCC0    .cnt_last8_hi
+    R4_S_LOAD_B256       48, 34, 0
+    R4_S_ADD_CO_U32      34, 34, R_IMM(32)
+    R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
+    R4_S_WAIT_KMCNT      1
+%assign _k 0
+%rep 8
+    R4_V_CMP_EQ_U32_E32  (56 + _k), 0
+    R4_V_ADD_NC_U32_E32  3, R_IMM(1), 2
+    R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 3
+%assign _k (_k + 1)
+%endrep
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+    R4_S_BRANCH          .cnt_lp8
+
+.cnt_last8:
+    R4_S_WAIT_KMCNT      0
+%assign _k 0
+%rep 8
+    R4_V_CMP_EQ_U32_E32  (48 + _k), 0
+    R4_V_ADD_NC_U32_E32  3, R_IMM(1), 2
+    R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 3
+%assign _k (_k + 1)
+%endrep
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+    R4_S_BRANCH          .cnt_tail
+
+.cnt_last8_hi:
+    R4_S_WAIT_KMCNT      0
+%assign _k 0
+%rep 8
+    R4_V_CMP_EQ_U32_E32  (56 + _k), 0
+    R4_V_ADD_NC_U32_E32  3, R_IMM(1), 2
+    R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 3
+%assign _k (_k + 1)
+%endrep
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+
+.cnt_tail:
     R4_S_CMP_LT_U32      30, 22
     R4_S_CBRANCH_SCC0    .cnt_done
-    R4_S_LOAD_B32        36, 34, 0                  ; s36 = topk_ids[i]
+    R4_S_LOAD_B32        36, 34, 0
     R4_S_WAIT_KMCNT      0
-    R4_V_CMP_EQ_U32_E32  36, 0                      ; topk_ids[i] == e
+    R4_V_CMP_EQ_U32_E32  36, 0
     R4_V_ADD_NC_U32_E32  3, R_IMM(1), 2
     R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 3
     R4_S_ADD_CO_U32      34, 34, R_IMM(4)
     R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
     R4_S_ADD_CO_U32      30, 30, R_IMM(1)
-    R4_S_BRANCH          .cnt_lp
+    R4_S_BRANCH          .cnt_tail
 .cnt_done:
 
     ; --- Phase 3: Exclusive prefix sums of cnt and n_chunks = (cnt + 63) >> 6 ---
@@ -141,33 +205,92 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     5, R_VSRC(4)               ; v5 = chunk_off[e]
     LDS_EXSCAN_256       0x400, 5                   ; v5 = chunk_off[e]
 
-    ; --- Phase 4: Scatter tok_list and slot_list ---
+    ; --- Phase 4: Scatter tok_list and slot_list (8-wide batched s_load_b256 per token) ---
     R4_V_MOV_B32_E32     6, R_VSRC(3)               ; v6 = write cursor
-    R4_S_MOV_B32         30, R_IMM(0)               ; i = 0
+    R4_S_MOV_B32         30, R_IMM(0)               ; i = 0 (always tok * 8)
     R4_S_MOV_B32         34, 4
     R4_S_MOV_B32         35, 5
-.scat_lp:
+    R4_S_AND_B32         39, 22, R_NEG(8)
+    R4_S_CMP_LT_U32      30, 39
+    R4_S_CBRANCH_SCC0    .scat_tail
+    R4_S_LOAD_B256       48, 34, 0                  ; prefetch first token's 8 topk_ids
+    R4_S_ADD_CO_U32      34, 34, R_IMM(32)
+    R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
+
+%macro SCAT_8_TOK 2                 ; reg_base (48 or 56), unique_tag
+    R4_S_LSHR_B32        37, 30, R_IMM(3)           ; tok = i >> 3 (shared by all 8 slots)
+    R4_V_MOV_B32_E32     24, 37
+%assign _s 0
+%rep 8
+    R4_V_CMP_EQ_U32_E32  (%1 + _s), 0
+    R4_S_AND_SAVEEXEC_B32 31, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .sc_nx_%2_%[_s]
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 6
+    R4_V_MOV_B32_E32     25, R_IMM(_s)
+    R4_GLOBAL_STORE_B32  7, 24, 8,  0
+    R4_GLOBAL_STORE_B32  7, 25, 10, 0
+    R4_V_ADD_NC_U32_E32  6, R_IMM(1), 6
+.sc_nx_%2_%[_s]:
+    R4_S_MOV_B32         S_EXEC_LO, 31
+%assign _s (_s + 1)
+%endrep
+%endmacro
+
+.scat_lp8:
+    R4_S_ADD_CO_U32      37, 30, R_IMM(8)
+    R4_S_CMP_LT_U32      37, 39
+    R4_S_CBRANCH_SCC0    .scat_last8
+    R4_S_LOAD_B256       56, 34, 0
+    R4_S_ADD_CO_U32      34, 34, R_IMM(32)
+    R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
+    R4_S_WAIT_KMCNT      1
+    SCAT_8_TOK           48, lo
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+
+    R4_S_ADD_CO_U32      37, 30, R_IMM(8)
+    R4_S_CMP_LT_U32      37, 39
+    R4_S_CBRANCH_SCC0    .scat_last8_hi
+    R4_S_LOAD_B256       48, 34, 0
+    R4_S_ADD_CO_U32      34, 34, R_IMM(32)
+    R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
+    R4_S_WAIT_KMCNT      1
+    SCAT_8_TOK           56, hi
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+    R4_S_BRANCH          .scat_lp8
+
+.scat_last8:
+    R4_S_WAIT_KMCNT      0
+    SCAT_8_TOK           48, llo
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+    R4_S_BRANCH          .scat_tail
+
+.scat_last8_hi:
+    R4_S_WAIT_KMCNT      0
+    SCAT_8_TOK           56, lhi
+    R4_S_ADD_CO_U32      30, 30, R_IMM(8)
+
+.scat_tail:
     R4_S_CMP_LT_U32      30, 22
     R4_S_CBRANCH_SCC0    .scat_done
-    R4_S_LOAD_B32        36, 34, 0                  ; s36 = topk_ids[i]
+    R4_S_LOAD_B32        36, 34, 0
     R4_S_WAIT_KMCNT      0
     R4_V_CMP_EQ_U32_E32  36, 0
     R4_S_AND_SAVEEXEC_B32 31, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .scat_next
-    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 6             ; pos * 4
-    R4_S_LSHR_B32        37, 30, R_IMM(3)           ; tok = i >> 3
-    R4_S_AND_B32         38, 30, R_IMM(7)           ; slot = i & 7
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 6
+    R4_S_LSHR_B32        37, 30, R_IMM(3)
+    R4_S_AND_B32         38, 30, R_IMM(7)
     R4_V_MOV_B32_E32     24, 37
     R4_V_MOV_B32_E32     25, 38
-    R4_GLOBAL_STORE_B32  7, 24, 8,  0               ; tok_list[pos] = tok
-    R4_GLOBAL_STORE_B32  7, 25, 10, 0               ; slot_list[pos] = slot
+    R4_GLOBAL_STORE_B32  7, 24, 8,  0
+    R4_GLOBAL_STORE_B32  7, 25, 10, 0
     R4_V_ADD_NC_U32_E32  6, R_IMM(1), 6
 .scat_next:
     R4_S_MOV_B32         S_EXEC_LO, 31
     R4_S_ADD_CO_U32      34, 34, R_IMM(4)
     R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
     R4_S_ADD_CO_U32      30, 30, R_IMM(1)
-    R4_S_BRANCH          .scat_lp
+    R4_S_BRANCH          .scat_tail
 .scat_done:
 
     ; --- Phase 5: Emit per-chunk work descriptors from Q4ExpDesc[e] ---

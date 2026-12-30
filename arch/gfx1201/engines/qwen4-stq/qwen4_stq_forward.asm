@@ -37,12 +37,14 @@ default rel
 extern kfd_enqueue
 extern kfd_batch_abort
 extern kfd_alloc
+extern kfd_kick
 extern kfd_sync
 extern kfd_print_str
 extern kfd_print_hex64
 
 extern qwen4_stq_embed_token
 extern qwen4_stq_ple_lookup
+extern qwen4_stq_ple_lookup_batch
 extern qwen4_stq_spec1_params
 
 extern g_layers
@@ -270,6 +272,9 @@ global g_cur_slot
 global g_tok_hist_ptr
 global g_use_head_screen
 global g_total_gpu_bytes
+global g_profile
+global g_prof_ns
+global g_prof_t0
 
 g_state:                resq 1
 g_arena:                resq 1
@@ -292,6 +297,12 @@ g_cur_slot:             resd 1
 g_use_head_screen:      resd 1
 g_tok_hist_ptr:         resq 1
 g_total_gpu_bytes:      resq 1
+g_profile:              resd 1
+                        resd 1
+g_prof_t0:              resq 1
+g_prof_ns:              resq PROF_COUNT
+g_mtp_inflight:         resd 1
+                        resd 1
 
 ; Temporary B=4 checkpoint slot indices for verify
 vfy_slots:              resd 4
@@ -309,6 +320,8 @@ global qwen4_stq_enq
 global qwen4_stq_alloc_ka
 global qwen4_stq_reset_ka
 global qwen4_stq_sync_checked
+global qwen4_stq_prof_mark
+global qwen4_stq_prof_acc
 
 fwd_fatal:
     push rdi
@@ -350,6 +363,70 @@ qwen4_stq_sync_checked:
     test eax, eax
     js kfd_batch_abort
     ret
+
+; Opt-in phase profiler helpers (zero cost when g_profile == 0)
+prof_clock_ns:
+    sub rsp, 24
+    mov edi, CLOCK_MONOTONIC
+    lea rsi, [rsp]
+    mov eax, SYS_clock_gettime
+    syscall
+    mov rax, [rsp]
+    imul rax, rax, 1000000000
+    add rax, [rsp + 8]
+    add rsp, 24
+    ret
+
+qwen4_stq_prof_mark:
+    cmp dword [g_profile], 0
+    je .done
+    sub rsp, 8
+    call prof_clock_ns
+    mov [g_prof_t0], rax
+    add rsp, 8
+.done:
+    ret
+
+; qwen4_stq_prof_acc(edi = bucket, esi = do_sync)
+qwen4_stq_prof_acc:
+    cmp dword [g_profile], 0
+    je .done
+    push rbx
+    push r12
+    sub rsp, 8
+    mov ebx, edi
+    mov r12d, esi
+    test r12d, r12d
+    jz .no_sync
+    call qwen4_stq_sync_checked
+.no_sync:
+    call prof_clock_ns
+    mov rdx, rax
+    sub rdx, [g_prof_t0]
+    mov [g_prof_t0], rax
+    lea rcx, [g_prof_ns]
+    add [rcx + rbx * 8], rdx
+    add rsp, 8
+    pop r12
+    pop rbx
+.done:
+    ret
+
+%macro PROF_MARK 0
+    cmp dword [g_profile], 0
+    je %%skip
+    call qwen4_stq_prof_mark
+%%skip:
+%endmacro
+
+%macro PROF_ACC 2
+    cmp dword [g_profile], 0
+    je %%skip
+    mov edi, %1
+    mov esi, %2
+    call qwen4_stq_prof_acc
+%%skip:
+%endmacro
 
 %macro ALLOC_KA 1
     mov %1, [g_ka_ptr]
@@ -587,6 +664,7 @@ qwen4_stq_ctx_init:
 ; ============================================================================
 qwen4_stq_reset_state:
     mov dword [g_cur_slot], 0
+    mov dword [g_mtp_inflight], 0
     mov rax, [g_state]
     mov [g_gdn_cur], rax
     lea rdx, [rax + ST_GDN_CONV]
@@ -1184,14 +1262,16 @@ qwen4_stq_qsa_layer:
     ret
 
 ; ============================================================================
-; Internal: run_moe_pair1(edi = n_tok, esi = max_u, edx = split_u)
-; Runs k_q4stq_exp_gather -> k_stq_pair1_moe_gu -> k_stq_pair1_moe_dn (+ reduce).
+; Internal: run_moe_pair1(edi = n_tok, esi = max_u, edx = split_u, ecx = overlap_shexp_dn)
+; Runs k_q4stq_exp_gather -> k_stq_pair1_moe_gu (+ optional overlapped shd) -> k_stq_pair1_moe_dn (+ reduce).
 ; Expects r15 = Q4StqLayer*, rbx = g_state, ACT_UNIQ_{IDS,MASK,SLOTS} ready.
 ; ============================================================================
 run_moe_pair1:
     push r12
     push r13
     push r14
+    push rcx
+    sub rsp, 8                      ; [rsp+8] = overlap_shexp_dn, 16B aligned
     mov r12d, edi                   ; n_tok
     mov r13d, esi                   ; max_u (8 for B=1, 32 for B=4)
     mov r14d, edx                   ; split_u (1 or 4)
@@ -1269,6 +1349,26 @@ run_moe_pair1:
     mov eax, r13d
     shl eax, 10
     ENQ KID_STQ_PAIR1_GU, eax, 256, 4096, 1
+    ; When overlap_shexp_dn != 0: run disjoint shg + shu (4 WGs each, bar=0) inside 128-WG moe_gu
+    cmp qword [rsp + 8], 0
+    je .no_ov_shgu
+    mov eax, [r15 + Q4StqLayer.shg_n]
+    lea rdi, [rbx + ACT_SHEXP_G]
+    mov rsi, [r15 + Q4StqLayer.shg_tr]
+    lea rdx, [rbx + ACT_CUR]
+    mov rcx, [r15 + Q4StqLayer.shg_suh]
+    mov r8,  [r15 + Q4StqLayer.shg_svh]
+    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_FF_SHEXP, Q4_N_EMBD, 2048, r12, rax, 1, 0
+
+    mov eax, [r15 + Q4StqLayer.shu_n]
+    lea rdi, [rbx + ACT_SHEXP_U]
+    mov rsi, [r15 + Q4StqLayer.shu_tr]
+    lea rdx, [rbx + ACT_CUR]
+    mov rcx, [r15 + Q4StqLayer.shu_suh]
+    mov r8,  [r15 + Q4StqLayer.shu_svh]
+    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_FF_SHEXP, Q4_N_EMBD, 2048, r12, rax, 1, 0
+.no_ov_shgu:
+    PROF_ACC PROF_DEC_MOE_GU, 1
 
     ; 3. k_stq_pair1_moe_dn (Down + topk_w reduce, optional split_u)
     ALLOC_KA r9
@@ -1309,10 +1409,27 @@ run_moe_pair1:
     mov eax, r14d
     shl eax, 12
     ENQ KID_STQ_PAIR1_DN, eax, 256, 4096, 1
+    ; Overlap Shared Expert SwiGLU (bar=0) directly with 64-WG moe_dn
+    cmp qword [rsp + 8], 0
+    je .no_ov_sw
+    ALLOC_KA r9
+    lea rdx, [rbx + ACT_SHEXP_MID]
+    mov [r9 + 0x00], rdx
+    lea rdx, [rbx + ACT_SHEXP_G]
+    mov [r9 + 0x08], rdx
+    lea rdx, [rbx + ACT_SHEXP_U]
+    mov [r9 + 0x10], rdx
+    mov eax, r12d
+    shl eax, 9
+    mov [r9 + 0x18], eax
+    mov dword [r9 + 0x1C], 0
+    mov qword [r9 + 0x20], 0
+    ENQ KID_SWIGLU, eax, 256, 0, 0
+.no_ov_sw:
 
     ; 4. Reduce split_u partials if split_u > 1
     cmp r14d, 1
-    jbe .done
+    jbe .done_red
     ALLOC_KA r9
     lea rax, [rbx + ACT_MOE_OUT]
     mov [r9 + 0x00], rax
@@ -1331,7 +1448,26 @@ run_moe_pair1:
     shr edx, 10
     shl edx, 8
     ENQ KID_STQ_SPLIT_RED, edx, 256, 0, 1
+.done_red:
+    ; Overlap Shared Expert Down (16 WGs, bar=0 when split_reduce ran bar=1, else bar=1)
+    cmp qword [rsp + 8], 0
+    je .done
+    xor r10d, r10d
+    cmp r14d, 1
+    ja .shd_bar_ok
+    mov r10d, 1
+.shd_bar_ok:
+    mov eax, [r15 + Q4StqLayer.shd_n]
+    lea rdi, [rbx + ACT_SHEXP_OUT]
+    mov rsi, [r15 + Q4StqLayer.shd_tr]
+    lea rdx, [rbx + ACT_SHEXP_MID]
+    mov rcx, [r15 + Q4StqLayer.shd_suh]
+    mov r8,  [r15 + Q4StqLayer.shd_svh]
+    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_EMBD, Q4_N_FF_SHEXP, 8192, r12, rax, 1, r10
 .done:
+    PROF_ACC PROF_DEC_MOE_DN, 1
+    add rsp, 8
+    pop rcx
     pop r14
     pop r13
     pop r12
@@ -1545,20 +1681,11 @@ qwen4_stq_forward_b1:
     mov rbx, [g_state]
     call qwen4_stq_reset_ka
 
-    ; 1. Host embed + PLE lookup
+    ; 1. Host embed -> launch INIT_HC + Layer 0 immediately so io_uring PLE overlaps Layer 0
     mov edi, r12d
     mov rsi, [g_arena]
     add rsi, KSLOT_HOST_EMB
     call qwen4_stq_embed_token
-
-    cmp dword [g_has_ple], 0
-    je .no_ple_host
-    mov rdi, [g_tok_hist_ptr]
-    mov esi, r13d
-    mov rdx, [g_arena]
-    add rdx, KSLOT_HOST_PLE
-    call qwen4_stq_ple_lookup
-.no_ple_host:
 
     ; 2. Broadcast emb -> ACT_RES_HC[0..3, 0..2047]
     mov rax, [g_arena]
@@ -1569,7 +1696,7 @@ qwen4_stq_forward_b1:
     mov [r9 + 0x08], rdx
     ENQ KID_INIT_HC, Q4_N_EMBD, 256, 0, 2
 
-    ; 3. 40 transformer layers
+    ; 3. 40 transformer layers (at Layer 1 entry, overlap PLE io_uring while Layer 0 runs on GPU)
     xor r14d, r14d
     lea r15, [g_layers]
 .lyr_lp:
@@ -1578,11 +1705,26 @@ qwen4_stq_forward_b1:
     cmp dword [g_has_ple], 0
     je .skip_ple
 
-    ; Layer 1 PLE (BF16 key/val, norms, pf_misc_ple_gate, norm, dilated conv + add)
-    lea rdi, [rbx + ACT_PLE_KEY]
-    mov rsi, [g_ple_key]
+    call kfd_kick
+    mov rdi, [g_tok_hist_ptr]
+    mov esi, r13d
     mov rdx, [g_arena]
     add rdx, KSLOT_HOST_PLE
+    call qwen4_stq_ple_lookup
+
+    mov rax, [g_arena]
+    ALLOC_KA r9
+    lea rdx, [rbx + ACT_PLE_EMB]
+    mov [r9 + 0x00], rdx
+    lea rdx, [rax + KSLOT_HOST_PLE]
+    mov [r9 + 0x08], rdx
+    mov dword [r9 + 0x10], Q4_N_EMBD
+    ENQ KID_COPY_F32, (Q4_N_EMBD / 4), 256, 0, 2
+
+    ; Layer 1 PLE (BF16 key/val reading cached VRAM ACT_PLE_EMB)
+    lea rdi, [rbx + ACT_PLE_KEY]
+    mov rsi, [g_ple_key]
+    lea rdx, [rbx + ACT_PLE_EMB]
     mov ecx, Q4_HC_DIM
     mov r8d, Q4_N_EMBD
     mov r9d, 1
@@ -1590,8 +1732,7 @@ qwen4_stq_forward_b1:
 
     lea rdi, [rbx + ACT_PLE_VAL]
     mov rsi, [g_ple_val]
-    mov rdx, [g_arena]
-    add rdx, KSLOT_HOST_PLE
+    lea rdx, [rbx + ACT_PLE_EMB]
     mov ecx, Q4_N_EMBD
     mov r8d, Q4_N_EMBD
     xor r9d, r9d
@@ -1797,7 +1938,7 @@ qwen4_stq_forward_b1:
     mov ecx, 260
     call run_hc_mix_b1
 
-    ; Router (BF16) + Shared Expert Gate/Up (STQ) + Shared Gate Inp (F32) in parallel
+    ; Router (BF16) + Shared Gate Inp (F32) -> dedup -> MoE with Shared Expert interleaved
     lea rdi, [rbx + ACT_ROUTER_LOGITS]
     mov rsi, [r15 + Q4StqLayer.router_bf16]
     lea rdx, [rbx + ACT_CUR]
@@ -1814,23 +1955,6 @@ qwen4_stq_forward_b1:
     xor r9d, r9d
     call run_gemv_f32_b1
 
-    mov eax, [r15 + Q4StqLayer.shg_n]
-    lea rdi, [rbx + ACT_SHEXP_G]
-    mov rsi, [r15 + Q4StqLayer.shg_tr]
-    lea rdx, [rbx + ACT_CUR]
-    mov rcx, [r15 + Q4StqLayer.shg_suh]
-    mov r8,  [r15 + Q4StqLayer.shg_svh]
-    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_FF_SHEXP, Q4_N_EMBD, 2048, 1, rax, 1, 0
-
-    mov eax, [r15 + Q4StqLayer.shu_n]
-    lea rdi, [rbx + ACT_SHEXP_U]
-    mov rsi, [r15 + Q4StqLayer.shu_tr]
-    lea rdx, [rbx + ACT_CUR]
-    mov rcx, [r15 + Q4StqLayer.shu_suh]
-    mov r8,  [r15 + Q4StqLayer.shu_svh]
-    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_FF_SHEXP, Q4_N_EMBD, 2048, 1, rax, 1, 0
-
-    ; Top-8 router + B=1 dedup + Shared Expert SwiGLU (F32)
     ALLOC_KA r9
     lea rdx, [rbx + ACT_TOPK_IDS]
     mov [r9 + 0x00], rdx
@@ -1839,18 +1963,6 @@ qwen4_stq_forward_b1:
     lea rdx, [rbx + ACT_ROUTER_LOGITS]
     mov [r9 + 0x10], rdx
     ENQ KID_MOE_ROUTER, 256, 256, 3072, 1
-
-    ALLOC_KA r9
-    lea rdx, [rbx + ACT_SHEXP_MID]
-    mov [r9 + 0x00], rdx
-    lea rdx, [rbx + ACT_SHEXP_G]
-    mov [r9 + 0x08], rdx
-    lea rdx, [rbx + ACT_SHEXP_U]
-    mov [r9 + 0x10], rdx
-    mov dword [r9 + 0x18], Q4_N_FF_SHEXP
-    mov dword [r9 + 0x1C], 0
-    mov qword [r9 + 0x20], 0        ; F32 output
-    ENQ KID_SWIGLU, Q4_N_FF_SHEXP, 256, 0, 0
 
     ALLOC_KA r9
     lea rdx, [rbx + ACT_TOPK_IDS]
@@ -1863,19 +1975,11 @@ qwen4_stq_forward_b1:
     mov [r9 + 0x18], rdx
     ENQ KID_MOE_DEDUP_B1, 32, 32, 0, 1
 
-    ; Shared expert down (STQ 512 -> 2048) -> ACT_SHEXP_OUT
-    mov eax, [r15 + Q4StqLayer.shd_n]
-    lea rdi, [rbx + ACT_SHEXP_OUT]
-    mov rsi, [r15 + Q4StqLayer.shd_tr]
-    lea rdx, [rbx + ACT_SHEXP_MID]
-    mov rcx, [r15 + Q4StqLayer.shd_suh]
-    mov r8,  [r15 + Q4StqLayer.shd_svh]
-    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_EMBD, Q4_N_FF_SHEXP, 8192, 1, rax, 1, 0
-
-    ; Routed experts (STQ PAIR1) -> ACT_MOE_OUT
+    ; Routed experts (STQ PAIR1) with Shared Expert (shg/shu/swiglu/shd) interleaved
     mov edi, 1                      ; n_tok = 1
     mov esi, 8                      ; max_u = 8
     mov edx, 4                      ; split_u = 4
+    mov ecx, 1
     call run_moe_pair1
 
     ; Post-FFN HC Combine + Shared Expert Add
@@ -1956,20 +2060,28 @@ qwen4_stq_mtp_step:
     mov r13d, esi
     mov r14, rdx
     mov rbx, [g_state]
+    ; If a prior do_lm_head=0 MTP catchup is in-flight, pipeline directly without resetting kernargs
+    cmp dword [g_mtp_inflight], 0
+    jne .mtp_keep_ka
     call qwen4_stq_reset_ka
+.mtp_keep_ka:
 
-    ; 1. Host embed token -> KSLOT_HOST_EMB
+    ; 1. Host embed token -> slot 1 (KSLOT_HOST_EMB+8192) for async catchup, slot 0 for normal step
     mov edi, r12d
     mov rsi, [g_arena]
     add rsi, KSLOT_HOST_EMB
+    cmp qword [rsp], 0
+    jne .mtp_emb_s0
+    add rsi, 8192
+.mtp_emb_s0:
+    mov r15, rsi                    ; save host emb VA (callee-saved, free before L40)
     call qwen4_stq_embed_token
+    mov rdx, r15                    ; rdx = host emb VA (slot 0 or slot 1)
 
     ; 2. RMSNorm emb (1 group -> ACT_MTP_E_Q8) & h_in (4 groups -> ACT_MTP_H_Q8)
-    mov rax, [g_arena]
     ALLOC_KA r9
-    lea rdx, [rbx + ACT_CUR]
-    mov [r9 + 0x00], rdx
-    lea rdx, [rax + KSLOT_HOST_EMB]
+    lea rax, [rbx + ACT_CUR]
+    mov [r9 + 0x00], rax
     mov [r9 + 0x08], rdx
     mov rdx, [g_mtp_enorm]
     mov [r9 + 0x10], rdx
@@ -2024,6 +2136,10 @@ qwen4_stq_mtp_step:
     mov ecx, 260
     call run_hc_mix_b1
 
+    ; When do_lm_head == 0 (KV catchup only), skip q_proj, attention, o_proj, and entire FFN
+    cmp qword [rsp], 0
+    je .mtp_kv_only
+
     lea rdi, [rbx + ACT_ATTN_QFULL]
     mov rsi, [r15 + Q4StqLayer.mq_tr]
     lea rdx, [rbx + ACT_CUR_Q8]
@@ -2051,6 +2167,86 @@ qwen4_stq_mtp_step:
     mov edi, r13d
     mov esi, 1
     call qwen4_stq_qsa_layer
+    jmp .mtp_after_qsa
+
+.mtp_kv_only:
+    ; Populate blk.40 K/V + IK/IP caches at mtp_pos ONLY (eliminates ~55 MB dead Q/attn/O/FFN work)
+    lea rdi, [rbx + ACT_ATTN_K]
+    mov rsi, [r15 + Q4StqLayer.mk_tr]
+    lea rdx, [rbx + ACT_CUR_Q8]
+    mov ecx, 512
+    mov r8d, Q4_N_EMBD
+    mov r9d, 1
+    call run_gemv_q8_b1
+
+    lea rdi, [rbx + ACT_ATTN_V]
+    mov rsi, [r15 + Q4StqLayer.mv_tr]
+    lea rdx, [rbx + ACT_CUR_Q8]
+    mov ecx, 512
+    mov r8d, Q4_N_EMBD
+    xor r9d, r9d
+    call run_gemv_q8_b1
+
+    lea rdi, [rbx + ACT_QSA_IQK]
+    mov rsi, [r15 + Q4StqLayer.idx_tr]
+    lea rdx, [rbx + ACT_CUR]
+    mov ecx, QSA_IDX_ROWS
+    mov r8d, Q4_N_EMBD
+    xor r9d, r9d
+    call run_gemv_bf16_b1
+
+    ; Compute blk.40 ctx_layer_base -> r14
+    mov eax, [r15 + Q4StqLayer.state_idx]
+    imul rax, [g_ctx_layer_stride]
+    add rax, [g_ctx]
+    mov r14, rax
+
+    ; k_qsa_qk_rope (stores K_CACHE & V_CACHE at mtp_pos)
+    ALLOC_KA r9
+    lea rax, [rbx + ACT_ATTN_Q]
+    mov [r9 + KA_QR_Q_OUT], rax
+    lea rax, [rbx + ACT_ATTN_GATE]
+    mov [r9 + KA_QR_GATE_OUT], rax
+    lea rax, [rbx + ACT_ATTN_QFULL]
+    mov [r9 + KA_QR_QFULL], rax
+    lea rax, [rbx + ACT_ATTN_K]
+    mov [r9 + KA_QR_K_IN], rax
+    lea rax, [rbx + ACT_ATTN_V]
+    mov [r9 + KA_QR_V_IN], rax
+    mov [r9 + KA_QR_K_CACHE], r14
+    mov rax, r14
+    add rax, [g_ctx_v_off]
+    mov [r9 + KA_QR_V_CACHE], rax
+    mov rax, [r15 + Q4StqLayer.aux0]
+    mov [r9 + KA_QR_Q_NORM], rax
+    mov rax, [r15 + Q4StqLayer.aux1]
+    mov [r9 + KA_QR_K_NORM], rax
+    mov [r9 + KA_QR_POS0], r13d
+    mov dword [r9 + KA_QR_NROWS], 1
+    ENQ KID_QSA_QK_ROPE, (18 * 32), 32, 0, 1
+
+    ; k_qsa_iprep (stores IK & pooled IP at mtp_pos)
+    ALLOC_KA r9
+    lea rax, [rbx + ACT_QSA_IQK]
+    mov [r9 + KA_IP_IQK], rax
+    lea rax, [rbx + ACT_QSA_IQ]
+    mov [r9 + KA_IP_IQ_OUT], rax
+    mov rax, r14
+    add rax, [g_ctx_ik_off]
+    mov [r9 + KA_IP_IK], rax
+    mov rax, r14
+    add rax, [g_ctx_ip_off]
+    mov [r9 + KA_IP_IP], rax
+    mov rax, [r15 + Q4StqLayer.aux2]
+    mov [r9 + KA_IP_Q_NORM], rax
+    mov rax, [r15 + Q4StqLayer.aux3]
+    mov [r9 + KA_IP_K_NORM], rax
+    mov [r9 + KA_IP_POS0], r13d
+    mov dword [r9 + KA_IP_NROWS], 1
+    ENQ KID_QSA_IPREP, 256, 256, 4096, 0
+    jmp .mtp_kick_async
+
+.mtp_after_qsa:
 
     lea rdi, [rbx + ACT_MIX_Q8]
     lea rsi, [rbx + ACT_ATTN_OUT]
@@ -2165,6 +2361,7 @@ qwen4_stq_mtp_step:
     mov edi, 1
     mov esi, 8
     mov edx, 4
+    xor ecx, ecx
     call run_moe_pair1
 
     ; Post-FFN HC Combine + Shared Expert Add
@@ -2191,7 +2388,7 @@ qwen4_stq_mtp_step:
     ENQ KID_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 
     cmp qword [rsp], 0
-    je .mtp_sync
+    je .mtp_kick_async
 
     ; MTP final HC mixer + LM head
     mov rdi, [g_mtp_hc_norm]
@@ -2203,16 +2400,27 @@ qwen4_stq_mtp_step:
     mov edi, 1
     call run_lm_head
 
-.mtp_sync:
     call kfd_sync
     test eax, eax
     js kfd_batch_abort
+    mov dword [g_mtp_inflight], 0
 
-    xor eax, eax
-    cmp qword [rsp], 0
-    je .mtp_ret
     mov rax, [g_arena]
     mov eax, [rax + KSLOT_HOST_ARGMAX]
+    jmp .mtp_ret
+
+.mtp_kick_async:
+    ; Catchup KV populate needs no CPU readback: kick GPU and let next Draft 1 pipeline directly
+    cmp dword [g_profile], 0
+    jne .mtp_sync_prof
+    call kfd_kick
+    mov dword [g_mtp_inflight], 1
+    xor eax, eax
+    jmp .mtp_ret
+.mtp_sync_prof:
+    call qwen4_stq_sync_checked
+    mov dword [g_mtp_inflight], 0
+    xor eax, eax
 .mtp_ret:
     add rsp, 16
     pop r15
@@ -2263,7 +2471,8 @@ qwen4_stq_verify_b4:
     jmp .pick_sl
 .pick_done:
 
-    ; 1. Host embed & PLE lookup for 4 slots (pad unused slots >= n_tok with tok 0)
+    ; 1. Host embed (4 slots) -> launch INIT_HC + Layer 0 immediately so io_uring PLE overlaps Layer 0
+    PROF_MARK
     xor r12d, r12d
 .emb_lp:
     cmp r12d, 4
@@ -2281,27 +2490,10 @@ qwen4_stq_verify_b4:
     shl rdx, 13                     ; t * 8192
     add rsi, rdx
     call qwen4_stq_embed_token
-
-    cmp dword [g_has_ple], 0
-    je .emb_nx
-    mov eax, r12d
-    cmp eax, [rsp + 16]
-    jb .ple_ok
-    xor eax, eax
-.ple_ok:
-    mov rdi, [g_tok_hist_ptr]
-    mov esi, [rsp + 24]
-    add esi, eax
-    mov rdx, [g_arena]
-    add rdx, KSLOT_HOST_PLE
-    mov rcx, r12
-    shl rcx, 13
-    add rdx, rcx
-    call qwen4_stq_ple_lookup
-.emb_nx:
     inc r12d
     jmp .emb_lp
 .emb_done:
+    PROF_ACC PROF_DEC_EMBED, 0
 
     ; 2. Broadcast 4 embeddings -> ACT_RES_HC[0..3]
     mov rax, [g_arena]
@@ -2312,7 +2504,7 @@ qwen4_stq_verify_b4:
     mov [r9 + 0x08], rdx
     ENQ KID_INIT_HC, (4 * Q4_N_EMBD), 256, 0, 2
 
-    ; 3. 40 transformer layers
+    ; 3. 40 transformer layers (at Layer 1 entry, overlap PLE io_uring while Layer 0 runs on GPU)
     xor r14d, r14d
     lea r15, [g_layers]
 .lyr_lp:
@@ -2321,13 +2513,48 @@ qwen4_stq_verify_b4:
     cmp dword [g_has_ple], 0
     je .skip_ple
 
-    ; Layer 1 PLE (B=4)
+    ; Kick Layer 0 to GPU, run batched io_uring PLE on CPU while Layer 0 executes, then stage GTT->VRAM
+    call kfd_kick
+    PROF_MARK
+    mov rdi, [g_tok_hist_ptr]
+    mov esi, [rsp + 24]             ; pos0
+    mov edx, [rsp + 16]             ; n_tok (2..4)
+    mov rcx, [g_arena]
+    add rcx, KSLOT_HOST_PLE
+    mov r8d, 8192
+    call qwen4_stq_ple_lookup_batch
+    mov r12d, [rsp + 16]
+.ple_pad_lp:
+    cmp r12d, 4
+    jae .ple_pad_done
+    mov rsi, [g_arena]
+    add rsi, KSLOT_HOST_PLE
+    mov rdx, r12
+    shl rdx, 13
+    lea rdi, [rsi + rdx]
+    mov ecx, 1024
+    rep movsq
+    inc r12d
+    jmp .ple_pad_lp
+.ple_pad_done:
+    PROF_ACC PROF_DEC_PLE_IO, 0
+
+    ; Stage KSLOT_HOST_PLE -> VRAM ACT_PLE_EMB with bar=2 (syncs Layer 0 + invalidates L2 for fresh GTT)
+    mov rax, [g_arena]
+    ALLOC_KA r9
+    lea rdx, [rbx + ACT_PLE_EMB]
+    mov [r9 + 0x00], rdx
+    lea rdx, [rax + KSLOT_HOST_PLE]
+    mov [r9 + 0x08], rdx
+    mov dword [r9 + 0x10], (4 * Q4_N_EMBD)
+    ENQ KID_COPY_F32, (4 * Q4_N_EMBD / 4), 256, 0, 2
+
+    ; Layer 1 PLE (B=4, reading cached VRAM ACT_PLE_EMB)
     push qword 1                    ; bar
     push qword 8192                 ; x_stride
     lea rdi, [rbx + ACT_PLE_KEY]
     mov rsi, [g_ple_key]
-    mov rdx, [g_arena]
-    add rdx, KSLOT_HOST_PLE
+    lea rdx, [rbx + ACT_PLE_EMB]
     mov ecx, Q4_HC_DIM
     mov r8d, Q4_N_EMBD
     mov r9d, 32768                  ; y_stride
@@ -2338,8 +2565,7 @@ qwen4_stq_verify_b4:
     push qword 8192
     lea rdi, [rbx + ACT_PLE_VAL]
     mov rsi, [g_ple_val]
-    mov rdx, [g_arena]
-    add rdx, KSLOT_HOST_PLE
+    lea rdx, [rbx + ACT_PLE_EMB]
     mov ecx, Q4_N_EMBD
     mov r8d, Q4_N_EMBD
     mov r9d, 8192
@@ -2424,6 +2650,7 @@ qwen4_stq_verify_b4:
     mov [r9 + 0x60], rax
     mov [r9 + 0x68], rax
     ENQ KID_PLE_CONV_ADD_B8, Q4_HC_DIM, 256, 0, 1
+    PROF_ACC PROF_DEC_PLE_GPU, 1
 
 .skip_ple:
     ; Pre-Attention HC Mix (B=4)
@@ -2432,6 +2659,7 @@ qwen4_stq_verify_b4:
     mov rdx, [r15 + Q4StqLayer.hc_attn_up]
     mov ecx, 260
     call run_hc_mix_b4
+    PROF_ACC PROF_DEC_HC, 1
 
     cmp dword [r15 + Q4StqLayer.is_full_attn], 0
     jne .do_qsa
@@ -2467,6 +2695,7 @@ qwen4_stq_verify_b4:
     mov dword [r9 + 0x20], 256
     mov dword [r9 + 0x24], 2560
     ENQ KID_GEMV_Q8_B4_FAST, (64 * 64), 64, 32, 0
+    PROF_ACC PROF_DEC_GDN_PROJ, 1
 
     ; Conv4 + SiLU B=4 (4 checkpoints)
     mov eax, [r15 + Q4StqLayer.state_idx]
@@ -2532,6 +2761,7 @@ qwen4_stq_verify_b4:
     mov eax, [rsp + 16]             ; n_tok
     shl eax, 10                     ; n_tok * 32 * 32
     ENQ KID_GDN_NORM_GATE_F32, eax, 32, 0, 1
+    PROF_ACC PROF_DEC_GDN_CORE, 1
 
     ; STQ out_proj (B = n_tok) -> ACT_BLOCK_OUT
     mov r12d, [rsp + 16]
@@ -2542,6 +2772,7 @@ qwen4_stq_verify_b4:
     mov rcx, [r15 + Q4StqLayer.mo_suh]
     mov r8,  [r15 + Q4StqLayer.mo_svh]
     CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_EMBD, Q4_SSM_VAL_DIM, 8192, r12, rax, 2, 1
+    PROF_ACC PROF_DEC_GDN_PROJ, 1
     jmp .after_mixer
 
 .do_qsa:
@@ -2570,10 +2801,12 @@ qwen4_stq_verify_b4:
     mov rcx, [r15 + Q4StqLayer.mv_suh]
     mov r8,  [r15 + Q4StqLayer.mv_svh]
     CALL_SPEC1 rdi, rsi, rdx, rcx, r8, 512, Q4_N_EMBD, 2048, r12, rax, 1, 0
+    PROF_ACC PROF_DEC_QSA_PROJ, 1
 
     mov edi, [rsp + 24]             ; pos0
     mov esi, r12d                   ; n_tok
     call qwen4_stq_qsa_layer
+    PROF_ACC PROF_DEC_QSA_CORE, 1
 
     mov eax, [r15 + Q4StqLayer.mo_n]
     lea rdi, [rbx + ACT_BLOCK_OUT]
@@ -2582,6 +2815,7 @@ qwen4_stq_verify_b4:
     mov rcx, [r15 + Q4StqLayer.mo_suh]
     mov r8,  [r15 + Q4StqLayer.mo_svh]
     CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_EMBD, 4096, 8192, r12, rax, 2, 1
+    PROF_ACC PROF_DEC_QSA_PROJ, 1
 
 .after_mixer:
     ; Post-Attention HC Combine (4 rows)
@@ -2602,8 +2836,9 @@ qwen4_stq_verify_b4:
     mov rdx, [r15 + Q4StqLayer.hc_ffn_up]
     mov ecx, 260
     call run_hc_mix_b4
+    PROF_ACC PROF_DEC_HC, 1
 
-    ; Router (BF16 B=4) + Shared Expert Gate/Up (STQ B=n_tok) + Shared Gate Inp (pf_misc_rowdot)
+    ; Router (BF16 B=4) + Shared Gate Inp (pf_misc_rowdot) ONLY -> zero 4-WG shg/shu stall before dedup
     push qword 1
     push qword 8192
     lea rdi, [rbx + ACT_ROUTER_LOGITS]
@@ -2624,24 +2859,8 @@ qwen4_stq_verify_b4:
     mov [r9 + 0x10], rdx
     ENQ KID_PF_ROWDOT, (4 * 32), 32, 0, 0
 
+    ; Fused B=1..8 Router + Bitonic-Sorted 4-Bit-Nibble Dedup
     mov r12d, [rsp + 16]
-    mov eax, [r15 + Q4StqLayer.shg_n]
-    lea rdi, [rbx + ACT_SHEXP_G]
-    mov rsi, [r15 + Q4StqLayer.shg_tr]
-    lea rdx, [rbx + ACT_CUR]
-    mov rcx, [r15 + Q4StqLayer.shg_suh]
-    mov r8,  [r15 + Q4StqLayer.shg_svh]
-    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_FF_SHEXP, Q4_N_EMBD, 2048, r12, rax, 1, 0
-
-    mov eax, [r15 + Q4StqLayer.shu_n]
-    lea rdi, [rbx + ACT_SHEXP_U]
-    mov rsi, [r15 + Q4StqLayer.shu_tr]
-    lea rdx, [rbx + ACT_CUR]
-    mov rcx, [r15 + Q4StqLayer.shu_suh]
-    mov r8,  [r15 + Q4StqLayer.shu_svh]
-    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_FF_SHEXP, Q4_N_EMBD, 2048, r12, rax, 1, 0
-
-    ; Fused B=1..8 Router + Bitonic-Sorted 4-Bit-Nibble Dedup + Shared Expert SwiGLU
     ALLOC_KA r9
     lea rdx, [rbx + ACT_TOPK_IDS]
     mov [r9 + 0x00], rdx
@@ -2658,34 +2877,13 @@ qwen4_stq_verify_b4:
     mov [r9 + 0x30], r12d           ; n_tok in 2..4
     mov dword [r9 + 0x34], 0
     ENQ KID_RTR_DEDUP_B4, 256, 256, 256, 1
+    PROF_ACC PROF_DEC_RTR_SH, 1
 
-    ALLOC_KA r9
-    lea rdx, [rbx + ACT_SHEXP_MID]
-    mov [r9 + 0x00], rdx
-    lea rdx, [rbx + ACT_SHEXP_G]
-    mov [r9 + 0x08], rdx
-    lea rdx, [rbx + ACT_SHEXP_U]
-    mov [r9 + 0x10], rdx
-    mov eax, r12d
-    shl eax, 9                      ; n_tok * 512
-    mov [r9 + 0x18], eax
-    mov dword [r9 + 0x1C], 0
-    mov qword [r9 + 0x20], 0
-    ENQ KID_SWIGLU, eax, 256, 0, 0
-
-    ; Shared expert down (STQ B=n_tok)
-    mov eax, [r15 + Q4StqLayer.shd_n]
-    lea rdi, [rbx + ACT_SHEXP_OUT]
-    mov rsi, [r15 + Q4StqLayer.shd_tr]
-    lea rdx, [rbx + ACT_SHEXP_MID]
-    mov rcx, [r15 + Q4StqLayer.shd_suh]
-    mov r8,  [r15 + Q4StqLayer.shd_svh]
-    CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_EMBD, Q4_N_FF_SHEXP, 8192, r12, rax, 1, 1
-
-    ; Routed experts (STQ PAIR1, max_u=32, split_u=4)
+    ; Routed experts (STQ PAIR1, max_u=32) with full Shared Expert (shg/shu/swiglu/shd) interleaved
     mov edi, r12d
     mov esi, 32
     mov edx, 4
+    mov ecx, 1
     call run_moe_pair1
 
     ; Post-FFN HC Combine + Shared Expert Add (4 rows)
@@ -2701,6 +2899,7 @@ qwen4_stq_verify_b4:
     lea rdx, [rbx + ACT_SHEXP_GATE]
     mov [r9 + 0x20], rdx
     ENQ KID_HC_COMBINE, (4 * Q4_HC_DIM), 256, 0, 1
+    PROF_ACC PROF_DEC_HC, 1
 
     add r15, Q4StqLayer_size
     inc r14d
@@ -2729,6 +2928,7 @@ qwen4_stq_verify_b4:
     call kfd_sync
     test eax, eax
     js kfd_batch_abort
+    PROF_ACC PROF_DEC_LM_HEAD, 0
 
     ; Copy n_tok predicted token IDs to out_preds
     mov rsi, [g_arena]
@@ -2762,13 +2962,4 @@ qwen4_stq_commit_slot:
     mov [g_conv_cur], rcx
     lea rcx, [rax + ST_PLE_CONV]
     mov [g_ple_cur], rcx
-
-    ; Copy ACT_H_TRUNK[accept_k] (32 KiB) -> ACT_H_MTP
-    mov rax, rdi
-    shl rax, 15                     ; accept_k * 32768
-    lea rsi, [rdx + ACT_H_TRUNK]
-    add rsi, rax
-    lea rdi, [rdx + ACT_H_MTP]
-    mov ecx, Q4_HC_DIM / 2          ; 8192 * 4 / 8 = 4096 qwords
-    rep movsq
     ret
