@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 **/build/
+arch/gfx1250/engines/ergo/serve/build_*/
 *.o
 *.bin
 *.co
