@@ -1323,7 +1323,9 @@ kfd_mgpu_alloc_shared_wb:
     xor edi,edi
     mov edx,(KFD_MEM_USERPTR | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT)
     mov r8d,[gpu_count]
+    sub rsp,8
     call allocate
+    add rsp,8
     test rax,rax
     jz allocation_failed
     mov rdx,rax
