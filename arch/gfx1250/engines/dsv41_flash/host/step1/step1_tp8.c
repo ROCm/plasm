@@ -481,7 +481,9 @@ static int host_stopped(void) {
     return faulted(NULL);
 }
 
-static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6]) {
+/* Diagnostic only. On a missed preview keep the local cause until the exchange completes. */
+enum { EARLY_READY = -1, PREVIEW_TIMEOUT = -2, PREVIEW_PENDING = -3 };
+static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6], int *late) {
     const uint64_t start = now_ns();
     if (!T.b->early_tokens) {
         /* No extra packet in prep-only mode. Speculate into inactive
@@ -489,7 +491,7 @@ static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6]) {
         int n;
         while (!(n = step1_bridge_preview(T.b, tok))) {
             if (faulted(NULL)) return -1;
-            if (now_ns() - start >= limit_ns) return 0;
+            if (now_ns() - start >= limit_ns) { *late = PREVIEW_TIMEOUT; return 0; }
             _mm_pause();
         }
         return n;
@@ -498,13 +500,15 @@ static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6]) {
         uint8_t *p = T.host[r] + TARGET_AT;
         while (__atomic_load_n((uint64_t *)(void *)p, __ATOMIC_ACQUIRE) != epoch + 1) {
             if (faulted(NULL)) return -1;
-            if (now_ns() - start >= limit_ns) return 0;
+            if (now_ns() - start >= limit_ns) { *late = r; return 0; }
             _mm_pause();
         }
         if (*(uint32_t *)(void *)(p + 64) || *(uint32_t *)(void *)(p + 128) != (uint32_t)(epoch + 1)) return -1;
     }
     if (host_stopped()) return -1;
-    return step1_bridge_preview(T.b, tok);
+    const int n = step1_bridge_preview(T.b, tok);
+    if (!n) *late = PREVIEW_PENDING;
+    return n;
 }
 
 /* Both trays must take the same fallback path on a late ticket. The
@@ -516,7 +520,8 @@ void step1_tp8_early_wait(uint64_t limit_ns) {
     Early mine = {.inputs = T.h_step, .bank = b->cur_bank}, peer;
     if ((!b->early_tokens && !b->overlap_prep) || !b->early_armed) { step1_tp8_fault("early tokens not armed"); return; }
     b->early_armed = 0;
-    mine.count = target_result(e, limit_ns, mine.tok);
+    int late = EARLY_READY;
+    mine.count = target_result(e, limit_ns, mine.tok, &late);
     if (mine.count < 0) { step1_tp8_fault("invalid early target result or STOP"); return; }
 #ifdef SV_DRY
     if (T.tray && getenv("DSV41_DRY_TP8_EARLY_SKEW")) mine.tok[0] ^= 1;
@@ -529,7 +534,15 @@ void step1_tp8_early_wait(uint64_t limit_ns) {
     if (host_stopped() || peer.count < 0 || peer.count > 6 || mine.inputs != peer.inputs || mine.bank != peer.bank) {
         step1_tp8_fault("early target input mismatch or STOP"); return;
     }
-    if (!mine.count || !peer.count) { b->early_missed++; return; }
+    if (!mine.count || !peer.count) {
+        b->early_missed++;
+        fprintf(stderr, "server: early miss tray=%d step=%llu epoch=%llu bank=%u local=%s rank=%d peer_missed=%d\n",
+                (int)T.tray, (unsigned long long)b->steps_run + 1, (unsigned long long)e, mine.bank,
+                late >= 0 ? "ticket_timeout" : late == PREVIEW_PENDING ? "preview_pending" :
+                late == PREVIEW_TIMEOUT ? "preview_timeout" : mine.count ? "ready" : "injected",
+                late >= 0 ? late : -1, !peer.count);
+        return;
+    }
     const size_t bytes = (size_t)mine.count * sizeof(int32_t);
     if (mine.count != peer.count || memcmp(mine.tok, peer.tok, bytes)) {
         step1_tp8_fault("early target tokens differ between trays"); return;
