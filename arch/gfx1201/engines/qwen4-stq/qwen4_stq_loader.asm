@@ -3290,7 +3290,7 @@ finalize_model_trunk:
     push r14
     push r15
 
-    ; 1. Host embed_tokens pointers (MADV_WILLNEED eliminates first-prompt page-fault stalls)
+    ; 1. Host embed_tokens pointers (MADV_WILLNEED pre-populates table pages at load)
     lea rax, [mt_slots + (MT_GLOBAL_BASE + 0) * MtSlot_size]
     mov rdx, [rax + MtSlot.w_ptr]
     test rdx, rdx

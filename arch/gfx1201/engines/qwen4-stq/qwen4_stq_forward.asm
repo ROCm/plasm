@@ -2170,7 +2170,7 @@ qwen4_stq_mtp_step:
     jmp .mtp_after_qsa
 
 .mtp_kv_only:
-    ; Populate blk.40 K/V + IK/IP caches at mtp_pos ONLY (eliminates ~55 MB dead Q/attn/O/FFN work)
+    ; Populate blk.40 K/V + IK/IP caches at mtp_pos only (skips Q/attn/O/FFN work)
     lea rdi, [rbx + ACT_ATTN_K]
     mov rsi, [r15 + Q4StqLayer.mk_tr]
     lea rdx, [rbx + ACT_CUR_Q8]
@@ -2838,7 +2838,7 @@ qwen4_stq_verify_b4:
     call run_hc_mix_b4
     PROF_ACC PROF_DEC_HC, 1
 
-    ; Router (BF16 B=4) + Shared Gate Inp (pf_misc_rowdot) ONLY -> zero 4-WG shg/shu stall before dedup
+    ; Router (BF16 B=4) + Shared Gate Inp (pf_misc_rowdot) only, before dedup
     push qword 1
     push qword 8192
     lea rdi, [rbx + ACT_ROUTER_LOGITS]
