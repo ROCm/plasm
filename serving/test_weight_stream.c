@@ -1755,7 +1755,7 @@ static void test_mode2_lfu_vram_guard_and_full_ram_demote(void) {
     assert(ws.recs[0].vram_slot != WS_NONE && ws.recs[1].vram_slot != WS_NONE);
     assert(ws.recs[0].hits == 5 && ws.recs[1].hits == 5);
 
-    /* Fill ALL 4 Pool B slots with recs 2,3,4,5 (hits = 1 each -> Pool B full!) */
+    /* Fill all 4 Pool B slots with recs 2,3,4,5 (hits = 1 each -> Pool B full) */
     uint32_t b2345[4] = { 2, 3, 4, 5 };
     assert(ws_prefetch_batch(&ws, b2345, 4, WS_FLAG_NO_PROMOTE) == 0);
     assert(ws_wait_batch(&ws, b2345, 4, WS_FLAG_NO_PROMOTE, vas) == 0);
@@ -1774,7 +1774,7 @@ static void test_mode2_lfu_vram_guard_and_full_ram_demote(void) {
     assert(ws.recs[0].vram_slot != WS_NONE && ws.recs[1].vram_slot != WS_NONE);
 
     /* Heat rec 2 to hits = 5 (>= V.hits = 5): must promote rec 2, evict a cold rec in
-     * full Pool B, D2H-demote hot VRAM victim (0 or 1) into Pool B protected segment! */
+     * full Pool B, D2H-demote hot VRAM victim (0 or 1) into Pool B protected segment. */
     for (int i = 0; i < 2; i++) {
         assert(ws_prefetch_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
         assert(ws_wait_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
@@ -1785,7 +1785,7 @@ static void test_mode2_lfu_vram_guard_and_full_ram_demote(void) {
     uint32_t demoted = (ws.recs[0].vram_slot == WS_NONE) ? 0u : 1u;
     assert(ws.recs[demoted].host_slot != WS_NONE);
     verify_pattern((const uint8_t *)(uintptr_t)ws.recs[demoted].live_va, demoted + 1400u, (uint32_t)SLOT_B);
-    assert(ws.pool_host.slots[ws.recs[demoted].host_slot].io_pending == 1); /* protected! */
+    assert(ws.pool_host.slots[ws.recs[demoted].host_slot].io_pending == 1); /* protected */
 
     ws_destroy(&ws);
     close(fd);

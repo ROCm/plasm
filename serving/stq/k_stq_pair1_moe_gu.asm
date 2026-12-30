@@ -125,7 +125,7 @@ times (256 - 64) db 0
 %endmacro
 
 ; Fast bit-exact PAIR1 4-pair decode for n <= 32 & w16 (lo32=v33 -> v24..v27).
-; Uses v_bfe_u32 (width=16) to save 3 VALU ops vs lshrrev+and.
+; Uses v_bfe_u32 (width=16) for single-instruction bitfield extraction.
 %macro PAIR1_DECODE_4_LO32 0
     R4_V_BFE_U32         24, R_VSRC(33), 37, R_IMM(16)
     R4_V_BFE_U32         25, R_VSRC(33), 38, R_IMM(16)
@@ -758,7 +758,7 @@ times (256 - 64) db 0
 
     ; ========================================================================
     ; Fast Path 1b: 2 active tokens (s62=t0, s63=t1), n <= 32 & w16,
-    ;               4-kb superblock ping-pong LDS (8x fewer barriers), dual-tile 128B
+    ;               4-kb superblock ping-pong LDS, dual-tile 128B
     ; ========================================================================
 .fast_2tok_n32_entry:
     R4_S_LOAD_B64        10, 0, 8                   ; reload x_f32 base
