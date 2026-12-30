@@ -1054,13 +1054,46 @@ dsv41_dspark_draft:
     mov r9d, 1
     call kfd_enqueue
 
-    ; Shared expert w1 + w3 -> split_buf slices (0 KiB, 512 KiB)
+    ; Zero-sync GPU dedup + resident MTP pointer scatter-fill (dspark_glue mode=5, 1 WG)
+    cmp qword [rbx + Dsv41Ctx.ds_res_exp_tbl_va], 0
+    jne .dr_res_moe
+    ; Fallback host-sync path (never taken when ds_res_exp_tbl_va is initialized)
+    call kfd_kick
+    call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
+    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+.dr_res_moe:
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.res_moe_tbl_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_topk_ids_va]
+    mov [rax + 0x08], rdx
+    mov rdx, r14
+    shl rdx, 14                     ; s * 128 * 128
+    add rdx, [rbx + Dsv41Ctx.ds_res_exp_tbl_va]
+    mov [rax + 0x10], rdx
+    mov edx, [rsp + 0x30]
+    mov [rax + 0x40], edx           ; B
+    mov dword [rax + 0x44], DSV41_DSPARK_TOP_K ; topk = 3
+    imul edx, edx, DSV41_DSPARK_TOP_K
+    mov [rax + 0x48], edx           ; param0 = max_uniq = B * 3
+    mov dword [rax + 0x50], 5       ; mode = 5 (dedup + fill ptrs)
+    mov rdi, [rbx + Dsv41Ctx.k_dspark_glue]
+    mov rsi, rax
+    mov edx, 256
+    mov ecx, 256
+    mov r8d, 1024
+    mov r9d, 1
+    call kfd_enqueue
+
+    ; Shared expert w1 + w3 -> split_buf slices (0 KiB, 512 KiB), concurrent with mode=5
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.shexp_w1]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_shexp_gate_va]
-    mov r8d, [rsp + 0x30]
-    or  r8d, (1 << 16)
+    mov r8d, [rsp + 0x30]           ; barrier=0 (concurrent with mode=5)
     mov r9d, (0x00 << 16) | 4
     call ds_spec1_batch_s1
 
@@ -1118,175 +1151,33 @@ dsv41_dspark_draft:
     mov r9d, 3
     call ds_spec1_batch
 
-    ; Sync GPU to read B*3 topk_ids on host and deduplicate resident MTP experts
-    call kfd_kick
-    call kfd_sync
-    test rax, rax
-    js kfd_batch_abort
-    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
-
-    ; Deduplicate ds_topk_ids[B, 3] -> uniq_ids, uniq_mask, uniq_slots (n_uniq <= 24)
-    mov r8, [rbx + Dsv41Ctx.uniq_ids_va]
-    mov r9, [rbx + Dsv41Ctx.uniq_mask_va]
-    mov r10, [rbx + Dsv41Ctx.uniq_slots_va]
-    mov r11, [rbx + Dsv41Ctx.ds_topk_ids_va]
-    xor r12d, r12d                  ; n_uniq = 0
-    xor ecx, ecx                    ; tok = 0..B-1
-.dr_dd_t:
-    cmp ecx, [rsp + 0x30]
-    jae .dr_dd_done
-    xor edx, edx                    ; slot = 0..2
-.dr_dd_s:
-    cmp edx, DSV41_DSPARK_TOP_K
-    jae .dr_dd_tnx
-    mov eax, ecx
-    imul eax, eax, DSV41_DSPARK_TOP_K
-    add eax, edx
-    mov esi, [r11 + rax*4]          ; expert e (0..127)
-    ; Search existing u = 0 .. n_uniq - 1
-    xor edi, edi
-.dr_dd_f:
-    cmp edi, r12d
-    jae .dr_dd_new
-    cmp [r8 + rdi*4], esi
-    je .dr_dd_hit
-    inc edi
-    jmp .dr_dd_f
-.dr_dd_new:
-    mov [r8 + r12*4], esi
-    mov dword [r9 + r12*4], 0
-    mov dword [r10 + r12*4], 0
-    mov edi, r12d
-    inc r12d
-.dr_dd_hit:
-    ; uniq_mask[u] |= (1 << tok); uniq_slots[u] |= (slot << (tok * 4))
-    mov eax, 1
-    shl eax, cl
-    or [r9 + rdi*4], eax
-    push rcx
-    shl ecx, 2
-    mov eax, edx
-    shl eax, cl
-    or [r10 + rdi*4], eax
-    pop rcx
-    inc edx
-    jmp .dr_dd_s
-.dr_dd_tnx:
-    inc ecx
-    jmp .dr_dd_t
-
-.dr_dd_done:
-    mov [rsp + 0x20], r12d          ; n_uniq
-    ; Fill MTP PAIR1 ptr/rate tables for u = 0 .. n_uniq - 1
-    mov rbp, [rsp + 0x18]
-    lea r13, [r15 + Dsv41Layer.rate_groups] ; rg0
-    movzx esi, word [r13 + Dsv41RateGroup.n_gate] ; 32
-    mov rax, rsi
-    imul rax, rax, DSV41_TRELLIS_BYTES_PER_N      ; per-expert trellis stride (2949120)
-    mov [rsp + 0x28], rax
-
-    xor ecx, ecx
-.dr_pt_lp:
-    cmp ecx, r12d
-    jae .dr_pt_term
-    mov r8, [rbx + Dsv41Ctx.uniq_ids_va]
-    mov r8d, [r8 + rcx*4]           ; e (0..127)
-    mov r9, r8
-    imul r9, [rsp + 0x28]           ; e * expert_tr_stride
-
-    mov r10, [rbp + Dsv41PackIndex.dspark + Dsv41DsparkIndex.mtp_expert_gate_tr_va + r14*8]
-    add r10, r9
-    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
-    mov [rdx + rcx*8], r10
-
-    mov r10, [rbp + Dsv41PackIndex.dspark + Dsv41DsparkIndex.mtp_expert_up_tr_va + r14*8]
-    add r10, r9
-    mov rdx, [rbx + Dsv41Ctx.up_ptrs_va]
-    mov [rdx + rcx*8], r10
-
-    mov r10, [rbp + Dsv41PackIndex.dspark + Dsv41DsparkIndex.mtp_expert_dn_tr_va + r14*8]
-    add r10, r9
-    mov rdx, [rbx + Dsv41Ctx.dn_ptrs_va]
-    mov [rdx + rcx*8], r10
-
-    movzx eax, word [r13 + Dsv41RateGroup.n_gate]
-    mov rdx, [rbx + Dsv41Ctx.gate_n_va]
-    mov [rdx + rcx*4], eax
-    movzx eax, word [r13 + Dsv41RateGroup.n_up]
-    mov rdx, [rbx + Dsv41Ctx.up_n_va]
-    mov [rdx + rcx*4], eax
-    movzx eax, word [r13 + Dsv41RateGroup.n_dn]
-    mov rdx, [rbx + Dsv41Ctx.dn_n_va]
-    mov [rdx + rcx*4], eax
-
-    imul rax, r8, DSV41_SUH_GATE_BYTES
-    imul r9,  r8, DSV41_SVH_GATE_BYTES
-
-    mov r10, [r13 + Dsv41RateGroup.gate_suh_va]
-    add r10, rax
-    mov rdx, [rbx + Dsv41Ctx.gate_suh_ptrs_va]
-    mov [rdx + rcx*8], r10
-    mov r10, [r13 + Dsv41RateGroup.gate_svh_va]
-    add r10, r9
-    mov rdx, [rbx + Dsv41Ctx.gate_svh_ptrs_va]
-    mov [rdx + rcx*8], r10
-
-    mov r10, [r13 + Dsv41RateGroup.up_suh_va]
-    add r10, rax
-    mov rdx, [rbx + Dsv41Ctx.up_suh_ptrs_va]
-    mov [rdx + rcx*8], r10
-    mov r10, [r13 + Dsv41RateGroup.up_svh_va]
-    add r10, r9
-    mov rdx, [rbx + Dsv41Ctx.up_svh_ptrs_va]
-    mov [rdx + rcx*8], r10
-
-    mov r10, [r13 + Dsv41RateGroup.dn_suh_va]
-    add r10, r9
-    mov rdx, [rbx + Dsv41Ctx.dn_suh_ptrs_va]
-    mov [rdx + rcx*8], r10
-    mov r10, [r13 + Dsv41RateGroup.dn_svh_va]
-    add r10, rax
-    mov rdx, [rbx + Dsv41Ctx.dn_svh_ptrs_va]
-    mov [rdx + rcx*8], r10
-
-    inc ecx
-    jmp .dr_pt_lp
-
-.dr_pt_term:
-    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
-    mov qword [rdx + r12*8], 0
-    mov rdx, [rbx + Dsv41Ctx.dn_ptrs_va]
-    mov qword [rdx + r12*8], 0
-    mov rdx, [rbx + Dsv41Ctx.uniq_mask_va]
-    mov dword [rdx + r12*4], 0
-    sfence
-
-    ; 3j. Resident deduplicated PAIR1 MoE GU (B=5, topk=3, n_uniq)
+    ; 3j. Zero-sync resident deduplicated PAIR1 MoE GU (B, topk=3, max_uniq=B*3)
+    mov r12, [rbx + Dsv41Ctx.res_moe_tbl_va]
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_moe_mid_va]
     mov [rax + 0x00], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
     mov [rax + 0x08], rdx
-    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GATE_P]
     mov [rax + 0x10], rdx
-    mov rdx, [rbx + Dsv41Ctx.up_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UP_P]
     mov [rax + 0x18], rdx
-    mov rdx, [rbx + Dsv41Ctx.gate_suh_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GSUH_P]
     mov [rax + 0x20], rdx
-    mov rdx, [rbx + Dsv41Ctx.gate_svh_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GSVH_P]
     mov [rax + 0x28], rdx
-    mov rdx, [rbx + Dsv41Ctx.up_suh_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USUH_P]
     mov [rax + 0x30], rdx
-    mov rdx, [rbx + Dsv41Ctx.up_svh_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USVH_P]
     mov [rax + 0x38], rdx
-    mov rdx, [rbx + Dsv41Ctx.gate_n_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GATE_N]
     mov [rax + 0x40], rdx
-    mov rdx, [rbx + Dsv41Ctx.up_n_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UP_N]
     mov [rax + 0x48], rdx
-    mov rdx, [rbx + Dsv41Ctx.uniq_mask_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UMASK]
     mov [rax + 0x50], rdx
-    mov rdx, [rbx + Dsv41Ctx.uniq_slots_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USLOTS]
     mov [rax + 0x58], rdx
     mov rdx, [rbx + Dsv41Ctx.pair1_table_va]
     mov [rax + 0x60], rdx
@@ -1295,16 +1186,16 @@ dsv41_dspark_draft:
     mov dword [rax + 0x70], DSV41_DSPARK_TOP_K  ; topk = 3
     mov dword [rax + 0x74], STQ_TILE_ORDER_PM   ; pair_major | w16
     mov dword [rax + 0x78], DSV41_SWIGLU_LIMIT_F32
-    mov edx, [rsp + 0x20]                       ; n_uniq
-    imul edx, edx, 18 * 256                     ; n_uniq * (2304/128) * 256
+    mov edx, [rsp + 0x30]
+    imul edx, edx, DSV41_DSPARK_TOP_K * 18 * 256
     mov rdi, [rbx + Dsv41Ctx.k_moe_gu]
     mov rsi, rax
     mov ecx, 256
     mov r8d, 4096
-    mov r9d, 1                      ; resident MTP experts + uncached GTT ptrs
+    mov r9d, 1
     call kfd_enqueue
 
-    ; 3k. Resident deduplicated PAIR1 MoE DN (B=5, topk=3, split_u=4)
+    ; 3k. Zero-sync resident deduplicated PAIR1 MoE DN (B, topk=3, split_u=4)
     mov rdi, rbx
     call eng_alloc_karg
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_split_buf_va]
@@ -1313,17 +1204,17 @@ dsv41_dspark_draft:
     mov [rax + 0x08], rdx
     mov rdx, [rbx + Dsv41Ctx.ds_topk_w_va]
     mov [rax + 0x10], rdx
-    mov rdx, [rbx + Dsv41Ctx.dn_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DN_P]
     mov [rax + 0x18], rdx
-    mov rdx, [rbx + Dsv41Ctx.dn_suh_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DSUH_P]
     mov [rax + 0x20], rdx
-    mov rdx, [rbx + Dsv41Ctx.dn_svh_ptrs_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DSVH_P]
     mov [rax + 0x28], rdx
-    mov rdx, [rbx + Dsv41Ctx.dn_n_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DN_N]
     mov [rax + 0x30], rdx
-    mov rdx, [rbx + Dsv41Ctx.uniq_mask_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UMASK]
     mov [rax + 0x38], rdx
-    mov rdx, [rbx + Dsv41Ctx.uniq_slots_va]
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USLOTS]
     mov [rax + 0x40], rdx
     mov rdx, [rbx + Dsv41Ctx.pair1_table_va]
     mov [rax + 0x48], rdx
@@ -1334,8 +1225,8 @@ dsv41_dspark_draft:
     mov dword [rax + 0x5C], DSV41_DSPARK_TOP_K  ; topk = 3
     mov dword [rax + 0x60], 4                   ; split_u = 4
     mov dword [rax + 0x64], STQ_TILE_ORDER_PM
-    mov edx, [rsp + 0x20]
-    mov [rax + 0x68], edx                       ; num_uniq
+    imul edx, edx, DSV41_DSPARK_TOP_K
+    mov [rax + 0x68], edx                       ; num_uniq = max_uniq (early breaks on dn_ptr==0)
     mov rdi, [rbx + Dsv41Ctx.k_moe_dn]
     mov rsi, rax
     mov edx, 4 * 40 * 256
@@ -2329,6 +2220,7 @@ dsv41_step_verify:
     VFY_PROF_ACC_SYNC PROF_VFY_ATTN_PROJ
 
     ; 3e. Indexer pass (INDEX_SOURCE && max_seen > 0)
+    ; Overlap idx_wk (split_off=0 KiB) + idx_wq_b (split_off=64 KiB) + idx_weights_proj
     test dword [r15 + Dsv41Layer.flags], DSV41_LF_INDEX_SOURCE
     jz .vfy_csa
     cmp dword [rsp + 0x020], 0
@@ -2336,15 +2228,40 @@ dsv41_step_verify:
 
     mov r8d, [rsp + 0x024]          ; n_emit
     test r8d, r8d
-    jz .vfy_idx_q
+    jz .vfy_idx_q_only
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.idx_wk]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_latent_out_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_idx_k_in_va]
-    mov r9d, 4
-    call ds_spec1_batch
+    or  r8d, (1 << 16)              ; barrier=1 (waits for k_qk_rope latent_out)
+    mov r9d, (0x00 << 16) | 4       ; off=0 KiB, sk=4
+    call ds_spec1_batch_s1
 
-.vfy_idx_q:
+    mov rdi, rbx
+    lea rsi, [r15 + Dsv41Layer.idx_wq_b]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_qr_buf_va]
+    mov rcx, [rbx + Dsv41Ctx.ds_vfy_idx_q_buf_va]
+    mov r8d, [rsp + 0x000]          ; barrier=0 (concurrent with idx_wk!)
+    mov r9d, (0x10 << 16) | 2       ; off=64 KiB, sk=2
+    call ds_spec1_batch_s1
+
+    mov rdi, rbx
+    lea rsi, [r15 + Dsv41Layer.idx_wk]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_idx_k_in_va]
+    mov ecx, [rsp + 0x024]
+    or  ecx, (1 << 16)              ; barrier=1
+    mov r8d, (0x00 << 16) | 4
+    call ds_spec1_batch_s2
+
+    mov rdi, rbx
+    lea rsi, [r15 + Dsv41Layer.idx_wq_b]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_idx_q_buf_va]
+    mov ecx, [rsp + 0x000]          ; barrier=0 (concurrent with idx_wk reduce!)
+    mov r8d, (0x10 << 16) | 2
+    call ds_spec1_batch_s2
+    jmp .vfy_idx_w
+
+.vfy_idx_q_only:
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.idx_wq_b]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_qr_buf_va]
@@ -2352,6 +2269,8 @@ dsv41_step_verify:
     mov r8d, [rsp + 0x000]
     mov r9d, 2
     call ds_spec1_batch
+
+.vfy_idx_w:
 
     ; idx_weights_proj (pf_glue mode=3, sub=0, E=32)
     mov rdi, rbx
@@ -2926,6 +2845,10 @@ dsv41_step_verify:
 .vfy_l3_skip:
 %endif
 
+    ; Zero-sync 100%-resident GPU MoE fast path (unified Strix Halo, 0 SSD misses)
+    cmp dword [rbx + Dsv41Ctx.trunk_all_resident], 0
+    jne .vfy_res_moe
+
     ; Sync GPU -> IMMEDIATELY kick overlapped shared expert -> host unpin/dedup/prefetch/resolve
     call kfd_kick
     call kfd_sync
@@ -3335,6 +3258,173 @@ dsv41_step_verify:
     mov r8d, 4096
     mov r9d, 1
     call kfd_enqueue
+    jmp .vfy_moe_reduce
+
+.vfy_res_moe:
+    ; Zero-sync GPU dedup + resident trunk pointer scatter-fill (dspark_glue mode=5, 1 WG)
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.res_moe_tbl_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_topk_ids_va]
+    mov [rax + 0x08], rdx
+    mov rdx, r14
+    imul rdx, rdx, DSV41_N_EXPERTS * DSV41_RES_EXP_STRIDE
+    add rdx, [rbx + Dsv41Ctx.trunk_res_exp_tbl_va]
+    mov [rax + 0x10], rdx
+    mov ecx, [rsp + 0x000]
+    mov [rax + 0x40], ecx           ; B
+    mov dword [rax + 0x44], DSV41_TOP_K
+    imul ecx, ecx, DSV41_TOP_K
+    mov [rax + 0x48], ecx           ; max_uniq = B * 6
+    mov dword [rax + 0x50], 5       ; mode = 5
+    mov rdi, [rbx + Dsv41Ctx.k_dspark_glue]
+    mov rsi, rax
+    mov edx, 256
+    mov ecx, 256
+    mov r8d, 1024
+    mov r9d, 1
+    call kfd_enqueue
+
+    ; Shared expert w1 + w3 (sk=1 on unified Halo), concurrent with 1-WG mode=5
+    mov rdi, rbx
+    lea rsi, [r15 + Dsv41Layer.shexp_w1]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov rcx, [rbx + Dsv41Ctx.ds_vfy_shexp_gate_va]
+    mov r8d, [rsp + 0x000]          ; barrier=0 (concurrent with mode=5)
+    mov r9d, 1                      ; sk=1
+    call ds_spec1_batch_s1
+
+    mov rdi, rbx
+    lea rsi, [r15 + Dsv41Layer.shexp_w3]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov rcx, [rbx + Dsv41Ctx.ds_vfy_shexp_up_va]
+    mov r8d, [rsp + 0x000]          ; barrier=0 (concurrent with w1 & mode=5)
+    mov r9d, 1
+    or r9d, (0x80 << 16)
+    call ds_spec1_batch_s1
+
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_shexp_gate_va]
+    mov [rax + 0x00], rdx
+    mov [rax + 0x08], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_shexp_up_va]
+    mov [rax + 0x10], rdx
+    mov ecx, [rsp + 0x000]
+    mov [rax + 0x50], ecx
+    mov dword [rax + 0x54], DSV41_MOE_INTER
+    mov dword [rax + 0x5C], 5
+    mov dword [rax + 0x60], 0
+    mov dword [rax + 0x68], DSV41_SWIGLU_LIMIT_F32
+    mov edx, ecx
+    imul edx, edx, DSV41_MOE_INTER / 4
+    add edx, 255
+    and edx, ~255
+    mov rdi, [rbx + Dsv41Ctx.k_pf_glue]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 256
+    mov r9d, 1                      ; waits for w1, w3, and mode=5
+    call kfd_enqueue
+
+    mov rdi, rbx
+    lea rsi, [r15 + Dsv41Layer.shexp_w2]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_shexp_gate_va]
+    mov rcx, [rbx + Dsv41Ctx.ds_vfy_shexp_out_va]
+    mov r8d, [rsp + 0x000]
+    mov r9d, 1
+    call ds_spec1_batch
+    VFY_PROF_ACC_SYNC PROF_VFY_ROUTER_SHEXP
+
+    ; Zero-sync PAIR1 MoE GU reading L2-cached res_moe_tbl_va
+    mov r12, [rbx + Dsv41Ctx.res_moe_tbl_va]
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_moe_mid_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov [rax + 0x08], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GATE_P]
+    mov [rax + 0x10], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UP_P]
+    mov [rax + 0x18], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GSUH_P]
+    mov [rax + 0x20], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GSVH_P]
+    mov [rax + 0x28], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USUH_P]
+    mov [rax + 0x30], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USVH_P]
+    mov [rax + 0x38], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_GATE_N]
+    mov [rax + 0x40], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UP_N]
+    mov [rax + 0x48], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UMASK]
+    mov [rax + 0x50], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USLOTS]
+    mov [rax + 0x58], rdx
+    mov rdx, [rbx + Dsv41Ctx.pair1_table_va]
+    mov [rax + 0x60], rdx
+    mov dword [rax + 0x68], DSV41_HIDDEN
+    mov dword [rax + 0x6C], DSV41_MOE_INTER
+    mov dword [rax + 0x70], DSV41_TOP_K
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x74], edx
+    mov dword [rax + 0x78], DSV41_SWIGLU_LIMIT_F32
+    mov edx, [rsp + 0x000]
+    imul edx, edx, DSV41_TOP_K * 18 * 256
+    mov rdi, [rbx + Dsv41Ctx.k_moe_gu]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 4096
+    mov r9d, 1
+    call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_MOE_GU
+
+    ; Zero-sync PAIR1 MoE DN (split_u=6, early breaks on dn_ptr==0)
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_split_buf_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_moe_mid_va]
+    mov [rax + 0x08], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_topk_w_va]
+    mov [rax + 0x10], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DN_P]
+    mov [rax + 0x18], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DSUH_P]
+    mov [rax + 0x20], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DSVH_P]
+    mov [rax + 0x28], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_DN_N]
+    mov [rax + 0x30], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_UMASK]
+    mov [rax + 0x38], rdx
+    lea rdx, [r12 + DSV41_RES_MOE_OFF_USLOTS]
+    mov [rax + 0x40], rdx
+    mov rdx, [rbx + Dsv41Ctx.pair1_table_va]
+    mov [rax + 0x48], rdx
+    mov dword [rax + 0x50], DSV41_MOE_INTER
+    mov dword [rax + 0x54], DSV41_HIDDEN
+    mov ecx, [rsp + 0x000]
+    mov [rax + 0x58], ecx
+    mov dword [rax + 0x5C], DSV41_TOP_K
+    mov dword [rax + 0x60], 6
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x64], edx
+    imul ecx, ecx, DSV41_TOP_K
+    mov [rax + 0x68], ecx           ; num_uniq = max_uniq
+    mov rdi, [rbx + Dsv41Ctx.k_moe_dn]
+    mov rsi, rax
+    mov edx, 6 * 40 * 256
+    mov ecx, 256
+    mov r8d, 4096
+    mov r9d, 1
+    call kfd_enqueue
+
+.vfy_moe_reduce:
 
     ; Reduce split_u=6 into ds_vfy_shexp_out_va (see dsv41_forward.asm)
     mov rdi, rbx
@@ -3385,6 +3475,10 @@ dsv41_step_verify:
     mov r8d, 256
     mov r9d, 1
     call kfd_enqueue
+    cmp dword [rbx + Dsv41Ctx.trunk_all_resident], 0
+    je .vfy_no_kick
+    call kfd_kick
+.vfy_no_kick:
     VFY_PROF_ACC_SYNC PROF_VFY_FFN_POST
 
     inc r14d
