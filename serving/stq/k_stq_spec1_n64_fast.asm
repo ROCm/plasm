@@ -129,6 +129,51 @@ times (256 - 64) db 0
     R4_V_DUAL_DOT2ACC_F32_F16 %2,       26, %5, (%1 + 1), 25, %6
 %endmacro
 
+; Multi-token VOPD dot for B=2..8 with overlapped LDS loads for tokens 4..7
+%macro SPEC1_N64_DOT_MULTI 2        ; base_off (0 or 32), unique_lbl
+    R4_DS_LOAD_B32       28, 0, (%1 + 0)
+    R4_DS_LOAD_B32       29, 0, (%1 + 16)
+    R4_DS_LOAD_B32       30, 0, (%1 + 256)
+    R4_DS_LOAD_B32       31, 0, (%1 + 272)
+    R4_S_CMP_LT_U32      R_IMM(2), 15
+    R4_S_CBRANCH_SCC0    .sm2_%2
+    R4_DS_LOAD_B32       32, 0, (%1 + 512)
+    R4_DS_LOAD_B32       33, 0, (%1 + 528)
+    R4_DS_LOAD_B32       34, 0, (%1 + 768)
+    R4_DS_LOAD_B32       35, 0, (%1 + 784)
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_2TOK_EXACT  8,  16, 28, 29, 30, 31
+    R4_S_CMP_LT_U32      R_IMM(4), 15
+    R4_S_CBRANCH_SCC0    .sm4_%2
+    R4_DS_LOAD_B32       28, 0, (%1 + 1024)
+    R4_DS_LOAD_B32       29, 0, (%1 + 1040)
+    R4_DS_LOAD_B32       30, 0, (%1 + 1280)
+    R4_DS_LOAD_B32       31, 0, (%1 + 1296)
+    DOT_TILE_2TOK_EXACT  10, 18, 32, 33, 34, 35
+    R4_S_CMP_LT_U32      R_IMM(6), 15
+    R4_S_CBRANCH_SCC0    .sm6_%2
+    R4_DS_LOAD_B32       32, 0, (%1 + 1536)
+    R4_DS_LOAD_B32       33, 0, (%1 + 1552)
+    R4_DS_LOAD_B32       34, 0, (%1 + 1792)
+    R4_DS_LOAD_B32       35, 0, (%1 + 1808)
+    R4_S_WAIT_DSCNT      4
+    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_2TOK_EXACT  14, 22, 32, 33, 34, 35
+    R4_S_BRANCH          .smd_%2
+.sm6_%2:
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
+    R4_S_BRANCH          .smd_%2
+.sm4_%2:
+    DOT_TILE_2TOK_EXACT  10, 18, 32, 33, 34, 35
+    R4_S_BRANCH          .smd_%2
+.sm2_%2:
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_2TOK_EXACT  8,  16, 28, 29, 30, 31
+.smd_%2:
+%endmacro
+
     ; --- Load kernargs ---
     R4_S_MOV_B32         3,  S_TTMP9                ; s3 = tgid
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=y, s[6:7]=trellis, s[8:9]=x, s[10:11]=suh
@@ -573,39 +618,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
-
-    R4_DS_LOAD_B32       28, 0, 0
-    R4_DS_LOAD_B32       29, 0, 16
-    R4_DS_LOAD_B32       30, 0, 256
-    R4_DS_LOAD_B32       31, 0, 272
-    R4_DS_LOAD_B32       32, 0, 512
-    R4_DS_LOAD_B32       33, 0, 528
-    R4_DS_LOAD_B32       34, 0, 768
-    R4_DS_LOAD_B32       35, 0, 784
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  8,  16, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  10, 18, 32, 33, 34, 35
-
-    R4_S_CMP_LT_U32      R_IMM(4), 15
-    R4_S_CBRANCH_SCC0    .bm_after_a
-    R4_DS_LOAD_B32       28, 0, 1024
-    R4_DS_LOAD_B32       29, 0, 1040
-    R4_DS_LOAD_B32       30, 0, 1280
-    R4_DS_LOAD_B32       31, 0, 1296
-    R4_S_CMP_LT_U32      R_IMM(6), 15
-    R4_S_CBRANCH_SCC0    .bm_a_45
-    R4_DS_LOAD_B32       32, 0, 1536
-    R4_DS_LOAD_B32       33, 0, 1552
-    R4_DS_LOAD_B32       34, 0, 1792
-    R4_DS_LOAD_B32       35, 0, 1808
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  14, 22, 32, 33, 34, 35
-    R4_S_BRANCH          .bm_after_a
-.bm_a_45:
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
-.bm_after_a:
+    SPEC1_N64_DOT_MULTI  0, la
 
     ; --- Tile B (always prefetches in pairs 0..2) ---
     R4_S_WAIT_LOADCNT    1
@@ -616,39 +629,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
-
-    R4_DS_LOAD_B32       28, 0, 32
-    R4_DS_LOAD_B32       29, 0, 48
-    R4_DS_LOAD_B32       30, 0, 288
-    R4_DS_LOAD_B32       31, 0, 304
-    R4_DS_LOAD_B32       32, 0, 544
-    R4_DS_LOAD_B32       33, 0, 560
-    R4_DS_LOAD_B32       34, 0, 800
-    R4_DS_LOAD_B32       35, 0, 816
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  8,  16, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  10, 18, 32, 33, 34, 35
-
-    R4_S_CMP_LT_U32      R_IMM(4), 15
-    R4_S_CBRANCH_SCC0    .bm_after_b
-    R4_DS_LOAD_B32       28, 0, 1056
-    R4_DS_LOAD_B32       29, 0, 1072
-    R4_DS_LOAD_B32       30, 0, 1312
-    R4_DS_LOAD_B32       31, 0, 1328
-    R4_S_CMP_LT_U32      R_IMM(6), 15
-    R4_S_CBRANCH_SCC0    .bm_b_45
-    R4_DS_LOAD_B32       32, 0, 1568
-    R4_DS_LOAD_B32       33, 0, 1584
-    R4_DS_LOAD_B32       34, 0, 1824
-    R4_DS_LOAD_B32       35, 0, 1840
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  14, 22, 32, 33, 34, 35
-    R4_S_BRANCH          .bm_after_b
-.bm_b_45:
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
-.bm_after_b:
+    SPEC1_N64_DOT_MULTI  32, lb
 
     R4_V_ADD_NC_U32_E32  0,  R_IMM(64), 0
     R4_S_ADD_CO_U32      27, 27, R_IMM(1)
@@ -661,77 +642,14 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   47, 43, 46
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
-
-    R4_DS_LOAD_B32       28, 0, 0
-    R4_DS_LOAD_B32       29, 0, 16
-    R4_DS_LOAD_B32       30, 0, 256
-    R4_DS_LOAD_B32       31, 0, 272
-    R4_DS_LOAD_B32       32, 0, 512
-    R4_DS_LOAD_B32       33, 0, 528
-    R4_DS_LOAD_B32       34, 0, 768
-    R4_DS_LOAD_B32       35, 0, 784
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  8,  16, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  10, 18, 32, 33, 34, 35
-
-    R4_S_CMP_LT_U32      R_IMM(4), 15
-    R4_S_CBRANCH_SCC0    .bm_after_ta
-    R4_DS_LOAD_B32       28, 0, 1024
-    R4_DS_LOAD_B32       29, 0, 1040
-    R4_DS_LOAD_B32       30, 0, 1280
-    R4_DS_LOAD_B32       31, 0, 1296
-    R4_S_CMP_LT_U32      R_IMM(6), 15
-    R4_S_CBRANCH_SCC0    .bm_ta_45
-    R4_DS_LOAD_B32       32, 0, 1536
-    R4_DS_LOAD_B32       33, 0, 1552
-    R4_DS_LOAD_B32       34, 0, 1792
-    R4_DS_LOAD_B32       35, 0, 1808
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  14, 22, 32, 33, 34, 35
-    R4_S_BRANCH          .bm_after_ta
-.bm_ta_45:
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
-.bm_after_ta:
+    SPEC1_N64_DOT_MULTI  0, ta
 
     R4_S_WAIT_LOADCNT    0
     R4_V_MOV_B32_E32     46, R_VSRC(40)
     R4_DS_BPERMUTE_B32   47, 43, 46
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
-
-    R4_DS_LOAD_B32       28, 0, 32
-    R4_DS_LOAD_B32       29, 0, 48
-    R4_DS_LOAD_B32       30, 0, 288
-    R4_DS_LOAD_B32       31, 0, 304
-    R4_DS_LOAD_B32       32, 0, 544
-    R4_DS_LOAD_B32       33, 0, 560
-    R4_DS_LOAD_B32       34, 0, 800
-    R4_DS_LOAD_B32       35, 0, 816
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  8,  16, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  10, 18, 32, 33, 34, 35
-
-    R4_S_CMP_LT_U32      R_IMM(4), 15
-    R4_S_CBRANCH_SCC0    .kb_next
-    R4_DS_LOAD_B32       28, 0, 1056
-    R4_DS_LOAD_B32       29, 0, 1072
-    R4_DS_LOAD_B32       30, 0, 1312
-    R4_DS_LOAD_B32       31, 0, 1328
-    R4_S_CMP_LT_U32      R_IMM(6), 15
-    R4_S_CBRANCH_SCC0    .bm_tb_45
-    R4_DS_LOAD_B32       32, 0, 1568
-    R4_DS_LOAD_B32       33, 0, 1584
-    R4_DS_LOAD_B32       34, 0, 1824
-    R4_DS_LOAD_B32       35, 0, 1840
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
-    DOT_TILE_2TOK_EXACT  14, 22, 32, 33, 34, 35
-    R4_S_BRANCH          .kb_next
-.bm_tb_45:
-    R4_S_WAIT_DSCNT      0
-    DOT_TILE_2TOK_EXACT  12, 20, 28, 29, 30, 31
+    SPEC1_N64_DOT_MULTI  32, tb
 
 .kb_next:
     R4_S_MOV_B32_LIT     48, 2048

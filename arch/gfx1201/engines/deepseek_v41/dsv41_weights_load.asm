@@ -43,15 +43,12 @@ default rel
 
 %define WL_KFD_VRAM             (WL_KFD_MEM_VRAM | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_NO_SUBST)
 %define WL_KFD_VRAM_PUBLIC      (WL_KFD_MEM_VRAM | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC | WL_KFD_MEM_NO_SUBST)
-%define WL_KFD_GTT_CACHED       (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC | WL_KFD_MEM_COHERENT)
-%ifdef GFX1151
-%define WL_KFD_GTT_POOL_B       WL_KFD_GTT_CACHED
-%else
-; On discrete RDNA4 (gfx1201), KFD_MEM_COHERENT selects MTYPE_UC (uncached PCIe).
-; Pool B is read-only for GPU kernels after CPU/SSD fill + GL2_INV (barrier=3), so drop
-; COHERENT to get MTYPE_NC (full L2/MALL caching + coalesced PCIe Gen5 bursts).
-%define WL_KFD_GTT_POOL_B       (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC)
-%endif
+%define WL_KFD_GTT_COH_CACHED   (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC | WL_KFD_MEM_COHERENT)
+; Drop COHERENT to select MTYPE_NC (full L1/L2/MALL caching on gfx1151 APU and coalesced PCIe Gen5 bursts on gfx1201).
+; Pool B and resident weights are read-only for GPU kernels after CPU/SSD fill + GL2_INV (barrier=3).
+%define WL_KFD_GTT_NC           (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC)
+%define WL_KFD_GTT_CACHED       WL_KFD_GTT_NC
+%define WL_KFD_GTT_POOL_B       WL_KFD_GTT_NC
 
 ; --- Loader constants ---
 %define WL_IDX_MMAP_BYTES       ((Dsv41PackIndex_size + 4095) & ~4095)
@@ -3019,7 +3016,7 @@ dsv41_weights_load:
 .alloc_ptrtbl:
     ; Allocate GPU-visible u64[15360] live VA pointer table (120 KiB, shared if --pp2)
     mov rdi, DSV41_TOTAL_RECS * 8
-    mov esi, WL_KFD_GTT_CACHED
+    mov esi, WL_KFD_GTT_COH_CACHED
 %ifndef GFX1151
     cmp dword [rbx + Dsv41Weights.pp2], 0
     je .pt_priv

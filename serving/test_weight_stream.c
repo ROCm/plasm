@@ -1688,6 +1688,114 @@ static void test_slru_scan_resistance(void) {
     printf("PASS: test_slru_scan_resistance (75%%/25%% protected/probationary)\n");
 }
 
+/* ============================================================================
+ * Test 18: Mode 2 LFU VRAM guard + full Pool B hot-victim demotion -> protected
+ * ============================================================================ */
+static void test_mode2_lfu_vram_guard_and_full_ram_demote(void) {
+    const uint32_t N_REC = 6, N_HOST = 4, N_VRAM = 2;
+    const uint64_t SLOT_B = 4096;
+    char tmpl[] = "/tmp/ws_lfu_XXXXXX";
+    int fd_w = mkstemp(tmpl);
+    assert(fd_w >= 0);
+
+    uint8_t *file_buf = aligned_alloc(4096, N_REC * SLOT_B);
+    assert(file_buf != NULL);
+    for (uint32_t r = 0; r < N_REC; r++) fill_pattern(file_buf + r * SLOT_B, r + 1400u, (uint32_t)SLOT_B);
+    assert(write(fd_w, file_buf, N_REC * SLOT_B) == (ssize_t)(N_REC * SLOT_B));
+    close(fd_w);
+    free(file_buf);
+
+    int fd = open(tmpl, O_RDONLY);
+    assert(fd >= 0);
+
+    uint8_t *host_arena = aligned_alloc(4096, N_HOST * SLOT_B);
+    uint8_t *vram_arena = aligned_alloc(4096, N_VRAM * SLOT_B);
+    uint64_t ptr_tbl[6] = {0};
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    MockCopyQ cq = { .defer_until_flush = 1 };
+
+    WsConfig cfg = {
+        .mode = WS_MODE_SSD_TO_RAM_TO_VRAM,
+        .n_records = N_REC,
+        .promote_thresh = 2,
+        .ssd_fd = fd,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .ptr_table_gpu = ptr_tbl,
+        .copy_ctx = &cq,
+        .copy_submit = mock_copy_submit,
+        .copy_done = mock_copy_done,
+        .copy_flush = mock_copy_flush,
+        .use_uring = 1,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        WsRecDesc d = { .seg_off = {r * SLOT_B}, .seg_len = {(uint32_t)SLOT_B}, .seg_dst_off = {0} };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+    }
+
+    /* Warm recs 0,1 into Pool A and heat both to hits = 5 */
+    uint64_t vas[4] = {0};
+    uint32_t b01[2] = { 0, 1 };
+    for (int i = 0; i < 5; i++) {
+        assert(ws_prefetch_batch(&ws, b01, 2, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+        assert(ws_wait_batch(&ws, b01, 2, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
+        ws_unpin_batch(&ws, b01, 2);
+        ws_poll(&ws);
+    }
+    assert(ws.recs[0].vram_slot != WS_NONE && ws.recs[1].vram_slot != WS_NONE);
+    assert(ws.recs[0].hits == 5 && ws.recs[1].hits == 5);
+
+    /* Fill ALL 4 Pool B slots with recs 2,3,4,5 (hits = 1 each -> Pool B full!) */
+    uint32_t b2345[4] = { 2, 3, 4, 5 };
+    assert(ws_prefetch_batch(&ws, b2345, 4, WS_FLAG_NO_PROMOTE) == 0);
+    assert(ws_wait_batch(&ws, b2345, 4, WS_FLAG_NO_PROMOTE, vas) == 0);
+    ws_unpin_batch(&ws, b2345, 4);
+    assert(ws.pool_host.ready_cnt == N_HOST);
+
+    /* Touch rec 2 twice more (hits = 3 < V.hits = 5): LFU guard must KEEP 0,1 in VRAM */
+    uint32_t b2[1] = { 2 };
+    for (int i = 0; i < 2; i++) {
+        assert(ws_prefetch_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+        assert(ws_wait_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
+        ws_unpin_batch(&ws, b2, 1);
+        ws_poll(&ws);
+    }
+    assert(ws.recs[2].vram_slot == WS_NONE);
+    assert(ws.recs[0].vram_slot != WS_NONE && ws.recs[1].vram_slot != WS_NONE);
+
+    /* Heat rec 2 to hits = 5 (>= V.hits = 5): must promote rec 2, evict a cold rec in
+     * full Pool B, D2H-demote hot VRAM victim (0 or 1) into Pool B protected segment! */
+    for (int i = 0; i < 2; i++) {
+        assert(ws_prefetch_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+        assert(ws_wait_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
+        ws_unpin_batch(&ws, b2, 1);
+        ws_poll(&ws);
+    }
+    assert(ws.recs[2].vram_slot != WS_NONE);
+    uint32_t demoted = (ws.recs[0].vram_slot == WS_NONE) ? 0u : 1u;
+    assert(ws.recs[demoted].host_slot != WS_NONE);
+    verify_pattern((const uint8_t *)(uintptr_t)ws.recs[demoted].live_va, demoted + 1400u, (uint32_t)SLOT_B);
+    assert(ws.pool_host.slots[ws.recs[demoted].host_slot].io_pending == 1); /* protected! */
+
+    ws_destroy(&ws);
+    close(fd);
+    unlink(tmpl);
+    free(meta);
+    free(vram_arena);
+    free(host_arena);
+    printf("PASS: test_mode2_lfu_vram_guard_and_full_ram_demote (LFU guard + full-RAM D2H -> protected)\n");
+}
+
 int main(void) {
     test_mode1_ram_to_vram();
     run_mode2(1, 1); /* 1-seg packed O_DIRECT bank */
@@ -1706,6 +1814,7 @@ int main(void) {
     test_poll_short_read_recovery();
     test_prefetch_batch_rollback();
     test_slru_scan_resistance();
+    test_mode2_lfu_vram_guard_and_full_ram_demote();
     printf("ALL WEIGHT STREAM TESTS PASSED!\n");
     return 0;
 }

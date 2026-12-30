@@ -24,6 +24,9 @@
 ;           ptr2=logits[B,128], ptr3=bias[128](opt); fparam0=route_scale(1.5f)
 ;   mode=4: Copy D f32s (dst = src, D multiple of 4)
 ;           grid_x = ((D/4 + 255) / 256) * 256; ptr0=dst, ptr1=src
+;   mode=5: Zero-sync resident MoE dedup + pointer table scatter-fill (1 WG, lds=1024)
+;           grid_x = 256; ptr0=res_moe_tbl(6 KiB), ptr1=topk_ids[B*topk],
+;           ptr2=res_exp_tbl_layer[E*128B]; B=n_tok, D=topk, param0=max_uniq(<=48)
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
@@ -51,6 +54,8 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .mode3_router_top3
     R4_S_CMP_EQ_U32      24, R_IMM(4)
     R4_S_CBRANCH_SCC1    .mode4_copy
+    R4_S_CMP_EQ_U32      24, R_IMM(5)
+    R4_S_CBRANCH_SCC1    .mode5_dedup_fill_moe
     R4_S_ENDPGM
 
 ; ============================================================================
@@ -558,6 +563,163 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  8, 3, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_GLOBAL_STORE_B128 3, 8, 4, 0
+    R4_S_ENDPGM
+
+; ============================================================================
+; MODE 5: Zero-Sync Resident MoE Dedup + Pointer Table Fill (1 WG, lds=1024)
+;   ptr0=res_moe_tbl (6 KiB contiguous device block), ptr1=topk_ids[B*topk],
+;   ptr2=res_exp_tbl_layer[E*128B], B=n_tok, D=topk, param0=max_uniq (<= 48).
+; ============================================================================
+.mode5_dedup_fill_moe:
+    ; Step 1: Load B*topk expert IDs into LDS[0..255]
+    R4_S_MUL_I32         29, 20, 21                 ; s29 = N = B * topk
+    R4_V_LSHLREV_B32_E32 3, R_IMM(2), 0             ; v3 = tid * 4
+    R4_V_CMP_GT_U32_E32  29, 0
+    R4_S_AND_SAVEEXEC_B32 44, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m5_ld_done
+    R4_GLOBAL_LOAD_B32   8, 3, 6, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_DS_STORE_B32      3, 8, 0
+.m5_ld_done:
+    R4_S_MOV_B32         S_EXEC_LO, 44
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; Step 2: Thread 0 deduplicates in exact (tok, slot) order in LDS
+    ;   LDS[0..255]=ids, [256..511]=uniq_id, [512..767]=uniq_mask, [768..1023]=uniq_slots
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 44, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m5_dd_done
+    R4_S_MOV_B32         30, R_IMM(0)               ; s30 = n_uniq
+    R4_S_MOV_B32         31, R_IMM(0)               ; s31 = tok
+    R4_S_MOV_B32         32, R_IMM(0)               ; s32 = idx
+.m5_t_lp:
+    R4_S_CMP_LT_U32      31, 20
+    R4_S_CBRANCH_SCC0    .m5_zero_rest
+    R4_S_MOV_B32         33, R_IMM(0)               ; s33 = slot
+.m5_s_lp:
+    R4_S_CMP_LT_U32      33, 21
+    R4_S_CBRANCH_SCC0    .m5_t_nx
+    R4_S_LSHL_B32        39, 32, R_IMM(2)
+    R4_V_MOV_B32_E32     4, 39
+    R4_DS_LOAD_B32       8, 4, 0
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 34, 8                    ; s34 = e
+    R4_S_MOV_B32         35, R_IMM(0)               ; s35 = u
+.m5_f_lp:
+    R4_S_CMP_LT_U32      35, 30
+    R4_S_CBRANCH_SCC0    .m5_new
+    R4_S_LSHL_B32        39, 35, R_IMM(2)
+    R4_V_MOV_B32_E32     4, 39
+    R4_DS_LOAD_B32       9, 4, 256
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 36, 9
+    R4_S_CMP_EQ_U32      36, 34
+    R4_S_CBRANCH_SCC1    .m5_hit
+    R4_S_ADD_CO_U32      35, 35, R_IMM(1)
+    R4_S_BRANCH          .m5_f_lp
+.m5_new:
+    R4_S_MOV_B32         35, 30
+    R4_S_LSHL_B32        39, 30, R_IMM(2)
+    R4_V_MOV_B32_E32     4, 39
+    R4_DS_STORE_B32      4, 8, 256
+    R4_S_MOV_B32         37, R_IMM(0)               ; mask = 0
+    R4_S_MOV_B32         38, R_IMM(0)               ; slots = 0
+    R4_S_ADD_CO_U32      30, 30, R_IMM(1)
+    R4_S_BRANCH          .m5_upd
+.m5_hit:
+    R4_DS_LOAD_B32       10, 4, 512
+    R4_DS_LOAD_B32       11, 4, 768
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 37, 10
+    R4_V_READFIRSTLANE_B32 38, 11
+.m5_upd:
+    R4_S_LSHL_B32        39, R_IMM(1), 31
+    R4_S_OR_B32          37, 37, 39
+    R4_S_LSHL_B32        39, 31, R_IMM(2)
+    R4_S_LSHL_B32        40, 33, 39
+    R4_S_OR_B32          38, 38, 40
+    R4_V_MOV_B32_E32     10, 37
+    R4_V_MOV_B32_E32     11, 38
+    R4_DS_STORE_B32      4, 10, 512
+    R4_DS_STORE_B32      4, 11, 768
+    R4_S_WAIT_DSCNT      0
+    R4_S_ADD_CO_U32      32, 32, R_IMM(1)
+    R4_S_ADD_CO_U32      33, 33, R_IMM(1)
+    R4_S_BRANCH          .m5_s_lp
+.m5_t_nx:
+    R4_S_ADD_CO_U32      31, 31, R_IMM(1)
+    R4_S_BRANCH          .m5_t_lp
+
+.m5_zero_rest:
+    R4_V_MOV_B32_E32     10, R_IMM(0)
+.m5_zr_lp:
+    R4_S_CMP_LT_U32      30, 22
+    R4_S_CBRANCH_SCC0    .m5_dd_done
+    R4_S_LSHL_B32        39, 30, R_IMM(2)
+    R4_V_MOV_B32_E32     4, 39
+    R4_DS_STORE_B32      4, 10, 512
+    R4_DS_STORE_B32      4, 10, 768
+    R4_S_ADD_CO_U32      30, 30, R_IMM(1)
+    R4_S_BRANCH          .m5_zr_lp
+
+.m5_dd_done:
+    R4_S_MOV_B32         S_EXEC_LO, 44
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; Step 3: Parallel scatter-fill all 14 tables in ptr0 (s[4:5]) & ptr0+0x1000 (s[10:11])
+    R4_S_MOV_B32_LIT     30, 0x1000
+    R4_S_ADD_CO_U32      10, 4, 30
+    R4_S_ADD_CO_CI_U32   11, 5, R_IMM(0)
+
+    R4_V_CMP_GT_U32_E32  22, 0
+    R4_S_AND_SAVEEXEC_B32 44, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .exit
+
+    R4_DS_LOAD_B32       8,  3, 512                 ; mask
+    R4_DS_LOAD_B32       9,  3, 768                 ; slots
+    R4_DS_LOAD_B32       10, 3, 256                 ; e
+    R4_S_WAIT_DSCNT      0
+
+    R4_GLOBAL_STORE_B32  3, 8, 10, 0x500            ; uniq_mask[tid]
+    R4_GLOBAL_STORE_B32  3, 9, 10, 0x600            ; uniq_slots[tid]
+    R4_V_LSHLREV_B32_E32 4, R_IMM(3), 0             ; v4 = tid * 8
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 8
+    R4_S_AND_SAVEEXEC_B32 45, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m5_nz
+    R4_V_MOV_B32_E32     12, R_IMM(0)
+    R4_V_MOV_B32_E32     13, R_IMM(0)
+    R4_GLOBAL_STORE_B64  4, 12, 4, 0x000            ; gate_ptrs[tid] = 0
+    R4_GLOBAL_STORE_B64  4, 12, 4, 0x400            ; dn_ptrs[tid] = 0
+.m5_nz:
+    R4_S_MOV_B32         S_EXEC_LO, 45
+    R4_V_CMP_NE_U32_E32  R_IMM(0), 8
+    R4_S_AND_SAVEEXEC_B32 45, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .exit
+
+    R4_V_LSHLREV_B32_E32 11, R_IMM(7), 10           ; e * 128
+    R4_GLOBAL_LOAD_B128  16, 11, 8, 0x00            ; gate_tr, up_tr
+    R4_GLOBAL_LOAD_B128  20, 11, 8, 0x10            ; dn_tr, gate_suh
+    R4_GLOBAL_LOAD_B128  24, 11, 8, 0x20            ; gate_svh, up_suh
+    R4_GLOBAL_LOAD_B128  28, 11, 8, 0x30            ; up_svh, dn_suh
+    R4_GLOBAL_LOAD_B128  32, 11, 8, 0x40            ; dn_svh, gate_n, up_n
+    R4_GLOBAL_LOAD_B32   36, 11, 8, 0x50            ; dn_n
+    R4_S_WAIT_LOADCNT    0
+
+    R4_GLOBAL_STORE_B64  4, 16, 4,  0x000           ; gate_ptrs
+    R4_GLOBAL_STORE_B64  4, 18, 4,  0x200           ; up_ptrs
+    R4_GLOBAL_STORE_B64  4, 20, 4,  0x400           ; dn_ptrs
+    R4_GLOBAL_STORE_B64  4, 22, 4,  0x600           ; gate_suh_ptrs
+    R4_GLOBAL_STORE_B64  4, 24, 4,  0x800           ; gate_svh_ptrs
+    R4_GLOBAL_STORE_B64  4, 26, 4,  0xA00           ; up_suh_ptrs
+    R4_GLOBAL_STORE_B64  4, 28, 4,  0xC00           ; up_svh_ptrs
+    R4_GLOBAL_STORE_B64  4, 30, 4,  0xE00           ; dn_suh_ptrs
+    R4_GLOBAL_STORE_B64  4, 32, 10, 0x000           ; dn_svh_ptrs
+    R4_GLOBAL_STORE_B32  3, 34, 10, 0x200           ; gate_n
+    R4_GLOBAL_STORE_B32  3, 35, 10, 0x300           ; up_n
+    R4_GLOBAL_STORE_B32  3, 36, 10, 0x400           ; dn_n
 
 .exit:
     R4_S_ENDPGM
