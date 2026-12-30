@@ -738,7 +738,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .epilogue_multi
 
     ; Fast Path 1b: 2 active tokens (s62=t0, s63=t1), n <= 32 & w16,
-    ;               4-kb superblock ping-pong LDS (8x fewer barriers), dual-tile 128B
+    ;               4-kb superblock ping-pong LDS, dual-tile 128B
 .fast_2tok_n32_entry:
     R4_S_LOAD_B64        10, 0, 8                   ; reload exp_in_f32 base
     R4_S_WAIT_KMCNT      0
