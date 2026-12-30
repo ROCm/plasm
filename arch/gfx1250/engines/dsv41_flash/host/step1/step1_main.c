@@ -307,6 +307,9 @@ static void early_look(void *ctx) {
 #endif
     S.t_early = S.br.early_steps != n ? now_ns() : 0;
     if (S.overlap_prep && S.br.early_n > 0u) step1_bridge_prep_early(ctx);
+#if STEP1_TP == 8
+    step1_tp8_prepared();
+#endif
 }
 
 static int timed_sync(void *ctx) {
@@ -345,7 +348,14 @@ static int timed_enqueue(void *ctx, int rank, const C1Args *args, int is_draft) 
     /* Bridge sets args->rot per rank (off/fixed/vote/probe); validate range 0..3. */
     if ((unsigned)rank >= 4 || args->rot < 0 || args->rot > 3) return -1;
 #if STEP1_TP == 8
-    if (is_draft && S.early_on && step1_tp8_target_copy(rank)) return -1;
+    if (is_draft) {
+        const unsigned extra = step1_tp8_more_wt();
+        for (unsigned i = 0; i < extra; ++i) {
+            const Step1BankVAs *k = &S.br.rank[rank].bank[S.br.cur_bank];
+            if (!S.own.enqueue_wt_copy || S.own.enqueue_wt_copy(S.own.wt_ctx, rank, k->wt_desc_va)) return -1;
+        }
+        if (S.early_on && step1_tp8_target_copy(rank)) return -1;
+    }
 #endif
     return S.own.enqueue_step(ctx, rank, args, is_draft);
 }

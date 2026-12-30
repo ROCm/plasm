@@ -74,7 +74,13 @@ begin synth_overlap && {
     end
 }
 begin early_miss && { up "$E" "$E DSV41_DRY_TP8_EARLY_MISS=1" || bad "did not start"; ask one 100 90; int 0; clean 0
-    for t in 0 1; do want $t 'early tokens: 0 steps, [1-9]'; want $t 'step hashes compared, all equal'; done; end; }
+    for t in 0 1; do want $t 'early tokens: 0 steps, [1-9]'; want $t 'step hashes compared, all equal'; done
+    want 0 'early miss tray=0 .*local=ready .*peer_missed=1'; want 1 'early miss tray=1 .*local=injected .*peer_missed=0'; end; }
+for a in none repeat real; do   # diagnostic: extra copies behind the last prompt step
+    begin "primer_$a" && { F="$E DSV41_STEP1_GPU_HANDOFF_IN=1 DSV41_TP8_TRACE=1 DSV41_TP8_PRIMER=$a"
+        up "$F" "$F" || bad "did not start"; for k in 1 16 1500; do ask one $k 30; done; int 0; clean 0
+        for t in 0 1; do want $t "^TP8PRIME_COUNT $t $a 3\$"; want $t 'step hashes compared, all equal'; done; end; }
+done
 begin early_skew && { up "$E" "$E DSV41_DRY_TP8_EARLY_SKEW=1" || bad "did not start"; ask broken; clean 1
     want 0 'early target tokens differ'; end; }
 begin prep_skew && { up "$E" "$E DSV41_DRY_TP8_PREP_SKEW=1" || bad "did not start"; ask broken; clean 1

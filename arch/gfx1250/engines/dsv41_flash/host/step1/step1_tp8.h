@@ -62,6 +62,8 @@ int  step1_tp8_attach(Step1Gpu4Ctx *g, Step1ServeBridge *b, Dsv41Serve *s, char 
 int  step1_tp8_ready(char *err, size_t cap);                       /* tests all links with a copy launch; both trays are loaded */
 
 /* one step */
+unsigned step1_tp8_more_wt(void);
+void step1_tp8_prepared(void);
 int  step1_tp8_target_copy(int rank);   /* after target + write-through, before draft */
 void step1_tp8_early_wait(uint64_t limit_ns);
 int  step1_tp8_before(int full);                                   /* behind the packets of a step: the status copy. full: also the stamps */
