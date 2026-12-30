@@ -11,7 +11,7 @@
 ;   - No s_barrier inside the K-group loop (waves run independently).
 ;   - 2-row/wave mode (flags & 8, B in {1, 4}, split_k=1): shares x_rot in
 ;     registers across 2 rows per wave (halves WG count and LDS table loads,
-;     2x less x_rot traffic, 4-8 global loads continuously in flight).
+;     shared x_rot traffic, 4-8 global loads continuously in flight).
 ;   - 1-row/wave mode (flags & 8 == 0): 2-stage software-pipelined B==1 and B==4.
 ;   - Scalar c_mid parity mask + 24-VALU v_lshl_or_b32 book address decode.
 ; Fallback path ((flags & 2) == 0):

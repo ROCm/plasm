@@ -247,7 +247,7 @@ times (256 - 64) db 0
 
 ; --- Zero-Barrier Pipelined Fast Path (X_ALREADY_ROTATED, 4 rows overlapped) ---
 ; Issues x_rot(g) + row0 + row1 loads together, prefetches row2 while decoding row0
-; and row3 while decoding row1, zero s_barrier inside K-group loop!
+; and row3 while decoding row1, no s_barrier inside K-group loop.
 %macro HV_ISSUE_ROW 4
     R4_S_ADD_CO_U32      62, %4, 51
     R4_S_ADD_CO_CI_U32   63, ((%4) + 1), R_IMM(0)
