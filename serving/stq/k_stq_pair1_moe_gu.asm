@@ -124,15 +124,12 @@ times (256 - 64) db 0
 %endrep
 %endmacro
 
-; Fast bit-exact PAIR1 4-pair decode for n <= 32 (lo32=v33 -> v24..v27).
-; Uses s67=mult_lo16, s68=mult_hi16, s33=rshift, s34=mask0, s35=mask1, s36=win_mask, s37..39=sh1/3/5, s60..61=PERM.
+; Fast bit-exact PAIR1 4-pair decode for n <= 32 & w16 (lo32=v33 -> v24..v27).
+; Uses v_bfe_u32 (width=16) to save 3 VALU ops vs lshrrev+and.
 %macro PAIR1_DECODE_4_LO32 0
-    R4_V_LSHRREV_B32_E32 24, 37, 33
-    R4_V_LSHRREV_B32_E32 25, 38, 33
-    R4_V_LSHRREV_B32_E32 26, 39, 33
-    R4_V_AND_B32_E32     24, 36, 24
-    R4_V_AND_B32_E32     25, 36, 25
-    R4_V_AND_B32_E32     26, 36, 26
+    R4_V_BFE_U32         24, R_VSRC(33), 37, R_IMM(16)
+    R4_V_BFE_U32         25, R_VSRC(33), 38, R_IMM(16)
+    R4_V_BFE_U32         26, R_VSRC(33), 39, R_IMM(16)
     R4_V_AND_B32_E32     27, 36, 33
     R4_V_MUL_U32_U24_E32 28, 68, 24
     R4_V_MUL_U32_U24_E32 29, 68, 25
@@ -166,6 +163,62 @@ times (256 - 64) db 0
     R4_V_ADD_F16_HI_E32  25, 29
     R4_V_ADD_F16_HI_E32  26, 30
     R4_V_ADD_F16_HI_E32  27, 31
+%endmacro
+
+; 2-token dual-tile consume for n <= 32 & w16 (t0 accs v8/v23, t1 accs v16/v17)
+%macro PAIR1_CONSUME_2T_2TOK_PF 2
+    R4_S_WAIT_LOADCNT    3
+    R4_DS_BPERMUTE_B32   32, 3,  %1
+    R4_DS_BPERMUTE_B32   33, 4,  %1
+    R4_DS_BPERMUTE_B32   21, 13, %1
+    R4_DS_BPERMUTE_B32   22, 14, %1
+    R4_DS_LOAD_B32       18, 41, (%2 + 0)
+    R4_DS_LOAD_B32       19, 41, (%2 + 16)
+    R4_DS_LOAD_B32       20, 41, (%2 + 1024)
+    R4_DS_LOAD_B32       47, 41, (%2 + 1040)
+    R4_S_WAIT_DSCNT      0
+    R4_GLOBAL_LOAD_B32   %1, 15, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 64
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_V_ALIGNBIT_B32    33, R_VSRC(33), R_VSRC(32), R_VSRC(45)
+    PAIR1_DECODE_4_LO32
+    DOT_TILE_1TOK_DUAL   8,  23, 18, 19
+    DOT_TILE_1TOK_DUAL   16, 17, 20, 47
+    R4_DS_LOAD_B32       18, 41, (%2 + 32)
+    R4_DS_LOAD_B32       19, 41, (%2 + 48)
+    R4_DS_LOAD_B32       20, 41, (%2 + 1056)
+    R4_DS_LOAD_B32       47, 41, (%2 + 1072)
+    R4_V_ALIGNBIT_B32    33, R_VSRC(22), R_VSRC(21), R_VSRC(45)
+    PAIR1_DECODE_4_LO32
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK_DUAL   8,  23, 18, 19
+    DOT_TILE_1TOK_DUAL   16, 17, 20, 47
+%endmacro
+
+%macro PAIR1_CONSUME_2T_2TOK_TAIL 3
+    R4_S_WAIT_LOADCNT    %3
+    R4_DS_BPERMUTE_B32   32, 3,  %1
+    R4_DS_BPERMUTE_B32   33, 4,  %1
+    R4_DS_BPERMUTE_B32   21, 13, %1
+    R4_DS_BPERMUTE_B32   22, 14, %1
+    R4_DS_LOAD_B32       18, 41, (%2 + 0)
+    R4_DS_LOAD_B32       19, 41, (%2 + 16)
+    R4_DS_LOAD_B32       20, 41, (%2 + 1024)
+    R4_DS_LOAD_B32       47, 41, (%2 + 1040)
+    R4_S_WAIT_DSCNT      0
+    R4_V_ALIGNBIT_B32    33, R_VSRC(33), R_VSRC(32), R_VSRC(45)
+    PAIR1_DECODE_4_LO32
+    DOT_TILE_1TOK_DUAL   8,  23, 18, 19
+    DOT_TILE_1TOK_DUAL   16, 17, 20, 47
+    R4_DS_LOAD_B32       18, 41, (%2 + 32)
+    R4_DS_LOAD_B32       19, 41, (%2 + 48)
+    R4_DS_LOAD_B32       20, 41, (%2 + 1056)
+    R4_DS_LOAD_B32       47, 41, (%2 + 1072)
+    R4_V_ALIGNBIT_B32    33, R_VSRC(22), R_VSRC(21), R_VSRC(45)
+    PAIR1_DECODE_4_LO32
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK_DUAL   8,  23, 18, 19
+    DOT_TILE_1TOK_DUAL   16, 17, 20, 47
 %endmacro
 
 ; Branchless hot-loop dual-tile consume for n <= 32 (always prefetches next dual-tile)
@@ -455,22 +508,55 @@ times (256 - 64) db 0
     R4_S_MOV_B32         26, R_IMM(0)               ; s26 = kb = 0 .. K/128 - 1
 
     ; Pre-split 32-bit mult into u16 halves for full-rate v_mul_u32_u24 (all paths)
-    R4_S_MOV_B32_LIT     66, 0xFFFF
-    R4_S_AND_B32         67, 32, 66                 ; s67 = mult & 0xFFFF
+    R4_S_MOV_B32_LIT     69, 0xFFFF                 ; s69 = 0xFFFF (w16 mask check)
+    R4_S_AND_B32         67, 32, 69                 ; s67 = mult & 0xFFFF
     R4_S_LSHR_B32        68, 32, R_IMM(16)          ; s68 = mult >> 16
 
-    ; Dispatch single-active-token fast paths for ALL even n in [24..64]
+    ; Dispatch single-token & 2-token fast paths (w16 n <= 32 uses dual-tile + v_bfe_u32)
     R4_S_SUB_CO_U32      66, 13, R_IMM(1)
     R4_S_AND_B32         66, 13, 66
     R4_S_CMP_EQ_U32      66, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .kb_loop
+    R4_S_CBRANCH_SCC0    .chk_2tok
     R4_COLL_S_CTZ_I32_B32 62, 13                    ; s62 = active token t (0..7)
     R4_S_CMP_LT_U32      R_IMM(32), 40              ; 32 < n?
-    R4_S_CBRANCH_SCC0    .fast_n32_entry
+    R4_S_CBRANCH_SCC1    .fast_n64_entry
+    R4_S_CMP_EQ_U32      36, 69                     ; w16?
+    R4_S_CBRANCH_SCC1    .fast_n32_entry
     R4_S_BRANCH          .fast_n64_entry
 
+.chk_2tok:
+    R4_S_CMP_LT_U32      R_IMM(32), 40              ; 32 < n?
+    R4_S_CBRANCH_SCC1    .kb_loop_init
+    R4_S_CMP_EQ_U32      36, 69                     ; w16?
+    R4_S_CBRANCH_SCC0    .kb_loop_init
+    R4_S_SUB_CO_U32      21, 66, R_IMM(1)
+    R4_S_AND_B32         21, 66, 21
+    R4_S_CMP_EQ_U32      21, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .kb_loop_init
+    R4_COLL_S_CTZ_I32_B32 62, 13                    ; s62 = t0
+    R4_COLL_S_CTZ_I32_B32 63, 66                    ; s63 = t1
+    R4_S_BRANCH          .fast_2tok_n32_entry
+
+.kb_loop_init:
+    R4_S_MOV_B32         65, R_IMM(0)               ; lds_ping = 0 / 2048
+    ; Prepare dual-tile geometry for multi-token n <= 32 & w16 (uses v44, v34, v35, s64)
+    R4_S_CMP_LT_U32      R_IMM(32), 40
+    R4_S_CBRANCH_SCC1    .kb_loop
+    R4_S_CMP_EQ_U32      36, 69
+    R4_S_CBRANCH_SCC0    .kb_loop
+    R4_S_SUB_CO_U32      66, 41, R_IMM(1)           ; s66 = W - 1
+    R4_S_LSHL_B32        64, 22, R_IMM(1)           ; s64 = 2 * k_stride
+    R4_V_AND_B32_E32     28, R_IMM(15), 1
+    R4_V_MIN_U32_E32     28, 66, 28
+    R4_V_LSHLREV_B32_E32 44, R_IMM(2), 28
+    R4_V_ADD_NC_U32_E32  29, 22, 44
+    R4_V_CMP_LE_U32_E32  R_IMM(16), 1
+    R4_V_CNDMASK_B32_E32 44, R_VSRC(44), 29         ; v44 = dual-tile byte offset
+    R4_V_ADD_NC_U32_E32  2,  R_IMM(64), 3           ; v2  = (last + 16) * 4 (v34 clobbered by FWHT)
+    R4_V_ADD_NC_U32_E32  35, R_IMM(64), 4           ; v35 = (prev + 16) * 4
+
     ; ========================================================================
-    ; Outer K-block loop: overlapped x/suh rotation + W prefetch + n<=32 LO32
+    ; Outer K-block loop (popcount >= 3 or n > 32): ping-pong LDS + dual-tile n<=32
     ; ========================================================================
 .kb_loop:
     R4_S_BITCMP1_B32     13, 16
@@ -480,6 +566,20 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B64   28, 6,  8,  0
 
 .kb_pf_w_only:
+    R4_S_CMP_LT_U32      R_IMM(32), 40
+    R4_S_CBRANCH_SCC1    .kb_pf_hi64
+    R4_S_CMP_EQ_U32      36, 69
+    R4_S_CBRANCH_SCC0    .kb_pf_hi64
+    ; Prefetch 2 dual-tiles (4 tiles) into v47, v43
+    R4_GLOBAL_LOAD_B32   47, 44, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 64
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_GLOBAL_LOAD_B32   43, 44, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 64
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_S_BRANCH          .kb_rot_chk
+
+.kb_pf_hi64:
     ; Prefetch first 2 trellis tiles (v47=kt0, v43=kt1) BEFORE waiting for x+suh
     R4_GLOBAL_LOAD_B32   47, 2, 6, 0
     R4_S_ADD_CO_U32      6,  6, 22
@@ -488,6 +588,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      6,  6, 22
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
 
+.kb_rot_chk:
     R4_S_BITCMP1_B32     13, 16
     R4_S_CBRANCH_SCC0    .skip_rot
     R4_S_WAIT_LOADCNT    2
@@ -512,7 +613,8 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     27, 23, 27
     R4_V_CVT_PK_RTZ_F16_F32_E32 28, R_VSRC(24), 25
     R4_V_CVT_PK_RTZ_F16_F32_E32 29, R_VSRC(26), 27
-    R4_DS_STORE_B64      7, 28, 0
+    R4_V_ADD_NC_U32_E32  32, 65, 7                  ; lds_ping + wave*256 + lane*8
+    R4_DS_STORE_B64      32, 28, 0
     R4_S_WAIT_DSCNT      0
 
 .skip_rot:
@@ -523,32 +625,41 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 29
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
-    R4_S_MOV_B32         27, R_IMM(0)               ; kt_pair = 0..3
-    R4_V_MOV_B32_E32     41, R_VSRC(5)              ; LDS read addr
+    R4_S_MOV_B32         27, R_IMM(0)               ; kt_pair = 0..3 (or 0..1 for dual-tile)
+    R4_V_ADD_NC_U32_E32  41, 65, 5                  ; lds_ping + (lane & 3) * 4
 
-    ; Fast n <= 32 multi-token inner loop (~85% of experts): 2 bpermutes + LO32 + VOPD
+    ; Fast n <= 32 & w16 multi-token dual-tile inner loop (4 dual-tiles = 8 tiles/kb)
     R4_S_CMP_LT_U32      R_IMM(32), 40
     R4_S_CBRANCH_SCC1    .kt_loop
+    R4_S_CMP_EQ_U32      36, 69
+    R4_S_CBRANCH_SCC0    .kt_loop
 
 .kt_loop_lo32:
-    ; --- Tile A (v47, n <= 32) ---
+    ; --- Dual-Tile A (v47: tiles 2k, 2k+1) ---
     R4_S_WAIT_LOADCNT    1
     R4_DS_BPERMUTE_B32   32, 3,  47
     R4_DS_BPERMUTE_B32   33, 4,  47
+    R4_DS_BPERMUTE_B32   28, 2,  47
+    R4_DS_BPERMUTE_B32   29, 35, 47
     R4_S_WAIT_DSCNT      0
-    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC0    .no_tpf_a32
-    R4_GLOBAL_LOAD_B32   47, 2, 6, 0
-    R4_S_ADD_CO_U32      6,  6, 22
+    R4_GLOBAL_LOAD_B32   47, 44, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 64
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
 .no_tpf_a32:
-    R4_V_ALIGNBIT_B32    33, R_VSRC(33), R_VSRC(32), R_VSRC(45)
+    R4_V_ALIGNBIT_B32    46, R_VSRC(29), R_VSRC(28), R_VSRC(45) ; tile 1 lo32
+    R4_V_ALIGNBIT_B32    33, R_VSRC(33), R_VSRC(32), R_VSRC(45) ; tile 0 lo32
     PAIR1_DECODE_4_LO32
-    DOT_ACTIVE_PAIRS     a32
+    DOT_ACTIVE_PAIRS     a32_0
+    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
+    R4_V_MOV_B32_E32     33, R_VSRC(46)
+    PAIR1_DECODE_4_LO32
+    DOT_ACTIVE_PAIRS     a32_1
     R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
 
-    ; --- Tile B (v43, n <= 32) ---
-    R4_S_CMP_LT_U32      27, R_IMM(3)
+    ; --- Dual-Tile B (v43: tiles 2k+2, 2k+3) ---
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC0    .wait_b0_32
     R4_S_WAIT_LOADCNT    1
     R4_S_BRANCH          .wait_b_ok32
@@ -557,19 +668,26 @@ times (256 - 64) db 0
 .wait_b_ok32:
     R4_DS_BPERMUTE_B32   32, 3,  43
     R4_DS_BPERMUTE_B32   33, 4,  43
+    R4_DS_BPERMUTE_B32   28, 2,  43
+    R4_DS_BPERMUTE_B32   29, 35, 43
     R4_S_WAIT_DSCNT      0
-    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC0    .no_tpf_b32
-    R4_GLOBAL_LOAD_B32   43, 2, 6, 0
-    R4_S_ADD_CO_U32      6,  6, 22
+    R4_GLOBAL_LOAD_B32   43, 44, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 64
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
 .no_tpf_b32:
+    R4_V_ALIGNBIT_B32    46, R_VSRC(29), R_VSRC(28), R_VSRC(45)
     R4_V_ALIGNBIT_B32    33, R_VSRC(33), R_VSRC(32), R_VSRC(45)
     PAIR1_DECODE_4_LO32
-    DOT_ACTIVE_PAIRS     b32
+    DOT_ACTIVE_PAIRS     b32_0
+    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
+    R4_V_MOV_B32_E32     33, R_VSRC(46)
+    PAIR1_DECODE_4_LO32
+    DOT_ACTIVE_PAIRS     b32_1
     R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
     R4_S_ADD_CO_U32      27, 27, R_IMM(1)
-    R4_S_CMP_LT_U32      27, R_IMM(4)
+    R4_S_CMP_LT_U32      27, R_IMM(2)
     R4_S_CBRANCH_SCC1    .kt_loop_lo32
     R4_S_BRANCH          .kb_next_multi
 
@@ -630,11 +748,160 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .kt_loop
 
 .kb_next_multi:
-    R4_S_BARRIER
+    R4_S_MOV_B32_LIT     66, 2048
+    R4_S_XOR_B32         65, 65, 66
     R4_S_ADD_CO_U32      26, 26, R_IMM(1)
     R4_S_CMP_LT_U32      26, 17
     R4_S_CBRANCH_SCC1    .kb_loop
+    R4_S_BARRIER
     R4_S_BRANCH          .epilogue_multi
+
+    ; ========================================================================
+    ; Fast Path 1b: 2 active tokens (s62=t0, s63=t1), n <= 32 & w16,
+    ;               4-kb superblock ping-pong LDS (8x fewer barriers), dual-tile 128B
+    ; ========================================================================
+.fast_2tok_n32_entry:
+    R4_S_LOAD_B64        10, 0, 8                   ; reload x_f32 base
+    R4_S_WAIT_KMCNT      0
+    R4_S_AND_B32         69, 16, R_IMM(3)           ; s69 = wave & 3 (0..3)
+    R4_S_MOV_B32         66, 62                     ; default t0
+    R4_S_CMP_LT_U32      16, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .f2_tok_ok
+    R4_S_MOV_B32         66, 63                     ; wave 4..7 -> t1
+.f2_tok_ok:
+    R4_S_LSHL_B32        21, 18, R_IMM(2)           ; K * 4
+    R4_S_MUL_I32         66, 66, 21                 ; my_tok * K * 4
+    R4_S_LSHL_B32        21, 69, R_IMM(9)           ; w_sub * 512
+    R4_S_ADD_CO_U32      66, 66, 21
+    R4_S_ADD_CO_U32      10, 10, 66
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_S_LSHL_B32        21, 69, R_IMM(8)           ; w_sub * 256
+    R4_S_ADD_CO_U32      8,  8,  21
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+
+    R4_S_SUB_CO_U32      66, 41, R_IMM(1)
+    R4_S_LSHL_B32        64, 22, R_IMM(1)           ; s64 = 2 * k_stride
+    R4_V_AND_B32_E32     28, R_IMM(15), 1
+    R4_V_MIN_U32_E32     28, 66, 28
+    R4_V_LSHLREV_B32_E32 15, R_IMM(2), 28
+    R4_V_ADD_NC_U32_E32  29, 22, 15
+    R4_V_CMP_LE_U32_E32  R_IMM(16), 1
+    R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 29         ; v15 = dual-tile byte offset
+    R4_V_ADD_NC_U32_E32  13, R_IMM(64), 3
+    R4_V_ADD_NC_U32_E32  14, R_IMM(64), 4
+    R4_S_MOV_B32         65, R_IMM(0)               ; lds_ping = 0 / 2048
+
+.f2n32_kb:
+    R4_S_ADD_CO_U32      66, 26, 69                 ; my_kb = kb_base + w_sub
+    R4_S_CMP_LT_U32      66, 17
+    R4_S_CBRANCH_SCC0    .f2n32_pf_w_only
+
+    R4_GLOBAL_LOAD_B128  24, 40, 10, 0
+    R4_GLOBAL_LOAD_B64   28, 6,  8,  0
+    R4_S_MOV_B32_LIT     21, 2048
+    R4_S_ADD_CO_U32      10, 10, 21
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_S_MOV_B32_LIT     21, 1024
+    R4_S_ADD_CO_U32      8,  8,  21
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+
+.f2n32_pf_w_only:
+    R4_GLOBAL_LOAD_B32   9,  15, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  64
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_GLOBAL_LOAD_B32   10, 15, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  64
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_GLOBAL_LOAD_B32   11, 15, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  64
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_GLOBAL_LOAD_B32   12, 15, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  64
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+
+    R4_S_CMP_LT_U32      66, 17
+    R4_S_CBRANCH_SCC0    .f2n32_skip_rot
+    R4_S_WAIT_LOADCNT    4
+
+    R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
+    R4_V_LSHRREV_B32_E32 31, R_IMM(16), 29
+    R4_V_CVT_F32_F16_E32 28, R_VSRC(28)
+    R4_V_CVT_F32_F16_E32 30, R_VSRC(30)
+    R4_V_CVT_F32_F16_E32 29, R_VSRC(29)
+    R4_V_CVT_F32_F16_E32 31, R_VSRC(31)
+
+    R4_V_MUL_F32_E32     24, R_VSRC(28), 24
+    R4_V_MUL_F32_E32     25, R_VSRC(30), 25
+    R4_V_MUL_F32_E32     26, R_VSRC(29), 26
+    R4_V_MUL_F32_E32     27, R_VSRC(31), 27
+
+    STQ_FWHT128_V24_27
+
+    R4_V_MUL_F32_E32     24, 23, 24
+    R4_V_MUL_F32_E32     25, 23, 25
+    R4_V_MUL_F32_E32     26, 23, 26
+    R4_V_MUL_F32_E32     27, 23, 27
+    R4_V_CVT_PK_RTZ_F16_F32_E32 28, R_VSRC(24), 25
+    R4_V_CVT_PK_RTZ_F16_F32_E32 29, R_VSRC(26), 27
+    R4_V_ADD_NC_U32_E32  32, 65, 7                  ; lds_ping + wave*256 + lane*8
+    R4_DS_STORE_B64      32, 28, 0
+    R4_S_WAIT_DSCNT      0
+
+.f2n32_skip_rot:
+    R4_S_BARRIER
+    R4_S_SUB_CO_U32      66, 17, 26                 ; rem = K_blocks - kb_base
+    R4_S_CMP_LT_U32      66, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .f2n32_cnt_ok
+    R4_S_MOV_B32         66, R_IMM(4)
+.f2n32_cnt_ok:
+    R4_V_ADD_NC_U32_E32  41, 65, 5
+    R4_S_SUB_CO_U32      66, 66, R_IMM(1)
+    R4_S_CMP_EQ_U32      66, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .f2n32_tail
+
+.f2n32_inner:
+    PAIR1_CONSUME_2T_2TOK_PF 9,  0
+    PAIR1_CONSUME_2T_2TOK_PF 10, 64
+    PAIR1_CONSUME_2T_2TOK_PF 11, 128
+    PAIR1_CONSUME_2T_2TOK_PF 12, 192
+    R4_V_ADD_NC_U32_E32  41, 28, 41                 ; + 256B next kb in LDS
+    R4_S_SUB_CO_U32      66, 66, R_IMM(1)
+    R4_S_CMP_EQ_U32      66, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .f2n32_inner
+
+.f2n32_tail:
+    PAIR1_CONSUME_2T_2TOK_TAIL 9,  0,   3
+    PAIR1_CONSUME_2T_2TOK_TAIL 10, 64,  2
+    PAIR1_CONSUME_2T_2TOK_TAIL 11, 128, 1
+    PAIR1_CONSUME_2T_2TOK_TAIL 12, 192, 0
+
+    R4_S_MOV_B32_LIT     66, 2048
+    R4_S_XOR_B32         65, 65, 66
+    R4_S_ADD_CO_U32      26, 26, R_IMM(4)
+    R4_S_CMP_LT_U32      26, 17
+    R4_S_CBRANCH_SCC1    .f2n32_kb
+    R4_S_BARRIER
+
+.epilogue_2tok:
+    STQ_K_RED4_2         8,  23
+    STQ_K_RED4_2         16, 17
+    R4_V_AND_B32_E32     28, R_IMM(3), 1
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 28
+    R4_S_AND_SAVEEXEC_B32 25, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .lds_skip
+    R4_V_LSHRREV_B32_E32 29, R_IMM(2), 1
+    R4_S_LSHL_B32        21, 16, R_IMM(4)
+    R4_V_ADD_NC_U32_E32  29, 21, 29
+    R4_V_LSHLREV_B32_E32 29, R_IMM(2), 29
+    R4_S_LSHL_B32        66, 62, R_IMM(9)           ; t0 * 512
+    R4_V_ADD_NC_U32_E32  30, 66, 29
+    R4_DS_STORE_B32      30, 8,  0
+    R4_DS_STORE_B32      30, 23, 32
+    R4_S_LSHL_B32        66, 63, R_IMM(9)           ; t1 * 512
+    R4_V_ADD_NC_U32_E32  30, 66, 29
+    R4_DS_STORE_B32      30, 16, 0
+    R4_DS_STORE_B32      30, 17, 32
+    R4_S_BRANCH          .lds_skip
 
     ; ========================================================================
     ; Fast Path 1: single token (s62), n <= 32 (W <= 16), 2 tiles/load (see k_stq_pair1_moe_dn.asm)

@@ -1460,9 +1460,9 @@ _start:
     lea rdi, [g_ctx]
     mov esi, [rsp + 0x28]
 %ifdef GFX1151
-    cmp esi, 2048
+    cmp esi, 4096
     jbe .pf_wu_ok
-    mov esi, 2048
+    mov esi, 4096
 .pf_wu_ok:
 %endif
     call dsv41_prefill_warmup
@@ -1477,7 +1477,7 @@ _start:
     cmp dword [rsp + 0xB4], 0
     je .pf_chunk_start
 %ifdef GFX1151
-    ; Cap APU macro-chunk to 2048 so g_lm_gpu_va <= 245 MiB inside GTT cap
+    ; Cap APU macro-chunk to 4096 (~490 MiB g_lm_gpu_va inside 121 GiB GTT cap; halves MoE passes)
     xor r15d, r15d                  ; pos0 = 0
 .pf_lm_lp:
     mov r14, [rsp + 0x28]           ; n_prompt
@@ -1486,9 +1486,9 @@ _start:
     mov rax, r14
     sub rax, r15                    ; rem = n_prompt - pos0
     mov r8d, 1                      ; want_logits = 1
-    cmp rax, 2048
+    cmp rax, 4096
     jbe .pf_lm_go
-    mov rax, 2048
+    mov rax, 4096
     mov rdx, r14
     sub rdx, r15
     sub rdx, rax                    ; rem_after

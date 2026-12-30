@@ -2329,7 +2329,15 @@ dsv41_ctx_init:
     ;   Total = 0x48C00 -> round to 0x49000 (299008 B)
     mov rdi, rbx
     mov rsi, 0x49000
-    mov edx, KFD_ALLOC_GTT_CACHED
+    mov edx, DSV41_GTT_NC
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Ctx.pp2], 0
+    jne .norms_alloc_go
+    cmp dword [rbx + Dsv41Ctx.is_unified], 0
+    jne .norms_alloc_go
+    mov edx, KFD_ALLOC_VRAM_PUBLIC
+.norms_alloc_go:
+%endif
     call eng_alloc_shared
     test rax, rax
     jz .err_kfd
@@ -2499,7 +2507,7 @@ dsv41_ctx_init:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .kv_do_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .kv_do_alloc:
     mov rdi, r13
     call kfd_alloc
@@ -2643,7 +2651,7 @@ dsv41_ctx_init:
     mov esi, KFD_ALLOC_VRAM_PUBLIC
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .act_do_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .act_do_alloc:
     mov rdi, r13
     call kfd_alloc
@@ -2694,6 +2702,8 @@ dsv41_ctx_init:
     SLICE_ACT hc_partials_va,   512     ; f32[25 * 4] parallel hc_pre scratch
     SLICE_ACT csa_split_o_va,   1048576 ; f32[8, 64, 512] Split-K decode CSA partials (1 MiB)
     SLICE_ACT csa_split_md_va,  4096    ; f32[8, 64, 2] Split-K decode CSA (mx, den) (4 KiB)
+    SLICE_ACT res_moe_tbl_va,   6144    ; 6 KiB GPU-filled MoE pointer block (MTYPE_NC / VRAM)
+    SLICE_ACT ds_res_exp_tbl_va, 49152  ; 3 * 128 * 128 B = 48 KiB DSpark static expert table
 
 %ifndef GFX1151
     ; In --pp2 mode, allocate matching 4 MiB decode activation arena on Card 1
@@ -2714,8 +2724,8 @@ dsv41_ctx_init:
 .alloc_gtt_hs:
 %endif
 
-    ; 9. Allocate coherent GTT handshake arena (564 KiB: 512 KiB karg ring + tables + Engram + pp2 jobs)
-    mov r13, 564 * 1024
+    ; 9. Allocate coherent GTT handshake arena (1076 KiB: 1024 KiB karg ring + tables + Engram + pp2 jobs)
+    mov r13, 1076 * 1024
     mov rdi, rbx
     mov rsi, r13
     mov edx, KFD_ALLOC_GTT_COHERENT
@@ -2729,11 +2739,11 @@ dsv41_ctx_init:
     mov rdi, rax
     mov rdx, rax
     xor eax, eax
-    mov ecx, (564 * 1024) / 8
+    mov ecx, (1076 * 1024) / 8
     rep stosq
     mov rax, rdx
 
-    SLICE_ACT karg_ring_va,     524288  ; 2048 x 256 B
+    SLICE_ACT karg_ring_va,     1048576 ; 4096 x 256 B
     SLICE_ACT gate_ptrs_va,     512
     SLICE_ACT up_ptrs_va,       512
     SLICE_ACT dn_ptrs_va,       512
@@ -2789,7 +2799,7 @@ dsv41_ctx_init:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .hw2_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .hw2_alloc:
     mov rdi, r13
     call kfd_alloc
@@ -2923,7 +2933,7 @@ dsv41_ctx_init:
     mov esi, KFD_ALLOC_VRAM_PUBLIC
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .ds_a_go
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .ds_a_go:
     mov rdi, r13
     call kfd_alloc
@@ -3094,7 +3104,71 @@ dsv41_ctx_init:
     mov edx, DSV41_HIDDEN + DSV41_DSPARK_MARKOV_RANK
     call eng_widen_dense_f32
 
-    ; Flush CPU writes to ds_arena_va (BAR2 VRAM on discrete GPUs) before GPU reads
+    ; Build 48 KiB static DSpark resident expert table (3 stages x 128 experts x 128 B)
+    ; for zero-sync GPU MoE dedup + pointer scatter-fill (k_dspark_glue mode=5)
+    xor r15d, r15d                  ; stage s = 0..2
+.ds_rt_st:
+    cmp r15d, DSV41_N_MTP
+    jae .ds_rt_done
+    mov rax, r15
+    imul rax, rax, Dsv41Layer_size
+    lea r13, [r14 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.stages + rax + Dsv41Layer.rate_groups]
+    movzx r8d, word [r13 + Dsv41RateGroup.n_gate]
+    mov r9, r8
+    imul r9, r9, DSV41_TRELLIS_BYTES_PER_N ; per-expert trellis stride
+    mov rax, r15
+    shl rax, 14                     ; s * 128 * 128
+    mov rdi, [rbx + Dsv41Ctx.ds_res_exp_tbl_va]
+    add rdi, rax                    ; dst entry ptr
+    xor ecx, ecx                    ; e = 0..127
+.ds_rt_e:
+    cmp ecx, DSV41_DSPARK_EXPERTS
+    jae .ds_rt_snx
+    mov r10, rcx
+    imul r10, r9                    ; e * tr_stride
+    mov rax, [r14 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.mtp_expert_gate_tr_va + r15*8]
+    add rax, r10
+    mov [rdi + 0x00], rax
+    mov rax, [r14 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.mtp_expert_up_tr_va + r15*8]
+    add rax, r10
+    mov [rdi + 0x08], rax
+    mov rax, [r14 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.mtp_expert_dn_tr_va + r15*8]
+    add rax, r10
+    mov [rdi + 0x10], rax
+    imul r10, rcx, DSV41_SUH_GATE_BYTES
+    imul r11, rcx, DSV41_SVH_GATE_BYTES
+    mov rax, [r13 + Dsv41RateGroup.gate_suh_va]
+    add rax, r10
+    mov [rdi + 0x18], rax
+    mov rax, [r13 + Dsv41RateGroup.gate_svh_va]
+    add rax, r11
+    mov [rdi + 0x20], rax
+    mov rax, [r13 + Dsv41RateGroup.up_suh_va]
+    add rax, r10
+    mov [rdi + 0x28], rax
+    mov rax, [r13 + Dsv41RateGroup.up_svh_va]
+    add rax, r11
+    mov [rdi + 0x30], rax
+    mov rax, [r13 + Dsv41RateGroup.dn_suh_va]
+    add rax, r11
+    mov [rdi + 0x38], rax
+    mov rax, [r13 + Dsv41RateGroup.dn_svh_va]
+    add rax, r10
+    mov [rdi + 0x40], rax
+    mov [rdi + 0x48], r8d           ; gate_n
+    movzx eax, word [r13 + Dsv41RateGroup.n_up]
+    mov [rdi + 0x4C], eax           ; up_n
+    movzx eax, word [r13 + Dsv41RateGroup.n_dn]
+    mov [rdi + 0x50], eax           ; dn_n
+    add rdi, DSV41_RES_EXP_STRIDE
+    inc ecx
+    jmp .ds_rt_e
+.ds_rt_snx:
+    inc r15d
+    jmp .ds_rt_st
+.ds_rt_done:
+
+    ; Flush CPU writes to ds_arena_va / act_arena_va (BAR2 VRAM on discrete GPUs)
     sfence
 %ifndef GFX1151
     call kfd_hdp_flush
@@ -3103,6 +3177,128 @@ dsv41_ctx_init:
     mov dword [rbx + Dsv41Ctx.ds_active], 1
 
 .init_ret_ok:
+    ; Build 1.92 MiB static trunk resident expert table when 100% RAM-resident on unified GPU
+    ; (eliminates 40 mid-verify kfd_sync pipeline drains per round with zero eviction risk)
+    cmp dword [rbx + Dsv41Ctx.is_unified], 0
+    je .ret_zero
+    cmp dword [rbx + Dsv41Ctx.pp2], 0
+    jne .ret_zero
+    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.ws_active], 0
+    je .ret_zero
+    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.pool_a_slots], 0
+    jne .ret_zero
+    mov eax, [rbx + Dsv41Ctx.n_layers]
+    imul eax, eax, DSV41_N_EXPERTS
+    cmp eax, [rbx + Dsv41Ctx.weights + Dsv41Weights.n_records_loaded]
+    jne .ret_zero
+    ; Verify every active size bucket fits 100% of its records in Pool B (zero evictions possible)
+    xor ecx, ecx
+.tr_bchk:
+    cmp ecx, DSV41_N_BUCKETS
+    jae .tr_alloc
+    mov edx, [rbx + Dsv41Ctx.weights + Dsv41Weights.bucket_n_recs + rcx*4]
+    test edx, edx
+    jz .tr_bchk_nx
+    cmp [rbx + Dsv41Ctx.weights + Dsv41Weights.bucket_pool_b_slots + rcx*4], edx
+    jb .ret_zero
+.tr_bchk_nx:
+    inc ecx
+    jmp .tr_bchk
+.tr_alloc:
+    mov r13d, [rbx + Dsv41Ctx.n_layers]
+    imul r13, r13, DSV41_N_EXPERTS * DSV41_RES_EXP_STRIDE
+    mov rdi, r13
+    mov esi, DSV41_GTT_NC
+    call kfd_alloc
+    test rax, rax
+    jz .ret_zero                    ; soft fallback to normal host-resolved path
+    mov [rbx + Dsv41Ctx.trunk_res_exp_tbl_va], rax
+    add [rbx + Dsv41Ctx.ctx_gpu_bytes], r13
+
+    mov r14, [rbx + Dsv41Ctx.weights + Dsv41Weights.idx]
+    mov rdi, rax                    ; dst entry cursor
+    xor r15d, r15d                  ; L = 0 .. n_layers - 1
+.tr_l_lp:
+    cmp r15d, [rbx + Dsv41Ctx.n_layers]
+    jae .tr_ok
+    mov rax, r15
+    imul rax, rax, Dsv41Layer_size
+    lea r12, [r14 + Dsv41PackIndex.layers + rax] ; &layers[L]
+    mov eax, r15d
+    imul eax, eax, DSV41_N_EXPERTS
+    mov rbp, rax                    ; base_rec = L * 384
+    xor ecx, ecx                    ; e = 0..383
+.tr_e_lp:
+    cmp ecx, DSV41_N_EXPERTS
+    jae .tr_l_nx
+    lea rax, [rbp + rcx]            ; rec_id = L * 384 + e
+    movzx edx, byte [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_bucket + rax]
+    cmp edx, DSV41_N_BUCKETS
+    jae .tr_abort
+    movzx esi, word [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_local_id + rax*2]
+    imul rdx, rdx, WsEngine_size
+    mov r8, [rbx + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + rdx + WsEngine.recs]
+    test r8, r8
+    jz .tr_abort
+    shl rsi, 5
+    mov r11, [r8 + rsi + WsRecState.live_va] ; permanent Pool B GPU VA
+    test r11, r11
+    jz .tr_abort
+
+    mov r8, [rbx + Dsv41Ctx.expert_grp_tbl]
+    movzx r9d, byte [r8 + rax]      ; rate group idx
+    shl r9, 8
+    lea r10, [r12 + Dsv41Layer.rate_groups + r9]
+    movzx eax, word [r10 + Dsv41RateGroup.expert_start]
+    mov r8d, ecx
+    sub r8d, eax                    ; e_loc
+
+    mov [rdi + 0x00], r11           ; gate_tr_va
+    movzx eax, word [r10 + Dsv41RateGroup.n_gate]
+    mov [rdi + 0x48], eax
+    imul rax, rax, DSV41_TRELLIS_BYTES_PER_N
+    add r11, rax
+    mov [rdi + 0x08], r11           ; up_tr_va
+    movzx eax, word [r10 + Dsv41RateGroup.n_up]
+    mov [rdi + 0x4C], eax
+    imul rax, rax, DSV41_TRELLIS_BYTES_PER_N
+    add r11, rax
+    mov [rdi + 0x10], r11           ; dn_tr_va
+    movzx eax, word [r10 + Dsv41RateGroup.n_dn]
+    mov [rdi + 0x50], eax
+
+    imul rax, r8, DSV41_SUH_GATE_BYTES
+    imul r9,  r8, DSV41_SVH_GATE_BYTES
+    mov r11, [r10 + Dsv41RateGroup.gate_suh_va]
+    add r11, rax
+    mov [rdi + 0x18], r11
+    mov r11, [r10 + Dsv41RateGroup.gate_svh_va]
+    add r11, r9
+    mov [rdi + 0x20], r11
+    mov r11, [r10 + Dsv41RateGroup.up_suh_va]
+    add r11, rax
+    mov [rdi + 0x28], r11
+    mov r11, [r10 + Dsv41RateGroup.up_svh_va]
+    add r11, r9
+    mov [rdi + 0x30], r11
+    mov r11, [r10 + Dsv41RateGroup.dn_suh_va]
+    add r11, r9
+    mov [rdi + 0x38], r11
+    mov r11, [r10 + Dsv41RateGroup.dn_svh_va]
+    add r11, rax
+    mov [rdi + 0x40], r11
+
+    add rdi, DSV41_RES_EXP_STRIDE
+    inc ecx
+    jmp .tr_e_lp
+.tr_l_nx:
+    inc r15d
+    jmp .tr_l_lp
+.tr_ok:
+    sfence
+    mov dword [rbx + Dsv41Ctx.trunk_all_resident], 1
+.tr_abort:
+.ret_zero:
     xor eax, eax
     jmp .ret
 

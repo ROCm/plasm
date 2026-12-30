@@ -1869,6 +1869,19 @@ ws_poll:
     mov esi, [r8 + rax + WsSlot.rec_id]
     cmp esi, WS_NONE
     je .d2h_inc
+    ; Promote genuinely hot demoted VRAM victims directly into Pool B protected segment
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, esi
+    shl rax, 5
+    mov ecx, [r10 + rax + WsRecState.hits]
+    cmp ecx, [rbx + WsEngine.promote_thresh]
+    jb .d2h_upd_va
+    push rsi
+    lea rdi, [rbx + WsEngine.pool_host]
+    mov esi, r14d
+    call ws_lru_touch
+    pop rsi
+.d2h_upd_va:
     mov rdi, rbx
     call ws_update_live_va
 .d2h_inc:
@@ -1923,18 +1936,19 @@ ws_pool_alloc_empty_only:
     mov eax, -1
     ret
 
-; ws_try_promote_vram(ws [rdi], rec_id [esi]) -> 1 submitted | 0 skipped
-; Promotes Pool B -> Pool A; in Mode 2 D2H-demotes an evicted Pool A victim
-; into an unused Pool B slot and flushes Queue #2 before overwriting VRAM.
+; ws_try_promote_vram(ws [rdi], rec_id [esi], force_vram [edx]) -> 1 submitted | 0 skipped
+; Promotes Pool B -> Pool A; in Mode 2 guards full Pool A against colder replacements
+; (when force_vram == 0) and D2H-demotes evicted Pool A victims into Pool B.
 ws_try_promote_vram:
     push rbx
     push r12
     push r13
     push r14
     push r15
-    sub rsp, 32                     ; [0]=hb_free/bytes, [8]=d2h_ticket (16B aligned)
+    sub rsp, 32                     ; [0]=hb_free/bytes, [8]=d2h_ticket, [16]=force_vram
     mov rbx, rdi
     mov r12d, esi
+    mov [rsp + 16], edx
 
     cmp dword [rbx + WsEngine.pool_vram + WsPool.num_slots], 0
     je .pr_skip
@@ -1997,17 +2011,91 @@ ws_try_promote_vram:
     cmp r15d, WS_NONE
     je .pr_alloc_vram
     mov r10, [rbx + WsEngine.recs]
+    ; LFU VRAM admission guard (when !force_vram): do not evict a strictly hotter VRAM victim V
+    cmp dword [rsp + 16], 0
+    jne .pr_chk_vhost
+    mov eax, r15d
+    shl rax, 5
+    mov edx, [r10 + rax + WsRecState.hits] ; V.hits
+    mov eax, r12d
+    shl rax, 5
+    cmp [r10 + rax + WsRecState.hits], edx ; X.hits < V.hits?
+    jb .pr_skip
+.pr_chk_vhost:
     mov eax, r15d
     shl rax, 5
     cmp dword [r10 + rax + WsRecState.host_slot], WS_NONE
     jne .pr_alloc_vram              ; victim already has a Pool B copy
 
-    ; Try to grab an EMPTY-only Pool B slot (never evicts Pool B)
+    ; Try an EMPTY-only Pool B slot first; if Pool B is full (e.g. post-[WARM]),
+    ; evict the coldest unpinned probationary Pool B record C strictly colder than V
+    ; (V.hits > C.hits, C != rec_id) so hot VRAM victims demote to RAM instead of SSD.
     lea rdi, [rbx + WsEngine.pool_host]
     call ws_pool_alloc_empty_only
     test eax, eax
-    js .pr_alloc_vram               ; no empty Pool B slot -> fall back to plain evict
+    jns .pr_have_hb
+
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, r15d
+    shl rax, 5
+    mov edx, [r10 + rax + WsRecState.hits] ; edx = V.hits
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov ecx, [rbx + WsEngine.pool_host + WsPool.lru_tail]
+.pr_hb_scan:
+    cmp ecx, WS_NONE
+    je .pr_alloc_vram               ; no strictly colder unpinned prob slot -> plain evict
+    mov eax, ecx
+    shl rax, 5
+    lea r9, [r8 + rax]
+    cmp dword [r9 + WsSlot.state], WS_SLOT_READY
+    jne .pr_hb_prev
+    cmp dword [r9 + WsSlot.pin_cnt], 0
+    jne .pr_hb_prev
+    mov esi, [r9 + WsSlot.rec_id]   ; C
+    cmp esi, r12d                   ; never evict X (record currently being promoted)
+    je .pr_hb_prev
+    cmp esi, WS_NONE
+    je .pr_hb_evict
+    mov eax, esi
+    shl rax, 5
+    test dword [r10 + rax + WsRecState.flags], WS_REC_HOST_PERMANENT
+    jnz .pr_hb_prev
+    cmp [r10 + rax + WsRecState.hits], edx ; C.hits < V.hits?
+    jb .pr_hb_evict
+.pr_hb_prev:
+    mov ecx, [r9 + WsSlot.lru_prev]
+    jmp .pr_hb_scan
+
+.pr_hb_evict:
+    mov [rsp + 0], rcx              ; save hb_free slot idx
+    lea rdi, [rbx + WsEngine.pool_host]
+    mov esi, ecx
+    call ws_lru_remove
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, [rsp + 0]
+    shl rax, 5
+    lea r9, [r8 + rax]
+    mov esi, [r9 + WsSlot.rec_id]
+    mov dword [r9 + WsSlot.rec_id], WS_NONE
+    mov dword [r9 + WsSlot.state], WS_SLOT_EMPTY
+    mov dword [r9 + WsSlot.io_pending], 0
+    mov qword [r9 + WsSlot.ticket], 0
+    dec dword [rbx + WsEngine.pool_host + WsPool.ready_cnt]
+    inc qword [rbx + WsEngine.pool_host + WsPool.evictions]
+    inc qword [rbx + WsEngine.stats + WsStats.host_evictions]
+    cmp esi, WS_NONE
+    je .pr_have_hb_saved
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, esi
+    shl rax, 5
+    mov dword [r10 + rax + WsRecState.host_slot], WS_NONE
+    mov rdi, rbx
+    call ws_update_live_va
+    jmp .pr_have_hb_saved
+
+.pr_have_hb:
     mov [rsp + 0], rax              ; [rsp+0] = hb_free
+.pr_have_hb_saved:
 
     ; Compute V copy bytes
     mov r10, [rbx + WsEngine.recs]
@@ -2240,6 +2328,7 @@ ws_prefetch_h2d_only:
     cmp dword [r8 + rax + WsRecState.hits], 1
     jb .ph_nx
     mov rdi, rbx
+    xor edx, edx                    ; force_vram = 0 (respect LFU VRAM guard)
     call ws_try_promote_vram
     add r15d, eax
 .ph_nx:
@@ -2390,6 +2479,9 @@ ws_prefetch_batch:
 .pb_do_promote:
     mov rdi, rbx
     mov esi, r14d
+    xor edx, edx
+    test dword [rsp + 16], WS_FLAG_FORCE_VRAM
+    setnz dl
     call ws_try_promote_vram
     test eax, eax
     jz .pb_direct_gtt
@@ -2808,6 +2900,9 @@ ws_wait_batch:
     jb .wb_pr_next
 .wb_pr_go:
     mov rdi, rbx
+    xor edx, edx
+    test dword [rsp + 8], WS_FLAG_FORCE_VRAM
+    setnz dl
     call ws_try_promote_vram
     test eax, eax
     jz .wb_pr_next
