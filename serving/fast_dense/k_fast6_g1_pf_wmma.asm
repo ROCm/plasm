@@ -12,7 +12,7 @@
 ;       * Each pair of waves (wave_m = 0, 1) shares 16 weight rows in LDS
 ;         (each wave decodes 8 rows instead of 16, halving per-wave weight decode
 ;         and reduced weight traffic per tile).
-;       * Single merged s_barrier per K-group for both X_Q8 and W_TILE!
+;       * Single merged s_barrier per K-group for both X_Q8 and W_TILE.
 ;   - Total LDS = 29,184 B (28.5 KiB < 32 KiB -> 2 WGs/CU on gfx1151 & gfx1201).
 ;   - Translates automatically to gfx1151 via translate_pf_wmma.py.
 ;
