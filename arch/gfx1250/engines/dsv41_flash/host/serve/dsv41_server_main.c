@@ -1434,6 +1434,37 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: DSV41_MOE_GU_R32=1: routed MoE GU M %u..%u runs k_dsv41_moe_gu_w4a8_r32.bin (09c0a620cd3b, block %u, LDS %u, 3 WGs/task)\n",
                 PL_GU_R32_MIN_M, (unsigned)PL_GU_R32_MAX_M, PL_GU_BIG_BLOCK, PL_GU_R32_LDS);
     }
+    {
+        const char *mgea = getenv("DSV41_MOE_GU_EXIT_ALL");
+        if (mgea && *mgea && strcmp(mgea, "0")) {
+            if (strcmp(mgea, "1")) {
+                fprintf(stderr, "server: invalid DSV41_MOE_GU_EXIT_ALL (want 0 or 1)\n");
+                return 2;
+            }
+            if (!dsv41_gu_sh2_enabled() && !(dsv41_moe_gu_v6c_real_enabled() && dsv41_kernel_needs_big(K_MOE_GU)) && !dsv41_moe_gu_r32_enabled()) {
+                fprintf(stderr, "server: DSV41_MOE_GU_EXIT_ALL=1 requires DSV41_MOE_GU_SH2=1, DSV41_MOE_GU_V6C_REAL=1 with DSV41_MOE_GU_BIG=1, or DSV41_MOE_GU_R32=1\n");
+                return 2;
+            }
+            dsv41_kernels_use_moe_gu_exit_all(1);
+            fprintf(stderr, "server: DSV41_MOE_GU_EXIT_ALL=1: MoE GU epilogue row early-exit variants (CPU tests only, no GPU run yet)\n");
+        }
+    }
+    {
+        const char *rvs = getenv("DSV41_ROUTER_V6_STORE");
+        if (rvs && *rvs && strcmp(rvs, "0")) {
+            if (strcmp(rvs, "1") && strcmp(rvs, "2")) {
+                fprintf(stderr, "server: invalid DSV41_ROUTER_V6_STORE (want 0, 1 or 2)\n");
+                return 2;
+            }
+            if (!dsv41_router_v6_r2_enabled()) {
+                fprintf(stderr, "server: DSV41_ROUTER_V6_STORE requires DSV41_ROUTER_V6_R2=1\n");
+                return 2;
+            }
+            dsv41_kernels_use_router_v6_store(*rvs - '0');
+            fprintf(stderr, "server: DSV41_ROUTER_V6_STORE=%s: router r6_16x48 %s (CPU tests only, no GPU run yet)\n",
+                    rvs, *rvs == '1' ? "winners 4b33e5fc4703" : "noscore 6c5b72f6c362");
+        }
+    }
     const char *s4 = getenv("DSV41_SEAM_S4");
     if (s4 && *s4 && strcmp(s4, "0")) {
         if (strcmp(s4, "1") && strcmp(s4, "2")) { fprintf(stderr, "server: invalid DSV41_SEAM_S4 (want 0, 1 or 2)\n"); return 2; }

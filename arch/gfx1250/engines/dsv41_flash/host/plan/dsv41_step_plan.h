@@ -667,6 +667,16 @@ int  dsv41_moe_dn_sh_m384_enabled(void);
 int  dsv41_launch_moe_dn_sh_m384(const Dsv41Launch *l);
 void dsv41_kernels_use_moe_gu_exit(int on);
 int  dsv41_moe_gu_exit_enabled(void);
+/* Opt-in, default off (CPU tests only, no GPU run yet):
+ *   - DSV41_MOE_GU_EXIT_ALL=1: swap the five remaining MoE GU slots (sh2_v5, sh2_w15,
+ *     v6c s2nb2, v6c s2nb3, r32) to their EXIT_ROWS=1 builds (same ABI, grid, and LDS).
+ *   - DSV41_ROUTER_V6_STORE={1,2}: swap router_v6_r2 (DSV41_ROUTER_V6_R2=1) to winners (1:
+ *     omits 672 private LDS candidate writes/WG, keeps global scores) or noscore (2: omits
+ *     global raw score stores on fast path); same 96 B kernarg ABI and 308240 B LDS. */
+void dsv41_kernels_use_moe_gu_exit_all(int on);
+int  dsv41_moe_gu_exit_all_enabled(void);
+void dsv41_kernels_use_router_v6_store(int mode);
+int  dsv41_router_v6_store_mode(void);
 void dsv41_kernels_use_router_v6_r2(int on);
 int  dsv41_router_v6_r2_enabled(void);
 void dsv41_kernels_use_seam_v6_pack(int on);

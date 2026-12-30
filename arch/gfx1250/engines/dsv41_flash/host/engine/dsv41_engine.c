@@ -319,6 +319,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if ((dsv41_router_v6_r2_enabled() || dsv41_router_v6f_r7_enabled() || dsv41_seam_v6_pack_enabled() || dsv41_moe_gu_v6c_real_enabled() || dsv41_moe_dn_v6c_lowm_enabled()) && !dsv41_c64_v3_enabled()) { *why = "c64_v6 requires DSV41_C64_V3=1"; return -2; }
     if ((dsv41_router_v6_r2_enabled() || dsv41_router_v6f_r7_enabled() || dsv41_seam_v6_pack_enabled() || dsv41_moe_gu_v6c_real_enabled() || dsv41_moe_dn_v6c_lowm_enabled()) && !g_gemm_plane) { *why = "c64_v6 requires gemm_plane"; return -2; }
     if ((dsv41_router_v6_r2_enabled() || dsv41_router_v6f_r7_enabled() || dsv41_seam_v6_pack_enabled() || dsv41_moe_gu_v6c_real_enabled() || dsv41_moe_dn_v6c_lowm_enabled()) && !kfd_mgpu_cluster_packets) { *why = "c64_v6 requires a runtime with cluster packets"; return -2; }
+    if (dsv41_router_v6_store_mode() && !dsv41_router_v6_r2_enabled()) { *why = "DSV41_ROUTER_V6_STORE requires DSV41_ROUTER_V6_R2=1"; return -2; }
+    if (dsv41_moe_gu_exit_all_enabled() && !g_gu_sh2 && !(dsv41_moe_gu_v6c_real_enabled() && dsv41_kernel_needs_big(K_MOE_GU)) && !dsv41_moe_gu_r32_enabled()) {
+        *why = "DSV41_MOE_GU_EXIT_ALL requires DSV41_MOE_GU_SH2=1, DSV41_MOE_GU_V6C_REAL=1 with DSV41_MOE_GU_BIG=1, or DSV41_MOE_GU_R32=1";
+        return -2;
+    }
     if (dsv41_router_r6m17_enabled() && !dsv41_c64_v5_enabled()) { *why = "router_r6m17 requires DSV41_C64_V5=1"; return -2; }
     if (dsv41_router_s8_enabled() && !dsv41_c64_v5_enabled()) { *why = "router_s8 requires DSV41_C64_V5=1"; return -2; }
     if (dsv41_router_s8_enabled() && !kfd_mgpu_cluster_packets) { *why = "router_s8 requires a runtime with cluster packets"; return -2; }
@@ -828,13 +833,24 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (rc) return rc;
     }
     if (g_gu_sh2) {
-        int rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3.bin",
+        int rc;
+        if (dsv41_moe_gu_exit_all_enabled()) {
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3_exit1.bin",
+                              "missing k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3_exit1.bin (DSV41_MOE_GU_EXIT_ALL)",
+                              PL_GU_SH2_V5_LDS, 160u, 19144u, UINT64_C(0x28f7722cb040ecd9), &e->kern_gu_sh2_v5, why);
+            if (rc) return rc;
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_sh2_w15_s10_s2nb2_nt_exit1.bin",
+                              "missing k_dsv41_moe_gu_w4a8_sh2_w15_s10_s2nb2_nt_exit1.bin (DSV41_MOE_GU_EXIT_ALL)",
+                              PL_GU_SH2_W15_LDS, 160u, 12504u, UINT64_C(0x709ac1a25e2c218b), &e->kern_gu_sh2_w15, why);
+        } else {
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3.bin",
                               "missing k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3.bin (DSV41_MOE_GU_SH2)",
                               PL_GU_SH2_V5_LDS, 160u, 19088u, UINT64_C(0x3dc287c097e73b04), &e->kern_gu_sh2_v5, why);
-        if (rc) return rc;
-        rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_sh2_w15_s10_s2nb2_nt.bin",
-                          "missing k_dsv41_moe_gu_w4a8_sh2_w15_s10_s2nb2_nt.bin (DSV41_MOE_GU_SH2)",
-                          PL_GU_SH2_W15_LDS, 160u, 12448u, UINT64_C(0xd640598b79605b66), &e->kern_gu_sh2_w15, why);
+            if (rc) return rc;
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_sh2_w15_s10_s2nb2_nt.bin",
+                              "missing k_dsv41_moe_gu_w4a8_sh2_w15_s10_s2nb2_nt.bin (DSV41_MOE_GU_SH2)",
+                              PL_GU_SH2_W15_LDS, 160u, 12448u, UINT64_C(0xd640598b79605b66), &e->kern_gu_sh2_w15, why);
+        }
         if (rc) return rc;
     }
     if (dsv41_c64_v3_enabled()) {
@@ -933,7 +949,18 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
     }
     if (dsv41_router_v6_r2_enabled()) {
-        int rc = load_v3_blob(e, dirs, "k_dsv41_router_v6_r6_16x48.bin", "missing k_dsv41_router_v6_r6_16x48.bin (DSV41_ROUTER_V6_R2)",
+        const int rvs = dsv41_router_v6_store_mode();
+        int rc;
+        if (rvs == 1)
+            rc = load_v3_blob(e, dirs, "k_dsv41_router_v6_r6_16x48_winners.bin",
+                              "missing k_dsv41_router_v6_r6_16x48_winners.bin (DSV41_ROUTER_V6_STORE)",
+                              PL_V6_RT_R2_LDS, 96u, 54484u, UINT64_C(0x1b74edbe88430aa4), &e->router_v6_r2, why);
+        else if (rvs == 2)
+            rc = load_v3_blob(e, dirs, "k_dsv41_router_v6_r6_16x48_noscore.bin",
+                              "missing k_dsv41_router_v6_r6_16x48_noscore.bin (DSV41_ROUTER_V6_STORE)",
+                              PL_V6_RT_R2_LDS, 96u, 54336u, UINT64_C(0x3b5dd942d60e1dc2), &e->router_v6_r2, why);
+        else
+            rc = load_v3_blob(e, dirs, "k_dsv41_router_v6_r6_16x48.bin", "missing k_dsv41_router_v6_r6_16x48.bin (DSV41_ROUTER_V6_R2)",
                               PL_V6_RT_R2_LDS, 96u, 54448u, UINT64_C(0x2a327b1421364108), &e->router_v6_r2, why);
         if (rc) return rc;
     }
@@ -1016,7 +1043,13 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (rc) return rc;
     }
     if (dsv41_moe_gu_v6c_real_enabled() && dsv41_kernel_needs_big(K_MOE_GU)) {
-        int rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt.bin", "missing k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt.bin (DSV41_MOE_GU_V6C_REAL)",
+        int rc;
+        if (dsv41_moe_gu_exit_all_enabled())
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt_exit1.bin",
+                              "missing k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt_exit1.bin (DSV41_MOE_GU_EXIT_ALL)",
+                              PL_V6C_GU_S2NB2_LDS, 112u, 8036u, UINT64_C(0xa6c9a7c2f8a363c8), &e->kern_moe_gu_v6c_s2nb2, why);
+        else
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt.bin", "missing k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt.bin (DSV41_MOE_GU_V6C_REAL)",
                               PL_V6C_GU_S2NB2_LDS, 112u, 7980u, UINT64_C(0x202c2b06ec60e065), &e->kern_moe_gu_v6c_s2nb2, why);
         if (rc) return rc;
         if (dsv41_moe_gu_exit_enabled())
@@ -1026,8 +1059,13 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_v6c_w15_s10_s1nb3_nt.bin", "missing k_dsv41_moe_gu_w4a8_v6c_w15_s10_s1nb3_nt.bin (DSV41_MOE_GU_V6C_REAL)",
                               PL_V6C_GU_S1NB3_LDS, 112u, 8548u, UINT64_C(0xdca7b7fd3e15d5fb), &e->kern_moe_gu_v6c_s1nb3, why);
         if (rc) return rc;
-        rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb3_ntrt.bin", "missing k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb3_ntrt.bin (DSV41_MOE_GU_V6C_REAL)",
-                          PL_V6C_GU_S2NB3_LDS, 112u, 8084u, UINT64_C(0xa86e05f6e539fb8f), &e->kern_moe_gu_v6c_s2nb3, why);
+        if (dsv41_moe_gu_exit_all_enabled())
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb3_ntrt_exit1.bin",
+                              "missing k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb3_ntrt_exit1.bin (DSV41_MOE_GU_EXIT_ALL)",
+                              PL_V6C_GU_S2NB3_LDS, 112u, 8140u, UINT64_C(0x3c7e828769763ed6), &e->kern_moe_gu_v6c_s2nb3, why);
+        else
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb3_ntrt.bin", "missing k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb3_ntrt.bin (DSV41_MOE_GU_V6C_REAL)",
+                              PL_V6C_GU_S2NB3_LDS, 112u, 8084u, UINT64_C(0xa86e05f6e539fb8f), &e->kern_moe_gu_v6c_s2nb3, why);
         if (rc) return rc;
     }
     if (dsv41_seam16_enabled()) {
@@ -1064,7 +1102,13 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (rc) return rc;
     }
     if (dsv41_moe_gu_r32_enabled()) {
-        int rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_r32.bin",
+        int rc;
+        if (dsv41_moe_gu_exit_all_enabled())
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_r32_exit1.bin",
+                              "missing k_dsv41_moe_gu_w4a8_r32_exit1.bin (DSV41_MOE_GU_EXIT_ALL)",
+                              PL_GU_R32_LDS, 112u, 14412u, UINT64_C(0x922d1bf0ac051239), &e->kern_moe_gu_r32, why);
+        else
+            rc = load_v3_blob(e, dirs, "k_dsv41_moe_gu_w4a8_r32.bin",
                               "missing k_dsv41_moe_gu_w4a8_r32.bin (DSV41_MOE_GU_R32)",
                               PL_GU_R32_LDS, 112u, 14356u, UINT64_C(0x142683f23f07fb5a), &e->kern_moe_gu_r32, why);
         if (rc) return rc;

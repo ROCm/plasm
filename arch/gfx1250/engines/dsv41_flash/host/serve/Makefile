@@ -203,5 +203,7 @@ server-dry-test-p2: dsv41_server_dry_p2 p2/test_wide_plan
 	bash ./server_dry_p2.sh $(DRY_BLOBS) $(LUT)
 server-dry-test-c64: dsv41_server_dry_p2
 	bash ./server_dry_c64.sh $(DRY_BLOBS) $(LUT)
+server-dry-test-c64-exit: dsv41_server_dry_p2
+	bash ./server_dry_c64_exit.sh $(DRY_BLOBS) $(LUT)
 server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16 p2/dry_p2_cap96 p2/dry_p2_fuse
 	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)
