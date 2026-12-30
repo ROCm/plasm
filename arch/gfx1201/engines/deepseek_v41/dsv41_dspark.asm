@@ -2241,7 +2241,7 @@ dsv41_step_verify:
     lea rsi, [r15 + Dsv41Layer.idx_wq_b]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_qr_buf_va]
     mov rcx, [rbx + Dsv41Ctx.ds_vfy_idx_q_buf_va]
-    mov r8d, [rsp + 0x000]          ; barrier=0 (concurrent with idx_wk!)
+    mov r8d, [rsp + 0x000]          ; barrier=0 (concurrent with idx_wk)
     mov r9d, (0x10 << 16) | 2       ; off=64 KiB, sk=2
     call ds_spec1_batch_s1
 
@@ -2256,7 +2256,7 @@ dsv41_step_verify:
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.idx_wq_b]
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_idx_q_buf_va]
-    mov ecx, [rsp + 0x000]          ; barrier=0 (concurrent with idx_wk reduce!)
+    mov ecx, [rsp + 0x000]          ; barrier=0 (concurrent with idx_wk reduce)
     mov r8d, (0x10 << 16) | 2
     call ds_spec1_batch_s2
     jmp .vfy_idx_w
