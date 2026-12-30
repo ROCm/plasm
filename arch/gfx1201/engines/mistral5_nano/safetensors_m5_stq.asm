@@ -13,9 +13,9 @@
 ; consolidated-00001..NN.safetensors with zero repacking.
 ;
 ; Placement:
-;   - Auto 100% resident in VRAM when weights fit the VRAM budget
+;   - Auto 100% resident in VRAM/unified memory when weights fit the budget
 ;   - Strict 2-hop WsEngine (WS_MODE_SSD_TO_RAM_TO_VRAM or WS_MODE_RAM_TO_VRAM)
-;     with WS_CFG_SLRU (75% protected / 25% probationary) when streaming
+;     on discrete GPUs, or WS_MODE_SSD_TO_UNIFIED on unified-memory APUs
 ; ============================================================================
 bits 64
 default rel
@@ -27,6 +27,8 @@ default rel
 %include "stq_tables.inc"
 
 extern kfd_mgpu_alloc_vram
+extern kfd_mgpu_alloc_gtt
+extern kfd_mgpu_alloc_raw
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_upload
 extern kfd_print_str
@@ -41,6 +43,8 @@ extern ro_m5_layer_flags
 extern g_ws_no_stream
 extern g_ws_vram_gb_opt
 extern g_ws_ram_gb_opt
+extern g_ws_mode_opt
+extern g_ws_odirect_opt
 extern g_ws_active
 extern g_ws_pool_a_slots
 extern g_ws_pool_a_va
@@ -49,6 +53,12 @@ extern g_ws_ptr_table
 
 %ifndef SYS_fstat
 %define SYS_fstat           5
+%endif
+%ifndef SYS_pread64
+%define SYS_pread64         17
+%endif
+%ifndef KFD_MEM_USERPTR
+%define KFD_MEM_USERPTR     0x00000004
 %endif
 %ifndef MAP_PRIVATE
 %define MAP_PRIVATE         2
@@ -321,6 +331,7 @@ m_stq_moe:      db ' moe=',0
 m_stq_res:      db ' experts=resident',10,0
 m_stq_ws_r2v:   db ' experts=ws-ram2vram-slru',10,0
 m_stq_ws_s2r:   db ' experts=ws-ssd2ram2vram-slru',10,0
+m_stq_ws_uni:   db ' experts=ws-ssd2unified-slru',10,0
 m_stq_done:     db '[m5-stq] weight load complete',10,0
 m_stq_fatal:    db '[m5-stq] FATAL loader error=0x',0
 m_stq_nl:       db 10,0
@@ -1578,6 +1589,78 @@ stq_alloc_vram:
     mov edi, 0xBAD50003
     jmp stq_fatal
 
+; stq_alloc_pool_contig(rdi=total_bytes, esi=kind) -> rax = base_va (0 on fail)
+; Allocates total_bytes in contiguous 1 GiB chunks to stay under per-BO KFD limits.
+;   kind == 0: Pool A discrete GPU VRAM (kfd_mgpu_alloc_vram)
+;   kind == 1: Pool B unified APU MTYPE_NC GTT (kfd_mgpu_alloc_gtt, 0xA0000002)
+;   kind == 2: Pool B discrete coherent GTT (kfd_mgpu_alloc_raw, KFD_ALLOC_GTT_COHERENT)
+stq_alloc_pool_contig:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8                  ; 16-byte stack alignment
+    mov r12, rdi
+    add r12, 4095
+    and r12, -4096
+    test r12, r12
+    jz .apc_fail
+    mov r13d, esi               ; kind
+    xor r14d, r14d              ; base_va
+    xor r15d, r15d              ; expected next_va
+.apc_lp:
+    mov rbx, 0x40000000         ; 1 GiB chunk (64 KiB aligned)
+    cmp r12, rbx
+    cmovb rbx, r12
+    cmp r13d, 0
+    je .apc_vram
+    cmp r13d, 1
+    je .apc_gtt
+    xor edi, edi
+    mov rsi, rbx
+    mov edx, KFD_ALLOC_GTT_COHERENT
+    call kfd_mgpu_alloc_raw
+    jmp .apc_chk
+.apc_gtt:
+    xor edi, edi
+    mov rsi, rbx
+    call kfd_mgpu_alloc_gtt
+    jmp .apc_chk
+.apc_vram:
+    xor edi, edi
+    mov rsi, rbx
+    call kfd_mgpu_alloc_vram
+.apc_chk:
+    test rax, rax
+    jz .apc_fail
+    test r14, r14
+    jnz .apc_cont
+    mov r14, rax
+    mov r15, rax
+    jmp .apc_nx
+.apc_cont:
+    cmp rax, r15
+    jne .apc_fail
+.apc_nx:
+    add r15, rbx
+    sub r12, rbx
+    jnz .apc_lp
+    mov rax, r14
+    jmp .apc_ret
+.apc_fail:
+    xor eax, eax
+.apc_ret:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
 ; stq_up_raw(rdi=host_src, rsi=bytes) -> rax = GPU VA
 stq_up_raw:
     push r12
@@ -2812,9 +2895,9 @@ m5_stq_load_model:
     jmp .rk_dense
 
 .dense_done:
-    ; 4. Decide expert placement (100% resident vs strict 2-hop WsEngine + SLRU)
+    ; 4. Decide expert placement (100% resident vs WsEngine + SLRU)
     ; Streaming activates if TP==1 AND (user asked --stream-vram-gb / --stream-ram-gb
-    ; OR VRAM budget > 0 and dense + experts exceed VRAM budget).
+    ; / --stream-mode OR discrete VRAM budget > 0 and dense + experts exceed budget).
     cmp dword [g_m5_tp], 1
     jne .upload_experts         ; TP=2 uses resident EP=2
     cmp dword [g_ws_no_stream], 0
@@ -2822,6 +2905,7 @@ m5_stq_load_model:
 
     mov eax, [g_ws_vram_gb_opt]
     or eax, [g_ws_ram_gb_opt]
+    or eax, [g_ws_mode_opt]
     jnz .enable_ws
     mov rax, [stq_vram_bgt]
     test rax, rax
@@ -2833,20 +2917,61 @@ m5_stq_load_model:
     jbe .upload_experts         ; fits 100% resident in VRAM
 
 .enable_ws:
-    ; Compute Pool A slot count
     mov r8, [stq_max_slot_sz]
-    mov eax, [g_ws_vram_gb_opt]
+    ; Unified-memory APU (stq_vram_bgt == 0): always use WS_MODE_SSD_TO_UNIFIED
+    ; (Pool A bypassed, Pool B in MTYPE_NC cached GTT 0xA0000002).
+    cmp qword [stq_vram_bgt], 0
+    jne .ws_discrete
+
+    mov dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    mov dword [g_m5_cfg + M5Config.ws_cfg_flags], 0
+    mov dword [g_ws_pool_a_slots], 0
+    mov qword [g_ws_pool_a_va], 0
+
+    mov eax, [g_ws_ram_gb_opt]
     test eax, eax
-    jnz .pa_from_opt
-    mov rax, [stq_vram_bgt]
-    sub rax, [stq_vram_used]
-    sub rax, [stq_tot_exp_sc]
-    sub rax, (256 << 20)
-    jns .pa_div
-    mov rax, (512 << 20)
-    jmp .pa_div
-.pa_from_opt:
+    jnz .uni_ram_opt
+    mov eax, 16                 ; default 16 GiB Pool B when --stream-mode unified alone
+.uni_ram_opt:
     shl rax, 30
+    xor edx, edx
+    div r8                      ; rax = Pool B slots
+    cmp eax, M5_N_EXPERTS
+    jae .uni_min_ok
+    mov eax, M5_N_EXPERTS       ; hold at least 1 full prefill layer (512 experts)
+.uni_min_ok:
+    mov ecx, [g_m5_cfg + M5Config.ws_n_records]
+    cmp eax, ecx
+    cmova eax, ecx
+    mov [g_m5_cfg + M5Config.ws_n_host_slots], eax
+
+    imul rdi, rax, 1
+    imul rdi, [stq_max_slot_sz]
+    mov esi, 1                  ; unified MTYPE_NC GTT (0xA0000002)
+    call stq_alloc_pool_contig
+    test rax, rax
+    jz .stq_err_ws
+    mov [g_ws_pool_b_va], rax
+    jmp .ws_alloc_ptrtbl
+
+.ws_discrete:
+    ; Discrete GPU: enforce strict 2-hop (RAM->VRAM or SSD->RAM->VRAM; never SSD->VRAM).
+    ; Compute safe available VRAM headroom for Pool A (reserve scales + 2.5 GiB slab/PT slack).
+    mov r9, [stq_vram_bgt]
+    sub r9, [stq_vram_used]
+    sub r9, [stq_tot_exp_sc]
+    mov rax, (2560 << 20)
+    sub r9, rax
+    jns .pa_avail_ok
+    mov r9, (512 << 20)
+.pa_avail_ok:
+    mov rax, r9
+    mov ecx, [g_ws_vram_gb_opt]
+    test ecx, ecx
+    jz .pa_div
+    shl rcx, 30
+    cmp rcx, r9
+    cmovb rax, rcx              ; clamp --stream-vram-gb to safe available VRAM
 .pa_div:
     xor edx, edx
     div r8                      ; rax = pool_a_slots
@@ -2860,23 +2985,38 @@ m5_stq_load_model:
     cmova eax, ecx
     mov [g_ws_pool_a_slots], eax
 
-    ; Determine Pool B (RAM) slot count & strict 2-hop mode (RAM->VRAM vs SSD->RAM->VRAM)
+    ; Determine Pool B (RAM) slot count and strict 2-hop mode
     mov ecx, [g_m5_cfg + M5Config.ws_n_records]
     mov dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
-    mov dword [g_m5_cfg + M5Config.ws_cfg_flags], 0 ; 2-segment SLRU is default in WsEngine
+    mov dword [g_m5_cfg + M5Config.ws_cfg_flags], 0
     mov eax, [g_ws_ram_gb_opt]
     test eax, eax
-    jz .pb_try_full
+    jnz .pb_from_opt
+    ; No --stream-ram-gb: if --stream-mode ssd (or unified clamped on discrete), default 32 GiB
+    mov edx, [g_ws_mode_opt]
+    cmp edx, WS_MODE_SSD_TO_RAM_TO_VRAM
+    je .pb_def_ssd
+    cmp edx, WS_MODE_SSD_TO_UNIFIED
+    jne .pb_try_full
+.pb_def_ssd:
+    mov eax, 32
+.pb_from_opt:
     shl rax, 30
     xor edx, edx
     div r8                      ; requested Pool B slots
     cmp eax, ecx
-    jae .pb_try_full
+    jb .pb_set_ssd
+    mov edx, [g_ws_mode_opt]
+    cmp edx, WS_MODE_SSD_TO_RAM_TO_VRAM
+    je .pb_set_ssd
+    cmp edx, WS_MODE_SSD_TO_UNIFIED
+    jne .pb_try_full
+.pb_set_ssd:
     ; Strict 2-hop SSD -> RAM Pool B -> VRAM Pool A
-    mov edx, [g_ws_pool_a_slots]
-    add edx, 64
-    cmp eax, edx
-    cmovb eax, edx
+    cmp eax, M5_N_EXPERTS
+    jae .pb_ssd_min_ok
+    mov eax, M5_N_EXPERTS       ; hold at least 1 full prefill layer (512 experts)
+.pb_ssd_min_ok:
     cmp eax, ecx
     cmova eax, ecx
     mov [g_m5_cfg + M5Config.ws_n_host_slots], eax
@@ -2887,38 +3027,41 @@ m5_stq_load_model:
     mov [g_m5_cfg + M5Config.ws_n_host_slots], ecx
 
 .pb_alloc:
-    ; Allocate Pool A VRAM
+    ; Allocate Pool A VRAM in contiguous 1 GiB chunks
     mov eax, [g_ws_pool_a_slots]
-    imul rsi, rax, 1
-    imul rsi, [stq_max_slot_sz]
-    xor edi, edi
-    call kfd_mgpu_alloc_vram
+    imul rdi, rax, 1
+    imul rdi, [stq_max_slot_sz]
+    xor esi, esi                ; kind 0 = VRAM
+    call stq_alloc_pool_contig
     test rax, rax
     jz .stq_err_ws
     mov [g_ws_pool_a_va], rax
 
-    ; Allocate Pool B RAM (coherent GTT); fallback to half-size 2-hop SSD mode on OOM
+    ; Allocate Pool B RAM (MTYPE_NC WB USERPTR); fallback to 2-hop SSD on OOM
     mov eax, [g_m5_cfg + M5Config.ws_n_host_slots]
     imul rdi, rax, 1
     imul rdi, [stq_max_slot_sz]
-    call kfd_mgpu_alloc_shared
+    mov esi, 2                  ; kind 2 = discrete MTYPE_NC WB USERPTR
+    call stq_alloc_pool_contig
     test rax, rax
     jnz .pb_ok
-    ; Fallback: 2-hop SSD -> RAM (4096 slots ~ 8-12 GiB) -> VRAM
-    mov eax, 4096
+    ; Fallback: 2-hop SSD -> RAM (2048 slots) -> VRAM
+    mov eax, 2048
     cmp eax, [g_m5_cfg + M5Config.ws_n_records]
     cmova eax, [g_m5_cfg + M5Config.ws_n_records]
     mov [g_m5_cfg + M5Config.ws_n_host_slots], eax
     mov dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
     imul rdi, rax, 1
     imul rdi, [stq_max_slot_sz]
-    call kfd_mgpu_alloc_shared
+    mov esi, 2
+    call stq_alloc_pool_contig
     test rax, rax
     jz .stq_err_ws
 .pb_ok:
     mov [g_ws_pool_b_va], rax
 
-    ; Allocate ptr_table[ws_n_records] in coherent GTT
+.ws_alloc_ptrtbl:
+    ; Allocate ptr_table[ws_n_records] in coherent GTT (CPU/GPU handshake)
     mov edi, [g_m5_cfg + M5Config.ws_n_records]
     shl rdi, 3
     add rdi, 4095
@@ -2954,7 +3097,7 @@ m5_stq_load_model:
     jmp .rk_exp
 
 .exp_done:
-    ; Unmap shard mmaps (keep g_stq_shard_fds open if 2-hop SSD streaming is active)
+    ; Unmap shard mmaps (keep g_stq_shard_fds open when SSD streaming is active)
     xor ebx, ebx
 .un_lp:
     cmp ebx, [g_stq_n_shards]
@@ -2967,8 +3110,8 @@ m5_stq_load_model:
     syscall
     cmp dword [g_ws_active], 0
     je .cl_fd
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    je .un_nx
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    jne .un_nx
 .cl_fd:
     lea r8, [g_stq_shard_fds]
     mov edi, [r8 + rbx * 4]
@@ -2978,6 +3121,91 @@ m5_stq_load_model:
     inc ebx
     jmp .un_lp
 .un_done:
+    ; Optional O_DIRECT reopen and probe when --stream-odirect is requested
+    cmp dword [g_ws_active], 0
+    je .od_skip
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .od_skip
+    cmp dword [g_ws_odirect_opt], 0
+    je .od_skip
+
+    xor ebx, ebx
+.od_open_lp:
+    cmp ebx, [g_stq_n_shards]
+    jae .od_probe
+    mov rdi, r12
+    lea esi, [ebx + 1]
+    call stq_fmt_shard_path
+    mov edi, AT_FDCWD
+    lea rsi, [stq_path_buf]
+    mov edx, (O_RDONLY | WS_O_DIRECT)
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    js .od_reopen_buf
+    mov r13d, eax
+    lea r8, [g_stq_shard_fds]
+    mov edi, [r8 + rbx * 4]
+    mov [r8 + rbx * 4], r13d
+    mov eax, SYS_close
+    syscall
+    inc ebx
+    jmp .od_open_lp
+
+.od_probe:
+    ; Test direct O_DIRECT DMA into Pool B; if VM_PFNMAP rejects it, test bounce RAM
+    lea r8, [g_stq_shard_fds]
+    mov edi, [r8]
+    mov rsi, [g_ws_pool_b_va]
+    mov edx, 4096
+    xor r10d, r10d
+    mov eax, SYS_pread64
+    syscall
+    cmp rax, 4096
+    jne .od_probe_bounce
+    or dword [g_m5_cfg + M5Config.ws_cfg_flags], WS_CFG_ODIRECT
+    jmp .od_skip
+
+.od_probe_bounce:
+    lea r8, [g_stq_shard_fds]
+    mov edi, [r8]
+    mov rsi, [stq_stage_buf]
+    mov edx, 4096
+    xor r10d, r10d
+    mov eax, SYS_pread64
+    syscall
+    cmp rax, 4096
+    jne .od_reopen_buf
+    or dword [g_m5_cfg + M5Config.ws_cfg_flags], (WS_CFG_ODIRECT | WS_CFG_ODIRECT_BOUNCE)
+    jmp .od_skip
+
+.od_reopen_buf:
+    xor ebx, ebx
+.od_rb_lp:
+    cmp ebx, [g_stq_n_shards]
+    jae .od_skip
+    mov rdi, r12
+    lea esi, [ebx + 1]
+    call stq_fmt_shard_path
+    mov edi, AT_FDCWD
+    lea rsi, [stq_path_buf]
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    js .stq_err_io
+    mov r13d, eax
+    lea r8, [g_stq_shard_fds]
+    mov edi, [r8 + rbx * 4]
+    mov [r8 + rbx * 4], r13d
+    mov eax, SYS_close
+    syscall
+    inc ebx
+    jmp .od_rb_lp
+
+.od_skip:
     mov rdi, [stq_stage_buf]
     mov rsi, STQ_STAGE_BYTES
     mov eax, SYS_munmap
@@ -3002,9 +3230,14 @@ m5_stq_load_model:
     call stq_print_u64
     cmp dword [g_ws_active], 0
     je .pr_res
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .pr_uni
     cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
     je .pr_s2r
     lea rdi, [m_stq_ws_r2v]
+    jmp .pr_go
+.pr_uni:
+    lea rdi, [m_stq_ws_uni]
     jmp .pr_go
 .pr_s2r:
     lea rdi, [m_stq_ws_s2r]

@@ -363,6 +363,8 @@ global g_m5_tok_sc_host
 global g_ws_no_stream
 global g_ws_vram_gb_opt
 global g_ws_ram_gb_opt
+global g_ws_mode_opt
+global g_ws_odirect_opt
 global g_ws_active
 global g_ws_pool_a_slots
 global g_ws_pool_a_va
@@ -373,6 +375,8 @@ g_m5_tp:            resd 1
 g_ws_no_stream:     resd 1
 g_ws_vram_gb_opt:   resd 1
 g_ws_ram_gb_opt:    resd 1
+g_ws_mode_opt:      resd 1
+g_ws_odirect_opt:   resd 1
 g_ws_active:        resd 1
 g_ws_pool_a_slots:  resd 1
 g_ws_pool_a_va:     resq 1

@@ -33,8 +33,8 @@ extern kfd_print_str, kfd_print_hex64
 
 extern m5_load_model, m5_embed_token, m5_probe_config
 extern g_m5_layers, g_m5_globals, g_m5_tp, g_m5_layer_flags, g_m5_cfg
-extern g_ws_no_stream, g_ws_vram_gb_opt, g_ws_ram_gb_opt, g_ws_active, g_ws_pool_a_slots
-extern g_ws_pool_a_va, g_ws_pool_b_va, g_ws_ptr_table
+extern g_ws_no_stream, g_ws_vram_gb_opt, g_ws_ram_gb_opt, g_ws_mode_opt, g_ws_odirect_opt
+extern g_ws_active, g_ws_pool_a_slots, g_ws_pool_a_va, g_ws_pool_b_va, g_ws_ptr_table
 extern g_stq_shard_fds, g_stq_n_shards, g_stq_ws_recs
 
 extern ws_meta_size, ws_init, ws_destroy, ws_preload_host, ws_poll
@@ -193,7 +193,12 @@ opt_max_seq:    db '--max-seq',0
 opt_no_stream:  db '--no-stream',0
 opt_ws_vram_gb: db '--stream-vram-gb',0
 opt_ws_ram_gb:  db '--stream-ram-gb',0
+opt_ws_mode:    db '--stream-mode',0
+opt_ws_odirect: db '--stream-odirect',0
 opt_ws_promote: db '--stream-promote',0
+s_ws_m_ram:     db 'ram',0
+s_ws_m_ssd:     db 'ssd',0
+s_ws_m_uni:     db 'unified',0
 env_model_pfx:  db 'PLASM_MODEL_DIR=',0
 env_maxseq_pfx: db 'PLASM_MAX_SEQ=',0
 m_ctx:          db 'C:',0
@@ -247,15 +252,26 @@ m_dec_6:        db ' accepted=',0
 m_dec_7:        db ' accept_pct=',0
 m_ws_ban1:      db '[m5] ws: mode=RAM->VRAM pool_a_slots=',0
 m_ws_ban1_ssd:  db '[m5] ws: mode=SSD->RAM->VRAM pool_a_slots=',0
+m_ws_ban1_uni:  db '[m5] ws: mode=SSD->Unified pool_b_slots=',0
 m_ws_ban2:      db ' (',0
 m_ws_ban3:      db ' MiB) pool_b_slots=',0
 m_ws_ban4:      db ' MiB) promote_thresh=',0
+m_ws_ban4_uni:  db ' MiB) odirect=',0
 m_ws_dec_hdr:   db '[m5] ws_decode: vram_hits=',0
 m_ws_tot_hdr:   db '[m5] ws_total: vram_hits=',0
 m_ws_st_m:      db ' vram_misses=',0
 m_ws_st_p:      db ' hit_pct=',0
 m_ws_st_h:      db ' h2d_prom=',0
 m_ws_st_e:      db ' vram_evict=',0
+m_ws_pb_dec_h:  db '[m5] ws_pool_b_decode: host_hits=',0
+m_ws_pb_tot_h:  db '[m5] ws_pool_b_total: host_hits=',0
+m_ws_u_dec_h:   db '[m5] ws_decode: host_hits=',0
+m_ws_u_tot_h:   db '[m5] ws_total: host_hits=',0
+m_ws_pb_m:      db ' host_misses=',0
+m_ws_pb_r:      db ' ssd_reads=',0
+m_ws_pb_mb:     db ' ssd_mb=',0
+m_ws_pb_e:      db ' host_evict=',0
+m_ws_pb_u:      db ' uring=',0
 m_dumped:       db '[m5] dumped layer ',0
 m_to:           db ' to ',0
 m_err_fatal:    db '[m5] FATAL code=0x',0
@@ -412,6 +428,7 @@ g_ws_inited:        resd 1
 g_ws_promote_thresh: resd 1
 g_ws_mtp_slot:      resd 1
 g_ws_pinned_cnt:    resd 1
+g_ws_need_gl2_inv:  resd 1
 g_ws_batch_ids:     resd M5_WS_MAX_RECORDS
 g_ws_pinned_ids:    resd 512
 g_ws_prom_ids:      resd 1024
@@ -2624,11 +2641,11 @@ enq_moe_routed_rank:
     ret
 
 .mr_stq_experts:
-    ; In strict 2-hop SSD mode, stage active experts SSD -> Pool B before w1/w2
+    ; In SSD streaming modes, stage active experts into Pool B before w1/w2
     cmp dword [g_ws_active], 0
     je .mr_stq_w1
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    jne .mr_stq_w1
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .mr_stq_w1
     mov edi, [r15 + M5LayerGPU.moe_idx]
     xor esi, esi                ; decode
     call m5_ws_ensure_layer_experts
@@ -2677,7 +2694,14 @@ enq_moe_routed_rank:
     mov rdx, rax
     mov r8d, 256
     mov r9d, 4096
+    cmp dword [g_ws_need_gl2_inv], 0
+    je .mr_stq_w1_bar
+    mov dword [g_ws_need_gl2_inv], 0
+    call kfd_mgpu_enqueue_sys
+    jmp .mr_stq_w1_sent
+.mr_stq_w1_bar:
     call kfd_mgpu_enqueue
+.mr_stq_w1_sent:
     PROF_END_R0 r12d, 3
 
     ; 5. k_stq_pair1_m5_w2 (split_u = 8 for B==1, 16 for B>1)
@@ -3404,11 +3428,18 @@ enq_dsa_mixer_rank:
     jmp .dsa_sc_lp
 
 .mqa_start:
-    ; 4. k_m5_dsa_mqa for r = 0..B-1 (Split-KV S=8 for B=1, S=2 for B>1 when seq_len >= 512)
+    ; 4. k_m5_dsa_mqa for r = 0..B-1 (Split-KV S=8 for B=1, S=2 for B>1 when seq_len >= 512;
+    ; keep 1-pass S=1 for STQ when seq_len <= M5_DSA_TOPK to match interleaved path 0-ULP)
     xor r11d, r11d              ; r11d = log2_S (0 = 1-pass)
     lea eax, [ebp + 1]
     cmp eax, 512
     jb .mqa_have_s
+    cmp dword [g_m5_cfg + M5Config.is_stq], 0
+    je .mqa_use_split
+    lea ecx, [ebp + r14d]
+    cmp ecx, M5_DSA_TOPK
+    jbe .mqa_have_s
+.mqa_use_split:
     mov r11d, 1                 ; B > 1: S = 2 (4 * 8 * 2 = 64 WGs)
     cmp r14d, 1
     jne .mqa_have_s
@@ -5835,8 +5866,8 @@ run_trunk_step:
     je .chk_exl3_ab
     cmp dword [g_ws_active], 0
     je .chk_stq_dsa
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    je .serial_ab
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    jne .serial_ab
 .chk_stq_dsa:
     test r15d, M5_HAS_GDP
     jnz .stq_interleaved_ab
@@ -7844,11 +7875,11 @@ enq_pf_moe_routed_rank:
     ret
 
 .pf_stq_experts:
-    ; In strict 2-hop SSD mode, stage active experts SSD -> Pool B before w1/w2
+    ; In SSD streaming modes, stage active experts into Pool B before w1/w2
     cmp dword [g_ws_active], 0
     je .pf_stq_w1
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    jne .pf_stq_w1
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .pf_stq_w1
     mov edi, [r15 + M5LayerGPU.moe_idx]
     mov esi, 1                  ; prefill
     call m5_ws_ensure_layer_experts
@@ -7900,7 +7931,14 @@ enq_pf_moe_routed_rank:
     mov rdx, rax
     mov r8d, 256
     mov r9d, 12288
+    cmp dword [g_ws_need_gl2_inv], 0
+    je .pf_stq_w1_bar
+    mov dword [g_ws_need_gl2_inv], 0
+    call kfd_mgpu_enqueue_sys
+    jmp .pf_stq_w1_sent
+.pf_stq_w1_bar:
     call kfd_mgpu_enqueue
+.pf_stq_w1_sent:
 
     ; 6. k_stq_pair1_m5_pf_w2 -> PF_MOE_PARTIAL
     call ka_alloc
@@ -9360,8 +9398,8 @@ run_mtp_draft_step:
     je .mtp_exl3_interleaved
     cmp dword [g_ws_active], 0
     je .mtp_stq_interleaved
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    je .mtp_serial_ab
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    jne .mtp_serial_ab
 .mtp_stq_interleaved:
     mov edi, ebx
     mov esi, [g_m5_cfg + M5Config.mtp_layer_idx]
@@ -9905,6 +9943,10 @@ m5_ws_init:
     cmp dword [g_ws_active], 0
     je .wsi_done
 
+    ; Skip Queue #2 copy engine in WS_MODE_SSD_TO_UNIFIED (Pool A bypassed on APU)
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .wsi_q2_ok
+
     ; Copy k_stream_copy.bin into coherent executable GTT (CPU + GPU readable)
     mov rdi, [g_gtt]
     add rdi, GTT_WS_COPY_BIN
@@ -9965,8 +10007,8 @@ m5_ws_init:
     mov eax, [g_m5_cfg + M5Config.ws_slot_bytes]
     mov [rsp + WsConfig.slot_bytes], rax
     xor rax, rax
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    jne .wsi_cpu_ok
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .wsi_cpu_ok
     mov rax, [g_ws_pool_b_va]
 .wsi_cpu_ok:
     mov [rsp + WsConfig.host_arena_cpu], rax
@@ -9984,6 +10026,8 @@ m5_ws_init:
     mov [rsp + WsConfig.meta_bytes], rax
     mov rax, [g_ws_ptr_table]
     mov [rsp + WsConfig.ptr_table_gpu], rax
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .wsi_no_copy
     lea rax, [g_ws_copy]
     mov [rsp + WsConfig.copy_ctx], rax
     lea rax, [ws_kfd_copy_submit]
@@ -9992,10 +10036,11 @@ m5_ws_init:
     mov [rsp + WsConfig.copy_done], rax
     lea rax, [ws_kfd_copy_flush]
     mov [rsp + WsConfig.copy_flush], rax
+.wsi_no_copy:
     mov eax, [g_m5_cfg + M5Config.ws_cfg_flags]
     mov [rsp + WsConfig.cfg_flags], eax
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    jne .wsi_no_ssd
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .wsi_no_ssd
     mov dword [rsp + WsConfig.use_uring], 1
     mov eax, [g_stq_n_shards]
     mov [rsp + WsConfig.num_files], eax
@@ -10013,10 +10058,11 @@ m5_ws_init:
 .wsi_inited:
     mov dword [g_ws_inited], 1
     mov dword [g_ws_pinned_cnt], 0
+    mov dword [g_ws_need_gl2_inv], 0
 
-    ; Register records: SSD descriptors (2-hop) OR Pool B permanent preload (RAM->VRAM)
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
-    je .wsi_reg_ssd
+    ; Register records: SSD descriptors (SSD modes) OR Pool B permanent preload (RAM->VRAM)
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    jne .wsi_reg_ssd
 
     xor ebx, ebx
 .wsi_pl_lp:
@@ -10219,10 +10265,12 @@ m5_ws_init:
     jmp fatal
 .wsi_warm_done:
     ; Reset stats & hits after initial pre-warm so telemetry reflects inference only
+    mov r12, [g_ws + WsEngine.stats + WsStats.uring_active]
     lea rdi, [g_ws + WsEngine.stats]
     xor eax, eax
     mov ecx, (WsStats_size / 8)
     rep stosq
+    mov [g_ws + WsEngine.stats + WsStats.uring_active], r12
     mov rdx, [g_ws + WsEngine.recs]
     xor ecx, ecx
 .wsi_zh_lp:
@@ -10255,6 +10303,8 @@ m5_ws_init:
     sfence
 
     ; Print streaming banner
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .wsi_ban_uni
     lea rdi, [m_ws_ban1]
     lea rax, [m_ws_ban1_ssd]
     cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
@@ -10285,6 +10335,27 @@ m5_ws_init:
     lea rdi, [m_ws_ban4]
     call kfd_print_str
     mov edi, [g_ws + WsEngine.promote_thresh]
+    call print_u64
+    lea rdi, [m_nl]
+    call kfd_print_str
+    jmp .wsi_done
+
+.wsi_ban_uni:
+    lea rdi, [m_ws_ban1_uni]
+    call kfd_print_str
+    mov edi, [g_m5_cfg + M5Config.ws_n_host_slots]
+    call print_u64
+    lea rdi, [m_ws_ban2]
+    call kfd_print_str
+    mov eax, [g_m5_cfg + M5Config.ws_n_host_slots]
+    mov edx, [g_m5_cfg + M5Config.ws_slot_bytes]
+    imul rax, rdx
+    shr rax, 20                 ; MiB
+    mov rdi, rax
+    call print_u64
+    lea rdi, [m_ws_ban4_uni]
+    call kfd_print_str
+    mov edi, [g_ws + WsEngine.odirect]
     call print_u64
     lea rdi, [m_nl]
     call kfd_print_str
@@ -10384,6 +10455,7 @@ m5_ws_ensure_layer_experts:
 .wse_stage:
     test r15d, r15d
     jz .wse_ret
+    mov rbx, [g_ws + WsEngine.stats + WsStats.ssd_reads]
     lea rdi, [g_ws]
     mov rsi, r14
     mov edx, r15d
@@ -10400,6 +10472,11 @@ m5_ws_ensure_layer_experts:
     test eax, eax
     js .wse_err
     mov [g_ws_pinned_cnt], r15d
+    ; Flag GL2 invalidation before next MoE kernel when SSD filled Pool B MTYPE_NC slots
+    cmp rbx, [g_ws + WsEngine.stats + WsStats.ssd_reads]
+    je .wse_no_inv
+    mov dword [g_ws_need_gl2_inv], 1
+.wse_no_inv:
     sfence
 .wse_ret:
     pop r15
@@ -10432,11 +10509,14 @@ m5_ws_step_decode:
     ; Unpin any pinned SSD-mode layer records now that Queue #1 is idle
     mov edx, [g_ws_pinned_cnt]
     test edx, edx
-    jz .wsd_scan
+    jz .wsd_chk_uni
     lea rdi, [g_ws]
     lea rsi, [g_ws_pinned_ids]
     call ws_unpin_batch
     mov dword [g_ws_pinned_cnt], 0
+.wsd_chk_uni:
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .wsd_ret
 
 .wsd_scan:
     mov r12, [g_gtt]
@@ -10532,11 +10612,14 @@ m5_ws_step_prefill:
 .wsp_th_ok:
     mov edx, [g_ws_pinned_cnt]
     test edx, edx
-    jz .wsp_go
+    jz .wsp_chk_uni
     lea rdi, [g_ws]
     lea rsi, [g_ws_pinned_ids]
     call ws_unpin_batch
     mov dword [g_ws_pinned_cnt], 0
+.wsp_chk_uni:
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .wsp_ret
 .wsp_go:
 
     lea rdi, [g_ws]
@@ -10729,7 +10812,72 @@ m5_ws_print_row:
     pop rbx
     ret
 
-; m5_ws_print_stats(): prints decode-window and total Pool A streaming stats.
+; m5_ws_print_pb_row(rdi=hdr, rsi=host_hits, rdx=host_misses, rcx=ssd_reads, r8=ssd_bytes, r9=host_evict)
+m5_ws_print_pb_row:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8                  ; 16-byte stack alignment
+    mov rbx, rsi                ; host_hits
+    mov r12, rdx                ; host_misses
+    mov r13, rcx                ; ssd_reads
+    mov r14, r8                 ; ssd_bytes
+    mov r15, r9                 ; host_evict
+    call kfd_print_str
+    mov rdi, rbx
+    call print_u64
+    lea rdi, [m_ws_pb_m]
+    call kfd_print_str
+    mov rdi, r12
+    call print_u64
+    lea rdi, [m_ws_st_p]
+    call kfd_print_str
+    lea rcx, [rbx + r12]
+    test rcx, rcx
+    jz .wspb_z
+    mov rax, rbx
+    imul rax, rax, 10000
+    xor edx, edx
+    div rcx
+    mov rdi, rax
+    call print_fixed2
+    jmp .wspb_rd
+.wspb_z:
+    xor edi, edi
+    call print_fixed2
+.wspb_rd:
+    lea rdi, [m_ws_pb_r]
+    call kfd_print_str
+    mov rdi, r13
+    call print_u64
+    lea rdi, [m_ws_pb_mb]
+    call kfd_print_str
+    mov rdi, r14
+    shr rdi, 20
+    call print_u64
+    lea rdi, [m_ws_pb_e]
+    call kfd_print_str
+    mov rdi, r15
+    call print_u64
+    lea rdi, [m_ws_pb_u]
+    call kfd_print_str
+    mov rdi, [g_ws_stats_cur + WsStats.uring_active]
+    call print_u64
+    lea rdi, [m_nl]
+    call kfd_print_str
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; m5_ws_print_stats(): prints decode-window and total Pool A/B streaming stats.
 m5_ws_print_stats:
     push rbx
     cmp dword [g_ws_inited], 0
@@ -10738,7 +10886,10 @@ m5_ws_print_stats:
     lea rsi, [g_ws_stats_cur]
     call ws_get_stats
 
-    ; Decode-only delta
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .wsps_uni
+
+    ; Pool A decode-only delta
     lea rdi, [m_ws_dec_hdr]
     mov rsi, [g_ws_stats_cur + WsStats.vram_hits]
     sub rsi, [g_ws_stats_pref + WsStats.vram_hits]
@@ -10750,24 +10901,77 @@ m5_ws_print_stats:
     sub r8,  [g_ws_stats_pref + WsStats.vram_evictions]
     call m5_ws_print_row
 
-    ; Total
+    ; Pool A total
     lea rdi, [m_ws_tot_hdr]
     mov rsi, [g_ws_stats_cur + WsStats.vram_hits]
     mov rdx, [g_ws_stats_cur + WsStats.vram_misses]
     mov rcx, [g_ws_stats_cur + WsStats.h2d_copies]
     mov r8,  [g_ws_stats_cur + WsStats.vram_evictions]
     call m5_ws_print_row
+
+    ; In 2-hop SSD mode, also print Pool B (RAM + SSD) decode and total stats
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .wsps_done
+
+    lea rdi, [m_ws_pb_dec_h]
+    mov rsi, [g_ws_stats_cur + WsStats.host_hits]
+    sub rsi, [g_ws_stats_pref + WsStats.host_hits]
+    mov rdx, [g_ws_stats_cur + WsStats.host_misses]
+    sub rdx, [g_ws_stats_pref + WsStats.host_misses]
+    mov rcx, [g_ws_stats_cur + WsStats.ssd_reads]
+    sub rcx, [g_ws_stats_pref + WsStats.ssd_reads]
+    mov r8,  [g_ws_stats_cur + WsStats.ssd_bytes]
+    sub r8,  [g_ws_stats_pref + WsStats.ssd_bytes]
+    mov r9,  [g_ws_stats_cur + WsStats.host_evictions]
+    sub r9,  [g_ws_stats_pref + WsStats.host_evictions]
+    call m5_ws_print_pb_row
+
+    lea rdi, [m_ws_pb_tot_h]
+    mov rsi, [g_ws_stats_cur + WsStats.host_hits]
+    mov rdx, [g_ws_stats_cur + WsStats.host_misses]
+    mov rcx, [g_ws_stats_cur + WsStats.ssd_reads]
+    mov r8,  [g_ws_stats_cur + WsStats.ssd_bytes]
+    mov r9,  [g_ws_stats_cur + WsStats.host_evictions]
+    call m5_ws_print_pb_row
+    jmp .wsps_done
+
+.wsps_uni:
+    ; Unified RAM Pool B decode-only delta
+    lea rdi, [m_ws_u_dec_h]
+    mov rsi, [g_ws_stats_cur + WsStats.host_hits]
+    sub rsi, [g_ws_stats_pref + WsStats.host_hits]
+    mov rdx, [g_ws_stats_cur + WsStats.host_misses]
+    sub rdx, [g_ws_stats_pref + WsStats.host_misses]
+    mov rcx, [g_ws_stats_cur + WsStats.ssd_reads]
+    sub rcx, [g_ws_stats_pref + WsStats.ssd_reads]
+    mov r8,  [g_ws_stats_cur + WsStats.ssd_bytes]
+    sub r8,  [g_ws_stats_pref + WsStats.ssd_bytes]
+    mov r9,  [g_ws_stats_cur + WsStats.host_evictions]
+    sub r9,  [g_ws_stats_pref + WsStats.host_evictions]
+    call m5_ws_print_pb_row
+
+    ; Unified RAM Pool B total
+    lea rdi, [m_ws_u_tot_h]
+    mov rsi, [g_ws_stats_cur + WsStats.host_hits]
+    mov rdx, [g_ws_stats_cur + WsStats.host_misses]
+    mov rcx, [g_ws_stats_cur + WsStats.ssd_reads]
+    mov r8,  [g_ws_stats_cur + WsStats.ssd_bytes]
+    mov r9,  [g_ws_stats_cur + WsStats.host_evictions]
+    call m5_ws_print_pb_row
 .wsps_done:
     pop rbx
     ret
 
-; m5_ws_fini(): drain Queue #2 and tear down weight_stream BEFORE kfd_mgpu_fini.
+; m5_ws_fini(): drain Queue #2 (if active) and tear down weight_stream BEFORE kfd_mgpu_fini.
 m5_ws_fini:
     push rbx
     cmp dword [g_ws_inited], 0
     je .wsf_done
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .wsf_no_copy
     lea rdi, [g_ws_copy]
     call ws_kfd_copy_fini
+.wsf_no_copy:
     lea rdi, [g_ws]
     call ws_destroy
     mov rdi, [g_ws_meta_ptr]
@@ -10811,9 +11015,12 @@ _start:
     mov dword [g_ws_no_stream], 0
     mov dword [g_ws_vram_gb_opt], 0
     mov dword [g_ws_ram_gb_opt], 0
+    mov dword [g_ws_mode_opt], 0
+    mov dword [g_ws_odirect_opt], 0
     mov dword [g_ws_promote_thresh], 1
     mov dword [g_ws_inited], 0
     mov dword [g_ws_mtp_slot], 0
+    mov dword [g_ws_need_gl2_inv], 0
 %ifdef SERVE_STDIN
     mov dword [g_serve], 1
 %else
@@ -11181,7 +11388,7 @@ _start:
     lea rsi, [opt_ws_ram_gb]
     call str_eq
     test eax, eax
-    jz .chk_wsprom
+    jz .chk_wsmode
     inc r14
     cmp r14, r12
     jae .args_done
@@ -11196,6 +11403,49 @@ _start:
     mov eax, 1024
 .wsr_hi_ok:
     mov [g_ws_ram_gb_opt], eax
+    jmp .arg_next
+
+.chk_wsmode:
+    mov rdi, rbx
+    lea rsi, [opt_ws_mode]
+    call str_eq
+    test eax, eax
+    jz .chk_wsodir
+    inc r14
+    cmp r14, r12
+    jae .args_done
+    mov rbx, [r13 + r14 * 8]
+    mov rdi, rbx
+    lea rsi, [s_ws_m_ram]
+    call str_eq
+    test eax, eax
+    jz .wsm_chk_ssd
+    mov dword [g_ws_mode_opt], WS_MODE_RAM_TO_VRAM
+    jmp .arg_next
+.wsm_chk_ssd:
+    mov rdi, rbx
+    lea rsi, [s_ws_m_ssd]
+    call str_eq
+    test eax, eax
+    jz .wsm_chk_uni
+    mov dword [g_ws_mode_opt], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jmp .arg_next
+.wsm_chk_uni:
+    mov rdi, rbx
+    lea rsi, [s_ws_m_uni]
+    call str_eq
+    test eax, eax
+    jz .arg_next
+    mov dword [g_ws_mode_opt], WS_MODE_SSD_TO_UNIFIED
+    jmp .arg_next
+
+.chk_wsodir:
+    mov rdi, rbx
+    lea rsi, [opt_ws_odirect]
+    call str_eq
+    test eax, eax
+    jz .chk_wsprom
+    mov dword [g_ws_odirect_opt], 1
     jmp .arg_next
 
 .chk_wsprom:
