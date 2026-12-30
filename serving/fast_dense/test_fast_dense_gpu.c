@@ -206,10 +206,54 @@ int main(int argc, char **argv) {
         memcpy(ka_mem, &ka, sizeof(ka));
         must_dispatch(k_gemv, ka_mem, (((N + 7) / 8) << 1) * 256, 256, 12800, "gemv_sk2");
         write_file(odir, "t2_out_sk2.bin", y_sk, 2 * B * N * 4);
+
+        // 2d: ROTATE_ONLY_F32 (quant_x flags=4) + X_ALREADY_ROTATED GEMV (B=4, B=1, ACCUMULATE_Y)
+        float *x_rot = (float *)(buf + 0x0B0000);
+        float *y_rot4 = (float *)(buf + 0x0C0000);
+        float *y_rot1 = (float *)(buf + 0x0D0000);
+        struct __attribute__((packed)) {
+            uint64_t xq, xsc, xf, tables;
+            uint32_t M, K, k_off_g, x_tst, flags, rsv;
+            uint64_t rsv2;
+        } ka_rot = { (uint64_t)x_rot, 0, (uint64_t)x, (uint64_t)tbl, B, K, KOFF, K * 4, 4, 0, 0 };
+        memcpy(ka_mem, &ka_rot, sizeof(ka_rot));
+        must_dispatch(k_qx, ka_mem, B * 256, 256, 64, "rot_only_x");
+
+        // B=4 X_ALREADY_ROTATED
+        KaGemv ka_r4 = { (uint64_t)y_rot4, (uint64_t)w, (uint64_t)sc, (uint64_t)x_rot, (uint64_t)tbl,
+                         N, K, KW, B, 0, KOFF, N * 4, B * N * 4, K * 4, 2 };
+        memcpy(ka_mem, &ka_r4, sizeof(ka_r4));
+        must_dispatch(k_gemv, ka_mem, ((N + 7) / 8) * 256, 256, 12800, "gemv_rot_b4");
+        write_file(odir, "t2_out_rot4.bin", y_rot4, B * N * 4);
+
+        // B=1 X_ALREADY_ROTATED + ACCUMULATE_Y (adds onto y_rot1 initialized with y_rot4[0])
+        memcpy(y_rot1, y_rot4, N * 4);
+        KaGemv ka_r1 = { (uint64_t)y_rot1, (uint64_t)w, (uint64_t)sc, (uint64_t)x_rot, (uint64_t)tbl,
+                         N, K, KW, 1, 0, KOFF, N * 4, N * 4, K * 4, 6 };
+        memcpy(ka_mem, &ka_r1, sizeof(ka_r1));
+        must_dispatch(k_gemv, ka_mem, ((N + 7) / 8) * 256, 256, 12800, "gemv_rot_b1_acc");
+        write_file(odir, "t2_out_rot1_acc.bin", y_rot1, N * 4);
+
+        // 2e: ROWS_PER_WAVE_2 (16 rows/WG, flags |= 8) for B=4 and B=1 + ACC
+        float *y_r2_4 = (float *)(buf + 0x0E0000);
+        float *y_r2_1 = (float *)(buf + 0x0F0000);
+        KaGemv ka_r2_4 = { (uint64_t)y_r2_4, (uint64_t)w, (uint64_t)sc, (uint64_t)x_rot, (uint64_t)tbl,
+                           N, K, KW, B, 0, KOFF, N * 4, B * N * 4, K * 4, 10 };
+        memcpy(ka_mem, &ka_r2_4, sizeof(ka_r2_4));
+        must_dispatch(k_gemv, ka_mem, ((N + 15) / 16) * 256, 256, 12800, "gemv_r2_b4");
+        write_file(odir, "t2_out_r2_4.bin", y_r2_4, B * N * 4);
+
+        memcpy(y_r2_1, y_rot4, N * 4);
+        KaGemv ka_r2_1 = { (uint64_t)y_r2_1, (uint64_t)w, (uint64_t)sc, (uint64_t)x_rot, (uint64_t)tbl,
+                           N, K, KW, 1, 0, KOFF, N * 4, N * 4, K * 4, 14 };
+        memcpy(ka_mem, &ka_r2_1, sizeof(ka_r2_1));
+        must_dispatch(k_gemv, ka_mem, ((N + 15) / 16) * 256, 256, 12800, "gemv_r2_b1_acc");
+        write_file(odir, "t2_out_r2_1.bin", y_r2_1, N * 4);
     }
 
     // ------------------------------------------------------------------------
     // Test 3: FAST6-G1 quant_x + pf_wmma (M=37, N=152 non-128, K=512, k_off_g=4)
+    //   Tests BM=32 (00), BM=64 (01), and BM=128 BN=64 (10)
     // ------------------------------------------------------------------------
     {
         const uint32_t M = 37, N = 152, K = 512, KW = 98, KOFF = 4;
@@ -220,6 +264,8 @@ int main(int argc, char **argv) {
         float *xsc = (float *)(buf + 0x240000);
         float *y_pf = (float *)(buf + 0x280000);
         float *y_pf_cr = (float *)(buf + 0x2C0000);
+        float *y_pf64 = (float *)(buf + 0x300000);
+        float *y_pf128 = (float *)(buf + 0x340000);
         read_file(odir, "t3_w.bin", w, N * KW * 4);
         read_file(odir, "t3_sc.bin", sc, N * 4);
         read_file(odir, "t3_x.bin", x, M * K * 4);
@@ -241,13 +287,25 @@ int main(int argc, char **argv) {
                     M, N, K, KW };
         uint32_t gx = ((M + 31) / 32) * ((N + 127) / 128) * 256;
         memcpy(ka_mem, &ka_pf, sizeof(ka_pf));
-        must_dispatch(k_wmma, ka_mem, gx, 256, 12800, "pf_wmma");
+        must_dispatch(k_wmma, ka_mem, gx, 256, 29184, "pf_wmma");
         write_file(odir, "t3_out_pf.bin", y_pf, M * N * 4);
 
         ka_pf.y = (uint64_t)y_pf_cr; ka_pf.packed_cfg = KW | (1u << 16);
         memcpy(ka_mem, &ka_pf, sizeof(ka_pf));
-        must_dispatch(k_wmma, ka_mem, gx, 256, 12800, "pf_wmma_cr");
+        must_dispatch(k_wmma, ka_mem, gx, 256, 29184, "pf_wmma_cr");
         write_file(odir, "t3_out_pf_cr.bin", y_pf_cr, M * N * 4);
+
+        uint32_t gx64 = ((M + 63) / 64) * ((N + 127) / 128) * 256;
+        ka_pf.y = (uint64_t)y_pf64; ka_pf.packed_cfg = KW | (1u << 17);
+        memcpy(ka_mem, &ka_pf, sizeof(ka_pf));
+        must_dispatch(k_wmma, ka_mem, gx64, 256, 29184, "pf_wmma_bm64");
+        write_file(odir, "t3_out_pf64.bin", y_pf64, M * N * 4);
+
+        uint32_t gx128 = ((M + 127) / 128) * ((N + 63) / 64) * 256;
+        ka_pf.y = (uint64_t)y_pf128; ka_pf.packed_cfg = KW | (1u << 18);
+        memcpy(ka_mem, &ka_pf, sizeof(ka_pf));
+        must_dispatch(k_wmma, ka_mem, gx128, 256, 29184, "pf_wmma_bm128");
+        write_file(odir, "t3_out_pf128.bin", y_pf128, M * N * 4);
     }
 
     // ------------------------------------------------------------------------

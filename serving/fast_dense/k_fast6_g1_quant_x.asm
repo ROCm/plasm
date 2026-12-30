@@ -18,7 +18,8 @@
 ;   +0x24: u32 K                (multiple of 128, <= 32768)
 ;   +0x28: u32 k_offset_g       (k_base / 128)
 ;   +0x2C: u32 x_tok_stride     (bytes, e.g. K * 4)
-;   +0x30: u32 flags            (bit 1: X_ALREADY_ROTATED)
+;   +0x30: u32 flags            (bit 1: X_ALREADY_ROTATED;
+;                                bit 2: ROTATE_ONLY_F32 -> write rotated f32[M, K] to x_q8 ptr, skip quant)
 ;   +0x34: u32 reserved
 ;   +0x38: u64 reserved2
 ;
@@ -34,24 +35,15 @@ RDNA4_KERNEL_DESC 256, 64, 64, 48, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2,  S_TTMP9                ; s2 = row m
-    R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=x_q8, s[6:7]=x_sc, s[8:9]=x_f32, s[10:11]=tables
+    R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=x_q8 (or out_f32), s[6:7]=x_sc, s[8:9]=x_f32, s[10:11]=tables
     R4_S_LOAD_B256       12, 0, 32                  ; s12=M, s13=K, s14=k_off_g, s15=x_st, s16=flags
     R4_S_WAIT_KMCNT      0
 
     R4_S_CMP_LT_U32      2,  12
     R4_S_CBRANCH_SCC0    .exit
 
-    ; Advance pointers to row m
-    R4_S_MUL_I32         20, 2,  13                 ; m * K
-    FD_S_ADD64_U32       4,  20                     ; x_q8 + m * K
-    R4_S_LSHL_B32        20, 2,  R_IMM(2)
-    FD_S_ADD64_U32       6,  20                     ; x_sc + m * 4
-    R4_S_MUL_I32         20, 2,  15                 ; m * x_tok_stride
-    FD_S_ADD64_U32       8,  20                     ; x_f32 + m * x_st
-
     R4_S_MOV_B32_LIT     20, FD_TBL_SM64_OFF
     FD_S_ADD64_U32       10, 20                     ; sm64_base
-
     R4_S_LSHR_B32        22, 13, R_IMM(7)           ; s22 = G = K / 128
 
     R4_V_AND_B32_E32     1,  R_IMM(31), 0           ; v1 = lane (0..31)
@@ -70,6 +62,49 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     24, FD_HAD_SCALE_F32
     R4_S_MOV_B32_LIT     25, 0x80000000
     R4_S_MOV_B32_LIT     26, 0x7FFFFFFF
+
+    ; Advance x_f32 (s[8:9]) += m * x_tok_stride
+    R4_S_MUL_I32         20, 2,  15
+    FD_S_ADD64_U32       8,  20
+
+    ; Fast single-pass ROTATE_ONLY_F32 mode (flags & 4): write rotated f32[M, K] to s[4:5]
+    R4_S_BITCMP1_B32     16, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .quant_mode
+
+    R4_S_MUL_I32         20, 2,  13                 ; m * K
+    R4_S_LSHL_B32        20, 20, R_IMM(2)           ; m * K * 4
+    FD_S_ADD64_U32       4,  20                     ; out_f32 + m * K * 4
+
+    R4_S_MOV_B32         27, 23                     ; s27 = g = wave
+.rot_lp:
+    R4_S_CMP_LT_U32      27, 22
+    R4_S_CBRANCH_SCC0    .exit
+    R4_S_LSHL_B32        20, 27, R_IMM(9)           ; g * 512
+    R4_S_ADD_CO_U32      28, 8,  20
+    R4_S_ADD_CO_CI_U32   29, 9,  R_IMM(0)
+    R4_GLOBAL_LOAD_B128  24, 8,  28, 0
+    R4_S_ADD_CO_U32      20, 27, 14                 ; g + k_off_g
+    R4_S_LSHL_B32        20, 20, R_IMM(4)
+    R4_S_ADD_CO_U32      28, 10, 20
+    R4_S_ADD_CO_CI_U32   29, 11, R_IMM(0)
+    R4_GLOBAL_LOAD_B32   13, 9,  28, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHRREV_B32_E32 13, R_VSRC(10), 13
+    FD_APPLY_SIGN4_V24_27 13, 14, 25
+    FD_FWHT128_V24_27_NORM 42, 24
+    R4_S_LSHL_B32        20, 27, R_IMM(9)           ; g * 512
+    R4_S_ADD_CO_U32      28, 4,  20
+    R4_S_ADD_CO_CI_U32   29, 5,  R_IMM(0)
+    R4_GLOBAL_STORE_B128 8,  24, 28, 0
+    R4_S_ADD_CO_U32      27, 27, R_IMM(8)
+    R4_S_BRANCH          .rot_lp
+
+.quant_mode:
+    ; Advance x_q8 (s[4:5]) += m * K and x_sc (s[6:7]) += m * 4
+    R4_S_MUL_I32         20, 2,  13                 ; m * K
+    FD_S_ADD64_U32       4,  20                     ; x_q8 + m * K
+    R4_S_LSHL_B32        20, 2,  R_IMM(2)
+    FD_S_ADD64_U32       6,  20                     ; x_sc + m * 4
 
     ; ========================================================================
     ; Pass 1: compute per-row amax across g = wave, wave+8, ... < G

@@ -349,7 +349,7 @@ kfd_mgpu_load_code:
     mov r12, rdi                ; host_base
     mov r13, rsi                ; bytes
     lea rdi, [r13 + 4096]
-    mov rsi, KFD_ALLOC_GTT_EXEC
+    mov rsi, (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE)
     call kfd_alloc
     test rax, rax
     jz .bad_pop

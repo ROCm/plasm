@@ -302,6 +302,8 @@ endstruc
 %define ACT_ARGMAX_VAL      (ACT_LOGITS + 4194304)                      ; f32[4, 2048]
 %define ACT_ARGMAX_IDX      (ACT_ARGMAX_VAL + 32768)                    ; u32[4, 2048]
 %define ACT_SPLITK_TMP      (ACT_ARGMAX_IDX + 32768)                    ; 4 MiB split-K scratch
+%define ACT_X_ROT_0         (ACT_SPLITK_TMP + 0x280000)                 ; 768 KiB pre-rotated x_rot (B<=8, K<=22528)
+%define ACT_X_ROT_1         (ACT_SPLITK_TMP + 0x340000)                 ; 768 KiB concurrent x_rot (up_proj)
 %define ACT_TOTAL_BYTES     (ACT_SPLITK_TMP + 4194304)
 
 ; ============================================================================

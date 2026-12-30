@@ -116,6 +116,15 @@ def main():
         e2c = rel_err(got_sk, want_lin)
         assert e2c < 1e-5, f"gemv_sk2 rel_err={e2c}"
 
+        got_rot4 = np.fromfile(d / "t2_out_rot4.bin", dtype=np.float32).reshape(4, N1)
+        assert np.array_equal(got_rot4, got_lin), f"gemv_rot4 vs gemv_lin max={np.max(np.abs(got_rot4 - got_lin))}"
+        got_rot1_acc = np.fromfile(d / "t2_out_rot1_acc.bin", dtype=np.float32).reshape(N1)
+        assert rel_err(got_rot1_acc, 2.0 * got_lin[0]) < 1e-6, "gemv_rot1_acc mismatch"
+        got_r2_4 = np.fromfile(d / "t2_out_r2_4.bin", dtype=np.float32).reshape(4, N1)
+        assert np.array_equal(got_r2_4, got_lin), f"gemv_r2_4 vs gemv_lin max={np.max(np.abs(got_r2_4 - got_lin))}"
+        got_r2_1 = np.fromfile(d / "t2_out_r2_1.bin", dtype=np.float32).reshape(N1)
+        assert np.array_equal(got_r2_1, got_rot1_acc), f"gemv_r2_1 vs rot1_acc max={np.max(np.abs(got_r2_1 - got_rot1_acc))}"
+
         # Verify 3: quant_x + pf_wmma (exact INT8 WMMA parity + vs FP32 linear)
         got_xq = np.fromfile(d / "t3_out_xq.bin", dtype=np.int8).reshape(M3, K3)
         got_xsc = np.fromfile(d / "t3_out_xsc.bin", dtype=np.float32).reshape(M3)
@@ -132,6 +141,11 @@ def main():
         e3_fp32 = rel_err(got_pf, want_pf_fp32)
         assert e3_exact < 1e-6, f"pf_wmma exact int8 parity err={e3_exact}"
         assert e3_fp32 < 1e-2, f"pf_wmma vs fp32 err={e3_fp32}"
+
+        got_pf64 = np.fromfile(d / "t3_out_pf64.bin", dtype=np.float32).reshape(M3, N3)
+        assert np.array_equal(got_pf64, got_pf), f"pf_wmma_bm64 vs bm32 max={np.max(np.abs(got_pf64 - got_pf))}"
+        got_pf128 = np.fromfile(d / "t3_out_pf128.bin", dtype=np.float32).reshape(M3, N3)
+        assert np.array_equal(got_pf128, got_pf), f"pf_wmma_bm128 vs bm32 max={np.max(np.abs(got_pf128 - got_pf))}"
 
         got_pf_cr = np.fromfile(d / "t3_out_pf_cr.bin", dtype=np.float32).reshape(M3, N3)
         want_pf_cr = oracle.crelu2_f32(exact_wmma)
