@@ -12,7 +12,22 @@
 %include "dsv41_consts.inc"
 
 %define DSV41_DEFAULT_MAX_SEQ       4096
-%define DSV41_KARG_SLOTS            2048
+%define DSV41_KARG_SLOTS            4096
+%define DSV41_RES_EXP_STRIDE        128
+%define DSV41_RES_MOE_OFF_GATE_P    0x0000
+%define DSV41_RES_MOE_OFF_UP_P      0x0200
+%define DSV41_RES_MOE_OFF_DN_P      0x0400
+%define DSV41_RES_MOE_OFF_GSUH_P    0x0600
+%define DSV41_RES_MOE_OFF_GSVH_P    0x0800
+%define DSV41_RES_MOE_OFF_USUH_P    0x0A00
+%define DSV41_RES_MOE_OFF_USVH_P    0x0C00
+%define DSV41_RES_MOE_OFF_DSUH_P    0x0E00
+%define DSV41_RES_MOE_OFF_DSVH_P    0x1000
+%define DSV41_RES_MOE_OFF_GATE_N    0x1200
+%define DSV41_RES_MOE_OFF_UP_N      0x1300
+%define DSV41_RES_MOE_OFF_DN_N      0x1400
+%define DSV41_RES_MOE_OFF_UMASK     0x1500
+%define DSV41_RES_MOE_OFF_USLOTS    0x1600
 %define DSV41_KARG_STRIDE           256
 %define DSV41_WIN_RING_CAP          512
 %define DSV41_DEFAULT_PF_CHUNK      256
@@ -23,6 +38,8 @@
 %define DSV41_HEAD_W2BIT_BYTES      (((DSV41_HEAD_CHUNKS * (DSV41_HIDDEN / 128) * 4352) + 4095) & ~4095)
 %define DSV41_ATTN_SCALE_F32        0x3D3504F3  ; 1.0 / sqrt(512.0)
 %define DSV41_IDX_WSCALE_F32        0x3C800000  ; 1.0 / (sqrt(128)*sqrt(32)) = 0.015625f
+; Non-coherent GTT (MTYPE_NC): full L1/L2/MALL caching on gfx1151 APU and coalesced PCIe on gfx1201
+%define DSV41_GTT_NC                (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC)
 
 ; --- Engine error codes ---
 %define DSV41_ENG_ERR_PARAM         -201
@@ -398,6 +415,12 @@ struc Dsv41Ctx
     ; Dynamic 2.7bpw / B=8 DSpark / PAIR1 table & window state
     .ds_block_size:         resd 1                  ; 5 or 8 (from DSpark metadata, default 5)
     .pair1_flags:           resd 1                  ; STQ_TILE_ORDER_PM | (win_mode << 1)
+    ; Zero-sync resident GPU MoE routing tables (OPT3)
+    .res_moe_tbl_va:        resq 1                  ; 6 KiB contiguous device block in act_arena_va
+    .ds_res_exp_tbl_va:     resq 1                  ; 3 * 128 * 128 B = 48 KiB DSpark resident expert table
+    .trunk_res_exp_tbl_va:  resq 1                  ; 40 * 384 * 128 B = 1.92 MiB trunk resident expert table
+    .trunk_all_resident:    resd 1                  ; 1 iff all n_layers*384 experts permanently in Pool B
+    ._pad_res:              resd 1
 endstruc
 
 ; ============================================================================
