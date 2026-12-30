@@ -1,0 +1,15 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 2, Plan 3: Entry breakdown (state, front, Engram) and Engram Layer 13 (run on A, 142K)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+e_state 40 0 tp8-fp4-psiq-cut p2/cuts/e_state
+e_front 40 0 tp8-fp4-psiq-cut p2/cuts/e_front
+e_look 40 0 tp8-fp4-psiq-cut p2/cuts/e_look
+e_polled 40 0 tp8-fp4-psiq-cut p2/cuts/e_polled
+e_engram 40 0 tp8-fp4-psiq-cut p2/cuts/e_engram
+e_all 40 0 tp8-fp4-psiq-cut p2/cuts/e_all
+layers12 40 0 tp8-fp4-psiq-cut p2/cuts/layers12
+layers13 40 0 tp8-fp4-psiq-cut p2/cuts/layers13
+L13_ex2sum 40 0 tp8-fp4-psiq-cut p2/cuts/L13_ex2sum
+layers14 40 0 tp8-fp4-psiq-cut p2/cuts/layers14

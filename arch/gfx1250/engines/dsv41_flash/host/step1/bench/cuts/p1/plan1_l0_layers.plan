@@ -1,0 +1,13 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 1, Plan 1: entry, L0 around EX1, whole layers 1..4, untouched full control
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+entry 40 0 tp8-fp4-psiq-cut p1/cuts/entry
+l0_ex1pre 40 0 tp8-fp4-psiq-cut p1/cuts/l0_ex1pre
+l0_ex1sent 40 0 tp8-fp4-psiq-cut p1/cuts/l0_ex1sent
+l0_ex1sum 40 0 tp8-fp4-psiq-cut p1/cuts/l0_ex1sum
+layers1 40 0 tp8-fp4-psiq-cut p1/cuts/layers1
+layers2 40 0 tp8-fp4-psiq-cut p1/cuts/layers2
+layers3 40 0 tp8-fp4-psiq-cut p1/cuts/layers3
+layers4 40 0 tp8-fp4-psiq-cut p1/cuts/layers4

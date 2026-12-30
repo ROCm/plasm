@@ -1,0 +1,19 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 3, Plan 1: Layer 10 WORK vs SYNC — wqkv, wqb, attn (nodrain + 2 drain controls; 24-40 rounds)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+layers10 40 0 tp8-fp4-psiq-cut p3/cuts/layers10
+L10_01_a_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_01_a_polled
+L10_02_wqkv_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_02_wqkv_done
+L10_02_wqkv_done_dr 40 0 tp8-fp4-psiq-cut p3/cuts/L10_02_wqkv_done_dr
+L10_03_wqkv_cluster 40 0 tp8-fp4-psiq-cut p3/cuts/L10_03_wqkv_cluster
+L10_04_wqkv_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_04_wqkv_posted
+L10_05_q_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_05_q_polled
+L10_06_wqb_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_06_wqb_done
+L10_06_wqb_done_dr 40 0 tp8-fp4-psiq-cut p3/cuts/L10_06_wqb_done_dr
+L10_07_wqb_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_07_wqb_posted
+L10_08_attn_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_08_attn_polled
+L10_09_attn_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_09_attn_done
+L10_10_attn_cluster 40 0 tp8-fp4-psiq-cut p3/cuts/L10_10_attn_cluster
+L10_11_attn_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_11_attn_posted
