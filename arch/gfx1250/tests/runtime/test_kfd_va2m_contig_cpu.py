@@ -58,6 +58,10 @@ global test_va_step
 global test_contig_flags
 global test_p2p_contig_flags
 global test_init_vram_opts
+global test_set_contig_max
+global test_get_contig_max
+global test_set_contig_stats
+global test_log_contig_stats
 
 ; uint64_t test_va_step(uint64_t *cursor_inout [rdi], uint64_t size [rsi], uint32_t va_2m_en [edx])
 test_va_step:
@@ -139,6 +143,31 @@ test_init_vram_opts:
     pop r12
     pop rbx
     ret
+
+; void test_set_contig_max(uint64_t max_bytes [rdi], uint32_t max_mb [esi])
+test_set_contig_max:
+    mov [g_vram_contig_max], rdi
+    mov [g_vram_contig_max_mb], esi
+    ret
+
+; uint64_t test_get_contig_max(void)
+test_get_contig_max:
+    mov rax, [g_vram_contig_max]
+    ret
+
+; void test_set_contig_stats(uint64_t asked_cnt [rdi], uint64_t asked_bytes [rsi],
+;                            uint64_t fb_cnt [rdx], uint64_t fb_bytes [rcx])
+test_set_contig_stats:
+    mov [g_vram_contig_asked_cnt], rdi
+    mov [g_vram_contig_asked_bytes], rsi
+    mov [g_vram_contig_fb_cnt], rdx
+    mov [g_vram_contig_fb_bytes], rcx
+    ret
+
+; void test_log_contig_stats(void)
+test_log_contig_stats:
+@FINI_VC_STATS@
+    ret
 """
 
 DRIVER_C = r"""
@@ -146,6 +175,7 @@ DRIVER_C = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #define KFD_MEM_VRAM          0x00000001u
 #define KFD_MEM_GTT           0x00000002u
@@ -171,6 +201,49 @@ extern uint32_t test_contig_flags(uint32_t flags, uint64_t size, uint32_t contig
 extern uint32_t test_p2p_contig_flags(uint64_t size, uint32_t contig_en);
 extern void test_init_vram_opts(const char *env_blob, uint32_t len,
                                 uint32_t *out_va_2m, uint32_t *out_contig);
+extern void test_set_contig_max(uint64_t max_bytes, uint32_t max_mb);
+extern uint64_t test_get_contig_max(void);
+extern void test_set_contig_stats(uint64_t asked_cnt, uint64_t asked_bytes,
+                                  uint64_t fb_cnt, uint64_t fb_bytes);
+extern void test_log_contig_stats(void);
+
+static void
+capture_stderr_init(const char *env_blob, uint32_t len,
+                    uint32_t *out_va_2m, uint32_t *out_contig,
+                    char *buf, size_t cap)
+{
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    int saved = dup(2);
+    assert(saved >= 0);
+    assert(dup2(pfd[1], 2) == 2);
+    close(pfd[1]);
+    test_init_vram_opts(env_blob, len, out_va_2m, out_contig);
+    assert(dup2(saved, 2) == 2);
+    close(saved);
+    ssize_t n = read(pfd[0], buf, cap - 1);
+    close(pfd[0]);
+    assert(n >= 0);
+    buf[n] = '\0';
+}
+
+static void
+capture_stderr_stats(char *buf, size_t cap)
+{
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    int saved = dup(2);
+    assert(saved >= 0);
+    assert(dup2(pfd[1], 2) == 2);
+    close(pfd[1]);
+    test_log_contig_stats();
+    assert(dup2(saved, 2) == 2);
+    close(saved);
+    ssize_t n = read(pfd[0], buf, cap - 1);
+    close(pfd[0]);
+    assert(n >= 0);
+    buf[n] = '\0';
+}
 
 static uint64_t
 align_up(uint64_t x, uint64_t a)
@@ -300,6 +373,87 @@ check_env_parsing(void)
     const char e5[] = "PLASM_VA_2M=01\0PLASM_VRAM_CONTIG=\0";
     test_init_vram_opts(e5, (uint32_t)(sizeof(e5) - 1), &va2m, &contig);
     assert(va2m == 1 && contig == 1);
+    assert(test_get_contig_max() == MIB(512));
+
+    /* PLASM_VRAM_CONTIG_MAX_MB: default 512, 1536, 6144 (>4 GiB), 0 disable, invalid fallback */
+    char log[256];
+    capture_stderr_init("", 0, &va2m, &contig, log, sizeof(log));
+    assert(va2m == 1 && contig == 1 && test_get_contig_max() == MIB(512));
+    assert(strcmp(log, "[VRAM_CONTIG] enabled=1 range=2M..512M\n") == 0);
+
+    const char m1536[] = "PLASM_VRAM_CONTIG_MAX_MB=1536\0";
+    capture_stderr_init(m1536, (uint32_t)(sizeof(m1536) - 1), &va2m, &contig, log, sizeof(log));
+    assert(va2m == 1 && contig == 1 && test_get_contig_max() == MIB(1536));
+    assert(strcmp(log, "[VRAM_CONTIG] enabled=1 range=2M..1536M\n") == 0);
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, MIB(720), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, MIB(1536), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, MIB(1536) + KIB(4), 1) == KFD_ALLOC_VRAM_PUBLIC);
+    assert(test_p2p_contig_flags(MIB(1536), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_p2p_contig_flags(MIB(1536) + KIB(4), 1) == KFD_ALLOC_VRAM_PUBLIC);
+
+    /* > 4 GiB limit (6144 MiB = 6 GiB = 0x180000000) verifies 64-bit register comparison */
+    const char m6144[] = "PLASM_VRAM_CONTIG_MAX_MB=6144\0";
+    capture_stderr_init(m6144, (uint32_t)(sizeof(m6144) - 1), &va2m, &contig, log, sizeof(log));
+    assert(va2m == 1 && contig == 1 && test_get_contig_max() == GIB(6));
+    assert(strcmp(log, "[VRAM_CONTIG] enabled=1 range=2M..6144M\n") == 0);
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, MIB(4096) + KIB(64), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, MIB(5472), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, GIB(6), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, GIB(6) + KIB(4), 1) == KFD_ALLOC_VRAM_PUBLIC);
+    assert(test_contig_flags(KFD_ALLOC_VRAM_PUBLIC, GIB(124), 1) == KFD_ALLOC_VRAM_PUBLIC);
+    assert(test_p2p_contig_flags(GIB(6), 1) == (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_CONTIGUOUS));
+    assert(test_p2p_contig_flags(GIB(6) + KIB(4), 1) == KFD_ALLOC_VRAM_PUBLIC);
+
+    /* PLASM_VRAM_CONTIG_MAX_MB=0 disables contiguous requests cleanly */
+    const char m0[] = "PLASM_VRAM_CONTIG_MAX_MB=0\0";
+    capture_stderr_init(m0, (uint32_t)(sizeof(m0) - 1), &va2m, &contig, log, sizeof(log));
+    assert(va2m == 1 && contig == 0 && test_get_contig_max() == 0);
+    assert(log[0] == '\0');
+
+    /* PLASM_VRAM_CONTIG=0 wins even when PLASM_VRAM_CONTIG_MAX_MB=6144 is also set */
+    const char mdis[] = "PLASM_VRAM_CONTIG=0\0PLASM_VRAM_CONTIG_MAX_MB=6144\0";
+    capture_stderr_init(mdis, (uint32_t)(sizeof(mdis) - 1), &va2m, &contig, log, sizeof(log));
+    assert(va2m == 1 && contig == 0);
+    assert(log[0] == '\0');
+
+    /* Invalid / below-min / overflow values fall back safely to default 512 MiB */
+    const char *bad_envs[] = {
+        "PLASM_VRAM_CONTIG_MAX_MB=\0",
+        "PLASM_VRAM_CONTIG_MAX_MB=1\0",
+        "PLASM_VRAM_CONTIG_MAX_MB=abc\0",
+        "PLASM_VRAM_CONTIG_MAX_MB=-1\0",
+        "PLASM_VRAM_CONTIG_MAX_MB=1536x\0",
+        "PLASM_VRAM_CONTIG_MAX_MB=1048577\0",
+        "PLASM_VRAM_CONTIG_MAX_MB=99999999999999999999\0",
+    };
+    for (size_t i = 0; i < sizeof(bad_envs) / sizeof(bad_envs[0]); ++i) {
+        capture_stderr_init(bad_envs[i], (uint32_t)strlen(bad_envs[i]) + 1u, &va2m, &contig, log, sizeof(log));
+        assert(va2m == 1 && contig == 1 && test_get_contig_max() == MIB(512));
+        assert(strcmp(log, "[VRAM_CONTIG] enabled=1 range=2M..512M\n") == 0);
+    }
+
+    /* Stats log gating: unset PLASM_VRAM_CONTIG_MAX_MB emits NOTHING on fini (0 stderr diff) */
+    capture_stderr_init("", 0, &va2m, &contig, log, sizeof(log));
+    test_set_contig_stats(1234ULL, 107374182400ULL, 5ULL, 21474836480ULL);
+    capture_stderr_stats(log, sizeof(log));
+    assert(log[0] == '\0');
+
+    /* Explicitly setting PLASM_VRAM_CONTIG_MAX_MB=512 logs control stats on fini */
+    const char m512[] = "PLASM_VRAM_CONTIG_MAX_MB=512\0";
+    capture_stderr_init(m512, (uint32_t)(sizeof(m512) - 1), &va2m, &contig, log, sizeof(log));
+    assert(strcmp(log, "[VRAM_CONTIG] enabled=1 range=2M..512M\n") == 0);
+    test_set_contig_stats(100ULL, MIB(5120), 0ULL, 0ULL);
+    capture_stderr_stats(log, sizeof(log));
+    assert(strcmp(log, "[VRAM_CONTIG] stats max_mb=512 asked=100 asked_bytes=5368709120 fallback=0 fallback_bytes=0\n") == 0);
+
+    /* Stats log formatting with >4 GiB byte totals on 6144 MiB override */
+    capture_stderr_init(m6144, (uint32_t)(sizeof(m6144) - 1), &va2m, &contig, log, sizeof(log));
+    test_set_contig_stats(1234ULL, 107374182400ULL, 5ULL, 21474836480ULL);
+    capture_stderr_stats(log, sizeof(log));
+    assert(strcmp(log, "[VRAM_CONTIG] stats max_mb=6144 asked=1234 asked_bytes=107374182400 fallback=5 fallback_bytes=21474836480\n") == 0);
+
+    /* Restore default 512 MiB */
+    test_set_contig_max(MIB(512), 512);
 }
 
 int
@@ -332,8 +486,18 @@ def test_kfd_mgpu_assembles_clean_and_zero_libc(tmp_path: Path) -> None:
 
     nm_def = subprocess.run(["nm", "--defined-only", "-g", str(obj)], capture_output=True, text=True, check=True)
     globals_set = {line.split()[-1] for line in nm_def.stdout.splitlines() if line.strip()}
-    for expected in ("kfd_mgpu_init", "kfd_mgpu_alloc_vram", "kfd_mgpu_alloc_vram_p2p"):
+    for expected in ("kfd_mgpu_init", "kfd_mgpu_alloc_vram", "kfd_mgpu_alloc_vram_p2p", "g_vram_contig"):
         assert expected in globals_set
+    # Keep internal override/counter symbols private (do not bloat exported ELF symbol table)
+    for private in (
+        "g_vram_contig_max",
+        "g_vram_contig_asked_cnt",
+        "g_vram_contig_asked_bytes",
+        "g_vram_contig_fb_cnt",
+        "g_vram_contig_fb_bytes",
+        "kfd_mgpu_log_vram_contig_stats",
+    ):
+        assert private not in globals_set
 
 
 def test_kfd_consts_and_fallback_structure() -> None:
@@ -342,11 +506,20 @@ def test_kfd_consts_and_fallback_structure() -> None:
     assert m is not None, "KFD_MEM_CONTIGUOUS missing from kfd_mgpu.asm"
     assert int(m.group(1), 16) == (1 << 23)
 
-    # Both m_alloc_one and kfd_mgpu_alloc_vram_p2p drop KFD_MEM_CONTIGUOUS and retry once on failure
+    # Both m_alloc_one and kfd_mgpu_alloc_vram_p2p count asked + fallback and retry once on failure
+    ask = _block("m_alloc_one", "bt r14d,23", ".no_ask_cnt")
+    assert "g_vram_contig_asked_cnt" in ask and "g_vram_contig_asked_bytes" in ask
     retry = _block("m_alloc_one", "test r14d,KFD_MEM_CONTIGUOUS", ".alloc_ok")
     assert retry.index("and r14d,~KFD_MEM_CONTIGUOUS") < retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU")
+    assert retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU") < retry.index("g_vram_contig_fb_cnt")
+    assert "g_vram_contig_fb_bytes" in retry
+
+    ask_p2p = _block("kfd_mgpu_alloc_vram_p2p", "bt ecx,23", ".p2p_no_ask_cnt")
+    assert "g_vram_contig_asked_cnt" in ask_p2p and "g_vram_contig_asked_bytes" in ask_p2p
     retry = _block("kfd_mgpu_alloc_vram_p2p", "test dword [rdx+36],KFD_MEM_CONTIGUOUS", ".p2p_alloc_ok")
     assert retry.index("mov eax,[rsp+12]\n    mov dword [rdx+36],eax") < retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU")
+    assert retry.index("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU") < retry.index("g_vram_contig_fb_cnt")
+    assert "g_vram_contig_fb_bytes" in retry
 
 
 def test_kfd_va2m_and_contig_live_helpers(tmp_path: Path) -> None:
@@ -357,6 +530,7 @@ def test_kfd_va2m_and_contig_live_helpers(tmp_path: Path) -> None:
         SHIM_ASM.replace("@ALLOC_VRAM_CONTIG@", _block("kfd_mgpu_alloc_vram", contig, ".no_contig"))
         .replace("@P2P_CONTIG@", _block("kfd_mgpu_alloc_vram_p2p", "mov ecx,[rsp+12]", ".p2p_no_contig"))
         .replace("@INIT_OPTS@", _block("kfd_mgpu_init", "mov dword [g_va_2m],1", ".vram_contig_done"))
+        .replace("@FINI_VC_STATS@", _block("kfd_mgpu_fini", "cmp dword [g_vram_contig_max_set],0", ".no_vc_stats"))
     )
     shim_o = tmp_path / "shim.o"
     subprocess.run(
