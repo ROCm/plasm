@@ -796,7 +796,7 @@ _start:
     call m_now_ns
     mov [rsp + 40], rax             ; t_req_start
 
-    ; --- Prefill prompt (Layer-Major on 1x R9700 streaming, Chunk-Major on Halo/--pp2/pf_chunk=1) ---
+    ; --- Prefill prompt (see hy41_prefill_prompt for dispatch mode) ---
     mov r14d, [rsp + 64]            ; prompt_len
     lea rdi, [g_ctx]
     lea rsi, [g_prompt_ids]

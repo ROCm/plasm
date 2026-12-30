@@ -2083,7 +2083,7 @@ hy41_weights_resolve_experts:
     jmp .chunk_go
 .chk_lm_pf:
     ; Layer-Major discrete prefill promotes each layer's 512 experts into Pool A once
-    ; so all subsequent chunks of the same layer run from 640 GB/s GDDR6 VRAM.
+    ; so all subsequent chunks of the same layer run from Pool A VRAM.
     cmp dword [rbx + Hy41Ctx.is_unified], 0
     jne .chunk_go
     cmp dword [rbx + Hy41Ctx.lm_prefill_active], 0
