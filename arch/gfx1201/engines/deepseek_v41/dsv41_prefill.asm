@@ -544,7 +544,7 @@ pf_setup_buffers:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .idx_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .idx_alloc:
     call kfd_alloc
     test rax, rax
@@ -580,7 +580,7 @@ pf_setup_buffers:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .wa_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .wa_alloc:
     mov rdi, r13
     call kfd_alloc
@@ -1808,7 +1808,7 @@ dsv41_prefill_chunk:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .pf_ds_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .pf_ds_alloc:
     call kfd_alloc
     test rax, rax
@@ -3455,7 +3455,7 @@ lm_setup_buffers:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .i8w_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .i8w_alloc:
     call kfd_alloc
     test rax, rax
@@ -3467,7 +3467,7 @@ lm_setup_buffers:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .i8x_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .i8x_alloc:
     call kfd_alloc
     test rax, rax
@@ -3569,7 +3569,7 @@ lm_setup_buffers:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .gpu_alloc
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .gpu_alloc:
     call kfd_alloc
     test rax, rax
@@ -4464,7 +4464,7 @@ lm_ensure_slab:
 .es_gtt:
     mov rdi, rbx
     mov rsi, r14
-    mov edx, KFD_ALLOC_GTT_CACHED
+    mov edx, DSV41_GTT_NC
     call eng_alloc_shared
     test rax, rax
     jz .es_err_kfd
@@ -5056,22 +5056,9 @@ lm_slab_wait:
     jmp .vs_lp
 .vs_flush:
     test r15d, r15d
-    jz .vs_wait
+    jz .vstage_done
     lea rdi, [rbx + Dsv41Ctx.kfd_copy]
     call ws_kfd_copy_flush
-.vs_wait:
-    mov r14, [g_lm_vram_stage_tkt + r12*8]
-    test r14, r14
-    jz .vstage_done
-.vs_wait_lp:
-    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
-    call ws_kfd_copy_done
-    cmp rax, r14
-    jae .vs_wait_ok
-    pause
-    jmp .vs_wait_lp
-.vs_wait_ok:
-    mov qword [g_lm_vram_stage_tkt + r12*8], 0
 .vstage_done:
 %endif
     xor eax, eax
@@ -5084,6 +5071,36 @@ lm_slab_wait:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; Wait for half's Queue #2 RAM->VRAM staging transfer to finish (strict 2-hop)
+; Called AFTER next slab's SSD io_uring is submitted so H2D overlaps SSD reads.
+lm_slab_wait_vram:
+%ifndef GFX1151
+    push rbx
+    push r12
+    push r14
+    mov rbx, rdi
+    mov r12d, esi
+    test r12d, r12d
+    js .vsw_ret
+    mov r14, [g_lm_vram_stage_tkt + r12*8]
+    test r14, r14
+    jz .vsw_ret
+.vsw_lp:
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_done
+    cmp rax, r14
+    jae .vsw_ok
+    pause
+    jmp .vsw_lp
+.vsw_ok:
+    mov qword [g_lm_vram_stage_tkt + r12*8], 0
+.vsw_ret:
+    pop r14
+    pop r12
+    pop rbx
+%endif
     ret
 
 ; ============================================================================
@@ -5379,6 +5396,33 @@ lm_run_interleaved_moe:
     mov eax, [rsp + 28]
     test eax, eax
     js .pack_hits
+    ; Overlap next slab's SSD io_uring submission BEFORE waiting for rdy_half's Queue #2 VRAM copy
+    cmp dword [rsp + 44], 0
+    jge .rdy_vram_wait
+    mov r12d, [rsp + 24]            ; miss_sub
+    mov ecx, [rsp + 20]             ; n_miss
+    sub ecx, r12d
+    jbe .rdy_vram_wait
+    mov edx, [g_lm_slab_half]
+    cmp ecx, edx
+    cmova ecx, edx
+    mov esi, [rsp + 28]
+    xor esi, 1                      ; disjoint half
+    mov [rsp + 44], esi             ; inf_half
+    mov [rsp + 48], r12d            ; inf_pos
+    mov [rsp + 52], ecx             ; inf_cnt
+    add [rsp + 24], ecx             ; miss_sub += c
+    mov rdi, rbx
+    lea rdx, [g_hm_miss_rec + r12*4]
+    xor r8d, r8d
+    call lm_slab_submit
+    test eax, eax
+    js .err
+.rdy_vram_wait:
+    mov rdi, rbx
+    mov esi, [rsp + 28]
+    call lm_slab_wait_vram
+    mov eax, [rsp + 28]
     mov dword [rsp + 60], 3         ; slab weights -> GL2_ONLY barrier=3
     mov dword [rsp + 108], 0        ; rdy_state.wave_assign = 0
     mov dword [rsp + 112], 0        ; rdy_state.w_cnt = 0
@@ -6450,6 +6494,33 @@ lm_run_interleaved_moe_i8:
     mov eax, [rsp + 28]
     test eax, eax
     js .i8_pack_hits
+    ; Overlap next slab's SSD io_uring submission BEFORE waiting for rdy_half's Queue #2 VRAM copy
+    cmp dword [rsp + 44], 0
+    jge .i8_rdy_vram_wait
+    mov r12d, [rsp + 24]
+    mov ecx, [rsp + 20]
+    sub ecx, r12d
+    jbe .i8_rdy_vram_wait
+    mov edx, [g_lm_slab_half]
+    cmp ecx, edx
+    cmova ecx, edx
+    mov esi, [rsp + 28]
+    xor esi, 1
+    mov [rsp + 44], esi
+    mov [rsp + 48], r12d
+    mov [rsp + 52], ecx
+    add [rsp + 24], ecx
+    mov rdi, rbx
+    lea rdx, [g_hm_miss_rec + r12*4]
+    lea r8, [g_hm_miss_vas + r12*8]
+    call lm_slab_submit
+    test eax, eax
+    js .i8_err
+.i8_rdy_vram_wait:
+    mov rdi, rbx
+    mov esi, [rsp + 28]
+    call lm_slab_wait_vram
+    mov eax, [rsp + 28]
     mov dword [rsp + 60], 3         ; slab weights -> GL2_ONLY barrier=3
     mov dword [rsp + 108], 0
     mov dword [rsp + 112], 0
@@ -8479,7 +8550,7 @@ dsv41_prefill_layer_major_pos:
     mov esi, KFD_ALLOC_VRAM
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     je .ds_al
-    mov esi, KFD_ALLOC_GTT_CACHED
+    mov esi, DSV41_GTT_NC
 .ds_al:
     call kfd_alloc
     test rax, rax
