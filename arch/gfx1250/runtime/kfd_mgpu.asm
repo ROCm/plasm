@@ -446,29 +446,31 @@ m_put_str:
 .done:
     ret
 
-; Append unsigned 64-bit decimal rax to rdi; returns updated rdi. Clobbers rax, rcx, rdx, r8.
+; Append unsigned 64-bit decimal rax to rdi; returns updated rdi. Clobbers rax, rcx, rdx, rsi, r8.
 m_put_u64_dec:
-    xor ecx,ecx
     mov r8d,10
-.div_lp:
+    mov rcx,rax
+.count:                         ; move rdi past the last digit
+    inc rdi
+    xor edx,edx
+    div r8
+    test rax,rax
+    jnz .count
+    mov rax,rcx
+    mov rsi,rdi
+.write:                         ; write the digits from the last to the first
     xor edx,edx
     div r8
     add dl,'0'
-    push rdx
-    inc ecx
+    dec rsi
+    mov [rsi],dl
     test rax,rax
-    jnz .div_lp
-.pop_lp:
-    pop rdx
-    mov [rdi],dl
-    inc rdi
-    dec ecx
-    jnz .pop_lp
+    jnz .write
     ret
 
 ; Emit "[VRAM_CONTIG] enabled=1 range=2M..<max_mb>M\n" to stderr. Preserves callee-saved regs.
 m_log_vram_contig_init:
-    sub rsp,128
+    sub rsp,136                 ; keeps rsp 16-byte aligned at the calls
     mov rdi,rsp
     lea rsi,[str_vc_init_pfx]
     call m_put_str
@@ -483,13 +485,13 @@ m_log_vram_contig_init:
     mov edi,2
     mov eax,SYS_write
     syscall
-    add rsp,128
+    add rsp,136
     ret
 
 ; Emit "[VRAM_CONTIG] stats max_mb=<M> asked=<N> asked_bytes=<B> fallback=<F> fallback_bytes=<FB>\n"
 ; to stderr. Preserves callee-saved regs.
 kfd_mgpu_log_vram_contig_stats:
-    sub rsp,192
+    sub rsp,200                 ; keeps rsp 16-byte aligned at the calls
     mov rdi,rsp
     lea rsi,[str_vc_stat_p1]
     call m_put_str
@@ -519,7 +521,7 @@ kfd_mgpu_log_vram_contig_stats:
     mov edi,2
     mov eax,SYS_write
     syscall
-    add rsp,192
+    add rsp,200
     ret
 
 ; Internal: m_alloc_one(rdi=gpu_ctx, rsi=va, rdx=size, ecx=flags, r8=&handle, r9d=do_mmap)
