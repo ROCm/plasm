@@ -245,7 +245,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .g_loop
     R4_S_BRANCH          .hv_epilogue
 
-; --- Zero-Barrier Pipelined Fast Path (X_ALREADY_ROTATED, 4 rows overlapped!) ---
+; --- Zero-Barrier Pipelined Fast Path (X_ALREADY_ROTATED, 4 rows overlapped) ---
 ; Issues x_rot(g) + row0 + row1 loads together, prefetches row2 while decoding row0
 ; and row3 while decoding row1, zero s_barrier inside K-group loop!
 %macro HV_ISSUE_ROW 4
@@ -305,7 +305,7 @@ times (256 - 64) db 0
     FD_S_ADD64_U32       60, 50
     HV_ISSUE_ROW         70, 32, 33, 60             ; row 1 -> s70, v32, v33
 
-    ; Row 0: wait for x_rot + row 0 (row 1 stays in flight!), prefetch row 2 while BOOK loads
+    ; Row 0: wait for x_rot + row 0 (row 1 stays in flight), prefetch row 2 while BOOK loads
     R4_S_WAIT_LOADCNT    2
     R4_S_WAIT_KMCNT      0
     HV_DECODE_ROW_META   69, 11, 12
@@ -317,7 +317,7 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    44, R_VSRC(22), 38
     R4_V_FMAC_F32_E32    44, R_VSRC(23), 39
 
-    ; Row 1: wait for row 1 (row 2 stays in flight!), prefetch row 3 while BOOK loads
+    ; Row 1: wait for row 1 (row 2 stays in flight), prefetch row 3 while BOOK loads
     R4_S_WAIT_LOADCNT    2
     R4_S_WAIT_KMCNT      0
     HV_DECODE_ROW_META   70, 32, 33
@@ -329,7 +329,7 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    45, R_VSRC(22), 38
     R4_V_FMAC_F32_E32    45, R_VSRC(23), 39
 
-    ; Row 2: wait for row 2 (row 3 stays in flight!)
+    ; Row 2: wait for row 2 (row 3 stays in flight)
     R4_S_WAIT_LOADCNT    2
     R4_S_WAIT_KMCNT      0
     HV_DECODE_ROW_META   69, 11, 12

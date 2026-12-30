@@ -238,7 +238,7 @@
 
 ; Load BOOK_G1C_SIGNED_I8[2048] -> LDS+0 as u16[2048] (low byte = signed i8, 4096 B),
 ; G1_HIGH_U16[128] -> LDS+4096 (256 B), G1_LOW_U16[16] -> LDS+4352 (32 B).
-; Total LDS = 4384 B (saves 4 KiB vs I32 table; 1x ds_store_b128 per thread).
+; Total LDS = 4384 B (U16 table vs I32; 1x ds_store_b128 per thread).
 ; Clobbers: v24..v34, s20..s21. Issues s_barrier at end.
 %macro FD_LOAD_G1_TABLES_U16_LDS 1
     R4_V_LSHLREV_B32_E32 28, R_IMM(3), 0            ; tid * 8

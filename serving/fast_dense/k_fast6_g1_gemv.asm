@@ -8,9 +8,9 @@
 ;
 ; 256 threads (8 Wave32s) = 8 rows/WG (flags bit3=0) or 16 rows/WG (flags bit3=1).
 ; Fast path (flags & 2 = X_ALREADY_ROTATED):
-;   - ZERO s_barrier inside the K-group loop (waves run 100% independently).
+;   - No s_barrier inside the K-group loop (waves run independently).
 ;   - 2-row/wave mode (flags & 8, B in {1, 4}, split_k=1): shares x_rot in
-;     registers across 2 rows per wave (2x fewer WGs, 2x less LDS table load,
+;     registers across 2 rows per wave (halves WG count and LDS table loads,
 ;     2x less x_rot traffic, 4-8 global loads continuously in flight).
 ;   - 1-row/wave mode (flags & 8 == 0): 2-stage software-pipelined B==1 and B==4.
 ;   - Scalar c_mid parity mask + 24-VALU v_lshl_or_b32 book address decode.
@@ -227,7 +227,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        20, 49, R_IMM(1)           ; wave * 2
     R4_S_ADD_CO_U32      50, 50, 20                 ; s50 = n0
     R4_S_CMP_LT_U32      50, 14
-    R4_S_CBRANCH_SCC0    .exit                      ; OOB wave exits immediately (0 barriers!)
+    R4_S_CBRANCH_SCC0    .exit                      ; OOB wave exits immediately (no barriers)
 
     R4_S_ADD_CO_U32      67, 50, R_IMM(1)           ; n1 = n0 + 1
     R4_S_CMP_LT_U32      67, 14
@@ -282,7 +282,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .r2_b4_lp
 
 ; Helper macro: unpack meta16 for row0 (s24 -> s25 book0, v15 hi, v16 lo, v17 mid)
-; and row1 (s35 -> s36 book1, v19 hi, v34 lo, v35 mid) with ONE merged s_wait_dscnt 0!
+; and row1 (s35 -> s36 book1, v19 hi, v34 lo, v35 mid) with one merged s_wait_dscnt 0.
 %macro R2_UNPACK_BOTH_META 1
     GEMV_EXTRACT_META16  24, %1
     R4_S_AND_B32         25, 24, R_IMM(15)
@@ -340,18 +340,18 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   23, 11, R_IMM(0)
     R4_GLOBAL_LOAD_B128  24, 8,  22, 0
 
-    R4_S_WAIT_LOADCNT    1                          ; r0 + r1 weights ready (x in flight!)
+    R4_S_WAIT_LOADCNT    1                          ; r0 + r1 weights ready (x in flight)
     R4_S_WAIT_KMCNT      0
     R2_UNPACK_BOTH_META  56
 
     R4_S_ADD_CO_U32      57, 56, R_IMM(1)
     R4_S_CMP_LT_U32      57, 48
     R4_S_CBRANCH_SCC0    .r2_b1_last
-    ; Prefetch BOTH row0(g+1) and row1(g+1) while all 8 BOOK LDS loads are in flight!
+    ; Prefetch both row0(g+1) and row1(g+1) while all 8 BOOK LDS loads are in flight.
     GEMV_PREFETCH_W_PTR  24, 11, 12, 57, 6,  8
     GEMV_PREFETCH_W_PTR  35, 32, 33, 57, 62, 64
-    R4_S_WAIT_DSCNT      4                          ; w0 ready (w1 still returning!)
-    R4_S_WAIT_LOADCNT    4                          ; x ready (r0', r1' in flight!)
+    R4_S_WAIT_DSCNT      4                          ; w0 ready (w1 still returning)
+    R4_S_WAIT_LOADCNT    4                          ; x ready (r0', r1' in flight)
     R4_V_FMAC_F32_E32    48, R_VSRC(20), 24
     R4_V_FMAC_F32_E32    48, R_VSRC(21), 25
     R4_V_FMAC_F32_E32    48, R_VSRC(22), 26
@@ -381,7 +381,7 @@ times (256 - 64) db 0
 
 ; --- 2-Row/Wave B == 4 Interleaved Pipelined Loop ---
 .r2_b4_lp:
-    ; Issue x0..x3 -> v24..v27, v36..v39, v40..v43, v44..v47 (8 loads in flight!)
+    ; Issue x0..x3 -> v24..v27, v36..v39, v40..v43, v44..v47 (8 loads in flight)
     R4_S_LSHL_B32        20, 56, R_IMM(9)
     R4_S_ADD_CO_U32      22, 10, 20
     R4_S_ADD_CO_CI_U32   23, 11, R_IMM(0)
@@ -393,7 +393,7 @@ times (256 - 64) db 0
     FD_S_ADD64_U32       22, 42
     R4_GLOBAL_LOAD_B128  44, 8,  22, 0              ; x3
 
-    R4_S_WAIT_LOADCNT    4                          ; r0 + r1 weights ready (x0..x3 in flight!)
+    R4_S_WAIT_LOADCNT    4                          ; r0 + r1 weights ready (x0..x3 in flight)
     R4_S_WAIT_KMCNT      0
     R2_UNPACK_BOTH_META  56
 
@@ -401,7 +401,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      57, 48
     R4_S_CBRANCH_SCC0    .r2_b4_last
 
-    ; Prefetch BOTH row0(g+1) and row1(g+1) while all 8 BOOK LDS loads are in flight!
+    ; Prefetch both row0(g+1) and row1(g+1) while all 8 BOOK LDS loads are in flight.
     GEMV_PREFETCH_W_PTR  24, 11, 12, 57, 6,  8
     GEMV_PREFETCH_W_PTR  35, 32, 33, 57, 62, 64
     R4_S_WAIT_DSCNT      4                          ; w0 ready
@@ -420,7 +420,7 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    50, R_VSRC(21), 41
     R4_V_FMAC_F32_E32    50, R_VSRC(22), 42
     R4_V_FMAC_F32_E32    50, R_VSRC(23), 43
-    R4_S_WAIT_LOADCNT    4                          ; x3 ready (r0', r1' in flight!)
+    R4_S_WAIT_LOADCNT    4                          ; x3 ready (r0', r1' in flight)
     R4_V_FMAC_F32_E32    51, R_VSRC(20), 44
     R4_V_FMAC_F32_E32    51, R_VSRC(21), 45
     R4_V_FMAC_F32_E32    51, R_VSRC(22), 46

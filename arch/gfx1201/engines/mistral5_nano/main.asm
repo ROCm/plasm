@@ -2437,7 +2437,7 @@ enq_moe_routed_rank:
     lea rdx, [rbx + ACT_SC_IN]
     mov ecx, r14d
     mov r8d, [g_m5_cfg + M5Config.dim]
-    mov r9d, 0x10000            ; nobar=1, k_off_g=0 (concurrent with gate_w!)
+    mov r9d, 0x10000            ; nobar=1, k_off_g=0 (concurrent with gate_w)
     call enq_stq_rot_x
 
     mov edi, r12d
@@ -2876,7 +2876,7 @@ enq_gdp_mixer_rank:
     jmp .run_gdp3
 
 .gdp_proj_stq:
-    ; Rotate ACT_NORM_OUT ONCE -> ACT_X_ROT_0, then run all 5/6 FAST6-G1 GEMVs with X_ALREADY_ROTATED=1!
+    ; Rotate ACT_NORM_OUT once -> ACT_X_ROT_0, then run all 5/6 FAST6-G1 GEMVs with X_ALREADY_ROTATED=1
     mov edi, r12d
     lea rsi, [rbx + ACT_X_ROT_0]
     lea rdx, [rbx + ACT_NORM_OUT]
@@ -5138,7 +5138,7 @@ enq_lmhead_all_slot:
     mov r9d, 2048
     call kfd_mgpu_enqueue
 
-    ; 1b. Pre-rotate x -> ACT_X_ROT_0 [NOBAR] concurrently with k_stq_head_screen_2bit!
+    ; 1b. Pre-rotate x -> ACT_X_ROT_0 [NOBAR] concurrently with k_stq_head_screen_2bit
     mov edi, ebx
     lea rsi, [r15 + ACT_X_ROT_0]
     lea rdx, [r15 + r12]
@@ -6261,7 +6261,7 @@ run_trunk_step:
     pop r8
     PROF_END_R0 ebx, 12
 
-    ; On TP=1, up_proj_f6 writes directly to ACT_FFN_OUT and ffn_w2 accumulates in-place (zero splitk_red!)
+    ; On TP=1, up_proj_f6 writes directly to ACT_FFN_OUT and ffn_w2 accumulates in-place (no splitk_red)
     cmp dword [g_tp], 1
     jne .ffn_stq_moe_tp2
 
@@ -6272,7 +6272,7 @@ run_trunk_step:
     lea rdx, [r9 + ACT_FFN_OUT]
     lea rcx, [r9 + ACT_X_ROT_1]
     mov r8d, r12d
-    mov r9d, (32 | 2)           ; nobar (concurrent with ffn_w1!), X_ROT=1
+    mov r9d, (32 | 2)           ; nobar (concurrent with ffn_w1), X_ROT=1
     call enq_exl3_k12
     pop r9
     pop r8

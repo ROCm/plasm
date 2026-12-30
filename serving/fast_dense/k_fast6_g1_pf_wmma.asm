@@ -8,9 +8,9 @@
 ; Coalesced-weight + bank-conflict-free XOR-swizzled LDS + 3 tile modes:
 ;   - Mode 0 (bits 18:17 = 00): BM = 32  x BN = 128 x BK = 128 (8 waves x 16N)
 ;   - Mode 1 (bits 18:17 = 01): BM = 64  x BN = 128 x BK = 128 (8 waves x 16N)
-;   - Mode 2 (bits 18:17 = 10): BM = 128 x BN = 64  x BK = 128 (2M x 4N waves!)
+;   - Mode 2 (bits 18:17 = 10): BM = 128 x BN = 64  x BK = 128 (2M x 4N waves)
 ;       * Each pair of waves (wave_m = 0, 1) shares 16 weight rows in LDS
-;         (each wave decodes ONLY 8 rows instead of 16 -> 2x faster weight decode
+;         (each wave decodes 8 rows instead of 16, halving per-wave weight decode
 ;         and 2x less weight bandwidth per FLOP!).
 ;       * Single merged s_barrier per K-group for both X_Q8 and W_TILE!
 ;   - Total LDS = 29,184 B (28.5 KiB < 32 KiB -> 2 WGs/CU on gfx1151 & gfx1201).
@@ -158,7 +158,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .cfg_common
 
 .cfg_m128:
-    ; --- BM=128, BN=64 (2M x 4N waves: wave_n=wave&3, wave_m=wave>>2, 8 rows/wave!) ---
+    ; --- BM=128, BN=64 (2M x 4N waves: wave_n=wave&3, wave_m=wave>>2, 8 rows/wave) ---
     R4_S_ADD_CO_U32      42, 17, R_IMM(63)
     R4_S_LSHR_B32        42, 42, R_IMM(6)           ; n_nb = (N + 63) >> 6
     R4_S_MOV_B32         43, R_IMM(0)
@@ -349,7 +349,7 @@ times (256 - 64) db 0
 .x_done:
 
     ; --- Step 2: Coalesced wave decode of rows r_start..r_end-1 -> W_TILE ---
-    ; (Disjoint from X_Q8 LDS range -> ONE merged s_barrier after Step 2!)
+    ; (Disjoint from X_Q8 LDS range -> one merged s_barrier after Step 2)
     R4_S_MUL_I32         65, 58, R_IMM(3)
     R4_S_LSHL_B32        65, 65, R_IMM(5)           ; g * 96
     R4_S_LSHL_B32        66, 58, R_IMM(1)
@@ -446,7 +446,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      59, 71
     R4_S_CBRANCH_SCC1    .row_loop
 
-    ; ONE merged barrier synchronizes BOTH X_Q8 and shared W_TILE across all 8 waves!
+    ; One merged barrier synchronizes both X_Q8 and shared W_TILE across all 8 waves.
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
