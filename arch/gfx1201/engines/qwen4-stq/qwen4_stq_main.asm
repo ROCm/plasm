@@ -10,22 +10,29 @@ default rel
 
 %include "kfd_consts.inc"
 %include "qwen4_stq_consts.inc"
+%include "ws_bridge.inc"
 
 extern kfd_init
 extern kfd_print_str
 extern kfd_print_hex64
+extern ws_parse_env
+extern ws_parse_arg
+extern ws_resolve_opts
 extern qwen4_stq_load_model
 extern qwen4_stq_tok_load
 extern qwen4_stq_ctx_init
 extern qwen4_stq_reset_state
 extern qwen4_stq_prefill_init
 extern qwen4_stq_prefill_chunk
+extern qwen4_stq_prefill_super
 extern qwen4_stq_forward_b1
 extern qwen4_stq_mtp_step
 extern qwen4_stq_verify_b4
 extern qwen4_stq_commit_slot
 extern qwen4_stq_prof_mark
 extern qwen4_stq_prof_acc
+extern qwen4_stq_ws_get_stats
+extern qwen4_stq_ws_fini
 extern tok_encode_raw
 extern tok_encode_chat_prompt
 extern tok_print
@@ -40,6 +47,13 @@ extern g_ctx_max_seq
 extern g_tok_im_end
 extern g_profile
 extern g_prof_ns
+extern g_ws_opts
+extern g_ws_no_promote
+extern g_ws_explicit_mode
+extern g_ws_active
+extern g_ws_mode
+extern g_ws_pool_a_bytes
+extern g_ws_pool_b_bytes
 
 %define MAX_PROMPT_FILE_BYTES   (16 * 1024 * 1024)
 
@@ -59,6 +73,11 @@ s_opt_noscr:        db '--no-head-screen',0
 s_opt_printids:     db '--print-ids',0
 s_opt_igeos:        db '--ignore-eos',0
 s_opt_prof:         db '--profile',0
+s_opt_smode:        db '--stream-mode',0
+s_opt_sprom:        db '--stream-promote',0
+s_val_auto:         db 'auto',0
+s_val_2hop:         db '2hop',0
+s_val_zero:         db '0',0
 s_opt_help:         db '--help',0
 s_opt_h:            db '-h',0
 
@@ -79,7 +98,12 @@ m_usage:
     db '  --no-prefill          Sequential B=1 prompt ingestion',10
     db '  --no-head-screen      Full-vocab STQ lm_head (no 2-bit screen)',10
     db '  --print-ids           Print [id] before each token',10
-    db '  --ignore-eos          Do not stop early on EOS / im_end',10,0
+    db '  --ignore-eos          Do not stop early on EOS / im_end',10
+    db '  --stream-vram-gb <N>  Pool A VRAM cache budget in GiB (gfx1201)',10
+    db '  --stream-ram-gb <N>   Pool B RAM/Unified cache budget in GiB',10
+    db '  --stream-mode <M>     auto | ram | 2hop | ssd | unified',10
+    db '  --stream-odirect      Enable O_DIRECT for SSD reads',10
+    db '  --stream-promote <N>  0=no Pool A promote, >=1 LFU threshold',10,0
 
 m_err_model:        db '[QWEN4-STQ] ERROR: --model <dir> is required',10,0
 m_err_kfd:          db '[QWEN4-STQ] ERROR: kfd_init failed',10,0
@@ -102,6 +126,22 @@ m_st_rp:            db ')',0
 m_st_gpu:           db ' gpu_mib=',0
 m_st_rss:           db ' host_hwm_mib=',0
 m_st_nl:            db 10,0
+m_ws_hdr:           db '[QWEN4-STQ] STREAM mode=',0
+m_ws_pa:            db ' pool_a_mib=',0
+m_ws_pb:            db ' pool_b_mib=',0
+m_ws_vh:            db ' vram_hit=',0
+m_ws_vm:            db ' vram_miss=',0
+m_ws_vp:            db ' vram_hit_pct=',0
+m_ws_hh:            db ' host_hit=',0
+m_ws_hm:            db ' host_miss=',0
+m_ws_hp:            db ' host_hit_pct=',0
+m_ws_dg:            db ' direct_gtt=',0
+m_ws_h2d:           db ' h2d=',0
+m_ws_ve:            db ' vram_evict=',0
+m_ws_he:            db ' host_evict=',0
+m_ws_sr:            db ' ssd_rd=',0
+m_ws_sg:            db ' ssd_gib=',0
+m_ws_ur:            db ' uring=',0
 m_br_l:             db '[',0
 m_br_r:             db ']',0
 
@@ -166,6 +206,7 @@ ts_end:             resq 2
 
 num_buf:            resb 64
 proc_buf:           resb 8192
+ws_stats_buf:       resb WsStats_size
 
 section .text
 global _start
@@ -447,6 +488,21 @@ _start:
     mov dword [opt_print_ids], 0
     mov dword [opt_ignore_eos], 0
     mov dword [g_profile], 0
+    mov dword [g_ws_no_promote], 0
+    mov dword [g_ws_explicit_mode], 0
+
+    ; Parse PLASM_STREAM_* environment variables
+    lea rdi, [g_ws_opts]
+%ifdef GFX1151
+    mov esi, 1
+%else
+    xor esi, esi
+%endif
+    call ws_parse_env
+    cmp dword [g_ws_opts + WsCliOpts.mode], 0
+    je .env_mode_auto
+    mov dword [g_ws_explicit_mode], 1
+.env_mode_auto:
 
     ; Parse argv[1..argc-1]
     mov rbx, 1
@@ -454,6 +510,76 @@ _start:
     cmp rbx, r12
     jae .args_done
     mov r14, [r13 + rbx * 8]
+
+    ; Handle --stream-mode auto|2hop and --stream-promote 0 before ws_parse_arg
+    mov rdi, r14
+    lea rsi, [s_opt_smode]
+    call str_eq
+    test eax, eax
+    jz .chk_sprom_ext
+    lea rax, [rbx + 1]
+    cmp rax, r12
+    jae .args_done
+    mov r15, [r13 + rax * 8]
+    mov rdi, r15
+    lea rsi, [s_val_auto]
+    call str_eq
+    test eax, eax
+    jz .chk_smode_2hop
+    mov dword [g_ws_opts + WsCliOpts.mode], 0
+    mov dword [g_ws_explicit_mode], 0
+    add rbx, 2
+    jmp .arg_lp
+.chk_smode_2hop:
+    mov rdi, r15
+    lea rsi, [s_val_2hop]
+    call str_eq
+    test eax, eax
+    jz .try_ws_arg_explicit
+    mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    mov dword [g_ws_explicit_mode], 1
+    add rbx, 2
+    jmp .arg_lp
+.try_ws_arg_explicit:
+    mov dword [g_ws_explicit_mode], 1
+    jmp .try_ws_arg
+
+.chk_sprom_ext:
+    mov rdi, r14
+    lea rsi, [s_opt_sprom]
+    call str_eq
+    test eax, eax
+    jz .try_ws_arg
+    lea rax, [rbx + 1]
+    cmp rax, r12
+    jae .args_done
+    mov rdi, [r13 + rax * 8]
+    lea rsi, [s_val_zero]
+    call str_eq
+    test eax, eax
+    jz .sprom_nz
+    mov dword [g_ws_no_promote], 1
+    add rbx, 2
+    jmp .arg_lp
+.sprom_nz:
+    mov dword [g_ws_no_promote], 0
+
+.try_ws_arg:
+    lea rdi, [g_ws_opts]
+    mov rsi, r14
+    xor edx, edx
+    lea rax, [rbx + 1]
+    cmp rax, r12
+    jae .ws_no_nx
+    mov rdx, [r13 + rax * 8]
+.ws_no_nx:
+    call ws_parse_arg
+    test eax, eax
+    jz .chk_own_args
+    add rbx, rax
+    jmp .arg_lp
+
+.chk_own_args:
 
     mov rdi, r14
     lea rsi, [s_opt_help]
@@ -661,6 +787,57 @@ _start:
     syscall
 
 .have_model:
+    ; Resolve 3-mode weight streaming options (strict 2-hop on discrete gfx1201,
+    ; unified SSD->Pool B on gfx1151, bypass when no streaming flag is set)
+    mov eax, [g_ws_opts + WsCliOpts.mode]
+    mov ecx, [g_ws_opts + WsCliOpts.vram_gb]
+    mov edx, [g_ws_opts + WsCliOpts.ram_gb]
+    mov r8d, [g_ws_opts + WsCliOpts.use_ssd]
+    mov r9d, eax
+    or r9d, ecx
+    or r9d, edx
+    or r9d, r8d
+    jz .ws_opts_done
+
+    cmp dword [g_ws_opts + WsCliOpts.is_unified], 0
+    jne .ws_res_uni
+    ; Discrete gfx1201: enforce strict 2-hop when RAM budget or SSD is requested
+    test eax, eax
+    jnz .ws_disc_mode_ok
+    test edx, edx
+    jnz .ws_disc_2hop
+    test r8d, r8d
+    jnz .ws_disc_2hop
+    mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_RAM_TO_VRAM
+    jmp .ws_do_resolve
+.ws_disc_2hop:
+    mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    mov dword [g_ws_opts + WsCliOpts.use_ssd], 1
+    jmp .ws_do_resolve
+.ws_disc_mode_ok:
+    cmp eax, WS_MODE_SSD_TO_UNIFIED
+    jne .ws_do_resolve
+    mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    mov dword [g_ws_opts + WsCliOpts.use_ssd], 1
+    jmp .ws_do_resolve
+
+.ws_res_uni:
+    ; Unified APU (gfx1151): always WS_MODE_SSD_TO_UNIFIED (Pool A bypassed)
+    test edx, edx
+    jnz .ws_uni_ram_ok
+    test ecx, ecx
+    jz .ws_uni_ram_ok
+    mov [g_ws_opts + WsCliOpts.ram_gb], ecx
+.ws_uni_ram_ok:
+    mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_SSD_TO_UNIFIED
+    mov dword [g_ws_opts + WsCliOpts.vram_gb], 0
+    mov dword [g_ws_opts + WsCliOpts.use_ssd], 1
+
+.ws_do_resolve:
+    lea rdi, [g_ws_opts]
+    call ws_resolve_opts
+.ws_opts_done:
+
     ; 1. Initialize KFD GPU runtime
     call kfd_init
     test eax, eax
@@ -827,10 +1004,34 @@ _start:
     cmp dword [opt_no_pf], 0
     jne .seq_prefill
 
-    ; Chunked WMMA prefill in chunks of <= PF_C
+    ; Dispatch prompt prefill (see qwen4_stq_prefill.asm)
     xor r12d, r12d                  ; pos0
     mov r13d, [n_prompt]
     xor r15d, r15d                  ; first generated token
+    cmp dword [g_ws_active], 0
+    je .pf_lp
+    cmp r13d, PF_C
+    jbe .pf_lp
+
+.pf_sup_lp:
+    cmp r12d, r13d
+    jae .pf_done
+    mov esi, r13d
+    sub esi, r12d
+    cmp esi, (8 * PF_C)
+    jbe .pf_s_ok
+    mov esi, (8 * PF_C)
+.pf_s_ok:
+    mov rdi, [tok_hist]
+    mov edx, r12d
+    mov ecx, r13d
+    push rsi
+    call qwen4_stq_prefill_super
+    pop rsi
+    mov r15d, eax
+    add r12d, esi
+    jmp .pf_sup_lp
+
 .pf_lp:
     cmp r12d, r13d
     jae .pf_done
@@ -1249,6 +1450,142 @@ _start:
     lea rdi, [m_st_nl]
     call print_stderr
 
+    cmp dword [g_ws_active], 0
+    je .ws_st_done
+    lea rdi, [ws_stats_buf]
+    call qwen4_stq_ws_get_stats
+
+    lea rdi, [m_ws_hdr]
+    call print_stderr
+    mov edi, 2
+    mov esi, [g_ws_mode]
+    call print_u64_fd
+
+    lea rdi, [m_ws_pa]
+    call print_stderr
+    mov rax, [g_ws_pool_a_bytes]
+    shr rax, 20
+    mov edi, 2
+    mov rsi, rax
+    call print_u64_fd
+
+    lea rdi, [m_ws_pb]
+    call print_stderr
+    mov rax, [g_ws_pool_b_bytes]
+    shr rax, 20
+    mov edi, 2
+    mov rsi, rax
+    call print_u64_fd
+
+    lea rdi, [m_ws_vh]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.vram_hits]
+    call print_u64_fd
+
+    lea rdi, [m_ws_vm]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.vram_misses]
+    call print_u64_fd
+
+    lea rdi, [m_ws_vp]
+    call print_stderr
+    mov rax, [ws_stats_buf + WsStats.vram_hits]
+    mov rcx, rax
+    add rcx, [ws_stats_buf + WsStats.vram_misses]
+    test rcx, rcx
+    jz .ws_vp_zero
+    imul rax, rax, 10000
+    xor edx, edx
+    div rcx
+    jmp .ws_vp_pr
+.ws_vp_zero:
+    xor eax, eax
+.ws_vp_pr:
+    mov edi, 2
+    mov rsi, rax
+    call print_fixed2_fd
+
+    lea rdi, [m_ws_hh]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.host_hits]
+    call print_u64_fd
+
+    lea rdi, [m_ws_hm]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.host_misses]
+    call print_u64_fd
+
+    lea rdi, [m_ws_hp]
+    call print_stderr
+    mov rax, [ws_stats_buf + WsStats.host_hits]
+    mov rcx, rax
+    add rcx, [ws_stats_buf + WsStats.host_misses]
+    test rcx, rcx
+    jz .ws_hp_zero
+    imul rax, rax, 10000
+    xor edx, edx
+    div rcx
+    jmp .ws_hp_pr
+.ws_hp_zero:
+    xor eax, eax
+.ws_hp_pr:
+    mov edi, 2
+    mov rsi, rax
+    call print_fixed2_fd
+
+    lea rdi, [m_ws_dg]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.direct_gtt_reads]
+    call print_u64_fd
+
+    lea rdi, [m_ws_h2d]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.h2d_copies]
+    call print_u64_fd
+
+    lea rdi, [m_ws_ve]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.vram_evictions]
+    call print_u64_fd
+
+    lea rdi, [m_ws_he]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.host_evictions]
+    call print_u64_fd
+
+    lea rdi, [m_ws_sr]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.ssd_reads]
+    call print_u64_fd
+
+    lea rdi, [m_ws_sg]
+    call print_stderr
+    mov rax, [ws_stats_buf + WsStats.ssd_bytes]
+    imul rax, rax, 1000
+    shr rax, 30
+    mov edi, 2
+    mov rsi, rax
+    call print_fixed3_fd
+
+    lea rdi, [m_ws_ur]
+    call print_stderr
+    mov edi, 2
+    mov rsi, [ws_stats_buf + WsStats.uring_active]
+    call print_u64_fd
+
+    lea rdi, [m_st_nl]
+    call print_stderr
+.ws_st_done:
+
     cmp dword [g_profile], 0
     je .prof_done
     lea rdi, [m_pr_pf_hdr]
@@ -1293,6 +1630,7 @@ _start:
     lea rdi, [m_st_nl]
     call print_stderr
 .prof_done:
+    call qwen4_stq_ws_fini
 
     xor edi, edi
     mov eax, SYS_exit_group

@@ -125,6 +125,7 @@ done
 for k in k_q4stq_exp_gather k_q4stq_pf_moe_prep; do
   build_translated_kblob "$k" "$SRC/kernels/$k.asm" "$SRC/kernels/" "$STQ/"
 done
+build_translated_kblob "k_stream_copy" "$PORT/serving/k_stream_copy.asm" "$PORT/serving/"
 
 # 5. Native gfx1151 FP16 WMMA STQ prefill kernels
 for k in k_stq_spec1_n96_wmma_pf k_stq_spec1_n64_wmma_pf \
@@ -173,7 +174,7 @@ cp "$PFG_OUT/bin/pf_gemm_bf16_router_c${PF_C}.bin" build/
 cp "$PFG_OUT/bin/pf_gemm_bf16_ple_c${PF_C}.bin" build/
 cp "$PFG_OUT/bin/pf_gemm_bf16_indexer_c${PF_C}.bin" build/
 
-# 9. Verify ALL 68 gfx1151 kernel blobs via amdgpu.py
+# 9. Verify ALL 69 gfx1151 kernel blobs via amdgpu.py
 QSA_ROPE_TAB_BYTES=$(( 4 * $(grep -c '^ *\.long' "$Q4CTX/qsa_rope_tab.inc") ))
 for kb in build/*.bin; do
   tab=0
@@ -185,9 +186,12 @@ done
 
 # 10. Assemble zero-libc x86-64 host engine + runtime objects (-DGFX1151)
 WFLAGS=(-f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 -DKBIN_DIR=build "-DPF_C=$PF_C")
-INCS=(-I.. -I. -I"$STQ")
+INCS=(-I.. -I. -I"$PORT/serving" -I"$STQ")
 
 "$NASM" -f elf64 -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. ../kfd.asm -o build/kfd.o
+"$NASM" -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I"$PORT/serving" "$PORT/serving/weight_stream.asm" -o build/weight_stream.o
+"$NASM" -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I"$PORT/serving" "$PORT/serving/ws_kfd_copy.asm" -o build/ws_kfd_copy.o
+"$NASM" -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I"$PORT/serving" "$PORT/serving/ws_bridge.asm" -o build/ws_bridge.o
 "$NASM" "${WFLAGS[@]}" "${INCS[@]}" qwen4_stq_loader.asm -o build/qwen4_stq_loader.o
 "$NASM" "${WFLAGS[@]}" "${INCS[@]}" qwen4_stq_tok_json.asm -o build/qwen4_stq_tok_json.o
 "$NASM" -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 \
@@ -197,7 +201,8 @@ INCS=(-I.. -I. -I"$STQ")
 "$NASM" "${WFLAGS[@]}" "${INCS[@]}" qwen4_stq_main.asm -o build/qwen4_stq_main.o
 
 ENGINE_OBJS=(build/qwen4_stq_main.o build/qwen4_stq_loader.o build/qwen4_stq_tok_json.o \
-             build/tokenizer_qwen4.o build/qwen4_stq_forward.o build/qwen4_stq_prefill.o)
+             build/tokenizer_qwen4.o build/qwen4_stq_forward.o build/qwen4_stq_prefill.o \
+             build/weight_stream.o build/ws_kfd_copy.o build/ws_bridge.o)
 HOST_OBJS=("${ENGINE_OBJS[@]}" build/kfd.o)
 python3 "$PORT/toolchain/verify/x86_call_clobber.py" "${ENGINE_OBJS[@]}"
 

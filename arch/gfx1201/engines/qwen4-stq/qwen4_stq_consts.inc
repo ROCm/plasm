@@ -65,6 +65,9 @@
 %define Q4_SSM_VAL_DIM          4096
 %define Q4_N_EXPERT             256
 %define Q4_N_EXPERT_USED        8
+%define Q4_WS_N_RECS            (Q4_N_LAYER * Q4_N_EXPERT) ; 10240 streamable trunk experts
+%define Q4_WS_MIN_SLOTS         256
+%define KFD_ALLOC_POOL_B        (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC) ; 0xA0000002 MTYPE_NC
 %define Q4_N_FF_EXP             512
 %define Q4_N_FF_SHEXP           512
 %define Q4_PLE_N_HEADS          16
@@ -195,7 +198,7 @@ struc Q4StqLayer
     .is_full_attn:          resd 1      ; +0x150 (1 if il%4==3 or il==40)
     .state_idx:             resd 1      ; +0x154 (0..29 GDN, 0..10 QSA)
     .is_mtp:                resd 1      ; +0x158 (1 if il==40)
-    .pad0:                  resd 1      ; +0x15C
+    .layer_idx:             resd 1      ; +0x15C (0..40)
     .pad:                   resb 160    ; +0x160..0x1FF (512 bytes total)
 endstruc
 
@@ -437,7 +440,8 @@ endstruc
 %define KID_PFG_ROUTER          65
 %define KID_PFG_PLE             66
 %define KID_PFG_INDEXER         67
-%define KID_COUNT               68
+%define KID_STREAM_COPY         68
+%define KID_COUNT               69
 
 ; --- Opt-In Phase Profiler Buckets (--profile) ---
 %define PROF_PF_EMBED           0

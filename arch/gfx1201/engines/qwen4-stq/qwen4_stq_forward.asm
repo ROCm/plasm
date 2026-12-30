@@ -28,6 +28,7 @@ default rel
 %include "kfd_consts.inc"
 %include "qwen4_stq_consts.inc"
 %include "stq_tables.inc"
+%include "weight_stream_consts.inc"
 
 %ifndef KBIN_DIR
 %define KBIN_DIR build
@@ -46,6 +47,13 @@ extern qwen4_stq_embed_token
 extern qwen4_stq_ple_lookup
 extern qwen4_stq_ple_lookup_batch
 extern qwen4_stq_spec1_params
+extern qwen4_stq_ws_init_copy
+extern qwen4_stq_ws_resolve_layer
+extern qwen4_stq_ws_unpin_layer
+
+extern g_ws_active
+extern g_ws_no_promote
+extern g_ws_host_ids
 
 extern g_layers
 extern g_vram_weights_bytes
@@ -174,6 +182,7 @@ INCBIN_PFG kb_pfg_gdn_ba,       "pf_gemm_gdn_ba"
 INCBIN_PFG kb_pfg_router,       "pf_gemm_bf16_router"
 INCBIN_PFG kb_pfg_ple,          "pf_gemm_bf16_ple"
 INCBIN_PFG kb_pfg_indexer,      "pf_gemm_bf16_indexer"
+INCBIN_K kb_stream_copy,        "k_stream_copy.bin"
 
 align 8
 kblob_tab:
@@ -245,6 +254,7 @@ kblob_tab:
     KTAB_ENT kb_pfg_router
     KTAB_ENT kb_pfg_ple
     KTAB_ENT kb_pfg_indexer
+    KTAB_ENT kb_stream_copy
 
 m_fwd_err:      db '[QWEN4-STQ] FATAL runtime error code=0x',0
 m_fwd_nl:       db 10,0
@@ -530,6 +540,11 @@ qwen4_stq_ctx_init:
     jmp .up_lp
 
 .alloc_arena:
+    ; Initialize dedicated KFD copy queue if weight streaming uses Pool A VRAM
+    lea rax, [g_kva]
+    mov rdi, [rax + KID_STREAM_COPY * 8]
+    call qwen4_stq_ws_init_copy
+
     ; 2. Allocate 2 MiB coherent GTT arena
     mov rdi, KSLOT_ARENA_SIZE
     mov rsi, KFD_ALLOC_GTT_COHERENT
@@ -1267,15 +1282,68 @@ qwen4_stq_qsa_layer:
 ; Expects r15 = Q4StqLayer*, rbx = g_state, ACT_UNIQ_{IDS,MASK,SLOTS} ready.
 ; ============================================================================
 run_moe_pair1:
+    push rbp
     push r12
     push r13
     push r14
-    push rcx
-    sub rsp, 8                      ; [rsp+8] = overlap_shexp_dn, 16B aligned
+    sub rsp, 280                    ; [rsp+0..255]=ws_rec_ids[64], [rsp+256]=overlap_shexp_dn, [rsp+264]=ws_n_uniq
+    mov [rsp + 256], rcx
+    mov dword [rsp + 264], 0
     mov r12d, edi                   ; n_tok
     mov r13d, esi                   ; max_u (8 for B=1, 32 for B=4)
     mov r14d, edx                   ; split_u (1 or 4)
+    xor ebp, ebp                    ; ebp = 1 iff WsEngine active on this trunk layer
 
+    ; Resident path: bypass WsEngine when streaming is off or layer is MTP
+    cmp dword [g_ws_active], 0
+    je .moe_gather
+    cmp dword [r15 + Q4StqLayer.is_mtp], 0
+    jne .moe_gather
+
+    ; Streaming path: copy ACT_UNIQ_IDS[0..max_u-1] to coherent host GTT, sync, resolve via WsEngine
+    mov ebp, 1
+    ALLOC_KA r9
+    mov rax, [g_ws_host_ids]
+    mov [r9 + 0x00], rax
+    lea rax, [rbx + ACT_UNIQ_IDS]
+    mov [r9 + 0x08], rax
+    mov [r9 + 0x10], r13d           ; N_dwords (8 or 32, multiple of 4)
+    ENQ KID_COPY_F32, 256, 256, 0, 1
+    call qwen4_stq_sync_checked
+
+    ; Collect valid unique expert IDs (< 256) into rec_ids[0..n_uniq-1]
+    mov r8, [g_ws_host_ids]
+    mov r9d, [r15 + Q4StqLayer.layer_idx]
+    shl r9d, 8
+    xor ecx, ecx                    ; i = 0..max_u-1
+    xor edx, edx                    ; n_uniq = 0
+.ws_col_lp:
+    cmp ecx, r13d
+    jae .ws_col_done
+    mov eax, [r8 + rcx * 4]
+    cmp eax, Q4_N_EXPERT
+    jae .ws_col_nx
+    or eax, r9d
+    mov [rsp + rdx * 4], eax
+    inc edx
+.ws_col_nx:
+    inc ecx
+    jmp .ws_col_lp
+.ws_col_done:
+    mov [rsp + 264], edx
+    test edx, edx
+    jz .moe_gather
+
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    cmp dword [g_ws_no_promote], 0
+    je .ws_fl_ok
+    or ecx, WS_FLAG_NO_PROMOTE
+.ws_fl_ok:
+    mov edi, [r15 + Q4StqLayer.layer_idx]
+    mov rsi, rsp
+    call qwen4_stq_ws_resolve_layer
+
+.moe_gather:
     ; 1. Gather per-unique-expert pointers & rates on GPU
     ALLOC_KA r9
     lea rax, [rbx + ACT_UNIQ_IDS]
@@ -1345,12 +1413,17 @@ run_moe_pair1:
     mov [r9 + 0x74], eax
     mov dword [r9 + 0x78], 0        ; swiglu_limit = 0.0f (unclamped)
     mov dword [r9 + 0x7C], 0
-    ; grid_x = max_u * (512 / 128) * 256 = max_u * 1024
+    ; grid_x = max_u * (512 / 128) * 256 = max_u * 1024; bar=3 (GL2_ONLY) when streaming
     mov eax, r13d
     shl eax, 10
-    ENQ KID_STQ_PAIR1_GU, eax, 256, 4096, 1
+    mov r10d, 1
+    test ebp, ebp
+    jz .gu_bar_ok
+    mov r10d, 3
+.gu_bar_ok:
+    ENQ KID_STQ_PAIR1_GU, eax, 256, 4096, r10d
     ; When overlap_shexp_dn != 0: run disjoint shg + shu (4 WGs each, bar=0) inside 128-WG moe_gu
-    cmp qword [rsp + 8], 0
+    cmp qword [rsp + 256], 0
     je .no_ov_shgu
     mov eax, [r15 + Q4StqLayer.shg_n]
     lea rdi, [rbx + ACT_SHEXP_G]
@@ -1410,7 +1483,7 @@ run_moe_pair1:
     shl eax, 12
     ENQ KID_STQ_PAIR1_DN, eax, 256, 4096, 1
     ; Overlap Shared Expert SwiGLU (bar=0) directly with 64-WG moe_dn
-    cmp qword [rsp + 8], 0
+    cmp qword [rsp + 256], 0
     je .no_ov_sw
     ALLOC_KA r9
     lea rdx, [rbx + ACT_SHEXP_MID]
@@ -1450,8 +1523,8 @@ run_moe_pair1:
     ENQ KID_STQ_SPLIT_RED, edx, 256, 0, 1
 .done_red:
     ; Overlap Shared Expert Down (16 WGs, bar=0 when split_reduce ran bar=1, else bar=1)
-    cmp qword [rsp + 8], 0
-    je .done
+    cmp qword [rsp + 256], 0
+    je .done_shexp
     xor r10d, r10d
     cmp r14d, 1
     ja .shd_bar_ok
@@ -1464,13 +1537,25 @@ run_moe_pair1:
     mov rcx, [r15 + Q4StqLayer.shd_suh]
     mov r8,  [r15 + Q4StqLayer.shd_svh]
     CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_EMBD, Q4_N_FF_SHEXP, 8192, r12, rax, 1, r10
+.done_shexp:
+    ; Streaming mode: wait for GPU reads to complete before unpinning Pool A/B slots
+    test ebp, ebp
+    jz .done
+    mov esi, [rsp + 264]
+    test esi, esi
+    jz .done
+    call qwen4_stq_sync_checked
+    mov rdi, rsp
+    mov esi, [rsp + 264]
+    call qwen4_stq_ws_unpin_layer
+    call qwen4_stq_reset_ka
 .done:
     PROF_ACC PROF_DEC_MOE_DN, 1
-    add rsp, 8
-    pop rcx
+    add rsp, 280
     pop r14
     pop r13
     pop r12
+    pop rbp
     ret
 
 ; ============================================================================

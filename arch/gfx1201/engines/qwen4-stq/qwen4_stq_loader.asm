@@ -31,10 +31,33 @@ default rel
 %include "kfd_consts.inc"
 %include "qwen4_stq_consts.inc"
 %include "stq_tables.inc"
+%include "ws_bridge.inc"
 
 extern kfd_alloc
 extern kfd_print_str
 extern kfd_print_hex64
+extern ws_alloc_contig
+extern ws_print_banner
+extern ws_meta_size
+extern ws_init
+extern ws_destroy
+extern ws_set_rec
+extern ws_set_rec_file
+extern ws_preload_host
+extern ws_prefetch_batch
+extern ws_wait_batch
+extern ws_unpin_batch
+extern ws_get_stats
+extern ws_kfd_copy_init
+extern ws_kfd_copy_submit
+extern ws_kfd_copy_done
+extern ws_kfd_copy_flush
+extern ws_kfd_copy_fini
+
+%define WS_STAGE_BYTES          (2 * 1024 * 1024)
+%define WS_EXP_TABLES_BYTES     (Q4_N_LAYER * Q4_N_EXPERT * Q4ExpDesc_size) ; 983040 B (< 1 MiB)
+%define WS_HOST_IDS_BYTES       16384
+%define WS_KFD_COPY_BYTES       256
 
 %define VRAM_CHUNK_BYTES        0x20000000  ; 512 MiB bump chunks
 %define MAX_MT_ENTRIES          2048
@@ -273,6 +296,14 @@ global g_trunk_win_mask
 global g_exp_flags
 global g_has_mtp
 global g_has_ple
+global g_ws_opts
+global g_ws_no_promote
+global g_ws_explicit_mode
+global g_ws_active
+global g_ws_mode
+global g_ws_pool_a_bytes
+global g_ws_pool_b_bytes
+global g_ws_host_ids
 
 g_layers:               resb Q4_TOTAL_LAYERS * Q4StqLayer_size
 g_vram_weights_bytes:   resq 1
@@ -350,6 +381,33 @@ cur_exp_max_g:          resd 1
 cur_ple_fd:             resd 1
 cur_pad:                resd 1
 
+; Weight streaming state (active only when --stream-* options are set)
+alignb 16
+g_ws_opts:              resb WsCliOpts_size
+alignb 16
+g_ws:                   resb WsEngine_size
+alignb 16
+g_ws_copy:              resb WS_KFD_COPY_BYTES
+g_ws_active:            resd 1
+g_ws_mode:              resd 1
+g_ws_no_promote:        resd 1
+g_ws_explicit_mode:     resd 1
+g_ws_copy_inited:       resd 1
+g_ws_pad0:              resd 1
+g_ws_slot_bytes:        resq 1
+g_ws_total_exp_bytes:   resq 1
+g_ws_pool_a_bytes:      resq 1
+g_ws_pool_b_bytes:      resq 1
+g_ws_pool_a_va:         resq 1
+g_ws_pool_b_va:         resq 1
+g_ws_meta_mem:          resq 1
+g_ws_meta_bytes:        resq 1
+g_ws_exp_tables_va:     resq 1
+g_ws_host_ids:          resq 1
+ws_descs_tmp:           resq 1
+ws_stage_buf:           resq 1
+g_ws_layer_fds:         resd Q4_N_LAYER
+
 ; Scratch buffers
 path_buf:               resb 1024
 stat_buf:               resb 144
@@ -367,6 +425,11 @@ global qwen4_stq_embed_token
 global qwen4_stq_ple_lookup
 global qwen4_stq_ple_lookup_batch
 global qwen4_stq_spec1_params
+global qwen4_stq_ws_init_copy
+global qwen4_stq_ws_resolve_layer
+global qwen4_stq_ws_unpin_layer
+global qwen4_stq_ws_get_stats
+global qwen4_stq_ws_fini
 
 ; ============================================================================
 ; loader_fatal(rdi = code)
@@ -3419,6 +3482,7 @@ finalize_model_trunk:
     movzx eax, al
     mov [rbx + Q4StqLayer.is_full_attn], eax
     mov dword [rbx + Q4StqLayer.is_mtp], 0
+    mov [rbx + Q4StqLayer.layer_idx], r12d
     test eax, eax
     jnz .set_qsa_idx
     mov [rbx + Q4StqLayer.state_idx], r13d
@@ -3565,6 +3629,7 @@ finalize_model_trunk:
     mov dword [rbx + Q4StqLayer.is_full_attn], 1
     mov dword [rbx + Q4StqLayer.state_idx], 10
     mov dword [rbx + Q4StqLayer.is_mtp], 1
+    mov dword [rbx + Q4StqLayer.layer_idx], 40
 
     mov rdi, [r15 + 0 * MtSlot_size + MtSlot.w_ptr]
     mov rsi, Q4_HC_DIM
@@ -4387,6 +4452,969 @@ load_expert_shard:
     jmp loader_fatal
 
 ; ============================================================================
+; Streaming Expert Loader & 3-Mode WsEngine Integration
+;   - Mode 1 (RAM -> VRAM): Pool B holds all 10,240 experts, Pool A is VRAM cache
+;   - Mode 2 (SSD -> RAM -> VRAM): strict 2-hop discrete streaming (gfx1201)
+;   - Mode 3 (SSD -> Unified): Pool B MTYPE_NC unified RAM, Pool A bypassed (gfx1151)
+; ============================================================================
+
+; ws_pread_exact(edi = fd, rsi = dst_ram, rdx = len, rcx = off) -> eax (0 ok, -1 err)
+ws_pread_exact:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov ebx, edi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+.lp:
+    test r13, r13
+    jz .ok
+    mov edi, ebx
+    mov rsi, r12
+    mov rdx, r13
+    mov r10, r14
+    mov eax, SYS_pread64
+    syscall
+    cmp rax, 0
+    jg .adv
+    cmp rax, -EINTR
+    je .lp
+    mov eax, -1
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.adv:
+    add r12, rax
+    add r14, rax
+    sub r13, rax
+    jmp .lp
+.ok:
+    xor eax, eax
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ws_upload_from_fd(edi = fd, rsi = file_off, rdx = byte_len) -> rax = vram_va
+ws_upload_from_fd:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov ebp, edi                    ; fd
+    mov r12, rsi                    ; file_off
+    mov r13, rdx                    ; rem_bytes
+    mov rdi, rdx
+    call vram_alloc
+    mov rbx, rax                    ; base_va
+    mov r14, rax                    ; cur_va
+.lp:
+    test r13, r13
+    jz .done
+    mov r15, WS_STAGE_BYTES
+    cmp r13, r15
+    jae .sz_ok
+    mov r15, r13
+.sz_ok:
+    mov edi, ebp
+    mov rsi, [ws_stage_buf]
+    mov rdx, r15
+    mov rcx, r12
+    call ws_pread_exact
+    test eax, eax
+    js .err
+    mov rdi, r14
+    mov rsi, [ws_stage_buf]
+    mov rcx, r15
+    shr rcx, 3
+    rep movsq
+    mov rcx, r15
+    and rcx, 7
+    rep movsb
+    add r14, r15
+    add r12, r15
+    sub r13, r15
+    jmp .lp
+.done:
+    mov rax, rbx
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.err:
+    mov rdi, 0x5130
+    jmp loader_fatal
+
+; cb_expert_shard_stream(rdi = StTensor*, rsi = fd)
+; Uploads suh/svh scales to VRAM and records trellis file offsets without reading trellis bytes.
+cb_expert_shard_stream:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov rbx, rdi
+    mov ebp, esi                    ; fd
+    mov r12, [rbx + StTensor.name_ptr]
+    mov r13, [rbx + StTensor.name_len]
+
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_pfx_switch]
+    call mem_find_cstr
+    test rax, rax
+    jz .ret
+    lea rdx, [r12 + r13]
+    sub rdx, rax
+    mov r12, rax
+    mov r13, rdx
+
+    xor r14d, r14d
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_gate_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .got_proj
+    mov r14d, 1
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_up_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jnz .got_proj
+    mov r14d, 2
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [s_s_down_proj]
+    call slice_strip_pfx
+    test rax, rax
+    jz .ret
+.got_proj:
+    mov r12, rax
+    mov r13, rdx
+
+    xor r15d, r15d
+    cmp r13, 3
+    jb .got_grp
+    cmp byte [r12], 'g'
+    jne .got_grp
+    lea rdi, [r12 + 1]
+    lea rsi, [r13 - 1]
+    call slice_parse_u32_dot
+    test eax, eax
+    js .got_grp
+    cmp eax, MAX_EXP_GROUPS
+    jae .ret
+    mov r15d, eax
+    mov r12, rdx
+    mov r13, rcx
+.got_grp:
+    mov eax, r15d
+    cmp eax, [cur_exp_max_g]
+    jbe .no_max_upd
+    mov [cur_exp_max_g], eax
+.no_max_upd:
+    mov rdi, r12
+    mov rsi, r13
+    call classify_tsu
+    test eax, eax
+    js .ret
+    mov r12d, eax                   ; 0=trellis, 1=suh, 2=svh
+
+    imul rdx, r15, ExpGrp_size
+    lea rdx, [exp_grps + rdx]
+    mov ecx, [rbx + StTensor.shape + 0]
+    mov [rdx + ExpGrp.count], ecx
+
+    test r12d, r12d
+    jz .rec_tr
+
+    ; Upload suh or svh scales to resident VRAM
+    mov edi, ebp
+    mov rsi, [rbx + StTensor.file_off]
+    mov rdx, [rbx + StTensor.byte_len]
+    call ws_upload_from_fd
+
+    imul rdx, r15, ExpGrp_size
+    lea rdx, [exp_grps + rdx]
+    cmp r12d, 1
+    je .set_suh
+    cmp r14d, 0
+    je .g_svh
+    cmp r14d, 1
+    je .u_svh
+    mov [rdx + ExpGrp.d_svh], rax
+    jmp .ret
+.g_svh:
+    mov [rdx + ExpGrp.g_svh], rax
+    jmp .ret
+.u_svh:
+    mov [rdx + ExpGrp.u_svh], rax
+    jmp .ret
+.set_suh:
+    cmp r14d, 0
+    je .g_suh
+    cmp r14d, 1
+    je .u_suh
+    mov [rdx + ExpGrp.d_suh], rax
+    jmp .ret
+.g_suh:
+    mov [rdx + ExpGrp.g_suh], rax
+    jmp .ret
+.u_suh:
+    mov [rdx + ExpGrp.u_suh], rax
+    jmp .ret
+
+.rec_tr:
+    ; Trellis: store file_off and rate n without reading bytes
+    mov rax, [rbx + StTensor.file_off]
+    mov ecx, [rbx + StTensor.rank]
+    dec ecx
+    mov ecx, [rbx + StTensor.shape + rcx * 8]
+    cmp r14d, 0
+    je .g_tr
+    cmp r14d, 1
+    je .u_tr
+    mov [rdx + ExpGrp.d_tr], rax
+    mov [rdx + ExpGrp.d_n], ecx
+    jmp .ret
+.g_tr:
+    mov [rdx + ExpGrp.g_tr], rax
+    mov [rdx + ExpGrp.g_n], ecx
+    jmp .ret
+.u_tr:
+    mov [rdx + ExpGrp.u_tr], rax
+    mov [rdx + ExpGrp.u_n], ecx
+.ret:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; load_expert_shard_stream(rdi = path, esi = layer_idx 0..39)
+load_expert_shard_stream:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov r12d, esi
+    mov [cur_exp_layer], esi
+    mov dword [cur_exp_max_g], 0
+
+    lea rdi, [exp_grps]
+    xor eax, eax
+    mov ecx, (MAX_EXP_GROUPS * ExpGrp_size) / 8
+    rep stosq
+
+    ; Open plain O_RDONLY fd to parse header and upload resident suh/svh scales
+    mov edi, AT_FDCWD
+    lea rsi, [path_buf]
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    js .err_open
+    mov r13d, eax                   ; temp fd
+
+    mov edi, r13d
+    lea rsi, [hdr_small_buf]
+    mov edx, 8
+    xor ecx, ecx
+    call ws_pread_exact
+    test eax, eax
+    js .err_parse
+    mov r14, [hdr_small_buf]        ; hdr_len
+    cmp r14, 65536
+    ja .err_parse
+
+    mov edi, r13d
+    lea rsi, [hdr_small_buf]
+    mov rdx, r14
+    mov ecx, 8
+    call ws_pread_exact
+    test eax, eax
+    js .err_parse
+
+    lea rdi, [hdr_small_buf]
+    mov rsi, r14
+    xor edx, edx
+    lea rcx, [r14 + 8]
+    lea r8, [cb_expert_shard_stream]
+    mov r9d, r13d
+    call parse_st_header_buf
+    push rax
+    mov edi, r13d
+    mov eax, SYS_close
+    syscall
+    pop rax
+    test eax, eax
+    jnz .err_parse
+
+    ; Populate layer's coherent GTT Q4ExpDesc[256] table and ws_descs_tmp[L*256..L*256+255]
+    imul rbx, r12, (Q4_N_EXPERT * Q4ExpDesc_size)
+    add rbx, [g_ws_exp_tables_va]
+    imul rax, r12, Q4StqLayer_size
+    mov [g_layers + rax + Q4StqLayer.exp_table_va], rbx
+
+    mov rbp, r12
+    shl rbp, 8                      ; base rec_id = layer_idx * 256
+    xor r15d, r15d                  ; e_total = 0
+    xor ecx, ecx                    ; g = 0
+.grp_lp:
+    cmp ecx, [cur_exp_max_g]
+    ja .grp_done
+    imul rax, rcx, ExpGrp_size
+    lea r8, [exp_grps + rax]
+    mov r9d, [r8 + ExpGrp.count]
+    test r9d, r9d
+    jz .grp_nx
+
+    xor r10d, r10d                  ; local = 0..count-1
+.e_lp:
+    cmp r10d, r9d
+    jae .grp_nx
+    cmp r15d, Q4_N_EXPERT
+    jae .err_cnt
+
+    ; Fill Q4ExpDesc[e_total] (trellis VAs = 0 until resolved by WsEngine)
+    imul rdi, r15, Q4ExpDesc_size
+    add rdi, rbx
+    mov qword [rdi + Q4ExpDesc.g_tr], 0
+    mov qword [rdi + Q4ExpDesc.u_tr], 0
+    mov qword [rdi + Q4ExpDesc.d_tr], 0
+
+    mov eax, [r8 + ExpGrp.g_n]
+    mov [rdi + Q4ExpDesc.g_n], eax
+    mov eax, [r8 + ExpGrp.u_n]
+    mov [rdi + Q4ExpDesc.u_n], eax
+    mov eax, [r8 + ExpGrp.d_n]
+    mov [rdi + Q4ExpDesc.d_n], eax
+
+    mov rax, r10
+    shl rax, 12                     ; local * 4096
+    mov rdx, r10
+    shl rdx, 10                     ; local * 1024
+
+    mov r11, [r8 + ExpGrp.g_suh]
+    add r11, rax
+    mov [rdi + Q4ExpDesc.g_suh], r11
+    mov r11, [r8 + ExpGrp.g_svh]
+    add r11, rdx
+    mov [rdi + Q4ExpDesc.g_svh], r11
+    mov r11, [r8 + ExpGrp.u_suh]
+    add r11, rax
+    mov [rdi + Q4ExpDesc.u_suh], r11
+    mov r11, [r8 + ExpGrp.u_svh]
+    add r11, rdx
+    mov [rdi + Q4ExpDesc.u_svh], r11
+    mov r11, [r8 + ExpGrp.d_suh]
+    add r11, rdx
+    mov [rdi + Q4ExpDesc.d_suh], r11
+    mov r11, [r8 + ExpGrp.d_svh]
+    add r11, rax
+    mov [rdi + Q4ExpDesc.d_svh], r11
+
+    ; Fill WsRecDesc for rec_id = rbp + r15d
+    lea rax, [rbp + r15]
+    shl rax, 6                      ; * 64
+    add rax, [ws_descs_tmp]         ; rdi-free ptr to WsRecDesc
+
+    mov edx, [r8 + ExpGrp.g_n]
+    shl edx, 13                     ; g_len = g_n * 8192
+    mov [rax + WsRecDesc.seg_len + 0], edx
+    mov dword [rax + WsRecDesc.seg_dst_off + 0], 0
+    mov r11, r10
+    imul r11, rdx
+    add r11, [r8 + ExpGrp.g_tr]
+    mov [rax + WsRecDesc.seg_off + 0], r11
+    mov r14d, edx                   ; running dst_off = g_len
+
+    mov edx, [r8 + ExpGrp.u_n]
+    shl edx, 13                     ; u_len = u_n * 8192
+    mov [rax + WsRecDesc.seg_len + 4], edx
+    mov [rax + WsRecDesc.seg_dst_off + 4], r14d
+    mov r11, r10
+    imul r11, rdx
+    add r11, [r8 + ExpGrp.u_tr]
+    mov [rax + WsRecDesc.seg_off + 8], r11
+    add r14d, edx                   ; running dst_off = g_len + u_len
+
+    mov edx, [r8 + ExpGrp.d_n]
+    shl edx, 13                     ; d_len = d_n * 8192
+    mov [rax + WsRecDesc.seg_len + 8], edx
+    mov [rax + WsRecDesc.seg_dst_off + 8], r14d
+    mov r11, r10
+    imul r11, rdx
+    add r11, [r8 + ExpGrp.d_tr]
+    mov [rax + WsRecDesc.seg_off + 16], r11
+    add r14d, edx                   ; total rec_bytes
+
+    mov qword [rax + WsRecDesc.seg_off + 24], 0
+    mov dword [rax + WsRecDesc.seg_len + 12], 0
+    mov dword [rax + WsRecDesc.seg_dst_off + 12], 0
+
+    add [g_ws_total_exp_bytes], r14
+    cmp r14, [g_ws_slot_bytes]
+    jbe .slot_max_ok
+    mov [g_ws_slot_bytes], r14
+.slot_max_ok:
+    inc r15d
+    inc r10d
+    jmp .e_lp
+.grp_nx:
+    inc ecx
+    jmp .grp_lp
+
+.grp_done:
+    cmp r15d, Q4_N_EXPERT
+    jne .err_cnt
+
+    ; Open persistent fd for WsEngine (O_DIRECT if requested and SSD mode)
+    mov edx, O_RDONLY
+    cmp dword [g_ws_mode], WS_MODE_RAM_TO_VRAM
+    je .open_persist
+    cmp dword [g_ws_opts + WsCliOpts.use_odirect], 0
+    jle .open_persist
+    or edx, O_DIRECT
+.open_persist:
+    mov edi, AT_FDCWD
+    lea rsi, [path_buf]
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    jns .fd_ok
+    ; Fallback without O_DIRECT if filesystem rejects it
+    mov edi, AT_FDCWD
+    lea rsi, [path_buf]
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    mov eax, SYS_openat
+    syscall
+    test rax, rax
+    js .err_open
+.fd_ok:
+    lea rcx, [g_ws_layer_fds]
+    mov [rcx + r12 * 4], eax
+
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.err_open:
+    mov rdi, 0x5131
+    jmp loader_fatal
+.err_parse:
+    mov rdi, 0x5132
+    jmp loader_fatal
+.err_cnt:
+    mov rdi, 0x5133
+    jmp loader_fatal
+
+; setup_ws_engine() - Allocates Pool A/B, initializes WsEngine, registers 10,240 records,
+; and preloads Pool B for Mode 1 (WS_MODE_RAM_TO_VRAM).
+setup_ws_engine:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 168                    ; [rsp+0..143]=WsConfig, [rsp+144]=n_host, [rsp+148]=n_vram
+
+    ; Align g_ws_slot_bytes up to 4096
+    mov r12, [g_ws_slot_bytes]
+    add r12, 4095
+    and r12, ~4095
+    mov [g_ws_slot_bytes], r12
+
+    ; Compute Pool B (host/unified) and Pool A (VRAM) slot counts
+    mov eax, [g_ws_mode]
+    cmp eax, WS_MODE_RAM_TO_VRAM
+    jne .not_m1
+    mov r13d, Q4_WS_N_RECS          ; Mode 1: all 10,240 records resident in Pool B RAM
+    jmp .pb_bytes
+.not_m1:
+    mov rax, [g_ws_opts + WsCliOpts.ram_bytes]
+    xor edx, edx
+    div r12
+    cmp rax, Q4_WS_MIN_SLOTS
+    jae .pb_lo_ok
+    mov eax, Q4_WS_MIN_SLOTS
+.pb_lo_ok:
+    cmp rax, Q4_WS_N_RECS
+    jbe .pb_hi_ok
+    mov eax, Q4_WS_N_RECS
+.pb_hi_ok:
+    mov r13d, eax
+.pb_bytes:
+    mov [rsp + 144], r13d
+    mov rax, r13
+    imul rax, r12
+    mov [g_ws_pool_b_bytes], rax
+
+    xor r14d, r14d                  ; n_vram_slots = 0 for Mode 3
+    mov qword [g_ws_pool_a_bytes], 0
+    cmp dword [g_ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .pa_done
+    mov rax, [g_ws_opts + WsCliOpts.vram_bytes]
+    xor edx, edx
+    div r12
+    cmp rax, Q4_WS_MIN_SLOTS
+    jae .pa_lo_ok
+    mov eax, Q4_WS_MIN_SLOTS
+.pa_lo_ok:
+    cmp rax, Q4_WS_N_RECS
+    jbe .pa_hi_ok
+    mov eax, Q4_WS_N_RECS
+.pa_hi_ok:
+    mov r14d, eax
+    mov rax, r14
+    imul rax, r12
+    mov [g_ws_pool_a_bytes], rax
+.pa_done:
+    mov [rsp + 148], r14d
+
+    ; Allocate Pool B (0xA0000002 MTYPE_NC cached GTT / Unified RAM)
+    mov rdi, [g_ws_pool_b_bytes]
+    mov esi, KFD_ALLOC_POOL_B
+    call ws_alloc_contig
+    test rax, rax
+    jz .err_alloc
+    mov [g_ws_pool_b_va], rax
+
+    ; Allocate Pool A (VRAM_PUBLIC) when enabled
+    mov qword [g_ws_pool_a_va], 0
+    test r14d, r14d
+    jz .pa_alloc_done
+    mov rdi, [g_ws_pool_a_bytes]
+    mov esi, KFD_ALLOC_VRAM_PUBLIC
+    call ws_alloc_contig
+    test rax, rax
+    jz .err_alloc
+    mov [g_ws_pool_a_va], rax
+.pa_alloc_done:
+
+    ; Account GPU weight memory (Pool B on unified APU, Pool A on discrete GPU)
+    cmp dword [g_ws_mode], WS_MODE_SSD_TO_UNIFIED
+    jne .acct_vram
+    mov rax, [g_ws_pool_b_bytes]
+    add [g_vram_weights_bytes], rax
+    jmp .acct_done
+.acct_vram:
+    mov rax, [g_ws_pool_a_bytes]
+    add [g_vram_weights_bytes], rax
+.acct_done:
+
+    ; Allocate metadata arena for WsEngine
+    mov edi, Q4_WS_N_RECS
+    mov esi, r13d
+    mov edx, r14d
+    call ws_meta_size
+    add rax, 4095
+    and rax, ~4095
+    mov [g_ws_meta_bytes], rax
+    xor edi, edi
+    mov rsi, rax
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .err_alloc
+    mov [g_ws_meta_mem], rax
+
+    ; Populate WsConfig on stack
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, WsConfig_size / 8
+    rep stosq
+
+    mov eax, [g_ws_mode]
+    mov [rsp + WsConfig.mode], eax
+    mov dword [rsp + WsConfig.n_records], Q4_WS_N_RECS
+    mov eax, [g_ws_opts + WsCliOpts.promote_thresh]
+    test eax, eax
+    jnz .pt_ok
+    mov eax, 2
+.pt_ok:
+    mov [rsp + WsConfig.promote_thresh], eax
+    mov dword [rsp + WsConfig.ssd_fd], -1
+    mov [rsp + WsConfig.slot_bytes], r12
+    mov rax, [g_ws_pool_b_va]
+    mov [rsp + WsConfig.host_arena_cpu], rax
+    mov [rsp + WsConfig.host_arena_gpu], rax
+    mov [rsp + WsConfig.n_host_slots], r13d
+    mov [rsp + WsConfig.n_vram_slots], r14d
+    mov rax, [g_ws_pool_a_va]
+    mov [rsp + WsConfig.vram_arena_gpu], rax
+    mov rax, [g_ws_meta_mem]
+    mov [rsp + WsConfig.meta_mem], rax
+    mov rax, [g_ws_meta_bytes]
+    mov [rsp + WsConfig.meta_bytes], rax
+
+    cmp dword [g_ws_mode], WS_MODE_RAM_TO_VRAM
+    je .cfg_copy
+    mov dword [rsp + WsConfig.use_uring], 1
+    mov dword [rsp + WsConfig.num_files], Q4_N_LAYER
+    lea rax, [g_ws_layer_fds]
+    mov [rsp + WsConfig.file_fds], rax
+    cmp dword [g_ws_opts + WsCliOpts.use_odirect], 0
+    jle .cfg_copy
+    mov dword [rsp + WsConfig.cfg_flags], (WS_CFG_ODIRECT | WS_CFG_ODIRECT_BOUNCE)
+
+.cfg_copy:
+    cmp dword [g_ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .do_init
+    lea rax, [g_ws_copy]
+    mov [rsp + WsConfig.copy_ctx], rax
+    lea rax, [ws_kfd_copy_submit]
+    mov [rsp + WsConfig.copy_submit], rax
+    lea rax, [ws_kfd_copy_done]
+    mov [rsp + WsConfig.copy_done], rax
+    lea rax, [ws_kfd_copy_flush]
+    mov [rsp + WsConfig.copy_flush], rax
+
+.do_init:
+    lea rdi, [g_ws]
+    mov rsi, rsp
+    call ws_init
+    test eax, eax
+    js .err_ws
+
+    ; Register all 10,240 expert records
+    xor ebx, ebx
+.reg_lp:
+    cmp ebx, Q4_WS_N_RECS
+    jae .reg_done
+    mov rax, rbx
+    shl rax, 6
+    add rax, [ws_descs_tmp]
+    lea rdi, [g_ws]
+    mov esi, ebx
+    mov rdx, rax
+    call ws_set_rec
+    test eax, eax
+    js .err_ws
+    lea rdi, [g_ws]
+    mov esi, ebx
+    mov edx, ebx
+    shr edx, 8                      ; file_idx = layer (0..39)
+    call ws_set_rec_file
+    inc ebx
+    jmp .reg_lp
+.reg_done:
+
+    ; Mode 1 (RAM -> VRAM): preload all 10,240 experts into Pool B RAM permanently
+    cmp dword [g_ws_mode], WS_MODE_RAM_TO_VRAM
+    jne .ws_ready
+
+    xor ebx, ebx                    ; rec_id = 0..10239
+.pl_rec:
+    cmp ebx, Q4_WS_N_RECS
+    jae .pl_close_fds
+    mov eax, ebx
+    shr eax, 8                      ; layer_idx
+    lea rcx, [g_ws_layer_fds]
+    mov ebp, [rcx + rax * 4]        ; fd
+
+    mov r15, rbx
+    shl r15, 6
+    add r15, [ws_descs_tmp]         ; WsRecDesc*
+
+    mov r14, rbx
+    imul r14, r12
+    add r14, [g_ws_pool_b_va]       ; slot_dst_cpu
+
+    xor r13d, r13d                  ; seg = 0..2
+.pl_seg:
+    mov r8d, [r15 + WsRecDesc.seg_len + r13 * 4]
+    test r8d, r8d
+    jz .pl_seg_nx
+    mov edi, ebp
+    mov rsi, [ws_stage_buf]
+    mov rdx, r8
+    mov rcx, [r15 + WsRecDesc.seg_off + r13 * 8]
+    call ws_pread_exact
+    test eax, eax
+    js .err_ws
+
+    mov eax, [r15 + WsRecDesc.seg_dst_off + r13 * 4]
+    lea rdi, [r14 + rax]
+    mov rsi, [ws_stage_buf]
+    mov ecx, [r15 + WsRecDesc.seg_len + r13 * 4]
+    mov edx, ecx
+    shr ecx, 3
+    rep movsq
+    mov ecx, edx
+    and ecx, 7
+    rep movsb
+.pl_seg_nx:
+    inc r13d
+    cmp r13d, 3
+    jb .pl_seg
+
+    lea rdi, [g_ws]
+    mov esi, ebx
+    mov edx, ebx
+    call ws_preload_host
+    test eax, eax
+    js .err_ws
+
+    inc ebx
+    jmp .pl_rec
+
+.pl_close_fds:
+    sfence
+    xor ebx, ebx
+.cl_lp:
+    cmp ebx, Q4_N_LAYER
+    jae .ws_ready
+    lea rcx, [g_ws_layer_fds]
+    mov edi, [rcx + rbx * 4]
+    test edi, edi
+    js .cl_nx
+    mov eax, SYS_close
+    syscall
+    lea rcx, [g_ws_layer_fds]
+    mov dword [rcx + rbx * 4], -1
+.cl_nx:
+    inc ebx
+    jmp .cl_lp
+
+.ws_ready:
+    lea rdi, [g_ws]
+    call ws_print_banner
+
+    ; Free temporary descriptor and staging buffers
+    mov rdi, [ws_descs_tmp]
+    test rdi, rdi
+    jz .no_free_descs
+    mov rsi, (Q4_WS_N_RECS * WsRecDesc_size)
+    mov eax, SYS_munmap
+    syscall
+    mov qword [ws_descs_tmp], 0
+.no_free_descs:
+    mov rdi, [ws_stage_buf]
+    test rdi, rdi
+    jz .done
+    mov rsi, WS_STAGE_BYTES
+    mov eax, SYS_munmap
+    syscall
+    mov qword [ws_stage_buf], 0
+
+.done:
+    add rsp, 168
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.err_alloc:
+    mov rdi, 0x5134
+    jmp loader_fatal
+.err_ws:
+    mov rdi, 0x5135
+    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_ws_init_copy(rdi = k_stream_copy_desc_va)
+; Initializes dedicated KFD Queue #2 for Pool B -> Pool A H2D copies (Modes 1/2).
+; ============================================================================
+qwen4_stq_ws_init_copy:
+    cmp dword [g_ws_active], 0
+    je .ret
+    cmp dword [g_ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .ret
+    sub rsp, 8
+    mov rsi, rdi
+    lea rdi, [g_ws_copy]
+    mov edx, 3                      ; wgs_shift = 3 (8 WGs/job)
+    call ws_kfd_copy_init
+    test eax, eax
+    js .err
+    mov dword [g_ws_copy_inited], 1
+    add rsp, 8
+.ret:
+    ret
+.err:
+    mov rdi, 0x5136
+    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_ws_resolve_layer(edi = layer_idx, rsi = rec_ids_u32, edx = n_uniq, ecx = flags)
+; Prefetches & waits for n_uniq experts via WsEngine and patches Q4ExpDesc[e].{g,u,d}_tr.
+; ============================================================================
+qwen4_stq_ws_resolve_layer:
+    test edx, edx
+    jz .empty
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, (Q4_N_EXPERT * 8 + 8)  ; u64 vas[256] + align
+    mov r12d, edi                   ; layer_idx
+    mov r13, rsi                    ; rec_ids
+    mov r14d, edx                   ; n_uniq
+    mov r15d, ecx                   ; flags
+
+    lea rdi, [g_ws]
+    mov rsi, r13
+    mov edx, r14d
+    mov ecx, r15d
+    call ws_prefetch_batch
+    test eax, eax
+    js .err_pf
+
+    lea rdi, [g_ws]
+    mov rsi, r13
+    mov edx, r14d
+    mov ecx, r15d
+    mov r8, rsp                     ; vas[256]
+    call ws_wait_batch
+    test eax, eax
+    js .err_wait
+
+    ; Patch coherent GTT Q4ExpDesc[e].{g_tr, u_tr, d_tr} for each resolved expert
+    imul rax, r12, Q4StqLayer_size
+    mov rbx, [g_layers + rax + Q4StqLayer.exp_table_va]
+    xor ecx, ecx
+.patch_lp:
+    cmp ecx, r14d
+    jae .patch_done
+    mov eax, [r13 + rcx * 4]
+    and eax, 255                    ; expert id e in 0..255
+    imul rdx, rax, Q4ExpDesc_size
+    lea rdx, [rbx + rdx]
+    mov r8, [rsp + rcx * 8]         ; base_va
+    mov [rdx + Q4ExpDesc.g_tr], r8
+    mov r9d, [rdx + Q4ExpDesc.g_n]
+    mov r10d, [rdx + Q4ExpDesc.u_n]
+    shl r9, 13                      ; g_n * 8192
+    lea r11, [r8 + r9]
+    mov [rdx + Q4ExpDesc.u_tr], r11
+    shl r10, 13                     ; u_n * 8192
+    add r11, r10
+    mov [rdx + Q4ExpDesc.d_tr], r11
+    inc ecx
+    jmp .patch_lp
+.patch_done:
+    sfence
+    add rsp, (Q4_N_EXPERT * 8 + 8)
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+.empty:
+    ret
+.err_pf:
+    mov rdi, 0x5137
+    jmp loader_fatal
+.err_wait:
+    mov rdi, 0x5138
+    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_ws_unpin_layer(rdi = rec_ids_u32, esi = n_uniq)
+; ============================================================================
+qwen4_stq_ws_unpin_layer:
+    test esi, esi
+    jz .ret
+    mov edx, esi
+    mov rsi, rdi
+    lea rdi, [g_ws]
+    jmp ws_unpin_batch
+.ret:
+    ret
+
+; ============================================================================
+; qwen4_stq_ws_get_stats(rdi = WsStats* out)
+; ============================================================================
+qwen4_stq_ws_get_stats:
+    mov rsi, rdi
+    lea rdi, [g_ws]
+    jmp ws_get_stats
+
+; ============================================================================
+; qwen4_stq_ws_fini()
+; ============================================================================
+qwen4_stq_ws_fini:
+    cmp dword [g_ws_active], 0
+    je .ret
+    push rbx
+    lea rdi, [g_ws]
+    call ws_destroy
+    cmp dword [g_ws_copy_inited], 0
+    je .no_copy
+    lea rdi, [g_ws_copy]
+    call ws_kfd_copy_fini
+    mov dword [g_ws_copy_inited], 0
+.no_copy:
+    xor ebx, ebx
+.cl_fds:
+    cmp ebx, Q4_N_LAYER
+    jae .free_meta
+    lea rcx, [g_ws_layer_fds]
+    mov edi, [rcx + rbx * 4]
+    test edi, edi
+    js .cl_nx
+    mov eax, SYS_close
+    syscall
+    lea rcx, [g_ws_layer_fds]
+    mov dword [rcx + rbx * 4], -1
+.cl_nx:
+    inc ebx
+    jmp .cl_fds
+.free_meta:
+    mov rdi, [g_ws_meta_mem]
+    test rdi, rdi
+    jz .done
+    mov rsi, [g_ws_meta_bytes]
+    mov eax, SYS_munmap
+    syscall
+    mov qword [g_ws_meta_mem], 0
+.done:
+    mov dword [g_ws_active], 0
+    pop rbx
+.ret:
+    ret
+
+; ============================================================================
 ; Phase 4 Callback: cb_ngram_shard(rdi = StTensor*, rsi = ctx)
 ; Indexes shard_<id>.weight -> ple_shard_fd[id], ple_shard_off[id].
 ; ============================================================================
@@ -4735,7 +5763,108 @@ qwen4_stq_load_model:
     mov eax, SYS_munmap
     syscall
 
-    ; 3. Load layer-0..39.safetensors
+    ; 3. Load layer-0..39.safetensors (resident OR 3-mode WsEngine streaming)
+    mov dword [g_ws_active], 0
+    mov eax, [g_ws_opts + WsCliOpts.mode]
+    test eax, eax
+    jz .exp_lp_resident
+
+    ; Activate streaming unless auto mode already fits all 10,240 experts (~9.375 GiB)
+    mov [g_ws_mode], eax
+    cmp dword [g_ws_explicit_mode], 0
+    jne .ws_begin
+    mov rcx, (10 * 1024 * 1024 * 1024)
+    cmp eax, WS_MODE_SSD_TO_UNIFIED
+    je .ws_chk_uni_fit
+    cmp eax, WS_MODE_RAM_TO_VRAM
+    je .ws_chk_m1_fit
+    ; Mode 2: if VRAM fits all experts, stay resident; if RAM fits all experts, use Mode 1
+    cmp [g_ws_opts + WsCliOpts.vram_bytes], rcx
+    jae .exp_lp_resident
+    cmp [g_ws_opts + WsCliOpts.ram_bytes], rcx
+    jb .ws_begin
+    mov dword [g_ws_mode], WS_MODE_RAM_TO_VRAM
+    jmp .ws_begin
+.ws_chk_m1_fit:
+    cmp [g_ws_opts + WsCliOpts.vram_bytes], rcx
+    jae .exp_lp_resident
+    jmp .ws_begin
+.ws_chk_uni_fit:
+    cmp [g_ws_opts + WsCliOpts.ram_bytes], rcx
+    jae .exp_lp_resident
+
+.ws_begin:
+    mov dword [g_ws_active], 1
+    mov qword [g_ws_slot_bytes], 0
+    mov qword [g_ws_total_exp_bytes], 0
+    xor ecx, ecx
+.ws_z_fds:
+    lea rax, [g_ws_layer_fds]
+    mov dword [rax + rcx * 4], -1
+    inc ecx
+    cmp ecx, Q4_N_LAYER
+    jb .ws_z_fds
+
+    ; Allocate coherent GTT buffer for 40 layers' Q4ExpDesc[256] tables and GPU->CPU ID readback
+    mov rdi, WS_EXP_TABLES_BYTES
+    mov rsi, KFD_ALLOC_GTT_COHERENT
+    call kfd_alloc
+    test rax, rax
+    jz .err_stq
+    mov [g_ws_exp_tables_va], rax
+
+    mov rdi, WS_HOST_IDS_BYTES
+    mov rsi, KFD_ALLOC_GTT_COHERENT
+    call kfd_alloc
+    test rax, rax
+    jz .err_stq
+    mov [g_ws_host_ids], rax
+
+    ; Allocate temporary 2 MiB staging buffer + 640 KiB WsRecDesc array
+    xor edi, edi
+    mov rsi, WS_STAGE_BYTES
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .err_stq
+    mov [ws_stage_buf], rax
+
+    xor edi, edi
+    mov rsi, (Q4_WS_N_RECS * WsRecDesc_size)
+    mov edx, PROT_READ | PROT_WRITE
+    mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .err_stq
+    mov [ws_descs_tmp], rax
+
+    xor r15d, r15d
+.exp_lp_stream:
+    cmp r15d, Q4_N_LAYER
+    jae .ws_init_pools
+    mov rdi, r12
+    lea rsi, [s_layer_pfx]
+    mov edx, r15d
+    xor ecx, ecx
+    call build_indexed_path
+    mov rdi, rax
+    mov esi, r15d
+    call load_expert_shard_stream
+    inc r15d
+    jmp .exp_lp_stream
+
+.ws_init_pools:
+    call setup_ws_engine
+    jmp .mtp_exp
+
+.exp_lp_resident:
     xor r15d, r15d
 .exp_lp:
     cmp r15d, Q4_N_LAYER

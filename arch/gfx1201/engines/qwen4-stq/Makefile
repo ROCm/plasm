@@ -9,6 +9,7 @@ ROOT := ../../../..
 Q4 := $(ROOT)/arch/gfx1201/engines/qwen4
 Q4EX := $(ROOT)/arch/gfx1201/engines/qwen4-exl3/q4_extra
 Q4CTX := $(ROOT)/arch/gfx1151/engines/qwen4ctx
+SERV := $(ROOT)/serving
 STQ := $(ROOT)/serving/stq
 DSVPF := $(ROOT)/arch/gfx1201/engines/deepseek_v41/kernels_pf
 RT := $(ROOT)/arch/gfx1201/runtime
@@ -22,7 +23,7 @@ OBJDUMP_FLAG := $(if $(LLVM),--objdump $(LLVM)/llvm-objdump,)
 NASM_ISA := -I$(ROOT)/toolchain/isa/ -I$(STQ)/ -I$(DSVPF)/
 HOST_FLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs \
               -DKBIN_DIR=$(BUILD) -DPF_C=$(PF_C) \
-              -I$(RT)/ -I. -I$(STQ)/ -I$(BUILD)/pf_gemm/src/ -I$(Q4CTX)/pf_gemm/
+              -I$(RT)/ -I. -I$(SERV)/ -I$(STQ)/ -I$(BUILD)/pf_gemm/src/ -I$(Q4CTX)/pf_gemm/
 
 # 1. Reused Qwen4 base decode kernels
 Q4_KERNELS := k_gemv_q8 k_gemv_q8_b4_fast k_gemv_q8_b4_k8192 k_gemv_q8_b4_k256 \
@@ -62,14 +63,15 @@ PF_KERNELS := pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv \
 PFG_KERNELS := pf_gemm_hc_dn_c$(PF_C) pf_gemm_hc_up_c$(PF_C) pf_gemm_gdn_ba_c$(PF_C) \
                pf_gemm_bf16_router_c$(PF_C) pf_gemm_bf16_ple_c$(PF_C) pf_gemm_bf16_indexer_c$(PF_C)
 
-ALL_NASM_BINS := $(patsubst %,$(BUILD)/%.bin,$(Q4_KERNELS) $(Q4EX_KERNELS) $(STQ_KERNELS) $(DSVPF_KERNELS) $(LOCAL_KERNELS))
+ALL_NASM_BINS := $(patsubst %,$(BUILD)/%.bin,$(Q4_KERNELS) $(Q4EX_KERNELS) $(STQ_KERNELS) $(DSVPF_KERNELS) $(LOCAL_KERNELS) k_stream_copy)
 ALL_LLVM_BINS := $(patsubst %,$(BUILD)/%.bin,$(QSA_KERNELS) $(PF_KERNELS) $(PFG_KERNELS))
 ALL_KBINS := $(ALL_NASM_BINS) $(ALL_LLVM_BINS)
 
 HOST_OBJS := $(BUILD)/qwen4_stq_main.o $(BUILD)/qwen4_stq_loader.o \
              $(BUILD)/qwen4_stq_tok_json.o $(BUILD)/tokenizer_qwen4.o \
              $(BUILD)/qwen4_stq_forward.o $(BUILD)/qwen4_stq_prefill.o \
-             $(BUILD)/kfd.o
+             $(BUILD)/kfd.o $(BUILD)/weight_stream.o \
+             $(BUILD)/ws_kfd_copy.o $(BUILD)/ws_bridge.o
 
 BIN := $(BUILD)/plasm-qwen4-stq
 
@@ -94,6 +96,9 @@ $(patsubst %,$(BUILD)/%.bin,$(DSVPF_KERNELS)): $(BUILD)/%.bin: $(DSVPF)/%.asm $(
 	$(NASM) $(NASM_ISA) -Wall -Werror -f bin $< -o $@
 
 $(patsubst %,$(BUILD)/%.bin,$(LOCAL_KERNELS)): $(BUILD)/%.bin: kernels/%.asm $(STQ)/stq_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	$(NASM) $(NASM_ISA) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/k_stream_copy.bin: $(SERV)/k_stream_copy.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	$(NASM) $(NASM_ISA) -Wall -Werror -f bin $< -o $@
 
 # LLVM-assembled QSA / PF / PF_GEMM rules
@@ -123,7 +128,16 @@ $(patsubst %,$(BUILD)/%.bin,$(PFG_KERNELS)): $(BUILD)/.pfg_c$(PF_C)_stamp
 $(BUILD)/kfd.o: $(RT)/kfd.asm $(RT)/kfd_consts.inc | $(BUILD)
 	$(NASM) -f elf64 -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(RT)/ $< -o $@
 
-$(BUILD)/qwen4_stq_loader.o: qwen4_stq_loader.asm qwen4_stq_consts.inc $(RT)/kfd_consts.inc | $(BUILD)
+$(BUILD)/weight_stream.o: $(SERV)/weight_stream.asm $(SERV)/weight_stream_consts.inc | $(BUILD)
+	$(NASM) -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(SERV)/ $< -o $@
+
+$(BUILD)/ws_kfd_copy.o: $(SERV)/ws_kfd_copy.asm $(SERV)/weight_stream_consts.inc $(RT)/kfd_consts.inc | $(BUILD)
+	$(NASM) -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(RT)/ -I$(SERV)/ $< -o $@
+
+$(BUILD)/ws_bridge.o: $(SERV)/ws_bridge.asm $(SERV)/ws_bridge.inc $(SERV)/weight_stream_consts.inc $(RT)/kfd_consts.inc | $(BUILD)
+	$(NASM) -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(RT)/ -I$(SERV)/ $< -o $@
+
+$(BUILD)/qwen4_stq_loader.o: qwen4_stq_loader.asm qwen4_stq_consts.inc $(RT)/kfd_consts.inc $(SERV)/ws_bridge.inc $(SERV)/weight_stream_consts.inc | $(BUILD)
 	$(NASM) $(HOST_FLAGS) $< -o $@
 
 $(BUILD)/qwen4_stq_tok_json.o: qwen4_stq_tok_json.asm qwen4_stq_consts.inc | $(BUILD)
@@ -139,7 +153,7 @@ $(BUILD)/qwen4_stq_forward.o: qwen4_stq_forward.asm qwen4_stq_consts.inc $(STQ)/
 $(BUILD)/qwen4_stq_prefill.o: qwen4_stq_prefill.asm qwen4_stq_consts.inc $(RT)/kfd_consts.inc $(BUILD)/.pfg_c$(PF_C)_stamp | $(BUILD)
 	$(NASM) $(HOST_FLAGS) $< -o $@
 
-$(BUILD)/qwen4_stq_main.o: qwen4_stq_main.asm qwen4_stq_consts.inc $(RT)/kfd_consts.inc | $(BUILD)
+$(BUILD)/qwen4_stq_main.o: qwen4_stq_main.asm qwen4_stq_consts.inc $(RT)/kfd_consts.inc $(SERV)/ws_bridge.inc $(SERV)/weight_stream_consts.inc | $(BUILD)
 	$(NASM) $(HOST_FLAGS) $< -o $@
 
 $(BIN): $(HOST_OBJS)
