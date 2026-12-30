@@ -29,6 +29,8 @@ default rel
 
 %define ENG_KFD_VRAM            0x90000001
 %define ENG_KFD_GTT_CACHED      0xA4000002
+; Non-coherent GTT (MTYPE_NC): full L1/L2/MALL caching on Halo APU + 0-VRAM lm_xhc on R9700
+%define ENG_KFD_GTT_NC          0xA0000002
 %define ENG_KFD_GTT_EXEC        0xE6000002
 %define ENG_KFD_GTT_COH         0xA6000002
 
@@ -135,6 +137,7 @@ section .text
 global hy41_ctx_init
 global hy41_ctx_fini
 global hy41_step_batch
+global hy41_prefill_prompt
 global hy41_dfly_draft
 global hy41_rollback_pos
 
@@ -1239,7 +1242,7 @@ hy41_ctx_init:
     mov esi, ENG_KFD_VRAM
     cmp dword [rbx + Hy41Ctx.is_unified], 0
     je .act0_go
-    mov esi, ENG_KFD_GTT_CACHED
+    mov esi, ENG_KFD_GTT_NC
 .act0_go:
     call kfd_alloc
     test rax, rax
@@ -1288,7 +1291,7 @@ hy41_ctx_init:
     mov esi, ENG_KFD_VRAM
     cmp dword [rbx + Hy41Ctx.is_unified], 0
     je .kv0_go
-    mov esi, ENG_KFD_GTT_CACHED
+    mov esi, ENG_KFD_GTT_NC
 .kv0_go:
     call kfd_alloc
     test rax, rax
@@ -1808,6 +1811,81 @@ hy41_step_batch:
     call kfd_enqueue
 .no_hop:
 %endif
+
+    mov rdi, rbx
+    mov esi, [rsp + 12]             ; L
+    mov edx, [rsp + 0]              ; B
+    mov ecx, [rsp + 4]              ; pos0
+    mov r8d, [rsp + 8]              ; want_logits
+    call hy41_run_one_layer
+    test eax, eax
+    js .ret
+    inc dword [rsp + 12]
+    jmp .layer_lp
+
+.final_head:
+    mov rdi, rbx
+    mov esi, [rsp + 0]              ; B
+    mov edx, [rsp + 8]              ; want_logits
+    mov ecx, [rsp + 0]              ; prof_b = B
+    call hy41_run_final_head
+    jmp .ret
+
+.err_param:
+    mov eax, HY41_ERR_PARAM
+    jmp .ret
+.err_seq:
+    mov eax, HY41_ERR_SEQ
+.ret:
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: hy41_sync_or_abort() - synchronous GPU barrier with fatal check
+; ============================================================================
+hy41_sync_or_abort:
+    sub rsp, 8
+    call kfd_sync
+    test rax, rax
+    js kfd_batch_abort
+    add rsp, 8
+    ret
+
+; ============================================================================
+; Internal: hy41_run_one_layer(Hy41Ctx *ctx [rdi], u32 L [esi], u32 B [edx],
+;                              u32 pos0 [ecx], u32 want_logits [r8d]) -> i32
+; Executes one Hy4.1 layer (Engram GPU + iHC + Hybrid Gated MLA + Indexer +
+; L0 Dense SwiGLU / L1..41 Latent MoE) on ctx->x_hc_va[0..B-1].
+; ============================================================================
+hy41_run_one_layer:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56
+    ; Locals (identical offsets to hy41_step_batch for PROF_ACC):
+    ;   [rsp+0]  = B (u32)
+    ;   [rsp+4]  = pos0 (u32)
+    ;   [rsp+8]  = want_logits (u32)
+    ;   [rsp+12] = layer L (u32)
+    ;   [rsp+24] = idx ptr
+    ;   [rsp+32] = n_uniq (u32)
+    ;   [rsp+36] = use_sparse_sel (u32)
+    mov rbx, rdi                    ; ctx
+    mov [rsp + 12], esi             ; L
+    mov [rsp + 0], edx              ; B
+    mov [rsp + 4], ecx              ; pos0
+    mov [rsp + 8], r8d              ; want_logits
+    mov rax, [rbx + Hy41Ctx.idx]
+    mov [rsp + 24], rax
 
     ; r13 = &idx->layers[L]
     mov eax, [rsp + 12]
@@ -3531,10 +3609,37 @@ hy41_step_batch:
     PROF_ACC HY41_P_MOE_WS_HOST, 0
 
 .next_layer:
-    inc dword [rsp + 12]
-    jmp .layer_lp
+    xor eax, eax
+.ret:
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
 
-.final_head:
+; ============================================================================
+; Internal: hy41_run_final_head(Hy41Ctx *ctx [rdi], u32 B [esi],
+;                               u32 want_logits [edx], u32 prof_b [ecx]) -> i32
+; ============================================================================
+hy41_run_final_head:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    ; [rsp+0]=prof_b (for PROF_ACC), [rsp+4]=B, [rsp+8]=want_logits, [rsp+24]=idx
+    mov rbx, rdi
+    mov [rsp + 0], ecx              ; prof_b
+    mov [rsp + 4], esi              ; B
+    mov [rsp + 8], edx              ; want_logits
+    mov rax, [rbx + Hy41Ctx.idx]
+    mov [rsp + 24], rax
+
     cmp dword [rsp + 8], 0
     je .sync_no_logits
     cmp dword [rsp + 8], 2
@@ -3543,7 +3648,7 @@ hy41_step_batch:
     ; Final hc_head + model.norm on the LAST token (index B - 1)
     PROF_MARK
     mov r12, [rsp + 24]
-    mov eax, [rsp + 0]
+    mov eax, [rsp + 4]
     dec eax
     imul rax, rax, (4 * HY41_HIDDEN * 4)
     add rax, [rbx + Hy41Ctx.x_hc_va] ; &x_hc[B - 1]
@@ -3616,7 +3721,7 @@ hy41_step_batch:
 
     mov rax, [rbx + Hy41Ctx.argmax_id_va]
     mov eax, [rax]
-    jmp .ret
+    jmp .fh_ret
 
 .final_head_verify:
     ; Batched verify head (want_logits == 2, B <= 8):
@@ -3641,7 +3746,7 @@ hy41_step_batch:
     mov [rax + 0x28], rcx
     mov rcx, [r12 + Hy41PackIndex.final_norm + Hy41DenseRef.gpu_va]
     mov [rax + 0x30], rcx
-    mov ecx, [rsp + 0]
+    mov ecx, [rsp + 4]
     mov [rax + 0x38], ecx           ; B
     mov dword [rax + 0x3C], 1       ; is_head = 1
     mov edx, ecx
@@ -3657,7 +3762,7 @@ hy41_step_batch:
     lea rsi, [r12 + Hy41PackIndex.lm_head]
     mov rdx, [rbx + Hy41Ctx.dfly_h_verify_va]
     mov rcx, [rbx + Hy41Ctx.dfly_logits_va]
-    mov r8d, [rsp + 0]
+    mov r8d, [rsp + 4]
     call enqueue_stq_lin
 
     mov rdi, rbx
@@ -3668,7 +3773,7 @@ hy41_step_batch:
     mov [rax + 0x08], rcx
     mov qword [rax + 0x10], 0       ; delta = 0
     mov dword [rax + 0x30], HY41_VOCAB
-    mov ecx, [rsp + 0]
+    mov ecx, [rsp + 4]
     mov [rax + 0x34], ecx           ; B
     mov dword [rax + 0x3C], 4       ; mode 4 = add_argmax
     mov edx, ecx
@@ -3687,22 +3792,350 @@ hy41_step_batch:
 
     mov rax, [rbx + Hy41Ctx.dfly_out_ids_va]
     mov eax, [rax]
-    jmp .ret
+    jmp .fh_ret
 
 .sync_no_logits:
-    call kfd_sync
-    test rax, rax
-    js kfd_batch_abort
+    call hy41_sync_or_abort
     xor eax, eax
-    jmp .ret
+.fh_ret:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
 
-.err_param:
+; ============================================================================
+; i32 hy41_prefill_prompt(Hy41Ctx *ctx [rdi], const u32 *tok_ids [rsi],
+;                         u32 n_toks [edx])
+; Layer-Major Prompt Prefill for strict 2-hop streaming (1x R9700): processes
+; all chunks of Layer L before advancing to Layer L+1 so each layer's 512
+; routed experts (~955 MiB) are streamed from SSD -> Pool B -> Pool A ONCE
+; across the entire prompt. Falls back to chunk-major for single-chunk prompts,
+; --pf-chunk 1 parity tests, --pp2, or 100%-resident Strix Halo.
+; ============================================================================
+hy41_prefill_prompt:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72
+    ; Locals (6 pushes = 48B + 72B = 120B -> 16B aligned):
+    ;   [rsp+0]  = n_toks (u32, >1 on LM path so PROF_ACC attributes to pf_ns)
+    ;   [rsp+8]  = tok_ids ptr
+    ;   [rsp+16] = orig_x_hc_va
+    ;   [rsp+24] = idx ptr
+    ;   [rsp+32] = L (u32)
+    ;   [rsp+36] = pos0 (u32)
+    ;   [rsp+40] = B (u32)
+    ;   [rsp+44] = active_engram_slot (i32, -1 if none)
+    mov rbx, rdi
+    mov [rsp + 8], rsi
+    mov [rsp + 0], edx
+    mov rax, [rbx + Hy41Ctx.idx]
+    mov [rsp + 24], rax
+
+    test edx, edx
+    jz .lm_err_param
+    cmp edx, [rbx + Hy41Ctx.max_seq]
+    ja .lm_err_seq
+
+    ; Use chunk-major fallback when pf_chunk <= 1, n_toks <= pf_chunk, pp2 != 0,
+    ; or all_experts_resident != 0 (Strix Halo 100% resident).
+    mov eax, [rbx + Hy41Ctx.pf_chunk]
+    cmp eax, 1
+    jbe .lm_chunk_fallback
+    cmp edx, eax
+    jbe .lm_chunk_fallback
+    cmp dword [rbx + Hy41Ctx.pp2], 0
+    jne .lm_chunk_fallback
+    cmp dword [rbx + Hy41Ctx.all_experts_resident], 0
+    jne .lm_chunk_fallback
+
+    ; Copy all n_toks -> ctx.hist_buf[0..n_toks-1]
+    mov rdi, [rbx + Hy41Ctx.hist_buf]
+    mov ecx, edx
+    rep movsd
+
+    ; Lazy-allocate lm_xhc_va >= n_toks * 49152:
+    ; Prefer GDDR6 VRAM when <= 512 MiB (eliminates 2+ s PCIe GTT iHC traffic on R9700),
+    ; falling back automatically to 0-VRAM non-coherent GTT for >10K prompts or tight VRAM.
+    mov eax, [rsp + 0]
+    imul r14, rax, (4 * HY41_HIDDEN * 4)
+    add r14, 0x1FFFFF
+    and r14, ~0x1FFFFF
+    cmp r14, [rbx + Hy41Ctx.lm_xhc_bytes]
+    jbe .lm_buf_ok
+    cmp dword [rbx + Hy41Ctx.is_unified], 0
+    jne .lm_alloc_gtt
+    cmp r14, (512 * 1024 * 1024)
+    ja .lm_alloc_gtt
+    mov rdi, r14
+    mov esi, ENG_KFD_VRAM
+    call kfd_alloc
+    test rax, rax
+    jz .lm_alloc_gtt
+    add [rbx + Hy41Ctx.total_gpu_bytes], r14
+    jmp .lm_alloc_done
+.lm_alloc_gtt:
+    mov rdi, r14
+    mov esi, ENG_KFD_GTT_NC
+    call kfd_alloc
+    test rax, rax
+    jz .lm_err_kfd
+.lm_alloc_done:
+    mov [rbx + Hy41Ctx.lm_xhc_va], rax
+    mov [rbx + Hy41Ctx.lm_xhc_bytes], r14
+.lm_buf_ok:
+
+    mov rax, [rbx + Hy41Ctx.x_hc_va]
+    mov [rsp + 16], rax             ; save orig_x_hc_va
+    mov dword [rbx + Hy41Ctx.lm_prefill_active], 1
+
+    ; --- Step 0: Embed all chunks into lm_xhc_va[0..n_toks-1] ---
+    mov dword [rsp + 36], 0         ; pos0 = 0
+.lm_emb_lp:
+    mov r13d, [rsp + 36]
+    mov r14d, [rsp + 0]
+    sub r14d, r13d                  ; rem
+    jbe .lm_emb_done
+    mov eax, [rbx + Hy41Ctx.pf_chunk]
+    cmp r14d, eax
+    cmova r14d, eax                 ; B = min(pf_chunk, rem)
+    mov [rsp + 40], r14d
+
+    cmp dword [g_hy41_prof + Hy41Prof.enabled], 0
+    je .lm_emb_pgo
+    inc dword [g_hy41_prof + Hy41Prof.pf_calls]
+.lm_emb_pgo:
+    PROF_MARK
+
+    ; Copy B token IDs -> coherent GTT tok_ids_va
+    mov rsi, [rbx + Hy41Ctx.hist_buf]
+    lea rsi, [rsi + r13*4]
+    mov rdi, [rbx + Hy41Ctx.tok_ids_va]
+    mov ecx, r14d
+    rep movsd
+
+    ; Enqueue k_embed_spec1 directly into lm_xhc_va + pos0 * 49152
+    mov r12, [rsp + 24]             ; idx
+    lea r15, [r12 + Hy41PackIndex.embed_tokens]
+    mov rdi, rbx
+    call alloc_karg
+    imul rcx, r13, (4 * HY41_HIDDEN * 4)
+    add rcx, [rbx + Hy41Ctx.lm_xhc_va]
+    mov [rax + 0x00], rcx           ; out_f32 [B, 4, 3072]
+    mov rcx, [rbx + Hy41Ctx.tok_ids_va]
+    mov [rax + 0x08], rcx           ; tok_ids
+    mov rcx, [r15 + Hy41StqLin.trellis_va]
+    mov [rax + 0x10], rcx
+    mov rcx, [r15 + Hy41StqLin.suh_va]
+    mov [rax + 0x18], rcx
+    mov rcx, [r15 + Hy41StqLin.svh_va]
+    mov [rax + 0x20], rcx
+    mov dword [rax + 0x28], HY41_HIDDEN
+    mov dword [rax + 0x2C], HY41_VOCAB
+    mov [rax + 0x30], r14d          ; B
+    mov dword [rax + 0x34], HY41_HC_STREAMS
+    movzx edx, word [r15 + Hy41StqLin.rate_n]
+    mov [rax + 0x38], edx
+    mov r8d, HY41_SPEC1_N80_MULT
+    mov r9d, HY41_SPEC1_N80_MASK
+    cmp edx, 96
+    jne .lm_em_mm
+    mov r8d, HY41_SPEC1_N96_MULT
+    mov r9d, HY41_SPEC1_N96_MASK
+.lm_em_mm:
+    mov [rax + 0x3C], r8d
+    mov [rax + 0x40], r9d
+    mov dword [rax + 0x44], HY41_SPEC1_WIN_MASK
+    movzx edx, word [r15 + Hy41StqLin.tile_order]
+    mov [rax + 0x48], edx
+    mov dword [rax + 0x4C], 0
+    mov qword [rax + 0x50], 0
+
+    imul edx, r14d, (HY41_HIDDEN / 128) * 256
+    mov rdi, [rbx + Hy41Ctx.k_embed_spec1]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 512
+    mov r9d, 1
+    call kfd_enqueue
+    call hy41_sync_or_abort
+    PROF_ACC HY41_P_EMBED, 0
+
+    mov eax, [rsp + 40]
+    add [rsp + 36], eax
+    jmp .lm_emb_lp
+.lm_emb_done:
+
+    ; --- Step 1: Layer-Major Loop (L = 0 .. n_layers-1, all chunks per layer) ---
+    mov dword [rsp + 32], 0         ; L = 0
+.lm_layer_lp:
+    mov r12d, [rsp + 32]
+    cmp r12d, [rbx + Hy41Ctx.n_layers]
+    jae .lm_layers_done
+
+    ; Check whether Layer L has an active Engram module
+    mov rax, [rsp + 24]
+    imul rcx, r12, Hy41Layer_size
+    mov ebp, [rax + Hy41PackIndex.layers + rcx + Hy41Layer.engram_slot]
+    test ebp, ebp
+    js .lm_eng_none
+    mov eax, 1
+    mov ecx, ebp
+    shl eax, cl
+    test [rbx + Hy41Ctx.engram_active_mask], eax
+    jnz .lm_eng_set
+.lm_eng_none:
+    mov ebp, -1
+.lm_eng_set:
+    mov [rsp + 44], ebp
+
+    mov dword [rsp + 36], 0         ; pos0 = 0
+.lm_chunk_lp:
+    mov r13d, [rsp + 36]            ; pos0
+    mov r14d, [rsp + 0]
+    sub r14d, r13d                  ; rem
+    jbe .lm_layer_end
+    mov eax, [rbx + Hy41Ctx.pf_chunk]
+    cmp r14d, eax
+    cmova r14d, eax                 ; B = min(pf_chunk, rem)
+    mov [rsp + 40], r14d
+
+    ; Host Engram hash + SSD read for this layer's active Engram module (if any)
+    mov ebp, [rsp + 44]
+    test ebp, ebp
+    js .lm_no_eng
+    ; Sync GPU before overwriting shared eng_raw_va/eng_live_va
+    call hy41_sync_or_abort
+    PROF_MARK
+    imul r15, rbp, (HY41_MAX_PF_CHUNK * 4)
+    add r15, [rbx + Hy41Ctx.eng_live_va]
+    sub rsp, 32
+    mov [rsp + 0], ebp              ; mod_idx
+    lea rax, [rbx + Hy41Ctx.eng_row_ids]
+    mov [rsp + 8], rax
+    mov [rsp + 16], r15
+    lea rdi, [rbx + Hy41Ctx.engram_hash]
+    mov rsi, [rbx + Hy41Ctx.engram_lookup]
+    mov rdx, [rbx + Hy41Ctx.hist_buf]
+    mov ecx, r13d                   ; hist_len = pos0
+    lea r8, [rdx + r13*4]           ; toks = &hist_buf[pos0]
+    mov r9d, r14d                   ; n_toks = B
+    call hy41_engram_hash_batch
+    add rsp, 32
+
+    imul rcx, rbp, (HY41_MAX_PF_CHUNK * 16 * 98)
+    add rcx, [rbx + Hy41Ctx.eng_raw_va]
+    imul rax, rbp, Hy41EngramTable_size
+    lea rdi, [rbx + Hy41Ctx.engram_tables + rax]
+    lea rsi, [rbx + Hy41Ctx.eng_row_ids]
+    mov edx, r14d
+    shl edx, 4                      ; B * 16
+    call hy41_engram_table_read_rows
+    test eax, eax
+    js .lm_restore_ret
+    PROF_ACC HY41_P_ENG_IO, 0
+.lm_no_eng:
+
+    ; Point ctx.x_hc_va -> lm_xhc_va[pos0] and run Layer L on chunk [pos0 .. pos0+B-1]
+    imul rax, r13, (4 * HY41_HIDDEN * 4)
+    add rax, [rbx + Hy41Ctx.lm_xhc_va]
+    mov [rbx + Hy41Ctx.x_hc_va], rax
+
+    ; want_logits = 1 on the last chunk so DFly2.1 saves sparse picks on L25..41
+    xor r8d, r8d
+    lea eax, [r13d + r14d]
+    cmp eax, [rsp + 0]
+    sete r8b
+
+    mov rdi, rbx
+    mov esi, r12d                   ; L
+    mov edx, r14d                   ; B
+    mov ecx, r13d                   ; pos0
+    call hy41_run_one_layer
+    test eax, eax
+    js .lm_restore_ret
+
+    mov eax, [rsp + 40]
+    add [rsp + 36], eax
+    jmp .lm_chunk_lp
+
+.lm_layer_end:
+    ; Sync after dense Layer 0 so karg_ring_va never wraps on long prompts
+    test r12d, r12d
+    jnz .lm_next_layer
+    call hy41_sync_or_abort
+.lm_next_layer:
+    inc dword [rsp + 32]
+    jmp .lm_layer_lp
+
+.lm_layers_done:
+    mov dword [rbx + Hy41Ctx.lm_prefill_active], 0
+
+    ; --- Step 2: Final hc_head + model.norm + lm_head on last token (n_toks - 1) ---
+    mov eax, [rsp + 0]
+    dec eax
+    imul rax, rax, (4 * HY41_HIDDEN * 4)
+    add rax, [rbx + Hy41Ctx.lm_xhc_va]
+    mov [rbx + Hy41Ctx.x_hc_va], rax
+
+    mov rdi, rbx
+    mov esi, 1                      ; B = 1 (&x_hc[0] is last token)
+    mov edx, 1                      ; want_logits = 1
+    mov ecx, [rsp + 0]              ; prof_b = n_toks (attribute to PF_ms)
+    call hy41_run_final_head
+
+    ; Fall through to restore orig_x_hc_va and return eax
+.lm_restore_ret:
+    mov dword [rbx + Hy41Ctx.lm_prefill_active], 0
+    mov rcx, [rsp + 16]
+    mov [rbx + Hy41Ctx.x_hc_va], rcx
+    jmp .lm_ret
+
+    ; Chunk-major fallback (n_toks <= pf_chunk, pf_chunk <= 1, pp2, or resident Halo)
+.lm_chunk_fallback:
+    xor r13d, r13d                  ; pos0 = 0
+.fb_lp:
+    mov r14d, [rsp + 0]
+    sub r14d, r13d                  ; rem
+    jbe .lm_err_param
+    mov eax, [rbx + Hy41Ctx.pf_chunk]
+    cmp r14d, eax
+    cmova r14d, eax                 ; B = min(pf_chunk, rem)
+    xor r8d, r8d
+    lea ecx, [r13d + r14d]
+    cmp ecx, [rsp + 0]
+    sete r8b                        ; want_logits = 1 on last chunk
+
+    mov rdi, rbx
+    mov rsi, [rsp + 8]
+    lea rsi, [rsi + r13*4]
+    mov edx, r14d
+    mov ecx, r13d
+    call hy41_step_batch
+    test eax, eax
+    js .lm_ret
+    add r13d, r14d
+    cmp r13d, [rsp + 0]
+    jb .fb_lp
+    jmp .lm_ret
+
+.lm_err_param:
     mov eax, HY41_ERR_PARAM
-    jmp .ret
-.err_seq:
+    jmp .lm_ret
+.lm_err_seq:
     mov eax, HY41_ERR_SEQ
-.ret:
-    add rsp, 56
+    jmp .lm_ret
+.lm_err_kfd:
+    mov eax, HY41_ERR_KFD
+.lm_ret:
+    add rsp, 72
     pop r15
     pop r14
     pop r13

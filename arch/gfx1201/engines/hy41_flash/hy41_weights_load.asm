@@ -34,11 +34,9 @@ default rel
 %define WL_KFD_VRAM             (WL_KFD_MEM_VRAM | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_NO_SUBST)
 %define WL_KFD_VRAM_PUBLIC      (WL_KFD_MEM_VRAM | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC | WL_KFD_MEM_NO_SUBST)
 %define WL_KFD_GTT_CACHED       (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC | WL_KFD_MEM_COHERENT)
-%ifdef GFX1151
-%define WL_KFD_GTT_POOL_B       WL_KFD_GTT_CACHED
-%else
-%define WL_KFD_GTT_POOL_B       (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC)
-%endif
+; Non-coherent GTT (MTYPE_NC): full L1/L2/MALL caching on Halo APU and cached PCIe bursts on discrete R9700
+%define WL_KFD_GTT_NC           (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC)
+%define WL_KFD_GTT_POOL_B       WL_KFD_GTT_NC
 
 %define WL_ALIGN_256            256
 %define WL_STAGE_BYTES          (1024 * 1024)
@@ -995,7 +993,7 @@ hy41_weights_load:
     mov esi, WL_KFD_VRAM_PUBLIC
     cmp dword [rbx + Hy41Ctx.is_unified], 0
     je .c0_do_alloc
-    mov esi, WL_KFD_GTT_CACHED
+    mov esi, WL_KFD_GTT_NC
 .c0_do_alloc:
     call ws_alloc_contig
     test rax, rax
@@ -1617,7 +1615,7 @@ hy41_weights_load:
     add rdi, 4095
     and rdi, ~4095
     push rdi
-    mov esi, WL_KFD_GTT_CACHED
+    mov esi, WL_KFD_GTT_NC
     call kfd_alloc
     pop rcx
     test rax, rax
@@ -2080,13 +2078,20 @@ hy41_weights_resolve_experts:
 .flags_go:
     mov dword [rsp + 8], WS_FLAG_ALLOW_DIRECT_GTT
     cmp dword [rbx + Hy41Ctx.pp2], 0
-    je .chk_nopromote
+    je .chk_lm_pf
     mov dword [rsp + 8], WS_FLAG_FORCE_VRAM
     jmp .chunk_go
-.chk_nopromote:
-    ; Wide discrete prefill sweeps (n_uniq > 128) read directly from GTT without promoting to Pool A
+.chk_lm_pf:
+    ; Layer-Major discrete prefill promotes each layer's 512 experts into Pool A once
+    ; so all subsequent chunks of the same layer run from 640 GB/s GDDR6 VRAM.
     cmp dword [rbx + Hy41Ctx.is_unified], 0
     jne .chunk_go
+    cmp dword [rbx + Hy41Ctx.lm_prefill_active], 0
+    je .chk_nopromote
+    mov dword [rsp + 8], (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_FORCE_VRAM)
+    jmp .chunk_go
+.chk_nopromote:
+    ; Single-chunk wide discrete prefill (n_uniq > 128) reads directly from GTT
     cmp r14d, 128
     jbe .chunk_go
     mov dword [rsp + 8], (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_NO_PROMOTE)
@@ -2289,7 +2294,7 @@ wl_upload_dfly:
     mov esi, WL_KFD_VRAM_PUBLIC
     cmp dword [rbx + Hy41Ctx.is_unified], 0
     je .df_do_alloc
-    mov esi, WL_KFD_GTT_CACHED
+    mov esi, WL_KFD_GTT_NC
 .df_do_alloc:
     call ws_alloc_contig
     test rax, rax

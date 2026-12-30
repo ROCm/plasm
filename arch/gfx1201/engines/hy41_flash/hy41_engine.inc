@@ -99,6 +99,7 @@ struc Hy41Ctx
     .karg_cursor:           resd 1
     .last_err:              resd 1
     .all_experts_resident:  resd 1
+    .lm_prefill_active:     resd 1
     .dfly_active:           resd 1                  ; 1 when DFly2.1 loaded & active
     .dfly_max_draft:        resd 1                  ; 1..7 (default 3)
     .dfly_picks_valid:      resd 1                  ; 1 when sparse picks saved for current pos
@@ -116,6 +117,8 @@ struc Hy41Ctx
     .kv_arena_c1:           resq 1
     .act_arena_c0:          resq 1
     .act_arena_c1:          resq 1
+    .lm_xhc_va:             resq 1                  ; lazy Layer-Major prefill x_hc[n_toks, 4, 3072]
+    .lm_xhc_bytes:          resq 1
     .gtt_hs_va:             resq 1                  ; Coherent shared GTT handshake & karg ring
     .code_va:               resq 1                  ; Executable kernel blobs (shared across cards)
     .head_w2bit_va:         resq 1                  ; 2-bit screened lm_head shadow

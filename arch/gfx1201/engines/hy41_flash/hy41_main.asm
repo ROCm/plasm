@@ -39,6 +39,7 @@ extern dsv41_tok_decode
 extern hy41_ctx_init
 extern hy41_ctx_fini
 extern hy41_step_batch
+extern hy41_prefill_prompt
 extern hy41_dfly_draft
 extern hy41_rollback_pos
 extern g_hy41_prof
@@ -795,37 +796,16 @@ _start:
     call m_now_ns
     mov [rsp + 40], rax             ; t_req_start
 
-    ; --- Prefill prompt in chunks of pf_chunk (last chunk has want_logits = 1) ---
-    xor ebx, ebx                    ; cur_pos = 0
+    ; --- Prefill prompt (Layer-Major on 1x R9700 streaming, Chunk-Major on Halo/--pp2/pf_chunk=1) ---
     mov r14d, [rsp + 64]            ; prompt_len
-.pf_lp:
-    cmp ebx, r14d
-    jae .pf_done
-    mov edx, r14d
-    sub edx, ebx                    ; rem
-    mov ecx, [g_ctx + Hy41Ctx.pf_chunk]
-    cmp edx, ecx
-    jbe .pf_sz_ok
-    mov edx, ecx
-.pf_sz_ok:
-    xor r8d, r8d                    ; want_logits = 0
-    lea eax, [ebx + edx]
-    cmp eax, r14d
-    jne .pf_call
-    mov r8d, 1                      ; last chunk produces first generated token.
-.pf_call:
-    push rdx
     lea rdi, [g_ctx]
-    lea rax, [g_prompt_ids]
-    lea rsi, [rax + rbx*4]
-    mov ecx, ebx                    ; pos0
-    call hy41_step_batch
-    pop rdx
+    lea rsi, [g_prompt_ids]
+    mov edx, r14d
+    call hy41_prefill_prompt
     test eax, eax
     js .fail_step
-    mov [rsp + 76], eax             ; next_tok (valid on last chunk)
-    add ebx, edx
-    jmp .pf_lp
+    mov [rsp + 76], eax             ; next_tok
+    mov ebx, r14d                   ; cur_pos = prompt_len
 
 .pf_done:
     mov [rsp + 72], ebx             ; cur_pos = prompt_len
