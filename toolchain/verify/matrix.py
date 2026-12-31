@@ -149,11 +149,10 @@ def check_gfx1100_modes(program):
 
 
 def check_server(server, env):
-    # Omit the model, tokenizer and blobs on purpose. The device binary
-    # must reject parallel enqueue even before reporting the missing inputs.
-    refused = "server: --par-enqueue requires the dry server with fake KFD"
-    missing = "server: --model, --lut, --blobs required"
-    for value, message in (("0", missing), ("1", refused), ("2", refused)):
+    # Omit the model, tokenizer and blobs on purpose. The device binary must
+    # report them with parallel enqueue off and on.
+    message = "server: --model, --lut, --blobs required"
+    for value in ("0", "1"):
         result = subprocess.run(
             [server, "--par-enqueue", value],
             cwd=server.parent,
@@ -165,7 +164,7 @@ def check_server(server, env):
         )
         if result.returncode != 2 or not result.stderr.startswith(message):
             raise ValueError(f"server --par-enqueue {value} gave {result.returncode}, {result.stderr!r}")
-        print(f"server --par-enqueue {value} refused with {message}")
+        print(f"server --par-enqueue {value} stopped with {message}")
 
 
 def build(folder, group, env, llvm, newer, model):

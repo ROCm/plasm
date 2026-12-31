@@ -768,6 +768,22 @@ observed: resq 1
                 cases.append((fields("aql-room", cap, margin, cap, margin + 1), "ok"))
         compare(PLASM, cases)
 
+    def test_parallel_producers(self):
+        source = Path("tests/verification/aql_room")
+        obj = assemble(self.folder, source.with_suffix(".asm"), includes=["arch/gfx1250/runtime", "tools/prof"])
+        exe = self.folder / "aql_room"
+        flags = ["cc", "-std=c11", "-O2", "-Wall", "-Werror", "-no-pie", "-pthread"]
+        subprocess.run([*flags, ROOT / source.with_suffix(".c"), obj, "-o", exe], check=True, timeout=30)
+        *rows, verdict = subprocess.check_output([exe], text=True, timeout=60).splitlines()
+        self.assertEqual(verdict, "AQL_ROOM_OK")
+        answers = [tuple(map(int, row.split())) for row in rows]
+        self.assertEqual((len(answers), {row[-1] for row in answers}), (4800, {0, 1}))
+        cases = {
+            fields("aql-grant", 4096, 16, written, read, 16 * slots): "ok" if granted else "refused"
+            for written, read, slots, granted in answers
+        }
+        compare(PLASM, list(cases.items()))
+
     def test_multi_aql_admission(self):
         obj = assemble(
             self.folder, Path("tests/verification/aql_admission.asm"), includes=["arch/gfx1250/runtime", "tools/prof"]

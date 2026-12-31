@@ -332,6 +332,13 @@ theorem aql_grant_signature {cap margin written read words head first rest : Nat
       some ⟨written + i, written + i + 1⟩ :=
   @aql_grant cap margin written read words head first rest shape grant i slot
 
+theorem aql_grants_signature {n cap margin : Nat} {written read words done : Fin n → Nat}
+    (grants : ∀ g, aqlGrant cap margin (written g) (read g) (words g) = true)
+    {g : Fin n} (slot : done g < words g / 16) :
+    place (.aql margin) cap { written := written g + done g, read := read g } 1 false =
+      some ⟨written g + done g, written g + done g + 1⟩ :=
+  @aql_grants n cap margin written read words done grants g slot
+
 theorem aql_room_signature {cap headroom : Nat} {s : State} (fence : Bool)
     (capacity : 0 < cap) (margin : 0 < headroom) (order : s.read ≤ s.written)
     (limit : s.written + headroom < 2^64) :

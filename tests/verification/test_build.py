@@ -311,18 +311,14 @@ class Build(unittest.TestCase):
         server = self.folder.resolve() / "server"
         server.write_text(
             "#!/bin/sh\n"
-            'if [ "$2" = 0 ]; then\n'
-            '    echo "server: --model, --lut, --blobs required" >&2\n'
-            "else\n"
-            '    echo "server: --par-enqueue requires the dry server with fake KFD" >&2\n'
-            "fi\n"
+            'echo "server: --model, --lut, --blobs required" >&2\n'
             'if [ "$2" = "$BAD" ]; then exit 0; fi\n'
             "exit 2\n"
         )
         server.chmod(0o700)
         with contextlib.redirect_stdout(io.StringIO()):
             matrix.check_server(server, {})
-            for value in ("0", "1", "2"):
+            for value in ("0", "1"):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, f"enqueue {value} gave 0"):
                     matrix.check_server(server, {"BAD": value})
 
@@ -637,15 +633,8 @@ int main(void) {
     assert(dsv41_engine_step(&engine, 1, &why) == -1);
     assert(!strcmp(why, "engine not initialized"));
     engine.par_enqueue = 1;
-#ifdef FAKE_KFD
     assert(dsv41_engine_step(&engine, 1, &why) == -1);
     assert(!strcmp(why, "engine not initialized"));
-#else
-    assert(dsv41_engine_step(&engine, 1, &why) == -14);
-    assert(!strcmp(why, "parallel enqueue requires fake KFD"));
-    engine.par_enqueue = -1;
-    assert(dsv41_engine_step_range(&engine, 1, 0, 1, NULL) == -14);
-#endif
 }
 """
         )

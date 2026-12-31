@@ -156,7 +156,7 @@ copy, MQA scorer and indexer top-k, and runs `make test` in the host
 directory. The CPU tests use a fake device and host references.
 The matrix also links the real
 device server. It checks missing model inputs with parallel enqueue off
-and the earlier refusal of nonzero parallel enqueue. Each invocation
+and on. Each invocation
 ends in argument validation. These checks do not qualify the binaries
 on gfx1250. H32 and the MQA scorer need an assembler supporting
 `instprefsize`. The scorer also needs a decoder for scaled WMMA.
@@ -1041,13 +1041,21 @@ a full lap plus one packet there. A stall during streaming can still
 leave a published prefix. The queue counts only complete packets.
 
 The [DSV4.1 engine](../arch/gfx1250/engines/dsv41_flash/host/engine/dsv41_engine.c)
-rejects parallel enqueue before preparation in device builds. The
-server rejects a nonzero `--par-enqueue` before opening the model or
-device. The rank workers can still prepare arguments. A slow reservation
-can publish every queue, including one another worker is filling. The
-worker submission path is therefore compiled only for fake queues.
-The host check exercises the engine refusal and a fake-build control.
-It does not establish serialization by other callers.
+can fill the four queues from four threads (`--par-enqueue 1`). A slow
+reservation publishes every queue, including one another worker is
+filling, so the engine first asks `kfd_mgpu_room` whether every queue has
+room for the whole range. The answer refreshes each cached read index.
+`Ring.aql_grants` proves for one producer per queue that, after a grant on
+every queue, the next reservation of each unfinished producer succeeds at
+its cached read index, whatever the progress of the others. So none of
+them waits or kicks. The theorem assumes one producer per queue, atomic
+index reads and no other enqueue or kick meanwhile. It does not model the
+memory order between the threads. Without room, or with the profiler,
+stamps or a recording active, one thread fills the queues as before.
+The [parallel producer fixture](../tests/verification/aql_room.c) compares
+4,800 answers of the assembled `kfd_mgpu_room` with `Ring.aqlGrant` in
+Lean. This is a finite comparison. It also runs four threads on four
+queues in host memory.
 
 This requires a serialized producer, truthful monotone read indices and
 live immutable input arrays and recordings of the stated lengths, with

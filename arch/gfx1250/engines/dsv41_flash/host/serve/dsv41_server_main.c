@@ -406,12 +406,6 @@ int main(int argc, char **argv) {
                                "[--seed N] [--steps N]\n", argv[0]); return 2; }
 #undef ARG
     }
-#ifndef SV_DRY
-    if (par_enqueue) {
-        fprintf(stderr, "server: --par-enqueue requires the dry server with fake KFD\n");
-        return 2;
-    }
-#endif
     /* ctx + 64 RoPE / index positions (verify width, noise) stay within the 2^20 index limit */
     if (!model_dir || !lut_path || !blob_arg[0] || !max_reqs || max_reqs > SV_MAX_REQS || ctx < 256 || ctx > (1u << 20) - 64 || port > 65535) {
         fprintf(stderr, "server: --model, --lut, --blobs required; 1 <= max-reqs <= %u; 256 <= ctx <= 2^20 - 64\n", SV_MAX_REQS);

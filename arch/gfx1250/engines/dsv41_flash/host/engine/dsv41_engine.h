@@ -96,7 +96,7 @@ typedef struct {
     void      *rb_args[EN_RANKS];            /* per rank Dsv41SegCopyArgs (kernarg, PUBLIC VRAM) */
     uint32_t   rb_nseg;
     uint64_t   rb_soff[B_COUNT];             /* staging offset per buffer; UINT64_MAX = read on the device */
-    int        par_enqueue;                  /* fake KFD only, real step rejects nonzero before preparation */
+    int        par_enqueue;                  /* fill the 4 queues from 4 threads when all have room for the range */
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier, 3 Lamport */
     int        pair_rt_shgu;                 /* DSV41_PAIR_RT_SHGU: K_GEMM_V3_SH_GU runs next to the K_ROUTER in front of it (no barrier) */
     int        index_group;                  /* DSV41_INDEX_GROUP: 1 = the launches in front of the index score run in three steps, 2 = also WQ_B next to the select root (en_ix_order) */
@@ -151,6 +151,7 @@ typedef struct {
     Dsv41EngineKernel kern_seam16_n2, kern_seam16_n5, kern_seam16_bf16_n2, kern_seam16_bf16_n5, kern_scorer_mqa, kern_moe_gu_r32;
     /* opt-in blob: DSV41_MOE_DN_SH_M384=1 (v4r1_s2nb3_sh1_dr_w2 target M 97..384) */
     Dsv41EngineKernel kern_dn_sh_m384;
+    uint64_t          par_steps;               /* ranges filled by the four threads */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
     int               ix_publish_pending;      /* staged index: each rank publishes at the start of its kargs job */     /* "<stem>_big.bin" of dsv41_kernel_needs_big kernels: launches with M > PL_MAX_M */

@@ -26,6 +26,7 @@ extern void   *kfd_mgpu_alloc_vram_p2p(int, uint64_t);
 extern void    kfd_mgpu_enqueue(int, void *, void *, uint32_t, uint32_t, uint32_t);
 extern void    kfd_mgpu_enqueue_sys(int, void *, void *, uint32_t, uint32_t, uint32_t);
 extern void    kfd_mgpu_enqueue_nobar(int, void *, void *, uint32_t, uint32_t, uint32_t);
+extern int     kfd_mgpu_room(uint32_t);
 extern void    kfd_mgpu_kick_all(void);
 extern int64_t kfd_mgpu_sync_all(void);
 extern void   *kfd_mgpu_alloc_shared(uint64_t);
@@ -1674,8 +1675,8 @@ static inline size_t code_offset(const Dsv41Engine *e, const Dsv41EngineKernel *
 }
 
 /* rank r's packets in plan order on its own GPU's queue (TP4: one rank per GPU), with the per-launch
- * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). Only the fake
- * queues take it from several threads. A real reservation can publish all queues. */
+ * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). Several threads
+ * run it only after kfd_mgpu_room granted the whole range: no enqueue may kick a queue that another one fills. */
 static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, EnRankJob *j) {
     const Dsv41Plan *P0 = &e->plan[0];
     const int gpu = dsv41_engine_gpu(e, r);
@@ -1912,7 +1913,7 @@ static void pipe_job(EnPool *p, int job) {
 /* The packets of a part. One thread writes all four queues unless parallel enqueue is on: a reservation on a
  * full ring kicks every GPU, so no other thread may be writing a packet then. */
 static void pipe_fill(EnPool *p) {
-    if (p->e->par_enqueue) { pipe_job(p, 1); return; }
+    if (p->e->par_enqueue && kfd_mgpu_room(p->last - p->first)) { pipe_job(p, 1); p->e->par_steps++; return; }
     for (int r = 0; r < EN_RANKS; ++r) enqueue_rank(p->e, r, p->first, p->last, &p->rk[r]);
 }
 
@@ -2054,14 +2055,6 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
     if (!why) why = &sink;
     if (e && e->overlap && dsv41_select1_enabled()) { *why = "select1 needs its queue barriers: the overlap mode must be off"; return -2; }
     if (e && e->overlap && dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -2; }
-#if !defined(SV_DRY) && !defined(FAKE_KFD)
-    /* Reserve may kick every GPU while another worker is filling a packet.
-     * Keep the host workers for argument preparation only. */
-    if (e && e->par_enqueue) {
-        *why = "parallel enqueue requires fake KFD";
-        return -14;
-    }
-#endif
     if (pipe_failed) { *why = "previous partial step failed, restart required"; return -14; }
     const int pipe = pipe_enabled(e, first, last);
     const uint64_t start = pipe ? en_ns() : 0;
@@ -2220,7 +2213,6 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         __builtin_ia32_sfence();  /* worker kargs fenced at their release */
     }
     const uint64_t prefix_start = cut < last ? en_ns() : 0;
-#if defined(SV_DRY) || defined(FAKE_KFD)
     EnPool *ep = e->pool;
     if (ep && e->par_enqueue && e->n_gpu == EN_RANKS && !prof_attached() && !ktime_on) {
         /* decide barriers once (same schedule on every rank, checked above), then fill the 4 queues */
@@ -2243,10 +2235,13 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
             ep->job = phase + 1;
             ep->first = phase ? cut : first;
             ep->last = phase ? last : cut;
-            atomic_store_explicit(&ep->done, 0, memory_order_relaxed);
-            atomic_fetch_add_explicit(&ep->gen, 1, memory_order_release);
-            enqueue_rank(e, 0, ep->first, ep->last, &ep->rk[0]);
-            while (atomic_load_explicit(&ep->done, memory_order_acquire) != (uint32_t)e->n_rank - 1) __builtin_ia32_pause();
+            if (kfd_mgpu_room(ep->last - ep->first)) {
+                atomic_store_explicit(&ep->done, 0, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ep->gen, 1, memory_order_release);
+                enqueue_rank(e, 0, ep->first, ep->last, &ep->rk[0]);
+                while (atomic_load_explicit(&ep->done, memory_order_acquire) != (uint32_t)e->n_rank - 1) __builtin_ia32_pause();
+                e->par_steps++;
+            } else for (int r = 0; r < e->n_rank; ++r) enqueue_rank(e, r, ep->first, ep->last, &ep->rk[r]);
             ep->job = 0;
             for (int r = 0; r < e->n_rank; ++r) { enq += ep->rk[r].enq; skip += ep->rk[r].skip; }
             if (!phase && cut < last) {
@@ -2258,7 +2253,6 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         }
         first = last;   /* done: skip the serial loop */
     }
-#endif
     /* DSV41_EARLY_KICK=N (off by default, GPU A/B first): ring the doorbells once after the first N launches
      * of the range, so the GPUs start while this thread writes the remaining packets. Safe: every kernarg of
      * the step is in device memory before the first packet, headers are release-stored last, and

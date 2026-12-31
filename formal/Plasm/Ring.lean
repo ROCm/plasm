@@ -148,6 +148,25 @@ theorem aql_grant {cap margin written read words head first rest : Nat}
   simp only
   omega
 
+/-- One producer per queue, after a grant on every queue. `done` is the progress
+    of all producers in any interleaving. The next slot of an unfinished
+    producer is free at the read index of its grant, so its reservation does
+    not wait or publish another queue. -/
+theorem aql_grants {n cap margin : Nat} {written read words done : Fin n → Nat}
+    (grants : ∀ g, aqlGrant cap margin (written g) (read g) (words g) = true)
+    {g : Fin n} (slot : done g < words g / 16) :
+    place (.aql margin) cap { written := written g + done g, read := read g } 1 false =
+      some ⟨written g + done g, written g + done g + 1⟩ := by
+  have grant := grants g
+  unfold aqlGrant at grant
+  rcases of_decide_eq_true grant with empty | ⟨m, _, _, order, room, bound⟩
+  · omega
+  have limit : written g + done g + margin < 2^64 := by omega
+  apply (aql_room (s := {written := written g + done g, read := read g}) false (by omega) m
+    (by simp only; omega) limit).mpr
+  simp only
+  omega
+
 theorem placed {policy : Policy} {cap n : Nat} {s : State} {fence : Bool} {p : Placement}
     (h : place policy cap s n fence = some p) :
     s.written < p.next ∧ p.next < s.read + cap ∧ p.next < 2^64 := by

@@ -52,8 +52,9 @@ make -C step1 dry-test          # dry server with the one-launch step on a stand
 
 The server's blob search path is `BLOB_DIRS` in `Makefile`.
 
-The device server refuses nonzero `--par-enqueue`. Parallel enqueue is
-available only with fake KFD. Rebuild clients for the
+`--par-enqueue 1` fills the four GPUs' queues from four threads when every
+queue has room for the whole step, and from one thread otherwise. It is off
+by default. Rebuild clients for the
 [64-bit restore handles](../../../../../serving/README.md#migration-for-restore-handles).
 Restoring a KV page does not restore a service after a queue fault.
 The [verification scope](../../../../../docs/VERIFICATION.md#scope-and-follow-up-prs)

@@ -136,7 +136,9 @@ static int step(U n, U seed, U width, U it, int bad_rank, int expect_ok) {
     }
     if (dsv41_text_prepare(&cfg, req, n, seed, parity, &x.t)) { printf("  prepare failed\n"); return -1; }
     const char *why = "";
-    const uint32_t f0 = fake_n;
+    const uint32_t f0 = fake_n, k0 = fake_kicks;
+    const uint64_t p0 = e.par_steps;
+    fake_full = e.par_enqueue && it % 3 == 2;   /* no room: the calling thread fills the queues */
     if (dsv41_engine_text_step(&e, &x, &why)) { printf("  text step: %s\n", why); index_diag(); return -1; }
     CHECK(fake_n > f0, "no launches");
     /* every GPU's queue holds exactly its rank's active launches in plan order (serial and parallel enqueue) */
@@ -154,6 +156,7 @@ static int step(U n, U seed, U width, U it, int bad_rank, int expect_ok) {
                    (first ? z->sys != 1 : e.overlap ? z->sys == 1 : z->sys != 0);
             first = 0; ++nq;
         }
+        CHECK(!e.par_enqueue || fake_room_n == nq, "GPU %d: asked for %u packets, wrote %u", r, fake_room_n, nq);
         uint32_t rbq = 0;   /* then only the readback copy (staging on), nothing else on this GPU */
         for (; q < fake_n; ++q)
             if (fake_log[q].gpu == r) {
@@ -162,6 +165,8 @@ static int step(U n, U seed, U width, U it, int bad_rank, int expect_ok) {
             }
         CHECK(!bad && nq && rbq == (e.rb_stage[0] != NULL), "GPU %d queue differs from its rank's launches (%u matched, readback %u)", r, nq, rbq);
     }
+    CHECK(e.par_steps - p0 == (uint64_t)(e.par_enqueue && !fake_full), "parallel fill with%s room", fake_full ? "out" : "");
+    CHECK(fake_kicks - k0 == 1 && fake_kick_n[k0 % 64] == fake_n, "a kick before the last packet");
     /* kernarg diff copy: the device copy equals this step's build over every byte the plan uses */
     for (int r = 0; r < e.n_rank; ++r)
         CHECK(e.kshadow_used[r] && !memcmp(e.kargs[r], e.kshadow[r][e.kcur[r] ^ 1], e.kshadow_used[r]),
