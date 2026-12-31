@@ -1018,9 +1018,9 @@ _start:
     jae .pf_done
     mov esi, r13d
     sub esi, r12d
-    cmp esi, (8 * PF_C)
+    cmp esi, WS_PF_SUPER_MAX_TOKS
     jbe .pf_s_ok
-    mov esi, (8 * PF_C)
+    mov esi, WS_PF_SUPER_MAX_TOKS
 .pf_s_ok:
     mov rdi, [tok_hist]
     mov edx, r12d

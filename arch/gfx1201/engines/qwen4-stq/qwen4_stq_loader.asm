@@ -304,6 +304,7 @@ global g_ws_mode
 global g_ws_pool_a_bytes
 global g_ws_pool_b_bytes
 global g_ws_host_ids
+global g_ws_can_lookahead
 
 g_layers:               resb Q4_TOTAL_LAYERS * Q4StqLayer_size
 g_vram_weights_bytes:   resq 1
@@ -393,7 +394,10 @@ g_ws_mode:              resd 1
 g_ws_no_promote:        resd 1
 g_ws_explicit_mode:     resd 1
 g_ws_copy_inited:       resd 1
-g_ws_pad0:              resd 1
+g_ws_can_lookahead:     resd 1
+g_ws_pend_n:            resd 1
+g_ws_hot_cap:           resd 1
+g_ws_last_io_seq:       resq 1
 g_ws_slot_bytes:        resq 1
 g_ws_total_exp_bytes:   resq 1
 g_ws_pool_a_bytes:      resq 1
@@ -407,6 +411,7 @@ g_ws_host_ids:          resq 1
 ws_descs_tmp:           resq 1
 ws_stage_buf:           resq 1
 g_ws_layer_fds:         resd Q4_N_LAYER
+g_ws_pend_ids:          resd Q4_N_EXPERT
 
 ; Scratch buffers
 path_buf:               resb 1024
@@ -428,6 +433,12 @@ global qwen4_stq_spec1_params
 global qwen4_stq_ws_init_copy
 global qwen4_stq_ws_resolve_layer
 global qwen4_stq_ws_unpin_layer
+global qwen4_stq_ws_unpin_pending
+global qwen4_stq_ws_defer_unpin
+global qwen4_stq_ws_prefetch_all_layer
+global qwen4_stq_ws_wait_all_layer
+global qwen4_stq_ws_unpin_all_layer
+global qwen4_stq_ws_touch_hot_layer
 global qwen4_stq_ws_get_stats
 global qwen4_stq_ws_fini
 
@@ -5002,6 +5013,41 @@ setup_ws_engine:
 .pa_done:
     mov [rsp + 148], r14d
 
+    ; Enable 2-layer prefill lookahead when pools hold >= 2 layers (512 experts)
+    mov dword [g_ws_can_lookahead], 0
+    mov dword [g_ws_pend_n], 0
+    mov qword [g_ws_last_io_seq], -1
+    cmp r13d, (2 * Q4_N_EXPERT)
+    jb .la_done
+    cmp dword [g_ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .la_yes
+    cmp r14d, (2 * Q4_N_EXPERT)
+    jb .la_done
+.la_yes:
+    mov dword [g_ws_can_lookahead], 1
+.la_done:
+    ; Cap per-layer hot-expert SLRU promotion to min(64, max(16, (target_slots*3/4)/40))
+    ; so all 40 layers fit inside the 75% protected segment without evicting early layers.
+    mov eax, r14d
+    cmp dword [g_ws_mode], WS_MODE_SSD_TO_UNIFIED
+    jne .hc_slots
+    mov eax, r13d
+.hc_slots:
+    lea eax, [eax + eax * 2]        ; slots * 3
+    shr eax, 2                      ; prot_cap = slots * 3 / 4
+    xor edx, edx
+    mov ecx, Q4_N_LAYER
+    div ecx                         ; prot_cap / 40
+    cmp eax, 64
+    jbe .hc_lo
+    mov eax, 64
+.hc_lo:
+    cmp eax, 16
+    jae .hc_st
+    mov eax, 16
+.hc_st:
+    mov [g_ws_hot_cap], eax
+
     ; Allocate Pool B (0xA0000002 MTYPE_NC cached GTT / Unified RAM)
     mov rdi, [g_ws_pool_b_bytes]
     mov esi, KFD_ALLOC_POOL_B
@@ -5260,7 +5306,7 @@ qwen4_stq_ws_init_copy:
     sub rsp, 8
     mov rsi, rdi
     lea rdi, [g_ws_copy]
-    mov edx, 3                      ; wgs_shift = 3 (8 WGs/job)
+    mov edx, 2                      ; wgs_shift = 2 (4 WGs/job: avoids Queue #1 CU starvation)
     call ws_kfd_copy_init
     test eax, eax
     js .err
@@ -5272,11 +5318,32 @@ qwen4_stq_ws_init_copy:
     mov rdi, 0x5136
     jmp loader_fatal
 
+; Internal: ws_check_need_gl2() -> eax (1 if SSD or Queue #2 copy advanced since last GL2 inv)
+ws_check_need_gl2:
+    push rbx
+    mov rbx, [g_ws + WsEngine.stats + WsStats.ssd_reads]
+    cmp dword [g_ws_copy_inited], 0
+    je .no_cp
+    lea rdi, [g_ws_copy]
+    call ws_kfd_copy_done
+    add rbx, rax
+.no_cp:
+    xor eax, eax
+    cmp rbx, [g_ws_last_io_seq]
+    je .done
+    mov [g_ws_last_io_seq], rbx
+    mov eax, 1
+.done:
+    pop rbx
+    ret
+
 ; ============================================================================
-; qwen4_stq_ws_resolve_layer(edi = layer_idx, rsi = rec_ids_u32, edx = n_uniq, ecx = flags)
-; Prefetches & waits for n_uniq experts via WsEngine and patches Q4ExpDesc[e].{g,u,d}_tr.
+; qwen4_stq_ws_resolve_layer(edi = layer_idx, rsi = rec_ids_u32, edx = n_uniq, ecx = flags) -> eax
+; Prefetches & waits for n_uniq experts via WsEngine, patches Q4ExpDesc[e].{g,u,d}_tr,
+; and returns 1 if GL2 invalidation (bar=3) is required, else 0.
 ; ============================================================================
 qwen4_stq_ws_resolve_layer:
+    xor eax, eax
     test edx, edx
     jz .empty
     push rbx
@@ -5333,6 +5400,7 @@ qwen4_stq_ws_resolve_layer:
     jmp .patch_lp
 .patch_done:
     sfence
+    call ws_check_need_gl2
     add rsp, (Q4_N_EXPERT * 8 + 8)
     pop r15
     pop r14
@@ -5363,6 +5431,243 @@ qwen4_stq_ws_unpin_layer:
     ret
 
 ; ============================================================================
+; qwen4_stq_ws_unpin_pending() - Releases deferred layer pins after GPU sync
+; ============================================================================
+qwen4_stq_ws_unpin_pending:
+    mov edx, [g_ws_pend_n]
+    test edx, edx
+    jz .ret
+    mov dword [g_ws_pend_n], 0
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_pend_ids]
+    jmp ws_unpin_batch
+.ret:
+    ret
+
+; ============================================================================
+; qwen4_stq_ws_defer_unpin(rdi = rec_ids_u32, esi = n_uniq)
+; Saves active layer expert IDs to unpin at the next GPU sync boundary.
+; ============================================================================
+qwen4_stq_ws_defer_unpin:
+    test esi, esi
+    jz .ret
+    cmp esi, Q4_N_EXPERT
+    jbe .cnt_ok
+    mov esi, Q4_N_EXPERT
+.cnt_ok:
+    mov [g_ws_pend_n], esi
+    mov ecx, esi
+    mov rsi, rdi
+    lea rdi, [g_ws_pend_ids]
+    rep movsd
+.ret:
+    ret
+
+; ============================================================================
+; qwen4_stq_ws_prefetch_all_layer(edi = layer_idx, esi = flags)
+; Queues async SSD / Queue #2 H2D prefetch for all 256 experts of a layer.
+; ============================================================================
+qwen4_stq_ws_prefetch_all_layer:
+    push rbx
+    sub rsp, (Q4_N_EXPERT * 4)      ; 1024 B (16B aligned with 1 push)
+    mov eax, edi
+    shl eax, 8
+    xor ecx, ecx
+.fill:
+    lea edx, [eax + ecx]
+    mov [rsp + rcx * 4], edx
+    inc ecx
+    cmp ecx, Q4_N_EXPERT
+    jb .fill
+    lea rdi, [g_ws]
+    mov rbx, rsp
+    mov ecx, esi                    ; flags
+    mov rsi, rbx
+    mov edx, Q4_N_EXPERT
+    call ws_prefetch_batch
+    test eax, eax
+    js .err
+    add rsp, (Q4_N_EXPERT * 4)
+    pop rbx
+    ret
+.err:
+    mov rdi, 0x5139
+    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_ws_wait_all_layer(edi = layer_idx, esi = flags) -> eax (need_gl2)
+; Waits for all 256 experts of a layer, patches Q4ExpDesc[0..255], returns need_gl2.
+; ============================================================================
+qwen4_stq_ws_wait_all_layer:
+    push rbx
+    push r12
+    push r13
+    sub rsp, (Q4_N_EXPERT * 4 + Q4_N_EXPERT * 8) ; 3072 B (16B aligned with 3 pushes)
+    mov r12d, edi                   ; layer_idx
+    mov r13d, esi                   ; flags
+    mov eax, edi
+    shl eax, 8
+    xor ecx, ecx
+.fill:
+    lea edx, [eax + ecx]
+    mov [rsp + rcx * 4], edx
+    inc ecx
+    cmp ecx, Q4_N_EXPERT
+    jb .fill
+
+    lea rdi, [g_ws]
+    mov rsi, rsp
+    mov edx, Q4_N_EXPERT
+    mov ecx, r13d
+    lea r8, [rsp + Q4_N_EXPERT * 4] ; vas[256]
+    call ws_wait_batch
+    test eax, eax
+    js .err
+
+    imul rax, r12, Q4StqLayer_size
+    mov rbx, [g_layers + rax + Q4StqLayer.exp_table_va]
+    lea rsi, [rsp + Q4_N_EXPERT * 4]
+    xor ecx, ecx
+.patch:
+    imul rdx, rcx, Q4ExpDesc_size
+    lea rdx, [rbx + rdx]
+    mov r8, [rsi + rcx * 8]
+    mov [rdx + Q4ExpDesc.g_tr], r8
+    mov r9d, [rdx + Q4ExpDesc.g_n]
+    mov r10d, [rdx + Q4ExpDesc.u_n]
+    shl r9, 13
+    lea r11, [r8 + r9]
+    mov [rdx + Q4ExpDesc.u_tr], r11
+    shl r10, 13
+    add r11, r10
+    mov [rdx + Q4ExpDesc.d_tr], r11
+    inc ecx
+    cmp ecx, Q4_N_EXPERT
+    jb .patch
+    sfence
+    call ws_check_need_gl2
+
+    add rsp, (Q4_N_EXPERT * 4 + Q4_N_EXPERT * 8)
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.err:
+    mov rdi, 0x513A
+    jmp loader_fatal
+
+; ============================================================================
+; qwen4_stq_ws_unpin_all_layer(edi = layer_idx)
+; ============================================================================
+qwen4_stq_ws_unpin_all_layer:
+    sub rsp, (Q4_N_EXPERT * 4 + 8)  ; 1032 B (16B aligned)
+    mov eax, edi
+    shl eax, 8
+    xor ecx, ecx
+.fill:
+    lea edx, [eax + ecx]
+    mov [rsp + rcx * 4], edx
+    inc ecx
+    cmp ecx, Q4_N_EXPERT
+    jb .fill
+    lea rdi, [g_ws]
+    mov rsi, rsp
+    mov edx, Q4_N_EXPERT
+    call ws_unpin_batch
+    add rsp, (Q4_N_EXPERT * 4 + 8)
+    ret
+
+; ============================================================================
+; qwen4_stq_ws_touch_hot_layer(edi = layer_idx, esi = n_pairs)
+; Promotes the hottest resident experts (>= 1.5x mean frequency, max 64) of
+; layer_idx from SLRU probationary -> protected using g_ws_host_ids[0..n_pairs-1].
+; Must be called right after qwen4_stq_ws_unpin_all_layer (0 SSD / 0 H2D I/O).
+; ============================================================================
+qwen4_stq_ws_touch_hot_layer:
+    test esi, esi
+    jz .th_empty
+    push rbx
+    push r12
+    push r13
+    ; Stack: [0..511]=u16 cnt[256], [512..767]=u32 hot_ids[64] (768 B, 16B aligned w/ 3 pushes)
+    sub rsp, 768
+    mov r12d, edi                   ; layer_idx
+    mov r13d, esi                   ; n_pairs
+
+    ; Zero cnt[256]
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 64
+    rep stosq
+
+    ; Histogram g_ws_host_ids[0..n_pairs-1]
+    mov r8, [g_ws_host_ids]
+    xor ecx, ecx
+.th_hist:
+    cmp ecx, r13d
+    jae .th_thresh
+    mov eax, [r8 + rcx * 4]
+    cmp eax, Q4_N_EXPERT
+    jae .th_h_nx
+    inc word [rsp + rax * 2]
+.th_h_nx:
+    inc ecx
+    jmp .th_hist
+
+.th_thresh:
+    ; thresh = max(2, (n_pairs * 3) >> 9)  (~1.5x mean count across 256 experts)
+    lea ebx, [r13d + r13d * 2]
+    shr ebx, 9
+    cmp ebx, 2
+    jae .th_col
+    mov ebx, 2
+
+.th_col:
+    mov r9d, r12d
+    shl r9d, 8
+    mov r10d, [g_ws_hot_cap]
+    xor ecx, ecx                    ; e = 0..255
+    xor edx, edx                    ; n_hot = 0
+.th_col_lp:
+    cmp ecx, Q4_N_EXPERT
+    jae .th_fire
+    cmp edx, r10d
+    jae .th_fire
+    movzx eax, word [rsp + rcx * 2]
+    cmp eax, ebx
+    jb .th_c_nx
+    lea eax, [r9d + ecx]
+    mov [rsp + 512 + rdx * 4], eax
+    inc edx
+.th_c_nx:
+    inc ecx
+    jmp .th_col_lp
+
+.th_fire:
+    test edx, edx
+    jz .th_done
+    mov ebx, edx                    ; save n_hot
+    lea rdi, [g_ws]
+    lea rsi, [rsp + 512]
+    mov edx, ebx
+    mov ecx, (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_NO_PROMOTE)
+    call ws_prefetch_batch
+    test eax, eax
+    js .th_done
+    lea rdi, [g_ws]
+    lea rsi, [rsp + 512]
+    mov edx, ebx
+    call ws_unpin_batch
+
+.th_done:
+    add rsp, 768
+    pop r13
+    pop r12
+    pop rbx
+.th_empty:
+    ret
+
+; ============================================================================
 ; qwen4_stq_ws_get_stats(rdi = WsStats* out)
 ; ============================================================================
 qwen4_stq_ws_get_stats:
@@ -5377,6 +5682,7 @@ qwen4_stq_ws_fini:
     cmp dword [g_ws_active], 0
     je .ret
     push rbx
+    call qwen4_stq_ws_unpin_pending
     lea rdi, [g_ws]
     call ws_destroy
     cmp dword [g_ws_copy_inited], 0

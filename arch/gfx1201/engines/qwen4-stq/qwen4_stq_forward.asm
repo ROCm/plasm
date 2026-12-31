@@ -49,7 +49,8 @@ extern qwen4_stq_ple_lookup_batch
 extern qwen4_stq_spec1_params
 extern qwen4_stq_ws_init_copy
 extern qwen4_stq_ws_resolve_layer
-extern qwen4_stq_ws_unpin_layer
+extern qwen4_stq_ws_unpin_pending
+extern qwen4_stq_ws_defer_unpin
 
 extern g_ws_active
 extern g_ws_no_promote
@@ -691,6 +692,12 @@ qwen4_stq_reset_state:
     xor eax, eax
     mov rcx, ST_SLOT_STRIDE / 8
     rep stosq
+    cmp dword [g_ws_active], 0
+    je .done_rst
+    sub rsp, 8
+    call qwen4_stq_ws_unpin_pending
+    add rsp, 8
+.done_rst:
     ret
 
 ; ============================================================================
@@ -1286,9 +1293,10 @@ run_moe_pair1:
     push r12
     push r13
     push r14
-    sub rsp, 280                    ; [rsp+0..255]=ws_rec_ids[64], [rsp+256]=overlap_shexp_dn, [rsp+264]=ws_n_uniq
+    sub rsp, 280                    ; [rsp+0..255]=ws_rec_ids[64], [rsp+256]=overlap_shexp_dn, [rsp+264]=ws_n_uniq, [rsp+268]=ws_need_gl2
     mov [rsp + 256], rcx
     mov dword [rsp + 264], 0
+    mov dword [rsp + 268], 0
     mov r12d, edi                   ; n_tok
     mov r13d, esi                   ; max_u (8 for B=1, 32 for B=4)
     mov r14d, edx                   ; split_u (1 or 4)
@@ -1300,7 +1308,8 @@ run_moe_pair1:
     cmp dword [r15 + Q4StqLayer.is_mtp], 0
     jne .moe_gather
 
-    ; Streaming path: copy ACT_UNIQ_IDS[0..max_u-1] to coherent host GTT, sync, resolve via WsEngine
+    ; Streaming path: copy ACT_UNIQ_IDS to coherent host GTT, sync (drains L-1 MoE + L router),
+    ; reset kernarg ring, release L-1 deferred pins, then resolve L experts via WsEngine.
     mov ebp, 1
     ALLOC_KA r9
     mov rax, [g_ws_host_ids]
@@ -1310,6 +1319,8 @@ run_moe_pair1:
     mov [r9 + 0x10], r13d           ; N_dwords (8 or 32, multiple of 4)
     ENQ KID_COPY_F32, 256, 256, 0, 1
     call qwen4_stq_sync_checked
+    call qwen4_stq_reset_ka
+    call qwen4_stq_ws_unpin_pending
 
     ; Collect valid unique expert IDs (< 256) into rec_ids[0..n_uniq-1]
     mov r8, [g_ws_host_ids]
@@ -1342,6 +1353,7 @@ run_moe_pair1:
     mov edi, [r15 + Q4StqLayer.layer_idx]
     mov rsi, rsp
     call qwen4_stq_ws_resolve_layer
+    mov [rsp + 268], eax
 
 .moe_gather:
     ; 1. Gather per-unique-expert pointers & rates on GPU
@@ -1413,12 +1425,12 @@ run_moe_pair1:
     mov [r9 + 0x74], eax
     mov dword [r9 + 0x78], 0        ; swiglu_limit = 0.0f (unclamped)
     mov dword [r9 + 0x7C], 0
-    ; grid_x = max_u * (512 / 128) * 256 = max_u * 1024; bar=3 (GL2_ONLY) when streaming
+    ; grid_x = max_u * (512 / 128) * 256 = max_u * 1024; bar=3 (GL2_ONLY) only when I/O advanced
     mov eax, r13d
     shl eax, 10
     mov r10d, 1
-    test ebp, ebp
-    jz .gu_bar_ok
+    cmp dword [rsp + 268], 0
+    je .gu_bar_ok
     mov r10d, 3
 .gu_bar_ok:
     ENQ KID_STQ_PAIR1_GU, eax, 256, 4096, r10d
@@ -1538,17 +1550,15 @@ run_moe_pair1:
     mov r8,  [r15 + Q4StqLayer.shd_svh]
     CALL_SPEC1 rdi, rsi, rdx, rcx, r8, Q4_N_EMBD, Q4_N_FF_SHEXP, 8192, r12, rax, 1, r10
 .done_shexp:
-    ; Streaming mode: wait for GPU reads to complete before unpinning Pool A/B slots
+    ; Streaming mode: defer unpin to next layer's router sync (0 post-MoE drains) and kick GPU
     test ebp, ebp
     jz .done
     mov esi, [rsp + 264]
     test esi, esi
     jz .done
-    call qwen4_stq_sync_checked
     mov rdi, rsp
-    mov esi, [rsp + 264]
-    call qwen4_stq_ws_unpin_layer
-    call qwen4_stq_reset_ka
+    call qwen4_stq_ws_defer_unpin
+    call kfd_kick
 .done:
     PROF_ACC PROF_DEC_MOE_DN, 1
     add rsp, 280
@@ -2112,6 +2122,10 @@ qwen4_stq_forward_b1:
     call kfd_sync
     test eax, eax
     js kfd_batch_abort
+    cmp dword [g_ws_active], 0
+    je .b1_ws_done
+    call qwen4_stq_ws_unpin_pending
+.b1_ws_done:
 
     xor eax, eax
     cmp qword [rsp], 0
@@ -3013,6 +3027,10 @@ qwen4_stq_verify_b4:
     call kfd_sync
     test eax, eax
     js kfd_batch_abort
+    cmp dword [g_ws_active], 0
+    je .vfy_ws_done
+    call qwen4_stq_ws_unpin_pending
+.vfy_ws_done:
     PROF_ACC PROF_DEC_LM_HEAD, 0
 
     ; Copy n_tok predicted token IDs to out_preds

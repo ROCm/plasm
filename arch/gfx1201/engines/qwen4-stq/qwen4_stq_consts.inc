@@ -112,6 +112,8 @@
 %define PF_C                    256
 %endif
 %define PF_U_MAX                384         ; max expert buckets (256 + 512*8/64 + margin)
+%define WS_PF_SUPER_CHUNKS      16          ; 16 x 256 = 4096 tokens per streaming super-batch
+%define WS_PF_SUPER_MAX_TOKS    (WS_PF_SUPER_CHUNKS * PF_C)
 
 ; --- Per-Expert STQ Descriptor (96 bytes in VRAM, 256 per layer = 24 KiB) ---
 struc Q4ExpDesc

@@ -139,8 +139,6 @@ default rel
 %define PFH_PLE                 PF_ALIGN((PF_C + 1) * 8192)
 %define PF_HOST_SIZE            (PFH_PLE + PF_ALIGN(PF_C * 8192))
 %define PF_GDN_LDS              20736
-%define WS_PF_SUPER_CHUNKS      8
-%define WS_PF_SUPER_MAX_TOKS    (WS_PF_SUPER_CHUNKS * PF_C)
 %define WS_PF_CHUNK_HC_BYTES    (PF_C * PFS_RES_HC)
 %define WS_PF_CHUNK_PLE_BYTES   (PF_C * 8192)
 %define WS_PF_SUPER_HC_BYTES    (WS_PF_SUPER_CHUNKS * WS_PF_CHUNK_HC_BYTES)
@@ -165,13 +163,19 @@ extern qwen4_stq_reset_ka
 extern qwen4_stq_prof_mark
 extern qwen4_stq_prof_acc
 extern qwen4_stq_ws_resolve_layer
-extern qwen4_stq_ws_unpin_layer
+extern qwen4_stq_ws_unpin_pending
+extern qwen4_stq_ws_defer_unpin
+extern qwen4_stq_ws_prefetch_all_layer
+extern qwen4_stq_ws_wait_all_layer
+extern qwen4_stq_ws_unpin_all_layer
+extern qwen4_stq_ws_touch_hot_layer
 extern g_profile
 extern g_opt_mtp
 extern g_ws_active
 extern g_ws_mode
 extern g_ws_no_promote
 extern g_ws_host_ids
+extern g_ws_can_lookahead
 
 extern g_layers
 extern g_ple_key
@@ -229,6 +233,8 @@ pf_pos0:        resd 1
 pf_nprompt:     resd 1
 pf_m:           resd 1
 pf_final:       resd 1
+pf_ws_layer_ready: resd 1
+pf_ws_need_gl2: resd 1
 
 ; Scratch args for pf_spec1_wmma
 pfs_y:          resq 1
@@ -1238,9 +1244,11 @@ pf_ffn_block:
     GRID_ROWS 256
     PF_ENQ KID_MOE_ROUTER, edx, 256, 3072, 1
 
-    ; Streaming path: copy PFA_TOPK_IDS to coherent host GTT, dedup & resolve experts via WsEngine
+    ; Skip per-chunk resolve when pf_ws_layer_ready is set by qwen4_stq_prefill_super
     cmp dword [g_ws_active], 0
     je .pf_moe_prep
+    cmp dword [pf_ws_layer_ready], 0
+    jne .pf_moe_prep
 
     PF_KA r9
     mov rax, [g_ws_host_ids]
@@ -1255,6 +1263,7 @@ pf_ffn_block:
     shl edx, 8                      ; ceil((n_pairs / 4) / 256) * 256
     PF_ENQ KID_COPY_F32, edx, 256, 0, 1
     call pf_sync
+    call qwen4_stq_ws_unpin_pending
 
     ; Zero seen[256] bitmap
     lea rdi, [rsp + 1024]
@@ -1297,6 +1306,7 @@ pf_ffn_block:
     mov edi, [r15 + Q4StqLayer.layer_idx]
     mov rsi, rsp
     call qwen4_stq_ws_resolve_layer
+    mov [pf_ws_need_gl2], eax
 
 .pf_moe_prep:
     ; 4. k_q4stq_pf_moe_prep -> deduplicated <=64-tok expert worklists & ptr arrays
@@ -1387,7 +1397,10 @@ pf_ffn_block:
     mov r10d, 1
     cmp dword [g_ws_active], 0
     je .pf_gu_bar_ok
-    mov r10d, 3                     ; GL2_ONLY invalidation for streamed Pool A/B slots
+    cmp dword [pf_ws_need_gl2], 0
+    je .pf_gu_bar_ok
+    mov r10d, 3                     ; GL2_ONLY invalidation only when I/O advanced
+    mov dword [pf_ws_need_gl2], 0
 .pf_gu_bar_ok:
     PF_ENQ KID_PF_PAIR1_GU, (PF_U_MAX * (Q4_N_FF_EXP / 128) * 256), 256, 16384, r10d
     PF_PROF_ACC PROF_PF_MOE_GU, 1
@@ -1532,16 +1545,16 @@ pf_ffn_block:
     PF_ENQ KID_HC_COMBINE, edx, 256, 0, 1
     PF_PROF_ACC PROF_PF_HC, 1
 
-    ; Streaming mode: wait for GPU reads to complete before unpinning Pool A/B slots
+    ; Per-chunk streaming fallback: defer unpin to next layer's sync (no post-FFN drain)
     cmp dword [g_ws_active], 0
     je .pf_ffn_done
-    mov eax, [rsp + 1280]
-    test eax, eax
-    jz .pf_ffn_done
-    call pf_sync
-    mov rdi, rsp
+    cmp dword [pf_ws_layer_ready], 0
+    jne .pf_ffn_done
     mov esi, [rsp + 1280]
-    call qwen4_stq_ws_unpin_layer
+    test esi, esi
+    jz .pf_ffn_done
+    mov rdi, rsp
+    call qwen4_stq_ws_defer_unpin
 .pf_ffn_done:
     add rsp, 1296
     pop rbp
@@ -2247,10 +2260,12 @@ qwen4_stq_prefill_chunk:
     call pf_mtp_block
     PF_PROF_ACC PROF_PF_MTP, 1
 .no_mtp:
-    ; Non-final chunks return immediately after kfd_kick (when not profiling) so next chunk's host I/O overlaps
+    ; Non-final chunks return immediately after kfd_kick (when resident and not profiling)
     cmp dword [pf_final], 0
     jne .do_final_sync
     cmp dword [g_profile], 0
+    jne .do_final_sync
+    cmp dword [g_ws_active], 0
     jne .do_final_sync
     call kfd_kick
     mov dword [pf_gpu_inflight], 1
@@ -2260,6 +2275,10 @@ qwen4_stq_prefill_chunk:
 .do_final_sync:
     call pf_sync
     mov dword [pf_gpu_inflight], 0
+    cmp dword [g_ws_active], 0
+    je .chk_final_lm
+    call qwen4_stq_ws_unpin_pending
+.chk_final_lm:
 
     ; 6. On final chunk, run output HC mix + LM head + argmax on ACT_H_MTP -> first token
     xor eax, eax
@@ -2288,7 +2307,7 @@ qwen4_stq_prefill_chunk:
 
 ; ============================================================================
 ; qwen4_stq_prefill_super(rdi = tok_hist, esi = n_super, edx = pos0, ecx = n_prompt) -> eax
-; Layer-major streaming prefill across up to WS_PF_SUPER_CHUNKS (8) chunks of PF_C.
+; Layer-major streaming prefill across up to WS_PF_SUPER_CHUNKS (16) chunks of PF_C.
 ; Each layer's experts (<= 215 MiB) are loaded once and reused across all chunks
 ; in Pool A VRAM / Pool B RAM while preserving exact sequential token order.
 ; ============================================================================
@@ -2299,7 +2318,9 @@ qwen4_stq_prefill_super:
     push r13
     push r14
     push r15
-    sub rsp, 40                     ; [0]=n_super, [4]=super_pos0, [8]=n_chunks, [12]=is_final, [16]=c_idx, [20]=n_c, [24]=pos_c
+    ; [0]=n_super, [4]=super_pos0, [8]=n_chunks, [12]=is_final, [16]=c_idx, [20]=n_c,
+    ; [24]=pos_c, [28]=pf_ws_flags, [32]=use_layer_ws, [36]=cur_need_gl2, [40]=next_need_gl2
+    sub rsp, 56
     mov [pf_tok], rdi
     mov [rsp + 0], esi
     mov [rsp + 4], edx
@@ -2321,7 +2342,7 @@ qwen4_stq_prefill_super:
     mov ecx, PF_C
     xor edx, edx
     div ecx
-    mov [rsp + 8], eax              ; n_chunks (1..8)
+    mov [rsp + 8], eax              ; n_chunks (1..16)
 
     mov eax, [rsp + 4]
     add eax, [rsp + 0]
@@ -2331,6 +2352,7 @@ qwen4_stq_prefill_super:
     mov [rsp + 12], ecx             ; is_final
 
     ; 1. Fill all super-batch embeddings (+1 next token for MTP if not final)
+    PF_PROF_MARK
     mov r12d, [rsp + 0]             ; n_super
     cmp dword [rsp + 12], 0
     jne .sup_emb_cnt_ok
@@ -2339,7 +2361,7 @@ qwen4_stq_prefill_super:
     xor r14d, r14d
 .sup_emb_lp:
     cmp r14d, r12d
-    jae .sup_ple
+    jae .sup_emb_done
     mov rax, [pf_tok]
     mov ecx, [rsp + 4]
     add ecx, r14d
@@ -2350,6 +2372,8 @@ qwen4_stq_prefill_super:
     call qwen4_stq_embed_token
     inc r14d
     jmp .sup_emb_lp
+.sup_emb_done:
+    PF_PROF_ACC PROF_PF_EMBED, 0
 
 .sup_ple:
     cmp dword [g_has_ple], 0
@@ -2357,7 +2381,7 @@ qwen4_stq_prefill_super:
     xor r14d, r14d                  ; c = 0..n_chunks-1
 .sup_ple_lp:
     cmp r14d, [rsp + 8]
-    jae .sup_init_hc
+    jae .sup_ple_done
     mov eax, r14d
     imul eax, eax, PF_C
     mov edx, [rsp + 0]
@@ -2375,6 +2399,8 @@ qwen4_stq_prefill_super:
     call qwen4_stq_ple_lookup_batch
     inc r14d
     jmp .sup_ple_lp
+.sup_ple_done:
+    PF_PROF_ACC PROF_PF_PLE_IO, 0
 
 .sup_init_hc:
     cmp dword [pf_gpu_inflight], 0
@@ -2386,6 +2412,7 @@ qwen4_stq_prefill_super:
     call qwen4_stq_reset_ka
     mov dword [pf_ndisp], 0
 .sup_ka_ok:
+    PF_PROF_MARK
     ; Broadcast each chunk's embeddings into g_pf_super_hc[c]
     xor r14d, r14d
 .sup_ihc_lp:
@@ -2417,6 +2444,42 @@ qwen4_stq_prefill_super:
     jmp .sup_ihc_lp
 
 .sup_layers:
+    ; Hoist all-256 expert resolution to layer boundary when n_super >= 128 (~98%+ experts active)
+    mov dword [rsp + 32], 0         ; use_layer_ws = 0
+    mov dword [pf_ws_layer_ready], 0
+    mov dword [pf_ws_need_gl2], 0
+    cmp dword [rsp + 0], 128
+    jb .sup_l_begin
+
+    mov dword [rsp + 32], 1
+    mov dword [pf_ws_layer_ready], 1
+    ; Pick streaming flags:
+    ;   Mode 3 (Unified): 0 (Pool B MTYPE_NC)
+    ;   Mode 1 & Mode 2: FORCE_VRAM (keeps Pool A + Pool B populated unless --stream-promote 0)
+    xor eax, eax
+    cmp dword [g_ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .sup_fl_ok
+    cmp dword [g_ws_no_promote], 0
+    jne .sup_fl_noprom
+    mov eax, WS_FLAG_FORCE_VRAM
+    jmp .sup_fl_ok
+.sup_fl_noprom:
+    mov eax, (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_NO_PROMOTE)
+.sup_fl_ok:
+    mov [rsp + 28], eax
+
+    ; Prime Layer 0 before entering the layer loop (overlapped with INIT_HC on GPU)
+    call kfd_kick
+    xor edi, edi
+    mov esi, [rsp + 28]
+    call qwen4_stq_ws_prefetch_all_layer
+    xor edi, edi
+    mov esi, [rsp + 28]
+    call qwen4_stq_ws_wait_all_layer
+    mov [rsp + 36], eax             ; cur_need_gl2
+    PF_PROF_ACC PROF_PF_RTR_PREP, 0
+
+.sup_l_begin:
     ; 2. Layer-major loop: L = 0..39, inner chunk c = 0..n_chunks-1 (exact sequential order)
     mov rbx, [g_pf_bo]
     xor r15d, r15d                  ; L = 0..39
@@ -2424,11 +2487,16 @@ qwen4_stq_prefill_super:
     cmp r15d, Q4_N_LAYER
     jae .sup_after_layers
 
+    cmp dword [rsp + 32], 0
+    je .sup_l_go
+    mov eax, [rsp + 36]
+    mov [pf_ws_need_gl2], eax       ; chunk 0 uses bar=3 iff I/O advanced; chunks 1..N-1 use bar=1
+.sup_l_go:
     mov dword [rsp + 16], 0         ; c = 0
 .sup_c_lp:
     mov r14d, [rsp + 16]
     cmp r14d, [rsp + 8]
-    jae .sup_l_nx
+    jae .sup_l_end_chunks
 
     mov eax, r14d
     imul eax, eax, PF_C
@@ -2489,14 +2557,93 @@ qwen4_stq_prefill_super:
     shl edx, 8
     PF_ENQ KID_COPY_F32, edx, 256, 0, 1
 
+    ; On final super-batch's last chunk, piggyback PFA_TOPK_IDS -> host GTT (bar=0) for SLRU hot-touch
+    cmp dword [rsp + 32], 0
+    je .sup_c_nx
+    cmp dword [rsp + 12], 0
+    je .sup_c_nx
+    mov eax, [rsp + 8]
+    dec eax
+    cmp r14d, eax
+    jne .sup_c_nx
+    PF_KA r9
+    mov rax, [g_ws_host_ids]
+    mov [r9 + 0x00], rax
+    lea rax, [rbx + PFA_TOPK_IDS]
+    mov [r9 + 0x08], rax
+    mov eax, r12d
+    shl eax, 3                      ; n_pairs = last_n_c * 8
+    mov [r9 + 0x10], eax
+    lea edx, [eax + 1023]
+    shr edx, 10
+    shl edx, 8
+    PF_ENQ KID_COPY_F32, edx, 256, 0, 0
+
+.sup_c_nx:
     inc dword [rsp + 16]
     jmp .sup_c_lp
+
+.sup_l_end_chunks:
+    cmp dword [rsp + 32], 0
+    je .sup_l_nx
+
+    ; Kick all chunks of Layer L to GPU Queue #1, then overlap Layer L+1 Hop-1 SSD + Hop-2 H2D
+    call kfd_kick
+    lea eax, [r15d + 1]
+    cmp eax, Q4_N_LAYER
+    jae .sup_l_sync_unpin
+    cmp dword [g_ws_can_lookahead], 0
+    je .sup_l_sync_unpin
+
+    mov edi, eax
+    mov esi, [rsp + 28]
+    call qwen4_stq_ws_prefetch_all_layer
+    lea edi, [r15d + 1]
+    mov esi, [rsp + 28]
+    call qwen4_stq_ws_wait_all_layer
+    mov [rsp + 40], eax             ; next_need_gl2
+    PF_PROF_ACC PROF_PF_RTR_PREP, 0
+
+.sup_l_sync_unpin:
+    ; Finish Layer L on GPU Queue #1, reset kernarg ring, and release Layer L's 256 slots
+    call pf_sync
+    mov edi, r15d
+    call qwen4_stq_ws_unpin_all_layer
+
+    ; Promote final super-batch's hottest experts into SLRU protected segment (0 I/O)
+    cmp dword [rsp + 12], 0
+    je .sup_l_after_hot
+    mov esi, [rsp + 20]             ; last_n_c
+    shl esi, 3                      ; last_n_c * 8
+    mov edi, r15d
+    call qwen4_stq_ws_touch_hot_layer
+.sup_l_after_hot:
+
+    lea eax, [r15d + 1]
+    cmp eax, Q4_N_LAYER
+    jae .sup_l_nx
+    cmp dword [g_ws_can_lookahead], 0
+    jne .sup_l_take_next
+    ; Tiny pool (< 512 slots): fetch Layer L+1 after unpinning Layer L
+    mov edi, eax
+    mov esi, [rsp + 28]
+    call qwen4_stq_ws_prefetch_all_layer
+    lea edi, [r15d + 1]
+    mov esi, [rsp + 28]
+    call qwen4_stq_ws_wait_all_layer
+    mov [rsp + 36], eax
+    jmp .sup_l_nx
+.sup_l_take_next:
+    mov eax, [rsp + 40]
+    mov [rsp + 36], eax
 
 .sup_l_nx:
     inc r15d
     jmp .sup_l_lp
 
 .sup_after_layers:
+    mov dword [pf_ws_layer_ready], 0
+    mov dword [pf_ws_need_gl2], 0
     ; 3. On final super-batch, save last token's post-L39 hidden state -> ACT_H_MTP
     cmp dword [rsp + 12], 0
     je .sup_mtp
@@ -2530,7 +2677,7 @@ qwen4_stq_prefill_super:
 .sup_mtp_lp:
     mov r14d, [rsp + 16]
     cmp r14d, [rsp + 8]
-    jae .sup_finish
+    jae .sup_mtp_done
 
     mov eax, r14d
     imul eax, eax, PF_C
@@ -2580,22 +2727,29 @@ qwen4_stq_prefill_super:
 .sup_mtp_nx:
     inc dword [rsp + 16]
     jmp .sup_mtp_lp
+.sup_mtp_done:
+    PF_PROF_ACC PROF_PF_MTP, 1
 
 .sup_finish:
     mov rax, [g_pf_host_base]
     mov [g_pf_host], rax
     call pf_sync
     mov dword [pf_gpu_inflight], 0
+    call qwen4_stq_ws_unpin_pending
 
     xor eax, eax
     cmp dword [rsp + 12], 0
     je .sup_ret
+    PF_PROF_MARK
     mov rdi, [g_state]
     add rdi, ACT_H_MTP
     mov esi, 1
     call qwen4_stq_run_lm_head_from_hc
+    push rax
+    PF_PROF_ACC PROF_PF_LM_HEAD, 0
+    pop rax
 .sup_ret:
-    add rsp, 40
+    add rsp, 56
     pop r15
     pop r14
     pop r13
