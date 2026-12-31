@@ -16,7 +16,7 @@
 ;       the context-KV rings (DSP_RING_TOTAL_BYTES: 10 GiB at window 32768) and a coherent GTT
 ;       metadata block, builds a BF16 copy of the target's F32 tok_embeddings in GPU 0 VRAM
 ;       mapped to all GPUs over xGMI (4 GiB; HF casts the embedding to the draft's BF16), and
-;       loads the 9 drafter kernels from g_kern_dir (fallback build/). Call after ergo_cb_init.
+;       loads the drafter kernels from g_kern_dir (fallback build/). Call after ergo_cb_init.
 ;   void ergo_cb_dspark_capture(edi = layer, esi = M): tap capture from ergo_cb_forward
 ;   i32 ergo_cb_dspark_step_df(rdi = const CbDfArgs *): drop-in for ergo_cb_dflash2_step (the
 ;       serve layer's existing drafting flow); fills the DSpark extensions (taps, K = g_dsp_k,
@@ -96,7 +96,16 @@ default rel
 %define DSK_MARKOV_WMMA         11
 %define DSK_FINAL_NORM          12
 %define DSK_TRUNK_NORM          13
-%define DSK_COUNT               14
+%define DSK_COMMIT5_PROJ        14
+%define DSK_COMMIT5_RING        15
+%define DSK_COUNT               16
+
+%if DSP_N_LAYER != 5 || DSP_KV_PER_GPU != 2 || DSP_HIDDEN != 8192
+%error "Commit5 needs the five-layer TP4 drafter"
+%endif
+%if DSP_WS_X_F32 - DSP_WS_KV_OUT < (5 << 17) || DSP_WS_MLPART - DSP_WS_OPART < (5 << 21)
+%error "Commit5 scratch does not fit"
+%endif
 
 ; --dsp-attn2 (dsp_build_map)
 %define DSP_AT_WG               1024            ; attention workgroups a step, at most
@@ -153,12 +162,16 @@ dk_10: db 'k_dsp_attn_merge_bf16.bin',0
 dk_11: db 'k_dsp_markov_wmma.bin',0
 dk_12: db 'k_dsp_final_norm.bin',0
 dk_13: db 'k_dsp_trunk_norm.bin',0
+dk_14: db 'k_dsp_commit5_proj.bin',0
+dk_15: db 'k_dsp_commit5_ring.bin',0
 dk_07_hist: db 'k_cb_lmhead_topk_hist_ergo.bin',0
 align 8
-dsp_kname_tbl: dq dk_00, dk_01, dk_02, dk_03, dk_04, dk_05, dk_06, dk_07, dk_08, dk_09, dk_10, dk_11, dk_12, dk_13
+dsp_kname_tbl: dq dk_00, dk_01, dk_02, dk_03, dk_04, dk_05, dk_06, dk_07, dk_08, dk_09, dk_10, dk_11, dk_12, dk_13, dk_14, dk_15
 dsp_opt_tbl:   dq g_dsp_fast_markov, DSK_MARKOV_WMMA    ; switch, the image it needs
                dq g_dsp_lm_rows, DSK_FINAL_NORM
                dq g_dsp_fast_norm, DSK_TRUNK_NORM
+               dq g_dsp_commit5, DSK_COMMIT5_PROJ
+               dq g_dsp_commit5, DSK_COMMIT5_RING
                dq 0
 s_dsp_dir2:    db 'build/',0
 m_dsp_ok:      db 'DSPARK: drafter ready (5 layers, window ', DSP_WINDOW_TEXT, ', TP4)',10,0
@@ -206,6 +219,9 @@ section .data
 ; from a per-GPU VRAM mirror the host fills over the BAR (DSP_WS_SMD); 0: from the GTT block, over
 ; PCIe. --dsp-smd 0|1.
 g_dsp_smd_on:      dd 1
+; 1 batches TP4 KV commits of 1..64 rows. Cleared if either image is missing.
+global g_dsp_commit5
+g_dsp_commit5:     dd 1
 ; 1: context attention by k_dsp_attn_bf16 + k_dsp_attn_merge_bf16, 0: by k_dsp_gqa_splitkv + its merge. --dsp-attn2 0|1, read
 ; at init (loads the kernels) and at every step.
 global g_dsp_attn2
@@ -1269,6 +1285,95 @@ ergo_cb_dspark_step:
     mov     r8, [g_dsp_hidden_norm + rbx*8]
     mov     r9d, [rsp + L_NCTX]
     call    dsp_norm
+    cmp     dword [g_dsp_commit5], 0
+    je      .a4_single
+    cmp     dword [rsp + L_NCTX], 64
+    ja      .a4_single
+
+    ; All five KV projections share CTX_H. Build five 64-byte GEMM
+    ; records followed by five 80-byte RoPE records in the same allocation.
+    mov     edi, ebx
+    mov     esi, 5 * (64 + 80)
+    call    dsp_ka
+    mov     r13, rax
+    xor     r14d, r14d
+.c5_layer:
+    mov     edi, ebx
+    mov     esi, r14d
+    call    dsp_st_get_layer
+    mov     r15, rax
+    mov     rdi, r14
+    shl     rdi, 6
+    lea     rsi, [r14 + r14*4]
+    shl     rsi, 4
+    add     rdi, r13
+    lea     rsi, [r13 + 5*64 + rsi]
+    mov     eax, r14d
+    shl     eax, 17                     ; 64 * 512 F32 per layer
+    lea     rax, [rbp + DSP_WS_KV_OUT + rax]
+    mov     [rdi], rax
+    mov     [rsi + 0x18], rax
+    lea     rax, [rbp + DSP_WS_CTX_H_BF16]
+    mov     [rdi + 0x08], rax
+    mov     rax, [r15 + DSparkLayer.kv_proj]
+    mov     [rdi + 0x10], rax
+    mov     ecx, [rsp + L_NCTX]
+    mov     [rdi + 0x18], ecx
+    mov     dword [rdi + 0x1c], 512
+    mov     dword [rdi + 0x20], DSP_HIDDEN
+    ; Same split count and F32 sum order as cb_disp_gemm_bf16_opt
+    ; at N=512, M<=64. Four tiles already reach 256 WGs at split 8.
+    mov     r8d, 16
+    mov     eax, 8
+    cmp     ecx, 48
+    cmova   r8d, eax
+    mov     [rdi + 0x24], r8d
+    mov     eax, r14d
+    shl     eax, 21                     ; up to 16 partials of 128 KiB
+    lea     rax, [rbp + DSP_WS_OPART + rax]
+    mov     [rdi + 0x30], rax
+    mov     eax, r14d
+    shl     eax, 7                      ; 32 tile completion counters
+    lea     rax, [rbp + DSP_WS_C5_DONE + rax]
+    mov     [rdi + 0x38], rax
+    mov     rax, [r15 + DSparkLayer.k_ring]
+    mov     [rsi + 0x08], rax
+    mov     rax, [r15 + DSparkLayer.v_ring]
+    mov     [rsi + 0x10], rax
+    mov     rax, [r15 + DSparkLayer.q_norm]
+    mov     [rsi + 0x20], rax
+    mov     rax, [r15 + DSparkLayer.k_norm]
+    mov     [rsi + 0x28], rax
+    SMB_RDX
+    add     rdx, DSP_SM_CTX_META
+    mov     [rsi + 0x30], rdx
+    mov     [rsi + 0x38], ecx
+    mov     dword [rsi + 0x40], DSP_KV_PER_GPU
+    mov     dword [rsi + 0x44], DSP_RING_STRIDE
+    inc     r14d
+    cmp     r14d, DSP_N_LAYER
+    jb      .c5_layer
+    DTAG    4
+    add     ecx, 15
+    shr     ecx, 4
+    imul    ecx, r8d
+    imul    ecx, 5 * 8 * 32
+    mov     edi, ebx
+    mov     esi, DSK_COMMIT5_PROJ
+    mov     rdx, r13
+    mov     r8d, 32
+    mov     r9d, 34560
+    call    dsp_enq
+    DTAG    5
+    mov     edi, ebx
+    mov     esi, DSK_COMMIT5_RING
+    lea     rdx, [r13 + 5 * 64]
+    imul    ecx, [rsp + L_NCTX], 5 * 4 * 32
+    mov     r8d, 32
+    xor     r9d, r9d
+    call    dsp_enq
+    jmp     .a4_next_g
+.a4_single:
     xor     r14d, r14d
 .a4_l:
     cmp     r14d, DSP_N_LAYER

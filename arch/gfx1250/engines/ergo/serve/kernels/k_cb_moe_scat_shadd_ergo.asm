@@ -243,6 +243,7 @@ _code:
     R4_V_MUL_F32_E32     16, 60, 16
     R4_V_ADD_F32_E32     16, S_EPS, 16
     R4_V_RSQ_F32_E32     16, R_VSRC(16)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     SQ(_r), S_WT(_r), 16
     G1250_S_WAIT_ALU     0x0f9f
     %assign _r _r + 1

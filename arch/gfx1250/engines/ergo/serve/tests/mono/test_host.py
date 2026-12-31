@@ -19,6 +19,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGES = 66560
+N_FLAGS = 4 * 32 * 2112  # CB_MOE_FLAGS
 NAMES = ("ergo_mono", "ergo_mono_cut")
 bad = []
 n_checks = 0
@@ -124,11 +125,14 @@ class Run:
         if r.returncode:
             sys.exit(f"harness: exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
         steps, dumps, cur, dump = [], [], None, None
+        self.counts = []
         self.allocs = []
         for line in r.stdout.split("\n"):
             f = line.split(" ")
             if line.startswith("M "):
                 self.allocs.append((int(f[1], 16), int(f[2], 16)))
+            elif line.startswith("C "):
+                self.counts.append(int(f[1]))
             elif line == "B":
                 cur = Step()
             elif cur and line.startswith("P "):
@@ -448,7 +452,11 @@ def main():
     r = Run(host, kd)
     r.set(ergo_mono=64, ergo_cb_debug_layers=3)
     r.step(base)
-    check(not mono_packets(r.go()[0][0], 0), "gate 'debug layers'")
+    st = r.go()[0][0]  # layer 0 takes today's kernels, 1 and 2 the monokernel
+    check(
+        all(len(mono_packets(st, g)) == 2 for g in range(4)),
+        f"debug layers: {[len(mono_packets(st, g)) for g in range(4)]} mono packets, not 2 a GPU",
+    )
 
     # ---- 3. cuts, layer types, images
     nopush = {
@@ -613,6 +621,33 @@ def main():
         [s.end["seq"] for s in steps] == [0, 63, 63, 126, 126, 189] and steps[-1].end["fills"] == 1,
         f"alternating: {[s.end['seq'] for s in steps]}",
     )
+
+    # ---- 6. the flags' counter of the barrier-free expert passes starts again before it wraps, with cleared flags
+    def ups(st, g):
+        return [struct.unpack_from("<QI", p["ka"], 80) for p in st.pk[g] if "_moe_up_" in p["name"]]
+
+    r = Run(host, kd)
+    r.step(base)
+    flags = [ups(r.go()[0][0], g)[0][0] for g in range(4)]
+    r = Run(host, kd)
+    r.step(base)
+    r.cmds.append(f"epoch {0xFFFEFFF0}")
+    r.cmds += [f"fill {f:x} {N_FLAGS} 7" for f in flags]
+    r.step(base)
+    r.cmds += [f"count {f:x} {N_FLAGS}" for f in flags]
+    r.step(base)
+    r.cmds += [f"count {f:x} {N_FLAGS}" for f in flags]
+    r.step(base)
+    steps = r.go()[0]
+    for g in range(4):
+        got = [ups(s, g) for s in steps]
+        want = [range(1, 64), range(0xFFFEFFF1, 0xFFFF0030), range(1, 64), range(64, 127)]
+        check(
+            [[e for _, e in x] for x in got] == [list(w) for w in want],
+            f"flag counter of GPU {g}: {[(x[0][1], x[-1][1]) for x in got if x]}",
+        )
+        check(all(f == flags[g] for x in got for f, _ in x), f"flags of GPU {g} stay where they are")
+    check(r.counts == [N_FLAGS] * 4 + [0] * 4, f"flags kept until the restart, then cleared: {r.counts}")
 
     print(f"{n_checks} checks, {len(bad)} failed")
     if not a.work:

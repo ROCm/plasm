@@ -295,6 +295,7 @@ G1250_KERNEL_DESC_FULL 128, 0, AR_KARG, 0xe00f000e, 0x00000084, 0x000003F0, 0x04
     R4_V_RSQ_F32_E32     (VF + _p), R_VSRC(VF + _p)
     %assign _p _p + 1
     %endrep
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     STAMP 3
     %assign _p 0
     %rep NRT

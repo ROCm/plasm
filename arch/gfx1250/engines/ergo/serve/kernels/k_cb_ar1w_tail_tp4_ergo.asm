@@ -449,6 +449,7 @@ G1250_KERNEL_DESC_FULL 0, 0, AR_KARG, 0xe00f0007, 0x00000084, 0x00000100, 0x0408
     R4_V_MUL_F32_LIT     VI, 0x39000000, VSM        ; / 8192
     R4_V_ADD_F32_LIT     VI, 0x2B8CBCCC, VI         ; + 1e-12
     R4_V_RSQ_F32_E32     VI, R_VSRC(VI)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MOV_B32_E32     (VI + 1), R_VSRC(VI)
 %ifdef AR_NORM
     %assign _i 0
@@ -475,6 +476,7 @@ G1250_KERNEL_DESC_FULL 0, 0, AR_KARG, 0xe00f0007, 0x00000084, 0x00000100, 0x0408
     R4_V_MUL_F32_LIT     (VT + 0), 0x39000000, (VT + 0)
     R4_V_ADD_F32_LIT     (VT + 0), 0x2B8CBCCC, (VT + 0)
     R4_V_RSQ_F32_E32     (VI + 2), R_VSRC(VT + 0)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MOV_B32_E32     (VI + 3), R_VSRC(VI + 2)
     %assign _i 0
     %rep 4

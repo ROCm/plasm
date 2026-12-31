@@ -554,6 +554,7 @@ G1250_KERNEL_DESC_FULL 64, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x000003F0, 0x040
     R4_V_MUL_F32_LIT     VT, 0x39000000, VT
     R4_V_ADD_F32_LIT     VT, 0x2B8CBCCC, VT
     R4_V_RSQ_F32_E32     (VI + 2), R_VSRC(VT)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MOV_B32_E32     (VI + 3), R_VSRC(VI + 2)
     %assign _i 0
     %rep 32

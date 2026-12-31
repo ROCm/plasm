@@ -172,6 +172,7 @@ G1250_KERNEL_DESC_FULL 256, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0
     R4_V_MUL_F32_E32     5, 46, 4
     R4_V_ADD_F32_E32     5, 17, 5
     R4_V_RSQ_F32_E32     5, R_VSRC(5)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     5, (28 + _k), 5
 
     R4_S_WAIT_LOADCNT    0                          ; ensure exp_norm landed

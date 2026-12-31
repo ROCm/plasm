@@ -32,10 +32,11 @@ the per-request ring, split-KV attention and GEMM dispatch the serve layer is bu
 
 ## Kernels behind switches
 
-All switches are off by default. One whose image is missing is cleared at startup with a warning.
+The runner checks optional images at startup. A missing image disables its fast path.
 
 | Switch | Replaces | With | Result |
 | --- | --- | --- | --- |
+| `--dsp-commit5 1` | five per-layer KV projection and ring pairs | two batched dispatches for 1–64 context rows on TP4 | same split-K sum order and ring values |
 | `--fast-topk 1` | `k_cb_lmhead_sample_topk_ergo`, target and drafter | `../kernels/k_cb_lmhead_topk_hist_ergo.asm` | exact top K, equal logits by ascending id |
 | `--dsp-fast-markov 1` | `k_dsp_markov_bias` | `kernels/k_dsp_markov_wmma.asm`; the previous ids are in its kernarg block | equal up to the order of the sums |
 | `--dsp-fast-norm 1` | `k_df_dyn_conv_res_rmsnorm` in `dsp_norm` | `k_dsp_trunk_norm`: `kernels/k_dsp_final_norm.asm` with TRUNK | same bits, `res_x` included |
@@ -196,3 +197,9 @@ the engine keeps the drafter residual in F32, HF in BF16).
    grep). Hand-verify on GPU with n_blk = 8 against the Muse kernel first.
 8. `k_df_dyn_conv_res_rmsnorm` / `k_df_swiglu_gu_bf16` headers say B = 8 or 16; both are one WG per
    row with 32-bit row offsets, used here up to B = 4096 (ctx) / 512 (draft): verify on GPU.
+
+## Batched KV commit
+
+All five drafter layers project the same normalized context. For 1–64 committed rows the runner can send five 64-byte projection argument records in one dispatch and five 80-byte ring records in another. A workgroup with index i handles layer i mod 5 and local workgroup floor(i / 5). The projection uses 16 splits through 48 rows and 8 at 49–64, matching the original TP4 dispatcher. Each layer gets 128 KiB of KV_OUT, 2 MiB of OPART before attention starts, and 32 zero-initialized completion counters. The original per-layer path handles larger commits and missing images. Use `--dsp-commit5 0` to disable batching.
+
+The build regenerates both images from their single-layer sources with `tools/gen_commit5.py`. Run `tests/test_dsp_commit5.py` from the parent serve directory with `--krun`, `--build`, `--work` and the local GPU lock wrapper in `--launch`. Add `--time` to alternate repeated commits on the same weights. This isolates the projection and ring stages. Measure the full step separately to include cache turnover, tap packing, FC, communication and host time.

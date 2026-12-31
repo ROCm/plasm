@@ -337,8 +337,6 @@ cb_mono_setup:
     je      .no
     cmp     dword [cb_n_pf_tiles], 0
     jne     .no
-    cmp     dword [ergo_cb_debug_layers], 0
-    jne     .no
     cmp     dword [ergo_sh8], 1             ; the shared expert's weights are MXFP8 then
     je      .no
     mov     rax, [ergo_lamp_err_va]

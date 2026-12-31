@@ -5,6 +5,7 @@ Sum of the 16 partials of QPP, q / k RMSNorm, RoPE (sliding layers), Q / sqrt(12
 The arithmetic is that of k_cb_qkv_fused (gen_qkv_fused.py: rope(), epilogue()), step by step: old keys come from there."""
 
 from . import regs as R
+from . import stamps as ST
 from .asm import S
 from .boxes import BOX, KARG, LTAB
 from .phase import Phase
@@ -213,7 +214,9 @@ class Heads(Phase):
         a.br("scc1", end)
         o = QPP.addr(a, src, piece=j, row=r)
         a.i(f"v_lshlrev_b32_e32 {l8}, 3, {R.VLANE}")
+        ST.sub(a, self.cfg, "p2", 18)
         sy.poll([Op(x.sub(4 * h, 4), R.VL16, src, o + 512 * h) for h in range(16)], self.site(1))
+        ST.sub(a, self.cfg, "p2", 19)
         y = x.sub(0, 4)
         for h in range(1, 16):
             for i in (0, 2):
@@ -327,9 +330,16 @@ class Heads(Phase):
         o = KVN.addr(a, dst, row=r, kv=(j, 1, -16))
         a.store(l8, bf, dst, o, "DEV")
         a.label(end)
+        ST.sub(a, self.cfg, "p2", 20)
         if any(q.num == 1 for q in self.build.phases):
             sy.await_all("XINREL", self.site(2))  # P3 writes over XIN
         rf.free(src, dst, x, t, l8, bf, *c.values())
+        if self.cfg.whole:  # wave 0 has the heads: its resets wait until they are out
+            done = a.newlabel("hz")
+            a.i(f"s_cmp_lg_u32 {R.W}, 0")
+            a.br("scc1", done)
+            self.reset_point(a, sy, rf, "E1")
+            a.label(done)
         self.hooks(a, sy, rf)
 
     def resets(self, a, sy, rf, point, rows, par):

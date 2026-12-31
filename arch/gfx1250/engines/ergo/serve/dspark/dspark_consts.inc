@@ -183,7 +183,10 @@ endstruc
 %define DSP_WS_ZERO_DYN       0x25B80000      ; f32[4096, 2, 2, 512] zeros (dyn conv kernel input) (32768 KiB)
 %define DSP_WS_IDENT_BASE     0x27B80000      ; bf16[2, 2, 8192]: base[1][0][:] = 1.0, rest 0 (identity conv) (64 KiB)
 %define DSP_WS_SMD            0x27B90000      ; VRAM mirror of g_dsp_sm [0, 0x10800) (GPU-read metadata; 68 KiB)
-%define DSP_WS_TOTAL_BYTES     0x27BA1000      ; 635 MiB / GPU
+; Commit5 borrows OPART before Phase B for five 2 MiB sets of partials.
+; Only the completion counters persist. Init clears these with ZERO_F32.
+%define DSP_WS_C5_DONE        0x27BA1000      ; u32[5][32] for up to 64 rows
+%define DSP_WS_TOTAL_BYTES     0x27BA2000      ; 635 MiB / GPU
 
 ; --- CPU-visible coherent GTT metadata (kfd_mgpu_alloc_shared, mapped to all GPUs) ---
 %define DSP_SM_CTX_IDX         0x000000        ; u32[4096]

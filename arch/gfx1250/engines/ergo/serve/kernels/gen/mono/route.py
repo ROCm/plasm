@@ -10,6 +10,7 @@ P8    all CUs, wave w < 4: rows 4 w ..+3 of T8 (so an LDS dword of PICK has one 
 
 from . import lds as L
 from . import regs as R
+from . import stamps as ST
 from .boxes import BOX
 from .phase import Phase
 from .sync import Op
@@ -113,7 +114,7 @@ class Route(Phase):
 
     def prefetch(self, a, sy, rf, under):
         """router_bias for the CUs with a row. A short wait for the pointer, under the long wait of `under`"""
-        skip, bias = a.newlabel("rp"), rf.v(8, 2, "router_bias")
+        skip, bias = a.newlabel("rp"), rf.v(8, 2, "router_bias", top=True)
         a.i(f"s_cmp_ge_u32 {R.C}, {R.M}")
         a.br("scc1", skip)
         self.load_bias(a, sy, rf, bias)
@@ -138,6 +139,7 @@ class Route(Phase):
             rf.v(16, 2, "keys of the partner lane"),
         )
         r8 = range(8)
+        ST.sub(a, self.cfg, "top8", 18)
         a.smov(T[0], 0xBFB8AA3B)  # -log2(e)
         for j in r8:
             a.i(f"v_mul_f32_e32 {s[j]}, {T[0]}, {z[j]}")
@@ -161,8 +163,11 @@ class Route(Phase):
         for j in r8:
             a.i(f"v_mov_b32_e32 {keys[2 * j]}, {low[j]}")
         k = Keys([keys.sub(2 * j, 2) for j in r8], [spare.sub(2 * j, 2) for j in range(4)])
+        ST.sub(a, self.cfg, "top8", 19)
         k.sort(a)
+        ST.sub(a, self.cfg, "top8", 20)
         k.merges(a, other, T[10])
+        ST.sub(a, self.cfg, "top8", 21)
         e, w, t = other.sub(0, 8), other.sub(8, 8), z
         for j in r8:
             a.i(f"v_and_b32_e32 {e[j]}, 0xff, {k.k[j][0]}")
@@ -172,6 +177,7 @@ class Route(Phase):
         for j in r8:
             a.ds_load(w[j], t[j], 0, "score")
         a.dneed("score")
+        ST.sub(a, self.cfg, "top8", 22)
         tot = t[0]
         a.i(f"v_add_f32_e32 {tot}, 0, {w[0]}")
         for j in range(1, 8):
@@ -191,6 +197,7 @@ class Route(Phase):
         for j in range(4):
             a.i(f"v_cndmask_b32_e64 {out[j]}, {out[j]}, {e[4 + j]}, {T[3]}")
         a.store(vdst, out, dst, o8, "DEV")
+        ST.sub(a, self.cfg, "top8", 23)
         rf.free(s, keys, spare, other)
 
     def rows(self, a, sy, rf):
@@ -233,15 +240,18 @@ class Route(Phase):
         o8 = t8.addr(a, dst, par=R.PAR, row=R.C)
         o = BOX["LOGP"].addr(a, src, row=R.C, h=(R.W, 2, 0))
         sy.poll([Op(z.sub(4 * i, 4), R.VL16, src, o + 512 * i) for i in range(4)], self.site(1))
+        ST.mark(a, self.cfg, 15)
         y = z.sub(0, 8)
         for i in range(0, 8, 2):
             a.i(f"v_pk_add_f32 {y.sub(i, 2)}, {y.sub(i, 2)}, {z.sub(8 + i, 2)}")
         sy.red(0, R.W, 8, y, tmp, lambda: self.top8(a, rf, y, bias, low, dst, o8, vd), self.site(2))
+        ST.mark(a, self.cfg, 16)
         a.label(skip)
         rf.free(bias, src, dst, low, z, tmp, vd)
 
     def run(self, a, sy, rf):
-        self.rows(a, sy, rf)
+        if self.cfg.phases[0] == 7 or self.cfg.phases[0] == 8:  # else P7 has called it
+            self.rows(a, sy, rf)
         a.c("P8: one lane a pick: row 4 w + (l >> 3), pick l & 7")
         p, mask = rf.s(2, name="T8"), rf.s(name="lanes with a row")
         va, w, e, row, le, t, bit = (
@@ -297,6 +307,7 @@ class Route(Phase):
         a.label(nolocal)
         a.exec_(-1)
         a.label(none)
+        ST.mark(a, self.cfg, 17)
         sy.arrive("T8CNT")
         sy.await_all("T8CNT", self.site(4))
         a.ds_load(bit, R.VZERO, L.AMASK, "mask")

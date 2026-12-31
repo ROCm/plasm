@@ -19,6 +19,7 @@ u32 g_n_gpus = 4; extern u32 m_n_gpus; extern u8 g_gpus[]; extern u64 cb_kern_va
 extern void *cb_get_ws(int); extern int ergo_cb_forward(void *); extern u32 ergo_embed_gpu, ergo_cb_debug_layers, ergo_sm_ov, ergo_ar_push_sh, ergo_ar_push_attn, ergo_ar_push_ffn; extern u64 ergo_lamp_err_va; extern u64 (*ergo_cb_sample_hook)(void);
 extern u64 cb_kv_lptr[], cb_meta_dev[], cb_bt_full_dev[], cb_bt_swa_dev[];
 #define W __attribute__((weak))
+extern u32 cb_moe_epoch[] W;
 extern u32 ergo_mono W, ergo_mono_cut W, ergo_mono_sliding W, ergo_mono_global W, ergo_mono_reqs W, ergo_mono_off W, ergo_mono_bound W, ergo_mono_flags W, ergo_sh8 W;
 extern u64 cb_mono_ws[] W, cb_mono_in[] W, cb_mono_meta[] W, cb_mono_ltab[] W, cb_mono_err_va W, cb_mono_dbg_va W, cb_mono_fills W; extern u32 cb_mono_seq W, cb_mono_mprev W;
 const char *g_kern_dir; u64 g_ergo_output_w[8], g_ergo_final_norm[8]; void *g_ergo_embed_host; u32 dsp_kern_count; u64 dsp_kern[1];
@@ -68,6 +69,9 @@ int main(int ac, char **av) {
       V(ergo_mono) V(ergo_mono_cut) V(ergo_mono_sliding) V(ergo_mono_global) V(ergo_mono_reqs) V(ergo_mono_off) V(ergo_mono_bound) V(ergo_mono_flags) V(ergo_sh8) V(ergo_cb_debug_layers) V(ergo_sm_ov) V(ergo_ar_push_sh) V(ergo_ar_push_attn) V(ergo_ar_push_ffn)
       if (!strcmp(n, "lamp")) { if (ergo_lamp_err_va) *(u32 *)ergo_lamp_err_va = v; continue; }
       return 4; }
+    if (!strcmp(cmd, "epoch")) { u32 v; if (scanf("%u", &v) != 1 || !&cb_moe_epoch) return 2; for (int g = 0; g < 4; g++) cb_moe_epoch[g] = v; continue; }
+    if (!strcmp(cmd, "fill")) { u64 p; u32 n, v; if (scanf("%lx %u %u", &p, &n, &v) != 3) return 2; for (u32 i = 0; i < n; i++) ((u32 *)p)[i] = v; continue; }
+    if (!strcmp(cmd, "count")) { u64 p; u32 n, c = 0; if (scanf("%lx %u", &p, &n) != 2) return 2; for (u32 i = 0; i < n; i++) c += ((u32 *)p)[i] != 0; printf("C %u\n", c); continue; }
     if (!strcmp(cmd, "fail")) { if (scanf("%d %d", &fail_layer, &fail_left) != 2) return 2; continue; }
     if (!strcmp(cmd, "poke")) { if (&cb_mono_ws && cb_mono_ws[0]) { *(u8 *)(cb_mono_ws[3] + 0x6400000) = 0; *(u8 *)(cb_mono_in[1] + 4096) = 0; } continue; }
     if (!strcmp(cmd, "dump")) { if (!&cb_mono_ltab || !cb_mono_ltab[0]) { printf("D none\n"); continue; }

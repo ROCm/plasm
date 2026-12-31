@@ -101,6 +101,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     2, R_VSRC(2), 6            ; v2 = total sum_sq
     R4_V_CVT_F32_U32_E32 3, 10                      ; v3 = (float)dim
     R4_V_RCP_F32_E32     3, R_VSRC(3)               ; v3 = 1/dim
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32     2, R_VSRC(2), 3            ; mean_sq
     R4_V_ADD_F32_E32     2, 11, 2                   ; mean_sq + eps
     R4_V_RSQ_F32_E32     2, R_VSRC(2)               ; inv_rms

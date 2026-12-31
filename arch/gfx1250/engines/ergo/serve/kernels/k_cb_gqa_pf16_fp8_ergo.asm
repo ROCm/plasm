@@ -397,6 +397,7 @@ bits 64
     dd 0x2cfafd7d
     R4_V_MUL_F32_E32 112, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -1374,6 +1375,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -1482,6 +1484,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -2623,6 +2626,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -3769,6 +3773,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -4911,6 +4916,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -5016,6 +5022,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -5240,6 +5247,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1
@@ -5467,6 +5475,7 @@ bits 64
     R4_V_ADD_F32_E32 114, R_VSRC(114), 124
     R4_V_MUL_F32_E32 115, 80, 125
     R4_V_RCP_F32_E32 126, R_VSRC(125)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 126, 79, 126
     G1250_V_CMP_EQ_F32_E32 R_IMM(0), 125
     R4_V_MOV_B32_E32 127, R_F1

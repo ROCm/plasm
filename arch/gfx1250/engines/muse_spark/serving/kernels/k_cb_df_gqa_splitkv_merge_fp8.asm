@@ -198,6 +198,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .df_s_acc_%[_k]
     R4_V_SUB_F32_E32     10, (32 + _k * 2), 3
     R4_V_EXP_F32_E32     10, R_VSRC(10)
+    dd 0x7e000000   ; v_nop for the gfx1250 TRANS result
     R4_V_FMAC_F32_E32    8, (33 + _k * 2), 10
     R4_V_FMAC_F32_E32    4, R_VSRC(10), (16 + _k * 4)
     R4_V_FMAC_F32_E32    5, R_VSRC(10), (17 + _k * 4)
@@ -295,6 +296,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .p2b_acc_%[_k]
     R4_V_SUB_F32_E32     10, (32 + _k * 2), 3
     R4_V_EXP_F32_E32     10, R_VSRC(10)
+    dd 0x7e000000   ; v_nop for the gfx1250 TRANS result
     R4_V_FMAC_F32_E32    8, (33 + _k * 2), 10
     R4_V_FMAC_F32_E32    4, R_VSRC(10), (16 + _k * 4)
     R4_V_FMAC_F32_E32    5, R_VSRC(10), (17 + _k * 4)
@@ -319,6 +321,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  12, 2, 18, 0
     R4_V_SUB_F32_E32     10, 26, 3
     R4_V_EXP_F32_E32     10, R_VSRC(10)             ; w_s = exp2(m_s - m_max)
+    dd 0x7e000000   ; v_nop for the gfx1250 TRANS result
     R4_V_FMAC_F32_E32    8, 27, 10                  ; l_tot += w_s * l_s
     R4_S_WAIT_LOADCNT    0
     R4_V_FMAC_F32_E32    4, R_VSRC(10), 12
@@ -337,6 +340,7 @@ times (256 - 64) db 0
 
     ; Normalize O_acc *= rcp(l_tot)
     R4_V_RCP_F32_E32     8, R_VSRC(8)
+    dd 0x7e000000   ; v_nop for the gfx1250 TRANS result
     R4_V_MUL_F32_E32     4, R_VSRC(4), 8
     R4_V_MUL_F32_E32     5, R_VSRC(5), 8
     R4_V_MUL_F32_E32     6, R_VSRC(6), 8
@@ -429,6 +433,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     11, R_F1
     R4_V_CNDMASK_B32_E32 10, R_VSRC(10), 11         ; scale
     R4_V_RCP_F32_E32     12, R_VSRC(9)
+    dd 0x7e000000   ; v_nop for the gfx1250 TRANS result
     R4_V_MUL_F32_E32     12, 28, 12
     R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 11         ; inv_scale
 

@@ -1943,6 +1943,7 @@ bits 64
     R4_V_MOV_B32_E32 111, R_IMM(0)
     R4_V_SUB_F32_E32 18, R_VSRC(72), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(73), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d822530
@@ -1958,6 +1959,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(74), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(75), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d822540
@@ -1973,6 +1975,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(76), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(77), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d822550
@@ -1988,6 +1991,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(78), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(79), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d822560
@@ -2003,6 +2007,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(80), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(81), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d822570
@@ -2018,6 +2023,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(82), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(83), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d822580
@@ -2033,6 +2039,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(84), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(85), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d822590
@@ -2048,6 +2055,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(86), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(87), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d8225a0
@@ -2063,6 +2071,7 @@ bits 64
     R4_S_CBRANCH_SCC0 .merged0
     R4_V_SUB_F32_E32 18, R_VSRC(88), 16
     R4_V_EXP_F32_E32 18, R_VSRC(18)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_FMAC_F32_E32 20, R_VSRC(89), 18
     G1250_S_SET_VGPR_MSB 0x2
     dd 0xcc1f4060, 0x0d8225b0
@@ -2076,6 +2085,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x200
 .merged0:
     R4_V_RCP_F32_E32 20, R_VSRC(20)
+    dd 0x7e000000   ; gfx1250 hazard: v_nop: a transcendental result needs one slot
     R4_V_MUL_F32_E32 96, R_VSRC(96), 20
     R4_V_MUL_F32_E32 97, R_VSRC(97), 20
     R4_V_MUL_F32_E32 98, R_VSRC(98), 20
