@@ -12,6 +12,9 @@ CLANG=${CLANG:-/opt/rocm/llvm/bin/clang++}
 NASM=${NASM:-nasm}
 OUT=${OUT:-opus_build}
 mkdir -p "$OUT"
+# k_dsv41_attn_a8w8_h16 and k_dsv41_attn_a8w8_h16_kv4 in opus_build also have a s_wait_kmcnt behind the tile loop
+# and an LDS flush (ds_or_b32 of 0 from 6 lanes, s_wait_dscnt) before the tensor store: add both again after a
+# rebuild.
 $CLANG -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output -nogpulib \
     -D__HIPCC_RTC__ -mllvm -amdgpu-expert-scheduling-mode -mllvm -amdgpu-sched-strategy=coexec \
     -Iopus_src -Iopus_src/inc -o "$OUT/a8w8_16mx1.co" opus_src/mla_v41_prefill_a8w8_16mx1_16nx4.cu
