@@ -4,7 +4,7 @@
 // Decode step (draft part) for gfx1250, 4 ranks, rank RANK (0 to 3), 6 rows, FP4 KV cache
 // Kernel arguments 76 B, fixed LDS 0 B, scratch 0 B a lane.
 // Launch: 256 groups x 512 threads, clusters of 16 groups, 315,920 B of dynamic LDS.
-// Assemble: make -C .. (one object per rank, -Wa,-defsym,RANK=0 to 3)
+// Assemble with make in the parent directory, one object for each RANK from 0 to 3.
 // Section marks identify the nearby operation. Its instructions can span several blocks.
 // Labels are the code offsets of the first build. The offsets of s_prefetch_inst_pc_rel are plain distances: after a change of
 // the code size, check that the farthest prefetch still ends inside the loaded image.
