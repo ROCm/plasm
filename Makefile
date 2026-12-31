@@ -201,7 +201,7 @@ verify-serving:
 	$(MAKE) -C serving all verify-zero-libc
 
 verify-baremetal:
-	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi managed-efi
+	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi managed-efi run950
 
 # Keep the clean proof build off the assembly build paths.
 .PHONY: prove prove-hotswap test-replay test-hotswap-replay test-formal-audit check-formal check-formal-reference
@@ -251,6 +251,7 @@ test-cpu:
 	python3 -I hotswap/tests/test_hotswap_core.py
 	$(MAKE) -C $(G1201)/tests/hotswap test
 	$(MAKE) -C baremetal test-hotswap
+	$(MAKE) -C baremetal test-run950
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	cd $(G1100)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	bash $(G1100)/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh quick

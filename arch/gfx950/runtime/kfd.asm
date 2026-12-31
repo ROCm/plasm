@@ -571,6 +571,9 @@ kfd_cwsr_sizes:
 ;   -11 doorbell mmap
 ; ----------------------------------------------------------------------------
 kfd_init:
+%ifdef BAREMETAL
+    jmp bm_init
+%endif
     push rbx
     push rbp
     push r12
@@ -1005,6 +1008,9 @@ kfd_map_hdp:
 ; kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
 ; ----------------------------------------------------------------------------
 kfd_alloc:
+%ifdef BAREMETAL
+    jmp bm_alloc
+%endif
     push rbx
     push r12
     push r13
@@ -1096,7 +1102,20 @@ kfd_ring_room:
     ja .failed
     mov rax,[va_ptrs]
     mov r11,r10
+%ifdef BAREMETAL
+    ; Reading the consumer index in VRAM costs a PCIe round trip. A stale
+    ; index can only overestimate the number of unread packets.
+    sub r11,[bm_rptr_seen]
+    jc .failed
+    cmp r11,KFD_RING_PKTS - 64
+    jb .ok
+    mov r11,[rax+AQ_READ_DISPATCH_ID]
+    mov [bm_rptr_seen],r11
+    mov r11,r10
+    sub r11,[bm_rptr_seen]
+%else
     sub r11,[rax+AQ_READ_DISPATCH_ID] ; packets the CP has not read yet
+%endif
     jc .failed
     cmp r11,KFD_RING_PKTS - 64
     jb .ok
@@ -1390,6 +1409,9 @@ kfd_sync:
 ; kfd_fini() -> void
 ; ----------------------------------------------------------------------------
 kfd_fini:
+%ifdef BAREMETAL
+    ret
+%endif
     sub rsp,8
     cmp qword [prof_on],0
     je .no_prof
@@ -1459,3 +1481,7 @@ kfd_fini:
     mov eax,SYS_close
     syscall
     ret
+
+%ifdef BAREMETAL
+%include "baremetal.inc"
+%endif

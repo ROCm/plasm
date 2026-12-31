@@ -6,6 +6,8 @@ NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx950/runtime/ -I$(ROOT)/to
 BUILD := build
 INC   := $(ROOT)/toolchain/isa/cdna4_gfx950.inc
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
+# BAREMETAL=1: build/kfd_smoke runs under baremetal/build/run950 without amdgpu; make clean before switching
+BAREMETAL ?= 0
 
 .PHONY: all verify run clean
 
@@ -17,8 +19,8 @@ $(BUILD):
 $(BUILD)/k_smoke.bin: k_smoke.asm $(INC) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
 
-$(BUILD)/kfd.o: $(ROOT)/arch/gfx950/runtime/kfd.asm $(ROOT)/arch/gfx950/runtime/kfd_consts.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+$(BUILD)/kfd.o: $(addprefix $(ROOT)/arch/gfx950/runtime/,kfd.asm kfd_consts.inc baremetal.inc) | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror $(if $(filter 1,$(BAREMETAL)),-DBAREMETAL -w-unknown-warning) -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
 $(BUILD)/kfd_smoke.o: kfd_smoke.asm $(ROOT)/arch/gfx950/runtime/kfd_consts.inc $(BUILD)/k_smoke.bin | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
