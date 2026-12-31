@@ -156,15 +156,15 @@
 %define CTX_SCORES_OFF      (QSA_CTX_LAYERS * CTX_LAYER_STRIDE)
 %define CTX_TOTAL_RAW       (CTX_SCORES_OFF + QSA_B_MAX * QSA_NPOOL_CAP * 4)
 %define CTX_TOTAL           ((CTX_TOTAL_RAW + 0xFFFF) & ~0xFFFF)
-; Sushi-style 8.5-bit affine KV8 layout (bits=8, group_size=64; active at runtime when g_wmma_i8 == 1):
-;   q_u8[256] = 512 B/pos (2 KV heads) + sb_f16[4] = 32 B/pos (2 KV heads) = 544 B/pos per K and V;
-;   + 256 B IK + 64 B IP = 1,408 B/pos/layer (1.68x smaller than FP16 2,368 B/pos/layer; 15.13 GiB at 1M ctx)
+; HINT8 / FAST8 H_128 8.125-bit KV8 layout (2 x H_128 blocks per 256-dim head; symmetric i8 + f16 scale/128):
+;   q_i8[256] = 512 B/pos (2 KV heads) + sc_f16[2] = 8 B/pos (2 KV heads) = 520 B/pos per K and V;
+;   + 256 B IK + 64 B IP = 1,360 B/pos/layer (1.74x smaller than FP16 2,368 B/pos/layer; 14.61 GiB at 1M ctx)
 %define CTX_KV8_K_OFF           0
-%define CTX_KV8_SB_OFF          (Q4_MAX_SEQ * 512)
-%define CTX_KV8_V_OFF           (Q4_MAX_SEQ * 544)
-%define CTX_KV8_IK_OFF          (Q4_MAX_SEQ * 1088)
-%define CTX_KV8_IP_OFF          (Q4_MAX_SEQ * 1344)
-%define CTX_KV8_LAYER_STRIDE    (Q4_MAX_SEQ * 1408)
+%define CTX_KV8_SC_OFF          (Q4_MAX_SEQ * 512)
+%define CTX_KV8_V_OFF           (Q4_MAX_SEQ * 520)
+%define CTX_KV8_IK_OFF          (Q4_MAX_SEQ * 1040)
+%define CTX_KV8_IP_OFF          (Q4_MAX_SEQ * 1296)
+%define CTX_KV8_LAYER_STRIDE    (Q4_MAX_SEQ * 1360)
 %define CTX_KV8_SCORES_OFF      (QSA_CTX_LAYERS * CTX_KV8_LAYER_STRIDE)
 %define CTX_KV8_TOTAL_RAW       (CTX_KV8_SCORES_OFF + QSA_B_MAX * QSA_NPOOL_CAP * 4)
 %define CTX_KV8_TOTAL           ((CTX_KV8_TOTAL_RAW + 0xFFFF) & ~0xFFFF)
@@ -193,6 +193,7 @@
 %define KA_QR_K_NORM        0x40        ; u64 f32 [256]
 %define KA_QR_POS0          0x48        ; u32
 %define KA_QR_NROWS         0x4C        ; u32
+%define KA_QR_FLAGS         0x50        ; u32 fast8_signs (k_qsa_qk_rope_kv8: 1 = FAST8, 0 = HINT8)
 %define KA_QR_SIZE          0x50
 ; k_qsa_iprep     block 256, grid 256 (one workgroup), lds 4096
 %define KA_IP_IQK           0x00        ; u64 ACT_QSA_IQK
@@ -233,6 +234,7 @@
 %define KA_AT_POS0          0x30        ; u32
 %define KA_AT_NROWS         0x34        ; u32
 %define KA_AT_SCALE         0x38        ; f32 1/16
+%define KA_AT_FLAGS         0x3C        ; u32 fast8_signs (k_qsa_attn_kv8: 1 = FAST8, 0 = HINT8)
 %define KA_AT_SIZE          0x40
 ; k_qsa_combine   block 32, grid nrows*16*32 (wg = row*16 + h), lds 0
 %define KA_CB_OUT           0x00        ; u64 f32 [rows][16][256] (ACT_ATTN_OUT)
@@ -252,6 +254,7 @@
 %define KA_APF_POS0         0x30        ; u32
 %define KA_APF_NROWS        0x34        ; u32
 %define KA_APF_SCALE        0x38        ; f32 (0x3D800000)
+%define KA_APF_FLAGS        0x3C        ; u32 fast8_signs (k_qsa_attn_pf_kv8: 1 = FAST8, 0 = HINT8)
 %define KA_APF_SIZE         0x40
 
 ; Cells kept for row r (both attention kernels use this):

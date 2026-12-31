@@ -141,7 +141,7 @@ s_env_kv8_0:       db 'PLASM_KV8=0',0
 s_env_kld_pfx:     db 'PLASM_KLD_DUMP=',0
 m_wmma_i8_on:      db '[WMMA-I8] Enabled (INT8 WMMA QSA attention + Q4_0/Q8_0 B=4..16 GEMM)',10,0
 m_wmma_i8_dec_on:  db '[WMMA-I8] Decode-only mode (INT8 WMMA B=4..16 decode/DFlash-2 GEMM; FP16 prefill)',10,0
-m_kv8_on:          db '[KV8] Enabled (Sushi 8.5-bit affine KV cache: bits=8, group_size=64, 544 B/pos)',10,0
+m_kv8_on:          db '[KV8] Enabled (HINT8/FAST8 H_128 8.125-bit KV8: i8 + f16 scale/128, 520 B/pos)',10,0
 m_tf_done:      db '[TF-KLD] Dumped teacher-forced full-vocab logits.',10,0
 m_prompt_hdr:   db 'Prompt: ',0
 m_prefill:      db 'Prefilling prompt tokens...',10,0
@@ -1256,6 +1256,10 @@ qsa_attn_layer:
     QENQ KSLOT_QSA_QK_ROPE, eax, 32, 0, 1
     jmp .qr_done
 .qr_kv8:
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+KA_QR_FLAGS],edx
     QENQ KSLOT_QSA_QK_ROPE_KV8, eax, 32, 0, 1
 .qr_done:
 %endif
@@ -1384,6 +1388,10 @@ qsa_attn_layer:
     QENQ KSLOT_QSA_ATTN, eax, 256, 0, 1
     jmp .at_done
 .at_kv8:
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+KA_AT_FLAGS],edx
     QENQ KSLOT_QSA_ATTN_KV8, eax, 256, 0, 1
 .at_done:
 
@@ -1440,6 +1448,10 @@ qsa_attn_layer:
     QENQ KSLOT_QSA_ATTN_PF, eax, 256, 0, 1
     jmp .qsa_attn_done
 .sd_kv8:
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+KA_APF_FLAGS],edx
     QENQ KSLOT_QSA_ATTN_PF_KV8, eax, 256, 0, 1
 %ifndef QSA_KV_F16
     jmp .qsa_attn_done
@@ -4043,6 +4055,10 @@ qsa_attn_layer_cb:
     mov eax,KSLOT_QSA_QK_ROPE
     cmp dword [g_kv8],0
     je .qcb_qr_slot
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+KA_QR_FLAGS],edx
     mov eax,KSLOT_QSA_QK_ROPE_KV8
 .qcb_qr_slot:
     add rdi,rax
@@ -4230,6 +4246,10 @@ qsa_attn_layer_cb:
     mov eax,KSLOT_QSA_ATTN_PF
     cmp dword [g_kv8],0
     je .qcb_sd_slot
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+KA_APF_FLAGS],edx
     mov eax,KSLOT_QSA_ATTN_PF_KV8
 .qcb_sd_slot:
     add rdi,rax
@@ -4308,6 +4328,10 @@ qsa_attn_layer_cb:
     mov eax,KSLOT_QSA_ATTN
     cmp dword [g_kv8],0
     je .qcb_at_slot
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+KA_AT_FLAGS],edx
     mov eax,KSLOT_QSA_ATTN_KV8
 .qcb_at_slot:
     add rdi,rax
@@ -4441,6 +4465,10 @@ qsa_attn_layer_cb2:
     mov eax,KSLOT_QSA_QK_ROPE
     cmp dword [g_kv8],0
     je .q2_qr_slot
+    xor edx,edx
+    cmp dword [g_wmma_i8],1
+    setne dl
+    mov [r9+KA_QR_FLAGS],edx
     mov eax,KSLOT_QSA_QK_ROPE_KV8
 .q2_qr_slot:
     add rdi,rax
@@ -4664,6 +4692,10 @@ qsa_attn_layer_cb2:
     mov eax,KSLOT_QSA_ATTN_PF
     cmp dword [g_kv8],0
     je .q2_dense_slot
+    xor ecx,ecx
+    cmp dword [g_wmma_i8],1
+    setne cl
+    mov [r9+KA_APF_FLAGS],ecx
     mov eax,KSLOT_QSA_ATTN_PF_KV8
 .q2_dense_slot:
     add rdi,rax
@@ -4715,6 +4747,10 @@ qsa_attn_layer_cb2:
     mov eax,KSLOT_QSA_ATTN
     cmp dword [g_kv8],0
     je .q2_split_slot
+    xor ecx,ecx
+    cmp dword [g_wmma_i8],1
+    setne cl
+    mov [r9+KA_AT_FLAGS],ecx
     mov eax,KSLOT_QSA_ATTN_KV8
 .q2_split_slot:
     add rdi,rax
@@ -5923,7 +5959,7 @@ qwen4_forward_cb:
 %endif
     jmp .cb_zero_ik
 .cb_zero_kv8:
-    ; Zero KV8 q_K_u8 (512 B = 128 u32s), sb_K_f16 (32 B = 8 u32s), q_V_u8, sb_V_f16 at (pos - 1)
+    ; Zero KV8 q_K_i8 (512 B = 128 u32s), sc_K_f16 (8 B = 2 u32s), q_V_i8, sc_V_f16 at (pos - 1)
     mov rax,r14
     shl rax,9                   ; (pos - 1) * 512
     ALLOC_KA r9
@@ -5932,13 +5968,13 @@ qwen4_forward_cb:
     mov dword [r9+0x08],128
     ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
     mov rax,r14
-    shl rax,5                   ; (pos - 1) * 32
+    shl rax,3                   ; (pos - 1) * 8
     ALLOC_KA r9
-    mov rdx,CTX_KV8_SB_OFF
+    mov rdx,CTX_KV8_SC_OFF
     add rdx,r15
     add rdx,rax
     mov [r9+0x00],rdx
-    mov dword [r9+0x08],8
+    mov dword [r9+0x08],2
     ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
     mov rax,r14
     shl rax,9
@@ -5950,13 +5986,13 @@ qwen4_forward_cb:
     mov dword [r9+0x08],128
     ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
     mov rax,r14
-    shl rax,5
+    shl rax,3
     ALLOC_KA r9
-    mov rdx,(CTX_KV8_V_OFF + CTX_KV8_SB_OFF)
+    mov rdx,(CTX_KV8_V_OFF + CTX_KV8_SC_OFF)
     add rdx,r15
     add rdx,rax
     mov [r9+0x00],rdx
-    mov dword [r9+0x08],8
+    mov dword [r9+0x08],2
     ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
 .cb_zero_ik:
     mov rax,r14
@@ -8635,7 +8671,7 @@ _start:
 %endif
 
 %ifdef QSA_CTX
-    ; Initialize runtime QSA context store offsets: FP16/F32 default vs 8.5-bit affine KV8 (--kv8 / PLASM_KV8=1)
+    ; Initialize runtime QSA context store offsets: FP16/F32 default vs HINT8/FAST8 H_128 KV8 (--kv8 / PLASM_KV8=1)
     cmp dword [g_kv8],0
     jne .init_ctx_kv8
     mov rax,CTX_V_OFF

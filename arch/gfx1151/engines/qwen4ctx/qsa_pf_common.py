@@ -562,21 +562,185 @@ def emit_epilogue(ctx: AsmCtx, vt_addr: int, vt_g: int):
     e("    s_endpgm")
 
 
+def emit_epilogue_hint8(ctx: AsmCtx, vt_addr: int, vt_g: int, fast8_signs: bool):
+    """Fused HINT8 / FAST8 H_128 epilogue:
+    1. O' *= (1 / l_run) * (1 / sqrt(128))
+    2. Inverse H_128 across (r, half, db, qd^1) using 8 KiB LDS (0..8191 <= LDS_TOTAL)
+    3. Optional SplitMix64 sign XOR (fast8_signs=True for FP16 WMMA, False for INT8 WMMA)
+    4. O *= sigmoid(gate) -> out
+    """
+    e = ctx.e
+    v_wr = 48
+    v_rd = 49
+    tp = 50  # v[50:65] = 16 temp VGPRs for bpermute & LDS partner load
+    t0 = 66
+    t1 = 67
+
+    # 1. Fuse (1 / l_run) * (1 / sqrt(128)) before H_128
+    e("    v_rcp_f32_e32 v41, v41")
+    e("    v_mul_f32_e32 v41, 0x3DB504F3, v41")
+    for r in range(8, 40):
+        e(f"    v_mul_f32_e32 v{r}, v{r}, v41")
+
+    # 2a. In-lane r butterflies (bits 0,1,2 on gfx12; bits 1,2,3 on gfx11)
+    for db in range(4):
+        b = 8 + db * 8
+        for step in (1, 2, 4):
+            for i in range(8):
+                if (i & step) == 0:
+                    j = i | step
+                    e(f"    v_add_f32_e32 v{t0}, v{b + i}, v{b + j}")
+                    e(f"    v_sub_f32_e32 v{b + j}, v{b + i}, v{b + j}")
+                    e(f"    v_mov_b32_e32 v{b + i}, v{t0}")
+
+    # 2b. Cross-half butterfly (bit 3 on gfx12; bit 0 on gfx11) via ds_bpermute_b32 with v4
+    e("    s_mov_b32 vcc_lo, 0xFFFF0000")
+    for db in range(4):
+        b = 8 + db * 8
+        for r in range(8):
+            e(f"    ds_bpermute_b32 v{tp + r}, v4, v{b + r}")
+        ctx.wait_lgkm(0)
+        for r in range(8):
+            e(f"    v_add_f32_e32 v{t0}, v{tp + r}, v{b + r}")
+            e(f"    v_sub_f32_e32 v{t1}, v{tp + r}, v{b + r}")
+            e(f"    v_cndmask_b32_e32 v{b + r}, v{t0}, v{t1}, vcc_lo")
+
+    # 2c. In-lane db butterflies (bits 4,5)
+    for step in (1, 2):
+        for db in range(4):
+            if (db & step) == 0:
+                db2 = db | step
+                for r in range(8):
+                    a = 8 + db * 8 + r
+                    b = 8 + db2 * 8 + r
+                    e(f"    v_add_f32_e32 v{t0}, v{a}, v{b}")
+                    e(f"    v_sub_f32_e32 v{b}, v{a}, v{b}")
+                    e(f"    v_mov_b32_e32 v{a}, v{t0}")
+
+    # 2d. Cross-wave butterfly (bit 6: qd=0<->1 and qd=2<->3) in 2 passes of 8 KiB LDS (0 bank conflicts)
+    ctx.barrier()
+    e("    s_lshl_b32 s50, s20, 11")
+    e(f"    v_lshl_add_u32 v{v_wr}, v1, 4, s50")
+    e("    s_xor_b32 s50, s20, 1")
+    e("    s_lshl_b32 s50, s50, 11")
+    e(f"    v_lshl_add_u32 v{v_rd}, v1, 4, s50")
+    for pass_idx, base_r in enumerate((8, 24)):
+        for c in range(4):
+            r0 = base_r + c * 4
+            e(f"    ds_store_b128 v{v_wr}, v[{r0}:{r0 + 3}] offset:{c * 512}")
+        ctx.wait_lgkm(0)
+        ctx.barrier()
+        for c in range(4):
+            r0 = tp + c * 4
+            e(f"    ds_load_b128 v[{r0}:{r0 + 3}], v{v_rd} offset:{c * 512}")
+        ctx.wait_lgkm(0)
+        if pass_idx == 0:
+            ctx.barrier()
+        e("    s_bitcmp1_b32 s20, 0")
+        e(f"    s_cbranch_scc1 .Lh128_sub_{pass_idx}")
+        for k in range(16):
+            e(f"    v_add_f32_e32 v{base_r + k}, v{tp + k}, v{base_r + k}")
+        e(f"    s_branch .Lh128_p_{pass_idx}_done")
+        e(f".Lh128_sub_{pass_idx}:")
+        for k in range(16):
+            e(f"    v_sub_f32_e32 v{base_r + k}, v{tp + k}, v{base_r + k}")
+        e(f".Lh128_p_{pass_idx}_done:")
+
+    # 3. Optional FAST8 SplitMix64 sign XOR (compile-time selected; zero branches in HINT8)
+    if fast8_signs:
+        sm64_masks = (0xC331F555, 0xD9B5E8FE, 0x7D386C8A, 0xA4A9A903)
+
+        def sbit(d: int) -> int:
+            return (sm64_masks[d >> 5] >> (d & 31)) & 1
+
+        e("    s_mov_b32 vcc_lo, 0xFFFF0000")
+        e("    s_bitcmp1_b32 s20, 0")
+        e("    s_cbranch_scc1 .Lfast8_sign_hi")
+        for qd_local in (0, 1):
+            if qd_local == 1:
+                e("    s_branch .Lfast8_sign_done")
+                e(".Lfast8_sign_hi:")
+            for db in range(4):
+                for r in range(8):
+                    reg = 8 + db * 8 + r
+                    if ctx.is12:
+                        d0 = qd_local * 64 + db * 16 + r
+                        d1 = qd_local * 64 + db * 16 + 8 + r
+                    else:
+                        d0 = qd_local * 64 + db * 16 + 2 * r
+                        d1 = qd_local * 64 + db * 16 + 2 * r + 1
+                    b0, b1 = sbit(d0), sbit(d1)
+                    if b0 == 1 and b1 == 1:
+                        e(f"    v_xor_b32_e32 v{reg}, 0x80000000, v{reg}")
+                    elif b0 == 1 and b1 == 0:
+                        e(f"    v_xor_b32_e32 v{t0}, 0x80000000, v{reg}")
+                        e(f"    v_cndmask_b32_e32 v{reg}, v{t0}, v{reg}, vcc_lo")
+                    elif b0 == 0 and b1 == 1:
+                        e(f"    v_xor_b32_e32 v{t0}, 0x80000000, v{reg}")
+                        e(f"    v_cndmask_b32_e32 v{reg}, v{reg}, v{t0}, vcc_lo")
+        e(".Lfast8_sign_done:")
+
+    # 4. Multiply by sigmoid(gate) and store out (O is already normalized by 1 / l_run)
+    ctx.s_add("s51", "s24", "1")
+    e("    s_cmp_lt_u32 s51, s17")
+    e("    s_cselect_b32 s50, 16, 8")
+    e("    v_cmp_gt_u32_e32 vcc_lo, s50, v2")
+    e("    s_and_saveexec_b32 s51, vcc_lo")
+
+    if ctx.is12:
+        e(f"    v_lshlrev_b32_e32 v{vt_addr}, 5, v3")
+        e(f"    v_add_nc_u32_e32 v{vt_addr}, v7, v{vt_addr}")
+        for db in range(4):
+            off = db * 64
+            e(f"    global_load_b128 v[{vt_g}:{vt_g + 3}], v{vt_addr}, s[12:13] offset:{off + 0}")
+            e(f"    global_load_b128 v[{vt_g + 4}:{vt_g + 7}], v{vt_addr}, s[12:13] offset:{off + 16}")
+            ctx.wait_vm(0)
+            for r in range(8):
+                e(f"    v_mul_f32_e32 v{vt_g + r}, 0xBFB8AA3B, v{vt_g + r}")
+                e(f"    v_exp_f32_e32 v{vt_g + r}, v{vt_g + r}")
+                e(f"    v_add_f32_e32 v{vt_g + r}, 1.0, v{vt_g + r}")
+                e(f"    v_rcp_f32_e32 v{vt_g + r}, v{vt_g + r}")
+                e(f"    v_mul_f32_e32 v{8 + db * 8 + r}, v{8 + db * 8 + r}, v{vt_g + r}")
+            e(f"    global_store_b128 v{vt_addr}, v[{8 + db * 8}:{8 + db * 8 + 3}], s[4:5] offset:{off + 0}")
+            e(f"    global_store_b128 v{vt_addr}, v[{8 + db * 8 + 4}:{8 + db * 8 + 7}], s[4:5] offset:{off + 16}")
+    else:
+        e(f"    v_lshlrev_b32_e32 v{vt_addr}, 2, v3")
+        e(f"    v_add_nc_u32_e32 v{vt_addr}, v7, v{vt_addr}")
+        for db in range(4):
+            for r in range(8):
+                off = db * 64 + r * 8
+                e(f"    global_load_b32 v{vt_g + r}, v{vt_addr}, s[12:13] offset:{off}")
+            ctx.wait_vm(0)
+            for r in range(8):
+                e(f"    v_mul_f32_e32 v{vt_g + r}, 0xBFB8AA3B, v{vt_g + r}")
+                e(f"    v_exp_f32_e32 v{vt_g + r}, v{vt_g + r}")
+                e(f"    v_add_f32_e32 v{vt_g + r}, 1.0, v{vt_g + r}")
+                e(f"    v_rcp_f32_e32 v{vt_g + r}, v{vt_g + r}")
+                e(f"    v_mul_f32_e32 v{8 + db * 8 + r}, v{8 + db * 8 + r}, v{vt_g + r}")
+                off = db * 64 + r * 8
+                e(f"    global_store_b32 v{vt_addr}, v{8 + db * 8 + r}, s[4:5] offset:{off}")
+
+    e("    s_mov_b32 exec_lo, s51")
+    e(".Lexit:")
+    e("    s_endpgm")
+
+
 def emit_kv8_base_setup(ctx: AsmCtx):
-    """Derive sb_off64 = Q4_MAX_SEQ * 512 from V_cache - K_cache = Q4_MAX_SEQ * 544
-    and offset K_u8 (s[8:9]), V_u8 (s[10:11]), K_sb (s[58:59]), V_sb (s[60:61]) to (g, qd).
+    """Derive sc_off64 = Q4_MAX_SEQ * 512 from V_cache - K_cache = Q4_MAX_SEQ * 520
+    and offset K_i8 (s[8:9]), V_i8 (s[10:11]), K_sc (s[58:59]), V_sc (s[60:61]) to (g, qd).
     """
     e = ctx.e
     ctx.s_sub("s31", "s10", "s8")
     ctx.s_subb("s32", "s11", "s9")
-    e("    s_lshr_b32 s31, s31, 5")
-    e("    s_lshl_b32 s32, s32, 27")
-    e("    s_or_b32 s31, s31, s32")  # Q4_MAX_SEQ * 17
-    e("    s_mul_i32 s31, s31, 0xf0f0f0f1")  # Q4_MAX_SEQ
-    e("    s_lshl_b32 s32, s31, 9")  # sb_off_lo = Q4_MAX_SEQ * 512
-    e("    s_lshr_b32 s33, s31, 23")  # sb_off_hi
-    e("    s_lshl_b32 s31, s22, 4")  # g * 16
-    e("    s_lshl_b32 s34, s20, 2")  # qd * 4
+    e("    s_lshr_b32 s31, s31, 3")
+    e("    s_lshl_b32 s32, s32, 29")
+    e("    s_or_b32 s31, s31, s32")  # Q4_MAX_SEQ * 65
+    e("    s_mul_i32 s31, s31, 0xc0fc0fc1")  # Q4_MAX_SEQ
+    e("    s_lshl_b32 s32, s31, 9")  # sc_off_lo = Q4_MAX_SEQ * 512
+    e("    s_lshr_b32 s33, s31, 23")  # sc_off_hi
+    e("    s_lshl_b32 s31, s22, 2")  # g * 4 (sc_f16: 4 B/head)
+    e("    s_lshr_b32 s34, s20, 1")  # blk = qd >> 1 (0 for dims 0..127, 1 for 128..255)
+    e("    s_lshl_b32 s34, s34, 1")  # blk * 2
     ctx.s_add("s31", "s31", "s34")
     ctx.s_add("s32", "s32", "s31")
     ctx.s_addc("s33", "s33", "0")
@@ -593,41 +757,31 @@ def emit_kv8_base_setup(ctx: AsmCtx):
     ctx.s_addc("s11", "s11", "0")
 
 
-def emit_sb_store_and_load(
-    ctx: AsmCtx, v_sb_raw: int, v_scale_dst: int, v_bias_dst: int, v_t0: int, v_t1: int, v_t2: int
-):
-    """Unpack packed f16x2 (scale, bias) from v_sb_raw -> wave-private LDS sb_tmp (at s47),
-    then load this lane's 8 rows into v[v_scale_dst..+7] and v[v_bias_dst..+7].
+def emit_sc_store_and_load(ctx: AsmCtx, v_sc_raw: int, v_scale_dst: int, v_t0: int, v_t1: int):
+    """Unpack f16 scale from v_sc_raw (loaded via global_load_u16) -> wave-private LDS sb_tmp (at s47),
+    then load this lane's 8 rows into v[v_scale_dst..+7] via 2x ds_load_b128.
 
     On gfx1151, writes even m into +0..31 and odd m into +32..63 so both halves use ds_load_b128.
-    Requires s36 = 0xFFFF, s47 = LDS_SB + qd*256, v46 = s47 + half*32.
+    Requires s47 = LDS_SB + qd*256, v46 = s47 + half*32.
     """
     e = ctx.e
-    e(f"    v_and_b32_e32 v{v_t0}, s36, v{v_sb_raw}")
-    e(f"    v_lshrrev_b32_e32 v{v_t1}, 16, v{v_sb_raw}")
-    ctx.cvt_f32_f16(f"v{v_t0}", f"v{v_t0}")
-    ctx.cvt_f32_f16(f"v{v_t1}", f"v{v_t1}")
+    ctx.cvt_f32_f16(f"v{v_t0}", f"v{v_sc_raw}")
     e("    v_cmp_eq_u32_e32 vcc_lo, 0, v3")
     e("    s_and_saveexec_b32 s50, vcc_lo")
     if ctx.is12:
-        e(f"    v_lshlrev_b32_e32 v{v_t2}, 2, v2")
+        e(f"    v_lshlrev_b32_e32 v{v_t1}, 2, v2")
     else:
-        # Even m -> (m>>1)*4; odd m -> 32 + (m>>1)*4 so half=0/1 read contiguous 8 floats via b128
-        e(f"    v_lshrrev_b32_e32 v{v_t2}, 1, v2")
-        e(f"    v_lshlrev_b32_e32 v{v_t2}, 2, v{v_t2}")
-        e(f"    v_and_b32_e32 v{v_sb_raw}, 1, v2")
-        e(f"    v_lshl_or_b32 v{v_t2}, v{v_sb_raw}, 5, v{v_t2}")
-    e(f"    v_add_nc_u32_e32 v{v_t2}, s47, v{v_t2}")
-    e(f"    ds_store_b32 v{v_t2}, v{v_t0} offset:0")
-    e(f"    ds_store_b32 v{v_t2}, v{v_t1} offset:64")
+        e(f"    v_lshrrev_b32_e32 v{v_t1}, 1, v2")
+        e(f"    v_lshlrev_b32_e32 v{v_t1}, 2, v{v_t1}")
+        e(f"    v_and_b32_e32 v{v_sc_raw}, 1, v2")
+        e(f"    v_lshl_or_b32 v{v_t1}, v{v_sc_raw}, 5, v{v_t1}")
+    e(f"    v_add_nc_u32_e32 v{v_t1}, s47, v{v_t1}")
+    e(f"    ds_store_b32 v{v_t1}, v{v_t0} offset:0")
     e("    s_mov_b32 exec_lo, s50")
     ctx.wait_lgkm(0)
 
-    # Both gfx1201 and gfx1151 load 8 scales + 8 biases with 4x ds_load_b128
     e(f"    ds_load_b128 v[{v_scale_dst}:{v_scale_dst + 3}], v46 offset:0")
     e(f"    ds_load_b128 v[{v_scale_dst + 4}:{v_scale_dst + 7}], v46 offset:16")
-    e(f"    ds_load_b128 v[{v_bias_dst}:{v_bias_dst + 3}], v46 offset:64")
-    e(f"    ds_load_b128 v[{v_bias_dst + 4}:{v_bias_dst + 7}], v46 offset:80")
     ctx.wait_lgkm(0)
 
 

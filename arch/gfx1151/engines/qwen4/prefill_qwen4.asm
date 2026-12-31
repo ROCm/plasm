@@ -1108,8 +1108,8 @@ pf_qsa_groups:
     ; 3x2 orthogonal prefill QSA attention dispatch (g_wmma_i8 x g_kv8):
     ;   (0/2,0): default pf_qsa_fattn (FP16 hi/lo split)
     ;   (1,0):   k_qsa_attn_pf_i8     (direct FP16 WMMA + 2-row union on FP16 KV)
-    ;   (0/2,1): k_qsa_attn_pf_f16_kv8 (FP16 WMMA + 2-row union on 8.5-bit affine KV8)
-    ;   (1,1):   k_qsa_attn_pf_i8_kv8 (direct zero-requant INT8 WMMA + 2-row union on KV8)
+    ;   (0/2,1): k_qsa_attn_pf_f16_kv8 (FP16 WMMA + 2-row union on FAST8 H_128 8.125-bit KV8)
+    ;   (1,1):   k_qsa_attn_pf_i8_kv8 (direct zero-requant INT8 WMMA + 2-row union on HINT8 H_128 KV8)
     cmp dword [g_wmma_i8],1
     je .attn_use_kernel
     cmp dword [g_kv8],0
@@ -2371,6 +2371,10 @@ pf_qk_rope:
     ENQM KSLOT_QSA_QK_ROPE, 32, 0, 1
     ret
 .pf_qr_kv8:
+    xor ecx,ecx
+    cmp dword [g_wmma_i8],1
+    setne cl
+    mov [r9+KA_QR_FLAGS],ecx
     ENQM KSLOT_QSA_QK_ROPE_KV8, 32, 0, 1
     ret
 %endif
