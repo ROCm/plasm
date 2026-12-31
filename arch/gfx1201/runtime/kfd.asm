@@ -66,6 +66,9 @@ default rel
 %define KFD_CWSR_SIZE       0x1d47000
 %define KFD_CTL_STACK_SZ    0x7000
 %define KFD_HDP_VA_OFF      0x02200000          ; HDP flush page VA: free range below the user cursor
+%define KFD_MEM_USERPTR     0x00000004          ; KFD_IOC_ALLOC_MEM_FLAGS_USERPTR (1 << 2)
+%define MAP_PRIVATE         0x02
+%define MAP_ANONYMOUS       0x20
 
 ; KSYS is `syscall`. A -DKFD_SIM build (CPU-only tests, see arch/gfx1201/tests/hotswap) routes
 ; system calls and a few events to a device model instead, and checks the stack alignment at
@@ -219,12 +222,14 @@ last_fixed_lds: resd 1          ; validated static bytes for last_desc_va
 section .text
 global kfd_init
 global kfd_alloc
+global kfd_free_buf
 global kfd_dispatch
 global kfd_enqueue
 global kfd_enqueue_pgm
 global kfd_kick
 global kfd_sync
 global kfd_fini
+global kfd_get_device_info
 global kfd_print_str
 global kfd_print_hex64
 global kfd_hdp_flush
@@ -472,6 +477,52 @@ kfd_alloc_at:
     mov ecx,16
     rep stosq
 
+    ; USERPTR path: back VA directly with anonymous RAM (zero-copy O_DIRECT DMA + GPU access)
+    test r14d,KFD_MEM_USERPTR
+    jz .alloc_normal
+
+    mov rdi,r12                 ; addr = va
+    mov rsi,r13                 ; length = size
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+    mov r8,-1
+    xor r9d,r9d
+    mov eax,SYS_mmap
+    KSYS
+    cmp rax,r12
+    jne .mmap_err
+
+    lea rdx,[ioc_buf]
+    mov [rdx+0],r12             ; va_addr
+    mov [rdx+8],r13             ; size
+    mov [rdx+24],r12            ; mmap_offset = cpu_va for USERPTR
+    mov eax,[gpu_id]
+    mov [rdx+32],eax            ; gpu_id
+    mov [rdx+36],r14d           ; flags
+
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    KSYS
+    test rax,rax
+    jns .userptr_allocated
+
+    ; Roll back anonymous mapping on KFD alloc failure
+    push rax
+    mov rdi,r12
+    mov rsi,r13
+    mov eax,SYS_munmap
+    KSYS
+    pop rax
+    jmp .err
+
+.userptr_allocated:
+    lea rdx,[ioc_buf]
+    mov rax,[rdx+16]            ; handle
+    mov [r15],rax
+    jmp .map_gpu
+
+.alloc_normal:
     lea rdx,[ioc_buf]
     mov [rdx+0],r12             ; va_addr
     mov [rdx+8],r13             ; size
@@ -511,17 +562,49 @@ kfd_alloc_at:
     mov [rdx+8],rax             ; device_ids_array_ptr
     mov dword [rdx+16],1        ; n_devices
     mov dword [rdx+20],0        ; n_success
-
+.map_retry:
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_MAP_MEMORY_TO_GPU
+    lea rdx,[ioc_buf]
     mov eax,SYS_ioctl
     KSYS
+    cmp rax,-EINTR
+    je .map_retry
     test rax,rax
-    js .err
+    js .rollback_map
+    cmp dword [ioc_buf+20],1
+    jne .rollback_map_partial
 
     xor eax,eax
     jmp .done
+.rollback_map_partial:
+    mov rax,-5
+.rollback_map:
+    push rax
+    test ebx,ebx
+    jz .rb_free
+    mov rdi,r12
+    mov rsi,r13
+    mov eax,SYS_munmap
+    KSYS
+.rb_free:
+    lea rdx,[ioc_buf]
+    mov rax,[r15]
+    mov [rdx+0],rax
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    KSYS
+    pop rax
+    jmp .err
 .mmap_err:
+    lea rdx,[ioc_buf]
+    mov rax,[r15]
+    mov [rdx+0],rax
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    KSYS
     mov rax,-12
 .err:
 .done:
@@ -938,7 +1021,7 @@ kfd_init:
     mov qword [fence_seq],0
     mov dword [ring_stalled],0
     mov dword [batch_err],0
-    mov dword [flush_next],0
+    mov dword [flush_next],1    ; startup: one full SYS acquire (incl. I$) on first dispatch
     mov qword [last_desc_va],0
     mov dword [last_lds_bytes],0xFFFFFFFF
     mov dword [last_block_x],0
@@ -1162,6 +1245,79 @@ kfd_alloc:
     ret
 
 ; ----------------------------------------------------------------------------
+; kfd_free_buf(rdi = va, rsi = size, rdx = handle, ecx = flags) -> void
+; Unmaps from GPU and frees one allocation (FREE before munmap for USERPTR).
+; ----------------------------------------------------------------------------
+kfd_free_buf:
+    test rdx,rdx
+    jz .early
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp,24                  ; [0..23]=ioctl arg (4 pushes + 8 ret + 24 = 64B, 16B aligned)
+    mov rbx,rdi                 ; va
+    mov r12,rsi                 ; size
+    mov r13,rdx                 ; handle
+    mov r14d,ecx                ; flags
+
+    mov [rsp+0],r13
+    lea rax,[gpu_id]
+    mov [rsp+8],rax
+    mov dword [rsp+16],1
+    mov dword [rsp+20],0
+.unmap_retry:
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU
+    mov rdx,rsp
+    mov eax,SYS_ioctl
+    KSYS
+    cmp rax,-EINTR
+    je .unmap_retry
+
+    test r14d,KFD_MEM_USERPTR
+    jnz .free_userptr
+
+    test r14d,KFD_MEM_PUBLIC
+    jz .kfd_free
+    test rbx,rbx
+    jz .kfd_free
+    mov rdi,rbx
+    mov rsi,r12
+    mov eax,SYS_munmap
+    KSYS
+.kfd_free:
+    mov [rsp+0],r13
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov rdx,rsp
+    mov eax,SYS_ioctl
+    KSYS
+    jmp .done
+
+.free_userptr:
+    mov [rsp+0],r13
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_FREE_MEMORY_OF_GPU
+    mov rdx,rsp
+    mov eax,SYS_ioctl
+    KSYS
+    test rbx,rbx
+    jz .done
+    mov rdi,rbx
+    mov rsi,r12
+    mov eax,SYS_munmap
+    KSYS
+.done:
+    add rsp,24
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.early:
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
 ;              edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout)
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
@@ -1279,10 +1435,12 @@ kfd_ring_reclaim:
 ;             -> rax (0 queued, -1 nothing queued)
 ; Direct PM4 compute dispatch into the ring with SH register caching.
 ;   barrier_flag:
-;     0 = NOBAR (zero flush/acquire)
-;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_BAR_GFX12: vector and scalar data caches)
-;     2 = SYS   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_SYS_GFX12: L2, metadata, L1, vector,
-;                scalar and instruction caches; the first dispatch of a batch gets the same acquire)
+;     0 = NOBAR    (zero flush/acquire)
+;     1 = BAR      (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_BAR_GFX12)
+;     2 = SYS      (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_SYS_GFX12:
+;                   L2, metadata, L1, vector, scalar and instruction caches)
+;     3 = GL2_ONLY (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_GL2_ONLY:
+;                   data caches including GL2 without flushing the instruction cache)
 ;   Whatever the flag, a dispatch gets the SYS class when kfd_cache_flush_next asked for it.
 ; -1 on invalid shape, excessive LDS or failed ring reclamation.
 ; No dispatch was written and the batch stays failed until kfd_batch_reset
@@ -1419,25 +1577,41 @@ kfd_enqueue:
     call kfd_emit_ts
 .kp_nostart:
 
-    ; Barrier / Acquire logic
-    cmp dword [queued_disps],0
-    je .emit_sys_acq
+    ; Barrier / Acquire logic: honor flush_next first, then caller's barrier flag directly
     cmp dword [flush_next],0
-    jne .emit_sys_bar_acq       ; code changed since the last system acquire: this dispatch waits for one
-    cmp r9d,2
-    je .emit_sys_bar_acq
+    jne .emit_sys_chk_cs        ; code changed since the last system acquire: full SYS (with GLI_INV)
     test r9d,r9d
     jz .no_bar
+    cmp r9d,2
+    je .emit_sys_chk_cs
+    cmp r9d,3
+    je .emit_gl2_chk_cs
 
-    ; barrier_flag == 1: CS_PARTIAL_FLUSH + ACQUIRE_MEM(BAR)
+    ; barrier_flag == 1: agent-scope data barrier (see header above)
+    cmp dword [queued_disps],0
+    je .emit_bar_acq
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
     add ebp,2
+.emit_bar_acq:
     mov eax,PM4_GCR_BAR_GFX12
     jmp .emit_acq_common
 
-.emit_sys_bar_acq:
-    ; barrier_flag == 2 mid-batch: CS_PARTIAL_FLUSH + ACQUIRE_MEM(SYS)
+.emit_gl2_chk_cs:
+    ; barrier_flag == 3: GL2+L1+GLV+GLK data acquire (no I$ invalidation)
+    cmp dword [queued_disps],0
+    je .emit_gl2_acq
+    mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
+    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    add ebp,2
+.emit_gl2_acq:
+    mov eax,PM4_GCR_GL2_ONLY
+    jmp .emit_acq_common
+
+.emit_sys_chk_cs:
+    ; barrier_flag == 2 or flush_next != 0: full system-scope acquire (includes GLI_INV)
+    cmp dword [queued_disps],0
+    je .emit_sys_acq
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
     add ebp,2
@@ -2016,6 +2190,22 @@ kfd_probe_bar:
     mov dword [kfd_large_bar],1
 .r:
     pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_get_device_info(rdi = u32 *out_fd_kfd, rsi = u32 *out_gpu_id)
+; ----------------------------------------------------------------------------
+kfd_get_device_info:
+    test rdi,rdi
+    jz .gdi_gpu
+    mov eax,[fd_kfd]
+    mov [rdi],eax
+.gdi_gpu:
+    test rsi,rsi
+    jz .gdi_done
+    mov eax,[gpu_id]
+    mov [rsi],eax
+.gdi_done:
     ret
 
 ; ----------------------------------------------------------------------------

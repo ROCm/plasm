@@ -1,0 +1,22 @@
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8) non-WMMA decode kernels
+# translated directly from arch/gfx1201/engines/mistral5_nano/kernels/ via build_kernels.sh.
+# (The 4 sys-bypass kernels use translate_sys_bypass.py; the 3 INT8-WMMA kernels are native
+# gfx1151 LLVM .s under arch/gfx1151/engines/mistral5_nano/kernels/.)
+mistral5_nano	mistral5_nano/kernels/k_m5_i8w32_lmhead.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_bf16_gemv.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_wide_rw.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_gdp3_step.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_dsa_kv_idx.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_router_top10.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_init_wide.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_splitk_reduce.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_rmsnorm.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_gdp_rollback.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_vram_copy.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_build_head_screen.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_quant_x_q8_1.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_head_screen_2bit.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_head_pick_toph.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_head_verify_i8w32.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_zero_vram.asm
+mistral5_nano	mistral5_nano/kernels/k_m5_lmhead_argmax_reduce.asm
