@@ -185,6 +185,8 @@ extern int32_t  ws_prefetch_batch(WsEngine *ws, const uint32_t *rec_ids, uint32_
 extern int32_t  ws_prefetch_h2d_only(WsEngine *ws, const uint32_t *rec_ids, uint32_t count);
 extern int32_t  ws_wait_batch(WsEngine *ws, const uint32_t *rec_ids, uint32_t count, uint32_t flags, uint64_t *out_vas);
 extern void     ws_unpin_batch(WsEngine *ws, const uint32_t *rec_ids, uint32_t count);
+extern int32_t  ws_replace_host_slot(WsEngine *ws, uint32_t victim_rec, uint32_t new_rec,
+                                     const void *src_cpu, uint32_t bytes, uint32_t new_hits);
 extern void     ws_get_stats(const WsEngine *ws, WsStats *out);
 
 /* --- Mock async GPU copy queue (Pool B GTT -> Pool A VRAM) --- */
@@ -1796,6 +1798,540 @@ static void test_mode2_lfu_vram_guard_and_full_ram_demote(void) {
     printf("PASS: test_mode2_lfu_vram_guard_and_full_ram_demote (LFU guard + full-RAM D2H -> protected)\n");
 }
 
+/* ============================================================================
+ * Test 19: Mode 2 exclusive invariant + (N_VRAM + N_HOST) unique capacity
+ * ============================================================================ */
+static void test_mode2_exclusive_capacity_and_release(void) {
+    const uint32_t N_VRAM = 3, N_HOST = 5, N_REC = N_VRAM + N_HOST;
+    const uint64_t SLOT_B = 4096;
+    char tmpl[] = "/tmp/ws_excl_XXXXXX";
+    int fd_w = mkstemp(tmpl);
+    assert(fd_w >= 0);
+
+    uint8_t *file_buf = aligned_alloc(4096, N_REC * SLOT_B);
+    assert(file_buf != NULL);
+    for (uint32_t r = 0; r < N_REC; r++) fill_pattern(file_buf + r * SLOT_B, r + 1500u, (uint32_t)SLOT_B);
+    assert(write(fd_w, file_buf, N_REC * SLOT_B) == (ssize_t)(N_REC * SLOT_B));
+    close(fd_w);
+    free(file_buf);
+
+    int fd = open(tmpl, O_RDONLY);
+    assert(fd >= 0);
+
+    uint8_t *host_arena = aligned_alloc(4096, N_HOST * SLOT_B);
+    uint8_t *vram_arena = aligned_alloc(4096, N_VRAM * SLOT_B);
+    uint64_t ptr_tbl[8] = {0};
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    MockCopyQ cq = { .defer_until_flush = 1 };
+
+    WsConfig cfg = {
+        .mode = WS_MODE_SSD_TO_RAM_TO_VRAM,
+        .n_records = N_REC,
+        .promote_thresh = 2,
+        .ssd_fd = fd,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .ptr_table_gpu = ptr_tbl,
+        .copy_ctx = &cq,
+        .copy_submit = mock_copy_submit,
+        .copy_done = mock_copy_done,
+        .copy_flush = mock_copy_flush,
+        .use_uring = 1,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        WsRecDesc d = { .seg_off = {r * SLOT_B}, .seg_len = {(uint32_t)SLOT_B}, .seg_dst_off = {0} };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+    }
+
+    /* Promote recs 0..2 into Pool A VRAM -> exclusive release frees all 3 Pool B slots */
+    uint32_t v_ids[3] = { 0, 1, 2 };
+    uint64_t vas[8] = {0};
+    assert(ws_prefetch_batch(&ws, v_ids, N_VRAM, WS_FLAG_FORCE_VRAM) == 0);
+    assert(ws_wait_batch(&ws, v_ids, N_VRAM, WS_FLAG_FORCE_VRAM, vas) == 0);
+    ws_unpin_batch(&ws, v_ids, N_VRAM);
+    assert(ws.pool_vram.ready_cnt == N_VRAM);
+    assert(ws.pool_host.ready_cnt == 0);
+    for (uint32_t r = 0; r < N_VRAM; r++) {
+        assert(ws.recs[r].vram_slot != WS_NONE);
+        assert(ws.recs[r].host_slot == WS_NONE);
+    }
+
+    /* Load recs 3..7 into Pool B RAM (all 5 slots) -> total 8 unique resident records */
+    uint32_t h_ids[5] = { 3, 4, 5, 6, 7 };
+    assert(ws_prefetch_batch(&ws, h_ids, N_HOST, WS_FLAG_NO_PROMOTE) == 0);
+    assert(ws_wait_batch(&ws, h_ids, N_HOST, WS_FLAG_NO_PROMOTE, vas) == 0);
+    ws_unpin_batch(&ws, h_ids, N_HOST);
+    assert(ws.pool_vram.ready_cnt == N_VRAM);
+    assert(ws.pool_host.ready_cnt == N_HOST);
+
+    /* Sweep all N_VRAM + N_HOST = 8 records 5 times with zero SSD re-reads */
+    WsStats st0, st1;
+    ws_get_stats(&ws, &st0);
+    assert(st0.ssd_reads == N_REC);
+    for (int sweep = 0; sweep < 5; sweep++) {
+        uint32_t all[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        assert(ws_prefetch_batch(&ws, all, N_REC, WS_FLAG_NO_PROMOTE) == 0);
+        assert(ws_wait_batch(&ws, all, N_REC, WS_FLAG_NO_PROMOTE, vas) == 0);
+        for (uint32_t r = 0; r < N_REC; r++) {
+            verify_pattern((const uint8_t *)(uintptr_t)vas[r], r + 1500u, (uint32_t)SLOT_B);
+        }
+        ws_unpin_batch(&ws, all, N_REC);
+    }
+    ws_get_stats(&ws, &st1);
+    assert(st1.ssd_reads == st0.ssd_reads);
+    assert(st1.vram_hits == st0.vram_hits + 5u * N_VRAM);
+    assert(st1.host_hits == st0.host_hits + 5u * N_HOST);
+    for (uint32_t s = 0; s < N_HOST; s++) assert(ws.pool_host.slots[s].pin_cnt == 0);
+    for (uint32_t s = 0; s < N_VRAM; s++) assert(ws.pool_vram.slots[s].pin_cnt == 0);
+
+    ws_destroy(&ws);
+    close(fd);
+    unlink(tmpl);
+    free(meta);
+    free(vram_arena);
+    free(host_arena);
+    printf("PASS: test_mode2_exclusive_capacity_and_release (%u+%u=%u unique, 0 SSD re-reads)\n",
+           N_VRAM, N_HOST, N_REC);
+}
+
+/* ============================================================================
+ * Test 20: Safe re-touch of a Pool A victim while D2H demotion is in flight
+ * ============================================================================ */
+typedef struct {
+    ManualAsyncCopyQ q;
+    uint32_t complete_on_poll;
+} DelayedD2hCopyQ;
+
+static uint64_t delayed_d2h_done(void *ctx) {
+    DelayedD2hCopyQ *dq = (DelayedD2hCopyQ *)ctx;
+    dq->q.done_polls++;
+    if (dq->complete_on_poll > 0 && dq->q.done_polls >= dq->complete_on_poll) {
+        manual_copy_complete_all(&dq->q);
+    }
+    return dq->q.done_ticket;
+}
+
+static void test_mode2_retouch_during_inflight_d2h(void) {
+    const uint32_t N_REC = 4, N_HOST = 4, N_VRAM = 2;
+    const uint64_t SLOT_B = 4096;
+    char tmpl[] = "/tmp/ws_d2hrt_XXXXXX";
+    int fd_w = mkstemp(tmpl);
+    assert(fd_w >= 0);
+
+    uint8_t *file_buf = aligned_alloc(4096, N_REC * SLOT_B);
+    assert(file_buf != NULL);
+    for (uint32_t r = 0; r < N_REC; r++) fill_pattern(file_buf + r * SLOT_B, r + 1600u, (uint32_t)SLOT_B);
+    assert(write(fd_w, file_buf, N_REC * SLOT_B) == (ssize_t)(N_REC * SLOT_B));
+    close(fd_w);
+    free(file_buf);
+
+    int fd = open(tmpl, O_RDONLY);
+    assert(fd >= 0);
+
+    uint8_t *host_arena = aligned_alloc(4096, N_HOST * SLOT_B);
+    uint8_t *vram_arena = aligned_alloc(4096, N_VRAM * SLOT_B);
+    uint64_t ptr_tbl[4] = {0};
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    DelayedD2hCopyQ dq = {0};
+    dq.complete_on_poll = 1; /* initially complete promptly during setup */
+
+    WsConfig cfg = {
+        .mode = WS_MODE_SSD_TO_RAM_TO_VRAM,
+        .n_records = N_REC,
+        .promote_thresh = 1,
+        .ssd_fd = fd,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .ptr_table_gpu = ptr_tbl,
+        .copy_ctx = &dq,
+        .copy_submit = manual_copy_submit,
+        .copy_done = delayed_d2h_done,
+        .copy_flush = manual_copy_flush,
+        .use_uring = 1,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        WsRecDesc d = { .seg_off = {r * SLOT_B}, .seg_len = {(uint32_t)SLOT_B}, .seg_dst_off = {0} };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+    }
+
+    /* Fill Pool A with recs 0, 1; preload rec 2 into Pool B without promoting */
+    uint32_t b01[2] = { 0, 1 };
+    uint64_t vas[2] = {0};
+    assert(ws_prefetch_batch(&ws, b01, 2, WS_FLAG_FORCE_VRAM) == 0);
+    assert(ws_wait_batch(&ws, b01, 2, WS_FLAG_FORCE_VRAM, vas) == 0);
+    ws_unpin_batch(&ws, b01, 2);
+    uint32_t b2[1] = { 2 };
+    assert(ws_prefetch_batch(&ws, b2, 1, WS_FLAG_NO_PROMOTE) == 0);
+    assert(ws_wait_batch(&ws, b2, 1, WS_FLAG_NO_PROMOTE, vas) == 0);
+    ws_unpin_batch(&ws, b2, 1);
+
+    /* Freeze copy queue so D2H + H2D stay genuinely in flight */
+    dq.complete_on_poll = 0;
+    uint32_t victim_rec = ws.pool_vram.slots[ws.pool_vram.lru_tail].rec_id;
+    assert(ws_prefetch_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+    assert(ws.recs[victim_rec].vram_slot == WS_NONE);
+    assert(ws.recs[victim_rec].host_slot != WS_NONE);
+    uint32_t d2h_slot = ws.recs[victim_rec].host_slot;
+    assert(ws.pool_host.slots[d2h_slot].state == WS_SLOT_LOADING);
+    assert(ws.pool_host.slots[d2h_slot].io_pending == WS_NONE);
+    assert(ws.pool_host.slots[d2h_slot].pin_cnt == 1);
+
+    /* Re-touch victim_rec WHILE its D2H demotion is still in flight */
+    WsStats st0, st1;
+    ws_get_stats(&ws, &st0);
+    uint32_t b_vic[1] = { victim_rec };
+    assert(ws_prefetch_batch(&ws, b_vic, 1, WS_FLAG_NO_PROMOTE) == 0);
+    assert(ws.pool_host.slots[d2h_slot].pin_cnt == 2); /* D2H dst + compute pin */
+
+    /* Complete D2H after 3 poll spins inside ws_wait_batch */
+    dq.complete_on_poll = dq.q.done_polls + 3u;
+    uint64_t vic_va[1] = {0};
+    assert(ws_wait_batch(&ws, b_vic, 1, WS_FLAG_NO_PROMOTE, vic_va) == 0);
+    assert(vic_va[0] == (uint64_t)(uintptr_t)(host_arena + d2h_slot * SLOT_B));
+    verify_pattern((const uint8_t *)(uintptr_t)vic_va[0], victim_rec + 1600u, (uint32_t)SLOT_B);
+    assert(ws.pool_host.slots[d2h_slot].io_pending == 1); /* landed in protected segment */
+    assert(ws.pool_host.slots[d2h_slot].pin_cnt == 1);
+
+    ws_get_stats(&ws, &st1);
+    assert(st1.ssd_reads == st0.ssd_reads); /* zero SSD re-reads */
+
+    ws_unpin_batch(&ws, b_vic, 1);
+    ws_unpin_batch(&ws, b2, 1);
+    ws_poll(&ws);
+    for (uint32_t s = 0; s < N_HOST; s++) assert(ws.pool_host.slots[s].pin_cnt == 0);
+    for (uint32_t s = 0; s < N_VRAM; s++) assert(ws.pool_vram.slots[s].pin_cnt == 0);
+
+    ws_destroy(&ws);
+    close(fd);
+    unlink(tmpl);
+    free(meta);
+    free(vram_arena);
+    free(host_arena);
+    printf("PASS: test_mode2_retouch_during_inflight_d2h (in-flight D2H wait + 0 SSD re-reads)\n");
+}
+
+/* ============================================================================
+ * Test 21: WS_REC_PIN_HOST_BIT safety under concurrent ws_prefetch_h2d_only
+ * Verifies both Mode 2 (exclusive release on unpin) and Mode 1 (HOST_PERMANENT
+ * untouched, zero pin leaks or underflows).
+ * ============================================================================ */
+static void run_pin_host_bit_race(uint32_t mode) {
+    const uint32_t N_REC = 4, N_HOST = 4, N_VRAM = 2;
+    const uint64_t SLOT_B = 4096;
+    char tmpl[] = "/tmp/ws_pinrace_XXXXXX";
+    int fd = -1;
+    if (mode == WS_MODE_SSD_TO_RAM_TO_VRAM) {
+        int fd_w = mkstemp(tmpl);
+        assert(fd_w >= 0);
+        uint8_t *file_buf = aligned_alloc(4096, N_REC * SLOT_B);
+        assert(file_buf != NULL);
+        for (uint32_t r = 0; r < N_REC; r++) fill_pattern(file_buf + r * SLOT_B, r + 1700u, (uint32_t)SLOT_B);
+        assert(write(fd_w, file_buf, N_REC * SLOT_B) == (ssize_t)(N_REC * SLOT_B));
+        close(fd_w);
+        free(file_buf);
+        fd = open(tmpl, O_RDONLY);
+        assert(fd >= 0);
+    }
+
+    uint8_t *host_arena = aligned_alloc(4096, N_HOST * SLOT_B);
+    uint8_t *vram_arena = aligned_alloc(4096, N_VRAM * SLOT_B);
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    ManualAsyncCopyQ cq = {0};
+
+    WsConfig cfg = {
+        .mode = mode,
+        .n_records = N_REC,
+        .promote_thresh = 3, /* keep 1st touch on Pool B without promoting */
+        .ssd_fd = fd,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .copy_ctx = &cq,
+        .copy_submit = manual_copy_submit,
+        .copy_done = manual_copy_done,
+        .copy_flush = manual_copy_flush,
+        .use_uring = (mode == WS_MODE_SSD_TO_RAM_TO_VRAM) ? 1u : 0u,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        WsRecDesc d = { .seg_off = {r * SLOT_B}, .seg_len = {(uint32_t)SLOT_B}, .seg_dst_off = {0} };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+        if (mode == WS_MODE_RAM_TO_VRAM) {
+            fill_pattern(host_arena + r * SLOT_B, r + 1700u, (uint32_t)SLOT_B);
+            assert(ws_preload_host(&ws, r, r) == 0);
+        }
+    }
+
+    /* Pin rec 0 on Pool B with ALLOW_DIRECT_GTT (hits=1 < promote_thresh=3 -> no H2D) */
+    uint32_t b0[1] = { 0 };
+    uint64_t va[1] = {0};
+    assert(ws_prefetch_batch(&ws, b0, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+    assert(ws_wait_batch(&ws, b0, 1, WS_FLAG_ALLOW_DIRECT_GTT, va) == 0);
+    uint32_t hslot = ws.recs[0].host_slot;
+    assert(hslot != WS_NONE && ws.recs[0].vram_slot == WS_NONE);
+    assert(ws.pool_host.slots[hslot].pin_cnt == 1);
+
+    /* Speculatively promote rec 0 to Pool A WHILE compute pin is held on Pool B */
+    assert(ws_prefetch_h2d_only(&ws, b0, 1) == 1);
+    assert(ws.recs[0].vram_slot != WS_NONE);
+    assert(ws.pool_host.slots[hslot].pin_cnt == 2); /* 1 compute + 1 H2D src */
+
+    /* Complete H2D before compute unpins: Pool B must retain compute pin (1) */
+    manual_copy_complete_all(&cq);
+    assert(ws_poll(&ws) == 1u);
+    assert(ws.pool_host.slots[hslot].pin_cnt == 1);
+    assert(ws.pool_vram.slots[ws.recs[0].vram_slot].pin_cnt == 0);
+
+    /* Unpin compute batch: must drop Pool B pin to 0 (no leak, no Pool A underflow) */
+    ws_unpin_batch(&ws, b0, 1);
+    assert(ws.pool_host.slots[hslot].pin_cnt == 0);
+    assert(ws.pool_vram.slots[ws.recs[0].vram_slot].pin_cnt == 0);
+    if (mode == WS_MODE_SSD_TO_RAM_TO_VRAM) {
+        assert(ws.recs[0].host_slot == WS_NONE); /* exclusive release ran on unpin */
+        assert(ws.pool_host.ready_cnt == 0);
+    } else {
+        assert(ws.recs[0].host_slot == hslot);   /* Mode 1 HOST_PERMANENT preserved */
+        assert(ws.pool_host.ready_cnt == N_REC);
+    }
+
+    ws_destroy(&ws);
+    if (fd >= 0) {
+        close(fd);
+        unlink(tmpl);
+    }
+    free(meta);
+    free(vram_arena);
+    free(host_arena);
+    printf("PASS: test_pin_host_bit_h2d_spec_promotion_race (mode=%u)\n", mode);
+}
+
+/* ============================================================================
+ * Test 22: Full Pool B with 100% protected slots still D2H-demotes hotter victim
+ * ============================================================================ */
+static void test_mode2_full_ram_protected_d2h_demote(void) {
+    const uint32_t N_REC = 6, N_HOST = 4, N_VRAM = 2;
+    const uint64_t SLOT_B = 4096;
+    char tmpl[] = "/tmp/ws_prtd2h_XXXXXX";
+    int fd_w = mkstemp(tmpl);
+    assert(fd_w >= 0);
+
+    uint8_t *file_buf = aligned_alloc(4096, N_REC * SLOT_B);
+    assert(file_buf != NULL);
+    for (uint32_t r = 0; r < N_REC; r++) fill_pattern(file_buf + r * SLOT_B, r + 1800u, (uint32_t)SLOT_B);
+    assert(write(fd_w, file_buf, N_REC * SLOT_B) == (ssize_t)(N_REC * SLOT_B));
+    close(fd_w);
+    free(file_buf);
+
+    int fd = open(tmpl, O_RDONLY);
+    assert(fd >= 0);
+
+    uint8_t *host_arena = aligned_alloc(4096, N_HOST * SLOT_B);
+    uint8_t *vram_arena = aligned_alloc(4096, N_VRAM * SLOT_B);
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    MockCopyQ cq = { .defer_until_flush = 1 };
+
+    WsConfig cfg = {
+        .mode = WS_MODE_SSD_TO_RAM_TO_VRAM,
+        .n_records = N_REC,
+        .promote_thresh = 2,
+        .ssd_fd = fd,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .copy_ctx = &cq,
+        .copy_submit = mock_copy_submit,
+        .copy_done = mock_copy_done,
+        .copy_flush = mock_copy_flush,
+        .use_uring = 1,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        WsRecDesc d = { .seg_off = {r * SLOT_B}, .seg_len = {(uint32_t)SLOT_B}, .seg_dst_off = {0} };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+    }
+
+    /* Warm recs 0,1 into Pool A to hits = 5 */
+    uint64_t vas[4] = {0};
+    uint32_t b01[2] = { 0, 1 };
+    for (int i = 0; i < 5; i++) {
+        assert(ws_prefetch_batch(&ws, b01, 2, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+        assert(ws_wait_batch(&ws, b01, 2, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
+        ws_unpin_batch(&ws, b01, 2);
+        ws_poll(&ws);
+    }
+
+    /* Fill Pool B with recs 2,3,4,5 (hits=2 each -> 3 in protected, 1 in prob);
+     * pin the sole probationary slot so only protected slots are evictable. */
+    uint32_t b2345[4] = { 2, 3, 4, 5 };
+    for (int pass = 0; pass < 2; pass++) {
+        assert(ws_prefetch_batch(&ws, b2345, 4, WS_FLAG_NO_PROMOTE) == 0);
+        assert(ws_wait_batch(&ws, b2345, 4, WS_FLAG_NO_PROMOTE, vas) == 0);
+        ws_unpin_batch(&ws, b2345, 4);
+    }
+    assert(ws.pool_host.prot_cnt == 3);
+    uint32_t prob_rec = ws.pool_host.slots[ws.pool_host.lru_tail].rec_id;
+    uint32_t pin_prob[1] = { prob_rec };
+    assert(ws_prefetch_batch(&ws, pin_prob, 1, WS_FLAG_NO_PROMOTE) == 0);
+
+    /* Promote a different Pool B record X (hits -> 6) into Pool A */
+    uint32_t x_rec = (prob_rec == 2u) ? 3u : 2u;
+    uint32_t bx[1] = { x_rec };
+    for (int i = 0; i < 4; i++) {
+        assert(ws_prefetch_batch(&ws, bx, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+        assert(ws_wait_batch(&ws, bx, 1, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
+        ws_unpin_batch(&ws, bx, 1);
+        ws_poll(&ws);
+    }
+    ws_unpin_batch(&ws, pin_prob, 1);
+
+    assert(ws.recs[x_rec].vram_slot != WS_NONE);
+    uint32_t demoted = (ws.recs[0].vram_slot == WS_NONE) ? 0u : 1u;
+    assert(ws.recs[demoted].host_slot != WS_NONE);
+    assert(ws.pool_host.slots[ws.recs[demoted].host_slot].io_pending == 1);
+    verify_pattern((const uint8_t *)(uintptr_t)ws.recs[demoted].live_va, demoted + 1800u, (uint32_t)SLOT_B);
+    for (uint32_t s = 0; s < N_HOST; s++) assert(ws.pool_host.slots[s].pin_cnt == 0);
+    for (uint32_t s = 0; s < N_VRAM; s++) assert(ws.pool_vram.slots[s].pin_cnt == 0);
+
+    ws_destroy(&ws);
+    close(fd);
+    unlink(tmpl);
+    free(meta);
+    free(vram_arena);
+    free(host_arena);
+    printf("PASS: test_mode2_full_ram_protected_d2h_demote (protected Pool B fallback D2H)\n");
+}
+
+/* ============================================================================
+ * Test 23: ws_replace_host_slot prompt-adaptive Pool B replacement
+ * ============================================================================ */
+static void test_replace_host_slot(void) {
+    const uint32_t N_REC = 6, N_HOST = 3, N_VRAM = 1;
+    const uint64_t SLOT_B = 4096;
+    char tmpl[] = "/tmp/ws_repl_XXXXXX";
+    int fd_w = mkstemp(tmpl);
+    assert(fd_w >= 0);
+
+    uint8_t *file_buf = aligned_alloc(4096, N_REC * SLOT_B);
+    assert(file_buf != NULL);
+    for (uint32_t r = 0; r < N_REC; r++) fill_pattern(file_buf + r * SLOT_B, r + 1900u, (uint32_t)SLOT_B);
+    assert(write(fd_w, file_buf, N_REC * SLOT_B) == (ssize_t)(N_REC * SLOT_B));
+    close(fd_w);
+
+    int fd = open(tmpl, O_RDONLY);
+    assert(fd >= 0);
+
+    uint8_t *host_arena = aligned_alloc(4096, N_HOST * SLOT_B);
+    uint8_t *vram_arena = aligned_alloc(4096, N_VRAM * SLOT_B);
+    uint64_t ptr_tbl[6] = {0};
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    MockCopyQ cq = { .defer_until_flush = 1 };
+
+    WsConfig cfg = {
+        .mode = WS_MODE_SSD_TO_RAM_TO_VRAM,
+        .n_records = N_REC,
+        .promote_thresh = 2,
+        .ssd_fd = fd,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .ptr_table_gpu = ptr_tbl,
+        .copy_ctx = &cq,
+        .copy_submit = mock_copy_submit,
+        .copy_done = mock_copy_done,
+        .copy_flush = mock_copy_flush,
+        .use_uring = 1,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        WsRecDesc d = { .seg_off = {r * SLOT_B}, .seg_len = {(uint32_t)SLOT_B}, .seg_dst_off = {0} };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+    }
+
+    /* Load recs 0,1,2 into Pool B */
+    uint32_t b012[3] = { 0, 1, 2 };
+    uint64_t vas[3] = {0};
+    assert(ws_prefetch_batch(&ws, b012, 3, WS_FLAG_NO_PROMOTE) == 0);
+    assert(ws_wait_batch(&ws, b012, 3, WS_FLAG_NO_PROMOTE, vas) == 0);
+
+    /* Must reject while victim rec 0 is pinned */
+    assert(ws_replace_host_slot(&ws, 0, 3, file_buf + 3 * SLOT_B, (uint32_t)SLOT_B, 4) == 0);
+    ws_unpin_batch(&ws, b012, 3);
+
+    /* Replace unpinned victim rec 0 with rec 3 from RAM (0 SSD reads) */
+    WsStats st0, st1;
+    ws_get_stats(&ws, &st0);
+    uint32_t orig_slot = ws.recs[0].host_slot;
+    assert(ws_replace_host_slot(&ws, 0, 3, file_buf + 3 * SLOT_B, (uint32_t)SLOT_B, 4) == 1);
+    assert(ws.recs[0].host_slot == WS_NONE && ws.recs[0].live_va == 0 && ptr_tbl[0] == 0);
+    assert(ws.recs[3].host_slot == orig_slot && ws.recs[3].hits == 4);
+    assert(ws.pool_host.slots[orig_slot].io_pending == 1); /* protected MRU */
+    assert(ptr_tbl[3] == ws.recs[3].live_va);
+    verify_pattern((const uint8_t *)(uintptr_t)ws.recs[3].live_va, 1903u, (uint32_t)SLOT_B);
+
+    /* Subsequent touch of rec 3 is a 0-SSD-read Pool B hit */
+    uint32_t b3[1] = { 3 };
+    assert(ws_prefetch_batch(&ws, b3, 1, WS_FLAG_NO_PROMOTE) == 0);
+    assert(ws_wait_batch(&ws, b3, 1, WS_FLAG_NO_PROMOTE, vas) == 0);
+    verify_pattern((const uint8_t *)(uintptr_t)vas[0], 1903u, (uint32_t)SLOT_B);
+    ws_unpin_batch(&ws, b3, 1);
+    ws_get_stats(&ws, &st1);
+    assert(st1.ssd_reads == st0.ssd_reads);
+    assert(st1.host_hits == st0.host_hits + 1u);
+
+    ws_destroy(&ws);
+    close(fd);
+    unlink(tmpl);
+    free(meta);
+    free(vram_arena);
+    free(host_arena);
+    free(file_buf);
+    printf("PASS: test_replace_host_slot (zero-SSD prompt-adaptive Pool B swap)\n");
+}
+
 int main(void) {
     test_mode1_ram_to_vram();
     run_mode2(1, 1); /* 1-seg packed O_DIRECT bank */
@@ -1815,6 +2351,12 @@ int main(void) {
     test_prefetch_batch_rollback();
     test_slru_scan_resistance();
     test_mode2_lfu_vram_guard_and_full_ram_demote();
+    test_mode2_exclusive_capacity_and_release();
+    test_mode2_retouch_during_inflight_d2h();
+    run_pin_host_bit_race(WS_MODE_SSD_TO_RAM_TO_VRAM);
+    run_pin_host_bit_race(WS_MODE_RAM_TO_VRAM);
+    test_mode2_full_ram_protected_d2h_demote();
+    test_replace_host_slot();
     printf("ALL WEIGHT STREAM TESTS PASSED!\n");
     return 0;
 }

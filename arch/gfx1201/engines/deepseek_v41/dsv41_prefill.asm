@@ -100,6 +100,7 @@ extern eng_pp2_copy
 extern ws_kfd_copy_submit
 extern ws_kfd_copy_flush
 extern ws_kfd_copy_done
+extern ws_replace_host_slot
 %endif
 extern eng_run_final_head
 extern eng_debug_dump_logits
@@ -351,6 +352,21 @@ g_lm_ur_cq_tail:            resq 1
 g_lm_ur_cqes:               resq 1
 g_lm_ur_exp_len:            resd 256            ; P0-8: expected min_ok bytes per SQE slot
 g_lm_ur_half_err:           resd 2              ; P0-8: sticky CQE short-read/error per slab half
+g_lm_slab_slot_rem:         resd LM_SLAB_TOTAL_MAX ; pending io_uring segs per slab slot
+g_lm_slab_slot_done:        resb LM_SLAB_TOTAL_MAX ; 1 once slot bounce-copied & H2D-staged
+g_lm_ur_sq_slot:            resb 256            ; maps SQE slot (0..255) -> slab slot (0..31)
+alignb 64
+g_lm_layer_cnt:             resd DSV41_N_EXPERTS ; per-expert activation counts in current layer
+g_lm_tail_cnt:              resd DSV41_N_EXPERTS ; per-expert activation counts in prompt tail (last 512 tok)
+g_hm_poolb_rec:             resd DSV41_N_EXPERTS ; Pool B hit rec_ids split for early unpin
+g_lm_slab_slot_rec:         resd LM_SLAB_TOTAL_MAX ; global rec_id queued in each slab slot
+g_lm_slab_half_pb_cnt:      resd 2              ; Pool B hits VRAM-staged per half
+g_lm_cur_layer:             resd 1
+g_lm_vram_pinned:           resd 1              ; active pinned count in g_hm_hit_rec
+g_lm_poolb_pinned:          resd 1              ; active pinned count in g_hm_poolb_rec
+g_lm_poolb_rem:             resd 1              ; Pool B hits still pending VRAM stage copy
+g_lm_poolb_direct_used:     resd 1              ; 1 if any Pool B hit fell back to direct GTT read
+g_lm_cur_pad:               resd 1
 
 ; Async Background Engram Prefetcher state (overlaps L1 with L0, L14 with L2..13)
 alignb 64
@@ -4546,6 +4562,7 @@ lm_slab_submit:
     mov [g_lm_slab_half_cnt + rax*4], ecx
     mov dword [g_lm_slab_half_inflight + rax*4], 0
     mov dword [g_lm_ur_half_err + rax*4], 0
+    mov dword [g_lm_slab_half_pb_cnt + rax*4], 0
     mov qword [g_lm_vram_stage_tkt + rax*8], 0
     mov qword [rsp + 16], 0         ; i = 0
 
@@ -4574,6 +4591,7 @@ lm_slab_submit:
     ; Resolve rec_id -> bucket, local_id, WsRecDesc*, fd
     mov rax, [rsp + 8]
     mov r14d, [rax + r12*4]         ; global rec_id = L * 384 + e
+    mov [g_lm_slab_slot_rec + r13*4], r14d
     movzx r8d, byte [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_bucket + r14]
     cmp r8d, DSV41_N_BUCKETS
     jae .err
@@ -4632,12 +4650,14 @@ lm_slab_submit:
     jz .ram_backpressure
     mov ecx, [rsp + 0]
     mov [g_lm_vram_stage_tkt + rcx*8], rax
+    inc dword [g_lm_slab_half_pb_cnt + rcx*4]
     mov rdx, [rsp + 32]
     mov [g_lm_slab_half_vas + r13*8], rdx
     jmp .exp_nx
 .ram_backpressure:
     mov rsi, [rsp + 40]
 .ram_direct_fallback:
+    mov dword [g_lm_poolb_direct_used], 1
     mov [g_lm_slab_half_vas + r13*8], rsi
     jmp .exp_nx
 .ssd_path:
@@ -4654,6 +4674,8 @@ lm_slab_submit:
     mov [rsp + 40], edi             ; fd
 
     mov dword [g_lm_slab_half_bytes + r13*4], 0
+    mov dword [g_lm_slab_slot_rem + r13*4], 0
+    mov byte [g_lm_slab_slot_done + r13], 0
     mov qword [rsp + 48], 0         ; seg = 0..2
 
 .seg_lp:
@@ -4750,6 +4772,8 @@ lm_slab_submit:
     mov dword [g_lm_ur_half_err + rsi*4], -1
 .sqe_reap_ok:
     dec dword [g_lm_slab_half_inflight + rsi*4]
+    movzx esi, byte [g_lm_ur_sq_slot + r10]
+    dec dword [g_lm_slab_slot_rem + rsi*4]
     inc eax
     jmp .sqe_reap_lp
 .sqe_reap_done:
@@ -4792,6 +4816,8 @@ lm_slab_submit:
     mov edx, ecx
     and edx, 255
     mov [g_lm_ur_exp_len + rdx*4], r15d
+    mov [g_lm_ur_sq_slot + rdx], r13b
+    inc dword [g_lm_slab_slot_rem + r13*4]
     mov r8d, [rsp + 0]              ; half (0 or 1)
     mov r10d, edx
     shl r10d, 1
@@ -4900,10 +4926,224 @@ lm_slab_submit:
     pop rbx
     ret
 
+; Internal: lm_slab_finalize_slot(ctx [rdi], half [esi], slot [edx])
+; Finalize one completed slab slot: NT bounce copy, H2D submit, and Pool B swap.
+lm_slab_finalize_slot:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24                     ; 16-byte stack alignment
+    mov rbx, rdi                    ; ctx
+    mov r12d, esi                   ; half (0 or 1)
+    mov r13d, edx                   ; slot (0..31)
+
+    cmp byte [g_lm_slab_slot_done + r13], 0
+    jne .fs_ret
+    mov r15d, [g_lm_slab_half_bytes + r13*4]
+    test r15d, r15d
+    jz .fs_ret
+    mov byte [g_lm_slab_slot_done + r13], 1
+
+    cmp qword [g_lm_slab_bounce_va], 0
+    je .fs_stage
+    mov rdx, [g_lm_slab_stride]
+    imul rdx, r13
+    mov rsi, [g_lm_slab_bounce_va]
+    add rsi, rdx
+    mov rdi, [g_lm_slab_gpu_va]
+    add rdi, rdx
+    mov ecx, r15d
+    cld
+    test rdi, 15
+    jnz .fs_cp_tail
+    cmp ecx, 64
+    jb .fs_cp_tail
+.fs_cp_nt:
+    movdqu xmm0, [rsi + 0]
+    movdqu xmm1, [rsi + 16]
+    movdqu xmm2, [rsi + 32]
+    movdqu xmm3, [rsi + 48]
+    movntdq [rdi + 0], xmm0
+    movntdq [rdi + 16], xmm1
+    movntdq [rdi + 32], xmm2
+    movntdq [rdi + 48], xmm3
+    add rsi, 64
+    add rdi, 64
+    sub ecx, 64
+    cmp ecx, 64
+    jae .fs_cp_nt
+.fs_cp_tail:
+    rep movsb
+    sfence
+
+.fs_stage:
+%ifndef GFX1151
+    cmp qword [g_lm_vram_stage_va], 0
+    je .fs_inject_cache
+    cmp dword [rbx + Dsv41Ctx.kfd_copy_active], 0
+    je .fs_inject_cache
+    cmp dword [g_c1_pf_swapped], 0
+    jne .fs_ret
+    mov ecx, r15d
+    add rcx, 15
+    and rcx, -16
+    mov rdx, [g_lm_slab_stride]
+    cmp rcx, rdx
+    cmova rcx, rdx
+    imul rdx, r13
+    mov rsi, [g_lm_slab_gpu_va]
+    add rsi, rdx                    ; src = System RAM slab (1st hop)
+    add rdx, [g_lm_vram_stage_va]   ; dst = VRAM stage (2nd hop)
+    mov r14, rdx                    ; save dst_va
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_submit
+    test rax, rax
+    jz .fs_inject_cache             ; backpressure fallback: read RAM slab directly
+    mov [g_lm_vram_stage_tkt + r12*8], rax
+    mov [g_lm_slab_half_vas + r13*8], r14
+
+.fs_inject_cache:
+    ; Prompt-adaptive Pool B injection (Mode 2 discrete only, 0 extra SSD reads):
+    ; swap hot/prompt-tail cold experts into coldest unpinned same-layer Pool B slot.
+    cmp dword [rbx + Dsv41Ctx.is_unified], 0
+    jne .fs_ret
+    cmp dword [g_c1_pf_swapped], 0
+    jne .fs_ret
+    cmp dword [rbx + Dsv41Ctx.weights + Dsv41Weights.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .fs_ret
+
+    mov eax, [g_lm_slab_slot_rec + r13*4] ; global rec_id_M
+    mov ecx, [g_lm_cur_layer]       ; L
+    imul edx, ecx, DSV41_N_EXPERTS  ; base_rec = L * 384
+    mov r8d, eax
+    sub r8d, edx                    ; e_M = rec_id_M - base_rec
+    cmp r8d, DSV41_N_EXPERTS
+    jae .fs_ret
+    mov r9d, [g_lm_tail_cnt + r8*4]
+    shl r9d, 4
+    add r9d, [g_lm_layer_cnt + r8*4] ; heat_M = tail_cnt * 16 + layer_cnt
+    cmp ecx, DSV41_CED_SPLIT_LAYER
+    jae .ic_cnt_tail
+    cmp r9d, 16                     ; L0..19: require tail_cnt >= 1 OR layer_cnt >= 16
+    jb .fs_ret
+    jmp .ic_cnt_ok
+.ic_cnt_tail:
+    test r9d, r9d
+    jz .fs_ret
+.ic_cnt_ok:
+    movzx r10d, byte [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_bucket + rax]
+    cmp r10d, DSV41_N_BUCKETS
+    jae .fs_ret
+    movzx r11d, word [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_local_id + rax*2]
+    imul rbp, r10, WsEngine_size
+    lea rbp, [rbx + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + rbp]
+
+    ; Skip if already resident in either pool
+    mov rax, r11
+    shl rax, 5
+    mov rdi, [rbp + WsEngine.recs]
+    cmp dword [rdi + rax + WsRecState.vram_slot], WS_NONE
+    jne .fs_ret
+    cmp dword [rdi + rax + WsRecState.host_slot], WS_NONE
+    jne .fs_ret
+
+    mov [rsp + 0], r11d             ; lid_M
+    mov [rsp + 4], r10d             ; bucket b
+    mov [rsp + 8], edx              ; base_rec = L * 384
+    mov [rsp + 12], r9d             ; heat_M
+    mov r9, rdi                     ; ws_b->recs
+    mov r10, [rbp + WsEngine.pool_host + WsPool.slots]
+    mov r14d, WS_NONE               ; best_lid
+    mov r8d, 0xFFFFFFFF             ; best_key = (heat_C << 8) | min(hits,127)<<1 | prot
+    xor ecx, ecx                    ; e_C = 0..383
+.ic_scan:
+    cmp ecx, DSV41_N_EXPERTS
+    jae .ic_found
+    mov eax, [g_lm_tail_cnt + rcx*4]
+    shl eax, 4
+    add eax, [g_lm_layer_cnt + rcx*4] ; heat_C
+    test eax, eax
+    jz .ic_heat_ok
+    lea edx, [eax + eax]            ; 2 * heat_C
+    cmp edx, [rsp + 12]             ; require 2 * heat_C < heat_M
+    jae .ic_nx
+.ic_heat_ok:
+    mov [rsp + 16], eax             ; save heat_C
+    mov edi, [rsp + 8]
+    add edi, ecx                    ; rec_C = base_rec + e_C
+    movzx eax, byte [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_bucket + rdi]
+    cmp eax, [rsp + 4]
+    jne .ic_nx
+    movzx esi, word [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_local_id + rdi*2]
+    mov rax, rsi
+    shl rax, 5
+    test dword [r9 + rax + WsRecState.flags], WS_REC_HOST_PERMANENT
+    jnz .ic_nx
+    mov edx, [r9 + rax + WsRecState.host_slot]
+    cmp edx, WS_NONE
+    je .ic_nx
+    mov r11d, edx
+    shl r11, 5
+    cmp dword [r10 + r11 + WsSlot.state], WS_SLOT_READY
+    jne .ic_nx
+    cmp dword [r10 + r11 + WsSlot.pin_cnt], 0
+    jne .ic_nx
+    mov eax, [r9 + rax + WsRecState.hits]
+    cmp eax, 127
+    jbe .ic_h_cl
+    mov eax, 127
+.ic_h_cl:
+    add eax, eax
+    or eax, [r10 + r11 + WsSlot.io_pending]
+    mov edx, [rsp + 16]             ; heat_C
+    shl edx, 8
+    or eax, edx                     ; composite key: cold heat_C first, then low hits/prob
+    cmp eax, r8d
+    jae .ic_nx
+    mov r8d, eax
+    mov r14d, esi
+    test eax, eax
+    jz .ic_found
+.ic_nx:
+    inc ecx
+    jmp .ic_scan
+
+.ic_found:
+    cmp r14d, WS_NONE
+    je .fs_ret
+    mov rax, [g_lm_slab_stride]
+    imul rax, r13
+    mov rcx, [g_lm_slab_bounce_va]
+    test rcx, rcx
+    jnz .ic_src_ok
+    mov rcx, [g_lm_slab_gpu_va]
+.ic_src_ok:
+    add rcx, rax                    ; src_cpu in host RAM
+    mov rdi, rbp                    ; ws_b
+    mov esi, r14d                   ; victim_rec
+    mov edx, [rsp + 0]              ; new_rec (lid_M)
+    mov r8d, r15d                   ; bytes
+    mov r9d, 1                      ; new_hits = 1 (matches prefill hit)
+    call ws_replace_host_slot
+%endif
+
+.fs_ret:
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
 ; ============================================================================
 ; Internal: lm_slab_wait(ctx [rdi], half [esi]) -> eax (0 ok, -1 err)
-; Reaps all io_uring CQEs for slab half and, when using a staging buffer,
-; copies each loaded expert into the GPU GTT slab.
+; Reaps all io_uring CQEs for slab half, streaming per-expert bounce copies
+; and Queue #2 RAM->VRAM staging as each expert completes.
 ; ============================================================================
 lm_slab_wait:
     push rbx
@@ -4947,11 +5187,30 @@ lm_slab_wait:
     mov dword [g_lm_ur_half_err + rcx*4], -1
 .cq_ok:
     dec dword [g_lm_slab_half_inflight + rcx*4]
+    movzx edx, byte [g_lm_ur_sq_slot + r11]
+    dec dword [g_lm_slab_slot_rem + rdx*4]
+    jnz .cq_nx
+    cmp ecx, r12d
+    jne .cq_nx
+    cmp dword [g_lm_ur_half_err + rcx*4], 0
+    jne .cq_nx
+    ; Expert complete: overlap bounce copy + Queue #2 H2D behind remaining SSD reads
+    mov rdi, rbx
+    mov esi, ecx
+    call lm_slab_finalize_slot
+.cq_nx:
     inc r13d
     jmp .cq_lp
 .cq_commit:
     mov r8, [g_lm_ur_cq_head]
     mov [r8], r13d
+%ifndef GFX1151
+    cmp qword [g_lm_vram_stage_tkt + r12*8], 0
+    je .cq_no_flush
+    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
+    call ws_kfd_copy_flush
+.cq_no_flush:
+%endif
 
     cmp dword [g_lm_slab_half_inflight + r12*4], 0
     je .wait_done
@@ -4976,91 +5235,34 @@ lm_slab_wait:
     js .err
     PF_PROF_ACC_NOSYNC PROF_PF_MOE_IO_WAIT
 
-    ; If discrete O_DIRECT bounce mode, copy half's slots from anon bounce -> GPU GTT
-    cmp qword [g_lm_slab_bounce_va], 0
-    je .done_ok
+    ; Finalize any slots not yet copied (e.g. pread64 fallback or SQ-full reaped slots)
     mov r13d, [g_lm_slab_half_cnt + r12*4]
-    xor r14d, r14d                  ; i = 0..cnt-1
+    xor r14d, r14d
 .cp_lp:
     cmp r14d, r13d
     jae .done_ok
-    mov eax, r12d
-    imul eax, [g_lm_slab_half]
-    add eax, r14d                   ; slot
-    mov ecx, [g_lm_slab_half_bytes + rax*4]
-    test ecx, ecx
-    jz .cp_nx
-    mov rdx, [g_lm_slab_stride]
-    imul rdx, rax
-    mov rsi, [g_lm_slab_bounce_va]
-    add rsi, rdx
-    mov rdi, [g_lm_slab_gpu_va]
-    add rdi, rdx
-    cld
-    mov r8d, ecx
-    shr ecx, 3
-    rep movsq
-    mov ecx, r8d
-    and ecx, 7
-    rep movsb
+    mov edx, r12d
+    imul edx, [g_lm_slab_half]
+    add edx, r14d
+    cmp byte [g_lm_slab_slot_done + rdx], 0
+    jne .cp_nx
+    mov rdi, rbx
+    mov esi, r12d
+    call lm_slab_finalize_slot
 .cp_nx:
     inc r14d
     jmp .cp_lp
 
 .done_ok:
     sfence
-    PF_PROF_ACC_NOSYNC PROF_PF_MOE_BOUNCE
 %ifndef GFX1151
-    ; Stage SSD-loaded RAM slab slots -> VRAM stage via Queue #2 (2nd hop: RAM -> VRAM)
-    ; and wait for all Queue #2 H2D transfers in this half to land in VRAM.
-    cmp qword [g_lm_vram_stage_va], 0
-    je .vstage_done
-    cmp dword [rbx + Dsv41Ctx.kfd_copy_active], 0
-    je .vstage_done
-    cmp dword [g_c1_pf_swapped], 0
-    jne .vstage_done
-    mov r13d, [g_lm_slab_half_cnt + r12*4]
-    xor r14d, r14d                  ; i = 0..cnt-1
-    xor r15d, r15d                  ; submitted_new = 0
-.vs_lp:
-    cmp r14d, r13d
-    jae .vs_flush
-    mov eax, r12d
-    imul eax, [g_lm_slab_half]
-    add eax, r14d                   ; slot
-    mov ecx, [g_lm_slab_half_bytes + rax*4]
-    test ecx, ecx
-    jz .vs_nx                       ; already staged from Pool B in lm_slab_submit
-    add rcx, 15
-    and rcx, -16
-    mov rdx, [g_lm_slab_stride]
-    cmp rcx, rdx
-    cmova rcx, rdx
-    imul rdx, rax
-    mov rsi, [g_lm_slab_gpu_va]
-    add rsi, rdx                    ; src = System RAM slab (1st hop destination)
-    add rdx, [g_lm_vram_stage_va]   ; dst = VRAM stage (2nd hop destination)
-    push rax
-    push rdx
-    lea rdi, [rbx + Dsv41Ctx.kfd_copy]
-    call ws_kfd_copy_submit
-    pop rdx
-    pop rcx                         ; rcx = slot
-    test rax, rax
-    jz .vs_nx                       ; backpressure fallback: read System RAM slab directly
-    mov [g_lm_vram_stage_tkt + r12*8], rax
-    mov [g_lm_slab_half_vas + rcx*8], rdx
-    mov r15d, 1
-.vs_nx:
-    inc r14d
-    jmp .vs_lp
-.vs_flush:
-    test r15d, r15d
-    jz .vstage_done
+    cmp qword [g_lm_vram_stage_tkt + r12*8], 0
+    je .done_prof
     lea rdi, [rbx + Dsv41Ctx.kfd_copy]
     call ws_kfd_copy_flush
-.vstage_done:
+.done_prof:
 %endif
+    PF_PROF_ACC_NOSYNC PROF_PF_MOE_BOUNCE
     xor eax, eax
     jmp .ret
 .err:
@@ -6277,11 +6479,15 @@ lm_run_interleaved_moe_i8:
     rep stosq
 
 .i8_split_poolb:
+    mov dword [g_lm_poolb_pinned], 0
+    mov dword [g_lm_poolb_rem], 0
+    mov dword [g_lm_poolb_direct_used], 0
 %ifndef GFX1151
     ; On discrete Card 0, move Pool B RAM hits (live_va outside Card 0 Pool A VRAM)
     ; into the double-buffered VRAM staging stream (g_hm_miss_* with src_va != 0) so
     ; Queue #2 H2D-copies Pool B RAM -> VRAM concurrently with Queue #0 compute.
-    ; g_hm_hit_rec is left untouched so post-layer unpin releases all Pool A/B pins.
+    ; Split g_hm_hit_rec into Pool A (g_hm_hit_rec) and Pool B (g_hm_poolb_rec) so
+    ; Pool B hits can be unpinned immediately once their VRAM stage copies complete.
     cmp dword [rbx + Dsv41Ctx.is_unified], 0
     jne .i8_part_hits
     cmp dword [rbx + Dsv41Ctx.kfd_copy_active], 0
@@ -6298,6 +6504,7 @@ lm_run_interleaved_moe_i8:
     mov r12d, [rsp + 16]            ; orig n_hit
     xor r13d, r13d                  ; kept Pool A VRAM hit count
     mov r14d, [rsp + 20]            ; current n_miss (appending Pool B RAM hits)
+    xor r15d, r15d                  ; n_poolb_hits
     xor ecx, ecx
 .i8_sp_lp:
     cmp ecx, r12d
@@ -6312,12 +6519,16 @@ lm_run_interleaved_moe_i8:
     mov [g_hm_miss_u + r14*4], edx
     mov edx, [g_hm_hit_rec + rcx*4]
     mov [g_hm_miss_rec + r14*4], edx
+    mov [g_hm_poolb_rec + r15*4], edx
     mov [g_hm_miss_vas + r14*8], rax
     inc r14d
+    inc r15d
     jmp .i8_sp_nx
 .i8_sp_vram:
     mov edx, [g_hm_hit_u + rcx*4]
     mov [g_hm_hit_u + r13*4], edx
+    mov edx, [g_hm_hit_rec + rcx*4]
+    mov [g_hm_hit_rec + r13*4], edx
     mov [g_hm_hit_vas + r13*8], rax
     inc r13d
 .i8_sp_nx:
@@ -6326,6 +6537,9 @@ lm_run_interleaved_moe_i8:
 .i8_sp_done:
     mov [rsp + 16], r13d
     mov [rsp + 20], r14d
+    mov [g_lm_vram_pinned], r13d
+    mov [g_lm_poolb_pinned], r15d
+    mov [g_lm_poolb_rem], r15d
 .i8_part_hits:
 %endif
 
@@ -6374,20 +6588,32 @@ lm_run_interleaved_moe_i8:
     rep movsq
 
 .i8_part_miss:
-    ; 2-way partition misses [heavy (cnt > 64) | light (cnt <= 64)]
+    ; 4-way partition: [Pool B heavy | Pool B light | SSD heavy | SSD light]
+    ; Running Pool B hits first lets them unpin before SSD misses finish so
+    ; prompt-tail SSD misses can replace cold L0..19 Pool B slots too.
     mov r12d, [rsp + 20]            ; n_miss
     cmp r12d, 1
     jbe .i8_part_done
     xor r13d, r13d
-    xor r14d, r14d
+    xor r14d, r14d                  ; pass = 0 (PB heavy), 1 (PB light), 2 (SSD heavy), 3 (SSD light)
 .i8_pmx_pass:
     xor ecx, ecx
 .i8_pmx_lp:
     cmp ecx, r12d
     jae .i8_pmx_nxp
+    mov r8, [g_hm_miss_vas + rcx*8]
+    cmp r14d, 2
+    jae .i8_pmx_want_ssd
+    test r8, r8
+    jz .i8_pmx_skip
+    jmp .i8_pmx_src_ok
+.i8_pmx_want_ssd:
+    test r8, r8
+    jnz .i8_pmx_skip
+.i8_pmx_src_ok:
     mov eax, [g_hm_miss_u + rcx*4]
     mov edx, [g_dedup_cnt + rax*4]
-    test r14d, r14d
+    test r14d, 1
     jnz .i8_pmx_light
     cmp edx, LM_I8_MOE_MIN_CNT
     jbe .i8_pmx_skip
@@ -6399,15 +6625,14 @@ lm_run_interleaved_moe_i8:
     mov [g_lm_part_u + r13*4], eax
     mov edx, [g_hm_miss_rec + rcx*4]
     mov [g_lm_part_rec + r13*4], edx
-    mov rdx, [g_hm_miss_vas + rcx*8]
-    mov [g_lm_part_va + r13*8], rdx
+    mov [g_lm_part_va + r13*8], r8
     inc r13d
 .i8_pmx_skip:
     inc ecx
     jmp .i8_pmx_lp
 .i8_pmx_nxp:
     inc r14d
-    cmp r14d, 2
+    cmp r14d, 4
     jb .i8_pmx_pass
     cld
     lea rsi, [g_lm_part_u]
@@ -6520,6 +6745,26 @@ lm_run_interleaved_moe_i8:
     mov rdi, rbx
     mov esi, [rsp + 28]
     call lm_slab_wait_vram
+%ifndef GFX1151
+    mov eax, [rsp + 28]
+    mov ecx, [g_lm_slab_half_pb_cnt + rax*4]
+    test ecx, ecx
+    jz .i8_pb_unpin_done
+    mov dword [g_lm_slab_half_pb_cnt + rax*4], 0
+    sub [g_lm_poolb_rem], ecx
+    jg .i8_pb_unpin_done
+    mov dword [g_lm_poolb_rem], 0
+    cmp dword [g_lm_poolb_direct_used], 0
+    jne .i8_pb_unpin_done
+    mov edx, [g_lm_poolb_pinned]
+    test edx, edx
+    jz .i8_pb_unpin_done
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [g_hm_poolb_rec]
+    call dsv41_weights_unpin_batch
+    mov dword [g_lm_poolb_pinned], 0
+.i8_pb_unpin_done:
+%endif
     mov eax, [rsp + 28]
     mov dword [rsp + 60], 3         ; slab weights -> GL2_ONLY barrier=3
     mov dword [rsp + 108], 0
@@ -9870,6 +10115,35 @@ dsv41_prefill_layer_major_pos:
 
 .g_p3_init:
     mov [rsp + 0x0020], r11d        ; n_uniq
+    mov [g_lm_cur_layer], r14d
+    lea rsi, [rsp + 0x0060]
+    lea rdi, [g_lm_layer_cnt]
+    mov ecx, DSV41_N_EXPERTS / 2
+    cld
+    rep movsq
+    ; Compute prompt-tail expert counts over last 512 tokens [max(tok_start, N-512) .. N-1]
+    lea rdi, [g_lm_tail_cnt]
+    xor eax, eax
+    mov ecx, DSV41_N_EXPERTS / 2
+    rep stosq
+    mov eax, [rsp + 0x0000]         ; N
+    sub eax, 512
+    cmp eax, [rsp + 0x0058]         ; tok_start
+    jge .g_tc_st
+    mov eax, [rsp + 0x0058]
+.g_tc_st:
+    imul ecx, eax, DSV41_TOP_K
+    mov edx, [rsp + 0x0000]
+    imul edx, edx, DSV41_TOP_K
+    mov r8, [g_lm_topk_ids_va]
+.g_tc_lp:
+    cmp ecx, edx
+    jae .g_tc_done
+    mov eax, [r8 + rcx*4]
+    inc dword [g_lm_tail_cnt + rax*4]
+    inc ecx
+    jmp .g_tc_lp
+.g_tc_done:
     mov r8, [g_lm_topk_ids_va]
     mov r9, [g_lm_topk_w_va]
     mov r10, [g_lm_flat_tok]
@@ -9948,6 +10222,8 @@ dsv41_prefill_layer_major_pos:
     mov [rsp + 0x0028], r10d        ; n_miss
 
     ; Step 1: Pin & resolve all resident hits (WS_FLAG_NO_PROMOTE)
+    mov dword [g_lm_vram_pinned], 0
+    mov dword [g_lm_poolb_pinned], 0
     test r9d, r9d
     jz .sub_first_miss
     lea rdi, [rbx + Dsv41Ctx.weights]
@@ -9959,6 +10235,7 @@ dsv41_prefill_layer_major_pos:
     js .err_dispatch
     mov eax, [rsp + 0x0024]
     mov [rsp + 0x136C], eax         ; P0-9: lm_hits_pinned = n_hit
+    mov [g_lm_vram_pinned], eax
 
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [g_hm_hit_rec]
@@ -9996,13 +10273,23 @@ dsv41_prefill_layer_major_pos:
     js .err_dispatch
     PF_PROF_T0
 
-    ; Step 3: Unpin resident hits (zero Pool A/B evictions or promotions)
-    mov edx, [rsp + 0x0024]
+    ; Step 3: Unpin remaining resident hits (Pool A + any un-released Pool B)
+    mov edx, [g_lm_vram_pinned]
     test edx, edx
-    jz .ffn_post_init
+    jz .up_pb_rem
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [g_hm_hit_rec]
     call dsv41_weights_unpin_batch
+    mov dword [g_lm_vram_pinned], 0
+.up_pb_rem:
+    mov edx, [g_lm_poolb_pinned]
+    test edx, edx
+    jz .up_done
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [g_hm_poolb_rec]
+    call dsv41_weights_unpin_batch
+    mov dword [g_lm_poolb_pinned], 0
+.up_done:
     mov dword [rsp + 0x136C], 0     ; lm_hits_pinned = 0
 
     ; ------------------------------------------------------------------------
@@ -10283,12 +10570,21 @@ dsv41_prefill_layer_major_pos:
     test rax, rax
     js kfd_batch_abort
     mov dword [rbx + Dsv41Ctx.karg_cursor], 0
-    mov edx, [rsp + 0x136C]
+    mov edx, [g_lm_vram_pinned]
     test edx, edx
-    jz .lm_ed_swap
+    jz .lm_ed_pb
     lea rdi, [rbx + Dsv41Ctx.weights]
     lea rsi, [g_hm_hit_rec]
     call dsv41_weights_unpin_batch
+    mov dword [g_lm_vram_pinned], 0
+.lm_ed_pb:
+    mov edx, [g_lm_poolb_pinned]
+    test edx, edx
+    jz .lm_ed_swap
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [g_hm_poolb_rec]
+    call dsv41_weights_unpin_batch
+    mov dword [g_lm_poolb_pinned], 0
     mov dword [rsp + 0x136C], 0
 .lm_ed_swap:
 %ifndef GFX1151
