@@ -39,11 +39,7 @@ static struct {
     Step1Gpu4ExtRank ext[4];
     float *cos, *sin;                                   /* [max_pos][32]: the draft context's rotation */
     int (*sync)(void *ctx);
-#if STEP1_TP == 8
     uint64_t guard_steps, log_every, next_log, limit, gpu_handoff_in, early_on, overlap_prep, preshuffled, draft_preshuffled, t_early;
-#else
-    uint64_t guard_steps, log_every, next_log, limit, gpu_handoff_in, early_on, preshuffled, draft_preshuffled, t_early;
-#endif
     char hi_obj_path[512], hi_sha_hex[65];
     uint64_t t_bind, t_kick, t_end;                     /* ns: bind of this step, doorbell, results there */
     uint64_t ns_pre, ns_dev, ns_hand, hand_bytes;       /* sums: bind to doorbell, doorbell to end, hand-off copies */
@@ -110,18 +106,16 @@ int step1_main_check(const Step1MainArgs *a, char *err, size_t cap) {
     if (env_num("DSV41_STEP1_GUARD_STEPS", 64, &S.guard_steps, err, cap) || env_num("DSV41_STEP1_LOG", 1000, &S.log_every, err, cap) ||
         env_num("DSV41_STEP1_MAX_POS", UINT32_MAX, &S.limit, err, cap) || env_num("DSV41_STEP1_STAMPS", 1, &S.stamps, err, cap) ||
         env_num("DSV41_STEP1_GPU_HANDOFF_IN", 0, &S.gpu_handoff_in, err, cap) || env_num("DSV41_STEP1_EARLY_TOKENS", 0, &S.early_on, err, cap) ||
-#if STEP1_TP == 8
         env_num("DSV41_STEP1_OVERLAP_PREP", 0, &S.overlap_prep, err, cap) ||
-#endif
         env_num("DSV41_STEP1_DRAFT_PRESHUFFLED", 1, &S.draft_preshuffled, err, cap) ||
         env_num("DSV41_STEP1_PRESHUFFLED", 1, &S.preshuffled, err, cap)) return -1;
     if (S.draft_preshuffled > 1) return fail(err, cap, "DSV41_STEP1_DRAFT_PRESHUFFLED is 0 or 1");
     if (S.preshuffled > 1) return fail(err, cap, "DSV41_STEP1_PRESHUFFLED is 0 or 1");
     if (S.stamps > 1) return fail(err, cap, "DSV41_STEP1_STAMPS is 0 or 1");
     if (S.early_on > 1) return fail(err, cap, "DSV41_STEP1_EARLY_TOKENS is 0 or 1");
-#if STEP1_TP == 8
     if (S.overlap_prep > 1) return fail(err, cap, "DSV41_STEP1_OVERLAP_PREP is 0 or 1");
-#endif
+    if (STEP1_TP == 4 && S.overlap_prep && !S.early_on)
+        return fail(err, cap, "DSV41_STEP1_OVERLAP_PREP=1 needs DSV41_STEP1_EARLY_TOKENS=1");
     if (S.gpu_handoff_in > 1) return fail(err, cap, "DSV41_STEP1_GPU_HANDOFF_IN is 0 or 1");
     if (S.limit < 16) return fail(err, cap, "DSV41_STEP1_MAX_POS is below 16");
     const char *f = getenv("DSV41_STEP1_SET");
@@ -312,9 +306,7 @@ static void early_look(void *ctx) {
     step1_bridge_early_wait(ctx, EARLY_NS);
 #endif
     S.t_early = S.br.early_steps != n ? now_ns() : 0;
-#if STEP1_TP == 8
     if (S.overlap_prep && S.br.early_n > 0u) step1_bridge_prep_early(ctx);
-#endif
 }
 
 static int timed_sync(void *ctx) {
@@ -374,16 +366,15 @@ static int timed_get(void *ctx, int rank, void *dst, uint64_t va, size_t n) {
     const Step1BridgeRank *k = &S.br.rank[rank];
     const int need = S.stamps || step1_serve_bridge_needs_stamps(&S.br);
     if (!need && va == k->recv_va + C1_STOP_OFF + STEP1_BR_LITE_PAD) { for (size_t i = 0; i < n / 4; ++i) ((uint32_t *)dst)[i] = 1; return 0; }
-#if STEP1_TP == 8
     if (!need && (va == k->bank[0].tcom_va + STEP1_BR_TCOM_EXIT_OFF ||
                   (k->has_bank1 && va == k->bank[1].tcom_va + STEP1_BR_TCOM_EXIT_OFF))) {
         for (size_t i = 0; i < n / 8; ++i) ((int64_t *)dst)[i] = 1;
         return 0;
     }
+#if STEP1_TP == 8
     int rc = step1_tp8_get(rank, dst, va, n);
     if (rc > 0) rc = S.own.get_dev(ctx, rank, dst, va, n);
 #else
-    if (!need && va == k->tcom_va + STEP1_BR_TCOM_EXIT_OFF) { for (size_t i = 0; i < n / 8; ++i) ((int64_t *)dst)[i] = 1; return 0; }
     const int rc = S.own.get_dev(ctx, rank, dst, va, n);
 #endif
     if (va == k->mids_va) S.t_read = now_ns();          /* the last read of a step */
@@ -454,6 +445,7 @@ int step1_main_start(const Step1MainArgs *a, char *err, size_t cap) {
     Step1Gpu4KfdOps ops = step1_main_kfd_ops();
     raw_ops = ops;
     ops.alloc_vram_coarse = tail_coarse; ops.alloc_vram_fine_p2p = tail_fine; ops.alloc_vram_exec = tail_exec; ops.alloc_host_coherent = tail_host;
+    ops.second_bank = S.overlap_prep != 0;
 #if STEP1_TP == 8
     ops.alloc_vram_fine_p2p = step1_tp8_alloc; ops.share_recv = step1_tp8_share; ops.ring = step1_tp8_ring; ops.rank0 = 4 * step1_tp8_tray();
 #endif
@@ -475,9 +467,7 @@ int step1_main_start(const Step1MainArgs *a, char *err, size_t cap) {
     const char *rspec = a->rot_spec[0] ? a->rot_spec : "0,0,0,0";
     if (step1_serve_bridge_set_rot(&S.br, rspec, why, sizeof why)) return fail(err, cap, "%s", why);
     step1_serve_bridge_set_fast_host(&S.br, a->fast_host ? 1 : 0);
-#if STEP1_TP == 8
     step1_serve_bridge_set_overlap_prep(&S.br, S.overlap_prep ? 1 : 0);
-#endif
     S.gpu.fast_host = a->fast_host ? 1 : 0;
     if (step1_gpu4_clear_format_bufs(&S.gpu, &S.br)) return fail(err, cap, "the format buffers were not cleared");
 #ifdef SV_DRY
@@ -512,8 +502,9 @@ int step1_main_start(const Step1MainArgs *a, char *err, size_t cap) {
     fprintf(stderr, "server: one-launch step: fast host prep %s\n", S.br.fast_host ? "on" : "off");
     fprintf(stderr, "server: one-launch step: widen mode %s\n", a->widen_active ? "active-only" : "all-slots");
     if (S.early_on) fprintf(stderr, "server: one-launch step: early tokens on\n");
+    if (STEP1_TP == 8 || S.overlap_prep)
+        fprintf(stderr, "server: one-launch step: overlap prep %s\n", S.br.overlap_prep ? "on" : "off");
 #if STEP1_TP == 8
-    fprintf(stderr, "server: one-launch step: overlap prep %s\n", S.br.overlap_prep ? "on" : "off");
     if (step1_tp8_ready(why, sizeof why)) return fail(err, cap, "8 ranks: %s", why);
 #endif
     S.on = 1;
@@ -605,7 +596,6 @@ int step1_main_report(void) {
     for (int i = 0; i < N_PART; ++i) fprintf(stderr, "%s %s %u (%.1f)", i ? "," : "", part_name[i], hist_at(&S.part[i], .5), S.part[i].n ? S.part[i].sum / S.part[i].n : 0.0);
     fprintf(stderr, "; page table %.1f KB a step, guards compared in %llu steps (part of wait), stamps read: %s\n", S.table_bytes / 1e3 / n,
             (unsigned long long)(S.br.steps_run < S.guard_steps ? S.br.steps_run : S.guard_steps), S.stamps ? "yes" : "no");
-#if STEP1_TP == 8
     fprintf(stderr, "server: one-launch step: final rotation %d,%d,%d,%d (changes %llu); fast_host %s (btab full %llu, delta %llu, avg delta %.1f B); overlap_prep %s (preps %llu, hits %llu, aborts %llu, wt_hits %llu)\n",
             S.br.rot[0], S.br.rot[1], S.br.rot[2], S.br.rot[3], (unsigned long long)S.br.rot_changes,
             S.br.fast_host ? "on" : "off", (unsigned long long)S.br.btab_full_writes,
@@ -614,13 +604,6 @@ int step1_main_report(void) {
             S.br.overlap_prep ? "on" : "off", (unsigned long long)S.br.overlap_preps,
             (unsigned long long)S.br.overlap_hits, (unsigned long long)S.br.overlap_aborts,
             (unsigned long long)S.br.overlap_wt_hits);
-#else
-    fprintf(stderr, "server: one-launch step: final rotation %d,%d,%d,%d (changes %llu); fast_host %s (btab full %llu, delta %llu, avg delta %.1f B)\n",
-            S.br.rot[0], S.br.rot[1], S.br.rot[2], S.br.rot[3], (unsigned long long)S.br.rot_changes,
-            S.br.fast_host ? "on" : "off", (unsigned long long)S.br.btab_full_writes,
-            (unsigned long long)S.br.btab_delta_writes,
-            S.br.btab_delta_writes ? (double)S.br.btab_delta_bytes / S.br.btab_delta_writes : 0.0);
-#endif
     fprintf(stderr, "server: one-launch step: fallback: %llu verify steps by the engine", (unsigned long long)S.eng_seen);
     for (int i = 0; i < N_WHY; ++i) if (S.why_n[i]) fprintf(stderr, ", %s: %llu", why_name[i], (unsigned long long)S.why_n[i]);
     fputc('\n', stderr);

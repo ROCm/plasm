@@ -36,11 +36,7 @@ enum {
     STEP1_GPU4_BUF_GUARD   = 4096u,     /* 4 KiB mapped guard before & after every device buffer */
     STEP1_GPU4_GUARD_BYTE  = 0xA5u,     /* guard fill byte */
     STEP1_GPU4_KARG_STRIDE = 128u,      /* 64 B aligned kernarg slot per part */
-#if STEP1_TP == 8
     STEP1_GPU4_MAX_BUFS    = 320u,      /* per-rank buffer ledger capacity (incl. bank 1 overlap buffers) */
-#else
-    STEP1_GPU4_MAX_BUFS    = 256u,
-#endif
     STEP1_GPU4_OWNERS      = 4u,        /* compressed KV owners: layers 2, 8, 14, 20 */
     STEP1_GPU4_SELECTORS   = 8u         /* index selectors: layers 2, 8, 14, 20, 24, 28, 32, 36 */
 };
@@ -69,6 +65,7 @@ typedef struct {
     int   (*has_p2p_fine)(void *ctx);        /* checked at init: must return 1 (no fallback) */
     int   (*is_fatal)(void *ctx);            /* checked before kick_all(): non-zero aborts kick */
     int   is_live_gpu;                       /* 1 on real hardware; 0 on CPU stand-in */
+    int   second_bank;                       /* allocate the inactive input bank */
 #if STEP1_TP == 8
     /* Gives the four zeroed receive buffers to the other process and gets its four: peer[g][p] = the address of its rank p
      * in the address space of GPU g. All of it before any table is filled. */
@@ -170,11 +167,9 @@ typedef struct {
     C1Fp           fp_host;
     C1Tp           tp_host;
     C1Ctx          cx_host;
-#if STEP1_TP == 8
     C1Fp           fp_host_b1;
     C1Tp           tp_host_b1;
     C1Ctx          cx_host_b1;
-#endif
     uint8_t       *karg_va[STEP1_GPU4_PARTS]; /* device kernarg slots (COARSE_VRAM) */
     C1Outputs     *outh;                      /* coherent host GTT (4096 B) */
     uint64_t       bytes_by_class[4];         /* accounting per Step1Gpu4MemClass */

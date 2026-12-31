@@ -7,6 +7,7 @@
 # reads the uploaded inputs and tables as the kernels do and checks every row.
 #   on     lone requests one after the other: exact streams, all decode steps in one launch
 #   fast   early tokens, hand-over by the GPU, delta uploads, a rotation, one running request of three: no step by the engine
+#   bank   as fast, and the inputs of the next step go into a second bank while the draft runs
 #   pair   two requests at a time: exact streams, the engine takes over and gives back
 #   limit  DSV41_STEP1_MAX_POS: the engine goes on above the position
 #   off    DSV41_STEP1=0: exact streams, no line of the step
@@ -31,6 +32,8 @@ T=on; ok=1; if start on $ON; then for n in 1 15 16 17 127 128 133 700; do ask $n
 T=fast; ok=1; HI=$(realpath $D/hi_copy.co); FAST="$ON DSV41_STEP1_EARLY_TOKENS=1 DSV41_STEP1_GPU_HANDOFF_IN=1 DSV41_STEP1_HI_OBJ=$HI DSV41_STEP1_HI_SHA=$(sha256sum $HI | cut -d' ' -f1) DSV41_STEP1_WIDEN_ACTIVE=1"
 ARGS="--max-running 1 --step1-rot 3,2,1,0 --step1-fast-host 1"
 if start fast $FAST; then for n in 1 16 17 128 700; do ask $n 90 1; done; ask 100 200 3; stop; want 'early tokens: [1-9][0-9]* steps, 0 missed'; want 'GPU handoff-in launches: [1-9]'; want 'fixed rotation 3,2,1,0'; want ', 0 verify steps by the engine'; else bad "did not start"; fi; [ $ok = 1 ] && echo "PASS $T"
+T=bank; ok=1
+if start bank $FAST DSV41_STEP1_OVERLAP_PREP=1; then for n in 1 16 17 128 700; do ask $n 90 1; done; ask 100 200 3; stop; want 'overlap_prep on \(preps [1-9][0-9]*, hits [1-9]'; want ', 0 verify steps by the engine'; else bad "did not start"; fi; [ $ok = 1 ] && echo "PASS $T"
 ARGS=""
 T=pair; ok=1; if start pair $ON; then ask 200 300 1; ask 100 200 2; ask 60 200 1; stop; want ', [1-9][0-9]* verify steps by the engine'; want 'total: [1-9][0-9]* steps'; else bad "did not start"; fi; [ $ok = 1 ] && echo "PASS $T"
 T=limit; ok=1; if start limit $ON DSV41_STEP1_MAX_POS=500; then ask 380 300 1; stop; want ' 1 out, [1-9][0-9]* verify steps by the engine'; else bad "did not start"; fi; [ $ok = 1 ] && echo "PASS $T"
@@ -43,6 +46,7 @@ refused 'object set: .*wt_copy' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$(real
 refused 'reads preshuffled weights' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$SET DSV41_STEP1_PRESHUFFLED=0
 refused 'draft object reads preshuffled weights' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$SET DSV41_STEP1_DRAFT_PRESHUFFLED=0
 refused 'needs DSV41_STEP1_HI_SHA' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$SET DSV41_STEP1_GPU_HANDOFF_IN=1
+refused 'OVERLAP_PREP=1 needs DSV41_STEP1_EARLY_TOKENS=1' DSV41_KV4=1 DSV41_STEP1=1 DSV41_STEP1_SET=$SET DSV41_STEP1_EARLY_TOKENS=0 DSV41_STEP1_OVERLAP_PREP=1
 [ $ok = 1 ] && echo "PASS $T"
 T=fault; ok=1; if start fault $ON DSV41_DRY_STEP1_FAULT=timeout:20; then PLEN=100 GEN=400 timeout 60 python3 dry_client.py $P 1 > $L.client 2>&1 && bad "the stream was complete"
     wait $PID && bad "exit code 0"; want 'timed out'; want 'ENDED BY A FAULT: 19 steps'; else bad "did not start"; fi; [ $ok = 1 ] && echo "PASS $T"
