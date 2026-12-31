@@ -204,6 +204,19 @@ f:  call kfd_enqueue
         ["rcx", "r8", "rdx"],
     ),
     (
+        "bsf and bsr write dst and read src",
+        """
+f:  call kfd_enqueue
+    bsf r10d,ebx
+    bsr r11d,r10d
+    mov [rbx],r11
+    bsf eax,r8d
+    bsr edx,r9d
+    ret
+""",
+        ["r8", "r9"],
+    ),
+    (
         "exit does not return",
         """
 pick:
