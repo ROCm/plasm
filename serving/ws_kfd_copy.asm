@@ -464,6 +464,7 @@ ws_kfd_copy_flush:
     cmp rax, r15
     jb .fl_bp_wait
     call ws_copy_log_timeout
+    mov [rbx + WsKfdCopy.next_ticket], r13
     mov dword [rbx + WsKfdCopy.open_count], 0
     jmp .fl_done
 .fl_bp_ok:
