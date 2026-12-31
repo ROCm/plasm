@@ -170,6 +170,19 @@ Normalized: the section table fields and `e_flags` of the ELF header count as ze
 `e_flags` may be 0x149 or 0x449. Both are gfx1250 without a demand on XNACK or SRAMECC. The server does not read the field.
 After a reviewed change of a kernel, write new hashes with `check_step1.py --write`.
 
+### One-launch decode step (TP8, two trays)
+
+`dsv41_server_tp8` runs the one-launch decode step across eight GPUs in two four-GPU trays (`STEP1_TP=8`; see `step1/step1_tp8.h`
+and `step1/step1_tp8_set.h`). `k_dsv41_step1_tp8_target.s` and `k_dsv41_step1_tp8_draft.s` hold all eight ranks (`.if RANK` 0..7)
+and are assembled and checked with `make -C step1 tp8` against the normalized hashes in `step1/loaded_tp8.sha256`.
+
+- Same launch shape per rank as TP4: 256 groups of 512 threads in clusters of 16, 315,920 B of dynamic LDS, 76 B of arguments,
+  zero scratch, and a `v_nop` after every tensor instruction.
+- Routed MoE up/gate dynamically splits K in two when a group owns one routed expert group and runs the full-K path when it owns
+  two or more; workgroups with zero groups skip cleanly.
+- Each wait of the key selection has its own counter. If two keys have the same score at the limit, layer 20 keeps the lower one.
+- CPU tests: `make -C step1 test` and `step1/dry_test_tp8.sh` (two loopback processes with shared-memory receive buffers).
+
 ### Lamport overlap (TP4, off by default)
 
 With `DSV41_SEAM_PUSH=1`, set `DSV41_LAMPORT_OVERLAP=11` to overlap a WO_B

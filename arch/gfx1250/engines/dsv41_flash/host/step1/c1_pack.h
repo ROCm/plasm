@@ -1,8 +1,9 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
-/* Number formats and weight layouts of the one-launch step, TP4 share of one rank. */
+/* Number formats and weight layouts of the one-launch step, share of one rank (C1_FFN_COLS expert columns, padded to C1_FFN_PAD). */
 #ifndef C1_PACK_H
 #define C1_PACK_H
+#include "step1_c1.h"
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -28,24 +29,25 @@ static inline void c1_scale_row(uint8_t *out, const uint8_t *src, size_t row, si
     uint8_t *t = out + row/32*32*ks + row%32*4;
     for (size_t q = 0; q < ks; q++) t[q/4*128 + q%4] = src && q < have ? src[q] : 127;
 }
-/* One routed expert: gate and up rows [2304][2560] FP4, their scales [2304][160]; rows lo .. lo+575 are this rank's. */
+/* One routed expert: gate and up rows [2304][2560] FP4, their scales [2304][160]; rows lo .. lo+C1_FFN_COLS-1 are this rank's. */
 static inline void c1_pack_gu(uint8_t *w, uint8_t *s, const uint8_t *g, const uint8_t *gs, const uint8_t *u, const uint8_t *us, size_t lo) {
-    for (size_t i = 0; i < 640; i++) for (int k = 0; k < 2; k++) {
+    for (size_t i = 0; i < C1_FFN_PAD; i++) for (int k = 0; k < 2; k++) {
         const uint8_t *a = k ? u : g, *b = k ? us : gs;
-        c1_shuffle_row(w, i < 576 ? a + (lo + i)*2560 : NULL, 2*i + k, 2560);
-        c1_scale_row(s, i < 576 ? b + (lo + i)*160 : NULL, 2*i + k, 160, 160);
+        c1_shuffle_row(w, i < C1_FFN_COLS ? a + (lo + i)*2560 : NULL, 2*i + k, 2560);
+        c1_scale_row(s, i < C1_FFN_COLS ? b + (lo + i)*160 : NULL, 2*i + k, 160, 160);
     }
 }
-/* Down weights [5120][1152] FP4, scales [5120][72]; columns lo .. lo+575 are this rank's, padded to 640. */
+/* Down weights [5120][1152] FP4, scales [5120][72]; columns lo .. lo+C1_FFN_COLS-1 are this rank's. */
 static inline void c1_pack_dn(uint8_t *w, uint8_t *s, const uint8_t *d, const uint8_t *ds, size_t lo) {
     for (size_t r = 0; r < 5120; r++) {
-        uint8_t row[320] = {0}; memcpy(row, d + r*1152 + lo/2, 288);
-        c1_shuffle_row(w, row, r, 320); c1_scale_row(s, ds + r*72 + lo/32, r, 20, 18);
+        uint8_t row[C1_FFN_PAD/2] = {0}; memcpy(row, d + r*1152 + lo/2, C1_FFN_COLS/2);
+        c1_shuffle_row(w, row, r, C1_FFN_PAD/2); c1_scale_row(s, ds + r*72 + lo/32, r, C1_FFN_PAD/32, C1_FFN_COLS/32);
     }
 }
-/* The shared expert, FP8 with 32 x 32 scales: units of 32 lanes x 64 B + 32 x 4 scales. 18 x 160 gate/up units, then 320 x 5 down. */
+/* The shared expert, FP8 with 32 x 32 scales: units of 32 lanes x 64 B + 32 x 4 scales. Gate/up units first, then the down units
+ * (18 x 160 and 320 x 5 for 576 columns, 9 x 160 and 320 x 3 for 288). */
 static inline void c1_pack_shared(uint8_t *out, const uint8_t *g, const uint8_t *gs, const uint8_t *u, const uint8_t *us, const uint8_t *d, const uint8_t *ds, size_t lo) {
-    for (size_t t = 0; t < 72; t++) for (size_t k = 0; k < 40; k++) {
+    for (size_t t = 0; t < C1_FFN_COLS/8; t++) for (size_t k = 0; k < 40; k++) {
         uint8_t *p = out + ((t/4*40 + k)*4 + t%4)*2176;
         for (size_t l = 0; l < 32; l++) {
             size_t r = l%16, row = lo + t*8 + r%8; const uint8_t *w = (r < 8 ? g : u) + row*5120 + k*128 + l/16*16, *s = (r < 8 ? gs : us) + row/32*160 + k*4;
@@ -53,16 +55,16 @@ static inline void c1_pack_shared(uint8_t *out, const uint8_t *g, const uint8_t 
             memcpy(p + 2048 + l*4, s, 4);
         }
     }
-    for (size_t t = 0; t < 320; t++) for (size_t k = 0; k < 5; k++) {
-        uint8_t *p = out + (2880 + t*5 + k)*2176;
+    for (size_t t = 0; t < 320; t++) for (size_t k = 0; k < (C1_FFN_COLS + 127)/128; k++) {
+        uint8_t *p = out + (C1_FFN_COLS*5 + t*((C1_FFN_COLS + 127)/128) + k)*2176;
         for (size_t l = 0; l < 32; l++) {
             size_t row = t*16 + l%16;
-            for (size_t c = 0; c < 4; c++) { size_t x = k*128 + l/16*16 + c*32; if (x < 576) memcpy(p + l*64 + c*16, d + row*2304 + lo + x, 16); else memset(p + l*64 + c*16, 0, 16); }
-            for (size_t q = 0; q < 4; q++) p[2048 + l*4 + q] = k*4 + q < 18 ? ds[row/32*72 + lo/32 + k*4 + q] : 127;
+            for (size_t c = 0; c < 4; c++) { size_t x = k*128 + l/16*16 + c*32; if (x < C1_FFN_COLS) memcpy(p + l*64 + c*16, d + row*2304 + lo + x, 16); else memset(p + l*64 + c*16, 0, 16); }
+            for (size_t q = 0; q < 4; q++) p[2048 + l*4 + q] = k*4 + q < C1_FFN_COLS/32 ? ds[row/32*72 + lo/32 + k*4 + q] : 127;
         }
     }
 }
-/* Head share [32320][5120] bf16 -> [2020 tiles][40 steps][32 lanes x 64 B FP8, 16 rows x 4 scales]; t = one tile. */
+/* Head share [C1_HEAD_ROWS][5120] bf16 -> [C1_HEAD_TILES tiles][40 steps][32 lanes x 64 B FP8, 16 rows x 4 scales]; t = one tile. */
 static inline void c1_pack_head(uint8_t *out, const uint16_t *w, size_t t) {
     for (size_t k = 0; k < 40; k++) for (size_t r = 0; r < 16; r++) for (size_t q = 0; q < 4; q++) {
         const uint16_t *x = w + (t*16 + r)*5120 + k*128 + q*32; float a = 0; int e; uint8_t *p = out + (t*40 + k)*2112;

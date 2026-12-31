@@ -260,15 +260,81 @@ int step1_serve_bridge_init(Step1ServeBridge *b, int enabled, int kv4_active,
         if (r > 0 && ranks[r].ring_swa.step_slot != ranks[0].ring_swa.step_slot)
             return -1;
         b->rank[r] = ranks[r];
+#if STEP1_TP == 8
+        if (b->rank[r].bank[0].fp_va == 0u) {
+            Step1BankVAs *b0 = &b->rank[r].bank[0];
+            b0->cnt_va      = b->rank[r].cnt_va;
+            b0->ss_va       = b->rank[r].ss_va;
+            b0->tcom_va     = b->rank[r].tcom_va;
+            b0->mbest_va    = b->rank[r].mbest_va;
+            b0->fp_va       = b->rank[r].fp_va;
+            b0->tp_va       = b->rank[r].tp_va;
+            b0->tids_va     = b->rank[r].tids_va;
+            b0->dids_va     = b->rank[r].dids_va;
+            b0->sparam_va   = b->rank[r].sparam_va;
+            b0->snap_va     = b->rank[r].snap_va;
+            b0->kmeta_va    = b->rank[r].kmeta_va;
+            b0->kvw_va      = b->rank[r].kvw_va;
+            b0->ctx_kvw_va  = b->rank[r].ctx_kvw_va;
+            b0->rpos_va     = b->rank[r].rpos_va;
+            b0->ibound1_va  = b->rank[r].ibound1_va;
+            b0->ibound2_va  = b->rank[r].ibound2_va;
+            b0->cplan1_va   = b->rank[r].cplan1_va;
+            b0->cplan2_va   = b->rank[r].cplan2_va;
+            b0->wplan1_va   = b->rank[r].wplan1_va;
+            b0->wplan2_va   = b->rank[r].wplan2_va;
+            b0->ctx_rcos_va = b->rank[r].ctx_rcos_va;
+            b0->ctx_rsin_va = b->rank[r].ctx_rsin_va;
+            b0->wt_desc_va  = b->rank[r].wt_desc_va;
+        }
+        if (b->rank[r].has_bank1) {
+            const Step1BankVAs *b0 = &b->rank[r].bank[0];
+            const Step1BankVAs *b1 = &b->rank[r].bank[1];
+            if (!b1->cnt_va || !b1->ss_va || !b1->tcom_va || !b1->mbest_va ||
+                !b1->fp_va || !b1->tp_va || !b1->tids_va || !b1->dids_va ||
+                !b1->sparam_va || !b1->snap_va || !b1->kmeta_va || !b1->kvw_va ||
+                !b1->ctx_kvw_va || !b1->rpos_va || !b1->ibound1_va || !b1->ibound2_va ||
+                !b1->cplan1_va || !b1->cplan2_va || !b1->wplan1_va || !b1->wplan2_va ||
+                !b1->ctx_rcos_va || !b1->ctx_rsin_va ||
+                (ops->enqueue_wt_copy && !b1->wt_desc_va) ||
+                b1->cnt_va == b0->cnt_va || b1->fp_va == b0->fp_va || b1->tp_va == b0->tp_va)
+                return -1;
+        }
+#endif
     }
+#if STEP1_TP == 8
+    for (uint32_t r = 1; r < STEP1_BR_RANKS; ++r) {
+        if (b->rank[r].has_bank1 != b->rank[0].has_bank1) return -1;
+    }
+#endif
     b->ops = *ops;
     b->ops_ctx = ops_ctx;
     b->initialized = 1;
     return 0;
 }
 
+#if STEP1_TP == 8
+static void invalidate_prepped(Step1ServeBridge *b) {
+    if (b && b->prepped.valid) {
+        b->prepped.valid = 0;
+        b->overlap_aborts++;
+    }
+}
+
+void step1_serve_bridge_set_overlap_prep(Step1ServeBridge *b, int on) {
+    if (!b) return;
+    b->overlap_prep = on ? 1 : 0;
+    if (!b->overlap_prep) invalidate_prepped(b);
+}
+#else
+#define invalidate_prepped(b) ((void)0)
+#endif
+
 void step1_serve_bridge_mark_obj_changed(Step1ServeBridge *b) {
-    if (b) b->cyc_dirty = 1;
+    if (b) {
+        b->cyc_dirty = 1;
+        invalidate_prepped(b);
+    }
 }
 
 int step1_serve_bridge_is_resident(const Step1ServeBridge *b, uint32_t slot, uint64_t req_id) {
@@ -306,6 +372,9 @@ int step1_serve_bridge_can_handle(const Step1ServeBridge *b,
 void step1_serve_bridge_drop_slot(Step1ServeBridge *b, uint32_t slot) {
     if (!b) return;
     if (b->btab_valid && b->btab_slot == slot) b->btab_valid = 0;
+#if STEP1_TP == 8
+    if (b->prepped.valid && b->prepped.slot == slot) invalidate_prepped(b);
+#endif
     for (uint32_t s = 0; s < STEP1_BR_MAX_RING_SLOTS; ++s) {
         if (b->owner[s].valid && b->owner[s].sched_slot == slot) {
             memset(&b->owner[s], 0, sizeof(b->owner[s]));
@@ -320,6 +389,9 @@ int step1_serve_bridge_evict(Step1ServeBridge *b, uint32_t slot, uint64_t req_id
     (void)paged_swa;
     if (!b || !b->initialized || b->faulted || slot >= b->max_reqs) return -1;
     if (b->btab_valid && b->btab_slot == slot) b->btab_valid = 0;
+#if STEP1_TP == 8
+    if (b->prepped.valid && b->prepped.slot == slot) invalidate_prepped(b);
+#endif
     const uint32_t step_slot = b->rank[0].ring_swa.step_slot;
     Step1RingOwner *ow = &b->owner[step_slot];
 
@@ -353,7 +425,10 @@ static int cold_clear_all_ranks(Step1ServeBridge *b, const char **why) {
     for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
         const Step1BridgeRank *rk = &b->rank[r];
         /* Clear BOTH halves of recv (including STOP and kt-lite), tcom, cnt, ss, cyc, outh */
-        if (b->ops.zero_dev(b->ops_ctx, (int)r, rk->recv_va, C1_RECV_BYTES) != 0 ||
+        if (
+#if STEP1_TP == 4   /* with 8 ranks recv is shared by now, and was cleared before that */
+            b->ops.zero_dev(b->ops_ctx, (int)r, rk->recv_va, C1_RECV_BYTES) != 0 ||
+#endif
             b->ops.zero_dev(b->ops_ctx, (int)r, rk->tcom_va, STEP1_BR_TCOM_BYTES) != 0 ||
             b->ops.zero_dev(b->ops_ctx, (int)r, rk->cnt_va, C1_CNT_BYTES) != 0 ||
             b->ops.zero_dev(b->ops_ctx, (int)r, rk->ss_va, STEP1_BR_SS_BYTES) != 0 ||
@@ -361,19 +436,41 @@ static int cold_clear_all_ranks(Step1ServeBridge *b, const char **why) {
             *why = "step1 initial cold clear failed";
             return -1;
         }
+#if STEP1_TP == 8
+        if (rk->has_bank1) {
+            const Step1BankVAs *b1 = &rk->bank[1];
+            if (b->ops.zero_dev(b->ops_ctx, (int)r, b1->tcom_va, STEP1_BR_TCOM_BYTES) != 0 ||
+                b->ops.zero_dev(b->ops_ctx, (int)r, b1->cnt_va, C1_CNT_BYTES) != 0 ||
+                b->ops.zero_dev(b->ops_ctx, (int)r, b1->ss_va, STEP1_BR_SS_BYTES) != 0) {
+                *why = "step1 initial cold clear bank1 failed";
+                return -1;
+            }
+        }
+#endif
         memset(rk->outh, 0, sizeof(C1Outputs));
     }
     b->cold_clear_done = 1;
     b->cyc_dirty = 0;
     b->const_inputs_valid = 0;
+#if STEP1_TP == 8
+    b->bank_const_valid[0] = 0;
+    b->bank_const_valid[1] = 0;
+    b->bank_synth_valid[0] = 0;
+    b->bank_synth_valid[1] = 0;
+#endif
     b->btab_valid = 0;
     b->sparam_synth_valid = 0;
+    invalidate_prepped(b);
     return 0;
 }
 
 /* The bridge sets out and verdict of the step's slot to -1 before the launch, and the target writes every word once, with
  * its final value (>= 0 up to the accepted count). So the words prove themselves: no order between them is assumed. */
+#if STEP1_TP == 8
+int step1_bridge_preview(Step1ServeBridge *b, int32_t tok[6]) {
+#else
 int step1_bridge_early_look(Step1ServeBridge *b, int32_t tok[6]) {
+#endif
     const uint32_t os = b->out_slot & 1u;
     int32_t acc = -1;
     for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
@@ -390,11 +487,21 @@ int step1_bridge_early_look(Step1ServeBridge *b, int32_t tok[6]) {
         }
     }
     if (b->early_forced && (uint32_t)acc + 1u != b->early_forced) return -1;
+#if STEP1_TP == 8
+    return acc + 1;
+}
+
+int step1_bridge_early_look(Step1ServeBridge *b, int32_t tok[6]) {
+    const int n = step1_bridge_preview(b, tok);
+    if (n <= 0) return n;
+#else
+    const int n = acc + 1;
+#endif
     for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {   /* a poll that ran out of time inside the target: not a result */
         int32_t stop = -1;
         if (b->ops.get_dev(b->ops_ctx, (int)r, &stop, b->rank[r].recv_va + C1_STOP_OFF, sizeof stop) != 0 || stop != 0) return -1;
     }
-    return acc + 1;
+    return n;
 }
 
 static uint64_t early_ns(void) {
@@ -421,6 +528,171 @@ void step1_bridge_early_wait(Step1ServeBridge *b, uint64_t limit_ns) {
     b->early_tokens(b->early_ctx, b->early_tok, (uint32_t)n);
 }
 
+#if STEP1_TP == 8
+/* Host Step A: while draft executes on cur_bank, prepare the next step's seq_len-dependent inputs
+ * into inactive bank (cur_bank ^ 1) and inactive outh slot (out_slot ^ 1). Never enqueues or kicks. */
+void step1_bridge_prep_early(Step1ServeBridge *b) {
+    if (!b || !b->overlap_prep || !b->initialized || b->faulted) return;
+    if (!b->in_flight.valid || !b->rank[0].has_bank1) return;
+    if (b->early_n < 1u || b->early_n > STEP1_HO_MAX_ROWS) return;
+    if (b->cyc_dirty || ((b->steps_run + 1u) % 4096u) == 0u) return;
+
+    const uint32_t seq_next = b->in_flight.seq_len + b->early_n;
+    if (!seq_len_in_bounds(b, seq_next)) return;
+    const int32_t anc_i32 = b->early_tok[b->early_n - 1u];
+    if (anc_i32 < 0 || (uint32_t)anc_i32 >= b->in_flight.vocab_size) return;
+    const uint32_t anchor_next = (uint32_t)anc_i32;
+
+    int32_t eng_next[3];
+    if (step1_handoff_engram_to_prefill(b->in_flight.snap, b->early_n, STEP1_HO_MAX_ROWS, eng_next) != 0)
+        return;
+
+    const uint32_t nb = (b->cur_bank ^ 1u) & 1u;
+    const uint32_t next_os = (b->out_slot ^ 1u) & 1u;
+    const uint32_t step_slot = b->in_flight.step_slot;
+    const int fast = b->fast_host ? 1 : 0;
+
+    uint32_t sparam[STEP1_BR_SPARAM_F32];
+    step1_serve_fill_sparam_greedy(sparam, next_os);
+    if (step1_sim_params(sparam, b->in_flight.al, b->in_flight.forced)) return;
+
+    int32_t kvw[6], kmeta[6 * 4], ibound1[6], ibound2[6];
+    int32_t cplan1[STEP1_BR_PLAN_CAP * 4], cplan2[STEP1_BR_PLAN_CAP * 4];
+    int32_t wplan1[STEP1_BR_PLAN_CAP * 4], wplan2[STEP1_BR_PLAN_CAP * 4];
+    int64_t rpos[6];
+    int64_t mbest_init[STEP1_BR_MBEST_N];
+
+    step1_serve_fill_kmeta(seq_next, STEP1_HO_MAX_ROWS, step_slot, kvw, kmeta);
+    step1_serve_fill_plans(seq_next, STEP1_HO_MAX_ROWS, ibound1, ibound2, cplan1, cplan2, wplan1, wplan2);
+    for (uint32_t i = 0; i < STEP1_HO_MAX_ROWS; ++i) rpos[i] = (int64_t)(seq_next + i);
+    for (uint32_t i = 0; i < STEP1_BR_MBEST_N; ++i) mbest_init[i] = INT64_MIN;
+
+    float ctx_rcos[6 * STEP1_BR_ROPE_DIM];
+    float ctx_rsin[6 * STEP1_BR_ROPE_DIM];
+    if (b->run_draft) {
+        if (!b->in_flight.draft_rope_cos || !b->in_flight.draft_rope_sin) return;
+        for (uint32_t i = 0; i < STEP1_HO_MAX_ROWS; ++i) {
+            const size_t src_off = (size_t)(seq_next + i) * STEP1_BR_ROPE_DIM;
+            memcpy(ctx_rcos + (size_t)i * STEP1_BR_ROPE_DIM, b->in_flight.draft_rope_cos + src_off,
+                   sizeof(float) * STEP1_BR_ROPE_DIM);
+            memcpy(ctx_rsin + (size_t)i * STEP1_BR_ROPE_DIM, b->in_flight.draft_rope_sin + src_off,
+                   sizeof(float) * STEP1_BR_ROPE_DIM);
+        }
+    }
+
+    const int upload_sp_full = (!fast || !b->bank_const_valid[nb]) ? 1 : 0;
+    const uint32_t synth_cur[4] = {sparam[7], sparam[45], sparam[46], sparam[47]};
+    const int synth_dirty = (!fast || upload_sp_full || !b->bank_synth_valid[nb] ||
+                             memcmp(synth_cur, b->bank_synth_last[nb], sizeof(synth_cur)) != 0) ? 1 : 0;
+    const size_t plan_bytes = (fast && !upload_sp_full)
+                              ? (size_t)STEP1_HO_MAX_ROWS * 4u * sizeof(int32_t)
+                              : sizeof(cplan1);
+
+    const int use_wt_kernel = (b->ops.enqueue_wt_copy != NULL) ? 1 : 0;
+    int wt_ready = use_wt_kernel ? 1 : 0;
+    uint32_t wt_pages[STEP1_BR_RANKS][STEP1_HO_MAX_ROWS];
+    memset(wt_pages, 0, sizeof(wt_pages));
+    Step1WtDesc wtd[STEP1_BR_RANKS];
+    if (wt_ready) {
+        for (uint32_t r = 0; r < STEP1_BR_RANKS && wt_ready; ++r) {
+            for (uint32_t i = 0; i < STEP1_HO_MAX_ROWS; ++i) {
+                const uint32_t p = (seq_next + i) / 16u;
+                if (p >= b->in_flight.n_pages || p >= b->in_flight.paged_swa[r].n_bt_swa ||
+                    b->in_flight.paged_swa[r].bt_swa[p] >= b->in_flight.paged_swa[r].swa_pages) {
+                    wt_ready = 0;
+                    break;
+                }
+                wt_pages[r][i] = b->in_flight.paged_swa[r].bt_swa[p];
+            }
+        }
+    }
+    if (wt_ready) {
+        for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
+            const Step1BridgeRank *rk = &b->rank[r];
+            const uint64_t v_off = (uint64_t)offsetof(C1Outputs, verdict) +
+                                   (uint64_t)next_os * sizeof(rk->outh->verdict[0]);
+            if (step1_wt_desc_build(&wtd[r], &rk->ring_swa, &b->in_flight.paged_swa[r],
+                                    &rk->ring_comp, &b->in_flight.paged_comp[r],
+                                    rk->outsl_va + v_off, seq_next, b->in_flight.dst_prior_slot) != 0) {
+                wt_ready = 0;
+                break;
+            }
+        }
+    }
+
+    b->prepped.valid = 0;
+    /* A partial speculative upload must force a full refresh on retry. */
+    b->bank_const_valid[nb] = 0;
+    b->bank_synth_valid[nb] = 0;
+    for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
+        const Step1BridgeRank *rk = &b->rank[r];
+        const Step1BankVAs *bk = &rk->bank[nb];
+        memset(rk->outh->out[next_os][0], 0xFF, sizeof(rk->outh->out[next_os][0]));
+        for (int k = 0; k < 3; ++k) rk->outh->verdict[next_os][k][0] = -1;
+
+        if (b->ops.zero_dev(b->ops_ctx, (int)r, bk->cnt_va, C1_CNT_BYTES) != 0 ||
+            b->ops.zero_dev(b->ops_ctx, (int)r, bk->ss_va, STEP1_BR_SS_BYTES) != 0 ||
+            b->ops.zero_dev(b->ops_ctx, (int)r, bk->tcom_va, STEP1_BR_TCOM_BYTES) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->mbest_va, mbest_init, sizeof(mbest_init)) != 0)
+            return;
+
+        if (upload_sp_full) {
+            if (b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va, sparam, sizeof(sparam)) != 0)
+                return;
+        } else {
+            const uint32_t os_word = next_os;
+            const uint64_t os_va = bk->sparam_va + (uint64_t)(C1_OUT_SLOT_ROW * 8u + STEP1_BR_OUT_SLOT_WORD) * 4u;
+            if (b->ops.put_dev(b->ops_ctx, (int)r, os_va, &os_word, sizeof(os_word)) != 0)
+                return;
+            if (synth_dirty) {
+                if (b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va + 7u * 4u, &sparam[7], 4u) != 0 ||
+                    b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va + 45u * 4u, &sparam[45], 12u) != 0)
+                    return;
+            }
+        }
+        if (b->ops.put_dev(b->ops_ctx, (int)r, bk->kmeta_va, kmeta, sizeof(kmeta)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->kvw_va, kvw, sizeof(kvw)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->ctx_kvw_va, kvw, sizeof(kvw)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->rpos_va, rpos, sizeof(rpos)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->ibound1_va, ibound1, sizeof(ibound1)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->ibound2_va, ibound2, sizeof(ibound2)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->cplan1_va, cplan1, plan_bytes) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->cplan2_va, cplan2, plan_bytes) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->wplan1_va, wplan1, plan_bytes) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->wplan2_va, wplan2, plan_bytes) != 0)
+            return;
+        if (b->run_draft) {
+            if (b->ops.put_dev(b->ops_ctx, (int)r, bk->ctx_rcos_va, ctx_rcos, sizeof(ctx_rcos)) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->ctx_rsin_va, ctx_rsin, sizeof(ctx_rsin)) != 0)
+                return;
+        }
+        if (wt_ready) {
+            if (b->ops.put_dev(b->ops_ctx, (int)r, bk->wt_desc_va, &wtd[r], sizeof(wtd[r])) != 0)
+                return;
+        }
+    }
+    if (fast) {
+        b->bank_const_valid[nb] = 1;
+        memcpy(b->bank_synth_last[nb], synth_cur, sizeof(synth_cur));
+        b->bank_synth_valid[nb] = 1;
+    }
+    b->prepped.valid          = 1;
+    b->prepped.bank           = nb;
+    b->prepped.slot           = b->in_flight.slot;
+    b->prepped.req_id         = b->in_flight.req_id;
+    b->prepped.seq_len        = seq_next;
+    b->prepped.out_slot       = next_os;
+    b->prepped.dst_prior_slot = b->in_flight.dst_prior_slot;
+    b->prepped.al             = b->in_flight.al;
+    b->prepped.forced         = b->in_flight.forced;
+    b->prepped.anchor         = anchor_next;
+    memcpy(b->prepped.engram_hist, eng_next, sizeof(eng_next));
+    b->prepped.has_wt_desc    = wt_ready;
+    memcpy(b->prepped.wt_pages, wt_pages, sizeof(wt_pages));
+    b->overlap_preps++;
+}
+#endif
+
 int step1_serve_bridge_step(Step1ServeBridge *b, Step1BridgeReq *req,
                             Step1BridgeResult *res, const char **why) {
     return step1_bridge_run(b, req, res, why, 0, 0);
@@ -434,6 +706,13 @@ static int clear_short_tags(Step1ServeBridge *b) {
      * y8: behind the draft rows, 4 quarters of 16 blocks */
     for (int r = 0; r < (int)STEP1_BR_RANKS; ++r) {
         const Step1BridgeRank *rk = &b->rank[r];
+#if STEP1_TP == 8   /* whole buffers: the blocks of an 8-rank build lie elsewhere */
+        if (b->ops.zero_dev(b->ops_ctx, r, rk->mid8_va, (size_t)384 * 16 * C1_FFN_PAD) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->qr8_va, (size_t)C1_T * 1280) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->ypart_va, (size_t)256 * C1_T * 32 * 4) ||
+            b->ops.zero_dev(b->ops_ctx, r, rk->y8_va, (size_t)C1_T * 2048)) return -1;
+        continue;
+#endif
         if (b->ops.zero_dev(b->ops_ctx, r, rk->mid8_va, 36u * 6 * 18 * 72) ||
             b->ops.zero_dev(b->ops_ctx, r, rk->qr8_va + 24576u, 40u * 6 * 64) ||
             b->ops.zero_dev(b->ops_ctx, r, rk->ypart_va, 6u * 16 * 8 * 256) ||
@@ -565,6 +844,47 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                               b->const_step_slot != step_slot ||
                               b->const_num_slots != b->num_step_slots) ? 1 : 0;
 
+#if STEP1_TP == 8
+    /* Host Step A: check strict hit predicate against inactive bank prepped during previous draft. */
+    int overlap_hit = 0;
+    int overlap_wt_ok = 0;
+    if (b->prepped.valid) {
+        if (b->overlap_prep && same_owner && !b->cyc_dirty && (b->steps_run % 4096u) != 0u &&
+            b->steps_run > 0u && b->const_step_slot == step_slot &&
+            b->const_num_slots == b->num_step_slots && b->rank[0].has_bank1 &&
+            b->prepped.slot == req->slot && b->prepped.req_id == req->req_id &&
+            b->prepped.seq_len == req->seq_len && b->prepped.out_slot == os &&
+            b->prepped.dst_prior_slot == req->dst_prior_slot &&
+            b->prepped.al == al && b->prepped.forced == forced &&
+            b->prepped.anchor == req->draft_toks[0] &&
+            memcmp(b->prepped.engram_hist, req->engram_hist, sizeof(b->prepped.engram_hist)) == 0) {
+            overlap_hit = 1;
+            b->cur_bank = b->prepped.bank & 1u;
+            b->overlap_hits++;
+            if (use_wt_kernel && b->prepped.has_wt_desc) {
+                overlap_wt_ok = 1;
+                for (uint32_t r = 0; r < STEP1_BR_RANKS && overlap_wt_ok; ++r) {
+                    for (uint32_t i = 0; i < STEP1_HO_MAX_ROWS; ++i) {
+                        const uint32_t p = (req->seq_len + i) / 16u;
+                        if (p >= req->paged_swa[r].n_bt_swa ||
+                            req->paged_swa[r].bt_swa[p] != b->prepped.wt_pages[r][i]) {
+                            overlap_wt_ok = 0;
+                            break;
+                        }
+                    }
+                }
+                if (overlap_wt_ok) b->overlap_wt_hits++;
+            }
+        } else {
+            b->overlap_aborts++;
+        }
+        b->prepped.valid = 0;
+    }
+    const uint32_t active_bank = b->cur_bank & 1u;
+#else
+    const int overlap_wt_ok = 0;
+#endif
+
     /* Compute btab upload range [bt_lo, bt_hi): full upload when !fast or owner changed,
      * else vectorized memcmp over trusted committed prefix [0, cmp_n) (never trusting uncommitted
      * suffix pages >= ceil(seq_len/16)); on prefix match upload only tail [cmp_n, req->n_pages),
@@ -584,6 +904,98 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
     }
 
     const uint32_t synth_cur[4] = {sparam[7], sparam[45], sparam[46], sparam[47]};
+#if STEP1_TP == 8
+    const int upload_sp_full = (!fast || upload_const || !b->bank_const_valid[active_bank]) ? 1 : 0;
+    const int synth_dirty = (!fast || upload_sp_full || !b->bank_synth_valid[active_bank] ||
+                             memcmp(synth_cur, b->bank_synth_last[active_bank], sizeof(synth_cur)) != 0) ? 1 : 0;
+    const size_t plan_bytes = (fast && !upload_sp_full)
+                              ? (size_t)STEP1_HO_MAX_ROWS * 4u * sizeof(int32_t)
+                              : sizeof(cplan1);
+
+    for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
+        const Step1BridgeRank *rk = &b->rank[r];
+        const Step1BankVAs *bk = &rk->bank[active_bank];
+        if (!overlap_hit) {
+            memset(rk->outh->out[os][0], 0xFF, sizeof(rk->outh->out[os][0]));
+            for (int k = 0; k < 3; ++k) rk->outh->verdict[os][k][0] = -1;
+
+            if (b->cyc_dirty) {
+                if (b->ops.zero_dev(b->ops_ctx, (int)r, rk->cyc_va, STEP1_BR_CYC_BYTES) != 0) {
+                    *why = "step1 zero cyc failed"; return -1;
+                }
+            }
+            /* Clear per-step cnt, ss, and 64-bit exit stamps tcom (lite is overwritten by target). */
+            if (b->ops.zero_dev(b->ops_ctx, (int)r, bk->cnt_va, C1_CNT_BYTES) != 0 ||
+                b->ops.zero_dev(b->ops_ctx, (int)r, bk->ss_va, STEP1_BR_SS_BYTES) != 0 ||
+                b->ops.zero_dev(b->ops_ctx, (int)r, bk->tcom_va, STEP1_BR_TCOM_BYTES) != 0) {
+                *why = "step1 zero cnt/ss/tcom failed"; return -1;
+            }
+            if (b->ops.put_dev(b->ops_ctx, (int)r, bk->mbest_va, mbest_init, sizeof(mbest_init)) != 0) {
+                *why = "step1 reset mbest failed"; return -1;
+            }
+            if (b->steps_run == 0) {
+                int32_t ep4[4] = {(int32_t)cur_epoch, 0, 0, 0};
+                if (b->ops.put_dev(b->ops_ctx, (int)r, rk->tpep_va, ep4, sizeof(ep4)) != 0) {
+                    *why = "step1 write initial tpep failed"; return -1;
+                }
+            }
+            if (upload_const) {
+                if (b->ops.put_dev(b->ops_ctx, (int)r, rk->ibat_va, ibat, sizeof(ibat)) != 0 ||
+                    b->ops.put_dev(b->ops_ctx, (int)r, rk->slots_va, slots_buf, sizeof(slots_buf)) != 0 ||
+                    b->ops.put_dev(b->ops_ctx, (int)r, rk->dgeom_va, dgeom, sizeof(dgeom)) != 0) {
+                    *why = "step1 const metadata upload failed"; return -1;
+                }
+            }
+            if (upload_sp_full) {
+                if (b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va, sparam, sizeof(sparam)) != 0) {
+                    *why = "step1 sparam upload failed"; return -1;
+                }
+            } else {
+                const uint32_t os_word = os;
+                const uint64_t os_va = bk->sparam_va + (uint64_t)(C1_OUT_SLOT_ROW * 8u + STEP1_BR_OUT_SLOT_WORD) * 4u;
+                if (b->ops.put_dev(b->ops_ctx, (int)r, os_va, &os_word, sizeof(os_word)) != 0) {
+                    *why = "step1 sparam out_slot upload failed"; return -1;
+                }
+                if (synth_dirty) {
+                    if (b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va + 7u * 4u, &sparam[7], 4u) != 0 ||
+                        b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va + 45u * 4u, &sparam[45], 12u) != 0) {
+                        *why = "step1 sparam synthetic upload failed"; return -1;
+                    }
+                }
+            }
+            if (b->ops.put_dev(b->ops_ctx, (int)r, bk->kmeta_va, kmeta, sizeof(kmeta)) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->kvw_va, kvw, sizeof(kvw)) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->ctx_kvw_va, kvw, sizeof(kvw)) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->rpos_va, rpos, sizeof(rpos)) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->ibound1_va, ibound1, sizeof(ibound1)) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->ibound2_va, ibound2, sizeof(ibound2)) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->cplan1_va, cplan1, plan_bytes) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->cplan2_va, cplan2, plan_bytes) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->wplan1_va, wplan1, plan_bytes) != 0 ||
+                b->ops.put_dev(b->ops_ctx, (int)r, bk->wplan2_va, wplan2, plan_bytes) != 0) {
+                *why = "step1 metadata upload failed"; return -1;
+            }
+            if (b->run_draft) {
+                if (b->ops.put_dev(b->ops_ctx, (int)r, bk->ctx_rcos_va, ctx_rcos, sizeof(ctx_rcos)) != 0 ||
+                    b->ops.put_dev(b->ops_ctx, (int)r, bk->ctx_rsin_va, ctx_rsin, sizeof(ctx_rsin)) != 0) {
+                    *why = "step1 draft RoPE upload failed"; return -1;
+                }
+            }
+        }
+        /* Draft-dependent tokens/snapshot (236 B/rank) are always uploaded after draft sync. */
+        if (b->ops.put_dev(b->ops_ctx, (int)r, bk->tids_va, tids, sizeof(tids)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->dids_va, dids, sizeof(dids)) != 0 ||
+            b->ops.put_dev(b->ops_ctx, (int)r, bk->snap_va, snap, sizeof(snap)) != 0) {
+            *why = "step1 draft token/snapshot upload failed"; return -1;
+        }
+        if (bt_lo < bt_hi) {
+            if (b->ops.put_dev(b->ops_ctx, (int)r, rk->btab_va + (uint64_t)bt_lo * 4u,
+                               req->bt_full + bt_lo, (size_t)(bt_hi - bt_lo) * 4u) != 0) {
+                *why = "step1 btab upload failed"; return -1;
+            }
+        }
+#else
+    /* Keep the four-rank uploads in their original order, including page table before RoPE. */
     const int synth_dirty = (!fast || upload_const || !b->sparam_synth_valid ||
                              memcmp(synth_cur, b->sparam_synth_last, sizeof(synth_cur)) != 0) ? 1 : 0;
     const size_t plan_bytes = (fast && !upload_const)
@@ -662,6 +1074,8 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                 *why = "step1 draft RoPE upload failed"; return -1;
             }
         }
+        const Step1BridgeRank *bk = rk;
+#endif
         if (need_hi_copy) {
             Step1HiDesc hid;
             if (step1_hi_desc_build(&hid, &rk->ring_swa, &req->paged_swa[r],
@@ -676,7 +1090,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                 }
             }
         }
-        if (use_wt_kernel) {
+        if (use_wt_kernel && !overlap_wt_ok) {
             const uint64_t v_off = (uint64_t)offsetof(C1Outputs, verdict) +
                                    (uint64_t)os * sizeof(rk->outh->verdict[0]);
             Step1WtDesc wtd;
@@ -690,17 +1104,27 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                 *why = "step1 invalid SWA page or wt_desc bounds (terminal)";
                 return -1;
             }
-            if (b->ops.put_dev(b->ops_ctx, (int)r, rk->wt_desc_va, &wtd, sizeof(wtd)) != 0) {
+            if (b->ops.put_dev(b->ops_ctx, (int)r, bk->wt_desc_va, &wtd, sizeof(wtd)) != 0) {
                 *why = "step1 write-through descriptor upload failed";
                 return -1;
             }
         }
     }
     b->cyc_dirty = 0;
+#if STEP1_TP == 8
+    b->const_step_slot = step_slot;
+    b->const_num_slots = b->num_step_slots;
+#endif
     if (fast) {
         b->const_inputs_valid = 1;
+#if STEP1_TP == 8
+        b->bank_const_valid[active_bank] = 1;
+        memcpy(b->bank_synth_last[active_bank], synth_cur, sizeof(synth_cur));
+        b->bank_synth_valid[active_bank] = 1;
+#else
         b->const_step_slot    = step_slot;
         b->const_num_slots    = b->num_step_slots;
+#endif
         memcpy(b->sparam_synth_last, synth_cur, sizeof(synth_cur));
         b->sparam_synth_valid = 1;
         if (bt_lo < bt_hi) {
@@ -733,14 +1157,23 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
     int32_t step_rot[STEP1_BR_RANKS];
     for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
         const Step1BridgeRank *rk = &b->rank[r];
+#if STEP1_TP == 8
+        const Step1BankVAs *bk = &rk->bank[active_bank];
+#else
+        const Step1BridgeRank *bk = rk;
+#endif
         C1Args args;
         memset(&args, 0, sizeof(args));
+#if STEP1_TP == 8
+        for (uint32_t p = 0; p < STEP1_BR_RANKS; ++p) args.recv[p] = rk->recv_low[p];
+#else
         for (uint32_t p = 0; p < STEP1_BR_RANKS; ++p) args.recv[p] = b->rank[p].recv_va;
-        args.cnt   = rk->cnt_va;
+#endif
+        args.cnt   = bk->cnt_va;
         args.scale = b->attn_scale;
         args.pad   = 0u;
-        args.fp    = rk->fp_va;
-        args.tp    = rk->tp_va;
+        args.fp    = bk->fp_va;
+        args.tp    = bk->tp_va;
         args.lo    = 0;
         args.hi    = (int32_t)STEP1_BR_NL;
         if (b->rot_mode == STEP1_ROT_PROBE && !b->rot_locked[r])
@@ -763,7 +1196,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
             return -1;
         }
         if (use_wt_kernel) {
-            if (b->ops.enqueue_wt_copy(wt_ctx, (int)r, rk->wt_desc_va) != 0) {
+            if (b->ops.enqueue_wt_copy(wt_ctx, (int)r, bk->wt_desc_va) != 0) {
                 b->faulted = 1;
                 *why = "step1 enqueue write-through copy failed (terminal)";
                 return -1;
@@ -783,8 +1216,38 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
     b->early_n      = 0;
     b->early_forced = forced;
     b->early_vocab  = req->vocab_size;
+#if STEP1_TP == 8
+    b->early_armed  = b->early_tokens != NULL || b->overlap_prep;
+    if (b->overlap_prep && b->rank[0].has_bank1) {
+        b->in_flight.valid          = 1;
+        b->in_flight.slot           = req->slot;
+        b->in_flight.req_id         = req->req_id;
+        b->in_flight.seq_len        = req->seq_len;
+        b->in_flight.dst_prior_slot = req->dst_prior_slot;
+        b->in_flight.step_slot      = step_slot;
+        b->in_flight.n_pages        = req->n_pages;
+        b->in_flight.vocab_size     = req->vocab_size;
+        b->in_flight.al             = al;
+        /* early_forced checks this verdict. Only the next bank needs the next width.
+         * A hit still validates its position and width against the actual next call. */
+        b->in_flight.forced         = (al && req->next_forced) ? req->next_forced : forced;
+        memcpy(b->in_flight.snap, snap, sizeof(snap));
+        b->in_flight.draft_rope_cos = req->draft_rope_cos;
+        b->in_flight.draft_rope_sin = req->draft_rope_sin;
+        memcpy(b->in_flight.paged_swa, req->paged_swa, sizeof(b->in_flight.paged_swa));
+        memcpy(b->in_flight.paged_comp, req->paged_comp, sizeof(b->in_flight.paged_comp));
+    } else {
+        b->in_flight.valid = 0;
+    }
+#else
     b->early_armed  = b->early_tokens != NULL;
-    if (b->ops.kick_and_sync(b->ops_ctx) != 0) {
+#endif
+    const int sync_rc = b->ops.kick_and_sync(b->ops_ctx);
+#if STEP1_TP == 8
+    b->in_flight.valid = 0;
+#endif
+    if (sync_rc != 0) {
+        invalidate_prepped(b);
         b->faulted = 1;
         *why = "step1 kick_and_sync failed (terminal)";
         return -1;
@@ -799,6 +1262,11 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
     const uint32_t want_epoch = cur_epoch + (b->run_draft ? 2u : 1u);
     const C1Outputs *out0 = b->rank[0].outh;
     for (uint32_t r = 0; r < STEP1_BR_RANKS; ++r) {
+#if STEP1_TP == 8
+        const Step1BankVAs *bk = &b->rank[r].bank[active_bank];
+#else
+        const Step1BridgeRank *bk = &b->rank[r];
+#endif
         int32_t  stop_word = -1;
         int32_t  got_ep4[4] = {0, 0, 0, 0};
         uint32_t lite[C1_GROUPS];
@@ -806,17 +1274,20 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
         if (b->ops.get_dev(b->ops_ctx, (int)r, &stop_word, b->rank[r].recv_va + C1_STOP_OFF, sizeof(stop_word)) != 0 ||
             b->ops.get_dev(b->ops_ctx, (int)r, got_ep4, b->rank[r].tpep_va, sizeof(got_ep4)) != 0 ||
             b->ops.get_dev(b->ops_ctx, (int)r, lite, b->rank[r].recv_va + C1_STOP_OFF + STEP1_BR_LITE_PAD, sizeof(lite)) != 0 ||
-            b->ops.get_dev(b->ops_ctx, (int)r, ex, b->rank[r].tcom_va + STEP1_BR_TCOM_EXIT_OFF, sizeof(ex)) != 0) {
+            b->ops.get_dev(b->ops_ctx, (int)r, ex, bk->tcom_va + STEP1_BR_TCOM_EXIT_OFF, sizeof(ex)) != 0) {
+            invalidate_prepped(b);
             b->faulted = 1;
             *why = "step1 post-sync STOP/tpep/stamp readback failed (terminal)";
             return -1;
         }
         if (stop_word != 0) {
+            invalidate_prepped(b);
             b->faulted = 1;
             *why = "step1 STOP word non-zero (kernel poll timeout, terminal)";
             return -1;
         }
         if ((uint32_t)got_ep4[0] != want_epoch) {
+            invalidate_prepped(b);
             b->faulted = 1;
             *why = "step1 tpep mismatch after launch (terminal)";
             return -1;
@@ -824,6 +1295,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
         uint32_t base_t = lite[0];
         for (uint32_t i = 0; i < C1_GROUPS; ++i) {
             if (ex[i] == 0) {
+                invalidate_prepped(b);
                 b->faulted = 1;
                 *why = "step1 missing CTA exit stamp (terminal)";
                 return -1;
@@ -836,6 +1308,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
             if (span > max_span) max_span = span;
         }
         if (max_span >= STEP1_BR_MAX_GPU_TICKS) {
+            invalidate_prepped(b);
             b->faulted = 1;
             *why = "step1 in-rank timeout (GPU stamp span >= 18 s, terminal)";
             return -1;
@@ -883,6 +1356,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                 outr->verdict[os][0][0] != out0->verdict[os][0][0] ||
                 outr->verdict[os][1][0] != out0->verdict[os][1][0] ||
                 outr->verdict[os][2][0] != out0->verdict[os][2][0]) {
+                invalidate_prepped(b);
                 b->faulted = 1;
                 *why = "step1 rank output divergence (terminal)";
                 return -1;
@@ -894,6 +1368,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
     int32_t mids5[5] = {0, 0, 0, 0, 0};
     if (b->run_draft) {
         if (b->ops.get_dev(b->ops_ctx, 0, mids5, b->rank[0].mids_va, sizeof(mids5)) != 0) {
+            invalidate_prepped(b);
             b->faulted = 1;
             *why = "step1 mids readback failed (terminal)";
             return -1;
@@ -908,21 +1383,25 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                                        b->run_draft ? mids5 : NULL, req->vocab_size,
                                        res->emitted, &res->accepted,
                                        res->next_draft, &res->n_draft_next) != 0) {
+        invalidate_prepped(b);
         b->faulted = 1;
         *why = "step1 invalid C1Outputs verdict/out or draft token (terminal)";
         return -1;
     }
     if (forced && res->accepted != forced) {
+        invalidate_prepped(b);
         b->faulted = 1;
         *why = "synthetic verdict differs from engine decision (terminal)";
         return -1;
     }
     if (b->early_n && (b->early_n != res->accepted || memcmp(b->early_tok, res->emitted, b->early_n * sizeof b->early_tok[0]) != 0)) {
+        invalidate_prepped(b);
         b->faulted = 1;
         *why = "tokens sent early differ from the step's result (terminal)";
         return -1;
     }
     if (step1_handoff_engram_to_prefill(snap, res->accepted, req->n_draft, res->engram_hist_next) != 0) {
+        invalidate_prepped(b);
         b->faulted = 1;
         *why = "step1 engram history advance failed (terminal)";
         return -1;
@@ -942,6 +1421,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
             if (step1_handoff_swa_sync_range(&b->rank[r].ring_swa, &req->paged_swa[r],
                                              req->seq_len, res->seq_len_next,
                                              b->ops.handoff_copy, b->ops.handoff_ctx) != 0) {
+                invalidate_prepped(b);
                 b->faulted = 1;
                 *why = "step1 post-step SWA write-through failed (terminal)";
                 return -1;
@@ -950,6 +1430,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
             if (step1_handoff_comp_to_prefill(&b->rank[r].ring_comp, &req->paged_comp[r],
                                               res->seq_len_next, req->dst_prior_slot, &rp,
                                               b->ops.handoff_copy, b->ops.handoff_ctx) != 0) {
+                invalidate_prepped(b);
                 b->faulted = 1;
                 *why = "step1 post-step compressor tail write-through failed (terminal)";
                 return -1;

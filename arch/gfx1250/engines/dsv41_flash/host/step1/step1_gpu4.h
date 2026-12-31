@@ -36,7 +36,11 @@ enum {
     STEP1_GPU4_BUF_GUARD   = 4096u,     /* 4 KiB mapped guard before & after every device buffer */
     STEP1_GPU4_GUARD_BYTE  = 0xA5u,     /* guard fill byte */
     STEP1_GPU4_KARG_STRIDE = 128u,      /* 64 B aligned kernarg slot per part */
-    STEP1_GPU4_MAX_BUFS    = 256u,      /* per-rank buffer ledger capacity */
+#if STEP1_TP == 8
+    STEP1_GPU4_MAX_BUFS    = 320u,      /* per-rank buffer ledger capacity (incl. bank 1 overlap buffers) */
+#else
+    STEP1_GPU4_MAX_BUFS    = 256u,
+#endif
     STEP1_GPU4_OWNERS      = 4u,        /* compressed KV owners: layers 2, 8, 14, 20 */
     STEP1_GPU4_SELECTORS   = 8u         /* index selectors: layers 2, 8, 14, 20, 24, 28, 32, 36 */
 };
@@ -65,6 +69,14 @@ typedef struct {
     int   (*has_p2p_fine)(void *ctx);        /* checked at init: must return 1 (no fallback) */
     int   (*is_fatal)(void *ctx);            /* checked before kick_all(): non-zero aborts kick */
     int   is_live_gpu;                       /* 1 on real hardware; 0 on CPU stand-in */
+#if STEP1_TP == 8
+    /* Gives the four zeroed receive buffers to the other process and gets its four: peer[g][p] = the address of its rank p
+     * in the address space of GPU g. All of it before any table is filled. */
+    int (*share_recv)(void *ctx, const int gpu_map[4], const uint64_t recv[4], uint64_t peer[4][4], char *err, size_t cap);
+    /* Between the doorbells and the wait: opens the start gate (or tells the other process that this one is launched). */
+    int (*ring)(void *ctx);
+    int rank0;                               /* step rank of this process's first GPU: 0 or 4 */
+#endif
 } Step1Gpu4KfdOps;
 
 /* Parsed & validated ELF64 code object loaded into executable VRAM on one GPU. */
@@ -158,6 +170,11 @@ typedef struct {
     C1Fp           fp_host;
     C1Tp           tp_host;
     C1Ctx          cx_host;
+#if STEP1_TP == 8
+    C1Fp           fp_host_b1;
+    C1Tp           tp_host_b1;
+    C1Ctx          cx_host_b1;
+#endif
     uint8_t       *karg_va[STEP1_GPU4_PARTS]; /* device kernarg slots (COARSE_VRAM) */
     C1Outputs     *outh;                      /* coherent host GTT (4096 B) */
     uint64_t       bytes_by_class[4];         /* accounting per Step1Gpu4MemClass */
@@ -176,6 +193,10 @@ typedef struct {
     uint32_t         rope_rows;             /* validated RoPE row count (>= max_pos) */
     float            attn_scale;
     int              gpu_map[STEP1_GPU4_RANKS];
+#if STEP1_TP == 8
+    uint64_t         peer_recv[4][4];       /* [local GPU of rank r][rank p of the other process] */
+    int              wait_failed;           /* a wait behind the doorbells failed: a launch may still run */
+#endif
     Step1Gpu4KfdOps  kfd;
     void            *kfd_ctx;
     Step1Gpu4Rank    rk[STEP1_GPU4_RANKS];
@@ -190,6 +211,10 @@ typedef struct {
     uint64_t         dispatches_hi;
     uint64_t         dispatches_draft;
     uint64_t         guard_checks_passed;
+#if STEP1_TP == 8
+    uint8_t          enqueue_state[STEP1_GPU4_RANKS];   /* 0=idle, 1=target queued, 2=target+draft queued */
+    int              stop_latched;                      /* STOP_DANGER guard: terminal no-kick on host STOP or enqueue/sync fault */
+#endif
 } Step1Gpu4Ctx;
 
 /* Manifest entry for one of the 8 rank objects (expected_sha256_hex is MANDATORY). */
@@ -229,6 +254,9 @@ int step1_gpu4_split_rope_table(const float *interleaved_256b, uint32_t max_pos,
 /* Query minimum required byte size for layer weight (layer 0..42, key index 0..C1_L_COUNT-1).
  * Returns 0 if key is not a required external layer weight on that layer. */
 uint64_t step1_gpu4_min_layer_weight_bytes(int layer, int key_idx);
+#if STEP1_TP == 8
+void step1_gpu4_sha256(const void *p, size_t n, char hex[65]);
+#endif
 
 /* Memory budget summary for weights (shared vs derived) and step buffers, per GPU rank. */
 typedef struct {

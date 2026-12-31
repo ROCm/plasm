@@ -26,7 +26,11 @@
 #include "step1_mem.h"
 
 typedef uint32_t U;
-typedef struct { int sys; void *desc; uint32_t grid, block, lds; C1Args args; uint64_t wt; } Pkt;
+typedef struct { int sys; void *desc; uint32_t grid, block, lds; C1Args args; uint64_t wt;
+#if STEP1_TP == 8
+    void *karg;
+#endif
+} Pkt;
 static struct {
     Step1MainArgs a;
     Step1Gpu4Ctx *g;
@@ -78,13 +82,27 @@ static int enq(int sys, int gpu, void *desc, void *karg, uint32_t grid, uint32_t
     Pkt *p = &D.q[gpu][D.nq[gpu]++];
     memset(p, 0, sizeof *p);
     p->sys = sys; p->desc = desc; p->grid = grid; p->block = block; p->lds = lds;
+#if STEP1_TP == 8
+    p->karg = karg;
+#endif
     if (sys) memcpy(&p->wt, karg, 8); else memcpy(&p->args, karg, sizeof p->args);
     return 0;
 }
 static int enq_cl(void *c, int gpu, void *d, void *k, uint32_t g, uint32_t b, uint32_t l) { (void)c; return enq(0, gpu, d, k, g, b, l); }
 static int enq_sy(void *c, int gpu, void *d, void *k, uint32_t g, uint32_t b, uint32_t l) { (void)c; return enq(1, gpu, d, k, g, b, l); }
 static int run_all(void);
-static void kick(void *c) { (void)c; D.kicks++; if (D.g && D.g->after_kick) { D.ran = 1; D.ran_rc = run_all(); } }
+#if STEP1_TP == 8
+#define MORE (1u + (D.b->early_tokens != NULL))                                                       /* the status copy behind the draft */
+static void kick8(void);
+static int sync8(void);
+#else
+#define MORE 0u
+#endif
+static void kick(void *c) {
+#if STEP1_TP == 8
+    (void)c; D.kicks++; kick8(); return;
+#endif
+    (void)c; D.kicks++; if (D.g && D.g->after_kick) { D.ran = 1; D.ran_rc = run_all(); } }
 static int yes(void *c) { (void)c; return 1; }
 static int no(void *c) { (void)c; return 0; }
 
@@ -174,7 +192,7 @@ static int run_rank(int r, int fault) {
     const Step1Gpu4Rank *g = &D.g->rk[r];
     const Pkt *p = D.q[r];
     int pi = 0;
-    if (D.nq[r] == 4) {
+    if (D.nq[r] == 4 + MORE) {
         if (!D.g->hi_kfd.initialized || !p[0].sys || p[0].desc != D.g->hi_kfd.rk[r].desc_va ||
             p[0].grid != STEP1_HI_WGS * STEP1_HI_THREADS || p[0].block != STEP1_HI_THREADS || p[0].lds ||
             p[0].wt != k->hi_desc_va)
@@ -182,36 +200,53 @@ static int run_rank(int r, int fault) {
         Step1HiDesc hd = *DEV(Step1HiDesc, p[0].wt);
         if (step1_hi_copy_cpu_exec(&hd)) return bad("rank %d: handoff-in copy kernel", r);
         pi = 1;
-    } else if (D.nq[r] != 3) {
+    } else if (D.nq[r] != 3 + MORE) {
         return bad("rank %d: %u packets, want [hi_copy,] target, copy, draft", r, D.nq[r]);
     }
     const Pkt *tp = p + pi;
+#if STEP1_TP == 8
+    Pkt trio[3];
+    if (D.b->early_tokens) {
+        trio[0] = tp[0]; trio[1] = tp[1]; trio[2] = tp[3];  /* tp[2] is the intermediate status copy */
+        tp = trio;
+    }
+#endif
     const int32_t want_rot = (D.b->rot_mode == STEP1_ROT_PROBE && !D.b->rot_locked[r])
                              ? (int32_t)(D.b->rot_probe_step & 3)
                              : D.b->rot[r];
+#if STEP1_TP == 8
+    const uint32_t bk_idx = (k->has_bank1 && tp[0].args.fp == k->bank[1].fp_va) ? 1u : 0u;
+    const Step1BankVAs *bk = &k->bank[bk_idx];
+#else
+    const Step1BridgeRank *bk = k;
+#endif
     for (int i = 0; i < 3; i += 2) {
         const C1Args *a = &tp[i].args;
         if (tp[i].sys || tp[i].desc != g->obj[i / 2].desc_va || tp[i].grid != C1_GROUPS * C1_THREADS || tp[i].block != (C1_THREADS | C1_CLUSTER << 16) || tp[i].lds != C1_LDS)
             return bad("rank %d packet %d: wrong object or shape", r, i);
+#if STEP1_TP == 8
+        for (int q = 0; q < 4; ++q) if (a->recv[q] != k->recv_low[q]) return bad("rank %d: receive buffer %d", r, q);
+#else
         for (int q = 0; q < 4; ++q) if (a->recv[q] != D.b->rank[q].recv_va) return bad("rank %d: receive buffer %d", r, q);
-        if (a->lo || a->hi != 40 || a->rot != want_rot || a->fp != k->fp_va || a->tp != k->tp_va || a->cnt != k->cnt_va || !(a->scale > .0441f && a->scale < .0442f)) return bad("rank %d: arguments (rot=%d want=%d)", r, a->rot, want_rot);
+#endif
+        if (a->lo || a->hi != 40 || a->rot != want_rot || a->fp != bk->fp_va || a->tp != bk->tp_va || a->cnt != bk->cnt_va || !(a->scale > .0441f && a->scale < .0442f)) return bad("rank %d: arguments (rot=%d want=%d)", r, a->rot, want_rot);
     }
-    if (!tp[1].sys || tp[1].desc != D.g->wt_kfd.rk[r].desc_va || tp[1].grid != 46 * 64 || tp[1].block != 64 || tp[1].lds || tp[1].wt != k->wt_desc_va) return bad("rank %d: copy packet", r);
+    if (!tp[1].sys || tp[1].desc != D.g->wt_kfd.rk[r].desc_va || tp[1].grid != 46 * 64 || tp[1].block != 64 || tp[1].lds || tp[1].wt != bk->wt_desc_va) return bad("rank %d: copy packet", r);
 
     /* everything below comes from device memory; the server's own token list is only the truth to compare with */
     const Step1RingOwner *ow = &D.b->owner[0];
     const Dsv41Serve *s = D.a.sv;
-    const U slot = ow->sched_slot, *tok = s->tok[slot], *tids = DEV(U, k->tids_va), *dids = DEV(U, k->dids_va), *btab = DEV(U, k->btab_va);
-    const int64_t *rpos = DEV(int64_t, k->rpos_va);
-    const int32_t *kvw = DEV(int32_t, k->kvw_va), *kmeta = DEV(int32_t, k->kmeta_va);
-    const U pos0 = (U)rpos[0], out = DEV(U, k->sparam_va)[C1_OUT_SLOT_ROW * 8 + STEP1_BR_OUT_SLOT_WORD];
-    const C1Fp *fp = DEV(C1Fp, k->fp_va);
+    const U slot = ow->sched_slot, *tok = s->tok[slot], *tids = DEV(U, bk->tids_va), *dids = DEV(U, bk->dids_va), *btab = DEV(U, k->btab_va);
+    const int64_t *rpos = DEV(int64_t, bk->rpos_va);
+    const int32_t *kvw = DEV(int32_t, bk->kvw_va), *kmeta = DEV(int32_t, bk->kmeta_va);
+    const U pos0 = (U)rpos[0], out = DEV(U, bk->sparam_va)[C1_OUT_SLOT_ROW * 8 + STEP1_BR_OUT_SLOT_WORD];
+    const C1Fp *fp = DEV(C1Fp, bk->fp_va);
     if (!ow->valid || pos0 != s->st[slot].position || tids[0] != tok[pos0] || out > 1) return bad("rank %d: request inputs (position %u, token %u)", r, pos0, tids[0]);
     for (int i = 0; i < 6; ++i) {
         if (rpos[i] != pos0 + i || kvw[i] != (int32_t)((pos0 + i) % 133) || (i && dids[i - 1] != tids[i])) return bad("rank %d: row %d", r, i);
         const U first = pos0 + i > 127 ? pos0 + i - 127 : 0;
         if ((U)kmeta[4 * i] != first || (U)kmeta[4 * i + 1] != pos0 + i + 1 - first) return bad("rank %d: window of row %d", r, i);
-        for (int f = 0; f < 32; ++f) if (DEV(float, k->ctx_rcos_va)[32 * i + f] != D.a.rot_plain[64ull * (pos0 + i) + 2 * f] || DEV(float, k->ctx_rsin_va)[32 * i + f] != D.a.rot_plain[64ull * (pos0 + i) + 2 * f + 1])
+        for (int f = 0; f < 32; ++f) if (DEV(float, bk->ctx_rcos_va)[32 * i + f] != D.a.rot_plain[64ull * (pos0 + i) + 2 * f] || DEV(float, bk->ctx_rsin_va)[32 * i + f] != D.a.rot_plain[64ull * (pos0 + i) + 2 * f + 1])
             return bad("rank %d: draft rotation of row %d", r, i);
     }
     for (U i = 0; i < (pos0 + 6 + 15) / 16; ++i) if (btab[i] != s->bt_full[(uint64_t)slot * D.a.max_pages_req + i]) return bad("rank %d: page table entry %u", r, i);
@@ -236,7 +271,7 @@ static int run_rank(int r, int fault) {
 
     /* target */
 #define TOK(P) ((U)((7ull * (P) + 1009ull * tok[0] + 3) % SV_VOCAB))
-    int acc = sim_dry_count(DEV(U, k->sparam_va), s->synthetic_al);
+    int acc = sim_dry_count(DEV(U, bk->sparam_va), s->synthetic_al);
     if (acc == -2) return bad("rank %d: wrong synthetic metadata", r);
     if (acc == -1) {
         acc = 0;
@@ -286,10 +321,10 @@ static int run_rank(int r, int fault) {
             lt = 1000u + ((((g8 - D.dry_cls[r]) & 7) < 4) ? 200u : 0u);
         }
         DEV(U, k->recv_va + C1_STOP_OFF + STEP1_BR_LITE_PAD)[i] = lt;
-        DEV(int64_t, k->tcom_va + STEP1_BR_TCOM_EXIT_OFF)[i] = (1ll << 32) + 1000ll + (int64_t)span_ticks + (int64_t)i;
+        DEV(int64_t, bk->tcom_va + STEP1_BR_TCOM_EXIT_OFF)[i] = (1ll << 32) + 1000ll + (int64_t)span_ticks + (int64_t)i;
     }
     if (r == 0) D.hist[acc + 1]++;
-    if (fault == 8 && r == 3) DEV(int64_t, k->tcom_va + STEP1_BR_TCOM_EXIT_OFF)[77] = 0;
+    if (fault == 8 && r == 3) DEV(int64_t, bk->tcom_va + STEP1_BR_TCOM_EXIT_OFF)[77] = 0;
     if (fault == 2 && r == 1) *DEV(int32_t, k->recv_va + C1_STOP_OFF) = 1;
     if (fault == 3 && r == 2) k->outh->out[out][0][0] ^= 1;
     if (fault == 4 && r == 3) DEV(uint8_t, k->mids_va)[4096] = 0;   /* behind a buffer of one page */
@@ -309,8 +344,127 @@ static int run_all(void) {
     memset(D.nq, 0, sizeof D.nq);
     return rc;
 }
+#if STEP1_TP == 8
+/* ---- 8 ranks: a thread plays this tray's four GPUs, from the doorbells to the last packet. Start gate, exchanges with all
+ * eight receive buffers and STOP words as the kernels do them; the poll limit is short.
+ *   DSV41_DRY_TP8_POLL_MS=N          limit of a poll, default 3000
+ *   DSV41_DRY_TP8_DIE=T:WHERE:N      the process of tray T is killed in step N: before (its doorbells), during, after
+ *   DSV41_DRY_TP8_HANG=T:N:S         tray T's main thread is stuck for S seconds behind the wait of step N */
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#include "dsv41_seg_copy.h"
+#include "step1_tp8.h"
+void dsv41_seg_copy_cpu(const Dsv41SegCopyArgs *a);
+static pthread_t gpu_th;
+static int gpu_on, gpu_rc;
+static int at_step(const char *env, const char *where) {
+    const char *v = getenv(env);
+    int t = -1, n = -1;
+    char w[16] = "";
+    return v && sscanf(v, "%d:%15[a-z]:%d", &t, w, &n) == 3 && t == step1_tp8_tray() && !strcmp(w, where) && (unsigned long long)n == D.steps;
+}
+static uint64_t ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+static U *word(uint64_t va) { return (U *)(uintptr_t)va; }
+static uint64_t recv_of(int r, int p) { return DEV(C1Fp, D.b->rank[r].fp_va)->attn[34 + p]; }   /* as the kernels find them */
+static void stop_all(int r) { for (int p = 0; p < 8; ++p) { U z = 0; __atomic_compare_exchange_n(word(recv_of(r, p) + C1_STOP_OFF), &z, 0x40000000u + (U)r, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); } }
+/* waits until n words at `va`, 64 bytes apart, are `want`. 0 = there, 1 = stopped */
+static int wait_words(int r, uint64_t va, int n, U want, int gate) {
+    const char *l = getenv("DSV41_DRY_TP8_POLL_MS");
+    const uint64_t own = recv_of(r, step1_tp8_tray() * 4 + r), end = ms_now() + (l ? strtoull(l, NULL, 10) : 3000);
+    for (;;) {
+        int k = 0;
+        while (k < n && __atomic_load_n(word(va + 64ull * (U)k), __ATOMIC_ACQUIRE) == want) ++k;
+        if (k == n) return 0;
+        const U host = gate ? __atomic_load_n((U *)(void *)((uint8_t *)D.b->rank[r].outh + C1_OUTH_HOST_STOP_OFF), __ATOMIC_ACQUIRE) : 0;
+        if (host) __atomic_store_n(word(own + C1_STOP_OFF), host, __ATOMIC_RELEASE);
+        if (__atomic_load_n(word(own + C1_STOP_OFF), __ATOMIC_ACQUIRE)) return 1;
+        if (ms_now() > end) { stop_all(r); return 1; }
+        usleep(20);
+    }
+}
+static int gate8(int r) {
+    const int me = step1_tp8_tray() * 4 + r;
+    const U e = (U)DEV(int32_t, D.b->rank[r].tpep_va)[0];
+    if (me) return wait_words(r, recv_of(r, me) + C1_GATE_GO_OFF, 1, c1_gate_tag(e), 1);
+    /* the arm word: the tag in its upper half, the step in its lower */
+    uint8_t *a = (uint8_t *)D.b->rank[0].outh + C1_OUTH_GATE_ARM_OFF;
+    if (wait_words(0, (uint64_t)(uintptr_t)a + 4, 1, c1_gate_tag(e), 1)) return 1;
+    if (__atomic_load_n((uint64_t *)(void *)a, __ATOMIC_ACQUIRE) != c1_gate_word(e)) { bad("the arm word is of another step"); return 1; }
+    for (int p = 0; p < 8; ++p) __atomic_store_n(word(recv_of(0, p) + C1_GATE_GO_OFF), c1_gate_tag(e), __ATOMIC_RELEASE);
+    return 0;
+}
+static void say(int r, U e, U part) { for (int p = 0; p < 8; ++p) __atomic_store_n(word(recv_of(r, p) + (e / 2 & 1) * (uint64_t)C1_HALF_BYTES + part * 4096 + 64u * (U)(step1_tp8_tray() * 4 + r)), e, __ATOMIC_RELEASE); }
+static int hear(int r, U e, U part) { return wait_words(r, recv_of(r, step1_tp8_tray() * 4 + r) + (e / 2 & 1) * (uint64_t)C1_HALF_BYTES + part * 4096, 8, e, 0); }
+static void *gpu8(void *arg) {
+    static const char *const kind[] = {"", "timeout", "stop", "diverge", "guard", "dropcopy", "tail", "lasttail", "nostamp", "weighttail", "pooltail", "bufside"};
+    int f = 0, stopped[4] = {0};
+    (void)arg;
+    gpu_rc = 0;
+    if (D.nq[0] == 1) {   /* links test: copies only */
+        for (int r = 0; r < 4; ++r) { if (D.q[r][0].desc != D.a.e->rb_code[r]) gpu_rc = bad("rank %d: copy packet", r); else dsv41_seg_copy_cpu(D.q[r][0].karg); }
+        memset(D.nq, 0, sizeof D.nq);
+        return NULL;
+    }
+    if (D.fault_at && D.steps >= D.fault_at) for (int i = 1; i < 12; ++i) if (!strcmp(D.fault, kind[i])) f = i;
+    if (f == 1) { gpu_rc = -1; return NULL; }
+    U e[4];
+    for (int r = 0; r < 4; ++r) { e[r] = (U)DEV(int32_t, D.b->rank[r].tpep_va)[0]; stopped[r] = gate8(r); }
+    if (at_step("DSV41_DRY_TP8_DIE", "during")) kill(getpid(), SIGKILL);
+    for (int r = 0; r < 4; ++r) if (!stopped[r]) say(r, e[r], 0);
+    for (int r = 0; r < 4; ++r) if (!stopped[r]) stopped[r] = hear(r, e[r], 0);
+    for (int r = 0; r < 4 && !gpu_rc; ++r) if (!stopped[r]) {
+        const Step1BridgeRank *k = &D.b->rank[r];
+        gpu_rc = run_rank(r, f);
+        for (U i = 0; i < C1_GROUPS; ++i) DEV(U, k->recv_va + C1_EX1_STAMP_OFF)[i] = i < C1_EX1_STAMPS ? e[r] * 1000u + i + 1u : 0u;
+        int32_t *c = DEV(int32_t, k->bank[D.b->cur_bank].cnt_va + 43 * 512);
+        c[104] = 1;
+        for (int m = 0; m < 5; ++m) c[48 + 4 * m] = C1_GROUPS;
+    }
+    if (D.b->early_tokens && !gpu_rc) {
+        for (int r = 0; r < 4; ++r) {
+            const Pkt *p = &D.q[r][D.nq[r] - 3];
+            if (!p->sys || p->desc != D.a.e->rb_code[r] || p->grid != 512 || p->block != 256 || p->lds ||
+                ((const Dsv41SegCopyArgs *)p->karg)->n_segs != 2) { gpu_rc = bad("rank %d: early copy packet", r); break; }
+            U *ep = DEV(U, D.b->rank[r].tpep_va);
+            if (!stopped[r]) *ep = e[r] + 1;
+            dsv41_seg_copy_cpu(p->karg);
+            if (!stopped[r]) *ep = e[r] + 2;
+        }
+        const char *us = getenv("DSV41_DRY_STEP1_DRAFT_US");
+        if (us && (unsigned)atoi(us) < 1000000u) usleep((unsigned)atoi(us));
+    }
+    /* the draft: the local STOP word at its start, then its own exchange */
+    for (int r = 0; r < 4; ++r) if (!stopped[r] && !*word(D.b->rank[r].recv_va + C1_STOP_OFF)) say(r, e[r], 1); else stopped[r] = 1;
+    for (int r = 0; r < 4; ++r) if (!stopped[r]) stopped[r] = hear(r, e[r], 1);
+    for (int r = 0; r < 4; ++r) {
+        const Pkt *p = &D.q[r][D.nq[r] - 1];
+        if (!p->sys || p->desc != D.a.e->rb_code[r] || p->block != 256 || p->lds || p->grid != 256 * ((const Dsv41SegCopyArgs *)p->karg)->n_segs) gpu_rc = bad("rank %d: status copy packet", r);
+        else dsv41_seg_copy_cpu(p->karg);
+    }
+    memset(D.nq, 0, sizeof D.nq);
+    return NULL;
+}
+static void kick8(void) {
+    if (D.nq[0] > 1) D.steps++;
+    if (D.nq[0] > 1 && at_step("DSV41_DRY_TP8_DIE", "before")) kill(getpid(), SIGKILL);
+    gpu_on = !pthread_create(&gpu_th, NULL, gpu8, NULL);
+}
+static int sync8(void) {
+    int t, n, s;
+    if (!gpu_on) return -1;
+    pthread_join(gpu_th, NULL); gpu_on = 0;
+    if (at_step("DSV41_DRY_TP8_DIE", "after")) kill(getpid(), SIGKILL);
+    const char *h = getenv("DSV41_DRY_TP8_HANG");
+    if (h && sscanf(h, "%d:%d:%d", &t, &n, &s) == 3 && t == step1_tp8_tray() && (unsigned long long)n == D.steps) sleep((unsigned)s);
+    return gpu_rc;
+}
+#endif
 static int sync_all(void *c) {
     (void)c;
+#if STEP1_TP == 8
+    return sync8();
+#endif
     const char *us = getenv("DSV41_DRY_STEP1_DRAFT_US");   /* the time the copy and the draft take behind the target */
     const int rc = D.ran ? D.ran_rc : run_all();
     D.ran = 0;
@@ -362,7 +516,7 @@ int step1_standin_weights(const Step1MainArgs *a, Step1Gpu4ExtRank ext[4], char 
 #define G(f, n) do { x->f##_bytes = (n); if (!al_tail(a, r, (n), #f, &x->f)) { snprintf(err, cap, "dry weights"); return -1; } } while (0)
         const uint64_t rope = x->rope_rows * 64ull;
         G(rope_window_cos, rope); G(rope_window_sin, rope); G(rope_global_cos, rope); G(rope_global_sin, rope);
-        G(emb, 1323827200ull); G(noise, 10240); G(hw, 170649600ull); G(mw1, 66191360); G(mw2, 16547840); G(norm, 10240); G(dnorm, 10240);
+        G(emb, 1323827200ull); G(noise, 10240); G(hw, C1_HEAD_TILES * 40ull * 2112ull); G(mw1, 66191360); G(mw2, C1_HEAD_ROWS * 512ull); G(norm, 10240); G(dnorm, 10240);
         G(mpw, 78643200); G(mps, 76800); G(mnw, 10240);
 #undef G
         for (int j = 0; j < 3; ++j) {

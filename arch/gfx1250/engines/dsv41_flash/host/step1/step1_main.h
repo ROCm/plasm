@@ -51,6 +51,10 @@ typedef struct {
 } Step1MainArgs;
 
 int  step1_main_check(const Step1MainArgs *a, char *err, size_t cap);   /* 0, or -1 with the reason */
+#if STEP1_TP == 8
+const char *step1_main_set_sha(void);                                  /* after the check */
+int  step1_main_plan(const char *model_dir, uint32_t pages, uint32_t swa_pages, uint32_t rope_rows);   /* prints the device memory of this path */
+#endif
 int  step1_main_start(const Step1MainArgs *a, char *err, size_t cap);
 void step1_main_tick(void);
 int  step1_main_report(void);                                          /* 1: a guard was overwritten, the server must not end with 0 */
