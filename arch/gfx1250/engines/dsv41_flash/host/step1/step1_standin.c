@@ -214,12 +214,8 @@ static int run_rank(int r, int fault) {
     const int32_t want_rot = (D.b->rot_mode == STEP1_ROT_PROBE && !D.b->rot_locked[r])
                              ? (int32_t)(D.b->rot_probe_step & 3)
                              : D.b->rot[r];
-#if STEP1_TP == 8
     const uint32_t bk_idx = (k->has_bank1 && tp[0].args.fp == k->bank[1].fp_va) ? 1u : 0u;
     const Step1BankVAs *bk = &k->bank[bk_idx];
-#else
-    const Step1BridgeRank *bk = k;
-#endif
     for (int i = 0; i < 3; i += 2) {
         const C1Args *a = &tp[i].args;
         if (tp[i].sys || tp[i].desc != g->obj[i / 2].desc_va || tp[i].grid != C1_GROUPS * C1_THREADS || tp[i].block != (C1_THREADS | C1_CLUSTER << 16) || tp[i].lds != C1_LDS)

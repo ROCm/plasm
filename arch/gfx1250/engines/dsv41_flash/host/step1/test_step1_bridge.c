@@ -169,7 +169,6 @@ static int m_sync(void *vc) {
             ex[i] = (1ll << 32) + (int64_t)(uint32_t)(lt + span + i);
         }
     }
-#if STEP1_TP == 8
     if (m->simulate_early_prep && m->bridge_ref && !m->suppress_early) {
         Step1ServeBridge *b = m->bridge_ref;
         const uint32_t cb = b->cur_bank & 1u;
@@ -201,7 +200,6 @@ static int m_sync(void *vc) {
             for (int kk = 0; kk < 3; ++kk) assert(snap_v[kk] == m->rk[0].outh.verdict[os][kk][0]);
         }
     }
-#endif
     m->step_idx++;
     if (m->fail_sync_after_prep) {
         m->fail_sync_after_prep = 0;
@@ -262,7 +260,6 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
         ranks[r].wt_desc_va  = (uint64_t)(uintptr_t)&k->wt_desc;
         ranks[r].outsl_va    = (uint64_t)(uintptr_t)&k->outsl;
         ranks[r].outh        = &k->outh;
-#if STEP1_TP == 8
         ranks[r].bank[1].cnt_va      = (uint64_t)(uintptr_t)k->cnt_b1;
         ranks[r].bank[1].ss_va       = (uint64_t)(uintptr_t)k->ss_b1;
         ranks[r].bank[1].tcom_va     = (uint64_t)(uintptr_t)k->tcom_b1;
@@ -287,7 +284,6 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
         ranks[r].bank[1].ctx_rsin_va = (uint64_t)(uintptr_t)k->ctx_rsin_b1;
         ranks[r].bank[1].wt_desc_va  = (uint64_t)(uintptr_t)&k->wt_desc_b1;
         ranks[r].has_bank1           = 1;
-#endif
         ranks[r].ring_swa.ring_num_slots = 1;
         ranks[r].ring_swa.step_slot = 0;
         for (int L = 0; L < STEP1_HO_SWA_LAYERS; ++L) {
@@ -662,7 +658,6 @@ static void test_hand_over_copy(void) {
     free(out[1]);
 }
 
-#if STEP1_TP == 8
 /* Host Step A unit tests: (1) 20-step bit-exact equivalence + bank toggle + post-sync byte drop,
  * (2) disjoint-bank isolation during draft, (3) EOS / request-switch abort, (4) page-boundary crossing
  * with lazy page allocation, (5) drop/evict/mark_obj_changed/4096-step invalidation, (6) missed early tokens. */
@@ -870,7 +865,6 @@ static void test_overlap_prep(uint32_t al) {
            (unsigned long long)ov_zeros_after0, (unsigned long long)ref_zeros_after0);
 }
 
-#endif
 int main(void) {
     for (int i = 0; i < 4096; ++i) g_lut[i] = (uint32_t)i;
     g_rope = (float *)calloc((size_t)(1048576 + 16) * 32u, sizeof(float));
@@ -883,10 +877,8 @@ int main(void) {
     test_handoff_vocab();
     test_early_look();
     test_hand_over_copy();
-#if STEP1_TP == 8
     test_overlap_prep(351);
     test_overlap_prep(0);
-#endif
     free(g_rope);
     printf("test_step1_bridge: PASS\n");
     return 0;

@@ -163,6 +163,8 @@ contain this code.
   rows and compressor state when a request comes to the step; it needs `DSV41_STEP1_HI_SHA`. `DSV41_STEP1_WIDEN_ACTIVE=1` with
   `--max-running 1` keeps a running request in the one-launch step while others wait. All three are off by default.
   The other variables are listed in `step1/step1_main.h`.
+- `DSV41_STEP1_OVERLAP_PREP=1` prepares the inputs of the next step in a second bank while the draft runs. It needs
+  `DSV41_STEP1_EARLY_TOKENS=1`. Without it the four-rank server allocates no second bank.
 
 `k_dsv41_step1_target.s` and `k_dsv41_step1_draft.s` hold all four ranks (`.if RANK`). `make -C step1 check` tests the objects: no
 scratch, no relocations, a `v_nop` behind every tensor instruction, and the normalized hashes of the loaded bytes in `step1/loaded.sha256`.
