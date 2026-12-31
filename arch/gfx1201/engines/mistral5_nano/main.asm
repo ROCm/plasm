@@ -25,7 +25,7 @@ default rel
 
 extern kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_fini, kfd_mgpu_p2p
 extern kfd_mgpu_vram_bytes
-extern kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_shared
+extern kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_gtt, kfd_mgpu_alloc_shared
 extern kfd_mgpu_upload, kfd_mgpu_download, kfd_mgpu_load_code
 extern kfd_mgpu_enqueue, kfd_mgpu_enqueue_nobar, kfd_mgpu_enqueue_sys
 extern kfd_mgpu_kick_all, kfd_mgpu_sync, kfd_mgpu_sync_all
@@ -38,7 +38,7 @@ extern g_ws_active, g_ws_pool_a_slots, g_ws_pool_a_va, g_ws_pool_b_va, g_ws_ptr_
 extern g_stq_shard_fds, g_stq_n_shards, g_stq_ws_recs
 
 extern ws_meta_size, ws_init, ws_destroy, ws_preload_host, ws_poll
-extern ws_prefetch_batch, ws_wait_batch, ws_unpin_batch, ws_get_stats
+extern ws_prefetch_batch, ws_prefetch_h2d_only, ws_wait_batch, ws_unpin_batch, ws_get_stats
 extern ws_set_rec, ws_set_rec_file
 extern ws_kfd_copy_init, ws_kfd_copy_submit, ws_kfd_copy_flush
 extern ws_kfd_copy_done, ws_kfd_copy_fini
@@ -196,6 +196,7 @@ opt_ws_ram_gb:  db '--stream-ram-gb',0
 opt_ws_mode:    db '--stream-mode',0
 opt_ws_odirect: db '--stream-odirect',0
 opt_ws_promote: db '--stream-promote',0
+opt_no_lm:      db '--no-layer-major',0
 s_ws_m_ram:     db 'ram',0
 s_ws_m_ssd:     db 'ssd',0
 s_ws_m_uni:     db 'unified',0
@@ -426,11 +427,29 @@ g_ws_meta_ptr:      resq 1
 g_ws_meta_sz:       resq 1
 g_ws_inited:        resd 1
 g_ws_promote_thresh: resd 1
+g_ws_promote_explicit: resd 1
 g_ws_mtp_slot:      resd 1
 g_ws_pinned_cnt:    resd 1
 g_ws_need_gl2_inv:  resd 1
+g_no_layer_major:   resd 1
+g_lm_pf_active:     resd 1
+g_lm_ws_flags:      resd 1
+g_ws_lm_pref_cnt:   resd 1
+g_ws_lm_pref_moe:   resd 1
+g_ws_lm_prev_act:   resd 1
+g_ws_gl2_ssd_seen:  resq 1
+g_pf_streams_va:    resq 1
+g_lm_streams_va:    resq 1
+g_lm_streams_bytes: resq 1
 g_ws_batch_ids:     resd M5_WS_MAX_RECORDS
 g_ws_pinned_ids:    resd 512
+g_ws_lm_pref_ids:   resd M5_N_EXPERTS
+g_ws_lm_new_ids:    resd M5_N_EXPERTS
+g_ws_lm_counts:     resd M5_N_EXPERTS
+g_ws_lm_seen:       resb M5_N_EXPERTS
+g_ws_lm_next_moe:   resb M5_MAX_TOTAL_LAYERS
+g_ws_prev_dec_cnt:  resd M5_MAX_MOE_TOTAL
+g_ws_prev_dec_ids:  resd (M5_MAX_MOE_TOTAL * 16)
 g_ws_prom_ids:      resd 1024
 g_ws_warm_order:    resw (M5_MAX_MOE_TOTAL * M5_N_EXPERTS)
 g_ws_bias_tmp:      resd M5_N_EXPERTS
@@ -1054,6 +1073,43 @@ reset_request_state:
     jmp .z_rk
 .z_sync:
     call sync_and_reset_ka
+    cmp dword [g_ws_inited], 0
+    je .z_done
+    mov edx, [g_ws_pinned_cnt]
+    test edx, edx
+    jz .z_ws_clr
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_pinned_ids]
+    call ws_unpin_batch
+    mov dword [g_ws_pinned_cnt], 0
+.z_ws_clr:
+    mov edx, [g_ws_lm_pref_cnt]
+    test edx, edx
+    jz .z_ws_log
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_lm_pref_ids]
+    call ws_unpin_batch
+    mov dword [g_ws_lm_pref_cnt], 0
+    mov dword [g_ws_lm_pref_moe], -1
+.z_ws_log:
+    mov dword [g_ws_need_gl2_inv], 0
+    mov rdx, [g_gtt]
+    add rdx, GTT_WS_DEC_LOG
+    xor ecx, ecx
+.z_dl_lp:
+    mov rax, rcx
+    shl rax, 9
+    mov dword [rdx + rax], 0xFFFFFFFF
+    mov dword [rdx + rax + 508], 0
+    inc ecx
+    cmp ecx, 48
+    jb .z_dl_lp
+    lea rdi, [g_ws_prev_dec_cnt]
+    xor eax, eax
+    mov ecx, M5_MAX_MOE_TOTAL
+    rep stosd
+    sfence
+.z_done:
     pop rbx
     ret
 
@@ -2641,14 +2697,13 @@ enq_moe_routed_rank:
     ret
 
 .mr_stq_experts:
-    ; In SSD streaming modes, stage active experts into Pool B before w1/w2
+    ; In SSD streaming modes, stage active experts via zero-drain router poll
     cmp dword [g_ws_active], 0
     je .mr_stq_w1
     cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
     je .mr_stq_w1
     mov edi, [r15 + M5LayerGPU.moe_idx]
-    xor esi, esi                ; decode
-    call m5_ws_ensure_layer_experts
+    call m5_ws_ensure_layer_experts_poll
 
 .mr_stq_w1:
     mov edi, r12d
@@ -4446,6 +4501,14 @@ enq_stq_me_interleaved_rank:
 
     ; === WAVE 4: stq_w1 [BAR] + gdp3_step OR dsa_kv_idx [NOBAR] ===
 .sme_wave4:
+    ; In SSD streaming modes, poll Wave 3 router completion while projections execute
+    cmp dword [g_ws_active], 0
+    je .sme_w4_ws_done
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .sme_w4_ws_done
+    mov edi, [r15 + M5LayerGPU.moe_idx]
+    call m5_ws_ensure_layer_experts_poll
+.sme_w4_ws_done:
     mov edi, r12d
     call get_global_ptr
     push rax                    ; [rsp+0] = &M5GlobalGPU, [rsp+8] = layer_flags
@@ -4488,7 +4551,14 @@ enq_stq_me_interleaved_rank:
     mov rdx, rax
     mov r8d, 256
     mov r9d, 4096
+    cmp dword [g_ws_need_gl2_inv], 0
+    je .sme_w4_bar
+    mov dword [g_ws_need_gl2_inv], 0
+    call kfd_mgpu_enqueue_sys
+    jmp .sme_w4_sent
+.sme_w4_bar:
     call kfd_mgpu_enqueue
+.sme_w4_sent:
 
     test qword [rsp + 8], M5_HAS_GDP
     jz .sme_w4_dsa
@@ -5857,17 +5927,13 @@ run_trunk_step:
     movzx r15d, byte [rax + rbp] ; r15d = layer flags
 
     ; --- Phase A + B: Overlapped Shortcut MoE + Mixer on ME/*E layers ---
-    ; (When --profile, strict 2-hop SSD streaming, or long-ctx DSA > 2048, use serial path.)
+    ; (When --profile or long-ctx DSA > 2048, use serial path.)
     test r15d, M5_HAS_MOE
     jz .phase_mixer
     cmp dword [g_prof_in_trunk], 0
     jne .serial_ab
     cmp dword [g_m5_cfg + M5Config.is_stq], 0
     je .chk_exl3_ab
-    cmp dword [g_ws_active], 0
-    je .chk_stq_dsa
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
-    jne .serial_ab
 .chk_stq_dsa:
     test r15d, M5_HAS_GDP
     jnz .stq_interleaved_ab
@@ -7205,8 +7271,12 @@ enq_pf_wide_read:
     mov ebx, r8d
 
     call ka_alloc
+    mov rdx, [g_pf_streams_va]
+    test rdx, rdx
+    jnz .pf_wr_st_ok
     lea rdx, [g_pf_scratch]
     mov rdx, [rdx + r12 * 8]    ; PF_STREAMS = 0
+.pf_wr_st_ok:
     mov [rax + 0x00], rdx
     mov [rax + 0x08], r13       ; out_f32
     mov qword [rax + 0x10], 0
@@ -7256,8 +7326,12 @@ enq_pf_wide_write:
     mov ebx, r8d
 
     call ka_alloc
+    mov rdx, [g_pf_streams_va]
+    test rdx, rdx
+    jnz .pf_ww_st_ok
     lea rdx, [g_pf_scratch]
     mov rdx, [rdx + r12 * 8]    ; PF_STREAMS = 0
+.pf_ww_st_ok:
     mov [rax + 0x00], rdx
     mov [rax + 0x08], r13       ; upd
     mov qword [rax + 0x10], 0
@@ -7434,6 +7508,12 @@ enq_pf_ar_wide_write_all:
     lea rax, [g_pf_scratch]
     mov r9, [rax + rbx * 8]
     lea rax, [r9 + r13]
+    test r13, r13
+    jnz .pf_ar_st_ok
+    mov rcx, [g_pf_streams_va]
+    test rcx, rcx
+    cmovnz rax, rcx
+.pf_ar_st_ok:
     mov [r8 + 0x00], rax        ; streams_or_out
     lea rax, [r9 + r12]
     mov [r8 + 0x08], rax        ; part
@@ -7875,9 +7955,15 @@ enq_pf_moe_routed_rank:
     ret
 
 .pf_stq_experts:
-    ; In SSD streaming modes, stage active experts into Pool B before w1/w2
+    ; Stage active experts for Layer-Major or chunk-major streaming modes
     cmp dword [g_ws_active], 0
     je .pf_stq_w1
+    cmp dword [g_lm_pf_active], 0
+    je .pf_stq_cm_ws
+    mov edi, [r15 + M5LayerGPU.moe_idx]
+    call m5_ws_lm_stage_chunk
+    jmp .pf_stq_w1
+.pf_stq_cm_ws:
     cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
     je .pf_stq_w1
     mov edi, [r15 + M5LayerGPU.moe_idx]
@@ -9240,6 +9326,706 @@ run_prefill_chunk:
     ret
 
 ; ----------------------------------------------------------------------------
+; run_prefill_layer_major(rdi=tok_ids_ptr, esi=L_pf)
+; Layer-Major streaming prefill for TP=1 STQ when L_pf > g_pf_chunk:
+; processes all chunks of Layer L before advancing to Layer L+1 so each MoE
+; layer's routed experts stream once across the entire prompt. Preserves exact
+; sequential GDP-3 state, DSA KV/indexer order, and MTP prefill history.
+; ----------------------------------------------------------------------------
+run_prefill_layer_major:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56
+    ; Stack locals (6 pushes=48B + 56B + 8B ret = 112B = 16B aligned):
+    ;   [rsp+0]  = tok_ids_ptr
+    ;   [rsp+8]  = L_pf (u32)
+    ;   [rsp+12] = row_stride = 3 * D * 4 (u32)
+    ;   [rsp+16] = pos0 (u32)
+    ;   [rsp+20] = M (u32)
+    ;   [rsp+24] = next_moe (i32)
+    ;   [rsp+28] = pref_cursor (u32)
+    ;   [rsp+32] = cur_moe_idx (i32)
+    ;   [rsp+36] = saved_trunk_pos (u32)
+    ;   [rsp+40] = first_moe_idx (i32)
+    ;   [rsp+44] = dense_pref_cursor (u32)
+    mov [rsp + 0], rdi
+    mov [rsp + 8], esi
+    mov eax, [g_m5_cfg + M5Config.dim]
+    imul eax, eax, 12           ; 3 * D * 4
+    mov [rsp + 12], eax
+    mov ecx, [g_trunk_pos]
+    mov [rsp + 36], ecx
+
+    ; Lazy-allocate g_lm_streams_va >= align2M(L_pf * 3 * D * 4)
+    mov edx, esi
+    imul r14, rdx, 1
+    imul r14, rax               ; L_pf * row_stride
+    add r14, 0x1FFFFF
+    and r14, ~0x1FFFFF
+    cmp r14, [g_lm_streams_bytes]
+    jbe .lm_buf_ok
+    xor edi, edi
+    call kfd_mgpu_vram_bytes
+    test rax, rax
+    jz .lm_alloc_gtt
+    cmp r14, (256 << 20)
+    ja .lm_alloc_gtt
+    xor edi, edi
+    mov rsi, r14
+    call kfd_mgpu_alloc_vram
+    test rax, rax
+    jnz .lm_alloc_done
+.lm_alloc_gtt:
+    xor edi, edi
+    mov rsi, r14
+    call kfd_mgpu_alloc_gtt
+    test rax, rax
+    jnz .lm_alloc_done
+    mov edi, 0xE0000046
+    jmp fatal
+.lm_alloc_done:
+    mov [g_lm_streams_va], rax
+    mov [g_lm_streams_bytes], r14
+.lm_buf_ok:
+
+    ; Precompute g_ws_lm_next_moe[0..n_main_layers-1] and first_moe_idx
+    mov ecx, [g_m5_cfg + M5Config.n_main_layers]
+    dec ecx
+    mov r12d, -1                ; running next_moe
+.lm_nm_lp:
+    test ecx, ecx
+    js .lm_nm_done
+    lea rax, [g_ws_lm_next_moe]
+    mov [rax + rcx], r12b
+    lea rax, [g_m5_layer_flags]
+    test byte [rax + rcx], M5_HAS_MOE
+    jz .lm_nm_prev
+    push rcx
+    xor edi, edi
+    mov esi, ecx
+    call get_layer_ptr
+    pop rcx
+    mov r12d, [rax + M5LayerGPU.moe_idx]
+.lm_nm_prev:
+    dec ecx
+    jmp .lm_nm_lp
+.lm_nm_done:
+    mov [rsp + 40], r12d        ; first_moe_idx
+    mov dword [rsp + 44], 0     ; dense_pref_cursor = 0
+    mov dword [g_ws_lm_pref_cnt], 0
+    mov dword [g_ws_lm_pref_moe], -1
+    mov dword [g_ws_lm_prev_act], 0
+    mov dword [g_lm_pf_active], 1
+
+    ; --- Step 0: Embed all chunks into g_lm_streams_va[0..L_pf-1] ---
+    xor r12d, r12d              ; pos0 = 0
+.lm_emb_lp:
+    mov r13d, [rsp + 8]         ; L_pf
+    sub r13d, r12d
+    jbe .lm_emb_done
+    mov eax, [g_pf_chunk]
+    cmp r13d, eax
+    cmova r13d, eax             ; M = min(g_pf_chunk, L_pf - pos0)
+
+    mov rsi, [rsp + 0]
+    lea rsi, [rsi + r12 * 4]
+    mov rdi, [g_gtt]
+    add rdi, GTT_EMB_STAGE
+    mov ecx, r13d
+    rep movsd
+    sfence
+
+    xor edi, edi
+    call get_global_ptr
+    mov r14, rax
+    mov r15, [g_pf_scratch]
+    call ka_alloc
+    lea rdx, [r15 + PF_MTP_EMB]
+    mov [rax + 0x00], rdx
+    mov rdx, [r14 + M5GlobalGPU.tok_i8]
+    mov [rax + 0x08], rdx
+    mov rdx, [r14 + M5GlobalGPU.tok_scales]
+    mov [rax + 0x10], rdx
+    mov rdx, [g_gtt]
+    add rdx, GTT_EMB_STAGE
+    mov [rax + 0x18], rdx
+    mov rdx, [r14 + M5GlobalGPU.fd_tables]
+    mov [rax + 0x20], rdx
+    mov [rax + 0x28], r13d
+    mov edx, [g_m5_cfg + M5Config.dim]
+    mov [rax + 0x2C], edx
+    mov edx, [r14 + M5GlobalGPU.tok_k_words]
+    mov [rax + 0x30], edx
+    mov dword [rax + 0x34], M5_VOCAB
+    mov dword [rax + 0x38], 0
+    mov dword [rax + 0x3C], 0
+    mov ecx, r13d
+    shl ecx, 8
+    xor edi, edi
+    lea rsi, [k_f6_deq]
+    mov rdx, rax
+    mov r8d, 256
+    mov r9d, 8704
+    call kfd_mgpu_enqueue_sys
+
+    call ka_alloc
+    mov edx, [rsp + 12]         ; row_stride
+    imul rcx, r12, 1
+    imul rcx, rdx
+    add rcx, [g_lm_streams_va]
+    mov [rax + 0x00], rcx       ; streams = g_lm_streams_va[pos0]
+    lea rdx, [r15 + PF_MTP_EMB]
+    mov [rax + 0x08], rdx
+    mov [rax + 0x10], r13d
+    mov edx, [g_m5_cfg + M5Config.dim]
+    mov [rax + 0x14], edx
+    mov qword [rax + 0x18], 0
+    mov ecx, r13d
+    shl ecx, 8
+    xor edi, edi
+    lea rsi, [k_init_wide]
+    mov rdx, rax
+    mov r8d, 256
+    xor r9d, r9d
+    call kfd_mgpu_enqueue
+
+    call sync_and_reset_ka
+    add r12d, r13d
+    jmp .lm_emb_lp
+.lm_emb_done:
+
+    ; --- Step 1: Layer-Major Trunk Loop (L = 0 .. n_main_layers - 1) ---
+    xor ebp, ebp                ; L = 0
+.lm_layer_lp:
+    cmp ebp, [g_m5_cfg + M5Config.n_main_layers]
+    jae .lm_layers_done
+
+    lea rax, [g_m5_layer_flags]
+    movzx r15d, byte [rax + rbp]
+    lea rax, [g_ws_lm_next_moe]
+    movsx eax, byte [rax + rbp]
+    mov [rsp + 24], eax         ; next_moe
+    mov dword [rsp + 28], 0     ; pref_cursor = 0
+    mov dword [rsp + 32], -1    ; cur_moe_idx = -1
+
+    test r15d, M5_HAS_MOE
+    jz .lm_layer_chunks
+
+    ; Setup per-layer MoE pinning & adopt any async-prefetched records for this layer
+    xor edi, edi
+    mov esi, ebp
+    call get_layer_ptr
+    mov r14d, [rax + M5LayerGPU.moe_idx]
+    mov [rsp + 32], r14d
+
+    ; Select ws flags: FORCE_VRAM on discrete when Pool A holds >= 512 slots
+    mov eax, WS_FLAG_ALLOW_DIRECT_GTT
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_UNIFIED
+    je .lm_wf_ok
+    mov edx, WS_FLAG_FORCE_VRAM
+    mov ecx, (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_NO_PROMOTE)
+    cmp dword [g_ws_pool_a_slots], M5_N_EXPERTS
+    cmovae eax, edx
+    cmovb eax, ecx
+.lm_wf_ok:
+    mov [g_lm_ws_flags], eax
+
+    lea rdi, [g_ws_lm_seen]
+    xor eax, eax
+    mov ecx, (M5_N_EXPERTS / 8)
+    rep stosq
+    lea rdi, [g_ws_lm_counts]
+    mov ecx, (M5_N_EXPERTS / 2)
+    rep stosq
+    mov dword [g_ws_pinned_cnt], 0
+
+    ; Adopt prefetched records if g_ws_lm_pref_moe == cur_moe_idx
+    cmp [g_ws_lm_pref_moe], r14d
+    jne .lm_layer_chunks
+    mov ebx, [g_ws_lm_pref_cnt]
+    test ebx, ebx
+    jz .lm_layer_chunks
+
+    mov ecx, r14d
+    shl ecx, 9                  ; base_rec = cur_moe_idx * 512
+    xor edx, edx
+    lea r8, [g_ws_lm_pref_ids]
+    lea r9, [g_ws_pinned_ids]
+    lea r10, [g_ws_lm_seen]
+.lm_ad_lp:
+    cmp edx, ebx
+    jae .lm_ad_wait
+    mov eax, [r8 + rdx * 4]
+    mov [r9 + rdx * 4], eax
+    sub eax, ecx
+    cmp eax, M5_N_EXPERTS
+    jae .lm_ad_nx
+    mov byte [r10 + rax], 1
+.lm_ad_nx:
+    inc edx
+    jmp .lm_ad_lp
+.lm_ad_wait:
+    mov [g_ws_pinned_cnt], ebx
+    mov dword [g_ws_lm_pref_cnt], 0
+    mov dword [g_ws_lm_pref_moe], -1
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_pinned_ids]
+    mov edx, ebx
+    mov ecx, [g_lm_ws_flags]
+    xor r8d, r8d
+    call ws_wait_batch
+    test eax, eax
+    js .lm_ws_err
+    mov rax, [g_ws + WsEngine.stats + WsStats.ssd_reads]
+    cmp rax, [g_ws_gl2_ssd_seen]
+    je .lm_ad_sf
+    mov [g_ws_gl2_ssd_seen], rax
+    mov dword [g_ws_need_gl2_inv], 1
+.lm_ad_sf:
+    sfence
+
+.lm_layer_chunks:
+    mov dword [rsp + 16], 0     ; pos0 = 0
+.lm_chunk_lp:
+    mov r13d, [rsp + 16]        ; pos0
+    mov r12d, [rsp + 8]         ; L_pf
+    sub r12d, r13d
+    jbe .lm_layer_end
+    mov eax, [g_pf_chunk]
+    cmp r12d, eax
+    cmova r12d, eax             ; M = min(g_pf_chunk, L_pf - pos0)
+    mov [rsp + 20], r12d
+
+    ; Point PF_STREAMS to g_lm_streams_va + pos0 * (3 * D * 4)
+    mov eax, [rsp + 12]
+    imul rax, r13
+    add rax, [g_lm_streams_va]
+    mov [g_pf_streams_va], rax
+
+    ; --- Phase A: Shortcut MoE ---
+    test r15d, M5_HAS_MOE
+    jz .lm_phase_b
+
+    xor edi, edi
+    mov esi, ebp
+    call get_layer_ptr
+    mov r8, rax
+    mov r9, [g_pf_scratch]
+    xor edi, edi
+    lea rsi, [r9 + PF_SC_IN]
+    mov rdx, [r8 + M5LayerGPU.sc_pre_norm]
+    mov rcx, [r8 + M5LayerGPU.sc_read_logit]
+    mov r8d, r12d
+    call enq_pf_wide_read
+
+    xor edi, edi
+    mov esi, ebp
+    mov edx, r12d
+    call enq_pf_moe_routed_rank
+
+    mov rdi, PF_LATENT_OUT
+    mov rsi, PF_LATENT_OUT
+    mov edx, r12d
+    xor ecx, ecx
+    xor r8d, r8d
+    mov r9d, (1 << 16)
+    or r9d, ebp
+    call enq_pf_ar_wide_write_all
+    call kfd_mgpu_kick_all
+
+    ; Async-prefetch one 128-expert slice (256 SQEs) of next_moe when prior layer was dense (>=384/512)
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .lm_phase_b
+    cmp dword [rsp + 8], 512
+    jb .lm_phase_b
+    cmp dword [g_ws_lm_prev_act], 384
+    jb .lm_phase_b
+    cmp dword [g_m5_cfg + M5Config.ws_n_host_slots], (2 * M5_N_EXPERTS)
+    jb .lm_phase_b
+    mov eax, [rsp + 24]         ; next_moe
+    test eax, eax
+    js .lm_phase_b
+    mov ebx, [rsp + 28]         ; pref_cursor
+    cmp ebx, M5_N_EXPERTS
+    jae .lm_phase_b
+    test ebx, ebx
+    jz .lm_pf_sl_go
+    lea rdi, [g_ws]
+    call ws_poll
+.lm_pf_sl_go:
+    mov eax, [rsp + 24]
+    shl eax, 9                  ; next_moe * 512
+    add eax, ebx                ; first rec_id in slice
+    lea r8, [g_ws_lm_pref_ids]
+    xor ecx, ecx
+.lm_pf_fill:
+    lea edx, [ebx + ecx]
+    lea r9d, [eax + ecx]
+    mov [r8 + rdx * 4], r9d
+    inc ecx
+    cmp ecx, 128
+    jb .lm_pf_fill
+    lea rdi, [g_ws]
+    lea rsi, [r8 + rbx * 4]
+    mov edx, 128
+    mov ecx, WS_FLAG_NO_PROMOTE
+    call ws_prefetch_batch
+    test eax, eax
+    js .lm_ws_err
+    add ebx, 128
+    mov [rsp + 28], ebx
+    mov [g_ws_lm_pref_cnt], ebx
+    mov eax, [rsp + 24]
+    mov [g_ws_lm_pref_moe], eax
+
+    ; --- Phase B: Mixer (GDP-3 or DSA) ---
+.lm_phase_b:
+    test r15d, (M5_HAS_GDP | M5_HAS_DSA)
+    jz .lm_phase_c
+
+    xor edi, edi
+    mov esi, ebp
+    call get_layer_ptr
+    mov r8, rax
+    mov r9, [g_pf_scratch]
+    xor edi, edi
+    lea rsi, [r9 + PF_NORM_OUT]
+    mov rdx, [r8 + M5LayerGPU.attn_norm]
+    mov rcx, [r8 + M5LayerGPU.attn_read_logit]
+    mov r8d, r12d
+    call enq_pf_wide_read
+
+    test r15d, M5_HAS_GDP
+    jz .lm_pb_dsa
+    xor edi, edi
+    mov esi, ebp
+    mov edx, r12d
+    call enq_pf_gdp_mixer_rank
+    jmp .lm_pb_ar
+.lm_pb_dsa:
+    xor edi, edi
+    mov esi, ebp
+    mov edx, r12d
+    mov ecx, [rsp + 36]
+    add ecx, [rsp + 16]         ; g_trunk_pos + pos0
+    call enq_pf_dsa_mixer_rank
+.lm_pb_ar:
+    mov rdi, PF_MIXER_OUT
+    mov rsi, PF_STREAMS
+    mov edx, r12d
+    mov ecx, M5LayerGPU.attn_write_logit
+    mov r8d, M5LayerGPU.attn_ret_logit
+    mov r9d, (2 << 16)
+    or r9d, ebp
+    call enq_pf_ar_wide_write_all
+    call kfd_mgpu_kick_all
+
+    ; --- Phase C: FFN (Shared + up_proj, OR Dense FFN) ---
+.lm_phase_c:
+    test r15d, (M5_HAS_MOE | M5_HAS_DENSE)
+    jz .lm_chunk_next
+
+    xor edi, edi
+    mov esi, ebp
+    call get_layer_ptr
+    mov r14, rax
+    mov r9, [g_pf_scratch]
+
+    xor edi, edi
+    lea rsi, [r9 + PF_NORM_OUT]
+    mov rdx, [r14 + M5LayerGPU.ffn_norm]
+    mov rcx, [r14 + M5LayerGPU.ffn_read_logit]
+    mov r8d, r12d
+    call enq_pf_wide_read
+
+    mov r9, [g_pf_scratch]
+    xor edi, edi
+    lea rsi, [r14 + M5LayerGPU.ffn_w1]
+    lea rdx, [r9 + PF_FFN_MID]
+    lea rcx, [r9 + PF_NORM_OUT]
+    mov r8d, r12d
+    mov r9d, 1
+    call enq_pf_exl3_k12
+
+    mov r9, [g_pf_scratch]
+    xor edi, edi
+    lea rsi, [r14 + M5LayerGPU.ffn_w2]
+    lea rdx, [r9 + PF_MIXER_OUT]
+    lea rcx, [r9 + PF_FFN_MID]
+    mov r8d, r12d
+    xor r9d, r9d
+    call enq_pf_exl3_k12
+
+    test r15d, M5_HAS_MOE
+    jz .lm_pc_ar
+
+    mov r9, [g_pf_scratch]
+    xor edi, edi
+    lea rsi, [r9 + PF_C_LATENT_IN]
+    lea rdx, [r9 + PF_LATENT_OUT]
+    mov rcx, [r14 + M5LayerGPU.latent_norm]
+    xor r8d, r8d
+    mov r9d, [g_m5_cfg + M5Config.latent_dim]
+    mov eax, r9d
+    shl eax, 2
+    mov r10d, eax
+    shl r10d, 16
+    or r10d, eax
+    mov r11d, r12d
+    or r11d, (3 << 16)
+    call enq_rmsnorm
+
+    mov r9, [g_pf_scratch]
+    xor edi, edi
+    lea rsi, [r14 + M5LayerGPU.up_proj_f6]
+    lea rdx, [r9 + PF_C_UP_OUT]
+    lea rcx, [r9 + PF_C_LATENT_IN]
+    mov r8d, r12d
+    xor r9d, r9d
+    call enq_pf_exl3_k12
+
+    call ka_alloc
+    mov r9, [g_pf_scratch]
+    lea rdx, [r9 + PF_MIXER_OUT]
+    mov [rax + 0x00], rdx
+    mov [rax + 0x08], rdx
+    mov edx, [g_m5_cfg + M5Config.dim]
+    imul edx, r12d
+    mov [rax + 0x10], edx
+    mov dword [rax + 0x14], 1
+    mov ecx, edx
+    shl ecx, 2
+    mov [rax + 0x18], ecx
+    mov dword [rax + 0x1C], 4
+    lea r8, [r9 + PF_C_UP_OUT]
+    mov [rax + 0x20], r8
+    mov dword [rax + 0x28], 3
+    mov r8d, [g_m5_cfg + M5Config.dim]
+    mov [rax + 0x2C], r8d
+    lea ecx, [edx + 255]
+    shr ecx, 8
+    shl ecx, 6
+    xor edi, edi
+    lea rsi, [k_splitk_red]
+    mov rdx, rax
+    mov r8d, 64
+    xor r9d, r9d
+    call kfd_mgpu_enqueue
+
+.lm_pc_ar:
+    mov rdi, PF_MIXER_OUT
+    mov rsi, PF_STREAMS
+    mov edx, r12d
+    mov ecx, M5LayerGPU.ffn_write_logit
+    mov r8d, M5LayerGPU.ffn_ret_logit
+    mov r9d, (2 << 16)
+    or r9d, ebp
+    call enq_pf_ar_wide_write_all
+    call kfd_mgpu_kick_all
+
+    ; During initial dense layers on >=2K prompts, overlap prefetch of first_moe_idx
+    test r15d, M5_HAS_MOE
+    jnz .lm_chunk_next
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .lm_chunk_next
+    cmp dword [rsp + 8], 2048
+    jb .lm_chunk_next
+    cmp dword [g_m5_cfg + M5Config.ws_n_host_slots], (2 * M5_N_EXPERTS)
+    jb .lm_chunk_next
+    mov eax, [rsp + 40]         ; first_moe_idx
+    test eax, eax
+    js .lm_chunk_next
+    mov ebx, [rsp + 44]         ; dense_pref_cursor
+    cmp ebx, M5_N_EXPERTS
+    jae .lm_chunk_next
+    test ebx, ebx
+    jz .lm_dpf_go
+    lea rdi, [g_ws]
+    call ws_poll
+.lm_dpf_go:
+    mov eax, [rsp + 40]
+    shl eax, 9
+    add eax, ebx
+    lea r8, [g_ws_lm_pref_ids]
+    xor ecx, ecx
+.lm_dpf_fill:
+    lea edx, [ebx + ecx]
+    lea r9d, [eax + ecx]
+    mov [r8 + rdx * 4], r9d
+    inc ecx
+    cmp ecx, 128
+    jb .lm_dpf_fill
+    lea rdi, [g_ws]
+    lea rsi, [r8 + rbx * 4]
+    mov edx, 128
+    mov ecx, WS_FLAG_NO_PROMOTE
+    call ws_prefetch_batch
+    test eax, eax
+    js .lm_ws_err
+    add ebx, 128
+    mov [rsp + 44], ebx
+    mov [g_ws_lm_pref_cnt], ebx
+    mov eax, [rsp + 40]
+    mov [g_ws_lm_pref_moe], eax
+
+.lm_chunk_next:
+    ; Guard kernarg ring on very long prompts (>16K)
+    cmp qword [g_ka_cursor], (GTT_KA_LIMIT - 0x40000)
+    jb .lm_ka_ok
+    call sync_and_reset_ka
+.lm_ka_ok:
+    mov eax, [rsp + 20]
+    add [rsp + 16], eax
+    jmp .lm_chunk_lp
+
+.lm_layer_end:
+    ; If a 2-3 chunk prompt finished Layer L with 1 slice left for next_moe, kick it before sync
+    test r15d, M5_HAS_MOE
+    jz .lm_le_sync
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .lm_le_sync
+    cmp dword [rsp + 8], 512
+    jb .lm_le_sync
+    cmp dword [g_ws_lm_prev_act], 384
+    jb .lm_le_sync
+    cmp dword [g_m5_cfg + M5Config.ws_n_host_slots], (2 * M5_N_EXPERTS)
+    jb .lm_le_sync
+    mov eax, [rsp + 24]
+    test eax, eax
+    js .lm_le_sync
+    mov ebx, [rsp + 28]
+    cmp ebx, M5_N_EXPERTS
+    jae .lm_le_sync
+    test ebx, ebx
+    jz .lm_le_pf_go
+    lea rdi, [g_ws]
+    call ws_poll
+.lm_le_pf_go:
+    mov eax, [rsp + 24]
+    shl eax, 9
+    add eax, ebx
+    lea r8, [g_ws_lm_pref_ids]
+    xor ecx, ecx
+.lm_le_pf_fill:
+    lea edx, [ebx + ecx]
+    lea r9d, [eax + ecx]
+    mov [r8 + rdx * 4], r9d
+    inc ecx
+    cmp ecx, 128
+    jb .lm_le_pf_fill
+    lea rdi, [g_ws]
+    lea rsi, [r8 + rbx * 4]
+    mov edx, 128
+    mov ecx, WS_FLAG_NO_PROMOTE
+    call ws_prefetch_batch
+    test eax, eax
+    js .lm_ws_err
+    add ebx, 128
+    mov [rsp + 28], ebx
+    mov [g_ws_lm_pref_cnt], ebx
+    mov eax, [rsp + 24]
+    mov [g_ws_lm_pref_moe], eax
+
+.lm_le_sync:
+    call sync_and_reset_ka
+
+    ; Unpin Layer L's MoE experts now that all chunks of Layer L finished on GPU
+    mov edx, [g_ws_pinned_cnt]
+    test r15d, M5_HAS_MOE
+    jz .lm_le_unp
+    mov [g_ws_lm_prev_act], edx
+.lm_le_unp:
+    test edx, edx
+    jz .lm_le_clr_h
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_pinned_ids]
+    call ws_unpin_batch
+    mov dword [g_ws_pinned_cnt], 0
+.lm_le_clr_h:
+    mov eax, [rsp + 32]         ; cur_moe_idx
+    test eax, eax
+    js .lm_next_layer
+    ; Fold any residual GTT_WS_PF_HIST counts (chunks that skipped sync at 512/512) and zero hist
+    mov r8, rax
+    shl r8, 11                  ; cur_moe_idx * 2048
+    add r8, [g_gtt]
+    add r8, GTT_WS_PF_HIST
+    lea r9, [g_ws_lm_counts]
+    xor ecx, ecx
+.lm_fold_h:
+    mov edx, [r8 + rcx * 4]
+    test edx, edx
+    jz .lm_fh_nx
+    add [r9 + rcx * 4], edx
+    mov dword [r8 + rcx * 4], 0
+.lm_fh_nx:
+    inc ecx
+    cmp ecx, M5_N_EXPERTS
+    jb .lm_fold_h
+    sfence
+    ; Promote top per-layer hot hub experts into SLRU protected segment (0 SSD I/O)
+    mov edi, [rsp + 32]
+    call m5_ws_lm_touch_hubs
+
+.lm_next_layer:
+    inc ebp
+    jmp .lm_layer_lp
+
+.lm_layers_done:
+    ; --- Step 2: MTP Prefill History across all chunks (if MTP enabled) ---
+    cmp dword [g_req_no_mtp], 0
+    jne .lm_cleanup
+    xor r12d, r12d              ; pos0 = 0
+.lm_mtp_lp:
+    mov r13d, [rsp + 8]
+    sub r13d, r12d
+    jbe .lm_cleanup
+    mov eax, [g_pf_chunk]
+    cmp r13d, eax
+    cmova r13d, eax
+    mov eax, [rsp + 12]
+    imul rax, r12
+    add rax, [g_lm_streams_va]
+    mov [g_pf_streams_va], rax
+    mov rdi, [rsp + 0]
+    lea rdi, [rdi + r12 * 4 + 4] ; next_tok_ids = tok_ids[pos0+1 .. pos0+M]
+    mov esi, r13d
+    call enq_pf_mtp_history
+    call sync_and_reset_ka
+    add r12d, r13d
+    jmp .lm_mtp_lp
+
+.lm_cleanup:
+    mov qword [g_pf_streams_va], 0
+    mov dword [g_lm_pf_active], 0
+    mov eax, [rsp + 8]
+    add [g_trunk_pos], eax
+    mov edx, [g_ws_lm_pref_cnt]
+    test edx, edx
+    jz .lm_ret
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_lm_pref_ids]
+    call ws_unpin_batch
+    mov dword [g_ws_lm_pref_cnt], 0
+    mov dword [g_ws_lm_pref_moe], -1
+.lm_ret:
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.lm_ws_err:
+    mov edi, 0xE0000045
+    jmp fatal
+
+; ----------------------------------------------------------------------------
 ; run_mtp_draft_step_nosync(rdi=h_off_in_act, esi=slot_id (1..3))
 ; Zero-host-sync GPU MTP draft: reads ACT_MTP_EMB, writes GTT_ARGMAX_OUT[slot],
 ; resolves global argmax on GPU -> GTT_DRAFT_TOKS[slot], embeds -> ACT_MTP_EMB
@@ -9396,10 +10182,6 @@ run_mtp_draft_step:
     ja .mtp_serial_ab
     cmp dword [g_m5_cfg + M5Config.is_stq], 0
     je .mtp_exl3_interleaved
-    cmp dword [g_ws_active], 0
-    je .mtp_stq_interleaved
-    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_RAM_TO_VRAM
-    jne .mtp_serial_ab
 .mtp_stq_interleaved:
     mov edi, ebx
     mov esi, [g_m5_cfg + M5Config.mtp_layer_idx]
@@ -10001,6 +10783,13 @@ m5_ws_init:
     mov [rsp + WsConfig.mode], eax
     mov eax, [g_m5_cfg + M5Config.ws_n_records]
     mov [rsp + WsConfig.n_records], eax
+    ; Default to LFU-2 admission in strict 2-hop SSD mode unless --stream-promote was explicit
+    cmp dword [g_ws_promote_explicit], 0
+    jne .wsi_pt_ok
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .wsi_pt_ok
+    mov dword [g_ws_promote_thresh], 2
+.wsi_pt_ok:
     mov eax, [g_ws_promote_thresh]
     mov [rsp + WsConfig.promote_thresh], eax
     mov dword [rsp + WsConfig.ssd_fd], -1
@@ -10284,6 +11073,13 @@ m5_ws_init:
 .wsi_zh_done:
 
     ; Init GTT_WS_DEC_LOG sentinels and zero GTT_WS_PF_HIST
+    mov qword [g_ws_gl2_ssd_seen], 0
+    mov dword [g_ws_lm_pref_cnt], 0
+    mov dword [g_ws_lm_pref_moe], -1
+    lea rdi, [g_ws_prev_dec_cnt]
+    xor eax, eax
+    mov ecx, M5_MAX_MOE_TOTAL
+    rep stosd
     mov rdx, [g_gtt]
     add rdx, GTT_WS_DEC_LOG
     xor ecx, ecx
@@ -10291,6 +11087,7 @@ m5_ws_init:
     mov rax, rcx
     shl rax, 9
     mov dword [rdx + rax], 0xFFFFFFFF
+    mov dword [rdx + rax + 508], 0
     inc ecx
     cmp ecx, 48
     jb .wsi_zl
@@ -10455,7 +11252,6 @@ m5_ws_ensure_layer_experts:
 .wse_stage:
     test r15d, r15d
     jz .wse_ret
-    mov rbx, [g_ws + WsEngine.stats + WsStats.ssd_reads]
     lea rdi, [g_ws]
     mov rsi, r14
     mov edx, r15d
@@ -10473,8 +11269,10 @@ m5_ws_ensure_layer_experts:
     js .wse_err
     mov [g_ws_pinned_cnt], r15d
     ; Flag GL2 invalidation before next MoE kernel when SSD filled Pool B MTYPE_NC slots
-    cmp rbx, [g_ws + WsEngine.stats + WsStats.ssd_reads]
+    mov rax, [g_ws + WsEngine.stats + WsStats.ssd_reads]
+    cmp rax, [g_ws_gl2_ssd_seen]
     je .wse_no_inv
+    mov [g_ws_gl2_ssd_seen], rax
     mov dword [g_ws_need_gl2_inv], 1
 .wse_no_inv:
     sfence
@@ -10491,6 +11289,387 @@ m5_ws_ensure_layer_experts:
 .wse_err:
     mov edi, 0xE0000045
     jmp fatal
+
+; m5_ws_ensure_layer_experts_poll(edi=moe_idx)
+; Zero-drain decode staging: kicks Queue #1 and polls GTT_WS_DEC_LOG[slot][127]
+; completion tag while Wave 3 dense projections continue executing on GPU.
+m5_ws_ensure_layer_experts_poll:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8                  ; 16-byte stack alignment
+
+    mov r12d, edi               ; moe_idx
+    mov eax, r12d
+    cmp eax, [g_m5_cfg + M5Config.n_moe_layers]
+    jne .wsp_sl_ok
+    add eax, [g_ws_mtp_slot]
+.wsp_sl_ok:
+    shl rax, 9
+    add rax, [g_gtt]
+    add rax, GTT_WS_DEC_LOG
+    mov r13, rax                ; r13 = log_ptr
+
+    call kfd_mgpu_kick_all
+
+    ; Spin-poll log_ptr[127] for lane-0 completion tag (0x7FFF0000 | u_cnt)
+    ; (Matches exact 0x7FFF prefix so bank-3 0xFFFFFFFF write never wakes early.)
+    lfence
+    mov eax, [r13 + 508]
+    and eax, 0xFFFF0000
+    cmp eax, 0x7FFF0000
+    je .wsp_tag_hit
+    call get_ns
+    mov rbx, 15000000000
+    add rbx, rax
+    xor ebp, ebp
+.wsp_poll_lp:
+    lfence
+    mov eax, [r13 + 508]
+    and eax, 0xFFFF0000
+    cmp eax, 0x7FFF0000
+    je .wsp_tag_hit
+    pause
+    inc ebp
+    test ebp, 4095
+    jnz .wsp_poll_lp
+    call get_ns
+    cmp rax, rbx
+    jb .wsp_poll_lp
+    mov edi, 0xE0000044
+    jmp fatal
+
+.wsp_tag_hit:
+    lfence
+    ; Unpin prior layer's experts (Wave 3 barrier guarantees prior layer retired)
+    mov edx, [g_ws_pinned_cnt]
+    test edx, edx
+    jz .wsp_collect
+    lea rdi, [g_ws]
+    lea rsi, [g_ws_pinned_ids]
+    call ws_unpin_batch
+    mov dword [g_ws_pinned_cnt], 0
+
+.wsp_collect:
+    lea r14, [g_ws_pinned_ids]
+    xor r15d, r15d              ; cnt = 0
+    mov ebx, r12d
+    shl ebx, 9                  ; base_rec = moe_idx * 512
+    xor ecx, ecx
+.wsp_dlp:
+    cmp ecx, 127
+    jae .wsp_dclr
+    mov edx, [r13 + rcx * 4]
+    cmp edx, M5_N_EXPERTS
+    jae .wsp_dclr
+    add edx, ebx
+    mov [r14 + r15 * 4], edx
+    inc r15d
+    inc ecx
+    jmp .wsp_dlp
+.wsp_dclr:
+    mov dword [r13], 0xFFFFFFFF
+    mov dword [r13 + 508], 0
+
+    ; Record up to 16 active rec_ids for next-step L+1 H2D lookahead
+    cmp r12d, M5_MAX_MOE_TOTAL
+    jae .wsp_stage
+    mov eax, r15d
+    cmp eax, 16
+    jbe .wsp_sv_cnt
+    mov eax, 16
+.wsp_sv_cnt:
+    lea r8, [g_ws_prev_dec_cnt]
+    mov [r8 + r12 * 4], eax
+    mov r9, r12
+    shl r9, 6                   ; moe_idx * 16 * 4
+    lea r8, [g_ws_prev_dec_ids]
+    add r8, r9
+    xor ecx, ecx
+.wsp_sv_lp:
+    cmp ecx, eax
+    jae .wsp_stage
+    mov edx, [r14 + rcx * 4]
+    mov [r8 + rcx * 4], edx
+    inc ecx
+    jmp .wsp_sv_lp
+
+.wsp_stage:
+    test r15d, r15d
+    jz .wsp_ret
+    lea rdi, [g_ws]
+    mov rsi, r14
+    mov edx, r15d
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    call ws_prefetch_batch
+    test eax, eax
+    js .wsp_err
+    lea rdi, [g_ws]
+    mov rsi, r14
+    mov edx, r15d
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    xor r8d, r8d
+    call ws_wait_batch
+    test eax, eax
+    js .wsp_err
+    mov [g_ws_pinned_cnt], r15d
+
+    mov rax, [g_ws + WsEngine.stats + WsStats.ssd_reads]
+    cmp rax, [g_ws_gl2_ssd_seen]
+    je .wsp_lookahead
+    mov [g_ws_gl2_ssd_seen], rax
+    mov dword [g_ws_need_gl2_inv], 1
+
+.wsp_lookahead:
+    ; Discrete 2-hop: speculatively H2D-promote warm Pool B experts of next MoE layer
+    cmp dword [g_m5_cfg + M5Config.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .wsp_sf
+    lea eax, [r12d + 1]
+    cmp eax, [g_m5_cfg + M5Config.n_moe_layers]
+    jae .wsp_sf
+    lea r8, [g_ws_prev_dec_cnt]
+    mov edx, [r8 + rax * 4]
+    test edx, edx
+    jz .wsp_sf
+    shl rax, 6
+    lea rsi, [g_ws_prev_dec_ids]
+    add rsi, rax
+    lea rdi, [g_ws]
+    call ws_prefetch_h2d_only
+
+.wsp_sf:
+    sfence
+.wsp_ret:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.wsp_err:
+    mov edi, 0xE0000045
+    jmp fatal
+
+; m5_ws_lm_stage_chunk(edi=moe_idx)
+; Layer-Major prefill incremental staging: stages and pins only experts not yet
+; pinned for the current layer; skips GPU sync once all 512 experts are resident.
+m5_ws_lm_stage_chunk:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    ; Fast path: all 512 experts of this layer already pinned & resident
+    cmp dword [g_ws_pinned_cnt], M5_N_EXPERTS
+    jae .lms_ret
+
+    mov r12d, edi               ; moe_idx
+    call sync_and_reset_ka
+    lfence
+
+    mov r13, r12
+    shl r13, 11                 ; moe_idx * 2048
+    add r13, [g_gtt]
+    add r13, GTT_WS_PF_HIST
+    lea r14, [g_ws_lm_new_ids]
+    xor r15d, r15d              ; new_cnt = 0
+    mov ebx, r12d
+    shl ebx, 9                  ; base_rec = moe_idx * 512
+    lea r8, [g_ws_lm_seen]
+    lea r9, [g_ws_pinned_ids]
+    mov r10d, [g_ws_pinned_cnt]
+    lea r11, [g_ws_lm_counts]
+    xor ecx, ecx
+.lms_scan:
+    cmp ecx, M5_N_EXPERTS
+    jae .lms_stage
+    mov edx, [r13 + rcx * 4]
+    test edx, edx
+    jz .lms_nxt
+    add [r11 + rcx * 4], edx
+    mov dword [r13 + rcx * 4], 0
+    cmp byte [r8 + rcx], 0
+    jne .lms_nxt
+    mov byte [r8 + rcx], 1
+    lea eax, [ebx + ecx]
+    mov [r14 + r15 * 4], eax
+    inc r15d
+    mov [r9 + r10 * 4], eax
+    inc r10d
+.lms_nxt:
+    inc ecx
+    jmp .lms_scan
+
+.lms_stage:
+    mov [g_ws_pinned_cnt], r10d
+    test r15d, r15d
+    jz .lms_ret
+    lea rdi, [g_ws]
+    mov rsi, r14
+    mov edx, r15d
+    mov ecx, [g_lm_ws_flags]
+    call ws_prefetch_batch
+    test eax, eax
+    js .lms_err
+    lea rdi, [g_ws]
+    mov rsi, r14
+    mov edx, r15d
+    mov ecx, [g_lm_ws_flags]
+    xor r8d, r8d
+    call ws_wait_batch
+    test eax, eax
+    js .lms_err
+    mov rax, [g_ws + WsEngine.stats + WsStats.ssd_reads]
+    cmp rax, [g_ws_gl2_ssd_seen]
+    je .lms_sf
+    mov [g_ws_gl2_ssd_seen], rax
+    mov dword [g_ws_need_gl2_inv], 1
+.lms_sf:
+    sfence
+.lms_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.lms_err:
+    mov edi, 0xE0000045
+    jmp fatal
+
+; m5_ws_lm_touch_hubs(edi=moe_idx)
+; Promotes Layer L's top per-layer hot hub experts (count >= 2) into the SLRU
+; protected segment (75% pool budget / n_moe_layers) with zero SSD/H2D traffic
+; so all layers retain hot hub experts across prefill into decode.
+m5_ws_lm_touch_hubs:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 256                ; hist[64] u32 (5 pushes=40B + 256B + 8B ret = 304B = 16B aligned)
+
+    mov r12d, edi               ; moe_idx
+    ; Budget = (active_pool_slots * 3 / 4) / n_moe_layers (Pool A if FORCE_VRAM, else Pool B)
+    mov eax, [g_m5_cfg + M5Config.ws_n_host_slots]
+    cmp dword [g_lm_ws_flags], WS_FLAG_FORCE_VRAM
+    jne .lmh_pool_ok
+    mov eax, [g_ws_pool_a_slots]
+.lmh_pool_ok:
+    lea eax, [eax + eax * 2]
+    shr eax, 2                  ; 75% protected cap
+    xor edx, edx
+    mov ecx, [g_m5_cfg + M5Config.n_moe_layers]
+    test ecx, ecx
+    jz .lmh_ret
+    div ecx                     ; eax = per_layer_prot
+    cmp eax, 256
+    jbe .lmh_cap_ok
+    mov eax, 256
+.lmh_cap_ok:
+    test eax, eax
+    jz .lmh_ret
+    mov r13d, eax               ; budget
+
+    ; Zero hist[0..63]
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 32
+    rep stosq
+
+    ; Build 64-bin activation histogram over experts resident in current layer
+    lea r8, [g_ws_lm_counts]
+    lea r9, [g_ws_lm_seen]
+    xor ecx, ecx
+.lmh_hb:
+    cmp ecx, M5_N_EXPERTS
+    jae .lmh_thresh
+    cmp byte [r9 + rcx], 0
+    je .lmh_hb_nx
+    mov eax, [r8 + rcx * 4]
+    cmp eax, 2
+    jb .lmh_hb_nx
+    cmp eax, 63
+    jbe .lmh_hb_bin
+    mov eax, 63
+.lmh_hb_bin:
+    inc dword [rsp + rax * 4]
+.lmh_hb_nx:
+    inc ecx
+    jmp .lmh_hb
+
+.lmh_thresh:
+    ; Walk bins 63 down to 2 to pick cutoff threshold where cum_cnt <= budget
+    xor r14d, r14d              ; cum = 0
+    mov ebx, 63                 ; thresh = 63..2
+.lmh_th_lp:
+    cmp ebx, 2
+    jb .lmh_th_done
+    mov eax, [rsp + rbx * 4]
+    add r14d, eax
+    cmp r14d, r13d
+    jae .lmh_th_done
+    dec ebx
+    jmp .lmh_th_lp
+.lmh_th_done:
+    cmp ebx, 2
+    jae .lmh_collect
+    mov ebx, 2
+
+.lmh_collect:
+    ; Collect up to r13d experts with count >= ebx into g_ws_lm_new_ids
+    lea r14, [g_ws_lm_new_ids]
+    xor r15d, r15d              ; n_hub = 0
+    mov r10d, r12d
+    shl r10d, 9                 ; base_rec = moe_idx * 512
+    xor ecx, ecx
+.lmh_col_lp:
+    cmp ecx, M5_N_EXPERTS
+    jae .lmh_touch
+    cmp r15d, r13d
+    jae .lmh_touch
+    cmp byte [r9 + rcx], 0
+    je .lmh_col_nx
+    mov eax, [r8 + rcx * 4]
+    cmp eax, ebx
+    jb .lmh_col_nx
+    lea edx, [r10d + ecx]
+    mov [r14 + r15 * 4], edx
+    inc r15d
+.lmh_col_nx:
+    inc ecx
+    jmp .lmh_col_lp
+
+.lmh_touch:
+    test r15d, r15d
+    jz .lmh_ret
+    ; Touch SLRU protected segment with zero SSD/H2D I/O (all records are already READY)
+    lea rdi, [g_ws]
+    mov rsi, r14
+    mov edx, r15d
+    mov ecx, (WS_FLAG_ALLOW_DIRECT_GTT | WS_FLAG_NO_PROMOTE)
+    call ws_prefetch_batch
+    test eax, eax
+    js .lmh_ret
+    lea rdi, [g_ws]
+    mov rsi, r14
+    mov edx, r15d
+    call ws_unpin_batch
+
+.lmh_ret:
+    add rsp, 256
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
 
 ; m5_ws_step_decode(): called while Queue #1 is IDLE right after sync_and_reset_ka.
 ; Reads GTT_WS_DEC_LOG, retires prior Queue #2 H2D promotions, touches LRU/SLRU,
@@ -11018,9 +12197,18 @@ _start:
     mov dword [g_ws_mode_opt], 0
     mov dword [g_ws_odirect_opt], 0
     mov dword [g_ws_promote_thresh], 1
+    mov dword [g_ws_promote_explicit], 0
     mov dword [g_ws_inited], 0
     mov dword [g_ws_mtp_slot], 0
     mov dword [g_ws_need_gl2_inv], 0
+    mov dword [g_no_layer_major], 0
+    mov dword [g_lm_pf_active], 0
+    mov dword [g_ws_lm_pref_cnt], 0
+    mov dword [g_ws_lm_pref_moe], -1
+    mov qword [g_ws_gl2_ssd_seen], 0
+    mov qword [g_pf_streams_va], 0
+    mov qword [g_lm_streams_va], 0
+    mov qword [g_lm_streams_bytes], 0
 %ifdef SERVE_STDIN
     mov dword [g_serve], 1
 %else
@@ -11453,7 +12641,7 @@ _start:
     lea rsi, [opt_ws_promote]
     call str_eq
     test eax, eax
-    jz .arg_next
+    jz .chk_nolm
     inc r14
     cmp r14, r12
     jae .args_done
@@ -11468,6 +12656,16 @@ _start:
     mov eax, 1000000
 .wsp_hi_ok:
     mov [g_ws_promote_thresh], eax
+    mov dword [g_ws_promote_explicit], 1
+    jmp .arg_next
+
+.chk_nolm:
+    mov rdi, rbx
+    lea rsi, [opt_no_lm]
+    call str_eq
+    test eax, eax
+    jz .arg_next
+    mov dword [g_no_layer_major], 1
 
 .arg_next:
     inc r14
@@ -12305,6 +13503,20 @@ _start:
 .pf_noprof:
     mov r14d, r13d
     dec r14d                    ; L_pf = L - 1 (leave at least 1 token for decode tail + lm_head)
+    ; Layer-Major streaming prefill when streaming is active and prompt spans > 1 chunk
+    cmp dword [g_ws_active], 0
+    je .pf_chunk_lp
+    cmp dword [g_m5_cfg + M5Config.is_stq], 0
+    je .pf_chunk_lp
+    cmp dword [g_no_layer_major], 0
+    jne .pf_chunk_lp
+    cmp r14d, [g_pf_chunk]
+    jbe .pf_chunk_lp
+    lea rdi, [g_prompt_ids]
+    mov esi, r14d
+    call run_prefill_layer_major
+    mov r12d, r14d
+    jmp .pref_lp
 .pf_chunk_lp:
     mov eax, r14d
     sub eax, r12d               ; rem_pf = L_pf - i

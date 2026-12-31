@@ -1593,7 +1593,7 @@ stq_alloc_vram:
 ; Allocates total_bytes in contiguous 1 GiB chunks to stay under per-BO KFD limits.
 ;   kind == 0: Pool A discrete GPU VRAM (kfd_mgpu_alloc_vram)
 ;   kind == 1: Pool B unified APU MTYPE_NC GTT (kfd_mgpu_alloc_gtt, 0xA0000002)
-;   kind == 2: Pool B discrete coherent GTT (kfd_mgpu_alloc_raw, KFD_ALLOC_GTT_COHERENT)
+;   kind == 2: Pool B discrete MTYPE_NC WB USERPTR (0xA0000004, CPU VA == GPU VA)
 stq_alloc_pool_contig:
     push rbx
     push rbp
@@ -1618,6 +1618,13 @@ stq_alloc_pool_contig:
     je .apc_vram
     cmp r13d, 1
     je .apc_gtt
+    xor edi, edi
+    mov rsi, rbx
+    mov edx, (KFD_MEM_USERPTR | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC)
+    call kfd_mgpu_alloc_raw
+    test rax, rax
+    jnz .apc_chk
+    ; Fallback to coherent GTT if KFD userptr limit (-EAGAIN/-ENOMEM) rejects chunk
     xor edi, edi
     mov rsi, rbx
     mov edx, KFD_ALLOC_GTT_COHERENT

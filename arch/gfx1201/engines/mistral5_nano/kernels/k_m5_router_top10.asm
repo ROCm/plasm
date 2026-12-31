@@ -541,6 +541,13 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  1, (16 + _b), 40, (_b * 128)
 %assign _b (_b + 1)
 %endrep
+    R4_S_WAIT_STORECNT   0
+    ; Lane 0 publishes completion tag (0x7FFF0000 | u_cnt) at ws_log_ptr[127]
+    R4_S_MOV_B32_LIT     42, 0x7FFF0000
+    R4_S_OR_B32          42, 42, 13
+    R4_V_MOV_B32_E32     8, 42
+    R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
+    R4_GLOBAL_STORE_B32  1, 8, 40, 508
 
 .done:
     R4_S_WAIT_STORECNT   0
