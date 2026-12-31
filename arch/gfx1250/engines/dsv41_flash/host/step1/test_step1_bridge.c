@@ -834,7 +834,8 @@ static void test_overlap_prep(uint32_t al) {
         assert(b_ov.overlap_preps == b_ov.overlap_hits + b_ov.overlap_aborts + (uint64_t)b_ov.prepped.valid);
     }
 
-    /* A partial upload (two ranks written) must leave no reusable shadow. */
+    /* A partial upload (two ranks written) must leave no reusable shadow, and turning overlap_prep
+     * off afterwards must still upload sparam in full when reusing that invalidated bank. */
     {
         uint32_t d_f[6] = {51, 52, 53, 54, 55, 56};
         Step1BridgeReq rq;
@@ -846,6 +847,25 @@ static void test_overlap_prep(uint32_t al) {
         const uint32_t nb = b_ov.cur_bank ^ 1u;
         assert(!m_ov.fail_prep_put && !b_ov.prepped.valid);
         assert(!b_ov.bank_const_valid[nb] && !b_ov.bank_synth_valid[nb]);
+
+        for (int r = 0; r < 4; ++r) {
+            uint32_t *sp = nb ? m_ov.rk[r].sparam_b1 : m_ov.rk[r].sparam;
+            sp[0] = 0xDEADBEEFu;
+            sp[C1_OUT_SLOT_ROW * 8u + STEP1_BR_OUT_SLOT_WORD] = 0xDEADBEEFu;
+        }
+        const uint32_t want_os = b_ov.out_slot & 1u;
+        b_ov.cur_bank = nb;
+        step1_serve_bridge_set_overlap_prep(&b_ov, 0);
+        fill_req(&rq, 0, 1002, rs.seq_len_next, bt_b, 4, rs.next_draft);
+        memcpy(rq.engram_hist, rs.engram_hist_next, sizeof(rq.engram_hist));
+        assert(step1_serve_bridge_step(&b_ov, &rq, &rs, &why) == 0);
+        assert(b_ov.bank_const_valid[nb] == 1);
+        for (int r = 0; r < 4; ++r) {
+            const uint32_t *sp = nb ? m_ov.rk[r].sparam_b1 : m_ov.rk[r].sparam;
+            assert(sp[0] == 0x3F800000u);
+            assert(sp[C1_OUT_SLOT_ROW * 8u + STEP1_BR_OUT_SLOT_WORD] == want_os);
+        }
+        step1_serve_bridge_set_overlap_prep(&b_ov, 1);
     }
 
     /* (8) Injected kick_and_sync failure after prep_early must account via invalidate_prepped */

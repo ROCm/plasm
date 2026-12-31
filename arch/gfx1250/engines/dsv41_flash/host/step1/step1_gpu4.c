@@ -1676,6 +1676,7 @@ static int real_is_fatal(void *c) {
 
 Step1Gpu4KfdOps step1_gpu4_real_kfd_ops(void) {
     Step1Gpu4KfdOps ops;
+    memset(&ops, 0, sizeof(ops));
     ops.alloc_vram_coarse   = real_alloc_coarse;
     ops.alloc_vram_fine_p2p = real_alloc_fine_p2p;
     ops.alloc_vram_exec     = real_alloc_exec;

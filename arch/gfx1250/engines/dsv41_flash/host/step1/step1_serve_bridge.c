@@ -927,7 +927,7 @@ int step1_bridge_run(Step1ServeBridge *b, Step1BridgeReq *req, Step1BridgeResult
                 }
             }
             if (upload_sp_full) {
-                if (!single_bank && b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va, sparam, sizeof(sparam)) != 0) {
+                if (!(single_bank && upload_const) && b->ops.put_dev(b->ops_ctx, (int)r, bk->sparam_va, sparam, sizeof(sparam)) != 0) {
                     *why = "step1 sparam upload failed"; return -1;
                 }
             } else {
