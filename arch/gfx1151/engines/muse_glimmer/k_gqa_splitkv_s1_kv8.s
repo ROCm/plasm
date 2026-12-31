@@ -3,22 +3,21 @@
 // ============================================================================
 // arch/gfx1151/engines/muse_glimmer/k_gqa_splitkv_s1_kv8.s
 // Native RDNA3.5 (gfx1151) 8-Wave Cooperative BQ=8 Split-KV Flash-GQA Stage 1
-// reading Sushi 8.5-bit Affine KV8 Cache (bits=8, group_size=64, 272 B/pos)
-// (32 Q / 2 KV = 16 Q heads per KV head, HD=128, F16 KV, 32B-XOR K LDS)
+// reading FAST8 H_128 8.125-bit KV8 Cache (260 B/pos, symmetric i8 + 1 f16 scale/head)
+// (32 Q / 2 KV = 16 Q heads per KV head, HD=128, 32B-XOR K LDS)
 //
 // Accelerates BOTH:
-//   1. Single-slot B=16 DFlash-2 verify (n_splits=16/32 -> 64/128 WGs, 8x KV reuse
-//      instead of 16x unshared scalar reads -> ~2x 16K-128K decode on Strix Halo)
+//   1. Single-slot B=16 DFlash-2 verify (n_splits=16/32 -> 64/128 WGs, 8x KV reuse)
 //   2. 16K-128K Global Prefill (n_splits=4 -> 512 WGs @ PF_C=512, 0 stragglers)
 //
 // Kernarg (64B):
 //   +0x00: u64 O_part       (float[n_splits, B, 32, 128], split_stride = B * 16384 B)
-//   +0x08: u64 qkvg         (float[B, 8704], Q at +0, stride 34816 B)
-//   +0x10: u64 K_cache      (fp16[MAX_SLOTS, cap, 2, 128])
-//   +0x18: u64 V_cache      (fp16[MAX_SLOTS, cap, 2, 128])
+//   +0x08: u64 qkvg         (float[B, 8704], Q' at +0, stride 34816 B)
+//   +0x10: u64 K_cache      (kv8[MAX_SLOTS, slot_bytes])
+//   +0x18: u64 V_cache      (kv8[MAX_SLOTS, slot_bytes])
 //   +0x20: u64 row_meta     ({u32 pos, u32 slot}[B])
 //   +0x28: u32 is_swa
-//   +0x2C: u32 slot_bytes
+//   +0x2C: u32 slot_bytes   (n_pos * 260)
 //   +0x30: u32 B
 //   +0x34: u32 log2_splits  (1..5 -> n_splits = 2..32)
 //   +0x38: u64 ml_part      (float2[n_splits, B, 32], split_stride = B * 256 B)
@@ -31,24 +30,26 @@
 .p2align 8
 .type k_gqa_splitkv_s1_kv8,@function
 
-.macro DEQUANT8_KV8_PK d0, d1, d2, d3, vlo, vhi, vsb
-    v_perm_b32   \d3, s44, \vhi, s47
-    v_perm_b32   \d2, s44, \vhi, s46
-    v_perm_b32   \d1, s44, \vlo, s47
-    v_perm_b32   \d0, s44, \vlo, s46
-    v_pk_add_f16 \d0, \d0, s45
-    v_pk_add_f16 \d1, \d1, s45
-    v_pk_add_f16 \d2, \d2, s45
-    v_pk_add_f16 \d3, \d3, s45
-    v_pk_fma_f16 \d0, \d0, \vsb, \vsb op_sel:[0,0,1] op_sel_hi:[1,0,1]
-    v_pk_fma_f16 \d1, \d1, \vsb, \vsb op_sel:[0,0,1] op_sel_hi:[1,0,1]
-    v_pk_fma_f16 \d2, \d2, \vsb, \vsb op_sel:[0,0,1] op_sel_hi:[1,0,1]
-    v_pk_fma_f16 \d3, \d3, \vsb, \vsb op_sel:[0,0,1] op_sel_hi:[1,0,1]
+.macro DEQUANT8_HINT8_PK d0, d1, d2, d3, vlo, vhi, vsc
+    v_xor_b32_e32 \vlo, s48, \vlo
+    v_xor_b32_e32 \vhi, s48, \vhi
+    v_perm_b32    \d3, s44, \vhi, s47
+    v_perm_b32    \d2, s44, \vhi, s46
+    v_perm_b32    \d1, s44, \vlo, s47
+    v_perm_b32    \d0, s44, \vlo, s46
+    v_pk_add_f16  \d0, \d0, s45
+    v_pk_add_f16  \d1, \d1, s45
+    v_pk_add_f16  \d2, \d2, s45
+    v_pk_add_f16  \d3, \d3, s45
+    v_pk_mul_f16  \d0, \d0, \vsc op_sel:[0,0] op_sel_hi:[1,0]
+    v_pk_mul_f16  \d1, \d1, \vsc op_sel:[0,0] op_sel_hi:[1,0]
+    v_pk_mul_f16  \d2, \d2, \vsc op_sel:[0,0] op_sel_hi:[1,0]
+    v_pk_mul_f16  \d3, \d3, \vsc op_sel:[0,0] op_sel_hi:[1,0]
 .endm
 
-.macro DEQUANT8_KV8_TO_F16X2 d0, d1, d2, d3, vlo, vhi, vsb, t0, t1, t2, t3, vs, vb, vsave
-    v_mov_b32_e32 \vsave, \vsb
-    DEQUANT8_KV8_PK \d0, \d1, \d2, \d3, \vlo, \vhi, \vsave
+.macro DEQUANT8_HINT8_TO_F16X2 d0, d1, d2, d3, vlo, vhi, vsc, vsave
+    v_mov_b32_e32 \vsave, \vsc
+    DEQUANT8_HINT8_PK \d0, \d1, \d2, \d3, \vlo, \vhi, \vsave
 .endm
 
 .macro PACK_RNE_F16 dst, f_lo, f_hi, vtmp
@@ -397,7 +398,7 @@ k_gqa_splitkv_s1_kv8:
     s_add_u32  s6,  s6, s19
     s_addc_u32 s7,  s7, 0
 
-    // 64-bit KV8 slot offset + split-array sb_base
+    // 64-bit KV8 slot offset + split-array sc_base (n_pos = slot_bytes / 260)
     s_mul_i32    s19, s21, s15
     s_mul_hi_u32 s32, s21, s15
     s_add_u32    s8,  s8,  s19
@@ -405,12 +406,10 @@ k_gqa_splitkv_s1_kv8:
     s_add_u32    s10, s10, s19
     s_addc_u32   s11, s11, s32
 
-    s_lshr_b32   s19, s15, 4
-    s_mul_hi_u32 s19, s19, 0xF0F0F0F1
-    s_lshr_b32   s19, s19, 4
+    s_mul_hi_u32 s19, s15, 0x00FC0FC1
     s_lshl_b32   s19, s19, 8
 
-    s_lshl_b32   s32, s18, 3
+    s_lshl_b32   s32, s18, 1
     s_add_u32    s19, s19, s32
     s_add_u32    s12, s8,  s19
     s_addc_u32   s13, s9,  0
@@ -473,9 +472,10 @@ k_gqa_splitkv_s1_kv8:
     s_mov_b32 s29, 0xF1000000
     s_mov_b32 s30, 1
     s_mov_b32 s44, 0x64006400
-    s_mov_b32 s45, 0xE400E400
+    s_mov_b32 s45, 0xE480E480
     s_mov_b32 s46, 0x05010500
     s_mov_b32 s47, 0x05030502
+    s_mov_b32 s48, 0x80808080
 
     s_cmp_eq_u32 s40, 0
     s_cbranch_scc1 .Lfallback_path
@@ -526,10 +526,7 @@ k_gqa_splitkv_s1_kv8:
     v_and_b32_e32 v144, s27, v144
 .Lcoop_nowrap:
     v_and_b32_e32     v145, 15, v0
-    v_lshlrev_b32_e32 v158, 4, v144
-    v_lshrrev_b32_e32 v146, 3, v145
-    v_lshlrev_b32_e32 v146, 2, v146
-    v_add_nc_u32_e32  v158, v158, v146
+    v_lshlrev_b32_e32 v158, 2, v144
 
     v_lshlrev_b32_e32 v144, 8, v144
     v_lshlrev_b32_e32 v145, 3, v145
@@ -540,9 +537,9 @@ k_gqa_splitkv_s1_kv8:
     s_cbranch_scc0 .Lcoop_load_part
 
     global_load_b64 v[144:145], v159, s[8:9]   offset:0
-    global_load_b32 v146,       v158, s[12:13] offset:0
+    global_load_u16 v146,       v158, s[12:13] offset:0
     global_load_b64 v[160:161], v159, s[10:11] offset:0
-    global_load_b32 v162,       v158, s[42:43] offset:0
+    global_load_u16 v162,       v158, s[42:43] offset:0
     s_branch .Lcoop_k_store
 
 .Lcoop_load_part:
@@ -551,14 +548,14 @@ k_gqa_splitkv_s1_kv8:
     .endr
     s_and_saveexec_b32 s32, s31
     global_load_b64 v[144:145], v159, s[8:9]   offset:0
-    global_load_b32 v146,       v158, s[12:13] offset:0
+    global_load_u16 v146,       v158, s[12:13] offset:0
     global_load_b64 v[160:161], v159, s[10:11] offset:0
-    global_load_b32 v162,       v158, s[42:43] offset:0
+    global_load_u16 v162,       v158, s[42:43] offset:0
     s_mov_b32 exec_lo, s32
 
 .Lcoop_k_store:
     s_waitcnt vmcnt(2)
-    DEQUANT8_KV8_TO_F16X2 v144, v145, v146, v147, v144, v145, v146, v148, v149, v150, v151, v152, v153, v154
+    DEQUANT8_HINT8_TO_F16X2 v144, v145, v146, v147, v144, v145, v146, v154
     ds_store_b128 v7, v[144:147] offset:0
     s_waitcnt lgkmcnt(0)
     s_barrier
@@ -629,7 +626,7 @@ k_gqa_splitkv_s1_kv8:
 
 .Lcoop_v_store:
     s_waitcnt vmcnt(0)
-    DEQUANT8_KV8_TO_F16X2 v160, v161, v162, v163, v160, v161, v162, v144, v145, v146, v147, v148, v149, v150
+    DEQUANT8_HINT8_TO_F16X2 v160, v161, v162, v163, v160, v161, v162, v150
     ds_store_b128 v167, v[160:163] offset:0
     s_waitcnt lgkmcnt(0)
     s_barrier
@@ -706,19 +703,18 @@ k_gqa_splitkv_s1_kv8:
     s_cbranch_scc1 .Lfb_nowrap
     v_and_b32_e32 v160, s27, v160
 .Lfb_nowrap:
-    v_lshlrev_b32_e32 v162, 4, v160
+    v_lshlrev_b32_e32 v162, 2, v160
     v_lshlrev_b32_e32 v160, 8, v160
     v_lshlrev_b32_e32 v161, 5, v7
     v_add_nc_u32_e32  v161, v160, v161
 
     v_mov_b32_e32 v164, 0
-    v_mov_b32_e32 v165, 0
     s_and_saveexec_b32 s31, s28
-    global_load_b64 v[164:165], v162, s[12:13] offset:0
+    global_load_u16 v164, v162, s[12:13] offset:0
     s_mov_b32 exec_lo, s31
     s_waitcnt vmcnt(0)
 
-    .macro FB_K_BLK db, qlo, qhi, is_first, vsb
+    .macro FB_K_BLK db, qlo, qhi, is_first, vsc
         .irp reg, v144, v145, v146, v147
             v_mov_b32_e32 \reg, 0
         .endr
@@ -726,8 +722,8 @@ k_gqa_splitkv_s1_kv8:
         global_load_b128 v[144:147], v160, s[8:9] offset:(\db * 16)
         s_mov_b32 exec_lo, s31
         s_waitcnt vmcnt(0)
-        DEQUANT8_KV8_PK v148, v149, v150, v151, v146, v147, \vsb
-        DEQUANT8_KV8_PK v144, v145, v146, v147, v144, v145, \vsb
+        DEQUANT8_HINT8_PK v148, v149, v150, v151, v146, v147, \vsc
+        DEQUANT8_HINT8_PK v144, v145, v146, v147, v144, v145, \vsc
         .if \is_first
             v_wmma_f32_16x16x16_f16 v[72:79], v[144:151], v[\qlo:\qhi], 0
         .else
@@ -738,10 +734,10 @@ k_gqa_splitkv_s1_kv8:
     FB_K_BLK 1, 88,  95,  0, v164
     FB_K_BLK 2, 96,  103, 0, v164
     FB_K_BLK 3, 104, 111, 0, v164
-    FB_K_BLK 4, 112, 119, 0, v165
-    FB_K_BLK 5, 120, 127, 0, v165
-    FB_K_BLK 6, 128, 135, 0, v165
-    FB_K_BLK 7, 136, 143, 0, v165
+    FB_K_BLK 4, 112, 119, 0, v164
+    FB_K_BLK 5, 120, 127, 0, v164
+    FB_K_BLK 6, 128, 135, 0, v164
+    FB_K_BLK 7, 136, 143, 0, v164
 
     s_cmp_ge_u32 s24, s26
     s_cbranch_scc0 .Lfb_mask
@@ -763,15 +759,13 @@ k_gqa_splitkv_s1_kv8:
     ONLINE_SOFTMAX_RESCALE .Lfb_skip_resc
 
     v_mov_b32_e32 v164, 0
-    v_mov_b32_e32 v165, 0
     s_and_saveexec_b32 s31, s28
-    global_load_b64 v[164:165], v162, s[42:43] offset:0
+    global_load_u16 v164, v162, s[42:43] offset:0
     s_mov_b32 exec_lo, s31
     s_waitcnt vmcnt(0)
 
     s_mov_b32 s41, 0
     v_mov_b32_e32 v163, v161
-    v_mov_b32_e32 v166, v164
 .Lfb_vpass:
     v_mov_b32_e32     v158, v2
     s_mov_b32 s19, 0
@@ -782,7 +776,7 @@ k_gqa_splitkv_s1_kv8:
     global_load_b64 v[144:145], v163, s[10:11] offset:0
     s_mov_b32 exec_lo, s31
     s_waitcnt vmcnt(0)
-    DEQUANT8_KV8_PK v148, v149, v150, v151, v144, v145, v166
+    DEQUANT8_HINT8_PK v148, v149, v150, v151, v144, v145, v164
     ds_store_b128 v158, v[148:151] offset:0
     v_add_nc_u32_e32 v163, 8, v163
     v_add_nc_u32_e32 v158, 16, v158
@@ -796,7 +790,6 @@ k_gqa_splitkv_s1_kv8:
     WMMA_PV_PAIR_128 0, 1, 8,  15, 16, 23
     WMMA_PV_PAIR_128 2, 3, 24, 31, 32, 39
     v_add_nc_u32_e32 v163, 32, v163
-    v_mov_b32_e32 v166, v165
     s_mov_b32 s41, 1
     s_branch .Lfb_vpass
 .Lfb_vhi:

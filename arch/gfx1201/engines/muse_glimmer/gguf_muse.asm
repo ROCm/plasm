@@ -465,7 +465,7 @@ muse_load_model:
 
     ; Allocate KV cache for MG_MAX_SLOTS concurrent slots:
     ;   g_kv8 == 0 (FP16): 512 B/pos per K/V (1 KiB/pos/layer), 1 GiB chunks
-    ;   g_kv8 == 1 (KV8) : 272 B/pos per K/V (544 B/pos/layer, 17/32 of FP16),
+    ;   g_kv8 == 1 (KV8) : 260 B/pos per K/V (520 B/pos/layer, 8.125 bpe, 65/128 of FP16),
     ;                      1 GiB chunks + exact 64 KiB-aligned tail chunk
     cmp dword [g_kv8],0
     jne .kv_size_kv8
