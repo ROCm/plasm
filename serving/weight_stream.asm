@@ -48,6 +48,7 @@ global ws_prefetch_batch
 global ws_prefetch_h2d_only
 global ws_wait_batch
 global ws_unpin_batch
+global ws_replace_host_slot
 global ws_get_stats
 
 ; ============================================================================
@@ -1455,8 +1456,12 @@ ws_host_slot_complete:
     shl rax, 5
     mov ecx, [r11 + rax + WsRecState.total_bytes]
     test ecx, ecx
-    jnz .hsc_cp_go
+    jnz .hsc_clamp
     mov rcx, rdx
+    jmp .hsc_cp_go
+.hsc_clamp:
+    cmp rcx, rdx
+    cmova rcx, rdx
 .hsc_cp_go:
     cld
     mov eax, ecx
@@ -1674,6 +1679,9 @@ ws_poll:
     js .cq_io_err
     mov [rsp + 4], eax              ; fd (survives syscall, unlike r11)
     mov r8d, ebp                    ; done = cqe->res
+    cmp dword [rbx + WsEngine.odirect], 0
+    je .cq_sr_lp
+    and r8d, -WS_PAGE_SIZE          ; O_DIRECT requires 4 KiB-aligned buf/off/len
 .cq_sr_lp:
     cmp r8d, [rsp + 0]
     jae .cq_sr_ok
@@ -1691,6 +1699,15 @@ ws_poll:
     test rax, rax
     jle .cq_io_err
     add r8, rax
+    cmp r8d, ebp                    ; guard against mid-page EOF loop under O_DIRECT
+    jbe .cq_io_err
+    mov ebp, r8d
+    cmp dword [rbx + WsEngine.odirect], 0
+    je .cq_sr_lp
+    cmp r8d, [rsp + 0]
+    jae .cq_sr_ok
+    test r8d, WS_PAGE_MASK
+    jnz .cq_io_err
     jmp .cq_sr_lp
 .cq_sr_ok:
     xor edx, edx
@@ -1869,18 +1886,18 @@ ws_poll:
     mov esi, [r8 + rax + WsSlot.rec_id]
     cmp esi, WS_NONE
     je .d2h_inc
-    ; Promote genuinely hot demoted VRAM victims directly into Pool B protected segment
+    ; Promote warm demoted VRAM victims into Pool B protected segment (16-byte aligned call)
     mov r10, [rbx + WsEngine.recs]
     mov eax, esi
     shl rax, 5
     mov ecx, [r10 + rax + WsRecState.hits]
     cmp ecx, [rbx + WsEngine.promote_thresh]
     jb .d2h_upd_va
-    push rsi
+    mov [rsp + 0], rsi
     lea rdi, [rbx + WsEngine.pool_host]
     mov esi, r14d
     call ws_lru_touch
-    pop rsi
+    mov rsi, [rsp + 0]
 .d2h_upd_va:
     mov rdi, rbx
     call ws_update_live_va
@@ -2001,8 +2018,11 @@ ws_try_promote_vram:
     mov eax, ecx
     shl rax, 5
     lea r9, [r8 + rax]
+    cmp dword [r9 + WsSlot.state], WS_SLOT_READY
+    jne .pr_peek_prev
     cmp dword [r9 + WsSlot.pin_cnt], 0
     je .pr_got_v
+.pr_peek_prev:
     mov ecx, [r9 + WsSlot.lru_prev]
     jmp .pr_peek_v
 .pr_got_v:
@@ -2027,9 +2047,9 @@ ws_try_promote_vram:
     cmp dword [r10 + rax + WsRecState.host_slot], WS_NONE
     jne .pr_alloc_vram              ; victim already has a Pool B copy
 
-    ; Try an EMPTY-only Pool B slot first; if Pool B is full (e.g. post-[WARM]),
-    ; evict the coldest unpinned probationary Pool B record C strictly colder than V
-    ; (V.hits > C.hits, C != rec_id) so hot VRAM victims demote to RAM instead of SSD.
+    ; Try an EMPTY-only Pool B slot first; if Pool B is full, scan Pool B SLRU
+    ; (probationary tail first, then protected tail) for an unpinned colder record C
+    ; (C != rec_id) so hot VRAM victims demote to RAM instead of dropping to SSD.
     lea rdi, [rbx + WsEngine.pool_host]
     call ws_pool_alloc_empty_only
     test eax, eax
@@ -2040,10 +2060,17 @@ ws_try_promote_vram:
     shl rax, 5
     mov edx, [r10 + rax + WsRecState.hits] ; edx = V.hits
     mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    xor r11d, r11d                  ; pass = 0 (probationary), 1 (protected)
     mov ecx, [rbx + WsEngine.pool_host + WsPool.lru_tail]
 .pr_hb_scan:
     cmp ecx, WS_NONE
-    je .pr_alloc_vram               ; no strictly colder unpinned prob slot -> plain evict
+    jne .pr_hb_chk
+    test r11d, r11d
+    jnz .pr_alloc_vram              ; no colder unpinned slot in either segment -> plain evict
+    mov r11d, 1
+    mov ecx, [rbx + WsEngine.pool_host + WsPool.prot_tail]
+    jmp .pr_hb_scan
+.pr_hb_chk:
     mov eax, ecx
     shl rax, 5
     lea r9, [r8 + rax]
@@ -2060,8 +2087,18 @@ ws_try_promote_vram:
     shl rax, 5
     test dword [r10 + rax + WsRecState.flags], WS_REC_HOST_PERMANENT
     jnz .pr_hb_prev
-    cmp [r10 + rax + WsRecState.hits], edx ; C.hits < V.hits?
+    mov eax, [r10 + rax + WsRecState.hits] ; C.hits
+    test r11d, r11d
+    jnz .pr_hb_prot_chk
+    ; Pass 0 (probationary): evict C only if strictly colder (C.hits < V.hits)
+    cmp eax, edx
     jb .pr_hb_evict
+    jmp .pr_hb_prev
+.pr_hb_prot_chk:
+    ; Pass 1 (protected): only evict protected C if V is >= 2x hotter (2*C.hits <= V.hits)
+    add eax, eax
+    cmp eax, edx
+    jbe .pr_hb_evict
 .pr_hb_prev:
     mov ecx, [r9 + WsSlot.lru_prev]
     jmp .pr_hb_scan
@@ -2453,8 +2490,9 @@ ws_prefetch_batch:
     shl rax, 5
     lea r9, [r8 + rax]
     inc dword [r9 + WsSlot.pin_cnt] ; active compute pin on Pool B slot
+    or dword [r15 + WsRecState.flags], WS_REC_PIN_HOST_BIT
     cmp dword [r9 + WsSlot.state], WS_SLOT_READY
-    jne .pb_next                    ; SSD read already in flight
+    jne .pb_next                    ; SSD read or D2H demotion already in flight
 
     inc qword [rbx + WsEngine.stats + WsStats.host_hits]
     lea rdi, [rbx + WsEngine.pool_host]
@@ -2540,6 +2578,7 @@ ws_prefetch_batch:
     mov dword [r9 + WsSlot.pin_cnt], 2
     mov dword [r9 + WsSlot.lru_prev], WS_NONE ; clear error flag
     mov [r15 + WsRecState.host_slot], ecx
+    or dword [r15 + WsRecState.flags], WS_REC_PIN_HOST_BIT
     inc dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
 
     ; Count non-empty segments (1..4) in 64-byte WsRecDesc
@@ -2692,6 +2731,7 @@ ws_prefetch_batch:
     dec dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
     mov dword [r15 + WsRecState.host_slot], WS_NONE
     mov dword [r15 + WsRecState.batch_pins], 0
+    and dword [r15 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
     dec dword [r15 + WsRecState.hits]
     mov rdi, rbx
     mov esi, r14d
@@ -2702,6 +2742,7 @@ ws_prefetch_batch:
     mov dword [r9 + WsSlot.lru_prev], 1
     dec dword [r9 + WsSlot.pin_cnt]
     mov dword [r15 + WsRecState.batch_pins], 0
+    and dword [r15 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
     dec dword [r15 + WsRecState.hits]
     jmp .pb_err_rollback_prev
 
@@ -2721,6 +2762,7 @@ ws_prefetch_batch:
     mov dword [r15 + WsRecState.host_slot], WS_NONE
 .pb_err_pre_slot:
     mov dword [r15 + WsRecState.batch_pins], 0
+    and dword [r15 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
     dec dword [r15 + WsRecState.hits]
     jmp .pb_err_rollback_prev
 
@@ -3008,6 +3050,9 @@ ws_wait_batch:
     lea r10, [r8 + rax]
     test dword [r10 + WsRecState.flags], WS_REC_PIN_HOST_BIT
     jz .wb_ps_next
+    ; Only transfer compute pin if no overlapping outer batch is still reading host_va
+    cmp dword [r10 + WsRecState.batch_pins], 1
+    jne .wb_ps_next
     mov ecx, [r10 + WsRecState.vram_slot]
     cmp ecx, WS_NONE
     je .wb_ps_next
@@ -3135,6 +3180,140 @@ ws_unpin_batch:
     inc ecx
     jmp .up_loop
 .up_done:
+    ret
+
+; ============================================================================
+; i32 ws_replace_host_slot(WsEngine *ws [rdi], u32 victim_rec [esi],
+;                          u32 new_rec [edx], const void *src_cpu [rcx],
+;                          u32 bytes [r8d], u32 new_hits [r9d])
+; Prompt-adaptive Pool B replacement: overwrites an unpinned non-permanent
+; READY Pool B slot owned by victim_rec with bytes already in RAM for new_rec
+; (0 SSD reads), updates both records' live_va, and promotes new_rec to Pool B
+; protected MRU. Returns 1 if replaced, 0 if skipped.
+; ============================================================================
+ws_replace_host_slot:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi                    ; ws
+    mov r12d, esi                   ; victim_rec
+    mov r13d, edx                   ; new_rec
+    mov r14d, r9d                   ; new_hits
+
+    mov eax, [rbx + WsEngine.mode]
+    cmp eax, WS_MODE_SSD_TO_RAM_TO_VRAM
+    je .rhs_mode_ok
+    cmp eax, WS_MODE_SSD_TO_UNIFIED
+    jne .rhs_skip
+.rhs_mode_ok:
+    cmp r12d, r13d
+    je .rhs_skip
+    cmp r12d, [rbx + WsEngine.n_records]
+    jae .rhs_skip
+    cmp r13d, [rbx + WsEngine.n_records]
+    jae .rhs_skip
+    test rcx, rcx
+    jz .rhs_skip
+    test r8d, r8d
+    jz .rhs_skip
+
+    ; new_rec must not already be resident or loading in either pool
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, r13d
+    shl rax, 5
+    cmp dword [r10 + rax + WsRecState.vram_slot], WS_NONE
+    jne .rhs_skip
+    cmp dword [r10 + rax + WsRecState.host_slot], WS_NONE
+    jne .rhs_skip
+
+    ; victim_rec must own an unpinned, non-permanent, READY Pool B slot
+    mov eax, r12d
+    shl rax, 5
+    test dword [r10 + rax + WsRecState.flags], WS_REC_HOST_PERMANENT
+    jnz .rhs_skip
+    mov r15d, [r10 + rax + WsRecState.host_slot]
+    cmp r15d, WS_NONE
+    je .rhs_skip
+    mov r11, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, r15d
+    shl rax, 5
+    cmp dword [r11 + rax + WsSlot.state], WS_SLOT_READY
+    jne .rhs_skip
+    cmp dword [r11 + rax + WsSlot.pin_cnt], 0
+    jne .rhs_skip
+
+    ; Copy min(bytes, slot_bytes) from src_cpu -> Pool B GTT slot r15d (64B NT SSE2 stream)
+    mov rdx, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
+    mov r9d, r8d                    ; zero-extended copy length
+    cmp r9, rdx
+    cmova r9, rdx
+    mov edi, r15d
+    imul rdi, rdx
+    add rdi, [rbx + WsEngine.pool_host + WsPool.arena_cpu]
+    mov rsi, rcx
+    mov rcx, r9
+    cld
+    test rdi, 15
+    jnz .rhs_cp_tail
+    cmp rcx, 64
+    jb .rhs_cp_tail
+.rhs_cp_nt:
+    movdqu xmm0, [rsi + 0]
+    movdqu xmm1, [rsi + 16]
+    movdqu xmm2, [rsi + 32]
+    movdqu xmm3, [rsi + 48]
+    movntdq [rdi + 0], xmm0
+    movntdq [rdi + 16], xmm1
+    movntdq [rdi + 32], xmm2
+    movntdq [rdi + 48], xmm3
+    add rsi, 64
+    add rdi, 64
+    sub rcx, 64
+    cmp rcx, 64
+    jae .rhs_cp_nt
+.rhs_cp_tail:
+    rep movsb
+    sfence
+
+    ; Detach victim_rec and bind new_rec to Pool B slot r15d
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, r12d
+    shl rax, 5
+    mov dword [r10 + rax + WsRecState.host_slot], WS_NONE
+    mov rdi, rbx
+    mov esi, r12d
+    call ws_update_live_va
+
+    mov r11, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, r15d
+    shl rax, 5
+    mov [r11 + rax + WsSlot.rec_id], r13d
+    mov r10, [rbx + WsEngine.recs]
+    mov eax, r13d
+    shl rax, 5
+    mov [r10 + rax + WsRecState.host_slot], r15d
+    mov [r10 + rax + WsRecState.hits], r14d
+
+    lea rdi, [rbx + WsEngine.pool_host]
+    mov esi, r15d
+    call ws_lru_touch
+
+    mov rdi, rbx
+    mov esi, r13d
+    call ws_update_live_va
+
+    mov eax, 1
+    jmp .rhs_ret
+.rhs_skip:
+    xor eax, eax
+.rhs_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ============================================================================
