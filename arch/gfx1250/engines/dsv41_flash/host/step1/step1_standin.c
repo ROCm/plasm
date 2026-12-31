@@ -37,7 +37,7 @@ static struct {
     Step1ServeBridge *b;
     Dsv41ServeWait wait;
     void *wait_ctx;
-    Pkt q[4][8];
+    Pkt q[4][12];
     U nq[4], kicks;
     int ran, ran_rc;      /* early tokens: the ranks ran at the doorbell */
     char fault[16];
@@ -78,7 +78,7 @@ static const U ratio[4] = {2, 2, 2, 1}, owner[4] = {2, 8, 14, 20};
 static void *al_dev(void *c, int gpu, size_t n) { uint64_t va; (void)c; void *p = D.a.mem->alloc_vram(D.a.mem->ctx, gpu, n, &va); return p; }
 static void *al_host(void *c, size_t n) { uint64_t va; (void)c; return D.a.mem->alloc_host(D.a.mem->ctx, n, &va); }
 static int enq(int sys, int gpu, void *desc, void *karg, uint32_t grid, uint32_t block, uint32_t lds) {
-    if (gpu < 0 || gpu > 3 || D.nq[gpu] >= 8) return -1;
+    if (gpu < 0 || gpu > 3 || D.nq[gpu] >= 12) return -1;
     Pkt *p = &D.q[gpu][D.nq[gpu]++];
     memset(p, 0, sizeof *p);
     p->sys = sys; p->desc = desc; p->grid = grid; p->block = block; p->lds = lds;
@@ -92,7 +92,8 @@ static int enq_cl(void *c, int gpu, void *d, void *k, uint32_t g, uint32_t b, ui
 static int enq_sy(void *c, int gpu, void *d, void *k, uint32_t g, uint32_t b, uint32_t l) { (void)c; return enq(1, gpu, d, k, g, b, l); }
 static int run_all(void);
 #if STEP1_TP == 8
-#define MORE (1u + (D.b->early_tokens != NULL))                                                       /* the status copy behind the draft */
+#include "step1_tp8.h"
+#define MORE (1u + (D.b->early_tokens != NULL) + step1_tp8_more_wt())                                                       /* the status copy behind the draft */
 static void kick8(void);
 static int sync8(void);
 #else
@@ -206,8 +207,11 @@ static int run_rank(int r, int fault) {
     const Pkt *tp = p + pi;
 #if STEP1_TP == 8
     Pkt trio[3];
-    if (D.b->early_tokens) {
-        trio[0] = tp[0]; trio[1] = tp[1]; trio[2] = tp[3];  /* tp[2] is the intermediate status copy */
+    unsigned extra = step1_tp8_more_wt();
+    for (unsigned j = 0; j < extra; ++j)
+        if (memcmp(&tp[1], &tp[2+j], sizeof *tp)) return bad("rank %d: repeated WT packet differs", r);
+    if (D.b->early_tokens || extra) {
+        trio[0] = tp[0]; trio[1] = tp[1]; trio[2] = tp[2 + extra + (D.b->early_tokens != NULL)];
         tp = trio;
     }
 #endif
@@ -296,6 +300,10 @@ static int run_rank(int r, int fault) {
     /* copy kernel */
     if (fault != 5) {
         Step1WtDesc d = *DEV(Step1WtDesc, tp[1].wt);
+#if STEP1_TP == 8
+        for (unsigned j = 0; j < extra; ++j)
+            if (step1_wt_copy_cpu_exec(&d)) return bad("rank %d: extra copy kernel", r);
+#endif
         if (step1_wt_copy_cpu_exec(&d)) return bad("rank %d: copy kernel", r);
         if ((fault == 6 || (fault == 7 && pos0 + acc + 12 > D.b->max_pos)) && ((pos0 + acc + 1) & 1)) for (int o = 0; o < 3; ++o) {   /* page and ring: a hand-off repairs the page from the ring */
             memset(D.a.km->prev_v[r][o] + d.dst_prior_slot * 2048ull, 0, 4);
@@ -350,7 +358,6 @@ static int run_all(void) {
 #include <signal.h>
 #include <unistd.h>
 #include "dsv41_seg_copy.h"
-#include "step1_tp8.h"
 void dsv41_seg_copy_cpu(const Dsv41SegCopyArgs *a);
 static pthread_t gpu_th;
 static int gpu_on, gpu_rc;

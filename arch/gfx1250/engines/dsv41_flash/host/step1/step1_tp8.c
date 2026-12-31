@@ -86,6 +86,70 @@ __attribute__((format(printf, 3, 4))) static int fail(char *err, size_t cap, con
 }
 #define ULL(x) ((unsigned long long)(x))
 
+/* Diagnostic only. TRACE=1 records CPU intervals and uses the normal full
+ * status copy. TRACE=2 also repeats the exact same write-through dispatch
+ * on the B steps of each ABBA block. Never remove a real write-through. */
+typedef struct {
+    uint64_t start, kick, gate, preview, peer, delivered, prepared, sync, end;
+    uint32_t index, epoch, bank, hits, wt, ready, target, ex1, acc;
+} StepClock;
+static uint64_t trace;
+static StepClock log_steps[4096], *sc;
+static unsigned logged;
+
+/* Diagnostic mode 3. Keep one request and its working set. Vary only the
+ * time idle between completed steps. Never sleep with a GPU queue in flight. */
+static unsigned trace_pause_ms(uint64_t next) {
+    static const unsigned ms[6] = {0, 2, 12, 12, 2, 0};
+    if (trace != 3 || next < 96 || next >= 4096 || next % 16) return 0;
+    return ms[(next / 16) % 6];
+}
+
+unsigned step1_tp8_more_wt(void) {
+    if (trace != 2 || T.b->steps_run < 64 || T.b->steps_run >= 4096) return 0;
+    unsigned i = T.b->steps_run & 3;
+    return i == 1 || i == 2 ? 4 : 0;
+}
+void step1_tp8_prepared(void) {
+    if (!sc) return;
+    sc->prepared = now_ns();
+    for (int r = 0; r < 4; ++r)
+        sc->ready += __atomic_load_n((uint64_t *)(void *)T.host[r], __ATOMIC_ACQUIRE) == T.ticket;
+}
+static void trace_end(void) {
+    if (!sc) return;
+    sc->end = now_ns();
+    const uint32_t os = T.b->out_slot & 1u;
+    sc->acc = 1u + T.b->rank[0].outh->verdict[os][0][0];
+    for (int r = 0; r < 4; ++r) {
+        const uint32_t *lite = (void *)(T.host[r] + seg_at[G_LITE]);
+        const uint32_t *ex1 = (void *)(T.host[r] + seg_at[G_EX1]);
+        const uint64_t *ex = (void *)(T.host[r] + seg_at[G_EXIT]);
+        uint32_t first = lite[0];
+        for (int j = 1; j < C1_GROUPS; ++j)
+            if ((int32_t)(lite[j] - first) < 0) first = lite[j];
+        for (int j = 0; j < C1_GROUPS; ++j) {
+            const uint32_t span = (uint32_t)ex[j] - first;
+            if (span > sc->target) sc->target = span;
+            const uint32_t dt = ex1[j] - first;
+            if (ex1[j] && dt <= span && dt > sc->ex1) sc->ex1 = dt;
+        }
+    }
+    sc = NULL;
+}
+#include "step1_primer.h"
+
+static void trace_print(void) {
+    for (unsigned i = 0; i < logged; ++i) {
+        const StepClock *c = &log_steps[i];
+        if (!c->end) continue;
+        fprintf(stderr, "TP8CLOCK %d %u %u %u %u %u %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                T.tray, c->index, c->epoch, c->bank, c->hits, c->wt, c->ready, c->target, c->ex1, c->acc,
+                ULL(c->start), ULL(c->kick), ULL(c->gate), ULL(c->preview), ULL(c->peer),
+                ULL(c->delivered), ULL(c->prepared), ULL(c->sync), ULL(c->end));
+    }
+}
+
 /* ---- faults */
 static void stop_words(void) {                   /* also from a signal handler. Stores only */
     const uint32_t v = 0x80000000u | (T.b ? T.b->step_epoch : 1u);
@@ -202,6 +266,11 @@ static int env_num(const char *n, uint64_t *v, char *err, size_t cap) {
 }
 int step1_tp8_args_ok(char *err, size_t cap) {
     uint64_t p = 1800, st = 5;
+    if (env_num("DSV41_TP8_TRACE", &trace, err, cap) || trace > 3)
+        return fail(err, cap, "DSV41_TP8_TRACE must be 0, 1, 2 or 3");
+    primer_mode = primer_parse(getenv("DSV41_TP8_PRIMER"));
+    if (primer_mode < 0 || (primer_mode && trace != 1))
+        return fail(err, cap, "DSV41_TP8_PRIMER needs none/repeat/real and DSV41_TP8_TRACE=1");
     if (env_num("DSV41_TP8_ACK_STEPS", &T.ack_steps, err, cap) || env_num("DSV41_TP8_EPOCH0", &T.epoch0, err, cap) ||
         env_num("DSV41_TP8_PEER_S", &p, err, cap) || env_num("DSV41_TP8_STEP_S", &st, err, cap)) return -1;
     if (env_num("DSV41_TP8_CHECK_FIRST", &T.check_first, err, cap) || T.check_first > 1)
@@ -426,7 +495,7 @@ int step1_tp8_attach(Step1Gpu4Ctx *g, Step1ServeBridge *b, Dsv41Serve *s, char *
         }
         T.outh[r] = k->outh;
     }
-    return 0;
+    return primer_setup(g,err,cap);
 }
 /* Every GPU writes one line into every receive buffer, of both trays, then every tray copies its own buffers' lines to the host. */
 static int links_test(char *err, size_t cap) {
@@ -481,7 +550,9 @@ static int host_stopped(void) {
     return faulted(NULL);
 }
 
-static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6]) {
+/* Diagnostic only. On a missed preview keep the local cause until the exchange completes. */
+enum { EARLY_READY = -1, PREVIEW_TIMEOUT = -2, PREVIEW_PENDING = -3 };
+static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6], int *late) {
     const uint64_t start = now_ns();
     if (!T.b->early_tokens) {
         /* No extra packet in prep-only mode. Speculate into inactive
@@ -489,7 +560,7 @@ static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6]) {
         int n;
         while (!(n = step1_bridge_preview(T.b, tok))) {
             if (faulted(NULL)) return -1;
-            if (now_ns() - start >= limit_ns) return 0;
+            if (now_ns() - start >= limit_ns) { *late = PREVIEW_TIMEOUT; return 0; }
             _mm_pause();
         }
         return n;
@@ -498,13 +569,15 @@ static int target_result(uint64_t epoch, uint64_t limit_ns, int32_t tok[6]) {
         uint8_t *p = T.host[r] + TARGET_AT;
         while (__atomic_load_n((uint64_t *)(void *)p, __ATOMIC_ACQUIRE) != epoch + 1) {
             if (faulted(NULL)) return -1;
-            if (now_ns() - start >= limit_ns) return 0;
+            if (now_ns() - start >= limit_ns) { *late = r; return 0; }
             _mm_pause();
         }
         if (*(uint32_t *)(void *)(p + 64) || *(uint32_t *)(void *)(p + 128) != (uint32_t)(epoch + 1)) return -1;
     }
     if (host_stopped()) return -1;
-    return step1_bridge_preview(T.b, tok);
+    const int n = step1_bridge_preview(T.b, tok);
+    if (!n) *late = PREVIEW_PENDING;
+    return n;
 }
 
 /* Both trays must take the same fallback path on a late ticket. The
@@ -516,7 +589,9 @@ void step1_tp8_early_wait(uint64_t limit_ns) {
     Early mine = {.inputs = T.h_step, .bank = b->cur_bank}, peer;
     if ((!b->early_tokens && !b->overlap_prep) || !b->early_armed) { step1_tp8_fault("early tokens not armed"); return; }
     b->early_armed = 0;
-    mine.count = target_result(e, limit_ns, mine.tok);
+    int late = EARLY_READY;
+    mine.count = target_result(e, limit_ns, mine.tok, &late);
+    if (sc) sc->preview = now_ns();
     if (mine.count < 0) { step1_tp8_fault("invalid early target result or STOP"); return; }
 #ifdef SV_DRY
     if (T.tray && getenv("DSV41_DRY_TP8_EARLY_SKEW")) mine.tok[0] ^= 1;
@@ -526,10 +601,19 @@ void step1_tp8_early_wait(uint64_t limit_ns) {
         step1_link_take(LK_EARLY, e, &peer, sizeof peer, T.step_s) != (long)sizeof peer) {
         step1_tp8_fault("early target exchange failed"); return;
     }
+    if (sc) sc->peer = now_ns();
     if (host_stopped() || peer.count < 0 || peer.count > 6 || mine.inputs != peer.inputs || mine.bank != peer.bank) {
         step1_tp8_fault("early target input mismatch or STOP"); return;
     }
-    if (!mine.count || !peer.count) { b->early_missed++; return; }
+    if (!mine.count || !peer.count) {
+        b->early_missed++;
+        fprintf(stderr, "server: early miss tray=%d step=%llu epoch=%llu bank=%u local=%s rank=%d peer_missed=%d\n",
+                (int)T.tray, (unsigned long long)b->steps_run + 1, (unsigned long long)e, mine.bank,
+                late >= 0 ? "ticket_timeout" : late == PREVIEW_PENDING ? "preview_pending" :
+                late == PREVIEW_TIMEOUT ? "preview_timeout" : mine.count ? "ready" : "injected",
+                late >= 0 ? late : -1, !peer.count);
+        return;
+    }
     const size_t bytes = (size_t)mine.count * sizeof(int32_t);
     if (mine.count != peer.count || memcmp(mine.tok, peer.tok, bytes)) {
         step1_tp8_fault("early target tokens differ between trays"); return;
@@ -541,6 +625,7 @@ void step1_tp8_early_wait(uint64_t limit_ns) {
         b->early_n = 0;
         step1_tp8_fault("early token delivery failed"); return;
     }
+    if (sc) sc->delivered = now_ns();
     b->early_steps++;
 }
 
@@ -558,6 +643,16 @@ int step1_tp8_before(int full) {
         T.h_step = mix(T.h_step, &T.h_prep, sizeof T.h_prep);
     }
     T.h_prep = 0;
+    sc = NULL;
+    if (trace && logged < sizeof log_steps / sizeof log_steps[0]) {
+        full = 1;
+        sc = &log_steps[logged++];
+        sc->index = T.b->steps_run;
+        sc->epoch = T.b->step_epoch;
+        sc->bank = T.b->cur_bank;
+        sc->hits = T.b->overlap_hits;
+        sc->wt = 1 + step1_tp8_more_wt();
+    }
     T.n_seg = full ? N_FULL : N_SHORT; T.seg_ok = 0;
     /* The bridge can alternate banks. Refresh only the banked part of
      * the full status descriptor, after the previous queue drain. */
@@ -572,12 +667,18 @@ int step1_tp8_before(int full) {
     ++T.ticket;
     for (int r = 0; r < 4; ++r) if (queue_copy(r, 0, (uint32_t)T.n_seg, T.ticket)) { step1_tp8_fault("packet of the status copy"); return -1; }
     watch(T.step_s, "a decode step");
+    if (sc) sc->start = now_ns();
     return 0;
 }
 int step1_tp8_ring(void *c) {
+    if (sc) sc->kick = now_ns();
     (void)c;
     const uint64_t e = T.b->step_epoch, key = e << 8 | T.g->enqueue_state[0];
-    if (T.tray) return step1_link_send(LK_LAUNCHED, key, NULL, 0) || faulted(NULL) ? -1 : 0;
+    if (T.tray) {
+        int bad = step1_link_send(LK_LAUNCHED, key, NULL, 0) || faulted(NULL);
+        if (sc) sc->gate = now_ns();  /* tray 1: ACK queued, not tray 0's gate */
+        return bad ? -1 : 0;
+    }
     if (T.rings++ < T.ack_steps) {
         uint64_t k;
         while ((k = __atomic_load_n(&T.launched, __ATOMIC_ACQUIRE)) >> 8 != e) { if (faulted(NULL)) return -1; _mm_pause(); }   /* the watchdog ends it */
@@ -587,6 +688,7 @@ int step1_tp8_ring(void *c) {
     if (faulted(NULL)) return -1;
     __atomic_store_n((uint64_t *)(void *)((uint8_t *)T.outh[0] + C1_OUTH_GATE_ARM_OFF), c1_gate_word((uint32_t)e), __ATOMIC_RELEASE);
     _mm_sfence();
+    if (sc) sc->gate = now_ns();
     return 0;
 }
 int step1_tp8_get(int r, void *dst, uint64_t va, size_t n) {
@@ -598,6 +700,7 @@ int step1_tp8_get(int r, void *dst, uint64_t va, size_t n) {
     return va + n > T.recv[r] && va < T.recv[r] + C1_RECV_BYTES ? -1 : 1;
 }
 int step1_tp8_synced(int rc) {
+    if (sc) sc->sync = now_ns();
     watch(LOOP_S, "the main loop");
     if (rc) {   /* a launch that was refused has not reached the device: only a failed wait leaves the queues in doubt */
         if (T.g->wait_failed) T.sync_bad = 1;
@@ -662,13 +765,39 @@ void step1_tp8_hash_out(const void *p, size_t n) {
     T.mine[e / 2 % RING] = s;
     compare(e / 2 % RING);
     pthread_mutex_unlock(&T.m);
+    trace_end();
+    if (trace == 3) {
+        const unsigned ms = trace_pause_ms(T.b->steps_run + 1);
+        if (ms) {
+            const struct timespec delay = {0, (long)ms * 1000000L};
+            (void)nanosleep(&delay, NULL);
+        }
+    }
 }
 
 /* results of an engine step (prefill, seed): tray 1 continues with those of tray 0. They are in host memory (--readback 1) */
 static int shared_wait(void *c, Dsv41Engine *e, Dsv41EngineText *x) {
     (void)c;
     watch(LOOP_S, "an engine step");
+    /* Engine q0 readback is already submitted. The existing wait appends
+     * its barrier, kicks and drains q0 and q1, even on a partial enqueue. */
+    const uint32_t prompt = primer_mode ? primer_prompt(T.s, &x->t) : 0;
+    struct PrimerEvent *p = NULL;
+    int bad_packet = 0;
+    if (prompt) {
+        const size_t i = primer_count++;
+        if (i < sizeof primer_events/sizeof *primer_events) {
+            p = primer_events+i;
+            p->step = T.b->steps_run;
+            p->prompt = prompt;
+            p->start = now_ns();
+        }
+        bad_packet = primer_packets(T.g);
+        if (p) p->queued = now_ns();
+    }
     const int rc = T.wait ? T.wait(T.wait_ctx, e, x) : 0;
+    if (p) p->done = now_ns();
+    if (!rc && bad_packet) { step1_tp8_fault("primer enqueue"); return -1; }
     const uint64_t key = ++T.engine_steps;
     if (rc) { T.sync_bad = 1; step1_tp8_fault("an engine step failed, or its wait timed out"); return rc; }
     const Dsv41TextBatch *t = &x->t;
@@ -922,6 +1051,8 @@ int step1_tp8_finish(int rc) {
     const int peer_gone = (!T.told && dropped) || hold(dropped) == 0;
     const int freed = dropped && step1_fabric_free_owned() == 0 && step1_fabric_owned() == 0;
     step1_link_close();
+    primer_print(T.tray);
+    trace_print();
     if (dropped && peer_gone && freed) fprintf(stderr, "server: tray %d: shared memory taken apart in order\n", T.tray);
     else {
         fprintf(stderr, "server: tray %d: NOT TAKEN APART IN ORDER (link %s at the end; imports left here: %d, own shared buffers left here: %d; the other tray's imports: %s). "
