@@ -103,8 +103,9 @@ k_dsv41_moe_dn_ksp:
 	s_mov_b64 s[82:83], s[42:43]
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[84:91] th:TH_LOAD_NT
+	v_nop
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis101_t
+	s_cbranch_scc1 .Lis102_t
 	s_wait_kmcnt 0x0
 	s_mul_i32 s96, s40, 1740800
 	s_mul_i32 s98, s38, 21760
@@ -114,24 +115,25 @@ k_dsv41_moe_dn_ksp:
 	s_add_co_u32 s38, s38, 1
 	s_sub_co_u32 s39, s39, 1
 	s_cmp_lg_u32 s38, 80
-	s_cbranch_scc1 .Lis101_t
+	s_cbranch_scc1 .Lis102_t
 	s_mov_b32 s38, 0
 	s_add_co_u32 s37, s37, 1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis101_t
+	s_cbranch_scc1 .Lis102_t
 	s_mul_i32 s96, s37, 208
 	s_mov_b32 s97, 0
 	s_add_nc_u64 s[96:97], s[16:17], s[96:97]
 	s_load_b32 s40, s[96:97], 0x0
-.Lis101_t:
+.Lis102_t:
 	s_wait_xcnt 0x0
 	s_mov_b32 s80, 1
 	s_add_co_u32 s81, s46, 21760
 	s_mov_b64 s[82:83], s[42:43]
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[84:91] th:TH_LOAD_NT
+	v_nop
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis128_t
+	s_cbranch_scc1 .Lis130_t
 	s_wait_kmcnt 0x0
 	s_mul_i32 s96, s40, 1740800
 	s_mul_i32 s98, s38, 21760
@@ -141,22 +143,23 @@ k_dsv41_moe_dn_ksp:
 	s_add_co_u32 s38, s38, 1
 	s_sub_co_u32 s39, s39, 1
 	s_cmp_lg_u32 s38, 80
-	s_cbranch_scc1 .Lis128_t
+	s_cbranch_scc1 .Lis130_t
 	s_mov_b32 s38, 0
 	s_add_co_u32 s37, s37, 1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis128_t
+	s_cbranch_scc1 .Lis130_t
 	s_mul_i32 s96, s37, 208
 	s_mov_b32 s97, 0
 	s_add_nc_u64 s[96:97], s[16:17], s[96:97]
 	s_load_b32 s40, s[96:97], 0x0
-.Lis128_t:
+.Lis130_t:
 	s_wait_xcnt 0x0
 	s_mov_b32 s80, 1
 	s_add_co_u32 s81, s46, 43520
 	s_mov_b64 s[82:83], s[42:43]
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[84:91] th:TH_LOAD_NT
+	v_nop
 	s_mul_i32 s96, s34, 208
 	s_mov_b32 s97, 0
 	s_add_nc_u64 s[96:97], s[16:17], s[96:97]
@@ -338,7 +341,7 @@ k_dsv41_moe_dn_ksp:
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[224:231], v[168:183], v[32:39], v[224:231], v203, v49 matrix_b_fmt:MATRIX_FMT_FP4
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[232:239], v[168:183], v[40:47], v[232:239], v203, v49 matrix_b_fmt:MATRIX_FMT_FP4 matrix_b_scale:MATRIX_SCALE_ROW1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis335_t
+	s_cbranch_scc1 .Lis338_t
 	s_wait_kmcnt 0x0
 	s_mul_i32 s96, s40, 1740800
 	s_mul_i32 s98, s38, 21760
@@ -348,22 +351,23 @@ k_dsv41_moe_dn_ksp:
 	s_add_co_u32 s38, s38, 1
 	s_sub_co_u32 s39, s39, 1
 	s_cmp_lg_u32 s38, 80
-	s_cbranch_scc1 .Lis335_t
+	s_cbranch_scc1 .Lis338_t
 	s_mov_b32 s38, 0
 	s_add_co_u32 s37, s37, 1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis335_t
+	s_cbranch_scc1 .Lis338_t
 	s_mul_i32 s96, s37, 208
 	s_mov_b32 s97, 0
 	s_add_nc_u64 s[96:97], s[16:17], s[96:97]
 	s_load_b32 s40, s[96:97], 0x0
-.Lis335_t:
+.Lis338_t:
 	s_wait_xcnt 0x0
 	s_mov_b32 s80, 1
 	s_add_co_u32 s81, s46, 0
 	s_mov_b64 s[82:83], s[42:43]
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[84:91] th:TH_LOAD_NT
+	v_nop
 	s_wait_tensorcnt 0x2
 	s_wait_alu depctr_va_vdst(4)
 	ds_load_b128 v[84:87], v241 offset:0
@@ -402,55 +406,55 @@ k_dsv41_moe_dn_ksp:
 	global_atomic_add_f32 v246, v224, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v246, v232, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 1
-	s_cbranch_scc1 .Lat394
+	s_cbranch_scc1 .Lat398
 	s_mov_b32 exec_lo, s73
 	global_atomic_add_f32 v247, v209, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v217, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v225, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v233, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 2
-	s_cbranch_scc1 .Lat394
+	s_cbranch_scc1 .Lat398
 	s_mov_b32 exec_lo, s74
 	global_atomic_add_f32 v248, v210, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v218, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v226, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v234, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 3
-	s_cbranch_scc1 .Lat394
+	s_cbranch_scc1 .Lat398
 	s_mov_b32 exec_lo, s75
 	global_atomic_add_f32 v249, v211, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v219, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v227, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v235, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 4
-	s_cbranch_scc1 .Lat394
+	s_cbranch_scc1 .Lat398
 	s_mov_b32 exec_lo, s76
 	global_atomic_add_f32 v250, v212, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v220, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v228, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v236, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 5
-	s_cbranch_scc1 .Lat394
+	s_cbranch_scc1 .Lat398
 	s_mov_b32 exec_lo, s77
 	global_atomic_add_f32 v251, v213, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v221, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v229, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v237, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 6
-	s_cbranch_scc1 .Lat394
+	s_cbranch_scc1 .Lat398
 	s_mov_b32 exec_lo, s78
 	global_atomic_add_f32 v252, v214, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v222, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v230, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v238, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 7
-	s_cbranch_scc1 .Lat394
+	s_cbranch_scc1 .Lat398
 	s_mov_b32 exec_lo, s79
 	global_atomic_add_f32 v253, v215, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v223, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v231, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v239, s[60:61] offset:192 scope:SCOPE_DEV
-.Lat394:
+.Lat398:
 	s_mov_b32 exec_lo, -1
 	s_sub_co_u32 s36, s36, 1
 	s_cmp_eq_u32 s36, 0
@@ -621,7 +625,7 @@ k_dsv41_moe_dn_ksp:
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[224:231], v[168:183], v[100:107], v[224:231], v203, v117 matrix_b_fmt:MATRIX_FMT_FP4
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[232:239], v[168:183], v[108:115], v[232:239], v203, v117 matrix_b_fmt:MATRIX_FMT_FP4 matrix_b_scale:MATRIX_SCALE_ROW1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis618_t
+	s_cbranch_scc1 .Lis622_t
 	s_wait_kmcnt 0x0
 	s_mul_i32 s96, s40, 1740800
 	s_mul_i32 s98, s38, 21760
@@ -631,22 +635,23 @@ k_dsv41_moe_dn_ksp:
 	s_add_co_u32 s38, s38, 1
 	s_sub_co_u32 s39, s39, 1
 	s_cmp_lg_u32 s38, 80
-	s_cbranch_scc1 .Lis618_t
+	s_cbranch_scc1 .Lis622_t
 	s_mov_b32 s38, 0
 	s_add_co_u32 s37, s37, 1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis618_t
+	s_cbranch_scc1 .Lis622_t
 	s_mul_i32 s96, s37, 208
 	s_mov_b32 s97, 0
 	s_add_nc_u64 s[96:97], s[16:17], s[96:97]
 	s_load_b32 s40, s[96:97], 0x0
-.Lis618_t:
+.Lis622_t:
 	s_wait_xcnt 0x0
 	s_mov_b32 s80, 1
 	s_add_co_u32 s81, s46, 21760
 	s_mov_b64 s[82:83], s[42:43]
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[84:91] th:TH_LOAD_NT
+	v_nop
 	s_wait_tensorcnt 0x2
 	s_wait_alu depctr_va_vdst(4)
 	ds_load_b128 v[50:53], v242 offset:0
@@ -685,55 +690,55 @@ k_dsv41_moe_dn_ksp:
 	global_atomic_add_f32 v246, v224, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v246, v232, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 1
-	s_cbranch_scc1 .Lat677
+	s_cbranch_scc1 .Lat682
 	s_mov_b32 exec_lo, s73
 	global_atomic_add_f32 v247, v209, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v217, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v225, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v233, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 2
-	s_cbranch_scc1 .Lat677
+	s_cbranch_scc1 .Lat682
 	s_mov_b32 exec_lo, s74
 	global_atomic_add_f32 v248, v210, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v218, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v226, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v234, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 3
-	s_cbranch_scc1 .Lat677
+	s_cbranch_scc1 .Lat682
 	s_mov_b32 exec_lo, s75
 	global_atomic_add_f32 v249, v211, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v219, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v227, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v235, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 4
-	s_cbranch_scc1 .Lat677
+	s_cbranch_scc1 .Lat682
 	s_mov_b32 exec_lo, s76
 	global_atomic_add_f32 v250, v212, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v220, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v228, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v236, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 5
-	s_cbranch_scc1 .Lat677
+	s_cbranch_scc1 .Lat682
 	s_mov_b32 exec_lo, s77
 	global_atomic_add_f32 v251, v213, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v221, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v229, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v237, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 6
-	s_cbranch_scc1 .Lat677
+	s_cbranch_scc1 .Lat682
 	s_mov_b32 exec_lo, s78
 	global_atomic_add_f32 v252, v214, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v222, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v230, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v238, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 7
-	s_cbranch_scc1 .Lat677
+	s_cbranch_scc1 .Lat682
 	s_mov_b32 exec_lo, s79
 	global_atomic_add_f32 v253, v215, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v223, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v231, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v239, s[60:61] offset:192 scope:SCOPE_DEV
-.Lat677:
+.Lat682:
 	s_mov_b32 exec_lo, -1
 	s_sub_co_u32 s36, s36, 1
 	s_cmp_eq_u32 s36, 0
@@ -904,7 +909,7 @@ k_dsv41_moe_dn_ksp:
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[224:231], v[168:183], v[66:73], v[224:231], v203, v83 matrix_b_fmt:MATRIX_FMT_FP4
 	v_wmma_scale_f32_16x16x128_f8f6f4 v[232:239], v[168:183], v[74:81], v[232:239], v203, v83 matrix_b_fmt:MATRIX_FMT_FP4 matrix_b_scale:MATRIX_SCALE_ROW1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis901_t
+	s_cbranch_scc1 .Lis906_t
 	s_wait_kmcnt 0x0
 	s_mul_i32 s96, s40, 1740800
 	s_mul_i32 s98, s38, 21760
@@ -914,22 +919,23 @@ k_dsv41_moe_dn_ksp:
 	s_add_co_u32 s38, s38, 1
 	s_sub_co_u32 s39, s39, 1
 	s_cmp_lg_u32 s38, 80
-	s_cbranch_scc1 .Lis901_t
+	s_cbranch_scc1 .Lis906_t
 	s_mov_b32 s38, 0
 	s_add_co_u32 s37, s37, 1
 	s_cmp_eq_u32 s39, 0
-	s_cbranch_scc1 .Lis901_t
+	s_cbranch_scc1 .Lis906_t
 	s_mul_i32 s96, s37, 208
 	s_mov_b32 s97, 0
 	s_add_nc_u64 s[96:97], s[16:17], s[96:97]
 	s_load_b32 s40, s[96:97], 0x0
-.Lis901_t:
+.Lis906_t:
 	s_wait_xcnt 0x0
 	s_mov_b32 s80, 1
 	s_add_co_u32 s81, s46, 43520
 	s_mov_b64 s[82:83], s[42:43]
 	s_bitset1_b32 s83, 31
 	tensor_load_to_lds s[80:83], s[84:91] th:TH_LOAD_NT
+	v_nop
 	s_wait_tensorcnt 0x2
 	s_wait_alu depctr_va_vdst(4)
 	ds_load_b128 v[16:19], v240 offset:0
@@ -968,55 +974,55 @@ k_dsv41_moe_dn_ksp:
 	global_atomic_add_f32 v246, v224, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v246, v232, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 1
-	s_cbranch_scc1 .Lat960
+	s_cbranch_scc1 .Lat966
 	s_mov_b32 exec_lo, s73
 	global_atomic_add_f32 v247, v209, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v217, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v225, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v247, v233, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 2
-	s_cbranch_scc1 .Lat960
+	s_cbranch_scc1 .Lat966
 	s_mov_b32 exec_lo, s74
 	global_atomic_add_f32 v248, v210, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v218, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v226, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v248, v234, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 3
-	s_cbranch_scc1 .Lat960
+	s_cbranch_scc1 .Lat966
 	s_mov_b32 exec_lo, s75
 	global_atomic_add_f32 v249, v211, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v219, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v227, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v249, v235, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 4
-	s_cbranch_scc1 .Lat960
+	s_cbranch_scc1 .Lat966
 	s_mov_b32 exec_lo, s76
 	global_atomic_add_f32 v250, v212, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v220, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v228, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v250, v236, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 5
-	s_cbranch_scc1 .Lat960
+	s_cbranch_scc1 .Lat966
 	s_mov_b32 exec_lo, s77
 	global_atomic_add_f32 v251, v213, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v221, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v229, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v251, v237, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 6
-	s_cbranch_scc1 .Lat960
+	s_cbranch_scc1 .Lat966
 	s_mov_b32 exec_lo, s78
 	global_atomic_add_f32 v252, v214, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v222, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v230, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v252, v238, s[60:61] offset:192 scope:SCOPE_DEV
 	s_cmp_le_u32 s49, 7
-	s_cbranch_scc1 .Lat960
+	s_cbranch_scc1 .Lat966
 	s_mov_b32 exec_lo, s79
 	global_atomic_add_f32 v253, v215, s[60:61] offset:0 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v223, s[60:61] offset:64 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v231, s[60:61] offset:128 scope:SCOPE_DEV
 	global_atomic_add_f32 v253, v239, s[60:61] offset:192 scope:SCOPE_DEV
-.Lat960:
+.Lat966:
 	s_mov_b32 exec_lo, -1
 	s_sub_co_u32 s36, s36, 1
 	s_cmp_eq_u32 s36, 0

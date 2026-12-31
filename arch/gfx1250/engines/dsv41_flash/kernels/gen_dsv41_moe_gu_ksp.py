@@ -256,6 +256,7 @@ def issue_step(j, tag):
     e("s_bitset1_b32 s83, 31")
     assert tdm_bound[0] + 1 <= 10, f"TDM in flight would exceed 10 ({tag})"
     e("tensor_load_to_lds s[80:83], s[40:47]" + (f" th:TH_LOAD_{P['WTH']}" if P.get("WTH") else ""))
+    e("v_nop")  # gfx1250: directly behind every tensor instruction
     tdm_log.append(tag)
     tdm_bound[0] += 1
     # X: 4 async b128 ops (rows 4i..4i+3, 8 lanes a row), gathered row offsets in v{XV0+i}

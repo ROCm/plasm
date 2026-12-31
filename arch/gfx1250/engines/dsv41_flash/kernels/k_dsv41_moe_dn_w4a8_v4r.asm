@@ -189,7 +189,6 @@ bits 64
     R4_S_MOV_B32_LIT     72, 0x80000000
     R4_S_OR_B32          79, 79, 72
     G1250_TENSOR_LOAD_TO_LDS 76, 80, DR_WTH
-    R4_V_NOP
 %endmacro
 
 %macro DR_LOAD_W_LDS 1 ; step 0..19 -> V_W[(%1)&1][0..7]

@@ -154,7 +154,6 @@
     R4_S_MOV_B32_LIT     68, 0x80000000
     R4_S_OR_B32          79, 79, 68
     G1250_TENSOR_LOAD_TO_LDS 76, 80, GR_WTH
-    R4_V_NOP
 %endmacro
 
 ; Load W of K-step %1 from TDM LDS ring into V_W[%1 % 2][0..7]
