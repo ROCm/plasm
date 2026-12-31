@@ -2253,7 +2253,7 @@ kfd_fini:
         return result.stdout
 
     def test_pm4_late_fence(self):
-        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1250"):
+        for gpu in ("gfx1030", "gfx1100", "gfx1103", "gfx1151", "gfx1250"):
             runtime = ROOT / f"arch/{gpu}/runtime"
             source = (runtime / "kfd.asm").read_text()
             # Shorten only the wait. Exercise the original timeout, failed
@@ -2305,7 +2305,7 @@ kfd_fini:
         (self.folder / "build").mkdir()
         for name in ("k_smoke", "k_add1"):
             (self.folder / f"build/{name}.bin").write_bytes(bytes(256))
-        for gpu in ("gfx1100", "gfx1151"):
+        for gpu in ("gfx1100", "gfx1103", "gfx1151"):
             runtime = Path(f"arch/{gpu}/runtime")
             objs = [
                 assemble(self.folder, src, includes=[runtime])
@@ -2426,7 +2426,7 @@ capture:
         # configurations. This local check does not follow indirect calls.
         checked = 0
         sites = []
-        for gpu in ("gfx1100", "gfx1151"):
+        for gpu in ("gfx1100", "gfx1103", "gfx1151"):
             tree = ROOT / "arch" / gpu
             for source in (tree / "engines").rglob("*.c"):
                 self.assertNotRegex(source.read_text(), r"\bvoid\s+kfd_enqueue\s*\(", source)
@@ -2440,7 +2440,7 @@ capture:
                     if path.suffix not in (".asm", ".inc"):
                         continue
                     text = path.read_text()
-                    if arch.name in ("gfx1201", "gfx1151", "gfx1100", "gfx1030") and re.search(
+                    if arch.name in ("gfx1201", "gfx1151", "gfx1103", "gfx1100", "gfx1030") and re.search(
                         r"^extern .*\bkfd_enqueue\b", text, re.MULTILINE
                     ):
                         self.assertRegex(
@@ -2489,7 +2489,7 @@ capture:
         self.assertEqual(snapshot.read_text(), actual)
 
     def test_pm4_engine(self):
-        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201"):
+        for gpu in ("gfx1030", "gfx1100", "gfx1103", "gfx1151", "gfx1201"):
             for grid, expected in [(256, 0), (257, 5)]:
                 with self.subTest(gpu=gpu, grid=grid):
                     flags = ["KFD_RING_SIZE=4096", "PROBE_REFUSAL", f"PROBE_ENGINE={grid}"]
@@ -2547,7 +2547,7 @@ capture:
         compare(PLASM, cases)
 
     def test_pm4_invalid_key(self):
-        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201", "gfx1250"):
+        for gpu in ("gfx1030", "gfx1100", "gfx1103", "gfx1151", "gfx1201", "gfx1250"):
             for key in ["NULL", "ODD"] if gpu == "gfx1201" else ["NULL"]:
                 with self.subTest(gpu=gpu, key=key):
                     flags = ["PROBE_GRID=256", "PROBE_LDS=0", f"PROBE_{key}"]
@@ -2555,7 +2555,7 @@ capture:
                     self.assertEqual(subprocess.check_output([self.link_probe(obj)], timeout=5), b"")
 
     def test_pm4_refusal(self):
-        for gpu in ("gfx1030", "gfx1100", "gfx1151", "gfx1201", "gfx1250"):
+        for gpu in ("gfx1030", "gfx1100", "gfx1103", "gfx1151", "gfx1201", "gfx1250"):
             with self.subTest(gpu=gpu):
                 flags = ["KFD_RING_SIZE=4096", "PROBE_REFUSAL"]
                 if gpu == "gfx1201":

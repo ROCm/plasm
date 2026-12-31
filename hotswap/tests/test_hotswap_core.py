@@ -7,7 +7,7 @@ Links the core with a mock backend (hs_mock.asm) into a shared object and drives
 ctypes: bundle validation (every rule, one planted violation each), the static-gate receipt,
 golden registration, staging, the commit sequence and what is published when, rollback and its
 failure semantics, cell reuse, slot-table capacity, backend failures, queue kinds and backend
-capabilities, per-launch LDS, and a stage/commit round trip for each of the eight GPU targets.
+capabilities, per-launch LDS, and a stage/commit round trip for each GPU target.
 
 Concurrency (several threads inside the core at once): a dispatch is held right after it loaded
 the published epoch, and at the backend's enqueue, while the control thread swaps and releases;
@@ -584,7 +584,9 @@ def main() -> None:
     for i, field in enumerate(kbundle.HDR_FIELDS):
         off = kbundle.KB_HDR_OFF + struct.calcsize("<" + kbundle.HDR_STRUCT.format[1:][: len(_fmt_prefix(i))])
         assert off == L[_NASM_NAME[field]], (field, hex(off), hex(L[_NASM_NAME[field]]))
-    rows = ctypes.string_at(ctypes.addressof(ctypes.c_char.in_dll(lib, "kb_targets")), 8 * L["KBT_BYTES"])
+    assert L["KB_TGT_COUNT"] == len(kbundle.TARGETS)
+    size = L["KB_TGT_COUNT"] * L["KBT_BYTES"]
+    rows = ctypes.string_at(ctypes.addressof(ctypes.c_char.in_dll(lib, "kb_targets")), size)
     for t in kbundle.TARGETS.values():
         assert rows[(t.ident - 1) * 64 : t.ident * 64] == t.row(), f"kb_targets row for {t.name} differs"
     assert L["HS_SLOT_CAP"] >= 256 and L["KB_MAGIC"] == kbundle.KB_MAGIC and L["KB_GUARD_BYTES"] == 4096
@@ -1417,7 +1419,7 @@ def main() -> None:
         ):
             assert f64.validate(mut(wide, K[field], "<H", value), 3, kbundle.KB_F_GOLDEN) == want, (name, field, value)
 
-    # --- 17. capacity is a build parameter; all eight targets go through the same core ---------------------------
+    # --- 17. capacity is a build parameter; all targets go through the same core ---------------------------------
     lib512 = build_lib("cap512", ("-DHS_SLOT_CAP=512", "-DHS_CELL_CAP=16"))
     f512 = Fixture(lib512, cells=32)
     assert f512.init() == 0 and f512.d(lib512.L["HSX_NCELLS"]) == 16, "cells are capped at HS_CELL_CAP"
@@ -1425,7 +1427,7 @@ def main() -> None:
     i511 = f512.stage_add(511, g1)
     assert f512.commit(511, i511) == 0 and f512.entry(511)["va"] == i511 and f512.entry(510) == {}
     for t in kbundle.TARGETS.values():
-        queue = kbundle.KB_Q_AQL if t.ident >= 6 else kbundle.KB_Q_PM4  # the kind the mock backend of the target drives
+        queue = kbundle.KB_Q_PM4 if kbundle.KB_Q_PM4 in t.queue_kinds() else kbundle.KB_Q_AQL
         desc, code = assemble(t, tiny_kernel(t), "k_tiny", BUILD / f"k_tiny_{t.name}.o")
         common = {"slot": 3, "contract": 7, "wg_size": 4 * t.wave, "name": f"k_tiny_{t.name}", "queue": queue}
         gold = kbundle.pack_bundle(t, desc, code, OBJDUMP, golden=True, generation=0, **common)
@@ -1458,7 +1460,7 @@ def main() -> None:
             f"{name}: misaligned stack in backend operations {[OPS[i] for i in OPS if bad_ops >> i & 1]}"
         )
 
-    print(f"hot-swap core unit test PASS ({n_cases} planted violations rejected, 8 targets, "
+    print(f"hot-swap core unit test PASS ({n_cases} planted violations rejected, {len(kbundle.TARGETS)} targets, "
           f"{L['HS_SLOT_CAP']} and 512 slot tables, {held} held-thread scenarios with {control} negative "
           f"controls, {stressed})")  # fmt: skip
 

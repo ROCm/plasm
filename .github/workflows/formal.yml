@@ -67,7 +67,7 @@ jobs:
       - name: Verify Wave64, gfx10, gfx11, gfx1201, serving and EFI builds
         run: |
           make -j2 verify-gfx1201 verify-gfx950 verify-gfx942 verify-gfx90a \
-            verify-gfx1030 verify-gfx1100 verify-gfx1151 verify-serving verify-baremetal > "$RUNNER_TEMP/verify.log" || {
+            verify-gfx1030 verify-gfx1100 verify-gfx1103 verify-gfx1151 verify-serving verify-baremetal > "$RUNNER_TEMP/verify.log" || {
             tail -100 "$RUNNER_TEMP/verify.log"
             exit 1
           }

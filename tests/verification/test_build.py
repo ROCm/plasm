@@ -467,7 +467,8 @@ db 6
             shutil.copy(ROOT / directory / recipe, build.parent)
             image = build / "probe.bin"
             unrelated = [
-                f"verify-gfx{target}" for target in ("950", "90a", "942", "1201", "1030", "1250", "1151", "1100")
+                f"verify-gfx{target}"
+                for target in ("950", "90a", "942", "1201", "1030", "1250", "1151", "1100", "1103")
             ]
             unrelated.remove(f"verify-{gpu}")
             skip = [f"--old-file={item}" for item in (*unrelated, "verify-serving", "verify-baremetal")]

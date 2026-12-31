@@ -44,7 +44,7 @@
 %define KB_PAGE             4096            ; a bundle starts on its own page
 %define KB_GUARD_BYTES      4096            ; executable guard after the code, filled with s_endpgm
 
-; --- HSA kernel descriptor fields (identical offsets on all eight targets) -----
+; --- HSA kernel descriptor fields (identical offsets on all targets) -----------
 %define KD_LDS_BYTES        0x00            ; u32 group_segment_fixed_size
 %define KD_SCRATCH_BYTES    0x04            ; u32 private_segment_fixed_size
 %define KD_KERNARG_BYTES    0x08            ; u32 kernarg_size
@@ -61,7 +61,7 @@
 %define KD_KCP_KERNARG_PTR  0x0008          ; kernarg segment pointer in s[0:1]
 %define KD_KCP_WAVE32       0x0400          ; wave32 (clear = wave64)
 
-; COMPUTE_PGM_RSRC1 / RSRC2 fields the loader decodes (the same bits on all eight targets)
+; COMPUTE_PGM_RSRC1 / RSRC2 fields the loader decodes (the same bits on all targets)
 %define KD_RSRC1_VGPRS_MASK     0x3F        ; [5:0]  VGPR blocks - 1
 %define KD_RSRC1_SGPRS_SHIFT    6           ; [9:6]  SGPR blocks - 1 (encoded on Wave64 / CDNA targets only)
 %define KD_RSRC1_SGPRS_MASK     0xF
@@ -140,7 +140,7 @@
 ; hold the rules, toolchain/verify/kbundle.py and amdgpu.py (`kbundle.py ruleset` prints it;
 ; hotswap/tests/test_hotswap_core.py compares). The value a host passes to hs_init to accept only
 ; receipts issued by exactly those rules: it changes whenever either file does.
-%define KB_RULESET_HASH     0x5E8AC530678D798A
+%define KB_RULESET_HASH     0x8D0F7AA1BF501305
 
 ; --- header flags ----------------------------------------------------------------
 %define KB_F_GOLDEN         0x00000001      ; reviewed baseline image of its slot
@@ -184,7 +184,8 @@
 %define KB_TGT_GFX950       6               ; CDNA4
 %define KB_TGT_GFX942       7               ; CDNA3
 %define KB_TGT_GFX90A       8               ; CDNA2
-%define KB_TGT_COUNT        8
+%define KB_TGT_GFX1103      9               ; RDNA3 APU (Phoenix)
+%define KB_TGT_COUNT        9
 
 ; --- per-target facts the loader validates a bundle against (one 64-byte row) --------
 %define KBT_ID              0x00            ; u16 KB_TGT_*
@@ -266,6 +267,7 @@ kb_targets:
     KB_TARGET_ROW KB_TGT_GFX950,  "gfx950",  64, KB_Q_AQL,             90500, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008, 163840, 0xBF810000, 1280
     KB_TARGET_ROW KB_TGT_GFX942,  "gfx942",  64, KB_Q_AQL,             90402, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008,  65536, 0xBF810000,  512
     KB_TARGET_ROW KB_TGT_GFX90A,  "gfx90a",  64, KB_Q_AQL,             90010, 512, 102,  8, 8, KB_R3_ACCUM,     KB_FLUSH_HDP,  0x0000003F, 0x00, 0x0008,  65536, 0xBF810000,  512
+    KB_TARGET_ROW KB_TGT_GFX1103, "gfx1103", 32, KB_Q_PM4,            110003, 256, 106,  8, 0, KB_R3_INST_PREF, KB_FLUSH_NONE, 0x000003F0, 0x10, 0x0408,  65536, 0xBFB00000,  512
 kb_targets_end:
 %endmacro
 

@@ -17,7 +17,7 @@ contents while leaving its effect on hardware open.
 
 The scope of PR #166 is the Lean models, assembly checks, finite replay
 and fail-closed changes to the implementation. The target table covers
-eight architectures. Only gfx1201 has replacement backends. The raw
+nine architectures. Only gfx1201 has replacement backends. The raw
 fixture switches test kernels. The managed supervisors accept only
 golden selections. A separate hosted build accepts synthetic permits
 to test the decision rules. A test result or static receipt gives no
@@ -63,10 +63,11 @@ make check-formal
 `make check-formal LLVM=/usr/lib/llvm-22/bin`. The [formal workflow](../.github/workflows/formal.yml)
 runs this CPU suite on pull requests. The proofs and assembly jobs pin
 the Ubuntu 26.04 amd64 base image by digest. Their package installs
-still depend on the distribution repositories. The assembly job runs the
-eight architecture targets from `make verify`, the serving and EFI targets
-and `verify-gfx1250-strict` in a fresh tree. The two gfx11 P1 reference
-binaries need `libhsa-runtime-dev`. The assembly job uses distribution
+still depend on the distribution repositories. The assembly job runs
+eight of the nine architecture targets from `make verify`, the serving and EFI
+targets and `verify-gfx1250-strict` in a fresh tree. Run `make verify-gfx1103`
+locally for the Phoenix APU. The gfx11 P1 reference binaries need
+`libhsa-runtime-dev`. The assembly job uses distribution
 LLVM 22 and the SHA-256 checked LLVM 23.1.8 release decoder for gfx1250. Ubuntu
 LLVM 22.1.2 does not decode the WMMA scale prefix in the gfx1250 smoke
 test. LLVM 23.1.8 rejects some gfx1201 QSA and prefill assembly operands.
@@ -134,8 +135,8 @@ checks calls in both entry objects. The native kernels use a separate
 assembler and decode check. These are build checks. They do not
 establish numerical equivalence between architectures.
 
-The gfx1100 port lacks the optional Qwen4 INT8 WMMA and KV8 kernels.
-Its build omits those blobs. The matrix checks that requests for those
+The gfx1100 and gfx1103 builds omit the optional Qwen4 INT8 WMMA and KV8 kernels.
+On gfx1100 the matrix checks that requests for those
 modes through arguments or environment variables report `0xE036`
 and exit with status 1 before device setup. An empty prompt file name gives `0xE035` in the
 ordinary mode and keeps the check on the CPU.
@@ -171,7 +172,7 @@ reachable in its entry object. These checks also run for strict gfx1250.
 The ordinary assembly targets require neither Lean nor tokenizer files.
 
 [System V stack tests](../tests/verification/test_abi.py) track the exact
-stack offset through direct branches in all eight single-device KFD
+stack offset through direct branches in all nine single-device KFD
 modules, their three Wave64 N_SEQ variants, both multi-device modules,
 the Linux hot-swap adapter, a gfx1151
 profiler build, the standalone profiler, the shared hot-swap core, the
@@ -287,7 +288,7 @@ sites in the stated build. They can change with the configuration.
 | gfx90a, gfx942, gfx950 | Dispatch benchmark | 23, 21, 21 |
 | gfx90a, gfx942, gfx950 | Kernel test harness | 23, 23, 22 |
 | gfx90a, gfx942, gfx950 | Kimi K3 and MiniMax host harnesses | 6 each |
-| gfx1100 and gfx1151 | P1 smoke | 51 each |
+| gfx1100, gfx1103 and gfx1151 | P1 smoke | 51 each |
 | gfx1151 | Qwen4 placeholder links, main and unit test | 411 or 413 in main and 8 in the test |
 | gfx1201 | Managed copy with system memory or VRAM | 14 each |
 | gfx1201 | Llama3 main, all-reduce and kernels tests | 111, 93, 35 |
@@ -377,8 +378,8 @@ include all 89. They run on each of the 11 gfx1151 link configurations before th
 same two object paths. Checking just the final pair would miss the three
 calls from `run_draft_lmh` in each of the ten configurations that use the
 draft screen. Those links use placeholder kernels and must
-never be executed. The separate gfx1100 link script checks its six
-configurations the same way. It is outside the standard matrix. The
+never be executed. The separate gfx1100 and gfx1103 link scripts each check six
+configurations the same way. They run outside the standard matrix. The
 checks start from the entry object alone. They do not walk the linked
 gfx1151 prefill overlay. Test-only sources outside the
 matrix include Qwen4 unit tests on gfx1030 and gfx1201, gfx11 prefill
@@ -647,6 +648,7 @@ describes the bundle ABI.
 | gfx1250 | 32 | PM4 (zero LDS only) and AQL | 16 | 2,048 (nominal) | 320 (AQL) |
 | gfx1151 | 32 | PM4 | 8 | 512 | 64 |
 | gfx1100 | 32 | PM4 | 8 | 512 | 64 |
+| gfx1103 | 32 | PM4 | 8 | 512 | 64 |
 | gfx1030 | 32 | PM4 | 8 | 512 | 64 |
 | gfx950 | 64 | AQL | 8 | — | 160 |
 | gfx942 | 64 | AQL | 8 | — | 64 |
@@ -655,8 +657,8 @@ describes the bundle ABI.
 [test_targets.py](../tests/verification/test_targets.py) compares the assembled
 [KB_TARGET_TABLE](../hotswap/kbundle.inc) with [kbundle.py](../toolchain/verify/kbundle.py)
 and the Lean fields, including the RSRC3 interpretation for each target.
-It checks LLVM descriptors for all eight targets and sweeps VGPR counts 1–256
-in six native NASM descriptor macros. gfx1100 and gfx1151 use the LLVM comparison.
+It checks LLVM descriptors for all nine targets and sweeps VGPR counts 1–256
+in six native NASM descriptor macros. gfx1100, gfx1103 and gfx1151 use the LLVM comparison.
 The register checks assume exactly two user SGPRs for the argument pointer and
 at least two declared SGPRs. On targets without a separate accumulator file,
 `no_accumulators` proves that admitted register counts have zero declared
@@ -674,7 +676,7 @@ establish actual register use, wait dependencies, occupancy or device eligibilit
 
 ### CPU evidence by queue
 
-The hot-swap core runs with mock backends for all nine target and queue pairs.
+The hot-swap core runs with mock backends for all ten target and queue pairs.
 For each pair a fixed history compares commits into the wrong slot with
 staged, active and retired cells, a slot past the registry, commits after
 release and a double release. The comparison checks that refused commits
@@ -690,8 +692,8 @@ two-populated-slot model. The mock also compares a verified candidate
 with grid multiplier two against `Launch.check` across the 32-bit limit.
 
 The following table covers separate comparisons with the ordinary queue writers.
-The `target_bounds` theorem checks eight distinct names, queue uniqueness
-within each row, nine queue choices in total, wave and workgroup bounds
+The `target_bounds` theorem checks nine distinct names, queue uniqueness
+within each row, ten queue choices in total, wave and workgroup bounds
 and the encodings of the LDS units, LDS capacities and engine VGPR limits.
 The theorem depends on `Plasm.targets`, so even a change that preserves
 those properties changes a reviewed dependency digest. Physical
@@ -705,7 +707,7 @@ Only gfx1201 has hosted Linux and firmware hot-swap backends in this suite.
 | gfx1201 Linux multi-GPU PM4 | Whole groups, block and LDS | Per-device cached limit based on a modulo read pointer. Reserve 64 words plus up to 63 for padding. A failed context refuses subsequent dispatches. |
 | gfx1201 Linux single-GPU PM4 | Workgroups, block size, LDS, Qwen4 copy calls | 64-dword charge, 128 reserved. A lost dispatch requires an explicit batch reset. |
 | gfx1250 PM4 | Whole groups, zero fixed and requested LDS only | Same charge and reserve. One bounded reclaim attempt. Failed drain stays latched until reported after completion. |
-| gfx1151 and gfx1100 PM4 | Whole groups and LDS with lazy queue setup bypassed | Same charge, reserve and bounded reclaim as gfx1250, including the diagnostic writer. |
+| gfx1151, gfx1100 and gfx1103 PM4 | Whole groups and LDS with lazy queue setup bypassed | Same charge, reserve and bounded reclaim as gfx1250, including the diagnostic writer. |
 | gfx1030 PM4 | Whole groups and LDS | Same charge, reserve and bounded reclaim as gfx1250. |
 | gfx1250 multi-GPU AQL | Plain dispatch and LDS including the fixed minimum | Default headroom 16 slots. Bounded spin, then sticky fatal status and failed sync. |
 | gfx950, gfx942 and gfx90a AQL | Plain dispatch and caller-supplied LDS total | Headroom 64 slots. A bounded wait can end with progress, fatal enqueue or failed sync. |
@@ -770,7 +772,7 @@ PM4 LDS unit still needs a physical boundary-size allocation test.
 Using 2,048-byte units on a device that allocates 1,024 bytes per unit
 could reserve only half of the requested space. The direct writer rejects
 that use pending [device qualification](QUALIFICATION.md). Packet tests seed
-all nine old LDS field bits and check replacement on all six Linux PM4 writers,
+all nine old LDS field bits and check replacement on all seven Linux PM4 writers,
 including clearing them for zero on gfx1250. The smoke test is the only direct caller found by a source
 scan under `arch/gfx1250`. Both its ordinary and strict builds pass zero
 LDS in the descriptor and the dispatch request to a host stub. The engines
@@ -844,7 +846,7 @@ with code 5. The host draft bridge checks both enqueues and drains before
 returning an error. The raw queue interface remains available to supervisors.
 The probe observes fence publication and the doorbell through shared memory
 after the checked entry exits. Compiled fixtures inject losses in both draft
-bridges, a TP4 drain and the two gfx11 P1 marker submissions. The P1
+bridges, a TP4 drain and the three gfx11 P1 marker submissions. The P1
 fixtures check 51 reachable calls per object starting at `_start`,
 including the failure path entered by a jump. The marker refusal must
 print its stage, value and index and exit with status 19. These fixtures
@@ -1082,8 +1084,9 @@ Use an isolated Python environment. The checks were exercised with Python
 3.12, Mirage 0.2.0, RocJitsu 0.3.0 and LLVM 24 objdump first on `PATH`.
 The gfx11 P1 builds also use ROCm LLVM including `ld.lld` under `LLVM`.
 
-The [driver](../tests/rocjitsu/check_contracts.py) links each assembly
-runtime into a test process. Mirage supplies memory, queue and doorbell
+The [driver](../tests/rocjitsu/check_contracts.py) links the assembly runtimes
+for eight architectures into test processes. The gfx1103 port is outside this
+emulation suite. Mirage supplies memory, queue and doorbell
 setup. PM4 starts with the invariant register packets from the corresponding
 runtime. Each of the nine target and queue pairs runs three smoke dispatches
 with different arguments. The check compares every output lane, the signal

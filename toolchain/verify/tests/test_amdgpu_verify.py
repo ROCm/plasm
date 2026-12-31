@@ -42,6 +42,7 @@ import amdgpu
 OBJDUMP = str(Path(os.environ.get("LLVM", "/opt/rocm/llvm/bin")) / "llvm-objdump")
 NOP = 0xBF800000
 ENDPGM = {"gfx1201": 0xBFB00000, "gfx1250": 0xBFB00000, "gfx1151": 0xBFB00000, "gfx1100": 0xBFB00000,
+          "gfx1103": 0xBFB00000,
           "gfx1030": 0xBF810000, "gfx950": 0xBF810000, "gfx942": 0xBF810000, "gfx90a": 0xBF810000}  # fmt: skip
 SRC0, SRC1, SRC2 = 0, 9, 18  # bit positions of the VOP3 source fields in the second dword
 
@@ -231,6 +232,7 @@ def main():
         ("gfx1201", [0x020004FA, 0xFF013001], "wave_shl is not supported"),
         ("gfx1250", [0x020004FA, 0xFF013C01], "is not supported"),
         ("gfx1100", [0x020004FA, 0xFF014201], "is not supported"),
+        ("gfx1103", [0x020004FA, 0xFF014201], "is not supported"),
         ("gfx1030", [0x7E0402FA, 0xFF013001], "wave_shl is not supported"),
         ("gfx942", [0x000004FA, 0xFF016001], "is not supported"),
         ("gfx90a", [0x080004FA, 0xFF000001], "only supports"),
@@ -423,14 +425,21 @@ def main():
                 checks += 1
         # a waiver belongs to its target: elsewhere LLVM alone decides (on gfx1030, for one, the dwords of
         # v_cvt_pk_bf16_f32 are an ordinary v_add3_u32 with the constant 0 as its third source)
+        by_isa = {}
         for other, other_end in ENDPGM.items():
             if not any(a == other and n == note for a, _w, _f, n in APPROVED):
                 stream = [*words, other_end]
                 rc, text = verify(stream, other)
                 want = 0 if llvm_accepts(stream, other) else 1
                 assert rc == want and "VERIFY NOTE" not in text, f"{note} on {other}: exit {rc}\n{text[-400:]}"
-                elsewhere[want] += 1
+                # Check both gfx11.0 decoders and count their shared result once.
+                isa = "gfx11.0" if other in ("gfx1100", "gfx1103") else other
+                if isa in by_isa:
+                    assert by_isa[isa] == rc, f"{note}: inconsistent {isa} decoding of {words}"
+                by_isa[isa] = rc
                 checks += 1
+        for rc in by_isa.values():
+            elsewhere[rc] += 1
 
     assert elsewhere[1] > 80 and elsewhere[0] < 12, elsewhere
     # the two checks on the canonical form, shown with entries that are wrong on purpose: the name it must

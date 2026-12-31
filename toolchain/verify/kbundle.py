@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""kbundle.py - build, statically check and seal Plasm kernel bundles (all eight GPU targets).
+"""kbundle.py - build, statically check and seal Plasm kernel bundles for all GPU targets.
 
 A kernel bundle is one immutable, self-describing code object (layout: hotswap/kbundle.inc):
 
@@ -257,6 +257,7 @@ TARGETS = {
         Target(6, "gfx950", 64, AQL, 90500, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 163840, 0xBF810000, 1280),
         Target(7, "gfx942", 64, AQL, 90402, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 65536, 0xBF810000, 512),
         Target(8, "gfx90a", 64, AQL, 90010, 512, 102, 8, 8, KB_R3_ACCUM, KB_FLUSH_HDP, 0x03F, 0x00, 0x0008, 65536, 0xBF810000, 512),
+        Target(9, "gfx1103", 32, PM4, 110003, 256, 106, 8, 0, KB_R3_INST_PREF, KB_FLUSH_NONE, 0x3F0, 0x10, 0x0408, 65536, 0xBFB00000, 512, W32),
     )
 }  # fmt: skip
 TARGET_BY_ID = {t.ident: t for t in TARGETS.values()}
@@ -266,7 +267,7 @@ TARGET_BY_ID = {t.ident: t for t in TARGETS.values()}
 # Scalar instructions. The scalar encoding classes (SOP1, SOP2, SOPC, SOPK, SOPP, SMEM) hold every
 # instruction that moves the program counter, changes wave or privileged state, or addresses registers
 # through another register, so they are a closed list: SCALAR_ALLOWED and the three refused groups
-# below are exactly the scalar mnemonics LLVM knows for the eight targets (tests/test_kbundle.py decodes
+# below are exactly the scalar mnemonics LLVM knows for the targets (tests/test_kbundle.py decodes
 # the opcode space and compares), and a scalar mnemonic that is in none of them is refused.
 def _scalar(text: str) -> frozenset:
     return frozenset("s_" + name for name in text.split())

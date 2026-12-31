@@ -13,10 +13,12 @@
 #                   not round-trip with newer LLVM)
 #   make gfx1100    RDNA3 port (gfx1100, gfx1101, gfx1102): translate the gfx1201 kernels and build the
 #                   qwen4 engine
+#   make gfx1103    RDNA3 APU port (gfx1103, Radeon 760M/780M class): same as gfx1100, assembled
+#                   and verified for gfx1103, runtime and sizing for a 12-CU APU with GTT memory
 #   make clean
 #
 # Needs NASM >= 3.0 (baremetal), GNU binutils, gcc >= 14 (baremetal: -march=znver5), python3 with
-# numpy, and ROCm LLVM (llvm-mc, llvm-objdump, ld.lld) in $(LLVM) for gfx950, gfx1100, gfx1151 and
+# numpy, and ROCm LLVM (llvm-mc, llvm-objdump, ld.lld) in $(LLVM) for gfx950, gfx1100, gfx1103, gfx1151 and
 # gfx1250. The gfx1250 verifier also needs a decoder newer than ROCm 7.2.
 # Pass OBJDUMP=/path/to/llvm-objdump from LLVM 23.1.8 or 24.
 
@@ -41,6 +43,7 @@ G1030 := arch/gfx1030
 G1250 := arch/gfx1250
 G1151 := arch/gfx1151
 G1100 := arch/gfx1100
+G1103 := arch/gfx1103
 G950  := arch/gfx950
 G942  := arch/gfx942
 G90A  := arch/gfx90a
@@ -52,12 +55,12 @@ else
 G1250_ARCH := $(if $(ARCH),$(ARCH),gfx1250)
 endif
 
-.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-gfx1100 \
-        verify-serving verify-baremetal test-cpu test-cpu-pytest gfx1151 gfx1151-kernels gfx1100 clean
+.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-gfx1100 verify-gfx1103 \
+        verify-serving verify-baremetal test-cpu test-cpu-pytest gfx1151 gfx1151-kernels gfx1100 gfx1103 clean
 
 all: verify
 
-verify: verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1151 verify-gfx1100 verify-serving verify-baremetal
+verify: verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1151 verify-gfx1100 verify-gfx1103 verify-serving verify-baremetal
 
 verify-gfx950:
 	$(MAKE) -C $(G950)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
@@ -197,6 +200,14 @@ verify-gfx1100:
 	bash $(G1100)/tests/p1/build.sh
 	python3 -I toolchain/verify/x86_stack.py $(G1100)/tests/p1/build/p1_smoke.o
 
+verify-gfx1103:
+	bash $(G1103)/engines/qwen4ctx/build_qsa.sh
+	bash $(G1103)/engines/qwen4ctx/build_prefill.sh
+	bash $(G1103)/engines/qwen4ctx/pf_gemm/build_pf.sh
+	bash $(G1103)/tests/qwen4ctx/build_gpu_tests.sh
+	bash $(G1103)/tests/p1/build.sh
+	python3 -I toolchain/verify/x86_stack.py $(G1103)/tests/p1/build/p1_smoke.o
+
 verify-serving:
 	$(MAKE) -C serving all verify-zero-libc
 
@@ -253,6 +264,7 @@ test-cpu:
 	$(MAKE) -C baremetal test-hotswap
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	cd $(G1100)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
+	cd $(G1103)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	bash $(G1100)/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh quick
 
 # CPU tests that need pytest. Set LLVM_MC to an llvm-mc that knows gfx1250, or the tests that use it are skipped.
@@ -271,6 +283,12 @@ gfx1100:
 	     $(G1100)/translate/lists/qwen4_mtp3.txt $(G1100)/translate/lists/qwen4_other.txt
 	QSA_KV_F16=1 bash $(G1100)/engines/qwen4ctx/build_qsa.sh
 	bash $(G1100)/tools/build_qwen4.sh
+
+gfx1103:
+	bash $(G1103)/translate/build_kernels.sh -o $(CURDIR)/$(G1103)/build/isa \
+	     $(G1103)/translate/lists/qwen4_mtp3.txt $(G1103)/translate/lists/qwen4_other.txt
+	bash $(G1103)/engines/qwen4ctx/build_qsa.sh
+	bash $(G1103)/tools/build_qwen4.sh
 
 clean:
 	rm -rf formal/.lake
@@ -308,3 +326,5 @@ clean:
 	       $(G1151)/engines/qwen4ctx/pf_gemm/build $(G1151)/build $(G1151)/tests/p1/build
 	rm -rf $(G1100)/engines/qwen4ctx/build $(G1100)/engines/qwen4ctx/build-f16 $(G1100)/engines/qwen4ctx/build-prefill \
 	       $(G1100)/engines/qwen4ctx/pf_gemm/build $(G1100)/build $(G1100)/tests/p1/build
+	rm -rf $(G1103)/engines/qwen4ctx/build $(G1103)/engines/qwen4ctx/build-f16 $(G1103)/engines/qwen4ctx/build-prefill \
+	       $(G1103)/engines/qwen4ctx/pf_gemm/build $(G1103)/build $(G1103)/tests/p1/build

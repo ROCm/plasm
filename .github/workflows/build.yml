@@ -37,6 +37,7 @@ jobs:
           - gfx1250
           - gfx1151
           - gfx1100
+          - gfx1103
           - serving
           - baremetal
     steps:

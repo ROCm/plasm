@@ -4,7 +4,7 @@
 """Tests of toolchain/verify/kbundle.py: target table, packing, the static gate, the sealed image.
 
 CPU-only; needs llvm-mc, llvm-objdump and llc (LLVM=<dir>, default /opt/rocm/llvm/bin).
-  * the per-target facts agree with LLVM for each of the eight -mcpu values: register granules and
+  * the per-target facts agree with LLVM for each -mcpu value: register granules and
     what RSRC1 encodes, the last addressable SGPR, the RSRC3 field, kernel_code_properties, s_endpgm
     (llvm-mc), and the LDS limit (llc) and RSRC2.LDS_SIZE (pinned encoding table)
   * the scalar instruction lists of the gate are exactly the scalar mnemonics llvm-objdump knows:
@@ -84,6 +84,7 @@ LDS_ENCODING = {
     "gfx1250": 2048,
     "gfx1151": 512,
     "gfx1100": 512,
+    "gfx1103": 512,
     "gfx1030": 512,
     "gfx950": 1280,
     "gfx942": 512,
@@ -497,7 +498,8 @@ def main():
             checks += rejects(f"{tgt.name}: {body}", needle, lambda t=tgt, d=desc, c=code: pack(t, d, c))
             refused_on.setdefault(body, []).append(tgt.name)
     assert all(len(refused_on.get(body, ())) >= 1 for body in sources), sorted(set(sources) - set(refused_on))
-    assert len(refused_on["s_setpc_b64 s[2:3]"]) == 8 and "gfx1250" in refused_on["s_set_vgpr_msb 0x1"]
+    assert set(refused_on["s_setpc_b64 s[2:3]"]) == set(kbundle.TARGETS)
+    assert "gfx1250" in refused_on["s_set_vgpr_msb 0x1"]
     assert set(refused_on["s_cbranch_join s2"]) == set(WAVE64)
     assert len(refused_on["s_mov_b32 m0, 200\n v_swaprel_b32 v1, v2"]) >= 5 and len(refused_on["global_inv"]) >= 2
     assert "gfx90a" in refused_on["buffer_wbinvl1"] and len(refused_on["buffer_gl0_inv"]) >= 3

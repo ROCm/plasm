@@ -447,7 +447,7 @@ global %1
 ; RDNA targets, AQL on the CDNA targets); _legacy_<t>: the same without per-image RSRC3
 %assign t 1
 %rep KB_TGT_COUNT
-%if t >= KB_TGT_GFX950
+%if t = KB_TGT_GFX950 || t = KB_TGT_GFX942 || t = KB_TGT_GFX90A
 %assign q KB_Q_AQL
 %else
 %assign q KB_Q_PM4

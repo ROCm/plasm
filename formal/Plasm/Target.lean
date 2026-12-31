@@ -43,7 +43,8 @@ def targets : List Target := [
   ⟨"gfx1030", 32, [.pm4],       256, 106,  8, 0, .zero,         0,  512,  65536, 1024,  256⟩,
   ⟨"gfx950",  64, [.aql],       512, 102,  8, 8, .accum,     0x3f, 1280, 163840, 1024,  512⟩,
   ⟨"gfx942",  64, [.aql],       512, 102,  8, 8, .accum,     0x3f,  512,  65536, 1024,  512⟩,
-  ⟨"gfx90a",  64, [.aql],       512, 102,  8, 8, .accum,     0x3f,  512,  65536, 1024,  512⟩
+  ⟨"gfx90a",  64, [.aql],       512, 102,  8, 8, .accum,     0x3f,  512,  65536, 1024,  512⟩,
+  ⟨"gfx1103", 32, [.pm4],       256, 106,  8, 0, .prefetch, 0x3f0,  512,  65536, 1024,  256⟩
 ]
 
 def Target.supports (t : Target) (q : Queue) (wg : Nat) : Bool :=
@@ -52,8 +53,8 @@ def Target.supports (t : Target) (q : Queue) (wg : Nat) : Bool :=
 /-- The concrete table has distinct rows and queue kinds, and the largest
     resource fields fit their encodings. Hardware agreement is separate. -/
 theorem target_bounds :
-    (targets.map Target.name).Nodup ∧ targets.length = 8 ∧
-    (targets.flatMap Target.queues).length = 9 ∧
+    (targets.map Target.name).Nodup ∧ targets.length = 9 ∧
+    (targets.flatMap Target.queues).length = 10 ∧
     ∀ t ∈ targets, t.queues ≠ [] ∧ t.queues.Nodup ∧
       (t.wave = 32 ∨ t.wave = 64) ∧ t.wgMax = 1024 ∧
       0 < t.ldsUnit ∧ t.ldsUnit % 256 = 0 ∧ t.ldsUnit / 256 < 256 ∧

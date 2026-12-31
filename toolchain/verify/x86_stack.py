@@ -230,8 +230,8 @@ def check_calls(obj, *, engine=False):
     if "hs_sha_bswap" in text:
         first = text["hs_sha_bswap"][0]
         last = text["kb_targets_end"][0]
-        # One byte-swap mask, 64 round constants, eight 64-byte rows.
-        if text["kb_targets"][0] != first + 16 + 64 * 4 or last != text["kb_targets"][0] + 8 * 64:
+        # One byte-swap mask, 64 round constants, nine 64-byte rows.
+        if text["kb_targets"][0] != first + 16 + 64 * 4 or last != text["kb_targets"][0] + 9 * 64:
             raise AssertionError("invalid core data bounds")
         literals = range(first, last)
         # The combined object makes the raw API local. Include even those

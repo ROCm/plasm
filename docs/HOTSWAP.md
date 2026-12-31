@@ -3,7 +3,7 @@
 The raw Linux `/dev/kfd` fixture has switched known kernels on a running
 Radeon AI PRO R9700 (`gfx1201`) queue. Both gfx1201 backends use x86-64
 NASM on the host and AMDGPU assembly on the device. The UEFI tests use
-a simulated GPU or a separate guest without GPU access. All eight
+a simulated GPU or a separate guest without GPU access. All nine
 targets have bundle definitions. Only gfx1201 has replacement backends.
 
 The registry implements part of [RFC-001](SELF_EVOLUTION_RFC.md).
@@ -111,6 +111,7 @@ fields and the registers, `llc` for the LDS limit and unit):
 | `gfx1250` | 32 | PM4 (zero LDS only), AQL | 16 | not encoded (106) | instruction prefetch, mask `0xFF0` | HDP | `0xBFB00000` |
 | `gfx1151` | 32 | PM4 | 8 | not encoded (106) | instruction prefetch, mask `0x3F0` | none (unified memory) | `0xBFB00000` |
 | `gfx1100` | 32 | PM4 | 8 | not encoded (106) | instruction prefetch, mask `0x3F0` | HDP | `0xBFB00000` |
+| `gfx1103` | 32 | PM4 | 8 | not encoded (106) | instruction prefetch, mask `0x3F0` | none (unified memory) | `0xBFB00000` |
 | `gfx1030` | 32 | PM4 | 8 | not encoded (106) | must be zero | HDP | `0xBF810000` |
 | `gfx950` | 64 | AQL | 8 | blocks of 8 (102) | accumulation offset, mask `0x3F` | HDP | `0xBF810000` |
 | `gfx942` | 64 | AQL | 8 | blocks of 8 (102) | accumulation offset, mask `0x3F` | HDP | `0xBF810000` |
@@ -597,7 +598,7 @@ goldens and candidates alike with the strict listing (goldens may carry a waived
 - **scalar instructions come from a closed list.** The scalar encoding classes hold everything that
   moves the program counter, changes wave or privileged state, or addresses registers through
   another register. `SCALAR_ALLOWED` and three refused groups are exactly the scalar mnemonics LLVM
-  knows for the eight targets (`test_kbundle.py` decodes the opcode space of every target and
+  knows for the nine targets (`test_kbundle.py` decodes the opcode space of every target and
   compares), and a scalar mnemonic that is on none of them is refused. Refused: indirect jumps and
   calls under every spelling (`s_setpc_b64`, `s_set_pc_i64`, `s_swappc`, `s_add_pc_i64`, `s_call`,
   `s_rfe`), the fork / join and sub-vector loop branches, `s_movrel*`, `s_set_gpr_idx_*`,
@@ -707,7 +708,7 @@ did before; between resident images there is no such difference.
 
 ## Adding a target
 
-1. The row in `KB_TARGET_TABLE` and in `kbundle.py` already exists for all eight targets; adjust it
+1. The row in `KB_TARGET_TABLE` and in `kbundle.py` already exists for all nine targets. Adjust it
    only if `test_kbundle.py` disagrees with the assembler, or when a runtime with another queue kind
    is qualified.
 2. Write a backend descriptor: the queue kind, the capabilities, and the six mandatory operations
@@ -719,7 +720,7 @@ did before; between resident images there is no such difference.
 4. Build `hotswap/tests/hs_e2e.inc` with four bundles for the target and a small platform file
    (console, clock, `ht_open`). The test body is shared.
 
-Only the gfx1201 backends exist today. For the other seven targets the bundle format, the validator
+Only the gfx1201 backends exist today. For the other eight targets the bundle format, the validator
 and the tools are tested (`test_kbundle.py`, `test_hotswap_core.py`); their backends and hardware
 runs are open.
 
@@ -734,8 +735,8 @@ them. The SHA extensions are used when CPUID reports them.
 CPU-only (no GPU needed):
 
 ```sh
-python3 toolchain/verify/tests/test_amdgpu_verify.py     # verifier, 8 targets, every waiver and its neighbours
-python3 toolchain/verify/tests/test_kbundle.py           # bundle tool against llvm-mc, llvm-objdump and llc, 8 targets
+python3 toolchain/verify/tests/test_amdgpu_verify.py     # verifier, 9 targets, every waiver and its neighbours
+python3 toolchain/verify/tests/test_kbundle.py           # bundle tool against llvm-mc, llvm-objdump and llc, 9 targets
 python3 hotswap/tests/test_hotswap_core.py               # core: life cycle, planted violations, several threads
 make -C arch/gfx1201/tests/hotswap all verify            # test binary + bundles + receipts, static checks
 make -C arch/gfx1201/tests/hotswap test                  # Linux runtime against the device model

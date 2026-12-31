@@ -253,8 +253,8 @@ end Plasm.GpuVm
 namespace Plasm
 
 theorem target_bounds_signature :
-    (targets.map Target.name).Nodup ∧ targets.length = 8 ∧
-    (targets.flatMap Target.queues).length = 9 ∧
+    (targets.map Target.name).Nodup ∧ targets.length = 9 ∧
+    (targets.flatMap Target.queues).length = 10 ∧
     ∀ t ∈ targets, t.queues ≠ [] ∧ t.queues.Nodup ∧
       (t.wave = 32 ∨ t.wave = 64) ∧ t.wgMax = 1024 ∧
       0 < t.ldsUnit ∧ t.ldsUnit % 256 = 0 ∧ t.ldsUnit / 256 < 256 ∧

@@ -6,7 +6,7 @@ Plasm uses native x86-64 and AMD GPU assembly. On RDNA4 (`gfx1201`),
 Linux engines submit direct PM4 queues through `/dev/kfd`
 (`KFD_QUEUE_TYPE_COMPUTE = 0`). The UEFI images include a separate
 bare-metal driver for Navi 48. See the [target table](docs/VERIFICATION.md#targets-and-proof-boundaries)
-for queue types and coverage on all eight architectures.
+for queue types and coverage on all nine architectures.
 
 [Formal verification](docs/VERIFICATION.md) covers Lean contracts, selected
 assembly checks, finite CPU replay and fail-closed runtime changes. In the
@@ -71,8 +71,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 
 ```text
 plasm/
-├── Makefile                    # make verify | test-cpu | gfx1151 | clean (no GPU needed)
-├── formal/                     # Lean 4 contracts for eight GPU targets (coverage in docs/VERIFICATION.md)
+├── Makefile                    # make verify | test-cpu | gfx1151 | gfx1100 | gfx1103 | clean (no GPU needed)
+├── formal/                     # Lean 4 contracts for nine GPU targets (coverage in docs/VERIFICATION.md)
 ├── toolchain/
 │   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna4_gfx950.inc)
 │   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py), kernel bundle tool (kbundle.py)
@@ -85,7 +85,8 @@ plasm/
 │   │   ├── tests/              # smoke/, ktest/ (GPU kernel test runner), qwen4/ (kernel tests)
 │   │   └── bench/              # synthetic benchmarks
 │   ├── gfx1030/                # RDNA2, direct PM4
-│   ├── gfx1100/                # RDNA3, direct PM4 and Qwen4 translation
+│   ├── gfx1100/                # RDNA3 dGPU (RX 7900 XTX class), direct PM4 and Qwen4 translation from gfx1201
+│   ├── gfx1103/                # RDNA3 APU (Radeon 760M / 780M), gfx1100 port with GTT-only memory
 │   ├── gfx1201/                # RDNA4 (Radeon AI PRO R9700)
 │   │   ├── runtime/            # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver (kfd.asm, multi-GPU kfd_mgpu.asm)
 │   │   ├── engines/
@@ -102,7 +103,7 @@ plasm/
 │       ├── engines/qwen4ctx/   # QSA long-context, chunked-prefill & WMMA GEMM kernels
 │       ├── translate/          # gfx1201 -> gfx1151 source-to-source ISA kernel translator
 │       ├── tests/              # qwen4ctx/, p1/, p3/, ctx/ CPU and GPU verification
-│       └── tools/              # mkblob.py, build_qwen4.sh, serve/ (OpenAI HTTP front)
+│       └── tools/              # mkblob.py, build_qwen4.sh, serve/ (OpenAI-compatible HTTP server)
 ├── serving/                    # Arch- & model-agnostic zero-libc serving core (http_epoll, paged_kv, radix_tree, scheduler, OpenAI HTTP/SSE)
 ├── hotswap/                    # NASM registry, managed controller and fixture supervisors
 ├── baremetal/
@@ -121,7 +122,7 @@ plasm/
 
 ### Selected builds and CPU tests (no GPU needed)
 
-The eight-architecture build uses NASM 3.01, GNU binutils, GCC 14 or
+The nine-architecture build uses NASM 3.01, GNU binutils, GCC 14 or
 newer, Python 3 with NumPy and Jinja2, the HSA runtime development files
 and ROCm LLVM. The EFI drafter uses `-march=znver5`. The default AMD LLVM
 22 decoder cannot decode all gfx1250 instructions. This tested combination
@@ -180,6 +181,15 @@ make -C arch/gfx1201/engines/llama3 -j all verify
 The Qwen4-35B-A3B engine also runs on the Radeon 8060S iGPU, with context up to 1,048,576 tokens, chunked
 prefill and an OpenAI-style serve mode. It is a separate, opt-in build; see [arch/gfx1151/README.md](arch/gfx1151/README.md).
 
+### AMD Phoenix (`gfx1103`, RDNA 3 APU — Radeon 760M / 780M)
+The Qwen4 engine runs on the RDNA3 iGPU (GC 11.0.3) in Ryzen 7040/8040 systems.
+The port shares the gfx11.0 ISA and WMMA instructions with `gfx1100` and sizes
+the GTT-only runtime for the 12-CU Radeon 780M. Run `make gfx1103` to build it.
+`make verify-gfx1103` checks that native kernels decode identically on
+`gfx1100`, `gfx1101`, `gfx1102` and `gfx1103`. Both builds use ROCm LLVM.
+The [Docker build image](arch/gfx1103/tools/docker/) lets you build and test
+without installing ROCm on the host. See [arch/gfx1103/README.md](arch/gfx1103/README.md).
+
 ---
 
 ## Proposed `PLL` continual compiler
@@ -190,7 +200,7 @@ synthesis, verification and benchmarking loop. Sub-millisecond replacement
 is a design target.
 
 The assembly registry publishes immutable GPU kernel bundles. Its format
-covers eight targets. The replacement backends are specific to `gfx1201`.
+covers nine targets. The replacement backends are specific to `gfx1201`.
 [Linux device trials](docs/VERIFICATION_EVIDENCE.md) cover raw fixture
 replacement and managed execution of the resident golden copy. The managed
 images deny candidate promotion. The firmware tests use a device model
