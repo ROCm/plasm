@@ -103,7 +103,7 @@ def include_roots(path):
     p = path.resolve().parent
     top = None
     for q in [p, *p.parents]:
-        inc.append(q)
+        inc += [q, q / "kernels"]  # sources outside an engine's kernels directory include from it
         if (q / "toolchain" / "isa").is_dir():
             top = q
             break
