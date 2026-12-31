@@ -1,0 +1,21 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 1, Plan 2: plain layer 10 piece-by-piece (layers10 .. layers11), untouched full control
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+layers10 40 0 tp8-fp4-psiq-cut p1/cuts/layers10
+L10_01_wqkv 40 0 tp8-fp4-psiq-cut p1/cuts/L10_01_wqkv
+L10_02_wqb_kv 40 0 tp8-fp4-psiq-cut p1/cuts/L10_02_wqb_kv
+L10_03_attn 40 0 tp8-fp4-psiq-cut p1/cuts/L10_03_attn
+L10_04_woa 40 0 tp8-fp4-psiq-cut p1/cuts/L10_04_woa
+L10_05_wob 40 0 tp8-fp4-psiq-cut p1/cuts/L10_05_wob
+L10_06_ex1sent 40 0 tp8-fp4-psiq-cut p1/cuts/L10_06_ex1sent
+L10_07_ex1polled 40 0 tp8-fp4-psiq-cut p1/cuts/L10_07_ex1polled
+L10_08_ex1sum 40 0 tp8-fp4-psiq-cut p1/cuts/L10_08_ex1sum
+L10_09_router 40 0 tp8-fp4-psiq-cut p1/cuts/L10_09_router
+L10_10_experts_up 40 0 tp8-fp4-psiq-cut p1/cuts/L10_10_experts_up
+L10_11_experts_dn 40 0 tp8-fp4-psiq-cut p1/cuts/L10_11_experts_dn
+L10_12_ex2sent 40 0 tp8-fp4-psiq-cut p1/cuts/L10_12_ex2sent
+L10_13_ex2polled 40 0 tp8-fp4-psiq-cut p1/cuts/L10_13_ex2polled
+L10_14_ex2sum 40 0 tp8-fp4-psiq-cut p1/cuts/L10_14_ex2sum
+layers11 40 0 tp8-fp4-psiq-cut p1/cuts/layers11

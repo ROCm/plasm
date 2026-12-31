@@ -1,0 +1,19 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 3, Plan 3: Layer 10 WORK vs SYNC — ffnmix, x8, topk, shared, mix2, sink2, experts_up (nodrain)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+L10_26_router_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_26_router_done
+L10_27_ffnmix_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_27_ffnmix_done
+L10_28_x8_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_28_x8_polled
+L10_29_x8_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_29_x8_done
+L10_30_x8_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_30_x8_posted
+L10_31_scores_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_31_scores_polled
+L10_32_topk_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_32_topk_done
+L10_33_sh_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_33_sh_done
+L10_34_mix2_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_34_mix2_polled
+L10_35_mix2_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_35_mix2_done
+L10_36_sink2_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_36_sink2_polled
+L10_37_sink2_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_37_sink2_done
+L10_38_shared_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_38_shared_posted
+L10_39_up_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_39_up_posted

@@ -1,0 +1,15 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 2, Plan 4: Tail breakdown (16-wave head, draft_ctx, sampling) (run on A, 142K)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+layers40 40 0 tp8-fp4-psiq-cut p2/cuts/layers40
+head 40 0 tp8-fp4-psiq-cut p2/cuts/head
+t_ctx_proj 40 0 tp8-fp4-psiq-cut p2/cuts/t_ctx_proj
+t_ctx_norm 40 0 tp8-fp4-psiq-cut p2/cuts/t_ctx_norm
+t_ctx 40 0 tp8-fp4-psiq-cut p2/cuts/t_ctx
+t_s_x0pre 40 0 tp8-fp4-psiq-cut p2/cuts/t_s_x0pre
+t_s_x0 40 0 tp8-fp4-psiq-cut p2/cuts/t_s_x0
+t_s_p4 40 0 tp8-fp4-psiq-cut p2/cuts/t_s_p4
+t_s_end 40 0 tp8-fp4-psiq-cut p2/cuts/t_s_end
+t_both 40 0 tp8-fp4-psiq-cut p2/cuts/t_both

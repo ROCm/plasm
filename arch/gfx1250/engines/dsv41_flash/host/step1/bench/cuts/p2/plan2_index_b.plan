@@ -1,0 +1,21 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 2, Plan 2: Full-window candidate (L20) and REINDEX (L24, L36) layers (run on A, 142K, 600K)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+layers20 40 0 tp8-fp4-psiq-cut p2/cuts/layers20
+L20_wqb 40 0 tp8-fp4-psiq-cut p2/cuts/L20_wqb
+L20_score 40 0 tp8-fp4-psiq-cut p2/cuts/L20_score
+L20_index 40 0 tp8-fp4-psiq-cut p2/cuts/L20_index
+L20_attn 40 0 tp8-fp4-psiq-cut p2/cuts/L20_attn
+layers21 40 0 tp8-fp4-psiq-cut p2/cuts/layers21
+layers24 40 0 tp8-fp4-psiq-cut p2/cuts/layers24
+L24_wqb 40 0 tp8-fp4-psiq-cut p2/cuts/L24_wqb
+L24_index 40 0 tp8-fp4-psiq-cut p2/cuts/L24_index
+L24_attn 40 0 tp8-fp4-psiq-cut p2/cuts/L24_attn
+layers25 40 0 tp8-fp4-psiq-cut p2/cuts/layers25
+layers36 40 0 tp8-fp4-psiq-cut p2/cuts/layers36
+L36_wqb 40 0 tp8-fp4-psiq-cut p2/cuts/L36_wqb
+L36_index 40 0 tp8-fp4-psiq-cut p2/cuts/L36_index
+L36_attn 40 0 tp8-fp4-psiq-cut p2/cuts/L36_attn
+layers37 40 0 tp8-fp4-psiq-cut p2/cuts/layers37

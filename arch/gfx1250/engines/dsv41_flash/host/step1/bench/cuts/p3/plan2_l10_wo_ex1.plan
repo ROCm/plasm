@@ -1,0 +1,22 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 3, Plan 2: Layer 10 WORK vs SYNC — mix1, woa, wob, EX1, post1, router (nodrain + EX1 drain control)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+L10_11_attn_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_11_attn_posted
+L10_12_mix1_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_12_mix1_done
+L10_13_woa_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_13_woa_polled
+L10_14_woa_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_14_woa_done
+L10_15_woa_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_15_woa_posted
+L10_16_wob_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_16_wob_polled
+L10_17_wob_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_17_wob_done
+L10_18_ex1_sent 40 0 tp8-fp4-psiq-cut p3/cuts/L10_18_ex1_sent
+L10_18_ex1_sent_dr 40 0 tp8-fp4-psiq-cut p3/cuts/L10_18_ex1_sent_dr
+L10_19_sink1_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_19_sink1_polled
+L10_20_ex1_loads 40 0 tp8-fp4-psiq-cut p3/cuts/L10_20_ex1_loads
+L10_21_ex1_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_21_ex1_polled
+L10_22_ex1_sum 40 0 tp8-fp4-psiq-cut p3/cuts/L10_22_ex1_sum
+L10_23_post1_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_23_post1_done
+L10_24_post1_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_24_post1_posted
+L10_25_router_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_25_router_polled
+L10_26_router_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_26_router_done

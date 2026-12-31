@@ -1,0 +1,21 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 2, Plan 1: Half-window compressor index layers L2, L8, L14 (run on A, 142K, 600K)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+layers2 40 0 tp8-fp4-psiq-cut p2/cuts/layers2
+L2_wqb 40 0 tp8-fp4-psiq-cut p2/cuts/L2_wqb
+L2_score 40 0 tp8-fp4-psiq-cut p2/cuts/L2_score
+L2_index 40 0 tp8-fp4-psiq-cut p2/cuts/L2_index
+L2_attn 40 0 tp8-fp4-psiq-cut p2/cuts/L2_attn
+layers3 40 0 tp8-fp4-psiq-cut p2/cuts/layers3
+layers8 40 0 tp8-fp4-psiq-cut p2/cuts/layers8
+L8_wqb 40 0 tp8-fp4-psiq-cut p2/cuts/L8_wqb
+L8_index 40 0 tp8-fp4-psiq-cut p2/cuts/L8_index
+L8_attn 40 0 tp8-fp4-psiq-cut p2/cuts/L8_attn
+layers9 40 0 tp8-fp4-psiq-cut p2/cuts/layers9
+layers14 40 0 tp8-fp4-psiq-cut p2/cuts/layers14
+L14_wqb 40 0 tp8-fp4-psiq-cut p2/cuts/L14_wqb
+L14_index 40 0 tp8-fp4-psiq-cut p2/cuts/L14_index
+L14_attn 40 0 tp8-fp4-psiq-cut p2/cuts/L14_attn
+layers15 40 0 tp8-fp4-psiq-cut p2/cuts/layers15
