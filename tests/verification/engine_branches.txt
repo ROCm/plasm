@@ -228,4 +228,5 @@ arch/gfx950/engines/qwen4/main.asm kfd_sync js kfd_batch_abort
 arch/gfx950/engines/qwen4/pf_c1.inc kfd_sync js .err
 arch/gfx950/engines/qwen4/pf_c1.inc kfd_sync js .pf_df_err
 arch/gfx950/engines/qwen4/pf_c1.inc kfd_sync js .err
+arch/gfx950/engines/qwen4-mega/main.asm kfd_sync js .stuck
 arch/gfx950/bench/dispatch_bench.asm kfd_sync js kfd_batch_abort
