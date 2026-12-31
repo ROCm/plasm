@@ -43,6 +43,13 @@ arch/gfx1201/engines/dense/test_kernels.asm kfd_dispatch js .e15
 arch/gfx1201/engines/dense/test_kernels.asm kfd_dispatch js .e16
 arch/gfx1201/engines/dense/test_kernels.asm kfd_dispatch js .e17
 arch/gfx1201/engines/dense/test_kernels.asm kfd_dispatch js .e18
+arch/gfx1201/engines/inkling2/main.asm kfd_sync js .e_sync
+arch/gfx1201/engines/inkling2/main.asm kfd_sync js .e_sync
+arch/gfx1201/engines/inkling2/main.asm kfd_sync js .e_sync
+arch/gfx1201/engines/inkling2/main.asm kfd_sync js .e_sync
+arch/gfx1201/engines/inkling2/main.asm kfd_sync js .e_sync
+arch/gfx1201/engines/inkling2/main.asm kfd_sync js .bs_e_sync
+arch/gfx1201/engines/inkling2/main.asm kfd_sync js .bs_e_sync
 arch/gfx1201/engines/llama3/llama3_decode.asm kfd_mgpu_sync_all js .sync_error
 arch/gfx1201/engines/llama3/test_allreduce.asm kfd_mgpu_sync_all jnz runtime_error
 arch/gfx1201/engines/llama3/test_allreduce.asm kfd_mgpu_sync_all jnz runtime_error

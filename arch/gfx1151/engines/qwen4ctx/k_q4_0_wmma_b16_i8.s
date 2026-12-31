@@ -32,14 +32,57 @@
     v_wmma_i32_16x16x16_iu8 v[32:39], v[40:43], v[48:51], 0 neg_lo:[1,1,0]
     v_wmma_i32_16x16x16_iu8 v[32:39], v[44:47], v[52:55], v[32:39] neg_lo:[1,1,0]
 
-    // D11 row = 2*r + half -> load (d_x, s_x) pair at 2048 + kb*128 + half*8 + r*16
+    // Interleaved even/odd (d_x, s_x) LDS layout: 4x ds_load_b128 into dead v[40:55]
+    // overlapped with all 8 i32->f32 converts (1 LDS wait instead of 8 serial waits)
+    ds_load_b128 v[40:43], v3 offset:(\kb * 128 + 0)
+    ds_load_b128 v[44:47], v3 offset:(\kb * 128 + 16)
+    ds_load_b128 v[48:51], v3 offset:(\kb * 128 + 32)
+    ds_load_b128 v[52:55], v3 offset:(\kb * 128 + 48)
+    v_mov_b32_e32 v61, v60
     .irp r, 0, 1, 2, 3, 4, 5, 6, 7
-        ds_load_b64 v[56:57], v3 offset:(\kb * 128 + \r * 16)
-        s_waitcnt lgkmcnt(0)
-        v_cvt_f32_i32_e32 v61, v[32 + \r]
-        v_mul_f32_e32     v61, v56, v61
-        v_fmac_f32_e32    v61, s27, v57
-        v_fmac_f32_e32    v[8 + \r], v60, v61
+        v_cvt_f32_i32_e32 v[32 + \r], v[32 + \r]
+    .endr
+    s_waitcnt lgkmcnt(0)
+    .irp r, 0, 1, 2, 3, 4, 5, 6, 7
+        v_mul_f32_e32  v[32 + \r], v[40 + \r * 2], v[32 + \r]
+        v_fmac_f32_e32 v[32 + \r], s27, v[41 + \r * 2]
+    .endr
+    .irp r, 0, 2, 4, 6
+        v_dual_fmac_f32 v[8 + \r], v60, v[32 + \r] :: v_dual_fmac_f32 v[9 + \r], v61, v[33 + \r]
+    .endr
+.endm
+
+// Specialized B<=8 step: half 0 holds {0,2,4,6}, half 1 holds {1,3,5,7} in v[8..11],
+// so tokens 8..15 (r=4..7) are unused and skipped.
+.macro WMMA_Q4_STEP_B8 kb, v_dw, v_qs, wait_vm
+    ds_load_b128 v[40:43], v2 offset:(\kb * 256)
+    ds_load_b128 v[44:47], v2 offset:(1024 + \kb * 256)
+    s_waitcnt vmcnt(\wait_vm)
+
+    .irp j, 0, 1, 2, 3
+        v_and_b32_e32     v[48 + \j], s26, v[\v_qs + \j]
+        v_lshrrev_b32_e32 v[52 + \j], 4, v[\v_qs + \j]
+        v_and_b32_e32     v[52 + \j], s26, v[52 + \j]
+    .endr
+    v_cvt_f32_f16_e32 v60, v\v_dw
+    s_waitcnt lgkmcnt(0)
+
+    v_wmma_i32_16x16x16_iu8 v[32:39], v[40:43], v[48:51], 0 neg_lo:[1,1,0]
+    v_wmma_i32_16x16x16_iu8 v[32:39], v[44:47], v[52:55], v[32:39] neg_lo:[1,1,0]
+
+    ds_load_b128 v[40:43], v3 offset:(\kb * 128 + 0)
+    ds_load_b128 v[44:47], v3 offset:(\kb * 128 + 16)
+    v_mov_b32_e32 v61, v60
+    .irp r, 0, 1, 2, 3
+        v_cvt_f32_i32_e32 v[32 + \r], v[32 + \r]
+    .endr
+    s_waitcnt lgkmcnt(0)
+    .irp r, 0, 1, 2, 3
+        v_mul_f32_e32  v[32 + \r], v[40 + \r * 2], v[32 + \r]
+        v_fmac_f32_e32 v[32 + \r], s27, v[41 + \r * 2]
+    .endr
+    .irp r, 0, 2
+        v_dual_fmac_f32 v[8 + \r], v60, v[32 + \r] :: v_dual_fmac_f32 v[9 + \r], v61, v[33 + \r]
     .endr
 .endm
 
@@ -49,6 +92,8 @@ k_q4_0_wmma_b16_i8:
     s_waitcnt lgkmcnt(0)
 
     s_mov_b32 s21, s14                      // n_tok
+    s_cmp_eq_u32 s21, 0
+    s_cbranch_scc1 .Ldone
     s_sub_u32 s22, s21, 1                   // n_tok - 1
 
     v_lshrrev_b32_e32 v55, 5, v0
@@ -60,6 +105,8 @@ k_q4_0_wmma_b16_i8:
     s_lshr_b32 s16, s11, 5
     s_mul_i32  s16, s16, 18                 // w_row_stride
     s_lshr_b32 s17, s11, 7                  // k_iters = K / 128
+    s_cmp_eq_u32 s17, 0
+    s_cbranch_scc1 .Ldone
 
     s_mul_i32  s28, s15, s16
     s_add_u32  s6, s6, s28
@@ -76,8 +123,8 @@ k_q4_0_wmma_b16_i8:
     v_lshrrev_b32_e32 v17, 4, v54           // half (0 or 1)
 
     v_lshlrev_b32_e32 v2, 4, v55            // col * 16 (16B-aligned A load, replicated)
-    v_lshlrev_b32_e32 v3, 3, v17            // half * 8
-    v_add_nc_u32_e32  v3, 2048, v3          // 2048 + half * 8 (step +16 per r)
+    v_lshlrev_b32_e32 v3, 6, v17            // half * 64 (interleaved even/odd d_x, s_x)
+    v_add_nc_u32_e32  v3, 2048, v3          // 2048 + half * 64 (4x ds_load_b128)
 
     v_mul_lo_u32 v4, v55, s16               // w_d_off (replicated)
     v_add_nc_u32_e32 v5, 2, v4              // w_q_off (all 16B qs)
@@ -102,21 +149,28 @@ k_q4_0_wmma_b16_i8:
     v_lshlrev_b32_e32 v19, 4, v54
     v_add_nc_u32_e32 v1, v1, v19
 
-    // Cooperative X (d_x, s_x) load addressing (clamped tok_d)
+    // Cooperative X (d_x, s_x) load addressing (clamped tok_d; even/odd half-interleaved LDS)
     v_lshrrev_b32_e32 v54, 2, v0
     v_min_u32_e32 v19, s22, v54
     v_and_b32_e32 v55, 3, v0
     v_mul_lo_u32 v7, v19, s13
     v_mul_lo_u32 v19, v55, 40
     v_add_nc_u32_e32 v7, v7, v19
-    v_lshlrev_b32_e32 v16, 7, v55
-    v_lshlrev_b32_e32 v19, 3, v54
-    v_add_nc_u32_e32 v16, v16, v19
-    v_add_nc_u32_e32 v16, 2048, v16
+    v_lshlrev_b32_e32 v16, 7, v55           // kb_d * 128
+    v_and_b32_e32     v19, 1, v54
+    v_lshlrev_b32_e32 v19, 6, v19           // (tok_d & 1) * 64
+    v_add_nc_u32_e32  v16, v16, v19
+    v_lshrrev_b32_e32 v19, 1, v54
+    v_lshlrev_b32_e32 v19, 3, v19           // (tok_d >> 1) * 8
+    v_add_nc_u32_e32  v16, v16, v19
+    v_add_nc_u32_e32  v16, 2048, v16
 
     .irp r, 8, 9, 10, 11, 12, 13, 14, 15
         v_mov_b32_e32 v\r, 0
     .endr
+
+    s_cmp_le_u32 s21, 8
+    s_cbranch_scc1 .Lk_loop_b8
 
 .Lk_loop:
     global_load_b128 v[48:51], v6, s[8:9]
@@ -159,7 +213,54 @@ k_q4_0_wmma_b16_i8:
     s_add_u32 s18, s18, 1
     s_cmp_lt_u32 s18, s17
     s_cbranch_scc1 .Lk_loop
+    s_branch .Lepi
 
+.Lk_loop_b8:
+    s_cmp_lt_u32 s14, 2
+    s_cbranch_scc0 .Lno_x_ld_b8
+    global_load_b128 v[48:51], v6, s[8:9]
+    s_cmp_eq_u32 s14, 0
+    s_cbranch_scc0 .Lno_x_ld_b8
+    global_load_b64 v[52:53], v7, s[8:9]
+.Lno_x_ld_b8:
+
+    global_load_u16  v20, v4, s[6:7] offset:0
+    global_load_b128 v[24:27], v5, s[6:7] offset:0
+    global_load_u16  v21, v4, s[6:7] offset:18
+    global_load_b128 v[28:31], v5, s[6:7] offset:18
+    global_load_u16  v22, v4, s[6:7] offset:36
+    global_load_b128 v[64:67], v5, s[6:7] offset:36
+    global_load_u16  v23, v4, s[6:7] offset:54
+    global_load_b128 v[68:71], v5, s[6:7] offset:54
+
+    s_waitcnt vmcnt(8)
+    s_cmp_lt_u32 s14, 2
+    s_cbranch_scc0 .Lno_x_st_b8
+    ds_store_b128 v1, v[48:51]
+    s_cmp_eq_u32 s14, 0
+    s_cbranch_scc0 .Lno_x_st_b8
+    ds_store_b64 v16, v[52:53]
+.Lno_x_st_b8:
+    s_waitcnt lgkmcnt(0)
+    s_barrier
+
+    WMMA_Q4_STEP_B8 0, 20, 24, 6
+    WMMA_Q4_STEP_B8 1, 21, 28, 4
+    WMMA_Q4_STEP_B8 2, 22, 64, 2
+    WMMA_Q4_STEP_B8 3, 23, 68, 0
+
+    s_barrier
+
+    s_add_u32  s6, s6, s19
+    s_addc_u32 s7, s7, 0
+    s_add_u32  s8, s8, s20
+    s_addc_u32 s9, s9, 0
+
+    s_add_u32 s18, s18, 1
+    s_cmp_lt_u32 s18, s17
+    s_cbranch_scc1 .Lk_loop_b8
+
+.Lepi:
     // Predicated coalesced store Y[2*r + half, row_base + col]
     v_and_b32_e32 v54, 31, v0
     v_and_b32_e32 v55, 15, v54
@@ -188,6 +289,7 @@ k_q4_0_wmma_b16_i8:
         .endif
     .endr
 
+.Ldone:
     s_endpgm
 .size k_q4_0_wmma_b16_i8, .-k_q4_0_wmma_b16_i8
 

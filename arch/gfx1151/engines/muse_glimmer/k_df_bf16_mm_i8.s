@@ -48,6 +48,8 @@ k_df_bf16_mm_i8:
     s_mov_b32 s13, s2                       // nb
 
     s_lshl_b32 s12, s12, 5                  // b_base = bt * 32
+    s_cmp_lt_u32 s12, s11
+    s_cbranch_scc0 .Ldone
     s_sub_u32 s15, s11, s12
     s_cmp_lt_u32 s15, 32
     s_cbranch_scc1 .Lbcnt_ok

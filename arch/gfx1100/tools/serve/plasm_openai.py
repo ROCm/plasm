@@ -310,18 +310,34 @@ class App:
         room = self.eng.max_total - len(ids)
         if room <= 0:
             raise ContextLengthExceeded(self.eng.max_total, len(ids), chat)
-        mt = body.get("max_completion_tokens", body.get("max_tokens"))
+        stream_opts = body.get("stream_options")
+        if stream_opts is not None and not isinstance(stream_opts, dict):
+            raise BadRequest("stream_options must be an object or null")
+        mt = body.get("max_completion_tokens")
+        if mt is None:
+            mt = body.get("max_tokens")
         if mt is None:
             mt = room
-        if not isinstance(mt, int) or mt < 1:
+        if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
             raise BadRequest("max_tokens must be a positive integer")
         if len(ids) + mt > self.eng.max_total:
             param = "max_completion_tokens" if body.get("max_completion_tokens") is not None else "max_tokens"
             raise ContextLengthExceeded(self.eng.max_total, len(ids), chat, param, mt)
-        stop = body.get("stop") or []
-        if isinstance(stop, str):
-            stop = [stop]
-        return ids, mt, [s for s in stop if s]
+        st_raw = body.get("stop")
+        if st_raw is None:
+            stops = []
+        elif isinstance(st_raw, str):
+            stops = [st_raw] if st_raw else []
+        elif isinstance(st_raw, list):
+            stops = []
+            for x in st_raw:
+                if not isinstance(x, str):
+                    raise BadRequest("stop entries must be strings")
+                if x:
+                    stops.append(x)
+        else:
+            raise BadRequest("stop must be a string or list of strings")
+        return ids, mt, stops
 
     def run(self, ids, mt, stop):
         """Yields text deltas; returns (finish_reason, n_tokens, timings) via StopIteration value."""
@@ -433,11 +449,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.err(404, "not found")
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n) or b"{}")
+            if n < 0 or n > 64 * 1024 * 1024:
+                raise BadRequest("request body size out of bounds")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
             ids, mt, stop = self.app.prepare(body, chat)
-        except (BadRequest, ValueError) as e:
+        except (BadRequest, ValueError, UnicodeDecodeError) as e:
             return self.err(400, e)
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
@@ -485,9 +504,10 @@ class Handler(BaseHTTPRequestHandler):
                 finish, ntok, timings = si.value
             except RuntimeError as e:
                 ev({"error": {"message": str(e), "type": "server_error"}})
-                ev_done = b"data: [DONE]\n\n"
                 if alive[0]:
-                    self.wfile.write(ev_done)
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
                 return
             ev(chunk({}, finish))
             if (body.get("stream_options") or {}).get("include_usage", True):

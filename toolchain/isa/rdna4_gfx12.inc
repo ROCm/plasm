@@ -369,6 +369,10 @@
     dd (0x7C220000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
 %endmacro
 
+%macro R4_V_CMP_EQ_F32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 == vsrc1)
+    dd (0x7C240000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
 %macro R4_V_CMP_GT_F32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 > vsrc1)
     dd (0x7C280000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
 %endmacro

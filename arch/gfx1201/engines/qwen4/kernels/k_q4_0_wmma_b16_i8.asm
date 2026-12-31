@@ -69,55 +69,43 @@ bits 64
     R4_S_WAIT_DSCNT      0
 
     R4_V_WMMA_I32_16X16X16_I8 32, R_VSRC(40), R_VSRC(44), R_IMM(0)
-    R4_DS_LOAD_B128      48, 3, ((%1) * 128 + 0)
     R4_V_WMMA_I32_16X16X16_I8 32, R_VSRC(42), R_VSRC(46), R_VSRC(32)
-    R4_DS_LOAD_B128      56, 3, ((%1) * 128 + 16)
 
-    R4_S_WAIT_DSCNT      1
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(32)
-    R4_V_MUL_F32_E32     53, R_VSRC(48), 53
-    R4_V_FMAC_F32_E32    53, 27, 49
-    R4_V_FMAC_F32_E32    8,  R_VSRC(52), 53
-
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(33)
-    R4_V_MUL_F32_E32     53, R_VSRC(50), 53
-    R4_V_FMAC_F32_E32    53, 27, 51
-    R4_V_FMAC_F32_E32    9,  R_VSRC(52), 53
-
+    R4_DS_LOAD_B128      40, 3, ((%1) * 128 + 0)
+    R4_DS_LOAD_B128      44, 3, ((%1) * 128 + 16)
     R4_DS_LOAD_B128      48, 3, ((%1) * 128 + 32)
-    R4_S_WAIT_DSCNT      1
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(34)
-    R4_V_MUL_F32_E32     53, R_VSRC(56), 53
-    R4_V_FMAC_F32_E32    53, 27, 57
-    R4_V_FMAC_F32_E32    10, R_VSRC(52), 53
-
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(35)
-    R4_V_MUL_F32_E32     53, R_VSRC(58), 53
-    R4_V_FMAC_F32_E32    53, 27, 59
-    R4_V_FMAC_F32_E32    11, R_VSRC(52), 53
-
     R4_DS_LOAD_B128      56, 3, ((%1) * 128 + 48)
-    R4_S_WAIT_DSCNT      1
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(36)
-    R4_V_MUL_F32_E32     53, R_VSRC(48), 53
-    R4_V_FMAC_F32_E32    53, 27, 49
-    R4_V_FMAC_F32_E32    12, R_VSRC(52), 53
-
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(37)
-    R4_V_MUL_F32_E32     53, R_VSRC(50), 53
-    R4_V_FMAC_F32_E32    53, 27, 51
-    R4_V_FMAC_F32_E32    13, R_VSRC(52), 53
-
+%assign _r 0
+%rep 8
+    R4_V_CVT_F32_I32_E32 (32 + _r), R_VSRC(32 + _r)
+%assign _r (_r + 1)
+%endrep
     R4_S_WAIT_DSCNT      0
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(38)
-    R4_V_MUL_F32_E32     53, R_VSRC(56), 53
-    R4_V_FMAC_F32_E32    53, 27, 57
-    R4_V_FMAC_F32_E32    14, R_VSRC(52), 53
 
-    R4_V_CVT_F32_I32_E32 53, R_VSRC(39)
-    R4_V_MUL_F32_E32     53, R_VSRC(58), 53
-    R4_V_FMAC_F32_E32    53, 27, 59
-    R4_V_FMAC_F32_E32    15, R_VSRC(52), 53
+    R4_V_MUL_F32_E32     32, R_VSRC(40), 32
+    R4_V_FMAC_F32_E32    32, 27, 41
+    R4_V_FMAC_F32_E32    8,  R_VSRC(52), 32
+    R4_V_MUL_F32_E32     33, R_VSRC(42), 33
+    R4_V_FMAC_F32_E32    33, 27, 43
+    R4_V_FMAC_F32_E32    9,  R_VSRC(52), 33
+    R4_V_MUL_F32_E32     34, R_VSRC(44), 34
+    R4_V_FMAC_F32_E32    34, 27, 45
+    R4_V_FMAC_F32_E32    10, R_VSRC(52), 34
+    R4_V_MUL_F32_E32     35, R_VSRC(46), 35
+    R4_V_FMAC_F32_E32    35, 27, 47
+    R4_V_FMAC_F32_E32    11, R_VSRC(52), 35
+    R4_V_MUL_F32_E32     36, R_VSRC(48), 36
+    R4_V_FMAC_F32_E32    36, 27, 49
+    R4_V_FMAC_F32_E32    12, R_VSRC(52), 36
+    R4_V_MUL_F32_E32     37, R_VSRC(50), 37
+    R4_V_FMAC_F32_E32    37, 27, 51
+    R4_V_FMAC_F32_E32    13, R_VSRC(52), 37
+    R4_V_MUL_F32_E32     38, R_VSRC(56), 38
+    R4_V_FMAC_F32_E32    38, 27, 57
+    R4_V_FMAC_F32_E32    14, R_VSRC(52), 38
+    R4_V_MUL_F32_E32     39, R_VSRC(58), 39
+    R4_V_FMAC_F32_E32    39, 27, 59
+    R4_V_FMAC_F32_E32    15, R_VSRC(52), 39
 %endmacro
 
 RDNA4_KERNEL_DESC 256, 48, 2560, 60, 0, 0x80
@@ -129,6 +117,8 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     R4_S_MOV_B32         21, 14                     ; s21 = n_tok (save)
+    R4_S_CMP_EQ_U32      21, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .done
     R4_S_SUB_CO_U32      22, 21, R_IMM(1)           ; s22 = n_tok - 1
 
     R4_V_LSHRREV_B32_E32 55, R_IMM(5), 0
@@ -140,6 +130,8 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        16, 11, R_IMM(5)
     R4_S_MUL_I32         16, 16, R_IMM(18)          ; w_row_stride
     R4_S_LSHR_B32        17, 11, R_IMM(7)           ; k_iters = K / 128
+    R4_S_CMP_EQ_U32      17, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .done
 
     R4_S_MUL_I32         28, 15, 16
     R4_S_ADD_CO_U32      6, 6, 28
@@ -278,4 +270,5 @@ times (256 - 64) db 0
 %assign _r (_r + 1)
 %endrep
 
+.done:
     R4_S_ENDPGM

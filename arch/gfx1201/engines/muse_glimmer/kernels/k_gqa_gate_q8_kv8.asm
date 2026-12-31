@@ -5,7 +5,7 @@
 ; Continuous-Batching Multi-Slot GQA SDPA (32 Q / 2 KV, HD=128, Sushi 8.5-bit KV8)
 ; + SWA-2048 Ring / Global Full Causal + Sigmoid Output Gate + inline Q8_1.
 ;
-; Used on gfx1151 decode/verify path when g_wmma_i8 == 1 (100% mechanically
+; Used on gfx1151 decode/verify path when g_kv8 == 1 (100% mechanically
 ; translatable to gfx1151 via arch/gfx1151/translate/build_kernels.sh).
 ; Reads 272 B/pos (vs 512 B/pos FP16):
 ;   - 4x coalesced 32B global_load_u8 for K_u8 and V_u8 (128 B each)

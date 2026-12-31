@@ -342,7 +342,7 @@ g_sampled_inline: resd 1        ; 1 => muse_forward_cb already sampled multi-row
 cli_no_dflash:  resd 1          ; 1 if --no-dflash passed
 global g_wmma_i8
 global g_kv8
-g_wmma_i8:      resd 1          ; 1 if --wmma-i8 or PLASM_WMMA_I8=1
+g_wmma_i8:      resd 1          ; 0 = FP16 default, 1 = --wmma-i8, 2 = --wmma-i8-decode
 g_kv8:          resd 1          ; 1 if --kv8 or PLASM_KV8=1 (orthogonal 8.5-bit KV cache)
 df_inp_ids:     resd DF_BLOCK_SIZE
 df_draft_ids:   resd DF_N_DRAFT
@@ -3984,6 +3984,7 @@ run_cb_server:
     cmp r10d,MG_TOK_EOT
     je .bdf_finish_slot
 
+    mov [rbp+CBSlot.last_tok],r10d
     mov edi,[rbp+CBSlot.req_id]
     mov esi,r10d
     push rbx
@@ -3997,7 +3998,6 @@ run_cb_server:
     pop rbx
 
     inc dword [rbp+CBSlot.emitted]
-    mov [rbp+CBSlot.last_tok],r10d
     mov eax,[rbp+CBSlot.emitted]
     cmp eax,[rbp+CBSlot.max_new]
     jae .bdf_finish_slot
@@ -4174,6 +4174,7 @@ run_cb_server:
     cmp r10d,MG_TOK_EOT
     je .df_finish_solo
 
+    mov [rbp+CBSlot.last_tok],r10d
     mov edi,[rbp+CBSlot.req_id]
     mov esi,r10d
     sub rsp,8
@@ -4187,7 +4188,6 @@ run_cb_server:
     lea rsp,[rsp+8]
 
     inc dword [rbp+CBSlot.emitted]
-    mov [rbp+CBSlot.last_tok],r10d
     mov eax,[rbp+CBSlot.emitted]
     cmp eax,[rbp+CBSlot.max_new]
     jae .df_finish_solo
@@ -4524,6 +4524,7 @@ run_cb_server:
 .no_margin:
 %endif
     ; Emit token
+    mov [rbp+CBSlot.last_tok],r10d
     mov edi,[rbp+CBSlot.req_id]
     mov esi,r10d
     push rbx
@@ -4533,7 +4534,6 @@ run_cb_server:
     pop rbx
 
     inc dword [rbp+CBSlot.emitted]
-    mov [rbp+CBSlot.last_tok],r10d
     mov dword [rbp+CBSlot.state],SLOT_DECODE
 
     ; Check max_new or context limit
