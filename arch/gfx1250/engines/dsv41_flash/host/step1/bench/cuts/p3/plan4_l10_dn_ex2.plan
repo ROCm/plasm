@@ -1,0 +1,17 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 3, Plan 4: Layer 10 WORK vs SYNC — experts_dn, EX2, post2, layers11 (nodrain + EX2 drain control)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+L10_39_up_posted 40 0 tp8-fp4-psiq-cut p3/cuts/L10_39_up_posted
+L10_40_mid_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_40_mid_polled
+L10_41_shact_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_41_shact_polled
+L10_42_dn_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_42_dn_done
+L10_43_ex2_sent 40 0 tp8-fp4-psiq-cut p3/cuts/L10_43_ex2_sent
+L10_43_ex2_sent_dr 40 0 tp8-fp4-psiq-cut p3/cuts/L10_43_ex2_sent_dr
+L10_44_sink2_wait 40 0 tp8-fp4-psiq-cut p3/cuts/L10_44_sink2_wait
+L10_45_ex2_loads 40 0 tp8-fp4-psiq-cut p3/cuts/L10_45_ex2_loads
+L10_46_ex2_polled 40 0 tp8-fp4-psiq-cut p3/cuts/L10_46_ex2_polled
+L10_47_ex2_sum 40 0 tp8-fp4-psiq-cut p3/cuts/L10_47_ex2_sum
+L10_48_post2_done 40 0 tp8-fp4-psiq-cut p3/cuts/L10_48_post2_done
+layers11 40 0 tp8-fp4-psiq-cut p3/cuts/layers11

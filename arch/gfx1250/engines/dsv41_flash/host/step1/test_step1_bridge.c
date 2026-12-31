@@ -37,14 +37,42 @@ typedef struct {
     C1Outputs outh;
     Step1WtDesc wt_desc;
     Step1HiDesc hndesc;
+#if STEP1_TP == 8
+    uint8_t  mid8[384 * 16 * C1_FFN_PAD], qr8[C1_T * 1280], ypart[256 * C1_T * 32 * 4], y8[C1_T * 2048];
+#else
     uint8_t  mid8[36 * 6 * 18 * 72], qr8[24576 + 40 * 6 * 64], ypart[6 * 16 * 8 * 256], y8[32768 + 4 * 6 * 16 * 64];
+#endif
+    /* Bank 1 mirror for overlap prep unit tests */
+    uint8_t  cnt_b1[C1_CNT_BYTES];
+    uint8_t  ss_b1[STEP1_BR_SS_BYTES];
+    uint8_t  tcom_b1[STEP1_BR_TCOM_BYTES];
+    int64_t  mbest_b1[STEP1_BR_MBEST_N];
+    uint8_t  fp_b1[64], tp_b1[64];
+    uint32_t tids_b1[6], dids_b1[5];
+    uint32_t sparam_b1[STEP1_BR_SPARAM_F32];
+    int64_t  snap_b1[6][4];
+    int32_t  kmeta_b1[24], kvw_b1[6], ctx_kvw_b1[6], ibound1_b1[6], ibound2_b1[6];
+    int32_t  cplan1_b1[STEP1_BR_PLAN_CAP * 4], cplan2_b1[STEP1_BR_PLAN_CAP * 4];
+    int32_t  wplan1_b1[STEP1_BR_PLAN_CAP * 4], wplan2_b1[STEP1_BR_PLAN_CAP * 4];
+    int64_t  rpos_b1[6];
+    float    ctx_rcos_b1[6 * 32], ctx_rsin_b1[6 * 32];
+    Step1WtDesc wt_desc_b1;
 } MockRankMem;
 
 typedef struct {
     MockRankMem rk[4];
     int32_t     last_rot[4];
     int32_t     last_draft_rot[4];
+    uint64_t    last_fp[4], last_tp[4], last_cnt[4], last_wt[4];
     uint64_t    put_calls, put_bytes, btab_put_bytes, zero_calls;
+    uint64_t    prep_put_bytes, prep_zero_calls;
+    int         in_prep;
+    int         simulate_early_prep;
+    int         suppress_early;
+    int         verify_disjoint_bank;
+    int         fail_sync_after_prep;
+    int         fail_prep_put;
+    Step1ServeBridge *bridge_ref;
     uint32_t    force_acc;       /* 1..6 */
     int         use_cls;
     int         cls[4];
@@ -57,15 +85,21 @@ typedef struct {
 static int m_zero(void *vc, int r, uint64_t va, size_t n) {
     MockCtx *m = (MockCtx *)vc;
     (void)r;
-    m->zero_calls++;
+    if (m->in_prep) m->prep_zero_calls++;
+    else m->zero_calls++;
     memset((void *)(uintptr_t)va, 0, n);
     return 0;
 }
 
 static int m_put(void *vc, int r, uint64_t va, const void *src, size_t n) {
     MockCtx *m = (MockCtx *)vc;
-    m->put_calls++;
-    m->put_bytes += n;
+    if (m->in_prep) {
+        if (r == 2 && m->fail_prep_put) { m->fail_prep_put = 0; return -1; }
+        m->prep_put_bytes += n;
+    } else {
+        m->put_calls++;
+        m->put_bytes += n;
+    }
     const uint64_t bt0 = (uint64_t)(uintptr_t)m->rk[r].btab;
     if (va >= bt0 && va < bt0 + sizeof(m->rk[r].btab)) {
         assert((va - bt0) + n <= sizeof(m->rk[r].btab));
@@ -83,13 +117,20 @@ static int m_get(void *vc, int r, void *dst, uint64_t va, size_t n) {
 
 static int m_enq(void *vc, int r, const C1Args *a, int is_draft) {
     MockCtx *m = (MockCtx *)vc;
-    if (is_draft) m->last_draft_rot[r] = a->rot;
-    else m->last_rot[r] = a->rot;
+    if (is_draft) {
+        m->last_draft_rot[r] = a->rot;
+    } else {
+        m->last_rot[r] = a->rot;
+        m->last_fp[r]  = a->fp;
+        m->last_tp[r]  = a->tp;
+        m->last_cnt[r] = a->cnt;
+    }
     return 0;
 }
 
 static int m_enq_wt(void *vc, int r, uint64_t wt_va) {
-    (void)vc; (void)r; (void)wt_va;
+    MockCtx *m = (MockCtx *)vc;
+    m->last_wt[r] = wt_va;
     return 0;
 }
 
@@ -98,10 +139,13 @@ static int m_sync(void *vc) {
     const uint32_t acc = m->force_acc ? m->force_acc : 3u;
     for (int r = 0; r < 4; ++r) {
         MockRankMem *k = &m->rk[r];
-        const uint32_t os = k->sparam[C1_OUT_SLOT_ROW * 8 + STEP1_BR_OUT_SLOT_WORD] & 1u;
+        const int is_b1 = (m->last_fp[r] == (uint64_t)(uintptr_t)k->fp_b1);
+        const uint32_t *sp = is_b1 ? k->sparam_b1 : k->sparam;
+        const uint32_t *ti = is_b1 ? k->tids_b1 : k->tids;
+        const uint32_t os = sp[C1_OUT_SLOT_ROW * 8 + STEP1_BR_OUT_SLOT_WORD] & 1u;
         const int32_t accepted = (int32_t)(acc - 1u);
         for (int i = 0; i < 6; ++i)
-            k->outsl.out[os][0][i] = (i < accepted) ? (int32_t)k->tids[i + 1] : (i == accepted ? 42 + i : -1);
+            k->outsl.out[os][0][i] = (i < accepted) ? (int32_t)ti[i + 1] : (i == accepted ? 42 + i : -1);
         k->outsl.verdict[os][0][0] = accepted;
         k->outsl.verdict[os][1][0] = 5 - accepted;
         k->outsl.verdict[os][2][0] = accepted;
@@ -109,7 +153,7 @@ static int m_sync(void *vc) {
         for (int i = 0; i < 5; ++i) k->mids[i] = 100 + i;
         k->tpep[0] += 2;
         uint32_t *lite = (uint32_t *)(void *)(k->recv + C1_STOP_OFF + STEP1_BR_LITE_PAD);
-        int64_t  *ex   = (int64_t  *)(void *)(k->tcom + STEP1_BR_TCOM_EXIT_OFF);
+        int64_t  *ex   = (int64_t  *)(void *)((is_b1 ? k->tcom_b1 : k->tcom) + STEP1_BR_TCOM_EXIT_OFF);
         uint32_t span = 180000u;
         if (m->use_probe_best) {
             span = (m->last_rot[r] == m->probe_best[r]) ? 140000u : 200000u + 4000u * (uint32_t)(m->last_rot[r] & 3);
@@ -125,7 +169,42 @@ static int m_sync(void *vc) {
             ex[i] = (1ll << 32) + (int64_t)(uint32_t)(lt + span + i);
         }
     }
+    if (m->simulate_early_prep && m->bridge_ref && !m->suppress_early) {
+        Step1ServeBridge *b = m->bridge_ref;
+        const uint32_t cb = b->cur_bank & 1u;
+        const uint32_t os = b->out_slot & 1u;
+        /* Snapshot active bank + active outh slot on rank 0 before prep_early to prove zero clobber */
+        uint8_t snap_cnt[C1_CNT_BYTES];
+        uint32_t snap_sp[STEP1_BR_SPARAM_F32];
+        int32_t snap_out[6], snap_v[3];
+        if (m->verify_disjoint_bank) {
+            memcpy(snap_cnt, cb ? m->rk[0].cnt_b1 : m->rk[0].cnt, sizeof(snap_cnt));
+            memcpy(snap_sp, cb ? m->rk[0].sparam_b1 : m->rk[0].sparam, sizeof(snap_sp));
+            memcpy(snap_out, m->rk[0].outh.out[os][0], sizeof(snap_out));
+            for (int kk = 0; kk < 3; ++kk) snap_v[kk] = m->rk[0].outh.verdict[os][kk][0];
+        }
+        int32_t etok[6];
+        const int en = step1_bridge_early_look(b, etok);
+        if (en > 0) {
+            memcpy(b->early_tok, etok, (size_t)en * sizeof(etok[0]));
+            b->early_n = (uint32_t)en;
+            b->early_steps++;
+            m->in_prep = 1;
+            step1_bridge_prep_early(b);
+            m->in_prep = 0;
+        }
+        if (m->verify_disjoint_bank) {
+            assert(memcmp(snap_cnt, cb ? m->rk[0].cnt_b1 : m->rk[0].cnt, sizeof(snap_cnt)) == 0);
+            assert(memcmp(snap_sp, cb ? m->rk[0].sparam_b1 : m->rk[0].sparam, sizeof(snap_sp)) == 0);
+            assert(memcmp(snap_out, m->rk[0].outh.out[os][0], sizeof(snap_out)) == 0);
+            for (int kk = 0; kk < 3; ++kk) assert(snap_v[kk] == m->rk[0].outh.verdict[os][kk][0]);
+        }
+    }
     m->step_idx++;
+    if (m->fail_sync_after_prep) {
+        m->fail_sync_after_prep = 0;
+        return -1;
+    }
     return 0;
 }
 
@@ -142,6 +221,9 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
     for (int r = 0; r < 4; ++r) {
         MockRankMem *k = &m->rk[r];
         ranks[r].recv_va     = (uint64_t)(uintptr_t)k->recv;
+#if STEP1_TP == 8
+        for (int p = 0; p < 4; ++p) ranks[r].recv_low[p] = (uint64_t)(uintptr_t)m->rk[p].recv;
+#endif
         ranks[r].cnt_va      = (uint64_t)(uintptr_t)k->cnt;
         ranks[r].ss_va       = (uint64_t)(uintptr_t)k->ss;
         ranks[r].tcom_va     = (uint64_t)(uintptr_t)k->tcom;
@@ -178,6 +260,30 @@ static void setup_bridge(Step1ServeBridge *b, MockCtx *m, int fast_host) {
         ranks[r].wt_desc_va  = (uint64_t)(uintptr_t)&k->wt_desc;
         ranks[r].outsl_va    = (uint64_t)(uintptr_t)&k->outsl;
         ranks[r].outh        = &k->outh;
+        ranks[r].bank[1].cnt_va      = (uint64_t)(uintptr_t)k->cnt_b1;
+        ranks[r].bank[1].ss_va       = (uint64_t)(uintptr_t)k->ss_b1;
+        ranks[r].bank[1].tcom_va     = (uint64_t)(uintptr_t)k->tcom_b1;
+        ranks[r].bank[1].mbest_va    = (uint64_t)(uintptr_t)k->mbest_b1;
+        ranks[r].bank[1].fp_va       = (uint64_t)(uintptr_t)k->fp_b1;
+        ranks[r].bank[1].tp_va       = (uint64_t)(uintptr_t)k->tp_b1;
+        ranks[r].bank[1].tids_va     = (uint64_t)(uintptr_t)k->tids_b1;
+        ranks[r].bank[1].dids_va     = (uint64_t)(uintptr_t)k->dids_b1;
+        ranks[r].bank[1].sparam_va   = (uint64_t)(uintptr_t)k->sparam_b1;
+        ranks[r].bank[1].snap_va     = (uint64_t)(uintptr_t)k->snap_b1;
+        ranks[r].bank[1].kmeta_va    = (uint64_t)(uintptr_t)k->kmeta_b1;
+        ranks[r].bank[1].kvw_va      = (uint64_t)(uintptr_t)k->kvw_b1;
+        ranks[r].bank[1].ctx_kvw_va  = (uint64_t)(uintptr_t)k->ctx_kvw_b1;
+        ranks[r].bank[1].rpos_va     = (uint64_t)(uintptr_t)k->rpos_b1;
+        ranks[r].bank[1].ibound1_va  = (uint64_t)(uintptr_t)k->ibound1_b1;
+        ranks[r].bank[1].ibound2_va  = (uint64_t)(uintptr_t)k->ibound2_b1;
+        ranks[r].bank[1].cplan1_va   = (uint64_t)(uintptr_t)k->cplan1_b1;
+        ranks[r].bank[1].cplan2_va   = (uint64_t)(uintptr_t)k->cplan2_b1;
+        ranks[r].bank[1].wplan1_va   = (uint64_t)(uintptr_t)k->wplan1_b1;
+        ranks[r].bank[1].wplan2_va   = (uint64_t)(uintptr_t)k->wplan2_b1;
+        ranks[r].bank[1].ctx_rcos_va = (uint64_t)(uintptr_t)k->ctx_rcos_b1;
+        ranks[r].bank[1].ctx_rsin_va = (uint64_t)(uintptr_t)k->ctx_rsin_b1;
+        ranks[r].bank[1].wt_desc_va  = (uint64_t)(uintptr_t)&k->wt_desc_b1;
+        ranks[r].has_bank1           = 1;
         ranks[r].ring_swa.ring_num_slots = 1;
         ranks[r].ring_swa.step_slot = 0;
         for (int L = 0; L < STEP1_HO_SWA_LAYERS; ++L) {
@@ -444,9 +550,9 @@ static void test_short_tags(void) {
         for (int r = 0; r < 4; ++r) {
             const MockRankMem *k = &m.rk[r];
             for (size_t i = 0; i < sizeof k->mid8; ++i) assert(k->mid8[i] == want);
-            for (size_t i = 0; i < sizeof k->qr8; ++i) assert(k->qr8[i] == (i < 24576 ? 0xA5 : want));
+            for (size_t i = 0; i < sizeof k->qr8; ++i) assert(k->qr8[i] == (STEP1_TP == 4 && i < 24576 ? 0xA5 : want));
             for (size_t i = 0; i < sizeof k->ypart; ++i) assert(k->ypart[i] == want);
-            for (size_t i = 0; i < sizeof k->y8; ++i) assert(k->y8[i] == (i < 32768 ? 0xA5 : want));
+            for (size_t i = 0; i < sizeof k->y8; ++i) assert(k->y8[i] == (STEP1_TP == 4 && i < 32768 ? 0xA5 : want));
         }
     }
 }
@@ -552,6 +658,233 @@ static void test_hand_over_copy(void) {
     free(out[1]);
 }
 
+/* Host Step A unit tests: (1) 20-step bit-exact equivalence + bank toggle + post-sync byte drop,
+ * (2) disjoint-bank isolation during draft, (3) EOS / request-switch abort, (4) page-boundary crossing
+ * with lazy page allocation, (5) drop/evict/mark_obj_changed/4096-step invalidation, (6) missed early tokens. */
+static void test_overlap_prep(uint32_t al) {
+    static Step1ServeBridge b_ref, b_ov;
+    static MockCtx m_ref, m_ov;
+    static uint32_t bt_a[128], bt_b[128];
+    for (uint32_t i = 0; i < 128; ++i) {
+        bt_a[i] = i;
+        bt_b[i] = 1000u + i;
+        g_bt_swa[i] = i % 8u;
+    }
+    setup_bridge(&b_ref, &m_ref, 1);
+    setup_bridge(&b_ov, &m_ov, 1);
+    b_ref.ops.handoff_copy = dummy_copy;
+    b_ov.ops.handoff_copy  = dummy_copy;
+    step1_serve_bridge_set_overlap_prep(&b_ov, 1);
+    m_ov.bridge_ref = &b_ov;
+    m_ov.simulate_early_prep = 1;
+    m_ov.verify_disjoint_bank = 1;
+    m_ref.force_acc = 4u;
+    m_ov.force_acc = 4u;
+
+    uint32_t seq = 10u;
+    uint32_t draft_ref[6] = {11, 12, 13, 14, 15, 16};
+    uint32_t draft_ov[6]  = {11, 12, 13, 14, 15, 16};
+    int32_t eng_ref[3] = {1, 2, 3}, eng_ov[3] = {1, 2, 3};
+
+    /* (1) & (2) & (4): 20 steps crossing page boundaries 16, 32, 48, 64, 80 with lazy n_pages growth */
+    uint32_t prev_bank = 0u;
+    uint64_t ref_bytes_after0 = 0, ov_bytes_after0 = 0, ref_zeros_after0 = 0, ov_zeros_after0 = 0;
+    for (int st = 0; st < 20; ++st) {
+        const uint32_t np = (seq + 6u + 15u) / 16u; /* lazy allocation: only pages needed for current step */
+        Step1BridgeReq rq_ref, rq_ov;
+        Step1BridgeResult rs_ref, rs_ov;
+        const char *why = NULL;
+        fill_req(&rq_ref, 0, 777, seq, bt_a, np, draft_ref);
+        fill_req(&rq_ov,  0, 777, seq, bt_a, np, draft_ov);
+        memcpy(rq_ref.engram_hist, eng_ref, sizeof(eng_ref));
+        memcpy(rq_ov.engram_hist,  eng_ov,  sizeof(eng_ov));
+        if (st == 1) {
+            m_ref.put_bytes = m_ov.put_bytes = 0;
+            m_ref.zero_calls = m_ov.zero_calls = 0;
+        }
+        /* Alternate pairs of synthetic widths so both changes and repeats occur. */
+        const uint32_t forced = al ? (st % 4 < 2 ? 3u : 4u) : 0u;
+        if (al) {
+            m_ref.force_acc = m_ov.force_acc = forced;
+            rq_ov.next_forced = (st + 1) % 4 < 2 ? 3u : 4u;
+        }
+        assert(step1_bridge_run(&b_ref, &rq_ref, &rs_ref, &why, al, forced) == 0);
+        assert(step1_bridge_run(&b_ov,  &rq_ov,  &rs_ov,  &why, al, forced) == 0);
+        assert(memcmp(&rs_ref, &rs_ov, sizeof(rs_ref)) == 0);
+        /* Active bank inputs must match reference byte-for-byte */
+        const uint32_t bk = b_ov.cur_bank & 1u;
+        if (st > 0) assert(bk == (prev_bank ^ 1u));
+        prev_bank = bk;
+        const MockRankMem *kr = &m_ref.rk[0], *ko = &m_ov.rk[0];
+        assert(memcmp(kr->tids,     bk ? ko->tids_b1     : ko->tids,     sizeof(kr->tids)) == 0);
+        assert(memcmp(kr->dids,     bk ? ko->dids_b1     : ko->dids,     sizeof(kr->dids)) == 0);
+        assert(memcmp(kr->snap,     bk ? ko->snap_b1     : ko->snap,     sizeof(kr->snap)) == 0);
+        assert(memcmp(kr->kmeta,    bk ? ko->kmeta_b1    : ko->kmeta,    sizeof(kr->kmeta)) == 0);
+        assert(memcmp(kr->kvw,      bk ? ko->kvw_b1      : ko->kvw,      sizeof(kr->kvw)) == 0);
+        assert(memcmp(kr->ctx_kvw,  bk ? ko->ctx_kvw_b1  : ko->ctx_kvw,  sizeof(kr->ctx_kvw)) == 0);
+        assert(memcmp(kr->rpos,     bk ? ko->rpos_b1     : ko->rpos,     sizeof(kr->rpos)) == 0);
+        assert(memcmp(kr->ibound1,  bk ? ko->ibound1_b1  : ko->ibound1,  sizeof(kr->ibound1)) == 0);
+        assert(memcmp(kr->ibound2,  bk ? ko->ibound2_b1  : ko->ibound2,  sizeof(kr->ibound2)) == 0);
+        assert(memcmp(kr->cplan1,   bk ? ko->cplan1_b1   : ko->cplan1,   6 * 4 * sizeof(int32_t)) == 0);
+        assert(memcmp(kr->cplan2,   bk ? ko->cplan2_b1   : ko->cplan2,   6 * 4 * sizeof(int32_t)) == 0);
+        assert(memcmp(kr->wplan1,   bk ? ko->wplan1_b1   : ko->wplan1,   6 * 4 * sizeof(int32_t)) == 0);
+        assert(memcmp(kr->wplan2,   bk ? ko->wplan2_b1   : ko->wplan2,   6 * 4 * sizeof(int32_t)) == 0);
+        assert(memcmp(kr->ctx_rcos, bk ? ko->ctx_rcos_b1 : ko->ctx_rcos, sizeof(kr->ctx_rcos)) == 0);
+        assert(memcmp(kr->ctx_rsin, bk ? ko->ctx_rsin_b1 : ko->ctx_rsin, sizeof(kr->ctx_rsin)) == 0);
+        assert(memcmp(kr->sparam,   bk ? ko->sparam_b1   : ko->sparam,   sizeof(kr->sparam)) == 0);
+        {
+            Step1WtDesc w_ref = kr->wt_desc, w_ov = bk ? ko->wt_desc_b1 : ko->wt_desc;
+            assert(w_ref.verdict_va - (uint64_t)(uintptr_t)&kr->outsl ==
+                   w_ov.verdict_va  - (uint64_t)(uintptr_t)&ko->outsl);
+            w_ref.verdict_va = w_ov.verdict_va = 0;
+            assert(memcmp(&w_ref, &w_ov, sizeof(w_ref)) == 0);
+        }
+        seq = rs_ref.seq_len_next;
+        memcpy(draft_ref, rs_ref.next_draft, sizeof(draft_ref));
+        memcpy(draft_ov,  rs_ov.next_draft,  sizeof(draft_ov));
+        memcpy(eng_ref,   rs_ref.engram_hist_next, sizeof(eng_ref));
+        memcpy(eng_ov,    rs_ov.engram_hist_next,  sizeof(eng_ov));
+    }
+    ref_bytes_after0 = m_ref.put_bytes;
+    ov_bytes_after0  = m_ov.put_bytes;
+    ref_zeros_after0 = m_ref.zero_calls;
+    ov_zeros_after0  = m_ov.zero_calls;
+    assert(b_ov.overlap_hits == 19u && b_ov.overlap_aborts == 0u);
+    assert(b_ov.overlap_wt_hits > 0u && b_ov.overlap_wt_hits < 19u); /* page crossings skip pre-wt cleanly */
+    assert(ov_zeros_after0 == 0u && ref_zeros_after0 == 19u * 12u);  /* 0 post-sync zeroes instead of 228 */
+    assert(ov_bytes_after0 * 4u < ref_bytes_after0);                 /* >4x drop in post-sync put bytes + 100% of 42KB/rank zeros hidden */
+
+    if (al) {
+        puts("PASS synthetic overlap (3/3/4/4, 19 hits, exact bank inputs)");
+        return;
+    }
+
+    /* (3) EOS / request-switch abort: prepped for req 777, next step runs req 888 on slot 1 */
+    assert(b_ov.prepped.valid == 1);
+    {
+        uint32_t d_b[6] = {21, 22, 23, 24, 25, 26};
+        Step1BridgeReq rq_ref, rq_ov;
+        Step1BridgeResult rs_ref, rs_ov;
+        const char *why = NULL;
+        fill_req(&rq_ref, 1, 888, 20, bt_b, 4, d_b);
+        fill_req(&rq_ov,  1, 888, 20, bt_b, 4, d_b);
+        assert(step1_serve_bridge_step(&b_ref, &rq_ref, &rs_ref, &why) == 0);
+        assert(step1_serve_bridge_step(&b_ov,  &rq_ov,  &rs_ov,  &why) == 0);
+        assert(memcmp(&rs_ref, &rs_ov, sizeof(rs_ref)) == 0);
+        assert(b_ov.overlap_aborts == 1u);
+    }
+
+    /* (5) Invalidation on drop_slot / mark_obj_changed / 4096-step boundary */
+    assert(b_ov.prepped.valid == 1);
+    step1_serve_bridge_drop_slot(&b_ov, 1);
+    assert(b_ov.prepped.valid == 0 && b_ov.overlap_aborts == 2u);
+    assert(b_ov.overlap_preps == b_ov.overlap_hits + b_ov.overlap_aborts + (uint64_t)b_ov.prepped.valid);
+    step1_serve_bridge_mark_obj_changed(&b_ov);
+    assert(b_ov.cyc_dirty == 1 && b_ov.prepped.valid == 0);
+
+    /* (6) Missed early tokens (suppress_early=1): prep_early does not run, next step still exact */
+    m_ov.suppress_early = 1;
+    {
+        uint32_t d_b[6] = {31, 32, 33, 34, 35, 36};
+        Step1BridgeReq rq_ref, rq_ov;
+        Step1BridgeResult rs_ref, rs_ov;
+        const char *why = NULL;
+        fill_req(&rq_ref, 2, 999, 30, bt_b, 4, d_b);
+        fill_req(&rq_ov,  2, 999, 30, bt_b, 4, d_b);
+        assert(step1_serve_bridge_step(&b_ref, &rq_ref, &rs_ref, &why) == 0);
+        assert(step1_serve_bridge_step(&b_ov,  &rq_ov,  &rs_ov,  &why) == 0);
+        assert(b_ov.prepped.valid == 0);
+        assert(b_ov.overlap_preps == b_ov.overlap_hits + b_ov.overlap_aborts);
+        assert(memcmp(&rs_ref, &rs_ov, sizeof(rs_ref)) == 0);
+    }
+
+    /* (7) Rank-3-only SWA page remap has to miss overlap_wt_ok and re-upload rank 3 wt_desc */
+    m_ov.suppress_early = 0;
+    {
+        uint32_t bt_swa_r3[64];
+        for (uint32_t i = 0; i < 64; ++i) bt_swa_r3[i] = i;
+        uint32_t d_c[6] = {41, 42, 43, 44, 45, 46};
+        Step1BridgeReq rq_ref, rq_ov;
+        Step1BridgeResult rs_ref, rs_ov;
+        const char *why = NULL;
+        fill_req(&rq_ref, 3, 1001, 4, bt_b, 4, d_c);
+        fill_req(&rq_ov,  3, 1001, 4, bt_b, 4, d_c);
+        rq_ref.paged_swa[3].bt_swa = bt_swa_r3; rq_ref.paged_swa[3].n_bt_swa = 64;
+        rq_ov.paged_swa[3].bt_swa  = bt_swa_r3; rq_ov.paged_swa[3].n_bt_swa  = 64;
+        assert(step1_serve_bridge_step(&b_ref, &rq_ref, &rs_ref, &why) == 0);
+        assert(step1_serve_bridge_step(&b_ov,  &rq_ov,  &rs_ov,  &why) == 0);
+        assert(b_ov.prepped.valid == 1 && b_ov.prepped.has_wt_desc == 1);
+        /* Remap rank 3 SWA page 0 -> 5 only (ranks 0..2 unchanged) */
+        const uint64_t wt_hits_before = b_ov.overlap_wt_hits;
+        bt_swa_r3[0] = 5u;
+        fill_req(&rq_ref, 3, 1001, rs_ref.seq_len_next, bt_b, 4, rs_ref.next_draft);
+        fill_req(&rq_ov,  3, 1001, rs_ov.seq_len_next,  bt_b, 4, rs_ov.next_draft);
+        memcpy(rq_ref.engram_hist, rs_ref.engram_hist_next, sizeof(rq_ref.engram_hist));
+        memcpy(rq_ov.engram_hist,  rs_ov.engram_hist_next,  sizeof(rq_ov.engram_hist));
+        rq_ref.paged_swa[3].bt_swa = bt_swa_r3; rq_ref.paged_swa[3].n_bt_swa = 64;
+        rq_ov.paged_swa[3].bt_swa  = bt_swa_r3; rq_ov.paged_swa[3].n_bt_swa  = 64;
+        assert(step1_serve_bridge_step(&b_ref, &rq_ref, &rs_ref, &why) == 0);
+        assert(step1_serve_bridge_step(&b_ov,  &rq_ov,  &rs_ov,  &why) == 0);
+        assert(b_ov.overlap_wt_hits == wt_hits_before); /* rank-3 remap must NOT hit pre-wt */
+        const uint32_t bk = b_ov.cur_bank & 1u;
+        Step1WtDesc w3_ref = m_ref.rk[3].wt_desc;
+        Step1WtDesc w3_ov  = bk ? m_ov.rk[3].wt_desc_b1 : m_ov.rk[3].wt_desc;
+        w3_ref.verdict_va = w3_ov.verdict_va = 0;
+        assert(memcmp(&w3_ref, &w3_ov, sizeof(w3_ref)) == 0);
+        assert(b_ov.overlap_preps == b_ov.overlap_hits + b_ov.overlap_aborts + (uint64_t)b_ov.prepped.valid);
+    }
+
+    /* A partial upload (two ranks written) must leave no reusable shadow, and turning overlap_prep
+     * off afterwards must still upload sparam in full when reusing that invalidated bank. */
+    {
+        uint32_t d_f[6] = {51, 52, 53, 54, 55, 56};
+        Step1BridgeReq rq;
+        Step1BridgeResult rs;
+        const char *why = NULL;
+        fill_req(&rq, 0, 1002, 4, bt_b, 4, d_f);
+        m_ov.fail_prep_put = 1;
+        assert(step1_serve_bridge_step(&b_ov, &rq, &rs, &why) == 0);
+        const uint32_t nb = b_ov.cur_bank ^ 1u;
+        assert(!m_ov.fail_prep_put && !b_ov.prepped.valid);
+        assert(!b_ov.bank_const_valid[nb] && !b_ov.bank_synth_valid[nb]);
+
+        for (int r = 0; r < 4; ++r) {
+            uint32_t *sp = nb ? m_ov.rk[r].sparam_b1 : m_ov.rk[r].sparam;
+            sp[0] = 0xDEADBEEFu;
+            sp[C1_OUT_SLOT_ROW * 8u + STEP1_BR_OUT_SLOT_WORD] = 0xDEADBEEFu;
+        }
+        const uint32_t want_os = b_ov.out_slot & 1u;
+        b_ov.cur_bank = nb;
+        step1_serve_bridge_set_overlap_prep(&b_ov, 0);
+        fill_req(&rq, 0, 1002, rs.seq_len_next, bt_b, 4, rs.next_draft);
+        memcpy(rq.engram_hist, rs.engram_hist_next, sizeof(rq.engram_hist));
+        assert(step1_serve_bridge_step(&b_ov, &rq, &rs, &why) == 0);
+        assert(b_ov.bank_const_valid[nb] == 1);
+        for (int r = 0; r < 4; ++r) {
+            const uint32_t *sp = nb ? m_ov.rk[r].sparam_b1 : m_ov.rk[r].sparam;
+            assert(sp[0] == 0x3F800000u);
+            assert(sp[C1_OUT_SLOT_ROW * 8u + STEP1_BR_OUT_SLOT_WORD] == want_os);
+        }
+        step1_serve_bridge_set_overlap_prep(&b_ov, 1);
+    }
+
+    /* (8) Injected kick_and_sync failure after prep_early must account via invalidate_prepped */
+    {
+        uint32_t d_f[6] = {51, 52, 53, 54, 55, 56};
+        Step1BridgeReq rq_ov;
+        Step1BridgeResult rs_ov;
+        const char *why = NULL;
+        fill_req(&rq_ov, 0, 1003, 4, bt_b, 4, d_f);
+        m_ov.fail_sync_after_prep = 1;
+        assert(step1_serve_bridge_step(&b_ov, &rq_ov, &rs_ov, &why) != 0);
+        assert(b_ov.faulted == 1 && b_ov.prepped.valid == 0);
+        assert(b_ov.overlap_preps == b_ov.overlap_hits + b_ov.overlap_aborts);
+    }
+    printf("PASS test_overlap_prep (20-step exact equiv, bank toggle, disjoint check, page cross, switch abort, invalidation, miss fallback, rank3 SWA remap, partial upload, sync fault accounting; post-sync bytes %llu vs %llu, zeros %llu vs %llu)\n",
+           (unsigned long long)ov_bytes_after0, (unsigned long long)ref_bytes_after0,
+           (unsigned long long)ov_zeros_after0, (unsigned long long)ref_zeros_after0);
+}
+
 int main(void) {
     for (int i = 0; i < 4096; ++i) g_lut[i] = (uint32_t)i;
     g_rope = (float *)calloc((size_t)(1048576 + 16) * 32u, sizeof(float));
@@ -564,6 +897,8 @@ int main(void) {
     test_handoff_vocab();
     test_early_look();
     test_hand_over_copy();
+    test_overlap_prep(351);
+    test_overlap_prep(0);
     free(g_rope);
     printf("test_step1_bridge: PASS\n");
     return 0;

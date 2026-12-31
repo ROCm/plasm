@@ -18,13 +18,20 @@
 #include <unistd.h>
 extern const char *const step1_pack_l_names[C1_L_COUNT];
 enum { NL = 40, ACT = 768, HID = 5120, STAGE = HID*2048, CHUNK = 16 << 20, HEAD_T = 101, ROPE_R = 65536 };
+/* The share of a rank goes by its step rank, SRANK. */
+#if STEP1_TP == 8
+#define SRANK(p, r) ((size_t)(p)->o->rank0 + (size_t)(r))
+#else
+#define SRANK(p, r) ((size_t)(r))
+#endif
+enum { FCOL = C1_FFN_COLS, FPAD = C1_FFN_PAD, SHU = FCOL*5 + 320*((FCOL + 127)/128), HT = C1_HEAD_TILES, HR = C1_HEAD_ROWS };
 enum { RAW, HOST, COLS, F32, HILO, GATEF, SHARED, EXPERT, HEAD, EGATE, ZERO, ROPE, TILE };
 typedef struct { char *name; const uint8_t *p; size_t n; } Ten;
 typedef struct { void *m; size_t n; } Map;
-typedef struct { int kind, rank; uint64_t d[4]; const uint8_t *s[6]; size_t n, a, b; } Job;
+typedef struct { int kind, rank, draft; uint64_t d[4]; const uint8_t *s[6]; size_t n, a, b; } Job;
 typedef struct {
     const Step1PackOpt *o; int dry, bad, nl; unsigned ranks; char *err; size_t cap;
-    Ten *ten; size_t nten, cten; Map *map; size_t nmap; Job *job; size_t njob, cjob; uint64_t dev[4]; size_t tiled, ntiled;
+    Ten *ten; size_t nten, cten; Map *map; size_t nmap; Job *job; size_t njob, cjob; uint64_t dev[4]; size_t tiled[2], ntiled[2];
 } P;
 static void fail(P *p, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void fail(P *p, const char *fmt, ...) {                                               /* the first error is kept; safe in threads */
@@ -93,9 +100,9 @@ static void copy(At *a, const char *k, const uint8_t *s, size_t n) { raw(a->p, R
 static void two(At *a, const char *k, const uint8_t *x, size_t nx, const uint8_t *y, size_t ny) { uint64_t d = key(a, k, nx + ny); raw(a->p, RAW, a->r, d, x, nx); raw(a->p, RAW, a->r, d + nx, y, ny); }
 static void cols(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t from, size_t n) { Job *j; uint64_t d = key(a, k, rows*n); if (a->p->bad) return; j = job(a->p, COLS, a->r); j->d[0] = d; j->s[0] = s + from; j->n = rows; j->a = row; j->b = n; }
 /* one weight [N][K], the rows from x (stride row) and, for wqkv, y: preshuffled or as before. Whole 16-row bands, so two parts are two jobs. */
-static int shuf(const At *a) { return a->p->o->tile16 && a->l < NL; }
-static void tile(At *a, uint64_t d, const uint8_t *s, size_t rows, size_t row, size_t n) { if (a->p->bad) return; Job *j = job(a->p, TILE, a->r); j->d[0] = d; j->s[0] = s; j->n = rows; j->a = row; j->b = n; }
-static void weight(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t n) { uint64_t d = key(a, k, rows*n); a->p->ntiled++; tile(a, d, s, rows, row, n); }
+static int shuf(const At *a) { return a->l < NL ? a->p->o->tile16 : a->p->o->draft_tile16; }
+static void tile(At *a, uint64_t d, const uint8_t *s, size_t rows, size_t row, size_t n) { if (a->p->bad) return; Job *j = job(a->p, TILE, a->r); j->draft = a->l >= NL; j->d[0] = d; j->s[0] = s; j->n = rows; j->a = row; j->b = n; }
+static void weight(At *a, const char *k, const uint8_t *s, size_t rows, size_t row, size_t n) { uint64_t d = key(a, k, rows*n); a->p->ntiled[a->l >= NL]++; tile(a, d, s, rows, row, n); }
 static void f32(At *a, const char *k, const uint8_t *s, size_t n, size_t pad) { uint64_t d = key(a, k, pad*4); if (a->p->bad) return; Job *j = job(a->p, F32, a->r); j->d[0] = d; j->s[0] = s; j->a = n; j->n = pad; }
 static void hyper(At *a, const char *pre, const char *kind) {                                /* residual mix: f32 = hi + lo, both bf16 */
     P *p = a->p; char h[8], l[8], s[8], b[8]; snprintf(h, 8, "%sfnh", pre); snprintf(l, 8, "%sfnl", pre); snprintf(s, 8, "%shsc", pre); snprintf(b, 8, "%shbs", pre);
@@ -108,29 +115,29 @@ static int ratio(int l) { return l < 2 || l >= NL ? 0 : l < 20 ? 2 : 1; }
 static int owner(int l) { return l < 8 ? 2 : l < 14 ? 8 : l < 20 ? 14 : 20; }
 static int chooser(int l) { return l < 24 ? owner(l) : l < 28 ? 24 : l < 32 ? 28 : l < 36 ? 32 : 36; }
 static void layer(At *a) {
-    P *p = a->p; const size_t r = (size_t)a->r, E = a->l < NL ? 384 : 128;
-    /* attention: q_lora rows then kv rows, whole; heads 16 r .. + 15; output groups 2 r, 2 r + 1; their columns of the last projection */
+    P *p = a->p; const size_t sr = SRANK(p, a->r), r = sr, E = a->l < NL ? 384 : 128, dv = STEP1_TP/4;
+    /* attention: q_lora rows then kv rows, whole; the heads, output groups and columns of the last projection */
     const uint8_t *qa = G(1280*HID, "attn.wq_a.weight"), *kv = G(512*HID, "attn.wkv.weight");
     if (!shuf(a)) two(a, "wqkv", qa, 1280*HID, kv, 512*HID);
-    else { uint64_t dk = key(a, "wqkv", 1792*HID); p->ntiled++; tile(a, dk, qa, 1280, HID, HID); tile(a, dk + 1280*HID, kv, 512, HID, HID); }
+    else { uint64_t dk = key(a, "wqkv", 1792*HID); p->ntiled[a->l >= NL]++; tile(a, dk, qa, 1280, HID, HID); tile(a, dk + 1280*HID, kv, 512, HID, HID); }
     two(a, "wqkv_s", G(40*160, "attn.wq_a.scale"), 40*160, G(16*160, "attn.wkv.scale"), 16*160);
     const uint8_t *q = G(32768*1280, "attn.wq_b.weight"), *qs = G(1024*40, "attn.wq_b.scale"), *g = G(8192*4096, "attn.wo_a.weight"), *gs = G(256*128, "attn.wo_a.scale"), *k = G(256, "attn.attn_sink");
     if (p->bad) return;
-    if (shuf(a)) weight(a, "wqb", q + r*8192*1280, 8192, 1280, 1280); else copy(a, "wqb", q + r*8192*1280, 8192*1280);
-    copy(a, "wqb_s", qs + r*256*40, 256*40); if (shuf(a)) weight(a, "woa", g + r*2048*4096, 2048, 4096, 4096); else copy(a, "woa", g + r*2048*4096, 2048*4096);
-    copy(a, "woa_s", gs + r*64*128, 64*128); copy(a, "sink", k + r*64, 64);
-    const uint8_t *ob = G(HID*8192, "attn.wo_b.weight"); if (shuf(a) && !p->bad) weight(a, "wob", ob + r*2048, HID, 8192, 2048); else cols(a, "wob", ob, HID, 8192, r*2048, 2048);
-    cols(a, "wob_s", G(160*256, "attn.wo_b.scale"), 160, 256, r*64, 64);
+    if (shuf(a)) weight(a, "wqb", q + r*(8192/dv)*1280, 8192/dv, 1280, 1280); else copy(a, "wqb", q + r*(8192/dv)*1280, 8192/dv*1280);
+    copy(a, "wqb_s", qs + r*(256/dv)*40, 256/dv*40); if (shuf(a)) weight(a, "woa", g + r*(2048/dv)*4096, 2048/dv, 4096, 4096); else copy(a, "woa", g + r*(2048/dv)*4096, 2048/dv*4096);
+    copy(a, "woa_s", gs + r*(64/dv)*128, 64/dv*128); copy(a, "sink", k + r*(64/dv), 64/dv);
+    const uint8_t *ob = G(HID*8192, "attn.wo_b.weight"); if (shuf(a) && !p->bad) weight(a, "wob", ob + r*(2048/dv), HID, 8192, 2048/dv); else cols(a, "wob", ob, HID, 8192, r*(2048/dv), 2048/dv);
+    cols(a, "wob_s", G(160*256, "attn.wo_b.scale"), 160, 256, r*(64/dv), 64/dv);
     f32(a, "qnw", G(2560, "attn.q_norm.weight"), 1280, 1792); f32(a, "kvnw", G(1024, "attn.kv_norm.weight"), 512, 512);
     /* FFN front and router; gatef = router rows with the FFN norm folded in */
     hyper(a, "", "ffn"); const uint8_t *nw = G(2*HID, "ffn_norm.weight"), *gt = G(E*2*HID, "ffn.gate.weight");
     copy(a, "nw", nw, 2*HID); copy(a, "gate", gt, E*2*HID); copy(a, "gbias", G(E*4, "ffn.gate.bias"), E*4);
     uint64_t d = key(a, "gatef", E*2*HID); if (!p->bad) { Job *j = job(p, GATEF, a->r); j->d[0] = d; j->s[0] = gt; j->s[1] = nw; j->n = E*HID; }
-    /* experts: intermediate columns 576 r .. + 575 */
-    d = key(a, "shplane", 4480*2176); const uint8_t *s[6] = {G(2304*HID, "ffn.shared_experts.w1.weight"), G(72*160, "ffn.shared_experts.w1.scale"), G(2304*HID, "ffn.shared_experts.w3.weight"),
+    /* experts: FCOL intermediate columns */
+    d = key(a, "shplane", (size_t)SHU*2176); const uint8_t *s[6] = {G(2304*HID, "ffn.shared_experts.w1.weight"), G(72*160, "ffn.shared_experts.w1.scale"), G(2304*HID, "ffn.shared_experts.w3.weight"),
         G(72*160, "ffn.shared_experts.w3.scale"), G(HID*2304, "ffn.shared_experts.w2.weight"), G(160*72, "ffn.shared_experts.w2.scale")};
-    if (!p->bad) { Job *j = job(p, SHARED, a->r); j->d[0] = d; memcpy(j->s, s, sizeof s); j->a = r*576; }
-    key(a, "mw13", E*1280*2560); key(a, "ms13", E*40*5120); key(a, "mw2", E*5120*320); key(a, "ms2", E*160*640);
+    if (!p->bad) { Job *j = job(p, SHARED, a->r); j->d[0] = d; memcpy(j->s, s, sizeof s); j->a = sr*FCOL; }
+    key(a, "mw13", E*(2*FPAD)*2560); key(a, "ms13", E*(FPAD/16)*5120); key(a, "mw2", E*5120*(FPAD/2)); key(a, "ms2", E*160*FPAD);
     if (a->l >= 2 && a->l < NL && chooser(a->l) == a->l) {
         const uint8_t *iq = G(4096*1280, "attn.indexer.wq_b.weight"); if (shuf(a)) weight(a, "iqw", iq, 4096, 1280, 1280); else copy(a, "iqw", iq, 4096*1280);
         copy(a, "iqws", G(128*40, "attn.indexer.wq_b.scale"), 128*40); copy(a, "iww", G(32*2*HID, "attn.indexer.weights_proj.weight"), 32*2*HID);
@@ -147,11 +154,11 @@ static void layer(At *a) {
     }
 }
 static void experts(P *p, Step1PackRank *out, int l, const char *b) {
-    const int E = l < NL ? 384 : 128; int k[4] = {step1_pack_key("mw13"), step1_pack_key("ms13"), step1_pack_key("mw2"), step1_pack_key("ms2")}; const size_t n[4] = {1280*2560, 40*5120, 5120*320, 160*640};
+    const int E = l < NL ? 384 : 128; int k[4] = {step1_pack_key("mw13"), step1_pack_key("ms13"), step1_pack_key("mw2"), step1_pack_key("ms2")}; const size_t n[4] = {2*FPAD*2560, FPAD/16*5120, 5120*(FPAD/2), 160*FPAD};
     for (int e = 0; e < E && !p->bad; e++) {
         const uint8_t *v[6]; static const char *const w[3] = {"w1", "w3", "w2"};
         for (int i = 0; i < 3; i++) { v[2*i] = get(p, i < 2 ? 2304*2560 : 5120*1152, "%s.ffn.experts.%d.%s.weight", b, e, w[i]); v[2*i + 1] = get(p, i < 2 ? 2304*160 : 5120*72, "%s.ffn.experts.%d.%s.scale", b, e, w[i]); }
-        for (int r = 0; r < 4 && !p->bad; r++) if (p->ranks >> r & 1) { Job *j = job(p, EXPERT, r); memcpy(j->s, v, sizeof v); j->a = (size_t)r*576; for (int i = 0; i < 4; i++) j->d[i] = out[r].va.layer_w[l][k[i]] + (uint64_t)e*n[i]; }
+        for (int r = 0; r < 4 && !p->bad; r++) if (p->ranks >> r & 1) { Job *j = job(p, EXPERT, r); memcpy(j->s, v, sizeof v); j->a = SRANK(p, r)*FCOL; for (int i = 0; i < 4; i++) j->d[i] = out[r].va.layer_w[l][k[i]] + (uint64_t)e*n[i]; }
     }
 }
 static const struct { int64_t mult[4]; int size[24]; } hash[2] = {                           /* n-gram hash of layers 1 and 14; column sizes minus 16,000,000 */
@@ -178,8 +185,8 @@ static void singles(P *p, Step1PackRank *w, int r) {
     const size_t V = 129280, H2 = 2*HID; const uint8_t *em = get(p, V*H2, "embed.weight"), *hd = get(p, V*H2, "head.weight"), *m2 = get(p, V*512, "mtp.2.markov_head.head.weight"); if (p->bad) return;
 #define ONE(f, s, n) NAMED(f, #f, s, n)
 #define NAMED(f, name, s, n) do { const uint8_t *s_ = (s); size_t n_ = (n); raw(p, RAW, r, room(p, r, &w->va.f, &w->bytes.f, n_, name), s_, n_); } while (0)
-    ONE(emb, em, V*H2); ONE(noise, em + (size_t)128799*H2, H2); ONE(mw1, get(p, V*512, "mtp.2.markov_head.embed.weight"), V*512); ONE(mw2, m2 + (size_t)r*32320*512, (size_t)32320*512);
-    uint64_t d = room(p, r, &w->va.hw, &w->bytes.hw, (size_t)2020*40*2112, "hw"); if (!p->bad) for (size_t t = 0; t < 2020; t += HEAD_T) { Job *j = job(p, HEAD, r); j->d[0] = d + t*40*2112; j->s[0] = hd + ((size_t)r*32320 + t*16)*H2; j->n = HEAD_T; }
+    ONE(emb, em, V*H2); ONE(noise, em + (size_t)128799*H2, H2); ONE(mw1, get(p, V*512, "mtp.2.markov_head.embed.weight"), V*512); ONE(mw2, m2 + SRANK(p, r)*HR*512, (size_t)HR*512);
+    uint64_t d = room(p, r, &w->va.hw, &w->bytes.hw, (size_t)HT*40*2112, "hw"); if (!p->bad) for (size_t t = 0; t < HT; t += HEAD_T) { Job *j = job(p, HEAD, r); j->d[0] = d + t*40*2112; j->s[0] = hd + (SRANK(p, r)*HR + t*16)*H2; j->n = HEAD_T; }
     ONE(norm, get(p, H2, "norm.weight"), H2); ONE(dnorm, get(p, H2, "mtp.2.norm.weight"), H2);
     ONE(mpw, get(p, HID*15360, "mtp.0.main_proj.weight"), HID*15360); ONE(mps, get(p, 160*480, "mtp.0.main_proj.scale"), 160*480); ONE(mnw, get(p, H2, "mtp.0.main_norm.weight"), H2);
     for (int i = 0; i < 3; i++) {
@@ -226,9 +233,9 @@ static int pack(const Job *j, uint8_t *t, Out o[4]) {                           
         o[0] = (Out){j->d[0], h, 128*HID*2}; o[1] = (Out){j->d[1], l, 128*HID*2}; return 2; }
     case GATEF: for (size_t i = 0; i < j->n; i++) { memcpy(&x, j->s[0] + 2*i, 2); memcpy(&y, j->s[1] + 2*(i%HID), 2); ((uint16_t *)(void *)t)[i] = c1_tobf(c1_bf(x)*c1_bf(y)); } o[0] = (Out){j->d[0], t, 2*j->n}; return 1;
     case EGATE: for (size_t i = 0; i < 4*HID; i++) { memcpy(&x, j->s[0] + 2*i, 2); memcpy(&y, j->s[1] + 2*i, 2); ((float *)(void *)t)[i] = c1_bf(x)*c1_bf(y); } o[0] = (Out){j->d[0], t, 16*HID}; return 1;
-    case SHARED: c1_pack_shared(t, j->s[0], j->s[1], j->s[2], j->s[3], j->s[4], j->s[5], j->a); o[0] = (Out){j->d[0], t, 4480*2176}; return 1;
-    case EXPERT: { uint8_t *b = t + 1280*2560, *c = b + 40*5120, *d = c + 5120*320; c1_pack_gu(t, b, j->s[0], j->s[1], j->s[2], j->s[3], j->a); c1_pack_dn(c, d, j->s[4], j->s[5], j->a);
-        o[0] = (Out){j->d[0], t, 1280*2560}; o[1] = (Out){j->d[1], b, 40*5120}; o[2] = (Out){j->d[2], c, 5120*320}; o[3] = (Out){j->d[3], d, 160*640}; return 4; }
+    case SHARED: c1_pack_shared(t, j->s[0], j->s[1], j->s[2], j->s[3], j->s[4], j->s[5], j->a); o[0] = (Out){j->d[0], t, (size_t)SHU*2176}; return 1;
+    case EXPERT: { uint8_t *b = t + 2*FPAD*2560, *c = b + FPAD/16*5120, *d = c + 5120*(FPAD/2); c1_pack_gu(t, b, j->s[0], j->s[1], j->s[2], j->s[3], j->a); c1_pack_dn(c, d, j->s[4], j->s[5], j->a);
+        o[0] = (Out){j->d[0], t, 2*FPAD*2560}; o[1] = (Out){j->d[1], b, FPAD/16*5120}; o[2] = (Out){j->d[2], c, 5120*(FPAD/2)}; o[3] = (Out){j->d[3], d, 160*FPAD}; return 4; }
     case HEAD: { static __thread uint16_t *w; if (!w && !(w = malloc((size_t)16*2*HID))) return -1;     /* the file may not be on two bytes */
         for (size_t i = 0; i < j->n; i++) { memcpy(w, j->s[0] + i*16*2*HID, (size_t)16*2*HID); c1_pack_head(t + i*40*2112, w, 0); } o[0] = (Out){j->d[0], t, j->n*40*2112}; return 1; }
     case ROPE: { float f[32]; uint16_t *c = (uint16_t *)(void *)t, *s = c + 32*ROPE_R; angles(f, (int)j->b);
@@ -254,12 +261,12 @@ static void put(P *p, const Job *j, const Out *o, int n, uint8_t *t) {
     }
     if (j->kind == TILE && !__atomic_load_n(&p->bad, __ATOMIC_RELAXED)) {
         const size_t b = tile_bad(j, t); if (b) fail(p, "rank %d: preshuffled weight at %p: %zu parts read back differ from the checkpoint", j->rank, (void *)(uintptr_t)j->d[0], b);
-        __atomic_fetch_add(&p->tiled, j->n*j->b, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&p->tiled[j->draft], j->n*j->b, __ATOMIC_RELAXED);
     }
 }
 static void work(P *p) {
     const int nt = p->o->threads > 0 ? p->o->threads : omp_get_max_threads(); size_t done = 0, sum = 0, all = 0; struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    const size_t room_ = p->o->tile16 ? 2*(size_t)STAGE : STAGE; uint8_t *t = NULL; if (posix_memalign((void **)&t, 4096, (size_t)nt*room_)) { fail(p, "host memory"); return; }
+    const size_t room_ = (p->o->tile16 || p->o->draft_tile16) ? 2*(size_t)STAGE : STAGE; uint8_t *t = NULL; if (posix_memalign((void **)&t, 4096, (size_t)nt*room_)) { fail(p, "host memory"); return; }
     if (p->o->mem.write_threads) {
         #pragma omp parallel for num_threads(nt) schedule(dynamic, 1) reduction(+: sum)
         for (size_t i = 0; i < p->njob; i++) {
@@ -277,11 +284,20 @@ static void work(P *p) {
         free(o); free(n);
     }
     free(t); clock_gettime(CLOCK_MONOTONIC, &b); double s = (double)(b.tv_sec - a.tv_sec) + 1e-9*(double)(b.tv_nsec - a.tv_nsec); if (!p->bad) say(p, "weights written: %.2f GB in %.1f s, %d threads", (double)all/1e9, s, nt);
-    if (!p->bad && p->o->tile16) say(p, "preshuffled (16, 16): %zu weights of the target layers, %.2f GB, read back and equal to the checkpoint", p->ntiled, (double)p->tiled/1e9);
+    for (int d = 0; !p->bad && d < 2; ++d)
+        if (p->ntiled[d]) say(p, "preshuffled (16, 16): %zu weights of the %s layers, %.2f GB, read back and equal to the checkpoint",
+                              p->ntiled[d], d ? "draft" : "target", (double)p->tiled[d]/1e9);
 }
 static int run(const Step1PackOpt *o, Step1PackRank *out, int dry, uint64_t dev[4], char *err, size_t cap) {
     P p = {.o = o, .dry = dry, .err = err, .cap = cap}; if (err && cap) *err = 0;
     if (!o) { if (err && cap) snprintf(err, cap, "no options"); return -1; }
+    if ((unsigned)o->tile16 > 1 || (unsigned)o->draft_tile16 > 1) {
+        fail(&p, "invalid target or draft weight layout");
+        return -1;
+    }
+#if STEP1_TP == 8
+    if (o->rank0 != 0 && o->rank0 != 4) { fail(&p, "first rank %d", o->rank0); return -1; }
+#endif
     p.ranks = o->ranks ? o->ranks : 15; p.nl = o->layers ? o->layers : NL;
     if (p.ranks > 15 || p.nl < 1 || p.nl > NL) fail(&p, "ranks %x, layers %d", p.ranks, p.nl);
     else if (o->rope_rows < 16 || o->rope_rows > 1 << 24) fail(&p, "%llu RoPE rows", (unsigned long long)o->rope_rows);

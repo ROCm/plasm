@@ -146,6 +146,20 @@ dsv41_server_dry_step1: $(SRV_DEPS) $(S1_SRC) $(S1)/step1_standin.c $(S1_PACK) $
 	$(CC) $(S1_FLAGS) -DSV_DRY -o $@ $(SRV_SRC) $(S1_SRC) $(S1)/step1_standin.c $(S1_PACK) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o \
 	    dsv41_weights.o $(ENG)/text_objs.o $(PLAN)/plan_all.o $(SCHED_OBJS) http_epoll.o $(S1_LINK)
 
+# One model on 8 GPUs in two trays, one process a tray (../step1/step1_tp8.h). It starts only with --run-tp8-tray.
+S8_SRC = $(S1_SRC) $(addprefix $(S1)/,step1_tp8.c step1_tp8_set.c step1_link.c)
+S8_FLAGS = $(S1_FLAGS) -DSTEP1_TP=8
+$(S1)/build/pack8_%.o: $(S1)/step1_%.c $(wildcard $(S1)/*.h)
+	mkdir -p $(S1)/build
+	$(CC) -O2 -std=gnu11 -march=x86-64-v4 -DSTEP1_TP=8 -Wall -Wextra -Werror -fopenmp -I$(S1) -c -o $@ $<
+S8_PACK = $(S1)/build/pack8_pack.o $(S1)/build/pack8_pack_tables.o
+dsv41_server_tp8: $(SRV_DEPS) $(S8_SRC) $(S1)/step1_fabric.c $(S8_PACK) $(wildcard $(S1)/*.h) ../smoke/kfd_mgpu.o
+	$(CC) $(S8_FLAGS) -o $@ $(SRV_SRC) $(S8_SRC) $(S1)/step1_fabric.c $(S8_PACK) ../smoke/kfd_mgpu.o dsv41_weights.o $(ENG)/text_objs.o $(PLAN)/plan_all.o \
+	    $(SCHED_OBJS) http_epoll.o $(S1_LINK)
+dsv41_server_dry_tp8: $(SRV_DEPS) $(S8_SRC) $(S1)/step1_standin.c $(S1)/step1_fabric_shm.c $(S8_PACK) $(wildcard $(S1)/*.h) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o
+	$(CC) $(S8_FLAGS) -DSV_DRY -o $@ $(SRV_SRC) $(S8_SRC) $(S1)/step1_standin.c $(S1)/step1_fabric_shm.c $(S8_PACK) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o \
+	    dsv41_weights.o $(ENG)/text_objs.o $(PLAN)/plan_all.o $(SCHED_OBJS) http_epoll.o $(S1_LINK)
+
 # CPU: the dry server on the real checkpoint headers (read only) + 4 concurrent streams (mock device)
 DRY_BLOBS = ../big_build:../../hc/hc_build:../gemm_build:../opus_build:../c64_build:../../build:../../e24a/build:../../e24b/build:../../build/index:../../build/head
 switch-test: dsv41_server_dry

@@ -94,6 +94,14 @@ static void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
     }
 }
 
+#if STEP1_TP == 8
+void step1_gpu4_sha256(const void *p, size_t n, char hex[65]) {
+    uint8_t d[32];
+    sha256_bytes(p, n, d);
+    for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", d[i]);
+}
+#endif
+
 static int is_lower_hex(const char *s, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         char c = s[i];
@@ -253,7 +261,7 @@ static int check_no_relocations(const uint8_t *raw, size_t n, const Elf64_Ehdr *
         Elf64_Phdr ph;
         memcpy(&ph, raw + eh->e_phoff + (size_t)i * sizeof(ph), sizeof(ph));
         if (ph.p_type != PT_DYNAMIC) continue;
-        if (ph.p_offset + ph.p_filesz > n) {
+        if (ph.p_offset > n || ph.p_filesz > n - ph.p_offset) {
             set_err(err, err_cap, "corrupt PT_DYNAMIC in %s", path);
             return -1;
         }
@@ -357,9 +365,9 @@ static uint8_t *read_elf_file(const char *path, size_t *len_out, Elf64_Ehdr *eh_
         return NULL;
     }
     if (eh.e_phnum == 0 || eh.e_phentsize != sizeof(Elf64_Phdr) ||
-        eh.e_phoff + (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr) > n ||
+        eh.e_phoff > n || (size_t)eh.e_phnum * sizeof(Elf64_Phdr) > n - eh.e_phoff ||
         eh.e_shnum == 0 || eh.e_shentsize != sizeof(Elf64_Shdr) ||
-        eh.e_shoff + (uint64_t)eh.e_shnum * sizeof(Elf64_Shdr) > n) {
+        eh.e_shoff > n || (size_t)eh.e_shnum * sizeof(Elf64_Shdr) > n - eh.e_shoff) {
         set_err(err, err_cap, "invalid ELF program/section header table in %s", path);
         free(raw);
         return NULL;
@@ -369,8 +377,58 @@ static uint8_t *read_elf_file(const char *path, size_t *len_out, Elf64_Ehdr *eh_
     return raw;
 }
 
-int step1_gpu4_verify_object(const char *path, const char *expected_sha256_hex,
-                                 uint8_t digest_out[32], char *err, size_t err_cap) {
+/* The assembler records the weight layout outside the loaded segments. An older
+ * target with nine tensor loads also uses tiles but lacks the symbol. Reject
+ * that object to avoid loading row-major weights for it. */
+static int weight_layout(const uint8_t *raw, size_t n, const Elf64_Ehdr *eh, int draft,
+                         int *tile16, char *err, size_t cap) {
+    const uint8_t *headers = raw + eh->e_shoff;
+    Elf64_Shdr tab = {0}, str, code = {0};
+    for (unsigned i = 0; i < eh->e_shnum; ++i) {
+        Elf64_Shdr sh;
+        memcpy(&sh, headers + i * sizeof(sh), sizeof(sh));
+        if (sh.sh_type == SHT_SYMTAB) {
+            if (tab.sh_type) goto invalid;
+            tab = sh;
+        }
+        if (sh.sh_type == SHT_PROGBITS && (sh.sh_flags & SHF_EXECINSTR)) code = sh;
+    }
+    if (!tab.sh_type || tab.sh_entsize != sizeof(Elf64_Sym) || !tab.sh_size || tab.sh_size % sizeof(Elf64_Sym) ||
+        tab.sh_offset > n || tab.sh_size > n - tab.sh_offset || tab.sh_link >= eh->e_shnum) goto invalid;
+    memcpy(&str, headers + tab.sh_link * sizeof(str), sizeof(str));
+    if (str.sh_type != SHT_STRTAB || !str.sh_size || str.sh_offset > n ||
+        str.sh_size > n - str.sh_offset || raw[str.sh_offset + str.sh_size - 1]) goto invalid;
+    *tile16 = 0;
+    for (size_t i = 0; i < tab.sh_size; i += sizeof(Elf64_Sym)) {
+        Elf64_Sym sym;
+        memcpy(&sym, raw + tab.sh_offset + i, sizeof(sym));
+        if (sym.st_name >= str.sh_size) goto invalid;
+        const char *name = (const char *)raw + str.sh_offset + sym.st_name;
+        if (strcmp(name, "step1_weights_16x16")) continue;
+        if (*tile16 || sym.st_shndx != SHN_ABS || sym.st_value != 1 ||
+            ELF64_ST_VISIBILITY(sym.st_other) != STV_HIDDEN) goto invalid;
+        *tile16 = 1;
+    }
+    if (*tile16) return 0;
+
+    /* Only the old row-major objects may omit the marker. */
+    if (!code.sh_size || code.sh_offset > n || code.sh_size > n - code.sh_offset) goto invalid;
+    unsigned loads = 0;
+    for (size_t i = 0; i + 16 <= code.sh_size; i += 4) {
+        uint32_t w[4];
+        memcpy(w, raw + code.sh_offset + i, sizeof(w));
+        if ((w[0] & ~0x4000u) == 0xD0710001u && w[1] >> 24 == 0x7C && w[3] == 0x7E000000u) ++loads;
+    }
+    if (loads == 8 || (draft && loads == 6)) return 0;
+    set_err(err, cap, "missing step1_weights_16x16, cannot use unmarked %s with %u tensor loads", draft ? "draft" : "target", loads);
+    return -1;
+invalid:
+    set_err(err, cap, "missing or invalid ELF symbol table or weight layout marker");
+    return -1;
+}
+
+static int verify_object(const char *path, const char *expected_sha256_hex, uint8_t digest_out[32],
+                         int draft, int *tile16, char *err, size_t err_cap) {
     if (!path) { set_err(err, err_cap, "null code object path"); return -1; }
     size_t n = 0;
     Elf64_Ehdr eh;
@@ -379,9 +437,20 @@ int step1_gpu4_verify_object(const char *path, const char *expected_sha256_hex,
     uint8_t digest[32];
     int rc = verify_sha256_required(raw, n, path, expected_sha256_hex, 0, digest, err, err_cap);
     if (rc == 0) rc = check_no_relocations(raw, n, &eh, path, err, err_cap);
+    if (rc == 0 && tile16) rc = weight_layout(raw, n, &eh, draft, tile16, err, err_cap);
     if (rc == 0 && digest_out) memcpy(digest_out, digest, 32u);
     free(raw);
     return rc;
+}
+
+int step1_gpu4_verify_object(const char *path, const char *expected_sha256_hex,
+                                 uint8_t digest_out[32], char *err, size_t err_cap) {
+    return verify_object(path, expected_sha256_hex, digest_out, 0, NULL, err, err_cap);
+}
+
+int step1_gpu4_verify_kernel(const char *path, const char *expected_sha256_hex, int draft,
+                             int *tile16, char *err, size_t err_cap) {
+    return verify_object(path, expected_sha256_hex, NULL, draft, tile16, err, err_cap);
 }
 
 int step1_gpu4_load_object(const Step1Gpu4KfdOps *kfd, void *kfd_ctx, int gpu,

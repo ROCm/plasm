@@ -1,0 +1,31 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 4, Plan 2: Draft whole layers 1..3 + 16-wave head + Markov rounds 1..5 (Cases A and C 142K)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+t_dlayers1 40 0 tp8-fp4-psiq orig/target
++ dlayers1 3 0 tp8-fp4-ps-cut p4/cuts/dlayers1
+t_dlayers2 40 0 tp8-fp4-psiq orig/target
++ dlayers2 3 0 tp8-fp4-ps-cut p4/cuts/dlayers2
+t_dlayers3 40 0 tp8-fp4-psiq orig/target
++ dlayers3 3 0 tp8-fp4-ps-cut p4/cuts/dlayers3
+t_d_head 40 0 tp8-fp4-psiq orig/target
++ d_head 3 0 tp8-fp4-ps-cut p4/cuts/d_head
+t_d_mk_setup 40 0 tp8-fp4-psiq orig/target
++ d_mk_setup 3 0 tp8-fp4-ps-cut p4/cuts/d_mk_setup
+t_d_mk1_local 40 0 tp8-fp4-psiq orig/target
++ d_mk1_local 3 0 tp8-fp4-ps-cut p4/cuts/d_mk1_local
+t_d_mk1_reduced 40 0 tp8-fp4-psiq orig/target
++ d_mk1_reduced 3 0 tp8-fp4-ps-cut p4/cuts/d_mk1_reduced
+t_d_mk1_sent 40 0 tp8-fp4-psiq orig/target
++ d_mk1_sent 3 0 tp8-fp4-ps-cut p4/cuts/d_mk1_sent
+t_d_mk1_polled 40 0 tp8-fp4-psiq orig/target
++ d_mk1_polled 3 0 tp8-fp4-ps-cut p4/cuts/d_mk1_polled
+t_d_mk1 40 0 tp8-fp4-psiq orig/target
++ d_mk1 3 0 tp8-fp4-ps-cut p4/cuts/d_mk1
+t_d_mk2 40 0 tp8-fp4-psiq orig/target
++ d_mk2 3 0 tp8-fp4-ps-cut p4/cuts/d_mk2
+t_d_mk3 40 0 tp8-fp4-psiq orig/target
++ d_mk3 3 0 tp8-fp4-ps-cut p4/cuts/d_mk3
+t_d_mk4 40 0 tp8-fp4-psiq orig/target
++ d_mk4 3 0 tp8-fp4-ps-cut p4/cuts/d_mk4

@@ -14,10 +14,13 @@
  *   DSV41_STEP1_GUARD_STEPS=N    compare the guards of all step buffers after each of the first N steps (default 64)
  *   DSV41_STEP1_PRESHUFFLED=1    wqkv, wqb, woa, wob, iqw of the 40 target layers are stored in tiles (16, 16) (default 1). The start is refused
  *                                unless every target object reads the layout that is loaded. Memory: no byte more
+ *   DSV41_STEP1_DRAFT_PRESHUFFLED=1   The three draft layers use tiles (16, 16) by default.
+ *                                Set to 0 for older row-major draft objects. All four ranks must agree.
  *   DSV41_STEP1_LOG=N            a log line every N one-launch steps (default 1000, 0 = only at the end)
  *   DSV41_STEP1_STAMPS=0         do not read the 512 clock stamps of each rank after a step (default 1). Lost with 0: "a group has no exit stamp" and the
  *                                18 s span check. Kept: STOP word, step number, equal results on all ranks, time-out of the wait
  *   DSV41_STEP1_EARLY_TOKENS=1   send the tokens when the target has written them on all four ranks, not after the draft (default 0; step1_early.h)
+ *   DSV41_STEP1_OVERLAP_PREP=1   prepare the next step in a second input bank while the draft runs (default 0; with four ranks it needs EARLY_TOKENS=1)
  *   DSV41_STEP1_GPU_HANDOFF_IN=1 the copy at the hand-over of a request runs on the GPUs (default 0; step1_hi_kernel.h). Needs DSV41_STEP1_HI_SHA, the
  *                                SHA-256 of hi_copy.co beside the nine objects, or of the file in DSV41_STEP1_HI_OBJ
  *   DSV41_STEP1_WIDEN_ACTIVE=1   with --max-running 1: requests that only wait do not end the one-launch steps of the running one (default 0)
@@ -49,6 +52,10 @@ typedef struct {
 } Step1MainArgs;
 
 int  step1_main_check(const Step1MainArgs *a, char *err, size_t cap);   /* 0, or -1 with the reason */
+#if STEP1_TP == 8
+const char *step1_main_set_sha(void);                                  /* after the check */
+int  step1_main_plan(const char *model_dir, uint32_t pages, uint32_t swa_pages, uint32_t rope_rows);   /* prints the device memory of this path */
+#endif
 int  step1_main_start(const Step1MainArgs *a, char *err, size_t cap);
 void step1_main_tick(void);
 int  step1_main_report(void);                                          /* 1: a guard was overwritten, the server must not end with 0 */

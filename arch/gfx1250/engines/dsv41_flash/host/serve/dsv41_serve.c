@@ -384,6 +384,9 @@ static int run_group(Dsv41Serve *s, const Item *it_in, uint32_t n, uint32_t veri
             Step1BridgeResult sres;
             const uint32_t forced = s->synthetic_al
                 ? dsv41_synthetic_len(s->synthetic_al, s->synthetic_seed, st->id, start0, rows0) : 0;
+            if (forced && s->step1->overlap_prep)
+                req.next_forced = dsv41_synthetic_len(s->synthetic_al, s->synthetic_seed,
+                                                      st->id, start0 + forced, rows0);
             const uint32_t before = s->emitted[slot0];
             g_early_tok.armed = 1; g_early_tok.slot = slot0; g_early_tok.n = 0; g_early_tok.stop = 0;
             const int brc = step1_bridge_run(s->step1, &req, &sres, why, s->synthetic_al, forced);

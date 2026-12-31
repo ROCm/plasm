@@ -1,0 +1,39 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# TP8 Ablation Package 4, Plan 1: Draft entry + Draft Layer 0 in pieces + dlayers1 (Cases A and C 142K)
+full 40 0 tp8-fp4-psiq orig/target
++ draft 3 0 tp8-fp4-ps orig/draft
+t_d_entry 40 0 tp8-fp4-psiq orig/target
++ d_entry 3 0 tp8-fp4-ps-cut p4/cuts/d_entry
+t_dL0_01_wqkv 40 0 tp8-fp4-psiq orig/target
++ dL0_01_wqkv 3 0 tp8-fp4-ps-cut p4/cuts/dL0_01_wqkv
+t_dL0_02_wqb 40 0 tp8-fp4-psiq orig/target
++ dL0_02_wqb 3 0 tp8-fp4-ps-cut p4/cuts/dL0_02_wqb
+t_dL0_03_attn 40 0 tp8-fp4-psiq orig/target
++ dL0_03_attn 3 0 tp8-fp4-ps-cut p4/cuts/dL0_03_attn
+t_dL0_04_woa 40 0 tp8-fp4-psiq orig/target
++ dL0_04_woa 3 0 tp8-fp4-ps-cut p4/cuts/dL0_04_woa
+t_dL0_05_wob 40 0 tp8-fp4-psiq orig/target
++ dL0_05_wob 3 0 tp8-fp4-ps-cut p4/cuts/dL0_05_wob
+t_dL0_06_ex1sent 40 0 tp8-fp4-psiq orig/target
++ dL0_06_ex1sent 3 0 tp8-fp4-ps-cut p4/cuts/dL0_06_ex1sent
+t_dL0_07_ex1polled 40 0 tp8-fp4-psiq orig/target
++ dL0_07_ex1polled 3 0 tp8-fp4-ps-cut p4/cuts/dL0_07_ex1polled
+t_dL0_08_ex1sum 40 0 tp8-fp4-psiq orig/target
++ dL0_08_ex1sum 3 0 tp8-fp4-ps-cut p4/cuts/dL0_08_ex1sum
+t_dL0_09_router 40 0 tp8-fp4-psiq orig/target
++ dL0_09_router 3 0 tp8-fp4-ps-cut p4/cuts/dL0_09_router
+t_dL0_10_topk_shared 40 0 tp8-fp4-psiq orig/target
++ dL0_10_topk_shared 3 0 tp8-fp4-ps-cut p4/cuts/dL0_10_topk_shared
+t_dL0_11_experts_up 40 0 tp8-fp4-psiq orig/target
++ dL0_11_experts_up 3 0 tp8-fp4-ps-cut p4/cuts/dL0_11_experts_up
+t_dL0_12_experts_dn 40 0 tp8-fp4-psiq orig/target
++ dL0_12_experts_dn 3 0 tp8-fp4-ps-cut p4/cuts/dL0_12_experts_dn
+t_dL0_13_ex2sent 40 0 tp8-fp4-psiq orig/target
++ dL0_13_ex2sent 3 0 tp8-fp4-ps-cut p4/cuts/dL0_13_ex2sent
+t_dL0_14_ex2polled 40 0 tp8-fp4-psiq orig/target
++ dL0_14_ex2polled 3 0 tp8-fp4-ps-cut p4/cuts/dL0_14_ex2polled
+t_dL0_15_ex2sum 40 0 tp8-fp4-psiq orig/target
++ dL0_15_ex2sum 3 0 tp8-fp4-ps-cut p4/cuts/dL0_15_ex2sum
+t_dlayers1 40 0 tp8-fp4-psiq orig/target
++ dlayers1 3 0 tp8-fp4-ps-cut p4/cuts/dlayers1
