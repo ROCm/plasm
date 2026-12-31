@@ -1453,8 +1453,10 @@ dsv41_step_verify:
     push r13
     push r14
     push r15
-    sub rsp, 904
-    ; Stack locals (904 B; 16-byte aligned; +0x2B4=pred_layer, +0x2C8=pred_recs[48]):
+    sub rsp, 1944
+    ; Stack locals (1944 B; 16-byte aligned; +0x2B4=pred_layer, +0x2C8=pred_recs[48],
+    ;               +0x388=hit_u[48], +0x448=hit_rec[48], +0x508=miss_u[48], +0x5C8=miss_rec[48],
+    ;               +0x688=n_hit, +0x68C=n_miss, +0x690=hit_bar):
     ;   +0x000 B, +0x004 pos0, +0x008 out_next_toks, +0x010 pack_idx
     ;   +0x018 cur_si, +0x01C cur_ratio, +0x020 max_seen, +0x024 n_emit, +0x028 n_uniq, +0x02C cur_t
     ;   +0x030 freqs_va, +0x038 seen_t, +0x03C n_blocks_t, +0x040 use_cand_t
@@ -3012,8 +3014,467 @@ dsv41_step_verify:
     inc ecx
     jmp .vfy_mrec
 
-    ; 3. Snapshot SSD reads + prefetch + resolve n_uniq experts while GPU runs shexp
+    ; 3. Split n_uniq into Pool A/B hits vs cold slots (see dsv41_prefill.asm).
+    ;    When both are non-empty, dispatch Wave 1 k_moe_gu on hits immediately
+    ;    while cold entries fetch asynchronously, then Wave 2 GU and original-u DN.
 .vfy_prefetch:
+    xor r8d, r8d                    ; n_hit = 0
+    xor r9d, r9d                    ; n_miss = 0
+    xor ecx, ecx                    ; u = 0 .. n_uniq - 1
+.vfy_hm_lp:
+    cmp ecx, r12d
+    jae .vfy_hm_done
+    mov eax, [rsp + 0x068 + rcx*4]  ; rec_id
+    movzx edx, byte [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_bucket + rax]
+    cmp edx, DSV41_N_BUCKETS
+    jae .vfy_hm_miss
+    movzx edi, word [rbx + Dsv41Ctx.weights + Dsv41Weights.rec_local_id + rax*2]
+    imul rdx, rdx, WsEngine_size
+    lea r11, [rbx + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + rdx]
+    mov r10, [r11 + WsEngine.recs]
+    shl rdi, 5
+    mov esi, [r10 + rdi + WsRecState.vram_slot]
+    cmp esi, WS_NONE
+    je .vfy_hm_chk_b
+    mov r13, [r11 + WsEngine.pool_vram + WsPool.slots]
+    shl rsi, 5
+    cmp dword [r13 + rsi + WsSlot.state], WS_SLOT_READY
+    je .vfy_hm_hit
+.vfy_hm_chk_b:
+    mov esi, [r10 + rdi + WsRecState.host_slot]
+    cmp esi, WS_NONE
+    je .vfy_hm_miss
+    mov r13, [r11 + WsEngine.pool_host + WsPool.slots]
+    shl rsi, 5
+    cmp dword [r13 + rsi + WsSlot.state], WS_SLOT_READY
+    je .vfy_hm_hit
+.vfy_hm_miss:
+    mov [rsp + 0x508 + r9*4], ecx   ; miss_u[n_miss] = u
+    mov [rsp + 0x5C8 + r9*4], eax   ; miss_rec[n_miss] = rec_id
+    inc r9d
+    jmp .vfy_hm_nx
+.vfy_hm_hit:
+    mov [rsp + 0x388 + r8*4], ecx   ; hit_u[n_hit] = u
+    mov [rsp + 0x448 + r8*4], eax   ; hit_rec[n_hit] = rec_id
+    inc r8d
+.vfy_hm_nx:
+    inc ecx
+    jmp .vfy_hm_lp
+
+.vfy_hm_done:
+    mov [rsp + 0x688], r8d          ; n_hit
+    mov [rsp + 0x68C], r9d          ; n_miss
+    test r8d, r8d
+    jz .vfy_single_wave
+    test r9d, r9d
+    jz .vfy_single_wave
+
+    ; --- Split-Route Wave 1 (Resident Hits, 0-Wait) + Wave 2 (SSD/D2H Misses) ---
+    ; Step 1: Pin & resolve all resident hits first (prevents miss prefetch from evicting hits)
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rsp + 0x448]          ; hit_rec
+    mov edx, r8d                    ; n_hit
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    call dsv41_weights_prefetch_batch
+    test eax, eax
+    js .vfy_err_dispatch
+    mov ecx, [rsp + 0x688]          ; n_hit
+    mov [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], ecx
+    lea rsi, [rsp + 0x448]
+    lea rdi, [rbx + Dsv41Ctx.ds_vfy_prev_pins]
+    cld
+    rep movsd
+
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rsp + 0x448]
+    mov edx, [rsp + 0x688]
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    lea r8, [rsp + 0x128]           ; live_vas[0 .. n_hit-1]
+    call dsv41_weights_resolve_batch
+    test eax, eax
+    js .vfy_err_dispatch
+
+    ; Compute Wave 1 barrier (GL2_INV if prior io_seq changed or H2D in flight)
+    mov rdi, rbx
+    call ds_agg_ssd_reads
+    mov ecx, 1
+    cmp rax, [rbx + Dsv41Ctx.last_io_seq]
+    jne .vfy_w1_bar3
+    test edx, edx
+    jz .vfy_w1_bar_ok
+.vfy_w1_bar3:
+    mov ecx, 3
+    test edx, edx
+    jnz .vfy_w1_bar_ok
+    mov [rbx + Dsv41Ctx.last_io_seq], rax
+.vfy_w1_bar_ok:
+    mov [rsp + 0x690], ecx          ; hit_bar
+
+    ; Step 2: Issue async fetch for cold entries before launching Wave 1 GU
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rsp + 0x5C8]          ; miss_rec
+    mov edx, [rsp + 0x68C]          ; n_miss
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    call dsv41_weights_prefetch_batch
+    test eax, eax
+    js .vfy_err_dispatch
+    mov eax, [rsp + 0x688]          ; n_hit
+    mov ecx, [rsp + 0x68C]          ; n_miss
+    lea rsi, [rsp + 0x5C8]
+    lea rdi, [rbx + Dsv41Ctx.ds_vfy_prev_pins + rax*4]
+    cld
+    rep movsd
+    mov eax, [rsp + 0x028]
+    mov [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], eax
+
+    ; Step 3: Fill Wave 1 GU tables at compacted [0..n_hit-1] and DN tables at original u
+    mov eax, r14d
+    imul eax, eax, DSV41_N_EXPERTS
+    mov r12, [rbx + Dsv41Ctx.expert_grp_tbl]
+    add r12, rax
+    mov r13, [rbx + Dsv41Ctx.uniq_ids_va]
+    xor ecx, ecx                    ; i = 0 .. n_hit - 1
+.vfy_w1_ft:
+    cmp ecx, [rsp + 0x688]
+    jae .vfy_w1_disp
+    mov ebp, [rsp + 0x388 + rcx*4]  ; original u = hit_u[i]
+    mov r8d, [r13 + rbp*4]          ; expert e (0..383)
+    movzx r9d, byte [r12 + r8]
+    shl r9, 8
+    lea r10, [r15 + Dsv41Layer.rate_groups + r9]
+    movzx eax, word [r10 + Dsv41RateGroup.expert_start]
+    sub r8d, eax                    ; e_loc
+
+    ; Compacted GU mask/slots in pred_uniq_{mask,slots}_va[i] (unused during verify)
+    mov rdx, [rbx + Dsv41Ctx.uniq_mask_va]
+    mov eax, [rdx + rbp*4]
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_mask_va]
+    mov [rdx + rcx*4], eax
+    mov rdx, [rbx + Dsv41Ctx.uniq_slots_va]
+    mov eax, [rdx + rbp*4]
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_slots_va]
+    mov [rdx + rcx*4], eax
+
+    mov r11, [rsp + 0x128 + rcx*8]  ; hit live_va
+    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
+    mov [rdx + rcx*8], r11
+    movzx eax, word [r10 + Dsv41RateGroup.n_gate]
+    mov rdx, [rbx + Dsv41Ctx.gate_n_va]
+    mov [rdx + rcx*4], eax
+    imul rax, rax, DSV41_TRELLIS_BYTES_PER_N
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.up_ptrs_va]
+    mov [rdx + rcx*8], r11
+    movzx eax, word [r10 + Dsv41RateGroup.n_up]
+    mov rdx, [rbx + Dsv41Ctx.up_n_va]
+    mov [rdx + rcx*4], eax
+    imul rax, rax, DSV41_TRELLIS_BYTES_PER_N
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.dn_ptrs_va]
+    mov [rdx + rbp*8], r11          ; original index u for bit-exact k_moe_dn
+    movzx eax, word [r10 + Dsv41RateGroup.n_dn]
+    mov rdx, [rbx + Dsv41Ctx.dn_n_va]
+    mov [rdx + rbp*4], eax
+
+    imul rax, r8, DSV41_SUH_GATE_BYTES
+    imul r9,  r8, DSV41_SVH_GATE_BYTES
+    mov r11, [r10 + Dsv41RateGroup.gate_suh_va]
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.gate_suh_ptrs_va]
+    mov [rdx + rcx*8], r11
+    mov r11, [r10 + Dsv41RateGroup.gate_svh_va]
+    add r11, r9
+    mov rdx, [rbx + Dsv41Ctx.gate_svh_ptrs_va]
+    mov [rdx + rcx*8], r11
+    mov r11, [r10 + Dsv41RateGroup.up_suh_va]
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.up_suh_ptrs_va]
+    mov [rdx + rcx*8], r11
+    mov r11, [r10 + Dsv41RateGroup.up_svh_va]
+    add r11, r9
+    mov rdx, [rbx + Dsv41Ctx.up_svh_ptrs_va]
+    mov [rdx + rcx*8], r11
+    mov r11, [r10 + Dsv41RateGroup.dn_suh_va]
+    add r11, r9
+    mov rdx, [rbx + Dsv41Ctx.dn_suh_ptrs_va]
+    mov [rdx + rbp*8], r11
+    mov r11, [r10 + Dsv41RateGroup.dn_svh_va]
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.dn_svh_ptrs_va]
+    mov [rdx + rbp*8], r11
+
+    inc ecx
+    jmp .vfy_w1_ft
+
+.vfy_w1_disp:
+    sfence
+    ; Step 4: Dispatch Wave 1 k_stq_pair1_moe_gu (n_hit experts) and kick GPU
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_moe_mid_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov [rax + 0x08], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
+    mov [rax + 0x10], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_ptrs_va]
+    mov [rax + 0x18], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_suh_ptrs_va]
+    mov [rax + 0x20], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_svh_ptrs_va]
+    mov [rax + 0x28], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_suh_ptrs_va]
+    mov [rax + 0x30], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_svh_ptrs_va]
+    mov [rax + 0x38], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_n_va]
+    mov [rax + 0x40], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_n_va]
+    mov [rax + 0x48], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_mask_va]
+    mov [rax + 0x50], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_slots_va]
+    mov [rax + 0x58], rdx
+    mov rdx, [rbx + Dsv41Ctx.pair1_table_va]
+    mov [rax + 0x60], rdx
+    mov dword [rax + 0x68], DSV41_HIDDEN
+    mov dword [rax + 0x6C], DSV41_MOE_INTER
+    mov dword [rax + 0x70], DSV41_TOP_K
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x74], edx
+    mov dword [rax + 0x78], DSV41_SWIGLU_LIMIT_F32
+    mov edx, [rsp + 0x688]          ; n_hit
+    imul edx, edx, 18 * 256
+    mov rdi, [rbx + Dsv41Ctx.k_moe_gu]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 4096
+    mov r9d, [rsp + 0x690]          ; hit_bar
+    call kfd_enqueue
+    call kfd_kick                   ; overlap Wave 1 GPU compute with NVMe miss reads
+
+    ; Step 5: Reap in-flight SSD / D2H misses into live_vas[n_hit .. n_uniq-1]
+    mov eax, [rsp + 0x688]          ; n_hit
+    lea r8, [rsp + 0x128 + rax*8]
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rsp + 0x5C8]          ; miss_rec
+    mov edx, [rsp + 0x68C]          ; n_miss
+    mov ecx, WS_FLAG_ALLOW_DIRECT_GTT
+    call dsv41_weights_resolve_batch
+    test eax, eax
+    js .vfy_err_dispatch
+
+    mov rdi, rbx
+    call ds_agg_ssd_reads
+    mov ecx, 1
+    cmp rax, [rbx + Dsv41Ctx.last_io_seq]
+    jne .vfy_w2_bar3
+    test edx, edx
+    jz .vfy_w2_bar_ok
+.vfy_w2_bar3:
+    mov ecx, 3
+    test edx, edx
+    jnz .vfy_w2_bar_ok
+    mov [rbx + Dsv41Ctx.last_io_seq], rax
+.vfy_w2_bar_ok:
+    mov [rsp + 0x2B0], ecx          ; miss_bar
+
+%ifndef GFX1151
+    ; Fire L+3 async Pool B -> Pool A H2D prefetch (deduped across B rows)
+    mov r8d, [rsp + 0x2B4]
+    test r8d, r8d
+    js .vfy_w2_l3_done
+    imul r8d, r8d, DSV41_N_EXPERTS
+    mov r9d, [rsp + 0x000]
+    imul r9d, r9d, DSV41_TOP_K
+    mov r10, [rbx + Dsv41Ctx.pred_topk_ids_va]
+    lea r11, [rsp + 0x2C8]
+    xor edx, edx
+    xor ecx, ecx
+.vfy_w2_l3_dd:
+    cmp ecx, r9d
+    jae .vfy_w2_l3_fire
+    mov esi, [r10 + rcx*4]
+    add esi, r8d
+    xor edi, edi
+.vfy_w2_l3_chk:
+    cmp edi, edx
+    jae .vfy_w2_l3_add
+    cmp [r11 + rdi*4], esi
+    je .vfy_w2_l3_nx
+    inc edi
+    jmp .vfy_w2_l3_chk
+.vfy_w2_l3_add:
+    mov [r11 + rdx*4], esi
+    inc edx
+.vfy_w2_l3_nx:
+    inc ecx
+    jmp .vfy_w2_l3_dd
+.vfy_w2_l3_fire:
+    test edx, edx
+    jz .vfy_w2_l3_done
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rsp + 0x2C8]
+    call dsv41_weights_prefetch_h2d_only
+.vfy_w2_l3_done:
+%endif
+
+    ; Step 6: Fill Wave 2 GU tables at disjoint [n_hit .. n_uniq-1] and DN at original u
+    mov eax, r14d
+    imul eax, eax, DSV41_N_EXPERTS
+    mov r12, [rbx + Dsv41Ctx.expert_grp_tbl]
+    add r12, rax
+    mov r13, [rbx + Dsv41Ctx.uniq_ids_va]
+    xor ecx, ecx                    ; j = 0 .. n_miss - 1
+.vfy_w2_ft:
+    cmp ecx, [rsp + 0x68C]
+    jae .vfy_w2_disp
+    mov esi, [rsp + 0x688]
+    add esi, ecx                    ; dst = n_hit + j (disjoint from Wave 1)
+    mov ebp, [rsp + 0x508 + rcx*4]  ; original u = miss_u[j]
+    mov r8d, [r13 + rbp*4]          ; expert e (0..383)
+    movzx r9d, byte [r12 + r8]
+    shl r9, 8
+    lea r10, [r15 + Dsv41Layer.rate_groups + r9]
+    movzx eax, word [r10 + Dsv41RateGroup.expert_start]
+    sub r8d, eax                    ; e_loc
+
+    mov rdx, [rbx + Dsv41Ctx.uniq_mask_va]
+    mov eax, [rdx + rbp*4]
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_mask_va]
+    mov [rdx + rsi*4], eax
+    mov rdx, [rbx + Dsv41Ctx.uniq_slots_va]
+    mov eax, [rdx + rbp*4]
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_slots_va]
+    mov [rdx + rsi*4], eax
+
+    mov r11, [rsp + 0x128 + rsi*8]  ; miss live_va
+    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
+    mov [rdx + rsi*8], r11
+    movzx eax, word [r10 + Dsv41RateGroup.n_gate]
+    mov rdx, [rbx + Dsv41Ctx.gate_n_va]
+    mov [rdx + rsi*4], eax
+    imul rax, rax, DSV41_TRELLIS_BYTES_PER_N
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.up_ptrs_va]
+    mov [rdx + rsi*8], r11
+    movzx eax, word [r10 + Dsv41RateGroup.n_up]
+    mov rdx, [rbx + Dsv41Ctx.up_n_va]
+    mov [rdx + rsi*4], eax
+    imul rax, rax, DSV41_TRELLIS_BYTES_PER_N
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.dn_ptrs_va]
+    mov [rdx + rbp*8], r11
+    movzx eax, word [r10 + Dsv41RateGroup.n_dn]
+    mov rdx, [rbx + Dsv41Ctx.dn_n_va]
+    mov [rdx + rbp*4], eax
+
+    imul rax, r8, DSV41_SUH_GATE_BYTES
+    imul r9,  r8, DSV41_SVH_GATE_BYTES
+    mov r11, [r10 + Dsv41RateGroup.gate_suh_va]
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.gate_suh_ptrs_va]
+    mov [rdx + rsi*8], r11
+    mov r11, [r10 + Dsv41RateGroup.gate_svh_va]
+    add r11, r9
+    mov rdx, [rbx + Dsv41Ctx.gate_svh_ptrs_va]
+    mov [rdx + rsi*8], r11
+    mov r11, [r10 + Dsv41RateGroup.up_suh_va]
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.up_suh_ptrs_va]
+    mov [rdx + rsi*8], r11
+    mov r11, [r10 + Dsv41RateGroup.up_svh_va]
+    add r11, r9
+    mov rdx, [rbx + Dsv41Ctx.up_svh_ptrs_va]
+    mov [rdx + rsi*8], r11
+    mov r11, [r10 + Dsv41RateGroup.dn_suh_va]
+    add r11, r9
+    mov rdx, [rbx + Dsv41Ctx.dn_suh_ptrs_va]
+    mov [rdx + rbp*8], r11
+    mov r11, [r10 + Dsv41RateGroup.dn_svh_va]
+    add r11, rax
+    mov rdx, [rbx + Dsv41Ctx.dn_svh_ptrs_va]
+    mov [rdx + rbp*8], r11
+
+    inc ecx
+    jmp .vfy_w2_ft
+
+.vfy_w2_disp:
+    mov eax, [rsp + 0x028]          ; n_uniq
+    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
+    mov qword [rdx + rax*8], 0
+    mov rdx, [rbx + Dsv41Ctx.dn_ptrs_va]
+    mov qword [rdx + rax*8], 0
+    mov rdx, [rbx + Dsv41Ctx.uniq_mask_va]
+    mov dword [rdx + rax*4], 0
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_mask_va]
+    mov dword [rdx + rax*4], 0
+    sfence
+    VFY_PROF_ACC_NOSYNC PROF_VFY_MOE_RESOLVE_IO
+
+    ; Step 7: Dispatch Wave 2 k_stq_pair1_moe_gu (n_miss experts at base + n_hit)
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov r8d, [rsp + 0x688]          ; n_hit
+    mov r9, r8
+    shl r9, 3                       ; n_hit * 8
+    mov r10, r8
+    shl r10, 2                      ; n_hit * 4
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_moe_mid_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_h_norm_va]
+    mov [rax + 0x08], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_ptrs_va]
+    add rdx, r9
+    mov [rax + 0x10], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_ptrs_va]
+    add rdx, r9
+    mov [rax + 0x18], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_suh_ptrs_va]
+    add rdx, r9
+    mov [rax + 0x20], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_svh_ptrs_va]
+    add rdx, r9
+    mov [rax + 0x28], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_suh_ptrs_va]
+    add rdx, r9
+    mov [rax + 0x30], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_svh_ptrs_va]
+    add rdx, r9
+    mov [rax + 0x38], rdx
+    mov rdx, [rbx + Dsv41Ctx.gate_n_va]
+    add rdx, r10
+    mov [rax + 0x40], rdx
+    mov rdx, [rbx + Dsv41Ctx.up_n_va]
+    add rdx, r10
+    mov [rax + 0x48], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_mask_va]
+    add rdx, r10
+    mov [rax + 0x50], rdx
+    mov rdx, [rbx + Dsv41Ctx.pred_uniq_slots_va]
+    add rdx, r10
+    mov [rax + 0x58], rdx
+    mov rdx, [rbx + Dsv41Ctx.pair1_table_va]
+    mov [rax + 0x60], rdx
+    mov dword [rax + 0x68], DSV41_HIDDEN
+    mov dword [rax + 0x6C], DSV41_MOE_INTER
+    mov dword [rax + 0x70], DSV41_TOP_K
+    mov edx, [rbx + Dsv41Ctx.pair1_flags]
+    mov [rax + 0x74], edx
+    mov dword [rax + 0x78], DSV41_SWIGLU_LIMIT_F32
+    mov edx, [rsp + 0x68C]          ; n_miss
+    imul edx, edx, 18 * 256
+    mov rdi, [rbx + Dsv41Ctx.k_moe_gu]
+    mov rsi, rax
+    mov ecx, 256
+    mov r8d, 4096
+    mov r9d, [rsp + 0x2B0]          ; miss_bar
+    call kfd_enqueue
+    VFY_PROF_ACC_SYNC PROF_VFY_MOE_GU
+    jmp .vfy_moe_dn_go
+
+    ; --- Single-Wave Fast Path (100% resident hits or 100% cold misses) ---
+.vfy_single_wave:
     mov rdi, rbx
     call ds_agg_ssd_reads
     mov [rsp + 0x2A8], rax
@@ -3218,6 +3679,7 @@ dsv41_step_verify:
     call kfd_enqueue
     VFY_PROF_ACC_SYNC PROF_VFY_MOE_GU
 
+.vfy_moe_dn_go:
     ; Deduplicated single-read PAIR1 MoE DN (B, topk=6, split_u=6)
     mov rdi, rbx
     call eng_alloc_karg
@@ -3846,7 +4308,7 @@ dsv41_step_verify:
 .vfy_err_dret:
     mov eax, DSV41_ENG_ERR_DISPATCH
 .vfy_ret:
-    add rsp, 904
+    add rsp, 1944
     pop r15
     pop r14
     pop r13
