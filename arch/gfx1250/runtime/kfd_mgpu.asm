@@ -123,7 +123,9 @@ default rel
 %define AMDKFD_IOC_GET_CLOCK_COUNTERS 0xc0284b05        ; _IOWR('K', 0x05, 40 B)
 %define KFD_MEM_CONTIGUOUS      0x00800000              ; KFD_IOC_ALLOC_MEM_FLAGS_CONTIGUOUS (1 << 23)
 %define VRAM_CONTIG_MIN         0x00200000              ; 2 MiB
-%define VRAM_CONTIG_MAX         0x20000000              ; 512 MiB (excludes 3 GiB ws & 124 GiB KV)
+%define VRAM_CONTIG_MAX         0x20000000              ; 512 MiB default (overridden by PLASM_VRAM_CONTIG_MAX_MB)
+%define VRAM_CONTIG_MAX_MB_DEF  512
+%define VRAM_CONTIG_MAX_MB_CAP  1048576                 ; 1 TiB cap (prevents shl 20 overflow)
 
 ; Per-GPU state record (256 bytes per GPU)
 struc GpuCtx
@@ -219,7 +221,13 @@ kp_want:            resd 1              ; prof_init said profiling is requested
 kp_qprop:           resd 1              ; set ENABLE_PROFILING in amd_queue_t (default 1)
 g_va_2m:            resd 1              ; 1 by default (0 if PLASM_VA_2M=0)
 g_va_log:           resd 1              ; 1 if PLASM_VA_2M is present in env (log >=2 MiB VRAM allocs)
-g_vram_contig:      resd 1              ; 1 by default (0 if PLASM_VRAM_CONTIG=0)
+g_vram_contig:            resd 1        ; 1 by default (0 if PLASM_VRAM_CONTIG=0)
+g_vram_contig_max_set:    resd 1        ; 1 if PLASM_VRAM_CONTIG_MAX_MB parsed a valid override
+alignb 8
+g_vram_contig_asked_cnt:  resq 1        ; BOs where KFD_MEM_CONTIGUOUS was requested
+g_vram_contig_asked_bytes: resq 1       ; total aligned bytes of BOs asked contiguous
+g_vram_contig_fb_cnt:     resq 1        ; BOs that fell back to non-contiguous after alloc fail
+g_vram_contig_fb_bytes:   resq 1        ; total aligned bytes of fallen-back BOs
 kp_sig_bases:       resq MGPU_MAX_GPUS  ; per-GPU VRAM signal rings (default)
 alignb 8
 kp_clk_args:        resq 5              ; kfd_ioctl_get_clock_counters_args
@@ -263,10 +271,18 @@ kp_backend:                             ; ProfBackend (plasm_prof.inc)
 kp_backend_name:    db 'gfx1250-kfd-aql',0
 kp_env_sig:         db 'PLASM_KPROF_SIG=',0
 kp_env_qprop:       db 'PLASM_KPROF_QPROP=',0
+align 8
+g_vram_contig_max:        dq VRAM_CONTIG_MAX            ; 64-bit upper size bound (bytes); default 512 MiB
+g_vram_contig_max_mb:     dd VRAM_CONTIG_MAX_MB_DEF     ; 512 by default
 env_va_2m:          db 'PLASM_VA_2M=',0
 env_vram_contig:    db 'PLASM_VRAM_CONTIG=',0
-msg_vram_contig:    db '[VRAM_CONTIG] enabled=1 range=2M..512M',10
-msg_vram_contig_len equ ($ - msg_vram_contig)
+env_vram_contig_max_mb: db 'PLASM_VRAM_CONTIG_MAX_MB=',0
+str_vc_init_pfx:    db '[VRAM_CONTIG] enabled=1 range=2M..',0
+str_vc_stat_p1:     db '[VRAM_CONTIG] stats max_mb=',0
+str_vc_stat_p2:     db ' asked=',0
+str_vc_stat_p3:     db ' asked_bytes=',0
+str_vc_stat_p4:     db ' fallback=',0
+str_vc_stat_p5:     db ' fallback_bytes=',0
 kp_n_ib_copy:       db 'ib_copy',0
 kp_n_kick:          db 'doorbell',0
 kp_n_wait:          db 'sync_wait',0
@@ -390,6 +406,124 @@ m_fmt_render_path:
     pop rbx
     ret
 
+; Strict unsigned decimal parser capped at VRAM_CONTIG_MAX_MB_CAP (1 TiB).
+; rdi = NUL-terminated string -> rax = value, CF = 0 ok / CF = 1 invalid. Clobbers rax, rcx, rdi.
+m_parse_u64_strict:
+    xor eax,eax
+    movzx ecx,byte [rdi]
+    sub ecx,'0'
+    cmp ecx,9
+    ja .bad
+.lp:
+    imul rax,rax,10
+    add rax,rcx
+    cmp rax,VRAM_CONTIG_MAX_MB_CAP
+    ja .bad
+    inc rdi
+    movzx ecx,byte [rdi]
+    test ecx,ecx
+    jz .ok
+    sub ecx,'0'
+    cmp ecx,9
+    jbe .lp
+.bad:
+    stc
+    ret
+.ok:
+    clc
+    ret
+
+; Append NUL-terminated string rsi to rdi; returns updated rdi. Clobbers al, rsi.
+m_put_str:
+.lp:
+    mov al,[rsi]
+    test al,al
+    jz .done
+    mov [rdi],al
+    inc rdi
+    inc rsi
+    jmp .lp
+.done:
+    ret
+
+; Append unsigned 64-bit decimal rax to rdi; returns updated rdi. Clobbers rax, rcx, rdx, rsi, r8.
+m_put_u64_dec:
+    mov r8d,10
+    mov rcx,rax
+.count:                         ; move rdi past the last digit
+    inc rdi
+    xor edx,edx
+    div r8
+    test rax,rax
+    jnz .count
+    mov rax,rcx
+    mov rsi,rdi
+.write:                         ; write the digits from the last to the first
+    xor edx,edx
+    div r8
+    add dl,'0'
+    dec rsi
+    mov [rsi],dl
+    test rax,rax
+    jnz .write
+    ret
+
+; Emit "[VRAM_CONTIG] enabled=1 range=2M..<max_mb>M\n" to stderr. Preserves callee-saved regs.
+m_log_vram_contig_init:
+    sub rsp,136                 ; keeps rsp 16-byte aligned at the calls
+    mov rdi,rsp
+    lea rsi,[str_vc_init_pfx]
+    call m_put_str
+    mov eax,[g_vram_contig_max_mb]
+    call m_put_u64_dec
+    mov byte [rdi],'M'
+    mov byte [rdi+1],10
+    add rdi,2
+    mov rdx,rdi
+    sub rdx,rsp
+    mov rsi,rsp
+    mov edi,2
+    mov eax,SYS_write
+    syscall
+    add rsp,136
+    ret
+
+; Emit "[VRAM_CONTIG] stats max_mb=<M> asked=<N> asked_bytes=<B> fallback=<F> fallback_bytes=<FB>\n"
+; to stderr. Preserves callee-saved regs.
+kfd_mgpu_log_vram_contig_stats:
+    sub rsp,200                 ; keeps rsp 16-byte aligned at the calls
+    mov rdi,rsp
+    lea rsi,[str_vc_stat_p1]
+    call m_put_str
+    mov eax,[g_vram_contig_max_mb]
+    call m_put_u64_dec
+    lea rsi,[str_vc_stat_p2]
+    call m_put_str
+    mov rax,[g_vram_contig_asked_cnt]
+    call m_put_u64_dec
+    lea rsi,[str_vc_stat_p3]
+    call m_put_str
+    mov rax,[g_vram_contig_asked_bytes]
+    call m_put_u64_dec
+    lea rsi,[str_vc_stat_p4]
+    call m_put_str
+    mov rax,[g_vram_contig_fb_cnt]
+    call m_put_u64_dec
+    lea rsi,[str_vc_stat_p5]
+    call m_put_str
+    mov rax,[g_vram_contig_fb_bytes]
+    call m_put_u64_dec
+    mov byte [rdi],10
+    inc rdi
+    mov rdx,rdi
+    sub rdx,rsp
+    mov rsi,rsp
+    mov edi,2
+    mov eax,SYS_write
+    syscall
+    add rsp,200
+    ret
+
 ; Internal: m_alloc_one(rdi=gpu_ctx, rsi=va, rdx=size, ecx=flags, r8=&handle, r9d=do_mmap)
 ; Note: if do_mmap == 2, mmaps (size / 2) bytes (used for KFD_MEM_AQL_QUEUE 2x wrap BO).
 m_alloc_one:
@@ -418,6 +552,11 @@ m_alloc_one:
     mov [rdx+32],eax
     mov [rdx+36],r14d
 
+    bt r14d,23                  ; KFD_MEM_CONTIGUOUS (1 << 23)
+    jnc .no_ask_cnt
+    lock inc qword [g_vram_contig_asked_cnt]
+    lock add [g_vram_contig_asked_bytes],r13
+.no_ask_cnt:
     mov edi,[g_fd_kfd]
     mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
     mov eax,SYS_ioctl
@@ -443,6 +582,8 @@ m_alloc_one:
     syscall
     test rax,rax
     js .err
+    lock inc qword [g_vram_contig_fb_cnt]
+    lock add [g_vram_contig_fb_bytes],r13
 .alloc_ok:
 
     lea rdx,[m_ioc_buf]
@@ -540,23 +681,49 @@ kfd_mgpu_init:
     mov dword [g_va_2m],0
 .va2m_done:
     mov dword [g_vram_contig],1
+    mov dword [g_vram_contig_max_set],0
+    mov dword [g_vram_contig_max_mb],VRAM_CONTIG_MAX_MB_DEF
+    mov qword [g_vram_contig_max],VRAM_CONTIG_MAX
+    xor eax,eax
+    mov [g_vram_contig_asked_cnt],rax
+    mov [g_vram_contig_asked_bytes],rax
+    mov [g_vram_contig_fb_cnt],rax
+    mov [g_vram_contig_fb_bytes],rax
     lea rsi,[env_vram_contig]
     call pp_env_find
     test rax,rax
-    jz .vram_contig_log
+    jz .vram_contig_max_env
     cmp byte [rax],'0'
-    jne .vram_contig_log
+    jne .vram_contig_max_env
     cmp byte [rax+1],0
-    jne .vram_contig_log
+    jne .vram_contig_max_env
     mov dword [g_vram_contig],0
+.vram_contig_max_env:
+    lea rsi,[env_vram_contig_max_mb]
+    call pp_env_find
+    test rax,rax
+    jz .vram_contig_log
+    mov rdi,rax
+    call m_parse_u64_strict
+    jc .vram_contig_log
+    test rax,rax
+    jnz .vram_contig_max_nz
+    mov dword [g_vram_contig],0
+    mov dword [g_vram_contig_max_mb],0
+    mov qword [g_vram_contig_max],0
+    mov dword [g_vram_contig_max_set],1
+    jmp .vram_contig_log
+.vram_contig_max_nz:
+    cmp rax,2
+    jb .vram_contig_log
+    mov [g_vram_contig_max_mb],eax
+    shl rax,20
+    mov [g_vram_contig_max],rax
+    mov dword [g_vram_contig_max_set],1
 .vram_contig_log:
     cmp dword [g_vram_contig],0
     je .vram_contig_done
-    mov edi,2
-    lea rsi,[msg_vram_contig]
-    mov edx,msg_vram_contig_len
-    mov eax,SYS_write
-    syscall
+    call m_log_vram_contig_init
 .vram_contig_done:
 
     ; Zero host-side kernel descriptor cache
@@ -1134,7 +1301,8 @@ kfd_mgpu_alloc_vram:
     jz .no_contig
     cmp r12,VRAM_CONTIG_MIN
     jb .no_contig
-    cmp r12,VRAM_CONTIG_MAX
+    mov rax,[g_vram_contig_max]
+    cmp r12,rax
     ja .no_contig
     or edx,KFD_MEM_CONTIGUOUS
 .no_contig:
@@ -1220,11 +1388,17 @@ kfd_mgpu_alloc_vram_p2p:
     je .p2p_no_contig
     cmp r12,VRAM_CONTIG_MIN
     jb .p2p_no_contig
-    cmp r12,VRAM_CONTIG_MAX
+    mov rax,[g_vram_contig_max]
+    cmp r12,rax
     ja .p2p_no_contig
     or ecx,KFD_MEM_CONTIGUOUS
 .p2p_no_contig:
     mov [rdx+36],ecx
+    bt ecx,23                   ; KFD_MEM_CONTIGUOUS (1 << 23)
+    jnc .p2p_no_ask_cnt
+    lock inc qword [g_vram_contig_asked_cnt]
+    lock add [g_vram_contig_asked_bytes],r12
+.p2p_no_ask_cnt:
 
     mov edi,[g_fd_kfd]
     mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
@@ -1252,6 +1426,8 @@ kfd_mgpu_alloc_vram_p2p:
     syscall
     test rax,rax
     js .fail
+    lock inc qword [g_vram_contig_fb_cnt]
+    lock add [g_vram_contig_fb_bytes],r12
 .p2p_alloc_ok:
 
     lea rdx,[m_ioc_buf]
@@ -3266,6 +3442,14 @@ kfd_mgpu_sync_all:
 kfd_mgpu_fini:
     sub rsp,8
     call prof_fini              ; no-op unless profiling is on
+    cmp dword [g_vram_contig_max_set],0
+    je .no_vc_stats
+    cmp dword [g_vram_contig],0
+    je .no_vc_stats
+    cmp qword [g_vram_contig_asked_cnt],0
+    je .no_vc_stats
+    call kfd_mgpu_log_vram_contig_stats
+.no_vc_stats:
     add rsp,8
     push rbx
     push r12
