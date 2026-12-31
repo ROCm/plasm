@@ -1,7 +1,7 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 ; Attention with the window KV rows in FP4 and the rotation of the output in the same launch.
-; LDS 152576 B, kernarg 184 B, code 25176 B. Layout: see arch/gfx1250/tools/co2plasm.py.
+; LDS 152576 B, kernarg 184 B, code 25212 B. Layout: see arch/gfx1250/tools/co2plasm.py.
 bits 64
 
 ; ---- kernel descriptor ----
@@ -439,19 +439,19 @@ bits 64
     dd 0xbf078102    ; 008f0: s_cmp_lg_u32 s2, 1
     dd 0xbfa200b9    ; 008f4: s_cbranch_scc1 185
     dd 0xbf048101    ; 008f8: s_cmp_lt_i32 s1, 1
-    dd 0xbfa21604    ; 008fc: s_cbranch_scc1 5636
+    dd 0xbfa2160d    ; 008fc: s_cbranch_scc1 5645
     dd 0xbf048201    ; 00900: s_cmp_lt_i32 s1, 2
-    dd 0xbfa21605    ; 00904: s_cbranch_scc1 5637
+    dd 0xbfa2160e    ; 00904: s_cbranch_scc1 5646
     dd 0xbf048301    ; 00908: s_cmp_lt_i32 s1, 3
-    dd 0xbfa21606    ; 0090c: s_cbranch_scc1 5638
+    dd 0xbfa2160f    ; 0090c: s_cbranch_scc1 5647
     dd 0xbf048401    ; 00910: s_cmp_lt_i32 s1, 4
-    dd 0xbfa21607    ; 00914: s_cbranch_scc1 5639
+    dd 0xbfa21610    ; 00914: s_cbranch_scc1 5648
     dd 0xbf048501    ; 00918: s_cmp_lt_i32 s1, 5
-    dd 0xbfa21608    ; 0091c: s_cbranch_scc1 5640
+    dd 0xbfa21611    ; 0091c: s_cbranch_scc1 5649
     dd 0xbf048601    ; 00920: s_cmp_lt_i32 s1, 6
-    dd 0xbfa21609    ; 00924: s_cbranch_scc1 5641
+    dd 0xbfa21612    ; 00924: s_cbranch_scc1 5650
     dd 0xbf048701    ; 00928: s_cmp_lt_i32 s1, 7
-    dd 0xbfa2160a    ; 0092c: s_cbranch_scc1 5642
+    dd 0xbfa21613    ; 0092c: s_cbranch_scc1 5651
     dd 0xbf048801    ; 00930: s_cmp_lt_i32 s1, 8
     dd 0xbfa10001    ; 00934: s_cbranch_scc0 1
     dd 0xbeab0065    ; 00938: s_mov_b32 s43, s101
@@ -519,17 +519,17 @@ bits 64
     dd 0xd7610000, 0x02012a06    ; 00aa0: v_writelane_b32 v0 /*v256*/, s6, 21
     dd 0xd7610000, 0x02012c07    ; 00aa8: v_writelane_b32 v0 /*v256*/, s7, 22
     dd 0xbf864100    ; 00ab0: s_set_vgpr_msb 0x4100
-    dd 0xbfa215ac    ; 00ab4: s_cbranch_scc1 5548
+    dd 0xbfa215b5    ; 00ab4: s_cbranch_scc1 5557
     dd 0xbf048a01    ; 00ab8: s_cmp_lt_i32 s1, 10
-    dd 0xbfa215ad    ; 00abc: s_cbranch_scc1 5549
+    dd 0xbfa215b6    ; 00abc: s_cbranch_scc1 5558
     dd 0xbf048b01    ; 00ac0: s_cmp_lt_i32 s1, 11
-    dd 0xbfa215ae    ; 00ac4: s_cbranch_scc1 5550
+    dd 0xbfa215b7    ; 00ac4: s_cbranch_scc1 5559
     dd 0xbf048c01    ; 00ac8: s_cmp_lt_i32 s1, 12
-    dd 0xbfa215af    ; 00acc: s_cbranch_scc1 5551
+    dd 0xbfa215b8    ; 00acc: s_cbranch_scc1 5560
     dd 0xbf048d01    ; 00ad0: s_cmp_lt_i32 s1, 13
-    dd 0xbfa215b0    ; 00ad4: s_cbranch_scc1 5552
+    dd 0xbfa215b9    ; 00ad4: s_cbranch_scc1 5561
     dd 0xbf048e01    ; 00ad8: s_cmp_lt_i32 s1, 14
-    dd 0xbfa215b1    ; 00adc: s_cbranch_scc1 5553
+    dd 0xbfa215ba    ; 00adc: s_cbranch_scc1 5562
     dd 0xbf078f01    ; 00ae0: s_cmp_lg_u32 s1, 15
     dd 0xbfa10001    ; 00ae4: s_cbranch_scc0 1
     dd 0xbeb20065    ; 00ae8: s_mov_b32 s50, s101
@@ -821,19 +821,19 @@ bits 64
     dd 0xbf078102    ; 01130: s_cmp_lg_u32 s2, 1
     dd 0xbfa200a8    ; 01134: s_cbranch_scc1 168
     dd 0xbf048101    ; 01138: s_cmp_lt_i32 s1, 1
-    dd 0xbfa2141d    ; 0113c: s_cbranch_scc1 5149
+    dd 0xbfa21426    ; 0113c: s_cbranch_scc1 5158
     dd 0xbf048201    ; 01140: s_cmp_lt_i32 s1, 2
-    dd 0xbfa2141e    ; 01144: s_cbranch_scc1 5150
+    dd 0xbfa21427    ; 01144: s_cbranch_scc1 5159
     dd 0xbf048301    ; 01148: s_cmp_lt_i32 s1, 3
-    dd 0xbfa2141f    ; 0114c: s_cbranch_scc1 5151
+    dd 0xbfa21428    ; 0114c: s_cbranch_scc1 5160
     dd 0xbf048401    ; 01150: s_cmp_lt_i32 s1, 4
-    dd 0xbfa21420    ; 01154: s_cbranch_scc1 5152
+    dd 0xbfa21429    ; 01154: s_cbranch_scc1 5161
     dd 0xbf048501    ; 01158: s_cmp_lt_i32 s1, 5
-    dd 0xbfa21421    ; 0115c: s_cbranch_scc1 5153
+    dd 0xbfa2142a    ; 0115c: s_cbranch_scc1 5162
     dd 0xbf048601    ; 01160: s_cmp_lt_i32 s1, 6
-    dd 0xbfa21422    ; 01164: s_cbranch_scc1 5154
+    dd 0xbfa2142b    ; 01164: s_cbranch_scc1 5163
     dd 0xbf048701    ; 01168: s_cmp_lt_i32 s1, 7
-    dd 0xbfa21423    ; 0116c: s_cbranch_scc1 5155
+    dd 0xbfa2142c    ; 0116c: s_cbranch_scc1 5164
     dd 0xbf048801    ; 01170: s_cmp_lt_i32 s1, 8
     dd 0xbfa10001    ; 01174: s_cbranch_scc0 1
     dd 0xbeab0065    ; 01178: s_mov_b32 s43, s101
@@ -891,17 +891,17 @@ bits 64
     dd 0x7e000000    ; 012a8: v_nop
     dd 0xbf048901    ; 012ac: s_cmp_lt_i32 s1, 9
     dd 0xbf860100    ; 012b0: s_set_vgpr_msb 0x100
-    dd 0xbfa213d5    ; 012b4: s_cbranch_scc1 5077
+    dd 0xbfa213de    ; 012b4: s_cbranch_scc1 5086
     dd 0xbf048a01    ; 012b8: s_cmp_lt_i32 s1, 10
-    dd 0xbfa213d6    ; 012bc: s_cbranch_scc1 5078
+    dd 0xbfa213df    ; 012bc: s_cbranch_scc1 5087
     dd 0xbf048b01    ; 012c0: s_cmp_lt_i32 s1, 11
-    dd 0xbfa213d7    ; 012c4: s_cbranch_scc1 5079
+    dd 0xbfa213e0    ; 012c4: s_cbranch_scc1 5088
     dd 0xbf048c01    ; 012c8: s_cmp_lt_i32 s1, 12
-    dd 0xbfa213d8    ; 012cc: s_cbranch_scc1 5080
+    dd 0xbfa213e1    ; 012cc: s_cbranch_scc1 5089
     dd 0xbf048d01    ; 012d0: s_cmp_lt_i32 s1, 13
-    dd 0xbfa213d9    ; 012d4: s_cbranch_scc1 5081
+    dd 0xbfa213e2    ; 012d4: s_cbranch_scc1 5090
     dd 0xbf048e01    ; 012d8: s_cmp_lt_i32 s1, 14
-    dd 0xbfa213da    ; 012dc: s_cbranch_scc1 5082
+    dd 0xbfa213e3    ; 012dc: s_cbranch_scc1 5091
     dd 0xbf078f01    ; 012e0: s_cmp_lg_u32 s1, 15
     dd 0xbfa10001    ; 012e4: s_cbranch_scc0 1
     dd 0xbeb20065    ; 012e8: s_mov_b32 s50, s101
@@ -3978,90 +3978,98 @@ bits 64
     dd 0xbf880f9f    ; 060e4: s_wait_alu depctr_va_vdst(0)
     dd 0xdb7c0030, 0x00000010    ; 060e8: ds_store_b128 v16, v[0:3] offset:48
     dd 0xbfc60000    ; 060f0: s_wait_dscnt 0x0
-    dd 0xd0714001, 0x7c080000, 0x7c7c0008    ; 060f4: tensor_store_from_lds s[8:11], s[0:7] scope:SCOPE_DEV
-    dd 0x7e000000    ; 06100: v_nop
-    dd 0xbfcb0000    ; 06104: s_wait_tensorcnt 0x0
-    dd 0xbfb60003    ; 06108: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
-    dd 0xbfb00000    ; 0610c: s_endpgm
-    dd 0xbea40065    ; 06110: s_mov_b32 s36, s101
-    dd 0xbf048201    ; 06114: s_cmp_lt_i32 s1, 2
-    dd 0xbfa1e9fb    ; 06118: s_cbranch_scc0 59899
-    dd 0xbea50065    ; 0611c: s_mov_b32 s37, s101
-    dd 0xbf048301    ; 06120: s_cmp_lt_i32 s1, 3
-    dd 0xbfa1e9fa    ; 06124: s_cbranch_scc0 59898
-    dd 0xbea60065    ; 06128: s_mov_b32 s38, s101
-    dd 0xbf048401    ; 0612c: s_cmp_lt_i32 s1, 4
-    dd 0xbfa1e9f9    ; 06130: s_cbranch_scc0 59897
-    dd 0xbea70065    ; 06134: s_mov_b32 s39, s101
-    dd 0xbf048501    ; 06138: s_cmp_lt_i32 s1, 5
-    dd 0xbfa1e9f8    ; 0613c: s_cbranch_scc0 59896
-    dd 0xbea80065    ; 06140: s_mov_b32 s40, s101
-    dd 0xbf048601    ; 06144: s_cmp_lt_i32 s1, 6
-    dd 0xbfa1e9f7    ; 06148: s_cbranch_scc0 59895
-    dd 0xbea90065    ; 0614c: s_mov_b32 s41, s101
-    dd 0xbf048701    ; 06150: s_cmp_lt_i32 s1, 7
-    dd 0xbfa1e9f6    ; 06154: s_cbranch_scc0 59894
-    dd 0xbeaa0065    ; 06158: s_mov_b32 s42, s101
-    dd 0xbf048801    ; 0615c: s_cmp_lt_i32 s1, 8
-    dd 0xbfa2e9f5    ; 06160: s_cbranch_scc1 59893
-    dd 0xbfa0e9f5    ; 06164: s_branch 59893
-    dd 0xbeac0065    ; 06168: s_mov_b32 s44, s101
-    dd 0xbf048a01    ; 0616c: s_cmp_lt_i32 s1, 10
-    dd 0xbfa1ea53    ; 06170: s_cbranch_scc0 59987
-    dd 0xbead0065    ; 06174: s_mov_b32 s45, s101
-    dd 0xbf048b01    ; 06178: s_cmp_lt_i32 s1, 11
-    dd 0xbfa1ea52    ; 0617c: s_cbranch_scc0 59986
-    dd 0xbeae0065    ; 06180: s_mov_b32 s46, s101
-    dd 0xbf048c01    ; 06184: s_cmp_lt_i32 s1, 12
-    dd 0xbfa1ea51    ; 06188: s_cbranch_scc0 59985
-    dd 0xbeaf0065    ; 0618c: s_mov_b32 s47, s101
-    dd 0xbf048d01    ; 06190: s_cmp_lt_i32 s1, 13
-    dd 0xbfa1ea50    ; 06194: s_cbranch_scc0 59984
-    dd 0xbeb00065    ; 06198: s_mov_b32 s48, s101
-    dd 0xbf048e01    ; 0619c: s_cmp_lt_i32 s1, 14
-    dd 0xbfa1ea4f    ; 061a0: s_cbranch_scc0 59983
-    dd 0xbeb10065    ; 061a4: s_mov_b32 s49, s101
-    dd 0xbf078f01    ; 061a8: s_cmp_lg_u32 s1, 15
-    dd 0xbfa2ea4e    ; 061ac: s_cbranch_scc1 59982
-    dd 0xbfa0ea4e    ; 061b0: s_branch 59982
-    dd 0xbea40065    ; 061b4: s_mov_b32 s36, s101
-    dd 0xbf048201    ; 061b8: s_cmp_lt_i32 s1, 2
-    dd 0xbfa1ebe2    ; 061bc: s_cbranch_scc0 60386
-    dd 0xbea50065    ; 061c0: s_mov_b32 s37, s101
-    dd 0xbf048301    ; 061c4: s_cmp_lt_i32 s1, 3
-    dd 0xbfa1ebe1    ; 061c8: s_cbranch_scc0 60385
-    dd 0xbea60065    ; 061cc: s_mov_b32 s38, s101
-    dd 0xbf048401    ; 061d0: s_cmp_lt_i32 s1, 4
-    dd 0xbfa1ebe0    ; 061d4: s_cbranch_scc0 60384
-    dd 0xbea70065    ; 061d8: s_mov_b32 s39, s101
-    dd 0xbf048501    ; 061dc: s_cmp_lt_i32 s1, 5
-    dd 0xbfa1ebdf    ; 061e0: s_cbranch_scc0 60383
-    dd 0xbea80065    ; 061e4: s_mov_b32 s40, s101
-    dd 0xbf048601    ; 061e8: s_cmp_lt_i32 s1, 6
-    dd 0xbfa1ebde    ; 061ec: s_cbranch_scc0 60382
-    dd 0xbea90065    ; 061f0: s_mov_b32 s41, s101
-    dd 0xbf048701    ; 061f4: s_cmp_lt_i32 s1, 7
-    dd 0xbfa1ebdd    ; 061f8: s_cbranch_scc0 60381
-    dd 0xbeaa0065    ; 061fc: s_mov_b32 s42, s101
-    dd 0xbf048801    ; 06200: s_cmp_lt_i32 s1, 8
-    dd 0xbfa2ebdc    ; 06204: s_cbranch_scc1 60380
-    dd 0xbfa0ebdc    ; 06208: s_branch 60380
-    dd 0xbeac0065    ; 0620c: s_mov_b32 s44, s101
-    dd 0xbf048a01    ; 06210: s_cmp_lt_i32 s1, 10
-    dd 0xbfa1ec2a    ; 06214: s_cbranch_scc0 60458
-    dd 0xbead0065    ; 06218: s_mov_b32 s45, s101
-    dd 0xbf048b01    ; 0621c: s_cmp_lt_i32 s1, 11
-    dd 0xbfa1ec29    ; 06220: s_cbranch_scc0 60457
-    dd 0xbeae0065    ; 06224: s_mov_b32 s46, s101
-    dd 0xbf048c01    ; 06228: s_cmp_lt_i32 s1, 12
-    dd 0xbfa1ec28    ; 0622c: s_cbranch_scc0 60456
-    dd 0xbeaf0065    ; 06230: s_mov_b32 s47, s101
-    dd 0xbf048d01    ; 06234: s_cmp_lt_i32 s1, 13
-    dd 0xbfa1ec27    ; 06238: s_cbranch_scc0 60455
-    dd 0xbeb00065    ; 0623c: s_mov_b32 s48, s101
-    dd 0xbf048e01    ; 06240: s_cmp_lt_i32 s1, 14
-    dd 0xbfa1ec26    ; 06244: s_cbranch_scc0 60454
-    dd 0xbeb10065    ; 06248: s_mov_b32 s49, s101
-    dd 0xbf078f01    ; 0624c: s_cmp_lg_u32 s1, 15
-    dd 0xbfa2ec25    ; 06250: s_cbranch_scc1 60453
-    dd 0xbfa0ec25    ; 06254: s_branch 60453
+    dd 0xbfc50000    ; 060f4: s_wait_xcnt 0x0
+    dd 0xbee9007e    ; 060f8: s_mov_b32 s105, exec_lo    ; LDS flush before the tensor store
+    dd 0xbefe00bf    ; 060fc: s_mov_b32 exec_lo, 63
+    dd 0x7ffe0280    ; 06100: v_mov_b32_e32 v255, 0
+    dd 0xbf880f9f    ; 06104: s_wait_alu depctr_va_vdst(0)
+    dd 0xd8280000, 0x0000ffff    ; 06108: ds_or_b32 v255, v255
+    dd 0xbefe0069    ; 06110: s_mov_b32 exec_lo, s105
+    dd 0xbfc60000    ; 06114: s_wait_dscnt 0x0
+    dd 0xd0714001, 0x7c080000, 0x7c7c0008    ; 06118: tensor_store_from_lds s[8:11], s[0:7] scope:SCOPE_DEV
+    dd 0x7e000000    ; 06124: v_nop
+    dd 0xbfcb0000    ; 06128: s_wait_tensorcnt 0x0
+    dd 0xbfb60003    ; 0612c: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
+    dd 0xbfb00000    ; 06130: s_endpgm
+    dd 0xbea40065    ; 06134: s_mov_b32 s36, s101
+    dd 0xbf048201    ; 06138: s_cmp_lt_i32 s1, 2
+    dd 0xbfa1e9f2    ; 0613c: s_cbranch_scc0 59890
+    dd 0xbea50065    ; 06140: s_mov_b32 s37, s101
+    dd 0xbf048301    ; 06144: s_cmp_lt_i32 s1, 3
+    dd 0xbfa1e9f1    ; 06148: s_cbranch_scc0 59889
+    dd 0xbea60065    ; 0614c: s_mov_b32 s38, s101
+    dd 0xbf048401    ; 06150: s_cmp_lt_i32 s1, 4
+    dd 0xbfa1e9f0    ; 06154: s_cbranch_scc0 59888
+    dd 0xbea70065    ; 06158: s_mov_b32 s39, s101
+    dd 0xbf048501    ; 0615c: s_cmp_lt_i32 s1, 5
+    dd 0xbfa1e9ef    ; 06160: s_cbranch_scc0 59887
+    dd 0xbea80065    ; 06164: s_mov_b32 s40, s101
+    dd 0xbf048601    ; 06168: s_cmp_lt_i32 s1, 6
+    dd 0xbfa1e9ee    ; 0616c: s_cbranch_scc0 59886
+    dd 0xbea90065    ; 06170: s_mov_b32 s41, s101
+    dd 0xbf048701    ; 06174: s_cmp_lt_i32 s1, 7
+    dd 0xbfa1e9ed    ; 06178: s_cbranch_scc0 59885
+    dd 0xbeaa0065    ; 0617c: s_mov_b32 s42, s101
+    dd 0xbf048801    ; 06180: s_cmp_lt_i32 s1, 8
+    dd 0xbfa2e9ec    ; 06184: s_cbranch_scc1 59884
+    dd 0xbfa0e9ec    ; 06188: s_branch 59884
+    dd 0xbeac0065    ; 0618c: s_mov_b32 s44, s101
+    dd 0xbf048a01    ; 06190: s_cmp_lt_i32 s1, 10
+    dd 0xbfa1ea4a    ; 06194: s_cbranch_scc0 59978
+    dd 0xbead0065    ; 06198: s_mov_b32 s45, s101
+    dd 0xbf048b01    ; 0619c: s_cmp_lt_i32 s1, 11
+    dd 0xbfa1ea49    ; 061a0: s_cbranch_scc0 59977
+    dd 0xbeae0065    ; 061a4: s_mov_b32 s46, s101
+    dd 0xbf048c01    ; 061a8: s_cmp_lt_i32 s1, 12
+    dd 0xbfa1ea48    ; 061ac: s_cbranch_scc0 59976
+    dd 0xbeaf0065    ; 061b0: s_mov_b32 s47, s101
+    dd 0xbf048d01    ; 061b4: s_cmp_lt_i32 s1, 13
+    dd 0xbfa1ea47    ; 061b8: s_cbranch_scc0 59975
+    dd 0xbeb00065    ; 061bc: s_mov_b32 s48, s101
+    dd 0xbf048e01    ; 061c0: s_cmp_lt_i32 s1, 14
+    dd 0xbfa1ea46    ; 061c4: s_cbranch_scc0 59974
+    dd 0xbeb10065    ; 061c8: s_mov_b32 s49, s101
+    dd 0xbf078f01    ; 061cc: s_cmp_lg_u32 s1, 15
+    dd 0xbfa2ea45    ; 061d0: s_cbranch_scc1 59973
+    dd 0xbfa0ea45    ; 061d4: s_branch 59973
+    dd 0xbea40065    ; 061d8: s_mov_b32 s36, s101
+    dd 0xbf048201    ; 061dc: s_cmp_lt_i32 s1, 2
+    dd 0xbfa1ebd9    ; 061e0: s_cbranch_scc0 60377
+    dd 0xbea50065    ; 061e4: s_mov_b32 s37, s101
+    dd 0xbf048301    ; 061e8: s_cmp_lt_i32 s1, 3
+    dd 0xbfa1ebd8    ; 061ec: s_cbranch_scc0 60376
+    dd 0xbea60065    ; 061f0: s_mov_b32 s38, s101
+    dd 0xbf048401    ; 061f4: s_cmp_lt_i32 s1, 4
+    dd 0xbfa1ebd7    ; 061f8: s_cbranch_scc0 60375
+    dd 0xbea70065    ; 061fc: s_mov_b32 s39, s101
+    dd 0xbf048501    ; 06200: s_cmp_lt_i32 s1, 5
+    dd 0xbfa1ebd6    ; 06204: s_cbranch_scc0 60374
+    dd 0xbea80065    ; 06208: s_mov_b32 s40, s101
+    dd 0xbf048601    ; 0620c: s_cmp_lt_i32 s1, 6
+    dd 0xbfa1ebd5    ; 06210: s_cbranch_scc0 60373
+    dd 0xbea90065    ; 06214: s_mov_b32 s41, s101
+    dd 0xbf048701    ; 06218: s_cmp_lt_i32 s1, 7
+    dd 0xbfa1ebd4    ; 0621c: s_cbranch_scc0 60372
+    dd 0xbeaa0065    ; 06220: s_mov_b32 s42, s101
+    dd 0xbf048801    ; 06224: s_cmp_lt_i32 s1, 8
+    dd 0xbfa2ebd3    ; 06228: s_cbranch_scc1 60371
+    dd 0xbfa0ebd3    ; 0622c: s_branch 60371
+    dd 0xbeac0065    ; 06230: s_mov_b32 s44, s101
+    dd 0xbf048a01    ; 06234: s_cmp_lt_i32 s1, 10
+    dd 0xbfa1ec21    ; 06238: s_cbranch_scc0 60449
+    dd 0xbead0065    ; 0623c: s_mov_b32 s45, s101
+    dd 0xbf048b01    ; 06240: s_cmp_lt_i32 s1, 11
+    dd 0xbfa1ec20    ; 06244: s_cbranch_scc0 60448
+    dd 0xbeae0065    ; 06248: s_mov_b32 s46, s101
+    dd 0xbf048c01    ; 0624c: s_cmp_lt_i32 s1, 12
+    dd 0xbfa1ec1f    ; 06250: s_cbranch_scc0 60447
+    dd 0xbeaf0065    ; 06254: s_mov_b32 s47, s101
+    dd 0xbf048d01    ; 06258: s_cmp_lt_i32 s1, 13
+    dd 0xbfa1ec1e    ; 0625c: s_cbranch_scc0 60446
+    dd 0xbeb00065    ; 06260: s_mov_b32 s48, s101
+    dd 0xbf048e01    ; 06264: s_cmp_lt_i32 s1, 14
+    dd 0xbfa1ec1d    ; 06268: s_cbranch_scc0 60445
+    dd 0xbeb10065    ; 0626c: s_mov_b32 s49, s101
+    dd 0xbf078f01    ; 06270: s_cmp_lg_u32 s1, 15
+    dd 0xbfa2ec1c    ; 06274: s_cbranch_scc1 60444
+    dd 0xbfa0ec1c    ; 06278: s_branch 60444

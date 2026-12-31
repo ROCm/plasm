@@ -27,7 +27,9 @@ $CLANG -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-
 quiet env NASM=$NASM python3 -I ../../../tools/co2plasm.py "$OUT/attn_inv.co" k_attn_inv \
     "$OUT/k_dsv41_attn_a8w8_h16_inv.asm" --blob "$OUT/k_dsv41_attn_a8w8_h16_inv.bin" --verify
 # The same two kernels for FP4 KV of the compressed layers (DSV41_KV4). The files in opus_build also have
-# a v_nop behind each tensor load: add it again after a rebuild.
+# a v_nop behind each tensor load: add it again after a rebuild. k_dsv41_attn_a8w8_h16_inv_kv4 also has an LDS
+# flush (s_wait_xcnt, ds_or_b32 of 0 from 6 lanes, s_wait_dscnt) before its tensor store: add it
+# again too.
 $CLANG -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output -nogpulib \
     -D__HIPCC_RTC__ -mllvm -amdgpu-expert-scheduling-mode -mllvm -amdgpu-sched-strategy=coexec \
     -Iopus_src -Iopus_src/inc -o "$OUT/a8w8_16mx1_kv4.co" opus_src/mla_v41_prefill_a8w8_16mx1_16nx4_kv4.cu
