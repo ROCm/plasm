@@ -1,12 +1,13 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-# Plasm top-level build. Nothing here needs a GPU.
+# Plasm top-level build. Only test-gfx950 needs a GPU.
 #
 #   make verify     build the architecture targets below and run their selected ISA and ELF checks.
 #                   See docs/VERIFICATION.md for the separate builds and device requirements.
 #   make test-cpu   the tests that run on the CPU (includes the kernel hot-swap host code, Linux and
 #                   bare metal, against a device model: docs/HOTSWAP.md)
+#   make test-gfx950  kernel correctness on an MI355X (after make verify-gfx950)
 #   make check-formal   Lean proofs and CPU replay (docs/VERIFICATION.md)
 #   make gfx1151    gfx1151 port: translate the gfx1201 kernels, build the native gfx1151 kernels and the qwen4
 #                   serve engine with chunked prefill (arch/gfx1151/README.md; ROCm LLVM >= 20; some kernels do
@@ -53,7 +54,7 @@ G1250_ARCH := $(if $(ARCH),$(ARCH),gfx1250)
 endif
 
 .PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-gfx1100 \
-        verify-serving verify-baremetal test-cpu test-cpu-pytest gfx1151 gfx1151-kernels gfx1100 clean
+        verify-serving verify-baremetal test-cpu test-cpu-pytest test-gfx950 gfx1151 gfx1151-kernels gfx1100 clean
 
 all: verify
 
@@ -63,6 +64,7 @@ verify-gfx950:
 	$(MAKE) -C $(G950)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/dense all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4 all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G950)/engines/qwen4 FP8=1 all verify-fp8 OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.dflash all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.misc all verify OBJDUMP=$(OBJDUMP)
@@ -237,6 +239,16 @@ check-formal: test-replay test-formal-audit
 .PHONY: check-rocjitsu
 check-rocjitsu:
 	python3 -B tests/rocjitsu/check_contracts.py
+
+# kernels the GPU tests read that verify-gfx950 does not assemble: other qwen4 variants
+# (SAMPLING=1, FP8=1 MTP_K=7, multi-sequence) and the FP8 MoE kernels
+G950_TEST_BINS := k_sample k_lmhead_q4_0_b4_r128_smp k_gemv_bf16_b8_q k_ple_fused_b8 k_ple_l1_fused_b8 k_gqa_ns
+G950_TEST_KBINS := k_moe_gu_fp8 k_moe_dn_fp8 k_moe_ggu_fp8 k_moe_gdn_fp8
+
+test-gfx950:
+	$(MAKE) -C $(G950)/engines/qwen4 $(G950_TEST_BINS:%=build/%.bin)
+	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn $(G950_TEST_KBINS:%=build/%.bin)
+	python3 -m pytest $(G950)/tests
 
 # The last line is the quick form of the gfx1100 pf_gemm emulator suite (its CMAX 128 kernels, python3 and gcc
 # only): the check that fails when a kernel and its tests disagree on a buffer layout or on what a workgroup

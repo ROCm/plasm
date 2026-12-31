@@ -1,0 +1,64 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# Kernel correctness CI on AMD self-hosted runners. gfx950 (MI355X): build and statically verify every
+# gfx950 kernel and engine, then run the kernel correctness tests on the GPU (pytest). It runs on PRs
+# and on pushes to main that change the paths below, unless they change only Markdown.
+#
+# Runner: an MI355X with access to /dev/kfd and /dev/dri, NASM >= 2.16.03, GNU binutils, make,
+# python3 with venv, and ROCm LLVM at /opt/rocm/llvm/bin (or the ROCM_LLVM repository variable).
+# With several GPUs per machine, register one runner per GPU and set PLASM_KFD_NODE in each
+# runner's environment. A PR runs its own copy of this file and its own code on the runner, so
+# start each runner in its own container with `docker run --rm` and register it with
+# `config.sh --ephemeral`: it takes one job and exits, and Docker deletes the container. Also set
+# Settings > Actions > General to require approval for workflows from all external contributors.
+name: kernel correctness
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "arch/gfx950/**"
+      - "toolchain/**"
+      - "pyproject.toml"
+      - "Makefile"
+      - ".github/workflows/kernel-correctness.yml"
+      - "!**/*.md"
+  push:
+    branches: [main]
+    paths:
+      - "arch/gfx950/**"
+      - "toolchain/**"
+      - "pyproject.toml"
+      - "Makefile"
+      - ".github/workflows/kernel-correctness.yml"
+      - "!**/*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-correctness-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gfx950:
+    # Skips PRs from forks. A fork can remove this line in its own copy of the file, so the approval
+    # setting above is what keeps unreviewed fork code off the runner.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Self-hosted MI355X runners: add their labels here once the runners are registered.
+    runs-on: self-hosted
+    timeout-minutes: 120
+    env:
+      LLVM: ${{ vars.ROCM_LLVM || '/opt/rocm/llvm/bin' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Python packages for the tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy ml_dtypes pytest
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build and verify every gfx950 kernel and engine
+        run: make -j"$(nproc)" verify-gfx950 LLVM="$LLVM"
+      - name: Kernel correctness on the GPU
+        run: make test-gfx950 LLVM="$LLVM"
