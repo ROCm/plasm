@@ -1446,23 +1446,22 @@ int main(int argc, char **argv) {
                 return 2;
             }
             dsv41_kernels_use_moe_gu_exit_all(1);
-            fprintf(stderr, "server: DSV41_MOE_GU_EXIT_ALL=1: MoE GU epilogue row early-exit variants (CPU tests only, no GPU run yet)\n");
+            fprintf(stderr, "server: DSV41_MOE_GU_EXIT_ALL=1: MoE GU epilogue row early-exit variants\n");
         }
     }
     {
-        const char *rvs = getenv("DSV41_ROUTER_V6_STORE");
-        if (rvs && *rvs && strcmp(rvs, "0")) {
-            if (strcmp(rvs, "1") && strcmp(rvs, "2")) {
-                fprintf(stderr, "server: invalid DSV41_ROUTER_V6_STORE (want 0, 1 or 2)\n");
+        const char *rns = getenv("DSV41_ROUTER_V6_NOSCORE");
+        if (rns && *rns && strcmp(rns, "0")) {
+            if (strcmp(rns, "1")) {
+                fprintf(stderr, "server: invalid DSV41_ROUTER_V6_NOSCORE (want 0 or 1)\n");
                 return 2;
             }
             if (!dsv41_router_v6_r2_enabled()) {
-                fprintf(stderr, "server: DSV41_ROUTER_V6_STORE requires DSV41_ROUTER_V6_R2=1\n");
+                fprintf(stderr, "server: DSV41_ROUTER_V6_NOSCORE=1 requires DSV41_ROUTER_V6_R2=1\n");
                 return 2;
             }
-            dsv41_kernels_use_router_v6_store(*rvs - '0');
-            fprintf(stderr, "server: DSV41_ROUTER_V6_STORE=%s: router r6_16x48 %s (CPU tests only, no GPU run yet)\n",
-                    rvs, *rvs == '1' ? "winners 4b33e5fc4703" : "noscore 6c5b72f6c362");
+            dsv41_kernels_use_router_v6_noscore(1);
+            fprintf(stderr, "server: DSV41_ROUTER_V6_NOSCORE=1: router r6_16x48 noscore 6c5b72f6c362\n");
         }
     }
     const char *s4 = getenv("DSV41_SEAM_S4");

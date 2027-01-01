@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""CPU verification for the router_r6 store variants (winners and noscore).
+"""CPU verification for the router_r6 build without raw scores (noscore).
 
 Checks:
-  1. Compiles router_r6.cpp on CPU (-DRT_CPU) for r6, winners (-DONLY_WINNERS),
-     and noscore (-DOMIT_SCORES) and compares all 37 cases bit-for-bit.
+  1. Compiles router_r6.cpp on CPU (-DRT_CPU) for r6 and noscore
+     (-DOMIT_SCORES) and compares all 37 cases bit-for-bit.
   2. Verifies noscore leaves the raw score buffer untouched on the fast path
      (97 <= M <= 384, E == 384, k == 6).
   3. Assembles the committed host/c64_build/k_dsv41_router_v6_r6_16x48_*.asm
      listings, checks descriptors, verifies v_nop after every tensor_load_*,
      and checks gfx1250 VALU/memory hazards (0 RAW, 0 WAR, 0 LOAD).
-
-CPU tests only, no GPU run yet.
 """
 
 import ctypes
@@ -96,7 +94,6 @@ def verify_asm_listings(tdp: Path) -> None:
     bins: list[str] = []
     for name in (
         "k_dsv41_router_v6_r6_16x48.asm",
-        "k_dsv41_router_v6_r6_16x48_winners.asm",
         "k_dsv41_router_v6_r6_16x48_noscore.asm",
     ):
         asm_p = C64_BUILD / name
@@ -147,7 +144,6 @@ def main() -> int:
     ]
     variants = [
         ("r6", []),
-        ("winners", ["-DONLY_WINNERS"]),
         ("noscore", ["-DOMIT_SCORES"]),
     ]
 
@@ -181,7 +177,7 @@ def main() -> int:
             libs[nm] = load_lib(so_p)
 
         ref = libs["r6"]
-        loaded = [(nm, libs[nm]) for nm in ("winners", "noscore")]
+        loaded = [(nm, libs[nm]) for nm in ("noscore",)]
         cases = [
             ("M160_uni", 160, 384, 6, "uni", 0, 1.0),
             ("M160_skew", 160, 384, 6, "skew", 0, 1.0),

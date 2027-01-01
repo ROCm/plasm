@@ -1,6 +1,8 @@
-# c64 MoE GU Row Early-Exit and Router Store Variants (Draft)
+# c64 MoE GU Row Early-Exit and Router without Raw Scores
 
-**Status: CPU tests only, no GPU run yet.**
+**Status:** on one gfx1250 GPU, every kernel here gives the same output bytes as the
+kernel it replaces (random weights, 3 to 12 row counts per family). The whole server
+has not run on a GPU with these switches yet.
 
 This directory holds the kernel sources and CPU tests for two opt-in c64 kernel
 sets (both off by default):
@@ -26,18 +28,13 @@ the same ABI, grid, block size, and LDS:
 `DSV41_MOE_GU_V6C_REAL=1` with `DSV41_MOE_GU_BIG=1`, or `DSV41_MOE_GU_R32=1`.
 The `s1nb3` slot remains controlled by `DSV41_MOE_GU_EXIT=1`.
 
-## 2. Router `r6_16x48` Store Variants (`DSV41_ROUTER_V6_STORE={0,1,2}`)
+## 2. Router `r6_16x48` without Raw Scores (`DSV41_ROUTER_V6_NOSCORE=1`)
 
-Builds two store variants of `router_r6.cpp` (same 96 B kernarg ABI, 308,240 B
-LDS, and `M 97..384` range as `k_dsv41_router_v6_r6_16x48.asm`):
-
-- `DSV41_ROUTER_V6_STORE=1` (`k_dsv41_router_v6_r6_16x48_winners.asm`, `-DONLY_WINNERS`):
-  omits 672 private 16-byte LDS candidate writes per workgroup (`router_fast6.inc`
-  lines 148-151) while keeping all 96 published entries and still writing every
-  raw global score (`router_fast6.inc` line 93).
-- `DSV41_ROUTER_V6_STORE=2` (`k_dsv41_router_v6_r6_16x48_noscore.asm`, `-DOMIT_SCORES`):
-  suppresses the global raw score buffer stores on the `97 <= M <= 384, E == 384,
-  k == 6` fast path while keeping `ids`, `wt`, `tasks`, and `nt` identical.
+`k_dsv41_router_v6_r6_16x48_noscore.asm` is `router_r6.cpp` built with
+`-DOMIT_SCORES`: same 96 B kernarg ABI, 308,240 B LDS, and `M 97..384` range as
+`k_dsv41_router_v6_r6_16x48.asm`. It suppresses the global raw score buffer
+stores on the `97 <= M <= 384, E == 384, k == 6` fast path while keeping `ids`,
+`wt`, `tasks`, and `nt` identical.
 
 Requires `DSV41_ROUTER_V6_R2=1`.
 

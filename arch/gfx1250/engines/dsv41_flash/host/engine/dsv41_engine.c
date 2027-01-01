@@ -319,7 +319,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if ((dsv41_router_v6_r2_enabled() || dsv41_router_v6f_r7_enabled() || dsv41_seam_v6_pack_enabled() || dsv41_moe_gu_v6c_real_enabled() || dsv41_moe_dn_v6c_lowm_enabled()) && !dsv41_c64_v3_enabled()) { *why = "c64_v6 requires DSV41_C64_V3=1"; return -2; }
     if ((dsv41_router_v6_r2_enabled() || dsv41_router_v6f_r7_enabled() || dsv41_seam_v6_pack_enabled() || dsv41_moe_gu_v6c_real_enabled() || dsv41_moe_dn_v6c_lowm_enabled()) && !g_gemm_plane) { *why = "c64_v6 requires gemm_plane"; return -2; }
     if ((dsv41_router_v6_r2_enabled() || dsv41_router_v6f_r7_enabled() || dsv41_seam_v6_pack_enabled() || dsv41_moe_gu_v6c_real_enabled() || dsv41_moe_dn_v6c_lowm_enabled()) && !kfd_mgpu_cluster_packets) { *why = "c64_v6 requires a runtime with cluster packets"; return -2; }
-    if (dsv41_router_v6_store_mode() && !dsv41_router_v6_r2_enabled()) { *why = "DSV41_ROUTER_V6_STORE requires DSV41_ROUTER_V6_R2=1"; return -2; }
+    if (dsv41_router_v6_noscore_enabled() && !dsv41_router_v6_r2_enabled()) { *why = "DSV41_ROUTER_V6_NOSCORE requires DSV41_ROUTER_V6_R2=1"; return -2; }
     if (dsv41_moe_gu_exit_all_enabled() && !g_gu_sh2 && !(dsv41_moe_gu_v6c_real_enabled() && dsv41_kernel_needs_big(K_MOE_GU)) && !dsv41_moe_gu_r32_enabled()) {
         *why = "DSV41_MOE_GU_EXIT_ALL requires DSV41_MOE_GU_SH2=1, DSV41_MOE_GU_V6C_REAL=1 with DSV41_MOE_GU_BIG=1, or DSV41_MOE_GU_R32=1";
         return -2;
@@ -949,15 +949,10 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
     }
     if (dsv41_router_v6_r2_enabled()) {
-        const int rvs = dsv41_router_v6_store_mode();
         int rc;
-        if (rvs == 1)
-            rc = load_v3_blob(e, dirs, "k_dsv41_router_v6_r6_16x48_winners.bin",
-                              "missing k_dsv41_router_v6_r6_16x48_winners.bin (DSV41_ROUTER_V6_STORE)",
-                              PL_V6_RT_R2_LDS, 96u, 54484u, UINT64_C(0x1b74edbe88430aa4), &e->router_v6_r2, why);
-        else if (rvs == 2)
+        if (dsv41_router_v6_noscore_enabled())
             rc = load_v3_blob(e, dirs, "k_dsv41_router_v6_r6_16x48_noscore.bin",
-                              "missing k_dsv41_router_v6_r6_16x48_noscore.bin (DSV41_ROUTER_V6_STORE)",
+                              "missing k_dsv41_router_v6_r6_16x48_noscore.bin (DSV41_ROUTER_V6_NOSCORE)",
                               PL_V6_RT_R2_LDS, 96u, 54336u, UINT64_C(0x3b5dd942d60e1dc2), &e->router_v6_r2, why);
         else
             rc = load_v3_blob(e, dirs, "k_dsv41_router_v6_r6_16x48.bin", "missing k_dsv41_router_v6_r6_16x48.bin (DSV41_ROUTER_V6_R2)",

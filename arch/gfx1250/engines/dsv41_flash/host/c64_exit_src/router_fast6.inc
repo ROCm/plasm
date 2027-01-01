@@ -145,11 +145,7 @@ DEV void rf_pack(int tid, RtShared& sh, const RtFast& f) {
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
         const float v[4] = {f.key[i], f.raw[i], __builtin_bit_cast(float, f.id[i]), 0.f};
-#if defined(ONLY_WINNERS)
-        if (rk[i] < 6u) rt_st4(&sh.u.k.cand[row * 6 + (int)rk[i]][0], v);
-#else
         rt_st4(&sh.u.k.cand[rk[i] < 6u ? row * 6 + (int)rk[i] : 96 + i * 256 + tid][0], v);  // 96 ..: private slot of this thread and value, not read
-#endif
     }
 }
 DEV void rf_publish(const Dsv41RouterArgs& a, int eb, int tile, int tid, const RtShared& sh) {

@@ -2,8 +2,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-# Dry server check for DSV41_MOE_GU_EXIT_ALL=1 and DSV41_ROUTER_V6_STORE={1,2}.
-# CPU tests only, no GPU run yet.
+# Dry server check for DSV41_MOE_GU_EXIT_ALL=1 and DSV41_ROUTER_V6_NOSCORE=1 on the CPU.
 set -u
 B="$1"; LUT="$2"; M=${DSV41_MODEL:?set it to the model folder}; fail=0; mkdir -p p2
 export DSV41_WIDE_DECODE=64 DSV41_INDEX_CHECK=1 DSV41_PIPE_LAYERS=0 DSV41_KICK_PREFIX=0
@@ -20,13 +19,13 @@ serve() {  # log, blob dirs, server arguments
     return 1
 }
 
-for mode in 1 2; do
-    export DSV41_ROUTER_V6_STORE=$mode
+for mode in 0 1; do
+    export DSV41_ROUTER_V6_NOSCORE=$mode
     LOG=p2/server_dry_c64_exit_m$mode.log
     serve "$LOG" "$B" || { echo "mode $mode: server did not start"; tail -n 5 "$LOG"; fail=1; continue; }
     PLEN=700 GEN=40 timeout 900 python3 dry_client.py "$PORT" 64 || fail=1
     kill -INT "$PID"; wait "$PID" || fail=1
-    echo "mode $mode:"; grep -E "steps \(|largest step|largest verify|step failed|index check|EXIT_ALL|ROUTER_V6_STORE" "$LOG"
+    echo "mode $mode:"; grep -E "steps \(|largest step|largest verify|step failed|index check|EXIT_ALL|ROUTER_V6_NOSCORE" "$LOG"
     grep -q "at most 0 launches skipped" "$LOG" || { echo "mode $mode: launches skipped"; fail=1; }
     grep -qiE "step failed|index check.*(differ|fail)" "$LOG" && fail=1
 done
@@ -35,8 +34,7 @@ done
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 IFS=: read -ra D <<< "$B"
 check_refuse() {
-    local mode=$1 f=$2 kind=$3
-    export DSV41_ROUTER_V6_STORE=$mode
+    local f=$1 kind=$2
     rm -rf "$tmp/b"; mkdir "$tmp/b"
     for d in "${D[@]}"; do for b in "$d"/*.bin; do n=${b##*/}; [ -e "$tmp/b/$n" ] || cp "$b" "$tmp/b/"; done; done
     if [ "$kind" = missing ]; then rm "$tmp/b/$f.bin"; else printf '\1' | dd of="$tmp/b/$f.bin" bs=1 seek=0 conv=notrunc 2>/dev/null; fi
@@ -46,10 +44,9 @@ check_refuse() {
     wait "$PID"
 }
 
-for f in k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3_exit1 k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt_exit1 k_dsv41_moe_gu_w4a8_r32_exit1 k_dsv41_router_v6_r6_16x48_winners; do
-    for kind in missing changed; do check_refuse 1 "$f" "$kind"; done
+for f in k_dsv41_moe_gu_w4a8_sh2_v5_n32_s2nb3_exit1 k_dsv41_moe_gu_w4a8_v6c_w15_s10_s2nb2_nt_exit1 k_dsv41_moe_gu_w4a8_r32_exit1 k_dsv41_router_v6_r6_16x48_noscore; do
+    for kind in missing changed; do check_refuse "$f" "$kind"; done
 done
-for kind in missing changed; do check_refuse 2 k_dsv41_router_v6_r6_16x48_noscore "$kind"; done
 
 [ "$fail" = 0 ] && echo SERVER_DRY_C64_EXIT_OK || echo SERVER_DRY_C64_EXIT_FAIL
 exit "$fail"

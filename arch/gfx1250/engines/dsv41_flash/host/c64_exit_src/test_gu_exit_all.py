@@ -11,8 +11,6 @@ Checks:
   3. gfx1250 VALU/memory hazard check (0 RAW, 0 WAR, 0 LOAD) and v_nop after
      every tensor_load_*.
   4. Wave32 CPU emulation bit-exact against each family's EXIT_ROWS=0 baseline.
-
-CPU tests only, no GPU run yet.
 """
 
 import argparse
