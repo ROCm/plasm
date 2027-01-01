@@ -45,6 +45,9 @@ extern ergo_fault_lamp_skip
 extern sv_slog_fd
 extern ergo_kstamp_period
 extern ergo_kstamp_path
+%ifdef ERGO_ROUTE_DUMP
+extern ergo_route_path
+%endif
 extern ergo_attn_pf
 extern ergo_dense_gl
 extern ergo_shtp_min_m
@@ -55,6 +58,7 @@ extern g_dsp_attn2
 extern ergo_blend_f32
 extern ergo_pf_overlap
 extern ergo_pf_split_cap
+extern ergo_moe_asm, ergo_moe_asm_pf_m, ergo_moe_asm_bf, ergo_moe_asm_qg, ergo_moe_asm_shq_plain
 extern ergo_moe_v3, ergo_moe_df, ergo_moe_fused, ergo_moe_fused_c4
 extern ergo_pf16
 extern ergo_attn_bf16
@@ -132,6 +136,9 @@ msg_st_done:    db '[ERGO-SELFTEST] done',10,0
 s_layers:       db '--layers',0
 s_step_log:     db '--step-log',0
 s_kstamp:       db '--kstamp',0
+%ifdef ERGO_ROUTE_DUMP
+s_route_dump:   db '--route-dump',0
+%endif
 s_fault_lamp:   db '--fault-lamp-skip',0
 s_attn_pf:      db '--attn-pf',0
 s_dense_gl:     db '--dense-gl',0
@@ -143,6 +150,17 @@ s_blend_f32:    db '--blend-f32',0
 s_pf_ovl:       db '--pf-overlap',0
 s_pf_cap:       db '--pf-split-cap',0
 s_moe_v3:       db '--moe-v3',0
+s_moe_asm:      db '--moe-asm',0
+s_moe_asm_pf:   db '--moe-asm-pf-m',0
+s_moe_asm_bf:   db '--moe-asm-bf',0
+s_moe_asm_qg:   db '--moe-asm-qg',0
+s_moe_asm_shqp: db '--moe-asm-shq-plain',0
+s_env_moe_asm:  db 'ERGO_MOE_ASM=',0     ; environment: 1 = the hand-written MoE chain (tep4/README.md ("Serve MoE chain")), unset / 0 = Gluon
+msg_moe_asm:    db '[ERGO-SERVE] MoE chain: hand-written ASM (16-row gather up + iodc m16 down at M <= 64, gather up + ksp down above)',0
+msg_moe_gl:     db '[ERGO-SERVE] MoE chain: Gluon-generated ASM',0
+msg_moe_env:    db ' (ERGO_MOE_ASM)',10,0
+msg_moe_flag:   db ' (--moe-asm, overrides ERGO_MOE_ASM)',10,0
+msg_moe_def:    db ' (default: ERGO_MOE_ASM unset)',10,0
 s_pf16:         db '--pf16',0
 s_attn_bf16:    db '--attn-bf16',0
 s_attn_bf16kv:  db '--attn-bf16kv',0
@@ -240,6 +258,12 @@ int_flag_tbl:
     dq s_swaw,       ergo_swa_wave      ; other steps of up to this many rows: sliding-window attention as one kernel without key splits (0 = off)
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
     dq s_moe_df,     ergo_moe_df        ; 1: expert down GEMM without a barrier behind the up GEMM (per-tile flags), 0: with one
+    dq s_moe_asm,    ergo_moe_asm       ; 1: routed experts on the hand-written GEMMs (packed AID-aware W; ergo_moe_asm.inc), 0: tep4 Gluon;
+                                        ;   overrides the environment's ERGO_MOE_ASM (moe_mode_resolve)
+    dq s_moe_asm_pf, ergo_moe_asm_pf_m  ; with --moe-asm 1: steps of at least this many rows take the 64-row prefill GEMMs
+    dq s_moe_asm_bf, ergo_moe_asm_bf    ; with --moe-asm 1: 1 = the expert down without a barrier behind the up (per-tile flags), 0 = with one
+    dq s_moe_asm_qg, ergo_moe_asm_qg    ; with --moe-asm 1: 1 = quantization + gather in one kernel after the routing, the ksp up without a barrier behind it; 0 = separate
+    dq s_moe_asm_shqp, ergo_moe_asm_shq_plain ; with --moe-asm 1, steps with the shared expert on queue B: 1 = plain expert GEMM pair (no flags), 0 = barrier-free images; both with barriers
     dq s_moe_fused,  ergo_moe_fused     ; steps of at least this many rows run the expert up and down GEMMs as one dispatch (0 = off)
     dq s_moe_fused_c4, ergo_moe_fused_c4 ; 1: with --moe-fused, workgroups in clusters of 4 that share weight reads
     dq s_dsp_attn2,  g_dsp_attn2        ; 1: drafter attention by one-wave splits (k_dsp_attn_bf16), 0: k_dsp_gqa_splitkv
@@ -889,6 +913,56 @@ set_default_kern_dir:
     mov     qword [g_kern_dir], 0   ; engine falls back to ./build/
     ret
 
+; moe_mode_resolve(rdi = envp): ergo_moe_asm = --moe-asm if given (any nonzero = 1), else ERGO_MOE_ASM=<n> of the environment
+; (first entry; nonzero = 1), else 0 (the Gluon chain). Prints the chosen chain and where the choice came from.
+moe_mode_resolve:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    lea     r13, [msg_moe_flag]
+    mov     eax, [ergo_moe_asm]
+    cmp     eax, -1
+    jne     .set
+    lea     r13, [msg_moe_def]
+    xor     eax, eax
+.env_lp:
+    mov     rsi, [rbx]
+    test    rsi, rsi
+    jz      .set
+    add     rbx, 8
+    lea     rdi, [s_env_moe_asm]
+.cmp:
+    mov     cl, [rdi]
+    test    cl, cl
+    jz      .hit
+    cmp     cl, [rsi]
+    jne     .env_lp
+    inc     rdi
+    inc     rsi
+    jmp     .cmp
+.hit:
+    mov     rdi, rsi
+    call    atoi_u32
+    lea     r13, [msg_moe_env]
+.set:
+    xor     ecx, ecx
+    test    eax, eax
+    setnz   cl
+    mov     [ergo_moe_asm], ecx
+    lea     rdi, [msg_moe_gl]
+    test    ecx, ecx
+    jz      .pr
+    lea     rdi, [msg_moe_asm]
+.pr:
+    call    muse_print_str
+    mov     rdi, r13
+    call    muse_print_str
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 _start:
     mov     r12, [rsp]              ; argc
     lea     r13, [rsp + 8]          ; argv
@@ -905,6 +979,7 @@ _start:
     mov     dword [sched_swa_radix_commit_first], 1
     mov     dword [sched_evict_batch], 1024
 
+    mov     dword [ergo_moe_asm], -1    ; unset: moe_mode_resolve takes ERGO_MOE_ASM unless --moe-asm sets it
     ; positional: model_dir, n_shards (ignored), n_gpus; then flags
     mov     ebx, 1                  ; argv index
     xor     r15d, r15d              ; positional count
@@ -1020,6 +1095,21 @@ _start:
     inc     rbx
     jmp     .arg_lp
 .f_fault3:
+%ifdef ERGO_ROUTE_DUMP
+    mov     rdi, r14
+    lea     rsi, [s_route_dump]
+    call    streq
+    test    eax, eax
+    jz      .f_fault3b
+    inc     rbx                     ; --route-dump <file>
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [ergo_route_path], rax
+    inc     rbx
+    jmp     .arg_lp
+.f_fault3b:
+%endif
     mov     rdi, r14
     lea     rsi, [s_fault_lamp]
     call    streq
@@ -1392,6 +1482,8 @@ _start:
 .args_done:
     lea     rdi, [msg_banner]
     call    muse_print_str
+    lea     rdi, [r13 + r12*8 + 8]  ; envp (past argv's NULL)
+    call    moe_mode_resolve
     lea     rdi, [msg_kdir]
     call    muse_print_str
     mov     rdi, [g_kern_dir]

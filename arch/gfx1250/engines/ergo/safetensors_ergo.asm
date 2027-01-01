@@ -22,6 +22,12 @@
 ; W 16x16 byte-tile preshuffle, scales GFX1250 n32k4 swizzle, the layouts of
 ; the tep4 A8W4 expert GEMMs (serve/MOE_TEP4.md). Without it they are copied
 ; as stored (the A4W4 serve kernels and ergo_kfd read the raw layout).
+; With --moe-asm 1 (ergo_moe_asm, serve/ergo_moe_asm.inc) they are packed instead
+; (serve/ergo_moe_pack.inc): W and scales of one layer's up (and down) share one
+; AID-aware buffer a GPU (tep4/asm/aid_pack.py cs_pack, mode 3: column split,
+; 128-column block nb of every expert homed on AID (nb >> 1) & 1, no expert
+; permutation; W region, scales at +1 GiB, zero padding), the field exp_up_w / exp_dn_w;
+; exp_up_s / exp_dn_s are set by the engine at init (W chunk phase masks).
 ; ============================================================================
 bits 64
 default rel
@@ -30,6 +36,9 @@ default rel
 %include "ergo_consts.inc"
 
 extern kfd_mgpu_alloc_vram
+%ifdef ERGO_MOE_TEP4
+extern ergo_moe_asm
+%endif
 
 %define SYS_fstat           5
 %define SYS_clone           56
@@ -152,6 +161,8 @@ g_job_len:          resq 4
 %ifdef ERGO_MOE_TEP4
 g_job_kind:         resq 1          ; 0 = memcpy, 1 = ergo_shuffle_w16, 2 = ergo_shuffle_ws
 g_job_rowb:         resq 1          ; source row bytes (KB or KS) for kinds 1, 2
+g_job_n:            resq 1          ; kinds 3, 4 (--moe-asm packing): N and K of the GEMM
+g_job_k:            resq 1
 %endif
 alignb 4096
 g_wstack_1:         resb 16384
@@ -274,17 +285,114 @@ memcpy_fast:
     ret
 
 %ifdef ERGO_MOE_TEP4
-; --- copy_job(rdi=dst, rsi=src, rdx=bytes): g_job_kind 0 memcpy, 1 W preshuffle, 2 scale swizzle ---
+; --- copy_job(rdi=dst, rsi=src, rdx=bytes): g_job_kind 0 memcpy, 1 W preshuffle, 2 scale swizzle,
+;     3 / 4 W / scales into the packed AID-aware buffer at rdi (--moe-asm) ---
 copy_job:
     mov     rax, [g_job_kind]
     test    rax, rax
     jz      memcpy_fast
+    cmp     rax, 3
+    jae     .pack
     mov     rcx, [g_job_rowb]
     cmp     rax, 1
     je      ergo_shuffle_w16
     jmp     ergo_shuffle_ws
+.pack:
+    mov     rdx, [g_job_n]
+    mov     rcx, [g_job_k]
+    mov     r8d, 3                          ; column-split W | WS AID-aware layout (ergo_moe_pack.inc mode 3)
+    cmp     rax, 3
+    je      ergo_pack_w
+    jmp     ergo_pack_s
 
 %include "ergo_moe_shuffle.inc"
+%include "ergo_moe_pack.inc"
+
+; --- load_ep4_packed(rdi = src, rsi = total bytes, edx = layer, ecx = W field (exp_up_w / exp_dn_w), r8d = kind 3 | 4,
+;     r9d = N, [g_job_k] = K): the GEMM's packed buffer on every GPU (allocated by whichever of W / scales comes first),
+;     then the 4 shards packed into it in parallel ---
+load_ep4_packed:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     r13, rsi
+    shr     r13, 2                          ; shard bytes
+    mov     r14d, edx
+    mov     r15d, ecx
+    mov     [g_job_kind], r8
+    mov     [g_job_n], r9
+    xor     ebx, ebx
+.pk_lp:
+    mov     edi, ebx
+    mov     esi, r14d
+    call    ergo_get_layer
+    mov     rbp, rax
+    mov     rax, [rbp + r15]
+    test    rax, rax
+    jnz     .pk_have
+    mov     rdi, [g_job_n]
+    mov     rsi, [g_job_k]
+    mov     edx, 3                          ; mode 3 (column split): same size as mode 2
+    call    ergo_pack_size
+    mov     edi, ebx
+    mov     rsi, rax
+    call    alloc_vram_tracked
+    test    rax, rax
+    jz      .pk_oom
+    mov     [rbp + r15], rax
+.pk_have:
+    lea     rcx, [g_job_dst]
+    mov     [rcx + rbx*8], rax
+    mov     rax, rbx
+    imul    rax, r13
+    lea     rcx, [r12 + rax]
+    lea     rdx, [g_job_src]
+    mov     [rdx + rbx*8], rcx
+    lea     rdx, [g_job_len]
+    mov     [rdx + rbx*8], r13
+    inc     ebx
+    cmp     ebx, ERGO_TP_SIZE
+    jl      .pk_lp
+    mov     qword [g_job_done], 0
+    sfence
+    inc     qword [g_job_gen]
+    sfence
+    mov     rdi, [g_job_dst]
+    mov     rsi, [g_job_src]
+    mov     rdx, [g_job_len]
+    call    copy_job
+.pk_wait:
+    pause
+    cmp     qword [g_job_done], 3
+    jl      .pk_wait
+    mov     qword [g_job_kind], 0
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.pk_oom:
+    mov     eax, 1                          ; SYS_write: stderr
+    mov     edi, 2
+    lea     rsi, [m_pk_oom]
+    mov     edx, m_pk_oom_len
+    syscall
+    mov     eax, 231                        ; exit_group(1)
+    mov     edi, 1
+    syscall
+
+section .rodata
+m_pk_oom:   db '[ERGO] --moe-asm: VRAM allocation of a packed expert buffer failed',10
+m_pk_oom_len equ $ - m_pk_oom
+section .text
 
 ; --- load_ep4_layer_field_kind(rdi, rsi, edx, ecx as load_ep4_layer_field; r8d = kind, r9d = row bytes) ---
 load_ep4_layer_field_kind:
@@ -1066,6 +1174,15 @@ dispatch_tensor:
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_up_w
 %ifdef ERGO_MOE_TEP4
+    cmp     dword [ergo_moe_asm], 0
+    je      .exp_up_w_gl
+    mov     ecx, ErgoLayer.exp_up_w
+    mov     r8d, 3
+    mov     r9d, ERGO_MOE_INTER
+    mov     qword [g_job_k], ERGO_HIDDEN
+    call    load_ep4_packed
+    jmp     .d_done
+.exp_up_w_gl:
     mov     r8d, 1
     mov     r9d, (ERGO_HIDDEN / 2)
     call    load_ep4_layer_field_kind
@@ -1080,6 +1197,15 @@ dispatch_tensor:
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_up_s
 %ifdef ERGO_MOE_TEP4
+    cmp     dword [ergo_moe_asm], 0
+    je      .exp_up_s_gl
+    mov     ecx, ErgoLayer.exp_up_w
+    mov     r8d, 4
+    mov     r9d, ERGO_MOE_INTER
+    mov     qword [g_job_k], ERGO_HIDDEN
+    call    load_ep4_packed
+    jmp     .d_done
+.exp_up_s_gl:
     mov     r8d, 2
     mov     r9d, (ERGO_HIDDEN / 32)
     call    load_ep4_layer_field_kind
@@ -1094,6 +1220,15 @@ dispatch_tensor:
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_dn_w
 %ifdef ERGO_MOE_TEP4
+    cmp     dword [ergo_moe_asm], 0
+    je      .exp_dn_w_gl
+    mov     ecx, ErgoLayer.exp_dn_w
+    mov     r8d, 3
+    mov     r9d, ERGO_HIDDEN
+    mov     qword [g_job_k], ERGO_MOE_INTER
+    call    load_ep4_packed
+    jmp     .d_done
+.exp_dn_w_gl:
     mov     r8d, 1
     mov     r9d, (ERGO_MOE_INTER / 2)
     call    load_ep4_layer_field_kind
@@ -1108,6 +1243,15 @@ dispatch_tensor:
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_dn_s
 %ifdef ERGO_MOE_TEP4
+    cmp     dword [ergo_moe_asm], 0
+    je      .exp_dn_s_gl
+    mov     ecx, ErgoLayer.exp_dn_w
+    mov     r8d, 4
+    mov     r9d, ERGO_HIDDEN
+    mov     qword [g_job_k], ERGO_MOE_INTER
+    call    load_ep4_packed
+    jmp     .d_done
+.exp_dn_s_gl:
     mov     r8d, 2
     mov     r9d, (ERGO_MOE_INTER / 32)
     call    load_ep4_layer_field_kind

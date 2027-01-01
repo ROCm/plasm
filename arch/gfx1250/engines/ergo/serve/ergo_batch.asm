@@ -231,6 +231,27 @@ default rel
 %include "tep4/kernels/ergo_moe_up_m64_n256_k256_df.inc"
 %include "tep4/kernels/ergo_moe_dn_m64_n256_k256_df.inc"
 %include "tep4/kernels/ergo_dense_lmhead.inc"
+; hand-written expert GEMMs on packed AID-aware W (--moe-asm 1, ergo_moe_asm.inc): ksp (32-row tiles) and the prefill
+; port (64-row tiles), plus the IOD phase probe run once per weight buffer at init
+%include "tep4/asm/ergo_asm_moe_up.inc"
+%include "tep4/asm/ergo_asm_moe_dn.inc"
+%include "tep4/asm/ergo_asm_moe_up_sx.inc"
+%include "tep4/asm/ergo_asm_moe_dn_sx.inc"
+%include "tep4/asm/ergo_asm_moe_up_px.inc"
+%include "tep4/asm/ergo_asm_moe_dn_px.inc"
+%include "tep4/asm/ergo_asm_moe_up_sxp.inc"
+%include "tep4/asm/ergo_asm_moe_dn_sxp.inc"
+%include "tep4/asm/ergo_asm_moe_up_pxp.inc"
+%include "tep4/asm/ergo_asm_moe_dn_pxp.inc"
+%include "tep4/asm/ergo_asm_moe_up_sxg.inc"
+%include "tep4/asm/ergo_asm_moe_up_sxpg.inc"
+%include "tep4/asm/ergo_asm_moe_dn_sxpt.inc"
+%include "tep4/asm/ergo_asm_moe_up_sxf.inc"
+%include "tep4/kernels/ergo_moe_dn_m16_n128_k512_iodc.inc"
+%include "tep4/asm/ergo_asm_iod_drain.inc"
+%include "tep4/asm/ergo_asm_iod_probe.inc"
+%include "tep4/asm/ergo_asm_iod_classify.inc"
+%include "tep4/asm/ergo_asm_iod_swap.inc"
 %define T4U(f)                  ERGO_MOE_UP_M16_N128_K512_B2_ %+ f
 %define T4D(f)                  ERGO_MOE_DN_M16_N128_K512_B2_ %+ f
 %if (ERGO_MOE_UP_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_UP_M32_N128_K512_B2_KARG_SIZE) || (ERGO_MOE_DN_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_DN_M32_N128_K512_B2_KARG_SIZE)
@@ -426,7 +447,27 @@ default rel
 %define CK_MONO_GL              (CK_REQUIRED + 4)       ; k_cb_mono_r01g_ergo: global layers, if that image exists
 %define CK_MONO_ATTN            (CK_REQUIRED + 5)       ; k_cb_mono_r01a_ergo: phases 1..6 (--mono-cut attn)
 %define CK_MONO_FFN             (CK_REQUIRED + 6)       ; k_cb_mono_r01f_ergo: phases 7..14 (--mono-cut ffn)
-%define CK_COUNT                (CK_REQUIRED + 7)
+%define CK_ASM_GATHER           (CK_REQUIRED + 7)       ; kernels/k_cb_moe_gather_x_ergo: MXFP8 rows -> tile order + tile counts (--moe-asm)
+%define CK_ASM_UP_SX            (CK_REQUIRED + 8)       ; tep4/asm/ergo_asm_moe_up_sx: ksp up (32-row tiles), loaded with --moe-asm
+%define CK_ASM_DN_SX            (CK_REQUIRED + 9)       ; tep4/asm/ergo_asm_moe_dn_sx
+%define CK_ASM_UP_PX            (CK_REQUIRED + 10)      ; tep4/asm/ergo_asm_moe_up_px: prefill up (64-row tiles)
+%define CK_ASM_DN_PX            (CK_REQUIRED + 11)      ; tep4/asm/ergo_asm_moe_dn_px
+%define CK_IOD_DRAIN            (CK_REQUIRED + 12)      ; tep4/asm/ergo_asm_iod_{drain,probe,classify,swap}: W chunk phase at init
+%define CK_IOD_PROBE            (CK_REQUIRED + 13)
+%define CK_IOD_CLASSIFY         (CK_REQUIRED + 14)
+%define CK_IOD_SWAP             (CK_REQUIRED + 15)
+%define CK_ASM_QG               (CK_REQUIRED + 16)      ; kernels/k_cb_moe_quant_gather_ergo: quantization + gather in one kernel (--moe-asm-qg)
+%define CK_ASM_UP_SXP           (CK_REQUIRED + 17)      ; tep4/asm/ergo_asm_moe_{up,dn}_sxp: plain ksp pair (queue-B steps, --moe-asm-shq-plain)
+%define CK_ASM_DN_SXP           (CK_REQUIRED + 18)
+%define CK_ASM_UP_PXP           (CK_REQUIRED + 19)      ; tep4/asm/ergo_asm_moe_{up,dn}_pxp: plain prefill pair (the same)
+%define CK_ASM_DN_PXP           (CK_REQUIRED + 20)
+%define CK_ASM_UP_SXG           (CK_REQUIRED + 21)      ; tep4/asm/ergo_asm_moe_up_sxg: ksp gather up (reads moe_pre_q4 itself; 32-row tiles)
+%define CK_ASM_UP_SXPG          (CK_REQUIRED + 22)      ; tep4/asm/ergo_asm_moe_up_sxpg: its plain version (queue-B steps)
+%define CK_ASM_DN_SXPT          (CK_REQUIRED + 23)      ; tep4/asm/ergo_asm_moe_dn_sxpt: plain ksp down, live rows from tile_tok_ids
+%define CK_ASM_UP_SXF           (CK_REQUIRED + 24)      ; tep4/asm/ergo_asm_moe_up_sxf: 16-row gather up + Gluon m16 df flags (M <= 64)
+%define CK_ASM_DN_IODC          (CK_REQUIRED + 25)      ; tep4/kernels/ergo_moe_dn_m16_n128_k512_iodc: m16 df down on the --moe-asm W
+%define CK_ASM_FIRST            CK_ASM_GATHER
+%define CK_COUNT                (CK_REQUIRED + 26)
 %define CB_MONO_ATTN            1       ; [cb_mono_lay]
 %define CB_MONO_FFN             2
 %define CB_MONO_ALL             3
@@ -521,6 +562,18 @@ struc CbGpuWs
     .qkv_cnt:           resq 1          ; 4 KiB arrival counters of CK_QKV_FUSED (its alone, zeroed at init)
     .swf_cnt:           resq 1          ; 8 KiB: the same for CK_SWA_FUSED (128 B a tile and KV head)
     .qkt_cnt:           resq 1          ; 64 KiB: the same for CK_QKV_TILES (128 B a tile and head)
+    .axg:               resq 1          ; --moe-asm (ergo_moe_asm.inc): e4m3 [CB_AX_ROWS, 8192], expert GEMM input in tile order
+    .axgs:              resq 1          ; e8m0 [CB_AX_ROWS, 256]
+    .atcnt:             resq 1          ; i32 [CB_MAX_TILES] live rows a tile
+    .awph:              resq 1          ; u64 [64 layers][up, down] W chunk phase masks (kernarg wphase)
+    .aiod:              resq 1          ; IOD probe scratch (init only)
+    .axrdy:             resq 1          ; u32 [CB_AX_ROWS] row-ready flags of the fused quant + gather kernel (--moe-asm-qg)
+    .axlst:             resq 1          ; i32 [2][CB_MAX_M * 8] its slot lists (this dispatch's, the one before)
+    .axflg:             resq 1          ; u32 flags of the expert up (barrier-free pairs) + error words (CB_AX_FLG_B)
+    .ax_epoch:          resd 1          ; layer epoch: the fused kernel's ready value and the GEMM pair's flag value
+    .ax_mprev:          resd 1          ; rows of the last fused dispatch (its slot list)
+    .ax_lpar:           resd 1          ; slot list the last fused dispatch wrote (0 / 1)
+    .ax_pad:            resd 1
 endstruc
 ; the largest up pass of a barrier-free pair: 16-row tiles below ERGO_T4_DF_M32_MIN_M rows, else 16 workgroups a tile (all have 4 waves)
 %define CB_MOE_FLAGS            (4 * 32 * CB_MAX_TILES)
@@ -730,6 +783,25 @@ kn_mono:  db 'k_cb_mono_r01_ergo.bin',0
 kn_mono_gl: db 'k_cb_mono_r01g_ergo.bin',0
 kn_mono_a: db 'k_cb_mono_r01a_ergo.bin',0
 kn_mono_f: db 'k_cb_mono_r01f_ergo.bin',0
+kn_ax_g:  db 'k_cb_moe_gather_x_ergo.bin',0
+kn_ax_us: db 'ergo_asm_moe_up_sx.bin',0
+kn_ax_ds: db 'ergo_asm_moe_dn_sx.bin',0
+kn_ax_up: db 'ergo_asm_moe_up_px.bin',0
+kn_ax_dp: db 'ergo_asm_moe_dn_px.bin',0
+kn_iod_d: db 'ergo_asm_iod_drain.bin',0
+kn_iod_p: db 'ergo_asm_iod_probe.bin',0
+kn_iod_c: db 'ergo_asm_iod_classify.bin',0
+kn_iod_s: db 'ergo_asm_iod_swap.bin',0
+kn_ax_qg: db 'k_cb_moe_quant_gather_ergo.bin',0
+kn_ax_usp: db 'ergo_asm_moe_up_sxp.bin',0
+kn_ax_dsp: db 'ergo_asm_moe_dn_sxp.bin',0
+kn_ax_upp: db 'ergo_asm_moe_up_pxp.bin',0
+kn_ax_dpp: db 'ergo_asm_moe_dn_pxp.bin',0
+kn_ax_usg: db 'ergo_asm_moe_up_sxg.bin',0
+kn_ax_uspg: db 'ergo_asm_moe_up_sxpg.bin',0
+kn_ax_dspt: db 'ergo_asm_moe_dn_sxpt.bin',0
+kn_ax_usf: db 'ergo_asm_moe_up_sxf.bin',0
+kn_ax_dio: db 'ergo_moe_dn_m16_n128_k512_iodc.bin',0
 align 8
 cb_kname_tbl:
     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
@@ -758,6 +830,9 @@ cb_kname_tbl:
     dq kn_gl_a, kn_gl_m
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
     dq kn_mono, kn_mono_gl, kn_mono_a, kn_mono_f
+    dq kn_ax_g, kn_ax_us, kn_ax_ds, kn_ax_up, kn_ax_dp, kn_iod_d, kn_iod_p, kn_iod_c, kn_iod_s, kn_ax_qg
+    dq kn_ax_usp, kn_ax_dsp, kn_ax_upp, kn_ax_dpp
+    dq kn_ax_usg, kn_ax_uspg, kn_ax_dspt, kn_ax_usf, kn_ax_dio
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -858,6 +933,23 @@ m_cb_sh8:           db 'ERGO-CB: token-parallel shared expert in MXFP8',10,0
 m_cb_sh8_oom:       db 'ERGO-CB: no VRAM for --sh8, shared expert as with --sh8 0',10,0
 align 4
 ergo_moe_v3:        dd 1                ; 1: BM 64 tier through the agy v3 up/down images (CK_T4_UP_V3 / DN_V3)
+global ergo_moe_asm, ergo_moe_asm_pf_m, ergo_moe_asm_bf, ergo_moe_asm_qg, ergo_moe_asm_shq_plain
+ergo_moe_asm:       dd 0                ; 1: routed experts on the hand-written GEMMs (ergo_moe_asm.inc; the loader packs W for them)
+ergo_moe_asm_pf_m:  dd 1152             ; with it: steps of at least this many rows take the 64-row prefill GEMMs, else ksp
+ergo_moe_asm_bf:    dd 1                ; with it: 1 = the expert down without a barrier behind the up (per-tile flags), 0 = with one
+ergo_moe_asm_qg:    dd 1                ; with it: 1 = quantization + gather in one kernel after the routing (the ksp up without a
+                                        ;   barrier behind it, row-ready flags), 0 = quantization beside the router + gather
+ergo_moe_asm_shq_plain: dd 1            ; with it, in steps whose shared expert runs on queue B (cb_shq2_now; the barrier-free
+                                        ;   down's persistent workgroups would starve it): 1 = the plain pair (_sxp / _pxp: no
+                                        ;   flags, barriers), 0 = the barrier-free images with barriers; either way no ready mode
+ergo_moe_yf_max_m:  dd 64               ; frozen MoE chain (tep4/README.md "Serve MoE chain"), with ergo_moe_asm: steps of at most this many rows (and below
+                                        ;   the queue-B steps) run 16-row tiles: the 16-row gather up (ergo_asm_moe_up_sxf, Gluon m16
+                                        ;   df flag words) + the m16 df down on this down W (ergo_moe_dn_m16_n128_k512_iodc)
+ergo_moe_gx:        dd 1                ; frozen chain, with ergo_moe_asm: the other ksp steps (32-row tiles) run the gather ups
+                                        ;   (ergo_asm_moe_up_sxg / _sxpg: B3t beside the router, no gather / fused kernel; plain
+                                        ;   down _sxpt). cb_moe_asm_prep zeroes both for the Gluon chain
+cb_yf_now:          dd 0                ; this step: 16-row tiles
+cb_gx_now:          dd 0                ; this step: a gather up (16- or 32-row tiles)
 global ergo_moe_fused
 ergo_moe_fused:     dd 0                ; > 0: steps of at least this many rows run the expert up and down GEMMs in 64-row tiles as one
                                         ;    dispatch (CK_MOE_FUSED); 0: never
@@ -959,6 +1051,24 @@ cb_ks_dsp_args:     times CbFwdArgs_size db 0
 ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
 cb_ks_fd:           dd -1
                     dd 0
+%ifdef ERGO_ROUTE_DUMP
+%ifndef ERGO_ROUTE_MAXM
+%define ERGO_ROUTE_MAXM 256
+%endif
+; Routing dump (-DERGO_ROUTE_DUMP, engine flag --route-dump <file>): after every successful forward with
+; M <= ERGO_ROUTE_MAXM, one record: header (64 B): u32 'RTD1', u32 M, u32 n_gpus, u32 n_moe_layers (63),
+; u64 step, u64 n_decode_reqs, u64 skipped (forwards with M > max so far), u32 lm_start_tok, pad;
+; then tok_meta u64[M] (lo32 seq_pos, hi32 req_slot), tok_ids u32[M], then i32 topk_ids[g][layer 1..63][M][8]
+; (local expert id 0..63 on GPU g or -1). Each layer gets its own topk_ids slice so all 63 survive the step.
+global ergo_route_path
+ergo_route_path:    dq 0                ; char*: output file (truncated at init)
+cb_rt_fd:           dd -1
+                    dd 0
+cb_rt_step:         dq 0
+cb_rt_skip:         dq 0
+m_rt_on:            db 'ERGO-CB: routing dump on',10,0
+m_rt_off:           db 'ERGO-CB: routing dump: cannot open the file',10,0
+%endif
 align 8
 global ergo_cb_sample_hook
 ergo_cb_sample_hook: dq 0               ; eax = fn(rdi = CbFwdArgs*, esi = n_lm, rdx = lm_row_idx)
@@ -980,6 +1090,11 @@ alignb 8
 %define CB_KS_STEP_REC  64
 %define CB_KS_DISP_REC  48
 cb_ks_step:         resd 1              ; forward counter
+%ifdef ERGO_ROUTE_DUMP
+alignb 64
+cb_rt_buf:          resb (64 + ERGO_ROUTE_MAXM * 12 + CB_MAX_GPUS * (MS_N_LAYER - 1) * ERGO_ROUTE_MAXM * 32)
+alignb 8
+%endif
 cb_ks_on:           resd 1              ; this forward is stamped
 cb_ks_hdr:          resd 8              ; M, n_tiles, n_decode, n_lm, lm_start, step id, -, -
 cb_ks_t0:           resq 1              ; host CLOCK_MONOTONIC ns at arm
@@ -1463,6 +1578,141 @@ cb_ks_calib_stamp:
     lea     rsp, [rsp + 8]
     ret
 
+%macro RT_LAYER_OFF 1                    ; reg += layer (r14d) * 128 KiB under ERGO_ROUTE_DUMP
+%ifdef ERGO_ROUTE_DUMP
+    push    rcx
+    mov     ecx, r14d
+    shl     rcx, 17
+    add     %1, rcx
+    pop     rcx
+%endif
+%endmacro
+
+%ifdef ERGO_ROUTE_DUMP
+cb_route_init:
+    push    rbx
+    mov     rdi, [ergo_route_path]
+    test    rdi, rdi
+    jz      .ret
+    mov     esi, 0x241              ; O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 420                ; 0644
+    mov     eax, SYS_open
+    syscall
+    lea     rdi, [m_rt_off]
+    test    eax, eax
+    js      .msg
+    mov     [cb_rt_fd], eax
+    lea     rdi, [m_rt_on]
+.msg:
+    call    muse_print_str
+.ret:
+    pop     rbx
+    ret
+
+; cb_route_dump(rdi = CbFwdArgs*, eax = forward result). Preserves rax.
+cb_route_dump:
+    test    eax, eax
+    js      .r0
+    cmp     dword [cb_rt_fd], 0
+    jl      .r0
+    push    rax
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13d, [r12 + CbFwdArgs.M]
+    cmp     r13d, ERGO_ROUTE_MAXM
+    jbe     .go
+    inc     qword [cb_rt_skip]
+    jmp     .done
+.go:
+    call    kfd_mgpu_sync_all       ; the sample-hook path returns after its own reads; make sure
+    test    rax, rax
+    js      .done
+    lea     r15, [cb_rt_buf]
+    mov     rdi, r15
+    mov     ecx, 8
+    xor     eax, eax
+    rep     stosq
+    mov     dword [r15 + 0], 0x31445452     ; 'RTD1'
+    mov     [r15 + 4], r13d
+    mov     eax, [g_n_gpus]
+    mov     [r15 + 8], eax
+    mov     dword [r15 + 12], MS_N_LAYER - 1
+    mov     rax, [cb_rt_step]
+    mov     [r15 + 16], rax
+    mov     rax, [r12 + CbFwdArgs.n_decode_reqs]
+    mov     [r15 + 24], rax
+    mov     rax, [cb_rt_skip]
+    mov     [r15 + 32], rax
+    mov     eax, [r12 + CbFwdArgs.lm_start_tok]
+    mov     [r15 + 40], eax
+    lea     rdi, [r15 + 64]
+    mov     rsi, [r12 + CbFwdArgs.tok_meta]
+    mov     ecx, r13d
+    shl     ecx, 3
+    rep     movsb
+    mov     rsi, [r12 + CbFwdArgs.tok_ids]
+    mov     ecx, r13d
+    shl     ecx, 2
+    rep     movsb
+    mov     r14, rdi
+    xor     ebx, ebx
+.g_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .wr
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, [rax + CbGpuWs.topk_ids]
+    mov     edx, 1
+.l_lp:
+    cmp     edx, MS_N_LAYER
+    jge     .g_next
+    mov     rsi, rdx
+    shl     rsi, 17
+    add     rsi, rbp
+    mov     rdi, r14
+    mov     ecx, r13d
+    shl     ecx, 5
+    rep     movsb
+    mov     r14, rdi
+    inc     edx
+    jmp     .l_lp
+.g_next:
+    inc     ebx
+    jmp     .g_lp
+.wr:
+    mov     rsi, r15
+.w_lp:
+    mov     rdx, r14
+    sub     rdx, rsi
+    jle     .wdone
+    mov     edi, [cb_rt_fd]
+    mov     eax, SYS_write
+    syscall
+    test    rax, rax
+    jle     .wfail
+    add     rsi, rax
+    jmp     .w_lp
+.wfail:
+    mov     dword [cb_rt_fd], -1
+.wdone:
+    inc     qword [cb_rt_step]
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    pop     rax
+.r0:
+    ret
+%endif
+
 ; cb_kstamp_init: called at the end of ergo_cb_init. Opens the file, allocates the stamp
 ; arrays, points the runtime at k_cb_ergo_tstamp, calibrates ticks/s and
 ; writes the header. On any failure stamping stays off (ergo_kstamp_period = 0).
@@ -1832,6 +2082,7 @@ muse_cb_init:
     mov     dword [cb_ssq_slot], 0
     mov     dword [cb_lamp_rs_slot], 0
     mov     dword [cb_lamp_ag_slot], 0
+    call    cb_moe_asm_prep         ; --moe-asm: turn off the paths that read the Gluon weight layout
 
     ; 1. Load all kernels
     xor     ebx, ebx
@@ -2113,10 +2364,14 @@ muse_cb_init:
     CB_SLICE br_f32,         (128 * 1024 * 1024)
     CB_SLICE sh_f32,         (128 * 1024 * 1024)
     CB_SLICE router_logits,  (  4 * 1024 * 1024)
+%ifdef ERGO_ROUTE_DUMP
+    CB_SLICE topk_ids,       (MS_N_LAYER * 128 * 1024)  ; one slice a layer (routing dump)
+%else
     CB_SLICE topk_ids,       (128 * 1024)
+%endif
     CB_SLICE topk_weights,   (128 * 1024)
-    CB_SLICE moe_pre_q4,     ( 32 * 1024 * 1024)    ; TEP4 MXFP8: 4096 x 8192
-    CB_SLICE moe_pre_sc,     (  1 * 1024 * 1024)
+    CB_SLICE moe_pre_q4,     ( 32 * 1024 * 1024 + 64 * 1024)    ; TEP4 MXFP8: 4096 x 8192 + the pad row of the gather ups (--moe-asm)
+    CB_SLICE moe_pre_sc,     (  1 * 1024 * 1024 + 4 * 1024)
     CB_SLICE tile_local_e,   ( 16 * 1024)
     CB_SLICE tile_tok_ids,   (256 * 1024)
     CB_SLICE tok_tile_slot,  (128 * 1024)
@@ -2220,7 +2475,13 @@ muse_cb_init:
     call    cb_sh8_init
     test    eax, eax
     js      .fail
+    call    cb_moe_asm_init         ; --moe-asm: images, buffers, W chunk phases (no-op without it)
+    test    eax, eax
+    js      .fail
     call    cb_kstamp_init          ; no-op unless ergo_kstamp_period > 0
+%ifdef ERGO_ROUTE_DUMP
+    call    cb_route_init
+%endif
     cmp     dword [ergo_mono], 0
     je      .no_mono
     call    cb_mono_init            ; (else on the first step that wants it)
@@ -6052,6 +6313,28 @@ cb_forward_inner:
     mov     esi, ERGO_T4_DF_M64_MIN_M
 .t4_bm_lim:
     mov     dword [cb_mf_now], 0
+    mov     dword [cb_yf_now], 0
+    mov     dword [cb_gx_now], 0
+    cmp     dword [ergo_moe_asm], 0 ; hand-written GEMMs: 32-row tiles (ksp), 64 from ergo_moe_asm_pf_m rows (prefill port)
+    je      .t4_bm_gl
+    mov     ecx, 6
+    cmp     eax, [ergo_moe_asm_pf_m]
+    jae     .t4_bm_ok
+    mov     ecx, [ergo_moe_gx]      ; ksp: 32-row tiles, gather up (frozen chain: always)
+    mov     [cb_gx_now], ecx
+    mov     ecx, 5
+    cmp     eax, [ergo_moe_yf_max_m]    ; 16-row tiles (m16 lists: B4t / the fused router), never on queue B
+    ja      .t4_bm_ok
+    cmp     dword [ergo_shtp_min_m], 0
+    je      .t4_bm_yf
+    cmp     eax, [ergo_shtp_min_m]
+    jae     .t4_bm_ok
+.t4_bm_yf:
+    mov     dword [cb_yf_now], 1
+    mov     dword [cb_gx_now], 1
+    mov     ecx, 4
+    jmp     .t4_bm_ok
+.t4_bm_gl:
     mov     ecx, [ergo_moe_fused]   ; fused up + down: from this many rows, always in 64-row tiles; not beside the fused router
     test    ecx, ecx                ; (which has no 64-row buckets) or in the steps that overlap the shared expert with the up pass
     jz      .t4_bm_mf
@@ -7550,12 +7833,19 @@ cb_forward_inner:
     mov     dword [cb_dg_alt], 0
 .ov_quant:
 %ifdef ERGO_MOE_TEP4
+    mov     eax, [ergo_moe_asm]
+    and     eax, [ergo_moe_asm_qg]
+    jz      .ov_quant_go
+    cmp     dword [cb_gx_now], 0
+    je      .ov_quant_done          ; --moe-asm-qg: k_cb_moe_quant_gather_ergo quantizes after the routing (cb_disp_moe_asm_up)
+.ov_quant_go:                       ; (gather-up steps: B3t here, the up reads moe_pre_q4 / sc)
     KSTAG   PH_QUANT
     ; B3t. MXFP8 of x_bf16 [M, 8192] -> moe_pre_q4 + moe_pre_sc, beside the router GEMM as well
     mov     edi, ebx
     mov     esi, [rsp + 8]
     mov     edx, 1
     call    cb_disp_quant_x
+.ov_quant_done:
 %endif
 
     KSTAG   PH_ROUTER
@@ -7571,6 +7861,7 @@ cb_forward_inner:
     call    cb_alloc_ka
     mov     r8, [rsp + 24]
     mov     rdx, [rbp + CbGpuWs.topk_ids]
+    RT_LAYER_OFF rdx
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.topk_weights]
     mov     [rax + 0x08], rdx
@@ -7664,6 +7955,27 @@ cb_forward_inner:
     call    cb_disp_moe_fused
     jmp     .t4_dn_done
 .mf_no:
+    cmp     dword [ergo_moe_asm], 0
+    je      .t4_up_gl
+    ; B5a. gather (tile order + tile counts; --moe-asm-qg: quantization + gather in one kernel), then the hand-written
+    ; expert up. The gather takes the barrier choice of the Gluon up below; the up waits for it (ksp with
+    ; --moe-asm-qg: for its rows' ready flags).
+    xor     r9d, r9d
+    cmp     dword [cb_rf_now], 0
+    jne     .ax_up_go
+    cmp     dword [cb_ar_ps_now], 0
+    jne     .ax_up_go
+    mov     r9d, [cb_sm_ov_now]
+    and     r9d, [cb_ar_tail_now]
+.ax_up_go:
+    mov     edi, ebx
+    mov     esi, [rsp + 8]
+    mov     edx, [rsp + 76]
+    mov     rcx, [rsp + 24]
+    mov     r8d, [rsp + 72]
+    call    cb_disp_moe_asm_up
+    jmp     .t4_up_done
+.t4_up_gl:
     ; B5t. tep4 expert up (TDM row gather, relu^2 -> MXFP8 tile rows)
     mov     edi, ebx
     mov     esi, T4U(KARG_SIZE)
@@ -7758,6 +8070,18 @@ cb_forward_inner:
 .rf_sh_done:
 
     ; B6t. tep4 expert down -> BF16 tile rows (in tile_dn_f32)
+    cmp     dword [ergo_moe_asm], 0
+    je      .t4_dn_gl
+    CB_RF_DN_BESIDE                 ; B6a. the hand-written expert down (live rows only), same barrier choice
+    mov     r9d, eax
+    mov     edi, ebx
+    mov     esi, [rsp + 8]
+    mov     edx, [rsp + 76]
+    mov     rcx, [rsp + 24]
+    mov     r8d, [rsp + 72]
+    call    cb_disp_moe_asm_dn
+    jmp     .t4_dn_done
+.t4_dn_gl:
     CB_RF_DN_BESIDE
     mov     esi, T4D(KARG_SIZE)
     test    eax, eax
@@ -8022,6 +8346,7 @@ cb_forward_inner:
     mov     esi, 64
     call    cb_alloc_ka
     mov     rdx, [rbp + CbGpuWs.topk_ids]
+    RT_LAYER_OFF rdx
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.tile_local_e]
     mov     [rax + 0x08], rdx
@@ -8924,6 +9249,10 @@ cb_forward_inner:
 .err_inval:
     mov     eax, -22
 .ret:
+%ifdef ERGO_ROUTE_DUMP
+    mov     rdi, [rsp + 0]
+    call    cb_route_dump           ; eax >= 0 only; preserves rax
+%endif
     call    cb_kstamp_end           ; disarm; write the step's stamps if eax >= 0 (preserves all)
     add     rsp, 88
     pop     r15
@@ -9161,3 +9490,4 @@ muse_cb_dflash2_step:
     ret
 
 %include "ergo_mono.inc"
+%include "ergo_moe_asm.inc"
