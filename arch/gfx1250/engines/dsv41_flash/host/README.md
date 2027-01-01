@@ -135,6 +135,10 @@ server refuses to start when one of them is missing or changed.
 - `DSV41_PIPE_LAYERS=1` starts the GPUs with the first layers while the host prepares the rest, in four parts. The workers prepare arguments;
   one thread writes the packets of all four queues. `DSV41_KICK_PREFIX=1` starts them once after the first `DSV41_EARLY_KICK` launches.
 - Tests: `make -C serve steps-test radix-test early-end-test server-dry-test-c64`.
+- Opt-in exit/store variants (default off; sources, CPU tests and test status in `c64_exit_src/`):
+  - `DSV41_MOE_GU_EXIT_ALL=1`: swaps the five remaining live MoE GU kernels (`sh2_v5`, `sh2_w15`, `v6c_s2nb2`, `v6c_s2nb3`, `r32`) to their `EXIT_ROWS=1` builds.
+  - `DSV41_ROUTER_V6_NOSCORE=1` (needs `DSV41_ROUTER_V6_R2=1`): swaps `r6_16x48` to `noscore`, which leaves out the raw score buffer.
+  - Dry check: `make -C serve server-dry-test-c64-exit`.
 
 ### One-launch decode step (TP4, off by default)
 

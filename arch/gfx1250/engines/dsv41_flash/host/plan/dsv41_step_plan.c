@@ -208,6 +208,12 @@ int  dsv41_moe_dn_sh_m384_enabled(void) { return g_moe_dn_sh_m384; }
 static int g_moe_gu_exit;
 void dsv41_kernels_use_moe_gu_exit(int on) { g_moe_gu_exit = on != 0; }
 int  dsv41_moe_gu_exit_enabled(void) { return g_moe_gu_exit; }
+static int g_moe_gu_exit_all;
+void dsv41_kernels_use_moe_gu_exit_all(int on) { g_moe_gu_exit_all = on != 0; }
+int  dsv41_moe_gu_exit_all_enabled(void) { return g_moe_gu_exit_all; }
+static int g_router_v6_noscore;
+void dsv41_kernels_use_router_v6_noscore(int on) { g_router_v6_noscore = on != 0; }
+int  dsv41_router_v6_noscore_enabled(void) { return g_router_v6_noscore; }
 int  dsv41_launch_moe_dn_sh_m384(const Dsv41Launch *l) {
     return g_moe_dn_sh_m384 && l && l->kernel == K_MOE_DN_SH && l->layer < PL_LAYERS &&
            l->M > PL_MAX_M && l->M <= PL_MOE_DN_SH_M384_MAX_M;
