@@ -235,8 +235,44 @@ With every read remote, up takes 115 us instead of 62 (measured with `moe_ksp_te
   takes tiles [0, m), AID 1 takes [m, Meta[0]), m = ceil(Meta[0] / 2). So the two AIDs get equal
   work and disjoint experts. When the active experts have unequal parity counts, the few boundary
   tiles run on the other AID (correct, but those reads are remote).
+* The serve engine does not use this expert-per-AID layout: its router emits tiles in ascending
+  local-expert order, so the serve images split every expert's columns over both AIDs instead (next
+  section) and take any tile order.
 * Per item and wave the kernel computes 2-3 W base addresses (full sets, tail) when it swaps in the
   next item: about 40 SALU per item, hidden behind the TDM stream.
+
+### Column-split W / WS layout (the serve images: `_sx*`, `_px*`, iodc)
+
+The packed layout above wastes 15% of HBM (1.34 GB a GEMM). Every image the serve engine loads reads a layout without
+padding instead: one 2 MiB-aligned buffer `[W region | WS region]` of exactly W + WS bytes (1,140,850,688 B for up and for
+down), with kernarg `ws` (+40) = `w + WSR`, WSR = 2^30.
+
+* **Column split** (`gen_moe_ksp.py SX=1 CS=1`, `gen_moe_pf.py --sx --cs`, `aid_pack.py` `cs_offsets` / `cs_pack`,
+  host packer `../serve/ergo_moe_pack.inc` mode 3): 128-column block nb of every expert is homed on AID `(nb >> 1) & 1`
+  (runs of 256 columns alternate, so a prefill 256-column tile is on one AID), with no expert permutation. The
+  workgroups of AID a take every tile over the column blocks homed on a, so the two AIDs get equal work for any
+  routing and tile order.
+* It is the split layout below applied to 2E virtual experts of N/2 columns: virtual position `p = 2e + h`, virtual
+  block `nb' = ((nb >> 2) << 1) | (nb & 1)`, virtual n32 row `4 nb' + r`. Run `aid_pack.py` for the self-check.
+* The Gluon m16 down reads the same buffer: one of its 1024-B 16-column slices is half of a 2048-B unit here (same
+  shuffle bytes), so `../gen/gen_moe_iodc.py` only rewrites its weight addresses (the iodc down, "Serve MoE chain").
+
+The split layout itself, used as the formula base (`aid_pack.py` `sx_offsets`):
+
+* Notation: p = AID-layout position, m = p >> 1, h = p & 1, R = n32 row = 4 nb + r, kc = k128 step,
+  par(o) = parity(o & 0x4920000), all offsets from the buffer base.
+* W, 2048 B a (p, R, kc): `blk = ((m * N/128 + nb) * K/1024 + kc / 8) << 17`,
+  `off = blk + (h ^ par(blk)) * 16 KiB + r * 32 KiB + (kc % 8) * 2048`. A granule holds 8 consecutive steps of one
+  n32 row. One TDM op a wave a step still loads 4 rows (ksp) or 2 rows (pf) of 2048 B with a row stride of 32 KiB.
+* WS, 128 B a (p, R, kc) (n32k4): stream offset `s = R * K + kc * 128` inside the expert's N*K/32 B, granule
+  `G = s >> 14`, `blk = WSR + ((m * N*K/2^21 + G / 4) << 17)`, `off = blk + (h ^ par(blk)) * 16 KiB + (G % 4) * 32 KiB + s % 16 KiB`.
+  WSR = W bytes rounded up to 2 MiB; buffer = WSR + E*N*K/32.
+* Both regions use the same 128 KiB block / o14 half / 32 MiB chunk-phase convention. So one probe + classify +
+  `iod_swap` over the whole buffer fixes both regions. The mask covers 35 chunks.
+* Kernels: same TDM ops and LDS as the packed images. The scales of a step (4 rows x 128 B) come with one per-lane
+  async load (32 lanes x 16 B) into slot + 8192. In pf, waves 2 and 3 load the scales of their 128-column block
+  while waves 0 and 1 load XS, so every wave issues one async op a step. Timing against the packed images on the
+  same routing, ksp and pf, is in `build/sx_bench.py`: all points within -2.4% .. +1.3% (up + down).
 
 ### Results
 
@@ -310,6 +346,171 @@ Per GPU and MoE layer (EP4, 64 local experts), p10 / p50 / p90. alpha is fitted 
   costs about as much as the skew inside a GPU.
 * Test points: `448:59:0.8` (typical), `448:55:0.8` (sparse layers), `224:54:0.8`, `32:31:0.9`.
   In the AID table above, the 448:45 rows are sparser than production, and 448:64 alpha 1.5 is more skewed.
+
+## Serve MoE chain (frozen 2027-01-01)
+
+The routed experts of the serve engine (`../serve`) run on one of two chains:
+
+* **Gluon** (default): the Gluon-generated kernels of `kernels/` (the production chain).
+* **Hand-written** (`ERGO_MOE_ASM=1`): the A8W4 GEMMs of `asm/` on the column-split layout (previous sections). By step
+  size M (rows of the step on this GPU):
+  * **M ≤ 64:** 16-row tiles. The 16-row gather up `ergo_asm_moe_up_sxf` feeds the iodc m16 down
+    `kernels/ergo_moe_dn_m16_n128_k512_iodc`. The two kernels hand over through the Gluon df flag words
+    (`F[4 (tile 32 + block) + wave]`). The down's poll is bounded: on timeout it writes the error word
+    `0xdead0000 | tile` and finishes.
+  * **64 < M < 192:** 32-row tiles, the gather up `ergo_asm_moe_up_sxg` + the barrier-free ksp down `ergo_asm_moe_dn_sx`.
+  * **M ≥ 192:** the shared expert runs on queue B, so the plain pair `ergo_asm_moe_up_sxpg` + `ergo_asm_moe_dn_sxpt`
+    runs (the persistent barrier-free down would starve queue B).
+  * **Prefill** (M ≥ `--moe-asm-pf-m`, default 1152): the 64-row pair `_px`, or `_pxp` on queue-B steps, fed by the
+    fused quantization + gather kernel `../serve/kernels/k_cb_moe_quant_gather_ergo`.
+  * The gather ups read the B3t MXFP8 rows (token order) themselves, row r of tile t = token `tile_tok_ids[BM t + r]`,
+    so no gather kernel runs and B3t runs beside the router. Pad rows come from row `CB_MAX_M` of `moe_pre_q4` /
+    `moe_pre_sc` (X = 0, XS = 0x7F, written at init).
+  * Flag epochs wrap at 2^31 − 1: the flags are zeroed on the GPU and the next dispatch is barriered.
+  * Details: the header of `../serve/ergo_moe_asm.inc`.
+
+### Selecting the chain
+
+| Setting | Chain |
+|---|---|
+| `ERGO_MOE_ASM` unset or `0` | Gluon |
+| `ERGO_MOE_ASM=1` (any nonzero value) | hand-written |
+| `--moe-asm 0` / `--moe-asm 1` | overrides the environment |
+
+* The engine reads `ERGO_MOE_ASM` at startup (`moe_mode_resolve` in `../serve/ergo_serve_main.asm`) and prints the
+  choice and its source, e.g. `[ERGO-SERVE] MoE chain: hand-written ASM (...) (ERGO_MOE_ASM)`.
+* `../serve/tools/agentx_run.sh` passes the environment through: `ERGO_MOE_ASM=1 tools/agentx_run.sh`.
+* The other `--moe-asm-*` knobs keep their defaults.
+
+### Kernel variants
+
+Name key: `ergo_asm_moe_<up|dn>_<tier><layout>[<options>]`.
+
+* **Tier:** `s` = decode ksp (`asm/gen_moe_ksp.py`: 256 persistent workgroups, a workgroup_item = (tile, 128-column
+  block), 4 waves split K); `p` = prefill port (`asm/gen_moe_pf.py`: 64-row tiles, a workgroup a (tile, 256 columns)).
+* **Layout:** `x` = column-split W / WS.
+* **Options:**
+  * no letter = barrier-free pair: the up writes per-tile flags (BF) and the inter scales in the XSL layout, and the
+    down waits on those flags instead of a dispatch barrier;
+  * `p` = plain: no flags, barriers between the kernels (queue-B steps);
+  * `g` = gather up (GX): reads the token-order X through `tile_tok_ids`;
+  * `t` = the down counts live rows from `tile_tok_ids` (TTC);
+  * `f` = 16-row tiles with the Gluon m16 flag words and inter layout.
+
+| Image | Role in the frozen chain | What it is |
+| ----- | ------------------------ | ---------- |
+| `ergo_asm_moe_up_sxf` | up, M ≤ 64 | 16-row gather up, BF flag words = the Gluon m16 df down's |
+| `ergo_moe_dn_m16_n128_k512_iodc` (`kernels/`) | down, M ≤ 64 | production Gluon m16 df down edited by `../gen/gen_moe_iodc.py`: reads our down W, kernarg `wphase`, bounded poll |
+| `ergo_asm_moe_up_sxg` | up, 64 < M < 192 | `_sx` up + gather (GX), without QG |
+| `ergo_asm_moe_dn_sx` | down, 64 < M < 192 | barrier-free ksp down (BF, XSL, TTC) |
+| `ergo_asm_moe_up_sxpg` | up, M ≥ 192 (queue B) | plain gather up |
+| `ergo_asm_moe_dn_sxpt` | down, M ≥ 192 (queue B) | plain down + TTC |
+| `ergo_asm_moe_{up,dn}_px` | prefill | 64-row barrier-free pair (`--bk128 --aid --sx --cs --bf --xsl`) |
+| `ergo_asm_moe_{up,dn}_pxp` | prefill, queue B | 64-row plain pair |
+| `ergo_asm_iod_{drain,probe,classify,swap}` | init | measure the chunk phase of every W buffer and fix up the phase-1 chunks |
+| `ergo_asm_moe_up_sx` | built, not dispatched | barrier-free up that waits for the fused quant + gather kernel's row-ready flags (QG); replaced by `_sxg` |
+| `ergo_asm_moe_{up,dn}_sxp` | built, not dispatched | plain pair without gather / TTC; replaced by `_sxpg` / `_sxpt` |
+| `ergo_asm_moe_{up,dn}` | not in serve | the 2026-12-22 ksp kernels on the packed layout with pre-gathered X (`asm/moe_ksp_test.py`, krun) |
+
+* The three images that are built but not dispatched stay because the kernel-id table (`cb_ax_plain_kid`) and the
+  attention engine copy use their slots.
+* `../serve/kernels/k_cb_moe_gather_x_ergo` (separate gather) runs only with `--moe-asm-qg 0`.
+* Retired variants (lower-LDS NS=2, the shared-expert fold, the 32-row flag ups, IOD on Gluon-layout weights, the
+  expert-permuted `_sv` / `_pf` images) and the research benches are in `/home/shaoclee/moe_archive` (`MANIFEST.md`).
+
+### Layer time: full S range, one GPU, shared expert alongside
+
+µs per MoE layer, the mean of 6 batches × 8 iterations × 4 layers, on GPU 0 with the serve-built images.
+
+* **Setup:** the hand-written chain as serve selects it, against the production Gluon chain, with the shared expert on
+  the serve schedule: single queue below S = 192, queue B from S = 192.
+* **Checks** passed at every S (chain bench):
+  * the 16-row path bitwise against the reference chains, on the mid activations, their scales, the output and the
+    reduced output;
+  * the gather up bitwise against the pre-gathered up;
+  * the flag epochs strictly increasing.
+
+| S | Hand-written path | Hand-written µs | Gluon µs | Δ µs | Δ % |
+|---|---|---:|---:|---:|---:|
+| 7 | 16-row (`_sxf` + iodc) | 51.51 | 55.06 | −3.55 | −6.4% |
+| 32 | 16-row | 93.81 | 97.49 | −3.68 | −3.8% |
+| 64 | 16-row | 113.32 | 118.09 | −4.77 | −4.0% |
+| 96 | 32-row, `_sxg` + `_sx` | 137.25 | 142.72 | −5.47 | −3.8% |
+| 128 | 32-row | 155.11 | 187.45 | −32.34 | −17.3% |
+| 160 | 32-row | 162.60 | 196.36 | −33.76 | −17.2% |
+| 192 | queue B, `_sxpg` + `_sxpt` | 196.90 | 253.25 | −56.35 | −22.3% |
+| 224 | queue B | 200.14 | 256.00 | −55.86 | −21.8% |
+| 448 | queue B | 228.85 | 268.61 | −39.76 | −14.8% |
+| 1024 | queue B | 292.99 | 308.71 | −15.72 | −5.1% |
+| **c32 weighted** | | **130.08** | **137.92** | **−7.84** | **−5.7%** |
+| **c64 weighted** | | **181.11** | **190.70** | **−9.59** | **−5.0%** |
+
+The weighted rows use the step mix of the AgentX runs `P9_ergo_serve/run_main1230_c{32,64}/steps.bin`: each step is
+binned to the nearest S above, and steps above 1024 rows count as 1024 (4.6% of steps at c32, 17.2% at c64).
+
+| S | 7 | 32 | 64 | 96 | 128 | 160 | 192 | 224 | 448 | 1024 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| c32 | 0.2040 | 0.3288 | 0.1566 | 0.0821 | 0.0395 | 0.0077 | 0.0008 | 0.0025 | 0.0078 | 0.1703 |
+| c64 | 0.1511 | 0.2585 | 0.1111 | 0.0199 | 0.0016 | 0.0004 | 0.0003 | 0.0015 | 0.0058 | 0.4497 |
+
+### Server A/B (AgentX, 4 × MI455X, 600 s, 2027-01-01)
+
+Hand-written (`ERGO_MOE_ASM=1`) vs Gluon, the same build, one arm at a time. Total tok/s is aiperf's effective total
+throughput; p90 interactivity is aiperf's `output_token_throughput_per_user` at p90 (tok/s per user). Both come from
+each run's `client/profile_export_aiperf.json` (`../serve/tools/moe_ab_report.py --vs`).
+
+| Concurrency | Total tok/s: hand-written | Total tok/s: Gluon | Δ | p90 interactivity: hand-written | p90 interactivity: Gluon | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| c64 | 246,800 | 245,312 | +0.61% | 350.6 | 337.4 | +3.9% |
+| c32 | 208,918 | 206,913 | +0.97% | 405.9 | 386.0 | +5.2% |
+
+* Before the freeze (32-row ksp at every S, `run_p14v5_c64_asm{1,0}`), c64 was 243,623 vs 243,958 total tok/s (−0.14%)
+  and p90 interactivity 332.7 vs 337.5 (−1.4%).
+* Run directories: `P9_ergo_serve/run_p14yc_c{64,32}_{ours,gl}` (client export, `serve.log`, `steps.bin`, kernel
+  stamps `ks.bin`). That A/B ran with the engine flags of the day, `--moe-asm 1 --moe-yf 64 --moe-gx 1` vs
+  `--moe-asm 0`. `ERGO_MOE_ASM=1` selects the same chain, and all 198 kernel images of the frozen build are
+  byte-identical to that build's.
+
+Selftest (4 GPUs, the seed-600 prompt of 600 tokens, 8 tokens generated):
+
+| Chain | TOK 0–7 | Median decode |
+|---|---|---:|
+| Gluon | `9 9 248 1 7155 15019 61442 1390` | 5.03 ms |
+| Hand-written | `9 9 248 1 7155 554 971 614` | 4.57 ms |
+
+The chains agree through TOK 4 and then split, because their up GEMMs add in a different order. The prefill hidden
+state differs by 6.2% relative L2, the same as before this chain.
+
+### Reproduce
+
+Build, in the plasm container:
+
+```sh
+cd arch/gfx1250/engines/ergo/tep4/asm && python3 build_moe_ksp.py
+cd ../../serve && make -j16 all    # -> "all 152 engine kernels present in build/", "STATIC_ELF_OK: build/ergo_serve_kfd"
+```
+
+The iodc down's `.asm` / `.inc` are checked in next to the production df down in `kernels/`, and `make` assembles them.
+`../gen/gen_moe_iodc.py` (run by hand, with `nasm` on the PATH) regenerates them byte-identically from
+`kernels/ergo_moe_dn_m16_n128_k512_df.asm`: it checks every weight address of the edited kernel against
+`aid_pack.cs_offsets` and reassembles the result.
+
+Layer table (GPU 0; chain bench in `asm/moe_chain_bench/`, data in `$MOE_BENCH_DATA`, default `/home/shaoclee/moe_bench_data`):
+
+```sh
+asm/moe_chain_bench/setup.sh       # krun3, spins, weights (rng 123), serve-image shims; re-run after a serve build
+asm/moe_chain_bench/run_table.sh   # the 10 S above -> $MOE_BENCH_DATA/logs/tb_<S>_*.log
+# one case: python3 asm/moe_chain_bench/bench_moe_chain.py --case 32:31:0.9 --sweep --serveimg --table --tag _tb
+```
+
+Selftest and server A/B (4 GPUs, from `../serve`):
+
+```sh
+OUT=<dir> tools/moe_selftest.sh both   # ERGO_MOE_ASM=1, then unset; checks the tokens above
+OUTROOT=<P9_ergo_serve> TAG=<name> tools/moe_ab.sh   # agentx_run.sh arms c64 ours, c64 gl, c32 ours, c32 gl (DURATION=600)
+tools/moe_ab_report.py --vs $OUTROOT/run_<name>_c64_ours $OUTROOT/run_<name>_c64_gl $OUTROOT/run_<name>_c32_ours $OUTROOT/run_<name>_c32_gl
+tools/moe_ks_report.py $OUTROOT/run_<name>_c64_ours/ks.bin $OUTROOT/run_<name>_c64_gl/ks.bin   # per step type: step ms, up / down µs
+```
 
 ## Hand-written attention (`asm/ergo_asm_attn_*`)
 
@@ -447,11 +648,10 @@ What is left, largest first:
      `plan()` per step.
    * SWA layers: same kernels, `window` = 512.
 
-## Attention and MoE integration TODO (serve engine, `../serve`)
+## Attention integration TODO (serve engine, `../serve`)
 
-What it takes to run `asm/ergo_asm_attn_*` and `asm/ergo_asm_moe_*` inside the serve engine in place of its
-own `k_cb_gqa_*` / `k_cb_moe_*` kernels. Nothing below is started. Each item says what the serve side does
-today and what our kernels expect.
+What it takes to run `asm/ergo_asm_attn_*` inside the serve engine in place of its own `k_cb_gqa_*` kernels. Each item
+says what the serve side does today and what our kernels expect. (The MoE is integrated: "Serve MoE chain" above.)
 
 ### Attention
 
@@ -520,56 +720,14 @@ today and what our kernels expect.
 9. **Tests.** Engine A/B against the serve kernels on the AgentX replay; per-layer attention output diff on
    recorded steps.
 
-### MoE
-
-1. **X: fused MXFP8 quant + pre-gather in tile order.**
-   * Today: B3t `k_cb_quant_mxfp8_bf16_ergo` quantizes `x_bf16` row by row, and the Gluon up gathers rows by
-     `tile_tok` with TDM.
-   * Ours takes X / XS already gathered into tile order (`[max_tiles * 32, 8192]` + `[.., 256]`), with pad rows
-     X = 0 and XS = 127. Up reads zeros there; this matters for power, not correctness.
-   * Fuse quant + gather into one kernel that reads `x_bf16` rows through `tile_tok`. Better, put it into the
-     bucket kernel (B4t), or into the all-reduce / all-gather consume as tep4 `ergo_ag_consume_mx` does.
-2. **Packed W + WS in N32 x K128 units, AID-aware.**
-   * Today: the loader relayouts W to the 16x16 preshuffle (`ergo_shuffle_w16`) and WS to n32k4
-     (`ergo_shuffle_ws`).
-   * Ours: `[E][N/32][K/128]` units of 2176 B (2048 B of preshuffled FP4, then the 128 B n32k4 scale block of
-     the same n32 x k128), then placed by `asm/aid_pack.py` into a 2 MiB-aligned buffer.
-   * Size: 1.34 GB a GEMM and layer against 1.14 GB of data, about 25 GB more per GPU over 63 layers x
-     (up + down).
-   * Do it in the loader's copy pool. The WS kernarg is unused.
-3. **wphase at load time.**
-   * For each W buffer (63 layers x up and down), run `ergo_asm_iod_{drain,probe,classify}` once to measure
-     the u64 phase mask of its 32 MiB chunks. Then run `ergo_asm_iod_swap` to fix up the phase-1 chunks.
-   * About 10 ms a buffer, so about 1.3 s at startup.
-   * Keep the masks in a device array; kernarg `wphase` points at the layer's mask.
-4. **Routing tiles.**
-   * BM = 32 rows a tile.
-   * The tiles of even experts come first, and an expert's tiles stay consecutive. This keeps every expert on
-     the AID that holds its W; any order is still correct.
-   * Also needed: `meta[0]` = tile count, and `tilecnt` (live rows a tile) for down.
-   * `k_cb_moe_bucket_m32_ergo` needs the parity order and the `tilecnt` output.
-5. **Intermediate and output.**
-   * Up writes MXFP8 inter `[max_tiles * 32, 4096]` + e8m0 `[.., 128]`, with pad rows zero.
-   * Down writes bf16 rows of live tokens only, in tile order. Check that `k_cb_ergo_moe_norm_scatter_y16_ergo`
-     (B7t) reads only live rows (`tile_tok` >= 0) and takes the 32-row tile shift.
-6. **Launch.**
-   * Persistent G = 256 workgroups of 128 threads, kernarg `g` = 256. G must be a multiple of 8.
-   * The grid does not depend on the routing, so the MoE can be graph-captured.
-   * `max_tiles` bounds the buffers only.
-7. **Tests.** Use the production routing points of the "Production routing" section above. Engine A/B against
-   the serve MoE (B5t/B6t), with the same routing dump.
-
 ### Both
 
 * **Fusion with neighbours.** Candidates:
   * QKV GEMM epilogue → KV flush + fp8 Q;
-  * router / bucket → X quant + gather;
   * attention merge → wo GEMM prologue (the last-WG merge in the attention kernel, "Remaining opportunity" 2,
     removes the separate launch).
-* **Port order.**
-  1. MoE first: no cache-format change; the loader relayout plus the X kernel.
-  2. Then attention behind a page-size switch: pool, radix and tier first, then the kernels.
-  * Measure each with the AgentX c32 run (`scripts/agentx_run.sh`).
+* **Port order.** The MoE went first (done, "Serve MoE chain"). Attention goes behind a page-size switch: pool, radix
+  and tier first, then the kernels. Measure with the AgentX c32 run (`scripts/agentx_run.sh`).
 
 ## Known gaps
 

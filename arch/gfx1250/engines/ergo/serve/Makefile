@@ -134,8 +134,15 @@ TEP4_KERNELS := \
 	ergo_moe_dn_m32_n256_k256_df \
 	ergo_moe_up_m64_n256_k256_df \
 	ergo_moe_dn_m64_n256_k256_df \
+	ergo_moe_dn_m16_n128_k512_iodc \
 	ergo_dense_lmhead
 
+# hand-written expert GEMMs (ksp 32-row, prefill port 64-row; barrier-free pairs _sx / _px, plain pairs _sxp / _pxp for
+# queue-B steps; gather ups _sxg / _sxpg / _sxf + plain down _sxpt of the frozen chain, tep4/README.md "Serve MoE chain") + IOD phase probe, from ergo/tep4/asm; loaded with ERGO_MOE_ASM=1 / --moe-asm 1
+ASM_MOE_KERNELS := ergo_asm_moe_up_sx ergo_asm_moe_dn_sx ergo_asm_moe_up_px ergo_asm_moe_dn_px \
+	ergo_asm_moe_up_sxp ergo_asm_moe_dn_sxp ergo_asm_moe_up_pxp ergo_asm_moe_dn_pxp \
+	ergo_asm_moe_up_sxg ergo_asm_moe_up_sxpg ergo_asm_moe_dn_sxpt ergo_asm_moe_up_sxf \
+	ergo_asm_iod_drain ergo_asm_iod_probe ergo_asm_iod_classify ergo_asm_iod_swap
 # BM 64 / 128 bucket images: k_cb_moe_bucket_m32_ergo.asm with BM_LOG2 6 / 7 (prefill tiles for the tep4 GEMMs)
 BUCKET_BM_KERNELS := k_cb_moe_bucket_m64_ergo k_cb_moe_bucket_m128_ergo
 # k_cb_ar_tail_tp4_ergo.asm with AR_NORM: all-reduce + output RMSNorm only (shared expert, small steps)
@@ -156,7 +163,7 @@ WO_OPUSH_SRC := \
 	k_cb_dense_wo_e0_m128_n128_k64_b6_w4_s1_ergo \
 	k_cb_dense_wo_e0_m128_n128_k64_b4_w4_s1_ergo
 AR_PUSH_KERNELS += $(patsubst %,%_opush,$(WO_OPUSH_SRC))
-ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS) $(AR_NORM_KERNEL) $(LM_M96_KERNEL) $(AR_PUSH_KERNELS)
+ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS) $(AR_NORM_KERNEL) $(LM_M96_KERNEL) $(AR_PUSH_KERNELS) $(ASM_MOE_KERNELS)
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
 REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED) $(TEP4_KERNELS) k_cb_moe_bucket_m64_ergo $(AR_NORM_KERNEL) $(AR_PUSH_KERNELS))
 
@@ -172,7 +179,7 @@ DSPARK_OBJS := dspark/$(BUILD)/dspark_runner.o dspark/$(BUILD)/safetensors_dspar
 ENGINE_OBJS := $(BUILD)/ergo_serve_main.o $(BUILD)/ergo_batch.o $(BUILD)/ergo_serve.o $(EXTRA_OBJS) \
 	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS) $(DSPARK_OBJS)
 FORK_INCS := ergo_batch_consts.inc ergo_serve_consts.inc $(ERGO)/ergo_consts.inc $(wildcard *.inc) \
-	$(patsubst %,$(ERGO)/tep4/kernels/%.inc,$(TEP4_KERNELS)) \
+	$(patsubst %,$(ERGO)/tep4/kernels/%.inc,$(TEP4_KERNELS)) $(patsubst %,$(ERGO)/tep4/asm/%.inc,$(ASM_MOE_KERNELS) ergo_asm_moe_up ergo_asm_moe_dn) \
 	$(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 
 .PHONY: all kernels check-kernels verify clean
@@ -210,6 +217,10 @@ $(patsubst %,$(BUILD)/%.bin,$(MUSE_KERNELS)): $(BUILD)/%.bin: $(MUSE)/kernels/%.
 # tep4 images: the same flags as ergo/tep4/Makefile (byte-identical to tep4/build/*.bin)
 $(patsubst %,$(BUILD)/%.bin,$(TEP4_KERNELS)): $(BUILD)/%.bin: $(ERGO)/tep4/kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_ext.inc | $(BUILD)
 	$(NASM) -I$(ROOT)/toolchain/isa/ -Wall -Werror -f bin $< -o $@
+
+# tep4/asm images: the same flags as ergo/tep4/Makefile (build/asm/*.bin)
+$(patsubst %,$(BUILD)/%.bin,$(ASM_MOE_KERNELS)): $(BUILD)/%.bin: $(ERGO)/tep4/asm/%.asm $(wildcard $(ERGO)/tep4/asm/*.inc) $(ROOT)/toolchain/isa/gfx1250_ext.inc | $(BUILD)
+	$(NASM) -I$(ERGO)/tep4/asm/ -I$(ROOT)/toolchain/isa/ -Wall -Werror -f bin $< -o $@
 
 $(BUILD)/k_cb_moe_bucket_m64_ergo.bin: kernels/k_cb_moe_bucket_m32_ergo.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DBM_LOG2=6 $< -o $@
@@ -250,7 +261,7 @@ $(BUILD)/ergo_serve_main.o: ergo_serve_main.asm $(FORK_INCS) $(BUILD)/k_ergo_ini
 $(EXTRA_OBJS): $(BUILD)/%.o: %.asm $(FORK_INCS) Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
-$(BUILD)/safetensors_ergo.o: $(ERGO)/safetensors_ergo.asm $(ERGO)/ergo_consts.inc ergo_moe_shuffle.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc Makefile | $(BUILD)
+$(BUILD)/safetensors_ergo.o: $(ERGO)/safetensors_ergo.asm $(ERGO)/ergo_consts.inc ergo_moe_shuffle.inc ergo_moe_pack.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.asm $(ROOT)/tools/prof/plasm_prof.inc | $(BUILD)

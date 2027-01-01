@@ -7,8 +7,11 @@
 ; Field layouts were read off `llvm-mc -mcpu=gfx1250 -show-encoding` (AMD LLVM 24);
 ; every macro is exercised by these kernels, which reassemble byte-identical to the
 ; LLVM code objects built by build_moe_ksp.py:
-;   ergo_asm_moe_up, ergo_asm_moe_dn, ergo_asm_iod_drain
-;   ergo_asm_iod_probe, ergo_asm_iod_classify, ergo_asm_iod_swap
+;   ergo_asm_moe_up, ergo_asm_moe_dn, ergo_asm_moe_up_sx
+;   ergo_asm_moe_dn_sx, ergo_asm_moe_up_sxp, ergo_asm_moe_dn_sxp
+;   ergo_asm_moe_up_sxg, ergo_asm_moe_up_sxpg, ergo_asm_moe_dn_sxpt
+;   ergo_asm_moe_up_sxf, ergo_asm_iod_drain, ergo_asm_iod_probe
+;   ergo_asm_iod_classify, ergo_asm_iod_swap
 ; Layered on plasm's base gfx1250 include, gfx1250_strict.inc (and through it
 ; rdna4_gfx12.inc): reuses R_VSRC/R_IMM/S_* operand names and
 ; G1250_TENSOR_LOAD_TO_LDS[_D4]; adds G1250_ENC_<format> encoders and one
@@ -318,11 +321,20 @@
 %macro G1250_S_AND_NOT1_B32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x22)
     G1250_ENC_SOP2 0x22, %1, %2, %3, %4
 %endmacro
+%macro G1250_S_ASHR_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0xc)
+    G1250_ENC_SOP2 0xc, %1, %2, %3, %4
+%endmacro
 %macro G1250_S_BFE_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x26)
     G1250_ENC_SOP2 0x26, %1, %2, %3, %4
 %endmacro
+%macro G1250_S_BFM_B32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x2a)
+    G1250_ENC_SOP2 0x2a, %1, %2, %3, %4
+%endmacro
 %macro G1250_S_CSELECT_B32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x30)
     G1250_ENC_SOP2 0x30, %1, %2, %3, %4
+%endmacro
+%macro G1250_S_CSELECT_B64 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x31)
+    G1250_ENC_SOP2 0x31, %1, %2, %3, %4
 %endmacro
 %macro G1250_S_LSHL_B32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x8)
     G1250_ENC_SOP2 0x8, %1, %2, %3, %4
@@ -363,6 +375,9 @@
 %macro G1250_S_CMP_EQ_U32 2-3 0 ; ssrc0, ssrc1, [lit]  (SOPC op 0x6)
     G1250_ENC_SOPC 0x6, %1, %2, %3
 %endmacro
+%macro G1250_S_CMP_GE_U32 2-3 0 ; ssrc0, ssrc1, [lit]  (SOPC op 0x9)
+    G1250_ENC_SOPC 0x9, %1, %2, %3
+%endmacro
 %macro G1250_S_CMP_GT_I32 2-3 0 ; ssrc0, ssrc1, [lit]  (SOPC op 0x2)
     G1250_ENC_SOPC 0x2, %1, %2, %3
 %endmacro
@@ -374,6 +389,9 @@
 %endmacro
 %macro G1250_S_CMP_LG_U32 2-3 0 ; ssrc0, ssrc1, [lit]  (SOPC op 0x7)
     G1250_ENC_SOPC 0x7, %1, %2, %3
+%endmacro
+%macro G1250_S_CMP_LG_U64 2-3 0 ; ssrc0, ssrc1, [lit]  (SOPC op 0x11)
+    G1250_ENC_SOPC 0x11, %1, %2, %3
 %endmacro
 %macro G1250_S_CMP_LT_U32 2-3 0 ; ssrc0, ssrc1, [lit]  (SOPC op 0xa)
     G1250_ENC_SOPC 0xa, %1, %2, %3
@@ -418,6 +436,9 @@
 %macro G1250_S_SET_VGPR_MSB 1 ; simm16  (SOPP op 0x6)
     G1250_ENC_SOPP 0x6, %1
 %endmacro
+%macro G1250_S_SLEEP 1 ; simm16  (SOPP op 0x3)
+    G1250_ENC_SOPP 0x3, %1
+%endmacro
 %macro G1250_S_WAIT_ALU_M 1 ; simm16  (SOPP op 0x8)
     G1250_ENC_SOPP 0x8, %1
 %endmacro
@@ -432,6 +453,9 @@
 %endmacro
 %macro G1250_S_WAIT_LOADCNT 1 ; simm16  (SOPP op 0x40)
     G1250_ENC_SOPP 0x40, %1
+%endmacro
+%macro G1250_S_WAIT_STORECNT 1 ; simm16  (SOPP op 0x41)
+    G1250_ENC_SOPP 0x41, %1
 %endmacro
 %macro G1250_S_WAIT_STORECNT_DSCNT 1 ; simm16  (SOPP op 0x49)
     G1250_ENC_SOPP 0x49, %1
@@ -562,11 +586,17 @@
 %macro G1250_V_CMP_GT_U32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x4c)
     G1250_ENC_VOP3 0x4c, %1, %2, %3, %4, %5, %6
 %endmacro
+%macro G1250_V_CMP_LE_I32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x43)
+    G1250_ENC_VOP3 0x43, %1, %2, %3, %4, %5, %6
+%endmacro
 %macro G1250_V_CMP_LE_U32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x4b)
     G1250_ENC_VOP3 0x4b, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_CMP_LT_U32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x49)
     G1250_ENC_VOP3 0x49, %1, %2, %3, %4, %5, %6
+%endmacro
+%macro G1250_V_CMP_NE_U32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x4d)
+    G1250_ENC_VOP3 0x4d, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_CMPX_GT_U64_E64 2-6 0, 0, 0, 0 ; vdst, src0, [src1], [src2], [mods], [lit]  (VOP3 op 0xdc)
     G1250_ENC_VOP3 0xdc, %1, %2, %3, %4, %5, %6
