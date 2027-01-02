@@ -38742,6 +38742,132 @@ body_0:
     v_permlanex16_b32 v71, v70, s80, 0xfedcba98
 .endif
     s_cbranch_scc1 .L_23f44
+// ikp1-S: preload the 4 key sets of the L24+ scoring block before the query wait
+    s_mov_b32 s100, exec_lo
+.if RANK == 0
+    s_bfe_u32 s102, s42, 0x30004
+    s_ashr_i32 s105, s42, 3
+    s_and_b32 s103, s42, 15
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    s_bfe_u32 s102, s86, 0x30004
+    s_ashr_i32 s105, s86, 3
+    s_and_b32 s103, s86, 15
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    s_bfe_u32 s102, s92, 0x30004
+    s_ashr_i32 s105, s92, 3
+    s_and_b32 s103, s92, 15
+.endif
+    s_lshl_b32 s32, s102, 5
+    s_and_b32 s105, s105, -16
+    s_cmp_gt_u32 s102, 1
+    s_movk_i32 s102, 0xffc0
+    s_cselect_b32 s102, s102, 0xc0
+    s_or_b32 s103, s105, s103
+    s_add_co_i32 s103, s103, s102
+.if RANK == 0
+    s_add_co_i32 s102, s42, 0xc0
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    s_add_co_i32 s102, s86, 0xc0
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    s_add_co_i32 s102, s92, 0xc0
+.endif
+    s_add_co_i32 s103, s103, s32
+    s_ashr_i32 s32, s102, 31
+    v_mov_b32_e32 v192, s103
+    s_lshr_b32 s32, s32, 24
+    s_add_co_i32 s32, s102, s32
+    s_and_b32 s32, s32, 0xffffff00
+    s_sub_co_i32 s102, s102, s32
+    v_cndmask_b32_e64 v193, s102, v192, s5
+    v_cndmask_b32_e64 v192, 48, 0xc0, s5
+    v_cmpx_lt_i32_e32 v193, v192
+    s_cbranch_execz .L_ikp_s_skip
+    ds_load_b32 v192, v195 offset:58800
+    s_wait_dscnt 0x0
+    v_cmp_lt_i32_e64 s33, 0x200, v192
+    s_cmp_eq_u32 s33, 0
+    s_cbranch_scc1 .L_ikp_s_skip
+    v_lshlrev_b32_e32 v192, 4, v1
+    v_or_b32_e32 v192, v192, v235
+    v_lshl_add_u32 v192, v192, 3, 0
+    v_add_nc_u32_e32 v193, 0xf400, v192
+    v_add_nc_u32_e32 v192, 0xf800, v192
+    ds_load_2addr_b32 v[164:165], v193 offset0:124 offset1:125
+    ds_load_2addr_b32 v[166:167], v192 offset0:124 offset1:125
+    v_mov_b32_e32 v190, v216
+    v_mov_b32_e32 v191, v195
+    s_wait_dscnt 0x0
+    v_ashrrev_i32_e32 v187, 31, v164
+    v_mov_b32_e32 v186, v164
+    v_lshlrev_b64_e32 v[186:187], 6, v[186:187]
+    v_add_nc_u64_e32 v[186:187], s[24:25], v[186:187]
+    v_add_nc_u64_e32 v[186:187], v[186:187], v[190:191]
+    global_load_b128 v[168:171], v[186:187], off th:TH_LOAD_NT
+    global_load_b128 v[172:175], v[186:187], off offset:32 th:TH_LOAD_NT
+.if RANK == 0
+    global_load_b32 v132, v164, s[82:83] scale_offset
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    global_load_b32 v132, v164, s[90:91] scale_offset
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    global_load_b32 v132, v164, s[40:41] scale_offset
+.endif
+    v_ashrrev_i32_e32 v189, 31, v166
+    v_mov_b32_e32 v188, v166
+    v_lshlrev_b64_e32 v[188:189], 6, v[188:189]
+    v_add_nc_u64_e32 v[188:189], s[24:25], v[188:189]
+    v_add_nc_u64_e32 v[188:189], v[188:189], v[190:191]
+    global_load_b128 v[176:179], v[188:189], off th:TH_LOAD_NT
+    global_load_b128 v[180:183], v[188:189], off offset:32 th:TH_LOAD_NT
+.if RANK == 0
+    global_load_b32 v133, v166, s[82:83] scale_offset
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    global_load_b32 v133, v166, s[90:91] scale_offset
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    global_load_b32 v133, v166, s[40:41] scale_offset
+.endif
+    v_ashrrev_i32_e32 v187, 31, v165
+    v_mov_b32_e32 v186, v165
+    v_lshlrev_b64_e32 v[186:187], 6, v[186:187]
+    v_add_nc_u64_e32 v[186:187], s[24:25], v[186:187]
+    v_add_nc_u64_e32 v[186:187], v[186:187], v[190:191]
+    global_load_b128 v[136:139], v[186:187], off th:TH_LOAD_NT
+    global_load_b128 v[140:143], v[186:187], off offset:32 th:TH_LOAD_NT
+.if RANK == 0
+    global_load_b32 v134, v165, s[82:83] scale_offset
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    global_load_b32 v134, v165, s[90:91] scale_offset
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    global_load_b32 v134, v165, s[40:41] scale_offset
+.endif
+    v_ashrrev_i32_e32 v189, 31, v167
+    v_mov_b32_e32 v188, v167
+    v_lshlrev_b64_e32 v[188:189], 6, v[188:189]
+    v_add_nc_u64_e32 v[188:189], s[24:25], v[188:189]
+    v_add_nc_u64_e32 v[188:189], v[188:189], v[190:191]
+    global_load_b128 v[196:199], v[188:189], off th:TH_LOAD_NT
+    global_load_b128 v[200:203], v[188:189], off offset:32 th:TH_LOAD_NT
+.if RANK == 0
+    global_load_b32 v135, v167, s[82:83] scale_offset
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    global_load_b32 v135, v167, s[90:91] scale_offset
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    global_load_b32 v135, v167, s[40:41] scale_offset
+.endif
+.L_ikp_s_skip:
+    s_mov_b32 exec_lo, s100
+// ikp1-S end
     s_mov_b32 s2, 0
     v_mov_b32_e32 v2, v0
     s_and_saveexec_b32 s1, s9
@@ -39052,29 +39178,17 @@ body_0:
     v_add_nc_u64_e32 v[6:7], s[24:25], v[6:7]
     v_add_nc_u64_e32 v[4:5], v[4:5], v[216:217]
 .if RANK == 0
-    global_load_b32 v67, v76, s[82:83] scale_offset
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
-    global_load_b32 v67, v76, s[90:91] scale_offset
 .endif
 .if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
-    global_load_b32 v67, v76, s[40:41] scale_offset
 .endif
-    s_clause 0x1
-    global_load_b128 v[34:37], v[4:5], off th:TH_LOAD_NT
-    global_load_b128 v[38:41], v[4:5], off offset:32 th:TH_LOAD_NT
     v_add_nc_u64_e32 v[4:5], v[6:7], v[216:217]
-    s_clause 0x1
-    global_load_b128 v[42:45], v[4:5], off th:TH_LOAD_NT
-    global_load_b128 v[46:49], v[4:5], off offset:32 th:TH_LOAD_NT
 .if RANK == 0
-    global_load_b32 v68, v68, s[82:83] scale_offset
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
-    global_load_b32 v68, v68, s[90:91] scale_offset
 .endif
 .if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
-    global_load_b32 v68, v68, s[40:41] scale_offset
 .endif
     ds_load_b128 v[2:5], v14
     ds_load_b128 v[6:9], v14 offset:32
@@ -39087,7 +39201,8 @@ body_0:
     ds_load_b128 v[50:53], v22 offset:33360
     ds_load_b128 v[54:57], v22 offset:33344
     s_wait_loadcnt_dscnt 0x304
-    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[34:41], 0, v66, v67
+    s_wait_loadcnt 0x0
+    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[168:175], 0, v66, v132
     v_nop
     v_nop
     v_nop
@@ -39095,17 +39210,11 @@ body_0:
     v_lshlrev_b64_e32 v[34:35], 6, v[78:79]
     v_add_nc_u64_e32 v[34:35], s[24:25], v[34:35]
     v_add_nc_u64_e32 v[38:39], v[34:35], v[216:217]
-    s_clause 0x1
-    global_load_b128 v[34:37], v[38:39], off th:TH_LOAD_NT
-    global_load_b128 v[38:41], v[38:39], off offset:32 th:TH_LOAD_NT
 .if RANK == 0
-    global_load_b32 v67, v77, s[82:83] scale_offset
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
-    global_load_b32 v67, v77, s[90:91] scale_offset
 .endif
 .if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
-    global_load_b32 v67, v77, s[40:41] scale_offset
 .endif
     v_maximum_f32 v19, v19, 0
     v_maximum_f32 v18, v18, 0
@@ -39156,7 +39265,7 @@ body_0:
 .L_23b58:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_loadcnt 0x3
-    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[42:49], 0, v66, v68
+    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[176:183], 0, v66, v133
     v_add3_u32 v75, v75, v235, 0x80
     v_nop
     v_nop
@@ -39166,17 +39275,11 @@ body_0:
     v_lshlrev_b64_e32 v[42:43], 6, v[42:43]
     v_add_nc_u64_e32 v[42:43], s[24:25], v[42:43]
     v_add_nc_u64_e32 v[46:47], v[42:43], v[216:217]
-    s_clause 0x1
-    global_load_b128 v[42:45], v[46:47], off th:TH_LOAD_NT
-    global_load_b128 v[46:49], v[46:47], off offset:32 th:TH_LOAD_NT
 .if RANK == 0
-    global_load_b32 v68, v69, s[82:83] scale_offset
 .endif
 .if RANK == 1 || RANK == 2 || RANK == 3
-    global_load_b32 v68, v69, s[90:91] scale_offset
 .endif
 .if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
-    global_load_b32 v68, v69, s[40:41] scale_offset
 .endif
     v_maximum_f32 v19, v19, 0
     v_maximum_f32 v18, v18, 0
@@ -39223,7 +39326,7 @@ body_0:
 .L_23cc8:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_loadcnt 0x3
-    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[34:41], 0, v66, v67
+    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[136:143], 0, v66, v134
     v_nop
     v_nop
     v_nop
@@ -39274,7 +39377,7 @@ body_0:
 .L_23dfc:
     s_or_b32 exec_lo, exec_lo, s3
     s_wait_loadcnt 0x0
-    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[42:49], 0, v66, v68
+    v_wmma_scale_f32_32x16x128_f4 v[18:33], v[2:17], v[196:203], 0, v66, v135
     v_nop
     v_nop
     v_nop
@@ -39549,6 +39652,142 @@ body_0:
     v_cmp_ne_u32_e32 vcc_lo, v3, v4
     s_and_b32 vcc_lo, s5, vcc_lo
     v_subrev_co_ci_u32_e64 v91, null, 0, v5, vcc_lo
+// ikp1-L: first-chunk key preload of the long scoring loop, before the query wait
+    s_mov_b32 s100, exec_lo
+    v_max_i32_e32 v2, v20, v21
+    v_add_nc_u32_e32 v3, 0xffffff70, v124
+    v_sub_nc_u32_e32 v2, 0, v2
+    v_min_i32_e32 v3, v2, v3
+    v_cmp_lt_i32_e64 s102, 0x200, v2
+    v_add_nc_u32_e32 v3, -1, v3
+    v_max_i32_e32 v3, 0, v3
+    v_lshrrev_b32_e32 v3, 7, v3
+    v_cndmask_b32_e64 v2, 0, v3, s102
+    v_subrev_nc_u32_e32 v2, s17, v2
+    v_add_nc_u32_e32 v2, 0xff, v2
+    v_lshrrev_b32_e32 v2, 8, v2
+    v_maxmin_i32 v30, v91, 0, v2
+    v_cmpx_ne_u32_e32 0, v30
+    s_cbranch_execz .L_ikp_l_skip
+    s_wait_loadcnt 0x0
+    v_add_nc_u32_e32 v26, -1, v30
+    s_cmp_eq_u32 s26, 16
+    s_mov_b32 s2, 0x8a00
+    s_cselect_b32 s105, -1, 0
+    v_mad_u32_u24 v22, 0x1400, v1, s2
+    v_cmp_eq_u32_e64 s103, 0, v26
+    s_and_b32 s2, s105, exec_lo
+    s_cselect_b32 s2, 4, 3
+    s_cselect_b32 s12, 8, 0
+    s_lshl_b32 s3, s17, 7
+    v_cndmask_b32_e64 v2, 0x8000, 0, s103
+    v_lshlrev_b32_e32 v23, 4, v1
+    v_add_nc_u32_e32 v27, s3, v23
+    v_min_u32_e32 v10, 2, v26
+    v_min_u32_e32 v11, 3, v26
+    s_mov_b32 s13, 0
+    v_cmp_gt_u32_e64 s102, 8, v235
+    v_add_nc_u32_e32 v2, v27, v2
+    v_ashrrev_i32_e32 v3, 3, v27
+    v_ashrrev_i32_e32 v5, s2, v27
+    v_ashrrev_i32_e32 v4, 3, v2
+    v_or_b32_e32 v3, 1, v3
+    v_ashrrev_i32_e32 v6, s2, v2
+    v_or_b32_e32 v7, 1, v4
+.if RANK == 0
+    s_load_b128 s[4:7], s[90:91], 0xa8 nv
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    s_load_b128 s[4:7], s[40:41], 0xa8 nv
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    s_load_b128 s[4:7], s[96:97], 0xa8 nv
+.endif
+    s_max_i32 s18, s0, 0
+    s_mov_b32 s19, 0
+    s_wait_kmcnt 0x0
+    s_bfe_i64 s[10:11], s[6:7], 0x200000
+    s_mul_u64 s[10:11], s[10:11], s[18:19]
+    s_lshl_b64 s[10:11], s[10:11], 2
+    s_add_nc_u64 s[10:11], s[10:11], s[4:5]
+    global_load_b32 v2, v5, s[10:11] scale_offset
+    global_load_b32 v3, v3, s[10:11] scale_offset
+    global_load_b32 v4, v6, s[10:11] scale_offset
+    global_load_b32 v5, v7, s[10:11] scale_offset
+    v_lshrrev_b32_e32 v6, 2, v204
+    v_lshlrev_b32_e32 v7, 4, v214
+    v_mul_u32_u24_e32 v8, 0x50, v6
+    v_and_b32_e32 v9, 48, v7
+    v_lshlrev_b32_e32 v6, 4, v204
+    v_mov_b32_e32 v7, v195
+    v_add3_u32 v28, v8, v9, v22
+    v_add_nc_u64_e32 v[24:25], s[24:25], v[6:7]
+    v_lshl_add_u32 v6, v10, 15, v27
+    v_lshl_add_u32 v7, v11, 15, v27
+    v_add_nc_u32_e32 v29, 0x280, v28
+    v_add_nc_u32_e32 v15, 0x500, v28
+    v_add_nc_u32_e32 v16, 0x780, v28
+    v_ashrrev_i32_e32 v8, s2, v6
+    v_ashrrev_i32_e32 v9, 3, v6
+    v_ashrrev_i32_e32 v10, s2, v7
+    v_ashrrev_i32_e32 v11, 3, v7
+    global_load_b32 v136, v8, s[10:11] scale_offset
+    v_or_b32_e32 v12, 1, v9
+    global_load_b32 v137, v10, s[10:11] scale_offset
+    v_or_b32_e32 v13, 1, v11
+    global_load_b32 v138, v12, s[10:11] scale_offset
+    global_load_b32 v139, v13, s[10:11] scale_offset
+    s_wait_loadcnt 0x6
+    v_cndmask_b32_e64 v6, v3, v2, s105
+    v_ashrrev_i32_e32 v3, 31, v2
+    s_wait_loadcnt 0x4
+    v_cndmask_b32_e64 v8, v5, v4, s105
+    v_ashrrev_i32_e32 v5, 31, v4
+    v_ashrrev_i32_e32 v7, 31, v6
+    v_lshlrev_b64_e32 v[2:3], s2, v[2:3]
+    v_ashrrev_i32_e32 v9, 31, v8
+    v_lshlrev_b64_e32 v[4:5], s2, v[4:5]
+    v_lshlrev_b64_e32 v[6:7], s2, v[6:7]
+    v_lshlrev_b64_e32 v[8:9], s2, v[8:9]
+    v_lshlrev_b64_e32 v[10:11], 6, v[2:3]
+    v_lshlrev_b64_e32 v[12:13], 6, v[4:5]
+    v_add_nc_u64_e32 v[6:7], s[12:13], v[6:7]
+    v_add_nc_u64_e32 v[8:9], s[12:13], v[8:9]
+    v_add_nc_u64_e32 v[10:11], v[24:25], v[10:11]
+    v_add_nc_u64_e32 v[12:13], v[24:25], v[12:13]
+    v_cndmask_b32_e64 v3, v7, v3, s102
+    v_cndmask_b32_e64 v2, v6, v2, s102
+    v_cndmask_b32_e64 v5, v9, v5, s102
+    v_cndmask_b32_e64 v4, v8, v4, s102
+    v_lshlrev_b64_e32 v[6:7], 6, v[6:7]
+    v_lshlrev_b64_e32 v[8:9], 6, v[8:9]
+    v_and_b32_e32 v32, 7, v214
+    v_mov_b32_e32 v33, v195
+    v_add_nc_u64_e32 v[2:3], v[2:3], v[32:33]
+    global_load_async_to_lds_b128 v28, v[10:11], off th:TH_LOAD_NT
+    v_add_nc_u64_e32 v[4:5], v[4:5], v[32:33]
+    v_add_nc_u64_e32 v[6:7], v[24:25], v[6:7]
+    v_add_nc_u64_e32 v[8:9], v[24:25], v[8:9]
+.if RANK == 0
+    v_lshl_add_u64 v[2:3], v[2:3], 2, s[82:83]
+    v_lshl_add_u64 v[4:5], v[4:5], 2, s[82:83]
+.endif
+.if RANK == 1 || RANK == 2 || RANK == 3
+    v_lshl_add_u64 v[2:3], v[2:3], 2, s[90:91]
+    v_lshl_add_u64 v[4:5], v[4:5], 2, s[90:91]
+.endif
+.if RANK == 4 || RANK == 5 || RANK == 6 || RANK == 7
+    v_lshl_add_u64 v[2:3], v[2:3], 2, s[40:41]
+    v_lshl_add_u64 v[4:5], v[4:5], 2, s[40:41]
+.endif
+    global_load_async_to_lds_b128 v29, v[6:7], off th:TH_LOAD_NT
+    global_load_async_to_lds_b128 v15, v[12:13], off th:TH_LOAD_NT
+    global_load_async_to_lds_b128 v16, v[8:9], off th:TH_LOAD_NT
+    global_load_b32 v140, v[2:3], off
+    global_load_b32 v141, v[4:5], off
+.L_ikp_l_skip:
+    s_mov_b32 exec_lo, s100
+// ikp1-L end
     v_cmpx_lt_i32_e32 0, v91
     s_cbranch_execz .L_246d8
     s_mov_b32 s3, 0
@@ -39930,10 +40169,6 @@ body_0:
     s_lshl_b32 s4, s30, 2
 .endif
     v_or_b32_e32 v7, 1, v4
-    global_load_b32 v2, v5, s[10:11] scale_offset
-    global_load_b32 v3, v3, s[10:11] scale_offset
-    global_load_b32 v4, v6, s[10:11] scale_offset
-    global_load_b32 v5, v7, s[10:11] scale_offset
     v_lshrrev_b32_e32 v6, 2, v204
     v_lshlrev_b32_e32 v7, 4, v214
 .if RANK == 0
@@ -39969,12 +40204,14 @@ body_0:
     v_ashrrev_i32_e32 v9, 3, v6
     v_ashrrev_i32_e32 v10, s1, v7
     v_ashrrev_i32_e32 v11, 3, v7
-    global_load_b32 v106, v8, s[10:11] scale_offset
+    s_wait_loadcnt 0x0
+    v_mov_b32_e32 v106, v136
+    // ikp1-L: carriers loaded before the query wait
     v_or_b32_e32 v12, 1, v9
-    global_load_b32 v108, v10, s[10:11] scale_offset
+    v_mov_b32_e32 v108, v137
     v_or_b32_e32 v13, 1, v11
-    global_load_b32 v17, v12, s[10:11] scale_offset
-    global_load_b32 v18, v13, s[10:11] scale_offset
+    v_mov_b32_e32 v17, v138
+    v_mov_b32_e32 v18, v139
     s_wait_loadcnt 0x6
     v_cndmask_b32_e32 v6, v3, v2, vcc_lo
     v_ashrrev_i32_e32 v3, 31, v2
@@ -40000,7 +40237,6 @@ body_0:
     v_lshlrev_b64_e32 v[6:7], 6, v[6:7]
     v_lshlrev_b64_e32 v[8:9], 6, v[8:9]
     v_add_nc_u64_e32 v[2:3], v[2:3], v[194:195]
-    global_load_async_to_lds_b128 v127, v[10:11], off th:TH_LOAD_NT
     v_add_nc_u64_e32 v[4:5], v[4:5], v[194:195]
     v_add_nc_u64_e32 v[6:7], v[104:105], v[6:7]
     v_add_nc_u64_e32 v[8:9], v[104:105], v[8:9]
@@ -40016,11 +40252,8 @@ body_0:
     v_lshl_add_u64 v[2:3], v[2:3], 2, s[40:41]
     v_lshl_add_u64 v[4:5], v[4:5], 2, s[40:41]
 .endif
-    global_load_async_to_lds_b128 v128, v[6:7], off th:TH_LOAD_NT
-    global_load_async_to_lds_b128 v15, v[12:13], off th:TH_LOAD_NT
-    global_load_async_to_lds_b128 v16, v[8:9], off th:TH_LOAD_NT
-    global_load_b32 v88, v[2:3], off
-    global_load_b32 v87, v[4:5], off
+    v_mov_b32_e32 v88, v140
+    v_mov_b32_e32 v87, v141
     v_and_b32_e32 v2, 3, v214
     v_mul_u32_u24_e32 v3, 0x50, v235
     s_wait_loadcnt 0x2
