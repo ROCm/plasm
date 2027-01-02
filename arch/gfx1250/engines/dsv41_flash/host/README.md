@@ -183,6 +183,10 @@ and are assembled and checked with `make -C step1 tp8` against the normalized ha
 - Routed MoE up/gate dynamically splits K in two when a group owns one routed expert group and runs the full-K path when it owns
   two or more; workgroups with zero groups skip cleanly.
 - Each wait of the key selection has its own counter. If two keys have the same score at the limit, layer 20 keeps the lower one.
+- Index key preload: in the index layers, each group issues its page-table lookups, FP4 key loads and key-scale loads before
+  it waits for the index query. Layers 2, 8, 14 and 20 start the first chunk's async loads into LDS and the next chunk's page-table
+  loads early. Layers 24-36 load all their keys and scales into VGPRs early. The key scores are unchanged. Measured at conc=1 with
+  8 ranks on two trays: about -13 us a step on the bench runner and about -5 us a step (~0.3 %) when serving AgentX traces.
 - CPU tests: `make -C step1 test` and `step1/dry_test_tp8.sh` (two loopback processes with shared-memory receive buffers).
 
 ### Lamport overlap (TP4, off by default)
